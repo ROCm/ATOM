@@ -10,10 +10,17 @@
 #      ever carries a finding no independent reader defended.
 #   3. The watchdog's alarm and, just as importantly, its two silences -- see [watchdog] below.
 #
-# Usage: bash .claude/skills/review-pr/selftest.sh
+# Usage: [SELFTEST_SCRATCH=<dir outside the checkout>] bash .claude/skills/review-pr/selftest.sh
 set -uo pipefail
 S="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ok=0; bad=0
+TOP=$(git -C "$S" rev-parse --show-toplevel)
+# No test writes into the checkout: what git says of it now is what it says at the end.
+STATUS_BEFORE=$(mktemp); git -C "$TOP" status --porcelain -z > "$STATUS_BEFORE"
+# Where a test keeps what must sit on the host outside /tmp, a home and the checkout:
+# SELFTEST_SCRATCH if set, else the runner's temp directory in CI, else the directory
+# that holds the checkout.
+SCRATCH="${SELFTEST_SCRATCH:-${RUNNER_TEMP:-$(dirname "$TOP")}}"
 t() {  # <name> <got> <want>
   if [ "$2" = "$3" ]; then echo "  ✅ $1"; ok=$((ok + 1))
   else echo "  ❌ $1 — got '$2', want '$3'"; bad=$((bad + 1)); fi
@@ -204,7 +211,7 @@ suite() {  # <name> <command...>: green on exit 0; its whole output shown when r
   [ "$rc" -eq 0 ] || printf '%s\n' "$out"
 }
 suite "the panel posts on a majority of seats, and no agent can reach what decides it" \
-  bash "$S/_panel_test.sh" "$S"
+  bash "$S/_panel_test.sh" "$S" "$SCRATCH"
 
 shown() {  # <name> <command...>: as suite, with the suite's own check lines shown held
   # or not -- the evidence of what ran, in the log of every run
@@ -696,6 +703,12 @@ printf '%s\n' "$headers" | sed 's/^/  /'
 t "every file this branch adds that can carry a comment has the MIT header" \
   "exit $headers_rc, $(printf '%s\n' "$headers" | grep -c 'no MIT header\|Traceback') without" \
   "exit 0, 0 without"
+
+STATUS_AFTER=$(mktemp); git -C "$TOP" status --porcelain -z > "$STATUS_AFTER"
+left=$(cmp -s "$STATUS_BEFORE" "$STATUS_AFTER" && echo none || echo changed)
+t "the suite leaves the checkout's git status as it found it" "$left" "none"
+[ "$left" = none ] || git -C "$TOP" status --porcelain
+rm -f "$STATUS_BEFORE" "$STATUS_AFTER"
 
 echo "=== $ok green / $bad red ==="
 [ "$bad" -eq 0 ]

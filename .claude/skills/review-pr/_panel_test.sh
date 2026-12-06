@@ -17,7 +17,10 @@
 set -uo pipefail
 # T is the agents' repository (bound read-only); each run's WORK is under WR, outside it,
 # as fetch.sh's is outside the checkout on the runner.
-S="$1"; T=$(mktemp -d); WR=$(mktemp -d); SECRET=$(mktemp -d); fails=0
+# usage: _panel_test.sh <skill dir> <scratch dir: on the host, outside /tmp, a home and the
+# checkout -- the caller's, selftest.sh passes it>
+S="$1"; SCRATCH="${2:?usage: _panel_test.sh <skill dir> <scratch dir outside the checkout>}"
+T=$(mktemp -d); WR=$(mktemp -d); SECRET=$(mktemp -d); fails=0
 mkdir -p "$T/skill"
 cp "$S/_panel.py" "$S/_identity.py" "$T/skill/"
 # render.sh stand-in: the prompt is just what the stub agent needs to know.
@@ -29,13 +32,19 @@ echo "https://bot:ghp_FILESECRET@github.com" > "$SECRET/token"
 echo "https://me:ghp_HOMESECRET@github.com" > "$SECRET/home/.git-credentials"
 echo "oauth_token: ghp_GHSECRET" > "$SECRET/gh/hosts.yml"
 # And one at a host path under neither /tmp nor the home, both of which the sandbox
-# replaces with private ones: beside this test, in the checkout, which no agent of this
+# replaces with private ones: in the caller's scratch directory, which no agent of this
 # test is given. Only a sandbox that binds nothing of the host but what it names keeps
-# it out of reach.
-HOSTSECRET=$(mktemp -d "$S/.escape-secret.XXXXXX")
+# it out of reach. Never in the checkout: a run killed before its cleanup would leave a
+# credential file in the source tree.
+HOSTSECRET=$(mktemp -d "$SCRATCH/.escape-secret.XXXXXX") \
+  || { echo "  ❌ cannot make the host-path credential's directory in '$SCRATCH'"; exit 1; }
 case "$HOSTSECRET/" in
   /tmp/*|"${TMPDIR:-/tmp}"/*|"$SECRET"/*)
-    echo "  ❌ the host-path credential at $HOSTSECRET is under /tmp or a home; run this from a checkout outside both"; fails=1 ;;
+    echo "  ❌ the host-path credential at $HOSTSECRET is under /tmp or a home; pass a scratch dir outside both"; fails=1 ;;
+esac
+case "$(realpath "$HOSTSECRET")/" in
+  "$(realpath "$(git -C "$S" rev-parse --show-toplevel)")"/*)
+    echo "  ❌ the host-path credential at $HOSTSECRET is inside the checkout; pass a scratch dir outside it"; fails=1 ;;
 esac
 echo "https://bot:ghp_HOSTSECRET@github.com" > "$HOSTSECRET/credentials"
 printf '%s\n' "$SECRET/token" "$SECRET/home/.git-credentials" "$SECRET/gh/hosts.yml" \
