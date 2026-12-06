@@ -508,3 +508,27 @@ def test_otel_version_environment(monkeypatch):
     assert _get_envs().ATOM_TRACE_VERSION == "unknown"
     monkeypatch.setenv("ATOM_TRACE_VERSION", "build-test")
     assert _get_envs().ATOM_TRACE_VERSION == "build-test"
+
+
+@pytest.mark.parametrize(
+    "name, old, value, want",
+    [
+        ("ATOM_TP_MEGA_SMALL_MOE", "ATOM_M3_TP_SMALL_MOE", "0", False),
+        ("ATOM_SP_MEGA_MOE_TBO", "ATOM_M3_SP_MEGA_MOE_TBO", "exclusive", "exclusive"),
+    ],
+)
+def test_renamed_env_honors_its_deprecated_name(
+    monkeypatch, caplog, name, old, value, want
+):
+    """The old name alone is honored (warned once); with both set the new
+    name wins."""
+    envs = _get_envs()
+    monkeypatch.setattr(envs, "_DEPRECATED_WARNED", set())
+    monkeypatch.delenv(name, raising=False)
+    monkeypatch.setenv(old, value)
+    with caplog.at_level(logging.WARNING, logger="atom"):
+        assert getattr(envs, name) == want
+        assert getattr(envs, name) == want
+    assert sum(old in r.getMessage() for r in caplog.records) == 1
+    monkeypatch.setenv(name, "1" if want is False else "native")
+    assert getattr(envs, name) == (True if want is False else "native")

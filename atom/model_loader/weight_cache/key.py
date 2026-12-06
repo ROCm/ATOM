@@ -54,6 +54,7 @@ _ENV_VARS = (
     "ATOM_FUSE_MXFP8_SHARED_INTO_MXFP4",
     # Whether a TP MegaMoE block builds the decode chain's shared-expert copy.
     "ATOM_TP_MEGA_SMALL_MOE",
+    "ATOM_M3_TP_SMALL_MOE",  # (its deprecated name)
     "ATOM_MEGA_STAGE1_FUSED",
     "ATOM_MEGA_STAGE2_FUSED",
     "MEGA_DISPATCH_WIRE",
