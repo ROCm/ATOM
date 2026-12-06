@@ -528,12 +528,14 @@ DYNAMIC = ("__getattr__", "__all__")
 
 
 def _parsed(data):
-    """The module `data` (bytes, or None for no file) parses to, or None."""
+    """The module `data` (bytes, or None for no file) parses to, or None: also for a
+    file nested deeper than the parser's limits (RecursionError, MemoryError), which
+    did not parse -- its file is Deep (content_facts) and not checked (sweep)."""
     if data is None:
         return None
     try:
         return ast.parse(data)
-    except (SyntaxError, ValueError):
+    except (SyntaxError, ValueError, RecursionError, MemoryError):
         return None
 
 

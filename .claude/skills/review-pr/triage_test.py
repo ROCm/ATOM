@@ -714,3 +714,17 @@ def test_a_bug_in_the_deriver_fails_the_run(tmp_path, monkeypatch, bug):
     monkeypatch.setattr(triage, "derive", broken)
     with pytest.raises(bug):
         triage.main(["rules", "t", str(work / "x.json"), str(work / "scope.json")])
+
+
+def test_a_file_nested_deeper_than_the_parser_is_deep_and_not_checked(tmp_path):
+    """hostile20 N1: a head blob ast.parse cannot nest (RecursionError) did not parse:
+    the PR is Deep for it, and its imports are not checked, never a crash."""
+    deep = "import atom.x\nx = " + "1+" * 10000 + "1\n"
+    work = scoped_pr.scoped(tmp_path / "pr", {"atom/model_ops/deep_gen.py": deep})
+    facts = json.loads((work / "rules.json").read_text(encoding="utf-8"))
+    assert facts["depth"] == "Deep"
+    assert "atom/model_ops/deep_gen.py" in facts["depth_why"]
+    scope = json.loads((work / "scope.json").read_text(encoding="utf-8"))
+    tree = scoped_pr.git(scope["root"], "rev-parse", scope["head"] + "^{tree}")
+    symbols = triage.render_symbols(scope, {"merged_tree": tree.decode().strip()})
+    assert "  not checked: atom/model_ops/deep_gen.py: no regular file" in symbols

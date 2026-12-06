@@ -145,12 +145,13 @@ def parse_diff_for_new_file_check(diff_text, files):
 
 # ------------------------------------------------------------------- post-image retrieval
 def read_post_image(fd, source_root):
-    """Return (text, reason_if_unavailable). Never guesses: an unavailable post image is
-    reported, not silently skipped, because a scanner that drops files quietly is
+    """Return (bytes, reason_if_unavailable): the post image as git or the file holds
+    it, decoded by ast.parse alone (scan_file). Never guesses: an unavailable post image
+    is reported, not silently skipped, because a scanner that drops files quietly is
     indistinguishable from one that found nothing."""
     if source_root:
         try:
-            with open(f"{source_root}/{fd.path}", encoding="utf-8") as handle:
+            with open(f"{source_root}/{fd.path}", "rb") as handle:
                 return handle.read(), None
         except OSError as exc:
             return None, f"--source-root has no readable {fd.path}: {exc.strerror}"
@@ -158,7 +159,6 @@ def read_post_image(fd, source_root):
         result = subprocess.run(
             ["git", "cat-file", "-p", fd.post_blob],
             capture_output=True,
-            text=True,
         )
         if result.returncode == 0:
             return result.stdout, None
@@ -177,7 +177,7 @@ def read_post_image(fd, source_root):
                 expected += 1
             lines.append(text)
             expected += 1
-        return "\n".join(lines), None
+        return "\n".join(lines).encode("utf-8", "surrogateescape"), None
     return None, blob_reason
 
 
@@ -448,13 +448,17 @@ class KernelScopeScanner(ast.NodeVisitor):
         )
 
 
-def scan_file(path, text, added_lines):
+def scan_file(path, data, added_lines):
+    """(hits, untyped parameters, None), or (None, None, why not scanned) for a post
+    image (`data`, bytes) that does not parse: no Python, bytes its encoding (PEP 263,
+    ast.parse's own detection) does not decode, a null byte, or a nesting deeper than
+    the parser or the scan reaches (RecursionError, MemoryError)."""
     try:
-        tree = ast.parse(text)
-    except SyntaxError as exc:
-        return None, None, f"{path} does not parse: {exc}"
-    scanner = KernelScopeScanner(path, added_lines)
-    scanner.visit(tree)
+        tree = ast.parse(data)
+        scanner = KernelScopeScanner(path, added_lines)
+        scanner.visit(tree)
+    except (SyntaxError, ValueError, RecursionError, MemoryError) as exc:
+        return None, None, f"{path} does not parse: {type(exc).__name__}: {exc}"
     return scanner.hits, scanner.untyped_params, None
 
 
@@ -481,7 +485,9 @@ def parse_args():
 
 def get_diff(args):
     if args.diff:
-        with open(args.diff, encoding="utf-8") as handle:
+        # A file's lines are its bytes, whatever its encoding: read_post_image hands
+        # them back to ast.parse as they were (surrogateescape both ways).
+        with open(args.diff, encoding="utf-8", errors="surrogateescape") as handle:
             return handle.read()
     result = subprocess.run(
         ["gh", "pr", "diff", args.pr, "--repo", args.repo],
