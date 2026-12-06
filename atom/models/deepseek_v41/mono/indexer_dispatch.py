@@ -119,10 +119,11 @@ class MonoIndexerModel(nn.Module):
                 config.index_cache_dtype == "fp4",
                 config.index_cache_layout,
                 # the creation's agreement and the precompile's shared
-                # compiles (every rank creates it at one step); under DP
-                # attention a rank's indexer is its own (world 1), no
-                # collective
-                get_tp_group().cpu_group,
+                # compiles over the TP group (every rank creates it at one
+                # step); under DP attention none: the ranks reach their first
+                # indexer step apart (a peer may be in the MoE's EP
+                # collectives) and a rank's indexer is its own (world 1)
+                None if dp else get_tp_group().cpu_group,
                 replicated=not dp,
                 workspace=workspace,
                 precompile=precompile,

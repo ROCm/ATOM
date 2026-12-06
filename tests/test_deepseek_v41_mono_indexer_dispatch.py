@@ -79,6 +79,45 @@ def test_dp_attention_keeps_rank_local_indexer_work(monkeypatch, gpu_module):
     peers.assert_not_called()
 
 
+def test_dp_attention_creates_the_indexer_without_a_collective(monkeypatch):
+    # Under DP attention the ranks reach the indexer's first step apart (a
+    # peer may sit in the MoE's EP collectives): its creation joins no group.
+    import sys
+    import types
+
+    made = {}
+
+    class Indexer:
+        def __init__(self, *args, **kwargs):
+            made.update(group=args[4], replicated=kwargs["replicated"])
+
+    monkeypatch.setitem(
+        sys.modules,
+        "aiter.dist.parallel_state",
+        types.SimpleNamespace(get_tp_group=lambda: SimpleNamespace(cpu_group="tp")),
+    )
+    monkeypatch.setitem(
+        sys.modules,
+        "atom.models.deepseek_v41.mono.indexer",
+        types.SimpleNamespace(MonoIndexer=Indexer),
+    )
+    created = []
+    monkeypatch.setattr(
+        module, "LazyRunner", lambda create, what: created.append(create) or Mock()
+    )
+    for dp, group in ((True, None), (False, "tp")):
+        created.clear()
+        config = SimpleNamespace(
+            max_model_len=8192,
+            index_cache_dtype="fp4",
+            index_cache_layout="mfma",
+            enable_dp_attention=dp,
+        )
+        module.MonoIndexerModel(Model(), Model(), config)
+        created[0]()
+        assert made == {"group": group, "replicated": not dp}
+
+
 @pytest.mark.parametrize("tp,rows", [(2, 40), (2, 48)])
 def test_tp2_large_batch_keeps_native_layers_and_mono_indexer(
     monkeypatch, tp, rows, dispatch_module
