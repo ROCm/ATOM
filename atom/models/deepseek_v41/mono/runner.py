@@ -56,7 +56,10 @@ from atom.models.deepseek_v41.mono.check import (
 from atom.models.deepseek_v41.mono.compress_launch import MonoCompressor
 from atom.models.deepseek_v41.mono.config import MAX_MOE_ROWS, MAX_ROWS, indexer_enabled
 from atom.mono.dsa_indexer.paged.build import LIVE_ALL
-from atom.models.deepseek_v41.mono.config import INDEXER_APART_MIN_ROWS
+from atom.models.deepseek_v41.mono.config import (
+    INDEXER_APART_MIN_ROWS,
+    INDEXER_FUSED_DP_ROWS,
+)
 from atom.models.deepseek_v41.mono.draft_ctx_launch import MonoDraftContext
 from atom.models.deepseek_v41.mono.engram_launch import MonoEngram
 from atom.models.deepseek_v41.mono.head_launch import bind_lm_head
@@ -303,6 +306,13 @@ class V41MonoDecodeRunner:
         )
         if self.indexer_apart and indexer_workspace is None:
             raise MonoUnsupported("standalone indexer requires its installed workspace")
+        # under DP attention, the whole-layer widths fused (``_apart``)
+        fused_dp = os.environ.get("ATOM_V41_INDEXER_DP_FUSED")
+        self.fused_dp_rows = (
+            None
+            if fused_dp is None
+            else frozenset(int(r) for r in fused_dp.split(",") if r.strip())
+        )
         # the narrowest whole-layer step the indexer runs apart (``_apart``)
         self.apart_min = int(
             os.environ.get(
@@ -664,9 +674,17 @@ class V41MonoDecodeRunner:
 
     def _apart(self, s: int) -> bool:
         """Whether an s-row step runs the indexer apart (its own launch,
-        ``indexer_apart``): under DP attention every width, else from
-        ``apart_min`` rows (narrower steps score in the layer kernels)."""
-        return self.indexer_apart and (self.dp > 1 or s >= self.apart_min)
+        ``indexer_apart``): under DP attention every width but the fused ones
+        (``INDEXER_FUSED_DP_ROWS``), else from ``apart_min`` rows (narrower steps
+        score in the layer kernels)."""
+        if not self.indexer_apart:
+            return False
+        if self.dp > 1:
+            fused = self.fused_dp_rows
+            if fused is None:
+                fused = INDEXER_FUSED_DP_ROWS.get(self.dp, ())
+            return s not in fused
+        return s >= self.apart_min
 
     def _layer_keys(self, s: int, numa: bool = True) -> list:
         """K1's build of every layer for an s-row step (``numa`` False: before
@@ -1115,7 +1133,11 @@ class V41MonoDecodeRunner:
                 ratio: torch.zeros(
                     # a fused width's shares past the tasks (every width apart:
                     # the tasks alone)
-                    (BLOCKS if self._apart(1) else BLOCKS + s),
+                    (
+                        BLOCKS
+                        if all(self._apart(w) for w in range(1, s + 1))
+                        else BLOCKS + s
+                    ),
                     4,
                     device=dev,
                     dtype=torch.int32,

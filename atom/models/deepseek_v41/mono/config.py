@@ -33,6 +33,13 @@ MAX_REQUESTS = 8
 # whole-layer width fused: past MAX_ROWS). ``ATOM_V41_INDEXER_APART_MIN``
 # overrides it; DP attention runs it apart at every width
 INDEXER_APART_MIN_ROWS = {2: MAX_ROWS + 1, 4: MAX_ROWS + 1, 8: 48}
+# under DP attention (DP ranks -> a rank's rows), the whole-layer widths that
+# score in the layer kernels; every other width runs the indexer apart. Apart
+# vs main's fused (8K/160K/300K): DP8 6 rows -1.1/-0.9/-1.3%, 12 rows
+# +0.8/+0.5/+0.4%; DP2 6 rows +1.9/+2.1/+1.5%, 24-48 rows -0.1..-1.4%, 12 rows
+# fused spills (36 B scratch) where apart runs. ``ATOM_V41_INDEXER_DP_FUSED``
+# (comma-separated rows, empty for none) overrides it
+INDEXER_FUSED_DP_ROWS = {2: (6,), 8: (12,)}
 # a token's keys at most: the window and the selection (128 + 512), every key's
 # value slice in a merge task's LDS at once (``kernels.attention``)
 ATTENTION_KEYS_MAX = 640
