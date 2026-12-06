@@ -91,8 +91,9 @@ row = {"side": "head", "line": 3, "sev": "warn", "class": "K3", "problem": "p.",
 if kind == "worker":
     if scen == "finder-timeout" and d.name == "finder-2":
         time.sleep(5)
-    if scen == "hang":  # still running when the run is killed; a child of its own beside it
-        subprocess.Popen(["sleep", "60"])
+    if scen == "hang":  # still running when the run is killed; a child of its own beside it,
+        # its directory on its command line, where the check below looks for it
+        subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)", str(d)])
         time.sleep(60)
     files = {"finder-1": ["a.py"], "finder-2": ["a.py", "b.py"]}.get(d.name, [])
     rows = [dict(row, file=f) for f in files]
@@ -356,7 +357,11 @@ PY
   kill "-$1" "$rp"; wait "$rp"
   if [ "$1" = KILL ]; then sandbox_sweep; fi
   echo "status: $(cut -f1 "$W/status" 2>/dev/null)"
-  pgrep -u "$(id -u)" -af -- "$W/" | sed 's/^/process: /'
+  # A sandbox's process names the run's WORK on its command line: the runner and bwrap
+  # (their argv), the agent and its child (their directory). Not one: a SIGKILLed run's
+  # orphaned job reading the outcome record of the attempt that just ended, which is
+  # bookkeeping outside any sandbox and ends on its own.
+  pgrep -u "$(id -u)" -af -- "$W/" | grep -vF "_sandbox_run.py outcome $W/" | sed 's/^/process: /'
   { sandbox_units "review-pr-$rp-*" || echo "(the user manager did not list them)"; } | sed 's/^/unit: /'
 }
 for sig in TERM KILL; do
