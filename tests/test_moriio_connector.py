@@ -1828,5 +1828,172 @@ class RegionPlanTest(unittest.TestCase):
             self.Region.of("slot.0.swa", "slot", region)
 
 
+class LiveSlotRegionTest(unittest.TestCase):
+    """Region mode over a backend whose SLOT regions are the live request
+    slots (`KVTransferTensors.slot_regions`, DeepSeek-V4.1): they move like a
+    full SLOT, and a consumer fences its write requests behind its device."""
+
+    @classmethod
+    def setUpClass(cls):
+        import dataclasses
+        import json
+        import logging
+
+        from atom.kv_transfer.disaggregation.types import KVTransferRegion
+
+        tree = ast.parse(CONNECTOR.read_text())
+        classes = {n.name: n for n in tree.body if isinstance(n, ast.ClassDef)}
+        wanted = {
+            "_register_regions",
+            "_fence_write_requests",
+            "_issue_fenced_writes",
+            "start_load_kv",
+        }
+        methods = [
+            n
+            for n in classes["MoRIIOConnector"].body
+            if isinstance(n, ast.FunctionDef) and n.name in wanted
+        ]
+        scope = {
+            "Any": object,
+            "ConnectorMetadata": object,
+            "KVTransferRegion": KVTransferRegion,
+            "MAX_RDMA_CHUNK_BYTES": 1 << 20,
+            "MoRIIOAgentMetadata": lambda **fields: fields,
+            "ReqId": str,
+            "ReqMeta": object,
+            "dataclass": dataclasses.dataclass,
+            "json": json,
+            "logger": logging.getLogger("atom"),
+        }
+        module = ast.Module([classes["_Region"], *methods], [])
+        exec(compile(module, "<live-slots>", "exec"), scope)  # noqa: S102
+        cls.Connector = type("Connector", (), {name: scope[name] for name in wanted})
+        cls.Region = KVTransferRegion
+
+    def connector(self, producer=False, mode="write"):
+        import types
+
+        conn = self.Connector()
+        conn.is_producer = producer
+        conn.transfer_mode = mode
+        conn._verify_kv = False
+        conn._fences_write_requests = False
+        conn._fenced_writes = []
+        conn.engine_id = "decode"
+        conn.requested = []
+        conn._request_write = lambda req_id, meta: conn.requested.append(req_id)
+        conn.moriio_wrapper = types.SimpleNamespace(
+            register_local_buffer=lambda ptr, size, device: (ptr, size, device),
+            get_agent_metadata=lambda: b"agent",
+        )
+        return conn
+
+    def tensors(self, **fields):
+        import types
+
+        page = types.SimpleNamespace(
+            region=self.Region(1000, 80, 10, semantic_role="page"),
+            view=types.SimpleNamespace(device=types.SimpleNamespace(index=0)),
+        )
+        tt = types.SimpleNamespace(
+            pages=[page],
+            block_regions=(page.region,),
+            swa_block_regions=[],
+            slot_regions=[
+                self.Region(5000, 24, 6, semantic_role="window"),
+                self.Region(6000, 8, 2, semantic_role="state_slot"),
+            ],
+            staging_region=None,
+            slot_region_tp_segments=None,
+            slot_region_consumer_indices=None,
+        )
+        for name, value in fields.items():
+            setattr(tt, name, value)
+        return tt
+
+    def test_live_slots_register_as_forward_slot_regions(self):
+        conn = self.connector()
+        conn._register_regions(self.tensors())
+        self.assertEqual(
+            [(r.name, r.kind, r.unit, r.reverse) for r in conn._regions],
+            [
+                ("page.0.page", "page", 10, False),
+                ("slot.0.window", "slot", 6, False),
+                ("slot.1.state_slot", "slot", 2, False),
+            ],
+        )
+        # Slot 3 of four: `slot * unit`, like Mooncake's straight write.
+        self.assertEqual(conn._regions[1].locate(3), (0, 18))
+        self.assertTrue(conn._fences_write_requests)
+
+    def test_a_producer_fences_nothing(self):
+        conn = self.connector(producer=True)
+        conn._register_regions(self.tensors())
+        self.assertEqual(len(conn._regions), 3)
+        self.assertFalse(conn._fences_write_requests)
+
+    def test_a_full_slot_layout_is_not_fenced(self):
+        # DeepSeek-V4: its SLOT is `swa_block_regions`, as before this change.
+        full = self.Region(7000, 40, 10, reverse_indexed=True, semantic_role="swa")
+        conn = self.connector()
+        conn._register_regions(self.tensors(swa_block_regions=[full], slot_regions=[]))
+        self.assertEqual([r.kind for r in conn._regions], ["page", "slot"])
+        self.assertFalse(conn._fences_write_requests)
+
+    def test_slot_codecs_it_cannot_read_are_still_refused(self):
+        full = self.Region(7000, 40, 10, reverse_indexed=True, semantic_role="swa")
+        for partial in (
+            {"swa_block_regions": [full]},
+            {"staging_region": full},
+            {"slot_region_tp_segments": [None, None]},
+            {"slot_region_consumer_indices": [0, 1]},
+        ):
+            with self.assertRaises(NotImplementedError):
+                self.connector()._register_regions(self.tensors(**partial))
+
+    def test_a_write_request_waits_for_the_device(self):
+        import types
+
+        fired = []
+
+        class Fence:
+            def record(self):
+                self.recorded = True
+
+            def query(self):
+                return bool(fired)
+
+        conn = self.connector()
+        conn._register_regions(self.tensors())
+        metadata = types.SimpleNamespace(
+            reqs_to_recv={"a": object(), "b": object()},
+            request_id_to_transfer_id={},
+        )
+        with mock.patch("torch.cuda.Event", Fence):
+            conn.start_load_kv(metadata)
+        # Nothing is asked of the producer while a forward launched before
+        # this step may still write the slots these requests were given.
+        self.assertEqual(conn.requested, [])
+        self.assertTrue(all(fence.recorded for fence, _, _ in conn._fenced_writes))
+        conn._issue_fenced_writes()
+        self.assertEqual(conn.requested, [])
+        fired.append(True)
+        conn._issue_fenced_writes()
+        self.assertEqual(conn.requested, ["a", "b"])
+        self.assertEqual(conn._fenced_writes, [])
+
+    def test_without_live_slots_the_request_goes_at_once(self):
+        import types
+
+        conn = self.connector()
+        metadata = types.SimpleNamespace(
+            reqs_to_recv={"a": object()}, request_id_to_transfer_id={}
+        )
+        conn.start_load_kv(metadata)
+        self.assertEqual(conn.requested, ["a"])
+        self.assertEqual(conn._fenced_writes, [])
+
+
 if __name__ == "__main__":
     unittest.main()
