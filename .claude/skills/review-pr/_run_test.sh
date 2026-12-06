@@ -16,7 +16,10 @@
 #   - a run whose work exits on its own while its job and an agent's scope run leaves
 #     nothing, with no sweep after it;
 #   - the directory a run makes for itself is removed when left empty, kept otherwise;
-#   - with no user manager to ask, run_one.sh starts no run and its status says env.
+#   - with no user manager to ask, run_one.sh starts no run and its status says env;
+#   - where systemd-run starts no scope, _run.sh exits 9 saying env and leaves no
+#     directory it made, and run_one.sh's status says env (its probe is that start);
+#   - a TERM while run_one.sh probes is classified (run_traps is set before the probe).
 # A unit listing the user manager refuses is red, never a placeholder equal to itself.
 # Usage: bash _run_test.sh <skill dir>; exit 0 when every case holds.
 set -uo pipefail
@@ -80,6 +83,10 @@ left() {  # <dir>: what of the run in <dir> is left: its processes and its units
   units "$1" | sed 's/^/unit: /'
 }
 lines() { if [ -f "$1" ]; then wc -l < "$1"; else echo 0; fi; }
+holder() {  # <dir>: the pid of the run's holder, which it wrote at its start (_run.sh)
+  until_has "$1/.review-pr-run-started" $'\n' 30
+  cat "$1/.review-pr-run-started"
+}
 
 # Runs A and C are SIGKILLed between attempts; B1 and B2 are bystanders, each with an
 # agent running.
@@ -87,19 +94,20 @@ A="$T/a/runA"; B1="$T/b/runB1"; B2="$T/b/runB2"; C="$T/c/runC"
 start "$A" retry; pa=$STARTED; start "$B1" hang; pb1=$STARTED
 start "$B2" hang; pb2=$STARTED; start "$C" retry; pc=$STARTED
 for w in "$A" "$C"; do until_has "$w/say.log" "retrying"; done
+ha=$(holder "$A"); hc=$(holder "$C")
 for w in "$B1" "$B2"; do until_has "$w/attempts.log" "attempt"; done
 before_b1=$(units "$B1"); before_b2=$(units "$B2")
 check "B1 is live: its slice, its holder, its work and its agent" "$(printf '%s\n' "$before_b1" | wc -l)" 4
 
 # A: SIGKILLed between attempts, then swept.
-kill -KILL "$pa"; wait "$pa" 2>/dev/null
+kill -KILL "$ha"; wait "$pa" 2>/dev/null
 sandbox_sweep
 check "a run SIGKILLed between attempts: nothing of it is left after the sweep" "$(left "$A")" ""
 check "the sweep leaves a live run's units alone (B1)" "$(units "$B1")" "$before_b1"
 check "and another's (B2)" "$(units "$B2")" "$before_b2"
 
 # C: SIGKILLed between attempts, not swept: its job left behind starts no attempt.
-kill -KILL "$pc"; wait "$pc" 2>/dev/null
+kill -KILL "$hc"; wait "$pc" 2>/dev/null
 until_has "$C/say.log" "job ended" 40
 check "a job left behind by a SIGKILLed run starts no new attempt" "$(lines "$C/attempts.log")" 1
 check "it says the run is over" "$(cat "$C/cause" 2>/dev/null)" killed
@@ -159,6 +167,30 @@ rc=0; env -u DBUS_SESSION_BUS_ADDRESS XDG_RUNTIME_DIR="$T/nomgr/none" GITHUB_WOR
   bash "$S/run_one.sh" 1 > "$T/nomgr/out" 2>&1 || rc=$?
 check "no user manager: run_one.sh refuses, its status says env, exit 9" \
   "$rc $(cut -f1 "$T/nomgr/.atom-review-status" 2>/dev/null)" "9 env"
+
+# systemd-run starting no scope (a shim first on PATH exits 1, the user manager up):
+# _run.sh exits 9 saying env and removes the directory it made; run_one.sh, whose probe
+# is that same start, refuses with status env and makes no run directory.
+mkdir -p "$T/nostart/bin" "$T/nostart/tmp" "$T/nostart/ws"
+printf '#!/bin/sh\nexit 1\n' > "$T/nostart/bin/systemd-run"; chmod +x "$T/nostart/bin/systemd-run"
+rc=0; PATH="$T/nostart/bin:$PATH" TMPDIR="$T/nostart/tmp" bash "$S/_run.sh" true \
+  > "$T/nostart/run.out" 2>&1 || rc=$?
+check "systemd-run starts no scope: _run.sh exits 9, says env, leaves no directory" \
+  "$rc $(grep -c '^fail env: the run did not start' "$T/nostart/run.out") $(ls -A "$T/nostart/tmp")" "9 1 "
+rc=0; PATH="$T/nostart/bin:$PATH" TMPDIR="$T/nostart/tmp" GITHUB_WORKSPACE="$T/nostart/ws" \
+  bash "$S/run_one.sh" 1 > "$T/nostart/one.out" 2>&1 || rc=$?
+check "and run_one.sh refuses: status env, exit 9, no run directory" \
+  "$rc $(cut -f1 "$T/nostart/ws/.atom-review-status" 2>/dev/null) $(ls -A "$T/nostart/tmp")" "9 env "
+
+# A TERM while run_one.sh probes (the shim TERMs its caller, then fails): run_traps,
+# set before the probe, classifies it; set after, the run would die with no status.
+mkdir -p "$T/termed/bin" "$T/termed/ws"
+printf '#!/bin/sh\nkill -TERM "$PPID"\nexit 1\n' > "$T/termed/bin/systemd-run"
+chmod +x "$T/termed/bin/systemd-run"
+rc=0; PATH="$T/termed/bin:$PATH" GITHUB_WORKSPACE="$T/termed/ws" \
+  bash "$S/run_one.sh" 1 > "$T/termed/out" 2>&1 || rc=$?
+check "a TERM during the probe: status flow (killed by a signal), exit 143" \
+  "$rc $(cut -f1 "$T/termed/ws/.atom-review-status" 2>/dev/null)" "143 flow"
 
 rm -rf "$T"
 [ "$fails" -eq 0 ] && echo "ok" || { echo "FAILED"; exit 1; }

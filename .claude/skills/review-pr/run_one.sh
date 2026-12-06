@@ -56,13 +56,16 @@ rm -f "$STATUS"   # fresh run: never inherit a previous run's verdict
 # before the run starts, so a run that cannot start says so too.
 run_traps
 if [ -z "${REVIEW_PR_RUN:-}" ]; then
-  # A run's every unit is the user manager's (_run.sh): with none to ask, no run starts.
-  systemctl --user show-environment >/dev/null 2>&1 \
-    || fail env 9 "no systemd user manager answers this user (systemctl --user: XDG_RUNTIME_DIR=${XDG_RUNTIME_DIR:-unset}); a review runs as units of it -- see RUNNER-SETUP.md"
+  # A run's every unit is the user manager's (_run.sh): probed with what starts one, a
+  # scope of it. Where none starts, no run does.
+  systemd-run --user --scope --quiet --collect -- true >/dev/null 2>&1 \
+    || fail env 9 "systemd-run --user --scope starts no unit for this user (XDG_RUNTIME_DIR=${XDG_RUNTIME_DIR:-unset}); a review runs as units of its user manager -- see RUNNER-SETUP.md"
   # A run SIGKILLed before this one ended nothing: its slice is stopped here.
   sandbox_sweep
   # This script is a run (_run.sh): it, its jobs and its agents' scopes are units of one
-  # slice, all stopped when it ends however it ends. exec: the caller's pid is the run's.
+  # slice, all stopped when it ends however it ends. exec: the caller's pid is _run.sh's,
+  # which passes TERM and INT on to the run and exits 9 saying `fail env` where the run
+  # did not start after all (the probe above passed, the start did not).
   exec bash "$SKILL/_run.sh" bash "$SKILL/run_one.sh" "$@"
 fi
 

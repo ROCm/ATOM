@@ -359,7 +359,10 @@ while time.monotonic() < deadline and phase != "running":
     time.sleep(0.1)
 print("running:", "yes" if phase == "running" else "no")
 PY
-  kill "-$1" "$rp"; wait "$rp"
+  # TERM goes to the caller, which passes it on; SIGKILL to the run's holder itself, its
+  # pid in RUN_STARTED (_run.sh), as no caller can pass that on.
+  if [ "$1" = KILL ]; then kill -KILL "$(cat "$W/.review-pr-run-started")"; else kill "-$1" "$rp"; fi
+  wait "$rp"
   if [ "$1" = KILL ]; then sandbox_sweep; fi
   echo "status: $(cut -f1 "$W/status" 2>/dev/null)"
   pgrep -u "$(id -u)" -af -- "$W/" | sed 's/^/process: /'

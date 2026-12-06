@@ -7,9 +7,9 @@
 set -uo pipefail
 S="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"   # the review-pr skill dir
 # The sandbox it opens below is in a run's slice, as a review's are: so this runs as a
-# run (_run.sh) wherever a user manager answers. Where none does, the sandbox lines are
+# run (_run.sh) wherever one starts (a scope of the user manager). Where none does, the sandbox lines are
 # red, as they must be, and say why.
-if [ -z "${REVIEW_PR_RUN:-}" ] && systemctl --user show-environment >/dev/null 2>&1; then
+if [ -z "${REVIEW_PR_RUN:-}" ] && systemd-run --user --scope --quiet --collect -- true >/dev/null 2>&1; then
   exec bash "$S/_run.sh" bash "$S/preflight.sh" "$@"
 fi
 ok=0; bad=0
