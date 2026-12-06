@@ -792,6 +792,16 @@ _LINEARS = [(9856, 6144), (6144, 8192), (6144, 6144), (6144, 3072), (24576, 6144
 
 
 @gpu
+def test_the_qkv_gemm_takes_the_preshuffled_path():
+    """On aiter's MiniMax-M3 table qkv's rows from 1024 are the unsplit 8-wave
+    kernel and o_proj's never are, so the tests below run the preshuffled GEMM;
+    a table that stops giving it fails here rather than passing row-major."""
+    for m in (1024, 3001, 8192, 16384):
+        assert T.psc_layout(m, 9856, 6144), m
+        assert not T.psc_layout(m, 6144, 8192), m
+
+
+@gpu
 @pytest.mark.parametrize("n,k", _LINEARS + [(6144, 12288)])
 def test_linears_equal_native_quant_linear(dev, n, k):
     """Row-major scales and, where aiter's row is the 8-wave kernel, preshuffled
@@ -807,6 +817,49 @@ def test_linears_equal_native_quant_linear(dev, n, k):
         assert _bytes_equal(T.linear_bf16(x, w, ws, ws_w4), want), m
         xq, xs = T.quant_mxfp8(x, n)
         assert _bytes_equal(T.linear_q(xq, xs, w, ws, ws_w4), want), m
+
+
+@gpu
+def test_a_path_linear_keeps_w4_weight_scales_of_its_row_major_ones(dev, monkeypatch):
+    """`LinearBase.process_weights_after_loading` on a native MXFP8 1x32 weight
+    the path asked w4 scales of (`want_w4_scales`): `weight_scale_w4` is
+    `shuffle_scale` of the loaded row-major scales, taken before they are
+    shuffled in place for the group32 GEMM."""
+    from aiter import dtypes
+    from aiter.ops.shuffle import shuffle_mxfp8_bpreshuffle_scale, shuffle_scale
+    from torch import nn
+
+    import atom.model_ops.linear as linear_mod
+
+    n, k = 256, 512
+    g = torch.Generator(device=dev).manual_seed(0)
+    codes = torch.randint(100, 140, (n, k // 32), device=dev, generator=g)
+    scale = codes.to(torch.uint8).view(torch.float8_e8m0fnu)
+    buffers = {}
+    layer = SimpleNamespace(
+        weight=nn.Parameter(
+            torch.zeros(n, k, dtype=_FP8, device=dev), requires_grad=False
+        ),
+        weight_scale=nn.Parameter(scale.clone(), requires_grad=False),
+        native_a8_group_rows=1,
+        runs_bf16=False,
+        quant_type=None,
+        params_dtype=dtypes.fp8,
+        needs_preshuffled_weight=True,
+        register_buffer=lambda name, t, persistent=True: buffers.update({name: t}),
+    )
+    T.want_w4_scales(layer)
+    # The weight's own shuffle is not what is under test.
+    monkeypatch.setattr(linear_mod, "shuffle_weights", lambda *a, **k: None)
+    linear_mod.LinearBase.process_weights_after_loading(layer)
+    assert torch.equal(
+        buffers["weight_scale_w4"].view(torch.uint8),
+        shuffle_scale(scale).view(-1).view(torch.uint8),
+    )
+    assert torch.equal(
+        layer.weight_scale.data.view(torch.uint8),
+        shuffle_mxfp8_bpreshuffle_scale(scale).view(torch.uint8),
+    )
 
 
 @gpu
