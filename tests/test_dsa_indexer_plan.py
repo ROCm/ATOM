@@ -18,7 +18,9 @@ from atom.model_ops.indexer.layout import (
     fp4_scale_byte,
 )
 from atom.mono.dsa_indexer.build import (
+    DC1_DEFAULT,
     IxBuild,
+    dc1_default,
     dual_score_resources_fit,
     local_step_symbol,
     unfit,
@@ -59,6 +61,17 @@ def _shape(q_lora=2048, cache="fp8", *, block_rows=None, rope_dim=None):
         (64 if q_lora == 2048 else 0) if rope_dim is None else rope_dim,
         cache_layout=MFMA if cache == "fp4" else PRESHUFFLE,
     )
+
+
+def test_kernel_options_only_on_the_indexer_they_were_checked_on():
+    """The DC1 options were checked bitwise on Kimi-K3.1's indexer only."""
+    assert DC1_DEFAULT
+    assert dc1_default(_shape(1536, "fp4")) == DC1_DEFAULT
+    glm52 = _shape()  # Q LoRA 2048, RoPE 64, FP8 cache, 128-row blocks
+    assert not unsupported(glm52)
+    assert dc1_default(glm52) == 0
+    # Kimi's numbers with an FP8 index cache were not checked either
+    assert dc1_default(_shape(1536)) == 0
 
 
 @pytest.mark.parametrize("interleave", [1, REPLICA_INTERLEAVE])
