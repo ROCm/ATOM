@@ -54,6 +54,8 @@ logger = logging.getLogger("atom")
 
 # Also its name in /proc, which threads it starts keep unless they name their own.
 THREAD_NAME = "AtomGrpcServer"
+# The shortest interval at which a client may ping a connection carrying no data.
+MIN_PING_INTERVAL_MS = 10_000
 # The SamplingParams fields a chat's structured output sets.
 STRUCTURED_FIELDS = frames.STRUCTURED_FIELDS
 # Sampling's optional fields: CompletionRequest's defaults stand for absent ones.
@@ -634,6 +636,17 @@ async def _serve(address: str, servicer: AtomEngineServicer, listening: Future) 
     # Without SO_REUSEPORT a second server on the port fails, not shares it; a long
     # prompt's Generate or a Session's SubmitBatch may pass gRPC's default 4 MiB.
     options = [("grpc.so_reuseport", 0), ("grpc.max_receive_message_length", -1)]
+    # A client may ping a connection that carries no data: atomesh's does every 30 s,
+    # while a Session's requests wait on a long prefill or a rail's first registration,
+    # and while it has no call open at all. gRPC core's server defaults allow such a
+    # ping every 5 minutes, and none without a call, and answer the third one out of
+    # order with GOAWAY "too_many_pings", which ends every call on the connection: the
+    # Session and all its requests. A client pinging faster than the interval is
+    # still disconnected (the default two strikes).
+    options += [
+        ("grpc.http2.min_ping_interval_without_data_ms", MIN_PING_INTERVAL_MS),
+        ("grpc.keepalive_permit_without_calls", 1),
+    ]
     try:
         server = grpc.aio.server(options=options)
         pb_grpc.add_AtomEngineServicer_to_server(servicer, server)
