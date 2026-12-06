@@ -887,6 +887,10 @@ class Scheduler:
     # whose media its prefill kept cannot, and is finished instead.
     can_recompute_prompts = True
     pd_admission: PdAdmissionController | None = None
+    # Whether this scheduler's KV event stream carries the routing events
+    # (`ATOM_KV_EVENTS_BACKLOG`, `ATOM_KV_EVENTS_REUSE`); set in `__init__`.
+    publishes_backlog = False
+    publishes_reuse = False
 
     def __init__(
         self,
@@ -1198,6 +1202,18 @@ class Scheduler:
                 publisher_kind="null",
                 endpoint="",
             )
+        # The ATOM-only routing events, where a publisher carries them: this
+        # rank's prefill backlog (`EngineCore._report_prefill_backlog`) and each
+        # request's actual prefix reuse (`_note_dp_reuse`).
+        routing_on = kv_events_on and not pp_rank and kv_events_cfg.publisher != "null"
+        self.publishes_backlog = bool(
+            routing_on and getattr(kv_events_cfg, "backlog", False)
+        )
+        self.publishes_reuse = bool(
+            routing_on and getattr(kv_events_cfg, "reuse", False)
+        )
+        # `PrefixReuse` events since the last publish.
+        self._reuse_events: list = []
 
         # Set by EngineCore for cross-DP alignment or opt-in TP decode protection.
         self.prefill_delayer: PrefillDelayer | None = None
@@ -2063,10 +2079,40 @@ class Scheduler:
     def publish_kv_events(self) -> None:
         """Drain BlockManager's event log and publish as one EventBatch. Called
         by EngineCore at the end of each scheduler step. No-op when events are
-        disabled (NullEventPublisher swallows the publish call)."""
+        disabled (NullEventPublisher swallows the publish call). The step's
+        `PrefixReuse` events ride in the same batch."""
         events = self.block_manager.take_events()
+        if getattr(self, "publishes_reuse", False) and self._reuse_events:
+            events = events + self._reuse_events
+            self._reuse_events = []
         if events:
             self.kv_event_publisher.publish(events)
+
+    def publish_prefix_reuse(self) -> None:
+        """Publish the `PrefixReuse` events of the requests whose prefill this
+        step started, as a batch of their own. Called by EngineCore before the
+        step's outputs are queued; `publish_kv_events` sends what is left."""
+        events = self._reuse_events
+        if events:
+            self._reuse_events = []
+            self.kv_event_publisher.publish(events)
+
+    def publish_prefill_backlog(self, left: int, ingested: int, recent_ids) -> None:
+        """Publish this rank's prefill backlog snapshot (`PrefillBacklog`) as a
+        batch of its own: `left` tokens still to prefill, `ingested` requests
+        taken from the input queue so far, the last of them `recent_ids`."""
+        from atom.distributed.kv_events import PrefillBacklog
+
+        self.kv_event_publisher.publish(
+            [
+                PrefillBacklog(
+                    left=int(left),
+                    ingested=int(ingested),
+                    recent_ids=list(recent_ids),
+                    waiting=len(self.waiting),
+                )
+            ]
+        )
 
     def shutdown_kv_events(self) -> None:
         """Tear down the publisher background thread and ZMQ socket. Called
@@ -4671,12 +4717,26 @@ class Scheduler:
         router drops index entries this rank did not find
         (`ShareCacheRouter.note_reuse`)."""
         est = seq.dp_est_cached_tokens
+        publish = getattr(self, "publishes_reuse", False) and not seq.reuse_published
+        if not (est or publish):
+            return
+        # `_resume_prefill` rewound `num_cached_tokens` to the replay start;
+        # the hit itself is where the replay ends.
+        hit = seq.replay.until if seq.replay is not None else seq.num_cached_tokens
         if est:
             seq.dp_est_cached_tokens = 0
-            # `_resume_prefill` rewound `num_cached_tokens` to the replay start;
-            # the hit itself is where the replay ends.
-            hit = seq.replay.until if seq.replay is not None else seq.num_cached_tokens
             self.dp_reuse_reports.append((seq.id, int(hit)))
+        if publish:
+            # For a router that placed the request itself (`PrefixReuse`), once
+            # per request, whatever this engine's own routing estimated.
+            seq.reuse_published = True
+            from atom.distributed.kv_events import PrefixReuse, routed_request_id
+
+            request_id = routed_request_id(seq)
+            if request_id is not None:
+                self._reuse_events.append(
+                    PrefixReuse(request_id=request_id, reused=int(hit))
+                )
 
     def _allocate_prefill_draft_lookahead(self, seq: Sequence) -> None:
         """Allocate the blocks past the prompt that its draft round writes.

@@ -474,6 +474,8 @@ class AtomEngineServicer(pb_grpc.AtomEngineServicer):
             session.abandon(submission, preprocessing)
             return
         submission.seq = seq
+        # The id its router follows it by in the routing events (kv_events).
+        seq.routed_request_id = request.request_id
         api._validate_sequence_context_length(seq, params)
         try:
             await api._submit_engine_requests([seq])

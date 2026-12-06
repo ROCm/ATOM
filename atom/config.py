@@ -1689,6 +1689,24 @@ class KVEventsConfig:
     # enabled. Each entry can be sizable (includes token_ids), so tune per the
     # expected event rate and memory budget.
     replay_buffer_steps: int = 10_000
+    # What the stream carries: block events (vLLM-compatible), each rank's
+    # prefill backlog snapshot (`PrefillBacklog`) and each request's actual
+    # prefix reuse (`PrefixReuse`). The last two are ATOM-only.
+    blocks: bool = True
+    backlog: bool = False
+    reuse: bool = False
+
+    def kinds(self) -> list[str]:
+        """The event kinds the stream carries, as `/kv_event_sources` names them."""
+        return [
+            name
+            for name, on in (
+                ("blocks", self.blocks),
+                ("backlog", self.backlog),
+                ("reuse", self.reuse),
+            )
+            if on
+        ]
 
     @classmethod
     def from_env(cls) -> "KVEventsConfig":
@@ -1704,6 +1722,9 @@ class KVEventsConfig:
             hwm=envs.ATOM_KV_EVENTS_HWM,
             buffer_steps=envs.ATOM_KV_EVENTS_BUFFER_STEPS,
             replay_buffer_steps=envs.ATOM_KV_EVENTS_REPLAY_BUFFER_STEPS,
+            blocks=envs.ATOM_KV_EVENTS_BLOCKS,
+            backlog=envs.ATOM_KV_EVENTS_BACKLOG,
+            reuse=envs.ATOM_KV_EVENTS_REUSE,
         )
 
 

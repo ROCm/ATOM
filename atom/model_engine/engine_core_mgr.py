@@ -192,8 +192,9 @@ def kv_event_sources(config) -> dict[str, dict[str, Any]]:
     keyed by the global DP rank its publisher binds for: the endpoint after the
     per-rank offset (a wildcard host stays a wildcard), the topic, the tokens
     per hashed block, the replay endpoint, offset alike, when replay is on, and
-    the Mooncake Store the ranks offload to, if any. Empty with events off or
-    the null publisher."""
+    the Mooncake Store the ranks offload to, if any. A stream that carries
+    anything but block events alone names its kinds under `events` (`blocks`,
+    `backlog`, `reuse`). Empty with events off or the null publisher."""
     events = config.kv_events_config
     if not events.enable or events.publisher == "null":
         return {}
@@ -203,6 +204,7 @@ def kv_event_sources(config) -> dict[str, dict[str, Any]]:
         config.kv_cache_block_size, config.decode_context_parallel_size
     )
     offload = offload_report(config)
+    kinds = events.kinds() if hasattr(events, "kinds") else ["blocks"]
     sources = {}
     for rank, _ in iter_dp_rank_assignments(config):
         source = {
@@ -214,6 +216,8 @@ def kv_event_sources(config) -> dict[str, dict[str, Any]]:
             source["replay_endpoint"] = offset_endpoint(events.replay_endpoint, rank)
         if offload is not None:
             source["offload"] = offload
+        if kinds != ["blocks"]:
+            source["events"] = kinds
         sources[str(rank)] = source
     return sources
 

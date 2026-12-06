@@ -99,9 +99,49 @@ class BlockTransferred(KVCacheEvent):
     group_idx: int | None = None
 
 
+class PrefillBacklog(KVCacheEvent):
+    """What this rank still has to prefill, for a router that balances on it.
+
+    A snapshot, not a change: the newest one replaces every earlier one, so a
+    lost batch costs nothing once the next arrives. `left` is the number the
+    rank reports to its CoreManager (`prefill_backlog`). `recent_ids` are the
+    ids (`routed_request_id`) of the last requests the rank took from its input
+    queue, oldest first: a request a router sent before one of them is counted
+    in `left`, one it sent after is not yet.
+    ATOM-only, off unless `ATOM_KV_EVENTS_BACKLOG=1` — strict vLLM consumers
+    should narrow the union to exclude it.
+    """
+
+    left: int
+    ingested: int
+    recent_ids: list[str]
+    waiting: int = 0
+
+
+class PrefixReuse(KVCacheEvent):
+    """How much of its prompt a request reused when its prefill started.
+
+    Published once per request, for a router that placed it on an estimated
+    prefix and drops the estimate the rank did not find. `request_id` is the
+    id its router knows it by (`routed_request_id`); `reused` counts prompt
+    tokens that were not computed (device hit plus what a tier loaded).
+    ATOM-only, off unless `ATOM_KV_EVENTS_REUSE=1`.
+    """
+
+    request_id: str
+    reused: int
+
+
 # Union of all events. Subscribers that only know the vLLM-compatible subset
 # should narrow this to `BlockStored | BlockRemoved | AllBlocksCleared`.
-EventType = BlockStored | BlockRemoved | AllBlocksCleared | BlockTransferred
+EventType = (
+    BlockStored
+    | BlockRemoved
+    | AllBlocksCleared
+    | BlockTransferred
+    | PrefillBacklog
+    | PrefixReuse
+)
 
 
 class EventBatch(
@@ -559,3 +599,14 @@ def make_publisher(
         publisher.publish([AllBlocksCleared()])
         return publisher
     raise ValueError(f"unknown KV event publisher: {publisher_kind!r}")
+
+
+def routed_request_id(seq) -> str | None:
+    """The id the router that placed `seq` knows it by, for the routing events
+    (`PrefillBacklog.recent_ids`, `PrefixReuse.request_id`): the one a gRPC
+    Session's request came with (`Sequence.routed_request_id`; a Session's
+    sequences carry no `external_request_id`), else the request's own."""
+    request_id = getattr(seq, "routed_request_id", None)
+    if request_id is None:
+        request_id = getattr(seq, "external_request_id", None)
+    return None if request_id is None else str(request_id)

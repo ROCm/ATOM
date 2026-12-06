@@ -6,6 +6,7 @@ import pickle
 import queue
 import threading
 import time
+from collections import deque
 from contextlib import ExitStack
 
 import torch
@@ -136,6 +137,15 @@ class EngineCore:
     # Whether the engine reports its prefill backlog to the CoreManager
     # (`share_cache` routing); the data-parallel engine turns it on.
     _report_backlog = False
+
+    @property
+    def _publish_backlog(self) -> bool:
+        """Whether the engine publishes its prefill backlog on the KV event
+        stream, for a router that picks the rank itself
+        (`ATOM_KV_EVENTS_BACKLOG`). The scheduler owns the publisher and decides."""
+        scheduler = getattr(self, "scheduler", None)
+        return getattr(scheduler, "publishes_backlog", False) is True
+
     # Objects called around every step: `before_schedule()` ahead of
     # `schedule()`, `on_forward_done(seconds)` after a real forward or a DP
     # dummy forward (`atom.kv_transfer.engine_step_hooks`). None by default.
@@ -148,6 +158,12 @@ class EngineCore:
         self._ingested_seqs = 0
         self._last_backlog_report: tuple[int, int] | None = None
         self._next_backlog_report = 0.0
+        # The backlog snapshot last published (`PrefillBacklog`), when it is
+        # republished unchanged, and the ids of the last requests taken from
+        # the input queue, which tell a router what the snapshot already counts.
+        self._last_backlog_event: tuple[int, int] | None = None
+        self._next_backlog_refresh = 0.0
+        self._recent_request_ids: deque = deque(maxlen=self.BACKLOG_EVENT_RECENT_IDS)
         # Set by every input put and worker KV output: wakes a waiting busy loop.
         self._wake_event = threading.Event()
         self.input_queue = queue.Queue[Sequence]()
@@ -607,6 +623,8 @@ class EngineCore:
                 shutdown = shutdown or self.pull_and_process_input_queue()
                 if shutdown:
                     break
+                if getattr(self, "_publish_backlog", False):
+                    self._report_prefill_backlog(time.monotonic())
                 if self._is_engine_held():
                     # An RL rollout parks the weights for minutes. No forward
                     # can run meanwhile, so the window must not be charged.
@@ -763,6 +781,14 @@ class EngineCore:
         if self._report_backlog:
             # Ahead of this step's outputs, which complete or release placements.
             flush_dp_reuse(self.scheduler, self.output_queue)
+        elif getattr(self, "_publish_backlog", False):
+            # A router's estimates (`_note_routed_requests`) are answered on the
+            # KV event stream; no CoreManager takes these.
+            self.scheduler.dp_reuse_reports.clear()
+        if getattr(self.scheduler, "publishes_reuse", False) is True:
+            # Likewise ahead of the outputs: the router that placed a request
+            # reads its reuse before the request's prefill completes.
+            self.scheduler.publish_prefix_reuse()
         # Pass stream_output_queue to postprocess for streaming callbacks
         finished_seqs = self.scheduler.postprocess(
             seqs,
@@ -970,6 +996,8 @@ class EngineCore:
             logger.debug(f"{self.label}: put {len(recv_reqs)} reqs to scheduler")
             self.scheduler.extend(recv_reqs)
             self._ingested_seqs += len(recv_reqs)
+            if getattr(self, "_publish_backlog", False):
+                self._note_routed_requests(recv_reqs)
         self._apply_prefix_credit_updates(credit_updates)
         return False
 
@@ -981,10 +1009,33 @@ class EngineCore:
             self.output_queue.put_nowait(("PREFILL_BACKLOG", (*report, credit_updates)))
             self._last_backlog_report = report
 
+    def _note_routed_requests(self, seqs) -> None:
+        """Requests a router placed on this rank itself, for the backlog this
+        rank publishes: their ids, by which the router tells what a snapshot
+        counts, and the router's estimate of each one's cached prefix
+        (`kv_transfer_params["est_cached_tokens"]`), which stands for the
+        request while it waits, as the CoreManager's does for the requests it
+        routes (`dp_est_cached_tokens`)."""
+        from atom.distributed.kv_events import routed_request_id
+
+        for seq in seqs:
+            request_id = routed_request_id(seq)
+            if request_id is not None:
+                self._recent_request_ids.append(request_id)
+            params = getattr(seq, "kv_transfer_params", None)
+            est = params.get("est_cached_tokens") if isinstance(params, dict) else None
+            if isinstance(est, int) and est > 0 and not seq.dp_est_cached_tokens:
+                seq.dp_est_cached_tokens = min(est, max(0, seq.num_tokens - 1))
+
     # How often the backlog is recomputed: the walk runs on the engine thread
     # every DP rank waits for, and between two reports the CoreManager adds the
     # charges of the requests it sent since.
     BACKLOG_REPORT_INTERVAL_S = 0.01
+    # A published snapshot that did not change is sent again this often: the
+    # stream may lose a batch, and the next one then corrects the subscriber.
+    BACKLOG_EVENT_REFRESH_S = 1.0
+    # How many of the last ingested request ids a snapshot names.
+    BACKLOG_EVENT_RECENT_IDS = 8
 
     def _report_prefill_backlog(self, now: float) -> None:
         """Push (seqs ingested, prefill tokens still to compute) when it changed,
@@ -994,15 +1045,29 @@ class EngineCore:
         has left to prefill (`Scheduler.pending_prefill_tokens`). A running seq
         that has produced tokens is decoding and counts nothing; a preempted one
         waits to prefill again and counts what it must recompute.
+
+        With `ATOM_KV_EVENTS_BACKLOG` the same pair is also published on the KV
+        event stream (`PrefillBacklog`), for a router that picks the rank.
         """
         if now < self._next_backlog_report:
             return
         self._next_backlog_report = now + self.BACKLOG_REPORT_INTERVAL_S
         backlog = prefill_backlog(self.scheduler)
         report = (self._ingested_seqs, backlog)
-        if report != self._last_backlog_report:
+        publishes = getattr(self, "_publish_backlog", False)
+        # Called for the CoreManager unless only the stream takes the report.
+        to_manager = self._report_backlog or not publishes
+        if to_manager and report != self._last_backlog_report:
             self._last_backlog_report = report
             self.output_queue.put_nowait(("PREFILL_BACKLOG", (*report, ())))
+        if publishes and (
+            report != self._last_backlog_event or now >= self._next_backlog_refresh
+        ):
+            self._last_backlog_event = report
+            self._next_backlog_refresh = now + self.BACKLOG_EVENT_REFRESH_S
+            self.scheduler.publish_prefill_backlog(
+                backlog, self._ingested_seqs, self._recent_request_ids
+            )
 
     def _offer_tier_lookups(self, reqs) -> None:
         """Let an offload connector start tier lookups for arrived requests.
@@ -1253,7 +1318,7 @@ class DPEngineCoreProc(EngineCore):
                     self.utility_handler.push_metrics()
                 self.scheduler.heartbeat_throughput(now)
                 shutdown = shutdown or self.pull_and_process_input_queue()
-                if self._report_backlog:
+                if self._report_backlog or getattr(self, "_publish_backlog", False):
                     self._report_prefill_backlog(time.monotonic())
                 local_held = (
                     self._is_rl_weights_offloaded

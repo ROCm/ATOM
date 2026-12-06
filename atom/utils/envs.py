@@ -1418,6 +1418,14 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "ATOM_KV_EVENTS_BUFFER_STEPS": lambda: int(
         os.getenv("ATOM_KV_EVENTS_BUFFER_STEPS", "10000") or "10000"
     ),
+    # What the publisher carries. Block events (the vLLM-compatible stream) are
+    # on by default; the two ATOM-only kinds below are for a router that picks
+    # the rank itself: each rank's prefill backlog snapshot, and how much of its
+    # prompt each request reused. `BLOCKS=0` with `BACKLOG=1` publishes the
+    # snapshots alone, at none of the block events' cost.
+    "ATOM_KV_EVENTS_BLOCKS": lambda: os.getenv("ATOM_KV_EVENTS_BLOCKS", "1") == "1",
+    "ATOM_KV_EVENTS_BACKLOG": lambda: os.getenv("ATOM_KV_EVENTS_BACKLOG", "0") == "1",
+    "ATOM_KV_EVENTS_REUSE": lambda: os.getenv("ATOM_KV_EVENTS_REUSE", "0") == "1",
     # Force-skip the draft-model forward in eagle/MTP propose() and return
     # sentinel draft token ids (int max) so rejection_sampler rejects all
     # speculative tokens. Used to reproduce 100% rejection behavior — the

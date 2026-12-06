@@ -1145,6 +1145,28 @@ def _preprocessed_prompt(serve, request):
     return prompt
 
 
+def test_a_session_request_reaches_the_engine_under_its_routers_id(serve):
+    """The routing events of its rank (kv_events) name it by the id it came with."""
+    engine = FakeEngine([([5], "eos")])
+    servicer = serve(engine)
+    session = servicer.sessions.open()
+    add, seen = engine.core_mgr.add_request, []
+
+    def add_request(seqs):  # what each seq carries as the engine takes it
+        seen.extend(getattr(seq, "routed_request_id", None) for seq in seqs)
+        add(seqs)
+
+    engine.core_mgr.add_request = add_request
+
+    async def submitted():
+        await _submitting(servicer, session, replace(_submit(), request_id="req-7"))
+        for _ in range(5):
+            await asyncio.sleep(0)
+
+    asyncio.run(submitted())
+    assert seen == ["req-7"]
+
+
 def test_the_routers_hash_chain_reaches_preprocess_with_its_prompt(serve):
     request = _chained([7, 8, 9, 10, 11])
     prompt = _preprocessed_prompt(serve, request)

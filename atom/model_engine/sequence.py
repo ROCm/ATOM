@@ -498,6 +498,12 @@ class Sequence:
         # Prefix tokens `share_cache` routing credited this request when it
         # placed it, until its rank reports what it really reused.
         self.dp_est_cached_tokens = 0
+        # Whether its actual reuse was published for the router that placed it
+        # (`PrefixReuse`, `ATOM_KV_EVENTS_REUSE`): once per request.
+        self.reuse_published = False
+        # The id its router sent it under, when that is not `external_request_id`
+        # (a gRPC Session's requests): the routing events name it by this.
+        self.routed_request_id = None
         self.temperature = sampling_params.temperature
         self.top_k = sampling_params.top_k
         self.top_p = sampling_params.top_p

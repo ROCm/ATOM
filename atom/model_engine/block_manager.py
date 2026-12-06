@@ -291,7 +291,10 @@ class BlockManager:
         )
 
         kv_events = getattr(config, "kv_events_config", None)
-        self._events_enabled: bool = bool(kv_events and kv_events.enable)
+        # A stream that carries only routing events (`blocks` off) records none.
+        self._events_enabled: bool = bool(
+            kv_events and kv_events.enable and getattr(kv_events, "blocks", True)
+        )
         self._event_log: list[KVCacheEvent] | None = (
             [] if self._events_enabled else None
         )
