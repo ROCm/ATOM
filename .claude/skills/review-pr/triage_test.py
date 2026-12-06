@@ -1,10 +1,11 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
 # Copyright (c) 2026 ATOM Project Contributors
-"""triage.py's inputs are git's, never pr.diff, and what it says about a PR's imports
-and comments is what `ast` and `tokenize` decide, on the hostile fixture
-(testdata/scoped_pr.py --hostile: a space, a non-ASCII name, a directory that became a
-file, a rename, a deletion and a symbolic link)."""
+"""triage.py's inputs are git's, never pr.diff; its families are FAMILIES' rows for the
+kinds of path a PR changes, never what a file's text says; and what it says about a PR's
+imports is what `ast` decides, on the hostile fixture (testdata/scoped_pr.py --hostile: a
+space, a non-ASCII name, a directory that became a file, a rename, a deletion and a
+symbolic link)."""
 
 import json
 import pathlib
@@ -60,8 +61,8 @@ def test_triage_artifacts_do_not_depend_on_pr_diff(hostile):
 
 
 def test_the_hostile_pr_is_read_whole(hostile):
-    """What the closing test compares is not empty: every file is tiered, the new comment
-    derives N6, and the import of a module that exists nowhere is reported."""
+    """What the closing test compares is not empty: every file is tiered, its product
+    files derive N6, and the import of a module that exists nowhere is reported."""
     work, run = hostile
     out = run()
     facts = json.loads(out["rules.json"])
@@ -75,7 +76,7 @@ def test_the_hostile_pr_is_read_whole(hostile):
         "link.py",
         ".gitattributes",
     }
-    assert "N6" in facts["rules"] and "self-described-workaround" in facts["families"]
+    assert "N6" in facts["rules"] and "workaround-not-root-fix" in facts["families"]
     symbols = out["symbols.txt"].decode()
     assert (
         "UNRESOLVED-IMPORT: module 'atom.does_not_exist' is not in the merged tree"
@@ -191,31 +192,26 @@ def test_a_pr_that_does_not_merge_is_not_checked(tmp_path):
     assert got.startswith("NOT CHECKED: git did not merge") and "UNRESOLVED" not in got
 
 
+def families_of(*paths):
+    """The families derive gives a PR changing `paths`."""
+    return [name for name, _ in triage.derive({p: {"added": 1} for p in paths})]
+
+
 @pytest.mark.parametrize(
-    "base, head, n6",
+    "head, path, n6",
     [
-        ("x = 1\n", "x = 1  # a workaround for now\n", True),
-        ("x = 1  # temporary\n", "y = 2\nx = 1  # temporary\n", False),  # not new
-        ("x = 1\n", 'x = "# hack in a string, no comment"\n', False),
-        ("x = 1\n", "x = 1\n# TEMPORARY until the fix lands\n", True),
+        ("x = 1  # a workaround for now\n", "atom/m.py", True),
+        ("x = 2\n", "atom/m.py", True),  # an unlabelled workaround is asked about too
+        ("x = 2\n", ".claude/skills/x/m.py", True),
+        ("# a workaround for now\n", "tests/test_m.py", False),
+        ("# a workaround for now\n", "docs/x.md", False),
     ],
 )
-@pytest.mark.parametrize(
-    "path, scanned", [("atom/m.py", True), (".claude/skills/x/m.py", False)]
-)
-def test_n6_is_a_new_comment_in_python(tmp_path, base, head, n6, path, scanned):
-    """A comment tokenize reads, new at head, outside this skill's own source."""
-    work = scoped_pr.scoped_trees(tmp_path, {path: base}, {path: head})
-    facts = json.loads((work / "rules.json").read_text(encoding="utf-8"))
-    assert ("N6" in facts["rules"]) is (n6 and scanned)
-
-
-def test_n6_reads_no_prose(tmp_path):
-    """A doc or the skill's own prose saying "workaround" is no comment in code."""
-    files = {"docs/x.md": "# a workaround for now\n", "atom/m.py": "x = 2\n"}
-    work = scoped_pr.scoped_trees(tmp_path, {p: "a\n" for p in files}, files)
-    facts = json.loads((work / "rules.json").read_text(encoding="utf-8"))
-    assert "N6" not in facts["rules"]
+def test_n6_is_asked_of_every_product_change(tmp_path, head, path, n6):
+    """N6 is derived for every product file, whatever its comments say, and for no test
+    or prose: whether a change stops at the symptom is the reviewer's to judge."""
+    facts = facts_of(tmp_path, {path: "a\n"}, {path: head})
+    assert ("N6" in facts["rules"]) is n6
 
 
 def test_expand_reads_the_rules_rules_json_names(tmp_path):
@@ -240,19 +236,27 @@ def test_expand_reads_the_rules_rules_json_names(tmp_path):
 
 
 @pytest.mark.parametrize(
-    "path, fires",
+    "path, t1, t8",
     [
-        ("atom/model_ops/k.py", True),
-        ("tests/test_k.py", False),
-        ("atom/ops/tests/test_k.py", False),
-        ("atom/ops/test_k.py", False),
-        ("atom/configs/k.py", False),
+        ("atom/model_ops/v4_kernels/k.py", True, True),
+        # A kernel outside the directories a list once named (hostile12: T8 missed it).
+        ("atom/model_ops/triton_mrope.py", True, True),
+        ("atom/kv_transfer/disaggregation/gather_kernels.py", True, True),
+        ("atom/configs/k.py", True, True),
+        ("atom/ops/test_k.py", True, False),
+        ("atom/ops/tests/k.py", True, False),
+        ("atom/model_ops/k.cu", False, False),
+        ("scripts/k.py", False, False),
+        ("tests/test_k.py", False, False),
     ],
 )
-def test_a_launch_knob_in_a_test_is_no_hardcoded_knob(path, fires):
-    """T8's test exemption is _atom_triage's test kind, wherever the test lives."""
-    files = {path: {"add": ["    num_warps = 4"]}}
-    assert triage.hardcoded_launch_knob(files) is fires
+def test_the_triton_families_are_every_python_file_under_atom(path, t1, t8):
+    """T1 T3 T6 for any Python file under atom/ (180 on main hold a Triton kernel, in no
+    directory list); T8 for the product ones -- a test pins a knob on purpose."""
+    got = families_of(path)
+    assert ("triton-mask-bounds" in got) is t1
+    assert ("triton-launch-cfg" in got) is t1 and ("triton-grid-map" in got) is t1
+    assert ("triton-launch-knob-hardcoded" in got) is t8
 
 
 def facts_of(tmp_path, base, head):
@@ -303,57 +307,100 @@ def test_j1_is_derived_from_the_path_alone(tmp_path, path, line, j1):
 
 
 @pytest.mark.parametrize(
-    "base, head, fp8",
+    "base, head",
     [
-        ("x = cast(y, fp8)\nz = 1\n", "z = 1\nx = cast(y, fp8)\n", False),
-        ("z = 1\n", "z = 1\nx = cast(y, fp8)\n", True),
-        ("x = cast(y, fp8)\n", "x = cast(y, fp8)\nx = cast(y, fp8)\n", True),
+        ("x = cast(y, fp8)\nz = 1\n", "z = 1\nx = cast(y, fp8)\n"),  # a line moved
+        ("z = 1\n", "z = 2\n"),  # no fp8 token at all
+        (
+            '"""os.getenv("MONO_X")"""\n',
+            'x = getenv("MONO_X")\n',
+        ),  # docstring / bare call
     ],
 )
-def test_added_lines_are_the_heads_lines_the_base_does_not_hold(
-    tmp_path, base, head, fp8
-):
-    """A content family reads the lines of the head's blob the base's blob does not
-    hold as often: a line moved is not added, a second copy is."""
-    path = "atom/k.py"
-    facts = facts_of(tmp_path, {path: base}, {path: head})
-    assert ("fp8-quant" in facts["families"]) is fp8
+def test_no_files_text_decides_a_family(tmp_path, base, head):
+    """The families are the path's: what a file's lines say -- a token moved, absent, in a
+    docstring, or reached through another name -- derives nothing more or less
+    (hostile12: a moved `.item()` lost G2, a renamed file's old text derived aiter-dep).
+    """
+    paths = ("atom/model_engine/model_runner.py", "atom/model_engine/scheduler.py")
+    got = facts_of(tmp_path, {p: base for p in paths}, {p: head for p in paths})
+    want = {"fp8-quant", "cpu-gpu-sync", "atom-env-var-outside-registry", "aiter-dep"}
+    assert want <= set(got["families"])
+    assert got["families"] == families_of(*paths)
 
 
-MAPPED = """
-def derive(files):
-    # hit("ghost", "Z9")
-    s = 'hit("ghost2", "Z8")'
-    hit("real", "A1")
-    hit(name, "Z7")
-    for fam in helper(add):
-        hit(*fam)
+def test_derive_emits_the_table_rows_in_order_and_mapping_renders_the_table():
+    """derive looks every family up in FAMILIES, nothing else; MAPPING.md is that table
+    (hostile12: a family named by an expression, or one call deeper, left the mapping).
+    """
+    every = families_of(
+        "atom/config.py",
+        "atom/model_ops/attentions/x.py",
+        "atom/plugin/vllm/x.py",
+        "atom/kv_transfer/offload/x.py",
+        "atom/mesh/src/x.rs",
+        "atom/entrypoints/openai/x.py",
+        "atom/mono/x.py",
+        "atom/model_engine/model_runner.py",
+        "atom/model_engine/state_pool.py",
+        "atom/utils/envs.py",
+        "atom/models/a.py",
+        "atom/models/b.py",
+        "atom/models/c.py",
+        "run.sh",
+        "docs/x.md",
+    )
+    names = [f.name for f in triage.FAMILIES]
+    assert every == names, set(names) - set(every)
+    rendered = [
+        l.split("`")[1]
+        for l in triage.render_mapping().splitlines()
+        if l.startswith("| `")
+    ]
+    assert rendered == [triage.TEXT_ONLY.name] + names
+    assert families_of("docs/x.md", "atom/README.md") == [triage.TEXT_ONLY.name]
 
 
-def helper(add):
-    fams.append(("helped", "T1"))
-
-
-def unused():
-    hit("dead", "X1")
-"""
-
-
-def test_the_mapping_is_the_hit_calls_derive_reaches():
-    """family_mapping reads `hit` calls with ast: in derive and the functions it calls,
-    never a comment, a string, or a function derive does not reach."""
-    assert triage.family_mapping(MAPPED) == [("real", "A1"), ("helped", "T1")]
+def test_every_family_names_a_real_area_and_rules_with_bodies():
+    """A row keyed on an area kind() never gives fires on nothing; every rule a row
+    carries has a body for `expand`."""
+    areas = {name for name, _ in triage._atom_triage.AREAS}
+    areas |= {name for name, _ in triage._atom_triage.NAME_AREAS}
+    for f in (triage.TEXT_ONLY,) + triage.FAMILIES:
+        assert f.area is None or f.area in areas, f
+        assert f.unless <= areas, f
+    rules_md = (HERE / "rules.md").read_text(encoding="utf-8")
+    _, _, missing = triage.expand_rules(triage.ALL_RULES.split(), rules_md)
+    assert missing == []
 
 
 @pytest.mark.parametrize(
-    "add, t1",
+    "paths, hk2",
     [
-        ("v = tl.load(p, mask=(a < b), other=0.0)", True),
-        ("tl.store(out, v)", True),
-        ("v = load(p)", False),
+        (("atom/x.py", "tests/test_x.py", "docs/x.md"), True),
+        (("atom/a/x.py", "atom/b/y.py", "atom/c/z.py"), False),
+        (("atom/x.py", "setup.py", "pyproject.toml"), True),
+        (("atom/x.py", "tests/a.py", "tests/b.py"), False),
     ],
 )
-def test_t1_asks_about_every_triton_load_and_store(add, t1):
-    """T1 is derived for any tl.load / tl.store the diff adds; whether its mask and
-    `other=` are right is the reviewer's to read."""
-    assert (("triton-mask-bounds", "T1") in triage.triton_families(add)) is t1
+def test_scattered_diff_counts_top_level_directories(paths, hk2):
+    """HK2 for three or more top-level directories (kind()'s `top`), a top-level file
+    counting as its own."""
+    assert ("scattered-diff" in families_of(*paths)) is hk2
+
+
+@pytest.mark.parametrize(
+    "paths, n4",
+    [
+        (("atom/models/a.py", "atom/models/b.py", "atom/models/c.py"), True),
+        (("atom/models/a.py", "atom/models/b.py", "atom/model_ops/c.py"), False),
+    ],
+)
+def test_n4_counts_model_files(paths, n4):
+    assert ("repeated-per-model-change" in families_of(*paths)) is n4
+
+
+def test_both_tiers_are_asked_when_both_are_in_the_diff():
+    got = families_of("atom/config.py", "atom/model_ops/moe.py")
+    assert "tier1-every-request" in got and "tier2-shared-op" in got
+    assert "tier2-shared-op" not in families_of("atom/config.py")
