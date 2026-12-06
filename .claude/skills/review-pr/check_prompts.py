@@ -106,19 +106,6 @@ def _constant(path, name):
     return None
 
 
-def _owner_fallback(path):
-    """The login a script falls back to paging: the last operand of the `or` whose
-    first one reads OWNER_OVERRIDE, as `ast` reads it; None when there is none."""
-    for node in ast.walk(ast.parse(path.read_text(encoding="utf-8"))):
-        if not (isinstance(node, ast.BoolOp) and isinstance(node.op, ast.Or)):
-            continue
-        first, last = node.values[0], node.values[-1]
-        named = {c.value for c in ast.walk(first) if isinstance(c, ast.Constant)}
-        if "OWNER_OVERRIDE" in named and isinstance(last, ast.Constant):
-            return last.value
-    return None
-
-
 def _notify_mod():
     import importlib.util
 
@@ -164,8 +151,8 @@ def check_budget_fits(wf):
     return 0
 
 
-def check_owner_fallbacks():
-    """watchdog.py, lost_review.py and queue_gate.py each hardcode their own fallback owner
+def check_owners():
+    """watchdog.py, lost_review.py and queue_gate.py each hardcode the owner they page (OWNER)
     rather than reading _notify.py's table: they exist to speak precisely when the review job (and
     _notify.py with it) never ran at all, so they cannot depend on anything that only works
     inside that job. That duplication is deliberate, but it drifts from that table in silence
@@ -178,7 +165,7 @@ def check_owner_fallbacks():
         ("lost_review.py", "flow"),
         ("queue_gate.py", "env"),
     ):
-        got, default = _owner_fallback(HERE / filename), owners[cls][0]
+        got, default = _constant(HERE / filename, "OWNER"), owners[cls][0]
         if got != default:
             print(
                 f"❌ {filename} pages {got!r}, but OWNERS' {cls} class is {default!r}"
@@ -298,7 +285,7 @@ def main():
                 f"❌ {prompt}: quoted block DRIFTED from SKILL.md — re-copy the section verbatim"
             )
             bad += 1
-    bad += check_owner_fallbacks()
+    bad += check_owners()
     wf, why = _workflow()
     if wf is None:
         _skip("the workflow checks", why)

@@ -59,6 +59,7 @@ def drive(mod, scn):
             rec["posts"].append({"path": path, "body": body["body"], "token": token})
             if scn.get("post_raises"):  # the network lost under the notice
                 raise mod.GitHubError("POST: ConnectionResetError: connection reset")
+            self.last_error_detail = scn.get("post_detail", "")
             return scn.get("post_status", 201)
 
     env = {
@@ -66,7 +67,6 @@ def drive(mod, scn):
         "NOTIFIED": "",
         "PR": "42",
         "GITHUB_REPOSITORY": REPO,
-        "OWNER_OVERRIDE": "",
         "RUN_URL": "https://github.com/ROCm/ATOM/actions/runs/1",
     }
     env.update(scn.get("env", {}))
@@ -145,25 +145,24 @@ CASES = [
         ],
     ),
     (
-        "names the override owner when the repo sets one",
-        {"env": {"OWNER_OVERRIDE": "  gyohuangxin  "}},
-        lambda r: [
-            (
-                len(r["posts"]) == 1 and "@gyohuangxin" in r["posts"][0]["body"],
-                "ignored the override",
-            ),
-            (
-                len(r["posts"]) == 1 and "@zufayu" not in r["posts"][0]["body"],
-                "paged the default too",
-            ),
-        ],
-    ),
-    (
         "still fails the run when the notice cannot be posted",
         {"post_status": 403},
         lambda r: [
             (any("403" in m for m in r["warnings"]), "swallowed the failed post"),
             (r["rc"] == 1, "a token problem would have hidden a lost review entirely"),
+        ],
+    ),
+    (
+        "says what GitHub answered when the notice is rejected",
+        {"post_status": 422, "post_detail": '{"message": "Validation Failed"}'},
+        lambda r: [
+            (
+                any(
+                    '422 -- {"message": "Validation Failed"}' in m
+                    for m in r["warnings"]
+                ),
+                f"the warning dropped GitHub's answer: {r['warnings']}",
+            ),
         ],
     ),
     # hostile23 (repro_notice.py): a notice lost to the network is said, and the run's
@@ -210,10 +209,10 @@ MUTANTS = [
         "still fails the run when the notice cannot be posted",
     ),
     (
-        "the owner override",
-        '(env.get("OWNER_OVERRIDE") or "").strip() or "zufayu"',
-        '"zufayu"',
-        "names the override owner when the repo sets one",
+        "GitHub's answer in the rejected-post warning",
+        '(f" -- {api.last_error_detail}" if api.last_error_detail else "")',
+        '""',
+        "says what GitHub answered when the notice is rejected",
     ),
     (
         "catching a notice that raises",

@@ -110,6 +110,7 @@ def drive(mod, scn):
             rec["posts"].append({"path": path, "body": body["body"], "token": token})
             if scn.get("post_raises"):  # the network lost under the notice
                 raise mod.GitHubError("POST: ConnectionResetError: connection reset")
+            self.last_error_detail = scn.get("post_detail", "")
             return scn.get("post_status", 201)
 
     env = {
@@ -117,7 +118,6 @@ def drive(mod, scn):
         "PR": "42",
         "GITHUB_REPOSITORY": REPO,
         "GITHUB_RUN_ID": str(OWN_RUN),
-        "OWNER_OVERRIDE": "",
     }
     env.update(scn.get("env", {}))
 
@@ -352,20 +352,6 @@ CASES = [
             ),
         ],
     ),
-    (
-        "pages the override owner when the repo sets one",
-        {"self_status": QUEUED_FOREVER, "env": {"OWNER_OVERRIDE": "  gyohuangxin  "}},
-        lambda r: [
-            (
-                len(r["posts"]) == 1 and "@gyohuangxin" in r["posts"][0]["body"],
-                "ignored the override",
-            ),
-            (
-                len(r["posts"]) == 1 and "@zufayu" not in r["posts"][0]["body"],
-                "paged the default owner too",
-            ),
-        ],
-    ),
     # A typo makes the deadline expire before the first poll, firing the alarm on the spot --
     # the false page this job exists to prevent, caused by the workflow rather than the box.
     (
@@ -392,6 +378,23 @@ CASES = [
         lambda r: [
             (any("403" in m for m in r["warnings"]), "swallowed the failed post"),
             (r["rc"] == 1, "a token problem would have hidden a dead runner entirely"),
+        ],
+    ),
+    (
+        "says what GitHub answered when the notice is rejected",
+        {
+            "self_status": QUEUED_FOREVER,
+            "post_status": 422,
+            "post_detail": '{"message": "Validation Failed"}',
+        },
+        lambda r: [
+            (
+                any(
+                    '422 -- {"message": "Validation Failed"}' in m
+                    for m in r["warnings"]
+                ),
+                f"the warning dropped GitHub's answer: {r['warnings']}",
+            ),
         ],
     ),
     # hostile23 sibling sweep: a notice lost to the network is said, and the alarm stands.
@@ -470,10 +473,10 @@ MUTANTS = [
         "still fails the job when posting the notice raises",
     ),
     (
-        "the owner override",
-        '(env.get("OWNER_OVERRIDE") or "").strip() or "zufayu"',
-        '"zufayu"',
-        "pages the override owner when the repo sets one",
+        "GitHub's answer in the rejected-post warning",
+        'f" -- {api.last_error_detail}" if api.last_error_detail else ""',
+        '""',
+        "says what GitHub answered when the notice is rejected",
     ),
 ]
 
@@ -483,6 +486,8 @@ QUEUED_JOB = {
     "status": "queued",
     "labels": ["self-hosted", "atom-bot"],
 }
+# GitHub's answer to a comment it refuses: what the warning has to carry.
+REJECTED = {"message": "Validation Failed", "status": "422"}
 
 
 def shape_checks(mod):
@@ -551,6 +556,17 @@ def transport_checks(mod):
                     _json.loads(self.rfile.read(n) or b"{}"),
                 )
             )
+            if "/issues/422/" in self.path:
+                return self._reply(422, REJECTED)
+            if "/issues/423/" in self.path:
+                # An error status whose body is cut short: Content-Length promises more
+                # than arrives before the connection closes.
+                self.send_response(422)
+                self.send_header("content-length", "100")
+                self.end_headers()
+                self.wfile.write(b'{"me')
+                self.close_connection = True
+                return None
             self._reply(201, {"id": 1})
 
     srv = http.server.HTTPServer(("127.0.0.1", 0), Handler)
@@ -590,6 +606,19 @@ def transport_checks(mod):
             out.append(("a failed read raises rather than returning None", False))
         except mod.GitHubError:
             out.append(("a failed read raises rather than returning None", True))
+        out.append(
+            (
+                "a rejected post returns its status and keeps what GitHub said",
+                api.comment(REPO, 422, "x") == 422
+                and api.last_error_detail == _json.dumps(REJECTED),
+            )
+        )
+        # Its own check: a cut-short error body that escaped would end the suite here.
+        try:
+            cut = api.comment(REPO, 423, "x") == 422 and api.last_error_detail == ""
+        except CASE_ERRORS:
+            cut = False
+        out.append(("a rejected post whose body is cut short still returns 422", cut))
     finally:
         srv.shutdown()
     return out
@@ -635,7 +664,6 @@ def entry_point(src):
             "GITHUB_REPOSITORY": REPO,
             "GITHUB_RUN_ID": str(OWN_RUN),
             "STUCK_MINUTES": "0.0005",
-            "OWNER_OVERRIDE": "",
         }
     )
     try:
@@ -675,7 +703,6 @@ def unreadable_entry_point(src):
             "GITHUB_REPOSITORY": REPO,
             "GITHUB_RUN_ID": str(OWN_RUN),
             "STUCK_MINUTES": "0.0005",
-            "OWNER_OVERRIDE": "",
         }
     )
     out = io.StringIO()

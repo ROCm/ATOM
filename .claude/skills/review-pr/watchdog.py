@@ -13,10 +13,9 @@ single runner is merely busy with another one.
 this on a PR branch -- watchdog_test.py drives it instead, against a fake API and clock.
 
 Usage (from the workflow): python3 .claude/skills/review-pr/watchdog.py
-Reads STUCK_MINUTES, PR, GH_TOKEN, ATOM_BOT_TOKEN, OWNER_OVERRIDE, and the GITHUB_* that
-Actions sets for every step. OWNER_OVERRIDE is read but nothing in the workflow sets it --
-ATOM's injection of it was removed along with the repo-variable override channel (_notify.py's OWNERS
-is now the only map) -- so this always falls back to the hardcoded owner below.
+Reads STUCK_MINUTES, PR, GH_TOKEN, ATOM_BOT_TOKEN, and the GITHUB_* that Actions sets for
+every step. The owner it pages is OWNER below: _notify.py's OWNERS is the only owner map, with
+no repo-variable override, and check_prompts.py keeps OWNER equal to its env class.
 """
 
 import http.client
@@ -36,6 +35,8 @@ WORKFLOW = "atom-review-bot.yml"
 RUNNER_LABEL = "atom-bot"
 POLL_SECONDS = 120
 PAGE = 100
+# Who a stuck review pages: _notify.py's env-class owner (check_prompts.py holds them equal).
+OWNER = "zufayu"
 
 
 class GitHubError(Exception):
@@ -44,8 +45,8 @@ class GitHubError(Exception):
     The one error the client raises, for every way a call can fail outside this code: the
     network (any OSError, urllib's URLError among them), the HTTP exchange itself
     (http.client.HTTPException: a truncated body, a garbled status line), an error status
-    on a read, a body that is not JSON or nests deeper than json parses, and a reply whose shape is not the one the caller
-    reads (see _records). A caller that degrades on GitHub's failures catches exactly this;
+    on a read, a body that is not JSON or nests deeper than json parses, and a reply whose
+    shape is not the one the caller reads (see _records). A caller that degrades on GitHub's failures catches exactly this;
     a KeyError, TypeError or AttributeError out of the caller's own code is not GitHub's
     and is not this.
 
@@ -287,12 +288,11 @@ def run(api, env, sleep=time.sleep, clock=time.monotonic):
         return 0
 
     # Still queued, with no review running anywhere: nothing is listening for this label.
-    owner = (env.get("OWNER_OVERRIDE") or "").strip() or "zufayu"
     shown = int(mins) if float(mins).is_integer() else mins
     # The notice is the page; the failed job is the alarm. A notice that cannot be posted
     # is said, and the job still fails: the error line is never lost with the notice.
     try:
-        status = api.comment(repo, env["PR"], stuck_body(shown, owner))
+        status = api.comment(repo, env["PR"], stuck_body(shown, OWNER))
     except GitHubError as e:
         warning(f"could not post the stuck-review notice: {e}")
     else:

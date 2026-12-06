@@ -13,15 +13,13 @@ one that started and then disappeared.
 
 What lands here is "the job said nothing and the cause is in the log" -- a triage job, not
 necessarily a box problem -- so aiter's workflow pages the FLOW owner here, not the runner
-owner it pages from the watchdog. ATOM's workflow injection for OWNER_OVERRIDE was removed along
-with the repo-variable channel (_notify.py's OWNERS is the only map), so this script's fallback is
-the only owner that is ever paged here; nothing currently populates OWNER_OVERRIDE for any of
-the three scripts that read it.
+owner it pages from the watchdog. That owner is OWNER below: _notify.py's OWNERS is the only
+owner map, with no repo-variable override, and check_prompts.py keeps OWNER equal to its flow
+class.
 
 Usage (from the report job): python3 .claude/skills/review-pr/lost_review.py
-Reads REVIEW_RESULT, NOTIFIED, PR, RUN_URL, GH_TOKEN, ATOM_BOT_TOKEN, OWNER_OVERRIDE and the
-GITHUB_* that Actions sets. OWNER_OVERRIDE is read but nothing in the workflow sets it, so this
-always falls back to the hardcoded owner below.
+Reads REVIEW_RESULT, NOTIFIED, PR, RUN_URL, GH_TOKEN, ATOM_BOT_TOKEN and the GITHUB_* that
+Actions sets.
 """
 
 import os
@@ -31,6 +29,9 @@ import _identity
 
 # A sibling: sys.path[0] is this script's directory.
 from watchdog import GitHub, GitHubError
+
+# Who a lost review pages: _notify.py's flow-class owner (check_prompts.py holds them equal).
+OWNER = "zufayu"
 
 
 def body(result, owner, run_url):
@@ -63,14 +64,13 @@ def run(api, env):
         print(f"::notice::review result {result!r} needs no report")
         return 0
 
-    owner = (env.get("OWNER_OVERRIDE") or "").strip() or "zufayu"
     # A notice that cannot be posted is said, and the run still fails: the error line is
     # never lost with the notice (watchdog.py does the same).
     try:
         status = api.comment(
             env["GITHUB_REPOSITORY"],
             env["PR"],
-            body(result, owner, (env.get("RUN_URL") or "").strip()),
+            body(result, OWNER, (env.get("RUN_URL") or "").strip()),
         )
     except GitHubError as e:
         print(f"::warning::could not post the lost-review notice: {e}")

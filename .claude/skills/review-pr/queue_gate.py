@@ -15,11 +15,10 @@ has been waiting a while means the box is dead or wedged; the two are indistingu
 here and have the same remedy, so the message does not pretend to tell them apart.
 
 Usage (from the gate job): python3 .claude/skills/review-pr/queue_gate.py
-Reads AUTHORIZED, PR, GH_TOKEN, ATOM_BOT_TOKEN, OWNER_OVERRIDE, the tuning below, and the
-GITHUB_* that Actions sets for every step. Writes `ok` to GITHUB_OUTPUT. OWNER_OVERRIDE is read
-but nothing in the workflow sets it -- ATOM's injection of it was removed along with the
-repo-variable override channel (_notify.py's OWNERS is the only map) -- so this always falls back
-to the hardcoded owner below.
+Reads AUTHORIZED, PR, GH_TOKEN, ATOM_BOT_TOKEN, the tuning below, and the GITHUB_* that
+Actions sets for every step. Writes `ok` to GITHUB_OUTPUT. The owner a stopped runner pages is
+OWNER below: _notify.py's OWNERS is the only owner map, with no repo-variable override, and
+check_prompts.py keeps OWNER equal to its env class.
 """
 
 import datetime
@@ -33,6 +32,9 @@ import _identity
 # watchdog.py sits next to this file; sys.path[0] is the script's own directory, so this picks
 # up the sibling rather than any installed package of the same name.
 from watchdog import WORKFLOW, GitHub, GitHubError
+
+# Who a stopped runner pages: _notify.py's env-class owner (check_prompts.py holds them equal).
+OWNER = "zufayu"
 
 AVG_REVIEW_MINUTES = 50  # measured: a full review is about this
 MAX_WAIT_HOURS = 8  # refuse beyond this rather than accept it; see below
@@ -225,9 +227,8 @@ def run(api, env, now=None, sleep=time.sleep):
     # The decision is made; telling the requester is the courtesy. A notice that cannot be
     # posted -- an error status, or GitHubError, where it may even have landed -- never turns
     # the decision around: a refusal whose notice did land must not then run anyway.
-    owner = (env.get("OWNER_OVERRIDE") or "").strip() or "zufayu"
     try:
-        status = api.comment(repo, env["PR"], message(verdict, ahead, eta, owner))
+        status = api.comment(repo, env["PR"], message(verdict, ahead, eta, OWNER))
     except GitHubError as e:
         print(f"::warning::could not post the queue notice: {e}")
     else:

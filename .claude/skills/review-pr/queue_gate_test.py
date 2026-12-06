@@ -230,6 +230,7 @@ def drive(mod, scn):
                 "post_raises"
             ):  # the notice sent, its answer lost on the way back
                 raise mod.GitHubError("POST: ConnectionResetError: connection reset")
+            self.last_error_detail = scn.get("post_detail", "")
             return scn.get("post_status", 201)
 
     if "raw" in scn:
@@ -248,7 +249,6 @@ def drive(mod, scn):
         "PR": "42",
         "GITHUB_REPOSITORY": REPO,
         "GITHUB_RUN_ID": str(OWN_RUN),
-        "OWNER_OVERRIDE": "",
         "GITHUB_OUTPUT": out_path,
     }
     env.update(scn.get("env", {}))
@@ -463,20 +463,6 @@ CASES = [
             (r["gets"] == 0, "called the API for a request it had already refused"),
         ],
     ),
-    (
-        "pages the override owner when the repo sets one",
-        dict(busy(0, 3, waited=45), env={"OWNER_OVERRIDE": "  gyohuangxin  "}),
-        lambda r: [
-            (
-                len(r["posts"]) == 1 and "@gyohuangxin" in r["posts"][0]["body"],
-                "ignored the override",
-            ),
-            (
-                len(r["posts"]) == 1 and "@zufayu" not in r["posts"][0]["body"],
-                "paged the default too",
-            ),
-        ],
-    ),
     # A bug here must not become an outage: the queue check is a courtesy, authorization is not.
     (
         "lets an authorized review through when the queue cannot be measured",
@@ -629,6 +615,21 @@ CASES = [
             ),
         ],
     ),
+    (
+        "says what GitHub answered when the notice is rejected",
+        dict(
+            busy(1, 9), post_status=422, post_detail='{"message": "Validation Failed"}'
+        ),
+        lambda r: [
+            (
+                any(
+                    '422 -- {"message": "Validation Failed"}' in m
+                    for m in r["warnings"]
+                ),
+                f"the warning dropped GitHub's answer: {r['warnings']}",
+            ),
+        ],
+    ),
 ]
 
 MUTANTS = [
@@ -723,10 +724,10 @@ MUTANTS = [
         "falls back to the default when a tuning value is unusable",
     ),
     (
-        "the owner override",
-        '(env.get("OWNER_OVERRIDE") or "").strip() or "zufayu"',
-        '"zufayu"',
-        "pages the override owner when the repo sets one",
+        "GitHub's answer in the rejected-post warning",
+        'status, f" -- {detail}" if detail else ""',
+        'status, ""',
+        "says what GitHub answered when the notice is rejected",
     ),
     (
         "counting a running review as work in progress",
