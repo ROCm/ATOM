@@ -2308,12 +2308,7 @@ class Mxfp4MoEMethod(FusedMoEMethodBase):
             dtype=x.dtype,
             bias1=layer.w13_bias,
             bias2=layer.w2_bias,
-            swiglu_limit=getattr(layer, "swiglu_limit", 0.0),
-            gate_mode=(
-                GateMode.INTERLEAVE.value
-                if self.is_guinterleave
-                else GateMode.SEPARATED.value
-            ),
+            **self.fused_moe_extra_args(layer, layer.activation),
         )
         if supports_stage2_overrides(inputs):
             fused_moe_run_stage2(inputs, out=routes, per_slot=True)

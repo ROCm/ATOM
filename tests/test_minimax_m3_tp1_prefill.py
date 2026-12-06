@@ -7,6 +7,7 @@ where it runs and the ops' fake shapes on any host; the MoE layer's hand-off
 where the model imports; on a gfx950 GPU with the ops (ATOM's Triton / Gluon
 build), each op against the generic path it replaces, byte for byte."""
 
+import functools
 import logging
 import sys
 from types import SimpleNamespace
@@ -228,9 +229,10 @@ def stage2_api(monkeypatch):
     stage 2 records how it ran; ``api.per_slot`` is what aiter offers."""
     moe = gpu_stack_import("atom.model_ops.moe")
     fused_moe = sys.modules["aiter.fused_moe"]
-    api = SimpleNamespace(moe=moe, per_slot=True, runs=[])
+    api = SimpleNamespace(moe=moe, per_slot=True, prepared=[], runs=[])
     for name, fn in {
-        "fused_moe_prepare_stage2": lambda *a, **kw: "inputs",
+        "fused_moe_prepare_stage2": lambda *a, **kw: api.prepared.append(kw)
+        or "inputs",
         "supports_stage2_overrides": lambda inputs: api.per_slot,
         "fused_moe_run_stage2": lambda inputs, **kw: api.runs.append((inputs, kw)),
     }.items():
@@ -240,6 +242,10 @@ def stage2_api(monkeypatch):
 
 @pytest.mark.parametrize("per_slot", [True, False])
 def test_route_rows_run_aiters_per_slot_stage2_where_it_offers_it(stage2_api, per_slot):
+    """With `apply`'s method-specific arguments: a Situv2 layer's betas too."""
+    from aiter import ActivationType
+    from aiter.ops.flydsl.moe_common import GateMode
+
     api = stage2_api
     api.per_slot = per_slot
     m, h = 3, 5
@@ -253,7 +259,10 @@ def test_route_rows_run_aiters_per_slot_stage2_where_it_offers_it(stage2_api, pe
         w13_bias=None,
         w2_bias=None,
         expert_mask=None,
-        activation=None,
+        activation=ActivationType.Situv2,
+        activation_situ_beta=0.5,
+        activation_situ_linear_beta=0.25,
+        swiglu_limit=7.0,
         apply_router_weight_on_input=False,
     )
     method = SimpleNamespace(
@@ -263,11 +272,20 @@ def test_route_rows_run_aiters_per_slot_stage2_where_it_offers_it(stage2_api, pe
         use_triton=False,
         fp8_activations=False,
     )
+    method.fused_moe_extra_args = functools.partial(
+        api.moe.Mxfp4MoEMethod.fused_moe_extra_args, method
+    )
     x, routes = torch.zeros(m, h), torch.empty(m, 4, h)
     used = api.moe.Mxfp4MoEMethod.apply_route_rows(
         method, layer, x, None, None, None, None, None, routes, True
     )
     assert used is per_slot
+    ((prepared,),) = [api.prepared]
+    assert (prepared["gate_mode"], prepared["swiglu_limit"]) == (
+        GateMode.SEPARATED.value,
+        7.0,
+    )
+    assert (prepared["beta"], prepared["linear_beta"]) == (0.5, 0.25)
     ((inputs, kw),) = api.runs
     assert inputs == "inputs"
     if per_slot:
@@ -849,6 +867,8 @@ def moe_layer():
     from aiter.ops.quant import per_1x32_f4_quant
     from aiter.ops.shuffle import moe_shuffle_scale, moe_shuffle_weight
 
+    from atom.model_ops.moe import Mxfp4MoEMethod
+
     e, h, inter, dev = 128, 6144, 3072, "cuda"
     g = torch.Generator(device=dev).manual_seed(0)
 
@@ -897,6 +917,9 @@ def moe_layer():
         use_triton=False,
         fp8_activations=False,
     )
+    method.fused_moe_extra_args = functools.partial(
+        Mxfp4MoEMethod.fused_moe_extra_args, method
+    )
     return SimpleNamespace(layer=layer, method=method, w2_raw=(w2_q, w2_s))
 
 
@@ -929,9 +952,10 @@ def _routes(moe_layer, x, weights, ids, prequant):
 
 
 @gpu
-@pytest.mark.parametrize("m", (1000, 3001, 5000, 8192, 16384))
+@pytest.mark.parametrize("m", (1000, 3001, 5000, 8192, 16384, 20000))
 def test_moe_route_rows_fold_to_the_generic_moe_output(dev, moe_layer, m, monkeypatch):
-    """Route rows (the reduce GEMM2 in aiter's 4096+ buckets) or the summed
+    """Route rows (the reduce GEMM2 in aiter's 4096+ buckets, its 128x128 tile in
+    the 32768 one) or the summed
     output, with and without the post norm's MXFP4 input: folded with a shared
     output they give the generic MoE's ``routed * 2 + shared``."""
     from aiter import ActivationType, QuantType
