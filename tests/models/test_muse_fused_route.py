@@ -8,14 +8,12 @@ Rows whose top-9 keys are all distinct must match the Inductor-compiled
 ``muse_route`` bit for bit (ids and weights). On rows with tied keys
 ``torch.topk`` is not deterministic on ROCm, so the route is checked against the
 stable order (larger key first, lower expert index first) and the weight
-formula instead. Needs a gfx950 GPU; the CPU-only checks cover the dispatch
-conditions.
+formula instead. The kernel tests need a gfx950 GPU; the dispatch conditions are
+checked on the CPU.
 """
 
 import pytest
 import torch
-
-pytest.importorskip("aiter")
 
 from atom.models import muse_route_ops
 from atom.models.muse_spark_math import muse_route
@@ -43,9 +41,8 @@ class _Cfg:
 
 
 def test_route_supported_requires_the_architecture(monkeypatch):
-    pytest.importorskip("flydsl")
-    pytest.importorskip("aiter.ops.flydsl.kernels.topk.topk_launch")
-    monkeypatch.setattr(muse_route_ops, "get_gfx", lambda: "gfx950")
+    monkeypatch.setattr(muse_route_ops, "_gfx", lambda: "gfx950")
+    monkeypatch.setattr(muse_route_ops, "_flydsl_importable", lambda: True)
     assert muse_route_ops.route_supported(_Cfg())
     for field, value in (
         ("num_local_experts", 128),
@@ -56,8 +53,20 @@ def test_route_supported_requires_the_architecture(monkeypatch):
         cfg = _Cfg()
         setattr(cfg, field, value)
         assert not muse_route_ops.route_supported(cfg)
-    monkeypatch.setattr(muse_route_ops, "get_gfx", lambda: "gfx942")
+    monkeypatch.setattr(muse_route_ops, "_gfx", lambda: "gfx942")
     assert not muse_route_ops.route_supported(_Cfg())
+    monkeypatch.setattr(muse_route_ops, "_gfx", lambda: "gfx950")
+    monkeypatch.setattr(muse_route_ops, "_flydsl_importable", lambda: False)
+    assert not muse_route_ops.route_supported(_Cfg())
+
+
+def test_the_kernel_takes_its_constants_from_the_ops():
+    pytest.importorskip("flydsl")
+    pytest.importorskip("aiter.ops.flydsl.kernels.kernels_common")
+    from atom.models import muse_route_kernel
+
+    assert (muse_route_kernel.EXPERTS, muse_route_kernel.TOPK) == (EXPERTS, TOP_K)
+    assert muse_route_kernel.MULT == C
 
 
 def _inputs(kind: str, rows: int, gen: torch.Generator) -> torch.Tensor:

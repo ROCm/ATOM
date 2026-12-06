@@ -19,11 +19,11 @@ qualify keeps the original code path.
 """
 
 import torch
-from aiter.jit.utils.chip_info import get_gfx
 
 from atom.utils.custom_register import direct_register_custom_op
 
-# Architecture constants the kernel is specialised on (Muse-Spark-Open).
+# Architecture constants the kernel is specialised on (Muse-Spark-Open); the
+# kernel module imports them from here, so there is one definition.
 EXPERTS = 256
 TOP_K = 8
 OUTPUT_MULTIPLIER = 0.17677669529663687
@@ -33,20 +33,32 @@ _SLOT_ROWS = MAX_ROWS * TOP_K
 _ones_by_device: dict[int, torch.Tensor] = {}
 
 
-def route_supported(config) -> bool:
-    """Whether the FlyDSL route replaces ``muse_route`` for this model config."""
-    if get_gfx() != "gfx950":
-        return False
+def _gfx() -> str:
+    from aiter.jit.utils.chip_info import get_gfx
+
+    return get_gfx()
+
+
+def _flydsl_importable() -> bool:
     try:
         import flydsl.compiler  # noqa: F401
-        from aiter.ops.flydsl.kernels.topk.topk_launch import _launcher_on  # noqa: F401
+        from aiter.ops.flydsl.kernels.topk.topk_launch import (  # noqa: F401
+            _launcher_on,
+        )
     except ImportError:
         return False
+    return True
+
+
+def route_supported(config) -> bool:
+    """Whether the FlyDSL route replaces ``muse_route`` for this model config."""
     return (
         config.num_local_experts == EXPERTS
         and config.num_experts_per_tok == TOP_K
         and float(config.output_multiplier) == OUTPUT_MULTIPLIER
         and float(config.routed_scaling_factor) == 1.0
+        and _gfx() == "gfx950"
+        and _flydsl_importable()
     )
 
 

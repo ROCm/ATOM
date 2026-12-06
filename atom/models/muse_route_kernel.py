@@ -46,12 +46,13 @@ from flydsl._mlir.dialects import llvm
 from flydsl.expr import Float32, Int32, Int64, range_constexpr
 from flydsl.expr.typing import T
 
+from atom.models.muse_route_ops import EXPERTS, OUTPUT_MULTIPLIER, TOP_K
+
 WAVE = 64
-EXPERTS = 256
-TOPK = 8
+TOPK = TOP_K
 PER_LANE = EXPERTS // WAVE  # 4: lane l owns experts 4l .. 4l+3
 WAVES_PER_BLOCK = 4
-MULT = 0.17677669529663687  # output_multiplier (architecture constant of Muse-Spark)
+MULT = OUTPUT_MULTIPLIER  # output_multiplier (architecture constant of Muse-Spark)
 _NEG_MULT = -MULT
 _LOG2E = 1.4426950216293335  # fp32(log2 e), the constant Triton folds in
 _ROUTE_EPS = 1e-15
