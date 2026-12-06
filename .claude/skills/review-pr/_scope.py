@@ -34,6 +34,22 @@ review by that login carries no valid block, the round reviews the whole diff an
 carries nothing over, never an older review's list; when the last reviewed head is no
 longer fetchable, it reviews the whole diff. The Scope line says which.
 
+The PR's files are git's: `--numstat -z` and `--name-status -z` name every path as
+git stores it, a space or a non-ASCII byte included. scope.json carries that list
+(`files`: path -> status, additions, deletions), and it is the run's one list of the
+PR's files: triage.py gives each of them its tier and reads its lines from git, and
+_panel.py takes a finding's file scope from it. Nothing reads a path out of pr.diff.
+
+Already reviewed: the bot's newest submitted review is on this head (`reviewed`). One
+rule, decided here before any agent runs (scope.json `reviewed`: run_one.sh stops) and
+asked again by _publish.py before it posts, over the reviews it reads then. Why the
+newest, not any review on this head: a review is the bot's state as of its round. A
+PR that returns to a head reviewed before (H1, then H2, then H1 again) carries the
+findings round 2 left open at H2, which no review on H1 disposed of, so H1 is reviewed
+again as round 3 and that review is posted. A request at a head whose newest review is
+already the bot's has nothing new to say, and runs nothing. A replay at a historical
+head (`asOf`) posts nothing and re-reviews on purpose: it is never already reviewed.
+
 `record` runs in fetch.sh, before any agent: it writes scope.json with the Scope line
 and whether it is whole (`full` or `delta`), which _panel.py's gate copies into the
 verdict and refuses to post without. It proves the reviewer was handed the whole diff
@@ -164,6 +180,28 @@ def facts(work, root):
     return head, mbase, ours, disagreements(ours, read, github)
 
 
+def login_of(user):
+    """The login of a review's `user`: reviews.jsonl keeps it as a string, the REST
+    API's own rows as an object."""
+    return user.get("login") if isinstance(user, dict) else user
+
+
+def reviewed(head, rows):
+    """Whether `head` is already reviewed: the newest submitted review by the bot's
+    login (_identity.is_bot) among the REST review `rows` is on it (see above)."""
+    mine = [
+        r
+        for r in rows
+        if isinstance(r, dict) and _identity.is_bot(login_of(r.get("user")))
+        # submitted: a pending review has no submitted_at
+        and isinstance(r.get("submitted_at"), str)
+    ]
+    if not mine:
+        return False
+    newest = max(mine, key=lambda r: r["submitted_at"])
+    return bool(head) and newest.get("commit_id") == head
+
+
 def reviews(work):
     """The PR's reviews as fetch.sh saved them from the REST API, oldest first."""
     try:
@@ -198,7 +236,7 @@ def mine(meta, rows):
         oid = review.get("commit_id")
         if not isinstance(oid, str) or not oid or oid == head:
             continue
-        if _identity.is_bot(review.get("user")):
+        if _identity.is_bot(login_of(review.get("user"))):
             out.append((review, block(review, meta)))
     return out
 
@@ -287,13 +325,12 @@ def round_words(info, head):
     return "delta", f"round {n}, the delta {old[:12]}..{head[:12]} ({rd})"
 
 
-def scope_line(meta, work, root, info):
-    """(Scope line, passes) for this WORK and round."""
+def scope_line(meta, info, found):
+    """(Scope line, passes) for this round, from facts() or the ScopeError it raised."""
     pr = meta.get("number")
-    try:
-        head, mbase, files, bad = facts(work, root)
-    except ScopeError as exc:
-        return f"Scope: unverified -- PR #{pr}: {exc}", False
+    if isinstance(found, ScopeError):
+        return f"Scope: unverified -- PR #{pr}: {found}", False
+    head, mbase, files, bad = found
     adds = sum(f[1] for f in files.values())
     dels = sum(f[2] for f in files.values())
     at = f"head {head[:12]}"
@@ -344,12 +381,32 @@ def record(work, root):
             info["gone"] = True
             print(f"note: {exc}; this round reviews the whole diff", file=sys.stderr)
     _panel.write_jsonl(work / _panel.PRIOR, prior_open(meta, rows))
-    line, whole = scope_line(meta, work, root, info)
+    try:
+        found = facts(work, root)
+    except ScopeError as exc:
+        found = exc
+    line, whole = scope_line(meta, info, found)
+    known = not isinstance(found, ScopeError)
     data = {
         "line": line,
         "whole": whole,
+        # A replay (an eval case's head) reviews a head again on purpose, and posts
+        # nothing: it is never already reviewed.
+        "reviewed": not historical(meta) and reviewed(meta.get("headRefOid"), rows),
         "round": info,
         "delta": delta,
+        # The PR's files as git names them (None when git could not say): the one list
+        # triage.py tiers and _panel.py scopes findings by.
+        "files": (
+            {
+                p: {"status": st, "additions": a, "deletions": d}
+                for p, (st, a, d) in sorted(found[2].items())
+            }
+            if known
+            else None
+        ),
+        "head": found[0] if known else None,
+        "merge_base": found[1] if known else None,
         # Where _panel.py checks that a finding's file and line exist.
         "root": str(pathlib.Path(root).resolve()),
         "base_tip": base_tip(work),
@@ -359,10 +416,23 @@ def record(work, root):
     return 0
 
 
+def paths(work):
+    """scope.json's files, each path NUL-terminated on stdout, for a shell loop to read
+    with `read -d ''`; exit 1 when git could not name them."""
+    kept = json.loads((pathlib.Path(work) / RECORD).read_text(encoding="utf-8"))
+    if kept.get("files") is None:
+        return 1
+    data = b"".join(p.encode("utf-8", "surrogateescape") + b"\0" for p in kept["files"])
+    sys.stdout.buffer.write(data)
+    return 0
+
+
 def main(argv):
-    """record <work> <root>."""
+    """record <work> <root> | paths <work>."""
     if len(argv) == 3 and argv[0] == "record":
         return record(argv[1], argv[2])
+    if len(argv) == 2 and argv[0] == "paths":
+        return paths(argv[1])
     print(main.__doc__, file=sys.stderr)
     return 2
 

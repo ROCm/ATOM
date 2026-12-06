@@ -3,10 +3,15 @@
 # Copyright (c) 2026 ATOM Project Contributors
 """ATOM's additions to triage.py (vendored, lint-exempt), which calls them.
 
-File type: a path is code when its type says so, wherever it lives: a `.py` or `.sh`
-under `.claude/` is code, a `.md` under `atom/` is text. Build and CI files are code
-too (they run), but not product code: a Dockerfile, a CMake file, a `.patch`
-applied at build time, a GitHub workflow or action. Product code is code that is
+File type: a path is prose only when an explicit allowlist says so -- `.md` and `.rst`
+anywhere, and a `.txt` in a docs directory, never a `requirements*` file -- and every
+other path is code, wherever it lives: a `.py` or `.sh` under `.claude/` is code, a
+`.md` under `atom/` is prose, and a type nobody listed (a `.csv` tuning table, a
+`.json` or `.yaml` config, an extensionless script) is code. A wrong "prose" drops
+every code check; a wrong "code" costs a check that does not apply. Build and CI files
+are code (they run) but not product code: a Dockerfile, a CMake file, a `.patch`
+applied at build time, the packaging (`pyproject.toml`, `setup.cfg`, `MANIFEST.in`,
+`requirements*`) and everything under `.github/`. Product code is code that is
 neither a test (triage.py's TEST_PATH decides that) nor a build or CI file. K1 K2 go
 to every PR, K5 K8 to every PR that changes code, and K3 K4 K6 K7 K9 K10 to every PR
 that changes product code; the reviewer decides whether each one applies. triage.py
@@ -18,33 +23,25 @@ write the same facts as rules.json.
 import json
 import pathlib
 
-CODE_TYPES = (
-    ".py",
-    ".pyi",
-    ".sh",
-    ".bash",
-    ".rs",
-    ".c",
-    ".cc",
-    ".cpp",
-    ".cu",
-    ".cuh",
-    ".h",
-    ".hpp",
-    ".hip",
-    ".s",
-    ".proto",
-    ".js",
-    ".ts",
-)
+# Prose, the allowlist: documentation anywhere, and plain text in a docs directory.
+PROSE_TYPES = (".md", ".rst")
+DOC_TEXT_TYPE = ".txt"
+DOC_DIRS = ("docs", "doc")
+# A requirements file is the environment every user installs, whatever its type.
+NEVER_PROSE = ("requirements",)
 # Build and CI files run, so a change to one is code: the image every CI job and
 # user runs (Dockerfile; the old directory rule gave it code families), the build
-# (CMake), source applied at build time (.patch), and what CI executes.
-BUILD_NAMES = ("Dockerfile", "CMakeLists.txt")
+# (CMake, the packaging), source applied at build time (.patch), and what CI executes.
+BUILD_NAMES = (
+    "Dockerfile",
+    "CMakeLists.txt",
+    "pyproject.toml",
+    "setup.cfg",
+    "MANIFEST.in",
+    *NEVER_PROSE,
+)
 BUILD_TYPES = (".dockerfile", ".cmake", ".patch")
-CI_DIRS = (".github/workflows/", ".github/actions/")
-CI_TYPES = (".yml", ".yaml")
-PROSE_TYPES = (".md", ".rst", ".txt")
+CI_DIR = ".github/"
 # Families that put a kernel, a dispatch or a Tier 1/2 file in the diff.
 DEEP_FAMILIES = frozenset(
     (
@@ -65,16 +62,23 @@ def is_build(path):
     name = pathlib.PurePosixPath(path).name
     if name.startswith(BUILD_NAMES) or path.endswith(BUILD_TYPES):
         return True
-    return path.startswith(CI_DIRS) and path.endswith(CI_TYPES)
-
-
-def is_code(path):
-    return path.endswith(CODE_TYPES) or is_build(path)
+    return path.startswith(CI_DIR)
 
 
 def is_prose(path):
-    """Prose quotes the tokens it is about; triage.py's content scan skips it."""
-    return path.endswith(PROSE_TYPES) and not is_build(path)
+    """On the allowlist above. Prose quotes the tokens it is about; triage.py's
+    content scan skips it."""
+    p = pathlib.PurePosixPath(path)
+    if p.name.startswith(NEVER_PROSE):
+        return False
+    if p.suffix in PROSE_TYPES:
+        return True
+    return p.suffix == DOC_TEXT_TYPE and any(d in DOC_DIRS for d in p.parts[:-1])
+
+
+def is_code(path):
+    """Every path the prose allowlist does not name."""
+    return not is_prose(path)
 
 
 def text_only(paths):
@@ -91,7 +95,7 @@ def depth(files, families, is_test):
 
     Deep wins over Quick: a docs-only or tests-only diff over DEEP_ADDED lines is
     read whole like any other."""
-    added = sum(len(f["add"]) for f in files.values())
+    added = sum(f["added"] for f in files.values())
     names = {name for name, _ in families}
     deep = sorted(n for n in names if n in DEEP_FAMILIES or n.startswith(DEEP_PREFIX))
     if deep:

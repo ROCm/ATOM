@@ -3,9 +3,10 @@
 # Copyright (c) 2026 ATOM Project Contributors
 """The part of an agent's sandbox between its cgroup and bwrap (_sandbox.sh).
 
-    python3 -I _sandbox_run.py <memory> <tasks> <fs bytes> <own dir> -- <bwrap argv...>
+    python3 -I _sandbox_run.py <memory> <tasks> <fs bytes> <own dir> <model host> \
+        <model port> -- <bwrap argv...>
 
-It runs in the agent's own systemd scope (memory.max <memory> bytes, pids.max <tasks>)
+(`-` `-` for no model endpoint). It runs in the agent's own systemd scope (memory.max <memory> bytes, pids.max <tasks>)
 and in a user and mount namespace of its own (unshare -Urm), and:
 
 1. refuses to go on unless the kernel says this process is in a cgroup v2 cgroup of its
@@ -24,10 +25,15 @@ and in a user and mount namespace of its own (unshare -Urm), and:
    the agent made is copied as a link and nothing is written through one. No process
    of the sandbox outlives bwrap: they are all in its pid namespace, and the kernel
    kills every one of them, and reaps them, before the namespace's pid 1 is gone; and
-   none of them ever had the host's <own dir> in reach, only the copy.
+   none of them ever had the host's <own dir> in reach, only the copy;
+5. with a model endpoint (a sandbox with no network of its own, _sandbox.sh SBX_MODEL),
+   writes into <own dir>.fs/net the sandbox's /etc/hosts and the bridge it starts in
+   (_sandbox_net.py), and relays the unix socket it listens on there to that endpoint
+   and nowhere else, for as long as bwrap runs.
 
-Its exit code is bwrap's; anything that fails before bwrap runs, or the copy back, is
-125, with the reason on stderr.
+Its exit code is bwrap's; anything that fails before bwrap runs (a Python older than
+3.9 and a wrong command line included), or the copy back, is 125, with the reason on
+stderr. It runs under the runner's `python3` (RUNNER-SETUP.md 'Agent sandbox').
 """
 
 import ctypes
@@ -37,14 +43,23 @@ import signal
 import subprocess
 import sys
 
+# `python3 -I` puts no script directory on the path; the relay is this one's sibling.
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import _sandbox_net
+
 # prctl(2)
 PR_SET_PDEATHSIG = 1
 # Files the agent's filesystem holds at most, whatever their size.
 INODES = 1 << 16
 SETUP_FAILED = 125
+# The oldest Python this runs on (str.removeprefix); an older one is refused with 125.
+PYTHON = (3, 9)
 USAGE = (
-    "usage: _sandbox_run.py <memory> <tasks> <fs bytes> <own dir> -- <bwrap argv...>"
+    "usage: _sandbox_run.py <memory> <tasks> <fs bytes> <own dir> <model host|-> "
+    "<model port|-> -- <bwrap argv...>"
 )
+# Where in the agent's filesystem the model relay lives: the socket, the bridge, hosts.
+NET, SOCKET, BRIDGE, HOSTS = "net", "model.sock", "bridge.py", "hosts"
 # Its cgroup's own files that bound it, swap included (systemd-run -p MemorySwapMax=0).
 LIMITS = ("memory.max", "memory.swap.max", "pids.max")
 # 1 when an OOM kill in the cgroup kills all of it (systemd-run -p OOMPolicy=kill): the
@@ -54,6 +69,19 @@ OOM_GROUP = "memory.oom.group"
 
 class SandboxError(Exception):
     """The sandbox cannot be bounded or set up; the message says why."""
+
+
+# What setting it up can raise -- its own refusals, the relay's, the system's, and a
+# runtime short of what this code calls -- each a setup failure (125), not a traceback.
+SETUP_ERRORS = (
+    SandboxError,
+    _sandbox_net.NetError,
+    OSError,
+    ValueError,
+    TypeError,
+    AttributeError,
+    LookupError,
+)
 
 
 def read_text(path):
@@ -131,6 +159,19 @@ def mount_fs(own, size):
     return fs
 
 
+def model_net(fs, host, port):
+    """Step 5: <fs>/net with the sandbox's /etc/hosts and the bridge, and the relay of
+    its socket to host:port; the relay's listening socket (closed before the copy back,
+    whose unmount it would hold)."""
+    _sandbox_net.listen_at(host)  # an endpoint the bridge cannot serve: refused now
+    net = os.path.join(fs, NET)
+    os.mkdir(net, 0o755)
+    with open(os.path.join(net, HOSTS), "w", encoding="utf-8") as fh:
+        fh.write(_sandbox_net.hosts(host))
+    shutil.copyfile(_sandbox_net.__file__, os.path.join(net, BRIDGE))
+    return _sandbox_net.forward(net, SOCKET, host, port)
+
+
 def copy_back(fs, own):
     """What the agent left in its directory, into the host's, once bwrap has exited."""
     run("umount", own)
@@ -154,10 +195,18 @@ def count(value, name):
 
 
 def main(argv):
-    if len(argv) < 6 or argv[4] != "--":
+    if sys.version_info < PYTHON:
+        print(
+            f"sandbox: Python {sys.version.split()[0]} runs this; it needs "
+            f"{'.'.join(map(str, PYTHON))} or later (RUNNER-SETUP.md 'Agent sandbox')",
+            file=sys.stderr,
+        )
+        return SETUP_FAILED
+    if len(argv) < 8 or argv[6] != "--":
         print(USAGE, file=sys.stderr)
-        return 2
-    own, bwrap = argv[3], argv[5:]
+        return SETUP_FAILED
+    own, host, port, bwrap = argv[3], argv[4], argv[5], argv[7:]
+    relay = None
     try:
         memory = count(argv[0], "ATOM_SANDBOX_MEMORY")
         tasks = count(argv[1], "ATOM_SANDBOX_TASKS")
@@ -171,11 +220,17 @@ def main(argv):
             )
         die_with_parent()
         fs = mount_fs(own, size)
-    except (SandboxError, OSError) as exc:
-        print(f"sandbox: {exc}", file=sys.stderr)
+        if host != "-":
+            relay = model_net(fs, host, count(port, "the model endpoint's port"))
+    except SETUP_ERRORS as exc:
+        # What fails before bwrap runs is the sandbox's own setup, the runner's: 125,
+        # never a code the run reads as the agent's or the backend's.
+        print(f"sandbox: {type(exc).__name__}: {exc}", file=sys.stderr)
         return SETUP_FAILED
     rc = subprocess.run(bwrap, check=False).returncode
     try:
+        if relay is not None:
+            _sandbox_net.stop(relay)
         copy_back(fs, own)
     except (SandboxError, OSError) as exc:
         print(

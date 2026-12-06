@@ -352,6 +352,7 @@ same checks):
 | that manager delegated the memory and pids controllers | `cat /sys/fs/cgroup/user.slice/user-$(id -u).slice/user@$(id -u).service/cgroup.controllers` lists `memory` and `pids`; `preflight.sh` shows it by opening a bounded sandbox, whose `_sandbox_run.py` reads the limits back | systemd 249+ delegates both by default; otherwise a `user@.service` drop-in with `Delegate=memory pids` |
 | linger, so that manager runs with no login session (the runner is a service) | `loginctl show-user "$(id -un)" -p Linger` prints `Linger=yes` (or `/var/lib/systemd/linger/<user>` exists) | `sudo loginctl enable-linger <user>` |
 | `bwrap` (bubblewrap) 0.4 or later, `unshare` (util-linux), `systemd-run` on `PATH` | `bwrap --version; unshare --version; systemd-run --version` | install them |
+| Python 3.9 or later as the runner's `python3` (`_sandbox_run.py`, between the scope and bwrap; an older one is refused with exit 125, `env`) | `python3 --version` | install a newer Python first on the runner's `PATH` |
 | git 2.38 or later (`fetch.sh` asks `git merge-tree --write-tree` whether the PR still merges into its base) | `git merge-tree --write-tree HEAD HEAD` in the checkout succeeds | install a newer git |
 | unprivileged user namespaces | `unshare -Urm true` succeeds | `kernel.unprivileged_userns_clone=1` where that sysctl exists; `kernel.apparmor_restrict_unprivileged_userns=0` on Ubuntu 24.04 and later; in a container, a seccomp profile that permits `clone`/`unshare` of a user namespace (Docker's default does not) |
 
@@ -393,9 +394,18 @@ started outlives it: every process is in the sandbox's pid namespace, which the 
 empties, killing and reaping each one, before the sandbox returns; and none of them
 had the host's copy of its directory in reach, only the tmpfs copied back after.
 What an agent prints goes to a file under the run's `.sandbox/`, never to the job log,
-where a line could be a workflow command. It still shares the host's network -- the model backend is on
-it -- so it can reach GitHub anonymously and any service on the host's loopback, and
-it can read the model backend's own credentials, which it needs.
+where a line could be a workflow command. A live review's agent shares the host's
+network -- it reads CI runs and PR state on GitHub (K1, K5) -- so it can reach GitHub
+anonymously or with that job token and any service on the host's loopback. A replay's
+agent (`ATOM_REVIEW_HEAD`, the eval cases) has a network namespace of its own whose one
+way out is a relay to the model endpoint `ANTHROPIC_BASE_URL` names (`_sandbox_net.py`:
+its host name points at the sandbox's loopback, where the relay listens; TLS runs end
+to end): no GitHub, no other host service, no proxy. A replay therefore needs
+`ANTHROPIC_BASE_URL` set to the endpoint the agent uses (a host name, or a loopback
+address); a runner in tunnel mode (claude-glm resolves its own endpoint) refuses
+replays as `env`, and so does one whose agent can reach its endpoint only through a
+proxy. `selftest.sh`'s `[replay network]` (`_net_test.sh`) shows it in a real sandbox.
+Every agent can read the model backend's own credentials, which it needs.
 
 ## 3. gh auth off the job environment
 
@@ -429,12 +439,14 @@ fail quietly when it is wrong:
 
 - the self-trigger guard. The bot's own cards arrive as `issue_comment` events and a
   card's body contains the trigger phrase, so a guard naming the wrong account means
-  every card starts a run that posts a card. The workflow therefore excludes *every*
-  login in `_identity.KNOWN` as well as `vars.ATOM_BOT_LOGIN`, and `check_prompts.py`
-  asserts that each one appears — adding an identity to `KNOWN` without adding it to the
-  workflow turns `check_prompts.py` red.
-- the dedup marker, `<!-- <login> review pr=<n> head=<sha> -->`. A marker left by any
-  former identity still counts, or the first run after a switch re-reviews every open PR.
+  every card starts a run that posts a card. The gate step (`queue_gate.py`) therefore
+  refuses a comment by *every* login in `_identity.KNOWN` and by `ATOM_BOT_LOGIN`
+  (`_identity.is_self`; `queue_gate_test.py` runs it); the gate job's `if:` names them
+  too, only to save a hosted runner.
+- which reviews are the bot's: the rounds a review counts and whether a head is already
+  reviewed (`_scope.py`, `_publish.py`) read the reviews of `ATOM_BOT_LOGIN` alone. After
+  a switch, the new login has no review on any PR yet, so the next request on each PR is
+  a round 1 and posts.
 
 Appeal a suspension rather than minting a new account: `rocm-atom-bot` was 7 days old
 when it was suspended, and a fresh account doing automated review is the same profile.

@@ -102,6 +102,13 @@ ls -A "$T/linger.own" > "$T/linger.at_return"
 python3 -c 'import time; time.sleep(1)'
 ls -A "$T/linger.own" > "$T/linger.later"
 
+# A session of its own (bwrap --new-session): its session's leader is in the sandbox's
+# pid namespace, so getsid() names it; in the runner's session the leader is outside,
+# and getsid() is 0 (no terminal of the runner's to push input into, TIOCSTI).
+run session $((512 * MiB)) 256 $((64 * MiB)) '
+import json, os
+print(json.dumps({"sid": os.getsid(0)}))'
+
 python3 - "$T" "$MiB" <<'PY'
 import errno, json, pathlib, sys
 
@@ -153,6 +160,10 @@ at_return = (T / "linger.at_return").read_text()
 check("linger: no process of the sandbox outlives it, or writes to the host's directory after",
       rc == 0 and rows == [{"agent": "exited"}] and (T / "linger.later").read_text() == at_return,
       "linger")
+
+rc, rows = facts("session")
+check("session: the agent runs in a session of its own, its leader inside the sandbox",
+      rc == 0 and len(rows) == 1 and rows[0]["sid"] > 0, "session")
 sys.exit(fails)
 PY
 rc=$?

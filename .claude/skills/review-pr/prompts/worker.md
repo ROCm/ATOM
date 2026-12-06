@@ -71,7 +71,7 @@ exactly one state, never blend them:
 Each finding must have **three parts**, the first two in `problem`, the third in `action`:
 1. **Problem** — what exactly is wrong, at `file`/`line` of the head (or the PR-body sentence); never a guess from a name
 2. **Impact** — what goes wrong at runtime if this is not fixed (wrong output / crash / OOM / perf regression)
-3. **Action** — end with a verb phrase: "**Author must** [do X]" or "**Reviewer should ask** [Y]" — no verb = incomplete finding, do not include If the impact was reasoned about rather than observed, name the check from [HOW TO CONFIRM A FINDING] in your context.
+3. **Action** — end with a verb phrase: "**Author must** [do X]" or "**Reviewer should ask** [Y]" — no verb = incomplete finding, do not include If the impact was reasoned about rather than observed, name the check from `how_to_confirm.txt` in WORK.
 
 **Tag every finding [verified] or [inferred], and never ship a root cause you only inferred.**
 - `[verified]` — traced to the actual code/evidence chain.
@@ -111,17 +111,17 @@ capped, at three. Dropping a real finding to hit a number is the one trade this 
 `{{WORK}}` holds all of Step 1's output: `pr.diff`, `pr_meta.json`, `base_head.txt`, `rules.txt`,
 `rules_expanded.txt`, `applies.txt`, `merge_target.txt`, `guards.txt`, `siblings.txt`, `symbols.txt`,
 `twins.txt`, `test_quality.txt`, `kernel_tests.txt`, `ci_coverage.txt`, `perf_claims.txt`,
-`comment_only.txt`, `flydsl_bounds.txt`, `validation_requirement.json`, `scope.json`,
-`reviews.jsonl`, `review_comments.json`, `prior.jsonl` (the last round's open findings,
+`comment_only.txt`, `flydsl_bounds.txt`, `validation_requirement.json`, `validation.txt`, `scope.json`,
+`reviews.jsonl`, `review_comments.json`, `comments.txt` (the prior and inline reviewer
+comments), `how_to_confirm.txt`, `prior.jsonl` (the last round's open findings,
 each of which your steps' `"priors"` disposes of; empty in round 1), `rules.json`, and — only when a guard or an
 API signature actually changed — `evidence.txt`, in a later round `range_diff.txt`, plus
 `merge-target/` (the base-side worktree) and `head/` (the PR head file tree).
-Step 1 prints the list it actually wrote; that print is the authority, and `check_prompts.py`
-fails if this paragraph names a file Step 1 does not produce.
+`artifacts.txt` is the list Step 1 actually wrote; it is the authority where this list differs.
 
 When `pr_meta.json` carries `asOf`, this is a replay at an earlier head (an eval): `WORK`
 holds the PR as it was then, and `{{PROJ}}` is a repository holding only that head, the
-base tip of that time and the heads the kept reviews read, and `gh` holds no token. Do not ask GitHub anything (the PR's reviews, comments, later
+base tip of that time and the heads the kept reviews read, and your sandbox reaches no network but the model (GitHub is out of reach). Do not ask GitHub anything (the PR's reviews, comments, later
 commits or current body; another PR's state for K1; a CI run): GitHub answers as of
 today, and what came after the head is the answer being scored. Write such a check as
 not checkable in a replay.

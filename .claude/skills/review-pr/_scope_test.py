@@ -130,6 +130,117 @@ def test_a_path_in_the_scope_line_cannot_hide_the_card(pr):
     assert "&lt;!-- x.py" in line and "<!--" not in line
 
 
+def test_github_disagreeing_on_a_status_alone_is_partial(pr):
+    """The same counts, another status: GitHub says a.py was added, git that it was
+    modified."""
+    root, work = pr
+    rows = [dict(r, status="added") if r["filename"] == "a.py" else r for r in GITHUB]
+    text = "".join(json.dumps(r) + "\n" for r in rows)
+    (work / _scope.PR_FILES).write_text(text, encoding="utf-8")
+    line, whole = scope(root, work)
+    assert whole is False and "a.py: GitHub has ('added', 1, 1)" in line
+
+
+def test_a_file_only_pr_diff_has_is_partial(pr):
+    """pr.diff, the text the reviewer read, carries a file the PR does not change."""
+    root, work = pr
+    extra = (
+        "diff --git a/extra.py b/extra.py\nnew file mode 100644\n"
+        "--- /dev/null\n+++ b/extra.py\n@@ -0,0 +1 @@\n+x\n"
+    )
+    with (work / "pr.diff").open("a", encoding="utf-8") as fh:
+        fh.write(extra)
+    line, whole = scope(root, work)
+    assert whole is False and "extra.py: only in pr.diff" in line
+
+
+def test_a_github_list_at_its_cap_is_unverified(pr):
+    """pulls/N/files stops at GITHUB_FILE_CAP files: a list that long may be cut."""
+    root, work = pr
+    rows = [dict(GITHUB[0], filename=f"f{i}.py") for i in range(_scope.GITHUB_FILE_CAP)]
+    text = "".join(json.dumps(r) + "\n" for r in rows)
+    (work / _scope.PR_FILES).write_text(text, encoding="utf-8")
+    line, whole = scope(root, work)
+    assert whole is False
+    assert line.startswith("Scope: unverified") and "at most 3000 files" in line
+
+
+def test_scope_json_carries_gits_file_list(pr):
+    """The run's one list of the PR's files: git's, status and counts, as triage.py
+    and _panel.py read it; None when git cannot name them."""
+    root, work = pr
+    scope(root, work)
+    kept = json.loads((work / _scope.RECORD).read_text(encoding="utf-8"))
+    assert kept["files"] == {
+        "a.py": {"status": "M", "additions": 1, "deletions": 1},
+        "gone.py": {"status": "D", "additions": 0, "deletions": 1},
+        "logo.bin": {"status": "M", "additions": 0, "deletions": 0},
+        "moved.txt": {"status": "R", "additions": 1, "deletions": 0},
+        "new.py": {"status": "A", "additions": 2, "deletions": 0},
+    }
+    meta = json.loads((work / "pr_meta.json").read_text(encoding="utf-8"))
+    assert kept["head"] == meta["headRefOid"] and kept["merge_base"]
+    assert kept["reviewed"] is False
+    meta["headRefOid"] = "f" * 40
+    (work / "pr_meta.json").write_text(json.dumps(meta), encoding="utf-8")
+    scope(root, work)
+    kept = json.loads((work / _scope.RECORD).read_text(encoding="utf-8"))
+    assert kept["files"] is None and kept["head"] is None
+
+
+def test_scope_json_says_a_head_is_already_reviewed_only_when_the_newest_is_on_it(pr):
+    """fetch.sh decides it once, before any agent runs: the bot's newest submitted
+    review on this head is a head already reviewed; an older one on it, with a newer
+    one elsewhere (the PR came back to it), is not -- that round is reviewed."""
+    root, work = pr
+    meta = json.loads((work / "pr_meta.json").read_text(encoding="utf-8"))
+    here, other = meta["headRefOid"], "c" * 40
+    post(
+        work,
+        bot(other, [], at="2026-12-01T00:00:00Z"),
+        bot(here, [], at="2026-12-02T00:00:00Z"),
+    )
+    scope(root, work)
+    assert json.loads((work / _scope.RECORD).read_text())["reviewed"] is True
+    post(
+        work,
+        bot(here, [], at="2026-12-01T00:00:00Z"),
+        bot(other, [], at="2026-12-02T00:00:00Z"),
+    )
+    scope(root, work)
+    assert json.loads((work / _scope.RECORD).read_text())["reviewed"] is False
+    # Someone else's review on this head, newer than the bot's elsewhere: not the bot's.
+    post(
+        work,
+        bot(other, [], at="2026-12-01T00:00:00Z"),
+        review(here, "x", user="maint", at="2026-12-03T00:00:00Z"),
+    )
+    scope(root, work)
+    assert json.loads((work / _scope.RECORD).read_text())["reviewed"] is False
+    # A replay at this head re-reviews it on purpose and posts nothing: never stopped.
+    post(work, bot(here, [], at="2026-12-02T00:00:00Z"))
+    meta["asOf"] = {"cutoff": "2026-12-03T00:00:00+00:00", "later_head": False}
+    (work / "pr_meta.json").write_text(json.dumps(meta), encoding="utf-8")
+    scope(root, work)
+    assert json.loads((work / _scope.RECORD).read_text())["reviewed"] is False
+
+
+def test_paths_prints_scope_jsons_files_nul_separated(pr, capfdbinary):
+    root, work = pr
+    scope(root, work)
+    capfdbinary.readouterr()
+    assert _scope.main(["paths", str(work)]) == 0
+    out = capfdbinary.readouterr().out
+    assert out.split(b"\0") == [
+        b"a.py",
+        b"gone.py",
+        b"logo.bin",
+        b"moved.txt",
+        b"new.py",
+        b"",
+    ]
+
+
 def test_github_missing_a_file_is_partial(pr):
     root, work = pr
     text = "".join(json.dumps(r) + "\n" for r in GITHUB[1:])
@@ -365,9 +476,11 @@ def blocked(head, rnd, ids, at):
 
 
 def test_the_round_is_the_carried_blocks_plus_one_even_at_a_head_seen_before(pr):
-    """H1 was round 1, H2 round 2; the PR goes back to H1. The round is 3, read from
-    H2's block, so no new id r3.* is an id H2 carried (r2.*), and the delta runs from
-    H2, the head that block was posted on."""
+    """H1 was round 1, H2 round 2; the PR goes back to H1. H1 is not already reviewed
+    (the bot's newest review is H2's: _scope.reviewed, the rule publish asks too), so
+    the round runs and is posted. The round is 3, read from H2's block, so no new id
+    r3.* is an id H2 carried (r2.*), and the delta runs from H2, the head that block
+    was posted on."""
     root, work = pr
     meta = json.loads((work / "pr_meta.json").read_text(encoding="utf-8"))
     h1, h2 = meta["headRefOid"], "c" * 40
@@ -375,6 +488,7 @@ def test_the_round_is_the_carried_blocks_plus_one_even_at_a_head_seen_before(pr)
         blocked(h1, 1, ["r1.1.1"], "2026-12-01T00:00:00Z"),
         blocked(h2, 2, ["r2.1.1"], "2026-12-02T00:00:00Z"),
     ]
+    assert _scope.reviewed(h1, rows) is False
     info = _scope.round_of(meta, rows, root)
     assert info["round"] == 3 and info["old_head"] == h2
     assert _scope.prior_open(meta, rows) == [{"id": "r2.1.1"}]

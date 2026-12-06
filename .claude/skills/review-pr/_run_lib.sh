@@ -101,20 +101,49 @@ glm_probe() {
   fi
 }
 
+# A file whose text the PR or an agent controls, in the job log: between GitHub's
+# ::stop-commands:: and the random token that resumes them, so no line of it is a
+# workflow command (::error, ::add-mask, ::stop-commands of its own, ...), whatever it
+# holds. Every such text reaches the log only through this; what an agent printed
+# never does (run_agent).
+log_untrusted() {  # <file>
+  local tok
+  tok=$(od -An -N16 -tx1 /dev/urandom | tr -d ' \n')
+  echo "::stop-commands::$tok"
+  cat "$1"
+  echo "::$tok::"
+}
+
 # 1) fetch (the skill's own Step-1 fetcher) into a WORK dir made here, W, and named to it
-# (REVIEW_WORK): where the run is is known before fetch.sh says anything.
+# (REVIEW_WORK): where the run is is known before fetch.sh says anything. What it prints
+# -- the PR's own text among it: comments, paths, conflicted file names -- goes to
+# $W/fetch.out, and to the log only through log_untrusted.
 fetch_work() {
   say "fetch..."
   W="$(mktemp -d "${TMPDIR:-/tmp}/review-pr-XXXXXX")"
   # errexit must not win here: a failing fetch is classified below, never an exit with
-  # no status. Its output goes to the log as it is.
+  # no status.
   local rc=0
   if [ -n "$GH_FALLBACK_TOK" ]; then
-    (cd "$PROJ" && REVIEW_WORK="$W" GH_TOKEN="$GH_FALLBACK_TOK" GITHUB_TOKEN="$GH_FALLBACK_TOK" bash "$SKILL/fetch.sh" "$PR" "$REPO") || rc=$?
+    (cd "$PROJ" && REVIEW_WORK="$W" GH_TOKEN="$GH_FALLBACK_TOK" GITHUB_TOKEN="$GH_FALLBACK_TOK" bash "$SKILL/fetch.sh" "$PR" "$REPO") > "$W/fetch.out" 2>&1 || rc=$?
   else
-    (cd "$PROJ" && REVIEW_WORK="$W" bash "$SKILL/fetch.sh" "$PR" "$REPO") || rc=$?
+    (cd "$PROJ" && REVIEW_WORK="$W" bash "$SKILL/fetch.sh" "$PR" "$REPO") > "$W/fetch.out" 2>&1 || rc=$?
   fi
+  log_untrusted "$W/fetch.out"
   [ "$rc" -eq 0 ] || fetch_failed "$rc"
+}
+
+# A head already reviewed (scope.json `reviewed`, _scope.reviewed: the bot's newest
+# review is on it) runs no agent: decided once, here, before any starts. _publish.py
+# asks the same rule again before it posts. Exits 0: nothing failed, nothing is new.
+reviewed_stop() {
+  local seen
+  seen=$(python3 -c 'import json, sys; print(json.load(open(sys.argv[1]))["reviewed"] is True)' "$W/scope.json") \
+    || fail flow 8 "scope.json does not say whether this head was already reviewed -- see $W/fetch.out"
+  if [ "$seen" = True ]; then
+    say "this head is already reviewed: ${ATOM_BOT_LOGIN:-the bot}'s newest review is on it; no agent runs and nothing is posted"
+    exit 0
+  fi
 }
 
 # Where the agents run, AGENT_ROOT. A replay (ATOM_REVIEW_HEAD) runs them in the
@@ -161,7 +190,7 @@ fetch_failed() {  # <fetch.sh's exit code>
     fi
     fail env 1 "GitHub's API quota for this bot is spent (the token is fine) -- it refills on GitHub's own clock, within the hour; re-comment then. Nothing about this PR was examined."
   fi
-  fail env 1 "fetch.sh failed (exit $1), its output is above -- check gh auth/token, network, git and disk on the runner"
+  fail env 1 "fetch.sh failed (exit $1), its output is above ($W/fetch.out) -- check gh auth/token, network, git and disk on the runner"
 }
 
 # The GLM backend can be slow or time out on a shared box. Give each agent ATOM_AGENT_TIMEOUT
@@ -308,6 +337,13 @@ run_panel() {
   if [ -z "${ATOM_REVIEW_HEAD:-}" ] && [ -n "${ATOM_AGENT_GH_TOKEN:-}" ]; then
     SBX_ENV+=(GH_TOKEN="$ATOM_AGENT_GH_TOKEN")
   fi
+  # A replay's agents get no network but the model endpoint (_sandbox.sh SBX_MODEL): what
+  # GitHub says today, after the replayed head, is the answer being scored, and no
+  # prompt is what keeps it out.
+  SBX_MODEL=""
+  if [ -n "${ATOM_REVIEW_HEAD:-}" ] && ! sandbox_model 2> "$SBX_DIR/model.err"; then
+    fail env 9 "a replay's agents reach no network but the model endpoint ANTHROPIC_BASE_URL names, and it names none they can be given ($(cat "$SBX_DIR/model.err"); claude-glm's tunnel resolves an endpoint of its own); nothing ran -- RUNNER-SETUP.md 'Agent sandbox'"
+  fi
   mkdir -p "$SBX_DIR/probe"
   sandbox_for "$SBX_DIR/probe"
   _sbx_err=$("${SBX[@]}" true 2>&1) \
@@ -352,8 +388,11 @@ run_panel() {
   done
   AGENT_TIMEOUT_CAUSE="$fcause"
   [ "$took" = 1 ] || agent_fail worker "$frc" 2
-  python3 "$SKILL/_panel.py" union "$W" "$PANEL_NOTE" "${done_dirs[@]}" \
-    || fail flow 8 "union took no finder (the line above says why: a finder's card.json, steps.json or findings.jsonl, or the run's scope.json) -- see $W/panel.json and $W/finder-*/"
+  # What union says quotes what the finders wrote: to the log through log_untrusted.
+  rc=0; python3 "$SKILL/_panel.py" union "$W" "$PANEL_NOTE" "${done_dirs[@]}" > "$W/union.out" 2>&1 || rc=$?
+  log_untrusted "$W/union.out"
+  [ "$rc" -eq 0 ] \
+    || fail flow 8 "union took no finder (the lines above say why: a finder's card.json, steps.json or findings.jsonl, or the run's scope.json) -- see $W/panel.json and $W/finder-*/"
 
   VERIFIERS=(); SEAT_NAMES=(); seats=()
   if [ -s "$W/union.jsonl" ]; then
@@ -391,13 +430,14 @@ run_panel() {
 }
 
 # 4) the gate, then collect. It reads every file it decides from once and says why in its
-# output, which goes to the log and to gates.out (_collect.py archives it); red is a review
-# withheld on purpose, classified here, or the EXIT trap would call it unexpected. It is
-# told the seats this script launched.
+# output, which goes to gates.out (_collect.py archives it) and, through log_untrusted (it
+# quotes the PR's paths and the finders' text), to the log; red is a review withheld on
+# purpose, classified here, or the EXIT trap would call it unexpected. It is told the
+# seats this script launched.
 gate_and_collect() {
   say "gate..."
   rc=0; python3 "$SKILL/_panel.py" gate "$W" ${SEAT_NAMES[@]+"${SEAT_NAMES[@]}"} > "$W/gates.out" 2>&1 || rc=$?
-  cat "$W/gates.out"
+  log_untrusted "$W/gates.out"
   if [ "$rc" -ne 0 ]; then
     fail flow 7 "the review was withheld by the gate; why is its output just above (gates.out); re-comment to retry"
   fi

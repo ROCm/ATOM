@@ -142,6 +142,15 @@ def run(api, env, now=None, sleep=time.sleep):
         print("::notice::queue gate: %s -> %s" % (verdict, "run" if ok else "not queued"))
         return ok, verdict
 
+    # The bot's own comments (cards, queue notices, failure reports) are issue_comment
+    # events too, and a card holds the trigger phrase: a comment by any login the bot
+    # has spoken as never starts a review, whatever the authorization step said. The
+    # gate job's `if:` excludes them too, but only to save a runner; this is the guard.
+    # No commenter named is no request: refused, never assumed someone else's.
+    who = (env.get("COMMENTER") or "").strip()
+    if not who or _identity.is_self(who):
+        return finish(False, "the bot's own comment" if who else "no commenter")
+
     # The authorization step owns that decision; this one only ever narrows it.
     if (env.get("AUTHORIZED") or "").strip().lower() != "true":
         return finish(False, "unauthorized")

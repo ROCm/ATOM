@@ -39,10 +39,13 @@ Rules:
   - PR merged or closed    -> SKIP: a follow-up is not a PR review
   - reviews unreadable     -> FAIL: a page of the PR's reviews did not come back, so
                               nobody can say whether this head was posted
-  - already posted         -> SKIP: a submitted review by the bot's login at this head
-                              (GitHub's author, state and commit_id), every page read
+  - already reviewed       -> SKIP: the bot's newest submitted review is on this head
+                              (_scope.reviewed, the rule fetch.sh decided it by before
+                              any agent ran; GitHub's author, submitted_at and
+                              commit_id), every page read. A head the PR returns to
+                              after another was reviewed is not: its new round posts
   - otherwise              -> POST, 🔴 BLOCK too (with a warning annotation)
-Nobody's text decides "already posted", the bot's own included: only those fields do. A
+Nobody's text decides "already reviewed", the bot's own included: only those fields do. A
 FAIL, and a post that fails, exit non-zero and leave the workflow's status file
 (.atom-review-status, class `flow`) for _notify.py, which tells the owner.
 The token is ATOM_BOT_TOKEN, else the github.com password in the git credential store
@@ -66,6 +69,7 @@ import urllib.parse
 
 import _identity
 import _panel
+import _scope
 
 HERE = pathlib.Path(__file__).resolve().parent
 REPORTS = HERE / "reports"
@@ -204,10 +208,7 @@ def permalink(finding):
 
 def clause(finding):
     """The finding's problem, cut to CLAUSE characters at a word, escaped."""
-    s = finding["problem"]
-    if len(s) > CLAUSE:
-        s = s[:CLAUSE].rsplit(" ", 1)[0] + "…"
-    return _panel.esc(s)
+    return _panel.esc(_panel.short(finding["problem"], CLAUSE))
 
 
 def build_body(pr, v, inline, loose):
@@ -292,17 +293,16 @@ def by_bot(row):
     )
 
 
-def already_posted(pr, sha):
-    """Whether the bot already posted for this head: a submitted review it wrote on this
-    commit (GitHub's author, state and commit_id), every page read; None when a page
-    cannot be read, which says neither."""
+def already_reviewed(pr, sha):
+    """Whether this head is already reviewed, by the one rule fetch.sh decided it with
+    before any agent ran (_scope.reviewed: the bot's newest submitted review is on it,
+    by GitHub's author, submitted_at -- a pending one has none -- and commit_id), over
+    every page of the PR's reviews as GitHub gives them now; None when a page cannot be
+    read, which says neither."""
     reviews = _pages(f"pulls/{pr}/reviews")
     if reviews is None:
         return None
-    return any(
-        by_bot(r) and r.get("commit_id") == sha and r.get("state") != "PENDING"
-        for r in reviews
-    )
+    return _scope.reviewed(sha, reviews)
 
 
 def decide(pr):
@@ -311,7 +311,8 @@ def decide(pr):
     if v is None:
         return "SKIP", (
             f"reports/PR-{pr}/verdict.json does not exist or is unreadable (run "
-            "run_one first; only _panel.py's gate writes it)"
+            "run_one first; only _panel.py's gate writes it, and run_one writes none at a "
+            "head already reviewed)"
         )
     pull = _api(f"pulls/{pr}")
     if not isinstance(pull, dict) or not isinstance(pull.get("state"), str):
@@ -319,14 +320,14 @@ def decide(pr):
     if pull.get("merged_at") or pull["state"] != "open":
         state = "merged" if pull.get("merged_at") else pull["state"]
         return "SKIP", f"PR already {state} (a follow-up is not a PR review)"
-    posted = already_posted(pr, v["head"])
+    posted = already_reviewed(pr, v["head"])
     if posted is None:
         return "FAIL", (
             f"a page of PR #{pr}'s reviews could not be read, so whether {BOT} already "
             f"posted at head {v['head'][:9]} is unknown; nothing is posted"
         )
     if posted:
-        return "SKIP", f"head {v['head'][:9]} already posted by {BOT}"
+        return "SKIP", f"head {v['head'][:9]} already reviewed: {BOT}'s newest review"
     return "POST", "postable"
 
 
@@ -503,27 +504,32 @@ def main(argv):
     a = ap.parse_args(argv)
     mode = "POST" if a.post else "DRY-RUN"
     print(f"=== publish gate  [{mode}]  identity={BOT}  repo={REPO} ===")
-    failed = []
-    for pr in a.prs:
-        action, reason = decide(pr)
-        v = verdict(pr)
-        if action == "FAIL":
-            print(f"  #{pr}: ❌ {reason}")
-            failed.append((pr, reason))
-        elif action == "POST" and a.post:
-            ok, info = do_post(pr, v)
-            print(f"  #{pr}: POST -> {'✅ ' + info if ok else '❌ ' + info}")
-            if not ok:
-                failed.append((pr, info))
-            elif severity(v) == "high":
-                print(
-                    f"::warning title={BOT} HIGH RISK::PR #{pr} — review flags HIGH "
-                    "RISK (advisory, not a merge gate)"
-                )
-        else:
-            print(f"  #{pr}: {action} — {reason}")
-        if a.payload and v is not None:
-            print(json.dumps(plan(pr, v), indent=2, ensure_ascii=False))
+    failed, high = [], []
+    # What this prints quotes GitHub's answers and the verdict (the PR's paths, the
+    # findings): in the job log, none of it is a workflow command.
+    with _panel.commands_stopped():
+        for pr in a.prs:
+            action, reason = decide(pr)
+            v = verdict(pr)
+            if action == "FAIL":
+                print(f"  #{pr}: ❌ {reason}")
+                failed.append((pr, reason))
+            elif action == "POST" and a.post:
+                ok, info = do_post(pr, v)
+                print(f"  #{pr}: POST -> {'✅ ' + info if ok else '❌ ' + info}")
+                if not ok:
+                    failed.append((pr, info))
+                elif severity(v) == "high":
+                    high.append(pr)
+            else:
+                print(f"  #{pr}: {action} — {reason}")
+            if a.payload and v is not None:
+                print(json.dumps(plan(pr, v), indent=2, ensure_ascii=False))
+    for pr in high:
+        print(
+            f"::warning title={BOT} HIGH RISK::PR #{pr} — review flags HIGH "
+            "RISK (advisory, not a merge gate)"
+        )
     if failed:
         # Non-zero, or a refused review is indistinguishable from one that went up; and
         # the status file, so _notify.py tells the owner why.

@@ -146,7 +146,16 @@ gate_site() {  # <rc of the gate> -> "<class or none> <reached collect: yes|no>"
   } | bash > "$W/log"
   printf '%s %s\n' "$(cat "$W/class" 2>/dev/null || echo none)" \
     "$([ -e "$W/collected" ] && echo yes || echo no)"
-  [ "$(cat "$W/log")" = "$GATE_SAYS" ] || echo "the log is not the gate's output: $(cat "$W/log")"
+  # The gate's output quotes the PR's paths and the finders' text: in the log, it sits
+  # between ::stop-commands:: and the random token that resumes them.
+  python3 - "$W/log" "$GATE_SAYS" <<'PY'
+import re, sys
+lines = open(sys.argv[1]).read().splitlines()
+ok = (len(lines) == 3 and re.fullmatch(r"::stop-commands::[0-9a-f]{32}", lines[0])
+      and lines[1] == sys.argv[2] and lines[2] == "::" + lines[0].rsplit("::", 1)[1] + "::")
+if not ok:
+    print("the log is not the gate's output, commands stopped:", lines)
+PY
   rm -rf "$W"
 }
 t "a red gate is a classified failure (flow), its own output in the log" "$(gate_site 1)" "flow no"
@@ -168,12 +177,26 @@ suite() {  # <name> <command...>: green on exit 0; its whole output shown when r
 suite "the panel posts on a majority of seats, and no agent can reach what decides it" \
   bash "$S/_panel_test.sh" "$S"
 
+shown() {  # <name> <command...>: as suite, with the suite's own check lines shown held
+  # or not -- the evidence of what ran, in the log of every run
+  local out rc=0; out=$("${@:2}" 2>&1) || rc=$?
+  printf '%s\n' "$out"
+  t "$1" "$rc" "0"
+}
+
 echo "[sandbox bounds]"
 # Each bound is enforced, not only configured: memory past ATOM_SANDBOX_MEMORY is
 # OOM-killed, a fork past ATOM_SANDBOX_TASKS gets EAGAIN, a write past ATOM_SANDBOX_FS gets
-# ENOSPC, the tmpfs's pages are charged to the memory bound, and no process outlives the
-# sandbox. Real sandboxes; on a runner that cannot open one this is red.
-suite "every bound of an agent's sandbox is enforced" bash "$S/_bounds_test.sh" "$S"
+# ENOSPC, the tmpfs's pages are charged to the memory bound, no process outlives the
+# sandbox, and it runs in a session of its own. Real sandboxes; on a runner that cannot
+# open one this is red.
+shown "every bound of an agent's sandbox is enforced" bash "$S/_bounds_test.sh" "$S"
+
+echo "[replay network]"
+# A replay's agents reach the model endpoint and nothing else: not GitHub, not another
+# service on the host's loopback; a live review's share the host's network. Real
+# sandboxes, a stub model on the host; on a runner that cannot open one this is red.
+shown "a replay's sandbox reaches the model endpoint alone" bash "$S/_net_test.sh" "$S"
 
 echo "[agent root]"
 # Where the agents run: a replay in its own repository, never the checkout; a replay
@@ -192,6 +215,22 @@ t "a replay's agents work in its own repository" "$(root_of abc 1)" "W/repo"
 t "a replay without one runs nothing" "$(root_of abc 0)" "fail flow"
 t "a live review's agents work in the checkout, a W/repo notwithstanding" "$(root_of '' 1)" \
   "/the/checkout"
+
+echo "[already reviewed]"
+# A head whose newest bot review is on it (scope.json `reviewed`, _scope.reviewed) runs no
+# agent: run_one.sh's own reviewed_stop ends the run, green, before run_panel.
+stops() {  # <scope.json's reviewed> -> "<exit code> <reached the panel: yes|no>"
+  local W; W=$(mktemp -d)
+  printf '{"reviewed": %s}\n' "$1" > "$W/scope.json"
+  { printf 'W=%s\n' "$W"; lib
+    echo 'say() { :; }; fail() { echo "fail $1"; exit 3; }'
+    echo 'reviewed_stop; touch "$W/panel"'
+  } | bash > /dev/null
+  printf '%s %s\n' "$?" "$([ -e "$W/panel" ] && echo yes || echo no)"
+  rm -rf "$W"
+}
+t "a head already reviewed stops the run, green, before any agent" "$(stops true)" "0 no"
+t "a head not yet reviewed (one the PR returned to included) goes on" "$(stops false)" "0 yes"
 
 echo "[watchdog]"
 # The watchdog is the one guard that cannot be tested by running it: `issue_comment` workflows
@@ -337,41 +376,42 @@ d = "diff --git a/x.png b/x.png\nGIT binary patch\nliteral 3\nKcmZ\n\nliteral 0\
 print(triage.comment_dominated(d) is None)' "$S" 2>&1)" "True"
 t "prose in a mixed diff feeds no content family" \
   "$(_rules_of "$_kern$_prose")" "$(_rules_of "$_kern")"
-_depth() {  # <diff> -> the depth rules.json records
-  local d; d=$(mktemp -d)
-  printf '%s' "$1" > "$d/pr.diff"
-  python3 "$S/triage.py" rules "$d/pr.diff" "" "$d/rules.json" >/dev/null
-  python3 -c 'import json, sys; print(json.load(open(sys.argv[1]))["depth"])' "$d/rules.json"
-  rm -rf "$d"
+_scoped() {  # <path> <head text> -> WORK of a PR changing that one file, as fetch.sh
+  # leaves it: scope.json (git's file list) and triage.py's rules.txt and rules.json
+  python3 "$S/testdata/scoped_pr.py" "$(mktemp -d)/pr" "$1" "$2"
 }
-_expanded() {  # <pr.diff> <rule id>... -> "ok" when `expand` emits a body for each, and
+_depth() {  # <path> <head text> -> the depth rules.json records
+  python3 -c 'import json, sys; print(json.load(open(sys.argv[1]))["depth"])' \
+    "$(_scoped "$1" "$2")/rules.json"
+}
+_expanded() {  # <WORK> <rule id>... -> "ok" when `expand` emits a body for each, and
   # every derived rule has one; else what it lacks. From expand_rules' own return value.
   python3 - "$S" "$@" <<'PYEOF'
-import pathlib, subprocess, sys
-S, diff, want = pathlib.Path(sys.argv[1]), sys.argv[2], set(sys.argv[3:])
+import pathlib, sys
+S, work, want = pathlib.Path(sys.argv[1]), pathlib.Path(sys.argv[2]), set(sys.argv[3:])
 sys.path.insert(0, str(S))
 import triage
-rules = subprocess.run([sys.executable, str(S / "triage.py"), "rules", diff],
-                       capture_output=True, text=True, check=True).stdout
+rules = (work / "rules.txt").read_text()
 _, emitted, missing = triage.expand_rules(rules, (S / "rules.md").read_text())
 lacks = sorted(want - set(emitted))
 print("ok" if not lacks and not missing else f"no body for {lacks}, missing {missing}")
 PYEOF
 }
-t "skill code is not Quick" "$(_depth "$_skillcode")" "Standard"
-t "a prose-only diff is Quick" "$(_depth "$_prose")" "Quick"
-t "a Tier-2 file is Deep" "$(_depth "$_kern")" "Deep"
+t "skill code is not Quick" \
+  "$(_depth .claude/skills/review-pr/triage.py $'# prose quoting tl.program_id and num_warps\n')" "Standard"
+t "a prose-only diff is Quick" \
+  "$(_depth atom/README.md $'instead of calling aiter. with fp8_e8m0 and num_warps\n')" "Quick"
+t "a Tier-2 file is Deep" "$(_depth atom/model_ops/moe.py $'    num_warps = 4\n')" "Deep"
+t "a type not on the prose allowlist is code, not Quick" \
+  "$(_depth atom/configs/tuned_fmoe.csv $'token,expert\n')" "Standard"
 
 # Everything derived reaches the reviewer. STEP4 was once a `### STEP4` section, which the
 # one rules.md reader never saw: derived on every Tier-1 diff, read by nobody. It is a
 # `**STEP4 — **` body now, read like every rule. The K family is REVIEW.md's checklist; a
 # K id derived and not expanded is a check never asked.
 t "a Tier-1 diff with a new condition expands STEP4 and all of K1-K10" \
-  "$(d=$(mktemp -d)
-     printf 'diff --git a/%s b/%s\n--- a/%s\n+++ b/%s\n@@ -1,2 +1,2 @@\n-    x = 1\n+    if y:\n' \
-       atom/model_engine/model_runner.py atom/model_engine/model_runner.py \
-       atom/model_engine/model_runner.py atom/model_engine/model_runner.py > "$d/pr.diff"
-     _expanded "$d/pr.diff" STEP4 K1 K2 K3 K4 K5 K6 K7 K8 K9 K10)" "ok"
+  "$(_expanded "$(_scoped atom/model_engine/model_runner.py $'    if y:\n')" \
+       STEP4 K1 K2 K3 K4 K5 K6 K7 K8 K9 K10)" "ok"
 
 # J1 (process-env-write), the iron rule: product code under atom/ must not leave the process
 # environment changed. The first positive is the real instance, hi_contract.py's unrestored
@@ -407,10 +447,7 @@ t "reads, comparisons, comments, tests, process_env.py and plugin code do not" \
      _envw atom/plugin/vllm/deepseek_v4_cudagraph_patch.py '        os.environ[BREAKABLE_ENV] = "0"')" \
   "$(printf -- '-\n-\n-\n-\n-\n-\n-\n-\n-')"
 t "a J1 diff expands the J1 body" \
-  "$(d=$(mktemp -d)
-     printf 'diff --git a/%s b/%s\n--- a/%s\n+++ b/%s\n@@ -1,1 +1,2 @@\n+    os.environ.setdefault("ARCH", "gfx950")\n' \
-       "$_hi" "$_hi" "$_hi" "$_hi" > "$d/pr.diff"
-     _expanded "$d/pr.diff" J1)" "ok"
+  "$(_expanded "$(_scoped "$_hi" $'    os.environ.setdefault("ARCH", "gfx950")\n')" J1)" "ok"
 
 # A diff too large for one pass must SAY so, above the findings. Seven consecutive reviews
 # of ATOM#2762 (47 files / 16.6k added) each reported five findings -- the same count a
@@ -459,13 +496,11 @@ t "source lines alone can still exceed the bar"     "$(_cov_mixed 1 600 0 0)" "B
 # includes this PR. The ids live in the Check column now, where expand reads them and no
 # card ever quotes them.
 t "a diff deriving housekeeping rules still expands" \
-  "$(d=$(mktemp -d)
-     printf 'diff --git a/x.sh b/x.sh\n--- a/x.sh\n+++ b/x.sh\n@@ -0,0 +1,2 @@\n+# TODO fix\n+export ATOM_FOO=1\n' > "$d/pr.diff"
-     python3 "$S/triage.py" rules "$d/pr.diff" "" "$d/rules.json" >/dev/null 2>&1
+  "$(w=$(_scoped x.sh $'# TODO fix\nexport ATOM_FOO=1\n')
      hk=$(python3 -c 'import json, sys
 print(" ".join(r for r in json.load(open(sys.argv[1]))["rules"] if r.startswith("HK")))' \
-       "$d/rules.json")
-     if [ -n "$hk" ]; then _expanded "$d/pr.diff" $hk; else echo NO-HK-DERIVED; fi)" "ok"
+       "$w/rules.json")
+     if [ -n "$hk" ]; then _expanded "$w" $hk; else echo NO-HK-DERIVED; fi)" "ok"
 # check_prompts.py refusing stops the run as `flow`, and its whole output -- which names
 # the check that refused -- is in the log. run_one used to report every refusal as
 # "prompts drifted" and send the output that named the real one to /dev/null, so the

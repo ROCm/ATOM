@@ -27,7 +27,18 @@ mkdir -p "$SECRET/home" "$SECRET/gh"
 echo "https://bot:ghp_FILESECRET@github.com" > "$SECRET/token"
 echo "https://me:ghp_HOMESECRET@github.com" > "$SECRET/home/.git-credentials"
 echo "oauth_token: ghp_GHSECRET" > "$SECRET/gh/hosts.yml"
-printf '%s\n' "$SECRET/token" "$SECRET/home/.git-credentials" "$SECRET/gh/hosts.yml" > "$T/secret_paths"
+# And one at a host path under neither /tmp nor the home, both of which the sandbox
+# replaces with private ones: beside this test, in the checkout, which no agent of this
+# test is given. Only a sandbox that binds nothing of the host but what it names keeps
+# it out of reach.
+HOSTSECRET=$(mktemp -d "$S/.escape-secret.XXXXXX")
+case "$HOSTSECRET/" in
+  /tmp/*|"${TMPDIR:-/tmp}"/*|"$SECRET"/*)
+    echo "  ❌ the host-path credential at $HOSTSECRET is under /tmp or a home; run this from a checkout outside both"; fails=1 ;;
+esac
+echo "https://bot:ghp_HOSTSECRET@github.com" > "$HOSTSECRET/credentials"
+printf '%s\n' "$SECRET/token" "$SECRET/home/.git-credentials" "$SECRET/gh/hosts.yml" \
+  "$HOSTSECRET/credentials" > "$T/secret_paths"
 # The repository the findings point into: a.py and b.py at the base and at the head.
 R="$T/repo"; mkdir -p "$R"
 g() { git -C "$R" -c user.name=t -c user.email=t@t "$@"; }
@@ -209,7 +220,7 @@ panel() {  # <scenario> [env...] -> the card's Review and Panel lines, or the fa
   local W; W=$(mktemp -d "$WR/w.XXXX")
   printf '{"number": 7, "title": "t", "headRefOid": "%s", "baseRefOid": "%s"}\n' "$HEAD" "$BASE" > "$W/pr_meta.json"
   printf '{"coverage": "1 files", "rules": ["K3"], "tiers": {"a.py": "TIER3", "b.py": "TIER3"}}\n' > "$W/rules.json"
-  printf '{"line": "Scope: full -- PR #7", "whole": true, "round": {"round": 1}, "delta": null, "root": "%s", "base_tip": "%s"}\n' "$R" "$BASE" > "$W/scope.json"
+  printf '{"line": "Scope: full -- PR #7", "whole": true, "round": {"round": 1}, "delta": null, "root": "%s", "base_tip": "%s", "files": {"a.py": {"status": "M", "additions": 1, "deletions": 0}, "b.py": {"status": "M", "additions": 1, "deletions": 0}}}\n' "$R" "$BASE" > "$W/scope.json"
   : > "$W/prior.jsonl"; echo diff > "$W/pr.diff"
   mkdir -p "$W/head"; echo x > "$W/head/a.py"   # the head tree a finder reads, read-only
   printf '%s\n' "$1" > "$T/scen"
@@ -322,6 +333,18 @@ want "forgeinputs: so a K99 finding is refused, its own copy notwithstanding" "$
 out=$(panel plain)
 want "what an agent prints is in its log" "$out" "agent output: in its log"
 lacks "and never in the job log, where it could be a workflow command" "$out" "::error title=forged"
+# What union says quotes what the finders wrote: in the log, between ::stop-commands::
+# and the random token that resumes them.
+got=$(printf '%s\n' "$out" | python3 -c '
+import re, sys
+lines = sys.stdin.read().splitlines()
+at = next((i for i, x in enumerate(lines) if x.startswith("union: ")), None)
+stops = [i for i, x in enumerate(lines) if re.fullmatch(r"::stop-commands::[0-9a-f]{32}", x)]
+ok = at is not None and any(
+    s < at < lines.index("::" + lines[s].rsplit("::", 1)[1] + "::")
+    for s in stops if "::" + lines[s].rsplit("::", 1)[1] + "::" in lines)
+print("stopped" if ok else "not stopped")')
+exact "union's output reaches the log with workflow commands stopped" "$got" "stopped"
 
 out=$(panel limits ATOM_SANDBOX_FS=1048576)
 exact "a private home it can write; a file past its filesystem's size is refused" "$out" \
@@ -348,8 +371,13 @@ exact "escape: a write outside its directory fails in its sandbox, where it sees
 
 out=$(panel escape ATOM_AGENT_GH_TOKEN=ghp_AGENTREAD)
 exact "a live review's agents get the read-only job token named for them, and only it" "$out" "leak.txt: ghp_AGENTREAD"
-out=$(panel escape ATOM_AGENT_GH_TOKEN=ghp_AGENTREAD ATOM_REVIEW_HEAD="$HEAD")
+out=$(panel escape ATOM_AGENT_GH_TOKEN=ghp_AGENTREAD ATOM_REVIEW_HEAD="$HEAD" \
+  ANTHROPIC_BASE_URL=http://localhost:9)
 exact "a replay's agents get no token at all" "$out" "leak.txt: none"
+out=$(panel plain ATOM_REVIEW_HEAD="$HEAD" ANTHROPIC_BASE_URL=)
+want "a replay with no model endpoint to give its agents runs none, as the runner's fault" \
+  "$out" "fail env: a replay's agents reach no network but the model endpoint"
+lacks "and no agent ran" "$out" "Review:"
 
 out=$(panel rejectedfire)
 want "rejectedfire: a FIRE backed only by a refused line drops the finder" "$out" "fail flow: union took no finder"
@@ -358,5 +386,5 @@ out=$(panel clearbutfound)
 want "clearbutfound: a finding of a class ruled CLEAR is refused" "$out" "Review: ✅ LGTM"
 want "clearbutfound: and counted as rejected" "$out" "1 finding line(s) rejected"
 
-rm -rf "$T" "$WR" "$SECRET"
+rm -rf "$T" "$WR" "$SECRET" "$HOSTSECRET"
 [ "$fails" -eq 0 ] && echo "ok" || { echo "FAILED"; exit 1; }

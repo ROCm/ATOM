@@ -8,11 +8,12 @@ Replaces Step 3's self-applied prose checklist. Emits only the matching rules so
 the model reads ~12 instead of all of them.  Conservative: when a type cannot be decided
 structurally it is INCLUDED, never dropped.
 """
-import ast, difflib, re, sys, pathlib, collections
+import ast, difflib, json, re, sys, pathlib, collections
 from collections import OrderedDict
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
 import _atom_triage  # ATOM-only and linted: file type, family K, depth, STEPn sections
+import _panel  # git with no inherited config
 
 # ATOM's backbone table (spec S7.2 / the original SKILL.md's Step 4 table). Unlike
 # aiter, ATOM's Tier 1 is not "import chain" -- ATOM has no module whose breakage kills
@@ -78,7 +79,43 @@ def parse(diff):
             if ln.startswith("new file mode"): files[cur]["new"] = True
             elif ln.startswith("+") and not ln.startswith("+++"): files[cur]["add"].append(ln[1:])
             elif ln.startswith("-") and not ln.startswith("---"): files[cur]["del"].append(ln[1:])
+    for f in files.values():
+        f["added"] = len(f["add"])
     return files
+
+
+def scoped_files(scope_path):
+    """`rules`' input: the PR's files as _scope.py recorded them (scope.json `files`,
+    git's own list, read from `-z` output), each with its added and deleted lines from
+    git's diff of that path alone and its added-line count git's; None when git could
+    not name them. No path is taken from a diff's text: a name with a space, or one git
+    quotes, is as it is."""
+    kept = json.loads(pathlib.Path(scope_path).read_text(encoding="utf-8"))
+    if kept.get("files") is None:
+        return None
+    out = OrderedDict()
+    for path, change in kept["files"].items():
+        add, dele = changed_lines(kept["root"], kept["merge_base"], kept["head"], path)
+        out[path] = {"add": add, "del": dele, "new": change["status"] == "A",
+                     "added": change["additions"]}
+    return out
+
+
+def changed_lines(root, base, head, path):
+    """(added, deleted) lines of one file between two commits: git's diff of that path
+    alone (a literal pathspec, no context), the lines after its first hunk header. A
+    renamed file's diff alone is its whole content added."""
+    raw = _panel.git(root, "diff", "-U0", "--no-ext-diff", "--no-textconv", "--no-color",
+                     base, head, "--", f":(literal){path}")
+    add, dele, body = [], [], False
+    for line in raw.decode("utf-8", "replace").split("\n"):
+        if line.startswith("@@"):
+            body = True
+        elif body and line.startswith("+"):
+            add.append(line[1:])
+        elif body and line.startswith("-"):
+            dele.append(line[1:])
+    return add, dele
 
 
 def _calls(src, name):
@@ -1125,7 +1162,7 @@ def coverage_text(files):
     # counting the nine would flag exactly the PRs that are best covered.
     code = {path: f for path, f in files.items() if not TEST_PATH.search(path)}
     nf = len(code)
-    na = sum(len(f["add"]) for f in code.values())
+    na = sum(f["added"] for f in code.values())
     if nf <= BIG_FILES and na <= BIG_ADDED:
         return f"{nf} files / {na} added lines -- within one review pass"
     over = []
@@ -2600,13 +2637,19 @@ if __name__ == "__main__":
             print()
         raise SystemExit(0)
 
-    title = sys.argv[3] if len(sys.argv) > 3 else ""
-    # rules <diff> [title] [rules.json]: the same facts as JSON for _panel.py, so no
-    # reader has to find them in the text below again.
-    facts = sys.argv[4] if len(sys.argv) > 4 else ""
+    # rules <diff> <title> <rules.json> <scope.json>: the same facts as JSON for
+    # _panel.py, so no reader has to find them in the text below again. The PR's files
+    # are scope.json's, git's own list (_scope.py), each read from git path by path:
+    # this gives every one of them its tier and its families, and takes no path from
+    # the diff's text, where a name with a space or one git quotes is lost.
+    if len(sys.argv) != 6:
+        print("usage: triage.py rules <diff> <title> <rules.json> <scope.json>",
+              file=sys.stderr)
+        raise SystemExit(2)
+    title, facts = sys.argv[3], sys.argv[4]
     try:
-        files = parse(diff)
-        types = derive(files, title, diff)
+        files = scoped_files(sys.argv[5])
+        types = derive(files, title, diff) if files else []
     except Exception as exc:
         # Never take the review down, and never silently narrow it: a diff this cannot
         # parse falls back to the full rule set, which is the pre-derivation behaviour.

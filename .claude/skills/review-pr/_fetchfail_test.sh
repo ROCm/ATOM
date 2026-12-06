@@ -71,8 +71,30 @@ check "a restricted account is named as one, not as throttling" "$(cat "$T/messa
 limits 5000 4999 5000 4999 "$RESET"
 FETCH_RC=3 run
 check "a failure with quota left is not called a quota" "$(cat "$T/message")" \
-  "fetch.sh failed (exit 3), its output is above -- check gh auth/token, network, git and disk on the runner"
+  "fetch.sh failed (exit 3), its output is above ($(cat "$T/W" 2>/dev/null)/fetch.out) -- check gh auth/token, network, git and disk on the runner"
 check "and is the environment's" "$(cat "$T/class")" "env"
+
+# 5) What fetch.sh prints carries the PR's text (a comment, a conflicted file name): it
+# goes to WORK/fetch.out, and reaches the job log only between ::stop-commands:: and the
+# token that resumes them, so a line of it is never a workflow command.
+printf '#!/usr/bin/env bash\necho "::error title=forged::a file name"\nexit 1\n' > "$T/skill/fetch.sh"
+rm -f "$T/W"
+PATH="$T/bin:$PATH" TMPDIR="$T" bash "$T/region.sh" > "$T/log" 2>&1
+check "fetch.sh's output is in WORK/fetch.out" "$(cat "$(cat "$T/W")/fetch.out")" \
+  "::error title=forged::a file name"
+check "and in the log only where workflow commands are stopped" "$(python3 - "$T/log" <<'PY'
+import re, sys
+lines = open(sys.argv[1]).read().splitlines()
+start = [i for i, x in enumerate(lines) if re.fullmatch(r"::stop-commands::[0-9a-f]{32}", x)]
+forged = lines.index("::error title=forged::a file name")
+if len(start) != 1 or not start[0] < forged:
+    print("not stopped before it")
+else:
+    tok = lines[start[0]].rsplit("::", 1)[1]
+    end = lines.index(f"::{tok}::") if f"::{tok}::" in lines else -1
+    print("stopped" if forged < end else "not resumed after it")
+PY
+)" "stopped"
 
 rm -rf "$T"
 [ "$fails" -eq 0 ] && echo "ok" || { echo "FAILED"; exit 1; }

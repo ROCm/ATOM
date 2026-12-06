@@ -28,7 +28,8 @@ read: a text field is one line of at most MAX_FIELD characters, `line` an int (n
 bool) within the file at its side's tree, `sev`, `class`, `side`, `tier`, `status`,
 `verdict` and `disposition` one of a fixed set (`class` one of the rules derived for
 this PR, rules.json), `file` a path of that tree, or the PR text. A finding is in scope
-when its file is one of the PR's (round 1) or of the delta (later rounds), or, for a K2,
+when its file is one of the PR's (round 1: scope.json `files`, git's list) or of the
+delta (later rounds), or, for a K2,
 K3 or K8 site, its `via` names one; a later round also takes old code marked `missed`.
 A ledger FIRE needs a finding of that class this module accepted, and a finding needs
 its class ruled FIRE. Each `core_files` entry is a file of the PR, at the tier triage.py
@@ -70,10 +71,12 @@ escaped (esc).
 """
 
 import collections
+import contextlib
 import html
 import json
 import os
 import pathlib
+import secrets
 import stat
 import subprocess
 import sys
@@ -122,6 +125,14 @@ META = "pr_meta.json"
 SEATS = "seats"
 # The fields of a finding the hidden block carries to the next round.
 CARRIED = ("id", "file", "side", "line", "sev", "class", "problem")
+# A carried finding's problem, and the card line of one still open or closed, is cut to
+# this many characters: the open findings ride in every later review's body, which
+# GitHub caps (_publish.py BODY_CAP), and only new findings can be cut from it there.
+CARRY_PROBLEM = 300
+# What the still-open and closed lists and the hidden block may take of a review body
+# together; over it the gate is red and nothing is posted (a review that cannot carry
+# its own open findings is not one).
+CARRY_BUDGET = 30000
 # What the vote makes of an open finding of the last round, by its own outcome.
 PRIOR_OUTCOME = {"posted": "open", "killed": "closed", "held": "undecided"}
 BALLOT = "ballot.jsonl"
@@ -242,6 +253,35 @@ def esc(value):
     return out.replace("@", "@\u200d").replace("![", "&#33;[")
 
 
+@contextlib.contextmanager
+def commands_stopped():
+    """While open, nothing printed is a workflow command: GitHub's ::stop-commands::
+    and the random token that resumes them, for output that quotes the PR or an agent
+    (_run_lib.sh's log_untrusted, for a file)."""
+    token = secrets.token_hex(16)
+    print(f"::stop-commands::{token}", flush=True)
+    try:
+        yield
+    finally:
+        print(f"::{token}::", flush=True)
+
+
+def short(value, limit):
+    """`value` cut to at most `limit` characters at a word, with an ellipsis when cut."""
+    if len(value) <= limit:
+        return value
+    return value[:limit].rsplit(" ", 1)[0] + "…"
+
+
+def carried_fields(finding):
+    """The fields of a finding the hidden block carries, its problem cut to
+    CARRY_PROBLEM characters."""
+    keep = {k: finding.get(k) for k in CARRIED}
+    if isinstance(keep["problem"], str):
+        keep["problem"] = short(keep["problem"], CARRY_PROBLEM)
+    return keep
+
+
 def distinct(rows, where):
     """PanelError when two rows share an id: a vote, a fold and the carried block are
     keyed by id, so a shared one would decide two findings as one."""
@@ -288,14 +328,23 @@ class Round:
             raise PanelError(f"{SCOPE}: delta is not a list of paths")
         if not isinstance(self.rules, list):
             raise PanelError(f"{RULES}: rules is not a list")
-        # None when triage.py could not read the diff's files (rules.json says why on
-        # the Coverage line); the file-scope and tier checks then cannot run.
+        # The PR's files are scope.json's, git's list (_scope.py); None when git could
+        # not name them, and then the file-scope and tier checks cannot run. triage.py
+        # tiers exactly those paths, or none when its derivation failed.
+        files = self.kept.get("files")
+        if files is not None and not (
+            isinstance(files, dict) and all(isinstance(p, str) and p for p in files)
+        ):
+            raise PanelError(f"{SCOPE}: files is not a map of path to its change")
         if self.tiers is not None and not (
             isinstance(self.tiers, dict)
             and all(t in TIERS for t in self.tiers.values())
+            and set(self.tiers) == set(files or ())
         ):
-            raise PanelError(f"{RULES}: tiers is not a map of path to tier")
-        self.files = None if self.tiers is None else list(self.tiers)
+            raise PanelError(
+                f"{RULES}: tiers is not a tier for each of {SCOPE}'s files"
+            )
+        self.files = None if files is None else list(files)
         self.backbone = [p for p, t in (self.tiers or {}).items() if t != "TIER3"]
         rows = [row for _, row in jsonl(work / PRIOR) if row]
         rows = [r for r in rows if text(r.get("id"))]
@@ -576,7 +625,8 @@ def still_line(prior):
     line = prior.get("line")
     anchor = f"`{where}:{line}`" if type(line) is int else f"`{where}`"
     sev = SEVERITY.get(prior.get("sev"), SEVERITY["warn"])
-    return f"{sev} {anchor} {esc(str(prior.get('problem')))} [{esc(str(prior['id']))}]"
+    problem = esc(short(str(prior.get("problem")), CARRY_PROBLEM))
+    return f"{sev} {anchor} {problem} [{esc(str(prior['id']))}]"
 
 
 STILL_OPEN = "**Still open from an earlier round:**"
@@ -621,7 +671,7 @@ def take_finder(work, finder, k, rnd):
 def prior_item(prior):
     """An open finding of the last round as the vote takes it: its fields as that
     round's block carried them, never `missed`, marked `prior`."""
-    keep = {k: prior.get(k) for k in CARRIED}
+    keep = carried_fields(prior)
     sev = keep["sev"] if keep["sev"] in SEVERITY else "warn"
     return dict(keep, sev=sev, missed=False, prior=True)
 
@@ -942,10 +992,17 @@ def gate(work, sat):
         "pr": rnd.meta.get("number"),
         "head": rnd.meta.get("headRefOid"),
         "round": rnd.number,
-        "open": [{k: f.get(k) for k in CARRIED} for f in posted + still],
+        "open": [carried_fields(f) for f in posted + still],
     }
     v = verdict_of(rnd, card, posted, held, (still, closed), notes, carry)
     write_verdict(work, v)
+    carrying = len(carry_line(carry)) + sum(map(len, v["still_open"] + v["closed"]))
+    if carrying > CARRY_BUDGET:
+        print(
+            f"OPEN FINDINGS OVER BUDGET: the still-open and closed lists and the hidden "
+            f"block take {carrying} characters, over {CARRY_BUDGET} of a review body"
+        )
+        return 1
     if found and not voted:
         # Nothing is posted either way; red says the vote never happened, so the run
         # reports it instead of publishing a card that verified nothing.
