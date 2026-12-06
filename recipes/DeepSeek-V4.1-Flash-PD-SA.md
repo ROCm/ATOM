@@ -14,6 +14,21 @@ measured on the code-equivalent stack of §0 (12-01 image + mounts), **not on
 this image** [not measured on this image]; re-validate one point before quoting
 them (§7). Mooncake is the image's stock build; see the known issue in §3.4.
 
+**Update 12-06: the front end is atomesh over gRPC; no ingress kit.** P and D
+serve ATOM's `atom.grpc.v1` service (`--grpc-port`, ATOM #3673) beside HTTP,
+and the image's own atomesh (#3675, #3676) routes the P/D pairs over it: it
+renders the V4.1 chat, tokenizes (fastokens) and sends token ids; aiperf talks
+to atomesh directly (§5.5). Everything needed is merged and in
+`nightly_202612050750`; nothing outside the public images is needed any more.
+Limit: `--grpc-port` needs `--api-server-count 1` on that server, so every D
+in §5.4 now runs one API server (c512-c2048 were measured with 4 over HTTP;
+with 1 over gRPC they are [not measured]). c256 on `nightly_202612050750`
+with this front end, 900 s window [measured, 12-06]: x 273.8, y_SA 159,234,
+P90 E2E 133.4, TTFT mean 518 ms (P50 297 / P90 867 / P99 5,587), 11,217
+requests, 0 errors, 0 `-800`; the first 900 s of the §2 c256 run (HTTP router
+behind an encoding ingress): 277.9 / 156,042 / 130.0 / 531 ms (304 / 898 /
+5,607). atomesh used 9-26% of one core and 0.9 ms of preparation per request.
+
 This recipe replaces the layouts of the merged recipe
 [ROCm/ATOM#4112](https://github.com/ROCm/ATOM/pull/4112)
 (`recipes/DeepSeek-V4.1-Flash-PD.md`, "the old recipe") where the new points
@@ -90,10 +105,9 @@ variable, image, source tree and file, in one place), §5.9 (one point from an
 empty node pair to a result, c1280, step by step), §5.6-5.8 (gates, health
 checks, failures), §6 (accuracy gate).
 
-**What only AMD can provide** (nothing else in §5 needs a file from outside
-this recipe and public repositories / images): the encoding-ingress kit (§5.5), and, for the
-as-measured router form only, the atomesh binary (§5.5; `$IMAGE`'s own
-atomesh is the alternative).
+**Nothing outside this recipe and public repositories / images is needed.**
+The router is the atomesh that `$IMAGE` ships, over gRPC (§5.5); there is no
+ingress and no separately provided binary.
 
 **Naming.** `xPyD` counts instances: "P 2x DEP2 + D DEP8, 12 GPUs" is two
 prefill instances of 2 GPUs each and one decode instance of 8 GPUs.
@@ -135,6 +149,12 @@ offload to the Mooncake Store on P only.
 Router policy (every point): atomesh `--prefill-policy cache_aware
 --decode-policy cache_aware --cache-threshold 1.0 --balance-abs-threshold 0
 --balance-rel-threshold 1.0`, one `--prefill` per P instance (§5.5).
+
+Front end: the §2 points were measured with atomesh routing P/D over HTTP
+behind an encoding ingress (prompt ids sent as base64). §5 now uses atomesh
+over gRPC (`--grpc-port` on P and D, `grpc://` workers, no ingress), which
+needs one API server per server: the "4 API servers" of the D column above
+become 1 under gRPC. Measured with gRPC: c256 only (900 s window, §0).
 
 Shared-expert fusion (`shared_in`, ATOM #3894/#3940 + aiter #8878/#9116): on
 main it turns itself on for every MegaMoE layer whose aiter accepts it, on P
@@ -276,7 +296,7 @@ Known issue: under long runs Mooncake RDMA transfers can occasionally fail with 
 Checked field by field on 12-05 (server flags, every `-e`, every mount, EPLB
 JSON, Store size / owners / NICs / NUMA, P `rdma_devices`, ports, API servers,
 image) against the docker commands each point executed; on 12-05 the Store,
-router, ingress and client commands, the Store side files and the warm-up /
+router, ingress and client commands of the HTTP runs, the Store side files and the warm-up /
 gate scripts were also checked against what the c1280 run executed. For c256,
 c768, c1280 and c2048 the P and D commands of §5 are the executed ones except
 for the three unread variables and the unused profiler flag below. Everything
@@ -295,13 +315,12 @@ else that differs:
 | c512 | P env | `AITER_MEGA_EP2_REDUNDANT=1`, `AITER_MEGA_EP2_LARGE_TUNE=bnt0ep1` | not set | local aiter switches; upstream P uses aiter's native EP2 R=32 layout |
 | c512 | D env | `ATOM_MEGA_CAPTURE_LARGE=1` | not set | local switch; no reader in main |
 | c512 | ATOM / aiter / Mooncake / image | local tree (+ local `mooncake_connector.py`, `numa_utils.py`), aiter overlays, 11-24 image | upstream stack, the c768 command | c512 not run on the upstream stack [estimate, §2] |
-| ingress | keep-alive / timeout flags | `--max-keepalive-connections 2048 --timeout-keep-alive 600 --request-timeout 7200` | listed in §5.5 | were missing from the previous revision |
-| all | host paths, IPs, container names | our cluster's paths and names | placeholders of §5.1 (`$WORK/...`, `192.0.2.x`), names `atom-P<i>`, `atom-D`, `store-*`, `atomesh-router`, `ingress`, `agentx-client` | names only |
+| all | host paths, IPs, container names | our cluster's paths and names | placeholders of §5.1 (`$WORK/...`, `192.0.2.x`), names `atom-P<i>`, `atom-D`, `store-*`, `atomesh-router`, `agentx-client` | names only |
 | all | Mooncake | image + local fix for the §3.4 issue, mounted in every P, D and Store container, with its env | image's stock Mooncake | SA does not mount it; 0 `-800` in the four upstream runs |
 | all | Store master / owner image | `rocm/atom-dev:agentx-v41-mega-p2-t1-20261124@sha256:dfab…` (also at c64-c2048, whose P/D ran the 12-01 image) | `$STORE_IMAGE` = the same image | as measured; the previous revision ran the Store on `$IMAGE`, which has `gcc`, `mooncake_master` and the same stock Mooncake but was not measured for the Store |
 | all | Store owner label and readiness key | `<node>r<NIC digit>`, key suffix = run name | `<owner IP>-<NIC>`, suffix `sa` | labels only (written to `progress.json` / `ready.json` and one test key) |
-| c64-c2048 | router image and binary | `rocm/atom-dev@sha256:c9f5678…` running a mounted atomesh 0.2.0 built from late-November ATOM main | as measured (binary from AMD), or `$IMAGE`'s own `/usr/local/bin/atomesh` 0.2.0 | the image's build was not measured with these points (§5.5) |
-| all | router / ingress tokenizer view | a view whose `config.json` / tokenizer files are links into `/model-weights` | `$MODEL_VIEW` (copies of the same files) | same files |
+| c64-c2048 | front end | HTTP: an encoding ingress (chat render + tokenize, base64 prompt ids) in front of atomesh 0.2.0 built from late-November ATOM main (HTTP P/D), D with 4 API servers at c512-c2048 | gRPC: `$IMAGE`'s own atomesh routes P/D over `atom.grpc.v1`; P and D add `--grpc-port`; D runs 1 API server | gRPC measured at c256 only (900 s window, §0); c512-c2048 with gRPC [not measured] |
+| all | router tokenizer view | a view whose `config.json` / tokenizer files are links into `/model-weights` | `$MODEL_VIEW` (copies of the same files) | same files |
 | all | client wrapper | a wrapper ran exactly the §5.5 `aiperf profile` command and environment, plus a passive hook that saved warm-up request bodies (`ATOM_NATIVE_REPLAY_FIXED_BID`, `ATOM_NATIVE_REPLAY_ASSET_DIR`, `PYTHONPATH=<out>/reuse`) and a 10 s poller of every server's `/metrics` | `aiperf profile` directly | the hook and the poller send no requests and change none; dropped |
 | all | gate, pre-warm, rail warm-up, Store gate, Mooncake check | our run driver (`gate`, `prewarm.py`, `railwarm.py <spec>`, Store/PSI loop, per-process maps check) | §5.6 scripts and functions: the same requests, counts, thresholds and timeouts; inputs as arguments instead of a run spec | interface only |
 
@@ -342,19 +361,17 @@ its own Store owner directories there).
 ```bash
 # ---------- nodes and ports ----------
 P_HOST=192.0.2.11      # P node IP (example): P instances, P-node Store owners; Store master at c1 and c256-c768
-D_HOST=192.0.2.12      # D node IP (example): D, router, ingress, client; Store master at c2-c64 and c1280/c2048
+D_HOST=192.0.2.12      # D node IP (example): D, router (atomesh), client; Store master at c2-c64 and c1280/c2048
 BASE=26000             # port base; every port below stays under 32768 (§5.8). Measured: 26000 (c512-c2048), 27000 (c256), 24000 (c1-c64)
-ROUTER_PORT=$((BASE+30)) ROUTER_PROM_PORT=$((BASE+31)) INGRESS_PORT=$((BASE+40))
+ROUTER_PORT=$((BASE+30)) ROUTER_PROM_PORT=$((BASE+31))   # atomesh: the OpenAI endpoint the client uses, and its Prometheus port
 STORE_RPC=$((BASE+570)) STORE_HTTP=$((BASE+571)) STORE_METRICS=$((BASE+572))
 # Servers: P instance i on BASE+100*(i+1) (P node), D on BASE+100 (D node); each server also uses
-# +2 (DP master), +10.. (DP base, one per rank) and +20 (P/D handshake).
+# +2 (DP master), +10.. (DP base, one per rank), +20 (P/D handshake) and +50 (gRPC, atom.grpc.v1).
 
 # ---------- images (all on Docker Hub) ----------
 IMAGE=rocm/atom-dev:nightly_202612050750    # P and D: all PRs merged (§0); not measured on this image. As measured: nightly_202612011644 + §5.1.1 B
 STORE_IMAGE=rocm/atom-dev:agentx-v41-mega-p2-t1-20261124@sha256:dfab939840610124989d4864fbf7e3e0c5a786ab16c25acfa41c74e939d25d37  # Store master/owners (and lm_eval, §6), as measured
 # STORE_IMAGE=$IMAGE   # alternative [not measured]: $IMAGE also ships mooncake_master, gcc, the same stock Mooncake and lm_eval
-ROUTER_IMAGE=rocm/atom-dev@sha256:c9f5678138ba5ec44c1b35edb3f92568bd3d274d91c5079c720348335d901597   # router runtime, as measured (§5.5)
-INGRESS_IMAGE=rocm/atom-dev@sha256:b0029ebfa2f7fa67f7b65791c999e610b624676ee723e528ef7c07e40ca5b374  # encoding-ingress runtime, as measured
 CLIENT_IMAGE=rocm/atom-dev@sha256:50b431e6a9eb364961c5b07808a700ce2f17f6ea46ae3dbdd72ff0e28908155b   # aiperf 0.12.0 (/opt/aiperf) with the inferencex-agentx-mvp scenario
 
 # ---------- model ----------
@@ -370,8 +387,6 @@ SCRIPTS=$WORK/scripts            # fadv.py, gate.py, prewarm.py, railwarm.py (§
 OUT=$WORK/out                    # client output and saved logs: $OUT/c<conc>/
 ATOM_SRC=$WORK/src/ATOM          # §5.1.1 (any ATOM checkout for the metrics script; the measured tree for B)
 AITER_SRC=$WORK/src/aiter        # §5.1.1 B only
-INGRESS_KIT=$WORK/ingress        # front/ workspace/ deps/ inductor/ fastokensdeps/ (§5.5)
-ATOMESH_BIN=$WORK/bin/atomesh    # only for the as-measured router form (§5.5)
 CLIENT_HF=$WORK/client-hf        # Hugging Face cache holding the AgentX dataset (§5.5)
 CLIENT_CACHE=$WORK/client-cache  # aiperf cache (dataset mmap)
 
@@ -387,7 +402,7 @@ One-time preparation, on both nodes:
 
 ```bash
 mkdir -p $CACHE/atom $CACHE/mori $CACHE/aiter-jit $STORE_DIR/tpl $SCRIPTS $OUT $WORK/src $WORK/bin
-for i in $IMAGE $STORE_IMAGE $ROUTER_IMAGE $INGRESS_IMAGE $CLIENT_IMAGE; do docker pull $i; done
+for i in $IMAGE $STORE_IMAGE $CLIENT_IMAGE; do docker pull $i; done
 # JIT cache seeded from the image, so its .so files match the image's aiter
 docker run --rm --entrypoint bash -v $CACHE/aiter-jit:/seed $IMAGE -c "cp -a /app/aiter-test/aiter/jit/. /seed/"
 # Model view, as measured: config.json, tokenizer.json, tokenizer_config.json and the checkpoint's encoding/
@@ -477,7 +492,8 @@ P_CG='[1,2,4,8,16,24,32,48,64,96,128]'
 D_CG_MONO='[1,2,4,6,8,10,12,14,16,18,20,22,24,28,32,36,40,44,48,64]'
 D_CG_81='[1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30,31,32,33,34,35,36,37,38,39,40,41,42,43,44,45,46,47,48,49,50,51,52,53,54,55,56,57,58,59,60,61,62,63,64,68,72,76,80,84,85,88,92,96,100,104,108,112,116,120,124,128]'
 
-# run_atom NAME HOST PORT ROLE TP SEQS CG [extra server args...]; uses the arrays XENV (env) and SRC_MNT
+# run_atom NAME HOST PORT ROLE TP SEQS CG [extra server args...]; uses the arrays XENV (env) and SRC_MNT.
+# Every server also serves atom.grpc.v1 on PORT+50 (--grpc-port; needs --api-server-count 1), which atomesh routes over (§5.5).
 run_atom() {
   local name=$1 host=$2 port=$3 role=$4 tp=$5 seqs=$6 cg=$7; shift 7
   local kvrole=kv_producer mbt=(); [ $role = D ] && { kvrole=kv_consumer; mbt=(--max-num-batched-tokens 1024); }
@@ -493,7 +509,7 @@ run_atom() {
     --data-parallel-master-port $((port + 2)) --data-parallel-base-port $((port + 10)) \
     --max-num-seqs $seqs "${mbt[@]}" \
     --kv-transfer-config "{\"kv_connector\": \"mooncake\", \"kv_role\": \"$kvrole\", \"proxy_ip\": \"$host\", \"handshake_port\": $((port + 20)), \"protocol\": \"rdma\"}" \
-    --cudagraph-capture-sizes "$cg" "${TAIL_ARGS[@]}" "$@"
+    --cudagraph-capture-sizes "$cg" "${TAIL_ARGS[@]}" "$@" --grpc-port $((port + 50))
 }
 # p_env STORE_MASTER_IP STORE_NICS [OWNER_NICS]: P env every point shares (sets XENV; P runs on $P_HOST)
 p_env() {
@@ -692,7 +708,7 @@ mounted), the master reports the full capacity and the host's memory PSI
 
 Port layout (variables in §5.1): `BASE=26000` (every port below 32768, see §5.8). P instance `i`
 on `BASE + 100*(i+1)`, D on `BASE + 100` of the D node; DP master +2, DP base
-+10, P/D handshake +20; router `BASE+30` (Prometheus +31), ingress `BASE+40`,
++10, P/D handshake +20, gRPC +50; router `BASE+30` (Prometheus +31),
 Store `BASE+570..572`. Measured bases: 24000 (c1-c64), 26000 (c512-c2048),
 27000 (c256); the c1-c32 runs put D on `BASE+500` (DP master +502, base +510,
 handshake +520) and the Store on `BASE+70..72` (port numbers only).
@@ -766,7 +782,7 @@ start_p() {
   run_atom atom-P$I $P_HOST $((BASE + 100 * (I + 1))) P $TP 128 "$P_CG" "${P_ARGS[@]}" \
     --enable-eplb --eplb-config "$(p_eplb $R)"
 }
-# start_d API_SERVERS ARM_FORWARDS(0 = no D-side EPLB)
+# start_d API_SERVERS ARM_FORWARDS(0 = no D-side EPLB). API_SERVERS must be 1: --grpc-port refuses --api-server-count > 1.
 start_d() {
   local API=$1 ARMF=$2 extra=()
   [ $API -gt 1 ] && extra+=(--api-server-count $API)
@@ -782,11 +798,11 @@ start_p 0 2 1-2 rdma0,rdma1 32; wait_p 0 2
 start_d 1 0                                                         # D node
 
 # c768 (as measured) and c512 (same command; c512 was measured only on the older stack, §3.6):
-# Store 4 x 256 GiB on the P node (master there); 2 P; D 4 API servers
+# Store 4 x 256 GiB on the P node (master there); 2 P; D 1 API server (measured over HTTP with 4, see the note below)
 STORE_MASTER_IP=$P_HOST; store_master; for n in rdma4 rdma5 rdma6 rdma7; do store_owner $P_HOST $n 256; done
 start_p 0 2 1-2 rdma0,rdma1 32
 start_p 1 2 3-4 rdma2,rdma3 32; wait_p 0 2; wait_p 1 2
-start_d 4 0
+start_d 1 0
 
 # c1280: Store 2 TiB, master on the D node; P-node owners on the two NICs no P uses, D-node owners on rdma3/rdma7
 STORE_MASTER_IP=$D_HOST; store_master                                                            # D node
@@ -795,7 +811,7 @@ store_owner $D_HOST rdma3 512 --cpuset-mems 0; store_owner $D_HOST rdma7 512 --c
 start_p 0 2 1-2 rdma0,rdma1 32
 start_p 1 2 3-4 rdma2,rdma3 32
 start_p 2 2 5-6 rdma4,rdma5 32; wait_p 0 2; wait_p 1 2; wait_p 2 2
-start_d 4 3000
+start_d 1 3000
 
 # c2048: Store 2 TiB, master on the D node, owners rdma3 (NUMA 0) + rdma7 (NUMA 1) on both nodes; 2 x DEP4 P
 STORE_MASTER_IP=$D_HOST; store_master
@@ -803,10 +819,17 @@ store_owner $P_HOST rdma3 512 --cpuset-mems 0; store_owner $P_HOST rdma7 512 --c
 store_owner $D_HOST rdma3 512 --cpuset-mems 0; store_owner $D_HOST rdma7 512 --cpuset-mems 1
 start_p 0 4 1-4 rdma0,rdma1,rdma2,rdma3 64
 start_p 1 4 5-8 rdma4,rdma5,rdma6,rdma7 64; wait_p 0 4; wait_p 1 4
-start_d 4 8000
+start_d 1 8000
 ```
 
-As measured, the router, ingress and client ran on the D node.
+The router (atomesh) and the client run on the D node.
+
+**D API servers.** The §2 c512-c2048 points ran D with 4 API servers behind
+the HTTP router; the gRPC front end needs one (`--grpc-port` refuses
+`--api-server-count` > 1), so the commands above start D with one. With gRPC
+the API process does no tokenizing or JSON work for the prompt (it gets token
+ids), but c512-c2048 on one D API server over gRPC were [not measured]; c256
+(1 API server in both forms) was (§0).
 
 **D-side EPLB (#4178) rules.** `ATOM_EPLB_DECODE_STATS=1` makes every real
 forward commit expert load (decode included) and advances the rebalance
@@ -825,73 +848,60 @@ traffic and freezes. `ATOM_EPLB_DECODER_LAYERS=1` places all 40 layers
 - The DSpark draft MoE gets no redundant slots at the measured head `d520e6e9a` (a default-path change of #4178 for any `--enable-eplb`). #4178's current head `d471c537b` keeps them for a draft layer whose shared expert is fused [source, not measured].
 - Use it at c1280 and c2048 only. At c256-c768 (5-22 rows/rank) the redundant layout's own cost cancels the balance gain (c768, both without shared_in: x 186.1 with it vs 190.7 without); below c256 the warm-up is shorter than the arm point and the rebalance (~1.5 s migration) lands in the window.
 
-### 5.5 Router, ingress, client
+### 5.5 Router (atomesh over gRPC), client
 
-All three ran on the D node at c64-c2048 (the commands below assume that);
-requests flow client → ingress (`$INGRESS_PORT`) → router
-(`$ROUTER_PORT`) → P, then D. The ingress and the client do not ship with
-ATOM; the router (atomesh) is part of ATOM.
-
-**Router (atomesh).** As measured: atomesh 0.2.0 built from late-November ATOM
-main, mounted into `$ROUTER_IMAGE` (the binary is provided by AMD; it needs
-the image's Python 3.12 and ROCm SDK libraries). Without that binary, use the
-atomesh 0.2.0 that `$IMAGE` ships at `/usr/local/bin/atomesh` (it resolves all
-its libraries in that image; not measured with these points):
+Both run on the D node; requests flow client → atomesh (`$ROUTER_PORT`,
+OpenAI API) → P, then D, over gRPC (`atom.grpc.v1`). atomesh renders the
+chat with its port of V4.1's encoder (chosen from `model_type` in
+`config.json`, token for token as ATOM's server renders it), tokenizes with
+fastokens (probed against the HuggingFace tokenizer at registration; it falls
+back to HuggingFace on any mismatch), and sends the prompt to P and D as token
+ids; P and D answer token ids, which atomesh detokenizes and streams. It
+reads each worker's model, tokenizer path, chat template, end-of-sequence ids
+and P's KV-transfer info from the servers (`GetModelInfo` /
+`GetServerInfo`), so `--prefill` / `--decode` take `grpc://` URLs and no
+bootstrap port. Prefill policy, decode policy and DP placement are the
+HTTP router's: no `--dp-aware`, so each server's own DP balancer
+(`share_cache` on P, `least_requests` on D) places the request, and
+`ATOM_FRONTEND_PREFIX_HASH=1` hashes the prompt blocks from the ids in the
+server's API process as before. The client and atomesh need nothing outside
+`$IMAGE` and `$CLIENT_IMAGE`.
 
 ```bash
-ATOMESH_MNT=(-v $ATOMESH_BIN:/router/atomesh:ro); ATOMESH=/router/atomesh            # as measured
-# ROUTER_IMAGE=$IMAGE; ATOMESH_MNT=(); ATOMESH=/usr/local/bin/atomesh               # alternative, not measured
-# start_router "PREFILL_URL ..."  (D node): one URL per P instance, in instance order
+# start_router "grpc://P_HOST:PORT ..." (D node): one URL per P instance, in instance order (P instance i: BASE+100*(i+1)+50)
 start_router() {
   local pf=() u; for u in $1; do pf+=(--prefill $u); done
   docker run -d --name atomesh-router --network=host --ipc=host --ulimit nofile=65536:524288 \
-    "${ATOMESH_MNT[@]}" -v $MODEL_VIEW:$MODEL:ro -v $MODEL_WEIGHTS:/model-weights:ro \
-    -e LD_LIBRARY_PATH=/opt/venv/lib/python3.12/site-packages/_rocm_sdk_devel/lib \
-    $ROUTER_IMAGE $ATOMESH launch --host $D_HOST --pd-disaggregation \
+    -v $MODEL_VIEW:$MODEL:ro -v $MODEL_WEIGHTS:/model-weights:ro \
+    --entrypoint /usr/local/bin/atomesh $IMAGE launch --host $D_HOST --pd-disaggregation \
     --prefill-policy cache_aware --decode-policy cache_aware \
     --cache-threshold 1.0 --balance-abs-threshold 0 --balance-rel-threshold 1.0 \
-    --atom-pd-rank-mapping-policy none --backend atom --model-path $MODEL \
+    --atom-pd-rank-mapping-policy none --backend atom --model-path $MODEL --fastokens-models '*' \
     --disable-circuit-breaker --request-timeout-secs 1800 \
     --port $ROUTER_PORT --prometheus-port $ROUTER_PROM_PORT \
-    --prepare-queue-timeout-ms 1200000 --prepare-timeout-ms 1800000 --prepare-workers 4 \
+    --prepare-queue-timeout-ms 1200000 --prepare-timeout-ms 1800000 --prepare-workers 16 \
     --prepare-queue-capacity 16384 --health-check-timeout-secs 30 --queue-size 16384 \
-    "${pf[@]}" --decode http://$D_HOST:$((BASE+100))
+    "${pf[@]}" --decode grpc://$D_HOST:$((BASE+150))
 }
+# ready when every worker is listed with "connection_mode":"gRPC" and "is_healthy":true:
+#   curl -s http://$D_HOST:$ROUTER_PORT/workers
 ```
 
-**Encoding ingress.** An exact-tokenizer ingress: it applies the V4.1
-tokenizer and chat encoding, keeps streaming, tool payloads, request IDs and
-cancellation, and forwards the prompt as base64-packed token ids
-(`ATOM_FRONT_IDS_B64=1`, matching `ATOM_PROMPT_IDS_B64=1` on P and D) with the
-request body spliced through (`ATOM_FRONT_SPLICE_BODY=1`). It is six Python
-files (about 740 lines) that import ATOM's OpenAI protocol and chat-encoder
-modules; it is not in a public repository. **AMD provides the kit**, laid out
-as `$INGRESS_KIT/`: `front/` (the six files, entry point
-`exact_tokenizer_ingress_multiprocess_candidate.py`), `workspace/` (the ATOM
-source tree it imports), `deps/` (jsonschema, attrs, referencing, rpds,
-typing_extensions), `inductor/` (`sitecustomize.py`) and `fastokensdeps/`
-(fastokens 0.3.6). If you substitute your own ingress, validate that its
-encoding is token-identical and that it sends base64 ids.
+The routing flags are the ones the §2 runs used with the HTTP router;
+`--fastokens-models '*'` and `--prepare-workers 16` are the gRPC front end's
+own (measured at c256: preparation 0.9 ms per request, 0.02 ms queued,
+atomesh 9-26% of one core).
 
-```bash
-# start_ingress CONC (D node); queue and connection budget = max(8192, 2 x CONC), as measured
-start_ingress() {
-  local q=$(( $1 * 2 > 8192 ? $1 * 2 : 8192 ))
-  docker run -d --name ingress --network=host --ipc=host --ulimit nofile=65536:524288 \
-    -v $INGRESS_KIT/front:/recipe:ro -v $INGRESS_KIT/front:/front:ro -v $INGRESS_KIT/workspace:/workspace:ro \
-    -v $INGRESS_KIT/deps:/deps:ro -v $INGRESS_KIT/inductor:/inductor:ro -v $MODEL_VIEW:$MODEL:ro \
-    -v $INGRESS_KIT/fastokensdeps:/fastokensdeps:ro -v $MODEL_WEIGHTS:/model-weights:ro \
-    -e PYTHONPATH=/fastokensdeps:/deps:/inductor:/workspace:/recipe:/front -e LD_LIBRARY_PATH=/opt/rocm/lib \
-    -e PATH=/root/.cargo/bin:/usr/local/go/bin:/opt/venv/bin:/opt/rocm/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin \
-    -e ATOM_FRONT_IDS_B64=1 -e ATOM_FRONT_SPLICE_BODY=1 \
-    $INGRESS_IMAGE python /front/exact_tokenizer_ingress_multiprocess_candidate.py \
-    --model $MODEL --backend http://$D_HOST:$ROUTER_PORT --host $D_HOST --port $INGRESS_PORT \
-    --processes 4 --workers 16 --queued $q --max-connections $q \
-    --max-keepalive-connections 2048 --timeout-keep-alive 600 --request-timeout 7200
-}
-# ready when /health answers with the base64 build:
-#   curl -s http://$D_HOST:$INGRESS_PORT/health   ->  ... "prompt_ids_wire": "b64" ... "splice_body": true ...
-```
+**Known difference: reasoning text.** For a V4.1 chat in thinking mode (the
+default), the gRPC router returns the reasoning and the closing `</think>` in
+`content` with an empty `reasoning_content`; ATOM's HTTP server splits them.
+`--reasoning-parser deepseek-r1` on the router did not change this in our
+check, and thinking off (`chat_template_kwargs: {"thinking_mode": "chat"}`)
+answers the same on both. Prompts tokenize identically (same `prompt_tokens`
+on every checked chat) [measured, 12-06]. The AgentX client counts the
+server's token usage and does not replay responses
+(`AIPERF_DATASET_WEKA_LIVE_ASSISTANT_RESPONSES=0`), so the benchmark is not
+affected; a client that reads `reasoning_content` is.
 
 **AgentX client.** aiperf 0.12.0 inside `$CLIENT_IMAGE` (the SemiAnalysis
 fork's `inferencex-agentx-mvp` scenario). The dataset is public:
@@ -918,7 +928,7 @@ start_client() {
     -e TOKENIZERS_PARALLELISM=false -e OMP_NUM_THREADS=4 \
     -e AIPERF_DATASET_MMAP_CACHE_DIR=/client-cache/dataset_mmap -e XDG_CACHE_HOME=/client-cache \
     -e HF_HUB_CACHE=/client-hf/hub -e HF_DATASETS_CACHE=/client-cache/datasets \
-    $CLIENT_IMAGE aiperf profile --scenario inferencex-agentx-mvp --url http://$D_HOST:$INGRESS_PORT \
+    $CLIENT_IMAGE aiperf profile --scenario inferencex-agentx-mvp --url http://$D_HOST:$ROUTER_PORT \
     --endpoint /v1/chat/completions --endpoint-type chat --streaming \
     --model $MODEL --tokenizer $MODEL --tokenizer-trust-remote-code \
     --concurrency $1 --benchmark-duration $2 \
@@ -944,7 +954,7 @@ Order (§5.9 gives it as commands for c1280):
 
 1. Page cache drop (fadvise) on every Store node; Store master, then owners; Store gate: every owner `ready.json`, master capacity = the full size, memory PSI some/full avg10 = 0 twice.
 2. P instances; wait for one `Mooncake KV registration complete` per rank (`wait_p`). Then D. Every P and D `/health` 200.
-3. Router and ingress; startup gate: `max(32, 8 x P instances)` parallel + 8 serial requests through the ingress, all 200.
+3. Router (atomesh over gRPC); startup gate: `max(32, 8 x P instances)` parallel + 8 serial requests through atomesh, all 200.
 4. Pre-warm until two consecutive passes add 0 FlyDSL/aiter compiles on every P and D. On a new image the first passes compile for minutes; the c2048 upstream run (fresh cache, first run of aiter main's FlyDSL kernels) still compiled P0 21 / P1 9 / D 16 kernels in the first minutes of the window, so warm up longer on a fresh cache.
 5. Rail warm-up (`max_tokens` 1 rounds) until each P instance logs one `PD_RAIL_READY` per P rank x D NIC (14 per DEP2, 28 per DEP4) and no `Failed to register`.
 6. D-side EPLB points: before the client, D must have **no** `EPLB gate @interval` / `EPLB rebalance #` line. The client's warm-up then arms D, D rebalances once and logs `EPLB stopped after` on all eight ranks. This must happen **before** the profiling window (measured upstream: c1280 froze 4.4 min, c2048 4.7 min before the window).
@@ -952,7 +962,7 @@ Order (§5.9 gives it as commands for c1280):
 8. Client, full 3600 s. Watch P/D/Store logs for `-800` / `TRANSFER_FAIL` / `finishDestroy timed out` (expected 0).
 
 **Scripts** (write once into `$SCRIPTS` on both nodes). `gate.py`,
-`prewarm.py` and `railwarm.py` send OpenAI chat requests through the ingress
+`prewarm.py` and `railwarm.py` send OpenAI chat requests through atomesh
 with the model name `$MODEL`; they need only Python 3 on the host.
 
 ```bash
@@ -980,7 +990,7 @@ for r in sys.argv[1:]:
 print('fadvise DONTNEED %d files %.0f GiB in %.0fs; NUMA MemFree GiB before %s after %s' % (nf, nb / 2**30, time.time() - t, f0, free()))
 EOF
 cat > $SCRIPTS/gate.py <<'EOF'
-# gate.py INGRESS_URL N_P: startup gate. max(32, 8 x N_P) parallel then 8 serial chat requests (~3K tokens, max_tokens 8).
+# gate.py FRONT_URL N_P: startup gate. max(32, 8 x N_P) parallel then 8 serial chat requests (~3K tokens, max_tokens 8).
 import concurrent.futures, json, sys, time, urllib.request, uuid
 F, NP = sys.argv[1], int(sys.argv[2]); M = '/models/deepseek-ai/DeepSeek-V4.1-Flash-1017'
 def call(i):
@@ -999,7 +1009,7 @@ with concurrent.futures.ThreadPoolExecutor(1) as p: a = list(p.map(call, range(8
 ok = all(s == 200 for s, _ in a + b); print('gate', ok, [t for _, t in a], [s for s, _ in a + b if s != 200][:3]); sys.exit(0 if ok else 1)
 EOF
 cat > $SCRIPTS/prewarm.py <<'EOF'
-# prewarm.py INGRESS_URL: one pass = 38 fresh prefixes (19 lengths 300..250,000 tokens x 2) + 18 cached-prefix
+# prewarm.py FRONT_URL: one pass = 38 fresh prefixes (19 lengths 300..250,000 tokens x 2) + 18 cached-prefix
 # continuations, 8 at a time, max_tokens 8, so the prefill shapes compile before the window. Exit 1 on any error.
 import json,sys,time,uuid,concurrent.futures,urllib.request
 F=sys.argv[1]; M='/models/deepseek-ai/DeepSeek-V4.1-Flash-1017'; S='cache probe sentence. '
@@ -1025,8 +1035,8 @@ print('round2 continuations: n=%d errors=%d max_s=%.1f'%(len(res2),sum(1 for r i
 sys.exit(1 if any(r[2] for r in res+res2) else 0)
 EOF
 cat > $SCRIPTS/railwarm.py <<'EOF'
-# railwarm.py INGRESS_URL P_GPUS P_CONTAINER... (run on the P node). Every 20 s, 64 parallel requests with max_tokens 1
-# (~60 sentences, fresh prefix) through the ingress, until every P rank has used every D NIC once:
+# railwarm.py FRONT_URL P_GPUS P_CONTAINER... (run on the P node). Every 20 s, 64 parallel requests with max_tokens 1
+# (~60 sentences, fresh prefix) through atomesh, until every P rank has used every D NIC once:
 # for each NIC rdmaN, the PD_RAIL_READY lines summed over the P containers == (P ranks on this node) - (P ranks on GPU N)
 # (a rank's own rail is never logged), and no "previously failed" / "Failed to register" line. Timeout 1800 s.
 # P_GPUS: the physical GPU indices of all P ranks of this node, e.g. 0,1,2,3,4,5. Exit 0 = RAIL_GATE_PASS.
@@ -1100,7 +1110,7 @@ all_compiles() { echo $(( $(ssh $P_HOST "$(declare -f compiles); compiles $1") +
 prewarm_loop() {
   local b a z=0 pass; b=$(all_compiles "$1")
   for pass in 1 2 3 4 5 6 7 8; do
-    python3 $SCRIPTS/prewarm.py http://$D_HOST:$INGRESS_PORT | tail -n 3
+    python3 $SCRIPTS/prewarm.py http://$D_HOST:$ROUTER_PORT | tail -n 3
     a=$(all_compiles "$1"); echo "prewarm pass $pass: new compiles +$((a-b))"
     if [ $a = $b ]; then z=$((z+1)); [ $z -ge 2 ] && { echo PREWARM_DONE; return 0; }; else z=0; fi; b=$a
   done; echo "PREWARM_NOT_SETTLED (our driver still went on if at least one pass added 0)"; return 1; }
@@ -1127,7 +1137,7 @@ eplb_lines() { echo "$1 rebalance=$(docker logs $1 2>&1 | grep -a -c -E 'EPLB ga
 | Symptom | Cause | What to do |
 |---|---|---|
 | `TRANSFER_FAIL` / `error: -800` on a P rank's Store loads; `Failed to complete transfers after 60000 ms`; `finishDestroy timed out … outstanding WRs`; `CQ completion timeout diagnostic outstanding=N`; ATOM `quarantined N transfer slot(s)`; one P rank stops admitting for ~60 s; TTFT spikes of 40-75 s | Known issue: under long runs Mooncake RDMA transfers can occasionally fail with `-800` after a transient NIC error (an upstream Mooncake fix is in progress); loads fall back to prefill, so output stays correct. | If a rank keeps failing, restart that P instance (or the point) before the measured window, or rerun. |
-| A server fails to bind its port, or P/D handshake / DP master connections fail intermittently | port in the ephemeral range: Linux hands out 32768-60999 for outgoing connections, and Mooncake opens many | Keep every listening port (server, DP master/base, handshake, router, ingress, Store) below 32768; the layout in §5.4 does. |
+| A server fails to bind its port, or P/D handshake / DP master connections fail intermittently | port in the ephemeral range: Linux hands out 32768-60999 for outgoing connections, and Mooncake opens many | Keep every listening port (server, DP master/base, handshake, gRPC, router, Store) below 32768; the layout in §5.4 does. |
 | Owner stuck in `alloc retry`, or memory PSI > 0, or later QP errors under memory pressure | page cache / THP fragmentation on the Store node | fadvise DONTNEED large files first, size the Store per §4 (no 1.36 TiB at c768), pin owners with `--cpuset-mems` to the NIC's NUMA node, start P only after the Store gate |
 | `ImportError` for aiter `spec_verify_pick` or `q_nope_prestored_supported` at start | image older than the 12-01 nightly | use a newer image (§3.1) |
 | D start-up error that `ATOM_EPLB_DECODE_STATS` needs an all-to-all backend | D on the DP gather path | `--all2all-backend high-throughput` (MoRI) or `rccl`; remove `ATOM_DISABLE_MORI_EP=1` |
@@ -1143,7 +1153,7 @@ eplb_lines() { echo "$1 rebalance=$(docker logs $1 2>&1 | grep -a -c -E 'EPLB ga
 c1280 = P 3x DEP2 on P-node GPUs 0-5 + D DEP8 on the D node, 14 GPUs; Store
 2 TiB = 2 x 512 GiB on the P node (rdma6, rdma7, NUMA 1) + 2 x 512 GiB on the D
 node (rdma3 NUMA 0, rdma7 NUMA 1), master on the D node; P EPLB R=32, D-side
-EPLB R=8 armed at 3000 forwards; router, ingress and client on the D node.
+EPLB R=8 armed at 3000 forwards; router (atomesh over gRPC) and client on the D node. The c1280 numbers below were measured with the HTTP router behind an encoding ingress and D with 4 API servers; this gRPC form with 1 D API server is [not measured] at c1280 (§5.4 note).
 Measured result to compare against (§2; measured on the 12-01 image + mounts, not on `nightly_202612050750`): x 154.3, y_SA 561,769, P90 E2E 72.1,
 TTFT mean 925 ms, 196,456 requests, 0 errors. Measured timing: Store full
 about 2 min after fadvise (200 s), P and D up after about 16 min, gate +
@@ -1153,8 +1163,7 @@ window 60 min, result processing 6 min.
 **Before the first point** (once): §5.1 one-time preparation with
 `IMAGE=rocm/atom-dev:nightly_202612050750` and `SRC_MNT=()` (§5.1.1 A; B only
 to reproduce the measured stack), the §5.3 templates in
-`$STORE_DIR/tpl`, the §5.6 scripts in `$SCRIPTS`, the ingress kit in
-`$INGRESS_KIT`, the dataset in `$CLIENT_HF`, all on both nodes; passwordless
+`$STORE_DIR/tpl`, the §5.6 scripts in `$SCRIPTS`, the dataset in `$CLIENT_HF`, all on both nodes; passwordless
 ssh from the D node to the P node. In every shell below, first:
 
 ```bash
@@ -1164,17 +1173,17 @@ CONC=1280; STORE_MASTER_IP=$D_HOST; STORE_NOTIFY_ENV="-e MC_RDMA_NOTIFY_ENABLED=
 
 | # | Step | Node | Command | Success when |
 |---|---|---|---|---|
-| 1 | Prepare | both | `docker ps -a --format '{{.Names}}' \| grep -E '^(atom-\|store-\|atomesh-router\|ingress\|agentx-client)'`; `ss -ltn \| grep -c ":2[67][0-9][0-9][0-9] "`; `rm -rf $STORE_DIR/master $STORE_DIR/owner-*`; `mkdir -p $OUT/c$CONC` | no leftover container of these names, no listener in the port range, GPUs idle (`rocm-smi --showuse`) |
+| 1 | Prepare | both | `docker ps -a --format '{{.Names}}' \| grep -E '^(atom-\|store-\|atomesh-router\|agentx-client)'`; `ss -ltn \| grep -c ":2[67][0-9][0-9][0-9] "`; `rm -rf $STORE_DIR/master $STORE_DIR/owner-*`; `mkdir -p $OUT/c$CONC` | no leftover container of these names, no listener in the port range, GPUs idle (`rocm-smi --showuse`) |
 | 2 | fadvise | both | `python3 $SCRIPTS/fadv.py $MODEL_WEIGHTS <other large-file dirs on the node>` | prints MemFree per NUMA node; P node NUMA 1 well above 1,024 GiB, D node NUMA 0 and 1 each well above 512 GiB (measured after fadvise: P [1411, 1480], D [1395, 1355] GiB) |
 | 3 | Store master | D | `store_master` | `docker ps` shows `store-master` Up; `curl -s http://$D_HOST:$STORE_METRICS/metrics \| grep -c '^master_'` > 0 |
 | 4 | Store owners | P, then D | P: `store_owner $P_HOST rdma6 512 --cpuset-mems 1; store_owner $P_HOST rdma7 512 --cpuset-mems 1`. D: `store_owner $D_HOST rdma3 512 --cpuset-mems 0; store_owner $D_HOST rdma7 512 --cpuset-mems 1` | `owners_ready` on each node prints two `ready.json` with `"allocated_gib": 512, "cpu_roundtrip": true`; owner logs (`docker logs store-owner-<NIC>`): `STORE_COLLAPSE … result=0`, no endless `alloc retry` |
 | 5 | Store gate | D | `store_gate 2199023255552` | `STORE_GATE_PASS` (capacity 2 TiB, PSI some/full = 0.00 on both nodes twice) |
 | 6 | P | P | `start_p 0 2 1-2 rdma0,rdma1 32; start_p 1 2 3-4 rdma2,rdma3 32; start_p 2 2 5-6 rdma4,rdma5 32; wait_p 0 2; wait_p 1 2; wait_p 2 2` | `wait_p` returns (2 x `Mooncake KV registration complete` per instance); each P log: `EPLB runtime initialized: layers=20 ... num_physical=416 ep_size=2` x2, `NUMA bind`/`Auto-selecting RDMA devices` matching GPUs 0-5, no `EPLB rebalance` |
-| 7 | D | D | `start_d 4 3000`, then `health http://$P_HOST:$((BASE+100)) http://$P_HOST:$((BASE+200)) http://$P_HOST:$((BASE+300)) http://$D_HOST:$((BASE+100))` (repeat until it passes) | `all healthy`; D log: `EPLB runtime initialized: layers=40 (0..39) num_logical=384 num_physical=392 ep_size=8` x8, `V4.1 mono decode off: EPLB decode statistics` x8, `experts/rank=49`, `MegaMoEV2 ... experts=392 ...small-input capacities`, no `EPLB gate`/`EPLB rebalance` |
-| 8 | Router | D | `start_router "http://$P_HOST:$((BASE+100)) http://$P_HOST:$((BASE+200)) http://$P_HOST:$((BASE+300))"` | `atomesh-router` stays Up, no error in its log; end-to-end check is step 9's gate |
-| 9 | Ingress + startup gate | D | `start_ingress $CONC`; `until curl -s http://$D_HOST:$INGRESS_PORT/health \| grep -q '"b64"'; do sleep 5; done`; `python3 $SCRIPTS/gate.py http://$D_HOST:$INGRESS_PORT 3` | `/health` shows `"prompt_ids_wire": "b64"` and `"splice_body": true`; `gate True`, all 40 requests 200 (measured: 8 serial at 0.09-0.12 s) |
+| 7 | D | D | `start_d 1 3000`, then `health http://$P_HOST:$((BASE+100)) http://$P_HOST:$((BASE+200)) http://$P_HOST:$((BASE+300)) http://$D_HOST:$((BASE+100))` (repeat until it passes) | `all healthy`; D log: `EPLB runtime initialized: layers=40 (0..39) num_logical=384 num_physical=392 ep_size=8` x8, `V4.1 mono decode off: EPLB decode statistics` x8, `experts/rank=49`, `MegaMoEV2 ... experts=392 ...small-input capacities`, no `EPLB gate`/`EPLB rebalance` |
+| 8 | Router | D | `start_router "grpc://$P_HOST:$((BASE+150)) grpc://$P_HOST:$((BASE+250)) grpc://$P_HOST:$((BASE+350))"`; `until curl -s http://$D_HOST:$ROUTER_PORT/workers \| grep -q decode; do sleep 5; done` | `/workers` lists 3 prefill and 1 decode worker, each `"connection_mode":"gRPC"`, `"runtime_type":"atom"`, `"is_healthy":true` |
+| 9 | Startup gate | D | `python3 $SCRIPTS/gate.py http://$D_HOST:$ROUTER_PORT 3` | `gate True`, all 40 requests 200 (measured at c256 over gRPC: 8 serial at 0.07 s) |
 | 10 | Pre-warm | D | `prewarm_loop "atom-P0 atom-P1 atom-P2"` | `PREWARM_DONE`: two consecutive passes with `new compiles +0`; each pass `errors=0` (38 + 18 requests) |
-| 11 | Rail warm-up | P | `python3 $SCRIPTS/railwarm.py http://$D_HOST:$INGRESS_PORT 0,1,2,3,4,5 atom-P0 atom-P1 atom-P2` | `RAIL_GATE_PASS`, `perP [14, 14, 14]`, rails `[5, 5, 5, 5, 5, 5, 6, 6]`, `bad 0` (measured: first round) |
+| 11 | Rail warm-up | P | `python3 $SCRIPTS/railwarm.py http://$D_HOST:$ROUTER_PORT 0,1,2,3,4,5 atom-P0 atom-P1 atom-P2` | `RAIL_GATE_PASS`, `perP [14, 14, 14]`, rails `[5, 5, 5, 5, 5, 5, 6, 6]`, `bad 0` (measured: first round) |
 | 12 | EPLB pre-check | P and D | P: `for c in atom-P0 atom-P1 atom-P2; do eplb_lines $c; done`; D: `eplb_lines atom-D` | every line `rebalance=0 stopped=0` (synthetic warm-up traffic must not have triggered a rebalance) |
 | 13 | Client | D | `start_client $CONC 3600`; follow with `docker logs -f agentx-client`. During its warm-up re-run step 12 until P shows `stopped=2` per instance and D `stopped=8`; then compare `docker logs -t atom-D 2>&1 \| grep -a 'EPLB stopped after' \| tail -n 1` with `docker logs -t agentx-client 2>&1 \| grep -a -m1 'Phase profiling'` | P frozen about 4 min and D about 11 min after client start (D: `EPLB armed by real decode load` → one `EPLB rebalance #1` → `EPLB stopped after 1 rebalances` x8), **before** `Phase profiling (profiling) started` (measured margin 4.8 min); then `docker wait agentx-client` prints `0` (about 80 min after start) |
 | 14 | Collect results | D | see below | 0 errors, 0 `-800`, 0 compiles inside the window; x, y_SA, P90 E2E, TTFT close to the measured values above |
@@ -1203,7 +1212,7 @@ ssh $P_HOST "for c in atom-P0 atom-P1 atom-P2 store-owner-rdma6 store-owner-rdma
 docker logs atom-D 2>&1 | grep -a -c 'EPLB stopped after'                                                    # 8
 curl -s http://$D_HOST:$((BASE+100))/metrics | grep -a '^atom:mtp_average_tokens_per_forward'               # 3.51
 # keep the logs
-for c in agentx-client ingress atomesh-router atom-D store-master store-owner-rdma3 store-owner-rdma7; do docker logs -t $c > $OUT/c$CONC/$c.log 2>&1; done
+for c in agentx-client atomesh-router atom-D store-master store-owner-rdma3 store-owner-rdma7; do docker logs -t $c > $OUT/c$CONC/$c.log 2>&1; done
 ```
 
 Step 15, clean up (stop only this point's containers; keep `$CACHE`, the
@@ -1211,7 +1220,7 @@ sources and the model):
 
 ```bash
 # D node
-for c in agentx-client ingress atomesh-router atom-D store-owner-rdma3 store-owner-rdma7 store-master; do docker stop -t 20 $c; docker rm $c; done
+for c in agentx-client atomesh-router atom-D store-owner-rdma3 store-owner-rdma7 store-master; do docker stop -t 20 $c; docker rm $c; done
 # P node (save the P logs first)
 for c in atom-P0 atom-P1 atom-P2 store-owner-rdma6 store-owner-rdma7; do docker logs -t $c > $OUT/c$CONC/$c.log 2>&1; docker stop -t 20 $c; docker rm $c; done
 ```
@@ -1228,15 +1237,13 @@ D must show `stopped=0` and no `EPLB runtime initialized`).
 
 Run once per deployment (and after any image change), on the deployed P/D
 pair, with **natural acceptance** (remove `--spec-decode-acceptance-length`
-on P and D), through the router/ingress, and for D-EPLB points **after** D has
+on P and D), through atomesh, and for D-EPLB points **after** D has
 logged `EPLB stopped after` (learned placement):
 
 ```bash
 # D node. lm_eval ran inside $STORE_IMAGE (it ships lm-evaluation-harness; $IMAGE ships lm_eval 0.4.13 too [not measured]); $WORK/hf caches the gsm8k dataset.
-# Entry: the ingress if it answers /v1/completions, else the router (our driver probed the ingress first):
-EP=http://$D_HOST:$INGRESS_PORT
-curl -s -m 300 -H 'Content-Type: application/json' -d "{\"model\":\"$MODEL\",\"prompt\":\"Question: 12+30=?\nAnswer:\",\"max_tokens\":16,\"temperature\":0}" \
-  $EP/v1/completions | grep -q '"choices"' || EP=http://$D_HOST:$ROUTER_PORT
+# Entry: atomesh (it serves /v1/completions over gRPC too)
+EP=http://$D_HOST:$ROUTER_PORT
 mkdir -p $WORK/hf $OUT/gsm8k
 docker run --rm --network=host -v $WORK/hf:/hf -e HF_HOME=/hf -v $OUT/gsm8k:/out -v $MODEL_WEIGHTS:/model-weights:ro \
   --entrypoint bash $STORE_IMAGE -c "lm_eval --model local-completions \
@@ -1250,7 +1257,11 @@ full 1,319 questions and require ≥ 0.925.
 
 GSM8K on the upstream stack was measured single-node (DEP8 or DEP2, natural
 acceptance, aiter main `ab1d4e690` FlyDSL on the 12-01 image); a P/D GSM8K run
-on the upstream stack has not been done [measured]:
+on the upstream stack had not been done before 12-06 [measured]. On 12-06,
+P/D c256 layout on `nightly_202612050750` (a4w4, natural acceptance), 200
+questions 5-shot: **0.935 ± 0.018 through atomesh over gRPC**, 0.915 ± 0.020
+through the HTTP router on the same servers (both at the gate boundary; same
+SE range as the single-node a4w4 row below):
 
 | Stack / arm | 200q 5-shot | full 1,319 |
 |---|---|---|
@@ -1293,5 +1304,5 @@ kernel test on the #9148 kernel files; c256-c2048 with a8w4 were not measured en
 The measured runs mounted the ATOM tree and aiter's FlyDSL directories (aiter
 main on the upstream points, overlays on the older points) from local copies.
 With every PR merged, `rocm/atom-dev:nightly_202612050750` replaces those
-mounts: SA needs only that image (plus the Store / router / ingress / client
-images of §5.1) and no per-node source copies.
+mounts: SA needs only that image (plus the Store / client images of §5.1; the
+router is the image's own atomesh) and no per-node source copies.
