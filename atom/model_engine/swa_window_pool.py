@@ -469,3 +469,25 @@ class SwaWindowManager:
 
     def held_pages(self, seq_id: int) -> dict[int, int]:
         return self._held.get(seq_id, {})
+
+
+# ---------------------------------------------------------------------------------------------------------------------------------
+# helpers shared by the runner (sizing, binding) and the scheduler (BlockManager, Scheduler): both must reach the same answer
+# ---------------------------------------------------------------------------------------------------------------------------------
+
+#: name of the STATE sizing class (`pool_layout.sub_pool_spec`) that backs the SWA pool; its entry = one scheduler block of SWA layers
+SWA_POOL_CLASS = "swa_window"
+
+#: tokens past a decode row's context its step may touch (placeholders of a deferred step, speculative drafts); the scheduler widens the
+#: row's range by this on both sides and the manager's `lookahead_tokens` covers the same span
+DECODE_SLACK_TOKENS = 8
+
+
+def pack_assign(pairs):
+    """[(block id, page)] -> (int32 ids, int32 pages) or None (the runner scatters them into swa_map)."""
+    if not pairs:
+        return None
+    import numpy as np
+
+    arr = np.asarray(pairs, dtype=np.int32)
+    return arr[:, 0].copy(), arr[:, 1].copy()
