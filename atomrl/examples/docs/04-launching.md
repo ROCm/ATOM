@@ -241,7 +241,7 @@ Also run the CPU-only unit tests to confirm the code is complete:
 
 ```bash
 sudo docker exec "$CONTAINER" bash -lc 'cd "$RL_ROOT/ATOM/atomrl" &&
-  python3 -m pytest atomrl/tests/atomrl/test_moe_weight_sync.py &&      # 11 checks, fused expert sync
+  python3 -m pytest atomrl/tests/integration/atomrl/test_moe_weight_sync.py &&      # 11 checks, fused expert sync
   python3 -m atomrl.tests.test_rollout_routing &&      #  9 checks
   python3 -m atomrl.tests.test_dataproto_ragged &&     # 10 checks
   python3 -m atomrl.tests.test_mismatch_metrics'       #  4 checks
