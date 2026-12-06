@@ -415,6 +415,17 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "ATOM_DP_SESSION_AFFINITY": lambda: (
         os.getenv("ATOM_DP_SESSION_AFFINITY", "0").lower() in {"1", "true", "yes", "on"}
     ),
+    # A P/D decode instance under ATOM_DP_SESSION_AFFINITY: a session's next
+    # turn may leave a crowded DP rank for the emptiest one (`SessionPolicy`;
+    # the margin is the fraction of the mean in-flight requests both ranks must
+    # stand off it). Its history follows from P with that turn -- every block
+    # past the new rank's prefix hit -- at the cost of a larger transfer.
+    # Unset: a session never moves.
+    "ATOM_DP_SESSION_MIGRATE_MARGIN": lambda: (
+        _positive_float_env("ATOM_DP_SESSION_MIGRATE_MARGIN", "0.1")
+        if os.getenv("ATOM_DP_SESSION_MIGRATE_MARGIN", "").strip()
+        else None
+    ),
     # DP engine loop: a rank votes "unfinished" only when a scheduling pass
     # could produce a batch (`Scheduler.has_forward_work`). Finished requests
     # awaiting their KV send (`deferred_free_blocks`), tier loads and lookups

@@ -2645,3 +2645,32 @@ def test_without_a_shared_pool_a_crowded_session_stays():
     )
     assert _route(mgr, [_FakeSeq("s-1", dp_session_id="s")]) == [owner]
     assert mgr._dp_route_counters["affinity_spill_total"] == 0
+
+
+@pytest.mark.parametrize(
+    "role,env,sharing,want",
+    [
+        # A decode instance takes the knob: its history arrives from P anyway.
+        ("kv_consumer", "0.2", None, 0.2),
+        ("kv_consumer", None, None, None),
+        # A prefill instance or an ordinary engine never moves sessions on it.
+        ("kv_producer", "0.2", None, None),
+        (None, "0.2", None, None),
+        # Ranks sharing their pools carry their own margin.
+        ("kv_consumer", "0.2", {"session_migrate_margin": 0.3}, 0.3),
+    ],
+)
+def test_session_migrate_margin_on_a_pd_decode_instance(
+    monkeypatch, role, env, sharing, want
+):
+    from types import SimpleNamespace
+
+    from atom.model_engine.engine_core_mgr import session_migrate_margin
+
+    if env is None:
+        monkeypatch.delenv("ATOM_DP_SESSION_MIGRATE_MARGIN", raising=False)
+    else:
+        monkeypatch.setenv("ATOM_DP_SESSION_MIGRATE_MARGIN", env)
+    kv = {"kv_connector": "moriio", "kv_role": role} if role else None
+    config = SimpleNamespace(kv_transfer_config=kv)
+    assert session_migrate_margin(config, sharing) == want

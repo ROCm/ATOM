@@ -119,6 +119,21 @@ INTERNODE_DP_SOCKET_PORT_OFFSET = 100
 INTERNODE_DP_PORTS_PER_ENGINE = 3
 
 
+def session_migrate_margin(config, sharing: dict | None) -> float | None:
+    """How far a sticky session's rank must stand off the mean before its next
+    turn moves (`SessionPolicy`), or None: it never moves. Ranks sharing their
+    KV pools carry the margin in that configuration. A P/D decode instance
+    shares none, but each turn's history arrives from P anyway (every block
+    past the receiving rank's prefix hit), so a moved session keeps it, at the
+    cost of a larger transfer: there ``ATOM_DP_SESSION_MIGRATE_MARGIN``
+    decides."""
+    if sharing:
+        return sharing.get("session_migrate_margin")
+    if disaggregated_kv_role(config) == "kv_consumer":
+        return envs.ATOM_DP_SESSION_MIGRATE_MARGIN
+    return None
+
+
 @dataclass(frozen=True)
 class InternodeDPSocketPlan:
     """The three TCP ports one engine's sockets use, in a multi-node run.
@@ -505,9 +520,8 @@ class CoreManager:
         # lockstep step time the request adds). Created only when
         # this manager actually routes between eligible DP ranks.
         self._prefix_router = self._build_prefix_router(config)
-        sharing = KVConnectorFactory.pool_sharing(config)
-        self._session_migrate_margin = (
-            sharing.get("session_migrate_margin") if sharing else None
+        self._session_migrate_margin = session_migrate_margin(
+            config, KVConnectorFactory.pool_sharing(config)
         )
         # The ledger holds each rank's reported prefill backlog and the charges
         # it does not cover yet (`EngineCoreRequestType.PREFILL_BACKLOG`).
