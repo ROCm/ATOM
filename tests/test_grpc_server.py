@@ -1133,9 +1133,12 @@ def test_the_session_counts_the_chains_it_ships_and_those_hashed_here(
 ):
     ids = [7, 8, 9, 10, 11]
     fits = _chained(ids)
-    assert _counted(serve, fits, fits, _submit()) == {
-        "requests": 3,
-        "prompt_chains_shipped": 2,
+    # A prompt that fills no block: the chain its router sends has no hashes.
+    short = _chained([7])
+    assert short.prompt_hash_chain.block_hashes.num_blocks == 0
+    assert _counted(serve, fits, fits, short, _submit()) == {
+        "requests": 4,
+        "prompt_chains_shipped": 3,
     }
     # Not of its prompt, hashed by another block size than the engine ships by, or
     # sent for ids the request does not run: each is hashed here, and counted so.

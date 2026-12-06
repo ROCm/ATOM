@@ -907,8 +907,18 @@ async fn a_prompt_goes_with_its_hash_chain_to_an_instance_that_names_a_block_siz
     let (chain, hashes) = chain.as_ref().expect("a chain");
     assert_eq!(hashes, &hash_chain::block_hashes(&[1, 2, 3, 4], 2));
     assert_eq!((chain.num_prompt_tokens, hashes.len()), (4, 16));
-    // A prompt that fills no block has no chain to send.
-    assert_eq!(sent["short"], (vec![4], None));
+    // A prompt that fills no block goes with a chain of no hashes: its fingerprint alone.
+    let (prompt, chain) = &sent["short"];
+    let (chain, hashes) = chain.as_ref().expect("a chain");
+    assert_eq!((prompt, hashes.len()), (&vec![4], 0));
+    let expected = pb::PromptHashChain {
+        hash_block_size: 2,
+        cache_seed: None,
+        num_prompt_tokens: 1,
+        fingerprint: hash_chain::fingerprint(&[4]),
+        hashes: None,
+    };
+    assert_eq!(chain, &expected);
 }
 
 #[tokio::test]
@@ -960,14 +970,16 @@ fn hash_chains_ride_in_the_frame_after_their_prompt() {
         };
         Command::Submit(Box::new(spec), prompt, hashes)
     };
-    // One SubmitBatch: a chained request, one without a chain, another chained.
+    // One SubmitBatch: a chained request, one without a chain, another chained, and
+    // one whose prompt fills no block: its chain has no hashes, and takes no frame.
     let commands = vec![
         submit(1, vec![1, 2, 3], 1),
         submit(2, vec![4, 5], 0),
         submit(3, vec![6, 7, 8, 9], 2),
+        submit(4, vec![10], 2),
     ];
     let [message]: [Frames; 1] = encode(commands, false).try_into().expect("one message");
-    assert_eq!(message.frames.len(), 1 + 3 + 2);
+    assert_eq!(message.frames.len(), 1 + 4 + 2);
     let message = Inbound::decode(message.frames).unwrap();
     let Body::Submit(batch) = &message.body else {
         panic!("{:?}", message.body);
@@ -990,8 +1002,10 @@ fn hash_chains_ride_in_the_frame_after_their_prompt() {
             vec![6, 7, 8, 9],
             Some(hash_chain::block_hashes(&[6, 7, 8, 9], 2)),
         ),
+        (vec![10], Some(Vec::new())),
     ];
     assert_eq!(read, expected);
+    assert_eq!(batch.requests[3].prompt_hash_chain.unwrap().hashes, None);
     assert_eq!(read[0].1.as_ref().unwrap().len(), 24);
 }
 

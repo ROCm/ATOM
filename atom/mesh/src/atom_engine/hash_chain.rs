@@ -55,10 +55,12 @@ pub fn fingerprint(tokens: &[u32]) -> u64 {
 
 /// The chain a Submit carries for the text prompt `tokens`, hashed by `block` (the
 /// instance's `prefix_hash_block_size`): the message, and its `hashes` buffer for the
-/// sender to put in a frame. None when the instance names no block size, or the
-/// prompt fills no block.
+/// sender to put in a frame. None when the instance names no block size. A prompt
+/// that fills no block has a chain of no hashes, its fingerprint alone, as
+/// `ship_prompt_hash_chain` would attach to it: every request of the instance then
+/// ships its client's chain, and its API process hashes none.
 pub fn prompt_hash_chain(tokens: &[u32], block: u32) -> Option<(pb::PromptHashChain, Vec<u8>)> {
-    if block == 0 || tokens.len() < block as usize {
+    if block == 0 {
         return None;
     }
     let chain = pb::PromptHashChain {
@@ -132,14 +134,11 @@ mod tests {
     }
 
     #[test]
-    fn a_submit_carries_the_chain_of_a_prompt_that_fills_a_block() {
+    fn a_submit_carries_the_chain_of_its_prompt() {
         let fixture = fixture();
         for case in &fixture.cases {
             let tokens = prompt(&fixture, case);
-            let Some((chain, hashes)) = prompt_hash_chain(&tokens, case.block) else {
-                assert!(case.hashes.is_empty(), "{} tokens", case.tokens);
-                continue;
-            };
+            let (chain, hashes) = prompt_hash_chain(&tokens, case.block).expect("a chain");
             assert_eq!(unpacked(&hashes), case.hashes);
             assert_eq!(
                 chain,
@@ -152,6 +151,14 @@ mod tests {
                 }
             );
         }
+        // A prompt that fills no block: a chain of no hashes, with its fingerprint.
+        let (chain, hashes) = prompt_hash_chain(&[1, 2, 3], 4).expect("a chain");
+        assert!(hashes.is_empty());
+        assert_eq!(
+            (chain.num_prompt_tokens, chain.fingerprint, chain.hashes),
+            (3, fingerprint(&[1, 2, 3]), None)
+        );
+        // An instance that names no block size is sent none.
         assert!(prompt_hash_chain(&[1, 2, 3], 0).is_none());
         assert!(block_hashes(&[1, 2, 3], 0).is_empty());
     }
