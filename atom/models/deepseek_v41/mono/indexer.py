@@ -18,9 +18,9 @@ import triton
 import triton.language as tl
 from aiter.ops.flydsl.kernels.tensor_shim import _run_compiled
 
+from atom.distributed.group_agreement import group_max
 from atom.model_ops.deepseek_v41.candidate_table import bind_candidates
 from atom.model_ops.deepseek_v41.index_plane import FP4_MFMA
-from atom.distributed.group_agreement import group_max
 from atom.models.deepseek_v41.mono.kernels.dims import HIDDEN, Q_RANK
 
 # registers `IndexerBuild`'s builder (`kernel.build_indexer`)
