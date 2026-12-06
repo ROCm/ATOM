@@ -116,6 +116,11 @@ def scope(work, number, delta=None, prior=(), whole=True):
         "delta": delta,
         "root": str(repo),
         "base_tip": base,
+        # The PR's files, git's list, as _scope.record writes it.
+        "files": {
+            f: {"status": "D" if f == "main_only.py" else "M", "additions": 1}
+            for f in [*FILES, "main_only.py"]
+        },
     }
     (work / "scope.json").write_text(json.dumps(data), encoding="utf-8")
     write_rows(work / "prior.jsonl", list(prior))
@@ -453,14 +458,44 @@ def test_round_one_takes_the_prs_files_or_a_site_its_via_names(work):
 
 
 def test_no_pr_file_list_says_the_scope_check_did_not_run(work):
+    """git could not name the PR's files (scope.json `files` None), so triage.py tiered
+    none: no file-scope or tier check runs, and the Panel line says so."""
     facts = json.loads((work / "rules.json").read_text())
     (work / "rules.json").write_text(json.dumps(dict(facts, tiers=None)), "utf-8")
+    kept = json.loads((work / "scope.json").read_text())
+    (work / "scope.json").write_text(json.dumps(dict(kept, files=None)), "utf-8")
     rows = [finding("untouched.py", 1, "warn", "K4")]
     _panel.union(work, "", [finder(work, "finder-1", rows)])
     assert len(union_rows(work)) == 1
     seat(work, "v1", [("r1.1.1", "SURVIVED")])
     gate(work)
     assert "no PR file list, so no file-scope or tier check" in panel_line(work)
+
+
+def test_the_file_scope_is_scope_jsons_and_the_tiers_must_match_it(work):
+    """The PR's files are scope.json's (git's list), not rules.json's keys: a file only
+    rules.json tiers is out of scope, and rules.json tiering other files than
+    scope.json names refuses the round."""
+    kept = json.loads((work / "scope.json").read_text())
+    del kept["files"]["b.py"]
+    (work / "scope.json").write_text(json.dumps(kept), "utf-8")
+    assert _panel.union(work, "", [finder(work, "finder-1", [])]) == 1
+    facts = json.loads((work / "rules.json").read_text())
+    del facts["tiers"]["b.py"]
+    (work / "rules.json").write_text(json.dumps(facts), "utf-8")
+    rows = [finding("a.py", 3, "warn", "K4"), finding("b.py", 3, "warn", "K4")]
+    assert _panel.union(work, "", [finder(work, "finder-2", rows, fire={"K4"})]) == 0
+    assert [r["file"] for r in union_rows(work)] == ["a.py"]
+
+
+def test_a_failed_derivation_still_scopes_findings_to_gits_files(work):
+    """triage.py's derivation failed (rules.json tiers None, every rule), git named the
+    PR's files: the file scope is still checked, from scope.json; the tiers are not."""
+    facts = json.loads((work / "rules.json").read_text())
+    (work / "rules.json").write_text(json.dumps(dict(facts, tiers=None)), "utf-8")
+    rows = [finding("a.py", 3, "warn", "K4"), finding("untouched.py", 1, "warn", "K4")]
+    assert _panel.union(work, "", [finder(work, "finder-1", rows)]) == 0
+    assert [r["file"] for r in union_rows(work)] == ["a.py"]
 
 
 def test_a_finder_that_did_not_finish_keeps_its_number(work):
@@ -633,6 +668,48 @@ def test_a_prior_the_seats_keep_is_carried_listed_apart_and_counted(work):
     assert "`a.py:3` a.py drops the guard. [r1.1.1]" in text
     assert [f["id"] for f in _panel.carried(text)["open"]] == ["r1.1.1"]
     assert "1 open from the last round: 1 still open, 0 closed" in panel_line(work)
+
+
+def big_priors(n):
+    """n open findings of the last round, each problem the longest a field may be."""
+    word = "p" * 9 + " "
+    return [
+        dict(PRIOR[0], id=f"r1.1.{i}", line=i + 1, problem=(word * 200)[:2000].strip())
+        for i in range(1, n + 1)
+    ]
+
+
+def test_sixteen_large_open_findings_fit_the_review_body(work):
+    """An open finding is carried, and listed, in a bounded form: its problem cut to
+    CARRY_PROBLEM characters. Sixteen of the longest a field may be still make a
+    review GitHub takes, under _publish.py's BODY_CAP, with nothing to cut from it."""
+    import _publish
+
+    priors = big_priors(16)
+    scope(work, 2, prior=priors)
+    no_findings(work, {p["id"]: "still_open" for p in priors})
+    seat(work, "v1", [(p["id"], "SURVIVED") for p in priors])
+    assert gate(work) == 0
+    v = verdict(work)
+    assert len(v["still_open"]) == 16
+    assert all(
+        len(f["problem"]) <= _panel.CARRY_PROBLEM + 1 for f in v["carry"]["open"]
+    )
+    body = _publish.plan("7", v)["body"]
+    assert len(body) <= _publish.BODY_CAP
+    assert [f["id"] for f in _panel.carried(body)["open"]] == sorted(
+        p["id"] for p in priors
+    )
+
+
+def test_open_findings_past_the_budget_are_withheld_not_posted_cut(work):
+    """More open findings than one review body carries: the gate is red, and says why,
+    rather than post a review GitHub refuses or one that drops a finding still open."""
+    priors = big_priors(120)
+    scope(work, 2, prior=priors)
+    no_findings(work, {p["id"]: "still_open" for p in priors})
+    seat(work, "v1", [(p["id"], "SURVIVED") for p in priors])
+    assert gate(work) == 1
 
 
 def test_a_still_open_red_prior_blocks_as_an_important_finding(work):

@@ -14,8 +14,15 @@ change is scored by hand, before and after.
 1. For each case, review the PR at `head` with the skill as it is on main and with the
    change, and keep each card: `ATOM_REVIEW_HEAD=<full sha of head> run_one.sh <PR>`, or
    the same variable before `fetch.sh` in the interactive flow. `fetch.sh` then rebuilds
-   the PR as it was at that head (`_asof.py`), so that no GitHub data dated after the
-   head reaches the review: a regression run is a fair re-review at that head.
+   the PR as it was at that head (`_asof.py`), and `run_one.sh`'s agents work in a
+   repository holding only that head and the base tip of that time, in sandboxes whose
+   one way out is the model endpoint (`_sandbox.sh` `SBX_MODEL`, `_sandbox_net.py`; no
+   GitHub, no other host service, `_net_test.sh`): no GitHub data dated after the head
+   reaches a headless replay. It needs `ANTHROPIC_BASE_URL` naming that endpoint (a
+   host name, or a loopback address); a runner whose agent resolves its own endpoint
+   (claude-glm's tunnel) runs no replay. The interactive flow is not sandboxed: there,
+   the reviewer's own session can still ask GitHub about today, and only the prompt
+   says not to.
 2. A miss is **found** when a finding on the card names the case's `at` file (and line,
    where the case gives one) and the defect `bug` describes, whatever its wording. A
    finding the verifiers killed or held back does not count. A case with `needs` is not

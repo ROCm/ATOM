@@ -28,8 +28,9 @@ REVIEW_WORK="$WORK" .claude/skills/review-pr/fetch.sh "$PR"   # writes into $WOR
 ```
 
 `fetch.sh` writes the diff, `pr_meta.json` (title, body, reviews, comments, base, head),
-GitHub's file list, the Step 1b artifacts and `rules.txt` into `$WORK`, prints the prior
-and inline reviewer comments, and ends with the list of what it wrote. Read the diff, the
+GitHub's file list, the Step 1b artifacts, `rules.txt`, the prior and inline reviewer
+comments (`comments.txt`), how to confirm a finding (`how_to_confirm.txt`) and the list of
+what it wrote (`artifacts.txt`) into `$WORK`. Read the diff, the
 PR body and every prior comment before proceeding. It fetches facts. Nothing in this review
 builds, runs a test or reruns CI: CI logs and JUnit reports are evidence to read (K5).
 
@@ -50,7 +51,7 @@ the diff or it adds over 300 lines, which outranks Quick; Quick when no product 
 changes (text, config or tests only); Standard otherwise. Deep reads every changed file
 whole, not its hunks.
 
-**Round** is on the Scope line `fetch.sh` prints. `_scope.py` counts it from the REST
+**Round** is on the Scope line in `scope.json`. `_scope.py` counts it from the REST
 reviews (`reviews.jsonl`) of the bot's login alone: one more than the heads (`commit_id`)
 it reviewed before, each review carrying its hidden block. No other review is a round,
 a card a maintainer posts by hand included. The last round's open findings are in
@@ -455,7 +456,7 @@ exactly one state, never blend them:
 Each finding must have **three parts**, the first two in `problem`, the third in `action`:
 1. **Problem** — what exactly is wrong, at `file`/`line` of the head (or the PR-body sentence); never a guess from a name
 2. **Impact** — what goes wrong at runtime if this is not fixed (wrong output / crash / OOM / perf regression)
-3. **Action** — end with a verb phrase: "**Author must** [do X]" or "**Reviewer should ask** [Y]" — no verb = incomplete finding, do not include If the impact was reasoned about rather than observed, name the check from [HOW TO CONFIRM A FINDING] in your context.
+3. **Action** — end with a verb phrase: "**Author must** [do X]" or "**Reviewer should ask** [Y]" — no verb = incomplete finding, do not include If the impact was reasoned about rather than observed, name the check from `how_to_confirm.txt` in WORK.
 
 **Tag every finding [verified] or [inferred], and never ship a root cause you only inferred.**
 - `[verified]` — traced to the actual code/evidence chain.

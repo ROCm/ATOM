@@ -1,9 +1,10 @@
 """Guard the prompts and the wiring the review runs on.
 
 Drift is two of the checks below; the rest assert the run budget, the OWNERS wiring, the
-gate's identity exclusions, the runner label, the notified handoff and the workflow's
-grants. A refusal is not necessarily drift: each check prints its own line, and the
-callers show the whole output.
+runner label, the notified handoff and the workflow's grants. A refusal is not
+necessarily drift: each check prints its own line, and the callers show the whole
+output. That the bot's own comments start no review is not read from the gate job's
+`if:` here: queue_gate.py refuses them, and queue_gate_test.py runs that refusal.
 
 prompts/worker.md and prompts/refuter.md quote SKILL.md verbatim (the Step 8 Output rules and
 the Step 7.7 text). If SKILL.md changes and the copies do not, they drift silently and the
@@ -172,25 +173,6 @@ def check_owner_fallbacks():
     return 1 if bad else 0
 
 
-def check_no_self_trigger(wf):
-    """The bot's own comments are issue_comment events like any other. Without an explicit
-    exclusion every card and queue notice starts a run of this workflow, which is gated off a
-    moment later -- but only after taking a hosted-runner slot the real requests are waiting
-    for. The guard is one line and leaves no trace when removed, so assert it: EVERY account
-    this bot has spoken as is named in the gate job's condition, and the login variable."""
-    import _identity
-
-    cond = str(wf["jobs"][GATE_JOB].get("if") or "")
-    unguarded = [who for who in _identity.KNOWN if who not in cond]
-    if unguarded or "vars.ATOM_BOT_LOGIN" not in cond:
-        print("❌ the gate does not exclude the bot's own comments; every notice it posts "
-              "will start a run that competes with real requests"
-              + (f" (missing: {unguarded})" if unguarded else " (no vars.ATOM_BOT_LOGIN)"))
-        return 1
-    print("✅ the gate excludes every identity this bot has spoken as")
-    return 0
-
-
 def check_notified_handoff(wf):
     """The report job stays quiet when the review job says it already spoke. That answer travels
     _notify.py -> step output -> job output -> the report job's env, and every link is a string
@@ -287,7 +269,6 @@ def main():
         _skip("the workflow checks", why)
     else:
         bad += check_budget_fits(wf)
-        bad += check_no_self_trigger(wf)
         bad += check_notified_handoff(wf)
         bad += check_runner_label_matches(wf)
         bad += check_no_write_grants(wf)

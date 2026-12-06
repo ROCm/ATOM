@@ -10,13 +10,14 @@ Self-triggering. The bot's own cards, queue notices and failure reports arrive a
 issue_comment events, and the workflow must ignore them. If the guard names one account
 and the token belongs to another, every card the bot posts starts a run that posts a
 card. A card's body contains the trigger phrase, so this is certain, and it has happened
-here before (eighteen reviews, thirty-six runs competing with themselves). So the
-workflow's guard excludes every account this bot has EVER spoken as: KNOWN.
+here before (eighteen reviews, thirty-six runs competing with themselves). So the gate
+(queue_gate.py, is_self) refuses a request from every account this bot has EVER spoken
+as, KNOWN, and the login it speaks as now; the gate job's `if:` only saves a runner.
 
 KNOWN is that fail-safe and nothing else, never a trust list: an entry may be an
 account this bot no longer owns. What the bot trusts -- the rounds a review counts, the
-findings it carries over (_scope.py) and the reviews that mean "this head was already
-posted" (_publish.py) -- is what login() wrote, compared by is_bot().
+findings it carries over and whether a head is already reviewed (_scope.py, which
+_publish.py asks too) -- is what login() wrote, compared by is_bot().
 """
 
 import os
@@ -40,6 +41,14 @@ def login():
 def is_bot(who):
     """Whether a GitHub login is login(): GitHub's logins are case-insensitive."""
     return isinstance(who, str) and who.casefold() == login().casefold()
+
+
+def is_self(who):
+    """Whether a GitHub login is one this bot has spoken as: KNOWN, or login() now,
+    compared as GitHub compares logins. queue_gate.py refuses a request from one."""
+    if not isinstance(who, str):
+        return False
+    return who.casefold() in {k.casefold() for k in (*KNOWN, login())}
 
 
 def credential(path, host="github.com"):

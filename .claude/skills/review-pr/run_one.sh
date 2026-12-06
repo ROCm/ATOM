@@ -128,6 +128,8 @@ glm_probe
 
 fetch_work
 say "WORK=$W"
+# Already reviewed (the bot's newest review is on this head): no agent runs.
+reviewed_stop
 # Where the agents run (agent_root: a replay's own repository, else this checkout); they
 # are told it is the project root.
 agent_root

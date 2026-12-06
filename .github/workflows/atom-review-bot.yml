@@ -48,7 +48,9 @@ jobs:
     # The bot's own comments are issue_comment events too, so every card, queue notice and
     # failure report used to start a run of this workflow -- gated off a moment later, but only
     # after taking a hosted-runner slot that the real requests are queueing for. Eighteen reviews
-    # produced thirty-six such runs competing with themselves.
+    # produced thirty-six such runs competing with themselves. The logins below only save that
+    # slot; the guard is queue_gate.py, which refuses a comment by any login the bot has spoken
+    # as (_identity.is_self) whatever this condition says.
     if: >
       github.event.issue.pull_request &&
       !contains(fromJSON('["aiter-bot","rocm-atom-bot","atom-bot"]'), github.event.comment.user.login) &&
@@ -116,6 +118,7 @@ jobs:
         if: always()
         env:
           AUTHORIZED: ${{ steps.auth.outputs.ok }}
+          COMMENTER: ${{ github.event.comment.user.login }}
           PR: ${{ github.event.issue.number }}
           GH_TOKEN: ${{ github.token }}
           ATOM_BOT_TOKEN: ${{ secrets.ATOM_BOT_TOKEN }}

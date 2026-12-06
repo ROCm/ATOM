@@ -14,8 +14,10 @@
      read back by its id first, and only a review still pending is deleted.
   4. Identity: the token must be ATOM_BOT_LOGIN's account, per GitHub, before anything
      is opened, and it reaches curl on stdin, never on its command line.
-  5. "Already posted" is decided from GitHub's structured fields of the bot's own
-     reviews, every page of them; no text decides it. What cannot be read -- the PR's
+  5. "Already reviewed" is decided from GitHub's structured fields of the bot's own
+     reviews, every page of them, by the rule fetch.sh decided it with before any
+     agent ran (_scope.reviewed: the newest is on this head); no text decides it. A
+     head the PR returns to is posted. What cannot be read -- the PR's
      state, a page of its reviews, a review's threads twice -- posts nothing, exits
      non-zero and leaves the status _notify.py reports.
 
@@ -23,6 +25,7 @@ What is posted comes from verdict.json, which _panel.py writes; card.md is the a
 Nothing here touches the network: _api and _graphql are the fake's in every test.
 """
 
+import datetime
 import json
 import pathlib
 import subprocess
@@ -37,6 +40,7 @@ sys.path.insert(0, str(HERE))
 import _identity
 import _panel
 import _publish
+import _scope
 
 AT = "c" * 40
 BASE = "b" * 40
@@ -243,7 +247,14 @@ def test_payload_flag_alone_still_posts_nothing(report, gh, capsys):
     assert gh.writes() == []
     plan = _publish.plan("9999", VERDICT)
     shown = json.dumps(plan, indent=2, ensure_ascii=False) + "\n"
-    assert capsys.readouterr().out.endswith(shown), "--payload prints the plan"
+    out = capsys.readouterr().out
+    assert shown in out, "--payload prints the plan"
+    # ...where no line of it is a workflow command: between ::stop-commands:: and the
+    # token that resumes them.
+    lines = out.splitlines()
+    token = lines[1].removeprefix("::stop-commands::")
+    assert len(token) == 32 and lines[-1] == f"::{token}::"
+    assert out.index(lines[1]) < out.index(shown) < out.rindex(lines[-1])
     assert plan["event"] == "COMMENT" and plan["commit_id"] == HEAD
     assert [(t["path"], t["line"]) for t in plan["threads"]] == [
         ("atom/model_ops/moe.py", 23),
@@ -476,12 +487,19 @@ def test_a_review_github_will_not_open_posts_nothing(report, gh, capsys):
 
 
 def bot_review(rid, state, head=HEAD, login="aiter-bot", body=""):
+    """A review as the REST API lists it: a submitted one has its time (a later id, a
+    later time), a pending one none."""
+    at = datetime.datetime(2026, 12, 1, tzinfo=datetime.timezone.utc)
+    at += datetime.timedelta(minutes=rid)
     return {
         "id": rid,
         "state": state,
         "commit_id": head,
         "user": {"login": login},
         "body": body,
+        "submitted_at": (
+            None if state == "PENDING" else at.strftime("%Y-%m-%dT%H:%M:%SZ")
+        ),
     }
 
 
@@ -648,7 +666,7 @@ def test_card_md_is_not_rewritten(report, gh):
 # ------------------------------------------------------------ already posted
 
 
-def test_the_bots_review_at_this_head_is_already_posted_on_any_page(report, gh):
+def test_the_bots_newest_review_at_this_head_is_found_on_any_page(report, gh):
     gh.reviews = [bot_review(i, "COMMENTED", head="e" * 40) for i in range(150)]
     gh.reviews.append(bot_review(999, "COMMENTED"))
     assert _publish.decide("9999")[0] == "SKIP"
@@ -656,8 +674,27 @@ def test_the_bots_review_at_this_head_is_already_posted_on_any_page(report, gh):
     assert _publish.decide("9999")[0] == "POST", "a pending review was never posted"
 
 
+def test_a_head_the_pr_returns_to_is_posted(report, gh, tmp_path):
+    """H1 reviewed (round 1), H2 reviewed (round 2), the PR back at H1: the bot's newest
+    review is H2's, so H1 is not already reviewed -- by the rule fetch.sh decided it
+    with before any agent ran (scope.json `reviewed`, False), and by publish's, asked
+    of GitHub's rows: the round-3 review runs and is posted, never run and dropped."""
+    gh.reviews = [
+        bot_review(1, "COMMENTED", head=HEAD),
+        bot_review(2, "COMMENTED", head="e" * 40),
+    ]
+    assert _publish.decide("9999") == ("POST", "postable")
+    as_saved = [dict(r, user=r["user"]["login"]) for r in gh.reviews]  # reviews.jsonl
+    assert _scope.reviewed(HEAD, as_saved) is False
+    # Round 3 posted at H1: asked again at H1, it is already reviewed, by both rules.
+    gh.reviews.append(bot_review(3, "COMMENTED", head=HEAD))
+    assert _publish.decide("9999")[0] == "SKIP"
+    as_saved = [dict(r, user=r["user"]["login"]) for r in gh.reviews]
+    assert _scope.reviewed(HEAD, as_saved) is True
+
+
 @pytest.mark.parametrize("who", ["aiter-bot", "stranger", _identity.KNOWN[1]])
-def test_no_text_decides_already_posted(report, gh, who):
+def test_no_text_decides_already_reviewed(report, gh, who):
     """A marker is text: in a stranger's review, a former bot login's, or an issue
     comment by anyone -- the bot's own included -- it does not stop the review. Only
     the bot's submitted review at this head does, and comments are not read at all."""

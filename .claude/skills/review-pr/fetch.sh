@@ -196,7 +196,8 @@ if [ -z "${ATOM_REVIEW_HEAD:-}" ]; then
   [ -s "$WORK/pr_issue.json" ] || rm -f "$WORK/pr_issue.json"
 fi
 
-# Prior reviewer comments (top-level)
+# Prior reviewer comments (top-level), and below the inline ones: comments.txt, where a
+# headless finder reads them (it never sees this script's output).
 cat "$WORK/pr_meta.json" | python3 -c "
 import json,sys
 d = json.load(sys.stdin)
@@ -206,7 +207,7 @@ for r in d.get('reviews',[]):
 for c in d.get('comments',[]):
     b = (c.get('body','') or '').strip()
     if b: print(f'[COMMENT {c[\"author\"][\"login\"]}] {b[:200]}')
-"
+" > "$WORK/comments.txt"
 
 # Mechanical pre-filter for rule D9 (index x stride with no 64-bit widening).
 # It runs HERE, inside the fetch step, and not where D9 is described in Step 5. A scan that
@@ -274,7 +275,7 @@ else
   # useless 400 lines away from them -- print both together when they exist; without them
   # the reviewer names the triggering scale from PR/commit context.
   if [ -r "$SCALE" ]; then
-    cat "$SCALE"
+    cp "$SCALE" "$WORK/production_scale.md"
   else
     echo "note: no production-scale evidence (validate-atom-pr/production_scale.md) -- name the triggering scale from PR/commit context instead" >&2
   fi
@@ -285,15 +286,21 @@ fi
 # asks for mid-review is a judgement that does not get made. Leaving it to the reviewer also
 # gave the verdict line only two states, so a README fix reported the same
 # "NOT RUN" as an unvalidated kernel rewrite -- which teaches a reader to skip the line.
-python3 - "$WORK/pr_meta.json" "$WORK/pr.diff" "$WORK/validation_requirement.json" \
-  "$PROJECT_ROOT" <<'PY'
+python3 - "$WORK/pr_meta.json" "$WORK/scope.json" "$WORK/validation_requirement.json" \
+  "$PROJECT_ROOT" "$HEAD_SHA" <<'PY' | tee "$WORK/validation.txt"
 import json
 import pathlib
+import subprocess
 import sys
 
-meta_path, diff_path, out_path, project_root = (pathlib.Path(a) for a in sys.argv[1:5])
+meta_path, scope_path, out_path, project_root = (pathlib.Path(a) for a in sys.argv[1:5])
+head_sha = sys.argv[5]
 meta = json.loads(meta_path.read_text())
-paths = [f["path"] for f in meta.get("files", [])]
+# The PR's files and their status are scope.json's: git's own -z list (_scope.py), the
+# one list every step reads. None when git could not name them: then every path is
+# unknown, and the requirement below is decided as for runtime code.
+changed = json.loads(scope_path.read_text()).get("files")
+paths = sorted(changed or ())
 
 # Checked in this order: a .md under atom/ is documentation, and tests/ is neither
 # runtime nor documentation.
@@ -328,18 +335,11 @@ def classify(path):
 
 
 runtime_paths = sorted(p for p in paths if classify(p) == "runtime")
-required = bool(runtime_paths)
+required = bool(runtime_paths) or changed is None
 
-# Added files come from the diff, not from the file list: `gh pr view --json files` reports
-# additions/deletions per path but not status, and "deletions == 0" also matches a file that
-# was only appended to.
-added = set()
-current = None
-for line in diff_path.read_text(errors="replace").splitlines():
-    if line.startswith("diff --git ") and " b/" in line:
-        current = line.split(" b/", 1)[1]
-    elif line.startswith("new file mode") and current:
-        added.add(current)
+# Added files are git's status A for them (scope.json), not "deletions == 0", which also
+# matches a file that was only appended to.
+added = {p for p, c in (changed or {}).items() if c["status"] == "A"}
 
 
 def is_candidate_target(path):
@@ -440,18 +440,13 @@ perf_claimed = any(w in _blurb for w in PERF_WORDS)
 # not. Anything else means the PR ships no runnable perf harness -- which is itself the
 # finding, not a reason to stay silent.
 def perf_command(path):
-    text = ""
-    local = project_root / path
-    if local.is_file():
-        text = local.read_text(errors="replace")
-    if not text:
-        want = f" b/{path}"
-        keep = False
-        for line in diff_path.read_text(errors="replace").splitlines():
-            if line.startswith("diff --git "):
-                keep = line.endswith(want)
-            elif keep and line.startswith("+") and not line.startswith("+++"):
-                text += line[1:] + "\n"
+    # The target as it is at the PR's head, from git.
+    shown = subprocess.run(
+        ["git", "-C", str(project_root), "show", f"{head_sha}:{path}"],
+        capture_output=True,
+        check=False,
+    )
+    text = shown.stdout.decode("utf-8", "replace") if shown.returncode == 0 else ""
     if not text:
         return None, "the target's contents could not be read"
     if "--scenario" in text and "bench" in text:
@@ -530,7 +525,7 @@ PY
 # none: no build, no test, no benchmark. A run the reviewer READS -- a CI job at this head,
 # the numbers the PR posts -- is the evidence, and a required run nobody made is a gap in
 # it, which the card names.
-python3 - "$WORK/validation_requirement.json" <<'PY'
+python3 - "$WORK/validation_requirement.json" <<'PY' | tee -a "$WORK/validation.txt"
 import json
 import pathlib
 import sys
@@ -564,9 +559,10 @@ PY
 # target_fill=0.9) and read as independent discovery. Default off; never set it for a
 # review whose output anyone will act on.
 if [ "${REVIEW_OMIT_INLINE_COMMENTS:-0}" = 1 ]; then
-  echo "[INLINE COMMENTS WITHHELD] REVIEW_OMIT_INLINE_COMMENTS=1 -- the human review on this"
-  echo "  PR was deliberately kept out of this context. This review is a blind-discovery"
-  echo "  measurement, not a production review: it may repeat points already made."
+  { echo "[INLINE COMMENTS WITHHELD] REVIEW_OMIT_INLINE_COMMENTS=1 -- the human review on this"
+    echo "  PR was deliberately kept out of this context. This review is a blind-discovery"
+    echo "  measurement, not a production review: it may repeat points already made."
+  } >> "$WORK/comments.txt"
 else
 python3 -c "
 import json,sys
@@ -579,7 +575,7 @@ for c in comments:
     if body and 'copilot' not in author.lower() and 'bot' not in author.lower():
         print(f'[INLINE {author}] {path}:{line}')
         print(f'  {body[:250]}')
-" "$WORK/review_comments.json" 2>/dev/null
+" "$WORK/review_comments.json" >> "$WORK/comments.txt" 2>/dev/null
 fi
 
 # How a finding can be confirmed on this repo, so an action clause can name a check
@@ -588,8 +584,9 @@ fi
 # "how would I check this?" the reviewer's first question and one the card cannot
 # currently answer. ATOM ships four skills that answer it; this names them
 # with the traps each one documents, because those traps are what makes the difference
-# between a check that measures and a check that silently reports nothing.
-cat <<'CONFIRM'
+# between a check that measures and a check that silently reports nothing. Into
+# how_to_confirm.txt, where a headless finder reads it.
+cat > "$WORK/how_to_confirm.txt" <<'CONFIRM'
 [HOW TO CONFIRM A FINDING] ATOM's own debugging skills, with the trap each documents:
   wrong numbers (NaN, bad logits)  -> .claude/skills/dump-bisect-debug
       Phase 0 establishes a reference FIRST, and Phase 1 rules out weight loading
@@ -614,7 +611,7 @@ CONFIRM
 PR_TITLE=$(python3 -c "import json,sys;print(json.load(open(sys.argv[1])).get('title') or '')" \
            "$WORK/pr_meta.json")
 "$SKILLS_ROOT/review-pr/triage.py" rules "$WORK/pr.diff" "$PR_TITLE" "$WORK/rules.json" \
-  | tee "$WORK/rules.txt"
+  "$WORK/scope.json" | tee "$WORK/rules.txt"
 
 # The full text of exactly those rules, and nothing else. The rule bodies are 383 lines in
 # rules.md and the median PR needs 103 of them; shipping all of them in the skill and telling
@@ -634,22 +631,22 @@ PR_TITLE=$(python3 -c "import json,sys;print(json.load(open(sys.argv[1])).get('t
 # needs head -- an ADDED file is in no other tree. flydslbounds returned empty on #5207 (six
 # buffer calls, one max_size=True) only because that PR derives neither family.
 mkdir -p "$WORK/head"
-HEAD_FILES=""
-while IFS= read -r f; do
-  [ -n "$f" ] || continue
+HEAD_FILES=()
+# The PR's files are scope.json's (git's -z list, _scope.py paths), NUL-separated, so a
+# name with a space or a non-ASCII byte is one file.
+while IFS= read -r -d '' f; do
   dst="$WORK/head/$f"
   mkdir -p "$(dirname "$dst")"
   if git -C "$PROJECT_ROOT" cat-file -e "$HEAD_SHA:$f" 2>/dev/null \
      && git -C "$PROJECT_ROOT" show "$HEAD_SHA:$f" > "$dst" 2>/dev/null; then
-    HEAD_FILES="$HEAD_FILES $dst"
+    HEAD_FILES+=("$dst")
   else
     echo "note: $f unavailable at head $HEAD_SHA; not in the evidence set" >&2
   fi
-done < <(git -C "$PROJECT_ROOT" diff --name-only "$BASE_SHA...$HEAD_SHA" 2>/dev/null \
-         || grep '^+++ b/' "$WORK/pr.diff" | sed 's|^+++ b/||')
+done < <(python3 "$SKILLS_ROOT/review-pr/_scope.py" paths "$WORK" || true)
 if grep -q "invariant-removed\|api-signature" "$WORK/rules.txt"; then
-  if [ -n "$HEAD_FILES" ]; then
-    "$SKILLS_ROOT/review-pr/triage.py" evidence "$WORK/pr.diff" $HEAD_FILES \
+  if [ "${#HEAD_FILES[@]}" -gt 0 ]; then
+    "$SKILLS_ROOT/review-pr/triage.py" evidence "$WORK/pr.diff" "${HEAD_FILES[@]}" \
       | tee "$WORK/evidence.txt"
   else
     echo "SKIPPED: no head images available; cross-file evidence not collected" \
@@ -784,8 +781,9 @@ echo "WORK=$WORK"
 # Naming a file that was not written sends the reviewer looking for it. evidence.txt is
 # produced only when a guard or a signature actually changed, so it is listed as such.
 echo "artifacts: pr.diff pr_meta.json$([ -f "$WORK/pr_files.jsonl" ] && printf ' pr_files.jsonl') reviews.jsonl review_comments.json \
-scope.json prior.jsonl base_head.txt rules.txt rules.json rules_expanded.txt \
+comments.txt how_to_confirm.txt scope.json prior.jsonl base_head.txt rules.txt rules.json rules_expanded.txt \
 test_quality.txt twins.txt ci_coverage.txt perf_claims.txt comment_only.txt \
 guards.txt siblings.txt flydsl_bounds.txt kernel_tests.txt applies.txt applies.json symbols.txt \
-merge_target.txt validation_requirement.json\
-${HAVE_EVIDENCE:+ evidence.txt}${HAVE_RANGE_DIFF:+ range_diff.txt}"
+merge_target.txt validation_requirement.json validation.txt index_width_scan.txt\
+$([ -f "$WORK/production_scale.md" ] && printf ' production_scale.md')\
+${HAVE_EVIDENCE:+ evidence.txt}${HAVE_RANGE_DIFF:+ range_diff.txt}" | tee "$WORK/artifacts.txt"
