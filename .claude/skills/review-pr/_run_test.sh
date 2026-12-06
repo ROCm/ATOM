@@ -25,7 +25,8 @@
 #   - where the probe passes and the start fails, run_one.sh's status says env, exit 9;
 #     where the holder starts and its work's body scope does not, the same, and nothing
 #     of the run is left;
-#     a run whose holder is SIGKILLed after it started is no env failure;
+#     a run whose holder is SIGKILLed after it started is no env failure, nor is a run
+#     TERMed while its holder starts the body (143);
 #   - a TERM while run_one.sh probes is classified (run_traps is set before the probe).
 # A unit listing the user manager refuses is red, never a placeholder equal to itself.
 # Usage: bash _run_test.sh <skill dir>; exit 0 when every case holds.
@@ -250,6 +251,19 @@ rc=0; PATH="$T/nobody/bin:$PATH" TMPDIR="$T/nobody/tmp" GITHUB_WORKSPACE="$T/nob
   bash "$S/run_one.sh" 1 > "$T/nobody/out" 2>&1 || rc=$?
 check "the holder starts, the body does not: status env, exit 9, nothing left, no run directory" \
   "$rc $(cut -f1 "$T/nobody/ws/.atom-review-status" 2>/dev/null) $(ls -A "$T/nobody/tmp") $(grep -c . "$T/nobody/units") $({ sandbox_units "$(head -1 "$T/nobody/units" | sed 's/\.scope$//')*" || echo refused; } | grep -c .)" "9 env  2 0"
+
+# _run.sh TERMed (a job's cancel) while its holder starts the body scope, before the work
+# wrote the marker (a shim TERMs the holder's parent, then starts the scope as usual): the
+# run was stopped, not refused by the runner: exit 143, no env message, nothing left.
+M="$T/termmid"; mkdir -p "$M/bin" "$M/runM"
+{ echo '#!/bin/sh'
+  echo 'case " $* " in *-body.scope*) kill -TERM "$(ps -o ppid= -p "$PPID")" ;; esac'
+  printf 'exec %q "$@"\n' "$SDRUN"; } > "$M/bin/systemd-run"
+chmod +x "$M/bin/systemd-run"
+rc=0; PATH="$M/bin:$PATH" REVIEW_PR_RUN_DIR="$M/runM" bash "$S/_run.sh" bash -c 'exec sleep 3' \
+  > "$M/run.out" 2>&1 || rc=$?
+check "a TERM while the holder starts the body: exit 143, no env message, nothing left" \
+  "$rc $(grep -c 'fail env' "$M/run.out") $(left "$M/runM")" "143 0 "
 
 # The run starts, and its holder is SIGKILLed once its work wrote the marker (the run's first
 # gh call, a stub, kills it): the run started, so its end is no env failure.

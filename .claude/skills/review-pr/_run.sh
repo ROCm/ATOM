@@ -36,7 +36,8 @@ _RUN_HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 # run is sent to; this script, the caller, passes TERM on to it). A directory without
 # it once the holder has ended is a run whose work never ran (no user manager, a unit
 # name taken, the holder's or the body's systemd-run failing), which is the runner's
-# (env, exit 9), never the command's exit code. The caller removes a stale one before
+# (env, exit 9), never the command's exit code -- unless this script was sent TERM, which
+# stopped the run wherever it was (143, no env message). The caller removes a stale one before
 # the start and its own once the holder has ended.
 RUN_STARTED=.review-pr-run-started
 if [ -z "${REVIEW_PR_RUN_HOLDER:-}" ]; then
@@ -61,9 +62,14 @@ if [ -z "${REVIEW_PR_RUN_HOLDER:-}" ]; then
   rc=0; wait "$holder" || rc=$?
   # A wait a trapped signal cut short returns over 128 while the holder still runs.
   while kill -0 "$holder" 2>/dev/null; do rc=0; wait "$holder" || rc=$?; done
-  if [ -e "$REVIEW_PR_RUN_DIR/$RUN_STARTED" ]; then
-    rm -f -- "$REVIEW_PR_RUN_DIR/$RUN_STARTED"
-  else
+  started=""
+  [ ! -e "$REVIEW_PR_RUN_DIR/$RUN_STARTED" ] || started=1
+  rm -f -- "$REVIEW_PR_RUN_DIR/$RUN_STARTED"
+  # A run this script was told to stop is stopped (143), wherever the TERM found its
+  # start: a holder TERMed before its work wrote the marker is no runner failure.
+  if [ -n "$signalled" ]; then
+    rc=143
+  elif [ -z "$started" ]; then
     echo "fail env: the run did not start (its holder ended $rc with its work never run: a systemd-run --user --scope failed); nothing ran -- RUNNER-SETUP.md" >&2
     rc=9
   fi
