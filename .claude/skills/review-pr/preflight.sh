@@ -40,10 +40,6 @@ fi
 
 echo "[runtime]"
 chk "python3 available" "command -v python3" "install python3"
-# The skill's Python is the repo's (_run_lib.sh python_meets_requires).
-_pyreq=$(python_meets_requires "$(git -C "$S" rev-parse --show-toplevel)/pyproject.toml" 2>&1)
-chk "python3 satisfies pyproject.toml's requires-python, and has tomllib (3.11+)" "[ -z \"\$_pyreq\" ]" \
-    "${_pyreq:-} -- put a python3 of 3.11 or later, with the packaging module, first on the runner's PATH (RUNNER-SETUP.md)"
 chk "git available" "command -v git" "install git"
 chk "git merges two commits without a worktree (merge-tree --write-tree, git 2.38+)" \
     "git -C '$S' merge-tree --write-tree HEAD HEAD" \

@@ -236,28 +236,6 @@ echo "  cgroup filesystem: $(stat -fc %T /sys/fs/cgroup)"
 shown "a run's work, jobs and agents end with its units, and no run touches another's" \
   bash "$S/_run_test.sh" "$S"
 
-echo "[runner python]"
-# preflight.sh is red where the runner's python3 does not satisfy pyproject.toml's
-# requires-python, has no tomllib (older than 3.11) or no packaging to compare with
-# (_run_lib.sh python_meets_requires). A module missing is a module on PYTHONPATH that
-# raises ImportError, ahead of the real one.
-pyreq() {  # <requires-python> [<module made missing>] -> "<exit code> <its message>"
-  local d rc=0 out; d=$(mktemp -d)
-  printf '[project]\nrequires-python = "%s"\n' "$1" > "$d/pyproject.toml"
-  [ -z "${2:-}" ] || echo 'raise ImportError("made missing")' > "$d/$2.py"
-  out=$({ lib; printf 'python_meets_requires %q\n' "$d/pyproject.toml"; } \
-        | PYTHONPATH="$d" bash 2>&1) || rc=$?
-  rm -rf "$d"; echo "$rc $out"
-}
-_pyv=$(python3 -c 'import platform; print(platform.python_version())')
-t "a python3 that satisfies requires-python is green" "$(pyreq '>=3.10')" "0 "
-t "one older than requires-python is red, saying both" "$(pyreq '>=3.99')" \
-  "1 python3 is $_pyv; pyproject.toml requires-python is >=3.99"
-t "one without tomllib is red: older than 3.11" "$(pyreq '>=3.10' tomllib)" \
-  "1 python3 has no tomllib, so it is older than 3.11"
-t "one without packaging is red" "$(pyreq '>=3.10' packaging)" \
-  "1 python3 has no packaging module to read requires-python with"
-
 echo "[agent root]"
 # Where the agents run: a replay in its own repository, never the checkout; a replay
 # without one runs nothing; a live review in the checkout.

@@ -230,7 +230,10 @@ jobs:
           # same read-only job token, for the CI runs and PR state K1 and K5 read. Every
           # other variable of this step -- GH_TOKEN included -- stays outside the sandbox.
           ATOM_AGENT_GH_TOKEN: ${{ github.token }}
-        run: bash "${{ steps.rl.outputs.dir }}/run_one.sh" "$PR" "$GITHUB_REPOSITORY"
+        # exec: a cancelled or timed-out job's runner signals the step's own pid alone (INT,
+        # then TERM), which is then run_one.sh's, and it passes the signal on to the run
+        # (_run_test.sh: "a cancelled step leaves no process and no unit").
+        run: exec bash "${{ steps.rl.outputs.dir }}/run_one.sh" "$PR" "$GITHUB_REPOSITORY"
 
       # P0.5: ATOM_BOT_TOKEN is live, so _publish.py is invoked with --post and actually
       # posts the card as the bot. It posts over its own token directly (never

@@ -12,6 +12,9 @@
 #     no unit of it;
 #   - two runs at once: sweeping one, or ending one (TERM), never touches the other's
 #     units;
+#   - a cancelled job's review step (the workflow's `run:` text under `bash -e`, sent
+#     INT and then TERM, to its own pid alone) leaves no process and no unit, and its
+#     status is classified;
 #   - a second run whose id is a live run's is refused, and the live run keeps its units;
 #   - a run whose work exits on its own while its job and an agent's scope run leaves
 #     nothing, with no sweep after it;
@@ -19,6 +22,8 @@
 #   - with no user manager to ask, run_one.sh starts no run and its status says env;
 #   - where systemd-run starts no scope, _run.sh exits 9 saying env and leaves no
 #     directory it made, and run_one.sh's status says env (its probe is that start);
+#   - where the probe passes and the start fails, run_one.sh's status says env, exit 9;
+#     a run whose holder is SIGKILLed after it started is no env failure;
 #   - a TERM while run_one.sh probes is classified (run_traps is set before the probe).
 # A unit listing the user manager refuses is red, never a placeholder equal to itself.
 # Usage: bash _run_test.sh <skill dir>; exit 0 when every case holds.
@@ -124,10 +129,47 @@ rc=0; REVIEW_PR_RUN_DIR="$T/other/runB1" bash "$S/_run.sh" bash "$T/other/runB1/
 check "a run whose id is taken is refused" "$([ "$rc" -ne 0 ] && echo refused || echo "ran ($rc)")" refused
 check "and the live run with that id keeps its units" "$(units "$B1")" "$before_b1"
 
-# B1 ended (TERM, as the job's timeout does): nothing of it is left; B2 untouched.
+# A cancelled job (or one past its timeout-minutes): the runner signals the review
+# step's own pid alone, INT, then TERM 7.5 s later, the step a `bash -e` script of the
+# workflow's `run:` text. Here the run is held in its first gh call (a stub that waits);
+# it ends whole, classified, and B2 keeps its units.
+P="$T/step/runS"; mkdir -p "$P/bin" "$P/ws"
+{ echo '#!/bin/sh'
+  printf 'exec python3 -c %q %q\n' \
+    'import sys, time; open(sys.argv[1], "w").write("up"); time.sleep(300)' "$P/gh.up"
+} > "$P/bin/gh"; chmod +x "$P/bin/gh"
+python3 - "$(git -C "$S" rev-parse --show-toplevel)/.github/workflows/atom-review-bot.yml" \
+  "$S" > "$P/step.sh" <<'PY'
+import sys, yaml
+wf = yaml.safe_load(open(sys.argv[1], encoding="utf-8"))
+step = next(s for s in wf["jobs"]["review"]["steps"] if s.get("id") == "review")
+print(step["run"].replace("${{ steps.rl.outputs.dir }}", sys.argv[2]))
+PY
+PR=1 GITHUB_REPOSITORY=o/r GITHUB_WORKSPACE="$P/ws" REVIEW_PR_RUN_DIR="$P" \
+  PATH="$P/bin:$PATH" bash -e "$P/step.sh" > "$P/out" 2>&1 &
+sp=$!
+until_has "$P/gh.up" up 60
+kill -INT "$sp"
+python3 - "$sp" <<'PY'
+import os, sys, time
+deadline = time.monotonic() + 7.5
+while time.monotonic() < deadline:
+    try:
+        os.kill(int(sys.argv[1]), 0)
+    except ProcessLookupError:
+        break
+    time.sleep(0.1)
+PY
+kill -TERM "$sp" 2>/dev/null
+rc=0; wait "$sp" || rc=$?
+check "a cancelled step leaves no process and no unit, its status flow, exit 143" \
+  "$rc $(cut -f1 "$P/ws/.atom-review-status" 2>/dev/null) $(left "$P")" "143 flow "
+check "and leaves another run's units alone" "$(units "$B2")" "$before_b2"
+
+# B1 and B2 ended (TERM to _run.sh): each whole, the other untouched.
 kill -TERM "$pb1"; wait "$pb1" 2>/dev/null
-check "a run TERMed: nothing of it is left" "$(left "$B1")" ""
 check "ending one run leaves another's units alone" "$(units "$B2")" "$before_b2"
+check "a run TERMed: nothing of it is left" "$(left "$B1")" ""
 kill -TERM "$pb2"; wait "$pb2" 2>/dev/null
 check "and that one ends whole in turn" "$(left "$B2")" ""
 
@@ -181,6 +223,27 @@ rc=0; PATH="$T/nostart/bin:$PATH" TMPDIR="$T/nostart/tmp" GITHUB_WORKSPACE="$T/n
   bash "$S/run_one.sh" 1 > "$T/nostart/one.out" 2>&1 || rc=$?
 check "and run_one.sh refuses: status env, exit 9, no run directory" \
   "$rc $(cut -f1 "$T/nostart/ws/.atom-review-status" 2>/dev/null) $(ls -A "$T/nostart/tmp")" "9 env "
+
+# The probe passes and the run's start fails (a shim first on PATH: `-- true` succeeds,
+# any other start exits 1): run_one.sh's status says env, it exits 9, no run directory.
+mkdir -p "$T/half/bin" "$T/half/tmp" "$T/half/ws"
+printf '#!/bin/sh\ncase "$*" in *" -- true") exit 0 ;; esac\nexit 1\n' > "$T/half/bin/systemd-run"
+chmod +x "$T/half/bin/systemd-run"
+rc=0; PATH="$T/half/bin:$PATH" TMPDIR="$T/half/tmp" GITHUB_WORKSPACE="$T/half/ws" \
+  bash "$S/run_one.sh" 1 > "$T/half/out" 2>&1 || rc=$?
+check "the probe passes, the start fails: status env, exit 9, no run directory" \
+  "$rc $(cut -f1 "$T/half/ws/.atom-review-status" 2>/dev/null) $(ls -A "$T/half/tmp")" "9 env "
+
+# The run starts, and its holder is SIGKILLed after writing its marker (the run's first
+# gh call, a stub, kills it): the run started, so its end is no env failure.
+H="$T/killed/runH"; mkdir -p "$H/bin" "$H/ws"
+printf '#!/bin/sh\nkill -KILL "$(cat "$REVIEW_PR_RUN_DIR/.review-pr-run-started")"\nexec sleep 30\n' \
+  > "$H/bin/gh"; chmod +x "$H/bin/gh"
+rc=0; PATH="$H/bin:$PATH" GITHUB_WORKSPACE="$H/ws" REVIEW_PR_RUN_DIR="$H" \
+  bash "$S/run_one.sh" 1 o/r > "$H/out" 2>&1 || rc=$?
+sandbox_sweep
+check "a holder SIGKILLed after its marker: exit 137, status flow, nothing left after the sweep" \
+  "$rc $(cut -f1 "$H/ws/.atom-review-status" 2>/dev/null) $(left "$H")" "137 flow "
 
 # A TERM while run_one.sh probes (the shim TERMs its caller, then fails): run_traps,
 # set before the probe, classifies it; set after, the run would die with no status.

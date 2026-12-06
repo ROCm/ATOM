@@ -63,10 +63,19 @@ if [ -z "${REVIEW_PR_RUN:-}" ]; then
   # A run SIGKILLed before this one ended nothing: its slice is stopped here.
   sandbox_sweep
   # This script is a run (_run.sh): it, its jobs and its agents' scopes are units of one
-  # slice, all stopped when it ends however it ends. exec: the caller's pid is _run.sh's,
-  # which passes TERM and INT on to the run and exits 9 saying `fail env` where the run
-  # did not start after all (the probe above passed, the start did not).
-  exec bash "$SKILL/_run.sh" bash "$SKILL/run_one.sh" "$@"
+  # slice, all stopped when it ends however it ends. _run.sh is this script's child, in
+  # the background so a TERM or INT sent here (the workflow step's pid is this script's:
+  # `exec bash run_one.sh`) is taken now, and passed on to it (_on_signal, RUN_PID),
+  # whose holder stops the slice.
+  bash "$SKILL/_run.sh" bash "$SKILL/run_one.sh" "$@" <&0 &
+  RUN_PID=$!
+  rc=0; wait "$RUN_PID" || rc=$?
+  # _run.sh's 9 with no status from the run is a run that never started (the probe
+  # above passed, the start did not): the runner's. A run that started and ended
+  # without a status (its holder SIGKILLed) is left to _on_exit.
+  [ "$rc" -ne 9 ] || [ -f "$STATUS" ] \
+    || fail env 9 "the run did not start (systemd-run --user --scope failed after the probe passed); nothing ran -- see the line above and RUNNER-SETUP.md"
+  exit "$rc"
 fi
 
 # The workflow's timeout-minutes is the real ceiling: AGENT_TIMEOUT x RETRIES x (worker+refuter)
