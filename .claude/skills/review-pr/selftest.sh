@@ -355,10 +355,10 @@ _rules() {  # <path> <head text> [...] -> the rule ids rules.json records, sorte
 _kern=(atom/model_ops/moe.py $'    num_warps = 4\n')
 # By file type, not directory: a .py under .claude/ is code and gets the code checks, and
 # no atom/ family, whatever its lines quote (the product rows of any path, cudagraph's D1
-# D4 among them, are its); a .md anywhere is text and gets K1 K2 alone.
+# D4 and aiter-dep's B5 E1 among them, are its); a .md anywhere is text and gets K1 K2 alone.
 t "a skills-only code diff derives the code checks" \
   "$(_rules .claude/skills/review-pr/triage.py $'# prose quoting tl.program_id and fp8_e8m0 and num_warps and cudaMemcpy\n')" \
-  "A1 B1 D1 D4 HK4 K1 K10 K2 K3 K4 K5 K6 K7 K8 K9 N6"
+  "A1 B1 B5 D1 D4 E1 HK4 K1 K10 K2 K3 K4 K5 K6 K7 K8 K9 N6"
 _prose=(atom/README.md $'instead of calling aiter. with fp8_e8m0 and num_warps\n')
 t "a prose-only diff derives only the text checks" "$(_rules "${_prose[@]}")" "K1 K2"
 t "prose in a mixed diff derives no family of its own" \
@@ -386,8 +386,9 @@ t "skill code is not Quick" \
 t "a prose-only diff is Quick" \
   "$(_depth atom/README.md $'instead of calling aiter. with fp8_e8m0 and num_warps\n')" "Quick"
 t "a Tier-2 file is Deep" "$(_depth atom/model_ops/moe.py $'    num_warps = 4\n')" "Deep"
-t "a type not on the prose allowlist is code, not Quick" \
-  "$(_depth atom/configs/tuned_fmoe.csv $'token,expert\n')" "Standard"
+# ... and, not being Python, read by nothing: its depth is unknown, so Deep.
+t "a type not on the prose allowlist is code, not Quick: Deep" \
+  "$(_depth atom/configs/tuned_fmoe.csv $'token,expert\n')" "Deep"
 # Depth is the paths' and the imports', not the checklist (hostile13: every change under
 # atom/ was Deep): a P/D fix is Standard, a file importing triton Deep.
 t "a small P/D fix is Standard" \
