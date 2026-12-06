@@ -81,13 +81,20 @@ def _loop_methods(scope):
 
 
 def _run(
-    intervals, work, commands=None, shutdown_at=32, startup_error=None, same_round=True
+    intervals,
+    work,
+    commands=None,
+    shutdown_at=32,
+    startup_error=None,
+    skew=None,
+    same_round=True,
 ):
     """A command enters on its specified round and is consumed on a sync round:
     an (attribute, value) to set, or what runs on the engine."""
     group = _Group(len(intervals), same_round)
     engines, failures = [], []
     commands = commands or {}
+    skew = skew or {}  # seconds a rank's clock is ahead
     for rank, interval in enumerate(intervals):
         engine = SimpleNamespace(
             rank=rank,
@@ -97,6 +104,10 @@ def _run(
             _report_backlog=False,
             _idle_when_blocked=False,
             _dp_group_hidden_work=False,
+            _dp_slot=None,
+            _dp_expired_id=0,
+            skew=skew.get(rank, 0.0),
+            output_queue=queue.Queue(),  # where a failed dp_sync command answers
             _shutting_down=False,
             _is_rl_weights_offloaded=False,
             _weight_sync_fenced=False,
@@ -135,7 +146,12 @@ def _run(
                     all_reduce=all_reduce, ReduceOp=SimpleNamespace(MAX=None)
                 ),
             ),
-            "time": SimpleNamespace(monotonic=lambda: 0, sleep=lambda _: None),
+            "time": SimpleNamespace(
+                monotonic=lambda: 0,
+                sleep=lambda _: None,
+                time=lambda e=engine: 1000.0 + e.skew,
+            ),
+            "EngineUtilityHandler": EngineUtilityHandler,
             "logger": SimpleNamespace(
                 info=lambda *a: None, warning=lambda *a: None, exception=lambda *a: None
             ),
@@ -157,8 +173,18 @@ def _run(
             for command in e.pending:
                 if callable(command):
                     command(e)
-                else:
-                    setattr(e, *command)
+                    e.events.append(("utility", e.tick + 1))
+                    continue
+                attr, value = command
+                if attr == "dp_call":
+                    # the real handler holds it in the engine's slot
+                    held = queue.Queue()
+                    held.put_nowait(("recapture", value))
+                    e._has_pending_utility = True
+                    e.handler.process_queue(held, e)
+                    e.events.append(("dp_call_queued", e.tick + 1))
+                    continue
+                setattr(e, attr, value)
                 e.events.append(("utility", e.tick + 1))
             e.pending.clear()
 
@@ -180,9 +206,14 @@ def _run(
             do_step()
             return True
 
+        engine.handler = EngineUtilityHandler(None, queue.Queue(), label=engine.label)
         engine.pull_and_process_input_queue = pull
         engine.utility_handler = SimpleNamespace(
-            process_queue=process_queue, push_metrics=lambda: None
+            process_queue=process_queue,
+            push_metrics=lambda: None,
+            _execute_utility_command=lambda cmd, args, e=engine: e.events.append(
+                ("dp_call", e.tick, args["request_id"])
+            ),
         )
         engine.scheduler = SimpleNamespace(
             heartbeat_throughput=lambda now, e=engine: setattr(e, "tick", e.tick + 1),
@@ -410,3 +441,120 @@ def test_a_lost_peer_at_startup_shuts_down_like_a_state_sync():
     assert all(
         kind not in ("bounds", "forward") for e in engines for kind, _ in e.events
     )
+
+
+# -- dp_sync commands through the real loop -------------------------------------
+
+
+def _rid(n):
+    return f"{n:x}".ljust(32, "0")  # a uuid4 hex
+
+
+def _dp_call(n, deadline=1100.0):
+    return (
+        "dp_call",
+        {"dp_sync": True, "request_id": _rid(n), "deadline": deadline},
+    )
+
+
+def _dp_runs(engine):
+    return [
+        (tick, request_id)
+        for kind, tick, *rest in engine.events
+        if kind == "dp_call"
+        for request_id in rest
+    ]
+
+
+@pytest.mark.parametrize("interval", [1, 2, 8])
+def test_every_rank_runs_a_dp_sync_command_in_the_same_round(interval):
+    # The command reaches the ranks at different ticks; it runs once, where the last
+    # one holds it, and on a round that votes (every 8th with interval 8).
+    arrival = {0: 1, 1: 5, 2: 3, 3: 2}
+    engines, failures = _run(
+        [interval] * 4,
+        lambda r, t: t < 30,
+        {(rank, tick): _dp_call(1) for rank, tick in arrival.items()},
+    )
+
+    assert not failures
+    runs = [_dp_runs(e) for e in engines]
+    assert all(r == runs[0] for r in runs) and len(runs[0]) == 1, runs
+    tick, request_id = runs[0][0]
+    assert request_id == _rid(1) and tick >= max(arrival.values())
+    for e in engines:
+        assert ("state", tick) in e.events, "a round that votes"
+        # before this round's step, not after it
+        order = [kind for kind, t, *_ in e.events if t == tick]
+        assert order.index("dp_call") < min(
+            order.index(k) for k in ("forward", "dummy") if k in order
+        )
+
+
+def test_commands_one_after_the_other_arrive_in_a_different_order_on_each_rank():
+    # The second is sent when the first has run on every rank (one at a time): the ranks
+    # that were last for the first are first for the second.
+    commands = {
+        (0, 1): _dp_call(1),
+        (1, 4): _dp_call(1),
+        (2, 3): _dp_call(1),
+        (0, 12): _dp_call(2),
+        (1, 9): _dp_call(2),
+        (2, 10): _dp_call(2),
+    }
+    engines, failures = _run([1] * 3, lambda r, t: t < 30, commands)
+
+    assert not failures
+    runs = [_dp_runs(e) for e in engines]
+    assert all(r == runs[0] for r in runs)
+    assert [rid for _, rid in runs[0]] == [_rid(1), _rid(2)]
+    assert runs[0][0][0] >= 4 and runs[0][1][0] >= 12
+
+
+def test_a_dp_sync_command_runs_in_a_round_the_group_holds():
+    # Every rank is paused from tick 1; the call arrives at tick 3 and still runs, and
+    # no forward or dummy runs in the rounds that hold.
+    commands = {(r, 1): ("_generation_paused", True) for r in range(3)}
+    commands.update({(r, 3): _dp_call(1) for r in range(3)})
+    engines, failures = _run([1] * 3, lambda r, t: t < 12, commands, shutdown_at=14)
+
+    assert not failures
+    runs = [_dp_runs(e) for e in engines]
+    assert all(r == runs[0] and len(r) == 1 for r in runs)
+    tick, _ = runs[0][0]
+    for e in engines:
+        held_from = next(t for kind, t, *_ in e.events if kind == "utility")
+        assert tick >= held_from, "it ran in a held round"
+        assert not any(
+            kind in ("forward", "dummy") and t >= held_from for kind, t, *_ in e.events
+        ), "nothing forwards while held"
+
+
+def test_a_command_the_group_finds_expired_runs_nowhere_and_a_late_copy_is_dropped():
+    # Rank 0's clock is 5 s ahead, so only it sees the deadline (1002) pass: the group
+    # decides, the others do not run it either; rank 2's copy arrives after that.
+    commands = {(r, 1): _dp_call(1, deadline=1002.0) for r in (0, 1, 3)}
+    commands[(2, 14)] = _dp_call(1, deadline=1002.0)
+    engines, failures = _run(
+        [1] * 4, lambda r, t: t < 30, commands, shutdown_at=24, skew={0: 5.0}
+    )
+
+    assert not failures
+    for e in engines:
+        assert _dp_runs(e) == [], f"rank {e.rank} ran it"
+        assert e._dp_slot is None
+    for e in (engines[0], engines[1], engines[3]):
+        ((_, reply),) = list(e.output_queue.queue)
+        assert (
+            reply["request_id"] == _rid(1) and "none of them ran it" in reply["error"]
+        )
+    assert engines[2].output_queue.empty(), "the late copy is dropped, not answered"
+
+
+def test_a_rank_without_the_command_keeps_the_others_waiting_not_running():
+    commands = {(r, 1): _dp_call(1) for r in range(3)}  # rank 3 never gets it
+    engines, failures = _run([1] * 4, lambda r, t: t < 20, commands, shutdown_at=20)
+
+    assert not failures
+    assert all(_dp_runs(e) == [] and e.output_queue.empty() for e in engines)
+    assert all((e._dp_slot is not None) == (e.rank < 3) for e in engines)

@@ -847,6 +847,7 @@ def test_sync_dp_state_carries_any_rank_decoding(engine_core, monkeypatch):
     p._shutting_down = False
     p.dp_group = object()
     p.scheduler = SimpleNamespace(has_running_decode=lambda: False)
+    p._dp_slot = None
     calls = []
     peer = {"decoding": 1}
 
@@ -855,14 +856,14 @@ def test_sync_dp_state_carries_any_rank_decoding(engine_core, monkeypatch):
         tensor[4] = max(int(tensor[4]), peer["decoding"])
 
     monkeypatch.setattr(torch.distributed, "all_reduce", all_reduce)
-    assert p._sync_dp_state(True, False, False) == (True, False, False)
+    assert p._sync_dp_state(True, False, False) == (True, False, False, False)
     assert p.dp_group_decoding is True
     peer["decoding"] = 0
     p._sync_dp_state(True, False, False)
     assert p.dp_group_decoding is False
     p.scheduler = SimpleNamespace(has_running_decode=lambda: True)
     p._sync_dp_state(True, False, False)
-    assert calls[-1] == [1, 0, 0, 0, 1]  # this rank's own decode is sent
+    assert calls[-1][:6] == [1, 0, 0, 0, 1, 1]  # this rank's own decode is sent
     assert p.dp_group_decoding is True
     assert len(calls) == 3  # one collective per sync
 

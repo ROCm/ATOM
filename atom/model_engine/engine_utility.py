@@ -294,6 +294,19 @@ class EngineUtilityHandler:
         while True:
             try:
                 cmd, args = utility_queue.get_nowait()
+                if (
+                    isinstance(args, dict)
+                    and args.get("dp_sync")
+                    and getattr(engine, "dp_group", None) is not None
+                ):
+                    # Held until every rank of the DP group holds it, then run by all in
+                    # the same round (`DPEngineCoreProc._sync_dp_state`). One at a time
+                    # (`CoreManager`), so a slot suffices: a command it still holds has
+                    # been given up by its caller. The id is the same on every engine.
+                    dp_id = int(args["request_id"][:15], 16) or 1
+                    if dp_id != engine._dp_expired_id:  # else a late copy: dropped
+                        engine._dp_slot = (dp_id, cmd, args)
+                    continue
                 change = kv_change(cmd, args)
                 refusal = self._sync_refusal(cmd, args) or self._prepare_engine(
                     engine, cmd, change, args
