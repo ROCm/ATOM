@@ -520,7 +520,7 @@ function serves (gfx942 and gfx950, bf16 / fp8 / mxfp4), every TP/EP/DP layout. 
 configuration sent to a kernel that does not serve it, or kept off one it should reach,
 is the finding. `hasattr` / `getattr` / `inspect` / `try: import` on aiter, and a copy
 of aiter's own dispatch rule, are findings too: ATOM calls aiter's entry and lets aiter
-choose (`git grep -n -E 'hasattr\(aiter|inspect\.(signature|getfullargspec)' <head>`).
+choose (`git grep -n -E 'hasattr\\(aiter|inspect\\.(signature|getfullargspec)' <head>`).
 Real example: ATOM#3108 (`9113314b1`): ATOM's probe of aiter's `pa_decode` signature
 read a keyword's new default as "this aiter predates the API" and sent every FlyDSL
 paged decode to gluon, `ATOM_PA_FLYDSL=1` included.
