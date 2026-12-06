@@ -508,7 +508,7 @@ def test_a_drafter_warmup_mid_step_builds_metadata_without_the_chain(
     builder.refresh_flydsl_plan = lambda lens: None
     out = builder.prepare_mtp_decode(4, 1, 8, torch.zeros(4, dtype=torch.int64))
     assert out["sparse_attention_metadata"] == "md"
-    assert built["qkv_chain"] is (not dummy)
+    assert built["attention_skipped"] is dummy
 
 
 def test_run_post_load_hooks_calls_every_module_hook(m):
