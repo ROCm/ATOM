@@ -8,9 +8,12 @@ from __future__ import annotations
 from collections.abc import Sequence
 from dataclasses import dataclass
 
+import numpy as np
 import torch
 import triton
 import triton.language as tl
+
+from atom.utils import upload_numpy
 
 _BLOCK_BYTES = 1024
 # 1024 bytes over two wavefronts is 8 bytes per lane. The tile used to be
@@ -400,10 +403,12 @@ def prepare_chunk_major_groups(
         ), (job_span, pos_span, num_tiles) in zip(group_slices, tile_spans)
     ]
 
-    metadata = torch.tensor(values, dtype=torch.int64).to(
-        device=device, non_blocking=False
-    )
-    tile_table = tile_table.to(device=device, non_blocking=False)
+    # Both uploads only enqueue. A pageable ``.to(device, non_blocking=False)``
+    # returns once the stream has run everything queued before it, so a copy
+    # thread working on the forward's stream waited for the whole forward step
+    # in flight, once per window.
+    metadata = upload_numpy(np.asarray(values, dtype=np.int64), device)
+    tile_table = upload_numpy(tile_table.numpy(), device)
     return PreparedChunkMajorGroups(
         device=device,
         metadata=metadata,
