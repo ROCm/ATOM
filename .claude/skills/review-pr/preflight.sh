@@ -40,6 +40,10 @@ fi
 
 echo "[runtime]"
 chk "python3 available" "command -v python3" "install python3"
+# The skill's Python is the repo's (_run_lib.sh python_meets_requires).
+_pyreq=$(python_meets_requires "$(git -C "$S" rev-parse --show-toplevel)/pyproject.toml" 2>&1)
+chk "python3 satisfies pyproject.toml's requires-python, and has tomllib (3.11+)" "[ -z \"\$_pyreq\" ]" \
+    "${_pyreq:-} -- put a python3 of 3.11 or later, with the packaging module, first on the runner's PATH (RUNNER-SETUP.md)"
 chk "git available" "command -v git" "install git"
 chk "git merges two commits without a worktree (merge-tree --write-tree, git 2.38+)" \
     "git -C '$S' merge-tree --write-tree HEAD HEAD" \
@@ -113,16 +117,23 @@ echo "[persistence]"
 # Match the runner registered for THIS repo. A box registered for several repos lists several
 # units, and checking whichever sorts first can report green for someone else's runner -- or red
 # for a correctly installed one. Fall back to the user scope, where svc.sh puts it without sudo.
-# `show -p Restart` is parsed rather than `--value`, which needs systemd >= 230.
+# Each value is systemctl's own (`show --property ... --value`), never a column cut from
+# a listing: the Id of each loaded unit the pattern names, then the first one's Restart.
+runner_unit() {  # [--user]: the Id of the first loaded unit actions.runner.*ATOM* names
+  local u
+  while IFS= read -r u; do
+    if [ -n "$u" ]; then echo "$u"; return; fi
+  done < <(systemctl "$@" show --property=Id --value 'actions.runner.*ATOM*' 2>/dev/null)
+}
 scope=""
-svc=$(systemctl list-unit-files 'actions.runner.*ATOM*' --no-legend 2>/dev/null | awk '{print $1; exit}')
+svc=$(runner_unit)
 if [ -z "$svc" ]; then
-  svc=$(systemctl --user list-unit-files 'actions.runner.*ATOM*' --no-legend 2>/dev/null | awk '{print $1; exit}')
+  svc=$(runner_unit --user)
   [ -n "$svc" ] && scope="--user"
 fi
 [ -n "$svc" ] && echo "     unit: $svc${scope:+ (user scope)}"
 chk "runner is a systemd service (survives reboot and crash)" \
-    "[ -n \"$svc\" ] && systemctl $scope is-enabled \"$svc\" >/dev/null 2>&1 && [ \"\$(systemctl $scope show -p Restart \"$svc\" 2>/dev/null | cut -d= -f2)\" = always ]" \
+    "[ -n \"$svc\" ] && systemctl $scope is-enabled \"$svc\" >/dev/null 2>&1 && [ \"\$(systemctl $scope show --property=Restart --value \"$svc\" 2>/dev/null)\" = always ]" \
     "a hand-started runner dies on the next reboot; the job then sits in 'queued' with no failure and no notification -- install it (sudo ./svc.sh install <user>) and add the Restart=always drop-in (RUNNER-SETUP.md section 5)"
 
 echo "[publish identity]"
