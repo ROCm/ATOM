@@ -25,7 +25,7 @@ use tracing::{debug, error, info, warn};
 use crate::routers::prepare::inference::InferenceMetadata;
 
 use crate::{
-    config::types::{AtomPdRankMappingPolicy, BackendType, RetryConfig},
+    config::types::{AtomPdRankMappingPolicy, BackendType, RetryConfig, VllmKvConnector},
     core::{
         placement::{
             backend::{
@@ -34,12 +34,14 @@ use crate::{
                 },
                 sglang::SglangAdapter,
                 vllm::{VllmAdapter, VllmPrefillInfo},
+                vllm_moriio::VllmMoriioAdapter,
+                vllm_moriio_write::VllmMoriioWriteAdapter,
                 BackendAdapter, PairCtx,
             },
             planner::DefaultPlanner,
             registry_adapters::{PolicyRegistryAdapter, WorkerRegistryAdapter},
             traits::PdPlanner,
-            types::{PlacementPlan, Protocol, RequestDescriptor},
+            types::{AdapterError, PlacementPlan, Protocol, RequestDescriptor},
         },
         RetryExecutor, Worker, WorkerLoadGuard, WorkerRegistry, UNKNOWN_MODEL_ID,
     },
@@ -65,6 +67,7 @@ pub struct PDRouter {
     pub client: Client,
     pub retry_config: RetryConfig,
     pub backend: BackendType,
+    pub vllm_kv_connector: VllmKvConnector,
     pub atom_pd_rank_mapping_policy: AtomPdRankMappingPolicy,
     pub planner: Arc<dyn PdPlanner>,
     policies: Arc<PolicyRegistryAdapter>,
@@ -685,6 +688,18 @@ impl PDRouter {
         let mut atom_adapter: Option<Arc<AtomAdapter>> = None;
         let adapter: Arc<dyn BackendAdapter> = match backend {
             BackendType::Sglang => Arc::new(SglangAdapter),
+            BackendType::Vllm
+                if ctx.router_config.vllm_kv_connector == VllmKvConnector::MoriioRead =>
+            {
+                Arc::new(VllmMoriioAdapter)
+            }
+            BackendType::Vllm
+                if ctx.router_config.vllm_kv_connector == VllmKvConnector::MoriioWrite =>
+            {
+                Arc::new(VllmMoriioWriteAdapter::new(
+                    ctx.router_config.vllm_moriio_peers.clone(),
+                ))
+            }
             BackendType::Vllm => {
                 let info =
                     Arc::new(Self::fetch_vllm_prefill_info(&worker_registry, &client).await?);
@@ -715,6 +730,7 @@ impl PDRouter {
             client,
             retry_config: ctx.router_config.effective_retry_config(),
             backend,
+            vllm_kv_connector: ctx.router_config.vllm_kv_connector,
             atom_pd_rank_mapping_policy: ctx.router_config.atom_pd_rank_mapping_policy,
             planner,
             policies,
@@ -1128,6 +1144,19 @@ impl PDRouter {
             Ok(ctx) => ctx,
             Err(error) => return Self::handle_serialization_error(error),
         };
+        // MoRI parses legacy peer addresses embedded in request IDs before explicit
+        // metadata. Own the worker ID so a caller cannot override the selected peer.
+        let mori_headers =
+            (self.backend == BackendType::Vllm && self.vllm_kv_connector.is_moriio()).then(|| {
+                let mut headers = headers.cloned().unwrap_or_default();
+                let id = self.adapter.correlation_id(&ctx).expect("MoRI transfer ID");
+                headers.insert(
+                    "x-request-id",
+                    HeaderValue::from_str(&id).expect("UUID header"),
+                );
+                headers
+            });
+        let headers = mori_headers.as_ref().or(headers);
         let started = Instant::now();
         let response = match self.backend {
             BackendType::Sglang => {
@@ -1150,14 +1179,32 @@ impl PDRouter {
             BackendType::Vllm | BackendType::Atom => {
                 let mut decode_body = body.clone();
                 if let Err(error) = self.adapter.inject_prefill_fields(&mut body, &ctx) {
-                    return Self::handle_serialization_error(error);
+                    return match error {
+                        AdapterError::UnsupportedTopology(reason) => {
+                            error::bad_request("unsupported_moriio_request", reason)
+                        }
+                        other => Self::handle_serialization_error(other),
+                    };
                 }
                 if let Err(error) = self.adapter.inject_decode_fields(&mut decode_body, &ctx) {
                     return Self::handle_serialization_error(error);
                 }
                 let correlation = self.adapter.correlation_id(&ctx);
-                if matches!(self.backend, BackendType::Vllm) {
-                    self.dispatch_vllm_mooncake_internal(
+                if self.backend == BackendType::Vllm
+                    && self.vllm_kv_connector == VllmKvConnector::MoriioRead
+                {
+                    self.dispatch_vllm_moriio_read_internal(
+                        headers,
+                        body,
+                        decode_body,
+                        context,
+                        placement.clone(),
+                        ctx,
+                        correlation,
+                    )
+                    .await
+                } else if self.backend == BackendType::Vllm {
+                    self.dispatch_vllm_push_internal(
                         headers,
                         body,
                         decode_body,
@@ -1185,9 +1232,10 @@ impl PDRouter {
         crate::core::AttachedBody::wrap_response(response, placement)
     }
 
-    /// Core vLLM Mooncake dispatch: fire P as background task, stream D response back to client.
+    /// vLLM dispatch for connectors that push KV (Mooncake, MoRI-IO WRITE): fire P
+    /// as a background task, stream D's response back to the client.
     #[allow(clippy::too_many_arguments)]
-    async fn dispatch_vllm_mooncake_internal(
+    async fn dispatch_vllm_push_internal(
         &self,
         headers: Option<&HeaderMap>,
         prefill_request_json: Value,
@@ -1502,7 +1550,7 @@ impl PDRouter {
             }
         };
 
-        self.finish_atom_decode_response(res, context, decode, decode_guard)
+        self.finish_decode_response(res, context, decode, decode_guard)
             .await
     }
 
@@ -1817,7 +1865,7 @@ impl PDRouter {
             drop((head, kv_line, prefill_flow, prefill_end));
             events::RequestReceivedEvent {}.emit();
             return self
-                .finish_atom_decode_response(res, context, decode, decode_guard)
+                .finish_decode_response(res, context, decode, decode_guard)
                 .await;
         }
 
@@ -1883,7 +1931,7 @@ impl PDRouter {
             }
         };
         events::RequestReceivedEvent {}.emit();
-        self.finish_atom_decode_response(res, context, decode, decode_guard)
+        self.finish_decode_response(res, context, decode, decode_guard)
             .await
     }
 
@@ -2062,11 +2110,156 @@ impl PDRouter {
                 return PrefillError::from_response(response).await.into_response();
             }
         };
-        self.finish_atom_decode_response(res, context, decode, decode_guard)
+        self.finish_decode_response(res, context, decode, decode_guard)
             .await
     }
 
-    async fn finish_atom_decode_response(
+    /// vLLM MoRI-IO READ: run P for one token, validate the `kv_transfer_params`
+    /// it returns, then send D the original request with them. D pulls KV from P.
+    #[allow(clippy::too_many_arguments)]
+    async fn dispatch_vllm_moriio_read_internal(
+        &self,
+        headers: Option<&HeaderMap>,
+        prefill_request_json: Value,
+        mut decode_request_json: Value,
+        context: PDRequestContext<'_>,
+        placement: Arc<ReservedPair>,
+        ctx: PairCtx,
+        correlation_id: Option<String>,
+    ) -> Response {
+        // Take the reserved pair before the first await, including streaming requests.
+        // D remains reserved while P runs because this request already selected D.
+        let prefill = placement.prefill.clone();
+        let decode = placement.decode.clone();
+        let [prefill_guard, decode_guard] = match placement.take_load() {
+            Ok(guards) => guards,
+            Err(response) => return response,
+        };
+
+        events::RequestPDSentEvent {
+            prefill_url: prefill.url(),
+            decode_url: decode.url(),
+        }
+        .emit();
+
+        let prefill_post = match self
+            .build_worker_post_with_headers(
+                &self.client,
+                prefill.as_ref(),
+                context.route,
+                prefill_request_json,
+                headers,
+                false,
+            )
+            .await
+        {
+            Ok(req) => req,
+            Err(resp) => return resp,
+        };
+        let correlation_for_log = correlation_id.unwrap_or_else(|| "unknown".to_string());
+
+        let prefill_resp = match self
+            .send_worker(prefill_post, prefill.clone(), headers)
+            .await
+        {
+            Ok(r) => r,
+            Err(e) => {
+                error!(
+                    "vLLM MoRI-IO prefill {} request_id={} failed: {}",
+                    prefill.url(),
+                    correlation_for_log,
+                    e
+                );
+                return PrefillError::transport(e).into_response();
+            }
+        };
+
+        let prefill_status = prefill_resp.status();
+        if !prefill_status.is_success() {
+            return self
+                .handle_prefill_error_response(prefill_resp, prefill.url())
+                .await;
+        }
+
+        let prefill_body: Value = match prefill_resp.json().await {
+            Ok(v) => v,
+            Err(e) => {
+                error!(
+                    "vLLM MoRI-IO prefill {} request_id={} response parse failed: {}",
+                    prefill.url(),
+                    correlation_for_log,
+                    e
+                );
+                return error::bad_gateway(
+                    "prefill_parse_error",
+                    format!("Prefill response parse error: {}", e),
+                );
+            }
+        };
+
+        // P has completed its work; D's output stream must not keep P loaded.
+        drop(prefill_guard);
+
+        let Some(kv_params) = prefill_body.get("kv_transfer_params").cloned() else {
+            error!(
+                "vLLM MoRI-IO prefill {} request_id={} response missing kv_transfer_params",
+                prefill.url(),
+                correlation_for_log
+            );
+            return error::bad_gateway(
+                "prefill_missing_kv_transfer_params",
+                "Prefill response missing kv_transfer_params",
+            );
+        };
+        if let Err(reason) = VllmMoriioAdapter::validate_decode_kv(&kv_params, &ctx) {
+            return error::bad_gateway("invalid_moriio_metadata", reason);
+        }
+
+        let Some(decode_obj) = decode_request_json.as_object_mut() else {
+            return error::internal_error(
+                "decode_body_not_object",
+                "Decode request body must be a JSON object",
+            );
+        };
+        decode_obj.insert("kv_transfer_params".to_string(), kv_params);
+
+        let decode_post = match self
+            .build_worker_post_with_headers(
+                &self.client,
+                decode.as_ref(),
+                context.route,
+                decode_request_json,
+                headers,
+                false,
+            )
+            .await
+        {
+            Ok(req) => req,
+            Err(resp) => return resp,
+        };
+        let decode_result = self.send_worker(decode_post, decode.clone(), headers).await;
+        events::RequestReceivedEvent {}.emit();
+
+        let res = match decode_result {
+            Ok(r) => r,
+            Err(e) => {
+                error!(
+                    decode_url = %decode.url(),
+                    error = %e,
+                    "vLLM MoRI-IO decode request failed"
+                );
+                return error::bad_gateway(
+                    "decode_server_error",
+                    format!("Decode server error: {}", e),
+                );
+            }
+        };
+
+        self.finish_decode_response(res, context, decode, decode_guard)
+            .await
+    }
+
+    async fn finish_decode_response(
         &self,
         res: WorkerResponse,
         context: PDRequestContext<'_>,
@@ -2077,7 +2270,7 @@ impl PDRouter {
 
         if !status.is_success() {
             error!(
-                "ATOM decode {} returned error status={}",
+                "PD decode {} returned error status={}",
                 decode.url(),
                 status
             );
@@ -2107,7 +2300,7 @@ impl PDRouter {
                     response
                 }
                 Err(e) => {
-                    error!("Failed to read ATOM decode response: {}", e);
+                    error!("Failed to read decode response: {}", e);
                     error::internal_error("read_response_failed", "Failed to read response")
                 }
             }
@@ -3056,7 +3249,7 @@ mod tests {
                 )
                 .unwrap();
             let response = router
-                .dispatch_vllm_mooncake_internal(
+                .dispatch_vllm_push_internal(
                     None,
                     json!({}),
                     json!({"fail":fail}),
@@ -4158,6 +4351,7 @@ mod tests {
             client: Client::new(),
             retry_config: RetryConfig::default(),
             backend: BackendType::Sglang,
+            vllm_kv_connector: VllmKvConnector::Mooncake,
             atom_pd_rank_mapping_policy: AtomPdRankMappingPolicy::None,
             planner,
             policies,
