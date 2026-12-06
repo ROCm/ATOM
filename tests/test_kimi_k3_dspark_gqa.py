@@ -1695,3 +1695,51 @@ def test_the_draft_saturates_only_what_its_bounds_do_not_cover(
     fmax = torch.finfo(fp8).max
     assert (args[0].abs().max() <= fmax) != k_fits
     assert (args[1].abs().max() <= fmax) != v_fits
+
+
+@pytest.mark.parametrize("fp8_mlp", [False, True])
+def test_fp8_mlp_config_is_block_fp8_online(monkeypatch, fp8_mlp):
+    """`ATOM_DSPARK_GQA_FP8_MLP`: the MLPs' config re-quantizes them at load to
+    128x128 block FP8; off, there is none (they keep the draft's BF16)."""
+    pytest.importorskip("torch")
+    m = gpu_stack_import("atom.models.kimi_k3_dspark_gqa")
+    from atom.quant_spec import QuantType
+
+    monkeypatch.setenv("ATOM_DSPARK_GQA_FP8_MLP", "1" if fp8_mlp else "0")
+    qc = m.gqa_mlp_quant_config(_radixark_cfg())
+    if not fp8_mlp:
+        assert qc is None
+        return
+    assert qc.online_quant
+    for name in ("layers.0.mlp.gate_up_proj", "layers.4.mlp.down_proj"):
+        spec = qc.get_layer_quant_config(name, use_online_quant=True)
+        assert spec.quant_type == QuantType.per_1x128
+
+
+def test_a_layer_hands_its_mlp_the_mlp_config(monkeypatch):
+    """The decoder layer gives the MLP ``mlp_quant_config`` when set and the
+    attention the draft's config; without one the MLP takes the draft's too."""
+    pytest.importorskip("torch")
+    m = gpu_stack_import("atom.models.kimi_k3_dspark_gqa")
+    from torch import nn
+
+    seen = {}
+
+    class _Stub(nn.Module):
+        def __init__(self, role, *args, quant_config=None, prefix="", **kwargs):
+            super().__init__()
+            seen[role] = quant_config
+
+    monkeypatch.setattr(
+        m,
+        "KimiK3DSparkGQAAttention",
+        lambda c, n, qc, prefix="": _Stub("attn", quant_config=qc),
+    )
+    monkeypatch.setattr(m, "Qwen3MLP", lambda *a, **k: _Stub("mlp", *a, **k))
+    monkeypatch.setattr(m, "RMSNorm", lambda *a, **k: nn.Identity())
+    cfg = _radixark_cfg(hidden_size=64, hidden_act="silu")
+    draft, mlp = object(), object()
+    m.KimiK3DSparkGQADecoderLayer(cfg, 0, draft, "layers.0", mlp_quant_config=mlp)
+    assert seen == {"attn": draft, "mlp": mlp}
+    m.KimiK3DSparkGQADecoderLayer(cfg, 0, draft, "layers.0")
+    assert seen == {"attn": draft, "mlp": draft}
