@@ -1,4 +1,6 @@
 # SPDX-License-Identifier: MIT
+# Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026 ATOM Project Contributors
 """``merge_attn_states`` -- the LSE merge behind MLA chunked prefill.
 
 ``_forward_prefill_cached_chunked`` computes attention twice (causal over the new
@@ -32,17 +34,16 @@ from __future__ import annotations
 
 import pytest
 import torch
+from aiter_stub import gpu_stack_missing
 
-try:
+# Its import binds AITER kernels, which needs the stack and a GPU; each test
+# skips on its own where they are absent.
+_STACK_MISSING = gpu_stack_missing()
+if _STACK_MISSING is None:
     from atom.model_ops.attentions.triton_merge_attn_states import merge_attn_states
 
-    _MERGE_ERR = None
-except ImportError as _e:  # triton/aiter absent on a CPU-only runner
-    _MERGE_ERR = str(_e)
-
 needs_gpu = pytest.mark.skipif(
-    _MERGE_ERR is not None or not torch.cuda.is_available(),
-    reason=f"Triton kernel needs a GPU: {_MERGE_ERR}",
+    _STACK_MISSING is not None, reason=f"Triton kernel {_STACK_MISSING}"
 )
 
 DEV = "cuda"

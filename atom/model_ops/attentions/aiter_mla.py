@@ -3399,13 +3399,18 @@ class AiterMLAMetadataBuilder(CommonAttentionBuilder):
 
         if self.dcp_world_size > 1:
             # DCP round-robin: each new token is written only on the rank
-            # owning its global pos.
-            slots = [
-                self._dcp_round_robin_slot(block_tables[request], pos)
-                for request, pos in zip(
-                    np.repeat(np.arange(scheduled_bs), lengths), positions
-                )
-            ]
+            # owning its global pos. Pre-KV dummy warmup has no page tables
+            # and bypasses attention, so it has no valid write destinations.
+            slots = (
+                -1
+                if batch.is_dummy_run
+                else [
+                    self._dcp_round_robin_slot(block_tables[request], pos)
+                    for request, pos in zip(
+                        np.repeat(np.arange(scheduled_bs), lengths), positions
+                    )
+                ]
+            )
         else:
             slots = slot_mapping(
                 positions,

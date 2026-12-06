@@ -311,7 +311,26 @@ pub enum RoutingMode {
         prefill_policy: Option<PolicyConfig>,
         #[serde(skip_serializing_if = "Option::is_none")]
         decode_policy: Option<PolicyConfig>,
+        #[serde(default, skip_serializing_if = "EncodeConfig::is_empty")]
+        encode: EncodeConfig,
     },
+}
+
+/// Encode workers of PD mode: each runs a request's vision encoder ahead of prefill
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct EncodeConfig {
+    #[serde(default)]
+    pub urls: Vec<String>,
+    /// Falls back to the main policy when unset
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub policy: Option<PolicyConfig>,
+}
+
+impl EncodeConfig {
+    /// Neither an encode worker nor an encode policy is set
+    pub fn is_empty(&self) -> bool {
+        self.urls.is_empty() && self.policy.is_none()
+    }
 }
 
 impl RoutingMode {
@@ -325,8 +344,9 @@ impl RoutingMode {
             RoutingMode::PrefillDecode {
                 prefill_urls,
                 decode_urls,
+                encode,
                 ..
-            } => prefill_urls.len() + decode_urls.len(),
+            } => prefill_urls.len() + decode_urls.len() + encode.urls.len(),
         }
     }
 
@@ -347,6 +367,17 @@ impl RoutingMode {
         match self {
             RoutingMode::PrefillDecode { decode_policy, .. } => {
                 decode_policy.as_ref().unwrap_or(main_policy)
+            }
+            _ => main_policy,
+        }
+    }
+
+    /// Get the effective encode policy for PD mode
+    /// Falls back to the main policy if no specific encode policy is set
+    pub fn get_encode_policy<'a>(&'a self, main_policy: &'a PolicyConfig) -> &'a PolicyConfig {
+        match self {
+            RoutingMode::PrefillDecode { encode, .. } => {
+                encode.policy.as_ref().unwrap_or(main_policy)
             }
             _ => main_policy,
         }
@@ -395,6 +426,38 @@ pub enum PolicyConfig {
         #[serde(default = "default_load_factor")]
         load_factor: f64,
     },
+
+    /// Lowest prefill cost: in-flight prefill tokens, plus the prompt tokens the
+    /// worker's GPU cache does not hold, plus a token charge per in-flight request.
+    /// Cache hits come from the KV event index (`--kv-events`), or from a text tree
+    /// for requests the index cannot match. Prefill and regular pools only.
+    #[serde(rename = "agentic")]
+    Agentic {
+        /// Tokens charged per in-flight request; keep it equal to the engine's
+        /// `ATOM_DP_LB_REQ_EQUIV` (default: 512)
+        #[serde(default = "default_request_token_equivalent")]
+        request_token_equivalent: u64,
+        /// Seconds between text tree evictions (default: 120)
+        #[serde(default = "default_agentic_eviction_interval_secs")]
+        eviction_interval_secs: u64,
+        /// Size the text tree is evicted down to (default: 67108864)
+        #[serde(default = "default_agentic_max_tree_size")]
+        max_tree_size: usize,
+    },
+}
+
+fn default_request_token_equivalent() -> u64 {
+    crate::policies::AgenticConfig::default()
+        .cost
+        .request_token_equivalent
+}
+
+fn default_agentic_eviction_interval_secs() -> u64 {
+    crate::policies::AgenticConfig::default().eviction_interval_secs
+}
+
+fn default_agentic_max_tree_size() -> usize {
+    crate::policies::AgenticConfig::default().max_tree_size
 }
 
 fn default_prefix_token_count() -> usize {
@@ -414,6 +477,7 @@ impl PolicyConfig {
             PolicyConfig::CacheAware { .. } => "cache_aware",
             PolicyConfig::PowerOfTwo { .. } => "power_of_two",
             PolicyConfig::PrefixHash { .. } => "prefix_hash",
+            PolicyConfig::Agentic { .. } => "agentic",
         }
     }
 }
@@ -627,14 +691,23 @@ impl RouterConfig {
     }
 
     /// Whether the HTTP PD router's and ext-proc's planners select decode first and
-    /// prefill on the decode's DP rank: the ATOM backend with idx2idx rank mapping. gRPC
-    /// PD does not map ranks.
+    /// prefill on the decode's DP rank: the ATOM backend with idx2idx rank mapping.
     pub fn prefill_on_decode_rank(&self) -> bool {
         matches!(self.backend, BackendType::Atom)
             && matches!(
                 self.atom_pd_rank_mapping_policy,
                 AtomPdRankMappingPolicy::Idx2Idx
             )
+    }
+
+    /// The same for the gRPC PD router: idx2idx rank mapping alone, as gRPC detects each
+    /// worker's runtime instead of reading `--backend`. `AtomPairs` then moves an ATOM
+    /// pair's prefill to that rank.
+    pub fn grpc_prefill_on_decode_rank(&self) -> bool {
+        matches!(
+            self.atom_pd_rank_mapping_policy,
+            AtomPdRankMappingPolicy::Idx2Idx
+        )
     }
 
     /// Whether the HTTP PD router dispatches an ATOM relay's decode leg
@@ -712,6 +785,11 @@ mod tests {
                         (BackendType::Atom, AtomPdRankMappingPolicy::Idx2Idx)
                     ),
                     "{backend:?} {mapping}"
+                );
+                assert_eq!(
+                    config.grpc_prefill_on_decode_rank(),
+                    mapping == AtomPdRankMappingPolicy::Idx2Idx,
+                    "gRPC {backend:?} {mapping}"
                 );
             }
         }
@@ -875,6 +953,7 @@ mod tests {
             decode_urls: vec!["http://decode1".to_string()],
             prefill_policy: None,
             decode_policy: None,
+            encode: Default::default(),
         };
         assert!(pd.is_pd_mode());
     }
@@ -902,6 +981,7 @@ mod tests {
             ],
             prefill_policy: None,
             decode_policy: None,
+            encode: Default::default(),
         };
         assert_eq!(pd.worker_count(), 5);
 
@@ -925,6 +1005,7 @@ mod tests {
             decode_urls: vec!["http://decode1".to_string()],
             prefill_policy: None,
             decode_policy: None,
+            encode: Default::default(),
         };
         let json = serde_json::to_string(&pd).unwrap();
         assert!(json.contains("\"type\":\"prefill_decode\""));
@@ -951,6 +1032,17 @@ mod tests {
             load_check_interval_secs: 60,
         };
         assert_eq!(power_of_two.name(), "power_of_two");
+
+        let agentic: PolicyConfig = serde_json::from_str(r#"{"type":"agentic"}"#).unwrap();
+        assert_eq!(agentic.name(), "agentic");
+        assert!(matches!(
+            agentic,
+            PolicyConfig::Agentic {
+                request_token_equivalent: 512,
+                eviction_interval_secs: 120,
+                max_tree_size: 67108864,
+            }
+        ));
     }
 
     #[test]
@@ -1228,6 +1320,7 @@ mod tests {
             decode_policy: Some(PolicyConfig::PowerOfTwo {
                 load_check_interval_secs: 60,
             }),
+            encode: Default::default(),
         };
 
         let main_policy = PolicyConfig::Random;
@@ -1256,6 +1349,7 @@ mod tests {
                 max_tree_size: 1000,
             }),
             decode_policy: None,
+            encode: Default::default(),
         };
 
         let main_policy = PolicyConfig::RoundRobin;
@@ -1280,6 +1374,7 @@ mod tests {
             decode_policy: Some(PolicyConfig::PowerOfTwo {
                 load_check_interval_secs: 60,
             }),
+            encode: Default::default(),
         };
 
         let main_policy = PolicyConfig::Random;
@@ -1302,6 +1397,7 @@ mod tests {
             decode_urls: vec!["http://decode1".to_string()],
             prefill_policy: None,
             decode_policy: None,
+            encode: Default::default(),
         };
 
         let main_policy = PolicyConfig::CacheAware {

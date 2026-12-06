@@ -1485,6 +1485,7 @@ async fn pd_execution_lease_pins_pair_rejects_replay_and_expires_on_disconnect()
         decode_urls: vec![],
         prefill_policy: None,
         decode_policy: None,
+        encode: Default::default(),
     };
     config.ext_proc.enabled = true;
     config.ext_proc.reservation_timeout_secs = 1;
@@ -2089,6 +2090,7 @@ fn listener_validation_ignores_inactive_executor_and_accepts_ephemeral_ports() {
         decode_urls: vec![],
         prefill_policy: None,
         decode_policy: None,
+        encode: Default::default(),
     };
     assert!(config
         .validate()

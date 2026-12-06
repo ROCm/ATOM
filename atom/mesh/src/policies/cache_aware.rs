@@ -91,11 +91,7 @@ use crate::{
 /// radix tree between them makes a P hit look like a D hit and routes on
 /// fiction, so each pool gets its own tree. Mirrors SGLang Model Gateway.
 fn pool_tag(worker_type: &WorkerType) -> &'static str {
-    match worker_type {
-        WorkerType::Regular => "regular",
-        WorkerType::Prefill { .. } => "prefill",
-        WorkerType::Decode => "decode",
-    }
+    worker_type.as_str()
 }
 
 fn make_tree_key(pool: &str, model: &str) -> String {

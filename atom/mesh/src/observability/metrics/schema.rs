@@ -194,12 +194,14 @@ pub mod labels {
     pub const WORKER_REGULAR: &str = "regular";
     pub const WORKER_PREFILL: &str = "prefill";
     pub const WORKER_DECODE: &str = "decode";
+    pub const WORKER_ENCODE: &str = "encode";
     pub const WORKER_HTTP: &str = "http";
     pub const WORKER_GRPC: &str = "grpc";
 
     // Routing decisions
     pub const AFFINITY_HIT: &str = "hit";
     pub const AFFINITY_NEW: &str = "new";
+    pub const AFFINITY_INHERIT: &str = "inherit";
     pub const AFFINITY_REBIND: &str = "rebind";
     pub const AFFINITY_EXPIRED: &str = "expired";
     pub const WORKER_CHANGE_RANK_MAPPING: &str = "rank_mapping";
@@ -432,7 +434,7 @@ pub const METRIC_INVENTORY: &[MetricSpec] = &[
     MetricSpec {
         name: names::WORKER_PREFILL_TOKENS,
         kind: MetricKind::Gauge,
-        help: "Prompt tokens charged to a worker (url@rank) whose prefill has not finished; only HTTP P/D prefills and streaming HTTP requests with counted or estimated tokens are charged",
+        help: "Tokens charged to a worker (url@rank) whose prefill has not finished: the policy's uncached estimate when it gives one (agentic), else the whole prompt; only HTTP P/D prefills and streaming HTTP requests with counted or estimated tokens are charged",
         status: MetricStatus::Active,
     },
     MetricSpec {
