@@ -24,7 +24,11 @@ TOPK = 512
 TOPK_BLOCKS = 2048
 BLOCK_ROWS = 8  # a candidate block, and an index tile (an FP4 plane's page)
 STEP = 64  # keys an FP4 walk step: a wave's 4 MFMA tiles, 8 pages
-WALK_ROWS = 6  # query rows an FP4 walk scores off each key load
+# a piece's rows at most (a request's adjacent rows on one page table): qlen 8
+WALK_ROWS = 8
+# the rows a narrow walk scores off each key load: a piece of at most this
+# many (qlen 6) takes it, a wider one the WALK_ROWS walk
+NARROW_WALK_ROWS = 6
 HEADS = 32  # the indexer's heads (``index_n_heads``)
 DIM = 128  # an index head's dims (``index_head_dim``)
 # Packed E8M0 query scales: [32-dim chunk][head % 16][head // 16],

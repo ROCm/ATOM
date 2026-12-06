@@ -853,7 +853,7 @@ def run_scores4(c, t0, n, bid, max_chunks):
 
 
 def _scores_local(c, one_row, t0, n, bid, max_chunks):
-    if const_expr(c.get("reindex_share", False) and n >= ip.WALK_ROWS):
+    if const_expr(c.get("reindex_share", False) and n >= ip.NARROW_WALK_ROWS):
         return _scores_local_shared(c, one_row, t0, n, bid, max_chunks)
     return _scores_local_rows(c, one_row, t0, n, bid, max_chunks)
 
@@ -874,23 +874,29 @@ def _scores_local_shared(c, one_row, t0, n, bid, max_chunks):
     one-row walks. Decided on the device for the whole step: every CTA reads
     the same rows. Same columns, same per-row arithmetic: bit for bit."""
     a = _stage_args(c)
-    share = (a["ilift"] != 0) & _shared_ok(c, t0, n)
-    if share:
-        _scores_reindex_shared(c, t0, n, bid, max_chunks)
-    else:
-        _scores_local_rows(c, one_row, t0, n, bid, max_chunks)
+    # pieces of NARROW_WALK_ROWS (qlen 6) first, then of WALK_ROWS (qlen 8);
+    # a qlen-6 step reads only the first check, as before
+    narrow = (a["ilift"] != 0) & _shared_ok(c, t0, n, ip.NARROW_WALK_ROWS)
+    if narrow:
+        _scores_reindex_shared(c, t0, n, bid, max_chunks, ip.NARROW_WALK_ROWS)
+    if ~narrow:
+        wide = (a["ilift"] != 0) & _shared_ok(c, t0, n, ip.WALK_ROWS)
+        if wide:
+            _scores_reindex_shared(c, t0, n, bid, max_chunks, ip.WALK_ROWS)
+        if ~wide:
+            _scores_local_rows(c, one_row, t0, n, bid, max_chunks)
 
 
 @traced
-def _shared_ok(c, t0, n):
+def _shared_ok(c, t0, n, w):
     """Can this REINDEX step's rows share their pieces' key loads? Rows
-    t0 .. t0 + n in pieces of WALK_ROWS: one request a piece, every row's
+    t0 .. t0 + n in pieces of ``w``: one request a piece, every row's
     bound within its piece's last row's, and every row's candidates fewer than
     TOPK_BLOCKS (its block top-k kept every visible block, ascending: the
     tables of a piece are prefixes of its last's). Wave-uniform."""
     a = _stage_args(c)
     cand = c["args"]["icand"]
-    lane, w = c["lane"], ip.WALK_ROWS
+    lane = c["lane"]
     bad = fx.Int32(0)
     for tile in range_constexpr(-(-n // 64)):
         r = fx.min(lane + 64 * tile, n - 1)
@@ -907,13 +913,12 @@ def _shared_ok(c, t0, n):
 
 
 @traced
-def _scores_reindex_shared(c, t0, n, bid, max_chunks):
-    """Pieces of WALK_ROWS rows, BLOCKS // pieces CTAs a piece: CTA (task) v
+def _scores_reindex_shared(c, t0, n, bid, max_chunks, w):
+    """Pieces of ``w`` rows, BLOCKS // pieces CTAs a piece: CTA (task) v
     scores part v % per of piece v // per in one stage call (each call costs a
     query poll, staging, first keys, drain and flags), a multi-row walk off
     the piece's last row's candidate table."""
     a = _stage_args(c)
-    w = ip.WALK_ROWS
     pieces = -(-n // w)
     assert pieces <= BLOCKS
     per = BLOCKS // pieces
@@ -1036,13 +1041,21 @@ def _score_task(c, one_row, task, max_chunks):
                     one_row, task[0], task[1], task[2], task[3], max_chunks, 1
                 )
             else:
-                stage_iscore4(
-                    c, task[0], task[1], task[2], task[3], max_chunks, ip.WALK_ROWS
-                )
+                _score_piece(c, task, max_chunks)
         else:
-            stage_iscore4(
-                c, task[0], task[1], task[2], task[3], max_chunks, ip.WALK_ROWS
-            )
+            _score_piece(c, task, max_chunks)
+
+
+@traced
+def _score_piece(c, task, max_chunks):
+    """A multi-row piece: the narrow walk for up to NARROW_WALK_ROWS rows (a
+    qlen-6 piece, its instructions as before), the WALK_ROWS walk past them."""
+    if task[1] <= ip.NARROW_WALK_ROWS:
+        stage_iscore4(
+            c, task[0], task[1], task[2], task[3], max_chunks, ip.NARROW_WALK_ROWS
+        )
+    else:
+        stage_iscore4(c, task[0], task[1], task[2], task[3], max_chunks, ip.WALK_ROWS)
 
 
 @traced
