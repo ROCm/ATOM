@@ -99,6 +99,8 @@ class LoadWaitState:
         self.steps = 0  # steps that started at least one load ahead of schedule()
         self.loads = 0  # loads started ahead of schedule()
         self.midforward = 0  # loads started while a forward ran
+        self.passes = 0  # passes run while a forward ran
+        self.late = 0  # of those, ended after the forward's reply had arrived
         self.fresh = 0  # answers fetched before schedule() for a doorbell
         self.skipped = 0  # hold on: steps with nothing worth holding for
         self.waits = 0  # hold on: steps that held
@@ -123,9 +125,10 @@ class LoadWaitState:
         now = time.monotonic()
         if now - self._last_log < self.LOG_INTERVAL_S:
             return
-        if self.steps or self.fresh:
+        if self.steps or self.fresh or self.passes:
             logger.info(
-                "%s: [LOAD-WAIT] last %.0fs: steps=%d loads=%d midfwd=%d fresh=%d "
+                "%s: [LOAD-WAIT] last %.0fs: steps=%d loads=%d midfwd=%d "
+                "midfwd_passes=%d midfwd_late=%d fresh=%d "
                 "skipped=%d waits=%d landed=%d timed_out=%d wakes=%d "
                 "avg_wait=%.1fms max_wait=%.1fms avg_bound=%.1fms tick=%.1fms",
                 label,
@@ -133,6 +136,8 @@ class LoadWaitState:
                 self.steps,
                 self.loads,
                 self.midforward,
+                self.passes,
+                self.late,
                 self.fresh,
                 self.skipped,
                 self.waits,
@@ -331,16 +336,24 @@ class OffloadLoadWait:
         loads go with a step's metadata)."""
         engine = self._engine
         mgr = engine.runner_mgr
-        if (
-            not kv_config_has_producer(config.kv_transfer_config)
-            or config.pipeline_parallel_size > 1
-            or not mgr.side_kv_sockets
-            or engine.scheduler.block_manager.state_offload is not None
-        ):
-            return False
-        mgr.while_forward = self._midforward_pass
-        async_lookup.on_answer = mgr.wake
-        return True
+        if not kv_config_has_producer(config.kv_transfer_config):
+            why = "the engine is not a P/D producer"
+        elif config.pipeline_parallel_size > 1:
+            why = "pipeline parallelism"
+        elif not mgr.side_kv_sockets:
+            why = "TP ranks on another node have no side channel"
+        elif engine.scheduler.block_manager.state_offload is not None:
+            why = "a state offload tier"
+        else:
+            mgr.while_forward = self._midforward_pass
+            async_lookup.on_answer = mgr.wake
+            return True
+        logger.warning(
+            "%s: ATOM_OFFLOAD_MIDFORWARD_LOAD is set but stays off: %s",
+            engine.label,
+            why,
+        )
+        return False
 
     def _midforward_pass(self) -> None:
         """On the engine thread, idle until the forward's reply: take the
@@ -351,21 +364,25 @@ class OffloadLoadWait:
 
         Nothing the running batch uses is touched: nothing is scheduled, and a
         load writes only the blocks it was just given. Rank-local, no
-        collective.
+        collective. A pass that is still running when the forward replies
+        delays that reply's read, and with it the DP peers' next step: those
+        are counted (`midfwd_late`).
         """
         engine = self._engine
         scheduler = engine.scheduler
+        state = self.state
         if engine.pull_and_process_input_queue():
             # The exit request is the engine loop's to act on.
             engine.input_queue.put_nowait([get_exit_sequence()])
         started = prestart_tier_loads(scheduler, during_forward=True)
-        if not started:
-            return
-        meta = scheduler.kv_connector.build_load_meta()
-        if connector_metadata_has_work(meta):
-            engine.runner_mgr.send_side_kv(meta)
-        self._midforward += started
-        self.state.midforward += len(started)
+        if started:
+            meta = scheduler.kv_connector.build_load_meta()
+            if connector_metadata_has_work(meta):
+                engine.runner_mgr.send_side_kv(meta)
+            self._midforward += started
+            state.midforward += len(started)
+        state.passes += 1
+        state.late += engine.runner_mgr.reply_arrived()
 
     # -- internals -------------------------------------------------------------
 
@@ -473,6 +490,13 @@ def load_wait_hook(engine, config) -> OffloadLoadWait | None:
     connector, a P/D-only connector, dense or DSV4 offload): the same decision
     the engine's channel and its workers' load pools take."""
     if not progress_doorbell.enabled(config):
+        if envs.ATOM_OFFLOAD_MIDFORWARD_LOAD:
+            logger.warning(
+                "%s: ATOM_OFFLOAD_MIDFORWARD_LOAD is set but stays off: no "
+                "offload load wait (ATOM_OFFLOAD_LOAD_EVENT_WAIT=0, or no "
+                "offload tier that loads early)",
+                engine.label,
+            )
         return None
     hook = OffloadLoadWait(
         engine,

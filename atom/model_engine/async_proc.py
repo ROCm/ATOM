@@ -1006,6 +1006,12 @@ class AsyncIOProcManager:
             self._wake_queued = True
             self.outputs_queue.put_nowait(_WAKE)
 
+    def reply_arrived(self) -> bool:
+        """Whether the reply a `call_func` waits for is already queued (a
+        queued wake is none)."""
+        with self.outputs_queue.mutex:
+            return any(out is not _WAKE for out in self.outputs_queue.queue)
+
     def send_side_kv(self, meta) -> None:
         """Hand KV connector metadata to every worker's side channel, which a
         worker reads while it runs a forward (`AsyncIOProc.recv_side_kv`)."""

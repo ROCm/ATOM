@@ -12,6 +12,7 @@ tier loads and sends those alone (`build_load_meta`) to the workers' side
 channel (`AsyncIOProc.recv_side_kv`).
 """
 
+import logging
 import queue
 import threading
 from types import SimpleNamespace
@@ -21,13 +22,19 @@ import pytest
 import zmq
 from aiter_stub import stubbed_aiter
 from test_mooncake_store_offload import (  # noqa: F401 (fixtures)
+    BLOCK,
     MooncakeStoreOffloadScheduler,
     _arm_load,
+    _await_store_lookup,
     _config,
+    _hashes,
     _seq,
+    _store_chunks,
     aiter_arch,
     cluster,
+    make_worker,
     scheduler_clock,
+    store_engine,
 )
 from test_offload_load_event_wait import (  # noqa: F401 (fixtures)
     _engine,
@@ -45,7 +52,8 @@ from atom.kv_transfer.disaggregation.multi.multi_connector import (
 )
 from atom.kv_transfer.offload import load_wait
 from atom.kv_transfer.offload.mooncake_store import async_lookup
-from atom.model_engine.sequence import SequenceStatus, get_exit_sequence
+from atom.model_engine.sequence import Sequence, SequenceStatus, get_exit_sequence
+from atom.sampling_params import SamplingParams
 from atom.utils import get_open_zmq_ipc_path, make_zmq_socket
 
 with stubbed_aiter():
@@ -79,11 +87,15 @@ def _midforward_engine(module, sched, sim, arrivals=(), *, on=True, **mgr_kwargs
     rpc = mgr.call_func
 
     def call_func(name, *args, **kwargs):
-        if name == "forward":
+        if name in ("forward", "dummy_execution"):
             if arrivals:
-                engine.input_queue.put_nowait(arrivals)
+                engine.input_queue.put_nowait(arrivals.pop(0))
             if mgr.while_forward is not None:
                 mgr.while_forward()
+        if name == "dummy_execution":  # an idle DP rank, beside its peers' forward
+            mgr.calls.append(name)
+            sim.advance(mgr.forward_s)
+            return "fwd"
         return rpc(name, *args, **kwargs)
 
     def send_side_kv(meta):
@@ -92,6 +104,7 @@ def _midforward_engine(module, sched, sim, arrivals=(), *, on=True, **mgr_kwargs
 
     mgr.call_func, mgr.send_side_kv, mgr.wake = call_func, send_side_kv, Mock()
     mgr.side_kv_sockets, mgr.while_forward = ("rank 0",), None
+    mgr.reply_arrived = lambda: False
     sched.kv_connector.build_load_meta = sched.kv_connector.build_connector_meta
     if on:
         assert hook.start_loads_during_forwards(PRODUCER)
@@ -117,7 +130,7 @@ def test_an_arrival_during_a_forward_prefills_a_step_earlier(
         engine_core,
         sched,
         sim,
-        [late],
+        [[late]],
         on=on,
         delay={first.id: 0, late.id: None},
         forward_s=0.02,
@@ -152,6 +165,73 @@ def test_a_load_still_in_flight_joins_the_next_steps_hold(
     assert sim.now - t0 == pytest.approx(0.05)  # held until the load landed
     stats = _stats(engine)
     assert (stats.loads, stats.waits, stats.landed, stats.timed_out) == (0, 1, 1, 0)
+
+
+def _rpcs(mgr):
+    return [call for call in mgr.calls if call != "poll"]
+
+
+def _dp_step(module, engine):
+    """One round of an idle-capable DP rank's loop: the step, and a dummy
+    forward beside its peers' when the step ran none."""
+    engine.pull_and_process_input_queue()
+    if not _step(module, engine):
+        module.DPEngineCoreProc._execute_dummy_batch(engine)
+    engine.scheduler.running.clear()
+
+
+def test_a_load_started_beside_a_dp_dummy_forward_is_held_for_once(
+    engine_core, sim, monkeypatch, seq_factory
+):
+    sched, _, (seq,) = _fire(monkeypatch, seq_factory)
+    sched.waiting.remove(seq)  # an idle rank: the request is yet to arrive
+    # Its load outlasts two of the group's steps.
+    engine, mgr, hook = _midforward_engine(
+        engine_core, sched, sim, [[seq]], dp=2, delay=0.07, forward_s=0.03
+    )
+
+    _dp_step(engine_core, engine)  # idle: a dummy forward, the request arrives
+    assert _rpcs(mgr) == ["side", "dummy_execution"]
+    assert seq.status == SequenceStatus.WAITING_FOR_REMOTE_KVS
+    assert hook._midforward == [seq]
+
+    # Held for within the step's bound, then one more dummy: the load lands.
+    _dp_step(engine_core, engine)
+    stats = _stats(engine)
+    assert hook._midforward == [] and (stats.waits, stats.timed_out) == (1, 1)
+    assert mgr.forwards == []
+
+    _dp_step(engine_core, engine)  # not held for again
+    assert mgr.forwards == [[seq.id]] and _rpcs(mgr).count("side") == 1
+    assert (stats.waits, stats.midforward, stats.passes, stats.loads) == (1, 1, 3, 0)
+
+
+def test_a_pass_that_ends_after_the_forwards_reply_is_counted(
+    engine_core, sim, monkeypatch, seq_factory
+):
+    sched, _, _ = _fire(monkeypatch, seq_factory)
+    engine, mgr, hook = _midforward_engine(engine_core, sched, sim)
+    hook._midforward_pass()
+    mgr.reply_arrived = lambda: True
+    hook._midforward_pass()  # nothing left to start: counted all the same
+    stats = _stats(engine)
+    assert (stats.midforward, stats.passes, stats.late) == (1, 2, 1)
+
+
+def test_a_minute_with_only_midforward_loads_is_logged(
+    engine_core, sim, monkeypatch, seq_factory, caplog
+):
+    sched, _, _ = _fire(monkeypatch, seq_factory)
+    engine, _, hook = _midforward_engine(engine_core, sched, sim)
+    hook._midforward_pass()
+    stats = _stats(engine)
+    assert (stats.steps, stats.fresh) == (0, 0)
+    sim.advance(stats.LOG_INTERVAL_S)
+    with caplog.at_level(logging.INFO, logger="atom"):
+        stats.maybe_log("test")
+    [line] = [r.getMessage() for r in caplog.records]
+    assert "midfwd=1 midfwd_passes=1 midfwd_late=0" in line
+    assert stats.passes == 0  # a new minute
 
 
 def test_a_pass_is_no_tick_and_sends_nothing_when_nothing_parked(
@@ -197,10 +277,16 @@ def test_the_exit_request_a_pass_takes_is_left_for_the_loop(
     assert engine.pull_and_process_input_queue() is True
 
 
-@pytest.mark.parametrize(
-    "what", ["ok", "not a producer", "pp", "no side channel", "state tier"]
-)
-def test_it_is_installed_only_where_it_can_act(engine_core, monkeypatch, what):
+WHY_OFF = {
+    "not a producer": "not a P/D producer",
+    "pp": "pipeline parallelism",
+    "no side channel": "no side channel",
+    "state tier": "state offload tier",
+}
+
+
+@pytest.mark.parametrize("what", ["ok", *WHY_OFF])
+def test_it_is_installed_only_where_it_can_act(engine_core, monkeypatch, caplog, what):
     config = SimpleNamespace(
         kv_transfer_config={
             "kv_role": "kv_both" if what == "not a producer" else "kv_producer"
@@ -219,20 +305,39 @@ def test_it_is_installed_only_where_it_can_act(engine_core, monkeypatch, what):
             block_manager=SimpleNamespace(state_offload=state_offload)
         ),
         runner_mgr=mgr,
+        label="EngineCore",
         _wake_event=threading.Event(),
     )
     monkeypatch.setattr(load_wait.progress_doorbell, "enabled", lambda config: True)
     monkeypatch.setattr(load_wait.envs, "ATOM_OFFLOAD_MIDFORWARD_LOAD", False)
-    load_wait.load_wait_hook(engine, config)
-    assert mgr.while_forward is None and async_lookup.on_answer is None  # off
+    with caplog.at_level(logging.INFO, logger="atom"):
+        load_wait.load_wait_hook(engine, config)
+        assert mgr.while_forward is None and async_lookup.on_answer is None  # off
+        assert not caplog.records
 
-    monkeypatch.setattr(load_wait.envs, "ATOM_OFFLOAD_MIDFORWARD_LOAD", True)
-    hook = load_wait.load_wait_hook(engine, config)
+        monkeypatch.setattr(load_wait.envs, "ATOM_OFFLOAD_MIDFORWARD_LOAD", True)
+        hook = load_wait.load_wait_hook(engine, config)
+    warnings = [r.getMessage() for r in caplog.records]
     if what == "ok":
         assert mgr.while_forward == hook._midforward_pass
         assert async_lookup.on_answer is mgr.wake
+        assert not warnings
     else:
         assert mgr.while_forward is None and async_lookup.on_answer is None
+        # The operator who set it is told why nothing changed.
+        [warning] = warnings
+        assert "ATOM_OFFLOAD_MIDFORWARD_LOAD is set but stays off" in warning
+        assert WHY_OFF[what] in warning
+
+
+def test_set_without_a_load_wait_it_says_so(monkeypatch, caplog):
+    engine = SimpleNamespace(label="EngineCore")
+    monkeypatch.setattr(load_wait.progress_doorbell, "enabled", lambda config: False)
+    monkeypatch.setattr(load_wait.envs, "ATOM_OFFLOAD_MIDFORWARD_LOAD", True)
+    with caplog.at_level(logging.INFO, logger="atom"):
+        assert load_wait.load_wait_hook(engine, PRODUCER) is None
+    [warning] = [r.getMessage() for r in caplog.records]
+    assert "stays off: no offload load wait" in warning
 
 
 # -- what a pass sends ---------------------------------------------------------
@@ -255,6 +360,59 @@ def test_load_meta_carries_the_queued_load_once_and_no_save(cluster, scheduler_c
         assert save.save_spec is not None and str(save.req_id) == "61"
     finally:
         scheduler.close()
+
+
+def test_a_pass_sends_the_real_store_load_and_leaves_the_save_to_the_step(
+    cluster, scheduler_clock, store_engine, make_worker
+):
+    """`_midforward_pass` over the engine's scheduler and the Store connector
+    themselves: the early load parks the arrival, `build_load_meta` carries
+    its load without the running request's save, a worker loads it, and the
+    next step prefills it from the loaded prefix and sends the save."""
+    sched, offload = store_engine.engine, store_engine.offload
+    sched.config.offload_min_load_tokens = 0
+    running = Sequence(list(range(500, 541)), BLOCK, sampling_params=SamplingParams())
+    sched.add(running)
+    _await_store_lookup(offload, running)
+    sched.schedule()  # its forward is the one the pass runs beside
+    assert running.status == SequenceStatus.RUNNING
+    running.num_cached_tokens = 40  # computed by that forward: a save is due
+
+    _store_chunks(cluster, _hashes(16), range(2))
+    late = Sequence(list(range(17)), BLOCK, sampling_params=SamplingParams())
+    sent = []
+    engine = SimpleNamespace(
+        scheduler=sched,
+        runner_mgr=SimpleNamespace(
+            send_side_kv=sent.append, reply_arrived=lambda: False
+        ),
+        input_queue=queue.Queue(),
+        pull_and_process_input_queue=lambda: sched.add(late),
+        label="test",
+        _wake_event=threading.Event(),
+    )
+    hook = load_wait.OffloadLoadWait(engine, 1, hold=True)
+    _await_store_lookup(offload, late)
+
+    hook._midforward_pass()
+
+    assert late.status == SequenceStatus.WAITING_FOR_REMOTE_KVS
+    [meta] = sent
+    [load] = meta.requests
+    assert str(load.req_id) == str(late.id) and load.save_spec is None
+    assert load.load_spec.lmcache_cached_tokens == 16
+    assert hook.state.midforward == 1
+
+    worker, _ = make_worker(namespace=offload._namespace)
+    worker._do_load_req(load)
+    sched._update_from_kv_xfer_finished(worker.get_finished())
+    batch, _ = sched.schedule()
+    assert late.status == SequenceStatus.RUNNING
+    assert 16 in batch.num_cached_tokens
+    # The step's own metadata: the save, and not the load again.
+    [save] = batch.connector_meta_output.requests
+    assert str(save.req_id) == str(running.id) and save.load_spec is None
+    assert save.save_spec is not None
 
 
 def test_multi_load_meta_builds_the_offload_tier_alone():
@@ -314,8 +472,10 @@ def test_a_wake_runs_a_pass_while_a_forward_is_awaited_and_only_then():
         if len(passes) == 1:
             mgr.wake()  # a lookup answered during this pass
             mgr.wake()  # and another: one more pass serves both
+            assert not mgr.reply_arrived()  # a queued wake is no reply
         else:
             mgr.outputs_queue.put_nowait("fwd")
+            assert mgr.reply_arrived()
 
     mgr.while_forward = while_forward
     mgr.wake()
