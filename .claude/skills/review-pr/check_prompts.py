@@ -19,6 +19,8 @@ import pathlib
 import re
 import sys
 
+import _atom_checks
+
 HERE = pathlib.Path(__file__).resolve().parent
 
 
@@ -70,18 +72,19 @@ def _missing(*paths):
 
 
 def check_fail_classes():
-    """run_one.sh tags each failure with `fail <class> ...`; _notify.py owns the class->owner
-    map. Assert every class run_one can emit is known to _notify.py, so a failure never routes
-    to nobody and run_one.sh / _notify.py cannot drift apart."""
+    """run_one.sh and the parts it sources (_run_lib.sh) tag each failure with
+    `fail <class> ...`; _notify.py owns the class->owner map. Assert every class run_one can
+    emit is known to _notify.py, so a failure never routes to nobody and run_one.sh /
+    _notify.py cannot drift apart."""
     import importlib.util
 
-    miss = _missing(HERE / "run_one.sh", HERE / "_notify.py")
+    miss = _missing(HERE / "run_one.sh", HERE / "_run_lib.sh", HERE / "_notify.py")
     if miss:
         print(f"⏭️  check_fail_classes: skipped — not yet built: "
               f"{[p.name for p in miss]}")
         return 0
 
-    run_one = (HERE / "run_one.sh").read_text(encoding="utf-8")
+    run_one = "".join((HERE / n).read_text(encoding="utf-8") for n in ("run_one.sh", "_run_lib.sh"))
     emitted = set(re.findall(r"\bfail\s+([a-z]+)\s+[0-9]", run_one))
     spec = importlib.util.spec_from_file_location("_notify", HERE / "_notify.py")
     mod = importlib.util.module_from_spec(spec)
@@ -112,12 +115,12 @@ def check_budget_fits():
     """The run budget and the job's timeout-minutes live in different files, and a budget that
     does not fit is silently useless: the job is killed mid-agent with no classified status --
     the exact failure the budget was added to prevent. Keep the two in step."""
-    miss = _missing(HERE / "run_one.sh", WORKFLOW)
+    miss = _missing(HERE / "_run_lib.sh", WORKFLOW)
     if miss:
         print(f"⏭️  check_budget_fits: skipped — not yet built: "
               f"{[p.name for p in miss]}")
         return 0
-    run_one = (HERE / "run_one.sh").read_text(encoding="utf-8")
+    run_one = (HERE / "_run_lib.sh").read_text(encoding="utf-8")  # where run_one's defaults are
     wf = WORKFLOW.read_text(encoding="utf-8")
     m = re.search(r'^: "\$\{ATOM_RUN_BUDGET:=(\d+)\}"', run_one, re.M)
     j = re.search(r"^  review:.*?^    timeout-minutes: (\d+)", wf, re.M | re.S)
@@ -199,139 +202,6 @@ def check_no_self_trigger():
               + (f" (missing: {unguarded})" if unguarded else " (no vars.ATOM_BOT_LOGIN)"))
         return 1
     print("\u2705 the gate excludes every identity this bot has spoken as")
-    return 0
-
-
-def _yaml():
-    """PyYAML, or None. The selftest lane installs it and runs every check below that
-    reads YAML; a runner without it skips them, on a tree that lane already checked."""
-    try:
-        import yaml
-    except ImportError:
-        return None
-    return yaml
-
-
-def check_publish_has_bot_env():
-    """The publish step must carry the bot token, and the review job one login.
-
-    Without the token mapping the step finishes the entire review and then fails at the
-    last line, and the PR gets a "nothing was posted" notice instead of a card. The login
-    is read twice in the job -- the review step counts the rounds by it (_scope.py), the
-    publish step posts and marks as it -- so it is set once, on the job, from the repo
-    variable; a step that sets its own is a second source that can disagree, as the
-    runner's .env once did for the review step alone.
-    """
-    y = _yaml()
-    miss = _missing(WORKFLOW)
-    if miss or y is None:
-        why = "PyYAML is not installed" if y is None else f"not yet built: {miss}"
-        print(f"\u23ed\ufe0f  check_publish_has_bot_env: skipped \u2014 {why}")
-        return 0
-    job = y.safe_load(WORKFLOW.read_text(encoding="utf-8"))["jobs"]["review"]
-    steps = job.get("steps") or []
-    bad = []
-    if (job.get("env") or {}).get("ATOM_BOT_LOGIN") != "${{ vars.ATOM_BOT_LOGIN }}":
-        bad.append("the review job does not set ATOM_BOT_LOGIN from vars.ATOM_BOT_LOGIN")
-    own = [st.get("name") for st in steps if "ATOM_BOT_LOGIN" in (st.get("env") or {})]
-    if own:
-        bad.append(f"{own} set their own ATOM_BOT_LOGIN, a second source for the login")
-    publish = [st for st in steps if "_publish.py" in str(st.get("run", ""))]
-    if not publish or any("ATOM_BOT_TOKEN" not in (st.get("env") or {}) for st in publish):
-        bad.append("the publish step does not map ATOM_BOT_TOKEN -- it would run the "
-                   "whole review and then fail to post, every time")
-    if bad:
-        print("\u274c " + "; ".join(bad))
-        return 1
-    print("\u2705 the publish step maps the bot token; the review job has one login")
-    return 0
-
-
-# A commit named by 7 to 40 hex digits, and a file:line, wherever a case's text names one.
-HEX = re.compile(r"\b[0-9a-f]{7,40}\b")
-SITE = re.compile(r"[\w./-]+\.\w+:\d+")
-SHA_MIN = 7
-
-
-def eval_cases(data):
-    """(cases, problems) of cases.yaml as loaded: its `misses` and `clean` rows, each
-    with a PR number. `responses` are authors' answers on live PRs, not cases."""
-    rows, bad = [], []
-    data = data if isinstance(data, dict) else {}
-    for group in ("misses", "clean"):
-        for n, case in enumerate(data.get(group) or [], 1):
-            if isinstance(case, dict) and type(case.get("pr")) is int:
-                rows.append(case)
-            else:
-                bad.append(f"{group}[{n}] has no PR number")
-    return rows, bad
-
-
-def case_marks(case):
-    """(the PR number's every form, the commits, the file:line sites) a case names:
-    #N, PR N, pull/N and issues/N, as in URLs; every 7+ hex commit in any of its fields
-    (head, base, the fix); every file:line, and its file's base name with the line."""
-    number = re.compile(
-        rf"(?:#|\bPRs?\W{{0,2}}|\bpulls?/|\bissues/){case['pr']}(?!\d)", re.I
-    )
-    text = " ".join(str(v) for v in case.values())
-    shas = set(HEX.findall(text))
-    sites = set()
-    for site in SITE.findall(text):
-        sites |= {site, site.rsplit("/", 1)[-1]}
-    return number, shas, sites
-
-
-def leaks(line, number, shas, sites):
-    """What of one case a line of shipped text names."""
-    found = ["its PR number"] if number.search(line) else []
-    for token in HEX.findall(line):
-        found += [
-            sha
-            for sha in shas
-            if min(len(token), len(sha)) >= SHA_MIN
-            and (sha.startswith(token) or token.startswith(sha))
-        ]
-    found += [site for site in sites if site in line]
-    return found
-
-
-def check_evals_held_out(skill=HERE, review=HERE.parents[2] / "REVIEW.md"):
-    """An eval case scores the skill only while the skill does not hold its answer.
-    Nothing the replay hands its agents -- every file of the skill as it ships
-    (_asof.shipped: not evals/, not its tests, not its reports) and REVIEW.md -- may
-    name a case: its PR number in any form, any commit it names (head, base or fix) by
-    7 or more hex digits, or a file:line it cites. A miss is either an eval case or a
-    rules.md example, never both."""
-    y = _yaml()
-    cases = skill / "evals" / "cases.yaml"
-    if y is None or not cases.exists():
-        why = "PyYAML is not installed" if y is None else "no evals/cases.yaml"
-        print(f"\u23ed\ufe0f  check_evals_held_out: skipped \u2014 {why}")
-        return 0
-    import _asof
-
-    rows, bad = eval_cases(y.safe_load(cases.read_text(encoding="utf-8")))
-    if bad:
-        print(f"\u274c evals/cases.yaml: {'; '.join(bad)}")
-        return 1
-    marks = [(c["pr"], case_marks(c)) for c in rows]
-    files = [skill / rel for rel in _asof.shipped(skill)]
-    files += [review] if review.is_file() else []
-    hits = []
-    for path in files:
-        text = path.read_bytes().decode("utf-8", "replace")
-        for n, line in enumerate(text.splitlines(), 1):
-            for pr, (number, shas, sites) in marks:
-                hits += [
-                    f"{path.name}:{n} names {what} of case {pr}"
-                    for what in leaks(line, number, shas, sites)
-                ]
-    if hits:
-        print(f"\u274c eval cases are named in what the reviewer reads: {'; '.join(hits[:5])}")
-        return 1
-    print(f"\u2705 no eval case ({len(rows)}) is named in what the reviewer reads "
-          f"({len(files)} files)")
     return 0
 
 
@@ -516,69 +386,6 @@ def check_publish_review_is_advisory():
     return bad
 
 
-def check_anchors_are_structured():
-    """GitHub decides where a finding lands, from its own file and line. Post a verdict
-    to a fake GitHub that takes a thread on one line only, and assert: a thread is
-    offered only for a line of the head, at the finding's own file and line whatever its
-    text names; a refused one is stated in the summary beside its permalink; a base-tip
-    finding is never offered and links the base tip; the PR text is neither."""
-    import importlib.util
-
-    spec = importlib.util.spec_from_file_location("_publish", HERE / "_publish.py")
-    pub = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(pub)
-    head, base = "b" * 40, "a" * 40
-    findings = [
-        {"file": "x.py", "side": "head", "line": 11, "at": head, "problem": "p",
-         "text": "x.py:11 see y.py:3"},
-        {"file": "x.py", "side": "head", "line": 900, "at": head, "problem": "p",
-         "text": "x.py:900 is context"},
-        {"file": "z.py", "side": "base", "line": 4, "at": base, "problem": "p",
-         "text": "z.py:4 a caller main gained"},
-        {"file": "PR body", "side": "head", "line": None, "at": None, "problem": "p",
-         "text": "x.py:10 body"},
-    ]
-    v = {"review": "Review: x", "what": "x", "validation": "Validation (advisory): x",
-         "head": head, "findings": findings}
-    offered, sent = [], {}
-
-    def api(path, method="GET", body=None):
-        if method == "POST" and path == "pulls/1/reviews":
-            return {"id": 1, "node_id": "R"}
-        if method == "POST":
-            sent.update(body)
-            return {"html_url": "u"}
-        return []
-
-    def graphql(query, variables):
-        if "path" not in variables:  # the review's threads, read back: none
-            return {"data": {"node": {"comments": {"nodes": []}}}}
-        offered.append((variables["path"], variables["line"]))
-        if offered[-1] == ("x.py", 11):
-            return {"data": {"addPullRequestReviewThread": {"thread": {"id": "T"}}}}
-        return {"data": {"addPullRequestReviewThread": None},
-                "errors": [{"path": ["addPullRequestReviewThread"], "message": "line"}]}
-
-    pub._api, pub._graphql, pub.TOK = api, graphql, "t"
-    pub._user = lambda: {"login": pub.BOT}
-    ok, _ = pub.do_post("1", v)
-    body = sent.get("body", "")
-    bad = []
-    if not ok or offered != [("x.py", 11), ("x.py", 900)]:
-        bad.append(f"threads offered at {offered}")
-    if f"/blob/{head}/x.py#L900" not in body or "x.py:900 is context" not in body:
-        bad.append("a refused finding is not stated beside its permalink")
-    if f"/blob/{base}/z.py#L4" not in body:
-        bad.append("a base-tip finding is not linked at the base tip")
-    if body.count("/blob/") != 2 or "- `x.py:11`" not in body:
-        bad.append("the PR text was linked, or the thread is not indexed")
-    if bad:
-        print(f"\u274c _publish.py anchors from other than file/side/line: {'; '.join(bad)}")
-        return 1
-    print("\u2705 GitHub decides each thread, at the finding's own file and line")
-    return 0
-
-
 def main():
     skill = _skill_md()
     bad = 0
@@ -598,13 +405,12 @@ def main():
     bad += check_owner_fallbacks()
     bad += check_no_self_trigger()
     bad += check_prompt_artifacts()
-    bad += check_publish_has_bot_env()
+    bad += _atom_checks.check_publish_has_bot_env()
     bad += check_notified_handoff()
     bad += check_runner_label_matches()
     bad += check_publish_needs_post_flag()
     bad += check_publish_review_is_advisory()
-    bad += check_anchors_are_structured()
-    bad += check_evals_held_out()
+    bad += _atom_checks.check_anchors_are_structured()
     print(f"{'OK' if bad == 0 else 'REFUSED'}: {bad} check(s) failed")
     return bad
 

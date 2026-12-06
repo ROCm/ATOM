@@ -2,8 +2,8 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
 # Copyright (c) 2026 ATOM Project Contributors
-# Drive the REAL panel block of run_one.sh (bytes extracted by its markers, with the real
-# run_agent, _sandbox.sh and _panel.py) against stub agents in real bubblewrap sandboxes,
+# Drive run_one.sh's own run_panel (_run_lib.sh, with the real run_agent, _sandbox.sh and
+# _panel.py) against stub agents in real sandboxes,
 # and assert what reaches the card: the counts the knobs set, a majority of seats
 # posting, the verifiers folding a duplicate, a timed-out verifier abstaining, every
 # verifier faulting or timing out classified, a finder that times out or leaves its steps
@@ -19,7 +19,7 @@ set -uo pipefail
 # as fetch.sh's is outside the checkout on the runner.
 S="$1"; T=$(mktemp -d); WR=$(mktemp -d); SECRET=$(mktemp -d); fails=0
 mkdir -p "$T/skill"
-cp "$S/_panel.py" "$S/_sandbox.sh" "$T/skill/"
+cp "$S/_panel.py" "$T/skill/"
 # render.sh stand-in: the prompt is just what the stub agent needs to know.
 printf '#!/usr/bin/env bash\necho "$1 $2 ${VOTER:-} ${LENS:-}"\n' > "$T/skill/render.sh"
 # What no agent may read: a token in the environment, in the bot's token file, in gh's
@@ -211,22 +211,18 @@ panel() {  # <scenario> [env...] -> the card's Review and Panel lines, or the fa
   mkdir -p "$W/head"; echo x > "$W/head/a.py"   # the head tree a finder reads, read-only
   printf '%s\n' "$1" > "$T/scen"
   env "${@:2}" bash -c 'printf "%s\n" "${UNDONE:-}"' > "$T/undone"
-  # REAP_FAIL_AT=n: the n-th check after a phase finds a sandbox it cannot show is gone.
-  cp "$S/_sandbox.sh" "$T/skill/_sandbox.sh"
-  if env "${@:2}" bash -c '[ -n "${REAP_FAIL_AT:-}" ]'; then
-    : > "$T/reaps"
-    printf '%s\n' 'sandbox_reaped() { echo x >> "$T/reaps"; [ "$(wc -l < "$T/reaps")" != "$REAP_FAIL_AT" ]; }' \
-      >> "$T/skill/_sandbox.sh"
-  fi
+  : > "$T/reaps"
   { echo 'set -euo pipefail'
+    printf '. %q\n' "$S/_run_lib.sh"
+    # REAP_FAIL_AT=n: the n-th check after a phase finds a sandbox it cannot show is gone.
+    echo 'if [ -n "${REAP_FAIL_AT:-}" ]; then sandbox_reaped() { echo x >> "$T/reaps"; [ "$(wc -l < "$T/reaps")" != "$REAP_FAIL_AT" ]; }; fi'
     echo 'say() { :; }'
     echo 'fail() { echo "fail $1: $3"; exit 0; }'
     echo 'agent_fail() { echo "agent_fail $1 $2 cause=${AGENT_TIMEOUT_CAUSE:-}"; exit 0; }'
     printf 'W=%s\nSKILL=%s\nPROJ=%s\nAGENT_ROOT=%s\nAGENT=%s\nREFUTER_BIN=%s\n' "$W" "$T/skill" "$T" "$T" "$T/agent" "$T/agent"
     echo 'WORKER_CMD=("$AGENT"); DEADLINE=$(( $(date +%s) + 3600 ))'
     echo 'ATOM_AGENT_TIMEOUT=2; ATOM_REVIEW_RETRIES=1'
-    sed -n '/^run_agent()/,/^}/p' "$S/run_one.sh"
-    sed -n '/^# >>> panel/,/^# <<< panel/p' "$S/run_one.sh"
+    echo 'run_panel'
     echo 'python3 "$SKILL/_panel.py" gate "$W" ${SEAT_NAMES[@]+"${SEAT_NAMES[@]}"} | grep "PANEL NOT RUN" || true'
     echo 'if [ "$SCEN" = lingerverdict ] || [ "$SCEN" = linger ]; then python3 -c "import time; time.sleep(1.5)"; fi'
     echo 'grep -E "^(Review|Panel):" "$W/card.md" 2>/dev/null || true'
@@ -298,8 +294,8 @@ want "a sandbox that cannot be set up fails closed, as the runner's fault" "$out
 lacks "and no agent ran" "$out" "Review:"
 
 # The timeout's cause crosses the background subshell through its own file.
-cause=$( { echo 'say() { :; }'; echo 'DEADLINE=$(date +%s); ATOM_AGENT_TIMEOUT=60'
-  sed -n '/^run_agent()/,/^}/p' "$S/run_one.sh"
+cause=$( { echo 'DEADLINE=$(date +%s); ATOM_AGENT_TIMEOUT=60'
+  printf '. %q\n' "$S/_run_lib.sh"; echo 'say() { :; }'
   printf 'run_agent x /dev/null %s/o %s/c.cause %s/st true & wait $! || true; cat %s/c.cause\n' \
     "$T" "$T" "$T" "$T"
 } | bash 2>&1 )
@@ -310,7 +306,8 @@ exact "a budget refusal in a background agent reaches the caller" "$cause" "budg
 reaped=$( { printf '. %s/_sandbox.sh\n' "$S"
   printf 'd=$(mktemp -d); HOME=%s/home; sandbox_env; sandbox_argv "$d" "%s" 30\n' "$SECRET" "$T"
   echo '"${SBX[@]}" sh -c "exec sleep 20" 3>"$d/a.info" & pid=$!'
-  echo 'until [ -s "$d/a.info" ]; do :; done'
+  # A sandbox that refuses to start (no bounded cgroup here) never writes its info.
+  echo 'until [ -s "$d/a.info" ] || ! kill -0 $pid 2>/dev/null; do :; done'
   echo 'sandbox_reaped "$d/a.info" 2>/dev/null && echo "running: reaped" || echo "running: alive"'
   echo 'kill $pid; wait $pid 2>/dev/null'
   echo 'sandbox_reaped "$d/a.info" && echo "exited: reaped" || echo "exited: alive"'

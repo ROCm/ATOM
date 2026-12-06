@@ -152,7 +152,13 @@ def gate(work):
 
 
 def union_rows(work):
-    return [r for _, r in _panel.jsonl(work / "union.jsonl")]
+    """The new findings of the union, without the last round's open ones."""
+    return [r for _, r in _panel.jsonl(work / "union.jsonl") if not r.get("prior")]
+
+
+def prior_rows(work):
+    """The last round's open findings as the union shows them to the verifiers."""
+    return [r for _, r in _panel.jsonl(work / "union.jsonl") if r.get("prior")]
 
 
 def verdict(work):
@@ -259,12 +265,18 @@ def test_a_field_that_is_not_one_short_line_is_rejected(work, field, value):
 )
 def test_every_model_value_is_checked_for_its_type_and_place(work, extra):
     """A list, dict, bool or out-of-range value is rejected with its line, never a
-    crash; the class must be derived for this PR; the file a file of the head."""
+    crash; the class must be derived for this PR; the file a file of the head. The
+    finder's other finding, of the class it ruled FIRE, stands: the line is refused for
+    its own value, not for its class."""
     scope(work, 2, prior=[{"id": "r1.1.1"}])
+    good = finding("a.py", 1, "warn", "K3")
     row = dict(finding("a.py", 3, "warn", "K3"), **extra)
-    step = steps(set(), priors={"r1.1.1": "fixed"})
-    assert _panel.union(work, "", [finder(work, "finder-1", [row], step=step)]) == 0
-    assert union_rows(work) == []
+    step = steps({"K3"}, priors={"r1.1.1": "fixed"})
+    d = finder(work, "finder-1", [good, row], step=step)
+    assert _panel.union(work, "", [d]) == 0
+    assert [(r["file"], r["line"]) for r in union_rows(work)] == [("a.py", 1)]
+    rejected = json.loads((work / "panel.json").read_text())["rejected"]["finder-1"]
+    assert [x.split(":")[1] for x in rejected] == ["2"]
     panel = json.loads((work / "panel.json").read_text())
     assert panel["rejected"]["finder-1"]
 
@@ -374,6 +386,18 @@ def test_a_step_4_entry_is_at_the_tier_triage_gave_its_file(work):
     assert "core_files['a.py'] is TIER1, triage.py says TIER2" in dropped
     b = finder(work, "finder-2", [], step=steps(set(), backbone=["a.py"], tier="TIER2"))
     assert _panel.union(work, "", [b]) == 0
+
+
+@pytest.mark.parametrize("field, value", [("tier", "TIER9"), ("status", "MAYBE")])
+def test_every_enum_field_of_a_step_4_entry_is_checked(work, field, value):
+    """Both of an entry's enum fields, each on its own: a right tier does not carry a
+    wrong status, nor the other way round."""
+    tier(work, "a.py", "TIER1")
+    s = steps(set(), backbone=["a.py"])
+    s["core_files"]["a.py"][field] = value
+    assert _panel.union(work, "", [finder(work, "finder-1", [], step=s)]) == 1
+    dropped = json.loads((work / "panel.json").read_text())["dropped"]["finder-1"]
+    assert "core_files['a.py'] is not" in dropped
 
 
 def test_a_step_4_entry_names_a_file_of_the_pr(work):
@@ -558,54 +582,157 @@ def test_a_disposition_needs_its_why(work):
     assert _panel.union(work, "", [finder(work, "finder-1", [], step=s)]) == 1
 
 
-def test_a_still_open_prior_is_carried_and_listed_apart(work):
+def no_findings(work, *finders):
+    """union of finders that file nothing, each `priors` dispositions; their dirs."""
+    dirs = [
+        finder(work, f"finder-{k}", [], step=steps(set(), priors=priors))
+        for k, priors in enumerate(finders, 1)
+    ]
+    assert _panel.union(work, "", dirs) == 0
+    return dirs
+
+
+def test_each_open_finding_joins_the_union_with_every_disposition(work):
+    """The verifiers see each open finding of the last round as it was carried, with
+    what every usable finder said of it; a dropped finder's word is not there."""
     scope(work, 2, prior=PRIOR)
-    priors = {"r1.1.1": "still_open", "r1.1.2": "fixed"}
-    _panel.union(
-        work, "", [finder(work, "finder-1", [], step=steps(set(), priors=priors))]
+    bad = steps(set(), priors={"r1.1.1": "still_open", "r1.1.2": "still_open"})
+    del bad["ledger"]
+    a = finder(work, "finder-1", [], step=bad)
+    b = finder(
+        work,
+        "finder-2",
+        [],
+        step=steps(set(), priors={"r1.1.1": "fixed", "r1.1.2": "withdrawn"}),
     )
+    assert _panel.union(work, "", [a, b]) == 0
+    rows = {r["id"]: r for r in prior_rows(work)}
+    assert sorted(rows) == ["r1.1.1", "r1.1.2"]
+    assert rows["r1.1.1"]["problem"] == "a.py drops the guard."
+    assert rows["r1.1.1"]["dispositions"] == [
+        {"disposition": "fixed", "why": "re-read at head", "finder": "finder-2"}
+    ]
+    assert rows["r1.1.2"]["dispositions"][0]["disposition"] == "withdrawn"
+    assert union_rows(work) == [], "an open finding is not a new one"
+
+
+def test_a_prior_the_seats_keep_is_carried_listed_apart_and_counted(work):
+    scope(work, 2, prior=PRIOR[:1])
+    no_findings(work, {"r1.1.1": "fixed"})
+    seat(work, "v1", [("r1.1.1", "SURVIVED")])
     assert gate(work) == 0
     v = verdict(work)
-    assert v["findings"] == [], "a prior is not a new finding"
+    assert v["findings"] == [], "an open finding is not a new finding"
     assert v["review"] == (
-        "Review: ⚠️ NEEDS WORK — 0 Important, 0 Nit; 1 still open from an earlier round"
+        "Review: ⚠️ NEEDS WORK — 1 Important, 0 Nit; 1 still open from an earlier "
+        "round, each counted by its severity"
     )
     text = card(work)
     assert text.index(_panel.STILL_OPEN) < text.index("[r1.1.1]")
     assert "`a.py:3` a.py drops the guard. [r1.1.1]" in text
-    assert "r1.1.2" not in text.split("<!--")[0], "a fixed prior is not listed"
     assert [f["id"] for f in _panel.carried(text)["open"]] == ["r1.1.1"]
+    assert "1 open from the last round: 1 still open, 0 closed" in panel_line(work)
 
 
-def test_a_still_open_red_prior_blocks_and_is_escaped(work):
-    scope(work, 2, prior=PRIOR)
-    priors = {"r1.1.1": "withdrawn", "r1.1.2": "still_open"}
-    _panel.union(
-        work, "", [finder(work, "finder-1", [], step=steps(set(), priors=priors))]
-    )
+def test_a_still_open_red_prior_blocks_as_an_important_finding(work):
+    """A red open finding counts as Important: never a block with 0 Important. The
+    seats' severity does not regrade it: it stays as that round carried it."""
+    scope(work, 2, prior=PRIOR[1:])
+    no_findings(work, {"r1.1.2": "fixed"})
+    seat(work, "v1", [("r1.1.2", "SURVIVED", {"sev": "nit"})])
     gate(work)
-    assert verdict(work)["verdict"] == "block"
+    v = verdict(work)
+    assert v["verdict"] == "block"
+    assert v["review"].startswith("Review: 🔴 BLOCK — 1 Important, 0 Nit;")
     assert "b.py &lt;b&gt;crashes&lt;/b&gt; @\u200dlead." in card(work)
+    assert _panel.carried(card(work))["open"][0]["sev"] == "red"
 
 
-def test_one_finder_saying_still_open_is_enough(work):
-    scope(work, 2, prior=PRIOR[:1])
-    a = finder(work, "finder-1", [], step=steps(set(), priors={"r1.1.1": "fixed"}))
-    b = finder(work, "finder-2", [], step=steps(set(), priors={"r1.1.1": "still_open"}))
-    _panel.union(work, "", [a, b])
+def test_a_prior_the_seats_close_is_listed_with_its_why_and_not_carried(work):
+    scope(work, 2, prior=PRIOR)
+    no_findings(work, {"r1.1.1": "fixed", "r1.1.2": "withdrawn"})
+    why = {"why": "b.py:4 now returns <early> @x"}
+    seat(work, "v1", [("r1.1.1", "SURVIVED"), ("r1.1.2", "KILLED", why)])
     gate(work)
+    text = card(work)
+    assert _panel.CLOSED in text
+    closed = text[text.index(_panel.CLOSED) :].splitlines()[1]
+    assert "[r1.1.2]" in closed
+    assert closed.endswith("— b.py:4 now returns &lt;early&gt; @\u200dx")
+    assert [f["id"] for f in _panel.carried(text)["open"]] == ["r1.1.1"]
+    assert (
+        verdict(work)["verdict"] == "needs_work"
+    ), "a closed red finding blocks nothing"
+
+
+def test_finders_dispositions_decide_nothing_the_vote_does(work):
+    """Every finder calling an open finding still open does not keep it open, nor does
+    every finder calling it fixed close it: the seats decide, by majority."""
+    scope(work, 2, prior=PRIOR)
+    no_findings(
+        work,
+        {"r1.1.1": "still_open", "r1.1.2": "fixed"},
+        {"r1.1.1": "still_open", "r1.1.2": "fixed"},
+    )
+    three(
+        work,
+        {
+            "v1": [("r1.1.1", "KILLED"), ("r1.1.2", "SURVIVED")],
+            "v2": [("r1.1.1", "KILLED"), ("r1.1.2", "SURVIVED")],
+            "v3": [("r1.1.1", "SURVIVED"), ("r1.1.2", "KILLED")],
+        },
+    )
+    assert [f["id"] for f in _panel.carried(card(work))["open"]] == ["r1.1.2"]
+    assert "2 open from the last round: 1 still open, 1 closed" in panel_line(work)
+
+
+def test_a_prior_short_of_a_majority_is_undecided_and_kept_open(work):
+    scope(work, 2, prior=PRIOR[:1])
+    no_findings(work, {"r1.1.1": "fixed"})
+    three(
+        work, {"v1": [("r1.1.1", "KILLED")], "v2": [("r1.1.1", "SURVIVED")], "v3": None}
+    )
     assert [f["id"] for f in _panel.carried(card(work))["open"]] == ["r1.1.1"]
+    assert "0 closed, 1 undecided (kept open)" in panel_line(work)
+    assert _panel.CLOSED not in card(work)
 
 
-def test_a_dropped_finder_carries_nothing(work):
+def test_the_first_closing_seats_why_is_the_one_shown(work):
     scope(work, 2, prior=PRIOR[:1])
-    bad = steps(set(), priors={"r1.1.1": "still_open"})
-    del bad["ledger"]
-    a = finder(work, "finder-1", [], step=bad)
-    b = finder(work, "finder-2", [], step=steps(set(), priors={"r1.1.1": "fixed"}))
-    _panel.union(work, "", [a, b])
+    no_findings(work, {"r1.1.1": "fixed"})
+    three(
+        work,
+        {
+            "v1": [("r1.1.1", "SURVIVED")],
+            "v2": [("r1.1.1", "KILLED", {"why": "first closer"})],
+            "v3": [("r1.1.1", "KILLED", {"why": "second closer"})],
+        },
+    )
+    assert "— first closer" in card(work) and "second closer" not in card(work)
+
+
+def test_an_open_finding_folds_into_nothing(work):
+    """A majority marking the red open finding a duplicate of a new warn finding moves
+    neither: the new one keeps its own severity, the open one stays open as itself."""
+    scope(work, 2, prior=PRIOR[1:])
+    step = steps({"K3"}, priors={"r1.1.2": "fixed"})
+    rows = [finding("a.py", 1, "warn", "K3")]
+    _panel.union(work, "", [finder(work, "finder-1", rows, step=step)])
+    dup = {"duplicate_of": "r2.1.1"}
+    seat(work, "v1", [("r2.1.1", "SURVIVED"), ("r1.1.2", "SURVIVED", dup)])
     gate(work)
-    assert _panel.carried(card(work))["open"] == []
+    assert [(f["id"], f["sev"]) for f in verdict(work)["findings"]] == [
+        ("r2.1.1", "warn")
+    ]
+    assert [f["id"] for f in _panel.carried(card(work))["open"]] == ["r2.1.1", "r1.1.2"]
+
+
+def test_open_findings_and_no_ballot_is_red(work):
+    scope(work, 2, prior=PRIOR[:1])
+    no_findings(work, {"r1.1.1": "fixed"})
+    seat(work, "v1", None)
+    assert gate(work) == 1
+    assert [f["id"] for f in _panel.carried(card(work))["open"]] == ["r1.1.1"]
 
 
 def test_a_delta_round_takes_only_the_delta_or_what_is_marked(work):
@@ -637,9 +764,10 @@ def test_a_surviving_restatement_of_a_prior_is_carried_not_posted(work):
     step = steps({"K3"}, priors={"r1.1.1": "fixed"})
     _panel.union(work, "", [finder(work, "finder-1", rows, step=step)])
     dup = {"duplicate_of": "r1.1.1"}
-    seat(work, "v1", [("r2.1.1", "SURVIVED", dup), ("r2.1.2", "SURVIVED")])
-    seat(work, "v2", [("r2.1.1", "SURVIVED", dup), ("r2.1.2", "SURVIVED")])
-    seat(work, "v3", [("r2.1.1", "SURVIVED"), ("r2.1.2", "SURVIVED")])
+    keep = ("r1.1.1", "SURVIVED")
+    seat(work, "v1", [("r2.1.1", "SURVIVED", dup), ("r2.1.2", "SURVIVED"), keep])
+    seat(work, "v2", [("r2.1.1", "SURVIVED", dup), ("r2.1.2", "SURVIVED"), keep])
+    seat(work, "v3", [("r2.1.1", "SURVIVED"), ("r2.1.2", "SURVIVED"), keep])
     gate(work)
     assert [f["id"] for f in verdict(work)["findings"]] == ["r2.1.2"]
     assert "1 restated a finding still open" in panel_line(work)
@@ -647,20 +775,38 @@ def test_a_surviving_restatement_of_a_prior_is_carried_not_posted(work):
     assert carried == ["r2.1.2", "r1.1.1"]
 
 
-def test_a_killed_restatement_of_a_fixed_prior_carries_nothing(work):
+def test_a_surviving_restatement_of_a_closed_prior_is_posted_as_new(work):
+    """The seats close r1.1.1 and keep a finding they mark its duplicate: nothing is
+    left open for it to repeat, so it is posted, once, as itself."""
     scope(work, 2, prior=PRIOR[:1])
     step = steps({"K3"}, priors={"r1.1.1": "fixed"})
     rows = [finding("a.py", 1, "warn", "K3")]
     _panel.union(work, "", [finder(work, "finder-1", rows, step=step)])
-    seat(work, "v1", [("r2.1.1", "KILLED", {"duplicate_of": "r1.1.1"})])
+    dup = {"duplicate_of": "r1.1.1"}
+    seat(work, "v1", [("r2.1.1", "SURVIVED", dup), ("r1.1.1", "KILLED")])
+    gate(work)
+    assert [f["id"] for f in verdict(work)["findings"]] == ["r2.1.1"]
+    assert [f["id"] for f in _panel.carried(card(work))["open"]] == ["r2.1.1"]
+
+
+def test_a_killed_restatement_of_a_closed_prior_carries_nothing(work):
+    scope(work, 2, prior=PRIOR[:1])
+    step = steps({"K3"}, priors={"r1.1.1": "fixed"})
+    rows = [finding("a.py", 1, "warn", "K3")]
+    _panel.union(work, "", [finder(work, "finder-1", rows, step=step)])
+    seat(
+        work,
+        "v1",
+        [("r2.1.1", "KILLED", {"duplicate_of": "r1.1.1"}), ("r1.1.1", "KILLED")],
+    )
     gate(work)
     assert _panel.carried(card(work))["open"] == []
 
 
 def test_the_round_cap_asks_for_another_approach(work):
     scope(work, 4, prior=[dict(PRIOR[0], id="r3.1.1")])
-    step = steps(set(), priors={"r3.1.1": "still_open"})
-    _panel.union(work, "", [finder(work, "finder-1", [], step=step)])
+    no_findings(work, {"r3.1.1": "still_open"})
+    seat(work, "v1", [("r3.1.1", "SURVIVED")])
     gate(work)
     assert "reconsider the approach" in card(work)
 
@@ -913,6 +1059,8 @@ def test_carried_reads_nothing_from_a_body_without_a_block():
     assert _panel.carried(two) == {"n": 2}, "the last block is the review's own"
     assert _panel.carried(two + "\n") == {"n": 2}
     assert _panel.carried(two + " trailing") is None, "the block ends the body"
+    assert _panel.carried('<!-- review-pr:{"n": 1}-- >') is None, "and it closes"
+    assert _panel.carried('<!-- review-pr:{"n": 1}abcd') is None
     assert _panel.carried("Review: ✅ LGTM") is None
     assert _panel.carried("<!-- review-pr:{not json} -->") is None
     assert _panel.carried("<!-- review-pr:[1] -->") is None

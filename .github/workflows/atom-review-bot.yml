@@ -236,6 +236,7 @@ jobs:
       # step itself never uses the token -- the agent runs --dangerously-skip-permissions
       # over untrusted PR content.
       - name: Render and post the review card (as the bot)
+        id: publish
         if: success()
         # The token mapping is what makes this step post AT ALL: without it (and with no
         # ATOM_BOT_TOKEN_FILE in the runner's .env) _publish.py has no token, so every run
@@ -249,7 +250,8 @@ jobs:
 
       - name: Report a failed review to the owner (as the bot)
         id: notify
-        # Runs even when the review step failed. run_one.sh writes .atom-review-status as
+        # Runs even when the review or publish step failed. run_one.sh, and _publish.py when
+        # it posts nothing, write .atom-review-status as
         # "<class>\t<message>"; _notify.py maps the class to its owner and posts one comment
         # @-mentioning them, reading the class->owner map from _notify.py's OWNERS table
         # (the single source of truth, as in aiter's), never the PR author. check_prompts.py
@@ -262,6 +264,9 @@ jobs:
           # kill before run_one's trap ran), synthesize one so it still routes to an owner.
           if [ "${{ steps.review.outcome }}" = "failure" ] && [ ! -f "$GITHUB_WORKSPACE/.atom-review-status" ]; then
             printf 'flow\tthe review step failed with no classified status (a hard timeout kill?) -- see the job log\n' > "$GITHUB_WORKSPACE/.atom-review-status"
+          fi
+          if [ "${{ steps.publish.outcome }}" = "failure" ] && [ ! -f "$GITHUB_WORKSPACE/.atom-review-status" ]; then
+            printf 'flow\tthe publish step failed with no classified status -- see the job log\n' > "$GITHUB_WORKSPACE/.atom-review-status"
           fi
           # _notify.py sets the `notified` output itself, and only once a post has actually
           # landed. It returns 0 without posting in four cases -- no status file, no token, a

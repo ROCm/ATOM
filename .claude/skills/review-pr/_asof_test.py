@@ -287,6 +287,14 @@ def test_the_body_before_any_edit_at_the_cutoff_is_the_first_text():
     ), "one edit is an edit"
     many = {"body": "x", "userContentEdits": {"totalCount": 101, "nodes": []}}
     assert _asof.body_at(many, T0)[0] is None
+    # A history that lists fewer edits than it counts may lack the first one: the
+    # oldest edit read is then not the text as first written.
+    short = {"body": "x", "userContentEdits": {"totalCount": 3, "nodes": []}}
+    short["userContentEdits"]["nodes"] = [
+        {"createdAt": iso(T0 + 9), "diff": "third"},
+        {"createdAt": iso(T0 + 8), "diff": "second"},
+    ]
+    assert _asof.body_at(short, T0) == (None, "withheld: 3 edits, 2 of them read")
 
 
 def test_the_title_at_the_cutoff_is_the_old_title_of_the_next_rename():

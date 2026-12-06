@@ -37,17 +37,30 @@ jobs:
         run: python3 -m pip install --quiet pytest jsonschema pyyaml
 
       # The panel's shell test runs the review agents' real sandbox (_sandbox.sh), as the
-      # runner does. ubuntu-latest has no bubblewrap and, from 24.04, AppArmor refuses an
-      # unprivileged user namespace; give the lane both, and prove one opens. A lane
+      # runner does, and so needs what a runner needs (RUNNER-SETUP.md 'Agent sandbox'):
+      # bubblewrap, unprivileged user namespaces (from 24.04 AppArmor refuses them), and a
+      # systemd user manager on cgroup v2 with memory and pids delegated, kept up by
+      # linger, for each sandbox's bounded scope. Then prove a bounded one opens: a lane
       # where it cannot fails the panel test instead of skipping it.
-      - name: Agent sandbox (bubblewrap)
+      - name: Agent sandbox (bubblewrap, a bounded cgroup scope)
         run: |
           sudo apt-get update -q
-          sudo apt-get install -y --no-install-recommends bubblewrap
+          sudo apt-get install -y --no-install-recommends bubblewrap dbus-user-session
           if [ -e /proc/sys/kernel/apparmor_restrict_unprivileged_userns ]; then
             sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
           fi
-          bwrap --unshare-all --share-net --ro-bind / / --proc /proc --dev /dev true
+          stat -fc %T /sys/fs/cgroup
+          systemctl --version | head -1
+          sudo loginctl enable-linger "$(id -un)"
+          sudo systemctl start "user@$(id -u).service"
+          echo "XDG_RUNTIME_DIR=/run/user/$(id -u)" >> "$GITHUB_ENV"
+          export XDG_RUNTIME_DIR="/run/user/$(id -u)"
+          cat "/sys/fs/cgroup/user.slice/user-$(id -u).slice/user@$(id -u).service/cgroup.controllers"
+          . .claude/skills/review-pr/_sandbox.sh
+          sandbox_env
+          own=$(mktemp -d)
+          sandbox_argv "$own" "$PWD" 60
+          "${SBX[@]}" true 3>/dev/null
 
       - name: check_prompts passes
         run: python3 .claude/skills/review-pr/check_prompts.py

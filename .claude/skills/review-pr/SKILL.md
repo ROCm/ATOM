@@ -61,9 +61,10 @@ a card a maintainer posts by hand included. The last round's open findings are i
   rebase-safe) and re-check each finding in `prior.jsonl` at head. `steps.json`'s
   `"priors"` gives every one of its ids a disposition -- `{"disposition": "fixed" |
   "still_open" | "withdrawn", "why"}`, `why` the evidence it is fixed or the reason it is
-  withdrawn -- or `union` refuses it. One still open is carried: the card lists it apart
-  and the next round gets it again; never refile it as a new finding (the verifiers mark
-  a restatement `duplicate_of` its id, and it is carried, not posted twice). From round 4
+  withdrawn -- or `union` refuses it. It decides nothing: it is your evidence for the
+  readers (Step 7.7), whose majority keeps the finding open -- carried, listed apart,
+  counted by its severity -- or closes it. Never refile one as a new finding (the readers
+  mark a restatement `duplicate_of` its id, and it is carried, not posted twice). From round 4
   with an Important finding still open, the card asks the author to reconsider the
   approach.
 - Every round: a finding is in a file of the PR (round 1) or of the delta (later), or
@@ -348,7 +349,9 @@ finding does not ship until its Action holds.
 ## Step 7.7 — Independent refutation
 
 **Readers who have not seen your reasoning vote on every finding**, with the findings
-false until defended. `_panel.py union` numbers them in `$WORK/union.jsonl`. For each
+false until defended. `_panel.py union` numbers them in `$WORK/union.jsonl`, beside the
+last round's open findings (`"prior": true`, with each finder's disposition), which the
+readers decide alike: SURVIVED keeps one open, KILLED closes it. For each
 reader, `_panel.py seat "$WORK" reader-<k>` makes its own directory (the union, the
 diff, the PR, the rules, `prior.jsonl` and the two trees, nothing of yours); spawn the
 readers at once, each given only `prompts/refuter.md` as `VOTER=reader-<k> render.sh
@@ -418,7 +421,7 @@ only what the script and those directories hold.
 
 The card as `_panel.py` renders it (`verdict.json` holds the same, as data):
 ```
-Review: [✅ LGTM — 0 Important, 0 Nit, nothing to fix | ⚠️ NEEDS WORK — <n> Important, <m> Nit | 🔴 BLOCK — <n> Important, <m> Nit | ⏸ NOT VERIFIED — <k> finding(s) held back, none posted][; <j> still open from an earlier round]
+Review: [✅ LGTM — 0 Important, 0 Nit, nothing to fix | ⚠️ NEEDS WORK — <n> Important, <m> Nit | 🔴 BLOCK — <n> Important, <m> Nit | ⏸ NOT VERIFIED — <k> finding(s) held back, none posted][; <j> still open from an earlier round, each counted by its severity]
 
 **[what]**
 
@@ -431,6 +434,9 @@ Panel: [finders, verifier seats, and how many findings were posted, killed, held
 
 **Still open from an earlier round:**
 ⚠️ `file:line` [problem, as that round posted it] [r<round>.<finder>.<n>]
+
+**Closed this round:**
+🔴 `file:line` [problem, as that round posted it] [r<round>.<finder>.<n>] — [the closing reader's why]
 ```
 
 **You run nothing: no build, no test, no benchmark.** The evidence is a run someone else
@@ -478,11 +484,10 @@ Examples of bad findings (too vague, missing action verb):
 
 Fix the source, not the instance: `REVIEW.md` when a failure shape is new, `rules.md`
 when a place to look is missing, a gate when a step can be skipped. The miss itself
-becomes ONE of two things, never both: an eval case in `evals/cases.yaml`, held out --
-nothing the skill ships names its PR, a commit or a `file:line` of it (`check_prompts.py`
-refuses each), and a skill change is kept only if it finds more of those cases without
-new findings on the clean ones (`evals/README.md`) -- or a `rules.md` example by PR,
-which retires it from the evals. Commit: `review-pr: add R[NAME] — [one line]`.
+goes into `evals/cases.yaml`, the regression set of confirmed misses and clean PRs; it
+may also be a `rules.md` example. A skill change must not lower recall on the misses nor
+raise false alarms on the clean PRs (`evals/README.md`).
+Commit: `review-pr: add R[NAME] — [one line]`.
 
 **Nothing new goes in this file.** SKILL.md is budgeted at 505 lines and holds
 only the prose every review needs, with no code fence over 30 lines.

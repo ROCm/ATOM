@@ -333,36 +333,52 @@ Nothing in the review builds, tests or benchmarks the PR: validating a PR means 
 its code, and ROCm/ATOM is public. The card's Validation line says which run it read, or
 that none exists (`NOT RUN — <reason>`), and an action may ask the author for one.
 
-## 2d. Agent sandbox (bubblewrap)
+## 2d. Agent sandbox (bubblewrap, a bounded cgroup scope)
 
-Every finder and verifier runs in its own bubblewrap sandbox (`_sandbox.sh`), and
-`run_one.sh` builds one before any agent starts: a runner that cannot posts nothing and
-reports `env` ("the agent sandbox (bubblewrap) could not be set up"). The box needs:
+Every finder and verifier runs in its own sandbox (`_sandbox.sh`), and `run_one.sh`
+builds one before any agent starts: a runner that cannot posts nothing and reports `env`
+("the agent sandbox (bubblewrap) could not be set up on this runner: <the reason>").
+Each sandbox is bounded as a whole -- memory, the files it writes included, and tasks --
+by a cgroup v2 scope of its own, and `_sandbox_run.py` reads its `memory.max`,
+`memory.swap.max` (0) and `pids.max` back from the kernel before the agent starts: where
+they do not hold it refuses, so **a runner without every item below reviews nothing**. Check each by hand (`preflight.sh`'s `[agent sandbox]` runs the
+same checks):
 
-- `bwrap` (bubblewrap) 0.4 or later on `PATH`;
-- unprivileged user namespaces: `kernel.unprivileged_userns_clone=1` where that sysctl
-  exists, `kernel.apparmor_restrict_unprivileged_userns=0` on Ubuntu 24.04 and later,
-  and, in a container (srdc-24), a seccomp profile that permits `clone`/`unshare` of a
-  user namespace -- Docker's default does not;
-- `prlimit` (util-linux) on `PATH`: each sandbox runs under limits on the processes of
-  the runner's user (`ATOM_SANDBOX_NPROC`, default 4096), its address space
-  (`ATOM_SANDBOX_AS`, default 128 GiB: a JavaScript runtime reserves far more than it
-  uses) and the size of one file it writes (`ATOM_SANDBOX_FSIZE`, default 2 GiB); raise
-  one in the `.env` if the agent cannot start under it;
-- the agent program and its configuration readable inside it. The sandbox sees the
-  system directories (`/usr /bin /sbin /lib* /etc`), the repository, the run's trees and
-  `~/.config/claude-glm` (or `$XDG_CONFIG_HOME/claude-glm`); `$HOME` and `/tmp` are
-  empty and private. An agent installed or configured anywhere else needs
-  `ATOM_SANDBOX_RO` in the `.env`: the paths it must read, space-separated (setting it
-  replaces the claude-glm default, so list that too if it is needed).
+| needs | check | fix |
+|---|---|---|
+| cgroup v2, the unified hierarchy alone | `stat -fc %T /sys/fs/cgroup` prints `cgroup2fs` | boot the host with `systemd.unified_cgroup_hierarchy=1`; a v1 or hybrid host cannot be fixed from inside a container |
+| systemd 249 or later, as the user manager of the runner's user | `systemctl --version` (first line); `systemctl --user show-environment` answers | a newer distribution, with a user D-Bus (`dbus-user-session` on Debian and Ubuntu); the runner's `.env` needs `XDG_RUNTIME_DIR=/run/user/<uid>` so `systemd-run --user` finds the manager |
+| that manager delegated the memory and pids controllers | `cat /sys/fs/cgroup/user.slice/user-$(id -u).slice/user@$(id -u).service/cgroup.controllers` lists `memory` and `pids` | systemd 249+ delegates both by default; otherwise a `user@.service` drop-in with `Delegate=memory pids` |
+| linger, so that manager runs with no login session (the runner is a service) | `loginctl show-user "$(id -un)" -p Linger` prints `Linger=yes` (or `/var/lib/systemd/linger/<user>` exists) | `sudo loginctl enable-linger <user>` |
+| `bwrap` (bubblewrap) 0.4 or later, `unshare` and `prlimit` (util-linux), `systemd-run` on `PATH` | `bwrap --version; unshare --version; prlimit --version; systemd-run --version` | install them |
+| unprivileged user namespaces | `unshare -Urm true` succeeds | `kernel.unprivileged_userns_clone=1` where that sysctl exists; `kernel.apparmor_restrict_unprivileged_userns=0` on Ubuntu 24.04 and later; in a container, a seccomp profile that permits `clone`/`unshare` of a user namespace (Docker's default does not) |
+
+A Docker container (srdc-24) meets the cgroup rows only on a cgroup v2 host and with a
+systemd user manager running inside it, which a plain `docker run` does not have; a box
+that does not meet them fails `preflight.sh` and every review, by design.
+
+The limits, each a `.env` variable: memory of the whole sandbox, the agent's tmpfs
+included (`ATOM_SANDBOX_MEMORY`, default 8 GiB); its tasks (`ATOM_SANDBOX_TASKS`,
+default 1024); the one tmpfs that holds everything it can write -- its `/tmp`, its
+`$HOME` and its own directory, copied in before and back after (`ATOM_SANDBOX_FS`,
+default 2 GiB); and, per process, address space (`ATOM_SANDBOX_AS`, default 128 GiB: a
+JavaScript runtime reserves far more than it uses) and the size of one file
+(`ATOM_SANDBOX_FSIZE`, default 2 GiB). Raise one if the agent cannot start under it.
+
+The agent program and its configuration must be readable inside it. The sandbox sees
+the system directories (`/usr /bin /sbin /lib* /etc`), the repository, the run's trees
+and `~/.config/claude-glm` (or `$XDG_CONFIG_HOME/claude-glm`); `$HOME` and `/tmp` are
+empty and private. An agent installed or configured anywhere else needs
+`ATOM_SANDBOX_RO` in the `.env`: the paths it must read, space-separated (setting it
+replaces the claude-glm default, so list that too if it is needed).
 
 `preflight.sh`'s `[agent sandbox]` builds the same sandbox and starts each configured
 agent in it (`--version`); `run_one.sh` does the same before any agent runs, and a
-runner where one cannot start reports `env`. Verified on a development box (bubblewrap 0.4.0, Linux 5.10);
-**not yet on srdc-24 or box308** -- run preflight there before the first review.
+runner where one cannot start reports `env`.
 
 What an agent can reach, and cannot: it writes only its own directory (and its private
-`/tmp` and `$HOME`, gone when it ends); it reads no bot token, `~/.git-credentials`, gh
+`/tmp` and `$HOME`, gone when it ends), all three in one tmpfs of `ATOM_SANDBOX_FS`
+bytes, and with everything it starts it stays inside its scope's memory and task limits; it reads no bot token, `~/.git-credentials`, gh
 login, runner `.env` or runner credential, and its environment holds only the model
 backend's variables, locale, proxy and `PATH` -- plus, in a live review, the run's
 read-only job token (`ATOM_AGENT_GH_TOKEN`) for the CI runs and PR state K1 and K5

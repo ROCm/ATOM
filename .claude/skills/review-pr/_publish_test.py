@@ -14,7 +14,9 @@
   4. Identity: the token must be ATOM_BOT_LOGIN's account, per GitHub, before anything
      is opened, and it reaches curl on stdin, never on its command line.
   5. "Already posted" is decided from GitHub's structured fields of the bot's own
-     reviews and comments, every page of them; nobody else's text decides it.
+     reviews, every page of them; no text decides it. What cannot be read -- the PR's
+     state, a page of its reviews, a review's threads twice -- posts nothing, exits
+     non-zero and leaves the status _notify.py reports.
 
 What is posted comes from verdict.json, which _panel.py writes; card.md is the archive.
 Nothing here touches the network: _api and _graphql are the fake's in every test.
@@ -89,6 +91,8 @@ class FakeGitHub:
         self.open_answer = {"id": 5, "node_id": "PRR_5"}
         self.submit_answer = {"html_url": "https://github.com/x/pull/9999#review-5"}
         self.added, self.lost, self.unreadable, self.flaky = [], set(), set(), set()
+        # Read-backs that do not come back, the first n of them.
+        self.readback_fails = 0
 
     def page(self, rows, path):
         base, query = path.split("?")
@@ -127,10 +131,20 @@ class FakeGitHub:
         return {"login": self.login}
 
     def graphql(self, query, variables):
-        if "path" not in variables:  # the review's threads, read back
+        if "path" not in variables:  # the review's threads, read back, 100 a page
             self.calls.append(("READBACK", variables["review"], variables))
+            if self.readback_fails:
+                self.readback_fails -= 1
+                return None
             nodes = [a for a in self.added if variables["review"] == a["review"]]
-            return {"data": {"node": {"comments": {"nodes": nodes}}}}
+            start = int(variables["after"] or 0)
+            more = start + 100 < len(nodes)
+            info = {
+                "hasNextPage": more,
+                "endCursor": str(start + 100) if more else None,
+            }
+            page = {"nodes": nodes[start : start + 100], "pageInfo": info}
+            return {"data": {"node": {"comments": page}}}
         self.calls.append(("GRAPHQL", variables["path"], variables))
         if variables["review"] != self.open_answer["node_id"]:
             return {"data": None, "errors": [{"type": "NOT_FOUND", "path": ["node"]}]}
@@ -266,6 +280,35 @@ def test_an_error_that_is_not_a_refusal_is_read_back_too(report, gh):
     _, body = post(gh)
     assert len(gh.added) == 1 and "1 finding(s) posted inline" in body
     assert body.count("_FLYDSL_USE_HERD") == 1
+
+
+def test_the_read_back_reads_every_page_of_the_reviews_threads(report, gh):
+    """The thread whose answer was lost is the review's 151st: it is found on the
+    second page, so it is inline and not in the summary too."""
+    other = {"review": "PRR_5", "path": "x.py", "line": 1, "body": "other"}
+    gh.added = [dict(other, line=i) for i in range(1, 151)]
+    gh.lost = {("atom/model_ops/moe.py", 23)}
+    _, body = post(gh)
+    assert "1 finding(s) posted inline" in body
+    assert body.count("_FLYDSL_USE_HERD") == 1
+    assert [c[2]["after"] for c in gh.calls if c[0] == "READBACK"] == [None, "100"]
+
+
+def test_a_read_back_that_does_not_come_back_is_asked_again(report, gh):
+    gh.lost, gh.readback_fails = {("atom/model_ops/moe.py", 23)}, 1
+    _, body = post(gh)
+    assert "1 finding(s) posted inline" in body
+    assert body.count("_FLYDSL_USE_HERD") == 1
+
+
+def test_a_thread_nobody_can_place_submits_nothing(report, gh, capsys):
+    """Its answer lost and both read-backs too: whether it is inline is unknown, so
+    neither the summary nor the review goes up -- nothing posted twice, or half."""
+    gh.lost, gh.readback_fails = {("atom/model_ops/moe.py", 23)}, 2
+    assert _publish.main(["9999", "--post"]) == 1
+    assert not [c for c in gh.calls if c[1] == "pulls/9999/reviews/5/events"]
+    assert ("DELETE", "pulls/9999/reviews/5", None) in gh.calls
+    assert "nothing was submitted" in capsys.readouterr().out
 
 
 def test_a_lost_answer_for_a_thread_never_added_goes_in_the_summary(report, gh):
@@ -482,6 +525,25 @@ def test_the_token_reaches_curl_on_stdin_not_its_command_line(monkeypatch):
     assert "@-" in seen["cmd"] and seen["input"] == "Authorization: token ghp_SECRET\n"
 
 
+def test_a_body_reaches_curl_in_a_file_not_its_command_line(monkeypatch):
+    """A review's body is the PR author's words and the whole card: on curl's command
+    line any process listing shows it, and a long one passes the kernel's argv cap."""
+    seen = {}
+
+    def run(cmd, **kw):
+        data = cmd[cmd.index("--data-binary") + 1]
+        seen.update(cmd=cmd, sent=pathlib.Path(data[1:]).read_text(encoding="utf-8"))
+        return subprocess.CompletedProcess(cmd, 0, stdout="{}", stderr="")
+
+    monkeypatch.setattr(_publish.subprocess, "run", run)
+    body = {"event": "COMMENT", "body": "Review: x " + "y" * 300000}
+    _publish._curl(
+        "https://api.github.com/repos/o/r/pulls/1/reviews/5/events", "POST", body
+    )
+    assert not any("Review: x" in a for a in seen["cmd"])
+    assert json.loads(seen["sent"]) == body
+
+
 # ------------------------------------------------------------ what is posted
 
 
@@ -544,31 +606,36 @@ def test_the_bots_review_at_this_head_is_already_posted_on_any_page(report, gh):
     assert _publish.decide("9999")[0] == "POST", "a pending review was never posted"
 
 
-def test_the_bots_comment_with_its_marker_is_already_posted(report, gh):
-    """The bot once posted its card as an issue comment: its own marker there counts."""
-    mark = f"<!-- aiter-bot review pr=9999 head={HEAD} -->"
-    gh.comments = [{"user": {"login": "someone"}, "body": "hi"}] * 120
-    gh.comments.append({"user": {"login": "aiter-bot"}, "body": f"card {mark}"})
-    assert _publish.decide("9999")[0] == "SKIP"
+@pytest.mark.parametrize("who", ["aiter-bot", "stranger", _identity.KNOWN[1]])
+def test_no_text_decides_already_posted(report, gh, who):
+    """A marker is text: in a stranger's review, a former bot login's, or an issue
+    comment by anyone -- the bot's own included -- it does not stop the review. Only
+    the bot's submitted review at this head does, and comments are not read at all."""
+    body = f"<!-- aiter-bot review pr=9999 head={HEAD} -->"
+    gh.comments = [{"user": {"login": who}, "body": body}]
+    if who != "aiter-bot":
+        gh.reviews = [bot_review(1, "COMMENTED", login=who, body=body)]
+    assert _publish.decide("9999")[0] == "POST"
+    assert not [c for c in gh.calls if c[1].startswith("issues/")]
 
 
-@pytest.mark.parametrize("where", ["review", "comment"])
-def test_a_marker_anyone_else_types_is_not_posted(report, gh, where):
-    """The forged-marker attack: a stranger's review or comment that carries the bot's
-    marker for this head, or a former bot login's, does not stop the review."""
-    for who in ("stranger", _identity.KNOWN[1]):
-        body = f"<!-- aiter-bot review pr=9999 head={HEAD} -->"
-        if where == "review":
-            gh.reviews = [bot_review(1, "COMMENTED", login=who, body=body)]
-        else:
-            gh.comments = [{"user": {"login": who}, "body": body}]
-        assert _publish.decide("9999")[0] == "POST"
-
-
-def test_a_list_that_cannot_be_read_counts_as_posted(report, gh):
-    """Fail closed: a page that does not come back never posts a second review."""
-    gh.unreadable = {"issues/9999/comments"}
-    assert _publish.decide("9999")[0] == "SKIP"
+@pytest.mark.parametrize("broken", ["reviews", "pull"])
+def test_what_cannot_be_read_posts_nothing_and_is_reported(
+    report, gh, broken, tmp_path, monkeypatch, capsys
+):
+    """A page of the reviews, or the PR's state, that does not come back: nobody can
+    say whether this head was posted or the PR is open, so nothing is posted, the step
+    fails, and the status file tells _notify.py why."""
+    monkeypatch.setenv("GITHUB_WORKSPACE", str(tmp_path))
+    if broken == "reviews":
+        gh.unreadable = {"pulls/9999/reviews"}
+    else:
+        gh.pull = {"message": "Server Error"}
+    assert _publish.main(["9999", "--post"]) == 1
+    assert gh.writes() == []
+    status = (tmp_path / ".atom-review-status").read_text(encoding="utf-8")
+    assert status.startswith("flow\t_publish.py posted nothing: #9999: ")
+    assert "posted nothing" in status and "❌" in capsys.readouterr().out
 
 
 def test_the_summary_lists_what_is_still_open_apart(report, gh):

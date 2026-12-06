@@ -13,8 +13,10 @@ where each finding lands:
    and refuses any other (an error on the mutation itself); a refused finding goes in
    the summary instead, with a permalink to its line. An answer that is neither -- no
    answer, or none GitHub would give -- is not taken for a refusal: the review's own
-   threads are read back, and the finding is inline exactly when one of them is it, so
-   nothing is posted twice. A finding at the base tip (a K3 caller the base gained)
+   threads are read back, every page, and the finding is inline exactly when one of them
+   is it. A read-back that does not come back is asked once more; when that one does
+   not either, nothing is submitted (step 3), so no finding is both a thread and in the
+   summary. A finding at the base tip (a K3 caller the base gained)
    and the PR text are never threads: the summary carries them, the former linked at
    the base tip. Findings still open from an earlier round are listed in the summary,
    apart from the new ones;
@@ -33,16 +35,21 @@ had exited, sandboxed, before the gate ran, and none of them could write the rep
 
 Rules:
   - no verdict.json        -> SKIP: _panel.py's gate did not run
+  - PR state unreadable    -> FAIL: GitHub did not say whether it is open
   - PR merged or closed    -> SKIP: a follow-up is not a PR review
-  - already posted         -> SKIP: a review by the bot's login at this head (GitHub's
-                              author and commit_id), or an issue comment the bot wrote
-                              that carries its marker for this head; every page read
+  - reviews unreadable     -> FAIL: a page of the PR's reviews did not come back, so
+                              nobody can say whether this head was posted
+  - already posted         -> SKIP: a submitted review by the bot's login at this head
+                              (GitHub's author, state and commit_id), every page read
   - otherwise              -> POST, 🔴 BLOCK too (with a warning annotation)
-Nobody else's text decides "already posted": a marker anyone can type is not one.
+Nobody's text decides "already posted", the bot's own included: only those fields do. A
+FAIL, and a post that fails, exit non-zero and leave the workflow's status file
+(.atom-review-status, class `flow`) for _notify.py, which tells the owner.
 The token is ATOM_BOT_TOKEN, else the github.com password in the git credential store
 ATOM_BOT_TOKEN_FILE names; it must belong to ATOM_BOT_LOGIN's account (_identity),
 checked with GitHub before anything is posted, and it reaches curl on stdin, never on
-its command line. Dry run by default; --post posts.
+its command line; a request's body reaches curl in a file, never on its command line
+either. Dry run by default; --post posts.
 
 The review summary ends with the marker, then the hidden block:
   <!-- <bot-login> review pr=<pr> head=<sha> -->
@@ -54,6 +61,7 @@ import os
 import pathlib
 import subprocess
 import sys
+import tempfile
 import urllib.parse
 
 import _identity
@@ -79,11 +87,17 @@ mutation($review: ID!, $path: String!, $line: Int!, $body: String!) {
     thread { id }
   }
 }"""
-# The threads a review holds, read back when GitHub's answer to adding one was lost.
+# The threads a review holds, a page at a time, read back when GitHub's answer to adding
+# one was lost.
 THREADS = """
-query($review: ID!) {
+query($review: ID!, $after: String) {
   node(id: $review) {
-    ... on PullRequestReview { comments(first: 100) { nodes { path line body } } }
+    ... on PullRequestReview {
+      comments(first: 100, after: $after) {
+        nodes { path line body }
+        pageInfo { hasNextPage endCursor }
+      }
+    }
   }
 }"""
 # Where GitHub puts its refusal of the mutation: an error on that field.
@@ -105,16 +119,21 @@ TOK = _token()
 
 def _curl(url, method, body, accept="application/vnd.github+json"):
     """GitHub's answer, parsed, or None. The token is a header curl reads from stdin
-    (`-H @-`), so no process listing shows it."""
+    (`-H @-`), so no process listing shows it; the body is a file curl reads, so no
+    listing shows that either."""
     cmd = ["curl", "-s", "-m", "25", "-X", method, "-H", f"Accept: {accept}"]
     cmd += ["-H", "@-"]
-    if body is not None:
-        cmd += ["-H", "Content-Type: application/json", "-d", json.dumps(body)]
     auth = f"Authorization: token {TOK}\n" if TOK else ""
     try:
-        out = subprocess.run(
-            [*cmd, url], input=auth, capture_output=True, text=True, check=False
-        ).stdout
+        with tempfile.NamedTemporaryFile("w", suffix=".json", encoding="utf-8") as fh:
+            if body is not None:
+                json.dump(body, fh)
+                fh.flush()
+                cmd += ["-H", "Content-Type: application/json"]
+                cmd += ["--data-binary", f"@{fh.name}"]
+            out = subprocess.run(
+                [*cmd, url], input=auth, capture_output=True, text=True, check=False
+            ).stdout
         return json.loads(out or "null")
     except (ValueError, OSError):
         return None
@@ -194,7 +213,7 @@ def clause(finding):
 def build_body(pr, v, inline, loose):
     """The review summary: the verdict and its lines, an index of the findings on
     threads, every other finding in full with its permalink, the findings still open
-    from an earlier round, the marker, the block."""
+    from an earlier round and those closed this round, the marker, the block."""
     head = [v["review"], f"**{v['what']}**"]
     lines = [v.get("coverage"), v.get("scope"), v["validation"], *v.get("notes", [])]
     head += [x for x in lines if x]
@@ -217,6 +236,8 @@ def build_body(pr, v, inline, loose):
     shown = ["\n\n".join(x for x in (f["text"], permalink(f)) if x) for f in loose]
     if v.get("still_open"):
         tail.append("\n".join([_panel.STILL_OPEN, *v["still_open"]]))
+    if v.get("closed"):
+        tail.append("\n".join([_panel.CLOSED, *v["closed"]]))
     tail.append(f"<!-- {marker(pr, v['head'])} -->")
     if v.get("carry"):
         # Last, so the next round finds it after its one marker (_panel.carried).
@@ -261,7 +282,7 @@ def plan(pr, v):
 
 
 def marker(pr, sha):
-    """What the bot writes in a review it posts, and once wrote in an issue comment."""
+    """The line the bot writes in a review it posts, for a reader; nothing reads it."""
     return f"{BOT} review pr={pr} head={sha}"
 
 
@@ -273,22 +294,19 @@ def by_bot(row):
 
 def already_posted(pr, sha):
     """Whether the bot already posted for this head: a submitted review it wrote on this
-    commit (GitHub's author and commit_id), or an issue comment it wrote with its marker
-    for this head (as it once posted). Every page of both is read; one that cannot be
-    read counts as posted, so an unreadable list never posts a review twice."""
-    reviews, comments = _pages(f"pulls/{pr}/reviews"), _pages(f"issues/{pr}/comments")
-    if reviews is None or comments is None:
-        return True
-    if any(
+    commit (GitHub's author, state and commit_id), every page read; None when a page
+    cannot be read, which says neither."""
+    reviews = _pages(f"pulls/{pr}/reviews")
+    if reviews is None:
+        return None
+    return any(
         by_bot(r) and r.get("commit_id") == sha and r.get("state") != "PENDING"
         for r in reviews
-    ):
-        return True
-    return any(by_bot(c) and marker(pr, sha) in (c.get("body") or "") for c in comments)
+    )
 
 
 def decide(pr):
-    """-> (action, reason). action in POST | SKIP."""
+    """-> (action, reason). action in POST | SKIP | FAIL."""
     v = verdict(pr)
     if v is None:
         return "SKIP", (
@@ -296,13 +314,19 @@ def decide(pr):
             "run_one first; only _panel.py's gate writes it)"
         )
     pull = _api(f"pulls/{pr}")
-    if isinstance(pull, dict) and (
-        pull.get("merged_at") or pull.get("state") != "open"
-    ):
-        state = "merged" if pull.get("merged_at") else pull.get("state")
+    if not isinstance(pull, dict) or not isinstance(pull.get("state"), str):
+        return "FAIL", f"GitHub did not say whether PR #{pr} is open: {str(pull)[:200]}"
+    if pull.get("merged_at") or pull["state"] != "open":
+        state = "merged" if pull.get("merged_at") else pull["state"]
         return "SKIP", f"PR already {state} (a follow-up is not a PR review)"
-    if already_posted(pr, v["head"]):
-        return "SKIP", f"head {v['head'][:9]} already posted by {BOT}, or unreadable"
+    posted = already_posted(pr, v["head"])
+    if posted is None:
+        return "FAIL", (
+            f"a page of PR #{pr}'s reviews could not be read, so whether {BOT} already "
+            f"posted at head {v['head'][:9]} is unknown; nothing is posted"
+        )
+    if posted:
+        return "SKIP", f"head {v['head'][:9]} already posted by {BOT}"
     return "POST", "postable"
 
 
@@ -322,10 +346,15 @@ def identity_ok():
     )
 
 
+class Unknown(Exception):
+    """GitHub's answer to adding a thread was lost, and so were two read-backs."""
+
+
 def add_thread(review_node, finding):
     """True when the finding is a thread of the review on its line: GitHub took it, or
     -- its answer lost -- the review's threads, read back, hold it. A refusal (GitHub's
-    error on the mutation) is False."""
+    error on the mutation) is False. Unknown when neither the answer nor a read-back,
+    asked twice, comes back."""
     r = _graphql(
         THREAD,
         {
@@ -343,19 +372,37 @@ def add_thread(review_node, finding):
         isinstance(e, dict) and e.get("path") == REFUSED for e in errors
     ):
         return False
-    return holds(review_node, finding)
+    for _ in range(2):
+        held = holds(review_node, finding)
+        if held is not None:
+            return held
+    raise Unknown(f"{finding['file']}:{finding['line']}")
 
 
 def holds(review_node, finding):
-    """Whether the review's threads, read back, include this finding at its line."""
-    r = _graphql(THREADS, {"review": review_node})
-    node = ((r or {}).get("data") or {}).get("node") if isinstance(r, dict) else None
-    nodes = ((node or {}).get("comments") or {}).get("nodes") or []
+    """Whether the review's threads, read back page by page, include this finding at
+    its line; None when a page does not come back."""
     want = (finding["file"], finding["line"], finding["text"])
-    return any(
-        isinstance(c, dict) and (c.get("path"), c.get("line"), c.get("body")) == want
-        for c in nodes
-    )
+    after = None
+    while True:
+        r = _graphql(THREADS, {"review": review_node, "after": after})
+        data = r.get("data") if isinstance(r, dict) else None
+        node = data.get("node") if isinstance(data, dict) else None
+        page = node.get("comments") if isinstance(node, dict) else None
+        if not isinstance(page, dict) or not isinstance(page.get("nodes"), list):
+            return None
+        if any(
+            isinstance(c, dict)
+            and (c.get("path"), c.get("line"), c.get("body")) == want
+            for c in page["nodes"]
+        ):
+            return True
+        more = page.get("pageInfo") or {}
+        if not more.get("hasNextPage"):
+            return False
+        after = more.get("endCursor")
+        if not isinstance(after, str):
+            return None
 
 
 def drop_pending(pr):
@@ -386,6 +433,12 @@ def do_post(pr, v):
             f"pulls/{pr}/reviews/{rid}/events",
             method="POST",
             body={"event": "COMMENT", "body": body},
+        )
+    except Unknown as exc:
+        return False, (
+            f"GitHub's answer to the thread at {exc} was lost and two read-backs of the "
+            "review did not come back: it may or may not be inline, so nothing was "
+            "submitted"
         )
     finally:
         if not (isinstance(submitted, dict) and submitted.get("html_url")):
@@ -419,11 +472,14 @@ def main(argv):
     for pr in a.prs:
         action, reason = decide(pr)
         v = verdict(pr)
-        if action == "POST" and a.post:
+        if action == "FAIL":
+            print(f"  #{pr}: ❌ {reason}")
+            failed.append((pr, reason))
+        elif action == "POST" and a.post:
             ok, info = do_post(pr, v)
             print(f"  #{pr}: POST -> {'✅ ' + info if ok else '❌ ' + info}")
             if not ok:
-                failed.append(pr)
+                failed.append((pr, info))
             elif severity(v) == "high":
                 print(
                     f"::warning title={BOT} HIGH RISK::PR #{pr} — review flags HIGH "
@@ -434,10 +490,23 @@ def main(argv):
         if a.payload and v is not None:
             print(json.dumps(plan(pr, v), indent=2, ensure_ascii=False))
     if failed:
-        # Non-zero, or a refused review is indistinguishable from one that went up.
-        print(f"  ❌ failed to post: {failed}")
+        # Non-zero, or a refused review is indistinguishable from one that went up; and
+        # the status file, so _notify.py tells the owner why.
+        print(f"  ❌ failed to post: {[pr for pr, _ in failed]}")
+        report_failure("; ".join(f"#{pr}: {why}" for pr, why in failed))
         return 1
     return 0
+
+
+def report_failure(why):
+    """The workflow's status file (.atom-review-status, as run_one.sh writes it), for
+    _notify.py's step after this one: class `flow`, the reason. Only in a workflow
+    (GITHUB_WORKSPACE set); by hand the line above says it."""
+    workspace = os.environ.get("GITHUB_WORKSPACE")
+    if workspace:
+        path = pathlib.Path(workspace) / ".atom-review-status"
+        line = " ".join(why.split())  # one line: _notify.py reads `<class>\t<message>`
+        path.write_text(f"flow\t_publish.py posted nothing: {line}\n", encoding="utf-8")
 
 
 if __name__ == "__main__":

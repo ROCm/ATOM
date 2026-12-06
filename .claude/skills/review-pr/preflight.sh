@@ -7,31 +7,20 @@
 set -uo pipefail
 S="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"   # the review-pr skill dir
 ok=0; bad=0
+. "$S/_run_lib.sh"   # preflight_prompts, and the sandbox _sandbox.sh builds
 chk() { if eval "$2" >/dev/null 2>&1; then echo "  ✅ $1"; ok=$((ok+1)); else echo "  ❌ $1 — $3"; bad=$((bad+1)); fi; }
 
 echo "=== atom-review-bot runner preflight (user=$(whoami)) ==="
 
 echo "[skill scripts present]"
-for s in fetch.sh triage.py _scope.py render.sh run_one.sh _collect.py _publish.py _notify.py _panel.py _atom_triage.py _asof.py _sandbox.sh; do
+for s in fetch.sh _fetch_lib.sh triage.py _scope.py render.sh run_one.sh _run_lib.sh _collect.py _publish.py _notify.py _panel.py _atom_triage.py _asof.py _sandbox.sh _sandbox_run.py _sandbox_reaped.py; do
   chk "$s present" "[ -f '$S/$s' ]" "missing $S/$s"
 done
 
 echo "[check_prompts]"
 # Drift is two of check_prompts' checks; naming them all "drift" sends the reader to
 # regenerate files that were never the problem. Print what it said.
-# >>> preflight-prompt-gate (selftest extracts and runs this block verbatim)
-if _cp="$(python3 "$S/check_prompts.py" 2>&1)"; then echo "  ✅ check_prompts.py passes (prompts verbatim, guards wired)"; ok=$((ok+1));
-else
-  # Same fallback as run_one.sh's prompt-gate. A refusal with no output at all, or with
-  # only blank lines (`raise SystemExit(7)`), used to print "refused:" and then nothing --
-  # the empty reason this change exists to remove, one file over.
-  _why="$(printf '%s\n' "$_cp" | grep -m3 '^❌' || true)"
-  [ -n "$_why" ] || _why="$(printf '%s\n' "$_cp" | grep -v '^$' | tail -3 || true)"
-  echo "  ❌ check_prompts.py refused:"
-  printf '%s\n' "${_why:-no output; run it by hand}" | sed 's/^/     /'
-  bad=$((bad+1))
-fi
-# <<< preflight-prompt-gate
+preflight_prompts "$S"
 
 echo "[tooling guards]"
 st=$(bash "$S/selftest.sh" 2>&1); st_rc=$?
@@ -76,20 +65,36 @@ else
 fi
 
 echo "[agent sandbox]"
-# run_one.sh refuses to start an agent outside its sandbox (_sandbox.sh), so a box that
-# cannot build one runs no review at all. Build one here, as run_one does, and start each
-# configured agent inside it: an agent installed or configured outside the system
-# directories needs ATOM_SANDBOX_RO (RUNNER-SETUP.md 'Agent sandbox').
+# run_one.sh refuses to start an agent outside its sandbox (_sandbox.sh), and refuses a
+# sandbox its cgroup does not bound (_sandbox_run.py), so a box that fails any line here
+# runs no review at all (RUNNER-SETUP.md 'Agent sandbox'). After bwrap, four lines are
+# what the bound needs, each checked the way RUNNER-SETUP.md says to check it by hand;
+# then one is built, as run_one does, and each configured agent started inside it: an
+# agent installed or configured outside the system directories needs ATOM_SANDBOX_RO.
+_uid=$(id -u)
+_userd="/sys/fs/cgroup/user.slice/user-$_uid.slice/user@$_uid.service"
 chk "bwrap available ($(bwrap --version 2>/dev/null || echo none))" "command -v bwrap" \
     "install bubblewrap (>= 0.4): every finder and verifier runs in its own bwrap sandbox"
+chk "cgroup v2 unified hierarchy (stat -fc %T /sys/fs/cgroup: $(stat -fc %T /sys/fs/cgroup 2>/dev/null))" \
+    '[ "$(stat -fc %T /sys/fs/cgroup)" = cgroup2fs ]' \
+    "this box mounts cgroup v1, where no unprivileged sandbox can be bounded: boot the host with systemd.unified_cgroup_hierarchy=1"
+chk "a systemd user manager answers ($(systemctl --version 2>/dev/null | head -1); 249 or later)" \
+    "systemctl --user show-environment" \
+    "no user manager for $(id -un): enable linger (below), and give the runner XDG_RUNTIME_DIR=/run/user/$_uid in its .env"
+chk "the user manager is delegated memory and pids ($_userd/cgroup.controllers)" \
+    "grep -qw memory '$_userd/cgroup.controllers' && grep -qw pids '$_userd/cgroup.controllers'" \
+    "systemd 249 or later delegates both to user@.service by default; an older one, or a drop-in without Delegate=memory pids, does not"
+chk "linger is on for $(id -un) (/var/lib/systemd/linger/$(id -un))" \
+    "[ -e '/var/lib/systemd/linger/$(id -un)' ]" \
+    "sudo loginctl enable-linger $(id -un): the runner runs outside any login session, and only linger keeps its user manager up"
 _sbx_dir=$(mktemp -d)
-if . "$S/_sandbox.sh" && sandbox_env; then
+if sandbox_env; then
   sandbox_argv "$_sbx_dir" "$(git -C "$S" rev-parse --show-toplevel)" 60
-  chk "a sandbox opens (user, pid and mount namespaces)" '"${SBX[@]}" true 3>/dev/null' \
-      "bwrap or prlimit cannot build it: a path in ATOM_SANDBOX_RO does not exist, or unprivileged user namespaces are off (kernel.unprivileged_userns_clone=1; AppArmor's apparmor_restrict_unprivileged_userns=0; a container needs a seccomp profile that permits them) -- run the SBX line of _sandbox.sh by hand to see bwrap's own message"
+  chk "a bounded sandbox opens (its cgroup scope, user, pid and mount namespaces)" '"${SBX[@]}" true 3>/dev/null' \
+      "run the SBX line of _sandbox.sh by hand to see why: the cgroup line above, systemd-run, unshare (unprivileged user namespaces: kernel.unprivileged_userns_clone=1; AppArmor's apparmor_restrict_unprivileged_userns=0; a container needs a seccomp profile that permits them), or bwrap (a path in ATOM_SANDBOX_RO that does not exist)"
   for _a in "${ATOM_REVIEW_AGENT:-claude-glm}" ${ATOM_REVIEW_REFUTER_AGENT:+"$ATOM_REVIEW_REFUTER_AGENT"}; do
     chk "agent starts inside the sandbox ($_a --version)" '"${SBX[@]}" "$_a" --version 3>/dev/null' \
-        "$_a does not start in the sandbox: bind where it is installed and configured with ATOM_SANDBOX_RO, or raise ATOM_SANDBOX_AS / ATOM_SANDBOX_NPROC"
+        "$_a does not start in the sandbox: bind where it is installed and configured with ATOM_SANDBOX_RO, or raise ATOM_SANDBOX_MEMORY / ATOM_SANDBOX_TASKS / ATOM_SANDBOX_AS"
   done
 else
   echo "  ❌ the sandbox has no environment to start from (HOME unset or /)"; bad=$((bad+1))

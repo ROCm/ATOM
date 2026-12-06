@@ -231,11 +231,10 @@ def prior_open(meta, rows):
     """The open findings the newest of this skill's reviews carried, each with an id;
     [] when that review carries no valid block (never an older review's list)."""
     posted = mine(meta, rows)
-    if not posted or posted[-1][1] is None:
-        return []
+    newest = posted[-1][1] if posted else None
     return [
         f
-        for f in posted[-1][1]["open"]
+        for f in (newest or {}).get("open", [])
         if isinstance(f, dict) and _panel.text(f.get("id"))
     ]
 

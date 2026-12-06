@@ -35,7 +35,7 @@ the PR's current head is not kept.
 Commits need no filter, but the repository holding them does: fetch.sh gives the
 agents a repository (`$WORK/repo`) with only the objects the head, that base tip and
 the heads of the kept reviews reach, and the skill as it ships (shipped(): without its
-eval cases, its tests and its reports).
+regression set, its tests and its reports).
 """
 
 import datetime
@@ -90,7 +90,7 @@ def body_at(record, limit):
     if total == 0:
         return record["body"], "never edited"
     if total > EDIT_PAGE or len(nodes) != total:
-        return None, f"withheld: {total} edits, more than one page"
+        return None, f"withheld: {total} edits, {len(nodes)} of them read"
     # Newest first, as the API lists them.
     for node in nodes:
         if (when(node.get("createdAt")) or limit + 1) <= limit:
@@ -196,8 +196,8 @@ def save(path, data):
     pathlib.Path(path).write_text(json.dumps(data), encoding="utf-8")
 
 
-# What a replay does not copy of the skill: its eval cases and archived reports, and its
-# tests, which may name an eval case (check_prompts.py scans the rest).
+# What a replay does not copy of the skill: the regression set and archived reports, and
+# its tests: none is part of the reviewer.
 NOT_SHIPPED_DIRS = ("evals", "reports", "testdata", "__pycache__")
 
 
