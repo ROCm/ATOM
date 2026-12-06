@@ -1070,7 +1070,7 @@ class DSparkProposer(Drafter):
         # the same buffers the capture reads.
         assert fused == (stage is not None), "the fused route always stages"
         if fused:
-            # Everything below for a non-MLA block, in one launch (MiniMax-M3.1).
+            # Everything below for a non-MLA block, in one launch.
             published, self._alloc_published = self._alloc_published, 0
             fv = self.runner.forward_vars
             block_tables = self._block_tables(running_bs)

@@ -7,7 +7,7 @@
 TP-sharded vocab with T `_markov_step_atomic` launches, T all-gathers of a
 packed ``(value, id)`` word per row and a closing `_markov_last_atomic`: 2T + 1
 launches, each short, so the block is launch- and collective-latency bound at
-decode batch sizes (MiniMax-M3.1 TP4, T = 7: ~120 us of a ~11 ms step at 8
+decode batch sizes (TP4, T = 7: ~120 us of a ~11 ms step at 8
 requests). This kernel runs the same block in one launch:
 
 * Every workgroup owns one ``BLOCK_V``-wide tile of this rank's vocab shard and

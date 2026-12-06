@@ -1172,7 +1172,7 @@ def fused_allreduce_gemma_rms_norm(
     norm: GemmaRMSNorm,
     reduced: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    """MiniMax-M3 helper for delayed TP all-reduce followed by Gemma RMSNorm.
+    """Delayed TP all-reduce followed by Gemma RMSNorm.
     ``reduced``: the input is already all-reduced (TP MegaMoE)."""
     if get_tensor_model_parallel_world_size() > 1 and not reduced:
         return tensor_model_parallel_fused_allreduce_rmsnorm(
@@ -1194,7 +1194,7 @@ def fused_allreduce_gemma_rms_norm_quant(
     *,
     reduced: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-    """MiniMax-M3 helper for AR + Gemma RMSNorm + quant: (values, scales,
+    """AR + Gemma RMSNorm + quant: (values, scales,
     residual). ``(quant_type, quant_dtype)`` as aiter's fused op takes them:
     ``"per_token"`` FP8 (the default, one scale a row), or ``"per_1x32"`` with
     ``torch.float8_e4m3fn``, MXFP8 (row-major group-32 E8M0 scales).
@@ -1292,8 +1292,8 @@ def fused_allreduce_gemma_rms_norm_mxfp8_served(linear: nn.Module) -> bool:
     """`fused_ar_mxfp8_served` for ``linear``: it reads native E4M3FN with
     row-major group-32 E8M0 scales (`fused_allreduce_gemma_rms_norm_mxfp8_supported`'s
     linear checks). For a caller whose linear has no other MXFP8 input path
-    that this would displace (the DSpark draft's layers; MiniMax-M3.1's target
-    QKV keeps its own chain on gfx950)."""
+    that this would displace (e.g. a DSpark draft's layers; a target QKV with its
+    own fused chain keeps that chain)."""
     return (
         fused_ar_mxfp8_served()
         and linear.native_a8_group_rows is not None
