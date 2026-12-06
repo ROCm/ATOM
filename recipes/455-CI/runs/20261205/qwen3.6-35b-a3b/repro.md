@@ -1,4 +1,4 @@
-# Qwen3.6-35B-A3B: the 455-CI recipe's server flags give garbage output; plain TP1 / TP4 are correct (455-CI 2026-12-05)
+# Qwen3.6-35B-A3B: `--block-size 128` gives garbage output on ATOM main; without it the recipe's server hangs in warmup (455-CI 2026-12-05)
 
 ## Environment
 - Image: `rocm/fw-bringup-mlperf:gfx1250-atom-ci455-20261205` (digest `sha256:fe8e84f5c6919227a64b24c94e0bd0a685516e90546777fa1ad4f73543e4a36e`), ROCm 10.2; ATOM `main@533f817ed`, aiter `main@e161aeea8`
@@ -44,6 +44,20 @@ GSM8K, 3-shot `local-completions`, flexible-extract / strict-match, one run each
 
 - TP1 is correct. Its low scores at the default 256 tokens are truncation: Qwen3.6 writes an empty `<think></think>` and a longer chain than Qwen3.5, and one of four probe answers ended exactly at token 256. The recipe's GSM8K now sets `max_gen_toks=2048`.
 - Plain TP4 is correct too, so ATOM main serves Qwen3.6 on 4 GPUs. The recipe's command is what breaks it: garbage for both weight builds, both KV dtypes, with or without DP attention, with or without aiter's custom all-reduce, and with none of the recipe's environment variables. So the cause is in its flags (MTP 3, `--block-size 128`, `--level 0`, the capture sizes, the batch and chunk sizes, `--max-model-len 262144`). Plain TP4 with MTP 3 is correct (0.8666 / 0.9416), so MTP is not it either.
-- Next: add the recipe's remaining flags to the plain TP4 + MTP command one at a time (`--block-size 128`, `--level 0`, `--attn-prefill-chunk-size 16384`, `--max-num-batched-tokens 16384`, the capture sizes, `--max-model-len 262144` with `--max-num-seqs 20`) and run GSM8K after each; then fix the recipe or report the flag's bug.
+- Follow-up on 2026-12-06 (e15-06, weights B, bf16 KV, `max_gen_toks=2048`): one recipe flag at a time on plain TP4 + MTP 3:
+
+  | Added flag | GSM8K |
+  |---|---|
+  | none | 0.8666 / 0.9416 |
+  | `--attn-prefill-chunk-size 16384` | 0.8643 / 0.9416 |
+  | `--max-num-batched-tokens 16384` | 0.8719 / 0.9287 |
+  | `--max-model-len 262144 --max-num-seqs 20` | 0.8704 / 0.9378 |
+  | `--cudagraph-capture-sizes "[1,2,3,4,5,6,7,8,12,16,20]" --max-num-seqs 20` | 0.8628 / 0.9348 |
+  | `--level 0` | 0.8544 / 0.9287 |
+  | **`--block-size 128`** | **0.0121 / 0.0015** |
+
+  So `--block-size 128` alone breaks the output. The likely mechanism is the one in ROCm/ATOM#2842 (open, 446 commits behind main, conflicts in 10 engine files): GDN PAGE checkpoint images share block ids with KV, released units keep the image bytes, and masked lanes of paged attention read them (block 0 above all) as fp8 K/V, about 1 byte in 128 a NaN. ROCm/aiter#7836 (bound the 2D gathered page ids, open) alone does not fix it: the full recipe with #7836 and #9220 mounted still gives 0.0023 / 0.0008.
+- The full recipe without `--block-size 128` (DP4, fp8 KV + #9220, all its variables) did not start: warmup hung for 25 minutes (all four GPUs at 100%, VRAM 9%, memory activity 0, the DP workers spinning at about 88% CPU, no dmesg errors), snapshot in `hang_snapshot.txt` of that run on e15-06 (not in the repo). `docker stop` freed the GPUs cleanly.
+- Next: find which recipe setting hangs warmup at the default block size (DP attention, fp8 FlyDSL decode, or a variable), and get ROCm/ATOM#2842 (or an equivalent fix) onto main so `--block-size 128` works.
 - The original MLPerf image (`rocm/fw-bringup-mlperf:gfx1250-atom-qwen-20261121`, its official c64 environment and `serve_ep.sh dp`, weights A) gives GSM8K 0.276 / 0.298 with `max_gen_toks=2048`, finishing 1319 questions in 36 s. Its own check is the inline workflow accuracy of the agentic run (gate 0.5586), so it is no GSM8K reference either.
 - At TP4, `--max-model-len 262144` with the default `--max-num-seqs` fails at startup: the per-request state cache (3.93 GB for 512 slots) exceeds the KV budget at `--gpu-memory-utilization 0.90`. The plain TP4 run uses `--max-model-len 32768 --max-num-seqs 64`.
