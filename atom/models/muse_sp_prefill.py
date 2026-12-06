@@ -332,6 +332,37 @@ class _TpComm:
         """Per-rank ``[padded, ...]`` partial sums -> this rank's summed ``[rows, ...]``."""
         return self.group.reduce_scatter_tensor(x.contiguous(), use_custom=True, dim=0)
 
+    def _ca(self):
+        dc = getattr(self.group, "device_communicator", None)
+        return getattr(dc, "ca_comm", None)
+
+    def rs_input(self, shape, dtype):
+        """A view of the custom collectives' registered IPC pool that the producer of the reduce-scatter input can
+        write straight into (no staging copy), or None where the pool / kernel cannot take ``shape``. The view is
+        valid until the next collective that stages through the pool: write it, then call
+        ``reduce_scatter_registered``."""
+        try:
+            ca = self._ca()
+            if ca is None or ca.disabled:
+                return None
+            nbytes = dtype.itemsize
+            for d in shape:
+                nbytes *= int(d)
+            if nbytes > ca._pool["input"].max_size:
+                return None
+            view = ca.input_buffer(tuple(shape), dtype)
+            return view if ca.should_custom_rs(view, 0) else None
+        except Exception:  # noqa: BLE001 - the staged path is always available
+            return None
+
+    def reduce_scatter_registered(self, view: torch.Tensor) -> torch.Tensor:
+        """``reduce_scatter`` of a ``rs_input`` view the producer has filled."""
+        out = view.new_empty(
+            (view.shape[0] // self.group.world_size,) + tuple(view.shape[1:])
+        )
+        self._ca().reduce_scatter(view, out, 0, registered=True)
+        return out
+
 
 # ── model glue ─────────────────────────────────────────────────────────────
 
@@ -390,6 +421,67 @@ def _fused_layer(model, layer) -> bool:
     )
 
 
+_EXPERTS = []
+
+
+def _experts():
+    """The MXFP4 expert module, or None where it cannot be imported (no FlyDSL: CPU tests, other chips)."""
+    if not _EXPERTS:
+        try:
+            from atom.models import muse_prefill_experts
+
+            _EXPERTS.append(muse_prefill_experts)
+        except Exception as exc:  # noqa: BLE001 - logged once on rank 0
+            _EXPERTS.append(None)
+            _announce(
+                f"MXFP4 expert path unavailable ({type(exc).__name__}: {exc}); layers use the bf16-gather path"
+            )
+    return _EXPERTS[0]
+
+
+def _experts_combine(mlp, proj, ids, scores, k, t, sp, comm, fused, fused_route):
+    """The expert section on the bf16 gather: top-k expansion, top-1 slot experts, combine."""
+    pre_norm = mlp.pre_expert_norm
+    if fused:
+        # gather the pre-norm projection; one kernel norms it and folds it top_k-fold
+        slots = torch.ops.muse_fused.pre_expert_norm_expand(
+            comm.all_gather(proj)[:t], pre_norm.effective_weight, pre_norm.eps, k
+        )
+    else:
+        _rows_dynamic(proj)
+        hx = _c(_pre_expert_norm)(proj, pre_norm.effective_weight, pre_norm.eps)
+        slots = comm.all_gather(hx)[:t].repeat_interleave(k, dim=0)
+    # ── gather the routing: every rank's experts see all rows
+    routing = torch.cat([ids.to(torch.int32), scores.float().view(torch.int32)], dim=1)
+    routing_all = comm.all_gather(routing)[:t]
+    ids_all = routing_all[:, :k]
+    scores_all = routing_all[:, k:].contiguous().view(torch.float32)
+    # ── experts of this rank + combine (as MuseSparkMoE.forward); the fused route
+    # hands the experts int32 ids, the stock path float ones
+    y = mlp.experts(
+        slots, ids_all.reshape(-1, 1) if fused_route else ids_all.reshape(-1, 1).float()
+    )
+    del slots
+    w_post = mlp.post_expert_norm
+    if fused:
+        from atom.models.muse_fused_flydsl import combine_flydsl
+
+        part = y.new_empty((sp.padded, mlp.expert_dim))
+        if sp.padded > t:
+            part[t:].zero_()  # the pad rows join the reduce-scatter as zeros
+        combine_flydsl(
+            y, scores_all, w_post.effective_weight, mlp.post_norm_eps, out=part[:t]
+        )
+    else:
+        y = y.view(t, k, mlp.expert_dim)
+        _rows_dynamic(y, scores_all)
+        part = sp.pad(
+            _c(_combine)(y, scores_all, w_post.effective_weight, mlp.post_norm_eps)
+        )
+    del y
+    return part
+
+
 def layer_tail(model, layers, i, o, stream, sp: SeqShard, comm):
     """One layer from this rank's heads' attention output ``o`` ``[t, heads_local * head_dim]``
     to the next layer's attention input (the final-norm output after the last layer).
@@ -434,46 +526,48 @@ def layer_tail(model, layers, i, o, stream, sp: SeqShard, comm):
     scores, ids = mlp._route(ffn_in)
     proj = mlp.pre_expert_proj(ffn_in)
     k = mlp.top_k
-    pre_norm = mlp.pre_expert_norm
-    if fused:
-        # gather the pre-norm projection; one kernel norms it and folds it top_k-fold
-        slots = torch.ops.muse_fused.pre_expert_norm_expand(
-            comm.all_gather(proj)[:t], pre_norm.effective_weight, pre_norm.eps, k
+    in_pool = False
+    experts = _experts() if fused else None
+    if (
+        experts is not None
+        and t <= experts.MAX_ROWS
+        and experts.supported(mlp, sp.world, sp.rank)
+    ):
+        # Norm + MXFP4-quantize this rank's rows, ONE gather of [fp4 | scales | ids | scores], the experts on the
+        # prequantized rows (top-8 routes, per-slot output), a combine that skips the slots of other ranks' experts.
+        pk_all = comm.all_gather(experts.pack(mlp, proj, ids, scores))
+        y, scores_all, ids_all = experts.run(mlp, pk_all, t)
+        del pk_all
+        w_post = mlp.post_expert_norm
+        # the combine writes the reduce-scatter input straight into the registered IPC pool when it can
+        part = (
+            comm.rs_input((sp.padded, mlp.expert_dim), y.dtype)
+            if hasattr(comm, "rs_input")
+            else None
         )
-    else:
-        _rows_dynamic(proj)
-        hx = _c(_pre_expert_norm)(proj, pre_norm.effective_weight, pre_norm.eps)
-        slots = comm.all_gather(hx)[:t].repeat_interleave(k, dim=0)
-    # ── gather the routing: every rank's experts see all rows
-    routing = torch.cat([ids.to(torch.int32), scores.float().view(torch.int32)], dim=1)
-    routing_all = comm.all_gather(routing)[:t]
-    ids_all = routing_all[:, :k]
-    scores_all = routing_all[:, k:].contiguous().view(torch.float32)
-    # ── experts of this rank + combine (as MuseSparkMoE.forward); the fused route
-    # hands the experts int32 ids, the stock path float ones
-    y = mlp.experts(
-        slots, ids_all.reshape(-1, 1) if fused_route else ids_all.reshape(-1, 1).float()
-    )
-    del slots
-    w_post = mlp.post_expert_norm
-    if fused:
-        from atom.models.muse_fused_flydsl import combine_flydsl
-
-        part = y.new_empty((sp.padded, mlp.expert_dim))
+        in_pool = part is not None
+        if part is None:
+            part = y.new_empty((sp.padded, mlp.expert_dim))
         if sp.padded > t:
             part[t:].zero_()  # the pad rows join the reduce-scatter as zeros
-        combine_flydsl(
-            y, scores_all, w_post.effective_weight, mlp.post_norm_eps, out=part[:t]
+        experts.combine_masked(
+            y,
+            scores_all,
+            ids_all,
+            sp.rank * experts.LOCAL_EXPERTS,
+            w_post.effective_weight,
+            mlp.post_norm_eps,
+            part[:t],
         )
+        del y
     else:
-        y = y.view(t, k, mlp.expert_dim)
-        _rows_dynamic(y, scores_all)
-        part = sp.pad(
-            _c(_combine)(y, scores_all, w_post.effective_weight, mlp.post_norm_eps)
+        part = _experts_combine(
+            mlp, proj, ids, scores, k, t, sp, comm, fused, fused_route
         )
-    del y
     # ── reduce-scatter back to the owner rows, post_expert_proj, FFN boundary
-    ffn_out = mlp.post_expert_proj(comm.reduce_scatter(part))
+    ffn_out = mlp.post_expert_proj(
+        comm.reduce_scatter_registered(part) if in_pool else comm.reduce_scatter(part)
+    )
     post_ln = layer.post_feedforward_layernorm
     gate2 = layer.post_feedforward_residual_gate
     nxt = model.norm if last else layers[i + 1].input_layernorm
