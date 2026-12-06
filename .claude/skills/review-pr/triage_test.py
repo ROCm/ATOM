@@ -189,6 +189,46 @@ def test_an_import_the_base_already_had_is_not_new(tmp_path):
     assert "UNRESOLVED" not in got and "checked 0 first-party import(s)" in got
 
 
+def test_a_renamed_files_imports_are_read_against_its_source(tmp_path):
+    """hostile22 I3: a rename's merge-base blob is its source's (scope.json `from`):
+    the imports it carried over are none the PR adds; the one its edit adds is."""
+    body = "import atom.gone\n" + "".join(f"x{i} = {i}\n" for i in range(20))
+    base = {**PKG, "atom/old.py": body}
+    head = {**PKG, "atom/new.py": body + "from atom.a import nope\n"}
+    _, scope, merged = scope_of(tmp_path, base, head)
+    assert scope["files"]["atom/new.py"]["from"] == "atom/old.py"
+    got = triage.render_symbols(scope, {"merged_tree": merged})
+    assert "checked 1 first-party import(s)" in got
+    assert "'nope' is bound neither" in got and "atom.gone" not in got
+
+
+def test_read_scope_refuses_a_from_that_disagrees_with_the_status(tmp_path):
+    """`from` is a rename's or copy's source and nothing else's: a record with one on
+    another status, or a rename without one, is no record _scope.record writes."""
+    change = {"additions": 1, "binary": False, "review-depth": "unspecified"}
+    for status, source in (("M", "a.py"), ("R", None), ("R", 3)):
+        kept = {
+            "files": {"b.py": dict(change, status=status, **{"from": source})},
+            "root": str(tmp_path),
+            "head": None,
+        }
+        (tmp_path / "scope.json").write_text(json.dumps(kept), encoding="utf-8")
+        with pytest.raises(triage._scope.ScopeError):
+            triage.read_scope(tmp_path / "scope.json")
+    kept["files"]["b.py"].update(status="R", **{"from": "a.py"})
+    (tmp_path / "scope.json").write_text(json.dumps(kept), encoding="utf-8")
+    assert triage.read_scope(tmp_path / "scope.json") == kept
+
+
+def test_a_rename_derives_the_families_of_its_source_too():
+    """A product module renamed to a .md is no prose-only diff: derive reads a rename
+    by its source and its destination (_atom_triage.change_kinds)."""
+    moved = {"docs/x.md": {"added": 0, "status": "R", "from": "atom/model_ops/moe.py"}}
+    got = [name for name, _ in triage.derive(moved)]
+    assert triage.TEXT_ONLY.name not in got
+    assert {"tier2-shared-op", "product-code"} <= set(got)
+
+
 def test_a_module_the_pr_adds_resolves_and_a_syntax_error_is_not_checked(tmp_path):
     head = {
         **PKG,
@@ -786,7 +826,7 @@ def test_a_module_in_a_submodule_is_not_checked_never_unresolved(tmp_path):
     scoped_pr.git(root, "commit", "-q", "-m", "head")
     head = scoped_pr.git(root, "rev-parse", "HEAD").decode().strip()
     tree = scoped_pr.git(root, "rev-parse", "HEAD^{tree}").decode().strip()
-    change = {"status": "A", "additions": 1, "deletions": 0}
+    change = {"status": "A", "additions": 1, "deletions": 0, "from": None}
     scope = {
         "root": str(root),
         "head": head,

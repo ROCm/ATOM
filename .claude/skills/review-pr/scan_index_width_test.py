@@ -150,6 +150,40 @@ def test_only_the_lines_the_pr_adds_are_reported(tmp_path):
     assert found(scan_json(scope_json)) == [("k.py", 10)]
 
 
+def test_a_kernel_line_the_pr_replaces_is_reported(tmp_path):
+    """A modified line (difflib's `replace`, not an insert) is a line the PR adds
+    (hostile22 N2)."""
+    base = KERNEL.replace(b"idx * stride", b"idx + stride")
+    scope_json = record(tmp_path, {b"k.py": base}, {b"k.py": KERNEL})
+    files = json.loads(scope_json.read_text(encoding="ascii"))["files"]
+    assert files["k.py"]["status"] == "M"
+    assert found(scan_json(scope_json)) == [("k.py", KERNEL_LINE)]
+
+
+def test_a_renamed_file_reports_only_the_lines_its_edit_adds(tmp_path):
+    """A rename's base blob is its source's (scope.json `from`), so only the lines the
+    edit adds are scanned (hostile22 I3: every line of the file was)."""
+    edit = b"    tl.load(ptr + idx * idx)\n"
+    scope_json = record(
+        tmp_path, {b"old.py": KERNEL}, {b"old.py": None, b"new.py": KERNEL + edit}
+    )
+    files = json.loads(scope_json.read_text(encoding="ascii"))["files"]
+    assert (files["new.py"]["status"], files["new.py"]["from"]) == ("R", "old.py")
+    assert files["new.py"]["additions"] == 1
+    assert found(scan_json(scope_json)) == [("new.py", KERNEL_LINE + 1)]
+
+
+def test_a_pure_rename_reports_nothing(tmp_path):
+    """A file moved unedited adds no line, so the scan reports none of its lines."""
+    scope_json = record(
+        tmp_path, {b"old.py": KERNEL}, {b"old.py": None, b"new.py": KERNEL}
+    )
+    files = json.loads(scope_json.read_text(encoding="ascii"))["files"]
+    assert files["new.py"]["status"] == "R" and files["new.py"]["additions"] == 0
+    payload = scan_json(scope_json)
+    assert payload["candidates"] == [] and payload["unscanned"] == []
+
+
 def test_a_non_utf8_line_keeps_the_line_numbers(tmp_path):
     head = b"# -*- coding: latin-1 -*-\nname = '\xe9'\n" + KERNEL
     scope_json = record(tmp_path, {b"README": b"x\n"}, {b"k.py": head})

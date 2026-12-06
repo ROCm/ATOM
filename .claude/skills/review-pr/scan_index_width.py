@@ -94,23 +94,28 @@ def added_lines(base, head):
 
 
 def python_files(record):
-    """[(path, status)] of scope.json's `files` that the PR leaves at its head (every
+    """[(path, change)] of scope.json's `files` that the PR leaves at its head (every
     status but git's `D`) and that _atom_triage.kind places in its `python` area."""
     return [
-        (path, change["status"])
+        (path, change)
         for path, change in sorted(record["files"].items())
         if change["status"] != "D" and "python" in _atom_triage.kind(path).areas
     ]
 
 
-def images(record, path, status):
+def images(record, path, change):
     """(head bytes, base bytes, None), or (None, None, why not scanned): the head blob
-    at scope.json's head, and the base blob at its merge base (empty for a file the PR
-    adds, or one the merge base holds no regular file at)."""
+    at scope.json's head, and the base blob at its merge base -- a rename's at the path
+    it was made from (_scope.base_path) -- empty for a file the PR adds, or one the
+    merge base holds no regular file at."""
     root, head, mbase = record["root"], record["head"], record["merge_base"]
     try:
         post = _scope.blob(root, head, path)
-        base = None if status == "A" else _scope.blob(root, mbase, path)
+        base = (
+            None
+            if change["status"] == "A"
+            else _scope.blob(root, mbase, _scope.base_path(path, change))
+        )
     except _scope.ScopeError as exc:
         return None, None, f"git could not read it: {exc}"
     if post is None:
@@ -429,8 +434,8 @@ def scan_files(record):
         why = "scope.json names no files: git could not list the PR's files"
         return {}, {}, [{"path": "(every file)", "reason": why}]
     hits, untyped, unscanned = {}, {}, []
-    for path, status in python_files(record):
-        post, base, reason = images(record, path, status)
+    for path, change in python_files(record):
+        post, base, reason = images(record, path, change)
         if post is None:
             unscanned.append({"path": path, "reason": reason})
             continue

@@ -43,7 +43,10 @@ CHANGE_FIELDS = {
     "status": (str,),
     "binary": (bool,),
     _scope.REVIEW_DEPTH: (str,),
+    "from": (str, type(None)),
 }
+# git's status letters whose record names a source path (scope.json `from`).
+TWO_PATHS = frozenset("RC")
 
 
 def read_scope(scope_path):
@@ -62,6 +65,11 @@ def read_scope(scope_path):
             isinstance(change.get(f, ()), t) for f, t in CHANGE_FIELDS.items()
         ):
             raise _scope.ScopeError(f"scope.json `files` {path!r} is no file record")
+        if (change["from"] is not None) != (change["status"] in TWO_PATHS):
+            raise _scope.ScopeError(
+                f"scope.json `files` {path!r}: a `from` with status "
+                f"{change['status']!r} (a rename or copy has one, nothing else does)"
+            )
     return kept
 
 
@@ -69,9 +77,9 @@ def scoped_files(scope_path):
     """`rules`' input: the PR's files as _scope.py recorded them (scope.json `files`,
     git's own list, read from `-z` output), each with its added-line count (git's
     numstat), status letter (`--raw`), whether git reads it as binary (numstat's
-    `-`) and its `review-depth` attribute (_scope.depth_attrs), as read_scope checked
-    them; None when git could not name them. A name with a space,
-    or one git quotes, is as it is."""
+    `-`), its `review-depth` attribute (_scope.depth_attrs) and the path a rename was
+    made from (`from`), as read_scope checked them; None when git could not name them.
+    A name with a space, or one git quotes, is as it is."""
     kept = read_scope(scope_path)
     if kept["files"] is None:
         return None
@@ -83,6 +91,7 @@ def scoped_files(scope_path):
                 "status": change["status"],
                 "binary": change["binary"],
                 "review_depth": change[_scope.REVIEW_DEPTH],
+                "from": change["from"],
             },
         )
         for path, change in kept["files"].items()
@@ -138,7 +147,9 @@ def coverage_text(files):
     # of three source files and nine test files is three files of review surface, and
     # counting the nine would flag exactly the PRs that are best covered.
     code = {
-        path: f for path, f in files.items() if _atom_triage.kind(path).type != "test"
+        path: f
+        for path, f in files.items()
+        if any(k.type != "test" for k in _atom_triage.change_kinds(path, f))
     }
     nf = len(code)
     na = sum(f["added"] for f in code.values())
@@ -303,10 +314,12 @@ def _holds(fact, got):
 
 def fires(family, files, kinds, facts):
     """Whether `family` is derived for the PR's `files` ({path: change}), whose kinds
-    are `kinds` ({path: Kind}) and content facts `facts` (content_facts)."""
+    are `kinds` ({path: its Kinds}, _atom_triage.change_kinds: a rename counts by its
+    source and its destination) and content facts `facts` (content_facts)."""
     counted = {
         k.top if family.per_top else path
-        for path, k in kinds.items()
+        for path, ks in kinds.items()
+        for k in ks
         if k.type in family.types
         and (family.area is None or family.area in k.areas)
         and not family.unless & k.areas
@@ -341,11 +354,14 @@ def content_facts(files, source):
     With no `source` -- no tree to read -- every product Python file is None: a family
     that needs an import is included, never dropped, and it counts toward depth."""
     out = {}
-    for path in files:
-        k = _atom_triage.kind(path)
-        if k.type != "product":
+    for path, change in files.items():
+        # A rename by its source and its destination alike (change_kinds).
+        product = [
+            k for k in _atom_triage.change_kinds(path, change) if k.type == "product"
+        ]
+        if not product:
             continue
-        if "python" not in k.areas:
+        if not any("python" in k.areas for k in product):
             out[path] = frozenset()
             continue
         data = source(path) if source else None
@@ -362,8 +378,8 @@ def derive(files, title="", facts=None):
     and NEW_FILE's where it adds a file, else every FAMILIES row the paths' kinds and
     content facts (content_facts; None: none read, so every product Python file is
     unparsed) derive, in table order."""
-    kinds = {p: _atom_triage.kind(p) for p in files}
-    if _atom_triage.text_only(list(files)):
+    kinds = {p: _atom_triage.change_kinds(p, c) for p, c in files.items()}
+    if _atom_triage.text_only(_atom_triage.named_paths(files)):
         rows = [TEXT_ONLY] + ([NEW_FILE] if fires(NEW_FILE, files, kinds, {}) else [])
         return [(f.name, f.rules) for f in rows]
     facts = content_facts(files, None) if facts is None else facts
@@ -707,7 +723,9 @@ def sweep(scope, merged_tree):
             skipped.append((path, "no regular file at head that parses as Python"))
             continue
         read += 1
-        for node in new_imports(tree, _parsed(base.source(path))):
+        # A rename's imports at the merge base are its source's (_scope.base_path).
+        was = _parsed(base.source(_scope.base_path(path, change)))
+        for node in new_imports(tree, was):
             state, whys = check_import(path, node, merged)
             text = ast.unparse(node)
             bad += [(path, text, why) for why in whys]
@@ -789,7 +807,11 @@ def rules_mode(title, facts, scope_path):
     depth = _atom_triage.depth(files, content)
     print(coverage_line(files))
     print(f"  depth: {depth[0]} -- {depth[1]}")
-    areas = {p: _atom_triage.kind(p).areas for p in files}
+    # A rename's tier is the stricter of its source's and its destination's.
+    areas = {
+        p: frozenset().union(*(k.areas for k in _atom_triage.change_kinds(p, c)))
+        for p, c in files.items()
+    }
     tiers = {
         p: "TIER1" if "tier1" in a else "TIER2" if "tier2" in a else "TIER3"
         for p, a in areas.items()

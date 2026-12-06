@@ -46,8 +46,9 @@ longer fetchable, it reviews the whole diff. The Scope line says which.
 
 The PR's files are git's: `--raw --numstat -z` names every path as
 git stores it, a space or a non-ASCII byte included. scope.json carries that list
-(`files`: path -> status, additions, deletions, whether git reads it as binary, and its
-`review-depth` attribute at the merge base), and it is the run's one list of the
+(`files`: path -> status, additions, deletions, whether git reads it as binary, its
+`review-depth` attribute at the merge base, and `from`, the merge base's path a rename
+was made from), and it is the run's one list of the
 PR's files: triage.py gives each of them its tier and reads its lines and blobs from
 git (entry, blob), fetch.sh's head_images writes their head blobs (head-images), and _panel.py
 takes a finding's file scope from it. facts() reads pr.diff through `git apply --numstat
@@ -172,21 +173,23 @@ def numstat(raw):
 
 
 def changes(raw):
-    """{path: (status letter, additions, deletions, binary)} from ONE `git diff --raw
-    --numstat -z`: its raw records first (`:<modes> <oids> <status>`, then the path, or a
-    rename's or copy's source and destination), then its numstat records, so a path's
-    status and counts come from one rename detection. A path in one part and not the
-    other is ScopeError."""
+    """{path: (status letter, additions, deletions, binary, source)} from ONE `git diff
+    --raw --numstat -z`: its raw records first (`:<modes> <oids> <status>`, then the
+    path, or a rename's or copy's source and destination), then its numstat records, so
+    a path's status and counts come from one rename detection. `source` is the path a
+    rename or copy was made from (the record's first path), None for any other change.
+    A path in one part and not the other is ScopeError."""
     f, i, status = fields(raw), 0, {}
     while i < len(f) and f[i].startswith(":"):
         letter = f[i].split(" ")[4][0]
-        two = letter in "RC"
-        status[f[i + 2] if two else f[i + 1]] = letter
-        i += 3 if two else 2
+        if letter in "RC":
+            status[f[i + 2]], i = (letter, f[i + 1]), i + 3
+        else:
+            status[f[i + 1]], i = (letter, None), i + 2
     counts = numstat_fields(f[i:])
     if set(counts) != set(status):
         raise ScopeError("git diff --raw --numstat named different paths in its parts")
-    return {p: (status[p], *counts[p]) for p in counts}
+    return {p: (status[p][0], *counts[p], status[p][1]) for p in counts}
 
 
 def depth_attrs(root, rev, paths):
@@ -222,6 +225,12 @@ def blob(root, rev, path):
     return git(root, "cat-file", "blob", found[2])
 
 
+def base_path(path, change):
+    """Where the merge base holds what scope.json's `change` to `path` changed: the path
+    a rename or copy was made from (`from`), else `path` itself."""
+    return path if change["from"] is None else change["from"]
+
+
 def historical(meta):
     """Whether this review reads the PR at an earlier head (_asof.py's `asOf`)."""
     return bool(meta.get("asOf"))
@@ -245,14 +254,14 @@ def read_meta(work):
 def disagreements(ours, read, github):
     """Where pr.diff (`read`) or GitHub's rows (unless None) differ from git's."""
     bad = [
-        f"{p}: pr.diff has {read.get(p)}" for p in ours if read.get(p) != ours[p][1:]
+        f"{p}: pr.diff has {read.get(p)}" for p in ours if read.get(p) != ours[p][1:4]
     ]
     bad += [f"{p}: only in pr.diff" for p in read if p not in ours]
     if github is None:
         return bad
     for row in github:
         path = row.get("filename")
-        want = ours.get(path, (None, None, None, None))[:3]
+        want = ours.get(path, (None, None, None))[:3]
         seen = (row.get("status"), row.get("additions"), row.get("deletions"))
         same_status = seen[0] in GITHUB_STATUS.get(want[0], ())
         if not same_status or seen[1:] != want[1:]:
@@ -263,7 +272,7 @@ def disagreements(ours, read, github):
 
 
 def facts(work, root):
-    """(head, merge base, {path: (status, additions, deletions, binary)},
+    """(head, merge base, {path: (status, additions, deletions, binary, source)},
     disagreements)."""
     work = pathlib.Path(work)
     meta, github = read_meta(work)
@@ -574,7 +583,8 @@ def record(work, root):
         "delta": delta,
         # The PR's files as git names them (None when git could not say): the one list
         # triage.py tiers and _panel.py scopes findings by, each with whether git reads
-        # it as binary and its review-depth attribute (depth_attrs).
+        # it as binary, its review-depth attribute (depth_attrs) and, for a rename or
+        # copy, the path at the merge base it was made from (`from`; None otherwise).
         "files": (
             {
                 p: {
@@ -583,8 +593,9 @@ def record(work, root):
                     "deletions": d,
                     "binary": b,
                     REVIEW_DEPTH: attrs[p],
+                    "from": src,
                 }
-                for p, (st, a, d, b) in sorted(found[2].items())
+                for p, (st, a, d, b, src) in sorted(found[2].items())
             }
             if known
             else None

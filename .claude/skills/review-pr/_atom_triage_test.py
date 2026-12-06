@@ -452,13 +452,57 @@ def test_the_counts_are_gits_numstat_a_rename_included(tmp_path):
     git(root, "commit", "-qam", "head")
     head = git(root, "rev-parse", "HEAD").decode().strip()
     change = {"status": "R", "additions": 1, "deletions": 0, "binary": False}
-    files = {"atom/new.py": dict(change, **{"review-depth": "unspecified"})}
+    files = {
+        "atom/new.py": dict(
+            change, **{"review-depth": "unspecified", "from": "atom/old.py"}
+        )
+    }
     kept = {"files": files, "root": str(root), "merge_base": base, "head": head}
     (tmp_path / "scope.json").write_text(json.dumps(kept), encoding="utf-8")
     got = triage.scoped_files(tmp_path / "scope.json")
-    want = {"added": 1, "status": "R", "binary": False, "review_depth": "unspecified"}
+    want = {
+        "added": 1,
+        "status": "R",
+        "binary": False,
+        "review_depth": "unspecified",
+        "from": "atom/old.py",
+    }
     assert got == {"atom/new.py": want}
     assert triage.coverage_text(got).startswith("1 files / 1 added lines")
+
+
+def test_a_backbone_file_moved_out_of_product_scope_is_read_by_its_source(tmp_path):
+    """hostile22 I3: a rename is classified by its source and its destination, the
+    stricter taken. A Tier-2 module moved under tests/ unedited (git: a rename, nothing
+    added) is still a change to that module: Deep by its area and by what `ast` reads in
+    it, TIER2, its families, counted as code, and runtime evidence REQUIRED."""
+    body = "import triton\n" + "".join(
+        f"def f{j}(x):\n    return x + {j}\n" for j in range(20)
+    )
+    source, dest = "atom/model_engine/scheduler.py", "tests/scheduler_helpers.py"
+    work = scoped_pr.scoped_trees(tmp_path, {source: body}, {dest: body})
+    scope = json.loads((work / "scope.json").read_text(encoding="utf-8"))
+    change = scope["files"][dest]
+    assert (change["status"], change["additions"], change["from"]) == ("R", 0, source)
+    rules = json.loads((work / "rules.json").read_text(encoding="utf-8"))
+    assert rules["depth"] == "Deep"
+    assert rules["depth_why"] == f"imports triton: {dest}; tier2: {dest}"
+    assert rules["coverage"].startswith("1 files / 0 added lines")
+    assert rules["tiers"] == {dest: "TIER2"}
+    assert {"tier2-shared-op", "product-code"} <= set(rules["families"])
+    facts, lines = _atom_triage.validation(scope["files"])
+    assert facts["required"] and facts["runtime_paths"] == [dest]
+    assert lines[0] == "validation triage: REQUIRED (product, test)"
+
+
+def test_a_product_module_moved_under_tests_is_standard_not_quick():
+    """No Deep reason, but its source is product code: Standard, never Quick."""
+    moved = {"added": 1, "status": "R", "from": "atom/utils/x.py"}
+    path = "tests/x_helpers.py"
+    got = _atom_triage.depth({path: moved}, {path: frozenset()})
+    assert got == ("Standard", "product code, 1 added lines")
+    edited = dict(moved, status="M", **{"from": None})
+    assert _atom_triage.depth({path: edited}, {})[0] == "Quick"
 
 
 def test_no_file_list_from_git_is_no_tier_and_every_rule(tmp_path):

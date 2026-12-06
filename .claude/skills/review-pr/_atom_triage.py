@@ -227,6 +227,27 @@ def kind(path):
     return Kind(_type(path), areas, parts[0])
 
 
+def change_paths(path, change):
+    """The paths the PR's change to `path` (a scope.json `files` entry, or
+    triage.scoped_files') is classified by: `path`, and for a rename or copy the merge
+    base's path it was made from (`from`). A product or backbone file moved out of
+    product scope is still a change to that file, so every reader classifies a change
+    by both and takes the stricter: a family, a depth reason, a tier or a runtime path
+    either of them derives is derived."""
+    source = change.get("from")
+    return (path,) if source is None else (path, source)
+
+
+def change_kinds(path, change):
+    """The Kind of each of change_paths."""
+    return tuple(kind(p) for p in change_paths(path, change))
+
+
+def named_paths(files):
+    """Every path the PR's `files` ({path: change}) are classified by (change_paths)."""
+    return [p for path, change in files.items() for p in change_paths(path, change)]
+
+
 def text_only(paths):
     """True for a non-empty diff with no code file in it."""
     return bool(paths) and all(kind(p).type == "prose" for p in paths)
@@ -253,21 +274,23 @@ def deep_reasons(files, facts):
     """
     out = {}
     for path in sorted(files):
-        k = kind(path)
-        if k.type != "product":
-            continue
         got = facts.get(path, frozenset())
-        reasons = [a for a in DEEP_AREAS if a in k.areas]
-        if "python" in k.areas:
-            if got is None:
-                reasons.append("unparsed Python")
-            else:
-                reasons += [f"imports {f}" for f in DEEP_FACTS if f in got]
-        elif not is_data(files[path]):
-            # A binary change has no line in the diff the reviewer reads: named so.
-            binary = files[path].get("binary") is True
-            reasons.append("binary, unread" if binary else "not Python")
-        for r in reasons:
+        reasons = []
+        # A rename by its source and its destination alike (change_kinds).
+        for k in change_kinds(path, files[path]):
+            if k.type != "product":
+                continue
+            reasons += [a for a in DEEP_AREAS if a in k.areas]
+            if "python" in k.areas:
+                if got is None:
+                    reasons.append("unparsed Python")
+                else:
+                    reasons += [f"imports {f}" for f in DEEP_FACTS if f in got]
+            elif not is_data(files[path]):
+                # A binary change has no line in the diff the reviewer reads: named so.
+                binary = files[path].get("binary") is True
+                reasons.append("binary, unread" if binary else "not Python")
+        for r in dict.fromkeys(reasons):
             out.setdefault(r, []).append(path)
     return out
 
@@ -286,7 +309,7 @@ def depth(files, facts):
         )
     if added > DEEP_ADDED:
         return "Deep", f"{added} added lines (over {DEEP_ADDED})"
-    if not changes_product_code(files):
+    if not changes_product_code(named_paths(files)):
         return "Quick", f"no product code, {added} added lines"
     return "Standard", f"product code, {added} added lines"
 
@@ -368,8 +391,10 @@ def validation(files):
     scope.json's (git's list), None when git could not name them: then the requirement
     is decided as for runtime code."""
     paths = sorted(files or ())
-    kinds = sorted({kind(p).type for p in paths})
-    runtime_paths = [p for p in paths if kind(p).type in RUNTIME]
+    types = {p: {k.type for k in change_kinds(p, files[p])} for p in paths}
+    kinds = sorted(set().union(*types.values()))
+    # A rename is runtime surface when its source or its destination is (change_kinds).
+    runtime_paths = [p for p in paths if types[p] & set(RUNTIME)]
     required = bool(runtime_paths) or files is None
     added = {p for p, c in (files or {}).items() if c["status"] == "A"}
     target, basis, blocker = pick_target(required, paths, added)

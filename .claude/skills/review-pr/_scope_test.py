@@ -174,6 +174,7 @@ def test_scope_json_carries_gits_file_list(pr):
     kept = json.loads((work / _scope.RECORD).read_text(encoding="utf-8"))
     assert kept["files"] == {
         p: dict(zip(("status", "additions", "deletions", "binary", "review-depth"), v))
+        | {"from": "old.txt" if p == "moved.txt" else None}
         for p, v in {
             "a.py": ("M", 1, 1, False, "unspecified"),
             "gone.py": ("D", 0, 1, False, "unspecified"),
@@ -267,7 +268,8 @@ def test_numstat_reads_a_rename_entry():
 
 def test_changes_reads_raw_and_numstat_records_of_one_diff():
     """`git diff --raw --numstat -z`: a raw record per path (a rename's with its two
-    paths), then a numstat record per path; a path in one part alone is refused."""
+    paths, the first its source), then a numstat record per path; a path in one part
+    alone is refused."""
     raw = (
         b":100644 100644 aaaaaaa bbbbbbb M\x00a.py\x00"
         b":100644 100644 ccccccc ddddddd R087\x00old.txt\x00new.txt\x00"
@@ -275,9 +277,9 @@ def test_changes_reads_raw_and_numstat_records_of_one_diff():
         b"1\t2\ta.py\x003\t0\t\x00old.txt\x00new.txt\x000\t1\tgone.py\x00"
     )
     want = {
-        "a.py": ("M", 1, 2, False),
-        "new.txt": ("R", 3, 0, False),
-        "gone.py": ("D", 0, 1, False),
+        "a.py": ("M", 1, 2, False, None),
+        "new.txt": ("R", 3, 0, False, "old.txt"),
+        "gone.py": ("D", 0, 1, False, None),
     }
     assert _scope.changes(raw) == want
     with pytest.raises(_scope.ScopeError):
@@ -673,7 +675,7 @@ def test_a_renames_status_and_counts_are_read_at_one_attribute_source(tmp_path):
     (work / "pr_meta.json").write_text(json.dumps(meta), encoding="utf-8")
     (work / "pr.diff").write_bytes(_scope.pr_diff(root, meta))
     _head, _mbase, files, bad = _scope.facts(work, root)
-    assert files["k2.cpp"] == ("R", 10, 10, False) and "k.cpp" not in files
+    assert files["k2.cpp"] == ("R", 10, 10, False, "k.cpp") and "k.cpp" not in files
     assert bad == []
 
 
@@ -713,6 +715,7 @@ def test_a_base_that_moved_past_the_fork_is_read_at_the_merge_base(
             "deletions": 0,
             "binary": False,
             _scope.REVIEW_DEPTH: "unspecified",
+            "from": None,
         }
     }
     sensitive = [a for a in calls if ATTRIBUTE_SENSITIVE & set(a)]
