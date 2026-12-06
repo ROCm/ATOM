@@ -56,7 +56,7 @@ from atom.model_ops.linear import (
 from atom.model_ops.moe import FusedMoE, Mxfp4MoEMethod, UnquantizedFusedMoEMethod
 from atom.model_ops.topK import rocm_aiter_grouped_topk
 from atom.model_ops.utils import atom_parameter
-from atom.models import muse_route_ops
+from atom.models import muse_route_ops, muse_sp_prefill
 from atom.models.muse_fused_ops import fused_decision, layers_hooked
 from atom.models.muse_spark_math import (
     muse_logits,
@@ -247,6 +247,21 @@ class MuseRouter(nn.Module):
         return F.linear(x.float(), self.weight)
 
 
+def _qk_prep(q, k, scale, eps, head_dim, dtype):
+    """Per-head weightless RMSNorm of q (times the q scale) and k."""
+
+    def rms(x):
+        return muse_rms(x.reshape(-1, head_dim), None, eps).reshape(x.shape)
+
+    return (rms(q).to(dtype) * scale).contiguous(), rms(k).to(dtype).contiguous()
+
+
+def _out_prep(o, gate, eps, head_dim, dtype):
+    """Per-head weightless RMSNorm of the attention output times ``sigmoid(gate)``."""
+    o = muse_rms(o.reshape(-1, head_dim), None, eps).reshape(o.shape)
+    return o.to(dtype) * torch.sigmoid(gate)
+
+
 class MuseSparkAttention(nn.Module):
     def __init__(self, atom_config: Config, layer_num: int, prefix: str):
         super().__init__()
@@ -286,6 +301,10 @@ class MuseSparkAttention(nn.Module):
             prefix=f"{prefix}.o_proj",
         )
 
+        # Row-sharded prefill (muse_sp_prefill) applies the whole o_proj to each rank's rows.
+        # MuseSparkTextModel.process_weights_after_loading builds the whole weight on all
+        # layers or none, and only when the row-sharded path can run.
+        self.o_proj_full = None
         # Set by MuseSparkTextModel when the fused element-wise kernels apply.
         self.use_fused = False
         theta = config.layer_rope_theta[layer_num]
@@ -358,13 +377,16 @@ class MuseSparkAttention(nn.Module):
             [qkv.weight.size(0), gate.weight.size(0)]
         )
 
-    def _head_rms(self, x: torch.Tensor) -> torch.Tensor:
-        shape = x.shape
-        return muse_rms(x.reshape(-1, self.head_dim), None, self.norm_eps).reshape(
-            shape
-        )
-
     def forward(self, positions: torch.Tensor, x: torch.Tensor) -> torch.Tensor:
+        return self.o_proj(self.forward_heads(positions, x))
+
+    def forward_heads(
+        self, positions: torch.Tensor, x: torch.Tensor, fuse=None
+    ) -> torch.Tensor:
+        """Everything up to the output projection: this rank's heads' gated output.
+        ``fuse`` (the row-sharded eager path) wraps the two per-head chains in compiled
+        graphs; under the compiled TP path they are traced inline."""
+        fuse = fuse or (lambda f: f)
         if self.qkvg_weight is not None:
             projected = tgemm.mm(x, self.qkvg_weight, otype=x.dtype)
             qkv, gate = projected.split(
@@ -392,18 +414,16 @@ class MuseSparkAttention(nn.Module):
             )
             o = self.attn(q, k, v, positions)
         else:
-            q = (self._head_rms(q).to(dtype) * self.qk_scale).contiguous()
-            k = self._head_rms(k).to(dtype).contiguous()
+            q, k = fuse(_qk_prep)(
+                q, k, self.qk_scale, self.norm_eps, self.head_dim, dtype
+            )
             if self.rotary_emb is not None:
                 q, k = self.rotary_emb(positions, q, k)
             o = self.attn(q, k, v.contiguous(), positions)
         if self.use_fused:
             # Per-head weightless RMSNorm of the attention output times sigmoid(gate).
-            return self.o_proj(
-                torch.ops.muse_fused.attn_out_gate(o, gate, self.norm_eps)
-            )
-        o = self._head_rms(o).to(dtype) * torch.sigmoid(gate)
-        return self.o_proj(o)
+            return torch.ops.muse_fused.attn_out_gate(o, gate, self.norm_eps)
+        return fuse(_out_prep)(o, gate, self.norm_eps, self.head_dim, dtype)
 
 
 class MuseSparkMoE(nn.Module):
@@ -683,6 +703,8 @@ class MuseSparkTextModel(nn.Module):
         self.norm = MuseRMSNorm(
             config.hidden_size, config.rms_norm_eps, gain_center=0.0
         )
+        # Row-sharded prefill: the engine-level reason it can never run (None = may run).
+        self._sp_cfg_reason = muse_sp_prefill.config_unsupported_reason(atom_config)
         # Fused element-wise/norm kernels: gfx950 and the Muse TP4 + EP4 shapes only; any
         # other configuration keeps the original code path.
         tp = get_tensor_model_parallel_world_size()
@@ -719,6 +741,12 @@ class MuseSparkTextModel(nn.Module):
                 sum(1 for layer in own if layer.mlp.use_fused_route),
                 len(own),
             )
+
+    def process_weights_after_loading(self) -> None:
+        """Parent first, so before any layer's own hook: ``o_proj`` still holds the loaded
+        shard. Builds every layer's whole ``o_proj`` for the row-sharded prefill, or none,
+        and logs which on rank 0."""
+        muse_sp_prefill.build_all(self, self._sp_cfg_reason)
 
     def get_input_embeddings(self, input_ids: torch.Tensor) -> torch.Tensor:
         return self.embed_tokens(input_ids)
@@ -884,9 +912,13 @@ class MuseSparkForConditionalGeneration(nn.Module):
         intermediate_tensors: IntermediateTensors | None = None,
         inputs_embeds: torch.Tensor | None = None,
     ) -> torch.Tensor:
-        return self.language_model(
-            input_ids, positions, intermediate_tensors, inputs_embeds
-        )
+        language_model = self.language_model
+        sp = muse_sp_prefill.plan(language_model, input_ids.shape[0])
+        if sp is not None:
+            return muse_sp_prefill.forward(
+                language_model, input_ids, positions, inputs_embeds, sp
+            )
+        return language_model(input_ids, positions, intermediate_tensors, inputs_embeds)
 
     def compute_logits(self, hidden_states: torch.Tensor) -> torch.Tensor:
         return muse_logits(
