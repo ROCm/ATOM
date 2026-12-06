@@ -732,8 +732,12 @@ def stage_C(c):
                 a = fx.Vector.from_elements([live.select(a[e], I32(0)) for e in range(16)], I32)
             return a, hx.gload(c["qrs"] + i64((l % 16) * (QL // 32) + kb // 32), I32, align=4)
 
-        accq = mx_loop(CQ_STEPS, faq, lambda i: preQ[i])
-        hx.lstore(c["sm"] + ((w * 32 + l) * 8) * 4, accq)
+        if fx.const_expr(NJ == 2):
+            accq = mx_loop(CQ_STEPS, faq, lambda i: preQ[i])
+            hx.lstore(c["sm"] + ((w * 32 + l) * 8) * 4, accq)
+        else:   # NJ == 1: waves 4..7 repeat waves 0..3's tile and K quarter; the epilogue reads only waves 0..3's partials
+            if w < 4:
+                hx.lstore(c["sm"] + ((w * 32 + l) * 8) * 4, mx_loop(CQ_STEPS, faq, lambda i: preQ[i]))
         hx.bar()
     if fx.const_expr(C_EPI8(MT)):
         wv = hx.opaque_v(w)   # (in a VGPR: the row / address arithmetic not in SGPRs)
@@ -742,7 +746,7 @@ def stage_C(c):
         i0 = 2 * (wv % 4)
         is_rope = n0 % HD >= HD - 64
         odd = (l & 1) == 1
-        for k in range(hx.opaque_s(I32(2))):   # (a runtime loop: one row's code; rows i0, i0 + 1)
+        for k in range(hx.opaque_s(I32(2)) if NJ == 2 else (w < 4).select(hx.opaque_s(I32(2)), I32(0))):   # (a runtime loop: one row's code; rows i0, i0 + 1; NJ == 1: waves 4..7 repeat waves 0..3's rows)
             a_ = hx.lload(c["sm"] + (((4 * j) * 32 + l) * 8 + i0 + k) * 4, F32)
             for qq in range_constexpr(1, 4):
                 a_ = a_ + hx.lload(c["sm"] + (((4 * j + qq) * 32 + l) * 8 + i0 + k) * 4, F32)
