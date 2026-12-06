@@ -102,6 +102,7 @@ def scoped_trees(top, base_tree, head_tree, title="t"):
     (work / "pr_meta.json").write_text(json.dumps(meta), encoding="utf-8")
     (work / "pr.diff").write_bytes(git(root, "diff", "--binary", "-M", base, head))
     (work / "base_head.txt").write_text(base + "\n", encoding="utf-8")
+    (work / _scope.REVIEWS).write_text("", encoding="utf-8")  # no review yet
     _scope.record(work, root)
     rules = subprocess.run(
         [

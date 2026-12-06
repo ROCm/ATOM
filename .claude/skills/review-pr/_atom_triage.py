@@ -68,7 +68,9 @@ CI_DIR = ".github/"
 # DEEP_FACTS, top-level packages (triage.content_facts; a product Python file that does
 # not parse counts as importing all of them), a product file that is not Python (C++,
 # HIP, assembly, a shader, a shell script: `ast` reads none of them, so what it holds is
-# unknown, and unknown is Deep), or a diff over DEEP_ADDED lines. A family
+# unknown, and unknown is Deep) unless git says it holds no code (is_data: git reads it
+# as binary, or the repository's .gitattributes declares it `review-depth=data`), or a
+# diff over DEEP_ADDED lines. A family
 # keyed on `atom` alone says nothing about depth: deriving it for every change under
 # atom/ once made every one of them Deep (hostile13: a 9-line P/D fix read like a kernel
 # rewrite). aiter is no depth fact for the same reason: most product files import it.
@@ -76,6 +78,8 @@ DEEP_AREAS = ("tier1", "tier2", "flydsl", "kernel")
 DEEP_FACTS = ("triton",)
 # Over this many added lines a review reads every changed file whole.
 DEEP_ADDED = 300
+# The value of the `review-depth` git attribute that declares a file data (is_data).
+REVIEW_DEPTH_DATA = "data"
 
 
 # ATOM's backbone table (spec S7.2). Tier 1: runs on every forward pass, or a base
@@ -229,10 +233,21 @@ def changes_product_code(paths):
     return any(kind(p).type == "product" for p in paths)
 
 
+def is_data(change):
+    """Whether a change (triage.scoped_files' value) is to a file that holds no code, by
+    git's word alone: git reads it as binary (numstat's `-`), or the repository's
+    .gitattributes sets REVIEW_DEPTH_DATA on it (`review-depth=data`, read at the merge
+    base by _scope.depth_attrs). A change git said neither of is code."""
+    return (
+        change.get("binary") is True or change.get("review_depth") == REVIEW_DEPTH_DATA
+    )
+
+
 def deep_reasons(files, facts):
     """{reason: [path]}: each DEEP_AREAS area a product file is in, each DEEP_FACTS
     package it imports (`facts`: {path: frozenset of imported top-level packages, or None
-    when its blob did not parse}), and whether it is not Python at all.
+    when its blob did not parse}), and whether it is not Python at all and not data
+    (is_data).
     """
     out = {}
     for path in sorted(files):
@@ -242,7 +257,8 @@ def deep_reasons(files, facts):
         got = facts.get(path, frozenset())
         reasons = [a for a in DEEP_AREAS if a in k.areas]
         if "python" not in k.areas:
-            reasons.append("not Python")
+            if not is_data(files[path]):
+                reasons.append("not Python")
         elif got is None:
             reasons.append("unparsed Python")
         else:

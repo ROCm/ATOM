@@ -53,8 +53,10 @@ gh pr view "$PR" --repo "$REPO" \
 # The reviews from GraphQL, which says whether a review's body was edited after it was
 # submitted and by whom (lastEditedAt, editor; the REST API says neither). _scope.py
 # counts the rounds from the bot's own reviews alone (author, commit and body); the
-# newest one's block holds the open findings, and an edited body holds none. The inline
-# comments, from the REST API, are printed further down.
+# newest one's block holds the open findings, and an edited body holds none. The pages are
+# saved as GitHub sent them; _scope.py maps them to reviews.jsonl (rows_from_graphql), and
+# a page that is not the reviews connection, or a last page with a next one, stops the run.
+# The inline comments, from the REST API, are printed further down.
 gh api graphql --paginate -F owner="${REPO%/*}" -F name="${REPO#*/}" -F number="$PR" -f query='
   query($owner: String!, $name: String!, $number: Int!, $endCursor: String) {
     repository(owner: $owner, name: $name) { pullRequest(number: $number) {
@@ -62,10 +64,8 @@ gh api graphql --paginate -F owner="${REPO%/*}" -F name="${REPO#*/}" -F number="
         pageInfo { hasNextPage endCursor }
         nodes { id author { login } commit { oid } submittedAt state body
                 lastEditedAt editor { login } } } } } }' \
-  --jq '.data.repository.pullRequest.reviews.nodes[] | {node_id: .id,
-    user: .author.login, commit_id: .commit.oid, submitted_at: .submittedAt, state,
-    body, last_edited_at: .lastEditedAt, editor: .editor.login}' \
-  > "$WORK/reviews.jsonl"
+  > "$WORK/reviews_graphql.json"
+python3 "$SKILLS_ROOT/review-pr/_scope.py" reviews "$WORK"
 gh api --paginate "repos/$REPO/pulls/$PR/comments" --jq '.[]' \
   | python3 -c 'import json,sys; print(json.dumps([json.loads(l) for l in sys.stdin if l.strip()]))' \
   > "$WORK/review_comments.json"
@@ -225,11 +225,8 @@ for c in d.get('comments',[]):
 # caught 0 of 3 known overflow defects and no run invoked the scanner at all. Put the candidate
 # list in context before the rule pass instead of relying on the reviewer to remember it.
 #
-# The scanner lives under review-pr/: it feeds Step 1 review evidence directly. SCALE is
-# validate-atom-pr/'s own artifact; its absence is a note, never a finding against the PR
-# and never a reason the whole review fails before rules.txt is even derived.
+# The scanner lives under review-pr/: it feeds Step 1 review evidence directly.
 SCAN="$SKILLS_ROOT/review-pr/scan_index_width.py"
-SCALE="$SKILLS_ROOT/validate-atom-pr/production_scale.md"
 # The scan is an AST pass, so it needs each changed file's post image. The diff names the
 # post-image blob of every hunk, and fetching the PR head puts those blobs in the local object
 # store, where `git cat-file` reaches them without a second worktree. Without this the scan
@@ -280,14 +277,6 @@ else
     echo "required index-width scan failed; do not report an empty candidate list" >&2
     exit 1
   fi
-  # The candidates above cannot be judged without deployment scale, and the scale facts are
-  # useless 400 lines away from them -- print both together when they exist; without them
-  # the reviewer names the triggering scale from PR/commit context.
-  if [ -r "$SCALE" ]; then
-    cp "$SCALE" "$WORK/production_scale.md"
-  else
-    echo "note: no production-scale evidence (validate-atom-pr/production_scale.md) -- name the triggering scale from PR/commit context instead" >&2
-  fi
 fi
 
 # Whether this PR needs runtime evidence at all, and what could carry it: validation.txt and
@@ -314,11 +303,13 @@ python3 -c "
 import json,sys
 comments = json.load(open(sys.argv[1]))
 for c in comments:
-    author = c.get('user',{}).get('login','')
+    user = c.get('user') or {}
+    author = user.get('login','')
     body = (c.get('body','') or '').strip()
     path = c.get('path','')
     line = c.get('line') or c.get('original_line','')
-    if body and 'copilot' not in author.lower() and 'bot' not in author.lower():
+    # A bot account by GitHub's own field (user.type), never by what its login spells.
+    if body and user.get('type') != 'Bot':
         print(f'[INLINE {author}] {path}:{line}')
         print(f'  {body[:250]}')
 " "$WORK/review_comments.json" >> "$WORK/comments.txt" 2>/dev/null
@@ -419,5 +410,4 @@ echo "WORK=$WORK"
 echo "artifacts: pr.diff pr_meta.json$([ -f "$WORK/pr_files.jsonl" ] && printf ' pr_files.jsonl') reviews.jsonl review_comments.json \
 comments.txt how_to_confirm.txt scope.json prior.jsonl base_head.txt rules.txt rules.json rules_expanded.txt \
 applies.txt applies.json symbols.txt merge_target.txt validation_requirement.json validation.txt index_width_scan.txt\
-$([ -f "$WORK/production_scale.md" ] && printf ' production_scale.md')\
 ${HAVE_RANGE_DIFF:+ range_diff.txt}" | tee "$WORK/artifacts.txt"

@@ -1,0 +1,56 @@
+{
+  "data": {
+    "repository": {
+      "pullRequest": {
+        "reviews": {
+          "pageInfo": {"hasNextPage": true, "endCursor": "Y3Vyc29yOnYyOpO0"},
+          "nodes": [
+            {
+              "id": "PRR_kwDOA1",
+              "author": {"login": "aiter-bot"},
+              "commit": {"oid": "1111111111111111111111111111111111111111"},
+              "submittedAt": "2026-12-01T00:00:00Z",
+              "state": "COMMENTED",
+              "body": "Review: one finding",
+              "lastEditedAt": "2026-12-02T00:00:00Z",
+              "editor": {"login": "maint"}
+            },
+            {
+              "id": "PRR_kwDOA2",
+              "author": {"login": "aiter-bot"},
+              "commit": {"oid": "2222222222222222222222222222222222222222"},
+              "submittedAt": "2026-12-02T00:00:00Z",
+              "state": "COMMENTED",
+              "body": "Review: two findings",
+              "lastEditedAt": "2026-12-03T00:00:00Z",
+              "editor": null
+            }
+          ]
+        }
+      }
+    }
+  }
+}
+{
+  "data": {
+    "repository": {
+      "pullRequest": {
+        "reviews": {
+          "pageInfo": {"hasNextPage": false, "endCursor": "Y3Vyc29yOnYyOpO1"},
+          "nodes": [
+            {
+              "id": "PRR_kwDOA3",
+              "author": null,
+              "commit": {"oid": "3333333333333333333333333333333333333333"},
+              "submittedAt": "2026-12-03T00:00:00Z",
+              "state": "APPROVED",
+              "body": "",
+              "lastEditedAt": null,
+              "editor": null
+            }
+          ]
+        }
+      }
+    }
+  }
+}

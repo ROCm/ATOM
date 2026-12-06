@@ -17,7 +17,8 @@ pr_meta.json carries `asOf`) GitHub's list would be the PR's current head's, so 
 does not fetch it; only git and pr.diff are compared, and the line says so, and that
 the list is for a later head only when the PR's head has moved since (`later_head`).
 
-The round comes from the reviews fetch.sh saved from GraphQL (reviews.jsonl), and only
+The round comes from the reviews fetch.sh saved from GraphQL (its raw pages, mapped to
+reviews.jsonl by rows_from_graphql; a missing or malformed list stops the run), and only
 from the reviews of the login _publish.py posts under (_identity.is_bot: ATOM_BOT_LOGIN,
 compared as GitHub compares logins). No other account's review counts, a maintainer's
 or one KNOWN lists included: a block anyone else writes is text, and the round and
@@ -43,7 +44,8 @@ longer fetchable, it reviews the whole diff. The Scope line says which.
 
 The PR's files are git's: `--numstat -z` and `--name-status -z` name every path as
 git stores it, a space or a non-ASCII byte included. scope.json carries that list
-(`files`: path -> status, additions, deletions), and it is the run's one list of the
+(`files`: path -> status, additions, deletions, whether git reads it as binary, and its
+`review-depth` attribute at the merge base), and it is the run's one list of the
 PR's files: triage.py gives each of them its tier and reads its lines and blobs from
 git (entry, blob), fetch.sh's head_images writes their head blobs (head-images), and _panel.py
 takes a finding's file scope from it. facts() reads pr.diff through `git apply --numstat
@@ -76,7 +78,12 @@ import _panel
 RECORD = "scope.json"
 PR_FILES = "pr_files.jsonl"
 REVIEWS = "reviews.jsonl"
+REVIEWS_RAW = "reviews_graphql.json"
 RANGE_DIFF = "range_diff.txt"
+# The git attribute a repository's .gitattributes sets to `data` on its files whose
+# content is data or configuration (a table, a JSON config, an image, a licence): depth
+# reads such a file as no code (_atom_triage.deep_reasons).
+REVIEW_DEPTH = "review-depth"
 # A symbolic link's mode in a git tree.
 SYMLINK = "120000"
 # pulls/N/files lists at most this many files; a PR that reaches it is unverified.
@@ -111,17 +118,31 @@ def fields(raw):
 
 
 def numstat(raw):
-    """{path: (additions, deletions)} from `--numstat -z`; a rename's entry has an
-    empty path followed by its source and destination fields. Binary counts are 0,
-    as GitHub reports them."""
+    """{path: (additions, deletions, binary)} from `--numstat -z`; a rename's entry has
+    an empty path followed by its source and destination fields. A file git counts no
+    lines of (`-`) is binary, its counts 0, as GitHub reports them."""
     out, f, i = {}, fields(raw), 0
     while i < len(f):
         add, dele, path = f[i].split("\t", 2)
         if not path:
             path, i = f[i + 2], i + 2
-        out[path] = (0 if add == "-" else int(add), 0 if dele == "-" else int(dele))
+        binary = add == "-"
+        out[path] = (0 if binary else int(add), 0 if binary else int(dele), binary)
         i += 1
     return out
+
+
+def depth_attrs(root, rev, paths):
+    """{path: its REVIEW_DEPTH attribute} as `git check-attr -z --source` reads it from
+    the .gitattributes files of the tree of `rev` (`unspecified` where none sets it):
+    the repository declares which of its files are data, not this skill."""
+    if not paths:
+        return {}
+    raw = git(root, "check-attr", "-z", f"--source={rev}", REVIEW_DEPTH, "--", *paths)
+    f = fields(raw)
+    if len(f) % 3:
+        raise ScopeError(f"git check-attr printed {len(f)} fields, not path triples")
+    return {f[i]: f[i + 2] for i in range(0, len(f), 3)}
 
 
 def name_status(raw):
@@ -184,7 +205,7 @@ def disagreements(ours, read, github):
         return bad
     for row in github:
         path = row.get("filename")
-        want = ours.get(path, (None, None, None))
+        want = ours.get(path, (None, None, None, None))[:3]
         seen = (row.get("status"), row.get("additions"), row.get("deletions"))
         same_status = seen[0] in GITHUB_STATUS.get(want[0], ())
         if not same_status or seen[1:] != want[1:]:
@@ -195,7 +216,8 @@ def disagreements(ours, read, github):
 
 
 def facts(work, root):
-    """(head, merge base, {path: (status, additions, deletions)}, disagreements)."""
+    """(head, merge base, {path: (status, additions, deletions, binary)},
+    disagreements)."""
     work = pathlib.Path(work)
     meta, github = read_meta(work)
     head, base = meta.get("headRefOid") or "", meta.get("baseRefOid") or ""
@@ -235,14 +257,68 @@ def reviewed(head, rows):
 
 
 def reviews(work):
-    """The PR's reviews as fetch.sh saved them from GraphQL, oldest first."""
+    """The PR's reviews (reviews.jsonl, rows_from_graphql's), oldest first. A file that
+    is missing or holds a line that is no JSON object is no list of reviews: ScopeError,
+    never an empty list, which would read as a PR nobody reviewed."""
+    path = pathlib.Path(work) / REVIEWS
     try:
-        text = (pathlib.Path(work) / REVIEWS).read_text(encoding="utf-8")
+        text = path.read_text(encoding="utf-8")
         rows = [json.loads(r) for r in text.splitlines() if r.strip()]
-    except (OSError, ValueError):
-        return []
-    rows = [r for r in rows if isinstance(r, dict)]
+    except (OSError, ValueError) as exc:
+        raise ScopeError(f"{REVIEWS} unreadable: {exc}") from exc
+    if not all(isinstance(r, dict) for r in rows):
+        raise ScopeError(f"{REVIEWS} holds a line that is no review")
     return sorted(rows, key=lambda r: r.get("submitted_at") or "")
+
+
+def _login(actor):
+    """GraphQL's actor object's login; None for none (a deleted account: GitHub's ghost)."""
+    return actor.get("login") if isinstance(actor, dict) else None
+
+
+def rows_from_graphql(raw):
+    """reviews.jsonl's rows from `gh api graphql --paginate`'s output (bytes or text:
+    each page's response, one JSON document after another). Every page must hold the
+    PR's reviews connection, and the last must say there is no next page; else
+    ScopeError. A review's author and editor are their logins (None for none), its
+    commit its oid; lastEditedAt and editor are kept as GraphQL says them (`unedited`).
+    """
+    text = raw.decode("utf-8") if isinstance(raw, bytes) else raw
+    decoder, pages, at = json.JSONDecoder(), [], 0
+    try:
+        while text[at:].strip():
+            at = len(text) - len(text[at:].lstrip())
+            page, at = decoder.raw_decode(text, at)
+            pages.append(page["data"]["repository"]["pullRequest"]["reviews"])
+        if not pages or pages[-1]["pageInfo"]["hasNextPage"] is not False:
+            raise ScopeError(f"{REVIEWS_RAW}: the pages end before the last one")
+        return [
+            {
+                "node_id": node["id"],
+                "user": _login(node["author"]),
+                "commit_id": (node["commit"] or {}).get("oid"),
+                "submitted_at": node["submittedAt"],
+                "state": node["state"],
+                "body": node["body"],
+                "last_edited_at": node["lastEditedAt"],
+                "editor": _login(node["editor"]),
+            }
+            for page in pages
+            for node in page["nodes"]
+        ]
+    except (ValueError, KeyError, TypeError, AttributeError) as exc:
+        raise ScopeError(f"{REVIEWS_RAW}: not GraphQL's review pages: {exc!r}") from exc
+
+
+def save_reviews(work):
+    """fetch.sh: reviews.jsonl from the raw GraphQL pages it saved (rows_from_graphql)."""
+    work = pathlib.Path(work)
+    try:
+        rows = rows_from_graphql((work / REVIEWS_RAW).read_bytes())
+    except OSError as exc:
+        raise ScopeError(f"{REVIEWS_RAW} unreadable: {exc}") from exc
+    _panel.write_jsonl(work / REVIEWS, rows)
+    return 0
 
 
 def unedited(review):
@@ -420,7 +496,12 @@ def record(work, root):
     files and range_diff.txt, and the Scope line with whether it is whole."""
     work = pathlib.Path(work)
     meta = json.loads((work / "pr_meta.json").read_text(encoding="utf-8"))
-    rows = reviews(work)
+    try:
+        rows = reviews(work)
+    except ScopeError as exc:
+        # No round can be counted, nor a head known reviewed: the run stops here.
+        print(f"Scope: unverified -- PR #{meta.get('number')}: {exc}", file=sys.stderr)
+        return 3
     info, delta = round_of(meta, rows, root), None
     if info["round"] > 1 and not info.get("gone") and not info.get("reset"):
         try:
@@ -432,6 +513,9 @@ def record(work, root):
     _panel.write_jsonl(work / _panel.PRIOR, prior_open(meta, rows))
     try:
         found = facts(work, root)
+        # Read from the merge base's .gitattributes, never the head's: the PR does not
+        # declare its own files data.
+        attrs = depth_attrs(root, found[1], sorted(found[2]))
     except ScopeError as exc:
         found = exc
     line, whole = scope_line(meta, info, found)
@@ -445,11 +529,18 @@ def record(work, root):
         "round": info,
         "delta": delta,
         # The PR's files as git names them (None when git could not say): the one list
-        # triage.py tiers and _panel.py scopes findings by.
+        # triage.py tiers and _panel.py scopes findings by, each with whether git reads
+        # it as binary and its review-depth attribute (depth_attrs).
         "files": (
             {
-                p: {"status": st, "additions": a, "deletions": d}
-                for p, (st, a, d) in sorted(found[2].items())
+                p: {
+                    "status": st,
+                    "additions": a,
+                    "deletions": d,
+                    "binary": b,
+                    REVIEW_DEPTH: attrs[p],
+                }
+                for p, (st, a, d, b) in sorted(found[2].items())
             }
             if known
             else None
@@ -490,7 +581,13 @@ def head_images(work, dest):
 
 
 def main(argv):
-    """record <work> <root> | head-images <work> <dest>."""
+    """reviews <work> | record <work> <root> | head-images <work> <dest>."""
+    if len(argv) == 2 and argv[0] == "reviews":
+        try:
+            return save_reviews(argv[1])
+        except ScopeError as exc:
+            print(f"Scope: unverified -- {exc}", file=sys.stderr)
+            return 3
     if len(argv) == 3 and argv[0] == "record":
         return record(argv[1], argv[2])
     if len(argv) == 3 and argv[0] == "head-images":
