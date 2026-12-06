@@ -84,11 +84,28 @@ def test_a_repo_that_is_not_a_checkout_is_a_cli_error(tmp_path):
     assert not (tmp_path / "report.json").exists()
 
 
-def test_an_unreadable_patch_is_a_cli_error(tmp_path):
-    """Every other flag valid; --patch names no file: exit 2, said, no report."""
+@pytest.mark.parametrize(
+    "make",
+    [
+        lambda p: None,
+        lambda p: p.mkdir(),
+        pytest.param(
+            lambda p: p.write_text("") or p.chmod(0o000),
+            marks=pytest.mark.skipif(
+                os.geteuid() == 0, reason="root reads a mode-000 file"
+            ),
+        ),
+    ],
+    ids=["missing", "a-directory", "mode-000"],
+)
+def test_a_patch_that_is_no_readable_file_is_a_cli_error(tmp_path, make):
+    """Every other flag valid; --patch names no file, a directory (readable, and no
+    patch: hostile20 N4) or a file this user cannot read: exit 2, said, no report."""
     flags = valid_flags(tmp_path)
-    flags["--patch"] = str(tmp_path / "missing.diff")
+    patch = tmp_path / "bad.diff"
+    make(patch)
+    flags["--patch"] = str(patch)
     rc, err = validate(*argv(flags))
     assert rc == 2, err
-    assert f"--patch {tmp_path / 'missing.diff'} is not readable" in err
+    assert f"--patch {patch} is not a readable file" in err
     assert not (tmp_path / "report.json").exists()

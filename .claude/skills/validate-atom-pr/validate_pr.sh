@@ -53,8 +53,9 @@ if [ ! -d "$REPO/.git" ] && ! git -C "$REPO" rev-parse --git-dir >/dev/null 2>&1
   echo "validate_pr.sh: --repo $REPO is not a git checkout" >&2
   exit 2
 fi
-if [ ! -r "$PATCH" ]; then
-  echo "validate_pr.sh: --patch $PATCH is not readable" >&2
+# A directory is readable too, and no patch: a regular file this user can read.
+if ! { [ -f "$PATCH" ] && [ -r "$PATCH" ]; }; then
+  echo "validate_pr.sh: --patch $PATCH is not a readable file" >&2
   exit 2
 fi
 
