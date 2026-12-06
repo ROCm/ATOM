@@ -373,7 +373,7 @@ def test_warmup_agrees_on_a_mega_moe_timeout_after_the_dummy_forward(
     runner.warmup_max_tokens = lambda: 4096
     order = []
     runner.forward = lambda batch: order.append("forward")
-    runner.sp_mega_moe = SimpleNamespace(
+    runner.runner_hooks = SimpleNamespace(
         after_warmup=lambda *stage: order.append(("after_warmup", stage))
     )
     monkeypatch.setattr(

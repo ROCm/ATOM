@@ -555,7 +555,7 @@ def test_a_middle_stage_waits_for_the_relayed_aux_where_it_packs_it(monkeypatch,
     )
     runner = SimpleNamespace(
         config=SimpleNamespace(prefill_context_parallel_size=1),
-        sp_mega_moe=None,
+        runner_hooks=mock.Mock(),
         _detailed_label_suffix=lambda batch: "",
         _setup_pp_shared_indexer=lambda: None,
         _dynamic_chunking=mock.Mock(),

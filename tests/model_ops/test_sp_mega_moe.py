@@ -769,3 +769,17 @@ def test_tp_refuses_a_step_budget_past_the_runtime(monkeypatch, sp_modules):
         initialize()
     runtime.close.assert_called_once_with()
     assert layer.sp_mega_moe is None
+
+
+@pytest.mark.parametrize("sp, running, rows", [(1, 13, 13), (4, 13, 4), (4, 16, 4)])
+def test_the_runner_hook_hands_the_backend_this_ranks_rows(
+    monkeypatch, sp, running, rows
+):
+    # `runner_hooks` passes the step's padded rows; a rank's MegaMoE epoch
+    # advances by its own share of them.
+    from atom.distributed import ulysses_sp
+
+    monkeypatch.setattr(ulysses_sp, "get_sp_world_size", lambda: sp)
+    backend = Mock()
+    fusion._RunnerHook(backend).before_step(running)
+    backend.before_step.assert_called_once_with(rows)
