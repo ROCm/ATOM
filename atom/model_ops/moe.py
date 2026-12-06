@@ -563,6 +563,30 @@ class FusedMoEMethodBase(QuantizeMethodBase):
         this method's routed experts on ``layer``. Asked once, at model init."""
         return True
 
+    def decode_m_tile(self, rows_per_rank: int, *, dp_size: int) -> int | None:
+        """The MoE kernel's M-tile (the row granularity a call pads each
+        local expert's routed rows to) for a decode step of
+        ``rows_per_rank`` rows this rank, at the same instance and
+        call-size arguments this method's forward passes. Reads built
+        instances only.
+        ``dp_size``: ranks sharing the EP/DP group, for a backend whose own
+        call-size argument is the group's total rather than one rank's own
+        rows.
+
+        Handles the gfx1250 mori-v2 MegaMoE `init_prepare_finalize` wires
+        onto any method (`MoriV2ModularKernel`); the gfx950 Mega method
+        (`MegaMxfp4MoEMethod`) overrides this. None: no fused Mega
+        transport, so this backend has no tile model.
+        """
+        from atom.model_ops.fused_moe.mori_v2_prepare_finalize import (
+            MoriV2ModularKernel,
+            mori_v2_decode_m_tile,
+        )
+
+        if not isinstance(self.fused_experts, MoriV2ModularKernel):
+            return None
+        return mori_v2_decode_m_tile(self.fused_experts, rows_per_rank, dp_size=dp_size)
+
     @abstractmethod
     def create_weights(
         self,
@@ -2890,6 +2914,15 @@ class MegaMxfp4MoEMethod(Mxfp4MoEMethod):
                 )
             views.append(tensor.view(local_num_experts, -1))
         return views
+
+    def decode_m_tile(self, rows_per_rank: int, *, dp_size: int) -> int | None:
+        """The gfx950 MegaMoEV2 tile for a decode step of ``rows_per_rank``
+        rows this rank (`MegaFusedExperts.decode_m_tile`); ``dp_size`` is
+        unused -- the call-size argument here is this rank's own rows, not
+        the group's total."""
+        del dp_size
+        experts = self.fused_experts
+        return None if experts is None else experts.decode_m_tile(rows_per_rank)
 
 
 def _mxfp4_moe_method_cls() -> type[Mxfp4MoEMethod]:

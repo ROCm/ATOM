@@ -303,3 +303,52 @@ def test_mega_backend_uses_global_dispatch_width(monkeypatch):
     assert output == "output"
     assert captured["experts"] == 264
     assert captured["topk"] == 9
+
+
+def test_mega_method_decode_m_tile_forwards_to_the_fused_experts():
+    method = object.__new__(moe_mod.MegaMxfp4MoEMethod)
+    calls = []
+
+    class _FusedExperts:
+        def decode_m_tile(self, rows_per_rank):
+            calls.append(rows_per_rank)
+            return 64
+
+    method.fused_experts = _FusedExperts()
+
+    assert method.decode_m_tile(50, dp_size=4) == 64
+    assert calls == [50]
+
+
+def test_mega_method_decode_m_tile_is_none_without_a_fused_transport():
+    method = object.__new__(moe_mod.MegaMxfp4MoEMethod)
+    method.fused_experts = None
+
+    assert method.decode_m_tile(50, dp_size=4) is None
+
+
+def test_base_method_decode_m_tile_dispatches_to_mori_v2(monkeypatch):
+    pytest.importorskip(
+        "triton", reason="MegaMoE imports its Triton row-zeroing kernel"
+    )
+    from atom.model_ops.fused_moe import mori_v2_prepare_finalize as mv2
+
+    method = object.__new__(moe_mod.Mxfp4MoEMethod)
+    method.fused_experts = object.__new__(mv2.MoriV2ModularKernel)
+    recorded = []
+
+    def _fake(fused_experts, rows_per_rank, *, dp_size):
+        recorded.append((fused_experts, rows_per_rank, dp_size))
+        return 32
+
+    monkeypatch.setattr(mv2, "mori_v2_decode_m_tile", _fake)
+
+    assert method.decode_m_tile(10, dp_size=2) == 32
+    assert recorded == [(method.fused_experts, 10, 2)]
+
+
+def test_base_method_decode_m_tile_is_none_for_a_non_mega_backend():
+    method = object.__new__(moe_mod.Mxfp4MoEMethod)
+    method.fused_experts = object()
+
+    assert method.decode_m_tile(10, dp_size=2) is None

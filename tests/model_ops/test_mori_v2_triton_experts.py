@@ -408,3 +408,48 @@ def test_megamoe_is_handed_the_shared_output(monkeypatch):
     assert calls[0]["shared_add"] is None and calls[0]["shared_ready"] is None
     assert calls[1]["shared_add"] is shared and calls[1]["shared_ready"] is ready
     assert waited == []
+
+
+def _kernel_with_tile(recorded, max_tokens_per_rank=MAX_TOKENS):
+    mega = _mega()
+    mega.max_tokens_per_rank = max_tokens_per_rank
+    mega.m_tile = lambda recv_token_bound: recorded.append(recv_token_bound) or 64
+    prepare_finalize = SimpleNamespace(mega=mega, num_dispatchers=lambda: WORLD)
+    return mv2.MoriV2ModularKernel(prepare_finalize)
+
+
+def test_decode_m_tile_bounds_mega_m_tile_by_the_groups_total_decode_rows():
+    # rows_per_rank * dp_size, the same quantity forward()'s own recv_token_bound
+    # is (_recv_bound's sum(running_tokens_across_dp)), below the WORLD *
+    # MAX_TOKENS arena.
+    recorded = []
+    kernel = _kernel_with_tile(recorded)
+
+    tile = mv2.mori_v2_decode_m_tile(kernel, 5, dp_size=4)
+
+    assert tile == 64
+    assert recorded == [20]
+
+
+def test_decode_m_tile_drops_the_bound_once_it_reaches_the_arena():
+    recorded = []
+    kernel = _kernel_with_tile(recorded)
+
+    tile = mv2.mori_v2_decode_m_tile(kernel, MAX_TOKENS, dp_size=WORLD)
+
+    assert tile == 64
+    assert recorded == [None]  # group rows == the arena: no bound
+
+
+def test_decode_m_tile_returns_none_before_a_transport_is_bound():
+    prepare_finalize = SimpleNamespace(mega=None, num_dispatchers=lambda: WORLD)
+    kernel = mv2.MoriV2ModularKernel(prepare_finalize)
+
+    assert mv2.mori_v2_decode_m_tile(kernel, 10, dp_size=4) is None
+
+
+@pytest.mark.parametrize("rows_per_rank", [0, -5])
+def test_decode_m_tile_returns_none_for_non_positive_rows(rows_per_rank):
+    kernel = _kernel_with_tile([])
+
+    assert mv2.mori_v2_decode_m_tile(kernel, rows_per_rank, dp_size=4) is None
