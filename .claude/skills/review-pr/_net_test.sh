@@ -73,6 +73,12 @@ if sandbox_model; then
 else
   echo 1 > "$T/replay.rc"; : > "$T/replay.json"
 fi
+# An endpoint on a port under 1024 (https's 443): the bridge listens on it inside.
+mkdir -p "$T/low.own"
+SBX_MODEL="localhost 443" sandbox_argv "$T/low.own" "$T" 60
+"${SBX[@]}" python3 -I -c 'import json; print(json.dumps({"started": True}))' \
+  > "$T/low.json" 2> "$T/low.err"
+echo "$?" > "$T/low.rc"
 unset https_proxy HTTPS_PROXY
 sandbox_env
 run live ""
@@ -121,8 +127,11 @@ check("replay: another service on the host's loopback is unreachable",
 check("replay: no proxy variable reaches the sandbox", rc == 0 and got.get("proxy") == [], "replay")
 check("replay: the sandbox's /etc/hosts points the endpoint's name at its loopback",
       rc == 0 and got.get("hosts") == _sandbox_net.hosts("localhost"), "replay")
+rc, got = facts("low")
+check("replay: an endpoint on a port under 1024 (443) is served inside",
+      rc == 0 and got == {"started": True}, "low")
 rc, got = facts("live")
-check("live: a live review's sandbox shares the host's network (github.com:443)",
+check("live: a live review's sandbox shares the host's network and resolver (github.com:443)",
       rc == 0 and got.get("github") == "connected", "live")
 sys.exit(fails)
 PY

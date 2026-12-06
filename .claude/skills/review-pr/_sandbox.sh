@@ -102,8 +102,16 @@ sandbox_argv() {  # <own dir> <agent root> <seconds> [<read-only tree>...]
        bwrap --unshare-all "$net" --die-with-parent --new-session)
   for p in /usr /bin /sbin /lib /lib32 /lib64 /etc; do SBX+=(--ro-bind-try "$p" "$p"); done
   if [ "$mhost" != - ]; then
-    # _sandbox_run.py writes these into the agent's filesystem before bwrap runs.
-    SBX+=(--ro-bind "$own.fs/net" "$SBX_NET" --ro-bind "$own.fs/net/hosts" /etc/hosts)
+    # _sandbox_run.py writes these into the agent's filesystem before bwrap runs. The
+    # bridge listens on the endpoint's own port, which may be under 1024 (https): the
+    # one capability it needs, in a network namespace that holds nothing else.
+    SBX+=(--ro-bind "$own.fs/net" "$SBX_NET" --ro-bind "$own.fs/net/hosts" /etc/hosts
+          --cap-add CAP_NET_BIND_SERVICE)
+  else
+    # The host's network, and its resolver: /etc/resolv.conf may be a link to a file
+    # outside /etc (systemd-resolved's stub under /run), which nothing else here binds.
+    p=$(readlink -f /etc/resolv.conf) || p=""
+    case "$p" in ""|/etc/*) ;; *) SBX+=(--ro-bind-try "$p" "$p") ;; esac
   fi
   SBX+=(--proc /proc --dev /dev --bind "$own.fs/tmp" /tmp --bind "$own.fs/home" "$HOME")
   if [ -n "${ATOM_SANDBOX_RO+set}" ]; then

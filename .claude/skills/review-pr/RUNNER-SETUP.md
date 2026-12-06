@@ -395,8 +395,8 @@ empties, killing and reaping each one, before the sandbox returns; and none of t
 had the host's copy of its directory in reach, only the tmpfs copied back after.
 What an agent prints goes to a file under the run's `.sandbox/`, never to the job log,
 where a line could be a workflow command. A live review's agent shares the host's
-network -- it reads CI runs and PR state on GitHub (K1, K5) -- so it can reach GitHub
-anonymously or with that job token and any service on the host's loopback. A replay's
+network and resolver -- it reads CI runs and PR state on GitHub (K1, K5) -- so it can
+reach GitHub anonymously or with that job token and any service on the host's loopback. A replay's
 agent (`ATOM_REVIEW_HEAD`, the eval cases) has a network namespace of its own whose one
 way out is a relay to the model endpoint `ANTHROPIC_BASE_URL` names (`_sandbox_net.py`:
 its host name points at the sandbox's loopback, where the relay listens; TLS runs end
