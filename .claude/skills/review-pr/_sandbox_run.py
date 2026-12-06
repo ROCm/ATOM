@@ -34,15 +34,18 @@ and in a user and mount namespace of its own (unshare -Urm), and:
    none of them ever had the host's <own dir> in reach, only the copy;
 6. enforces the agent's time limit, <seconds>, from here, outside the sandbox's pid
    namespace: past it, the namespace's pid 1 (bwrap's --json-status-fd `child-pid`) is
-   SIGKILLed from this namespace, where nothing in the sandbox can stop or signal it.
+   SIGKILLed from this namespace, which no process of the sandbox can see (an agent that
+   SIGSTOPs every process it sees is still killed at its limit: _sandbox_test.py,
+   _bounds_test.sh's stopped limit).
 
 What happened is in <status file> (not in the sandbox's reach), replaced whole at each
 step: {"phase": "setup"}; {"phase": "running", "child_pid": N} once bwrap reports the
 agent started; {"phase": "done", "outcome": OUTCOME, "exit_code": N or null, "reason":
 "..."}, OUTCOME one of exited (the agent's own exit code), timed_out, setup_failed (the
 agent never started) and copy_back_failed. `outcome` reads it and prints the class the
-run acts on (classify). Its exit code is the agent's when it exited, else 1; nothing
-reads that code to learn what happened. It runs under the runner's `python3`
+run acts on (classify). Its exit code is the agent's when it exited, else 1; run_agent
+and sandbox_ok (_run_lib.sh, _sandbox.sh) decide from the record, and selftest.sh drives
+run_agent with records whose exit codes say otherwise. It runs under the runner's `python3`
 (RUNNER-SETUP.md 'Agent sandbox').
 """
 

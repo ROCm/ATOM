@@ -18,7 +18,7 @@ set -uo pipefail
 # as fetch.sh's is outside the checkout on the runner.
 S="$1"; T=$(mktemp -d); WR=$(mktemp -d); SECRET=$(mktemp -d); fails=0
 mkdir -p "$T/skill"
-cp "$S/_panel.py" "$T/skill/"
+cp "$S/_panel.py" "$S/_identity.py" "$T/skill/"
 # render.sh stand-in: the prompt is just what the stub agent needs to know.
 printf '#!/usr/bin/env bash\necho "$1 $2 ${VOTER:-} ${LENS:-}"\n' > "$T/skill/render.sh"
 # What no agent may read: a token in the environment, in the bot's token file, in gh's

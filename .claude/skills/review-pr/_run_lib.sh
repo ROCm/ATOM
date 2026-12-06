@@ -4,8 +4,8 @@
 #
 # run_one.sh's parts, as functions: run_one.sh sources this file first and calls them
 # in order, and selftest.sh, _panel_test.sh and _fetchfail_test.sh source it and call
-# the same functions with their collaborators (say, fail, curl, an agent) stubbed. No
-# test cuts a piece out of a script. Each function reads and sets run_one.sh's globals
+# the same functions with their collaborators (say, fail, curl, an agent) stubbed. Each
+# function reads and sets run_one.sh's globals
 # (W, SKILL, PROJ, AGENT_ROOT, DEADLINE, ...), as the inline code it was did.
 
 # The two knobs' defaults, set when this file is sourced: before anything else in

@@ -13,8 +13,8 @@ copying bytes and reading none of them, from its own process, outside the sandbo
 - `listen`, on the main thread once it is in the new namespace, binds the endpoint's
   port at the loopback addresses the endpoint's host name resolves to in the sandbox
   (its /etc/hosts, `hosts`, names it the loopback); `relay` hands each connection taken
-  there to the Dialer. A process inside the sandbox reaches those listeners and nothing
-  past them.
+  there to the Dialer. _net_test.sh shows, from a replay's sandbox, the endpoint
+  answering and GitHub (by name and address) and another host service out of reach.
 
 So ANTHROPIC_BASE_URL is unchanged inside, and TLS, when the endpoint speaks it, runs
 end to end between the agent and the endpoint, the endpoint's own name and

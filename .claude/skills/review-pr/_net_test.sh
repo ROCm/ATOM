@@ -60,25 +60,26 @@ print(json.dumps({
     'hosts': open('/etc/hosts').read(),
 }))"
 
-run() {  # <case> <SBX_MODEL or ''>: the probe's JSON line to T/<case>.json, rc to T/<case>.rc
+run() {  # <case> <SBX_MODEL or ''>: the probe's JSON line to T/<case>.json, the sandbox's
+  # outcome (sandbox_outcome) to T/<case>.rc
   local own="$T/$1.own"; mkdir -p "$own"
   SBX_MODEL="$2" sandbox_argv "$own" "$T" 60
   "${SBX[@]}" python3 -I -c "$PROBE" > "$T/$1.json" 2> "$T/$1.err"
-  echo "$?" > "$T/$1.rc"
+  sandbox_outcome "$SBX_STATUS" > "$T/$1.rc"
 }
 export ANTHROPIC_BASE_URL="http://localhost:$MODEL" https_proxy=http://127.0.0.1:9 HTTPS_PROXY=http://127.0.0.1:9
 sandbox_env
 if sandbox_model; then
   run replay "$SBX_MODEL"
 else
-  echo 1 > "$T/replay.rc"; : > "$T/replay.json"
+  echo setup > "$T/replay.rc"; : > "$T/replay.json"
 fi
-# An endpoint on a port under 1024 (https's 443): the bridge listens on it inside.
+# An endpoint on a port under 1024 (https's 443): _sandbox_run.py listens on it for the sandbox.
 mkdir -p "$T/low.own"
 SBX_MODEL="localhost 443" sandbox_argv "$T/low.own" "$T" 60
 "${SBX[@]}" python3 -I -c 'import json; print(json.dumps({"started": True}))' \
   > "$T/low.json" 2> "$T/low.err"
-echo "$?" > "$T/low.rc"
+sandbox_outcome "$SBX_STATUS" > "$T/low.rc"
 unset https_proxy HTTPS_PROXY
 sandbox_env
 run live ""
@@ -93,7 +94,7 @@ fails = 0
 
 
 def facts(case):
-    rc = int((T / f"{case}.rc").read_text())
+    rc = (T / f"{case}.rc").read_text().strip()
     text = (T / f"{case}.json").read_text().strip()
     return rc, (json.loads(text) if text else {})
 
@@ -106,7 +107,7 @@ def check(name, ok, case):
     fails = 1
     rc, got = facts(case) if (T / f"{case}.json").exists() else (None, {})
     err = (T / f"{case}.err").read_text()[-600:] if (T / f"{case}.err").exists() else ""
-    print(f"  ❌ {name}: exit {rc}, reported {got}, stderr: {err!r}")
+    print(f"  ❌ {name}: outcome {rc}, reported {got}, stderr: {err!r}")
 
 
 try:
@@ -117,22 +118,22 @@ except OSError:
 check("control: the host itself reaches github.com:443", host, "live")
 rc, got = facts("replay")
 check("replay: the model endpoint ANTHROPIC_BASE_URL names answers from inside",
-      rc == 0 and got.get("model") == "model-ok", "replay")
+      rc == "agent:0" and got.get("model") == "model-ok", "replay")
 check("replay: github.com:443 is unreachable by name",
-      rc == 0 and got.get("github") not in (None, "connected"), "replay")
+      rc == "agent:0" and got.get("github") not in (None, "connected"), "replay")
 check("replay: github.com's address is unreachable",
-      rc == 0 and got.get("github_ip") not in (None, "connected"), "replay")
+      rc == "agent:0" and got.get("github_ip") not in (None, "connected"), "replay")
 check("replay: another service on the host's loopback is unreachable",
-      rc == 0 and got.get("other") not in (None, "not-the-model"), "replay")
-check("replay: no proxy variable reaches the sandbox", rc == 0 and got.get("proxy") == [], "replay")
+      rc == "agent:0" and got.get("other") not in (None, "not-the-model"), "replay")
+check("replay: no proxy variable reaches the sandbox", rc == "agent:0" and got.get("proxy") == [], "replay")
 check("replay: the sandbox's /etc/hosts points the endpoint's name at its loopback",
-      rc == 0 and got.get("hosts") == _sandbox_net.hosts("localhost"), "replay")
+      rc == "agent:0" and got.get("hosts") == _sandbox_net.hosts("localhost"), "replay")
 rc, got = facts("low")
 check("replay: an endpoint on a port under 1024 (443) is served inside",
-      rc == 0 and got == {"started": True}, "low")
+      rc == "agent:0" and got == {"started": True}, "low")
 rc, got = facts("live")
 check("live: a live review's sandbox shares the host's network and resolver (github.com:443)",
-      rc == 0 and got.get("github") == "connected", "live")
+      rc == "agent:0" and got.get("github") == "connected", "live")
 sys.exit(fails)
 PY
 rc=$?
