@@ -395,9 +395,23 @@ pub enum PolicyConfig {
     RoundRobin,
 
     /// Session-affinity policy for data-parallel workers.
-    /// Requests with the same `X-Session-ID` are routed to the same healthy worker.
+    /// Requests with the same `X-Session-ID` are routed to the same healthy worker;
+    /// a new prefill session goes to the worker with the least prefill load.
     #[serde(rename = "dp_sticky")]
-    DpSticky,
+    DpSticky {
+        /// Prefill load of one in-flight request, in tokens (default: 512)
+        #[serde(default = "default_request_token_equivalent")]
+        request_token_equivalent: u64,
+        /// Move an established, not inherited prefill session at its next request
+        /// when its worker's prefill load exceeds `least load * factor + slack`
+        /// (default: unset, never)
+        #[serde(default)]
+        rebalance_factor: Option<f64>,
+        /// Prefill tokens a session's worker may carry above `least load * factor`
+        /// before the session moves (default: 0)
+        #[serde(default)]
+        rebalance_slack: u64,
+    },
 
     #[serde(rename = "cache_aware")]
     CacheAware {
@@ -469,11 +483,21 @@ fn default_load_factor() -> f64 {
 }
 
 impl PolicyConfig {
+    /// `dp_sticky` with its defaults: load-aware prefill placement, no rebalancing.
+    pub fn dp_sticky() -> Self {
+        let defaults = crate::policies::DpStickyConfig::default();
+        PolicyConfig::DpSticky {
+            request_token_equivalent: defaults.request_token_equivalent,
+            rebalance_factor: defaults.rebalance_factor,
+            rebalance_slack: defaults.rebalance_slack,
+        }
+    }
+
     pub fn name(&self) -> &'static str {
         match self {
             PolicyConfig::Random => "random",
             PolicyConfig::RoundRobin => "round_robin",
-            PolicyConfig::DpSticky => "dp_sticky",
+            PolicyConfig::DpSticky { .. } => "dp_sticky",
             PolicyConfig::CacheAware { .. } => "cache_aware",
             PolicyConfig::PowerOfTwo { .. } => "power_of_two",
             PolicyConfig::PrefixHash { .. } => "prefix_hash",
@@ -1017,7 +1041,7 @@ mod tests {
     fn test_policy_config_name() {
         assert_eq!(PolicyConfig::Random.name(), "random");
         assert_eq!(PolicyConfig::RoundRobin.name(), "round_robin");
-        assert_eq!(PolicyConfig::DpSticky.name(), "dp_sticky");
+        assert_eq!(PolicyConfig::dp_sticky().name(), "dp_sticky");
 
         let cache_aware = PolicyConfig::CacheAware {
             cache_threshold: 0.8,
@@ -1051,9 +1075,15 @@ mod tests {
         let json = serde_json::to_string(&random).unwrap();
         assert_eq!(json, r#"{"type":"random"}"#);
 
-        let dp_sticky = PolicyConfig::DpSticky;
+        let dp_sticky = PolicyConfig::dp_sticky();
         let json = serde_json::to_string(&dp_sticky).unwrap();
-        assert_eq!(json, r#"{"type":"dp_sticky"}"#);
+        assert_eq!(
+            json,
+            r#"{"type":"dp_sticky","request_token_equivalent":512,"rebalance_factor":null,"rebalance_slack":0}"#
+        );
+        // A config written before dp_sticky had settings takes their defaults.
+        let parsed: PolicyConfig = serde_json::from_str(r#"{"type":"dp_sticky"}"#).unwrap();
+        assert_eq!(format!("{parsed:?}"), format!("{dp_sticky:?}"));
 
         let cache_aware = PolicyConfig::CacheAware {
             cache_threshold: 0.8,

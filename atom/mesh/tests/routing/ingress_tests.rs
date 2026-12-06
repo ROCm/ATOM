@@ -606,7 +606,7 @@ async fn a_regular_server_or_transport_error_releases_the_session_binding() {
         (closed, http::StatusCode::OK),
     ] {
         let (_pool, app, router) =
-            preparation_test_router(false, crate::config::PolicyConfig::DpSticky).await;
+            preparation_test_router(false, crate::config::PolicyConfig::dp_sticky()).await;
         let register = |url: &str| {
             app.worker_registry
                 .register(Arc::new(BasicWorkerBuilder::new(url).model_id("m").build()));
