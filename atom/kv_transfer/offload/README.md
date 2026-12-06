@@ -109,7 +109,11 @@ Four rules carry the module:
 | `hybrid/kimi_k3/state_tier.py` | Worker-side store/load driver for the state tier on its own executor; reports store/finished/failed hash sets for the engine-side `StateOffloadIndex` to apply. |
 | `atom_lmcache_staging.py` | Per-thread CUDA streams, staging buffer, ready/free events, env helpers. |
 | `mp/connector.py` | Capability-selected public `lmcache_mp` worker/scheduler shells. |
-| `mp/deployment.py` | LMCache MP configuration, topology, model namespace and server adapters. |
+| `mp/deployment.py` | LMCache MP configuration, topology, replication factors, model namespace, and the contexts both halves hand the backend. |
+| `mp/api.py` | The backend protocol (`BackendSpec`, `LookupBackend` / `LookupTicket`, `TransferBackend` / `TransferHandle`, `StoreLayout`, `TransferRequest`, `NativeStateSpec`, `SubmissionRefused`) and its threading contract. Imports only the standard library and torch. |
+| `mp/loading.py` | Which backend runs: `lmcache.mp.backend` (`inrepo` or `external`) and `lmcache.mp.backend_module`, with protocol version agreement. |
+| `mp/_lmcache_backend.py` | ATOM's in-repo LMCache backend: the protocol over LMCache's `AtomMP*Adapter` (server settings, salted keys, transfer spec, `EngineGroupInfo`, TP placement per LMCache version). |
+| `mp/conformance/` | The backend conformance kit: fake ATOM layouts and requests, the request lifecycle with failure injection, checked against `mp/api.py`. Imports only `mp/api.py`, so a backend's CI can vendor it. |
 | `mp/worker.py`, `mp/scheduler.py` | LMCache MP connector halves. The worker registers PAGE views, plus checkpoint image groups when the backend publishes them; the vLLM plugin builds it directly. |
 | `page_codec.py` | `pure_page_codec`: complete PAGE-only geometry (one tensor view per region, no SLOT state) and the `DSV4PageSlotCodec` shared by M3 and V4.1. |
 | `capabilities.py` | `publishes_native_state`, `copies_paged_state`, and `replays_state`: lightweight state-transfer capability checks, independent of Torch and byte codecs. |
@@ -121,7 +125,7 @@ Four rules carry the module:
 | `mp/lookup.py` | Scheduler-side MP lookups and read-lock bookkeeping. |
 | `mp/transfer.py` | Transfer identity, terminal detection and the fail-stop transfer deadline. |
 | `mp/page_views.py` | Shared validation of backend-published PAGE views. |
-| `mp/native_state_{layout,scheduler,worker}.py` | The PAGE-backed native-state layout and `stores_state_images`, scheduler leases, and the worker's restore into an Active SLOT. Its registration and block-id validation are `mp/worker.py`'s (shared with the plugin), and `require_native_state_server` is `mp/deployment.py`'s. |
+| `mp/native_state_{layout,scheduler,worker}.py` | The PAGE-backed native-state layout and `stores_state_images`, scheduler leases, and the worker's restore into an Active SLOT. Its registration and block-id validation are `mp/worker.py`'s (shared with the plugin); the backend checks the native chunk against its server when it connects. |
 | `kv_store/client.py` | The store client protocol every KV-store backend implements (register/unregister/exists/put/get/close/stats), and `CallRefused`. |
 | `kv_store/keys.py` | Layout namespace (with each backend's own prefix), the prompt's 16-byte chunk hash chain, and object key spelling. |
 | `kv_store/layouts.py` | The layouts a KV store moves (dense, M3 PAGE, V4.1 replay PAGE, Kimi-K3's dense KV beside its state images) and the codec for each; a backend names the subset it moves. |
@@ -266,6 +270,20 @@ python -m atom.entrypoints.openai_server \
     }
   }'
 ```
+
+The connector talks to LMCache through a backend (`mp/api.py`). By default it
+is ATOM's in-repo one (`mp/_lmcache_backend.py`). `"lmcache.mp.backend":
+"external"` loads `lmcache.integration.atom.atom_backend:SPEC` instead, or the
+`BackendSpec` that `"lmcache.mp.backend_module": "package.module:ATTRIBUTE"`
+names. A backend that cannot be imported or shares no protocol version with
+ATOM stops startup; ATOM never falls back to another backend on its own.
+
+Workers register uncollapsed ranks; each kernel group carries the TP
+replication factor (`tp_replicas`, the collapse factor below) and a save is
+submitted only from the rank LMCache keys the object by, `owner(w) = w - w % tp
++ w % dcp`. An LMCache whose `EngineGroupInfo` carries the factors places the
+objects and counts readers itself; with an older one the in-repo backend folds
+the replicated ranks as before.
 
 `tp_rank_collapse: auto` decides from the config alone, before any backend is
 built, and leaves every state-owning layout (`kimi_k3`, `qwen`, `dsv41`) one

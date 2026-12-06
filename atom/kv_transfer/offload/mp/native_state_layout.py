@@ -6,10 +6,10 @@
 The native codec streams PAGE units in ordinal order, with regions inside
 each unit. Every ordinal gets its own engine block-id list while aliasing the
 original PAGE allocation. No Active SLOT or extra state allocation is exposed.
-LMCache imports stay behind ``engine_group_infos`` so layout validation and
-copy-plan tests run without a GPU or LMCache's native extension. Every worker
-that registers this layout, and the scheduler naming its namespace, asks
-`stores_state_images` whether saves carry images.
+The layout is handed to the backend as an `mp.api.StoreLayout`
+(`store_layout`), so validation and copy-plan tests run without a GPU or any
+backend. Every worker that registers this layout, and the scheduler naming its
+namespace, asks `stores_state_images` whether saves carry images.
 """
 
 from __future__ import annotations
@@ -20,6 +20,7 @@ from typing import Any
 
 import torch
 
+from atom.kv_transfer.offload.mp import api
 from atom.kv_transfer.offload.mp.page_views import validate_page_views
 
 
@@ -43,21 +44,29 @@ class NativeStateMPLayout:
     # False: PAGE alone, no image group (`stores_state_images`).
     images: bool = True
 
-    def engine_group_infos(self) -> list[Any]:
-        """Convert the neutral plan at the actual LMCache registration boundary."""
-        from lmcache.v1.multiprocess.group_view import EngineGroupInfo
-
-        return [
-            EngineGroupInfo(
-                engine_group_id=group.engine_group_id,
-                layer_indices=group.tensor_indices,
-                tokens_per_block=group.tokens_per_block,
-                sw_size_tokens=group.sw_size_tokens,
-                recurrent_state=group.recurrent_state,
-                extra_object_group_tag=group.extra_object_group_tag,
-            )
-            for group in self.kernel_groups
-        ]
+    def store_layout(
+        self, native_state: api.NativeStateSpec, *, tp_replicas: int
+    ) -> api.StoreLayout:
+        """The layout as the backend registers it: tensors named
+        ``native_state.<i>`` in order, every group with ``tp_replicas``."""
+        names = [f"native_state.{i}" for i in range(len(self.tensors))]
+        return api.StoreLayout(
+            tensors=dict(zip(names, self.tensors, strict=True)),
+            groups=tuple(
+                api.KernelGroup(
+                    tensor_names=tuple(names[i] for i in group.tensor_indices),
+                    engine_group_id=group.engine_group_id,
+                    tokens_per_block=group.tokens_per_block,
+                    sw_size_tokens=group.sw_size_tokens,
+                    recurrent_state=group.recurrent_state,
+                    extra_object_group_tag=group.extra_object_group_tag,
+                    tp_replicas=tp_replicas,
+                )
+                for group in self.kernel_groups
+            ),
+            num_blocks=int(self.tensors[0].shape[0]),
+            native_state=native_state,
+        )
 
     def validate_unit_ids(self, unit_ids: Sequence[int]) -> tuple[int, ...]:
         """Validate the PAGE IDs addressed by one native checkpoint image."""
@@ -74,18 +83,6 @@ class NativeStateMPLayout:
         if len(set(ids)) != len(ids):
             raise ValueError("native checkpoint unit IDs must be distinct")
         return ids
-
-    def transfer_block_ids(
-        self, pages: Sequence[int], unit_ids: Sequence[int], count: int
-    ) -> list[list[int]]:
-        """One block-id list per engine group for a transfer of `count` chunks.
-
-        PAGE engine group 0 names `pages`. Image ordinal ``j`` names its unit
-        at the final chunk and the server's null block (``-1``) before it:
-        earlier chunks have PAGE only, and a boundary image is indivisible, so
-        all its ordinal groups are present at exactly the same final chunk.
-        """
-        return [list(pages)] + [[-1] * (count - 1) + [unit] for unit in unit_ids]
 
 
 def _positive_int(name: str, value: Any) -> int:
@@ -105,8 +102,8 @@ def build_native_state_mp_layout(
     """Validate and alias PAGE plus compact native STATE for LMCache MP.
 
     PAGE uses engine group zero. STATE ordinal ``j`` uses group ``1+j`` and one
-    logical chunk per block. The MP server's global null block ID must be
-    configured as ``-1``. The final ordinal's final region ends exactly at
+    logical chunk per block; a transfer names them as
+    `api.NativeStateSpec.expand_block_ids` says. The final ordinal's final region ends exactly at
     ``image_bytes``; its dim-0 stride continues to address the original full
     PAGE region. ``images=False`` registers PAGE alone: with no image group,
     LMCache's hit is the PAGE KV's own extent.

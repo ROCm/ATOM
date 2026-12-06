@@ -29,10 +29,11 @@ from atom.kv_transfer.offload.metadata import (
     NativeStateTransfer,
     SaveSpec,
 )
+from atom.kv_transfer.offload.mp import _lmcache_backend as lmc_backend
+from atom.kv_transfer.offload.mp import deployment
 from atom.kv_transfer.offload.mp.deployment import (
     _model_namespace,
     _tp_replication_factor,
-    require_native_state_server,
 )
 from atom.kv_transfer.offload.mp.native_state_layout import (
     build_native_state_mp_layout,
@@ -48,6 +49,7 @@ from atom.model_engine.arg_utils import (
 )
 from atom.model_engine.page_unit_checkpoint import PagedStateCheckpointSpec
 from atom.model_ops.attentions.deepseek_v4_replay import state_replay_tokens
+from tests.lmcache_mp_support import patch_worker_adapter, transfer_backend
 
 
 @dataclass
@@ -140,8 +142,15 @@ def _make_worker(*, images=True, dcp=1):
         instance.submitted.append(op)
         return instance.future
 
-    instance._adapter = SimpleNamespace(
-        submit_store_request=submit, submit_retrieve_request=submit
+    native_state = deployment.native_state_spec(spec, images=images)
+    instance._backend = transfer_backend(
+        SimpleNamespace(
+            lmcache_tokens_per_chunk=8 * dcp,
+            submit_store_request=submit,
+            submit_retrieve_request=submit,
+        ),
+        native_state=native_state,
+        native_layout=instance._native_layout.store_layout(native_state, tp_replicas=1),
     )
     return instance
 
@@ -235,7 +244,10 @@ def test_native_state_groups_share_one_presence_mask(worker):
         native_state=NativeStateTransfer((0, 25, 31), 32, 998, None),
     )
 
-    block_groups = worker._native_block_ids(req, 0, 32, loading=False)
+    # The worker names PAGE and the image's units; the backend expands them
+    # per engine group (`api.NativeStateSpec.expand_block_ids`).
+    worker._submit_save(req, object())
+    block_groups = worker.submitted[-1].block_ids
     state_presence = [
         [block_id != -1 for block_id in group] for group in block_groups[1:]
     ]
@@ -274,8 +286,8 @@ def test_unprovable_submission_retains_lease_until_the_deadline_stops_the_engine
         raise ConnectionError("server may have received request")
 
     if submit_raises:
-        worker._adapter.submit_store_request = unprovable
-        worker._adapter.submit_retrieve_request = unprovable
+        worker._backend.adapter.submit_store_request = unprovable
+        worker._backend.adapter.submit_retrieve_request = unprovable
     pending = worker._native_loads if loading else worker._native_saves
     if loading:
         worker._submit_load(request(loading=True), object())
@@ -702,8 +714,7 @@ def test_registration_reserves_every_restore_descriptor_slot(monkeypatch):
     import sys
     import types
 
-    from atom.kv_transfer.offload.mp import native_state_layout, native_state_worker
-    from atom.kv_transfer.offload.mp import worker as mp_worker
+    from atom.kv_transfer.offload.mp import native_state_worker
 
     parallel_state = types.ModuleType("aiter.dist.parallel_state")
     parallel_state.get_tp_group = lambda: SimpleNamespace(rank_in_group=0)
@@ -714,11 +725,8 @@ def test_registration_reserves_every_restore_descriptor_slot(monkeypatch):
         shutdown=lambda: None,
     )
     # The registration both MP workers share lives on the base worker.
-    monkeypatch.setattr(mp_worker, "_make_worker_adapter", lambda *_a, **_k: adapter)
-    monkeypatch.setattr(mp_worker, "require_native_state_server", lambda *_a: None)
-    monkeypatch.setattr(
-        native_state_layout.NativeStateMPLayout, "engine_group_infos", lambda _s: []
-    )
+    patch_worker_adapter(monkeypatch, lambda *_a, **_k: adapter)
+    monkeypatch.setattr(lmc_backend, "engine_group_infos", lambda *_a, **_k: [])
     monkeypatch.setattr(native_state_worker.torch.cuda, "Stream", lambda **_k: None)
     monkeypatch.setattr(native_state_worker.torch.cuda, "current_device", lambda: 0)
 
@@ -784,46 +792,45 @@ def test_raising_restore_keeps_its_descriptor_slot_until_the_deadline(
 
 
 def test_native_server_chunk_mismatch_fails_before_registration(monkeypatch):
-    from atom.kv_transfer.offload.mp import deployment
-
-    monkeypatch.setattr(
-        deployment.offcfg,
-        "build_lmcache_config",
-        lambda _: SimpleNamespace(chunk_size=256),
-    )
-    adapter = SimpleNamespace(lmcache_tokens_per_chunk=512)
+    """A native layout's namespace is built from the configured chunk, so the
+    backend refuses a server on another one while connecting, before any
+    layout is registered."""
+    monkeypatch.setattr(lmc_backend, "_server_places_tp", lambda: False)
+    adapter = SimpleNamespace(lmcache_tokens_per_chunk=512, closed=False)
+    adapter.shutdown = lambda: setattr(adapter, "closed", True)
+    monkeypatch.setattr(lmc_backend, "_make_worker_adapter", lambda *_a, **_k: adapter)
+    cfg = config(**{"lmcache.chunk_size": 256})
+    spec = PagedStateCheckpointSpec(32, 128, "native-test-v1", 80)
+    ctx = deployment.worker_context(cfg, 0, tp_replicas=1, checkpoint_spec=spec)
     with pytest.raises(ValueError, match="must match"):
-        require_native_state_server(adapter, config())
+        lmc_backend.make_transfer(ctx)
+    assert adapter.closed
 
 
 def test_native_namespace_changes_with_image_codec(monkeypatch):
-    from atom.kv_transfer.offload.mp import deployment
-
-    monkeypatch.setattr(deployment.offcfg, "build_lmcache_config", lambda _: object())
     monkeypatch.setattr(deployment.offcfg, "lmcache_replica_world_size", lambda _: 2)
     monkeypatch.setattr(
         deployment.offcfg, "build_page_namespace", lambda *_: "page-config"
     )
     first = PagedStateCheckpointSpec(32, 128, "native-test-v1", 80)
     second = replace(first, image_bytes=81)
-    assert _model_namespace(config(), checkpoint_spec=first) != _model_namespace(
-        config(), checkpoint_spec=second
-    )
+    assert _model_namespace(
+        config(), chunk_tokens=8, checkpoint_spec=first
+    ) != _model_namespace(config(), chunk_tokens=8, checkpoint_spec=second)
 
 
 def test_a_layout_without_images_has_a_namespace_of_its_own(monkeypatch):
     # Scheduler and workers that disagree about images find nothing, never
     # each other's objects.
-    from atom.kv_transfer.offload.mp import deployment
-
-    monkeypatch.setattr(deployment.offcfg, "build_lmcache_config", lambda _: object())
     monkeypatch.setattr(deployment.offcfg, "lmcache_replica_world_size", lambda _: 2)
     monkeypatch.setattr(
         deployment.offcfg, "build_page_namespace", lambda *_: "page-config"
     )
     spec = PagedStateCheckpointSpec(32, 128, "native-test-v1", 80)
-    with_images = _model_namespace(config(), checkpoint_spec=spec)
-    page_alone = _model_namespace(config(), checkpoint_spec=spec, images=False)
+    with_images = _model_namespace(config(), chunk_tokens=8, checkpoint_spec=spec)
+    page_alone = _model_namespace(
+        config(), chunk_tokens=8, checkpoint_spec=spec, images=False
+    )
     assert with_images != page_alone
     assert "::native-state-v1-" in with_images
     assert "::native-page-v1-" in page_alone
@@ -864,7 +871,7 @@ def test_native_transfers_are_submitted_and_polled_on_the_step_thread():
         submit.append(threading.current_thread() is threading.main_thread())
         return future
 
-    instance._adapter.submit_store_request = recording_submit
+    instance._backend.adapter.submit_store_request = recording_submit
     threads = threading.active_count()
     instance._submit_save(request(), object())
     future.ready = True

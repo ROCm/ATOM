@@ -260,6 +260,29 @@ class KVConnectorFactory:
             cls._classes_for[name] = (worker_class_for, scheduler_class_for)
 
     @classmethod
+    def register_external(cls, module_path: str) -> None:
+        """Register a full connector a third party ships (unstable).
+
+        ``module_path`` is ``"package.module:ATTRIBUTE"``; ``ATTRIBUTE`` is
+        called with this factory and registers its connector halves through
+        `register`, as ATOM's own backends do. Such a connector implements
+        every hook of `KVConnectorBase` / `KVConnectorSchedulerBase`, which
+        carry no stability promise. A storage backend for ``lmcache_mp`` uses
+        the narrow, versioned protocol instead (`offload/mp/api.py`).
+        """
+
+        module_name, _, attribute = module_path.partition(":")
+        if not module_name or not attribute:
+            raise ValueError(
+                f'external KV connector must be "package.module:ATTRIBUTE", '
+                f"got {module_path!r}"
+            )
+        register = getattr(importlib.import_module(module_name), attribute)
+        if not callable(register):
+            raise TypeError(f"external KV connector {module_path!r} is not callable")
+        register(cls)
+
+    @classmethod
     def canonical_name(cls, value: object, *, path: str = "kv_transfer_config") -> str:
         """Resolve a configured connector name through the shared registry.
 

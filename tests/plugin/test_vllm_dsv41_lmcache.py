@@ -216,7 +216,7 @@ def _v41_scheduler(cached):
     # What `LMCacheMPConnectorScheduler.__init__` creates and this hand-built
     # scheduler skips: the saves and loads below ship their tokens through it.
     s._token_shipper = TokenShipper()
-    s._mp_adapter = SimpleNamespace(end_session=lambda _session: None)
+    s._lookup_backend = SimpleNamespace(end_session=lambda _session: None)
     s._scheduler_deadline_s = 3600.0
     s._transfer_seen_at = {}
     s._finished_frontiers = {}

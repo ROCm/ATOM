@@ -582,7 +582,7 @@ def test_lookup_ready_in_lookup_thread_mode(fake_lmcache_modules):  # noqa: F811
     sched = mp_scheduler.LMCacheMPConnectorScheduler.__new__(
         mp_scheduler.LMCacheMPConnectorScheduler
     )
-    sched._mp_adapter = adapter
+    sched._lookup_backend = client._backend
     ChunkedOffloadSchedulerBase.__init__(
         sched, _config(), chunk_size=CHUNK, lookup_client=client
     )

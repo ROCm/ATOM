@@ -34,7 +34,7 @@ from atom.kv_transfer.offload.mp.scheduler import (
 )
 from atom.model_engine.engine_utility import EngineUtilityHandler
 from atom.model_engine.sequence import SequenceStatus
-from tests.lmcache_mp_support import bare_mp_scheduler
+from tests.lmcache_mp_support import bare_mp_scheduler, lookup_backend
 
 PROMPT = 64
 HIT = 8 * CHUNK  # what the fake tier answers
@@ -44,10 +44,13 @@ def _scheduler(monkeypatch, role="kv_consumer"):
     monkeypatch.setattr(transfer.time, "sleep", lambda _s: None)
     adapter = _Adapter(_Client(chunks=HIT // CHUNK))
     client = mp_lookup._MPLookupClient(
-        adapter, config=_config(role=role), timeout=1.0, poll_interval=0.01
+        lookup_backend(adapter),
+        config=_config(role=role),
+        timeout=1.0,
+        poll_interval=0.01,
     )
     sched = bare_mp_scheduler()
-    sched._mp_adapter = adapter
+    sched._lookup_backend = client._backend
     ChunkedOffloadSchedulerBase.__init__(
         sched, _config(role=role), chunk_size=CHUNK, lookup_client=client
     )
@@ -208,19 +211,13 @@ def test_a_load_planned_before_the_switch_retakes_its_pin_with_one_lookup(
     # from a remembered hit, so with no answer held) asks the tier again,
     # synchronously, when it is dispatched.
     sched, _, adapter = _scheduler(monkeypatch)
-    asked = []
-
-    def lookup(request_id, _tokens):
-        asked.append(request_id)
-        adapter._lookup_results[request_id] = HIT
-
-    adapter.maybe_submit_lookup_request = lookup
+    asked = len(adapter._client.lookups)
     spec = LoadSpec(hbm_cached_tokens=0, lmcache_cached_tokens=HIT, can_load=True)
     sched._load_specs["7"] = spec
     sched.set_offload_lookups(False)
 
     assert sched._ensure_lookup_pin(_seq(), "7", spec) is True
-    assert len(asked) == 1
+    assert len(adapter._client.lookups) == asked + 1
 
 
 def test_the_mp_shell_forwards_the_switch_to_its_scheduler(monkeypatch):
