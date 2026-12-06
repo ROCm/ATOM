@@ -25,7 +25,7 @@ seq 1 "$LINES" > "$O/big.txt"; g "$O" add -A; g "$O" commit -q -m big; HEAD=$(g 
 g "$O" checkout -q -b pushed "$BASE"; echo later > "$O/c.txt"; g "$O" add -A; g "$O" commit -q -m later
 g "$O" update-ref refs/pull/1/head "$(g "$O" rev-parse HEAD)"; g "$O" checkout -q main
 g "$O" branch -q -D pr pushed; g "$O" config uploadpack.allowAnySHA1InWant true
-P="$T/repo"; git clone -q "$O" "$P"; mkdir -p "$P/.claude/skills"
+P="$T/repo"; git clone -q --no-local "$O" "$P"; mkdir -p "$P/.claude/skills"
 ln -s "$S" "$P/.claude/skills/review-pr"
 mkdir -p "$T/bin" "$T/tmp"
 # fetch.sh fetches from https://github.com/x/y: here, the origin repository.
