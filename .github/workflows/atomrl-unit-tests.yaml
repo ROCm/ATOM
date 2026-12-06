@@ -195,4 +195,8 @@ jobs:
             atomrl/tests/lumen/patches/test_registry.py \
             atomrl/tests/lumen/patches/test_cli.py \
             atomrl/tests/lumen/models/test_launcher_parity.py \
-            atomrl/tests/lumen/models/test_training_stack_policy.py -q
+            atomrl/tests/lumen/models/test_training_stack_policy.py \
+            atomrl/tests/lumen/ops/test_hf_patch_sdpa_mask.py \
+            atomrl/tests/lumen/ops/test_sdpa_drop_masks.py \
+            atomrl/tests/lumen/ops/test_norm_class_routes.py \
+            atomrl/tests/lumen/test_config_defaults.py -q
