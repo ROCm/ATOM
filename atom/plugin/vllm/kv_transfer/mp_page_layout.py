@@ -76,6 +76,11 @@ _NON_PAGE_ROLES: frozenset[str] = frozenset(
         # entry as per-request recurrent state, addressed by request slot. It
         # is checked rather than merely skipped -- see `build_mp_transfer_tensors`.
         "per_request_state",
+        # Not a plane either: True says k_scale / v_scale hold one fixed scale
+        # for the whole tensor, which its binder recreates (a spec-decode draft
+        # with a declared pool). The plugin builds no such tensor, and a
+        # one-element scale would fail the block-axis check below.
+        "scale_is_per_tensor",
     }
 )
 
