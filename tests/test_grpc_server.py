@@ -329,13 +329,17 @@ def test_server_info_offers_no_early_handoff(serve, monkeypatch):
 
 
 @pytest.mark.parametrize(
-    "frontend, router, offered", [("1", "1", 128), ("1", "0", 0), ("0", "1", 0)]
+    "frontend, router, offered",
+    [("1", "1", 128), ("1", "0", 0), ("1", None, 0), ("0", "1", 0)],
 )
 def test_server_info_offers_the_hash_block_size_a_router_hashes_by(
     serve, monkeypatch, frontend, router, offered
 ):
     monkeypatch.setenv("ATOM_FRONTEND_PREFIX_HASH", frontend)
-    monkeypatch.setenv("ATOM_GRPC_ROUTER_PREFIX_HASH", router)
+    if router is None:  # the default: a router is asked for no chain
+        monkeypatch.delenv("ATOM_GRPC_ROUTER_PREFIX_HASH", raising=False)
+    else:
+        monkeypatch.setenv("ATOM_GRPC_ROUTER_PREFIX_HASH", router)
     monkeypatch.setattr(api_server, "kv_transfer_info_body", dict)
     monkeypatch.setattr(api_server, "server_info_body", lambda: {"dp_size": 8})
     engine = FakeEngine()
@@ -1037,6 +1041,13 @@ def _chained(tokens, size=2, fingerprint=None) -> frames.SubmitRequest:
     return replace(_submit(), prompt_token_ids=ids, prompt_hash_chain=chain)
 
 
+@pytest.fixture
+def router_hashes(monkeypatch):
+    """A server that reads its Session clients' hash chains: ones it trusts, which
+    is not the default."""
+    monkeypatch.setenv("ATOM_GRPC_ROUTER_PREFIX_HASH", "1")
+
+
 def _preprocessed_prompt(serve, request):
     """What `preprocess` is given as the prompt of `request`, submitted to a Session."""
     engine = FakeEngine([([5], "eos")])
@@ -1054,7 +1065,9 @@ def _preprocessed_prompt(serve, request):
     return prompt
 
 
-def test_the_routers_hash_chain_reaches_preprocess_with_its_prompt(serve):
+def test_the_routers_hash_chain_reaches_preprocess_with_its_prompt(
+    serve, router_hashes
+):
     request = _chained([7, 8, 9, 10, 11])
     prompt = _preprocessed_prompt(serve, request)
     assert isinstance(prompt, grpc_server.PrefixEncoding)
@@ -1062,7 +1075,7 @@ def test_the_routers_hash_chain_reaches_preprocess_with_its_prompt(serve):
     assert prompt.block_hashes is request.prompt_hash_chain.block_hashes
 
 
-def test_a_hash_chain_of_other_ids_is_dropped_not_shipped(serve, caplog):
+def test_a_hash_chain_of_other_ids_is_dropped_not_shipped(serve, router_hashes, caplog):
     request = _chained([7, 8, 9, 10, 11], fingerprint=1)
     with caplog.at_level("WARNING", logger="atom"):
         prompt = _preprocessed_prompt(serve, request)
@@ -1070,7 +1083,9 @@ def test_a_hash_chain_of_other_ids_is_dropped_not_shipped(serve, caplog):
     assert "prompt_hash_chain is not of its prompt" in caplog.text
 
 
-def test_a_hash_chain_is_dropped_when_the_prompt_is_not_the_one_sent(serve):
+def test_a_hash_chain_is_dropped_when_the_prompt_is_not_the_one_sent(
+    serve, router_hashes
+):
     # The ids come from kv_transfer_params, not from the buffer the chain was hashed of.
     kv = {"do_remote_prefill": True, "prompt_token_ids": [1, 2, 3]}
     request = replace(
@@ -1113,7 +1128,9 @@ def _counted(serve, *requests, size=2) -> dict:
     return {name: n for name, n in servicer.sessions.counts.items() if n}
 
 
-def test_the_session_counts_the_chains_it_ships_and_those_hashed_here(serve):
+def test_the_session_counts_the_chains_it_ships_and_those_hashed_here(
+    serve, router_hashes
+):
     ids = [7, 8, 9, 10, 11]
     fits = _chained(ids)
     assert _counted(serve, fits, fits, _submit()) == {
@@ -1131,6 +1148,42 @@ def test_the_session_counts_the_chains_it_ships_and_those_hashed_here(serve):
         "prompt_chains_shipped": 1,
         "prompt_chains_hashed_here": 3,
     }
+
+
+def _forged(tokens, size=2) -> frames.SubmitRequest:
+    """`_chained(tokens)` whose second link is another prompt's hash, under the
+    fingerprint of `tokens`: the server's check of that fingerprint passes it."""
+    request = _chained(tokens, size)
+    sent = request.prompt_hash_chain.block_hashes
+    hashes = sent.as_array()
+    other = _chained([1] * len(tokens), size).prompt_hash_chain.block_hashes
+    hashes[1] = other.as_array()[1]
+    forged = PrefixBlockHashes(size, sent.seed, sent.num_tokens, hashes.tobytes())
+    chain = request.prompt_hash_chain._replace(block_hashes=forged)
+    return replace(request, prompt_hash_chain=chain)
+
+
+@pytest.mark.parametrize("make", [_chained, _forged])
+def test_a_clients_hash_chain_is_not_read_by_default(serve, monkeypatch, make):
+    # No check made of a chain tells every forged link (the server checks the
+    # fingerprint, the engine three links), so one is read only from clients the
+    # server is told to trust: by default the ids alone reach preprocess, which
+    # hashes them, and the request counts as hashed here.
+    monkeypatch.delenv("ATOM_GRPC_ROUTER_PREFIX_HASH", raising=False)
+    request = make([7, 8, 9, 10, 11, 12, 13, 14])
+    assert _preprocessed_prompt(serve, request) is request.prompt_token_ids
+    assert _counted(serve, request) == {
+        "requests": 1,
+        "prompt_chains_hashed_here": 1,
+    }
+
+
+def test_a_trusting_server_ships_a_forged_link_as_it_was_sent(serve, router_hashes):
+    # What ATOM_GRPC_ROUTER_PREFIX_HASH=1 takes on its client's word.
+    request = _forged([7, 8, 9, 10, 11, 12, 13, 14])
+    prompt = _preprocessed_prompt(serve, request)
+    assert prompt.block_hashes is request.prompt_hash_chain.block_hashes
+    assert _counted(serve, request) == {"requests": 1, "prompt_chains_shipped": 1}
 
 
 def test_a_chain_is_shipped_only_as_the_one_its_client_sent():
@@ -1158,7 +1211,7 @@ def test_a_chain_is_shipped_only_as_the_one_its_client_sent():
     assert not grpc_session._ships(sent, SimpleNamespace())
 
 
-def test_server_info_carries_the_session_counts(serve, monkeypatch):
+def test_server_info_carries_the_session_counts(serve, monkeypatch, router_hashes):
     monkeypatch.setattr(api_server, "kv_transfer_info_body", dict)
     monkeypatch.setattr(api_server, "server_info_body", dict)
     engine = _shipping(FakeEngine([([5], "eos")]))

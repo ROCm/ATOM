@@ -490,6 +490,19 @@ and catches it; set it when chasing a corruption that does not reproduce.
 | **ATOM_PREFIX_FAST_WALK** | bool | true | Look the prompt's chain up with C-speed `map` rounds (the first block alone, then 16, 64, ... blocks, so a cold prompt costs one lookup), compare tokens on the last hit block only (all blocks if that one differs), and let `allocate` claim the blocks `can_allocate` found instead of walking the prompt again; any block that changed in between sends it back to the block-by-block walk. `0` walks block by block with a token compare per block. |
 | **ATOM_PREFIX_WALK_MEMO** | bool | true | Reuse a waiting request's prefix walk across the probes that run every scheduler tick: the delayer's head check and probe, and the DP chunk-cost estimate (`BlockManager.can_allocate_memoized`). It walks again when a hash the walk read is evicted, remapped to another block or revoked by a republish of its block, the hash at its first miss is published, `clear_cache` runs, more than 8192 such changes happened since its last check, or the request's token count or seed changed. The fit, state gates and replay are re-asked on every tick, so the answer equals the exact probe; admission still probes exactly. `0` re-walks every tick. |
 
+## gRPC Session
+
+Set on the engine (`--grpc-port`); they act on requests that arrive over a Session
+(atomesh with `--atom-grpc-session`) and leave Generate calls and the HTTP routes as they are.
+What a server's Sessions did with each is in `GetServerInfo`'s
+`server_info_json["session_counts"]` and in the log line written as each Session ends.
+
+| Variable | Type | Default | Description |
+|----------|------|---------|-------------|
+| **ATOM_GRPC_ROUTER_PREFIX_HASH** | bool | false | Let a Session's client hash each prompt's prefix block chain: `GetServerInfo` names this engine's hash block size (`prefix_hash_block_size`), the router sends the chain as `RequestSpec.prompt_hash_chain`, and the API process ships it to the engine instead of hashing the prompt (needs `ATOM_FRONTEND_PREFIX_HASH`). **Enable only where nothing but a trusted router (atomesh) can reach the gRPC port.** The hashes are the client's word: the server checks their fingerprint against the prompt ids and the engine rehashes three links (first, middle, last), so a client can send another prompt's hashes for the links that are not rehashed, get a prefix hit on KV that is not its prompt's (wrong output), and have its own blocks published under those hashes for later requests to hit. `0` (the default): the router is told 0 and sends no chain, a chain a client sends anyway is not read, and the engine hashes as it does for HTTP; such a request is counted in `prompt_chains_hashed_here`. |
+| **ATOM_GRPC_PACKED_INT_LISTS** | bool | true | Carry the block ids in `kv_transfer_params` as packed int64 frames (`Value.int_list_value`) instead of one `Value` per id. The server offers to read them (`GetServerInfo`'s `packed_int_lists`) and packs its own `kv_transfer_params_output` for a client whose Session call says it reads them (metadata `atom-packed-int-lists: 1`). `0`: neither, as a server without the option; the ids go as `Value`s in both directions. |
+| **ATOM_GRPC_DECODE_KV_OUTPUT** | bool | false | Return a decode request's (`kv_transfer_params.do_remote_prefill`) `kv_transfer_params_output` in its Completions item. That is the decode instance's own block table, an id per prompt block, which no router reads, so by default it stays on the instance. A prefill request's, which the router hands to the decode instance, is always returned. `1` returns the decode one too. |
+
 ## KV pool backend
 
 No variables. The paged KV pool is the engine's own unless a KV connector

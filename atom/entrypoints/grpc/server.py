@@ -411,9 +411,13 @@ class AtomEngineServicer(pb_grpc.AtomEngineServicer):
         )
         if prompt is None:
             raise ValueError("prompt_token_ids is required")
-        # The chain the router hashed is of the ids it sent, and of no others.
+        # The chain the router hashed is of the ids it sent, and of no others; and
+        # it is read only where this server's clients are trusted to hash.
         chain = request.prompt_hash_chain
-        if prompt is not request.prompt_token_ids:
+        if (
+            prompt is not request.prompt_token_ids
+            or not envs.ATOM_GRPC_ROUTER_PREFIX_HASH
+        ):
             chain = None
         buffer = self.steps.callback(session.put, session.flush)
 
@@ -448,7 +452,7 @@ class AtomEngineServicer(pb_grpc.AtomEngineServicer):
             session.abandon(submission, preprocessing)
             return
         submission.seq = seq
-        session.preprocessed(submission, seq)
+        session.preprocessed(submission, seq, chain)
         api._validate_sequence_context_length(seq, params)
         try:
             await api._submit_engine_requests([seq])

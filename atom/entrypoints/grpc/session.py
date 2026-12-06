@@ -40,7 +40,7 @@ ABORTED = "aborted"  # the engine's finish reason for an aborted request
 COUNTS = (
     "requests",  # preprocessed
     "prompt_chains_shipped",  # of them: shipped the block hashes its client sent
-    "prompt_chains_hashed_here",  # of them: sent hashes that did not fit, hashed here
+    "prompt_chains_hashed_here",  # of them: hashed here; its hashes unread or unfit
     "kv_params_packed",  # of them: their kv_transfer_params came with packed block ids
     "kv_outputs",  # Completions items that returned kv_transfer_params
     "kv_outputs_packed",  # of them: to a client that reads packed block ids
@@ -170,13 +170,14 @@ class Session:
         if not aborting and (submission.aborted or not self.open):
             self.api.cleanup_stream(submission.engine_id, aborted=True)
 
-    def preprocessed(self, submission: Submission, seq) -> None:
-        """Counts `submission`, whose `seq` its preprocess made."""
+    def preprocessed(self, submission: Submission, seq, read) -> None:
+        """Counts `submission`, whose `seq` its preprocess made; `read` is the chain
+        of its client's that preprocess was given, None when the server read none."""
         counts, request = self.sessions.counts, submission.request
         counts["requests"] += 1
-        sent = request.prompt_hash_chain
-        if sent is not None:
-            shipped = "shipped" if _ships(sent, seq) else "hashed_here"
+        if request.prompt_hash_chain is not None:
+            ships = read is not None and _ships(read, seq)
+            shipped = "shipped" if ships else "hashed_here"
             counts[f"prompt_chains_{shipped}"] += 1
         counts["kv_params_packed"] += request.packed_kv
 

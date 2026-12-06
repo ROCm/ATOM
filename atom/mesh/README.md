@@ -289,7 +289,10 @@ chunked KV transfer. Image, video, audio and embedding input is refused for ATOM
 workers, as is `/v1/responses`. Each request is one Generate call; with
 `--atom-grpc-session`, the requests to an instance share one Session stream instead,
 one message per engine step; one sampling `n` above 1 keeps its Generate call, which ATOM
-serves and its Session refuses.
+serves and its Session refuses. Over a Session, atomesh also hashes each prompt's prefix
+block chain for an instance that asks for it: one started with
+`ATOM_GRPC_ROUTER_PREFIX_HASH=1`, which is off by default and for an instance whose gRPC
+port only atomesh can reach (see `docs/environment_variables.md`).
 
 ## Architecture
 

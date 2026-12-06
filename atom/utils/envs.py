@@ -1603,9 +1603,14 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # gRPC Session: tell the router this engine's hash block size (GetServerInfo's
     # `prefix_hash_block_size`), so it hashes each prompt's block chain itself
     # and sends it as RequestSpec.prompt_hash_chain; the API process then ships
-    # that chain instead of hashing. "0": the router is told 0 and sends none.
+    # that chain instead of hashing. "0" (the default): the router is told 0 and
+    # sends none, and a chain a client sends anyway is not read. The hashes are
+    # the client's word: only their fingerprint and three sampled links are
+    # checked, so a client can name another prompt's blocks and be served, and
+    # publish, KV that is not its prompt's. "1" only where nothing but a trusted
+    # router (atomesh) reaches the gRPC port.
     "ATOM_GRPC_ROUTER_PREFIX_HASH": lambda: (
-        os.getenv("ATOM_GRPC_ROUTER_PREFIX_HASH", "1") == "1"
+        os.getenv("ATOM_GRPC_ROUTER_PREFIX_HASH", "0") == "1"
     ),
     # gRPC Session: kv_transfer_params block ids as packed int64 frames, not one
     # Value per id. The server offers to read them (GetServerInfo's
