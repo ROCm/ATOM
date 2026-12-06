@@ -647,8 +647,10 @@ class KimiSparseMoeBlock(nn.Module):
             # single-tensor op sum internally.
             summed = maybe_dual_stream_forward_op(hidden_states, self.prefix)
             return summed, None
-        # Traced here: the merged front's row bound would become a shape guard
-        # frozen at compile time, so this path always runs the split front.
+        # Without the dual-stream op this call may be traced, where the merged
+        # front's row bound would freeze as a compile-time guard, so it always
+        # runs the split front. Eager callers without dual-stream (a non-default
+        # config) take that cost too.
         return self.split_moe_forward(hidden_states, merge_front=False)
 
     def routed_expert_forward(

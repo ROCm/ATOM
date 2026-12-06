@@ -370,3 +370,15 @@ def test_traced_forward_keeps_the_split_front(make_block):
     actual = moe.traced_forward(x)
     assert not any(w is moe.front_proj.merged_weight for w in block.gemms)
     torch.testing.assert_close(sum(actual), sum(moe(x)), rtol=0, atol=0)
+
+
+def test_dual_stream_op_targets_keep_the_merged_front(make_block):
+    """Both eager dual-stream op targets decide merged/split per step."""
+    block = make_block(tp=2)
+    block.load()
+    moe = block.moe
+    x = torch.randint(-2, 3, (8, 16)).bfloat16()
+    for run in (moe.single_stream_moe_forward, moe.single_stream_split_moe_forward):
+        block.gemms.clear()
+        run(x)
+        assert any(w is moe.front_proj.merged_weight for w in block.gemms)
