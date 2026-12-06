@@ -403,10 +403,13 @@ def prepare_chunk_major_groups(
         ), (job_span, pos_span, num_tiles) in zip(group_slices, tile_spans)
     ]
 
-    # Both uploads only enqueue. A pageable ``.to(device, non_blocking=False)``
-    # returns once the stream has run everything queued before it, so a copy
-    # thread working on the forward's stream waited for the whole forward step
-    # in flight, once per window.
+    # Both uploads only enqueue, on the current stream. A pageable
+    # ``.to(device, non_blocking=False)`` returns once the stream has run
+    # everything queued before it, so a copy thread working on the forward's
+    # stream waited for the whole forward step in flight, once per window.
+    # The kernels must therefore launch on the stream that prepared them:
+    # ``DenseKVByteCodec.prepare_block_id_groups`` prepares under an explicit
+    # stream and ``_validate_prepared_owner`` rejects a launch on any other.
     metadata = upload_numpy(np.asarray(values, dtype=np.int64), device)
     tile_table = upload_numpy(tile_table.numpy(), device)
     return PreparedChunkMajorGroups(
