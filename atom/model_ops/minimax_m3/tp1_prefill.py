@@ -69,13 +69,15 @@ def kernels_available() -> bool:
 
 
 def deployment(atom_config) -> bool:
-    """The switch is on for a TP1 P/D prefill producer. Reads no GPU (the
-    weight cache key, which a launch's main process takes)."""
+    """The switch is on for a MiniMax-M3 TP1 P/D prefill producer. Reads no GPU
+    (the weight cache key, which a launch's main process takes)."""
+    from atom.config import _is_minimax_m3_config
     from atom.kv_transfer.disaggregation.pd_producer import pd_producer_configured
 
     return (
         bool(envs.ATOM_M3_TP1_PREFILL)
         and atom_config.tensor_parallel_size == 1
+        and _is_minimax_m3_config(atom_config.hf_config)
         and pd_producer_configured(atom_config)
     )
 
