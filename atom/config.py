@@ -2378,9 +2378,10 @@ class Config:
     # window receptive field under ATOM_DSV4_STATE_REPLAY (`deepseek_v4_replay`).
     state_replay_tokens: int = 0
     # Trailing positions the per-request state holds, when that is all it
-    # holds: a forward starting at least this far before a prompt's end writes
-    # the whole state, so a resume there needs no checkpoint behind it
-    # (`BlockManager._joint_kv_boundary`). 0 = the state is the request's
+    # holds: a forward starting at least this far before a prompt's end has
+    # written the whole state by that end, so a resume there needs no checkpoint
+    # behind it (`BlockManager._joint_kv_boundary`); none is kept before it has
+    # (`Sequence.state_rebuilt_until`). 0 = the state is the request's
     # history and must be restored. Set by the model, not a flag: the ring of a
     # DSpark draft window kept as per-request state (`draft_window.py`).
     state_rebuild_tokens: int = 0

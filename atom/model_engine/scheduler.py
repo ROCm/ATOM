@@ -786,11 +786,12 @@ def _cut_floor(seq: Sequence, start: int, resume: int) -> int:
     (`BlockManager.replay_start`) holds no state worth keeping. A DeepSeek-V4
     bounded replay has rebuilt the state whole by that point, so a cut may land
     right on it, and a later branch at the same hit restores from there instead
-    of replaying again."""
+    of replaying again. A prefill from a rebuilt boundary has the state whole
+    from `Sequence.state_rebuilt_until` on, so a cut may land on that too."""
     floor = max(start, resume, seq.replay_until)
     if seq.replays_hit and floor > start:
         floor -= 1
-    return floor
+    return max(floor, seq.state_rebuilt_until - 1)
 
 
 def _scheduled_replay_until(batch, i: int) -> int:
@@ -3297,6 +3298,7 @@ class Scheduler:
                     seq.offload_joint.boundary_tokens = 0
                     seq.offload_joint.boundary_hash = -1
                     seq.offload_joint.state_rebuilt = False
+                    seq.state_rebuilt_until = 0
                     seq.offload_joint.hbm_hit_tokens = 0
 
             if seq.offload_joint.load_hash != -1:
@@ -3812,6 +3814,7 @@ class Scheduler:
             seq.offload_joint.boundary_tokens = 0
             seq.offload_joint.boundary_hash = -1
             seq.offload_joint.state_rebuilt = False
+            seq.state_rebuilt_until = 0
             seq.offload_joint.hbm_hit_tokens = 0
             if not disowned:
                 # Cannot back private copies; drop the whole table so the

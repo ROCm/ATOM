@@ -412,7 +412,9 @@ def _connector_class():
                 ptrs += (r.base_addr + np.cumsum([0, *chunks[:-1]])).tolist()
                 sizes += chunks
             if self.transfer_engine.batch_register_memory(ptrs, sizes) != 0:
-                raise RuntimeError("the send process could not register its staging")
+                raise RuntimeError(
+                    "the send process could not register its staging and slot regions"
+                )
             self._local_metadata = self._make_local_metadata(num_slots=self._num_slots)
             self._warm_gathers()
             # Recorded behind the warm-up gathers, so they ran before this serves.

@@ -124,7 +124,8 @@ class JointBoundaryDecision:
     STATE leg came from (HBM image vs. an image-sized H2D), decided here because
     it is a read of the same cache state the boundary was computed against.
     `state_rebuilt` means there is no image at all: the forward from the
-    boundary writes the whole state (`Config.state_rebuild_tokens`).
+    boundary has written the whole state `Config.state_rebuild_tokens`
+    positions on (`Sequence.state_rebuilt_until`), by the prompt's end.
     """
 
     boundary_tokens: int = 0
@@ -1243,6 +1244,7 @@ class BlockManager:
         code got from resetting at the top of every boundary walk.
         """
         seq.offload_joint.reset_joint()
+        seq.state_rebuilt_until = 0
         if decision.skip_reason is not None:
             self.joint_skips[decision.skip_reason] = (
                 self.joint_skips.get(decision.skip_reason, 0) + 1
@@ -1251,6 +1253,10 @@ class BlockManager:
         seq.offload_joint.boundary_tokens = decision.boundary_tokens
         seq.offload_joint.boundary_hash = decision.boundary_hash
         seq.offload_joint.state_rebuilt = decision.state_rebuilt
+        if decision.state_rebuilt:
+            seq.state_rebuilt_until = (
+                decision.boundary_tokens + self.state_rebuild_tokens
+            )
         seq.offload_joint.kv_tokens = decision.kv_tokens
         seq.offload_joint.claim_tokens = decision.claim_tokens
         self.joint_boundaries += 1
@@ -1975,6 +1981,7 @@ class BlockManager:
                 table.append(block_id)
         seq.num_cached_tokens = hbm_tokens
         seq.offload_joint.reset_joint()
+        seq.state_rebuilt_until = 0
         return True
 
     def _drop_boundary_state(self, seq: Sequence) -> None:
@@ -2094,6 +2101,7 @@ class BlockManager:
                     seq.offload_joint.boundary_tokens = 0
                     seq.offload_joint.boundary_hash = -1
                     seq.offload_joint.state_rebuilt = False
+                    seq.state_rebuilt_until = 0
                     seq.offload_joint.kv_tokens = 0
                 seq.offload_joint.claim_tokens = min(
                     int(seq.offload_joint.claim_tokens or 0),
@@ -2207,6 +2215,7 @@ class BlockManager:
             seq.offload_joint.boundary_tokens = 0
             seq.offload_joint.boundary_hash = -1
             seq.offload_joint.state_rebuilt = False
+            seq.state_rebuilt_until = 0
             seq.offload_joint.hbm_hit_tokens = 0
         return True
 
@@ -3561,6 +3570,9 @@ class BlockManager:
         that nothing will ever resume from. A decode boundary (`snapshot_step`
         >= 0) is kept only by a class whose `decode_keep` is not `KEEP_NONE`.
 
+        Nothing below `seq.state_rebuilt_until`: the prefill from a rebuilt
+        boundary has not yet written the whole state there.
+
         The position must be exact. A checkpoint holds state as of the forward's
         last token, so a forward that overshoots a rung is ahead of the hash it
         would be filed under; the scheduler cuts prefill chunks to land here,
@@ -3609,7 +3621,7 @@ class BlockManager:
         position at or past the prompt end is past it too.
         """
         interval = self.state_checkpoint_interval_tokens
-        if interval == 0 or pos <= 0:
+        if interval == 0 or pos <= 0 or pos < seq.state_rebuilt_until:
             return []
         # -1: no grid, so `pos % interval` has nothing to say and asking it
         # would be a ZeroDivisionError's less honest cousin — -1 divides
@@ -4031,6 +4043,7 @@ class BlockManager:
 
         seq.offload_joint.load_hash = -1
         seq.offload_joint.reset_joint()
+        seq.state_rebuilt_until = 0
 
     def _release_live_or_transfer_slots(self, slots) -> None:
         """Hand back live slots to the pool, transfer slots to their own list."""

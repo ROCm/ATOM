@@ -238,8 +238,9 @@ class OffloadJointRecord:
     boundary_hash: int = -1
     # The state leg is the forward itself: the boundary is at least
     # `Config.state_rebuild_tokens` before the prompt's end, so the request
-    # resumes there on a fresh state slot and its prefill writes the whole
-    # state. No checkpoint is restored or loaded for it.
+    # resumes there on a fresh state slot and its prefill has written the
+    # whole state by the prompt's end (`Sequence.state_rebuilt_until`). No
+    # checkpoint is restored or loaded for it.
     state_rebuilt: bool = False
     # How far the KV leg transfers, in tokens: the LMCache chunk that *covers*
     # the boundary above, which is at or past it. The request still only claims
@@ -455,6 +456,12 @@ class Sequence:
         # than when it retired. Retire files nothing at or before it: with
         # forwards in flight the slot has moved on by then.
         self.scheduled_checkpoint_pos = 0
+        # A rebuilt boundary (`OffloadJointRecord.state_rebuilt`) plus
+        # `Config.state_rebuild_tokens`: where the prefill from it has written
+        # the whole state. Below it the fresh slot still holds its previous
+        # occupant's rows, so no checkpoint is cut or kept there. Outlives the
+        # joint record, which the load's completion clears. 0 = no rebuild.
+        self.state_rebuilt_until = 0
         self.prefix_cache_hit_tokens = 0
         # True iff this seq is mid-prefill (chunked prefill produced KV for
         # some prompt tokens but not all). Maintained by the scheduler:

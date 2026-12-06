@@ -3882,6 +3882,29 @@ class TestPromptEndAnchorTemplateMargin:
         assert bm.allocate(nxt, hit)
         assert index.requested == []
 
+    def test_no_checkpoint_inside_a_ring_the_rebuild_has_not_written(self):
+        """A grid rung under `RING` past a rebuilt boundary would file the fresh
+        slot's previous occupant's rows: no cut lands there and nothing is kept,
+        also once the load's completion has cleared the joint record. From
+        `RING` on the state is whole and rungs are kept again."""
+        from atom.model_engine.scheduler import _cut_floor
+
+        bm = self._grid_bm(interval=self.BLOCK)
+        self._monkeypatch.setattr(bm, "state_rebuild_tokens", self.RING)
+        t1 = self._prompt([], 7 * self.BLOCK + 5)
+        self._evicted_turn(bm, t1)
+        nxt = self._next_turn(t1, 80)
+        assert bm.allocate(nxt, bm.can_allocate(nxt))
+        b = nxt.offload_joint.boundary_tokens
+        assert nxt.offload_joint.state_rebuilt, bm.joint_skips
+        nxt.offload_joint.reset_joint()  # as `_mark_offload_load_ready` clears it
+        assert nxt.state_rebuilt_until == b + self.RING
+        assert not bm.checkpointers_at(nxt, b + self.BLOCK)
+        assert _cut_floor(nxt, b, b) == b + self.RING - 1
+        assert bm.checkpointers_at(nxt, b + self.RING)
+        bm.deallocate(nxt)
+        assert nxt.state_rebuilt_until == 0
+
     def test_a_fork_just_above_a_grid_rung_loses_its_demand(self):
         """What the drop gives up. Prompts share a 6-block prefix and fork
         after it; the first one's anchor floors to 4 blocks, inside the shared
