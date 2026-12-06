@@ -252,7 +252,7 @@ panel() {  # <scenario> [env...] -> the card's Review and Panel lines, or the fa
   env SCEN="$1" HOME="$SECRET/home" ATOM_BOT_TOKEN=ghp_ENVSECRET \
     ATOM_BOT_TOKEN_FILE="$SECRET/token" GH_TOKEN=ghp_GHTOKEN GITHUB_TOKEN=ghp_GITHUB \
     GH_CONFIG_DIR="$SECRET/gh" ACTIONS_RUNTIME_TOKEN=ghp_RUNTIME "${@:2}" \
-    T="$T" bash "$T/region.sh" 2>&1
+    T="$T" bash "$S/_run.sh" bash "$T/region.sh" 2>&1
 }
 want() {  # <name> <output> <fixed string>
   if printf '%s\n' "$2" | grep -qF -- "$3"; then :; else
@@ -315,16 +315,17 @@ cause=$( { echo 'DEADLINE=$(date +%s); ATOM_AGENT_TIMEOUT=60'
   printf '. %q\n' "$S/_run_lib.sh"; echo 'say() { :; }'
   printf 'run_agent x /dev/null %s/o %s/c.cause %s/st %s/c.status true & wait $! || true; cat %s/c.cause\n' \
     "$T" "$T" "$T" "$T" "$T"
-} | bash 2>&1 )
+} | bash "$S/_run.sh" bash 2>&1 )
 exact "a budget refusal in a background agent reaches the caller" "$cause" "budget"
 
-# ---- a run killed mid-panel: its agents' sandboxes end with it, owned by their scopes.
-# TERM (the job's timeout) runs run_one's own traps (run_traps), which end the run's
-# scopes; SIGKILL runs none, and the next run's start (sandbox_sweep) ends what it left.
-# Either way no process of the run's sandboxes and no scope of the run is left.
+# ---- a run killed mid-panel: its jobs and its agents' sandboxes end with it, by its
+# units (_run.sh). TERM (the job's timeout) reaches the run's holder, which stops every
+# unit of the run, run_one's own trap (run_traps) classifying it; SIGKILL ends nothing,
+# and the next run's start (sandbox_sweep) stops its slice. Either way no process of the
+# run -- its work, its jobs, its sandboxes -- and no unit of it is left.
 . "$S/_sandbox.sh"
 killed_run() {  # <signal> -> "running: yes|no", "status: <class>", then each process
-  # still holding the run's WORK and each scope of the run still loaded
+  # still holding the run's WORK and each unit of the run still loaded
   local W rp; W=$(mktemp -d "$WR/k.XXXX")
   printf '{"number": 7, "title": "t", "headRefOid": "%s", "baseRefOid": "%s"}\n' "$HEAD" "$BASE" > "$W/pr_meta.json"
   printf '{"coverage": "1 files", "rules": ["K3"], "tiers": {"a.py": "TIER3"}}\n' > "$W/rules.json"
@@ -338,11 +339,15 @@ killed_run() {  # <signal> -> "running: yes|no", "status: <class>", then each pr
     printf 'W=%s\nSKILL=%s\nPROJ=%s\nAGENT_ROOT=%s\nAGENT=%s\nREFUTER_BIN=%s\nSTATUS=%s\n' \
       "$W" "$T/skill" "$T" "$T" "$T/agent" "$T/agent" "$W/status"
     echo 'WORKER_CMD=("$AGENT"); DEADLINE=$(( $(date +%s) + 3600 ))'
-    echo 'ATOM_AGENT_TIMEOUT=120; ATOM_REVIEW_RETRIES=1'
+    echo 'ATOM_AGENT_TIMEOUT=120; ATOM_REVIEW_RETRIES=2'
     echo 'run_traps'
     echo 'run_panel'
-  } > "$T/killed.sh"
-  env HOME="$SECRET/home" bash "$T/killed.sh" > "$W/run.out" 2>&1 & rp=$!
+  } > "$W/killed.sh"
+  # The run's directory is W, as run_one.sh's is its WORK: its id is W's name. Every
+  # process of the run names W on its command line: the holder and its work (killed.sh,
+  # in W), the work's jobs (subshells of it), the sandboxes (their argv and directory).
+  env HOME="$SECRET/home" REVIEW_PR_RUN_DIR="$W" bash "$S/_run.sh" bash "$W/killed.sh" \
+    > "$W/run.out" 2>&1 & rp=$!
   python3 - "$W/finder-1.status/outcome.json" <<'PY'
 import json, sys, time
 deadline, phase = time.monotonic() + 30, None
@@ -357,18 +362,15 @@ PY
   kill "-$1" "$rp"; wait "$rp"
   if [ "$1" = KILL ]; then sandbox_sweep; fi
   echo "status: $(cut -f1 "$W/status" 2>/dev/null)"
-  # A sandbox's process names the run's WORK on its command line: the runner and bwrap
-  # (their argv), the agent and its child (their directory). Not one: a SIGKILLed run's
-  # orphaned job reading the outcome record of the attempt that just ended, which is
-  # bookkeeping outside any sandbox and ends on its own.
-  pgrep -u "$(id -u)" -af -- "$W/" | grep -vF "_sandbox_run.py outcome $W/" | sed 's/^/process: /'
-  { sandbox_units "review-pr-$rp-*" || echo "(the user manager did not list them)"; } | sed 's/^/unit: /'
+  pgrep -u "$(id -u)" -af -- "$W/" | sed 's/^/process: /'
+  { sandbox_units "review-pr-$(systemd-escape -- "${W##*/}")*" || echo "(the user manager did not list them)"; } \
+    | sed 's/^/unit: /'
 }
 for sig in TERM KILL; do
   out=$(killed_run "$sig")
   exact "killed run ($sig): an agent was running when it was killed" "$out" "running: yes"
-  lacks "killed run ($sig): no process of its sandboxes is left" "$out" "process: "
-  lacks "killed run ($sig): no scope of the run is left" "$out" "unit: "
+  lacks "killed run ($sig): no process of the run, its jobs or its sandboxes is left" "$out" "process: "
+  lacks "killed run ($sig): no unit of the run is left" "$out" "unit: "
   if [ "$sig" = TERM ]; then
     exact "killed run (TERM): its own trap classified it" "$out" "status: flow"
   fi

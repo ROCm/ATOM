@@ -6,8 +6,10 @@
     python3 -I _sandbox_run.py <parent pid> <status file> <seconds> <memory> <tasks> \
         <fs bytes> <own dir> <model host> <model port> -- <bwrap argv...>
     python3 -I _sandbox_run.py outcome <status file>
+    python3 -I _sandbox_run.py tether <parent pid> -- <command...>
 
-(`-` `-` for no model endpoint). It runs in the agent's own systemd scope (memory.max <memory> bytes, pids.max <tasks>)
+(`-` `-` for no model endpoint; `tether` runs a command that dies with its parent, see
+tether()). It runs in the agent's own systemd scope (memory.max <memory> bytes, pids.max <tasks>)
 and in a user and mount namespace of its own (unshare -Urm), and:
 
 0. first of all, dies with its parent (PR_SET_PDEATHSIG, SIGKILL), and goes no further
@@ -15,9 +17,9 @@ and in a user and mount namespace of its own (unshare -Urm), and:
    the setting was made, so nothing would end this process with it. bwrap dies with this
    process in turn (--die-with-parent), and the sandbox's pid 1 with bwrap. That chain is
    the first line only: what owns the sandbox's lifetime is its scope, a unit of its own
-   name (_sandbox.sh SBX_UNIT), which the run kills whole when it ends, however it ends,
-   and which systemd itself stops past its RuntimeMaxSec, with this process stopped or
-   gone;
+   name (_sandbox.sh SBX_UNIT) in its run's slice, which the run stops whole when it
+   ends, however it ends (_run.sh), and which systemd itself stops past its
+   RuntimeMaxSec, with this process stopped or gone;
 1. refuses to go on unless the kernel says this process is in a cgroup v2 cgroup of its
    own whose memory.max and pids.max are at most what was asked, memory.swap.max 0
    (no swap past memory.max) and memory.oom.group 1 (an OOM kill takes all of it, this
@@ -89,7 +91,8 @@ PYTHON = (3, 9)
 USAGE = (
     "usage: _sandbox_run.py <parent pid> <status file> <seconds> <memory> <tasks> "
     "<fs bytes> <own dir> <model host|-> <model port|-> -- <bwrap argv...>\n"
-    "       _sandbox_run.py outcome <status file>"
+    "       _sandbox_run.py outcome <status file>\n"
+    "       _sandbox_run.py tether <parent pid> -- <command...>"
 )
 # What each bound is called where it is set.
 BOUNDS = (
@@ -397,10 +400,30 @@ def undo(sandbox, own):
         copy_back(sandbox["fs"], own)
 
 
+def tether(parent, argv):
+    """Run argv as a process that dies with `parent`, this process's parent: it is
+    SIGKILLed when that one dies (PR_SET_PDEATHSIG, kept across the exec), and nothing
+    is run when it is already gone (its parent is then not `parent`). A run's work
+    (_run.sh) runs this way under the process that holds the run."""
+    die_with_parent()
+    if os.getppid() != count(parent, "its parent's pid"):
+        raise SandboxError(
+            f"its parent {parent} ended before it could die with it (its parent is "
+            f"now {os.getppid()})"
+        )
+    os.execvp(argv[0], argv)
+
+
 def main(argv):
     if len(argv) == 2 and argv[0] == "outcome":
         print(classify(argv[1]))
         return 0
+    if len(argv) > 3 and argv[0] == "tether" and argv[2] == "--":
+        try:
+            tether(argv[1], argv[3:])
+        except SandboxError as exc:
+            print(f"tether: {exc}", file=sys.stderr)
+        return FAILED
     # Step 0, before anything else: from here on, its parent's death is its own.
     try:
         die_with_parent()

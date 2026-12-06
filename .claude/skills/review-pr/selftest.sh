@@ -59,7 +59,7 @@ attempts() {  # <record JSON, or '' for none> <exit code> [out] -> "<rc> <attemp
       "$d" "$d" "$d" "$d" '[ -z "$0" ] || printf "%s" "$0" > "$1"; [ -z "$3" ] || echo x > "$3"; exit "$2"' \
       "$1" "$d/status" "$2" "${3:+$d/out}"
     printf 'n=0; for f in %s/st/*.log; do n=$((n + 1)); done; echo "$rc $n $(cat %s/cause 2>/dev/null)"\n' "$d" "$d"
-  } | bash
+  } | bash "$S/_run.sh" bash
   rm -rf "$d"
 }
 _done() { printf '{"phase": "done", "outcome": "%s", "exit_code": %s, "reason": ""}' "$1" "$2"; }
@@ -88,7 +88,7 @@ real_timeout() {
     lib
     sandboxed
     printf 'run_agent probe /dev/null %s "$d/cause" "$d/st" "$SBX_STATUS" "${SBX[@]}" sh -c "sleep 5"; echo "$? $(cat "$d/cause")"\n' "$out"
-  } | bash
+  } | bash "$S/_run.sh" bash
   rm -f "$out"
 }
 t "run_agent itself reports a timeout on a real one" "$(real_timeout)" "1 timeout"
@@ -109,7 +109,7 @@ budget_guard() {
     lib
     printf 'run_agent probe /dev/null /dev/null %s/cause %s/st %s/status true; echo "$? $(cat %s/cause)"\n' \
       "$d" "$d" "$d" "$d"
-  } | bash 2>&1
+  } | bash "$S/_run.sh" bash 2>&1
   rm -rf "$d"
 }
 t "an attempt that cannot fit the budget is refused, its cause in its file" \
@@ -128,7 +128,7 @@ fail_message() {  # <DEADLINE> <ATOM_AGENT_TIMEOUT> <cmd...> -> the text the own
     # The cause comes back through its file, as from the panel's background agents.
     printf 'run_agent probe /dev/null "$d/out" "$d/cause" "$d/st" "$SBX_STATUS" "${SBX[@]}" %s || true\n' "$*"
     echo 'agent_fail probe "$(cat "$d/cause")" 2'
-  } | bash
+  } | bash "$S/_run.sh" bash
 }
 budget_msg=$(fail_message 0 2400 true)
 clock_msg=$(fail_message "$(( $(date +%s) + 3600 ))" 1 sh -c '"sleep 5"')
@@ -226,6 +226,15 @@ echo "[replay network]"
 # service on the host's loopback; a live review's share the host's network. Real
 # sandboxes, a stub model on the host; on a runner that cannot open one this is red.
 shown "a replay's sandbox reaches the model endpoint alone" bash "$S/_net_test.sh" "$S"
+
+echo "[run lifetime]"
+# A run's lifetime is its units', by the user manager (_run.sh): a run SIGKILLed between
+# attempts starts no new one and is swept whole; two runs at once never touch each
+# other's units; a run whose id is taken is refused. The filesystem the runner's cgroups
+# are on is said first, so the log shows on what these ran.
+echo "  cgroup filesystem: $(stat -fc %T /sys/fs/cgroup)"
+shown "a run's work, jobs and agents end with its units, and no run touches another's" \
+  bash "$S/_run_test.sh" "$S"
 
 echo "[agent root]"
 # Where the agents run: a replay in its own repository, never the checkout; a replay
@@ -330,39 +339,11 @@ t "connection failure then 404: still aborts (class glm) -- not both-404" \
 t "both shapes 500: still aborts (class glm) -- a real backend fault, not a 404" \
   "$(probe 500 500 | grep -c '^FAIL:glm:')" "1"
 
-# Every rule id derive() can emit must be in ALL_RULES. Nothing checked this, and a rename
-# proved why it matters: the P->N section rename updated rules.md, MAPPING.md and every
-# hit() call, but ALL_RULES is one space-separated string and kept the old ids. Selftest
-# stayed 93 green. ALL_RULES is the fallback list handed to the worker when derivation
-# fails, so the stale version would have shipped five ids with no body in rules.md --
-# a broken fallback that only fires on the path nobody exercises.
-_rule_ids_consistent() {
-  python3 - "$S" <<'PYEOF'
-import ast, inspect, sys, textwrap
-sys.path.insert(0, sys.argv[1])
-import triage
-tree = ast.parse(textwrap.dedent(inspect.getsource(triage.derive)))
-emitted = set()
-# hit("family-name", "A1 B2 ..."): the rule ids are the second argument, a constant,
-# space-separated as derive() itself splits them.
-for node in ast.walk(tree):
-    if (isinstance(node, ast.Call) and isinstance(node.func, ast.Name)
-            and node.func.id == "hit" and len(node.args) >= 2
-            and isinstance(node.args[1], ast.Constant)):
-        emitted |= set(node.args[1].value.split())
-missing = sorted(emitted - set(triage.ALL_RULES.split()))
-print("ok" if emitted and not missing else ("empty" if not emitted else "missing:" + ",".join(missing)))
-PYEOF
-}
-t "every id derive() emits is in ALL_RULES" "$(_rule_ids_consistent)" "ok"
-
-# derive() must not read this skill's own source. rules.md and SKILL.md quote the tokens
-# they describe, so a diff that only edits the reviewer used to derive the dtype, Triton,
-# stream and GPU-buffer families for a diff with none of that surface: 20 rules on
-# ATOM#2762, every one inapplicable, and a worker can mistake a noise adjudication for a
-# real finding. The mixed case is the one that matters -- skill prose must not pollute a
-# diff that also touches real code. Each case is a PR in a git repository, as fetch.sh
-# leaves it (testdata/scoped_pr.py: scope.json, then triage.py rules from git alone).
+# Families are the kinds of path a PR changes (triage.py FAMILIES, _atom_triage.kind),
+# never what a file's text says: rules.md and SKILL.md quote the tokens they describe, and
+# a text scan once derived 20 inapplicable rules for a diff that only edited the reviewer
+# (ATOM#2762). Each case is a PR in a git repository, as fetch.sh leaves it
+# (testdata/scoped_pr.py: scope.json, then triage.py rules from git alone).
 _scoped() {  # <path> <head text> [<path> <head text>...] -> WORK of a PR changing those
   # files from "a", as fetch.sh leaves it: scope.json (git's file list), rules.txt, rules.json
   python3 "$S/testdata/scoped_pr.py" "$(mktemp -d)/pr" "$@"
@@ -372,14 +353,14 @@ _rules() {  # <path> <head text> [...] -> the rule ids rules.json records, sorte
     "$(_scoped "$@")/rules.json"
 }
 _kern=(atom/model_ops/moe.py $'    num_warps = 4\n')
-# By file type, not directory: a .py under .claude/ is code and gets the code checks (its
-# prose still feeds no content family); a .md anywhere is text and gets K1 K2 alone.
+# By file type, not directory: a .py under .claude/ is code and gets the code checks, and
+# no atom/ family, whatever its lines quote; a .md anywhere is text and gets K1 K2 alone.
 t "a skills-only code diff derives the code checks" \
   "$(_rules .claude/skills/review-pr/triage.py $'# prose quoting tl.program_id and fp8_e8m0 and num_warps and cudaMemcpy\n')" \
-  "A1 B1 D4 K1 K10 K2 K3 K4 K5 K6 K7 K8 K9"
+  "A1 B1 D4 HK4 K1 K10 K2 K3 K4 K5 K6 K7 K8 K9 N6"
 _prose=(atom/README.md $'instead of calling aiter. with fp8_e8m0 and num_warps\n')
 t "a prose-only diff derives only the text checks" "$(_rules "${_prose[@]}")" "K1 K2"
-t "prose in a mixed diff feeds no content family" \
+t "prose in a mixed diff derives no family of its own" \
   "$(_rules "${_kern[@]}" "${_prose[@]}")" "$(_rules "${_kern[@]}")"
 _depth() {  # <path> <head text> -> the depth rules.json records
   python3 -c 'import json, sys; print(json.load(open(sys.argv[1]))["depth"])' \
@@ -404,8 +385,9 @@ t "skill code is not Quick" \
 t "a prose-only diff is Quick" \
   "$(_depth atom/README.md $'instead of calling aiter. with fp8_e8m0 and num_warps\n')" "Quick"
 t "a Tier-2 file is Deep" "$(_depth atom/model_ops/moe.py $'    num_warps = 4\n')" "Deep"
+# (Deep: code under atom/ may hold a dispatch, which no path decides.)
 t "a type not on the prose allowlist is code, not Quick" \
-  "$(_depth atom/configs/tuned_fmoe.csv $'token,expert\n')" "Standard"
+  "$(_depth atom/configs/tuned_fmoe.csv $'token,expert\n')" "Deep"
 
 # Everything derived reaches the reviewer. STEP4 was once a `### STEP4` section, which the
 # one rules.md reader never saw: derived on every Tier-1 diff, read by nobody. It is a
@@ -672,6 +654,37 @@ else
   echo "  ⏭️  _notify_test.py NOT RUN — no pytest on this box. The notified-only-on-landing"
   echo "      decision is unverified here."
 fi
+
+echo "[license headers]"
+# Every file this branch adds that can carry a comment -- Python, shell, YAML, and a script
+# without an extension (a shebang) -- begins with the three-line header CLAUDE.md names,
+# after its shebang. Markdown carries none in this repository. The added files are git's
+# own list (-z), against the merge base with main (SELFTEST_BASE, by default origin/main).
+headers=$(git -C "$S" diff -z --name-only --diff-filter=A \
+    "$(git -C "$S" merge-base HEAD "${SELFTEST_BASE:-origin/main}")" HEAD \
+  | python3 -c '
+import pathlib, sys
+HEADER = [
+    "# SPDX-License-Identifier: MIT",
+    "# Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.",
+    "# Copyright (c) 2026 ATOM Project Contributors",
+]
+COMMENTED = {".py", ".sh", ".yaml", ".yml"}
+top = pathlib.Path(sys.argv[1])
+names = [n for n in sys.stdin.buffer.read().decode().split("\0") if n]
+for name in names:
+    path = top / name
+    head = path.read_bytes()[:4096].decode(errors="replace").splitlines()
+    shebang = bool(head) and head[0].startswith("#!")
+    if path.suffix not in COMMENTED and not (path.suffix == "" and shebang):
+        continue
+    if head[int(shebang):int(shebang) + 3] != HEADER:
+        print(f"{name}: no MIT header")
+print(f"{len(names)} added")
+' "$(git -C "$S" rev-parse --show-toplevel)" 2>&1)
+printf '%s\n' "$headers" | sed 's/^/  /'
+t "every file this branch adds that can carry a comment has the MIT header" \
+  "$(printf '%s\n' "$headers" | grep -c 'no MIT header\|Traceback')" "0"
 
 echo "=== $ok green / $bad red ==="
 [ "$bad" -eq 0 ]

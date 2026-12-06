@@ -36,14 +36,16 @@ fi
 PR="${1:?usage: run_one.sh <pr> [owner/repo]}"
 REPO="${2:-ROCm/ATOM}"
 SKILL="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"   # .claude/skills/review-pr
+# A run SIGKILLed before this one ended nothing: its slice is stopped here.
+[ -n "${REVIEW_PR_RUN:-}" ] || sandbox_sweep
+# This script is a run (_run.sh): it, its jobs and its agents' scopes are units of one
+# slice, all stopped when it ends however it ends. exec: the caller's pid is the run's.
+[ -n "${REVIEW_PR_RUN:-}" ] || exec bash "$SKILL/_run.sh" bash "$SKILL/run_one.sh" "$@"
 PROJ="$(git -C "$SKILL" rev-parse --show-toplevel)"     # repo root
 STATUS="${GITHUB_WORKSPACE:-$PROJ}/.atom-review-status"
 rm -f "$STATUS"   # fresh run: never inherit a previous run's verdict
-# A status for every unclassified end, and this run's agents' scopes ended with it,
-# however it ends (_run_lib.sh run_traps).
+# A status for every unclassified end, however it ends (_run_lib.sh run_traps).
 run_traps
-# A run SIGKILLed before this one ran no trap: its agents' scopes end here.
-sandbox_sweep
 
 # The workflow's timeout-minutes is the real ceiling: AGENT_TIMEOUT x RETRIES x (worker+refuter)
 # can exceed it, and a run killed at the job cap dies mid-agent with no classified status. Cap the

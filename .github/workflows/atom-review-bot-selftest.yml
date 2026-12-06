@@ -29,8 +29,9 @@ jobs:
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
-          # No fetch-depth: this lane reads no history. It was 0 for check_prompts.py,
-          # which used to resolve the repo root via git and no longer calls git at all.
+          # The whole history: selftest.sh's license-header check reads the files this
+          # branch adds, against its merge base with main (git diff --diff-filter=A).
+          fetch-depth: 0
           persist-credentials: false
 
       - name: Install test deps
@@ -56,11 +57,13 @@ jobs:
           echo "XDG_RUNTIME_DIR=/run/user/$(id -u)" >> "$GITHUB_ENV"
           export XDG_RUNTIME_DIR="/run/user/$(id -u)"
           cat "/sys/fs/cgroup/user.slice/user-$(id -u).slice/user@$(id -u).service/cgroup.controllers"
-          . .claude/skills/review-pr/_sandbox.sh
-          sandbox_env
-          own=$(mktemp -d)
-          sandbox_argv "$own" "$PWD" 60
-          sandbox_ok true || { echo "outcome: $(sandbox_outcome "$SBX_STATUS")"; exit 1; }
+          # A sandbox opens only in a run's slice (_run.sh), as a review's do.
+          bash .claude/skills/review-pr/_run.sh bash -c '
+            . .claude/skills/review-pr/_sandbox.sh
+            sandbox_env
+            own=$(mktemp -d)
+            sandbox_argv "$own" "$PWD" 60
+            sandbox_ok true || { echo "outcome: $(sandbox_outcome "$SBX_STATUS")"; exit 1; }'
 
       - name: check_prompts passes
         run: python3 .claude/skills/review-pr/check_prompts.py

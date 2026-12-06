@@ -22,6 +22,7 @@ import socket
 import struct
 import subprocess
 import sys
+import threading
 import time
 
 import pytest
@@ -344,6 +345,56 @@ def test_a_copy_back_that_fails_is_setup(stubbed, monkeypatch):
         _sandbox_run.main(args(status, ("true",)))
     assert record(status)["outcome"] == "copy_back_failed"
     assert _sandbox_run.classify(status) == "setup"
+
+
+def test_a_second_signal_does_not_cut_the_undo_short(stubbed, monkeypatch):
+    """TERM while the agent runs stops it (step 2); a second TERM while what it left is
+    copied back is ignored: the copy finishes and the record says `stopped`."""
+    copied = []
+
+    def copy_back(fs, own):
+        os.kill(os.getpid(), signal.SIGTERM)
+        copied.append(own)
+
+    monkeypatch.setattr(_sandbox_run, "copy_back", copy_back)
+    status = stubbed / "status.json"
+    first = threading.Timer(1.0, os.kill, (os.getpid(), signal.SIGTERM))
+    first.start()
+    try:
+        rc = _sandbox_run.main(args(status, ("sleep", "30")))
+    finally:
+        first.cancel()
+    assert (rc, copied, record(status)["outcome"]) == (1, ["/nonexistent"], "stopped")
+    assert _sandbox_run.classify(status) == "killed"
+
+
+def test_tether_runs_a_command_that_dies_with_its_parent(tmp_path):
+    """`tether <pid> -- cmd` runs cmd when <pid> is its parent, and nothing when it is not
+    (that parent is gone: nothing would end the command with it)."""
+    script = str(HERE / "_sandbox_run.py")
+    ran, refused = tmp_path / "ran", tmp_path / "refused"
+    ok = subprocess.run(
+        [
+            sys.executable,
+            "-I",
+            script,
+            "tether",
+            str(os.getpid()),
+            "--",
+            "touch",
+            str(ran),
+        ],
+        check=False,
+    )
+    other = subprocess.run(
+        [sys.executable, "-I", script, "tether", "1", "--", "touch", str(refused)],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert (ok.returncode, ran.exists()) == (0, True)
+    assert (other.returncode, refused.exists()) == (1, False)
+    assert "ended before it could die with it" in other.stderr
 
 
 def test_its_steps_run_in_order_and_the_record_follows_them(stubbed, monkeypatch):

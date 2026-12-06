@@ -46,15 +46,16 @@
 #     phase; and none had the host's copy of its directory in reach (_panel_test.sh's
 #     linger cases, _bounds_test.sh's stopped-limit case);
 #   - a lifetime its scope owns, not the process tree: the scope is a unit of its own
-#     name, SBX_UNIT (review-pr-<run>-<label>.scope: <run> the pid of the shell whose
-#     run it is, SBX_RUN, <label> its directory's name), with RuntimeMaxSec its time
-#     limit plus ATOM_SANDBOX_GRACE (default 120s) and KillSignal SIGKILL, so systemd
-#     ends it even with _sandbox_run.py stopped; a run kills its scopes whole when it
-#     ends however it ends (sandbox_end_run, run_one.sh's traps), a run that was itself
-#     SIGKILLed has its scopes ended by the next run's start or preflight.sh
+#     name, SBX_UNIT (review-pr-<run>-<label>.scope: <run> the id of the run it is in,
+#     REVIEW_PR_RUN, _run.sh; <label> its directory's name), in that run's slice, with
+#     RuntimeMaxSec its time limit plus ATOM_SANDBOX_GRACE (default 120s) and KillSignal
+#     SIGKILL, so systemd ends it even with _sandbox_run.py stopped; a run stops every
+#     unit of it when it ends however it ends (_run.sh, run_end), a run that was itself
+#     SIGKILLed has its slice stopped by the next run's start or preflight.sh
 #     (sandbox_sweep), and an attempt's scope is ended before the next attempt takes
-#     its name (sandbox_end). The parent chain -- _sandbox_run.py dies with the shell
-#     that launched it, bwrap with it -- is the first line only (_sandbox_run.py step 0);
+#     its name (sandbox_end). No sandbox is built outside a run. The parent chain --
+#     _sandbox_run.py dies with the shell that launched it, bwrap with it -- is the
+#     first line only (_sandbox_run.py step 0);
 #   - the network: a live review's agents share the host's and its resolver (they read
 #     CI runs and PR state on GitHub, K1 K5); a replay's (SBX_MODEL) have a network
 #     namespace of their own (_sandbox_run.py), a loopback and nothing else, whose one
@@ -105,6 +106,11 @@ sandbox_argv() {  # <own dir> <agent root> <seconds> [<read-only tree>...]
   local grace="${ATOM_SANDBOX_GRACE:-120}"
   local mhost=- mport=- envs=("${SBX_ENV[@]}")
   shift 3
+  SBX=()
+  if [ -z "${REVIEW_PR_RUN:-}" ]; then
+    echo "sandbox: not in a run, so no slice to put the sandbox in: start it with _run.sh" >&2
+    return 1
+  fi
   if [ -n "${SBX_MODEL:-}" ]; then
     read -r mhost mport <<< "$SBX_MODEL"
     envs=()
@@ -117,7 +123,7 @@ sandbox_argv() {  # <own dir> <agent root> <seconds> [<read-only tree>...]
   # for a scope, stop, would TERM it and look like any failure.
   SBX_STATUS="$own.status/outcome.json"; mkdir -p "$own.status"
   SBX_UNIT="$(sandbox_prefix)$(systemd-escape -- "${own##*/}").scope"
-  SBX=(systemd-run --user --scope --quiet --collect --unit="$SBX_UNIT"
+  SBX=(systemd-run --user --scope --quiet --collect --slice="$(run_slice)" --unit="$SBX_UNIT"
        -p MemoryMax="$mem" -p MemorySwapMax=0 -p TasksMax="$tasks" -p OOMPolicy=kill
        -p RuntimeMaxSec=$((secs + grace)) -p KillSignal=SIGKILL --
        env -i "${envs[@]}"
@@ -148,10 +154,22 @@ sandbox_argv() {  # <own dir> <agent root> <seconds> [<read-only tree>...]
   SBX+=(--remount-ro / --chdir "$root" --)
 }
 
-# The start of the name of every scope of this run: review-pr-<run>-, <run> SBX_RUN, by
-# default the pid of the shell whose run it is ($$, the same in its subshells).
+# The run this process belongs to (_run.sh): REVIEW_PR_RUN, its id. Its units' names:
+# the start of each but its own, review-pr-<id>-; its slice; its own unit, active while
+# the run is live.
 sandbox_prefix() {
-  printf 'review-pr-%s-' "${SBX_RUN:-$$}"
+  printf 'review-pr-%s-' "${REVIEW_PR_RUN:?not in a run: start it with _run.sh}"
+}
+run_slice() {
+  printf 'review-pr-%s.slice' "${REVIEW_PR_RUN:?not in a run: start it with _run.sh}"
+}
+run_unit() {
+  printf 'review-pr-%s.scope' "${REVIEW_PR_RUN:?not in a run: start it with _run.sh}"
+}
+
+# True while this run is live: its own unit is active, as the user manager says.
+run_live() {
+  systemctl --user is-active --quiet -- "$(run_unit)"
 }
 
 # End the scopes <unit pattern> names, whole: every process in them SIGKILLed by its
@@ -161,9 +179,12 @@ sandbox_end() {  # <unit pattern>
   systemctl --user stop -- "$1" 2>/dev/null || true
 }
 
-# End every scope of this run (run_one.sh's EXIT and signal traps).
-sandbox_end_run() {
-  sandbox_end "$(sandbox_prefix)*"
+# End everything this run does (_run.sh, however its command ends): its slice stopped
+# whole, by cgroup, its work's processes TERMed first (run_one.sh's signal trap
+# classifies the run) and killed past the scope's stop timeout, its agents' scopes
+# SIGKILLed.
+run_end() {
+  systemctl --user stop -- "$(run_slice)" 2>/dev/null || true
 }
 
 # The loaded units <pattern> names, one a line, as the user manager lists them (D-Bus
@@ -174,20 +195,21 @@ sandbox_units() {  # <pattern>
     | python3 -I -c 'import json, sys; print("".join(u[0] + "\n" for u in json.load(sys.stdin)["data"][0]), end="")'
 }
 
-# End the scopes of every run that is gone: a run_one SIGKILLed (the job's hard cap)
-# runs no trap, and its agents' scopes would live on to their RuntimeMaxSec. A run is
-# gone when no process has its pid (sandbox_prefix); a live run's scopes are its own.
+# Stop, whole, the slice of every run that is over: a run SIGKILLed (the job's hard cap)
+# ends nothing itself, and its work's jobs and its agents' scopes would live on. A run
+# is over when its own unit (review-pr-<id>.scope, the holder of review-pr-<id>.slice)
+# is not active, as the user manager says; a live run's units are its own.
 sandbox_sweep() {
-  local units u run
-  units=$(sandbox_units 'review-pr-*.scope') || {
-    echo "sandbox: the user manager did not list its review-pr scopes; none swept (each still ends at its RuntimeMaxSec)" >&2
+  local slices s
+  slices=$(sandbox_units 'review-pr-*.slice') || {
+    echo "sandbox: the user manager did not list the review-pr runs; none swept (each agent's scope still ends at its RuntimeMaxSec)" >&2
     return 0
   }
-  while IFS= read -r u; do
-    [ -n "$u" ] || continue
-    run="${u#review-pr-}"; run="${run%%-*}"
-    [ -d "/proc/$run" ] || sandbox_end "$u"
-  done <<< "$units"
+  while IFS= read -r s; do
+    [ -n "$s" ] || continue
+    systemctl --user is-active --quiet -- "${s%.slice}.scope" \
+      || systemctl --user stop -- "$s" 2>/dev/null || true
+  done <<< "$slices"
 }
 
 # The class of what the sandbox whose record is <status file> says happened:
