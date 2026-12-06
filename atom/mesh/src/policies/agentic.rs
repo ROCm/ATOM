@@ -13,7 +13,18 @@ use super::{
     get_healthy_worker_indices, normalize_model_key, tree::Tree, utils::PeriodicTask,
     LoadBalancingPolicy, RouteDecision, SelectWorkerInfo, NO_HEALTHY_WORKERS,
 };
-use crate::{core::Worker, kv_index::PrefixMatchProvider};
+use crate::{
+    core::Worker,
+    kv_index::PrefixMatchProvider,
+    kv_tiers::{TierWeights, TieredHit},
+};
+
+/// The policy counts what a worker's device cache holds by its own KV events: the tiers
+/// below it count for nothing, so the index leaves them out of its walk.
+const DEVICE_ONLY: TierWeights = TierWeights {
+    shared: 0.0,
+    stored: 0.0,
+};
 
 /// Text bytes standing in for one token when a request's tokens are unknown.
 const TEXT_BYTES_PER_TOKEN: usize = 4;
@@ -258,7 +269,11 @@ impl LoadBalancingPolicy for AgenticPolicy {
         let provider = self.kv_events.get();
         let index_hits = matchable
             .zip(provider)
-            .map(|(tokens, provider)| provider.match_workers(tokens, workers))
+            .map(|(tokens, provider)| {
+                let hits = provider.tiered_hits(tokens, workers, &DEVICE_ONLY);
+                let device = |hit: Option<TieredHit>| hit.map(|hit| hit.device);
+                hits.into_iter().map(device).collect::<Vec<Option<u32>>>()
+            })
             .filter(|hits| healthy.iter().any(|&idx| hits[idx].is_some()));
         let tree = text.map(|_| self.tree(workers[healthy[0]].as_ref()));
         let (source, hits) = match (index_hits, text.zip(tree.as_deref())) {
@@ -470,12 +485,19 @@ mod tests {
     }
 
     impl PrefixMatchProvider for Index {
-        fn match_workers(&self, _tokens: &[u32], workers: &[Arc<dyn Worker>]) -> Vec<Option<u32>> {
+        fn tiered_hits(
+            &self,
+            _tokens: &[u32],
+            workers: &[Arc<dyn Worker>],
+            _: &TierWeights,
+        ) -> Vec<Option<TieredHit>> {
             let hit = |w: &Arc<dyn Worker>| self.hits.iter().find(|(url, _)| *url == w.url());
-            workers
-                .iter()
-                .map(|w| hit(w).map(|&(_, hit)| hit))
-                .collect()
+            let on_device = |&(_, device): &(&str, u32)| TieredHit {
+                device,
+                shared: 0,
+                stored: Some(0),
+            };
+            workers.iter().map(|w| hit(w).map(on_device)).collect()
         }
 
         fn on_routed(&self, tokens: &[u32], worker: &dyn Worker) {

@@ -1756,6 +1756,7 @@ async fn atom_early_handoff_multi_prefill_routes_by_in_flight_prefill_load() {
         balance_rel_threshold: 1.0,
         eviction_interval_secs: 0,
         max_tree_size: 1000,
+        ..Default::default()
     });
     policy.init_workers(&prefills);
     let info = SelectWorkerInfo {
