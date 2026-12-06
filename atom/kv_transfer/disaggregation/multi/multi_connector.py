@@ -138,6 +138,27 @@ def validate_multi_config(kv_transfer_config: dict) -> list:
             + "): a received prefill would be prefilled again on the decode "
             "instance. Run the decode instance with the P/D connector alone."
         )
+    # An offload tier registered with `allows_pd_beside=False`: with the
+    # consumer refused above, a P/D transport beside it is a producer
+    # (prefill instance).
+    solo = [
+        name for name in offload_subs if not KVConnectorFactory.allows_pd_beside(name)
+    ]
+    transports = [
+        sub["kv_connector"]
+        for sub in subs
+        if not KVConnectorFactory.is_offload_backend(
+            KVConnectorFactory.canonical_name(sub["kv_connector"])
+        )
+    ]
+    if solo and transports:
+        raise ValueError(
+            "multi does not support "
+            + ", ".join(solo)
+            + " beside a P/D connector ("
+            + ", ".join(transports)
+            + "): that offload tier runs on an aggregated instance only."
+        )
     return subs
 
 
