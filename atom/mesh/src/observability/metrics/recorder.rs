@@ -555,6 +555,34 @@ impl MeshMetrics {
         .set(count as f64);
     }
 
+    /// Count a share_cache selection by where it took the workers' backlog from.
+    pub fn record_share_cache_backlog(source: &'static str) {
+        counter!(names::SHARE_CACHE_BACKLOG_TOTAL, "source" => source).increment(1);
+    }
+
+    /// Set what share_cache counts of a worker's rank-reported backlog.
+    pub fn set_share_cache_rank_backlog(worker: &str, reported: u64, unseen: u64) {
+        let worker = intern_string(worker);
+        for (part, tokens) in [("reported", reported), ("unseen", unseen)] {
+            gauge!(
+                names::SHARE_CACHE_RANK_BACKLOG_TOKENS,
+                "worker" => Arc::clone(&worker),
+                "part" => part
+            )
+            .set(tokens as f64);
+        }
+    }
+
+    /// Count a rank's prefix reuse report by what share_cache made of it.
+    pub fn record_share_cache_reuse_report(result: &'static str) {
+        counter!(names::SHARE_CACHE_REUSE_REPORTS_TOTAL, "result" => result).increment(1);
+    }
+
+    /// Count prefill tokens share_cache charged a worker after a placement.
+    pub fn record_share_cache_raised_tokens(cause: &'static str, tokens: usize) {
+        counter!(names::SHARE_CACHE_RAISED_TOKENS_TOTAL, "cause" => cause).increment(tokens as u64);
+    }
+
     /// Set in-flight prefill tokens per worker.
     pub fn set_worker_prefill_tokens(worker: &str, tokens: usize) {
         let worker_interned = intern_string(worker);

@@ -974,6 +974,115 @@ mod d_pd_planning {
             .all(|p| p.load() == 0 && p.prefill_tokens() == 0));
     }
 
+    /// A request its policy counted on a worker, until its lease drops.
+    #[derive(Debug)]
+    struct Counted {
+        worker: Arc<dyn Worker>,
+        tokens: usize,
+    }
+    impl crate::policies::RouteTracker for Counted {
+        fn prefill_complete(&self, _request: u64) {}
+        fn released(&self, _request: u64) {
+            self.worker.release_prefill_tokens(self.tokens);
+            self.worker.decrement_load();
+        }
+    }
+
+    /// Picks the first worker and counts the request on it at once, its load and its
+    /// prompt tokens, as a policy that keeps its own record does
+    /// (`RouteLease::counting_load`).
+    #[derive(Debug)]
+    struct Counting;
+    #[async_trait::async_trait]
+    impl LoadBalancingPolicy for Counting {
+        async fn select_with_decision(
+            &self,
+            _workers: &[Arc<dyn Worker>],
+            _info: &crate::policies::SelectWorkerInfo<'_>,
+        ) -> (Option<usize>, crate::policies::RouteDecision) {
+            (Some(0), crate::policies::RouteDecision::branch("counting"))
+        }
+        async fn select_tracked(
+            &self,
+            workers: &[Arc<dyn Worker>],
+            info: &crate::policies::SelectWorkerInfo<'_>,
+        ) -> (
+            Option<usize>,
+            crate::policies::RouteDecision,
+            Option<crate::policies::RouteLease>,
+        ) {
+            let worker = workers[0].clone();
+            let tokens = info.tokens.map_or(0, <[u32]>::len);
+            worker.increment_load();
+            worker.charge_prefill_tokens(tokens);
+            let counted = Arc::new(Counted { worker, tokens });
+            let lease = crate::policies::RouteLease::new(counted, 0).counting_load();
+            let decision = crate::policies::RouteDecision::branch("counting");
+            (Some(0), decision, Some(lease))
+        }
+        fn name(&self) -> &'static str {
+            "counting_test"
+        }
+        fn as_any(&self) -> &dyn std::any::Any {
+            self
+        }
+    }
+
+    /// Picks the first worker, and notes what its first field is charged meanwhile:
+    /// its load and its prefill tokens.
+    #[derive(Debug)]
+    struct Observing(Arc<dyn Worker>, Arc<std::sync::Mutex<Vec<(usize, usize)>>>);
+    #[async_trait::async_trait]
+    impl LoadBalancingPolicy for Observing {
+        async fn select_with_decision(
+            &self,
+            _workers: &[Arc<dyn Worker>],
+            _info: &crate::policies::SelectWorkerInfo<'_>,
+        ) -> (Option<usize>, crate::policies::RouteDecision) {
+            let charged = (self.0.load(), self.0.prefill_tokens());
+            self.1.lock().unwrap().push(charged);
+            (Some(0), crate::policies::RouteDecision::branch("observing"))
+        }
+        fn name(&self) -> &'static str {
+            "observing_test"
+        }
+        fn as_any(&self) -> &dyn std::any::Any {
+            self
+        }
+    }
+
+    /// A prefill whose policy counted the request on it at its selection is not
+    /// charged again while the decode is selected; one whose policy did not is.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_prefill_its_policy_counted_is_charged_once_while_the_decode_is_selected() {
+        let prompt = vec![1u32; 100];
+        let descriptor = make_descriptor(Some("m"), None, Some(&prompt), None);
+        let pair = || {
+            let prefill = dp_worker("http://p", 0, prefill());
+            let decode = dp_worker("http://d", 0, WorkerType::Decode);
+            let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+            let observing = Observing(prefill.clone(), seen.clone());
+            (prefill.clone(), [prefill, decode], observing, seen)
+        };
+
+        let (prefill, workers, observing, seen) = pair();
+        let planner = burst_planner(&workers, Counting, observing);
+        let (plan, lease) = planner.plan_tracked(&descriptor).await.unwrap();
+        assert_eq!(*seen.lock().unwrap(), [(1, 100)]);
+        // The policy counts the request until its lease drops.
+        assert!(lease.as_ref().is_some_and(|lease| lease.counts_load()));
+        assert_eq!((prefill.load(), prefill.prefill_tokens()), (1, 100));
+        drop((plan, lease));
+        assert_eq!((prefill.load(), prefill.prefill_tokens()), (0, 0));
+
+        let (prefill, workers, observing, seen) = pair();
+        let planner = burst_planner(&workers, LeastPrefillTokens, observing);
+        let (_plan, lease) = planner.plan_tracked(&descriptor).await.unwrap();
+        assert!(lease.is_none());
+        assert_eq!(*seen.lock().unwrap(), [(1, 100)]);
+        assert_eq!((prefill.load(), prefill.prefill_tokens()), (0, 0));
+    }
+
     #[test]
     fn test_idx2idx_moves_keeps_or_reports_a_dp_size_mismatch() {
         let decode = |rank| dp_worker("http://d", rank, WorkerType::Decode);

@@ -6,14 +6,16 @@
 
 use rmpv::Value;
 
-use super::model::{DropReason, EngineHash, KvEvent, StoredBlock};
+use super::model::{request_key, DropReason, EngineHash, KvEvent, RoutingEvent, StoredBlock};
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct DecodedBatch {
     pub ts: f64,
     pub dp_rank: Option<u32>,
     pub events: Vec<KvEvent>,
-    /// Why each event missing from `events` was left out.
+    /// The rank's backlog snapshots and reuse reports, which are no change of its cache.
+    pub routing: Vec<RoutingEvent>,
+    /// Why each event missing from `events` and `routing` was left out.
     pub dropped: Vec<DropReason>,
 }
 
@@ -46,15 +48,48 @@ pub fn decode(payload: &[u8], block_size: u32) -> Result<DecodedBatch, DecodeErr
         ts,
         dp_rank,
         events: Vec::with_capacity(events.len()),
+        routing: Vec::new(),
         dropped: Vec::new(),
     };
     for event in events {
-        match decode_event(event, block_size) {
-            Ok(event) => batch.events.push(event),
-            Err(reason) => batch.dropped.push(reason),
+        match routing_event(event) {
+            Some(Ok(event)) => batch.routing.push(event),
+            Some(Err(reason)) => batch.dropped.push(reason),
+            None => match decode_event(event, block_size) {
+                Ok(event) => batch.events.push(event),
+                Err(reason) => batch.dropped.push(reason),
+            },
         }
     }
     Ok(batch)
+}
+
+/// `event` if it is one of ATOM's routing events; None for any other.
+fn routing_event(event: &Value) -> Option<Result<RoutingEvent, DropReason>> {
+    let Value::Map(fields) = event else {
+        return None;
+    };
+    let fields = Fields(fields);
+    let count = |name: &str| fields.get(name).and_then(Value::as_u64);
+    let event = match fields.get("type").and_then(Value::as_str)? {
+        "PrefillBacklog" => (|| {
+            let recent = fields.get("recent_ids")?.as_array()?;
+            let recent = recent.iter().map(|id| id.as_str().map(request_key));
+            Some(RoutingEvent::Backlog {
+                left: count("left")?,
+                ingested: count("ingested")?,
+                recent: recent.collect::<Option<_>>()?,
+            })
+        })(),
+        "PrefixReuse" => (|| {
+            Some(RoutingEvent::Reuse {
+                request: request_key(fields.get("request_id")?.as_str()?),
+                reused: count("reused")?.min(u64::from(u32::MAX)) as u32,
+            })
+        })(),
+        _ => return None,
+    };
+    Some(event.ok_or(DropReason::Decode))
 }
 
 fn decode_event(event: &Value, block_size: u32) -> Result<KvEvent, DropReason> {

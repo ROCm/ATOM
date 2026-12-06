@@ -186,8 +186,13 @@ impl DefaultPlanner {
         let decode = match decode_first {
             Some(decode) => decode,
             None => {
-                let _prefill_charge = WorkerLoadGuard::new(prefill.worker.clone(), None)
-                    .with_prefill_tokens(prefill_tokens);
+                // A policy that counted the request on the prefill at its selection
+                // (`RouteLease::counting_load`) keeps counting it: no charge on top.
+                let counted = prefill.lease.as_ref().is_some_and(RouteLease::counts_load);
+                let _prefill_charge = (!counted).then(|| {
+                    WorkerLoadGuard::new(prefill.worker.clone(), None)
+                        .with_prefill_tokens(prefill_tokens)
+                });
                 select_decode(hash_ring).await?
             }
         };

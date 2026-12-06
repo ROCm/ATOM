@@ -217,13 +217,20 @@ impl AtomPairs {
         if let Some(sampling) = prefill_request.sampling.as_mut() {
             sampling.max_tokens = Some(AtomPairPlan::PREFILL_MAX_TOKENS);
         }
-        prefill_request.kv_transfer_params_json = Some(plan.prefill_kv.to_string());
+        let mut prefill_kv = plan.prefill_kv.clone();
+        // The engine counts a waiting request by the reuse its router expects of it.
+        if let (Some(cached), Some(kv)) = (prefill_load.cached_tokens(), prefill_kv.as_object_mut())
+        {
+            kv.insert("est_cached_tokens".into(), cached.into());
+        }
+        prefill_request.kv_transfer_params_json = Some(prefill_kv.to_string());
         let mut decode_request = generate_request(payload, decode.as_ref(), request)?;
         decode_request.kv_transfer_params_json = plan.decode_kv.as_ref().map(Value::to_string);
         let prefill_client = atom_client(prefill)
             .await
             .ok_or_else(|| no_client(prefill))?;
         let decode_client = atom_client(decode).await.ok_or_else(|| no_client(decode))?;
+        prefill_load.sent(&prefill_request.request_id);
 
         if plan.decode_kv.is_some() {
             // D's stream is returned only after P completes; either failing drops,
