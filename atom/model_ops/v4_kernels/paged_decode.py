@@ -955,6 +955,7 @@ def _sparse_attn_v4_paged_decode_prefill_asm(
     q_packed_in: torch.Tensor,
     q_rope_in: torch.Tensor,
     out: torch.Tensor | None = None,
+    quant: dict | None = None,
 ) -> torch.Tensor:
     """Run H=128 fp8 decode through the sparse-prefill ASM kernel.
 
@@ -974,7 +975,7 @@ def _sparse_attn_v4_paged_decode_prefill_asm(
         )
 
     return mla_sparse_prefill_fp8_asm(
-        out=out,
+        **(quant if quant is not None else {"out": out}),
         q_nope=q_packed_in,
         q_rope=q_rope_in,
         unified_kv_nope=unified_kv,
@@ -1204,6 +1205,7 @@ def sparse_attn_v4_paged_decode(
     split_plan: tuple[int, torch.Tensor] | None = None,
     compress_ratio: int | None = None,
     out: torch.Tensor | None = None,
+    quant: dict | None = None,
 ) -> torch.Tensor:
     """V4 decode sparse attention over a unified KV pool with paged indices.
 
@@ -1229,6 +1231,12 @@ def sparse_attn_v4_paged_decode(
 
     ``out`` optionally supplies a contiguous destination with matching rows,
     heads, dtype and device. FP8 ASM copies back only when it must pad heads.
+
+    ``quant`` optionally holds keywords for the fused epilogue of
+    ``mla_sparse_prefill_fp8_asm``: ``out`` (fp8), ``out_scale``, ``positions``,
+    ``cos_cache`` and ``sin_cache``. The prefill-ASM route passes them in place of
+    ``out`` and returns that fp8 ``out``. Other routes ignore ``quant`` and return
+    bf16.
     """
     if out is not None and not out.is_contiguous():
         raise ValueError("decode output must be contiguous")
@@ -1251,6 +1259,7 @@ def sparse_attn_v4_paged_decode(
                 q_packed_in,
                 q_rope_in,
                 out=out,
+                quant=quant,
             )
         if (
             q_packed_in is not None

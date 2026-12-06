@@ -138,6 +138,7 @@ from atom.model_ops.v4_kernels import (
     swa_write,
     update_compressor_states,
 )
+from atom.model_ops.v4_kernels.paged_2src import HAS_PREFILL_ASM_QUANT
 from atom.models.deepseek_v4.shared_expert_fusion import (
     fused_scale_kwargs,
     shared_expert_fused_act_enabled,
@@ -1857,6 +1858,8 @@ class DeepseekV4Attention(nn.Module):
         # Flipped by process_weights_after_loading when wo_a is eligible for the
         # mxscale BMM; off means the BF16 grouped-LoRA path.
         self._wo_a_mxscale = False
+        # Set by process_weights_after_loading: the attention writes wo_a's fp8 input.
+        self._attn_quant_out = False
         self._wo_a_fp8_dtype: torch.dtype | None = None
         self._wo_a_w_fp8: torch.Tensor | None = None
         self._wo_a_w_scale: torch.Tensor | None = None
@@ -2025,6 +2028,17 @@ class DeepseekV4Attention(nn.Module):
             self._wo_a_w_fp8 = w.data.view(G, N, K)
             self._wo_a_w_scale = w_scale
             self._wo_a_mxscale = True
+            # gfx1250's H=128 fp8 ASM attention can write this input itself: its
+            # fused epilogue, in aiter builds that have it, does
+            # `_wo_a_quant_input`'s inverse RoPE + quant.
+            self._attn_quant_out = (
+                HAS_PREFILL_ASM_QUANT
+                and self._is_gfx1250
+                and self.kv_fp8
+                and w.dtype == torch.float8_e4m3fn
+                and (self.n_local_heads, self.head_dim, self.rope_head_dim)
+                == (128, 512, 64)
+            )
             if self.layer_id == 0:
                 logger.info(
                     "wo_a using fp8 e8m0 mxscale batched GEMM (preshuffle=%s, "
@@ -2261,13 +2275,19 @@ class DeepseekV4Attention(nn.Module):
         )
 
     def _wo_a_quant_input(
-        self, o: torch.Tensor, positions: torch.Tensor
+        self,
+        o: torch.Tensor | tuple[torch.Tensor, torch.Tensor],
+        positions: torch.Tensor,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """wo_a's fp8 input [M, G, D] and its row-major e8m0 scales [M, G, D/128].
 
         `inverse_rope_group_quant` fuses the output inverse RoPE into the
-        per-token e8m0 group-quant, saving a bf16 round trip.
+        per-token e8m0 group-quant, saving a bf16 round trip. If `o` is already
+        a pair, the attention kernel wrote it (`_attn_quant_out`), and it is
+        returned as is.
         """
+        if isinstance(o, tuple):
+            return o
         num_tokens = o.size(0)
         H = self.n_local_heads
         G = self.n_local_groups
@@ -2299,17 +2319,18 @@ class DeepseekV4Attention(nn.Module):
     @mark_trace
     def _wo_a_grouped_lora(
         self,
-        o: torch.Tensor,
+        o: torch.Tensor | tuple[torch.Tensor, torch.Tensor],
         positions: torch.Tensor,
         prefix: str = "",
     ) -> torch.Tensor:
         """Output inverse RoPE + grouped output LoRA.
 
-        `o` arrives un-inverse-RoPE'd from `_sparse_attention` on all paths.
-        Owning the inverse RoPE here lets the mxscale branches fuse it into
-        group quant and keeps the attention halves free of wo_a path knowledge.
+        `o` arrives un-inverse-RoPE'd from `_sparse_attention`, and owning the
+        inverse RoPE here lets the mxscale branches fuse it into group quant.
+        A pair is the exception: the attention kernel already applied the
+        inverse RoPE and the quant (`_attn_quant_out`), so it goes to wo_a as
+        is (see `_wo_a_quant_input`).
         """
-        num_tokens = o.size(0)
         if self._wo_a_mxscale:
             # The output is token-major [M, G, N] with N contiguous, so the
             # `.flatten(1)` this branch ends with is a free view.
@@ -2327,13 +2348,14 @@ class DeepseekV4Attention(nn.Module):
                 self._wo_a_w_fp8,
                 x_scale,
                 self._wo_a_w_scale,
-                dtype=o.dtype,
+                dtype=torch.bfloat16,
             )
             # Flattened here, like both BF16 branches below: wo_b takes
             # [M, G * o_lora_rank]. Handing it the 3-D tensor instead makes aiter
             # read (M, K) off the first two dims, so K comes out as the group
             # count and the GEMM is rejected for a shape that never existed.
             return y.flatten(1)
+        num_tokens = o.size(0)
         self.rotary_emb.inverse(
             positions,
             o.view(num_tokens, self.n_local_heads, self.head_dim),
@@ -2354,11 +2376,17 @@ class DeepseekV4Attention(nn.Module):
             return y.transpose(0, 1).flatten(1)
         return torch.einsum("sgd,grd->sgr", o, wo_a).flatten(1)
 
-    def _attn_post(self, o: torch.Tensor, positions: torch.Tensor) -> torch.Tensor:
+    def _attn_post(
+        self,
+        o: torch.Tensor | tuple[torch.Tensor, torch.Tensor],
+        positions: torch.Tensor,
+    ) -> torch.Tensor:
         """Grouped output LoRA + wo_b (graphable, num_tokens-shaped).
 
-        `o` is the un-inverse-RoPE'd attention output; `positions` is forwarded
-        for the inverse RoPE that `_wo_a_grouped_lora` applies.
+        `o` is the un-inverse-RoPE'd attention output, or wo_a's quantized input
+        pair when the attention kernel wrote it (`_attn_quant_out`). `positions`
+        is forwarded for the inverse RoPE that `_wo_a_grouped_lora` applies to a
+        bf16 `o`.
 
         wo_b's RowParallelLinear TP all_reduce goes through the ATOM AR layer,
         which routes it through the TBO-aware custom op on the pure-TP+TBO path
@@ -2367,7 +2395,9 @@ class DeepseekV4Attention(nn.Module):
         # The AITER BMM entry is itself compile-guarded, so only its tuned-CSV
         # lookup/kernel dispatch stays opaque; quantization and surrounding
         # tensor work remain visible to the compiled graph.
-        if o.dtype == torch.bfloat16 and self._fuse_wo_b_quant_into_wo_a():
+        if (
+            isinstance(o, tuple) or o.dtype == torch.bfloat16
+        ) and self._fuse_wo_b_quant_into_wo_a():
             # wo_a returns wo_b's input already quantized: the bytes of wo_b's
             # own per-1x128 e8m0 quant of the bf16 wo_a output. On gfx1250 rows
             # that run the gluon BMM, the quant is in the GEMM epilogue.
@@ -2435,7 +2465,14 @@ class DeepseekV4Attention(nn.Module):
             x, positions, run_indexer_proj=False
         )
         qkn = self._qk_norm_rope(q, kv_pre, positions)
-        o = self._sparse_attention(qkn, positions, x=x, qr=qr, qr_scale=qr_scale)
+        o = self._sparse_attention(
+            qkn,
+            positions,
+            x=x,
+            qr=qr,
+            qr_scale=qr_scale,
+            quant_out=self._attn_quant_out,
+        )
         return self._attn_post(o, positions)
 
     def _forward_impl_mixed(self, x: torch.Tensor, positions: torch.Tensor):
@@ -2620,13 +2657,21 @@ class DeepseekV4Attention(nn.Module):
         qr_scale: torch.Tensor | None = None,  # FULL only, same
         out: torch.Tensor | None = None,
         decode=sparse_attn_v4_paged_decode,
-    ) -> torch.Tensor:
+        quant_out: bool = False,
+    ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
         """The TOKEN-shaped tail: indexer top-k, CSA pack, the paged attention, and
         prefill's SWA write.
 
         ``out``, when given, is the ``[num_tokens, n_local_heads, head_dim]``
         prefill destination. Mixed decode binds its destination to ``decode``
         in `_attn_mixed`, keeping the ordinary decode kernel call unchanged.
+
+        With `quant_out`, the gfx1250 ASM attention kernel writes wo_a's quantized
+        input (fp8 values and e8m0 scales) instead of the bf16 output, and this
+        returns that pair (see `_wo_a_quant_input`). Other kernels return bf16 as
+        usual. TR_HYBRID graph mode calls this through the `v4_sparse_attention`
+        op, which returns one bf16 tensor, so it never sets `quant_out`. Nor does
+        `_attn_mixed`, whose segments write bf16 into one shared `out`.
 
         Every launch here is sized by the token count -- `csa_translate_pack`'s grid
         is `(T, ...)`, the paged kernels take `N = qo_indptr.numel()-1`, the FP8
@@ -2664,6 +2709,35 @@ class DeepseekV4Attention(nn.Module):
         ratio = self.compress_ratio
         is_decode = attn_md.state is AttnState.DECODE
         state_slot_out = attn_md.state_slot_out
+        # `mla_sparse_prefill_fp8_asm`'s fused-epilogue arguments: wo_a's fp8
+        # input and scales to write, and the inverse RoPE's inputs. Not built
+        # for routes that never run that kernel (no fp8 KV planes, decode off
+        # the prefill-ASM route, forced OPUS prefill); those return bf16.
+        quant = None
+        if (
+            quant_out
+            and self.unified_kv_rope is not None
+            and (
+                envs.ATOM_USE_V4_PREFILL_ASM_FOR_DECODE
+                if is_decode
+                else not envs.ATOM_FORCE_V4_PREFILL_OPUS
+            )
+        ):
+            G = self.n_local_groups
+            cos, sin = self.rotary_emb.cos_sin_2d()
+            quant = {
+                "out": q_rows.new_empty(
+                    (num_tokens, self.n_local_heads, self.head_dim),
+                    dtype=self._wo_a_fp8_dtype,
+                ),
+                "out_scale": q_rows.new_empty(
+                    (num_tokens, G, self.n_local_heads * self.head_dim // G // 128),
+                    dtype=torch.uint8,
+                ),
+                "positions": positions.to(torch.int64),
+                "cos_cache": cos,
+                "sin_cache": sin,
+            }
 
         # Indexer score/top-k, then translate the seq-local result -> physical
         # paged offsets in the active CSA buffer. Both run after the compressor
@@ -2718,6 +2792,7 @@ class DeepseekV4Attention(nn.Module):
                 prefix=f"{self.layer_name}.sparse_attn_decode",
                 split_plan=split_plan,
                 compress_ratio=ratio,
+                quant=quant,
             )  # [S, H, head_dim]
         else:
             # Two-source paged prefill: prefix from `unified_kv` (per-ratio
@@ -2803,8 +2878,9 @@ class DeepseekV4Attention(nn.Module):
                 q_rope=qkn.q_rope,
                 k_packed=k_packed_full,
                 k_rope=k_rope_full,
+                quant=quant,
                 prefix=f"{self.layer_name}.sparse_attn_prefill",
-            )  # [S, H, head_dim] bf16
+            )  # [S, H, head_dim]: bf16, or fp8 with quant
             # swa_write AFTER attn so chunked-prefill prefix SWA reads see the
             # prior chunk's contents (not this chunk's just-computed tail).
             # OPT (window-only prefill write): only write each seq's trailing
@@ -2846,6 +2922,10 @@ class DeepseekV4Attention(nn.Module):
                 prefix=f"{self.layer_name}.swa_write",
             )
 
+        # The ASM kernel wrote `quant` (other routes return bf16). Its [T, H, D]
+        # rows are wo_a's [T, G, H*D/G] input: a group is H/G adjacent heads.
+        if quant is not None and o.dtype == self._wo_a_fp8_dtype:
+            return o.view(num_tokens, self.n_local_groups, -1), quant["out_scale"]
         # `o` is returned un-inverse-RoPE'd: `_wo_a_grouped_lora` removes the
         # absolute-position contribution the value-side RoPE carried in, on every
         # path, so the positions travel downstream instead.
