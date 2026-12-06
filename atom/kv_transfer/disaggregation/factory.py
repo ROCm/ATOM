@@ -125,6 +125,9 @@ class KVConnectorFactory:
     # Whether a backend moves a DSpark draft's KV kept in a dtype of its own beside an
     # NVFP4 target (`topology_moves_own_dtype_draft`). Absent means no.
     _moves_own_dtype_draft: ClassVar[dict[str, bool]] = {}
+    # Whether an offload tier stores, or a P/D transport moves, a draft window held
+    # as per-request state (`topology_keeps_draft_window_state`). Absent means no.
+    _keeps_draft_window_state: ClassVar[dict[str, bool]] = {}
     # Whether a backend is a KV offload tier, whose scheduler half rewrites the
     # completion sets it is handed (`process_completions`). Absent means no.
     _offload: ClassVar[dict[str, bool]] = {}
@@ -167,6 +170,7 @@ class KVConnectorFactory:
         lowers_hbm_hit_to_chunk: bool = False,
         moves_nvfp4_pages: bool = False,
         moves_own_dtype_draft: bool = False,
+        keeps_draft_window_state: bool = False,
         shares_pool: str | None = None,
         worker_class_for: str | None = None,
         scheduler_class_for: str | None = None,
@@ -200,6 +204,9 @@ class KVConnectorFactory:
                 head runs their layout declares, or whole.
             moves_own_dtype_draft: The backend moves a DSpark draft's KV in a dtype
                 of its own beside an NVFP4 target, its rows as bytes of their own.
+            keeps_draft_window_state: The offload tier stores, or the P/D
+                transport moves, a draft window held as per-request state
+                (`topology_keeps_draft_window_state`).
             shares_pool: ``"module:function"`` for a backend that provides the
                 paged pool and shares it across DP ranks, returning from the
                 leaf's ``kv_transfer_config`` what routing may count on
@@ -242,6 +249,7 @@ class KVConnectorFactory:
         cls._lowers_hbm_hit_to_chunk[name] = bool(lowers_hbm_hit_to_chunk)
         cls._moves_nvfp4_pages[name] = bool(moves_nvfp4_pages)
         cls._moves_own_dtype_draft[name] = bool(moves_own_dtype_draft)
+        cls._keeps_draft_window_state[name] = bool(keeps_draft_window_state)
         if chunk_tokens:
             cls._chunk_tokens[name] = chunk_tokens
         if shares_pool:
@@ -541,6 +549,23 @@ class KVConnectorFactory:
         return cls._declaring(cls._moves_own_dtype_draft)
 
     @classmethod
+    def topology_keeps_draft_window_state(cls, config: Any) -> bool:
+        """Does every offload tier and P/D transport `config` runs declare
+        `keeps_draft_window_state`? True when it runs none; False when the
+        topology cannot be parsed."""
+        leaves = cls.leaf_connectors(config)
+        return leaves is not None and all(
+            cls._keeps_draft_window_state.get(name, False)
+            for name, _ in leaves
+            if cls.is_offload_backend(name) or name in PD_TRANSFER_BACKENDS
+        )
+
+    @classmethod
+    def draft_window_state_connectors(cls) -> tuple[str, ...]:
+        """The registered backends that declare `keeps_draft_window_state`, sorted."""
+        return cls._declaring(cls._keeps_draft_window_state)
+
+    @classmethod
     def _leaf_reads_block_regions(cls, connector: str, config: Any) -> bool:
         declared = cls._reads_block_regions.get(connector, True)
         if isinstance(declared, bool):
@@ -668,6 +693,8 @@ KVConnectorFactory.register(
     # A draft's own-dtype rows are units of their own; `pair_units` refuses a
     # consumer whose draft units differ.
     moves_own_dtype_draft=True,
+    # Moves a draft window held as per-request state as a slot region.
+    keeps_draft_window_state=True,
 )
 
 # Composite backend: fans out to several sub-connectors listed under

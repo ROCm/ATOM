@@ -406,24 +406,32 @@ def tier_verified_for_s(pool_gib: float) -> float:
 #: (DSV4) keeps its own in the SLOT sidecar. `qwen` subclasses the K3 tier.
 STATE_TIER_LAYOUTS = {
     "lmcache_offload": frozenset({"kimi_k3", "qwen"}),
-    "mooncake_store": frozenset({"kimi_k3"}),
+    # `m3`'s state is a draft window kept as state (`spec_decode.draft_window`).
+    "mooncake_store": frozenset({"kimi_k3", "m3"}),
 }
 
 #: The connector backends whose worker half can build a `StateOffloadTier`.
 #: `multi` qualifies when it lists exactly one.
 _STATE_TIER_BACKENDS = frozenset(STATE_TIER_LAYOUTS)
+#: Of those, the ones whose tier joins a stage that holds no state (`NullStateCodec`).
+_EMPTY_IMAGE_BACKENDS = frozenset({"mooncake_store"})
 
 
-def tier_keeps_state(backend: str | None, layout: str) -> bool:
-    """Whether `backend`'s state tier keeps `layout`'s per-request state."""
-    return layout in STATE_TIER_LAYOUTS.get(backend, ())
+def tier_keeps_state(backend: str | None, layout: str, config) -> bool:
+    """Whether `backend`'s state tier keeps `config`'s per-request state under
+    `layout`: a listed layout, for a config that holds such state."""
+    from atom.model_engine.per_request_state import holds_per_request_state
+
+    return layout in STATE_TIER_LAYOUTS.get(backend, ()) and holds_per_request_state(
+        config
+    )
 
 
-#: Of those, the layouts that keep the tier under PP. Only K3's PAGE
-#: checkpoints span the stages (`paged_checkpoints_span_pipeline`); Qwen keeps
-#: fork checkpoints under PP, publishes no layout id, and its worker turns the
-#: tier off.
-_PP_STATE_TIER_LAYOUTS = frozenset({"kimi_k3"})
+#: Of those, the layouts that keep the tier under PP. K3's and M3's draft
+#: window PAGE checkpoints span the stages (`paged_checkpoints_span_pipeline`);
+#: Qwen keeps fork checkpoints under PP, publishes no layout id, and its worker
+#: turns the tier off.
+_PP_STATE_TIER_LAYOUTS = frozenset({"kimi_k3", "m3"})
 
 
 def state_tier_spans_pipeline(layout: str) -> bool:
@@ -458,6 +466,9 @@ class StateTierCapability:
     can_store_state: bool
     can_load_state: bool
     reason: str = ""
+    # A PP stage holding none of the state joins the tier at no bytes: the
+    # Mooncake Store's no-op codec answers for it.
+    keeps_empty_images: bool = False
 
     @property
     def hosts_state_tier(self) -> bool:
@@ -535,8 +546,8 @@ def state_tier_capability(config) -> StateTierCapability:
     the same question and the worker refuses on conditions the name cannot see
     (no transfer config, a `multi` composite with no offload sub, an unknown
     explicit override, a layout that offloads no state, `pp_size > 1` for a
-    layout other than K3's, or a `kv_role` that neither saves nor loads). Config alone because this runs in the engine
-    process at
+    layout not in `_PP_STATE_TIER_LAYOUTS`, or a `kv_role` that neither saves
+    nor loads). Config alone because this runs in the engine process at
     `BlockManager.__init__`, before any worker connector exists -- so it must
     agree with the worker by construction, which is why the layout comes from
     the same `select_offload_layout` the worker uses and the roles from the
@@ -565,7 +576,7 @@ def state_tier_capability(config) -> StateTierCapability:
         layout = select_offload_layout(layout_config)
     except ValueError as exc:  # an unknown explicit override
         return replace(none, reason=str(exc))
-    if not tier_keeps_state(name, layout):
+    if not tier_keeps_state(name, layout, config):
         return replace(none, reason=f"{name} keeps no {layout!r} state")
     pp_size = int(getattr(config, "pipeline_parallel_size", 1) or 1)
     if pp_size > 1 and not state_tier_spans_pipeline(layout):
@@ -580,7 +591,9 @@ def state_tier_capability(config) -> StateTierCapability:
     can_load = role in _LOAD_ROLES
     if not (can_store or can_load):
         return replace(none, reason=f"kv_role {role!r} neither saves nor loads")
-    return StateTierCapability(can_store, can_load)
+    return StateTierCapability(
+        can_store, can_load, keeps_empty_images=name in _EMPTY_IMAGE_BACKENDS
+    )
 
 
 def state_tier_cpu_bytes() -> int:
