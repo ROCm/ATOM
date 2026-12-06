@@ -153,13 +153,17 @@ def want_w4_scales(*linears) -> None:
 @functools.lru_cache(maxsize=8192)
 def _psc_row(m: int, n: int, k: int) -> tuple[int, int] | None:
     """(waves_per_eu, xcd_swizzle) of aiter's tuned row for this GEMM when it is
-    an unsplit 8-wave MXFP8 tile, else None."""
+    an unsplit 8-wave MXFP8 tile whose 32-bit indexing fits psc_rows(m) rows,
+    else None. Past that bound aiter's dispatcher runs bmm instead."""
     from aiter.ops import gemm_op_a8w8 as op
-    from aiter.ops.flydsl.gemm_a8w8_mxfp8_8wave import parse_mxfp8_8wave_kernel_name
+    from aiter.ops.flydsl.gemm_a8w8_mxfp8_8wave import (
+        fits_shape,
+        parse_mxfp8_8wave_kernel_name,
+    )
 
     row = op.get_mxscale_bpreshuffle_config(m, n, k, "1x32")
     cfg = None if row is None else parse_mxfp8_8wave_kernel_name(str(row["kernelName"]))
-    if cfg is None or cfg["n_split"] != 1:
+    if cfg is None or cfg["n_split"] != 1 or not fits_shape(psc_rows(m), n, k):
         return None
     return cfg["waves_per_eu"], cfg["xcd_swizzle"]
 
