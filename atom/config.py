@@ -2279,6 +2279,27 @@ def _hf_architecture_factor(hf_config) -> tuple:
     return (_hf_config_fields(hf_config), _hf_config_fields(text_config))
 
 
+def _m3_attn_qout_kernel() -> bool:
+    """MiniMax-M3's attention -> o_proj MXFP8 hand-off kernel is available
+    (``attn_qout.kernel_served``); False without a usable aiter."""
+    try:
+        from atom.model_ops.minimax_m3.attn_qout import kernel_served
+    except ImportError:
+        return False
+    return kernel_served()
+
+
+def _m3_pull_mxfp8() -> bool:
+    """aiter's pull AR + Gemma RMSNorm writes the MXFP8 output here
+    (``layernorm._aiter_pull_mxfp8``: kernels present and opted in); False
+    without a usable aiter."""
+    try:
+        from atom.model_ops.layernorm import _aiter_pull_mxfp8
+    except ImportError:
+        return False
+    return _aiter_pull_mxfp8()
+
+
 def _resolve_mono_poll_sleep_units(kv_copies: bool) -> int | None:
     """The Mono mailbox retry spacing a model runner of this deployment sets
     before it imports ``atom.mono.polling`` (which reads it once; only the
@@ -4126,6 +4147,26 @@ class Config:
         # shared_experts() and how many experts it routes over (129 / top-5 vs
         # 128 / top-4), so it changes the compiled graph the same way.
         factors.append(bool(envs.ATOM_FUSE_MXFP8_SHARED_INTO_MXFP4))
+        # MiniMax-M3's MXFP8 hand-offs change the graph too: the attention's
+        # o_proj input (TP4 where aiter's decode attention writes it: an
+        # oproj_input op, x_scale into o_proj) and the AR + norm's for QKV
+        # (aiter's opt-in pull MXFP8 kernels: a three-output norm, x_scale into qkv).
+        # Resolved as MiniMaxM3SparseAttention._attn_qout decides it from the config:
+        # TP4, the kernel, and no TR_HYBRID token graphs (which keep the bf16
+        # hand-off; CompilationConfig's hash does not carry the cudagraph mode).
+        # KV dtype, SP and indexer CP are factors of their own.
+        mode = getattr(
+            getattr(self, "compilation_config", None), "cudagraph_mode", None
+        )
+        factors.append(
+            getattr(self, "tensor_parallel_size", None) == 4
+            and not (bool(mode) and mode.uses_tr_hybrid())
+            and _m3_attn_qout_kernel()
+        )
+        factors.append(_m3_pull_mxfp8())
+        # TBO keeps that norm bf16 (MiniMaxM3DecoderLayer._fused_ar_mxfp8), so
+        # it decides the same output contract.
+        factors.append(bool(getattr(self, "enable_tbo", False)))
         # The MiniMax-M3.1 TP1 prefill path traces other ops; keyed as resolved, so
         # a Triton that gains or loses Gluon's AMD buffer ops (or a non-gfx950 GPU)
         # does not reuse the other graph.
@@ -4204,6 +4245,19 @@ def quick_reduce_int4(config: Config) -> bool:
         torch.bfloat16,
         torch.float16,
     )
+
+
+def fly_ar_pull_default(config: Config) -> bool:
+    """AITER's pull all-reduce + Gemma RMSNorm by default (``AITER_FLY_AR_PULL``):
+    MiniMax-M3 at TP 4 on gfx950, the one window AITER's fused policy has."""
+    if config.tensor_parallel_size != 4:
+        return False
+    if not _is_minimax_m3_config(config.hf_config):
+        return False
+    # The live GPU, not `get_gfx()`, which follows GPU_ARCHS (a build setting).
+    from aiter.jit.utils.chip_info import get_gfx_runtime
+
+    return get_gfx_runtime() == "gfx950"
 
 
 _current_atom_config: Config | None = None
