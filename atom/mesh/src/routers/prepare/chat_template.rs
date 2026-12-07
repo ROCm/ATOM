@@ -45,10 +45,12 @@ pub fn process_chat_messages(
     )
 }
 
-/// The template kwargs `process_chat_messages` renders `request` with.
-pub(crate) fn template_kwargs(request: &ChatCompletionRequest) -> HashMap<String, Value> {
-    let kwargs_capacity = 1 + request.chat_template_kwargs.as_ref().map_or(0, |k| k.len());
-    let mut combined_template_kwargs = HashMap::with_capacity(kwargs_capacity);
+/// The kwargs a chat renders with: `default_kwargs`, then its reasoning effort and its own.
+pub(crate) fn merged_template_kwargs(
+    request: &ChatCompletionRequest,
+    default_kwargs: Option<&HashMap<String, Value>>,
+) -> HashMap<String, Value> {
+    let mut combined_template_kwargs = default_kwargs.cloned().unwrap_or_default();
 
     if let Some(reasoning_effort) = &request.reasoning_effort {
         combined_template_kwargs.insert(
@@ -62,8 +64,12 @@ pub(crate) fn template_kwargs(request: &ChatCompletionRequest) -> HashMap<String
             combined_template_kwargs.insert(key.clone(), value.clone());
         }
     }
-
     combined_template_kwargs
+}
+
+/// The template kwargs `process_chat_messages` renders `request` with.
+pub(crate) fn template_kwargs(request: &ChatCompletionRequest) -> HashMap<String, Value> {
+    merged_template_kwargs(request, None)
 }
 
 /// `process_chat_messages` with `messages` in place of the request's own and

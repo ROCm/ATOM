@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2024-2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2024-2026 ATOM Project Contributors
 
 """Exercise the launcher's Mooncake Store: owner planning, lifecycle and the
 prefill workers' mooncake_store offload env.
@@ -43,6 +44,7 @@ PYTHON_STUB = textwrap.dedent("""\
         exec "${REAL_PYTHON}" -c 'import socket, sys, time
     s = socket.socket()
     s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEPORT, 1)  # the test holds it
     s.bind(("127.0.0.1", int(sys.argv[1])))
     s.listen(64)
     time.sleep(60)' "${port}"
@@ -98,10 +100,52 @@ P_D_PRODUCER = (
 )
 
 
-def free_port():
-    with socket.socket() as sock:
-        sock.bind((HOST, 0))
-        return sock.getsockname()[1]
+# The fake sysfs's RDMA NICs, rdma0-7: at most one Store pool each.
+NICS = 8
+# Pool p's master listens on the master port + 100 x p (`mooncake_pool_port`).
+POOL_PORT_STRIDE = 100
+
+
+def _hold_port(port):
+    """A socket bound to ``port`` (0: any free one) that only the stub master
+    can bind beside it.
+
+    Bound with no reuse option, the bind fails on a port anyone holds.
+    SO_REUSEPORT set once bound lets the stub master, which sets it too, bind
+    and listen beside it; a bind without SO_REUSEPORT (SO_REUSEADDR included,
+    as servers set it) is refused, and no autobind or outgoing connection picks
+    a bound port. Never listening, it takes no connection itself."""
+    sock = socket.socket()
+    try:
+        sock.bind((HOST, port))
+    except OSError:
+        sock.close()
+        raise
+    sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEPORT, 1)
+    return sock
+
+
+def reserve_master_ports(test):
+    """A master port whose every pool's port is held until ``test`` ends.
+
+    A port probed and released could be taken before the stub master binds
+    it, and a pool's derived port would not be checked at all."""
+    while True:
+        base = _hold_port(0)
+        held = [base]
+        port = base.getsockname()[1]
+        try:
+            for pool in range(1, NICS):
+                if port + POOL_PORT_STRIDE * pool > 65535:
+                    raise OSError("past the TCP port range")
+                held.append(_hold_port(port + POOL_PORT_STRIDE * pool))
+        except OSError:
+            for sock in held:
+                sock.close()
+            continue
+        for sock in held:
+            test.addCleanup(sock.close)
+        return port
 
 
 def prefixed_lines(stdout, prefix):
@@ -129,13 +173,13 @@ class MooncakeStoreTest(unittest.TestCase):
             stub.chmod(0o755)
         # rdma0-3 on NUMA0, rdma4-7 on NUMA1, every port ACTIVE.
         self.ib = self.root / "infiniband"
-        for index in range(8):
+        for index in range(NICS):
             device = self.ib / f"rdma{index}"
             (device / "ports/1").mkdir(parents=True)
             (device / "ports/1/state").write_text("4: ACTIVE\n")
             (device / "device").mkdir()
             (device / "device/numa_node").write_text(f"{index // 4}\n")
-        self.master_port = free_port()
+        self.master_port = reserve_master_ports(self)
         self.calls = self.root / "calls"
         self.calls.touch()
         self.path = f"{self.bin_dir}:{os.environ['PATH']}"
@@ -1094,13 +1138,17 @@ stop_mooncake_store
 
     def test_cleanup_saves_the_metrics_before_it_stops_a_worker(self):
         # A decode node stops its owners once the router closes, and the
-        # router closes once the prefill worker stops.
+        # router closes once the prefill worker stops. The worker's TERM is
+        # sent only once its trap is set: before that, TERM kills it unrecorded.
         result = self.run_shell(
             """
 start_mooncake_store
 setsid bash -c 'trap "ls \\"$RUNTIME_LOG_DIR\\" > \\"$STUB_DIR/at-term\\"; exit 0" TERM
+  : > "$STUB_DIR/trapped"
   for _ in $(seq 300); do sleep 0.2; done' &
-cleanup_processes $!
+worker=$!
+while kill -0 "${worker}" 2>/dev/null && [[ ! -e "$STUB_DIR/trapped" ]]; do :; done
+cleanup_processes "${worker}"
 """,
             MOONCAKE_STORE_OWNERS="0:8;1:8",
         )
@@ -1111,7 +1159,9 @@ cleanup_processes $!
 
     def test_cleanup_signals_the_page_cache_dropper_only_while_it_runs(self):
         # The dropper exits on its own after --for; by cleanup, its pid may
-        # name another process, here one the shell started after it.
+        # name another process, here one the shell started after it. Until it
+        # execs, that fork carries this shell's command line, the launcher's
+        # source with the dropper's own pattern in it: wait for the exec.
         result = self.run_shell("""
 start_mooncake_page_cache_dropper
 mooncake_page_cache_dropper_running && echo "DROPPER RUNS"
@@ -1119,6 +1169,7 @@ kill -KILL "${mooncake_page_cache_dropper_pid}"
 wait "${mooncake_page_cache_dropper_pid}" 2>/dev/null || true
 setsid sleep 60 &
 other=$!
+while [[ -e "/proc/${other}" ]] && [[ "$(tr '\\0' ' ' < "/proc/${other}/cmdline" 2>/dev/null)" != "sleep 60 " ]]; do :; done
 mooncake_page_cache_dropper_pid="${other}"
 stop_mooncake_store
 kill -0 "${other}" && echo "OTHER SURVIVES"

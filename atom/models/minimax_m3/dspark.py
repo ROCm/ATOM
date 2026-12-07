@@ -31,7 +31,8 @@ and per-token fp8 cache format.
 The block attention is ``B * T`` independent q_len=1 paged decode rows --
 non-causal by construction -- over each request's ``[context | block]``,
 through the per-row ASM / Gluon decode the target's sparse layers run and a
-page-16 table ``prepare_paged_block`` builds outside the graph; the block's own K/V
+page-16 table built outside the graph (``build_block_metadata``, one launch, with
+a sliding window; ``prepare_paged_block`` without one); the block's own K/V
 are written into the cache first, except at positions past the request's
 allocated pages. No host sync and fixed shapes, so the block pass is CUDA-graph
 captured like the other drafts. The per-row decode takes one KV head a row: a
@@ -55,13 +56,31 @@ The draft ships no embedding or LM head; both are the target's.
 from typing import TYPE_CHECKING, ClassVar
 
 import torch
+import triton
+import triton.language as tl
 from aiter import QuantType, dtypes
-from aiter.dist.parallel_state import get_tensor_model_parallel_world_size
+from aiter.dist.parallel_state import (
+    get_tensor_model_parallel_world_size,
+    get_tp_group,
+)
 from aiter.rotary_embedding import get_rope
+from aiter.tuned_gemm import tgemm
 from torch import nn
 
 from atom.config import QuantizationConfig
-from atom.model_ops.layernorm import GemmaRMSNorm
+from atom.distributed.ulysses_sp import sp_is_enabled
+from atom.model_ops.blockscale import native_quant_linear
+from atom.model_ops.dspark_markov_argmax import (
+    dspark_markov_block_argmax_tp,
+    markov_block_packed,
+    markov_weights_unsupported,
+)
+from atom.model_ops.dspark_markov_persistent import MarkovPersistent
+from atom.model_ops.gemma_rmsnorm_mxfp8 import gemma_rmsnorm_mxfp8
+from atom.model_ops.layernorm import (
+    GemmaRMSNorm,
+    fused_allreduce_gemma_rms_norm_mxfp8_served,
+)
 from atom.model_ops.linear import QKVParallelLinear, ReplicatedLinear, RowParallelLinear
 from atom.model_ops.minimax_m3.sparse_attn import (
     ASM_PAGE_SIZE,
@@ -78,14 +97,24 @@ from atom.models.dspark_draft import (
     DSparkDraftModel,
     DSparkGQADecoderLayer,
     KVCacheBinding,
+    concat_row_shards,
     draft_quant_config,
     linear_out,
+    mxfp8_input_config,
 )
 from atom.models.minimax_m3.model import MiniMaxM3MLP
+from atom.spec_decode.dspark_proposer import stage_anchor_row
+from atom.utils import envs
 from atom.utils.forward_context import get_forward_context
 
 if TYPE_CHECKING:
     from atom.config import Config
+
+
+def _next_pow2(n: int) -> int:
+    """``triton.next_power_of_2`` as a plain int expression, for host code on
+    the per-step path (the Triton helper costs ~2 us a call there)."""
+    return 1 << (n - 1).bit_length()
 
 
 def _draft_rope_theta(config) -> float:
@@ -120,12 +149,13 @@ def _window_rows(
     bt16_flat: torch.Tensor,  # [(rb + 1) * P] request tables, then P of slack
     ctx_eff: torch.Tensor,  # [rb] keys each request can read
     positions: torch.Tensor,  # [rb * T] each row's own position
-    row_req: torch.Tensor,  # [rb * T] the request each row belongs to
+    row_req: torch.Tensor,  # [rb * T * H] the request each (row, KV head) belongs to
     window: int,  # 0: attend the whole context
     real_rows: int,  # rows past this are padding
-    start16: torch.Tensor,  # [rb * T] int64 scratch
-    out_tables: torch.Tensor,  # [rb * T, P]
-    out_lens: torch.Tensor,  # [rb * T]
+    start16: torch.Tensor,  # [rb * T * H] int64 scratch
+    out_tables: torch.Tensor,  # [rb * T * H, P]
+    out_lens: torch.Tensor,  # [rb * T * H]
+    kv_heads: torch.Tensor | None = None,  # [H] = arange(H), when H > 1
 ) -> None:
     """Each block row's page-16 table and length under the sliding window.
 
@@ -136,19 +166,163 @@ def _window_rows(
     the P-wide window of its request's table from that page on, taken from
     the flat buffer; its length ends it within its own request's columns,
     so what that window runs into past them is never read.
+
+    With H > 1 KV heads a rank, every row is written once per KV head,
+    position-major, its pages KV-head encoded (page p of head h is
+    ``p * H + h``, what the target's fused top-k emits), straight into the
+    ``[rows * H, P]`` tables ``sparse_pa_per_row`` reads.
     """
     P = out_tables.shape[1]
+    rows = positions.numel()
+    H = out_tables.shape[0] // rows
     if window:
-        torch.sub(positions, window - 1, out=start16)
+        torch.sub(
+            positions.view(rows, 1).expand(rows, H),
+            window - 1,
+            out=start16.view(rows, H),
+        )
         start16.clamp_(min=0).div_(ASM_PAGE_SIZE, rounding_mode="floor")
         # Pad rows read one page.
-        start16[real_rows:].zero_()
+        start16[real_rows * H :].zero_()
     else:
         start16.zero_()
     torch.index_select(ctx_eff, 0, row_req, out=out_lens)
     out_lens.sub_(start16, alpha=ASM_PAGE_SIZE)
     start16.add_(row_req, alpha=P)  # each row's first entry in the flat buffer
     torch.index_select(bt16_flat.unfold(0, P, 1), 0, start16, out=out_tables)
+    if H > 1:
+        out_tables.view(rows, H, P).mul_(H).add_(kv_heads.view(1, H, 1))
+
+
+# Request counts, table widths and ids vary per step: no per-value variants
+# (Triton would otherwise specialize on ==1 and divisibility by 16 and compile
+# a new one mid-serving or mid-capture). Likewise the inputs the step hands over
+# (the staged anchors' sources, the allocation) start wherever the runner
+# sliced them: no variant per 16-byte alignment.
+@triton.jit(
+    do_not_specialize=["bt_stride", "vocab_max", "scheduled_bs", "W"],
+    do_not_specialize_on_alignment=[
+        "alloc_ptr",
+        "next_ids_ptr",
+        "positions_ptr",
+        "rows_ptr",
+    ],
+)
+def _block_meta_kernel(
+    anchor_ptr,  # [running_bs] int64 out: each row's anchor position
+    bt_ptr,  # [running_bs, W] int32 page-128 ids, row stride bt_stride
+    bt_stride,
+    alloc_ptr,  # [running_bs] int32, pages each row holds (pad rows: read as 1)
+    next_ids_ptr,  # [scheduled_bs] each row's verified anchor token
+    positions_ptr,  # the target step's positions
+    rows_ptr,  # [scheduled_bs] each anchor's row in them
+    ids_out_ptr,  # [running_bs] out: the block's anchor ids (0 on pad rows)
+    vocab_max,
+    pos_ptr,  # [running_bs, T] int64 out: the block's positions
+    slot_ptr,  # [running_bs, T] int64 out: its KV slots, -1 dropped
+    ctx_ptr,  # [running_bs] int32 out: anchor + 1 + T (PAD_CTX on pad rows)
+    rows_bt_ptr,  # [running_bs * T * H, PW] int32 out: each row's page-16 window table
+    rows_len_ptr,  # [running_bs * T * H] int32 out: each row's key count from its table start
+    scheduled_bs,
+    W,
+    T: tl.constexpr,
+    TP: tl.constexpr,
+    ENTRY: tl.constexpr,
+    WINDOW: tl.constexpr,
+    PW: tl.constexpr,
+    PWP: tl.constexpr,
+    PAD_CTX: tl.constexpr,
+    SUB: tl.constexpr,  # page-16 pages per page-128 entry (PAGES_PER_SPARSE_BLOCK)
+    PAGE: tl.constexpr,  # tokens per page-16 page (ASM_PAGE_SIZE)
+    H: tl.constexpr,  # KV heads on the rank: H rows per block position
+):
+    """One request row of the block's metadata, everything the generic torch
+    path (``DSparkProposer._build_paged_block_metadata`` + ``prepare_paged_block``)
+    builds in ~30 launches: positions, slots (dropped past the table, past the
+    allocation and on pad rows), the context length, and each block row's
+    page-16 table from the page holding its window's first key, with its key
+    count. The tables hold only the ``PW`` pages a window can span rather than
+    the whole context's; the per-row decode reads a row's table up to its key
+    count, so the read is the same. With ``H`` KV heads on the rank each block
+    position is ``H`` rows, position-major, over the cache view that folds the
+    KV head into the page (page = phys16 * H + head), as `prepare_paged_block`
+    builds them. It first stages the row's anchor id and position
+    (``stage_anchor_row``, as ``_stage_anchors_kernel``), then uses them."""
+    i = tl.program_id(0)
+    real = i < scheduled_bs
+    anchor = stage_anchor_row(
+        ids_out_ptr,
+        anchor_ptr,
+        next_ids_ptr,
+        positions_ptr,
+        rows_ptr,
+        i,
+        real,
+        vocab_max,
+    ).to(tl.int64)
+    # `real` selects but does not suppress the load, so a padded program
+    # (i >= scheduled_bs) must not read past a device `allocated_pages` that
+    # only holds the scheduled rows: mask the load and fall back to 1 page,
+    # like the staged loads above.
+    alloc_tok = (
+        tl.where(real, tl.maximum(tl.load(alloc_ptr + i, mask=real, other=1), 1), 1).to(
+            tl.int64
+        )
+        * ENTRY
+    )
+    j = tl.arange(0, TP)
+    jm = j < T
+    pos = anchor + 1 + j
+    tl.store(pos_ptr + i * T + j, pos, mask=jm)
+    page = pos // ENTRY
+    in_table = page < W
+    bt_row = bt_ptr + i.to(tl.int64) * bt_stride
+    pg = tl.load(bt_row + tl.minimum(page, W - 1), mask=jm, other=0).to(tl.int64)
+    slot = pg * ENTRY + pos % ENTRY
+    slot = tl.where(in_table & real & (pos < alloc_tok), slot, -1)
+    tl.store(slot_ptr + i * T + j, slot, mask=jm)
+    ctx = tl.where(real, anchor + 1 + T, PAD_CTX)
+    tl.store(ctx_ptr + i, ctx.to(tl.int32))
+    ctx_eff = tl.minimum(ctx, alloc_tok)
+    start16 = tl.maximum(pos - (WINDOW - 1), 0) // PAGE
+    start16 = tl.where(real, start16, 0)
+    row_len = (ctx_eff - start16 * PAGE).to(tl.int32)
+    e = tl.arange(0, PWP)
+    p16 = start16[:, None] + e[None, :]
+    p128 = p16 // SUB
+    em = jm[:, None] & (e[None, :] < PW)
+    pgs = tl.load(bt_row + p128, mask=em & (p128 < W), other=0)
+    entry = tl.where(real, pgs * SUB + (p16 % SUB), e[None, :] % SUB)
+    for h in tl.static_range(H):
+        r = (i * T + j).to(tl.int64) * H + h
+        tl.store(rows_len_ptr + r, row_len, mask=jm)
+        out = r[:, None] * PW + e[None, :]
+        tl.store(rows_bt_ptr + out, (entry * H + h).to(tl.int32), mask=em)
+
+
+@triton.jit(do_not_specialize=["vocab_start", "vocab_end", "noise_id"])
+def _block_embed_kernel(
+    anchor_ptr,  # [B] anchor ids
+    weight_ptr,  # [V / tp, D] this rank's rows of the table
+    out_ptr,  # [B * T, D]
+    vocab_start,
+    vocab_end,
+    noise_id,
+    stride_w,
+    D,
+    T: tl.constexpr,
+    BLOCK_D: tl.constexpr,
+):
+    r = tl.program_id(0)
+    cols = tl.program_id(1) * BLOCK_D + tl.arange(0, BLOCK_D)
+    tok = tl.where(r % T == 0, tl.load(anchor_ptr + r // T), noise_id)
+    in_range = (tok >= vocab_start) & (tok < vocab_end)
+    emb = tl.load(
+        weight_ptr + (tok - vocab_start).to(tl.int64) * stride_w + cols,
+        mask=in_range & (cols < D),
+        other=0.0,
+    )
+    tl.store(out_ptr + r.to(tl.int64) * D + cols, emb, mask=cols < D)
 
 
 class M3DSparkAttention(nn.Module):
@@ -270,15 +444,20 @@ class M3DSparkAttention(nn.Module):
         _, k, v = qkv.split([self.q_size, self.kv_size, self.kv_size], dim=-1)
         self._norm_rope_write(k, k, v, 0, positions, slot_mapping, cache)
 
-    def forward(self, positions: torch.Tensor, hidden_states: torch.Tensor):
+    def forward(
+        self,
+        positions: torch.Tensor,
+        hidden_states: torch.Tensor,
+        x_scale: torch.Tensor | None = None,
+    ):
         """The block pass: non-causal attention over ``[context | block]``.
 
         Write the block's K/V at the block slots the proposer masked to the
         request's allocated pages -- an unallocated column reads as page 0, a
         page another request owns (under prefix caching, a shared prefix) --
-        then decode per row.
+        then decode per row. ``x_scale``: ``hidden_states`` is already MXFP8.
         """
-        qkv = linear_out(self.qkv_proj(hidden_states))
+        qkv = linear_out(self.qkv_proj(hidden_states, x_scale=x_scale))
         q, k, v = qkv.split([self.q_size, self.kv_size, self.kv_size], dim=-1)
         cache = self._bound_cache()
         if cache is None:
@@ -302,12 +481,13 @@ class M3DSparkAttention(nn.Module):
 
         A length-1 query sees its whole context, so per-row decode is the
         non-causal block attention by construction. The rows read the request's
-        page-16 table and capped length that ``prepare_paged_block`` built
-        (``dspark_bt16_rows`` / ``dspark_ctx_rows``, sliding window applied
-        there), through the same per-row ASM / Gluon decode the target's sparse
-        layers run -- no host sync, fixed shapes, so the block can be captured.
-        The context is read once per block position and KV head: with several
-        KV heads on the rank the tables hold a row per (position, KV head), which
+        page-16 table and capped length that ``build_block_metadata`` (or,
+        unfused, ``prepare_paged_block``) built (``dspark_bt16_rows`` /
+        ``dspark_ctx_rows``, sliding window applied there), through the same
+        per-row ASM / Gluon decode the target's sparse layers run -- no host
+        sync, fixed shapes, so the block can be captured. The context is read
+        once per block position and KV head: with several KV heads on the rank
+        the tables hold a row per (position, KV head), which
         `sparse_pa_per_row` folds into the row dimension as the target's sparse
         layers do.
         """
@@ -340,6 +520,20 @@ class M3DSparkAttention(nn.Module):
         return out.view(rows, -1)
 
 
+def agree_draft_fold(layers) -> bool:
+    """Whether the draft's layers fold their TP all-reduces into their norms
+    (`M3DSparkDecoderLayer.fused_ar`), and so its final norm folds the last
+    one. Only all of them or none: a layer's input norm folds the previous
+    layer's down_proj sum. Where they disagree (layers quantized differently),
+    every folding layer is unfolded back to the linears' own all-reduces."""
+    fold = bool(layers) and all(layer.fused_ar for layer in layers)
+    if not fold:
+        for layer in layers:
+            if layer.fused_ar:
+                layer.unfold_all_reduce()
+    return fold
+
+
 class M3DSparkDecoderLayer(DSparkGQADecoderLayer):
     """One draft layer: pre-norm attention + pre-norm dense SwiGLU-OAI MLP."""
 
@@ -350,6 +544,8 @@ class M3DSparkDecoderLayer(DSparkGQADecoderLayer):
         quant_config: QuantizationConfig,
         layer_num: int,
         prefix: str = "",
+        *,
+        first: bool,
     ) -> None:
         super().__init__()
         self.self_attn = M3DSparkAttention(
@@ -367,10 +563,52 @@ class M3DSparkDecoderLayer(DSparkGQADecoderLayer):
             # field to its `silu` default.
             hidden_act="swigluoai",
         )
-        self.input_layernorm = GemmaRMSNorm(config.hidden_size, eps=config.rms_norm_eps)
-        self.post_attention_layernorm = GemmaRMSNorm(
-            config.hidden_size, eps=config.rms_norm_eps
+        # Each norm writes the quantized input of the native MXFP8 linear it
+        # feeds (qkv_proj, gate_up_proj) instead of bf16 + a quantize pass.
+        attn_in = mxfp8_input_config(self.self_attn.qkv_proj)
+        mlp_in = mxfp8_input_config(self.mlp.gate_up_proj)
+        # Under TP, where aiter's AR + Gemma RMSNorm + MXFP8 serves both linears,
+        # o_proj and down_proj leave their sums partial and the next norm folds
+        # the all-reduce in (the first layer's input norm has none to fold: its
+        # input is the replicated block embedding; the last layer's down_proj is
+        # folded into the draft's final norm, `MiniMaxM3DSpark`).
+        self.fused_ar = (
+            get_tensor_model_parallel_world_size() > 1
+            # a TBO split step routes the TP all-reduce through its own op
+            and not getattr(atom_config, "enable_tbo", False)
+            and attn_in is not None
+            and mlp_in is not None
+            and fused_allreduce_gemma_rms_norm_mxfp8_served(self.self_attn.qkv_proj)
+            and fused_allreduce_gemma_rms_norm_mxfp8_served(self.mlp.gate_up_proj)
         )
+        if self.fused_ar:
+            # From here on `self_attn` and `mlp` return TP-partial sums: only
+            # this layer's norms (and the draft's final norm) reduce them.
+            self.self_attn.o_proj.reduce_results = False
+            self.mlp.down_proj.reduce_results = False
+        self.input_layernorm = GemmaRMSNorm(
+            config.hidden_size,
+            eps=config.rms_norm_eps,
+            quant_config=attn_in,
+            mxfp8_out=attn_in is not None,
+            fused_allreduce=self.fused_ar and not first,
+        )
+        self.post_attention_layernorm = GemmaRMSNorm(
+            config.hidden_size,
+            eps=config.rms_norm_eps,
+            quant_config=mlp_in,
+            mxfp8_out=mlp_in is not None,
+            fused_allreduce=self.fused_ar,
+        )
+
+    def unfold_all_reduce(self) -> None:
+        """Back to the linears' own TP all-reduces and plain MXFP8 norms (see
+        `agree_draft_fold`)."""
+        self.fused_ar = False
+        self.self_attn.o_proj.reduce_results = True
+        self.mlp.down_proj.reduce_results = True
+        self.input_layernorm.fused_allreduce = False
+        self.post_attention_layernorm.fused_allreduce = False
 
 
 class MiniMaxM3DSpark(DSparkDraftModel):
@@ -381,7 +619,8 @@ class MiniMaxM3DSpark(DSparkDraftModel):
     reference embeds with the target's table as is.
     """
 
-    # Per-row MHA decode; its tables are built in `prepare_paged_block`.
+    # Per-row MHA decode; its tables are built in `build_block_metadata` (with
+    # a sliding window) or `prepare_paged_block`.
     block_attention_is_mla = False
 
     weights_mapping: ClassVar[dict[str, str]] = {
@@ -434,11 +673,18 @@ class MiniMaxM3DSpark(DSparkDraftModel):
                     quant_config,
                     layer_offset + i,
                     prefix=f"layers.{i}",
+                    first=i == 0,
                 )
                 for i in range(config.num_hidden_layers)
             ]
         )
-        self.final_norm = GemmaRMSNorm(self.hidden_size, eps=config.rms_norm_eps)
+        # The last layer's down_proj sum arrives partial where the layers fold
+        # their all-reduces into the norms (`M3DSparkDecoderLayer.fused_ar`).
+        self.final_norm = GemmaRMSNorm(
+            self.hidden_size,
+            eps=config.rms_norm_eps,
+            fused_allreduce=agree_draft_fold(self.layers),
+        )
         # KV heads a rank holds: 4 at TP1, 2 at TP2, one at TP >= the KV head count.
         self.kv_heads_per_rank = self.layers[0].self_attn.num_kv_heads
         self.init_block_fields(config)
@@ -449,6 +695,9 @@ class MiniMaxM3DSpark(DSparkDraftModel):
             if getattr(config, "enable_confidence_head", False)
             else None
         )
+        self.emit_confidence = self.emits_confidence(
+            self.confidence_head, atom_config.dspark
+        )
 
         # Bound by share_with_target(); the checkpoint ships neither.
         self.embed_tokens = None
@@ -458,6 +707,95 @@ class MiniMaxM3DSpark(DSparkDraftModel):
         # first call.
         self.max_num_seqs = atom_config.max_num_seqs
         self._bt16 = None
+        # `_context_kv_weight`, built on first use (after the weights load)
+        self._ctx_kv = None
+        # `build_block_metadata`'s buffers and launch widths: keyed by T (the
+        # window is fixed), allocated on its first call.
+        self._meta_key = None
+        self._meta_widths = None
+        self._meta_cap = None
+        # The sharded Markov block's per-position packed bests, allocated with
+        # the block rows (`markov_block_packed`)
+        self._mk_packed = None
+        # the whole block in one launch (`_alloc_markov_block`, which keeps
+        # one per block length), or None
+        self._mk_persistent = None
+
+    def _context_kv_weight(self):
+        """The K/V rows of every context layer's qkv_proj as one MXFP8 weight
+        ``[layers * 2 * kv, hidden]`` (`concat_row_shards`): one GEMM gives
+        every layer's context K/V, the q rows each layer's projection would
+        compute and drop are not read. The bytes are the layers' own, copied
+        (``make_row_view`` slices whole tiles; a shuffled native 1x32 view
+        needs 32-row offsets). None where a layer's projection does not take an
+        MXFP8 input, or the offsets are not 32-row aligned at this TP size. The
+        copy is made once, after the weights load; weights are not updated in
+        place afterwards."""
+        if self._ctx_kv is None:
+            if torch.cuda.is_current_stream_capturing():
+                # built only eagerly: a recording would put it in its private pool
+                return None
+            attns = [layer.self_attn for layer in self.context_layers]
+            projs = [a.qkv_proj for a in attns]
+            a0 = attns[0]
+            fused = None
+            if all(
+                mxfp8_input_config(p) is not None and not p.is_output_padded
+                for p in projs
+            ):
+                try:
+                    views = [p.make_row_view(a0.q_size, 2 * a0.kv_size) for p in projs]
+                except ValueError:  # offsets not 32-row aligned at this TP size
+                    views = None
+                if views is not None:
+                    fused = concat_row_shards(views)
+            self._ctx_kv = fused or ()
+        return self._ctx_kv or None
+
+    def write_context_kv(
+        self, taps, positions, slot_mapping=None, pcp_num_tokens=None
+    ) -> None:
+        """The context K/V of every layer from one GEMM over one quantized
+        ``hidden_norm(fc(taps))`` (see ``_context_kv_weight``).
+
+        After a PCP split prefill the taps are this rank's stripe only:
+        ``super()`` gathers them (``write_split_context_kv``) and calls back
+        here with every row and ``pcp_num_tokens=None``, which this GEMM then
+        serves. The clause below routes the stripe to that gather; it is not a
+        fallback."""
+        kv_weight = None
+        if (
+            pcp_num_tokens is None
+            and not get_forward_context().context.is_dummy_run
+            and self.layers[0].self_attn.kv.bound
+        ):
+            kv_weight = self._context_kv_weight()
+        if kv_weight is None:
+            return super().write_context_kv(
+                taps, positions, slot_mapping, pcp_num_tokens
+            )
+        weight, scale, group_rows, _ = kv_weight
+        norm = self.hidden_norm
+        xq, xs, _ = gemma_rmsnorm_mxfp8(
+            linear_out(self.fc(self.concat_taps(taps))),
+            norm.weight,
+            norm.variance_epsilon,
+        )
+        kv = native_quant_linear(
+            xq,
+            weight,
+            scale,
+            x_scale=xs,
+            weight_group_rows=group_rows,
+            weight_preshuffled=weight.is_shuffled,
+        )
+        for i, layer in enumerate(self.context_layers):
+            attn = layer.self_attn
+            k = kv[:, (2 * i) * attn.kv_size : (2 * i + 1) * attn.kv_size]
+            v = kv[:, (2 * i + 1) * attn.kv_size : (2 * i + 2) * attn.kv_size]
+            attn._norm_rope_write(
+                k, k, v, 0, positions, slot_mapping, attn._bound_cache()
+            )
 
     # ---- drafting entry points (called by the proposer) --------------------
 
@@ -472,25 +810,37 @@ class MiniMaxM3DSpark(DSparkDraftModel):
             (max_bs + 1) * P, dtype=torch.int32, device=device
         )
         self._bt16 = self._bt16_flat[: max_bs * P].view(max_bs, P)
-        self._bt16_rows = torch.zeros(max_bs * T, P, dtype=torch.int32, device=device)
-        self._ctx_rows = torch.zeros(max_bs * T, dtype=torch.int32, device=device)
+        # A row per (block position, KV head), as `sparse_pa_per_row` reads them.
+        H = self.kv_heads_per_rank
+        rows = max_bs * T * H
+        self._bt16_rows = torch.zeros(rows, P, dtype=torch.int32, device=device)
+        self._ctx_rows = torch.zeros(rows, dtype=torch.int32, device=device)
         self._row_req = torch.arange(
             max_bs, dtype=torch.int64, device=device
-        ).repeat_interleave(T)
+        ).repeat_interleave(T * H)
         self._sub_pages = torch.arange(
             PAGES_PER_SPARSE_BLOCK, dtype=torch.int32, device=device
         )
-        self._start16 = torch.zeros(max_bs * T, dtype=torch.int64, device=device)
+        self._start16 = torch.zeros(rows, dtype=torch.int64, device=device)
         self._ctx_eff = torch.zeros(max_bs, dtype=torch.int32, device=device)
-        H = self.kv_heads_per_rank
-        if H > 1:
-            # A row per (block position, KV head): see `prepare_paged_block`.
-            rows = max_bs * T * H
-            self._bt16_rows_kv = torch.zeros(rows, P, dtype=torch.int32, device=device)
-            self._ctx_rows_kv = torch.zeros(rows, dtype=torch.int32, device=device)
-            self._kv_head_ids = torch.arange(H, dtype=torch.int32, device=device).view(
-                1, H, 1
-            )
+        self._kv_heads = torch.arange(H, dtype=torch.int32, device=device)
+        self._alloc_markov_block(T, device)
+
+    def _alloc_markov_block(self, num_draft: int, device) -> None:
+        self._mk_packed = markov_block_packed(num_draft, self.max_num_seqs, device)
+        # Collective (the slot buffers' IPC exchange): every rank allocates the
+        # block buffers at the same point, eagerly. Built once per block length
+        # and kept: a captured graph holds its buffers.
+        by_t = self.__dict__.setdefault("_mk_persistent_by_t", {})
+        if (
+            envs.ATOM_DSPARK_MARKOV_PERSISTENT
+            and num_draft not in by_t
+            # the LM head is the target's, bound after the draft is built
+            and getattr(self, "lm_head", None) is not None
+            and self._sharded_markov_sample()
+        ):
+            by_t[num_draft] = MarkovPersistent.build(num_draft, get_tp_group(), device)
+        self._mk_persistent = by_t.get(num_draft)
 
     def prepare_paged_block(
         self,
@@ -537,7 +887,7 @@ class MiniMaxM3DSpark(DSparkDraftModel):
             # A pad row reads one page: page 0.
             bt16[scheduled_bs:, :PAGES_PER_SPARSE_BLOCK].copy_(self._sub_pages)
 
-        rows = running_bs * T
+        rows = running_bs * T * self.kv_heads_per_rank
         _window_rows(
             self._bt16_flat,
             ctx_eff,
@@ -548,25 +898,164 @@ class MiniMaxM3DSpark(DSparkDraftModel):
             self._start16[:rows],
             self._bt16_rows[:rows],
             self._ctx_rows[:rows],
+            self._kv_heads,
         )
-        bt_rows, ctx_rows = self._bt16_rows[:rows], self._ctx_rows[:rows]
-        H = self.kv_heads_per_rank
-        if H > 1:
-            # The per-row decode takes one KV head a row, so each block position
-            # becomes H rows -- position-major, as q's [position, head group]
-            # view -- over the cache view that folds the KV head into the page:
-            # page = phys16 * H + head, what the target's fused top-k emits.
-            bt_kv = self._bt16_rows_kv[: rows * H].view(rows, H, P)
-            bt_kv.copy_(bt_rows.unsqueeze(1).expand(rows, H, P))
-            bt_kv.mul_(H).add_(self._kv_head_ids)
-            ctx_kv = self._ctx_rows_kv[: rows * H].view(rows, H)
-            ctx_kv.copy_(ctx_rows.unsqueeze(1).expand(rows, H))
-            bt_rows = self._bt16_rows_kv[: rows * H]
-            ctx_rows = self._ctx_rows_kv[: rows * H]
-        attn_metadata.dspark_bt16_rows = bt_rows
-        attn_metadata.dspark_ctx_rows = ctx_rows
+        attn_metadata.dspark_bt16_rows = self._bt16_rows[:rows]
+        attn_metadata.dspark_ctx_rows = self._ctx_rows[:rows]
+
+    def embed_block(self, input_ids, num_draft):
+        """The base block embedding, each row's id chosen in the lookup kernel
+        (the anchor at column 0, MASK past it); the same masked lookup and
+        all-reduce as the target's ``VocabParallelEmbedding``."""
+        embed = self.embed_tokens  # the target's `VocabParallelEmbedding`
+        weight = embed.weight
+        assert weight.stride(1) == 1
+        rows, dim = input_ids.shape[0] * num_draft, weight.shape[1]
+        out = torch.empty(rows, dim, dtype=weight.dtype, device=weight.device)
+        block_d = 1024
+        _block_embed_kernel[(rows, -(-dim // block_d))](
+            input_ids, weight, out, embed.vocab_start_idx,
+            embed.vocab_start_idx + weight.shape[0], self.noise_token_id,
+            weight.stride(0), dim, T=num_draft, BLOCK_D=block_d,
+        )  # fmt: skip
+        if embed.tp_size > 1:
+            out = get_tp_group().all_reduce(out, ca_fp8_quant=False)
+        return out
+
+    def fused_block_metadata_ok(self) -> bool:
+        """Whether `build_block_metadata` serves this draft: a sliding window
+        bounds the pages a block row reads."""
+        return self.sliding_window > 0
+
+    def build_block_metadata(
+        self,
+        attn_metadata,
+        block_tables: torch.Tensor,  # [running_bs, W] page-128 ids
+        anchor_positions: torch.Tensor,  # [running_bs] int64
+        block_positions: torch.Tensor,  # [running_bs, T] int64 out
+        slots: torch.Tensor,  # [running_bs, T] int64 out
+        ctx_lens: torch.Tensor,  # [running_bs] int32 out
+        allocated_pages,  # [>= scheduled_bs] host, or a device int32 tensor
+        scheduled_bs: int,
+        entry_tokens: int,
+        pad_ctx_len: int,
+        stage,  # (next_token_ids, positions, rows, ids_out): the anchors to stage
+    ) -> None:
+        """The block's metadata in one launch (`_block_meta_kernel`): what the
+        proposer's generic path and `prepare_paged_block` build, with compact
+        window tables. Buffers are allocated at ``max_num_seqs`` on the first
+        call (the warmup, ahead of any capture) and only sliced after.
+        ``allocated_pages`` as a device tensor (published with the step's
+        inputs) skips the host-to-device copy. ``stage`` is where the anchor ids
+        and positions come from: the launch writes them into ``stage[3]`` and
+        ``anchor_positions`` (every caller, warmup included, stages)."""
+        running_bs, T = block_positions.shape
+        W = block_tables.shape[1]
+        # The widths depend only on T and the fixed window, so they are worked
+        # out with the buffers, off the per-step path (`triton.cdiv` /
+        # `triton.next_power_of_2` cost ~2 us each on the host).
+        if self._meta_key != T:
+            max_bs, device = self.max_num_seqs, block_tables.device
+            pw = -(-(self.sliding_window + T + ASM_PAGE_SIZE) // ASM_PAGE_SIZE) + 1
+            pw = -(-pw // 8) * 8  # whole 32-byte rows of int32 entries
+            self._meta_widths = (pw, _next_pow2(pw), _next_pow2(T))
+            self._meta_key = T
+            self._meta_cap = None
+            rows_max = max_bs * T * self.kv_heads_per_rank
+            self._meta_rows_bt = torch.zeros(
+                rows_max, pw, dtype=torch.int32, device=device
+            )
+            self._meta_rows_len = torch.zeros(
+                rows_max, dtype=torch.int32, device=device
+            )
+        if isinstance(allocated_pages, torch.Tensor):
+            alloc = allocated_pages
+        else:
+            if self._meta_cap is None:
+                self._meta_cap = AllocationCap(self.max_num_seqs, block_tables.device)
+            alloc = self._meta_cap.upload(allocated_pages, scheduled_bs, running_bs)
+        rows = running_bs * T * self.kv_heads_per_rank
+        assert rows <= self._meta_rows_bt.shape[0], (running_bs, T)
+        rows_bt = self._meta_rows_bt[:rows]
+        rows_len = self._meta_rows_len[:rows]
+        pw, pwp, tp = self._meta_widths
+        next_ids, positions, anchor_rows, ids_out = stage
+        _block_meta_kernel[(running_bs,)](
+            anchor_positions, block_tables, block_tables.stride(0), alloc,
+            next_ids, positions, anchor_rows, ids_out, int(self.vocab_size) - 1,
+            block_positions, slots, ctx_lens, rows_bt, rows_len,
+            scheduled_bs, W,
+            T=T, TP=tp, ENTRY=entry_tokens,
+            WINDOW=self.sliding_window, PW=pw, PWP=pwp,
+            PAD_CTX=pad_ctx_len, SUB=PAGES_PER_SPARSE_BLOCK, PAGE=ASM_PAGE_SIZE,
+            H=self.kv_heads_per_rank,
+            num_warps=4,  # [T, PW] tiles of one request row; more warps only idle
+        )  # fmt: skip
+        attn_metadata.dspark_bt16_rows = rows_bt
+        attn_metadata.dspark_ctx_rows = rows_len
+
+    @staticmethod
+    def emits_confidence(confidence_head, dspark_config) -> bool:
+        """Whether the block computes the confidence head: only a
+        confidence-scheduled verify reads it (the proposer drops it otherwise),
+        so without the schedule the block skips its GEMM and may take the
+        sharded greedy path (`_sharded_markov_sample`)."""
+        return confidence_head is not None and bool(dspark_config.confidence_schedule)
+
+    def _sharded_markov_sample(self) -> bool:
+        """Whether the block is sampled off this rank's vocab shard: the ranks
+        exchange each position's ``(max, id)`` instead of all-gathering the
+        ``[B * T, V]`` logits, and each reads ``1/tp`` of ``W2`` per position
+        (see ``DeepseekV41DSpark._sharded_markov_sample``). Not with the
+        confidence head on, which reads each position's ``W1[prev]`` row: that
+        block keeps the all-gathered path."""
+        head, markov = self.lm_head, self.markov_head
+        return (
+            head is not None
+            and not self.emit_confidence
+            and head.tp_size > 1
+            and head.bias is None
+            # `_head_and_sample_sharded` multiplies the raw shard, so the head
+            # must be the plain TP-sharded one, with no sequence-parallel logits
+            # path. (`VocabParallelEmbedding` always splits the vocab evenly and
+            # unpadded -- `num_embeddings % tp_size == 0`, `num_embeddings //
+            # tp_size` rows -- so no even/unpadded guard is needed here.)
+            and not sp_is_enabled()
+            and markov.fused_sample
+            and markov_weights_unsupported(
+                markov.markov_w1.weight, markov.markov_w2.weight
+            )
+            is None
+        )
+
+    def _head_and_sample_sharded(self, hidden, anchor_ids, num_draft):
+        """``head_and_sample`` with the LM head left sharded
+        (`dspark_markov_block_argmax_tp`); the same ids as the whole-vocab op."""
+        bs = anchor_ids.shape[0]
+        head, markov = self.lm_head, self.markov_head
+        base_logits = tgemm.mm(hidden, head.weight).view(bs, num_draft, -1)
+        # Sized with the block buffers ahead of graph capture; a forward that
+        # runs before them (the profile pass) sizes it on first use.
+        if self._mk_packed is None:
+            self._alloc_markov_block(num_draft, base_logits.device)
+        out_ids = anchor_ids.new_empty(bs, num_draft)
+        dspark_markov_block_argmax_tp(
+            base_logits,
+            anchor_ids,
+            markov.markov_w1.weight,
+            markov.markov_w2.weight,
+            out_ids,
+            head.vocab_start_idx,
+            get_tp_group(),
+            self._mk_packed,
+            use_custom=envs.ATOM_USE_CUSTOM_ALL_GATHER,
+            persistent=getattr(self, "_mk_persistent", None),
+        )
+        return out_ids, None
 
     def head_and_sample(self, hidden, anchor_ids, num_draft):
+        if self._sharded_markov_sample():
+            return self._head_and_sample_sharded(hidden, anchor_ids, num_draft)
         bs = anchor_ids.shape[0]
         base_logits = self.lm_head(hidden).view(bs, num_draft, -1)
         out_ids = anchor_ids.new_empty(bs, num_draft + 1)
@@ -580,7 +1069,7 @@ class MiniMaxM3DSpark(DSparkDraftModel):
                 )
             )
         confidence = None
-        if self.confidence_head is not None:
+        if self.emit_confidence:
             confidence = self.confidence_head(
                 hidden.view(bs, num_draft, -1), torch.stack(markov_embeds, dim=1)
             )

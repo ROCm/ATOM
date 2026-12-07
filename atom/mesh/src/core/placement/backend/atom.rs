@@ -1,13 +1,17 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, LazyLock};
 
+use dashmap::DashSet;
+
 use serde_json::{json, Value};
-use tracing::warn;
+use tracing::{debug, info, warn};
 use uuid::Uuid;
 
+use super::super::planner::{idx2idx, Idx2Idx};
 use super::super::types::AdapterError;
 use super::{BackendAdapter, PairCtx};
-use crate::core::Worker;
+use crate::config::types::AtomPdRankMappingPolicy;
+use crate::core::{Worker, WorkerRegistry};
 
 /// Router kill switch for early handoff; anything but "0" (or unset) keeps it on.
 pub const EARLY_HANDOFF_ENV: &str = "ATOMESH_ATOM_PD_EARLY_HANDOFF";
@@ -81,6 +85,48 @@ impl std::fmt::Debug for AtomPrefillInfo {
     }
 }
 
+/// Read one ATOM prefill's `kv_transfer_info`: its TP size and chunked-transfer template.
+/// A missing `tp_size` errs naming `source`, a role other than `kv_producer` naming `base_url`.
+pub fn parse_atom_prefill_info(
+    data: &Value,
+    source: &str,
+    base_url: &str,
+) -> Result<(usize, Option<Value>), String> {
+    let tp = data
+        .get("tp_size")
+        .and_then(|v| v.as_u64())
+        .ok_or_else(|| format!("Missing tp_size in {} response", source))? as usize;
+    let kv_role = data.get("kv_role").and_then(|v| v.as_str());
+    if kv_role != Some("kv_producer") {
+        return Err(format!(
+            "{} is not a prefill (kv_role={:?}, expected kv_producer)",
+            base_url, kv_role
+        ));
+    }
+    info!(
+        "ATOM prefill {} tp_size={} early_handoff={}",
+        base_url,
+        tp,
+        offers_early_handoff(data)
+    );
+    let chunked = data.get("chunked_transfer").filter(|v| v.is_object());
+    Ok((tp, chunked.cloned()))
+}
+
+/// What a pair's legs carry beside the request, written into HTTP's bodies and gRPC's
+/// requests alike: P's kv_transfer_params, and D's where D runs beside P (chunked). In
+/// a relay, D's come from P's answer (`AtomAdapter::enrich_decode_kv`).
+#[derive(Debug, Clone, PartialEq)]
+pub struct AtomPairPlan {
+    pub prefill_kv: Value,
+    pub decode_kv: Option<Value>,
+}
+
+impl AtomPairPlan {
+    /// P runs one token; D decodes from its KV.
+    pub const PREFILL_MAX_TOKENS: i64 = 1;
+}
+
 #[derive(Debug)]
 pub struct AtomAdapter {
     pub prefill_info: Arc<AtomPrefillInfo>,
@@ -145,6 +191,42 @@ impl AtomAdapter {
         body.get("prompt")
             .and_then(Value::as_array)
             .is_none_or(|items| items.iter().all(Value::is_number))
+    }
+
+    /// The plan of the pair `ctx` for a request that is one sequence without media
+    /// (`chunkable`), with early handoff where the relay offers it (HTTP's).
+    pub fn plan_pair(
+        &self,
+        ctx: &PairCtx,
+        chunkable: bool,
+        early_handoff: bool,
+    ) -> Result<AtomPairPlan, AdapterError> {
+        let pair = downcast(ctx)?;
+        let chunked = self.prefill_info.chunked_transfer.get(&pair.prefill_url);
+        let mut prefill_kv = json!({"do_remote_decode": true, "do_remote_prefill": false});
+        let Some(template) = chunked.filter(|_| chunkable) else {
+            if early_handoff {
+                // P may answer with the handoff right after DP dispatch; the
+                // relay then holds P's load until P reports the prefill's end.
+                prefill_kv["early_handoff"] = json!(true);
+            }
+            return Ok(AtomPairPlan {
+                prefill_kv,
+                decode_kv: None,
+            });
+        };
+        prefill_kv["chunked_transfer"] = json!(true);
+        prefill_kv["transfer_id"] = json!(pair.transfer_id);
+        let mut decode_kv = template.clone();
+        decode_kv["chunked_transfer"] = json!(true);
+        decode_kv["do_remote_prefill"] = json!(true);
+        decode_kv["do_remote_decode"] = json!(false);
+        decode_kv["transfer_id"] = json!(pair.transfer_id);
+        self.enrich_decode_kv(&mut decode_kv, ctx)?;
+        Ok(AtomPairPlan {
+            prefill_kv,
+            decode_kv: Some(decode_kv),
+        })
     }
 
     /// Fill in fields the prefill response omits but decode's ReqMeta needs:
@@ -243,32 +325,16 @@ impl BackendAdapter for AtomAdapter {
 
     fn inject_prefill_fields(&self, body: &mut Value, ctx: &PairCtx) -> Result<(), AdapterError> {
         let pair = downcast(ctx)?;
-        let chunked = Self::can_chunk_request(body, pair.carries_media)
-            && self
-                .prefill_info
-                .chunked_transfer
-                .contains_key(&pair.prefill_url);
+        let chunkable = Self::can_chunk_request(body, pair.carries_media);
         let early_handoff = self.early_handoff(body, pair);
+        let plan = self.plan_pair(ctx, chunkable, early_handoff)?;
         let obj = body.as_object_mut().ok_or(AdapterError::BodyNotObject)?;
-        obj.insert(
-            "kv_transfer_params".to_string(),
-            json!({
-                "do_remote_decode": true,
-                "do_remote_prefill": false,
-            }),
-        );
-        if chunked {
-            obj["kv_transfer_params"]["chunked_transfer"] = json!(true);
-            obj["kv_transfer_params"]["transfer_id"] = json!(pair.transfer_id);
-        } else if early_handoff {
-            // P may answer with the handoff right after DP dispatch; the
-            // relay then holds P's load until P reports the prefill's end.
-            obj["kv_transfer_params"]["early_handoff"] = json!(true);
-        }
+        obj.insert("kv_transfer_params".to_string(), plan.prefill_kv);
         obj.insert("stream".to_string(), Value::Bool(false));
-        obj.insert("max_tokens".to_string(), json!(1));
+        let max_tokens = json!(AtomPairPlan::PREFILL_MAX_TOKENS);
+        obj.insert("max_tokens".to_string(), max_tokens.clone());
         if obj.contains_key("max_completion_tokens") {
-            obj.insert("max_completion_tokens".to_string(), json!(1));
+            obj.insert("max_completion_tokens".to_string(), max_tokens);
         }
         obj.remove("stream_options");
         // Request prompt IDs for decode reuse; older servers may omit them.
@@ -280,16 +346,12 @@ impl BackendAdapter for AtomAdapter {
     /// metadata from the completed prefill response in execute_atom_relay.
     fn inject_decode_fields(&self, body: &mut Value, ctx: &PairCtx) -> Result<(), AdapterError> {
         let pair = downcast(ctx)?;
-        if !Self::can_chunk_request(body, pair.carries_media) {
-            return Ok(());
-        }
-        if let Some(template) = self.prefill_info.chunked_transfer.get(&pair.prefill_url) {
-            let mut kv = template.clone();
-            kv["chunked_transfer"] = json!(true);
-            kv["do_remote_prefill"] = json!(true);
-            kv["do_remote_decode"] = json!(false);
-            kv["transfer_id"] = json!(pair.transfer_id);
-            self.enrich_decode_kv(&mut kv, ctx)?;
+        // E's output is P's input; D receives P's KV instead.
+        body.as_object_mut()
+            .ok_or(AdapterError::BodyNotObject)?
+            .remove(EC_TRANSFER_PARAMS);
+        let chunkable = Self::can_chunk_request(body, pair.carries_media);
+        if let Some(kv) = self.plan_pair(ctx, chunkable, false)?.decode_kv {
             body.as_object_mut()
                 .ok_or(AdapterError::BodyNotObject)?
                 .insert("kv_transfer_params".to_string(), kv);
@@ -309,6 +371,114 @@ impl BackendAdapter for AtomAdapter {
 
     fn correlation_id(&self, ctx: &PairCtx) -> Option<String> {
         downcast(ctx).ok().map(|c| c.transfer_id.clone())
+    }
+
+    /// E runs for a chat with media. It answers once, without streaming.
+    fn encode_request(&self, body: &Value, route: &str, media_count: usize) -> Option<Value> {
+        let path = route.split('?').next().unwrap_or(route);
+        if path != "/v1/chat/completions" || media_count == 0 {
+            return None;
+        }
+        let mut encode_body = body.clone();
+        let obj = encode_body.as_object_mut()?;
+        obj.insert("stream".to_string(), Value::Bool(false));
+        obj.remove("stream_options");
+        Some(encode_body)
+    }
+
+    fn inject_encode_output(&self, body: &mut Value, params: Value) -> Result<(), AdapterError> {
+        body.as_object_mut()
+            .ok_or(AdapterError::BodyNotObject)?
+            .insert(EC_TRANSFER_PARAMS.to_string(), params);
+        Ok(())
+    }
+}
+
+/// E's opaque output: an `atom.ec_transfer` handle naming its transport.
+pub const EC_TRANSFER_PARAMS: &str = "ec_transfer_params";
+
+/// The prefill worker that the ATOM P/D rank-mapping `policy` pairs with `decode`.
+pub fn apply_atom_pd_rank_mapping_policy(
+    policy: AtomPdRankMappingPolicy,
+    worker_registry: &WorkerRegistry,
+    prefill: Arc<dyn Worker>,
+    decode: &Arc<dyn Worker>,
+) -> Arc<dyn Worker> {
+    match policy {
+        AtomPdRankMappingPolicy::None => prefill,
+        AtomPdRankMappingPolicy::Idx2Idx => {
+            map_atom_prefill_idx2idx(worker_registry, prefill, decode)
+        }
+    }
+}
+
+fn map_atom_prefill_idx2idx(
+    worker_registry: &WorkerRegistry,
+    prefill: Arc<dyn Worker>,
+    decode: &Arc<dyn Worker>,
+) -> Arc<dyn Worker> {
+    let decode_dp_rank = match idx2idx(prefill.as_ref(), decode.as_ref()) {
+        Idx2Idx::Move(rank) => rank,
+        Idx2Idx::Keep => {
+            debug!(
+                "ATOM PD rank mapping policy=idx2idx keeps prefill={} decode={}",
+                prefill.url(),
+                decode.url()
+            );
+            return prefill;
+        }
+        Idx2Idx::OutOfRange { rank, size } => {
+            // A deployment fault rather than a request's: warn once per prefill.
+            static WARNED: LazyLock<DashSet<String>> = LazyLock::new(DashSet::new);
+            if WARNED.insert(prefill.base_url().to_string()) {
+                warn!(
+                    "ATOM PD rank mapping policy=idx2idx: decode rank {} is outside prefill {} dp_size {}, so its ranks are not mapped; check the prefill and decode DP sizes",
+                    rank,
+                    prefill.base_url(),
+                    size
+                );
+            }
+            return prefill;
+        }
+    };
+
+    let mapped_url = format!("{}@{}", prefill.base_url(), decode_dp_rank);
+    match worker_registry.get_by_url(&mapped_url) {
+        Some(mapped)
+            if mapped.is_available()
+                && mapped.model_id() == prefill.model_id()
+                && matches!(
+                    mapped.worker_type(),
+                    crate::core::WorkerType::Prefill { .. }
+                )
+                && mapped.connection_mode().matches(prefill.connection_mode()) =>
+        {
+            info!(
+                "ATOM PD rank mapping policy=idx2idx: prefill {} -> {}, decode={}",
+                prefill.url(),
+                mapped.url(),
+                decode.url()
+            );
+            mapped
+        }
+        Some(mapped) => {
+            warn!(
+                "ATOM PD rank mapping policy=idx2idx target {} is unhealthy; keeping prefill {} (decode={})",
+                mapped.url(),
+                prefill.url(),
+                decode.url()
+            );
+            prefill
+        }
+        None => {
+            warn!(
+                "ATOM PD rank mapping policy=idx2idx target {} not found; keeping prefill {} (decode={})",
+                mapped_url,
+                prefill.url(),
+                decode.url()
+            );
+            prefill
+        }
     }
 }
 
