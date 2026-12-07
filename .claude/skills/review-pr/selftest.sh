@@ -372,10 +372,12 @@ _rules() {  # <path> <head text> [...] -> the rule ids rules.json records, sorte
 _kern=(atom/model_ops/moe.py $'    num_warps = 4\n')
 # By file type, not directory: a .py under .claude/ is code and gets the code checks, and
 # no atom/ family, whatever its lines quote (the product rows of any path -- cudagraph's D1
-# D4, aiter-dep's B5 E1, fp8's C1 C2, E4, G1, G1b -- are its); a .md anywhere is text and gets K1 K2 alone.
+# D4, aiter-dep's B5 E1, fp8's C1 C2, E4, G1, G1b, dispatch-and-state's B1 B2 B6 A3 D10
+# F2 -- are its; a knob named in a comment is no call keyword, so no Triton row); a .md
+# anywhere is text and gets K1 K2 alone.
 t "a skills-only code diff derives the code checks" \
   "$(_rules .claude/skills/review-pr/triage.py $'# prose quoting tl.program_id and fp8_e8m0 and num_warps and cudaMemcpy\n')" \
-  "A1 B1 B5 C1 C2 D1 D4 E1 E4 G1 G1b HK4 K1 K10 K2 K3 K4 K5 K6 K7 K8 K9 N6"
+  "A1 A3 B1 B2 B5 B6 C1 C2 D1 D10 D4 E1 E4 F2 G1 G1b HK4 K1 K10 K2 K3 K4 K5 K6 K7 K8 K9 N6"
 _prose=(atom/README.md $'instead of calling aiter. with fp8_e8m0 and num_warps\n')
 t "a prose-only diff derives only the text checks" "$(_rules "${_prose[@]}")" "K1 K2"
 t "prose in a mixed diff derives no family of its own" \
