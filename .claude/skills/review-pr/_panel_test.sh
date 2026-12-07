@@ -459,11 +459,14 @@ want "a replay with no model endpoint to give its agents runs none, as the runne
 lacks "and no agent ran" "$out" "Review:"
 
 out=$(panel rejectedfire)
-want "rejectedfire: a FIRE backed only by a refused line drops the finder" "$out" "fail flow: union took no finder"
+want "rejectedfire: a refused line rejects only itself, its FIRE stands, nothing verified it" \
+  "$out" "Review: ⏸ NOT VERIFIED"
+want "rejectedfire: and the Panel line names it" "$out" "Important, unchecked: finder-1:1"
 
 out=$(panel clearbutfound)
-want "clearbutfound: a finding of a class ruled CLEAR is refused" "$out" "Review: ✅ LGTM"
-want "clearbutfound: and counted as rejected" "$out" "1 finding line(s) rejected"
+want "clearbutfound: a finding of a class ruled CLEAR is refused, and unchecked is no LGTM" \
+  "$out" "Review: ⏸ NOT VERIFIED"
+want "clearbutfound: and counted as rejected" "$out" "Important, unchecked: finder-1:1"
 
 rm -rf "$T" "$WR" "$SECRET" "$HOSTSECRET"
 [ "$fails" -eq 0 ] && echo "ok" || { echo "FAILED"; exit 1; }

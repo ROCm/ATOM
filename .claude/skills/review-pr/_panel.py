@@ -31,8 +31,11 @@ this PR, rules.json), `file` a path of that tree, or the PR text. A finding is i
 when its file is one of the PR's (round 1: scope.json `files`, git's list) or of the
 delta (later rounds), or, for a K2,
 K3 or K8 site, its `via` names one; a later round also takes old code marked `missed`.
-A ledger FIRE needs a finding of that class this module accepted, and a finding needs
-its class ruled FIRE. Each `core_files` entry is a file of the PR, at the tier triage.py
+A ledger FIRE needs a finding line of that class -- accepted, or rejected with a class
+that is one line of text -- and a finding needs its class ruled FIRE. A rejected line
+rejects only itself: the finder's other lines stand, and a rejected line of an Important
+severity leaves the review at best NOT VERIFIED, its Panel line naming the rejection
+(nothing checked it, so a clean card would claim what nobody verified). Each `core_files` entry is a file of the PR, at the tier triage.py
 gave it (rules.json `tiers`). Nothing here parses text: the files are read with
 json.loads and git answers which files exist; the hidden block of a posted review is
 the text after its one fixed marker.
@@ -501,7 +504,8 @@ def step_problems(steps, classes, rnd):
     """What steps.json leaves undone: a prior open finding without its disposition, an
     answer, a check, a backbone file or a derived rule without its entry, an entry for
     nothing asked (no file of the PR, at another tier, no prior id, a rule not derived),
-    or a rule ruled FIRE with no accepted finding of that class."""
+    or a rule ruled FIRE with no finding line of that class (`classes`: the classes of
+    the lines accepted and of those rejected whose class is one line of text)."""
     if not isinstance(steps, dict):
         return [f"{STEPS} is not an object"]
     bad = entries(steps, "priors", list(rnd.prior), {"disposition": DISPOSITIONS})
@@ -525,7 +529,7 @@ def step_problems(steps, classes, rnd):
         if r not in rnd.rules
     ]
     bad += [
-        f"{r!r} is FIRE with no accepted finding of that class"
+        f"{r!r} is FIRE with no finding of that class"
         for r in ledger
         if ruled(ledger, r) == "FIRE" and r not in classes
     ]
@@ -533,9 +537,10 @@ def step_problems(steps, classes, rnd):
 
 
 def read_finder(finder, work, rnd):
-    """(card, steps, [(line number, finding)], [{"line", "why": [sentences]}]) of one
-    finder, each of its
-    files read once; PanelError drops it."""
+    """(card, steps, [(line number, finding)], [{"line", "why": [sentences], "class",
+    "sev"}]) of one finder, each of its files read once; PanelError drops it. A
+    rejection's class and sev are the line's own where each is one line of text, else
+    None."""
     card, steps = read_json(finder / CARD), read_json(finder / STEPS)
     why = card_problem(card)
     if why:
@@ -548,10 +553,13 @@ def read_finder(finder, work, rnd):
         if not bad and ruled(ledger, row["class"]) != "FIRE":
             bad = [f"class {row['class']} is not FIRE in the ledger"]
         if bad:
-            rejected.append({"line": n, "why": bad})
+            said = {k: (row or {}).get(k) for k in ("class", "sev")}
+            said = {k: v if text(v) else None for k, v in said.items()}
+            rejected.append({"line": n, "why": bad, **said})
         else:
             kept.append((n, {k: row[k] for k in FIELDS if k in row}))
-    bad = step_problems(steps, {f["class"] for _, f in kept}, rnd)
+    classes = {f["class"] for _, f in kept} | {r["class"] for r in rejected}
+    bad = step_problems(steps, classes - {None}, rnd)
     if bad:
         raise PanelError(f"{STEPS}: {'; '.join(bad[:3])}" + (" ..." if bad[3:] else ""))
     return card, steps, kept, rejected
@@ -570,9 +578,21 @@ def finding_line(finding):
     return out + f" [{finding['id']}]"
 
 
-def review_line(posted, held, still):
+def unchecked(panel):
+    """The finding lines union rejected at an Important severity, as `finder:line`:
+    nothing verified them, so the review cannot say there is nothing to fix."""
+    return [
+        f"{name}:{r['line']}"
+        for name, rows in sorted((panel.get("rejected") or {}).items())
+        for r in rows
+        if r.get("sev") in IMPORTANT
+    ]
+
+
+def review_line(posted, held, still, rejected=()):
     """(verdict code, the card's Review line) from what is posted, held back and still
-    open from an earlier round; the count is of both, each by its severity."""
+    open from an earlier round; the count is of both, each by its severity. An
+    Important line union `rejected` (unchecked) makes it at best NOT VERIFIED."""
     imp = sum(1 for f in posted + still if f.get("sev") in IMPORTANT)
     nit = sum(1 for f in posted + still if f.get("sev") == "nit")
     count = f"{imp} Important, {nit} Nit"
@@ -582,9 +602,11 @@ def review_line(posted, held, still):
         code, line = "block", f"🔴 BLOCK — {count}"
     elif imp or nit or still:
         code, line = "needs_work", f"⚠️ NEEDS WORK — {count}"
-    elif held:
+    elif held or rejected:
         code = "not_verified"
-        line = f"⏸ NOT VERIFIED — {len(held)} finding(s) held back, none posted"
+        why = [f"{len(held)} finding(s) held back"] if held else []
+        why += [f"{len(rejected)} Important line(s) rejected"] if rejected else []
+        line = f"⏸ NOT VERIFIED — {', '.join(why)}, none posted"
     else:
         code, line = "lgtm", "✅ LGTM — 0 Important, 0 Nit, nothing to fix"
     if held and (imp or nit or still):
@@ -597,11 +619,12 @@ def coverage(facts):
     return f"Coverage: {facts['coverage']}" if facts.get("coverage") else None
 
 
-def verdict_of(rnd, card, findings, held, priors, notes, carry):
+def verdict_of(rnd, card, findings, held, priors, notes, carry, rejected=()):
     """The verdict as data: everything the card and the posted review show. `priors`
-    is (still open, [(closed, why)]) of the last round's open findings."""
+    is (still open, [(closed, why)]) of the last round's open findings; `rejected` the
+    Important lines union rejected (unchecked)."""
     still, closed = priors
-    code, review = review_line(findings, held, still)
+    code, review = review_line(findings, held, still, rejected)
     return {
         "pr": rnd.meta.get("number"),
         "head": rnd.meta.get("headRefOid"),
@@ -947,6 +970,8 @@ def panel_notes(panel, rows, voted, sat, quorum, capped, still):
         line += f", {len(panel['dropped'])} dropped ({', '.join(panel['dropped'])})"
     nrej = sum(len(v) for v in panel.get("rejected", {}).values())
     line += f", {nrej} finding line(s) rejected" if nrej else ""
+    imp = unchecked(panel)
+    line += f" ({len(imp)} Important, unchecked: {esc(', '.join(imp))})" if imp else ""
     line += f"; {len(voted)} of {len(sat)} verifier seat(s) voted"
     line += f" ({', '.join(voted) or 'none'}), {quorum} needed"
     line += (
@@ -1044,7 +1069,9 @@ def gate(work, sat):
         "round": rnd.number,
         "open": [carried_fields(f) for f in posted + still],
     }
-    v = verdict_of(rnd, card, posted, held, (still, closed), notes, carry)
+    v = verdict_of(
+        rnd, card, posted, held, (still, closed), notes, carry, unchecked(panel)
+    )
     write_verdict(work, v)
     fixed = len("\n\n".join([*head_lines(v), uncuttable(v)]))
     if fixed > BODY_CAP - NOTE_RESERVE:

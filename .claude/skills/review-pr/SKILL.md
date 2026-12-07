@@ -269,7 +269,8 @@ condition you looked at>"}`.
 `CLEAR` means you looked and it does not apply *to this diff*; it is a claim, and the
 reason is what makes it checkable ("ok", "fine" are not reasons). `union` takes the
 ledger only with exactly the derived rules (`rules.json`'s `rules`), a `FIRE` only with
-a finding of that `class` it accepted, and a finding only of a class ruled `FIRE`; a
+a finding line of that `class`, and a finding only of a class ruled `FIRE`; a bad
+finding line is rejected alone, and an Important one leaves the review NOT VERIFIED; a
 rule whose finding you refuted is `CLEAR`, saying so.
 
 **The rule bodies are not in this file.** `$WORK/rules_expanded.txt`, written by
