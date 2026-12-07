@@ -108,16 +108,13 @@ impl BackendAdapter for VllmMoriioAdapter {
             ));
         }
         inject_prefill(body, &downcast(ctx)?.transfer_id)?;
+        // inject_prefill forces the length-capped finish the producer needs to
+        // return transferable blocks (FINISHED_LENGTH_CAPPED).
         body["request_id"] = downcast(ctx)?.transfer_id.clone().into();
-        // The producer returns transferable blocks only on FINISHED_LENGTH_CAPPED.
-        body["min_tokens"] = 1.into();
-        body["ignore_eos"] = true.into();
         let obj = body.as_object_mut().ok_or(AdapterError::BodyNotObject)?;
         // A caller's DP rank is dropped on both legs, as in WRITE: the router
         // places P and D, and P's actual rank reaches D in the READ metadata.
-        for key in ["stop", "stop_token_ids", "data_parallel_rank"] {
-            obj.remove(key);
-        }
+        obj.remove("data_parallel_rank");
         Ok(())
     }
 
@@ -220,6 +217,41 @@ mod tests {
                 "{key}"
             );
         }
+    }
+
+    /// READ's prefill leg finishes length-capped (min_tokens 1, ignore_eos, no
+    /// stop or stop_token_ids), with or without client stop settings, while
+    /// decode keeps the client's settings. The forcing comes from the shared
+    /// `inject_prefill` that the Mooncake adapter also uses.
+    #[test]
+    fn read_prefill_leg_finishes_length_capped() {
+        let adapter = VllmMoriioAdapter;
+        let client = json!({"prompt": [1, 2, 3], "max_tokens": 64,
+            "stop": ["\n"], "stop_token_ids": [7], "ignore_eos": false, "min_tokens": 0});
+        let mut p = client.clone();
+        adapter.inject_prefill_fields(&mut p, &context()).unwrap();
+        assert_eq!(p["min_tokens"], 1);
+        assert_eq!(p["ignore_eos"], true);
+        assert!(p.get("stop").is_none());
+        assert!(p.get("stop_token_ids").is_none());
+        let mut d = client.clone();
+        adapter.inject_decode_fields(&mut d, &context()).unwrap();
+        for key in [
+            "stop",
+            "stop_token_ids",
+            "ignore_eos",
+            "min_tokens",
+            "max_tokens",
+        ] {
+            assert_eq!(d[key], client[key], "decode changed {key}");
+        }
+
+        let mut bare = json!({"prompt": [1, 2, 3]});
+        adapter
+            .inject_prefill_fields(&mut bare, &context())
+            .unwrap();
+        assert_eq!(bare["min_tokens"], 1);
+        assert_eq!(bare["ignore_eos"], true);
     }
 
     #[test]

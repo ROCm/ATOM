@@ -104,12 +104,8 @@ impl BackendAdapter for VllmMoriioWriteAdapter {
         let ctx = pair(ctx)?;
         inject_prefill(body, &ctx.transfer_id)?;
         body["request_id"] = ctx.transfer_id.clone().into();
-        body["min_tokens"] = 1.into();
-        body["ignore_eos"] = true.into();
         let obj = body.as_object_mut().ok_or(AdapterError::BodyNotObject)?;
-        for key in ["stop", "stop_token_ids", "data_parallel_rank"] {
-            obj.remove(key);
-        }
+        obj.remove("data_parallel_rank");
         obj.insert(
             "kv_transfer_params".into(),
             Self::metadata(&ctx.decode, &ctx.transfer_id, true),
@@ -161,6 +157,44 @@ mod tests {
             tp_size: 1,
             dp_size,
         }
+    }
+
+    /// WRITE's prefill leg finishes length-capped (min_tokens 1, ignore_eos, no
+    /// stop or stop_token_ids), with or without client stop settings, while
+    /// decode keeps the client's settings. The forcing comes from the shared
+    /// `inject_prefill` that the Mooncake adapter also uses.
+    #[test]
+    fn write_prefill_leg_finishes_length_capped() {
+        let ctx: PairCtx = Box::new(WritePair {
+            transfer_id: "tx-test".into(),
+            prefill: peer("http://p:8000", "p", 6300, 1),
+            decode: peer("http://d:8000", "d", 6400, 1),
+        });
+        let adapter = VllmMoriioWriteAdapter::new(Vec::new());
+        let client = json!({"prompt": [1, 2, 3], "max_tokens": 64,
+            "stop": ["\n"], "stop_token_ids": [7], "ignore_eos": false, "min_tokens": 0});
+        let mut p = client.clone();
+        adapter.inject_prefill_fields(&mut p, &ctx).unwrap();
+        assert_eq!(p["min_tokens"], 1);
+        assert_eq!(p["ignore_eos"], true);
+        assert!(p.get("stop").is_none());
+        assert!(p.get("stop_token_ids").is_none());
+        let mut d = client.clone();
+        adapter.inject_decode_fields(&mut d, &ctx).unwrap();
+        for key in [
+            "stop",
+            "stop_token_ids",
+            "ignore_eos",
+            "min_tokens",
+            "max_tokens",
+        ] {
+            assert_eq!(d[key], client[key], "decode changed {key}");
+        }
+
+        let mut bare = json!({"prompt": [1, 2, 3]});
+        adapter.inject_prefill_fields(&mut bare, &ctx).unwrap();
+        assert_eq!(bare["min_tokens"], 1);
+        assert_eq!(bare["ignore_eos"], true);
     }
 
     #[test]

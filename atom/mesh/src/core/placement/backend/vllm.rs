@@ -63,6 +63,17 @@ pub(super) fn inject_prefill(body: &mut Value, transfer_id: &str) -> Result<(), 
         obj.insert("max_completion_tokens".to_string(), json!(1));
     }
     obj.remove("stream_options");
+    // vLLM's Mooncake and MoRI-IO connectors both send a prefill's KV only
+    // when the request finishes length-capped (FINISHED_LENGTH_CAPPED), and
+    // vLLM's stop check tests EOS and stop tokens before the length cap. If
+    // the one prefill token is EOS or a stop token, the prefill finishes as
+    // stopped, its KV is never sent, and decode waits for it until the
+    // connector's abort timeout. Force the length-capped finish on the
+    // prefill leg only; decode keeps the client's stop settings.
+    obj.insert("min_tokens".to_string(), json!(1));
+    obj.insert("ignore_eos".to_string(), Value::Bool(true));
+    obj.remove("stop");
+    obj.remove("stop_token_ids");
     Ok(())
 }
 
@@ -103,20 +114,7 @@ impl BackendAdapter for VllmAdapter {
 
     fn inject_prefill_fields(&self, body: &mut Value, ctx: &PairCtx) -> Result<(), AdapterError> {
         let ctx = downcast(ctx)?;
-        inject_prefill(body, &ctx.transfer_id)?;
-        let obj = body.as_object_mut().ok_or(AdapterError::BodyNotObject)?;
-        // vLLM's Mooncake connector sends a prefill's KV only when the request
-        // finishes length-capped, and its stop check tests EOS and stop tokens
-        // before the length cap. If the one prefill token is EOS or a stop
-        // token, the prefill finishes as stopped, its KV is never sent, and
-        // decode waits for it until the connector's abort timeout. Force the
-        // length-capped finish on the prefill leg only; decode keeps the
-        // client's stop settings.
-        obj.insert("min_tokens".to_string(), json!(1));
-        obj.insert("ignore_eos".to_string(), Value::Bool(true));
-        obj.remove("stop");
-        obj.remove("stop_token_ids");
-        Ok(())
+        inject_prefill(body, &ctx.transfer_id)
     }
 
     fn inject_decode_fields(&self, body: &mut Value, ctx: &PairCtx) -> Result<(), AdapterError> {
