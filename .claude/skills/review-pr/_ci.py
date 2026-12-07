@@ -75,11 +75,21 @@ class Unavailable(Exception):
     says why."""
 
 
-# What zipfile raises for a zip it cannot unpack: no zip, a member whose bytes are not
-# its header's (BadZipFile, as a CRC or size mismatch), an unsupported compression
-# (NotImplementedError), an encrypted member (RuntimeError), a truncated or corrupt
-# stream (EOFError, zlib.error).
+# The compressions unpack reads: a member compressed any other way (bzip2, lzma, ...)
+# is refused before anything is extracted, so no decompressor but zlib's ever runs.
+UNPACKED_COMPRESSIONS = (zipfile.ZIP_STORED, zipfile.ZIP_DEFLATED)
+
+# What zipfile raises for a zip of those compressions it cannot unpack: no zip, a member
+# whose bytes are not its header's (BadZipFile, as a CRC or size mismatch), a member
+# flagged with strong encryption (NotImplementedError), an encrypted member
+# (RuntimeError), a truncated stream (EOFError), a corrupt deflate stream (zlib.error).
 BAD_ZIP = (zipfile.BadZipFile, NotImplementedError, RuntimeError, EOFError, zlib.error)
+
+
+def os_reason(exc):
+    """Why the OS refused, in its words: strerror, else the exception's own text (an
+    OSError raised with no errno, as some library code does, has no strerror)."""
+    return exc.strerror or str(exc)
 
 
 def gh_json(*args):
@@ -169,10 +179,16 @@ def unpack(blob, dest, budget):
         dest.parent.mkdir(parents=True, exist_ok=True)
         tmp = pathlib.Path(tempfile.mkdtemp(prefix=f".{dest.name}.", dir=dest.parent))
     except OSError as exc:
-        raise Unavailable(f"not unpacked: {exc.strerror}") from exc
+        raise Unavailable(f"not unpacked: {os_reason(exc)}") from exc
     try:
         with zipfile.ZipFile(io.BytesIO(blob)) as zf:
             members = [m for m in zf.infolist() if not m.is_dir()]
+            refused = [m for m in members if m.compress_type not in UNPACKED_COMPRESSIONS]
+            if refused:
+                raise Unavailable(
+                    f"{refused[0].filename!r} is compressed with method"
+                    f" {refused[0].compress_type}, which is not stored or deflate"
+                )
             total = sum(m.file_size for m in members)
             if total > MAX_UNPACKED:
                 raise Unavailable(f"unpacks to {total} bytes, more than {MAX_UNPACKED}")
@@ -184,7 +200,7 @@ def unpack(blob, dest, budget):
         raise Unavailable(f"not a zip: {exc}") from exc
     except OSError as exc:
         shutil.rmtree(tmp, ignore_errors=True)
-        raise Unavailable(f"not unpacked: {exc.strerror}") from exc
+        raise Unavailable(f"not unpacked: {os_reason(exc)}") from exc
     except Unavailable:
         shutil.rmtree(tmp, ignore_errors=True)
         raise
@@ -199,14 +215,14 @@ def write_whole(path, data):
         path.parent.mkdir(parents=True, exist_ok=True)
         fd, tmp = tempfile.mkstemp(prefix=f".{path.name}.", dir=path.parent)
     except OSError as exc:
-        raise Unavailable(f"not written: {exc.strerror}") from exc
+        raise Unavailable(f"not written: {os_reason(exc)}") from exc
     try:
         with os.fdopen(fd, "wb") as fh:
             fh.write(data)
         os.rename(tmp, path)
     except OSError as exc:
         pathlib.Path(tmp).unlink(missing_ok=True)
-        raise Unavailable(f"not written: {exc.strerror}") from exc
+        raise Unavailable(f"not written: {os_reason(exc)}") from exc
 
 
 def artifacts(repo, run, out, budget):

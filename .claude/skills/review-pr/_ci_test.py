@@ -357,6 +357,65 @@ def test_an_artifact_the_filesystem_refuses_is_a_line_and_leaves_nothing(
     assert entry["failed_jobs"][0]["log"] == "12/jobs/121.log"
 
 
+def corrupt_zip(method):
+    """A zip of a good member and a second whose compressed bytes are flipped, every
+    member compressed with `method`."""
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w", compression=method) as zf:
+        zf.writestr("ok.xml", b"<a/>" * 50)
+        zf.writestr("bad.xml", b"hello world " * 200)
+    raw = bytearray(buf.getvalue())
+    start = raw.find(b"bad.xml") + len(b"bad.xml") + 4
+    for k in range(start, start + 20):
+        raw[k] ^= 0xFF
+    return bytes(raw)
+
+
+@pytest.mark.parametrize(
+    "method", [zipfile.ZIP_BZIP2, zipfile.ZIP_LZMA], ids=["bzip2", "lzma"]
+)
+def test_a_member_neither_stored_nor_deflated_is_refused_before_extracting(
+    gh, tmp_path, method
+):
+    """A corrupt bzip2 or lzma member: that artifact is not_available, nothing of it
+    is left, the manifest is written, and the other run's artifact still lands."""
+    gh.runs(run(15, 2), run(14, 1))
+    artifact(gh, 14, corrupt_zip(method))
+    jobs(gh, 14)
+    artifact(gh, 15, zipped({"r.xml": b"<ok/>"}))
+    jobs(gh, 15)
+    proc, manifest, work = fetch(gh, tmp_path)
+    assert proc.returncode == 0, proc.stderr
+    by_id = {r["id"]: r for r in manifest["runs"]}
+    assert by_id[14]["artifacts"] == [
+        {
+            "name": "unit-test-report",
+            "not_available": f"'ok.xml' is compressed with method {method},"
+            " which is not stored or deflate",
+        }
+    ]
+    assert not (work / _ci.CI_DIR / "14").exists() or not any(
+        (work / _ci.CI_DIR / "14").iterdir()
+    )
+    assert by_id[15]["artifacts"] == [
+        {"name": "unit-test-report", "files": ["15/unit-test-report/r.xml"]}
+    ]
+
+
+def test_an_os_error_without_strerror_is_said_in_its_own_words(tmp_path, monkeypatch):
+    """An OSError raised with no errno (strerror None) still says why."""
+
+    def refuse(*_args, **_kwargs):
+        raise OSError("refused by a library")
+
+    monkeypatch.setattr(_ci.tempfile, "mkstemp", refuse)
+    with pytest.raises(_ci.Unavailable, match="not written: refused by a library"):
+        _ci.write_whole(tmp_path / "x", b"y")
+    monkeypatch.setattr(_ci.tempfile, "mkdtemp", refuse)
+    with pytest.raises(_ci.Unavailable, match="not unpacked: refused by a library"):
+        _ci.unpack(zipped({"r.xml": b"x"}), tmp_path / "a", _ci.Budget(_ci.MAX_TOTAL))
+
+
 def test_a_member_name_repeated_in_the_zip_is_listed_once(gh, tmp_path):
     gh.runs(run(13, 1))
     artifact(gh, 13, zip_of([("r.xml", b"one"), ("r.xml", b"two")]))
