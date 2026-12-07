@@ -1,4 +1,6 @@
 # SPDX-License-Identifier: MIT
+# Copyright (c) 2026 ATOM Project Contributors
+
 """Mixed TBO uses local request rows, DP token padding, then parent draft state."""
 
 from types import SimpleNamespace
