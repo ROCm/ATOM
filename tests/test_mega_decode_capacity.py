@@ -39,12 +39,13 @@ def _context(rows, **overrides):
     return SimpleNamespace(**values)
 
 
-def _layer(value=0, layer_id=0, *, pcp_merge=False):
+def _layer(value=0, layer_id=0, *, pcp_merge=False, num_redundant_experts=0):
     return SimpleNamespace(
         layer_id=layer_id,
         prefix=f"model.layers.{layer_id}.ffn.experts",
         moe_parallel_config=SimpleNamespace(pcp_merge=pcp_merge),
         _shared_in_expert=None,
+        num_redundant_experts=num_redundant_experts,
         **{
             name: torch.full((48, 4), value, dtype=torch.uint8)
             for name in ("_mega_w1", "_mega_w1_scale", "_mega_w2", "_mega_w2_scale")
@@ -295,6 +296,86 @@ def test_disabled_or_unsupported_cases_keep_the_original_instance(
 
     assert _built(runtime) == [mtpr]
     assert _forwarded(runtime) == [mtpr]
+
+
+@pytest.mark.parametrize("fused", [True, False])
+def test_eplb_redundant_layout_takes_the_decode_capacity_where_fused(
+    runtime, monkeypatch, fused
+):
+    """EP8 with 48 routed experts a rank plus R=8 EPLB redundant slots (392):
+    the decode capacity serves it where AITER fuses that layout."""
+    asked = []
+    mega._redundant_layout_fused.cache_clear()
+    monkeypatch.setattr(
+        mega,
+        "mega_builds_fused_route",
+        lambda **layout: asked.append(layout["experts"]) or fused,
+    )
+    layer = _layer(num_redundant_experts=8)
+    runtime.run(_context(32), experts=392, layer=layer)
+    runtime.run(_context(32), experts=392, layer=layer)
+    mega._redundant_layout_fused.cache_clear()
+
+    capacity = 128 if fused else LARGE_CAPACITY
+    assert _built(runtime) == ([LARGE_CAPACITY, 128] if fused else [LARGE_CAPACITY])
+    assert _forwarded(runtime) == [capacity, capacity]
+    assert asked == [392]  # asked once per layout
+
+
+def test_redundant_layout_asks_aiter_nothing_where_the_small_route_covers_it(
+    runtime, monkeypatch
+):
+    """MI355X at the default decode capacity: AITER's small-input route already
+    covers it (small_m_mtpr >= ATOM_MEGA_DECODE_MTPR), so an EPLB layout with
+    redundant slots keeps the configured capacity without the layout query."""
+    runtime.small_m_mtpr = 512
+    monkeypatch.setattr(mega, "_MEGA_DECODE_MTPR", 128)
+
+    def _no_query(**layout):
+        raise AssertionError("the redundant layout queried AITER")
+
+    mega._redundant_layout_fused.cache_clear()
+    monkeypatch.setattr(mega, "mega_builds_fused_route", _no_query)
+    layer = _layer(num_redundant_experts=8)
+    runtime.run(_context(32), experts=392, layer=layer)
+    mega._redundant_layout_fused.cache_clear()
+
+    assert _built(runtime) == [LARGE_CAPACITY]
+    assert _forwarded(runtime) == [LARGE_CAPACITY]
+
+
+def test_redundant_layout_takes_a_decode_capacity_above_the_small_route(
+    runtime, monkeypatch
+):
+    """The same small-input route under a decode capacity above it (AITER main
+    with ATOM_MEGA_DECODE_MTPR=1024): the layout is asked once and, fused,
+    the decode capacity serves it."""
+    runtime.small_m_mtpr = 512
+    monkeypatch.setattr(mega, "_MEGA_DECODE_MTPR", 1024)
+    asked = []
+    mega._redundant_layout_fused.cache_clear()
+    monkeypatch.setattr(
+        mega,
+        "mega_builds_fused_route",
+        lambda **layout: asked.append(layout["experts"]) or True,
+    )
+    layer = _layer(num_redundant_experts=8)
+    runtime.run(_context(32), experts=392, layer=layer)
+    runtime.run(_context(32), experts=392, layer=layer)
+    mega._redundant_layout_fused.cache_clear()
+
+    assert _built(runtime) == [LARGE_CAPACITY, 1024]
+    assert _forwarded(runtime) == [1024, 1024]
+    assert asked == [392]
+
+
+def test_native_layout_asks_aiter_nothing(runtime, monkeypatch):
+    def _no_query(**layout):
+        raise AssertionError("the native layout queried AITER")
+
+    monkeypatch.setattr(mega, "mega_builds_fused_route", _no_query)
+    runtime.run(_context(32))
+    assert _forwarded(runtime) == [128]
 
 
 @pytest.mark.parametrize("framework", ["vllm", "sglang", "sgl", "rtpllm"])

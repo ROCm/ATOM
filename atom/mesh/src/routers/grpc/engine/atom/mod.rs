@@ -2,12 +2,13 @@
 // Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
 // Copyright (c) 2026 ATOM Project Contributors
 //! ATOM workers over `atom.grpc.v1`: the client, a payload as a GenerateRequest,
-//! and a Generate stream as `TokenChunk`s.
+//! a Generate stream as `TokenChunk`s, and ATOM's P/D flow for a pair.
 
+pub(crate) mod pair;
 pub(crate) mod request;
 pub(crate) mod stream;
 
-use std::time::Duration;
+use std::{fmt, future::Future, time::Duration};
 
 use tonic::{transport::Channel, Status, Streaming};
 
@@ -16,6 +17,42 @@ use crate::atom_engine::grpc::{
     GetModelInfoResponse, GetServerInfoRequest, GetServerInfoResponse, HealthCheckRequest,
     HealthCheckResponse,
 };
+
+/// Why GetServerInfo gave no answer.
+#[derive(Debug)]
+pub(crate) enum ServerInfoError {
+    Connect(String),
+    Call(Status),
+    TimedOut(Duration),
+}
+
+impl fmt::Display for ServerInfoError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Connect(e) => f.write_str(e),
+            Self::Call(status) => write!(f, "GetServerInfo failed: {status}"),
+            Self::TimedOut(deadline) => write!(f, "GetServerInfo timed out after {deadline:?}"),
+        }
+    }
+}
+
+/// GetServerInfo on the client `connect` yields, connecting and reading within the
+/// worker's health timeout `deadline`: discovery's and a pair's alike.
+pub(crate) async fn server_info_within(
+    connect: impl Future<Output = Result<AtomClient, String>>,
+    deadline: Duration,
+) -> Result<GetServerInfoResponse, ServerInfoError> {
+    let read = async {
+        let client = connect.await.map_err(ServerInfoError::Connect)?;
+        client
+            .get_server_info()
+            .await
+            .map_err(ServerInfoError::Call)
+    };
+    tokio::time::timeout(deadline, read)
+        .await
+        .map_err(|_| ServerInfoError::TimedOut(deadline))?
+}
 
 /// One ATOM instance's `AtomEngine` service.
 #[derive(Clone)]

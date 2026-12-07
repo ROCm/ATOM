@@ -283,6 +283,11 @@ def register_plugin() -> None:
     # Plugin-only; keeps Ling's Flash MTP adapter off atom/model_ops and
     # eagle3_llama.
     apply_qwen4_exp_rocm_patch()
+    from atom.plugin.sglang.patches.qwen4_exp_target_argmax_patch import (
+        register_qwen4_exp_target_argmax,
+    )
+
+    register_qwen4_exp_target_argmax()
     _keep_atom_full_attn_for_native_qwen4_exp()
     install_sglang_replayssm_commit()
     register_kimi_k3_text_only_processor()

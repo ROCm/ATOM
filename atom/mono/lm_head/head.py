@@ -24,16 +24,15 @@ import torch
 from aiter.dist.parallel_state import get_tp_group
 from aiter.ops.flydsl.kernels.tensor_shim import _run_compiled
 
-from atom.distributed.group_agreement import group_agree
 from atom.model_ops.embed_head import ParallelLMHead
 from atom.model_ops.verify_head import ArgmaxVerifyHead, ShardedPicks, VerifyHead
 from atom.model_ops.verify_ids import IdVerifiers, VerifyOutput
-from atom.mono.device import race
 from atom.mono.lm_head import kernel as lk
-from atom.mono.lm_head.dot import KSTEP, RG, UNIT
 from atom.mono.lm_head.serves import deployment_refusal
-from atom.mono.plan.execution import THREADS
+from atom.mono.runtime.code_objects import COMPILED_CODE
+from atom.mono.runtime.consensus import MonoUnsupported, bind_agreed
 from atom.mono.runtime.lifecycle import owned_peer_buffer
+from atom.mono.runtime.step_kernels import StepKernels
 from atom.utils.forward_context import get_forward_context
 
 logger = logging.getLogger("atom")
@@ -43,7 +42,7 @@ class MonoLmHead(ShardedPicks):
     """The launch over this rank's head shard ``weight`` [vocab / tp, hidden]
     (bf16, contiguous) of a TP group of ``tp``, after the final RMSNorm
     ``norm`` ((weight, eps); None: the rows come normed), for steps of up to
-    ``max_rows`` rows: its buffers, its builds a width, and (``open_peers``)
+    ``max_rows`` rows: its buffers, a width's build key (``key``), and (``open_peers``)
     its own peer buffer. ``verifiers`` / ``input_ids``: ``ShardedPicks``'.
 
     ``bind`` is local (no collective): the caller agrees with the other
@@ -64,15 +63,7 @@ class MonoLmHead(ShardedPicks):
             return f"head weight {weight.dtype}, contiguous {weight.is_contiguous()}"
         if norm is not None and norm[0].dtype != torch.bfloat16:
             return f"final norm weight {norm[0].dtype}"
-        if vocab % RG or hidden % (KSTEP * UNIT):
-            return f"head shard [{vocab}, {hidden}]"
-        # the dot's weight loads take Int32 byte offsets (``buffer_load``:
-        # its word index times 4)
-        if vocab * hidden * weight.element_size() >= 1 << 31:
-            return f"head shard [{vocab}, {hidden}] past 2 GiB"
-        if vocab * tp > race.MAX_VOCAB:
-            return f"vocab {vocab * tp} past the draw's {race.MAX_VOCAB}"
-        return None
+        return lk.shape_refusal(vocab, hidden, tp)
 
     @classmethod
     def bind(
@@ -90,8 +81,7 @@ class MonoLmHead(ShardedPicks):
     def __init__(self, weight, norm, tp, max_rows, verifiers, input_ids) -> None:
         self.vocab, self.hidden = weight.shape
         self.tp, self.weight, self.norm = tp, weight, norm
-        # a pick lane a (row, rank), a norm row a CTA
-        self.max_rows = min(max_rows, THREADS // tp, lk.task_count(self.vocab))
+        self.max_rows = lk.launch_rows(max_rows, tp, self.vocab)
         dev = weight.device
         super().__init__(verifiers, input_ids, self.max_rows, dev)
         # the normed rows the launch writes and reads back (``norm``)
@@ -101,7 +91,8 @@ class MonoLmHead(ShardedPicks):
             else torch.empty(self.max_rows, self.hidden, dtype=weight.dtype, device=dev)
         )
         self.peers = None
-        self.builds = {}
+        # rows -> the width's build or None (``key``)
+        self._keys: dict[int, lk.LmHeadBuild | None] = {}
 
     def open_peers(self, group, rank: int) -> None:
         """Its own peer buffer, zeroed once (``kernel``: a launch's
@@ -115,25 +106,24 @@ class MonoLmHead(ShardedPicks):
         )
         self.peers.bytes.zero_()
 
-    def _key(self, rows: int) -> lk.LmHeadBuild:
-        draw = self.verifiers.draw()
-        return lk.LmHeadBuild(
-            rows=rows, vocab=self.vocab, hidden=self.hidden, tp=self.tp,
-            max_rows=self.max_rows, norm=self.norm is not None,
-            eps=0.0 if self.norm is None else float(self.norm[1]),
-            rq=draw.rq, greedy_t=draw.greedy_t, seed=draw.seed,
-        )  # fmt: skip
+    def key(self, rows: int) -> lk.LmHeadBuild | None:
+        """An S-row step's build, None where the launch does not pick its ids
+        (``picks``) or does not take the step (``kernel.verify_build``, alike
+        on every rank). A width's is made once: everything it reads is fixed
+        once the head is bound."""
+        if rows not in self._keys:
+            self._keys[rows] = self._make_key(rows)
+        return self._keys[rows]
 
-    def build(self, rows: int):
-        """An S-row step's launcher (made once a width), None where the
-        launch does not pick its ids (``picks``)."""
+    def _make_key(self, rows: int) -> lk.LmHeadBuild | None:
         if not self.picks(rows):
             return None
-        launcher = self.builds.get(rows)
-        if launcher is None:
-            launcher = self.builds[rows] = lk.build_lm_head(self._key(rows))
-            self.verifiers.of(rows)
-        return launcher
+        draw = self.verifiers.draw()
+        return lk.verify_build(
+            rows, self.vocab, self.hidden, self.tp, self.max_rows,
+            None if self.norm is None else self.norm[1],
+            draw.rq, draw.greedy_t, draw.seed,
+        )  # fmt: skip
 
     def launch(self, launcher, hidden: torch.Tensor) -> VerifyOutput:
         """``hidden`` [rows, hidden] (the step's final rows, contiguous) ->
@@ -165,41 +155,65 @@ class MonoArgmaxVerifyHead(VerifyHead):
     """A drafted model's verify head over its ``ParallelLMHead``: the mono
     launch (``MonoLmHead``) on a decode step it serves, ATOM's Triton head
     (``fallback``, no top-p) on any other; both pick every row's id over
-    every rank's vocab shard alike on every rank."""
+    every rank's vocab shard alike on every rank. A width's launch is built
+    on its first step and held to the mono build gate by every rank of
+    ``group`` together (``StepKernels``): a width any rank refuses takes the
+    fallback on every rank."""
 
     samples = ids_agree = True
 
-    def __init__(self, head: MonoLmHead, fallback: ArgmaxVerifyHead) -> None:
+    def __init__(self, head: MonoLmHead, fallback: ArgmaxVerifyHead, group) -> None:
         self.head, self.fallback = head, fallback
+        self.kernels = StepKernels(
+            lambda rows: [head.key(rows)], group, "mono LM head", COMPILED_CODE
+        )
+
+    def serves(self, rows: int) -> bool:
+        """Whether an S-row step takes the launch: every rank holds its build
+        (collective on the width's first step)."""
+        return self.head.key(rows) is not None and self.kernels.prepare(rows)
 
     def draws_top_p(self, rows: int) -> bool:
-        return self.head.picks(rows)
+        return self.serves(rows)
 
     def sample_token_ids(self, hidden: torch.Tensor):
         context = get_forward_context().context
         if context is None or context.is_prefill:
             return None
-        launcher = self.head.build(hidden.shape[0])
-        if launcher is None:
+        rows = hidden.shape[0]
+        if not self.serves(rows):
             return self.fallback.sample_token_ids(hidden)
+        launcher = self.kernels[rows][self.head.key(rows)]
         return self.head.launch(launcher, hidden.contiguous())
 
 
 def bind_verify_head(fallback: ArgmaxVerifyHead, max_rows: int) -> VerifyHead:
     """``fallback``'s head (ATOM's Triton picks on a ``ParallelLMHead``) with
     the mono launch in front where every TP rank binds it, else
-    ``fallback``. Collective over the TP group: every rank reaches it."""
+    ``fallback``. Collective over the TP group: every rank reaches it, and
+    binds (``bind_agreed``) and opens the peers or falls back with the others."""
     lm_head: ParallelLMHead = fallback.lm_head
     tp = get_tp_group()
-    head = MonoLmHead.bind(
-        lm_head.weight, lm_head.bias, None, tp.world_size, max_rows,
-        fallback.verifiers, fallback.input_ids,
-    )  # fmt: skip
-    if not group_agree(head is not None, tp.cpu_group):
+    bound = []
+
+    def bind() -> None:
+        head = MonoLmHead.bind(
+            lm_head.weight, lm_head.bias, None, tp.world_size, max_rows,
+            fallback.verifiers, fallback.input_ids,
+        )  # fmt: skip
+        if head is None:
+            raise MonoUnsupported("the launch does not serve this head")
+        bound.append(head)
+
+    try:
+        bind_agreed(bind, tp.cpu_group)
+        (head,) = bound
+        head.open_peers(tp.cpu_group, tp.rank_in_group)
+    except MonoUnsupported as why:  # every rank's alike
+        logger.info("mono LM head not bound: %s", why)
         return fallback
-    head.open_peers(tp.cpu_group, tp.rank_in_group)
     logger.info(
         "mono LM head bound: up to %d rows a step, ATOM's picks past them",
         head.max_rows,
     )
-    return MonoArgmaxVerifyHead(head, fallback)
+    return MonoArgmaxVerifyHead(head, fallback, tp.cpu_group)

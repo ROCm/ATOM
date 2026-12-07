@@ -1,3 +1,6 @@
+# SPDX-License-Identifier: MIT
+# Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026 ATOM Project Contributors
 """Qwen3.5 GDN input projection: when `in_proj_qkvz` + `in_proj_ba` merge into one layer.
 
 The layer construction and the checkpoint mapping must make the same decision --
@@ -13,8 +16,9 @@ from types import ModuleType
 
 import pytest
 import torch
+from conftest import require_gpu_stack
 
-pytest.importorskip("aiter", reason="qwen3_5 model imports aiter at module level")
+require_gpu_stack("aiter", reason="qwen3_5 model imports aiter at module level")
 
 from atom import quant_spec
 from atom.config import QuantizationConfig

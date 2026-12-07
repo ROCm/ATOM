@@ -111,6 +111,7 @@ from atom.kv_transfer.disaggregation.types import (
     produced_no_handoff,
 )
 from atom.model_engine.sequence import Sequence, SequenceStatus
+from atom.model_engine.state_runtime import NONE as NO_STATE_TRANSFER
 from atom.models.utils import get_pp_indices
 from atom.utils import envs, get_open_port, make_zmq_path, mooncake_hca, zmq_socket_ctx
 from atom.utils.network import get_ip
@@ -380,6 +381,9 @@ class MooncakeAgentMetadata(
     num_slots: int = 0
     # None from a producer that predates the field: read as an equal TP.
     tp_size: int | None = None
+    # Whether this side moves per-request state at all (`transfers_state`);
+    # None from a producer that predates the field: not compared.
+    transfers_state: bool | None = None
 
 
 def producer_slot_bps(
@@ -403,6 +407,13 @@ def producer_slot_bps(
         bps * ratio if seg is not None and not rep else bps
         for bps, seg, rep in zip(consumer_bps, segments, replicated)
     ]
+
+
+def transfers_state(transfer_tensors) -> bool:
+    """Whether a side moves per-request state at all, what a P/D pair must agree
+    on; its kind and layout id are local (checkpoint policy, TP shard)."""
+    backend = transfer_tensors.state_backend
+    return backend is not None and backend.state_transfer().kind != NO_STATE_TRANSFER
 
 
 # ===================================================================
@@ -1535,6 +1546,7 @@ class MooncakeConnector(KVConnectorBase):
 
         # --- region-based transfer state (populated in register_kv_caches) ---
         self._has_slot_regions: bool = False
+        self._transfers_state: bool = False
         # (base_addr, bytes_per_block) per region
         self._block_regions: list[tuple[int, int]] = []
         self._block_region_consumer_indices: list[int] | None = None
@@ -1567,9 +1579,9 @@ class MooncakeConnector(KVConnectorBase):
         self._landing: LandingReceiver | None = None
         self._landing_credits = LandingCredits() if self.is_producer else None
 
-        # --- Producer: completed prefill block_ids cache ---
-        # Populated from ConnectorMetadata.reqs_to_save each step.
-        # The write listener looks up block_ids here when consumer requests a write.
+        # --- Producer: completed prefill block_ids cache (TP-TP only) ---
+        # Populated from ConnectorMetadata.reqs_to_save each step; a PP stage
+        # takes blocks and slot from the consumer's write request instead.
         self._completed_prefills: dict[ReqId, dict] = {}
         self._kv_cache_ready_events: dict[ReqId, torch.cuda.Event] = {}
         # (recorded at, event, req_ids) per prefill batch, oldest first.
@@ -1729,6 +1741,36 @@ class MooncakeConnector(KVConnectorBase):
         """
         return max(1, self._MAX_RDMA_CHUNK_BYTES // unit_bytes)
 
+    def _block_runs(
+        self,
+        src_ids: np.ndarray,
+        dst_ids: np.ndarray,
+        unit_bytes: int,
+        runs: dict,
+    ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+        """Runs of blocks consecutive on both P and D: first source id, first
+        destination id and block count of each, in transfer order.
+
+        A region of ``unit_bytes`` blocks then moves as one RDMA descriptor per
+        run, ``(base + id * unit_bytes, count * unit_bytes)``, instead of one per
+        block: Mooncake's cost is per descriptor, and a block is only ~12 KB per
+        region on DeepSeek-V4.1. Both sides register such a region in MR chunks
+        of ``_rdma_chunk_units(unit_bytes)`` blocks from its base, so a block
+        whose id is a multiple of that starts a run and no run crosses a chunk.
+        The runs depend only on the ids and that chunk size, so ``runs`` keeps
+        them per chunk size for the regions of one transfer.
+        """
+        chunk_units = self._rdma_chunk_units(unit_bytes)
+        found = runs.get(chunk_units)
+        if found is None:
+            found = runs[chunk_units] = coalesce_contiguous(
+                src_ids,
+                dst_ids,
+                np.ones_like(src_ids),
+                (src_ids % chunk_units == 0) | (dst_ids % chunk_units == 0),
+            )
+        return found
+
     def _rdma_chunk_sizes(self, total_bytes: int, unit_bytes: int) -> list[int]:
         """Split a region into MR chunks, each <= _MAX_RDMA_CHUNK_BYTES and, apart
         from the final remainder, aligned down to a whole multiple of unit_bytes.
@@ -1777,6 +1819,7 @@ class MooncakeConnector(KVConnectorBase):
         tt: KVTransferTensors = transfer_tensors
 
         self._has_slot_regions = bool(tt.slot_regions or tt.staging_region is not None)
+        self._transfers_state = transfers_state(tt)
         if not self._has_slot_regions and any(
             c.per_request_state for c in kv_caches.values()
         ):
@@ -2096,6 +2139,7 @@ class MooncakeConnector(KVConnectorBase):
                 slot_bps=[bps for _, bps in self._slot_regions],
                 num_slots=num_slots,
                 tp_size=self.tp_size,
+                transfers_state=self._transfers_state,
             )
         return MooncakeAgentMetadata(
             engine_id=self.engine_id,
@@ -2103,6 +2147,7 @@ class MooncakeConnector(KVConnectorBase):
             kv_caches_base_addr=self.kv_caches_base_addr,
             num_blocks=self.num_blocks,
             block_len=self.block_len,
+            transfers_state=self._transfers_state,
         )
 
     def _build_landing(self) -> LandingReceiver | None:
@@ -2222,7 +2267,7 @@ class MooncakeConnector(KVConnectorBase):
         self.done_sending.add(transfer_id)
 
     def _drop_completed_prefill(self, transfer_id: TransferId) -> None:
-        """Forget a prefill no write reads again, with its KV ready event."""
+        """Forget a done transfer's ready event and, at TP-TP, its saved prefill."""
         with self._completed_prefills_lock:
             self._completed_prefills.pop(transfer_id, None)
             self._kv_cache_ready_events.pop(transfer_id, None)
@@ -2236,8 +2281,9 @@ class MooncakeConnector(KVConnectorBase):
     def start_load_kv(self, metadata: ConnectorMetadata) -> None:
         """Initiate KV transfers for pending requests.
 
-        **Producer side**: Cache completed prefill block_ids from
-        ``metadata.reqs_to_save`` so the write listener can look them up.
+        **Producer side**: At TP-TP, cache completed prefill block_ids from
+        ``metadata.reqs_to_save`` so the write listener can look them up; a PP
+        stage takes them from the consumer's write request.
 
         **Consumer side**: For each pending recv request, connect to the
         producer's ZMQ side channel and send a write request with our
@@ -2248,7 +2294,8 @@ class MooncakeConnector(KVConnectorBase):
 
         self.request_id_to_transfer_id = metadata.request_id_to_transfer_id
 
-        # Producer: cache block_ids + slot_index from completed prefills
+        # Producer: admit chunked transfers; at TP-TP cache each save's
+        # block_ids + slot_index.
         if self.is_producer:
             with self._completed_prefills_lock:
                 for req_id, transfer_id in metadata.chunked_admissions.items():
@@ -2322,6 +2369,10 @@ class MooncakeConnector(KVConnectorBase):
                                 swa_block_ids=meta.local_swa_block_ids,
                             )
                         self._completed_prefills_cv.notify_all()
+                    continue
+                if self.pp_size > 1:
+                    # PP writes take blocks and slot from the consumer; a cached
+                    # save would outlive a transfer that finished before it came.
                     continue
                 self.cache_saved_prefills(
                     {
@@ -2410,8 +2461,8 @@ class MooncakeConnector(KVConnectorBase):
                 # Spec, head runs and width of each region, packed once.
                 "consumer_unit_layout": self._unit_layout,
                 "dst_block_ids": dst_block_ids,
-                # Source block_ids so downstream stages (no scheduler, no
-                # _completed_prefills) can transfer without a local lookup.
+                # Source block_ids, so every PP stage transfers without a
+                # local lookup.
                 "src_block_ids": src_block_ids,
                 # Producer slices its local prefill block_ids by this offset in
                 # the TP-TP path (where it uses its own cache, not src above).
@@ -2711,8 +2762,10 @@ class MooncakeConnector(KVConnectorBase):
         return not self._write_closed
 
     def _verify_producer(self, addr: str) -> None:
-        """Refuse a producer whose state slot is not the size of ours, once,
-        on first contact.
+        """Refuse a producer whose state slot is not the size of ours, or whose
+        `transfers_state` differs from ours, once, on first contact. Only a
+        consumer with slot regions asks: a producer moving state to one without
+        them fails each transfer in `pair_units` instead.
 
         Both sizes are fixed at startup (DeepSeek-V4.1's follows the DSpark
         config), so a mismatch is a deployment error; caught here it fails
@@ -2738,6 +2791,16 @@ class MooncakeConnector(KVConnectorBase):
             meta = self._decoder.decode(sock.recv_multipart()[-1])
         finally:
             sock.close()
+        if (
+            meta.transfers_state is not None
+            and meta.transfers_state != self._transfers_state
+        ):
+            raise RuntimeError(
+                f"Mooncake producer at {addr} moves "
+                f"{'' if meta.transfers_state else 'no '}per-request state, this "
+                f"consumer {'does' if self._transfers_state else 'does not'}; "
+                "prefill and decode must run the same model and spec config"
+            )
         mine = [bps for _, bps in self._slot_regions]
         theirs = list(meta.slot_bps or [])
         segments = self._slot_region_tp_segments or [None] * len(mine)
@@ -3105,11 +3168,8 @@ class MooncakeConnector(KVConnectorBase):
                     self._notify_transfer_result(request_data, success=False)
                     return
             else:
-                # PP: the consumer supplies src_block_ids for EVERY stage (all
-                # stages share the head's page table). Never block on the local
-                # cache — under the PP engine loop even stage-0's may be empty,
-                # so waiting would burn the full PREFILL_LOOKUP_TIMEOUT per
-                # request. Peek non-blocking for slot_index only (slot path).
+                # PP: the consumer sends every stage the head's src_block_ids and
+                # the final source slot, so a stage keeps no saved prefill.
                 if request_src_block_ids is None:
                     logger.error(
                         "[PRODUCER] PP stage %d got no src_block_ids for "
@@ -3120,11 +3180,9 @@ class MooncakeConnector(KVConnectorBase):
                     )
                     self._notify_transfer_result(request_data, success=False)
                     return
-                with self._completed_prefills_lock:
-                    cached = self._completed_prefills.get(transfer_id)
                 prefill_data = {
                     "block_ids": request_src_block_ids,
-                    "slot_index": (cached["slot_index"] if cached else final_src_slot),
+                    "slot_index": final_src_slot,
                 }
 
             src_block_ids = prefill_data["block_ids"]
@@ -3254,8 +3312,8 @@ class MooncakeConnector(KVConnectorBase):
             if all_done:
                 if self.pp_size > 1:
                     if self.pp_rank != 0:
-                        # Stage 0 drops its entry on release, which only it
-                        # receives; nothing here reads this one again.
+                        # Stage 0 frees its ready event on release, which only
+                        # it receives.
                         self._drop_completed_prefill(transfer_id)
                     # PP-prefill: this stage's write is done, but stage-0 must not
                     # reuse the shared page until ALL stages finish. Freeing is
@@ -3832,6 +3890,7 @@ class MooncakeConnector(KVConnectorBase):
             )
         source_blocks = np.asarray(src_block_ids, dtype=np.int64)
         destination_blocks = np.asarray(dst_block_ids, dtype=np.int64)
+        block_runs: dict = {}
         for region_idx in range(num_regions):
             src_base = self.kv_caches_base_addr[region_idx]
             dst_base = consumer_base_addrs[cmap[region_idx]]
@@ -3854,10 +3913,13 @@ class MooncakeConnector(KVConnectorBase):
                 staged_regions.append((region_idx, dst_base, bpb))
                 continue
             if sharded_runs is None:
+                run_src, run_dst, run_blocks = self._block_runs(
+                    source_blocks, destination_blocks, bpb, block_runs
+                )
                 if not batch.add(
-                    src_base + source_blocks * bpb,
-                    dst_base + destination_blocks * bpb,
-                    np.full(source_blocks.size, bpb, dtype=np.int64),
+                    src_base + run_src * bpb,
+                    dst_base + run_dst * bpb,
+                    run_blocks * bpb,
                 ):
                     logger.error("[PRODUCER] block transfer failed for req %s", req_id)
                     return False
@@ -4476,15 +4538,27 @@ class MooncakeConnector(KVConnectorBase):
         )
         src_ids = np.asarray(src_block_ids, dtype=np.int64)
         dst_ids = np.asarray(dst_block_ids, dtype=np.int64)
+        block_runs: dict = {}
         # Whole PAGEs, unless they were cut by head above.
         regions = self._block_regions if plan.cuts is None else ()
         for region_idx, (src_base, bpb) in enumerate(regions):
             cidx = block_cmap[region_idx]
             dst_base = consumer_block_addrs[cidx]
             if sharded_runs is None:
-                srcs = src_base + src_ids * bpb
-                dsts = dst_base + dst_ids * consumer_block_bpb[cidx]
-                lens = np.full(src_ids.size, bpb, dtype=np.int64)
+                dst_bpb = consumer_block_bpb[cidx]
+                if dst_bpb == bpb:
+                    run_src, run_dst, run_blocks = self._block_runs(
+                        src_ids, dst_ids, bpb, block_runs
+                    )
+                    srcs = src_base + run_src * bpb
+                    dsts = dst_base + run_dst * bpb
+                    lens = run_blocks * bpb
+                else:
+                    # Blocks of another stride on D are not adjacent there.
+                    # `_block_plan` refuses such a consumer today; one per block.
+                    srcs = src_base + src_ids * bpb
+                    dsts = dst_base + dst_ids * dst_bpb
+                    lens = np.full(src_ids.size, bpb, dtype=np.int64)
             else:
                 srcs, dsts, lens = self._dcp_token_descriptors(
                     region_idx, src_base, dst_base, bpb, sharded_runs
