@@ -123,6 +123,7 @@ def builtin_registry() -> PluginRegistry:
     for name, module, cls in (
         ("json", "summary_json", "SummaryJson"),
         ("markdown", "markdown", "Markdown"),
+        ("html", "html", "Html"),
         ("perfetto", "perfetto.reporter", "Perfetto"),
     ):
         registry.register(

@@ -7,6 +7,7 @@ engine. Run these commands from an installed AtomRL environment, or set
 ```bash
 python -m atomrl.insight report /results/run --steps 2:10
 python -m atomrl.insight report /results/run --attempt 0 --out-dir /reports/run
+python -m atomrl.insight report /results/run --format json,markdown,html
 python -m atomrl.insight timeline /results/run -o /reports/timeline.json
 python -m atomrl.insight timeline /results/run --kernels 2:4 -o /reports/kernels.json
 python -m atomrl.insight compare /results/a /results/b --common-steps
@@ -30,6 +31,14 @@ By default `report` writes `summary.json` and `report.md` in a sibling
 `--analyzers stage_timing,goodput` selects analysis with dependencies.
 `--rollout-capacity RATE` supplies sustainable response tokens/s **per replica** on
 a comparable workload. It is user-supplied calibration, not a measurement made by Insight.
+
+The optional HTML reporter writes a self-contained `report.html`. Open it directly
+from disk; it makes no network requests. It includes four headline metrics, stage
+composition, findings, coverage, L1–L4 sections, conditional estimates, and NOT RUN.
+Step selection displays precomputed rows; table headers sort those rows. No browser
+interaction recalculates domain metrics. Every bound value points to the exact
+versioned summary value. Tables display at most 100 rows; complete kernel aggregation
+is in the spreadsheet-safe `kernels.csv` when trace results exist.
 
 The version-one summary contains `metrics`, `series`, `tables`, analysis details,
 the window, provenance, and coverage. Each available metric has a unit, aggregation
