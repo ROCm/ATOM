@@ -318,12 +318,15 @@ class LumenConfig:
             self.quant_config.is_quantized
             or self.lumen_norm
             or self.hf_attn_patch
+            or self.hf_attn_mask_fallback
             or self.lumen_linear
             or self.aiter_conv
             or self.dit_sdpa_efficient
             or self.dit_sdpa_triton_forward
             or self.diffusers_rmsnorm_fuse
             or self.sdpa_drop_true_masks
+            or self.sdpa_aiter_backward
+            or self.sdpa_aiter_backward_deterministic
             or self.aiter_layernorm
             or self.local_shard_adamw
             or self.sonic_moe
