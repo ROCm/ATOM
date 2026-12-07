@@ -72,6 +72,10 @@ pub struct RouterConfig {
     pub atom_standalone: bool,
     #[serde(default)]
     pub atom_pd_rank_mapping_policy: AtomPdRankMappingPolicy,
+    /// Send each request to an ATOM gRPC worker over its instance's Session, but one
+    /// sampling `n` above 1, which keeps its Generate call.
+    #[serde(default)]
+    pub atom_grpc_session: bool,
     /// ATOM PD relay: open D's leg together with P's and send P's KV metadata
     /// late (`--atom-pd-concurrent`; D needs `ATOM_PD_LATE_KV=1`).
     #[serde(default)]
@@ -317,13 +321,26 @@ pub enum RoutingMode {
 }
 
 /// Encode workers of PD mode: each runs a request's vision encoder ahead of prefill
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct EncodeConfig {
     #[serde(default)]
     pub urls: Vec<String>,
     /// Falls back to the main policy when unset
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub policy: Option<PolicyConfig>,
+    /// How long P waits for E before encoding the media itself
+    #[serde(default = "default_encode_timeout_secs")]
+    pub timeout_secs: u64,
+}
+
+impl Default for EncodeConfig {
+    fn default() -> Self {
+        Self {
+            urls: Vec::new(),
+            policy: None,
+            timeout_secs: default_encode_timeout_secs(),
+        }
+    }
 }
 
 impl EncodeConfig {
@@ -381,6 +398,15 @@ impl RoutingMode {
             }
             _ => main_policy,
         }
+    }
+
+    /// How long P waits for E in PD mode before encoding the media itself
+    pub fn encode_timeout(&self) -> Duration {
+        let secs = match self {
+            RoutingMode::PrefillDecode { encode, .. } => encode.timeout_secs,
+            _ => default_encode_timeout_secs(),
+        };
+        Duration::from_secs(secs)
     }
 }
 
@@ -575,6 +601,10 @@ fn default_mooncake_admin_port() -> u16 {
     9003
 }
 
+fn default_encode_timeout_secs() -> u64 {
+    30
+}
+
 fn default_kv_storage_deadline_ms() -> u64 {
     3
 }
@@ -619,6 +649,7 @@ impl Default for RouterConfig {
             connection_mode: ConnectionMode::Http,
             atom_standalone: false,
             atom_pd_rank_mapping_policy: AtomPdRankMappingPolicy::None,
+            atom_grpc_session: false,
             atom_pd_concurrent: false,
             model_path: None,
             tokenizer_path: None,

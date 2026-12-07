@@ -5385,6 +5385,33 @@ def test_store_codec_version_changes_only_its_own_namespace(monkeypatch, layout)
     assert keys.store_namespace(config, CHUNK) != namespace
 
 
+@pytest.mark.parametrize("ring", [False, True], ids=["pages", "ring"])
+def test_m3_keeps_a_draft_window_in_its_own_store_namespace(monkeypatch, ring):
+    """Kept as state, the draft's window drops its PAGE regions from the bytes,
+    so a ring and a paged server never read each other's objects."""
+    from types import SimpleNamespace
+
+    from atom.kv_transfer.offload.hybrid.m3 import codec as m3_codec
+
+    config = _config()
+    config.hf_config.model_type = "minimax_m3_vl"
+    draft = SimpleNamespace(
+        architectures=["DSparkMiniMaxDraftModel"], sliding_window=4096
+    )
+    config.speculative_config = SimpleNamespace(
+        draft_model_hf_config=draft, num_speculative_tokens=7
+    )
+    config.kv_cache_block_size = 128
+    config.dspark = SimpleNamespace(draft_window_state=ring)
+    monkeypatch.setattr(offcfg, "build_page_namespace", lambda *args: "same-page")
+    namespace = keys.store_namespace(config, CHUNK)
+    assert mooncake_codec_id(config) == (
+        m3_codec.M3_STATE_CODEC_ID if ring else m3_codec.M3_CODEC_ID
+    )
+    config.dspark.draft_window_state = not ring
+    assert keys.store_namespace(config, CHUNK) != namespace
+
+
 def test_a_prompt_too_short_to_load_is_neither_asked_about_nor_waited_for(cluster):
     """Such a lookup could not change what is loaded; submitted, it would park the
     request for the defer window and hold the single query worker."""

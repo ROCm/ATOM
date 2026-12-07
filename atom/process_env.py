@@ -29,12 +29,15 @@ write is AITER's, not ATOM's, which is why the rule's scan does not list it.
 
 from __future__ import annotations
 
+import logging
 import os
 from collections.abc import Iterator, Mapping
 from contextlib import contextmanager
 
 from atom.metrics.prometheus import metrics_directory
 from atom.mono import polling_env
+
+logger = logging.getLogger("atom")
 
 # A diffusion worker's packed attention backend
 # (atom.diffusion.attention.resolve_attention_backend).
@@ -84,11 +87,13 @@ def setup_model_runner_process(
     quick_reduce_int4: bool,
     gluon_fused_ar: bool,
     mono_poll_sleep_units: int | None,
+    fly_ar_pull: bool = False,
 ) -> None:
     """A model runner worker (``AsyncIOProc``), before it builds its runner:
     torch.distributed's rendezvous, AITER's all-reduce options, which its
     communicators read when they are built (INT4 quick reduce; the Gluon
-    fused all-reduce), and the Mono mailbox retry spacing, which
+    fused all-reduce; the FlyDSL pull all-reduce unless ``AITER_FLY_AR_PULL`` is
+    set), and the Mono mailbox retry spacing, which
     ``atom.mono.polling`` reads once, when the runner's model code imports it
     (``Config.mono_poll_sleep_units``; None: as inherited)."""
     os.environ["MASTER_ADDR"] = master_addr
@@ -97,6 +102,9 @@ def setup_model_runner_process(
         os.environ["AITER_QUICK_REDUCE_QUANTIZATION"] = "INT4"
     if gluon_fused_ar:
         os.environ["AITER_GLUON_FUSED_AR"] = "1"
+    if fly_ar_pull and "AITER_FLY_AR_PULL" not in os.environ:
+        logger.debug("MiniMax-M3 TP4 gfx950: AITER_FLY_AR_PULL=1 by default")
+        os.environ["AITER_FLY_AR_PULL"] = "1"
     if mono_poll_sleep_units is not None:
         os.environ[polling_env.ENV] = str(mono_poll_sleep_units)
 

@@ -466,6 +466,19 @@ def relinked(chain, i):
     return chain
 
 
+def test_a_chain_forged_between_its_sampled_links_is_adopted():
+    # What a chain's sender is trusted with, and why a gRPC Session's client is not
+    # by default (ATOM_GRPC_ROUTER_PREFIX_HASH): the fingerprint is of these tokens
+    # and links 0, 5 and 9 hold, so block 3 passes under PROMPT's hash and the
+    # request hits PROMPT's KV for all 10 blocks, where 3 are its own.
+    bm = published(range(40))
+    seq = shipped_seq(PROMPT[:12] + [777] * 4 + PROMPT[16:])
+    forged = shipped_seq(PROMPT).prompt_hash_chain.hashes
+    seq.prompt_hash_chain = seq.prompt_hash_chain._replace(hashes=forged)
+    assert bm.can_allocate(seq, record=False) == 10
+    assert (bm.shipped_chains_adopted, bm.shipped_chains_rejected) == (1, 0)
+
+
 @pytest.mark.parametrize("ship", [0, 1])
 def test_prompt_blocks_are_published_under_the_chain(monkeypatch, ship):
     """A preempted seq: 10 prompt blocks from the chain, 2 hashed at publish."""

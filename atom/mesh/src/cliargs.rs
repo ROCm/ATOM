@@ -332,6 +332,10 @@ pub struct CliArgs {
     )]
     pub encode_policy: Option<String>,
 
+    /// Seconds to wait for an encode worker before prefill encodes the media itself
+    #[arg(long, default_value_t = 30, help_heading = "PD Disaggregation")]
+    pub encode_timeout_secs: u64,
+
     /// ATOM-only policy for mapping selected prefill DP ranks to decode DP ranks; idx2idx
     /// selects decode first and prefill among the workers on its rank
     #[arg(long, default_value = "none", value_parser = ["none", "idx2idx"], help_heading = "PD Disaggregation")]
@@ -538,6 +542,11 @@ pub struct CliArgs {
     #[arg(long, value_enum, default_value_t = Backend::Sglang, alias = "runtime", help_heading = "Backend")]
     pub backend: Backend,
 
+    /// Send each request to an ATOM gRPC worker over one Session per instance,
+    /// rather than a Generate call per request; one sampling n > 1 keeps its call
+    #[arg(long, default_value_t = false, help_heading = "Backend")]
+    pub atom_grpc_session: bool,
+
     // ==================== Control Plane Authentication ====================
     /// API key for worker connections
     #[arg(long, help_heading = "Control Plane Authentication")]
@@ -634,6 +643,7 @@ impl CliArgs {
         let encode = EncodeConfig {
             urls: self.encode.clone(),
             policy: self.encode_policy.as_ref().map(|p| self.parse_policy(p)),
+            timeout_secs: self.encode_timeout_secs,
         };
         let mode = if self.pd_disaggregation {
             RoutingMode::PrefillDecode {
@@ -757,6 +767,7 @@ impl CliArgs {
             .kv_storage_weight(self.kv_storage_weight)
             .retries(!self.disable_retries)
             .circuit_breaker(!self.disable_circuit_breaker)
+            .atom_grpc_session(self.atom_grpc_session)
             .build()
     }
 
@@ -889,6 +900,16 @@ mod tests {
             assert_eq!(config.resolved_prepare_pool().unwrap().queue_capacity, 10);
             assert_eq!(config.resolved_max_tokenize_bytes(), 8192);
         }
+    }
+
+    #[test]
+    fn atom_grpc_session_reaches_the_router_config() {
+        let session = |args: &[&str]| {
+            let args = CliArgs::try_parse_from(args).unwrap();
+            args.to_router_config(Vec::new()).unwrap().atom_grpc_session
+        };
+        assert!(!session(&["atomesh"]));
+        assert!(session(&["atomesh", "--atom-grpc-session"]));
     }
 
     #[test]
@@ -1033,6 +1054,8 @@ mod tests {
                 "http://encode2:8000",
                 "--encode-policy",
                 "round_robin",
+                "--encode-timeout-secs",
+                "7",
             ])
             .expect("--encode and --encode-policy should parse");
             match cli.command {
@@ -1050,6 +1073,7 @@ mod tests {
             vec!["http://encode1:8000", "http://encode2:8000"]
         );
         assert!(matches!(encode.policy, Some(PolicyConfig::RoundRobin)));
+        assert_eq!(encode.timeout_secs, 7);
         assert_eq!(config.mode.worker_count(), 4);
 
         // Only the HTTP PD router of the atom backend sends to encode workers.
@@ -1108,6 +1132,7 @@ impl Default for CliArgs {
             decode_policy: None,
             encode: Vec::new(),
             encode_policy: None,
+            encode_timeout_secs: 30,
             atom_pd_rank_mapping_policy: "none".to_string(),
             atom_pd_concurrent: false,
             worker_startup_timeout_secs: 1800,
@@ -1154,6 +1179,7 @@ impl Default for CliArgs {
             reasoning_parser: None,
             tool_call_parser: None,
             backend: Backend::Sglang,
+            atom_grpc_session: false,
             api_key: None,
             tls_cert_path: None,
             tls_key_path: None,
