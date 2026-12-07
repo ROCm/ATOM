@@ -9,8 +9,9 @@ from dataclasses import replace
 
 import pytest
 import torch
+from conftest import require_gpu_stack
 
-pytest.importorskip("aiter", reason="the paged cache and V4 kernels reach AITER")
+require_gpu_stack("aiter", reason="the paged cache and V4 kernels reach AITER")
 
 from atom.model_ops.attentions.deepseek_v41.backend import (
     DeepseekV41MetadataBuilder,

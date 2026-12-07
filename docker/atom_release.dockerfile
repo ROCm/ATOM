@@ -722,6 +722,10 @@ RUN git clone $ATOM_REPO /app/ATOM && \
     rm -rf /root/.cargo/registry /root/.cargo/git
 RUN pip show atom || true
 RUN python -c "import llguidance, re2; from importlib.metadata import version; print('structured output: llguidance', version('llguidance'))"
+# Remote-code tokenizers may import xgrammar, and transformers refuses to load
+# them without it. --no-deps: resolving it would replace the ROCm torch and triton.
+RUN pip install --no-cache-dir --no-deps xgrammar==0.1.29 && \
+    python -c "import xgrammar"
 
 RUN pip install --no-cache-dir msgpack msgspec quart
 

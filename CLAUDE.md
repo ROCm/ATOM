@@ -303,6 +303,7 @@ Key entry points:
 | Distributed | `docs/distributed_guide.md` |
 | Dynamic chunked pipeline parallel | `docs/dynamic_chunking_guide.md` |
 | Metrics & observability | `docs/metrics_guide.md` |
+| Weight cache (`ATOM_PRELOAD`, `/model_weight/*`) | `docs/weight_cache.md` |
 | CI/PR workflow | `/ci-pr-guide` |
 | Performance benchmark | `/benchmark-guide` |
 | Debugging | `/debug-guide` |

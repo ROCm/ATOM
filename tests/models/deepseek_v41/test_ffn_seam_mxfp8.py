@@ -27,8 +27,9 @@ from types import SimpleNamespace
 
 import pytest
 import torch
+from conftest import require_gpu_stack
 
-aiter = pytest.importorskip("aiter", reason="the seam and the experts are AITER-backed")
+aiter = require_gpu_stack("aiter", reason="the seam and the experts are AITER-backed")
 
 from atom.models.deepseek_v4 import DeepseekV4Args, Expert
 from atom.models.deepseek_v4 import MoE as V4MoE

@@ -11,6 +11,7 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
+from conftest import require_gpu_stack
 
 from atom.models.glm52.mono.config import native_config as glm52_native_config
 from atom.models.glm52.mono.kernels import layout as glm_layout
@@ -44,9 +45,10 @@ def _mono_module(name):
 def _glm_mono_module():
     # `mono.dispatch` reaches `mono.runner`, which imports `model_ops.
     # attention_mla` and so Triton. `stubbed_aiter` covers AITER but not
-    # Triton, and the only automated gate for tests/ is CPU-only, so this
-    # skips there and runs wherever the GPU toolchain is present.
-    pytest.importorskip("triton", reason="mono.runner imports attention_mla")
+    # Triton, whose kernels in attention_mla probe the GPU arch at import, so
+    # this skips on the CPU-only gate and on a host without a GPU, and runs
+    # wherever the GPU toolchain and a GPU are present.
+    require_gpu_stack("triton", reason="mono.runner imports attention_mla")
     return _mono_module("atom.models.glm52.mono.dispatch")
 
 
@@ -63,7 +65,7 @@ def _glm_mono_weights_module():
 
 
 def _glm_mono_runner_module():
-    pytest.importorskip("triton", reason="mono.runner imports attention_mla")
+    require_gpu_stack("triton", reason="mono.runner imports attention_mla")
     return _mono_module("atom.models.glm52.mono.runner")
 
 

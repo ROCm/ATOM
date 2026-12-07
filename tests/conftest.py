@@ -14,6 +14,7 @@
 # import here is a declared dependency, so a plain CPU runner has them.
 
 import dataclasses
+import importlib
 import importlib.machinery
 import os
 import sys
@@ -26,6 +27,7 @@ from unittest.mock import NonCallableMock
 import pytest
 import torch
 import unit_test_shard
+from aiter_stub import gpu_stack_missing
 
 # ── 1. Resolve ATOM root and ensure it's on sys.path ──────────────────────
 
@@ -50,39 +52,52 @@ from atom.utils.region_graph import ReqGraph
 # ── 3. MockConfig ──────────────────────────────────────────────────────────
 
 
+def require_gpu_stack(*packages: str, reason: str | None = None):
+    """Skip unless the aiter/triton GPU stack runs here (`gpu_stack_missing`);
+    at a test module's top level it skips the module. Then each of
+    `packages` is `pytest.importorskip`ed, and the last one returned.
+    `reason`, what needs them, heads either skip's line."""
+    # A skip reports the caller's line: one per test file, which pytest-xdist
+    # does not fold into another file's skip of the same message.
+    __tracebackhide__ = True
+    missing = gpu_stack_missing()
+    if missing is not None:
+        pytest.skip(
+            f"{reason}: {missing}" if reason else missing, allow_module_level=True
+        )
+    imported = None
+    for name in packages:
+        imported = pytest.importorskip(name, reason=reason)
+    return imported
+
+
 def gpu_stack_import(name):
     """Import an atom module that may need the aiter/triton GPU stack.
 
     Tries the import first, so a module that imports fine without the stack
-    still runs on the CPU-only CI runner. A failure is turned into a skip only
-    when the stack is genuinely absent -- no aiter or triton, or no GPU for
-    aiter to probe the arch of at import. On a GPU host any import error FAILS.
+    still runs on the CPU-only CI runner. A failure is turned into a skip
+    where `gpu_stack_missing` says the stack cannot run here (no aiter /
+    triton, or no GPU for aiter's arch probe). At a test module's top level it
+    skips the module. On a GPU host any import error FAILS.
     """
-    import importlib
-
+    __tracebackhide__ = True  # as in `require_gpu_stack`
     try:
         return importlib.import_module(name)
     except Exception:
-        try:
-            importlib.import_module("aiter")
-            importlib.import_module("triton")
-            import torch
-
-            gpu = torch.cuda.is_available()
-        except Exception as e:  # noqa: BLE001 - any failure here means no stack
-            pytest.skip(f"{name} needs the aiter/triton stack, absent here: {e}")
-        if not gpu:
-            pytest.skip(f"{name} needs a GPU: aiter probes the arch at import")
-        raise
+        missing = gpu_stack_missing()
+        if missing is None:
+            raise
+        pytest.skip(f"{name} {missing}", allow_module_level=True)
 
 
 class _MockHFConfig:
     """Minimal hf_config stub. Default is non-V4 so Scheduler's V4 SWA-warmup
     detection stays inert; pass architectures=[...] to exercise the V4 path."""
 
-    def __init__(self, architectures=None, sliding_window=128):
+    def __init__(self, architectures=None, sliding_window=128, model_type="llama"):
         self.architectures = architectures or ["LlamaForCausalLM"]
         self.sliding_window = sliding_window
+        self.model_type = model_type
 
 
 class MockConfig:
@@ -414,8 +429,10 @@ def _is_stand_in(module) -> bool:
     """Built by a test in place of the real module (`aiter_stub`'s fakes, a
     hand-made `ModuleType`, a `MagicMock` put in `sys.modules`): not
     installed code (``_is_installed``), nor a submodule an installed
-    extension module made."""
-    if not isinstance(module, types.ModuleType):
+    extension module made. The type is read, not ``isinstance``: a
+    ``MagicMock(spec=ModuleType)`` passes ``isinstance`` and has no
+    ``__name__``."""
+    if not issubclass(type(module), types.ModuleType):
         return True
     return not (_is_installed(module) or _is_extension_submodule(module))
 
@@ -435,19 +452,20 @@ def _is_installed(module) -> bool:
 
 def _is_extension_submodule(module) -> bool:
     """Whether an installed extension module made ``module`` (nanobind /
-    pybind's ``def_submodule``: FlyDSL's ``_mlir.ir``, no spec, no file): its
-    parent is loaded from a shared object, and the module is that parent's
-    attribute of its name."""
+    pybind's ``def_submodule``: FlyDSL's ``_mlir.ir``, no spec, no file): the
+    module is its parent's attribute of its name, and the parent is loaded
+    from a shared object or is itself such a submodule (the bindings nest:
+    Triton's ``_C.libtriton.amd.passes.ttgpuir``)."""
     parent_name, _, child = module.__name__.rpartition(".")
     parent = sys.modules.get(parent_name)
-    spec = vars(parent).get("__spec__") if parent is not None else None
-    return (
-        isinstance(
-            getattr(spec, "loader", None), importlib.machinery.ExtensionFileLoader
-        )
-        and _is_installed(parent)
-        and vars(parent).get(child) is module
-    )
+    if parent is None or vars(parent).get(child) is not module:
+        return False
+    spec = vars(parent).get("__spec__")
+    if spec is None:
+        return _is_extension_submodule(parent)
+    return isinstance(
+        spec.loader, importlib.machinery.ExtensionFileLoader
+    ) and _is_installed(parent)
 
 
 def _from_stand_in(value) -> bool:
