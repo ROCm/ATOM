@@ -28,7 +28,9 @@ def clean_extension_state(monkeypatch):
 
 def _point(name, fn, version="1.0"):
     dist = types.SimpleNamespace(version=version)
-    return types.SimpleNamespace(name=name, dist=dist, load=lambda: fn)
+    return types.SimpleNamespace(
+        name=name, value=f"pkg:{name}", dist=dist, load=lambda: fn
+    )
 
 
 def _installed(monkeypatch, *points):
@@ -134,10 +136,10 @@ def test_rtpllm_prepare_model_loads_extensions_before_arch_lookup(monkeypatch):
     _installed(monkeypatch, _point("rtp_ext", lambda: called.append("loaded")))
     monkeypatch.setenv("ATOM_EXTENSIONS", "rtp_ext")
 
-    # Unsupported engine raises after load_extensions() runs, proving extensions load
-    # before any model architecture lookup or construction.
+    # Supported framework name that prepare_model rejects right after loading extensions,
+    # proving load_extensions() runs before any model architecture lookup or construction.
     with pytest.raises(ValueError, match="does not support engine"):
-        plugin_prepare.prepare_model(config=object(), engine="unknown_engine")
+        plugin_prepare.prepare_model(config=object(), engine="vllm")
     assert called == ["loaded"]
 
 
@@ -158,7 +160,5 @@ def test_plugin_mode_entrypoints_call_load_extensions(rel_path, func_name):
     func = next(
         n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name == func_name
     )
-    calls = [
-        ast.unparse(n) for n in ast.walk(func) if isinstance(n, ast.Call)
-    ]
+    calls = [ast.unparse(n) for n in ast.walk(func) if isinstance(n, ast.Call)]
     assert "extensions.load_extensions()" in calls, (rel_path, func_name)
