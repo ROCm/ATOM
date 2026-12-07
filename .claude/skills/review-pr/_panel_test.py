@@ -15,8 +15,11 @@ import sys
 
 import pytest
 
-sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
+SKILL = pathlib.Path(__file__).resolve().parent
+sys.path.insert(0, str(SKILL))
+sys.path.insert(0, str(SKILL / "testdata"))
 import _panel
+import scoped_pr
 
 CARD = {
     "what": "Moves the X gate to load time.",
@@ -1739,3 +1742,57 @@ def test_a_line_that_is_no_utf8_is_one_bad_line_beside_good_ones(tmp_path):
     path = tmp_path / "findings.jsonl"
     path.write_bytes(b'{"a": 1}\n{"b": "\xff\xfe"}\n\n{"c": 3}\n[4]\n')
     assert _panel.jsonl(path) == [(1, {"a": 1}), (2, None), (4, {"c": 3}), (5, None)]
+
+
+def test_the_by_hand_chain_from_two_finders_to_the_card(tmp_path):
+    """SKILL.md's commands, as a person runs them, on a PR as fetch.sh leaves it
+    (testdata/scoped_pr.py): skeleton per finder, union over both, a seat, the
+    reader's prompt, its ballot, the gate; the card is what they decided."""
+    work = scoped_pr.scoped(tmp_path, {"atom/a.py": "b = 1\n"})
+
+    def cli(*args):
+        cmd = [sys.executable, str(SKILL / "_panel.py"), *map(str, args)]
+        return subprocess.run(cmd, capture_output=True, text=True, check=False)
+
+    rule = json.loads((work / "rules.json").read_text())["rules"][0]
+    filed = finding("atom/a.py", 1, "warn", rule)
+    for name, rows in (("finder-a", [filed]), ("finder-b", [])):
+        d = work / name
+        d.mkdir()
+        assert cli("skeleton", work, d).returncode == 0
+        s = json.loads((d / "steps.json").read_text())
+        for key in ("answers", "diagnostic"):
+            s[key] = {k: f"{key} {k}: opened atom/a.py" for k in s[key]}
+        for entry in s["core_files"].values():
+            entry.update(status="COVERED", why="read whole")
+        for r, entry in s["ledger"].items():
+            fired = rows and r == rule
+            entry.update(verdict="FIRE" if fired else "CLEAR", why="looked at a.py")
+        (d / "steps.json").write_text(json.dumps(s), encoding="utf-8")
+        (d / "card.json").write_text(json.dumps(CARD), encoding="utf-8")
+        write_rows(d / "findings.jsonl", rows)
+    union = cli("union", work, "", work / "finder-a", work / "finder-b")
+    assert union.returncode == 0, union.stdout
+    made = cli("seat", work, "reader-1")
+    seat_dir = pathlib.Path(made.stdout.strip())
+    assert made.returncode == 0 and seat_dir == work / "seats" / "reader-1"
+    prompt = subprocess.run(
+        ["bash", str(SKILL / "render.sh"), "refuter", str(seat_dir)],
+        env=dict(os.environ, VOTER="reader-1"),
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert prompt.returncode == 0 and "verifier **reader-1**" in prompt.stdout
+    assert "{{" not in prompt.stdout
+    write_rows(
+        seat_dir / "ballot.jsonl",
+        [{"id": "r1.1.1", "vote": "SURVIVED", "why": "opened atom/a.py:1"}],
+    )
+    gated = cli("gate", work, "reader-1")
+    assert gated.returncode == 0, gated.stdout
+    lines = (work / "card.md").read_text(encoding="utf-8").splitlines()
+    assert lines[0] == "Review: ⚠️ NEEDS WORK — 1 Important, 0 Nit"
+    panel = "Panel: 2 finder(s); 1 of 1 verifier seat(s)"
+    assert any(x.startswith(panel) for x in lines)
+    assert any(_panel.code("atom/a.py:1") in x and "r1.1.1" in x for x in lines)
