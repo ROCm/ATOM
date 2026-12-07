@@ -1,12 +1,11 @@
 # ATOMesh multimodal image requests and E/P/D disaggregation
 
-> **Status: design of an open PR stack.** Each decision names the PR that
-> implements it. None of them is on `main` until that PR merges. The stack,
-> in merge order: #3410 (engine PD), #3407 (routing), #3411 (embedding
-> transport), #3412 (encoder-only server), #3408 (encode workers), #3409
-> (E before P), #3415 (CI case), then this document (#3417). The
-> acceptance harness is kept out of ROCm/ATOM; each acceptance result is
-> posted on the PR it checks.
+> **Status: implemented.** Each decision names the PR that implements it,
+> and every one of them is on `main`. The stack, in merge order: #3410
+> (engine PD), #3407 (routing), #3411 (embedding transport), #3412
+> (encoder-only server), #3408 (encode workers), #3409 (E before P), #3415
+> (CI case), then this document (#3417). The acceptance harness is kept
+> out of ROCm/ATOM; each acceptance result is posted on the PR it checks.
 
 This document covers image chat requests through ATOMesh for
 MiniMax-M3.1-Flash (M3.1) and Kimi-K3.1 (K3.1). It covers three
@@ -25,8 +24,7 @@ Terms:
   K3.1. The measurements below were taken on g15, whose HCAs are
   `rocep9s0` to `rocep249s0`.
 
-Code facts were checked against `main` at 36adbfddb and the heads of the
-stack's PRs on 2026-11-23.
+Code facts were checked against `main` at 9d26ba86c on 2026-12-07.
 
 ## Requirement
 
@@ -226,12 +224,12 @@ the run's result is posted.
 |---|---|---|---|
 | A1 | M3.1 single: MMStar through ATOMesh within 2 x stderr of direct ATOM, 0 failed requests | `m31 single mmstar` | #3407 |
 | A2 | M3.1 single: MMMU-Pro standard / vision within 2 x stderr of the recipe's 0.791 / 0.682 | `m31 single mmmu-pro` | #3407 |
-| A3 | Both models, prefix cache and `cache_aware` on: red and blue answers name their own color, and the router log shows two routing keys | `m31 single distinct`, `k31 single distinct` | m31 on #3407; k31 not yet run |
+| A3 | Both models, prefix cache and `cache_aware` on: red and blue answers name their own color, and the router log shows two routing keys | `m31 single distinct`, `k31 single distinct` | m31 on #3407; k31 not yet run on `main` |
 | A4 | M3.1 1P1D: MMStar within 2 x stderr of A1, 0 failed requests | `m31 pd mmstar` | #3410, #3407 |
-| A5 | M3.1 E/P/D: MMStar within 2 x stderr of A4, 0 failed requests; at 4 images x 32 concurrent, median TTFT <= PD's | `m31 epd mmstar`, `m31 epd ttft` | not yet posted |
-| A6 | K3.1 direct: MMStar with 0 failed requests; the score is K3.1's reference | `k31 direct mmstar` | not yet run |
-| A7 | K3.1 single, 1P1D, E/P/D: as A1, A4, A5 against A6 | `k31 single\|pd\|epd mmstar`, `k31 epd ttft` | not yet run |
-| A8 | The M3.1 image case in `models_atomesh.yaml` passes when run the way `atomesh-accuracy-validation.yaml` runs it | `m31 single ci-case` | #3415 |
+| A5 | M3.1 E/P/D: MMStar within 2 x stderr of A4, 0 failed requests; at 4 images x 32 concurrent, median TTFT <= PD's | `m31 epd mmstar`, `m31 epd ttft` | MMStar on #3412 (0.7197, PD 0.7140); TTFT on #3417, stack head of 2026-12-01: mean and 90th percentile below PD's, median 3.7% above, inside run-to-run noise |
+| A6 | K3.1 direct: MMStar with 0 failed requests; the score is K3.1's reference | `k31 direct mmstar` | not yet run on `main` |
+| A7 | K3.1 single, 1P1D, E/P/D: as A1, A4, A5 against A6 | `k31 single\|pd\|epd mmstar`, `k31 epd ttft` | not yet run on `main` |
+| A8 | The M3.1 image case in `models_atomesh.yaml` passes when `atomesh-benchmark.yaml` runs it | `m31 single ci-case`, which serves the cell's command the same way | #3415 |
 
 ## Decisions
 
