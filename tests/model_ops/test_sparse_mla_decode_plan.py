@@ -28,6 +28,7 @@ BUILD = {
     "set_mla_persistent_worker_buffers",
     "_set_mla_persistent_worker_buffers_sparse_mtp",
     "_with_fallback",
+    "_sparse_dcp_fallback_set",
 }
 DECODE = {
     "_forward_decode",
@@ -184,6 +185,8 @@ def setup(
     }.items():
         var[name] = SimpleNamespace(gpu=value)
     builder.model_runner = SimpleNamespace(forward_vars=var)
+    # What __init__ does right after it publishes the buffers.
+    builder.sparse_dcp_fallback = builder._sparse_dcp_fallback_set()
     md = SimpleNamespace(
         max_seqlen_q=max_q,
         causal=True,
@@ -215,6 +218,7 @@ def setup(
         dcp_world_size=8,
         sparse_dcp_metadata_rebuild=True,
         owns_sparse_indexer=True,
+        _template_geometry_checked=False,
         scale=0.25,
         _q_scale=torch.ones(1, device=device),
         _k_scale=torch.ones(1, device=device),

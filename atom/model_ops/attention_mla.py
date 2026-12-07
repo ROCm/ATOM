@@ -1145,6 +1145,8 @@ class MLAAttention(nn.Module):
         self.sparse_dcp_metadata_rebuild = (
             self.is_sparse_mla and self.dcp_world_size > 1
         )
+        # Set by the first decode step that reuses a builder template.
+        self._template_geometry_checked = False
 
         self._configure_dcp_decode_head_padding(self.dcp_world_size)
         # Read from the same predicate the width/rebuild decision came from,
@@ -3106,7 +3108,7 @@ class MLAAttention(nn.Module):
             rows, heads, dtype_q, dtype_kv, fallback = plan
             # The builder qualified this geometry and q is built at its width
             # and dtype; both are fixed, so check once per layer.
-            if not getattr(self, "_template_geometry_checked", False):
+            if not self._template_geometry_checked:
                 assert (q.shape[1], q.dtype, kv_buffer.dtype) == (
                     heads,
                     dtype_q,

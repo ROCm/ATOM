@@ -1619,6 +1619,7 @@ def test_builder_preallocates_a_fallback_set_for_decode_and_verify(
         "CpuGpuBuffer": Buffer,
         "kv_cache_torch_dtype": lambda _: dtype,
         "mla_dcp_sparse_prefill_uses_nonps": lambda *a: False,
+        "_decode_groups": lambda *a: 16,
         # Verify sets are per token: make them larger than the decode set.
         "get_mla_metadata_info_v1": lambda bs, q, h, *a, **k: [
             ((bs * q * h + 1,), torch.int32)
@@ -1666,6 +1667,11 @@ def test_builder_preallocates_a_fallback_set_for_decode_and_verify(
         for prefix in ("", "sparse_mtp_"):
             assert fallback.numel() >= var[prefix + name].numel(), (prefix, name)
             assert fallback.dtype == var[prefix + name].dtype
+    # __init__ also publishes the set, with the q_len=1 work-indptr prefix.
+    published = builder.sparse_dcp_fallback
+    assert published[1].numel() == 17
+    for name, tensor in zip(m.PERSISTENT_WORK_BUFFERS, published):
+        assert tensor.data_ptr() == var[f"sparse_dcp_fallback_{name}"].data_ptr()
 
 
 @needs_gpu

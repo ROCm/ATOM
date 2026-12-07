@@ -957,6 +957,7 @@ class AiterMLAMetadataBuilder(CommonAttentionBuilder):
                 big = max((t for t in sets if t is not None), key=torch.numel)
                 mla_metadata[f"sparse_dcp_fallback_{name}"] = torch.empty_like(big)
         self.model_runner.forward_vars.update(mla_metadata)
+        self.sparse_dcp_fallback = self._sparse_dcp_fallback_set()
 
         # Chunked-context workspaces for the prefill has_cached path. Sized
         # to config.attn_prefill_chunk_size (defaults to max_num_batched_tokens)
@@ -1189,22 +1190,22 @@ class AiterMLAMetadataBuilder(CommonAttentionBuilder):
             return None
         return (rows, heads, self.dtype_q, self.dtype_kv)
 
-    def _with_fallback(self, plan):
-        """Append the preallocated set a consumer with fewer query rows than
-        the template (an unpadded drafter) rebuilds into, so it leaves the
-        template intact for later layers. Built once per head width."""
-        if plan is None:
+    def _sparse_dcp_fallback_set(self):
+        """The preallocated set a consumer with fewer query rows than the
+        template (an unpadded drafter) rebuilds into, leaving the template for
+        later layers; None without sparse DCP."""
+        if not self.sparse_dcp_metadata_rebuild:
             return None
-        sets = self.__dict__.setdefault("_fallback_sets", {})
-        if plan[1] not in sets:
-            var = self.model_runner.forward_vars
-            fallback = [
-                var[f"sparse_dcp_fallback_{n}"] for n in PERSISTENT_WORK_BUFFERS
-            ]
-            # AITER launches from work_indptr's length: publish the q_len=1 prefix.
-            fallback[1] = self._active_work_indptr(fallback[1], plan[1], 1)
-            sets[plan[1]] = tuple(fallback)
-        return (*plan, sets[plan[1]])
+        var = self.model_runner.forward_vars
+        fallback = [var[f"sparse_dcp_fallback_{n}"] for n in PERSISTENT_WORK_BUFFERS]
+        # AITER launches from work_indptr's length: publish the q_len=1 prefix.
+        fallback[1] = self._active_work_indptr(
+            fallback[1], self.persistent_num_heads, 1
+        )
+        return tuple(fallback)
+
+    def _with_fallback(self, plan):
+        return None if plan is None else (*plan, self.sparse_dcp_fallback)
 
     def _set_mla_persistent_worker_buffers_sparse_mtp(
         self,
