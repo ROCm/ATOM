@@ -824,16 +824,18 @@ named `ATOM::engine/<path>` after the method (for example
 `ATOM::engine/runner_mgr.call_func/forward`). The traced list is
 `TRACED_METHODS` in `atom/profiler/engine.py`.
 
-Run the merger on a directory containing the traces and their `.clock.json`
-sidecars, then open the generated `.json.gz` in Perfetto. In a TP group, allow the
+Every rank writes its own trace; the clock anchors the merger aligns on are in
+each trace's `atom_profiler` metadata. To merge, run the merger on the trace
+directory, then open the generated `.json.gz` in Perfetto. In a TP group, allow the
 other Runner ranks to finish exporting after TP rank 0 replies.
 
 ```bash
 python tools/merge_engine_runner_traces.py ./profiler_traces --summary
 ```
 
-The merger writes one timeline per capture and DP rank, with a track group for
-EngineCore and each same-host ModelRunner. Add `--window START_MS LENGTH_MS`
+The merger writes one timeline per capture and DP rank, with a track group named
+after each trace's directory (`engine` or `dp<N>_engine` for EngineCore, `rank_<N>`
+or `dp<N>_tp<M>` for each same-host ModelRunner). Add `--window START_MS LENGTH_MS`
 to crop relative to the EngineCore start anchor. The optional summary measures
 each interval from one completed forward step to the next. GPU idle time uses
 the union of observed kernels, GPU copies, and GPU memory sets across its

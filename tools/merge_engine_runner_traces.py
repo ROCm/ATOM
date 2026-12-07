@@ -16,7 +16,7 @@ from pathlib import Path
 
 _CLOCK_START = "ATOM::profiler/clock_anchor"
 _CLOCK_END = "ATOM::profiler/clock_anchor_end"
-_SIDECAR_SUFFIX = ".clock.json"
+_METADATA_KEY = "atom_profiler"
 _ENGINE = "ATOM::engine/"
 _STEP = "_process_engine_step"
 _FORWARDS = (
@@ -27,8 +27,11 @@ _FORWARDS = (
 _GPU_ACTIVITY = {"kernel", "gpu_memcpy", "gpu_memset"}
 
 
-def trace_events(path):
-    """Read Kineto's traceEvents array with bounded memory."""
+def trace_events(path, header=None):
+    """Read Kineto's traceEvents array with bounded memory.
+
+    The top-level fields written before it go into `header` when given.
+    """
     decoder = json.JSONDecoder()
     chunk_size = 1024 * 1024
     with gzip.open(path, "rt", encoding="utf-8") as source:
@@ -77,7 +80,9 @@ def trace_events(path):
             expect(":")
             if key == "traceEvents":
                 break
-            value()
+            field = value()
+            if header is not None:
+                header[key] = field
             if peek() != ",":
                 raise ValueError(f"{path}: missing traceEvents")
             expect(",")
@@ -117,25 +122,23 @@ class CaptureTrace:
 
     @property
     def name(self):
-        dp = self.clock["dp_rank"]
-        prefix = "" if dp is None else f"dp{dp} "
-        if self.clock["role"] == "engine":
-            return f"{prefix}EngineCore"
-        return f"{prefix}Runner tp{self.clock['tp_rank']}"
+        return self.path.parent.name
 
 
 def captures(root):
     groups = defaultdict(list)
-    for path in sorted(root.rglob("*.pt.trace.json.gz.clock.json")):
-        clock = json.loads(path.read_text(encoding="utf-8"))
+    for path in sorted(root.rglob("*.pt.trace.json.gz")):
+        header = {}
+        events = trace_events(path, header)
+        next(events, None)
+        events.close()
+        clock = header.get(_METADATA_KEY)
+        if clock is None or clock["capture_id"] is None:
+            continue
         capture_id = clock["capture_id"]
-        if capture_id is not None:
-            if not isinstance(capture_id, str) or not capture_id.isalnum():
-                raise ValueError(f"{path}: invalid capture id")
-            trace = path.with_name(path.name.removesuffix(_SIDECAR_SUFFIX))
-            if not trace.is_file():
-                raise ValueError(f"{path}: trace file is missing")
-            groups[capture_id].append(CaptureTrace(trace, clock))
+        if not isinstance(capture_id, str) or not capture_id.isalnum():
+            raise ValueError(f"{path}: invalid capture id")
+        groups[capture_id].append(CaptureTrace(path, clock))
 
     for capture_id, traces in groups.items():
         engines = [trace for trace in traces if trace.clock["role"] == "engine"]

@@ -14,6 +14,7 @@ import pytest
 import torch
 
 from atom.profiler import ProfilerSession
+from atom.profiler.session import METADATA_KEY
 from tools import merge_engine_runner_traces as traces
 
 
@@ -147,8 +148,10 @@ def test_cpu_session_exports_engine_spans_and_clock(engine_modules, tmp_path):
     path = session.stop()
     assert not _wrapped(engine.runner_mgr.outputs_queue)
     assert path is not None
-    assert path.match("engine_ts_*.pt.trace.json.gz")
-    clock = json.loads(path.with_suffix(".gz.clock.json").read_text(encoding="utf-8"))
+    assert [p.name for p in tmp_path.iterdir()] == [path.name]
+    header = {}
+    names = {e["name"] for e in traces.trace_events(path, header) if e["ph"] == "X"}
+    clock = header[METADATA_KEY]
     assert clock["role"] == "engine"
     assert clock["capture_id"] == "capture"
     assert clock["dp_rank"] == 2 and clock["tp_rank"] is None
@@ -157,7 +160,7 @@ def test_cpu_session_exports_engine_spans_and_clock(engine_modules, tmp_path):
         "ATOM::engine/runner_mgr.outputs_queue.get",
         "ATOM::profiler/clock_anchor",
         "ATOM::profiler/clock_anchor_end",
-    } <= {e["name"] for e in traces.trace_events(path) if e.get("ph") == "X"}
+    } <= names
     assert session.stop() is None
 
 
@@ -261,12 +264,32 @@ def _event(name, ts, duration, **kwargs):
     }
 
 
-def _trace(root, role, base, events, end_shift_ns=0, dp_rank=0):
-    path = root / f"{role}.pt.trace.json.gz"
+def _trace(root, role, base, events, end_shift_ns=0, file=None, **identity):
+    clock = {
+        "capture_id": "sample",
+        "role": role,
+        "hostname": "host",
+        "dp_rank": 0,
+        "tp_rank": 0 if role == "runner" else None,
+        "pp_rank": None,
+        "expected_runners": 1 if role == "engine" else None,
+        "monotonic_ns": 5_000_000,
+        "uncertainty_ns": 500,
+        "end": {"monotonic_ns": 5_200_000 + end_shift_ns, "uncertainty_ns": 500},
+        **identity,
+    }
+    dp, tp = clock["dp_rank"], clock["tp_rank"]
+    if role == "engine":
+        folder = "engine" if dp is None else f"dp{dp}_engine"
+    else:
+        folder = f"rank_{tp}" if dp is None else f"dp{dp}_tp{tp}"
+    path = root / folder / f"{file or role}.pt.trace.json.gz"
+    path.parent.mkdir(exist_ok=True)
     with gzip.open(path, "wt", encoding="utf-8") as dest:
         json.dump(
             {
                 "metadata": {"traceEvents": "other"},
+                METADATA_KEY: clock,
                 "traceEvents": [
                     _event(traces._CLOCK_START, base, 1),
                     *events,
@@ -275,26 +298,6 @@ def _trace(root, role, base, events, end_shift_ns=0, dp_rank=0):
             },
             dest,
         )
-    path.with_suffix(".gz.clock.json").write_text(
-        json.dumps(
-            {
-                "capture_id": "sample",
-                "role": role,
-                "hostname": "host",
-                "dp_rank": dp_rank,
-                "tp_rank": 0 if role == "runner" else None,
-                "pp_rank": None,
-                "expected_runners": 1 if role == "engine" else None,
-                "monotonic_ns": 5_000_000,
-                "uncertainty_ns": 500,
-                "end": {
-                    "monotonic_ns": 5_200_000 + end_shift_ns,
-                    "uncertainty_ns": 500,
-                },
-            }
-        ),
-        encoding="utf-8",
-    )
 
 
 def _merged_events(path):
@@ -323,8 +326,8 @@ def test_merge_aligns_tracks_and_measures_gpu_idle(tmp_path):
     assert traces.merge(engine, runners, stem, summary=True) == pytest.approx(2)
     events = _merged_events(tmp_path / "merged.json.gz")
     assert {(e["pid"], e["args"]["name"]) for e in events if e["ph"] == "M"} == {
-        (1, "dp0 EngineCore"),
-        (2, "dp0 Runner tp0"),
+        (1, "dp0_engine"),
+        (2, "dp0_tp0"),
     }
     assert next(e for e in events if e["name"] == "kernel")["ts"] == 5100
     (step,) = json.loads((tmp_path / "merged.summary.json").read_text())["steps"]
@@ -348,11 +351,7 @@ def test_merge_rejects_clock_drift(tmp_path):
 def test_merge_skips_runners_on_other_nodes(tmp_path):
     _trace(tmp_path, "engine", 1000, [])
     _trace(tmp_path, "runner", 2000, [])
-    remote = tmp_path / "remote.pt.trace.json.gz"
-    remote.write_bytes((tmp_path / "runner.pt.trace.json.gz").read_bytes())
-    clock = json.loads((tmp_path / "runner.pt.trace.json.gz.clock.json").read_text())
-    clock.update(hostname="other", tp_rank=1)
-    remote.with_suffix(".gz.clock.json").write_text(json.dumps(clock))
+    _trace(tmp_path, "runner", 2000, [], file="remote", hostname="other", tp_rank=1)
     _, _, runners = next(traces.captures(tmp_path))
     assert [runner.clock["hostname"] for runner in runners] == ["host"]
 
@@ -361,7 +360,7 @@ def test_merge_names_without_dp(tmp_path, monkeypatch):
     _trace(tmp_path, "engine", 1000, [], dp_rank=None)
     _trace(tmp_path, "runner", 2000, [], dp_rank=None)
     _, engine, runners = next(traces.captures(tmp_path))
-    assert [t.name for t in (engine, *runners)] == ["EngineCore", "Runner tp0"]
+    assert [t.name for t in (engine, *runners)] == ["engine", "rank_0"]
     monkeypatch.setattr(sys, "argv", ["merge", str(tmp_path)])
     traces.main()
     assert [p.name for p in (tmp_path / "merged").iterdir()] == ["sample.json.gz"]

@@ -17,6 +17,7 @@ from torch import profiler
 logger = logging.getLogger("atom")
 _CLOCK_START = "ATOM::profiler/clock_anchor"
 _CLOCK_END = "ATOM::profiler/clock_anchor_end"
+METADATA_KEY = "atom_profiler"
 
 
 def _clock_sample(name: str) -> dict[str, int | str]:
@@ -116,9 +117,10 @@ class ProfilerSession:
         try:
             if self._clock is not None:
                 self._clock["end"] = _clock_sample(_CLOCK_END)
+                self._profiler.add_metadata_json(METADATA_KEY, json.dumps(self._clock))
         except Exception:
             logger.exception(
-                "Failed to record final profiler clock anchor in %s", self.out_dir
+                "Failed to record profiler clock metadata in %s", self.out_dir
             )
             self._clock = None
         finally:
@@ -159,16 +161,3 @@ class ProfilerSession:
         finally:
             raw_path.unlink(missing_ok=True)
             gzip_tmp.unlink(missing_ok=True)
-
-        if self._trace_path is not None and self._clock is not None:
-            clock_path = path.with_suffix(".gz.clock.json")
-            clock_tmp = clock_path.with_suffix(".json.tmp")
-            try:
-                clock_tmp.write_text(json.dumps(self._clock), encoding="utf-8")
-                clock_tmp.replace(clock_path)
-            except OSError:
-                logger.exception(
-                    "Failed to export profiler clock data to %s", clock_path
-                )
-            finally:
-                clock_tmp.unlink(missing_ok=True)
