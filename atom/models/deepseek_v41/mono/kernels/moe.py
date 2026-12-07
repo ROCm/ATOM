@@ -33,12 +33,13 @@ Stages, with TP4's task counts:
             clamp, silu x up, bf16,
             and the stage-2 input quant to MXFP8 (amax floored AMAX_FLOOR, the
             ceil code) -> MID (plain words at device scope, then the task's
-            flag, UGF; down by unit: the CTA's after its last task, UGC;
+            flag, UGF: down by unit a flag a (pick tile, part) it computed;
             ``RouteShape.down_y``: tagged pairs, no flag)
     down    (``RouteShape.down_y``: ``run_down_y`` -- queue units of the
             shared expert's and the slots' tasks, each pick's bf16
-            contribution to DY as tagged pairs, then a combine polling them;
-            the arithmetic below unchanged)
+            contribution to DY as tagged pairs, then a combine polling them,
+            every CTA an equal range of every task's pairs; the arithmetic
+            below unchanged)
             (320, 16 rows; a CTA's two run together): per expert of U the MXFP4
             x MXFP8 GEMV of its intermediate (x its routing weight -> bf16),
             summed in f32 in each token's top-k order (the reference's sum;
@@ -50,6 +51,8 @@ Stages, with TP4's task counts:
             (``sum_partials``), fp32 -> bf16 -> ``out`` (a token-parallel
             launch: this rank's tokens' rows alone, ``own_view``)
 """
+
+from dataclasses import replace
 
 import flydsl.compiler as flyc
 import flydsl.expr as fx
@@ -66,13 +69,14 @@ from atom.model_ops.deepseek_v41.router import (
     router_x_loads,
 )
 from atom.models.deepseek_v41.mono import moe_plan as mplan
-from atom.models.deepseek_v41.mono.config import MAX_MOE_ROWS
 from atom.models.deepseek_v41.mono.kernels import attn_pre as k1
 
 # helpers the kernel calls are imported by name: FlyDSL keys a build by the
 # source of the same-directory functions it names, never through a module
 from atom.models.deepseek_v41.mono.kernels.attn_pre import (
     TILE,
+    _fp8_step_mfma,
+    _gemv_steps,
     flat_span,
     gemv_fp8_loads,
     gemv_fp8_mfmas,
@@ -88,21 +92,26 @@ from atom.models.deepseek_v41.mono.kernels.attn_pre import (
 from atom.models.deepseek_v41.mono.kernels.debug import mailbox
 from atom.models.deepseek_v41.mono.kernels.dims import (
     ROUTE_COPIES,
-    SHARED_INTER,
+    SORT_NETS,
     UG_PART,
 )
 from atom.models.deepseek_v41.mono.kernels.moe_shape import (
-    SORT_NETS,
     MoeBuild,
     route_shape,
 )
-from atom.models.deepseek_v41.mono.kernels.mx import AMAX_FLOOR
-from atom.models.deepseek_v41.mono.kernels.peer_layout import peer_offsets
-from atom.models.deepseek_v41.mono.kernels.red import acc_sum
-from atom.models.deepseek_v41.mono.kernels.token_par import own_count, own_view
+from atom.models.deepseek_v41.mono.kernels.peer_layout import (
+    WriterGroup,
+    peer_layout,
+    step_epoch,
+    x8_copy_bytes,
+)
+from atom.models.deepseek_v41.mono.kernels.token_par import own_view
 from atom.models.deepseek_v41.mono.sources import SOURCES
 from atom.mono.device import queue, route
+from atom.mono.device.gemv import acc_sum
+from atom.mono.device.lane_max import lane_amax, lane_max
 from atom.mono.device.mx import (
+    AMAX_FLOOR,
     FP4,
     FP8,
     FP8_MAX,
@@ -110,6 +119,7 @@ from atom.mono.device.mx import (
     code_ceil,
     fp4_tile_load,
     mfma_scaled,
+    quantize_fp8_code,
     rcp_pow2,
     scale_index,
 )
@@ -123,9 +133,8 @@ from atom.mono.device.ops import (
     bf16_round,
     bf_hi,
     bf_lo,
-    butterfly,
+    bound,
     fp8_pack4,
-    fresh,
     hw_exp2,
     hw_rcp,
     kernel_symbol,
@@ -134,6 +143,8 @@ from atom.mono.device.ops import (
     launcher,
     ld_f32,
     lds_bytes,
+    pin_s,
+    pin_v,
     popcount,
     readlane,
     row_sum,
@@ -142,15 +153,25 @@ from atom.mono.device.ops import (
     traced,
     uniform,
 )
-from atom.mono.device.ranks import peer_bases, sum_partials
+from atom.mono.device.ranks import group_view, sum_partials
 from atom.mono.device.select import KEY_LEAST, f32_key
 from atom.mono.device.stamps import stamp, stamp_begin, stamp_flush
-from atom.mono.device.sync import Quad, preg, publish
+from atom.mono.device.sync import Quad, preg, publish, shift
 from atom.mono.plan.build_key import key_tuple
-from atom.mono.plan.execution import BLOCKS, LDS_BYTES, THREADS, WAVES, first_task
+from atom.mono.plan.execution import (
+    BLOCKS,
+    LDS_BYTES,
+    THREADS,
+    WAVES,
+    XCDS,
+    first_task,
+)
 from atom.mono.plan.layout import pair_layout
+from atom.mono.plan.shard import own_count
 from atom.mono.plan.trace import enter_stage
 from atom.mono.runtime.abi import KernelAbi
+from atom.mono.runtime.consensus import MonoUnsupported
+from atom.mono.runtime.kernels import builds
 
 HIDDEN = k1.HIDDEN
 # a pick tile is a token tile's MFMA N: ``gather_x8r`` fills one from the other
@@ -164,6 +185,9 @@ DOWN_TASKS = HIDDEN // ROWS  # 320
 # a down unit's hidden block (``down_units``): a wave DOWN_WAVE_TASKS adjacent
 # 16-row tasks (one 32-row scale block), WAVES waves
 DOWN_WAVE_TASKS = 2
+# a down unit's pick tiles at most, a slot's adjacent ones (``down_unit``): a
+# hot expert's w2 rows read once for them, not once a tile
+DOWN_TILE_GROUP = 2
 DOWN_UNIT_BLOCKS = DOWN_TASKS // (WAVES * DOWN_WAVE_TASKS)  # 20
 # (task, slot) scale blocks a down wave holds a round (``stage_down``): 3 took
 # no less time, 4 spills
@@ -181,7 +205,12 @@ TAGS = 256  # mailbox tags (a layer's K1 / K2a / K2b each own one)
 # (``take_down_rank``), the down units (``take_down_unit``). Their own words,
 # not the scratch's: the layer builds of a step lay the scratch out apart, and
 # one build's pairs at another's queue offset start its count past zero.
-QUEUES = ("ugq", "dq", "dnq")
+# the ug and down unit queues an XCD each, down by unit (``ug_xcd_next``,
+# ``down_xcd_next``)
+QUEUES = (
+    "ugq", "dq", "dnq",
+    *(f"ugx{x}" for x in range(XCDS)), *(f"dnx{x}" for x in range(XCDS)),
+)  # fmt: skip
 # a queue's words, TAGS + 1 slots (tag t's at ``queue.tag_offset(t)``): one
 # region a queue, so a launch's three words sit in three cache lines, not one
 # its CTAs' atomics on all three contend for
@@ -211,8 +240,8 @@ TL_POINTS = 1 + len(TL_STAGES)
 ABI = KernelAbi(
     (
         "x", "gate_w", "bias", "w13", "w13_s", "w2", "w2_s", "sgu", "sgu_s", "sw2",
-        "sw2_s", "out", "queue_words", "scratch", "numa_word", "sym", "peers", "rank",
-        "layer", "tl",
+        "sw2_s", "out", "queue_words", "scratch", "numa_word",
+        "sym", "peers", "rank", "layer", "tl",
     )
 )  # fmt: skip
 
@@ -237,7 +266,8 @@ def scratch_layout(key: MoeBuild) -> dict[str, tuple[int, int]]:
         # a pick a row, in the slot order (``RouteShape.order0``)
         "mid": rs.picks * d.mid_words,
         "mids": rs.picks * d.inter // 32,
-        # an ug task's done flag (``stage_ug``)
+        # a (unit, part)'s ug done flag (``moe_plan.ug_flag``): ``stage_ug``'s,
+        # down by unit a by-XCD task's parts' (``ug_part_flags``)
         "ugf": (rs.max_tiles if rs.multi else rs.max_u) * rs.ug_parts,
         # down by unit: each pick's bf16 contribution [pick][HIDDEN] (packed
         # pairs), and a CTA's units-done flag (``down_units``)
@@ -248,8 +278,6 @@ def scratch_layout(key: MoeBuild) -> dict[str, tuple[int, int]]:
         "dy": rs.picks * HIDDEN // 2,
         "sdo": DOWN_TASKS * tokens * ROWS // 2,
         "dnf": BLOCKS,
-        # down by unit: a CTA's ug-tasks-done flag (``down_by_unit``)
-        "ugc": BLOCKS,
     }
     return pair_layout(pairs.items())
 
@@ -285,16 +313,6 @@ def stage_xq(c, t):
 
 
 @traced
-def stage_xq_pushed(c, t):
-    """DP attention: token t another rank's, its row read where the owner
-    pushed it (XG) -- no copy into x, no flag between (``layer_post.push_x``)."""
-    g = fx.min(c["tid"], HIDDEN // 32 - 1)
-    xg = preg(c["sym"], c["peer"]["xg"], "xg")
-    got = c["poll"]([(xg, t * (HIDDEN // 2) + g * 16 + 2 * k, 2) for k in range(8)])
-    xq_quant(c, t, g, [got[i // 2][i % 2] for i in range(16)])
-
-
-@traced
 def xq_quant(c, t, g, words):
     """Token t's group g (16 words of bf16 pairs) as MXFP8: the routed
     experts' and the shared one's (one rule)."""
@@ -320,13 +338,26 @@ def put_mxfp8_group(c, words_mb, codes_mb, t, g, v, amax):
             for h in range(2)
         ]
         words.append(ws)
-    for h in range_constexpr(2):
-        st_dev(
-            fx.Vector.from_elements(words[2 * h] + words[2 * h + 1], fx.Int32),
-            c[words_mb].value,
-            t * X8_WORDS + g * 8 + 4 * h,
-        )
-    st_dev(fx.Int32(code), c[codes_mb].value, t * (HIDDEN // 32) + g)
+    # DP attention: every rank's copy, the CTA's order (``x8_dispatch``), else
+    # this launch's
+    if const_expr("x8_dst" in c):
+        dsts = [c["x8_dst"](k) for k in range(c["d"].ranks)]
+    else:
+        dsts = [(c[words_mb], c[codes_mb])]
+    for w_at, c_at in dsts:
+        for h in range_constexpr(2):
+            st_hand_off(
+                fx.Vector.from_elements(words[2 * h] + words[2 * h + 1], fx.Int32),
+                w_at,
+                t * X8_WORDS + g * 8 + 4 * h,
+            )
+        st_hand_off(fx.Int32(code), c_at, t * (HIDDEN // 32) + g)
+
+
+def st_hand_off(v, at, i):
+    """Word ``i`` of region ``at`` stored for a reader past the flag that
+    follows, at the region's scope (``Addr.cache_modifier``)."""
+    bo.buffer_store(v, rsrc(at.base), at.at(i), cache_modifier=at.cache_modifier)
 
 
 # ---------------------------------------------------------------- router
@@ -525,52 +556,61 @@ def stage_route(c, t):
     experts, topk = c["rs"].experts, c["rs"].topk
     route_scores(c, t)
     gpu.barrier()
-    if wave == 0:
+    # a scalar branch: the rounds' whole-wave max needs wave 0 whole
+    if uniform(wave) == 0:
         ept = experts // 64
-        # integer order keys: an integer max takes its DPP operand in
-        # the one instruction, the f32 maximum needs a DPP move before it
+        # a lane's keys sorted with their experts only: each winner's
+        # unbiased score is read back from LDS by its expert at the end
         vals = [f32_key(fx.ptr_load(red + (lane + 64 * i))) for i in range(ept)]
-        orig = [fx.ptr_load(red + (experts + lane + 64 * i)) for i in range(ept)]
         idxs = [fx.Int32(lane + 64 * i) for i in range(ept)]
         for p, q in c["rs"].sort_net:
             sw = vals[p] < vals[q]
             vals[p], vals[q] = sw.select(vals[q], vals[p]), sw.select(vals[p], vals[q])
-            orig[p], orig[q] = sw.select(orig[q], orig[p]), sw.select(orig[p], orig[q])
             idxs[p], idxs[q] = sw.select(idxs[q], idxs[p]), sw.select(idxs[p], idxs[q])
-        # round k's winner (expert, unbiased score) read off the winning lane
-        # (the lowest lane holding the wave's max), which then pops its head:
-        # a round reads every lane's head only.
+        # round k's winner read off the winning lane (the lowest lane holding
+        # the wave's max), which then pops its head: a round reads every
+        # lane's head only.
         # A lane whose list runs out (ept < topk: the draft's 2 a lane, top 3)
         # takes KEY_LEAST, below every score's key: 64 ept >= topk, so a live
         # entry wins every round
         assert 64 * ept >= topk
-        ids, ws = [], []
+        ids = []
         for k in range_constexpr(topk):
-            best = butterfly(vals[0], (32, 16, 8, 4, 2, 1), fx.max)
+            best = lane_max(vals[0])
             win = fx.Int32(fmath.cttz(ballot(vals[0] == best)))
             ids.append(readlane(idxs[0], win))
-            ws.append(readlane(orig[0], win))
             popped = lane == win
             # only the entries a later round can still reach
             reach = min(ept, topk - k)
             for j in range_constexpr(reach - 1):
                 vals[j] = popped.select(vals[j + 1], vals[j])
                 idxs[j] = popped.select(idxs[j + 1], idxs[j])
-                orig[j] = popped.select(orig[j + 1], orig[j])
             if const_expr(reach == ept):
                 vals[ept - 1] = popped.select(fx.Int32(KEY_LEAST), vals[ept - 1])
+        my_id = ids[0]
+        for k in range_constexpr(1, topk):
+            my_id = (lane == k).select(ids[k], my_id)
+        # lane k's winner's unbiased score (``route_scores``' LDS, NaN as 0),
+        # the k winners' summed in top-k order
+        my_w = fx.Float32(fx.ptr_load(red + (experts + my_id)))
         total = fx.Float32(0.0)
         for k in range_constexpr(topk):
-            total = total + ws[k]
-        my_id, my_w = ids[0], ws[0]
-        for k in range_constexpr(1, topk):
-            mine = lane == k
-            my_id, my_w = mine.select(ids[k], my_id), mine.select(ws[k], my_w)
+            total = total + readlane(my_w, k)
         scale = fx.Float32(SCALE) / fx.max(total, fx.Float32(1e-20))
+        if const_expr("pad_row" in c):
+            # a pad row of this rank's step (its own row t under DP attention,
+            # else the step's row ``route_t0`` + t): routed to no rank's
+            # experts (``picks_masked``), so it reads none of their weights
+            # and its routed sum is 0
+            row = t if const_expr(c["rs"].dpa) else plus(c["route_t0"], t)
+            my_id = c["pad_row"](row).select(fx.Int32(experts), my_id)
         if lane < topk:
             # token t of the routed rows is the step's row ``route_t0`` + t
             tg = plus(c["route_t0"], t)
             for dst in c["route_dsts"]:
+                # one rank's 2 x ROUTE_COPIES pairs: its base read and its
+                # resource built once (``ops.bound``)
+                dst = replace(dst, base=bound(dst.base))
                 for r in range_constexpr(ROUTE_COPIES):
                     at = (r * c["route_rows"] + tg) * 2 * topk + lane
                     c["put"](dst, at, my_id)
@@ -578,8 +618,66 @@ def stage_route(c, t):
     gpu.barrier()
 
 
-@traced
+# a step's picks at most for ``load_route_wave``: one a lane of wave 0
+WAVE_ROUTE_PICKS = 64
+
+
+def wave_route(rs) -> bool:
+    """Whether ``load_route`` builds the table on wave 0 (``load_route_wave``):
+    every pick a lane of one wave, under TP (no expert parallel)."""
+    return rs.ep == 1 and rs.picks <= WAVE_ROUTE_PICKS
+
+
 def load_route(c, tab):
+    """The route table in LDS ``tab`` (``RouteShape``): ``load_route_wave`` for
+    a step's picks a lane of one wave, else ``load_route_bitmaps``. Both lay
+    out the same words the kernel reads."""
+    if const_expr(wave_route(c["rs"])):
+        load_route_wave(c, tab)
+    else:
+        load_route_bitmaps(c, tab)
+
+
+@traced
+def load_route_wave(c, tab):
+    """``load_route_bitmaps``' table for a step's picks a lane of wave 0
+    (``wave_route``), with one barrier: wave 0 polls the picks' ids, a pick a
+    lane, wave 1 their weights (every route word in one batch, as there), and
+    wave 0 alone lays out the rest from its lanes (``route.wave_route_table``);
+    the token bitmaps are read by ``load_route_bitmaps`` alone, and not
+    written."""
+    s, wave = c["S"], c["wave"]
+    # tid and lane afresh: the lane masks and addresses built on them stay
+    # here, not hoisted out of the ug loop into registers held across stages
+    tid = pin_v(c["tid"])
+    lane = tid & 63
+    rs = c["rs"]
+    topk = rs.topk
+    n = s * topk
+    assert wave_route(rs) and 2 * WAVE_ROUTE_PICKS <= THREADS
+    # thread tid's route word: wave 0 lane p pick p's id, wave 1 lane p its
+    # weight (a lane past the picks the last pick's); past wave 1 the last
+    # word, re-read and not stored (``load_route_bitmaps``' poll's)
+    pk = fx.min(lane, n - 1)
+    word = pk // topk * (2 * topk) + pk % topk
+    word = (tid < 64).select(word, (tid < 128).select(word + topk, fx.Int32(2 * n - 1)))
+    copy_at = c["bid"] % ROUTE_COPIES * (2 * n)
+    got = c["poll"]([(c["route_src"], copy_at + word, 1)])
+    if (tid < 128) & (lane < n):
+        fx.ptr_store(got[0][0], tab + word)
+    if wave == 0:
+        # a pick of an expert here (``is_local`` where ``picks_masked``: a pad
+        # row's routes to none, ``stage_route``), as ``load_route_bitmaps``
+        # takes them; the others enter no slot
+        mine = lane < n
+        if const_expr(picks_masked(c)):
+            mine = mine & is_local(c, got[0][0])
+        route.wave_route_table(got[0][0], mine, lane, n, rs, tab, mplan.pick_tiles)
+    gpu.barrier()
+
+
+@traced
+def load_route_bitmaps(c, tab):
     """Every token's (ids, weights) into LDS ``tab``, then the union U of the ids
     (ascending): tab[2 S topk ..] = |U|, the experts of U, each (t, k)'s slot in
     U, each expert's slot, the picks in slot order (a slot's ascending) and each
@@ -607,9 +705,9 @@ def load_route(c, tab):
     for i in range_constexpr(len(idxs)):
         if idxs[i] < 2 * n:
             fx.ptr_store(got[i][0], tab + idxs[i])
-    for pas in range_constexpr(0, mw * experts, THREADS):
+    for pas in range_constexpr(0, mw * rs.local_experts, THREADS):
         idx = plus(pas, tid)
-        if idx < mw * experts:
+        if idx < mw * rs.local_experts:
             fx.ptr_store(fx.Int32(0), tab + (rs.mask0 + idx))
     gpu.barrier()
     # a pick a thread, past THREADS picks a pass each
@@ -619,9 +717,9 @@ def load_route(c, tab):
             t = pick // topk
             eid = fx.ptr_load(tab + (t * 2 * topk + pick % topk))
             # expert parallel: another rank's experts keep an empty bitmap, so
-            # they never enter U and their picks no slot
-            if const_expr(rs.ep == 1) or is_local(c, eid):
-                mark_pick(tab, rs, t, eid)
+            # they never enter U and their picks no slot; nor a pad row's
+            if const_expr(not picks_masked(c)) or is_local(c, eid):
+                mark_pick(tab, rs, t, local_expert(c, eid))
     gpu.barrier()
     base = 2 * n
     # a chunk of 64 experts a wave (wave 0 alone through 6 chunks in series
@@ -634,8 +732,7 @@ def load_route(c, tab):
     e = lane + 64 * fx.min(wave, chunks - 1)
     count = fx.Int32(0)
     for w in range_constexpr(mw):
-        word = fx.ptr_load(tab + (rs.mask0 + e * mw + w))
-        count = count + popcount(word)
+        count = count + popcount(expert_mask_word(c, tab, e, w))
     ball = ballot(count != 0)
     # this chunk's inclusive prefixes, lanes ascending: picks, and pick tiles
     incl = lane_prefix(count, lane)
@@ -654,7 +751,7 @@ def load_route(c, tab):
     n_u, first, tile0 = below_c
     slot = n_u + lanes_below(ball, lane)
     # e afresh: hoisted, its address held a VGPR across the prefix sums (spill)
-    e_at = fresh(e)
+    e_at = pin_v(e)
     if wave < chunks:
         fx.ptr_store(slot, tab + (rs.expert_slot0 + e_at))
         if count != 0:
@@ -681,14 +778,27 @@ def load_route(c, tab):
         if pick < n:
             t = pick // topk
             eid = fx.ptr_load(tab + (t * 2 * topk + pick % topk))
-            if const_expr(rs.ep == 1) or is_local(c, eid):
+            if const_expr(not picks_masked(c)) or is_local(c, eid):
                 place_pick(c, tab, pick, t, eid)
     gpu.barrier()
 
 
-def mark_pick(tab, rs, t, eid):
-    """Token t into expert eid's token bitmap (``load_route``)."""
-    route.mark_token(tab + rs.mask0, rs.mask_words, eid, t)
+def mark_pick(tab, rs, t, le):
+    """Token t into the bitmap of the rank's expert ``le`` (its local index,
+    ``load_route``)."""
+    route.mark_token(tab + rs.mask0, rs.mask_words, le, t)
+
+
+def expert_mask_word(c, tab, e, w):
+    """Word w of routed expert e's token bitmap: none for another rank's
+    (expert parallel), whose index is clamped onto a held one, then
+    selected away."""
+    rs = c["rs"]
+    if const_expr(rs.ep == 1):
+        return fx.ptr_load(tab + (rs.mask0 + e * rs.mask_words + w))
+    le = fx.max(fx.min(e - c["e0"], rs.local_experts - 1), 0)
+    word = fx.ptr_load(tab + (rs.mask0 + le * rs.mask_words + w))
+    return is_local(c, e).select(word, fx.Int32(0))
 
 
 @traced
@@ -699,7 +809,7 @@ def place_pick(c, tab, tid, t, eid):
     slot = fx.ptr_load(tab + (rs.expert_slot0 + eid))
     fx.ptr_store(slot, tab + (2 * rs.picks + 1 + rs.max_u + tid))
     # the tokens below t that picked this expert: the picks before tid in it
-    rank = route.tokens_below(tab + rs.mask0, rs.mask_words, eid, t)
+    rank = route.tokens_below(tab + rs.mask0, rs.mask_words, local_expert(c, eid), t)
     pos = fx.ptr_load(tab + (rs.first0 + slot)) + rank
     fx.ptr_store(tid, tab + (rs.order0 + pos))
 
@@ -711,9 +821,17 @@ def local_expert(c, e):
 
 
 def is_local(c, eid):
-    """Whether routed expert ``eid`` is this rank's (expert parallel)."""
+    """Whether routed expert ``eid`` is this rank's (expert parallel; a pad
+    row's ``experts`` no rank's, ``stage_route``): the one test of a pick
+    that enters U (``load_route``) and of one a combine sums."""
     e0 = c["e0"]
     return (eid >= e0) & (eid < e0 + c["rs"].local_experts)
+
+
+def picks_masked(c) -> bool:
+    """Whether some picks have no expert here (``is_local``): expert parallel,
+    or pad rows routed to none (``pad_row``)."""
+    return c["rs"].ep > 1 or "pad_row" in c
 
 
 def lane_prefix(v, lane):
@@ -817,16 +935,26 @@ def gemv_fp4_pair(c, w, ws, e, n_rows, k, rg0, ks, xl, xsl, scale_cols, col):
     rounds = ug_rounds(k, ks, slices)
     accs = [fx.Vector.filled(4, 0.0, fx.Float32) for _ in range(2)]
     # rounds whose loads are in flight past the one computing: a quarter's
-    # 2-step rounds two (the draft's 20 rows: -0.5 us)
-    ahead = slices // 2
+    # 2-step rounds two; one slice's 8-step rounds one, as halves'
+    ahead = max(1, slices // 2)
     ops = [
         fp4_pair_loads(c, w, ws, e, n_rows, k, rg0, scale_cols, *rounds[q])
         for q in range(min(ahead, len(rounds)))
     ]
+    # halves: the next round's loads issued before this one computes (its
+    # 4-step rounds keep two in flight in one 8-step round's registers)
+    early = slices == 2
     for r in range_constexpr(len(rounds)):
         sc0, st0, n, sc_steps = rounds[r]
         sv, avs = ops[r]
-        fx.ptr_store(sv, sl + lane * (sc_steps // 2))
+        if const_expr(early and r + ahead < len(rounds)):
+            ops.append(
+                fp4_pair_loads(
+                    c, w, ws, e, n_rows, k, rg0, scale_cols, *rounds[r + ahead]
+                )
+            )
+        if const_expr(sc_steps > 0):
+            fx.ptr_store(sv, sl + lane * (sc_steps // 2))
         sas = [
             [
                 lds_u8(
@@ -841,7 +969,7 @@ def gemv_fp4_pair(c, w, ws, e, n_rows, k, rg0, ks, xl, xsl, scale_cols, col):
             for t in range(2)
         ]
         accs = fp4_pair_mfma(c, k, xl, xsl, st0, n, avs, sas, accs, col)
-        if const_expr(r + ahead < len(rounds)):
+        if const_expr(not early and r + ahead < len(rounds)):
             ops.append(
                 fp4_pair_loads(
                     c, w, ws, e, n_rows, k, rg0, scale_cols, *rounds[r + ahead]
@@ -858,15 +986,22 @@ def ug_rounds(k, ks, slices):
     Halves: the 8-step scale blocks 2 r + ks, the odd block left split 4 + 4,
     so both run k / 256 steps. Quarters: steps 8 i + 2 ks, + 1 of each block
     i, a round loading only their scales (the shuffled layout keeps 2 steps'
-    together: a dword a lane, where the whole block was 4)."""
+    together: a dword a lane, where the whole block was 4). One slice (an ug
+    task of 4 groups: 8 waves, a (group, half) each): every block a round."""
     blocks = k // 128 // 8
     if slices == 4:
         return [(fx.Int32(8 * i) + ks * 2,) * 2 + (2, 2) for i in range(blocks)]
+    if slices == 1:
+        # one slice: every 8-step scale block a round
+        return [(fx.Int32(8 * i),) * 2 + (8, 8) for i in range(blocks)]
     assert slices == 2
-    rounds = [
-        (fx.Int32(16 * r) + ks * 8, fx.Int32(16 * r) + ks * 8, 8, 8)
-        for r in range(blocks // 2)
-    ]
+    # a block's 8 steps in two 4-step rounds, the first loading the block's
+    # scales (``gemv_fp4_pair`` issues a round's loads before the one before
+    # it computes: two 4-step rounds' weights live, as one 8-step round's)
+    rounds = []
+    for r in range(blocks // 2):
+        b0 = fx.Int32(16 * r) + ks * 8
+        rounds += [(b0, b0, 4, 8), (b0, b0 + 4, 4, 0)]
     if blocks % 2:
         last = (blocks - 1) * 8
         rounds.append((fx.Int32(last), fx.Int32(last) + ks * 4, 4, 8))
@@ -878,18 +1013,28 @@ def fp4_pair_loads(c, w, ws, e, n_rows, k, rg0, scale_cols, sc0, st0, n, sc_step
     sc_steps (of the tiles' 32-row block: 128 bytes a step, sc_steps / 2 dwords
     a lane) and both tiles' weight operands of steps st0 .. st0 + n. Loads
     only."""
-    lane = c["lane"]
+    # a round without scales (``ug_rounds``' halves: its block's first loaded them)
+    sv = (
+        fp4_pair_scales(c, ws, e, n_rows, rg0, scale_cols, sc0, sc_steps)
+        if sc_steps
+        else None
+    )
+    return sv, [fp4_tile_weights(c, w, e, n_rows, k, rg0 + t, st0, n) for t in range(2)]
+
+
+def fp4_pair_scales(c, ws, e, n_rows, rg0, scale_cols, sc0, sc_steps):
+    """The scales of steps sc0 .. sc0 + sc_steps of tiles rg0, rg0 + 1's
+    32-row block (``fp4_pair_loads``'): sc_steps / 2 dwords a lane."""
     block = (e * n_rows + rg0 * 16) // 32 * (scale_cols * 8)
     words = sc_steps // 2
     sv = bo.buffer_load(
         rsrc(ws),
-        block + 32 * sc0 + lane * words,
+        block + 32 * sc0 + c["lane"] * words,
         vec_width=words,
         dtype=T.i32,
         cache_modifier=CM_NT,
     )
-    sv = fx.Vector(sv) if words > 1 else fx.Int32(sv)
-    return sv, [fp4_tile_weights(c, w, e, n_rows, k, rg0 + t, st0, n) for t in range(2)]
+    return fx.Vector(sv) if words > 1 else fx.Int32(sv)
 
 
 def scale_block_loads(c, ws, first_row, scale_cols):
@@ -1039,6 +1184,94 @@ def take_ug_task(c):
     return take_launch_queue(c, "ugq")
 
 
+# past one token tile, down by unit: the ug tasks numbered part-major (run of
+# parts, then pick tile), in XCDS contiguous ranges, range x taken by the CTAs
+# of XCD x from its own queue (``ugx<x>``): an XCD reads its parts' w13 rows
+# alone, a hot slot's tiles rereading them from its L2, not from HBM / MALL; a
+# CTA past its range does not take the other XCDs'. The down units likewise,
+# numbered block-major (hidden block, then pick tile: an XCD reads its blocks'
+# w2 rows alone), in XCDS ranges (``down_units``). Each XCD takes its range
+# tile by tile (``moe_plan.tile_major``), so the tiles complete in order and a
+# down unit waits only on its tile's ug flags (``moe_plan.unit_flags``), not on
+# every CTA's ug. An XCD's first round placed (task bid / XCDS), the rest from
+# its queue (``moe_plan.XCD_CTAS`` a round)
+# by XCD, an ug task's adjacent parts of one pick tile, its x gathered once
+# (from uncached X8D: once a part cost the hot rank's ug)
+UG_XCD_PARTS = 2
+
+
+def step_tiles(c):
+    """The step's pick tiles (the route table in LDS; within one token tile
+    its slots, ``RouteShape.tile_first``); wave-uniform."""
+    rs = c["rs"]
+    return uniform(rs.tile_first(c["tab"], rs.n_union(c["tab"], c["S"])))
+
+
+def ug_xcd_parts(rs) -> int:
+    """By XCD, an ug task's adjacent parts of its pick tile: the tile's x
+    gathered once for them (``ug_tile_run``), one where they do not divide
+    the parts."""
+    return UG_XCD_PARTS if rs.ug_parts % UG_XCD_PARTS == 0 else 1
+
+
+def ug_xcd_range(c, xcd):
+    """XCD ``xcd``'s part-major ug tasks: (first, count). Re-derived a task:
+    held through the task loop they pushed the K2's long-lived values out
+    (spills)."""
+    rs = c["rs"]
+    return mplan.xcd_range(step_tiles(c) * (rs.ug_parts // ug_xcd_parts(rs)), xcd)
+
+
+def ug_xcd_tasks(c, xcd):
+    """XCD ``xcd``'s ug queue length (``moe_plan.xcd_tasks``)."""
+    return mplan.xcd_tasks(ug_xcd_range(c, xcd)[1], ug_xcd_parts(c["rs"]))
+
+
+@traced
+def ug_xcd_next(c, j):
+    """This CTA's XCD's ug task j: its j-th run taken tile by tile
+    (``moe_plan.tile_major``; a run's number ``ug_tile_coords``), whole, or
+    one part of a tail run (``moe_plan.xcd_task``), then the flags of the
+    parts it computed; then the XCD's next past the placed first round."""
+    rs = c["rs"]
+    xcd = c["bid"] % XCDS
+    lo, runs = ug_xcd_range(c, xcd)
+    p = ug_xcd_parts(rs)
+    run, off, whole = mplan.xcd_task(j, runs, p)
+    task = mplan.tile_major(run, lo, runs, step_tiles(c))
+    ug_tile_run(c, task, off, whole)
+    tile, part = ug_tile_coords(c, task)
+    ug_part_flags(c, tile, mplan.run_parts(part, off, whole, p))
+    return take_xcd_queue(c, "ugx", xcd) + mplan.XCD_CTAS
+
+
+@traced
+def ug_part_flags(c, tile, parts):
+    """The UGF pairs of ``tile``'s ``parts`` (``moe_plan.run_parts``: those
+    live), once every wave's MID stores of them drained: a down unit of the
+    tile waits on them (``down_unit_lead``)."""
+    rs = c["rs"]
+    rocdl.s_waitcnt(vmcnt=0)
+    gpu.barrier()
+    if c["tid"] == 0:
+        c["put"](c["ugf"], mplan.ug_flag(tile, parts[0][0], rs.ug_parts), 1)
+        for k in range_constexpr(1, len(parts)):
+            if parts[k][1]:
+                c["put"](c["ugf"], mplan.ug_flag(tile, parts[k][0], rs.ug_parts), 1)
+
+
+@traced
+def take_xcd_queue(c, prefix, xcd):
+    """XCD ``xcd``'s word of queue ``prefix`` (``ugx`` / ``dnx``: one a XCD)
+    this launch, for the whole CTA."""
+    at = c["args"]["queue_words"] + fx.Int64(
+        (QUEUES.index(f"{prefix}0") + xcd) * QUEUE_REGION
+    )
+    return uniform(
+        queue.take_shared(queue.word(at), c["tab"] + c["rs"].queue0, c["tid"])
+    )
+
+
 def take_launch_queue(c, name):
     """This launch's word of queue ``name`` (``QUEUES``, from the launch's
     ``queue_words``: ``queue_offset``), taken for the whole CTA."""
@@ -1065,6 +1298,7 @@ def stage_ug(c, task):
         count = c["rs"].slot_first(tab, u + 1) - first
         pick = c["rs"].pick_at(tab, first + fx.min(lane % 16, count - 1))
         ug_pass(c, e, task % ug_parts * rs.ug_groups, first, count, pick // rs.topk)
+        # (its flag: the slot's tile, ``moe_plan.ug_flag``)
         if const_expr(not rs.down_y):
             publish(c["put"], c["ugf"], task, 1, tid == 0)
     gpu.barrier()
@@ -1104,16 +1338,27 @@ def pairwise_sum(vs):
     return vs[0]
 
 
+def ug_tile_coords(c, task):
+    """Past one token tile, ug task ``task``'s (pick tile, part): down by unit
+    by XCD, part-major over every pick tile, else tile-major."""
+    rs = c["rs"]
+    if const_expr(down_by_unit(rs)):
+        # a task UG_XCD_PARTS adjacent parts of its tile (``ug_tile_run``)
+        n_tiles = step_tiles(c)
+        run = uniform(task) // n_tiles
+        return uniform(task) - run * n_tiles, run * ug_xcd_parts(rs)
+    return task // rs.ug_parts, task % rs.ug_parts
+
+
 def ug_tile_task(c, task):
     """Past one token tile, ug task ``task``: its slot's expert, its first
     group, and its pick tile's first pick and the picks from it."""
     tab, rs, s = c["tab"], c["rs"], c["S"]
-    ug_parts = rs.ug_parts
-    tile = task // ug_parts
+    tile, part = ug_tile_coords(c, task)
     u = rs.tile_slot(tab, tile)
     first = mplan.tile_pick0(rs.slot_first(tab, u), tile, rs.tile_first(tab, u))
     count = rs.slot_first(tab, u + 1) - first
-    return rs.union_expert(tab, s, u), task % ug_parts * rs.ug_groups, first, count
+    return rs.union_expert(tab, s, u), part * rs.ug_groups, first, count
 
 
 @traced
@@ -1131,20 +1376,37 @@ def stage_ug_tile(c, task, total):
 
 
 @traced
-def ug_tile_run(c, task):
-    """Past one token tile, ug task ``task``'s pass (and its flag)."""
+def ug_tile_run(c, task, off=0, whole=True):
+    """Past one token tile, ug task ``task``'s passes (``moe_plan.run_parts``):
+    by XCD its run's parts on one x, or (not ``whole``) its part ``off``
+    alone (``ug_xcd_next``); else its one part (and its flag). The x a
+    column reads: its pick's token's row resident in LDS
+    (``ug_x_resident``), else its pick's row gathered once for the passes."""
     tid, lane, rs = c["tid"], c["lane"], c["rs"]
     e, part0, first, count = ug_tile_task(c, task)
     if const_expr(ug_x_resident(c["S"], rs.own_routes)):
-        # every token's row in LDS (``run_ug``): a column reads its pick's
-        pick = rs.pick_at(c["tab"], first + fx.min(lane % 16, count - 1))
-        ug_pass(c, e, part0, first, count, pick // rs.topk)
+        tok = rs.pick_at(c["tab"], first + fx.min(lane % 16, count - 1)) // rs.topk
+
+        def col():
+            return tok
+
     else:
         gather_x8r(c, first, count)
-        ug_pass(c, e, part0, first, count, fx.min(lane % 16, count - 1))
+
+        def col():
+            # (formed at each pass, as before the passes were one loop: the
+            # same code for the builds without resident x)
+            return fx.min(lane % 16, count - 1)
+
+    n = ug_xcd_parts(rs) if down_by_unit(rs) else 1
+    passes = mplan.run_parts(part0, off, whole, n, rs.ug_groups)
+    ug_pass(c, e, passes[0][0], first, count, col())
+    for k in range_constexpr(1, n):
+        if passes[k][1]:
+            ug_pass(c, e, passes[k][0], first, count, col())
     if const_expr(not down_by_unit(rs) and not rs.down_y):
         # the epilogue's MID stores done before the task's flag (down by unit:
-        # the CTA's flag after its last task, ``run_moe``)
+        # ``ug_xcd_next``'s, a flag a part)
         rocdl.s_waitcnt(vmcnt=0)
         gpu.barrier()
         if tid == 0:
@@ -1204,8 +1466,10 @@ def load_x8_rows(
     the first ``live`` lanes wait on their token's X8RDY, then plain 16-byte
     loads (half the bytes of the tagged pairs a poll would read). ``code_bytes``:
     the codes a byte each, ``UG_CODE_ROW`` bytes a row (``ug_x_resident``),
-    else a word each at the ``lds_row`` stride."""
-    tid = c["tid"]
+    else a word each at the ``lds_row`` stride. The thread id afresh: its
+    rows' LDS addresses depend on it alone, and LLVM held them all through
+    the ug task loop (with ``ug_x_phase``'s too: spills)."""
+    tid = pin_v(c["tid"])
     if tid < rows:
         c["poll"]([(c["x8rdy"], token_of(fx.min(tid, live - 1)), 1)])
     gpu.barrier()
@@ -1218,8 +1482,8 @@ def load_x8_rows(
             if (q < rows * quads) & (row < live):
                 v = fx.Vector(
                     bo.buffer_load(
-                        rsrc(c[mb].value),
-                        token_of(row) * width + q % quads * 4,
+                        rsrc(c[mb].base),
+                        c[mb].at(token_of(row) * width + q % quads * 4),
                         vec_width=4,
                         dtype=T.i32,
                         cache_modifier=CM_DEV,
@@ -1230,6 +1494,126 @@ def load_x8_rows(
                     fx.ptr_store(word, dst + (row * (UG_CODE_ROW // 4) + q % quads))
                 else:
                     fx.ptr_store(v, dst + (row * lds_row(width) + q % quads * 4))
+    gpu.barrier()
+
+
+@traced
+def await_x8_rows(c, token_of, live, rows=TILE):
+    """``load_x8_rows``' wait alone: the first ``live`` lanes on their
+    token's X8RDY, then a barrier."""
+    tid = c["tid"]
+    if tid < rows:
+        c["poll"]([(c["x8rdy"], token_of(fx.min(tid, live - 1)), 1)])
+    gpu.barrier()
+
+
+# a masked lane's load at word STALE_WORD of a STALE_RECORDS-byte record: out
+# of range, so no memory access and zeros (``x8_row_loads``)
+STALE_RECORDS = 1 << 30
+STALE_WORD = (1 << 29) - 4
+assert STALE_WORD * 4 >= STALE_RECORDS
+
+
+def x8_row_loads(c, planes, token_of, live):
+    """``load_x8_rows``' loads alone, past its wait (``await_x8_rows``), of
+    rows j < ``live`` (a Python int, <= TILE) of each plane (scratch region,
+    words a row, LDS rows): every one issued, nothing waiting on them ->
+    their values (``x8_row_stores``). Unpredicated, so all issue before a
+    store waits (``load_x8_rows`` loads and stores in one branch a quad): a
+    lane past the rows is masked out of range (``STALE_WORD``: zeros, no
+    memory access)."""
+    assert isinstance(live, int) and 0 < live <= TILE
+    tid = c["tid"]
+    held = []
+    for mb, width, _ in planes:
+        quads = width // 4
+        res = rsrc(c[mb].value, STALE_RECORDS)
+        for i in range_constexpr(-(-live * quads // THREADS)):
+            q = tid + THREADS * i
+            at = token_of(q // quads) * width + q % quads * 4
+            if const_expr((i + 1) * THREADS > live * quads):
+                at = (q < live * quads).select(at, fx.Int32(STALE_WORD))
+            held.append(
+                fx.Vector(
+                    bo.buffer_load(
+                        res, at, vec_width=4, dtype=T.i32, cache_modifier=CM_DEV
+                    )
+                )
+            )
+    return held
+
+
+def x8_row_stores(c, held, planes, live):
+    """``x8_row_loads``' values into LDS rows j < ``live`` of each plane
+    (``load_x8_rows``' layout); no barrier."""
+    tid = c["tid"]
+    k = 0
+    for _, width, dst in planes:
+        quads = width // 4
+        for i in range_constexpr(-(-live * quads // THREADS)):
+            q = tid + THREADS * i
+            at = dst + (q // quads * lds_row(width) + q % quads * 4)
+            if const_expr((i + 1) * THREADS > live * quads):
+                put_lds_live(at, held[k], q < live * quads)
+            else:
+                fx.ptr_store(held[k], at)
+            k += 1
+    assert k == len(held)
+
+
+# x8 words a wave's LDS DMA instruction moves: 16 B a lane
+X8_DMA_WORDS = 64 * 4
+
+
+def x8_row_dma(c, words_mb, xl, live):
+    """Scratch ``words_mb``'s MXFP8 words of rows j < ``live`` (a Python int,
+    tokens 0 ..) straight into LDS rows j of ``xl`` (``load_x8_rows``'
+    layout) by LDS DMA: no VGPRs, counted by vmcnt, so a caller waits
+    (``s_waitcnt vmcnt``, a barrier) before reading them. An instruction a
+    wave moves a row's ``X8_DMA_WORDS`` (contiguous in LDS: a row's pad
+    follows its last), chunk ch -- row ch // per_row, words X8_DMA_WORDS
+    (ch % per_row) .. -- on wave ch % WAVES; a wave past the last chunk
+    moves it again (the same bytes to the same place). Past its wait
+    (``await_x8_rows``); the wave an SGPR (``run_moe``'s ug context)."""
+    assert isinstance(live, int) and 0 < live <= TILE
+    per_row = X8_WORDS // X8_DMA_WORDS
+    assert per_row * X8_DMA_WORDS == X8_WORDS
+    n = live * per_row
+    wave, lane = c["wave"], c["lane"]
+    res = rsrc(c[words_mb].value)
+    for i in range_constexpr(-(-n // WAVES)):
+        ch = wave + WAVES * i
+        if const_expr((i + 1) * WAVES > n):
+            ch = fx.min(ch, n - 1)
+        row, j = ch // per_row, ch % per_row
+        rocdl.raw_ptr_buffer_load_lds(
+            res,
+            fx.to_llvm_ptr(xl + (row * lds_row(X8_WORDS) + j * X8_DMA_WORDS)),
+            16,
+            lane * 16,
+            (row * X8_WORDS + j * X8_DMA_WORDS) * 4,
+            0,
+            CM_DEV,
+        )
+
+
+def stage_x8_rows(c, live):
+    """One token tile's x rows j < ``live`` (tokens 0 ..) into the ug stage's
+    LDS rows (``c["xl"]`` / ``c["xsl"]``), past their wait
+    (``await_x8_rows``): every load issued at once -- the codes' into VGPRs,
+    the words' by LDS DMA -- the codes stored, then every load waited for and
+    a barrier. ``load_x8_rows`` loads and stores in one branch a quad: a load
+    waits for the one before it. Their address math from opaque copies of
+    the thread and wave ids (``pin_v`` / ``pin_s``), so LLVM computes it here: hoisted out
+    of the ug loop, the DMA's M0 / soffset SGPRs stayed live through the
+    kernel and pushed a TP 8 layer_post build into scratch."""
+    tid = pin_v(c["tid"])
+    c = {**c, "tid": tid, "lane": tid & 63, "wave": pin_s(c["wave"])}
+    codes = (("x8s", HIDDEN // 32, c["xsl"]),)
+    held = x8_row_loads(c, codes, lambda j: j, live)
+    x8_row_dma(c, "x8", c["xl"], live)
+    x8_row_stores(c, held, codes, live)
+    rocdl.s_waitcnt(vmcnt=0)
     gpu.barrier()
 
 
@@ -1279,11 +1663,8 @@ def ug_epilogue(c, part0, idx, first, count):
         # quant (fused_mx_quant_moe_sort) makes it MXFP8: amax floored
         # AMAX_FLOOR, the ceil code, x / scale clamped, RNE
         v = bf16_round(gc * sig * uc)
-        amax = fx.max(
-            butterfly(abs(v), (1, 2, 4, 8, 16), fx.max), fx.Float32(AMAX_FLOOR)
-        )
-        code = code_ceil(amax * fx.Float32(1.0 / FP8_MAX))
-        q8 = clamp_fp8(v * rcp_pow2(code))
+        code, inv = quantize_fp8_code(lane_amax(abs(v), 32))
+        q8 = clamp_fp8(v * inv)
         nb = [
             lane_gather(q8.bitcast(fx.Int32), fx.min(lane + q, 63)).bitcast(fx.Float32)
             for q in range(1, 4)
@@ -1301,9 +1682,9 @@ def ug_epilogue(c, part0, idx, first, count):
                 c["put"](c["mids"], mid_code_index(d, row, part), code)
         else:
             if (i % 4 == 0) & (t < count):
-                st_dev(word, c["mid"].value, at)
+                st_dev(word, c["mid"].base, c["mid"].at(at))
             if (i == 0) & (t < count):
-                st_dev(code, c["mids"].value, mid_code_index(d, row, part))
+                st_dev(code, c["mids"].base, c["mids"].at(mid_code_index(d, row, part)))
 
 
 # ---------------------------------------------------------------- down
@@ -1325,9 +1706,8 @@ def stage_down(c, tasks):
     # before the routed results, which a CTA mostly waits on here; after the
     # rounds it sat on the path past the last ug task
     down_shared(c, tasks)
-    if const_expr(down_parts(d) > 1):
-        stage_down_parts(c, tasks, nu, sl, sw, slots, per_round)
-        return
+    # (K in parts: down by unit, ``down_by_unit``; here K is one pass)
+    assert down_parts(d) == 1
     for rnd in range(0, (nu + per_round - 1) // per_round, 1):
         # the round's slots of U (wave, wave + WAVES, ...), every load of them
         # and of every task in flight before the first wait: the weights and
@@ -1382,27 +1762,30 @@ def down_finish(c, tasks):
 
 
 def down_by_unit(rs) -> bool:
-    """Whether the down stage runs by unit (``down_by_units``): a CTA's down
-    tasks in one call (``RouteShape.down_one_call``) with K in parts. It waits
-    for every ug task at once, so the ug stage flags a CTA (UGC), not a task
-    (EP 32 / 48 rows -1.3 / -1.5 us)."""
-    return rs.down_one_call and down_parts(rs.dims) > 1
+    """Whether the down stage runs by unit (``down_by_units``): K past one pass
+    (``DOWN_PASS_STEPS``: expert parallel's whole intermediate), in parts
+    (``down_parts``), at every width -- ``stage_down``'s column tasks would
+    each walk every unit of the rank. A unit waits on its pick tiles' ug flags
+    alone (``moe_plan.unit_flags``)."""
+    return rs.dims.inter // 128 > DOWN_PASS_STEPS
 
 
 @traced
 def down_by_units(c, tasks, after_units):
-    """Down past MAX_ROWS with K in parts: once every CTA's ug tasks are done
-    (UGC), the units of every CTA (``down_units``), ``after_units()``, the
-    shared expert's rows of the CTA's ``tasks`` (in the time it would wait for
-    the other CTAs' units: its input ready long before), then those tasks
-    combined (``down_units_combine``)."""
+    """Down with K in parts: the units (``down_units``), each once its tiles'
+    ug tasks are done, ``after_units()``, the shared expert's rows of the
+    CTA's ``tasks`` (in the time it would wait for the other CTAs' units: its
+    input ready long before), then those tasks combined
+    (``down_units_combine``)."""
     nu = c["rs"].n_union(c["tab"], c["S"])
-    for f in range(c["tid"], BLOCKS, THREADS):
-        c["poll"]([(c["ugc"], f, 1)])
+    # the ug stage's LDS reads done before a unit's stores
     gpu.barrier()
     down_units(c, nu)
     after_units()
-    down_shared(c, tasks)
+    if const_expr(shared_by_wave(c["S"], c["rs"])):
+        down_shared_by_wave(c, tasks)
+    else:
+        down_shared(c, tasks)
     down_units_combine(c, tasks)
 
 
@@ -1414,22 +1797,29 @@ def down_units(c, nu):
     wave its DOWN_WAVE_TASKS tasks' chains over K, each pick's contribution to
     DCON. Then the CTA's flag (DNF)."""
     d = c["d"]
-    parts = down_parts(d, True)
+    parts = down_parts(d)
     nst = d.inter // 128 // parts
-    sl = c["wsl"] + c["wave"] * down_wsl_words(d)
+    # a unit's one scale block a wave (``down_unit_lead``)
+    sl = c["wsl"] + c["wave"] * down_scale_words(d)
     total = c["rs"].tile_first(c["tab"], nu) * DOWN_UNIT_BLOCKS
-    unit = first_task(c["bid"], DOWN0)
-    while unit < total:
-        unit = down_unit_next(c, unit, sl, parts, nst, total)
+    # this CTA's XCD's range of the block-major units: the first round
+    # placed, then a take a unit (``down_xcd_next``)
+    count = mplan.xcd_range(total, c["bid"] % XCDS)[1]
+    j = c["bid"] // XCDS
+    while j < count:
+        j = down_xcd_next(c, j, sl, parts, nst, total)
     publish(c["put"], c["dnf"], c["bid"], 1, c["tid"] == 0)
 
 
 @traced
-def down_unit_next(c, unit, sl, parts, nst, total):
-    """Down unit ``unit``, then this CTA's next from the queue (past the first
-    round)."""
-    down_unit(c, unit, sl, parts, nst)
-    return (total > BLOCKS).select(take_down_unit(c) + BLOCKS, total)
+def down_xcd_next(c, j, sl, parts, nst, total):
+    """This CTA's XCD's down unit j, its range taken tile by tile
+    (``moe_plan.tile_major``; a unit's number ``down_unit``), then the XCD's
+    next past the placed first round."""
+    xcd = c["bid"] % XCDS
+    lo, count = mplan.xcd_range(total, xcd)
+    down_unit(c, mplan.tile_major(j, lo, count, step_tiles(c)), sl, parts, nst)
+    return take_xcd_queue(c, "dnx", xcd) + mplan.XCD_CTAS
 
 
 @traced
@@ -1442,27 +1832,57 @@ def take_down_unit(c):
 @traced
 def down_unit(c, unit, sl, parts, nst):
     """A wave's share of down unit ``unit``: its DOWN_WAVE_TASKS adjacent
-    16-row tasks (one 32-row scale block) on the unit's pick tile."""
-    v = unit // DOWN_UNIT_BLOCKS
-    task0 = (unit % DOWN_UNIT_BLOCKS * WAVES + c["wave"]) * DOWN_WAVE_TASKS
+    16-row tasks (one 32-row scale block) on the unit's pick tile. A slot's
+    pick tiles go in groups of DOWN_TILE_GROUP: the unit of a group's first
+    tile takes the group's picks (the expert's w2 rows read once for them),
+    the other tiles' units are empty."""
+    # block-major over every pick tile (``down_units``' XCD ranges)
+    n_tiles = step_tiles(c)
+    block = uniform(unit) // n_tiles
+    v = uniform(unit) - block * n_tiles
     u = c["rs"].tile_slot(c["tab"], v)
-    e = local_expert(c, c["rs"].union_expert(c["tab"], c["S"], u))
-    first = mplan.tile_pick0(
-        c["rs"].slot_first(c["tab"], u), v, c["rs"].tile_first(c["tab"], u)
-    )
-    count = c["rs"].slot_first(c["tab"], u + 1) - first
-    sv = scale_block_loads(
-        c, c["args"]["w2_s"], e * HIDDEN + task0 * 16, c["d"].down_scale_cols
-    )
-    scale_block_store(c, sv, sl)
-    down_unit_tile(c, e, task0, sl, first, fx.min(fx.Int32(TILE), count), parts, nst)
+    tile0 = c["rs"].tile_first(c["tab"], u)
+    if (v - tile0) % DOWN_TILE_GROUP == 0:
+        down_unit_lead(c, v, block, u, tile0, sl, parts, nst)
 
 
 @traced
-def down_unit_tile(c, e, task0, sl, first, count, parts, nst):
+def down_unit_lead(c, v, block, u, tile0, sl, parts, nst):
+    """``down_unit`` of a group's first pick tile ``v`` (of slot ``u``, its
+    hidden block ``block``): once the group's tiles' ug flags are in
+    (``moe_plan.unit_flags``: a thread one, its scale block's loads issued
+    under the wait), its expert's scale block, then the group's picks, as one
+    16-pick group where they are at most 16."""
+    tab, rs, tid = c["tab"], c["rs"], c["tid"]
+    task0 = (block * WAVES + c["wave"]) * DOWN_WAVE_TASKS
+    first = mplan.tile_pick0(rs.slot_first(tab, u), v, tile0)
+    count = rs.slot_first(tab, u + 1) - first
+    e = local_expert(c, rs.union_expert(tab, c["S"], u))
+    flag0, flags = mplan.unit_flags(v, count, rs.ug_parts, DOWN_TILE_GROUP)
+    _, sv = c["poll"](
+        [(c["ugf"], flag0 + fx.min(tid, flags - 1), 1, tid < flags)],
+        batch=1,
+        between=lambda: scale_block_loads(
+            c, c["args"]["w2_s"], e * HIDDEN + task0 * 16, c["d"].down_scale_cols
+        ),
+    )
+    # every thread's flags in before any reads the tiles' MID
+    gpu.barrier()
+    scale_block_store(c, sv, sl)
+    wide = fx.min(fx.Int32(DOWN_TILE_GROUP * TILE), count)
+    if count > TILE:
+        down_unit_tile(c, e, task0, sl, first, wide, parts, nst, DOWN_TILE_GROUP)
+    else:
+        down_unit_tile(c, e, task0, sl, first, count, parts, nst, 1)
+
+
+@traced
+def down_unit_tile(c, e, task0, sl, first, count, parts, nst, groups):
     """Tasks task0 .. task0 + DOWN_WAVE_TASKS of expert e on picks first ..
-    first + count: their chains over K in parts (the picks' MID operands
-    shared), part p + 1's loads before part p's MFMAs, each pick's
+    first + count, ``groups`` of 16 (the last one's past 16 (groups - 1)):
+    their chains over K in parts, each part's weights loaded once for every
+    group, the groups' MID operands in turn (from LDS: ``load_unit_mid``), the
+    next (part, group)'s loads before this one's MFMAs; each pick's
     contribution to DCON."""
     d, a = c["d"], c["args"]
     n = DOWN_WAVE_TASKS
@@ -1474,20 +1894,38 @@ def down_unit_tile(c, e, task0, sl, first, count, parts, nst):
             for t in tasks
         ]
 
-    accs = [down_zero() for _ in range(n)]
+    def mids_of(g, st0):
+        return mid_lds_operands(c, count - TILE * g, nst, TILE * g, st0, True)
+
+    order = [(part, g) for part in range(parts) for g in range(groups)]
+    accs = [[down_zero() for _ in range(n)] for _ in range(groups)]
     avs = weights(0)
-    mids = mid_operands(c, first, count, 0, nst)
-    for part in range_constexpr(parts):
-        st0 = part * nst
-        if const_expr(part + 1 < parts):
-            avs_n = weights(st0 + nst)
-            mids_n = mid_operands(c, first, count, st0 + nst, nst)
+    load_unit_mid(c, first, count, TILE * groups)
+    mids = mids_of(0, 0)
+    for i in range_constexpr(len(order)):
+        part, g = order[i]
+        more = i + 1 < len(order)
+        if const_expr(more):
+            part_n, g_n = order[i + 1]
+            if const_expr(part_n != part):
+                avs_n = weights(part_n * nst)
+            mids_n = mids_of(g_n, part_n * nst)
         for j in range_constexpr(n):
-            accs[j] = down_chains(c, tasks[j], sl, mids, avs[j], accs[j], st0)
-        if const_expr(part + 1 < parts):
-            avs, mids = avs_n, mids_n
-    for j in range_constexpr(n):
-        down_store_dcon(c, accs[j], tasks[j], first, count)
+            accs[g][j] = down_chains(
+                c, tasks[j], sl, mids, avs[j], accs[g][j], part * nst
+            )
+        if const_expr(more):
+            if const_expr(part_n != part):
+                avs = avs_n
+            mids = mids_n
+    for g in range_constexpr(groups):
+        live = (
+            count - TILE * g
+            if groups == 1
+            else fx.min(fx.Int32(TILE), count - TILE * g)
+        )
+        for j in range_constexpr(n):
+            down_store_dcon(c, accs[g][j], tasks[j], first + TILE * g, live)
 
 
 @traced
@@ -1506,7 +1944,10 @@ def down_store_dcon(c, accs, task, first, count):
         r = 4 * (lane // 16) + q
         if jj < count:
             word = bf16_pair(acc[q] * w, acc[q + 1] * w).bitcast(fx.Int32)
-            st_dev(word, c["dcon"].value, pick * (HIDDEN // 2) + (task * ROWS + r) // 2)
+            st_dev(
+                word, c["dcon"].base,
+                c["dcon"].at(pick * (HIDDEN // 2) + (task * ROWS + r) // 2),
+            )  # fmt: skip
 
 
 @traced
@@ -1525,30 +1966,25 @@ def down_units_combine(c, tasks):
     gpu.barrier()
 
 
-@traced
-def dcon_pair(c, tasks, idx):
-    """``down_units_combine``'s pair ``idx``: rows 2 rp, 2 rp + 1 of a task's
-    16 for one token, summed as ``down_combine`` (f32 in top-k order, local
-    picks only, then the shared expert's, one bf16 rounding), every routed
-    contribution's load issued together."""
-    s, tab, d = c["S"], c["tab"], c["d"]
-    topk = c["rs"].topk
-    per_task = s * (ROWS // 2)
-    j = idx // per_task
-    rem = idx % per_task
-    t = rem // (ROWS // 2)
-    rp = rem % (ROWS // 2)
-    task = tasks[0]
-    live = j == 0
-    if const_expr(len(tasks) > 1):
-        task = (j == 0).select(tasks[0], tasks[1])
-        live = (j == 0) | c["second_live"]
-    col = task * ROWS + 2 * rp
+def dcon_row_pair(c, t, col):
+    """Token t's routed contributions to columns col, col + 1 from DCON,
+    summed in f32 in its top-k order (this rank's picks alone)."""
+    s, tab, topk = c["S"], c["tab"], c["rs"].topk
+    # another rank's pick: its load past DCON's end, which the buffer bounds
+    # answer with 0 and no memory access (expert parallel: most of a token's)
+    dcon_words = c["rs"].picks * (HIDDEN // 2)
+    dcon = c["dcon"]
+    r_dcon = rsrc(dcon.base, dcon.limit(dcon_words * 4))
+    locals_ = [is_local(c, c["rs"].route_id(tab, s, t, k)) for k in range(topk)]
     words = [
         fx.Int32(
             bo.buffer_load(
-                rsrc(c["dcon"].value),
-                (t * topk + k) * (HIDDEN // 2) + col // 2,
+                r_dcon,
+                dcon.at(
+                    locals_[k].select(
+                        (t * topk + k) * (HIDDEN // 2) + col // 2, dcon_words
+                    )
+                ),
                 vec_width=1,
                 dtype=T.i32,
                 cache_modifier=CM_DEV,
@@ -1558,9 +1994,35 @@ def dcon_pair(c, tasks, idx):
     ]
     r0, r1 = fx.Float32(0.0), fx.Float32(0.0)
     for k in range_constexpr(topk):
-        local = is_local(c, c["rs"].route_id(tab, s, t, k))
-        r0 = local.select(r0 + bf_lo(words[k]), r0)
-        r1 = local.select(r1 + bf_hi(words[k]), r1)
+        r0 = locals_[k].select(r0 + bf_lo(words[k]), r0)
+        r1 = locals_[k].select(r1 + bf_hi(words[k]), r1)
+    return r0, r1
+
+
+@traced
+def dcon_pair(c, tasks, idx):
+    """``down_units_combine``'s pair ``idx``: rows 2 rp, 2 rp + 1 of a task's
+    16 for one token, summed as ``down_combine`` (f32 in top-k order, local
+    picks only, then the shared expert's, one bf16 rounding), every routed
+    contribution's load issued together."""
+    s, d = c["S"], c["d"]
+    per_task = s * (ROWS // 2)
+    j = idx // per_task
+    rem = idx % per_task
+    t = rem // (ROWS // 2)
+    if const_expr(c["tok_par"]):
+        # the CTA's tokens from its own owner on: the CTAs' pushes spread over
+        # the owners' links at once (``x8_dispatch``'s order)
+        own_n = own_count(s, d.ranks)
+        t = (t + c["bid"] % d.ranks * own_n) % s
+    rp = rem % (ROWS // 2)
+    task = tasks[0]
+    live = j == 0
+    if const_expr(len(tasks) > 1):
+        task = (j == 0).select(tasks[0], tasks[1])
+        live = (j == 0) | c["second_live"]
+    col = task * ROWS + 2 * rp
+    r0, r1 = dcon_row_pair(c, t, col)
     base = (j * s + t) * ROWS + 2 * rp
     sh0 = fx.ptr_load(c["sdl"] + base).bitcast(fx.Float32)
     sh1 = fx.ptr_load(c["sdl"] + (base + 1)).bitcast(fx.Float32)
@@ -1568,25 +2030,25 @@ def dcon_pair(c, tasks, idx):
     v1 = bf16_round(r1 + sh1)
     if const_expr(c["shard_f"]):
         # a sharded residual: the column's owner only (a reduce-scatter)
-        for p in range_constexpr(d.ranks):
+        for p, base in enumerate(c["bases"]):
             if live & (col // (HIDDEN // d.ranks) == p):
                 c["put_bf"](
-                    preg(c["peer_addr"](p), c["peer"]["ffn"], "ffn"),
+                    preg(base, c["peer"], "ffn"),
                     2 * region_pair(c["rank"], t, s, col), [v0, v1],
                 )  # fmt: skip
     elif const_expr(c["tok_par"]):
         # to the token's owner only, at its own token index there
         own_n = own_count(s, d.ranks)
         owner = t // own_n
-        for p in range_constexpr(d.ranks):
+        for p, base in enumerate(c["bases"]):
             if live & (owner == p):
-                dst = preg(c["peer_addr"](p), c["peer"]["ffn"], "ffn")
+                dst = preg(base, c["peer"], "ffn")
                 pair = region_pair(c["rank"], t - p * own_n, own_n, col)
                 c["put_bf"](dst, 2 * pair, [v0, v1])
     else:
-        for p in range_constexpr(d.ranks):
+        for base in c["bases"]:
             if live:
-                dst = preg(c["peer_addr"](p), c["peer"]["ffn"], "ffn")
+                dst = preg(base, c["peer"], "ffn")
                 c["put_bf"](dst, 2 * region_pair(c["rank"], t, s, col), [v0, v1])
 
 
@@ -1624,8 +2086,6 @@ def shared_down_units(rs) -> int:
 # a routed unit's weight tiles a wave holds (a 16-row task's K steps each): at
 # TP4 four tasks (512 rows); a wider K takes fewer tasks
 DOWN_Y_WAVE_TILES = 20
-# its tasks whose weights are issued before the MID poll
-DOWN_Y_PRE_TASKS = 1
 
 
 def down_y_wave_tasks(d) -> int:
@@ -1642,58 +2102,72 @@ def down_y_unit_blocks(d) -> int:
 
 
 @traced
-def run_down_y(c, tasks):
+def run_down_y(c):
     """Down by queue units (``RouteShape.down_y``): every unit from the
     launch's queue (DNQ) -- each slot's (slot, hidden block) units
     (``down_y_unit``) and the shared expert's (``shared_down_unit``), in
-    ``down_y_next``'s order -- by the CTAs as they reach down, so a CTA whose
+    ``down_y_run``'s order -- by the CTAs as they reach down, so a CTA whose
     ug ended last finds the queue empty; then the combine of this CTA's
-    ``tasks`` (``down_y_combine``)."""
+    share of every task's pairs (``down_y_cta_pairs``, ``down_y_combine``):
+    a pair's result is the same whichever CTA combines it, so every CTA
+    takes an equal range (a CTA a task or two had run a second pass past 32
+    rows). A unit's next is taken after it: one taken ahead let the first
+    CTAs to arrive claim two units each and the last none."""
+    s, tid = c["S"], c["tid"]
+    per_cta = down_y_cta_pairs(s)
+    first = c["bid"] * per_cta
     blocks = down_y_unit_blocks(c["d"])
     rs, tab = c["rs"], c["tab"]
     # a slot's units, or past one token tile a pick tile's
     n_union = rs.n_union(tab, c["S"])
-    routed = (rs.tile_first(tab, n_union) if rs.multi else n_union) * blocks
+    routed = rs.tile_first(tab, n_union) * blocks
     shared = shared_down_units(rs)
     total = routed + shared
     sl = c["wsl"] + c["wave"] * down_wsl_words(c["d"])
     unit = fx.Int32(-1)
     while unit < total:
-        unit = down_y_next(c, unit, sl, routed, shared)
-    for pas in range_constexpr(0, len(tasks) * c["S"] * (ROWS // 2), THREADS):
-        down_y_combine(c, tasks, plus(pas, c["tid"]))
+        # -1: none taken yet
+        if unit >= 0:
+            down_y_run(c, unit, sl, routed, shared)
+        unit = take_down_unit(c)
+    for pas in range_constexpr(0, per_cta, THREADS):
+        k = plus(pas, tid)
+        idx = first + k
+        down_y_combine(c, idx, (k < per_cta) & (idx < down_y_pairs(s)))
     gpu.barrier()
 
 
 @traced
-def down_y_next(c, unit, sl, routed, shared):
-    """Unit ``unit`` of ``run_down_y`` (-1: none yet), then the queue's next:
-    with wide shared units (``shared_down_wide``) the shared expert's
-    ``shared`` first (from the CTAs that reach down first, while the slots'
-    MID is still being written), then the slots' ``routed``; else the slots'
-    first."""
+def down_y_run(c, unit, sl, routed, shared):
+    """Unit ``unit`` of ``run_down_y``: with wide shared units
+    (``shared_down_wide``) the shared expert's ``shared`` first (from the CTAs
+    that reach down first, while the slots' MID is still being written), then
+    the slots' ``routed``; else the slots' first."""
     if const_expr(shared_down_wide(c["rs"])):
-        if (unit >= 0) & (unit < shared):
+        if unit < shared:
             shared_down_unit(c, unit)
         if unit >= shared:
             down_y_unit(c, unit - shared, sl)
     else:
-        if (unit >= 0) & (unit < routed):
+        if unit < routed:
             down_y_unit(c, unit, sl)
         if unit >= routed:
             shared_down_unit(c, unit - routed)
-    return take_down_unit(c)
 
 
 @traced
 def down_y_unit(c, unit, sl):
     """Down unit ``unit`` (slot ``unit // down_y_unit_blocks`` of U, a hidden
     block): a wave its ``down_y_wave_tasks`` adjacent 16-row tasks -- the
-    scale blocks and the first DOWN_Y_PRE_TASKS tasks' weights
-    issued, the slot's MID rows polled into LDS (``load_mid_rows``: tagged, no
-    flag), then the other tasks' weights, so the poll waits behind few loads --
-    the chains over K, each pick's contribution bf16(v w) to DY as tagged
-    pairs (``down_store_y``)."""
+    slot's MID rows polled into LDS (``load_mid_rows``: tagged, no flag), the
+    poll's first pass issued before the scale blocks and every task's
+    weights and checked after them -- the chains over K, then each pick's
+    contribution bf16(v w) to DY as tagged pairs (``down_store_y``).
+
+    vmcnt counts loads and stores in issue order: a poll issued behind the
+    weights waits for them, and a weight wait issued behind a task's DY stores
+    waits for their acks (G306 / G307 / G312: -16 us/step with all three
+    orders of this and ``shared_down_unit``, none alone)."""
     tab, d, a, rs = c["tab"], c["d"], c["args"], c["rs"]
     n_tasks, blocks = down_y_wave_tasks(d), down_y_unit_blocks(d)
     task0 = (unit % blocks * WAVES + c["wave"]) * n_tasks
@@ -1710,37 +2184,43 @@ def down_y_unit(c, unit, sl):
     e = local_expert(c, rs.union_expert(tab, c["S"], u))
     nst = d.inter // 128
     block_words = down_scale_words(d)
-    svs = [
-        scale_block_loads(c, a["w2_s"], e * HIDDEN + (task0 + 2 * b) * 16, d.down_scale_cols)
-        for b in range(n_tasks // 2)
-    ]  # fmt: skip
     tasks = [task0 + j for j in range(n_tasks)]
 
     def weights(t):
         return fp4_tile_weights(c, a["w2"], e, HIDDEN, d.inter, t, 0, nst, d.inter_real)
 
-    avs = [weights(t) for t in tasks[:DOWN_Y_PRE_TASKS]]
-    load_mid_rows(c, first, count)
-    avs += [weights(t) for t in tasks[DOWN_Y_PRE_TASKS:]]
+    def scales():
+        return [
+            scale_block_loads(c, a["w2_s"], e * HIDDEN + (task0 + 2 * b) * 16, d.down_scale_cols)
+            for b in range(n_tasks // 2)
+        ]  # fmt: skip
+
+    def issue():
+        return scales(), [weights(t) for t in tasks]
+
+    svs, avs = load_mid_rows(c, first, count, between=issue)
     for b in range_constexpr(len(svs)):
         scale_block_store(c, svs[b], sl + b * block_words)
     mids = mid_lds_operands(c, count, nst)
+    # every task's chains before any DY store
+    accss = [
+        down_chains(c, tasks[j], sl + j // 2 * block_words, mids, avs[j], down_zero())
+        for j in range(n_tasks)
+    ]  # fmt: skip
     for j in range_constexpr(n_tasks):
-        accs = down_chains(
-            c, tasks[j], sl + j // 2 * block_words, mids, avs[j], down_zero()
-        )
-        down_store_y(c, accs, tasks[j], first, count)
+        down_store_y(c, accss[j], tasks[j], first, count)
     gpu.barrier()
 
 
 @traced
-def load_mid_rows(c, first, count):
+def load_mid_rows(c, first, count, between):
     """The MID rows of a slot's picks first .. first + count into LDS rows 0 ..
     of ``dml`` / ``dmsl`` at the ``lds_row`` stride: what ug writes polled
     (tagged pairs) -- a row's words of the real width (two a spec) and its
     real groups' codes (``mid_code_index`` puts a padding group's among them)
     -- and the padding to ``inter`` (ug writes none) zeroed: a zero weight does
-    not mask a NaN byte."""
+    not mask a NaN byte. ``between``: loads issued after the poll's first pass
+    and before its check (``Mailbox.poll``), their values returned."""
     d, tid = c["d"], c["tid"]
     words, real_words = d.mid_words, d.inter_real // 4
     groups, steps = d.inter // 32, d.inter // 128
@@ -1766,7 +2246,7 @@ def load_mid_rows(c, first, count):
         stores.append(
             (c["dmsl"] + (r * lds_row(groups) + p), (tid + THREADS * i < TILE * groups) & (r < count), real)
         )  # fmt: skip
-    got = c["poll"](specs, batch=len(specs))
+    got, extra = c["poll"](specs, batch=len(specs), between=between)
     for (at, live, real), v in zip(stores, got):
         if real is None:
             put_lds_live(at, fx.Vector.from_elements(v, fx.Int32), live)
@@ -1779,16 +2259,20 @@ def load_mid_rows(c, first, count):
         at = c["dml"] + (e // pad * lds_row(words) + real_words + e % pad)
         put_lds_live(at, fx.Int32(0), tid + THREADS * i < TILE * pad)
     gpu.barrier()
+    return extra
 
 
-def mid_lds_operands(c, count, nst):
-    """``mid_operands``' B operands of the picks in LDS (``load_mid_rows``):
-    column lane % 16 the pick (past the slot's, the last), each K step's two
-    16-byte halves and its group's code (``mid_code_index``' order)."""
+def mid_lds_operands(c, count, nst, row0=0, st0=0, code_bytes=False):
+    """``mid_operands``' B operands of the picks in LDS rows ``row0`` ..
+    (``load_mid_rows``; ``load_unit_mid``: ``code_bytes``) over K steps st0 ..
+    st0 + nst: column lane % 16 the pick (past the ``count`` there, the last),
+    each K step's two 16-byte halves and its group's code (``mid_code_index``'
+    order; a word each at the ``lds_row`` stride, or a byte each:
+    ``unit_code_row``)."""
     lane, d = c["lane"], c["d"]
     j = lane // 16
-    row = fx.min(lane % 16, count - 1)
-    words = fresh(row * lds_row(d.mid_words) + j * 4)
+    row = row0 + fx.min(lane % 16, count - 1)
+    words = pin_v(row * lds_row(d.mid_words) + j * 4)
     vec4 = fx.Vector.make_type(4, fx.Int32)
     bvs = [
         fp8_operand(
@@ -1797,11 +2281,60 @@ def mid_lds_operands(c, count, nst):
                 for h in range(2)
             ]
         )
-        for st in range(nst)
+        for st in range(st0, st0 + nst)
     ]
-    codes = row * lds_row(d.inter // 32) + j * (d.inter // 128)
-    sbs = [fx.Int32(fx.ptr_load(c["dmsl"] + (codes + st))) for st in range(nst)]
+    steps = d.inter // 128
+    if const_expr(code_bytes):
+        codes = row * (4 * unit_code_row(d)) + j * steps
+        sbs = [lds_u8(c["dmsl"], codes + st) for st in range(st0, st0 + nst)]
+    else:
+        codes = row * lds_row(d.inter // 32) + j * steps
+        sbs = [
+            fx.Int32(fx.ptr_load(c["dmsl"] + (codes + st)))
+            for st in range(st0, st0 + nst)
+        ]
     return bvs, sbs
+
+
+def unit_code_row(d):
+    """LDS words of a down unit's MID row's codes, a byte each
+    (``load_unit_mid``)."""
+    return lds_row(d.inter // 128)
+
+
+@traced
+def load_unit_mid(c, first, count, rows):
+    """A down unit's MID rows first .. first + min(count, rows) into LDS rows 0
+    .. of ``dml`` at the ``lds_row`` stride, their codes (``mid_code_index``'
+    order) a byte each into ``dmsl`` (``unit_code_row``), a row past ``count``
+    its last's: once for every wave (``mid_lds_operands``), where each wave
+    read them itself. No barrier before the stores: every wave's reads of the
+    unit before end before ``take_down_unit``'s, the ug stage's before
+    ``down_by_units``' (a barrier held the loads all live: spills). The thread
+    id afresh: LLVM held its row / LDS addresses through the unit loop
+    (spills), as ``load_x8_rows``'."""
+    d, tid = c["d"], pin_v(c["tid"])
+    regions = ((c["mid"], d.mid_words, False), (c["mids"], d.inter // 32, True))
+    for buf, words, codes in regions:
+        assert words % 4 == 0
+        quads = words // 4
+        for i in range_constexpr(-(-rows * quads // THREADS)):
+            unit = fx.min(tid + THREADS * i, rows * quads - 1)
+            r, q = unit // quads, unit % quads
+            row = first + fx.min(r, count - 1)
+            v = fx.Vector(
+                bo.buffer_load(
+                    rsrc(buf.base), buf.at(row * words + q * 4), vec_width=4,
+                    dtype=T.i32,
+                    cache_modifier=CM_DEV,
+                )
+            )  # fmt: skip
+            if const_expr(codes):
+                word = v[0] | v[1] << 8 | v[2] << 16 | v[3] << 24
+                fx.ptr_store(word, c["dmsl"] + (r * unit_code_row(d) + q))
+            else:
+                fx.ptr_store(v, c["dml"] + (r * lds_row(d.mid_words) + q * 4))
+    gpu.barrier()
 
 
 @traced
@@ -1828,203 +2361,140 @@ def down_store_y(c, accs, task, first, count):
 def shared_down_unit(c, k):
     """Down tasks ``shared_down_tasks`` k .. of the shared expert's down
     projection (its MXFP8 intermediate, ``load_smid_tile``) for every token,
-    bf16 -> SDO [task][token][16 rows] as tagged pairs, the intermediate loaded
-    once for them. Every task's weights in flight first; wide units
-    (``shared_down_wide``) SHARED_DOWN_AHEAD tasks' at a time, the next issued
-    before this one's MFMAs."""
+    bf16 -> SDO [task][token][16 rows] as tagged pairs, every token's
+    intermediate loaded once for them (one poll round, not one a token tile).
+    Every task's weights in flight first; wide units (``shared_down_wide``)
+    SHARED_DOWN_AHEAD tasks' at a time, the next issued before this one's
+    MFMAs. A task's SDO word is held and stored at the unit's end: a later
+    task's weight wait would else wait for its store's ack (vmcnt counts in
+    issue order; ``down_y_unit``)."""
     s, tid, red, d = c["S"], c["tid"], c["red"], c["d"]
     per = shared_down_tasks(c["rs"])
     tasks = [k * per + j for j in range(per)]
     tiles = token_tiles(s)
     ahead = min(per, SHARED_DOWN_AHEAD) if shared_down_wide(c["rs"]) else per
     shops = [shared_down_loads(c, tasks[j]) for j in range(ahead)]
+    load_smid_tile(c, 0, s, d.sh_inter // 32)
+    rp, tl = tid % (ROWS // 2), tid // (ROWS // 2)
+    held = []
     for t0, nn in tiles:
-        load_smid_tile(c, t0, nn, d.sh_inter // 32)
+        xl = c["sxl"] + t0 * lds_row(d.sh_inter // 4)
+        xsl = c["sxsl"] + t0 * lds_row(d.sh_inter // 32)
         for j in range_constexpr(len(tasks)):
             if const_expr(j + ahead < len(tasks)):
                 shops.append(shared_down_loads(c, tasks[j + ahead]))
-            gemv_fp8_mfmas(c, d.sh_inter, c["sxl"], c["sxsl"], red, shops[j], rows=nn)
+            gemv_fp8_mfmas(c, d.sh_inter, xl, xsl, red, shops[j], rows=nn)
             gpu.barrier()
+            word = fx.Int32(0)
             if tid < ROWS * nn // 2:
-                rp, tl = tid % (ROWS // 2), tid // (ROWS // 2)
                 vs = [bf16_round(acc_sum(red, 2 * rp + h, tl)) for h in range(2)]
-                at = (tasks[j] * s + plus(t0, tl)) * ROWS + 2 * rp
-                c["put_bf"](c["sdo"], at, vs)
+                word = bf16_pair(vs[0], vs[1]).bitcast(fx.Int32)
+            held.append((j, t0, nn, word))
             gpu.barrier()
+    for j, t0, nn, word in held:
+        if tid < ROWS * nn // 2:
+            # pair (element ``(task s + t) ROWS + 2 rp``) // 2
+            at = (tasks[j] * s + plus(t0, tl)) * (ROWS // 2) + rp
+            c["put_words"](c["sdo"], at, [word])
+
+
+def down_y_pairs(s) -> int:
+    """``run_down_y``'s combine pairs: rows 2 rp, 2 rp + 1 of every down task
+    for every token."""
+    return DOWN_TASKS * s * (ROWS // 2)
+
+
+def down_y_cta_pairs(s) -> int:
+    """A CTA's share of ``down_y_pairs``: a contiguous range, every CTA alike
+    (one pass of THREADS up to 51 rows)."""
+    return -(-down_y_pairs(s) // BLOCKS)
 
 
 @traced
-def down_y_combine(c, tasks, idx):
-    """``run_down_y``'s combine, pair ``idx``: rows 2 rp, 2 rp + 1 of one of
-    this CTA's ``tasks`` for one token, its top-k picks' contributions polled
+def down_y_combine(c, idx, live):
+    """``run_down_y``'s combine, pair ``idx`` of ``down_y_pairs`` (task-major,
+    then token, then rp; ``live``: the pair is this thread's): rows 2 rp,
+    2 rp + 1 of the task for one token, its top-k picks' contributions polled
     from DY and summed in f32 in top-k order, then the shared expert's (SDO),
     one bf16 rounding, pushed to every rank (token parallel: the token's
     owner) -- ``down_combine``'s arithmetic."""
     s, d = c["S"], c["d"]
     topk = c["rs"].topk
     per_task = s * (ROWS // 2)
-    if idx < len(tasks) * per_task:
-        j = idx // per_task
+    if live:
+        task = idx // per_task
         rem = idx % per_task
         t, rp = rem // (ROWS // 2), rem % (ROWS // 2)
-        task = tasks[0]
-        live = j == 0
-        if const_expr(len(tasks) > 1):
-            task = (j == 0).select(tasks[0], tasks[1])
-            live = (j == 0) | c["second_live"]
         col = task * ROWS + 2 * rp
+        # a pad row's picks (``picks_masked``): no unit writes their DY,
+        # loaded but neither awaited nor summed
+        lives = [
+            (
+                is_local(c, c["rs"].route_id(c["tab"], s, t, k))
+                if picks_masked(c)
+                else None
+            )
+            for k in range(topk)
+        ]
         got = c["poll"](
             [
-                (c["dy"], (t * topk + k) * (HIDDEN // 2) + col // 2, 1)
+                (c["dy"], (t * topk + k) * (HIDDEN // 2) + col // 2, 1, lives[k])
                 for k in range(topk)
             ]
             + [(c["sdo"], ((task * s + t) * ROWS + 2 * rp) // 2, 1)]
         )
         r0, r1 = fx.Float32(0.0), fx.Float32(0.0)
         for k in range_constexpr(topk):
-            r0 = r0 + bf_lo(got[k][0])
-            r1 = r1 + bf_hi(got[k][0])
+            if const_expr(lives[k] is None):
+                r0 = r0 + bf_lo(got[k][0])
+                r1 = r1 + bf_hi(got[k][0])
+            else:
+                r0 = lives[k].select(r0 + bf_lo(got[k][0]), r0)
+                r1 = lives[k].select(r1 + bf_hi(got[k][0]), r1)
         v0 = bf16_round(r0 + bf_lo(got[topk][0]))
         v1 = bf16_round(r1 + bf_hi(got[topk][0]))
         if const_expr(c["shard_f"]):
             # a sharded residual: the column's owner only (a reduce-scatter)
-            for p in range_constexpr(d.ranks):
-                if live & (col // (HIDDEN // d.ranks) == p):
+            for p, base in enumerate(c["bases"]):
+                if col // (HIDDEN // d.ranks) == p:
                     c["put_bf"](
-                        preg(c["peer_addr"](p), c["peer"]["ffn"], "ffn"),
+                        preg(base, c["peer"], "ffn"),
                         2 * region_pair(c["rank"], t, s, col), [v0, v1],
                     )  # fmt: skip
         elif const_expr(c["tok_par"]):
             # to the token's owner only, at its own token index there
             own_n = own_count(s, d.ranks)
             owner = t // own_n
-            for p in range_constexpr(d.ranks):
-                if live & (owner == p):
-                    dst = preg(c["peer_addr"](p), c["peer"]["ffn"], "ffn")
+            for p, base in enumerate(c["bases"]):
+                if owner == p:
+                    dst = preg(base, c["peer"], "ffn")
                     pair = region_pair(c["rank"], t - p * own_n, own_n, col)
                     c["put_bf"](dst, 2 * pair, [v0, v1])
         else:
-            for p in range_constexpr(d.ranks):
-                if live:
-                    dst = preg(c["peer_addr"](p), c["peer"]["ffn"], "ffn")
-                    c["put_bf"](dst, 2 * region_pair(c["rank"], t, s, col), [v0, v1])
+            for base in c["bases"]:
+                dst = preg(base, c["peer"], "ffn")
+                c["put_bf"](dst, 2 * region_pair(c["rank"], t, s, col), [v0, v1])
 
 
 # a down pass's K steps at most: TP2's whole intermediate. Past it the slots'
-# operands outgrow the VGPRs (expert parallel's whole width: 18 steps spilled
-# 624 B a lane at 12 rows), so K runs in parts of DOWN_PART_STEPS, one after
-# another (two parts of 9 still spilled 84 B: the accumulators and the next
-# part's loads stay live across a part)
+# operands outgrow the VGPRs (expert parallel's whole width), so K runs in
+# parts, down by unit (``down_by_unit``)
 DOWN_PASS_STEPS = 9
-DOWN_PART_STEPS = 6
-# pipelined parts (``down_pipelined``): part p + 1's weights and MID loaded
-# before part p's MFMAs. Two parts in flight at once, so half the steps a part
-# (6 a part spilled 48-472 B)
+# the down units' parts (``down_unit_tile``): part p + 1's weights and MID
+# loaded before part p's MFMAs. Two parts in flight at once, so a part's steps
+# kept few (more a part spilled)
 DOWN_PIPE_STEPS = 3
 
 
-def down_pipelined(n) -> bool:
-    """Whether a down call of ``n`` tasks pipelines its K parts: for a CTA's
-    two tasks (EP 12 / 24 rows -1.8 / -5.9 us). A one-task call holds twice the
-    slots a round: pipelined, it spilled 20-56 B."""
-    return n == 2
-
-
-def down_parts(d, pipelined=False) -> int:
-    """The K parts of a down slot (``DOWN_PASS_STEPS``, ``DOWN_PART_STEPS``,
-    ``DOWN_PIPE_STEPS``)."""
+def down_parts(d) -> int:
+    """The K parts of a down slot: one up to ``DOWN_PASS_STEPS`` steps, else
+    ``DOWN_PIPE_STEPS`` steps a part."""
     steps = d.inter // 128
     if steps <= DOWN_PASS_STEPS:
         return 1
-    parts = -(-steps // (DOWN_PIPE_STEPS if pipelined else DOWN_PART_STEPS))
+    parts = -(-steps // DOWN_PIPE_STEPS)
     assert steps % parts == 0, f"{steps} K steps in {parts} parts"
     return parts
-
-
-@traced
-def stage_down_parts(c, tasks, nu, sl, sw, slots, per_round):
-    """``stage_down``'s rounds with K in ``down_parts``: each (task, slot)'s
-    accumulators carried through the parts in step order (the chains as one
-    pass over K keeps them: the same sums), each part's weights and MID
-    operands loaded at its start, or pipelined (``down_pipelined``) at the
-    start of the part before. The first part's weights and every scale block
-    load before the round's ug flags, as one pass's do."""
-    s, wave, tab, d = c["S"], c["wave"], c["tab"], c["d"]
-    n = len(tasks)
-    pipe = down_pipelined(n)
-    parts = down_parts(d, pipe)
-    nst = d.inter // 128 // parts
-    for rnd in range(0, (nu + per_round - 1) // per_round, 1):
-        us = [wave + WAVES * (slots * rnd + i) for i in range(slots)]
-        ucs = [fx.min(u, nu - 1) for u in us]
-        firsts = [c["rs"].slot_first(tab, u) for u in ucs]
-        svs, avs = down_weights(c, tasks, rnd, slots, nu, 0, nst)
-        c["poll"]([(c["ugf"], f, 1) for f in down_ug_flags(c, ucs)])
-        counts = [c["rs"].slot_first(tab, u + 1) - f for u, f in zip(ucs, firsts)]
-        for q in range_constexpr(len(svs)):
-            scale_block_store(c, svs[q], sl + q * sw)
-        accs = [down_zero() for _ in range(n * slots)]
-        mids = [mid_operands(c, f, k, 0, nst) for f, k in zip(firsts, counts)]
-        for part in range_constexpr(parts):
-            st0 = part * nst
-            # a part's loads at its start, or (pipelined) at the start of the
-            # part before
-            at = part + 1 if pipe else part
-            if const_expr(0 < at < parts):
-                _, avs_n = down_weights(c, tasks, rnd, slots, nu, at * nst, nst)
-                mids_n = [
-                    mid_operands(c, f, k, at * nst, nst) for f, k in zip(firsts, counts)
-                ]
-                if const_expr(not pipe):
-                    avs, mids = avs_n, mids_n
-            for i in range_constexpr(slots):
-                for j in range_constexpr(n):
-                    q = j * slots + i
-                    accs[q] = down_chains(
-                        c, tasks[j], sl + q * sw, mids[i], avs[q], accs[q], st0
-                    )
-            if const_expr(pipe and part + 1 < parts):
-                avs, mids = avs_n, mids_n
-        for i in range_constexpr(slots):
-            for j in range_constexpr(n):
-                down_store(c, j, accs[j * slots + i], firsts[i], counts[i], us[i] < nu)
-            # a slot of more than 16 picks: its next pick tile's rows, every
-            # part's weights again (L2 hits)
-            if const_expr(s > TILE):
-                for j0 in range(TILE, counts[i], TILE):
-                    down_tile_parts(
-                        c, tasks, rnd, slots, nu, i, sl, sw, firsts[i] + j0,
-                        counts[i] - j0, us[i] < nu,
-                    )  # fmt: skip
-    down_finish(c, tasks)
-
-
-@traced
-def down_tile_parts(c, tasks, rnd, slots, nu, i, sl, sw, first, count, live):
-    """``stage_down_parts``' pick tile past a slot's first: slot i of the round,
-    picks first .., through every K part."""
-    n = len(tasks)
-    pipe = down_pipelined(n)
-    parts = down_parts(c["d"], pipe)
-    nst = c["d"].inter // 128 // parts
-    accs = [down_zero() for _ in range(n)]
-    _, avs = down_weights(c, tasks, rnd, slots, nu, 0, nst)
-    more = mid_operands(c, first, count, 0, nst)
-    for part in range_constexpr(parts):
-        st0 = part * nst
-        at = part + 1 if pipe else part
-        if const_expr(0 < at < parts):
-            _, avs_n = down_weights(c, tasks, rnd, slots, nu, at * nst, nst)
-            more_n = mid_operands(c, first, count, at * nst, nst)
-            if const_expr(not pipe):
-                avs, more = avs_n, more_n
-        for j in range_constexpr(n):
-            q = j * slots + i
-            accs[j] = down_chains(c, tasks[j], sl + q * sw, more, avs[q], accs[j], st0)
-        if const_expr(pipe and part + 1 < parts):
-            avs, more = avs_n, more_n
-    for j in range_constexpr(n):
-        down_store(c, j, accs[j], first, count, live)
 
 
 @traced
@@ -2068,13 +2538,13 @@ def mid_operands(c, first, count, st0=0, nst=None):
     nst = d.inter // 128 if nst is None else nst
     # the step's constant after an opaque lane word folds into the immediate
     # offset; summed with j * 4 it was a hoisted VGPR a step (spill)
-    lane_word = fresh(row * d.mid_words + j * 4)
+    lane_word = pin_v(row * d.mid_words + j * 4)
     bvs = [
         fp8_operand(
             [
                 bo.buffer_load(
-                    rsrc(c["mid"].value),
-                    lane_word + (st * 32 + 16 * h),
+                    rsrc(c["mid"].base),
+                    c["mid"].at(lane_word + (st * 32 + 16 * h)),
                     vec_width=4,
                     dtype=T.i32,
                     cache_modifier=CM_DEV,
@@ -2092,8 +2562,8 @@ def mid_operands(c, first, count, st0=0, nst=None):
     for w0 in range_constexpr(0, nst, 4):
         n = min(4, nst - w0)
         v = bo.buffer_load(
-            rsrc(c["mids"].value),
-            base + (st0 + w0),
+            rsrc(c["mids"].base),
+            c["mids"].at(base + (st0 + w0)),
             vec_width=n,
             dtype=T.i32,
             cache_modifier=CM_DEV,
@@ -2166,17 +2636,68 @@ def down_shared(c, tasks):
             gpu.barrier()
 
 
-def shared_down_loads(c, task):
+def shared_down_loads(c, task, split=None):
     """The shared expert's down rows 16 task .. over this rank's part of its
-    intermediate: the replicated weight's columns of it under DP
-    attention."""
+    intermediate (``sh_inter``) of rows as stored (``sh_stored``): under DP
+    attention the replicated weight's columns of the rank's part, under TP the
+    share past which the loader's pad holds zeros. ``split`` 1: every K step
+    on every wave (``down_shared_by_wave``)."""
     a, d = c["args"], c["d"]
-    if const_expr(not c["rs"].dpa):
-        return gemv_fp8_loads(c, a["sw2"], a["sw2_s"], d.sh_inter, task)
+    k0 = c["rank"] * d.sh_inter if const_expr(c["rs"].dpa) else 0
     return gemv_fp8_loads(
-        c, a["sw2"], a["sw2_s"], d.sh_inter, task,
-        k_row=SHARED_INTER, k0=c["rank"] * d.sh_inter,
+        c, a["sw2"], a["sw2_s"], d.sh_inter, task, split=split,
+        k_row=d.sh_stored, k0=k0,
     )  # fmt: skip
+
+
+@traced
+def down_shared_by_wave(c, tasks):
+    """``down_shared`` past one token tile: WAVES token tiles in LDS a round,
+    a wave a tile, each task's whole K on it in one MFMA chain (no reduction
+    over the waves, no barrier a tile), bf16 -> ``sdl`` as ``down_shared``."""
+    s, d, wave, lane = c["S"], c["d"], c["wave"], c["lane"]
+    k = d.sh_inter
+    shops = [shared_down_loads(c, task, split=1) for task in tasks]
+    x_row, s_row = lds_row(k // 4), lds_row(k // 32)
+    span = WAVES * TILE
+    for r0 in range_constexpr(0, s, span):
+        load_smid_tile(c, r0, min(span, s - r0), k // 32)
+        t0 = r0 + wave * TILE
+        nn = fx.min(fx.Int32(TILE), s - t0)
+        if nn > 0:
+            xl, xsl = c["sxl"] + wave * TILE * x_row, c["sxsl"] + wave * TILE * s_row
+            for j in range_constexpr(len(tasks)):
+                acc = fx.Vector.filled(4, 0.0, fx.Float32)
+                for i, (st, live) in enumerate(_gemv_steps(c, k, 1)):
+                    acc = _fp8_step_mfma(c, k, xl, xsl, st, shops[j][i], acc, live, nn)
+                # lane (g, col): rows 4 g .. 4 g + 3 of token col (``gemv.acc_word``)
+                col = lane % 16
+                if col < nn:
+                    for e in range_constexpr(4):
+                        at = (j * s + t0 + col) * ROWS + 4 * (lane // 16) + e
+                        fx.ptr_store(
+                            bf16_round(acc[e]).bitcast(fx.Int32), c["sdl"] + at
+                        )
+        gpu.barrier()
+
+
+def smid_words(rows, d):
+    """LDS words of ``rows`` rows of the shared intermediate: its MXFP8
+    words (``sxl``, the last K step's reads past the last row included), its
+    codes (``sxsl``)."""
+    return (
+        rows * lds_row(d.sh_inter // 4) + lds_tail(d.sh_inter),
+        rows * lds_row(d.sh_inter // 32),
+    )
+
+
+def shared_by_wave(s, rs):
+    """Whether the shared expert's down runs by wave (``down_shared_by_wave``):
+    down by unit, and WAVES token tiles of its intermediate fit in the waves'
+    scale blocks, which it takes over past the units (DP attention over 8
+    ranks; over 2 its share is 4x as wide)."""
+    sxl, sxsl = smid_words(WAVES * TILE, rs.dims)
+    return down_by_unit(rs) and sxl + sxsl <= WAVES * down_wsl_words(rs.dims)
 
 
 @traced
@@ -2199,15 +2720,16 @@ def down_combine(c, task, j, t0, n):
         routed = fx.Float32(0.0)
         for k in range_constexpr(topk):
             added = routed + contrib_load(c, j, t * topk + k, r)
-            if const_expr(c["rs"].ep > 1):
-                # another rank's pick: no contribution here (its LDS word
-                # never written: selected away, not multiplied by zero)
+            if const_expr(picks_masked(c)):
+                # another rank's pick or a pad row's: no contribution here
+                # (its LDS word never written: selected away, not multiplied
+                # by zero)
                 local = is_local(c, c["rs"].route_id(tab, s, t, k))
                 added = local.select(added, routed)
             routed = added
         # the address afresh: hoisted, it was held a VGPR across every tile's
         # and task's combine (expert parallel, 12 rows a rank: a spill)
-        fx.ptr_store(bf16_round(routed + shared), c["pair"] + fresh(tid))
+        fx.ptr_store(bf16_round(routed + shared), c["pair"] + pin_v(tid))
     gpu.barrier()
     if tid < ROWS * n // 2:
         rp = tid % (ROWS // 2)
@@ -2218,24 +2740,24 @@ def down_combine(c, task, j, t0, n):
         col = task * ROWS + 2 * rp
         if const_expr(c["shard_f"]):
             # a sharded residual: the column's owner only (a reduce-scatter)
-            for p in range_constexpr(d.ranks):
+            for p, base in enumerate(c["bases"]):
                 if col // (HIDDEN // d.ranks) == p:
                     c["put_bf"](
-                        preg(c["peer_addr"](p), c["peer"]["ffn"], "ffn"),
+                        preg(base, c["peer"], "ffn"),
                         2 * region_pair(c["rank"], t, s, col), [v0, v1],
                     )  # fmt: skip
         elif const_expr(c["tok_par"]):
             # to the token's owner only, at its own token index there
             own_n = own_count(s, d.ranks)
             owner = t // own_n
-            for p in range_constexpr(d.ranks):
+            for p, base in enumerate(c["bases"]):
                 if owner == p:
-                    dst = preg(c["peer_addr"](p), c["peer"]["ffn"], "ffn")
+                    dst = preg(base, c["peer"], "ffn")
                     pair = region_pair(c["rank"], t - p * own_n, own_n, col)
                     c["put_bf"](dst, 2 * pair, [v0, v1])
         else:
-            for p in range_constexpr(d.ranks):
-                dst = preg(c["peer_addr"](p), c["peer"]["ffn"], "ffn")
+            for base in c["bases"]:
+                dst = preg(base, c["peer"], "ffn")
                 c["put_bf"](dst, 2 * region_pair(c["rank"], t, s, col), [v0, v1])
     gpu.barrier()
 
@@ -2334,32 +2856,47 @@ def stage_reduce(c, task):
 
 @traced
 def reduce_pair(c, task, idx):
-    """Thread ``idx``'s column pair of token idx / 64."""
+    """Thread ``idx``'s column pair of token idx / 16 (the ``collapse``
+    hooks around it)."""
     s, tp = c["S"], c["d"].ranks
     a = c["args"]
+    hooks = c["collapse"]
+    # (run kernel) every iteration of a run: the columns to PND too (``layer_run``)
+    pnd = c.get("pnd")
     if idx < s * RED_COLS // 2:
         t = idx // (RED_COLS // 2)
         col = task * RED_COLS + 2 * (idx % (RED_COLS // 2))
-        own = preg(c["sym"], c["peer"]["ffn"], "ffn")
+        if const_expr(hooks is not None):
+            got = hooks["loads"](task, t, col)
+        own = preg(c["sym"], c["peer"], "ffn")
         acc0, acc1 = sum_partials(
             c["poll"], own, lambda src: region_pair(src, t, s, col), tp
         )
-        bo.buffer_store(acc0.to(fx.BFloat16), rsrc(a["out"]), t * HIDDEN + col)
-        bo.buffer_store(acc1.to(fx.BFloat16), rsrc(a["out"]), t * HIDDEN + col + 1)
+        # the pair one word (col even: word-aligned)
+        word = bf16_pair(acc0, acc1).bitcast(fx.Int32)
+        bo.buffer_store(word, rsrc(a["out"]), (t * HIDDEN + col) // 2)
+        if const_expr(hooks is not None):
+            hooks["push"](idx, t, col, word, got)
+        if const_expr(pnd is not None):
+            # this rank's columns, a tagged bf16 pair a (row, column pair):
+            # put_bf's index is the pair's element (= its first word)
+            per = RED_TASKS // tp * RED_COLS
+            c["put_bf"](pnd, t * per + (col - c["rank"] * per), [acc0, acc1])
 
 
-def moe_smem(s, rs, timeline):
-    """K2b's LDS (``timeline``: with its own stamp record)."""
+def moe_smem(s, rs):
+    """K2b's LDS; the stamp record lies outside it (the launch's ``Stamps``)."""
 
     @fx.struct
     class Smem:
         # an ug task's partial C: 2 tiles a wave (``ug_red_slot``)
         red: fx.Array[fx.Float32, 2 * WAVES * 64 * 4, 16]
         tab: fx.Array[fx.Int32, rs.tab_words, 16]
-        pair: fx.Array[fx.Float32, ROWS * s, 16]
+        # a token tile's 16 rows a token: the shared stage's, ``smid_quant``'s
+        # and ``down_combine``'s, each a tile at a time
+        pair: fx.Array[fx.Float32, ROWS * tile_rows(s), 16]
         # one stage's buffers at a time (``stage_lds``)
         stage: fx.Array[fx.Int32, sum(stage_lds(s, rs)["words"].values()), 16]
-        tls: fx.Array[fx.Int64, TL_POINTS if timeline else 1, 16]
 
     return Smem
 
@@ -2395,49 +2932,73 @@ def stage_lds(s, rs):
     ug_x8 = ug_rows * lds_row(X8_WORDS)
     ug_wsl = WAVES * UG_WSL_WORDS
     down_wsl = WAVES * down_wsl_words(d)
-    sxl = rows * lds_row(d.sh_inter // 4) + lds_tail(d.sh_inter)
-    sxsl = rows * lds_row(d.sh_inter // 32)
-    # a CTA's two down tasks' contributions, a pick's 16 rows of bf16 a task
-    contrib = 2 * rs.picks * 8
+    # down by queue units: every token's shared intermediate at once
+    # (``shared_down_unit``)
+    sxl, sxsl = smid_words(s if rs.down_y else rows, d)
     # down by queue units (``run_down_y``): a slot's MID rows and codes, in place of
-    # the contributions
-    dml = TILE * lds_row(d.mid_words)
-    dmsl = TILE * lds_row(d.inter // 32)
+    # the contributions; down by unit (``load_unit_mid``): a unit's, its pick
+    # tiles' group
+    by_unit = down_by_unit(rs)
+    mid_rows = DOWN_TILE_GROUP * TILE if by_unit else TILE
+    dml = mid_rows * lds_row(d.mid_words)
+    dmsl = mid_rows * (unit_code_row(d) if by_unit else lds_row(d.inter // 32))
+    # the shared intermediate's tile(s), then each down task's contributions (a
+    # CTA's two, a pick's 16 rows of bf16 a task; none down by unit, whose
+    # contributions are DCON's: ``down_by_units``) and its shared rows. By
+    # wave (``down_shared_by_wave``, past the units): its WAVES tiles over the
+    # waves' scale blocks
+    if shared_by_wave(s, rs):
+        sx0, sx_words, past_sx, contrib = 0, smid_words(WAVES * TILE, d)[0], down_wsl, 0
+    else:
+        sx0, sx_words, past_sx = down_wsl, sxl, down_wsl + sxl + sxsl
+        contrib = 0 if by_unit else 2 * rs.picks * 8
+    # by unit, the units' MID past their scale blocks (one a wave,
+    # ``down_units``): the shared tiles and rows land past the units (a
+    # barrier, ``take_down_unit``'s); by queue units past the shared tile
+    dml0 = WAVES * down_scale_words(d) if by_unit else down_wsl + sxl + sxsl
     offsets = {
         "rxl": 0, "x8l": 0, "x8sl": x8,
         "wsl": 0, "x8rl": ug_wsl, "x8rsl": ug_wsl + ug_x8,
-        "sxl": down_wsl, "sxsl": down_wsl + sxl,
-        "contrib": down_wsl + sxl + sxsl,
-        "sdl": down_wsl + sxl + sxsl + contrib,
-        "dml": down_wsl + sxl + sxsl, "dmsl": down_wsl + sxl + sxsl + dml,
+        "sxl": sx0, "sxsl": sx0 + sx_words,
+        "contrib": past_sx,
+        "sdl": past_sx + contrib,
+        "dml": dml0, "dmsl": dml0 + dml,
     }  # fmt: skip
     words = {
         "router": rs.router_groups[1] * (lds_row(ROUTER_K // 2) + 1),
         "shared": x8 + groups,
         "ug": ug_wsl + ug_rows * lds_row(X8_WORDS) + ug_codes,
-        "down": down_wsl + sxl + sxsl + contrib + 2 * s * ROWS,
-        "down_y": down_wsl + sxl + sxsl + dml + dmsl,
+        "down": past_sx + contrib + 2 * s * ROWS,
+        "down_mid": dml0 + dml + dmsl,
     }
     return {"offsets": offsets, "words": {"all": max(words.values())}}
 
 
-def moe_context(s, rs, lds, mb, bases, layout, scratch, args, rank, sym, numa=""):
-    """K2b's stage context: LDS, mailbox, scratch regions, arguments. Its lane math
-    starts from a ``fresh`` thread id: in the merged K2 it is not K2a's, held
-    from K2a's stages on. The lane by a mask: the signed ``%`` of an id LLVM
+def moe_context(
+    s, rs, lds, mb, bases, peer, layout, scratch, args, rank, sym, numa=""
+):  # fmt: skip
+    """K2b's stage context: LDS, mailbox, the MoE's ranks (``bases``:
+    ``group_view``) and the step's peer layout (``peer``), scratch regions,
+    arguments. Its lane math starts from a pinned thread id (``pin_v``): in
+    the merged K2 it is not K2a's, held from K2a's stages on. The lane by a
+    mask: the signed ``%`` of an id LLVM
     cannot see is non-negative kept its sign fix-up live in VGPRs through the
     ug loop (expert parallel: a spill). The wave a VGPR here, an SGPR in the ug
     stage only (``run_moe``)."""
-    tid = fresh(fx.thread_idx.x)
+    tid = pin_v(fx.thread_idx.x)
     c = {
         "S": s, "tid": tid, "bid": fx.block_idx.x, "lane": tid & 63,
         "wave": tid // 64,
         # a sharded residual (``layer``): the output reduce-scattered
         "shard_f": False,
+        # the reduce's hooks on each pair it reduces (``loads`` before its
+        # partials' wait, ``push`` after its store), or None
+        # (``layer_post.bind_collapse_out``)
+        "collapse": None,
         "red": lds.red.ptr, "tab": lds.tab.ptr, "pair": lds.pair.ptr,
         "put": mb.put, "put_bf": mb.put_bf, "put_words": mb.put_words,
-        "poll": mb.poll, "peer_addr": lambda p: bases[p],
-        "rank": rank, "sym": sym, "peer": peer_offsets(s, rs.dims), "rs": rs,
+        "poll": mb.poll, "bases": bases,
+        "rank": rank, "sym": sym, "peer": peer, "rs": rs,
         "d": rs.dims, "args": args,
         # x (``ffn_normed``) before this launch: plain loads, no readiness wait
         "x_cm": 0, "x_ready": False,
@@ -2450,26 +3011,51 @@ def moe_context(s, rs, lds, mb, bases, layout, scratch, args, rank, sym, numa=""
     d = rs.dims
     # expert parallel: this rank's first routed expert
     c["e0"] = rank * rs.local_experts if const_expr(rs.ep > 1) else 0
-    if const_expr(rs.dpa):
-        # DP attention: its part of the replicated shared expert, gate row
-        # tiles from rank part, up tiles past every gate tile
-        c["sh_gate0"] = rank * d.shared_tasks
-        c["sh_up0"] = SHARED_INTER // ROWS + rank * d.shared_tasks
-    else:
-        c["sh_gate0"], c["sh_up0"] = 0, d.shared_tasks
+    # the shared expert's gate row tiles from the rank's part (DP attention:
+    # of the replicated weight), its up tiles past the stored gate half
+    c["sh_gate0"] = rank * d.shared_tasks if const_expr(rs.dpa) else 0
+    c["sh_up0"] = d.sh_stored // ROWS + c["sh_gate0"]
     for name, off in stage_lds(s, rs)["offsets"].items():
         c[name] = lds.stage.ptr + off
     c.update(region_addrs(scratch, layout, numa, args["numa_word"]))
+    if const_expr(rs.dpa):
+        c.update(x8_dispatch(s, mb, bases, sym, peer))
     # where routes go and are read: this launch's scratch, every row routed here
     c["route_dsts"], c["route_src"] = [c["route"]], c["route"]
     c["route_rows"], c["route_t0"] = s, 0
     if const_expr(rs.routes_pushed):
         # each rank routes its own rows (DP attention: its own step's) and
         # pushes them to every rank's RT (``run_moe``)
-        rt = c["peer"]["rt"]
-        c["route_src"] = preg(sym, rt, "rt")
-        c["route_dsts"] = [preg(bases[p], rt, "rt") for p in range(rs.dims.ranks)]
+        c["route_src"] = preg(sym, peer, "rt")
+        c["route_dsts"] = [preg(base, peer, "rt") for base in bases]
     return c
+
+
+def x8_dispatch(s, mb, bases, sym, peer) -> dict:
+    """DP attention: the MoE rows' MXFP8 in the peer buffer (X8D), each row
+    quantized once, by its owner, and put as plain words into every rank's
+    copy (``x8_dst``), then flagged in every rank's X8R. A layer writes the
+    copy of its tag's parity: a rank a layer ahead never overwrites rows
+    another rank still reads. A CTA's k-th copy is rank (bid + k)'s: the
+    CTAs' stores spread over the links at once, where one order for all put
+    every CTA's on one link at a time (``tep/xgmi_write.py``)."""
+    copy = x8_copy_bytes(s)
+    # the layer's parity: its static tag's (never the epoch's)
+    at = fx.Int64(mb.static_tag & 1) * copy
+    bid = fx.block_idx.x
+
+    def rows(base):
+        words = shift(preg(base, peer, "x8d"), at)
+        return words, shift(words, s * X8_WORDS * 4)
+
+    x8, x8s = rows(sym)
+    return {
+        "x8": x8,
+        "x8s": x8s,
+        "x8rdy": preg(sym, peer, "x8r"),
+        "x8_dst": lambda k: rows(bases[(bid + k) % len(bases)]),
+        "x8r_dsts": [preg(base, peer, "x8r") for base in bases],
+    }
 
 
 @traced
@@ -2477,10 +3063,17 @@ def run_moe(c, key, bid, tls, tl0, before_ug=None):
     """K2b's stages, in order; ``timeline`` stamps from point ``tl0`` + 1.
     ``before_ug()``: a caller's stage between shared and ug, stamped there (the
     later stamps one point on)."""
+    tl_ug = tl0 + int(before_ug is not None)
+    moe_front(c, key, bid, tls, tl0, before_ug)
+    moe_tail(c, key, bid, tls, tl_ug)
+
+
+@traced
+def moe_front(c, key, bid, tls, tl0, before_ug):
+    """xq, router, route, shared, then ``before_ug()``."""
     s, timeline, tid = key.tokens, key.timeline, c["tid"]
     router_tasks = c["rs"].router_tasks
     route0, shared0 = c["rs"].route0, c["rs"].shared0
-    ug_tasks = c["rs"].max_u * c["rs"].ug_parts
     if const_expr(c.get("gather_x") is not None and not c["rs"].dpa):
         # a token-parallel launch: the other ranks' rows land first, each on
         # the CTA whose xq then takes it
@@ -2488,14 +3081,19 @@ def run_moe(c, key, bid, tls, tl0, before_ug=None):
         for t in range(first_task(bid, XQ0), s, BLOCKS):
             gather_rows(c, t)
     enter_stage("k2b.xq")
-    for t in range(first_task(bid, XQ0), s, BLOCKS):
-        if const_expr(c["rs"].dpa):
-            # another rank's token: quantized straight from its push
-            xq_token_dpa(c, t)
-        else:
+    if const_expr(c["rs"].dpa):
+        # this rank's own rows, into every rank's X8D (``x8_dispatch``)
+        own = c["rs"].router_rows
+        for j in range(first_task(bid, XQ0), own, BLOCKS):
+            t = c["rank"] * own + j
             await_x(c, [t])
             stage_xq(c, t)
-        publish(c["put"], c["x8rdy"], t, 1, tid == 0)
+            publish(put_all(c["put"]), c["x8r_dsts"], t, 1, tid == 0)
+    else:
+        for t in range(first_task(bid, XQ0), s, BLOCKS):
+            await_x(c, [t])
+            stage_xq(c, t)
+            publish(c["put"], c["x8rdy"], t, 1, tid == 0)
     stamp(timeline, tls, tid, tl0 + 1)
     multi = len(token_tiles(s)) > 1
     enter_stage("k2b.router")
@@ -2531,20 +3129,26 @@ def run_moe(c, key, bid, tls, tl0, before_ug=None):
         if unit < units:
             shared_unit(c, unit, multi)
     stamp(timeline, tls, tid, tl0 + 4)
-    late = before_ug is not None
-    if const_expr(late):
+    if const_expr(before_ug is not None):
         # the caller's LDS is the same union: a barrier hands it over
         gpu.barrier()
         before_ug()
         stamp(timeline, tls, tid, tl0 + 5)
-    shift = int(late)
+
+
+@traced
+def moe_tail(c, key, bid, tls, tl0):
+    """ug, down, reduce; stamps from ``tl0`` + 5."""
+    s, timeline, tid = key.tokens, key.timeline, c["tid"]
+    ug_tasks = c["rs"].max_u * c["rs"].ug_parts
+    multi = len(token_tiles(s)) > 1
     enter_stage("k2b.ug")
     c["xl"], c["xsl"] = c["x8rl"], c["x8rsl"]
     # the ug stage's wave an SGPR: the signed // of an id LLVM cannot see is
     # non-negative kept its fix-up live in VGPRs through the ug loop (TP 2,
     # 12 rows: a spill). Elsewhere a VGPR: as an SGPR it slowed down (TP 4,
     # 48 rows +4 us)
-    cu = {**c, "wave": uniform(c["tid"] >> 6)}
+    cu = c | {"wave": uniform(c["tid"] >> 6)}
     if const_expr(multi):
         # past one token tile a task gathers its pick tile's rows itself, or up
         # to ``UG_X_RESIDENT_MAX`` rows reads them from every token's x loaded
@@ -2560,23 +3164,32 @@ def run_moe(c, key, bid, tls, tl0, before_ug=None):
         load_route(c, c["tab"])
         n_tiles = c["rs"].tile_first(c["tab"], c["rs"].n_union(c["tab"], s))
         ug_total = mplan.ug_tasks(n_tiles, c["rs"].ug_parts)
-        task = first_task(bid, c["rs"].ug0)
-        while ug_task_id(task, ug_placed(c["rs"])) < ug_total:
-            task = stage_ug_tile(cu, task, ug_total)
         if const_expr(down_by_unit(c["rs"])):
-            publish(c["put"], c["ugc"], bid, 1, tid == 0)
+            # this CTA's XCD's range of the part-major tasks: the first round
+            # placed (a take before the loop here crashed: illegal address),
+            # then a take a task (``ug_xcd_next``)
+            xcd_count = ug_xcd_tasks(cu, bid % XCDS)
+            j = bid // XCDS
+            while j < xcd_count:
+                j = ug_xcd_next(cu, j)
+        else:
+            task = first_task(bid, c["rs"].ug0)
+            while ug_task_id(task, ug_placed(c["rs"])) < ug_total:
+                task = stage_ug_tile(cu, task, ug_total)
     else:
         # one token tile: every task placed (its x in LDS once a CTA)
         loaded = fx.Int32(0)
         for task in range(first_task(bid, c["rs"].ug0), ug_tasks, BLOCKS):
             if loaded == 0:
                 # X8 (ready long before the routing) first: after the routing
-                # lands only its own poll remains
-                load_x8_rows(c, "x8", "x8s", c["x8rl"], c["x8rsl"], lambda j: j, s)
+                # lands only its own poll remains. Its rows' loads all at once
+                # (``stage_x8_rows``; the wave an SGPR for their LDS DMA)
+                await_x8_rows(c, lambda j: j, s)
+                stage_x8_rows(cu, s)
                 load_route(c, c["tab"])
             loaded = fx.Int32(1)
             stage_ug(cu, task)
-    stamp(timeline, tls, tid, tl0 + shift + 5)
+    stamp(timeline, tls, tid, tl0 + 5)
     enter_stage("k2b.down")
     assert BLOCKS < DOWN_TASKS <= 2 * BLOCKS
     # the route table is in LDS already past one token tile (every CTA loads it
@@ -2584,42 +3197,58 @@ def run_moe(c, key, bid, tls, tl0, before_ug=None):
     # slots than CTAs), whose first loads it; else load it
     if const_expr(not multi and ug_tasks <= BLOCKS):
         load_route(c, c["tab"])
-    # every CTA its tile; the first DOWN_TASKS - BLOCKS to get here an extra
-    # one too: the CTAs whose ug ended first (by bid, those ending last held
-    # two tiles and ended the stage)
-    down_task = first_task(bid, DOWN0)
-    rank = take_down_rank(c)
-    has_second = rank < DOWN_TASKS - BLOCKS
     by_unit = down_by_unit(c["rs"])
     if const_expr(c["rs"].down_y):
-        # the combine's second task: live for the first arrivals only
-        cy = dict(c)
-        cy["second_live"] = has_second
-        run_down_y(cy, [down_task, has_second.select(BLOCKS + rank, down_task)])
-    elif const_expr(by_unit):
-        # the down stamp at the units' end: the combine is timed in the reduce
-        second = has_second.select(BLOCKS + rank, down_task)
-        down_by_units(
-            {**c, "second_live": has_second}, [down_task, second],
-            lambda: stamp(timeline, tls, tid, tl0 + shift + 6),
-        )  # fmt: skip
-    elif const_expr(c["rs"].down_one_call):
-        # a CTA without a second runs its own again (L2 hits), pushed once
-        second = has_second.select(BLOCKS + rank, down_task)
-        stage_down({**c, "second_live": has_second}, [down_task, second])
-    elif has_second:
-        stage_down(c, [down_task, BLOCKS + rank])
+        # the combine an equal range a CTA: no per-CTA tasks
+        run_down_y(c)
     else:
-        stage_down(c, [down_task])
+        # every CTA its tile; the first DOWN_TASKS - BLOCKS to get here an
+        # extra one too: the CTAs whose ug ended first (by bid, those ending
+        # last held two tiles and ended the stage)
+        down_task = first_task(bid, DOWN0)
+        rank = take_down_rank(c)
+        has_second = rank < DOWN_TASKS - BLOCKS
+        if const_expr(by_unit):
+            # the down stamp at the units' end: the combine is timed in the reduce
+            second = has_second.select(BLOCKS + rank, down_task)
+            down_by_units(
+                c | {"second_live": has_second}, [down_task, second],
+                lambda: stamp(timeline, tls, tid, tl0 +6),
+            )  # fmt: skip
+        elif const_expr(c["rs"].down_one_call):
+            # a CTA without a second runs its own again (L2 hits), pushed once
+            second = has_second.select(BLOCKS + rank, down_task)
+            stage_down(c | {"second_live": has_second}, [down_task, second])
+        elif has_second:
+            stage_down(c, [down_task, BLOCKS + rank])
+        else:
+            stage_down(c, [down_task])
     if const_expr(not by_unit):
-        stamp(timeline, tls, tid, tl0 + shift + 6)
+        stamp(timeline, tls, tid, tl0 + 6)
+    moe_reduce(c, key, bid, tls, tl0)
+
+
+@traced
+def moe_reduce(c, key, bid, tls, tl0):
+    """The reduce stage, stamped at ``tl0`` + 7."""
+    timeline, tid = key.timeline, c["tid"]
     enter_stage("k2b.reduce")
+    # (run kernel, RQW) a caller's side work on the reduce CTAs' idle wave
+    # (``layer_run``)
+    reduce_side = c.get("reduce_side")
+    if const_expr(reduce_side is not None):
+        reduce_side()
     # token parallel: this rank's tokens' sums only (``out`` from its first
     # token's row, or from row 0: ``out_local``)
     if const_expr(c["tok_par"]):
         cr = own_view(c, () if c["out_local"] else ("out",))
     else:
         cr = c
+    if const_expr(c["rs"].dpa):
+        # the thread id re-read here to keep register pressure off the down
+        # stage
+        tid = pin_v(fx.thread_idx.x)
+        cr = cr | {"tid": tid}
     # a sharded residual: this rank's columns only (their partials' owner)
     red_own = RED_TASKS // c["d"].ranks if c["shard_f"] else RED_TASKS
     for unit in range(first_task(bid, RED0), red_own, BLOCKS):
@@ -2627,7 +3256,7 @@ def run_moe(c, key, bid, tls, tl0, before_ug=None):
         if const_expr(c["shard_f"]):
             task = c["rank"] * red_own + unit
         stage_reduce(cr, task)
-    stamp(timeline, tls, tid, tl0 + shift + 7)
+    stamp(timeline, tls, tid, tl0 + 7)
 
 
 @traced
@@ -2650,15 +3279,14 @@ def shared_unit(c, unit, multi):
         stage_shared(c, task, gops, None, t0, n)
 
 
-@traced
-def xq_token_dpa(c, t):
-    """DP attention's xq of token t: this rank's own after its norm, another
-    rank's from its push."""
-    if t // c["rs"].router_rows == c["rank"]:
-        await_x(c, [t])
-        stage_xq(c, t)
-    else:
-        stage_xq_pushed(c, t)
+def put_all(put):
+    """``put`` into each of a list of regions (a flag on every rank)."""
+
+    def put_each(dsts, i, v):
+        for dst in dsts:
+            put(dst, i, v)
+
+    return put_each
 
 
 @traced
@@ -2674,11 +3302,17 @@ def await_x(c, tokens):
         c["poll"]([(c["xrdy"], t, 1) for t in tokens])
 
 
+@traced
 def await_router_x(c, tokens):
-    """The router's wait for x: none where it normalizes the seam's LIN
-    itself (``dot_norm``)."""
-    if const_expr(c.get("dot_norm") is None):
-        await_x(c, tokens)
+    """The router's wait for x (``tokens`` consecutive): none where it
+    normalizes the seam's LIN itself (``dot_norm``); else a token's flag a
+    thread, then the CTA's barrier -- not every thread polling every token's,
+    which put the polls in series batches of POLL_MAX."""
+    if const_expr(c.get("dot_norm") is None and c["x_ready"]):
+        n = len(tokens)
+        if c["tid"] < n:
+            c["poll"]([(c["xrdy"], plus(tokens[0], fx.min(c["tid"], n - 1)), 1)])
+        gpu.barrier()
 
 
 def moe_args(*values) -> dict:
@@ -2688,16 +3322,26 @@ def moe_args(*values) -> dict:
     return dict(zip(names, values))
 
 
+@builds(MoeBuild, ABI)
 def build_moe(key: MoeBuild):
     s = key.tokens
     timeline = key.timeline
-    assert 1 <= s <= MAX_MOE_ROWS
     rs = route_shape(key)
     assert rs.experts // 64 in SORT_NETS
     layout = scratch_layout(key)
+    peer = peer_layout(key.peer)
+    moe_ranks = key.peer.ranks(WriterGroup.MOE)
     keyed = key_tuple(key, SOURCES)
-    Smem = moe_smem(s, rs, timeline)
-    assert lds_bytes(Smem) <= LDS_BYTES, f"K2b's LDS outgrows a CU's at {rs}"
+    Smem = moe_smem(s, rs)
+
+    @fx.struct
+    class Stamps:
+        tls: fx.Array[fx.Int64, TL_POINTS if timeline else 1, 16]
+
+    if lds_bytes(Stamps) + lds_bytes(Smem) > LDS_BYTES:
+        # the routing of these experts over these rows: its width takes the
+        # original path
+        raise MonoUnsupported(f"K2b's LDS outgrows a CU's at {rs}")
 
     name = kernel_symbol("v41_moe", s=s, e=rs.experts, k=rs.topk, tl=int(timeline))
 
@@ -2711,29 +3355,20 @@ def build_moe(key: MoeBuild):
     ):  # fmt: skip
         tid = fx.thread_idx.x
         bid = fx.block_idx.x
-        lds = fx.SharedAllocator().allocate(Smem).peek()
+        alloc = fx.SharedAllocator()
+        tls = alloc.allocate(Stamps).peek().tls.ptr
+        lds = alloc.allocate(Smem).peek()
         args = moe_args(
-            x,
-            gate_w,
-            bias,
-            w13,
-            w13_s,
-            w2,
-            w2_s,
-            sgu,
-            sgu_s,
-            sw2,
-            sw2_s,
-            out,
+            x, gate_w, bias, w13, w13_s, w2, w2_s, sgu, sgu_s, sw2, sw2_s, out,
             queue_words,
-        )
-        args["numa_word"] = numa_word
-        c = moe_context(
-            s, rs, lds, mailbox(layer, scratch, key.diag_off, layout),
-            peer_bases(peers, rs.dims.ranks), layout, scratch, args,
-            rank, sym, key.numa,
         )  # fmt: skip
-        tls = lds.tls.ptr
+        args["numa_word"] = numa_word
+        bases, rank, _ = group_view(peers, sym, rank, moe_ranks)
+        c = moe_context(
+            s, rs, lds,
+            mailbox(layer, scratch, key.diag_off, layout, step_epoch(sym)),
+            bases, peer, layout, scratch, args, rank, sym, key.numa,
+        )  # fmt: skip
         stamp_begin(timeline, tls, tid, TL_POINTS)
         run_moe(c, key, bid, tls, 0)
         stamp_flush(timeline, tls, tl, tid, bid, TL_POINTS)

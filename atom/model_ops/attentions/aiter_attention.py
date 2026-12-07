@@ -36,6 +36,7 @@ from .backends import (
 )
 from .mha_kv_pool import MhaKvPool
 from .pool_layout.entry_arena import EntryField, carve
+from .pool_layout.layer_major_page_unit_geometry import layer_major_page_unit_bytes
 from .pool_layout.pool_rows import KvGeometry
 from .pool_layout.sub_pool_spec import SubPoolSpec, page_pool
 from .token_layout.batch_ids import build_cu_seqlens
@@ -47,6 +48,21 @@ from .token_layout.decode import (
 from .token_layout.slots import slot_mapping
 
 logger = logging.getLogger("atom")
+
+
+def _dense_decode_metadata_read(model_runner) -> bool:
+    """Whether a decode step's dense-attention metadata, `kv_indices` and the
+    FlyDSL work plan, has a reader.
+
+    The model and its drafter each say (`reads_dense_decode_metadata`): a model
+    whose attention layers all find their pages another way, or a drafter that
+    builds its own, says no. One that does not say reads them.
+    """
+    model = getattr(model_runner, "model", None)
+    drafter = getattr(model_runner, "drafter", None)
+    return getattr(model, "reads_dense_decode_metadata", True) or (
+        drafter is not None and getattr(drafter, "reads_dense_decode_metadata", True)
+    )
 
 
 def cdiv(a, b):
@@ -213,6 +229,12 @@ class AiterAttentionMetadataBuilder(CommonAttentionBuilder):
         self._has_sparse_attention = bool(sparse_cfg) and _is_minimax_m3_config(
             hf_config
         )
+        self._dense_decode_metadata_read = _dense_decode_metadata_read(model_runner)
+        if not self._dense_decode_metadata_read:
+            logger.info(
+                "decode steps build no kv_indices / FlyDSL work plan: neither "
+                "the model nor its drafter reads them"
+            )
         # The backend's own, from the one rule `make_kv_pool` also reads, so a
         # draft resolving here gets it from its own config the same way.
         # `CommonAttentionBuilder` holds it to dividing the scheduler's.
@@ -406,6 +428,11 @@ class AiterAttentionMetadataBuilder(CommonAttentionBuilder):
     def _paged_entry_bytes(self) -> int:
         """What one scheduler block costs, over every pool this model needs."""
         return sum(pool.entry_bytes for pool in self._declare_kv_pools().values())
+
+    def checkpoint_page_unit_bytes(self) -> int:
+        """Bytes one block publishes, its fields without their alignment: the
+        unit a draft's per-request state stores its checkpoints in."""
+        return layer_major_page_unit_bytes(self._declare_kv_pools().values())
 
     def _module_kinds(self, module) -> tuple:
         """A KV row keyed by the module's own geometry, and an indexer row.
@@ -937,6 +964,8 @@ class AiterAttentionMetadataBuilder(CommonAttentionBuilder):
                 num_idx_heads=self._num_idx_heads,
                 n_valid_column_per_row_out=self._n_valid_column_per_row_buffer(),
                 index_scorer=self._index_scorers.get(""),
+                # a warmup's attention is skipped: nothing would consume the codes
+                qkv_chain=not skip_update,
             )
         # Same short-circuit as the metadata launch above. A dummy step would
         # refresh the live work_info from synthetic lengths, but every real
@@ -1104,16 +1133,17 @@ class AiterAttentionMetadataBuilder(CommonAttentionBuilder):
                 running_bs, self.model_runner.forward_vars["max_qlen"]
             ).items():
                 setattr(attn_metadata, name, value)
-        kv_indices_generate_triton(
-            attn_metadata.block_tables,
-            attn_metadata.kv_indices,
-            attn_metadata.kv_indptr,
-            self.block_ratio,
-            max_seqlen_k,
-        )
-        attn_metadata.flydsl_work_plan = self.refresh_flydsl_plan(
-            attn_metadata.context_lens
-        )
+        if self._dense_decode_metadata_read:
+            kv_indices_generate_triton(
+                attn_metadata.block_tables,
+                attn_metadata.kv_indices,
+                attn_metadata.kv_indptr,
+                self.block_ratio,
+                max_seqlen_k,
+            )
+            attn_metadata.flydsl_work_plan = self.refresh_flydsl_plan(
+                attn_metadata.context_lens
+            )
         if self._has_sparse_attention:
             # Plain decode (q==1) and eagle3 spec-verify (q==num_spec+1) both run
             # the DECODE sparse path; the decode kernels handle q>1 per-token
@@ -1159,7 +1189,10 @@ class AiterAttentionMetadataBuilder(CommonAttentionBuilder):
         ub_attn: AttentionMetaData,
         max_seqlen_q: int,
     ) -> None:
-        super().finish_ubatch(ubatch_idx, ub, ub_attn, max_seqlen_q)
+        # The base's work is the micro-batch's kv_indices, built only for a
+        # reader (`_dense_decode_metadata_read`).
+        if self._dense_decode_metadata_read:
+            super().finish_ubatch(ubatch_idx, ub, ub_attn, max_seqlen_q)
         running_bs = ub.running_bs
         if self.block_size in (256, 1024):
             self.set_aiter_persistent_worker_buffers(
@@ -1190,6 +1223,45 @@ class AiterAttentionMetadataBuilder(CommonAttentionBuilder):
                 # would be overwritten by the second before the first one's layers ran
                 index_scorer=self._index_scorers.get(f"ub{ubatch_idx}_"),
             )
+
+    @property
+    def supports_token_graph(self) -> bool:
+        """MiniMax-M3 sizes every launch outside its attention by the token
+        count alone, so its prefill may pad to a recorded token-graph bucket;
+        its attention impls keep to the step's rows themselves. Their cache
+        writes take the bucket's rows and skip the pads' -1 slots; the sparse
+        one runs its index top-k and attention on the rows the prefill
+        metadata covers (`SparseMHAPagedAttentionImpl._metadata_rows`), a
+        dense layer's attends the scheduled rows
+        (`MiniMaxM3DenseAttentionImpl`).
+        Only a MiniMax-M3 config with its sparse attention sets
+        `_has_sparse_attention`, so the other models this builder serves keep
+        eager prefills.
+
+        Not under DP: a decoding or idle rank would replay the prefill
+        recording (`ForwardMode._pad_to_token_graph`), whose regions serve a
+        prefill alone. Nor under Ulysses SP, whose attention records inline
+        into the decode token graphs on the premise that no prefill one is
+        recorded (`sp_attention`). Nor under PCP: a bucket is recorded on a
+        dummy step, whose MoE skips the PCP all-reduce a live prefill needs."""
+        config = self.model_runner.config
+        return (
+            self._has_sparse_attention
+            and config.parallel_config.data_parallel_size == 1
+            and config.sequence_parallel_size == 1
+            and config.prefill_context_parallel_size == 1
+        )
+
+    def step_needs_eager(self, batch: ScheduledBatch) -> bool:
+        # the batch's own fields first: only a prefill carrying images
+        # evaluates `supports_token_graph`
+        if (
+            batch.multimodal_data
+            and batch.total_tokens_num_prefill > 0
+            and self.supports_token_graph
+        ):
+            return True
+        return super().step_needs_eager(batch)
 
     def build_for_cudagraph_capture(
         self, bs: int, *, decode_ubatch_slices=None

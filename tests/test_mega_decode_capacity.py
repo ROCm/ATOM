@@ -39,11 +39,13 @@ def _context(rows, **overrides):
     return SimpleNamespace(**values)
 
 
-def _layer(value=0, layer_id=0, *, pcp_merge=False):
+def _layer(value=0, layer_id=0, *, pcp_merge=False, num_redundant_experts=0):
     return SimpleNamespace(
         layer_id=layer_id,
         prefix=f"model.layers.{layer_id}.ffn.experts",
         moe_parallel_config=SimpleNamespace(pcp_merge=pcp_merge),
+        _shared_in_expert=None,
+        num_redundant_experts=num_redundant_experts,
         **{
             name: torch.full((48, 4), value, dtype=torch.uint8)
             for name in ("_mega_w1", "_mega_w1_scale", "_mega_w2", "_mega_w2_scale")
@@ -61,11 +63,13 @@ def runtime(monkeypatch):
             in_hipgraph=False,
         ),
         tbo=False,
+        ubatch=0,
         capturing=False,
         heap_initialized=False,
         events=[],
         instances={},
         layer=_layer(),
+        shared_in=[],
         small_m_mtpr=SMALL_M_MTPR,
         pcp=1,
     )
@@ -118,9 +122,10 @@ def runtime(monkeypatch):
                 )
             state.events.append(("slot", self.rank, layer_slot))
 
-        def forward(self, x, weights, ids, *, mask_invalid_slots, max_tokens):
+        def forward(self, x, weights, ids, *, mask_invalid_slots, max_tokens, **shared):
             # Pad rows are routed to -1, so combine must skip those slots.
             assert mask_invalid_slots is True
+            state.shared_in.append(shared.get("shared_in"))
             if max_tokens is not None and not (
                 x.shape[0] <= max_tokens <= self.capacity
             ):
@@ -142,7 +147,11 @@ def runtime(monkeypatch):
     stub_module(
         "atom.utils.forward_context", get_forward_context=lambda: state.forward_context
     )
-    stub_module("atom.utils.tbo.ubatching", tbo_active=lambda: state.tbo)
+    stub_module(
+        "atom.utils.tbo.ubatching",
+        tbo_active=lambda: state.tbo,
+        tbo_current_ubatch_id=lambda: state.ubatch,
+    )
     stub_module(
         "atom.distributed.pcp_utils",
         pcp_pad_len=lambda rows: -(-rows // state.pcp) * state.pcp,
@@ -287,6 +296,86 @@ def test_disabled_or_unsupported_cases_keep_the_original_instance(
 
     assert _built(runtime) == [mtpr]
     assert _forwarded(runtime) == [mtpr]
+
+
+@pytest.mark.parametrize("fused", [True, False])
+def test_eplb_redundant_layout_takes_the_decode_capacity_where_fused(
+    runtime, monkeypatch, fused
+):
+    """EP8 with 48 routed experts a rank plus R=8 EPLB redundant slots (392):
+    the decode capacity serves it where AITER fuses that layout."""
+    asked = []
+    mega._redundant_layout_fused.cache_clear()
+    monkeypatch.setattr(
+        mega,
+        "mega_builds_fused_route",
+        lambda **layout: asked.append(layout["experts"]) or fused,
+    )
+    layer = _layer(num_redundant_experts=8)
+    runtime.run(_context(32), experts=392, layer=layer)
+    runtime.run(_context(32), experts=392, layer=layer)
+    mega._redundant_layout_fused.cache_clear()
+
+    capacity = 128 if fused else LARGE_CAPACITY
+    assert _built(runtime) == ([LARGE_CAPACITY, 128] if fused else [LARGE_CAPACITY])
+    assert _forwarded(runtime) == [capacity, capacity]
+    assert asked == [392]  # asked once per layout
+
+
+def test_redundant_layout_asks_aiter_nothing_where_the_small_route_covers_it(
+    runtime, monkeypatch
+):
+    """MI355X at the default decode capacity: AITER's small-input route already
+    covers it (small_m_mtpr >= ATOM_MEGA_DECODE_MTPR), so an EPLB layout with
+    redundant slots keeps the configured capacity without the layout query."""
+    runtime.small_m_mtpr = 512
+    monkeypatch.setattr(mega, "_MEGA_DECODE_MTPR", 128)
+
+    def _no_query(**layout):
+        raise AssertionError("the redundant layout queried AITER")
+
+    mega._redundant_layout_fused.cache_clear()
+    monkeypatch.setattr(mega, "mega_builds_fused_route", _no_query)
+    layer = _layer(num_redundant_experts=8)
+    runtime.run(_context(32), experts=392, layer=layer)
+    mega._redundant_layout_fused.cache_clear()
+
+    assert _built(runtime) == [LARGE_CAPACITY]
+    assert _forwarded(runtime) == [LARGE_CAPACITY]
+
+
+def test_redundant_layout_takes_a_decode_capacity_above_the_small_route(
+    runtime, monkeypatch
+):
+    """The same small-input route under a decode capacity above it (AITER main
+    with ATOM_MEGA_DECODE_MTPR=1024): the layout is asked once and, fused,
+    the decode capacity serves it."""
+    runtime.small_m_mtpr = 512
+    monkeypatch.setattr(mega, "_MEGA_DECODE_MTPR", 1024)
+    asked = []
+    mega._redundant_layout_fused.cache_clear()
+    monkeypatch.setattr(
+        mega,
+        "mega_builds_fused_route",
+        lambda **layout: asked.append(layout["experts"]) or True,
+    )
+    layer = _layer(num_redundant_experts=8)
+    runtime.run(_context(32), experts=392, layer=layer)
+    runtime.run(_context(32), experts=392, layer=layer)
+    mega._redundant_layout_fused.cache_clear()
+
+    assert _built(runtime) == [LARGE_CAPACITY, 1024]
+    assert _forwarded(runtime) == [1024, 1024]
+    assert asked == [392]
+
+
+def test_native_layout_asks_aiter_nothing(runtime, monkeypatch):
+    def _no_query(**layout):
+        raise AssertionError("the native layout queried AITER")
+
+    monkeypatch.setattr(mega, "mega_builds_fused_route", _no_query)
+    runtime.run(_context(32))
+    assert _forwarded(runtime) == [128]
 
 
 @pytest.mark.parametrize("framework", ["vllm", "sglang", "sgl", "rtpllm"])
@@ -678,3 +767,72 @@ def test_fused_route_query_covers_every_instance_built(
     assert not holds_fused or fused
     if num_cu == 256:
         assert holds_fused is fused
+
+
+class _SharedExpert:
+    def __init__(self):
+        self.rows = []
+        self.gate_up_proj = SimpleNamespace(
+            weight=torch.ones(4), weight_scale=torch.zeros(1)
+        )
+        self.w2 = SimpleNamespace(weight=torch.ones(2), weight_scale=torch.zeros(2))
+
+    def __call__(self, x):
+        self.rows.append(x.shape[0])
+        return x + 1
+
+
+def test_an_attached_shared_expert_goes_into_the_routed_call(runtime, monkeypatch):
+    """attach_mega_shared_expert: the call's shared_in carries x's MXFP8 pair,
+    the layer's shared expert weights (gate_up and down each in its own
+    argument) and its dense run over this call's rows; without it the call
+    passes none."""
+    pair = (torch.zeros(1), torch.ones(1))
+
+    class SharedExpertInput:
+        def __init__(self, **kwargs):
+            self.kwargs = kwargs
+
+    stub = ModuleType("aiter.ops.flydsl.kernels.mega_moe.weights")
+    stub.SharedExpertInput = SharedExpertInput
+    monkeypatch.setitem(sys.modules, stub.__name__, stub)
+    blockscale = ModuleType("atom.model_ops.blockscale")
+    blockscale.quantize_fp8 = lambda x: pair
+    monkeypatch.setitem(sys.modules, blockscale.__name__, blockscale)
+    runtime.run(_context(32))
+    assert runtime.shared_in == [None]
+
+    expert = _SharedExpert()
+    layer = _layer()
+    layer._shared_in_expert = expert
+    runtime.run(_context(32), layer=layer)
+    kwargs = runtime.shared_in[-1].kwargs
+    dense = kwargs.pop("dense")
+    gate_up, down = expert.gate_up_proj, expert.w2
+    expected = {
+        "x_fp8": pair[0],
+        "x_scale": pair[1],
+        "gate_up": gate_up.weight,
+        "gate_up_scale": gate_up.weight_scale,
+        "down": down.weight,
+        "down_scale": down.weight_scale,
+    }
+    assert {k: id(v) for k, v in kwargs.items()} == {
+        k: id(v) for k, v in expected.items()
+    }
+    assert torch.equal(dense(), torch.ones(32, 8, dtype=torch.bfloat16))
+    assert expert.rows == [32]
+
+    # moe_forward_shared_mxfp8 holds the caller's MXFP8 pair of x on the
+    # layer, keyed by TBO ubatch: this ubatch's call reads it in place of
+    # quantize_fp8(x), another ubatch's call does not.
+    seam = (torch.full((32, 8), 2.0), torch.full((32, 1), 3.0))
+    layer._mega_shared_x_mxfp8 = {1: seam}
+    runtime.ubatch = 1
+    runtime.run(_context(32), layer=layer)
+    kwargs = runtime.shared_in[-1].kwargs
+    assert kwargs["x_fp8"] is seam[0] and kwargs["x_scale"] is seam[1]
+    runtime.ubatch = 0
+    runtime.run(_context(32), layer=layer)
+    kwargs = runtime.shared_in[-1].kwargs
+    assert kwargs["x_fp8"] is pair[0] and kwargs["x_scale"] is pair[1]

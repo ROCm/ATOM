@@ -1,3 +1,6 @@
+# SPDX-License-Identifier: MIT
+# Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026 ATOM Project Contributors
 """DSA-only reset: local scratch for short steps, original fence otherwise.
 
 Shared whole-model runners retain their own reset and peer fence.
@@ -18,9 +21,9 @@ from atom.mono.device.ops import (
     CM_SYS,
     ballot,
     launcher,
-    load_ptr64,
     rsrc,
 )
+from atom.mono.device.ranks import peer_bases
 from atom.mono.dsa_indexer.build import local_step_symbol
 from atom.mono.dsa_indexer.kernel import scratch_layout
 from atom.mono.dsa_indexer.selection_plan import SHORT_VERIFY_CTX, short_flag_count
@@ -29,10 +32,9 @@ from atom.mono.plan.execution import BLOCKS, THREADS
 from atom.mono.runtime.step_begin import (
     ARRIVED,
     EPOCH,
-    _fence,
     _ld64,
-    _wait_arrived,
     _zero,
+    fence_step,
 )
 from atom.utils.forward_context import get_forward_context
 
@@ -73,8 +75,9 @@ def build(rows, qlen, world, compact, debug=False):
         local = ballot(large) == 0
         first, stride = bid * THREADS + tid, BLOCKS * THREADS
         if ~local:
+            bases = peer_bases(peers, world)
             epoch = _ld64(rsrc(state), EPOCH) + 1
-            _zero(load_ptr64(peers, rank), peer_size, first, stride, CM_SYS)
+            _zero(bases[rank], peer_size, first, stride, CM_SYS)
             rocdl.s_waitcnt(vmcnt=0)
             gpu.barrier()
             if (bid != 0) & (tid == 0):
@@ -85,8 +88,10 @@ def build(rows, qlen, world, compact, debug=False):
                     cache_modifier=CM_DEV,
                 )
             if (bid == 0) & (tid < 64):
-                _wait_arrived(state, epoch)
-                _fence(peers, peer_size, rank, state, epoch, world, debug)
+                # every such step zeroed the peer data above
+                fence_step(
+                    bases, peer_size, rank, state, epoch, world, debug, zeroed=True
+                )
         if local:
             _zero(scratch, fx.Int64(prefix), first, stride)
             _zero(scratch + fx.Int64(suffix), fx.Int64(total - suffix), first, stride)
