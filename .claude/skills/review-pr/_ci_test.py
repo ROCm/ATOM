@@ -8,12 +8,15 @@ failed job's log, a run in progress, no run, an artifact too large, a zip that u
 too large, a log longer than its bound, a log GitHub no longer has, a listing that fails,
 and a replay's runs as of its cutoff. None of them fails the fetch."""
 
+import errno
 import io
 import json
 import os
 import pathlib
+import struct
 import subprocess
 import sys
+import warnings
 import zipfile
 
 import pytest
@@ -301,3 +304,224 @@ def test_a_fetch_that_writes_no_manifest_still_fails_nothing(gh, tmp_path):
     )
     assert proc.returncode == 0
     assert "the agents find no CI manifest" in proc.stderr
+
+
+# ---- HOSTILE_SWEEPS I: the filesystem refuses, and each refusal costs its piece alone
+
+
+def lying_zip():
+    """A zip whose headers say 10 bytes for a member of 1 MiB: zipfile writes part of
+    it, then finds the CRC wrong."""
+    raw = bytearray(zipped({"r.xml": b"\0" * (1 << 20)}))
+    struct.pack_into("<I", raw, 22, 10)
+    central = raw.rfind(b"PK\x01\x02")
+    struct.pack_into("<I", raw, central + 24, 10)
+    return bytes(raw)
+
+
+def zip_of(entries):
+    """A zip of (name, bytes) in order, a name repeated as given."""
+    buf = io.BytesIO()
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")  # zipfile warns of the repeated name we write
+        with zipfile.ZipFile(buf, "w") as zf:
+            for name, data in entries:
+                zf.writestr(name, data)
+    return buf.getvalue()
+
+
+@pytest.mark.parametrize(
+    "blob, why",
+    [
+        (zip_of([("a", b"x"), ("a/b", b"y")]), "not unpacked: Not a directory"),
+        (zip_of([("n" * 300 + ".xml", b"x")]), "not unpacked: File name too long"),
+        (lying_zip(), "not a zip: Bad CRC-32 for file 'r.xml'"),
+    ],
+    ids=["a member a file and a directory", "a name too long", "a partial write"],
+)
+def test_an_artifact_the_filesystem_refuses_is_a_line_and_leaves_nothing(
+    gh, tmp_path, blob, why
+):
+    """The artifact is not_available with the OS's or zipfile's reason, nothing of it
+    (nor a temporary directory) is left in WORK/ci, and the run's failed job's log,
+    the next piece, still lands."""
+    gh.runs(run(12, 1, conclusion="failure"))
+    artifact(gh, 12, blob)
+    jobs(gh, 12, {"id": 121, "name": "unit", "conclusion": "failure"})
+    gh.answer(f"repos/{REPO}/actions/jobs/121/logs", b"boom\n")
+    proc, manifest, work = fetch(gh, tmp_path)
+    assert proc.returncode == 0, proc.stderr
+    (entry,) = manifest["runs"]
+    assert entry["artifacts"] == [{"name": "unit-test-report", "not_available": why}]
+    assert sorted(p.name for p in (work / _ci.CI_DIR / "12").iterdir()) == ["jobs"]
+    assert entry["failed_jobs"][0]["log"] == "12/jobs/121.log"
+
+
+def test_a_member_name_repeated_in_the_zip_is_listed_once(gh, tmp_path):
+    gh.runs(run(13, 1))
+    artifact(gh, 13, zip_of([("r.xml", b"one"), ("r.xml", b"two")]))
+    jobs(gh, 13)
+    _, manifest, work = fetch(gh, tmp_path)
+    (art,) = manifest["runs"][0]["artifacts"]
+    assert art == {"name": "unit-test-report", "files": ["13/unit-test-report/r.xml"]}
+    assert (work / _ci.CI_DIR / "13/unit-test-report/r.xml").read_bytes() == b"two"
+
+
+def test_artifacts_that_cannot_be_listed_keep_the_failed_jobs_logs(gh, tmp_path):
+    gh.runs(run(14, 1, conclusion="failure"))
+    gh.fail(f"repos/{REPO}/actions/runs/14/artifacts?per_page=100", 1, "gh: boom")
+    jobs(gh, 14, {"id": 141, "name": "unit", "conclusion": "failure"})
+    gh.answer(f"repos/{REPO}/actions/jobs/141/logs", b"boom\n")
+    _, manifest, work = fetch(gh, tmp_path)
+    (entry,) = manifest["runs"]
+    assert entry["artifacts"] == [
+        {
+            "name": "unit-test-report",
+            "not_available": "the run's artifacts were not listed: gh exited 1: gh: boom",
+        }
+    ]
+    assert "not_available" not in entry
+    assert (
+        work / _ci.CI_DIR / entry["failed_jobs"][0]["log"]
+    ).read_bytes() == b"boom\n"
+
+
+def test_jobs_that_cannot_be_listed_keep_the_artifacts(gh, tmp_path):
+    gh.runs(run(15, 1))
+    artifact(gh, 15, zipped({"r.xml": JUNIT}))
+    gh.fail(f"repos/{REPO}/actions/runs/15/jobs?per_page=100", 1, "gh: boom")
+    _, manifest, _ = fetch(gh, tmp_path)
+    (entry,) = manifest["runs"]
+    assert entry["artifacts"][0]["files"] == ["15/unit-test-report/r.xml"]
+    assert (
+        entry["not_available"]
+        == "the run's jobs were not listed: gh exited 1: gh: boom"
+    )
+
+
+def test_a_run_listed_twice_is_fetched_once(gh, tmp_path):
+    """A page shifting under the listing repeats a run: one entry, its artifact once."""
+    gh.runs(run(16, 1), run(16, 1))
+    artifact(gh, 16, zipped({"r.xml": JUNIT}))
+    jobs(gh, 16)
+    proc, manifest, _ = fetch(gh, tmp_path)
+    assert proc.returncode == 0
+    (entry,) = manifest["runs"]
+    assert entry["artifacts"][0]["files"] == ["16/unit-test-report/r.xml"]
+    assert sum(c[-1].endswith("/zip") for c in gh.calls()) == 1
+
+
+@pytest.mark.parametrize(
+    "where, why",
+    [
+        ("jobs/1.log", "File exists"),  # jobs is a file, not the directory
+        ("jobs/x/1.log", "Not a directory"),
+        ("n" * 300 + ".log", "File name too long"),
+    ],
+)
+def test_a_log_the_filesystem_refuses_is_unavailable_and_leaves_nothing(
+    tmp_path, where, why
+):
+    (tmp_path / "jobs").write_text("a file where the directory goes")
+    with pytest.raises(_ci.Unavailable, match=f"not written: {why}"):
+        _ci.write_whole(tmp_path / where, b"log")
+    assert os.listdir(tmp_path) == ["jobs"]
+    assert (tmp_path / "jobs").read_text() == "a file where the directory goes"
+
+
+def test_a_log_write_that_fails_part_way_leaves_nothing(tmp_path, monkeypatch):
+    real = os.fdopen
+
+    class Full:
+        def __init__(self, fh):
+            self.fh = fh
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            self.fh.close()
+
+        def write(self, data):
+            self.fh.write(data[:2])
+            raise OSError(errno.ENOSPC, os.strerror(errno.ENOSPC))
+
+    monkeypatch.setattr(_ci.os, "fdopen", lambda fd, mode: Full(real(fd, mode)))
+    path = tmp_path / "jobs" / "1.log"
+    with pytest.raises(_ci.Unavailable, match="No space left on device"):
+        _ci.write_whole(path, b"a long log")
+    assert list((tmp_path / "jobs").iterdir()) == []
+
+
+# ---- the bounds, each held
+
+
+def test_what_a_zip_unpacks_to_takes_from_the_budget(tmp_path):
+    """unpack's budget.take: a budget one byte short of the unpacked size refuses it,
+    and nothing is left; one byte more is left over."""
+    blob = zipped({"r.xml": JUNIT})
+    with pytest.raises(_ci.Unavailable, match="budget is spent"):
+        _ci.unpack(blob, tmp_path / "a" / "r", _ci.Budget(len(JUNIT) - 1))
+    assert os.listdir(tmp_path / "a") == []
+    budget = _ci.Budget(len(JUNIT) + 1)
+    _ci.unpack(blob, tmp_path / "a" / "r", budget)
+    assert budget.left == 1
+
+
+def test_an_artifact_past_the_budget_is_not_downloaded(gh, tmp_path, monkeypatch):
+    """artifacts' budget.take of the zip's size, before any download."""
+    blob = zipped({"r.xml": JUNIT})
+    artifact(gh, 17, blob)
+    budget = _ci.Budget(len(blob) - 1)
+    (gh.root / "table.json").write_text(json.dumps(gh.table))
+    monkeypatch.setenv("PATH", f"{gh.root / 'bin'}:{os.environ['PATH']}")
+    monkeypatch.setenv("CI_STUB", str(gh.root))
+    (got,) = _ci.artifacts(REPO, run(17, 1), tmp_path / "17", budget)
+    assert got["not_available"] == "the CI evidence budget is spent"
+    assert not any(c[-1].endswith("/zip") for c in gh.calls())
+
+
+def test_a_log_past_the_budget_is_not_written(gh, tmp_path, monkeypatch):
+    """failed_logs' budget.take of the log's kept bytes."""
+    jobs(gh, 18, {"id": 181, "name": "a", "conclusion": "failure"})
+    gh.answer(f"repos/{REPO}/actions/jobs/181/logs", b"0123456789")
+    (gh.root / "table.json").write_text(json.dumps(gh.table))
+    monkeypatch.setenv("PATH", f"{gh.root / 'bin'}:{os.environ['PATH']}")
+    monkeypatch.setenv("CI_STUB", str(gh.root))
+    (got,) = _ci.failed_logs(REPO, run(18, 1), tmp_path / "18", _ci.Budget(9))
+    assert got["not_available"] == "the CI evidence budget is spent"
+    assert not (tmp_path / "18").exists()
+
+
+def test_failed_jobs_past_the_cap_are_listed_and_not_fetched(gh, tmp_path):
+    n = _ci.MAX_FAILED_JOBS + 1
+    gh.runs(run(19, 1, path=".github/workflows/atom-test.yaml", conclusion="failure"))
+    failed = [
+        {"id": 1900 + k, "name": f"j{k}", "conclusion": "failure"} for k in range(n)
+    ]
+    jobs(gh, 19, *failed)
+    for job in failed:
+        gh.answer(f"repos/{REPO}/actions/jobs/{job['id']}/logs", b"x\n")
+    _, manifest, _ = fetch(gh, tmp_path)
+    got = manifest["runs"][0]["failed_jobs"]
+    assert [("log" in j) for j in got] == [True] * (n - 1) + [False]
+    assert (
+        got[-1]["not_available"] == f"past the first {_ci.MAX_FAILED_JOBS} failed jobs"
+    )
+    assert not any(c[-1].endswith(f"/jobs/{1900 + n - 1}/logs") for c in gh.calls())
+
+
+def test_a_replay_keeps_a_run_updated_at_its_cutoff_exactly(gh, tmp_path):
+    gh.runs(run(20, 20))
+    artifact(gh, 20, zipped({"r.xml": JUNIT}))
+    jobs(gh, 20)
+    _, manifest, _ = fetch(gh, tmp_path, as_of="2026-12-01T10:20:00Z")
+    assert [r["id"] for r in manifest["runs"]] == [20]
+    assert manifest["withheld_after_as_of"] == 0
+
+
+def test_a_replay_whose_cutoff_is_no_time_withholds_every_run(gh, tmp_path):
+    gh.runs(run(21, 1), run(22, 2))
+    proc, manifest, _ = fetch(gh, tmp_path, as_of="yesterday")
+    assert proc.returncode == 0, proc.stderr
+    assert manifest["runs"] == [] and manifest["withheld_after_as_of"] == 2

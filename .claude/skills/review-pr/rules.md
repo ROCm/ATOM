@@ -139,8 +139,9 @@ at the head with its workflow `path`, `status` and `conclusion`; for the `Pre Ch
 run (`path` `.github/workflows/pre-checks.yaml`) the files of its `unit-test-report`
 artifact (every shard's JUnit XML on current runs, the one report on older ones); for
 every run, the end of each failed job's log (`failed_jobs[].log`, `truncated` when cut).
-A run `not_available` (in progress, a listing or download GitHub did not give, a
-bound passed) is no evidence either way: say which. In a replay the manifest holds only
+A run, artifact or job `not_available` (in progress, a listing or download GitHub did
+not give, a bound passed, a file the runner could not write) is no evidence either way:
+say which. In a replay the manifest holds only
 the runs updated by `as_of`; none at the head is the usual case, and the verdict says so.
 For each test the PR adds or relies on, confirm in that JUnit report that each new test
 case ran: present, not `<skipped>`. A new test file must also pass alone and in any

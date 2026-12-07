@@ -21,24 +21,32 @@ READ_TREES), and the agents read that:
   counts the others: what CI said after the head is the answer being scored.
 
 What was fetched, and what was not and why, is ci/manifest.json (MANIFEST). Nothing
-here fails the review: a listing, a download or a log GitHub does not give is a line in
-the manifest, `not_available`, with gh's own exit code and last line of error.
+here fails the review: a listing, a download or a log GitHub does not give, and an
+artifact or log the filesystem refuses (a member that is a file and a directory, a name
+too long, a partial write), is a line in the manifest, `not_available`, with gh's own
+exit code and last line of error or the OS's reason; it costs that one piece alone, and
+leaves none of its files behind (each lands under a temporary name, renamed into place
+once whole).
 
     python3 _ci.py fetch <work> <owner/repo> <head sha>
 """
 
 import collections
+import io
 import json
 import os
 import pathlib
+import shutil
 import subprocess
 import sys
+import tempfile
 import zipfile
+import zlib
 
 # `python3 -I` puts no script directory on the path; a replay's dates are read as
 # _asof.py reads them.
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from _asof import when
+from _asof import kept, when
 
 # K5's workflow (Pre Checkin), as the runs API names it (`path`), and the artifact
 # K5 reads from its runs: every shard's JUnit XML on current runs, the one report on
@@ -63,7 +71,15 @@ SANDBOX_UNREACHABLE = ("gh run download", "gh run view")
 
 
 class Unavailable(Exception):
-    """GitHub did not give this piece; the message says why."""
+    """GitHub did not give this piece, or the filesystem did not take it; the message
+    says why."""
+
+
+# What zipfile raises for a zip it cannot unpack: no zip, a member whose bytes are not
+# its header's (BadZipFile, as a CRC or size mismatch), an unsupported compression
+# (NotImplementedError), an encrypted member (RuntimeError), a truncated or corrupt
+# stream (EOFError, zlib.error).
+BAD_ZIP = (zipfile.BadZipFile, NotImplementedError, RuntimeError, EOFError, zlib.error)
 
 
 def gh_json(*args):
@@ -146,26 +162,51 @@ def stream(args, limit, keep_tail):
 
 def unpack(blob, dest, budget):
     """The zip `blob` into `dest`, each member no larger than its header says and the
-    whole at most MAX_UNPACKED; the files' paths under `dest`."""
-    dest.parent.mkdir(parents=True, exist_ok=True)
-    path = dest.with_suffix(".zip")
-    path.write_bytes(blob)
+    whole at most MAX_UNPACKED; the files' paths under `dest`, each once. Unpacked into
+    a temporary sibling of `dest` and renamed to it only once every member is out, so a
+    zip or a filesystem that fails part way leaves nothing."""
     try:
-        with zipfile.ZipFile(path) as zf:
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        tmp = pathlib.Path(tempfile.mkdtemp(prefix=f".{dest.name}.", dir=dest.parent))
+    except OSError as exc:
+        raise Unavailable(f"not unpacked: {exc.strerror}") from exc
+    try:
+        with zipfile.ZipFile(io.BytesIO(blob)) as zf:
             members = [m for m in zf.infolist() if not m.is_dir()]
             total = sum(m.file_size for m in members)
             if total > MAX_UNPACKED:
                 raise Unavailable(f"unpacks to {total} bytes, more than {MAX_UNPACKED}")
             budget.take(total)
-            dest.mkdir(parents=True)
-            return [
-                str(pathlib.Path(zf.extract(m, dest)).relative_to(dest.parent.parent))
-                for m in members
-            ]
-    except zipfile.BadZipFile as exc:
+            out = [pathlib.Path(zf.extract(m, tmp)).relative_to(tmp) for m in members]
+        os.rename(tmp, dest)
+    except BAD_ZIP as exc:
+        shutil.rmtree(tmp, ignore_errors=True)
         raise Unavailable(f"not a zip: {exc}") from exc
-    finally:
-        path.unlink()
+    except OSError as exc:
+        shutil.rmtree(tmp, ignore_errors=True)
+        raise Unavailable(f"not unpacked: {exc.strerror}") from exc
+    except Unavailable:
+        shutil.rmtree(tmp, ignore_errors=True)
+        raise
+    under = dest.relative_to(dest.parent.parent)
+    return [str(under / rel) for rel in dict.fromkeys(out)]
+
+
+def write_whole(path, data):
+    """`data` at `path`, written under a temporary name and renamed into place, so a
+    write that fails part way leaves nothing; an OS refusal is Unavailable."""
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        fd, tmp = tempfile.mkstemp(prefix=f".{path.name}.", dir=path.parent)
+    except OSError as exc:
+        raise Unavailable(f"not written: {exc.strerror}") from exc
+    try:
+        with os.fdopen(fd, "wb") as fh:
+            fh.write(data)
+        os.rename(tmp, path)
+    except OSError as exc:
+        pathlib.Path(tmp).unlink(missing_ok=True)
+        raise Unavailable(f"not written: {exc.strerror}") from exc
 
 
 def artifacts(repo, run, out, budget):
@@ -224,9 +265,8 @@ def failed_logs(repo, run, out, budget):
                 keep_tail=True,
             )
             budget.take(len(text))
-            (out / "jobs").mkdir(parents=True, exist_ok=True)
             log = out / "jobs" / f"{job['id']}.log"
-            log.write_bytes(text)
+            write_whole(log, text)
             entry.update(log=str(log.relative_to(out.parent)), truncated=dropped)
         except Unavailable as exc:
             entry["not_available"] = str(exc)
@@ -242,12 +282,27 @@ def as_of(work):
 
 def visible(runs, cutoff):
     """(the runs a review may read, how many are withheld): live every run; a replay
-    those GitHub last updated at or before the cutoff (an undated one is withheld)."""
+    those GitHub last updated at or before the cutoff (_asof.kept: an undated one is
+    withheld), and none when the cutoff itself is no time _asof.when reads."""
     if cutoff is None:
         return runs, 0
     limit = when(cutoff)
-    kept = [r for r in runs if (when(r.get("updated_at")) or limit + 1) <= limit]
-    return kept, len(runs) - len(kept)
+    shown = [] if limit is None else kept(runs, "updated_at", limit)
+    return shown, len(runs) - len(shown)
+
+
+def distinct(runs):
+    """`runs` with a run GitHub listed twice (a page shifting under the listing) kept
+    once, at its first place; a run without an id is kept as listed."""
+    seen, out = set(), []
+    for r in runs:
+        rid = r.get("id")
+        if type(rid) is int:
+            if rid in seen:
+                continue
+            seen.add(rid)
+        out.append(r)
+    return out
 
 
 def one_run(repo, run, ci, budget):
@@ -263,12 +318,18 @@ def one_run(repo, run, ci, budget):
         entry["not_available"] = "no run id"
         return entry
     out = ci / str(run["id"])
-    try:
-        if run.get("path") == WORKFLOW:
+    # Each piece on its own: artifacts that cannot be listed cost those artifacts, not
+    # the failed jobs' logs.
+    if run.get("path") == WORKFLOW:
+        try:
             entry["artifacts"] = artifacts(repo, run, out, budget)
+        except Unavailable as exc:
+            why = f"the run's artifacts were not listed: {exc}"
+            entry["artifacts"] = [{"name": n, "not_available": why} for n in ARTIFACTS]
+    try:
         entry["failed_jobs"] = failed_logs(repo, run, out, budget)
     except Unavailable as exc:
-        entry["not_available"] = str(exc)
+        entry["not_available"] = f"the run's jobs were not listed: {exc}"
     return entry
 
 
@@ -287,7 +348,7 @@ def fetch(work, repo, head):
     except Unavailable as exc:
         manifest["not_available"] = f"the head's runs were not listed: {exc}"
         runs = []
-    runs, manifest["withheld_after_as_of"] = visible(runs, cutoff)
+    runs, manifest["withheld_after_as_of"] = visible(distinct(runs), cutoff)
     budget = Budget(MAX_TOTAL)
     manifest["runs"] = [one_run(repo, r, ci, budget) for r in runs]
     (ci / MANIFEST).write_text(
