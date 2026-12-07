@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2024-2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026 ATOM Project Contributors
 """MiniMax-M3's attention impls: the dense layers' (`MiniMaxM3DenseAttentionImpl`)
 and the indexed sparse layers' (`SparseMHAPagedAttentionImpl`), both on the shared
 `PagedAttentionImpl` (`atom.model_ops.attention_mha`)."""

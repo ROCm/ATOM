@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026 ATOM Project Contributors
 """Model-wide runtime state a MoE backend owns, behind backend-agnostic calls.
 
 A ``--moe-backend`` whose kernels keep state across layers (a shared runtime

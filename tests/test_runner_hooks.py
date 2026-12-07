@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026 ATOM Project Contributors
 """`runner_hooks`: the runner and the config reach a MoE backend's runtime
 state only through it; a backend without a module is a no-op."""
 
