@@ -239,6 +239,13 @@ one that sends to them:
 Startup waits for encode workers like prefill and decode, and `/workers`
 counts them as `encode_count`.
 
+For an image chat request, prefill waits at most `--encode-timeout-secs`
+(default 30) for an encode worker, then encodes the media itself.
+
+Start each prefill ATOM server with `--accept-ec-transfer-params`. Without it,
+prefill drops the encode worker's `ec_transfer_params` and runs its own vision
+tower, so every request is encoded twice and E/P/D serves like PD.
+
 With `--backend atom`, `--atom-pd-concurrent` (default off) sends a relay-mode
 `/v1/chat/completions` request to decode while prefill runs, as a two-line body
 on `/v1/pd/late_kv/chat/completions`: the request, then prefill's

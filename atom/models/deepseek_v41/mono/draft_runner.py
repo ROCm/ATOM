@@ -61,13 +61,15 @@ class DraftMonoRunner(V41MonoDecodeRunner):
     # (``_with_optional_keys``)
     optional_launches = V41MonoDecodeRunner.optional_launches + ("heads",)
     heads = None
+    audit_path = "V4.1 mono draft"
 
-    def __init__(self, draft, plan: build_plan.StepPlan) -> None:
+    def __init__(self, draft, plan: build_plan.StepPlan, derived=None) -> None:
         # the draft's plan (``draft_plan``): its attention over its window and
         # its block, no selection (``write_draft_step_meta``), no indexer; its
         # routing; the embedding gather known once bound (``_bind_agreed``)
         self.plan = plan
         self.width = plan.block_rows
+        self.derived = derived
         self._bind_agreed(lambda: self._bind_draft(draft))
 
     def _bind_draft(self, draft) -> None:
@@ -168,6 +170,11 @@ class DraftMonoRunner(V41MonoDecodeRunner):
         rows, hidden = self.plan.max_rows, w.shape[1]
         # each row's confidence (``DraftHeadBuild.confidence``)
         self.head_conf = torch.empty(rows, dtype=torch.float32, device=dev)
+        self.head_weights = {
+            "draft head weight": w, "draft head markov w1": w1,
+            "draft head markov w2": w2, "draft head norm": norm.weight,
+            "draft head confidence": cw,
+        }  # fmt: skip
         self.head_ids = torch.empty(rows, dtype=torch.int32, device=dev)
         self.head_embeds = torch.empty(
             rows, w1.shape[1], dtype=torch.bfloat16, device=dev
@@ -197,6 +204,13 @@ class DraftMonoRunner(V41MonoDecodeRunner):
             super()._with_optional_keys(plan),
             draft_head_keys=plan.draft_head_keys if self.heads is not None else (),
         )
+
+    def weight_pointers(self) -> dict[str, torch.Tensor]:
+        out = super().weight_pointers()
+        if self.heads is not None:
+            # the draft head's weights by name (``_bind_head``)
+            out.update(self.head_weights)
+        return out
 
     def head(self, anchor_ids):
         """After ``backbone``: the block's ids [B, width], each position's
