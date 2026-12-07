@@ -361,7 +361,9 @@ killed_run() {  # <signal> -> "running: yes|no", "status: <class>", then each pr
   # The run's directory is W, as run_one.sh's is its WORK: its id is W's name. Every
   # process of the run names W on its command line: the holder and its work (killed.sh,
   # in W), the work's jobs (subshells of it), the sandboxes (their argv and directory).
-  env HOME="$SECRET/home" REVIEW_PR_RUN_DIR="$W" bash "$S/_run.sh" bash "$W/killed.sh" \
+  # A model endpoint for its exits, as panel() gives one: without it no agent starts.
+  env HOME="$SECRET/home" REVIEW_PR_RUN_DIR="$W" ANTHROPIC_BASE_URL=http://localhost:9 \
+    bash "$S/_run.sh" bash "$W/killed.sh" \
     > "$W/run.out" 2>&1 & rp=$!
   python3 - "$W/finder-1.status/outcome.json" <<'PY'
 import json, sys, time

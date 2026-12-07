@@ -920,7 +920,10 @@ model, other = server(b"model"), server(b"other")
 exits = json.dumps([["localhost", model], ["api.github.com", 443]])
 bwrap = ["bwrap", "--unshare-all", "--share-net", "--die-with-parent", "--new-session",
          "--dev-bind", "/", "/", "--ro-bind", os.path.join(fs, "net", "hosts"),
-         "/etc/hosts", "--proc", "/proc", "--", sys.executable, "-I", "-c",
+         "/etc/hosts", "--proc", "/proc",
+         # As _sandbox.sh's binds leave it out: /run, whose sockets (systemd-resolved's
+         # varlink, D-Bus) are files, not the network namespace's.
+         "--tmpfs", "/run", "--", sys.executable, "-I", "-c",
          probe % (model, other, name)]
 rc = s.main([str(os.getppid()), status, "60", "1024", "64", "1024", own, exits, "--",
              *bwrap])
