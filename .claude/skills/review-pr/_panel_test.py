@@ -1463,6 +1463,8 @@ def test_a_seat_holds_only_what_a_verifier_reads(work):
         _panel.seat(work, "../escape")
 
 
+# A commit on ATOM's main, which GitHub links wherever it is a reference.
+MAIN_SHA = "30ef37fc923f45657825197b5e2103a7fbcd275c"
 # Every GitHub-markdown construct and reference a field could open (HOSTILE_SWEEPS F, H):
 # each reaches a body only as a code span, where GitHub parses no markdown and links no
 # reference. ATOM#N citations render as plain text too, on purpose.
@@ -1479,8 +1481,9 @@ ACTIVE = {
     "named issue": "ATOM#42",
     "GH-N": "GH-42",
     "gh-N": "gh-42",
-    "bare sha": "1f2c33187ce2e0b99475fe6fdabdb3a1a6f601fc",
-    "cross-repo sha": "ROCm/ATOM@1f2c33187ce2e0b99475fe6fdabdb3a1a6f601fc",
+    "bare sha": MAIN_SHA,
+    "cross-repo sha": f"ROCm/ATOM@{MAIN_SHA}",
+    "emoji shortcode": ":+1:",
     "mention": "@octocat",
     "team mention": "@ROCm/atom-team",
     "html": "<b>x</b> <!-- hide",
@@ -1559,9 +1562,9 @@ def test_github_renders_every_field_as_plain_text():
     """HOSTILE_SWEEPS H, judged by GitHub's own renderer: the corpus as card lines
     renders to paragraphs, code and the severity's emoji alone -- no link, mention, issue or commit
     reference, image or HTML of its own; the same references outside a code span do
-    link, so the renderer is one that would have."""
-    control = Tags(github_html("ROCm/ATOM#1 GH-2 @octocat"))
-    assert [t for t, _ in control.seen].count("a") == 3
+    link (an issue, a PR, a user, a commit), so the renderer is one that would have."""
+    control = Tags(github_html(f"ROCm/ATOM#1 GH-2 @octocat {MAIN_SHA}"))
+    assert [t for t, _ in control.seen].count("a") == 4
     card = "\n\n".join(corpus_line(v) for v in ACTIVE.values())
     tags = {t for t, _ in Tags(github_html(card)).seen}
     # g-emoji: the severity mark each line starts with, the card's own.
