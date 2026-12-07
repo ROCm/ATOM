@@ -204,3 +204,52 @@ def test_indices_are_a_bounded_lru(monkeypatch):
     assert len(aiter_fusions._INDICES) == 4
     _, idx = aiter_fusions._table_and_indices(t, "batch", 2, 3)
     assert idx.tolist() == [0, 0, 0, 1, 1, 1]
+
+
+@pytest.mark.parametrize(
+    "dtypes",
+    [(torch.float32,) * 3, (torch.bfloat16, torch.float32, torch.bfloat16)],
+    ids=["fp32", "mixed"],
+)
+def test_gate_residual_declines_all_but_bf16(dtypes):
+    # install_exact_gate only hands it all-bf16 calls; the others fell back here before
+    x, gate, residual = (torch.zeros(B, S, D, dtype=dt) for dt in dtypes)
+    assert aiter_fusions.gate_residual(x, gate, residual) is None
+
+
+def test_layernorm_modulate_reads_one_index_for_shift_and_scale(
+    aiter_stubs, monkeypatch
+):
+    calls = []
+    inner = aiter_fusions._table_and_indices
+
+    def counting(t, kind, b, s):
+        calls.append(kind)
+        return inner(t, kind, b, s)
+
+    monkeypatch.setattr(aiter_fusions, "_table_and_indices", counting)
+    x, shift, scale = _leaves((B, S, D), SHAPES["batch"], SHAPES["batch"])
+    aiter_fusions.layernorm_modulate(x, shift, scale, 1e-6)
+    assert calls == ["batch"]
+
+
+def test_indices_read_by_a_capture_are_kept_past_the_bound(monkeypatch, caplog):
+    monkeypatch.setattr(aiter_fusions, "_CAPTURED_INDICES", {})
+    monkeypatch.setattr(aiter_fusions, "_CAPTURED_MAX", 2)
+    monkeypatch.setattr(aiter_fusions, "_INDICES", type(aiter_fusions._INDICES)())
+    t = torch.zeros(1, 1, 3)
+    # entries built eagerly, then read during a capture
+    eager = [
+        aiter_fusions._table_and_indices(t, "position", 1, s)[1] for s in (1, 2, 3)
+    ]
+    monkeypatch.setattr(aiter_fusions, "_capturing", lambda t: True)
+    with caplog.at_level("WARNING", logger=aiter_fusions.__name__):
+        for _ in range(2):
+            got = [
+                aiter_fusions._table_and_indices(t, "position", 1, s)[1]
+                for s in (1, 2, 3)
+            ]
+    assert all(a is b for a, b in zip(got, eager))
+    # nothing a graph may replay is evicted; the bound only warns, once
+    assert len(aiter_fusions._CAPTURED_INDICES) == 3
+    assert len([r for r in caplog.records if "kept for the process" in r.message]) == 1
