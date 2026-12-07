@@ -30,7 +30,7 @@ from aiter.dist.parallel_state import (
 )
 from torch.profiler import record_function
 
-from atom import structured_output
+from atom import extensions, structured_output
 from atom.config import Config, set_current_atom_config
 from atom.distributed.group_agreement import agree_kv_budget, group_agree, group_min
 from atom.distributed.pcp_utils import (
@@ -968,6 +968,8 @@ class ModelRunner:
     _pp_last_async_out = False
 
     def __init__(self, rank: int, config: Config):
+        # This process was spawned: it loads the extensions (ATOM_EXTENSIONS) itself.
+        extensions.load_extensions()
         self.config = config
         self.structured_output = None
         self.structured_compile_executor = None
@@ -1404,6 +1406,18 @@ class ModelRunner:
 
     def release_multimodal_requests(self, request_ids):
         self.vision_embeddings.release(request_ids)
+
+    def release_requests(self, constraint_ids, multimodal_ids, attention_ids):
+        """Free what finished requests held on this worker, in the one call of
+        `EngineCore._release_request_resources`: their token constraints,
+        their vision embeddings, and the attention builder's per-request
+        state."""
+        if constraint_ids:
+            self.release_constraints(constraint_ids)
+        if multimodal_ids:
+            self.release_multimodal_requests(multimodal_ids)
+        if attention_ids:
+            self.attn_metadata_builder.release_requests(attention_ids)
 
     def exit(self):
         if not self.still_running:
@@ -2664,6 +2678,7 @@ class ModelRunner:
             "pool_entries_per_req": dict(plan.entries_per_req),
             "state_transfer_slots": config.state_transfer_slots,
             "state_runtime": state_runtime.to_wire(),
+            "keeps_request_state": self.attn_metadata_builder.keeps_request_state(),
         }
 
     def _carve_paged_pool(self, blocks: int, buf=None):

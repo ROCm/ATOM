@@ -134,6 +134,34 @@ def test_mono_eplb_refusal_is_cpu_tested(monkeypatch):
     assert config_refusal(config) is None
 
 
+def test_mono_refuses_megamoe_only_under_weight_updates(monkeypatch):
+    """MegaMoE's routed experts are its own copies, which a rollout sync does
+    not rewrite: the layer-kernel path refuses them under a runner that takes
+    weight updates, by name, and serves them under any other."""
+    import atom.models.deepseek_v41.mono.config as mono_config
+
+    monkeypatch.setattr(deployment, "_gfx", lambda: "gfx950")
+    monkeypatch.setattr(deployment, "is_vllm", lambda: False)
+    monkeypatch.setattr(deployment, "is_sglang", lambda: False)
+    monkeypatch.setenv("ATOM_MONO_ENABLE", "1")
+    monkeypatch.setenv("ATOM_DSV41_SIDE_STREAMS", "0")
+    fixture = Path(__file__).parents[2] / "models/deepseek_v41/fixtures/config.json"
+    config = runtime_config(
+        hf_config=normalize_hf_config(json.loads(fixture.read_text())),
+        enable_expert_parallel=False,
+        is_multinode_tp=False,
+        moe_backend="mega",
+    )
+    monkeypatch.setattr(mono_config, "_takes_weight_updates", lambda c: False)
+    assert atom_refusal(config) is None
+    monkeypatch.setattr(mono_config, "_takes_weight_updates", lambda c: True)
+    assert atom_refusal(config) == (
+        "MegaMoE's routed expert copies under rollout weight updates"
+    )
+    config.moe_backend = "standard"
+    assert atom_refusal(config) is None
+
+
 def test_production_geometry_has_only_four_global_owners():
     fixture = Path(__file__).parents[2] / "models/deepseek_v41/fixtures/config.json"
     config = normalize_hf_config(json.loads(fixture.read_text()))
@@ -187,6 +215,7 @@ def runtime_config(**overrides):
         "plugin_config": None,
         "online_quant_config": None,
         "eplb_enable": False,
+        "moe_backend": "standard",
         "kv_cache_dtype": "bf16",
         "index_cache_dtype": "fp8",
         "kv_cache_block_size": 16,

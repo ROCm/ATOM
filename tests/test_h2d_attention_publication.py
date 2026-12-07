@@ -34,6 +34,7 @@ def make_runner(
     tbo=True,
     base=None,
     bind=True,
+    kv_format=None,
 ):
     from atom.distributed import ulysses_sp
     from atom.model_engine.model_runner import ModelRunner
@@ -75,6 +76,7 @@ def make_runner(
         enable_tbo_decode=tbo,
         prefill_context_parallel_size=1,
         kv_cache_dtype="bf16",
+        mla_kv_format=kv_format,
         index_cache_dtype="fp4" if fp4 else "fp8",
         attn_prefill_chunk_size=0,
         compilation_config=SimpleNamespace(static_forward_context={}),
@@ -402,6 +404,76 @@ def test_a_capture_publishes_its_dcp_local_lens(monkeypatch, dcp, sparse):
         assert get_published_dcp_local_context_lens(md, 4) is md.dcp_local_context_lens
     else:
         assert md.dcp_local_context_lens is None
+    finish(runner)
+
+
+class _Nvfp4TailRows:
+    """The NVFP4 format's builder side, with the real `stage_decode`: request
+    r has tail row 40 + r, padding rows the scratch row. Records the CSR
+    finishes."""
+
+    PAD = 31
+
+    def __init__(self, stage_decode):
+        self.stage_decode = stage_decode.__get__(self)
+        self.cache = SimpleNamespace(pad_row=self.PAD)
+        self.finished = []
+
+    def decode_rows(self, req_ids, running_bs):
+        rows = np.full(running_bs, self.PAD, dtype=np.int32)
+        rows[: len(req_ids)] = 40 + np.asarray(req_ids, dtype=np.int32)
+        return rows
+
+    def finish_decode(self, attn_metadata, running_bs):
+        self.finished.append((attn_metadata.kv_format_step, running_bs))
+
+
+def nvfp4_runner(monkeypatch):
+    from atom.model_ops.attentions import aiter_mla
+
+    fmt = aiter_mla.Nvfp4MlaFormat
+    monkeypatch.setattr(fmt, "check", staticmethod(lambda builder: None))
+    # No model to count MLA layers in, so the builder makes no NVFP4 cache.
+    monkeypatch.setattr(
+        aiter_mla.AiterMLAMetadataBuilder, "_kv_pool_layers", lambda self: 0
+    )
+    runner, builder = make_runner(monkeypatch, "mla", tbo=False, kv_format="nvfp4")
+    builder.kv_format = _Nvfp4TailRows(fmt.stage_decode)
+    return runner, builder
+
+
+def test_an_nvfp4_decode_stages_each_rows_tail_row(monkeypatch):
+    """The step's tail rows are published with the decode metadata, and the
+    step and its CSR are built from that buffer."""
+    runner, builder = nvfp4_runner(monkeypatch)
+    batch = decode_batch(3)
+    start_decode(runner, builder, batch, 1)
+    md, _ = builder.prepare_decode(batch, 4, 4, 1)
+    torch.cuda.synchronize()
+    step = md.kv_format_step
+    assert (
+        step.tail_rows.data_ptr()
+        == runner.forward_vars["nvfp4_tail_slots"].gpu.data_ptr()
+    )
+    assert step.tail_rows.tolist() == [40, 41, 42, _Nvfp4TailRows.PAD]
+    assert builder.kv_format.finished == [(step, 4)]
+    finish(runner)
+
+
+def test_an_nvfp4_capture_points_every_row_at_the_scratch_row(monkeypatch):
+    runner, builder = nvfp4_runner(monkeypatch)
+    runner._advance_forward_vars()
+    runner._gate_staging_reuse()
+    builder.publish_query_metadata(np.ones(4, dtype=np.int32), 4, 4)
+    md, _ = builder.build_for_cudagraph_capture(4)
+    torch.cuda.synchronize()
+    step = md.kv_format_step
+    assert (
+        step.tail_rows.data_ptr()
+        == runner.forward_vars["nvfp4_tail_slots"].gpu.data_ptr()
+    )
+    assert step.tail_rows.tolist() == [_Nvfp4TailRows.PAD] * 4
+    assert builder.kv_format.finished == [(step, 4)]
     finish(runner)
 
 

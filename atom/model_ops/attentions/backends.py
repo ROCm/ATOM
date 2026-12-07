@@ -595,6 +595,18 @@ class AttentionMetadataBuilder(ABC, Generic[T]):
         backing back. A builder that holds no pool has nothing to drop.
         """
 
+    def keeps_request_state(self) -> bool:
+        """Whether this builder keeps state per request that only
+        `release_requests` frees. Reported to the engine through
+        `ModelRunner.get_num_blocks`, which then sends finished requests."""
+        return False
+
+    def release_requests(self, request_ids) -> None:
+        """Free what this builder keeps per request for the finished
+        `request_ids`, after the last forward that carries them. A builder
+        that keeps nothing per request has nothing to free.
+        """
+
     def build_kv_cache_tensor(self, module):
         """Build the vLLM-style `KVCacheTensor` registration entry for one
         attention module, OR return None if this builder does not recognize
