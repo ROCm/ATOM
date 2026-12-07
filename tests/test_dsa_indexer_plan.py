@@ -346,18 +346,27 @@ def test_fp8_contract_unchanged():
 def test_packed_histogram_pairs_round_trip_on_int32_words():
     """``pack3`` / ``unpack_counts`` / ``packed_tag`` on int32 words as the
     kernel holds them (left shifts wrap, right shifts are arithmetic): every
-    count from 0 to 2^18 - 1 in every slot, tags past 2^9 (the hi word's sign
-    bit) and past the 10 kept bits."""
+    value 0 .. 2^18 - 1 in each slot (the others the complement and 2^18 - 1),
+    every pair of edge values across the slots, and every tag 0 .. 1023 plus
+    two past the 10 kept bits (512 and up set the hi word's sign bit)."""
     top = (1 << PACK_BITS) - 1
-    vals = [0, 1, 0x15555, 1 << 17, top - 1, top]
-    grid = np.array(
-        [(a, b, c) for a in vals for b in vals for c in vals], dtype=np.int32
+    every = np.arange(1 << PACK_BITS, dtype=np.int32)
+    rows = [
+        np.stack([every if k == s else (top - every if k == (s + 1) % 3 else
+                  np.full_like(every, top)) for k in range(3)], axis=1)
+        for s in range(3)
+    ]  # fmt: skip
+    vals = [0, 1, 0x15555, 1 << 13, 1 << 14, 1 << 17, top - 1, top]
+    rows.append(
+        np.array([(a, b, c) for a in vals for b in vals for c in vals], np.int32)
     )
-    for tag in (1, 257, 511, 512, 700, 1023, 1024 + 300):
-        lo, hi = pack3([grid[:, 0], grid[:, 1], grid[:, 2]], np.int32(tag))
+    grid = np.concatenate(rows)
+    for tag in [*range(1024), 1024 + 300, (1 << 31) - 1]:
+        tags = np.full(len(grid), tag, dtype=np.int32)
+        lo, hi = pack3([grid[:, 0], grid[:, 1], grid[:, 2]], tags)
         assert lo.dtype == hi.dtype == np.int32
-        got = np.stack(unpack_counts(lo, hi), axis=1)
-        assert (got == grid).all(), tag
-        assert (packed_tag(hi) == pack_tag(tag)).all(), tag
-        assert pack_tag(tag) == tag % 1024
-        assert ((hi < 0) == (pack_tag(tag) >= 512)).all(), tag
+        if tag in (0, 257, 511, 512, 1023, 1324):  # the whole grid
+            assert (np.stack(unpack_counts(lo, hi), axis=1) == grid).all(), tag
+        assert (packed_tag(hi) == tag % 1024).all(), tag
+        assert (pack_tag(tags) == tag % 1024).all(), tag
+        assert ((hi < 0) == (tag % 1024 >= 512)).all(), tag
