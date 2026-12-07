@@ -432,7 +432,7 @@ vote, not intent.
 The card as `_panel.py` renders it (`verdict.json` holds the same, as data); every
 text a model or the PR wrote is one code span:
 ```
-Review: [✅ LGTM — 0 Important, 0 Nit, nothing to fix | ⚠️ NEEDS WORK — <n> Important, <m> Nit | 🔴 BLOCK — <n> Important, <m> Nit | ⏸ NOT VERIFIED — [<k> finding(s) held back][, <r> rejected, unchecked], none posted][; <j> still open from an earlier round, each counted by its severity][; <h> more held back]
+Review: [✅ LGTM — 0 Important, 0 Nit, nothing to fix | ⚠️ NEEDS WORK — <n> Important, <m> Nit | 🔴 BLOCK — <n> Important, <m> Nit | ⏸ NOT VERIFIED — [<k> finding(s) held back][, <r> rejected, unchecked], nothing Important or Nit posted][; <h> more held back]
 
 **`[what]`**
 

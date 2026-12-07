@@ -619,13 +619,12 @@ def unchecked(panel):
 
 def review_line(posted, held, still, rejected=()):
     """(verdict code, the card's Review line) from what is posted, held back and still
-    open from an earlier round; the count is of both, each by its severity. Anything
-    union `rejected` (unchecked) makes it at best NOT VERIFIED."""
+    open from an earlier round; the count is of both, each by its severity (the Panel
+    line says how many are still open). Anything union `rejected` (unchecked) makes it
+    at best NOT VERIFIED."""
     imp = sum(1 for f in posted + still if f.get("sev") in IMPORTANT)
     nit = sum(1 for f in posted + still if f.get("sev") == "nit")
     count = f"{imp} Important, {nit} Nit"
-    if still:
-        count += f"; {len(still)} still open from an earlier round, each counted by its severity"
     if any(f.get("sev") == "red" for f in posted + still):
         verdict, line = "block", f"🔴 BLOCK — {count}"
     elif imp or nit:
@@ -634,7 +633,7 @@ def review_line(posted, held, still, rejected=()):
         verdict = "not_verified"
         why = [f"{len(held)} finding(s) held back"] if held else []
         why += [f"{len(rejected)} rejected, unchecked"] if rejected else []
-        line = f"⏸ NOT VERIFIED — {', '.join(why)}, none posted"
+        line = f"⏸ NOT VERIFIED — {', '.join(why)}, nothing Important or Nit posted"
     else:
         verdict, line = "lgtm", "✅ LGTM — 0 Important, 0 Nit, nothing to fix"
     if held and (imp or nit):

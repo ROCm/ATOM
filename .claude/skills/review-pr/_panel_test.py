@@ -788,10 +788,8 @@ def test_a_prior_the_seats_keep_is_carried_listed_apart_and_counted(work):
     assert gate(work) == 0
     v = verdict(work)
     assert v["findings"] == [], "an open finding is not a new finding"
-    assert v["review"] == (
-        "Review: ⚠️ NEEDS WORK — 1 Important, 0 Nit; 1 still open from an earlier "
-        "round, each counted by its severity"
-    )
+    assert v["review"] == "Review: ⚠️ NEEDS WORK — 1 Important, 0 Nit"
+    assert "1 open from the last round: 1 still open" in panel_line(work)
     text = card(work)
     assert text.index(_panel.STILL_OPEN) < text.index("[" + _panel.code("r1.1.1") + "]")
     assert (
@@ -902,7 +900,7 @@ def test_a_still_open_red_prior_blocks_as_an_important_finding(work):
     gate(work)
     v = verdict(work)
     assert v["verdict"] == "block"
-    assert v["review"].startswith("Review: 🔴 BLOCK — 1 Important, 0 Nit;")
+    assert v["review"] == "Review: 🔴 BLOCK — 1 Important, 0 Nit"
     assert _panel.code("b.py <b>crashes</b> @lead.") in card(work)
     assert _panel.carried(card(work))["open"][0]["sev"] == "red"
 
@@ -1229,6 +1227,21 @@ def test_held_findings_are_counted_beside_posted_ones_and_not_carried(work):
         == "Review: ⚠️ NEEDS WORK — 1 Important, 0 Nit; 1 more held back"
     )
     assert [f["id"] for f in verdict(work)["carry"]["open"]] == ["r1.1.1"]
+
+
+def test_a_posted_pre_existing_finding_beside_a_held_one_is_not_verified(work):
+    """A pre-existing finding is posted but never decides: beside a held-back one the
+    review is NOT VERIFIED, and its line counts only what decides."""
+    rows = [finding("p.py", 1, "pre-existing", "K3"), finding("a.py", 2, "red", "K3")]
+    _panel.union(work, [finder(work, "finder-1", rows)])
+    seat(work, "v1", [("r1.1.1", "SURVIVED"), ("r1.1.2", "SURVIVED")])
+    seat(work, "v2", [("r1.1.1", "SURVIVED"), ("r1.1.2", "KILLED")])
+    gate(work)
+    v = verdict(work)
+    assert [f["id"] for f in v["findings"]] == ["r1.1.1"]
+    assert v["review"] == (
+        "Review: ⏸ NOT VERIFIED — 1 finding(s) held back, nothing Important or Nit posted"
+    )
 
 
 def test_the_quorum_is_a_majority_of_the_seats(work):
