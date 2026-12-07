@@ -685,7 +685,7 @@ def _handed_out(monkeypatch, settle, deferred):
 
     def _prepare(*a, **k):
         order.append("handed out")
-        return {}, {}
+        return {}, {}, None
 
     runner._settle_outputs = _settle
     runner.tokenID_processor.prepare_sampled_ids = _prepare
