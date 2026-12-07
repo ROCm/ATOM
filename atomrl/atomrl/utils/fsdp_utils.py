@@ -27,10 +27,30 @@
 
 from __future__ import annotations
 
+import logging
+import os
 from typing import Any
 
 import torch
 from torch import nn
+
+logger = logging.getLogger(__name__)
+
+
+def warn_hw_queues(world_size: int, device: Any) -> None:
+    """Warn about the gfx950 world-size-2 FSDP2 hang (``advance/distributed.md``) when
+    ``GPU_MAX_HW_QUEUES`` is unset. It only logs: HIP has read the variable by now.
+    """
+    if world_size != 2 or "GPU_MAX_HW_QUEUES" in os.environ:
+        return
+    if not torch.cuda.is_available():
+        return
+    arch = torch.cuda.get_device_properties(device).gcnArchName.split(":")[0]
+    if arch == "gfx950":
+        logger.warning(
+            "gfx950 at world size 2 without GPU_MAX_HW_QUEUES: if the first FSDP2 forward "
+            "hangs, export GPU_MAX_HW_QUEUES=1 (or 2) before torchrun"
+        )
 
 
 def _get_device_id() -> int:

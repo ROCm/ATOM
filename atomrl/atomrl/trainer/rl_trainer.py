@@ -59,6 +59,7 @@ from atomrl.insight.api.identity import (
 )
 from atomrl.quantization.rollout_correction import apply_rollout_correction
 from atomrl.trainer.callbacks import Callback, LoggingCallback
+from atomrl.utils.fsdp_utils import warn_hw_queues
 from atomrl.utils.metrics import MetricsTracker
 from atomrl.utils.profiler import DistProfiler
 from atomrl.workers import AtomActorWorker, RefPolicyWorker
@@ -407,6 +408,7 @@ class RLTrainer:
         self._device = torch.device(
             f"cuda:{local_rank}" if torch.cuda.is_available() else "cpu"
         )
+        warn_hw_queues(self._world_size, self._device)
 
     def setup(self) -> None:
         """Initialize models, optimizer, dataset, and algorithm."""

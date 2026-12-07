@@ -12,7 +12,7 @@ import pytest
 import torch
 import torch.distributed as dist
 import torch.multiprocessing as mp
-from examples.SimWAM_NAVSIM import options
+from examples.SimWAM_NAVSIM import manual_dp, options
 from examples.SimWAM_NAVSIM.manual_dp import MasterAdamW
 
 HP = {"lr": 1e-2, "betas": (0.9, 0.999), "eps": 1e-8, "weight_decay": 0.01}
@@ -183,3 +183,22 @@ def test_gradients_written_into_the_flat_buffer(monkeypatch):
     assert opt._grads_are_flat([p.grad for p in params])
     opt.step()
     assert _equal(params, expected)
+
+
+@pytest.mark.parametrize("checks", [0, 1, 2])
+def test_deepspeed_check_must_be_found_once(checks):
+    import ast
+
+    lines = ["def __init__(self):", "    self.a = 1"]
+    lines += [
+        '    if os.environ.get("ACCELERATE_USE_DEEPSPEED"):',
+        "        raise X",
+    ] * checks
+    lines += ["    self.b = 2"]
+    fn = ast.parse("\n".join(lines)).body[0]
+    if checks != 1:
+        with pytest.raises(RuntimeError, match=f"found {checks}"):
+            manual_dp._drop_deepspeed_check(fn)
+        return
+    manual_dp._drop_deepspeed_check(fn)
+    assert [ast.unparse(n) for n in fn.body] == ["self.a = 1", "self.b = 2"]
