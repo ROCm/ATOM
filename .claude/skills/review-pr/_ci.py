@@ -183,7 +183,9 @@ def unpack(blob, dest, budget):
     try:
         with zipfile.ZipFile(io.BytesIO(blob)) as zf:
             members = [m for m in zf.infolist() if not m.is_dir()]
-            refused = [m for m in members if m.compress_type not in UNPACKED_COMPRESSIONS]
+            refused = [
+                m for m in members if m.compress_type not in UNPACKED_COMPRESSIONS
+            ]
             if refused:
                 raise Unavailable(
                     f"{refused[0].filename!r} is compressed with method"

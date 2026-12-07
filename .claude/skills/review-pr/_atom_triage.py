@@ -85,14 +85,14 @@ DEEP_ADDED = 300
 REVIEW_DEPTH_DATA = "data"
 
 
-# ATOM's backbone table (spec S7.2). Tier 1: runs on every forward pass, or a base
+# ATOM's backbone table (SKILL.md's tier table). Tier 1: runs on every forward pass, or a base
 # class shared by more than one model family. Tier 2: an op shared across model families,
 # where a correctness bug silently gives every user of it a wrong answer, plus the two
 # highest-churn model packages (deepseek_v4/, deepseek_v41/: 115 and 165 commits in six
 # months), kept here so the corefiles gate asks for an assessment of them. A directory
 # entry covers every file under it (`deepseek_v4.py` became the package `deepseek_v4/`).
 # atom/plugin/{sglang,vllm} are hot too but Tier 3 by SKILL.md's Q4: the plugin area
-# routes them to E2/E3. Calibrating this line more precisely is P1's job (spec S7).
+# routes them to E2/E3.
 TIER1 = (
     "atom/model_engine/model_runner.py",
     "atom/config.py",

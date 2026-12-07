@@ -556,3 +556,15 @@ def test_no_file_list_from_git_is_no_tier_and_every_rule(tmp_path):
     subprocess.run(argv, capture_output=True, check=True)
     facts = json.loads(out.read_text(encoding="utf-8"))
     assert facts["tiers"] is None and "K1" in facts["rules"] and "J1" in facts["rules"]
+
+
+@pytest.mark.parametrize(
+    "tier, paths", [("1", _atom_triage.TIER1), ("2", _atom_triage.TIER2)]
+)
+def test_skill_md_tier_table_has_a_row_for_each_tier_path_and_no_other(tier, paths):
+    """SKILL.md's backbone table holds one row of the tier for each of TIER1 / TIER2's
+    paths (a directory pattern `d/*` as `d/`), and no row of that tier besides."""
+    text = (HERE / "SKILL.md").read_text(encoding="utf-8")
+    for path in paths:
+        assert f"| **{tier}** | `{path.removesuffix('*')}` |" in text
+    assert text.count(f"\n| **{tier}** | `") == len(paths)
