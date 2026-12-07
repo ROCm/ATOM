@@ -275,9 +275,15 @@ def failed_logs(repo, run, out, budget):
 
 
 def as_of(work):
-    """A replay's cutoff (pr_meta.json asOf.cutoff, _asof.py), or None live."""
+    """A replay's cutoff (pr_meta.json asOf.cutoff, _asof.py), "" for a replay whose
+    asOf holds no cutoff string (which no time reads: visible withholds every run), or
+    None live (no asOf)."""
     meta = json.loads((work / "pr_meta.json").read_text(encoding="utf-8"))
-    return ((meta.get("asOf") or {}).get("cutoff")) or None
+    if "asOf" not in meta:
+        return None
+    held = meta["asOf"]
+    cutoff = held.get("cutoff") if isinstance(held, dict) else None
+    return cutoff if isinstance(cutoff, str) else ""
 
 
 def visible(runs, cutoff):
@@ -364,8 +370,8 @@ def summary(manifest):
         f"CI evidence: {len(runs)} run(s) at the head, {len(done)} completed, "
         f"{len(runs) - len(done)} not"
     )
-    if manifest.get("as_of"):
-        line += f"; {manifest['withheld_after_as_of']} updated after {manifest['as_of']} withheld"
+    if manifest.get("as_of") is not None:
+        line += f"; {manifest['withheld_after_as_of']} updated after {manifest['as_of']!r} withheld"
     if manifest.get("not_available"):
         line += f"; {manifest['not_available']}"
     return line

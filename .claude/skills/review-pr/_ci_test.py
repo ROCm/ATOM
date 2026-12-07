@@ -278,7 +278,7 @@ def test_a_replay_keeps_only_the_runs_updated_by_its_cutoff(gh, tmp_path):
     assert [r["id"] for r in manifest["runs"]] == [7]
     assert manifest["withheld_after_as_of"] == 1
     assert not any("/runs/8/" in c[-1] for c in gh.calls())
-    assert "1 updated after 2026-12-01T10:20:00+00:00 withheld" in proc.stdout
+    assert "1 updated after '2026-12-01T10:20:00+00:00' withheld" in proc.stdout
 
 
 def test_a_fetch_that_writes_no_manifest_still_fails_nothing(gh, tmp_path):
@@ -520,8 +520,19 @@ def test_a_replay_keeps_a_run_updated_at_its_cutoff_exactly(gh, tmp_path):
     assert manifest["withheld_after_as_of"] == 0
 
 
-def test_a_replay_whose_cutoff_is_no_time_withholds_every_run(gh, tmp_path):
+@pytest.mark.parametrize("held", [{"cutoff": "yesterday"}, {"cutoff": ""}, {}, None, 5])
+def test_a_replay_whose_cutoff_is_no_time_withholds_every_run(
+    gh, tmp_path, monkeypatch, held
+):
+    """An asOf whose cutoff no time reads is still a replay: nothing after the head
+    may reach it, so every run is withheld, never all shown as live."""
     gh.runs(run(21, 1), run(22, 2))
-    proc, manifest, _ = fetch(gh, tmp_path, as_of="yesterday")
-    assert proc.returncode == 0, proc.stderr
+    work = tmp_path / "work"
+    work.mkdir()
+    (work / "pr_meta.json").write_text(json.dumps({"headRefOid": HEAD, "asOf": held}))
+    (gh.root / "table.json").write_text(json.dumps(gh.table))
+    monkeypatch.setenv("PATH", f"{gh.root / 'bin'}:{os.environ['PATH']}")
+    monkeypatch.setenv("CI_STUB", str(gh.root))
+    manifest = _ci.fetch(work, REPO, HEAD)
     assert manifest["runs"] == [] and manifest["withheld_after_as_of"] == 2
+    assert manifest["as_of"] is not None

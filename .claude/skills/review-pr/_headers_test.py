@@ -143,3 +143,19 @@ def test_it_runs_as_selftest_runs_it(tmp_path):
     argv = [sys.executable, str(HERE / "_headers.py"), str(top), "origin/main"]
     proc = subprocess.run(argv, capture_output=True, text=True, check=False)
     assert (proc.returncode, proc.stdout) == (0, "0 added\n")
+
+
+def test_a_link_made_a_file_is_added(tmp_path, capsys):
+    """git's T: a path main holds as a symbolic link, the branch as a regular file, is a
+    file the branch adds, so its header is checked; the reverse adds no file to read."""
+    top = repo(tmp_path)
+    (top / "tool.py").symlink_to("f.md")
+    (top / "gone.sh").write_text(HEADER)
+    git(top, "add", "-A")
+    git(top, "commit", "-qm", "links")
+    git(top, "update-ref", "refs/remotes/origin/main", "HEAD")
+    (top / "tool.py").unlink()
+    (top / "gone.sh").unlink()
+    (top / "gone.sh").symlink_to("f.md")
+    commit(top, {"tool.py": "x = 1\n"})
+    assert run(top, capsys) == (1, "tool.py: no MIT header\n2 added\n")

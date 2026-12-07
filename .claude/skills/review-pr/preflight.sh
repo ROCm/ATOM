@@ -102,9 +102,10 @@ model_checks
 echo "[agent sandbox]"
 # run_one.sh refuses to start an agent outside its sandbox (_sandbox.sh), and refuses a
 # sandbox its cgroup does not bound (_sandbox_run.py), so a box that fails any line here
-# runs no review at all (RUNNER-SETUP.md 'Agent sandbox'). After bwrap, three lines are
-# what the bound needs, each checked the way RUNNER-SETUP.md says to check it by hand;
-# then one is built, as run_one does -- which is where memory and pids delegated to the
+# runs no review at all (RUNNER-SETUP.md 'Agent sandbox'). After bwrap, the lines the
+# bound needs -- cgroup v2, a user manager, linger -- each checked the way RUNNER-SETUP.md
+# says to check it by hand; then one is built with the exits model_checks left in
+# SBX_EXITS, as run_one does -- which is where memory and pids delegated to the
 # user manager is shown, by _sandbox_run.py reading its own scope's limits back -- and
 # each configured agent started inside it: an agent installed or configured outside the
 # system directories needs ATOM_SANDBOX_RO. selftest.sh above showed each bound enforced.

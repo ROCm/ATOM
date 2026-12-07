@@ -4,7 +4,8 @@
 """Every Python (.py), shell (.sh), YAML (.yaml, .yml) and shebang script (no extension,
 first line #!) a branch adds begins with the three-line header CLAUDE.md names, after its
 shebang; no other file is read (Markdown carries none in this repository). The added
-files are git's own list (-z), against HEAD's merge base with <base ref>, with no rename
+files are git's own list (diff-tree -z, A and T: a path made a file from a link or a
+submodule is a file added), against HEAD's merge base with <base ref>, with no rename
 or copy detection (`--no-renames`: a file moved and edited is added), under _panel.git's
 neutral config; each is read as HEAD's blob, never the worktree's copy, and a symbolic
 link or a submodule is no file to read. A branch that adds none passes, and a git that
@@ -30,16 +31,19 @@ COMMENTED = {".py", ".sh", ".yaml", ".yml"}
 
 
 def added(top, base_ref):
-    """The paths HEAD adds since its merge base with `base_ref`, as git lists them."""
+    """The paths HEAD adds since its merge base with `base_ref`, as git's plumbing lists
+    them: added (A), or of another type there (T: a link or submodule made a file, whose
+    blob lacks_header reads; the reverse is no file to read)."""
     base = _panel.git(top, "merge-base", "HEAD", base_ref).decode().strip()
     out = _panel.git(
         top,
-        "diff",
+        "diff-tree",
+        "-r",
         "-z",
         "--name-only",
         "--no-renames",
         "--no-relative",
-        "--diff-filter=A",
+        "--diff-filter=AT",
         base,
         "HEAD",
     )
