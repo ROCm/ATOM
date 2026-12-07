@@ -366,3 +366,26 @@ def test_dp_native_install_is_local_and_explicit(
         assert got is raw
         create.assert_not_called()
         hook.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    "world,span,produces,native",
+    [
+        (1, 288, False, True),
+        (1, 384, False, True),
+        (1, 384, True, False),
+        (1, 240, False, False),
+        (4, 384, False, False),
+    ],
+)
+def test_wide_rank_local_steps_leave_full_and_reindex_native(
+    world, span, produces, native, gpu_module
+):
+    # DP attention (world 1), 288+ rows: FULL and REINDEX layers run the native
+    # indexer, the producer stays standalone; TP widths keep every layer.
+    r = object.__new__(gpu_module.MonoIndexer)
+    r.world, r.span, r.native_wide = world, span, gpu_module.NATIVE_WIDE_ROWS
+    spec = SimpleNamespace(produces_candidates=produces)
+    assert r._native_layer(spec) is native
+    r.native_wide = 0
+    assert r._native_layer(spec) is False
