@@ -22,6 +22,7 @@ _publish.py asks too) -- is what login() wrote, compared by is_bot().
 
 import os
 import pathlib
+import shlex
 import subprocess
 import sys
 
@@ -61,8 +62,9 @@ def credential(path, host="github.com"):
     own pick when the store holds several, the first that matches). Its answer is git's
     credential protocol, one key=value a line; the token is `password`. No system,
     global or repository config and no inherited GIT_* variable takes part, and git is
-    told never to prompt. CredentialError, naming the store and git's reason, when git
-    gives no password."""
+    told never to prompt. git runs the helper through a shell, so the store's path is
+    quoted for it. CredentialError, naming the store and git's reason, when git gives
+    no password."""
     store = pathlib.Path(path)
     if not store.is_file():
         raise CredentialError(f"no git credential store at {store}")
@@ -76,7 +78,8 @@ def credential(path, host="github.com"):
     )
     proc = subprocess.run(
         ["git", "-c", "credential.helper=", "-c", "core.askPass="]
-        + ["-c", f"credential.helper=store --file={store}", "credential", "fill"],
+        + ["-c", f"credential.helper=store --file={shlex.quote(str(store))}"]
+        + ["credential", "fill"],
         input=f"protocol=https\nhost={host}\n\n",
         capture_output=True,
         text=True,

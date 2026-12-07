@@ -94,7 +94,7 @@ class FakeGitHub:
     def __init__(self, lines=(("atom/model_ops/moe.py", 23),), login="aiter-bot"):
         self.lines, self.login = set(lines), login
         self.calls, self.reviews, self.comments = [], [], []
-        self.pull = {"state": "open"}
+        self.pull = {"state": "open", "head": {"sha": HEAD}}
         self.open_answer = {"id": 5, "node_id": "PRR_5"}
         self.submit_answer = {
             "html_url": "https://github.com/x/pull/9999#review-5",
@@ -660,6 +660,43 @@ def test_the_token_file_is_read_by_git_as_a_credential_store(tmp_path, monkeypat
     assert _publish._token() == ("ghp_env", "")
 
 
+def _answering(token):
+    """A git credential helper, as config holds one, that answers `token`."""
+    return f"!f() {{ echo username=other; echo password={token}; }}; f"
+
+
+def test_the_credential_store_alone_answers_whatever_config_says(tmp_path, monkeypatch):
+    """Every place git reads a credential helper from outside the store -- the home's
+    and XDG's global config, a system config named by GIT_CONFIG_SYSTEM, helpers handed
+    in by GIT_CONFIG_PARAMETERS and GIT_CONFIG_COUNT -- holds one answering another
+    token, listed before the store would be: the store's token is the one given. The
+    store sits under a path with a space, which git's helper command must keep whole."""
+    home, xdg = tmp_path / "home", tmp_path / "xdg"
+    (xdg / "git").mkdir(parents=True)
+    home.mkdir()
+    for f, token in (
+        (home / ".gitconfig", "ghp_home"),
+        (xdg / "git" / "config", "ghp_xdg"),
+        (tmp_path / "system", "ghp_system"),
+    ):
+        f.write_text(
+            f'[credential]\n\thelper = "{_answering(token)}"\n', encoding="utf-8"
+        )
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(xdg))
+    monkeypatch.setenv("GIT_CONFIG_SYSTEM", str(tmp_path / "system"))
+    monkeypatch.setenv(
+        "GIT_CONFIG_PARAMETERS", f"'credential.helper'='{_answering('ghp_params')}'"
+    )
+    monkeypatch.setenv("GIT_CONFIG_COUNT", "1")
+    monkeypatch.setenv("GIT_CONFIG_KEY_0", "credential.helper")
+    monkeypatch.setenv("GIT_CONFIG_VALUE_0", _answering("ghp_count"))
+    store = tmp_path / "a dir with spaces" / "creds"
+    store.parent.mkdir()
+    store.write_text("https://bot:ghp_from_store@github.com\n", encoding="utf-8")
+    assert _identity.credential(store) == "ghp_from_store"
+
+
 @pytest.mark.parametrize(
     "held, reason",
     [
@@ -766,6 +803,30 @@ def test_a_run_stopped_at_a_head_already_reviewed_is_skipped(
     action, why = _publish.decide("9999")
     assert action == "SKIP" and HEAD[:9] in why and "already reviewed" in why
     assert _publish.main(["9999", "--post"]) == 0
+    assert gh.writes() == []
+
+
+@pytest.mark.parametrize(
+    "record, now",
+    [
+        ({"pr": 9999, "head": "a" * 40}, HEAD),  # an earlier run's, at an older head
+        ({"pr": 9999, "head": HEAD}, "e" * 40),  # the PR moved on since
+        ({"pr": 9999, "head": HEAD}, None),  # GitHub did not say where the PR is
+        ({"pr": 9999}, HEAD),  # a record that names no head
+    ],
+)
+def test_an_already_reviewed_record_not_at_the_prs_head_is_not_a_skip(
+    report, gh, record, now
+):
+    """reviewed.json stands for this run only where its head is the PR's head now: a
+    record left by an earlier run, or one naming no head, is no verdict of this run's --
+    FAIL, nothing posted, never a SKIP that hides a run that made none."""
+    (report / "verdict.json").unlink()
+    (report / _collect.REVIEWED).write_text(json.dumps(record), encoding="utf-8")
+    gh.pull = {"state": "open", "head": {"sha": now}}
+    action, _ = _publish.decide("9999")
+    assert action == "FAIL"
+    assert _publish.main(["9999", "--post"]) == 1
     assert gh.writes() == []
 
 

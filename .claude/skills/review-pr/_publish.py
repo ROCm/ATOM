@@ -321,21 +321,39 @@ def already_reviewed(pr, sha):
     return _scope.reviewed(sha, reviews)
 
 
-def decide(pr):
-    """-> (action, reason). action in POST | SKIP | FAIL."""
-    v = verdict(pr)
-    if v is None:
-        seen = reviewed_record(pr)
-        if seen:
-            return "SKIP", (
-                f"run_one stopped at head {seen[:9]}, already reviewed: {BOT}'s newest "
-                "review is on it, and no verdict was made"
-            )
+def decide_without_verdict(pr):
+    """-> (SKIP | FAIL, reason) for a run that left no verdict. SKIP only where run_one
+    recorded the head it stopped at as already reviewed and that head is the PR's head
+    now, as GitHub gives it: a record an earlier run left at another head says nothing
+    of this run."""
+    seen = reviewed_record(pr)
+    if not seen:
         return "FAIL", (
             f"reports/PR-{pr}/verdict.json does not exist or is unreadable, and run_one "
             "recorded no already-reviewed head: the run made no verdict (only "
             "_panel.py's gate writes one); nothing is posted"
         )
+    pull = _api(f"pulls/{pr}")
+    head = pull.get("head") if isinstance(pull, dict) else None
+    now = head.get("sha") if isinstance(head, dict) else None
+    if now != seen:
+        return "FAIL", (
+            f"reports/PR-{pr}/verdict.json does not exist or is unreadable, and the "
+            f"already-reviewed record names head {seen[:9]} while GitHub gives PR #{pr}'s "
+            f"head as {str(now)[:9]}: the record is not this run's, which made no "
+            "verdict; nothing is posted"
+        )
+    return "SKIP", (
+        f"run_one stopped at head {seen[:9]}, already reviewed: {BOT}'s newest "
+        "review is on it, and no verdict was made"
+    )
+
+
+def decide(pr):
+    """-> (action, reason). action in POST | SKIP | FAIL."""
+    v = verdict(pr)
+    if v is None:
+        return decide_without_verdict(pr)
     pull = _api(f"pulls/{pr}")
     if not isinstance(pull, dict) or not isinstance(pull.get("state"), str):
         return "FAIL", f"GitHub did not say whether PR #{pr} is open: {str(pull)[:200]}"
