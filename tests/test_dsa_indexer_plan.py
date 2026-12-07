@@ -9,6 +9,7 @@ import math
 from dataclasses import replace
 from itertools import pairwise
 
+import numpy as np
 import pytest
 
 from atom.model_ops.indexer.layout import (
@@ -18,7 +19,9 @@ from atom.model_ops.indexer.layout import (
     fp4_scale_byte,
 )
 from atom.mono.dsa_indexer.build import (
+    DC1_DEFAULT,
     IxBuild,
+    dc1_default,
     dual_score_resources_fit,
     local_step_symbol,
     unfit,
@@ -33,13 +36,18 @@ from atom.mono.dsa_indexer.plan import (
 )
 from atom.mono.dsa_indexer.selection_plan import (
     LOCAL_RADIX,
+    PACK_BITS,
     SHORT_VERIFY_CTX,
     SPLIT_MIN,
     Radix,
+    pack3,
+    pack_tag,
+    packed_tag,
     prefix_row,
     request_owner,
     short_flag_count,
     split_request_keys,
+    unpack_counts,
 )
 from atom.mono.plan.build_key import kernel_symbol, symbol_params
 from atom.mono.plan.execution import BLOCKS
@@ -59,6 +67,17 @@ def _shape(q_lora=2048, cache="fp8", *, block_rows=None, rope_dim=None):
         (64 if q_lora == 2048 else 0) if rope_dim is None else rope_dim,
         cache_layout=MFMA if cache == "fp4" else PRESHUFFLE,
     )
+
+
+def test_kernel_options_only_on_the_indexer_they_were_checked_on():
+    """The DC1 options were checked bitwise on Kimi-K3.1's indexer only."""
+    assert DC1_DEFAULT
+    assert dc1_default(_shape(1536, "fp4")) == DC1_DEFAULT
+    glm52 = _shape()  # Q LoRA 2048, RoPE 64, FP8 cache, 128-row blocks
+    assert not unsupported(glm52)
+    assert dc1_default(glm52) == 0
+    # Kimi's numbers with an FP8 index cache were not checked either
+    assert dc1_default(_shape(1536)) == 0
 
 
 @pytest.mark.parametrize("interleave", [1, REPLICA_INTERLEAVE])
@@ -322,3 +341,34 @@ def test_fp8_contract_unchanged():
     )
     assert sh.row_bytes == 144 and sh.block_bytes == 9216
     assert sh.scale_block_bytes == 0 and not unsupported(sh)
+
+
+def test_packed_histogram_pairs_round_trip_on_int32_words():
+    """``pack3`` / ``unpack_counts`` / ``packed_tag`` on int32 words as the
+    kernel holds them (left shifts wrap, right shifts are arithmetic): every
+    value 0 .. 2^18 - 1 in each slot (the others the complement and 2^18 - 1),
+    every pair of edge values across the slots, and every tag 0 .. 1023 plus
+    two past the 10 kept bits (512 and up set the hi word's sign bit)."""
+    top = (1 << PACK_BITS) - 1
+    every = np.arange(1 << PACK_BITS, dtype=np.int32)
+    rows = [
+        np.stack([every if k == s else (top - every if k == (s + 1) % 3 else
+                  np.full_like(every, top)) for k in range(3)], axis=1)
+        for s in range(3)
+    ]  # fmt: skip
+    vals = [0, 1, 0x15555, 1 << 13, 1 << 14, 1 << 17, top - 1, top]
+    rows.append(
+        np.array([(a, b, c) for a in vals for b in vals for c in vals], np.int32)
+    )
+    grid = np.concatenate(rows)
+    for tag in [*range(1024), 1024 + 300, (1 << 31) - 1]:
+        tags = np.full(len(grid), tag, dtype=np.int32)
+        lo, hi = pack3([grid[:, 0], grid[:, 1], grid[:, 2]], tags)
+        assert lo.dtype == hi.dtype == np.int32
+        # the counts: the edge values at every tag, every count at a few
+        n = len(grid) if tag in (0, 257, 511, 512, 1023, 1324) else len(vals) ** 3
+        got = np.stack(unpack_counts(lo[-n:], hi[-n:]), axis=1)
+        assert (got == grid[-n:]).all(), tag
+        assert (packed_tag(hi) == tag % 1024).all(), tag
+        assert (pack_tag(tags) == tag % 1024).all(), tag
+        assert ((hi < 0) == (tag % 1024 >= 512)).all(), tag
