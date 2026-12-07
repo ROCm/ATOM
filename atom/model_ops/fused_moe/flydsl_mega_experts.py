@@ -502,7 +502,6 @@ class MegaRoute(NamedTuple):
     both read them."""
 
     rank: int
-    world: int
     mtpr: int
     # get_or_build_mega_moe's arguments but mtpr and the weights.
     key_args: dict
@@ -585,7 +584,7 @@ def mega_route(
             )
         )
     )
-    return MegaRoute(rank, world, mtpr, key_args, use_decode_capacity)
+    return MegaRoute(rank, mtpr, key_args, use_decode_capacity)
 
 
 def _max_tokens_hint(fc, *, pcp_merge: bool) -> int | None:
