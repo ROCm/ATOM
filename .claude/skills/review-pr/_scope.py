@@ -15,7 +15,10 @@ from the reviews of the reviewer's own login (`gh_login`: the account gh is logg
 as, the one SKILL.md Step 8 posts the card under; compared as GitHub compares logins).
 When gh cannot name it, no round is counted (ScopeError). No other account's review
 counts: a block anyone else writes is text, and the round and the findings it
-carries are the reviewer's alone. A review counts on a head other than this one (GitHub's `commit_id`), with its hidden block
+carries are the reviewer's alone, and only a review whose body holds the block's
+marker (_panel.CARRY) is a card: a reply in a thread or a plain approval is none and
+neither counts nor resets. A card counts on a head other than this one (GitHub's
+`commit_id`), with its hidden block
 (_panel.carried) for this PR at that head, in a body nobody edited after it was
 submitted (`unedited`). An edited body is no longer the text the gate wrote, so its
 block is no block. Such a review, when it is the newest, resets
@@ -389,7 +392,9 @@ def block(review, meta):
 
 def mine(meta, rows):
     """[(review, block or None)], oldest first, on a head other than this one: every
-    review by the reviewer's login (`gh_login`), and no other."""
+    review by the reviewer's login (`gh_login`) whose body holds the hidden block's
+    marker (_panel.CARRY), and no other. A reply in a thread or a plain approval is
+    no card, so it neither counts as a round nor resets one."""
     head = meta.get("headRefOid") or ""
     if not rows:
         return []
@@ -398,6 +403,9 @@ def mine(meta, rows):
     for review in rows:
         oid = review.get("commit_id")
         if not isinstance(oid, str) or not oid or oid == head:
+            continue
+        body = review.get("body")
+        if not isinstance(body, str) or _panel.CARRY not in body:
             continue
         who = login_of(review.get("user"))
         if isinstance(who, str) and who.casefold() == me:

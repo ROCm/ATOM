@@ -63,13 +63,15 @@ reads every changed file whole, not its hunks.
 
 **Round** is on the Scope line in `scope.json`. `_scope.py` counts it from the GraphQL
 reviews (`reviews.jsonl`) of your own login alone (the account `gh` is logged in as,
-the one Step 8 posts under; when `gh` cannot name it, `fetch.sh` stops): one more
-than the `round` in the newest of them carrying a valid hidden block (1 when none
-does). No other account's review is a round. The last round's open findings are in
+the one Step 8 posts under; when `gh` cannot name it, `fetch.sh` stops) whose body
+holds the hidden block's marker (`<!-- review-pr:`): one more than the `round` in the
+newest of them carrying a valid hidden block (1 when none does). No other account's
+review, and no review of yours without the marker (a reply in a thread, a plain
+approval), is a round or resets one. The last round's open findings are in
 `prior.jsonl`, read from your newest review's block.
-- Round 1, a round whose last reviewed head is gone, or one whose newest review lost its
-  block or was edited (an edited review carries no block and is no round; the Scope line
-  says so; review it at Deep): review the whole diff, and name each bug's class (K8) so
+- Round 1, a round whose last reviewed head is gone, or one whose newest card's block
+  is corrupt or was edited (an edited review carries no block and is no round; the
+  Scope line says so; review it at Deep): review the whole diff, and name each bug's class (K8) so
   the author fixes every instance in one round.
 - Later rounds: review `range_diff.txt` (`git range-diff` from the last reviewed head,
   rebase-safe) and re-check each finding in `prior.jsonl` at head. `steps.json`'s

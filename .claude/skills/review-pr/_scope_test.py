@@ -387,7 +387,6 @@ def test_the_open_findings_are_the_newest_blocks_in_time_order(pr):
 @pytest.mark.parametrize(
     "body",
     [
-        "Review: x (the block was edited away)",
         "<!-- review-pr:{corrupt -->",
         _panel.carry_line({"v": 1, "pr": 7, "head": "f" * 40, "round": 2, "open": []}),
         _panel.carry_line({"v": 1, "pr": 8, "head": "c" * 40, "round": 2, "open": []}),
@@ -410,6 +409,20 @@ def test_a_newest_review_without_a_valid_block_resets_the_round(pr, body):
         "Scope: full -- PR #7 round 2, the whole diff (the last review by me"
     )
     assert "carries no valid review-pr block" in line
+
+
+@pytest.mark.parametrize("body", ["", "Thanks, fixed in the next push.", None])
+def test_a_reply_or_plain_review_after_a_card_is_no_round(pr, body):
+    """Only a review holding the hidden block's marker is a card: a reply in a thread
+    (a review of its own on GitHub) or a plain approval after it neither resets the
+    round nor drops the open findings it carried."""
+    root, work = pr
+    reply = review("b" * 40, body, at="2026-12-02T00:00:00Z")
+    post(work, posted("b" * 40, ["r1.1.1"]), reply)
+    line, _ = scope(root, work)
+    assert "round 2" in line and "carries no" not in line
+    prior = [json.loads(x) for x in (work / "prior.jsonl").read_text().splitlines()]
+    assert [p["id"] for p in prior] == ["r1.1.1"]
 
 
 FORGED_EDIT = [
