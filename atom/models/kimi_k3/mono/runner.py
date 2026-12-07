@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026 ATOM Project Contributors
 """One TP rank's Kimi-K3 mono decode: the bound weights, the step's buffers and
 the forward that runs them.
 
@@ -35,7 +36,6 @@ returns it as the single pending and folds any two it was handed into K1's one
 
 import logging
 from contextlib import nullcontext
-from dataclasses import dataclass, replace
 
 import torch
 from aiter.dist.parallel_state import (
@@ -45,7 +45,9 @@ from aiter.dist.parallel_state import (
 )
 from aiter.ops.flydsl.kernels.tensor_shim import _run_compiled
 
+from atom.models.kimi_k3.mono.build_plan import K3Plan, k1_constants, k2_constants
 from atom.models.kimi_k3.mono.config import (
+    MAX_QLEN,
     MAX_ROWS,
     Dims,
     layer_block,
@@ -54,16 +56,13 @@ from atom.models.kimi_k3.mono.kernels import layer as k2
 from atom.models.kimi_k3.mono.kernels.attention import kda as k1
 from atom.models.kimi_k3.mono.kernels.stages import moe as k2b
 from atom.models.kimi_k3.mono.plan import (
-    _width,
     kda_metadata,
     state_slots,
-    width_key,
-    width_refusal,
 )
 from atom.models.kimi_k3.mono.weights import bind_model
-from atom.mono.dsa_indexer import kernel as kix
 from atom.mono.dsa_indexer.runner import IndexerRunner
 from atom.mono.runtime.aux_taps import AuxTaps, bind_aux_taps
+from atom.mono.runtime.code_objects import COMPILED_CODE
 from atom.mono.runtime.consensus import MonoUnsupported, bind_agreed
 from atom.mono.runtime.debug import (
     DIAG_BYTES,
@@ -73,8 +72,8 @@ from atom.mono.runtime.debug import (
 )
 from atom.mono.runtime.lifecycle import owned_peer_buffer
 from atom.mono.runtime.mailboxes import StepMailboxes
+from atom.mono.runtime.step_kernels import StepKernels
 from atom.mono.runtime.uncached import uncached_bytes
-from atom.mono.runtime.widths import WidthBuilds
 from atom.utils import envs
 from atom.utils.forward_context import get_forward_context
 
@@ -102,57 +101,12 @@ def inner_model(model):
     return getattr(model, "language_model", model).model
 
 
-@dataclass(frozen=True)
-class WidthBuild:
-    """A width's kernels: K1's build key a layer with its launcher, K2's, and
-    the DSA layers' indexer (one build for all of them; None when the width is
-    past its bound or the indexers are not mono's)."""
-
-    k1_keys: dict[int, k1.KdaPreBuild]
-    k1_launchers: dict[k1.KdaPreBuild, object]
-    k2_keys: dict[int, k2.K2Build]
-    k2_launchers: dict[k2.K2Build, object]
-    indexer: object | None = None
-
-    def kernels(self) -> list:
-        ix = [] if self.indexer is None else [(self.indexer, kix.ABI)]
-        return (
-            [(f, k1.ABI) for f in self.k1_launchers.values()]
-            + [(f, k2.ABI) for f in self.k2_launchers.values()]
-            + ix
-        )
-
-
 def ix_peer_offset(max_rows: int) -> int:
     """Where the DSA indexer's regions start in the peer buffer it shares with
     K2: past every K2 width's (up to ``max_rows``). A rank already in the next
     layer's K2 (its AR pushes from offset 0) then cannot land on hist pairs a
     peer's indexer is still polling; at a shared 0 they overlapped from 2 rows."""
     return -(-k2.peer_bytes(max_rows) // 256) * 256
-
-
-def _lean_width(built: WidthBuild, spilled: list) -> WidthBuild | None:
-    """``built`` with each K1 build whose launcher spilled staged a column group
-    a GEMV unit (``KdaPreBuild.gemv_unit``): half the weights in flight, slower
-    where ``kda.gemv_staging`` keeps two groups, so only where those do not fit.
-    None when no spilled launcher is such a K1 build (a K2 or indexer spill, or
-    a K1 at one group a unit already): there is nothing leaner to build."""
-    lean = {
-        key: replace(key, gemv_unit=1)
-        for key, launcher in built.k1_launchers.items()
-        if launcher in spilled and key.gemv_unit > 1
-    }
-    if not lean:
-        return None
-    k1_keys = {layer: lean.get(key, key) for layer, key in built.k1_keys.items()}
-    return replace(
-        built,
-        k1_keys=k1_keys,
-        k1_launchers={
-            key: k1.build(key) if key in lean.values() else built.k1_launchers[key]
-            for key in set(k1_keys.values())
-        },
-    )
 
 
 class K3MonoDecodeRunner:
@@ -176,16 +130,17 @@ class K3MonoDecodeRunner:
             self.device,
             plain_bytes=self.plain_bytes,
         )
+        bind_agreed(lambda: self._bind_after_handshake(group), group)
+
+    def _bind_after_handshake(self, group) -> None:
+        """This rank's step on the peer buffer: its mailboxes, the step
+        kernels and the DSA indexers hooked."""
         self.plain = self.peers.plain
         self.mailboxes = StepMailboxes(
             self.peers, self.scratch, self.queue, debug=self.debug
         )
-        self.widths = WidthBuilds(
-            self._build_width,
-            WidthBuild.kernels,
-            group,
-            "Kimi-K3 mono",
-            lean=_lean_width,
+        self.kernels = StepKernels(
+            self.plan.kernels, group, "Kimi-K3 mono", COMPILED_CODE
         )
         # the DSA indexers hooked last, once every rank holds a whole runner
         # (K3's layers run eagerly here: no trace before the hook)
@@ -209,8 +164,8 @@ class K3MonoDecodeRunner:
         )
         first = next(p for p in self.plans if p.mono)
         self.device = first.kda.w_in.device
-        self.state_len, self.state16 = self._state_constants()
-        self.replay_cap = self._replay_cap()
+        state_len, state16 = self._state_constants()
+        replay_cap = self._replay_cap()
         self._replay_tables = {}  # layer id -> (K1's ReplaySSM table, its pointers)
         # the DSA layers' indexers: static checks every rank shares, so no
         # vote; refused, the layers keep their own and the rest stays mono
@@ -224,7 +179,36 @@ class K3MonoDecodeRunner:
         except MonoUnsupported as why:
             logger.info("mono DSA indexer off: %s", why)
             self.ix = None
+        self.plan = K3Plan(
+            k1_layers=k1_constants(self.plans),
+            k2_layers=k2_constants(self.plans),
+            state_len=state_len,
+            state16=state16,
+            replay_cap=replay_cap,
+            replay_window=self._replay_window(replay_cap),
+            diag=self.debug,
+            indexer_keys=self._indexer_keys(),
+        )
         self._allocate()
+
+    def _replay_window(self, replay_cap: int) -> int:
+        """ReplaySSM's verify window (``KdaPreBuild.replay_window``), 0
+        without it: the decode metadata builder's, a constant of the
+        deployment (the runner binds inside a decode step)."""
+        md = kda_metadata(get_forward_context()) if replay_cap else None
+        return md.replayssm_max_query_len if md is not None else 0
+
+    def _indexer_keys(self) -> tuple:
+        """The DSA indexer's build at each step it serves
+        (``IndexerRunner.key``), none without it."""
+        if self.ix is None:
+            return ()
+        steps = (
+            (rows, qlen)
+            for rows in range(1, self.max_rows + 1)
+            for qlen in range(1, MAX_QLEN + 1)
+        )
+        return tuple(key for step in steps if (key := self.ix.key(*step)) is not None)
 
     def _state_constants(self) -> tuple[int, bool]:
         """The KDA state pools' build constants: the conv state's window
@@ -351,12 +335,10 @@ class K3MonoDecodeRunner:
         (``StepMailboxes.begin_step``), and holds tagged pairs only, so a
         layer's tag is all that tells its pairs from the previous layer's."""
         # (K1's regions do not depend on the query length)
-        widest_k1 = max(
-            k1.scratch_bytes(key) for key in self._k1_keys(MAX_ROWS, 1).values()
-        )
-        widest_k2 = max(
-            k2.scratch_bytes(key) for key in self._k2_keys(MAX_ROWS).values()
-        )
+        k1_widest = self.plan.k1_keys(MAX_ROWS, 1).values()
+        k2_widest = self.plan.k2_keys(MAX_ROWS).values()
+        widest_k1 = max(k1.scratch_bytes(key) for key in k1_widest)
+        widest_k2 = max(k2.scratch_bytes(key) for key in k2_widest)
         nbytes = max(widest_k1, widest_k2)
         if self.ix is not None:
             nbytes = max(nbytes, self.ix.scratch_bytes)
@@ -377,8 +359,8 @@ class K3MonoDecodeRunner:
         # one; never cleared, a reader waits for the flag first. They live in
         # the peer buffer's own plain region (``PeerBuffer.plain``)
         self.plain_bytes = max(
-            *(k1.plain_bytes(key) for key in self._k1_keys(MAX_ROWS, 1).values()),
-            *(k2.plain_bytes(key) for key in self._k2_keys(MAX_ROWS).values()),
+            *(k1.plain_bytes(key) for key in k1_widest),
+            *(k2.plain_bytes(key) for key in k2_widest),
         )
         if self.ix is not None:
             self.plain_bytes = max(self.plain_bytes, self.ix.plain_bytes)
@@ -389,73 +371,10 @@ class K3MonoDecodeRunner:
         # a captured step reads them at one address
         self.ones = torch.ones(MAX_ROWS, dtype=torch.int32, device=self.device)
 
-    # ---------------------------------------------------------------- builds
-    def _k1_keys(self, rows: int, qlen: int) -> dict[int, k1.KdaPreBuild]:
-        # ReplaySSM's verify window: the step being built is a decode, its
-        # metadata the builder's (a constant of the deployment)
-        md = kda_metadata(get_forward_context()) if self.replay_cap else None
-        window = md.replayssm_max_query_len if md is not None else 0
-        keys = {
-            p.layer_id: k1.KdaPreBuild(
-                tokens=rows,
-                qlen=qlen,
-                nblocks=p.kda.blocks,
-                # every mono layer is handed the previous layer's FFN output
-                delta=True,
-                state_len=self.state_len,
-                eps=p.kda.seam.eps,
-                out_eps=p.kda.seam.out_eps,
-                onorm_eps=p.kda.onorm_eps,
-                lower_bound=p.kda.lower_bound,
-                write_idx=p.kda.write_idx,
-                state16=self.state16,
-                w8=p.kda.w_in_s is not None,
-                replay_cap=self.replay_cap,
-                replay_window=window,
-                **k1.gemv_staging(rows),
-            )
-            for p in self.plans
-            if p.mono
-        }
-        for key in set(keys.values()):
-            if k1.lds_refusal(key):
-                raise MonoUnsupported(k1.lds_refusal(key))
-        return keys
-
-    def _k2_keys(self, rows: int) -> dict[int, k2.K2Build]:
-        return {
-            p.layer_id: k2.K2Build(
-                tokens=rows,
-                # the MLP seam mixes this layer's own block too, when it wrote one
-                nblocks=p.moe.blocks + (p.moe.write_idx >= 0),
-                eps=p.moe.seam.eps,
-                out_eps=p.moe.seam.out_eps,
-                ln_eps=p.moe.ln_eps,
-                diag=self.debug,
-                w8=p.moe.w_o_s is not None,
-            )
-            for p in self.plans
-            if p.moe is not None
-        }
-
-    def _build_width(self, key: int) -> WidthBuild:
-        rows, qlen = _width(key)
-        k1_keys = self._k1_keys(rows, qlen)
-        k2_keys = self._k2_keys(rows)
-        return WidthBuild(
-            k1_keys=k1_keys,
-            k1_launchers={k: k1.build(k) for k in set(k1_keys.values())},
-            k2_keys=k2_keys,
-            k2_launchers={k: k2.build(k) for k in set(k2_keys.values())},
-            # past the indexer's widths the DSA layers run their own
-            indexer=None if self.ix is None else self.ix.launcher(rows, qlen),
-        )
-
     def prepare(self, rows: int, qlen: int) -> bool:
-        """Whether every rank holds this step's kernels (``WidthBuilds``)."""
-        if not 0 < rows <= self.max_rows or rows % qlen or width_refusal(rows):
-            return False
-        return self.widths.prepare(width_key(rows, qlen))
+        """Whether every rank holds the kernels of this step, one
+        ``plan.step_shape`` serves (``StepKernels``)."""
+        return self.kernels.prepare((rows, qlen))
 
     def close(self) -> None:
         """Give the DSA indexers their own forward back and close the peer
@@ -469,20 +388,25 @@ class K3MonoDecodeRunner:
         self, input_ids: torch.Tensor, positions: torch.Tensor, qlen: int
     ) -> torch.Tensor:
         rows = input_ids.numel()
-        build = self.widths[width_key(rows, qlen)]
+        step = (rows, qlen)
+        launchers = self.kernels[step]
         metadata = kda_metadata(get_forward_context())
         prefix = self.inner.get_input_embeddings(input_ids)
         blocks = self.inner.block_bank(prefix)
         self.mailboxes.begin_step()
         add = add2 = None
-        serving = (
-            nullcontext() if self.ix is None else self.ix.hook.serving(build.indexer)
-        )
+        serving = nullcontext()
+        if self.ix is not None:
+            # past the indexer's steps the DSA layers run their own
+            indexer = self.plan.indexer_key(rows, qlen)
+            launcher = None if indexer is None else launchers[indexer]
+            serving = self.ix.hook.serving(launcher)
         with serving:
             for plan in self.plans:
                 prefix, add, add2 = self._layer(
-                    build, plan, positions, prefix, blocks, add, add2, metadata
-                )
+                    launchers, step, plan, positions, prefix, blocks, add, add2,
+                    metadata,
+                )  # fmt: skip
         hidden, _ = self.inner.output_attn_res(prefix, blocks, add, add2)
         self._raise_on_given_up_waits(rows)
         return hidden
@@ -507,7 +431,9 @@ class K3MonoDecodeRunner:
         waits = given_up_waits(diag, region_namer(k2.REGIONS))
         raise_if_given_up("Kimi-K3 mono", self.rank, rows, waits, self.mailboxes)
 
-    def _layer(self, build, plan, positions, prefix, blocks, add, add2, metadata):
+    def _layer(
+        self, launchers, step, plan, positions, prefix, blocks, add, add2, metadata
+    ):
         if not plan.mono and not plan.ffn_only:
             rows = prefix.size(0)
             out = self._fallback(plan, positions, prefix, blocks, add, add2)
@@ -527,10 +453,10 @@ class K3MonoDecodeRunner:
                 )
             else:
                 delta = add if add2 is None else (add2 if add is None else add + add2)
-                core = self._k1(build, plan, prefix, delta, blocks, metadata)
+                core = self._k1(launchers, step, plan, prefix, delta, blocks, metadata)
             # K2 updates ``prefix`` in place: on a block-write layer it restarts
             # it at the all-reduced o_proj output, which K1 has already banked
-            out = (prefix, self._k2(build, plan, core, prefix, blocks), None)
+            out = (prefix, self._k2(launchers, step, plan, core, prefix, blocks), None)
         self._write_aux(plan.layer_id, out, blocks)
         return out
 
@@ -594,27 +520,16 @@ class K3MonoDecodeRunner:
         layer = self.inner.layers[plan.layer_id]
         return layer.forward(positions, prefix, blocks, add, add2)[:3]
 
-    def _k1(self, build, plan, prefix, delta, blocks, metadata, taps=None):
-        """K1 -> the gated core rows (``o_proj``'s input).
-
-        ``taps`` (check mode): ``{"x", "proj"}`` tensors for the build's own
-        activation taps -- the AttnRes seam's normed row and the fused hidden
-        projection. They name the stage a wrong answer starts at, which the
-        outputs alone cannot.
-        """
+    def _k1(self, launchers, step, plan, prefix, delta, blocks, metadata):
+        """K1 of the layer's build for ``step`` -> the gated core rows
+        (``o_proj``'s input)."""
         w = plan.kda
-        key = build.k1_keys[plan.layer_id]
-        launcher = build.k1_launchers[key]
-        if taps is not None:
-            key = replace(key, debug=True)
-            if key not in build.k1_launchers:
-                build.k1_launchers[key] = k1.build(key)
-            launcher = build.k1_launchers[key]
+        launcher = launchers[self.plan.k1_keys(*step)[plan.layer_id]]
         state = self._conv_state(plan.layer_id)
-        if state.size(-1) != key.state_len:
+        if state.size(-1) != self.plan.state_len:
             raise MonoUnsupported(
                 f"layer {plan.layer_id}: conv window {state.size(-1)} != the "
-                f"built {key.state_len}"
+                f"built {self.plan.state_len}"
             )
         rstate = self._recurrent_state(plan.layer_id, self.state_dtypes)
         slots, accepted = state_slots(metadata, self.ones)
@@ -634,9 +549,7 @@ class K3MonoDecodeRunner:
             "st_idx": p(slots), "st_stride": slots.stride(0),
             "num_acc": p(accepted),
             "replay": self._replay_table(plan.layer_id, metadata),
-            "core_out": p(core),
-            "x_dbg": 0 if taps is None else p(taps["x"]),
-            "proj_dbg": 0 if taps is None else p(taps["proj"]),
+            "core_out": p(core), "x_dbg": 0, "proj_dbg": 0,
             "scratch": p(self.scratch), "plain": p(self.plain),
             "layer": plan.layer_id, "tl": 0,
         })  # fmt: skip
@@ -653,7 +566,7 @@ class K3MonoDecodeRunner:
         persistent buffer, so a layer's table is written once, on the first
         (eager) step; one that moved under a graph capture could not be
         rewritten into it, and raises."""
-        if not self.replay_cap:
+        if not self.plan.replay_cap:
             return 0
         cache = get_forward_context().kv_cache_data[f"layer_{layer_id}"]
         sources = {
@@ -675,9 +588,10 @@ class K3MonoDecodeRunner:
             self._replay_tables[layer_id] = (table, ptrs)
         return table.data_ptr()
 
-    def _k2(self, build, plan, core, prefix, blocks) -> torch.Tensor:
+    def _k2(self, launchers, step, plan, core, prefix, blocks) -> torch.Tensor:
+        """K2 of the layer's build for ``step`` -> the layer's FFN output."""
         w = plan.moe
-        key = build.k2_keys[plan.layer_id]
+        launcher = launchers[self.plan.k2_keys(step[0])[plan.layer_id]]
         out = torch.empty_like(prefix)
         p = torch.Tensor.data_ptr
         args = k2.ABI.pack({
@@ -701,5 +615,5 @@ class K3MonoDecodeRunner:
             "reset": int(plan.moe.write_idx >= 0),
             "diag": self._diag_ptr(), "tl": 0,
         })  # fmt: skip
-        _run_compiled(build.k2_launchers[key], *args, torch.cuda.current_stream())
+        _run_compiled(launcher, *args, torch.cuda.current_stream())
         return out

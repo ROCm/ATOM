@@ -70,6 +70,20 @@ pub fn should_forward_request_header(name: &str) -> bool {
             .is_some_and(|prefix| prefix.eq_ignore_ascii_case(REQUEST_ID_PREFIX))
 }
 
+/// Names the session that spawned this request's session (an agent's
+/// subagent), as aiperf's agentic mode and Dynamo clients send it.
+pub const PARENT_SESSION_HEADER: &str = "x-dynamo-parent-session-id";
+
+/// Return the non-empty parent session ID of a request, if it names one.
+#[inline]
+pub fn extract_parent_session_id(headers: Option<&HeaderMap>) -> Option<&str> {
+    headers?
+        .get(PARENT_SESSION_HEADER)?
+        .to_str()
+        .ok()
+        .filter(|value| !value.is_empty())
+}
+
 /// Return the non-empty session ID used as the data-parallel sticky routing key.
 #[inline]
 pub fn extract_sticky_routing_key(headers: Option<&HeaderMap>) -> Option<&str> {

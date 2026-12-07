@@ -1,51 +1,24 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026 ATOM Project Contributors
 """Which deployments and which steps the MiniMax-M3 mono decode takes."""
 
 from types import SimpleNamespace
 
 import pytest
 import torch
+from conftest import require_gpu_stack
 
-pytest.importorskip("aiter")
+require_gpu_stack()
+
+from minimax_m3_mono_config import CudagraphMode as _Mode
+from minimax_m3_mono_config import atom_config as _atom_config
 
 from atom.models.minimax_m3.mono import dispatch, runner
 from atom.models.minimax_m3.mono.config import HIDDEN, MAX_TOKENS
 from atom.mono.runtime import deployment
 from atom.mono.runtime.consensus import MonoUnsupported
 from atom.mono.runtime.route import LazyRunner
-
-
-class _Mode:
-    def __init__(self, piecewise):
-        self.piecewise = piecewise
-
-    def uses_tr_hybrid(self):
-        return self.piecewise
-
-
-def _atom_config(**overrides):
-    fields = {
-        "tensor_parallel_size": 4,
-        "parallel_config": SimpleNamespace(data_parallel_size=1),
-        "pipeline_parallel_size": 1,
-        "is_multinode_tp": False,
-        "enable_expert_parallel": False,
-        "enable_dp_attention": False,
-        "decode_context_parallel_size": 1,
-        "prefill_context_parallel_size": 1,
-        "kv_cache_dtype": "fp8",
-        "index_cache_dtype": "fp8",
-        "kv_cache_block_size": 128,
-        "max_model_len": 32768,
-        "enable_tbo": False,
-        "enable_tbo_decode": False,
-        "dspark": SimpleNamespace(confidence_schedule=False, ragged=False),
-        "speculative_config": None,
-        "compilation_config": SimpleNamespace(cudagraph_mode=_Mode(False)),
-    }
-    fields.update(overrides)
-    return SimpleNamespace(**fields)
 
 
 @pytest.fixture
@@ -99,7 +72,7 @@ def test_nvfp4_caches_are_supported_together_only(native):
         ({"index_cache_dtype": "bf16"}, "index cache"),
         ({"kv_cache_block_size": 16}, "block size"),
         ({"max_model_len": (1 << 20) + 1}, "max_model_len"),
-        ({"enable_tbo_decode": True}, "TBO"),
+        ({"enable_tbo": True, "enable_tbo_decode": True}, "decode TBO"),
         (
             {"compilation_config": SimpleNamespace(cudagraph_mode=_Mode(True))},
             "TR_HYBRID",

@@ -57,6 +57,7 @@ from atom.models.kimi_k3.mono.config import group_rows, groups
 from atom.models.kimi_k3.mono.kernels import token_groups
 from atom.models.kimi_k3.mono.kernels.attention.kda import TG
 from atom.mono.device import gemv, queue, route
+from atom.mono.device.lane_max import lane_amax
 from atom.mono.device.mx import (
     FP4,
     UNIT_SCALE,
@@ -77,6 +78,7 @@ from atom.mono.device.ops import (
     hw_rcp,
     hw_rsq,
     ld_f32,
+    pin_v,
     popcount,
     row_sum,
     rsrc,
@@ -574,12 +576,12 @@ def early_compute(c, kind, i, q, ops):
 
 
 def early_units(c, q, klen, ops, w8=False):
-    """``early_compute`` past one token group: ``gemv.staged_units`` over the
-    units -- a column group (``gemv.KGROUP``) of a token group -- with x one
-    unit ahead (``ops``: ``gemv.loads``' entries, one a column group, all in
-    flight already). Column groups in order per token group: ``gemv.mfmas``'
-    accumulation order. -> an accumulator a group."""
-    tid, lane, wave, G = c["tid"], c["lane"], c["wave"], groups(c["S"])
+    """``early_compute`` past one token group: ``gemv.staged_copies`` over the
+    units -- a column group (``gemv.KGROUP``) of a token group -- x copied by
+    LDS DMA one unit ahead (``ops``: ``gemv.loads``' entries, one a column
+    group, all in flight already). Column groups in order per token group:
+    ``gemv.mfmas``' accumulation order. -> an accumulator a group."""
+    lane, wave, G = c["lane"], c["wave"], groups(c["S"])
     xrow = gemv.KGROUP + gemv.LDS_PAD
     bufs = [c["xl"], c["xl"] + TG * xrow // 2]
 
@@ -589,23 +591,16 @@ def early_units(c, q, klen, ops, w8=False):
     def rows(g):
         return group_rows(c["S"], g)
 
-    def unit_loads(i, g):
-        return gemv.rows_loads(
-            tid,
-            c["xbuf"] + fx.Int64(TG * g * HIDDEN * 2),
-            rows(g),
-            width(i),
-            HIDDEN,
-            k0=q * klen + i * gemv.KGROUP,
-            cm=CM_DEV,
-        )
-
     units = [(i, g) for i in range(len(ops)) for g in range(G)]
     acc = [fx.Vector.filled(4, 0.0, fx.Float32)] * G
 
-    def store(u, xs, buf):
+    def copy(u, buf):
         i, g = units[u]
-        gemv.rows_store(tid, xs, rows(g), width(i), buf, xrow)
+        col = q * klen + i * gemv.KGROUP
+        gemv.dma_rows(
+            rsrc(c["xbuf"]), wave, lane, rows(g), HIDDEN * 2, width(i) * 2, buf,
+            xrow // 2, CM_DEV, src_at=(TG * g * HIDDEN + col) * 2,
+        )  # fmt: skip
 
     def multiply(u, buf):
         i, g = units[u]
@@ -613,9 +608,7 @@ def early_units(c, q, klen, ops, w8=False):
             lane, wave, buf, xrow, i, klen, rows(g), ops[i], acc[g], w8
         )
 
-    gemv.staged_units(
-        len(units), 1, bufs, lambda u: unit_loads(*units[u]), store, multiply
-    )
+    gemv.staged_copies(len(units), bufs, copy, multiply)
     return acc
 
 
@@ -993,7 +986,7 @@ def ug_tile(c, task, ops, first, count):
         row_sum(red, r, tt, waves=(2, 6)), row_sum(red, r, tt, waves=(3, 7))
     )
     v = situ_aiter(gv, uv)
-    amax = butterfly(abs(v), (16, 8, 4, 2, 1), fx.max)
+    amax = lane_amax(abs(v), 32)
     code = e8m0_roundup(amax)
     gpu.barrier()
     fx.ptr_store(v, c["av"] + tid)
@@ -1517,8 +1510,10 @@ def stage_up(c, j, hs):
     fx.ptr_store(acc, red + (wave * 64 + lane) * 4)
     gpu.barrier()
     if tid < (ROWS // 2) * s:
-        rp = tid % (ROWS // 2)
-        tt = tid // (ROWS // 2)
+        # computed here, not held from the kernel's entry (a VGPR through it)
+        here = pin_v(tid)
+        rp = here % (ROWS // 2)
+        tt = here // (ROWS // 2)
         w = fx.Int32(
             bo.buffer_load(
                 rsrc(c["shp"]),

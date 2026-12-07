@@ -86,8 +86,9 @@ def _unverified_steps(cache):
 
     Native `_prepare_step` verifies every tentative step with requests (#3136
     dropped its `not batch.is_dummy_run`: native capture batches are not
-    dummies). A plugin dummy batch is fabricated on private scratch with its
-    requests at position 0, which `begin_step` refuses to verify. It keeps the
+    dummies). A plugin dummy batch is fabricated on private scratch with no
+    prefix (`_v41_dummy_batch`: its context is its scheduled tokens), so its
+    requests stand at position 0, which `begin_step` refuses to verify. It keeps the
     verify write grid `tentative` selects; only its step is not a
     verification, as before #3136.
 
@@ -241,18 +242,22 @@ class VllmDeepseekV41MetadataBuilder(DeepseekV41MetadataBuilder):
             zip(batch.req_ids, batch.num_scheduled_tokens, batch.context_lens)
         ):
             length, end = int(length), int(end)
+            # A fabricated request stands where its batch puts it: it has no
+            # previous verdict to shift its start (`start_positions`).
+            position = (
+                end - length
+                if start_positions is None or batch.is_dummy_run
+                else int(start_positions[i])
+            )
             if batch.is_dummy_run:
-                # Warmup uses private scratch. A dummy rank may never mutate
-                # a live slot or PAGE, even when its fabricated block ID is 0.
-                position = 0
-                count = -(-length // self.block_size)
+                # Only its storage differs: private scratch, since a dummy
+                # rank may never mutate a live slot or PAGE, even when its
+                # fabricated block ID is 0.
+                count = -(-(position + length) // self.block_size)
                 blocks = np.arange(next_page, next_page + count, dtype=np.int32)
                 next_page += count
                 slot = len(spans)
             else:
-                position = (
-                    end - length if start_positions is None else int(start_positions[i])
-                )
                 blocks = batch.block_tables[i]
                 slot = slots[i]
             spans.append(RequestSpan(request_id, position, offset, length, slot))
