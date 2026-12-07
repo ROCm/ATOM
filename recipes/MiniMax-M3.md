@@ -289,6 +289,9 @@ which ships the routed experts as MXFP4.
 | Vision tower, projector | BF16 | as shipped |
 | DSpark draft (`dspark/`) | MXFP8 linears, BF16 rest | as shipped |
 
+For TP4 with the decode paths ported from the LLM-Booster #310 branch (TP MegaMoE, NVFP4 KV,
+MXFP8 hand-offs) and a decode-step benchmark, see [MiniMax-M3.1-TP4.md](MiniMax-M3.1-TP4.md).
+
 ### What runs
 
 - **PTPC FP8 attention.** The same `--online_quant_config` as the MiniMax-M3 recipes above
