@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026 ATOM Project Contributors
 """The Mono DSA indexer's kernel options (``build.DC1_*``): Kimi-K3.1's
 binding builds with ``DC1_DEFAULT`` (``build.dc1_default``), option 2 only
 from PACKED_HIST_MIN_ROWS rows a step, and a build the mask does not fit runs

@@ -71,11 +71,14 @@ from atom.mono.dsa_indexer.selection_plan import (
     DEFAULT_RADIX,
     LOCAL_RADIX,
     PACK,
-    PACK_BITS,
     SHORT_VERIFY_CTX,
+    pack3,
+    pack_tag,
+    packed_tag,
     prefix_row,
     request_owner,
     split_request_keys,
+    unpack_counts,
 )
 from atom.mono.plan.arith import pick
 from atom.mono.plan.execution import BLOCKS, THREADS, WAVES
@@ -140,10 +143,6 @@ def hist_at(r, p, src, b, world, radix=DEFAULT_RADIX):
     return ((r * radix.passes + p) * world + src) * radix.bins + b
 
 
-PACK_TAG_BITS = 64 - PACK * PACK_BITS
-PACK_TAG_SHIFT = PACK * PACK_BITS - 32
-
-
 def packed_bins(radix=DEFAULT_RADIX):
     return -(-radix.bins // PACK)
 
@@ -153,34 +152,9 @@ def phist_at(r, p, src, q, world, radix=DEFAULT_RADIX):
     return ((r * radix.passes + p) * world + src) * packed_bins(radix) + q
 
 
-def pack_tag(tag):
-    return tag & ((1 << PACK_TAG_BITS) - 1)
-
-
-def pack3(cs, tag):
-    """Three counts (< 2^PACK_BITS) and a tag -> the pair's (lo, hi) words."""
-    lo = cs[0] | (cs[1] << PACK_BITS)
-    hi = (
-        ((cs[1] >> (32 - PACK_BITS)) & ((1 << (2 * PACK_BITS - 32)) - 1))
-        | (cs[2] << (2 * PACK_BITS - 32))
-        | (pack_tag(tag) << PACK_TAG_SHIFT)
-    )
-    return lo, hi
-
-
-def packed_tag(hi):
-    return (hi >> PACK_TAG_SHIFT) & ((1 << PACK_TAG_BITS) - 1)
-
-
 def unpack3(lo, hi, f):
-    """Count ``f`` (0, 1, 2; traced) of a packed pair."""
-    mask = (1 << PACK_BITS) - 1
-    low = 32 - PACK_BITS
-    c0 = lo & mask
-    c1 = ((lo >> PACK_BITS) & ((1 << low) - 1)) | (
-        (hi & ((1 << (PACK_BITS - low)) - 1)) << low
-    )
-    c2 = (hi >> (PACK_BITS - low)) & mask
+    """Count ``f`` (0, 1, 2; traced) of a packed pair (``unpack_counts``)."""
+    c0, c1, c2 = unpack_counts(lo, hi)
     return (f == 0).select(c0, (f == 1).select(c1, c2))
 
 

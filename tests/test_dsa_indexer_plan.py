@@ -9,6 +9,7 @@ import math
 from dataclasses import replace
 from itertools import pairwise
 
+import numpy as np
 import pytest
 
 from atom.model_ops.indexer.layout import (
@@ -35,13 +36,18 @@ from atom.mono.dsa_indexer.plan import (
 )
 from atom.mono.dsa_indexer.selection_plan import (
     LOCAL_RADIX,
+    PACK_BITS,
     SHORT_VERIFY_CTX,
     SPLIT_MIN,
     Radix,
+    pack3,
+    pack_tag,
+    packed_tag,
     prefix_row,
     request_owner,
     short_flag_count,
     split_request_keys,
+    unpack_counts,
 )
 from atom.mono.plan.build_key import kernel_symbol, symbol_params
 from atom.mono.plan.execution import BLOCKS
@@ -335,3 +341,23 @@ def test_fp8_contract_unchanged():
     )
     assert sh.row_bytes == 144 and sh.block_bytes == 9216
     assert sh.scale_block_bytes == 0 and not unsupported(sh)
+
+
+def test_packed_histogram_pairs_round_trip_on_int32_words():
+    """``pack3`` / ``unpack_counts`` / ``packed_tag`` on int32 words as the
+    kernel holds them (left shifts wrap, right shifts are arithmetic): every
+    count from 0 to 2^18 - 1 in every slot, tags past 2^9 (the hi word's sign
+    bit) and past the 10 kept bits."""
+    top = (1 << PACK_BITS) - 1
+    vals = [0, 1, 0x15555, 1 << 17, top - 1, top]
+    grid = np.array(
+        [(a, b, c) for a in vals for b in vals for c in vals], dtype=np.int32
+    )
+    for tag in (1, 257, 511, 512, 700, 1023, 1024 + 300):
+        lo, hi = pack3([grid[:, 0], grid[:, 1], grid[:, 2]], np.int32(tag))
+        assert lo.dtype == hi.dtype == np.int32
+        got = np.stack(unpack_counts(lo, hi), axis=1)
+        assert (got == grid).all(), tag
+        assert (packed_tag(hi) == pack_tag(tag)).all(), tag
+        assert pack_tag(tag) == tag % 1024
+        assert ((hi < 0) == (pack_tag(tag) >= 512)).all(), tag
