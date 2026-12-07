@@ -455,3 +455,10 @@ def p1_task(c, j):
             )
         gpu.barrier()
     publish(c["put"], c["p1done"], j, fx.Int32(1), tid == 0)
+
+
+@traced
+def p1_on(c, bid):
+    """CTA ``bid``'s P1 task: the CTAs past the lnorm ones run one each."""
+    if (bid >= P1_CTA0) & (bid < P1_CTA0 + P1_TASKS):
+        p1_task(c, bid - P1_CTA0)

@@ -32,7 +32,10 @@ from atom.models.kimi_k3.mono.kernels.stages.mla_prep import (
     P1_TASKS,
     P2_TDS,
     P2_THREADS,
+    P3_CTA0,
     P3_PER_HEAD,
+    P3_TASKS,
+    P4_CTA0,
     QB,
     QB_K,
     ROWS,
@@ -216,6 +219,13 @@ def p2_norm(c, k):
     gpu.barrier()
 
 
+@traced
+def p2_on(c, bid):
+    """CTA ``bid``'s P2 norm: P0's first 2 S CTAs run one each."""
+    if bid < 2 * c["S"]:
+        p2_norm(c, bid)
+
+
 # ------------------------------------------------------------------ P3 .. P5
 def _ld_bf_dev(ptr, i):
     """bf16 element ``i`` (written by this launch) as f32, past the L2."""
@@ -367,6 +377,13 @@ def p3_task(c, j):
 
 
 @traced
+def p3_on(c, bid):
+    """CTA ``bid``'s P3 task: the lnorm CTAs and P1's run one each."""
+    if (bid >= P3_CTA0) & (bid < P3_CTA0 + P3_TASKS):
+        p3_task(c, bid - P3_CTA0)
+
+
+@traced
 def p4_task(c, j):
     """Head h = j / 4, absorbed columns l0 = 128 (j % 4) ..: wave w the 16 rows
     l0 + 16 w .. of W_K[h] (K = q_nope's 128) -- the triton FP8 BMM's per-token
@@ -441,3 +458,10 @@ def p4_task(c, j):
                 pos = _pos_clamped(c, t)
                 w = rope_word(c, a["qb"], t * QB + h * QH + QK_NOPE, pos, inv_q, o)
                 bo.buffer_store(w, r_q, (t * a["qout_sr"] + h * ENTRY + KVL + o) // 4)
+
+
+@traced
+def p4_on(c, bid):
+    """CTA ``bid``'s P4 task: every CTA from ``P4_CTA0`` runs one."""
+    if bid >= P4_CTA0:
+        p4_task(c, bid - P4_CTA0)

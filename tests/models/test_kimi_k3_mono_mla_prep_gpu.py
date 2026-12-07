@@ -171,18 +171,14 @@ def _build(s: int, build: str, neox: bool = True):
             cp = pr.prep_context(c, NS, EPS, EPS)
             if bid < NA:
                 pr.p0_seam(cp, bid)
-        if const_expr("p1" in stages):  # noqa: SIM102
-            if (bid >= pr.P1_CTA0) & (bid < pr.P1_CTA0 + pr.P1_TASKS):
-                pr.p1_task(c, bid - pr.P1_CTA0)
-        if const_expr("p2" in stages):  # noqa: SIM102
-            if bid < 2 * s:
-                pq.p2_norm(c, bid)
-        if const_expr("p3" in stages):  # noqa: SIM102
-            if (bid >= pr.P3_CTA0) & (bid < pr.P3_CTA0 + pr.P3_TASKS):
-                pq.p3_task(c, bid - pr.P3_CTA0)
-        if const_expr("p4" in stages):  # noqa: SIM102
-            if bid >= pr.P4_CTA0:
-                pq.p4_task(c, bid - pr.P4_CTA0)
+        if const_expr("p1" in stages):
+            pr.p1_on(c, bid)
+        if const_expr("p2" in stages):
+            pq.p2_on(c, bid)
+        if const_expr("p3" in stages):
+            pq.p3_on(c, bid)
+        if const_expr("p4" in stages):
+            pq.p4_on(c, bid)
 
     @flyc.jit
     def launch(

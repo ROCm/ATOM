@@ -467,15 +467,11 @@ def _body(
             pr.p0_seam(cp, bid)
         # P1 past the lnorm CTAs, after their own work; P2 on P0's first 2 S
         # CTAs, after it (it waits on P1, P1 on P0)
-        if (bid >= pr.P1_CTA0) & (bid < pr.P1_CTA0 + pr.P1_TASKS):
-            pr.p1_task(c, bid - pr.P1_CTA0)
-        if bid < 2 * s:
-            pq.p2_norm(c, bid)
+        pr.p1_on(c, bid)
+        pq.p2_on(c, bid)
         # P3 on the lnorm CTAs and P1's (after it), P4 past them
-        if (bid >= pr.P3_CTA0) & (bid < pr.P3_CTA0 + pr.P3_TASKS):
-            pq.p3_task(c, bid - pr.P3_CTA0)
-        if bid >= pr.P4_CTA0:
-            pq.p4_task(c, bid - pr.P4_CTA0)
+        pq.p3_on(c, bid)
+        pq.p4_on(c, bid)
     stamp_flush(on, tls, tl, tid, bid, TL_POINTS)
 
 
