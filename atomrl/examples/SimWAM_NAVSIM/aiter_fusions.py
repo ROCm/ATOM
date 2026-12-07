@@ -14,15 +14,24 @@ original ops. Imported on first use, after the trainer has set the device.
 from __future__ import annotations
 
 import inspect
+import logging
 from collections import OrderedDict
 
 import torch
 
+logger = logging.getLogger(__name__)
+
 # int32 row indices per (kind, b, s, device): an LRU of eager entries, plus the entries a CUDA graph
-# capture read, which stay as long as the process (a replay reads their memory)
+# capture read. Those stay as long as the process, since a replay reads their memory: past
+# _CAPTURED_MAX shapes they are still kept, with a warning, rather than evicted under a live graph
 _INDICES = OrderedDict()
 _INDICES_MAX = 64
 _CAPTURED_INDICES = {}
+_CAPTURED_MAX = 256
+
+
+def _capturing(t):
+    return t.is_cuda and torch.cuda.is_current_stream_capturing()
 
 
 def _index_kind(t, b, s):
@@ -43,7 +52,7 @@ def _index_kind(t, b, s):
 def _table_and_indices(t, kind, b, s):
     """``t`` as a ``[G, D]`` table and the int32 table row of each of the ``b * s`` tokens."""
     key = (kind, b, s, t.device)
-    capturing = t.is_cuda and torch.cuda.is_current_stream_capturing()
+    capturing = _capturing(t)
     idx = _CAPTURED_INDICES.get(key)
     if idx is None:
         idx = _INDICES.pop(key, None)
@@ -57,6 +66,11 @@ def _table_and_indices(t, kind, b, s):
                 return t.reshape(-1, t.shape[-1]), idx
         if capturing:
             _CAPTURED_INDICES[key] = idx
+            if len(_CAPTURED_INDICES) == _CAPTURED_MAX + 1:
+                logger.warning(
+                    "%d index shapes read by CUDA graph captures are kept for the process",
+                    len(_CAPTURED_INDICES),
+                )
         else:
             _INDICES[key] = idx
             while len(_INDICES) > _INDICES_MAX:
@@ -72,8 +86,9 @@ class _LayerNormModulate(torch.autograd.Function):
         )
 
         b, s, n = x.shape
+        # layernorm_modulate checks that shift and scale broadcast the same way: one index for both
         shift_t, idx = _table_and_indices(shift, kind, b, s)
-        scale_t, _ = _table_and_indices(scale, kind, b, s)
+        scale_t = scale.reshape(-1, scale.shape[-1])
         x2 = x.reshape(b * s, n)
         y = fused_layernorm_indexed_adaln(x2, shift_t, scale_t, idx, eps)
         ctx.save_for_backward(x2, shift, scale, scale_t, idx)

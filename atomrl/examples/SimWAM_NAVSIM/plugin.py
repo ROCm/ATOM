@@ -1660,7 +1660,6 @@ def install_exact_gate() -> None:
     if getattr(wvd.GateModule.forward, "_exact", False):
         return
     previous = wvd.GateModule.forward
-    dtypes = {torch.bfloat16, torch.float32}
     stats = {"fused": 0, "fallback": 0}
 
     def gate_forward(self, x, gate, residual):
@@ -1670,7 +1669,7 @@ def install_exact_gate() -> None:
             and x.is_contiguous()
             and gate.stride(-1) == residual.stride(-1) == 1
             and torch.broadcast_shapes(x.shape, gate.shape, residual.shape) == x.shape
-            and {x.dtype, gate.dtype, residual.dtype} <= dtypes
+            and x.dtype == gate.dtype == residual.dtype == torch.bfloat16
         ):
             from examples.SimWAM_NAVSIM.aiter_fusions import gate_residual
 

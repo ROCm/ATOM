@@ -130,3 +130,12 @@ def test_rmsnorm_class_route_triton_backward_for_frozen_weights(fake_ck, monkeyp
     norm(x).sum().backward()
     assert seen == [((6, 16), False)]
     assert torch.equal(x.grad, torch.zeros_like(x))
+    # the Triton kernel only computes dx, so it runs only when x needs a gradient
+    ctx = types.SimpleNamespace(
+        saved_tensors=(x.detach(), norm.weight.detach()),
+        eps=norm.eps,
+        triton_backward=True,
+        needs_input_grad=(False, False, False, False, False),
+    )
+    routes._CKRMSNorm.backward(ctx, torch.ones_like(x))
+    assert seen == [((6, 16), False)]

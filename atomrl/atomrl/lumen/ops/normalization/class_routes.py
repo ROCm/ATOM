@@ -104,7 +104,11 @@ class _CKRMSNorm(torch.autograd.Function):
     @staticmethod
     def backward(ctx, grad):
         x, weight = ctx.saved_tensors
-        if ctx.triton_backward and not ctx.needs_input_grad[1]:
+        if (
+            ctx.triton_backward
+            and ctx.needs_input_grad[0]
+            and not ctx.needs_input_grad[1]
+        ):
             from aiter.ops.triton.normalization.rmsnorm import rms_norm_backward
 
             n = x.shape[-1]
