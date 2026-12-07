@@ -500,8 +500,9 @@ def _ptpc_fp8(module, name: str, rows: int, cols: int):
 
 
 def _mla_impl_checks(sa, name: str):
-    """The plain DCP-1 decode path the post and prep stages reproduce (and
-    ``mla_decode`` runs), returning the MLA impl."""
+    """The plain DCP-1 FP8 decode path the post and prep stages reproduce
+    (``MLAAttention.decode_q_out`` / ``decode_latent``), returning the MLA
+    impl."""
     impl = sa.attn.impl
     _need(impl.dcp_world_size == 1, f"{name}: decode context parallel")
     for flag in (
@@ -512,6 +513,7 @@ def _mla_impl_checks(sa, name: str):
         "pbm_enabled",
         "use_triton_mla",
         "_decode_q_writer",
+        "kv_format",
     ):
         _need(not getattr(impl, flag), f"{name}: MLA {flag}")
     _need(
@@ -530,7 +532,7 @@ def _mla_impl_checks(sa, name: str):
 def bind_mla_post(layer, layer_id: int, dims: Dims) -> MlaPost:
     """``layer``'s post-stage weights, or ``MonoUnsupported`` naming why the
     stage cannot reproduce its production tail: the plain DCP-1 FP8 decode path
-    (``MLAAttention._forward_decode`` -> ``_v_up_proj`` with the triton FP8
+    (``MLAAttention.decode`` -> ``_v_up_proj`` with the triton FP8
     BMM), g_proj per-token FP8 fed by the input RMSNorm's fused per-token quant."""
     name = f"layer {layer_id}"
     sa = layer.self_attn

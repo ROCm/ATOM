@@ -25,7 +25,6 @@ from atom.config import Config, QuantizationConfig, get_current_atom_config
 from atom.distributed.tp_rows import TpRowShard
 from atom.model_ops.attention_mla import (
     MLAModules,
-    _mla_output_width,
     qrep_tp_override,
 )
 from atom.model_ops.attention_residual import AttnRes
@@ -67,7 +66,6 @@ from atom.models.deepseek_v2 import (
     Indexer,
     indexer_projection_fusable,
 )
-from atom.models.kimi_k3.mono import mla_decode
 from atom.models.kimi_k3.mono.plan import kda_metadata as step_kda_metadata
 from atom.models.utils import (
     IntermediateTensors,
@@ -1067,10 +1065,8 @@ class KimiFullAttention(nn.Module):
         impl = self.attn.impl
         kv_cache = fc.kv_cache_data[f"layer_{impl.layer_num}"].k_cache
         meta = fc.attn_metadata
-        q_out = mla_decode.write_q_out(
-            impl, q, q_scale, kv, k_rope, positions, kv_cache, meta
-        )
-        o = mla_decode.latent_decode(impl, q_out, kv_cache, meta)
+        q_out = impl.decode_q_out(q, q_scale, kv, k_rope, positions, kv_cache, meta)
+        o = impl.decode_latent(q_out, kv_cache, meta)
         return o, hidden_states, hidden_states_scale
 
     def forward_prepped(
@@ -1092,12 +1088,8 @@ class KimiFullAttention(nn.Module):
         else:
             kv_cache = fc.kv_cache_data[f"layer_{impl.layer_num}"].k_cache
             meta = fc.attn_metadata
-            if latent_out:
-                attn_out = mla_decode.latent_decode(impl, q_out, kv_cache, meta)
-            else:
-                attn_out = impl._forward_decode(
-                    q_out, kv_cache, meta, q_prepadded=impl._fused_q_head_pad
-                )
+            decode = impl.decode_latent if latent_out else impl.decode
+            attn_out = decode(q_out, kv_cache, meta)
         if latent_out:
             return attn_out
         attn_out, attn_scale = self._gate(attn_out, x, x_scale)
@@ -1108,13 +1100,13 @@ class KimiFullAttention(nn.Module):
         """What the attention returns on a dummy run (``forward_impl``'s
         uninitialized output): the latent ``[rows, heads, kv_lora_rank]``, or
         v-up's output."""
-        cfg = get_current_atom_config()
-        impl = self.attn.impl
         if latent:
-            shape = (rows, impl.num_heads, impl.kv_lora_rank)
+            shape = (rows, self.num_local_heads, self.kv_lora_rank)
         else:
-            shape = (rows, _mla_output_width(impl, cfg.hf_config.hidden_size))
-        return torch.empty(shape, dtype=cfg.torch_dtype, device=device)
+            # the MLA module's o_proj is an identity: v-up's heads x v_head_dim
+            shape = (rows, self.num_local_heads * self.v_head_dim)
+        dtype = get_current_atom_config().torch_dtype
+        return torch.empty(shape, dtype=dtype, device=device)
 
 
 def _kda_attention_with_output_fake(
