@@ -242,13 +242,9 @@ FAMILIES = (
     # about an ATOM-only symbol (`why`).
     Family("fp8-quant", "C1 C2", None, PRODUCT),
     Family("cudagraph-capture", "D1 D4", None, PRODUCT),
-    Family(
-        "env-var-registry",
-        "HK5",
-        "atom",
-        PRODUCT,
-        why="HK5 asks for a variable's entry in `atom/utils/envs.py`, ATOM's registry",
-    ),
+    # An ATOM_ variable read outside `atom/utils/envs.py` is HK5's defect wherever the
+    # read is: atomrl/ reads them too.
+    Family("env-var-registry", "HK5", None, PRODUCT),
     Family("stream-sync", "G1", None, PRODUCT),
     Family("blocking-queue", "G1b", None, PRODUCT),
     Family(
