@@ -92,5 +92,5 @@
 <text x="60.0" y="800.0" font-size="14" fill="#6e6e6e" text-anchor="start">Tokens per step depend on response lengths, which differ between runs; compare throughput (tokens/s/GPU) for the normalized view.</text>
 <text x="60.0" y="822.0" font-size="14" fill="#6e6e6e" text-anchor="start">235B BF16: generation at TP4, 2 of 2 runs pass. 235B MXFP8: 2 of 3 passed, one with a single-step spike. 30B 1-step off: mostly</text>
 <text x="60.0" y="844.0" font-size="14" fill="#6e6e6e" text-anchor="start">from the training/generation GPU split (our analysis). 32B: level-B kernel changes. Models are Qwen3-30B-A3B, Qwen3-32B and Qwen3-235B-A22B.</text>
-<text x="60.0" y="866.0" font-size="14" fill="#6e6e6e" text-anchor="start">Source: AtomRL final measurement (December 2026); NeMo-RL v0.8 performance summary (GB200, published).</text>
+<text x="60.0" y="866.0" font-size="14" fill="#6e6e6e" text-anchor="start">Source: AtomRL final measurement; NeMo-RL v0.8 performance summary (GB200, published).</text>
 </svg>

@@ -120,5 +120,5 @@
 <text x="60.0" y="812.0" font-size="14" fill="#6e6e6e" text-anchor="start">v0.8 figures; we did not re-run NeMo-RL. 235B BF16: generation at TP4, 2 of 2 runs pass; at TP8 it is faster (193-196) but passed 1 of 5,</text>
 <text x="60.0" y="834.0" font-size="14" fill="#6e6e6e" text-anchor="start">not counted. 235B MXFP8: 2 of 3 runs passed, one of them with a single-step spike. 30B 1-step off: mostly from the</text>
 <text x="60.0" y="856.0" font-size="14" fill="#6e6e6e" text-anchor="start">training/generation GPU split (our analysis); 1.19x / 1.09x against NeMo-RL's fastest 30B figure (2,656). 32B: level-B kernel changes.</text>
-<text x="60.0" y="878.0" font-size="14" fill="#6e6e6e" text-anchor="start">Source: AtomRL final measurement (December 2026); NeMo-RL v0.8 performance summary (GB200, published).</text>
+<text x="60.0" y="878.0" font-size="14" fill="#6e6e6e" text-anchor="start">Source: AtomRL final measurement; NeMo-RL v0.8 performance summary (GB200, published).</text>
 </svg>

@@ -52,5 +52,5 @@
 <text x="782.9" y="134.0" font-size="15" fill="#1a1a1a" text-anchor="middle" font-weight="bold">NeMo-RL GB200 = 1.0</text>
 <text x="60.0" y="836.0" font-size="15" fill="#6e6e6e" text-anchor="start">Ratio = AtomRL tokens/s/GPU / NeMo-RL tokens/s/GPU. 30B on-policy's 1.02× is parity, not a lead. 235B rows run on NeMo-RL's GPU count (64).</text>
 <text x="60.0" y="859.0" font-size="15" fill="#6e6e6e" text-anchor="start">30B 1-step off: against NeMo-RL's fastest 30B figure (2,656, BF16 on-policy) the rows are 1.19× (BF16) and 1.09× (MXFP8); "mostly GPU split" is our analysis.</text>
-<text x="60.0" y="882.0" font-size="15" fill="#6e6e6e" text-anchor="start">Source: AtomRL final measurement (December 2026); NeMo-RL v0.8 performance summary (GB200, published).</text>
+<text x="60.0" y="882.0" font-size="15" fill="#6e6e6e" text-anchor="start">Source: AtomRL final measurement; NeMo-RL v0.8 performance summary (GB200, published).</text>
 </svg>
