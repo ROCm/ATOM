@@ -1820,6 +1820,7 @@ async fn dispatch_dp_sticky_vllm(
                 decode: decode.clone(),
                 prefill_policy: "dp_sticky",
                 decode_policy: "round_robin",
+                decode_load: None,
                 prefill_tokens: decision.prefill_tokens.unwrap_or(0),
             },
             Some(&headers),
