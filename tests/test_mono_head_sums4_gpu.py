@@ -2,8 +2,8 @@
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
 # Copyright (c) 2026 ATOM Project Contributors
 """``ops.head_sums4`` on one GPU, bit for bit: lane group g (lane // 16) of a
-wave holds what ``head_sum``'s lane-group reduction (xor 32, then xor 16)
-gives part g, and both equal the host's (p[j] + p[j ^ 32]) + (p[j ^ 16] +
+wave holds what ``head_sum`` gives part g (its lane-group reduction: xor 32,
+then xor 16), and both equal the host's (p[j] + p[j ^ 32]) + (p[j ^ 16] +
 p[j ^ 48]) in float32. Inputs: random parts of mixed magnitude and sign, so
 the order of the additions shows in the bits."""
 
@@ -22,7 +22,7 @@ from aiter.ops.flydsl.kernels import buffer_ops as bo
 from flydsl.expr import range_constexpr
 from flydsl.expr.typing import Int64
 
-from atom.mono.device.ops import head_sums4, kernel_symbol, ld_i32, rsrc, xred
+from atom.mono.device.ops import head_sum, head_sums4, kernel_symbol, ld_i32, rsrc
 
 THREADS = 256
 CTAS = 4
@@ -30,19 +30,19 @@ WAVES = CTAS * THREADS // 64
 _STREAM = fx.Stream(None)
 
 
-def _add(x, y):
-    return x + y
-
-
 @flyc.kernel(name=kernel_symbol("head_sums4_gpu"), known_block_size=[THREADS, 1, 1])
 def _sums(src: Int64, out: Int64, ref: Int64):
     """Lane i's four parts (src words 4 i ..): ``out[i]`` by ``head_sums4``,
-    ``ref[4 i + g]`` part g by ``head_sum``'s reduction."""
+    ``ref[4 i + g]`` part g by ``head_sum`` itself, its terms chosen so that
+    ``head_part`` is the part exactly (one term (part, 1), the rest (0, 0))."""
     i = fx.block_idx.x * THREADS + fx.thread_idx.x
     parts = [ld_i32(src, 4 * i + g).bitcast(fx.Float32) for g in range(4)]
     bo.buffer_store(fx.Float32(head_sums4(parts)).bitcast(fx.Int32), rsrc(out), i)
+    zero, one = fx.Float32(0.0), fx.Float32(1.0)
     for g in range_constexpr(4):
-        r = xred(xred(parts[g], 32, _add), 16, _add)
+        terms = {(h, e): (zero, zero) for h in range(2) for e in range(4)}
+        terms[0, 0] = (parts[g], one)
+        r = head_sum(terms)
         bo.buffer_store(fx.Float32(r).bitcast(fx.Int32), rsrc(ref), 4 * i + g)
 
 

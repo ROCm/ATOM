@@ -365,8 +365,10 @@ def test_packed_histogram_pairs_round_trip_on_int32_words():
         tags = np.full(len(grid), tag, dtype=np.int32)
         lo, hi = pack3([grid[:, 0], grid[:, 1], grid[:, 2]], tags)
         assert lo.dtype == hi.dtype == np.int32
-        if tag in (0, 257, 511, 512, 1023, 1324):  # the whole grid
-            assert (np.stack(unpack_counts(lo, hi), axis=1) == grid).all(), tag
+        # the counts: the edge values at every tag, every count at a few
+        n = len(grid) if tag in (0, 257, 511, 512, 1023, 1324) else len(vals) ** 3
+        got = np.stack(unpack_counts(lo[-n:], hi[-n:]), axis=1)
+        assert (got == grid[-n:]).all(), tag
         assert (packed_tag(hi) == tag % 1024).all(), tag
         assert (pack_tag(tags) == tag % 1024).all(), tag
         assert ((hi < 0) == (tag % 1024 >= 512)).all(), tag
