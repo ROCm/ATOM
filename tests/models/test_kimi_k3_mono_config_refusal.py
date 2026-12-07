@@ -149,6 +149,42 @@ def test_other_mono_models_still_refuse_decode_context_parallelism(servable):
     assert deployment.first_refusal(checks) == "decode CP"
 
 
+@pytest.mark.parametrize(
+    "tbo, tbo_decode, refuse_prefill_tbo, refusal",
+    [
+        (False, False, True, None),
+        (True, False, True, "prefill TBO"),
+        # a model whose mono routes under UBatchWrapper (MiniMax-M3) opts out
+        (True, False, False, None),
+        # decode TBO splits decode steps, with or without the opt-out
+        (True, True, True, "decode TBO"),
+        (True, True, False, "decode TBO"),
+    ],
+    ids=[
+        "no TBO",
+        "prefill-only TBO",
+        "prefill-only TBO, opted out",
+        "decode TBO",
+        "decode TBO, opted out",
+    ],
+)
+def test_prefill_tbo_is_refused_unless_the_model_opts_out(
+    servable, tbo, tbo_decode, refuse_prefill_tbo, refusal
+):
+    from atom.models.kimi_k3.mono.config import SUPPORTED_TP, Dims
+
+    atom_config = _atom_config()
+    atom_config.enable_tbo = tbo
+    atom_config.enable_tbo_decode = tbo_decode
+    checks = deployment.common_refusals(
+        atom_config, Dims, SUPPORTED_TP, refuse_prefill_tbo=refuse_prefill_tbo
+    )
+    assert deployment.first_refusal(checks) == refusal
+    # K3 keeps the default: its dispatcher passes UBatchWrapper four arguments.
+    expected = "decode TBO" if tbo_decode else "prefill TBO" if tbo else None
+    assert config_refusal(atom_config) == expected
+
+
 _MOONCAKE_DECODE = {"kv_role": "kv_consumer", "kv_connector": "mooncake"}
 
 
@@ -269,3 +305,16 @@ def test_installer_keeps_a_model_without_a_layer_stack_on_native(monkeypatch, ca
         assert dispatch.install_mono_decode(model, _atom_config(), None) is model
     assert "model has no layer stack" in caplog.text
     assert "armed" not in caplog.text
+
+
+@pytest.mark.parametrize(
+    ("ssm", "refused"), [("fp32", False), ("fp16", False), ("bf16", True)]
+)
+def test_the_recurrent_state_dtype_gate(servable, monkeypatch, ssm, refused):
+    # K1 reads the pool in place as fp32 or fp16; a bf16 one would be
+    # reinterpreted rather than converted
+    monkeypatch.setattr(k3_config.envs, "ATOM_GDN_SSM_DTYPE", ssm)
+    reason = config_refusal(_atom_config())
+    assert (reason is not None) is refused
+    if refused:
+        assert f"ATOM_GDN_SSM_DTYPE={ssm}" in reason

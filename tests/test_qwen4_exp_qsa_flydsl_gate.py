@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026 ATOM Project Contributors
 """The QSA FlyDSL prefill on the real kernels (GPU). The host-side decisions
 are covered on CPU in `tests/model_ops/test_qsa_flydsl_prefill_host.py`."""
 
@@ -7,7 +8,9 @@ from types import SimpleNamespace
 
 import pytest
 import torch
+from conftest import require_gpu_stack
 
+require_gpu_stack()
 pytest.importorskip("aiter.ops.enum", exc_type=ImportError)
 
 from atom.model_ops.attentions.qwen4_exp_attn import Qwen4ExpQSAMetadata
@@ -390,9 +393,10 @@ def test_sharded_selection_written_in_place_matches_a_fresh_one(prefixes, extend
     )
     args = (groups, positions, seq_lens, token_to_req, ratio, budget)
     fresh = qsa_expand_block_indices(*args, output_width=columns)
-    kernel_width = next(
-        w for w in qsa_attention.qsa_sparse_prefill_widths() if w >= columns
-    )
+    # The widest kernel width this budget selects at (4T + 3, the width the
+    # layer's gate requires), so the case runs wherever the expand does, not
+    # only where aiter's FlyDSL prefill reports its widths.
+    kernel_width = budget + ratio - 1
     buffer = torch.full(
         (positions.numel(), kernel_width), -1, dtype=torch.int32, device=device
     )

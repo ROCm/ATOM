@@ -1,22 +1,29 @@
 # SPDX-License-Identifier: MIT
-"""Which requests the sparse decode runs under the MXFP4 index cache, and that
-scorer's buffers (CPU, aiter importable; the scorer itself is in
+# Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026 ATOM Project Contributors
+"""Which requests the sparse decode runs, under the MXFP4 index cache and the others,
+and that scorer's buffers (CPU; the scorer itself is in
 test_minimax_m3_mxfp4_index.py)."""
 
 import types
 
 import pytest
 import torch
+from aiter_stub import atom_without_aiter
+from conftest import require_gpu_stack
 
 HEADS = 2
 
 
 @pytest.fixture
-def mod():
-    pytest.importorskip("aiter")
-    from atom.model_ops.attentions import aiter_attention
+def load():
+    with atom_without_aiter() as load:
+        yield load
 
-    return aiter_attention
+
+@pytest.fixture
+def mod(load):
+    return load("atom.model_ops.attentions.aiter_attention")
 
 
 @pytest.mark.parametrize("max_bs", [16, 15])
@@ -66,27 +73,29 @@ def test_the_scorer_buffers_are_one_workspace_and_a_map_per_decode_ubatch(
     )
 
 
-@pytest.mark.parametrize("phase", ["decode", "prefill"])
+@pytest.mark.parametrize(
+    "phase,indexer_cp", [("decode", False), ("decode", True), ("prefill", False)]
+)
 @pytest.mark.parametrize(
     "kv,index,fp8_out",
     [("fp4", "fp4", False), ("fp8", "fp4", False), ("fp8", "fp8", False)]
     + [("fp8", "fp4", True), ("fp8", "fp8", True)],
 )
-@pytest.mark.parametrize("q_rows", [6, 12])  # exactly the metadata's rows / a DP pad
+@pytest.mark.parametrize("q_rows", [6, 12])  # exactly the metadata's rows / padded
 def test_the_sparse_attention_runs_only_the_rows_the_metadata_covers(
-    monkeypatch, phase, kv, index, fp8_out, q_rows
+    load, monkeypatch, phase, indexer_cp, kv, index, fp8_out, q_rows
 ):
-    """One row rule for decode and prefill. With the MXFP4 index the scorer, selector
-    and attention get the rows the metadata covers; the pad rows past them are never
-    read and the output is zero there. Another index cache keeps every row. An FP8
-    output (an FP8 KV only) goes whole to its own PA, which writes its pad rows, and
-    is what the impl returns."""
-    pytest.importorskip("aiter")
-    from atom.model_ops import attention_mha
-    from atom.model_ops.minimax_m3 import index_topk, sparse_attn
+    """A decode (under indexer CP too) and a prefill, with any index cache, give the
+    scorer, selector and attention the rows the metadata covers; the pad rows past them
+    (a DP decode's, a prefill's token-graph bucket) are never read and the output is
+    zero there. An FP8 output (an FP8 KV only) goes whole to its own PA, which writes
+    its pad rows, and is what the impl returns."""
+    attention_mha = load("atom.model_ops.attention_mha")
+    index_topk = load("atom.model_ops.minimax_m3.index_topk")
+    sparse_attn = load("atom.model_ops.minimax_m3.sparse_attn")
 
     batch, mq, heads = 3, 2, 1
-    rows = batch * mq if index == "fp4" else q_rows
+    rows = batch * mq
     seen = {}
 
     def topk(idx_q, cache, block_table, *a, **kw):
@@ -123,7 +132,8 @@ def test_the_sparse_attention_runs_only_the_rows_the_metadata_covers(
     layer.kv_cache_dtype, layer.index_cache_dtype = kv, index
     layer._sparse_pa_mxfp4, layer._select_page_kwargs = attend_fp4, {}
     layer.skip_index_topk, layer.index_topk_cache_state = False, {}
-    layer.indexer_cp_group = None
+    layer.indexer_cp_group = object() if indexer_cp else None
+    layer._cp_index_topk_decode = lambda idx_q, bt, sl, *a, **kw: topk(idx_q, 0, bt, sl)
     layer.topk, layer.init_blocks, layer.local_blocks = 2, 1, 0
     layer.num_kv_heads, layer.scale = 1, 1.0
     layer.index_cache, layer.layer_num, layer.sparse_layer_ordinal = None, 0, 0
@@ -166,12 +176,14 @@ def test_the_sparse_attention_runs_only_the_rows_the_metadata_covers(
     "mxfp4, scheduled, rows, q, ubatches, want",
     [
         (True, 3, 24, 8, None, 3),  # a DP step padded past its requests: rows decide
-        (False, 3, 24, 8, None, 8),  # the other index caches keep the padded batch
+        (False, 3, 24, 8, None, 3),  # with any index cache
+        (False, 8, 16, 2, None, 8),  # a unified step keeps the whole batch
         (True, 9, 24, 8, None, ValueError),  # fewer rows than scheduled: refused
+        (False, 9, 24, 8, None, ValueError),  # with any index cache
         (True, 8, 8, 1, [1, 2], "split"),  # a split decode builds no whole-batch scorer
     ],
 )
-def test_the_decode_row_rule_and_the_split_step_are_the_mxfp4_indexs(
+def test_the_decode_row_rule_and_the_mxfp4_split_step(
     mod, monkeypatch, mxfp4, scheduled, rows, q, ubatches, want
 ):
     running_bs = 8
@@ -190,6 +202,7 @@ def test_the_decode_row_rule_and_the_split_step_are_the_mxfp4_indexs(
     b._get_sparse_attention_block_tables = lambda bt, sl, bs: bt
     b._n_valid_column_per_row_buffer = lambda: None
     b._has_sparse_attention, b.device, b.max_bs = True, "cpu", 16
+    b._dense_decode_metadata_read = True
     b.max_num_blocks_per_seq = b.block_table_cols = 4
     b.model_runner = types.SimpleNamespace(
         forward_vars={}, config=types.SimpleNamespace()
@@ -213,13 +226,14 @@ def test_the_decode_row_rule_and_the_split_step_are_the_mxfp4_indexs(
         assert seen[0]["index_scorer"] is None
     else:
         assert seen[0]["seq_lens"].shape[0] == want
+        assert seen[0]["block_table"].shape[0] == want
 
 
 @pytest.mark.parametrize("planned", [True, False])
 def test_the_caller_can_own_the_output(monkeypatch, planned):
     """`out=` is written in place and returned, planned or plan-free, in the caller's
     buffer (the pad rows past it untouched); another dtype is refused."""
-    pytest.importorskip("aiter")
+    require_gpu_stack()  # the module binds AITER kernels at import
     from atom.model_ops.minimax_m3 import sparse_attn_mxfp4 as m
 
     def pa_decode(out, q, *a, **kw):
@@ -246,3 +260,45 @@ def test_the_caller_can_own_the_output(monkeypatch, planned):
     assert (buf[rows:] == -1).all()
     with pytest.raises(ValueError, match="out must be"):
         m.sparse_pa_mxfp4(*args, out=torch.empty(q.shape, dtype=torch.float32))
+
+
+@pytest.mark.parametrize(
+    "model,drafter,read",
+    [
+        (False, None, False),  # no layer reads them, no drafter
+        (False, False, False),  # a drafter that builds its own (DSpark)
+        (False, True, True),  # a drafter that reads the target's (EAGLE)
+        (True, None, True),
+        (None, None, True),  # a model that does not say reads them
+    ],
+)
+def test_dense_decode_metadata_has_a_reader(mod, model, drafter, read):
+    ns = types.SimpleNamespace
+    model = ns() if model is None else ns(reads_dense_decode_metadata=model)
+    drafter = None if drafter is None else ns(reads_dense_decode_metadata=drafter)
+    assert mod._dense_decode_metadata_read(ns(model=model, drafter=drafter)) is read
+
+
+@pytest.mark.parametrize("read", [True, False])
+def test_decode_skips_the_unread_dense_metadata(mod, monkeypatch, read):
+    calls = []
+    monkeypatch.setattr(
+        mod, "kv_indices_generate_triton", lambda *a: calls.append("kv_indices")
+    )
+    base = mod.AiterAttentionMetadataBuilder.__mro__[1]
+    monkeypatch.setattr(base, "finish_decode", lambda self, *a: None)
+    monkeypatch.setattr(base, "finish_ubatch", lambda self, *a: calls.append("ub"))
+    b = object.__new__(mod.AiterAttentionMetadataBuilder)
+    b.block_size, b.block_ratio, b._has_sparse_attention = 128, 1, False
+    b._dense_decode_metadata_read = read
+    b.refresh_flydsl_plan = lambda *a: calls.append("plan")
+    attn = types.SimpleNamespace(
+        max_seqlen_k=8,
+        block_tables=None,
+        kv_indices=None,
+        kv_indptr=None,
+        context_lens=None,
+    )
+    b.finish_decode(None, attn, 8, 8, 1)
+    b.finish_ubatch(0, types.SimpleNamespace(running_bs=4), attn, 1)
+    assert calls == (["kv_indices", "plan", "ub"] if read else [])

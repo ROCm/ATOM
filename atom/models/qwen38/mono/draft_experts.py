@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026 ATOM Project Contributors
 """The fallback draft's one-row experts: compact q1 descriptors (``publish_q1``) for ATOM's BF16 CK MoE stages."""
 
 import torch
@@ -7,6 +8,11 @@ import triton
 import triton.language as tl
 from aiter import ActivationType, QuantType
 from aiter.fused_moe import get_2stage_cfgs, get_padded_M
+
+from atom.mono.runtime.consensus import MonoUnsupported
+
+# the CK stages the experts' q1 descriptors are written for (``NativeExperts``)
+_CK_STAGES = ("ck_moe_stage1", "ck_moe_stage2_fwd")
 
 
 @triton.jit
@@ -48,7 +54,8 @@ class NativeExperts:
         self.w13, self.w2, self.topk = w13, w2, topk
         assert w13.is_shuffled and w2.is_shuffled
         assert w13.shape == (512, 1280, 2560) and w2.shape == (512, 2560, 640)
-        assert w13.dtype == w2.dtype == torch.bfloat16
+        if not w13.dtype == w2.dtype == torch.bfloat16:
+            raise MonoUnsupported(f"draft experts {w13.dtype} / {w2.dtype}, not BF16")
         self.meta = get_2stage_cfgs(
             get_padded_M(1),
             2560,
@@ -71,9 +78,13 @@ class NativeExperts:
         m = self.meta
         # Native metadata sets prequant even for QuantType.No; its quantizer
         # is the identity (x, None), both before G1 and between G1/G2.
-        assert not m.run_1stage and not m.fuse_quant
-        assert getattr(m.stage1, "func", m.stage1).__name__ == "ck_moe_stage1"
-        assert getattr(m.stage2, "func", m.stage2).__name__ == "ck_moe_stage2_fwd"
+        stages = tuple(getattr(s, "func", s).__name__ for s in (m.stage1, m.stage2))
+        if m.run_1stage or m.fuse_quant or stages != _CK_STAGES:
+            # aiter's MoE configuration of this shape names other kernels
+            raise MonoUnsupported(
+                f"aiter's draft expert stages {stages}, one stage {m.run_1stage}, "
+                f"fused quant {m.fuse_quant}"
+            )
         self.bm = int(m.block_m)
         dev = w13.device
         self.ids = torch.empty(topk * self.bm, device=dev, dtype=torch.int32)

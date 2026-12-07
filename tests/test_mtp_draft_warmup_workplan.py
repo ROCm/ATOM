@@ -1,3 +1,6 @@
+# SPDX-License-Identifier: MIT
+# Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026 ATOM Project Contributors
 """The draft-graph warmup must replay the metadata `propose` builds.
 
 `propose` follows `_enter_decode_metadata` with `_advance_decode_metadata`,
@@ -17,6 +20,9 @@ from unittest.mock import patch
 
 import numpy as np
 import pytest
+from conftest import require_gpu_stack
+
+require_gpu_stack(reason="the drafter imports aiter at module load")
 
 # Named on the module, not on "aiter", for the reason tests/test_dspark.py gives:
 # a test collected after one that stubs `sys.modules["aiter"]` dies on a symbol

@@ -1,4 +1,6 @@
 # SPDX-License-Identifier: MIT
+# Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026 ATOM Project Contributors
 # Shared fixtures for ATOM unit tests.
 #
 # Nothing here fakes a module. Tests import the same classes the engine
@@ -12,14 +14,20 @@
 # import here is a declared dependency, so a plain CPU runner has them.
 
 import dataclasses
+import importlib
+import importlib.machinery
 import os
 import sys
+import types
 from itertools import count
 from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import NonCallableMock
 
 import pytest
 import torch
+import unit_test_shard
+from aiter_stub import gpu_stack_missing
 
 # ── 1. Resolve ATOM root and ensure it's on sys.path ──────────────────────
 
@@ -27,8 +35,13 @@ ATOM_ROOT = str(Path(__file__).resolve().parent.parent)
 if ATOM_ROOT not in sys.path:
     sys.path.insert(0, ATOM_ROOT)
 
+# Admission refuses sampled requests under ATOM_DP_LM_HEAD_MODE=argmax: run from
+# the default whatever the shell sets; a test of a mode sets it itself.
+os.environ.pop("ATOM_DP_LM_HEAD_MODE", None)
+
 # ── 2. Import atom submodules ──────────────────────────────────────────────
 
+from atom import quant_spec
 from atom.config import Config
 from atom.model_engine.block_manager import BlockManager
 from atom.model_engine.scheduler import Scheduler
@@ -39,39 +52,52 @@ from atom.utils.region_graph import ReqGraph
 # ── 3. MockConfig ──────────────────────────────────────────────────────────
 
 
+def require_gpu_stack(*packages: str, reason: str | None = None):
+    """Skip unless the aiter/triton GPU stack runs here (`gpu_stack_missing`);
+    at a test module's top level it skips the module. Then each of
+    `packages` is `pytest.importorskip`ed, and the last one returned.
+    `reason`, what needs them, heads either skip's line."""
+    # A skip reports the caller's line: one per test file, which pytest-xdist
+    # does not fold into another file's skip of the same message.
+    __tracebackhide__ = True
+    missing = gpu_stack_missing()
+    if missing is not None:
+        pytest.skip(
+            f"{reason}: {missing}" if reason else missing, allow_module_level=True
+        )
+    imported = None
+    for name in packages:
+        imported = pytest.importorskip(name, reason=reason)
+    return imported
+
+
 def gpu_stack_import(name):
     """Import an atom module that may need the aiter/triton GPU stack.
 
     Tries the import first, so a module that imports fine without the stack
-    still runs on the CPU-only CI runner. A failure is turned into a skip only
-    when the stack is genuinely absent -- no aiter or triton, or no GPU for
-    aiter to probe the arch of at import. On a GPU host any import error FAILS.
+    still runs on the CPU-only CI runner. A failure is turned into a skip
+    where `gpu_stack_missing` says the stack cannot run here (no aiter /
+    triton, or no GPU for aiter's arch probe). At a test module's top level it
+    skips the module. On a GPU host any import error FAILS.
     """
-    import importlib
-
+    __tracebackhide__ = True  # as in `require_gpu_stack`
     try:
         return importlib.import_module(name)
     except Exception:
-        try:
-            importlib.import_module("aiter")
-            importlib.import_module("triton")
-            import torch
-
-            gpu = torch.cuda.is_available()
-        except Exception as e:  # noqa: BLE001 - any failure here means no stack
-            pytest.skip(f"{name} needs the aiter/triton stack, absent here: {e}")
-        if not gpu:
-            pytest.skip(f"{name} needs a GPU: aiter probes the arch at import")
-        raise
+        missing = gpu_stack_missing()
+        if missing is None:
+            raise
+        pytest.skip(f"{name} {missing}", allow_module_level=True)
 
 
 class _MockHFConfig:
     """Minimal hf_config stub. Default is non-V4 so Scheduler's V4 SWA-warmup
     detection stays inert; pass architectures=[...] to exercise the V4 path."""
 
-    def __init__(self, architectures=None, sliding_window=128):
+    def __init__(self, architectures=None, sliding_window=128, model_type="llama"):
         self.architectures = architectures or ["LlamaForCausalLM"]
         self.sliding_window = sliding_window
+        self.model_type = model_type
 
 
 class MockConfig:
@@ -91,6 +117,7 @@ class MockConfig:
             "throughput_log_interval_steps": 0,
             "cache_hit_rate_window": 1000,
             "enable_chunked_prefill": True,
+            "enable_mixed_prefill_decode": False,
             "enable_dynamic_chunking": False,
             "dynamic_chunking_smooth_factor": 0.75,
             "dynamic_chunking_min_chunk_size": 4096,
@@ -100,6 +127,7 @@ class MockConfig:
             "decode_context_parallel_size": 1,
             "pipeline_parallel_size": 1,
             "kv_transfer_config": {},
+            "state_transfer_slots": 0,
             "max_model_len": 64,
             "bos_token_id": 1,
             "eos_token_id": 2,
@@ -107,6 +135,8 @@ class MockConfig:
             "scheduler_delay_factor": 0.0,
             "prefill_admit_policy": "interval",
             "speculative_config": None,
+            # What `Config.__post_init__` declares for a state no prefill rebuilds.
+            "state_rebuild": None,
             # What `Config` resolves: the env override, else the global default.
             "offload_min_load_tokens": int(
                 os.environ.get("OFFLOAD_MIN_LOAD_TOKENS", "8192")
@@ -386,3 +416,166 @@ def mxfp4_default_backends(monkeypatch):
     monkeypatch.setattr(linear_mod, "use_fp4_non_shuffle_triton_gemm", lambda: False)
     monkeypatch.setattr(linear_mod, "use_triton_gemm", lambda: False)
     monkeypatch.setattr(linear_mod, "_mxfp4_n32k4_backend", lambda: False)
+
+
+# ── 5. Kernel stand-ins stay inside the test module that made them ─────────
+
+_KERNEL_PACKAGES = ("aiter", "triton", "flydsl")
+
+
+def _is_kernel_module(name: str) -> bool:
+    return name.partition(".")[0] in _KERNEL_PACKAGES
+
+
+def _is_stand_in(module) -> bool:
+    """Built by a test in place of the real module (`aiter_stub`'s fakes, a
+    hand-made `ModuleType`, a `MagicMock` put in `sys.modules`): not
+    installed code (``_is_installed``), nor a submodule an installed
+    extension module made. The type is read, not ``isinstance``: a
+    ``MagicMock(spec=ModuleType)`` passes ``isinstance`` and has no
+    ``__name__``."""
+    if not issubclass(type(module), types.ModuleType):
+        return True
+    return not (_is_installed(module) or _is_extension_submodule(module))
+
+
+def _is_installed(module) -> bool:
+    """Whether the module's code came from a file or a package directory on
+    disk: its ``__file__`` (which a module served under a second name keeps,
+    aiter's moved-path aliases, when its spec there names no origin), its
+    spec's origin, or a package path."""
+    spec = vars(module).get("__spec__")
+    files = (vars(module).get("__file__"), getattr(spec, "origin", None))
+    if any(isinstance(f, str) and os.path.isfile(f) for f in files):
+        return True
+    paths = getattr(spec, "submodule_search_locations", None) or ()
+    return any(os.path.isdir(p) for p in paths)
+
+
+def _is_extension_submodule(module) -> bool:
+    """Whether an installed extension module made ``module`` (nanobind /
+    pybind's ``def_submodule``: FlyDSL's ``_mlir.ir``, no spec, no file): the
+    module is its parent's attribute of its name, and the parent is loaded
+    from a shared object or is itself such a submodule (the bindings nest:
+    Triton's ``_C.libtriton.amd.passes.ttgpuir``)."""
+    parent_name, _, child = module.__name__.rpartition(".")
+    parent = sys.modules.get(parent_name)
+    if parent is None or vars(parent).get(child) is not module:
+        return False
+    spec = vars(parent).get("__spec__")
+    if spec is None:
+        return _is_extension_submodule(parent)
+    return isinstance(
+        spec.loader, importlib.machinery.ExtensionFileLoader
+    ) and _is_installed(parent)
+
+
+def _from_stand_in(value) -> bool:
+    """A kernel stand-in, or something one handed out (a mock, a class of
+    `aiter_stub`'s, a class of a stand-in module)."""
+    if isinstance(value, NonCallableMock):
+        return True
+    if isinstance(value, types.ModuleType):
+        return _is_kernel_module(value.__name__) and _is_stand_in(value)
+    origin = getattr(value, "__module__", None)
+    if not isinstance(origin, str):
+        return False
+    if origin == "aiter_stub" or origin.endswith(".aiter_stub"):
+        return True
+    return _is_kernel_module(origin) and _is_stand_in(sys.modules.get(origin))
+
+
+def _lazy_aiter_names() -> dict:
+    """`atom.quant_spec`'s AITER names, each with what it resolved to so far
+    (kept for the life of the process: `aiter_stub._lazy_aiter_names_kept`)."""
+    return {
+        lazy: lazy._value
+        for lazy in vars(quant_spec).values()
+        if isinstance(lazy, quant_spec._LazyAiterAttr)
+    }
+
+
+def _stand_in_state() -> tuple[dict, dict]:
+    return dict(sys.modules), _lazy_aiter_names()
+
+
+def _stand_ins_left(before: tuple[dict, dict]) -> list[str]:
+    """What a test module added and left behind: a kernel stand-in in
+    `sys.modules`, an `atom` module there bound to one, or a lazy AITER name
+    of `atom.quant_spec` resolved to one."""
+    modules_before, lazy_before = before
+    left = []
+    for name, module in list(sys.modules.items()):
+        if modules_before.get(name) is module:
+            continue
+        if _is_kernel_module(name) and _is_stand_in(module):
+            left.append(f"stand-in {name}")
+        elif (name == "atom" or name.startswith("atom.")) and any(
+            _from_stand_in(value) for value in list(vars(module).values())
+        ):
+            left.append(f"{name}, bound to a stand-in")
+    for lazy, value in _lazy_aiter_names().items():
+        if value is not lazy_before.get(lazy) and _from_stand_in(value):
+            left.append(f"atom.quant_spec.{lazy._attr}, resolved to a stand-in")
+    return sorted(left)
+
+
+def _leftover_message(where: str, left: list[str]) -> str:
+    return (
+        f"{where} left these behind, so a later test can pass only because "
+        f"this file ran first in its process; import under "
+        f"`aiter_stub.stubbed_aiter()` / `atom_under_stubs()`, which take them "
+        f"back: {left}"
+    )
+
+
+@pytest.hookimpl(wrapper=True)
+def pytest_make_collect_report(collector):
+    """Fail the collection of a test file whose import leaves a kernel
+    stand-in, or an `atom` module bound to one, in `sys.modules`: every file
+    collected after it in the process would import against it."""
+    if not isinstance(collector, pytest.Module):
+        return (yield)
+    before = _stand_in_state()
+    report = yield
+    left = _stand_ins_left(before)
+    if left and report.passed:
+        report.outcome = "failed"
+        report.longrepr = _leftover_message(f"importing {collector.nodeid}", left)
+    return report
+
+
+@pytest.fixture(scope="module", autouse=True)
+def kernel_stand_ins_stay_in_their_module(request):
+    """Fail the test module whose tests end with a kernel stand-in, or an
+    `atom` module bound to one, still in `sys.modules`. Under xdist each
+    worker runs its own slice of the files, so a test that passes only on
+    what another file left behind fails on whichever worker that file is not.
+    """
+    before = _stand_in_state()
+    yield
+    left = _stand_ins_left(before)
+    assert not left, _leftover_message(f"the tests of {request.node.nodeid}", left)
+
+
+# ── 6. CI shards ───────────────────────────────────────────────────────────
+
+
+def pytest_ignore_collect(collection_path, config):
+    """Under UNIT_TEST_SHARD=i/n, collect only the test files of shard i
+    (unit_test_shard.files_of_shard): the others are not even imported."""
+    shard = unit_test_shard.requested_shard()
+    patterns = tuple(config.getini("python_files"))
+    root = Path(str(config.rootpath))
+    if (
+        shard is None
+        or collection_path.is_dir()
+        or not unit_test_shard.is_test_file(collection_path.name, patterns)
+        or not collection_path.is_relative_to(root)
+    ):
+        return None  # pytest decides
+    relative = collection_path.relative_to(root).as_posix()
+    if relative in unit_test_shard.files_of_shard(root, patterns, *shard):
+        # None, not False: a first result would override --ignore.
+        return None
+    return True

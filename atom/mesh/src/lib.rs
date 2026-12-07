@@ -1,5 +1,4 @@
 pub mod app_context;
-#[cfg(feature = "atom-engine")]
 pub mod atom_engine;
 pub mod cliargs;
 pub mod config;
@@ -13,6 +12,7 @@ pub mod middleware;
 pub mod observability;
 pub mod policies;
 pub mod python;
+pub mod reasoning;
 pub use openai_protocol as protocols;
 pub use reasoning_parser;
 pub mod routers;
