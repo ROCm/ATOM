@@ -443,11 +443,6 @@ impl WorkerType {
             WorkerType::Encode => metrics_labels::WORKER_ENCODE,
         }
     }
-
-    /// Get the metric label for this worker type
-    pub fn as_metric_label(&self) -> &'static str {
-        self.as_str()
-    }
 }
 
 /// Parses a name `as_str` gives; a prefill worker comes without a bootstrap port.
@@ -628,7 +623,7 @@ impl Worker for BasicWorker {
         };
 
         // Get worker type label for metrics
-        let worker_type_str = self.metadata.worker_type.as_metric_label();
+        let worker_type_str = self.metadata.worker_type.as_str();
 
         if health_result {
             self.consecutive_failures.store(0, Ordering::Release);

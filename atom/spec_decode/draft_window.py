@@ -14,6 +14,8 @@ from typing import Any
 
 import numpy as np
 
+from atom.model_engine.per_request_state import StateRebuild
+
 # Draft architectures whose block pass reads its window from a known page:
 # the MiniMax-M3.1 draft starts a row's keys on a 16-token ASM page.
 _WINDOW_READ_PAGES = {"DSparkMiniMaxDraftModel": 16}
@@ -112,6 +114,16 @@ def draft_window(config: Any) -> DraftWindow | None:
     return window
 
 
+def state_rebuild(config: Any) -> StateRebuild:
+    """How a prefill rebuilds the ring on a fresh slot, for a config that keeps
+    it (`per_request_state.state_rebuild`): it holds the last `ring_tokens`
+    positions, and a resume from a checkpoint reads exactly the draft's
+    `window` rows back, a checkpoint sitting on a block boundary, which is on
+    the `read_page` grid."""
+    window = draft_window(config)
+    return StateRebuild(tokens=window.ring_tokens, resume_read_tokens=window.window)
+
+
 def draft_window_refusal(config: Any) -> str | None:
     """Why `config` cannot keep its draft's window as per-request state, or None."""
     if windowed_draft(config) is None:
@@ -121,9 +133,6 @@ def draft_window_refusal(config: Any) -> str | None:
     from atom.kv_transfer.disaggregation.factory import (
         PD_TRANSFER_BACKENDS,
         KVConnectorFactory,
-    )
-    from atom.kv_transfer.disaggregation.staging_config import (
-        minimax_landing_admitted,
     )
 
     if not KVConnectorFactory.topology_keeps_draft_window_state(config):
@@ -142,11 +151,6 @@ def draft_window_refusal(config: Any) -> str | None:
             "an offload tier that cannot keep the window (LMCache) would load "
             "a hit without it; use the Mooncake Store or no offload tier"
         )
-    if minimax_landing_admitted(config):
-        return (
-            "ATOM_PD_MINIMAX_LANDING stages PAGE units only and does not move "
-            "the ring; unset it (and ATOM_PD_SEND_PROCESS)"
-        )
     heads = config.speculative_config.draft_model_hf_config.num_key_value_heads
     transfers = any(
         not KVConnectorFactory.is_offload_backend(name)
@@ -160,4 +164,10 @@ def draft_window_refusal(config: Any) -> str | None:
     return None
 
 
-__all__ = ["DraftWindow", "draft_window", "draft_window_refusal", "windowed_draft"]
+__all__ = [
+    "DraftWindow",
+    "draft_window",
+    "draft_window_refusal",
+    "state_rebuild",
+    "windowed_draft",
+]
