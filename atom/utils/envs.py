@@ -908,6 +908,27 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # name in atom.models.glm52.mono.config.indexer_cp_refusal, and a refusal
     # leaves the fused indexer running exactly as it does with CP off.
     "ATOM_GLM52_INDEXER_CP": lambda: os.getenv("ATOM_GLM52_INDEXER_CP", "0") == "1",
+    # Kimi-K3 K2-DP (atom/models/kimi_k3/mono/k2_dp.py): on a TP 1 gfx1250 rank
+    # (the DP8 EP8 decode instance), the MoE layers' router + latent
+    # down-projection as one fused launch and the latent up-projection as
+    # another, in place of the production BF16 GEMMs. Independent of
+    # ATOM_MONO_ENABLE; default off.
+    "ATOM_KIMI_MONO_DP": lambda: os.getenv("ATOM_KIMI_MONO_DP", "0") == "1",
+    # Which ATOM_KIMI_MONO_DP parts bind (comma list): "k2" the MoE layers'
+    # router + latent projections, "gate" the KDA verify's f_b_proj inside the
+    # fused conv + ReplaySSM kernel. Both by default; for per-part A/Bs.
+    # K2-DP's token rows a TDM pipeline: 0 (default) picks the build per step
+    # width (k2_dp.WIDTH_POLICY: 64- or 80-row groups where they beat the
+    # production GEMMs, production elsewhere); 64 or 80 forces that build at
+    # every step it can take (<= 512 rows), for A/B runs.
+    "ATOM_KIMI_MONO_DP_GROUP_ROWS": lambda: int(
+        os.getenv("ATOM_KIMI_MONO_DP_GROUP_ROWS", "0")
+    ),
+    "ATOM_KIMI_MONO_DP_PARTS": lambda: frozenset(
+        part
+        for part in os.getenv("ATOM_KIMI_MONO_DP_PARTS", "k2,gate").split(",")
+        if part
+    ),
     # Kimi-K3 gfx1250 mono: all-reduce K2's routed and shared partials, and
     # o_proj's output, inside kernels over the TP group's torch.symm_mem
     # buffers (the transport aiter's custom all-reduce maps across trays)
@@ -1529,11 +1550,33 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # speculative decoding, k and the steps, drafts and accepted drafts it went
     # through. Off when empty (the default).
     "ATOM_REQUEST_LOG": lambda: os.getenv("ATOM_REQUEST_LOG", ""),
+    # Diagnostics: a path prefix. Each rank appends one JSON line per forward
+    # to `<prefix>.pp<rank>.dp<rank>.<pid>.jsonl`: where its stream spent the
+    # step (the wait for a PP stage's upstream payload, the forward, the idle
+    # gap before it, the host time to queue it), from events read back without
+    # synchronizing (`atom/model_engine/step_timing.py`). Off when empty.
+    "ATOM_STEP_TIMING": lambda: os.getenv("ATOM_STEP_TIMING", ""),
+    # Time every Nth step under ATOM_STEP_TIMING (1, the default: all).
+    "ATOM_STEP_TIMING_EVERY": lambda: int(os.getenv("ATOM_STEP_TIMING_EVERY", "1")),
     # Tokens of context a paged DSpark draft block attends: the newest W
     # (including the block's own rows), 0 (default) = the whole context.
     "ATOM_DSPARK_DRAFT_WINDOW": lambda: int(
         os.getenv("ATOM_DSPARK_DRAFT_WINDOW", "0")
     ),
+    # Kimi-K3 DSpark GQA draft (RadixArk): the order of its own KV pool. SHUFFLE
+    # is written by `reshape_and_cache(asm_layout=True)` and read with
+    # `shuffled_kv_cache`, the layout gfx1250's 3D Gluon `unified_attention`
+    # needs; FLASH takes Triton there, whose split read's Gluon reduce does not
+    # compile for the draft's 448 folded query heads. "auto" (default): SHUFFLE
+    # on gfx1250 at DCP 1, else FLASH; "1" / "0" force it (SHUFFLE is DCP 1
+    # only). Both ends of a P/D pair must agree; a mismatch fails their first
+    # transfer.
+    "ATOM_DSPARK_GQA_SHUFFLED_KV": lambda: (
+        os.getenv("ATOM_DSPARK_GQA_SHUFFLED_KV", "auto").strip().lower()
+    ),
+    # The same draft's block read over an fp8 pool: cast q to the pool's fp8
+    # (clamped), wherever aiter's gfx950 Gluon gate would not already.
+    "ATOM_DSPARK_GQA_FP8_Q": lambda: _flag_env("ATOM_DSPARK_GQA_FP8_Q"),
     # Replicate the vocab embedding on every TP rank (full table per rank, purely
     # local lookup) instead of TP-sharding it — eliminates the post-embedding
     # all-reduce. Applies to BOTH the main/target model and the speculative draft
@@ -2194,13 +2237,16 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "ATOM_PP_MAX_INFLIGHT": lambda: (
         _optional_int_env("ATOM_PP_MAX_INFLIGHT", min_value=0) or 0
     ),
+    # Experimental Kimi-K3 TP1 PP prefill token graphs, one set per metadata
+    # ring slot. Decode stays eager. Without this opt-in PP needs --enforce-eager.
+    "ATOM_PP_CUDAGRAPH": lambda: os.getenv("ATOM_PP_CUDAGRAPH", "0") == "1",
     # Set to 1 to move a PP hop between two stages on the same host off NCCL
     # onto a mailbox (atom/distributed/pp_mailbox.py): the upstream copies its
     # output into a ring slot in the downstream GPU's memory with the copy
     # engine and bumps a counter; the downstream's stream waits on the counter
     # and returns a credit. No kernel spins on a peer and no CPU waits for one,
     # so a send no longer holds CUs while the next stage is busy. Kimi-K3,
-    # TP 1, eager PP; hops between hosts stay on NCCL. Every stage must agree.
+    # TP 1, eager or PP prefill graphs; fabric hops opt in separately. All stages agree.
     "ATOM_PP_MAILBOX": lambda: os.getenv("ATOM_PP_MAILBOX", "0") == "1",
     # Ring slots per mailbox hop: how many microbatches a stage may have written
     # ahead of the next stage reading them. Each slot holds a forward's largest

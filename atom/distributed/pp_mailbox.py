@@ -532,9 +532,17 @@ class PPMailbox:
         )
 
     # -- mailbox hops -------------------------------------------------------------------------------------------------
-    def send(self, tensors: dict[str, torch.Tensor], rows: int) -> None:
+    def snapshot_bytes(self, rows: int) -> int:
+        """Bytes copied for one graph handoff, not a concurrent-memory bound."""
+        return rows * self.out_layout.row_elems * self.out_layout.elem_size
+
+    def send(
+        self, tensors: dict[str, torch.Tensor], rows: int, *, copy_sources: bool = False
+    ) -> None:
         """Queue this microbatch's payload for the next stage and return; the copy
-        stream does any waiting."""
+        stream does any waiting. ``copy_sources`` protects graph outputs and
+        resident aux against the next replay overwriting them before that
+        stream has received downstream credit and read the sources."""
         lay, h = self.out_layout, self.hidden
         if rows > lay.max_rows:
             raise RuntimeError(
@@ -563,6 +571,18 @@ class PPMailbox:
                 f"PP mailbox: pp_aux {None if aux is None else tuple(aux.shape)}, expected ({rows}, {lay.aux_cols})"
             )
         compute = torch.cuda.current_stream(self.device)
+        if copy_sources:
+            # On compute, before ready. Clone even a contiguous full-width bank:
+            # contiguous() alone could return storage the next replay overwrites.
+            hidden = hidden.clone()
+            bank = (
+                bank[:, : lay.closed_blocks].clone(
+                    memory_format=torch.contiguous_format
+                )
+                if lay.closed_blocks
+                else None
+            )
+            aux = aux.clone() if lay.aux_cols else None
         ready = torch.cuda.Event()
         ready.record(compute)
         s = self.send_stream
@@ -783,6 +803,21 @@ class PPMailbox:
             return ()
         tensors["block_residual"] = bank[:, :k].contiguous()
         return ("block_residual",)
+
+    def as_received(self, tensors: dict[str, torch.Tensor]) -> None:
+        """Give ``tensors``, a plain NCCL hop's layout (the closed blocks of
+        the bank, `make_empty_intermediate_tensors`), the layout a step on this
+        stage receives: the full bank, from `recv` or `expand_from_nccl`. A PP
+        prefill graph records on these, and a received step replays it only on
+        equal shapes (`TokenGraph.key`)."""
+        if self.in_layout is None or not (self.recv_enabled or self.trim_nccl_bank):
+            return
+        bank = tensors.get("block_residual")
+        if bank is None or bank.shape[1] == self.total_blocks:
+            return
+        tensors["block_residual"] = bank.new_zeros(
+            bank.shape[0], self.total_blocks, bank.shape[2]
+        )
 
     def expand_from_nccl(self, tensors: dict[str, torch.Tensor]) -> None:
         """An NCCL hop under ``ATOM_PP_TRIM_BANK``: rebuild the full bank from the
