@@ -736,32 +736,25 @@ def no_findings(work, *finders):
     return dirs
 
 
-def test_each_open_finding_joins_the_union_with_every_disposition(work):
-    """The verifiers see each open finding of the last round as it was carried, with
-    what every finder said of it."""
+def test_no_seat_file_holds_a_finders_reasoning(work):
+    """Readers vote without the finders' reasoning: a finding's `refutation` and a
+    disposition's `why` stay in the finder's own files; each open finding of the last
+    round joins the union as it was carried, and nothing else of a finder's does."""
     scope(work, 2, prior=PRIOR)
-    b = finder(
-        work,
-        "finder-2",
-        [],
-        step=steps(set(), priors={"r1.1.1": "fixed", "r1.1.2": "withdrawn"}),
-    )
-    c = finder(
-        work,
-        "finder-3",
-        [],
-        step=steps(set(), priors={"r1.1.1": "still_open", "r1.1.2": "fixed"}),
-    )
-    assert _panel.union(work, [b, c]) == 0
+    said = {"r1.1.1": "fixed", "r1.1.2": "withdrawn"}
+    step = steps({"K3"}, priors=said)
+    for entry in step["priors"].values():
+        entry["why"] = "DISPOSITION REASONING: the guard is back at a.py:3"
+    row = finding("a.py", 3, "warn", "K3", refutation="FINDER REASONING: opened a.py")
+    assert _panel.union(work, [finder(work, "finder-1", [row], step=step)]) == 0
     rows = {r["id"]: r for r in prior_rows(work)}
-    assert sorted(rows) == ["r1.1.1", "r1.1.2"]
-    assert rows["r1.1.1"]["problem"] == "a.py drops the guard."
-    assert rows["r1.1.1"]["dispositions"] == [
-        {"disposition": "fixed", "why": "re-read at head", "finder": "finder-2"},
-        {"disposition": "still_open", "why": "re-read at head", "finder": "finder-3"},
-    ]
-    assert rows["r1.1.2"]["dispositions"][0]["disposition"] == "withdrawn"
-    assert union_rows(work) == [], "an open finding is not a new one"
+    assert rows["r1.1.1"] == dict(PRIOR[0], missed=False, prior=True)
+    assert "refutation" not in union_rows(work)[0]
+    seat_dir = _panel.seat(work, "v1")
+    for path in seat_dir.iterdir():
+        if path.is_file():
+            body = path.read_text(encoding="utf-8")
+            assert "REASONING" not in body and "dispositions" not in body, path.name
 
 
 def test_a_prior_the_seats_keep_is_carried_listed_apart_and_counted(work):

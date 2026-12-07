@@ -75,9 +75,9 @@ does). No other account's review is a round. The last round's open findings are 
   rebase-safe) and re-check each finding in `prior.jsonl` at head. `steps.json`'s
   `"priors"` gives every one of its ids a disposition -- `{"disposition": "fixed" |
   "still_open" | "withdrawn", "why"}`, `why` the evidence it is fixed or the reason it is
-  withdrawn -- or `union` refuses it. It decides nothing: it is your evidence for the
-  readers (Step 7.7), whose majority keeps the finding open -- carried, listed apart,
-  counted by its severity -- or closes it. Never refile one as a new finding (the readers
+  withdrawn -- or `union` refuses it. It decides nothing and no reader sees it: the
+  readers (Step 7.7) re-check each open finding themselves, and their majority keeps it
+  open -- carried, listed apart, counted by its severity -- or closes it. Never refile one as a new finding (the readers
   mark a restatement `duplicate_of` its id, and it is carried, not posted twice). From round 4
   with an Important finding still open, the card asks the author to reconsider the
   approach.
@@ -341,7 +341,8 @@ If the answer is yes, add it to the findings. Write the answer, yes or no, as
 
 **Try to kill each finding before reporting it.** A killed finding never reaches
 `findings.jsonl`; a survivor carries the attempt in its `"refutation"` field: what you
-opened and what it said. Attack the fix as well as the finding: an Action that would
+opened and what it said. It is yours alone: `union` checks it and leaves it out of what
+the readers see. Attack the fix as well as the finding: an Action that would
 break a sibling path, add default-path cost or break `REVIEW.md` is wrong, and the
 finding does not ship until its Action holds.
 
@@ -350,7 +351,7 @@ finding does not ship until its Action holds.
 **Readers who have not seen the finders' reasoning vote on every finding**, with the
 findings false until defended. When every finder has exited, `_panel.py union` merges
 their findings and numbers them in `$WORK/union.jsonl`, beside the
-last round's open findings (`"prior": true`, with each finder's disposition), which the
+last round's open findings (`"prior": true`, as that round carried them), which the
 readers decide alike: SURVIVED keeps one open, KILLED closes it. For each
 reader, `_panel.py seat "$WORK" reader-<k>` makes its own directory (the union, the
 diff, the PR, the rules, `prior.jsonl` and the two trees, nothing of yours); spawn the

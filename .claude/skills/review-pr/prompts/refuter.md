@@ -33,8 +33,7 @@ is no vote.
 **Only these two votes.** `KILLED` means the finding comes off the card; use it only when
 you actually refute it. If you cannot refute it, it is `SURVIVED`. For an open finding of
 the last round, `SURVIVED` keeps it open and `KILLED` closes it: re-check it at the head
-yourself; the finders' `dispositions` are their evidence, not your vote, and your `why`
-is what the card shows for one you close. If it is true but its
+yourself; your `why` is what the card shows for one you close. If it is true but its
 severity is wrong (`red`, `warn`, `nit`, `pre-existing` — `red` needs a concrete input
 that triggers it, `pre-existing` is a defect already on main), add `"sev"` with the one
 you would give; the severity most voters give is the one posted. The findings come from

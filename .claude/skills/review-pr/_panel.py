@@ -13,6 +13,9 @@ nothing here runs one. `findings.jsonl` is one object a finding:
      "refutation": "what was opened to kill it, and what it said",
      "missed": true, "via": "atom/y.py"}
 
+`refutation` is the finder's own reasoning (SKILL.md Step 7.6): union checks it and
+leaves it out of union.jsonl, so no reader sees it.
+
 `side` names the tree the line is in: the PR's head, or -- for a K3 caller the base
 gained, which no line of the diff shows, and for nothing else -- the base tip.
 `steps.json` holds Steps 1a, 2, 4, 5 and 6 as data: {"priors": {open id: {"disposition":
@@ -20,8 +23,9 @@ fixed|still_open|withdrawn, "why"}}, "answers": {"Q1".."Q5", "Q7.5"}, "diagnosti
 {"1".."6"}, "core_files": {path: {"tier", "status", "why"}}, "ledger": {rule id:
 {"verdict": FIRE|CLEAR|N/A, "why"}}}. `priors` holds exactly the ids of prior.jsonl, the
 last round's open findings: `why` is the evidence a fixed one is fixed, the reason one
-is withdrawn, or what still holds. A disposition decides nothing: it is what the finder
-hands the verifiers, beside the open finding it is about.
+is withdrawn, or what still holds. A disposition decides nothing and no verifier sees
+it: it is the finder's record that it re-checked each one, and the readers re-check
+them themselves.
 
 Every value a model wrote is checked for its type here, at the one place each file is
 read: a text field is one line of at most MAX_FIELD characters, `line` an int (never a
@@ -58,8 +62,8 @@ union exits red and writes nothing, so the gate has no union to decide from; a b
 finding line is rejected alone.
 Each kept finding gets the id `r<round>.<finder>.<line>`, the finder's number being its
 place on the command line; nothing is merged here. Each open finding of the last round
-joins the union too, as it was carried (`"prior": true`), with every usable finder's
-disposition of it. `seat` makes a verifier's own
+joins the union too, as it was carried (`"prior": true`). Nothing of a finder's
+reasoning (`refutation`, steps.json) is in the union. `seat` makes a verifier's own
 directory with only what a verifier reads. Each verifier writes `ballot.jsonl`, one
 {"id", "vote": SURVIVED|KILLED, "why", "sev"?, "duplicate_of"?} a finding.
 
@@ -97,11 +101,14 @@ SEVERITY = {"red": "🔴", "warn": "⚠️", "nit": "📝", "pre-existing": "�
 # Least to most severe: a tie between severities goes to the lower one.
 RANK = ("pre-existing", "nit", "warn", "red")
 IMPORTANT = ("red", "warn")
-# A finding's text fields, each required, and the optional ones.
-TEXT = ("file", "sev", "class", "problem", "action", "refutation")
+# A finding's text fields, each required, and the optional ones: what the readers see.
+TEXT = ("file", "sev", "class", "problem", "action")
 OPTIONAL_TEXT = ("via",)
 SIDES = ("head", "base")
 FIELDS = (*TEXT, *OPTIONAL_TEXT, "side", "line", "missed")
+# The finder's own reasoning (Step 7.6), required of a finding line and never in the
+# union: a reader votes without it.
+REFUTATION = "refutation"
 # One field longer than this is not a finding line; GitHub caps a whole review at 65536.
 MAX_FIELD = 2000
 # No file an agent writes and this module reads is larger than this.
@@ -533,6 +540,8 @@ def read_finder(finder, work, rnd):
     kept, rejected = [], []
     for n, row in jsonl(finder / FINDINGS):
         bad = ["not a JSON object"] if row is None else problems(row, rnd)
+        if row is not None and not text(row.get(REFUTATION)):
+            bad.append(f"{REFUTATION} is not one line of text")
         if not bad and ruled(ledger, row["class"]) != "FIRE":
             bad = [f"class {row['class']} is not FIRE in the ledger"]
         if bad:
@@ -734,7 +743,6 @@ def union(work, finders):
         print(f"PANEL NOT RUN: {exc}")
         return 1
     dropped, rejected, rows, first = {}, {}, [], None
-    said = collections.defaultdict(list)
     for k, finder in enumerate(dirs, 1):
         try:
             card, steps, found, bad = take_finder(work, finder, k, rnd)
@@ -743,17 +751,13 @@ def union(work, finders):
             continue
         first = first or (card, steps)
         rows += found
-        for fid in rnd.prior:
-            said[fid].append(dict(steps["priors"][fid], finder=finder.name))
         if bad:
             rejected[finder.name] = bad
     for name, why in dropped.items():
         print(f"finder {name} dropped: {why}")
     if dropped:
         return 1
-    rows += [
-        dict(prior_item(f), dispositions=said[fid]) for fid, f in rnd.prior.items()
-    ]
+    rows += [prior_item(f) for f in rnd.prior.values()]
     try:
         distinct(rows, UNION)
     except PanelError as exc:
