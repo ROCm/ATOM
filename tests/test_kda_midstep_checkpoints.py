@@ -334,6 +334,46 @@ def test_finish_prefill_keeps_kda_targets_out_of_gdn_chunk_snapshots(
     assert not hasattr(meta, "ssm_chunk_offsets")
 
 
+@pytest.mark.parametrize(
+    "off_main, midstep, route",
+    [(False, True, "main"), (True, True, "split"), (True, False, "paged")],
+    ids=["glm-or-bf16-pool", "anchor", "no-checkpoint"],
+)
+def test_finish_prefill_hands_every_layer_the_steps_route(
+    off_main, midstep, route, monkeypatch, k3_modules
+):
+    """`finish_prefill` sets `kda_route` once a step: a prompt-end anchor on
+    Kimi's path is cut (split), a step without checkpoints runs paged."""
+    K3 = k3_modules.builder
+    from test_kda_layout_id import builder
+
+    bm = anchor_only_bm()
+    seq = admitted(bm, PROMPT)
+    if midstep:
+        bm.plan_midstep(seq, 0, 44)
+    batch = ScheduledBatch(
+        seqs={0: seq},
+        num_scheduled_tokens=[44],
+        total_tokens_num=44,
+        num_cached_tokens=[0],
+    )
+    b = object.__new__(K3.KimiAiterMLAGDNMetadataBuilder)
+    b.model_runner = builder(K3._KimiMLAGDNCommon).model_runner
+    b.model_runner.mamba_k_cache = torch.empty(1, 64)
+    b.device = "cpu"
+    b._kda_off_main = off_main
+    meta = SimpleNamespace(
+        non_spec_query_start_loc=torch.tensor([0, 44]), has_state_fork=False
+    )
+    b.prepare_gdn_metadata = lambda *a, **kw: meta
+    monkeypatch.setattr(K3.AiterMLAMetadataBuilder, "finish_prefill", lambda *a: None)
+    attn = SimpleNamespace()
+
+    b.finish_prefill(batch, attn, 1, 44)
+
+    assert attn.gdn_metadata.kda_route == route
+
+
 @pytest.fixture
 def cpu_checkpoint_writer(monkeypatch, k3_modules):
     class Kernel:
