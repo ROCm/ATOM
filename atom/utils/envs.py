@@ -1252,6 +1252,10 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "ATOM_USE_GLUON_PA_DECODE": lambda: (
         os.getenv("ATOM_USE_GLUON_PA_DECODE", "0") == "1"
     ),
+    # Extensions (`atom/extensions.py`, entry point group `atom.extensions`) loaded
+    # into the model runners: a comma-separated allow-list of entry point names in load order, `*` or `all` for every installed
+    # one; unset or empty loads nothing.
+    "ATOM_EXTENSIONS": lambda: os.getenv("ATOM_EXTENSIONS", ""),
     # --- Plugin Mode ---
     "ATOM_DISABLE_VLLM_PLUGIN": lambda: (
         os.getenv("ATOM_DISABLE_VLLM_PLUGIN", "0").lower() == "1"
@@ -1587,6 +1591,33 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "ATOM_FRONTEND_PREFIX_HASH": lambda: (
         os.getenv("ATOM_FRONTEND_PREFIX_HASH", "1") == "1"
     ),
+    # gRPC Session: a decode request (kv_transfer_params.do_remote_prefill) also
+    # returns its kv_transfer_params_output, this instance's own block table,
+    # in its Completions item. No router reads it and it is put Value by Value
+    # on the Session's loop, so "0" (the default) leaves it out; a prefill
+    # request's, which its router hands to the decode instance, always goes.
+    "ATOM_GRPC_DECODE_KV_OUTPUT": lambda: (
+        os.getenv("ATOM_GRPC_DECODE_KV_OUTPUT", "0") == "1"
+    ),
+    # gRPC Session: tell the router this engine's hash block size (GetServerInfo's
+    # `prefix_hash_block_size`), so it hashes each prompt's block chain itself
+    # and sends it as RequestSpec.prompt_hash_chain; the API process then ships
+    # that chain instead of hashing. "0" (the default): the router is told 0 and
+    # sends none, and a chain a client sends anyway is not read. The hashes are
+    # the client's word: only their fingerprint and three sampled links are
+    # checked, so a client can name another prompt's blocks and be served, and
+    # publish, KV that is not its prompt's. "1" only where nothing but a trusted
+    # router (atomesh) reaches the gRPC port.
+    "ATOM_GRPC_ROUTER_PREFIX_HASH": lambda: (
+        os.getenv("ATOM_GRPC_ROUTER_PREFIX_HASH", "0") == "1"
+    ),
+    # gRPC Session: kv_transfer_params block ids as packed int64 frames, not one
+    # Value per id. The server offers to read them (GetServerInfo's
+    # `packed_int_lists`) and packs its own for a client whose Session call says
+    # it reads them. "0": neither, as an older server.
+    "ATOM_GRPC_PACKED_INT_LISTS": lambda: (
+        os.getenv("ATOM_GRPC_PACKED_INT_LISTS", "1") == "1"
+    ),
     # Read a chat request's `prompt_token_ids_b64` (base64 of
     # `array("I", ids).tobytes()`, uint32 little-endian) instead of a JSON id
     # list. A P/D prefill leg (`do_remote_decode`) whose ids came this way does
@@ -1726,6 +1757,12 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "ATOM_OFFLOAD_LOAD_WAIT_HOLD": lambda: _flag_env(
         "ATOM_OFFLOAD_LOAD_WAIT_HOLD", "1"
     ),
+    # Default off. With ATOM_OFFLOAD_LOAD_EVENT_WAIT on a P/D producer, also
+    # start tier loads while a forward runs: each tier lookup that answers
+    # wakes the engine thread out of its wait for the forward, and the loads it
+    # starts go to the workers beside the RPC stream
+    # (`OffloadLoadWait._midforward_pass`).
+    "ATOM_OFFLOAD_MIDFORWARD_LOAD": lambda: _flag_env("ATOM_OFFLOAD_MIDFORWARD_LOAD"),
     # Minimum external-tier hit worth loading, in tokens. None when unset: each
     # tier then uses its own default (`KVConnectorFactory.resolve_min_load_tokens`).
     "OFFLOAD_MIN_LOAD_TOKENS": lambda: _non_negative_or_none(
