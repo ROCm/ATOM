@@ -30,6 +30,7 @@ use self::{events::EventRegistry, py_bridge::BridgeDispatcher};
 use crate::{
     app_context::AppContext,
     core::{
+        model_profile::ModelProfile,
         placement::{
             traits::PdPlanner,
             types::{PlacementError, PlacementPlan, RequestDescriptor},
@@ -50,7 +51,7 @@ use crate::{
                 completion_to_generate, wrap_generate_response_as_completion,
                 wrap_streaming_generate_as_completion,
             },
-            pipeline::{AtomOutput, Pipeline},
+            pipeline::Pipeline,
         },
         ingress::InferenceEnvelope,
         prepare::{generation_payload::GenerationPayload, inference::ParsedInference},
@@ -145,7 +146,6 @@ pub(crate) struct RequestExtras {
 
 /// The session headers, in the OpenAI server's order of preference.
 const SESSION_HEADERS: [&str; 3] = ["x-dynamo-session-id", "x-session-id", "x-correlation-id"];
-const PARENT_SESSION_HEADER: &str = "x-dynamo-parent-session-id";
 
 /// A request's DP session and parent session ids from its headers.
 pub(crate) fn session_ids(headers: &HeaderMap) -> (Option<String>, Option<String>) {
@@ -158,7 +158,7 @@ pub(crate) fn session_ids(headers: &HeaderMap) -> (Option<String>, Option<String
     };
     (
         SESSION_HEADERS.iter().find_map(|name| header(name)),
-        header(PARENT_SESSION_HEADER),
+        header(crate::routers::comm::header_utils::PARENT_SESSION_HEADER),
     )
 }
 
@@ -291,6 +291,10 @@ impl AtomBridgeRouter {
                 .model_id(runtime.served_model_name.clone())
                 .build(),
         );
+        // The served model's profile, which no worker registers: read as ATOM's servers read it.
+        let profile = ModelProfile::bridge(ctx, runtime.end_token_ids.clone());
+        ctx.model_profiles
+            .insert(&runtime.served_model_name, profile);
         let pipeline = Pipeline::with_injected(
             Arc::new(LocalPlanner { worker }),
             Arc::new(BridgeDispatcher::new(
@@ -298,8 +302,7 @@ impl AtomBridgeRouter {
                 Arc::clone(&runtime.registry),
             )),
             metrics_labels::BACKEND_REGULAR,
-        )
-        .reading_output_as_atom(AtomOutput::new(runtime.end_token_ids.clone()));
+        );
         Ok(Self {
             runtime,
             pipeline,

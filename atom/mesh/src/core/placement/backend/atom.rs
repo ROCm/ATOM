@@ -346,6 +346,10 @@ impl BackendAdapter for AtomAdapter {
     /// metadata from the completed prefill response in execute_atom_relay.
     fn inject_decode_fields(&self, body: &mut Value, ctx: &PairCtx) -> Result<(), AdapterError> {
         let pair = downcast(ctx)?;
+        // E's output is P's input; D receives P's KV instead.
+        body.as_object_mut()
+            .ok_or(AdapterError::BodyNotObject)?
+            .remove(EC_TRANSFER_PARAMS);
         let chunkable = Self::can_chunk_request(body, pair.carries_media);
         if let Some(kv) = self.plan_pair(ctx, chunkable, false)?.decode_kv {
             body.as_object_mut()
@@ -368,7 +372,30 @@ impl BackendAdapter for AtomAdapter {
     fn correlation_id(&self, ctx: &PairCtx) -> Option<String> {
         downcast(ctx).ok().map(|c| c.transfer_id.clone())
     }
+
+    /// E runs for a chat with media. It answers once, without streaming.
+    fn encode_request(&self, body: &Value, route: &str, media_count: usize) -> Option<Value> {
+        let path = route.split('?').next().unwrap_or(route);
+        if path != "/v1/chat/completions" || media_count == 0 {
+            return None;
+        }
+        let mut encode_body = body.clone();
+        let obj = encode_body.as_object_mut()?;
+        obj.insert("stream".to_string(), Value::Bool(false));
+        obj.remove("stream_options");
+        Some(encode_body)
+    }
+
+    fn inject_encode_output(&self, body: &mut Value, params: Value) -> Result<(), AdapterError> {
+        body.as_object_mut()
+            .ok_or(AdapterError::BodyNotObject)?
+            .insert(EC_TRANSFER_PARAMS.to_string(), params);
+        Ok(())
+    }
 }
+
+/// E's opaque output: an `atom.ec_transfer` handle naming its transport.
+pub const EC_TRANSFER_PARAMS: &str = "ec_transfer_params";
 
 /// The prefill worker that the ATOM P/D rank-mapping `policy` pairs with `decode`.
 pub fn apply_atom_pd_rank_mapping_policy(
