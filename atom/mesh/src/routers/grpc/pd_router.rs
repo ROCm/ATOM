@@ -16,10 +16,11 @@ use super::{
 };
 use crate::{
     app_context::AppContext,
-    config::types::RetryConfig,
+    config::types::{BackendType, RetryConfig},
     core::{
-        is_retryable_status, ConnectionMode, RetryExecutor, WorkerRegistry, WorkerType,
-        UNKNOWN_MODEL_ID,
+        is_retryable_status,
+        placement::backend::vllm::{fetch_vllm_prefill_info, PrefillTransport, VllmAdapter},
+        ConnectionMode, RetryExecutor, RuntimeType, WorkerRegistry, WorkerType, UNKNOWN_MODEL_ID,
     },
     observability::metrics::{metrics_labels, MeshMetrics},
     protocols::{
@@ -51,6 +52,7 @@ impl GrpcPDRouter {
 
         let worker_registry = ctx.worker_registry.clone();
         let mapping = ctx.router_config.atom_pd_rank_mapping_policy;
+        let vllm_mooncake = Self::vllm_mooncake(ctx).await?;
         let pipeline = Pipeline::new_pd(
             worker_registry.clone(),
             ctx.policy_registry.clone(),
@@ -58,7 +60,10 @@ impl GrpcPDRouter {
         );
         let pipeline = {
             let pairs = AtomPairs::new(worker_registry.clone(), mapping);
-            let engine = GrpcEngine::with_atom_pairs(pairs);
+            let mut engine = GrpcEngine::with_atom_pairs(pairs);
+            if let Some(adapter) = vllm_mooncake {
+                engine = engine.with_vllm_mooncake(adapter);
+            }
             let sessions = (ctx.router_config.atom_grpc_session).then(|| worker_registry.clone());
             pipeline.with_engine(engine.with_atom_session(sessions))
         };
@@ -69,6 +74,41 @@ impl GrpcPDRouter {
             app_context: ctx.clone(),
             retry_config: ctx.router_config.effective_retry_config(),
         })
+    }
+
+    /// With `--backend vllm` (Mooncake), the pair context P/D pairs are sent
+    /// with as vLLM Mooncake pairs: each prefill's DP ranks and engine ids,
+    /// read from its bootstrap `/query` here, once, as the HTTP PD router reads
+    /// them (a gRPC worker has no HTTP server, but the bootstrap server is the
+    /// KV connector's own). Other backends keep SGLang's bootstrap pairing;
+    /// their vLLM workers are refused.
+    async fn vllm_mooncake(ctx: &Arc<AppContext>) -> Result<Option<Arc<VllmAdapter>>, String> {
+        let config = &ctx.router_config;
+        if config.backend != BackendType::Vllm {
+            let workers = [
+                ctx.worker_registry.get_prefill_workers(),
+                ctx.worker_registry.get_decode_workers(),
+            ]
+            .concat();
+            if let Some(worker) = workers
+                .iter()
+                .find(|w| w.metadata().runtime_type == RuntimeType::Vllm)
+            {
+                return Err(format!(
+                    "{} is a vLLM gRPC worker, but the router routes {:?} P/D: pass --backend vllm",
+                    worker.url(),
+                    config.backend
+                ));
+            }
+            return Ok(None);
+        }
+        let info = fetch_vllm_prefill_info(
+            &ctx.worker_registry.get_prefill_workers(),
+            &ctx.client,
+            PrefillTransport::Grpc,
+        )
+        .await?;
+        Ok(Some(Arc::new(VllmAdapter::new(Arc::new(info)))))
     }
 
     async fn route_generate_impl(

@@ -14,6 +14,29 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     // This crate's .protos are compiled by protox, but the smg-grpc-client
     // dependency's build script still runs protoc, so builds need it.
     {
+        // The vLLM engine's gRPC protocol (`vllm serve --grpc`, smg-grpc-servicer):
+        // `vllm_engine.proto` and `common.proto` of smg-grpc-client 1.17.0, as
+        // published on crates.io (Apache-2.0, proto/licenses/smg.txt). The crate
+        // itself cannot be a dependency: from 1.6.0 it needs openai-protocol
+        // >=1.8, and this crate's whole OpenAI surface is openai-protocol 1.0
+        // (`crate::protocols`). The SGLang client stays smg-grpc-client 1.0.0.
+        const SMG_PROTO_DIR: &str = "proto/smg";
+        let vllm_proto = protox::compile(["vllm_engine.proto"], [SMG_PROTO_DIR])?;
+        tonic_prost_build::configure()
+            .build_client(true)
+            // The server half serves the in-process mock workers of the tests.
+            .build_server(true)
+            // Unimplemented by default, so a mock implements only what it serves.
+            .generate_default_stubs(true)
+            .type_attribute(
+                "vllm.grpc.engine.GetModelInfoResponse",
+                "#[derive(serde::Serialize)]",
+            )
+            .include_file("smg_vllm.rs")
+            .compile_fds(vllm_proto)?;
+        println!("cargo:rerun-if-changed={SMG_PROTO_DIR}");
+    }
+    {
         // ATOM's protos at their repository paths, by which atom_grpc.proto imports
         // engine_v1.proto; its engine_v1 fields take atom_engine::wire::pb's types.
         const REPO_ROOT: &str = "../..";
