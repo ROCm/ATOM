@@ -885,6 +885,47 @@ def test_capture_cudagraph_votes_before_warmup_exchange(model_runner, monkeypatc
     assert warmed == [], "warmup_exchange must not run after a failed release"
 
 
+def test_capture_cudagraph_clears_sp_mega_moe_warmup_before_raising_on_failure(
+    model_runner,
+):
+    """AST check: `sp_mega_moe.begin_warmup()` runs after the pre-capture vote and
+    `sp_mega_moe.after_warmup(...)` runs before the final verdict raise so a failed
+    recapture cannot leave `sp_mega_moe.warming = True` during degraded eager serving."""
+    import ast
+    from pathlib import Path
+
+    src = (
+        Path(__file__).resolve().parents[1] / "atom/model_engine/model_runner.py"
+    ).read_text(encoding="utf-8")
+    tree = ast.parse(src)
+    cls = next(
+        n for n in tree.body if isinstance(n, ast.ClassDef) and n.name == "ModelRunner"
+    )
+    fn = next(
+        n
+        for n in cls.body
+        if isinstance(n, ast.FunctionDef) and n.name == "capture_cudagraph"
+    )
+    lines = {
+        ast.unparse(node): node.lineno
+        for node in ast.walk(fn)
+        if isinstance(node, ast.Call)
+    }
+    begin_line = lines["sp_mega_moe.begin_warmup()"]
+    after_line = lines["sp_mega_moe.after_warmup('CUDA-graph capture warmups')"]
+    verdict_lines = [
+        node.lineno
+        for node in ast.walk(fn)
+        if isinstance(node, ast.Raise)
+        and "a peer rank failed during the capture" in ast.unparse(node)
+    ]
+    # Three verdict raises: before warmup_exchange, before graph_capture, final verdict.
+    assert len(verdict_lines) == 3
+    pre_capture_raise, final_verdict_raise = verdict_lines[1], verdict_lines[2]
+    assert pre_capture_raise < begin_line < after_line < final_verdict_raise
+
+
+
 def _drafter(model_runner, group):
     runner = SimpleNamespace(
         rank=1, capture_sizes=[1], capture_group=group, capture_failure=None

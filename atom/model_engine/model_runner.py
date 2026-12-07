@@ -5019,11 +5019,6 @@ class ModelRunner:
             warmup_exchange(self.device, self.config.max_num_seqs * full_q_len)
         except Exception as exc:  # noqa: BLE001 - told at the next vote
             self.note_capture_failure(exc)
-        sp_mega_moe = getattr(self, "sp_mega_moe", None)
-        if sp_mega_moe is not None:
-            # SP-prefill warmups below run before_step; their timeouts wait
-            # for the agreement at the end instead of raising mid-capture.
-            sp_mega_moe.begin_warmup()
 
         tr_hybrid = self._tr_hybrid_active()
         if tr_hybrid:
@@ -5193,6 +5188,11 @@ class ModelRunner:
             raise self.capture_failure or RuntimeError(
                 "a peer rank failed during the capture"
             )
+        sp_mega_moe = getattr(self, "sp_mega_moe", None)
+        if sp_mega_moe is not None:
+            # SP-prefill warmups below run before_step; their timeouts wait
+            # for the agreement at the end instead of raising mid-capture.
+            sp_mega_moe.begin_warmup()
         with pause_gc(), graph_capture(), self.capture_profiler as prof:
             failed = False
             for max_q_len in q_buckets:
@@ -5389,6 +5389,15 @@ class ModelRunner:
             except Exception as exc:  # noqa: BLE001 - told at the next vote
                 self.note_capture_failure(exc)
 
+        if sp_mega_moe is not None:
+            # Collective, as after warmup_model: capture runs skip before_step.
+            # Run before the final verdict raise so a failed recapture does not
+            # leave `sp_mega_moe.warming = True` during degraded eager serving.
+            try:
+                sp_mega_moe.after_warmup("CUDA-graph capture warmups")
+            except Exception as exc:  # noqa: BLE001 - told at the verdict vote
+                self.note_capture_failure(exc)
+
         # The verdict, read alike by every rank (nothing after it runs a collective, but
         # all of them must raise, or none).
         if group is not None and not group_agree(self.capture_failure is None, group):
@@ -5408,11 +5417,6 @@ class ModelRunner:
                 _pool_bytes / (1 << 30),
                 _alloc_bytes / (1 << 30),
             )
-
-        sp_mega_moe = getattr(self, "sp_mega_moe", None)
-        if sp_mega_moe is not None:
-            # Collective, as after warmup_model: capture runs skip before_step.
-            sp_mega_moe.after_warmup("CUDA-graph capture warmups")
 
         # Post-init memory validation
         free_after, total_after = torch.cuda.mem_get_info()
