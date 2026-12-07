@@ -415,10 +415,14 @@ def test_every_enum_field_of_a_step_4_entry_is_checked(work, field, value):
 def test_an_entry_nothing_asked_for_is_not_read(work):
     """A Step 4 entry of a file the PR does not touch, a ledger entry of a rule not
     derived (even FIRE) and a disposition of no open finding: nothing reads them, so
-    none drops the finder or rejects anything."""
+    none drops the finder or rejects anything, whatever its shape."""
     s = steps(set(), backbone=["untouched.py"], tier="TIER3")
     s["ledger"]["Z9"] = {"verdict": "FIRE", "why": "x"}
+    s["ledger"]["Z8"] = "junk"
     s["priors"]["r1.9.9"] = {"disposition": "fixed", "why": "x"}
+    s["priors"]["r1.9.8"] = ["junk"]
+    s["answers"]["99"] = {"not": "a line"}
+    s["diagnostic"]["junk"] = 7
     assert _panel.union(work, "", [finder(work, "finder-1", [], step=s)]) == 0
     panel = json.loads((work / "panel.json").read_text())
     assert panel["dropped"] == {} and panel["rejected"] == {}

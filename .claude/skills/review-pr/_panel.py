@@ -469,12 +469,16 @@ def card_problem(card):
 
 def entries(steps, key, names, shape):
     """Problems of one section of steps.json: an object holding every one of `names`,
-    each value of `shape` (a text, or an object of enum fields and a `why`)."""
+    each value of `shape` (a text, or an object of enum fields and a `why`); an entry
+    not in `names` is not read."""
     section = steps.get(key)
     if not isinstance(section, dict):
         return [f"{key} is not an object"]
     bad = [f"{key} lacks {n}" for n in names if n not in section]
-    for name, value in section.items():
+    for name in names:
+        if name not in section:
+            continue
+        value = section[name]
         if shape is None:
             ok = text(value)
         else:
@@ -754,8 +758,8 @@ def union(work, note, finders):
         used.append(str(finder))
         first = first or (card, steps)
         rows += found
-        for fid, entry in steps["priors"].items():
-            said[fid].append(dict(entry, finder=finder.name))
+        for fid in rnd.prior:
+            said[fid].append(dict(steps["priors"][fid], finder=finder.name))
         if bad:
             rejected[finder.name] = bad
     rows += [
