@@ -11,7 +11,9 @@
 #   - the head is the metadata's, fetched by its sha when the PR's ref has moved off it;
 #   - a failed or timed-out run of runs.json gets its failed-step log, and a `gh run
 #     view` that fails leaves gh's own error text in that run's log, never an empty
-#     file; a cancelled or green run gets none.
+#     file; a cancelled or green run gets none, nor does a run that never started
+#     (action_required, awaiting a maintainer's approval, or startup_failure): it has no
+#     jobs, so gh has no log for it.
 # Exit 0 when every case holds.
 set -uo pipefail
 S="$(cd "$1" && pwd)"; T=$(mktemp -d)
@@ -38,7 +40,7 @@ export GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0="url.$O.insteadOf" GIT_CONFIG_VALUE_0
 # gh: the PR's metadata, an empty page of reviews and of inline comments, the base
 # branch's tip, six CI runs (11 failed, its log; 12 failed, its log not served; 13
 # green; 14 timed out, its log; 15 failed, its log expired, gh 2.87's text for GitHub's
-# 410; 16 cancelled); no linked issue, and any other call -- a diff, a second run list among them --
+# 410; 16 cancelled; 17 awaiting approval; 18 failed to start); no linked issue, and any other call -- a diff, a second run list among them --
 # is refused and recorded.
 cat > "$T/bin/gh" <<GH
 #!/usr/bin/env bash
@@ -61,7 +63,7 @@ case "\$1 \$2" in
   "run list")
     case "\$*" in
       *--status*|*--jq*) echo "\$*" >> "$T/refused"; exit 1 ;;
-      *) echo '[{"databaseId":11,"conclusion":"failure"},{"databaseId":12,"conclusion":"failure"},{"databaseId":13,"conclusion":"success"},{"databaseId":14,"conclusion":"timed_out"},{"databaseId":15,"conclusion":"failure"},{"databaseId":16,"conclusion":"cancelled"}]' ;;
+      *) echo '[{"databaseId":11,"conclusion":"failure"},{"databaseId":12,"conclusion":"failure"},{"databaseId":13,"conclusion":"success"},{"databaseId":14,"conclusion":"timed_out"},{"databaseId":15,"conclusion":"failure"},{"databaseId":16,"conclusion":"cancelled"},{"databaseId":17,"conclusion":"action_required"},{"databaseId":18,"conclusion":"startup_failure"}]' ;;
     esac ;;
   "run view")
     case "\$3" in
@@ -101,6 +103,8 @@ check "a timed-out run's failed-step log is fetched" "$(cat "$W/ci/failed-14.log
 check "an expired log holds gh's 410 error" "$(cat "$W/ci/failed-15.log" 2>/dev/null)" \
   "failed to get run log: HTTP 410: Server Error (https://api.github.com/repos/x/y/actions/runs/15/logs)"
 check "a cancelled run has no log" "$([ -e "$W/ci/failed-16.log" ] && echo yes || echo no)" "no"
+check "a run awaiting approval has no log" "$([ -e "$W/ci/failed-17.log" ] && echo yes || echo no)" "no"
+check "a run that failed to start has no log" "$([ -e "$W/ci/failed-18.log" ] && echo yes || echo no)" "no"
 git -C "$P" worktree remove --force "$W/merge-target" > /dev/null 2>&1
 
 rm -rf "$T"
