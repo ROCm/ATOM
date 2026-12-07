@@ -5,6 +5,7 @@
 and rejects, what the launched seats decide, what the gate refuses, what it reads (each
 file once), and the verdict.json and card.md it writes."""
 
+import ast
 import html.parser
 import json
 import os
@@ -1781,3 +1782,56 @@ def test_a_line_that_is_no_utf8_is_one_bad_line_beside_good_ones(tmp_path):
     path = tmp_path / "findings.jsonl"
     path.write_bytes(b'{"a": 1}\n{"b": "\xff\xfe"}\n\n{"c": 3}\n[4]\n')
     assert _panel.jsonl(path) == [(1, {"a": 1}), (2, None), (4, {"c": 3}), (5, None)]
+
+
+# ------------------------------------------- what RUNNER-SETUP.md quotes of the gate
+
+HERE = pathlib.Path(__file__).resolve().parent
+RUNNER_SETUP = HERE / "RUNNER-SETUP.md"
+
+# Each fixed part of a line _panel.gate prints that RUNNER-SETUP.md's "A red gate"
+# quotes, as the doc quotes it.
+GATE_MESSAGES = (
+    "PANEL NOT RUN: ",
+    "PANEL NOT VOTED: ",
+    " finding(s) and no verifier ballot",
+    "SCOPE NOT WHOLE: ",
+    "REVIEW BODY OVER BUDGET: ",
+    "PANEL: ",
+)
+
+
+def literal_text(path):
+    """Every string literal of the Python file at `path`, f-strings' fixed parts
+    included, as ast reads them."""
+    tree = ast.parse(path.read_text(encoding="utf-8"))
+    return [
+        node.value
+        for node in ast.walk(tree)
+        if isinstance(node, ast.Constant) and isinstance(node.value, str)
+    ]
+
+
+def gate_section():
+    """RUNNER-SETUP.md from its "A red gate" heading to the next `## ` heading, or to
+    its end."""
+    text = RUNNER_SETUP.read_text(encoding="utf-8")
+    start = text.index("### A red gate")
+    end = text.find("\n## ", start)
+    return text[start:] if end < 0 else text[start:end]
+
+
+@pytest.mark.parametrize("message", GATE_MESSAGES)
+def test_each_gate_message_the_doc_quotes_is_one_the_gate_prints(message):
+    assert message in gate_section()
+    assert any(message in literal for literal in literal_text(HERE / "_panel.py"))
+
+
+def test_the_zero_finding_panel_line_the_doc_quotes_is_the_gates(work):
+    """One finder, no finding, no seat launched: the Panel line's tail after the finder
+    count is the one the doc quotes, word for word."""
+    _panel.union(work, "", [finder(work, "finder-1", [])])
+    assert gate(work) == 0
+    tail = panel_line(work).split("; ", 1)[1]
+    assert tail.startswith("0 of 0 verifier seat(s) voted (none)")
+    assert f"`{tail}`" in gate_section()
