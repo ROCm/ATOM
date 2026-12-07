@@ -1208,8 +1208,9 @@ class WeightUpdaterMixin(ReloadPolicyMixin):
     def _complete_sync(self, require_full: bool, clear_kv_cache: bool = True) -> None:
         """Finish this rank's part of the open sync.
 
-        Relays out its experts, drops the KV computed with the old weights,
-        and waits for its writes: FINISH lets a forward run next, perhaps on
+        Relays out its experts, has the model re-derive what it reads beside
+        its parameters, drops the KV computed with the old weights, and waits
+        for its writes: FINISH lets a forward run next, perhaps on
         another stream. A fused FP8 parameter some shards of which never came
         was not written at all, so the sync fails.
 
@@ -1220,6 +1221,8 @@ class WeightUpdaterMixin(ReloadPolicyMixin):
         """
         sync = self._sync
         self._relayout_rewritten_experts()
+        if sync is not None:
+            self._after_weight_update()
         if clear_kv_cache:
             self.clear_kv_cache()
         unwritten = sorted(self._packed_weight_accum)
@@ -1240,6 +1243,27 @@ class WeightUpdaterMixin(ReloadPolicyMixin):
                     f"parameter(s) as they were ({missing[:20]}); only a sync "
                     f"that rewrites every parameter makes them whole again"
                 )
+
+    def _after_weight_update(self) -> None:
+        """Tell every module of the model whose class defines
+        ``after_weight_update()`` that the sync has written: one that reads
+        weights beside its parameters (a mono decode's re-laid-out copies)
+        re-derives them in place. After the relayout -- a copy derived from an
+        expert must see its final layout -- and behind a wait for the device: a
+        replay still in flight would read a half-rebuilt buffer."""
+        model = getattr(self, "model", None)
+        if not isinstance(model, torch.nn.Module):
+            return
+        hooks = [
+            m.after_weight_update
+            for m in model.modules()
+            if callable(getattr(type(m), "after_weight_update", None))
+        ]
+        if not hooks:
+            return
+        _synchronize(self.device)
+        for hook in hooks:
+            hook()
 
     def _params_a_full_sync_rewrites(self) -> dict[str, torch.nn.Parameter]:
         """The parameters the checkpoint wrote at load, the ones a trainer's

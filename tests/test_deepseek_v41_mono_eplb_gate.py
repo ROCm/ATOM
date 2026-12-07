@@ -100,6 +100,39 @@ def test_a_commit_reorders_its_layer_in_place(gate):
     assert torch.equal(bound[0]["ffn.gate.weight"], before)
 
 
+def test_an_update_of_the_gate_is_rebuilt_in_place(gate):
+    """Each placed layer's copy is a derived weight (``weight_refresh``): an
+    in-place update of the model's gate reaches it by the registry's rebuild,
+    the same reorder, at its address; a refused bind registers nothing."""
+    from atom.models.deepseek_v41.mono.weight_refresh import DerivedWeights
+
+    derived = DerivedWeights()
+    bound, _ = gate.mod.bind_eplb_gates(gate.layers, derived)
+    assert [e.name for e in derived.entries] == [
+        f"layer {i} EPLB gate" for i in range(PLACED)
+    ]
+    held = {i: bound[i]["ffn.gate.weight"].data_ptr() for i in range(PLACED)}
+    for layer in gate.layers:
+        layer["ffn.gate.weight"].copy_(torch.randn(EXPERTS, HIDDEN, generator=gate.gen))
+    derived.rebuild()
+    x = torch.randn(32, HIDDEN, generator=gate.gen)
+    for layer_id in range(PLACED):
+        _assert_routes_to_placement(
+            gate.layers[layer_id],
+            bound[layer_id],
+            gate.meta.physical_to_logical_map[layer_id],
+            x,
+        )
+    assert all(bound[i]["ffn.gate.weight"].data_ptr() == held[i] for i in held)
+
+    refused = DerivedWeights()
+    with pytest.raises(RuntimeError), refused.scoped():
+        gate.mod.bind_eplb_gates(gate.layers, refused)
+        raise RuntimeError("a later refusal of the same bind")
+    assert refused.entries == []
+    assert not refused.registered(bound[0]["ffn.gate.weight"])
+
+
 def test_without_eplb_the_layers_are_unchanged(monkeypatch, eplb_gate):
     monkeypatch.setattr(eplb_gate, "get_live_expert_location_metadata", lambda: None)
     layers = [_layer(0, torch.Generator().manual_seed(1))]

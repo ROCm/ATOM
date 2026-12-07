@@ -3,6 +3,7 @@
 # Copyright (c) 2026 ATOM Project Contributors
 """AtomEngine's Generate on CPU: ATOM's API server module over a fake engine."""
 
+import array
 import asyncio
 import itertools
 import json
@@ -30,7 +31,9 @@ from atom.entrypoints.openai.protocol import DEFAULT_MAX_TOKENS
 from atom.entrypoints.openai.reasoning_dialects import DIALECTS, FALLBACK_DIALECT
 from atom.entrypoints.openai.streaming_dispatch import StreamBatchDispatcher
 from atom.entrypoints.openai.tool_parser.registry import PARSERS_BY_NAME
+from atom.model_engine import prefix_hash
 from atom.model_engine.engine_core_mgr import CoreManager
+from atom.model_engine.prefix_block_hashes import PrefixBlockHashes
 from atom.model_engine.request import RequestOutput
 from atom.model_engine.zmq_protocol import engine_v1_pb2 as v1
 from atom.sampling_params import RequiredChannel
@@ -121,8 +124,11 @@ class Aborted(Exception):
 
 
 class Context:
-    def __init__(self):
-        self.written, self.status = [], None
+    def __init__(self, metadata=()):
+        self.written, self.status, self.metadata = [], None, metadata
+
+    def invocation_metadata(self):
+        return self.metadata
 
     async def write(self, response):
         self.written.append(response)
@@ -320,6 +326,57 @@ def test_server_info_offers_no_early_handoff(serve, monkeypatch):
     engine.core_mgr.kv_event_sources = {}
     info = asyncio.run(serve(engine).GetServerInfo(pb.GetServerInfoRequest(), None))
     assert json.loads(info.kv_transfer_info_json) == {"tp_size": 1}
+
+
+@pytest.mark.parametrize(
+    "frontend, router, offered",
+    [("1", "1", 128), ("1", "0", 0), ("1", None, 0), ("0", "1", 0)],
+)
+def test_server_info_offers_the_hash_block_size_a_router_hashes_by(
+    serve, monkeypatch, frontend, router, offered
+):
+    monkeypatch.setenv("ATOM_FRONTEND_PREFIX_HASH", frontend)
+    if router is None:  # the default: a router is asked for no chain
+        monkeypatch.delenv("ATOM_GRPC_ROUTER_PREFIX_HASH", raising=False)
+    else:
+        monkeypatch.setenv("ATOM_GRPC_ROUTER_PREFIX_HASH", router)
+    monkeypatch.setattr(api_server, "kv_transfer_info_body", dict)
+    monkeypatch.setattr(api_server, "server_info_body", lambda: {"dp_size": 8})
+    engine = FakeEngine()
+    engine.core_mgr.kv_event_sources = {}
+    engine.io_processor.prefix_hash_block_size = 128
+    info = asyncio.run(serve(engine).GetServerInfo(pb.GetServerInfoRequest(), None))
+    assert json.loads(info.server_info_json) == {
+        "dp_size": 8,
+        "prefix_hash_block_size": offered,
+        "packed_int_lists": True,
+        "session_counts": dict.fromkeys(grpc_session.COUNTS, 0),
+    }
+
+
+def test_server_info_offers_no_hash_block_size_without_a_prefix_cache(
+    serve, monkeypatch
+):
+    monkeypatch.setattr(api_server, "kv_transfer_info_body", dict)
+    monkeypatch.setattr(api_server, "server_info_body", dict)
+    engine = FakeEngine()  # its io_processor has no prefix_hash_block_size
+    engine.core_mgr.kv_event_sources = {}
+    info = asyncio.run(serve(engine).GetServerInfo(pb.GetServerInfoRequest(), None))
+    assert json.loads(info.server_info_json) == {
+        "prefix_hash_block_size": 0,
+        "packed_int_lists": True,
+        "session_counts": dict.fromkeys(grpc_session.COUNTS, 0),
+    }
+
+
+def test_server_info_offers_no_packed_int_lists_when_they_are_off(serve, monkeypatch):
+    monkeypatch.setenv("ATOM_GRPC_PACKED_INT_LISTS", "0")
+    monkeypatch.setattr(api_server, "kv_transfer_info_body", dict)
+    monkeypatch.setattr(api_server, "server_info_body", dict)
+    engine = FakeEngine()
+    engine.core_mgr.kv_event_sources = {}
+    info = asyncio.run(serve(engine).GetServerInfo(pb.GetServerInfoRequest(), None))
+    assert json.loads(info.server_info_json)["packed_int_lists"] is False
 
 
 def _ended(servicer, request, until, act, ending=asyncio.CancelledError):
@@ -724,8 +781,9 @@ def test_grpc_port_refuses_a_tokenizer_with_named_chat_templates(monkeypatch, ca
     assert "(default, tool_use); pick one with --chat-template" in error
 
 
-def _listen(serve, monkeypatch, engine):
-    """`engine` behind a listening gRPC server: its stop and a channel to it."""
+def _listen(serve, monkeypatch, engine, options=None):
+    """`engine` behind a listening gRPC server: its stop and a channel to it, opened
+    with `options`."""
     serve(engine)  # api_server's engine; start_grpc_server makes its own servicer
     engine.core_mgr._flush_stream_batch_fn = api_server.flush_stream_batch  # main's
     engine.flush = lambda: engine.core_mgr._flush_stream_batch_fn()
@@ -735,7 +793,7 @@ def _listen(serve, monkeypatch, engine):
     monkeypatch.setattr(grpc_server.Sequence, "counter", grpc_server.Sequence.counter)
     args = Namespace(host="127.0.0.1", grpc_port=port, model="m")
     stop = grpc_server.start_grpc_server(api_server, args)
-    return stop, grpc.insecure_channel(f"127.0.0.1:{port}")
+    return stop, grpc.insecure_channel(f"127.0.0.1:{port}", options=options)
 
 
 def test_a_generate_past_4_mib_is_admitted(serve, monkeypatch):
@@ -815,6 +873,64 @@ def test_abort_ends_a_streaming_call_over_the_wire_with_cancelled(serve, monkeyp
         channel.close()
         stop()
     assert engine.aborted == [1] and engine.io_processor.requests == {}
+
+
+# A client that pings every second, also with no call open.
+PINGS = [
+    ("grpc.keepalive_time_ms", 1000),
+    ("grpc.keepalive_permit_without_calls", 1),
+    ("grpc.http2.max_pings_without_data", 0),
+]
+
+
+def test_a_quiet_call_outlives_a_client_s_keepalive_pings(serve, monkeypatch):
+    # atomesh's client pings every 30 s, also while its calls carry no data (a
+    # Session's requests waiting on a long prefill). gRPC core's server defaults
+    # answer the third such ping with GOAWAY too_many_pings, ending every call on
+    # the connection. Scaled down here: an interval of 0.5 s, a ping a second, five
+    # of them on a quiet call, with the server's strikes still counting.
+    monkeypatch.setattr(grpc_server, "MIN_PING_INTERVAL_MS", 500)
+    engine = FakeEngine([([5], None)])  # the seq runs on after its first step
+    stop, channel = _listen(serve, monkeypatch, engine, options=PINGS)
+    stub = pb_grpc.AtomEngineStub(channel)
+    request = pb.GenerateRequest(request_id="r", prompt_token_ids=[1], stream=True)
+    try:
+        streaming = stub.Generate(request, timeout=30)
+        assert list(next(streaming).chunk.token_ids) == [5]
+        time.sleep(5.5)
+        engine.step([6], "eos")
+        rest = list(streaming)
+        assert rest[-1].complete.finish_reason == "eos"
+    finally:
+        channel.close()
+        stop()
+    assert engine.io_processor.requests == {}
+
+
+def test_a_connection_without_a_call_outlives_a_client_s_keepalive_pings(
+    serve, monkeypatch
+):
+    # Between requests atomesh's connection has no call open, and still pings.
+    monkeypatch.setattr(grpc_server, "MIN_PING_INTERVAL_MS", 500)
+    engine = FakeEngine()
+    engine.core_mgr.is_healthy = lambda: True
+    stop, channel = _listen(serve, monkeypatch, engine, options=PINGS)
+    stub = pb_grpc.AtomEngineStub(channel)
+    dropped = []
+    watch = dropped.append
+    try:
+        assert stub.HealthCheck(pb.HealthCheckRequest(), timeout=10).healthy
+        channel.subscribe(watch)
+        time.sleep(5.5)
+        idle = (
+            grpc.ChannelConnectivity.IDLE,
+            grpc.ChannelConnectivity.TRANSIENT_FAILURE,
+        )
+        assert not [state for state in dropped if state in idle]
+    finally:
+        channel.unsubscribe(watch)
+        channel.close()
+        stop()
 
 
 def test_model_info_leaves_an_absent_chat_template_unset(serve, monkeypatch):
@@ -911,6 +1027,276 @@ def _submitting(servicer, session, request, received=0.0):
     return servicer._submit(session, submission)
 
 
+def _chained(tokens, size=2, fingerprint=None) -> frames.SubmitRequest:
+    """A SubmitRequest of `tokens` with the chain a router hashed by `size`."""
+    ids = array.array("i", tokens)
+    hashes = array.array(
+        "Q", prefix_hash.chained_block_hashes(ids, size, 0, len(ids) // size, -1)
+    )
+    if fingerprint is None:
+        fingerprint = prefix_hash._xxh64(memoryview(ids))
+    chain = frames.PromptChain(
+        PrefixBlockHashes(size, -1, len(ids), hashes.tobytes()), fingerprint
+    )
+    return replace(_submit(), prompt_token_ids=ids, prompt_hash_chain=chain)
+
+
+@pytest.fixture
+def router_hashes(monkeypatch):
+    """A server that reads its Session clients' hash chains: ones it trusts, which
+    is not the default."""
+    monkeypatch.setenv("ATOM_GRPC_ROUTER_PREFIX_HASH", "1")
+
+
+def _preprocessed_prompt(serve, request):
+    """What `preprocess` is given as the prompt of `request`, submitted to a Session."""
+    engine = FakeEngine([([5], "eos")])
+    servicer = serve(engine)
+    session = servicer.sessions.open()
+
+    async def submitted():
+        await _submitting(servicer, session, request, 0.0)
+        for _ in range(5):  # the step's delivery, run on this loop
+            await asyncio.sleep(0)
+
+    asyncio.run(submitted())
+    ((prompt, _, _),) = engine.preprocessed
+    assert engine.io_processor.requests == {} and engine.aborted == []
+    return prompt
+
+
+def test_the_routers_hash_chain_reaches_preprocess_with_its_prompt(
+    serve, router_hashes
+):
+    request = _chained([7, 8, 9, 10, 11])
+    prompt = _preprocessed_prompt(serve, request)
+    assert isinstance(prompt, grpc_server.PrefixEncoding)
+    assert prompt.token_ids is request.prompt_token_ids
+    assert prompt.block_hashes is request.prompt_hash_chain.block_hashes
+
+
+def test_a_hash_chain_of_other_ids_is_dropped_not_shipped(serve, router_hashes, caplog):
+    request = _chained([7, 8, 9, 10, 11], fingerprint=1)
+    with caplog.at_level("WARNING", logger="atom"):
+        prompt = _preprocessed_prompt(serve, request)
+    assert prompt is request.prompt_token_ids
+    assert "prompt_hash_chain is not of its prompt" in caplog.text
+
+
+def test_a_hash_chain_is_dropped_when_the_prompt_is_not_the_one_sent(
+    serve, router_hashes
+):
+    # The ids come from kv_transfer_params, not from the buffer the chain was hashed of.
+    kv = {"do_remote_prefill": True, "prompt_token_ids": [1, 2, 3]}
+    request = replace(
+        _chained([7, 8, 9, 10, 11]), prompt_token_ids=None, kv_transfer_params=kv
+    )
+    assert _preprocessed_prompt(serve, request) == [1, 2, 3]
+
+
+def _shipping(engine, size=2):
+    """`engine`, its preprocess shipping each seq's chain by `size` as LLMEngine's does:
+    the PrefixEncoding's block hashes where they fit, else ones hashed there."""
+    make = engine.io_processor.preprocess
+
+    def preprocess(prompt, *args, **kwargs):
+        seq = make(prompt, *args, **kwargs)
+        sent = prompt if isinstance(prompt, grpc_server.PrefixEncoding) else None
+        seq.token_ids = array.array("i", sent.token_ids if sent else prompt)
+        seq.num_prompt_tokens, seq.cache_seed = len(seq.token_ids), -1
+        hashes = None if sent is None else sent.block_hashes
+        prefix_hash.ship_prompt_hash_chain(seq, size, block_hashes=hashes)
+        return seq
+
+    engine.io_processor.preprocess = preprocess
+    return engine
+
+
+def _counted(serve, *requests, size=2) -> dict:
+    """The servicer's Session counts once it has run `requests`, the engine shipping
+    chains by `size`."""
+    servicer = serve(_shipping(FakeEngine([([5], "eos")]), size))
+    session = servicer.sessions.open()
+
+    async def submitted():
+        for seq_id, request in enumerate(requests):
+            await _submitting(servicer, session, replace(request, seq_id=seq_id), 0.0)
+        for _ in range(5):  # the step's delivery, run on this loop
+            await asyncio.sleep(0)
+
+    asyncio.run(submitted())
+    return {name: n for name, n in servicer.sessions.counts.items() if n}
+
+
+def test_the_session_counts_the_chains_it_ships_and_those_hashed_here(
+    serve, router_hashes
+):
+    ids = [7, 8, 9, 10, 11]
+    fits = _chained(ids)
+    # A prompt that fills no block: the chain its router sends has no hashes.
+    short = _chained([7])
+    assert short.prompt_hash_chain.block_hashes.num_blocks == 0
+    assert _counted(serve, fits, fits, short, _submit()) == {
+        "requests": 4,
+        "prompt_chains_shipped": 3,
+    }
+    # Not of its prompt, hashed by another block size than the engine ships by, or
+    # sent for ids the request does not run: each is hashed here, and counted so.
+    other_ids = _chained(ids, fingerprint=1)
+    other_size = _chained(ids, size=1)
+    kv = {"do_remote_prefill": True, "prompt_token_ids": [1, 2, 3]}
+    replaced = replace(_chained(ids), prompt_token_ids=None, kv_transfer_params=kv)
+    assert _counted(serve, other_ids, other_size, replaced, fits) == {
+        "requests": 4,
+        "prompt_chains_shipped": 1,
+        "prompt_chains_hashed_here": 3,
+    }
+
+
+def _forged(tokens, size=2) -> frames.SubmitRequest:
+    """`_chained(tokens)` whose second link is another prompt's hash, under the
+    fingerprint of `tokens`: the server's check of that fingerprint passes it."""
+    request = _chained(tokens, size)
+    sent = request.prompt_hash_chain.block_hashes
+    hashes = sent.as_array()
+    other = _chained([1] * len(tokens), size).prompt_hash_chain.block_hashes
+    hashes[1] = other.as_array()[1]
+    forged = PrefixBlockHashes(size, sent.seed, sent.num_tokens, hashes.tobytes())
+    chain = request.prompt_hash_chain._replace(block_hashes=forged)
+    return replace(request, prompt_hash_chain=chain)
+
+
+@pytest.mark.parametrize("make", [_chained, _forged])
+def test_a_clients_hash_chain_is_not_read_by_default(serve, monkeypatch, make):
+    # No check made of a chain tells every forged link (the server checks the
+    # fingerprint, the engine three links), so one is read only from clients the
+    # server is told to trust: by default the ids alone reach preprocess, which
+    # hashes them, and the request counts as hashed here.
+    monkeypatch.delenv("ATOM_GRPC_ROUTER_PREFIX_HASH", raising=False)
+    request = make([7, 8, 9, 10, 11, 12, 13, 14])
+    assert _preprocessed_prompt(serve, request) is request.prompt_token_ids
+    assert _counted(serve, request) == {
+        "requests": 1,
+        "prompt_chains_hashed_here": 1,
+    }
+
+
+def test_a_trusting_server_ships_a_forged_link_as_it_was_sent(serve, router_hashes):
+    # What ATOM_GRPC_ROUTER_PREFIX_HASH=1 takes on its client's word.
+    request = _forged([7, 8, 9, 10, 11, 12, 13, 14])
+    prompt = _preprocessed_prompt(serve, request)
+    assert prompt.block_hashes is request.prompt_hash_chain.block_hashes
+    assert _counted(serve, request) == {"requests": 1, "prompt_chains_shipped": 1}
+
+
+def test_a_chain_is_shipped_only_as_the_one_its_client_sent():
+    sent = _chained([7, 8, 9, 10, 11]).prompt_hash_chain
+    hashes = sent.block_hashes
+
+    def shipped(**changed):
+        chain = {
+            "hash_block_size": hashes.block_size,
+            "cache_seed": hashes.seed,
+            "num_prompt_tokens": hashes.num_tokens,
+            "fingerprint": sent.fingerprint,
+            "hashes": hashes.as_array(),
+        }
+        chain = prefix_hash.ShippedChain(**{**chain, **changed})
+        return grpc_session._ships(sent, SimpleNamespace(prompt_hash_chain=chain))
+
+    assert shipped()
+    assert not shipped(hash_block_size=4)
+    assert not shipped(cache_seed=3)
+    assert not shipped(num_prompt_tokens=6)
+    assert not shipped(fingerprint=1)
+    # A frontend that ships no chain, and a seq made without one.
+    assert not grpc_session._ships(sent, SimpleNamespace(prompt_hash_chain=None))
+    assert not grpc_session._ships(sent, SimpleNamespace())
+
+
+def test_server_info_carries_the_session_counts(serve, monkeypatch, router_hashes):
+    monkeypatch.setattr(api_server, "kv_transfer_info_body", dict)
+    monkeypatch.setattr(api_server, "server_info_body", dict)
+    engine = _shipping(FakeEngine([([5], "eos")]))
+    engine.core_mgr.kv_event_sources = {}
+    servicer = serve(engine)
+    session = servicer.sessions.open()
+
+    async def served():
+        await _submitting(servicer, session, _chained([7, 8, 9, 10, 11]), 0.0)
+        for _ in range(5):  # the step's delivery, run on this loop
+            await asyncio.sleep(0)
+        return await servicer.GetServerInfo(pb.GetServerInfoRequest(), None)
+
+    counts = json.loads(asyncio.run(served()).server_info_json)["session_counts"]
+    assert set(counts) == set(grpc_session.COUNTS)
+    assert (counts["requests"], counts["prompt_chains_shipped"]) == (1, 1)
+
+
+def _completed_kv(serve, sent, returned, counts=None):
+    """The kv_transfer_params_output in the Completions item of a Session request sent
+    with kv_transfer_params `sent`, whose engine finishes it with `returned`; `counts`
+    takes the servicer's Session counts that are not 0."""
+    engine = FakeEngine()
+
+    def add_request(seqs):
+        output = RequestOutput(seqs[0].id, [5], True, "eos", returned)
+        seqs[0].callback(output)
+        engine.flush()
+
+    engine.core_mgr.add_request = add_request
+    servicer = serve(engine)
+    session = servicer.sessions.open()
+    request = replace(_submit(), kv_transfer_params=sent)
+
+    async def submitted():
+        await _submitting(servicer, session, request, 0.0)
+        for _ in range(5):  # the step's delivery, run on this loop
+            await asyncio.sleep(0)
+
+    asyncio.run(submitted())
+    if counts is not None:
+        counts.update((k, n) for k, n in servicer.sessions.counts.items() if n)
+    messages = []
+    while not session.outbox.empty():
+        messages.append(_envelope(session.outbox.get_nowait()))
+    (done,) = messages[-1].completions.items
+    assert done.leave_reason == "eos"
+    if not done.HasField("kv_transfer_params_output"):
+        return None
+    return frames._get_value(done.kv_transfer_params_output)
+
+
+BLOCK_TABLE = {"remote_block_ids": [3, 4, 5], "remote_engine_id": "e", "tp_size": 8}
+
+
+def test_a_prefill_requests_kv_output_goes_in_its_completion(serve):
+    sent = {"do_remote_decode": True, "do_remote_prefill": False}
+    assert _completed_kv(serve, sent, dict(BLOCK_TABLE)) == BLOCK_TABLE
+    assert _completed_kv(serve, None, dict(BLOCK_TABLE)) == BLOCK_TABLE
+
+
+def test_a_decode_requests_own_block_table_stays_at_its_instance(serve, monkeypatch):
+    sent = {"do_remote_prefill": True, "remote_block_ids": [1, 2]}
+    assert _completed_kv(serve, dict(sent), dict(BLOCK_TABLE)) is None
+    assert _completed_kv(serve, dict(sent), None) is None
+    monkeypatch.setenv("ATOM_GRPC_DECODE_KV_OUTPUT", "1")
+    assert _completed_kv(serve, dict(sent), dict(BLOCK_TABLE)) == BLOCK_TABLE
+
+
+def test_the_session_counts_the_kv_outputs_it_returns_and_those_it_withholds(serve):
+    prefill, decode = {"do_remote_decode": True}, {"do_remote_prefill": True}
+    counts = {}
+    _completed_kv(serve, prefill, dict(BLOCK_TABLE), counts)
+    assert counts == {"requests": 1, "kv_outputs": 1}
+    counts = {}
+    _completed_kv(serve, decode, dict(BLOCK_TABLE), counts)
+    assert counts == {"requests": 1, "decode_kv_outputs_withheld": 1}
+    counts = {}
+    _completed_kv(serve, decode, None, counts)  # it returned none to withhold
+    assert counts == {"requests": 1}
+
+
 def test_session_token_times_are_taken_as_the_engine_delivers_them(serve, monkeypatch):
     clock = SimpleNamespace(now=0.0)
     monkeypatch.setattr(grpc_server, "time", SimpleNamespace(time=lambda: clock.now))
@@ -962,7 +1348,7 @@ def test_a_session_request_arrives_when_read_not_when_admitted(serve, monkeypatc
         await ended.wait()
 
     async def admitted_late():
-        call = servicer.Session(client(), SimpleNamespace())
+        call = servicer.Session(client(), Context())
         await anext(call)  # Ready
         await _until(lambda: engine.preprocessed)
         clock.now = 5.0
@@ -1237,6 +1623,9 @@ def test_a_client_that_stops_reading_fails_its_session_past_the_outbox_bound(
     monkeypatch.setattr(servicer.sessions, "open", record_open)
 
     class Context:
+        def invocation_metadata(self):
+            return ()
+
         async def abort(self, code, details):
             self.code, self.details = code, details
             raise grpc.RpcError()
@@ -1282,7 +1671,7 @@ def test_a_failed_session_admits_no_submission_still_in_preprocess(serve, monkey
         await asyncio.Event().wait()
 
     async def fail_during_preprocess():
-        call = servicer.Session(client(), SimpleNamespace())
+        call = servicer.Session(client(), Context())
         await anext(call)  # Ready
         await _until(lambda: engine.preprocessed)
         opened[0].send([b"a step the client does not read"])
@@ -1323,6 +1712,9 @@ def test_a_session_failed_in_structured_admission_aborts_once_its_seq_is_enqueue
     )
 
     class Context:
+        def invocation_metadata(self):
+            return ()
+
         async def abort(self, code, details):
             raise grpc.RpcError()
 
@@ -1386,7 +1778,7 @@ def test_an_abort_is_applied_while_a_submission_is_in_admission(serve, monkeypat
         await sent.wait()
 
     async def abort_both_while_b_is_in_admission():
-        call = servicer.Session(client(), SimpleNamespace())
+        call = servicer.Session(client(), Context())
         await anext(call)  # Ready
         await _until(lambda: engine.aborted)
         aborted_in_admission = list(engine.aborted), not admit.is_set()
@@ -1433,7 +1825,7 @@ def test_a_finished_request_s_seq_id_is_reusable_while_its_admission_settles(
         await sent.wait()
 
     async def reuse_while_a_settles():
-        call = servicer.Session(client(), SimpleNamespace())
+        call = servicer.Session(client(), Context())
         await anext(call)  # Ready
         await _until(lambda: len(engine.made) == 2)
         reused_before_a_settled = not settle.is_set()
@@ -1481,7 +1873,7 @@ def test_a_finished_request_whose_send_then_fails_leaves_its_reused_seq_id_alone
         yield pb.Frames(frames=[abort.SerializeToString()])
 
     async def fail_a_after_b_reused_its_seq_id():
-        call = servicer.Session(client(), SimpleNamespace())
+        call = servicer.Session(client(), Context())
         await anext(call)  # Ready
         bodies = []
 
@@ -1525,7 +1917,7 @@ def test_a_duplicate_of_a_running_seq_id_is_refused_without_delaying_its_abort(
         await sent.wait()
 
     async def abort_a_after_its_duplicate():
-        call = servicer.Session(client(), SimpleNamespace())
+        call = servicer.Session(client(), Context())
         await anext(call)  # Ready
         await _until(lambda: engine.aborted)
         aborted_while_b_preprocessed = not engine.release.is_set()
@@ -1557,7 +1949,7 @@ def test_an_abort_is_applied_while_admissions_are_at_their_cap(serve, monkeypatc
         await sent.wait()
 
     async def abort_a_while_the_cap_is_held():
-        call = servicer.Session(client(), SimpleNamespace())
+        call = servicer.Session(client(), Context())
         await anext(call)  # Ready
         await _until(lambda: engine.aborted)
         aborted_at_cap = list(engine.aborted), len(engine.preprocessed)
@@ -1572,7 +1964,7 @@ def test_an_abort_is_applied_while_admissions_are_at_their_cap(serve, monkeypatc
     # A's Abort was read and applied with B and C still in preprocess and D not begun.
     assert aborted_at_cap == ([a], 3)
     # D was admitted once a slot freed, after B and C.
-    assert [prompt for prompt, *_ in engine.preprocessed] == [[1], [2], [3], [4]]
+    assert [list(prompt) for prompt, *_ in engine.preprocessed] == [[1], [2], [3], [4]]
 
 
 def test_an_abort_ends_a_submission_waiting_for_admission_before_it_runs(
@@ -1602,7 +1994,7 @@ def test_an_abort_ends_a_submission_waiting_for_admission_before_it_runs(
         await ended.wait()
 
     async def abort_b_while_it_waits():
-        call = servicer.Session(client(), SimpleNamespace())
+        call = servicer.Session(client(), Context())
         await anext(call)  # Ready
         message = await asyncio.wait_for(anext(call), 5)  # while A holds the cap
         engine.release.set()
@@ -1619,7 +2011,7 @@ def test_an_abort_ends_a_submission_waiting_for_admission_before_it_runs(
     )
     assert done.num_prompt_tokens == 2
     # B never reached preprocess or the engine, and its seq_id was free again at once.
-    assert [prompt for prompt, *_ in engine.preprocessed] == [[1], [7]]
+    assert [list(prompt) for prompt, *_ in engine.preprocessed] == [[1], [7]]
 
 
 def test_admissions_cancelled_before_they_began_free_the_window(serve):
@@ -1632,7 +2024,7 @@ def test_admissions_cancelled_before_they_began_free_the_window(serve):
         yield pb.Frames(frames=_submit_batch((3, "a", [1]), (4, "b", [2])))
 
     async def end_at_once():
-        call = servicer.Session(client(), SimpleNamespace())
+        call = servicer.Session(client(), Context())
         async for _ in call:  # Ready, then the call ends
             pass
 
@@ -1681,7 +2073,7 @@ def test_the_end_of_the_client_s_side_aborts_without_waiting_for_an_admission(se
         await _until(lambda: len(engine.preprocessed) == 2)  # then the side ends
 
     async def end_while_b_is_admitted():
-        call = servicer.Session(client(), SimpleNamespace())
+        call = servicer.Session(client(), Context())
         reading = asyncio.create_task(_drain(call))
         try:
             await _until(lambda: engine.aborted)
@@ -1733,7 +2125,7 @@ def test_the_end_of_the_client_s_side_aborts_before_a_structured_admission_settl
         await _until(entered.is_set)  # then the side ends
 
     async def end_while_b_is_submitted():
-        call = servicer.Session(client(), SimpleNamespace())
+        call = servicer.Session(client(), Context())
         reading = asyncio.create_task(_drain(call))
         try:
             await _until(lambda: engine.made and ("aborted", engine.made[0]) in events)
@@ -1768,7 +2160,7 @@ def test_a_submission_past_the_waiting_bound_is_rejected_overloaded(serve, monke
         await ended.wait()
 
     async def overflow():
-        call = servicer.Session(client(), SimpleNamespace())
+        call = servicer.Session(client(), Context())
         await anext(call)  # Ready
         message = await asyncio.wait_for(anext(call), 5)
         rejected = [
@@ -1785,7 +2177,7 @@ def test_a_submission_past_the_waiting_bound_is_rejected_overloaded(serve, monke
     assert rejected == [(5, v1.RejectedRequest.OVERLOADED)]
     # B waited for A's admission, then was admitted; C never was.
     assert preprocessed == 1
-    assert [prompt for prompt, *_ in engine.preprocessed] == [[1], [2]]
+    assert [list(prompt) for prompt, *_ in engine.preprocessed] == [[1], [2]]
 
 
 def test_a_submission_preprocessed_after_its_session_closed_never_runs(
@@ -1805,7 +2197,7 @@ def test_a_submission_preprocessed_after_its_session_closed_never_runs(
         await ended.wait()
 
     async def close_while_it_preprocesses():
-        call = servicer.Session(client(), SimpleNamespace())
+        call = servicer.Session(client(), Context())
         await anext(call)  # Ready
         await _until(lambda: engine.preprocessed)
         session = opened[0]
@@ -1926,8 +2318,125 @@ def test_a_session_serves_a_submit_batch_over_the_wire(serve, monkeypatch):
     # Omitted sampling fields read as /v1/completions fills them.
     for prompt, params, _ in engine.preprocessed:
         assert params.max_tokens == DEFAULT_MAX_TOKENS and params.max_tokens_is_default
-    assert [p for p, _, _ in engine.preprocessed] == [[1, 2], [4]]
+    assert [list(p) for p, _, _ in engine.preprocessed] == [[1, 2], [4]]
     assert engine.io_processor.requests == {} and engine.aborted == []
+
+
+HANDOFF = {"do_remote_decode": True, "remote_block_ids": [3, 4, 5]}
+
+
+def _over_the_wire(
+    serve, monkeypatch, engine, batch, metadata=(), counts=None
+) -> list[list]:
+    """`batch` sent on a Session call with `metadata`: the call's messages, read
+    until its first Completions. `counts` takes GetServerInfo's `session_counts`,
+    asked once the call has ended."""
+    monkeypatch.setattr(api_server, "kv_transfer_info_body", dict)
+    monkeypatch.setattr(api_server, "server_info_body", dict)
+    engine.core_mgr.kv_event_sources = {}
+    stop, channel = _listen(serve, monkeypatch, engine)
+    read = threading.Event()
+
+    def client():
+        yield pb.Frames(frames=batch)
+        read.wait(10)
+
+    try:
+        stub = pb_grpc.AtomEngineStub(channel)
+        answers = stub.Session(client(), metadata=metadata, timeout=10)
+        messages = [list(next(answers).frames)]
+        while _envelope(messages[-1]).WhichOneof("body") != "completions":
+            messages.append(list(next(answers).frames))
+        read.set()
+        assert list(answers) == []
+        if counts is not None:
+            info = stub.GetServerInfo(pb.GetServerInfoRequest(), timeout=10)
+            counts.update(json.loads(info.server_info_json)["session_counts"])
+    finally:
+        channel.close()
+        stop()
+    return messages
+
+
+@pytest.mark.parametrize(
+    "allowed, metadata, packed",
+    [
+        ("1", [(frames.PACKED_INTS_METADATA, "1")], True),
+        ("1", [], False),  # a client that has not said it reads them
+        ("0", [(frames.PACKED_INTS_METADATA, "1")], False),
+    ],
+)
+def test_a_session_packs_block_ids_for_a_client_that_reads_them(
+    serve, monkeypatch, allowed, metadata, packed
+):
+    monkeypatch.setenv("ATOM_GRPC_PACKED_INT_LISTS", allowed)
+    engine = FakeEngine()
+
+    def add_request(seqs):  # a P instance's last output names its KV blocks
+        (seq,) = seqs
+        seq.callback(RequestOutput(seq.id, [5], True, "eos", HANDOFF))
+        engine.flush()
+
+    engine.core_mgr.add_request = add_request
+    batch, counts = _submit_batch((3, "a", [1, 2])), {}
+    message = _over_the_wire(serve, monkeypatch, engine, batch, metadata, counts)[-1]
+    (done,) = _envelope(message).completions.items
+    entries = done.kv_transfer_params_output.map_value.entries
+    sent = {e.key.string_value: e.value for e in entries}
+    kind = "int_list_value" if packed else "list_value"
+    assert sent["remote_block_ids"].WhichOneof("kind") == kind
+    assert frames._get_value(done.kv_transfer_params_output, message) == HANDOFF
+    assert (counts["kv_outputs"], counts["kv_outputs_packed"]) == (1, int(packed))
+
+
+def test_a_session_reads_packed_block_ids_into_kv_transfer_params(serve, monkeypatch):
+    engine = FakeEngine([([5], "eos")])
+    batch = _submit_batch((3, "a", [1, 2]))
+    envelope = v1.Envelope.FromString(batch[0])
+    kv = envelope.submit.requests[0].kv_transfer_params.map_value.entries.add()
+    kv.key.string_value = "remote_block_ids"
+    kv.value.int_list_value.CopyFrom(v1.BufferRef(frame=2, nbytes=16))
+    batch = [envelope.SerializeToString(), batch[1], struct.pack("<2q", 7, 1 << 40)]
+    counts = {}
+    _over_the_wire(serve, monkeypatch, engine, batch, counts=counts)
+    ((_, _, kwargs),) = engine.preprocessed
+    assert kwargs["kv_transfer_params"] == {"remote_block_ids": [7, 1 << 40]}
+    assert engine.io_processor.requests == {} and engine.aborted == []
+    assert (counts["requests"], counts["kv_params_packed"]) == (1, 1)
+
+
+def test_a_decode_request_with_packed_block_ids_returns_no_block_table(
+    serve, monkeypatch
+):
+    # A decode instance behind a router that packs: the prefill's block ids arrive
+    # packed, and its own block table stays here, packed or not.
+    engine = FakeEngine()
+
+    def add_request(seqs):
+        (seq,) = seqs
+        seq.callback(RequestOutput(seq.id, [5], True, "eos", dict(BLOCK_TABLE)))
+        engine.flush()
+
+    engine.core_mgr.add_request = add_request
+    batch = _submit_batch((3, "a", [1, 2]))
+    envelope = v1.Envelope.FromString(batch[0])
+    entries = envelope.submit.requests[0].kv_transfer_params.map_value.entries
+    flag = entries.add()
+    flag.key.string_value = "do_remote_prefill"
+    flag.value.bool_value = True
+    ids = entries.add()
+    ids.key.string_value = "remote_block_ids"
+    ids.value.int_list_value.CopyFrom(v1.BufferRef(frame=2, nbytes=16))
+    batch = [envelope.SerializeToString(), batch[1], struct.pack("<2q", 7, 1 << 40)]
+    metadata = [(frames.PACKED_INTS_METADATA, "1")]
+    message = _over_the_wire(serve, monkeypatch, engine, batch, metadata)[-1]
+    ((_, _, kwargs),) = engine.preprocessed
+    sent = {"do_remote_prefill": True, "remote_block_ids": [7, 1 << 40]}
+    assert kwargs["kv_transfer_params"] == sent
+    (done,) = _envelope(message).completions.items
+    assert done.leave_reason == "eos"
+    assert not done.HasField("kv_transfer_params_output")
+    assert message[1:] == [b""]  # its (delivered) token ids' frame: none of block ids
 
 
 def test_shutdown_during_structured_admission_aborts_once_its_seq_is_enqueued(
