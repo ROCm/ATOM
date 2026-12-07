@@ -11,7 +11,7 @@ A layer runs:
 * its input norm as one kernel: the previous MoE layer's fold
   ``routed * 2 + shared``, the residual add, Gemma RMSNorm and the MXFP8 quant
   of the qkv input (``norm_mxfp8``);
-* its MXFP8 GEMMs through aiter's public ``gemm_a8w8_blockscale``, from 1024
+* its MXFP8 GEMMs through aiter's public ``gemm_a8w8_blockscale_bpreshuffle``, from 1024
   rows with preshuffled activation and weight scales where aiter says the GEMM
   reads them (``psc_layout``: the scale producer and the GEMM agree on it by
   shape);
@@ -164,7 +164,7 @@ def gemm_mxfp8(
     """[m, k] e4m3 x the preshuffled MXFP8 weight -> bf16 [m, n] by aiter's public
     GEMM; ``xs`` holds the scales in the layout ``psc_layout`` names for the
     shape, pre-shuffled (1-D, with ``weight_scale_w4``) or row-major."""
-    from aiter import gemm_a8w8_blockscale
+    from aiter import gemm_a8w8_blockscale_bpreshuffle
 
     m, k = xq.shape
     psc = psc_layout(m, weight.shape[0], k)
@@ -172,8 +172,8 @@ def gemm_mxfp8(
         scales = xs.view(-1).view(_E8M0), weight_scale_w4
     else:
         scales = xs[:m].view(_E8M0), weight_scale
-    return gemm_a8w8_blockscale(
-        xq, weight, *scales, dtype=_BF16, isBpreshuffled=True, scales_preshuffled=psc
+    return gemm_a8w8_blockscale_bpreshuffle(
+        xq, weight, *scales, dtype=_BF16, scales_preshuffled=psc
     )
 
 
