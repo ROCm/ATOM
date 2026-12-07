@@ -279,4 +279,37 @@ mod tests {
             None
         );
     }
+
+    /// A rank reports the device pool it shares; a field it leaves out is ATOM's default,
+    /// and a rank without a shared pool reports none.
+    #[test]
+    fn a_rank_reports_its_shared_device_pool() {
+        let pool_of = |pool| {
+            let source =
+                json!({"0": {"endpoint": "tcp://*:5557", "block_size": 16, "kv_pool": pool}});
+            let sources = parse(
+                serde_json::from_value(source).unwrap(),
+                "http://10.1.2.3:8000",
+            );
+            sources.unwrap().into_values().next().unwrap().kv_pool
+        };
+        let reported = pool_of(json!({"backend": "umbp_pool",
+            "address": "unix:///tmp/umbp-l1/server.sock", "group": "atom-5f0e3c9a2b7d41e6",
+            "share_ratio": 0.5, "fetch": false}));
+        let pool = KvPoolReport {
+            backend: "umbp_pool".into(),
+            address: "unix:///tmp/umbp-l1/server.sock".into(),
+            group: "atom-5f0e3c9a2b7d41e6".into(),
+            share_ratio: 0.5,
+            fetch: false,
+        };
+        assert_eq!(reported, Some(pool));
+        let defaults = pool_of(json!({"backend": "umbp_pool"})).unwrap();
+        assert_eq!((defaults.share_ratio, defaults.fetch), (1.0, true));
+        assert_eq!(
+            (defaults.address.as_str(), defaults.group.as_str()),
+            ("", "")
+        );
+        assert_eq!(pool_of(json!(null)), None);
+    }
 }

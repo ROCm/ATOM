@@ -1308,6 +1308,16 @@ mod tests {
         // Rank 2 copies in 4 more tokens, up to the 8 rank 1 holds, not the 12 of rank 0;
         // rank 1 copies nothing in; rank 0 holds more than its group does.
         assert_eq!(hits, [hit(12, 0), hit(8, 0), hit(4, 4)]);
+        // Rank 2 now holds all three blocks, and so does the group; rank 1, which does not
+        // copy in, stays at the 8 tokens it holds.
+        let subscription = monitor.subscriptions.get(&urls[2]).unwrap();
+        let holder = subscription.holder.clone().unwrap();
+        drop(subscription);
+        holder.write(false, vec![stored(3)]).await;
+        let device = [Some(12), Some(8), Some(12)];
+        matched(&monitor, &prompt, &workers, &device).await;
+        let hits = monitor.tiered_hits(&prompt, &workers, &counted);
+        assert_eq!(hits, [hit(12, 0), hit(8, 0), hit(12, 0)]);
     }
 
     /// A worker is predicted from its registration to its detach: in the partition of its
