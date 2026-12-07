@@ -37,6 +37,7 @@ RUN_NAME=<name> NPROC=4 bash run_grpo.sh data.train.scene_filter=$WORK/navtrain_
 - `run_grpo.sh` passes SimWAM's Hydra overrides (`max_steps=20000`, `save_every=1000`, ...); extra overrides go after the script. Task `navsim_grpo_action_pdm_384x672_flowgrpo_lora`: bf16, LoRA r=16 on q/k/v/o, group size 8, 10 denoising steps of which 3 are stochastic.
 - `run.sh` entries: `simwam-navsim-grpo` (default switches) and `simwam-navsim-grpo-bitexact`.
 - The first run in a fresh container JIT-compiles AITER's `mha_fwd` (about 5 minutes).
+- `GPU_MAX_HW_QUEUES` (HIP's hardware queues per device, default 4) is not set by the scripts. HIP reads it when it initializes, so export it in the shell before `run_grpo.sh`: `GPU_MAX_HW_QUEUES=1` (or `2`) works around a stall of the first FSDP2 forward at world size 2 on a cross-queue wait between the compute and RCCL streams (seen with AtomRL's FSDP2 trainer; this example's default `manual_dp` path runs without it).
 - The run directory is `$WORK/runs/$RUN_NAME` (`RUN_NAME` defaults to the start time), as in FlowGRPO: `train.log`, SimWAM's outputs and the LoRA-merged checkpoints (`checkpoints/weights/`, about 12 GB per 1000 steps with optimizer state). `wandb.enabled=true` logs to W&B, online when `WANDB_API_KEY` is set.
 - The log has one `[grpo] ep=... step=... loss=... kl=... gnorm=...` line per step; `gnorm=inf` means the mask fallback is missing, and the `run.sh` entries fail on it.
 

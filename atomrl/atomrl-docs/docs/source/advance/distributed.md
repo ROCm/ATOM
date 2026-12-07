@@ -15,7 +15,7 @@ Strengths:
 
 ### Hardware queue workaround for a world-size-2 hang
 
-On gfx950, the first FSDP2 forward at world size 2 (Qwen3-0.6B GRPO with the ATOM engine) can hang with the HIP default of 4 hardware queues per device. One rank's compute stream stops advancing after a cross-stream event wait, and the other rank spins in the RCCL all-gather. Capping the queues avoids it: `GPU_MAX_HW_QUEUES=1` and `=2` both completed 2 steps in repeated runs. The setting is opt-in. Export `ATOMRL_FSDP_HW_QUEUES=1` (or a queue count) before `torchrun`, and AtomRL sets `GPU_MAX_HW_QUEUES` before the first GPU call. A `GPU_MAX_HW_QUEUES` that you already exported is kept.
+On gfx950, the first FSDP2 forward at world size 2 (Qwen3-0.6B GRPO with the ATOM engine) can hang with the HIP default of 4 hardware queues per device. One rank's compute stream stops advancing after a cross-stream event wait, and the other rank spins in the RCCL all-gather. Capping the queues avoids it: `GPU_MAX_HW_QUEUES=1` and `=2` both completed 2 steps in repeated runs. The setting is opt-in and applies to the whole process. Export `GPU_MAX_HW_QUEUES=1` (or `2`) in the launch script before `torchrun`, so it is set before HIP initializes.
 
 ## Megatron-Native backend
 
