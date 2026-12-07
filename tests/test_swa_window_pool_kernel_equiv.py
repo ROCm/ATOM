@@ -49,6 +49,8 @@ DEVICE = "cuda"
 HEADS, KV_HEADS, HEAD_DIM = 64, 8, 64
 BLOCK = 16
 WINDOW = 128
+# Rows of a speculative-verify step; the unified-attention case below sets 8.
+VERIFY_ROWS = 3
 
 
 def _pool(blocks, kv_dtype, kv_heads=KV_HEADS):
@@ -97,6 +99,8 @@ class _Layer:
         if shape.get("muse_class"):
             impl_cls = MuseSparkPagedAttention
             extra = {"muse_q_scale": 5.4730064863875, "muse_norm_eps": 1e-5}
+            if shape.get("muse_reuse_v"):
+                extra["muse_reuse_v"] = True
         self.muse_class = impl_cls is MuseSparkPagedAttention
         self.impl = impl_cls(
             self.heads,
@@ -143,7 +147,9 @@ class _Layer:
         ctx = SimpleNamespace(
             attn_metadata=meta,
             kv_cache_data={"layer_0": self.cache},
-            context=SimpleNamespace(is_prefill=prefill, is_dummy_run=False),
+            context=SimpleNamespace(
+                is_prefill=prefill, is_dummy_run=False, scheduled_bs=1
+            ),
         )
         qkv, q, k, v = (t.clone() for t in (qkv, q, k, v))
         q, k, v, kc, vc, ks, vs = self.impl.rope_cache(
@@ -248,7 +254,7 @@ def _run_case(total, chunks, verify, kv_dtype, kv_name, shape=None):
     steps = (
         [(c, "prefill") for c in chunks]
         + [(1, "decode")] * 6
-        + [(3, "verify")] * verify
+        + [(VERIFY_ROWS, "verify")] * verify
     )
     pos = bad = 0
     for n, kind in steps:
@@ -396,3 +402,23 @@ def test_the_table_kernel_gives_the_arithmetic_the_host_tests_check():
     dev._swa_expand(m_dev)
     assert m_dev.block_tables_swa is None
     assert (m_dev.slot_mapping_swa == m_host.slot_mapping_swa.to(DEVICE)).all()
+
+
+@pytest.mark.parametrize(
+    "muse_class", [False, True], ids=["stock-bf16", "muse-class-bf16-reuse-v"]
+)
+@pytest.mark.parametrize("name, total, chunks, verify", MUSE_CASES)
+def test_a_muse_spark_layer_under_unified_attention_reads_what_the_single_pool_reads(
+    name, total, chunks, verify, muse_class, monkeypatch
+):
+    """Muse Spark's gfx1250 recipe: unified attention over the SHUFFLE pool with
+    64-token blocks (the scheduler's and the kernel's), bf16 KV, the fused cache
+    write reusing V, and the 8-row verify step of a 7-token DSpark proposal."""
+    monkeypatch.setenv("ATOM_USE_UNIFIED_ATTN", "1")
+    monkeypatch.setenv("ATOM_FORCE_ATTN_TRITON", "1")
+    monkeypatch.setitem(globals(), "BLOCK", 64)
+    monkeypatch.setitem(globals(), "VERIFY_ROWS", 8)
+    random.seed(total)
+    shape = dict(MUSE_SPARK, muse_class=muse_class, muse_reuse_v=muse_class)
+    bad, steps = _run_case(total, chunks, verify, torch.bfloat16, "bf16", shape)
+    assert bad == 0, f"{bad} of {steps} steps differ"

@@ -38,6 +38,8 @@ def _layer(monkeypatch, *, swa_pool):
         muse_cos_fp32=torch.zeros(1), muse_sin_fp32=torch.zeros(1)
     )
     impl.swa_pool = swa_pool
+    # #4186: the fused path may reuse V; the default writes and returns it.
+    impl.muse_reuse_v, impl.muse_max_model_len = False, 1
     cache = SimpleNamespace(
         k_cache=torch.zeros(4, 16, 8, 16, 8),
         v_cache=torch.zeros(4, 16, 8, 16, 8),
