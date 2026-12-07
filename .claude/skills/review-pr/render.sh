@@ -1,10 +1,13 @@
 #!/usr/bin/env bash
 # Substitute the placeholders in prompts/<template>.md with this run's actual values, to stdout.
-#   VOTER=<name> render.sh refuter <WORK>   (a Step 7.7 reader, in its seat)
-# The PR number is read from <WORK>/pr_meta.json, not typed by hand (hand entry errs).
+#   render.sh refuter <WORK>/seats/<reader>   (a Step 7.7 reader, in its seat)
+# The reader's name is its seat's, and the PR number is read from the seat's pr_meta.json:
+# neither is typed by hand (hand entry errs).
 set -euo pipefail
-T="${1:?usage: render.sh <template> <WORK_DIR>}"
-WORK="${2:?work dir}"
+T="${1:?usage: render.sh refuter <WORK>/seats/<reader>}"
+WORK="$(cd "${2:?usage: render.sh refuter <WORK>/seats/<reader>}" && pwd -P)"
+[ "$(basename "$(dirname "$WORK")")" = seats ] || {
+  echo "$WORK is not a seat: _panel.py seat makes one under <WORK>/seats/" >&2; exit 1; }
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PROJ="$(git -C "$HERE" rev-parse --show-toplevel)"
 TPL="$HERE/prompts/$T.md"
@@ -21,8 +24,8 @@ vals={
  'WORK':  W,
  'PROJ':  P,
  'SKILL': os.path.join(P,'.claude','skills','review-pr'),
- # The reader's seat name (SKILL.md Step 7.7).
- 'VOTER': os.environ.get('VOTER', ''),
+ # The reader's name, its seat directory's (SKILL.md Step 7.7).
+ 'VOTER': os.path.basename(W),
 }
 if not vals['PR']:    sys.exit('no PR number in pr_meta.json')
 t=open(os.environ['TPL'],encoding='utf-8').read()

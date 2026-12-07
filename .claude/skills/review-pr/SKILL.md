@@ -355,8 +355,8 @@ last round's open findings (`"prior": true`, as that round carried them), which 
 readers decide alike: SURVIVED keeps one open, KILLED closes it. For each
 reader, `_panel.py seat "$WORK" reader-<k>` makes its own directory (the union, the
 diff, the PR, the rules, `prior.jsonl` and the two trees, nothing of yours); spawn the
-readers at once, each given only `prompts/refuter.md` as `VOTER=reader-<k> render.sh
-refuter <its seat>` renders it. Each writes `ballot.jsonl` in its seat, one `{"id",
+readers at once, each given only `prompts/refuter.md` as `render.sh refuter <its seat>`
+renders it, the reader named by its seat. Each writes `ballot.jsonl` in its seat, one `{"id",
 "vote": "SURVIVED"|"KILLED", "why"}` a finding, adding `"sev"` when it ranks the
 severity otherwise and `"duplicate_of": "<id>"` when the finding repeats another one
 or an open finding in `prior.jsonl`. When every reader has exited, the gate is told
@@ -389,7 +389,7 @@ S=.claude/skills/review-pr
 python3 $S/_panel.py union "$WORK" "$WORK/finder-a" "$WORK/finder-b"
 # Step 7.7: a seat per reader, then each reader, in its own fresh session:
 python3 $S/_panel.py seat "$WORK" reader-1   # prints the seat directory
-VOTER=reader-1 $S/render.sh refuter "$WORK/seats/reader-1"   # that reader's prompt
+$S/render.sh refuter "$WORK/seats/reader-1"   # that reader's prompt, named by its seat
 # Every reader has exited:
 python3 $S/_panel.py gate "$WORK" reader-1   # every seat you made; green: card.md is it
 gh api repos/ROCm/ATOM/pulls/<N>/reviews -f event=COMMENT -F body=@"$WORK/card.md" \

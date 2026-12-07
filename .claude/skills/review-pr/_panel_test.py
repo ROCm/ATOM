@@ -597,6 +597,34 @@ def panel_cli(*args):
     return subprocess.run(cmd, capture_output=True, text=True, check=False)
 
 
+def render(seat_dir, **env):
+    """render.sh's refuter prompt for a seat, as SKILL.md runs it."""
+    cmd = ["bash", str(SKILL / "render.sh"), "refuter", str(seat_dir)]
+    run_env = dict(os.environ, **env)
+    return subprocess.run(cmd, env=run_env, capture_output=True, text=True, check=False)
+
+
+def test_a_readers_prompt_is_named_by_its_seat(work):
+    """The reader's name is its seat directory's: no variable to set, none to get
+    wrong, and one set by hand changes nothing."""
+    d = _panel.seat(work, "reader-2")
+    prompt = render(d, VOTER="reader-9")
+    assert prompt.returncode == 0, prompt.stderr
+    assert "verifier **reader-2**" in prompt.stdout and "reader-9" not in prompt.stdout
+
+
+@pytest.mark.parametrize("where", [".", "elsewhere/reader-1", "missing"])
+def test_render_refuses_a_directory_that_is_no_seat(work, where):
+    """Only a directory under WORK/seats is a seat: the run's own directory, which
+    holds the finders' files, or any other, is refused."""
+    (work / "elsewhere" / "reader-1").mkdir(parents=True)
+    (work / "elsewhere" / "reader-1" / "pr_meta.json").write_bytes(
+        (work / "pr_meta.json").read_bytes()
+    )
+    prompt = render(work / where)
+    assert prompt.returncode != 0 and prompt.stdout == ""
+
+
 def test_union_takes_every_directory_named_and_no_note(work):
     """`union <work> <finder-dir>...`: the first directory is a finder, not a note, so
     a red finding in it is not lost to an LGTM."""
@@ -1784,13 +1812,7 @@ def test_the_by_hand_chain_from_two_finders_to_the_card(tmp_path):
     made = panel_cli("seat", work, "reader-1")
     seat_dir = pathlib.Path(made.stdout.strip())
     assert made.returncode == 0 and seat_dir == work / "seats" / "reader-1"
-    prompt = subprocess.run(
-        ["bash", str(SKILL / "render.sh"), "refuter", str(seat_dir)],
-        env=dict(os.environ, VOTER="reader-1"),
-        capture_output=True,
-        text=True,
-        check=False,
-    )
+    prompt = render(seat_dir)
     assert prompt.returncode == 0 and "verifier **reader-1**" in prompt.stdout
     assert "{{" not in prompt.stdout
     write_rows(
