@@ -61,12 +61,13 @@ FINDINGS = [
 
 class FakeGh:
     """GitHub as `gh api` answers: the PR, its reviews, the token's login, and a review
-    POST that is refused while it carries inline comments when `refuse_inline`."""
+    POST that is refused while it carries inline comments when `refuse_inline`, or fails
+    with `post_error`."""
 
     def __init__(self):
         self.pull = {"state": "open", "merged_at": None}
         self.reviews, self.login, self.refuse_inline = [], "aiter-bot", False
-        self.posted = []
+        self.posted, self.post_error = [], None
 
     def __call__(self, path, method="GET", body=None, paginate=False):
         if path == "user":
@@ -77,8 +78,11 @@ class FakeGh:
             assert paginate
             return self.reviews
         if (method, path) == ("POST", REVIEWS):
+            if self.post_error:
+                self.posted.append(None)
+                raise _publish.GhError(self.post_error)
             if self.refuse_inline and body["comments"]:
-                raise _publish.GhError("HTTP 422: Line could not be resolved")
+                raise _publish.GhError("gh: Unprocessable Entity (HTTP 422)")
             self.posted.append(body)
             return {"html_url": "https://github.com/ROCm/ATOM/pull/9999#review-5"}
         raise AssertionError(f"unexpected call {method} {path}")
@@ -134,6 +138,12 @@ def test_a_refused_inline_review_is_posted_with_every_finding_in_the_summary(
     (review,) = gh.posted
     assert review["comments"] == []
     assert f"/blob/{AT}/atom/model_ops/moe.py#L23" in review["body"]
+
+
+def test_a_failed_post_other_than_422_is_not_retried(report, gh):
+    gh.post_error = "gh: Bad credentials (HTTP 401)"
+    assert _publish.main(["9999", "--post"]) != 0
+    assert gh.posted == [None]
 
 
 def test_a_token_of_another_account_posts_nothing(report, gh, capsys):

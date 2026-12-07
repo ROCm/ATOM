@@ -119,7 +119,7 @@ if gh run list --repo "$REPO" --commit "$HEAD_SHA" --limit 100 \
   gh run list --repo "$REPO" --commit "$HEAD_SHA" --limit 100 --status failure \
     --json databaseId --jq '.[].databaseId' | while IFS= read -r id; do
       gh run view "$id" --repo "$REPO" --log-failed 2>&1 | tail -c 200000 > "$WORK/ci/failed-$id.log" || true
-    done
+    done || true
 else
   echo "note: the head's CI runs could not be listed; ci/ is empty" >&2
 fi
@@ -197,18 +197,20 @@ git -C "$PROJECT_ROOT" worktree list --porcelain 2>/dev/null \
 TARGET_WT="$WORK/merge-target"
 if git -C "$PROJECT_ROOT" worktree add --detach "$TARGET_WT" "$BASE_SHA" >/dev/null 2>&1; then
   echo "MERGE TARGET: $TARGET_WT (checked out at $BASE_SHA)" | tee "$WORK/merge_target.txt"
-  echo "  read base files from there, or: git -C $PROJECT_ROOT show $BASE_SHA:<path>" \
+  echo "  read base files from there, or: git show $BASE_SHA:<path>" \
     | tee -a "$WORK/merge_target.txt"
 else
-  echo "MERGE TARGET: unavailable -- use git -C $PROJECT_ROOT show $BASE_SHA:<path>" \
+  echo "MERGE TARGET: unavailable -- use git show $BASE_SHA:<path>" \
     | tee "$WORK/merge_target.txt"
 fi
+# steps.json with every key and entry union asks for, empty (_panel.skeleton; SKILL.md Step 2).
+python3 "$SKILLS_ROOT/review-pr/_panel.py" skeleton "$WORK" "$WORK"
 
 echo
 echo "WORK=$WORK"
 # Naming a file that was not written sends the reviewer looking for it.
 echo "artifacts: pr.diff pr_meta.json reviews.jsonl review_comments.json \
 comments.txt how_to_confirm.txt scope.json prior.jsonl base_head.txt rules.txt rules.json rules_expanded.txt \
-applies.txt applies.json symbols.txt merge_target.txt validation_requirement.json validation.txt\
+applies.txt applies.json symbols.txt merge_target.txt validation_requirement.json validation.txt steps.json\
 $([ -f "$WORK/ci/runs.json" ] && printf ' ci/runs.json')\
 $([ -s "$WORK/range_diff.txt" ] && printf ' range_diff.txt')" | tee "$WORK/artifacts.txt"

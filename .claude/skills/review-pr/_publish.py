@@ -188,8 +188,8 @@ def decide(pr, v):
 
 def post(pr, v):
     """Post `v` as one review; -> its URL. With inline comments first; when GitHub
-    refuses that review (a line not in the diff), once more with every finding in the
-    summary."""
+    refuses that review as unprocessable (HTTP 422: a line not in the diff), once more
+    with every finding in the summary; any other failure is not retried."""
     who = gh("user").get("login")
     if not _identity.is_bot(who):
         raise GhError(
@@ -203,6 +203,9 @@ def post(pr, v):
     try:
         return gh(path, "POST", full)["html_url"]
     except GhError as exc:
+        # gh api reports GitHub's status as "(HTTP <code>)".
+        if "HTTP 422" not in str(exc):
+            raise
         print(
             f"  #{pr}: GitHub refused the inline review ({exc}); posting it all in the summary"
         )

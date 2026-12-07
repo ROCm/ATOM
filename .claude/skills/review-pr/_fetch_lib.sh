@@ -102,7 +102,7 @@ print(json.dumps(facts))' "$BASE_SHA" "$HEAD_SHA" "$rc" "${MERGE_SHA:-}" "$merge
     echo "  This PR is already merged, via $MERGE_SHA, and $BASE_SHA is downstream of that merge"
     echo "  commit: merge-target/ is checked out AFTER this PR's own merge, not at its base -- do"
     echo "  not use it to judge what this PR changed. The pre-PR state is the merge commit's"
-    echo "  first parent: git -C $PROJECT_ROOT show ${MERGE_SHA}^:<path>"
+    echo "  first parent: git show ${MERGE_SHA}^:<path>"
   fi
   rm -f "$WORK/merge_tree.out" "$WORK/merge_tree.err"
 }
