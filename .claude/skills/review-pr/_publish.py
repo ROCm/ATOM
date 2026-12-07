@@ -44,7 +44,8 @@ CLAUSE = 110
 
 class GhError(Exception):
     """gh failed; the message is what it said, `status` GitHub's HTTP status (the
-    "status" field of the JSON error body gh api prints), or None when there was none."""
+    "status" field of the JSON error body gh api prints), or None when there was none.
+    """
 
     def __init__(self, message, status=None):
         super().__init__(message)
