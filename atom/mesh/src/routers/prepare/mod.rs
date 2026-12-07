@@ -89,17 +89,31 @@ pub fn prepare_chat_with(
     sent: Option<&serde_json::Map<String, serde_json::Value>>,
     reads_prompt_opener: bool,
 ) -> Result<(GenerationPayload, ResponseContext), Response> {
+    let started = std::time::Instant::now();
     let model_id_str = model_id.as_deref().ok_or_else(|| {
         error!("model_id not set");
         error::internal_error("model_id_not_set", "model_id not set in request")
     })?;
     let tokenizer = lookup_tokenizer(model_id_str, &components.tokenizer_registry)?;
+    // A model with encoder controls renders without a template.
+    let controls = components.chat_controls_of(model_id_str);
+    let rendering = components.model_rendering(model_id_str);
+    if controls.is_none() && rendering.as_ref().is_some_and(|r| r.template.is_none()) {
+        return Err(error::not_implemented(
+            "chat_template_unavailable",
+            format!(
+                "Chats for model {model_id_str} are not served over gRPC: its workers render \
+                 them without a chat template, which atomesh needs. Route its chats to ATOM \
+                 over HTTP; completions are served over gRPC."
+            ),
+        ));
+    }
+    let default_kwargs = rendering.as_ref().map(|r| &r.default_kwargs);
 
     let body_ref = filter_chat_request_by_tool_choice(&req);
-
-    let controls = components.chat_controls_of(model_id_str);
-    let (text, prompt_opener) = chat_render::render_chat(&body_ref, sent, &*tokenizer, controls)
-        .map_err(|e| error::bad_request("process_messages_failed", e))?;
+    let (text, prompt_opener) =
+        chat_render::render_chat(&body_ref, sent, &*tokenizer, controls, default_kwargs)
+            .map_err(|e| error::bad_request("process_messages_failed", e))?;
     let processed = ProcessedMessages {
         text,
         stop_sequences: body_ref.stop.clone(),
@@ -149,6 +163,7 @@ pub fn prepare_chat_with(
         stop_decoder,
         request_id,
         created,
+        started,
         tool_parser_factory: components.tool_parser_factory.clone(),
         reasoning_parser_factory: components.reasoning_parser_factory.clone(),
         configured_tool_parser: components.configured_tool_parser.clone(),
@@ -165,6 +180,7 @@ pub fn prepare_generate(
     model_id: Option<String>,
     components: &AppContext,
 ) -> Result<(GenerationPayload, ResponseContext), Response> {
+    let started = std::time::Instant::now();
     let model_id_str = model_id.as_deref().ok_or_else(|| {
         error!("model_id not set");
         error::internal_error("model_id_not_set", "model_id not set in request")
@@ -204,6 +220,7 @@ pub fn prepare_generate(
         stop_decoder,
         request_id,
         created,
+        started,
         tool_parser_factory: components.tool_parser_factory.clone(),
         reasoning_parser_factory: components.reasoning_parser_factory.clone(),
         configured_tool_parser: components.configured_tool_parser.clone(),

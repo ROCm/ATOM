@@ -13,12 +13,12 @@ from aiter.dist.communication_op import tensor_model_parallel_all_reduce
 from aiter.dist.parallel_state import (
     get_tensor_model_parallel_rank,
     get_tensor_model_parallel_world_size,
-    get_tp_group,
 )
 from aiter.jit.utils.chip_info import get_cu_num, get_gfx_runtime
 from torch import nn
 
 from atom.config import Config, get_current_atom_config
+from atom.distributed.tp_rows import TpRowShard, _pad_rows
 from atom.model_ops.base_attention import LinearAttention
 from atom.model_ops.embed_head import ParallelLMHead, VocabParallelEmbedding
 from atom.model_ops.fused_moe.expert_layout import zero_pad_tail
@@ -826,14 +826,7 @@ class Qwen4ExpLinearAttention(nn.Module):
         return self.out_proj(core_attn_out)
 
 
-def _pad_rows(x: torch.Tensor, missing: int) -> torch.Tensor:
-    """`x` with `missing` zero rows appended on dim 0, for any rank."""
-    if not missing:
-        return x
-    return nn.functional.pad(x, (0, 0) * (x.dim() - 1) + (0, missing))
-
-
-class _SequenceParallel:
+class _SequenceParallel(TpRowShard):
     """Token sharding of the HC residual streams across the TP ranks.
 
     The four-stream residual and its hyper-connections (grouped norm, two
@@ -845,31 +838,36 @@ class _SequenceParallel:
     replace. Rows are padded to a multiple of the TP size; padded rows are
     zero streams and are dropped on gather.
 
+    Without SDMA, both collectives use the group's custom path when
+    `ATOM_USE_CUSTOM_ALL_GATHER` is enabled and its custom communicator is
+    available and aiter's per-tensor eligibility query accepts the input.
+    The queries see contiguous tensors, including the padded rows for
+    reduce-scatter. Ineligible tensors use the group's direct NCCL path.
+
     With `sdma` (`sp_sdma.SdmaCollectives`), the decoder's reduce-scatters
     and all-gathers run on the copy engines, overlapped with the
     hyper-connections between them (`mix_gather`).
     """
 
     def __init__(self, num_tokens: int, tp_size: int, tp_rank: int, sdma=None) -> None:
-        self.num_tokens = num_tokens
-        self.chunk = -(-num_tokens // tp_size)
-        self.pad = self.chunk * tp_size - num_tokens
-        self.start = tp_rank * self.chunk
-        self.group = get_tp_group()
+        super().__init__(num_tokens, tp_size, tp_rank)
+        dc = self.group.device_communicator
+        self.ca = dc.ca_comm if dc is not None else None
+        self.use_custom = (
+            envs.ATOM_USE_CUSTOM_ALL_GATHER
+            and self.ca is not None
+            and not self.ca.disabled
+        )
         self.sdma = sdma if sdma is not None and sdma.fits(self.chunk) else None
         if self.sdma is not None:
             self.sdma_chunks = chunk_count(self.chunk)
 
-    def shard(self, x: torch.Tensor) -> torch.Tensor:
-        """Replicated `[T, ...]` -> this rank's rows (a view unless padded).
-
-        Only the local rows are padded, never the whole replicated tensor."""
-        rows = x[self.start : self.start + self.chunk]
-        return _pad_rows(rows, self.chunk - rows.shape[0])
-
     def gather(self, x: torch.Tensor) -> torch.Tensor:
         """This rank's rows -> all `[T, ...]` rows."""
-        out = self.group.all_gather(x.contiguous(), use_custom=False, dim=0)
+        x = x.contiguous()
+        out = self.group.all_gather(
+            x, use_custom=self.use_custom and self.ca.should_custom_ag(x), dim=0
+        )
         return out[: self.num_tokens] if self.pad else out
 
     def scatter(self, x: torch.Tensor) -> "torch.Tensor | PendingReduceScatter":
@@ -877,8 +875,9 @@ class _SequenceParallel:
         over SDMA a `PendingReduceScatter`, consumed by `mix_gather`."""
         if self.sdma is not None:
             return self.sdma.reduce_scatter(x, self.chunk, self.sdma_chunks)
+        x = _pad_rows(x.contiguous(), self.pad)
         return self.group.reduce_scatter_tensor(
-            _pad_rows(x.contiguous(), self.pad), use_custom=False, dim=0
+            x, use_custom=self.use_custom and self.ca.should_custom_rs(x, 0), dim=0
         )
 
     @staticmethod

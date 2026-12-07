@@ -1,4 +1,6 @@
 # SPDX-License-Identifier: MIT
+# Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026 ATOM Project Contributors
 # The GDN state-index buffers must not carry a previous batch's slots into rows
 # that hold no state.
 #
@@ -12,8 +14,9 @@ from types import SimpleNamespace
 
 import numpy as np
 import pytest
+from conftest import require_gpu_stack
 
-pytest.importorskip("aiter", reason="needs the AITER GPU kernel library")
+require_gpu_stack(reason="needs the AITER GPU kernel library")
 
 from atom.model_ops.attentions.gdn_attn import (
     PAD_SLOT_ID,

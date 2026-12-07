@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026 ATOM Project Contributors
 """The deployments GLM-5.2 mono serves, and why any other is refused.
 
 The kernels themselves live in ``atom/models/glm52/mono/kernels`` and are built
@@ -200,7 +201,7 @@ def model_geometry_refusal(hf_config, shard, tp_size: int) -> str | None:
     # its best two experts, keeps the best `topk_group` groups and zeroes every
     # expert outside them before taking the top-k (aiter `ops/topk.py`).
     # `route_top8` (`kernels/kernel.py`) is a plain global top-8 over all
-    # N_EXPERTS: `wave_umax_dpp` reduces across every lane and there is no group
+    # N_EXPERTS: `lane_max` reduces across every lane and there is no group
     # structure in it anywhere.
     #
     # The two agree only where the masking is a no-op. With every group kept,

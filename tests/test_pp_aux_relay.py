@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2024-2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2024-2026 ATOM Project Contributors
 
 """Which PP stage owns which aux tap, and what each stage hooks.
 
@@ -13,8 +14,10 @@ from unittest import mock
 
 import pytest
 import torch
+from conftest import require_gpu_stack
 from torch import nn
 
+require_gpu_stack(reason="requires AITER to import the drafter chain")
 pytest.importorskip(
     "atom.spec_decode.pp_aux_relay",
     reason="requires AITER to import the drafter chain",

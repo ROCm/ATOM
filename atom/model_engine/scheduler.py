@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2024-2025, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2024-2025 ATOM Project Contributors
 
 """
 Scheduling logic for batching prefill and decode requests.
@@ -2837,6 +2838,9 @@ class Scheduler:
                 # decode batch -- partials plus waiting heads up to free slots
                 admittable_requests=self._partial_prefill_count
                 + min(len(self.waiting), free_slots),
+                # the partials in waiting_requests: the backlog flag counts
+                # only the fresh requests beyond them
+                partial_requests=self._partial_prefill_count,
                 # read by the delayer's initial ramp only
                 free_slots=free_slots,
                 probe=functools.partial(self._prefill_probe, limits, found),
@@ -3148,6 +3152,13 @@ class Scheduler:
                 and num_cached_blocks > 0
                 and self._lower_hbm_hit_for_tier(seq, hbm_probe)
             ):
+                num_cached_blocks = hbm_probe.num_cached_blocks
+            if needs_remote_load and num_cached_blocks > 0:
+                # Before the budget and `pd_admission`: a receive that rewrites
+                # part of the hit takes private pages for it.
+                if not self._lower_hbm_hit_for_receive(seq, hbm_probe):
+                    self.waiting.appendleft(seq)
+                    break
                 num_cached_blocks = hbm_probe.num_cached_blocks
             if (
                 seq.replay_kv_load
@@ -3857,8 +3868,9 @@ class Scheduler:
     ) -> None:
         """Tell the connector how many tokens this step's forward computes.
 
-        Lets lmcache_mp emit a prefill chunk's save in the step that computes
-        it (`note_scheduled_tokens`); other connectors do not define it.
+        lmcache_mp emits a chunk's save in the step that computes it. Mooncake
+        publishes an early handoff only at the first positive prefill commit;
+        MultiConnector forwards this callback to its participating connectors.
         """
         note = getattr(self.kv_connector, "note_scheduled_tokens", None)
         if callable(note):
@@ -3873,7 +3885,8 @@ class Scheduler:
         tracing.prefill_complete(seq)
 
     def _finish_rejected_waiting(self, seq: Sequence, reason: str = "aborted") -> None:
-        """Finish an aborted or unschedulable waiting request.
+        """Finish a waiting request that is aborted, unschedulable or ended by
+        the server (`abort_waiting`).
 
         A preempted request may already have run before this rejection.
         """
@@ -3938,6 +3951,17 @@ class Scheduler:
                 return True
         return False
 
+    def abort_waiting(self, reason: str) -> int:
+        """Finish every waiting request as ``reason``; how many. After
+        `preempt_running` those are every request the scheduler has."""
+        ended = 0
+        while self.waiting:
+            seq = self.waiting.popleft()
+            seq.status = SequenceStatus.ABORTED
+            self._finish_rejected_waiting(seq, reason)
+            ended += 1
+        return ended
+
     def _abort_failed_remote_receive(self, req_id) -> None:
         """End a request whose P/D KV receive failed, as aborted.
 
@@ -3945,7 +3969,8 @@ class Scheduler:
         not turn into a potentially unbounded local prefill. This also applies
         to chunked admission timeouts. The connector reports failure only after
         all expected writers finish and the failed-write safety hold elapses
-        (``ATOM_PD_FAILED_WRITE_HOLD_S``), so the reservation can now be freed.
+        (``ATOM_PD_FAILED_WRITE_HOLD_S``), unless every failed producer rank
+        reported it never started writing (Mooncake), so the reservation can now be freed.
         Offload load failures (``failed_loading``) still resume local prefill.
         """
         seq = next(
@@ -4078,6 +4103,24 @@ class Scheduler:
             int(conn.chunk_size),
             int(conn.held_tier_hit(seq)),
         )
+
+    def _lower_hbm_hit_for_receive(self, seq: Sequence, probe: AdmissionProbe) -> bool:
+        """Lower a P/D receive's HBM hit to the prefix the receive keeps
+        (`pd_receive_block_offset`), charging the hit blocks past it that
+        other requests hold as new ones (`BlockManager.lower_hit_to_receive`),
+        so admission and `pd_admission` see the pages the receive really takes.
+        `allocate` then claims only the kept prefix. False when the lowered
+        demand no longer fits beside the decode reserve: the caller waits."""
+        conn = self.kv_connector
+        if conn is None or probe.num_cached_blocks <= 0:
+            return True
+        bm = self.block_manager
+        keep = conn.pd_receive_block_offset(
+            seq, bm.num_pool_blocks(len(seq)), probe.num_cached_blocks
+        )
+        if keep is None:
+            return True
+        return bm.lower_hit_to_receive(probe, keep)
 
     def _admission_probe(
         self, seq: Sequence
@@ -5799,6 +5842,9 @@ class Scheduler:
         # spec, the one-step lag slot).
         num_placeholder = self.mtp_k + 1
 
+        # Once a step, not once a sequence: the per-sequence f-string below
+        # would be built every step whether or not DEBUG is on.
+        debug = logger.isEnabledFor(logging.DEBUG)
         for seq in self.running:
             error = fwd_output.constraint_errors.get(seq.id)
             if error is not None:
@@ -6179,10 +6225,11 @@ class Scheduler:
                     logger.debug("KV transfer output present in stream output.")
 
                 stream_outputs.append((seq.id, request_output))
-                logger.debug(
-                    f"Scheduler: Created stream output for seq_id={seq.id}, "
-                    f"tokens={new_tokens}, finished={leave_reason is not None}"
-                )
+                if debug:
+                    logger.debug(
+                        f"Scheduler: Created stream output for seq_id={seq.id}, "
+                        f"tokens={new_tokens}, finished={leave_reason is not None}"
+                    )
 
             if leave_reason is not None:
                 # logger.info(
@@ -6482,7 +6529,9 @@ class Scheduler:
         # the KV that arrived from the producer.
         if kv_events:
             remote_hashes: list[int] = []
-            remote_tokens: list[int] = []
+            # An array, as the blocks' tokens are, which `event_encoder`
+            # writes (packed from `_PACK_MIN_TOKENS` tokens on).
+            remote_tokens = new_token_ids()
             parent_block_hash: int | None = None
             prev_hash: int | None = None
             first_remote_index: int | None = None

@@ -328,6 +328,11 @@ which ships the routed experts as MXFP4.
   `MiniMax-M3 mono: attention linears ptpc FP8, shared expert fused (MXFP4, a8w4)` (or
   `... shared expert MXFP8 MLP`); `ATOM_MONO_ENABLE=0` turns mono off.
 
+- **Pull all-reduce + Gemma RMSNorm (on by default here).** At `-tp 4` on gfx950, ATOM sets
+  `AITER_FLY_AR_PULL=1` in each model runner, so AITER's FlyDSL pull all-reduce replaces the
+  decode all-reduce + residual add + Gemma RMSNorm (a debug log says so). An explicit
+  `AITER_FLY_AR_PULL=0` turns it off.
+
 **Environment.** Measured on 4xMI355X in `rocm/atom-dev:minimax-m31-flash`
 (`rocm/atom-dev:nightly_202610181506` with these MiniMax-M3.1 changes):
 
@@ -465,6 +470,10 @@ How ATOM runs it:
 - The draft's KV is a sibling pool with the target's page layout (5 layers, FP8 KV like the
   target). Each target forward writes the context K/V rows for the tokens it processed; the
   block attends that context plus its own K/V.
+- With `--dspark-config '{"draft_window_state": true}'` the draft keeps only its 4,096-row
+  window: one ring of 33 128-token entries per request, held as per-request state
+  (`atom/spec_decode/draft_window_state.py`), which frees the draft's 16.5% of every KV block
+  at TP4. See [DSpark](DSpark.md) for its cost and refusals.
 - The target layers' outputs are tapped with forward hooks (all-reduced across TP, plus the
   residual). Mono decode, which replaces those layers, writes the same taps from its own
   layer outputs, so it serves DSpark too (fixed blocks: not `confidence_schedule` or ragged).
@@ -476,7 +485,9 @@ How ATOM runs it:
   token (the per-row decode the target's sparse layers use), through page tables built outside
   the graph in pre-allocated buffers. The block pass therefore has fixed shapes and is
   CUDA-graph captured for every batch size up to `--max-num-seqs`. The per-row decode takes one
-  KV head per rank, so DSpark needs TP ≥ 4 (the draft has 4 KV heads) and refuses smaller TP.
+  KV head a row; a rank that holds several decodes each block position as a row per KV head. DSpark
+  runs at any TP that divides the draft's 64 attention heads: TP1 holds all 4 of its KV heads on
+  the rank (e.g. under DP + EP), TP2 two, TP ≥ 4 one.
 
 ## PD Disaggregation
 

@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026 ATOM Project Contributors
 
 import ast
 import re
@@ -10,6 +11,7 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
+from conftest import require_gpu_stack
 
 from atom.models.glm52.mono.config import native_config as glm52_native_config
 from atom.models.glm52.mono.kernels import layout as glm_layout
@@ -43,9 +45,10 @@ def _mono_module(name):
 def _glm_mono_module():
     # `mono.dispatch` reaches `mono.runner`, which imports `model_ops.
     # attention_mla` and so Triton. `stubbed_aiter` covers AITER but not
-    # Triton, and the only automated gate for tests/ is CPU-only, so this
-    # skips there and runs wherever the GPU toolchain is present.
-    pytest.importorskip("triton", reason="mono.runner imports attention_mla")
+    # Triton, whose kernels in attention_mla probe the GPU arch at import, so
+    # this skips on the CPU-only gate and on a host without a GPU, and runs
+    # wherever the GPU toolchain and a GPU are present.
+    require_gpu_stack("triton", reason="mono.runner imports attention_mla")
     return _mono_module("atom.models.glm52.mono.dispatch")
 
 
@@ -62,7 +65,7 @@ def _glm_mono_weights_module():
 
 
 def _glm_mono_runner_module():
-    pytest.importorskip("triton", reason="mono.runner imports attention_mla")
+    require_gpu_stack("triton", reason="mono.runner imports attention_mla")
     return _mono_module("atom.models.glm52.mono.runner")
 
 
@@ -1296,6 +1299,70 @@ def test_glm_kernel_routes_every_rope_load_through_the_dtype_switch():
             assert f"{loader}(_rsrc({table})" not in kernel
         assert len(re.findall(rf"ld_rope\(\s*_rsrc\({table}\)", kernel)) == 3
     assert 'if const_expr(rope_dtype == "bf16"):' in kernel
+
+
+def test_glm_down_index_form_follows_units_a_wave():
+    """The routed down keeps main's vector unit indices where a wave owns whole
+    samples or walks at most ``DOWN_VECTOR_INDEX_UNITS`` units, and takes them on
+    scalars past it (where the vector copies, held across the tile loop, spill)."""
+    tp4, tp8 = glm5_tp_config(4).inter, GLM5_CONFIG.inter
+    units = {
+        (tp, s): glm_layout.down_units_per_wave(s, inter, True)
+        for tp, inter in ((4, tp4), (8, tp8))
+        for s in (1, 2, 5, 6, 10)
+    }
+    assert units == {
+        (4, 1): 9, (4, 2): 18, (4, 5): 45, (4, 6): 54, (4, 10): 90,
+        (8, 1): 5, (8, 2): 9, (8, 5): 23, (8, 6): 27, (8, 10): 45,
+    }  # fmt: skip
+    vector = {
+        (tp, s): glm_layout.down_index_vector(s, inter, True)
+        for tp, inter in ((4, tp4), (8, tp8))
+        for s in (1, 2, 4, 5, 6, 8, 10, 12)
+    }
+    scalar = {key for key, is_vector in vector.items() if not is_vector}
+    assert scalar == {(4, 5), (4, 6), (4, 10), (8, 10)}
+    for s in (4, 8, 12):
+        assert glm_layout.down_shared_hoisted(s, True)
+        assert not glm_layout.down_shared_hoisted(s, True, dn_shared_hoist=False)
+
+
+def test_glm_qkv_prefetch_first_within_its_vgpr_budget():
+    """The input projection issues its weights before the input norm up to
+    ``qkv_sample_tile`` samples, unless the weights and the held x exceed
+    ``QKV_PREFETCH_FIRST_VGPRS`` (the BF16-row attention at six samples)."""
+
+    def first(samples, bf16_rows):
+        return glm_layout.qkv_prefetch_first(samples, bf16_rows, 1 if bf16_rows else 2)
+
+    assert [s for s in range(1, 13) if first(s, False)] == [1, 2, 3, 4, 5, 6]
+    assert [s for s in range(1, 13) if first(s, True)] == [1, 2, 3, 4, 5]
+    assert (
+        glm_layout.qkv_prefetch_vgprs(5, True, 1) <= glm_layout.QKV_PREFETCH_FIRST_VGPRS
+    )
+    assert (
+        glm_layout.qkv_prefetch_vgprs(6, True, 1) > glm_layout.QKV_PREFETCH_FIRST_VGPRS
+    )
+    assert (
+        glm_layout.qkv_prefetch_vgprs(6, False, 2)
+        <= glm_layout.QKV_PREFETCH_FIRST_VGPRS
+    )
+
+
+def test_glm_q_b_and_o_staging_words():
+    """q_b's and o's staged activations, the X region's terms: an FP8 byte a
+    value under PTPC, a BF16 pair a word otherwise."""
+    heads = glm5_tp_config(4).local_heads
+    for samples in (1, 6, 12):
+        for ptpc, per_word in ((True, 4), (False, 2)):
+            assert (
+                glm_layout.q_b_stage_words(samples, ptpc) * per_word
+                == samples * glm_layout.Q_LORA
+            )
+            assert (
+                glm_layout.o_stage_words(samples, heads, ptpc) * per_word
+                == samples * heads * glm_layout.V_DIM
+            )
 
 
 def test_glm_mono_kernel_is_always_built_for_atom_bf16_rope_tables():
