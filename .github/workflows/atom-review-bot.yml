@@ -29,6 +29,7 @@ permissions:
   pull-requests: read     # fetch.sh reads the PR via `gh pr view`/`gh pr diff` and its
                           # review comments via `gh api .../pulls/<n>/comments`. Posting
                           # is the bot's own token (ATOM_BOT_TOKEN).
+  actions: read           # fetch.sh reads the head's CI runs (`gh run list`, `gh run view --log-failed`).
 
 concurrency:
   # Serialize repeated triggers on the same PR; do not cancel an in-flight review.
@@ -131,10 +132,21 @@ jobs:
         # TERM), which is then run_one.sh's, and it ends its agents (_on_signal).
         run: exec bash "${{ steps.rl.outputs.dir }}/run_one.sh" "$PR" "$GITHUB_REPOSITORY"
 
+      # The bot's token runs no file the review step could have changed: _publish.py
+      # from a fresh checkout of the same trusted ref, reading the review's reports/ alone.
+      - name: Checkout the publisher (trusted, fresh)
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          path: publisher
+          persist-credentials: false
+
       - name: Post the review (as the bot)
+        working-directory: publisher
         env:
           GH_TOKEN: ${{ secrets.ATOM_BOT_TOKEN }}
-        run: python3 "${{ steps.rl.outputs.dir }}/_publish.py" "$PR" --post
+        run: |
+          cp -R "${{ steps.rl.outputs.dir }}/reports" .claude/skills/review-pr/
+          python3 .claude/skills/review-pr/_publish.py "$PR" --post
 
       - name: Say on the PR that the review failed
         if: failure() || cancelled()
