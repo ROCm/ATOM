@@ -148,6 +148,7 @@ from atom.model_ops.verify_ids import IdVerifiers
 from atom.models.registry import mono_decode_installers
 from atom.mono.lm_head.serves import deployment_refusal as mono_head_refusal
 from atom.mono.runtime.step_override import StepOverrideModel
+from atom.profiler import ProfilerSession
 from atom.sampling_params import RequiredChannel
 from atom.spec_decode.drafter import Drafter
 from atom.spec_decode.pp_aux_relay import PPAuxRelay
@@ -945,6 +946,7 @@ class ModelRunner:
         self.profiler = None
         self.profiler_dir = None
         dp_rank_local = config.parallel_config.data_parallel_rank_local or 0
+        self.profiler_dp_rank = dp_rank_local
         if dp_rank_local > 0 or config.parallel_config.data_parallel_size > 1:
             self.rank_name = f"dp{dp_rank_local}_tp{rank}"
         else:
@@ -1389,7 +1391,9 @@ class ModelRunner:
             torch.cuda.empty_cache()
         return True
 
-    def start_profiler(self, trace_name: str | None = None):
+    def start_profiler(
+        self, trace_name: str | None = None, capture_id: str | None = None
+    ):
         """
         Start profiling for this rank.
 
@@ -1414,59 +1418,27 @@ class ModelRunner:
                 )
             if worker_name == "capture_graph" and safe_model_name:
                 worker_name = f"{worker_name}_{safe_model_name}"
-            output_prefix = os.path.join(self.profiler_dir, worker_name)
-
-            def _on_trace_ready(prof):
-                import gzip as _gzip
-
-                # Use a short human-readable timestamp in file name.
-                ts = time.strftime("%Y%m%d_%H%M%S", time.localtime())
-                ms = int((time.time() % 1) * 1000)
-                output_path = f"{output_prefix}_ts_{ts}_{ms:03d}.pt.trace.json.gz"
-                tmp_json_path = output_path[:-3]
-                try:
-                    t0 = time.monotonic()
-                    prof.export_chrome_trace(tmp_json_path)
-                    # Chunked gzip: read 64 MB at a time to avoid loading
-                    # the entire JSON (~30 GB) into memory at once. Level 3,
-                    # not the default 9, since stop_profile waits for it: on
-                    # a PP8 stage trace it is ~6x faster, for a file ~25% larger.
-                    with (
-                        open(tmp_json_path, "rb") as src,
-                        _gzip.open(output_path, "wb", compresslevel=3) as dst,
-                    ):
-                        while chunk := src.read(64 * 1024 * 1024):
-                            dst.write(chunk)
-                    os.remove(tmp_json_path)
-                    sz = os.path.getsize(output_path)
-                    logger.info(
-                        "Rank %d: trace exported to %s (%.1f MB, %.1fs)",
-                        self.rank,
-                        output_path,
-                        sz / 1e6,
-                        time.monotonic() - t0,
-                    )
-                except Exception:
-                    logger.exception(
-                        "Rank %d: failed to export trace to %s",
-                        self.rank,
-                        output_path,
-                    )
-                    for p in (tmp_json_path, output_path):
-                        if os.path.exists(p):
-                            os.remove(p)
-
-            self.profiler = torch_profiler.profile(
-                activities=[
+            session = ProfilerSession(
+                self.profiler_dir,
+                worker_name,
+                [
                     torch_profiler.ProfilerActivity.CPU,
                     torch_profiler.ProfilerActivity.CUDA,
                 ],
+                role="runner",
+                dp_rank=self.profiler_dp_rank,
+                tp_rank=self.rank,
+                pp_rank=(
+                    self.config.parallel_config.pipeline_parallel_rank
+                    if self.config.pipeline_parallel_size > 1
+                    else None
+                ),
                 record_shapes=record_shapes,
                 with_stack=with_stack,
                 profile_memory=profile_memory,
-                on_trace_ready=_on_trace_ready,
             )
-            self.profiler.__enter__()
+            session.start(capture_id)
+            self.profiler = session
             logger.info(
                 "Rank %d: profiler started "
                 "(record_shapes=%s, with_stack=%s, profile_memory=%s, dir=%s)",
@@ -1489,9 +1461,7 @@ class ModelRunner:
         t0 = time.monotonic()
         logger.info("Rank %d: stopping profiler...", self.rank)
         try:
-            self.profiler.__exit__(None, None, None)
-        except Exception:
-            logger.exception("Rank %d: profiler stop failed", self.rank)
+            self.profiler.stop()
         finally:
             self.profiler = None
         elapsed = round(time.monotonic() - t0, 1)

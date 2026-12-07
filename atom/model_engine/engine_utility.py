@@ -26,6 +26,7 @@ from atom.model_engine.collective_rpc import (
     checked_timeout,
 )
 from atom.model_engine.sequence import BlockTable, SequenceStatus
+from atom.profiler import ProfilerSession
 from atom.utils import envs
 
 logger = logging.getLogger("atom")
@@ -236,11 +237,13 @@ class EngineUtilityHandler:
         label: str = "Engine Core",
         scheduler=None,
         unavailable: dict[str, str] | None = None,
+        profiler_session: ProfilerSession | None = None,
     ):
         self.runner_mgr = runner_mgr
         self.output_queue = _ReplyQueue(output_queue)
         self.label = label
         self.scheduler = scheduler
+        self.profiler_session = profiler_session
         # Set by process_queue to the engine whose queue it drains.
         self.engine = None
         self._weight_sync_in_progress = False
@@ -1160,7 +1163,22 @@ class EngineUtilityHandler:
     # ------------------------------------------------------------------
 
     def _handle_start_profile(self, args: dict):
-        result = self.runner_mgr.call_func("start_profiler", wait_out=True)
+        session = self.profiler_session
+        runner_args = ()
+        if session is not None:
+            capture_id = session.capture_id or uuid.uuid4().hex
+            session.start(capture_id)
+            runner_args = (None, capture_id)
+        try:
+            result = self.runner_mgr.call_func(
+                "start_profiler", *runner_args, wait_out=True
+            )
+        except BaseException:
+            if session is not None:
+                session.stop()
+            if self.scheduler is not None:
+                self.scheduler.profile_active = False
+            raise
         # Flip the scheduler flag so per-iteration detailed aggregates
         # (compute_detailed_aggregates) are emitted while profiling is active.
         if self.scheduler is not None:
@@ -1172,9 +1190,18 @@ class EngineUtilityHandler:
 
     def _handle_stop_profile(self, args: dict):
         logger.info(f"{self.label}: stopping profiler...")
-        result = self.runner_mgr.call_func("stop_profiler", wait_out=True)
-        if self.scheduler is not None:
-            self.scheduler.profile_active = False
+        session = self.profiler_session
+        try:
+            result = self.runner_mgr.call_func("stop_profiler", wait_out=True)
+        finally:
+            if self.scheduler is not None:
+                self.scheduler.profile_active = False
+            engine_trace = session.stop() if session is not None else None
+        if session is not None and isinstance(result, dict):
+            result = {
+                **result,
+                "engine_trace": str(engine_trace) if engine_trace is not None else None,
+            }
         logger.info(f"{self.label}: profiler stopped, result={result}")
         self.output_queue.put_nowait(
             ("UTILITY_RESPONSE", {"cmd": "stop_profile", "result": result})

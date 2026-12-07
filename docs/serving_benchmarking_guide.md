@@ -810,6 +810,30 @@ The server must be started with `--torch-profiler-dir` or with
 `ATOM_TORCH_PROFILER_DIR` set for these endpoints to produce traces.
 For large traces, set `ATOM_PROFILER_TIMEOUT` higher before starting the server.
 
+### EngineCore and ModelRunner timeline
+
+ATOM's native EngineCore records CPU phases alongside the existing ModelRunner
+CPU and GPU traces. The stop response includes the EngineCore file as
+`engine_trace` for each profiled engine. With `ATOM_DP_SYNC_INTERVAL` above
+one, engines handle the control commands on synchronization rounds. Compare
+time ranges inside the capture when aligning multiple DP ranks.
+
+Run the merger on a directory containing the traces and their `.clock.json`
+sidecars, then open the generated JSON in Perfetto. In a TP group, allow the
+other Runner ranks to finish exporting after TP rank 0 replies.
+
+```bash
+python tools/merge_engine_runner_traces.py ./profiler_traces --summary
+```
+
+The merger writes one timeline per capture and DP rank, with a track group for
+EngineCore and each same-host ModelRunner. Add `--window START_MS LENGTH_MS`
+to crop relative to the EngineCore start anchor. The optional summary measures
+each interval from one completed forward step to the next. GPU idle time uses
+the union of observed kernels, GPU copies, and GPU memory sets across its
+runners. Phase overlaps are inclusive. RPC wait includes worker execution and
+synchronization alongside IPC.
+
 ### Programmatic profiling
 
 ```python

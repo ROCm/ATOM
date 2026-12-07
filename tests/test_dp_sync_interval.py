@@ -11,6 +11,7 @@ with the other engines' (`EngineUtilityHandler._together_on_every_rank`).
 import ast
 import queue
 import threading
+from contextlib import nullcontext
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -63,6 +64,7 @@ class _Group:
 
 
 def _loop_methods(scope):
+    scope["span"] = lambda _: nullcontext()
     cls = next(
         node
         for node in ast.parse(SOURCE.read_text(encoding="utf-8")).body

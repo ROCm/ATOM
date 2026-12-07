@@ -401,6 +401,7 @@ def test_engine_initializes_tracing_before_ready(monkeypatch):
         disagg_is_decode=False,
         pipeline_parallel_size=1,
         kv_transfer_config=None,
+        torch_profiler_dir=None,
     )
     core = cls(config, "unused", "unused")
     assert failure_callbacks == [core._send_engine_dead]

@@ -8,6 +8,7 @@ import queue
 import threading
 import time
 from contextlib import ExitStack
+from pathlib import Path
 
 import torch
 import zmq
@@ -43,6 +44,7 @@ from atom.model_engine.sequence import (
 )
 from atom.model_engine.state_runtime import StateRuntime
 from atom.observability import tracing
+from atom.profiler import ProfilerSession, span
 from atom.structured_output import is_structured
 from atom.utils import (
     engine_process_name,
@@ -338,12 +340,34 @@ class EngineCore:
             # Physical: one output per launched worker, else this waits forever.
             self.kv_aggregator = KVOutputAggregator(world_size=config.tp_world_size)
 
+        profiler_session = None
+        if config.torch_profiler_dir is not None:
+            parallel = config.parallel_config
+            dp_rank = parallel.data_parallel_rank_local or 0
+            pp_rank = (
+                parallel.pipeline_parallel_rank
+                if config.pipeline_parallel_size > 1
+                else None
+            )
+            rank_name = f"dp{dp_rank}_engine"
+            if pp_rank is not None:
+                rank_name = f"pp{pp_rank}_{rank_name}"
+            profiler_session = ProfilerSession(
+                Path(config.torch_profiler_dir) / rank_name,
+                "engine",
+                [torch.profiler.ProfilerActivity.CPU],
+                role="engine",
+                dp_rank=dp_rank,
+                pp_rank=pp_rank,
+                expected_runners=self.runner_mgr.local_proc_num,
+            )
         self.utility_handler = EngineUtilityHandler(
             self.runner_mgr,
             self.output_queue,
             label=self.label,
             scheduler=self.scheduler,
             unavailable=unavailable,
+            profiler_session=profiler_session,
         )
         self._weight_syncs_unavailable = unavailable
 
@@ -662,13 +686,16 @@ class EngineCore:
         next_metrics_push = 0.0
         try:
             while True:
-                self.utility_handler.process_queue(self.utility_queue, self)
+                with span("ATOM::engine/utility"):
+                    self.utility_handler.process_queue(self.utility_queue, self)
                 now = time.monotonic()
                 if now >= next_metrics_push:
                     next_metrics_push = now + metrics_interval
-                    self.utility_handler.push_metrics()
+                    with span("ATOM::engine/push_metrics"):
+                        self.utility_handler.push_metrics()
                 self.scheduler.heartbeat_throughput(now)
-                shutdown = shutdown or self.pull_and_process_input_queue()
+                with span("ATOM::engine/ingest"):
+                    shutdown = shutdown or self.pull_and_process_input_queue()
                 if shutdown:
                     break
                 if self._is_engine_held():
@@ -684,7 +711,9 @@ class EngineCore:
                     # save and while decode spins for PrefillDone, and no
                     # forward runs in either. `now` was read before the
                     # forward, so the forward's own time stays in the window.
-                    if self._process_engine_step():
+                    with span("ATOM::engine/step"):
+                        executed = self._process_engine_step()
+                    if executed:
                         self.scheduler.engine_stats.note_busy(now)
                         self.scheduler.engine_stats.bump_step()
                     else:
@@ -693,9 +722,11 @@ class EngineCore:
                 else:
                     self.scheduler.engine_stats.note_idle(now)
                     if self.has_pending_kv_work():
-                        self._advance_idle_kv_transfer()
+                        with span("ATOM::engine/idle_drain"):
+                            self._advance_idle_kv_transfer()
                     else:
-                        self._wait_for_input()
+                        with span("ATOM::engine/idle_wait"):
+                            self._wait_for_input()
                     yield_gil()
         finally:
             try:
@@ -722,7 +753,8 @@ class EngineCore:
             # Swallow publisher errors so they cannot mask an exception from
             # the step itself.
             try:
-                self.scheduler.publish_kv_events()
+                with span("ATOM::engine/publish_kv_events"):
+                    self.scheduler.publish_kv_events()
             except Exception:
                 logger.exception("KV event publish after engine step failed")
 
@@ -745,7 +777,8 @@ class EngineCore:
             self._wake_event.clear()
         for hook in self.step_hooks:
             hook.before_schedule()
-        result = self.scheduler.schedule()
+        with span("ATOM::engine/schedule"):
+            result = self.scheduler.schedule()
 
         # Surface admit-rejected seqs (those `_unschedulable_reason` flags in
         # the scheduler) through the same finished-seq path as normal seqs.
@@ -770,20 +803,23 @@ class EngineCore:
         if self.kv_transfer_enabled and connector_metadata_has_work(
             scheduled_batch.connector_meta_output
         ):
-            self.runner_mgr.call_func(
-                "process_kvconnector_output", scheduled_batch.connector_meta_output
-            )
+            with span("ATOM::engine/kv_dispatch"):
+                self.runner_mgr.call_func(
+                    "process_kvconnector_output", scheduled_batch.connector_meta_output
+                )
 
         # Run the model forward pass if there are actual sequences
         has_seqs = len(scheduled_batch.req_ids) > 0
         if has_seqs:
-            self.scheduler.compute_detailed_aggregates(scheduled_batch, seqs)
-            tracing.record_forward(scheduled_batch, seqs)
-            self.scheduler.metrics.record_forward(scheduled_batch, seqs)
+            with span("ATOM::engine/record_forward"):
+                self.scheduler.compute_detailed_aggregates(scheduled_batch, seqs)
+                tracing.record_forward(scheduled_batch, seqs)
+                self.scheduler.metrics.record_forward(scheduled_batch, seqs)
             fwd_start = time.monotonic()
-            fwd_out = self.runner_mgr.call_func(
-                "forward", scheduled_batch, wait_out=True
-            )
+            with span("ATOM::engine/runner_forward"):
+                fwd_out = self.runner_mgr.call_func(
+                    "forward", scheduled_batch, wait_out=True
+                )
             for hook in self.step_hooks:
                 hook.on_forward_done(time.monotonic() - fwd_start)
             if (
@@ -799,7 +835,8 @@ class EngineCore:
                 )
 
         # Aggregate KV transfer status from all workers (only when PD disaggregation is active)
-        kv_progress = self._poll_kv_transfer_progress()
+        with span("ATOM::engine/kv_progress"):
+            kv_progress = self._poll_kv_transfer_progress()
 
         if not has_seqs:
             logger.debug("%s: Empty scheduled batch, skipping postprocess", self.label)
@@ -824,31 +861,32 @@ class EngineCore:
             self._wake_event.wait(IDLE_WAIT_S)
 
     def _postprocess(self, seqs, fwd_out, batch):
-        if self._report_backlog:
-            # Ahead of this step's outputs, which complete or release placements.
-            flush_dp_reuse(self.scheduler, self.output_queue)
-        # Pass stream_output_queue to postprocess for streaming callbacks
-        finished_seqs = self.scheduler.postprocess(
-            seqs,
-            fwd_out,
-            stream_output_queue=self.stream_output_queue,
-            batch=batch,
-        )
+        with span("ATOM::engine/postprocess"):
+            if self._report_backlog:
+                # Ahead of this step's outputs, which complete or release placements.
+                flush_dp_reuse(self.scheduler, self.output_queue)
+            # Pass stream_output_queue to postprocess for streaming callbacks
+            finished_seqs = self.scheduler.postprocess(
+                seqs,
+                fwd_out,
+                stream_output_queue=self.stream_output_queue,
+                batch=batch,
+            )
 
-        # Send stream outputs to main process via output_queue
-        try:
-            while not self.stream_output_queue.empty():
-                stream_outputs = self.stream_output_queue.get_nowait()
-                # Send stream outputs as intermediate results
-                self.output_queue.put_nowait(("STREAM", stream_outputs))
-        except queue.Empty:
-            pass
+            # Send stream outputs to main process via output_queue
+            try:
+                while not self.stream_output_queue.empty():
+                    stream_outputs = self.stream_output_queue.get_nowait()
+                    # Send stream outputs as intermediate results
+                    self.output_queue.put_nowait(("STREAM", stream_outputs))
+            except queue.Empty:
+                pass
 
-        if finished_seqs:
-            self._release_request_resources(finished_seqs)
-            self.output_queue.put_nowait(finished_seqs)
-        # A chance for the sender before a switch interval (`yield_gil`).
-        yield_gil()
+            if finished_seqs:
+                self._release_request_resources(finished_seqs)
+                self.output_queue.put_nowait(finished_seqs)
+            # A chance for the sender before a switch interval (`yield_gil`).
+            yield_gil()
 
     def has_pending_kv_work(self) -> bool:
         """True while KV transfer work outlives the scheduler queues.
@@ -1318,15 +1356,19 @@ class DPEngineCoreProc(EngineCore):
                     # Utility commands can hold the engine (offload, weight
                     # sync, pause). Applying them only on rounds that sync lets
                     # every rank see a hold before its next forward.
-                    self.utility_handler.process_queue(self.utility_queue, self)
+                    with span("ATOM::engine/utility"):
+                        self.utility_handler.process_queue(self.utility_queue, self)
                 now = time.monotonic()
                 if now >= next_metrics_push:
                     next_metrics_push = now + metrics_interval
-                    self.utility_handler.push_metrics()
+                    with span("ATOM::engine/push_metrics"):
+                        self.utility_handler.push_metrics()
                 self.scheduler.heartbeat_throughput(now)
-                shutdown = shutdown or self.pull_and_process_input_queue()
+                with span("ATOM::engine/ingest"):
+                    shutdown = shutdown or self.pull_and_process_input_queue()
                 if self._report_backlog:
-                    self._report_prefill_backlog(time.monotonic())
+                    with span("ATOM::engine/report_backlog"):
+                        self._report_prefill_backlog(time.monotonic())
                 local_held = (
                     self._is_rl_weights_offloaded
                     or self._weight_sync_fenced
@@ -1343,28 +1385,31 @@ class DPEngineCoreProc(EngineCore):
                     # (`has_forward_work`); the idle drain below advances the
                     # rest. Only on rounds that sync, so a skipped round sends
                     # no lookups and starts no defer windows.
-                    if not idle_when_blocked:
-                        local_unfinished = (
-                            not self.scheduler.is_finished() and not local_held
+                    with span("ATOM::engine/dp_vote"):
+                        if not idle_when_blocked:
+                            local_unfinished = (
+                                not self.scheduler.is_finished() and not local_held
+                            )
+                            local_hidden = False
+                        elif local_held:
+                            # Held first: a held rank runs no pass, so it must not
+                            # send lookups or start their defer windows.
+                            local_unfinished = local_hidden = False
+                        else:
+                            local_unfinished = self.scheduler.has_forward_work()
+                            # Work this narrower vote hides (blocked requests,
+                            # deferred frees), reduced with the vote; see the
+                            # shutdown exit below.
+                            local_hidden = (
+                                not local_unfinished
+                                and not self.scheduler.is_finished()
+                            )
+                    with span("ATOM::engine/dp_sync"):
+                        global_has_unfinished, global_shutdown, global_held = (
+                            self._sync_dp_state(
+                                local_unfinished, shutdown, local_held, local_hidden
+                            )
                         )
-                        local_hidden = False
-                    elif local_held:
-                        # Held first: a held rank runs no pass, so it must not
-                        # send lookups or start their defer windows.
-                        local_unfinished = local_hidden = False
-                    else:
-                        local_unfinished = self.scheduler.has_forward_work()
-                        # Work this narrower vote hides (blocked requests,
-                        # deferred frees), reduced with the vote; see the
-                        # shutdown exit below.
-                        local_hidden = (
-                            not local_unfinished and not self.scheduler.is_finished()
-                        )
-                    global_has_unfinished, global_shutdown, global_held = (
-                        self._sync_dp_state(
-                            local_unfinished, shutdown, local_held, local_hidden
-                        )
-                    )
                     if gate is not None:
                         gate.synced(global_has_unfinished, global_shutdown, global_held)
                 else:
@@ -1409,23 +1454,26 @@ class DPEngineCoreProc(EngineCore):
                     # so they turn READY (reusable, evictable, storable to the
                     # CPU tier) instead of staying COPYING with their pins
                     # (`BlockManager.complete_previous_checkpoint_batch`).
-                    self.scheduler.block_manager.complete_previous_checkpoint_batch()
-                    blocked = idle_when_blocked and bool(self.scheduler.waiting)
-                    if self.has_pending_kv_work() or blocked:
-                        # Local RPCs only. Anything that reaches schedule()
-                        # would run the delayer's cross-DP all_reduce off
-                        # lockstep, so the idle drain must stay off that path.
-                        # A request blocked on its tier load is waiting too:
-                        # the poll is what settles it.
-                        self._advance_idle_kv_transfer()
+                    with span("ATOM::engine/idle_drain"):
+                        self.scheduler.block_manager.complete_previous_checkpoint_batch()
+                        blocked = idle_when_blocked and bool(self.scheduler.waiting)
+                        if self.has_pending_kv_work() or blocked:
+                            # Local RPCs only. Anything that reaches schedule()
+                            # would run the delayer's cross-DP all_reduce off
+                            # lockstep, so the idle drain must stay off that path.
+                            # A request blocked on its tier load is waiting too:
+                            # the poll is what settles it.
+                            self._advance_idle_kv_transfer()
                     if blocked:
                         time.sleep(BLOCKED_IDLE_SLEEP_S)
                     continue
 
                 self.scheduler.engine_stats.note_busy(now)
-                executed = self._process_engine_step()
-                if not executed:
-                    self._execute_dummy_batch()
+                with span("ATOM::engine/step"):
+                    executed = self._process_engine_step()
+                    if not executed:
+                        with span("ATOM::engine/dummy"):
+                            self._execute_dummy_batch()
                 # After the pair, so the idle rank's dummy counts too: that is
                 # what keeps every rank's step number equal. See `bump_step`.
                 self.scheduler.engine_stats.bump_step()
@@ -1701,10 +1749,12 @@ class PrefillEngineCore(EngineCore):
                     seq.num_cached_tokens = assignment.num_cached_tokens
 
     def _process_engine_step(self):
-        self._apply_pending_assignments()
+        with span("ATOM::engine/apply_assignments"):
+            self._apply_pending_assignments()
         if not self.scheduler.has_requests():
             return False
-        result = self.scheduler.schedule()
+        with span("ATOM::engine/schedule"):
+            result = self.scheduler.schedule()
         if result is None:
             return False
         scheduled_batch, seqs = result
@@ -1712,11 +1762,13 @@ class PrefillEngineCore(EngineCore):
             return False
 
         # Run on the dedicated prefill stream; returns sampled token IDs (one per seq).
-        self.scheduler.metrics.record_forward(scheduled_batch, seqs)
+        with span("ATOM::engine/record_forward"):
+            self.scheduler.metrics.record_forward(scheduled_batch, seqs)
         t0 = time.perf_counter()
-        sampled_token_ids = self.runner_mgr.call_func(
-            "prefill_forward", scheduled_batch, wait_out=True
-        )
+        with span("ATOM::engine/runner_forward"):
+            sampled_token_ids = self.runner_mgr.call_func(
+                "prefill_forward", scheduled_batch, wait_out=True
+            )
         # DEBUG, as `DecodeEngineCore`'s step line.
         if logger.isEnabledFor(logging.DEBUG):
             iter_ms = (time.perf_counter() - t0) * 1000
@@ -1728,25 +1780,27 @@ class PrefillEngineCore(EngineCore):
 
         # Notify decode that prefill is done, including the first generated token
         # so decode can append it before its first decode step.
-        for seq_id, num_tokens, token_id in zip(
-            scheduled_batch.req_ids,
-            scheduled_batch.num_scheduled_tokens,
-            sampled_token_ids,
-        ):
-            done = PrefillDone(
-                seq_id=seq_id,
-                num_tokens_computed=int(num_tokens),
-                sampled_token_id=int(token_id),
-            )
-            self._p2d_sock.send(pickle.dumps((DisaggMsgType.PREFILL_DONE, done)))
+        with span("ATOM::engine/prefill_handoff"):
+            for seq_id, num_tokens, token_id in zip(
+                scheduled_batch.req_ids,
+                scheduled_batch.num_scheduled_tokens,
+                sampled_token_ids,
+            ):
+                done = PrefillDone(
+                    seq_id=seq_id,
+                    num_tokens_computed=int(num_tokens),
+                    sampled_token_id=int(token_id),
+                )
+                self._p2d_sock.send(pickle.dumps((DisaggMsgType.PREFILL_DONE, done)))
 
         # Remove completed sequences — prefill produces no output tokens.
-        for seq in list(seqs.values()):
-            seq.status = SequenceStatus.FINISHED
-            try:
-                self.scheduler.running.remove(seq)
-            except ValueError:
-                pass
+        with span("ATOM::engine/postprocess"):
+            for seq in list(seqs.values()):
+                seq.status = SequenceStatus.FINISHED
+                try:
+                    self.scheduler.running.remove(seq)
+                except ValueError:
+                    pass
         return True
 
     @staticmethod
@@ -1980,16 +2034,21 @@ class DecodeEngineCore(EngineCore):
         non-empty but running is empty (sequences are still being prefilled)."""
         if not self.scheduler.has_requests():
             return False
-        result = self.scheduler.schedule()
+        with span("ATOM::engine/schedule"):
+            result = self.scheduler.schedule()
         if result is None:
             # Sequences exist but are still waiting for PrefillDone — spin.
             return False
         scheduled_batch, seqs = result
         if scheduled_batch is None:
             return False
-        self.scheduler.metrics.record_forward(scheduled_batch, seqs)
+        with span("ATOM::engine/record_forward"):
+            self.scheduler.metrics.record_forward(scheduled_batch, seqs)
         t0 = time.perf_counter()
-        fwd_out = self.runner_mgr.call_func("forward", scheduled_batch, wait_out=True)
+        with span("ATOM::engine/runner_forward"):
+            fwd_out = self.runner_mgr.call_func(
+                "forward", scheduled_batch, wait_out=True
+            )
         # DEBUG: at INFO, a line a decode step was formatted and written on
         # the scheduling thread every few ms.
         if logger.isEnabledFor(logging.DEBUG):
@@ -2003,19 +2062,20 @@ class DecodeEngineCore(EngineCore):
                 f"(prefill={scheduled_batch.total_tokens_num_prefill} "
                 f"decode={scheduled_batch.total_tokens_num_decode})"
             )
-        finished_seqs = self.scheduler.postprocess(
-            seqs.values(), fwd_out, stream_output_queue=self.stream_output_queue
-        )
-        try:
-            while not self.stream_output_queue.empty():
-                stream_outputs = self.stream_output_queue.get_nowait()
-                self.output_queue.put_nowait(("STREAM", stream_outputs))
-        except queue.Empty:
-            pass
-        if finished_seqs:
-            self.output_queue.put_nowait(finished_seqs)
-        # A chance for the sender before a switch interval (`yield_gil`).
-        yield_gil()
+        with span("ATOM::engine/postprocess"):
+            finished_seqs = self.scheduler.postprocess(
+                seqs.values(), fwd_out, stream_output_queue=self.stream_output_queue
+            )
+            try:
+                while not self.stream_output_queue.empty():
+                    stream_outputs = self.stream_output_queue.get_nowait()
+                    self.output_queue.put_nowait(("STREAM", stream_outputs))
+            except queue.Empty:
+                pass
+            if finished_seqs:
+                self.output_queue.put_nowait(finished_seqs)
+            # A chance for the sender before a switch interval (`yield_gil`).
+            yield_gil()
         return True
 
     @staticmethod
