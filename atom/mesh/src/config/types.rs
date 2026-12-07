@@ -321,13 +321,26 @@ pub enum RoutingMode {
 }
 
 /// Encode workers of PD mode: each runs a request's vision encoder ahead of prefill
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct EncodeConfig {
     #[serde(default)]
     pub urls: Vec<String>,
     /// Falls back to the main policy when unset
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub policy: Option<PolicyConfig>,
+    /// How long P waits for E before encoding the media itself
+    #[serde(default = "default_encode_timeout_secs")]
+    pub timeout_secs: u64,
+}
+
+impl Default for EncodeConfig {
+    fn default() -> Self {
+        Self {
+            urls: Vec::new(),
+            policy: None,
+            timeout_secs: default_encode_timeout_secs(),
+        }
+    }
 }
 
 impl EncodeConfig {
@@ -386,6 +399,15 @@ impl RoutingMode {
             _ => main_policy,
         }
     }
+
+    /// How long P waits for E in PD mode before encoding the media itself
+    pub fn encode_timeout(&self) -> Duration {
+        let secs = match self {
+            RoutingMode::PrefillDecode { encode, .. } => encode.timeout_secs,
+            _ => default_encode_timeout_secs(),
+        };
+        Duration::from_secs(secs)
+    }
 }
 
 /// Policy configuration for routing
@@ -399,9 +421,23 @@ pub enum PolicyConfig {
     RoundRobin,
 
     /// Session-affinity policy for data-parallel workers.
-    /// Requests with the same `X-Session-ID` are routed to the same healthy worker.
+    /// Requests with the same `X-Session-ID` are routed to the same healthy worker;
+    /// a new prefill session goes to the worker with the least prefill load.
     #[serde(rename = "dp_sticky")]
-    DpSticky,
+    DpSticky {
+        /// Prefill load of one in-flight request, in tokens (default: 512)
+        #[serde(default = "default_request_token_equivalent")]
+        request_token_equivalent: u64,
+        /// Move an established, not inherited prefill session at its next request
+        /// when its worker's prefill load exceeds `least load * factor + slack`
+        /// (default: unset, never)
+        #[serde(default)]
+        rebalance_factor: Option<f64>,
+        /// Prefill tokens a session's worker may carry above `least load * factor`
+        /// before the session moves (default: 0)
+        #[serde(default)]
+        rebalance_slack: u64,
+    },
 
     #[serde(rename = "cache_aware")]
     CacheAware {
@@ -473,11 +509,21 @@ fn default_load_factor() -> f64 {
 }
 
 impl PolicyConfig {
+    /// `dp_sticky` with its defaults: load-aware prefill placement, no rebalancing.
+    pub fn dp_sticky() -> Self {
+        let defaults = crate::policies::DpStickyConfig::default();
+        PolicyConfig::DpSticky {
+            request_token_equivalent: defaults.request_token_equivalent,
+            rebalance_factor: defaults.rebalance_factor,
+            rebalance_slack: defaults.rebalance_slack,
+        }
+    }
+
     pub fn name(&self) -> &'static str {
         match self {
             PolicyConfig::Random => "random",
             PolicyConfig::RoundRobin => "round_robin",
-            PolicyConfig::DpSticky => "dp_sticky",
+            PolicyConfig::DpSticky { .. } => "dp_sticky",
             PolicyConfig::CacheAware { .. } => "cache_aware",
             PolicyConfig::PowerOfTwo { .. } => "power_of_two",
             PolicyConfig::PrefixHash { .. } => "prefix_hash",
@@ -577,6 +623,10 @@ impl Default for MetricsConfig {
 /// Mooncake's `--metrics_port`.
 fn default_mooncake_admin_port() -> u16 {
     9003
+}
+
+fn default_encode_timeout_secs() -> u64 {
+    30
 }
 
 fn default_kv_storage_deadline_ms() -> u64 {
@@ -1022,7 +1072,7 @@ mod tests {
     fn test_policy_config_name() {
         assert_eq!(PolicyConfig::Random.name(), "random");
         assert_eq!(PolicyConfig::RoundRobin.name(), "round_robin");
-        assert_eq!(PolicyConfig::DpSticky.name(), "dp_sticky");
+        assert_eq!(PolicyConfig::dp_sticky().name(), "dp_sticky");
 
         let cache_aware = PolicyConfig::CacheAware {
             cache_threshold: 0.8,
@@ -1056,9 +1106,15 @@ mod tests {
         let json = serde_json::to_string(&random).unwrap();
         assert_eq!(json, r#"{"type":"random"}"#);
 
-        let dp_sticky = PolicyConfig::DpSticky;
+        let dp_sticky = PolicyConfig::dp_sticky();
         let json = serde_json::to_string(&dp_sticky).unwrap();
-        assert_eq!(json, r#"{"type":"dp_sticky"}"#);
+        assert_eq!(
+            json,
+            r#"{"type":"dp_sticky","request_token_equivalent":512,"rebalance_factor":null,"rebalance_slack":0}"#
+        );
+        // A config written before dp_sticky had settings takes their defaults.
+        let parsed: PolicyConfig = serde_json::from_str(r#"{"type":"dp_sticky"}"#).unwrap();
+        assert_eq!(format!("{parsed:?}"), format!("{dp_sticky:?}"));
 
         let cache_aware = PolicyConfig::CacheAware {
             cache_threshold: 0.8,
