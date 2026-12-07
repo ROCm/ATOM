@@ -4,9 +4,8 @@ use std::sync::Arc;
 
 use super::{
     AgenticConfig, AgenticCost, AgenticPolicy, CacheAwareConfig, CacheAwarePolicy, DpStickyConfig,
-    LeastLoadPolicy,
-    LoadBalancingPolicy, PowerOfTwoPolicy, PrefixHashConfig, PrefixHashPolicy, RandomPolicy,
-    RoundRobinPolicy, SessionAffinityPolicy,
+    LeastLoadPolicy, LoadBalancingPolicy, PowerOfTwoPolicy, PrefixHashConfig, PrefixHashPolicy,
+    RandomPolicy, RoundRobinPolicy, SessionAffinityPolicy,
 };
 use crate::config::PolicyConfig;
 
