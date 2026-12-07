@@ -22,7 +22,7 @@ from atomrl.insight.core.intervals import (
     union,
 )
 
-CLASSIFIER_VERSION = 1
+CLASSIFIER_VERSION = 2
 CATEGORY_PATTERNS = (
     (
         "communication",
@@ -36,7 +36,8 @@ CATEGORY_PATTERNS = (
             "mori",
         ),
     ),
-    ("gemm", ("gemm", "matmul", "mma")),
+    # Tensile / hipBLASLt GEMM kernels are named Cijk_<layout>_...
+    ("gemm", ("gemm", "matmul", "mma", "cijk_")),
     ("attention", ("attention", "flash", "fmha")),
     ("copy", ("memcpy", "copy")),
     ("pointwise", ("elementwise", "pointwise", "rmsnorm", "layernorm", "activation")),

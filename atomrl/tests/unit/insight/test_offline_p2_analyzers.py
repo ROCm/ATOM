@@ -11,6 +11,7 @@ import dataclasses
 import pytest
 from atomrl.insight.core.analysis_runner import run_analysis
 from atomrl.insight.core.registry import builtin_registry
+from atomrl.insight.plugins.analyzers.execution.kernels import classify
 from atomrl.insight.plugins.analyzers.pipeline.rollout import Rollout
 from atomrl.insight.plugins.analyzers.pipeline.token_flow import TokenFlow
 
@@ -195,3 +196,17 @@ def test_queue_delta_rebuilds_the_ready_queue_from_events():
     assert metrics["rl.token.queue_delta"]["value"] == 0
     assert metrics["rl.token.retained_residual"]["value"] == 0
     assert output.values["details"]["queue_check"]["agrees"] is True
+
+
+@pytest.mark.parametrize(
+    "name, category",
+    [
+        # Names seen in an RTL trace of an FSDP2 Qwen3 update on MI355X.
+        ("Cijk_Alik_Bljk_BBS_BH_Bias_HA_S_SAV_UserArgs_MT256x256x64_MI16x16x1", "gemm"),
+        ("ncclDevKernel_Generic_1", "communication"),
+        ("at::native::elementwise_kernel_manual_unroll<128, 8>", "pointwise"),
+        ("unknown_kernel", "other"),
+    ],
+)
+def test_kernel_name_categories(name, category):
+    assert classify(name) == category
