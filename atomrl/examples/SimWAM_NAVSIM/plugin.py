@@ -407,6 +407,10 @@ def _capture_nograd(run):
             run()
     torch.cuda.current_stream().wait_stream(side)
     graph = torch.cuda.CUDAGraph()
+    # These forward-only captures work on PyTorch's default capture stream. The training graphs
+    # capture on their warmup stream instead because hipBLASLt failed there on a new stream
+    # (train_graphs.install_train_graphs). A failed capture here runs eagerly and logs a warning
+    # (_graph_for); the capture stream is part of what the graph records.
     with torch.cuda.graph(graph):
         out = run()
     return graph, out
