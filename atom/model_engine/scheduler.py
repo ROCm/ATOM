@@ -896,11 +896,10 @@ class Scheduler:
         state_runtime: StateRuntime = DEFAULT_STATE_RUNTIME,
         prefill_token_graphs: bool = False,
     ):
-        # The runners recorded prefill token graphs
-        # (`ModelRunner.prefill_token_graphs`), not merely configured them: a
-        # backend without `supports_token_graph` records none, and its decoding
-        # rank has no bucket to yield its decode to.
-        self.prefill_token_graphs = prefill_token_graphs
+        # Separate phases yield decode only for buckets the runners recorded.
+        self._yields_decode_to_group_prefill = (
+            prefill_token_graphs and not config.enable_mixed_prefill_decode
+        )
         self.max_num_seqs = config.max_num_seqs
         self.max_num_batched_tokens = config.max_num_batched_tokens
         self._unreserved_prefill_limits = PrefillLimits(self.max_num_batched_tokens)
@@ -1216,12 +1215,15 @@ class Scheduler:
         self.dp_reuse_reports: list[tuple] = []
 
     def _group_prefill_tick(self, decision: PrefillDecision) -> bool:
-        """Whether some DP rank prefills this tick, from the delayer's reduce.
-        Only with token graphs recorded: without them a rank's decode beside a
-        peer's prefill costs that peer nothing it was not already paying."""
+        """Whether a decode-only rank yields to a group prefill this tick.
+
+        Separate phases yield for a peer's prefill graph. Mixed scheduling
+        lets the rank decode alongside that peer and pads its rows to the
+        group's bucket when the step replays a prefill graph.
+        """
         # No delayer reports no prefillable rank.
         return bool(
-            self.prefill_token_graphs
+            self._yields_decode_to_group_prefill
             and decision.allow
             and decision.prefillable_ranks > 0
             and not self.prefill_delayer.is_local
@@ -2817,8 +2819,6 @@ class Scheduler:
         self._arrived_requests = 0
         delayer_allows = decision.allow
 
-        # Before the early return below: an idle rank keeps its peers' prefill
-        # company too.
         group_prefill_tick = self._group_prefill_tick(decision)
 
         if self.cost_balance and delayer_allows and self.prefill_delayer is not None:
@@ -3454,10 +3454,7 @@ class Scheduler:
                 total_tokens_num_prefill,
             )
 
-        if group_prefill_tick and not self.enable_mixed_prefill_decode:
-            # With separate phases, a decode-only peer idles for the group's
-            # prefill graph. Mixed scheduling must finish assembling the batch
-            # below so every admitted prefill reaches the runner.
+        if group_prefill_tick:
             return None
 
         # P/D demand was included before selecting these prefills, and admission

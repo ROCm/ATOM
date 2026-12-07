@@ -423,18 +423,23 @@ class TestScheduleTicksTheWindow:
 
 
 class TestGroupPrefillTick:
-    """An idle DP rank dummy-prefills beside a peer's prefill only when the
-    runners recorded prefill token graphs, whatever ATOM_TOKEN_GRAPH_SIZES
-    says: a backend without `supports_token_graph` records none, and its
-    dummy prefill would have no bucket to run on."""
+    """When a peer prefills, the scheduling mode determines who yields decode."""
 
     @pytest.mark.parametrize("recorded", [False, True])
-    def test_follows_recorded_graphs_not_the_env(self, monkeypatch, recorded):
+    @pytest.mark.parametrize("mixed", [False, True])
+    @pytest.mark.parametrize("local", [False, True])
+    def test_yields_only_for_separate_phases_with_group_delayer_and_graphs(
+        self, monkeypatch, recorded, mixed, local
+    ):
         monkeypatch.setenv("ATOM_TOKEN_GRAPH_SIZES", "256,512")
-        sched = Scheduler(MockConfig(), prefill_token_graphs=recorded)
-        sched.set_prefill_delayer(SimpleNamespace(is_local=False))
+        sched = Scheduler(
+            MockConfig(enable_mixed_prefill_decode=mixed), prefill_token_graphs=recorded
+        )
+        sched.set_prefill_delayer(SimpleNamespace(is_local=local))
         decision = PrefillDecision(allow=True, prefillable_ranks=1)
-        assert sched._group_prefill_tick(decision) is recorded
+        assert sched._group_prefill_tick(decision) is (
+            recorded and not mixed and not local
+        )
 
     @pytest.mark.parametrize("mixed", [False, True])
     @pytest.mark.parametrize("has_prefill", [False, True])

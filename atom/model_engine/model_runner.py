@@ -1536,10 +1536,11 @@ class ModelRunner:
         )
 
     def prefill_token_graphs(self) -> bool:
-        """Whether a prefill step replays token graphs -- a bucket some prefill
-        record pass captured -- which is what makes a DP rank with no prefill of
-        its own give its decode up for an idle step in its peers' prefill
-        (`Scheduler.prefill_token_graphs`)."""
+        """Whether the runner recorded any prefill token buckets.
+
+        With separate prefill/decode scheduling, the group prefill delayer
+        can make a decode-only rank yield to a peer using one of these buckets.
+        """
         return bool(TokenGraph.captured_sizes("prefill"))
 
     def warmup_max_tokens(self) -> int:
