@@ -63,6 +63,9 @@ pub(crate) struct AtomOutput {
 }
 
 impl AtomOutput {
+    // The token bridge's, as `with_injected` and `reading_output_as_atom`
+    // below: unused in a build without it (the `python` feature).
+    #[cfg_attr(not(feature = "python"), allow(dead_code))]
     pub(crate) fn new(end_token_ids: Vec<u32>) -> Self {
         Self { end_token_ids }
     }
@@ -95,6 +98,7 @@ impl AtomOutput {
 }
 
 impl Pipeline {
+    #[cfg_attr(not(feature = "python"), allow(dead_code))]
     pub(crate) fn with_injected(
         planner: Arc<dyn PdPlanner>,
         engine: Arc<dyn Dispatcher>,
@@ -109,6 +113,7 @@ impl Pipeline {
     }
 
     /// Read the output as ATOM's Python server reads it (`AtomOutput`).
+    #[cfg_attr(not(feature = "python"), allow(dead_code))]
     pub(crate) fn reading_output_as_atom(mut self, atom_output: AtomOutput) -> Self {
         self.atom_output = Some(Arc::new(atom_output));
         self

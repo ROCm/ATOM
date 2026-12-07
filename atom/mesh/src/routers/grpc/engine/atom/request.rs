@@ -16,7 +16,7 @@ use crate::atom_engine::{
 };
 use crate::core::Worker;
 use crate::protocols::common::StringOrArray;
-use crate::routers::atom_bridge::{session_ids, unserved};
+use crate::routers::atom_worker::{session_ids, unserved};
 use crate::routers::grpc::engine::DispatchContext;
 use crate::routers::prepare::generation_payload::GenerationPayload;
 use crate::routers::token_handle::engine_error::EngineError;
