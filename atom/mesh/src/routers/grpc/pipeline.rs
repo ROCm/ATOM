@@ -226,7 +226,7 @@ impl Pipeline {
             Ok(p) => p,
             Err(e) => return self.record_chat_err(&model, start, e),
         };
-        let loads = PlanLoads::reserve(&mut placement, resp_ctx.headers.as_ref());
+        let loads = PlanLoads::adopt(&mut placement, resp_ctx.headers.as_ref());
         let stream = match self
             .engine
             .dispatch(
@@ -290,7 +290,7 @@ impl Pipeline {
             Ok(p) => p,
             Err(e) => return self.record_generate_err(&model_for_metric, start, e),
         };
-        let loads = PlanLoads::reserve(&mut placement, resp_ctx.headers.as_ref());
+        let loads = PlanLoads::adopt(&mut placement, resp_ctx.headers.as_ref());
         let stream = match self
             .engine
             .dispatch(
@@ -339,7 +339,7 @@ impl Pipeline {
 
         let (mut payload, resp_ctx) = prepare::prepare_chat(req, headers, model_id, &components)?;
         let mut placement = self.plan_for(&payload, &resp_ctx).await?;
-        let loads = PlanLoads::reserve(&mut placement, resp_ctx.headers.as_ref());
+        let loads = PlanLoads::adopt(&mut placement, resp_ctx.headers.as_ref());
         let stream = self
             .engine
             .dispatch(
