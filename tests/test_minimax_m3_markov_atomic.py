@@ -87,7 +87,7 @@ def _atomic_ids(base, anchors, w1, w2, packed):
     for r in range(W):
         _markov_last_atomic[(triton.cdiv(bs, block_row),)](
             gathered, packed[r, T - 1, :bs], out[:, T - 1], bs, out.stride(0),
-            W=W, BLOCK_ROW=block_row, num_warps=1,
+            packed.stride(1), 1, W=W, BLOCK_ROW=block_row, num_warps=1,
         )  # fmt: skip
     return out
 
@@ -163,30 +163,28 @@ def test_signed_zero_ties_pick_the_lowest_id():
     )
 
 
-# aiter's one-rank all_gather returns its input; a copy is the other shape.
-@pytest.mark.parametrize("returns_input", [True, False], ids=["aliased", "copied"])
-def test_sharded_head_dispatch_layout(monkeypatch, returns_input):
-    """`_head_and_sample_sharded` end to end on a one-rank group: the [bs, 2]
-    float32 view of the packed words and the int64 view back must round-trip
-    to the whole-vocab ids, also when the all-gather hands back its input
-    (the next launch resets the words its other tiles read)."""
+def test_sharded_head_dispatch_layout(monkeypatch):
+    """`_head_and_sample_sharded` end to end on a one-rank group: nothing is
+    gathered (each launch reads the previous position's word itself), the ids
+    are the whole-vocab ids, and the closing launch leaves every packed word
+    reset for the next block."""
     from types import SimpleNamespace
 
     from atom.models.minimax_m3 import dspark as mod
 
     dev = torch.device("cuda")
-    # More V tiles than the GPU runs at once, so some start after tile 0 of
-    # the same launch has reset the previous position's word.
+    # More V tiles than the GPU runs at once, so tiles of one launch run after
+    # its tile 0 has written the previous column.
     bs, vs = 7, W * VS
     w1 = (torch.randn(vs, R, device=dev) * 0.05).to(torch.bfloat16)
     w2 = (torch.randn(vs, R, device=dev) * 0.05).to(torch.bfloat16)
     base = (torch.randn(bs, T, vs, device=dev) * 2).to(torch.bfloat16)
     anchors = torch.randint(0, vs, (bs,), device=dev, dtype=torch.int32)
 
-    group = SimpleNamespace(
-        world_size=1,
-        all_gather=lambda x, dim, use_custom: x if returns_input else x.clone(),
-    )
+    def no_gather(*args, **kwargs):
+        raise AssertionError("a one-rank group gathers nothing")
+
+    group = SimpleNamespace(world_size=1, all_gather=no_gather)
     monkeypatch.setattr(mod, "get_tp_group", lambda: group)
     monkeypatch.setattr(mod.tgemm, "mm", lambda x, w: x)
     model = object.__new__(mod.MiniMaxM3DSpark)

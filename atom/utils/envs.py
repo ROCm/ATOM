@@ -953,11 +953,13 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # the Markov head is built, so it must be set before the server starts.
     # Once ATOM_SPEC_LOSSLESS_SAMPLING arms, Kimi-K3 honours this only on steps
     # that replay the greedy block (no row draws q).
-    # Under TP, "0" also turns off the sharded greedy block of both
-    # DeepSeek-V4.1 and MiniMax-M3.1 (`_sharded_markov_sample` requires
-    # `markov.fused_sample`): their greedy blocks all-gather the logits
-    # instead of exchanging each position's (max, id), and on DeepSeek-V4.1
-    # the sampled block gathers them too rather than keep the LM head sharded.
+    # Under TP (and for MiniMax-M3.1 at TP 1 too), "0" also turns off the
+    # sharded greedy block of both DeepSeek-V4.1 and MiniMax-M3.1
+    # (`_sharded_markov_sample` requires `markov.fused_sample`): their greedy
+    # blocks all-gather the logits (nothing to gather at TP 1) instead of
+    # exchanging each position's (max, id), every position then runs the
+    # unfused reference, and on DeepSeek-V4.1 the sampled block gathers them
+    # too rather than keep the LM head sharded.
     "ATOM_DSPARK_FUSED_MARKOV_SAMPLE": lambda: (
         os.getenv("ATOM_DSPARK_FUSED_MARKOV_SAMPLE", "1") == "1"
     ),

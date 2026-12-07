@@ -652,11 +652,14 @@ def _markov_step_atomic(
         prev = _ranks_best_id(gathered_ptr, offs_row, row_mask, num_rows, W)
         if tile == 0:
             tl.store(out_prev_ptr + offs_row * stride_out, prev, mask=row_mask)
-            tl.store(
-                prev_packed_ptr + offs_row,
-                tl.full([BLOCK_ROW], EMPTY_K, tl.int64),
-                mask=row_mask,
-            )
+            if W > 1:
+                # One rank reads its own previous word in every tile instead of
+                # a gathered copy: `_markov_last_atomic` resets the block's words.
+                tl.store(
+                    prev_packed_ptr + offs_row,
+                    tl.full([BLOCK_ROW], EMPTY_K, tl.int64),
+                    mask=row_mask,
+                )
     vals = markov_logits_tile_of(
         prev, base_ptr, w1_ptr, w2_ptr, base_ptr, tile, offs_row, offs_v, row_mask,
         v_mask, rank, stride_base_row, stride_w1_vocab, 0, stride_w2_vocab,
@@ -673,22 +676,28 @@ def _markov_step_atomic(
 @triton.jit
 def _markov_last_atomic(
     gathered_ptr,
-    packed_ptr,
+    packed_ptr,  # the first of the `num_reset` positions' [B] words to reset
     out_ptr,
     num_rows,
     stride_out,
+    stride_packed,
+    num_reset,
     W: tl.constexpr,
     BLOCK_ROW: tl.constexpr,
 ):
     """The last position's cross-rank winner into its column; resets this rank's
-    packed best for the next block."""
+    packed bests for the next block: the last position's, or with one rank
+    (whose steps reset none) every position's."""
     offs_row = tl.program_id(0) * BLOCK_ROW + tl.arange(0, BLOCK_ROW)
     row_mask = offs_row < num_rows
     best_id = _ranks_best_id(gathered_ptr, offs_row, row_mask, num_rows, W)
     tl.store(out_ptr + offs_row * stride_out, best_id, mask=row_mask)
-    tl.store(
-        packed_ptr + offs_row, tl.full([BLOCK_ROW], EMPTY_K, tl.int64), mask=row_mask
-    )
+    for k in range(num_reset):
+        tl.store(
+            packed_ptr + k * stride_packed + offs_row,
+            tl.full([BLOCK_ROW], EMPTY_K, tl.int64),
+            mask=row_mask,
+        )
 
 
 def _markov_block_atomic(
@@ -698,7 +707,9 @@ def _markov_block_atomic(
     """The atomic fold: one launch and one all-gather of one int64 word per row
     per position, and one closing launch. Each position's word is reset by the
     launch after the all-gather that read it, so ``packed`` is at ``EMPTY``
-    between blocks."""
+    between blocks. With one rank there is nothing to gather: each launch reads
+    the previous position's word itself, and the closing launch resets them
+    all (num_draft + 1 launches, no copies)."""
     num_rows, num_draft, v_local = base_logits.shape
     assert num_draft <= packed.shape[0] and num_rows <= packed.shape[1]
     world = tp_group.world_size
@@ -717,6 +728,9 @@ def _markov_block_atomic(
             BLOCK_ROW=geometry.block_row, BLOCK_V=BLOCK_V, BLOCK_K=BLOCK_K,
             num_warps=geometry.num_warps, num_stages=2,
         )  # fmt: skip
+        if world == 1:
+            gathered = mine
+            continue
         # all_gather takes float tensors: the words cross as fp32 pairs.
         gathered = (
             tp_group.all_gather(
@@ -727,14 +741,12 @@ def _markov_block_atomic(
             .view(torch.int64)
             .view(-1)
         )
-        # A one-rank group's all_gather hands back its input: the next launch's
-        # tile 0 would then reset the words its other tiles still read.
-        if gathered.data_ptr() == mine.data_ptr():
-            gathered = gathered.clone()
     block_row = min(1024, triton.next_power_of_2(num_rows))
+    first_reset = 0 if world == 1 else num_draft - 1
     _markov_last_atomic[(triton.cdiv(num_rows, block_row),)](
-        gathered, packed[num_draft - 1, :num_rows], out[:, num_draft - 1],
-        num_rows, out.stride(0), W=world, BLOCK_ROW=block_row, num_warps=1,
+        gathered, packed[first_reset, :num_rows], out[:, num_draft - 1],
+        num_rows, out.stride(0), packed.stride(0), num_draft - first_reset,
+        W=world, BLOCK_ROW=block_row, num_warps=1,
     )  # fmt: skip
 
 
