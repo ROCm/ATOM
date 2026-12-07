@@ -6,7 +6,7 @@
 
 from __future__ import annotations
 
-from types import SimpleNamespace
+from types import MethodType, SimpleNamespace
 
 import pytest
 import torch
@@ -88,8 +88,9 @@ def test_minimax_tap_adapter_matches_tp_allreduce_plus_residual(monkeypatch):
     monkeypatch.setattr(minimax, "tensor_model_parallel_all_reduce", all_reduce)
     hidden = torch.ones(2, 6144)
     residual = torch.full((2, 6144), 3.0)
-    layer = SimpleNamespace(
-        aux_hidden_state=minimax.MiniMaxM3DecoderLayer.aux_hidden_state
+    layer = SimpleNamespace(is_moe_layer=False)
+    layer.aux_hidden_state = MethodType(
+        minimax.MiniMaxM3DecoderLayer.aux_hidden_state, layer
     )
     adapter = dflash.dflash2_tap_adapter(_profile(dflash.dflash2_contract))
     actual = adapter((hidden, residual), layer)
@@ -252,6 +253,7 @@ def test_minimax_plugin_one_based_aux_layers_materialize_six_states_and_off_is_p
     model.end_layer = 60
     model.layers = nn.ModuleList(Layer(index) for index in range(60))
     model.norm = FinalNorm()
+    model.norm_input_reduced = False
     model.aux_hidden_state_layers = ()
     inputs = torch.zeros(2, 4)
 
