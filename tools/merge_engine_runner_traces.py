@@ -261,7 +261,7 @@ class StepSummary:
     def __init__(self):
         self.phases = defaultdict(list)
         self.gpu = []
-        self.active_gpu_ranks = set()
+        self.saw_gpu = False
 
     def add(self, event, engine):
         if event.get("ph") != "X" or event["dur"] <= 0:
@@ -273,15 +273,15 @@ class StepSummary:
                 self.phases[name.removeprefix(_ENGINE)].append((begin, end))
         elif event.get("cat") in _GPU_ACTIVITY:
             self.gpu.append((begin, end))
-            self.active_gpu_ranks.add(event["pid"])
+            self.saw_gpu = True
 
-    def report(self, anchor, runner_count):
+    def report(self, anchor):
         steps = sorted(self.phases.pop(_STEP, []))
         forward = Intervals([s for name in _FORWARDS for s in self.phases[name]])
         steps = [(a, b) for a, b in steps if forward.duration(a, b)]
         phases = {phase: Intervals(spans) for phase, spans in self.phases.items()}
         gpu = Intervals(self.gpu)
-        have_gpu = len(self.active_gpu_ranks) == runner_count
+        have_gpu = self.saw_gpu
 
         def idle(begin, end):
             return end - begin - gpu.duration(begin, end) if have_gpu else None
@@ -309,11 +309,11 @@ class StepSummary:
         return result
 
 
-def merge(engine, runners, stem, window=None, summary=False):
+def merge(engine, runner, stem, window=None, summary=False):
     """Write `<stem>.json.gz` (and `<stem>.summary.json`); returns the anchor error."""
-    traces = [engine, *runners]
+    traces = [engine, runner]
     offsets, errors = zip(*(trace.offset_and_error() for trace in traces))
-    alignment_error_us = errors[0] + max(errors[1:])
+    alignment_error_us = errors[0] + errors[1]
     if alignment_error_us >= 100:
         raise ValueError(
             f"{engine.path}: clock anchor error {alignment_error_us:.1f} us "
@@ -351,7 +351,7 @@ def merge(engine, runners, stem, window=None, summary=False):
     if stats is not None:
         report = {
             "alignment_error_us": alignment_error_us,
-            "steps": stats.report(anchor, len(runners)),
+            "steps": stats.report(anchor),
         }
         stem.with_name(stem.name + ".summary.json").write_text(
             json.dumps(report, indent=2) + "\n", encoding="utf-8"
@@ -387,13 +387,13 @@ def main():
         count = 0
         for capture_id, engine, runners in captures(args.root):
             output_dir.mkdir(parents=True, exist_ok=True)
-            dp = engine.clock["dp_rank"]
-            stem = output_dir / (capture_id if dp is None else f"dp{dp}_{capture_id}")
-            error = merge(engine, runners, stem, args.window, args.summary)
-            print(f"{stem}.json.gz ({error:.1f} us clock anchor error)")
-            count += 1
+            for runner in runners:
+                stem = output_dir / f"{runner.name}_{capture_id}"
+                error = merge(engine, runner, stem, args.window, args.summary)
+                print(f"{stem}.json.gz ({error:.1f} us clock anchor error)")
+                count += 1
         if not count:
-            raise ValueError(f"{args.root}: no framework captures with clock sidecars")
+            raise ValueError(f"{args.root}: no traces with {_METADATA_KEY} metadata")
     except (OSError, ValueError, KeyError, TypeError) as exc:
         parser.exit(1, f"{parser.prog}: {exc}\n")
 

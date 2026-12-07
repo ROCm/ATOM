@@ -323,7 +323,7 @@ def test_merge_aligns_tracks_and_measures_gpu_idle(tmp_path):
 
     _, engine, runners = next(traces.captures(tmp_path))
     stem = tmp_path / "merged"
-    assert traces.merge(engine, runners, stem, summary=True) == pytest.approx(2)
+    assert traces.merge(engine, runners[0], stem, summary=True) == pytest.approx(2)
     events = _merged_events(tmp_path / "merged.json.gz")
     assert {(e["pid"], e["args"]["name"]) for e in events if e["ph"] == "M"} == {
         (1, "dp0_engine"),
@@ -335,7 +335,7 @@ def test_merge_aligns_tracks_and_measures_gpu_idle(tmp_path):
     assert step["phases"]["runner_mgr.call_func/forward"]["gpu_idle_overlap_us"] == 45
     assert step["phases"]["_sync_dp_state"]["gpu_idle_overlap_us"] == 10
 
-    traces.merge(engine, runners, stem, window=(0.11, 0.01))
+    traces.merge(engine, runners[0], stem, window=(0.11, 0.01))
     events = _merged_events(tmp_path / "merged.json.gz")
     assert next(e for e in events if e["name"] == "kernel")["dur"] == 5
 
@@ -345,7 +345,7 @@ def test_merge_rejects_clock_drift(tmp_path):
     _trace(tmp_path, "runner", 2000, [], end_shift_ns=200_000)
     _, engine, runners = next(traces.captures(tmp_path))
     with pytest.raises(ValueError, match="clock anchor error"):
-        traces.merge(engine, runners, tmp_path / "merged")
+        traces.merge(engine, runners[0], tmp_path / "merged")
 
 
 def test_merge_skips_runners_on_other_nodes(tmp_path):
@@ -363,4 +363,26 @@ def test_merge_names_without_dp(tmp_path, monkeypatch):
     assert [t.name for t in (engine, *runners)] == ["engine", "rank_0"]
     monkeypatch.setattr(sys, "argv", ["merge", str(tmp_path)])
     traces.main()
-    assert [p.name for p in (tmp_path / "merged").iterdir()] == ["sample.json.gz"]
+    assert [p.name for p in (tmp_path / "merged").iterdir()] == [
+        "rank_0_sample.json.gz"
+    ]
+
+
+def test_merge_writes_one_file_per_runner(tmp_path, monkeypatch):
+    _trace(tmp_path, "engine", 1000, [], expected_runners=2)
+    for tp in (0, 1):
+        _trace(tmp_path, "runner", 2000, [_event(f"k{tp}", 2100, 5)], tp_rank=tp)
+    monkeypatch.setattr(sys, "argv", ["merge", str(tmp_path)])
+    traces.main()
+    merged = sorted((tmp_path / "merged").iterdir())
+    assert [p.name for p in merged] == [
+        "dp0_tp0_sample.json.gz",
+        "dp0_tp1_sample.json.gz",
+    ]
+    for tp, path in enumerate(merged):
+        events = _merged_events(path)
+        assert {e["args"]["name"] for e in events if e["ph"] == "M"} == {
+            "dp0_engine",
+            f"dp0_tp{tp}",
+        }
+        assert {e["name"] for e in events if e["name"].startswith("k")} == {f"k{tp}"}

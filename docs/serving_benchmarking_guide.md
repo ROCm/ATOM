@@ -833,13 +833,15 @@ other Runner ranks to finish exporting after TP rank 0 replies.
 python tools/merge_engine_runner_traces.py ./profiler_traces --summary
 ```
 
-The merger writes one timeline per capture and DP rank, with a track group named
+The merger writes one timeline per ModelRunner: its EngineCore and that runner, as
+`<runner dir>_<capture>.json.gz`, with a track group named
 after each trace's directory (`engine` or `dp<N>_engine` for EngineCore, `rank_<N>`
-or `dp<N>_tp<M>` for each same-host ModelRunner). Add `--window START_MS LENGTH_MS`
-to crop relative to the EngineCore start anchor. The optional summary measures
+or `dp<N>_tp<M>` for the runner). Ranks are never merged with each other. Add
+`--window START_MS LENGTH_MS` to crop relative to the EngineCore start anchor. The
+optional summary measures
 each interval from one completed forward step to the next. GPU idle time uses
-the union of observed kernels, GPU copies, and GPU memory sets across its
-runners. Phase overlaps are inclusive. `runner_mgr.outputs_queue.get` is the wait
+the union of the runner's observed kernels, GPU copies, and GPU memory sets.
+Phase overlaps are inclusive. `runner_mgr.outputs_queue.get` is the wait
 for an RPC reply: worker execution and synchronization alongside IPC.
 
 ### Programmatic profiling
