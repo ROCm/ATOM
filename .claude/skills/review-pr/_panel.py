@@ -622,7 +622,6 @@ def verdict_of(rnd, card, findings, held, priors, notes, carry, rejected=()):
         "pr": rnd.meta.get("number"),
         "head": rnd.meta.get("headRefOid"),
         "verdict": verdict,
-        "severity": "high" if verdict == "block" else "ok",
         "review": review,
         "what": code(card["what"]),
         "coverage": coverage(rnd.facts),

@@ -63,7 +63,7 @@ reads every changed file whole, not its hunks.
 
 **Round** is on the Scope line in `scope.json`. `_scope.py` counts it from the GraphQL
 reviews (`reviews.jsonl`) of your own login alone (the account `gh` is logged in as,
-the one Step 8 posts under; no round is counted when `gh` cannot name it): one more
+the one Step 8 posts under; when `gh` cannot name it, `fetch.sh` stops): one more
 than the `round` in the newest of them carrying a valid hidden block (1 when none
 does). No other account's review is a round. The last round's open findings are in
 `prior.jsonl`, read from your newest review's block.
@@ -463,7 +463,7 @@ exactly one state, never blend them:
 Each finding must have **three parts**, the first two in `problem`, the third in `action`:
 1. **Problem** — what exactly is wrong, at `file`/`line` of the head (or the PR-body sentence); never a guess from a name
 2. **Impact** — what goes wrong at runtime if this is not fixed (wrong output / crash / OOM / perf regression)
-3. **Action** — end with a verb phrase: "**Author must** [do X]" or "**Reviewer should ask** [Y]" — no verb = incomplete finding, do not include If the impact was reasoned about rather than observed, name the check from `how_to_confirm.txt` in WORK.
+3. **Action** — end with a verb phrase: "**Author must** [do X]" or "**Reviewer should ask** [Y]" — no verb = incomplete finding, do not include. If the impact was reasoned about rather than observed, name the check from `how_to_confirm.txt` in WORK.
 
 **Tag every finding [verified] or [inferred], and never ship a root cause you only inferred.**
 - `[verified]` — traced to the actual code/evidence chain.

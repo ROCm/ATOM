@@ -1191,7 +1191,7 @@ def test_short_of_a_majority_is_held_back(work):
     seat(work, "v3", None)  # timed out: an abstention, still a seat
     gate(work)
     v = verdict(work)
-    assert v["verdict"] == "not_verified" and v["severity"] == "ok"
+    assert v["verdict"] == "not_verified"
     assert "2 of 3 verifier seat(s) voted (v1, v2), 2 needed" in panel_line(work)
 
 
@@ -1218,7 +1218,7 @@ def test_the_quorum_is_a_majority_of_the_seats(work):
 
 def test_one_seat_decides_alone(work):
     assert one(work, finding("a.py", 1, "red", "K3")) == 0
-    assert verdict(work)["verdict"] == "block" and verdict(work)["severity"] == "high"
+    assert verdict(work)["verdict"] == "block"
     assert "1 of 1 verifier seat(s) voted (v1), 1 needed" in panel_line(work)
 
 
@@ -1233,7 +1233,7 @@ def test_the_verifiers_majority_sets_the_severity(work):
         },
     )
     assert [f["sev"] for f in verdict(work)["findings"]] == ["warn"]
-    assert verdict(work)["severity"] == "ok"
+    assert verdict(work)["verdict"] == "needs_work"
 
 
 def test_a_vote_without_a_severity_keeps_the_finders(work):
