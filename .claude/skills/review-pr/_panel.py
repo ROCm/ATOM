@@ -866,10 +866,12 @@ def severity_of(finding, alive):
     return min((s for s, n in count.items() if n == best), key=RANK.index)
 
 
-def canonical(fid, dups):
-    """Follow duplicate_of to the finding that stands; a cycle stands as its least id."""
+def canonical(fid, dups, up):
+    """Follow duplicate_of while its target stands (`up`: posted on its own votes, or
+    an open finding of the last round still open), to the last that does; a cycle
+    stands as its least id."""
     seen = []
-    while fid in dups and fid not in seen:
+    while fid in dups and dups[fid] in up and fid not in seen:
         seen.append(fid)
         fid = dups[fid]
     return min(seen[seen.index(fid) :]) if fid in seen else fid
@@ -886,12 +888,13 @@ def own_outcome(f, cast, quorum):
 
 
 def decide(found, votes, quorum):
-    """([(finding, outcome, cast)], duplicate marks) of the new findings and the open
-    ones of the last round (`prior`). A new one is posted | killed | held | duplicate |
-    repeat | dropped: a finding folds only where its own votes post it, and only into a
-    posted finding (a duplicate) or an open finding of the last round still open (a
-    repeat of it) -- a killed or held one stays killed or held; the one it folds into takes the highest
-    severity among its own and the folded survivors'. An open one of the last round is
+    """([(finding, outcome, cast)], {id: the id it stands as}) of the new findings and
+    the open ones of the last round (`prior`). A new one is posted | killed | held |
+    duplicate | repeat | dropped: a finding folds only where its own votes post it, and
+    only into a posted finding (a duplicate) or an open finding of the last round still
+    open (a repeat of it), a chain of duplicate marks followed while its target stands
+    -- a killed or held one stays killed or held; the one it folds into takes the
+    highest severity among its own and the folded survivors'. An open one of the last round is
     open | closed | undecided (PRIOR_OUTCOME), folds into nothing, and is carried at the
     severity prior.jsonl carried it with, or a higher one folded into it."""
     cast = {
@@ -903,7 +906,14 @@ def decide(found, votes, quorum):
         target = majority([b.get("duplicate_of") for b in cast[f["id"]]], quorum)
         if target and not f.get("prior"):
             dups[f["id"]] = target
-    stands = {f["id"]: canonical(f["id"], dups) for f in found}
+    # What stands to fold into: a finding its own votes post, or one of the last round
+    # still open (PRIOR_OUTCOME: posted or held, open or undecided).
+    up = {
+        f["id"]
+        for f in found
+        if own[f["id"]][0] == "posted" or (f.get("prior") and own[f["id"]][0] == "held")
+    }
+    stands = {f["id"]: canonical(f["id"], dups, up) for f in found}
     # The severities of the new findings that survived, by the finding each stands as.
     group = collections.defaultdict(list)
     for f in found:
@@ -928,7 +938,7 @@ def decide(found, votes, quorum):
         elif outcome == "posted" and stands[f["id"]] != f["id"] and top == "posted":
             outcome = "duplicate"
         out.append((dict(f, sev=sev), outcome, cast[f["id"]]))
-    return out, dups
+    return out, stands
 
 
 def cap_nits(posted):
@@ -1028,11 +1038,11 @@ def gate(work, sat):
         votes[name], bad = ballot(work / SEATS / name / BALLOT, ids)
         void += bad
     quorum = len(sat) // 2 + 1
-    rows, dups = decide(found, votes, quorum)
+    rows, stands = decide(found, votes, quorum)
     posted, capped = cap_nits([f for f, out, _ in rows if out == "posted"])
     held = [f for f, out, _ in rows if out == "held"]
     decided = [
-        {"id": f["id"], "outcome": o, "stands": canonical(f["id"], dups), "votes": c}
+        {"id": f["id"], "outcome": o, "stands": stands[f["id"]], "votes": c}
         for f, o, c in rows
     ]
     write_json(

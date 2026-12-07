@@ -1288,6 +1288,28 @@ def test_a_duplicate_cycle_keeps_one(work):
     assert [f["id"] for f in verdict(work)["findings"]] == ["r1.1.1"]
 
 
+def test_a_duplicate_chain_folds_into_the_last_finding_that_stands(work):
+    """A -> B -> C, A and B posted on their own votes, C held: A folds into B, the
+    last of the chain that stands, and B stays posted; the issue is posted once."""
+    a = finder(work, "finder-1", [finding("a.py", 1, "warn", "K3")])
+    b = finder(work, "finder-2", [finding("a.py", 2, "warn", "K3")])
+    c = finder(work, "finder-3", [finding("a.py", 3, "warn", "K3")])
+    _panel.union(work, "", [a, b, c])
+    votes = [
+        ("r1.1.1", "SURVIVED", {"duplicate_of": "r1.2.1"}),
+        ("r1.2.1", "SURVIVED", {"duplicate_of": "r1.3.1"}),
+    ]
+    seat(work, "v1", votes)
+    gate(work)
+    tally = json.loads((work / "panel_tally.json").read_text())
+    assert {d["id"]: d["outcome"] for d in tally["decided"]} == {
+        "r1.1.1": "duplicate",
+        "r1.2.1": "posted",
+        "r1.3.1": "held",
+    }
+    assert [f["id"] for f in verdict(work)["findings"]] == ["r1.2.1"]
+
+
 def test_a_seat_that_votes_twice_on_a_finding_casts_no_vote_on_it(work):
     _panel.union(
         work, "", [finder(work, "finder-1", [finding("a.py", 1, "warn", "K3")])]
