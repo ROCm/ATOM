@@ -675,7 +675,7 @@ def test_draft_context_kv_fusion_sees_the_kv_half(
     from atom.models.deepseek_v41.config import build_attention_topology
     from atom.models.deepseek_v41.dspark import DeepseekV41DSpark, DraftAttention
 
-    monkeypatch.setattr(linear, "native_group32_runs_bf16", lambda: bf16)
+    monkeypatch.setattr(linear, "native_group32_runs_bf16", lambda *_: bf16)
     spec = build_attention_topology(small_config)[1]
     attention = DraftAttention(small_config, spec)
     shard = attention.wkv_shard
@@ -740,7 +740,7 @@ def test_bf16_wo_a_projects_like_a_grouped_einsum(
     from atom.models.deepseek_v41.attention import Attention
     from atom.models.deepseek_v41.config import build_attention_topology
 
-    monkeypatch.setattr(linear, "native_group32_runs_bf16", lambda: True)
+    monkeypatch.setattr(linear, "native_group32_runs_bf16", lambda *_: True)
     small_config.o_groups = 2
     attention = Attention(small_config, build_attention_topology(small_config)[1])
     assert attention.wo_a.runs_bf16 and attention.groups == 2
