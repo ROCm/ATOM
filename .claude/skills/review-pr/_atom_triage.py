@@ -27,8 +27,8 @@ test target); nothing else classifies a path.
   `/`), and every NAME_AREAS entry one of whose patterns the path's file name matches.
 - top: the path's first component (`atom` for `atom/x.py`; a top-level file's own name).
 
-K1 K2 go to every PR, K5 K8 to every PR that changes code, and K3 K4 K6 K7 K9 K10 to
-every PR that changes product code; the reviewer decides whether each one applies.
+K1 K2 go to every PR, and K1 to K10 to every PR that changes more than prose; the
+reviewer decides whether each one applies.
 triage.py's FAMILIES table says which rules each family carries and which kinds of path
 -- and, for the few keyed on an import, which top-level package `ast` finds -- derive it
 this module says what kind each path is,

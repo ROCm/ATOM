@@ -380,7 +380,7 @@ def test_the_validation_target_is_the_one_test_the_pr_touches(changed, target, b
 def test_rules_json_carries_the_facts(tmp_path):
     out = tmp_path / "rules.json"
     tiers = {"b.py": "TIER3", "a.py": "TIER1"}
-    fams = ["review-text", "generic-code"]
+    fams = ["review-md", "generic-code"]
     _atom_triage.write_facts(
         str(out), "1 files", ("Quick", "x"), ["K2", "K1"], fams, tiers
     )
@@ -389,7 +389,7 @@ def test_rules_json_carries_the_facts(tmp_path):
         "depth": "Quick",
         "depth_why": "x",
         "rules": ["K1", "K2"],
-        "families": ["review-text", "generic-code"],
+        "families": ["review-md", "generic-code"],
         "tiers": {"a.py": "TIER1", "b.py": "TIER3"},
     }
     _atom_triage.write_facts(str(out), None, None, ["K1"], [])
@@ -455,7 +455,7 @@ def test_a_backbone_file_moved_out_of_product_scope_is_read_by_its_source(tmp_pa
     assert rules["depth_why"] == f"imports triton: {dest}; tier2: {dest}"
     assert rules["coverage"].startswith("1 files / 0 added lines")
     assert rules["tiers"] == {dest: "TIER2"}
-    assert {"tier2-shared-op", "product-code"} <= set(rules["families"])
+    assert {"tier2-shared-op", "review-md"} <= set(rules["families"])
     facts, lines = _atom_triage.validation(scope["files"])
     assert facts["required"] and facts["runtime_paths"] == [dest]
     assert lines[0] == "validation triage: REQUIRED (product, test)"

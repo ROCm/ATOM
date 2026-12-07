@@ -157,9 +157,17 @@ PRODUCT = frozenset(("product",))
 EVERY = frozenset(("prose", "product", "test", "build"))
 
 
-# A Triton launch's knobs, passed to a call as keywords (launch_knobs), and the content
-# facts of a file that launches a Triton kernel, whether or not it imports triton.
-LAUNCH_KNOBS = ("num_warps", "num_stages")
+# A Triton launch's knobs, passed to a call as keywords (launch_knobs): every one the T3
+# and T8 bodies name. And the content facts of a file that launches a Triton kernel,
+# whether or not it imports triton.
+LAUNCH_KNOBS = (
+    "num_warps",
+    "num_stages",
+    "num_ctas",
+    "waves_per_eu",
+    "matrix_instr_nonkdim",
+    "kpack",
+)
 TRITON_LAUNCH = ("triton", *(f"{k}=" for k in LAUNCH_KNOBS))
 
 
@@ -319,11 +327,10 @@ FAMILIES = (
     Family("triton-grid-map", "T6", None, PRODUCT, facts=TRITON_LAUNCH),
     Family("triton-launch-knob-hardcoded", "T8", None, PRODUCT, facts=TRITON_LAUNCH),
     Family("generic-code", "A1 B1 D4"),
-    # Family K (_rules_data K): REVIEW.md's checklist. Which file is code is
-    # _atom_triage.py's; whether each check applies is the reviewer's.
-    Family("review-text", "K1 K2", types=EVERY),
-    Family("review-evidence", "K5 K8", types=EVERY),
-    Family("product-code", "K3 K4 K6 K7 K9 K10", types=PRODUCT),
+    # Family K (_rules_data K): REVIEW.md's checklist, asked of every PR with code (a
+    # tests-only one too: K4 is about tests); whether each check applies is the
+    # reviewer's.
+    Family("review-md", "K1 K2 K3 K4 K5 K6 K7 K8 K9 K10", types=EVERY),
 )
 
 

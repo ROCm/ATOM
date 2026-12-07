@@ -251,7 +251,7 @@ def test_a_rename_derives_the_families_of_its_source_too():
     moved = {"docs/x.md": {"added": 0, "status": "R", "from": "atom/model_ops/moe.py"}}
     got = [name for name, _ in triage.derive(moved)]
     assert triage.TEXT_ONLY.name not in got
-    assert {"tier2-shared-op", "product-code"} <= set(got)
+    assert {"tier2-shared-op", "review-md"} <= set(got)
 
 
 def test_a_module_the_pr_adds_resolves_and_a_syntax_error_is_not_checked(tmp_path):
@@ -413,6 +413,9 @@ def pick(fp8):
     [
         (POLICY, True),
         ("k[grid](x, num_stages=2)\n", True),
+        # The knobs the T3 and T8 bodies name besides those two, alone.
+        ("k[grid](a, waves_per_eu=2, kpack=2, num_ctas=1)\n", True),
+        ("k[grid](a, matrix_instr_nonkdim=16)\n", True),
         # A name, an annotation, a string or a **mapping is no call keyword.
         ("num_warps = 4\nnum_stages: int = 1\n", False),
         ("s = 'f(num_warps=4)'\n", False),
@@ -423,9 +426,9 @@ def pick(fp8):
 def test_a_file_passing_a_launch_knob_carries_the_triton_launch_families(
     tmp_path, text, launch
 ):
-    """T3, T6 and T8 for a product file passing a call `num_warps=` or `num_stages=`
-    (`ast`'s call keywords), triton imported or not; T1, a kernel body's mask, only for
-    a file importing triton."""
+    """T3, T6 and T8 for a product file passing a call a launch knob the T3 or T8 body
+    names (`ast`'s call keywords), triton imported or not; T1, a kernel body's mask,
+    only for a file importing triton."""
     path = "atom/model_ops/minimax_m3/prefill_policy.py"
     got = facts_of(tmp_path, {path: "a = 1\n"}, {path: text})["families"]
     for fam in TRITON[1:]:
@@ -547,6 +550,17 @@ def test_b7_is_derived_from_the_path_alone(tmp_path, path, line, b7):
     lines say does not decide it."""
     facts = facts_of(tmp_path, {path: "a\n"}, {path: line + "\n"})
     assert ("B7" in facts["rules"]) is b7
+
+
+@pytest.mark.parametrize(
+    "path", ["tests/test_m.py", "atom/models/m.py", "CMakeLists.txt"]
+)
+def test_every_review_md_check_is_asked_of_a_pr_with_code(tmp_path, path):
+    """REVIEW.md's K1 to K10 for a tests-only PR as for a product one: K4 (a test the
+    CPU lane skips, order-dependent, setting private state) is about tests."""
+    facts = facts_of(tmp_path, {path: "a\n"}, {path: "b\n"})
+    assert {f"K{i}" for i in range(1, 11)} <= set(facts["rules"])
+    assert "review-md" in facts["families"]
 
 
 @pytest.mark.parametrize(
