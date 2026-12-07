@@ -556,8 +556,8 @@ def scope_line(meta, info, found):
         )
     if bad:
         more = f" (+{len(bad) - 1} more)" if len(bad) > 1 else ""
-        # A path is the PR author's: escaped, so a name cannot open an HTML comment.
-        return f"Scope: partial -- PR #{pr} at {at}: {_panel.esc(bad[0])}{more}", False
+        # A path is the PR author's: a code span, so a name opens no markdown or reference.
+        return f"Scope: partial -- PR #{pr} at {at}: {_panel.code(bad[0])}{more}", False
     kind, words = round_words(info, head)
     stat = f"{len(files)} files +{adds} -{dels}"
     line = (

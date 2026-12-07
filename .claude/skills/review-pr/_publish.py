@@ -224,8 +224,8 @@ def permalink(finding):
 
 
 def clause(finding):
-    """The finding's problem, cut to CLAUSE characters at a word, escaped."""
-    return _panel.esc(_panel.short(finding["problem"], CLAUSE))
+    """The finding's problem, cut to CLAUSE characters at a word, a code span."""
+    return _panel.code(_panel.short(finding["problem"], CLAUSE))
 
 
 class TooLong(Exception):

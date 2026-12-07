@@ -106,6 +106,15 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: bash .claude/skills/review-pr/preflight.sh --runtime
 
+      # Every model-written field reaches a body as a code span; GitHub's own renderer
+      # (gh api markdown: render-only, nothing is posted) shows the corpus links nothing.
+      # REVIEW_PR_RENDER_REQUIRED keeps the test from skipping here.
+      - name: GitHub renders every model field as plain text
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REVIEW_PR_RENDER_REQUIRED: "1"
+        run: python3 -m pytest -q .claude/skills/review-pr/_panel_test.py -k github_renders
+
       - name: run_one.sh guards hold
         run: bash .claude/skills/review-pr/selftest.sh
 

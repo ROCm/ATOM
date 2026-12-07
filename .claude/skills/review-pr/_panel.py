@@ -70,7 +70,7 @@ card lists the open ones apart from the new findings,
 counted in the Review line by their severity, and the hidden block holds them for the
 next round. It writes verdict.json (what _publish.py posts), with
 the Scope line scope.json recorded, and renders card.md from it, every model field
-escaped (esc).
+a code span (code).
 """
 
 import collections
@@ -253,36 +253,15 @@ def plain_name(name):
     return text(name) and "/" not in name and not name.startswith(".")
 
 
-# Every ASCII punctuation character: CommonMark lets a backslash escape each of them
-# and makes the escaped one a literal, so with all of them escaped no field opens a link,
-# a reference definition, an image, emphasis, code, HTML, an entity, a heading or a list
-# item. An allowlist of what stays plain (letters, digits, space, any non-ASCII), not a
-# list of constructs: one missed construct cannot reopen markdown.
-MD_PUNCT = frozenset("!\"#$%&'()*+,-./:;<=>?@[\\]^_`{|}~")
-# What GitHub links in plain text after markdown is parsed (escapes already undone): a
-# mention, an issue or PR reference (`#N`, `owner/repo#N`, `ATOM#N` too), a bare URL
-# and a www. host. A zero-width joiner breaks each, so a field links to nothing.
-ZWJ = "\u200d"
-UNLINKED = (("@", "@" + ZWJ), ("#", "#" + ZWJ), ("://", ":" + ZWJ + "//"))
-
-
-def esc(value):
-    """A model's text for markdown on GitHub, as plain text: every ASCII punctuation
-    character backslash-escaped (MD_PUNCT) and every GitHub reference broken (UNLINKED,
-    and `www.` in any case). A path that is no UTF-8 (git_stdio) shows its bytes as
-    `\\udcXX`: a posted body is UTF-8."""
-    shown = value.encode("utf-8", "backslashreplace").decode("utf-8")
-    for found, broken in UNLINKED:
-        shown = shown.replace(found, broken)
-    shown = re.sub(r"(?i)(www)\.", lambda m: m.group(1) + ZWJ + ".", shown)
-    return "".join("\\" + c if c in MD_PUNCT else c for c in shown)
-
-
 def code(value):
-    """`value` as one inline code span: nothing in it is markdown, so it is shown as
-    it is but for backticks, which the fence outruns (one more than its longest run),
-    padded with a space where it begins or ends with one, and line breaks, each a space
-    (a line break would end the span's line and let the next open a block)."""
+    """`value` as one inline code span, the one way any text a model, a PR or git wrote
+    reaches a posted body: GitHub parses no markdown in a code span and does no reference
+    processing there (no mention, issue or commit reference, autolink or URL), so it is
+    shown as it is but for backticks, which the fence outruns (one more than its longest
+    run), padded with a space where it begins or ends with one, and line breaks, each a
+    space (a line break would end the span's line and let the next open a block). A path
+    that is no UTF-8 (git_stdio) shows its bytes as `\\udcXX`: a posted body is UTF-8.
+    """
     shown = " ".join(value.encode("utf-8", "backslashreplace").decode().splitlines())
     fence = "`" * (max(map(len, re.findall("`+", shown)), default=0) + 1)
     pad = " " if shown[:1] == "`" or shown[-1:] == "`" else ""
@@ -591,17 +570,17 @@ def read_finder(finder, work, rnd):
 
 
 def finding_line(finding):
-    """One card line, every model field escaped, the place a code span; the id goes
+    """One card line, the place and every model field a code span each; the id goes
     last."""
     where, line = finding["file"], finding.get("line")
     anchor = code(f"{where}:{line}" if line else where)
     if finding.get("side") == "base":
         anchor += " (base tip)"
-    out = f"{SEVERITY[finding['sev']]} {anchor} {esc(finding['problem'])}"
-    out += f" {esc(finding['action'])}"
+    out = f"{SEVERITY[finding['sev']]} {anchor} {code(finding['problem'])}"
+    out += f" {code(finding['action'])}"
     if finding.get("missed"):
         out += " (old code, missed in an earlier round)"
-    return out + f" [{finding['id']}]"
+    return out + f" [{code(finding['id'])}]"
 
 
 def unchecked(panel):
@@ -625,19 +604,19 @@ def review_line(posted, held, still, rejected=()):
     if still:
         count += f"; {len(still)} still open from an earlier round, each counted by its severity"
     if any(f.get("sev") == "red" for f in posted + still):
-        code, line = "block", f"🔴 BLOCK — {count}"
+        verdict, line = "block", f"🔴 BLOCK — {count}"
     elif imp or nit or still:
-        code, line = "needs_work", f"⚠️ NEEDS WORK — {count}"
+        verdict, line = "needs_work", f"⚠️ NEEDS WORK — {count}"
     elif held or rejected:
-        code = "not_verified"
+        verdict = "not_verified"
         why = [f"{len(held)} finding(s) held back"] if held else []
         why += [f"{len(rejected)} Important line(s) rejected"] if rejected else []
         line = f"⏸ NOT VERIFIED — {', '.join(why)}, none posted"
     else:
-        code, line = "lgtm", "✅ LGTM — 0 Important, 0 Nit, nothing to fix"
+        verdict, line = "lgtm", "✅ LGTM — 0 Important, 0 Nit, nothing to fix"
     if held and (imp or nit or still):
         line += f"; {len(held)} more held back"
-    return code, f"Review: {line}"
+    return verdict, f"Review: {line}"
 
 
 def coverage(facts):
@@ -650,21 +629,21 @@ def verdict_of(rnd, card, findings, held, priors, notes, carry, rejected=()):
     is (still open, [(closed, why)]) of the last round's open findings; `rejected` the
     Important lines union rejected (unchecked)."""
     still, closed = priors
-    code, review = review_line(findings, held, still, rejected)
+    verdict, review = review_line(findings, held, still, rejected)
     return {
         "pr": rnd.meta.get("number"),
         "head": rnd.meta.get("headRefOid"),
-        "verdict": code,
-        "severity": "high" if code == "block" else "ok",
+        "verdict": verdict,
+        "severity": "high" if verdict == "block" else "ok",
         "review": review,
-        "what": esc(card["what"]),
+        "what": code(card["what"]),
         "coverage": coverage(rnd.facts),
         "scope": rnd.kept.get("line"),
-        "validation": f"Validation: {esc(card['validation'])}",
+        "validation": f"Validation: {code(card['validation'])}",
         "notes": list(notes),
         "findings": [dict(f, text=finding_line(f)) for f in findings],
         "still_open": [still_line(f) for f in still],
-        "closed": [f"{still_line(f)} — {esc(why)}" for f, why in closed],
+        "closed": [f"{still_line(f)} — {code(why)}" for f, why in closed],
         "carry": carry,
     }
 
@@ -719,12 +698,12 @@ def carried(body):
 
 def still_line(prior):
     """One card line for a finding of an earlier round still open: its own words, as
-    that round's hidden block carried them, escaped."""
+    that round's hidden block carried them, each a code span."""
     where, line = str(prior.get("file")), prior.get("line")
     anchor = code(f"{where}:{line}" if type(line) is int else where)
     sev = SEVERITY.get(prior.get("sev"), SEVERITY["warn"])
-    problem = esc(short(str(prior.get("problem")), CARRY_PROBLEM))
-    return f"{sev} {anchor} {problem} [{esc(str(prior['id']))}]"
+    problem = code(short(str(prior.get("problem")), CARRY_PROBLEM))
+    return f"{sev} {anchor} {problem} [{code(str(prior['id']))}]"
 
 
 STILL_OPEN = "**Still open from an earlier round:**"
@@ -991,7 +970,7 @@ def panel_notes(panel, rows, voted, sat, quorum, capped, still):
     said = collections.Counter(out for _, out, _ in rows)
     new = [f for f, _, _ in rows if not f.get("prior")]
     line = f"Panel: {len(panel['finders'])} finder(s)"
-    line += f" ({esc(panel['note'])})" if panel.get("note") else ""
+    line += f" ({code(panel['note'])})" if panel.get("note") else ""
     if panel.get("dropped"):
         line += f", {len(panel['dropped'])} dropped ({', '.join(panel['dropped'])})"
     nrej = sum(len(v) for v in panel.get("rejected", {}).values())

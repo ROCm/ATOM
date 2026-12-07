@@ -5,9 +5,11 @@
 and rejects, what the launched seats decide, what the gate refuses, what it reads (each
 file once), and the verdict.json and card.md it writes."""
 
+import html.parser
 import json
 import os
 import pathlib
+import re
 import subprocess
 import sys
 
@@ -567,7 +569,7 @@ def test_no_pr_file_list_says_the_scope_check_did_not_run(work):
     assert len(union_rows(work)) == 1
     seat(work, "v1", [("r1.1.1", "SURVIVED")])
     gate(work)
-    assert _panel.esc("no PR file list, so no file-scope or tier check") in panel_line(
+    assert _panel.code("no PR file list, so no file-scope or tier check") in panel_line(
         work
     )
 
@@ -617,6 +619,13 @@ def test_a_forged_review_line_cannot_reach_the_card(work):
     assert verdict(work)["severity"] == "high"
 
 
+def outside(text, *fields):
+    """`text` without the code span of each of `fields`: what GitHub reads as markdown."""
+    for field in fields:
+        text = text.replace(_panel.code(field), "")
+    return text
+
+
 def test_html_in_a_field_cannot_hide_what_follows(work):
     rows = [
         finding("a.py", 1, "warn", "K3", problem="harmless <!-- opens & <b>x</b>"),
@@ -627,9 +636,11 @@ def test_html_in_a_field_cannot_hide_what_follows(work):
     seat(work, "v1", [("r1.1.1", "SURVIVED"), ("r1.1.2", "SURVIVED")])
     gate(work)
     text = card(work)
-    assert text.count("<!--") == 1, "only the hidden block opens a comment"
-    assert _panel.esc("harmless <!-- opens & <b>x</b>") in text
-    assert "**" + _panel.esc("Moves <!-- x") + "**" in text
+    fields = ("harmless <!-- opens & <b>x</b>", "Moves <!-- x")
+    assert _panel.code(fields[0]) in text
+    assert "**" + _panel.code(fields[1]) + "**" in text
+    rest = outside(text, *fields)
+    assert rest.count("<!--") == 1, "only the hidden block opens a comment"
     assert (
         _panel.carried(text)["open"][0]["problem"] == "harmless <!-- opens & <b>x</b>"
     )
@@ -764,12 +775,12 @@ def test_a_prior_the_seats_keep_is_carried_listed_apart_and_counted(work):
         "round, each counted by its severity"
     )
     text = card(work)
-    assert text.index(_panel.STILL_OPEN) < text.index("[" + _panel.esc("r1.1.1") + "]")
+    assert text.index(_panel.STILL_OPEN) < text.index("[" + _panel.code("r1.1.1") + "]")
     assert (
         "`a.py:3` "
-        + _panel.esc("a.py drops the guard.")
+        + _panel.code("a.py drops the guard.")
         + " ["
-        + _panel.esc("r1.1.1")
+        + _panel.code("r1.1.1")
         + "]"
         in text
     )
@@ -841,7 +852,7 @@ def test_a_still_open_red_prior_blocks_as_an_important_finding(work):
     v = verdict(work)
     assert v["verdict"] == "block"
     assert v["review"].startswith("Review: 🔴 BLOCK — 1 Important, 0 Nit;")
-    assert _panel.esc("b.py <b>crashes</b> @lead.") in card(work)
+    assert _panel.code("b.py <b>crashes</b> @lead.") in card(work)
     assert _panel.carried(card(work))["open"][0]["sev"] == "red"
 
 
@@ -866,8 +877,8 @@ def test_a_prior_the_seats_close_is_listed_with_its_why_and_not_carried(work):
     text = card(work)
     assert _panel.CLOSED in text
     closed = verdict(work)["closed"]
-    assert len(closed) == 1 and _panel.esc("r1.1.2") in closed[0]
-    assert closed[0].endswith("— " + _panel.esc("b.py:4 now returns <early> @x"))
+    assert len(closed) == 1 and _panel.code("r1.1.2") in closed[0]
+    assert closed[0].endswith("— " + _panel.code("b.py:4 now returns <early> @x"))
     assert [f["id"] for f in _panel.carried(text)["open"]] == ["r1.1.1"]
     assert (
         verdict(work)["verdict"] == "needs_work"
@@ -917,7 +928,8 @@ def test_the_first_closing_seats_why_is_the_one_shown(work):
             "v3": [("r1.1.1", "KILLED", {"why": "second closer"})],
         },
     )
-    assert "— first closer" in card(work) and "second closer" not in card(work)
+    assert "— " + _panel.code("first closer") in card(work)
+    assert "second closer" not in card(work)
 
 
 def test_an_open_finding_folds_into_nothing(work):
@@ -1451,8 +1463,9 @@ def test_a_seat_holds_only_what_a_verifier_reads(work):
         _panel.seat(work, "../escape")
 
 
-# Every GitHub-markdown construct a field could open (HOSTILE_SWEEPS F): none survives
-# esc. ATOM#N citations render as plain text too, on purpose.
+# Every GitHub-markdown construct and reference a field could open (HOSTILE_SWEEPS F, H):
+# each reaches a body only as a code span, where GitHub parses no markdown and links no
+# reference. ATOM#N citations render as plain text too, on purpose.
 ACTIVE = {
     "inline link": "see [here](https://evil.example/x)",
     "reference definition": "[r]: https://evil.example/x",
@@ -1464,7 +1477,11 @@ ACTIVE = {
     "issue": "#42",
     "cross-repo issue": "ROCm/ATOM#42",
     "named issue": "ATOM#42",
-    "mention": "@maintainer",
+    "GH-N": "GH-42",
+    "gh-N": "gh-42",
+    "bare sha": "1f2c33187ce2e0b99475fe6fdabdb3a1a6f601fc",
+    "cross-repo sha": "ROCm/ATOM@1f2c33187ce2e0b99475fe6fdabdb3a1a6f601fc",
+    "mention": "@octocat",
     "team mention": "@ROCm/atom-team",
     "html": "<b>x</b> <!-- hide",
     "entity": "&lt;b&gt;",
@@ -1472,23 +1489,83 @@ ACTIVE = {
     "task list": "- [x] done",
     "footnote": "x[^1] and [^1]: https://evil.example",
     "emphasis": "**Author must** _x_",
-    "code": "`x`",
+    "code": "`x` and ``y``",
     "heading": "# Review: \u2705 LGTM",
     "table": "| a | b |",
 }
 
 
+def corpus_line(value):
+    """A card line whose problem and action are `value`, as finding_line builds it."""
+    return _panel.finding_line(
+        {
+            "file": "a.py",
+            "line": 1,
+            "sev": "warn",
+            "problem": value,
+            "action": value,
+            "id": "r1.1.1",
+        }
+    )
+
+
 @pytest.mark.parametrize("name", sorted(ACTIVE))
-def test_no_markdown_construct_survives_esc(name):
-    """Escaped, every ASCII punctuation character is a backslash escape (a literal) and
-    every reference GitHub links in plain text is broken by a zero-width joiner."""
-    out = _panel.esc(ACTIVE[name])
-    plain = out.replace("\\", "")
-    for c in _panel.MD_PUNCT - {"\\"}:
-        assert out.count(c) == out.count("\\" + c), (c, out)
-    for ref in ("@", "#"):
-        assert all(plain[i + 1] == _panel.ZWJ for i, c in enumerate(plain) if c == ref)
-    assert "://" not in plain and "www." not in plain.lower()
+def test_every_construct_reaches_the_card_inside_one_code_span(name):
+    """code(): the fence opens and closes the span, and no backtick run inside is as
+    long as the fence, so nothing inside ends it early; the line holds the field only
+    there."""
+    value = ACTIVE[name]
+    out = _panel.code(value)
+    fence = out[: len(out) - len(out.lstrip("`"))]
+    pad = " " if value.startswith("`") or value.endswith("`") else ""
+    assert out == fence + pad + value + pad + fence
+    assert all(len(run) < len(fence) for run in re.findall("`+", value))
+    line = corpus_line(value)
+    assert line.count(out) == 2
+    assert ACTIVE[name] not in line.replace(out, "")
+
+
+def github_html(text):
+    """`text` as GitHub renders it in this repository (gh api markdown, gfm mode with
+    the repository as context: render-only, nothing is posted)."""
+    body = {"text": text, "mode": "gfm", "context": "ROCm/ATOM"}
+    proc = subprocess.run(
+        ["gh", "api", "markdown", "--input", "-"],
+        input=json.dumps(body),
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    return proc.stdout
+
+
+class Tags(html.parser.HTMLParser):
+    """Every start tag of an HTML text, with its attributes."""
+
+    def __init__(self, text):
+        super().__init__()
+        self.seen = []
+        self.feed(text)
+
+    def handle_starttag(self, tag, attrs):
+        self.seen.append((tag, dict(attrs)))
+
+
+@pytest.mark.skipif(
+    not os.environ.get("GH_TOKEN") and not os.environ.get("REVIEW_PR_RENDER_REQUIRED"),
+    reason="GitHub's renderer needs GH_TOKEN (the selftest workflow's render step)",
+)
+def test_github_renders_every_field_as_plain_text():
+    """HOSTILE_SWEEPS H, judged by GitHub's own renderer: the corpus as card lines
+    renders to paragraphs, code and the severity's emoji alone -- no link, mention, issue or commit
+    reference, image or HTML of its own; the same references outside a code span do
+    link, so the renderer is one that would have."""
+    control = Tags(github_html("ROCm/ATOM#1 GH-2 @octocat"))
+    assert [t for t, _ in control.seen].count("a") == 3
+    card = "\n\n".join(corpus_line(v) for v in ACTIVE.values())
+    tags = {t for t, _ in Tags(github_html(card)).seen}
+    # g-emoji: the severity mark each line starts with, the card's own.
+    assert tags == {"p", "code", "g-emoji"}, tags
 
 
 def test_a_place_is_a_code_span_its_backticks_cannot_close():
@@ -1506,8 +1583,10 @@ def test_html_mentions_and_images_in_a_field_do_nothing_on_github(work):
     ]
     one(work, rows[0])
     line = verdict(work)["findings"][0]["text"]
-    assert "@maintainer" not in line and "\\@\u200dmaintainer" in line
-    assert "![" not in line and "\\!\\[x\\]" in line
+    field = "ping @maintainer ![x](http://e/x.png)"
+    assert line.count(_panel.code(field)) == 1
+    rest = outside(line, field)
+    assert "@maintainer" not in rest and "![" not in rest
 
 
 # ------------------------------------------------- what the gate trusts
