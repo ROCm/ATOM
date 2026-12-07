@@ -448,7 +448,13 @@ def projection(monkeypatch):
     cls = next(
         n for n in tree.body if isinstance(n, ast.ClassDef) and n.name == "MLAAttention"
     )
-    method_names = {"_q_proj_and_k_up_proj", "forward_impl"}
+    method_names = {
+        "_q_proj_and_k_up_proj",
+        "forward_impl",
+        "decode_q_out",
+        "_prepare_decode_q",
+        "_write_q_out",
+    }
     methods = [
         n for n in cls.body if isinstance(n, ast.FunctionDef) and n.name in method_names
     ]
@@ -467,6 +473,7 @@ def projection(monkeypatch):
         "qrep_for_step": lambda *args: False,
         "pcp_is_enabled": lambda: False,
         "_MLA_Q_OUT_PADDED_DIM": 16,
+        "AttentionMetaData": object,
     }
     exec(  # noqa: S102 - checked-in production bodies, following the V-up CPU test
         compile(

@@ -1670,7 +1670,7 @@ def test_rebuild_sparse_dcp_persistent_metadata_call_sites_use_their_own_width()
                 by_enclosing_func[func.name] = _name(node.args[6])
 
     assert by_enclosing_func == {
-        "_forward_decode": "self.dcp_kernel_num_heads",
+        "decode_latent": "self.dcp_kernel_num_heads",
         "_forward_prefill_mla": "q.shape[1]",
     }, (
         "a _rebuild_sparse_dcp_persistent_metadata call site is passing the "

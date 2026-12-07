@@ -3121,6 +3121,41 @@ class MLAAttention(nn.Module):
         return_lse: bool = False,
         q_prepadded: bool = False,
     ) -> torch.Tensor:
+        if return_lse:
+            o, final_lse = self.decode_latent(
+                q, kv_c_and_k_pe_cache, attn_metadata, q_prepadded, return_lse=True
+            )
+            # Bound for a cross-rank combine rather than the bmm: materialise.
+            return o.contiguous(), final_lse.contiguous()
+        return self.decode(q, kv_c_and_k_pe_cache, attn_metadata, q_prepadded)
+
+    def decode(
+        self,
+        q: torch.Tensor,
+        kv_c_and_k_pe_cache: torch.Tensor,
+        attn_metadata: AttentionMetaData,
+        q_prepadded: bool | None = None,
+    ) -> torch.Tensor:
+        """The decode attention's output from a `decode_q_out`: `decode_latent`,
+        then the v-up projection and `o_proj`."""
+        return self._v_up_proj_and_o_proj(
+            self.decode_latent(q, kv_c_and_k_pe_cache, attn_metadata, q_prepadded)
+        )
+
+    def decode_latent(
+        self,
+        q: torch.Tensor,
+        kv_c_and_k_pe_cache: torch.Tensor,
+        attn_metadata: AttentionMetaData,
+        q_prepadded: bool | None = None,
+        return_lse: bool = False,
+    ):
+        """The MLA decode of `q` (a `decode_q_out`) against the KV cache, before
+        the v-up: `o` `[rows, heads, kv_lora_rank]`, or `(o, lse)` with
+        `return_lse`. `q_prepadded`: `q` is already at the kernel's padded head
+        width; None takes it as `decode_q_out` writes it."""
+        if q_prepadded is None:
+            q_prepadded = self._fused_q_head_pad
         # attn_metadata.causal is True for the target; False only for DSpark's
         # bidirectional draft block (set by the proposer). The asm kernel picks
         # a different .co by this flag, so the target must stay causal.
@@ -3367,10 +3402,8 @@ class MLAAttention(nn.Module):
             final_lse = self._restore_decode_query_heads(final_lse, num_heads_q)
 
         if return_lse:
-            # Bound for a cross-rank combine rather than the bmm: materialise.
-            return o.contiguous(), final_lse.contiguous()
-
-        return self._v_up_proj_and_o_proj(o)
+            return o, final_lse
+        return o
 
     def _write_kv(self, kv_cache, k_nope, k_rope, slot_mapping):
         """Write an already-roped k (kv_lora + rope) into the k-cache at
@@ -3668,6 +3701,214 @@ class MLAAttention(nn.Module):
         # The single pass returns its rows with the heads flattened.
         return output.view(-1, self.num_heads, self.v_head_dim)
 
+    def _prepare_decode_q(
+        self, q, q_scale, k_nope, k_rope, positions, kv_cache, attn_metadata, use_qrep
+    ):
+        """The decode q writer's `DecodeQ` for this step; None without a writer
+        or when it declines."""
+        if self._decode_q_writer is None:
+            return None
+        return self._decode_q_writer.prepare(
+            self,
+            q=q,
+            q_scale=q_scale,
+            k_nope=k_nope,
+            k_rope=k_rope,
+            positions=positions,
+            kv_cache=kv_cache,
+            attn_metadata=attn_metadata,
+            use_qrep=use_qrep,
+        )
+
+    def decode_q_out(
+        self,
+        q: torch.Tensor,
+        q_scale: torch.Tensor | None,
+        k_nope: torch.Tensor,
+        k_rope: torch.Tensor,
+        positions: torch.Tensor,
+        kv_cache: torch.Tensor,
+        attn_metadata: AttentionMetaData,
+        use_qrep: bool = False,
+    ) -> torch.Tensor:
+        """The decode query `decode_latent` takes, from the q_a-normed `q` and
+        its scale: q_proj and the K-up absorb, then the q RoPE into `q_out`,
+        with this step's KV-cache rows written from `k_nope` / un-roped
+        `k_rope` (the FP8 cache; `kv_format` None)."""
+        pre = self._prepare_decode_q(
+            q, q_scale, k_nope, k_rope, positions, kv_cache, attn_metadata, use_qrep
+        )
+        if pre is None:
+            q_nope, q_rope = self._q_proj_and_k_up_proj(
+                q, x_scale=q_scale, group=use_qrep
+            )
+            q_out_prestored = None
+        elif pre.rope_cache_done:
+            # The writer also wrote the RoPE slice and the KV cache.
+            return pre.q_out
+        else:
+            q_nope, q_rope, q_out_prestored = pre.q_nope, pre.q_rope, pre.q_out
+        return self._write_q_out(
+            q_nope,
+            q_rope,
+            k_nope,
+            k_rope,
+            positions,
+            kv_cache,
+            attn_metadata,
+            use_qrep,
+            attn_metadata.slot_mapping,
+            q_out_prestored=q_out_prestored,
+        )
+
+    def _write_q_out(
+        self,
+        q_nope,
+        q_rope,
+        k_nope,
+        k_rope,
+        positions,
+        kv_cache,
+        attn_metadata,
+        use_qrep,
+        write_slot_mapping,
+        q_out_prestored=None,
+        absorb_into_q_out=False,
+    ) -> torch.Tensor:
+        """`q_out` (the writer's, or allocated at the width the MLA kernels
+        dispatch on) with the q RoPE written into it, and the k rows written
+        into the KV cache at `write_slot_mapping` by the same fused kernel."""
+        if q_out_prestored is not None:
+            q_out = q_out_prestored
+        elif self.use_seg_mla:
+            # Seg path: allocate q_out with a padded last dim so each head row
+            # has a 768-byte stride (required by the gfx1250 decode asm). The
+            # kernel only writes the first kv_lora_rank + qk_rope_head_dim
+            # columns; the padding tail is left untouched and never read.
+            q_out = torch.empty(
+                (
+                    q_nope.shape[0],
+                    self.num_heads,
+                    _MLA_Q_OUT_PADDED_DIM,
+                ),
+                dtype=attn_metadata.dtype_q,
+                device=q_nope.device,
+            )
+        elif self._fused_q_head_pad:
+            # Allocate at the width the MLA kernels dispatch on, zeroed so
+            # the dead lanes match what F.pad used to produce, and let the
+            # fused write below fill the real-head slice in place. `q_out`
+            # therefore reaches attention already padded.
+            q_out = torch.zeros(
+                (
+                    q_nope.shape[0],
+                    self.padded_num_heads,
+                    self.kv_lora_rank + self.qk_rope_head_dim,
+                ),
+                dtype=attn_metadata.dtype_q,
+                device=q_nope.device,
+            )
+        else:
+            q_out = torch.empty(
+                (
+                    q_nope.shape[0],
+                    self.qrep_num_heads if use_qrep else self.num_heads,
+                    self.kv_lora_rank + self.qk_rope_head_dim,
+                ),
+                dtype=attn_metadata.dtype_q,
+                device=q_nope.device,
+            )
+        # What the fused writer fills: the real heads only. Under
+        # `_fused_q_head_pad` that is a slice of the padded buffer above,
+        # reached through the kernel's runtime q_out strides.
+        q_out_write = q_out[:, : self.num_heads] if self._fused_q_head_pad else q_out
+        if kv_cache.numel() > 0:
+            if self.kv_shuffled:
+                shuffled_cache = self._shuffled_kv_view(kv_cache)
+                triton_fused_qk_rope_cat_and_cache_mla(
+                    q_nope,
+                    q_rope,
+                    k_nope.view(-1, self.num_kv_heads, self.kv_lora_rank),
+                    k_rope.view(-1, self.num_kv_heads, self.qk_rope_head_dim),
+                    shuffled_cache,
+                    write_slot_mapping,
+                    positions,
+                    self.rotary_emb.cos_cache,
+                    self.rotary_emb.sin_cache,
+                    self._k_scale,
+                    self.rotary_emb.is_neox_style,
+                    num_decode_toks_for_zeros=0,
+                    apply_scale=True,
+                    q_out=q_out,
+                    shuffled_kv_cache=True,
+                    q_nope_prestored=q_out_prestored is not None,
+                )
+            elif self.use_seg_mla and self.dcp_world_size <= 1:
+                kv_cache_seg = self._seg_kv_cache_view(kv_cache)
+                fused_qk_rope_concat_and_cache_mla_seg(
+                    q_nope,
+                    q_rope,
+                    k_nope,
+                    k_rope,
+                    # Flat seg layout: [num_blocks, page_size*(kv_lora + pe)].
+                    kv_cache_seg,
+                    q_out,
+                    write_slot_mapping,
+                    self._k_scale,
+                    self._q_scale,
+                    positions,
+                    self.rotary_emb.cos_cache,
+                    self.rotary_emb.sin_cache,
+                    is_neox=self.rotary_emb.is_neox_style,
+                )
+            else:
+                # DCP: q_out is head all-gathered, so every rank must compute
+                # Q RoPE for all tokens (incl. slot=-1 non-owned). Non-DCP
+                # keeps the default (early-return on padded tokens).
+                fused_qk_rope_concat_and_cache_mla(
+                    # Absorbing into q_out, this op is wanted only for the
+                    # rope half and the KV write: a one-row stand-in keeps
+                    # it off q_nope, and the absorb below overwrites the
+                    # nope half it stores. shortcut: that nope store is one
+                    # wasted FP8 q_out[..., :L] write; drop it once the
+                    # absorb kernel also writes the rope half, or aiter's
+                    # q_nope_prestored writer runs off gfx1250.
+                    (
+                        q_rope.new_empty(self.kv_lora_rank).expand(
+                            *q_rope.shape[:2], -1
+                        )
+                        if absorb_into_q_out
+                        else q_nope
+                    ),
+                    q_rope,
+                    k_nope,
+                    k_rope,
+                    kv_cache.view(
+                        kv_cache.shape[0],
+                        -1,
+                        self.kv_lora_rank + self.qk_rope_head_dim,
+                    ),
+                    q_out_write,
+                    write_slot_mapping,
+                    self._k_scale,
+                    self._q_scale,
+                    positions,
+                    self.rotary_emb.cos_cache,
+                    self.rotary_emb.sin_cache,
+                    is_neox=self.rotary_emb.is_neox_style,
+                    is_nope_first=True,
+                    compute_all_q_rope=self.dcp_world_size > 1,
+                )
+                if absorb_into_q_out:
+                    fused_bf16_bmm_cat_quant_pad_mla(
+                        q_nope.transpose(0, 1),
+                        self.W_K_qrep.transpose(1, 2),
+                        None,
+                        self._q_scale,
+                        out=q_out_write,
+                    )
+        return q_out
+
     def forward_impl(
         self,
         q: torch.Tensor,
@@ -3745,6 +3986,25 @@ class MLAAttention(nn.Module):
                 return self.kv_format.decode(
                     self, q, q_scale, k_nope, k_rope, positions, attn_metadata, use_qrep
                 )
+            if not context.is_prefill:
+                q_out = self.decode_q_out(
+                    q,
+                    q_scale,
+                    k_nope,
+                    k_rope,
+                    positions,
+                    kv_cache,
+                    attn_metadata,
+                    use_qrep=use_qrep,
+                )
+                if self.dcp_world_size > 1:
+                    return self._dcp_decode(q_out, kv_cache, attn_metadata, use_qrep)
+                return self._forward_decode(
+                    q_out,
+                    kv_cache,
+                    attn_metadata,
+                    q_prepadded=self._fused_q_head_pad,
+                )
             q_out_prestored = None
             absorb_into_q_out = (
                 use_qrep
@@ -3756,25 +4016,20 @@ class MLAAttention(nn.Module):
                     q, x_scale=q_scale, group=use_qrep, k_up_proj=False
                 )
             elif (
-                self._decode_q_writer is not None
-                and (
-                    pre := self._decode_q_writer.prepare(
-                        self,
-                        q=q,
-                        q_scale=q_scale,
-                        k_nope=k_nope,
-                        k_rope=k_rope,
-                        positions=positions,
-                        kv_cache=kv_cache,
-                        attn_metadata=attn_metadata,
-                        use_qrep=use_qrep,
-                    )
+                pre := self._prepare_decode_q(
+                    q,
+                    q_scale,
+                    k_nope,
+                    k_rope,
+                    positions,
+                    kv_cache,
+                    attn_metadata,
+                    use_qrep,
                 )
-                is not None
-            ):
+            ) is not None:
                 if pre.rope_cache_done:
-                    # The writer also wrote the RoPE slice and the KV cache, on
-                    # pure decode: only the decode attention is left.
+                    # The writer also wrote the RoPE slice and the KV cache:
+                    # only the decode attention is left.
                     return self._forward_decode(pre.q_out, kv_cache, attn_metadata)
                 q_nope, q_rope, q_out_prestored = pre.q_nope, pre.q_rope, pre.q_out
             else:
@@ -3809,171 +4064,41 @@ class MLAAttention(nn.Module):
             else:
                 write_slot_mapping = attn_metadata.slot_mapping
 
-            if q_out_prestored is not None:
-                q_out = q_out_prestored
-            elif self.use_seg_mla:
-                # Seg path: allocate q_out with a padded last dim so each head row
-                # has a 768-byte stride (required by the gfx1250 decode asm). The
-                # kernel only writes the first kv_lora_rank + qk_rope_head_dim
-                # columns; the padding tail is left untouched and never read.
-                q_out = torch.empty(
-                    (
-                        q_nope.shape[0],
-                        self.num_heads,
-                        _MLA_Q_OUT_PADDED_DIM,
-                    ),
-                    dtype=attn_metadata.dtype_q,
-                    device=q_nope.device,
-                )
-            elif self._fused_q_head_pad:
-                # Allocate at the width the MLA kernels dispatch on, zeroed so
-                # the dead lanes match what F.pad used to produce, and let the
-                # fused write below fill the real-head slice in place. `q_out`
-                # therefore reaches attention already padded.
-                q_out = torch.zeros(
-                    (
-                        q_nope.shape[0],
-                        self.padded_num_heads,
-                        self.kv_lora_rank + self.qk_rope_head_dim,
-                    ),
-                    dtype=attn_metadata.dtype_q,
-                    device=q_nope.device,
-                )
-            else:
-                q_out = torch.empty(
-                    (
-                        q_nope.shape[0],
-                        self.qrep_num_heads if use_qrep else self.num_heads,
-                        self.kv_lora_rank + self.qk_rope_head_dim,
-                    ),
-                    dtype=attn_metadata.dtype_q,
-                    device=q_nope.device,
-                )
-            # What the fused writer fills: the real heads only. Under
-            # `_fused_q_head_pad` that is a slice of the padded buffer above,
-            # reached through the kernel's runtime q_out strides.
-            q_out_write = (
-                q_out[:, : self.num_heads] if self._fused_q_head_pad else q_out
+            q_out = self._write_q_out(
+                q_nope,
+                q_rope,
+                k_nope,
+                k_rope,
+                positions,
+                kv_cache,
+                attn_metadata,
+                use_qrep,
+                write_slot_mapping,
+                q_out_prestored=q_out_prestored,
+                absorb_into_q_out=absorb_into_q_out,
             )
-            if kv_cache.numel() > 0:
-                if self.kv_shuffled:
-                    shuffled_cache = self._shuffled_kv_view(kv_cache)
-                    triton_fused_qk_rope_cat_and_cache_mla(
-                        q_nope,
-                        q_rope,
-                        k_nope.view(-1, self.num_kv_heads, self.kv_lora_rank),
-                        k_rope.view(-1, self.num_kv_heads, self.qk_rope_head_dim),
-                        shuffled_cache,
-                        write_slot_mapping,
-                        positions,
-                        self.rotary_emb.cos_cache,
-                        self.rotary_emb.sin_cache,
-                        self._k_scale,
-                        self.rotary_emb.is_neox_style,
-                        num_decode_toks_for_zeros=0,
-                        apply_scale=True,
-                        q_out=q_out,
-                        shuffled_kv_cache=True,
-                        q_nope_prestored=q_out_prestored is not None,
-                    )
-                elif self.use_seg_mla and self.dcp_world_size <= 1:
-                    kv_cache_seg = self._seg_kv_cache_view(kv_cache)
-                    fused_qk_rope_concat_and_cache_mla_seg(
-                        q_nope,
-                        q_rope,
-                        k_nope,
-                        k_rope,
-                        # Flat seg layout: [num_blocks, page_size*(kv_lora + pe)].
-                        kv_cache_seg,
-                        q_out,
-                        write_slot_mapping,
-                        self._k_scale,
-                        self._q_scale,
-                        positions,
-                        self.rotary_emb.cos_cache,
-                        self.rotary_emb.sin_cache,
-                        is_neox=self.rotary_emb.is_neox_style,
-                    )
-                else:
-                    # DCP: q_out is head all-gathered, so every rank must compute
-                    # Q RoPE for all tokens (incl. slot=-1 non-owned). Non-DCP
-                    # keeps the default (early-return on padded tokens).
-                    fused_qk_rope_concat_and_cache_mla(
-                        # Absorbing into q_out, this op is wanted only for the
-                        # rope half and the KV write: a one-row stand-in keeps
-                        # it off q_nope, and the absorb below overwrites the
-                        # nope half it stores. shortcut: that nope store is one
-                        # wasted FP8 q_out[..., :L] write; drop it once the
-                        # absorb kernel also writes the rope half, or aiter's
-                        # q_nope_prestored writer runs off gfx1250.
-                        (
-                            q_rope.new_empty(self.kv_lora_rank).expand(
-                                *q_rope.shape[:2], -1
-                            )
-                            if absorb_into_q_out
-                            else q_nope
-                        ),
-                        q_rope,
-                        k_nope,
-                        k_rope,
-                        kv_cache.view(
-                            kv_cache.shape[0],
-                            -1,
-                            self.kv_lora_rank + self.qk_rope_head_dim,
-                        ),
-                        q_out_write,
-                        write_slot_mapping,
-                        self._k_scale,
-                        self._q_scale,
-                        positions,
-                        self.rotary_emb.cos_cache,
-                        self.rotary_emb.sin_cache,
-                        is_neox=self.rotary_emb.is_neox_style,
-                        is_nope_first=True,
-                        compute_all_q_rope=self.dcp_world_size > 1,
-                    )
-                    if absorb_into_q_out:
-                        fused_bf16_bmm_cat_quant_pad_mla(
-                            q_nope.transpose(0, 1),
-                            self.W_K_qrep.transpose(1, 2),
-                            None,
-                            self._q_scale,
-                            out=q_out_write,
-                        )
-                # q_out = self.fused_kv_bmm(q, q_scale, k_nope, k_rope, positions, kv_cache, attn_metadata)
+            if pcp and kv_cache.numel() > 0:
+                # Complete the full k-cache: rope the gathered full k (in
+                # place) then write every real slot, overwriting the fused
+                # kernel's throwaway owned-slot write. The rope kernel is
+                # 2-component and needs a non-None partner, so pass a
+                # throwaway query of matching length.
+                self.rotary_emb(
+                    positions_full, k_rope_full, torch.empty_like(k_rope_full)
+                )
+                self._write_kv(
+                    kv_cache,
+                    k_nope_full,
+                    k_rope_full,
+                    attn_metadata.slot_mapping,
+                )
 
-                if pcp:
-                    # Complete the full k-cache: rope the gathered full k (in
-                    # place) then write every real slot, overwriting the fused
-                    # kernel's throwaway owned-slot write. The rope kernel is
-                    # 2-component and needs a non-None partner, so pass a
-                    # throwaway query of matching length.
-                    self.rotary_emb(
-                        positions_full, k_rope_full, torch.empty_like(k_rope_full)
-                    )
-                    self._write_kv(
-                        kv_cache,
-                        k_nope_full,
-                        k_rope_full,
-                        attn_metadata.slot_mapping,
-                    )
-
-            if context.is_prefill:
-                if self.is_sparse_mla and self.dcp_world_size > 1:
-                    output = self._dcp_sparse_prefill(
-                        q_out, kv_cache, attn_metadata, use_qrep
-                    )
-                else:
-                    output = self._forward_prefill_mla(
-                        q_out,
-                        kv_cache,
-                        attn_metadata,
-                        q_prepadded=self._fused_q_head_pad,
-                    )
-            elif self.dcp_world_size > 1:
-                output = self._dcp_decode(q_out, kv_cache, attn_metadata, use_qrep)
+            if self.is_sparse_mla and self.dcp_world_size > 1:
+                output = self._dcp_sparse_prefill(
+                    q_out, kv_cache, attn_metadata, use_qrep
+                )
             else:
-                output = self._forward_decode(
+                output = self._forward_prefill_mla(
                     q_out,
                     kv_cache,
                     attn_metadata,

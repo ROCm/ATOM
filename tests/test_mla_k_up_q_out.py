@@ -233,7 +233,7 @@ def test_a_writer_that_wrote_rope_and_cache_goes_to_the_decode_tail(projection):
     x = torch.zeros(tokens, 18, dtype=torch.bfloat16)
     k_nope, k_rope = torch.zeros(tokens, 8), torch.zeros(tokens, 1, 2)
     positions, q_scale = torch.arange(tokens), torch.ones(tokens, 1)
-    layer._forward_decode = lambda *args: args
+    layer._forward_decode = lambda *args, **kwargs: args
     result = layer.forward_impl(x, k_nope, k_rope, positions, q_scale)
     assert len(result) == 3
     assert result[0] is q_out and result[1] is cache and result[2] is metadata
