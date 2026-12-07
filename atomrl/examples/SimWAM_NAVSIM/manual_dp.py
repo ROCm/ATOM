@@ -10,6 +10,7 @@ DeepSpeed ZeRO-1 for this model; the training CUDA graphs need this mode.
 
 from __future__ import annotations
 
+import ast
 import logging
 import os
 
@@ -164,11 +165,27 @@ class MasterAdamW:
         self.loaded = True
 
 
+def _drop_deepspeed_check(fn) -> None:
+    """Remove the one top-level ``if`` on ``DEEPSPEED`` from the function node ``fn``."""
+    body = [
+        n
+        for n in fn.body
+        if not (isinstance(n, ast.If) and "DEEPSPEED" in ast.unparse(n.test))
+    ]
+    if len(body) != len(fn.body) - 1:
+        raise RuntimeError(
+            f"manual_dp: expected one DeepSpeed check in SimWAMGRPOTrainer.__init__, found "
+            f"{len(fn.body) - len(body)}; SimWAM changed, so update manual_dp.py or set "
+            "SIMWAM_GRPO_MANUAL_DP=0 to train with DeepSpeed"
+        )
+    fn.body = body
+
+
 def install_manual_data_parallel() -> None:
     """Train on several GPUs without DeepSpeed; call before the trainer is built.
 
     Accelerate stays, in its non-DeepSpeed mode: ``SimWAMGRPOTrainer.__init__`` is rebuilt from its
-    source without its multi-GPU DeepSpeed check (skipped unless found exactly once), there is no DDP
+    source without its multi-GPU DeepSpeed check (an error unless found exactly once), there is no DDP
     wrapping or autocast (the weights are bf16), and ``_optimizer_step`` runs ``MasterAdamW``, clipping
     only with ``deepspeed_clip_from_max_grad_norm`` as DeepSpeed does.
     """
@@ -176,7 +193,6 @@ def install_manual_data_parallel() -> None:
         return
     import __future__
 
-    import ast
     import contextlib
     import inspect
     import textwrap
@@ -194,18 +210,7 @@ def install_manual_data_parallel() -> None:
         )
         return
     tree = ast.parse(textwrap.dedent(inspect.getsource(original)))
-    fn = tree.body[0]
-    body = [
-        n
-        for n in fn.body
-        if not (isinstance(n, ast.If) and "DEEPSPEED" in ast.unparse(n.test))
-    ]
-    if len(body) != len(fn.body) - 1:
-        logger.warning(
-            "DeepSpeed check not found in SimWAMGRPOTrainer.__init__; manual data parallel not installed"
-        )
-        return
-    fn.body = body
+    _drop_deepspeed_check(tree.body[0])
     ast.increment_lineno(tree, original.__code__.co_firstlineno - 1)
     namespace = {}
     # Rebuilds the trainer's own __init__ in its module namespace, without the DeepSpeed check.
