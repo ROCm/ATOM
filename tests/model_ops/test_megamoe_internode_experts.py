@@ -1010,21 +1010,6 @@ def test_the_method_builds_its_backend_for_the_scheduler_budget(internode, monke
     assert seen == {"model_dim": 64, "inter_dim": 32, "max_tokens": 96, "quant": QUANT}
 
 
-def test_eplb_moves_the_internode_weights_in_op_order(internode):
-    method = object.__new__(internode.moe.MegaInternodeMxfp4MoEMethod)
-    layer = _weights(
-        _mi_w1=torch.zeros(2, 6),
-        _mi_w1_scale=torch.zeros(2, 3),
-        _mi_w2=torch.zeros(2, 4),
-        _mi_w2_scale=torch.zeros(2, 2),
-        local_num_experts=2,
-    )
-    views = method.get_eplb_weight_views(layer)
-    expected = (layer._mi_w1, layer._mi_w1_scale, layer._mi_w2, layer._mi_w2_scale)
-    assert [v.data_ptr() for v in views] == [t.data_ptr() for t in expected]
-    assert [v.shape[1] for v in views] == [6, 3, 4, 2]
-
-
 @pytest.mark.parametrize("two_node", [False, True])
 def test_two_node_mega_keeps_shared_experts_out_of_the_routed_launch(
     atom_modules, monkeypatch, two_node

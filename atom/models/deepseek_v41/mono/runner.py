@@ -1531,6 +1531,9 @@ def deploy_ranks() -> tuple[int, int]:
 
 
 def _on_mega(block) -> bool:
+    # MegaInternodeMxfp4MoEMethod (two-node EP16) passes this check too; it
+    # never reaches mono: `common_refusals` takes DP attention only over
+    # SUPPORTED_DPA (2, 8) ranks, and it runs over 16.
     return isinstance(block.ffn.experts.quant_method, MegaMxfp4MoEMethod)
 
 
