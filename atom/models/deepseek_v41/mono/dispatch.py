@@ -296,10 +296,14 @@ def install_mono_decode(
         return model
     if draft is not None:
         draft = drafter.model = MonoDraftModel(draft, drafted)
+    runner = getattr(metadata_builder, "model_runner", None)
+    if runner is None or not hasattr(runner, "forward_vars"):
+        logger.info("V4.1 mono decode off: no ATOM ModelRunner forward_vars")
+        return model
     # the forward's output buffer and the step's staged sampling and input ids
     # (one slot: mono refuses pipeline parallel, whose forward_vars ring would
     # swap them)
-    staged = metadata_builder.model_runner.forward_vars
+    staged = runner.forward_vars
     decoder = MonoDecodeModel(
         model,
         drafter,
