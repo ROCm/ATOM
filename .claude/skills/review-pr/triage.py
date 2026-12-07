@@ -327,9 +327,8 @@ FAMILIES = (
     Family("triton-grid-map", "T6", None, PRODUCT, facts=TRITON_LAUNCH),
     Family("triton-launch-knob-hardcoded", "T8", None, PRODUCT, facts=TRITON_LAUNCH),
     Family("generic-code", "A1 B1 D4"),
-    # Family K (_rules_data K): REVIEW.md's checklist, asked of every PR with code (a
-    # tests-only one too: K4 is about tests); whether each check applies is the
-    # reviewer's.
+    # Family K (_rules_data K): REVIEW.md's checklist, asked of every PR (a tests-only
+    # or prose-only one too); whether each check applies is the reviewer's.
     Family("review-md", "K1 K2 K3 K4 K5 K6 K7 K8 K9 K10", types=EVERY),
 )
 
