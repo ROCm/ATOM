@@ -44,9 +44,9 @@ yours to read in the code: no script judges them for you.
 
 **Both worktrees are read-only**: do not write into them or create symlinks pointing at them.
 
-**Never run `git checkout` / `git switch` / `git reset` / `git stash` in the project root `{{PROJ}}`.** That detaches the checkout's HEAD and can wipe working files. To test whether a patch applies, run `git apply --check <patch>` -- **never touch the main tree's HEAD**.
+**Never run `git checkout` / `git switch` / `git reset` / `git stash` in the project root `{{PROJ}}`.** That detaches the checkout's HEAD and can wipe working files. **Never touch the main tree's HEAD.**
 
-The commands you may run: git's read subcommands (`log`, `show`, `blame`, `diff`, `grep`, `cat-file`, `ls-files`, `ls-tree`, `rev-parse`, `merge-base`), `git apply --check`, `wc`, `curl -s https://api.github.com/...` (GitHub's public API, no token: K1's other PRs, CI runs not in `ci/`), and the check below.
+The commands you may run: Claude Code's read-only ones (read-only `git`, `wc`, ...), and the check below exactly as written. GitHub's public API (no token: K1's other PRs, CI runs not in `ci/`) through the WebFetch tool, `https://api.github.com/...`.
 
 ---
 

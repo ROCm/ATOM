@@ -30,15 +30,19 @@ here = pathlib.Path(__file__).resolve().parent
 scen = (here / "scen").read_text().strip()
 # Every call is an agent command, run as _run_lib.sh's agent_args says: its tools, MCP
 # denied, dontAsk (no permission bypass), read access to its own directory and the read
-# trees, Edit under its own directory first among the allow rules. Anything else fails
-# it, and the case.
+# trees, and exactly three allow rules: Edit under its own directory, GitHub's API
+# through WebFetch, and union on its own directory as one exact command. Anything else
+# fails it, and the case.
 args = sys.argv[1:-1]
 own = args[7] if len(args) > 7 else ""
+union = f'Bash(python3 {os.getcwd()}/.claude/skills/review-pr/_panel.py union {own} "" {own})'
 if ("--dangerously-skip-permissions" in sys.argv or "bypassPermissions" in sys.argv
-        or args[:8] != ["--tools", "Read,Grep,Glob,Edit,Write,Bash", "--disallowedTools",
+        or args[:8] != ["--tools", "Read,Grep,Glob,Edit,Write,Bash,WebFetch", "--disallowedTools",
                         "mcp__*", "--permission-mode", "dontAsk", "--add-dir", own]
-        or f"Edit(/{own}/**)" not in args or args[args.index(f"Edit(/{own}/**)") - 1] != "--allowedTools"
-        or args[-1] != "-p" or not os.path.isabs(own)):
+        or "--allowedTools" not in args
+        or args[args.index("--allowedTools"):] != ["--allowedTools", f"Edit(/{own}/**)",
+                                                   "WebFetch(domain:api.github.com)", union, "-p"]
+        or not os.path.isabs(own)):
     sys.exit(97)
 kind, d, *rest = sys.argv[-1].split()
 if os.path.realpath(own) != os.path.realpath(d):  # it writes its own directory alone

@@ -215,8 +215,8 @@ Check: is the changed method overridden in subclasses? If not, all variants are 
 **Mandatory backbone checks — must be answered before writing the verdict:**
 
 For **Tier 1** files (model_runner, config, deepseek_v2):
-- [ ] List every function/method changed. Grep for callers: `grep -r 'def <name>' atom/models/ atom/model_engine/`. If any caller not mentioned in the PR exists, flag it.
-- [ ] For `deepseek_v2.py`: run `grep -rn 'def <changed_method>' atom/models/` — does any subclass override it differently? If not overridden → all DSv2/V3/V3-0324/Kimi are affected.
+- [ ] List every function/method changed. Grep for callers: `git grep -n 'def <name>' atom/models/ atom/model_engine/`. If any caller not mentioned in the PR exists, flag it.
+- [ ] For `deepseek_v2.py`: run `git grep -n 'def <changed_method>' atom/models/` — does any subclass override it differently? If not overridden → all DSv2/V3/V3-0324/Kimi are affected.
 - [ ] Is there an integration test (full forward pass, not unit test alone) exercising this path after the change? If not, say so in a 📝 — the id is internal
 - [ ] State explicitly: if this change is wrong, what breaks? (crash / silent wrong value / OOM / cudagraph break) and how would it be detected?
 
@@ -390,8 +390,9 @@ whole (GitHub's file list, git's diff and your `pr.diff` agree at the head).
 
 **Who is trusted.** By hand, this is your Claude Code session; the gate checks types,
 places and the vote, not intent. The bot (`run_one.sh`) runs every finder and reader
-with Claude Code's own permissions (`_run_lib.sh` `agent_args`): it reads code and runs
-read-only git, `wc` and GitHub's public API, and writes its own directory alone.
+with Claude Code's own permissions (`_run_lib.sh` `agent_args`): it reads code, runs
+Claude Code's read-only commands, fetches GitHub's public API, and edits its own
+directory alone.
 
 **Output rules (strictly enforced):**
 - Run Steps 1–7 internally. Do NOT narrate steps, do NOT show checklists, do NOT show which rules fired.

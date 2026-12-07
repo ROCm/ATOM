@@ -14,16 +14,11 @@
 # wrapper names it in its .env (RUNNER-SETUP.md section 2); nothing here names one.
 : "${ATOM_REVIEW_AGENT:=claude}"
 # The tools an agent has (Claude Code --tools): it reads code, runs the read-only
-# commands AGENT_BASH allows, and writes its own output files. RUNNER-SETUP.md section 2e.
-AGENT_TOOLS="Read,Grep,Glob,Edit,Write,Bash"
-# The Bash commands an agent may run (Claude Code allow rules; dontAsk denies the rest):
-# git's read subcommands, wc, `git apply --check`, and GitHub's public API without a token
-# (AGENT_GITHUB, K1: is another PR merged).
-AGENT_BASH=("Bash(git log *)" "Bash(git show *)" "Bash(git blame *)" "Bash(git diff *)"
-            "Bash(git grep *)" "Bash(git cat-file *)" "Bash(git ls-files *)"
-            "Bash(git ls-tree *)" "Bash(git rev-parse *)" "Bash(git merge-base *)"
-            "Bash(git apply --check *)" "Bash(wc *)")
-AGENT_GITHUB="Bash(curl -s https://api.github.com/*)"
+# commands Claude Code itself runs without a prompt (RUNNER-SETUP.md section 2), reads
+# GitHub's public API through WebFetch (AGENT_GITHUB, K1: is another PR merged), and
+# writes its own output files.
+AGENT_TOOLS="Read,Grep,Glob,Edit,Write,Bash,WebFetch"
+AGENT_GITHUB="WebFetch(domain:api.github.com)"
 
 # A cancelled run or the job's timeout-minutes (INT, then TERM, to the step's pid, which
 # is run_one.sh's): every background job and the agent it runs end with it.
@@ -55,12 +50,12 @@ run_traps() {
 # call no rule allows is denied, never run; AGENT_TOOLS alone, MCP denied by name;
 # read access to <own dir> and the <read tree>s besides its working directory
 # (--add-dir); and the allow rules: Edit (which covers Write) under <own dir>, the one
-# place it writes, AGENT_BASH, and the finder's own check (`_panel.py union`, the skill
-# in PROJ). The list options take the words that follow them up to the next
-# option, so -p ends them.
+# place it writes, AGENT_GITHUB, and the finder's own check (`_panel.py union` on its own
+# directory, the skill in PROJ, the exact command worker.md gives). The list options
+# take the words that follow them up to the next option, so -p ends them.
 agent_args() {  # <own dir> [<read tree>...]
-  local allow=("Edit(/$1/**)" "${AGENT_BASH[@]}" "$AGENT_GITHUB"
-               "Bash(python3 ${PROJ:-$PWD}/.claude/skills/review-pr/_panel.py union *)")
+  local allow=("Edit(/$1/**)" "$AGENT_GITHUB"
+               "Bash(python3 ${PROJ:-$PWD}/.claude/skills/review-pr/_panel.py union $1 \"\" $1)")
   AGENT_ARGS=(--tools "$AGENT_TOOLS" --disallowedTools 'mcp__*' --permission-mode dontAsk
               --add-dir "$@" --allowedTools "${allow[@]}" -p)
 }

@@ -63,10 +63,10 @@ finding as usual and write in `why` what the fix gets wrong.
 
 # Operational requirements (SKILL.md does not cover these)
 
-- **Never run `git checkout` / `switch` / `reset` / `stash` in the project root `{{PROJ}}`** — it detaches the checkout's HEAD and can wipe working files. To test whether a patch applies, run `git apply --check <patch>`.
+- **Never run `git checkout` / `switch` / `reset` / `stash` in the project root `{{PROJ}}`** — it detaches the checkout's HEAD and can wipe working files.
 - `merge-target/` and `head/` are **read-only**: do not write into them or create symlinks pointing at them.
-- The commands you may run: git's read subcommands, `git apply --check`, `wc`, and
-  `curl -s https://api.github.com/...` (GitHub's public API, no token).
+- The commands you may run: Claude Code's read-only ones (read-only `git`, `wc`, ...).
+  GitHub's public API (no token) through the WebFetch tool, `https://api.github.com/...`.
 - Write your ballot in one shot at the end, then confirm it with `wc -l`. A ballot left
   unfinished when you run out of time is discarded whole.
 

@@ -215,7 +215,7 @@ A squash merge writes the PR title and body to main (`gh api repos/ROCm/ATOM --j
 clause against the head: every claim (what changed, what is refused, what was measured,
 "every"/"all"/"no change") true at head; no status or review-history prose ("CI pending",
 "addressed review", "round 3", stale SHAs or commit counts); no `[skip ci]`; every PR it
-calls pending still pending (`curl -s https://api.github.com/repos/ROCm/ATOM/pulls/<N>`,
+calls pending still pending (`https://api.github.com/repos/ROCm/ATOM/pulls/<N>`,
 its `state` and `merged`).
 A failure lands on main as its permanent description.
 Real example: ATOM#3615 squashed a commit list with two `[skip ci]` subjects into main's
