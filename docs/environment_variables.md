@@ -176,7 +176,7 @@ Experimental. `ATOM_PRELOAD=1` keeps a launch's loaded weights (and drafter) on 
 
 | Variable | Type | Default | Description |
 |----------|------|---------|-------------|
-| **ATOM_EXTENSIONS** | str | unset (none) | Allow-list of extensions (entry point group `atom.extensions`) loaded before model build in native ATOM serving (`ModelRunner.__init__`) and in vLLM / SGLang / RTP-LLM plugin mode, comma-separated and loaded in that order; `*` or `all` loads every installed one. Unset or empty loads nothing. A name that is not installed refuses the start (`ATOM_EXTENSIONS=0` is the extension "0", not "off": unlike aiter's `AITER_PLUGINS`). See [extensions.md](extensions.md). |
+| **ATOM_EXTENSIONS** | str | unset (none) | Allow-list of extensions (entry point group `atom.extensions`) loaded before model build in native LLM serving (`ModelRunner.__init__`) and in vLLM, SGLang, and RTP-LLM plugin mode, comma-separated and loaded in that order; `*` or `all` loads every installed one. Unset or empty loads nothing. Not read by the diffusion server (`PipelineRunner`). A name that is not installed refuses the start (`ATOM_EXTENSIONS=0` is the extension "0", not "off": unlike aiter's `AITER_PLUGINS`). See [extensions.md](extensions.md). |
 
 ## Custom collectives
 

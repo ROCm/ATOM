@@ -16,8 +16,10 @@ not scan the installed packages. This is not aiter's ``AITER_PLUGINS``, which
 *disables* aiter's kernel plugins when ``0`` and has them on by default:
 ``ATOM_EXTENSIONS=0`` names an extension called "0" and refuses the start. A named
 extension that is not installed, a name two packages provide and a ``load`` that
-raises refuse the start (`ExtensionLoadError`): ATOM never runs without an
-extension that was asked for.
+raises refuse the start (`ExtensionLoadError`): native LLM serving (``ModelRunner``)
+and vLLM, SGLang, and RTP-LLM plugin mode never run without an extension that was
+asked for. ``ATOM_EXTENSIONS`` is not read by the diffusion server
+(``atom/diffusion/``, ``PipelineRunner``).
 
 ``load_extensions`` is idempotent and runs before model construction in every serving
 mode: as the first statement of ``ModelRunner.__init__`` in native ATOM serving, and in

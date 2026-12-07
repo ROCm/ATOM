@@ -22,8 +22,10 @@ myextension = "mypackage.ext:load"
 `ATOM_EXTENSIONS` is an allow-list of entry point names, loaded in that order; `*` or
 `all` loads every installed extension. Unset or empty loads nothing and does not scan
 the installed packages. A named extension that is not installed, a name two packages
-provide, and a `load` that raises refuse the start (`ExtensionLoadError`): ATOM never
-runs without an extension that was asked for.
+provide, and a `load` that raises refuse the start (`ExtensionLoadError`): native LLM
+serving (`ModelRunner`) and vLLM, SGLang, and RTP-LLM plugin mode never run without an
+extension that was asked for. `ATOM_EXTENSIONS` is **not** read by the diffusion server
+(`atom/diffusion/`, which runs models through `PipelineRunner`).
 
 This differs from aiter's `AITER_PLUGINS`, which *disables* aiter's kernel plugins
 when `0` (they are on by default). `ATOM_EXTENSIONS=0` names an extension called `0`
