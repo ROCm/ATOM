@@ -6,8 +6,15 @@ metrics recomputed by NeMo-RL's formula. [中文](README_cn.md)
 
 **Report.** The final measurement against NeMo-RL on GB200, with all four precision tables
 (Qwen3-8B to Qwen3-235B-A22B on 8 to 64 GPUs), the method, the limits and the charts, is in
-[report/report.en.md](report/report.en.md) ([中文](report/report.zh.md)). The Results below are
-this example's first measurement, before the speedups the report includes.
+[report/report.en.md](report/report.en.md) ([中文](report/report.zh.md)). Every optimization and
+fix from the first runs to that measurement, with its evidence:
+[report/performance_journey.en.md](report/performance_journey.en.md) ([中文](report/performance_journey.zh.md));
+the search written up in the strategy-search skill's format
+([`.claude/skills/atomrl-strategy-search/`](../../.claude/skills/atomrl-strategy-search/SKILL.md)), with a command
+for every row: [report/strategy_report.en.md](report/strategy_report.en.md) ([中文](report/strategy_report.zh.md)).
+How every run was checked (NeMo-RL's `token_mult_prob_error` gate):
+[report/correctness.en.md](report/correctness.en.md) ([中文](report/correctness.zh.md)).
+The Results below are this example's first measurement, before the speedups the report includes.
 
 ## Examples
 

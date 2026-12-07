@@ -167,11 +167,11 @@ Measured gains of individual changes are internal measurements and are not part 
 - **235B FP8 generation** (per-token, per-channel) is not numerically sound; those cells read n/a, cause under investigation.
 - **Level-B changes.** The 32B rows depend on level-B kernel changes. Without the tuned MXFP8 GEMM table, the 32B MXFP8 on-policy row would likely fall below NeMo-RL's figure, and without the Triton RMSNorm backward the 32B BF16 rows' lead would shrink (inferences, not measured).
 - **Networking.** The 30B rows ran on one 200 Gb/s NIC per node, not on the 400 Gb/s NICs the 32B and 235B rows use.
-- **Short runs; convergence not shown.** Every row is measured over 10 steps; the gate checks agreement between training and generation, not learning. In 100-step runs under the same recipes, generation precision has no measurable effect: against the BF16 run of the same configuration, step-by-step paired differences stay within 0.005 in accuracy and 9 tokens in response length per 10-step window (Qwen3-8B on-policy with FP8 and MXFP8 generation; Qwen3-8B and Qwen3-30B-A3B 1-step off with MXFP8), even where MXFP8 fails the gate. The same comparison detects a tenfold learning-rate increase within 16 steps (+0.015 accuracy and −92 tokens in steps 11–16). But at the recipe's learning rate (3e-7) the policy barely moves in 100 steps, so this is not evidence that training converges to the same place; that needs a configuration that learns and has not been measured yet.
+- **Short runs; convergence not shown.** Every row is measured over 10 steps; the gate checks that training and generation agree on every step, not learning. Whether these configurations, and FP8 or MXFP8 generation in particular, train to the same accuracy has not been measured. How every run was checked: [correctness.en.md](correctness.en.md).
 - **Qwen3-8B MXFP8 generation** fails the gate in all four on-policy runs (single-token outliers) and passes 1 of 3 in 1-step off. **FP8 training** (Table 2) passes in no run.
 - **Code.** The changes are published for reference in [ROCm/ATOM pull request #3937](https://github.com/ROCm/ATOM/pull/3937), with the cases as runnable examples in `atomrl/examples/GRPOPerf/`, and are being upstreamed through separate pull requests.
 
-**To be added when available:** the root cause of the 235B gate behavior on 64 GPUs and of the 235B FP8-generation numerics; a convergence comparison with a configuration that actually learns.
+**To be added when available:** the root cause of the 235B gate behavior on 64 GPUs and of the 235B FP8-generation numerics; a convergence comparison at a training learning rate.
 
 ## Charts
 
@@ -182,10 +182,7 @@ Measured gains of individual changes are internal measurements and are not part 
 | [fig3](charts/fig3_step_time_vs_nv.png) | Step time, the nine comparable rows |
 | [fig4](charts/fig4_235b_runs_and_gate.png) | 235B on 64 GPUs: every run's throughput and gate values |
 | [fig5](charts/fig5_all_configs_8b_30b_32b.png) | All four precision setups for 8B, 30B and 32B |
-| [fig6](charts/fig6_convergence_paired_difference.png) | 100-step runs: accuracy and response length minus the BF16 run of the same configuration (5-step moving mean), with the learning-rate control |
 
 Figures 1–5 also come as SVG next to the PNGs.
 
 ![Throughput ratio against NeMo-RL](charts/fig2_ratio_vs_nv.png)
-
-![Long runs: paired difference to BF16](charts/fig6_convergence_paired_difference.png)

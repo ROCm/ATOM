@@ -167,11 +167,11 @@ MXFP8 生成和 NeMo-RL 的 MXFP8 配方一样，attention、`lm_head` 和 MoE r
 - **235B 的 FP8 生成**（激活按 token、权重按通道）数值不可信，这两格写 n/a，原因在查。
 - **B 级改动。** 32B 各行依赖 B 级 kernel 改动。不用调优的 MXFP8 GEMM 表，32B MXFP8 on-policy 很可能低于 NeMo-RL 的数；不用 Triton RMSNorm 反向，32B BF16 各行的领先会缩小（都是推断，没有实测）。
 - **网络。** 30B 各行每台只用一张 200 Gb/s 网卡，没有用 32B 和 235B 用的 400 Gb/s 网卡。
-- **运行短，收敛没有证明。** 每行都是 10 步的测量；门槛检查的是训推一致，不是有没有在学。同样配方下的 100 步长跑里，生成精度没有可测的影响：和同一配置的 BF16 运行逐步配对相减，每 10 步窗口的准确率差在 0.005 以内、回答长度差在 9 个 token 以内（Qwen3-8B on-policy 的 FP8 和 MXFP8 生成；Qwen3-8B 和 Qwen3-30B-A3B 1-step off 的 MXFP8），MXFP8 门槛不过的那几组也一样。同样的比较 16 步就测得出学习率调大 10 倍的影响（第 11–16 步准确率 +0.015、回答长度 −92 个 token）。但在这个配方的学习率（3e-7）下，100 步里策略几乎没动，所以这不是收敛到同一处的证据；那要用学得动的配置测，还没有测。
+- **运行短，收敛没有证明。** 每行都是 10 步的测量；门槛检查的是每一步训推是否一致，不是有没有在学。这些配置，特别是 FP8 或 MXFP8 生成，能否训练到同样的准确率，还没有测过。每次运行怎么检查：[correctness.zh.md](correctness.zh.md)。
 - **Qwen3-8B 的 MXFP8 生成**：on-policy 4 次都没过门槛（单 token 离群），1-step off 3 次过 1 次。**FP8 训练**（表 2）没有一次过门槛。
 - **代码。** 改动已在 [ROCm/ATOM PR #3937](https://github.com/ROCm/ATOM/pull/3937) 公开供参考，用例在 `atomrl/examples/GRPOPerf/` 里可以直接运行；正在拆成多个 PR 提交上游。
 
-**出结果后补上**：235B 在 64 卡上门槛表现和 235B FP8 生成数值问题的根因；用学得动的配置做的收敛对比。
+**出结果后补上**：235B 在 64 卡上门槛表现和 235B FP8 生成数值问题的根因；用训练用的学习率做收敛对比。
 
 ## 图
 
@@ -182,10 +182,7 @@ MXFP8 生成和 NeMo-RL 的 MXFP8 配方一样，attention、`lm_head` 和 MoE r
 | [fig3](charts/fig3_step_time_vs_nv.png) | 9 个可比行的步时 |
 | [fig4](charts/fig4_235b_runs_and_gate.png) | 235B 64 卡：每次运行的吞吐和门槛值 |
 | [fig5](charts/fig5_all_configs_8b_30b_32b.png) | 8B、30B、32B 的四种精度配置 |
-| [fig6](charts/fig6_convergence_paired_difference.png) | 100 步长跑：准确率和回答长度减去同一配置的 BF16 运行（5 步滑动平均），含学习率对照 |
 
 图上文字是英文；图 1–5 另有 SVG 版，和 PNG 放在一起。
 
 ![对 NeMo-RL 的比值](charts/fig2_ratio_vs_nv.png)
-
-![长跑：对 BF16 的配对差](charts/fig6_convergence_paired_difference.png)

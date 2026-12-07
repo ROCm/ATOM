@@ -6,6 +6,11 @@
 
 **报告。** 和 NeMo-RL GB200 的最终对比（四种精度的完整四张表，Qwen3-8B 到 Qwen3-235B-A22B、8 到 64 卡）、
 方法、限制和图，见 [report/report.zh.md](report/report.zh.md)（[English](report/report.en.md)）。
+从跑通到这次测量的每项优化和修掉的问题，带数据证据：[report/performance_journey.zh.md](report/performance_journey.zh.md)
+（[English](report/performance_journey.en.md)）；按训练策略搜索技能
+（[`.claude/skills/atomrl-strategy-search/`](../../.claude/skills/atomrl-strategy-search/SKILL.md)）的报告格式写的本次搜索，
+每行都有复现命令：[report/strategy_report.zh.md](report/strategy_report.zh.md)（[English](report/strategy_report.en.md)）。
+每次运行怎么检查（NeMo-RL 的 `token_mult_prob_error` 门槛）：[report/correctness.zh.md](report/correctness.zh.md)（[English](report/correctness.en.md)）。
 下面的结果是这个例子的第一次测量，早于报告里包含的那些加速。
 
 ## 例子
