@@ -137,7 +137,7 @@ def coverage_text(files):
     nf = len(code)
     na = sum(f["added"] for f in code.values())
     if nf <= BIG_FILES and na <= BIG_ADDED:
-        return f"{nf} files / {na} added lines -- within one review pass"
+        return f"{nf} files / {na} non-test added lines -- within one review pass"
     over = []
     if nf > BIG_FILES:
         over.append(f"{nf} files (p90 across 40 merged ATOM PRs is 11)")

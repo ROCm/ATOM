@@ -422,7 +422,7 @@ def test_triage_gives_every_file_of_the_pr_its_tier(tmp_path):
         **{p: facts["tiers"][p] for p in ODD},
     }
     assert set(facts["tiers"]) == set(paths + ODD)
-    assert facts["coverage"].startswith("5 files / 5 added lines")
+    assert facts["coverage"].startswith("5 files / 5 non-test added lines")
 
 
 def test_a_finding_on_an_oddly_named_file_is_in_the_prs_scope(tmp_path):
@@ -453,7 +453,7 @@ def test_a_backbone_file_moved_out_of_product_scope_is_read_by_its_source(tmp_pa
     rules = json.loads((work / "rules.json").read_text(encoding="utf-8"))
     assert rules["depth"] == "Deep"
     assert rules["depth_why"] == f"imports triton: {dest}; tier2: {dest}"
-    assert rules["coverage"].startswith("1 files / 0 added lines")
+    assert rules["coverage"].startswith("1 files / 0 non-test added lines")
     assert rules["tiers"] == {dest: "TIER2"}
     assert {"tier2-shared-op", "review-md"} <= set(rules["families"])
     facts, lines = _atom_triage.validation(scope["files"])

@@ -66,7 +66,7 @@ check() {  # <name> <got> <want>
 }
 
 W="$T/work"; mkdir -p "$W"
-rc=0; (cd "$P" && PATH="$T/bin:$PATH" TMPDIR="$T/tmp" REVIEW_WORK="$W" bash "$S/fetch.sh" 1 x/y) \
+rc=0; (cd "$P" && PATH="$T/bin:$PATH" TMPDIR="$T/tmp" REVIEW_WORK="$W" bash "$S/fetch.sh" 'x/y#1') \
   > "$T/out" 2>&1 || rc=$?
 check "a PR over GitHub's 20000-line diff cap is fetched, and the fetch goes on" "$rc" "0"
 [ "$rc" -eq 0 ] || sed 's/^/    /' "$T/out"

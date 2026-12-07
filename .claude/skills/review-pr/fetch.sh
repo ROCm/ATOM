@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
-# Step 1 + 1b of the review-pr skill: fetch a PR and write every artifact the later steps read.
+# Step 1 of the review-pr skill: fetch a PR and write every artifact the later steps read.
 #
-# usage: fetch.sh <PR|owner/repo#N> [owner/repo]
+# usage: fetch.sh <PR|owner/repo#N>
 # Everything it prints is meant to be read. It ends by printing the scratch dir; every later
 # step of the skill names artifacts inside it.
 
@@ -24,9 +24,9 @@ PROJECT_ROOT=$(git rev-parse --show-toplevel) || {
 SKILLS_ROOT="$PROJECT_ROOT/.claude/skills"
 
 PR=$1  # PR number from skill argument
-# Second argument, or a PR given as owner/repo#N, selects the repository. FlyDSL kernels
-# are reviewed from their own repo, so this must not be hard-coded to aiter.
-REPO="${2:-ROCm/ATOM}"
+# ROCm/ATOM, or the repository a PR given as owner/repo#N names (the selftest's local
+# "GitHub", _livefetch_test.sh).
+REPO=ROCm/ATOM
 case "$1" in
   */*#*)
     REPO="${1%#*}"
@@ -72,8 +72,8 @@ fi
 linked_issue > "$WORK/pr_issue.json" 2>/dev/null || true
 [ -s "$WORK/pr_issue.json" ] || rm -f "$WORK/pr_issue.json"
 
-# Prior reviewer comments (top-level), and below the inline ones: comments.txt, where
-# the reviewer and each reader's seat read them.
+# Prior reviewer comments (top-level), and below the inline ones: comments.txt, which
+# the finders read (a reader's seat holds no copy).
 python3 -c "
 import json,sys
 d = json.load(sys.stdin)
@@ -111,7 +111,7 @@ print("\n".join(sorted({o for o in oids if o})))' "$WORK/pr_meta.json" "$WORK/re
 merge_base_diff
 python3 "$SKILLS_ROOT/review-pr/_scope.py" record "$WORK" "$PROJECT_ROOT"
 # The head's CI runs (ci/runs.json) and each failed run's failed-step log (ci/failed-<id>.log,
-# its last 200 kB), for K5, so the readers in their seats read them without gh.
+# its last 200 kB), for K5, so the finders read them without gh (a seat holds no copy).
 mkdir -p "$WORK/ci"
 if gh run list --repo "$REPO" --commit "$HEAD_SHA" --limit 100 \
      --json databaseId,workflowName,name,status,conclusion,url > "$WORK/ci/runs.json"; then
@@ -216,4 +216,5 @@ echo "artifacts: pr.diff pr_meta.json reviews.jsonl review_comments.json \
 comments.txt how_to_confirm.txt scope.json prior.jsonl base_head.txt rules.txt rules.json rules_expanded.txt \
 applies.txt applies.json symbols.txt merge_target.txt validation_requirement.json validation.txt finder-a/steps.json finder-b/steps.json\
 $([ -f "$WORK/ci/runs.json" ] && printf ' ci/runs.json')\
+$(for f in "$WORK"/ci/failed-*.log; do [ -e "$f" ] && printf ' ci/%s' "${f##*/}"; done)\
 $([ -s "$WORK/range_diff.txt" ] && printf ' range_diff.txt')" | tee "$WORK/artifacts.txt"

@@ -13,8 +13,8 @@ The round comes from the reviews fetch.sh saved from GraphQL (its raw pages, map
 reviews.jsonl by rows_from_graphql; a missing or malformed list stops the run), and only
 from the reviews of the reviewer's own login (`gh_login`: the account gh is logged in
 as, the one SKILL.md Step 8 posts the card under; compared as GitHub compares logins).
-When gh cannot name it, no round is counted (ScopeError). No other account's review counts: a block anyone else writes
-is text, and the round and the findings it carries are the reviewer's alone. A review
+When gh cannot name it, no round is counted (ScopeError). No other account's review
+counts: a block anyone else writes is text, and the round and the findings it carries are the reviewer's alone. A review
 counts on a head other than this one (GitHub's `commit_id`), with its hidden block
 (_panel.carried) for this PR at that head, in a body nobody edited after it was
 submitted (`unedited`). An edited body is no longer the text the gate wrote, so its
