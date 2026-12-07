@@ -76,14 +76,16 @@ def tensor_checksum(tensor: torch.Tensor) -> tuple[int, int]:
 
 
 def write_state_checksum(
-    model: nn.Module | None, drafter, rank: int, tag: str, out_dir: str
+    model: nn.Module | None, drafter, rank_name: str, tag: str, out_dir: str
 ) -> dict:
-    """Write ``checksum_<tag>_r<rank>.tsv`` under *out_dir*; return a summary
-    whose ``digest`` covers every parameter (buffers may legitimately differ
-    between runs)."""
+    """Write ``checksum_<tag>_<rank_name>.tsv`` under *out_dir*; return a
+    summary whose ``digest`` covers every parameter (buffers may legitimately
+    differ between runs). *rank_name* is the runner's (``rank_3``, or
+    ``dp1_tp3`` under DP), so the engines of a DP deployment, which share
+    TP rank numbers, write distinct files."""
     start = time.perf_counter()
     os.makedirs(out_dir, exist_ok=True)
-    path = os.path.join(out_dir, f"checksum_{tag}_r{rank}.tsv")
+    path = os.path.join(out_dir, f"checksum_{tag}_{rank_name}.tsv")
     digest = hashlib.sha256()
     rows = 0
     with open(path, "w", encoding="utf-8") as f:
@@ -100,7 +102,7 @@ def write_state_checksum(
                 digest.update(f"{name}:{s1}:{s2};".encode())
             rows += 1
     return {
-        "rank": rank,
+        "rank_name": rank_name,
         "tag": tag,
         "tensors": rows,
         "param_digest": digest.hexdigest()[:16],

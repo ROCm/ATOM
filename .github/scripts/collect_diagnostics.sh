@@ -34,15 +34,24 @@ first() { command -v "$1" >/dev/null 2>&1; }
 } > "$OUT/fingerprint.txt" 2>&1
 grep -E '^(runner|amdgpu|virt|dmi|host_fingerprint):' "$OUT/fingerprint.txt"
 
-curl -sf -X POST "http://localhost:${PORT}/debug/state_checksum?tag=${TAG}&timeout=300" \
-  -o "$OUT/state_checksum_${TAG}.json" --max-time 330 \
-  || { echo "state_checksum: request failed (route off or engine busy)"; exit 0; }
-python3 - "$OUT/state_checksum_${TAG}.json" <<'PY'
+REPLY="$OUT/state_checksum_${TAG}.json"
+CODE=$(curl -s -X POST "http://localhost:${PORT}/debug/state_checksum?tag=${TAG}&timeout=300" \
+  -o "$REPLY" -w '%{http_code}' --max-time 330) || CODE=000
+if [ "$CODE" = "501" ]; then
+  # Pipeline stages or a P/D pair: collective_rpc cannot reach every runner.
+  echo "state_checksum: skipped, $(cat "$REPLY")"
+  exit 0
+elif [ "$CODE" != "200" ]; then
+  echo "state_checksum: request failed (HTTP $CODE) $(head -c 300 "$REPLY" 2>/dev/null)"
+  exit 0
+fi
+python3 - "$REPLY" <<'PY'
 import json, sys
 replies = json.load(open(sys.argv[1]))
 for r in replies:
     v = r.get("value") or {}
-    print(f"state_checksum rank {r['tp_rank']}: ok={r['ok']} tensors={v.get('tensors')} "
+    name = r.get("rank_name") or f"tp{r['tp_rank']}"
+    print(f"state_checksum {name}: ok={r['ok']} tensors={v.get('tensors')} "
           f"param_digest={v.get('param_digest')} {v.get('seconds')}s {r.get('error') or ''}")
 PY
 exit 0

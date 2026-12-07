@@ -4316,12 +4316,19 @@ async def get_cache_stats():
 _STATE_CHECKSUM_TAG = re.compile(r"[A-Za-z0-9_-]{1,64}")
 
 
+def _reply_rank_name(value) -> str | None:
+    """The runner's rank_name (``dp1_tp3`` under DP) from its summary."""
+    return value.get("rank_name") if isinstance(value, dict) else None
+
+
 @_engine_route("/debug/state_checksum", methods=["POST"])
 async def post_state_checksum(tag: str = "manual", timeout: float = 300.0):
     """Checksum every rank's model and drafter state into ATOM_DIAG_DIR.
 
     Off (404) unless ATOM_DIAG_DIR is set. Each runner writes
-    ``checksum_<tag>_r<rank>.tsv`` between steps and answers its summary.
+    ``checksum_<tag>_<rank_name>.tsv`` between steps and answers its summary;
+    a deployment collective_rpc cannot reach every runner of (pipeline
+    stages, a P/D pair) answers 501 with the reason.
     """
     if not envs.ATOM_DIAG_DIR:
         raise HTTPException(status_code=404, detail="ATOM_DIAG_DIR is not set")
@@ -4331,14 +4338,23 @@ async def post_state_checksum(tag: str = "manual", timeout: float = 300.0):
         )
     if engine is None:
         raise HTTPException(status_code=503, detail="Engine is not initialized")
-    results = await asyncio.to_thread(
-        engine.core_mgr.collective_rpc,
-        "state_checksum",
-        kwargs={"tag": tag},
-        timeout=timeout,
-    )
+    try:
+        results = await asyncio.to_thread(
+            engine.core_mgr.collective_rpc,
+            "state_checksum",
+            kwargs={"tag": tag},
+            timeout=timeout,
+        )
+    except NotImplementedError as e:
+        raise HTTPException(status_code=501, detail=str(e)) from e
     return [
-        {"tp_rank": r.tp_rank, "ok": r.ok, "value": r.value, "error": r.error}
+        {
+            "rank_name": _reply_rank_name(r.value),
+            "tp_rank": r.tp_rank,
+            "ok": r.ok,
+            "value": r.value,
+            "error": r.error,
+        }
         for r in results
     ]
 

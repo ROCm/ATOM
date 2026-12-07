@@ -1343,7 +1343,7 @@ class ModelRunner:
         summary = write_state_checksum(
             getattr(self, "model", None),
             getattr(self, "drafter", None),
-            self.rank,
+            self.rank_name,
             tag,
             envs.ATOM_DIAG_DIR,
         )

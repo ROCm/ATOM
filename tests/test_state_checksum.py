@@ -65,9 +65,9 @@ def test_runner_tensors_kinds_dedupe_and_drafter_modules():
 
 
 def test_written_digest_matches_for_equal_state_and_not_otherwise(tmp_path):
-    a = sc.write_state_checksum(_model(0), None, 0, "a", str(tmp_path))
-    b = sc.write_state_checksum(_model(0), None, 0, "b", str(tmp_path))
-    c = sc.write_state_checksum(_model(1), None, 0, "c", str(tmp_path))
+    a = sc.write_state_checksum(_model(0), None, "rank_0", "a", str(tmp_path))
+    b = sc.write_state_checksum(_model(0), None, "rank_0", "b", str(tmp_path))
+    c = sc.write_state_checksum(_model(1), None, "rank_0", "c", str(tmp_path))
     assert a["param_digest"] == b["param_digest"] != c["param_digest"]
     with open(a["path"], encoding="utf-8") as f:
         lines = f.read().splitlines()
@@ -77,9 +77,22 @@ def test_written_digest_matches_for_equal_state_and_not_otherwise(tmp_path):
 def test_buffers_do_not_change_the_param_digest(tmp_path):
     m1, m2 = _model(0), _model(0)
     m2.scale.mul_(2)
-    a = sc.write_state_checksum(m1, None, 0, "a", str(tmp_path))
-    b = sc.write_state_checksum(m2, None, 0, "b", str(tmp_path))
+    a = sc.write_state_checksum(m1, None, "rank_0", "a", str(tmp_path))
+    b = sc.write_state_checksum(m2, None, "rank_0", "b", str(tmp_path))
     assert a["param_digest"] == b["param_digest"]
+
+
+def test_dp_engines_sharing_a_tp_rank_write_distinct_files(tmp_path):
+    # Under DP every engine has a TP rank 0; the runner's rank_name
+    # (dp<n>_tp<m>) keeps their files apart.
+    a = sc.write_state_checksum(_model(0), None, "dp0_tp0", "t", str(tmp_path))
+    b = sc.write_state_checksum(_model(1), None, "dp1_tp0", "t", str(tmp_path))
+    assert a["path"] != b["path"]
+    assert a["rank_name"] == "dp0_tp0" and b["rank_name"] == "dp1_tp0"
+    assert sorted(p.name for p in tmp_path.iterdir()) == [
+        "checksum_t_dp0_tp0.tsv",
+        "checksum_t_dp1_tp0.tsv",
+    ]
 
 
 def test_non_contiguous_is_listed_not_summed(tmp_path):
@@ -88,7 +101,7 @@ def test_non_contiguous_is_listed_not_summed(tmp_path):
             super().__init__()
             self.register_buffer("t", torch.randn(4, 4).t())
 
-    out = sc.write_state_checksum(_T(), None, 3, "nc", str(tmp_path))
+    out = sc.write_state_checksum(_T(), None, "rank_3", "nc", str(tmp_path))
     with open(out["path"], encoding="utf-8") as f:
         row = f.read().splitlines()[1].split("\t")
     assert row[0] == "model.t" and row[5] == "-" and out["tensors"] == 0
