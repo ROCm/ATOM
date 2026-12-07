@@ -647,6 +647,11 @@ class MoriV2PrepareAndFinalize(mk.FusedMoEPrepareAndFinalize):
         )
 
 
+def _shrinking_bound(rows: int, arena_rows: int) -> int | None:
+    """``rows`` as a recv bound, or None where it would not shrink the arena."""
+    return rows if rows < arena_rows else None
+
+
 class MoriV2ModularKernel(mk.FusedMoEModularKernel):
     """Modular kernel for the v2 path.
 
@@ -685,8 +690,21 @@ class MoriV2ModularKernel(mk.FusedMoEModularKernel):
             "an all2all MoE needs the group's per-rank counts to bound what its "
             "dispatch delivered; this step reached it with none reduced"
         )
-        bound = sum(across_dp)
-        return bound if bound < arena_rows else None
+        return _shrinking_bound(sum(across_dp), arena_rows)
+
+    def decode_m_tile(self, rows_per_rank: int, *, dp_size: int) -> int | None:
+        """The MegaMoEGfx1250 tile a decode step of ``rows_per_rank`` rows a
+        rank over ``dp_size`` ranks launches: ``forward``'s recv bound
+        (``_recv_bound``: the group's summed rows, here
+        ``rows_per_rank * dp_size``) through ``MegaMoEGfx1250.m_tile``. None
+        before a transport is bound, or for a non-positive row count. The
+        ``triton_experts`` route runs no MegaMoE GEMM and is not modelled.
+        """
+        mega = self.prepare_finalize.mega
+        if mega is None or rows_per_rank <= 0:
+            return None
+        arena_rows = self.prepare_finalize.num_dispatchers() * mega.max_tokens_per_rank
+        return mega.m_tile(_shrinking_bound(rows_per_rank * dp_size, arena_rows))
 
     def forward(
         self,
@@ -852,27 +870,6 @@ class MoriV2ModularKernel(mk.FusedMoEModularKernel):
                 "this layer's expert-GEMM recipe differs from the one MegaMoE was "
                 f"built with (this layer vs built): {differing}"
             )
-
-
-def mori_v2_decode_m_tile(
-    fused_experts: MoriV2ModularKernel, rows_per_rank: int, *, dp_size: int
-) -> int | None:
-    """The MegaMoEGfx1250 tile a decode step of ``rows_per_rank`` rows a
-    rank, ``dp_size`` ranks, would launch: the same ``recv_token_bound``
-    ``forward`` computes for it (``MoriV2ModularKernel._recv_bound``'s
-    ``sum(running_tokens_across_dp)``, here ``rows_per_rank * dp_size``),
-    through to the bound ``MegaMoEGfx1250``'s own ``m_tile``. None before a
-    transport is bound, or for a non-positive row count.
-    """
-    mega = fused_experts.prepare_finalize.mega
-    if mega is None or rows_per_rank <= 0:
-        return None
-    arena_rows = (
-        fused_experts.prepare_finalize.num_dispatchers() * mega.max_tokens_per_rank
-    )
-    group_rows = rows_per_rank * dp_size
-    bound = group_rows if group_rows < arena_rows else None
-    return mega.m_tile(bound)
 
 
 def _mega_kinds(mega: Any) -> tuple[bool, bool]:

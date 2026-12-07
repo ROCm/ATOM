@@ -425,7 +425,7 @@ def test_decode_m_tile_bounds_mega_m_tile_by_the_groups_total_decode_rows():
     recorded = []
     kernel = _kernel_with_tile(recorded)
 
-    tile = mv2.mori_v2_decode_m_tile(kernel, 5, dp_size=4)
+    tile = kernel.decode_m_tile(5, dp_size=4)
 
     assert tile == 64
     assert recorded == [20]
@@ -435,7 +435,7 @@ def test_decode_m_tile_drops_the_bound_once_it_reaches_the_arena():
     recorded = []
     kernel = _kernel_with_tile(recorded)
 
-    tile = mv2.mori_v2_decode_m_tile(kernel, MAX_TOKENS, dp_size=WORLD)
+    tile = kernel.decode_m_tile(MAX_TOKENS, dp_size=WORLD)
 
     assert tile == 64
     assert recorded == [None]  # group rows == the arena: no bound
@@ -445,11 +445,11 @@ def test_decode_m_tile_returns_none_before_a_transport_is_bound():
     prepare_finalize = SimpleNamespace(mega=None, num_dispatchers=lambda: WORLD)
     kernel = mv2.MoriV2ModularKernel(prepare_finalize)
 
-    assert mv2.mori_v2_decode_m_tile(kernel, 10, dp_size=4) is None
+    assert kernel.decode_m_tile(10, dp_size=4) is None
 
 
 @pytest.mark.parametrize("rows_per_rank", [0, -5])
 def test_decode_m_tile_returns_none_for_non_positive_rows(rows_per_rank):
     kernel = _kernel_with_tile([])
 
-    assert mv2.mori_v2_decode_m_tile(kernel, rows_per_rank, dp_size=4) is None
+    assert kernel.decode_m_tile(rows_per_rank, dp_size=4) is None

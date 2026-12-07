@@ -399,9 +399,10 @@ class SwapPolicy(PlacementPolicy):
         """The decode M-tile `swap_terms` models, from ``layer``'s MoE
         method's own `decode_m_tile` query at the current decode operating
         point (`self.decode_rows`, the group's decode rows a step). It asks
-        at the window's mean decode rows a rank, not a step's padded DP
-        maximum, which `run_mega_moe` launches with; the two give different
-        tiles only near a tile boundary. None (no decode sample yet, or the
+        at the window's mean decode rows a rank, not the DP group's padded
+        maximum `run_mega_moe` launches with: at V4.1-Flash EP8 a mean under
+        24 rows a rank can ask a smaller tile than the one launched; from 24
+        to 128 rows both are 64. None (no decode sample yet, or the
         backend has no tile model) drops the tile term. Every MoE layer of a
         model shares one method/operator geometry (flydsl_mega_experts.py,
         mori_v2_prepare_finalize.py: one MegaMoE instance serves them all),
