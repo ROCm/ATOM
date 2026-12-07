@@ -202,14 +202,18 @@ else
   echo "MERGE TARGET: unavailable -- use git show $BASE_SHA:<path>" \
     | tee "$WORK/merge_target.txt"
 fi
-# steps.json with every key and entry union asks for, empty (_panel.skeleton; SKILL.md Step 2).
-python3 "$SKILLS_ROOT/review-pr/_panel.py" skeleton "$WORK" "$WORK"
+# Each finder's directory, with steps.json holding every key and entry union asks for,
+# empty (_panel.skeleton; SKILL.md Step 1, two finders).
+for finder in finder-a finder-b; do
+  mkdir -p "$WORK/$finder"
+  python3 "$SKILLS_ROOT/review-pr/_panel.py" skeleton "$WORK" "$WORK/$finder"
+done
 
 echo
 echo "WORK=$WORK"
 # Naming a file that was not written sends the reviewer looking for it.
 echo "artifacts: pr.diff pr_meta.json reviews.jsonl review_comments.json \
 comments.txt how_to_confirm.txt scope.json prior.jsonl base_head.txt rules.txt rules.json rules_expanded.txt \
-applies.txt applies.json symbols.txt merge_target.txt validation_requirement.json validation.txt steps.json\
+applies.txt applies.json symbols.txt merge_target.txt validation_requirement.json validation.txt finder-a/steps.json finder-b/steps.json\
 $([ -f "$WORK/ci/runs.json" ] && printf ' ci/runs.json')\
 $([ -s "$WORK/range_diff.txt" ] && printf ' range_diff.txt')" | tee "$WORK/artifacts.txt"

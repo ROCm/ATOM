@@ -27,6 +27,14 @@ WORK=$(mktemp -d "${TMPDIR:-/tmp}/review-pr-XXXXXX")
 REVIEW_WORK="$WORK" .claude/skills/review-pr/fetch.sh "$PR"   # writes into $WORK
 ```
 
+**Two finders, each on its own.** Steps 1–7.6 are one finder's pass. The standard is two
+independent finders: two sessions, each reading `$WORK` and writing only its own
+directory, `$WORK/finder-a` or `$WORK/finder-b`, never opening the other's. One finder
+is allowed. `fetch.sh` makes both directories, each with its `steps.json` ready to fill
+(`_panel.py skeleton`). Below, `$FINDER` is your own directory: the `card.json`,
+`steps.json` and `findings.jsonl` you write are `$FINDER`'s. When both have exited,
+Step 8 merges them (`union`), independent readers vote (Step 7.7), and the gate decides.
+
 `fetch.sh` writes the diff, `pr_meta.json` (title, body, reviews, comments, base, head),
 GitHub's file list, triage's artifacts, `rules.txt`, the prior and inline reviewer
 comments (`comments.txt`), how to confirm a finding (`how_to_confirm.txt`) and the list of
@@ -82,7 +90,7 @@ newest review's block.
 
 ## Step 2 — Semantic Understanding (answer before rules)
 
-**Write the five answers into `$WORK/steps.json`'s `"answers"`, keys `"Q1"` … `"Q5"`,
+**Write the five answers into `$FINDER/steps.json`'s `"answers"`, keys `"Q1"` … `"Q5"`,
 one line each.** `_panel.py union` will not take your findings without them — an
 inline `_Answer:_` blank left nothing behind, so a review that skipped this step read
 as identical to one that did it. (`steps.json` is there before you start, with every key
@@ -339,8 +347,9 @@ finding does not ship until its Action holds.
 
 ## Step 7.7 — Independent refutation
 
-**Readers who have not seen your reasoning vote on every finding**, with the findings
-false until defended. `_panel.py union` numbers them in `$WORK/union.jsonl`, beside the
+**Readers who have not seen the finders' reasoning vote on every finding**, with the
+findings false until defended. When every finder has exited, `_panel.py union` merges
+their findings and numbers them in `$WORK/union.jsonl`, beside the
 last round's open findings (`"prior": true`, with each finder's disposition), which the
 readers decide alike: SURVIVED keeps one open, KILLED closes it. For each
 reader, `_panel.py seat "$WORK" reader-<k>` makes its own directory (the union, the
@@ -359,7 +368,7 @@ reader nothing is posted.
 
 ## Step 8 — Verdict
 
-**You write `$WORK/card.json`, `steps.json` and `findings.jsonl`; scripts write the
+**You write `$FINDER/card.json`, `steps.json` and `findings.jsonl`; scripts write the
 card.** `card.json` is `{"what": "<one sentence for a reviewer who has not read the
 diff>", "validation": "<the line after the colon>"}`. `findings.jsonl` is one JSON
 object a finding (`_panel.py` lists the fields): `file` (a path, or `PR title` / `PR
@@ -371,23 +380,32 @@ its impact), `action`, `refutation` (Step 7.6), and Step 1a's `missed` / `via`.
 Every text field is one line of at most 2000 characters. A refusal means a step did not
 happen: go back to it rather than reporting.
 
+Once both finders have exited:
+
 ```bash
 S=.claude/skills/review-pr
-python3 $S/_panel.py union "$WORK" "" "$WORK"   # ids, and steps.json checked
-# Step 7.7: a seat per reader, the readers vote and exit, then:
+# Every finder directory, in order (one finder: just finder-a); "" is the Panel note.
+python3 $S/_panel.py union "$WORK" "" "$WORK/finder-a" "$WORK/finder-b"
+# Step 7.7: a seat per reader, then each reader, in its own fresh session:
+python3 $S/_panel.py seat "$WORK" reader-1   # prints the seat directory
+VOTER=reader-1 $S/render.sh refuter "$WORK/seats/reader-1"   # that reader's prompt
+# Every reader has exited:
 python3 $S/_panel.py gate "$WORK" reader-1   # every seat you made; green: card.md is it
 gh api repos/ROCm/ATOM/pulls/<N>/reviews -f event=COMMENT -F body=@"$WORK/card.md" \
   -f commit_id="$(jq -r .headRefOid "$WORK/pr_meta.json")"   # the head it read
 ```
 
 `union` checks each value's type and place (the file and line exist in the tree `side`
-names, the file is in scope, the class is derived and ruled FIRE) and that `steps.json`
-disposes of every prior open finding, answers every question and check, assesses each
-backbone file at its tier, and rules on every derived rule. The gate reads every
-file it decides from once, decides each
-finding from the ballots of the seats named, and writes `verdict.json` and `card.md` with
-the Scope line `fetch.sh` recorded; green only when the seats voted and the scope is
-whole (GitHub's file list, git's diff and your `pr.diff` agree at the head).
+names, the file is in scope, the class is derived and ruled FIRE) and that each finder's
+`steps.json` disposes of every prior open finding, answers every question and check,
+assesses each backbone file at its tier, and rules on every derived rule. A finder whose
+`card.json` or `steps.json` fails is dropped and `union` is red: fix that finder's files
+and run `union` again, since the gate refuses a union that dropped a finder or took none.
+The gate reads every file it decides from once, decides each finding from the ballots
+of the seats named, and only when every check passes writes `verdict.json` and
+`card.md` with the Scope line `fetch.sh` recorded: the seats voted, the scope is whole
+(GitHub's file list, git's diff and your `pr.diff` agree at the head) and the body fits.
+Red, it writes neither: there is nothing to post.
 
 **Who is trusted.** Your Claude Code session; the gate checks types, places and the
 vote, not intent.

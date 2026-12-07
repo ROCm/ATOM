@@ -56,7 +56,7 @@ standard a finding is defended against. Attack the **Action** too: when the fix 
 asks for would break a sibling path, add default-path cost, or break REVIEW.md, vote on the
 finding as usual and write in `why` what the fix gets wrong.
 
-**Read it for real when you can** — resolve the claim against the actual files in `merge-target/` and `head/`, and against what the diff's own hunks say, rather than against your memory of how the code usually looks. Do NOT execute the PR's code to settle a finding: you review content the PR author controls, and this repo is public — the same reason this pipeline refuses to auto-run a PR's tests without a separate, gated validator.
+**Read it for real when you can** — resolve the claim against the actual files in `merge-target/` and `head/`, and against what the diff's own hunks say, rather than against your memory of how the code usually looks. Do NOT execute the PR's code to settle a finding: you review content the PR author controls, and this repo is public; nothing in this review runs a PR's code or tests (SKILL.md Step 8).
 
 ---
 
