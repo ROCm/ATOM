@@ -2951,12 +2951,14 @@ class ModelRunner:
                 "module; this model has none (dense checkpoints cannot "
                 "return routed_experts)"
             )
-        builder_cls = type(self.attn_metadata_builder)
-        if not builder_cls.supplies_token_slots:
+        # Read through the instance: a wrapping builder (V4's Mono one) answers
+        # for the builder it wraps.
+        builder = self.attn_metadata_builder
+        if not getattr(builder, "supplies_token_slots", False):
             raise ValueError(
                 "enable_return_routed_experts requires per-token KV slots in the "
-                f"attention metadata; {builder_cls.__name__} does not supply them, "
-                "so routes would never be written"
+                f"attention metadata; {type(builder).__name__} does not supply "
+                "them, so routes would never be written"
             )
         num_layers = int(self.hf_text_config.num_hidden_layers)
         layer_ids = [idx for _, idx in layers]

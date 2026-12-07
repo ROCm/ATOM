@@ -215,6 +215,37 @@ def test_kv_cross_check_expects_only_the_rows_a_rank_allocates(rank, monkeypatch
     assert runner._expected_kv_bytes(blocks) == kv_bytes + allocated
 
 
+@pytest.mark.parametrize("supplies", [False, True])
+def test_geometry_reads_slots_through_a_wrapping_builder(supplies, monkeypatch):
+    """A wrapping builder without the class attribute (V4's Mono one) answers
+    for the builder it wraps: refused with the slot error, not an
+    AttributeError, where that builder supplies no slots."""
+    mr = _import_runner()
+    moes = [SimpleNamespace(prefix="model.layers.0.mlp.experts", top_k=2)]
+    monkeypatch.setattr(mr, "fused_moe_modules", lambda model: moes)
+
+    class Wrapper:
+        def __init__(self, native):
+            self._native = native
+
+        def __getattr__(self, name):
+            return getattr(self._native, name)
+
+    runner = mr.ModelRunner.__new__(mr.ModelRunner)
+    runner.model = object()
+    runner._return_routed_experts = True
+    runner.hf_text_config = SimpleNamespace(num_hidden_layers=1)
+    runner.attn_metadata_builder = Wrapper(
+        SimpleNamespace(supplies_token_slots=supplies)
+    )
+
+    if supplies:
+        assert runner._routed_experts_geometry() == (1, 2)
+    else:
+        with pytest.raises(ValueError, match="per-token KV slots"):
+            runner._routed_experts_geometry()
+
+
 def test_flag_off_leaves_field_absent():
     seq = Sequence([1, 2, 3], 3)
     assert seq.routed_experts is None
