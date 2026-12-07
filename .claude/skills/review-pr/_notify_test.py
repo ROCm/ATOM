@@ -64,7 +64,7 @@ def drive(scn, tmp_path, monkeypatch, capsys):
     work = tmp_path / "ws"
     work.mkdir(exist_ok=True)
     (work / ".atom-review-status").write_text(
-        scn.get("status_line", "glm\tGLM backend unavailable"), encoding="utf-8"
+        scn.get("status_line", "model\tmodel backend unavailable"), encoding="utf-8"
     )
     out_file = tmp_path / "gh_output"
     for k, v in {
@@ -89,7 +89,7 @@ def test_a_created_comment_is_reported_and_claims_notified(
     )
     assert rc == 0
     assert notified is True
-    assert "reported [glm]" in out
+    assert "reported [model]" in out
     assert "999" in out, "the comment id is the evidence; log it so a reader can check"
 
 

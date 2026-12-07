@@ -4,6 +4,7 @@
 # on trigger. Fix any red per its hint. Read-only, changes nothing.
 #   bash .claude/skills/review-pr/preflight.sh
 #   bash .claude/skills/review-pr/preflight.sh --runtime   # the [runtime] checks alone
+#   bash .claude/skills/review-pr/preflight.sh --model     # the agent + model endpoint ones
 # Run it as the same user the runner runs as, with the runner's .env loaded.
 set -uo pipefail
 S="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"   # the review-pr skill dir
@@ -28,6 +29,20 @@ runtime_checks() {
       "gh api --paginate --slurp rate_limit" \
       "fetch.sh reads the PR's reviews with gh api graphql --paginate --slurp: install a gh that has --slurp (RUNNER-SETUP.md)"
 }
+# One mode: the agent ATOM_REVIEW_AGENT names (default `claude`, _run_lib.sh) talks to the
+# model endpoint, which with api.github.com is all its sandbox reaches: the endpoint
+# ANTHROPIC_BASE_URL names when the runner sets it, else Claude Code's default,
+# api.anthropic.com (RUNNER-SETUP.md section 2). Only a named endpoint is probed here; the
+# exits line leaves a live review's exits in SBX_EXITS for the sandbox lines below.
+model_checks() {
+  chk "ATOM_REVIEW_AGENT runnable ($ATOM_REVIEW_AGENT)" "[ -x '$ATOM_REVIEW_AGENT' ] || command -v '$ATOM_REVIEW_AGENT'" "ATOM_REVIEW_AGENT is not executable / not on PATH: set it in the runner's .env (RUNNER-SETUP.md section 2)"
+  if [ -n "${ANTHROPIC_BASE_URL:-}" ]; then
+    chk "model endpoint answers ($ANTHROPIC_BASE_URL)" "curl -s -m 8 --noproxy '*' \"\$ANTHROPIC_BASE_URL/v1/models\" | grep -q ." "no model server responding at ANTHROPIC_BASE_URL"
+  fi
+  chk "the agents' exits: the model endpoint (${ANTHROPIC_BASE_URL:-api.anthropic.com:443, the Claude Code default}) and api.github.com:443" \
+      'sandbox_exits live' \
+      "ANTHROPIC_BASE_URL must be an http(s) URL naming a host name or a loopback address: the sandbox points that name at its own relay, which a bare non-loopback address cannot be (RUNNER-SETUP.md 'Agent sandbox')"
+}
 # The machine variables a review needs from the runner's .env (RUNNER-SETUP.md section
 # 2): the one list of them. check_prompts.py checks each .env block there names each.
 MACHINE_VARS="TMPDIR GH_CONFIG_DIR XDG_RUNTIME_DIR PATH"
@@ -36,6 +51,11 @@ if [ "${1:-}" = --machine-vars ]; then
 fi
 if [ "${1:-}" = --runtime ]; then
   runtime_checks
+  [ "$bad" -eq 0 ]; exit
+fi
+if [ "${1:-}" = --model ]; then
+  . "$S/_run_lib.sh"
+  model_checks
   [ "$bad" -eq 0 ]; exit
 fi
 # The sandbox it opens below is in a run's slice, as a review's are: so this runs as a
@@ -77,15 +97,7 @@ echo "[runtime]"
 runtime_checks
 
 echo "[headless agent + model endpoint]"
-# One mode: the agent ATOM_REVIEW_AGENT names (default `claude`, _run_lib.sh) talks to the
-# endpoint ANTHROPIC_BASE_URL names, the one exit its sandbox gives it. A runner whose
-# agent wrapper resolves its own endpoint still names that endpoint here (RUNNER-SETUP.md
-# section 2).
-chk "ATOM_REVIEW_AGENT runnable ($ATOM_REVIEW_AGENT)" "[ -x '$ATOM_REVIEW_AGENT' ] || command -v '$ATOM_REVIEW_AGENT'" "ATOM_REVIEW_AGENT is not executable / not on PATH: set it in the runner's .env (RUNNER-SETUP.md section 2)"
-chk "ANTHROPIC_BASE_URL set" "[ -n \"\${ANTHROPIC_BASE_URL:-}\" ]" "set ANTHROPIC_BASE_URL to the model endpoint the agent uses (see RUNNER-SETUP.md section 2)"
-if [ -n "${ANTHROPIC_BASE_URL:-}" ]; then
-  chk "model endpoint answers ($ANTHROPIC_BASE_URL)" "curl -s -m 8 --noproxy '*' \"\$ANTHROPIC_BASE_URL/v1/models\" | grep -q ." "no model server responding at ANTHROPIC_BASE_URL"
-fi
+model_checks
 
 echo "[agent sandbox]"
 # run_one.sh refuses to start an agent outside its sandbox (_sandbox.sh), and refuses a
@@ -113,10 +125,7 @@ chk "linger is on for $(id -un) (/var/lib/systemd/linger/$(id -un))" \
 sandbox_sweep
 _sbx_dir=$(mktemp -d)
 if sandbox_env; then
-  # A live review's exits: the sandbox below binds their relays, as a review's does.
-  chk "the agents' exits: the model endpoint ANTHROPIC_BASE_URL names, and api.github.com:443" \
-      'sandbox_exits live' \
-      "set ANTHROPIC_BASE_URL in the .env to the endpoint the agent uses (a host name, or a loopback address): an agent's sandbox reaches nothing else, so an endpoint a wrapper resolves on its own is out of its reach (RUNNER-SETUP.md 'Agent sandbox')"
+  # A live review's exits (model_checks, SBX_EXITS): the sandbox below binds their relays.
   sandbox_argv "$_sbx_dir" "$(git -C "$S" rev-parse --show-toplevel)" 60
   chk "a bounded sandbox opens (its cgroup scope, with memory and pids delegated; user, pid and mount namespaces)" 'sandbox_ok true' \
       "run the SBX line of _sandbox.sh by hand to see why: the cgroup line above, the user manager not delegated memory and pids (systemd 249 or later delegates both to user@.service by default; an older one, or a drop-in without Delegate=memory pids, does not), a systemd older than 253 (no OOMPolicy for a scope: memory.oom.group stays 0), systemd-run, unshare (unprivileged user namespaces: kernel.unprivileged_userns_clone=1; AppArmor's apparmor_restrict_unprivileged_userns=0; a container needs a seccomp profile that permits them), or bwrap (a path in ATOM_SANDBOX_RO that does not exist)"

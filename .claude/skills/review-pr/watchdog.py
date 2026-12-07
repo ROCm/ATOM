@@ -6,8 +6,8 @@ the run reads as "in progress" indefinitely -- this box sat dead for days that w
 that runs this script lives on GitHub-hosted infra, so it is alive exactly when the box is not.
 
 Its two silences carry as much weight as its alarm. A false page here would cost exactly what
-the mis-triaged GLM pages cost, so it stays quiet when the review has started and when the
-single runner is merely busy with another one.
+the mis-triaged model-backend pages cost, so it stays quiet when the review has started and
+when the single runner is merely busy with another one.
 
 `issue_comment` workflows only ever run from the default branch, so GitHub will not execute
 this on a PR branch -- watchdog_test.py drives it instead, against a fake API and clock.

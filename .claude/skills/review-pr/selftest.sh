@@ -2,9 +2,9 @@
 # Guard the bot behaviours a refactor breaks silently, because none of them show up until a
 # review fails at 2am:
 #
-#   1. Failure triage. Every agent failure used to collapse into `fail glm`, so a review that
+#   1. Failure triage. Every agent failure used to collapse into `fail model`, so a review that
 #      merely ran out of wall clock paged the model owner about a backend that was answering in
-#      under a second. A timeout must route to flow; only a real backend fault routes to glm.
+#      under a second. A timeout must route to flow; only a real backend fault routes to model.
 #   2. The panel. A finding is posted only on a majority of the verifier seats; a verifier
 #      that times out abstains, and a finding short of that majority is held back. No card
 #      ever carries a finding no independent reader defended.
@@ -60,7 +60,7 @@ route() {  # <class> -> the failure class agent_fail picked
 }
 t "a timeout routes to flow" "$(route timeout)" "flow"
 t "an attempt the budget cannot fit routes to flow" "$(route budget)" "flow"
-t "a backend fault routes to glm" "$(route agent)" "glm"
+t "a backend fault routes to model" "$(route agent)" "model"
 t "a sandbox that failed is the runner's, never the backend's" "$(route setup)" "env"
 t "an agent killed at its bounds is the pipeline's, never the backend's" "$(route killed)" "flow"
 
@@ -353,7 +353,7 @@ echo "[lost review]"
 # be exercised here -- the job only runs from the default branch.
 suite "lost_review_test.py" python3 "$S/lost_review_test.py"
 
-# The GLM health probe's classes (glm_probe), real curl against a stub HTTP server, are
+# The model backend health probe's classes (model_probe), real curl against a stub HTTP server, are
 # _probe_test.py's, in the unit lane.
 
 # Families are the kinds of path a PR changes (triage.py FAMILIES, _atom_triage.kind),
@@ -568,6 +568,18 @@ t "preflight shows a refusal whole, and counts it" "$(_pf_gate "$(_stand_in "$_F
   "$(printf '  ❌ check_prompts.py refused (exit 4); what it said:\ncheck_prompts: 14 checks\n❌ one\n❌ two\n❌ three\n❌ four\nok=0 bad=1')"
 t "and says so when check_prompts prints nothing" "$(_pf_gate "$(_stand_in 'raise SystemExit(7)')")" \
   "$(printf '  ❌ check_prompts.py refused (exit 7); what it said:\n\nok=0 bad=1')"
+
+# The model endpoint is configuration only when it is not Claude Code's default: with
+# ANTHROPIC_BASE_URL unset preflight's model lines are green and the exit is
+# api.anthropic.com:443; set, the exit follows it and the endpoint itself is probed.
+_pf_model() {  # [ANTHROPIC_BASE_URL] -> preflight --model's lines, then its exit code
+  env -u ANTHROPIC_BASE_URL ${1:+ANTHROPIC_BASE_URL="$1"} ATOM_REVIEW_AGENT=true \
+    bash "$S/preflight.sh" --model 2>&1 | sed 's/ — .*//'; echo "rc=${PIPESTATUS[0]}"
+}
+t "preflight's model lines are green with ANTHROPIC_BASE_URL unset" "$(_pf_model)" \
+  "$(printf '  ✅ ATOM_REVIEW_AGENT runnable (true)\n  ✅ the agents'"'"' exits: the model endpoint (api.anthropic.com:443, the Claude Code default) and api.github.com:443\nrc=0')"
+t "set, the endpoint is probed and the exit follows it" "$(_pf_model http://127.0.0.1:9)" \
+  "$(printf '  ✅ ATOM_REVIEW_AGENT runnable (true)\n  ❌ model endpoint answers (http://127.0.0.1:9)\n  ✅ the agents'"'"' exits: the model endpoint (http://127.0.0.1:9) and api.github.com:443\nrc=1')"
 
 # The pollution case needs REAL skill prose, not a one-line stand-in: a synthetic hunk
 # trips no family and the test passes with the filter removed -- it did, until this was

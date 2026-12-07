@@ -19,9 +19,9 @@ change is scored by hand, before and after.
    one way out is the model endpoint (`_sandbox.sh` `sandbox_exits replay`,
    `_sandbox_net.py`; no GitHub, no other host service, `_net_test.sh`), and whose CI
    evidence (`$WORK/ci/`, `_ci.py`) holds only the runs GitHub updated by the head's
-   time: no GitHub data dated after the head reaches a headless replay. It needs `ANTHROPIC_BASE_URL` naming that endpoint (a
-   host name, or a loopback address); a runner whose agent resolves its own endpoint
-   and does not name it there runs no replay. The interactive flow is not sandboxed: there,
+   time: no GitHub data dated after the head reaches a headless replay. That endpoint is
+   the one `ANTHROPIC_BASE_URL` names, else Claude Code's default (`api.anthropic.com:443`).
+   The interactive flow is not sandboxed: there,
    the reviewer's own session can still ask GitHub about today, and only the prompt
    says not to.
 2. A miss is **found** when a finding on the card names the case's `at` file (and line,

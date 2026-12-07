@@ -707,6 +707,36 @@ def test_a_live_review_adds_githubs_api_and_a_replay_nothing(mode, want):
 
 
 @pytest.mark.parametrize(
+    "mode, url, want",
+    [
+        ("replay", "", [["api.anthropic.com", 443]]),
+        ("live", "", [["api.anthropic.com", 443], ["api.github.com", 443]]),
+        ("replay", "https://gw.example:8443/v1", [["gw.example", 8443]]),
+        ("live", "https://gw.example", [["gw.example", 443], ["api.github.com", 443]]),
+    ],
+)
+def test_the_model_exit_is_claude_codes_default_unset_and_follows_the_url_set(
+    mode, url, want
+):
+    """ANTHROPIC_BASE_URL unset (empty, as _sandbox.sh passes it): the agent talks to
+    Claude Code's default endpoint, so that is the model exit; set, the exit follows it.
+    Through the shell as run_panel and preflight.sh call it, too."""
+    assert _sandbox_net.exits(mode, url) == want
+    proc = subprocess.run(
+        [
+            "bash",
+            "-c",
+            f'. "{HERE}/_sandbox.sh"; sandbox_exits {mode}; echo "$SBX_EXITS"',
+        ],
+        capture_output=True,
+        text=True,
+        env={"PATH": os.environ["PATH"], "ANTHROPIC_BASE_URL": url},
+        check=True,
+    )
+    assert json.loads(proc.stdout) == want
+
+
+@pytest.mark.parametrize(
     "given",
     [{}, [["h"]], [["h", "1"]], [["", 1]], [["h", 0]], [["h", 1 << 16]], [["h", True]]],
 )

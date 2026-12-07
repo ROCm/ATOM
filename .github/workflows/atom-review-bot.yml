@@ -21,7 +21,7 @@
 #   gate    (ubuntu-latest, free): quote-aware trigger + allowlist check, reading
 #           authorized.txt from the default branch (or the ATOM_REVIEW_AUTHORIZED repo var).
 #   review  (self-hosted atom-bot): only when gate passes — checkout, claim 👀, run_one.sh
-#           (headless GLM review), then _publish.py (posts the card for EVERY verdict) or
+#           (headless agent review), then _publish.py (posts the card for EVERY verdict) or
 #           _notify.py (routes a failed run to its owner).
 name: atom-review-bot
 
@@ -220,7 +220,7 @@ jobs:
             echo "::warning title=atom-review-bot::could not claim 👀 as the bot (HTTP $code): $(head -c 300 /tmp/eyes.json 2>/dev/null)"
           fi
 
-      - name: Review (headless GLM)
+      - name: Review (headless agent)
         id: review
         env:
           # fetch.sh shells out to `gh`, which refuses to use an ambient login once it sees

@@ -16,7 +16,7 @@ below; nothing in the repo names a machine.
 |---|---|
 | where the runner is installed (`<runner-dir>`) | section 1: a persistent volume with room for a checkout and two worktrees per review |
 | systemd: real (`PID 1` is `systemd`) or absent (an agent container, `PID 1` a shell) | section 5: only a host with real systemd can keep the runner up |
-| the model endpoint the agents use (`ANTHROPIC_BASE_URL`) and the agent entrypoint (`ATOM_REVIEW_AGENT`) | section 2 and 2d |
+| the agent entrypoint (`ATOM_REVIEW_AGENT`), and the model endpoint when it is not Claude Code's default (`ANTHROPIC_BASE_URL`) | section 2 and 2d |
 | another repository's runner on the same machine | "Two runners on one machine" below |
 
 ### No GPU is the review's
@@ -71,7 +71,7 @@ one job at a time; an ATOM job drives one stream by default (one finder, then on
 verifier) and `ATOM_REVIEW_FINDERS` / `ATOM_REVIEW_VERIFIERS` streams at once when the
 panel is turned on, so the ceiling is one more than the larger of the two counts.
 
-Measured against an SGLang server serving GLM: three single 120-token completions took
+Measured against a self-hosted SGLang model server: three single 120-token completions took
 1.19 / 1.17 / 1.36 s, and three *pairs* fired concurrently took 1.11+1.14 / 1.27+1.14 /
 1.38+1.38 s. Concurrent requests land in the same range as lone ones — the server batches
 rather than serialises, so two bots are not two queues. **The bots do not collide.**
@@ -82,7 +82,7 @@ the server is serving. So it settles the architectural question (does a second s
 serialise behind the first? no) without settling the capacity one. Two facts keep the
 latter worth watching:
 
-- GLM's latency already has a long tail on its own. In a seven-PR batch on this branch,
+- A self-hosted backend's latency already has a long tail on its own. In a seven-PR batch on this branch,
   one 7-file PR spent over 40 minutes in the worker alone and the run died in the
   refuter. The run budget is 7200 s; a second concurrent stream eats into headroom that
   a single stream has already been observed to exhaust.
@@ -217,22 +217,24 @@ one list of them (preflight checks each is set; check_prompts.py checks each blo
 names each). Run a block as the runner's user: `$(id -u)` is that user's uid. The two
 blocks differ only in where the model is; `/srv/atom-runner` stands for `<runner-dir>`.
 
-Every runner sets the agent and its endpoint, because the agents' sandbox reaches no
-network but the endpoint `ANTHROPIC_BASE_URL` names (section 2d):
+Every runner sets the agent; the model endpoint is configuration only when it is not
+Claude Code's default. The agents' sandbox reaches no network but the model endpoint and,
+live, `api.github.com:443` (section 2d):
 
 - `ATOM_REVIEW_AGENT` — the headless Claude Code entrypoint each finder and verifier
   runs (default `claude` on `PATH`). A runner whose agent needs a wrapper (its own
-  flags, its own endpoint configuration) installs that wrapper outside the repo and
-  names it here.
+  flags) installs that wrapper outside the repo and names it here; the wrapper's agent
+  reaches only the model endpoint below.
 - `ATOM_REVIEW_REFUTER_AGENT` — optional: an entrypoint of a **different** model family
   for the verifier seats (`_run_lib.sh` `second_agent`). It must be one
   executable: the panel appends `-p --dangerously-skip-permissions` after it, so a
   command that needs its own flags first is a one-line wrapper script the runner
   supplies (`exec <cmd> <flags> "$@"`). Unset, every seat is the worker's own family.
-- `ANTHROPIC_BASE_URL` — the endpoint that agent talks to, as a host name or a loopback
-  address. A runner whose agent wrapper resolves its own endpoint must set
-  `ANTHROPIC_BASE_URL` to it as well: otherwise preflight.sh's "agents' exits" line is
-  red and the runner reviews nothing (`env`).
+- `ANTHROPIC_BASE_URL` — optional: the endpoint that agent talks to, as an http(s) URL
+  naming a host name or a loopback address. Unset, the agent talks to Claude Code's
+  default endpoint and the sandbox's model exit is `api.anthropic.com:443`
+  (`_sandbox_net.py` `DEFAULT_MODEL_URL`); set, the exit follows it, and `run_one.sh`
+  deep-probes it before any agent starts (`_run_lib.sh` `model_probe`).
 
 **A model endpoint reached over the network:**
 
@@ -264,7 +266,8 @@ EOF
 ```
 
 Do not copy another bot's `.env` verbatim without checking that it names this runner's
-agent and endpoint: `preflight.sh`'s "headless agent" check requires both.
+agent, and its endpoint where it has one of its own: `preflight.sh`'s "headless agent"
+check runs that agent and probes a named endpoint.
 
 **Not** set in either block, because they are policy, not machine fact, and already
 live in the repo: `ATOM_RUN_BUDGET`, `ATOM_AGENT_TIMEOUT`, `ATOM_REVIEW_RETRIES`,
@@ -396,8 +399,9 @@ What an agent prints goes to a file under the run's `.sandbox/`, never to the jo
 where a line could be a workflow command. Every agent, live or replay, has a network
 namespace of its own -- a loopback, no route, no resolver but its own `/etc/hosts`,
 none of the host's abstract UNIX sockets -- whose only ways out are `_sandbox_run.py`'s
-relays (`_sandbox_net.py`) to its exits: the model endpoint `ANTHROPIC_BASE_URL` names
-and, for a live review, `api.github.com:443` (PR state, K1). Each exit's host name
+relays (`_sandbox_net.py`) to its exits: the model endpoint (the one
+`ANTHROPIC_BASE_URL` names, else Claude Code's default, `api.anthropic.com:443`) and, for a
+live review, `api.github.com:443` (PR state, K1). Each exit's host name
 points at a loopback address of its own in the sandbox, where its relay listens; TLS
 runs end to end; an exit with no listener bound is `env`. The CI evidence K5 reads
 (the head's runs, the `Pre Checkin` JUnit report, failed jobs' logs) GitHub serves
@@ -406,11 +410,10 @@ from storage hosts no sandbox reaches (`*.blob.core.windows.net`, which rotate):
 with `ci/manifest.json` saying what is there and what is not (`_ci.py`,
 `_ci_test.py`). `_net_test.sh` shows, from a live and a replay sandbox, each exit
 answering (api.github.com over TLS) and github.com, a storage host, another host
-service, an abstract socket and a proxy out of reach. Every review therefore needs
-`ANTHROPIC_BASE_URL` set to the endpoint the agent uses (a host name, or a loopback
-address): a runner whose agent wrapper resolves its own endpoint must set it too, or it
-refuses reviews, live and replay, as `env`, and so does one whose agent can reach its
-endpoint only through a proxy. `selftest.sh`'s `[sandbox network]` (`_net_test.sh`)
+service, an abstract socket and a proxy out of reach. An agent whose endpoint is
+neither of those -- one a wrapper resolves on its own, or one reachable only through a
+proxy -- reaches no model in its sandbox, and its reviews fail; an `ANTHROPIC_BASE_URL`
+naming a non-loopback address is refused before any agent starts (`env`). `selftest.sh`'s `[sandbox network]` (`_net_test.sh`)
 shows it in a real sandbox.
 Every agent can read the model backend's own credentials, which it needs.
 

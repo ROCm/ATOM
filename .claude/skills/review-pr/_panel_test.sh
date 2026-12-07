@@ -463,14 +463,20 @@ exact "a live review's agents get the read-only job token named for them, and on
 out=$(panel escape ATOM_AGENT_GH_TOKEN=ghp_AGENTREAD ATOM_REVIEW_HEAD="$HEAD" \
   ANTHROPIC_BASE_URL=http://localhost:9)
 exact "a replay's agents get no token at all" "$out" "leak.txt: none"
-out=$(panel plain ATOM_REVIEW_HEAD="$HEAD" ANTHROPIC_BASE_URL=)
-want "a replay with no model endpoint to give its agents runs none, as the runner's fault" \
+out=$(panel plain ATOM_REVIEW_HEAD="$HEAD" ANTHROPIC_BASE_URL=http://10.1.2.3:9)
+want "a replay whose model endpoint no sandbox can be given runs no agent, as the runner's fault" \
   "$out" "fail env: the agents reach no network but the model endpoint"
 lacks "and no agent ran" "$out" "Review:"
-out=$(panel plain ANTHROPIC_BASE_URL=)
+out=$(panel plain ANTHROPIC_BASE_URL=http://10.1.2.3:9)
 want "nor does a live review: its agents' network is the model endpoint and api.github.com alone" \
   "$out" "fail env: the agents reach no network but the model endpoint"
 lacks "and no agent ran" "$out" "Review:"
+# Unset, the model endpoint is Claude Code's default: the agents run, their exit
+# api.anthropic.com:443 (_sandbox_test.py pins the exits themselves).
+out=$(panel default ATOM_REVIEW_HEAD="$HEAD" ANTHROPIC_BASE_URL=)
+want "a replay with ANTHROPIC_BASE_URL unset runs its agents" "$out" "Review: ⚠️ NEEDS WORK"
+out=$(panel default ANTHROPIC_BASE_URL=)
+want "and so does a live review" "$out" "Review: ⚠️ NEEDS WORK"
 
 out=$(panel rejectedfire)
 want "rejectedfire: a refused line rejects only itself, its FIRE stands, nothing verified it" \

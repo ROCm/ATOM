@@ -6,9 +6,10 @@
 Every agent (_sandbox.sh, SBX_EXITS) runs in a network namespace of its own,
 _sandbox_run.py's, which holds a loopback and nothing else: no route, no resolver, and
 no abstract UNIX socket of the host's (those belong to a network namespace). Its exits
-(`exits`) are the model endpoint ANTHROPIC_BASE_URL names and, for a live review,
-api.github.com:443 (GITHUB_API: PR state, K1; the CI evidence that GitHub serves from
-other hosts the runner fetches before, _ci.py). _sandbox_run.py relays them, copying
+(`exits`) are the model endpoint -- the one ANTHROPIC_BASE_URL names, else the agent's
+default, DEFAULT_MODEL_URL -- and, for a live review, api.github.com:443 (GITHUB_API:
+PR state, K1; the CI evidence that GitHub serves from other hosts the runner fetches
+before, _ci.py). _sandbox_run.py relays them, copying
 bytes and reading none of them, from its own process, outside the sandbox:
 
 - a `Dialer` an exit, started before its main thread leaves the host's network, makes
@@ -27,7 +28,7 @@ between the agent and the exit, under the exit's own name and certificate. An ex
 given as an IP address other than a loopback one has no name to point at the loopback,
 and is refused.
 
-    python3 -I _sandbox_net.py exits live|replay <model url>
+    python3 -I _sandbox_net.py exits live|replay <model url, empty for the default>
         -> the exits as JSON ([[host, port], ...]), or exit 1
 """
 
@@ -47,6 +48,8 @@ LOOPBACK = ("127.0.0.1", "::1")
 NAMED = ipaddress.ip_network("127.0.0.0/8")
 # A live review's exit besides the model: GitHub's API, which gh reads PR state from.
 GITHUB_API = ("api.github.com", 443)
+# The endpoint Claude Code (the default agent) talks to when ANTHROPIC_BASE_URL is unset.
+DEFAULT_MODEL_URL = "https://api.anthropic.com"
 MODES = ("live", "replay")
 
 
@@ -67,11 +70,12 @@ def endpoint(url):
 
 
 def exits(mode, url):
-    """A sandbox's exits, [host, port] each: the model endpoint `url` names, and for a
-    live review GITHUB_API."""
+    """A sandbox's exits, [host, port] each: the model endpoint `url` names (an empty
+    `url`, ANTHROPIC_BASE_URL unset: DEFAULT_MODEL_URL's), and for a live review
+    GITHUB_API."""
     if mode not in MODES:
         raise NetError(f"{mode!r} is not one of {', '.join(MODES)}")
-    found = [list(endpoint(url))]
+    found = [list(endpoint(url or DEFAULT_MODEL_URL))]
     if mode == "live":
         found.append(list(GITHUB_API))
     addresses(found)  # an exit no name can serve: refused now

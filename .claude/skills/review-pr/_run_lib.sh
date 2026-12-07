@@ -82,50 +82,55 @@ preflight_prompts() {  # <skill dir>
   fi
 }
 
-# GLM health-gate: a review is worthless if the backend is down, and a dead GLM otherwise
-# hangs ~40s per agent call and dies silently mid-review. When a direct endpoint is configured
-# (ANTHROPIC_BASE_URL, i.e. an on-box GLM), deep-probe it with a REAL 1-token inference — not
-# the shallow /health, which stays green while inference is wedged — and fail fast with a clear
-# signal. With no ANTHROPIC_BASE_URL there is nothing to probe here (and the agents'
-# sandbox refuses the run: it reaches no endpoint but the one that variable names).
-glm_probe() {
+# Model-backend health gate: a review is worthless if the backend is down, and a dead one
+# otherwise hangs ~40s per agent call and dies silently mid-review. When the runner names an
+# endpoint of its own (ANTHROPIC_BASE_URL: a self-hosted backend or a gateway), deep-probe it
+# with a REAL 1-token inference -- not the shallow /health, which stays green while inference
+# is wedged -- and fail fast with a clear signal. With ANTHROPIC_BASE_URL unset the agent talks
+# to Claude Code's default endpoint, api.anthropic.com, with a credential Claude Code holds
+# itself (an API key or its own login) that this script has no copy of: nothing is probed
+# there, and an agent's failure is classified as any other (agent_fail).
+# The model the probe names is ANTHROPIC_MODEL, the one the agent sends too; unset, the
+# first the endpoint itself lists at /v1/models (probe_model), so no model name is assumed
+# here; an endpoint that lists none gets requests naming none, which an OpenAI-compatible
+# server serving one model answers, and which otherwise end as a probe failure saying so.
+model_probe() {
   if [ -n "${ANTHROPIC_BASE_URL:-}" ]; then
-    say "GLM health probe..."
+    say "model backend health probe..."
     _probe_t0=$(date +%s)
-    # ANTHROPIC_BASE_URL names where to reach the backend, not what shape it speaks: an on-box
-    # GLM is usually OpenAI-compatible (/v1/chat/completions, tried first, below), but some boxes
-    # put an Anthropic-style endpoint behind this same var (serves /v1/messages, its own headers)
-    # -- e.g. a corporate gateway inherited into the environment. Forward any gateway-specific
-    # headers the operator configured (ANTHROPIC_CUSTOM_HEADERS, "Name: value, Name2: value2" --
-    # same format Claude Code itself reads) to both probe shapes.
+    # ANTHROPIC_BASE_URL names where to reach the backend, not what shape it speaks: a
+    # self-hosted one is usually OpenAI-compatible (/v1/chat/completions, tried first,
+    # below), but a gateway may serve the Anthropic shape (/v1/messages, its own headers)
+    # behind this same var. Forward any gateway-specific headers the operator configured
+    # (ANTHROPIC_CUSTOM_HEADERS, "Name: value, Name2: value2" -- same format Claude Code
+    # itself reads) to every request.
     _hdrs=(-H 'Content-Type: application/json')
     if [ -n "${ANTHROPIC_CUSTOM_HEADERS:-}" ]; then
       while IFS= read -r _h; do
         [ -n "$_h" ] && _hdrs+=(-H "$_h")
       done < <(printf '%s' "$ANTHROPIC_CUSTOM_HEADERS" | tr ',' '\n' | sed 's/^ *//')
     fi
-    _code=$(curl -s -m "${ATOM_GLM_PROBE_TIMEOUT:-30}" --noproxy '*' \
+    _anth=(-H "x-api-key: ${ANTHROPIC_API_KEY:-}" -H 'anthropic-version: 2023-06-01')
+    _model=${ANTHROPIC_MODEL:-$(probe_model)}
+    _code=$(curl -s -m "${ATOM_MODEL_PROBE_TIMEOUT:-30}" --noproxy '*' \
       "$ANTHROPIC_BASE_URL/v1/chat/completions" "${_hdrs[@]}" \
-      -d "{\"model\":\"${ANTHROPIC_MODEL:-/models/GLM-5.3}\",\"messages\":[{\"role\":\"user\",\"content\":\"ping\"}],\"max_tokens\":1}" \
-      -o /dev/null -w '%{http_code}' 2>/dev/null || true)
+      -d "$(probe_body "$_model")" -o /dev/null -w '%{http_code}' 2>/dev/null || true)
     _code2=""
     if [ "$_code" != "200" ]; then
-      _code2=$(curl -s -m "${ATOM_GLM_PROBE_TIMEOUT:-30}" --noproxy '*' \
-        "$ANTHROPIC_BASE_URL/v1/messages" "${_hdrs[@]}" \
-        -H "x-api-key: ${ANTHROPIC_API_KEY:-}" -H 'anthropic-version: 2023-06-01' \
-        -d "{\"model\":\"${ANTHROPIC_MODEL:-claude-sonnet-5}\",\"max_tokens\":1,\"messages\":[{\"role\":\"user\",\"content\":\"ping\"}]}" \
-        -o /dev/null -w '%{http_code}' 2>/dev/null || true)
+      _code2=$(curl -s -m "${ATOM_MODEL_PROBE_TIMEOUT:-30}" --noproxy '*' \
+        "$ANTHROPIC_BASE_URL/v1/messages" "${_hdrs[@]}" "${_anth[@]}" \
+        -d "$(probe_body "$_model")" -o /dev/null -w '%{http_code}' 2>/dev/null || true)
       [ "$_code2" = "200" ] && _code="$_code2"
     fi
     if [ "$_code" != "200" ]; then
       probe_failed "$_code" "$_code2"
     else
-      say "GLM ok"
+      say "model backend ok${_model:+ ($_model)}"
       # Backend-slow fallback: one token this slow means several concurrent finders would not
       # finish inside the budget, so this run uses one finder, and the card says so.
       _probe_s=$(( $(date +%s) - _probe_t0 ))
       if [ "$_probe_s" -gt "${ATOM_SLOW_PROBE_S:-15}" ] && [ "${ATOM_REVIEW_FINDERS:-1}" != 1 ]; then
-        say "GLM took ${_probe_s}s for one token -- one finder this run"
+        say "the model backend took ${_probe_s}s for one token -- one finder this run"
         ATOM_REVIEW_FINDERS=1
         ATOM_REVIEW_FINDERS_WHY="backend slow: one token took ${_probe_s}s"
       fi
@@ -133,24 +138,55 @@ glm_probe() {
   fi
 }
 
+# The first model id the endpoint lists (GET /v1/models: `data[0].id`, in the OpenAI and
+# the Anthropic shape alike), read by json; nothing when it lists none or does not answer.
+probe_model() {
+  curl -s -m "${ATOM_MODEL_PROBE_TIMEOUT:-30}" --noproxy '*' "$ANTHROPIC_BASE_URL/v1/models" \
+    "${_hdrs[@]}" "${_anth[@]}" 2>/dev/null \
+    | python3 -I -c '
+import json, sys
+try:
+    listed = json.load(sys.stdin)
+except ValueError:
+    sys.exit(0)
+data = listed.get("data") if isinstance(listed, dict) else None
+first = data[0] if isinstance(data, list) and data else None
+if isinstance(first, dict) and isinstance(first.get("id"), str):
+    print(first["id"])
+'
+}
+
+# A one-token request, as JSON, naming <model> (none when empty); one body serves both
+# shapes: each reads `model`, `messages` and `max_tokens` alike.
+probe_body() {  # <model>
+  python3 -I -c '
+import json, sys
+body = {"messages": [{"role": "user", "content": "ping"}], "max_tokens": 1}
+if sys.argv[1]:
+    body["model"] = sys.argv[1]
+print(json.dumps(body))
+' "$1"
+}
+
 # A probe neither shape answered 200, classified by what came back on the two (curl's
 # %{http_code}: 000 when no HTTP answer came, a connection refused or the timeout):
-#   - no answer or a 5xx on either: the backend is down or wedged -- glm, its owner's;
+#   - no answer or a 5xx on either: the backend is down or wedged -- model, its owner's;
 #   - else a 401 or 403 on either: the endpoint refused the probe's credential -- env,
 #     the runner's ANTHROPIC_API_KEY / ANTHROPIC_CUSTOM_HEADERS;
 #   - else any other status (a 404 on both shapes among them): the endpoint answered
-#     and serves neither request -- env, the runner's ANTHROPIC_BASE_URL. A 404 on both
-#     is no longer let through: the agents send the Anthropic shape the probe just saw
-#     refused, so the run would fail later, as a backend fault paging the model owner.
+#     and serves neither request -- env, the runner's ANTHROPIC_BASE_URL / ANTHROPIC_MODEL.
+#     A 404 on both is no longer let through: the agents send the Anthropic shape the
+#     probe just saw refused, so the run would fail later, as a backend fault paging the
+#     model owner.
 probe_failed() {  # <OpenAI-shape code> <Anthropic-shape code>
   local seen="'$1' / '$2'"
   case " $1 $2 " in
     *" 000 "*|*" 5"[0-9][0-9]" "*|"  "*|*"  ")
-      fail glm 5 "GLM backend unavailable at $ANTHROPIC_BASE_URL: the deep inference probe got no answer or a server error (OpenAI / Anthropic shape: $seen)" ;;
+      fail model 5 "model backend unavailable at $ANTHROPIC_BASE_URL: the deep inference probe got no answer or a server error (OpenAI / Anthropic shape: $seen)" ;;
     *" 401 "*|*" 403 "*)
       fail env 5 "the model endpoint $ANTHROPIC_BASE_URL refused the probe's credential (OpenAI / Anthropic shape: $seen) -- check ANTHROPIC_API_KEY and ANTHROPIC_CUSTOM_HEADERS in the runner .env" ;;
   esac
-  fail env 5 "the model endpoint $ANTHROPIC_BASE_URL answered but served neither probe (OpenAI / Anthropic shape: $seen) -- check ANTHROPIC_BASE_URL and ANTHROPIC_MODEL in the runner .env"
+  fail env 5 "the model endpoint $ANTHROPIC_BASE_URL answered but served neither probe (OpenAI / Anthropic shape: $seen; model: ${_model:-none named, the endpoint lists none}) -- check ANTHROPIC_BASE_URL and ANTHROPIC_MODEL in the runner .env"
 }
 
 # A file whose text the PR or an agent controls, in the job log: between GitHub's
@@ -260,7 +296,7 @@ fetch_failed() {  # <fetch.sh's exit code>
   fail env 1 "fetch.sh failed (exit $1), its output is above ($W/fetch.out) -- check gh auth/token, network, git and disk on the runner"
 }
 
-# The GLM backend can be slow or time out on a shared box. Give each agent ATOM_AGENT_TIMEOUT
+# The model backend can be slow or time out on a shared box. Give each agent ATOM_AGENT_TIMEOUT
 # (default 2400s / 40min), enforced by _sandbox_run.py outside the agent's sandbox. What
 # happened to an attempt is its sandbox's outcome record (<status file>, _sandbox_run.py
 # `outcome`), never its exit code, which the agent and every layer between can set:
@@ -307,7 +343,7 @@ run_agent() {  # <label> <prompt-file> <out-file> <cause file> <state dir> <stat
     esac
     if [ "$n" -ge "$max" ]; then
       printf 'agent\n' > "$cause"
-      say "$label failed after $max attempts (GLM error?)"; return 1
+      say "$label failed after $max attempts (model backend error?)"; return 1
     fi
     say "$label attempt $n failed ($class, transient?); retrying in $((n * 10))s"; sleep $((n * 10))
   done
@@ -328,7 +364,7 @@ agent_fail() {  # <label> <class> <exit-code-for-a-backend-fault>
     killed)
       fail flow 6 "the $1's sandbox was killed while it ran: past its ATOM_SANDBOX_MEMORY bound (an OOM kill takes the whole scope), or the run itself was stopped; not a backend fault, not retried, and nothing is posted" ;;
   esac
-  fail glm "$3" "the GLM $1 failed -- the backend errored or returned nothing"
+  fail model "$3" "the $1 failed -- the model backend errored or returned nothing"
 }
 
 # 2) the panel (SKILL.md Step 7.7; Anthropic's "How the Claude Code team does code review":
@@ -349,7 +385,7 @@ agent_fail() {  # <label> <class> <exit-code-for-a-backend-fault>
 # and decides from those bytes.
 # ATOM_REVIEW_FINDERS and ATOM_REVIEW_VERIFIERS set the counts. Both default to 1 -- one
 # finder and the refuter, the path before the panel -- until evals/ scores the panel
-# against it (evals/README.md). The GLM server batches concurrent requests
+# against it (evals/README.md). A self-hosted model server batches concurrent requests
 # (RUNNER-SETUP.md), so a phase of several costs about the wall clock of one agent.
 lens() {  # <k>: finder k's primary lens; one finder runs all of SKILL.md with none
   if [ "$NF" = 1 ]; then echo "all of SKILL.md, no primary lens"; else echo "${LENSES[$(( ($1 - 1) % 3 ))]}"; fi
@@ -429,7 +465,7 @@ run_panel() {
   # keeps it from the rest.
   _mode=live; if [ -n "${ATOM_REVIEW_HEAD:-}" ]; then _mode=replay; fi
   if ! sandbox_exits "$_mode" 2> "$SBX_DIR/exits.err"; then
-    fail env 9 "the agents reach no network but the model endpoint ANTHROPIC_BASE_URL names (and, live, api.github.com), and it names none they can be given ($(cat "$SBX_DIR/exits.err"); an agent wrapper that resolves its own endpoint still needs it named there); nothing ran -- RUNNER-SETUP.md 'Agent sandbox'"
+    fail env 9 "the agents reach no network but the model endpoint (ANTHROPIC_BASE_URL, else api.anthropic.com) and, live, api.github.com, and ANTHROPIC_BASE_URL names none they can be given ($(cat "$SBX_DIR/exits.err")); nothing ran -- RUNNER-SETUP.md 'Agent sandbox'"
   fi
   mkdir -p "$SBX_DIR/probe"
   sandbox_for "$SBX_DIR/probe"

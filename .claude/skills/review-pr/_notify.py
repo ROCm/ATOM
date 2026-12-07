@@ -24,7 +24,7 @@ import _identity
 OWNERS = {
     "flow": ("zufayu", "the review pipeline itself (bot logic / prompts)"),
     "env": ("zufayu", "the runner environment (gh, token, git, disk)"),
-    "glm": ("yhl-amd", "the model backend serving the review agent"),
+    "model": ("yhl-amd", "the model backend serving the review agent"),
     "atom": ("valarLip", "the ATOM serving framework"),
     "machine": ("gyohuangxin", "the machine (GPU, disk, network, OS)"),
 }
@@ -115,9 +115,9 @@ def main():
         f"⚠️ **{_identity.login()}** — this review could not complete: a problem with **{domain}**, "
         f"not with this PR.\n\n> {msg}\n\n@{owner} — please take a look."
     )
-    if cls == "glm":
+    if cls == "model":
         body += (
-            f"\n\n<sub>Triage: if GLM serves but its output is malformed it may be the ATOM "
+            f"\n\n<sub>Triage: if the model backend serves but its output is malformed it may be the ATOM "
             f"framework (@{owner_for('atom')}); if the box, GPU, disk or network is unhealthy "
             f"it may be the machine (@{owner_for('machine')}).</sub>"
         )

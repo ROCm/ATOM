@@ -41,7 +41,7 @@ PROJ="$(git -C "$SKILL" rev-parse --show-toplevel)"     # repo root
 STATUS="${GITHUB_WORKSPACE:-$PROJ}/.atom-review-status"
 say() { echo "[run_one #$PR] $*"; }
 # Classify a failed review and expose it so the notify step @-mentions the RIGHT owner:
-#   glm -> the model backend | flow -> this review pipeline | env -> runner box.
+#   model -> the model backend | flow -> this review pipeline | env -> runner box.
 # Who that resolves to is _notify.py's OWNERS table's job, not this comment's -- it drifted once
 # naming a person by hand; see _notify.py's OWNERS for the live class -> owner map.
 # Writes <class>TAB<message> to the status file the workflow reads, plus an ::error annotation.
@@ -119,7 +119,7 @@ WORKER_CMD=("$AGENT" -p --dangerously-skip-permissions)
 # script the runner supplies and names in that variable (RUNNER-SETUP.md section 2).
 # One verifier seat (ATOM_REVIEW_VERIFIERS=1, the default) is REFUTER_BIN, which stays
 # same-family unless ATOM_REVIEW_REFUTER_AGENT is set -- decided 2026-11-09 on the
-# evidence then: cross-family ran end to end (a Kimi refuter vs the GLM worker, ATOM#3034) and
+# evidence then: cross-family ran end to end (a refuter of another model family vs the worker, ATOM#3034) and
 # killed 0 of 6, and the same-family refuter killed 6 of 254 over 64 runs, so one run
 # could not separate them. With more seats the panel alternates a second family (that
 # variable, else none) with the worker's own. agents.txt records which entrypoint sat
@@ -128,7 +128,7 @@ REFUTER_BIN="${ATOM_REVIEW_REFUTER_AGENT:-$AGENT}"
 
 prompt_gate
 
-glm_probe
+model_probe
 
 fetch_work
 say "WORK=$W"

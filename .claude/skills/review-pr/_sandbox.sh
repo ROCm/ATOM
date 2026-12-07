@@ -60,7 +60,8 @@
 #     and nothing else -- no route, no resolver but the /etc/hosts written for it, none
 #     of the host's abstract UNIX sockets -- whose only ways out, SBX_EXITS
 #     (sandbox_exits), are _sandbox_run.py's relays (_sandbox_net.py): to the model
-#     endpoint ANTHROPIC_BASE_URL names and, live, to api.github.com:443 (PR state, K1).
+#     endpoint (the one ANTHROPIC_BASE_URL names, else Claude Code's default,
+#     api.anthropic.com:443) and, live, to api.github.com:443 (PR state, K1).
 #     The CI evidence GitHub serves from other hosts, fetch.sh fetched before (_ci.py,
 #     WORK/ci). Every other host, the host's loopback and the storage hosts GitHub
 #     redirects to included, is out of reach (_net_test.sh).
@@ -208,9 +209,9 @@ sandbox_ok() {  # <command...>
 }
 
 # SBX_EXITS, the ways out of a <mode>'s sandboxes (_sandbox_net.py exits, JSON): the
-# model endpoint ANTHROPIC_BASE_URL names, as urllib.parse reads the URL, and for a live
-# review api.github.com:443. Fails, saying why, when it names none (an agent wrapper
-# that resolves an endpoint of its own, which the sandbox cannot know) or one no name can
+# model endpoint ANTHROPIC_BASE_URL names, as urllib.parse reads the URL (unset: Claude
+# Code's default, api.anthropic.com:443), and for a live review api.github.com:443.
+# Fails, saying why, when the URL is not an http(s) URL or names an address no name can
 # point at the sandbox's loopback.
 sandbox_exits() {  # live|replay
   SBX_EXITS=$(python3 -I "$_SBX_HERE/_sandbox_net.py" exits "$1" "${ANTHROPIC_BASE_URL:-}")
