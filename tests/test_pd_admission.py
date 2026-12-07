@@ -16,6 +16,23 @@ from atom.kv_transfer.disaggregation.types import KVConnectorOutput
 from atom.model_engine.scheduler import ScheduledBatchOutput, Scheduler
 from atom.model_engine.sequence import SequenceStatus
 
+LIMITS = (
+    "max_pending_kv_bytes",
+    "max_pending_kv_fraction",
+    "num_reserved_decode_tokens",
+)
+ENV_NAMES = (
+    "ATOM_PD_ADMISSION",
+    *(f"ATOM_PD_ADMISSION_{name.upper()}" for name in LIMITS),
+)
+
+
+def set_admission_env(monkeypatch, limits, *, enabled=True):
+    if enabled:
+        monkeypatch.setenv("ATOM_PD_ADMISSION", "1")
+    for name, value in limits.items():
+        monkeypatch.setenv(f"ATOM_PD_ADMISSION_{name.upper()}", str(value))
+
 
 @pytest.fixture
 def mooncake_module(monkeypatch):
@@ -30,12 +47,32 @@ def mooncake_module(monkeypatch):
 def build(monkeypatch, mooncake_module, seq_factory):
     def make(
         *,
+        admission=None,
+        enabled=None,
         options=None,
         prefix=False,
         connector_wrapper=None,
         chunked=False,
         **overrides,
     ):
+        """`admission`: the limits set as `ATOM_PD_ADMISSION_*`; `enabled`:
+        whether `ATOM_PD_ADMISSION=1` is set, by default unless `options`, the
+        older `kv_transfer_config.pd_admission` object, is given."""
+        for name in ENV_NAMES:
+            monkeypatch.delenv(name, raising=False)
+        if enabled is None:
+            enabled = options is None
+        if admission is None:
+            # By default, exactly one 8-token request (2 blocks) fits.
+            admission = {"max_pending_kv_bytes": 2048} if options is None else {}
+        set_admission_env(monkeypatch, admission, enabled=enabled)
+        kv_transfer_config = {
+            "kv_connector": "mooncake",
+            "kv_role": "kv_consumer",
+            "enable_chunked_transfer": chunked,
+        }
+        if options is not None:
+            kv_transfer_config["pd_admission"] = options
         config = MockConfig(
             num_kvcache_blocks=64,
             pool_entry_bytes={"kv": 1024},
@@ -47,17 +84,7 @@ def build(monkeypatch, mooncake_module, seq_factory):
                 data_parallel_rank=0,
             ),
             enable_prefix_caching=prefix,
-            kv_transfer_config={
-                "kv_connector": "mooncake",
-                "kv_role": "kv_consumer",
-                "enable_chunked_transfer": chunked,
-                # By default, exactly one 8-token request (2 blocks) fits.
-                "pd_admission": (
-                    options
-                    if options is not None
-                    else {"enabled": True, "max_pending_kv_bytes": 2048}
-                ),
-            },
+            kv_transfer_config=kv_transfer_config,
         )
         for k, v in overrides.items():
             setattr(config, k, v)
@@ -172,7 +199,7 @@ def test_ready_credit_held_until_first_batch(build, chunked):
 def test_bytes_limit_and_isolated_large_request(build, chunked):
     sched, request = build(
         chunked=chunked,
-        options={"enabled": True, "max_pending_kv_bytes": 3072},
+        admission={"max_pending_kv_bytes": 3072},
     )
     a, b = request(), request(16)
     sched.extend([a, b])
@@ -191,15 +218,31 @@ def test_bytes_limit_and_isolated_large_request(build, chunked):
     assert sched.pd_admission.deferred == {"bytes": 1, "free_kv": 0}
 
 
+@pytest.mark.parametrize("legacy", [False, True], ids=["env", "kv_transfer_config"])
 @pytest.mark.parametrize("fraction", [None, 0.25])
-def test_fraction_uses_physical_pool_bytes(build, fraction):
-    options = {"enabled": True}
-    if fraction is not None:
-        options["max_pending_kv_fraction"] = fraction
-    sched, _ = build(options=options)
+def test_fraction_uses_physical_pool_bytes(build, fraction, legacy):
+    limits = {} if fraction is None else {"max_pending_kv_fraction": fraction}
+    if legacy:
+        sched, _ = build(options={"enabled": True, **limits})
+    else:
+        sched, _ = build(admission=limits)
     # 64 blocks of 1024 bytes; the default fraction is 0.15.
     assert sched.pd_admission.max_bytes == int(64 * 1024 * (fraction or 0.15))
     assert sched.pd_admission.reserve_tokens is None
+
+
+def test_an_env_limit_overrides_its_kv_transfer_config_key(build):
+    sched, _ = build(
+        options={
+            "enabled": True,
+            "max_pending_kv_bytes": 2048,
+            "num_reserved_decode_tokens": 8,
+        },
+        admission={"max_pending_kv_bytes": 3072},
+        enabled=False,
+    )
+    assert sched.pd_admission.max_bytes == 3072
+    assert sched.pd_admission.reserve_tokens == 8
 
 
 @pytest.mark.parametrize("chunked", [False, True])
@@ -207,7 +250,7 @@ def test_decode_reserve_keeps_room_for_running_requests(build, chunked):
     sched, request = build(
         chunked=chunked,
         num_kvcache_blocks=10,
-        options={"enabled": True, "num_reserved_decode_tokens": 8},
+        admission={"num_reserved_decode_tokens": 8},
     )
     # Setting one limit drops the default byte budget.
     assert sched.pd_admission.max_bytes is None
@@ -246,7 +289,7 @@ def test_decode_reserve_holds_while_admitted_requests_decode(build, chunked):
     sched, request = build(
         chunked=chunked,
         num_kvcache_blocks=10,
-        options={"enabled": True, "num_reserved_decode_tokens": 12},
+        admission={"num_reserved_decode_tokens": 12},
     )
     a = request(16)
     sched.add(a)
@@ -285,7 +328,7 @@ def test_decode_reclaims_cached_blocks_before_preempting(build, seq_factory, chu
         chunked=chunked,
         prefix=True,
         num_kvcache_blocks=6,
-        options={"enabled": True, "num_reserved_decode_tokens": 8},
+        admission={"num_reserved_decode_tokens": 8},
     )
     bm = sched.block_manager
     a = request()
@@ -362,7 +405,7 @@ def test_decode_reserve_counts_the_draft_lookahead_once(
         speculative_config=SimpleNamespace(
             num_speculative_tokens=3, use_dspark=lambda: True
         ),
-        options={"enabled": True, "num_reserved_decode_tokens": 8},
+        admission={"num_reserved_decode_tokens": 8},
     )
     bm = sched.block_manager
     assert bm.draft_lookahead_blocks(8) == 1
@@ -414,7 +457,7 @@ def test_decode_reserve_below_a_first_decode_rejected(
     def reserve(tokens):
         return build(
             speculative_config=speculative_config,
-            options={"enabled": True, "num_reserved_decode_tokens": tokens},
+            admission={"num_reserved_decode_tokens": tokens},
         )
 
     with pytest.raises(ValueError, match="first decode"):
@@ -430,7 +473,7 @@ def test_decode_reserve_counts_claimed_prefix_hits(build, seq_factory, chunked):
         chunked=chunked,
         prefix=True,
         num_kvcache_blocks=10,
-        options={"enabled": True, "num_reserved_decode_tokens": 12},
+        admission={"num_reserved_decode_tokens": 12},
     )
     bm = sched.block_manager
     seed = seq_factory(list(range(16)))
@@ -473,7 +516,7 @@ def test_decode_reserve_skips_hits_on_blocks_another_request_holds(
         chunked=chunked,
         prefix=True,
         num_kvcache_blocks=10,
-        options={"enabled": True, "num_reserved_decode_tokens": 4},
+        admission={"num_reserved_decode_tokens": 4},
     )
     bm = sched.block_manager
     # A running request holds the four prompt blocks the next one hits.
@@ -534,7 +577,7 @@ def test_full_transfers_over_one_hit_never_share_a_receive_target(
     sched, request = build(
         chunked=chunked,
         prefix=True,
-        options={"enabled": True, "max_pending_kv_bytes": 3072},
+        admission={"max_pending_kv_bytes": 3072},
     )
     seed = seq_factory(list(range(8)))
     bm = sched.block_manager
@@ -563,7 +606,7 @@ def _live_hit_and_full_receive(build, seq_factory, chunked):
     sched, request = build(
         chunked=chunked,
         prefix=True,
-        options={"enabled": True, "num_reserved_decode_tokens": 4},
+        admission={"num_reserved_decode_tokens": 4},
         num_kvcache_blocks=8,
     )
     bm = sched.block_manager
@@ -685,14 +728,27 @@ def test_promoted_request_keeps_credit_until_batch_or_abort(build, chunked):
     assert set(sched.pd_admission.pending) == {str(b.id)}
 
 
+@pytest.mark.parametrize(
+    "off",
+    [
+        # The default 2048-byte limit is set, but not ATOM_PD_ADMISSION.
+        {"enabled": False},
+        {"options": {}},
+        {"options": {"enabled": False}},
+    ],
+    ids=["env_limit_without_switch", "empty_object", "enabled_false"],
+)
 @pytest.mark.parametrize("chunked", [False, True])
-def test_disabled_preserves_admission(build, chunked):
-    sched, request = build(options={"enabled": False}, chunked=chunked)
+def test_disabled_preserves_admission(build, chunked, off, caplog):
+    sched, request = build(chunked=chunked, **off)
     a, b = request(), request()
     sched.extend([a, b])
     batch, _ = sched.schedule()
     assert set(batch.connector_meta_output.reqs_to_recv) == {a.id, b.id}
     assert sched.pd_admission is None
+    # A limit set without the switch is reported, not silently dropped.
+    warned = "without ATOM_PD_ADMISSION=1" in caplog.text
+    assert warned == ("options" not in off)
 
 
 @pytest.mark.parametrize("chunked", [False, True])
@@ -958,6 +1014,69 @@ def test_invalid_config_rejected(build, options):
 
 
 @pytest.mark.parametrize(
+    "limits",
+    [
+        {"max_pending_kv_bytes": "-1"},
+        {"max_pending_kv_bytes": "0"},
+        {"max_pending_kv_bytes": "1.5"},
+        {"max_pending_kv_bytes": "many"},
+        {"max_pending_kv_fraction": "nan"},
+        {"max_pending_kv_fraction": "inf"},
+        {"max_pending_kv_fraction": "0"},
+        {"max_pending_kv_fraction": "1.1"},
+        {"max_pending_kv_fraction": "most"},
+        {"num_reserved_decode_tokens": "0"},
+        {"num_reserved_decode_tokens": "-1"},
+        {"num_reserved_decode_tokens": "1.5"},
+    ],
+)
+def test_invalid_env_rejected(build, limits):
+    (name,) = limits
+    with pytest.raises(ValueError, match=f"ATOM_PD_ADMISSION_{name.upper()}"):
+        build(admission=limits)
+
+
+@pytest.mark.parametrize(
+    "kv_config",
+    [
+        {"kv_connector": "mooncake", "kv_role": "kv_producer"},
+        {
+            "kv_connector": "multi",
+            "connectors": [{"kv_connector": "mooncake", "kv_role": "kv_producer"}],
+        },
+    ],
+    ids=["mooncake", "multi"],
+)
+def test_a_prefill_launched_with_the_decode_env_has_no_admission(
+    monkeypatch, kv_config
+):
+    set_admission_env(monkeypatch, {"max_pending_kv_bytes": 2048})
+    producer = SimpleNamespace(supports_pd_admission=False)
+
+    def from_config(kv_transfer_config):
+        config = SimpleNamespace(kv_transfer_config=kv_transfer_config)
+        return PdAdmissionController.from_config(
+            config, producer, None, first_decode_tokens=2
+        )
+
+    assert from_config(kv_config) is None
+    # Asked for by its own kv_transfer_config, a producer is still refused.
+    with pytest.raises(ValueError, match="Mooncake consumer"):
+        from_config({**kv_config, "pd_admission": {"enabled": True}})
+
+
+@pytest.mark.parametrize("legacy_fraction", [False, True])
+def test_one_byte_limit_across_env_and_kv_transfer_config(build, legacy_fraction):
+    fraction = {"max_pending_kv_fraction": 0.1}
+    admission = {"max_pending_kv_bytes": 10}
+    with pytest.raises(ValueError, match="only one PD byte limit"):
+        if legacy_fraction:
+            build(options={"enabled": True, **fraction}, admission=admission)
+        else:
+            build(admission={**admission, **fraction})
+
+
+@pytest.mark.parametrize(
     "override",
     [
         {"pool_entry_bytes": {}},
@@ -1023,11 +1142,7 @@ def test_physical_targets_are_deduplicated_and_release_is_idempotent():
 
 def test_a_request_over_both_limits_counts_under_both(build):
     sched, _ = build(
-        options={
-            "enabled": True,
-            "max_pending_kv_bytes": 1024,
-            "num_reserved_decode_tokens": 8,
-        }
+        admission={"max_pending_kv_bytes": 1024, "num_reserved_decode_tokens": 8}
     )
     assert (sched.pd_admission.max_bytes, sched.pd_admission.reserve_tokens) == (
         1024,

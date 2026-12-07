@@ -7,7 +7,9 @@ import logging
 from dataclasses import dataclass
 from typing import Any
 
+from atom.kv_transfer.disaggregation.types import kv_config_has_producer
 from atom.model_engine.capabilities import pcp_group_size_of
+from atom.utils import envs
 
 logger = logging.getLogger("atom")
 
@@ -18,7 +20,11 @@ _LIMITS = (
 )
 
 
-def _fraction(name: str, value):
+def _env_name(limit: str) -> str:
+    return f"ATOM_PD_ADMISSION_{limit.upper()}"
+
+
+def _fraction(source: str, value):
     if value is None:
         return None
     # NaN and infinities fail the range check too.
@@ -27,13 +33,13 @@ def _fraction(name: str, value):
         or not isinstance(value, (int, float))
         or not 0 < value <= 1
     ):
-        raise ValueError(f"pd_admission.{name} must be in (0, 1]")
+        raise ValueError(f"{source} must be in (0, 1]")
     return value
 
 
-def _positive_int(name: str, value):
+def _positive_int(source: str, value):
     if value is not None and (type(value) is not int or value <= 0):
-        raise ValueError(f"pd_admission.{name} must be a positive integer")
+        raise ValueError(f"{source} must be a positive integer")
     return value
 
 
@@ -58,25 +64,43 @@ class PdAdmissionController:
 
     @classmethod
     def from_config(cls, config, connector, block_manager, *, first_decode_tokens):
+        # `ATOM_PD_ADMISSION*` configure it; the older `pd_admission` object in
+        # `kv_transfer_config` still does, and a variable set wins over its key.
         options = (config.kv_transfer_config or {}).get("pd_admission", {})
         if not isinstance(options, dict):
             raise TypeError("pd_admission must be an object")
         if type(options.get("enabled", False)) is not bool:
             raise ValueError("pd_admission.enabled must be a boolean")
-        if not options.get("enabled", False):
+        if kv_config_has_producer(config.kv_transfer_config) and not options.get(
+            "enabled", False
+        ):
+            # The variables are the decode's, and a prefill is often launched
+            # with the same environment.
+            return None
+        env_limits = {
+            name: value
+            for name in _LIMITS
+            if (value := getattr(envs, _env_name(name))) is not None
+        }
+        if not (envs.ATOM_PD_ADMISSION or options.get("enabled", False)):
+            if env_limits:
+                logger.warning(
+                    "%s set without ATOM_PD_ADMISSION=1; PD admission is off",
+                    ", ".join(_env_name(name) for name in env_limits),
+                )
             return None
         unknown = options.keys() - {"enabled", *_LIMITS}
         if unknown:
             raise ValueError(f"Unknown pd_admission options: {sorted(unknown)}")
         if connector is None or not connector.supports_pd_admission:
-            raise ValueError("pd_admission requires a Mooncake consumer")
+            raise ValueError("PD admission requires a Mooncake consumer")
         if (
             config.pipeline_parallel_size != 1
             or config.decode_context_parallel_size != 1
             # Ulysses SP runs over the PCP group, so this also covers SP.
             or pcp_group_size_of(config) != 1
         ):
-            raise ValueError("pd_admission requires D PP=1, DCP=1, PCP=1 and SP=1")
+            raise ValueError("PD admission requires D PP=1, DCP=1, PCP=1 and SP=1")
         # Credits are counted in pages, so the paged KV must be the only paged
         # pool. A per-request state class is a slot `can_allocate` admits.
         entry_bytes = [
@@ -85,27 +109,33 @@ class PdAdmissionController:
             if not config.pool_entries_per_req.get(name)
         ]
         if len(entry_bytes) != 1 or entry_bytes[0] <= 0:
-            raise ValueError("pd_admission requires a single paged KV pool layout")
+            raise ValueError("PD admission requires a single paged KV pool layout")
         block_bytes = entry_bytes[0]
-        limits = [name for name in _LIMITS if name in options]
-        for name in limits:
-            if options[name] is None:
+        limits = {name: options[name] for name in _LIMITS if name in options}
+        for name, value in limits.items():
+            if value is None:
                 raise ValueError(f"pd_admission.{name} cannot be null; omit it")
+        limits.update(env_limits)
+
+        def source(name):
+            return _env_name(name) if name in env_limits else f"pd_admission.{name}"
+
         byte_limit = _positive_int(
-            "max_pending_kv_bytes", options.get("max_pending_kv_bytes")
+            source("max_pending_kv_bytes"), limits.get("max_pending_kv_bytes")
         )
         # Each limit is opt-in; the 0.15 byte budget applies only when none is set.
         fraction = _fraction(
-            "max_pending_kv_fraction",
-            options.get("max_pending_kv_fraction", None if limits else 0.15),
+            source("max_pending_kv_fraction"),
+            limits.get("max_pending_kv_fraction", None if limits else 0.15),
         )
         reserve_tokens = _positive_int(
-            "num_reserved_decode_tokens", options.get("num_reserved_decode_tokens")
+            source("num_reserved_decode_tokens"),
+            limits.get("num_reserved_decode_tokens"),
         )
         # Less admits a receive whose first decode then preempts.
         if reserve_tokens is not None and reserve_tokens < first_decode_tokens:
             raise ValueError(
-                "pd_admission.num_reserved_decode_tokens must be at least the "
+                f"{source('num_reserved_decode_tokens')} must be at least the "
                 f"{first_decode_tokens} tokens a P/D receive's first decode takes"
             )
         if fraction is not None:

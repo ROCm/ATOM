@@ -122,6 +122,17 @@ def _optional_int_env(name: str, *, min_value: int | None = None) -> int | None:
     return value
 
 
+def _optional_float_env(name: str) -> float | None:
+    """Unset or empty reads as None; anything else must be a number."""
+    raw = os.getenv(name)
+    if raw is None or raw == "":
+        return None
+    try:
+        return float(raw)
+    except ValueError as exc:
+        raise ValueError(f"{name} must be a number, got {raw!r}") from exc
+
+
 def _non_negative_or_none(value: int | None) -> int | None:
     """A negative value clamps to 0; None stays None."""
     return None if value is None else max(0, value)
@@ -267,6 +278,20 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # so the router keeps P's load guard for the whole prefill. Default 1; 0 =
     # never offer (legacy relay for every pair).
     "ATOM_PD_EARLY_HANDOFF": lambda: _flag_env("ATOM_PD_EARLY_HANDOFF", "1"),
+    # Mooncake P/D decode (`kv_consumer`): bound the KV that pending receives
+    # hold before more are admitted (kv_transfer/disaggregation/pd_admission.py).
+    # The limits below apply only when it is on; with none of them set, the
+    # byte budget is 15% of each D rank's paged KV pool.
+    "ATOM_PD_ADMISSION": lambda: _flag_env("ATOM_PD_ADMISSION", "0"),
+    "ATOM_PD_ADMISSION_MAX_PENDING_KV_FRACTION": lambda: _optional_float_env(
+        "ATOM_PD_ADMISSION_MAX_PENDING_KV_FRACTION"
+    ),
+    "ATOM_PD_ADMISSION_MAX_PENDING_KV_BYTES": lambda: _optional_int_env(
+        "ATOM_PD_ADMISSION_MAX_PENDING_KV_BYTES"
+    ),
+    "ATOM_PD_ADMISSION_NUM_RESERVED_DECODE_TOKENS": lambda: _optional_int_env(
+        "ATOM_PD_ADMISSION_NUM_RESERVED_DECODE_TOKENS"
+    ),
     # MoRIIO P/D, decode side: "read" (the decode pulls) or "write" (the
     # prefill pushes). Unset = kv_transfer_config's moriio_mode, else read.
     "ATOM_MORIIO_MODE": lambda: os.getenv("ATOM_MORIIO_MODE", ""),
