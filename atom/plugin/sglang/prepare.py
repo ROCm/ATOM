@@ -7,7 +7,6 @@ from typing import Any
 
 from atom import extensions
 from atom.plugin.prepare import _set_framework_backbone
-from atom.plugin.sglang.register import _scope_sglang_compile_cache
 
 logger = logging.getLogger("atom")
 
@@ -34,6 +33,8 @@ def prepare_model(config: Any):
     logger.info("Prepare model for plugin mode, the upper engine is sglang")
     _set_framework_backbone("sglang")
     extensions.load_extensions()
+    from atom.plugin.sglang.register import _scope_sglang_compile_cache
+
     _scope_sglang_compile_cache()
 
     from atom.plugin.sglang.runtime import resolve_model_arch_spec
