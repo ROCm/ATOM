@@ -21,12 +21,14 @@ use crate::{
     reasoning_parser::{ParserFactory as ReasoningParserFactory, ParserResult, ReasoningParser},
     routers::{
         prepare::{
+            dialect::UsagePlacement,
             parser_factory_lookup::{check_reasoning_parser_availability, create_reasoning_parser},
             response_context::{ProtocolRequest, ResponseContext},
             tool_constraints::{generate_tool_call_id, get_history_tool_calls_count},
         },
         render::{
             atom_usage::{self, AtomUsage},
+            chat_reading::{read_piece, uses_json_schema},
             logprob_conversion::token_logprobs_to_chat,
         },
         token_handle::{
@@ -113,14 +115,7 @@ async fn run_chat_stream(
             })
             .unwrap_or(false);
 
-    // ATOM derives a forced choice's format itself: the model's own tool syntax.
-    let used_json_schema = !ctx.reads_as_atom
-        && match tool_choice {
-            Some(ToolChoice::Function { .. }) => true,
-            Some(ToolChoice::Value(ToolChoiceValue::Required)) => true,
-            Some(ToolChoice::AllowedTools { mode, .. }) => mode == "required",
-            _ => false,
-        };
+    let used_json_schema = uses_json_schema(tool_choice, ctx.dialect.forced_tool_choice);
     let is_specific_function =
         used_json_schema && matches!(tool_choice, Some(ToolChoice::Function { .. }));
 
@@ -150,9 +145,8 @@ async fn run_chat_stream(
     let include_usage = stream_options
         .as_ref()
         .is_some_and(|opts| opts.include_usage.unwrap_or(false));
-    // As ATOM's HTTP chat_finish_frames: on the finish chunk, or a usage-only chunk after it.
-    let usage_on_finish = ctx.usage_on_finish == Some(true);
-    let usage_chunk_always = ctx.usage_on_finish == Some(false);
+    let usage_on_finish = ctx.dialect.usage == UsagePlacement::OnFinishChunk;
+    let usage_chunk_always = ctx.dialect.usage == UsagePlacement::TrailingChunkAlways;
     let null_usage = usage_on_finish && include_usage;
     let mut has_tool_call = false;
 
@@ -164,8 +158,7 @@ async fn run_chat_stream(
 
     while let Some(item) = stream.next().await {
         let chunk = item.map_err(engine_error_to_string)?;
-        if is_first && ctx.reads_as_atom {
-            // On the engine's first message, text or not, as ATOM's HTTP chat opens its stream.
+        if is_first && ctx.dialect.opening_empty_delta {
             let first_chunk = ChatCompletionStreamResponse::builder(request_id, model)
                 .created(created)
                 .add_choice_content(INDEX, "assistant", "")
@@ -376,8 +369,6 @@ async fn run_chat_stream(
             .map_err(|_| "send finish".to_string())?;
     }
 
-    // ATOM's HTTP chat ends every stream with its usage chunk unless the finish chunk
-    // carries it (`chat_finish_frames`); the router's own only under include_usage.
     if !usage_on_finish && (include_usage || usage_chunk_always) {
         let usage_chunk = ChatCompletionStreamResponse::builder(request_id, model)
             .created(created)
@@ -468,7 +459,7 @@ async fn process_reasoning_stream(
     };
     let (parse_result, in_reasoning) = {
         let mut parser = parser_arc.lock().await;
-        let result = super::chat_aggregator::read_piece(parser.as_mut(), delta, literal_answer);
+        let result = read_piece(parser.as_mut(), delta, literal_answer);
         let in_reasoning = parser.is_in_reasoning();
         (result, in_reasoning)
     };

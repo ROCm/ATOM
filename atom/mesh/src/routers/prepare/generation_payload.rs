@@ -4,7 +4,11 @@
 //! No backend types appear here — `to_sglang_proto` / `to_vllm_proto` are
 //! the only sites that import `mesh_grpc::*`.
 
-use crate::protocols::common::StringOrArray;
+use std::collections::HashMap;
+
+use serde_json::Value;
+
+use crate::protocols::common::{ResponseFormat, StringOrArray, Tool, ToolChoice};
 
 pub struct GenerationPayload {
     pub request_id: String,
@@ -26,13 +30,13 @@ pub struct GenerationPayload {
 }
 
 /// What ATOM's HTTP chat route derives a chat's structured output from: the
-/// request's fields as JSON, and how atomesh rendered its prompt.
+/// request's fields, and how atomesh rendered its prompt.
 pub struct StructuredOutput {
-    pub tools_json: Option<String>,
-    pub tool_choice_json: Option<String>,
-    pub response_format_json: Option<String>,
-    /// The merged template kwargs the prompt was rendered with, a JSON object.
-    pub chat_template_kwargs_json: String,
+    pub tools: Option<Vec<Tool>>,
+    pub tool_choice: Option<ToolChoice>,
+    pub response_format: Option<ResponseFormat>,
+    /// The merged template kwargs the prompt was rendered with.
+    pub chat_template_kwargs: HashMap<String, Value>,
     /// The prompt ends, trailing whitespace aside, in a marker the worker lists.
     pub prompt_opens_reasoning: bool,
 }

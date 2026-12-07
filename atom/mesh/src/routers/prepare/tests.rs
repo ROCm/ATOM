@@ -1104,8 +1104,7 @@ mod f_response_context {
             configured_tool_parser: None,
             configured_reasoning_parser: None,
             prompt_opener: None,
-            reads_as_atom: false,
-            usage_on_finish: None,
+            dialect: Default::default(),
         }
     }
 
@@ -1155,8 +1154,7 @@ mod f_response_context {
             configured_tool_parser: None,
             configured_reasoning_parser: None,
             prompt_opener: None,
-            reads_as_atom: false,
-            usage_on_finish: None,
+            dialect: Default::default(),
         };
         assert_eq!(ctx.headers.as_ref().unwrap().get("x-trace").unwrap(), "abc");
     }
@@ -1181,8 +1179,7 @@ mod f_response_context {
             configured_tool_parser: None,
             configured_reasoning_parser: None,
             prompt_opener: None,
-            reads_as_atom: false,
-            usage_on_finish: None,
+            dialect: Default::default(),
         };
         assert!(ctx.processed_messages.is_none());
     }
@@ -1239,13 +1236,12 @@ fn minimal_generate_request_with_stream(
 mod h_prepare_chat_generate {
     use std::sync::Arc;
 
+    use crate::core::model_profile::ModelProfile;
     use crate::protocols::chat::{ChatCompletionRequest, ChatMessage, MessageContent};
     use crate::protocols::generate::GenerateRequest;
     use crate::routers::prepare::generation_payload::GenerationPayload;
     use crate::routers::prepare::response_context::{ProtocolRequest, ResponseContext};
-    use crate::routers::prepare::{
-        lookup_tokenizer, prepare_chat, prepare_chat_with, prepare_generate,
-    };
+    use crate::routers::prepare::{lookup_tokenizer, prepare_chat, prepare_generate};
     use crate::routers::test_mocks;
 
     fn chat_req(stream: bool) -> Arc<ChatCompletionRequest> {
@@ -1300,7 +1296,7 @@ mod h_prepare_chat_generate {
     }
 
     #[test]
-    fn test_only_a_router_that_asks_reads_the_prompts_opener() {
+    fn test_only_a_dialect_listing_openers_reads_the_prompts_opener() {
         // The test template renders `user: <content>`, so this prompt ends
         // on `<think>`.
         let opened = || {
@@ -1320,15 +1316,14 @@ mod h_prepare_chat_generate {
             grpc.prompt_opener, None,
             "gRPC routing keeps its parsers' start"
         );
-        let (_, bridge) = prepare_chat_with(
-            opened(),
-            None,
-            Some("m".into()),
-            components.as_ref(),
-            None,
-            true,
-        )
-        .expect("HF tokenizer must succeed");
+        // The ATOM bridge's profile lists `<think>`.
+        let bridge = ModelProfile {
+            template: Some("the router's".into()),
+            ..ModelProfile::bridge(&components, Vec::new())
+        };
+        components.model_profiles.insert("m", bridge);
+        let (_, bridge) = prepare_chat(opened(), None, Some("m".into()), components.as_ref())
+            .expect("HF tokenizer must succeed");
         assert_eq!(bridge.prompt_opener.as_deref(), Some("<think>"));
     }
 
@@ -1581,8 +1576,40 @@ mod i_atom_structured_output {
         prepare_chat(Arc::new(request), None, Some("m".into()), &ctx).unwrap()
     }
 
-    fn parsed(json: Option<String>) -> Option<Value> {
-        json.map(|json| serde_json::from_str(&json).unwrap())
+    /// An ATOM model's reply is parsed with the parsers its GetModelInfo names, whatever
+    /// name it is served under; the router's own win, and another runtime's are not taken.
+    #[test]
+    fn an_atom_reply_is_parsed_by_the_parsers_its_workers_name() {
+        let body = json!({"model": "m", "messages": [{"role": "user", "content": "hi"}]});
+        let labels = [
+            ("reasoning_parser", "qwen3"),
+            ("tool_call_parser", "qwen_xml"),
+        ];
+        let (_, ctx) = prepared(body.clone(), RuntimeType::Atom, &labels);
+        assert_eq!(ctx.configured_reasoning_parser.as_deref(), Some("qwen3"));
+        assert_eq!(ctx.configured_tool_parser.as_deref(), Some("qwen_xml"));
+        let (_, ctx) = prepared(body.clone(), RuntimeType::Sglang, &labels);
+        assert_eq!(ctx.configured_reasoning_parser, None);
+        assert_eq!(ctx.configured_tool_parser, None);
+
+        let mut app = test_mocks::app_context_with_hf_tokenizer("m");
+        Arc::get_mut(&mut app).unwrap().configured_reasoning_parser = Some("deepseek_r1".into());
+        let worker = BasicWorkerBuilder::new("grpc://worker:1")
+            .runtime_type(RuntimeType::Atom)
+            .model_id("m")
+            .label("chat_template", "{{ messages }}")
+            .label("reasoning_parser", "qwen3");
+        test_mocks::app_context::register_worker(&app, Arc::new(worker.build()));
+        let request: ChatCompletionRequest = serde_json::from_value(body).unwrap();
+        let (_, ctx) = prepare_chat(Arc::new(request), None, Some("m".into()), &app).unwrap();
+        assert_eq!(
+            ctx.configured_reasoning_parser.as_deref(),
+            Some("deepseek_r1")
+        );
+    }
+
+    fn parsed<T: serde::Serialize>(carried: Option<T>) -> Option<Value> {
+        carried.map(|carried| serde_json::to_value(carried).unwrap())
     }
 
     #[test]
@@ -1602,7 +1629,7 @@ mod i_atom_structured_output {
             });
             let (payload, _) = prepared(body, RuntimeType::Atom, labels);
             parsed(Some(
-                payload.structured_output.unwrap().chat_template_kwargs_json,
+                payload.structured_output.unwrap().chat_template_kwargs,
             ))
         };
         // "none" switches reasoning off over a default that has it on, and sets no effort.
@@ -1637,10 +1664,9 @@ mod i_atom_structured_output {
             let sent = body.as_object().unwrap().clone();
             let request: ChatCompletionRequest = serde_json::from_value(body).unwrap();
             let model = Some("m".to_string());
-            let prepared =
-                prepare_chat_with(Arc::new(request), None, model, &ctx, Some(&sent), false);
+            let prepared = prepare_chat_with(Arc::new(request), None, model, &ctx, Some(&sent));
             let carried = prepared.unwrap().0.structured_output.unwrap();
-            parsed(Some(carried.chat_template_kwargs_json)).unwrap()
+            parsed(Some(carried.chat_template_kwargs)).unwrap()
         };
         let disabled = json!({"thinking": {"type": "disabled"}});
         assert_eq!(kwargs(disabled, true), json!({"enable_thinking": false}));
@@ -1685,10 +1711,9 @@ mod i_atom_structured_output {
             let sent = body.as_object().unwrap().clone();
             let request: ChatCompletionRequest = serde_json::from_value(body).unwrap();
             let model = Some("m".to_string());
-            let prepared =
-                prepare_chat_with(Arc::new(request), None, model, &ctx, Some(&sent), false);
+            let prepared = prepare_chat_with(Arc::new(request), None, model, &ctx, Some(&sent));
             let carried = prepared.unwrap().0.structured_output.unwrap();
-            parsed(Some(carried.chat_template_kwargs_json)).unwrap()
+            parsed(Some(carried.chat_template_kwargs)).unwrap()
         };
         let off = json!({"thinking_mode": "chat", "tool_choice": "required"});
         let none = json!({"thinking": {"effort": "none"}});
@@ -1709,7 +1734,7 @@ mod i_atom_structured_output {
             .model_id("m")
             .label("chat_template", "{{ messages }}");
         test_mocks::app_context::register_worker(&ctx, Arc::new(worker.build()));
-        for (choice, carried_choice) in [(None, None), (Some("auto"), Some(r#""auto""#))] {
+        for (choice, carried_choice) in [(None, None), (Some("auto"), Some(json!("auto")))] {
             let mut body =
                 json!({"model": "m", "messages": [{"role": "user", "content": "hi"}], "tools": []});
             if let Some(choice) = choice {
@@ -1719,16 +1744,15 @@ mod i_atom_structured_output {
             let mut request: ChatCompletionRequest = serde_json::from_value(body).unwrap();
             request.normalize();
             let model = Some("m".to_string());
-            let prepared =
-                prepare_chat_with(Arc::new(request), None, model, &ctx, Some(&sent), false);
+            let prepared = prepare_chat_with(Arc::new(request), None, model, &ctx, Some(&sent));
             let (payload, ctx) = prepared.unwrap();
             let ProtocolRequest::Chat(chat) = &ctx.original else {
                 panic!("a chat")
             };
             assert!(chat.tools.is_none(), "{chat:?}");
             let carried = payload.structured_output.unwrap();
-            assert_eq!(carried.tools_json, None);
-            assert_eq!(carried.tool_choice_json.as_deref(), carried_choice);
+            assert!(carried.tools.is_none());
+            assert_eq!(parsed(carried.tool_choice), carried_choice);
         }
     }
 
@@ -1774,8 +1798,7 @@ mod i_atom_structured_output {
             let sent = body.as_object().unwrap().clone();
             let request: ChatCompletionRequest = serde_json::from_value(body).unwrap();
             let model = Some("m".to_string());
-            let prepared =
-                prepare_chat_with(Arc::new(request), None, model, &app, Some(&sent), false);
+            let prepared = prepare_chat_with(Arc::new(request), None, model, &app, Some(&sent));
             let text = prepared.unwrap().0.text;
             assert_eq!(text, "required|json_object", "{controls:?}");
         }
@@ -1860,8 +1883,7 @@ mod i_atom_structured_output {
             let sent = body.as_object().unwrap().clone();
             let request: ChatCompletionRequest = serde_json::from_value(body).unwrap();
             let model = Some("m".to_string());
-            let prepared =
-                prepare_chat_with(Arc::new(request), None, model, &app, Some(&sent), false);
+            let prepared = prepare_chat_with(Arc::new(request), None, model, &app, Some(&sent));
             let (payload, ctx) = prepared.unwrap();
             assert_eq!(ctx.prompt_opener.as_deref(), Some(opener), "{thinking}");
             let carried = payload.structured_output.unwrap();
@@ -1899,20 +1921,17 @@ mod i_atom_structured_output {
         // The marker it ends on is read before the reply.
         assert_eq!(ctx.prompt_opener.as_deref(), Some("<think>"));
         let carried = payload.structured_output.expect("an ATOM chat carries one");
-        assert_eq!(parsed(carried.tools_json), Some(body["tools"].clone()));
+        assert_eq!(parsed(carried.tools), Some(body["tools"].clone()));
         assert_eq!(
-            parsed(carried.tool_choice_json),
+            parsed(carried.tool_choice),
             Some(body["tool_choice"].clone())
         );
-        assert_eq!(parsed(carried.response_format_json), Some(format));
+        assert_eq!(parsed(carried.response_format), Some(format));
         let kwargs = json!({
             "flag": "request", "kept": 1, "response_format": body["response_format"],
             "thinking_effort": "high",
         });
-        assert_eq!(
-            parsed(Some(carried.chat_template_kwargs_json)),
-            Some(kwargs)
-        );
+        assert_eq!(parsed(Some(carried.chat_template_kwargs)), Some(kwargs));
         assert!(carried.prompt_opens_reasoning);
     }
 

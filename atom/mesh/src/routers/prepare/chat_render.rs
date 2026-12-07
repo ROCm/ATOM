@@ -70,30 +70,12 @@ impl ChatControls {
         }
     }
 
-    /// The template kwargs `_chat_completions` merges: the request's, its
-    /// `request_kwargs`, the reasoning controls under the toggle
-    /// `resolve_reasoning_toggle` finds.
-    fn merged_kwargs(
-        self,
-        chat: &ChatCompletionRequest,
-        sent: &Map<String, Value>,
-    ) -> Result<Map<String, Value>, String> {
-        let mut kwargs: Map<String, Value> = chat
-            .chat_template_kwargs
-            .iter()
-            .flatten()
-            .map(|(k, v)| (k.clone(), v.clone()))
-            .collect();
-        kwargs.extend(request_kwargs(sent));
-        let v41 = self == Self::DeepseekV41;
-        let toggle = match self {
+    /// The toggle `resolve_reasoning_toggle` finds for the encoder.
+    pub(crate) fn toggle(self) -> (&'static str, Value, Value) {
+        match self {
             Self::KimiK3 => ("thinking", json!(false), json!(true)),
             _ => ("thinking_mode", json!("chat"), json!("thinking")),
-        };
-        let effort = field(sent, "reasoning_effort").cloned();
-        let controls = resolve_reasoning_controls(field(sent, "thinking"), effort, v41)?;
-        apply_reasoning_controls(&mut kwargs, toggle, controls, v41);
-        Ok(kwargs)
+        }
     }
 
     /// The template kwargs ATOM renders the chat with: `merged_kwargs`, then
@@ -103,8 +85,8 @@ impl ChatControls {
         chat: &ChatCompletionRequest,
         sent: &Map<String, Value>,
     ) -> Result<Map<String, Value>, String> {
-        let mut kwargs = self.merged_kwargs(chat, sent)?;
         let v41 = self == Self::DeepseekV41;
+        let mut kwargs = merged_kwargs(chat, Some(sent), Some(self.toggle()), v41)?;
         if self == Self::KimiK3 {
             // K3's encoder renders thinking unless `thinking` says otherwise;
             // llm-tokenizer's port would also read `enable_thinking`.
@@ -359,22 +341,32 @@ pub(crate) fn render_chat(
     Ok((text, opener))
 }
 
-/// The kwargs `_chat_completions` merges for `chat`
-/// (`ChatControls::merged_kwargs`), from its body as `render_chat` reads it.
-pub(crate) fn merged_chat_kwargs(
+/// The template kwargs `_chat_completions` merges for `chat`, from its body as `sent`
+/// where the caller has it: the request's, its `request_kwargs`, and the reasoning
+/// controls under `toggle` (the effort alone without one), by V4.1's rules with `v41`.
+pub(crate) fn merged_kwargs(
     chat: &ChatCompletionRequest,
     sent: Option<&Map<String, Value>>,
-    controls: ChatControls,
+    toggle: Option<(&str, Value, Value)>,
+    v41: bool,
 ) -> Result<Map<String, Value>, String> {
     let sent = body_as_sent(chat, sent)?;
-    controls.merged_kwargs(chat, &sent)
+    let mut kwargs: Map<String, Value> = chat
+        .chat_template_kwargs
+        .iter()
+        .flatten()
+        .map(|(k, v)| (k.clone(), v.clone()))
+        .collect();
+    kwargs.extend(request_kwargs(&sent));
+    let effort = field(&sent, "reasoning_effort").cloned();
+    let controls = resolve_reasoning_controls(field(&sent, "thinking"), effort, v41)?;
+    apply_reasoning_controls(&mut kwargs, toggle, controls, v41);
+    Ok(kwargs)
 }
 
 /// The fields of a chat's body `_chat_completions` renders with over its own
 /// kwargs: its `response_format`, then a string `tool_choice`.
-pub(crate) fn request_kwargs(
-    sent: &Map<String, Value>,
-) -> impl Iterator<Item = (String, Value)> + '_ {
+fn request_kwargs(sent: &Map<String, Value>) -> impl Iterator<Item = (String, Value)> + '_ {
     let format = field(sent, "response_format").map(|f| ("response_format".into(), f.clone()));
     let choice = field(sent, "tool_choice").filter(|choice| choice.is_string());
     format
@@ -383,7 +375,7 @@ pub(crate) fn request_kwargs(
 }
 
 /// The chat's body as `sent`, else the typed `chat` as JSON.
-pub(crate) fn body_as_sent<'a>(
+fn body_as_sent<'a>(
     chat: &ChatCompletionRequest,
     sent: Option<&'a Map<String, Value>>,
 ) -> Result<Cow<'a, Map<String, Value>>, String> {
@@ -489,7 +481,7 @@ fn fix_invalid_json_escapes(s: &str) -> String {
 
 /// ATOM's effort normalization: V4.1's `normalize_effort` with `v41`, else
 /// the chat default (`_legacy_chat_effort`).
-pub(crate) fn normalize_effort(effort: Option<Value>, v41: bool) -> Result<Option<Value>, String> {
+fn normalize_effort(effort: Option<Value>, v41: bool) -> Result<Option<Value>, String> {
     let Some(effort) = effort else {
         return Ok(None);
     };
@@ -519,7 +511,7 @@ pub(crate) fn normalize_effort(effort: Option<Value>, v41: bool) -> Result<Optio
 
 /// `resolve_reasoning_controls`: whether reasoning is on (`None`: unstated)
 /// and the effort. V4.1's rules (`v41`) also let a named effort switch it on.
-pub(crate) fn resolve_reasoning_controls(
+fn resolve_reasoning_controls(
     thinking: Option<&Value>,
     effort: Option<Value>,
     v41: bool,
@@ -543,12 +535,12 @@ pub(crate) fn resolve_reasoning_controls(
     Ok((enabled, effort))
 }
 
-/// `apply_reasoning_controls`: the controls written under the model's toggle
+/// `apply_reasoning_controls`: the controls written under the model's toggle, if any,
 /// and as `thinking_effort`; V4.1's rules (`v41`) reconcile an inherited
 /// `none` effort with the toggle.
-pub(crate) fn apply_reasoning_controls(
+fn apply_reasoning_controls(
     kwargs: &mut Map<String, Value>,
-    (name, off, on): (&str, Value, Value),
+    toggle: Option<(&str, Value, Value)>,
     (enabled, effort): (Option<bool>, Option<Value>),
     v41: bool,
 ) {
@@ -556,11 +548,14 @@ pub(crate) fn apply_reasoning_controls(
     let inherited = kwargs
         .get("thinking_effort")
         .or_else(|| kwargs.get("reasoning_effort"));
-    if v41 && enabled.is_none() && effort.is_some() && inherited == Some(&none) {
-        kwargs.insert(name.into(), off.clone());
-    }
-    if let Some(enabled) = enabled {
-        kwargs.insert(name.into(), if enabled { on } else { off });
+    let inherits_none = v41 && enabled.is_none() && effort.is_some() && inherited == Some(&none);
+    if let Some((name, off, on)) = toggle {
+        if inherits_none {
+            kwargs.insert(name.into(), off.clone());
+        }
+        if let Some(enabled) = enabled {
+            kwargs.insert(name.into(), if enabled { on } else { off });
+        }
     }
     if let Some(effort) = effort {
         kwargs.insert("thinking_effort".into(), effort);
@@ -831,7 +826,6 @@ mod tests {
                 Some("m".to_string()),
                 &app,
                 sent,
-                false,
             )
             .unwrap();
             ctx.original_text.unwrap()

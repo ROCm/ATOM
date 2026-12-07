@@ -9,11 +9,10 @@ use tracing::debug;
 use super::engine::{atom::pair::AtomPairs, GrpcEngine};
 use super::{
     completion_adapter::{
-        completion_to_generate, without_logprobs, wrap_generate_response_as_completion,
+        completion_to_generate_for, wrap_generate_response_as_completion,
         wrap_streaming_generate_as_completion,
     },
     pipeline::Pipeline,
-    router::{atom_chat_refusal, atom_serves, media_refused},
 };
 use crate::{
     app_context::AppContext,
@@ -28,7 +27,7 @@ use crate::{
     },
     routers::{
         comm::error,
-        prepare::{self, inference::ParsedInference},
+        prepare::{self, capabilities::Capabilities},
         RouterTrait, SentChatBody,
     },
 };
@@ -226,10 +225,6 @@ impl RouterTrait for GrpcPDRouter {
         body: &GenerateRequest,
         model_id: Option<&str>,
     ) -> Response {
-        if atom_serves(&self.app_context, model_id) && ParsedInference::generate_carries_media(body)
-        {
-            return media_refused();
-        }
         self.route_generate_impl(headers, body, model_id).await
     }
 
@@ -248,10 +243,6 @@ impl RouterTrait for GrpcPDRouter {
         sent: Option<SentChatBody>,
         model_id: Option<&str>,
     ) -> Response {
-        let refused = atom_chat_refusal(&self.app_context, body, sent.as_ref(), model_id);
-        if let Some(refused) = refused {
-            return refused;
-        }
         self.route_chat_impl(headers, body, model_id, sent).await
     }
 
@@ -261,9 +252,6 @@ impl RouterTrait for GrpcPDRouter {
         body: &ChatCompletionRequest,
         model_id: Option<&str>,
     ) -> Response {
-        if let Some(refused) = atom_chat_refusal(&self.app_context, body, None, model_id) {
-            return refused;
-        }
         self.route_chat_impl(headers, body, model_id, None).await
     }
 
@@ -273,8 +261,8 @@ impl RouterTrait for GrpcPDRouter {
         body: &CompletionRequest,
         model_id: Option<&str>,
     ) -> Response {
-        let synthetic = match completion_to_generate(body) {
-            Ok(g) if atom_serves(&self.app_context, model_id) => without_logprobs(g),
+        let caps = Capabilities::of(&self.app_context, model_id);
+        let synthetic = match completion_to_generate_for(body, &caps) {
             Ok(g) => g,
             Err(msg) => return error::bad_request("completion_unsupported_field", msg),
         };

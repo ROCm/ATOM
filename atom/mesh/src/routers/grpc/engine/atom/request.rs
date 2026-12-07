@@ -55,7 +55,9 @@ pub(crate) fn generate_request(
         kv_transfer_params_json: None,
         data_parallel_rank: worker.dp_rank().map(|rank| rank as i32),
         stream: payload.stream,
-        structured_output: payload.structured_output.as_ref().map(structured_output),
+        structured_output: (payload.structured_output.as_ref())
+            .map(structured_output)
+            .transpose()?,
         dp_session_id,
         dp_parent_session_id,
     })
@@ -134,15 +136,19 @@ pub(super) fn value(json: &Json) -> Result<Value, String> {
     Ok(Value { kind: Some(kind) })
 }
 
-fn structured_output(carried: &StructuredOutput) -> grpc::StructuredOutput {
-    grpc::StructuredOutput {
-        tools_json: carried.tools_json.clone(),
-        tool_choice_json: carried.tool_choice_json.clone(),
-        response_format_json: carried.response_format_json.clone(),
-        chat_template_kwargs_json: carried.chat_template_kwargs_json.clone(),
+/// The chat's structured output with its fields as the JSON ATOM reads.
+fn structured_output(carried: &StructuredOutput) -> Result<grpc::StructuredOutput, EngineError> {
+    fn json<T: serde::Serialize + ?Sized>(value: &T) -> Result<String, EngineError> {
+        serde_json::to_string(value).map_err(|e| EngineError::RequestBuildFailed(e.to_string()))
+    }
+    Ok(grpc::StructuredOutput {
+        tools_json: carried.tools.as_ref().map(json).transpose()?,
+        tool_choice_json: carried.tool_choice.as_ref().map(json).transpose()?,
+        response_format_json: carried.response_format.as_ref().map(json).transpose()?,
+        chat_template_kwargs_json: json(&carried.chat_template_kwargs)?,
         prompt_opens_reasoning: carried.prompt_opens_reasoning,
         message_tools_json: None,
-    }
+    })
 }
 
 /// Each stop string as ATOM encodes one, without special tokens, dropping a

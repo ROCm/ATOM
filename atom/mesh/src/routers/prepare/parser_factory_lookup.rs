@@ -13,7 +13,6 @@ pub(crate) fn check_reasoning_parser_availability(
     model: &str,
 ) -> bool {
     if let Some(parser_name) = configured_parser {
-        crate::reasoning::register_marker_parser(reasoning_parser_factory, parser_name);
         reasoning_parser_factory.registry().has_parser(parser_name)
     } else {
         reasoning_parser_factory
@@ -29,7 +28,6 @@ pub(crate) fn get_reasoning_parser(
     model: &str,
 ) -> ReasoningPooledParser {
     if let Some(parser_name) = configured_parser {
-        crate::reasoning::register_marker_parser(reasoning_parser_factory, parser_name);
         reasoning_parser_factory
             .registry()
             .get_pooled_parser(parser_name)
@@ -52,7 +50,6 @@ pub(crate) fn create_reasoning_parser(
     model: &str,
 ) -> Option<Box<dyn ReasoningParser>> {
     if let Some(parser_name) = configured_parser {
-        crate::reasoning::register_marker_parser(reasoning_parser_factory, parser_name);
         reasoning_parser_factory
             .registry()
             .create_parser(parser_name)
@@ -76,6 +73,13 @@ mod tests {
     async fn an_atom_workers_marker_parser_is_found_by_its_name_not_the_model_name() {
         let factory = ReasoningParserFactory::new();
         let (name, model) = ("atom_markers:</mm:think>", "MiniMax-M3.1-Flash");
+        // Registered with the model's profile (`ModelProfile`), not by a lookup.
+        assert!(!check_reasoning_parser_availability(
+            &factory,
+            Some(name),
+            model
+        ));
+        crate::reasoning::register_marker_parser(&factory, name);
         assert!(check_reasoning_parser_availability(
             &factory,
             Some(name),

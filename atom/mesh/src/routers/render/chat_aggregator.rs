@@ -13,12 +13,11 @@ use crate::{
         chat::{ChatChoice, ChatCompletionMessage, ChatCompletionRequest, ChatCompletionResponse},
         common::{FunctionCallResponse, Tool, ToolCall, ToolChoice, ToolChoiceValue, Usage},
     },
-    reasoning_parser::{
-        ParseError, ParserFactory as ReasoningParserFactory, ParserResult, ReasoningParser,
-    },
+    reasoning_parser::{ParserFactory as ReasoningParserFactory, ParserResult},
     routers::{
         comm::error,
         prepare::{
+            dialect::ReplyDialect,
             parser_factory_lookup::{
                 check_reasoning_parser_availability, create_reasoning_parser, get_reasoning_parser,
             },
@@ -29,6 +28,7 @@ use crate::{
         },
         render::{
             atom_usage::{self, AtomUsage},
+            chat_reading::{read_piece, uses_json_schema},
             logprob_conversion::token_logprobs_to_chat,
         },
         token_handle::{
@@ -138,7 +138,7 @@ async fn aggregate(
             ctx.configured_tool_parser.as_deref(),
             ctx.configured_reasoning_parser.as_deref(),
             ctx.prompt_opener.as_deref(),
-            ctx.reads_as_atom,
+            &ctx.dialect,
             literal_answer,
         )
         .await;
@@ -199,7 +199,7 @@ async fn process_choice(
     configured_tool_parser: Option<&str>,
     configured_reasoning_parser: Option<&str>,
     prompt_opener: Option<&str>,
-    reads_as_atom: bool,
+    dialect: &ReplyDialect,
     literal_answer: bool,
 ) -> Result<ChatChoice, String> {
     let (token_ids, finish_reason, matched_stop, logprobs) = match complete {
@@ -250,7 +250,7 @@ async fn process_choice(
                 &processed_text,
                 prompt_opener,
                 literal_answer,
-                reads_as_atom,
+                dialect.reasoning.split_as_written,
             )
             .await
             .map_err(|e| format!("Reasoning parsing error: {}", e))?;
@@ -268,14 +268,8 @@ async fn process_choice(
     );
 
     if tool_choice_enabled && chat_request.tools.is_some() {
-        // ATOM derives a forced choice's format itself: the model's own tool syntax.
-        let used_json_schema = !reads_as_atom
-            && match &chat_request.tool_choice {
-                Some(ToolChoice::Function { .. }) => true,
-                Some(ToolChoice::Value(ToolChoiceValue::Required)) => true,
-                Some(ToolChoice::AllowedTools { mode, .. }) => mode == "required",
-                _ => false,
-            };
+        let used_json_schema =
+            uses_json_schema(&chat_request.tool_choice, dialect.forced_tool_choice);
 
         if used_json_schema {
             (tool_calls, processed_text) = parse_json_schema_response(
@@ -319,8 +313,9 @@ async fn process_choice(
         index,
         message: ChatCompletionMessage {
             role: "assistant".to_string(),
-            // ATOM's HTTP chat answers "" when empty; None leaves the key out.
-            content: (reads_as_atom || !processed_text.is_empty()).then_some(processed_text),
+            // None leaves the key out.
+            content: (dialect.empty_content_as_string || !processed_text.is_empty())
+                .then_some(processed_text),
             tool_calls,
             reasoning_content: reasoning_text,
         },
@@ -480,34 +475,6 @@ fn finish_reason_to_str(r: &FinishReason) -> &'static str {
         FinishReason::Abort => "abort",
         FinishReason::Other(_) => "stop",
     }
-}
-
-/// `piece` read by `parser`. Out of the reasoning the prompt opened, a `literal` answer is
-/// read as written: the parser reads the piece that closes it only up to its closer.
-pub(super) fn read_piece(
-    parser: &mut dyn ReasoningParser,
-    piece: &str,
-    literal: bool,
-) -> Result<ParserResult, ParseError> {
-    if !literal {
-        return parser.parse_reasoning_streaming_incremental(piece);
-    }
-    if !parser.is_in_reasoning() {
-        return Ok(ParserResult::normal(piece.to_string()));
-    }
-    let mut read = ParserResult::default();
-    // A char at a time, so that nothing past the closer is parsed.
-    for (at, c) in piece.char_indices() {
-        let end = at + c.len_utf8();
-        let step = parser.parse_reasoning_streaming_incremental(&piece[at..end])?;
-        read.normal_text += &step.normal_text;
-        read.reasoning_text += &step.reasoning_text;
-        if !parser.is_in_reasoning() {
-            read.normal_text += &piece[end..];
-            break;
-        }
-    }
-    Ok(read)
 }
 
 #[cfg(test)]

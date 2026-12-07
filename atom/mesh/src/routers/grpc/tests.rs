@@ -1845,8 +1845,8 @@ mod j_atom_stops {
     use crate::routers::token_handle::test_support::synthetic_single_stream;
     use crate::routers::token_handle::token_chunk::{FinishReason, TokenChunk, Usage, WorkerMeta};
 
-    /// The text `/generate` answers when a `runtime` worker returns "test test test"
-    /// for a request whose stop string is "test".
+    /// The text `/generate` answers when a registered `runtime` worker returns
+    /// "test test test" for a request whose stop string is "test".
     async fn text(runtime: RuntimeType) -> String {
         let worker = BasicWorkerBuilder::new("grpc://w:1")
             .worker_type(WorkerType::Regular)
@@ -1854,6 +1854,9 @@ mod j_atom_stops {
             .runtime_type(runtime)
             .model_id("m")
             .build();
+        let worker: Arc<dyn crate::core::Worker> = Arc::new(worker);
+        let ctx = test_mocks::app_context_with_hf_tokenizer("m");
+        test_mocks::app_context::register_worker(&ctx, Arc::clone(&worker));
         let output = || {
             Ok(synthetic_single_stream(vec![Ok(TokenChunk::Complete {
                 token_ids: vec![0, 0, 0],
@@ -1875,13 +1878,12 @@ mod j_atom_stops {
             })]))
         };
         let pipeline = Pipeline::with_injected(
-            Arc::new(MockPdPlanner::repeat_single(Arc::new(worker), "random")),
+            Arc::new(MockPdPlanner::repeat_single(worker, "random")),
             Arc::new(MockDispatcher::repeat_with_stream(output)),
             metrics_labels::BACKEND_REGULAR,
         );
         let body = json!({"model": "m", "text": "test", "sampling_params": {"stop": ["test"]}});
         let request = Arc::new(serde_json::from_value(body).unwrap());
-        let ctx = test_mocks::app_context_with_hf_tokenizer("m");
         let response = pipeline
             .execute_generate(request, None, Some("m".to_string()), ctx)
             .await;

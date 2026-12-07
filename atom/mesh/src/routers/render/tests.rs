@@ -29,8 +29,7 @@ mod test_support {
             configured_tool_parser: None,
             configured_reasoning_parser: None,
             prompt_opener: None,
-            reads_as_atom: false,
-            usage_on_finish: None,
+            dialect: Default::default(),
         }
     }
 
@@ -57,8 +56,7 @@ mod test_support {
             configured_tool_parser: None,
             configured_reasoning_parser: None,
             prompt_opener: None,
-            reads_as_atom: false,
-            usage_on_finish: None,
+            dialect: Default::default(),
         }
     }
 }
@@ -224,8 +222,7 @@ mod b2_chat_aggregator_branches {
             configured_tool_parser: None,
             configured_reasoning_parser: None,
             prompt_opener: None,
-            reads_as_atom: false,
-            usage_on_finish: None,
+            dialect: Default::default(),
         }
     }
 
@@ -534,7 +531,10 @@ mod b2_chat_aggregator_branches {
             };
             let mut ctx = ctx_with(req);
             ctx.configured_reasoning_parser = Some("deepseek_r1".to_string());
-            ctx.reads_as_atom = reads_as_atom;
+            ctx.dialect = Arc::new(match reads_as_atom {
+                true => crate::core::model_profile::atom_reading(),
+                false => Default::default(),
+            });
             let complete = cmpl(vec![1, 2], FinishReason::Length, None);
             let stream = synthetic_single_stream(vec![Ok(complete)]);
             let resp = chat_aggregator::process(stream, ctx).await;
@@ -589,8 +589,7 @@ mod b3_chat_aggregator_typed {
             configured_tool_parser: None,
             configured_reasoning_parser: None,
             prompt_opener: None,
-            reads_as_atom: false,
-            usage_on_finish: None,
+            dialect: Default::default(),
         }
     }
 
@@ -945,6 +944,7 @@ mod c2_chat_streaming_branches {
     use super::test_support::{chat_ctx, generate_ctx};
     use crate::protocols::chat::ChatCompletionRequest;
     use crate::protocols::common::{StreamOptions, ToolChoice, ToolChoiceValue};
+    use crate::routers::prepare::dialect::{ReplyDialect, UsagePlacement};
     use crate::routers::prepare::response_context::{ProtocolRequest, ResponseContext};
     use crate::routers::prepare::stop_decoder_builder::create_stop_decoder;
     use crate::routers::render::chat_streaming;
@@ -1006,8 +1006,7 @@ mod c2_chat_streaming_branches {
             configured_tool_parser: None,
             configured_reasoning_parser: None,
             prompt_opener: None,
-            reads_as_atom: false,
-            usage_on_finish: None,
+            dialect: Default::default(),
         }
     }
 
@@ -1220,11 +1219,11 @@ mod c2_chat_streaming_branches {
     }
 
     /// The usage chunk of a stream whose Complete is `timed` (ATOM's) or not, its usage
-    /// placed as `usage_on_finish` says (`ResponseContext::usage_on_finish`).
+    /// placed as `placement` says (`ReplyDialect::usage`).
     async fn usage_chunk(
         include_usage: bool,
         timed: bool,
-        usage_on_finish: Option<bool>,
+        placement: UsagePlacement,
     ) -> Option<serde_json::Value> {
         let mut req = ChatCompletionRequest::default();
         req.stream = true;
@@ -1248,7 +1247,10 @@ mod c2_chat_streaming_branches {
             meta,
         })]);
         let mut ctx = ctx_with(req);
-        ctx.usage_on_finish = usage_on_finish;
+        ctx.dialect = Arc::new(ReplyDialect {
+            usage: placement,
+            ..Default::default()
+        });
         let s = body_of(chat_streaming::process(stream, ctx, "regular")).await;
         let mut events = s.lines().filter_map(|line| line.strip_prefix("data: "));
         let chunk = events.find(|e| e.contains("\"usage\""))?;
@@ -1259,7 +1261,7 @@ mod c2_chat_streaming_branches {
     async fn test_streaming_atom_usage_chunk_ends_every_stream_with_the_cached_tokens() {
         // After the finish chunk, as ATOM's HTTP chat_finish_frames sends it.
         for include_usage in [false, true] {
-            let chunk = usage_chunk(include_usage, true, Some(false))
+            let chunk = usage_chunk(include_usage, true, UsagePlacement::TrailingChunkAlways)
                 .await
                 .expect("a usage chunk");
             assert_eq!(chunk["choices"], serde_json::json!([]));
@@ -1270,12 +1272,17 @@ mod c2_chat_streaming_branches {
             assert_eq!(chunk["usage"], expected);
         }
         // An SGLang or vLLM stream keeps its opt-in usage chunk, without the cached tokens.
-        assert!(usage_chunk(false, false, None).await.is_none());
-        let chunk = usage_chunk(true, false, None).await.expect("a usage chunk");
+        let opt_in = UsagePlacement::IncludeUsageOnly;
+        assert!(usage_chunk(false, false, opt_in).await.is_none());
+        let chunk = usage_chunk(true, false, opt_in)
+            .await
+            .expect("a usage chunk");
         assert!(chunk["usage"].get("prompt_tokens_details").is_none());
         // The bridge's, whose placement is not known, keeps the opt-in chunk with ATOM's usage.
-        assert!(usage_chunk(false, true, None).await.is_none());
-        let chunk = usage_chunk(true, true, None).await.expect("a usage chunk");
+        assert!(usage_chunk(false, true, opt_in).await.is_none());
+        let chunk = usage_chunk(true, true, opt_in)
+            .await
+            .expect("a usage chunk");
         assert_eq!(chunk["usage"]["prompt_tokens_details"]["cached_tokens"], 2);
     }
 
@@ -1313,8 +1320,10 @@ mod c2_chat_streaming_branches {
             }),
         ]);
         let mut ctx = ctx_with(req);
-        ctx.reads_as_atom = true;
-        ctx.usage_on_finish = Some(true);
+        ctx.dialect = Arc::new(ReplyDialect {
+            usage: UsagePlacement::OnFinishChunk,
+            ..crate::core::model_profile::atom_reading()
+        });
         let s = body_of(chat_streaming::process(stream, ctx, "regular")).await;
         s.lines()
             .filter_map(|line| line.strip_prefix("data: "))
@@ -1502,8 +1511,7 @@ mod c3_chat_streaming_parsers {
             configured_tool_parser: configured_tool.map(|s| s.to_string()),
             configured_reasoning_parser: configured_reasoning.map(|s| s.to_string()),
             prompt_opener: None,
-            reads_as_atom: false,
-            usage_on_finish: None,
+            dialect: Default::default(),
         }
     }
 
@@ -1714,8 +1722,7 @@ mod c4_chat_streaming_coverage {
             configured_tool_parser: None,
             configured_reasoning_parser: None,
             prompt_opener: None,
-            reads_as_atom: false,
-            usage_on_finish: None,
+            dialect: Default::default(),
         }
     }
 
@@ -1739,8 +1746,7 @@ mod c4_chat_streaming_coverage {
             configured_tool_parser: None,
             configured_reasoning_parser: None,
             prompt_opener: None,
-            reads_as_atom: false,
-            usage_on_finish: None,
+            dialect: Default::default(),
         }
     }
 
@@ -1763,8 +1769,7 @@ mod c4_chat_streaming_coverage {
             configured_tool_parser: None,
             configured_reasoning_parser: None,
             prompt_opener: None,
-            reads_as_atom: false,
-            usage_on_finish: None,
+            dialect: Default::default(),
         }
     }
 
@@ -2390,8 +2395,7 @@ mod c4_chat_streaming_coverage {
             configured_tool_parser: None,
             configured_reasoning_parser: None,
             prompt_opener: None,
-            reads_as_atom: false,
-            usage_on_finish: None,
+            dialect: Default::default(),
         };
         let stream = synthetic_single_stream(vec![
             Ok(TokenChunk::Partial {
@@ -3172,8 +3176,7 @@ mod d2_generate_aggregator_branches {
             configured_tool_parser: None,
             configured_reasoning_parser: None,
             prompt_opener: None,
-            reads_as_atom: false,
-            usage_on_finish: None,
+            dialect: Default::default(),
         };
         let stream = synthetic_single_stream(vec![Ok(TokenChunk::Complete {
             token_ids: vec![1, 2, 3],
@@ -3222,8 +3225,7 @@ mod d2_generate_aggregator_branches {
             configured_tool_parser: None,
             configured_reasoning_parser: None,
             prompt_opener: None,
-            reads_as_atom: false,
-            usage_on_finish: None,
+            dialect: Default::default(),
         };
         let lp = TokenLogprobs {
             items: vec![TokenLogprob {
@@ -3686,8 +3688,7 @@ mod e2_generate_streaming_branches {
             configured_tool_parser: None,
             configured_reasoning_parser: None,
             prompt_opener: None,
-            reads_as_atom: false,
-            usage_on_finish: None,
+            dialect: Default::default(),
         }
     }
 
@@ -3972,8 +3973,7 @@ mod f_atom_reasoning_opener {
             configured_tool_parser: None,
             configured_reasoning_parser: Some("qwen3".to_string()),
             prompt_opener: opener.map(str::to_string),
-            reads_as_atom: false,
-            usage_on_finish: None,
+            dialect: Default::default(),
         }
     }
 
@@ -4017,7 +4017,7 @@ mod f_atom_reasoning_opener {
             ..Default::default()
         };
         ctx.original = ProtocolRequest::Chat(Arc::new(req));
-        ctx.reads_as_atom = true;
+        ctx.dialect = Arc::new(crate::core::model_profile::atom_reading());
         ctx
     }
 
@@ -4092,7 +4092,7 @@ mod f_atom_reasoning_opener {
         let expected = ("plan".to_string(), "\n\n    x = 1\n".to_string());
         let atom = |stream| {
             let mut ctx = ctx(stream, Some("<think>"));
-            ctx.reads_as_atom = true;
+            ctx.dialect = Arc::new(crate::core::model_profile::atom_reading());
             ctx
         };
         assert_eq!(unary_in(reply, atom(false)).await, expected);
@@ -4105,7 +4105,7 @@ mod f_atom_reasoning_opener {
     async fn an_atom_reply_ending_on_a_marker_s_start_keeps_it() {
         let atom = |opener| {
             let mut ctx = ctx(false, opener);
-            ctx.reads_as_atom = true;
+            ctx.dialect = Arc::new(crate::core::model_profile::atom_reading());
             ctx
         };
         let expected = (String::new(), "a <".to_string());
@@ -4195,8 +4195,7 @@ mod h_atom_native_tool_calls {
             configured_tool_parser: Some("qwen".to_string()),
             configured_reasoning_parser: None,
             prompt_opener: None,
-            reads_as_atom: true,
-            usage_on_finish: None,
+            dialect: Arc::new(crate::core::model_profile::atom_reading()),
         }
     }
 
