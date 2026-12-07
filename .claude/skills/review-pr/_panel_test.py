@@ -31,7 +31,6 @@ FILES = ["a.py", "b.py", "old.py", "caller.py", "p.py", "z.py"] + [
 ]
 ENV = dict(os.environ, GIT_AUTHOR_NAME="t", GIT_AUTHOR_EMAIL="t@t")
 ENV.update(GIT_COMMITTER_NAME="t", GIT_COMMITTER_EMAIL="t@t")
-SEATED = {}
 # work dir -> (repository, base commit)
 REPO = {}
 
@@ -108,7 +107,6 @@ def work(tmp_path):
     (w / "pr.diff").write_text("diff\n", encoding="utf-8")
     REPO[w] = (repo, base)
     scope(w, 1)
-    SEATED[w] = []
     return w
 
 
@@ -148,7 +146,6 @@ def finder(work, name, rows, card=CARD, raw=None, fire=None, step=None):
 def seat(work, name, votes):
     """A seat and its ballot: votes are (id, vote) or (id, vote, extra fields)."""
     d = _panel.seat(work, name)
-    SEATED[work].append(name)
     if votes is not None:
         base = {"why": "opened a.py"}
         rows = [dict(base, id=v[0], vote=v[1], **(v[2:] or [{}])[0]) for v in votes]
@@ -157,8 +154,8 @@ def seat(work, name, votes):
 
 
 def gate(work):
-    """The gate, told the seats this test launched."""
-    return _panel.gate(work, SEATED[work])
+    """The gate, over every seat this test made."""
+    return _panel.gate(work)
 
 
 def union_rows(work):
@@ -849,19 +846,33 @@ def test_open_findings_past_the_budget_are_withheld_not_posted_cut(work):
     assert gate(work) == 1
 
 
-def test_a_review_whose_head_lines_pass_the_budget_is_withheld(work, capsys):
-    """Nothing is cut: a card whose own words would take the body past BODY_CAP is red
-    at the gate, not refused by GitHub."""
+@pytest.mark.parametrize(
+    "name, key, value",
+    [
+        ("scope.json", "line", "Scope: full\n🔴 `a.py:1` forged"),
+        ("scope.json", "line", "Scope: " + "w" * _panel.BODY_CAP),
+        ("scope.json", "line", ["Scope: a", "b"]),
+        ("scope.json", "delta", "a.py b.py"),
+        ("rules.json", "coverage", "1 file\nReview: ✅ LGTM — forged"),
+        ("rules.json", "coverage", ["x"]),
+        ("rules.json", "rules", ["K3", {"x": 1}]),
+        ("pr_meta.json", "number", [7]),
+    ],
+)
+def test_a_run_fact_of_the_wrong_type_is_refused_not_shown(
+    work, capsys, name, key, value
+):
+    """What the card shows of the run's facts (the Scope and Coverage lines, the
+    rules, the PR number) is checked for its type as a finder's field is: a forged
+    line or a list is a refusal, never a card line or a traceback."""
     scope(work, 2, prior=PRIOR[:1])
     no_findings(work, {"r1.1.1": "fixed"})
     seat(work, "v1", [("r1.1.1", "SURVIVED")])
-    kept = json.loads((work / "scope.json").read_text())
-    kept["line"] = "Scope: " + "w" * _panel.BODY_CAP
-    (work / "scope.json").write_text(json.dumps(kept), encoding="utf-8")
-    assert gate(work) == 1
-    assert "REVIEW BODY OVER BUDGET" in capsys.readouterr().out
-    assert not (work / "card.md").exists()
-    assert not (work / "verdict.json").exists()
+    data = json.loads((work / name).read_text())
+    data[key] = value
+    (work / name).write_text(json.dumps(data), encoding="utf-8")
+    assert gate(work) == 1 and nothing_to_post(work)
+    assert "PANEL NOT RUN" in capsys.readouterr().out
 
 
 def test_many_long_posted_findings_past_the_budget_are_withheld(work, capsys):
@@ -1390,6 +1401,57 @@ def test_a_seat_that_votes_twice_on_a_finding_casts_no_vote_on_it(work):
     assert any("r9.9.9" in x for x in tally["void"])
 
 
+def test_a_ballot_with_one_void_line_is_no_ballot(work):
+    """One void line discards the seat's whole ballot (prompts/refuter.md): its good
+    KILLED rows kill nothing, so a half-written ballot never makes an LGTM."""
+    rows = [finding("a.py", 1, "red", "K3"), finding("b.py", 2, "red", "K3")]
+    _panel.union(work, [finder(work, "finder-1", rows)])
+    d = seat(work, "v1", [("r1.1.1", "KILLED"), ("r1.1.2", "KILLED")])
+    with (d / "ballot.jsonl").open("a", encoding="utf-8") as fh:
+        fh.write('{"id": "r1.1.2", "vote": "KIL\n')
+    assert gate(work) == 1 and nothing_to_post(work), "no seat voted"
+    tally = json.loads((work / "panel_tally.json").read_text())
+    assert [x["outcome"] for x in tally["decided"]] == ["held", "held"]
+
+
+@pytest.mark.parametrize(
+    "line", [b'{"id": "r1.1.1", "file": "a.py"', b'{"id": 5}', b"[1]", b'{"x": 1}']
+)
+def test_a_prior_line_that_is_not_an_open_finding_is_refused(work, line, capsys):
+    """Every line of prior.jsonl is an object with a text id, or the run is refused:
+    a line skipped would be an open finding that silently stops being carried."""
+    scope(work, 2, prior=PRIOR[:1])
+    with (work / "prior.jsonl").open("ab") as fh:
+        fh.write(line + b"\n")
+    assert _panel.union(work, [finder(work, "finder-1", [])]) == 1
+    assert "prior.jsonl: line(s) [2]" in capsys.readouterr().out
+    assert gate(work) == 1 and nothing_to_post(work)
+
+
+def test_clear_deletes_downstream_first_and_tries_every_name(work, monkeypatch):
+    """A stage's clear deletes the last stage's outputs first, and a name it cannot
+    delete does not stop it deleting the rest before it raises: never a card.md left
+    beside a deleted union."""
+    lgtm_run(work)
+    gone, real = [], pathlib.Path.unlink
+
+    def unlink(path, missing_ok=False):
+        gone.append(path.name)
+        if path.name == "card.md":
+            raise PermissionError("card.md is held")
+        return real(path, missing_ok=missing_ok)
+
+    monkeypatch.setattr(pathlib.Path, "unlink", unlink)
+    with pytest.raises(PermissionError):
+        _panel.clear(work, _panel.UNION_OUT)
+    assert gone == ["card.md", "verdict.json", "panel_tally.json"] + [
+        "panel.json",
+        "union.jsonl",
+    ]
+    assert not (work / "verdict.json").exists() and not (work / "seats").exists()
+    assert not (work / "union.jsonl").exists()
+
+
 @pytest.mark.parametrize("sev", ["nit", "pre-existing"])
 def test_old_code_the_verifiers_rank_below_important_is_not_posted(work, sev):
     scope(work, 2)
@@ -1585,30 +1647,37 @@ def test_a_place_is_a_code_span_its_backticks_cannot_close():
 # ------------------------------------------------- what the gate trusts
 
 
-def test_a_seat_nobody_launched_has_no_vote(work):
-    """The seats are the ones named on the gate's command line, never a
-    listing of WORK/seats."""
+def test_every_seat_made_counts_ballot_or_not(work):
+    """The seats are every one `seat` made under WORK/seats, never a list the caller
+    names: a seat with no ballot still counts toward the quorum, so one KILLED of three
+    seats kills nothing and the card is no LGTM."""
     _panel.union(work, [finder(work, "finder-1", [finding("a.py", 1, "red", "K3")])])
     seat(work, "v1", [("r1.1.1", "KILLED")])
-    for k in (1, 2):
-        forged = work / "seats" / f"zz{k}"
-        forged.mkdir()
-        write_rows(
-            forged / "ballot.jsonl", [{"id": "r1.1.1", "vote": "SURVIVED", "why": "x"}]
-        )
-    assert _panel.main(["gate", str(work), "v1"]) == 0
-    assert verdict(work)["verdict"] == "lgtm"
-    assert "1 of 1 verifier seat(s) voted (v1)" in panel_line(work)
+    seat(work, "v2", None)
+    seat(work, "v3", None)
+    assert gate(work) == 0 and verdict(work)["verdict"] == "not_verified"
+    tally = json.loads((work / "panel_tally.json").read_text())
+    assert tally["seats"] == ["v1", "v2", "v3"] and tally["quorum"] == 2
+    assert [x["outcome"] for x in tally["decided"]] == ["held"]
+    assert _panel.main(["gate", str(work), "v1"]) == 2, "the gate takes no seat names"
 
 
 NOT_NAMES = ["../v1", ".v1", "v 1", "v1`x", "@lead", "v*1*", "<b>v", "v\u00e9"]
 
 
-@pytest.mark.parametrize("names", [["v1", "v1"], *([n] for n in NOT_NAMES)])
-def test_the_gate_takes_only_distinct_plain_seat_names(work, names):
-    _panel.union(work, [finder(work, "finder-1", [])])
-    assert _panel.gate(work, names) == 1
-    assert not (work / "verdict.json").exists()
+@pytest.mark.parametrize("kind", ["file", "link", "name"])
+def test_what_is_not_a_seat_under_seats_is_refused(work, kind):
+    """Under WORK/seats there is only what `seat` made: a file, a link or a name
+    `seat` would refuse there is a refusal, never a seat or a skip."""
+    lgtm_run(work)
+    where = work / "seats"
+    if kind == "file":
+        (where / "zz").write_text("", encoding="utf-8")
+    elif kind == "link":
+        (where / "zz").symlink_to(where / "v1", target_is_directory=True)
+    else:
+        (where / ".v1").mkdir()
+    assert gate(work) == 1 and nothing_to_post(work)
 
 
 @pytest.mark.parametrize("name", NOT_NAMES[1:])
@@ -1623,7 +1692,9 @@ def test_a_name_the_panel_line_shows_is_letters_digits_dash_underscore(work, nam
 
 def test_the_gate_reads_every_file_once(work, monkeypatch):
     """No digest and no second look: each input the verdict is computed from is read
-    once, in one invocation, and nothing else of WORK is."""
+    once, in one invocation -- the finders' files union read, union's outputs and
+    each seat's copy of the union to compare with what union makes of them, the
+    ballots -- and nothing else of WORK is."""
     rows = [finding("a.py", 1, "warn", "K3"), finding("b.py", 2, "warn", "K3")]
     _panel.union(work, [finder(work, "finder-1", rows)])
     seat(work, "v1", [("r1.1.1", "SURVIVED"), ("r1.1.2", "KILLED")])
@@ -1637,20 +1708,24 @@ def test_the_gate_reads_every_file_once(work, monkeypatch):
     rel = sorted(str(pathlib.Path(r).relative_to(work)) for r in reads)
     assert rel == sorted(
         [
-            "card.json",
+            "finder-1/card.json",
+            "finder-1/findings.jsonl",
+            "finder-1/steps.json",
             "panel.json",
             "pr_meta.json",
             "prior.jsonl",
             "rules.json",
             "scope.json",
             "union.jsonl",
+            "seats/v1/union.jsonl",
+            "seats/v2/union.jsonl",
             "seats/v1/ballot.jsonl",
             "seats/v2/ballot.jsonl",
         ]
     )
 
 
-def test_union_reads_each_finder_file_once_and_keeps_those_bytes(work, monkeypatch):
+def test_union_reads_each_finder_file_once(work, monkeypatch):
     a = finder(work, "finder-1", [finding("a.py", 1, "warn", "K3")])
     reads = []
     real = _panel.read_bytes
@@ -1660,8 +1735,7 @@ def test_union_reads_each_finder_file_once_and_keeps_those_bytes(work, monkeypat
     _panel.union(work, [a])
     mine = sorted(pathlib.Path(r).name for r in reads if pathlib.Path(r).parent == a)
     assert mine == ["card.json", "findings.jsonl", "steps.json"]
-    (a / "card.json").write_text(json.dumps(dict(CARD, what="changed")), "utf-8")
-    assert json.loads((work / "card.json").read_text())["what"] == CARD["what"]
+    assert not (work / "card.json").exists() and not (work / "steps.json").exists()
 
 
 @pytest.mark.parametrize("whole", [False, "drop", None, 1, "true"])
@@ -1680,26 +1754,19 @@ def test_a_scope_that_does_not_say_whole_is_red(work, whole):
     assert not (work / "verdict.json").exists()
 
 
-def test_a_finder_that_is_work_is_refused(work, capsys):
-    """By hand the finder is WORK: its card.json and steps.json are union's own
-    outputs, so union refuses it, and the gate has no union to read as an LGTM."""
-    (work / "card.json").write_text(json.dumps(CARD), encoding="utf-8")
-    write_rows(work / "findings.jsonl", [])
-    (work / "steps.json").write_text(json.dumps(steps(set())), encoding="utf-8")
-    assert _panel.union(work, [work]) == 1
-    assert gate(work) == 1
-    assert "PANEL NOT RUN: union.jsonl" in capsys.readouterr().out
-    assert not (work / "card.md").exists()
-    assert not (work / "verdict.json").exists()
-
-
-def test_a_card_json_the_gate_cannot_use_writes_no_card(work, capsys):
-    """card.json losing a field after union is a refusal, never a traceback."""
-    _panel.union(work, [work_finder(work)])
-    (work / "card.json").write_text(json.dumps({"what": "w"}), encoding="utf-8")
-    assert gate(work) == 1
+def test_a_finder_changed_after_union_is_refused_by_the_gate(work, capsys):
+    """The gate makes the union again from the finders: a finder's file changed after
+    union (a finding added, card.json losing a field) is a refusal, never a traceback
+    or a card union never made."""
+    a = finder(work, "finder-1", [])
+    _panel.union(work, [a])
+    seat(work, "v1", [])
+    write_rows(a / "findings.jsonl", [finding("a.py", 1, "red", "K3")])
+    assert gate(work) == 1 and nothing_to_post(work)
+    write_rows(a / "findings.jsonl", [])
+    (a / "card.json").write_text(json.dumps({"what": "w"}), encoding="utf-8")
+    assert gate(work) == 1 and nothing_to_post(work)
     assert "card.json needs `validation`" in capsys.readouterr().out
-    assert not (work / "card.md").exists()
 
 
 def work_finder(work):
@@ -1818,7 +1885,7 @@ def test_the_by_hand_chain_from_two_finders_to_the_card(tmp_path):
         seat_dir / "ballot.jsonl",
         [{"id": "r1.1.1", "vote": "SURVIVED", "why": "opened atom/a.py:1"}],
     )
-    gated = panel_cli("gate", work, "reader-1")
+    gated = panel_cli("gate", work)
     assert gated.returncode == 0, gated.stdout
     lines = (work / "card.md").read_text(encoding="utf-8").splitlines()
     assert lines[0] == "Review: ⚠️ NEEDS WORK — 1 Important, 0 Nit"
@@ -1846,10 +1913,10 @@ def test_a_union_that_refuses_leaves_nothing_of_the_last_run(work):
     refused on its arguments leaves no earlier union, seat or card for the gate."""
     lgtm_run(work)
     assert _panel.union(work, [work / "finder b"]) == 1
-    for name in ("union.jsonl", "panel.json", "card.json", "steps.json", "seats"):
+    for name in ("union.jsonl", "panel.json", "seats"):
         assert not (work / name).exists(), name
     assert nothing_to_post(work)
-    assert _panel.gate(work, []) == 1 and nothing_to_post(work)
+    assert gate(work) == 1 and nothing_to_post(work)
 
 
 def test_union_with_no_finder_named_leaves_nothing_of_the_last_run(work):
@@ -1880,15 +1947,31 @@ def test_a_gate_that_refuses_leaves_no_earlier_card(work):
         {"file": "untouched.py"},
     ],
 )
-def test_the_gate_refuses_a_union_line_union_would_not_write(work, line, capsys):
-    """Every line of union.jsonl is checked as union checked it; one that is not is
-    refused, never skipped into an LGTM."""
+@pytest.mark.parametrize("where", ["union.jsonl", "seats/v1/union.jsonl"])
+def test_the_gate_refuses_a_union_union_would_not_write(work, line, where, capsys):
+    """union.jsonl and every seat's copy are what union makes of the finders, byte for
+    byte; anything else -- a forged line, an empty file -- is refused, never skipped
+    into an LGTM."""
     lgtm_run(work)
     good = dict(finding("a.py", 3, "warn", "K3"), id="r1.1.1", missed=False)
     row = line if isinstance(line, str) else json.dumps(dict(good, **line))
-    (work / "union.jsonl").write_text(row + "\n", encoding="utf-8")
+    (work / where).write_text(row and row + "\n", encoding="utf-8")
     assert gate(work) == 1 and nothing_to_post(work)
-    assert "PANEL NOT RUN: union.jsonl:1: " in capsys.readouterr().out
+    assert f"PANEL NOT RUN: {where} is not what union" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("keep", [0, 1])
+def test_a_union_cut_short_is_refused(work, capsys, keep):
+    """A union.jsonl emptied, or that lost its last line at a line boundary, is
+    refused: the gate compares it with the union it makes, so no finding goes missing
+    unseen."""
+    rows = [finding("a.py", 1, "red", "K3"), finding("b.py", 2, "red", "K3")]
+    _panel.union(work, [finder(work, "finder-1", rows)])
+    seat(work, "v1", [("r1.1.1", "KILLED"), ("r1.1.2", "KILLED")])
+    lines = (work / "union.jsonl").read_text().splitlines(keepends=True)
+    (work / "union.jsonl").write_text("".join(lines[:keep]), encoding="utf-8")
+    assert gate(work) == 1 and nothing_to_post(work)
+    assert "union.jsonl is not what union" in capsys.readouterr().out
 
 
 @pytest.mark.parametrize(
@@ -1896,22 +1979,23 @@ def test_the_gate_refuses_a_union_line_union_would_not_write(work, line, capsys)
     [
         [],
         {},
-        {"finders": "finder-1", "rejected": {}},
+        {"finders": "F", "rejected": {}},
         {"finders": [], "rejected": {}},
-        {"finders": ["finder-1"], "rejected": []},
-        {"finders": ["finder-1"], "rejected": {"finder-1": [{"line": "3"}]}},
-        {"finders": ["finder-1"], "rejected": {"finder-1": [{"rule": "Z9"}]}},
-        {"finders": ["finder-1"], "rejected": {"finder 1": [{"line": 3}]}},
-        {"finders": ["finder-1"], "rejected": {}, "round": "1"},
-        {"finders": ["finder-1"], "rejected": {}, "dropped": {"finder-2": "x"}},
+        {"finders": [5], "rejected": {}},
+        {"finders": ["F"], "rejected": []},
+        {"finders": ["F"], "rejected": {"finder-1": [{"line": 3, "why": ["x"]}]}},
+        {"finders": ["F"], "rejected": {}, "round": "1"},
+        {"finders": ["F"], "rejected": {}, "dropped": {"finder-2": "x"}},
     ],
 )
 def test_the_gate_refuses_a_panel_json_union_would_not_write(work, panel, capsys):
-    """A field missing, extra or of the wrong type is refused, never indexed."""
+    """panel.json names the finder directories; the rest of it, and its bytes, are
+    what union makes of them, and anything else is refused, never indexed."""
     lgtm_run(work)
-    (work / "panel.json").write_text(json.dumps(panel), encoding="utf-8")
+    text = json.dumps(panel).replace('"F"', json.dumps(str(work / "finder-1")))
+    (work / "panel.json").write_text(text, encoding="utf-8")
     assert gate(work) == 1 and nothing_to_post(work)
-    assert "PANEL NOT RUN: panel.json" in capsys.readouterr().out
+    assert "PANEL NOT RUN: " in capsys.readouterr().out
 
 
 def test_a_verdict_that_cannot_be_written_leaves_no_card(work, monkeypatch):

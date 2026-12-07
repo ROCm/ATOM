@@ -51,24 +51,29 @@ prior.jsonl, written by fetch.sh before any review step), union.jsonl and the se
 this module's and fetch.sh's; a reader writes only its own seat.
 
 Each stage owns its outputs and deletes them, and every later stage's, on entry, before
-any check: `union` union.jsonl, panel.json, card.json, steps.json and the seats, `gate`
-panel_tally.json, card.md and verdict.json. So a stage that refuses or crashes leaves
-nothing of an earlier run for the next stage to read, and the gate reads only what
-this run's union wrote, refusing any of it that is not what union writes.
+any check, the last stage's first: `gate` card.md, verdict.json and panel_tally.json,
+`union` those, the seats, panel.json and union.jsonl. So a stage that refuses or
+crashes leaves nothing of an earlier run for the next stage to read.
 
 `union` takes one or more finder directories, each named once, and reads each once:
 one whose card.json or steps.json is unreadable or incomplete is dropped, and then
 union exits red and writes nothing, so the gate has no union to decide from; a bad
-finding line is rejected alone.
+finding line is rejected alone. It writes union.jsonl and panel.json (the finder
+directories, and what it rejected); the gate trusts neither: it makes both again from
+the finder directories panel.json names (collect, the code union runs) and refuses
+unless they, and every seat's copy of union.jsonl, are those bytes. A line of
+prior.jsonl that is not an object with a text id is refused, never skipped.
 Each kept finding gets the id `r<round>.<finder>.<line>`, the finder's number being its
 place on the command line; nothing is merged here. Each open finding of the last round
 joins the union too, as it was carried (`"prior": true`). Nothing of a finder's
 reasoning (`refutation`, steps.json) is in the union. `seat` makes a verifier's own
 directory with only what a verifier reads. Each verifier writes `ballot.jsonl`, one
-{"id", "vote": SURVIVED|KILLED, "why", "sev"?, "duplicate_of"?} a finding.
+{"id", "vote": SURVIVED|KILLED, "why", "sev"?, "duplicate_of"?} a finding; a ballot
+with any line that is no vote, or that cannot be read, is no ballot at all.
 
-`gate` is told which seats were launched, reads every file it decides from once, in one
-invocation, and decides from those bytes: a finding is posted on a majority of the seats
+`gate <work>` takes every seat under WORK/seats (union wipes them), reads every file it
+decides from once, in one invocation, and decides from those bytes; any error ends in
+not_run. A finding is posted on a majority of the seats
 SURVIVED, at the severity most of them gave; killed on a majority KILLED; otherwise held
 back. A finding a majority marks `duplicate_of` another folds into it only when that
 one is posted; the group takes the highest of its survivors' severities. An open finding
@@ -80,7 +85,7 @@ carried, not posted again, at the highest of its own severity and the repeats'. 
 are unique: `union` and `gate` refuse a union in which two findings share one. The
 card lists the open ones apart from the new findings,
 counted in the Review line by their severity, and the hidden block holds them for the
-next round. Only when every check passes (a union as union writes it, a seat voted
+next round. Only when every check passes (the union union makes now, a seat voted
 where there is a finding, the scope is whole, the whole card within BODY_CAP, nothing
 cut) does it render card.md, every model field a code span (code), and write
 verdict.json, with the Scope line scope.json recorded; a refusal, or a write that
@@ -143,9 +148,11 @@ SCOPE = "scope.json"
 RULES = "rules.json"
 META = "pr_meta.json"
 SEATS = "seats"
-# What each stage writes; a stage deletes its own and every later stage's on entry.
-GATE_OUT = (TALLY, VERDICT, CARD_MD)
-UNION_OUT = (UNION, PANEL, CARD, STEPS, *GATE_OUT)
+# What each stage writes, the last stage's first; a stage deletes its own and every
+# later stage's on entry, in this order, so what is left after a failed delete is
+# never a later stage's output without the earlier one it was made from.
+GATE_OUT = (CARD_MD, VERDICT, TALLY)
+UNION_OUT = (*GATE_OUT, SEATS, PANEL, UNION)
 # The fields of a finding the hidden block carries to the next round.
 CARRIED = ("id", "file", "side", "line", "sev", "class", "problem")
 # A carried finding's problem, and the card line of one still open or closed, is cut to
@@ -172,6 +179,12 @@ NAME = re.compile(r"[A-Za-z0-9_-]+")
 
 class PanelError(Exception):
     """A finder's or the run's files are missing or malformed; the message says how."""
+
+
+# Every error the gate can meet reading what agents and git wrote (a JSON value of a
+# type nothing checked, text that is no UTF-8, JSON nested past the recursion limit):
+# each ends in not_run, never a traceback beside an earlier card.
+REFUSALS = (PanelError, OSError, ValueError, TypeError, LookupError, RuntimeError)
 
 
 class GitError(Exception):
@@ -237,19 +250,27 @@ def jsonl(path):
     return rows
 
 
+def jsonl_bytes(rows):
+    """`rows` as JSON lines (json_bytes's encoding)."""
+    return "".join(json.dumps(r, ensure_ascii=True) + "\n" for r in rows).encode()
+
+
 def write_jsonl(path, rows):
-    """`rows` as JSON lines (write_json's encoding)."""
-    text = "".join(json.dumps(r, ensure_ascii=True) + "\n" for r in rows)
-    pathlib.Path(path).write_text(text, encoding="ascii")
+    """`rows` written as jsonl_bytes."""
+    pathlib.Path(path).write_bytes(jsonl_bytes(rows))
 
 
-def write_json(path, data):
+def json_bytes(data):
     """Every JSON file the skill writes, ASCII: a path is git's bytes, read with
     surrogateescape (_scope.fields), and a name that is no UTF-8 holds lone surrogates
     no UTF-8 writer encodes; `\\udcXX` escapes keep them, and json.loads gives them back
     as the same string."""
-    text = json.dumps(data, indent=1, ensure_ascii=True) + "\n"
-    pathlib.Path(path).write_text(text, encoding="ascii")
+    return (json.dumps(data, indent=1, ensure_ascii=True) + "\n").encode()
+
+
+def write_json(path, data):
+    """`data` written as json_bytes."""
+    pathlib.Path(path).write_bytes(json_bytes(data))
 
 
 def text(value):
@@ -359,10 +380,21 @@ class Round:
             raise PanelError(f"{SCOPE}: round {self.number!r} is not a round")
         for tree in self.trees.values():
             commit_of(self.root, tree)
-        if self.delta is not None and not all(map(text, self.delta)):
+        if self.delta is not None and not (
+            isinstance(self.delta, list) and all(map(text, self.delta))
+        ):
             raise PanelError(f"{SCOPE}: delta is not a list of paths")
-        if not isinstance(self.rules, list):
-            raise PanelError(f"{RULES}: rules is not a list")
+        if not (isinstance(self.rules, list) and all(map(text, self.rules))):
+            raise PanelError(f"{RULES}: rules is not a list of rule ids")
+        # What the card shows of the run's facts: each one line, or absent.
+        for name, value in (
+            (f"{SCOPE} line", self.kept.get("line")),
+            (f"{RULES} coverage", self.facts.get("coverage")),
+        ):
+            if value is not None and not text(value):
+                raise PanelError(f"{name} is not one line of text")
+        if type(self.meta.get("number")) is not int:
+            raise PanelError(f"{META}: number is not a number")
         # The PR's files are scope.json's, git's list (_scope.py); None when git could
         # not name them, and then the file-scope and tier checks cannot run. triage.py
         # tiers exactly those paths, or none when its derivation failed.
@@ -381,8 +413,11 @@ class Round:
             )
         self.files = None if files is None else list(files)
         self.backbone = [p for p, t in (self.tiers or {}).items() if t != "TIER3"]
-        rows = [row for _, row in jsonl(work / PRIOR) if row]
-        rows = [r for r in rows if text(r.get("id"))]
+        lines = jsonl(work / PRIOR)
+        bad = [n for n, row in lines if row is None or not text(row.get("id"))]
+        if bad:
+            raise PanelError(f"{PRIOR}: line(s) {bad} are not a finding with an id")
+        rows = [row for _, row in lines]
         distinct(rows, PRIOR)
         self.prior = {r["id"]: r for r in rows}
         self.seen = {}
@@ -686,9 +721,20 @@ def render_card(v):
 
 
 def clear(work, names):
-    """Delete `names` in `work`: a stage's outputs and every later stage's."""
+    """Delete `names` in `work`, in order (a directory whole): a stage's outputs and
+    every later stage's. Every name is tried; the first failure is raised after."""
+    failed = []
     for name in names:
-        (work / name).unlink(missing_ok=True)
+        path = work / name
+        try:
+            if path.is_dir() and not path.is_symlink():
+                shutil.rmtree(path)
+            else:
+                path.unlink(missing_ok=True)
+        except OSError as exc:
+            failed.append(exc)
+    if failed:
+        raise failed[0]
 
 
 def take_finder(work, finder, k, rnd):
@@ -712,10 +758,9 @@ def prior_item(prior):
     return dict(keep, sev=sev, missed=False, prior=True)
 
 
-def finder_dirs(work, finders):
+def finder_dirs(finders):
     """The finder directories as paths; PanelError unless there is one or more, each a
-    NAME, no two the same directory or of the same name (the Panel line names each),
-    and none WORK itself, whose card.json and steps.json are union's."""
+    NAME, no two the same directory or of the same name (the Panel line names each)."""
     dirs = [pathlib.Path(f) for f in finders]
     names = [d.name for d in dirs]
     if not dirs or not all(map(plain_name, names)):
@@ -723,50 +768,45 @@ def finder_dirs(work, finders):
     where = {d.resolve() for d in dirs}
     if len(set(names)) != len(names) or len(where) != len(dirs):
         raise PanelError(f"a finder directory is named twice in {finders!r}")
-    if work.resolve() in where:
-        raise PanelError(f"{work} is the run's directory, not a finder's")
     return dirs
 
 
-def union(work, finders):
-    """Every finder's findings, with ids: union.jsonl, panel.json, and the first
-    finder's card.json and steps.json as union read them; nothing when it drops a
-    finder."""
-    work = pathlib.Path(work)
-    clear(work, UNION_OUT)
-    if os.path.lexists(work / SEATS):
-        shutil.rmtree(work / SEATS)
-    try:
-        dirs, rnd = finder_dirs(work, finders), Round(work)
-    except PanelError as exc:
-        print(f"PANEL NOT RUN: {exc}")
-        return 1
-    dropped, rejected, rows, first = {}, {}, [], None
+def collect(work, dirs, rnd):
+    """(union rows, panel.json, the first finder's card) as `union` makes them from the
+    finder directories: the one computation `union` writes and `gate` checks what it
+    reads against. PanelError naming every finder it drops."""
+    dropped, rejected, rows, cards = [], {}, [], []
     for k, finder in enumerate(dirs, 1):
         try:
-            card, steps, found, bad = take_finder(work, finder, k, rnd)
+            card, _, found, bad = take_finder(work, finder, k, rnd)
         except PanelError as exc:
-            dropped[finder.name] = str(exc)
+            dropped.append(f"finder {finder.name} dropped: {exc}")
             continue
-        first = first or (card, steps)
+        cards.append(card)
         rows += found
         if bad:
             rejected[finder.name] = bad
-    for name, why in dropped.items():
-        print(f"finder {name} dropped: {why}")
     if dropped:
-        return 1
+        raise PanelError("; ".join(dropped))
     rows += [prior_item(f) for f in rnd.prior.values()]
+    distinct(rows, UNION)
+    return rows, {"finders": list(map(str, dirs)), "rejected": rejected}, cards[0]
+
+
+def union(work, finders):
+    """Every finder's findings, with ids: union.jsonl, and panel.json, the finder
+    directories and what union rejected; nothing when it drops a finder."""
+    work = pathlib.Path(work)
+    clear(work, UNION_OUT)
     try:
-        distinct(rows, UNION)
+        dirs, rnd = finder_dirs(finders), Round(work)
+        rows, panel, _ = collect(work, dirs, rnd)
     except PanelError as exc:
         print(f"PANEL NOT RUN: {exc}")
         return 1
     write_jsonl(work / UNION, rows)
-    write_json(work / CARD, first[0])
-    write_json(work / STEPS, first[1])
-    write_json(work / PANEL, {"finders": list(map(str, dirs)), "rejected": rejected})
-    for name, bad in rejected.items():
+    write_json(work / PANEL, panel)
+    for name, bad in panel["rejected"].items():
         print(f"finder {name}: {len(bad)} rejected: {'; '.join(bad[0]['why'])}")
     print(
         f"union: {len(rows) - len(rnd.prior)} finding(s) from {len(dirs)} "
@@ -792,8 +832,9 @@ def seat(work, name):
 
 
 def ballot(path, ids):
-    """({finding id: row}, [void lines]) of one seat; a finding the seat voted on twice
-    is void for that seat, and a malformed row is no vote."""
+    """({finding id: row}, [void lines]) of one seat. A ballot with any void line (a
+    malformed row, a finding voted on twice) or that cannot be read is no ballot at
+    all: the seat did not vote (prompts/refuter.md)."""
     seat_name = path.parent.name
     if not os.path.lexists(path):
         return {}, []
@@ -809,11 +850,8 @@ def ballot(path, ids):
             continue
         count[row["id"]] += 1
         rows[row["id"]] = row
-    for fid, times in count.items():
-        if times > 1:
-            del rows[fid]
-            void.append(f"{seat_name}: {fid} voted {times} times")
-    return rows, void
+    void += [f"{seat_name}: {f} voted {n} times" for f, n in count.items() if n > 1]
+    return ({} if void else rows), void
 
 
 def ballot_problem(row, ids):
@@ -989,87 +1027,60 @@ def priors_after(rnd, rows):
 def not_run(work, why):
     """Red, with no verdict.json and no card.md: nothing to post."""
     print(f"PANEL NOT RUN: {why}")
-    clear(work, (VERDICT, CARD_MD))
+    clear(work, (CARD_MD, VERDICT))
     return 1
 
 
-def rejections_ok(name, rows, rnd):
-    """Whether `rows` are one finder's rejections as union writes them, each a finding
-    line's number or a derived rule's id."""
-    if not plain_name(name) or not isinstance(rows, list) or not rows:
-        return False
-    if not all(isinstance(r, dict) for r in rows):
-        return False
-    return all(
-        type(r["line"]) is int if "line" in r else r.get("rule") in rnd.rules
-        for r in rows
-    )
+def seats(work):
+    """The names of the seats `seat` made under WORK/seats, each a directory: every
+    one launched, whether or not it wrote a ballot."""
+    where = work / SEATS
+    if not os.path.lexists(where):
+        return []
+    if where.is_symlink() or not where.is_dir():
+        raise PanelError(f"{SEATS} is not a directory")
+    names = sorted(p.name for p in where.iterdir())
+    bad = [n for n in names if not plain_name(n) or (where / n).is_symlink()]
+    bad += [n for n in names if not (where / n).is_dir()]
+    if bad:
+        raise PanelError(f"{SEATS}: {sorted(set(bad))!r} are not seats `seat` made")
+    return names
 
 
-def panel_problem(panel, rnd):
-    """Why panel.json is not one union wrote, or ''."""
-    if not isinstance(panel, dict) or set(panel) != {"finders", "rejected"}:
-        return f"{PANEL} is not union's: finders and rejected"
-    finders, rejected = panel["finders"], panel["rejected"]
-    if not (isinstance(finders, list) and finders and all(map(text, finders))):
-        return f"{PANEL}: finders is not the list of finder directories union took"
-    if not isinstance(rejected, dict):
-        return f"{PANEL}: rejected is not an object"
-    if not all(rejections_ok(name, rows, rnd) for name, rows in rejected.items()):
-        return f"{PANEL}: rejected is not each finder's rejections"
-    return ""
-
-
-def union_findings(work, rnd):
-    """The new findings of union.jsonl, each checked as union checked it (problems)
-    with the id and `missed` union gave it; PanelError for any line that is not one,
-    never a line skipped."""
-    found = []
-    for n, row in jsonl(work / UNION):
-        if row is None:
-            raise PanelError(f"{UNION}:{n}: not a JSON object")
-        if row.get("prior") is True:
-            continue
-        bad = problems(row, rnd)
-        bad += [] if text(row.get("id")) else ["id is not one line of text"]
-        if type(row.get("missed")) is not bool:
-            bad.append("missed is not true or false")
-        bad += ["prior is not true"] if "prior" in row else []
-        if bad:
-            raise PanelError(f"{UNION}:{n}: {'; '.join(bad)}")
-        found.append(row)
-    return found
-
-
-def gate(work, sat):
-    """Step 8: decide every finding from the ballots of the seats `sat` (the ones
-    launched), write panel_tally.json, and, only when every check passes, card.md and
-    verdict.json. Its outputs are deleted first; any refusal, and a read or write that
-    fails, ends in not_run."""
+def gate(work):
+    """Step 8: decide every finding from the ballots of every seat under WORK/seats,
+    write panel_tally.json, and, only when every check passes, card.md and
+    verdict.json. Its outputs are deleted first; any refusal, and any error at all,
+    ends in not_run."""
     work = pathlib.Path(work)
     try:
         clear(work, GATE_OUT)
-        return vote(work, sat)
-    except (PanelError, OSError) as exc:
+        return vote(work)
+    except REFUSALS as exc:
         return not_run(work, exc)
 
 
-def vote(work, sat):
-    """The gate, in one pass over bytes read once; PanelError when union's files are
-    not union's, card.json is unusable, no seat voted on a finding, the body is over
-    budget, or the Scope line is not whole."""
-    if len(set(sat)) != len(sat) or not all(map(plain_name, sat)):
-        raise PanelError(f"seat names {sat!r} are not distinct {NAME.pattern}")
+def vote(work):
+    """The gate, in one pass over bytes read once; PanelError when union.jsonl,
+    panel.json or a seat's union.jsonl is not what union makes of the finder
+    directories now, no seat voted on a finding, the body is over budget, or the
+    Scope line is not whole."""
     rnd = Round(work)
-    found = union_findings(work, rnd)
-    card, panel = read_json(work / CARD), read_json(work / PANEL)
-    why = panel_problem(panel, rnd) or card_problem(card)
-    if why:
-        raise PanelError(why)
-    # The last round's open findings are decided from prior.jsonl, the run's own, by
-    # the same vote; the union shows them to the verifiers.
-    found += [prior_item(f) for f in rnd.prior.values()]
-    distinct(found, UNION)
+    said = read_bytes(work / PANEL)
+    try:
+        finders = json.loads(said.decode("utf-8"))["finders"]
+    except (ValueError, KeyError, TypeError) as exc:
+        raise PanelError(f"{PANEL} names no finder directories: {exc}") from exc
+    if not (isinstance(finders, list) and all(isinstance(f, str) for f in finders)):
+        raise PanelError(f"{PANEL}: finders is not a list of directories")
+    found, panel, card = collect(work, finder_dirs(finders), rnd)
+    made = jsonl_bytes(found)
+    sat = seats(work)
+    if said != json_bytes(panel):
+        raise PanelError(f"{PANEL} is not what union makes of its finders")
+    for where in [pathlib.Path(), *(pathlib.Path(SEATS, name) for name in sat)]:
+        if read_bytes(work / where / UNION) != made:
+            raise PanelError(f"{where / UNION} is not what union makes of the finders")
     ids = {f["id"] for f in found}
     votes, void = {}, []
     for name in sat:
@@ -1141,7 +1152,7 @@ def skeleton(rnd):
 
 def main(argv):
     """union <work> <finder-dir>... | seat <work> <name>
-    | gate <work> [<seat name>...] | skeleton <work> <finder-dir>."""
+    | gate <work> | skeleton <work> <finder-dir>."""
     try:
         if len(argv) == 3 and argv[0] == "skeleton":
             write_json(pathlib.Path(argv[2]) / STEPS, skeleton(Round(argv[1])))
@@ -1151,8 +1162,8 @@ def main(argv):
         if len(argv) == 3 and argv[0] == "seat":
             print(seat(argv[1], argv[2]))
             return 0
-        if len(argv) >= 2 and argv[0] == "gate":
-            return gate(argv[1], argv[2:])
+        if len(argv) == 2 and argv[0] == "gate":
+            return gate(argv[1])
     except (PanelError, OSError) as exc:
         print(f"{argv[0]} failed: {exc}", file=sys.stderr)
         return 1

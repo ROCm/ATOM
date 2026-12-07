@@ -359,9 +359,9 @@ readers at once, each given only `prompts/refuter.md` as `render.sh refuter <its
 renders it, the reader named by its seat. Each writes `ballot.jsonl` in its seat, one `{"id",
 "vote": "SURVIVED"|"KILLED", "why"}` a finding, adding `"sev"` when it ranks the
 severity otherwise and `"duplicate_of": "<id>"` when the finding repeats another one
-or an open finding in `prior.jsonl`. When every reader has exited, the gate is told
-the seats you made and reads each ballot once. A majority of those seats
-decides: posted at the severity most of them gave, killed, or folded into the posted
+or an open finding in `prior.jsonl`; a ballot with any line that is no vote is no
+ballot. When every reader has exited, the gate reads the ballot of every seat under
+`$WORK/seats` once, voted or not. A majority of those seats decides: posted at the severity most of them gave, killed, or folded into the posted
 finding it duplicates; short of a majority it is held back, never posted, so with no
 reader nothing is posted.
 
@@ -391,7 +391,7 @@ python3 $S/_panel.py union "$WORK" "$WORK/finder-a" "$WORK/finder-b"
 python3 $S/_panel.py seat "$WORK" reader-1   # prints the seat directory
 $S/render.sh refuter "$WORK/seats/reader-1"   # that reader's prompt, named by its seat
 # Every reader has exited:
-python3 $S/_panel.py gate "$WORK" reader-1   # every seat you made; green: card.md is it
+python3 $S/_panel.py gate "$WORK"   # every seat under $WORK/seats; green: card.md is it
 gh api repos/ROCm/ATOM/pulls/<N>/reviews -f event=COMMENT -F body=@"$WORK/card.md" \
   -f commit_id="$(jq -r .headRefOid "$WORK/pr_meta.json")"   # the head it read
 ```
@@ -403,10 +403,11 @@ assesses each backbone file at its tier, and rules on every derived rule. A find
 `card.json` or `steps.json` fails is dropped, and `union` is red and writes nothing: fix
 that finder's files and run `union` again. Each step deletes what it and every later step
 write before it checks anything (`union` the union, the seats and the card, the gate the
-card), so a red or crashed step never leaves an earlier run's card behind; the gate
-refuses a `union.jsonl` or `panel.json` that is not what `union` writes.
-The gate reads every file it decides from once, decides each finding from the ballots
-of the seats named, and only when every check passes writes `verdict.json` and
+card), so a red or crashed step never leaves an earlier run's card behind. The gate
+makes the union again from the finder directories and refuses a `union.jsonl`,
+`panel.json` or seat copy that is not those bytes: change a finder's files after
+`union` and run `union` again. It decides each finding from the ballots of every
+seat, and only when every check passes writes `verdict.json` and
 `card.md` with the Scope line `fetch.sh` recorded: the seats voted, the scope is whole
 (GitHub's file list, git's diff and your `pr.diff` agree at the head) and the whole
 card fits one review body (nothing is cut).

@@ -21,8 +21,8 @@ anywhere but your own `ballot.jsonl`.
 Write `{{WORK}}/ballot.jsonl`, one JSON object per line, exactly one line per finding in
 `union.jsonl`, the last round's open findings (`"prior": true`) included. Every value is
 checked for its type: `id` a string from `union.jsonl`,
-`why` one line of text, `sev` and `duplicate_of` strings when present; a row that fails
-is no vote.
+`why` one line of text, `sev` and `duplicate_of` strings when present. One row that
+fails makes the whole ballot no vote.
 
 ```
 {"id": "r1.1.1", "vote": "SURVIVED", "why": "<what you opened and what it said>"}
