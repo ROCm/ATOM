@@ -1,4 +1,6 @@
 # SPDX-License-Identifier: MIT
+# Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026 ATOM Project Contributors
 """The broken-out attention region reads the step the cache holds now.
 
 A capture binds this call's arguments once, when the graph is recorded, and
@@ -26,12 +28,13 @@ from contextlib import suppress
 from types import SimpleNamespace
 
 import pytest
+from conftest import require_gpu_stack
 
 
 def test_core_attention_has_no_step_substitution():
     """`atom/models/deepseek_v41/attention.py` is untouched by this PR, so the
     substitution cannot be reintroduced there without this going red."""
-    pytest.importorskip("aiter", reason="the V4.1 attention module reaches AITER")
+    require_gpu_stack("aiter", reason="the V4.1 attention module reaches AITER")
     import pathlib
 
     import atom.models.deepseek_v41.attention as core_attention

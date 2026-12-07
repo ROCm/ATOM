@@ -15,9 +15,10 @@ from functools import partial
 
 from atom.entrypoints.grpc import frames
 from atom.entrypoints.openai.frontend_workers import worker_seq_id_base, worker_seq_ids
-from atom.entrypoints.openai.protocol import resolve_prompt_token_ids
-from atom.model_engine.request import RequestOutput
+from atom.entrypoints.openai.protocol import ServerAborted, resolve_prompt_token_ids
+from atom.model_engine.request import RequestOutput, server_abort
 from atom.model_engine.zmq_protocol import engine_v1_pb2 as v1
+from atom.utils import envs
 
 logger = logging.getLogger("atom")
 
@@ -33,6 +34,18 @@ ADMISSIONS = 64
 WAIT_LIMIT = OUTBOX
 BUSY = "the Session has too many submissions waiting for admission"
 ABORTED = "aborted"  # the engine's finish reason for an aborted request
+# What a server's Sessions did with the parts of the wire a client may leave out, since
+# it started: GetServerInfo's `session_counts`, logged as each Session ends. A run
+# whose router hashes and packs has every chain shipped and none hashed here.
+COUNTS = (
+    "requests",  # preprocessed
+    "prompt_chains_shipped",  # of them: shipped the block hashes its client sent
+    "prompt_chains_hashed_here",  # of them: hashed here; its hashes unread or unfit
+    "kv_params_packed",  # of them: their kv_transfer_params came with packed block ids
+    "kv_outputs",  # Completions items that returned kv_transfer_params
+    "kv_outputs_packed",  # of them: to a client that reads packed block ids
+    "decode_kv_outputs_withheld",  # decode block tables kept here (`_returned_kv`)
+)
 STRUCTURED_ERROR = "structured_output_error"  # a grammar failure's finish reason
 STRUCTURED_FAILED = "Structured decoding failed for this request"  # HTTP chat's 500
 
@@ -73,6 +86,7 @@ class Sessions:
         # Kept across a window's Sessions: an engine id returns only after 2^24 newer
         # requests, by when CoreManager has long forgotten it, as for HTTP's ids.
         self.engine_ids = [worker_seq_ids(window) for window in range(WINDOWS)]
+        self.counts = dict.fromkeys(COUNTS, 0)
 
     def open(self) -> "Session | None":
         """A Session in the next free window; None while every window is held."""
@@ -99,6 +113,7 @@ class Session:
         self.open = True
         self.failed: str | None = None  # why the Session failed its client's call
         self.reader: asyncio.Task | None = None  # admits the client's messages
+        self.packs_ints = False  # its client reads packed int lists
 
     def submit(self, item, received: float) -> frames.Rejection | None:
         """Admits `item`, or queues it past ADMISSIONS; the Rejection of one the codec
@@ -154,6 +169,17 @@ class Session:
         submission.state = State.RUNNING
         if not aborting and (submission.aborted or not self.open):
             self.api.cleanup_stream(submission.engine_id, aborted=True)
+
+    def preprocessed(self, submission: Submission, seq, read) -> None:
+        """Counts `submission`, whose `seq` its preprocess made; `read` is the chain
+        of its client's that preprocess was given, None when the server read none."""
+        counts, request = self.sessions.counts, submission.request
+        counts["requests"] += 1
+        if request.prompt_hash_chain is not None:
+            ships = read is not None and _ships(read, seq)
+            shipped = "shipped" if ships else "hashed_here"
+            counts[f"prompt_chains_{shipped}"] += 1
+        counts["kv_params_packed"] += request.packed_kv
 
     def refuse(self, submission: Submission, rejection: frames.Rejection) -> None:
         """Ends `submission`, which the engine does not have, answered by `rejection`;
@@ -256,26 +282,33 @@ class Session:
                     streamed = _streamed(output)
                 entries.append((submission.client_id, streamed))
             if output.finished:
-                done.append((submission, _completion(submission, output, delivered)))
+                completion = _completion(submission, output, delivered)
+                self._count_kv_output(output, completion)
+                done.append((submission, completion))
         if self.open and entries:
             self.send(frames.encode_stream(entries))
-        failed = [c for _, c in done if c.leave_reason == STRUCTURED_ERROR]
-        completed = [c for _, c in done if c.leave_reason != STRUCTURED_ERROR]
-        if self.open and failed:  # HTTP chat answers a grammar failure with a 500
-            code = v1.RejectedRequest.INTERNAL
-            refused = [
-                frames.Rejection(c.seq_id, STRUCTURED_FAILED, code) for c in failed
-            ]
+        ends = [(c, _rejection(c)) for _, c in done]
+        refused = [r for _, r in ends if r is not None]
+        completed = [c for c, r in ends if r is None]
+        if self.open and refused:
             self.send(frames.encode_rejected(refused))
         if self.open and completed:
             try:
-                self.send(frames.encode_completions(completed))
+                self.send(frames.encode_completions(completed, self.packs_ints))
             except TypeError:  # kv_transfer_params engine_v1 cannot carry
                 for completion in completed:
-                    self.send(_completed_or_rejected(completion))
+                    self.send(_completed_or_rejected(completion, self.packs_ints))
         for submission, _ in done:
             self._end(submission)  # its seq_id is the client's again
             self.api.cleanup_stream(submission.engine_id)
+
+    def _count_kv_output(self, output: RequestOutput, completion) -> None:
+        counts = self.sessions.counts
+        if completion.kv_transfer_params_output is not None:
+            counts["kv_outputs"] += 1
+            counts["kv_outputs_packed"] += self.packs_ints
+        elif output.kv_transfer_params_output is not None:
+            counts["decode_kv_outputs_withheld"] += 1
 
     def _end(self, submission: Submission) -> None:
         if submission.state is State.ENDED:
@@ -291,9 +324,49 @@ class Session:
             self.window = None
 
 
+def _ships(sent: frames.PromptChain, seq) -> bool:
+    """Whether `seq` ships the block hashes its client `sent` rather than ones hashed
+    here, by what the server (the fingerprint) and `ship_prompt_hash_chain` (block
+    size, seed and length) hold them to."""
+    shipped, hashes = getattr(seq, "prompt_hash_chain", None), sent.block_hashes
+    return (
+        shipped is not None
+        and shipped.fingerprint == sent.fingerprint
+        and (shipped.hash_block_size, shipped.cache_seed, shipped.num_prompt_tokens)
+        == (hashes.block_size, hashes.seed, hashes.num_tokens)
+    )
+
+
+def _rejection(completion: frames.Completion) -> frames.Rejection | None:
+    """The Rejected item of a request that ended as HTTP answers an error: a
+    grammar failure (chat's 500) or one the server ended itself (its 503). It
+    may follow the request's stream entries."""
+    reason, codes = completion.leave_reason, v1.RejectedRequest
+    if reason == STRUCTURED_ERROR:
+        return frames.Rejection(completion.seq_id, STRUCTURED_FAILED, codes.INTERNAL)
+    why = server_abort(reason)
+    if why is None:
+        return None
+    return frames.Rejection(
+        completion.seq_id, str(ServerAborted(why)), codes.OVERLOADED
+    )
+
+
 def _streamed(output: RequestOutput) -> RequestOutput:
     """`output` for a StreamBatch: its kv_transfer_params go in its Completions item."""
     return replace(output, kv_transfer_params_output=None)
+
+
+def _returned_kv(submission: Submission, output: RequestOutput) -> dict | None:
+    """The kv_transfer_params_output its Completions item carries: a prefill request's,
+    which its router hands to the decode instance. A decode request's is this
+    instance's own block table (an id per prompt block), which no router reads; it
+    stays here unless ATOM_GRPC_DECODE_KV_OUTPUT asks for it."""
+    returned = output.kv_transfer_params_output
+    if returned is None or envs.ATOM_GRPC_DECODE_KV_OUTPUT:
+        return returned
+    sent = submission.request.kv_transfer_params or {}
+    return None if sent.get("do_remote_prefill") else returned
 
 
 def _completion(
@@ -309,7 +382,7 @@ def _completion(
         arrive_time=submission.received,
         first_token_time=submission.first_token_time,
         leave_time=delivered,
-        kv_transfer_params_output=output.kv_transfer_params_output,
+        kv_transfer_params_output=_returned_kv(submission, output),
         external_request_id=submission.request.request_id,
     )
 
@@ -328,10 +401,10 @@ def _unstarted(submission: Submission, now: float) -> frames.Completion:
     )
 
 
-def _completed_or_rejected(completion: frames.Completion) -> list[bytes]:
+def _completed_or_rejected(completion: frames.Completion, packed: bool) -> list[bytes]:
     """Its Completions item, or a Rejected INTERNAL one as Generate answers a 500."""
     try:
-        return frames.encode_completions([completion])
+        return frames.encode_completions([completion], packed)
     except TypeError as error:
         logger.error("Session seq_id %d: %s", completion.seq_id, error)
         code = v1.RejectedRequest.INTERNAL

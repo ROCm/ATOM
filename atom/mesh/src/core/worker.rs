@@ -198,6 +198,11 @@ pub trait Worker: Send + Sync + fmt::Debug {
     /// Get worker-specific metadata
     fn metadata(&self) -> &WorkerMetadata;
 
+    /// Whether this is an ATOM worker.
+    fn is_atom(&self) -> bool {
+        self.metadata().runtime_type == RuntimeType::Atom
+    }
+
     /// Get the circuit breaker for this worker
     fn circuit_breaker(&self) -> &CircuitBreaker;
 
@@ -438,11 +443,6 @@ impl WorkerType {
             WorkerType::Encode => metrics_labels::WORKER_ENCODE,
         }
     }
-
-    /// Get the metric label for this worker type
-    pub fn as_metric_label(&self) -> &'static str {
-        self.as_str()
-    }
 }
 
 /// Parses a name `as_str` gives; a prefill worker comes without a bootstrap port.
@@ -623,7 +623,7 @@ impl Worker for BasicWorker {
         };
 
         // Get worker type label for metrics
-        let worker_type_str = self.metadata.worker_type.as_metric_label();
+        let worker_type_str = self.metadata.worker_type.as_str();
 
         if health_result {
             self.consecutive_failures.store(0, Ordering::Release);
@@ -754,7 +754,9 @@ impl Worker for BasicWorker {
                             runtime_str,
                             self.metadata.url
                         );
-                        match GrpcClient::connect(&self.metadata.url, &runtime_str).await {
+                        // A url@rank worker connects to its instance, without the rank.
+                        let url = self.normalised_url()?;
+                        match GrpcClient::connect(url, &runtime_str).await {
                             Ok(client) => {
                                 tracing::info!(
                                     "Successfully connected gRPC client ({}) for worker: {}",
@@ -1045,6 +1047,13 @@ impl WorkerLoadGuard {
             self.prefill_tokens = tokens;
         }
         self
+    }
+
+    /// The same load and prefill charge on `worker` instead.
+    pub fn moved_to(self, worker: Arc<dyn Worker>) -> Self {
+        let tokens = self.prefill_tokens;
+        drop(self);
+        Self::new(worker, None).with_prefill_tokens(tokens)
     }
 
     /// Release the prefill charge while the request keeps counting as load.
