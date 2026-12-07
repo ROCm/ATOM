@@ -3454,10 +3454,10 @@ class Scheduler:
                 total_tokens_num_prefill,
             )
 
-        if group_prefill_tick:
-            # The group's prefill step, with no prefill of this rank's own: it
-            # keeps its peers company on an idle step rather than decode, so
-            # every rank's forward replays its token graph (`ForwardMode.decide`).
+        if group_prefill_tick and not self.enable_mixed_prefill_decode:
+            # With separate phases, a decode-only peer idles for the group's
+            # prefill graph. Mixed scheduling must finish assembling the batch
+            # below so every admitted prefill reaches the runner.
             return None
 
         # P/D demand was included before selecting these prefills, and admission

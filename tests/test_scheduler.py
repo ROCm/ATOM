@@ -436,6 +436,43 @@ class TestGroupPrefillTick:
         decision = PrefillDecision(allow=True, prefillable_ranks=1)
         assert sched._group_prefill_tick(decision) is recorded
 
+    @pytest.mark.parametrize("mixed", [False, True])
+    @pytest.mark.parametrize("has_prefill", [False, True])
+    @pytest.mark.parametrize("has_decode", [False, True])
+    def test_schedules_local_rows_on_group_prefill(
+        self, seq_factory, mixed, has_prefill, has_decode
+    ):
+        sched = Scheduler(
+            MockConfig(enable_mixed_prefill_decode=mixed), prefill_token_graphs=True
+        )
+        decode = seq_factory([10] * 4)
+        if has_decode:
+            sched.add(decode)
+            batch, _ = sched.schedule()
+            _step(sched, batch, batch.req_ids)
+
+        delayer = mock.Mock(spec=PrefillDelayer, is_local=False, max_queue_ms=None)
+        delayer.protects_decode.return_value = False
+        delayer.should_allow_prefill.return_value = PrefillDecision(
+            allow=True, prefillable_ranks=1
+        )
+        sched.set_prefill_delayer(delayer)
+        prompt = seq_factory([20] * 8)
+        if has_prefill:
+            sched.add(prompt)
+
+        result = sched.schedule()
+        prefills = [prompt.id] if has_prefill else []
+        decodes = [decode.id] if has_decode and mixed else []
+        if not (prefills or decodes):
+            assert result is None
+            return
+        assert result is not None
+        batch, _ = result
+        assert batch.req_ids == prefills + decodes
+        assert batch.total_tokens_num_prefill == 8 * len(prefills)
+        assert batch.total_tokens_num_decode == len(decodes)
+
 
 # ── add / extend / query ───────────────────────────────────────────────────
 
