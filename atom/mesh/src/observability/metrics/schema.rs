@@ -207,6 +207,7 @@ pub mod labels {
     // Routing decisions
     pub const AFFINITY_HIT: &str = "hit";
     pub const AFFINITY_NEW: &str = "new";
+    pub const AFFINITY_INHERIT: &str = "inherit";
     pub const AFFINITY_REBIND: &str = "rebind";
     pub const AFFINITY_EXPIRED: &str = "expired";
     pub const WORKER_CHANGE_RANK_MAPPING: &str = "rank_mapping";

@@ -29,6 +29,14 @@ pub fn payload<'a>(status: StatusCode, code: &'a str, message: &'a str) -> Error
     }
 }
 
+/// An SSE error frame, then `[DONE]`: ends a stream whose headers were already
+/// sent when the request failed.
+pub fn sse_error_event(status: StatusCode, code: &str, message: &str) -> bytes::Bytes {
+    let payload = serde_json::to_string(&payload(status, code, message))
+        .expect("an error payload serializes");
+    bytes::Bytes::from(format!("data: {payload}\n\ndata: [DONE]\n\n"))
+}
+
 #[derive(Clone)]
 pub struct MeshLocalError {
     code: String,
@@ -242,5 +250,22 @@ impl IngressError {
             }
         };
         Self::new(StatusCode::SERVICE_UNAVAILABLE, code, message)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sse_error_event_is_one_error_frame_then_done() {
+        let event = sse_error_event(StatusCode::BAD_GATEWAY, "prefill_error", "P failed");
+        let text = std::str::from_utf8(&event).unwrap();
+        let (frame, rest) = text.split_once("\n\n").unwrap();
+        let body: serde_json::Value =
+            serde_json::from_str(frame.strip_prefix("data: ").unwrap()).unwrap();
+        assert_eq!(body["error"]["code"], "prefill_error");
+        assert_eq!(body["error"]["message"], "P failed");
+        assert_eq!(rest, "data: [DONE]\n\n");
     }
 }

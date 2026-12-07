@@ -667,24 +667,41 @@ def from_lane(v, k: int):
     return v
 
 
+def _ld_hand(ptr, i, dtype, cm):
+    """Element ``i`` of a hand-off buffer: ``ld_i32`` / ``ld_f32``'s load at
+    cache policy ``cm`` (``hand_cm``: CM_DEV in a launch that rereads its own
+    hand-offs -- a CU's resident line of the previous iteration is never
+    returned; 0, the default policy, elsewhere)."""
+    if cm:
+        return bo.buffer_load(rsrc(ptr), i, vec_width=1, dtype=dtype, cache_modifier=cm)
+    return bo.buffer_load(rsrc(ptr), i, vec_width=1, dtype=dtype)
+
+
 def slice_direct_loads(c, c0, q):
     """Thread q's inputs: lane group q / split's (row, columns c0 + 2 ..),
     every stream's residual pair (a word); its own streams' comb columns,
     post and pre gates."""
     a = c["args"]
+    # the launch's own hand-off rows reread by the same CU (run kernel):
+    # device scope (``hand_cm``); else the default policy
+    hcm = a.get("hand_cm", 0)
     split = slice_split(c["S"])
     g = q % split
     p = q // split
     t = p // (COLS // 2)
     col = c0 + 2 * (p % (COLS // 2))
-    res = [ld_i32(a["res_in"], ((t * HC + h) * HIDDEN + col) // 2) for h in range(HC)]
+    res = [
+        fx.Int32(_ld_hand(a["res_in"], ((t * HC + h) * HIDDEN + col) // 2, T.i32, hcm))
+        for h in range(HC)
+    ]  # fmt: skip
     own = range(HC // split)
     o = [g * (HC // split) + j for j in own]
     cm = [
-        [ld_f32(a["comb_in"], (t * HC + h) * HC + o[j]) for h in range(HC)] for j in own
-    ]
-    post = [ld_f32(a["post_in"], t * HC + o[j]) for j in own]
-    pre = [ld_f32(a["pre_in"], t * HC + o[j]) for j in own]
+        [fx.Float32(_ld_hand(a["comb_in"], (t * HC + h) * HC + o[j], T.f32, hcm)) for h in range(HC)]
+        for j in own
+    ]  # fmt: skip
+    post = [fx.Float32(_ld_hand(a["post_in"], t * HC + o[j], T.f32, hcm)) for j in own]
+    pre = [fx.Float32(_ld_hand(a["pre_in"], t * HC + o[j], T.f32, hcm)) for j in own]
     return res, cm, post, pre
 
 
@@ -702,6 +719,9 @@ def slice_direct_pair(c, task, q, got, wn0=None):
     # read here, not in the region below: a method call on ``c`` there would
     # make the rewriter carry ``c`` as the if's state
     slice_x8 = c.get("slice_x8", False)
+    # (run kernel) a row's two pend values: past the run's first iteration
+    # its previous iteration's MoE output (``layer_run.pend_of``)
+    pend_of = c.get("pend_of")
     split = slice_split(s)
     own = HC // split
     c0 = task * COLS
@@ -714,6 +734,8 @@ def slice_direct_pair(c, task, q, got, wn0=None):
         res, cm, post, pre = got
         r = [[bf_lo(w), bf_hi(w)] for w in res]
         pend = [pend_value(c, t, col + d, cc + d) for d in range(2)]
+        if const_expr(pend_of is not None):
+            pend = pend_of(t, col, pend)
         new = []
         for j in range_constexpr(own):
             o = g * own + j
@@ -2778,14 +2800,16 @@ def _index_quant(c, key, bid, tasks):
 @traced
 def run_attn_pre(
     c, co, key, tls, tl0, nbl, gates=True, after_norm=None, q_apart=False,
-    wqb0=WQB_LAYER0,
+    wqb0=WQB_LAYER0, proj_split=False,
 ):  # fmt: skip
     """K1's stages, in order, on context ``c`` (``co``: the own-rows view of a
     token-parallel build, else ``c``); ``timeline`` stamps from point ``tl0`` +
     1, ``nbl`` an indexer layer's normed-row LDS (``stage_iw``). ``gates``:
     seam A's gates after wqkv_a (else the caller runs ``run_seam_a_gates``
     later). ``after_norm``: the layer kernel's work on the normed rows (its
-    compressor's projection), after the norm's stages, before wqkv_a.
+    compressor's projection), after the norm's stages, before wqkv_a;
+    ``proj_split`` (one token tile): on the CTAs without a wqkv_a task there,
+    on the others past their wqkv_a task (``layer.split_projection``).
     ``q_apart``: the q path apart from that projection (``APART_*``).
     ``wqb0``: the layer kernel's wq_b first CTA (its plain layer's,
     ``mla_rowgroup_stage.wqb_place``)."""
@@ -2849,17 +2873,23 @@ def run_attn_pre(
     ):
         stage_norm(co, t)
     stamp(timeline, tls, tid, tl0 + 2)
-    if const_expr(after_norm is not None):
+    assert not proj_split or (after_norm is not None and len(own_tiles) == 1)
+    wqkv0 = GATE0 if slice_x8 else WQKV0
+    if const_expr(proj_split):
+        after_norm(round_unit(bid, wqkv0, WQKV_TASKS) >= WQKV_TASKS)
+    elif const_expr(after_norm is not None):
         after_norm()
     enter_stage("k1.wqkv_a")
     # a CTA's wqkv task (at most one): its weights in flight before the
     # normed row's wait
     if const_expr(len(own_tiles) == 1):
-        wqkv_task = round_unit(bid, GATE0 if slice_x8 else WQKV0, WQKV_TASKS)
+        wqkv_task = round_unit(bid, wqkv0, WQKV_TASKS)
         if wqkv_task < WQKV_TASKS:
             wqkv_ops = gemv_fp8_loads(co, a["wqkv"], a["wqkv_s"], HIDDEN, wqkv_task)
             load_seam_x8(co, 0, own_rows_lds)
             stage_wqkv(co, wqkv_task, wqkv_ops, 0, own_n)
+        if const_expr(proj_split):
+            after_norm(wqkv_task < WQKV_TASKS)
     elif const_expr(q_apart):
         # a task a CTA, its tiles in series on its weights: q's, then kv's
         for task, first in ((round_unit(bid, APART_Q0, Q_TASKS), 0),

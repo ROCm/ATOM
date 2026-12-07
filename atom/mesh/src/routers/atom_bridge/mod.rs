@@ -145,7 +145,6 @@ pub(crate) struct RequestExtras {
 
 /// The session headers, in the OpenAI server's order of preference.
 const SESSION_HEADERS: [&str; 3] = ["x-dynamo-session-id", "x-session-id", "x-correlation-id"];
-const PARENT_SESSION_HEADER: &str = "x-dynamo-parent-session-id";
 
 /// A request's DP session and parent session ids from its headers.
 pub(crate) fn session_ids(headers: &HeaderMap) -> (Option<String>, Option<String>) {
@@ -158,7 +157,7 @@ pub(crate) fn session_ids(headers: &HeaderMap) -> (Option<String>, Option<String
     };
     (
         SESSION_HEADERS.iter().find_map(|name| header(name)),
-        header(PARENT_SESSION_HEADER),
+        header(crate::routers::comm::header_utils::PARENT_SESSION_HEADER),
     )
 }
 
