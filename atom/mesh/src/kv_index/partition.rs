@@ -365,7 +365,10 @@ pub(crate) fn match_lanes(
             .map(|j| (j, [here(events, j), here(predicted, j)]))
             .filter(|(_, lanes)| lanes != &[None, None])
             .unzip();
-        let prefix = reusable_prefix(tokens, partition.block_size);
+        // The engine computes the block of the prompt's last token, so it never reports
+        // that block as cached.
+        let reusable = &tokens[..tokens.len().saturating_sub(1)];
+        let prefix = hash::prefix_hashes(reusable, partition.block_size);
         let found = if lanes.iter().all(|[_, predicted]| predicted.is_none()) {
             let holders: Vec<_> = lanes.iter().filter_map(|[events, _]| *events).collect();
             partition.index.find_matches(&prefix, &holders)
@@ -377,52 +380,6 @@ pub(crate) fn match_lanes(
         }
     }
     hits
-}
-
-/// The leading tokens of `tokens` the ranks of each share group hold between them, in the
-/// order of `groups`, each the lanes of a group's ranks in one partition: a block counts
-/// while any of them holds it. One hashing and one walk per partition.
-///
-/// A group's lanes must all be lanes in the events of one partition, that of its first:
-/// their ids are read in that partition's index, where the id of another partition's lane
-/// is some other holder's. A caller whose share group has ranks in several partitions
-/// passes one group per partition, as `KvEventMonitor::shared_tokens` does. Debug builds
-/// assert that a group has one partition.
-pub(crate) fn match_groups(tokens: &[u32], groups: &[Vec<Lane>]) -> Vec<u32> {
-    debug_assert!(
-        (groups.iter()).all(|lanes| lanes.iter().all(|(p, _)| Arc::ptr_eq(p, &lanes[0].0))),
-        "a group's lanes are in one partition"
-    );
-    let mut hits = vec![0; groups.len()];
-    let mut walked: Vec<&Arc<Partition>> = Vec::new();
-    for (partition, _) in groups.iter().filter_map(|lanes| lanes.first()) {
-        if walked.iter().any(|walked| Arc::ptr_eq(walked, partition)) {
-            continue;
-        }
-        walked.push(partition);
-        let (at, masks): (Vec<usize>, Vec<u64>) = (groups.iter().enumerate())
-            .filter(|(_, lanes)| {
-                lanes
-                    .first()
-                    .is_some_and(|(p, _)| Arc::ptr_eq(p, partition))
-            })
-            .map(|(g, lanes)| (g, lanes.iter().fold(0, |mask, (_, id)| mask | 1 << id.0)))
-            .unzip();
-        let prefix = reusable_prefix(tokens, partition.block_size);
-        for (g, blocks) in at
-            .into_iter()
-            .zip(partition.index.find_shared(&prefix, &masks))
-        {
-            hits[g] = blocks * partition.block_size;
-        }
-    }
-    hits
-}
-
-/// The prefix hashes of the blocks of `tokens` an engine may report cached: it computes the
-/// block of the prompt's last token, so it never reports that block as cached.
-fn reusable_prefix(tokens: &[u32], block_size: u32) -> Vec<PrefixHash> {
-    hash::prefix_hashes(&tokens[..tokens.len().saturating_sub(1)], block_size)
 }
 
 #[cfg(test)]
