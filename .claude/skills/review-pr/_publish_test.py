@@ -80,9 +80,9 @@ class FakeGh:
         if (method, path) == ("POST", REVIEWS):
             if self.post_error:
                 self.posted.append(None)
-                raise _publish.GhError(self.post_error)
+                raise _publish.GhError("gh: refused", self.post_error)
             if self.refuse_inline and body["comments"]:
-                raise _publish.GhError("gh: Unprocessable Entity (HTTP 422)")
+                raise _publish.GhError("gh: Unprocessable Entity", "422")
             self.posted.append(body)
             return {"html_url": "https://github.com/ROCm/ATOM/pull/9999#review-5"}
         raise AssertionError(f"unexpected call {method} {path}")
@@ -140,8 +140,23 @@ def test_a_refused_inline_review_is_posted_with_every_finding_in_the_summary(
     assert f"/blob/{AT}/atom/model_ops/moe.py#L23" in review["body"]
 
 
+def test_a_failed_call_carries_githubs_status_from_its_json_error(monkeypatch):
+    # What gh api prints for a refused call: GitHub's JSON error body on stdout.
+    answer = {"message": "Not Found", "documentation_url": "x", "status": "404"}
+
+    def run(cmd, **kw):
+        return _publish.subprocess.CompletedProcess(
+            cmd, 1, stdout=json.dumps(answer), stderr="gh: Not Found (HTTP 404)"
+        )
+
+    monkeypatch.setattr(_publish.subprocess, "run", run)
+    with pytest.raises(_publish.GhError) as caught:
+        _publish.gh("repos/ROCm/ATOM/pulls/1")
+    assert caught.value.status == "404"
+
+
 def test_a_failed_post_other_than_422_is_not_retried(report, gh):
-    gh.post_error = "gh: Bad credentials (HTTP 401)"
+    gh.post_error = "401"
     assert _publish.main(["9999", "--post"]) != 0
     assert gh.posted == [None]
 

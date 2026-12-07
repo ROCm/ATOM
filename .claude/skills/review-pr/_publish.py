@@ -43,7 +43,12 @@ CLAUSE = 110
 
 
 class GhError(Exception):
-    """gh failed; the message is what it said."""
+    """gh failed; the message is what it said, `status` GitHub's HTTP status (the
+    "status" field of the JSON error body gh api prints), or None when there was none."""
+
+    def __init__(self, message, status=None):
+        super().__init__(message)
+        self.status = status
 
 
 def gh(path, method="GET", body=None, paginate=False):
@@ -62,7 +67,12 @@ def gh(path, method="GET", body=None, paginate=False):
     )
     if proc.returncode != 0:
         err = (proc.stderr or proc.stdout).strip()
-        raise GhError(f"gh api {method} {path}: {err[:300]}")
+        try:
+            answer = json.loads(proc.stdout)
+        except ValueError:
+            answer = None
+        status = answer.get("status") if isinstance(answer, dict) else None
+        raise GhError(f"gh api {method} {path}: {err[:300]}", status)
     data = json.loads(proc.stdout or "null")
     if paginate:
         return [row for page in data for row in page]
@@ -203,8 +213,7 @@ def post(pr, v):
     try:
         return gh(path, "POST", full)["html_url"]
     except GhError as exc:
-        # gh api reports GitHub's status as "(HTTP <code>)".
-        if "HTTP 422" not in str(exc):
+        if exc.status != "422":
             raise
         print(
             f"  #{pr}: GitHub refused the inline review ({exc}); posting it all in the summary"
