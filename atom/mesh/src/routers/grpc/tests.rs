@@ -19,7 +19,11 @@ mod a_pipeline_construction {
     #[test]
     fn test_new_pd_sets_backend_label() {
         let ctx = shared();
-        let p = Pipeline::new_pd(ctx.worker_registry.clone(), ctx.policy_registry.clone());
+        let p = Pipeline::new_pd(
+            ctx.worker_registry.clone(),
+            ctx.policy_registry.clone(),
+            false,
+        );
         let _ = p;
     }
 }

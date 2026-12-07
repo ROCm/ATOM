@@ -1100,6 +1100,8 @@ class ATOMReplicaManager(EngineStatsPollMixin):
         self.servers: list = []
         self.launch_hook = launch_hook
         self._graceful_exit_s: list[float] = []
+        self.driver_node_id: str | None = None
+        self.replica_node_ids: set[str] = set()
         # Retained rather than recomputed in create(): the RDMA rank striding
         # needs both, and a replica running DP internally contributes
         # tp * dp ranks to the group, not tp.
@@ -1115,7 +1117,10 @@ class ATOMReplicaManager(EngineStatsPollMixin):
         import ray
         from ray.util.scheduling_strategies import NodeAffinitySchedulingStrategy
 
-        job_id = ray.get_runtime_context().get_job_id()
+        runtime_context = ray.get_runtime_context()
+        job_id = runtime_context.get_job_id()
+        self.driver_node_id = str(runtime_context.get_node_id())
+        self.replica_node_ids.clear()
         infos = self.actor_wg.execute_all_sync("get_colocation_info")
         logger.info("ATOMReplicaManager: colocation infos = %s", infos)
 
@@ -1139,6 +1144,7 @@ class ATOMReplicaManager(EngineStatsPollMixin):
         for r in range(num_replicas):
             group = infos[r * atom_tp : (r + 1) * atom_tp]
             node_id = group[0]["node_id"]
+            self.replica_node_ids.add(str(node_id))
             all_gpu_ids: list[str] = []
             for info in group:
                 all_gpu_ids.extend(str(g) for g in info["gpu_ids"])
@@ -1528,6 +1534,11 @@ class ATOMReplicaManager(EngineStatsPollMixin):
         self.rdma_group_name = None
 
     def reload_weights_from_path(self, weight_dir: str) -> None:
+        """Synchronously reload every replica before returning to the caller.
+
+        The ``ray.get`` barrier keeps temporary checkpoint paths valid until
+        all server actors have finished reading them.
+        """
         import ray
 
         ray.get([s.reload_weights_from_path.remote(weight_dir) for s in self.servers])

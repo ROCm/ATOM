@@ -1,26 +1,33 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2024-2025, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2024-2025 ATOM Project Contributors
+# Copyright (c) 2026 ATOM Project Contributors
 
 """NUMA binding for GPU worker processes.
 
 Pin each GPU worker to the CPU cores and preferred memory of its GPU's local
-NUMA node. The GPU->node mapping is auto-detected (``amdsmi`` -- the ROCm analog
-of NVML -- with a sysfs fallback) so the operator needs no per-machine config;
-an explicit per-rank node list can override it.
+NUMA node: the node sysfs gives the PCI address HIP reports for the worker's
+device (``pci_topology.gpu_pci_bdf``). HIP numbers GPUs in KFD order, not in
+the PCI order system tools (amdsmi, rocm-smi, ``/sys/class/drm``) list them
+in, and its visible-device masks renumber them again, so the node is never
+derived from an ordinal. A GPU sysfs names no node for is left unbound, with
+the reason; an explicit per-device node list overrides the lookup.
 
 Public entry point: :func:`numa_bind_to_node`, called once at worker start.
-Knobs live in :mod:`atom.utils.envs` (``ATOM_NUMA_BIND``, ``ATOM_AUTO_NUMA_BIND``,
-``ATOM_NUMA_NODE``, ``ATOM_CRASH_ON_NUMA_BIND_FAILURE``).
+Knobs live in :mod:`atom.utils.envs` (``ATOM_NUMA_BIND``, ``ATOM_NUMA_NODE``).
 """
 
 import ctypes
-import glob
 import logging
 import os
+from pathlib import Path
 
 from atom.utils import envs
+from atom.utils.pci_topology import PCI_SYSFS_ROOT, gpu_pci_bdf
 
 logger = logging.getLogger("atom")
+
+TASKS_DIR = Path("/proc/self/task")
 
 
 def _parse_cpulist(s: str) -> set[int]:
@@ -44,86 +51,45 @@ def _node_cpus(node: int) -> set[int]:
         return _parse_cpulist(f.read())
 
 
-def _physical_index(gpu_id: int) -> int:
-    """Map a logical GPU id to the physical index, honoring *_VISIBLE_DEVICES.
-
-    System tools (amdsmi) and sysfs enumerate every physical GPU regardless of
-    the visible-device mask, so a logical worker id must be translated back to
-    the physical device it actually drives.
-    """
-    # ROCR first: it filters the device table before HIP sees it, so when both
-    # are set HIP's indices are already relative to the filtered list. A recipe
-    # that sets ROCR alone (the only correct way to split across NUMA nodes --
-    # setting both cuts the count twice) would otherwise fall through to the
-    # identity mapping and bind every rank to node 0.
-    visible = (
-        os.environ.get("ROCR_VISIBLE_DEVICES")
-        or os.environ.get("HIP_VISIBLE_DEVICES")
-        or os.environ.get("CUDA_VISIBLE_DEVICES")
-    )
-    if not visible:
-        return gpu_id
-    vis = [int(x) for x in visible.split(",") if x.strip() != ""]
-    return vis[gpu_id] if gpu_id < len(vis) else gpu_id
-
-
-def _query_node_amdsmi(gpu_id: int) -> int | None:
-    """Physical GPU -> NUMA node via amdsmi (ROCm analog of NVML affinity)."""
+def pci_numa_node(bdf: str) -> int | None:
+    """The NUMA node sysfs gives PCI device ``bdf``; None where the platform
+    reports none (``-1``). Raises where sysfs cannot be read."""
+    path = PCI_SYSFS_ROOT / bdf / "numa_node"
     try:
-        import amdsmi
-    except Exception:
-        return None
-    phys = _physical_index(gpu_id)
-    try:
-        amdsmi.amdsmi_init()
-        try:
-            handles = amdsmi.amdsmi_get_processor_handles()
-            if phys >= len(handles):
-                return None
-            node = int(amdsmi.amdsmi_topo_get_numa_node_number(handles[phys]))
-            return node if node >= 0 else None
-        finally:
-            amdsmi.amdsmi_shut_down()
-    except Exception as e:
-        logger.debug(f"amdsmi NUMA query failed for gpu {gpu_id}: {e}")
-        return None
-
-
-def _query_node_sysfs(gpu_id: int) -> int | None:
-    """Fallback: physical GPU -> node via DRM cards sorted by PCI BDF.
-
-    Assumes ROCm enumerates GPUs in PCI-BDF order, which a non-identity
-    *_VISIBLE_DEVICES permutation can break -- so this is only used when amdsmi
-    is unavailable. Prefer the explicit ``ATOM_NUMA_NODE`` list on such setups.
-    """
-    phys = _physical_index(gpu_id)
-    cards: list[tuple[str, int]] = []
-    for dev in glob.glob("/sys/class/drm/card*/device"):
-        nn = os.path.join(dev, "numa_node")
-        if not os.path.exists(nn):
-            continue
-        bdf = os.path.basename(os.path.realpath(dev))
-        with open(nn) as f:
-            cards.append((bdf, int(f.read())))
-    cards.sort()
-    if phys >= len(cards):
-        return None
-    node = cards[phys][1]
+        node = int(path.read_text())
+    except (OSError, ValueError) as e:
+        raise RuntimeError(f"cannot read the NUMA node of {bdf} ({path}): {e}") from e
     return node if node >= 0 else None
 
 
 def _resolve_node(gpu_id: int) -> int | None:
-    """Explicit ``ATOM_NUMA_NODE`` wins; else auto-detect (amdsmi -> sysfs)."""
+    """Explicit ``ATOM_NUMA_NODE`` wins; else the node of the GPU's PCI
+    address (``pci_numa_node``). None where the platform reports no node."""
     explicit = [x for x in envs.ATOM_NUMA_NODE.split(",") if x.strip() != ""]
     if explicit:
         idx = gpu_id if gpu_id < len(explicit) else len(explicit) - 1
         return int(explicit[idx])
-    if not envs.ATOM_AUTO_NUMA_BIND:
-        return None
-    node = _query_node_amdsmi(gpu_id)
-    if node is None:
-        node = _query_node_sysfs(gpu_id)
-    return node
+    return pci_numa_node(gpu_pci_bdf(gpu_id))
+
+
+def _bind_threads(cpus: set[int]) -> tuple[int, dict[int, OSError]]:
+    """Every thread of this process onto ``cpus``: those HIP started when the
+    device was read (``gpu_pci_bdf``) too; a later thread inherits the mask of
+    the thread that starts it. Each thread on its own: -> (threads bound,
+    thread id -> why for each one left unbound); a thread that exited
+    meanwhile is neither."""
+    bound, failed = 0, {}
+    for task in TASKS_DIR.iterdir():
+        tid = int(task.name)
+        try:
+            os.sched_setaffinity(tid, cpus)
+        except ProcessLookupError:
+            continue
+        except OSError as e:
+            failed[tid] = e
+        else:
+            bound += 1
+    return bound, failed
 
 
 def _set_preferred_memory(node: int) -> None:
@@ -137,40 +103,55 @@ def _set_preferred_memory(node: int) -> None:
         if libnuma.numa_available() < 0:
             return
         libnuma.numa_set_preferred(ctypes.c_int(node))
-    except Exception as e:
+    except (OSError, AttributeError) as e:  # no libnuma, or not its symbols
         logger.debug(f"numa_set_preferred({node}) skipped: {e}")
 
 
 def numa_bind_to_node(gpu_id: int, label: str = "") -> None:
     """Bind the current process to its GPU's NUMA-local cores and memory.
 
-    No-op unless ``ATOM_NUMA_BIND`` is enabled. Must run before any large
-    allocation / native (e.g. mooncake RDMA) thread spawn so the affinity mask
-    is inherited by child threads and Linux first-touch places memory on the
-    node. The node's CPUs are intersected with the current affinity so an
-    existing container cpuset is respected. On failure it warns (and raises only
-    if ``ATOM_CRASH_ON_NUMA_BIND_FAILURE``).
+    No-op unless ``ATOM_NUMA_BIND`` is enabled. ``gpu_id``: the device's
+    ordinal in this process (under its visible-device masks). Runs before any
+    large allocation so Linux first-touch places memory on the node; every
+    thread already running is bound, and later ones inherit the mask. The
+    node's CPUs are intersected with the current affinity so an existing
+    container cpuset is respected. A GPU the platform reports no node for is
+    left unbound (logged). Threads some of which could not be bound are
+    reported by id with the reason, the preferred memory set for the bound
+    ones; where none could be, or anything else fails, it warns and leaves
+    the worker unbound, its memory preference unset: binding is locality,
+    never correctness.
     """
     if not envs.ATOM_NUMA_BIND:
         return
     tag = f" ({label})" if label else ""
     try:
         node = _resolve_node(gpu_id)
-        if node is None or node < 0:
-            raise RuntimeError(f"could not resolve NUMA node for gpu {gpu_id}")
+        if node is None:
+            logger.info(
+                f"NUMA bind{tag}: gpu={gpu_id} left unbound: the platform "
+                f"reports no NUMA node for it"
+            )
+            return
         cpus = _node_cpus(node) & os.sched_getaffinity(0)
         if not cpus:
             raise RuntimeError(
                 f"NUMA node {node} has no CPUs allowed by the current affinity"
             )
-        os.sched_setaffinity(0, cpus)
+        bound, failed = _bind_threads(cpus)
+        why = ", ".join(f"thread {tid}: {e}" for tid, e in sorted(failed.items()))
+        if not bound:
+            raise RuntimeError(f"no thread could be bound ({why})")
         _set_preferred_memory(node)
+        if failed:
+            logger.warning(
+                f"NUMA bind{tag}: gpu={gpu_id} -> node {node} ({len(cpus)} cores) "
+                f"for {bound} threads, {len(failed)} left unbound: {why}"
+            )
+            return
         logger.info(f"NUMA bind{tag}: gpu={gpu_id} -> node {node} ({len(cpus)} cores)")
-    except Exception as e:
-        msg = (
-            f"NUMA bind{tag} failed for gpu {gpu_id}: {e}. In docker add "
-            f"--cap-add SYS_NICE, or set ATOM_NUMA_NODE explicitly."
+    except Exception as e:  # noqa: BLE001 -- binding is locality only
+        logger.warning(
+            f"NUMA bind{tag} failed for gpu {gpu_id}, left unbound: {e}. In "
+            f"docker add --cap-add SYS_NICE, or set ATOM_NUMA_NODE explicitly."
         )
-        if envs.ATOM_CRASH_ON_NUMA_BIND_FAILURE:
-            raise RuntimeError(msg) from e
-        logger.warning(msg)

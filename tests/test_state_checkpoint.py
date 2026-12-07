@@ -20,6 +20,7 @@ import pytest
 from conftest import MockConfig
 from test_state_offload_index import STALE
 
+from atom.kv_transfer.disaggregation.base import KVConnectorSchedulerBase
 from atom.kv_transfer.disaggregation.types import KVConnectorOutput
 from atom.model_engine.block_manager import (
     AdmissionProbe,
@@ -32,6 +33,7 @@ from atom.model_engine.page_unit_checkpoint import (
     PagedStateCheckpointCoordinator,
     PagedStateCheckpointSpec,
 )
+from atom.model_engine.per_request_state import StateRebuild
 from atom.model_engine.prefix_hash import full_prompt_blocks
 from atom.model_engine.scheduler import ScheduledBatchOutput, Scheduler
 from atom.model_engine.sequence import Sequence, SequenceType
@@ -80,7 +82,7 @@ def test_mixed_batch_carries_current_state_maintenance():
     operation = checkpoints.store.begin_store(33, src_slot=decode.state_slots[0])
     assert operation is not None
     checkpoints.store.complete_inflight()
-    assert checkpoints.begin_restore(33, dst_slot=decode.state_slots[0])
+    assert checkpoints.begin_restore(33, decode)
 
     batch, _ = sched.schedule()
     assert batch.is_mixed
@@ -113,11 +115,24 @@ def make_block_manager(
     config,
     *,
     state_runtime=DEFAULT_STATE_RUNTIME,
+    kv_connector=None,
 ):
     return BlockManager(
         config,
         state_runtime=state_runtime,
+        kv_connector=kv_connector,
     )
+
+
+class _ReceivingConnector(KVConnectorSchedulerBase):
+    """A P/D consumer whose receives bring each request's state whole."""
+
+    def supplies_state(self, seq):
+        return bool((seq.kv_transfer_params or {}).get("do_remote_prefill"))
+
+
+_ReceivingConnector.__abstractmethods__ = frozenset()
+RECEIVING_CONNECTOR = _ReceivingConnector()
 
 
 def make_scheduler(
@@ -1252,7 +1267,7 @@ class TestPagedCopyCheckpoint:
         seed = checkpoints.store.begin_store(33, src_slot=0)
         assert seed is not None
         checkpoints.store.complete_inflight()
-        assert checkpoints.begin_restore(33, dst_slot=2)
+        assert checkpoints.begin_restore(33, SimpleNamespace(state_slot=2))
         publisher = stateful_seq(list(range(BLOCK)))
         publisher.state_slot = 1
         checkpoints.checkpoint(publisher, boundary_blocks=1, h=13)
@@ -1404,6 +1419,39 @@ class TestPagedCopyCheckpoint:
         # adopted as the request's kernel-visible slot.
         assert bm.paged_state_checkpoints.store.contains(h)
 
+    def test_a_resumed_turns_image_demotes_the_one_it_superseded(self):
+        """BlockManager wiring: `allocate` restores with the request,
+        `deallocate` re-ranks what it stored, and the next restore demotes."""
+        bm = make_block_manager(
+            paged_copy_config(),
+            state_runtime=PAGED_COPY_RUNTIME,
+        )
+        checkpoints = bm.paged_state_checkpoints
+        first = self._admitted(bm)
+        bm.hash_blocks(first, bm.checkpoint_limit(first) - first.num_cached_tokens)
+        h1 = boundary_hash(bm, first)
+        bm.take_state_maintenance_ops()
+        bm.complete_previous_state_batch()
+
+        second = stateful_seq(list(range(48)))
+        bm.allocate(second, bm.can_allocate(second))
+        bm.take_state_maintenance_ops()
+        bm.complete_previous_state_batch()
+        bm.hash_blocks(second, bm.checkpoint_limit(second) - second.num_cached_tokens)
+        h2 = boundary_hash(bm, second)
+        assert h2 != h1
+        bm.take_state_maintenance_ops()
+        bm.complete_previous_state_batch()
+        assert checkpoints.store.contains(h2)
+        bm.deallocate(second)
+
+        third = stateful_seq(list(range(56)))
+        bm.allocate(third, bm.can_allocate(third))
+
+        assert checkpoints.checkpoints_demoted == 1
+        first_id = checkpoints.store.lookup(h1)
+        assert next(iter(checkpoints.store._lru)) == first_id
+
     def test_deallocate_cancels_a_queued_restore_before_reusing_its_slot(self):
         bm = make_block_manager(
             paged_copy_config(),
@@ -1431,6 +1479,57 @@ class TestPagedCopyCheckpoint:
         bm.allocate(third, bm.can_allocate(third))
         assert third.state_slot == dst
         assert bm.take_state_maintenance_ops().checkpoint_restores == ()
+
+    def test_a_pd_receive_keeps_a_kv_hit_no_image_backs(self):
+        """Its producer sends the state whole, so only the KV gates the hit."""
+        bm = make_block_manager(
+            paged_copy_config(state_checkpoint_interval_tokens=0),
+            state_runtime=PAGED_COPY_RUNTIME,
+            kv_connector=RECEIVING_CONNECTOR,
+        )
+        first = self._admitted(bm)
+        bm.hash_blocks(first, first.num_prompt_tokens - first.num_cached_tokens)
+
+        local = stateful_seq(list(range(48)))
+        assert bm.can_allocate(local, record=False) == 0
+        receive = stateful_seq(list(range(48)))
+        receive.kv_transfer_params = {"do_remote_prefill": True}
+        assert bm.can_allocate(receive, record=False) == 40 // BLOCK
+
+    def test_a_pd_receive_restores_no_image_of_this_node(self):
+        bm = make_block_manager(
+            paged_copy_config(),
+            state_runtime=PAGED_COPY_RUNTIME,
+            kv_connector=RECEIVING_CONNECTOR,
+        )
+        first = self._admitted(bm)
+        bm.hash_blocks(first, bm.checkpoint_limit(first) - first.num_cached_tokens)
+        h = boundary_hash(bm, first)
+        bm.take_state_maintenance_ops()
+        bm.complete_previous_state_batch()
+
+        receive = stateful_seq(list(range(48)))
+        receive.kv_transfer_params = {"do_remote_prefill": True}
+        hit = bm.can_allocate(receive)
+        assert hit > 0
+        assert bm.allocate(receive, hit)
+        assert receive.num_cached_tokens == hit * BLOCK
+        checkpoint_id = bm.paged_state_checkpoints.store.lookup(h)
+        assert bm.paged_state_checkpoints.store.records[checkpoint_id].pin_count == 0
+        assert bm.take_state_maintenance_ops().checkpoint_restores == ()
+
+    def test_without_a_supplying_connector_a_receive_is_gated_as_local(self):
+        """The receive's KV-only hit is the connector's answer, not the params'."""
+        bm = make_block_manager(
+            paged_copy_config(state_checkpoint_interval_tokens=0),
+            state_runtime=PAGED_COPY_RUNTIME,
+        )
+        first = self._admitted(bm)
+        bm.hash_blocks(first, first.num_prompt_tokens - first.num_cached_tokens)
+
+        receive = stateful_seq(list(range(48)))
+        receive.kv_transfer_params = {"do_remote_prefill": True}
+        assert bm.can_allocate(receive, record=False) == 0
 
     # ── the CPU tier's leg of a PAGE resume ────────────────────────────
 
@@ -1609,6 +1708,31 @@ class TestPagedCopyCheckpoint:
         assert second.offload_joint.boundary_tokens == 8 * BLOCK
         # The KV leg has real work: the walk stopped well below the boundary.
         assert hbm_hit * BLOCK < second.offload_joint.kv_tokens
+
+    def test_a_pd_receive_takes_no_joint_boundary(self):
+        """Its producer writes the state whole: under `multi` (P/D beside an
+        offload tier) no tier image is fetched for it, and the KV hit below
+        the tier's rung is kept rather than given up for one."""
+        bm = self._joint_bm()
+        bm._kv_connector = RECEIVING_CONNECTOR
+        first, h = self._prompt_with_a_rung_at(bm, 8)
+
+        victim = first.block_table[1]
+        bm.deallocate(first)
+        self._break_the_kv_chain_at(bm, victim)
+        bm.paged_state_checkpoints.unindex(h)
+        self._with_tier(bm, h)
+        self._reset_joint_counters(bm)
+
+        receive = stateful_seq(PROMPT)
+        receive.kv_transfer_params = {"do_remote_prefill": True}
+        receive.offload_joint.kv_prefix_tokens = len(PROMPT)
+        hit = bm.can_allocate(receive)
+
+        assert bm.joint_boundaries == 0
+        assert bm.joint_skips["state_supplied"] == 1
+        assert receive.offload_joint.boundary_hash == -1
+        assert hit == 1  # the block below the evicted one, KV only
 
     def test_an_unaligned_hbm_hit_still_reaches_the_rung_above_it(self):
         """A hit that is not a multiple of the KV chunk used to refuse the
@@ -2201,6 +2325,7 @@ class TestPagedCopyCheckpoint:
         assert second.offload_joint.boundary_tokens == 0
         assert second.offload_joint.hbm_hit_tokens == 0
         assert bm.paged_state_checkpoints.restore_queued_for(second.state_slot)
+        assert id(second) in bm.paged_state_checkpoints._resumed_from
 
     @staticmethod
     def _foreign_chain(bm):
@@ -3614,6 +3739,220 @@ class TestPromptEndAnchorTemplateMargin:
         assert (anchor, bm.state_tier_boundaries) == (self.CHUNK, 1), bm.joint_skips
         assert nxt.offload_joint.boundary_tokens == anchor
 
+    # ── A state that holds only trailing positions (`StateRebuild`) ──
+
+    RING = 2 * BLOCK
+    READ = BLOCK  # a resume reads back less than the ring holds
+
+    def _evicted_turn(self, bm, t1, *tier_images, kept=1):
+        """Run `t1`, take its KV out of HBM past block `kept` and its anchor out
+        of HBM. The tier holds `tier_images` (block counts) and the Store holds
+        `t1`'s whole chunks of KV. Returns the tier index and t1's chain."""
+        seq = Sequence(t1, self.BLOCK, has_per_req_cache=True)
+        bm.allocate(seq, bm.can_allocate(seq))
+        anchor = seq.checkpoint_end_pos
+        bm.hash_blocks(seq, anchor)
+        seq.num_cached_tokens = anchor
+        bm.take_state_maintenance_ops()
+        bm.complete_previous_state_batch()
+        chain = bm._chain_to(seq, [], len(t1) // self.BLOCK)
+        victim = seq.block_table[kept]
+        bm.deallocate(seq)
+        TestPagedCopyCheckpoint._break_the_kv_chain_at(bm, victim)
+        bm.paged_state_checkpoints.unindex(chain[anchor // self.BLOCK - 1])
+        index = TestPagedAllocateAimsTheStateLegAtTheJointBoundary._TierIndex(
+            *(chain[b - 1] for b in tier_images)
+        )
+        bm.state_offload = index
+        bm.paged_state_checkpoints.attach_offload(index)
+        return index, chain
+
+    def _rebuild_bm(self, rebuild):
+        bm = self._grid_bm()
+        self._monkeypatch.setattr(bm, "state_rebuild", rebuild)
+        return bm
+
+    def _next_turn(self, t1, fresh, store_tokens=None):
+        nxt = Sequence(t1 + self._fresh(fresh), self.BLOCK, has_per_req_cache=True)
+        if store_tokens is None:
+            store_tokens = (len(t1) // self.CHUNK) * self.CHUNK
+        nxt.offload_joint.kv_prefix_tokens = store_tokens
+        return nxt
+
+    def test_with_no_image_the_store_kv_resumes_on_a_rebuilt_state(self):
+        """No checkpoint of t1 survives anywhere, yet the Store holds its KV:
+        the next turn loads it and resumes at its end on a fresh state slot,
+        since its prefill writes the last `RING` positions the state holds."""
+        bm = self._rebuild_bm(StateRebuild(self.RING, self.READ))
+        t1 = self._prompt([], 7 * self.BLOCK + 5)
+        index, _ = self._evicted_turn(bm, t1)
+        nxt = self._next_turn(t1, 80)
+        hit = bm.can_allocate(nxt)
+        joint = nxt.offload_joint
+        assert (joint.boundary_tokens, joint.kv_tokens) == (self.CHUNK, self.CHUNK)
+        assert joint.rebuilds_state, bm.joint_skips
+        assert (bm.state_rebuilt_boundaries, bm.state_tier_boundaries) == (1, 0)
+        lost = bm.state_gate_lost_boundary
+        assert bm.allocate(nxt, hit)
+        assert index.requested == [], "a rebuilt state loads no image"
+        assert nxt.offload_joint.boundary_tokens == self.CHUNK, "the boundary stands"
+        assert bm.state_gate_lost_boundary == lost
+
+    def test_the_dp_snapshot_counts_rebuilt_boundaries(self):
+        """`/debug/cache_stats` sums each rank's funnel: a rebuilt boundary is
+        in `joint_boundaries` and `state_rebuilt`, and in neither other leg."""
+        from aiter_stub import stubbed_aiter
+
+        with stubbed_aiter():
+            from atom.model_engine.llm_engine import LLMEngine
+
+        bm = self._rebuild_bm(StateRebuild(self.RING, self.READ))
+        t1 = self._prompt([], 7 * self.BLOCK + 5)
+        self._evicted_turn(bm, t1)
+        bm.can_allocate(self._next_turn(t1, 80))
+        rank = {"enabled": True, **bm.checkpoint_funnel()}
+        engine = LLMEngine.__new__(LLMEngine)
+        engine.io_processor = SimpleNamespace(token_prefix_chains=None)
+        engine.core_mgr = SimpleNamespace(
+            broadcast_utility_command_sync=lambda *a, **k: [{"result": rank}] * 2
+        )
+        stats = engine.get_cache_statistics()
+        assert stats["state_rebuilt"] == 2
+        assert stats["joint_boundaries"] == (
+            stats["state_hbm"] + stats["state_tier"] + stats["state_rebuilt"]
+        )
+
+    def test_without_rebuild_the_store_kv_is_not_used(self):
+        """What the rebuild recovers: with the state as history, no image
+        means no boundary above the HBM hit."""
+        bm = self._rebuild_bm(None)
+        t1 = self._prompt([], 7 * self.BLOCK + 5)
+        self._evicted_turn(bm, t1)
+        nxt = self._next_turn(t1, 80)
+        bm.can_allocate(nxt)
+        assert nxt.offload_joint.boundary_tokens == 0
+        assert bm.joint_skips.get("no_rung_above_hbm") == 1, bm.joint_skips
+
+    def test_a_short_suffix_resumes_early_enough_to_rewrite_the_state(self):
+        """The forward from the boundary must cover every position the state
+        holds: a turn adding fewer than that past the Store's reach resumes on
+        the chunk that leaves room for them."""
+        bm = self._rebuild_bm(StateRebuild(self.RING, self.READ))
+        t1 = self._prompt([], 8 * self.BLOCK + 5)
+        self._evicted_turn(bm, t1)
+        nxt = self._next_turn(t1, 3)
+        assert len(nxt) - 2 * self.CHUNK < self.RING, "precondition"
+        bm.can_allocate(nxt)
+        joint = nxt.offload_joint
+        assert (joint.boundary_tokens, joint.rebuilds_state) == (self.CHUNK, True)
+        assert len(nxt) - joint.boundary_tokens >= self.RING
+
+    def test_a_state_wider_than_the_store_reach_gets_no_boundary(self):
+        """No chunk past the HBM hit leaves room for the whole state."""
+        bm = self._rebuild_bm(StateRebuild(7 * self.BLOCK, self.READ))
+        t1 = self._prompt([], 8 * self.BLOCK + 5)
+        self._evicted_turn(bm, t1)
+        nxt = self._next_turn(t1, 3)
+        bm.can_allocate(nxt)
+        assert nxt.offload_joint.boundary_tokens == 0
+        assert bm.joint_skips.get("no_rung_above_hbm") == 1, bm.joint_skips
+
+    def test_an_image_at_the_same_boundary_is_still_restored(self):
+        """No change where an image is as good: the rebuild only takes a
+        boundary past the furthest rung."""
+        bm = self._rebuild_bm(StateRebuild(self.RING, self.READ))
+        t1 = self._prompt([], 7 * self.BLOCK + 5)
+        index, chain = self._evicted_turn(bm, t1, self.CHUNK // self.BLOCK)
+        nxt = self._next_turn(t1, 80)
+        hit = bm.can_allocate(nxt)
+        assert nxt.offload_joint.boundary_tokens == self.CHUNK
+        assert not nxt.offload_joint.rebuilds_state
+        assert (bm.state_rebuilt_boundaries, bm.state_tier_boundaries) == (0, 1)
+        assert bm.allocate(nxt, hit)
+        assert index.requested == [(nxt.id, chain[self.CHUNK // self.BLOCK - 1])]
+
+    def test_store_kv_past_the_furthest_image_is_rebuilt_to(self):
+        """The Store reaches a chunk past the only image: the boundary is the
+        Store's reach, not the image, and no image is loaded."""
+        bm = self._rebuild_bm(StateRebuild(self.RING, self.READ))
+        t1 = self._prompt([], 9 * self.BLOCK + 5)
+        index, _ = self._evicted_turn(bm, t1, self.CHUNK // self.BLOCK)
+        nxt = self._next_turn(t1, 80, store_tokens=2 * self.CHUNK)
+        hit = bm.can_allocate(nxt)
+        joint = nxt.offload_joint
+        assert (joint.boundary_tokens, joint.rebuilds_state) == (2 * self.CHUNK, True)
+        assert bm.allocate(nxt, hit)
+        assert index.requested == []
+
+    def test_no_checkpoint_where_a_resume_reads_rows_the_rebuild_has_not_written(
+        self,
+    ):
+        """A ring of three blocks that a resume reads two blocks of: a grid rung
+        one block past a rebuilt boundary would file the fresh slot's previous
+        occupant's rows into what a resume reads, so no cut lands there and
+        nothing is kept, also once the load's completion has cleared the joint
+        record. Two blocks on, under the ring but past the read, the rung is kept
+        (the recipe's prompt-end anchor lands there half the time)."""
+        read = 2 * self.BLOCK
+        nxt, bm = self._rebuilt_and_landed(StateRebuild(3 * self.BLOCK, read))
+        b = nxt.offload_joint.state_floor - read
+        assert not bm.checkpointers_at(nxt, b + self.BLOCK)
+        assert bm.checkpoint_cut(nxt, b, b + self.BLOCK, record=False) == 0
+        assert bm.checkpoint_cut(nxt, b, b + read, record=False) == b + read
+        assert bm.checkpointers_at(nxt, b + read)
+
+    def _rebuilt_and_landed(self, rebuild):
+        """A turn admitted at a rebuilt boundary (one-block grid), after its
+        load landed: the joint boundary is gone, the floor stands."""
+        from atom.model_engine.scheduler import Scheduler
+
+        bm = self._grid_bm(interval=self.BLOCK)
+        self._monkeypatch.setattr(bm, "state_rebuild", rebuild)
+        t1 = self._prompt([], 7 * self.BLOCK + 5)
+        self._evicted_turn(bm, t1)
+        nxt = self._next_turn(t1, 80)
+        assert bm.allocate(nxt, bm.can_allocate(nxt))
+        b = nxt.offload_joint.boundary_tokens
+        assert (
+            nxt.offload_joint.state_floor == b + rebuild.resume_read_tokens
+        ), bm.joint_skips
+        Scheduler._mark_offload_load_ready(SimpleNamespace(block_manager=bm), nxt)
+        assert nxt.offload_joint.boundary_tokens == 0
+        assert nxt.offload_joint.state_floor == b + rebuild.resume_read_tokens
+        return nxt, bm
+
+    @pytest.mark.parametrize(
+        "give_up", ["deallocate", "retreat", "drop_boundary", "reset_joint"]
+    )
+    def test_the_floor_goes_wherever_the_boundary_is_given_up(self, give_up):
+        """Only the load landing keeps it; every way of giving the boundary up
+        takes it, so the next forward keeps its checkpoints again."""
+        nxt, bm = self._rebuilt_and_landed(StateRebuild(3 * self.BLOCK, self.READ))
+        if give_up == "deallocate":
+            bm.deallocate(nxt)
+        elif give_up == "retreat":
+            self._monkeypatch.setattr(bm, "_bind_existing_slot", lambda *a: True)
+            nxt.offload_joint.hbm_hit_tokens = self.BLOCK
+            assert bm.retreat_joint_to_hbm(nxt)
+        else:
+            getattr(nxt.offload_joint, give_up)()
+        assert nxt.offload_joint.state_floor == 0
+        assert bm.state_floor(nxt) == 0
+
+    def test_the_rebuild_stays_past_the_kv_the_hbm_hit_holds(self):
+        """HBM still holds five blocks of t1's KV, with no image, and the Store
+        reaches four: a rebuilt boundary inside them would have the forward
+        write blocks other requests share, so there is none."""
+        bm = self._rebuild_bm(StateRebuild(self.RING, self.READ))
+        t1 = self._prompt([], 9 * self.BLOCK + 5)
+        self._evicted_turn(bm, t1, kept=5)
+        nxt = self._next_turn(t1, 80, store_tokens=self.CHUNK)
+        assert nxt.offload_joint.kv_prefix_tokens == self.CHUNK < 5 * self.BLOCK
+        assert bm.can_allocate(nxt) == 0, "precondition: no image anywhere"
+        assert nxt.offload_joint.boundary_tokens == 0
+        assert not nxt.offload_joint.rebuilds_state
+        assert bm.joint_skips.get("no_rung_above_hbm") == 1, bm.joint_skips
+
     def test_a_fork_just_above_a_grid_rung_loses_its_demand(self):
         """What the drop gives up. Prompts share a 6-block prefix and fork
         after it; the first one's anchor floors to 4 blocks, inside the shared
@@ -4267,7 +4606,7 @@ class TestTheCacheCannotStarveLiveKv:
         assert checkpoints.store.begin_store(33, src_slot=0) is not None
         checkpoints.store.complete_inflight()
         if pin:
-            assert checkpoints.begin_restore(33, dst_slot=1)
+            assert checkpoints.begin_restore(33, SimpleNamespace(state_slot=1))
         assert bm.kv.num_free == 0, "the pool is meant to have nothing spare"
         return bm, checkpoints.store
 
@@ -4332,7 +4671,7 @@ class TestTheCacheCannotStarveLiveKv:
         checkpoints = scheduler.block_manager.paged_state_checkpoints
         assert checkpoints.store.begin_store(33, src_slot=0) is not None
         checkpoints.store.complete_inflight()
-        assert checkpoints.begin_restore(33, dst_slot=1)
+        assert checkpoints.begin_restore(33, SimpleNamespace(state_slot=1))
         scheduler.block_manager.take_state_maintenance_ops()
         assert not checkpoints.store.has_available_units(1)
         assert (
@@ -4911,13 +5250,14 @@ class TestAdmissionHold:
     """`record_allocation(defer_unverified=True)` holds an admission that
     would load an unconfirmed image, and commits nothing while it does."""
 
-    def _joint(self, bm, monkeypatch, *, h=77, from_hbm=False):
+    def _joint(self, bm, monkeypatch, *, h=77, from_hbm=False, rebuilt=False):
         decision = JointBoundaryDecision(
             boundary_tokens=16,
             boundary_hash=h,
             kv_tokens=16,
             claim_tokens=16,
             state_from_hbm=from_hbm,
+            state_floor=16 + 8 if rebuilt else 0,
         )
         commits = []
         monkeypatch.setattr(bm, "_joint_kv_boundary", lambda *a: decision)
@@ -4979,6 +5319,18 @@ class TestAdmissionHold:
         assert bm.record_allocation(
             _seq(), AdmissionProbe(2, [1, 2]), defer_unverified=True
         )
+
+    def test_a_rebuilt_state_is_never_held(self, offload_clock, monkeypatch):
+        """Its prefill writes the state, so no image is restored, and the seq's
+        `rebuilds_state` is not set until the decision is committed."""
+        bm = _paged_bm()
+        commits = self._joint(bm, monkeypatch, rebuilt=True)
+        bm.state_offload.note_stored(77)
+        offload_clock[0] += STALE
+        assert bm.record_allocation(
+            _seq(), AdmissionProbe(2, [1, 2]), defer_unverified=True
+        )
+        assert len(commits) == 1 and bm.state_offload.loads_deferred_for_verify == 0
 
     def test_the_fit_probe_path_never_holds(self, offload_clock, monkeypatch):
         bm = _paged_bm()
@@ -5217,6 +5569,9 @@ class _OffloadConnector:
 
     def cancel_pending_load(self, seq):
         pass
+
+    def pd_receive_block_offset(self, seq, num_blocks, num_cached_blocks):
+        return None  # an offload tier receives no P/D KV
 
 
 def _state_only_park(stale):

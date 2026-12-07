@@ -76,7 +76,8 @@ def _fp4_index_ops(index_scorer):
 @functools.cache
 def _small_k_selector():
     """aiter's per-row selector and its support predicate: the Triton selector's pins
-    and tie direction, in one pass (7us against 36us at a 1M context;
+    in one pass, though it breaks exact score ties by its own chunk order, not toward
+    the higher block id as Triton does (7us against 36us at a 1M context;
     `_aiter_selector_wins` says where). Imported on first use, like `flydsl_ops`; no
     fallback: an aiter without it (minimum #7014, see the configuration guide) fails here.
     """
@@ -365,9 +366,12 @@ def _emit_sparse_block_table_kernel(
 
     Same compaction -- it calls the same helper -- so the two paths cannot
     drift. Its cost splits: 2.5-4.7us of device time, and ~14us of python
-    launch that a captured replay does not pay at all. Only the first half is
-    why `_AITER_MIN_WIDTH_WITH_EMIT` asks for a wider row than the bare
-    selection does.
+    launch that a captured replay does not pay at all. In decode only the
+    first half is why `_AITER_MIN_WIDTH_WITH_EMIT` asks for a wider row than
+    the bare selection does; an eager prefill pays the second half too, which
+    is why an emitting gfx950 prefill instead needs rows * width past
+    `_AITER_MIN_CELLS_PER_CU` per CU, or a row wider than
+    `_AITER_MIN_WIDTH_WITH_EMIT`.
     """
     pid_q = tl.program_id(0)
     pid_b = tl.program_id(1)
@@ -823,29 +827,97 @@ def _alloc_emit(
     return (sparse_bt, sparse_ctx), args
 
 
-# Row widths (in 128-blocks) from which aiter's selector is the cheaper way to
-# serve the call; under them the fused Triton kernel is, being one launch that
-# also emits. Device us, MI355X, topk=16, rows 1..512, as triton/aiter:
+# Which selector serves a row, by width (in 128-blocks), phase and emission.
+# The aiter route is aiter's topk_per_row_small_k, plus
+# _emit_sparse_block_table_kernel when the call emits; the Triton route is the
+# one fused launch (_topk_index_packed_kernel) that also emits. Measured against
+# aiter d22923bbe (it carries ROCm/aiter#8581), whose dispatch picked the build
+# per cell: wave_s4 at W128-256, wave_s8 at W320-512, wave_s16 at W640-1024,
+# wave_s26 at W1536-2048 for prefill of >= 1024 rows, and the chunked
+# k16_n2048_wave64_blk512 build for decode at W1536-2048 and prefill of <= 512
+# rows at W2048. Complete-path device us, aiter/Triton, gfx950 (MI355X),
+# torch.profiler median of 50 iters after 20 warmup, heads=1 topk=16
+# pages_per_block=8, R = selector rows; the two routes' outputs (ids, emitted
+# table, sparse ctx) were bit-exact in every cell:
 #
-#     width        64     512    1024    2048    8192
-#     emit=True   0.6x    0.7x    1.0x    1.4x    3.7x
-#     emit=False  0.8x    ~1.0x   1.25x   2.0x    4.8x
+#   PREFILL   R     W512       W640       W768       W1024      W1536       W2048
+#   emit=ON   4K    9.8/13.5   10.5/22.7  10.4/22.6  10.4/22.7  12.0/43.7   16.3/45.3
+#             8K    12.4/21.5  14.1/38.5  14.1/38.8  14.5/40.0  17.9/78.4   25.4/79.2
+#             16K   18.2/39.4  21.8/70.9  22.0/71.5  22.5/71.5  27.3/142.4  40.7/145.1
+#   emit=OFF  4K    5.5/12.4   6.2/22.2   6.2/21.7   6.2/21.9   7.6/42.7    11.2/43.2
+#             8K    7.2/21.2   7.5/37.0   8.0/37.0   8.8/37.5   11.6/76.1   20.4/76.0
+#             16K   11.4/35.7  13.4/67.6  13.5/68.3  14.1/70.7  19.4/136.1  34.8/134.2
+#   short prefill R=16..2048 (W512/768/1024/2048):
+#   emit=ON   128   5.7/6.2               6.2/11.0   6.1/11.1               7.3/20.6
+#             2048  7.0/8.4               7.5/14.3   7.6/14.4               11.0/25.9
+#   emit=OFF  128   2.9/5.6               3.3/10.6   3.3/10.5               4.4/20.7
+#   DECODE    R=32 and R=128 alike:
+#   emit=ON         6.6/4.6    ~6.9/6.6 over W640-W1024     8.2/8.8     7.8/10.8
+#   emit=OFF        aiter faster everywhere: 1.1x at W<=512, 1.5x at W640-W1024,
+#                   2.1x at W2048
 #
-# Width decides, not rows: at fixed width the ratio moves <0.2x across 1..512
-# rows. Emission raises the bar because it costs a second kernel there, 26us
-# against the ~4us the fusion charges for the same work.
+# Device crossover: prefill with emission at W~192 (8K/16K rows) / ~320 (4K
+# rows); prefill without emission and decode without emission, none (aiter is
+# faster at every width measured, from W128); decode with emission between W1024
+# and W1536. Every gate below sits at or above its device crossover.
+#
+# Host time decides prefill with emission. aiter + emit is two launches and
+# their Python, ~30-44us of back-to-back wall per call at every size measured;
+# the one fused Triton launch is ~21-24us until its device time passes that.
+# Over the 56 emitting prefill cells measured (R 16..16K, W 128..2048), one rule
+# picks the wall winner in every cell: rows * width against
+# compute_units * _AITER_MIN_CELLS_PER_CU (256 CUs * 16K = ~4.19M cells here).
+# Past W2048 the width term decides instead (strictly wider than
+# `_AITER_MIN_WIDTH_WITH_EMIT`), from 24 more emitting cells measured at
+# R 16..2048, W 4096/8192/16384 against the same aiter: aiter won all 24 on
+# device (aiter 7.2-32.3us, Triton 36.5-194.3us) and on wall (aiter ~29-38us,
+# Triton 37.7-199.4us), e.g. R=16: W4096 31.5/38.1, W8192 32.3/72.5,
+# W16384 31.2/142.0; R=2048 W4096 30.5/53.3 (aiter/Triton wall us).
+#   above it, 16 cells, aiter wins wall and device, e.g. aiter/Triton wall us
+#     R=8K W640 30.9/40.2, R=8K W1024 30.4/41.2, R=16K W512 30.5/43.4,
+#     R=16K W1024 32.3/74.5, R=16K W2048 44.3/150.8;
+#   at or below it, 40 cells, Triton wins wall (aiter still wins device), e.g.
+#     R=128 W768 29.7/21.6, R=4K W1024 31.5/24.2 (exactly 4.19M cells),
+#     R=8K W512 30.7/22.9 (exactly 4.19M cells).
+# So a gfx950 prefill that emits takes aiter above that work or past W2048, and
+# Triton otherwise -- including the small-row W2048 cells, where Triton wins
+# wall (21-28us against aiter's 30-32us) although aiter is faster on device
+# (hence the strict `>` on the width term). Above that work sit the
+# 8K-16K-token chunks native prefill emits in once the context passes ~64K
+# (8K chunks) / ~32K (16K chunks) tokens. W2049-4095 with few rows is not
+# measured; it sits between the W2048 cells (Triton wins wall) and the W4096
+# cells (aiter wins wall) and goes to aiter, as on main.
+#
+# A prefill that does not emit takes aiter from `_AITER_MIN_PREFILL_WIDTH` (512,
+# the earlier selector-only crossover): aiter wins there on device and on wall
+# (~11us of wall with one launch, against Triton's ~21us) at every row count
+# measured. A captured decode replay pays no host time and keeps the width gates.
+# Both prefill rules are gfx950 measurements and `_aiter_selector_wins` applies
+# them on gfx950 only; any other arch but gfx1250 serves prefill with the decode
+# gates until it is benched.
 #
 # gfx1250's wave32 build has a different crossover: the row count reaches tens
 # of thousands in DPEP prefill, and its one-pass narrowing repays the separate
-# emit launch once rows * width supplies 16K cells per CU. The work gate keeps
+# emit launch once rows * width supplies `_AITER_MIN_CELLS_PER_CU` per CU. The work gate keeps
 # short eager calls on the fused Triton selector instead of turning a device win
 # into two host submissions. Complete-path A/B at width 1895/3942 was
 # 128.2 -> 113.9us and 189.4 -> 167.8us; DPEP q16K was 655.2 -> 579.2us
 # (raw logs: https://gist.github.com/XiaobingSuper/8c205499e3dac1349c24d1914fde771d).
 _AITER_MIN_WIDTH = 1024
 _AITER_MIN_WIDTH_WITH_EMIT = 2048
+# Prefill (decode_max_q == 0) without emission, gfx950 only; see the table above.
+_AITER_MIN_PREFILL_WIDTH = 512
 _GFX1250_AITER_MIN_WIDTH = 512
-_GFX1250_AITER_MIN_CELLS_PER_CU = 1 << 14
+# Work (selector rows * width) per CU from which aiter repays its extra launch
+# in an eager prefill: gfx1250 prefill, and gfx950 prefill with emission.
+_AITER_MIN_CELLS_PER_CU = 1 << 14
+# gfx950 TP1 prefill (4 index heads, >= 4096 rows): aiter + its emit is 1.07-1.52x the
+# fused Triton selector from 160 blocks; Triton wins below ~136. Measured with 4
+# index heads per rank (#4100); the gate above was measured with 1 (TP4), so this
+# rule takes the 4-head case and the gate the rest.
+_GFX950_PREFILL_AITER_MIN_WIDTH = 160
+_GFX950_PREFILL_AITER_MIN_ROWS = 4096
+_GFX950_PREFILL_AITER_IDX_HEADS = 4
 
 
 def _aiter_selector_wins(
@@ -855,6 +927,7 @@ def _aiter_selector_wins(
     arch,
     selector_rows,
     compute_units,
+    num_idx_heads,
     decode_max_q=0,
 ):
     if arch == "gfx1250":
@@ -864,7 +937,26 @@ def _aiter_selector_wins(
             return width >= (_AITER_MIN_WIDTH_WITH_EMIT if emit else _AITER_MIN_WIDTH)
         return (
             width >= _GFX1250_AITER_MIN_WIDTH
-            and selector_rows * width >= compute_units * _GFX1250_AITER_MIN_CELLS_PER_CU
+            and selector_rows * width >= compute_units * _AITER_MIN_CELLS_PER_CU
+        )
+    if decode_max_q == 0 and arch == "gfx950":
+        if num_idx_heads == _GFX950_PREFILL_AITER_IDX_HEADS:
+            # 4 index heads per rank (TP1), measured in #4100: aiter from 160
+            # blocks once the call has >= 4096 rows, else the width-only gate.
+            if (
+                width >= _GFX950_PREFILL_AITER_MIN_WIDTH
+                and selector_rows >= _GFX950_PREFILL_AITER_MIN_ROWS
+            ):
+                return True
+            return width >= (_AITER_MIN_WIDTH_WITH_EMIT if emit else _AITER_MIN_WIDTH)
+        # Other head counts, from the table above (measured with 1 per rank):
+        # without emission a width gate, with it the work gate, or a row wider
+        # than any measured Triton wall win.
+        if not emit:
+            return width >= _AITER_MIN_PREFILL_WIDTH
+        return (
+            width > _AITER_MIN_WIDTH_WITH_EMIT
+            or selector_rows * width > compute_units * _AITER_MIN_CELLS_PER_CU
         )
     return width >= (_AITER_MIN_WIDTH_WITH_EMIT if emit else _AITER_MIN_WIDTH)
 
@@ -1071,7 +1163,7 @@ def _launch_parallel_prefill_selector(
 
 # aiter's support predicate answers from shape, dtype and arch alone, but costs
 # 11.4us of Python to ask -- against 7-10us of device time for the selection
-# itself, on a path that runs once per sparse layer. Memoized on what it reads.
+# itself, on a path that runs once per sparse layer. Memoized per (width, k, device).
 _AITER_SERVES: dict[tuple, bool] = {}
 
 
@@ -1087,13 +1179,14 @@ def _select_with_aiter(
     """
     heads, total_q, max_block = score.shape
     rows = heads * total_q
+    # Decode tokens other than `max_query_len` per request give shorter bounds,
+    # which aiter declines; checked here, so the row count stays out of the key.
+    if n_valid_column_per_row.shape[0] != rows:
+        return False
     flat_score = score.view(rows, max_block)
     flat_idx = topk_idx.view(rows, topk)
-    # The bounds length is in the key, not assumed equal to `rows`: a caller
-    # whose decode tokens are not `max_query_len` per request hands one of
-    # another length, and that has to keep declining rather than hit a cached yes.
     topk_per_row_small_k, topk_per_row_small_k_supported = _small_k_selector()
-    key = (rows, max_block, topk, n_valid_column_per_row.shape[0], score.device)
+    key = (max_block, topk, score.device)
     served = _AITER_SERVES.get(key)
     if served is None:
         served = _AITER_SERVES[key] = topk_per_row_small_k_supported(
@@ -1195,6 +1288,7 @@ def _launch_select(
         arch=arch,
         selector_rows=score.shape[0] * score.shape[1],
         compute_units=compute_units,
+        num_idx_heads=score.shape[0],
         decode_max_q=decode_max_q,
     )
     if take_aiter and _select_with_aiter(
@@ -1758,7 +1852,204 @@ def _triton_decode_score(
     return score
 
 
+def _check_uniform_decode(
+    idx_q: torch.Tensor, num_kv_heads: int, max_query_len: int
+) -> int:
+    """The decode index preconditions; returns ``total_q``."""
+    total_q, num_idx_heads, _ = idx_q.shape
+    assert (
+        num_idx_heads == num_kv_heads
+    ), "M3 expects num_idx_heads == num_kv_heads (no topk index reduce)"
+    assert total_q % max_query_len == 0, (
+        f"total_q {total_q} not divisible by max_query_len {max_query_len}: the "
+        "decode segment must be uniform, i.e. every request contributes exactly "
+        "max_query_len rows, because the kernels recover a request as "
+        "row // max_query_len. A ragged segment (spec decode where some request "
+        "carries no draft tokens) has to be routed to the prefill path by the "
+        "attention metadata builder."
+    )
+    return total_q
+
+
+# aiter's four-GPU index scorer (split4) is opt-in: it is a collective and its
+# fixed cost only pays on long contexts, which aiter cannot see under a graph.
+# On a model of SPLIT4_LONG_TOKENS or more, split4 starts at 16 requests and its
+# fused scorer + top-16 at 8 (MI355X TP4, 142K: B=16 -0.97 ms/step, ROCm/ATOM#4189).
+SPLIT4_LONG_TOKENS = 128 * 1024
+SPLIT4_LONG_MIN_REQS = 16
+SPLIT4_TOPK_LONG_MIN_REQS = 8
+
+
+@functools.cache
+def _split4_kwargs(score_decode, long_model: bool = False) -> dict:
+    """The split4 keywords ``score_decode`` takes (none in plugin mode or on an
+    aiter without them)."""
+    import inspect
+
+    from atom.plugin.prepare import is_plugin_mode
+
+    if is_plugin_mode():
+        return {}
+    try:
+        params = inspect.signature(score_decode).parameters
+    except (TypeError, ValueError):
+        return {}
+    if "split4" not in params:
+        return {}
+    if long_model and "split4_min_reqs" in params:
+        return {"split4": True, "split4_min_reqs": SPLIT4_LONG_MIN_REQS}
+    return {"split4": True}
+
+
 @torch.no_grad()
+def minimax_m3_index_score_decode(
+    idx_q: torch.Tensor,  # [total_q, num_idx_heads, head_dim]
+    index_kv_cache: torch.Tensor,
+    block_table: torch.Tensor,
+    seq_lens: torch.Tensor,
+    max_seq_len: int,
+    num_kv_heads: int,
+    sm_scale: float,
+    max_query_len: int,
+    index_scorer,
+) -> torch.Tensor:
+    """The FP4 decode scorer alone: the step's fp32 block scores ``[num_kv_heads, total_q,
+    max_block]`` (a view of the scorer workspace; only each row's live blocks are written),
+    for a consumer that selects the top-k itself (aiter ``sparse_pa_nvfp4_decode(index_score=)``).
+    Same scorer call as :func:`minimax_m3_index_topk_decode`."""
+    total_q = _check_uniform_decode(idx_q, num_kv_heads, max_query_len)
+    views, _, score_decode = _fp4_index_ops(index_scorer)
+    if index_scorer.work_map is None:
+        raise ValueError(
+            "the FP4 index decode needs the step's index_scorer "
+            "(a work map and the score workspace)"
+        )
+    score_max_block = index_scorer.max_block
+    if triton.cdiv(max_seq_len, SPARSE_BLOCK_SIZE) > score_max_block:
+        raise ValueError(
+            f"a context of {max_seq_len} tokens is wider than the {score_max_block} "
+            "blocks the index scorer's work map was built at"
+        )
+    _require_packable(score_max_block)
+    # fails if the step outgrows the workspace
+    score_out = index_scorer.scores.logits(
+        num_kv_heads * total_q, score_max_block
+    ).view(num_kv_heads, total_q, score_max_block)
+    k_data, k_scale = views(index_kv_cache)
+    long_model = score_max_block * SPARSE_BLOCK_SIZE >= SPLIT4_LONG_TOKENS
+    opt_in = _split4_kwargs(score_decode, long_model) if index_scorer.nvfp4 else {}
+    return score_decode(
+        idx_q,
+        k_data,
+        k_scale,
+        block_table,
+        seq_lens,
+        max_query_len,
+        num_kv_heads,
+        sm_scale,
+        score_max_block,
+        work_map=index_scorer.work_map,
+        out=score_out,
+        **opt_in,
+    )
+
+
+# aiter's minimax_m3_index_split4_topk (ROCm/aiter#9258), called by keyword only
+_SPLIT4_TOPK_KWARGS = frozenset(
+    [
+        "idx_q",
+        "k_data",
+        "k_scale",
+        "block_table",
+        "seq_lens",
+        "S",
+        "H",
+        "sm_scale",
+        "max_block",
+        "topk_idx",
+        "init_blocks",
+        "local_blocks",
+        "min_reqs",
+    ]
+)
+
+
+@functools.cache
+def _split4_topk_op():
+    """aiter's fused four-GPU scorer + top-16, or None (plugin mode, older aiter)."""
+    import inspect
+    import logging
+
+    from atom.plugin.prepare import is_plugin_mode
+
+    if is_plugin_mode():
+        return None
+    op = getattr(flydsl_ops(), "minimax_m3_index_split4_topk", None)
+    if op is None:
+        return None
+    try:
+        missing = _SPLIT4_TOPK_KWARGS - set(inspect.signature(op).parameters)
+    except (TypeError, ValueError):
+        missing = _SPLIT4_TOPK_KWARGS
+    if missing:
+        # aiter has the entry but not the arguments ATOM passes: the B=8/16
+        # gain is off, so say so once (the scorer path stays correct)
+        logging.getLogger("atom").warning(
+            "aiter's minimax_m3_index_split4_topk lacks %s; fused top-16 off",
+            sorted(missing),
+        )
+        return None
+    return op
+
+
+def minimax_m3_index_split4_topk_decode(
+    idx_q,
+    index_kv_cache,
+    block_table,
+    seq_lens,
+    max_seq_len,
+    num_kv_heads,
+    sm_scale,
+    max_query_len,
+    index_scorer,
+    topk_idx,  # [1, >= total_q, 16] int32, written when taken
+    init_blocks: int,
+    local_blocks: int,
+) -> bool:
+    """Writes the step's top-16 ids (those ``sparse_pa_nvfp4_decode(index_score=)``
+    would select) with aiter's fused four-GPU scorer + selector and returns True,
+    or returns False and the caller scores as usual. A TP collective when taken."""
+    max_block = getattr(index_scorer, "max_block", None)
+    op = _split4_topk_op()
+    if (
+        op is None
+        or num_kv_heads != 1
+        or not getattr(index_scorer, "nvfp4", False)
+        or not isinstance(max_block, int)
+    ):
+        return False
+    _check_uniform_decode(idx_q, num_kv_heads, max_query_len)
+    k_data, k_scale = nvfp4_page_views(index_kv_cache)
+    long_model = max_block * SPARSE_BLOCK_SIZE >= SPLIT4_LONG_TOKENS
+    return bool(
+        op(
+            idx_q=idx_q,
+            k_data=k_data,
+            k_scale=k_scale,
+            block_table=block_table,
+            seq_lens=seq_lens,
+            S=max_query_len,
+            H=num_kv_heads,
+            sm_scale=sm_scale,
+            max_block=max_block,
+            topk_idx=topk_idx,
+            init_blocks=init_blocks,
+            local_blocks=local_blocks,
+            min_reqs=SPLIT4_TOPK_LONG_MIN_REQS if long_model else None,
+        )
+    )
+
+
 def minimax_m3_index_topk_decode(
     idx_q: torch.Tensor,  # [total_q == batch*max_query_len, num_idx_heads, head_dim]
     index_kv_cache: torch.Tensor,  # [num_blocks, 128, head_dim]
@@ -1808,18 +2099,8 @@ def minimax_m3_index_topk_decode(
     (`_aiter_selector_wins`); omitted, the Triton one runs, which derives the
     same bound in registers.
     """
-    total_q, num_idx_heads, _ = idx_q.shape
-    assert (
-        num_idx_heads == num_kv_heads
-    ), "M3 expects num_idx_heads == num_kv_heads (no topk index reduce)"
-    assert total_q % max_query_len == 0, (
-        f"total_q {total_q} not divisible by max_query_len {max_query_len}: the "
-        "decode segment must be uniform, i.e. every request contributes exactly "
-        "max_query_len rows, because the kernels below recover a request as "
-        "row // max_query_len. A ragged segment (spec decode where some request "
-        "carries no draft tokens) has to be routed to the prefill path by the "
-        "attention metadata builder."
-    )
+    total_q = _check_uniform_decode(idx_q, num_kv_heads, max_query_len)
+    num_idx_heads = num_kv_heads
     batch = seq_lens.shape[0]
     max_block = triton.cdiv(max_seq_len, SPARSE_BLOCK_SIZE)
     _require_packable(max_block)
@@ -1837,36 +2118,16 @@ def minimax_m3_index_topk_decode(
     )
 
     if index_scorer is not None:
-        views, _, score_decode = _fp4_index_ops(index_scorer)
-        if index_scorer.work_map is None:
-            raise ValueError(
-                "the FP4 index decode needs the step's index_scorer "
-                "(a work map and the score workspace)"
-            )
-        score_max_block = index_scorer.max_block
-        if max_block > score_max_block:
-            raise ValueError(
-                f"a context of {max_seq_len} tokens is wider than the {score_max_block} "
-                "blocks the index scorer's work map was built at"
-            )
-        _require_packable(score_max_block)
-        # fails if the step outgrows the workspace
-        score_out = index_scorer.scores.logits(
-            num_idx_heads * total_q, score_max_block
-        ).view(num_idx_heads, total_q, score_max_block)
-        k_data, k_scale = views(index_kv_cache)
-        score = score_decode(
+        score = minimax_m3_index_score_decode(
             idx_q,
-            k_data,
-            k_scale,
+            index_kv_cache,
             block_table,
             seq_lens,
-            max_query_len,
+            max_seq_len,
             num_idx_heads,
             sm_scale,
-            score_max_block,
-            work_map=index_scorer.work_map,
-            out=score_out,
+            max_query_len,
+            index_scorer,
         )
     else:
         score = _triton_decode_score(

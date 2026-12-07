@@ -111,4 +111,63 @@ def test_without_the_window_chunk_floor_a_pad_row_polls_an_unwritten_chunk():
 
 def test_merge_heads_divide_a_tile():
     for tokens_ in range(1, 49):
-        assert 16 % aplan.merge_heads(tokens_) == 0
+        for tiles in (1, 2, 4):
+            assert 16 % aplan.merge_heads(tokens_, tiles, 8, 256) == 0
+
+
+def test_merge_heads_widen_to_one_round():
+    # a rank of one tile keeps the rows' rule; four tiles (attention TP 1)
+    # widen the groups until the merge fits one round of the CTAs
+    assert [aplan.merge_heads(t, 1, 8, 256) for t in (6, 12, 24)] == [4, 8, 16]
+    assert aplan.merge_heads(6, 4, 8, 256) == 16
+    assert aplan.merge_heads(6, 2, 8, 256) == 8
+
+
+def test_merge_slices_divide_the_slices_and_fit_one_round():
+    for tokens_ in range(1, 49):
+        for tiles in (1, 2, 4):
+            n = aplan.merge_slices(tokens_, tiles, 8, 256)
+            groups = 16 // aplan.merge_heads(tokens_, tiles, 8, 256)
+            assert 8 % n == 0
+            # one round where the slices allow, else every slice in one task
+            assert tokens_ * tiles * groups * (8 // n) <= 256 or n == 8
+            # no wider than one round needs: half as many would not fit
+            assert n == 1 or tokens_ * tiles * groups * (8 // (n // 2)) > 256
+
+
+def test_merge_slices_by_width():
+    # attention TP 1 (four tiles): 6 rows one slice, 12 two, 48 all eight
+    assert [aplan.merge_slices(t, 4, 8, 256) for t in (6, 12, 48)] == [1, 2, 8]
+    # one tile (TP 4 / 8): 48 rows two slices a task
+    assert aplan.merge_slices(48, 1, 8, 256) == 2
+
+
+def test_merge_groups_over_live_heads_only():
+    # TP 8: one tile of 8 live heads -- the groups cover them alone, so a
+    # step's merge has half the tasks a 16-head tile's would
+    widths = (1, 6, 8, 12, 24, 48)
+    got = [
+        (aplan.merge_heads(t, 1, 8, 256, 8), aplan.merge_slices(t, 1, 8, 256, 8))
+        for t in widths
+    ]
+    assert got == [(4, 1), (4, 1), (8, 1), (8, 1), (8, 1), (8, 2)]
+    for t in range(1, 49):
+        assert 8 % aplan.merge_heads(t, 1, 8, 256, 8) == 0
+
+
+@pytest.mark.parametrize("heads", [8, 16, 32, 64])
+@pytest.mark.parametrize(
+    "shape",
+    [(0, False, False), (ip.TOPK, False, False), (ip.TOPK, True, False),
+     (ip.TOPK, True, True)],
+)  # fmt: skip
+def test_the_units_once_taken_stay_taken_to_the_widest_step(heads, shape):
+    # a shape's choice is a start row: once the units serve, every wider step
+    # takes them too; every head on the rank (DP attention) takes them at
+    # every width, a compressing layer of fewer heads at none
+    picks = [aplan.uses_mla_rowgroup(s, heads, *shape) for s in range(1, 49)]
+    assert picks == sorted(picks)
+    if heads == 64:
+        assert all(picks)
+    elif shape[2]:
+        assert not any(picks)
