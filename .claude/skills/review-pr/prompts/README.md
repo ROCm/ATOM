@@ -1,12 +1,9 @@
 # Prompt templates
 
-Placeholders: `{{PR}}` `{{TITLE}}` `{{WORK}}` `{{SKILL}}` `{{PROJ}}`, and `{{VOTER}}`, the verifier's
-seat name, that `run_one.sh` sets.
+Placeholders: `{{PR}}` `{{TITLE}}` `{{WORK}}` `{{SKILL}}` `{{PROJ}}`, and `{{VOTER}}`, the reader's
+seat name (`VOTER=reader-<k> render.sh refuter <seat>`, SKILL.md Step 7.7).
 
-Two of them:
-
-- `worker.md` -- the finder, Step 1a -> Step 8's files.
-- `refuter.md` -- the Step 7.7 verifier, a fresh agent in its own seat, writes
+- `refuter.md` -- the Step 7.7 reader, a fresh agent in its own seat, writes
   `ballot.jsonl` there.
 
-Both point the agent at SKILL.md rather than restating it, so the standard has one copy.
+It points the agent at SKILL.md rather than restating it, so the standard has one copy.

@@ -11,19 +11,18 @@ checkout. pr.diff is git's diff of the same two commits (pr_diff).
 
 The round comes from the reviews fetch.sh saved from GraphQL (its raw pages, mapped to
 reviews.jsonl by rows_from_graphql; a missing or malformed list stops the run), and only
-from the reviews of the login _publish.py posts under (_identity.is_bot: ATOM_BOT_LOGIN,
-compared as GitHub compares logins). No other account's review counts, a maintainer's
-included: a block anyone else writes is text, and the round and
-the findings it carries are the bot's alone. A review counts on a head other than this
-one (GitHub's `commit_id`), with its hidden block (_panel.carried) for this PR at that
-head, in a body nobody edited after it was submitted (`unedited`). A user with write
-access can edit the bot's review, and GitHub keeps the bot as its author: the edited
-body is that user's text, so its block is no block. The bot never edits a review it
-submitted, so any edit is someone else's. Such a review, when it is the newest, resets
+from the reviews of the reviewer's own login (`reviewer`: REVIEW_PR_LOGIN, else the
+account gh is logged in as, the one SKILL.md Step 8 posts the card under; compared as
+GitHub compares logins). No other account's review counts: a block anyone else writes
+is text, and the round and the findings it carries are the reviewer's alone. A review
+counts on a head other than this one (GitHub's `commit_id`), with its hidden block
+(_panel.carried) for this PR at that head, in a body nobody edited after it was
+submitted (`unedited`). An edited body is no longer the text the gate wrote, so its
+block is no block. Such a review, when it is the newest, resets
 the round like any review without a valid block, and its round does not count: the
 number is the edited text's, and a reset carries nothing, so no id a new finding takes
 can meet one it carries. The round is one more than the `round` of the newest valid
-block -- the bot's own
+block -- the reviewer's own
 state, so a head the PR returns to gets a new round, and a new finding's id
 (`r<round>.<finder>.<line>`) is never one a carried finding holds. From round 2
 the reviewer reads `git range-diff <old merge base>..<old head> <merge base>..<head>`
@@ -44,29 +43,24 @@ PR's files: triage.py gives each of them its tier and reads its lines and blobs 
 git (entry, blob), fetch.sh's head_images writes their head blobs (head-images), and _panel.py
 takes a finding's file scope from it; triage.py never opens pr.diff (triage_test.py).
 
-Already reviewed: the bot's newest submitted review is on this head (`reviewed`). One
-rule, decided here before any agent runs (scope.json `reviewed`: run_one.sh stops) and
-asked again by _publish.py before it posts, over the reviews it reads then. Why the
-newest, not any review on this head: a review is the bot's state as of its round. A
-PR that returns to a head reviewed before (H1, then H2, then H1 again) carries the
-findings round 2 left open at H2, which no review on H1 disposed of, so H1 is reviewed
-again as round 3 and that review is posted. A request at a head whose newest review is
-already the bot's has nothing new to say, and runs nothing.
-
-`record` runs in fetch.sh, before any agent: it writes scope.json with the Scope line
-and whether it is whole (`full` or `delta`), which _panel.py's gate copies into the
+`record` runs in fetch.sh, before any review step: it writes scope.json with the Scope
+line and whether it is whole (`full` or `delta`), which _panel.py's gate copies into the
 verdict and refuses to post without. It proves the reviewer was handed the whole diff
 at that head; it does not prove every hunk was read.
 """
 
+import functools
 import json
+import os
 import pathlib
+import subprocess
 import sys
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
-import _identity
 import _panel
 
+# Names the GitHub login whose reviews are this skill's rounds; else gh's (`reviewer`).
+LOGIN_ENV = "REVIEW_PR_LOGIN"
 RECORD = "scope.json"
 REVIEWS = "reviews.jsonl"
 REVIEWS_RAW = "reviews_graphql.json"
@@ -285,21 +279,27 @@ def login_of(user):
     return user.get("login") if isinstance(user, dict) else user
 
 
-def reviewed(head, rows):
-    """Whether `head` is already reviewed: the newest submitted review by the bot's
-    login (_identity.is_bot) among the review `rows` (reviews.jsonl, or _publish.py's
-    REST rows) is on it. An edit changes neither its author nor its head."""
-    mine = [
-        r
-        for r in rows
-        if isinstance(r, dict) and _identity.is_bot(login_of(r.get("user")))
-        # submitted: a pending review has no submitted_at
-        and isinstance(r.get("submitted_at"), str)
-    ]
-    if not mine:
-        return False
-    newest = max(mine, key=lambda r: r["submitted_at"])
-    return bool(head) and newest.get("commit_id") == head
+@functools.lru_cache(maxsize=1)
+def gh_login():
+    """The login gh is authenticated as: the account Step 8 posts the card under."""
+    try:
+        out = subprocess.run(
+            ["gh", "api", "user", "--jq", ".login"],
+            capture_output=True,
+            text=True,
+            check=True,
+        ).stdout.strip()
+    except (OSError, subprocess.CalledProcessError) as exc:
+        raise ScopeError(f"gh cannot name the reviewer's login: {exc}") from exc
+    if not out:
+        raise ScopeError("gh named no login for the reviewer")
+    return out
+
+
+def reviewer():
+    """The GitHub login whose reviews are this skill's rounds: LOGIN_ENV when set,
+    else the one gh is logged in as (gh_login)."""
+    return os.environ.get(LOGIN_ENV, "").strip() or gh_login()
 
 
 def reviews(work):
@@ -368,9 +368,9 @@ def save_reviews(work):
 def unedited(review):
     """Whether GitHub says the review's body is the text it was submitted with: no
     `last_edited_at` and no `editor` (GraphQL's lastEditedAt and editor, both read by
-    fetch.sh). The author stays the bot's when a write-access user edits a review, so
-    only this says the body is still the bot's. A row without either field is not
-    known to be unedited."""
+    fetch.sh). The author stays the reviewer when a write-access user edits a review,
+    so only this says the body is still the one the gate wrote. A row without either
+    field is not known to be unedited."""
     return (
         "last_edited_at" in review
         and review["last_edited_at"] is None
@@ -397,14 +397,18 @@ def block(review, meta):
 
 def mine(meta, rows):
     """[(review, block or None)], oldest first, on a head other than this one: every
-    review by the login _publish.py posts under (_identity.is_bot), and no other."""
+    review by the reviewer's login (`reviewer`), and no other."""
     head = meta.get("headRefOid") or ""
+    if not rows:
+        return []
+    me = reviewer().casefold()
     out = []
     for review in rows:
         oid = review.get("commit_id")
         if not isinstance(oid, str) or not oid or oid == head:
             continue
-        if _identity.is_bot(login_of(review.get("user"))):
+        who = login_of(review.get("user"))
+        if isinstance(who, str) and who.casefold() == me:
             out.append((review, block(review, meta)))
     return out
 
@@ -426,7 +430,7 @@ def round_of(meta, rows, root):
         newest = posted[-1][0]
         why = "carries no" if unedited(newest) else "was edited, so it carries no"
         info["reset"] = (
-            f"the last review by {_identity.login()}, at {newest['commit_id'][:12]}, "
+            f"the last review by {reviewer()}, at {newest['commit_id'][:12]}, "
             f"{why} valid review-pr block, so no open finding is carried over"
         )
         return info
@@ -531,11 +535,12 @@ def record(work, root):
     meta = json.loads((work / "pr_meta.json").read_text(encoding="utf-8"))
     try:
         rows = reviews(work)
+        info, delta = round_of(meta, rows, root), None
     except ScopeError as exc:
-        # No round can be counted, nor a head known reviewed: the run stops here.
+        # No round can be counted (no list of reviews, or no login to read it by): the
+        # run stops here.
         print(f"Scope: unverified -- PR #{meta.get('number')}: {exc}", file=sys.stderr)
         return 3
-    info, delta = round_of(meta, rows, root), None
     if info["round"] > 1 and not info.get("gone") and not info.get("reset"):
         try:
             source, head = attr_source(root, meta), meta["headRefOid"]
@@ -558,7 +563,6 @@ def record(work, root):
     data = {
         "line": line,
         "whole": whole,
-        "reviewed": reviewed(meta.get("headRefOid"), rows),
         "round": info,
         "delta": delta,
         # The PR's files as git names them (None when git could not say): the one list
@@ -596,7 +600,7 @@ def record(work, root):
 def head_images(work, dest):
     """Write each of scope.json's files at the PR's head (every status but git's `D`, a
     rename by its destination) under `dest`, as the blob git holds: no attribute, filter
-    or config of the PR's or the runner's converts it, and a symbolic link is a file
+    or config of the PR's or the checkout's converts it, and a symbolic link is a file
     holding its target. A path the head tree holds no blob at fails (ScopeError); a
     submodule is passed over. Exit 1 when git could not name the files."""
     kept = json.loads((pathlib.Path(work) / RECORD).read_text(encoding="utf-8"))
@@ -619,14 +623,12 @@ def head_images(work, dest):
 
 def inline_lines(comments):
     """comments.txt's lines for the PR's inline comments (the REST API's rows): each one
-    with a body, but a bot's. A bot is GitHub's `user.type` Bot, or the login this run
-    posts under (_identity.is_bot, compared as GitHub compares logins): the bot's token
-    is a user account's, so its own inline comments are type User."""
+    with a body, but a bot's (GitHub's `user.type` Bot)."""
     out = []
     for c in comments:
         user = c.get("user") or {}
         body = (c.get("body") or "").strip()
-        if not body or user.get("type") == "Bot" or _identity.is_bot(user.get("login")):
+        if not body or user.get("type") == "Bot":
             continue
         line = c.get("line") or c.get("original_line") or ""
         out.append(f"[INLINE {user.get('login', '')}] {c.get('path', '')}:{line}")

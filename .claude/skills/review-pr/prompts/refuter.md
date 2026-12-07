@@ -9,11 +9,10 @@ holds everything you read: `union.jsonl` (every finder's findings, each with its
 `rules.txt` and `rules_expanded.txt`, `merge-target/` (the base-side worktree) and `head/`
 (the PR head file tree), plus `{{PROJ}}/REVIEW.md`.
 
-**Do NOT read** anything else under the run's directory -- the `finder-*/` directories, any
+**Do NOT read** anything else under the run's directory -- `findings.jsonl`, any
 `steps.json` or `card.json`, or another seat under `seats/`: those are the finders'
 reasoning or other votes, and reading them destroys your independence. Do not write
-anywhere but your own `ballot.jsonl` (your seat is the one place the bot lets you
-write).
+anywhere but your own `ballot.jsonl`.
 
 ---
 

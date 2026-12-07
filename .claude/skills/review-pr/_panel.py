@@ -42,10 +42,9 @@ files exist; the hidden block of a posted review is the text after its one fixed
 marker.
 
 What the agents wrote is read through read_bytes: never through a link, only a regular
-file, at most MAX_FILE bytes. Each agent may write only its own directory (_run_lib.sh
-agent_args), so the run's facts (scope.json, rules.json,
-pr_meta.json, prior.jsonl, written before any agent ran), union.jsonl and the seats of
-the others are this module's and the script's alone.
+file, at most MAX_FILE bytes. The run's facts (scope.json, rules.json, pr_meta.json,
+prior.jsonl, written by fetch.sh before any review step), union.jsonl and the seats are
+this module's and fetch.sh's; a reader writes only its own seat.
 
 `union` reads each finder once: one whose card.json or steps.json is unreadable or
 incomplete is dropped and the Panel line says so; a bad finding line is rejected alone.
@@ -69,24 +68,19 @@ carried, not posted again, at the highest of its own severity and the repeats'. 
 are unique: `union` and `gate` refuse a union in which two findings share one. The
 card lists the open ones apart from the new findings,
 counted in the Review line by their severity, and the hidden block holds them for the
-next round. It writes verdict.json (what _publish.py posts), with
+next round. It writes verdict.json, with
 the Scope line scope.json recorded, and renders card.md from it, every model field
 a code span (code).
 """
 
 import collections
-import contextlib
 import json
 import os
 import pathlib
 import re
-import secrets
 import stat
 import subprocess
 import sys
-
-sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-import _identity
 
 SEVERITY = {"red": "🔴", "warn": "⚠️", "nit": "📝", "pre-existing": "📝 Pre-existing:"}
 # Least to most severe: a tie between severities goes to the lower one.
@@ -137,7 +131,7 @@ CARRIED = ("id", "file", "side", "line", "sev", "class", "problem")
 CARRY_PROBLEM = 300
 # GitHub refuses a review body over 65536 characters, and with it the whole review.
 BODY_CAP = 60000
-# What of BODY_CAP the lines saying what was cut may take (_publish.capped).
+# What of BODY_CAP the lines saying what was cut may take.
 NOTE_RESERVE = 2000
 # What the vote makes of an open finding of the last round, by its own outcome.
 PRIOR_OUTCOME = {"posted": "open", "killed": "closed", "held": "undecided"}
@@ -273,19 +267,6 @@ def git_stdio():
     a UnicodeEncodeError."""
     for stream in (sys.stdout, sys.stderr):
         stream.reconfigure(errors="surrogateescape")
-
-
-@contextlib.contextmanager
-def commands_stopped():
-    """While open, nothing printed is a workflow command: GitHub's ::stop-commands::
-    and the random token that resumes them, for output that quotes the PR or an agent
-    (_run_lib.sh's log_untrusted, for a file)."""
-    token = secrets.token_hex(16)
-    print(f"::stop-commands::{token}", flush=True)
-    try:
-        yield
-    finally:
-        print(f"::{token}::", flush=True)
 
 
 def short(value, limit):
@@ -629,11 +610,6 @@ def verdict_of(rnd, card, findings, held, priors, notes, carry, rejected=()):
     }
 
 
-def marker(pr, head):
-    """The line the bot writes in a review it posts, for a reader; nothing reads it."""
-    return f"{_identity.login()} review pr={pr} head={head}"
-
-
 def head_lines(v):
     """The top of a review body: the Review line, what the PR does, Coverage, Scope,
     Validation and the notes. Never cut."""
@@ -643,14 +619,13 @@ def head_lines(v):
 
 def uncuttable(v):
     """The end of a review body no cut may drop: the findings still open from an earlier
-    round, those closed this round, the marker and the hidden block the next round reads.
-    The gate budgets it with head_lines; _publish.build_body ends every body with it."""
+    round, those closed this round and the hidden block the next round reads. The gate
+    budgets it with head_lines."""
     parts = []
     if v.get("still_open"):
         parts.append("\n".join([STILL_OPEN, *v["still_open"]]))
     if v.get("closed"):
         parts.append("\n".join([CLOSED, *v["closed"]]))
-    parts.append(f"<!-- {marker(v['pr'], v['head'])} -->")
     if v.get("carry"):
         # Last, so the next round finds it after its one marker (carried).
         parts.append(carry_line(v["carry"]))

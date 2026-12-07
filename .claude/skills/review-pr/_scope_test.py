@@ -28,6 +28,12 @@ ENV = dict(
 MOVED = "".join(f"line {i}\n" for i in range(40))
 
 
+@pytest.fixture(autouse=True)
+def reviewer_login(monkeypatch):
+    """The reviewer's login is named, so no test asks gh for it."""
+    monkeypatch.setenv(_scope.LOGIN_ENV, "me")
+
+
 # What GitHub's pulls/N/files says for the head the fixture builds.
 def run(root, *args):
     return subprocess.run(
@@ -50,7 +56,6 @@ def commit(root, files, gone=()):
 
 @pytest.fixture
 def pr(tmp_path, monkeypatch):
-    monkeypatch.setenv("ATOM_BOT_LOGIN", "aiter-bot")
     root, work = tmp_path / "repo", tmp_path / "work"
     root.mkdir()
     work.mkdir()
@@ -116,7 +121,6 @@ def test_scope_json_carries_gits_file_list(pr):
     }
     meta = json.loads((work / "pr_meta.json").read_text(encoding="utf-8"))
     assert kept["head"] == meta["headRefOid"] and kept["merge_base"]
-    assert kept["reviewed"] is False
     # A head git does not have: unverified, and no file list.
     meta["headRefOid"] = "f" * 40
     (work / "pr_meta.json").write_text(json.dumps(meta), encoding="utf-8")
@@ -124,37 +128,6 @@ def test_scope_json_carries_gits_file_list(pr):
     assert whole is False and line.startswith("Scope: unverified")
     kept = json.loads((work / _scope.RECORD).read_text(encoding="utf-8"))
     assert kept["files"] is None and kept["head"] is None
-
-
-def test_scope_json_says_a_head_is_already_reviewed_only_when_the_newest_is_on_it(pr):
-    """fetch.sh decides it once, before any agent runs: the bot's newest submitted
-    review on this head is a head already reviewed; an older one on it, with a newer
-    one elsewhere (the PR came back to it), is not -- that round is reviewed."""
-    root, work = pr
-    meta = json.loads((work / "pr_meta.json").read_text(encoding="utf-8"))
-    here, other = meta["headRefOid"], "c" * 40
-    post(
-        work,
-        bot(other, [], at="2026-12-01T00:00:00Z"),
-        bot(here, [], at="2026-12-02T00:00:00Z"),
-    )
-    scope(root, work)
-    assert json.loads((work / _scope.RECORD).read_text())["reviewed"] is True
-    post(
-        work,
-        bot(here, [], at="2026-12-01T00:00:00Z"),
-        bot(other, [], at="2026-12-02T00:00:00Z"),
-    )
-    scope(root, work)
-    assert json.loads((work / _scope.RECORD).read_text())["reviewed"] is False
-    # Someone else's review on this head, newer than the bot's elsewhere: not the bot's.
-    post(
-        work,
-        bot(other, [], at="2026-12-01T00:00:00Z"),
-        review(here, "x", user="maint", at="2026-12-03T00:00:00Z"),
-    )
-    scope(root, work)
-    assert json.loads((work / _scope.RECORD).read_text())["reviewed"] is False
 
 
 def test_changes_reads_raw_and_numstat_records_of_one_diff():
@@ -212,7 +185,6 @@ def test_type_changes_and_a_mode_change_are_whole_under_any_config(
     change: git's list (status T, counts from one record), pr.diff as fetch.sh makes it
     (_scope.pr_diff) read back by git apply, and GitHub's rows agree, under a hostile
     diff.* / core.* config in the clone or the global file."""
-    monkeypatch.setenv("ATOM_BOT_LOGIN", "aiter-bot")
     root, work = tmp_path / "repo", tmp_path / "work"
     root.mkdir()
     work.mkdir()
@@ -284,7 +256,7 @@ def test_a_rounds_delta_names_a_rename_by_both_paths_under_any_config(pr, rename
     assert got == {"a.py", "gone.py", "logo.bin", "moved.txt", "new.py", "old.txt"}
 
 
-def review(head, body, user="aiter-bot", at="2026-12-01T00:00:00Z"):
+def review(head, body, user="me", at="2026-12-01T00:00:00Z"):
     """A row of reviews.jsonl as fetch.sh saves it from GraphQL, never edited."""
     return {
         "user": user,
@@ -296,7 +268,7 @@ def review(head, body, user="aiter-bot", at="2026-12-01T00:00:00Z"):
     }
 
 
-def bot(head, ids, at="2026-12-01T00:00:00Z", user="aiter-bot", rnd=1):
+def posted(head, ids, at="2026-12-01T00:00:00Z", user="me", rnd=1):
     """A review this skill posted at `head`, its block round `rnd` carrying `ids` open."""
     carry = {
         "v": 1,
@@ -319,7 +291,7 @@ def rebased(root, work):
     old, base = meta["headRefOid"], meta["baseRefOid"]
     head = commit(root, {"a.py": "x = 3\n"})
     (work / "pr.diff").write_bytes(run(root, "diff", "-M", base, head))
-    post(work, bot(old, ["r1.1.1"]))
+    post(work, posted(old, ["r1.1.1"]))
     meta.update(headRefOid=head)
     (work / "pr_meta.json").write_text(json.dumps(meta), encoding="utf-8")
     return old, head
@@ -341,19 +313,18 @@ def test_a_later_head_is_a_delta_round_with_its_range_diff(pr):
 
 
 def test_only_this_skills_own_reviews_are_rounds(pr):
-    """Not the author, not another account carrying a block, not another login in
-    the bot's past names, not a review without a block, not this head, and one head once.
-    """
+    """Not the author, not another account carrying a block, not a review without a
+    block, not this head, and one head once."""
     root, work = pr
     meta = json.loads((work / "pr_meta.json").read_text(encoding="utf-8"))
     b, c, d = "b" * 40, "c" * 40, "d" * 40
     rows = [
         review(b, "x", user="dev"),
-        bot(b, ["r1.1.9"], user="maint", at="2026-12-01T01:00:00Z"),
-        bot(c, ["r1.1.8"], user="rocm-atom-bot", at="2026-12-01T02:00:00Z"),
-        bot(d, ["r1.1.1"], at="2026-12-01T03:00:00Z"),
-        bot(d, ["r1.1.1"], at="2026-12-01T04:00:00Z"),
-        bot(meta["headRefOid"], ["r2.1.1"], at="2026-12-01T05:00:00Z"),
+        posted(b, ["r1.1.9"], user="maint", at="2026-12-01T01:00:00Z"),
+        posted(c, ["r1.1.8"], user="other", at="2026-12-01T02:00:00Z"),
+        posted(d, ["r1.1.1"], at="2026-12-01T03:00:00Z"),
+        posted(d, ["r1.1.1"], at="2026-12-01T04:00:00Z"),
+        posted(meta["headRefOid"], ["r2.1.1"], at="2026-12-01T05:00:00Z"),
     ]
     info = _scope.round_of(meta, rows, root)
     assert info["round"] == 2 and info["old_head"] == d
@@ -362,30 +333,33 @@ def test_only_this_skills_own_reviews_are_rounds(pr):
 
 def test_a_maintainers_review_with_a_forged_block_is_not_a_round(pr):
     """A block is text anyone can type: a member's review carrying a valid one, newer
-    than the bot's, neither adds a round nor replaces the open findings the bot
-    carried -- nor empties them."""
+    than the reviewer's, neither adds a round nor replaces the open findings the
+    reviewer carried -- nor empties them."""
     root, work = pr
     meta = json.loads((work / "pr_meta.json").read_text(encoding="utf-8"))
     b, c = "b" * 40, "c" * 40
-    rows = [bot(b, ["r1.1.1"]), bot(c, [], at="2026-12-01T01:00:00Z", user="maint")]
+    rows = [
+        posted(b, ["r1.1.1"]),
+        posted(c, [], at="2026-12-01T01:00:00Z", user="maint"),
+    ]
     info = _scope.round_of(meta, rows, root)
     assert info["round"] == 2 and info["old_head"] == b and "reset" not in info
     assert _scope.prior_open(meta, rows) == [{"id": "r1.1.1"}]
 
 
-def test_the_login_the_bot_posts_as_is_the_one_trusted(pr, monkeypatch):
+def test_the_reviewers_own_login_is_the_one_trusted(pr, monkeypatch):
     root, work = pr
     meta = json.loads((work / "pr_meta.json").read_text(encoding="utf-8"))
-    rows = [bot("b" * 40, ["r1.1.1"]), bot("c" * 40, ["r1.1.2"], user="new-bot")]
-    monkeypatch.setenv("ATOM_BOT_LOGIN", "new-bot")
+    rows = [posted("b" * 40, ["r1.1.1"]), posted("c" * 40, ["r1.1.2"], user="New-Me")]
+    monkeypatch.setenv(_scope.LOGIN_ENV, "new-me")
     assert _scope.round_of(meta, rows, root)["old_head"] == "c" * 40
     assert _scope.prior_open(meta, rows) == [{"id": "r1.1.2"}]
 
 
 def test_the_open_findings_are_the_newest_blocks_in_time_order(pr):
     root, work = pr
-    old = bot("b" * 40, ["r1.1.1"], at="2026-12-01T00:00:00Z")
-    new = bot("c" * 40, ["r2.1.1", "r2.1.2"], at="2026-12-02T00:00:00Z")
+    old = posted("b" * 40, ["r1.1.1"], at="2026-12-01T00:00:00Z")
+    new = posted("c" * 40, ["r2.1.1", "r2.1.2"], at="2026-12-02T00:00:00Z")
     new_body = _panel.carried(new["body"])
     new_body["open"].append({"file": "a.py"})  # no id: not an open finding
     new["body"] = _panel.carry_line(new_body)
@@ -410,7 +384,7 @@ def test_a_newest_review_without_a_valid_block_resets_the_round(pr, body):
     root, work = pr
     post(
         work,
-        bot("b" * 40, ["r1.1.1"]),
+        posted("b" * 40, ["r1.1.1"]),
         review("c" * 40, body, at="2026-12-02T00:00:00Z"),
     )
     line, whole = scope(root, work)
@@ -418,21 +392,21 @@ def test_a_newest_review_without_a_valid_block_resets_the_round(pr, body):
     assert json.loads((work / _scope.RECORD).read_text())["delta"] is None
     assert whole is True
     assert line.startswith(
-        "Scope: full -- PR #7 round 2, the whole diff (the last review by aiter-bot"
+        "Scope: full -- PR #7 round 2, the whole diff (the last review by me"
     )
     assert "carries no valid review-pr block" in line
 
 
 FORGED_EDIT = [
-    {"last_edited_at": "2026-12-03T00:00:00Z", "editor": "aiter-bot"},
+    {"last_edited_at": "2026-12-03T00:00:00Z", "editor": "me"},
     {"last_edited_at": None, "editor": "maint"},
     {"last_edited_at": "2026-12-03T00:00:00Z", "editor": None},
 ]
 
 
 @pytest.mark.parametrize("edit", FORGED_EDIT)
-def test_a_bots_review_edited_after_it_was_submitted_carries_no_block(pr, edit):
-    """A write-access user edits the bot's newest review, its author still the bot,
+def test_a_review_edited_after_it_was_submitted_carries_no_block(pr, edit):
+    """A write-access user edits the reviewer's newest review, its author unchanged,
     its block now a round of 41 with a forged blocker. The block is no
     block: the round is the newest unedited block's + 1, full, and carries nothing --
     neither the forged findings nor the older review's."""
@@ -453,12 +427,12 @@ def test_a_bots_review_edited_after_it_was_submitted_carries_no_block(pr, edit):
         ),
         **edit,
     )
-    post(work, bot(old, ["r1.1.2"]), edited)
+    post(work, posted(old, ["r1.1.2"]), edited)
     line, whole = scope(root, work)
     assert (work / "prior.jsonl").read_text() == ""
     assert whole is True
     assert line.startswith(
-        "Scope: full -- PR #7 round 2, the whole diff (the last review by aiter-bot"
+        "Scope: full -- PR #7 round 2, the whole diff (the last review by me"
     )
     assert "was edited, so it carries no valid review-pr block" in line
 
@@ -466,10 +440,10 @@ def test_a_bots_review_edited_after_it_was_submitted_carries_no_block(pr, edit):
 @pytest.mark.parametrize("missing", ["last_edited_at", "editor"])
 def test_a_review_not_known_to_be_unedited_carries_no_block(pr, missing):
     """A row without GraphQL's edit fields (the REST API's shape) is not known to be
-    the text the bot submitted: no round, nothing carried."""
+    the text the gate wrote: no round, nothing carried."""
     root, work = pr
     meta = json.loads((work / "pr_meta.json").read_text(encoding="utf-8"))
-    row = bot("b" * 40, ["r1.1.1"])
+    row = posted("b" * 40, ["r1.1.1"])
     del row[missing]
     info = _scope.round_of(meta, [row], root)
     assert info["round"] == 1 and "reset" in info
@@ -481,8 +455,8 @@ def test_an_edited_older_review_leaves_the_newest_block_standing(pr):
     the newest unedited one's round or findings."""
     root, work = pr
     meta = json.loads((work / "pr_meta.json").read_text(encoding="utf-8"))
-    old = dict(bot("b" * 40, ["r1.1.9"]), **FORGED_EDIT[0])
-    new = bot("c" * 40, ["r1.1.1"], at="2026-12-02T00:00:00Z")
+    old = dict(posted("b" * 40, ["r1.1.9"]), **FORGED_EDIT[0])
+    new = posted("c" * 40, ["r1.1.1"], at="2026-12-02T00:00:00Z")
     info = _scope.round_of(meta, [old, new], root)
     assert info["round"] == 2 and info["old_head"] == "c" * 40 and "reset" not in info
     assert _scope.prior_open(meta, [old, new]) == [{"id": "r1.1.1"}]
@@ -490,7 +464,7 @@ def test_an_edited_older_review_leaves_the_newest_block_standing(pr):
 
 def test_a_last_reviewed_head_that_is_gone_makes_a_full_round(pr):
     root, work = pr
-    post(work, bot("e" * 40, ["r1.1.1"]))
+    post(work, posted("e" * 40, ["r1.1.1"]))
     line, whole = scope(root, work)
     assert whole is True
     assert line.startswith(
@@ -500,42 +474,27 @@ def test_a_last_reviewed_head_that_is_gone_makes_a_full_round(pr):
 
 
 def test_the_round_is_the_carried_blocks_plus_one_even_at_a_head_seen_before(pr):
-    """H1 was round 1, H2 round 2; the PR goes back to H1. H1 is not already reviewed
-    (the bot's newest review is H2's: _scope.reviewed, the rule publish asks too), so
-    the round runs and is posted. The round is 3, read from H2's block, so no new id
+    """H1 was round 1, H2 round 2; the PR goes back to H1. The round is 3, read from
+    H2's block, so no new id
     r3.* is an id H2 carried (r2.*), and the delta runs from H2, the head that block
     was posted on."""
     root, work = pr
     meta = json.loads((work / "pr_meta.json").read_text(encoding="utf-8"))
     h1, h2 = meta["headRefOid"], "c" * 40
     rows = [
-        bot(h1, ["r1.1.1"]),
-        bot(h2, ["r2.1.1"], at="2026-12-02T00:00:00Z", rnd=2),
+        posted(h1, ["r1.1.1"]),
+        posted(h2, ["r2.1.1"], at="2026-12-02T00:00:00Z", rnd=2),
     ]
-    assert _scope.reviewed(h1, rows) is False
     info = _scope.round_of(meta, rows, root)
     assert info["round"] == 3 and info["old_head"] == h2
     assert _scope.prior_open(meta, rows) == [{"id": "r2.1.1"}]
-
-
-def test_already_reviewed_reads_the_newest_by_submitted_at_not_the_last_row():
-    """_publish.py hands reviewed() the REST API's rows, in whatever order they come:
-    the newest is the one submitted last, wherever its row stands."""
-    h1, h2 = "b" * 40, "c" * 40
-    rows = [
-        review(h2, "x", at="2026-12-03T00:00:00Z"),
-        review(h1, "x", at="2026-12-01T00:00:00Z"),
-    ]
-    assert _scope.reviewed(h2, rows) is True
-    assert _scope.reviewed(h1, rows) is False
-    assert _scope.reviewed(h1, rows[::-1]) is False
 
 
 @pytest.mark.parametrize("rnd", [0, -1, True, "2", None])
 def test_a_block_whose_round_is_not_a_round_is_no_block(pr, rnd):
     root, work = pr
     meta = json.loads((work / "pr_meta.json").read_text(encoding="utf-8"))
-    rows = [bot("b" * 40, ["r1.1.1"], rnd=rnd)]
+    rows = [posted("b" * 40, ["r1.1.1"], rnd=rnd)]
     info = _scope.round_of(meta, rows, root)
     assert info["round"] == 1 and "reset" in info
     assert _scope.prior_open(meta, rows) == []
@@ -681,7 +640,7 @@ def test_every_attribute_sensitive_git_call_of_a_round_reads_the_merge_base(
 
 @pytest.mark.parametrize(
     "text",
-    [None, '{"user": "aiter-bot"}\n{not json\n', '{"user": "aiter-bot"}\n[1]\n'],
+    [None, '{"user": "me"}\n{not json\n', '{"user": "me"}\n[1]\n'],
     ids=["missing", "malformed", "not-a-review"],
 )
 def test_a_review_list_that_cannot_be_read_stops_the_run(pr, text):
@@ -749,8 +708,8 @@ def test_rows_from_graphql_keeps_edits_and_deleted_authors():
     lastEditedAt set), and one by a deleted account (author null)."""
     raw = json.dumps(
         [
-            page([node(1, "aiter-bot", "2026-12-02T00:00:00Z", "maint")], True),
-            page([node(2, "aiter-bot", "2026-12-03T00:00:00Z"), node(3, None)], False),
+            page([node(1, "me", "2026-12-02T00:00:00Z", "maint")], True),
+            page([node(2, "me", "2026-12-03T00:00:00Z"), node(3, None)], False),
         ]
     )
     rows = _scope.rows_from_graphql(raw)
@@ -768,7 +727,7 @@ def test_rows_from_graphql_refuses_a_cut_or_foreign_output():
     cut = json.dumps(pages[:2], separators=(",", ":"))
     unslurped = "".join(json.dumps(p, separators=(",", ":")) for p in pages)
     last = json.dumps(pages[-1])
-    unsaid = page([node(1, "aiter-bot")], None)
+    unsaid = page([node(1, "me")], None)
     unsaid_info = unsaid["data"]["repository"]["pullRequest"]["reviews"]["pageInfo"]
     null_last = json.dumps([unsaid])
     del unsaid_info["hasNextPage"]
@@ -797,20 +756,22 @@ def test_fetch_saves_reviews_jsonl_from_the_raw_pages(tmp_path):
     assert _scope.main(["reviews", str(tmp_path)]) == 3
 
 
-def test_inline_comments_leave_out_the_runs_own_and_githubs_bots(tmp_path, monkeypatch):
-    """The bot's token is a user account's, so its own inline comments are
-    `type: User`. Left out: the run's
-    own login (any case, as GitHub compares logins) and GitHub's Bot accounts; a
-    human's is kept."""
-    monkeypatch.setenv("ATOM_BOT_LOGIN", "atom-bot")
+def test_inline_comments_leave_out_githubs_bots(tmp_path):
+    """GitHub's Bot accounts' inline comments are left out; a human's are kept, the
+    reviewer's own included."""
     rows = [
-        {"user": {"login": "Atom-Bot", "type": "User"}, "body": "mine", "path": "a.py"},
+        {"user": {"login": "me", "type": "User"}, "body": "mine", "path": "a.py"},
         {"user": {"login": "copilot", "type": "Bot"}, "body": "bot", "path": "a.py"},
         {"user": {"login": "maint", "type": "User"}, "body": "fix", "path": "b.py"},
     ]
     rows[2]["line"] = 7
     (tmp_path / "review_comments.json").write_text(json.dumps(rows), encoding="utf-8")
-    assert _scope.inline_lines(rows) == ["[INLINE maint] b.py:7", "  fix"]
+    assert _scope.inline_lines(rows) == [
+        "[INLINE me] a.py:",
+        "  mine",
+        "[INLINE maint] b.py:7",
+        "  fix",
+    ]
     assert _scope.main(["inline", str(tmp_path)]) == 0
     (tmp_path / "review_comments.json").write_text("{x", encoding="utf-8")
     assert _scope.main(["inline", str(tmp_path)]) == 3

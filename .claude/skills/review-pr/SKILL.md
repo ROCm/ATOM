@@ -54,10 +54,11 @@ only when no product file changes (prose, tests, build/CI only); Standard otherw
 reads every changed file whole, not its hunks.
 
 **Round** is on the Scope line in `scope.json`. `_scope.py` counts it from the GraphQL
-reviews (`reviews.jsonl`) of the bot's login alone: one more than the `round` in the
-newest of them carrying a valid hidden block (1 when none does). No other review is a
-round, a card a maintainer posts by hand included. The last round's open findings are in
-`prior.jsonl`, read from the bot's newest review's block.
+reviews (`reviews.jsonl`) of your own login alone (`REVIEW_PR_LOGIN`, else the account
+`gh` is logged in as, the one Step 8 posts under): one more than the `round` in the
+newest of them carrying a valid hidden block (1 when none does). No other account's
+review is a round. The last round's open findings are in `prior.jsonl`, read from your
+newest review's block.
 - Round 1, a round whose last reviewed head is gone, or one whose newest review lost its
   block or was edited (an edited review carries no block and is no round; the Scope line
   says so; review it at Deep): review the whole diff, and name each bug's class (K8) so
@@ -352,7 +353,7 @@ or an open finding in `prior.jsonl`. When every reader has exited, the gate is t
 the seats you made and reads each ballot once. A majority of those seats
 decides: posted at the severity most of them gave, killed, or folded into the posted
 finding it duplicates; short of a majority it is held back, never posted, so with no
-reader nothing is posted. The bot runs one reader.
+reader nothing is posted.
 
 ---
 
@@ -388,11 +389,8 @@ finding from the ballots of the seats named, and writes `verdict.json` and `card
 the Scope line `fetch.sh` recorded; green only when the seats voted and the scope is
 whole (GitHub's file list, git's diff and your `pr.diff` agree at the head).
 
-**Who is trusted.** By hand, this is your Claude Code session; the gate checks types,
-places and the vote, not intent. The bot (`run_one.sh`) runs every finder and reader
-with Claude Code's own permissions (`_run_lib.sh` `agent_args`): it reads code within
-its working directories alone, runs Claude Code's read-only commands, fetches GitHub's
-public API, and edits its own directory alone; no hook runs.
+**Who is trusted.** Your Claude Code session; the gate checks types, places and the
+vote, not intent.
 
 **Output rules (strictly enforced):**
 - Run Steps 1–7 internally. Do NOT narrate steps, do NOT show checklists, do NOT show which rules fired.

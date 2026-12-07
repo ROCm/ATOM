@@ -1,7 +1,6 @@
 #!/usr/bin/env bash
 # Substitute the placeholders in prompts/<template>.md with this run's actual values, to stdout.
-#   render.sh worker <WORK>                 (the finder)
-#   VOTER=<name> render.sh refuter <WORK>   (the verifier)
+#   VOTER=<name> render.sh refuter <WORK>   (a Step 7.7 reader, in its seat)
 # PR number and title are read from <WORK>/pr_meta.json, not typed by hand (hand entry errs).
 set -euo pipefail
 T="${1:?usage: render.sh <template> <WORK_DIR>}"
@@ -23,7 +22,7 @@ vals={
  'WORK':  W,
  'PROJ':  P,
  'SKILL': os.path.join(P,'.claude','skills','review-pr'),
- # run_one.sh's panel: the verifier's ballot name.
+ # The reader's seat name (SKILL.md Step 7.7).
  'VOTER': os.environ.get('VOTER', ''),
 }
 if not vals['PR']:    sys.exit('no PR number in pr_meta.json')

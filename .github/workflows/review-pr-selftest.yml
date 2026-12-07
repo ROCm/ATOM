@@ -1,12 +1,12 @@
-# The review bot's own tests: pure logic, no GPU, no self-hosted box.
-name: atom-review-bot selftest
+# The review-pr skill's own tests: pure logic, no GPU, no self-hosted runner.
+name: review-pr selftest
 
 on:
   pull_request:
     paths:
       - '.claude/skills/review-pr/**'
       - '.claude/skills/validate-atom-pr/**'
-      - '.github/workflows/atom-review-bot*.yml'
+      - '.github/workflows/review-pr-selftest.yml'
       - 'REVIEW.md'
       # The review depth reads review-depth=data from it (_atom_triage.py is_data).
       - '.gitattributes'
@@ -15,7 +15,7 @@ on:
     paths:
       - '.claude/skills/review-pr/**'
       - '.claude/skills/validate-atom-pr/**'
-      - '.github/workflows/atom-review-bot*.yml'
+      - '.github/workflows/review-pr-selftest.yml'
       - 'REVIEW.md'
       # The review depth reads review-depth=data from it (_atom_triage.py is_data).
       - '.gitattributes'
@@ -39,9 +39,6 @@ jobs:
 
       - name: Install test deps
         run: python3 -m pip install --quiet pytest jsonschema pyyaml
-
-      - name: The panel, driven through run_one.sh's own functions
-        run: bash .claude/skills/review-pr/_panel_test.sh .claude/skills/review-pr
 
       - name: fetch.sh against a local "GitHub"
         run: bash .claude/skills/review-pr/_livefetch_test.sh .claude/skills/review-pr

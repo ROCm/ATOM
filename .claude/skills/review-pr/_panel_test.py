@@ -764,9 +764,7 @@ def big_priors(n):
 def test_sixteen_large_open_findings_fit_the_review_body(work):
     """An open finding is carried, and listed, in a bounded form: its problem cut to
     CARRY_PROBLEM characters. Sixteen of the longest a field may be still make a
-    review GitHub takes, under _publish.py's BODY_CAP, with nothing to cut from it."""
-    import _publish
-
+    review GitHub takes: card.md, the body Step 8 posts, under BODY_CAP."""
     priors = big_priors(16)
     scope(work, 2, prior=priors)
     no_findings(work, {p["id"]: "still_open" for p in priors})
@@ -777,7 +775,7 @@ def test_sixteen_large_open_findings_fit_the_review_body(work):
     assert all(
         len(f["problem"]) <= _panel.CARRY_PROBLEM + 1 for f in v["carry"]["open"]
     )
-    body = _publish.payload("7", v)["body"]
+    body = (work / "card.md").read_text(encoding="utf-8")
     assert len(body) <= _panel.BODY_CAP
     assert [f["id"] for f in _panel.carried(body)["open"]] == sorted(
         p["id"] for p in priors
@@ -1527,7 +1525,7 @@ def test_a_place_is_a_code_span_its_backticks_cannot_close():
 
 
 def test_a_seat_nobody_launched_has_no_vote(work):
-    """The seats are the ones run_one.sh names on the gate's command line, never a
+    """The seats are the ones named on the gate's command line, never a
     listing of WORK/seats."""
     _panel.union(
         work, "", [finder(work, "finder-1", [finding("a.py", 1, "red", "K3")])]

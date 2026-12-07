@@ -9,8 +9,8 @@ set -euo pipefail
 . "$(dirname "${BASH_SOURCE[0]}")/_fetch_lib.sh"   # merge_base_diff, attr_source, applies_check, ...
 
 # Per-invocation scratch dir, so two reviews running at once never share a pr.diff. The
-# caller may make it and name it (REVIEW_WORK, a directory it just made: run_one.sh), so it
-# knows where the run is without reading this script's output; else it is made here.
+# caller may make it and name it (REVIEW_WORK, a directory it just made: SKILL.md Step 1),
+# so it knows where the run is without reading this script's output; else it is made here.
 if [ -n "${REVIEW_WORK:-}" ]; then
   WORK="$REVIEW_WORK"
   [ -d "$WORK" ] || { echo "REVIEW_WORK=$WORK is not a directory" >&2; exit 1; }
@@ -72,8 +72,8 @@ fi
 linked_issue > "$WORK/pr_issue.json" 2>/dev/null || true
 [ -s "$WORK/pr_issue.json" ] || rm -f "$WORK/pr_issue.json"
 
-# Prior reviewer comments (top-level), and below the inline ones: comments.txt, where a
-# headless finder reads them (it never sees this script's output).
+# Prior reviewer comments (top-level), and below the inline ones: comments.txt, where
+# the reviewer and each reader's seat read them.
 python3 -c "
 import json,sys
 d = json.load(sys.stdin)
@@ -111,7 +111,7 @@ print("\n".join(sorted({o for o in oids if o})))' "$WORK/pr_meta.json" "$WORK/re
 merge_base_diff
 python3 "$SKILLS_ROOT/review-pr/_scope.py" record "$WORK" "$PROJECT_ROOT"
 # The head's CI runs (ci/runs.json) and each failed run's failed-step log (ci/failed-<id>.log,
-# its last 200 kB), for K5: the agents hold no GitHub token, so the runner's gh fetches them.
+# its last 200 kB), for K5, so the readers in their seats read them without gh.
 mkdir -p "$WORK/ci"
 if gh run list --repo "$REPO" --commit "$HEAD_SHA" --limit 100 \
      --json databaseId,workflowName,name,status,conclusion,url > "$WORK/ci/runs.json"; then
@@ -133,7 +133,7 @@ inline_comments
 
 # How a finding can be confirmed on this repo, so an action clause can name a check
 # instead of ending at "worth checking": ATOM's own debugging skills, with the trap each
-# documents. Into how_to_confirm.txt, where a headless finder reads it.
+# documents. Into how_to_confirm.txt.
 cat > "$WORK/how_to_confirm.txt" <<'CONFIRM'
 [HOW TO CONFIRM A FINDING] ATOM's own debugging skills, with the trap each documents:
   wrong numbers (NaN, bad logits)  -> .claude/skills/dump-bisect-debug
@@ -182,7 +182,7 @@ applies_check | tee "$WORK/applies.txt"
 # adds resolved in the merged tree (triage_artifacts).
 triage_artifacts
 
-# Day-old worktrees are finished reviews; drop them. Scoped to the runner's scratch base
+# Day-old worktrees are finished reviews; drop them. Scoped to the scratch base
 # (${TMPDIR:-/tmp}) so a user worktree merely named review-pr-* elsewhere is never removed.
 git -C "$PROJECT_ROOT" worktree list --porcelain 2>/dev/null \
   | sed -n "s|^worktree \(${TMPDIR:-/tmp}/review-pr-.*\)\$|\1|p" \

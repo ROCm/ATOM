@@ -54,7 +54,7 @@ merge_base_diff() {  # reads WORK PROJECT_ROOT SKILLS_ROOT; writes $WORK/pr.diff
 # and the merge drivers come from the merge base's .gitattributes (git_attr), never the
 # checkout's (a PR's own `merge=union` there would make a conflicting head merge cleanly):
 # a binary file, a rename or the checkout this runs in cannot change it. No attribute source is no answer. The fact goes to
-# applies.json (run_one.sh and the reviewer read it there), with the merged tree git wrote
+# applies.json (the reviewer reads it there), with the merged tree git wrote
 # when the merge is
 # clean (`merged_tree`, the first field of its -z output: triage.py symbols resolves
 # the PR's imports in it); its words, printed, are applies.txt.
@@ -110,7 +110,7 @@ print(json.dumps(facts))' "$BASE_SHA" "$HEAD_SHA" "$rc" "${MERGE_SHA:-}" "$merge
 # The PR's files as they are at its head, under $WORK/head, for the agents to read: each
 # the blob git holds (_scope.py head-images), written whole, so a tree is never rebuilt
 # path by path from a list that also holds what the head deleted, nothing the PR's
-# .gitattributes or the runner's config says converts it, and a symbolic link is a file
+# .gitattributes or the checkout's config says converts it, and a symbolic link is a file
 # holding its target. A path with no blob at head fails the fetch; no list from git
 # leaves $WORK/head empty, and says so.
 head_images() {  # reads WORK SKILLS_ROOT
@@ -141,7 +141,7 @@ triage_artifacts() {  # reads WORK SKILLS_ROOT; after applies_check
 
 # The reviews from GraphQL, which says whether a review's body was edited after it was
 # submitted and by whom (lastEditedAt, editor; the REST API says neither). _scope.py
-# counts the rounds from the bot's own reviews alone (author, commit and body); the
+# counts the rounds from the reviewer's own reviews alone (author, commit and body); the
 # newest one's block holds the open findings, and an edited body holds none. The pages are
 # saved as GitHub sent them, one JSON array of pages (--slurp); _scope.py maps them to
 # reviews.jsonl (rows_from_graphql), and a page that is not the reviews connection, or a
@@ -163,7 +163,7 @@ pr_reviews() {  # reads WORK SKILLS_ROOT REPO PR
 }
 
 # The inline comments, appended to comments.txt; a bot's are left out: GitHub's user.type
-# Bot, or this run's own login (_scope.inline_lines).
+# Bot (_scope.inline_lines).
 inline_comments() {  # reads WORK SKILLS_ROOT
   python3 "$SKILLS_ROOT/review-pr/_scope.py" inline "$WORK" >> "$WORK/comments.txt"
 }

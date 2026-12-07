@@ -115,9 +115,9 @@ def head_source(scope_path):
 
 # Measured over 40 merged ATOM PRs (2026-11), counting only NON-TEST added lines: median
 # 139, p75 324, p90 519, p95 908, max 1950. 500 is a judgement between 400 (where the
-# code-review literature, and this bot's own finding count, say one pass stops sweeping;
-# fires on 20%) and the p90 519 (fires on 7%). Tests are excluded on both axes: a long
-# table-driven test is not what a reviewer loses track of.
+# code-review literature, and this skill's own finding count, say one pass stops
+# sweeping; fires on 20%) and the p90 519 (fires on 7%). Tests are excluded on both
+# axes: a long table-driven test is not what a reviewer loses track of.
 BIG_FILES, BIG_ADDED = 11, 500
 
 
