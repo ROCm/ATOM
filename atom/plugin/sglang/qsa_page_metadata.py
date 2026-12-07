@@ -3,9 +3,23 @@
 # Copyright (c) 2026 ATOM Project Contributors
 """Fill SGLang page-table metadata without temporary gather tensors."""
 
+import logging
+from functools import lru_cache
+
 import torch
 import triton
 import triton.language as tl
+
+logger = logging.getLogger(__name__)
+
+
+@lru_cache(maxsize=1)
+def _warn_gpu_fallback():
+    logger.warning(
+        "QSA page-table metadata uses the torch fallback for unsupported GPU "
+        "inputs or output layout. The fused path requires an int32 "
+        "row-contiguous output; fallback may reduce performance."
+    )
 
 
 # Eager table widths change with sequence length. Keep shapes and strides
@@ -101,10 +115,13 @@ def try_fill_qsa_block_tables(
         or out.stride(0) < out.shape[1]
         or block_size <= 0
     ):
+        if out.is_cuda:
+            _warn_gpu_fallback()
         return False
     bs = int(req_pool_indices.shape[0])
     live = max(min(int(live_bs), bs), 0)
     if bs > out.shape[0]:
+        _warn_gpu_fallback()
         return False
     if seq_lens is not None and (
         seq_lens.ndim != 1
@@ -112,6 +129,7 @@ def try_fill_qsa_block_tables(
         or seq_lens.dtype not in integer
         or seq_lens.device != out.device
     ):
+        _warn_gpu_fallback()
         return False
     if bs == 0 or out.shape[1] == 0:
         return True

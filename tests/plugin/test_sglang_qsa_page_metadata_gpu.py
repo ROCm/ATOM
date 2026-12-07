@@ -131,10 +131,10 @@ def test_page_boundaries_and_cast_before_division():
         assert_pair(out, kw)
 
 
-def test_unsupported_dtype_and_layout_fall_back():
-    try_fill_qsa_block_tables = gpu_stack_import(
-        "atom.plugin.sglang.qsa_page_metadata"
-    ).try_fill_qsa_block_tables
+def test_unsupported_dtype_and_layout_fall_back(caplog):
+    metadata = gpu_stack_import("atom.plugin.sglang.qsa_page_metadata")
+    metadata._warn_gpu_fallback.cache_clear()
+    try_fill_qsa_block_tables = metadata.try_fill_qsa_block_tables
     out, kw = make_inputs()
     for target in [
         out.to(torch.int64),
@@ -150,6 +150,9 @@ def test_unsupported_dtype_and_layout_fall_back():
         )
         assert torch.equal(target, before)
         assert_pair(target, kw)
+    warnings = [record for record in caplog.records if record.name == metadata.__name__]
+    assert len(warnings) == 1
+    assert "torch fallback" in warnings[0].message
 
 
 def test_graph_replay_reads_new_indices_and_seq_lens():
