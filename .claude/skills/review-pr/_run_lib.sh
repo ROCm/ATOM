@@ -406,7 +406,11 @@ run_panel() {
   # refused, its model not served -- and nothing runs. One that answers slowly (past
   # ATOM_SLOW_PROBE_S, default 15s) would not finish several concurrent finders inside
   # the budget: this run uses one finder, and the card says so.
+  _pinged=" "
   for _a in "${_agents[@]}"; do
+    # One entrypoint named twice (the refuter is the worker's own) is asked once.
+    case "$_pinged" in *" $_a "*) continue ;; esac
+    _pinged="$_pinged$_a "
     _ping_t0=$(date +%s)
     agent_ping "$_a" "$SBX_DIR/ping.log"
     [ "$PING_CLASS" = ok ] \

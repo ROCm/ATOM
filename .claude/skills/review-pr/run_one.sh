@@ -86,7 +86,7 @@ fi
 # The workflow's timeout-minutes is the real ceiling: AGENT_TIMEOUT x RETRIES x (worker+refuter)
 # can exceed it, and a run killed at the job cap dies mid-agent with no classified status. Cap the
 # retries against a deadline that sits inside it instead. Anchored here, at the start: the fetch,
-# the prompt check and the health probe all spend the same wall clock the agents do, and a budget
+# the prompt check and the agents' one-word ping all spend the same wall clock the agents do, and a budget
 # that starts counting after them can still overrun the job cap.
 # Both defaults are set at the top of this file, before the budget precondition that
 # needs them. Declaring them twice would mean changing one and silently keeping the other.
