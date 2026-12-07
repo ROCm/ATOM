@@ -79,10 +79,10 @@ class SimulatedTrainer:
         self.local = {}
         self._holders = {}
         self._kind = {}
-        self.coords = [
-            json.load(open(os.path.join(self.ranks_dir, f"trainer_rank{r}.json")))
-            for r in range(self.n)
-        ]
+        self.coords = []
+        for r in range(self.n):
+            with open(os.path.join(self.ranks_dir, f"trainer_rank{r}.json")) as f:
+                self.coords.append(json.load(f))
         params: dict[str, ParamMap] = {}
         seen: dict[tuple[str, str], str] = {}
         held: dict[int, list[str]] = {}

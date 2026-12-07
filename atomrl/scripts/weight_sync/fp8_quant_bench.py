@@ -101,7 +101,7 @@ def main() -> None:
     print(torch.cuda.get_device_name(0), "fp8 max", FP8_MAX)
     try:
         compiled = torch.compile(batched_quant)
-    except Exception:  # pragma: no cover
+    except Exception:  # noqa: BLE001  # pragma: no cover
         compiled = None
     hdr = (
         f"{'layout':10} {'experts':>7} {'GB/layer':>9} | per layer ms: {'loop':>8} "
@@ -115,13 +115,16 @@ def main() -> None:
         nbytes = w13.numel() * 2 + w2.numel() * 2
         sink = torch.empty_like(w13), torch.empty_like(w2)
 
-        def run(f):
+        def run(f, w13=w13, w2=w2):
             return lambda: (f(w13), f(w2))
 
         t_loop = timeit(run(loop_quant), args.iters)
         t_bat = timeit(run(batched_quant), args.iters)
         t_cmp = timeit(run(compiled), args.iters) if compiled else float("nan")
-        t_copy = timeit(lambda: (sink[0].copy_(w13), sink[1].copy_(w2)), args.iters)
+        t_copy = timeit(
+            lambda sink=sink, w13=w13, w2=w2: (sink[0].copy_(w13), sink[1].copy_(w2)),
+            args.iters,
+        )
         a, b = loop_quant(w13), batched_quant(w13)
         eq = bool(torch.equal(a[0].view(torch.uint8), b[0].view(torch.uint8))) and bool(
             torch.equal(a[1], b[1])

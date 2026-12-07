@@ -125,7 +125,7 @@ def real_checkpoint(model_dir: str):
 
     for f in sorted(x for x in os.listdir(model_dir) if x.endswith(".safetensors")):
         with safe_open(os.path.join(model_dir, f), "pt") as fh:
-            for name in fh.keys():
+            for name in fh.keys():  # noqa: SIM118  safe_open handles are not iterable
                 yield name, fh.get_tensor(name)
 
 
@@ -178,8 +178,8 @@ def main():
     ap.add_argument("--threads", type=int, default=16)
     ap.add_argument("--no-check", action="store_true")
     args = ap.parse_args()
-    rank = int(os.environ.get("RANK", 0))
-    world = int(os.environ.get("WORLD_SIZE", 1))
+    rank = int(os.environ.get("RANK", "0"))
+    world = int(os.environ.get("WORLD_SIZE", "1"))
     if world != args.tp:
         raise SystemExit(f"world {world} != tp {args.tp}")
 

@@ -18,7 +18,13 @@ _EXPORTS = {
     "VllmWeightSyncMixin": "worker",
 }
 
-__all__ = sorted(_EXPORTS)
+__all__ = [
+    "VllmAdapter",
+    "VllmRuntimeSide",
+    "VllmWeightSyncMixin",
+    "check_engine_args",
+    "layout_key",
+]
 
 
 def __getattr__(name: str):

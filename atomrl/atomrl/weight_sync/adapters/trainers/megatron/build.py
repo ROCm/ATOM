@@ -165,19 +165,19 @@ class MegatronModelBuilder:
                 or hf.get("shared_expert_intermediate_size", 0)
                 or 0
             )
-            moe_kwargs = dict(
-                num_moe_experts=num_experts,
-                moe_ffn_hidden_size=moe_ffn,
-                moe_router_topk=topk,
-                moe_grouped_gemm=bool(ec.get("moe_grouped_gemm", True)),
-                moe_router_load_balancing_type=str(
+            moe_kwargs = {
+                "num_moe_experts": num_experts,
+                "moe_ffn_hidden_size": moe_ffn,
+                "moe_router_topk": topk,
+                "moe_grouped_gemm": bool(ec.get("moe_grouped_gemm", True)),
+                "moe_router_load_balancing_type": str(
                     ec.get("moe_router_load_balancing_type", "aux_loss")
                 ),
-                moe_aux_loss_coeff=float(ec.get("moe_aux_loss_coeff", 0.0) or 0.0),
-                expert_model_parallel_size=ep,
-                expert_tensor_parallel_size=etp,
-                moe_permute_fusion=bool(ec.get("moe_permute_fusion", False)),
-            )
+                "moe_aux_loss_coeff": float(ec.get("moe_aux_loss_coeff", 0.0) or 0.0),
+                "expert_model_parallel_size": ep,
+                "expert_tensor_parallel_size": etp,
+                "moe_permute_fusion": bool(ec.get("moe_permute_fusion", False)),
+            }
             pre_softmax = ec.get("moe_router_pre_softmax")
             if pre_softmax is None:
                 pre_softmax = self._spec.routing_defaults.get(

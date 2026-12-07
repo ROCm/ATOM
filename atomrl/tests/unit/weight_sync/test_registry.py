@@ -6,6 +6,7 @@
 
 import json
 import os
+from typing import ClassVar
 
 import pytest
 import torch
@@ -62,7 +63,7 @@ class StubTrainer:
     """Two column shards of W [4, 6], held by trainer ranks 0 and 1."""
 
     name = "stub-trainer"
-    factories = []
+    factories: ClassVar[list] = []
     code_paths = ()
 
     def versions(self):
@@ -95,8 +96,8 @@ class StubTrainer:
 class StubRollout:
     name = "stub-rollout"
     code_paths = ()
-    validated = []
-    prepared = []
+    validated: ClassVar[list] = []
+    prepared: ClassVar[list] = []
 
     def versions(self):
         return {}
@@ -147,7 +148,8 @@ def test_build_plan_runs_on_adapters_it_knows_only_by_name(tmp_path, monkeypatch
     plan = Plan.load(res["plan"])
     assert plan.meta["traffic"]["per_src"] == [24, 24]
     assert plan.meta["src_local_names"] == {"w@0": "w", "w@1": "w"}
-    report = json.load(open(os.path.join(os.path.dirname(res["plan"]), "report.json")))
+    with open(os.path.join(os.path.dirname(res["plan"]), "report.json")) as f:
+        report = json.load(f)
     assert report["rollout"]["groups"][0]["ranks"] == [0]
     assert report["trainer"]["layout"] == {"stub": True}
 

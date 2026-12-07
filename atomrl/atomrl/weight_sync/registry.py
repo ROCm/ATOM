@@ -52,7 +52,8 @@ def unregister(kind: str, name: str) -> None:
 def _entry_points(kind: str) -> dict[str, str]:
     try:
         eps = metadata.entry_points(group=f"atomrl.weight_sync.{kind}")
-    except Exception:  # a broken installed distribution must not hide the built-ins
+    # A broken installed distribution must not hide the built-ins.
+    except Exception:  # noqa: BLE001
         return {}
     return {ep.name: ep.value for ep in eps}
 

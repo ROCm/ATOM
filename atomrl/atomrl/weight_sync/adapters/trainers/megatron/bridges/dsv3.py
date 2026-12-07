@@ -214,41 +214,41 @@ def build_dsv3_config(
 
     moe: dict[str, Any] = {}
     if num_experts > 1:
-        moe = dict(
-            num_moe_experts=num_experts,
-            moe_ffn_hidden_size=moe_ffn,
-            moe_router_topk=int(
+        moe = {
+            "num_moe_experts": num_experts,
+            "moe_ffn_hidden_size": moe_ffn,
+            "moe_router_topk": int(
                 ec.get("moe_router_topk") or hf.get("num_experts_per_tok") or 8
             ),
-            moe_grouped_gemm=bool(ec.get("moe_grouped_gemm", True)),
-            moe_router_load_balancing_type=str(
+            "moe_grouped_gemm": bool(ec.get("moe_grouped_gemm", True)),
+            "moe_router_load_balancing_type": str(
                 ec.get("moe_router_load_balancing_type", "aux_loss")
             ),
-            moe_aux_loss_coeff=float(ec.get("moe_aux_loss_coeff", 0.0) or 0.0),
-            expert_model_parallel_size=ep,
-            expert_tensor_parallel_size=etp,
-            moe_permute_fusion=bool(ec.get("moe_permute_fusion", False)),
-            moe_layer_freq=_moe_layer_freq(hf),
+            "moe_aux_loss_coeff": float(ec.get("moe_aux_loss_coeff", 0.0) or 0.0),
+            "expert_model_parallel_size": ep,
+            "expert_tensor_parallel_size": etp,
+            "moe_permute_fusion": bool(ec.get("moe_permute_fusion", False)),
+            "moe_layer_freq": _moe_layer_freq(hf),
             # DeepSeek scores experts with sigmoid and selects top-k with the
             # ``noaux_tc`` bias correction, then rescales. Qwen3-MoE's softmax
             # default would change which experts are selected.
-            moe_router_score_function=str(
+            "moe_router_score_function": str(
                 ec.get("moe_router_score_function")
                 or hf.get("scoring_func")
                 or "sigmoid"
             ),
-            moe_router_enable_expert_bias=(
+            "moe_router_enable_expert_bias": (
                 str(hf.get("topk_method") or "noaux_tc") == "noaux_tc"
             ),
-            moe_router_topk_scaling_factor=float(
+            "moe_router_topk_scaling_factor": float(
                 ec.get("moe_router_topk_scaling_factor")
                 or hf.get("routed_scaling_factor")
                 or 1.0
             ),
             # top-k over logits then softmax over the top-k, matching
             # ``norm_topk_prob`` -- see the Qwen3-MoE note in ``model_specs``.
-            moe_router_pre_softmax=bool(ec.get("moe_router_pre_softmax") or False),
-        )
+            "moe_router_pre_softmax": bool(ec.get("moe_router_pre_softmax") or False),
+        }
         # Knobs the generic MoE path honours; building the config here means
         # anything not forwarded is silently dropped. Both matter more for
         # DeepSeek: an fp32 router keeps top-k stable, and sigmoid + noaux_tc

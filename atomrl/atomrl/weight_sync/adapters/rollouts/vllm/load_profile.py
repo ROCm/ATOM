@@ -46,7 +46,7 @@ class LoadProfile:
     def _cprofiled(self, lin, fn):
         """Under cProfile, the first call of a sync; its top entries are printed when it
         takes over ``ATOMRL_WS_PROFILE_LOAD_CPROFILE_S`` (0.5 s)."""
-        limit = float(os.environ.get("ATOMRL_WS_PROFILE_LOAD_CPROFILE_S", 0.5))
+        limit = float(os.environ.get("ATOMRL_WS_PROFILE_LOAD_CPROFILE_S", "0.5"))
         done = [False]
 
         @wraps(fn)

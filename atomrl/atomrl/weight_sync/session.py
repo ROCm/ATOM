@@ -213,16 +213,16 @@ class Session:
             num_streams=self.num_streams,
             rdma=any(t["transport"] == "rdma" for t in topo),
         )
-        common = dict(
-            plan_path=self.plan_path,
-            sources=exports,
-            n_src=n_src,
-            n_dst=n_dst,
-            window=self.window,
-            num_streams=self.num_streams,
-            strided=self.strided,
-            hash_before=check,
-        )
+        common = {
+            "plan_path": self.plan_path,
+            "sources": exports,
+            "n_src": n_src,
+            "n_dst": n_dst,
+            "window": self.window,
+            "num_streams": self.num_streams,
+            "strided": self.strided,
+            "hash_before": check,
+        }
         sinks = _by_dst_rank(
             await self.dispatcher.rollouts(
                 "init_sink", [dict(common, replica=i, **t) for i, t in enumerate(topo)]

@@ -27,6 +27,7 @@ from __future__ import annotations
 
 import bisect
 import hashlib
+import itertools
 import json
 import os
 import struct
@@ -375,7 +376,7 @@ def _blocks(written: torch.Tensor | None, n: int) -> list[tuple[int, int]]:
     w = written.to(torch.int8)
     edges = torch.nonzero(w[1:] != w[:-1]).squeeze(1) + 1
     bounds = [0, *edges.tolist(), n]
-    return [(a, b) for a, b in zip(bounds[:-1], bounds[1:]) if bool(written[a])]
+    return [(a, b) for a, b in itertools.pairwise(bounds) if bool(written[a])]
 
 
 def _segment(

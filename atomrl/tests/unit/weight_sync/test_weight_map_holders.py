@@ -108,7 +108,7 @@ def test_merge_plans_tp_ranks_get_global_rollout_ranks():
     for tp in range(2):
         vmap, _ = capture(
             index,
-            lambda k: {"loader": _tp_rollout(index.id_state(k), tp)},
+            lambda k, tp=tp: {"loader": _tp_rollout(index.id_state(k), tp)},
             log=lambda s: None,
         )
         groups.append(

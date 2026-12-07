@@ -4,6 +4,8 @@
 
 """Batched per-block FP8 quantization matches vLLM's per-expert ``per_block_cast_to_fp8``."""
 
+import contextlib
+
 import pytest
 import torch
 from atomrl.weight_sync.adapters.rollouts.vllm import fast_quant
@@ -84,12 +86,10 @@ def test_off_block_shapes_are_left_to_vllm():
 
 
 def test_install_without_vllm_is_a_no_op():
-    try:
+    with contextlib.suppress(Exception):
         import vllm.model_executor.layers.quantization.online.fp8  # noqa: F401
 
         pytest.skip("vLLM importable: covered on the cluster")
-    except Exception:
-        pass
     h = fast_quant.install()
     assert h.cls is None
     h.undo()

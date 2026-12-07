@@ -33,7 +33,9 @@ _VLLM_SOURCE_SHA256 = "0b1e64c9cee07cb0ac899926adf8243314ef9194fa66e9095fa2a2a9b
 
 # Temporaries are float32 copies of the weights; experts go through in chunks of at most
 # this many elements (default 256M: 1 GiB of float32).
-_CHUNK_ELEMS = int(os.environ.get("ATOMRL_WS_BATCHED_QUANT_CHUNK_ELEMS", 256 << 20))
+_CHUNK_ELEMS = int(
+    os.environ.get("ATOMRL_WS_BATCHED_QUANT_CHUNK_ELEMS", str(256 << 20))
+)
 
 
 def enabled() -> bool:
