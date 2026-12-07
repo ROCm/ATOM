@@ -22,6 +22,28 @@ from atomrl.insight.core.report_model import encode_json
 from atomrl.insight.core.status import inspect_status
 
 LOGGER = logging.getLogger(__name__)
+DEFAULT_FORMATS = "json,markdown,html"
+REPORT_SUBDIR = "report"
+
+
+def check_output(location: Path, attempt_dirs: Sequence[str]) -> None:
+    """Inside an attempt directory, only its ``report`` subdirectory is writable."""
+    target = location.resolve()
+    for attempt in attempt_dirs:
+        root = Path(attempt).resolve()
+        if target.is_relative_to(root) and not target.is_relative_to(
+            root / REPORT_SUBDIR
+        ):
+            raise ValueError(
+                f"output {location} is inside the attempt directory {attempt}; "
+                f"only its {REPORT_SUBDIR}/ subdirectory may be written"
+            )
+
+
+def fail(message: str) -> int:
+    """Report an error on stderr and return the error exit code."""
+    sys.stderr.write(f"error: {message}\n")
+    return 2
 
 
 def step_range(value: str) -> tuple[int, int]:
@@ -59,7 +81,7 @@ def parser() -> argparse.ArgumentParser:
         if name == "report":
             command.add_argument("--analyzers")
         command.add_argument("--rollout-capacity", type=float)
-        command.add_argument("--format", default="json,markdown")
+        command.add_argument("--format", default=DEFAULT_FORMATS)
         command.add_argument("--metric")
         command.add_argument("--target", type=float)
         command.add_argument("--smoothing", type=int, default=1)
@@ -78,92 +100,98 @@ def parser() -> argparse.ArgumentParser:
 def main(argv: Sequence[str] | None = None) -> int:
     """Return nonzero on invalid input, or incomplete results in strict mode."""
     args = parser().parse_args(argv)
-    registry = builtin_registry()
     try:
-        paths = args.run_dir if isinstance(args.run_dir, list) else [args.run_dir]
-        datasets = [
-            build_dataset(
-                path,
-                registry,
-                attempt=args.attempt,
-                steps=args.steps,
-                traces=args.command != "status",
-            )
-            for path in paths
-        ]
-        if args.command == "status":
-            sys.stdout.write(
-                encode_json(
-                    inspect_status(
-                        datasets[0],
-                        stale_s=args.stale_seconds,
-                        stall_s=args.stall_seconds,
-                    )
-                )
-                + "\n"
-            )
-            return 0
-        options = {}
-        if args.command != "timeline":
-            options = {
-                "rollout": {"rollout_capacity": args.rollout_capacity},
-                "learning": {
-                    "metric": args.metric,
-                    "target": args.target,
-                    "smoothing": args.smoothing,
-                    "direction": args.direction,
-                },
-            }
-        if args.command == "compare":
-            datasets, comparison = compare_runs(
-                datasets,
-                registry,
-                CompareOptions(
-                    args.mode,
-                    args.common_steps,
-                    args.metric,
-                    args.target,
-                    args.budget,
-                    args.smoothing,
-                    args.direction,
-                ),
-                options,
-            )
-            results = {"comparison": comparison}
-        else:
-            selected = (
-                args.analyzers.split(",")
-                if args.command == "report" and args.analyzers
-                else None
-            )
-            results = run_analysis(datasets[0], registry, selected, options)
-        out = args.out_dir or paths[0].parent / (paths[0].name + "-insight-report")
-        context = ReportContext(datasets, results)
-        output_location = (
-            (args.output or out / "timeline.json")
-            if args.command == "timeline"
-            else out
-        )
-        if any(
-            output_location.resolve().is_relative_to(Path(data.attempt_dir).resolve())
-            for data in datasets
-        ):
-            raise ValueError("output must be outside the input attempt directory")
-        if args.command == "timeline":
-            output = args.output or out / "timeline.json"
-            registry.create(
-                "reporter",
-                "perfetto",
-                {"filename": output.name, "kernels": args.kernels},
-            ).render(context, output.parent)
-        else:
-            for name in args.format.split(","):
-                registry.create("reporter", name, {}).render(context, out)
-        return (
-            1
-            if args.strict and any(result.status != "ok" for result in results.values())
-            else 0
-        )
+        return run(args)
     except (ValueError, RuntimeError, OSError) as exc:
-        LOGGER.error("%s", exc)
-        return 2
+        return fail(str(exc))
+    except Exception as exc:
+        LOGGER.debug("unexpected error", exc_info=True)
+        return fail(f"unexpected {type(exc).__name__}: {exc}")
+
+
+def run(args: argparse.Namespace) -> int:
+    """Execute one parsed command."""
+    registry = builtin_registry()
+    paths = args.run_dir if isinstance(args.run_dir, list) else [args.run_dir]
+    if args.command == "compare" and len(paths) < 2:
+        raise ValueError("compare needs at least two run directories")
+    datasets = [
+        build_dataset(
+            path,
+            registry,
+            attempt=args.attempt,
+            steps=args.steps,
+            traces=args.command != "status",
+        )
+        for path in paths
+    ]
+    if args.command == "status":
+        sys.stdout.write(
+            encode_json(
+                inspect_status(
+                    datasets[0],
+                    stale_s=args.stale_seconds,
+                    stall_s=args.stall_seconds,
+                )
+            )
+            + "\n"
+        )
+        return 0
+    options = {}
+    if args.command != "timeline":
+        options = {
+            "rollout": {"rollout_capacity": args.rollout_capacity},
+            "learning": {
+                "metric": args.metric,
+                "target": args.target,
+                "smoothing": args.smoothing,
+                "direction": args.direction,
+            },
+        }
+    if args.command == "compare":
+        datasets, comparison = compare_runs(
+            datasets,
+            registry,
+            CompareOptions(
+                args.mode,
+                args.common_steps,
+                args.metric,
+                args.target,
+                args.budget,
+                args.smoothing,
+                args.direction,
+            ),
+            options,
+        )
+        results = {"comparison": comparison}
+    else:
+        selected = (
+            args.analyzers.split(",")
+            if args.command == "report" and args.analyzers
+            else None
+        )
+        results = run_analysis(datasets[0], registry, selected, options)
+    # RFC layout: <attempt_dir>/report/ (compare: report/compare/ of the first run).
+    out = args.out_dir or Path(datasets[0].attempt_dir) / REPORT_SUBDIR
+    if args.command == "compare" and not args.out_dir:
+        out = out / "compare"
+    context = ReportContext(datasets, results)
+    output_location = (
+        (args.output or out / "timeline.json") if args.command == "timeline" else out
+    )
+    check_output(output_location, [data.attempt_dir for data in datasets])
+    if args.command == "timeline":
+        output = args.output or out / "timeline.json"
+        registry.create(
+            "reporter",
+            "perfetto",
+            {"filename": output.name, "kernels": args.kernels},
+        ).render(context, output.parent)
+    else:
+        for name in args.format.split(","):
+            registry.create("reporter", name, {}).render(context, out)
+    return (
+        1
+        if args.strict and any(result.status != "ok" for result in results.values())
+        else 0
+    )

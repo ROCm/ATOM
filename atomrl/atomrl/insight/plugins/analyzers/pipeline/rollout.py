@@ -19,6 +19,7 @@ from atomrl.insight.core.analysis_utils import (
     metric,
     number,
     options_checked,
+    percentile,
     result,
 )
 from atomrl.insight.core.intervals import intersection
@@ -49,49 +50,111 @@ class Rollout:
         for event in data.events("engine"):
             grouped[event.attrs.get("replica")].append(event)
         rows, series = [], []
-        limit = config(data, "policy.generation.vllm_cfg.max_num_seqs")
+        # The engine's own request limit; ATOM's isn't in the config snapshot.
+        limit = (
+            config(data, "policy.generation.vllm_cfg.max_num_seqs")
+            if config(data, "policy.generation_backend") in (None, "vllm")
+            else None
+        )
+        all_kv: list[float] = []
+        state_totals = defaultdict(float)
+        preemptions_per_sync: list[dict[str, Any]] = []
+        unaligned_reads = 0
         for replica, events in sorted(grouped.items(), key=lambda item: str(item[0])):
-            events.sort(key=lambda e: e.wall_time_ns)
+
+            def read_at(event) -> int:
+                # When the server read the snapshot; the poll that carried it
+                # can be seconds later, and boundaries arrive in a burst.
+                value = event.attrs.get("read_wall_ns")
+                return value if type(value) is int else event.wall_time_ns
+
+            unaligned_reads += sum(
+                type(e.attrs.get("read_wall_ns")) is not int for e in events
+            )
+            events.sort(key=lambda e: (read_at(e), e.sequence_id))
             observed = active = running = waiting = kv = 0.0
-            tokens = delta_time = 0.0
+            tokens = delta_time = boundary_tokens = 0.0
             busy_tokens = busy_token_time = 0.0
             reset_count = 0
             kv_time = waiting_time = 0.0
+            engine_states = defaultdict(float)
+            paused = False
+            pause_event = None
+            replica_preemptions = []
+            for event in events:
+                gauges = event.attrs.get("gauges", {})
+                if bounds[0][0] <= read_at(event) < bounds[0][1] and number(
+                    gauges.get("kv_cache_usage")
+                ):
+                    all_kv.append(gauges["kv_cache_usage"])
+                if event.name == "pause":
+                    pause_event = event
+                elif event.name == "resume" and pause_event is not None:
+                    before = pause_event.attrs.get("counters", {}).get("preemptions")
+                    after = event.attrs.get("counters", {}).get("preemptions")
+                    if (
+                        number(before)
+                        and number(after)
+                        and after >= before
+                        and pause_event.attrs.get("instance")
+                        == event.attrs.get("instance")
+                        and bounds[0][0] <= read_at(event) < bounds[0][1]
+                    ):
+                        replica_preemptions.append(after - before)
+                    pause_event = None
+            # What each engine instance generated before its first snapshot:
+            # its lowest cumulative counter.
+            first_counts: dict[Any, float] = {}
+            for event in events:
+                value = event.attrs.get("counters", {}).get("generation_tokens")
+                if number(value) and value >= 0:
+                    key = event.attrs.get("instance")
+                    first_counts[key] = min(first_counts.get(key, value), value)
+            boundary_tokens += sum(first_counts.values())
             for previous, current in itertools.pairwise(events):
-                width = (current.wall_time_ns - previous.wall_time_ns) / 1e9
+                if previous.name == "pause":
+                    paused = True
+                elif previous.name == "resume":
+                    paused = False
+                width = (read_at(current) - read_at(previous)) / 1e9
                 resolution = previous.attrs.get("resolution_s")
                 if width <= 0 or not number(resolution) or resolution <= 0:
                     continue
-                clips = intersection(
-                    [(previous.wall_time_ns, current.wall_time_ns)], bounds
-                )
+                clips = intersection([(read_at(previous), read_at(current))], bounds)
                 if not clips:
                     continue
                 clipped = sum(b - a for a, b in clips) / 1e9
                 same = previous.attrs.get("instance") == current.attrs.get("instance")
                 reset_count += int(bool(current.attrs.get("reset")) or not same)
+                delta = current.attrs.get("deltas", {}).get("generation_tokens")
+                countable = (
+                    same
+                    and not current.attrs.get("reset")
+                    and number(delta)
+                    and delta >= 0
+                )
                 if not same or width > max(3 * resolution, 3.0):
+                    # A gap: its tokens happened, but not at a known time.
+                    boundary_tokens += delta if countable else 0
                     continue
+                if countable and clipped != width:
+                    boundary_tokens += delta
                 gauges = previous.attrs.get("gauges", {})
                 count = gauges.get("requests_running")
                 if number(count):
                     observed += clipped
-                    active += clipped * (count > 0)
+                    active += clipped * (count > 0 and not paused)
                     running += clipped * count
+                    state = "paused" if paused else "busy" if count > 0 else "idle"
+                    engine_states[state] += clipped
                 if number(gauges.get("requests_waiting")):
                     waiting += clipped * gauges["requests_waiting"]
                     waiting_time += clipped
                 if number(gauges.get("kv_cache_usage")):
                     kv += clipped * gauges["kv_cache_usage"]
                     kv_time += clipped
-                delta = current.attrs.get("deltas", {}).get("generation_tokens")
                 # A counter delta spanning a window edge cannot be prorated.
-                if (
-                    clipped == width
-                    and not current.attrs.get("reset")
-                    and number(delta)
-                    and delta >= 0
-                ):
+                if clipped == width and countable:
                     tokens += delta
                     delta_time += width
                     if number(count) and count > 0:
@@ -179,14 +242,23 @@ class Rollout:
                     coverage,
                 ),
             }
+            for state, seconds in engine_states.items():
+                state_totals[state] += seconds
+            preemptions_per_sync.extend(
+                {"replica": replica, "preempted": count}
+                for count in replica_preemptions
+            )
             rows.append(
                 {
                     "replica": replica,
                     "metrics": rates,
                     "observed_s": observed,
                     "unknown_s": max(0, data.window.wall_time_s - observed),
+                    "engine_state_s": dict(engine_states),
+                    "preempted_per_sync": replica_preemptions,
                     "resets": reset_count,
                     "counter_tokens": tokens if delta_time else None,
+                    "boundary_tokens": boundary_tokens,
                     "counter_interval_s": delta_time,
                 }
             )
@@ -214,6 +286,48 @@ class Rollout:
             )
             for name, seconds in sorted(states.items())
         }
+        # Engine dimension, over every replica's observed time.
+        engine_observed = sum(state_totals.values())
+        engine_reason = "snapshot_resolution_and_gaps" if rows else None
+        engine_coverage = {
+            "fraction": (
+                engine_observed / (len(rows) * data.window.wall_time_s)
+                if rows and data.window.wall_time_s
+                else 0
+            ),
+            "denominator": len(rows) * data.window.wall_time_s,
+            "basis": "allocated_replica_seconds",
+        }
+        for state in ("busy", "paused", "idle"):
+            metrics[f"rl.rollout.engine.{state}"] = metric(
+                (
+                    state_totals.get(state, 0.0) / engine_observed
+                    if engine_observed
+                    else None
+                ),
+                "ratio",
+                "time_weighted_over_observed_replica_seconds",
+                len(rows),
+                engine_reason,
+                engine_coverage,
+            )
+        counts = [row["preempted"] for row in preemptions_per_sync]
+        metrics["rl.rollout.preemptions_per_sync"] = metric(
+            sum(counts) / len(counts) if counts else None,
+            "requests/replica",
+            "mean_over_replica_syncs",
+            len(counts),
+            # Counter difference between the pause and resume snapshots, read
+            # at the collector's resolution; P3 brings the exact count.
+            "approximate_boundary_counter_difference" if counts else None,
+            {"fraction": None, "basis": "pause_resume_boundaries"},
+        )
+        metrics["rl.rollout.kv_usage_p50"] = metric(
+            percentile(all_kv, 0.5), "ratio", "snapshot_p50", len(all_kv)
+        )
+        metrics["rl.rollout.kv_usage_max"] = metric(
+            max(all_kv) if all_kv else None, "ratio", "snapshot_max", len(all_kv)
+        )
         metrics["rl.rollout.capacity"] = metric(
             self.capacity,
             "tokens/s/replica",
@@ -271,7 +385,11 @@ class Rollout:
                 ),
                 "validation_tokens": None,
                 "aborted_tokens": None,
-                "boundary_or_reset_tokens": None,
+                # Counted by the engine in intervals crossing the window edge
+                # or a collection gap; they may or may not belong to the window.
+                "boundary_or_reset_tokens": (
+                    sum(row["boundary_tokens"] for row in rows) if rows else None
+                ),
                 "unexplained_residual": None,
                 "counter_interval_s": sum(row["counter_interval_s"] for row in rows),
                 "possible_replica_interval_s": len(rows) * data.window.wall_time_s,
@@ -280,7 +398,7 @@ class Rollout:
                     if engine_tokens is not None and training_tokens is not None
                     else "unavailable"
                 ),
-                "reason": "validation_aborted_and_boundary_counts_unavailable; raw difference is not loss",
+                "reason": "validation_and_aborted_counts_unavailable; raw difference is not loss",
             }
         ]
         return result(
@@ -293,6 +411,14 @@ class Rollout:
             details={
                 "series": series,
                 "state_seconds": dict(states),
+                "engine_state_seconds": dict(state_totals),
+                "preemptions_per_sync": {
+                    "min": min(counts) if counts else None,
+                    "max": max(counts) if counts else None,
+                    "syncs": len(counts),
+                },
+                "snapshots_without_aligned_read_time": unaligned_reads,
+                "occupancy_limit": limit,
                 "counter_reconciliation": "validation, aborted requests and boundary deltas require separate counts",
             },
         )

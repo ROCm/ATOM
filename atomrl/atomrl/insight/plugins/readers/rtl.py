@@ -101,13 +101,11 @@ class RtlReader:
                 database = target / Path(artifact.path).name
                 connection = sqlite3.connect(str(database))
                 try:
-                    yield from self._records(connection, artifact)
+                    # Materialize the whole artifact first: a corrupt page found
+                    # late must not leave earlier rows in the dataset.
+                    records = list(self._records(connection, artifact))
                 finally:
                     connection.close()
-            if artifact.metadata.get("finalized") is False:
-                self.diagnostics.append(
-                    {"artifact": artifact.path, "reason": "trace_unfinalized"}
-                )
         except (OSError, ValueError, sqlite3.Error) as exc:
             self.diagnostics.append(
                 {
@@ -116,6 +114,12 @@ class RtlReader:
                     "detail": str(exc),
                 }
             )
+            return
+        if artifact.metadata.get("finalized") is False:
+            self.diagnostics.append(
+                {"artifact": artifact.path, "reason": "trace_unfinalized"}
+            )
+        yield from records
 
     def _records(
         self, connection: sqlite3.Connection, artifact: TraceArtifact
@@ -144,20 +148,43 @@ class RtlReader:
         columns = {row[1] for row in connection.execute("PRAGMA table_info(rocpd_op)")}
         if not {"gpuId", "start", "end", "description_id"} <= columns:
             raise ValueError("unsupported rocpd_op columns")
-        query = "SELECT o.gpuId,o.start,o.end,s.string FROM rocpd_op o LEFT JOIN rocpd_string s ON o.description_id=s.id ORDER BY o.gpuId,o.start"
-        for device, start, end, name in connection.execute(query):
-            if type(start) is not int or type(end) is not int or end < start:
-                self.diagnostics.append(
-                    {"artifact": artifact.path, "reason": "invalid_trace_interval"}
-                )
+        # roctx ranges are UserMarker rows (gpuId -1); prefer the op type when
+        # the schema records it, else fall back to the negative device.
+        op_type = (
+            "t.string"
+            if "opType_id" in columns and "rocpd_string" in tables
+            else "NULL"
+        )
+        join = (
+            " LEFT JOIN rocpd_string t ON o.opType_id=t.id" if op_type != "NULL" else ""
+        )
+        query = f"SELECT o.gpuId,o.start,o.end,s.string,{op_type} FROM rocpd_op o LEFT JOIN rocpd_string s ON o.description_id=s.id{join} ORDER BY o.gpuId,o.start"
+        invalid = 0
+        for device, start, end, name, kind in connection.execute(query):
+            if (
+                type(device) is not int
+                or type(start) is not int
+                or type(end) is not int
+                or end < start
+            ):
+                invalid += 1
                 continue
-            if device < 0:
+            if kind == "UserMarker" if kind is not None else device < 0:
+                # P1 pushes only rl.* names (api/stages.py via roctx.py).
                 if name and name.startswith("rl."):
                     yield Annotation(name, source, start, end, "mono")
-            else:
+            elif device >= 0:
                 yield KernelInterval(
                     name or "unknown", source, device, start, end, "mono"
                 )
+        if invalid:
+            self.diagnostics.append(
+                {
+                    "artifact": artifact.path,
+                    "reason": "invalid_trace_interval",
+                    "rows": invalid,
+                }
+            )
         if "rocpd_api" in tables:
             columns = {
                 row[1] for row in connection.execute("PRAGMA table_info(rocpd_api)")

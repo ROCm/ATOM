@@ -43,21 +43,51 @@ class Bottleneck:
         self, dataset: RunDataset, upstream: Mapping[str, AnalysisResult]
     ) -> AnalysisResult:
         """Keep Amdahl upper bounds separate from measured improvement."""
-        timing = upstream["stage_timing"].values
+        timing_result = upstream["stage_timing"]
+        timing = timing_result.values
         stages = timing.get("details", {}).get("stage_totals_s", {})
         total = timing.get("details", {}).get("step_total_s")
+        step_count = timing.get("details", {}).get("step_count", 0)
+
+        def per_step(seconds: float) -> float | None:
+            return seconds / step_count if step_count else None
+
+        # Where the learner's step time goes; overheads and waits are evidence
+        # of their own kind, not stages to speed up.
         evidence = [
             {
-                "kind": "rollout_starved" if name == "wait_rollout" else name,
+                "kind": _EVIDENCE_KIND.get(name, name),
+                "stage": name,
                 "seconds": seconds,
+                "seconds_per_step": per_step(seconds),
+                "share": seconds / total if number(total) and total > 0 else None,
+                "hint": _HINTS.get(_EVIDENCE_KIND.get(name, name)),
             }
             for name, seconds in stages.items()
             if number(seconds) and seconds > 0
         ]
+        budget = (
+            upstream["rollout"]
+            .values.get("details", {})
+            .get("state_seconds", {})
+            .get("budget_blocked")
+            if "rollout" in upstream
+            else None
+        )
+        if number(budget) and budget > 0:
+            evidence.append(
+                {
+                    "kind": "staleness_budget",
+                    "stage": None,
+                    "seconds": budget,
+                    "seconds_per_step": per_step(budget),
+                    "share": None,
+                    "hint": _HINTS["staleness_budget"],
+                }
+            )
         evidence.sort(key=lambda row: (-row["seconds"], row["kind"]))
         estimates = []
         data = indexed(dataset)
-        step_count = timing.get("details", {}).get("step_count", 0)
         async_mode = bool(
             data.events("group")
             or data.events("rollout_state")
@@ -112,12 +142,13 @@ class Bottleneck:
                 if not async_mode:
                     lower = upper = (total - reduction * seconds) / step_count
                     model = "serial_stage_reduction"
-                elif separated and name not in ("wait_rollout", "sync_drain"):
+                elif separated and name not in _WAITS:
                     sync = stages.get("update_weights", 0) / step_count
                     learner = (
                         total
                         - stages.get("wait_rollout", 0)
                         - stages.get("sync_drain", 0)
+                        - stages.get("sync_pause", 0)
                     ) / step_count - sync
                     if name == "update_weights":
                         sync *= 1 - reduction
@@ -163,8 +194,24 @@ class Bottleneck:
             and total > 0
             and abs(unexplained) / total > self.untracked_threshold
         ):
-            evidence.insert(0, {"kind": "unknown", "seconds": unexplained})
-        primary = evidence[0] if evidence else None
+            evidence.insert(
+                0,
+                {
+                    "kind": "unknown",
+                    "stage": None,
+                    "seconds": unexplained,
+                    "seconds_per_step": per_step(unexplained),
+                    "share": unexplained / total,
+                    "hint": _HINTS["unknown"],
+                },
+            )
+        # Primary and secondary rank the work and waits in a step; overheads
+        # (sync, validation) stay in the evidence table.
+        ranked = [row for row in evidence if row["stage"] not in _OVERHEADS]
+        primary = ranked[0] if ranked else None
+        reason = None
+        if timing_result.status != "ok":
+            reason = timing_result.reason or "stage_timing_" + timing_result.status
         return result(
             "bottleneck",
             {
@@ -173,12 +220,36 @@ class Bottleneck:
                     "s",
                     "observed_stage_total",
                     1,
+                    reason if primary else "no_stage_evidence",
                 )
             },
             tables={"pipeline_evidence": evidence, "opportunities": estimates},
             details={
                 "primary": primary,
-                "secondary": evidence[1] if len(evidence) > 1 else None,
+                "secondary": ranked[1] if len(ranked) > 1 else None,
                 "capacity_claim": "no saturation or allocation conclusion from activity",
             },
         )
+
+
+_EVIDENCE_KIND = {
+    "wait_rollout": "rollout_starved",
+    "sync_drain": "sync_drain",
+    "sync_pause": "sync_pause",
+}
+_WAITS = ("wait_rollout", "sync_drain", "sync_pause")
+_OVERHEADS = ("update_weights", "blocked_validation", "sync_pause")
+_HINTS = {
+    "rollout_starved": "learner waits for groups: more rollout capacity or a "
+    "larger staleness budget",
+    "sync_drain": "learner waits for in-flight groups before syncing: consider "
+    "partial rollout",
+    "sync_pause": "learner waits for the engine to pause before syncing",
+    "staleness_budget": "rollout blocked by the staleness budget: the learner "
+    "is the limit",
+    "update_actor": "learner compute bound: see L3 kernels for the update",
+    "old_log_prob": "learner forward recompute: see L3 kernels",
+    "gen": "generation on the step's critical path (synchronous rollout)",
+    "update_weights": "weight sync on the critical path",
+    "unknown": "time outside any recorded stage; add spans before tuning",
+}

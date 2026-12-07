@@ -31,12 +31,15 @@ QUALITY_KEYS = {
     "is_std": ("rollout_is_std", "rollout_corr/rollout_is_std"),
     "is_fraction_high": (
         "rollout_is_fraction_high",
+        "rollout_corr/rollout_is_ratio_fraction_high",
         "rollout_corr/rollout_is_fraction_high",
     ),
     "is_fraction_low": (
         "rollout_is_fraction_low",
+        "rollout_corr/rollout_is_ratio_fraction_low",
         "rollout_corr/rollout_is_fraction_low",
     ),
+    "ppo_kl": ("ppo_kl", "actor/ppo_kl"),
     "k3_kl": ("mismatch/k3_kl", "rollout_corr/k3_kl"),
     "response_length": ("response_length/mean",),
     "response_clip_ratio": ("response_length/clip_ratio",),

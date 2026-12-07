@@ -14,10 +14,61 @@ from atomrl.insight.api.dataset import RunDataset
 from atomrl.insight.core.analysis_utils import (
     indexed,
     metric,
-    number,
     options_checked,
+    record_loss,
     result,
 )
+
+
+def _queue_delta(data) -> tuple[int | None, dict[str, Any] | None]:
+    """Change of the ready queue over the window, from group and batch events.
+
+    ``rollout_state`` carries ``tokens_queued`` only when the submission state
+    changes, so between changes it is stale. The queue is rebuilt from the
+    events that move it, with the same token counts the rollout uses: a kept
+    group adds its ``response_tokens`` when it finishes, a batch takes its
+    groups' ``response_tokens``, and closing expires what is left. The queue
+    recorded at close is a cross-check.
+    """
+    groups = {e.attrs.get("group_id"): e for e in data.events("group")}
+    changes: list[tuple[int, int]] = []
+    for group in groups.values():
+        finished = group.attrs.get("finished_wall_ns")
+        tokens = group.attrs.get("response_tokens")
+        if group.attrs.get("kept") is not True:
+            continue
+        if type(finished) is not int or type(tokens) is not int:
+            return None, {"reason": "group_finish_or_tokens_missing"}
+        changes.append((finished, tokens))
+    for batch in data.events("batch"):
+        for group_id in batch.attrs.get("group_ids") or ():
+            group = groups.get(group_id)
+            tokens = group.attrs.get("response_tokens") if group else None
+            if type(tokens) is not int:
+                return None, {"reason": "consumed_group_not_recorded"}
+            changes.append((batch.wall_time_ns, -tokens))
+    closed = [e for e in data.events("rollout_state") if e.name == "closed"]
+    recorded_at_close = None
+    for event in closed:
+        expired = event.attrs.get("tokens_expired")
+        recorded_at_close = event.attrs.get("tokens_queued")
+        if type(expired) is int and expired:
+            changes.append((event.wall_time_ns, -expired))
+    changes.sort()
+
+    def queue_at(timestamp: int) -> int:
+        return sum(amount for at, amount in changes if at < timestamp)
+
+    start, end = data.window.start_ns, data.window.end_ns
+    check = None
+    if closed and type(recorded_at_close) is int:
+        derived = queue_at(closed[-1].wall_time_ns)
+        check = {
+            "derived_at_close": derived,
+            "recorded_at_close": recorded_at_close,
+            "agrees": derived == recorded_at_close,
+        }
+    return queue_at(end) - queue_at(start), check
 
 
 def _sum_known(records, key: str) -> tuple[int | None, int, int]:
@@ -91,8 +142,9 @@ class TokenFlow:
         }
         metrics = {}
         generated_samples = len(groups) if async_mode else len(rounds)
+        lost = bool(record_loss(data))
         for name, value in values.items():
-            reason = "record_loss" if data.diagnostics and value is not None else None
+            reason = "record_loss" if lost and value is not None else None
             if value is not None and value < 0:
                 value, reason = None, "inconsistent_token_counts"
             metrics[f"rl.token.{name}"] = metric(
@@ -203,23 +255,9 @@ class TokenFlow:
             ),
             {"fraction": fraction, "basis": "known_started_cohorts"},
         )
-        queue_events = sorted(
-            data.events("rollout_state"), key=lambda e: e.wall_time_ns
-        )
-        before = [e for e in queue_events if e.wall_time_ns < data.window.start_ns]
-        through = [e for e in queue_events if e.wall_time_ns < data.window.end_ns]
-        queue_start = before[-1].attrs.get("tokens_queued") if before else None
-        queue_end = through[-1].attrs.get("tokens_queued") if through else None
-        if through and through[-1].name == "closed" and number(queue_end):
-            # P1 records the ready queue before marking those tokens expired.
-            queue_end = 0
-        queue_delta = (
-            queue_end - queue_start
-            if number(queue_start) and number(queue_end)
-            else None
-        )
-        if not async_mode:
-            queue_delta = 0
+        queue_delta, queue_check = (0, None)
+        if async_mode:
+            queue_delta, queue_check = _queue_delta(data)
         conservation = None
         if all(
             value is not None
@@ -241,7 +279,7 @@ class TokenFlow:
         metrics["rl.token.queue_delta"] = metric(
             queue_delta,
             "tokens",
-            "boundary_difference",
+            "kept_finished_minus_taken_minus_expired",
             2 if queue_delta is not None else 0,
         )
         metrics["rl.token.retained_residual"] = metric(
@@ -263,6 +301,7 @@ class TokenFlow:
                 },
                 "population": "response_mask_positions",
                 "values": values,
+                "queue_check": queue_check,
                 "loss_classes": {
                     "algorithmic": ["rejected", "masked"],
                     "execution": ["truncated", "expired", "cancelled", "uncommitted"],

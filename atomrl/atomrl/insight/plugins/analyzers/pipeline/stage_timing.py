@@ -2,7 +2,20 @@
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
 # Copyright (c) 2026 ATOM Project Contributors
 
-"""Existing stage timers, exclusive drain time, and untracked residuals."""
+"""Existing stage timers, the learner's waits, and untracked residuals.
+
+``step = sum(stages) + untracked``, per step and over the window. In async
+modes the learner's wait splits three ways, and the parts add up to
+``async/trainer_wait_s``:
+
+- ``starvation``: ``rl.stage.wait_rollout``, waiting for groups;
+- ``sync_drain``: ``rl.sync.drain``, waiting for in-flight groups before a
+  sync without partial rollout;
+- ``sync_pause``: pausing the engine before a sync with partial rollout. It
+  has no span of its own (``rl.sync.pause`` covers the time the engine stays
+  paused, which overlaps the sync), so it is the recorded wait minus the
+  other two.
+"""
 
 from __future__ import annotations
 
@@ -20,9 +33,21 @@ from atomrl.insight.core.analysis_utils import (
     number,
     options_checked,
     percentile,
+    record_loss,
     result,
 )
 from atomrl.insight.core.intervals import exclusive_durations, intersection
+
+# The learner's own stage spans plus the blocking part of a sync.
+_SPAN_STAGES = {"rl.sync.drain": "sync_drain"}
+# Tolerance for the trainer-wait identity: timer rounding and span clipping.
+_WAIT_TOLERANCE_S = 0.05
+
+
+def _stage_name(span_name: str) -> str | None:
+    if span_name.startswith("rl.stage."):
+        return span_name.removeprefix("rl.stage.")
+    return _SPAN_STAGES.get(span_name)
 
 
 class StageTiming:
@@ -40,59 +65,117 @@ class StageTiming:
     ) -> AnalysisResult:
         """Produce per-step and window totals with explicit unexplained time."""
         data = indexed(dataset)
-        steps = data.selected("step")
-        totals = []
-        rows = []
-        spans: dict[str, list[tuple[int, int]]] = defaultdict(list)
+        steps = sorted(
+            data.selected("step"), key=lambda e: e.step if e.step is not None else -1
+        )
         boundaries = (data.window.start_ns, data.window.end_ns)
+
+        # Each step's own interval, from its timer back from when it ended.
+        intervals: dict[int, tuple[int, int]] = {}
+        durations: dict[int, float] = {}
+        trainer_wait: dict[int, float] = {}
+        for event in steps:
+            values = event.attrs.get("metrics", {})
+            value = values.get("timing_s/step")
+            if event.step is None or not number(value) or value < 0:
+                continue
+            durations[event.step] = value
+            intervals[event.step] = (
+                event.wall_time_ns - round(value * 1e9),
+                event.wall_time_ns,
+            )
+            wait = values.get("async/trainer_wait_s")
+            if number(wait) and wait >= 0:
+                trainer_wait[event.step] = wait
+
+        def owner(event) -> int | None:
+            """The step a span belongs to: its own step, else the one containing it."""
+            if event.step is not None and event.step in intervals:
+                return event.step
+            middle = (event.start_ns + event.end_ns) // 2
+            for step, (start, end) in intervals.items():
+                if start <= middle <= end:
+                    return step
+            return None
+
+        window_spans: dict[str, list[tuple[int, int]]] = defaultdict(list)
+        step_spans: dict[int, dict[str, list[tuple[int, int]]]] = defaultdict(
+            lambda: defaultdict(list)
+        )
         blocked = 0.0
+        unowned = 0
         for event in data.events("span"):
             if event.source_id != "controller":
                 continue
             if event.clock != "wall" or event.start_ns is None or event.end_ns is None:
                 continue
+            name = _stage_name(event.name)
+            if name is None:
+                continue
             clips = intersection([(event.start_ns, event.end_ns)], [boundaries])
             if not clips:
                 continue
-            if event.name.startswith("rl.stage.") or event.name == "rl.sync.drain":
-                spans[
-                    event.name.removeprefix("rl.stage.").removeprefix("rl.sync.")
-                ].extend(clips)
-            if event.name == "rl.stage.validation" and number(
-                event.attrs.get("blocked_s")
-            ):
+            window_spans[name].extend(clips)
+            step = owner(event)
+            if step is None:
+                unowned += 1
+            else:
+                step_spans[step][name].extend(clips)
+            if name == "validation" and number(event.attrs.get("blocked_s")):
                 blocked += event.attrs["blocked_s"]
+
+        exclusive, ambiguous = exclusive_durations(window_spans)
+        stage_seconds = {name: ns / 1e9 for name, ns in exclusive.items()}
+
+        # Per step: exclusive stage time, the trainer-wait split and the residual.
+        rows = []
+        pause_total = 0.0
+        wait_mismatch = []
         for event in steps:
-            values = event.attrs.get("metrics", {})
-            value = values.get("timing_s/step")
-            if number(value) and value >= 0:
-                totals.append(value)
-                rows.append(
-                    {
-                        "step": event.step,
-                        "duration_s": value,
-                        "reported_timers_s": {
-                            key.removeprefix("timing_s/"): val
-                            for key, val in values.items()
-                            if key.removeprefix("timing_s/") in TIMING_TO_STAGE
-                            and key.startswith("timing_s/")
-                            and number(val)
-                        },
-                    }
-                )
-        n = len(totals)
-        exclusive, ambiguous = exclusive_durations(spans)
-        stage_seconds = {
-            name: nanoseconds / 1e9 for name, nanoseconds in exclusive.items()
-        }
-        if "drain" in stage_seconds:
-            stage_seconds["sync_drain"] = stage_seconds.pop("drain")
+            step = event.step
+            if step not in durations:
+                continue
+            own, _ = exclusive_durations(step_spans.get(step, {}))
+            stages = {name: ns / 1e9 for name, ns in own.items() if ns}
+            starvation = stages.get("wait_rollout", 0.0)
+            drain = stages.get("sync_drain", 0.0)
+            pause = None
+            if step in trainer_wait:
+                pause = trainer_wait[step] - starvation - drain
+                if pause < -_WAIT_TOLERANCE_S:
+                    wait_mismatch.append(step)
+                pause = max(0.0, pause)
+                if pause:
+                    stages["sync_pause"] = pause
+                pause_total += pause
+            reported = {
+                key.removeprefix("timing_s/"): val
+                for key, val in event.attrs.get("metrics", {}).items()
+                if key.startswith("timing_s/")
+                and key.removeprefix("timing_s/") in TIMING_TO_STAGE
+                and number(val)
+            }
+            rows.append(
+                {
+                    "step": step,
+                    "duration_s": durations[step],
+                    "stages_s": stages,
+                    "untracked_s": durations[step] - sum(stages.values()),
+                    "trainer_wait_s": trainer_wait.get(step),
+                    "reported_timers_s": reported,
+                }
+            )
+        if pause_total:
+            stage_seconds["sync_pause"] = pause_total
         if blocked:
             stage_seconds["blocked_validation"] = blocked
+
+        n = len(durations)
+        totals = list(durations.values())
         summed = sum(totals)
         residual = summed - sum(stage_seconds.values())
         issues = None
-        if n != len(steps) or data.diagnostics:
+        if n != len(steps) or record_loss(data):
             issues = "incomplete_timing_inputs"
         if residual < -1e-6 or ambiguous:
             issues = "overlapping_or_inconsistent_stage_times"
@@ -112,15 +195,44 @@ class StageTiming:
             metrics[f"rl.stage.{name}.duration"] = metric(
                 seconds / n if n else None, "s", "mean", n, issues, coverage
             )
-        wait = stage_seconds.get("wait_rollout", 0) + stage_seconds.get("sync_drain", 0)
+
+        # The learner's wait: starvation + sync drain + sync pause.
+        starvation = stage_seconds.get("wait_rollout", 0.0)
+        drain = stage_seconds.get("sync_drain", 0.0)
+        async_mode = bool(trainer_wait) or "wait_rollout" in stage_seconds
+        wait_reason = issues
+        if trainer_wait and len(trainer_wait) != n:
+            wait_reason = "trainer_wait_not_recorded_every_step"
+        if wait_mismatch:
+            wait_reason = "trainer_wait_below_recorded_spans"
+        wait = (
+            sum(trainer_wait.values())
+            if trainer_wait
+            else (starvation + drain if async_mode else 0.0)
+        )
+        for name, seconds, aggregation in (
+            ("wait", wait, "mean_of_async_trainer_wait_s"),
+            ("starvation", starvation, "mean_of_wait_rollout_spans"),
+            ("sync_drain", drain, "mean_of_sync_drain_spans"),
+            ("sync_pause", pause_total, "trainer_wait_minus_recorded_spans"),
+        ):
+            metrics[f"rl.trainer.{name}"] = metric(
+                seconds / n if n else None,
+                "s",
+                aggregation,
+                n,
+                wait_reason,
+                coverage,
+            )
         metrics["rl.trainer.wait_share"] = metric(
             wait / summed if summed else None,
             "ratio",
             "ratio_of_sums",
             n,
-            issues,
+            wait_reason,
             coverage,
         )
+
         old_seconds = stage_seconds.get("old_log_prob")
         learner_gpus = gpu_count(data, "actor")
         lengths = [
@@ -183,5 +295,13 @@ class StageTiming:
                 "ambiguous_overlap_s": ambiguous / 1e9,
                 "step_count": n,
                 "wall_time_s": data.window.wall_time_s,
+                "trainer_wait_s": {
+                    "total": wait,
+                    "starvation": starvation,
+                    "sync_drain": drain,
+                    "sync_pause": pause_total,
+                },
+                "async": async_mode,
+                "spans_outside_steps": unowned,
             },
         )

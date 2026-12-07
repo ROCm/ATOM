@@ -38,14 +38,40 @@
     }
   },
   "markdown_sections": [
-    "## Header",
-    "## Coverage",
-    "## L1 Outcome",
-    "## L2 Pipeline",
+    "## HEADER",
+    "## L1 OUTCOME",
+    "## L2 PIPELINE",
     "## L3 GPU",
-    "## L4 Hardware",
-    "## Estimates",
+    "## L4 HARDWARE",
+    "## ESTIMATES",
     "## NOT RUN",
-    "## Provenance"
+    "## PROVENANCE"
+  ],
+  "markdown_blocks": {
+    "HEADER": ["RUN", "JOB", "POOLS", "WINDOW", "PROVENANCE", "COVERAGE"],
+    "L1 OUTCOME": ["QUALITY", "GOODPUT", "GPU-HOURS", "TIME-TO-QUALITY"],
+    "L2 PIPELINE": [
+      "STEP TIME",
+      "BOTTLENECK",
+      "TRAINER WAIT",
+      "ROLLOUT",
+      "WEIGHT SYNC",
+      "TOKEN FLOW (window)",
+      "COHORT",
+      "LOSSES",
+      "FRESHNESS",
+      "LEARNING",
+      "OLD LOG-PROB"
+    ],
+    "L3 GPU": ["KERNELS", "MEMORY"],
+    "L4 HARDWARE": ["POWER AND CLOCKS", "RELIABILITY"],
+    "ESTIMATES": ["OPPORTUNITIES"],
+    "NOT RUN": ["ANALYZERS", "METRICS", "LATER PHASES"],
+    "PROVENANCE": ["RECORDED"]
+  },
+  "markdown_lines": [
+    "- admitted 45 tok/s, committed 40 tok/s, published 30 tok/s",
+    "- admitted 450 tokens, committed 400 tokens, published 300 tokens, queue change 0 tokens",
+    "- **RUN** test, attempt 0, complete"
   ]
 }

@@ -97,10 +97,12 @@ class JsonlReader:
         sources: dict[str, dict[int, InsightEvent]] = defaultdict(dict)
         statistics: dict[str, Counter[str]] = defaultdict(Counter)
         for path in sorted(attempt_dir.glob("events.*.jsonl")):
-            with path.open(encoding="utf-8") as stream:
+            # Binary lines: a crash can cut the final line inside a UTF-8
+            # sequence, so each line is decoded inside its own try.
+            with path.open("rb") as stream:
                 line = stream.readline()
                 try:
-                    header = json.loads(line)
+                    header = json.loads(line.decode("utf-8"))
                     if not isinstance(header, dict):
                         raise TypeError("header is not an object")
                     version = header.get("schema_version")
@@ -109,7 +111,7 @@ class JsonlReader:
                             f"unsupported newer schema {version}: {path}"
                         )
                     if (
-                        not line.endswith("\n")
+                        not line.endswith(b"\n")
                         or header.get(HEADER_KEY) != 1
                         or type(version) is not int
                         or not accepts_schema(version)
@@ -129,13 +131,13 @@ class JsonlReader:
                 records = sources[header["source_id"]]
                 counts = statistics[header["source_id"]]
                 for line in stream:
-                    if not line.endswith("\n"):
+                    if not line.endswith(b"\n"):
                         counts["truncated_final_line"] += 1
                         continue
                     if not line.strip():
                         continue
                     try:
-                        raw = json.loads(line)
+                        raw = json.loads(line.decode("utf-8"))
                         version = (
                             raw.get("schema_version") if isinstance(raw, dict) else None
                         )

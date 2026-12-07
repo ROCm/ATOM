@@ -23,6 +23,9 @@ def flow_id(run: str, attempt: Any, kind: str, identity: Any) -> str:
     ]
 
 
+MARKER_US = 1  # duration of the slice a point event is drawn as
+
+
 class Perfetto:
     """Export semantic tracks by default and raw kernels only on request."""
 
@@ -103,6 +106,24 @@ class Perfetto:
                     }
                 )
 
+        def marker(
+            name: str, timestamp: int, lane: str, args: Mapping[str, Any]
+        ) -> None:
+            # A point event as a 1 us slice: Perfetto binds flow endpoints
+            # only to slices, never to instants.
+            if origin <= timestamp < data.window.end_ns:
+                events.append(
+                    {
+                        "ph": "X",
+                        "name": name,
+                        "pid": 1,
+                        "tid": track(lane),
+                        "ts": (timestamp - origin) / 1000,
+                        "dur": MARKER_US,
+                        "args": {"original_wall_ns": timestamp, **args},
+                    }
+                )
+
         def span(
             name: str, start: int, end: int, lane: str, args: Mapping[str, Any]
         ) -> None:
@@ -167,7 +188,7 @@ class Perfetto:
             elif event.kind == "step":
                 instant("step", event.wall_time_ns, "controller/steps", args)
             elif event.kind in ("batch", "update", "weight_sync"):
-                instant(
+                marker(
                     event.kind + "/" + event.name,
                     event.wall_time_ns,
                     "controller/" + event.kind,
@@ -251,40 +272,56 @@ class Perfetto:
         def link(
             kind: str,
             identity: Any,
-            left: Any,
-            right: Any,
+            left_ns: int | None,
+            right_ns: int | None,
             left_track: str,
             right_track: str,
         ) -> None:
+            # Each endpoint must lie inside a slice drawn on its lane: the
+            # 1 us marker of a point event, or the group span itself.
             if (
-                not left
-                or not right
-                or not data.window.contains(left)
-                or not data.window.contains(right)
+                type(left_ns) is not int
+                or type(right_ns) is not int
+                or right_ns <= left_ns
+                or not origin <= left_ns < data.window.end_ns
+                or not origin <= right_ns < data.window.end_ns
             ):
                 return
+            # One id per arrow; the hash separates kinds, attempts and pairs.
             token = flow_id(
                 str(data.manifest.get("run_id")),
                 data.manifest.get("attempt_id"),
                 kind,
                 identity,
             )
-            for phase, event, lane in (
-                ("s", left, left_track),
-                ("f", right, right_track),
+            for phase, timestamp, lane in (
+                ("s", left_ns, left_track),
+                ("f", right_ns, right_track),
             ):
                 events.append(
                     {
                         "ph": phase,
                         "name": kind,
+                        "cat": "atomrl",
                         "id": token,
                         "pid": 1,
                         "tid": track(lane),
-                        "ts": (event.wall_time_ns - origin) / 1000,
+                        "ts": (timestamp - origin) / 1000,
                         **({"bp": "e"} if phase == "f" else {}),
                     }
                 )
 
+        def at(event: Any) -> int | None:
+            return event.wall_time_ns if event is not None else None
+
+        def group_bounds(group: Any) -> tuple[int, int] | None:
+            start = group.attrs.get("submitted_wall_ns") if group else None
+            end = group.attrs.get("finished_wall_ns") if group else None
+            if type(start) is int and type(end) is int and end > start:
+                return start, end
+            return None
+
+        linked_syncs: set[tuple[str, int]] = set()
         for update_id, update in data.correlation.updates.items():
             started = data.correlation.update_starts.get(update_id)
             if started and started.wall_time_ns <= update.wall_time_ns:
@@ -302,36 +339,67 @@ class Perfetto:
             link(
                 "batch-update",
                 update_id,
-                batch,
-                update,
+                at(batch),
+                at(update),
                 "controller/batch",
                 "controller/update",
             )
+            published = data.correlation.published.get(update_id)
             link(
                 "update-sync",
                 update_id,
-                update,
-                data.correlation.published.get(update_id),
+                at(update),
+                at(published),
                 "controller/update",
                 "controller/weight_sync",
             )
-            published = data.correlation.published.get(update_id)
-            link(
-                "sync-activated-version",
-                update_id,
-                published,
-                published,
-                "controller/weight_sync",
-                "controller/versions",
+            # Several updates can be published by one sync: one arrow per sync.
+            if published is None:
+                continue
+            identity = (published.source_id, published.sequence_id)
+            if identity in linked_syncs:
+                continue
+            linked_syncs.add(identity)
+            version = published.attrs.get("activated_version")
+            duration = published.attrs.get("duration_s")
+            # Groups can start on the new version before the controller records
+            # completion, so the arrow leaves the sync's duration span at its
+            # start (or its completed marker when the duration is unknown).
+            timed = type(duration) in (int, float) and duration > 0
+            began = published.wall_time_ns - (round(duration * 1e9) if timed else 0)
+            # The version is active once a rollout group starts on it; with no
+            # such group the arrow is dropped rather than drawn zero-length.
+            first = min(
+                (
+                    (bounds[0], group)
+                    for group in data.correlation.groups.values()
+                    if type(version) is int
+                    and group.attrs.get("start_version") == version
+                    and (bounds := group_bounds(group))
+                    and bounds[0] >= began
+                ),
+                key=lambda item: item[0],
+                default=None,
             )
+            if first is not None:
+                link(
+                    "sync-activated-version",
+                    identity,
+                    began,
+                    first[0],
+                    "controller/sync duration" if timed else "controller/weight_sync",
+                    f"rollout/{first[1].attrs.get('replica')}/groups",
+                )
         for group_id, batches in data.correlation.group_batches.items():
+            group = data.correlation.groups.get(group_id)
+            bounds = group_bounds(group)
             for batch_id in batches:
-                group = data.correlation.groups.get(group_id)
                 link(
                     "group-batch",
                     (group_id, batch_id),
-                    group,
-                    data.correlation.batches.get(batch_id),
+                    # Inside the group span, as close to its end as 1 us allows.
+                    max(bounds[0], bounds[1] - MARKER_US * 1000) if bounds else None,
+                    at(data.correlation.batches.get(batch_id)),
                     f"rollout/{group.attrs.get('replica') if group else 'unknown'}/groups",
                     "controller/batch",
                 )

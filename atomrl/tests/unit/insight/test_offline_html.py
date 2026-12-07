@@ -7,6 +7,7 @@
 from __future__ import annotations
 
 import json
+import re
 from dataclasses import replace
 from html.parser import HTMLParser
 from pathlib import Path
@@ -90,15 +91,16 @@ def test_html_all_bound_values_match_summary_and_has_no_external_assets(tmp_path
         assert value == resolve(summary, path)
     assert not parsed.external
     for heading in (
-        "Step timer",
+        "Step time",
         "Admitted goodput",
         "Trainer wait share",
         "Reward",
-        "L1 Outcome",
-        "L2 Pipeline",
+        "HEADER",
+        "L1 OUTCOME",
+        "L2 PIPELINE",
         "L3 GPU",
-        "L4 Hardware",
-        "Estimates",
+        "L4 HARDWARE",
+        "ESTIMATES",
         "NOT RUN",
     ):
         assert heading in page
@@ -160,9 +162,19 @@ def test_fixed_summary_contract_and_markdown_sections(tmp_path):
     assert actual["summary_schema_version"] == expected["summary_schema_version"]
     for key, value in expected["metrics"].items():
         assert actual["metrics"][key] == value
-    headings = [
-        line
-        for line in (tmp_path / "report.md").read_text(encoding="utf-8").splitlines()
-        if line.startswith("## ")
-    ]
+    text = (tmp_path / "report.md").read_text(encoding="utf-8")
+    headings = [line for line in text.splitlines() if line.startswith("## ")]
     assert headings == expected["markdown_sections"]
+    blocks, section = {}, None
+    for line in text.splitlines():
+        if line.startswith("## "):
+            section = line[3:]
+            blocks[section] = []
+        match = re.match(r"^(?:- )?\*\*(.+?)\*\*", line)
+        if match and section:
+            blocks[section].append(match.group(1))
+    assert blocks == expected["markdown_blocks"]
+    for line in expected["markdown_lines"]:
+        assert line in text.splitlines(), [
+            other for other in text.splitlines() if other[:12] == line[:12]
+        ]

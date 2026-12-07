@@ -16,6 +16,7 @@ from atomrl.insight.core.analysis_utils import (
     indexed,
     metric,
     options_checked,
+    record_loss,
     result,
 )
 
@@ -62,7 +63,7 @@ class Goodput:
                     unknown = True
             totals[name] = None if not supported or unknown else total
             counts[name] = n
-            if data.diagnostics:
+            if record_loss(data) or links.diagnostics:
                 issues[name] = "incomplete_lifecycle"
         metrics = {}
         seconds = window.wall_time_s
@@ -174,7 +175,7 @@ class Goodput:
                 len(population),
                 (
                     "incomplete_lifecycle"
-                    if total is not None and data.diagnostics
+                    if total is not None and record_loss(data)
                     else (
                         None
                         if total is not None

@@ -500,7 +500,7 @@ def test_cli_report_timeline_status_and_strict(tmp_path, capsys):
     assert main(["report", str(source), "--out-dir", str(out)]) == 0
     summary = json.loads((out / "summary.json").read_text(encoding="utf-8"))
     assert summary["summary_schema_version"] == 1
-    assert "## L2 Pipeline" in (out / "report.md").read_text(encoding="utf-8")
+    assert "## L2 PIPELINE" in (out / "report.md").read_text(encoding="utf-8")
     assert main(["report", str(source), "--out-dir", str(out), "--strict"]) == 1
     assert main(["timeline", str(source), "-o", str(out / "timeline.json")]) == 0
     timeline = json.loads((out / "timeline.json").read_text())

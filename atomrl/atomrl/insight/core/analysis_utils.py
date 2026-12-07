@@ -67,6 +67,56 @@ def metric(
     return result
 
 
+# Reasons that qualify a value without saying the analyzer lacked data: a
+# caveat on how the value is measured, an option the user didn't pass, or a
+# capability outside P2. They never downgrade an analyzer's status.
+CAVEAT_REASONS = frozenset(
+    {
+        "batch_counts_not_kernel_work",
+        "bucketed_response_lengths",
+        "capacity_not_calibrated",
+        "capture_completeness_unknown",
+        "not_applicable",
+        "not_in_p2",
+        "target_not_supplied",
+    }
+)
+
+# Reader counters that mean recorded events may be missing.
+_LOSS_COUNTERS = (
+    "truncated_final_line",
+    "invalid_records",
+    "sequence_gaps",
+    "missing_initial_sequences",
+)
+_LOSS_REASONS = frozenset(
+    {
+        "health_unavailable",
+        "manifest_unavailable",
+        "no_events",
+        "producer_invalid_events",
+        "reader_coverage_unknown",
+        "sink_record_loss",
+        "unaligned_events",
+    }
+)
+
+
+def record_loss(dataset: RunDataset) -> list[dict[str, Any]]:
+    """Diagnostics meaning events may be missing, not every caveat.
+
+    Correlation notes such as a final update still in flight, or clock
+    uncertainty, don't lose records, so they don't make counts partial.
+    """
+    lost = []
+    for item in indexed(dataset).diagnostics:
+        if item.get("reason") in _LOSS_REASONS or any(
+            number(item.get(key)) and item.get(key) > 0 for key in _LOSS_COUNTERS
+        ):
+            lost.append(item)
+    return lost
+
+
 def result(
     name: str,
     metrics: Mapping[str, Any],
@@ -74,13 +124,27 @@ def result(
     tables: Mapping[str, Any] | None = None,
     details: Mapping[str, Any] | None = None,
 ) -> AnalysisResult:
-    """Derive analyzer status from its metric statuses rather than hiding gaps."""
+    """Derive analyzer status from its metric statuses rather than hiding gaps.
+
+    An analyzer is ``unavailable`` when it produced no value, ``partial`` when
+    a value it produced lacks data, and ``ok`` otherwise. A metric that is
+    unavailable on its own (its input isn't recorded) is listed with its
+    reason; it doesn't make the values beside it partial. Caveats in
+    ``CAVEAT_REASONS`` never downgrade the analyzer. The analyzer's reason is
+    the most common reason among the metrics that downgraded it.
+    """
     statuses = [item["status"] for item in metrics.values()]
-    status = (
-        "unavailable"
-        if not statuses or all(s == "unavailable" for s in statuses)
-        else "partial" if any(s != "ok" for s in statuses) else "ok"
-    )
+    gaps = [
+        item.get("reason") or "missing_data"
+        for item in metrics.values()
+        if item["status"] == "partial" and item.get("reason") not in CAVEAT_REASONS
+    ]
+    if not statuses or all(s == "unavailable" for s in statuses):
+        status = "unavailable"
+        gaps = [item.get("reason") or "missing_data" for item in metrics.values()]
+    else:
+        status = "partial" if gaps else "ok"
+    reason = max(sorted(set(gaps)), key=gaps.count) if gaps else None
     return AnalysisResult(
         name,
         status,
@@ -89,7 +153,7 @@ def result(
             "tables": dict(tables or {}),
             "details": dict(details or {}),
         },
-        None if status == "ok" else "incomplete_inputs",
+        None if status == "ok" else (reason or "missing_data"),
         {
             "metrics_available_fraction": (
                 sum(s != "unavailable" for s in statuses) / len(statuses)

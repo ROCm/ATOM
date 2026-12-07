@@ -68,6 +68,14 @@ class IndexedDataset:
             sorted(events, key=lambda e: (e.source_id, e.sequence_id))
         )
         self.alignment = ClockAlignment(manifest, self.raw_records)
+        # An engine snapshot's read time is the rollout server's clock.
+        replica_sources = {
+            info.get("replica"): name
+            for name, info in (manifest.get("sources") or {}).items()
+            if isinstance(info, Mapping)
+            and info.get("role") == "rollout"
+            and type(info.get("replica")) is int
+        }
         normalized, alignment_issues = [], []
         self.unaligned_events = []
         for event in self.raw_records:
@@ -96,6 +104,15 @@ class IndexedDataset:
                         event.source_id, attrs[key], "wall"
                     )
                     attrs[key] = converted[0] if converted else None
+            if event.kind == "engine" and type(attrs.get("read_wall_ns")) is int:
+                server = replica_sources.get(attrs.get("replica"))
+                converted = (
+                    self.alignment.convert(server, attrs["read_wall_ns"], "wall")
+                    if server
+                    else None
+                )
+                # Unaligned: fall back to when the controller recorded it.
+                attrs["read_wall_ns"] = converted[0] if converted else None
             normalized.append(
                 replace(
                     event,
@@ -173,6 +190,8 @@ class IndexedDataset:
         if not self.records:
             return Window(0, 0, *(steps or (None, None)))
         if steps is None:
+            # The whole attempt; still say which steps it holds.
+            seen = [e.step for e in self._events.get("step", ()) if e.step is not None]
             return Window(
                 min(
                     (
@@ -183,6 +202,8 @@ class IndexedDataset:
                     for e in self.records
                 ),
                 max(e.wall_time_ns for e in self.records) + 1,
+                min(seen) if seen else None,
+                max(seen) if seen else None,
             )
         if steps[0] < 0 or steps[1] < steps[0]:
             raise ValueError("steps must be nonnegative and ordered")

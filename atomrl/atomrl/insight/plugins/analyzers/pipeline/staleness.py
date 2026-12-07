@@ -12,6 +12,7 @@ from typing import Any
 from atomrl.insight.api.analysis import AnalysisResult, DataRequirements
 from atomrl.insight.api.dataset import RunDataset
 from atomrl.insight.core.analysis_utils import (
+    config,
     indexed,
     metric,
     options_checked,
@@ -63,6 +64,7 @@ class Staleness:
                 ):
                     missing += 1
                     continue
+                submitted = group.attrs.get("submitted_wall_ns") if group else None
                 rows.append(
                     {
                         "batch_id": batch.attrs.get("batch_id"),
@@ -71,6 +73,13 @@ class Staleness:
                         "s_min": version - finish,
                         "response_tokens": weight,
                         "mixed_version": start != finish,
+                        # Wall-clock age from submission to consumption.
+                        "age_s": (
+                            (batch.wall_time_ns - submitted) / 1e9
+                            if type(submitted) is int
+                            and submitted <= batch.wall_time_ns
+                            else None
+                        ),
                     }
                 )
         n, total = len(rows), sum(r["response_tokens"] for r in rows)
@@ -120,6 +129,28 @@ class Staleness:
             reason,
             coverage,
         )
+        ages = [r["age_s"] for r in rows if r["age_s"] is not None]
+        age_reason = (
+            "group_submission_time_not_recorded"
+            if n and len(ages) < n and data.events("group")
+            else reason
+        )
+        if not data.events("group"):
+            # One-step batches carry a version, not a submission time.
+            age_reason = "not_applicable"
+        for name, fraction in (("p50", 0.5), ("p95", 0.95)):
+            metrics[f"rl.staleness.age_{name}"] = metric(
+                percentile(ages, fraction),
+                "s",
+                f"group_{name}",
+                len(ages),
+                age_reason,
+                {
+                    "fraction": len(ages) / n if n else 0,
+                    "denominator": n,
+                    "basis": "consumed_groups",
+                },
+            )
         return result(
             "staleness",
             metrics,
@@ -127,5 +158,12 @@ class Staleness:
             details={
                 "weight": "consumed_response_tokens",
                 "exact_token_versions": False,
+                # A budget the rollout plans with, not a bound on what's observed.
+                "staleness_threshold": (
+                    config(data, "controller.ray.fully_async", {}) or {}
+                ).get("staleness_threshold"),
+                "partial_rollout": (
+                    config(data, "controller.ray.fully_async", {}) or {}
+                ).get("partial_rollout"),
             },
         )
