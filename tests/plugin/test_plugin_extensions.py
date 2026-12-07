@@ -162,6 +162,39 @@ def test_legacy_prepare_model_scopes_sglang_compile_cache(monkeypatch, tmp_path)
     assert os.path.basename(scoped).startswith("ext_")
 
 
+def test_apply_extension_model_installer_runs_only_when_extensions_loaded(monkeypatch):
+    from atom.models import registry
+    from atom.plugin.prepare import apply_extension_model_installer
+
+    called = []
+
+    def fake_installer(model, config, drafter, *, metadata_builder=None):
+        called.append((model, config, drafter, metadata_builder))
+        return ("wrapped", model)
+
+    mod = types.ModuleType("_fake_ext_installer_mod")
+    mod.install = fake_installer
+    monkeypatch.setitem(sys.modules, "_fake_ext_installer_mod", mod)
+    monkeypatch.setitem(
+        registry.mono_decode_installers, "FakeArch", "_fake_ext_installer_mod.install"
+    )
+    cfg = types.SimpleNamespace(hf_config=types.SimpleNamespace(architectures=["FakeArch"]))
+    model = object()
+    builder = object()
+
+    # No extension loaded -> untouched, installer not called.
+    assert (
+        apply_extension_model_installer(model, cfg, metadata_builder=builder) is model
+    )
+    assert called == []
+
+    # Extension loaded -> installer runs and replaces model.
+    extensions._loaded["plugin_poc"] = "0.0.0"
+    got = apply_extension_model_installer(model, cfg, metadata_builder=builder)
+    assert got == ("wrapped", model)
+    assert called == [(model, cfg, None, builder)]
+
+
 # -- entry-point wiring (source check) -----------------------------------------------
 
 

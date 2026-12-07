@@ -1323,6 +1323,14 @@ class ATOMModelBase(nn.Module, VllmModel, SupportsQuant, SupportsPP):
             )
             self.model.has_own_embed_tokens = self.has_own_embed_tokens
             self.model.has_own_lm_head = self.has_own_lm_head
+        if not is_mtp_draft_model and not self._is_standalone_draft:
+            from atom.plugin.prepare import apply_extension_model_installer
+
+            self.model = apply_extension_model_installer(
+                self.model,
+                self.atom_config,
+                metadata_builder=getattr(self, "_deepseek_v41_builder", None),
+            )
         return loaded_weights_record
 
     def compute_logits(

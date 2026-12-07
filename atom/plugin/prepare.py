@@ -241,3 +241,38 @@ def prepare_model(config: Any, engine: str):
         )
 
     raise ValueError(f"prepare_model does not support engine {engine!r}")
+
+
+def apply_extension_model_installer(
+    model,
+    atom_config,
+    *,
+    drafter=None,
+    metadata_builder=None,
+):
+    """Run an extension-installed ``mono_decode_installers[arch]`` hook after
+    weights load in plugin mode (vLLM / SGLang).
+
+    No-op when no extension is loaded, so stock plugin mode keeps its exact
+    model and pays zero extra work.
+    """
+    from atom import extensions
+
+    if not extensions.loaded_extensions():
+        return model
+    arches = getattr(getattr(atom_config, "hf_config", None), "architectures", None)
+    if not arches:
+        return model
+    from atom.models.registry import mono_decode_installers
+    from atom.utils import resolve_obj_by_qualname
+
+    installer = mono_decode_installers.get(arches[0])
+    if installer is None:
+        return model
+    return resolve_obj_by_qualname(installer)(
+        model,
+        atom_config,
+        drafter,
+        metadata_builder=metadata_builder,
+    )
+

@@ -565,11 +565,14 @@ class _AtomCausalLMBaseForSglang(nn.Module):
             return result
 
         from atom.model_loader.loader import load_model_in_plugin_mode
+        from atom.plugin.prepare import apply_extension_model_installer
 
         with plugin_runtime_scope(framework="sglang", atom_config=self.atom_config):
-            return load_model_in_plugin_mode(
+            loaded = load_model_in_plugin_mode(
                 model=self.model, config=self.atom_config, prefix="model."
             )
+        self.model = apply_extension_model_installer(self.model, self.atom_config)
+        return loaded
 
 
 EntryClass = []
