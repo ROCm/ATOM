@@ -13,11 +13,14 @@
 # trimming leading whitespace) so it cannot fire from inside ordinary prose, a quoted log or a
 # code block; non-allowlisted commenters are ignored.
 #
-# Two jobs so an unauthorized comment never touches the self-hosted box:
+# An unauthorized comment never touches the self-hosted box:
 #   gate    (ubuntu-latest): quote-aware trigger + allowlist check, reading authorized.txt
 #           from the default branch (or the ATOM_REVIEW_AUTHORIZED repo var).
 #   review  (self-hosted atom-bot): checkout, claim 👀, run_one.sh (headless agent review),
-#           then _publish.py posts the review; a failed run gets one PR comment with its URL.
+#           then _publish.py posts the review.
+#   report  (ubuntu-latest): an authorized review that did not succeed (failed, timed
+#           out, cancelled, its runner lost, or never started) gets one PR comment with
+#           the run's URL.
 name: atom-review-bot
 
 on:
@@ -30,11 +33,6 @@ permissions:
                           # review comments via `gh api .../pulls/<n>/comments`. Posting
                           # is the bot's own token (ATOM_BOT_TOKEN).
   actions: read           # fetch.sh reads the head's CI runs (`gh run list`, `gh run view --log-failed`).
-
-concurrency:
-  # Serialize repeated triggers on the same PR; do not cancel an in-flight review.
-  group: atom-review-${{ github.event.issue.number }}
-  cancel-in-progress: false
 
 jobs:
   gate:
@@ -148,10 +146,20 @@ jobs:
           cp -R "${{ steps.rl.outputs.dir }}/reports" .claude/skills/review-pr/
           python3 .claude/skills/review-pr/_publish.py "$PR" --post
 
+  report:
+    # On a GitHub-hosted runner, so it runs whatever became of the self-hosted job: a
+    # failed step, a timeout, a cancel, a lost runner, or GitHub cancelling it after
+    # 24 h in the queue. The only job that says a review failed.
+    needs: [gate, review]
+    if: always() && needs.gate.outputs.ok == 'true' && needs.review.result != 'success'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions: {}
+    steps:
       - name: Say on the PR that the review failed
-        if: failure() || cancelled()
         env:
           GH_TOKEN: ${{ secrets.ATOM_BOT_TOKEN }}
+          PR: ${{ github.event.issue.number }}
           RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
         run: |
           gh pr comment "$PR" --repo "$GITHUB_REPOSITORY" --body \

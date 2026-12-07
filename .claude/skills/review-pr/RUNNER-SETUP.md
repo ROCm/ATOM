@@ -21,8 +21,11 @@ one review. This is what the runner must provide.
    line. Quoted (`>`) lines do not trigger. Commenting again after a push reviews the new
    head; a head the bot already reviewed is skipped.
 
-A run that fails or is cancelled posts one PR comment with the run's URL; the job log
-says why.
+A review that does not succeed (a failed step, a timeout, a cancel, a lost runner, or a
+job GitHub cancels after 24 h in the queue) gets one PR comment with the run's URL from
+the workflow's `report` job, on a GitHub-hosted runner; the job log says why. Repeated
+triggers queue on the one runner and a head already reviewed stops before any agent
+runs (a second runner could race two reviews of one head).
 
 ## 1. Register the runner (from the host, as a repo admin)
 
