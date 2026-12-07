@@ -141,7 +141,11 @@ def engine(monkeypatch, mooncake, l1):
 
 @pytest.fixture
 def received(seq_factory):
-    """A request the router sends a decode engine after its prefill."""
+    """A legacy receive with unknown page geometry, requiring a whole transfer.
+
+    Compatible geometry is explicit in the incremental-prefix controls below.
+    A state slot alone no longer forces whole PAGE transfer on current main.
+    """
 
     def make(tokens, **params):
         seq = seq_factory(list(tokens), block_size=BLOCK, has_per_req_cache=True)
@@ -149,8 +153,6 @@ def received(seq_factory):
             "do_remote_prefill": True,
             "transfer_id": f"p-{seq.id}",
             "remote_block_ids": list(range(-(-len(tokens) // BLOCK))),
-            "block_size": BLOCK,
-            "dcp_size": 1,
             "remote_host": "127.0.0.1",
             "remote_port": 30000,
             "remote_handshake_port": 30000,
@@ -300,7 +302,7 @@ class TestWhichReceivesRewriteAPrefix:
             )
         )
 
-    def test_a_request_with_state_is_received_whole(self, mooncake, received):
+    def test_unknown_page_geometry_is_received_whole(self, mooncake, received):
         consumer = self.connector(mooncake, "kv_consumer")
         seq = received(range(20))
         assert consumer.receive_rewrites_prefix(seq)
@@ -312,11 +314,18 @@ class TestWhichReceivesRewriteAPrefix:
         # Told of the allocation, the request is no longer about to receive.
         assert not consumer.receive_rewrites_prefix(seq)
 
-    def test_paged_kv_alone_skips_the_prefix_it_holds(self, mooncake, received):
+    @pytest.mark.parametrize("has_state", [False, True])
+    def test_compatible_pages_skip_the_prefix_it_holds(
+        self, mooncake, received, has_state
+    ):
         consumer = self.connector(mooncake, "kv_consumer")
-        seq = received(range(20))
-        seq.has_per_req_cache = False
+        seq = received(range(20), block_size=BLOCK, dcp_size=1)
+        seq.has_per_req_cache = has_state
         assert not consumer.receive_rewrites_prefix(seq)
+        seq.block_table = [0, 1, 2, 3, 4]
+        seq.num_cached_tokens = 12
+        consumer.update_state_after_alloc(seq)
+        assert seq.kv_transfer_params["num_computed_blocks"] == 3
         # ... unless the two sides' pages do not line up.
         assert consumer.receive_rewrites_prefix(received(range(20), block_size=8))
 
@@ -492,13 +501,13 @@ class TestDecodeEngine:
     def test_the_engines_own_pool_keeps_its_hit(
         self, engine, received, seq_factory, monkeypatch
     ):
-        # Mooncake alone, ATOM's pool: only this process reads its blocks, as
-        # before, and the receive lands on the prefix the request claimed.
+        # Compatible pages keep the engine's existing prefix; only the suffix
+        # is received, while per-request state still moves as a whole slot.
         sched = engine(pd_leg("kv_consumer"))
         bm = sched.block_manager
         assert isinstance(bm.kv, BlockPool) and not bm.kv.read_by_other_pools
         mine = compute(bm, seq_factory(TOKENS[:16], block_size=BLOCK))
-        seq = received(TOKENS)
+        seq = received(TOKENS, block_size=BLOCK, dcp_size=1)
         sched.add(seq)
         sched.schedule()
         assert seq.status == SequenceStatus.WAITING_FOR_REMOTE_KVS
