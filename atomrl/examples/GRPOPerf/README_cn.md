@@ -4,6 +4,10 @@
 [NeMo-RL v0.8 性能表](https://docs.nvidia.com/nemo/rl/latest/about/performance-summary.html)的 8 个场景，
 指标按 NeMo-RL 的公式重算。[English](README.md)
 
+**报告。** 和 NeMo-RL GB200 的最终对比（四种精度的完整四张表，Qwen3-8B 到 Qwen3-235B-A22B、8 到 64 卡）、
+方法、限制和图，见 [report/report.zh.md](report/report.zh.md)（[English](report/report.en.md)）。
+下面的结果是这个例子的第一次测量，早于报告里包含的那些加速。
+
 ## 例子
 
 | 别名 | `run.sh` id | 模型 | 模式 | 训练 | 生成 | 机器 |

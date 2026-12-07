@@ -1,0 +1,98 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1600" height="900" viewBox="0 0 1600 900" font-family="DejaVu Sans, Verdana, sans-serif">
+<rect x="0" y="0" width="1600" height="900" fill="#ffffff"/>
+<text x="60.0" y="58.0" font-size="30" fill="#1a1a1a" text-anchor="start" font-weight="bold">All measured configurations, Qwen3-8B / 30B-A3B / 32B (tokens/s/GPU)</text>
+<text x="60.0" y="92.0" font-size="18" fill="#555555" text-anchor="start">Four precision setups per row; NeMo-RL publishes no figures for most of these cells. * = no run passed the gate (reported as measured).</text>
+<rect x="60.0" y="117.0" width="22.0" height="18.0" fill="#c8102e"/>
+<text x="90.0" y="132.0" font-size="17" fill="#1a1a1a" text-anchor="start">BF16 train / BF16 gen</text>
+<rect x="311.1" y="117.0" width="22.0" height="18.0" fill="#f2a900"/>
+<text x="341.1" y="132.0" font-size="17" fill="#1a1a1a" text-anchor="start">FP8 train / FP8 gen (level C)</text>
+<rect x="614.1" y="117.0" width="22.0" height="18.0" fill="#2e86c1"/>
+<text x="644.1" y="132.0" font-size="17" fill="#1a1a1a" text-anchor="start">BF16 train / FP8 gen</text>
+<rect x="852.9" y="117.0" width="22.0" height="18.0" fill="#6c3483"/>
+<text x="882.9" y="132.0" font-size="17" fill="#1a1a1a" text-anchor="start">BF16 train / MXFP8 gen</text>
+<line x1="110.0" y1="690.0" x2="1555.0" y2="690.0" stroke="#8c8c8c" stroke-width="1.5"/>
+<text x="100.0" y="695.0" font-size="15" fill="#6e6e6e" text-anchor="end">0</text>
+<line x1="110.0" y1="620.0" x2="1555.0" y2="620.0" stroke="#e6e6e6" stroke-width="1"/>
+<text x="100.0" y="625.0" font-size="15" fill="#6e6e6e" text-anchor="end">1,000</text>
+<line x1="110.0" y1="550.0" x2="1555.0" y2="550.0" stroke="#e6e6e6" stroke-width="1"/>
+<text x="100.0" y="555.0" font-size="15" fill="#6e6e6e" text-anchor="end">2,000</text>
+<line x1="110.0" y1="480.0" x2="1555.0" y2="480.0" stroke="#e6e6e6" stroke-width="1"/>
+<text x="100.0" y="485.0" font-size="15" fill="#6e6e6e" text-anchor="end">3,000</text>
+<line x1="110.0" y1="410.0" x2="1555.0" y2="410.0" stroke="#e6e6e6" stroke-width="1"/>
+<text x="100.0" y="415.0" font-size="15" fill="#6e6e6e" text-anchor="end">4,000</text>
+<line x1="110.0" y1="340.0" x2="1555.0" y2="340.0" stroke="#e6e6e6" stroke-width="1"/>
+<text x="100.0" y="345.0" font-size="15" fill="#6e6e6e" text-anchor="end">5,000</text>
+<line x1="110.0" y1="270.0" x2="1555.0" y2="270.0" stroke="#e6e6e6" stroke-width="1"/>
+<text x="100.0" y="275.0" font-size="15" fill="#6e6e6e" text-anchor="end">6,000</text>
+<line x1="110.0" y1="200.0" x2="1555.0" y2="200.0" stroke="#e6e6e6" stroke-width="1"/>
+<text x="100.0" y="205.0" font-size="15" fill="#6e6e6e" text-anchor="end">7,000</text>
+<rect x="145.9" y="304.2" width="43.8" height="385.8" fill="#c8102e"/>
+<text x="167.8" y="297.2" font-size="13" fill="#1a1a1a" text-anchor="middle">5,511</text>
+<rect x="193.7" y="261.9" width="43.8" height="428.1" fill="#f2a900"/>
+<text x="215.7" y="254.9" font-size="13" fill="#1a1a1a" text-anchor="middle">6,115</text>
+<rect x="241.6" y="299.2" width="43.8" height="390.8" fill="#2e86c1"/>
+<text x="263.5" y="292.2" font-size="13" fill="#1a1a1a" text-anchor="middle">5,583</text>
+<rect x="289.4" y="307.9" width="43.8" height="382.1" fill="#6c3483"/>
+<text x="311.3" y="300.9" font-size="13" fill="#1a1a1a" text-anchor="middle">5,458*</text>
+<text x="239.6" y="718.0" font-size="15" fill="#1a1a1a" text-anchor="middle" font-weight="bold">Qwen3-8B</text>
+<text x="239.6" y="740.0" font-size="15" fill="#1a1a1a" text-anchor="middle">on-policy</text>
+<text x="239.6" y="762.0" font-size="14" fill="#6e6e6e" text-anchor="middle">8 GPUs</text>
+<rect x="385.1" y="245.6" width="43.8" height="444.4" fill="#c8102e"/>
+<text x="407.0" y="238.6" font-size="13" fill="#1a1a1a" text-anchor="middle">6,349</text>
+<rect x="432.9" y="255.6" width="43.8" height="434.4" fill="#f2a900"/>
+<text x="454.8" y="248.6" font-size="13" fill="#1a1a1a" text-anchor="middle">6,205</text>
+<rect x="480.8" y="255.6" width="43.8" height="434.4" fill="#2e86c1"/>
+<text x="502.7" y="248.6" font-size="13" fill="#1a1a1a" text-anchor="middle">6,205</text>
+<rect x="528.6" y="252.6" width="43.8" height="437.4" fill="#6c3483"/>
+<text x="550.5" y="245.6" font-size="13" fill="#1a1a1a" text-anchor="middle">6,249</text>
+<text x="478.8" y="718.0" font-size="15" fill="#1a1a1a" text-anchor="middle" font-weight="bold">Qwen3-8B</text>
+<text x="478.8" y="740.0" font-size="15" fill="#1a1a1a" text-anchor="middle">1-step off</text>
+<text x="478.8" y="762.0" font-size="14" fill="#6e6e6e" text-anchor="middle">8 GPUs</text>
+<rect x="624.2" y="499.6" width="43.8" height="190.4" fill="#c8102e"/>
+<text x="646.2" y="492.6" font-size="13" fill="#1a1a1a" text-anchor="middle">2,720</text>
+<rect x="672.1" y="515.6" width="43.8" height="174.4" fill="#f2a900"/>
+<text x="694.0" y="508.6" font-size="13" fill="#1a1a1a" text-anchor="middle">2,492</text>
+<rect x="719.9" y="510.4" width="43.8" height="179.6" fill="#2e86c1"/>
+<text x="741.8" y="503.4" font-size="13" fill="#1a1a1a" text-anchor="middle">2,566</text>
+<rect x="767.8" y="507.7" width="43.8" height="182.3" fill="#6c3483"/>
+<text x="789.7" y="500.7" font-size="13" fill="#1a1a1a" text-anchor="middle">2,604</text>
+<text x="717.9" y="718.0" font-size="15" fill="#1a1a1a" text-anchor="middle" font-weight="bold">Qwen3-30B-A3B</text>
+<text x="717.9" y="740.0" font-size="15" fill="#1a1a1a" text-anchor="middle">on-policy</text>
+<text x="717.9" y="762.0" font-size="14" fill="#6e6e6e" text-anchor="middle">16 GPUs</text>
+<rect x="863.4" y="468.6" width="43.8" height="221.4" fill="#c8102e"/>
+<text x="885.3" y="461.6" font-size="13" fill="#1a1a1a" text-anchor="middle">3,163</text>
+<rect x="911.2" y="500.2" width="43.8" height="189.8" fill="#f2a900"/>
+<text x="933.2" y="493.2" font-size="13" fill="#1a1a1a" text-anchor="middle">2,711</text>
+<rect x="959.1" y="487.8" width="43.8" height="202.2" fill="#2e86c1"/>
+<text x="981.0" y="480.8" font-size="13" fill="#1a1a1a" text-anchor="middle">2,889</text>
+<rect x="1006.9" y="487.5" width="43.8" height="202.5" fill="#6c3483"/>
+<text x="1028.8" y="480.5" font-size="13" fill="#1a1a1a" text-anchor="middle">2,893</text>
+<text x="957.1" y="718.0" font-size="15" fill="#1a1a1a" text-anchor="middle" font-weight="bold">Qwen3-30B-A3B</text>
+<text x="957.1" y="740.0" font-size="15" fill="#1a1a1a" text-anchor="middle">1-step off</text>
+<text x="957.1" y="762.0" font-size="14" fill="#6e6e6e" text-anchor="middle">16 GPUs</text>
+<rect x="1102.6" y="572.9" width="43.8" height="117.1" fill="#c8102e"/>
+<text x="1124.5" y="565.9" font-size="13" fill="#1a1a1a" text-anchor="middle">1,673</text>
+<rect x="1150.4" y="574.6" width="43.8" height="115.4" fill="#f2a900"/>
+<text x="1172.3" y="567.6" font-size="13" fill="#1a1a1a" text-anchor="middle">1,649</text>
+<rect x="1198.2" y="571.6" width="43.8" height="118.4" fill="#2e86c1"/>
+<text x="1220.2" y="564.6" font-size="13" fill="#1a1a1a" text-anchor="middle">1,692</text>
+<rect x="1246.1" y="563.9" width="43.8" height="126.1" fill="#6c3483"/>
+<text x="1268.0" y="556.9" font-size="13" fill="#1a1a1a" text-anchor="middle">1,802</text>
+<text x="1196.2" y="718.0" font-size="15" fill="#1a1a1a" text-anchor="middle" font-weight="bold">Qwen3-32B</text>
+<text x="1196.2" y="740.0" font-size="15" fill="#1a1a1a" text-anchor="middle">on-policy</text>
+<text x="1196.2" y="762.0" font-size="14" fill="#6e6e6e" text-anchor="middle">16 GPUs</text>
+<rect x="1341.7" y="574.4" width="43.8" height="115.6" fill="#c8102e"/>
+<text x="1363.7" y="567.4" font-size="13" fill="#1a1a1a" text-anchor="middle">1,652</text>
+<rect x="1389.6" y="567.7" width="43.8" height="122.3" fill="#f2a900"/>
+<text x="1411.5" y="560.7" font-size="13" fill="#1a1a1a" text-anchor="middle">1,747</text>
+<rect x="1437.4" y="573.9" width="43.8" height="116.1" fill="#2e86c1"/>
+<text x="1459.3" y="566.9" font-size="13" fill="#1a1a1a" text-anchor="middle">1,659</text>
+<rect x="1485.2" y="573.5" width="43.8" height="116.5" fill="#6c3483"/>
+<text x="1507.2" y="566.5" font-size="13" fill="#1a1a1a" text-anchor="middle">1,664</text>
+<text x="1435.4" y="718.0" font-size="15" fill="#1a1a1a" text-anchor="middle" font-weight="bold">Qwen3-32B</text>
+<text x="1435.4" y="740.0" font-size="15" fill="#1a1a1a" text-anchor="middle">1-step off</text>
+<text x="1435.4" y="762.0" font-size="14" fill="#6e6e6e" text-anchor="middle">32 GPUs</text>
+<text x="60.0" y="836.0" font-size="15" fill="#6e6e6e" text-anchor="start">FP8 training (level C) is reported separately; none of its runs passes the gate, so read it as a performance reference only. Level B: tuned FP8 GEMM tables</text>
+<text x="60.0" y="859.0" font-size="15" fill="#6e6e6e" text-anchor="start">(8B / 32B FP8 generation) and the Triton RMSNorm backward (all 32B rows). 235B is not shown: different scale; its FP8-generation cells read n/a.</text>
+<text x="60.0" y="882.0" font-size="15" fill="#6e6e6e" text-anchor="start">Source: AtomRL final measurement (December 2026); NeMo-RL v0.8 performance summary (GB200, published).</text>
+</svg>
