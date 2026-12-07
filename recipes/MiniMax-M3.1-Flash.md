@@ -1,15 +1,13 @@
-# MiniMax-M3.1-Flash TP4 decode on MI355X (single node, DSpark)
+# MiniMax-M3.1-Flash on MI355X (single node, TP4, DSpark)
 
 This recipe serves
 [amd/MiniMax-M3.1-Flash-Quark-MXFP4](https://huggingface.co/amd/MiniMax-M3.1-Flash-Quark-MXFP4)
 with its DSpark draft (`dspark/` in the checkpoint) as **one TP4 instance on 4
 GPUs**, with the TP4 decode paths in ATOM and aiter main: TP MegaMoE with the small-M MoE chain,
 the pull all-reduce + Gemma RMSNorm with MXFP8 output, the split4 indexer
-scorer, and MXFP8 hand-offs into the decode GEMMs. For the older single-instance
-config (PTPC FP8 attention, FP8 KV) see
-[MiniMax-M3.md](MiniMax-M3.md#minimax-m31-flash-on-4xmi355-gpus); for 1P2D
+scorer, and MXFP8 hand-offs into the decode GEMMs. For 1P2D
 disaggregated serving with TP4 decodes see
-[MiniMax-M3.1-PD.md](MiniMax-M3.1-PD.md).
+[MiniMax-M3.1-Flash-PD.md](MiniMax-M3.1-Flash-PD.md).
 
 ## Software
 
@@ -81,8 +79,7 @@ python3 -m atom.entrypoints.openai_server \
   RMSNorm (ATOM sets `AITER_FLY_AR_PULL=1` at TP4 on gfx950), the split4
   indexer scorer, the attention's MXFP8 o_proj input (#4227, used with NVFP4
   KV at TP4 on gfx950 and without indexer CP), and mono decode
-  (`ATOM_MONO_ENABLE=1`; see
-  [MiniMax-M3.md](MiniMax-M3.md#what-runs)). Indexer-only context parallelism
+  (`ATOM_MONO_ENABLE=1`). Indexer-only context parallelism
   (`ATOM_M3_INDEXER_CP`) is off by default; leave it off, the o_proj hand-off
   is not taken with it.
 - **NVFP4 KV and index cache, FP8 draft KV.** `--kv_cache_dtype nvfp4` needs
@@ -90,11 +87,10 @@ python3 -m atom.entrypoints.openai_server \
   DSpark draft's KV in FP8. `--block-size 128` is required with DSpark.
 - **CUDA graphs** are captured for every batch size up to `--max-num-seqs`
   (256 requests), as in the decode instances of
-  [MiniMax-M3.1-PD.md](MiniMax-M3.1-PD.md). The decode-step benchmark below
+  [MiniMax-M3.1-Flash-PD.md](MiniMax-M3.1-Flash-PD.md). The decode-step benchmark below
   only needs 1, 8, 16, 32 and 64.
 - `--default-chat-template-kwargs '{"thinking_mode":"enabled"}'` turns thinking
-  on for chat requests, as in the GSM8K run of
-  [MiniMax-M3.md](MiniMax-M3.md#minimax-m31-flash-on-4xmi355-gpus). The decode-step benchmark sends
+  on for chat requests, for the GSM8K run below. The decode-step benchmark sends
   token ids to `/v1/completions` and is not affected.
 
 Quick check:
@@ -120,9 +116,15 @@ lm_eval \
   --output_path ./gsm8k-m31-tp4 2>&1 | tee gsm8k-m31-tp4.log
 ```
 
-M3.1 often states its answer as `\boxed{...}` or `**Answer: ...**`, which
-lm-eval's regex extractors partly misread; see the answer-format-robust
-re-scoring in [MiniMax-M3.md](MiniMax-M3.md#switch-ablation-gsm8k-quark-mxfp4-export).
+M3.1 usually states its final answer as `\boxed{\$70{,}000}` or
+`**Answer: 12 years**` instead of M3's `#### 70000`, which lm-eval's regex
+extractors partly misread (hence a lower `strict-match`). To re-score from the
+logged samples (`samples_gsm8k_*.jsonl`, the `flexible-extract` rows): drop the
+`<mm:think>` block; take the number inside the last `\boxed{}`, else after the
+last `####`, else after the last `Answer:`, else in the last `**bold**` span,
+else the last number of the response; remove `$`, `\$`, LaTeX `{,}` and
+thousands separators first; count the question correct when that number equals
+the GSM8K target numerically.
 
 ## Decode step benchmark
 
@@ -214,3 +216,40 @@ for B in BS:
 json.dump(res, open(f"result_{TAG}.json", "w"), indent=1)
 ```
 
+## DSpark draft
+
+The DSpark draft in `dspark/` (`architectures: ["DSparkMiniMaxDraftModel"]`, MXFP8 linears,
+2.3 GB) is a parallel *block* drafter: one backbone pass drafts 7 tokens, a low-rank Markov head
+samples them left to right, and the target verifies the block in one forward. It needs no
+conversion — point `--draft-model` at that directory.
+
+| Draft component | Shape |
+|---|---|
+| Context | target hidden states of layers 3, 17, 31, 45, 59 (each layer's output, before the final norm) → `fc` [6144, 5 × 6144] → `hidden_norm` |
+| Backbone | 5 layers: GQA attention (64 q / 4 kv heads, head_dim 128, per-head Gemma q/k norm, partial RoPE 64 of 128, θ 10M, sliding window 4096) + dense SwiGLU-OAI MLP (12288) |
+| Block | `[anchor, MASK × 6]`, non-causal over `[context \| block]`; embedding and LM head shared with the target |
+| Heads | Markov head (rank 256); confidence head (loaded, used only with `--dspark-config '{"confidence_schedule": true}'`) |
+
+How ATOM runs it:
+
+- The draft's KV is a sibling pool with the target's page layout (5 layers, FP8 KV like the
+  target). Each target forward writes the context K/V rows for the tokens it processed; the
+  block attends that context plus its own K/V.
+- With `--dspark-config '{"draft_window_state": true}'` the draft keeps only its 4,096-row
+  window: one ring of 33 128-token entries per request, held as per-request state
+  (`atom/spec_decode/draft_window_state.py`), which frees the draft's 16.5% of every KV block
+  at TP4. See [DSpark](DSpark.md) for its cost and refusals.
+- The target layers' outputs are tapped with forward hooks (all-reduced across TP, plus the
+  residual). Mono decode, which replaces those layers, writes the same taps from its own
+  layer outputs, so it serves DSpark too (fixed blocks: not `confidence_schedule` or ragged).
+- The context is each tapped layer's output before the final norm, as the checkpoint was trained:
+  feeding the last tap through the target's final norm instead (the NeMo recipe's post-norm
+  feature) dropped GSM8K acceptance from 51% to 39%.
+- Block attention. The block's K/V are written into the draft cache at the block's slots and
+  the non-causal `[context | block]` attention runs as one q_len = 1 paged decode row per block
+  token (the per-row decode the target's sparse layers use), through page tables built outside
+  the graph in pre-allocated buffers. The block pass therefore has fixed shapes and is
+  CUDA-graph captured for every batch size up to `--max-num-seqs`. The per-row decode takes one
+  KV head a row; a rank that holds several decodes each block position as a row per KV head. DSpark
+  runs at any TP that divides the draft's 64 attention heads: TP1 holds all 4 of its KV heads on
+  the rank (e.g. under DP + EP), TP2 two, TP ≥ 4 one.
