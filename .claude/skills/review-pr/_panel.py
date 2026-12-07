@@ -148,6 +148,8 @@ CARRY_END = " -->"
 # A verifier's seat: the findings, the diff, the PR, the rules and the two trees.
 SEAT_FILES = (UNION, PRIOR, "pr.diff", META, "rules.txt", "rules_expanded.txt")
 SEAT_TREES = ("head", "merge-target")
+# A seat's or a finder directory's name: each is shown in the Panel line as it is.
+NAME = re.compile(r"[A-Za-z0-9_-]+")
 
 
 class PanelError(Exception):
@@ -245,7 +247,9 @@ def text(value):
 
 
 def plain_name(name):
-    return text(name) and "/" not in name and not name.startswith(".")
+    """Whether `name` is letters, digits, `_` and `-` alone (NAME): a name the Panel
+    line shows needs no escaping, and a seat's is one directory under WORK/seats."""
+    return isinstance(name, str) and NAME.fullmatch(name) is not None
 
 
 def code(value):
@@ -716,6 +720,10 @@ def union(work, note, finders):
     first usable finder's card.json and steps.json as union read them. An empty
     argument is a finder that did not finish: it keeps its number."""
     work = pathlib.Path(work)
+    names = [pathlib.Path(name).name for name in finders if name]
+    if not all(map(plain_name, names)):
+        print(f"PANEL NOT RUN: finder directory names {names!r} are not {NAME.pattern}")
+        return 1
     try:
         rnd = Round(work)
     except PanelError as exc:
@@ -778,7 +786,7 @@ def seat(work, name):
     """A verifier's own directory under WORK/seats, with only what it reads."""
     work = pathlib.Path(work)
     if not plain_name(name):
-        raise PanelError(f"seat name {name!r} is not a plain name")
+        raise PanelError(f"seat name {name!r} is not {NAME.pattern}")
     d = work / SEATS / name
     d.mkdir(parents=True, exist_ok=False)
     for f in SEAT_FILES:
@@ -939,7 +947,7 @@ def panel_notes(panel, rows, voted, sat, quorum, capped, still):
     line = f"Panel: {len(panel['finders'])} finder(s)"
     line += f" ({code(panel['note'])})" if panel.get("note") else ""
     bad = unchecked(panel)
-    # Finder names are the run's own plain names (plain_name), lines numbers, rules ids.
+    # Finder names are NAME's (union checks them), lines numbers, rules ids.
     line += f", {len(bad)} rejected, unchecked ({', '.join(bad)})" if bad else ""
     line += f"; {len(voted)} of {len(sat)} verifier seat(s) voted"
     line += f" ({', '.join(voted) or 'none'}), {quorum} needed"
@@ -1010,7 +1018,7 @@ def gate(work, sat):
     over budget, or the Scope line is not whole."""
     work = pathlib.Path(work)
     if len(set(sat)) != len(sat) or not all(map(plain_name, sat)):
-        return not_run(work, f"seat names {sat!r} are not distinct plain names")
+        return not_run(work, f"seat names {sat!r} are not distinct {NAME.pattern}")
     try:
         rnd = Round(work)
         found = [row for _, row in jsonl(work / UNION) if row and not row.get("prior")]

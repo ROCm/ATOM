@@ -1550,11 +1550,24 @@ def test_a_seat_nobody_launched_has_no_vote(work):
     assert "1 of 1 verifier seat(s) voted (v1)" in panel_line(work)
 
 
-@pytest.mark.parametrize("names", [["v1", "v1"], ["../v1"], [".v1"]])
+NOT_NAMES = ["../v1", ".v1", "v 1", "v1`x", "@lead", "v*1*", "<b>v", "v\u00e9"]
+
+
+@pytest.mark.parametrize("names", [["v1", "v1"], *([n] for n in NOT_NAMES)])
 def test_the_gate_takes_only_distinct_plain_seat_names(work, names):
     _panel.union(work, "", [finder(work, "finder-1", [])])
     assert _panel.gate(work, names) == 1
     assert not (work / "verdict.json").exists()
+
+
+@pytest.mark.parametrize("name", NOT_NAMES[1:])
+def test_a_name_the_panel_line_shows_is_letters_digits_dash_underscore(work, name):
+    """A seat or finder directory name reaches the Panel line as it is: anything but
+    [A-Za-z0-9_-]+ is refused where it is made, never escaped."""
+    with pytest.raises(_panel.PanelError):
+        _panel.seat(work, name)
+    assert _panel.union(work, "", [finder(work, name, [])]) == 1
+    assert not (work / "panel.json").exists()
 
 
 def test_the_gate_reads_every_file_once(work, monkeypatch):
