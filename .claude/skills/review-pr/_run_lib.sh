@@ -174,13 +174,21 @@ fetch_work() {
   # errexit must not win here: a failing fetch is classified below, never an exit with
   # no status.
   local rc=0
-  if [ -n "$GH_FALLBACK_TOK" ]; then
-    (cd "$PROJ" && REVIEW_WORK="$W" GH_TOKEN="$GH_FALLBACK_TOK" GITHUB_TOKEN="$GH_FALLBACK_TOK" bash "$SKILL/fetch.sh" "$PR" "$REPO") > "$W/fetch.out" 2>&1 || rc=$?
-  else
-    (cd "$PROJ" && REVIEW_WORK="$W" bash "$SKILL/fetch.sh" "$PR" "$REPO") > "$W/fetch.out" 2>&1 || rc=$?
-  fi
+  (cd "$PROJ" && export REVIEW_WORK="$W" && with_fetch_token bash "$SKILL/fetch.sh" "$PR" "$REPO") > "$W/fetch.out" 2>&1 || rc=$?
   log_untrusted "$W/fetch.out"
   [ "$rc" -eq 0 ] || fetch_failed "$rc"
+}
+
+# with_fetch_token <command...>: run it on the token fetch.sh fetches with -- run_one.sh's
+# GH_FALLBACK_TOK where it took one (gh's own login failed), else the environment's own
+# (the job's GH_TOKEN). fetch.sh and every question about its quota go through here, so
+# the quota asked is always the quota fetch.sh spent.
+with_fetch_token() {
+  if [ -n "$GH_FALLBACK_TOK" ]; then
+    GH_TOKEN="$GH_FALLBACK_TOK" GITHUB_TOKEN="$GH_FALLBACK_TOK" "$@"
+  else
+    "$@"
+  fi
 }
 
 # A head already reviewed (scope.json `reviewed`, _scope.reviewed: the bot's newest
@@ -213,11 +221,12 @@ agent_root() {
   AGENT_ROOT="$W/repo"
 }
 
-# rate_limit <jq path>: one number of GitHub's own account of this token's quota, or ''.
-# /rate_limit does not itself count against the quota, so it answers while it is spent.
+# rate_limit <jq path>: one number of GitHub's own account of fetch.sh's token's quota
+# (with_fetch_token), or ''. /rate_limit does not itself count against the quota, so it
+# answers while it is spent.
 rate_limit() {
   local v
-  v=$(GH_TOKEN="$GH_FALLBACK_TOK" GITHUB_TOKEN="$GH_FALLBACK_TOK" gh api rate_limit --jq "$1" 2>/dev/null) || v=""
+  v=$(with_fetch_token gh api rate_limit --jq "$1" 2>/dev/null) || v=""
   case "$v" in ''|*[!0-9]*) echo "" ;; *) echo "$v" ;; esac
 }
 

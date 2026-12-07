@@ -17,17 +17,26 @@ S="$1"; T=$(mktemp -d)
 } > "$T/region.sh"
 
 mkdir -p "$T/skill" "$T/bin"
-# fetch.sh: writes where it was told to, then fails (FETCH_RC) -- and says "rate limit"
-# whatever the cause, which must decide nothing.
-printf '#!/usr/bin/env bash\necho "API rate limit exceeded"\nprintf %%s "$REVIEW_WORK" > "%s/told"\nexit "${FETCH_RC:-1}"\n' "$T" \
+# fetch.sh: writes where it was told to and the token it was given, then fails (FETCH_RC)
+# -- and says "rate limit" whatever the cause, which must decide nothing.
+printf '#!/usr/bin/env bash\necho "API rate limit exceeded"\nprintf %%s "$REVIEW_WORK" > "%s/told"\nprintf %%s "${GH_TOKEN:-${GITHUB_TOKEN:-}}" > "%s/fetchtok"\nexit "${FETCH_RC:-1}"\n' "$T" "$T" \
   > "$T/skill/fetch.sh"
-export SKILL="$T/skill" PROJ="$T" GH_FALLBACK_TOK="" PR=1 REPO=x/y T
+# As in the workflow: gh works with the job's token, so run_one.sh found no fallback.
+export SKILL="$T/skill" PROJ="$T" GH_FALLBACK_TOK="" GH_TOKEN=job-token PR=1 REPO=x/y T
+unset GITHUB_TOKEN
 fails=0
 RESET=$(( $(date +%s) + 900 ))
 
 limits() {  # <core limit> <core remaining> <graphql limit> <graphql remaining> <reset or "">
-  # gh stub: `gh api rate_limit --jq <path>` answers each path GitHub's JSON would.
+  # gh stub: `gh api rate_limit --jq <path>` answers each path GitHub's JSON would, for
+  # the token it runs with. Like gh in Actions, an empty token is none and it refuses;
+  # the quota given here is the token fetch.sh ran with, any other token's is untouched.
   { echo '#!/usr/bin/env bash'
+    echo 'tok="${GH_TOKEN:-${GITHUB_TOKEN:-}}"'
+    echo '[ -n "$tok" ] || { echo "gh: set the GH_TOKEN environment variable" >&2; exit 4; }'
+    printf 'if [ "$tok" != "$(cat %q)" ]; then\n' "$T/fetchtok"
+    echo '  case "$4" in *limit) echo 5000 ;; *remaining) echo 4999 ;; *) echo 2000000000 ;; esac; exit 0'
+    echo 'fi'
     echo 'case "$4" in'
     printf '  .resources.core.limit) echo %s ;;\n' "$1"
     printf '  .resources.core.remaining) echo %s ;;\n' "$2"
@@ -39,7 +48,7 @@ limits() {  # <core limit> <core remaining> <graphql limit> <graphql remaining> 
   chmod +x "$T/bin/gh"
 }
 run() {  # the run's WORK dir is made under T, and goes with it
-  rm -f "$T/class" "$T/message" "$T/W" "$T/told"
+  rm -f "$T/class" "$T/message" "$T/W" "$T/told" "$T/fetchtok"
   PATH="$T/bin:$PATH" TMPDIR="$T" bash "$T/region.sh" >/dev/null 2>&1
 }
 check() {  # <name> <got> <want>
@@ -75,6 +84,17 @@ FETCH_RC=3 run
 check "a failure with quota left is not called a quota" "$(cat "$T/message")" \
   "fetch.sh failed (exit 3), its output is above ($(cat "$T/W" 2>/dev/null)/fetch.out) -- check gh auth/token, network, git and disk on the runner"
 check "and is the environment's" "$(cat "$T/class")" "env"
+
+# 1-4 ran as the workflow runs: no fallback, fetch.sh on the job's token, and the quota
+# asked of that same token. Where gh's own login failed and run_one.sh took the store's
+# token, fetch.sh runs on it and its quota is the one asked: spent there, while the
+# job's token has calls left, is a spent quota.
+limits 5000 0 5000 4000 "$RESET"
+GH_FALLBACK_TOK=store-token run
+check "fetch.sh ran on the fallback token" "$(cat "$T/fetchtok")" "store-token"
+check "a fallback token's spent quota is the environment's" "$(cat "$T/class")" "env"
+check "and names the minute it refills" "$(cat "$T/message")" \
+  "GitHub's API quota for this bot is spent (the token is fine) -- it refills at $(date -u -d "@$RESET" '+%H:%M UTC'), in about 15 min; re-comment then. $EXAMINED"
 
 # 5) What fetch.sh prints carries the PR's text (a comment, a conflicted file name): it
 # goes to WORK/fetch.out, and reaches the job log only between ::stop-commands:: and the

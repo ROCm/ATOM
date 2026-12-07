@@ -96,8 +96,8 @@ DEADLINE=$(( $(date +%s) + ATOM_RUN_BUDGET ))
 export CLAUDE_CODE_DISABLE_UNKNOWN_MODEL_WINDOW_ENFORCEMENT=1 CLAUDE_GLM_QUIET=1 IS_SANDBOX=1 PYTHONUTF8=1
 
 # gh's own login may be broken (GraphQL 401 observed) while ~/.git-credentials is fine. If so,
-# hold the token in a PLAIN var and hand it only to fetch.sh's env below -- never `export` it, or
-# the headless review agent (--dangerously-skip-permissions on untrusted PR content) inherits a
+# hold the token in a PLAIN var and hand it only to fetch.sh and the questions about its
+# quota (_run_lib.sh with_fetch_token) -- never `export` it, or the headless review agent (--dangerously-skip-permissions on untrusted PR content) inherits a
 # GitHub token from its environment. RUNNER-SETUP.md's GH_CONFIG_DIR path avoids needing this.
 # The token is the one git itself gives from that store (`git credential fill`,
 # _identity.credential); where git gives none, why goes to the log and gh goes on alone.
