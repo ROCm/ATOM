@@ -267,7 +267,11 @@ none, or a constant in every build, means the guard is dead or decided at load.
 Read, do not run. The head's CI evidence is in `$WORK/ci/`, fetched before the review:
 `ci/runs.json` lists every run at the head (`workflowName`, `status`, `conclusion`, `url`),
 and `ci/failed-<id>.log` holds the end of each failed run's failed-step log. A run still in
-progress, or a log that is missing, is no evidence either way: say which.
+progress is no evidence either way: say so. An `action_required` run (awaiting a
+maintainer's approval) or a `startup_failure` run (it never started) has no log by
+design: report it as not run, naming its conclusion, never as a failed fetch. Only a
+`failure` or `timed_out` run whose log is missing or holds a gh error text is a failed
+fetch: say it is unread.
 For each test the PR adds or relies on, confirm from the logs that it ran (not skipped)
 where a log shows it; where none does, say the run is unread rather than assume it passed.
 A new test file must also pass alone and in any

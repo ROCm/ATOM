@@ -75,7 +75,7 @@ CI_DIR = ".github/"
 # `review-depth=data` at the merge base (is_data; git reading it as binary is no such
 # word, and such a change is named "binary, unread"), or a diff over DEEP_ADDED lines. A family
 # keyed on `atom` alone says nothing about depth: deriving it for every change under
-# atom/ once made every one of them Deep (a 9-line P/D fix read like a kernel
+# atom/ would make every one of them Deep (a 9-line P/D fix would read like a kernel
 # rewrite). aiter is no depth fact for the same reason: most product files import it.
 DEEP_AREAS = ("tier1", "tier2", "flydsl", "kernel")
 DEEP_FACTS = ("triton",)
@@ -377,8 +377,8 @@ def pick_target(required, paths, added):
     # the change is not in its imports: an import is neither a call of the changed code
     # nor the only way to reach it (importlib, a fixture, a subprocess), and a test
     # importing a module may never reach the lines changed. Nothing exact decides it, so
-    # the target is the reviewer's to name (a regex over test source once picked
-    # a test that named the module only in a comment).
+    # the target is the reviewer's to name (a regex over test source would pick
+    # a test that names the module only in a comment).
     return (
         None,
         None,

@@ -596,8 +596,8 @@ def test_j1_is_derived_from_the_path_alone(tmp_path, path, line, j1):
 def test_no_files_text_decides_a_family(tmp_path, base, head):
     """The families are the path's and its imports': what a file's lines say -- a token
     moved, absent, in a docstring, or reached through another name -- derives nothing
-    more or less (once a moved `.item()` lost G2, a renamed file's old text derived
-    aiter-dep)."""
+    more or less (neither a moved `.item()` nor a renamed file's old text changes
+    the families)."""
     paths = ("atom/model_engine/model_runner.py", "atom/model_engine/scheduler.py")
     got = facts_of(tmp_path, {p: base for p in paths}, {p: head for p in paths})
     want = {"dispatch-and-state", "cpu-gpu-sync", "atom-env-var-outside-registry"}

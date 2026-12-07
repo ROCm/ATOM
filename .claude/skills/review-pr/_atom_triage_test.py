@@ -24,7 +24,7 @@ def files(path, added):
 
 # One classifier, every reader: (path, its kind). The names a prefix rule got wrong
 # (requirements_gate.py, Dockerfile_utils.py, a docs note named requirements_*) and the
-# paths validation triage used to call static (.claude/, .toml) included.
+# paths a static-by-suffix rule would misfile (.claude/, .toml) included.
 KINDS = [
     ("docs/a.md", "prose"),
     ("atom/README.md", "prose"),
@@ -186,8 +186,8 @@ def test_deep_outranks_quick():
     assert _atom_triage.depth(files("docs/a.md", 300), {})[0] == "Quick"
 
 
-# Depth is the areas' and the imports', never which checklist rows fired (once
-# every change under atom/ derived dispatch-change, so a 9-line P/D fix read as Deep).
+# Depth is the areas' and the imports', never which checklist rows fired (a row every
+# change under atom/ derives would make a 9-line P/D fix read as Deep).
 DEPTH = [
     # A small P/D fix like ATOM#4146 / #4152: the dispatch-and-state row, read at Standard.
     (
@@ -272,8 +272,8 @@ def test_a_rename_is_data_only_where_both_its_paths_are(tmp_path, source, dest, 
 
 
 def test_an_undeclared_binary_change_is_deep_and_named_unread(tmp_path):
-    """One NUL byte once made a C++ change binary to git, and binary was data, so
-    a kernel change read Standard. Only `review-depth=data` at the merge base is data:
+    """One NUL byte makes a C++ change binary to git; were binary data, a kernel
+    change would read Standard. Only `review-depth=data` at the merge base is data:
     the binary change stays Deep, its why naming it binary and unread."""
     base = {".gitattributes": GITATTRIBUTES, "csrc/k.cpp": "int f();\n"}
     head = dict(base, **{"csrc/k.cpp": "// \0\nint f();\n"})
@@ -314,8 +314,8 @@ def test_a_change_git_says_nothing_of_is_code():
 
 
 def test_depth_reads_no_family():
-    """depth's input is the files and their content facts; a family it once read (the
-    atom-wide dispatch-change) decides nothing."""
+    """depth's input is the files and their content facts; no family (such as an
+    atom-wide dispatch-change) decides anything."""
     small = files("atom/kv_transfer/x.py", 9)
     assert (
         _atom_triage.depth(small, {"atom/kv_transfer/x.py": frozenset()})[0]
@@ -369,7 +369,7 @@ def test_no_file_list_from_git_requires_validation():
 def test_the_validation_target_is_the_one_test_the_pr_touches(changed, target, blocker):
     """A target only from a test the PR touches (or adds, when it touches several), never
     a benchmark; without one, no target: no existing test is read for one (a
-    regex over test source once picked one naming the changed module in a comment).
+    regex over test source would pick one naming the changed module in a comment).
     """
     files = {p: {"status": s} for p, s in changed.items()}
     facts, _ = _atom_triage.validation(files)

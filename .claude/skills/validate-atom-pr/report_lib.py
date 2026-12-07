@@ -6,7 +6,7 @@ report_schema.json-valid document, and deciding the verdict). Splitting it out t
 means the verdict table -- the whole point of this validator -- can be unit tested directly,
 with synthetic facts, with no GPU, no pytest subprocess and no network.
 
-The verdict table, from the user's own scope decision (no perf scraping, no shape grid):
+The verdict table, from validate-atom-pr's scope (no perf scraping, no shape grid):
 
     base    head    verdict
     pass    pass    PASS

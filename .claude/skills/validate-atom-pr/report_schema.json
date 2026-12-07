@@ -180,7 +180,7 @@
     },
     "stages": {
       "type": "object",
-      "description": "One entry per stage. A stage that was not performed reports 'skip' with a note; it never reports 'pass' or 'info' for work it did not do. correctness_s1_grid, execution_receipt and index_width_scan are permanently 'skip' for validate-atom-pr -- they name real work (shape-grid execution, runtime route instrumentation, and the static index-width scan fetch.sh already runs separately) that this minimal validator deliberately does not perform, by the user's own scope decision, not by omission.",
+      "description": "One entry per stage. A stage that was not performed reports 'skip' with a note; it never reports 'pass' or 'info' for work it did not do. correctness_s1_grid, execution_receipt and index_width_scan are permanently 'skip' for validate-atom-pr -- they name real work (shape-grid execution, runtime route instrumentation, and a static index-width scan) that this minimal validator deliberately does not perform: they are outside its scope, not omitted.",
       "required": [
         "merge_sim",
         "gpu_claim",

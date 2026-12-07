@@ -357,7 +357,7 @@ def fires(family, files, kinds, facts):
 # the top-level packages a product Python file imports, the root of each absolute
 # `import x.y` and `from x.y import z` (`x`), and `<name>=` for each LAUNCH_KNOBS name a
 # call in it passes as a keyword. Nothing else is read: no attribute chain, no binding,
-# no list of APIs -- every list of names once had a gap the next round found. A relative
+# no list of APIs -- a list of names is never complete, so it would miss one. A relative
 # import names the file's own package, no top-level one. What `ast` cannot name
 # (importlib.import_module, __import__, a keyword in a **mapping) is no fact.
 def imported_roots(tree):
