@@ -8,10 +8,13 @@
 # function reads and sets run_one.sh's globals
 # (W, SKILL, PROJ, AGENT_ROOT, DEADLINE, ...), as the inline code it was did.
 
-# The two knobs' defaults, set when this file is sourced: before anything else in
-# run_one.sh, and in every harness that sources it.
+# The knobs' defaults, set when this file is sourced: before anything else in
+# run_one.sh, and in every harness that sources it (preflight.sh included).
 : "${ATOM_RUN_BUDGET:=7200}"      # 120 min, under the job's timeout-minutes of 150
 : "${ATOM_AGENT_TIMEOUT:=2400}"   # 40 min per agent attempt; one default, read everywhere below
+# The headless Claude Code entrypoint every agent runs. A runner whose agent needs a
+# wrapper names it in its .env (RUNNER-SETUP.md section 2); nothing here names one.
+: "${ATOM_REVIEW_AGENT:=claude}"
 
 . "$(dirname "${BASH_SOURCE[0]}")/_sandbox.sh"
 
@@ -83,7 +86,8 @@ preflight_prompts() {  # <skill dir>
 # hangs ~40s per agent call and dies silently mid-review. When a direct endpoint is configured
 # (ANTHROPIC_BASE_URL, i.e. an on-box GLM), deep-probe it with a REAL 1-token inference — not
 # the shallow /health, which stays green while inference is wedged — and fail fast with a clear
-# signal. claude-glm mode resolves its own endpoint, so there is nothing to probe here.
+# signal. With no ANTHROPIC_BASE_URL there is nothing to probe here (and the agents'
+# sandbox refuses the run: it reaches no endpoint but the one that variable names).
 glm_probe() {
   if [ -n "${ANTHROPIC_BASE_URL:-}" ]; then
     say "GLM health probe..."
@@ -351,10 +355,9 @@ lens() {  # <k>: finder k's primary lens; one finder runs all of SKILL.md with n
   if [ "$NF" = 1 ]; then echo "all of SKILL.md, no primary lens"; else echo "${LENSES[$(( ($1 - 1) % 3 ))]}"; fi
 }
 
-second_agent() {  # the second family's entrypoint: ATOM_REVIEW_REFUTER_AGENT, else
-  # refuter-kimi when the worker is claude-glm (whose Kimi backend it calls), else none
-  if [ -n "${ATOM_REVIEW_REFUTER_AGENT:-}" ]; then echo "$ATOM_REVIEW_REFUTER_AGENT"
-  elif [ "$AGENT" = claude-glm ]; then echo "$AGENT_ROOT/.claude/skills/review-pr/refuter-kimi"; fi
+second_agent() {  # the second family's entrypoint: ATOM_REVIEW_REFUTER_AGENT (the
+  # runner's .env), else none -- which entrypoint is another family is configuration
+  echo "${ATOM_REVIEW_REFUTER_AGENT:-}"
 }
 
 seat_agent() {  # <k>
@@ -426,7 +429,7 @@ run_panel() {
   # keeps it from the rest.
   _mode=live; if [ -n "${ATOM_REVIEW_HEAD:-}" ]; then _mode=replay; fi
   if ! sandbox_exits "$_mode" 2> "$SBX_DIR/exits.err"; then
-    fail env 9 "the agents reach no network but the model endpoint ANTHROPIC_BASE_URL names (and, live, api.github.com), and it names none they can be given ($(cat "$SBX_DIR/exits.err"); claude-glm's tunnel resolves an endpoint of its own); nothing ran -- RUNNER-SETUP.md 'Agent sandbox'"
+    fail env 9 "the agents reach no network but the model endpoint ANTHROPIC_BASE_URL names (and, live, api.github.com), and it names none they can be given ($(cat "$SBX_DIR/exits.err"); an agent wrapper that resolves its own endpoint still needs it named there); nothing ran -- RUNNER-SETUP.md 'Agent sandbox'"
   fi
   mkdir -p "$SBX_DIR/probe"
   sandbox_for "$SBX_DIR/probe"

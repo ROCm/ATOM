@@ -32,19 +32,19 @@ Two sources drive this review:
 1. The first tool call reads what the user gave (PR URL, issue, CI run). Then
    fetch the PR, its diff and every comment:
    ```bash
-   bash /app/logs_claude/get_gh_token.sh gh pr view N --repo ROCm/ATOM --json title,body,number,labels,files,author,headRefOid,reviews,comments
-   bash /app/logs_claude/get_gh_token.sh gh api --paginate repos/ROCm/ATOM/pulls/N/comments
+   gh pr view N --repo ROCm/ATOM --json title,body,number,labels,files,author,headRefOid,reviews,comments
+   gh api --paginate repos/ROCm/ATOM/pulls/N/comments
    ```
    Read the body, every review, every inline thread and the author's replies. A
    point raised and answered is not re-raised; a point raised and ignored is, and
    says so. Note what Copilot and other reviewers already raised.
 2. Check the PR out in a worktree **on the PR branch** — never `main`, never a
-   branch switch in `/app/ATOM`:
-   `git -C /app/ATOM fetch origin pull/N/head:prN --force`, then
-   `git -C /app/ATOM worktree add /tmp/prN_review prN`. For the next PR, switch
+   branch switch in your ATOM checkout (`<atom>` below):
+   `git -C <atom> fetch origin pull/N/head:prN --force`, then
+   `git -C <atom> worktree add /tmp/prN_review prN`. For the next PR, switch
    that clean worktree to the next branch instead of adding another. Read and grep
    the worktree, not `git show`.
-3. Artefacts (fetched JSON, probes, the draft) go to `/app/logs_claude/prN_review/`.
+3. Artefacts (fetched JSON, probes, the draft) go to `<scratch>/prN_review/`.
 4. Record the head SHA and the merge base. If the author pushes while you review,
    re-diff before posting and say which head each point is about.
 5. Start the tests now, in the background, and read the code while they run:
@@ -355,7 +355,7 @@ merge base. A failure that "already fails on main" is said once, with the run.
 
 - Each finding is either **read** (traced end to end: callers outside the diff,
   every sibling on the same axis, the aiter / vLLM / upstream source at the pinned
-  version) or **probed** (a script under `/app/logs_claude/prN_review/`, run on
+  version) or **probed** (a script under `<scratch>/prN_review/`, run on
   the PR head and the merge base). The review says which. The diff shows changed
   lines, not the whole story: synchronization, the other half of a scatter, or
   the missing `else` often lives in a header or elsewhere in the function, so a
@@ -435,11 +435,11 @@ Rules:
 1. Reply to the user **in Chinese**: the PR in one sentence, the numbered findings
    (one line each: claim, verified how, section), the worktree path and the draft
    path. Ask which numbers to post.
-2. Build `/app/logs_claude/prN_review/review.json` from the picked findings only,
+2. Build `<scratch>/prN_review/review.json` from the picked findings only,
    renumbered:
    `{"commit_id": <head sha>, "event": "COMMENT", "body": ..., "comments": [{"path", "line", "side": "RIGHT", "body"}]}`.
 3. Post only after the user picks:
-   `bash /app/logs_claude/get_gh_token.sh gh api repos/ROCm/ATOM/pulls/N/reviews --input /app/logs_claude/prN_review/review.json`.
+   `gh api repos/ROCm/ATOM/pulls/N/reviews --input <scratch>/prN_review/review.json`.
    `event` stays `COMMENT` unless the user says approve / request changes.
 4. Report on the current PR only; never remind the user about earlier reviews that
    were not posted.
@@ -451,4 +451,4 @@ produced: a point about their judgement goes into the matching subsection of
 section 3 with the PR number; a mechanical rule (a pattern any reviewer would
 check) goes into `references/rule-catalog.md` with the PR as evidence. Commit as
 `review-pr: add <rule> from ATOM#<N> — <one line>`. Refresh the maintainer's
-comments from GitHub with `/app/logs_claude/atom_review_skill/fetch_valarlip_reviews.sh`.
+comments from GitHub with `gh api` (their reviews and review comments on ROCm/ATOM PRs).

@@ -15,8 +15,8 @@
 #     ~/.git-credentials, gh's login and anything else in the home are not there, and the
 #     agent still has a home to write its own state in;
 #   - read-only: the repository the agent reviews in, the head and merge-target trees,
-#     and ATOM_SANDBOX_RO (space-separated paths the agent program needs, e.g. where a
-#     claude-glm install lives); by default the claude-glm config, when there is one;
+#     and ATOM_SANDBOX_RO (space-separated paths the agent program needs, e.g. where an
+#     agent wrapper and its configuration live); nothing else by default;
 #   - read-write: exactly one directory of the host, the agent's own, and that as a copy
 #     (_sandbox_run.py): the agent writes into a tmpfs of ATOM_SANDBOX_FS bytes that
 #     holds its /tmp, its $HOME and the copy, and what it left there is copied back once
@@ -24,7 +24,7 @@
 #     facts from WORK, which no agent can reach. Everything else, the sandbox's own root
 #     included, is read-only (--remount-ro /);
 #   - an environment of named variables only (sandbox_env): the model backend's
-#     (ANTHROPIC_*, and the two CLAUDE_ switches run_one.sh sets), locale and PATH; no
+#     (ANTHROPIC_*, and the CLAUDE_ switch run_one.sh sets), locale and PATH; no
 #     proxy (nothing but the relays to reach). No GH_TOKEN, GITHUB_*, ACTIONS_*, ATOM_BOT_*, GH_CONFIG_DIR: nothing names a
 #     credential or where one is (run_one.sh adds one, a live review's read-only job
 #     token; never a replay's);
@@ -85,7 +85,7 @@ sandbox_env() {
   for v in $(compgen -e); do
     case "$v" in
       PATH|LANG|LANGUAGE|LC_*|TERM|TZ|USER|LOGNAME|XDG_CONFIG_HOME|IS_SANDBOX|PYTHONUTF8|\
-      ANTHROPIC_*|CLAUDE_CODE_DISABLE_UNKNOWN_MODEL_WINDOW_ENFORCEMENT|CLAUDE_GLM_QUIET)
+      ANTHROPIC_*|CLAUDE_CODE_DISABLE_UNKNOWN_MODEL_WINDOW_ENFORCEMENT)
         SBX_ENV+=("$v=${!v}") ;;
     esac
   done
@@ -127,12 +127,7 @@ sandbox_argv() {  # <own dir> <agent root> <seconds> [<read-only tree>...]
   # _sandbox_run.py writes it into the agent's filesystem before bwrap runs.
   SBX+=(--ro-bind "$own.fs/net/hosts" /etc/hosts)
   SBX+=(--proc /proc --dev /dev --bind "$own.fs/tmp" /tmp --bind "$own.fs/home" "$HOME")
-  if [ -n "${ATOM_SANDBOX_RO+set}" ]; then
-    for p in $ATOM_SANDBOX_RO; do SBX+=(--ro-bind "$p" "$p"); done
-  else
-    p="${XDG_CONFIG_HOME:-$HOME/.config}/claude-glm"
-    SBX+=(--ro-bind-try "$p" "$p")
-  fi
+  for p in ${ATOM_SANDBOX_RO:-}; do SBX+=(--ro-bind "$p" "$p"); done
   SBX+=(--ro-bind "$root" "$root")
   for p in "$@"; do SBX+=(--ro-bind "$p" "$p"); done
   SBX+=(--bind "$own" "$own")
@@ -214,8 +209,8 @@ sandbox_ok() {  # <command...>
 
 # SBX_EXITS, the ways out of a <mode>'s sandboxes (_sandbox_net.py exits, JSON): the
 # model endpoint ANTHROPIC_BASE_URL names, as urllib.parse reads the URL, and for a live
-# review api.github.com:443. Fails, saying why, when it names none (claude-glm's tunnel
-# resolves an endpoint of its own, which the sandbox cannot know) or one no name can
+# review api.github.com:443. Fails, saying why, when it names none (an agent wrapper
+# that resolves an endpoint of its own, which the sandbox cannot know) or one no name can
 # point at the sandbox's loopback.
 sandbox_exits() {  # live|replay
   SBX_EXITS=$(python3 -I "$_SBX_HERE/_sandbox_net.py" exits "$1" "${ANTHROPIC_BASE_URL:-}")

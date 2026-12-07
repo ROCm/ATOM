@@ -5,127 +5,101 @@ self-hosted runner labeled `atom-bot`. This is what that runner must provide. Ve
 box with `bash .claude/skills/review-pr/preflight.sh` — it checks every item below and
 prints a fix hint for each red. This doc explains how to make those checks pass.
 
-## Two boxes, two phases — read this before copying a command
+## The runner — what to decide before copying a command
 
-This setup runs in two phases, on two different boxes, and the facts that matter invert
-between them. Do not read one box's section and assume it generalizes to the other.
+The workflow needs one self-hosted runner labeled `atom-bot`. The label is
+machine-neutral, so the runner can move from one machine to another without a rename.
+What varies between machines is a handful of facts, and each one has its own section
+below; nothing in the repo names a machine.
 
-| | **srdc-24 — testing, now** | **box308 — production, later** |
-|---|---|---|
-| systemd | absent in the agent container: `PID 1` is `bash`, `systemctl is-system-running` returns `offline` | real: `PID 1` is `systemd`, `is-system-running` returns `running` |
-| `/mnt/raid0` | 100% full (126G free of a much larger disk, all spoken for) | 9.3T free |
-| runner install path | `/mnt/md0` instead (~9.6T free, persistent volume) | `/mnt/raid0/zufa/`, alongside aiter's own runner |
-| GPUs (8× MI308X) | all idle | all held by a local GLM-5.3 server (VRAM 98–99%) |
-| model endpoint | reached over the network (AMD gateway) | served locally, `localhost:30000` |
-| other runners on the box | none | aiter's `actions.runner.ROCm-aiter.srdc-8-aiter-review.service` |
-
-**Why both boxes still exist**: srdc-24 is where P0 is being built and verified, with
-idle GPUs and no neighbor runner to worry about. box308 is where this eventually has to
-live for real, because that is where aiter's bot already lives and where the box has
-spare GPU-review capacity *in principle* — except that in practice its GPUs are all
-taken (see below). The label `atom-bot` is deliberately machine-neutral so it survives
-the move from one to the other without a rename.
+| fact | where it is set |
+|---|---|
+| where the runner is installed (`<runner-dir>`) | section 1: a persistent volume with room for a checkout and two worktrees per review |
+| systemd: real (`PID 1` is `systemd`) or absent (an agent container, `PID 1` a shell) | section 5: only a host with real systemd can keep the runner up |
+| the model endpoint the agents use (`ANTHROPIC_BASE_URL`) and the agent entrypoint (`ATOM_REVIEW_AGENT`) | section 2 and 2d |
+| another repository's runner on the same machine | "Two runners on one machine" below |
 
 ### No GPU is the review's
 
-The review runs nothing on the box: no build, no test, no benchmark. Its Validation line
-names a run it READ (CI at the head, the PR's own numbers), or the gap. So a box whose
-GPUs a local GLM holds (box308) reviews exactly as one whose GPUs are free (srdc-24).
+The review runs nothing on the machine: no build, no test, no benchmark. Its Validation
+line names a run it READ (CI at the head, the PR's own numbers), or the gap. So a machine
+whose GPUs a local model server holds reviews exactly as one whose GPUs are free.
 `validate-atom-pr` is a separate tool a person runs on purpose; nothing here starts it.
 
-### Why `/mnt/md0` on srdc-24, and `/mnt/raid0/zufa/` on box308
+### Why the install path matters
 
-The common reason, on both boxes, is the same: each review checks out the repo and
-builds two worktrees, and a runner whose volume fills up mid-review fails mid-review,
-often silently if nobody is watching the disk. Only the path changes, because only the
-disk changes: srdc-24's `/mnt/raid0` has no room, so the runner goes on `/mnt/md0`
-instead; box308's `/mnt/raid0` has 9.3T free, and aiter's own runner is already there
-under `/mnt/raid0/zufa/aiter-runner/`, so ATOM's runner goes alongside it at
-`/mnt/raid0/zufa/atom-runner/` for the same reason aiter's does — plenty of room, a
-persistent volume, consistent with the neighbor already running there.
+Each review checks out the repo and builds two worktrees, and a runner whose volume
+fills up mid-review fails mid-review, often silently if nobody is watching the disk.
+Install the runner on a persistent volume with plenty of room; on a machine that already
+runs another repository's runner, alongside it is a good default.
 
-### The container/host split — do sections 1 and 5 from the host, not from here
+### The container/host split — do sections 1 and 5 from the host
 
-Agent sessions on srdc-24 (including whichever session produced this file) run inside a
-Docker container: `PID 1` is `bash`, `systemctl is-system-running` returns `offline`,
-and `/.dockerenv` exists. There is no systemd there, and no amount of `nohup` or a
-hand-rolled keeper loop fixes that — see the warning in section 5. box308 is different:
-it has real systemd (`is-system-running` returns `running`), so `svc.sh install` works
-there directly. What stays true on **both** boxes is that an agent session running
-inside a container cannot register a runner or install a systemd service — that still
-has to be done by a human, logged in to the box itself (SSH or console), not from
-inside this or any other agent container. The runner's **files** can be prepared from
-a container, because the install path (`/mnt/md0` on srdc-24, `/mnt/raid0/zufa/` on
-box308) is reachable from both the container and the host; registration (section 1) and
-service install (section 5) cannot.
+An agent session running inside a container cannot register a runner or install a
+systemd service: there is no systemd there (`systemctl is-system-running` returns
+`offline`), and no amount of `nohup` or a hand-rolled keeper loop fixes that — see the
+warning in section 5. Registration (section 1) and service install (section 5) are done
+by a human logged in to the host itself (SSH or console). The runner's **files** can be
+prepared from a container when the install path is reachable from both.
 
-### Two runners on one box (box308 only)
+### Two runners on one machine
 
-A second runner, not a shared one. aiter's unit is registered against `ROCm/aiter`,
-and a repository-scoped runner can only ever serve the repository it was registered
-to — there is no way to point it at `ROCm/ATOM` as well. Sharing one registration
-across both repos would require re-registering aiter's runner at the `ROCm`
-*organization* level, which changes a setup that is working today; that is a decision
-for whoever owns aiter's bot, not a prerequisite for this one. What ATOM needs is its
-own registration token for `ROCm/ATOM` and its own runner process on the same box.
+A second runner, not a shared one. A repository-scoped runner can only ever serve the
+repository it was registered to, so a machine that already runs another repository's
+runner (for example aiter's reviewer) needs ATOM's own registration token for
+`ROCm/ATOM` and its own runner process. Sharing one registration across both repos would
+require re-registering at the `ROCm` *organization* level, which is a decision for
+whoever owns the other runner, not a prerequisite for this one.
 
-box308 already runs aiter's reviewer as a systemd unit named
-`actions.runner.ROCm-aiter.srdc-8-aiter-review.service`. GitHub names these units
-`actions.runner.<org>-<repo>.<name>.service`, so ATOM's runner — registered against
-`ROCm/ATOM` — produces `actions.runner.ROCm-ATOM.<name>.service`. The repo segment
-differs (`ROCm-aiter` vs `ROCm-ATOM`), so there is no name collision regardless of what
-`<name>` is chosen; pick something in aiter's style, e.g. `srdc-8-atom-review`, so the
-two units read as a matched pair in `systemctl list-unit-files`.
+GitHub names the units `actions.runner.<org>-<repo>.<name>.service`, so ATOM's runner
+produces `actions.runner.ROCm-ATOM.<name>.service` and the other repository's
+`actions.runner.ROCm-<other>.<name>.service`: the repo segment differs, so there is no
+name collision whatever `<name>` is chosen.
 
 `preflight.sh`'s persistence check asks systemd for the Id of the first loaded unit the
 glob `actions.runner.*ATOM*` names (`systemctl show --property=Id --value`, falling back
 to `--user` scope), then that unit's `Restart`. That glob matches
-`actions.runner.ROCm-ATOM.srdc-8-atom-review.service` (contains `ATOM`) and does
-**not** match aiter's unit `actions.runner.ROCm-aiter.srdc-8-aiter-review.service`
-(contains `aiter`, not `ATOM`, and systemd's glob matching is case-sensitive) —
-confirmed by inspection of both unit strings against the pattern; a check that reported
-green by finding the neighbor's runner instead of its own would be exactly the kind of
-false pass this project keeps finding, so this is worth re-checking by eye any time
-either runner's name changes.
+`actions.runner.ROCm-ATOM.<name>.service` and does **not** match
+`actions.runner.ROCm-aiter.<name>.service` (systemd's glob matching is case-sensitive,
+and `aiter` is not `ATOM`) — a check that reported green by finding the neighbor's runner
+instead of its own would be exactly the kind of false pass this project keeps finding,
+so re-check it by eye any time either runner's name changes.
 
-The two runners also compete for something more consequential than CPU and disk: **the
-same GLM**. Both bots run `claude-glm`, which resolves one remote GLM over one tunnel,
-and neither side takes a lock — there is no `flock`, no cross-repo concurrency group,
-nothing. Each runner takes one job at a time; an ATOM job drives one stream by default
-(one finder, then one verifier) and `ATOM_REVIEW_FINDERS` / `ATOM_REVIEW_VERIFIERS`
-streams at once when the panel is turned on, and an aiter job one, so the ceiling is one
-more than the larger of the two counts.
+Two bots on one machine may also share **one model server**, and neither side takes a
+lock — there is no `flock`, no cross-repo concurrency group, nothing. Each runner takes
+one job at a time; an ATOM job drives one stream by default (one finder, then one
+verifier) and `ATOM_REVIEW_FINDERS` / `ATOM_REVIEW_VERIFIERS` streams at once when the
+panel is turned on, so the ceiling is one more than the larger of the two counts.
 
-Measured 2026-10-29 against `HJBOG-SRDC-8.amd.com:30000` (the GLM the box resolves to,
-an SGLang server reporting `/models/GLM-5.3`): three single 120-token completions took
+Measured against an SGLang server serving GLM: three single 120-token completions took
 1.19 / 1.17 / 1.36 s, and three *pairs* fired concurrently took 1.11+1.14 / 1.27+1.14 /
 1.38+1.38 s. Concurrent requests land in the same range as lone ones — the server batches
 rather than serialises, so two bots are not two queues. **The bots do not collide.**
 
-That measurement is 120-token generations against a box that was otherwise quiet; a real
-review is tens of thousands of tokens over tens of minutes, alongside whatever else the
-box is serving. So it settles the architectural question (does a second stream serialise
-behind the first? no) without settling the capacity one. Two facts keep the latter worth
-watching:
+That measurement is 120-token generations against a server that was otherwise quiet; a
+real review is tens of thousands of tokens over tens of minutes, alongside whatever else
+the server is serving. So it settles the architectural question (does a second stream
+serialise behind the first? no) without settling the capacity one. Two facts keep the
+latter worth watching:
 
 - GLM's latency already has a long tail on its own. In a seven-PR batch on this branch,
   one 7-file PR spent over 40 minutes in the worker alone and the run died in the
   refuter. The run budget is 7200 s; a second concurrent stream eats into headroom that
   a single stream has already been observed to exhaust.
 - The health gate cannot see this. It deep-probes with a real one-token inference, which
-  catches a wedged backend, but it does not time the response — so a GLM that is healthy
-  and congested is indistinguishable from one that is healthy and idle. The failure mode
-  it would produce is a timeout an hour later, not a refusal up front.
+  catches a wedged backend, but it does not time the response — so a model server that
+  is healthy and congested is indistinguishable from one that is healthy and idle. The
+  failure mode it would produce is a timeout an hour later, not a refusal up front.
 
-`queue_gate.py` does not close this either: it reasons about ATOM's own queue ("the box
-runs one review at a time") and has no visibility into the other repo's runner. Its ETA
-is about when a job *starts*, which the second runner does not delay; the contention
-lands on how long the job *takes*.
+`queue_gate.py` does not close this either: it reasons about ATOM's own queue ("the
+runner runs one review at a time") and has no visibility into the other repo's runner.
+Its ETA is about when a job *starts*, which the second runner does not delay; the
+contention lands on how long the job *takes*.
 
 No mechanism, then: a `flock` serialising the two bots would be a pessimisation against
 a server built to batch. If the capacity question ever does bite, the symptom is reviews
-timing out when the box is busy rather than when it is quiet, and the fix is a latency
-check in the health gate that widens the budget on a slow backend — not a lock.
+timing out when the server is busy rather than when it is quiet, and the fix is a
+latency check in the health gate that widens the budget on a slow backend — not a lock.
 
 CPU and disk contention exists too; the review itself needs no GPU (see above).
 
@@ -140,33 +114,23 @@ workflows only from the default branch, so until ROCm/ATOM#2762 merges, nobody w
 `atom-bot review` triggers anything — configured runner or not. Merging is the
 prerequisite for going live, not the result of it.
 
-**All three are already done on box308 — nothing is waiting on an admin.** Recorded
-here because "what does an admin still need to do" was the question this section was
-written to answer, and the answer is now "nothing".
+**Three things the runner's owner sets up once:**
 
-1. **Runner — registered and service-installed.** `srdc-8-atom-review`, against
-   `https://github.com/ROCm/ATOM`, labels `self-hosted,atom-bot`, coexisting with
-   aiter's runner on the same box. Both are `active` and `enabled`, so they survive a
-   reboot rather than merely being up right now:
+1. **Runner — registered and service-installed** (sections 1 and 5): against
+   `https://github.com/ROCm/ATOM`, labels `self-hosted,atom-bot`, `active` and
+   `enabled`, so it survives a reboot rather than merely being up right now. A
+   repo-scoped runner serves one repo, so ATOM needs its own service even on a machine
+   that already runs another repository's; what the two share is the machine, the model
+   server and the disk.
 
-   ```
-   actions.runner.ROCm-ATOM.srdc-8-atom-review     active / enabled
-   actions.runner.ROCm-aiter.srdc-8-aiter-review   active / enabled
-   ```
-
-   A repo-scoped runner serves one repo, so ATOM needs its own service; what the two
-   share is the machine, the GLM server and the disk.
-
-2. **Bot token — a file, not a secret.** The runner `.env` carries
-   `ATOM_BOT_TOKEN_FILE=/mnt/raid0/zufa/aiter-runner/git-credentials`, which is
-   aiter-bot's existing credential file (`0600`, verified to authenticate as `aiter-bot`
-   with `public_repo` — the scope a `COMMENT` review needs). This is how ROCm/aiter
-   already supplies its own token, so ATOM is not inventing a second mechanism.
-
-   **No token was copied.** Both repos read the same file, so rotation has one place to
-   happen. `_publish.py` and `preflight.sh` both accept `ATOM_BOT_TOKEN_FILE`; the
-   workflow's `secrets.ATOM_BOT_TOKEN` path still works and takes precedence if someone
-   later prefers GitHub-managed secrets.
+2. **Bot token — a file, not a secret.** The runner `.env` may carry
+   `ATOM_BOT_TOKEN_FILE=<path to a 0600 credential file>` that authenticates as the bot
+   login with `public_repo` (the scope a `COMMENT` review needs). A machine whose other
+   bot already keeps its token in such a file can point at the same file, so ATOM does
+   not invent a second mechanism and rotation has one place to happen.
+   `_publish.py` and `preflight.sh` both accept `ATOM_BOT_TOKEN_FILE`; the workflow's
+   `secrets.ATOM_BOT_TOKEN` path still works and takes precedence if someone prefers
+   GitHub-managed secrets.
 
 3. **The login is the repo variable `ATOM_BOT_LOGIN`** (section 4), set to `aiter-bot`:
    `rocm-atom-bot` is suspended by GitHub (its profile 404s to everyone else, its quota is
@@ -212,98 +176,86 @@ non-zero with the API's own words rather than failing quietly.
 
 ## 1. Register the runner (host only — needs your GitHub credentials)
 
-### On srdc-24 (testing)
+`<runner-dir>` is the install path chosen above.
 
 ```bash
-sudo mkdir -p /mnt/md0/atom-runner && sudo chown "$(whoami)" /mnt/md0/atom-runner
-cd /mnt/md0/atom-runner
+sudo mkdir -p <runner-dir> && sudo chown "$(whoami)" <runner-dir>
+cd <runner-dir>
 curl -o actions-runner.tar.gz -L \
   https://github.com/actions/runner/releases/latest/download/actions-runner-linux-x64.tar.gz
 tar xzf actions-runner.tar.gz && rm actions-runner.tar.gz
 ```
 
 **>>> Credential step — run this yourself, from the host, logged in as you <<<**
-Mint a registration token for the fork used during P0 development (self-serve, no ROCm org
-admin needed — `rocm-atom-bot` does not exist yet and P0 needs no bot token for this step):
+Mint a registration token. The call needs **repo admin** on `ROCm/ATOM` — a `maintain`
+or `push` role gets a 403 from this endpoint:
 
 ```bash
-env -u GH_TOKEN -u GITHUB_TOKEN gh api -X POST \
-  repos/zufayu/ATOM/actions/runners/registration-token --jq .token
-```
-
-(When this moves to `ROCm/ATOM` for real, the same call needs **repo admin** on that repo — a
-`maintain` or `push` role gets a 403 from this endpoint.)
-
-Register with that token and the label this workflow expects:
-
-```bash
-cd /mnt/md0/atom-runner
-./config.sh --url https://github.com/zufayu/ATOM --token <token-from-above> \
-  --labels atom-bot --name srdc24-atom-review --work _work --unattended --replace
-```
-
-### On box308 (production)
-
-Same binary, same label, different path and a name that pairs with aiter's
-`srdc-8-aiter-review`:
-
-```bash
-sudo mkdir -p /mnt/raid0/zufa/atom-runner && sudo chown "$(whoami)" /mnt/raid0/zufa/atom-runner
-cd /mnt/raid0/zufa/atom-runner
-curl -o actions-runner.tar.gz -L \
-  https://github.com/actions/runner/releases/latest/download/actions-runner-linux-x64.tar.gz
-tar xzf actions-runner.tar.gz && rm actions-runner.tar.gz
-
 env -u GH_TOKEN -u GITHUB_TOKEN gh api -X POST \
   repos/ROCm/ATOM/actions/runners/registration-token --jq .token
-
-cd /mnt/raid0/zufa/atom-runner
-./config.sh --url https://github.com/ROCm/ATOM --token <token-from-above> \
-  --labels atom-bot --name srdc-8-atom-review --work _work --unattended --replace
 ```
 
-This registers as `actions.runner.ROCm-ATOM.srdc-8-atom-review.service` once installed
-(section 5) — distinct from aiter's `actions.runner.ROCm-aiter.srdc-8-aiter-review.service`.
+Register with that token and the label this workflow expects; pick a `<name>` that reads
+as a pair with any other runner on the machine:
 
-## 2. Box config via the runner `.env` (loaded into every job)
+```bash
+cd <runner-dir>
+./config.sh --url https://github.com/ROCm/ATOM --token <token-from-above> \
+  --labels atom-bot --name <name> --work _work --unattended --replace
+```
+
+This registers as `actions.runner.ROCm-ATOM.<name>.service` once installed (section 5).
+
+## 2. Machine config via the runner `.env` (loaded into every job)
 
 The workflow sets only the run's own values (the review job's `PR`, `COMMENTER` and
 `ATOM_BOT_LOGIN`; the review step's read-only job token as `GH_TOKEN` and
-`ATOM_AGENT_GH_TOKEN`) and no machine fact, so box-specific config lives in the
-runner's own `.env` (`/mnt/md0/atom-runner/.env` on srdc-24,
-`/mnt/raid0/zufa/atom-runner/.env` on box308), which the runner injects into every job.
+`ATOM_AGENT_GH_TOKEN`) and no machine fact, so machine-specific config lives in the
+runner's own `<runner-dir>/.env`, which the runner injects into every job.
 Every block below names each machine variable `preflight.sh --machine-vars` lists, the
 one list of them (preflight checks each is set; check_prompts.py checks each block
-names each). Run a block as the runner's user: `$(id -u)` is that user's uid.
+names each). Run a block as the runner's user: `$(id -u)` is that user's uid. The two
+blocks differ only in where the model is; `/srv/atom-runner` stands for `<runner-dir>`.
 
-**srdc-24** (tunnel mode — model reached over the network):
+Every runner sets the agent and its endpoint, because the agents' sandbox reaches no
+network but the endpoint `ANTHROPIC_BASE_URL` names (section 2d):
+
+- `ATOM_REVIEW_AGENT` — the headless Claude Code entrypoint each finder and verifier
+  runs (default `claude` on `PATH`). A runner whose agent needs a wrapper (its own
+  flags, its own endpoint configuration) installs that wrapper outside the repo and
+  names it here.
+- `ATOM_REVIEW_REFUTER_AGENT` — optional: an entrypoint of a **different** model family
+  for the verifier seats (`_run_lib.sh` `second_agent`). It must be one
+  executable: the panel appends `-p --dangerously-skip-permissions` after it, so a
+  command that needs its own flags first is a one-line wrapper script the runner
+  supplies (`exec <cmd> <flags> "$@"`). Unset, every seat is the worker's own family.
+- `ANTHROPIC_BASE_URL` — the endpoint that agent talks to, as a host name or a loopback
+  address. A runner whose agent wrapper resolves its own endpoint must set
+  `ANTHROPIC_BASE_URL` to it as well: otherwise preflight.sh's "agents' exits" line is
+  red and the runner reviews nothing (`env`).
+
+**A model endpoint reached over the network:**
 
 ```bash
-mkdir -p /mnt/md0/atom-runner/tmp /mnt/md0/atom-runner/gh-config
-cat > /mnt/md0/atom-runner/.env <<EOF
-# Machine facts only. Policy (budgets, owner map, allowlist) lives in the repo --
-# see section 3.2 of the design spec.
-TMPDIR=/mnt/md0/atom-runner/tmp
-GH_CONFIG_DIR=/mnt/md0/atom-runner/gh-config
+mkdir -p /srv/atom-runner/tmp /srv/atom-runner/gh-config
+cat > /srv/atom-runner/.env <<EOF
+# Machine facts only. Policy (budgets, owner map, allowlist) lives in the repo.
+TMPDIR=/srv/atom-runner/tmp
+GH_CONFIG_DIR=/srv/atom-runner/gh-config
 XDG_RUNTIME_DIR=/run/user/$(id -u)
 PATH=/usr/local/bin:/usr/bin:/bin
+ATOM_REVIEW_AGENT=claude
+ANTHROPIC_BASE_URL=https://model-gateway.example.com
 EOF
 ```
 
-Deliberately **not** set here: `ATOM_REVIEW_AGENT`. Leaving it unset is what keeps this
-box in tunnel mode (`run_one.sh` defaults `AGENT` to `claude-glm`, which resolves the
-AMD gateway on its own). An agent's sandbox reaches only the endpoint
-`ANTHROPIC_BASE_URL` names (section 2d), so until this `.env` names the gateway
-endpoint claude-glm uses, preflight.sh's "agents' exits" line is red and this box
-runs no review (`env`).
-
-**box308** (direct-agent mode — model served locally at `localhost:30000`):
+**A model served on the machine itself** (here at `localhost:30000`):
 
 ```bash
-mkdir -p /mnt/raid0/zufa/atom-runner/tmp /mnt/raid0/zufa/atom-runner/gh-config
-cat > /mnt/raid0/zufa/atom-runner/.env <<EOF
-TMPDIR=/mnt/raid0/zufa/atom-runner/tmp
-GH_CONFIG_DIR=/mnt/raid0/zufa/atom-runner/gh-config
+mkdir -p /srv/atom-runner/tmp /srv/atom-runner/gh-config
+cat > /srv/atom-runner/.env <<EOF
+TMPDIR=/srv/atom-runner/tmp
+GH_CONFIG_DIR=/srv/atom-runner/gh-config
 XDG_RUNTIME_DIR=/run/user/$(id -u)
 PATH=/usr/local/bin:/usr/bin:/bin
 ATOM_REVIEW_AGENT=/usr/local/bin/claude   # or wherever the local claude binary lives
@@ -311,13 +263,10 @@ ANTHROPIC_BASE_URL=http://localhost:30000
 EOF
 ```
 
-On box308, `ATOM_REVIEW_AGENT` and `ANTHROPIC_BASE_URL` must be set **together** —
-`preflight.sh`'s "headless agent" check takes the direct-agent branch only when
-`ATOM_REVIEW_AGENT` is set, and then requires `ANTHROPIC_BASE_URL` too. Setting one
-without the other is exactly the mismatch this section exists to prevent: do not copy
-aiter's `.env` verbatim without checking which branch it puts this box on.
+Do not copy another bot's `.env` verbatim without checking that it names this runner's
+agent and endpoint: `preflight.sh`'s "headless agent" check requires both.
 
-Also **not** set on either box, because they are policy, not machine fact, and already
+**Not** set in either block, because they are policy, not machine fact, and already
 live in the repo: `ATOM_RUN_BUDGET`, `ATOM_AGENT_TIMEOUT`, `ATOM_REVIEW_RETRIES`,
 `ATOM_REVIEW_FINDERS` and `ATOM_REVIEW_VERIFIERS` (counts, 1 each by default: one finder
 and the refuter, until `evals/` scores the panel; with more than one finder the health
@@ -368,9 +317,9 @@ same checks):
 | a `gh` whose `api` has `--slurp` (`fetch.sh` reads the PR's reviews with `gh api graphql --paginate --slurp`, one JSON array of pages) | `preflight.sh` runs `gh api --paginate --slurp rate_limit` | install a current gh |
 | unprivileged user namespaces | `unshare -Urm true` succeeds | `kernel.unprivileged_userns_clone=1` where that sysctl exists; `kernel.apparmor_restrict_unprivileged_userns=0` on Ubuntu 24.04 and later; in a container, a seccomp profile that permits `clone`/`unshare` of a user namespace (Docker's default does not) |
 
-A Docker container (srdc-24) meets the cgroup rows only on a cgroup v2 host and with a
-systemd user manager running inside it, which a plain `docker run` does not have; a box
-that does not meet them fails `preflight.sh` and every review, by design.
+A container meets the cgroup rows only on a cgroup v2 host and with a systemd user
+manager running inside it, which a plain `docker run` does not have; a machine that
+does not meet them fails `preflight.sh` and every review, by design.
 
 The limits, each a `.env` variable: memory of the whole sandbox, the agent's tmpfs
 included (`ATOM_SANDBOX_MEMORY`, default 8 GiB); its tasks (`ATOM_SANDBOX_TASKS`,
@@ -423,11 +372,10 @@ retried), or a kill at its bounds. An agent's own failure, whatever code it exit
 is retried.
 
 The agent program and its configuration must be readable inside it. The sandbox sees
-the system directories (`/usr /bin /sbin /lib* /etc`), the repository, the run's trees
-and `~/.config/claude-glm` (or `$XDG_CONFIG_HOME/claude-glm`); `$HOME` and `/tmp` are
-empty and private. An agent installed or configured anywhere else needs
-`ATOM_SANDBOX_RO` in the `.env`: the paths it must read, space-separated (setting it
-replaces the claude-glm default, so list that too if it is needed).
+the system directories (`/usr /bin /sbin /lib* /etc`), the repository and the run's
+trees; `$HOME` and `/tmp` are empty and private. An agent installed or configured
+anywhere else -- a wrapper's own configuration directory included -- needs
+`ATOM_SANDBOX_RO` in the `.env`: the paths it must read, space-separated.
 
 `preflight.sh`'s `[agent sandbox]` builds the same sandbox and starts each configured
 agent in it (`--version`); `run_one.sh` does the same before any agent runs, and a
@@ -460,26 +408,25 @@ with `ci/manifest.json` saying what is there and what is not (`_ci.py`,
 answering (api.github.com over TLS) and github.com, a storage host, another host
 service, an abstract socket and a proxy out of reach. Every review therefore needs
 `ANTHROPIC_BASE_URL` set to the endpoint the agent uses (a host name, or a loopback
-address): a runner in tunnel mode (claude-glm resolves its own endpoint) refuses
-reviews, live and replay, as `env` until its `.env` names that endpoint, and so does
-one whose agent can reach its endpoint only through a proxy. `selftest.sh`'s
-`[sandbox network]` (`_net_test.sh`) shows it in a real sandbox.
+address): a runner whose agent wrapper resolves its own endpoint must set it too, or it
+refuses reviews, live and replay, as `env`, and so does one whose agent can reach its
+endpoint only through a proxy. `selftest.sh`'s `[sandbox network]` (`_net_test.sh`)
+shows it in a real sandbox.
 Every agent can read the model backend's own credentials, which it needs.
 
 ## 3. gh auth off the job environment
 
 `fetch.sh` calls `gh` to read the PR. Authenticate it under `GH_CONFIG_DIR` rather than exporting
 `GH_TOKEN`. The agents' sandbox hides both anyway (section 2d); this keeps the token out of
-every other process of the job too. Substitute
-the runner's own `GH_CONFIG_DIR` from section 2 (`/mnt/md0/atom-runner/gh-config` on srdc-24,
-`/mnt/raid0/zufa/atom-runner/gh-config` on box308):
+every other process of the job too. Substitute the runner's own `GH_CONFIG_DIR` from
+section 2:
 
 ```bash
 GH_CONFIG_DIR=<gh-config-dir> gh auth login --with-token < <token-file>
 GH_CONFIG_DIR=<gh-config-dir> gh api repos/ROCm/ATOM --jq .full_name
 ```
 
-Expected output: `ROCm/ATOM` (or `zufayu/ATOM` while registered against the fork).
+Expected output: `ROCm/ATOM`.
 
 ## 4. Bot identity
 
@@ -513,23 +460,20 @@ The two accounts that work here are 47 days and 12 years old.
 
 ## 5. Keep it running across reboots *and* container restarts (host only)
 
-Registering a runner does not keep it running, and on srdc-24 there are **two** ways to lose
-it, not aiter's one (box308, having real systemd and no container in the loop, only has the
-first):
+Registering a runner does not keep it running, and there are two ways to lose it:
 
-- **Reboot** (aiter's failure mode, and srdc-24's too): a hand-started runner (`./run.sh`,
-  `nohup`, a keeper loop) dies on the next reboot and never comes back. aiter's box lost its
-  runner to exactly this and sat silently offline for days before anyone noticed — nothing
-  pages anyone, because with no runner the job just sits `queued` instead of failing.
-- **Container lifecycle** (srdc-24's own extra way to lose it, while it is still a container):
-  if the runner process is ever started from inside an agent container instead of the host, it
-  dies the moment that container stops or is rebuilt — same silent `queued` outcome, on a
-  schedule nobody controls. This does not apply to box308, which is not containerized.
+- **Reboot**: a hand-started runner (`./run.sh`, `nohup`, a keeper loop) dies on the
+  next reboot and never comes back. aiter's runner was lost to exactly this and sat
+  silently offline for days before anyone noticed — nothing pages anyone, because with
+  no runner the job just sits `queued` instead of failing.
+- **Container lifecycle**: if the runner process is ever started from inside an agent
+  container instead of the host, it dies the moment that container stops or is rebuilt —
+  same silent `queued` outcome, on a schedule nobody controls.
 
 A systemd unit, installed from the host, is the fix:
 
 ```bash
-cd <atom-runner-dir>   # /mnt/md0/atom-runner on srdc-24, /mnt/raid0/zufa/atom-runner on box308
+cd <runner-dir>
 sudo ./svc.sh install "$(whoami)"
 sudo ./svc.sh start
 U=$(systemctl list-unit-files 'actions.runner.*ATOM*' --no-legend | awk '{print $1; exit}')
@@ -540,23 +484,25 @@ sudo systemctl daemon-reload && sudo systemctl restart "$U"
 systemctl is-enabled "$U"; systemctl show -p Restart "$U"
 ```
 
-On box308, confirm `$U` resolved to ATOM's own unit
-(`actions.runner.ROCm-ATOM.srdc-8-atom-review.service`) and not aiter's — the `*ATOM*` glob
-does not match aiter's `actions.runner.ROCm-aiter.srdc-8-aiter-review.service`, but it is cheap
-to eyeball `$U` before proceeding, especially the first time both units exist side by side.
+On a machine with another repository's runner, confirm `$U` resolved to ATOM's own unit
+(`actions.runner.ROCm-ATOM.<name>.service`) and not the neighbor's — the `*ATOM*` glob
+does not match `actions.runner.ROCm-aiter.<name>.service`, but it is cheap to eyeball
+`$U` before proceeding, especially the first time both units exist side by side.
 
 Expected: `enabled`, `Restart=always`. The unit `svc.sh` writes on its own carries no `Restart=`,
 so it survives a reboot but not a crash — the drop-in above is the other half.
 
 Do **not** hand-roll a unit or a keeper loop, and do **not** attempt this from inside a
-container on srdc-24 — there is no systemd to install into there, and anything you start that
+container — there is no systemd to install into there, and anything you start that
 way inherits the container's own lifetime, which is the second failure mode above, not a fix
 for the first.
 
 ## 6. Verify
 
+From a checkout of the repo, as the runner's user, with the runner's `.env` loaded:
+
 ```bash
-cd /mnt/raid0/zufa/atom-bot-work && bash .claude/skills/review-pr/preflight.sh; echo "exit=$?"
+bash .claude/skills/review-pr/preflight.sh; echo "exit=$?"
 ```
 
 All green except one expected warning (no `ATOM_BOT_TOKEN` yet — see section 4) means

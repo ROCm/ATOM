@@ -643,10 +643,8 @@ t "a per-agent timeout that starves the refuter is refused" "$(_budget_pair 5400
 # existed since the port and nothing had ever run through it: the refuter fell back to the
 # worker's own binary on every recorded run (41+ findings judged, zero killed), and a
 # same-family refutation produces artifacts identical to a cross-family one, so no reader
-# could tell. The wrapper exists because the value must be ONE executable -- run_one
-# appends its own flags -- which a bare `claude-glm --backend kimi` silently is not.
-t "the cross-family refuter entrypoint is executable" \
-  "$([ -x "$S/refuter-kimi" ] && echo yes || echo no)" "yes"
+# could tell. Which entrypoint is another family is the runner's configuration
+# (ATOM_REVIEW_REFUTER_AGENT), never a name the code recognises.
 # Which entrypoint sits in each verifier seat is run_panel's own selection (_run_lib.sh
 # second_agent, seat_agent), run here and not a copy: one seat is REFUTER_BIN; with more,
 # the second family alternates with the worker's own.
@@ -656,15 +654,13 @@ _seats() {  # <AGENT> <REFUTER_BIN> <seats> [ATOM_REVIEW_REFUTER_AGENT] -> each 
     echo 'SECOND="$(second_agent)"; s=(); for k in $(seq "$NV"); do s+=("$(seat_agent "$k")"); done; echo "${s[*]}"'
   } | ATOM_REVIEW_REFUTER_AGENT="${4:-}" bash
 }
-_KIMI=/r/.claude/skills/review-pr/refuter-kimi
 t "one seat is the refuter, the worker's own when none is configured" \
-  "$(_seats claude-glm claude-glm 1)" "claude-glm"
+  "$(_seats worker-a worker-a 1)" "worker-a"
 t "one seat is the configured refuter" "$(_seats a b 1 b)" "b"
-t "more seats alternate refuter-kimi with a claude-glm worker" \
-  "$(_seats claude-glm claude-glm 3)" "$_KIMI claude-glm $_KIMI"
 t "more seats alternate the configured refuter with the worker" \
-  "$(_seats claude-glm b 3 b)" "b claude-glm b"
-t "more seats are the worker's own when no second family exists" "$(_seats a a 3)" "a a a"
+  "$(_seats worker-a other-b 3 other-b)" "other-b worker-a other-b"
+t "more seats are the worker's own when no second family is configured, whatever the worker" \
+  "$(_seats worker-a worker-a 3)" "worker-a worker-a worker-a"
 echo "[publish]"
 # The publish path's guards are pytest cases (_publish_test.py): the --post closure, the
 # anchoring rule (GitHub takes or refuses each finding's own file and line; a permalink for

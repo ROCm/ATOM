@@ -4,7 +4,7 @@
 # on trigger. Fix any red per its hint. Read-only, changes nothing.
 #   bash .claude/skills/review-pr/preflight.sh
 #   bash .claude/skills/review-pr/preflight.sh --runtime   # the [runtime] checks alone
-# Run it as the same user the runner runs as (claude-glm config is per-user).
+# Run it as the same user the runner runs as, with the runner's .env loaded.
 set -uo pipefail
 S="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"   # the review-pr skill dir
 ok=0; bad=0
@@ -77,26 +77,14 @@ echo "[runtime]"
 runtime_checks
 
 echo "[headless agent + model endpoint]"
-if [ -n "${ATOM_REVIEW_AGENT:-}" ]; then
-  # Direct-agent mode: a standalone claude pointed at an on-box model endpoint. This is NOT what
-  # RUNNER-SETUP.md provisions here -- this box reaches its model over the network (the AMD
-  # gateway, then box308's GLM-5.3), so .env leaves ATOM_REVIEW_AGENT unset and run_one.sh falls
-  # through to its own claude-glm default. If this check is green, something set
-  # ATOM_REVIEW_AGENT; check exactly what run_one.sh will use, not claude-glm.
-  chk "ATOM_REVIEW_AGENT runnable ($ATOM_REVIEW_AGENT)" "[ -x '$ATOM_REVIEW_AGENT' ] || command -v '$ATOM_REVIEW_AGENT'" "ATOM_REVIEW_AGENT is not executable / not on PATH"
-  chk "ANTHROPIC_BASE_URL set" "[ -n \"\${ANTHROPIC_BASE_URL:-}\" ]" "set ANTHROPIC_BASE_URL to the on-box model endpoint (see RUNNER-SETUP.md)"
-  if [ -n "${ANTHROPIC_BASE_URL:-}" ]; then
-    chk "model endpoint answers ($ANTHROPIC_BASE_URL)" "curl -s -m 8 --noproxy '*' \"\$ANTHROPIC_BASE_URL/v1/models\" | grep -q ." "no model server responding at ANTHROPIC_BASE_URL"
-  fi
-else
-  # Tunnel mode: the claude-glm wrapper resolves a remote GLM.
-  chk "claude-glm on PATH" "command -v claude-glm" "install/symlink claude-glm, or set ATOM_REVIEW_AGENT + ANTHROPIC_BASE_URL (direct-agent mode)"
-  chk "claude-glm has endpoint config" "[ -r \"\${XDG_CONFIG_HOME:-\$HOME/.config}/claude-glm/endpoints.conf\" ]" "this user is missing ~/.config/claude-glm/ (endpoints + ssh key)"
-  if command -v claude-glm >/dev/null 2>&1; then
-    where="$(timeout 40 claude-glm --where 2>/dev/null | head -1)"
-    chk "GLM endpoint resolves" "[ -n '$where' ]" "no endpoint in endpoints.conf can generate a token"
-    [ -n "$where" ] && echo "     -> ${where%%$'\t'*}"
-  fi
+# One mode: the agent ATOM_REVIEW_AGENT names (default `claude`, _run_lib.sh) talks to the
+# endpoint ANTHROPIC_BASE_URL names, the one exit its sandbox gives it. A runner whose
+# agent wrapper resolves its own endpoint still names that endpoint here (RUNNER-SETUP.md
+# section 2).
+chk "ATOM_REVIEW_AGENT runnable ($ATOM_REVIEW_AGENT)" "[ -x '$ATOM_REVIEW_AGENT' ] || command -v '$ATOM_REVIEW_AGENT'" "ATOM_REVIEW_AGENT is not executable / not on PATH: set it in the runner's .env (RUNNER-SETUP.md section 2)"
+chk "ANTHROPIC_BASE_URL set" "[ -n \"\${ANTHROPIC_BASE_URL:-}\" ]" "set ANTHROPIC_BASE_URL to the model endpoint the agent uses (see RUNNER-SETUP.md section 2)"
+if [ -n "${ANTHROPIC_BASE_URL:-}" ]; then
+  chk "model endpoint answers ($ANTHROPIC_BASE_URL)" "curl -s -m 8 --noproxy '*' \"\$ANTHROPIC_BASE_URL/v1/models\" | grep -q ." "no model server responding at ANTHROPIC_BASE_URL"
 fi
 
 echo "[agent sandbox]"
@@ -128,11 +116,11 @@ if sandbox_env; then
   # A live review's exits: the sandbox below binds their relays, as a review's does.
   chk "the agents' exits: the model endpoint ANTHROPIC_BASE_URL names, and api.github.com:443" \
       'sandbox_exits live' \
-      "set ANTHROPIC_BASE_URL in the .env to the endpoint the agent uses (a host name, or a loopback address): an agent's sandbox reaches nothing else, so claude-glm's own tunnel endpoint is out of its reach (RUNNER-SETUP.md 'Agent sandbox')"
+      "set ANTHROPIC_BASE_URL in the .env to the endpoint the agent uses (a host name, or a loopback address): an agent's sandbox reaches nothing else, so an endpoint a wrapper resolves on its own is out of its reach (RUNNER-SETUP.md 'Agent sandbox')"
   sandbox_argv "$_sbx_dir" "$(git -C "$S" rev-parse --show-toplevel)" 60
   chk "a bounded sandbox opens (its cgroup scope, with memory and pids delegated; user, pid and mount namespaces)" 'sandbox_ok true' \
       "run the SBX line of _sandbox.sh by hand to see why: the cgroup line above, the user manager not delegated memory and pids (systemd 249 or later delegates both to user@.service by default; an older one, or a drop-in without Delegate=memory pids, does not), a systemd older than 253 (no OOMPolicy for a scope: memory.oom.group stays 0), systemd-run, unshare (unprivileged user namespaces: kernel.unprivileged_userns_clone=1; AppArmor's apparmor_restrict_unprivileged_userns=0; a container needs a seccomp profile that permits them), or bwrap (a path in ATOM_SANDBOX_RO that does not exist)"
-  for _a in "${ATOM_REVIEW_AGENT:-claude-glm}" ${ATOM_REVIEW_REFUTER_AGENT:+"$ATOM_REVIEW_REFUTER_AGENT"}; do
+  for _a in "$ATOM_REVIEW_AGENT" ${ATOM_REVIEW_REFUTER_AGENT:+"$ATOM_REVIEW_REFUTER_AGENT"}; do
     chk "agent starts inside the sandbox ($_a --version)" 'sandbox_ok "$_a" --version' \
         "$_a does not start in the sandbox: bind where it is installed and configured with ATOM_SANDBOX_RO, or raise ATOM_SANDBOX_MEMORY / ATOM_SANDBOX_TASKS"
   done

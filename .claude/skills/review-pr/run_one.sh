@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # Headless review of one PR: fetch -> finders -> verifiers -> gates -> collect.
 # Lives in the review-pr skill dir and drives the rest of the skill (calls its fetch.sh and
-# triage.py). Pure GLM on the box (claude-glm), no claude-mix. Publishing is a separate step
+# triage.py). The agents are the runner's configured entrypoints (ATOM_REVIEW_AGENT,
+# ATOM_REVIEW_REFUTER_AGENT; RUNNER-SETUP.md section 2). Publishing is a separate step
 # (_publish.py); this script does not publish.
 #
 # This is the backend of the atom-bot review workflow, and can also be run by hand.
@@ -11,7 +12,7 @@
 #    --dangerously-skip-permissions as "Create Unsafe Agents". A runner is a plain shell.
 #
 # ⚠️ Cross-family strength: one verifier seat (the default) is the refuter alone --
-#    ATOM_REVIEW_REFUTER_AGENT, else the worker's own GLM. With more seats they alternate
+#    ATOM_REVIEW_REFUTER_AGENT, else the worker's own family. With more seats they alternate
 #    between a second family and the worker's, so a panel is mixed whenever one exists.
 set -euo pipefail
 
@@ -91,9 +92,9 @@ fi
 # needs them. Declaring them twice would mean changing one and silently keeping the other.
 DEADLINE=$(( $(date +%s) + ATOM_RUN_BUDGET ))
 
-# GLM-5.3 is not in Claude's model catalog; disable the unknown-model window enforcement.
+# The model may not be in Claude's model catalog; disable the unknown-model window enforcement.
 # The container runs as root; declare the docker sandbox so headless tools work.
-export CLAUDE_CODE_DISABLE_UNKNOWN_MODEL_WINDOW_ENFORCEMENT=1 CLAUDE_GLM_QUIET=1 IS_SANDBOX=1 PYTHONUTF8=1
+export CLAUDE_CODE_DISABLE_UNKNOWN_MODEL_WINDOW_ENFORCEMENT=1 IS_SANDBOX=1 PYTHONUTF8=1
 
 # gh's own login may be broken (GraphQL 401 observed) while ~/.git-credentials is fine. If so,
 # hold the token in a PLAIN var and hand it only to fetch.sh and the questions about its
@@ -106,24 +107,23 @@ if ! gh api repos/"$REPO" --jq .full_name >/dev/null 2>&1; then
   GH_FALLBACK_TOK=$(python3 "$SKILL/_identity.py" credential ~/.git-credentials) || GH_FALLBACK_TOK=""
 fi
 
-# The box's Claude entrypoint. Default is claude-glm (resolves a remote GLM over a tunnel);
-# on a box that hosts GLM itself, set ATOM_REVIEW_AGENT to a local `claude` pointed at the
-# on-box endpoint (ANTHROPIC_BASE_URL=http://localhost:<port>), so no tunnel/wrapper is needed.
-AGENT="${ATOM_REVIEW_AGENT:-claude-glm}"
+# The runner's Claude entrypoint: ATOM_REVIEW_AGENT, whose default _run_lib.sh sets
+# (`claude` on PATH), talking to the endpoint ANTHROPIC_BASE_URL names -- the one exit
+# the agents' sandbox gives them. A runner whose agent needs a wrapper names it in its .env.
+AGENT="$ATOM_REVIEW_AGENT"
 WORKER_CMD=("$AGENT" -p --dangerously-skip-permissions)
 # Cross-family (restores the verifiers' value): point ATOM_REVIEW_REFUTER_AGENT at an
 # entrypoint of a DIFFERENT model family. It must be a single executable: the panel
 # appends `-p --dangerously-skip-permissions` after it, so a value carrying its own flags
-# (`claude-glm --backend kimi`) is not runnable here. `refuter-kimi` in this directory is
-# that wrapper for the Kimi backend; an Opus entrypoint works directly.
+# (`<cmd> --backend <family>`) is not runnable here: such a command is a one-line wrapper
+# script the runner supplies and names in that variable (RUNNER-SETUP.md section 2).
 # One verifier seat (ATOM_REVIEW_VERIFIERS=1, the default) is REFUTER_BIN, which stays
 # same-family unless ATOM_REVIEW_REFUTER_AGENT is set -- decided 2026-11-09 on the
-# evidence then: cross-family ran end to end (refuter-kimi vs claude-glm, ATOM#3034) and
+# evidence then: cross-family ran end to end (a Kimi refuter vs the GLM worker, ATOM#3034) and
 # killed 0 of 6, and the same-family refuter killed 6 of 254 over 64 runs, so one run
 # could not separate them. With more seats the panel alternates a second family (that
-# variable, else refuter-kimi when the worker is claude-glm, whose Kimi backend it calls)
-# with the worker's own. agents.txt records which entrypoint sat in each seat, decided
-# here in the shell so no agent reports on itself.
+# variable, else none) with the worker's own. agents.txt records which entrypoint sat
+# in each seat, decided here in the shell so no agent reports on itself.
 REFUTER_BIN="${ATOM_REVIEW_REFUTER_AGENT:-$AGENT}"
 
 prompt_gate
