@@ -547,3 +547,34 @@ def test_paper_configs_are_matched_except_for_dspark(monkeypatch) -> None:
     assert ar_cfg.val_batch_size == 0
     assert ds_cfg.policy.draft.learning_rate == pytest.approx(3e-5)
     assert ds_cfg.policy.draft.num_anchors == 64
+
+
+def test_async_paper_configs_are_matched_except_for_dspark(monkeypatch) -> None:
+    from atomrl.core.config import AtomRLConfig
+
+    monkeypatch.setenv("DATA_ROOT", "/repro-data")
+    monkeypatch.setenv("ATOMRL_WEIGHT_SYNC_DIR", "/dev/shm/joint-sync")
+    ar_cfg = AtomRLConfig.from_yaml(
+        CONFIGS / "paper_aligned_one_step_4plus4_ar_bf16.yaml"
+    )
+    ds_cfg = AtomRLConfig.from_yaml(
+        CONFIGS / "paper_aligned_one_step_4plus4_dspark_bf16.yaml"
+    )
+    ar = asdict(ar_cfg)
+    ds = asdict(ds_cfg)
+
+    ar["policy"].pop("draft")
+    ds["policy"].pop("draft")
+    ar["policy"]["generation"]["atom_cfg"].pop("engine_kwargs")
+    ds["policy"]["generation"]["atom_cfg"].pop("engine_kwargs")
+
+    assert ar == ds
+    assert ar_cfg.controller.ray.one_step_off_policy is True
+    assert ar_cfg.controller.ray.actor.num_workers == 4
+    assert ar_cfg.controller.ray.rollout.num_workers == 4
+    assert ar_cfg.policy.generation.vllm_cfg.enable_sleep_mode is False
+    assert ar_cfg.weight_sync.backend == "shared_folder"
+    assert ar_cfg.num_training_steps == 100
+    assert ar_cfg.val_steps == 5
+    assert ds_cfg.policy.draft.learning_rate == pytest.approx(3e-5)
+    assert ds_cfg.policy.draft.num_anchors == 64
