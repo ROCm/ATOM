@@ -23,6 +23,19 @@ CAPABILITY = {
 }
 
 
+def test_vllm_runtime_env_propagates_mori_pull_settings(monkeypatch):
+    monkeypatch.setenv("MORI_PULL_NODE_PACK", "1")
+    monkeypatch.setenv("ATOMRL_WS_PROFILE_LOAD", "1")
+    monkeypatch.setenv("ATOMRL_UNRELATED", "x")
+    env_vars = {}
+
+    vllm_ray_server._copy_vllm_runtime_env(env_vars)
+
+    assert env_vars["MORI_PULL_NODE_PACK"] == "1"
+    assert env_vars["ATOMRL_WS_PROFILE_LOAD"] == "1"
+    assert "ATOMRL_UNRELATED" not in env_vars
+
+
 def test_vllm_runtime_env_propagates_msccl_disable(monkeypatch):
     monkeypatch.setenv("RCCL_MSCCL_ENABLE", "0")
     env_vars = {}

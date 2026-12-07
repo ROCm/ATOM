@@ -108,12 +108,14 @@ class RayCluster:
         self._pools: dict[str, ResourcePool] = {}
         self._initialized = False
 
-    def init(self) -> None:
-        """Initialize the Ray cluster."""
+    def init(self, runtime_env: dict | None = None) -> None:
+        """Initialize the Ray cluster. ``runtime_env`` applies to every worker process."""
         if self._initialized:
             return
 
         ray_kwargs: dict = {}
+        if runtime_env:
+            ray_kwargs["runtime_env"] = runtime_env
         if self.config.ray_address:
             ray_kwargs["address"] = self.config.ray_address
         else:

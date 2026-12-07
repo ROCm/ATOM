@@ -1719,6 +1719,31 @@ class AtomActorWorker(BaseWorker):
             **{f"sender_{k}": float(v) for k, v in sender.stats.items()},
         }
 
+    def weight_sync_call(self, fn: str, kw: dict | None = None) -> Any:
+        """Trainer-rank target of ``weight_sync.backend=mori_pull``."""
+        from atomrl.weight_sync import runtime
+
+        def side():
+            from atomrl.weight_sync.adapters.trainers.megatron.adapter import (
+                MegatronChunksSide,
+            )
+
+            if self._engine is None or getattr(self._engine, "module", None) is None:
+                raise RuntimeError(
+                    "weight_sync.backend=mori_pull needs "
+                    "policy.training_backend=megatron_native"
+                )
+            return MegatronChunksSide(
+                self._engine.module,
+                self.rank,
+                local_gpu=torch.cuda.current_device(),
+                n_trainer=self.world_size,
+            )
+
+        return runtime.trainer_call(
+            fn, kw, side=side, rank=self.rank, world=self.world_size
+        )
+
     def cleanup(self) -> None:
         self._engine = None
         if torch.cuda.is_available():

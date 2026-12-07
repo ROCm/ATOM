@@ -458,6 +458,23 @@ class vLLMColocateWorkerExtension:
             dist.destroy_process_group(group)
         return True
 
+    def weight_sync_call(self, fn: str, kw: dict | None = None) -> object:
+        """Rollout-rank target of ``weight_sync.backend=mori_pull``."""
+        from atomrl.weight_sync.adapters.rollouts.vllm.worker import (
+            VllmWeightSyncMixin,
+        )
+
+        try:
+            return VllmWeightSyncMixin.weight_sync_call(self, fn, kw)
+        except Exception:
+            # collective_rpc hands the driver only the error string; keep the stack.
+            logger.exception(
+                "weight_sync_call(%s) failed on rollout rank %s",
+                fn,
+                getattr(self, "rank", "?"),
+            )
+            raise
+
     def update_weights_from_ipc(
         self,
         use_shm: bool = False,

@@ -312,6 +312,8 @@ class VLLMConfig:
     """
 
     tensor_parallel_size: int = 1
+    # vLLM `enable_expert_parallel=`: whole experts per rank instead of TP-sharded.
+    enable_expert_parallel: bool = False
     kv_cache_dtype: str = "auto"
     max_model_len: int | None = None
     gpu_memory_utilization: float = 0.6
@@ -872,13 +874,30 @@ class RDMAWeightSyncConfig:
 
 
 @dataclass
+class MoriPullWeightSyncConfig:
+    """Pull over ``mori.pull`` (MORI-IO): rollout ranks read a cached plan from the trainers.
+
+    BF16 Megatron-native DDP trainers and vLLM rollouts.
+    """
+
+    # plan.pt, or "auto": built at startup and cached under plan_cache_dir.
+    plan: str = "auto"
+    plan_cache_dir: str = "~/.cache/atomrl/weight_sync/plans"
+    window: int = 0  # XGMI rounds in flight per rollout rank; <= 0 = no cap
+    num_streams: int = 64
+    strided: bool = True
+    startup_check: bool = True
+    verify: bool = False
+
+
+@dataclass
 class WeightSyncConfig:
     """Policy weight transport between separated training and rollout nodes."""
 
     enabled: bool = True
     # auto preserves the legacy selection; production choices are
-    # shared_folder and rdma.
-    backend: str = "auto"  # auto | shared_folder | rdma
+    # shared_folder, rdma and mori_pull.
+    backend: str = "auto"  # auto | shared_folder | rdma | mori_pull
     shared_folder: str = "/volumes/oss1/atomrl_weight_sync"
     bucket_size_mb: int = 1024
     timeout_s: int = 600
@@ -890,6 +909,9 @@ class WeightSyncConfig:
         None  # trainer | inference; None uses legacy fp8_quantize
     )
     rdma: RDMAWeightSyncConfig = field(default_factory=RDMAWeightSyncConfig)
+    mori_pull: MoriPullWeightSyncConfig = field(
+        default_factory=MoriPullWeightSyncConfig
+    )
 
     def resolve_fp8_quantize(self) -> bool:
         """Return whether weight-sync copies are quantized on the trainer."""
