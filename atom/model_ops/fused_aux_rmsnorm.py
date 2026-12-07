@@ -31,6 +31,8 @@ def _fused_group_rmsnorm_kernel(
     eps,
     BLOCK_H: tl.constexpr,
 ):
+    # FP32 as in eager Triton; under torch.compile Inductor passes FP64.
+    eps = tl.cast(eps, tl.float32)
     row = tl.program_id(0)
     g = tl.program_id(1)
     col = tl.arange(0, BLOCK_H)
@@ -124,6 +126,8 @@ def _fused_dual_rmsnorm_cat_kernel(
     eps,
     BLOCK_H: tl.constexpr,
 ):
+    # FP32 as in eager Triton; under torch.compile Inductor passes FP64.
+    eps = tl.cast(eps, tl.float32)
     row = tl.program_id(0)
     g = tl.program_id(1)  # 0 -> (a, wa) into out[:, :H]; 1 -> (b, wb) into out[:, H:]
     col = tl.arange(0, BLOCK_H)

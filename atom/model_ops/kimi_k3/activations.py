@@ -72,6 +72,8 @@ if _HAS_TRITON:
         HEADS: tl.constexpr,
         BLOCK: tl.constexpr,
     ):
+        # FP32 as in eager Triton; under torch.compile Inductor passes FP64.
+        eps = tl.cast(eps, tl.float32)
         row = tl.program_id(0)
         row_i64 = row.to(tl.int64)
         cols = tl.arange(0, BLOCK)
@@ -114,6 +116,8 @@ if _HAS_TRITON:
         BLOCK: tl.constexpr,
         BLOCK_M: tl.constexpr,
     ):
+        # FP32 as in eager Triton; under torch.compile Inductor passes FP64.
+        eps = tl.cast(eps, tl.float32)
         rows = tl.program_id(0) * BLOCK_M + tl.arange(0, BLOCK_M)
         cols = tl.arange(0, BLOCK)
         row_mask = rows < M
@@ -162,6 +166,8 @@ if _HAS_TRITON:
         HEADS_POW2: tl.constexpr,
         BLOCK: tl.constexpr,
     ):
+        # FP32 as in eager Triton; under torch.compile Inductor passes FP64.
+        eps = tl.cast(eps, tl.float32)
         tok = tl.program_id(0)
         tok_i64 = tok.to(tl.int64)
         head_ids = tl.arange(0, HEADS_POW2)

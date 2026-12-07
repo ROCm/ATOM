@@ -952,6 +952,8 @@ def _gemma_norm_rope_head(
     Processes the head as low/high halves so the rope pairing (d, d+half) is a
     plain elementwise op between the two half-vectors (no register permutation).
     """
+    # FP32 as in eager Triton; under torch.compile Inductor passes FP64.
+    eps = tl.cast(eps, tl.float32)
     d = tl.arange(0, HEAD_DIM)
     vals = tl.load(row_ptr + d).to(tl.float32)
     w = tl.load(w_ptr + d).to(tl.float32)
@@ -1017,6 +1019,8 @@ def _fused_qknorm_rope_kv_insert_shuffle_kernel(
       (4) v[num_kv_heads]     : raw                            -> SHUFFLE V cache
       (5) index_k[1]          : norm(ik_norm) + rope           -> index_cache (page-128 flat)
     """
+    # FP32 as in eager Triton; under torch.compile Inductor passes FP64.
+    eps = tl.cast(eps, tl.float32)
     tok = tl.program_id(0)
     half = rotary_dim // 2
     pos = tl.load(positions_ptr + tok)

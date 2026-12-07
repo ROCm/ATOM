@@ -29,6 +29,8 @@ def _fused_mtp_embedding_dual_rmsnorm_fp8_quant_kernel(
     FP8_INV: tl.constexpr,
     BLOCK_H: tl.constexpr,
 ):
+    # FP32 as in eager Triton; under torch.compile Inductor passes FP64.
+    eps = tl.cast(eps, tl.float32)
     row = tl.program_id(0).to(tl.int64)
     cols = tl.arange(0, BLOCK_H)
     col_offsets = cols.to(tl.int64)

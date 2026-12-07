@@ -72,3 +72,32 @@ def test_compiled_weight_free_rmsnorm_writes_the_eager_bytes(rows, dim):
     eager = norm(x)
     compiled = torch.compile(norm, dynamic=False, fullgraph=True)(x)
     assert _same_bytes(compiled, eager)
+
+
+def _bytes(t):
+    return t.contiguous().view(torch.uint8)
+
+
+@pytest.mark.parametrize("with_residual", [False, True])
+@pytest.mark.parametrize("rows", [1, 4096])
+def test_compiled_gemma_rmsnorm_mxfp8_writes_the_eager_bytes(rows, with_residual):
+    """MiniMax-M3.1's add + Gemma RMSNorm + MXFP8 quant, which a compiled
+    decoder layer launches directly where no all-reduce runs (TP 1)."""
+    gemma = pytest.importorskip("atom.model_ops.gemma_rmsnorm_mxfp8")
+
+    torch.manual_seed(rows)
+    x = (torch.randn(rows, 6144, device="cuda") * 3).bfloat16()
+    residual = torch.randn(rows, 6144, device="cuda").bfloat16()
+    weight = (torch.randn(6144, device="cuda") * 0.1).bfloat16()
+
+    def norm(x, residual):
+        return gemma.gemma_rmsnorm_mxfp8(
+            x, weight, EPS, residual if with_residual else None
+        )
+
+    eager = norm(x, residual)
+    compiled = torch.compile(norm, dynamic=False, fullgraph=True)(x, residual)
+    for got, want in zip(compiled, eager):
+        assert (got is None) == (want is None)
+        if want is not None:
+            assert torch.equal(_bytes(got), _bytes(want))
