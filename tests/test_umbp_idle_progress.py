@@ -167,7 +167,9 @@ def test_runner_records_on_its_device_without_creating_a_provider():
         return 21
 
     scope = {"torch": SimpleNamespace(cuda=SimpleNamespace(device=device))}
-    exec(compile(ast.Module([method], []), str(path), "exec"), scope)
+    exec(  # noqa: S102 -- execute only the checked-in method under test
+        compile(ast.Module([method], []), str(path), "exec"), scope
+    )
     progress = scope["record_kv_pool_progress"]
     runner = SimpleNamespace(
         _kv_pool_memory_provider=SimpleNamespace(

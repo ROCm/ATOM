@@ -605,8 +605,8 @@ class DeepseekV41MetadataBuilder(CommonAttentionBuilder):
         # consumer posts the write only once its device ran the in-flight step
         # of the slot's previous tenant.
         from atom.kv_transfer.disaggregation.factory import (
-            KVConnectorFactory,
             PD_TRANSFER_BACKENDS,
+            KVConnectorFactory,
         )
 
         states = self.cache.state_regions

@@ -1,4 +1,3 @@
-# ruff: noqa: E402 -- optional GPU dependencies are checked before imports
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
 # Copyright (c) 2026 ATOM Project Contributors

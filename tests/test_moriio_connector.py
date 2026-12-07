@@ -591,6 +591,7 @@ class WritePathTest(unittest.TestCase):
         import msgpack
         import numpy as np
         import torch
+        from aiter_stub import atom_without_aiter
 
         from atom.kv_transfer.disaggregation.types import KVConnectorOutput
         from atom.utils import envs
@@ -598,7 +599,8 @@ class WritePathTest(unittest.TestCase):
         spec = importlib.util.spec_from_file_location("moriio_common_cpu", COMMON)
         common = importlib.util.module_from_spec(spec)
         sys.modules[spec.name] = common
-        spec.loader.exec_module(common)
+        with atom_without_aiter():
+            spec.loader.exec_module(common)
 
         if cls.connector is None:
             # Exercise the real bookkeeping on CPU with the existing fake IO
@@ -613,15 +615,22 @@ class WritePathTest(unittest.TestCase):
                 KVConnectorOutput=KVConnectorOutput,
                 KVConnectorBase=object,
             )
+            # Current main's source digest uses this helper. Exercise the real
+            # function on CPU too, with a small scratch chunk for these tensors.
+            scope["_weighted_sum"] = load_function(
+                CONNECTOR,
+                "_weighted_sum",
+                dict(vars(common), _DIGEST_CHUNK=128, _DIGEST_WEIGHTS={}),
+            )
             names = {"MoRIIOConnector", "_PostFailed", "_PostUnknown"}
             nodes = [
                 n
                 for n in ast.parse(CONNECTOR.read_text()).body
                 if isinstance(n, ast.ClassDef) and n.name in names
             ]
-            exec(
+            exec(  # noqa: S102 -- isolate checked-in classes from GPU-only imports
                 compile(ast.Module(nodes, []), str(CONNECTOR), "exec"), scope
-            )  # noqa: S102
+            )
             scope["_POST_FAILED"] = scope["_PostFailed"]()
             scope["_POST_UNKNOWN"] = scope["_PostUnknown"]()
             cls.connector = scope["MoRIIOConnector"]
@@ -955,33 +964,33 @@ class WritePathTest(unittest.TestCase):
     def test_fabric_fences_precede_both_destination_exposure_and_source_post(self):
         import types
 
-        with mock.patch.object(
-            self.torch.cuda,
-            "synchronize",
-            side_effect=[RuntimeError("not drained"), None, None],
-        ) as sync:
-            with mock.patch("time.sleep") as sleep:
-                consumer = self.make(producer=False)
-                consumer.protocol = "fabric"
-                consumer._request_write = lambda *_: self.assertEqual(
-                    sync.call_count, 2
+        with (
+            mock.patch.object(
+                self.torch.cuda,
+                "synchronize",
+                side_effect=[RuntimeError("not drained"), None, None],
+            ) as sync,
+            mock.patch("time.sleep") as sleep,
+        ):
+            consumer = self.make(producer=False)
+            consumer.protocol = "fabric"
+            consumer._request_write = lambda *_: self.assertEqual(sync.call_count, 2)
+            consumer.start_load_kv(
+                types.SimpleNamespace(
+                    reqs_to_recv={"d1": self.recv_meta([4], [10])},
+                    request_id_to_transfer_id={},
                 )
-                consumer.start_load_kv(
-                    types.SimpleNamespace(
-                        reqs_to_recv={"d1": self.recv_meta([4], [10])},
-                        request_id_to_transfer_id={},
-                    )
-                )
-                sleep.assert_called_once_with(0.1)
-                producer = self.make(producer=True)
-                producer.protocol = "fabric"
-                producer._write_target_ready = lambda request: True
-                producer._write_blocks = (
-                    lambda *_: self.assertEqual(sync.call_count, 3) or []
-                )
-                producer._write_requests.put(self.push_request())
-                producer._service_write_requests()
-                self.assertEqual(producer.done_sending, {9})
+            )
+            sleep.assert_called_once_with(0.1)
+            producer = self.make(producer=True)
+            producer.protocol = "fabric"
+            producer._write_target_ready = lambda request: True
+            producer._write_blocks = (
+                lambda *_: self.assertEqual(sync.call_count, 3) or []
+            )
+            producer._write_requests.put(self.push_request())
+            producer._service_write_requests()
+            self.assertEqual(producer.done_sending, {9})
 
     def test_fabric_reuses_umbp_provider_or_supplies_one_private_arena(self):
         import types
