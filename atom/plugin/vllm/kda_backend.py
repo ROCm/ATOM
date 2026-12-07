@@ -24,6 +24,10 @@ from vllm.v1.attention.backends.utils import (
 # unconditionally) to stay on the write slot.
 KimiK3KDAMetadata.non_spec_state_indices_in_tensor = None
 KimiK3KDAMetadata.spec_state_indices_in_tensor = None
+# The shared Kimi-K3 KDA forward reads ATOM's per-step prefill route; vLLM's
+# steps keep main's (row conv, gathered state). A class default survives the
+# `dataclasses.replace` the mixed spec/prefill path makes.
+KimiK3KDAMetadata.kda_route = "main"
 
 
 class AtomKimiK3KDAMetadataBuilder(KimiK3KDAMetadataBuilder):
