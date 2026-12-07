@@ -121,7 +121,7 @@ def state_rebuild(config: Any) -> StateRebuild:
     `window` rows back, a checkpoint sitting on a block boundary, which is on
     the `read_page` grid."""
     window = draft_window(config)
-    return StateRebuild(tokens=window.ring_tokens, read_tokens=window.window)
+    return StateRebuild(tokens=window.ring_tokens, resume_read_tokens=window.window)
 
 
 def draft_window_refusal(config: Any) -> str | None:

@@ -240,7 +240,7 @@ class OffloadJointRecord:
     # (`per_request_state.StateRebuild`): the request resumes at the boundary
     # on a fresh state slot, restoring or loading no checkpoint, and this is
     # the first position its state is whole for a resume, the boundary plus
-    # `StateRebuild.read_tokens`. Below it a resume would read the fresh
+    # `StateRebuild.resume_read_tokens`. Below it a resume would read the fresh
     # slot's previous occupant's rows, so no checkpoint is cut or kept there
     # (`BlockManager.state_floor`). Outlives the boundary when the load
     # lands, which clears only the boundary; goes with it everywhere else.

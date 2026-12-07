@@ -689,7 +689,7 @@ def test_a_prefill_rebuilds_the_state_by_writing_the_ring():
 def test_a_resume_reads_back_the_window_of_a_rebuilt_state():
     """A checkpoint is on a block boundary, on the window's read page grid."""
     assert M31.block_size % M31.read_page == 0 and M31.window % M31.read_page == 0
-    assert state_rebuild(_config()).read_tokens == M31.window < M31.ring_tokens
+    assert state_rebuild(_config()).resume_read_tokens == M31.window < M31.ring_tokens
 
 
 @pytest.mark.parametrize("boundary_blocks", [1, 7, 40])
@@ -697,13 +697,13 @@ def test_the_draft_reads_from_a_rebuilt_checkpoint_only_rows_the_rebuild_wrote(
     boundary_blocks,
 ):
     """The draft's own window read (`_window_rows`), from a resume on a block
-    boundary of a state rebuilt at b: from b + `read_tokens` on (the checkpoint
+    boundary of a state rebuilt at b: from b + `resume_read_tokens` on (the checkpoint
     floor) it reads no row before b; one block lower it would."""
     from aiter_stub import atom_without_aiter
 
     with atom_without_aiter() as load:
         dspark = load("atom.models.minimax_m3.dspark")
-    block, read = M31.block_size, state_rebuild(_config()).read_tokens
+    block, read = M31.block_size, state_rebuild(_config()).resume_read_tokens
     b = boundary_blocks * block
     rows = M31.lookahead + 2  # a resumed forward's first rows, from its resume point
 
@@ -726,6 +726,46 @@ def test_the_draft_reads_from_a_rebuilt_checkpoint_only_rows_the_rebuild_wrote(
     for pos in range(b + read, b + read + M31.ring_tokens, block):
         assert first_row_read(pos) >= b, pos
     assert first_row_read(b + read - block) < b
+
+
+@pytest.mark.parametrize("on", [True, False])
+def test_a_real_config_carries_the_rings_rebuild_to_the_block_manager(monkeypatch, on):
+    """`Config.state_rebuild`, what `BlockManager` reads, from a real `Config`
+    with M3.1's DSpark draft: its ring and window under `draft_window_state`,
+    None without it."""
+    from transformers import PretrainedConfig
+
+    from atom.config import DSparkConfig, SpeculativeConfig
+    from atom.model_engine.per_request_state import StateRebuild
+    from tests.test_draft_kv_dtype import _llama
+
+    monkeypatch.setattr(SpeculativeConfig, "_resolve_synthetic_acceptance", lambda s: 0)
+    draft = PretrainedConfig(
+        architectures=["DSparkMiniMaxDraftModel"],
+        model_type="minimax_m3",
+        dspark_target_layer_ids=[1, 2],
+        dspark_noise_token_id=0,
+        sliding_window=4096,
+        num_key_value_heads=4,
+    )
+    spec = SpeculativeConfig(
+        method="dspark",
+        model="draft",
+        num_speculative_tokens=7,
+        draft_model_hf_config=draft,
+    )
+    config = _llama(
+        monkeypatch,
+        speculative_config=spec,
+        dspark=DSparkConfig(draft_window_state=on),
+    )
+    ring = dw.DraftWindow(
+        window=4096,
+        read_page=16,
+        lookahead=14,
+        block_size=config.kv_cache_block_size,
+    ).ring_tokens
+    assert config.state_rebuild == (StateRebuild(ring, 4096) if on else None)
 
 
 @pytest.mark.parametrize("model_type", sorted(STATE_MODEL_TYPES))

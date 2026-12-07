@@ -4020,8 +4020,9 @@ class Scheduler:
         # Partial reset by design: the KV/claim spans are left as-is, as the
         # pre-record code did -- not a full `reset_joint`.
         seq.offload_joint.load_hash = -1
-        # The boundary only: a rebuilt state's floor holds until its prefill
-        # has passed it (`OffloadJointRecord.state_floor`).
+        # The boundary only: a rebuilt state's floor stays until the next
+        # `reset_joint` or deallocate (`OffloadJointRecord.state_floor`), and
+        # decides nothing once the prefill is past it.
         seq.offload_joint.boundary_tokens = 0
         seq.offload_joint.boundary_hash = -1
 

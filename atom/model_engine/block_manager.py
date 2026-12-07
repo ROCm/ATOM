@@ -1207,7 +1207,7 @@ class BlockManager:
                 not state_rebuilt and self.paged_state_checkpoints.contains(h)
             ),
             state_floor=(
-                tokens + self.state_rebuild.read_tokens if state_rebuilt else 0
+                tokens + self.state_rebuild.resume_read_tokens if state_rebuilt else 0
             ),
         )
 
@@ -3400,8 +3400,6 @@ class BlockManager:
         that is everywhere: past a rebuilt boundary
         (`OffloadJointRecord.state_floor`), no checkpoint is cut or kept
         below it (`checkpoint_cut`, `checkpointers_at`)."""
-        if self.state_rebuild is None:
-            return 0
         return seq.offload_joint.state_floor
 
     def checkpoint_cut(

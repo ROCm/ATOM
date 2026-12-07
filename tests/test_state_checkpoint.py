@@ -3913,10 +3913,12 @@ class TestPromptEndAnchorTemplateMargin:
         nxt = self._next_turn(t1, 80)
         assert bm.allocate(nxt, bm.can_allocate(nxt))
         b = nxt.offload_joint.boundary_tokens
-        assert nxt.offload_joint.state_floor == b + rebuild.read_tokens, bm.joint_skips
+        assert (
+            nxt.offload_joint.state_floor == b + rebuild.resume_read_tokens
+        ), bm.joint_skips
         Scheduler._mark_offload_load_ready(SimpleNamespace(block_manager=bm), nxt)
         assert nxt.offload_joint.boundary_tokens == 0
-        assert nxt.offload_joint.state_floor == b + rebuild.read_tokens
+        assert nxt.offload_joint.state_floor == b + rebuild.resume_read_tokens
         return nxt, bm
 
     @pytest.mark.parametrize(

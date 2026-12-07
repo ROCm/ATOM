@@ -33,19 +33,19 @@ class StateRebuild:
     a prefill from a fresh slot rebuilds it (a DSpark draft's ring).
 
     `tokens`: the positions it holds; a forward starting at least this far
-    before a prompt's end has written all of it by that end. `read_tokens`:
+    before a prompt's end has written all of it by that end. `resume_read_tokens`:
     the rows a resume reads back from a checkpoint of it, so a rebuilt state
     is whole for a resume this far past where its forward began.
     """
 
     tokens: int
-    read_tokens: int
+    resume_read_tokens: int
 
 
 @dataclass(frozen=True)
 class _Provider:
     holds: Callable[[Any], bool]
-    rebuild: Callable[[Any], StateRebuild] | None
+    rebuild: Callable[[Any], StateRebuild]
 
 
 _PROVIDERS: list[_Provider] = []
@@ -53,11 +53,11 @@ _PROVIDERS: list[_Provider] = []
 
 def register_state_provider(
     holds: Callable[[Any], bool],
-    rebuild: Callable[[Any], StateRebuild] | None = None,
+    rebuild: Callable[[Any], StateRebuild],
 ) -> None:
     """Add a config-only answer to "does this config hold per-request state",
-    and, when a prefill rebuilds that state on a fresh slot, how (`rebuild`,
-    asked only where `holds` is True)."""
+    and how a prefill rebuilds that state on a fresh slot (`rebuild`, asked
+    only where `holds` is True)."""
     _PROVIDERS.append(_Provider(holds, rebuild))
 
 
@@ -76,11 +76,9 @@ def state_rebuild(config: Any) -> StateRebuild | None:
     None. Only a state one provider holds alone: a target's own
     (`STATE_MODEL_TYPES`) is the request's history, which no prefill from a
     fresh slot writes."""
-    import atom.spec_decode  # noqa: F401  (its draft-state providers register)
-
-    if config.hf_config.model_type in STATE_MODEL_TYPES:
+    if config.hf_config.model_type in STATE_MODEL_TYPES or not (
+        holds_per_request_state(config)
+    ):
         return None
-    held = [p for p in _PROVIDERS if p.holds(config)]
-    if len(held) != 1 or held[0].rebuild is None:
-        return None
-    return held[0].rebuild(config)
+    (provider,) = [p for p in _PROVIDERS if p.holds(config)]
+    return provider.rebuild(config)
