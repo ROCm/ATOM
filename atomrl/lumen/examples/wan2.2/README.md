@@ -75,7 +75,7 @@ python3 bench_encode.py --order torch,torchdet,flydsl --out round1.json   # same
 |---|---|
 | `wan22_vae.py` | Loads SimWAM's VAE file and the weights (`strict=True`). Holds the GRPO shapes, `ConvCalls` (aiter / torch counts on the Triton path, from `atomrl.lumen.ops.conv.conv_calls()`) and the Triton per-convolution check. |
 | `flydsl_conv.py` | The FlyDSL patch, with the T=1 rewrite, call counts, `Trace` and the ternary check. |
-| `verify_vae.py` | One GPU, `--backend {triton,flydsl}`: calls, the comparison against stock (informational), SNR, timing and the ternary check. `RESULT` is PASS when no convolution fell back to torch and the ternary check found no failure. |
+| `verify_vae.py` | One GPU, `--backend {triton,flydsl}`: calls, the comparison against stock (informational), SNR, timing and the ternary check. `RESULT` is PASS when no convolution fell back to torch, the latent is finite and the ternary check found no failure; a NaN or Inf counts as a failure in every comparison. |
 | `bench_encode.py` | Same-card timing of torch BF16 (deterministic off and on) against FlyDSL, plus the torch.profiler kernel split. |
 | `test_wan22_vae.py` | CPU and GPU tests for both backends. |
 

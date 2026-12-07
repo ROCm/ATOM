@@ -27,6 +27,7 @@ import torch
 from torch import nn
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import verify_vae as VV
 import wan22_vae as W
 
 _CONV_PY = os.path.abspath(
@@ -108,6 +109,19 @@ def test_ternary_case_rebuilds_dilation_and_groups():
         assert tuple(conv.weight.shape) == sig[2]
         with torch.no_grad():
             assert torch.equal(conv(x.float()).bfloat16(), ref)
+
+
+def test_verify_counts_non_finite_as_failure():
+    want = torch.zeros(2, 4)
+    for bad in (float("nan"), float("inf"), float("-inf")):
+        got = want.clone()
+        got[0, 1] = bad
+        assert VV.compare(got, want)[1] == 1
+        assert VV.compare(want, got)[1] == 1
+        assert not VV.encode_ok({"aiter": 30, "torch": 0}, got)
+    assert VV.compare(want, want)[1] == 0
+    assert VV.encode_ok({"aiter": 30, "torch": 0}, want)
+    assert not VV.encode_ok({"aiter": 29, "torch": 1}, want)
 
 
 def test_structure_and_shapes_match_navsim():

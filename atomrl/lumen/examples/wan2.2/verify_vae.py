@@ -9,7 +9,8 @@ Encodes one frame (1, 3, 1, 384, 672) to the (1, 48, 1, 24, 42) latent, as the G
 rollout and the navtest action-only eval do (neither decodes), through the stock
 BF16 WanVideoVAE38 and through the patched one, and reports:
 
-  * convolution calls on aiter vs torch (a fallback is otherwise silent)
+  * convolution calls on aiter vs torch (a fallback is otherwise silent) and how many
+    latent elements are not finite
   * patched against stock BF16 at rtol = atol = 1e-5: max|d| and how many elements
     are outside, for information only (BF16 ulp drift puts most of them outside; the
     tests mark this comparison xfail)
@@ -17,10 +18,10 @@ BF16 WanVideoVAE38 and through the patched one, and reports:
 
 then runs every distinct convolution of that encode on {-1, 0, 1} data, where the
 exact answer is known (wan22_vae.ternary_conv_check / flydsl_conv.ternary_check), at
-the same tolerance.
+the same tolerance. A NaN or Inf on either side of a comparison counts as outside.
 
-RESULT is PASS when the encode made no torch convolution call and the ternary check
-found no failure (``--skip-ternary``: the call count alone).
+RESULT is PASS when the encode made no torch convolution call and gave a finite
+latent, and the ternary check found no failure (``--skip-ternary``: the encode alone).
 
 ``--backend triton`` (default) patches with ``LumenConfig(aiter_conv=True)``, Lumen's
 library path (aiter's Triton conv). ``--backend flydsl`` patches with this example's
@@ -68,9 +69,20 @@ def timed(fn, iters, warmup=2):
 
 
 def compare(got, want):
-    d = (got.float() - want.float()).abs()
-    outside = (d > ATOL + RTOL * want.float().abs()).sum().item()
-    return d.max().item(), outside, want.numel()
+    """max|d|, elements outside rtol = atol = 1e-5, element count. NaN compares False
+    against any tolerance, so a non-finite element on either side is counted outside
+    explicitly."""
+    got, want = got.float(), want.float()
+    d = (got - want).abs()
+    outside = (
+        (d > ATOL + RTOL * want.abs()) | ~torch.isfinite(got) | ~torch.isfinite(want)
+    )
+    return d.max().item(), outside.sum().item(), want.numel()
+
+
+def encode_ok(calls, latent):
+    """The encode's verdict: no torch convolution call and a finite latent."""
+    return calls["torch"] == 0 and bool(torch.isfinite(latent).all())
 
 
 def main():
@@ -144,9 +156,11 @@ def main():
     ms_stock = timed(lambda: W.encode(stock, x), args.iters)
     ms_patched = timed(lambda: W.encode(patched, x), args.iters)
     d, outside, n = compare(got, want)
-    ok = cc["torch"] == 0
+    nonfinite = (~torch.isfinite(got)).sum().item()
+    ok = encode_ok(cc, got)
     verdict &= ok
-    print(f"encode: conv calls {cc} -> {'PASS' if ok else 'FAIL'}")
+    print(f"encode: conv calls {cc}, {nonfinite} non-finite latent elements "
+          f"-> {'PASS' if ok else 'FAIL'}")  # fmt: skip
     print(f"        patched vs stock BF16 max|d| {d:.3e}, "
           f"{outside}/{n} outside rtol=atol=1e-5 (informational)")  # fmt: skip
     print(f"        SNR vs FP32: stock {snr_db(z32, want):5.1f} dB, patched {snr_db(z32, got):5.1f} dB;"
