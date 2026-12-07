@@ -8,7 +8,7 @@ enforces from outside the sandbox, its verdict on the cgroup it runs in (bounded
 on cgroup v2, with the limits it was asked for), that it dies with its parent, the copy
 back, and the model endpoint's relay it runs for a replay's sandbox (_sandbox_net). Real
 bwrap where a case needs one; the cgroup, the mount and the copy back stubbed, which
-this box (cgroup v1) cannot give. The real sandbox -- every bound enforced, no process
+a host without cgroup v2 cannot give. The real sandbox -- every bound enforced, no process
 outliving it, a replay's network the model alone -- is _bounds_test.sh's,
 _panel_test.sh's and _net_test.sh's, on a cgroup v2 runner."""
 
@@ -76,7 +76,7 @@ def args(
 
 @pytest.fixture
 def stubbed(monkeypatch, tmp_path):
-    """main with the steps this box cannot take stubbed -- the cgroup's verdict, the
+    """main with the steps a host without cgroup v2 cannot take stubbed -- the cgroup's verdict, the
     tmpfs, the copy back -- and everything else, bwrap included, real."""
     monkeypatch.setattr(_sandbox_run, "unbounded", lambda m, t: "")
     monkeypatch.setattr(_sandbox_run, "die_with_parent", lambda: None)
@@ -459,7 +459,7 @@ def test_a_parent_death_signal_it_cannot_set_starts_nothing(
     assert _sandbox_run.classify(status) == "setup"
 
 
-# _sandbox_run.py in a process of its own, with the steps this box cannot take stubbed
+# _sandbox_run.py in a process of its own, with the steps a host without cgroup v2 cannot take stubbed
 # as `stubbed` does; its parent's pid is its last argument, put first.
 DRIVER = (
     "import sys; sys.path.insert(0, sys.argv[1]); import _sandbox_run as s; "
@@ -987,7 +987,7 @@ sys.exit(rc)
 
 def test_a_live_sandbox_reaches_its_exits_alone(tmp_path):
     """_sandbox_run.py's real network, relay and bwrap, with a live review's exits (the
-    cgroup, the tmpfs and the copy back stubbed, as this box cannot give them): the
+    cgroup, the tmpfs and the copy back stubbed, as a host without cgroup v2 cannot give them): the
     model endpoint answers by its name; a service on the host's loopback and an abstract
     UNIX socket the host listens on do not; api.github.com resolves to the loopback
     address of its relay and github.com to nothing. A live sandbox that shared the

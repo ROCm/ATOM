@@ -277,7 +277,7 @@ CASES = [
         lambda r: [
             (
                 len(r["posts"]) == 1,
-                "stayed quiet although nothing was holding this box",
+                "stayed quiet although nothing was holding the runner",
             ),
         ],
     ),

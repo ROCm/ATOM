@@ -115,7 +115,7 @@ chk "bwrap available ($(bwrap --version 2>/dev/null || echo none))" "command -v 
     "install bubblewrap (>= 0.4): every finder and verifier runs in its own bwrap sandbox"
 chk "cgroup v2 unified hierarchy (stat -fc %T /sys/fs/cgroup: $(stat -fc %T /sys/fs/cgroup 2>/dev/null))" \
     '[ "$(stat -fc %T /sys/fs/cgroup)" = cgroup2fs ]' \
-    "this box mounts cgroup v1, where no unprivileged sandbox can be bounded: boot the host with systemd.unified_cgroup_hierarchy=1"
+    "this host mounts cgroup v1, where no unprivileged sandbox can be bounded: boot the host with systemd.unified_cgroup_hierarchy=1"
 chk "a systemd user manager answers (253 or later)" \
     "systemctl --user show-environment" \
     "no user manager for $(id -un): enable linger (below), and give the runner XDG_RUNTIME_DIR=/run/user/$_uid in its .env"
