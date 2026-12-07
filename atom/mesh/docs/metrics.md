@@ -64,12 +64,12 @@ skipped after a failed prefill adds none.
 | Metric | Type / unit | Labels | Recorded when |
 | --- | --- | --- | --- |
 | `mesh_route_branch_total` | Counter, decisions | `pool`, `policy`, `branch` (see [Branches](#branches)) | Every selection, including one in a pool without candidates. |
-| `mesh_route_prefix_match_ratio` | Histogram, ratio 0 to 1 | `pool`, `policy` | `cache_aware` branches `affinity` and `relocate`. |
+| `mesh_route_prefix_match_ratio` | Histogram, ratio 0 to 1 | `pool`, `policy` | `cache_aware` branches `affinity` and `relocate`; every `agentic` branch except `unmatched`. |
 | `mesh_route_selected_worker_active_requests` | Histogram, active requests | `pool`, `policy`, `branch` | Every selection that picks a worker, before the router adds the request (see [below](#selected-workers-active-requests)). |
 | `mesh_session_worker_change_total` | Counter, requests | `pool`, `reason`: `rebind`, `expired`, `rank_mapping` | A `dp_sticky` session request is sent to a different worker (URL and DP rank) than the session's previous request (see [below](#worker-changes)). |
 | `mesh_selected_dp_rank_total` | Counter, dispatches | `pool`, `worker` (base URL), `dp_rank` (rank or `none`) | HTTP routers send a request, after DP rank mapping (see [below](#dp-ranks)). |
 | `mesh_route_cache_tokens_total` | Counter, tokens | `pool` (`regular` or `prefill`), `kind`: `prompt`, `cached` | HTTP routers; the response reported cached tokens. Any policy (see [below](#router-estimate-and-engine-reported-cached-tokens)). |
-| `mesh_route_cache_estimate_tokens_total` | Counter, tokens | `pool`, `kind`: `prompt`, `estimated`, `actual` | The same, when the policy also estimated a hit on the worker the prompt ran on; today only `cache_aware`. |
+| `mesh_route_cache_estimate_tokens_total` | Counter, tokens | `pool`, `kind`: `prompt`, `estimated`, `actual` | The same, when the policy also estimated a hit on the worker the prompt ran on: `cache_aware` and `agentic`. |
 | `mesh_route_cache_estimate_error_ratio` | Histogram, ratio -1 to 1 | `pool` | Same requests: (estimated - actual) / prompt tokens. |
 | `mesh_kv_events_dropped_predictions_total` | Counter, prompts | `model`, `pool` | `--kv-events`: a prompt routed to a worker is left out of the KV index's predictions, as the writer of its partition is behind. The first drop in a partition also logs a warning. |
 | `mesh_kv_storage_lookups_total` | Counter, lookups | `source` (a store of `/kv_storage/sources`), `result`: `hit`, `miss`, `skipped`, `timeout`, `error`, `breaker_open`, `overloaded`, `unreadable` | `--kv-storage-weight` above 0: a request asks a store its candidate workers read what it holds of the prompt (see [below](#store-lookups)). |
@@ -111,8 +111,15 @@ Defaults are the CLI defaults.
 | | `load_balance_walk` | The owner is over that bound: the least-loaded worker within it, or the owner if none is. | |
 | | `fallback_least_load` | No ring, or the owner is not healthy: the least-loaded worker. | |
 | | `no_tokens` | The request has no tokens: no worker. | |
-| `dp_sticky` | `hit`, `new`, `rebind`, `expired` | See [session affinity](#session-affinity). | |
+| `dp_sticky` | `hit`, `new`, `inherit`, `rebind`, `expired` | See [session affinity](#session-affinity). | |
 | | `no_session` | No `x-session-id` header: the least-loaded worker. | |
+| `agentic` | `hit` | The lowest [prefill cost](agentic_cost.md); the KV event index says it holds the longest prefix. | ratio, estimate |
+| | `relocate` | The lowest cost, though the index says another worker holds a longer prefix: that worker's queue outweighs the reuse. | ratio, estimate when the index knows the worker |
+| | `miss` | The lowest cost; by the index, no candidate holds any of the prompt. | ratio, estimate when the index knows the worker |
+| | `text_hit` | The request cannot match the index (no tokens, media, or no candidate's events indexed): the lowest cost, crediting the healthy candidate holding the longest match in the text tree. | ratio, estimate |
+| | `text_relocate` | The same, but another worker holds the longest text match. | ratio |
+| | `text_miss` | The same; nothing in the text tree matches. | ratio |
+| | `unmatched` | Neither tokens nor text: the lowest cost by load. | |
 
 ## Reading the values
 
@@ -145,22 +152,49 @@ workers, and on `affinity` that cache hits queue behind other requests.
 `dp_sticky` pins a session, identified by a non-empty `x-session-id` header,
 to a worker (URL and DP rank) in router memory:
 
-- `hit`: the pinned worker is healthy and its circuit breaker admits requests;
+- `hit`: the pinned worker is healthy and its circuit breaker admits requests,
+  and no request of the session has failed since it was last placed;
 - `new`: first request of the session; it goes to the worker with the fewest
   live sessions, ties broken by load;
+- `inherit`: first request of a session whose `x-dynamo-parent-session-id`
+  header names another session that is pinned, not idle for too long, has no
+  failed request since it was placed, and whose worker is a usable candidate:
+  the session goes to its parent's worker, so a subagent reuses its parent's
+  prefix cache, and is pinned there like a `new` one. Nested subagents chain
+  through their direct parent. The parent's worker must hold at most the
+  fewest live sessions of any usable candidate plus `max(1, 10% of their
+  mean)`; a parent's worker above that bound places the subagent as `new`, so
+  an agent with many subagents does not pile its whole tree on one rank.
+  Otherwise the session is `new`; the header is ignored for an established,
+  rebound or expired session. The client must send the header: aiperf's
+  agentic mode sends it with
+  `AIPERF_HTTP_X_DYNAMO_SESSION_ID_FROM_CORRELATION_ID`, not with the
+  X-Session-ID option alone, and without it `inherit` never fires;
 - `rebind`: the pinned worker is unhealthy, removed or circuit-open, or under
-  idx2idx not among the prefill candidates the decode's rank leaves, so the
-  session is reassigned like a new one;
-- `expired`: the session was idle for more than 120 minutes and is reassigned.
+  idx2idx not among the prefill candidates the decode's rank leaves, or a
+  request of the session failed on the pinned worker with a server error or got
+  no response, so the session's next request (a retry included) is placed again
+  like a new one, away from every worker it failed on since its last hit while
+  another one is healthy. A late failure on a worker the session has left does
+  not count; one from an older placement on the worker the session is pinned to
+  again does, and places it once more. Under `--atom-pd-rank-mapping-policy
+  idx2idx`, a failed prefill also releases the decode pin, although the decode
+  was never sent. HTTP, PD and ext_proc routing report failures; gRPC does not.
+  For HTTP and PD routing a body that breaks after a successful status is not a
+  failure; ext_proc also reports an upstream reset or timeout after the response
+  started;
+- `expired`: the session was idle for more than 120 minutes and is reassigned,
+  still away from the workers it failed on since its last hit.
 
 With N turns per session and stable workers, the hit rate approaches
-(N - 1) / N, and `rebind` points at worker churn. Under idx2idx a prefill pin
-holds only while decode lands on its rank: with a decode policy that does not
-follow the session, about (D - 1) / D of turns rebind, D being the decode's DP
-size. A rebind picks the prefill with the fewest live sessions on the decode's
-rank, which can be another instance than the old pin's, where `main` kept the
-instance and remapped only the rank. A router restart makes every session `new`
-again. Each pool that runs `dp_sticky` records its own branches.
+(N - 1) / N, and `rebind` points at worker churn or failing requests. Under
+idx2idx a prefill pin holds only while decode lands on its rank: with a decode
+policy that does not follow the session, about (D - 1) / D of turns rebind, D
+being the decode's DP size. A rebind picks the prefill with the fewest live
+sessions on the decode's rank, which can be another instance than the old
+pin's, where `main` kept the instance and remapped only the rank. A router
+restart makes every session `new` again. Each pool that runs `dp_sticky`
+records its own branches.
 
 ### Worker changes
 
@@ -184,9 +218,10 @@ the decode's rank is unavailable; a remap therefore takes a health or
 membership change between planning and reservation. Two in-flight requests of
 one session also record `rank_mapping` without a remap when either of them
 rebinds the pin: the one dispatched second finds the reassignment taken. A
-session that moves leaves its KV
-cache on the old worker. The HTTP routers and the external-processing PD
-executor record it; gRPC routers do not.
+session that moves leaves its KV cache on the old worker. The HTTP routers and the
+external-processing PD executor record it when they send the request, and
+external-processing single-worker routes when they hand the route to Envoy;
+gRPC routers do not.
 
 ### DP ranks
 
@@ -273,7 +308,7 @@ session ID:
 
 ```promql
 sum by (pool) (rate(mesh_route_branch_total{policy="dp_sticky",branch="hit"}[5m]))
-  / sum by (pool) (rate(mesh_route_branch_total{policy="dp_sticky",branch=~"hit|new|rebind|expired"}[5m]))
+  / sum by (pool) (rate(mesh_route_branch_total{policy="dp_sticky",branch=~"hit|new|inherit|rebind|expired"}[5m]))
 ```
 
 Session worker changes per session request:
@@ -281,7 +316,7 @@ Session worker changes per session request:
 ```promql
 sum by (pool, reason) (rate(mesh_session_worker_change_total[5m]))
   / ignoring (reason) group_left
-    sum by (pool) (rate(mesh_route_branch_total{policy="dp_sticky",branch=~"hit|new|rebind|expired"}[5m]))
+    sum by (pool) (rate(mesh_route_branch_total{policy="dp_sticky",branch=~"hit|new|inherit|rebind|expired"}[5m]))
 ```
 
 Engine-reported cache hit rate, and the router's estimate bias:

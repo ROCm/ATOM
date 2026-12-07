@@ -1,9 +1,12 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2024-2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2024-2026 ATOM Project Contributors
 """The shared DSpark draft base, `atom/models/dspark_draft.py`, on CPU.
 
 - `AllocationCap`, the allocation staging the paged block drafts share
   (Kimi-K3 DSpark GQA, MiniMax-M3.1 DSpark)
+- MiniMax-M3.1 DSpark's block-row tables, with one or several KV heads a
+  rank, and the KV heads a rank holds at each TP
 - `DSparkDraftModel`'s default target sharing, block sampling, block
   backbone and context-KV fan-out, and the draft layers' slot hand-off
 - `draft_rope_kwargs`, the drafts' shared rope arguments, and the Kimi-K3 MLA
@@ -16,6 +19,7 @@ run on the CPU-only CI job.
 import types
 
 import pytest
+from aiter_stub import atom_without_aiter
 from conftest import gpu_stack_import
 
 
@@ -66,31 +70,107 @@ def test_allocation_cap_masks_writes_past_each_rows_allocation(host_staging, uni
     assert slots.tolist() == [[30, 31, -1]]
 
 
-def test_minimax_m31_dspark_caps_the_rows_but_not_ctx_lens(host_staging):
+@pytest.mark.parametrize("heads", [1, 2, 4])
+def test_minimax_m31_dspark_caps_the_rows_but_not_ctx_lens(host_staging, heads):
     """MiniMax-M3.1's block rows read at most the allocation; the proposer's
-    `ctx_lens` (`attn_metadata.context_lens`) is left as it built it."""
+    `ctx_lens` (`attn_metadata.context_lens`) is left as it built it. A rank
+    holding `heads` KV heads gets a row per (block position, KV head),
+    position-major, whose page-16 ids are `phys16 * heads + head`."""
     import torch
+    from aiter_stub import atom_without_aiter
 
-    m3_dspark = pytest.importorskip(
-        "atom.models.minimax_m3.dspark",
-        reason="the MiniMax-M3.1 draft imports aiter at module load",
-        exc_type=ImportError,
-    )
-    MiniMaxM3DSpark = m3_dspark.MiniMaxM3DSpark
-
-    draft = MiniMaxM3DSpark.__new__(MiniMaxM3DSpark)
-    draft.max_num_seqs, draft._bt16 = 4, None
-    draft.sliding_window = 0
     T = 3
     pos = torch.tensor([[126, 127, 128], [5, 6, 7], [1, 2, 3]])
     slots = torch.tensor([[10, 11, 12], [20, 21, 22], [-1, -1, -1]])
     ctx = torch.tensor([129, 8, 1 + T], dtype=torch.int32)
     md = types.SimpleNamespace()
     block_tables = torch.tensor([[3, 0], [4, 5], [0, 0]], dtype=torch.int32)
-    draft.prepare_paged_block(md, block_tables, pos, slots, ctx, [1, 2], 2, 128)
+    with atom_without_aiter() as load:
+        MiniMaxM3DSpark = load("atom.models.minimax_m3.dspark").MiniMaxM3DSpark
+        draft = MiniMaxM3DSpark.__new__(MiniMaxM3DSpark)
+        draft.max_num_seqs, draft._bt16 = 4, None
+        draft.sliding_window = 0
+        draft.kv_heads_per_rank = heads
+        draft.prepare_paged_block(md, block_tables, pos, slots, ctx, [1, 2], 2, 128)
     assert slots.tolist() == [[10, 11, -1], [20, 21, 22], [-1, -1, -1]]
     assert ctx.tolist() == [129, 8, 1 + T]
-    assert md.dspark_ctx_rows.tolist() == [128] * T + [8] * T + [1 + T] * T
+    # Each request's page-128 ids as page-16 ids, one table per block position.
+    phys16 = [
+        [page * 8 + sub for page in pages for sub in range(8)]
+        for pages in block_tables.tolist()
+        for _ in range(T)
+    ]
+    lens = [128] * T + [8] * T + [1 + T] * T
+    assert md.dspark_bt16_rows.tolist() == [
+        [p * heads + h for p in row] for row in phys16 for h in range(heads)
+    ]
+    assert md.dspark_ctx_rows.tolist() == [n for n in lens for _ in range(heads)]
+
+
+@pytest.mark.parametrize("tp, kv_heads", [(1, 4), (2, 2), (4, 1), (8, 1)])
+def test_minimax_m31_dspark_kv_heads_a_rank(monkeypatch, tp, kv_heads):
+    """The M3.1 draft's 64 / 4 heads at TP1 build all 4 KV heads a rank, TP2 two,
+    TP4 and TP8 one (the block tables for each: above)."""
+    import torch
+    from aiter_stub import atom_without_aiter
+
+    config = types.SimpleNamespace(
+        num_attention_heads=64,
+        num_key_value_heads=4,
+        head_dim=128,
+        hidden_size=6144,
+        rms_norm_eps=1e-6,
+        max_position_embeddings=4096,
+        rope_theta=5e6,
+    )
+    with atom_without_aiter() as load:
+        m3_dspark = load("atom.models.minimax_m3.dspark")
+        monkeypatch.setattr(
+            m3_dspark, "get_tensor_model_parallel_world_size", lambda: tp
+        )
+        for name in ("QKVParallelLinear", "RowParallelLinear", "GemmaRMSNorm"):
+            monkeypatch.setattr(m3_dspark, name, lambda *a, **k: torch.nn.Identity())
+        monkeypatch.setattr(m3_dspark, "get_rope", lambda *a, **k: torch.nn.Identity())
+        attn = m3_dspark.M3DSparkAttention(
+            types.SimpleNamespace(kv_cache_dtype="fp8"), config, None, layer_num=60
+        )
+    assert attn.num_kv_heads == kv_heads
+
+
+@pytest.mark.parametrize("heads", [2, 4])
+@pytest.mark.parametrize("window", [0, 64])
+def test_minimax_m31_dspark_rows_per_kv_head(host_staging, window, heads):
+    """A rank holding H KV heads (2 at -tp 2, 4 at attention TP1) gets one
+    table row per (block row, KV head): the one-head row's pages KV-head
+    encoded (page * H + head), its length repeated -- what
+    `sparse_pa_per_row` reads over its collapsed cache view."""
+    import torch
+    from aiter_stub import atom_without_aiter
+
+    with atom_without_aiter() as load:
+        m3_dspark = load("atom.models.minimax_m3.dspark")
+
+    def run(heads):
+        draft = m3_dspark.MiniMaxM3DSpark.__new__(m3_dspark.MiniMaxM3DSpark)
+        draft.max_num_seqs, draft._bt16 = 4, None
+        draft.sliding_window = window
+        draft.kv_heads_per_rank = heads
+        pos = torch.tensor([[126, 127, 128], [5, 6, 7], [1, 2, 3]])
+        slots = torch.tensor([[10, 11, 12], [20, 21, 22], [-1, -1, -1]])
+        ctx = torch.tensor([129, 8, 4], dtype=torch.int32)
+        block_tables = torch.tensor([[3, 0], [4, 5], [0, 0]], dtype=torch.int32)
+        md = types.SimpleNamespace()
+        draft.prepare_paged_block(md, block_tables, pos, slots, ctx, [1, 2], 2, 128)
+        return md.dspark_bt16_rows.clone(), md.dspark_ctx_rows.clone()
+
+    tables, lens = run(1)
+    kv_tables, kv_lens = run(heads)
+    rows, P = tables.shape
+    H = heads
+    assert kv_tables.shape == (rows * H, P) and kv_lens.shape == (rows * H,)
+    head_ids = torch.arange(H, dtype=torch.int32).view(1, H, 1)
+    assert torch.equal(kv_tables.view(rows, H, P), tables.unsqueeze(1) * H + head_ids)
+    assert kv_lens.tolist() == [n for n in lens.tolist() for _ in range(H)]
 
 
 # ---- the base draft's defaults --------------------------------------------
@@ -535,14 +615,16 @@ def test_a_draft_ignores_the_targets_quantization():
     """The draft atom config is a copy of the target's; its quant config, and
     the online re-quantization it carries, must not reach the draft. Only the
     draft's own `quantization_config` counts, and only a pair it accepts."""
-    from atom.models.dspark_draft import draft_quant_config
+    # A quant config reads AITER's `QuantType`.
+    with atom_without_aiter() as load:
+        draft_quant_config = load("atom.models.dspark_draft").draft_quant_config
 
-    bf16 = types.SimpleNamespace(quantization_config=None)
-    qc = draft_quant_config(bf16, draft="test")
-    assert qc.quant_method == "" and qc.online_quant is False
+        bf16 = types.SimpleNamespace(quantization_config=None)
+        qc = draft_quant_config(bf16, draft="test")
+        assert qc.quant_method == "" and qc.online_quant is False
 
-    fp8 = types.SimpleNamespace(quantization_config={"quant_method": "fp8"})
-    with pytest.raises(ValueError, match="test draft does not support"):
-        draft_quant_config(fp8, draft="test")
-    accepted = draft_quant_config(fp8, draft="test", accepted={_spec_of(fp8)})
-    assert accepted.quant_method == "fp8"
+        fp8 = types.SimpleNamespace(quantization_config={"quant_method": "fp8"})
+        with pytest.raises(ValueError, match="test draft does not support"):
+            draft_quant_config(fp8, draft="test")
+        accepted = draft_quant_config(fp8, draft="test", accepted={_spec_of(fp8)})
+        assert accepted.quant_method == "fp8"

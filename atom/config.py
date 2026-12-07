@@ -785,7 +785,17 @@ _PLAIN_CONFIG_MODEL_TYPES: frozenset[str] = frozenset({"k3_dspark"})
 # one entry for both
 ARCH_ALIASES: dict[str, str] = {
     "KimiK31ForConditionalGeneration": "KimiK3ForConditionalGeneration",
+    "Qwen4MoeForConditionalGeneration": "Qwen4ExpForConditionalGeneration",
 }
+
+# likewise the model_types of a multimodal checkpoint, its own and its
+# sub-configs' (``_load_hf_config``); a text-only root is not loaded by alias
+MODEL_TYPE_ALIASES: dict[str, str] = {
+    "qwen4_moe": "qwen4_exp",
+    "qwen4_moe_text": "qwen4_exp_text",
+    "qwen4_moe_vision": "qwen4_exp_vision",
+}
+_SUB_CONFIG_KEYS = ("text_config", "vision_config")
 
 _MULTIMODAL_MODEL_TYPES: dict[str, str] = {
     # Maps multimodal model_type -> key in config_dict for the text sub-config
@@ -844,6 +854,11 @@ def _load_hf_config(model: str, trust_remote_code: bool) -> PretrainedConfig:
     config_dict, _ = PretrainedConfig.get_config_dict(
         model,
     )
+    aliased = False
+    for sub in (config_dict, *(config_dict.get(k) for k in _SUB_CONFIG_KEYS)):
+        if isinstance(sub, dict) and sub.get("model_type") in MODEL_TYPE_ALIASES:
+            sub["model_type"] = MODEL_TYPE_ALIASES[sub["model_type"]]
+            aliased = True
     model_type = config_dict.get("model_type")
     if model_type == "deepseek_v41":
         from atom.models.deepseek_v41.config import normalize_hf_config
@@ -903,9 +918,13 @@ def _load_hf_config(model: str, trust_remote_code: bool) -> PretrainedConfig:
             hf_config.text_config = hf_config
         # Store full multimodal config (with vision_config) for vision encoder init
         try:
-            full_config = AutoConfig.from_pretrained(
-                model, trust_remote_code=trust_remote_code
-            )
+            if aliased:
+                # the file's own model_type has no class to load it by
+                full_config = AutoConfig.for_model(model_type).from_dict(config_dict)
+            else:
+                full_config = AutoConfig.from_pretrained(
+                    model, trust_remote_code=trust_remote_code
+                )
             hf_config._multimodal_config = full_config
         except Exception:  # noqa: BLE001 - transformers raises anything here
             # Consumers use None to report that their full multimodal config
@@ -1105,8 +1124,9 @@ class ParallelConfig:
     apart leaves the request socket with a single writer thread, so admitting a
     request needs no synchronization. Populated by launch_engine_core."""
     pp_kv_status_addr: str = ""
-    """ZMQ endpoint where the head receives KV offload status from downstream
-    PP stages. All downstream stages PUSH; the head PULLs."""
+    """ZMQ endpoint where the head receives KV offload status: downstream stages'
+    polls and, where stages push, every stage's load terminals. Senders PUSH;
+    the head PULLs."""
     data_parallel_master_port: int = 29500
     """Port of the data parallel master."""
 
@@ -1498,11 +1518,6 @@ class SpeculativeConfig:
         form is converted to a length and everything downstream reads only
         ``synthetic_acceptance_rates``.
         """
-        # Local import: the schedule lives next to the kernel that consumes it,
-        # and that module pulls in triton, which has no business loading just
-        # because someone imported a config.
-        from atom.model_ops.rejection_sampler import acceptance_length_to_rates
-
         if (
             self.synthetic_acceptance_length is not None
             and self.synthetic_acceptance_rate is not None
@@ -1514,6 +1529,9 @@ class SpeculativeConfig:
         length = self.synthetic_acceptance_length
         if self.synthetic_acceptance_rate is None and length is None:
             return
+        # Below the return: the rejection sampler pulls in triton, which a config
+        # without forced acceptance has no business loading.
+        from atom.model_ops.rejection_sampler import acceptance_length_to_rates
 
         n = self.num_speculative_tokens
         if not n:
@@ -1732,6 +1750,10 @@ class DSparkConfig:
         graphs at warmup). Without an explicit profile, use the synthetic stub.
       - calibration_profile: JSON file containing model/runtime-bound SPS and
         STS measurements. Takes precedence over automatic calibration.
+      - draft_window_state: keep a sliding-window draft's KV (MiniMax-M3.1's)
+        as one ring per request, held as per-request state, instead of pages
+        beside the target's (`atom/spec_decode/draft_window.py`). Both sides of
+        a P/D pair set it.
     """
 
     confidence_schedule: bool = False
@@ -1744,6 +1766,7 @@ class DSparkConfig:
     # Native V4.1 draft attention: fp8 reads MXFP8 windows with OPUS A8W8;
     # auto retains the existing BF16 path, independently of target CSA precision.
     draft_kv_dtype: str = "auto"
+    draft_window_state: bool = False
 
     def __post_init__(self):
         if self.draft_kv_dtype not in ("auto", "fp8"):
@@ -1776,6 +1799,16 @@ class DSparkConfig:
         from atom.models.deepseek_v41.draft_kv import validate_fp8_draft_support
 
         validate_fp8_draft_support(config)
+
+    def validate_draft_window(self, config):
+        """Refuse a `draft_window_state` this deployment cannot keep, at startup."""
+        if not self.draft_window_state:
+            return
+        from atom.spec_decode.draft_window import draft_window_refusal
+
+        reason = draft_window_refusal(config)
+        if reason is not None:
+            raise ValueError(f"--dspark-config draft_window_state: {reason}")
 
     @classmethod
     def from_dict(cls, cfg: dict | None) -> "DSparkConfig":
@@ -2080,8 +2113,9 @@ def indexer_cp_unsupported_reason(
     num_kv_heads: int,
     sparse_block_size: int,
     dcp_size: int,
-    enable_tbo: bool,
+    enable_tbo_decode: bool,
     plugin_mode: bool = False,
+    dp_attention: bool = False,
 ) -> str | None:
     """Why MiniMax-M3 indexer-only context parallelism cannot run here, or None.
 
@@ -2109,6 +2143,13 @@ def indexer_cp_unsupported_reason(
         # error. ``indexer_cp_enabled`` refuses them at runtime; this clears the
         # flag so nothing downstream (log line, compile hash) disagrees.
         return "plugin mode (the vLLM/SGLang bridges keep the TP indexer path)"
+    if dp_attention:
+        # `tp_size` is still -tp here: CoreManager folds it into DP later, and each
+        # rank then runs attention at TP 1 with every index head and no replica.
+        return (
+            "--enable-dp-attention (attention runs at TP 1: each rank scores all "
+            "index heads over its own requests, so no index K is replicated)"
+        )
     if dcp_size > 1:
         return (
             "decode_context_parallel_size > 1 (KV-cache DCP owns the context "
@@ -2141,10 +2182,11 @@ def indexer_cp_unsupported_reason(
     # TP's N is 16 for every qlen <= 16 (flat: 90.2/92.2/90.8us at q=1/4/8)
     # while CP's doubles at q=5 (20.3/20.4/24.0us). q=4 is CP's exact fill point
     # and free; q=8 costs it 17% for nothing. Pair this flag with MTP3.
-    if enable_tbo:
+    if enable_tbo_decode:
         # Two ubatch threads issuing all-to-alls on one group with no ordering
-        # discipline deadlock.
-        return "TBO (two-batch overlap)"
+        # discipline deadlock. The exchange runs in decode top-k only, so
+        # prefill-only TBO keeps it.
+        return "decode TBO (two-batch overlap)"
     return None
 
 
@@ -2237,20 +2279,41 @@ def _hf_architecture_factor(hf_config) -> tuple:
     return (_hf_config_fields(hf_config), _hf_config_fields(text_config))
 
 
-def _resolve_mono_poll_sleep_units(kv_copies: bool) -> None:
-    """The Mono mailbox retry spacing of this deployment, fixed before this
-    process or the workers it spawns import ``atom.mono.polling`` (which reads
-    it once; only the variable's vocabulary, ``polling_env``, is imported
-    here): ``COPY_SAFE`` where a KV transfer or offload connector copies beside
-    the Mono kernels (``kv_copies``) and ATOM_MONO_POLL_SLEEP_UNITS is unset,
-    else as set or ``DEFAULT``. A bad value is rejected; one below
-    ``COPY_SAFE`` beside such copies is warned about once."""
+def _m3_attn_qout_kernel() -> bool:
+    """MiniMax-M3's attention -> o_proj MXFP8 hand-off kernel is available
+    (``attn_qout.kernel_served``); False without a usable aiter."""
+    try:
+        from atom.model_ops.minimax_m3.attn_qout import kernel_served
+    except ImportError:
+        return False
+    return kernel_served()
+
+
+def _m3_pull_mxfp8() -> bool:
+    """aiter's pull AR + Gemma RMSNorm writes the MXFP8 output here
+    (``layernorm._aiter_pull_mxfp8``: kernels present and opted in); False
+    without a usable aiter."""
+    try:
+        from atom.model_ops.layernorm import _aiter_pull_mxfp8
+    except ImportError:
+        return False
+    return _aiter_pull_mxfp8()
+
+
+def _resolve_mono_poll_sleep_units(kv_copies: bool) -> int | None:
+    """The Mono mailbox retry spacing a model runner of this deployment sets
+    before it imports ``atom.mono.polling`` (which reads it once; only the
+    variable's vocabulary, ``polling_env``, is imported here):
+    ``COPY_SAFE`` where a KV transfer or offload connector copies beside the
+    Mono kernels (``kv_copies``) and ATOM_MONO_POLL_SLEEP_UNITS is unset;
+    None: the variable as the runner inherits it (as set, or ``DEFAULT``). A
+    bad value is rejected; one below ``COPY_SAFE`` beside such copies is
+    warned about once."""
     units = polling_env.units(os.environ.get(polling_env.ENV))
     if not kv_copies:
-        return
+        return None
     if not os.environ.get(polling_env.ENV, "").strip():
-        os.environ[polling_env.ENV] = str(polling_env.COPY_SAFE)
-        return
+        return polling_env.COPY_SAFE
     if units < polling_env.COPY_SAFE:
         logger.warning(
             "%s=%d beside a KV transfer or offload connector: Mono mailbox "
@@ -2261,6 +2324,18 @@ def _resolve_mono_poll_sleep_units(kv_copies: bool) -> None:
             polling_env.COPY_SAFE,
             polling_env.COPY_SAFE,
         )
+    return None
+
+
+def _aiter_has_tp_small_moe() -> bool:
+    """Whether the installed aiter's MegaMoeTP has the small-M entries: the one
+    check, for the compile hash and `minimax_m3.model._mega_moe_tp` alike."""
+    try:
+        from aiter.ops.flydsl.mega_moe_tp import MegaMoeTP
+    except ImportError:
+        return False
+    entries = ("small_weights", "small_ok", "forward_small")
+    return all(hasattr(MegaMoeTP, name) for name in entries)
 
 
 @dataclass
@@ -2310,7 +2385,9 @@ class Config:
     scheduler_delay_factor: float = 0.0
     # Prefill admission (`--prefill-admit-policy`): "interval" keeps
     # ATOM_PREFILL_DECODE_INTERVAL and the coalescer; "adaptive" replaces both
-    # with the rent-or-buy rule in prefill_delayer.py.
+    # with the rent-or-buy rule in prefill_delayer.py. With a positive interval
+    # or "adaptive", ATOM_PREFILL_INITIAL_RAMP=1 releases full chunks ahead of
+    # them while every rank can fill one (prefill_delayer.py, "Initial ramp").
     prefill_admit_policy: str = "interval"
     max_num_seqs: int = 512
     max_model_len: int | None = None
@@ -2353,6 +2430,13 @@ class Config:
     num_kvcache_blocks: int = -1
     # A MoRIIO producer's state transfer slots, sized by the runner.
     state_transfer_slots: int = field(default=0, init=False)
+    # The Mono mailbox retry spacing a model runner's entrypoint sets before
+    # atom.mono.polling is imported (_resolve_mono_poll_sleep_units); None:
+    # as the runner inherits it.
+    mono_poll_sleep_units: int | None = field(default=None, init=False)
+    # The weight cache daemon the launch's main process found or started for
+    # its ranks (weight_cache.session.open_session); None: they load from disk.
+    weight_cache_session: dict | None = field(default=None, init=False)
     kv_cache_dtype: str = "bf16"
     index_cache_dtype: str | None = None
     # FP4 physical layout, resolved before config is sent to scheduler/workers.
@@ -2420,6 +2504,11 @@ class Config:
     # default must stay in sync with engine_core_mgr.DP_LB_DEFAULT (config.py
     # cannot import it without a cycle: engine_core_mgr imports Config).
     dp_load_balance: str = "least_requests"
+    # `share_cache` only: place by the lockstep step time a request adds
+    # (`LockstepCostPlacement`) on an aggregated engine loading a Mooncake
+    # Store, instead of the backlog rule. Off by default; its costs were fitted
+    # on DeepSeek-V4.1-Flash DEP8.
+    dp_share_cache_lockstep: bool = False
     # MoE expert-parallel layout policy. When True, MoE EP computes ranks in the
     # flattened DP x TP device space (and shared-expert fusion is disabled,
     # because the fused shared expert assumes the per-DP MoE layout). The vLLM
@@ -2430,6 +2519,9 @@ class Config:
     torch_dtype: torch.dtype = field(init=False)
     speculative_config: SpeculativeConfig | None = None
     kv_transfer_config: dict = field(default_factory=dict)
+    # Set by the engine before it starts its workers: where they ring its KV
+    # progress doorbell (`progress_doorbell.serve`); None where it serves none.
+    kv_progress_doorbell_addr: str | None = field(default=None, init=False)
     offload_min_load_tokens: int | None = field(default=None, init=False)
     # A frontend's own stable form of its speculative config, which the offload
     # PAGE namespace hashes in place of `speculative_config`: only the frontend
@@ -2770,14 +2862,53 @@ class Config:
         if self.moe_backend != "mega" or self.sequence_parallel_size > 1:
             return
         if not self.enable_expert_parallel:
-            raise ValueError(
-                "moe_backend='mega' requires expert parallelism; pass "
-                "--enable-expert-parallel, or --sequence-parallel-size for SP MegaMoE."
-            )
+            # Pure TP runs the same kernel in its TP mode.
+            if (
+                self.tensor_parallel_size < 2
+                or self.pipeline_parallel_size > 1
+                or self.parallel_config.data_parallel_size > 1
+                # DP attention turns TP into DP later (layout_engines).
+                or self.enable_dp_attention
+                or self.prefill_context_parallel_size > 1
+            ):
+                raise ValueError(
+                    "moe_backend='mega' without expert parallelism or "
+                    "--sequence-parallel-size needs TP >= 2 without PP, DP, "
+                    "DP attention or PCP"
+                )
+            # Prefill TBO launches run exclusive (`tbo_exclusive`); decode
+            # TBO's graph replays cannot.
+            if self.enable_tbo_decode:
+                raise ValueError(
+                    "moe_backend='mega' on pure TP does not support decode TBO "
+                    "(--enable-tbo all)"
+                )
+            # The shuffled shared-expert copies are derived once, at load.
+            if self.weight_sync_runner:
+                raise ValueError(
+                    "moe_backend='mega' on pure TP does not support a runner "
+                    "that sleeps or syncs weights (AsyncLLMEngine)"
+                )
+            # RapidServe's decode runner imports its weights over IPC after the
+            # MegaMoE setup, which needs them processed.
+            if self.enable_rapidserve:
+                raise ValueError(
+                    "moe_backend='mega' on pure TP does not support "
+                    "--enable-rapidserve"
+                )
+            return
         if self.moe_all2all_backend == "rccl":
             raise ValueError(
                 "moe_backend='mega' owns its MoRI transport and cannot use the "
                 "experimental RCCL prepare/finalize backend"
+            )
+        # MegaMoE returns each rank the full routed sum of its own rows. Under TP
+        # attention every rank holds the same rows, and the MoE's TP all-reduce
+        # would add that sum once per rank.
+        if self.tensor_parallel_size > 1 and not self.enable_dp_attention:
+            raise ValueError(
+                "moe_backend='mega' needs distinct rows on each expert-parallel "
+                "rank; pass --enable-dp-attention with -tp > 1"
             )
 
     def _resolve_dcp_comm_backend(self) -> None:
@@ -3006,9 +3137,12 @@ class Config:
             # Refuse a composite the engine cannot run now, not when a worker
             # builds it after the weights are loaded.
             validate_multi_config(self.kv_transfer_config)
+        self.dspark.validate_draft_window(self)
         # after the CLI's JSON string ("{}" when unset) is parsed: the string
         # itself is truthy
-        _resolve_mono_poll_sleep_units(bool(self.kv_transfer_config))
+        self.mono_poll_sleep_units = _resolve_mono_poll_sleep_units(
+            bool(self.kv_transfer_config)
+        )
         if self.sequence_parallel_size > 1:
             self._init_sequence_parallel()
         # transformers 5+ exposes rope_parameters; <5 often only rope_scaling + rope_theta.
@@ -3295,8 +3429,9 @@ class Config:
                 getattr(text_cfg, "num_key_value_heads", 0),
                 sparse_cfg.get("sparse_block_size", 0),
                 self.decode_context_parallel_size,
-                self.enable_tbo or self.enable_tbo_decode,
+                self.enable_tbo_decode,
                 is_plugin_mode(),
+                dp_attention=self.enable_dp_attention,
             )
             if indexer_cp_off is not None:
                 logger.warning(
@@ -3973,6 +4108,22 @@ class Config:
         # share one artifact, as they should.
         factors.append(bool(getattr(self.dcp_config, "indexer_dcp_only", False)))
         factors.append(self.enable_dp_attention)
+        # The MoE backend: `mega` swaps the traced MoE op and moves the
+        # all-reduces into the next norms (TP MegaMoE), small-M or not.
+        factors.append(
+            ("moe_backend", getattr(self, "moe_backend", None) or "standard")
+        )
+        # MiniMax-M3 TP MegaMoE: the paired layers' input norm is another op
+        # in the traced graph (`MiniMaxM3Model._wire_tp_small_moe`), where the
+        # switch is on and the installed aiter has the small-M entries.
+        factors.append(
+            (
+                "m3_tp_small_moe",
+                envs.ATOM_M3_TP_SMALL_MOE
+                and getattr(self, "moe_backend", None) == "mega"
+                and _aiter_has_tp_small_moe(),
+            )
+        )
         # Keep mixed attention dispatch/metadata artifacts separate from runs
         # that only admit homogeneous batches.
         factors.append(self.enable_mixed_prefill_decode)
@@ -3996,6 +4147,32 @@ class Config:
         # shared_experts() and how many experts it routes over (129 / top-5 vs
         # 128 / top-4), so it changes the compiled graph the same way.
         factors.append(bool(envs.ATOM_FUSE_MXFP8_SHARED_INTO_MXFP4))
+        # MiniMax-M3's MXFP8 hand-offs change the graph too: the attention's
+        # o_proj input (TP4 where aiter's decode attention writes it: an
+        # oproj_input op, x_scale into o_proj) and the AR + norm's for QKV
+        # (aiter's opt-in pull MXFP8 kernels: a three-output norm, x_scale into qkv).
+        # Resolved as MiniMaxM3SparseAttention._attn_qout decides it from the config:
+        # TP4, the kernel, and no TR_HYBRID token graphs (which keep the bf16
+        # hand-off; CompilationConfig's hash does not carry the cudagraph mode).
+        # KV dtype, SP and indexer CP are factors of their own.
+        mode = getattr(
+            getattr(self, "compilation_config", None), "cudagraph_mode", None
+        )
+        factors.append(
+            getattr(self, "tensor_parallel_size", None) == 4
+            and not (bool(mode) and mode.uses_tr_hybrid())
+            and _m3_attn_qout_kernel()
+        )
+        factors.append(_m3_pull_mxfp8())
+        # TBO keeps that norm bf16 (MiniMaxM3DecoderLayer._fused_ar_mxfp8), so
+        # it decides the same output contract.
+        factors.append(bool(getattr(self, "enable_tbo", False)))
+        # The MiniMax-M3.1 TP1 prefill path traces other ops; keyed as resolved, so
+        # a Triton that gains or loses Gluon's AMD buffer ops (or a non-gfx950 GPU)
+        # does not reuse the other graph.
+        from atom.model_ops.minimax_m3.tp1_prefill import path_enabled
+
+        factors.append(path_enabled(self))
         # The sparse-attention indexer bakes max_model_len and max_num_seqs into
         # the graph as constants, so a cache built for a smaller max_model_len
         # faults on the first decode past the old width.
@@ -4058,6 +4235,29 @@ def local_device_index(config: Config, rank: int) -> int:
     ) * config.pipeline_parallel_size + pc.pipeline_parallel_rank
     stage_span = config.tp_world_size * config.pcp_group_size
     return engine_index * stage_span + rank - config.tp_rank_start
+
+
+def quick_reduce_int4(config: Config) -> bool:
+    """Whether a model runner of ``config`` quantizes AITER's quick
+    all-reduce to INT4: a Llama model in bf16 or fp16."""
+    model_type = get_hf_text_config(config.hf_config).model_type
+    return model_type == "llama" and config.torch_dtype in (
+        torch.bfloat16,
+        torch.float16,
+    )
+
+
+def fly_ar_pull_default(config: Config) -> bool:
+    """AITER's pull all-reduce + Gemma RMSNorm by default (``AITER_FLY_AR_PULL``):
+    MiniMax-M3 at TP 4 on gfx950, the one window AITER's fused policy has."""
+    if config.tensor_parallel_size != 4:
+        return False
+    if not _is_minimax_m3_config(config.hf_config):
+        return False
+    # The live GPU, not `get_gfx()`, which follows GPU_ARCHS (a build setting).
+    from aiter.jit.utils.chip_info import get_gfx_runtime
+
+    return get_gfx_runtime() == "gfx950"
 
 
 _current_atom_config: Config | None = None

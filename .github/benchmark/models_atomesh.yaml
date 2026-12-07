@@ -1134,8 +1134,6 @@ models:
               LMCACHE_NUMA_MODE: auto
               ATOM_NUMA_BIND: "1"
               ATOM_NUMA_NODE: "0,0,0,0,1,1,1,1"
-              # Auto-binding off so the explicit ATOM_NUMA_NODE map is what takes effect.
-              ATOM_AUTO_NUMA_BIND: "0"
               OFFLOAD_PROFILE: "1"
               OFFLOAD_GPU_STAGING_CHUNKS: "32"
               PREFILL_KV_TRANSFER_CONFIG: >-
@@ -1325,7 +1323,6 @@ models:
               LMCACHE_NUMA_MODE: auto
               ATOM_NUMA_BIND: "1"
               ATOM_NUMA_NODE: "0,0,0,0,1,1,1,1"
-              ATOM_AUTO_NUMA_BIND: "0"
               OFFLOAD_PROFILE: "1"
               OFFLOAD_GPU_STAGING_CHUNKS: "32"
               # AgentX throughput band (CONC 16 up): with prefill and decode on
@@ -2228,8 +2225,10 @@ models:
             # mmmu_val caps generation at 512 tokens; M3.1's thinking runs
             # past that cap and leaves the answer empty.
             gen_kwargs: max_gen_toks=65536
-            # 2 x the standard error under a measured score.
-            threshold: 0.77
+            # Baseline 0.792: the mean of three 900-question runs at this
+            # gen_kwargs (0.800, 0.783, 0.793). The threshold sits 2 x the
+            # single-run standard error (0.0135) below it, rounded down.
+            threshold: 0.76
 
   DeepSeek-V4-Pro-0813:
     backend: atom

@@ -1,7 +1,7 @@
 use super::{
-    AtomPdRankMappingPolicy, BackendType, CircuitBreakerConfig, ConfigResult, FastokensConfig,
-    HealthCheckConfig, MetricsConfig, PolicyConfig, PreparePoolConfig, RetryConfig, RouterConfig,
-    RoutingMode, TokenizerCacheConfig,
+    AtomPdRankMappingPolicy, BackendType, CircuitBreakerConfig, ConfigResult, EncodeConfig,
+    FastokensConfig, HealthCheckConfig, MetricsConfig, PolicyConfig, PreparePoolConfig,
+    RetryConfig, RouterConfig, RoutingMode, TokenizerCacheConfig,
 };
 use crate::core::ConnectionMode;
 
@@ -65,6 +65,7 @@ impl RouterConfigBuilder {
             decode_urls,
             prefill_policy: None,
             decode_policy: None,
+            encode: EncodeConfig::default(),
         };
         self
     }
@@ -82,23 +83,8 @@ impl RouterConfigBuilder {
             decode_urls,
             prefill_policy,
             decode_policy,
+            encode: EncodeConfig::default(),
         };
-        self
-    }
-
-    /// Encode workers, valid only in prefill-decode mode
-    pub fn encode_urls(mut self, encode_urls: Vec<String>) -> Self {
-        self.config.encode_urls = encode_urls;
-        self
-    }
-
-    pub fn encode_policy(mut self, policy: Option<PolicyConfig>) -> Self {
-        self.config.encode_policy = policy;
-        self
-    }
-
-    pub fn encode_timeout_secs(mut self, timeout: u64) -> Self {
-        self.config.encode_timeout_secs = timeout;
         self
     }
 
@@ -178,6 +164,13 @@ impl RouterConfigBuilder {
 
     pub fn atom_pd_rank_mapping_policy(mut self, policy: AtomPdRankMappingPolicy) -> Self {
         self.config.atom_pd_rank_mapping_policy = policy;
+        self
+    }
+
+    /// Sends each request to an ATOM gRPC worker over its instance's Session, but one
+    /// sampling `n` above 1, which keeps its Generate call.
+    pub fn atom_grpc_session(mut self, enable: bool) -> Self {
+        self.config.atom_grpc_session = enable;
         self
     }
 
@@ -522,6 +515,17 @@ impl RouterConfig {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// An embedder sends ATOM requests over the Session with the builder alone.
+    #[test]
+    fn test_atom_grpc_session_is_set_by_the_builder() {
+        let built = |enable| {
+            let builder = RouterConfigBuilder::new().regular_mode(Vec::new());
+            builder.atom_grpc_session(enable).build().unwrap()
+        };
+        assert!(built(true).atom_grpc_session);
+        assert!(!built(false).atom_grpc_session);
+    }
 
     /// Test that .to_builder() round-trip conversion works correctly
     #[test]

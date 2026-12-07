@@ -9,8 +9,12 @@ use tracing::{debug, info, warn};
 /// When the first worker of a new model is added, it determines the policy for that model.
 /// All subsequent workers of the same model use the established policy.
 /// When the last worker of a model is removed, the policy mapping is cleaned up.
-use super::{CacheAwarePolicy, LoadBalancingPolicy, PolicyFactory};
-use crate::{config::types::PolicyConfig, core::Worker, kv_index::PrefixMatchProvider};
+use super::{AgenticPolicy, CacheAwarePolicy, LoadBalancingPolicy, PolicyFactory};
+use crate::{
+    config::types::PolicyConfig,
+    core::{Worker, WorkerRegistry, WorkerType},
+    kv_index::PrefixMatchProvider,
+};
 
 /// Registry for managing model-to-policy mappings
 #[derive(Clone)]
@@ -37,6 +41,16 @@ pub struct PolicyRegistry {
     kv_events: Arc<OnceLock<Arc<dyn PrefixMatchProvider>>>,
 }
 
+/// Drops `worker_url` from the trees of a policy that keeps them.
+fn forget_worker(policy: &Arc<dyn LoadBalancingPolicy>, worker_url: &str) {
+    let policy = policy.as_any();
+    if let Some(cache_aware) = policy.downcast_ref::<CacheAwarePolicy>() {
+        cache_aware.remove_worker_by_url(worker_url);
+    } else if let Some(agentic) = policy.downcast_ref::<AgenticPolicy>() {
+        agentic.remove_worker_by_url(worker_url);
+    }
+}
+
 impl PolicyRegistry {
     /// Create a new PolicyRegistry with a default policy
     pub fn new(default_policy_config: PolicyConfig) -> Self {
@@ -57,12 +71,7 @@ impl PolicyRegistry {
     /// the KV event index.
     pub(crate) fn set_kv_events(&self, provider: Arc<dyn PrefixMatchProvider>) {
         let _ = self.kv_events.set(provider);
-        let policies = [
-            self.prefill_policy.get(),
-            self.decode_policy.get(),
-            self.encode_policy.get(),
-        ];
-        for policy in policies.into_iter().flatten() {
+        for (_, policy) in self.pd_policies() {
             self.hand_kv_events(policy);
         }
         self.hand_kv_events(&self.default_policy);
@@ -72,9 +81,14 @@ impl PolicyRegistry {
     }
 
     fn hand_kv_events(&self, policy: &Arc<dyn LoadBalancingPolicy>) {
-        let cache_aware = policy.as_any().downcast_ref::<CacheAwarePolicy>();
-        if let (Some(provider), Some(cache_aware)) = (self.kv_events.get(), cache_aware) {
+        let Some(provider) = self.kv_events.get() else {
+            return;
+        };
+        let policy = policy.as_any();
+        if let Some(cache_aware) = policy.downcast_ref::<CacheAwarePolicy>() {
             cache_aware.set_kv_events(provider.clone());
+        } else if let Some(agentic) = policy.downcast_ref::<AgenticPolicy>() {
+            agentic.set_kv_events(provider.clone());
         }
     }
 
@@ -250,26 +264,54 @@ impl PolicyRegistry {
 
     /// Get the prefill policy for PD mode, or default if not set (lock-free)
     pub fn get_prefill_policy(&self) -> Arc<dyn LoadBalancingPolicy> {
-        self.prefill_policy
-            .get()
-            .map(Arc::clone)
-            .unwrap_or_else(|| self.get_default_policy())
+        self.policy_for(&WorkerType::Prefill {
+            bootstrap_port: None,
+        })
     }
 
     /// Get the decode policy for PD mode, or default if not set (lock-free)
     pub fn get_decode_policy(&self) -> Arc<dyn LoadBalancingPolicy> {
-        self.decode_policy
-            .get()
-            .map(Arc::clone)
-            .unwrap_or_else(|| self.get_default_policy())
+        self.policy_for(&WorkerType::Decode)
     }
 
     /// Get the encode policy for PD mode, or default if not set (lock-free)
     pub fn get_encode_policy(&self) -> Arc<dyn LoadBalancingPolicy> {
-        self.encode_policy
-            .get()
+        self.policy_for(&WorkerType::Encode)
+    }
+
+    /// The policy that selects a worker of `worker_type`: its PD pool's when set,
+    /// else the default (lock-free)
+    pub fn policy_for(&self, worker_type: &WorkerType) -> Arc<dyn LoadBalancingPolicy> {
+        self.pd_slot(worker_type)
+            .and_then(|slot| slot.get())
             .map(Arc::clone)
             .unwrap_or_else(|| self.get_default_policy())
+    }
+
+    /// The slot of a PD pool's policy; a regular worker has none
+    fn pd_slot(&self, worker_type: &WorkerType) -> Option<&OnceLock<Arc<dyn LoadBalancingPolicy>>> {
+        match worker_type {
+            WorkerType::Prefill { .. } => Some(&*self.prefill_policy),
+            WorkerType::Decode => Some(&*self.decode_policy),
+            WorkerType::Encode => Some(&*self.encode_policy),
+            WorkerType::Regular => None,
+        }
+    }
+
+    /// Each PD pool with the policy set for it: prefill, decode, then encode (lock-free)
+    fn pd_policies(&self) -> impl Iterator<Item = (WorkerType, &Arc<dyn LoadBalancingPolicy>)> {
+        [
+            WorkerType::Prefill {
+                bootstrap_port: None,
+            },
+            WorkerType::Decode,
+            WorkerType::Encode,
+        ]
+        .into_iter()
+        .filter_map(|pool| {
+            let policy = self.pd_slot(&pool)?.get()?;
+            Some((pool, policy))
+        })
     }
 
     /// Get all PowerOfTwo policies that need load updates (lock-free)
@@ -280,15 +322,7 @@ impl PolicyRegistry {
             power_of_two_policies.push(Arc::clone(&self.default_policy));
         }
 
-        // PD-mode policies (lock-free via OnceLock::get)
-        for policy in [
-            self.prefill_policy.get(),
-            self.decode_policy.get(),
-            self.encode_policy.get(),
-        ]
-        .into_iter()
-        .flatten()
-        {
+        for (_, policy) in self.pd_policies() {
             if policy.name() == "power_of_two"
                 && !power_of_two_policies.iter().any(|p| Arc::ptr_eq(p, policy))
             {
@@ -327,82 +361,44 @@ impl PolicyRegistry {
         }
     }
 
-    /// Remove a worker from cache-aware policy if applicable
+    /// Remove a worker from the trees of cache-aware and agentic policies.
     /// This should be called when a worker is being removed
-    pub fn remove_worker_from_cache_aware(&self, model_id: &str, worker_url: &str) {
-        // Get the policy for this model
+    pub fn remove_worker_from_trees(&self, model_id: &str, worker_url: &str) {
         if let Some(policy) = self.get_policy(model_id) {
-            if policy.name() == "cache_aware" {
-                if let Some(cache_aware) = policy.as_any().downcast_ref::<CacheAwarePolicy>() {
-                    cache_aware.remove_worker_by_url(worker_url);
-                    debug!(
-                        "Removed worker {} from cache-aware policy for model {}",
-                        worker_url, model_id
-                    );
-                }
-            }
+            forget_worker(&policy, worker_url);
         }
         // PD mode keeps separate prefill/decode policy instances with their own
         // trees. Skipping them leaves a removed worker as a live tenant, so the
         // next matching prefix routes to a worker that no longer exists.
-        for policy in [
-            self.prefill_policy.get(),
-            self.decode_policy.get(),
-            self.encode_policy.get(),
-        ]
-        .into_iter()
-        .flatten()
-        {
-            if policy.name() == "cache_aware" {
-                if let Some(cache_aware) = policy.as_any().downcast_ref::<CacheAwarePolicy>() {
-                    cache_aware.remove_worker_by_url(worker_url);
-                }
-            }
+        for (_, policy) in self.pd_policies() {
+            forget_worker(policy, worker_url);
         }
     }
 
-    /// Initialize cache-aware policies for PD mode (prefill, decode and encode) - lock-free
-    pub fn init_pd_cache_aware_policies(
-        &self,
-        prefill_workers: &[Arc<dyn Worker>],
-        decode_workers: &[Arc<dyn Worker>],
-        encode_workers: &[Arc<dyn Worker>],
-    ) {
-        // Both call sites (worker registration and router construction) race:
-        // whichever runs second is the one that actually seeds. Log the inputs
-        // so a silent skip is diagnosable instead of surfacing as "cache_aware
-        // mysteriously routes at random".
-        tracing::info!(
-            "init_pd_cache_aware_policies: prefill_workers={} decode_workers={} \
-             encode_workers={} prefill_policy={:?} decode_policy={:?} encode_policy={:?}",
-            prefill_workers.len(),
-            decode_workers.len(),
-            encode_workers.len(),
-            self.prefill_policy.get().map(|p| p.name()),
-            self.decode_policy.get().map(|p| p.name()),
-            self.encode_policy.get().map(|p| p.name()),
-        );
-        for (pool, policy, workers) in [
-            ("prefill", &self.prefill_policy, prefill_workers),
-            ("decode", &self.decode_policy, decode_workers),
-            ("encode", &self.encode_policy, encode_workers),
-        ] {
-            let Some(cache_aware) = policy
-                .get()
-                .and_then(|p| p.as_any().downcast_ref::<CacheAwarePolicy>())
-            else {
+    /// Seeds each cache-aware PD policy with its pool's registered workers - lock-free.
+    /// A pool whose policy is not set yet is skipped: the router factory sets the
+    /// policies after registration starts, and seeds them then.
+    pub fn init_pd_cache_aware_policies(&self, worker_registry: &WorkerRegistry) {
+        for (pool, policy) in self.pd_policies() {
+            let Some(cache_aware) = policy.as_any().downcast_ref::<CacheAwarePolicy>() else {
                 continue;
             };
-            if !workers.is_empty() {
-                // info-level: a silently skipped seed leaves cache_aware
-                // treeless, which is invisible until throughput tanks.
-                tracing::info!(
-                    "Initializing {} cache-aware policy with {} workers",
-                    pool,
-                    workers.len()
-                );
-                cache_aware.init_workers(workers);
+            let workers = match pool {
+                WorkerType::Prefill { .. } => worker_registry.get_prefill_workers(),
+                _ => worker_registry.get_by_type(&pool),
+            };
+            if workers.is_empty() {
+                continue;
             }
+            // info-level, and logged by both call sites (worker registration and
+            // router construction), which race: a silently skipped seed leaves
+            // cache_aware treeless, which is invisible until throughput tanks.
+            tracing::info!(
+                "Initializing {} cache-aware policy with {} workers",
+                pool.as_str(),
+                workers.len()
+            );
+            cache_aware.init_workers(&workers);
         }
     }
 }
@@ -662,5 +658,62 @@ mod tests {
         assert!(!registry
             .on_worker_added("n", Some("round_robin"))
             .wants_tokens());
+    }
+
+    /// Every worker holds the whole prompt.
+    #[derive(Debug)]
+    struct AllHit;
+
+    impl PrefixMatchProvider for AllHit {
+        fn match_workers(&self, tokens: &[u32], workers: &[Arc<dyn Worker>]) -> Vec<Option<u32>> {
+            vec![Some(tokens.len() as u32); workers.len()]
+        }
+    }
+
+    #[tokio::test]
+    async fn kv_events_reach_every_agentic_policy() {
+        let registry = PolicyRegistry::new(PolicyConfig::Agentic {
+            request_token_equivalent: 512,
+            eviction_interval_secs: 60,
+            max_tree_size: 500,
+        });
+        registry.set_prefill_policy(Arc::new(AgenticPolicy::default()));
+        registry.set_kv_events(Arc::new(AllHit));
+        let model = registry.on_worker_added("m", Some("agentic"));
+        let workers: Vec<Arc<dyn Worker>> = vec![Arc::new(
+            crate::core::BasicWorkerBuilder::new("http://w:8000").build(),
+        )];
+        let tokens = [1, 2, 3];
+        let info = super::super::SelectWorkerInfo {
+            tokens: Some(&tokens),
+            ..Default::default()
+        };
+        for policy in [
+            registry.get_default_policy(),
+            registry.get_prefill_policy(),
+            model,
+        ] {
+            let (_, decision) = policy.select_with_decision(&workers, &info).await;
+            assert_eq!(decision.branch, "hit", "{}", policy.name());
+        }
+    }
+
+    #[tokio::test]
+    async fn removed_workers_leave_agentic_text_trees() {
+        let registry = PolicyRegistry::new(PolicyConfig::RoundRobin);
+        registry.set_prefill_policy(Arc::new(AgenticPolicy::default()));
+        let workers: Vec<Arc<dyn Worker>> = vec![Arc::new(
+            crate::core::BasicWorkerBuilder::new("http://w:8000").build(),
+        )];
+        let info = super::super::SelectWorkerInfo {
+            request_text: Some("an agent's growing prompt"),
+            ..Default::default()
+        };
+        let policy = registry.get_prefill_policy();
+        let branch = || async { policy.select_with_decision(&workers, &info).await.1.branch };
+        assert_eq!(branch().await, "text_miss");
+        assert_eq!(branch().await, "text_hit");
+        registry.remove_worker_from_trees("m", "http://w:8000");
+        assert_eq!(branch().await, "text_miss");
     }
 }
