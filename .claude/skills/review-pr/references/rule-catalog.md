@@ -1,8 +1,7 @@
 # ATOM PR rule catalog
 
-The team checklist behind `review-pr`. SKILL.md section 2 sends you here by PR
-type; the maintainer's lens (SKILL.md section 3) takes precedence where the two
-differ. Rule codes (A1, B3, ...) are internal labels — never put them in the
+The team checklist behind `review-pr`. The maintainer's lens (`maintainer-lens.md`
+section 3) takes precedence where the two differ. Rule codes (A1, B3, ...) are internal labels — never put them in the
 posted review.
 
 Severity labels: **[blocker]** wrong output, crash, OOM, hang; **[should fix]**
@@ -153,9 +152,9 @@ merged.)
 
 ### C — Hardcoded arch / dtype
 
-Pre-existing hardcodes are reported too, under SKILL.md section 4 with a
-disposition; "already on an unchanged line" decides how it is filed, not
-whether it is reported.
+Pre-existing hardcodes are reported too, at `sev` `pre-existing` (SKILL.md Step 8);
+"already on an unchanged line" decides how it is filed, not whether it is
+reported.
 
 **C1 Dtype hardcoded** [should fix]. `bf16`, `fp8_e8m0`, `float8_e4m3fn` fixed in
 a path that serves several configs (ATOM#1423 "not always bf16", ATOM#1458).

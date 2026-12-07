@@ -10,7 +10,6 @@ both are cited rather than replaced.
   procedure took the `SKILL.md` path. The `N1`-`N6` rules in `_rules_data.py` are
   distilled from its section 3: a reviewer reading the lens and one applying `N1`-`N6`
   are applying the same standard.
-  **Read this file to review a PR yourself.**
 - **`rule-catalog.md`** — the team rule catalog. `_rules_data.py` shares its A-G taxonomy and
   rule ids by descent; it carries rules the catalog does not, and not the `P1`-`P5`
   performance family, which had no ATOM citation.

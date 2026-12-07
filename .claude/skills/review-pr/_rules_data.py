@@ -154,19 +154,6 @@ not "clean"), and T4 was checked and came back with zero hits for those three na
 directories sampled for this assessment — "not found in sampled directories", not "absent
 from ATOM". Neither claim should be read as more than it is.
 
-**T5 ("accumulator precision loses tail-of-sum bits") was landed here, then removed.** It
-had no ATOM citation from the start — carried from aiter and labeled uncited, same as T6
-below — and P1's 26-PR distribution measurement (`p1-distribution.md`) found it fired 0/14
-times across every Triton-gated PR in the sample, the same zero-fire result as T8 before
-T8's trigger bug was found and fixed. Re-checked for real ATOM evidence before removal (a
-fix commit for an fp16/bf16 accumulator losing tail-of-sum precision, or a review comment
-naming that failure): none was found. A rule carried on the strength of "it fires in
-aiter" with no ATOM instance to show for it, and that still fires on nothing after a real
-measurement, cannot answer "which real ATOM change would this have caught" — so it was
-dropped rather than kept as a line that reads as coverage but isn't. If an ATOM instance
-of this defect turns up later, it should be re-added with that citation, not restored
-uncited.
-
 """,
     },
     {
@@ -582,16 +569,6 @@ Real example (aiter#4015): yzhou103: "AiterTensor::empty does not zero-initializ
 Real example (ATOM, commit `1e0e51644`, **open PR#2357, not yet merged**): `init_aiter_topK_meta_data` allocates one process-wide buffer and initializes only the shared-expert columns; the `top_k` routed columns — which hold expert *ids* that `moe_sorting` and the scatter/reduce kernel use to index expert-sized storage — were left on `torch.empty`, so a row the routing kernel doesn't write in a given step reads whatever the allocator last left there: an out-of-range index, not just a wrong number. Fixed by zeroing the buffer. Same shape as the aiter citation, on ATOM's own MoE routing path.
 → `🔴 [buffer] passed to atomic kernel not zero-initialized — use torch.zeros not torch.empty`
 
-**D2 ("new default path without rollback env-var") was landed here, then removed.** It had
-no ATOM citation from the start — inherited from a pre-pipeline checklist with no PR or
-commit behind it — and a targeted search (git log/PR search for a rollback-env-var
-discussion, a reverted default, or a review comment asking for one) found no ATOM instance.
-Unlike B1/C2/D4/E3 above, it does not clear the lower "sound preventive check borrowed from
-a well-evidenced sibling family" bar either — it has no aiter citation and no sibling rule
-with its own ATOM evidence to borrow plausibility from, just a one-line "is there an env var
-to revert?" question with no concrete trigger shape. Dropped rather than kept as a label with
-nothing under it. If an ATOM instance turns up later, re-add with that citation, not uncited.
-
 """,
     },
     {
@@ -887,9 +864,8 @@ that registry — the var is settable in production but absent from the one file
 grep to find out what it does or what it defaults to.
 Trigger: an added `os.getenv` / `os.environ` read under `atom/{model_ops,model_engine,models,
 spec_decode,mono}/`, for a variable that is not a well-known external one (`MASTER_*`, `CUDA_*`,
-`GITHUB_*`, `AITER_*`, …). Keyed on **path, not on an `ATOM_` prefix**: the first version of this
-rule required the name to start with `ATOM_` and so would not have fired on its own citation
-below, whose variables were `MONO_*`. A tunable that misses the naming convention as well as the
+`GITHUB_*`, `AITER_*`, …). Keyed on **path, not on an `ATOM_` prefix**: its citation's
+variables were `MONO_*`, and a tunable that misses the naming convention as well as the
 registry is the worse case, not the excluded one. Measured on `main`: 141 reads live under
 `atom/` outside `envs.py`, but only 40 are in engine code — the rest are benchmark and CI
 harness scripts, where reading the environment directly is correct. Hence the path gate.
@@ -900,10 +876,7 @@ switches from `os.environ`... outside `atom/utils/envs.py`." gbyu-amd, confirmin
 dismissing it: "the six `MONO_*` switches... stay readable from `os.environ` and absent from
 `envs.py` and `docs/environment_variables.md`, so they are settable in production while being
 undiscoverable there." Fixed by registering all six in `envs.py` with the same names and
-defaults. The switches were named `MONO_*`, not `ATOM_MONO_*` — the review thread's concern
-(registry bypass, undiscoverable default) is exactly P1's, but this rule's trigger, scoped to
-the `ATOM_` prefix because that is the only prefix `envs.py` itself claims, is narrower than
-what was actually flagged here.
+defaults.
 → `⚠️ [NAME] read via os.getenv/os.environ in [file] — move the definition into atom/utils/envs.py so it is discoverable`
 
 """,

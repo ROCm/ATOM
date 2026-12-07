@@ -7,7 +7,9 @@ describes.
 holds everything you read: `union.jsonl` (every finder's findings, each with its `id`),
 `prior.jsonl` (the last round's open findings; empty in round 1), `pr.diff`, `pr_meta.json`,
 `rules.txt` and `rules_expanded.txt`, `merge-target/` (the base-side worktree) and `head/`
-(the PR head file tree), plus `{{PROJ}}/REVIEW.md`.
+(the PR's changed files at its head; read any other head file with
+`git show <headRefOid>:<path>`, `headRefOid` from `pr_meta.json`), plus
+`{{PROJ}}/REVIEW.md`.
 
 **Do NOT read** anything else under the run's directory -- `findings.jsonl`, any
 `steps.json` or `card.json`, or another seat under `seats/`: those are the finders'

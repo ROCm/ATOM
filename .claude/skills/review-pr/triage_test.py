@@ -45,7 +45,7 @@ def hostile(tmp_path):
         f"BASE_SHA={meta['baseRefOid']}\nHEAD_SHA={meta['headRefOid']}\n"
         f". {HERE / '_fetch_lib.sh'}\nattr_source\napplies_check > /dev/null\n"
         "triage_artifacts > /dev/null\nhead_images\n"
-        f"python3 {HERE / '_atom_triage.py'} validation $WORK/scope.json"
+        f"python3 {HERE / 'triage.py'} validation $WORK/scope.json"
         " $WORK/validation_requirement.json > $WORK/validation.txt\n"
     )
 

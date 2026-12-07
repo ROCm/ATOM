@@ -22,6 +22,8 @@ like in each part of ATOM, how a finding is written, and which paths to skip. Ru
 family K (`_rules_data.py`) turns each of its lines into a place to look; CLAUDE.md and `docs/` say how ATOM
 works.
 
+The scripts need Python 3.10 or later as `python3`.
+
 ```bash
 WORK=$(mktemp -d "${TMPDIR:-/tmp}/review-pr-XXXXXX")
 REVIEW_WORK="$WORK" .claude/skills/review-pr/fetch.sh "$PR"   # writes into $WORK
@@ -93,31 +95,25 @@ approval), is a round or resets one. The last round's open findings are in
 ## Step 2 — Semantic Understanding (answer before rules)
 
 **Write the five answers into `$FINDER/steps.json`'s `"answers"`, keys `"Q1"` … `"Q5"`,
-one line each.** `_panel.py union` will not take your findings without them — an
-inline `_Answer:_` blank left nothing behind, so a review that skipped this step read
-as identical to one that did it. (`steps.json` is there before you start, with every key
+one line each.** `_panel.py union` will not take your findings without them.
+(`steps.json` is there before you start, with every key
 and entry `union` asks for, empty: fill each in place, and keep every key.)
 
 **Q1 — What specifically changed computationally?**
 Not "improves MLA" — which kernel path, what data flow, what formula?
-_Answer:_
 
 **Q2 — Hardware + model scope: which arch(es), which model family/families?**
 gfx942 / gfx950? DeepSeek V3 / V3-0324 / Kimi K2.5 / GPT-OSS / GLM? TP config?
-_Answer:_
 
 **Q3 — Does this introduce or modify aiter op usage?**
 New `from aiter import X`? New kwargs on existing aiter calls? Removed aiter calls?
-_Answer:_
 
 **Q4 — Performance claim: what is the mechanism?**
 Not "faster" — WHY? (fewer kernel launches, fused allreduce+norm, better tiling?)
-_Answer:_
 
 **Q5 — Does the description explain WHY or only WHAT?**
 "Enable ar+norm+quant fusion" = surface. "Eliminates 2 intermediate HBM round-trips between
 allreduce, rmsnorm, and quant by calling the aiter fused kernel" = understanding.
-_Answer:_
 
 ---
 
@@ -356,7 +352,9 @@ their findings and numbers them in `$WORK/union.jsonl`, beside the
 last round's open findings (`"prior": true`, as that round carried them), which the
 readers decide alike: SURVIVED keeps one open, KILLED closes it. For each
 reader, `_panel.py seat "$WORK" reader-<k>` makes its own directory (the union, the
-diff, the PR, the rules, `prior.jsonl` and the two trees, nothing of yours); spawn the
+diff, the PR, the rules, `prior.jsonl`, `merge-target/` and `head/`, nothing of yours;
+`head/` holds the PR's changed files at its head, and any other head file is read with
+`git show <headRefOid>:<path>`); spawn the
 readers at once, each given only `prompts/refuter.md` as `render.sh refuter <its seat>`
 renders it, the reader named by its seat. Each writes `ballot.jsonl` in its seat, one `{"id",
 "vote": "SURVIVED"|"KILLED", "why"}` a finding, adding `"sev"` when it ranks the
@@ -375,8 +373,8 @@ reader nothing is posted.
 card.** `card.json` is `{"what": "<one sentence for a reviewer who has not read the
 diff>", "validation": "<the line after the colon>"}`. `findings.jsonl` is one JSON
 object a finding (`_panel.py` lists the fields): `file` (a path, or `PR title` / `PR
-body`), `side` (`head`, or `base` for a K3 caller only the base tip has: linked there,
-never inline; no other class is on the base), `line` (a line of that file
+body`), `side` (`head`, or `base` for a K3 caller only the base tip has; no other
+class is on the base), `line` (a line of that file
 in that tree, or null; null for PR text), `sev` (`red`,
 `warn`, `nit`, `pre-existing`), `class` (a `rules.txt` id), `problem` (what is wrong and
 its impact), `action`, `refutation` (Step 7.6), and Step 1a's `missed` / `via`.
@@ -431,25 +429,29 @@ vote, not intent.
 - `validation` is mandatory, one line; it renders as `Validation: <validation>`. Never
   omit it: silence on it reads as clearance.
 
-The card as `_panel.py` renders it (`verdict.json` holds the same, as data):
+The card as `_panel.py` renders it (`verdict.json` holds the same, as data); every
+text a model or the PR wrote is one code span:
 ```
-Review: [✅ LGTM — 0 Important, 0 Nit, nothing to fix | ⚠️ NEEDS WORK — <n> Important, <m> Nit | 🔴 BLOCK — <n> Important, <m> Nit | ⏸ NOT VERIFIED — <k> finding(s) held back, none posted][; <j> still open from an earlier round, each counted by its severity]
+Review: [✅ LGTM — 0 Important, 0 Nit, nothing to fix | ⚠️ NEEDS WORK — <n> Important, <m> Nit | 🔴 BLOCK — <n> Important, <m> Nit | ⏸ NOT VERIFIED — [<k> finding(s) held back][, <r> rejected, unchecked], none posted][; <j> still open from an earlier round, each counted by its severity][; <h> more held back]
 
-**[what]**
+**`[what]`**
 
 Coverage: [rules.json's coverage verdict]
 Scope: [the scope gate's, with the round and the range it read]
-Validation: [<the run you read> — <where: CI job and run id at this head, or the PR's posted numbers> | N/A — no runtime surface changed | NOT RUN — <reason>]
-Panel: [finders, verifier seats, and how many findings were posted, killed, held back]
+Validation: `[<the run you read> — <where: CI job and run id at this head, or the PR's posted numbers> | N/A — no runtime surface changed | NOT RUN — <reason>]`
+Panel: <f> finder(s)[ (`no PR file list, so no file-scope or tier check`)][, <r> rejected, unchecked (<finder>:<line or rule>, ...)]; <v> of <s> verifier seat(s) voted (<seats>), <q> needed; <n> found, <p> posted, <k> killed, <h> held back[, folded, restated, below-Important and over-the-Nit-cap counts][; <o> open from the last round: ... still open, ... closed, ... undecided (kept open)]
+[Round <N>: an Important finding is still open after <N-1> rounds -- reconsider the approach rather than patch it again.]
 
-🔴 `file:line` [problem] [action] [r<round>.<finder>.<n>]
+🔴 `file:line`[ (base tip)] `[problem]` `[action]`[ (old code, missed in an earlier round)] [`r<round>.<k>.<n>`]
 
 **Still open from an earlier round:**
-⚠️ `file:line` [problem, as that round posted it] [r<round>.<finder>.<n>]
+⚠️ `file:line` `[problem, as that round carried it]` [`<its id>`]
 
 **Closed this round:**
-🔴 `file:line` [problem, as that round posted it] [r<round>.<finder>.<n>] — [the closing reader's why]
+🔴 `file:line` `[problem, as that round carried it]` [`<its id>`] — `[the closing reader's why]`
 ```
+A finding's id is `r<round>.<k>.<n>`: `<k>` the finder's place among `union`'s
+arguments, `<n>` the finding's line in that finder's `findings.jsonl`.
 
 **You run nothing: no build, no test, no benchmark.** The evidence is a run someone else
 made that you READ — a CI job at this head (K5), or the numbers the PR posts. Pick

@@ -2,8 +2,8 @@
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
 # Copyright (c) 2026 ATOM Project Contributors
 """ATOM's additions to triage.py, which calls them, and the
-validation triage fetch.sh runs (`python3 _atom_triage.py validation ...`): whether the PR
-needs runtime evidence, and the one test target a validator would run.
+validation triage fetch.sh runs (`triage.py validation ...`): whether the PR needs
+runtime evidence, and the one test target a validator would run.
 
 One classifier, `kind(path)`: its type (prose, test, build or product), its areas
 (AREAS: the directories and names a family is keyed on) and its top-level directory.
@@ -30,14 +30,14 @@ test target); nothing else classifies a path.
 K1 to K10 go to every PR, a prose-only one too; the reviewer decides whether each one
 applies.
 triage.py's FAMILIES table says which rules each family carries and which kinds of path
--- and, for the few keyed on an import, which top-level package `ast` finds -- derive it
-this module says what kind each path is,
-decides rules.txt's `depth:` line from the areas and facts alone (DEEP_AREAS,
-DEEP_FACTS), never from which families fired, and writes the same facts as rules.json.
+-- and, for the few keyed on an import, which top-level package `ast` finds -- derive
+it. This module says what kind each path is, decides rules.txt's `depth:` line from the
+areas and facts alone (DEEP_AREAS, DEEP_FACTS), never from which families fired, writes
+the same facts as rules.json (write_facts), and decides whether the PR needs runtime
+evidence (validation, which `triage.py validation` writes out).
 """
 
 import fnmatch
-import json
 import pathlib
 import re
 import sys
@@ -437,23 +437,3 @@ def validation(files):
             "CSV or a codegen manifest is read and looked up, never executed. Establish which."
         )
     return facts, lines
-
-
-def main(argv):
-    """validation <scope.json> <out json>."""
-    if len(argv) != 3 or argv[0] != "validation":
-        print(main.__doc__, file=sys.stderr)
-        return 2
-    _panel.git_stdio()
-    scope_path, out_path = argv[1:]
-    files = json.loads(pathlib.Path(scope_path).read_text(encoding="utf-8")).get(
-        "files"
-    )
-    facts, lines = validation(files)
-    _panel.write_json(out_path, facts)
-    print("\n".join(lines))
-    return 0
-
-
-if __name__ == "__main__":
-    sys.exit(main(sys.argv[1:]))

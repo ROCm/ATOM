@@ -732,7 +732,17 @@ def render_symbols(scope, applies):
 
 USAGE = """usage: triage.py rules <rules.json> <scope.json>
        triage.py symbols <scope.json> <applies.json>
-       triage.py expand <rules.json>"""
+       triage.py expand <rules.json>
+       triage.py validation <scope.json> <validation_requirement.json>"""
+
+
+def validation_mode(scope_path, out_path):
+    """validation_requirement.json, and validation.txt's lines on stdout, from
+    scope.json's files as read_scope checked them (_atom_triage.validation)."""
+    facts, lines = _atom_triage.validation(read_scope(scope_path)["files"])
+    _panel.write_json(out_path, facts)
+    print("\n".join(lines))
+    return 0
 
 
 def rules_mode(facts, scope_path):
@@ -811,6 +821,8 @@ def main(argv):
         return rules_mode(*argv[1:])
     if len(argv) == 2 and argv[0] == "expand":
         return expand_mode(argv[1])
+    if len(argv) == 3 and argv[0] == "validation":
+        return validation_mode(*argv[1:])
     if len(argv) == 3 and argv[0] == "symbols":
         scope, applies = (
             json.loads(pathlib.Path(a).read_text(encoding="utf-8")) for a in argv[1:]
