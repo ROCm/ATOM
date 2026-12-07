@@ -592,8 +592,10 @@ Rejected:
 - ATOMesh copies it into P's body. P's chat path puts it into the
   request's `multimodal_data`, which the scheduler already carries to the
   runner for prefill. A body without it behaves as today.
-- ATOMesh removes any client-supplied `ec_transfer_params` before P, and
-  removes E's before D, so only E's output reaches P.
+- ATOMesh removes any client-supplied `ec_transfer_params` where a PD body
+  enters (`drop_client_encode_output`, in `InferenceEnvelope` and the
+  ext-proc executor), and `AtomAdapter::inject_decode_fields` removes E's
+  before D, so only E's output reaches P.
 - P takes `ec_transfer_params` only when started with
   `--accept-ec-transfer-params`, and drops them otherwise. A handle names
   memory P reads on the strength of the request alone, so the flag belongs
@@ -643,11 +645,12 @@ mode.** *#3408 (declaration), #3409 (dispatch).*
   `RoutingMode::PrefillDecode`'s `encode: EncodeConfig`. Config validation
   refuses them unless the connection mode is HTTP and the backend is atom,
   whose PD router is the only one that sends to them.
-- For a chat request with media and at least one available encode worker,
-  the PD router selects one under the encode policy and posts it the body,
-  non-streaming, before P (`http_pd_router.rs: attach_encode_output`). It
-  then runs the existing P-to-D relay with `ec_transfer_params` added to
-  P's body.
+- For a chat request with media, the planner selects an encode worker
+  under the encode policy (`PdPlanner::plan_encode`, beside `plan`: E runs
+  once a request, `plan` on every P/D retry). The PD router posts it the
+  body `AtomAdapter::encode_request` builds, non-streaming, before P, then
+  runs the existing P-to-D relay with E's `ec_transfer_params` added to P's
+  body (`AtomAdapter::inject_encode_output`).
 - Without `--encode-policy` the encode policy is the main one, as for P
   and D. Under `cache_aware` that gives E prefix affinity, which buys
   nothing: E runs the vision encoder on every request
@@ -655,9 +658,11 @@ mode.** *#3408 (declaration), #3409 (dispatch).*
   The balance thresholds bound the skew it adds, so the affinity is
   harmless but unintended. A deployment should set `--encode-policy`
   to `round_robin`, or to `power_of_two` with two or more encode workers.
-- Text requests, and deployments without `--encode`, take today's path.
+- Text requests take today's path, and so does a deployment without
+  `--encode`: `plan_encode` answers `None`, and nothing is counted.
 - `IngressRouting::candidates` never admits an encode worker as a request
-  target.
+  target; `IngressRouting::planner` adds the encode workers for
+  `plan_encode` alone.
 - Basis: `atom/mesh/src/core/worker.rs: WorkerType`, `cliargs.rs`,
   `config/validation.rs: validate_encode`,
   `core/steps/worker/local/create_worker.rs`, `routers/ingress.rs`,
@@ -671,8 +676,10 @@ mode.** *#3408 (declaration), #3409 (dispatch).*
 **D16. An E failure falls back to PD.** *#3409.* With no available encode
 worker, a failed selection, an E error, a non-success status, a timeout
 (`--encode-timeout-secs`, default 30) or an answer without an
-`ec_transfer_params` object, ATOMesh logs a warning and sends the request
-to P without `ec_transfer_params`, and P encodes.
+`ec_transfer_params` object, ATOMesh logs a warning, counts it in
+`mesh_encode_fallbacks_total` by reason (`no_worker`, `error`, `timeout`,
+`no_params`), and sends the request to P without `ec_transfer_params`, and
+P encodes.
 - Basis: D12 keeps P's tower loaded. This is the easier choice to reverse.
 - Rejected: fail the request. That turns an E outage into client errors,
   although P can serve the request.
@@ -707,7 +714,9 @@ topology; no code of its own.*
 - The cell `minimax-m31-flash-mxfp4-agg-tp4-mmmu` serves the recipe's
   aggregated TP4 ATOM OpenAI server, without ATOMesh, from
   `atomesh-benchmark.yaml`, and scores MMMU through chat completions,
-  with a threshold of 0.77. Only a manual dispatch runs it.
+  with a threshold of 0.76: 2 x the single-run standard error (0.0135,
+  n 900) below the mean of three runs, 0.792. Only a manual dispatch runs
+  it.
 - ATOM standalone (`USE_ATOMESH_ENTRYPOINTS=1`) serves no image request:
   since #3698 its Rust frontend refuses one with a 400.
 - An eval-only cell may run MMMU and name its metric, model arguments and
