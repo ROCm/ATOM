@@ -14,9 +14,10 @@ one review. This is what the runner must provide.
 3. The repo secret `ATOM_BOT_TOKEN` (a token of the bot account with `public_repo`) and
    the repo variable `ATOM_BOT_LOGIN` naming that account (default `aiter-bot`).
    `_publish.py` asks GitHub whose token it holds and posts nothing unless it is that
-   login's. Without the secret, the publish step's `gh` uses the runner's own `gh` login
-   (section 3), which must then be the bot's.
-4. Anyone in `authorized.txt` (or the repo variable `ATOM_REVIEW_AUTHORIZED`, a
+   login's.
+4. The repo secret `CLAUDE_CODE_OAUTH_TOKEN` (from `claude setup-token`): the workflow
+   hands it to the Review step alone, so the runner keeps no credential at rest.
+5. Anyone in `authorized.txt` (or the repo variable `ATOM_REVIEW_AUTHORIZED`, a
    comma-separated list that replaces it) comments `atom-bot review` at the start of a
    line. Quoted (`>`) lines do not trigger. Commenting again after a push reviews the new
    head; a head the bot already reviewed is skipped.
@@ -45,13 +46,14 @@ The runner injects `<runner-dir>/.env` into every job. It holds machine facts on
 
 ```bash
 TMPDIR=<runner-dir>/tmp
-GH_CONFIG_DIR=<runner-dir>/gh-config
 PATH=/usr/local/bin:/usr/bin:/bin
 ATOM_REVIEW_AGENT=claude                      # the headless Claude Code entrypoint
-CLAUDE_CODE_OAUTH_TOKEN=<from claude setup-token>   # or ANTHROPIC_API_KEY
 # ANTHROPIC_BASE_URL=<endpoint>               # only when not Claude Code's default
 # ATOM_REVIEW_REFUTER_AGENT=<entrypoint>      # optional: the verifier, another model family
 ```
+
+No credential goes in `.env`: the Claude one is the repo secret (section 0), and a
+`CLAUDE_CODE_OAUTH_TOKEN` left there from an older setup is to be removed.
 
 `ATOM_REVIEW_REFUTER_AGENT` must be one executable (the agent arguments are appended to
 it); a command that needs flags of its own is a one-line wrapper
@@ -65,7 +67,11 @@ An agent's shell is Claude Code's built-in read-only set alone (read-only `git`,
 `grep`, ...; a write- or exec-capable form prompts, and `dontAsk` denies it): Claude Code
 docs, Configure permissions, "Read-only commands". The agents read only the repo's own
 settings (`--setting-sources project`), so an allow rule in the runner account's
-`~/.claude/settings.json` does not reach them.
+`~/.claude/settings.json` does not reach them, and `--settings` over them turns every
+hook off and sets `permissions.blockReadsOutsideWorkingDirectories`: neither the file
+tools nor those commands read outside the checkout, the agent's own directory and the
+trees it reads (`_run_lib.sh` agent_args; Claude Code 2.1.257 or later). An agent's
+environment holds no `GH_TOKEN`, `GITHUB_TOKEN` or `GH_CONFIG_DIR`.
 
 The runner needs git 2.41 or later (`merge-tree --write-tree`, `--attr-source`), `gh`
 2.48 or later (`api --slurp`), python 3.10 or later and the `claude` CLI.
@@ -73,13 +79,9 @@ The runner needs git 2.41 or later (`merge-tree --write-tree`, `--attr-source`),
 ## 3. gh
 
 The review step's `gh` uses the job's read-only token (`GH_TOKEN: github.token`) to read
-the PR and its CI runs; the agents run without any GitHub token. For a hand run, log
-`gh` in under the runner's `GH_CONFIG_DIR`:
-
-```bash
-GH_CONFIG_DIR=<runner-dir>/gh-config gh auth login --with-token < <token-file>
-GH_CONFIG_DIR=<runner-dir>/gh-config gh api repos/ROCm/ATOM --jq .full_name   # ROCm/ATOM
-```
+the PR and its CI runs, and the publish and report steps the bot's secret. The runner
+keeps no `gh` login and no GitHub token; the agents run without any. For a hand run
+(section 5), export a read-only token as `GH_TOKEN` in that shell alone.
 
 ## 4. Keep it running (host only)
 
@@ -100,8 +102,8 @@ and a job with no runner just stays `queued`.
 As the runner's user, with its `.env` loaded:
 
 ```bash
+export CLAUDE_CODE_OAUTH_TOKEN=<the secret's value> GH_TOKEN=<a read-only token>
 claude -p 'Reply with the single word: ok'      # the agent answers
-gh auth status                                   # gh is logged in
 bash .claude/skills/review-pr/run_one.sh <an open PR>   # a full review, not posted
 python3 .claude/skills/review-pr/_publish.py <that PR>  # the dry run: what would post
 ```

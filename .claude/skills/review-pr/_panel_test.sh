@@ -29,17 +29,21 @@ import json, os, pathlib, subprocess, sys, time
 here = pathlib.Path(__file__).resolve().parent
 scen = (here / "scen").read_text().strip()
 # Every call is an agent command, run as _run_lib.sh's agent_args says: its tools, MCP
-# denied, dontAsk (no permission bypass), read access to its own directory and the read
-# trees, and exactly three allow rules: Edit under its own directory, GitHub's API
-# through WebFetch, and union on its own directory as one exact command. Anything else
-# fails it, and the case.
+# denied, dontAsk (no permission bypass), no hook and no read outside its working
+# directories, read access to its own directory and the read trees, and exactly three
+# allow rules: Edit under its own directory, GitHub's API through WebFetch, and union on
+# its own directory as one exact command; no GitHub token or gh config directory in its
+# environment. Anything else fails it, and the case.
 args = sys.argv[1:-1]
-own = args[9] if len(args) > 9 else ""
+own = args[11] if len(args) > 11 else ""
+settings = {"disableAllHooks": True, "permissions": {"blockReadsOutsideWorkingDirectories": True}}
 union = f'Bash(python3 {os.getcwd()}/.claude/skills/review-pr/_panel.py union {own} "" {own})'
 if ("--dangerously-skip-permissions" in sys.argv or "bypassPermissions" in sys.argv
-        or args[:10] != ["--tools", "Read,Grep,Glob,Edit,Write,Bash,WebFetch", "--disallowedTools",
+        or args[:12] != ["--tools", "Read,Grep,Glob,Edit,Write,Bash,WebFetch", "--disallowedTools",
                          "mcp__*", "--permission-mode", "dontAsk", "--setting-sources", "project",
-                         "--add-dir", own]
+                         "--settings", args[9], "--add-dir", own]
+        or json.loads(args[9]) != settings
+        or {"GH_TOKEN", "GITHUB_TOKEN", "GH_CONFIG_DIR"} & set(os.environ)
         or "--allowedTools" not in args
         or args[args.index("--allowedTools"):] != ["--allowedTools", f"Edit(/{own}/**)",
                                                    "WebFetch(domain:api.github.com)", union, "-p"]
@@ -116,7 +120,9 @@ panel() {  # <scenario> [env...] -> the card's Review and Panel lines, or the fa
     echo 'if [ -f "$W/verdict.json" ]; then python3 -c "import json,sys; v=json.load(open(sys.argv[1])); print(v[\"review\"]); print(v[\"notes\"][0])" "$W/verdict.json"; fi'
     echo 'grep -l "::error title=forged" "$W"/.agents/*/*.log >/dev/null 2>&1 && echo "agent output: in its log"'
   } > "$T/region.sh"
-  env ANTHROPIC_BASE_URL=http://localhost:9 "${@:2}" bash "$T/region.sh" 2>&1
+  # The job's environment holds a GitHub token and a gh config directory: no agent gets them.
+  env ANTHROPIC_BASE_URL=http://localhost:9 GH_TOKEN=t GITHUB_TOKEN=t GH_CONFIG_DIR="$T" \
+    "${@:2}" bash "$T/region.sh" 2>&1
 }
 want() {  # <name> <output> <fixed string>
   if printf '%s\n' "$2" | grep -qF -- "$3"; then :; else

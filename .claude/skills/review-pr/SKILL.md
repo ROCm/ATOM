@@ -390,9 +390,9 @@ whole (GitHub's file list, git's diff and your `pr.diff` agree at the head).
 
 **Who is trusted.** By hand, this is your Claude Code session; the gate checks types,
 places and the vote, not intent. The bot (`run_one.sh`) runs every finder and reader
-with Claude Code's own permissions (`_run_lib.sh` `agent_args`): it reads code, runs
-Claude Code's read-only commands, fetches GitHub's public API, and edits its own
-directory alone.
+with Claude Code's own permissions (`_run_lib.sh` `agent_args`): it reads code within
+its working directories alone, runs Claude Code's read-only commands, fetches GitHub's
+public API, and edits its own directory alone; no hook runs.
 
 **Output rules (strictly enforced):**
 - Run Steps 1–7 internally. Do NOT narrate steps, do NOT show checklists, do NOT show which rules fired.

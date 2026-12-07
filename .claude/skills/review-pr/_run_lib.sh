@@ -19,6 +19,11 @@
 # writes its own output files.
 AGENT_TOOLS="Read,Grep,Glob,Edit,Write,Bash,WebFetch"
 AGENT_GITHUB="WebFetch(domain:api.github.com)"
+# What Claude Code enforces for every agent, above the repo's own settings (--settings):
+# no hook runs (the repo's lint hook writes where ruff's config says), and the file tools
+# and the read-only shell commands refuse a path outside its working directories (PROJ,
+# its own directory, the read trees), so the runner's files are not its to read.
+AGENT_SETTINGS='{"disableAllHooks":true,"permissions":{"blockReadsOutsideWorkingDirectories":true}}'
 
 # A cancelled run or the job's timeout-minutes (INT, then TERM, to the step's pid, which
 # is run_one.sh's): every background job and the agent it runs end with it.
@@ -48,8 +53,8 @@ run_traps() {
 # AGENT_ARGS, what every agent command carries after its entrypoint, the prompt after it
 # (run_panel's finder and verifier): headless (-p) in dontAsk mode, so a
 # call no rule allows is denied, never run; only the repo's own settings read
-# (--setting-sources project), so no rule from the runner account's settings is added;
-# AGENT_TOOLS alone, MCP denied by name;
+# (--setting-sources project), so no rule from the runner account's settings is added,
+# and AGENT_SETTINGS over them; AGENT_TOOLS alone, MCP denied by name;
 # read access to <own dir> and the <read tree>s besides its working directory
 # (--add-dir); and the allow rules: Edit (which covers Write) under <own dir>, the one
 # place it writes, AGENT_GITHUB, and the finder's own check (`_panel.py union` on its own
@@ -59,16 +64,18 @@ agent_args() {  # <own dir> [<read tree>...]
   local allow=("Edit(/$1/**)" "$AGENT_GITHUB"
                "Bash(python3 ${PROJ:-$PWD}/.claude/skills/review-pr/_panel.py union $1 \"\" $1)")
   AGENT_ARGS=(--tools "$AGENT_TOOLS" --disallowedTools 'mcp__*' --permission-mode dontAsk
-              --setting-sources project --add-dir "$@" --allowedTools "${allow[@]}" -p)
+              --setting-sources project --settings "$AGENT_SETTINGS"
+              --add-dir "$@" --allowedTools "${allow[@]}" -p)
 }
 
-# <cmd...> as an agent runs: in PROJ (the checkout), within <seconds>, with no GitHub token in
-# its environment (the agents read GitHub's public API alone). Its exit code; 124 when
+# <cmd...> as an agent runs: in PROJ (the checkout), within <seconds>, with no GitHub token
+# and no gh config directory in its environment (the agents read GitHub's public API
+# alone). Its exit code; 124 when
 # the time ran out. In the background and waited for, so a signal to run_one.sh is taken
 # at once (_on_signal ends it).
 agent_run() {  # <seconds> <log> <cmd...>
   local secs="$1" log="$2" rc=0; shift 2
-  (cd "$PROJ" && exec env -u GH_TOKEN -u GITHUB_TOKEN timeout "$secs" "$@") > "$log" 2>&1 &
+  (cd "$PROJ" && exec env -u GH_TOKEN -u GITHUB_TOKEN -u GH_CONFIG_DIR timeout "$secs" "$@") > "$log" 2>&1 &
   wait $! || rc=$?
   return "$rc"
 }

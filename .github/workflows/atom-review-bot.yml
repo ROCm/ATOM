@@ -126,6 +126,9 @@ jobs:
           # fetch.sh's gh: github.token, read-only by the permissions block above, never
           # ATOM_BOT_TOKEN. The agents run without it (_run_lib.sh agent_run).
           GH_TOKEN: ${{ github.token }}
+          # The agents' Claude credential, in this step alone: nothing on the runner holds
+          # it, and a fork PR's workflow gets no secret.
+          CLAUDE_CODE_OAUTH_TOKEN: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
         # exec: a cancelled or timed-out job's runner signals the step's own pid (INT, then
         # TERM), which is then run_one.sh's, and it ends its agents (_on_signal).
         run: exec bash "${{ steps.rl.outputs.dir }}/run_one.sh" "$PR" "$GITHUB_REPOSITORY"
