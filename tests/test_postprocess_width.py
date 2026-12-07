@@ -81,6 +81,7 @@ def _runner(seen):
     runner._routed_experts_capturer = None
     runner.rank = 0
     runner._served = None
+    runner._settle_outputs = None
     runner.structured_output = None
 
     def _sampler(logits, temperatures, top_ks, top_ps, all_greedy, **kw):
@@ -357,6 +358,7 @@ def _lm_head_runner(monkeypatch, gives, lossless):
     )
     runner = object.__new__(mod.ModelRunner)
     runner._served = None
+    runner._settle_outputs = None
     runner.model = types.SimpleNamespace(compute_logits=lambda hidden: "logits")
     asked = []
     runner.verify_head = types.SimpleNamespace(
@@ -395,6 +397,7 @@ def test_the_lm_head_takes_the_logits_where_the_verify_head_gives_none(
 def test_a_step_the_model_ran_whole_has_no_lm_head(monkeypatch):
     runner, asked = _lm_head_runner(monkeypatch, "ids", False)
     runner._served = object()
+    runner._settle_outputs = None
     assert runner.run_lm_head(_batch(2), torch.zeros(6, 4), True) == mod.LmHeadOutput(
         None, None
     )
@@ -620,6 +623,7 @@ def test_a_producer_skips_propose_on_either_output_path(
     monkeypatch.setattr(mod, "sp_is_enabled", lambda: False)
     runner = _runner({})
     runner._served = None
+    runner._settle_outputs = None
     runner.forward_done_event = types.SimpleNamespace(record=lambda stream=None: None)
     runner.drafter = types.SimpleNamespace(
         context_kv_only=producer, prepare_inputs=torch.arange
@@ -659,3 +663,56 @@ def test_a_producer_skips_propose_on_either_output_path(
         assert len(sent) == 1
         assert out.num_rejected.tolist() == [1, 2]
         assert runner.tokenID_processor.prev_token_ids.shape == (2,)
+
+
+def _handed_out(monkeypatch, settle, deferred):
+    """Run the no-spec postprocess with ``settle`` as the model's check; return what happened, in order."""
+    order = []
+    monkeypatch.setattr(
+        mod,
+        "get_forward_context",
+        lambda: types.SimpleNamespace(spec_decode_metadata=None),
+    )
+    monkeypatch.setattr(
+        mod, "get_tp_group", lambda: types.SimpleNamespace(world_size=1)
+    )
+    runner = _runner({})
+    runner.tokenID_processor.is_deferred_out = deferred
+
+    def _settle(flag):
+        order.append(("settle", flag))
+        settle(flag)
+
+    def _prepare(*a, **k):
+        order.append("handed out")
+        return {}, {}
+
+    runner._settle_outputs = _settle
+    runner.tokenID_processor.prepare_sampled_ids = _prepare
+    try:
+        runner.postprocess(
+            batch=_batch(2),
+            lm_head_output=mod.LmHeadOutput(None, torch.zeros(2, 8)),
+            temperatures=torch.ones(2),
+            top_ks=None,
+            top_ps=None,
+            all_greedy=False,
+            hidden_states=None,
+        )
+    except RuntimeError as e:
+        order.append(f"raised {e}")
+    return order
+
+
+@pytest.mark.parametrize("deferred", [True, False])
+def test_the_model_checks_its_step_before_ids_are_handed_out(monkeypatch, deferred):
+    order = _handed_out(monkeypatch, lambda flag: None, deferred)
+    assert order == [("settle", deferred), "handed out"]
+
+
+def test_a_step_the_model_rejects_hands_nothing_out(monkeypatch):
+    def reject(flag):
+        raise RuntimeError("timed out")
+
+    order = _handed_out(monkeypatch, reject, True)
+    assert order == [("settle", True), "raised timed out"]

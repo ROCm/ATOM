@@ -137,6 +137,7 @@ def _postprocess_runner(ids, grammar):
     runner._return_routed_experts = False
     runner._routed_experts_capturer = None
     runner._served = None
+    runner._settle_outputs = None
     # the head: the hidden states are the logits
     runner.model = SimpleNamespace(compute_logits=lambda hidden: hidden)
     runner.structured_output = grammar

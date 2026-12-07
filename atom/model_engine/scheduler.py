@@ -3330,8 +3330,7 @@ class Scheduler:
                     # Partial reset by design: the KV/claim spans are left
                     # as-is, matching the pre-record code -- not a full
                     # `reset_joint`.
-                    seq.offload_joint.boundary_tokens = 0
-                    seq.offload_joint.boundary_hash = -1
+                    seq.offload_joint.drop_boundary()
                     seq.offload_joint.hbm_hit_tokens = 0
 
             if seq.offload_joint.load_hash != -1:
@@ -3446,10 +3445,12 @@ class Scheduler:
                 # out by the KV write stream they now share a pool with -- and
                 # that is a diagnosis the fork-era split could not make.
                 logger.info(
-                    "joint kv: boundaries=%d (state_hbm=%d state_tier=%d) | %s",
+                    "joint kv: boundaries=%d (state_hbm=%d state_tier=%d "
+                    "state_rebuilt=%d) | %s",
                     chosen,
                     self.block_manager.state_hbm_boundaries,
                     self.block_manager.state_tier_boundaries,
+                    self.block_manager.state_rebuilt_boundaries,
                     " ".join(f"{k}={v}" for k, v in sorted(skips.items())),
                 )
 
@@ -3842,8 +3843,7 @@ class Scheduler:
             seq.num_cached_tokens = 0
             seq.offload_joint.load_hash = -1
             # Partial reset by design: the KV/claim spans are left as-is.
-            seq.offload_joint.boundary_tokens = 0
-            seq.offload_joint.boundary_hash = -1
+            seq.offload_joint.drop_boundary()
             seq.offload_joint.hbm_hit_tokens = 0
             if not disowned:
                 # Cannot back private copies; drop the whole table so the
@@ -4058,6 +4058,9 @@ class Scheduler:
         # Partial reset by design: the KV/claim spans are left as-is, as the
         # pre-record code did -- not a full `reset_joint`.
         seq.offload_joint.load_hash = -1
+        # The boundary only: a rebuilt state's floor stays until the next
+        # `reset_joint` or deallocate (`OffloadJointRecord.state_floor`), and
+        # decides nothing once the prefill is past it.
         seq.offload_joint.boundary_tokens = 0
         seq.offload_joint.boundary_hash = -1
 

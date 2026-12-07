@@ -19,8 +19,10 @@ from transformers import AutoConfig, GenerationConfig, PretrainedConfig
 
 from atom.kv_transfer.disaggregation.factory import KVConnectorFactory
 from atom.kv_transfer.disaggregation.multi.multi_connector import validate_multi_config
+from atom.model_engine import per_request_state
 from atom.model_engine.capabilities import pcp_group_size_of
 from atom.model_engine.mixed_budget import prefill_floor
+from atom.model_engine.per_request_state import StateRebuild
 from atom.model_engine.prefill_delayer import PREFILL_ADMIT_POLICIES
 from atom.model_loader.weight_utils import (
     checkpoint_layer_key,
@@ -2430,6 +2432,12 @@ class Config:
     # such a hit is not taken. Set by the model, not a flag: DeepSeek-V4's
     # window receptive field under ATOM_DSV4_STATE_REPLAY (`deepseek_v4_replay`).
     state_replay_tokens: int = 0
+    # How a prefill rebuilds the per-request state on a fresh slot, so a resume
+    # needs no checkpoint behind it (`BlockManager._joint_kv_boundary`); None
+    # where it cannot. Declared by the state's provider, not a flag
+    # (`per_request_state.state_rebuild`): the ring of a DSpark draft window
+    # kept as per-request state.
+    state_rebuild: StateRebuild | None = None
     # DeepSeek-V4.1 encoder SWA bounded replay: a prefix hit keeps no state
     # checkpoint and rebuilds it by recomputing the window rows below the hit
     # (`--encoder-swa-bounded-replay`). On by default;
@@ -3631,6 +3639,8 @@ class Config:
             )
 
             self.state_replay_tokens = state_replay_tokens(self)
+
+        self.state_rebuild = per_request_state.state_rebuild(self)
 
         self._validate_mixed_prefill_decode()
 
