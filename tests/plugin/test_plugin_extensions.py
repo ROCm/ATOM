@@ -143,6 +143,25 @@ def test_rtpllm_prepare_model_loads_extensions_before_arch_lookup(monkeypatch):
     assert called == ["loaded"]
 
 
+def test_legacy_prepare_model_scopes_sglang_compile_cache(monkeypatch, tmp_path):
+    from atom.plugin import prepare as plugin_prepare
+
+    base = str(tmp_path / "inductor")
+    monkeypatch.setenv("TORCHINDUCTOR_CACHE_DIR", base)
+    _installed(
+        monkeypatch,
+        _point("sgl_ext", lambda: extensions.set_compile_cache_factor("sgl_ext", "r1")),
+    )
+    monkeypatch.setenv("ATOM_EXTENSIONS", "sgl_ext")
+
+    # Fails later when translating the dummy config, after scoping TORCHINDUCTOR_CACHE_DIR.
+    with pytest.raises(Exception):  # noqa: BLE001, B017
+        plugin_prepare.prepare_model(config=object(), engine="sglang")
+    scoped = os.environ["TORCHINDUCTOR_CACHE_DIR"]
+    assert os.path.dirname(scoped) == base
+    assert os.path.basename(scoped).startswith("ext_")
+
+
 # -- entry-point wiring (source check) -----------------------------------------------
 
 

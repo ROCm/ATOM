@@ -187,6 +187,11 @@ def prepare_model(config: Any, engine: str):
             f"with config type {type(config)}"
         )
 
+    if is_sglang():
+        from atom.plugin.sglang.register import _scope_sglang_compile_cache
+
+        _scope_sglang_compile_cache()
+
     # import here to avoid partial initialization
     from atom.plugin.config import generate_atom_config_for_plugin_mode
 
