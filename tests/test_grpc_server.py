@@ -67,6 +67,9 @@ class FakeEngine:
         self.release.set()
         self.flush = api_server.flush_stream_batch  # CoreManager's per-step flush
 
+    def graph_faults(self):
+        return []
+
     def preprocess(self, prompt, params, *, stream_callback, seq_id=None, **kwargs):
         """One seq; the Session's under the id it assigns."""
         return self._make(prompt, params, [stream_callback], kwargs, seq_id)[0]
