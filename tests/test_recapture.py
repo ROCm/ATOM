@@ -890,7 +890,8 @@ def test_capture_cudagraph_clears_sp_mega_moe_warmup_before_raising_on_failure(
 ):
     """AST check: `sp_mega_moe.begin_warmup()` runs after the pre-capture vote and
     `sp_mega_moe.after_warmup(...)` runs before the final verdict raise so a failed
-    recapture cannot leave `sp_mega_moe.warming = True` during degraded eager serving."""
+    recapture cannot leave `sp_mega_moe.warming = True` during degraded eager serving.
+    """
     import ast
     from pathlib import Path
 
@@ -913,12 +914,12 @@ def test_capture_cudagraph_clears_sp_mega_moe_warmup_before_raising_on_failure(
     }
     begin_line = lines["sp_mega_moe.begin_warmup()"]
     after_line = lines["sp_mega_moe.after_warmup('CUDA-graph capture warmups')"]
-    verdict_lines = [
+    verdict_lines = sorted(
         node.lineno
         for node in ast.walk(fn)
         if isinstance(node, ast.Raise)
         and "a peer rank failed during the capture" in ast.unparse(node)
-    ]
+    )
     # Three verdict raises: before warmup_exchange, before graph_capture, final verdict.
     assert len(verdict_lines) == 3
     pre_capture_raise, final_verdict_raise = verdict_lines[1], verdict_lines[2]
