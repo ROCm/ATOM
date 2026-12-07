@@ -250,6 +250,7 @@ class EngineCore:
             config.pool_entry_bytes = block_info.get("pool_entry_bytes", {})
             config.pool_entries_per_req = block_info.get("pool_entries_per_req", {})
             config.state_transfer_slots = block_info.get("state_transfer_slots", 0)
+            config.swa_window_tokens = block_info.get("swa_window_tokens", 0)
             self.state_runtime = StateRuntime.from_wire(block_info["state_runtime"])
             ret = self.runner_mgr.call_func(
                 "allocate_kv_cache", num_blocks, wait_out=True
@@ -433,6 +434,15 @@ class EngineCore:
         payload = {}
         if self.scheduler is not None:
             payload["max_pool_tokens"] = self.scheduler.block_manager.max_pool_tokens
+            if self.scheduler.config.kv_transfer_config:
+                # The Store's namespace names the SWA window pool when this
+                # engine runs one, which the frontend cannot know before the
+                # pools are sized (`_record_ready_payload`).
+                from atom.kv_transfer.offload.report import offload_report
+
+                report = offload_report(self.scheduler.config)
+                if report is not None:
+                    payload["offload_report"] = report
         if self._weight_syncs_unavailable:
             payload["weight_syncs_unavailable"] = self._weight_syncs_unavailable
         return payload or None

@@ -70,6 +70,7 @@ from atom.model_engine.state_runtime import (
     StateMaintenanceOps,
     StateRuntime,
 )
+from atom.model_engine.swa_window_pool import DECODE_SLACK_TOKENS
 from atom.observability import tracing
 from atom.sampling_params import RequiredChannel
 from atom.structured_output import StructuredRequest, is_structured
@@ -395,6 +396,9 @@ class ScheduledBatch:
         )
 
         self.is_final_chunk = is_final_chunk
+        # SWA window pool: (block ids, pages) the runner scatters into its
+        # `swa_map` before this forward (`Scheduler._attach_swa_assign`).
+        self.swa_assign = None
         # Per seq, the token following this forward where the scheduler knows it
         # (a middle prefill chunk's successor prompt token), -1 where sampling
         # supplies it. A drafter runs one position ahead of the target, so this
@@ -624,6 +628,7 @@ class ScheduledBatch:
             "is_dummy_run",
             "num_spec_step",
             "cu_stream_fraction",
+            "swa_assign",
         )
     )
     _SEGMENT_FIELDS = frozenset(
@@ -1927,11 +1932,16 @@ class Scheduler:
         if not stats.window_expired(time.monotonic()):
             return
         num_running_reqs, num_waiting_reqs = self.get_request_counts()
+        active = (
+            stats.num_prompt_tokens or stats.num_generation_tokens or num_running_reqs
+        )
         stats.maybe_log_throughput(
             num_running_reqs=num_running_reqs,
             num_waiting_reqs=num_waiting_reqs,
             kv_usage=self._kv_usage(),
         )
+        if active and self.block_manager.swa is not None:
+            logger.info(self.block_manager.swa.summary())
         if self._dynamic_chunking_counts:
             self._log_dynamic_chunking_counts()
 
@@ -3619,6 +3629,7 @@ class Scheduler:
                 else None
             ),
         )
+        self._attach_swa_assign(decode_batch, scheduled_seqs, num_scheduled_tokens)
         self._consume_state_forks(scheduled_seqs)
         return (decode_batch, scheduled_seqs)
 
@@ -3703,6 +3714,9 @@ class Scheduler:
             remote_kv_seq_blocks=remote_kv_seq_blocks,
             state_maintenance_ops=self.block_manager.take_state_maintenance_ops(),
         )
+        self._attach_swa_assign(
+            batch, scheduled_seqs, num_scheduled_tokens, num_cached_tokens_list
+        )
         self._consume_state_forks(scheduled_seqs)
         if self.advance_on_schedule:
             # Advance only after the batch snapshots the old token cursors.
@@ -3710,6 +3724,45 @@ class Scheduler:
                 prefill_seqs, prefill_tokens, is_final_chunk
             )
         return batch, scheduled_seqs
+
+    def _attach_swa_assign(
+        self,
+        batch: ScheduledBatch,
+        scheduled_seqs: dict[int, Sequence],
+        num_scheduled_tokens: list[int],
+        num_cached_tokens: list[int] | None = None,
+    ) -> None:
+        """SWA window pool: give every scheduled sequence the pages its queries
+        read and write this step.
+
+        A prefill row covers `[chunk start, chunk start + chunk)`. A decode
+        row's context is `seq.num_tokens` (placeholders of a deferred step
+        included), so its range is widened by `DECODE_SLACK_TOKENS` on both
+        sides: an extra page is cheap and a missing one reads garbage. The
+        assignment is the whole set for the step, not a delta, so a dummy or
+        skipped batch cannot leave the runner's map out of step.
+        """
+        bm = self.block_manager
+        if bm.swa is None or batch.is_dummy_run:
+            return
+        slack = DECODE_SLACK_TOKENS
+        items = []
+        for i, seq in enumerate(scheduled_seqs.values()):
+            n = num_scheduled_tokens[i]
+            if seq.type == SequenceType.PREFILL:
+                start = (
+                    num_cached_tokens[i]
+                    if num_cached_tokens is not None
+                    else seq.num_cached_tokens
+                )
+                end = start + n
+                resume = end  # the next chunk starts where this one ends
+            else:
+                end = seq.num_tokens + slack
+                start = max(0, seq.num_tokens - n - slack)
+                resume = start
+            items.append((seq, start, end, resume))
+        batch.swa_assign = bm.swa_prepare(items)
 
     @staticmethod
     def _consume_state_forks(scheduled_seqs: dict[int, Sequence]) -> None:
