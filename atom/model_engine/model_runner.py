@@ -2554,9 +2554,9 @@ class ModelRunner:
         if pool.numel():
             # A backend that moves blocks itself has to know where a block's
             # bytes are; the PAGE regions are that, in the scheduler's ids.
-            self._kv_pool_memory().bind_layout(
+            self._kv_pool_memory().bind_transfer_layout(
                 pool,
-                transfer_tensors.block_regions if transfer_tensors is not None else (),
+                transfer_tensors,
                 num_kvcache_blocks,
             )
         else:

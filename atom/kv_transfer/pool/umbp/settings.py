@@ -68,6 +68,7 @@ class UmbpPoolSettings:
     device_offset: int = 0
     transport: str = "ipc"
     node_id: str = ""
+    layout: str = "partitioned"
 
     @classmethod
     def from_transfer_config(
@@ -103,6 +104,11 @@ class UmbpPoolSettings:
         transport = str(extra.get("transport", "ipc")).strip().lower()
         if transport not in ("ipc", "fabric"):
             raise ValueError("umbp_pool transport must be 'ipc' or 'fabric'")
+        layout = str(extra.get("layout", "partitioned")).strip().lower()
+        if layout not in ("partitioned", "canonical"):
+            raise ValueError("umbp_pool layout must be 'partitioned' or 'canonical'")
+        if layout == "canonical" and transport != "fabric":
+            raise ValueError("umbp_pool canonical layout requires fabric")
         node_id = str(extra.get("node_id", "") or "").strip()
         group = str(extra.get("group", "") or "").strip()
         if transport == "fabric" and (not node_id or not group):
@@ -121,4 +127,5 @@ class UmbpPoolSettings:
             device_offset=device_offset,
             transport=transport,
             node_id=node_id,
+            layout=layout,
         )

@@ -375,3 +375,71 @@ def test_pp_open_waits_for_all_parts_and_preserves_real_failures(monkeypatch):
         client.open.side_effect = RuntimeError(message)
         with pytest.raises(RuntimeError, match=message):
             umbp_pool._open_pool(client, "pp", parts)
+
+
+def test_canonical_group_is_independent_of_pp_partition():
+    config = SimpleNamespace(
+        model="model",
+        kv_cache_dtype="nvfp4",
+        index_cache_dtype="fp4",
+        kv_cache_block_size=128,
+        index_cache_layout="plain",
+        speculative_config=None,
+        quant_config=SimpleNamespace(online_quant_config_raw={}),
+        pipeline_parallel_size=1,
+    )
+    settings = UmbpPoolSettings(
+        ADDRESS,
+        transport="fabric",
+        node_id="node",
+        group="revision",
+        layout="canonical",
+    )
+    dp = share_group_for(config, settings)
+    config.pipeline_parallel_size = 4
+    assert share_group_for(config, settings) == dp
+    assert (
+        share_group_for(
+            config,
+            UmbpPoolSettings(
+                ADDRESS, transport="fabric", node_id="node", group="revision"
+            ),
+        )
+        != dp
+    )
+    config.kv_cache_dtype = "bf16"
+    assert share_group_for(config, settings) != dp
+
+
+def test_canonical_adapter_preserves_semantic_fields(fabric_owner):
+    from atom.kv_transfer.disaggregation.types import (
+        KVTransferTensors,
+        PageRegion,
+        PageUnitSpec,
+    )
+
+    memory, native, _ = fabric_owner()
+    memory.layout = "canonical"
+    arena = torch.empty(1024, dtype=torch.uint8)
+    spec = PageUnitSpec("draft", "scale", 63, 16, "torch.uint8")
+    pages = [PageRegion(page_region(arena, 128, 16), unit_spec=spec)]
+    memory.bind_transfer_layout(arena, KVTransferTensors(pages=pages), 8)
+    assert native.bind_layout.call_args.kwargs == {
+        "identities": ['["draft","scale",63,16,"torch.uint8",null]']
+    }
+    with pytest.raises(ValueError, match="unique"):
+        memory.bind_transfer_layout(arena, KVTransferTensors(pages=pages * 2), 8)
+    with pytest.raises(ValueError, match="PageUnitSpec"):
+        memory.bind_transfer_layout(
+            arena, KVTransferTensors(pages=[PageRegion(pages[0].region)]), 8
+        )
+    with pytest.raises(ValueError, match="semantic PAGE"):
+        memory.bind_layout(arena, [pages[0].region], 8)
+
+
+@pytest.mark.parametrize(
+    "extra", [{"layout": "unknown"}, {"layout": "canonical", "transport": "ipc"}]
+)
+def test_canonical_settings_refuse_unsupported_mode(extra):
+    with pytest.raises(ValueError):
+        UmbpPoolSettings.from_transfer_config(transfer(**extra))

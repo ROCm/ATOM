@@ -266,6 +266,14 @@ class KVPoolMemory(ABC):
         moves blocks itself needs this; one that does not ignores it.
         """
 
+    def bind_transfer_layout(self, buf, transfer_tensors, num_blocks: int) -> None:
+        """Bind the PAGE layout, retaining semantic identities when needed."""
+        self.bind_layout(
+            buf,
+            transfer_tensors.block_regions if transfer_tensors is not None else (),
+            num_blocks,
+        )
+
     def writes_issued(self) -> int | None:
         """Every write of one forward into the pool has been issued.
 

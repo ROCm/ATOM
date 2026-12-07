@@ -118,6 +118,11 @@ def _connect(settings: UmbpPoolSettings):
                 "UMBP FABRIC needs the MORI extension with "
                 "NATIVE_L1_FABRIC_VERSION=2"
             )
+        if (
+            settings.layout == "canonical"
+            and getattr(module, "NATIVE_L1_NAMED_LAYOUT_VERSION", 0) != 1
+        ):
+            raise RuntimeError("canonical UMBP needs native L1 named layout support")
         _, require_native_l1_support = _load_native_l1_helpers()
         module = require_native_l1_support(module)
     return module, module.L1Client(settings.address)
@@ -165,7 +170,11 @@ def share_group_for(config, settings: UmbpPoolSettings) -> str:
             if spec is None
             else [str(spec.method), spec.draft_kv_dtype, spec.num_speculative_tokens]
         )
-    if _pipeline_parts(config) > 1:
+    if settings.layout == "canonical":
+        # Native L1 validates the complete PAGE schema across every part.
+        # A distinct group keeps old positional layouts out of this namespace.
+        facts["page_layout"] = "canonical-v1"
+    elif _pipeline_parts(config) > 1:
         # A PP block comprises different layer ranges, not the DP full-layer
         # block. Their backing-store keys must never alias.
         facts["pipeline_parallel_size"] = _pipeline_parts(config)
@@ -763,6 +772,7 @@ class UmbpPoolMemory(KVPoolMemory):
         transport: str = "ipc",
         part: int = 0,
         num_parts: int = 1,
+        layout: str = "partitioned",
     ):
         if transport == "fabric" and device_offset:
             raise ValueError(
@@ -775,6 +785,7 @@ class UmbpPoolMemory(KVPoolMemory):
         self.ratio = ratio
         self.part = part
         self.num_parts = num_parts
+        self.layout = layout
         # Where this process's first device stands among the UMBP server's.
         self.device_offset = device_offset
         self._native_memory = None
@@ -885,7 +896,43 @@ class UmbpPoolMemory(KVPoolMemory):
 
         return torch.zeros(nbytes, dtype=torch.uint8, device=device)
 
-    def bind_layout(self, buf, block_regions: Sequence[Any], num_blocks: int) -> None:
+    def bind_transfer_layout(self, buf, transfer_tensors, num_blocks: int) -> None:
+        if self.layout != "canonical":
+            return super().bind_transfer_layout(buf, transfer_tensors, num_blocks)
+        pages = transfer_tensors.pages if transfer_tensors is not None else ()
+        if not pages or any(page.unit_spec is None for page in pages):
+            raise ValueError(
+                "canonical UMBP needs a PageUnitSpec for every PAGE region"
+            )
+        identities = []
+        for page in pages:
+            spec = page.unit_spec
+            if getattr(page.region, "shard_world", 1) != 1:
+                raise ValueError("canonical UMBP does not support sharded PAGE regions")
+            identities.append(
+                json.dumps(
+                    [
+                        spec.namespace,
+                        spec.field,
+                        spec.layer,
+                        spec.dim,
+                        spec.dtype,
+                        page.head_major_runs,
+                    ],
+                    separators=(",", ":"),
+                )
+            )
+        if len(set(identities)) != len(identities):
+            raise ValueError("canonical UMBP PAGE identities must be unique")
+        self.bind_layout(
+            buf, [page.region for page in pages], num_blocks, identities=identities
+        )
+
+    def bind_layout(
+        self, buf, block_regions: Sequence[Any], num_blocks: int, *, identities=None
+    ) -> None:
+        if self.layout == "canonical" and identities is None:
+            raise ValueError("canonical UMBP requires the semantic PAGE layout")
         offset = split_point(num_blocks, self.ratio)
         slots = num_blocks - offset
         if slots <= 0 or not block_regions:
@@ -915,7 +962,8 @@ class UmbpPoolMemory(KVPoolMemory):
                 f"last region ends at {end})"
             )
         if self._native_memory is not None:
-            self._native_memory.bind_layout(buf, slots, layout)
+            named = {"identities": identities} if identities is not None else {}
+            self._native_memory.bind_layout(buf, slots, layout, **named)
         else:
             from atom.mono.runtime import hip_ipc
 
@@ -1014,6 +1062,7 @@ def make_umbp_pool_memory(
         transport=settings.transport,
         part=getattr(config.parallel_config, "pipeline_parallel_rank", 0),
         num_parts=_pipeline_parts(config),
+        layout=settings.layout,
     )
 
 
