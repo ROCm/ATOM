@@ -61,7 +61,7 @@ impl RouterFactory {
         let main = &ctx.router_config.policy;
         let mode = &ctx.router_config.mode;
         let policies = &ctx.policy_registry;
-        policies.set_prefill_policy(PolicyFactory::create_from_config(
+        policies.set_prefill_policy(PolicyFactory::create_prefill_from_config(
             mode.get_prefill_policy(main),
         ));
         policies.set_decode_policy(PolicyFactory::create_from_config(

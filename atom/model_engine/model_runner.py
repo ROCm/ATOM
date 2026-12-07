@@ -1115,6 +1115,12 @@ class ModelRunner:
         )
         self._served = None
         self._bind_draft_state()
+        # what it checks just before ids are handed out (``postprocess``): a step it served that went wrong raises
+        self._settle_outputs = (
+            self.model.settle_outputs
+            if isinstance(self.model, StepOverrideModel)
+            else None
+        )
         self._init_forward_vars_ring()
         self._init_h2d_publication()
         if config.enable_mixed_prefill_decode:
@@ -4199,6 +4205,9 @@ class ModelRunner:
             and not hasattr(self, "drafter")
         ):
             return self._defer_pp_last_output(batch, sampled_tokens)
+        # The ids about to leave must belong to a step the model still stands behind (a step that timed out raises here).
+        if self._settle_outputs is not None:
+            self._settle_outputs(self.tokenID_processor.is_deferred_out)
         # Capture before prepare_sampled_ids(), which advances self.prev_batch to current batch.
         prev_batch = self.tokenID_processor.prev_batch
         token_id_dict, logprobs_map = self.tokenID_processor.prepare_sampled_ids(
