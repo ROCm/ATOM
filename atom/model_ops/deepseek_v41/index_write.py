@@ -178,6 +178,8 @@ def _write_index_fp4_kernel(
     (RMSNorm, rounded to bf16 as the norm's output is), its RoPE tail rotated
     at the compression group's first position (GPT-J pairs, rounded to bf16 as
     the RoPE's output is), quantized and stored at its address."""
+    # FP32 as in eager Triton; under torch.compile Inductor passes FP64.
+    norm_eps = tl.cast(norm_eps, tl.float32)
     token = tl.program_id(0)
     batch = tl.load(plan + token * 4 + 1)
     if batch < 0:

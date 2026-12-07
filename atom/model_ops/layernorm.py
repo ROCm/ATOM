@@ -878,6 +878,8 @@ def _gemma_rmsnorm_triton_kernel(
     HAS_RESIDUAL: tl.constexpr,
     BLOCK_N: tl.constexpr,
 ):
+    # FP32 as in eager Triton; under torch.compile Inductor passes FP64.
+    eps = tl.cast(eps, tl.float32)
     row = tl.program_id(0)
     cols = tl.arange(0, BLOCK_N)
     mask = cols < N
@@ -1936,6 +1938,8 @@ def _fused_dual_rmsnorm_cat_kernel(
     eps,
     BLOCK_H: tl.constexpr,
 ):
+    # FP32 as in eager Triton; under torch.compile Inductor passes FP64.
+    eps = tl.cast(eps, tl.float32)
     row = tl.program_id(0)
     cols = tl.arange(0, BLOCK_H)
     mask = cols < H
