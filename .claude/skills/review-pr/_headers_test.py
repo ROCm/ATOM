@@ -158,4 +158,26 @@ def test_a_link_made_a_file_is_added(tmp_path, capsys):
     (top / "gone.sh").unlink()
     (top / "gone.sh").symlink_to("f.md")
     commit(top, {"tool.py": "x = 1\n"})
-    assert run(top, capsys) == (1, "tool.py: no MIT header\n2 added\n")
+    assert run(top, capsys) == (1, "tool.py: no MIT header\n1 added\n")
+
+
+def test_a_file_made_a_link_or_a_submodule_is_no_file_added(tmp_path, capsys):
+    """git lists both as T; HEAD holds a symbolic link and a submodule there, no regular
+    file, so neither is read nor counted."""
+    top = repo(tmp_path)
+    commit(top, {"link.sh": HEADER, "sub.py": HEADER})
+    git(top, "update-ref", "refs/remotes/origin/main", "HEAD")
+    main = subprocess.run(
+        ["git", "-C", str(top), "rev-parse", "HEAD"],
+        check=True,
+        capture_output=True,
+        text=True,
+    ).stdout.strip()
+    (top / "link.sh").unlink()
+    (top / "link.sh").symlink_to("f.md")
+    git(top, "rm", "-q", "--cached", "sub.py")
+    (top / "sub.py").unlink()
+    git(top, "update-index", "--add", "--cacheinfo", f"160000,{main},sub.py")
+    git(top, "add", "link.sh")
+    git(top, "commit", "-qm", "types")
+    assert run(top, capsys) == (0, "0 added\n")

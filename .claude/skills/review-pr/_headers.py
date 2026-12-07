@@ -5,7 +5,8 @@
 first line #!) a branch adds begins with the three-line header CLAUDE.md names, after its
 shebang; no other file is read (Markdown carries none in this repository). The added
 files are git's own list (diff-tree -z, A and T: a path made a file from a link or a
-submodule is a file added), against HEAD's merge base with <base ref>, with no rename
+submodule is a file added; a file made a link or a submodule is none, read or counted),
+against HEAD's merge base with <base ref>, with no rename
 or copy detection (`--no-renames`: a file moved and edited is added), under _panel.git's
 neutral config; each is read as HEAD's blob, never the worktree's copy, and a symbolic
 link or a submodule is no file to read. A branch that adds none passes, and a git that
@@ -69,14 +70,20 @@ def main(argv):
         return 2
     top, base_ref = pathlib.Path(argv[0]), argv[1]
     try:
-        names = added(top, base_ref)
-        bad = [n for n in names if lacks_header(n, _scope.blob(top, "HEAD", n))]
+        # Only a path HEAD holds as a regular file is a file added; a link or a
+        # submodule git lists as T there is none, read or counted.
+        files = {}
+        for name in added(top, base_ref):
+            data = _scope.blob(top, "HEAD", name)
+            if data is not None:
+                files[name] = data
     except (_panel.GitError, _scope.ScopeError) as exc:
         print(exc)
         return 1
+    bad = [name for name, data in files.items() if lacks_header(name, data)]
     for name in bad:
         print(f"{name}: no MIT header")
-    print(f"{len(names)} added")
+    print(f"{len(files)} added")
     return 1 if bad else 0
 
 
