@@ -284,6 +284,16 @@ def test_image_references_follow_cli_then_site() -> None:
     assert Runner(CATALOG, site, opts, None).image("release").ref == "cli:tag"
 
 
+def test_a_container_without_the_sites_extra_volumes_is_not_reused() -> None:
+    # A container from a site without the host's libionic, restarted for one
+    # with it, leaves RCCL without the NICs the site names.
+    site = _site()
+    lib = "/usr/lib/x86_64-linux-gnu/libionic.so"
+    site.images = {"release": {"run_args": ["--rm", "-v", f"{lib}.1.1:{lib}.1.0:ro"]}}
+    runner = Runner(CATALOG, site, Options(), None)
+    assert runner.expected_mounts(runner.image("release"))[f"{lib}.1.0"] == f"{lib}.1.1"
+
+
 @pytest.mark.parametrize(
     "script", ["DAPO/run_dapo.sh", "GRPO/run_grpo.sh", "GRPO/run_grpo_dsv4.sh"]
 )

@@ -57,6 +57,14 @@ from atomrl.engine.training.model_registry import (
     ModelCaps,
     hf_num_experts,
 )
+from atomrl.engine.training.moe_expert_placement import (
+    ExpertLoadCounter,
+    ExpertPlacement,
+    balanced_placement,
+    busiest_rank_share,
+    install_router_hooks,
+    read_load_file,
+)
 
 logger = logging.getLogger(__name__)
 logger.setLevel(os.getenv("ATOMRL_LOGGING_LEVEL", "INFO"))
@@ -87,6 +95,116 @@ def _freeze_moe_router(module: torch.nn.Module) -> None:
         raise ValueError("freeze_moe_router: the model has no MoE router")
     for p in frozen:
         p.requires_grad_(False)
+
+
+def _skip_frozen_router_wgrad() -> None:
+    """Have Megatron's router gating skip the weight gradient of a frozen router.
+
+    ``RouterGatingLinearFunction.backward`` returns a weight gradient whether the
+    weight wants one or not, and autograd discards it for a frozen router. With
+    ``moe_router_dtype: fp64`` it is an fp64 GEMM reducing over every token of the
+    micro batch, the slowest op of the router: 1.9 ms per Qwen3-30B-A3B layer per
+    16k tokens on MI355X, against 0.35 ms for the forward. The input gradient is
+    computed by the same ops as before, so the backward is bit for bit the same.
+    """
+    from megatron.core.transformer.moe import moe_utils
+
+    fn = moe_utils.RouterGatingLinearFunction
+    if getattr(fn, "_atomrl_frozen_wgrad", False):
+        return
+    full = fn.backward
+
+    def backward(ctx, grad_output):
+        if ctx.needs_input_grad[1]:
+            return full(ctx, grad_output)
+        inp, weight, bias = ctx.saved_tensors
+        grad = grad_output.view(-1, grad_output.shape[-1])
+        if moe_utils.te_general_gemm is not None and ctx.router_dtype != torch.float64:
+            grad_input = moe_utils.te_general_gemm(
+                weight.to(ctx.router_dtype),
+                grad,
+                ctx.router_dtype,
+                layout="NN",
+                grad=True,
+            )[0]
+        else:
+            grad_input = torch.mm(grad, weight.to(ctx.router_dtype))
+        grad_bias = None
+        if bias is not None and ctx.needs_input_grad[2]:
+            grad_bias = grad.sum(dim=0).to(ctx.weight_dtype)
+        return grad_input.to(ctx.input_dtype).view(*inp.shape), None, grad_bias, None
+
+    fn.backward = staticmethod(backward)
+    fn._atomrl_full_backward = full
+    fn._atomrl_frozen_wgrad = True
+
+
+def _cast_expert_probs(module: torch.nn.Module, dtype: str) -> None:
+    """Hand the MoE experts fp32 routing probabilities from an fp64 router.
+
+    With ``moe_router_dtype: fp64`` the probabilities reach the experts in fp64, so
+    the probability-weighted activation (``swiglu(y) * probs``) and its backward run
+    in fp64 over the whole permuted activation: 5.5 ms per Qwen3-30B-A3B layer per
+    16k tokens on MI355X, against 3.0 ms with fp32 probabilities. The router's
+    logits, softmax and top-k stay fp64; only the weighting changes, which moves
+    about 4e-6 of the bf16 activations by one ulp.
+    """
+    if dtype != "fp32":
+        raise ValueError(
+            f"moe_expert_probs_dtype: only 'fp32' is supported, got {dtype!r}"
+        )
+    experts = [m for n, m in module.named_modules() if n.endswith(".mlp.experts")]
+    if not experts:
+        raise ValueError("moe_expert_probs_dtype: the model has no MoE experts")
+
+    def cast(_module, args, kwargs):
+        probs = args[2] if len(args) > 2 else kwargs.get("permuted_probs")
+        if probs is None or probs.dtype != torch.float64:
+            return None
+        if len(args) > 2:
+            return (*args[:2], probs.float(), *args[3:]), kwargs
+        return args, {**kwargs, "permuted_probs": probs.float()}
+
+    for m in experts:
+        if not getattr(m, "_atomrl_fp32_probs", False):
+            m.register_forward_pre_hook(cast, with_kwargs=True)
+            m._atomrl_fp32_probs = True
+    if not torch.distributed.is_initialized() or torch.distributed.get_rank() == 0:
+        # print, not logger: Ray forwards worker stdout, not log records.
+        print(
+            f"[MegatronNativeEngine] {len(experts)} MoE expert modules take fp32 "
+            "routing probabilities (moe_expert_probs_dtype: fp32)",
+            flush=True,
+        )
+
+
+def _sort_router_topk() -> None:
+    """Have Megatron's router sort its top-k in no-grad forwards too.
+
+    ``topk_routing_with_score_function`` asks ``torch.topk`` for sorted output
+    only when grad is enabled. Unsorted, ROCm returns a token's top-k in an
+    order that varies from run to run, and the softmax over them sums in that
+    order, so the routing probabilities of a log-prob or reference forward
+    change in their last bits between two identical calls; MoE amplifies that
+    (Qwen3-30B-A3B: 85% of token log-probs differ, by 0.03 on average). Under
+    ``enable_grad`` nothing here records a graph: the logits of a no-grad
+    forward do not require grad.
+    """
+    from megatron.core.transformer.moe import router
+
+    fn = router.topk_routing_with_score_function
+    if getattr(fn, "_atomrl_sorted_topk", False):
+        return
+
+    def sorted_topk_routing(*args, **kwargs):
+        if torch.is_grad_enabled():
+            return fn(*args, **kwargs)
+        with torch.enable_grad():
+            return fn(*args, **kwargs)
+
+    sorted_topk_routing._atomrl_sorted_topk = True
+    sorted_topk_routing._atomrl_unsorted = fn
+    router.topk_routing_with_score_function = sorted_topk_routing
 
 
 def _allow_rocm_te_recipes() -> None:
@@ -640,6 +758,14 @@ class MegatronNativeEngine(MegatronBaseEngine):
             # vocab-parallel log-prob; that optimization is phase 2a-optional.)
             parallel_output=False,
         )
+        self._expert_placement, self._expert_load_counter = self._moe_expert_placement(
+            ec, tfcfg, ep
+        )
+        self._expert_load_dump = ec.get("moe_expert_load_dump") or None
+        if ec.get("moe_router_sorted_topk"):
+            if not self._is_moe:
+                raise ValueError("moe_router_sorted_topk needs a MoE model")
+            _sort_router_topk()
 
         if not self._caps.supports_hf_bridge:
             # DSv4 weights come from a torch_dist checkpoint converted offline
@@ -705,6 +831,14 @@ class MegatronNativeEngine(MegatronBaseEngine):
                 )
             del meg_state
             self.module = model.cuda()
+            if self._expert_placement or self._expert_load_counter:
+                install_router_hooks(
+                    self.module,
+                    _pp_layer_offset(self.module),
+                    int(tfcfg.moe_router_topk),
+                    self._expert_placement,
+                    self._expert_load_counter,
+                )
         self._tfcfg = tfcfg
 
         if fp8_kwargs:
@@ -789,6 +923,9 @@ class MegatronNativeEngine(MegatronBaseEngine):
         )
         if bool(ec.get("freeze_moe_router", False)):
             _freeze_moe_router(self.module)
+            _skip_frozen_router_wgrad()
+        if ec.get("moe_expert_probs_dtype"):
+            _cast_expert_probs(self.module, str(ec["moe_expert_probs_dtype"]))
         self._ddp = DDP(config=tfcfg, ddp_config=ddp_cfg, module=self.module)
 
         opt_kwargs = {}
@@ -922,6 +1059,69 @@ class MegatronNativeEngine(MegatronBaseEngine):
         del meg_full
         return local_sd
 
+    def _moe_expert_placement(self, ec, tfcfg, ep: int):
+        """``(ExpertPlacement | None, ExpertLoadCounter | None)`` from engine_config.
+
+        ``moe_expert_load_dump`` counts routed tokens per expert;
+        ``moe_expert_placement`` places experts by such counts
+        (see ``moe_expert_placement``).
+        """
+        place_path = ec.get("moe_expert_placement") or None
+        dump_path = ec.get("moe_expert_load_dump") or None
+        if not (place_path or dump_path):
+            return None, None
+        if not (self._is_moe and self._caps.supports_hf_bridge):
+            raise ValueError(
+                "moe_expert_placement / moe_expert_load_dump need a MoE model "
+                "loaded from HF weights"
+            )
+        counter = (
+            ExpertLoadCounter(int(tfcfg.num_layers), self._num_experts)
+            if dump_path
+            else None
+        )
+        if not place_path:
+            return None, counter
+        unsupported = {
+            "a dispatcher other than alltoall": tfcfg.moe_token_dispatcher_type
+            != "alltoall",
+            "moe_permute_fusion off": not tfcfg.moe_permute_fusion,
+            "routing replay (R3)": self._r3_enabled,
+            "a router expert bias": bool(
+                getattr(tfcfg, "moe_router_enable_expert_bias", False)
+            ),
+            "FP8 routing-map padding": bool(
+                getattr(tfcfg, "moe_router_padding_for_fp8", False)
+            ),
+            "padding expert inputs to capacity": bool(
+                getattr(tfcfg, "moe_pad_expert_input_to_capacity", False)
+            ),
+        }
+        bad = [what for what, hit in unsupported.items() if hit]
+        if bad:
+            raise ValueError(f"moe_expert_placement does not support {', '.join(bad)}")
+        counts = read_load_file(str(place_path), self._num_experts)
+        perms = {layer: balanced_placement(c, ep) for layer, c in counts.items()}
+        if self._rank() == 0:
+            contiguous = list(range(self._num_experts))
+            before = sorted(
+                busiest_rank_share(c, contiguous, ep) for c in counts.values()
+            )
+            after = sorted(busiest_rank_share(counts[k], perms[k], ep) for k in counts)
+            print(
+                f"[MegatronNativeEngine] MoE expert placement from {place_path}: "
+                f"{len(perms)} layers over EP={ep}; busiest rank's share of the counted "
+                f"load (median layer) {before[len(before) // 2]:.3f} -> "
+                f"{after[len(after) // 2]:.3f} of the mean",
+                flush=True,
+            )
+        return ExpertPlacement(perms, self._num_experts), counter
+
+    def _global_expert(self, layer: int, slot: int) -> int:
+        """HF expert index held by expert slot ``slot`` (``ep_rank * num_local + i``)."""
+        placement = getattr(self, "_expert_placement", None)
+        return slot if placement is None else placement.expert(layer, slot)
+
     # ---- MoE weight loading: HF -> this (TP+PP+EP+ETP) rank's shard ----
     def _shard_hf_for_moe(self, model, hf_state: dict) -> dict:
         """Build this rank's MoE Megatron state dict from full HF weights.
@@ -962,7 +1162,9 @@ class MegatronNativeEngine(MegatronBaseEngine):
                 local_e, which_fc = exp
                 m = _LAYER_RE.search(name)
                 global_layer = int(m.group(2)) + offset
-                global_e = ep_rank * num_local + local_e
+                global_e = self._global_expert(
+                    global_layer, ep_rank * num_local + local_e
+                )
                 if which_fc == "1":
                     full = hf_expert_fc1(
                         hf_state, d, global_layer, global_e
@@ -1142,6 +1344,11 @@ class MegatronNativeEngine(MegatronBaseEngine):
                 shape[split_dim] *= etp
             out_shape = tuple(shape)
             if stack_experts and ep > 1:
+                if getattr(self, "_expert_placement", None) is not None:
+                    raise NotImplementedError(
+                        "expert stacks assume experts e, e + num_local, ...; "
+                        "set ATOMRL_WEIGHT_SYNC_STACK_EXPERTS=0 with moe_expert_placement"
+                    )
                 stack_name = relabel_expert_index(
                     name,
                     stacked_expert_index(local_e, num_local),
@@ -1170,8 +1377,9 @@ class MegatronNativeEngine(MegatronBaseEngine):
                 )
                 continue
             outputs = []
+            layer = int(_LAYER_RE.search(name).group(2)) + offset
             for j in range(max(ep, 1)):
-                global_e = j * num_local + local_e
+                global_e = self._global_expert(layer, j * num_local + local_e)
                 outputs.append(
                     StageOutput(
                         name=_to_global_key(
@@ -2063,7 +2271,10 @@ class MegatronNativeEngine(MegatronBaseEngine):
             return self._pp_update_policy(batch)
         if self._pp == 1 and self._cp == 1 and not getattr(self, "_is_moe", False):
             return super().engine_update_policy(batch)
-        return self._pp_update_policy(batch)
+        out = self._pp_update_policy(batch)
+        if getattr(self, "_expert_load_counter", None) is not None:
+            self._expert_load_counter.dump(str(self._expert_load_dump))
+        return out
 
     def _pp_update_policy(self, batch) -> dict[str, float]:
         from megatron.core.pipeline_parallel import get_forward_backward_func
@@ -2123,7 +2334,11 @@ class MegatronNativeEngine(MegatronBaseEngine):
                     if hasattr(output_tensor, "logits")
                     else output_tensor
                 )
-                logits = lt.reshape(-1, lt.shape[-1]).float() / temperature
+                logits = lt.reshape(-1, lt.shape[-1]).float()
+                if temperature != 1.0:
+                    # x / 1.0 is x; skipping it saves a [tokens, vocab] fp32 copy
+                    # in the forward and another in the backward.
+                    logits = logits / temperature
                 bin_loss = None
                 agg = {
                     "loss": 0.0,
@@ -2393,6 +2608,11 @@ class MegatronNativeEngine(MegatronBaseEngine):
         which the torch_dist save strategy rejects. gather_scatter is torch_dist
         compatible and still supports DP-resharding on load.
         """
+        if getattr(self, "_expert_placement", None) is not None:
+            raise NotImplementedError(
+                "dist checkpoints name experts by Megatron's contiguous layout, "
+                "which moe_expert_placement replaces"
+            )
         model_ssd = self.module.sharded_state_dict()
         opt_ssd = self.optimizer.sharded_state_dict(
             model_ssd,
