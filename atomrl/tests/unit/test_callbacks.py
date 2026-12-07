@@ -161,8 +161,13 @@ def test_ray_resume_always_restores_joint_refit_as_pending_version(
     step_dir = tmp_path / "global_step_4"
     actor_dir = step_dir / "actor"
     actor_dir.mkdir(parents=True)
+    actor_commit = {"rank": 0, "global_step": 4}
     CheckpointManager.save(
-        {"step": 4, "rollout_weight_version": saved_version},
+        {
+            "step": 4,
+            "rollout_weight_version": saved_version,
+            "actor_checkpoint_manifest": [actor_commit],
+        },
         step_dir / "checkpoint_4.pt",
         step=4,
     )
@@ -172,7 +177,11 @@ def test_ray_resume_always_restores_joint_refit_as_pending_version(
         checkpointing=SimpleNamespace(checkpoint_dir=str(tmp_path), resume=True),
         policy=SimpleNamespace(draft=SimpleNamespace(enabled=True)),
     )
-    trainer._actor_wg = SimpleNamespace(execute_all_sync=lambda *_args, **_kwargs: [4])
+    trainer._actor_wg = SimpleNamespace(
+        execute_all_sync=lambda method, *_args, **_kwargs: (
+            [actor_commit] if method == "get_checkpoint_commit" else [4]
+        )
+    )
     trainer._rollout_weight_version = 0
     trainer._pending_rollout_weight_version = None
     trainer._joint_resume_refit_required = False

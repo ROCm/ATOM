@@ -1652,7 +1652,7 @@ class AtomActorWorker(BaseWorker):
         host = ray.util.get_node_ip_address()
         return f"http://{host}:{server.server_port}"
 
-    def save_checkpoint(self, local_path: str, global_step: int = 0) -> bool:
+    def save_checkpoint(self, local_path: str, global_step: int = 0) -> Any:
         """Save this actor rank's sharded training state.
 
         This mirrors verl's Ray worker checkpoint contract: every actor writes
@@ -1663,11 +1663,6 @@ class AtomActorWorker(BaseWorker):
         rank = int(self.rank)
         world = int(self.world_size)
         draft_trainer = getattr(self, "_draft_trainer", None)
-        if draft_trainer is not None and world != 1:
-            raise NotImplementedError(
-                "online draft checkpointing supports one-GPU mode only; "
-                f"got world_size={world}"
-            )
         path = Path(local_path)
         path.mkdir(parents=True, exist_ok=True)
         # Native Megatron engine: use sharded dist-checkpoint (no DP duplication,
@@ -1684,9 +1679,8 @@ class AtomActorWorker(BaseWorker):
         if module is None:
             raise RuntimeError("Engine has no module to checkpoint.")
 
-        distributed = torch.distributed.is_initialized()
-        for active_ranks in checkpoint_rank_phases(rank, world):
-            if rank in active_ranks:
+        def _save_rank_state() -> None:
+            if module is not None:
                 torch.save(
                     module.state_dict(),
                     path / f"model_world_size_{world}_rank_{rank}.pt",
@@ -1703,7 +1697,7 @@ class AtomActorWorker(BaseWorker):
                                 / f"optim_parameter_state_world_size_{world}_rank_{rank}.pt"
                             )
                         )
-                if draft_trainer is not None:
+                if draft_trainer is not None and world == 1:
                     draft_trainer.save_checkpoint(
                         path,
                         world_size=world,
@@ -1737,9 +1731,89 @@ class AtomActorWorker(BaseWorker):
                     ctypes.CDLL("libc.so.6").malloc_trim(0)
                 except (OSError, AttributeError):
                     pass
-            if distributed:
-                torch.distributed.barrier()
-        return True
+
+        checkpoint_group = create_checkpoint_control_group(world)
+        try:
+            phases = checkpoint_rank_phases(
+                rank,
+                world,
+                group=checkpoint_group,
+            )
+            for active_ranks in phases:
+                run_checkpoint_phase(
+                    rank,
+                    world,
+                    _save_rank_state if rank in active_ranks else None,
+                    group=checkpoint_group,
+                )
+        finally:
+            if checkpoint_group is not None:
+                torch.distributed.destroy_process_group(checkpoint_group)
+        if draft_trainer is not None and world > 1:
+            # FSDP2/DCP is collective: every actor must enter together, after
+            # the serialized policy writes have completed on every rank.
+            draft_trainer.save_checkpoint(
+                path,
+                world_size=world,
+                rank=rank,
+            )
+        from atomrl.draft_trainer import _sha256_file
+
+        policy_paths = [
+            path / f"model_world_size_{world}_rank_{rank}.pt",
+            path / f"optim_world_size_{world}_rank_{rank}.pt",
+            path / f"optim_parameter_state_world_size_{world}_rank_{rank}.pt",
+            path / f"extra_state_world_size_{world}_rank_{rank}.pt",
+        ]
+        policy_files = [
+            {
+                "filename": item.name,
+                "size": item.stat().st_size,
+                "sha256": _sha256_file(item),
+            }
+            for item in policy_paths
+            if item.is_file()
+        ]
+        draft_manifest = None
+        if draft_trainer is not None:
+            draft_paths = (
+                draft_trainer.distributed_checkpoint_paths(path, world_size=world)
+                if world > 1
+                else draft_trainer.checkpoint_paths(
+                    path, world_size=world, rank=rank
+                )
+            )
+            draft_manifest_path = draft_paths["manifest"]
+            draft_manifest = {
+                "filename": draft_manifest_path.name,
+                "size": draft_manifest_path.stat().st_size,
+                "sha256": _sha256_file(draft_manifest_path),
+            }
+        commit = {
+            "version": 1,
+            "global_step": int(global_step),
+            "world_size": world,
+            "rank": rank,
+            "policy_files": policy_files,
+            "draft_manifest": draft_manifest,
+        }
+        commit_path = path / f"actor_commit_world_size_{world}_rank_{rank}.pt"
+        temporary_commit = commit_path.with_name(f".{commit_path.name}.tmp")
+        torch.save(commit, temporary_commit)
+        os.replace(temporary_commit, commit_path)
+        return commit
+
+    def get_checkpoint_commit(self, local_path: str) -> dict[str, Any] | None:
+        path = (
+            Path(local_path)
+            / f"actor_commit_world_size_{int(self.world_size)}_rank_{int(self.rank)}.pt"
+        )
+        if not path.is_file():
+            return None
+        commit = torch.load(path, map_location="cpu", weights_only=False)
+        if not isinstance(commit, dict):
+            raise TypeError(f"actor checkpoint commit must be a mapping: {path}")
+        return commit
 
     def prune_checkpoints(self, checkpoint_root: str, max_to_keep: int) -> list[str]:
         """Prune actor shards on the node-local filesystem that owns them."""
@@ -1770,11 +1844,6 @@ class AtomActorWorker(BaseWorker):
         rank = int(self.rank)
         world = int(self.world_size)
         draft_trainer = getattr(self, "_draft_trainer", None)
-        if draft_trainer is not None and world != 1:
-            raise NotImplementedError(
-                "online draft checkpointing supports one-GPU mode only; "
-                f"got world_size={world}"
-            )
         path = Path(local_path)
         use_rank_local = (
             os.environ.get("ATOMRL_CHECKPOINT_FORMAT", "").lower() == "rank_local"
@@ -1794,17 +1863,116 @@ class AtomActorWorker(BaseWorker):
         )
         extra_path = path / f"extra_state_world_size_{world}_rank_{rank}.pt"
         global_step = 0
+        committed_global_step: int | None = None
         validated_draft = None
         legacy_policy_only = False
+        distributed_draft = draft_trainer is not None and world > 1
 
         def _preflight_draft_state() -> None:
-            nonlocal legacy_policy_only, validated_draft
-            draft_paths = draft_trainer.checkpoint_paths(
-                path,
-                world_size=world,
-                rank=rank,
+            nonlocal committed_global_step, legacy_policy_only, validated_draft
+            from atomrl.draft_trainer import _sha256_file
+
+            commit_path = (
+                path / f"actor_commit_world_size_{world}_rank_{rank}.pt"
+            )
+            if commit_path.is_file():
+                commit = torch.load(
+                    commit_path, map_location="cpu", weights_only=False
+                )
+                if (
+                    not isinstance(commit, dict)
+                    or commit.get("version") != 1
+                    or int(commit.get("world_size", -1)) != world
+                    or int(commit.get("rank", -1)) != rank
+                ):
+                    raise ValueError("actor checkpoint commit descriptor is invalid")
+                committed_global_step = int(commit.get("global_step", -1))
+                expected_policy_files = {
+                    f"model_world_size_{world}_rank_{rank}.pt",
+                    f"extra_state_world_size_{world}_rank_{rank}.pt",
+                }
+                if optimizer is not None:
+                    expected_policy_files.add(
+                        f"optim_world_size_{world}_rank_{rank}.pt"
+                    )
+                    if hasattr(optimizer, "load_parameter_state"):
+                        expected_policy_files.add(
+                            "optim_parameter_state_"
+                            f"world_size_{world}_rank_{rank}.pt"
+                        )
+                policy_metadata = commit.get("policy_files")
+                if not isinstance(policy_metadata, list):
+                    raise ValueError(
+                        "actor checkpoint policy file manifest is invalid"
+                    )
+                metadata_names = [
+                    metadata.get("filename")
+                    for metadata in policy_metadata
+                    if isinstance(metadata, dict)
+                ]
+                if (
+                    len(metadata_names) != len(policy_metadata)
+                    or any(not isinstance(name, str) for name in metadata_names)
+                    or len(metadata_names) != len(set(metadata_names))
+                    or set(metadata_names) != expected_policy_files
+                ):
+                    raise ValueError(
+                        "actor checkpoint policy payload set mismatch: "
+                        f"expected={sorted(expected_policy_files)!r}, "
+                        f"actual={metadata_names!r}"
+                    )
+                for metadata in policy_metadata:
+                    filename = (
+                        metadata.get("filename")
+                        if isinstance(metadata, dict)
+                        else None
+                    )
+                    if (
+                        not isinstance(filename, str)
+                        or Path(filename).name != filename
+                    ):
+                        raise ValueError("actor checkpoint filename is unsafe")
+                    payload = path / filename
+                    if (
+                        not payload.is_file()
+                        or payload.stat().st_size != metadata.get("size")
+                        or _sha256_file(payload) != metadata.get("sha256")
+                    ):
+                        raise ValueError(
+                            f"actor checkpoint payload integrity failed: {filename}"
+                        )
+                draft_metadata = commit.get("draft_manifest")
+                if not isinstance(draft_metadata, dict):
+                    raise ValueError(
+                        "actor checkpoint commit is missing the draft manifest"
+                    )
+            elif distributed_draft:
+                raise FileNotFoundError(
+                    "distributed actor checkpoint commit descriptor is missing"
+                )
+            draft_paths = (
+                draft_trainer.distributed_checkpoint_paths(path, world_size=world)
+                if distributed_draft
+                else draft_trainer.checkpoint_paths(
+                    path,
+                    world_size=world,
+                    rank=rank,
+                )
             )
             if any(draft_path.is_file() for draft_path in draft_paths.values()):
+                if commit_path.is_file():
+                    draft_manifest_path = draft_paths["manifest"]
+                    if (
+                        draft_manifest_path.name
+                        != draft_metadata.get("filename")
+                        or draft_manifest_path.stat().st_size
+                        != draft_metadata.get("size")
+                        or _sha256_file(draft_manifest_path)
+                        != draft_metadata.get("sha256")
+                    ):
+                        raise ValueError(
+                            "actor checkpoint draft manifest integrity failed"
+                        )
                 # Keep all reads and structural checks ahead of every rank's
                 # policy/draft mutation pass.
                 validated_draft = draft_trainer.validate_checkpoint(
@@ -1812,12 +1980,17 @@ class AtomActorWorker(BaseWorker):
                     world_size=world,
                     rank=rank,
                 )
+            elif distributed_draft:
+                raise FileNotFoundError(
+                    "distributed online-draft checkpoint is missing; refusing "
+                    "to resume policy weights with a freshly initialized draft"
+                )
             else:
                 legacy_policy_only = True
 
         def _load_rank_state() -> None:
             nonlocal global_step
-            if legacy_policy_only:
+            if legacy_policy_only and not distributed_draft:
                 logger.warning(
                     "Loading legacy policy-only checkpoint on actor rank %d; "
                     "the online draft model and optimizer remain freshly "
@@ -1857,6 +2030,14 @@ class AtomActorWorker(BaseWorker):
             if extra_path.is_file():
                 extra = torch.load(extra_path, map_location="cpu", weights_only=False)
                 global_step = int(extra.get("global_step", 0))
+                if (
+                    committed_global_step is not None
+                    and global_step != committed_global_step
+                ):
+                    raise ValueError(
+                        "actor checkpoint commit/global-step mismatch: "
+                        f"commit={committed_global_step}, extra={global_step}"
+                    )
                 sched_state = extra.get("lr_scheduler")
                 if scheduler is not None and sched_state is not None:
                     scheduler.load_state_dict(sched_state)
@@ -1866,7 +2047,7 @@ class AtomActorWorker(BaseWorker):
                 if torch.cuda.is_available() and rng.get("cuda") is not None:
                     torch.cuda.set_rng_state(rng["cuda"])
                 del extra
-            if validated_draft is not None:
+            if validated_draft is not None and not distributed_draft:
                 draft_trainer.load_checkpoint(
                     path,
                     world_size=world,
@@ -1885,12 +2066,21 @@ class AtomActorWorker(BaseWorker):
 
         checkpoint_group = create_checkpoint_control_group(world)
         try:
+            if distributed_draft:
+                # Validate every rank's view before any policy or draft mutation,
+                # and propagate one rank's filesystem error to every peer.
+                run_checkpoint_phase(
+                    rank,
+                    world,
+                    _preflight_draft_state,
+                    group=checkpoint_group,
+                )
             phases = checkpoint_rank_phases(
                 rank,
                 world,
                 group=checkpoint_group,
             )
-            if draft_trainer is not None:
+            if draft_trainer is not None and not distributed_draft:
                 for active_ranks in phases:
                     run_checkpoint_phase(
                         rank,
@@ -1908,6 +2098,14 @@ class AtomActorWorker(BaseWorker):
         finally:
             if checkpoint_group is not None:
                 torch.distributed.destroy_process_group(checkpoint_group)
+        if distributed_draft:
+            if validated_draft is not None:
+                draft_trainer.load_checkpoint(
+                    path,
+                    world_size=world,
+                    rank=rank,
+                    validated_checkpoint=validated_draft,
+                )
         return global_step
 
     @stage_marker(STAGE_UPDATE_WEIGHTS)

@@ -9,6 +9,7 @@ from __future__ import annotations
 import hashlib
 import os
 import re
+import shutil
 import uuid
 from collections.abc import Callable
 from pathlib import Path
@@ -18,6 +19,7 @@ import torch
 from torch import nn
 
 DRAFT_CHECKPOINT_VERSION = 4
+DISTRIBUTED_DRAFT_CHECKPOINT_VERSION = 1
 
 
 def _sha256_file(path: Path) -> str:
@@ -195,6 +197,16 @@ class DraftTrainer:
             "model": root / f"draft_model_{suffix}",
             "optimizer": root / f"draft_optim_{suffix}",
             "parameter_state": root / f"draft_optim_parameter_state_{suffix}",
+        }
+
+    @staticmethod
+    def distributed_checkpoint_paths(
+        path: str | Path, *, world_size: int
+    ) -> dict[str, Path]:
+        root = Path(path)
+        return {
+            "manifest": root
+            / f"draft_distributed_manifest_world_size_{int(world_size)}.pt",
         }
 
     @staticmethod
@@ -589,6 +601,403 @@ class DraftTrainer:
             )
 
     @staticmethod
+    def _state_values_equal(left: Any, right: Any) -> bool:
+        if isinstance(left, torch.Tensor) and isinstance(right, torch.Tensor):
+            return left.shape == right.shape and left.dtype == right.dtype and torch.equal(
+                left, right
+            )
+        if isinstance(left, dict) and isinstance(right, dict):
+            return set(left) == set(right) and all(
+                DraftTrainer._state_values_equal(left[key], right[key]) for key in left
+            )
+        if isinstance(left, (list, tuple)) and isinstance(right, (list, tuple)):
+            return len(left) == len(right) and all(
+                DraftTrainer._state_values_equal(a, b)
+                for a, b in zip(left, right, strict=True)
+            )
+        return left == right
+
+    @staticmethod
+    def _raise_distributed_checkpoint_failure(
+        local_error: Exception | None,
+        *,
+        world_size: int,
+        phase: str,
+    ) -> None:
+        failures: list[str | None] = [None] * int(world_size)
+        torch.distributed.all_gather_object(
+            failures,
+            (
+                None
+                if local_error is None
+                else f"{type(local_error).__name__}: {local_error}"
+            ),
+        )
+        if any(failures):
+            raise RuntimeError(
+                f"distributed draft checkpoint {phase} failed: {failures}"
+            ) from local_error
+
+    def _save_distributed_checkpoint(
+        self,
+        path: str | Path,
+        *,
+        world_size: int,
+        rank: int,
+    ) -> None:
+        if not torch.distributed.is_initialized():
+            raise RuntimeError("distributed draft checkpoint requires a process group")
+        import torch.distributed.checkpoint as dcp
+        from torch.distributed.checkpoint.state_dict import (
+            StateDictOptions,
+            get_model_state_dict,
+        )
+
+        root = Path(path)
+        setup_error: Exception | None = None
+        if int(rank) == 0:
+            try:
+                root.mkdir(parents=True, exist_ok=True)
+            except Exception as exc:  # noqa: BLE001 - propagate across ranks
+                setup_error = exc
+        setup_failures: list[str | None] = [None] * int(world_size)
+        torch.distributed.all_gather_object(
+            setup_failures,
+            None if setup_error is None else f"{type(setup_error).__name__}: {setup_error}",
+        )
+        if any(setup_failures):
+            raise RuntimeError(
+                f"distributed draft checkpoint setup failed: {setup_failures}"
+            ) from setup_error
+        generation = [uuid.uuid4().hex if int(rank) == 0 else None]
+        torch.distributed.broadcast_object_list(generation, src=0)
+        generation_id = str(generation[0])
+        temporary_dir = root / f".draft_dist_generation_{generation_id}.incomplete"
+        final_dir = root / f"draft_dist_generation_{generation_id}"
+        temporary_setup_error: Exception | None = None
+        if int(rank) == 0:
+            try:
+                shutil.rmtree(temporary_dir, ignore_errors=True)
+                temporary_dir.mkdir(parents=True)
+            except Exception as exc:  # noqa: BLE001 - propagate before collective
+                temporary_setup_error = exc
+        self._raise_distributed_checkpoint_failure(
+            temporary_setup_error,
+            world_size=world_size,
+            phase="generation setup",
+        )
+
+        metadata_error: Exception | None = None
+        local_metadata = None
+        try:
+            scheduler_state = (
+                self.scheduler.state_dict() if self.scheduler is not None else None
+            )
+            local_metadata = {
+                "completed_steps": int(self.completed_steps),
+                "joint_local_version": int(self.joint_local_version),
+                "scheduler_state": scheduler_state,
+                "anchor_rng_state": self.get_anchor_rng_state(),
+            }
+        except Exception as exc:  # noqa: BLE001 - propagate before metadata gather
+            metadata_error = exc
+        self._raise_distributed_checkpoint_failure(
+            metadata_error,
+            world_size=world_size,
+            phase="metadata preparation",
+        )
+        assert local_metadata is not None
+        rank_metadata: list[dict[str, Any] | None] = [None] * int(world_size)
+        torch.distributed.all_gather_object(rank_metadata, local_metadata)
+        baseline = rank_metadata[0]
+        if baseline is None or any(item is None for item in rank_metadata):
+            raise RuntimeError("distributed draft checkpoint metadata gather failed")
+        for other in rank_metadata[1:]:
+            assert other is not None
+            if (
+                other["completed_steps"] != baseline["completed_steps"]
+                or other["joint_local_version"] != baseline["joint_local_version"]
+                or not self._state_values_equal(
+                    other["scheduler_state"], baseline["scheduler_state"]
+                )
+            ):
+                raise RuntimeError(
+                    "distributed draft ranks disagree on step/version/scheduler"
+                )
+
+        preparation_error: Exception | None = None
+        state = None
+        try:
+            options = StateDictOptions(full_state_dict=False, cpu_offload=True)
+            state = {
+                "model": get_model_state_dict(self.model, options=options),
+                "optimizer": self.optimizer.distributed_state_dict(
+                    self.model, options
+                ),
+                "optimizer_masters": self.optimizer.distributed_master_state_dict(
+                    self.model, options
+                ),
+            }
+        except Exception as exc:  # noqa: BLE001 - propagate before DCP collective
+            preparation_error = exc
+        self._raise_distributed_checkpoint_failure(
+            preparation_error,
+            world_size=world_size,
+            phase="save preparation",
+        )
+        assert state is not None
+        dcp.save(state, checkpoint_id=temporary_dir)
+
+        publication_error: Exception | None = None
+        if int(rank) == 0:
+            try:
+                if not (temporary_dir / ".metadata").is_file():
+                    raise RuntimeError(
+                        "distributed draft checkpoint has no DCP metadata"
+                    )
+                os.replace(temporary_dir, final_dir)
+                payload_files = [
+                    {
+                        "filename": item.name,
+                        "size": item.stat().st_size,
+                        "sha256": _sha256_file(item),
+                    }
+                    for item in sorted(final_dir.iterdir())
+                    if item.is_file()
+                ]
+                manifest = {
+                    "version": DRAFT_CHECKPOINT_VERSION,
+                    "distributed_version": DISTRIBUTED_DRAFT_CHECKPOINT_VERSION,
+                    "format": "fsdp2_sharded",
+                    "world_size": int(world_size),
+                    "architecture": type(self._anchor_model).__name__,
+                    "model_name": self.model_name,
+                    "checkpoint_identity": self.checkpoint_identity,
+                    "geometry": self._geometry(),
+                    "completed_steps": int(baseline["completed_steps"]),
+                    "joint_local_version": int(baseline["joint_local_version"]),
+                    "optimizer_fingerprint": self._optimizer_fingerprint(),
+                    "has_optimizer_parameter_state": False,
+                    "payloads": {},
+                    "generation_id": generation_id,
+                    "generation_dir": final_dir.name,
+                    "payload_files": payload_files,
+                    "scheduler_state": baseline["scheduler_state"],
+                    "anchor_rng_state": baseline["anchor_rng_state"],
+                    "rank_anchor_rng_states": [
+                        item["anchor_rng_state"]
+                        for item in rank_metadata
+                        if item is not None
+                    ],
+                }
+                paths = self.distributed_checkpoint_paths(root, world_size=world_size)
+                temporary_manifest = paths["manifest"].with_name(
+                    f".{paths['manifest'].name}.{generation_id}.tmp"
+                )
+                torch.save(manifest, temporary_manifest)
+                self._flush_file(temporary_manifest)
+                os.replace(temporary_manifest, paths["manifest"])
+                for orphan in root.glob("draft_dist_generation_*"):
+                    if orphan != final_dir and orphan.is_dir():
+                        shutil.rmtree(orphan, ignore_errors=True)
+            except Exception as exc:  # noqa: BLE001 - propagate across ranks
+                publication_error = exc
+        publication_failures: list[str | None] = [None] * int(world_size)
+        torch.distributed.all_gather_object(
+            publication_failures,
+            (
+                None
+                if publication_error is None
+                else f"{type(publication_error).__name__}: {publication_error}"
+            ),
+        )
+        if any(publication_failures):
+            raise RuntimeError(
+                "distributed draft checkpoint publication failed: "
+                f"{publication_failures}"
+            ) from publication_error
+
+    def _read_distributed_manifest(
+        self,
+        path: str | Path,
+        *,
+        world_size: int,
+        rank: int,
+        expected_manifest_sha256: str | None = None,
+    ) -> tuple[dict[str, Any], Path, str]:
+        paths = self.distributed_checkpoint_paths(path, world_size=world_size)
+        manifest_path = paths["manifest"]
+        if not manifest_path.is_file():
+            raise FileNotFoundError(
+                f"missing distributed draft checkpoint manifest: {manifest_path}"
+            )
+        manifest_sha256 = _sha256_file(manifest_path)
+        if (
+            expected_manifest_sha256 is not None
+            and manifest_sha256 != expected_manifest_sha256
+        ):
+            raise ValueError("distributed draft checkpoint manifest changed")
+        manifest = torch.load(manifest_path, map_location="cpu", weights_only=False)
+        if not isinstance(manifest, dict):
+            raise TypeError("distributed draft checkpoint manifest must be a mapping")
+        self._validate_manifest(manifest)
+        if manifest.get("distributed_version") != DISTRIBUTED_DRAFT_CHECKPOINT_VERSION:
+            raise ValueError("unsupported distributed draft checkpoint version")
+        if manifest.get("format") != "fsdp2_sharded":
+            raise ValueError("distributed draft checkpoint format mismatch")
+        if int(manifest.get("world_size", -1)) != int(world_size):
+            raise ValueError(
+                "distributed draft checkpoint world size mismatch: "
+                f"checkpoint={manifest.get('world_size')}, current={world_size}"
+            )
+        rank_states = manifest.get("rank_anchor_rng_states")
+        if not isinstance(rank_states, list) or len(rank_states) != int(world_size):
+            raise ValueError("distributed draft rank RNG state count mismatch")
+        self._validate_anchor_rng_state(rank_states[int(rank)])
+        generation_name = manifest.get("generation_dir")
+        if (
+            not isinstance(generation_name, str)
+            or Path(generation_name).name != generation_name
+        ):
+            raise ValueError("distributed draft generation path is unsafe")
+        generation_dir = Path(path) / generation_name
+        if not generation_dir.is_dir():
+            raise FileNotFoundError(
+                f"missing distributed draft generation: {generation_dir}"
+            )
+        payload_files = manifest.get("payload_files")
+        if not isinstance(payload_files, list) or not payload_files:
+            raise ValueError("distributed draft payload file manifest is empty")
+        for payload_index, metadata in enumerate(payload_files):
+            if payload_index % int(world_size) != int(rank):
+                continue
+            filename = metadata.get("filename") if isinstance(metadata, dict) else None
+            if (
+                not isinstance(filename, str)
+                or Path(filename).name != filename
+            ):
+                raise ValueError("distributed draft payload filename is unsafe")
+            payload = generation_dir / filename
+            if not payload.is_file() or payload.stat().st_size != metadata.get("size"):
+                raise ValueError(
+                    f"distributed draft payload size mismatch: {filename}"
+                )
+            expected_digest = metadata.get("sha256")
+            if expected_digest is not None and _sha256_file(payload) != expected_digest:
+                raise ValueError(
+                    f"distributed draft payload digest mismatch: {filename}"
+                )
+        if int(rank) == 0 and not (generation_dir / ".metadata").is_file():
+            raise FileNotFoundError("distributed draft DCP metadata is missing")
+        return manifest, generation_dir, manifest_sha256
+
+    def _validate_distributed_checkpoint(
+        self, path: str | Path, *, world_size: int, rank: int
+    ) -> dict[str, Any]:
+        _manifest, _generation, manifest_sha256 = self._read_distributed_manifest(
+            path,
+            world_size=world_size,
+            rank=rank,
+        )
+        return {"manifest_sha256": manifest_sha256}
+
+    def _load_distributed_checkpoint(
+        self,
+        path: str | Path,
+        *,
+        world_size: int,
+        rank: int,
+        validated_checkpoint: dict[str, Any] | None,
+    ) -> None:
+        if not torch.distributed.is_initialized():
+            raise RuntimeError("distributed draft checkpoint requires a process group")
+        import torch.distributed.checkpoint as dcp
+        from torch.distributed.checkpoint.state_dict import (
+            StateDictOptions,
+            get_model_state_dict,
+            set_model_state_dict,
+        )
+
+        validation_error: Exception | None = None
+        marker = validated_checkpoint
+        manifest = None
+        generation_dir = None
+        try:
+            marker = marker or self._validate_distributed_checkpoint(
+                path,
+                world_size=world_size,
+                rank=rank,
+            )
+            manifest, generation_dir, _manifest_sha256 = (
+                self._read_distributed_manifest(
+                    path,
+                    world_size=world_size,
+                    rank=rank,
+                    expected_manifest_sha256=marker["manifest_sha256"],
+                )
+            )
+        except Exception as exc:  # noqa: BLE001 - synchronize before DCP
+            validation_error = exc
+        self._raise_distributed_checkpoint_failure(
+            validation_error,
+            world_size=world_size,
+            phase="load validation",
+        )
+        assert marker is not None
+        assert manifest is not None
+        assert generation_dir is not None
+        preparation_error: Exception | None = None
+        state = None
+        options = StateDictOptions(full_state_dict=False, cpu_offload=True)
+        try:
+            prepare = getattr(
+                self.optimizer, "prepare_distributed_state_dict_load", None
+            )
+            if callable(prepare):
+                prepare()
+            state = {
+                "model": get_model_state_dict(self.model, options=options),
+                "optimizer": self.optimizer.distributed_state_dict(
+                    self.model, options
+                ),
+                "optimizer_masters": self.optimizer.distributed_master_state_dict(
+                    self.model, options
+                ),
+            }
+        except Exception as exc:  # noqa: BLE001 - propagate before DCP collective
+            preparation_error = exc
+        self._raise_distributed_checkpoint_failure(
+            preparation_error,
+            world_size=world_size,
+            phase="load preparation",
+        )
+        assert state is not None
+        dcp.load(state, checkpoint_id=generation_dir)
+        application_error: Exception | None = None
+        try:
+            set_model_state_dict(self.model, state["model"], options=options)
+            self.optimizer.load_distributed_state_dict(
+                self.model, state["optimizer"], options
+            )
+            self.optimizer.load_distributed_master_state_dict(
+                self.model, state["optimizer_masters"], options
+            )
+            if self.scheduler is not None:
+                self.scheduler.load_state_dict(manifest["scheduler_state"])
+            self.set_anchor_rng_state(
+                manifest["rank_anchor_rng_states"][int(rank)]
+            )
+            self.completed_steps = int(manifest["completed_steps"])
+            self.joint_local_version = int(manifest["joint_local_version"])
+        except Exception as exc:  # noqa: BLE001 - fail-stop after DCP mutation
+            application_error = exc
+        self._raise_distributed_checkpoint_failure(
+            application_error,
+            world_size=world_size,
+            phase="load application",
+        )
+
+    @staticmethod
     def _flush_file(path: Path) -> None:
         with path.open("r+b") as stream:
             stream.flush()
@@ -668,7 +1077,13 @@ class DraftTrainer:
         return resolved
 
     def save_checkpoint(self, path: str | Path, *, world_size: int, rank: int) -> None:
-        self._require_single_gpu(world_size)
+        if int(world_size) > 1:
+            self._save_distributed_checkpoint(
+                path,
+                world_size=world_size,
+                rank=rank,
+            )
+            return
         paths = self.checkpoint_paths(path, world_size=world_size, rank=rank)
         paths["manifest"].parent.mkdir(parents=True, exist_ok=True)
         save_parameter_state = getattr(self.optimizer, "save_parameter_state", None)
@@ -794,6 +1209,12 @@ class DraftTrainer:
         self, path: str | Path, *, world_size: int, rank: int
     ) -> dict[str, Any]:
         """Validate payloads and return only a lightweight immutable marker."""
+        if int(world_size) > 1:
+            return self._validate_distributed_checkpoint(
+                path,
+                world_size=world_size,
+                rank=rank,
+            )
         payload = self._read_validated_checkpoint(
             path,
             world_size=world_size,
@@ -817,6 +1238,14 @@ class DraftTrainer:
         it fails, the worker is fail-stop and must resume from the last valid
         checkpoint. All ordinary structural mismatches are rejected first.
         """
+        if int(world_size) > 1:
+            self._load_distributed_checkpoint(
+                path,
+                world_size=world_size,
+                rank=rank,
+                validated_checkpoint=validated_checkpoint,
+            )
+            return
         marker = validated_checkpoint or self.validate_checkpoint(
             path,
             world_size=world_size,

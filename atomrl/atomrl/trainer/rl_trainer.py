@@ -3179,6 +3179,14 @@ class RLTrainer:
         metadata_path = Path(actor_dir).parent / f"checkpoint_{step}.pt"
         metadata_payload = CheckpointManager.load(metadata_path)
         metadata = metadata_payload.get("state_dict", {})
+        expected_actor_commits = metadata.get("actor_checkpoint_manifest")
+        actual_actor_commits = self._actor_wg.execute_all_sync(
+            "get_checkpoint_commit", actor_dir
+        )
+        if expected_actor_commits != actual_actor_commits:
+            raise RuntimeError(
+                "controller/actor checkpoint transaction mismatch; refusing resume"
+            )
         saved_rollout_version = int(metadata.get("rollout_weight_version", 0) or 0)
         if saved_rollout_version < 0:
             raise ValueError(
@@ -3199,7 +3207,13 @@ class RLTrainer:
         # Checkpoint directories use verl-style 1-based global steps. The
         # internal loop is 0-based, so global_step_N resumes at internal step N
         # and the next emitted callback line is step=N+1.
-        self._resume_step = int(max([step] + [int(x) for x in loaded]))
+        loaded_steps = [int(value) for value in loaded]
+        if any(value != int(step) for value in loaded_steps):
+            raise RuntimeError(
+                "actor checkpoint steps do not match controller metadata: "
+                f"controller={step}, actors={loaded_steps}"
+            )
+        self._resume_step = int(step)
         logger.info(
             "Ray resume complete. Next training log will be global_step=%d.",
             self._resume_step + 1,

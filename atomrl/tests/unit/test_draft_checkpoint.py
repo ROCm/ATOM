@@ -14,6 +14,8 @@ from types import SimpleNamespace
 
 import pytest
 import torch
+import torch.distributed as dist
+import torch.multiprocessing as mp
 from torch import nn
 
 try:
@@ -68,6 +70,7 @@ def _trainer(
     block_size: int = 2,
     optimizer_cls: type[torch.optim.Optimizer] = torch.optim.AdamW,
     checkpoint_identity: str | None = None,
+    actor_rank: int = 0,
 ) -> DraftTrainer:
     model = _model(block_size=block_size)
     optimizer = FP32MasterWeightOptimizer(model.parameters(), optimizer_cls, lr=0.01)
@@ -93,6 +96,7 @@ def _trainer(
         target_layer_ids=(0, 2),
         mask_token_id=10,
         checkpoint_identity=checkpoint_identity,
+        actor_rank=actor_rank,
     )
 
 
@@ -343,18 +347,360 @@ def test_local_identity_handles_snapshots_move_and_same_size_changes(tmp_path):
     assert left_identity.startswith("local:")
 
 
-def test_one_gpu_scope_and_filename_helper(tmp_path):
+def test_distributed_world_routes_to_collective_checkpoint_backend(tmp_path, monkeypatch):
     trainer = _trainer()
-    for method in (
-        trainer.save_checkpoint,
-        trainer.validate_checkpoint,
-        trainer.load_checkpoint,
-    ):
-        with pytest.raises(NotImplementedError, match="one-GPU"):
-            method(tmp_path, world_size=2, rank=0)
+    calls = []
+    marker = {"manifest_sha256": "a" * 64}
+    monkeypatch.setattr(
+        trainer,
+        "_save_distributed_checkpoint",
+        lambda path, *, world_size, rank: calls.append(
+            ("save", Path(path), world_size, rank)
+        ),
+        raising=False,
+    )
+    monkeypatch.setattr(
+        trainer,
+        "_validate_distributed_checkpoint",
+        lambda path, *, world_size, rank: calls.append(
+            ("validate", Path(path), world_size, rank)
+        )
+        or marker,
+        raising=False,
+    )
+    monkeypatch.setattr(
+        trainer,
+        "_load_distributed_checkpoint",
+        lambda path, *, world_size, rank, validated_checkpoint: calls.append(
+            (
+                "load",
+                Path(path),
+                world_size,
+                rank,
+                validated_checkpoint,
+            )
+        ),
+        raising=False,
+    )
+
+    trainer.save_checkpoint(tmp_path, world_size=2, rank=1)
+    assert trainer.validate_checkpoint(tmp_path, world_size=2, rank=1) == marker
+    trainer.load_checkpoint(
+        tmp_path,
+        world_size=2,
+        rank=1,
+        validated_checkpoint=marker,
+    )
+
+    assert calls == [
+        ("save", tmp_path, 2, 1),
+        ("validate", tmp_path, 2, 1),
+        ("load", tmp_path, 2, 1, marker),
+    ]
 
     paths = DraftTrainer.checkpoint_paths(tmp_path, world_size=4, rank=2)
     assert paths["manifest"].name == "draft_manifest_world_size_4_rank_2.pt"
+
+
+def test_distributed_save_publishes_generation_manifest_last(tmp_path, monkeypatch):
+    trainer = _trainer()
+    trainer.completed_steps = 3
+    trainer.joint_local_version = 4
+    events = []
+
+    monkeypatch.setattr(torch.distributed, "is_initialized", lambda: True)
+    monkeypatch.setattr(
+        torch.distributed,
+        "broadcast_object_list",
+        lambda values, src=0: None,
+    )
+    monkeypatch.setattr(torch.distributed, "barrier", lambda: events.append("barrier"))
+
+    def gather(output, value):
+        for index in range(len(output)):
+            output[index] = value
+
+    monkeypatch.setattr(torch.distributed, "all_gather_object", gather)
+    monkeypatch.setattr(
+        "torch.distributed.checkpoint.state_dict.get_model_state_dict",
+        lambda model, options: {"model.weight": torch.ones(1)},
+    )
+    monkeypatch.setattr(
+        trainer.optimizer,
+        "distributed_state_dict",
+        lambda model, options: {"state": {}, "param_groups": []},
+    )
+    monkeypatch.setattr(
+        trainer.optimizer,
+        "distributed_master_state_dict",
+        lambda model, options: {"model.weight": torch.ones(1, dtype=torch.float32)},
+    )
+
+    def save(state, *, checkpoint_id):
+        events.append(("dcp", tuple(sorted(state))))
+        checkpoint = Path(checkpoint_id)
+        checkpoint.mkdir(parents=True, exist_ok=True)
+        (checkpoint / ".metadata").write_bytes(b"metadata")
+        (checkpoint / "__0_0.distcp").write_bytes(b"payload")
+
+    monkeypatch.setattr("torch.distributed.checkpoint.save", save)
+
+    trainer._save_distributed_checkpoint(tmp_path, world_size=2, rank=0)
+
+    paths = DraftTrainer.distributed_checkpoint_paths(tmp_path, world_size=2)
+    manifest = torch.load(paths["manifest"], weights_only=False)
+    generation = tmp_path / manifest["generation_dir"]
+    assert manifest["format"] == "fsdp2_sharded"
+    assert manifest["world_size"] == 2
+    assert manifest["completed_steps"] == 3
+    assert manifest["joint_local_version"] == 4
+    assert generation.is_dir()
+    assert (generation / ".metadata").is_file()
+    assert (
+        "dcp",
+        ("model", "optimizer", "optimizer_masters"),
+    ) in events
+
+
+def test_distributed_load_restores_all_state_components(tmp_path, monkeypatch):
+    source = _trainer()
+    source.completed_steps = 5
+    source.joint_local_version = 6
+    source.optimizer.step()
+    source.scheduler.step()
+    source_rng = source.get_anchor_rng_state().clone()
+
+    monkeypatch.setattr(torch.distributed, "is_initialized", lambda: True)
+    monkeypatch.setattr(
+        torch.distributed,
+        "broadcast_object_list",
+        lambda values, src=0: None,
+    )
+    monkeypatch.setattr(torch.distributed, "barrier", lambda: None)
+    monkeypatch.setattr(
+        torch.distributed,
+        "all_gather_object",
+        lambda output, value: output.__setitem__(slice(None), [value, value]),
+    )
+    monkeypatch.setattr(
+        "torch.distributed.checkpoint.state_dict.get_model_state_dict",
+        lambda model, options: {"weight": torch.zeros(1)},
+    )
+    monkeypatch.setattr(
+        source.optimizer,
+        "distributed_state_dict",
+        lambda model, options: {"state": {"saved": torch.ones(1)}},
+    )
+    monkeypatch.setattr(
+        source.optimizer,
+        "distributed_master_state_dict",
+        lambda model, options: {"weight": torch.ones(1)},
+    )
+
+    def save(_state, *, checkpoint_id):
+        checkpoint = Path(checkpoint_id)
+        checkpoint.mkdir(parents=True, exist_ok=True)
+        (checkpoint / ".metadata").write_bytes(b"metadata")
+        (checkpoint / "__0_0.distcp").write_bytes(b"payload")
+
+    monkeypatch.setattr("torch.distributed.checkpoint.save", save)
+    source._save_distributed_checkpoint(tmp_path, world_size=2, rank=0)
+
+    restored = _trainer()
+    events = []
+    monkeypatch.setattr(
+        restored.optimizer,
+        "prepare_distributed_state_dict_load",
+        lambda: events.append("prepare"),
+    )
+    monkeypatch.setattr(
+        restored.optimizer,
+        "distributed_state_dict",
+        lambda model, options: {"state": {}},
+    )
+    monkeypatch.setattr(
+        restored.optimizer,
+        "distributed_master_state_dict",
+        lambda model, options: {"weight": torch.zeros(1)},
+    )
+    monkeypatch.setattr(
+        restored.optimizer,
+        "load_distributed_state_dict",
+        lambda model, state, options: events.append(("optimizer", state)),
+    )
+    monkeypatch.setattr(
+        restored.optimizer,
+        "load_distributed_master_state_dict",
+        lambda model, state, options: events.append(("masters", state)),
+    )
+
+    def load(state, *, checkpoint_id):
+        assert Path(checkpoint_id).name.startswith("draft_dist_generation_")
+        state["model"]["weight"].fill_(2)
+        state["optimizer"]["state"] = {"loaded": torch.ones(1)}
+        state["optimizer_masters"]["weight"].fill_(3)
+        events.append("dcp")
+
+    monkeypatch.setattr("torch.distributed.checkpoint.load", load)
+    monkeypatch.setattr(
+        "torch.distributed.checkpoint.state_dict.set_model_state_dict",
+        lambda model, state, options: events.append(("model", state)),
+    )
+
+    restored._load_distributed_checkpoint(
+        tmp_path,
+        world_size=2,
+        rank=0,
+        validated_checkpoint=None,
+    )
+
+    assert events[0:2] == ["prepare", "dcp"]
+    assert [event[0] for event in events[2:]] == ["model", "optimizer", "masters"]
+    assert restored.completed_steps == 5
+    assert restored.joint_local_version == 6
+    assert torch.equal(restored.get_anchor_rng_state(), source_rng)
+    assert restored.scheduler.state_dict() == source.scheduler.state_dict()
+
+
+def test_actor_saves_distributed_draft_after_policy_shard(tmp_path, monkeypatch):
+    events = []
+
+    class Draft:
+        def save_checkpoint(self, path, *, world_size, rank):
+            assert (world_size, rank) == (2, 0)
+            assert (Path(path) / "model_world_size_2_rank_0.pt").is_file()
+            manifest = (
+                Path(path) / "draft_distributed_manifest_world_size_2.pt"
+            )
+            torch.save({"generation_id": "0" * 32}, manifest)
+            events.append("draft")
+
+        @staticmethod
+        def distributed_checkpoint_paths(path, *, world_size):
+            return {
+                "manifest": Path(path)
+                / f"draft_distributed_manifest_world_size_{world_size}.pt"
+            }
+
+    worker = object.__new__(AtomActorWorker)
+    worker.rank = 0
+    worker.world_size = 2
+    worker._draft_trainer = Draft()
+    worker._engine = SimpleNamespace(
+        module=nn.Linear(2, 2),
+        optimizer=None,
+        lr_scheduler=None,
+    )
+    monkeypatch.setattr(torch.distributed, "is_initialized", lambda: False)
+
+    worker.save_checkpoint(str(tmp_path), global_step=3)
+
+    assert events == ["draft"]
+
+
+def test_distributed_resume_rejects_policy_only_checkpoint(tmp_path, monkeypatch):
+    class Draft:
+        @staticmethod
+        def distributed_checkpoint_paths(path, *, world_size):
+            return {
+                "manifest": Path(path)
+                / f"draft_distributed_manifest_world_size_{world_size}.pt"
+            }
+
+    worker = object.__new__(AtomActorWorker)
+    worker.rank = 0
+    worker.world_size = 2
+    worker._draft_trainer = Draft()
+    module = nn.Linear(2, 2)
+    worker._engine = SimpleNamespace(
+        module=module,
+        optimizer=None,
+        lr_scheduler=None,
+    )
+    torch.save(
+        module.state_dict(),
+        tmp_path / "model_world_size_2_rank_0.pt",
+    )
+    torch.save(
+        {"global_step": 3, "lr_scheduler": None, "rng": {}},
+        tmp_path / "extra_state_world_size_2_rank_0.pt",
+    )
+    monkeypatch.setenv("ATOMRL_CHECKPOINT_FORMAT", "rank_local")
+    monkeypatch.setattr(torch.distributed, "is_initialized", lambda: False)
+
+    with pytest.raises(FileNotFoundError, match="commit descriptor is missing"):
+        worker.load_checkpoint(str(tmp_path))
+
+
+def _distributed_roundtrip_rank(
+    rank: int,
+    store_path: str,
+    checkpoint_path: str,
+) -> None:
+    dist.init_process_group(
+        "gloo",
+        init_method=f"file://{store_path}",
+        rank=rank,
+        world_size=2,
+    )
+    try:
+        torch.manual_seed(17)
+        source = _trainer(actor_rank=rank)
+        _apply_step(source)
+        source.joint_local_version = 9
+        anchor_state = source.get_anchor_rng_state()
+        expected_anchors = source.model._sample_anchors(8, torch.ones(1, 8), 3)
+        source.set_anchor_rng_state(anchor_state)
+        source.save_checkpoint(checkpoint_path, world_size=2, rank=rank)
+        dist.barrier()
+
+        torch.manual_seed(99)
+        restored = _trainer(actor_rank=rank)
+        restored.load_checkpoint(checkpoint_path, world_size=2, rank=rank)
+
+        assert restored.completed_steps == 1
+        assert restored.joint_local_version == 9
+        for left, right in zip(
+            source.model.parameters(), restored.model.parameters(), strict=True
+        ):
+            torch.testing.assert_close(left, right)
+        for left, right in zip(
+            source.optimizer.fp32_params,
+            restored.optimizer.fp32_params,
+            strict=True,
+        ):
+            torch.testing.assert_close(left, right)
+        source_state = source.optimizer._inner.state_dict()
+        restored_state = restored.optimizer._inner.state_dict()
+        assert source_state["param_groups"] == restored_state["param_groups"]
+        for key in source_state["state"]:
+            for state_name, value in source_state["state"][key].items():
+                restored_value = restored_state["state"][key][state_name]
+                if isinstance(value, torch.Tensor):
+                    torch.testing.assert_close(value, restored_value)
+                else:
+                    assert value == restored_value
+        actual_anchors = restored.model._sample_anchors(
+            8, torch.ones(1, 8), 3
+        )
+        assert all(
+            torch.equal(left, right)
+            for left, right in zip(expected_anchors, actual_anchors, strict=True)
+        )
+    finally:
+        dist.destroy_process_group()
+
+
+def test_two_rank_distributed_checkpoint_roundtrip(tmp_path):
+    store = tmp_path / "store"
+    checkpoint = tmp_path / "checkpoint"
+
+    mp.spawn(
+        _distributed_roundtrip_rank,
+        args=(str(store), str(checkpoint)),
+        nprocs=2,
+        join=True,
+    )
 
 
 def test_legacy_policy_only_checkpoint_warns_and_keeps_fresh_draft(

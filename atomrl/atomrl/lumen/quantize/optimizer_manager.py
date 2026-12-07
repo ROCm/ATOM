@@ -294,6 +294,13 @@ class FP32MasterWeightOptimizer(torch.optim.Optimizer):
         master_model = self._master_parameter_model(model)
         return get_optimizer_state_dict(master_model, self._inner, options=options)
 
+    def distributed_master_state_dict(self, model, options) -> dict:
+        """Serialize FP32 master values under canonical model parameter names."""
+        from torch.distributed.checkpoint.state_dict import get_model_state_dict
+
+        master_model = self._master_parameter_model(model)
+        return get_model_state_dict(master_model, options=options)
+
     def load_distributed_state_dict(self, model, state_dict: dict, options) -> None:
         """Restore a model-parameter-named FSDP2 optimizer state."""
         from torch.distributed.checkpoint.state_dict import set_optimizer_state_dict
@@ -306,3 +313,31 @@ class FP32MasterWeightOptimizer(torch.optim.Optimizer):
             options=options,
         )
         self.state = self._inner.state
+
+    def load_distributed_master_state_dict(
+        self, model, state_dict: dict, options
+    ) -> None:
+        """Restore FP32 master values and synchronize their BF16 model shards."""
+        from torch.distributed.checkpoint.state_dict import set_model_state_dict
+
+        master_model = self._master_parameter_model(model)
+        set_model_state_dict(master_model, state_dict, options=options)
+        self._copy_masters_to_model()
+
+    def prepare_distributed_state_dict_load(self) -> None:
+        """Allocate lazy optimizer slots without changing master/model values."""
+        if self.state:
+            return
+        learning_rates = [group["lr"] for group in self.param_groups]
+        try:
+            for group in self.param_groups:
+                group["lr"] = 0.0
+                for parameter in group["params"]:
+                    parameter.grad = torch.zeros_like(parameter)
+            self._inner.step()
+        finally:
+            self._inner.zero_grad(set_to_none=True)
+            for group, learning_rate in zip(
+                self.param_groups, learning_rates, strict=True
+            ):
+                group["lr"] = learning_rate
