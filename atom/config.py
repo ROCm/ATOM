@@ -101,6 +101,8 @@ class KVCacheTensor:
     # touch them. The dense codec skips them; the state tier reaches the same
     # bytes through ``state_entry_views``.
     per_request_state: bool = False
+    # Fixed per-tensor K/V scales are local metadata, outside the pages.
+    scale_is_per_tensor: bool = False
 
 
 @dataclass
@@ -807,13 +809,14 @@ _MULTIMODAL_MODEL_TYPES: dict[str, str] = {
     "mistral3": "text_config",
     "glm5_next": "text_config",  # GLM-5.3-Flash: text-only hybrid KDA/DSA runtime
     "qwen4_exp": "text_config",
+    "muse_spark": "text_config",  # Muse Spark Open: served text-only
 }
 
 # Text sub-config model_types that this image's transformers has no class for.
 # Loaded as a bare PretrainedConfig; the ATOM model normalizes the aliases it
 # needs at construction time.
 _PLAIN_TEXT_CONFIG_MODEL_TYPES: frozenset[str] = frozenset(
-    {"kimi_linear", "glm5_next_text", "qwen4_exp_text"}
+    {"kimi_linear", "glm5_next_text", "qwen4_exp_text", "muse_spark_text"}
 )
 
 # multimodal models fully supported by plugin mode
@@ -1287,7 +1290,12 @@ def _resolve_sequential_drafter_max_spec(
 # listed; they ship inside the target checkpoint and are told by
 # `dspark_block_size`.
 _STANDALONE_DSPARK_ARCHS: frozenset[str] = frozenset(
-    {"K3DSparkModel", "DSparkMiniMaxDraftModel", "K3DSparkGQAModel"}
+    {
+        "K3DSparkModel",
+        "DSparkMiniMaxDraftModel",
+        "K3DSparkGQAModel",
+        "DFlash2DraftModel",
+    }
 )
 # Where the standalone drafts name each field ATOM reads, in lookup order:
 # Kimi-K3's top-level names, then MiniMax-M3.1's `dspark_*` names and its DFlash
@@ -2364,6 +2372,12 @@ class Config:
     # (models/deepseek_v41/bounded_replay.py). On by default;
     # --no-decoder-swa-bounded-replay turns it off. No effect on other models.
     enable_decoder_swa_bounded_replay: bool = True
+    # Dense MHA models that mix sliding-window and full-attention layers keep
+    # only the window of the sliding layers in a small second pool
+    # (model_engine/swa_window_pool.py). On by default where it applies
+    # (`swa_pool_refusal` and the attention builder say why not);
+    # --no-swa-window-kv-pool keeps the single pool. No effect on other models.
+    swa_window_kv_pool: bool = True
     # The fewest rows the forward that finishes a prompt runs: one that resumes
     # closer to the prompt's end starts that much earlier, recomputing rows
     # the cache already holds (`BlockManager.replay_start`). Set by the model,
@@ -3502,10 +3516,25 @@ class Config:
             # The one place the draft's pool and dtype are settled: everything
             # downstream (the draft builder, the proposer, the calibration identity)
             # reads `spec.draft_kv_dtype`.
+            requested_draft_dtype = spec.kv_cache_dtype
+            draft_hf = spec.draft_model_hf_config
+            if getattr(draft_hf, "architectures", None) == ["DFlash2DraftModel"]:
+                if spec.method != "dspark":
+                    raise ValueError("Muse Spark DFlash2 requires --method dspark")
+                proposals = int(draft_hf.dflash_config["block_size"]) - 1
+                if spec.num_speculative_tokens != proposals:
+                    raise ValueError(
+                        f"Muse Spark DFlash2 needs --num-speculative-tokens {proposals}"
+                    )
+                if requested_draft_dtype not in (None, "bf16"):
+                    raise ValueError(
+                        "Muse Spark DFlash2 needs --spec-decode-kv-cache-dtype bf16"
+                    )
+                requested_draft_dtype = "bf16"
             spec.draft_kv_dtype = resolve_draft_kv_dtype(
                 self.kv_cache_dtype,
                 own_pool=draft_owns_kv_pool(self),
-                requested=spec.kv_cache_dtype,
+                requested=requested_draft_dtype,
             )
             from atom.kv_transfer.disaggregation.factory import KVConnectorFactory
             from atom.models.minimax_m3.config import draft_dtype_moves
@@ -4132,6 +4161,9 @@ class Config:
         # graphs (early + late layers) instead of one; both compile under the
         # `backbone` tag, so the flag must key the artifacts.
         factors.append(getattr(self, "enable_decoder_swa_bounded_replay", True))
+        # The sliding layers of a dense MHA model write and read a second pool
+        # through their own slot mapping and block tables.
+        factors.append(getattr(self, "swa_window_kv_pool", True))
         # The resolved layout changes traced Q-scale shapes and compressor
         # writes in both V4 and V4.1. Hash the same snapshot their caches use.
         if self.index_cache_layout is not None:
