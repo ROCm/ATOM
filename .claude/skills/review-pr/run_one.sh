@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Headless review of one PR: fetch -> finders -> verifiers -> gates -> collect.
+# Headless review of one PR: fetch -> finder -> verifier -> gate -> collect.
 # Lives in the review-pr skill dir and drives the rest of the skill (calls its fetch.sh and
 # triage.py). The agents are the runner's configured entrypoints (ATOM_REVIEW_AGENT,
 # ATOM_REVIEW_REFUTER_AGENT; RUNNER-SETUP.md section 2). Publishing is a separate step
@@ -12,10 +12,10 @@
 set -euo pipefail
 
 . "$(dirname "${BASH_SOURCE[0]}")/_run_lib.sh"   # the two defaults, and every part below
-# First, before the repo is located: two phases (finders, then verifiers) run in series and
-# a phase that cannot fit the budget is refused, so the budget must hold two agent timeouts.
+# First, before the repo is located: the finder and then the verifier run in series, and an
+# attempt that cannot fit the budget is refused, so the budget must hold two agent timeouts.
 if [ $(( ATOM_AGENT_TIMEOUT * 2 )) -gt "$ATOM_RUN_BUDGET" ]; then
-  echo "::error title=review-pr::ATOM_AGENT_TIMEOUT=${ATOM_AGENT_TIMEOUT}s x2 phases (finders + verifiers) exceeds ATOM_RUN_BUDGET=${ATOM_RUN_BUDGET}s, so the verifiers could not start and the review would be withheld after the finders had already run. Raise ATOM_RUN_BUDGET to at least $(( ATOM_AGENT_TIMEOUT * 2 ))s, or lower ATOM_AGENT_TIMEOUT." >&2
+  echo "::error title=review-pr::ATOM_AGENT_TIMEOUT=${ATOM_AGENT_TIMEOUT}s x2 (finder + verifier) exceeds ATOM_RUN_BUDGET=${ATOM_RUN_BUDGET}s, so the verifier could not start and the review would be withheld after the finder had already run. Raise ATOM_RUN_BUDGET to at least $(( ATOM_AGENT_TIMEOUT * 2 ))s, or lower ATOM_AGENT_TIMEOUT." >&2
   exit 2
 fi
 
@@ -34,7 +34,7 @@ fail() {  # <exit-code> <message...>
 run_traps
 
 # The run's deadline, inside the job's timeout-minutes, anchored at the start: the fetch,
-# the prompt check and the ping spend the same wall clock the agents do.
+# spends the same wall clock the agents do.
 DEADLINE=$(( $(date +%s) + ATOM_RUN_BUDGET ))
 
 # The model may not be in Claude's model catalog; disable the unknown-model window enforcement.
@@ -57,7 +57,7 @@ gate_and_collect
 
 # Drop what git can make again (_drop_worktrees: the merge target's worktree, registered
 # in $PROJ, and the head images), then WORK itself: the review is in reports/. On a
-# failure WORK is kept for whoever is paged.
+# failure WORK is kept for whoever reads the log.
 _drop_worktrees
 rm -rf "$W"
 

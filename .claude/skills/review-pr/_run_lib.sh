@@ -34,7 +34,7 @@ _on_signal() {
   echo "run_one was stopped by a signal: the run was cancelled or reached its timeout-minutes" >&2
   _drop_worktrees; exit 143
 }
-# WORK is kept on failure for whoever is paged (run_one.sh removes it on success); what
+# WORK is kept on failure for whoever reads the log (run_one.sh removes it on success); what
 # git can make again is dropped: the merge target's worktree (unregistered from $PROJ)
 # and the head images (head_images). The text artifacts stay.
 _drop_worktrees() {
