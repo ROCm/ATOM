@@ -40,6 +40,11 @@ TOKEN=$(gh api -X POST repos/ROCm/ATOM/actions/runners/registration-token --jq .
   --labels atom-bot --name <name> --work _work --unattended --replace
 ```
 
+A repo-level self-hosted runner on a public repo takes any job labeled `atom-bot`,
+including one of a workflow a pull request adds or changes, so the repo must require
+approval for fork pull request workflows from all outside contributors (Settings,
+Actions, General), and a run whose PR changes `.github/workflows` is never approved.
+
 ## 2. Machine config: the runner's `.env`
 
 The runner injects `<runner-dir>/.env` into every job. It holds machine facts only:
@@ -53,7 +58,10 @@ ATOM_REVIEW_AGENT=claude                      # the headless Claude Code entrypo
 ```
 
 No credential goes in `.env`: the Claude one is the repo secret (section 0), and a
-`CLAUDE_CODE_OAUTH_TOKEN` left there from an older setup is to be removed.
+`CLAUDE_CODE_OAUTH_TOKEN` left there from an older setup is to be removed. A non-default
+endpoint (`ANTHROPIC_BASE_URL`) or another verifier agent that needs a credential of its
+own gets it as another repo secret, added to the Review step's `env` beside
+`CLAUDE_CODE_OAUTH_TOKEN`.
 
 `ATOM_REVIEW_REFUTER_AGENT` must be one executable (the agent arguments are appended to
 it); a command that needs flags of its own is a one-line wrapper
