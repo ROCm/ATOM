@@ -205,17 +205,15 @@ def read_json(path):
 
 
 def jsonl(path):
-    """[(line number, object or None)] of a JSON-lines file; None for a bad line."""
-    try:
-        text = read_bytes(path).decode("utf-8")
-    except ValueError as exc:
-        raise PanelError(f"{pathlib.Path(path).name}: {exc}") from exc
+    """[(line number, object or None)] of a JSON-lines file; None for a bad line, one
+    that is no UTF-8 among them: the bytes are split at each newline before any is
+    decoded, so a bad line costs that line alone."""
     rows = []
-    for n, line in enumerate(text.split("\n"), 1):
-        if not line.strip():
+    for n, raw in enumerate(read_bytes(path).split(b"\n"), 1):
+        if not raw.strip():
             continue
         try:
-            row = json.loads(line)
+            row = json.loads(raw.decode("utf-8"))
         except ValueError:
             row = None
         rows.append((n, row if isinstance(row, dict) else None))

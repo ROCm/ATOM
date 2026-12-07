@@ -1771,3 +1771,10 @@ def test_a_malformed_ballot_row_is_no_vote(work, extra, why):
     tally = json.loads((work / "panel_tally.json").read_text())
     assert [x["outcome"] for x in tally["decided"]] == ["held"]
     assert any(why in x for x in tally["void"])
+
+
+def test_a_line_that_is_no_utf8_is_one_bad_line_beside_good_ones(tmp_path):
+    """HOSTILE_SWEEPS B: jsonl rejects only the line it cannot read, not the file."""
+    path = tmp_path / "findings.jsonl"
+    path.write_bytes(b'{"a": 1}\n{"b": "\xff\xfe"}\n\n{"c": 3}\n[4]\n')
+    assert _panel.jsonl(path) == [(1, {"a": 1}), (2, None), (4, {"c": 3}), (5, None)]
