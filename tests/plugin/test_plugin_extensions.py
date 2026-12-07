@@ -155,7 +155,7 @@ def test_legacy_prepare_model_scopes_sglang_compile_cache(monkeypatch, tmp_path)
     monkeypatch.setenv("ATOM_EXTENSIONS", "sgl_ext")
 
     # Fails later when translating the dummy config, after scoping TORCHINDUCTOR_CACHE_DIR.
-    with pytest.raises(Exception):  # noqa: BLE001, B017
+    with pytest.raises(Exception):  # noqa: B017
         plugin_prepare.prepare_model(config=object(), engine="sglang")
     scoped = os.environ["TORCHINDUCTOR_CACHE_DIR"]
     assert os.path.dirname(scoped) == base
