@@ -215,7 +215,7 @@ def test_a_bad_line_is_rejected_alone_and_the_card_says_so(work):
     assert [x["line"] for x in panel["rejected"]["finder-1"]] == [2, 3]
     seat(work, "v1", [("r1.1.1", "SURVIVED")])
     gate(work)
-    assert "2 finding line(s) rejected" in panel_line(work)
+    assert "2 rejected, unchecked (finder-1:2, finder-1:3)" in panel_line(work)
 
 
 @pytest.mark.parametrize(
@@ -328,8 +328,6 @@ def test_validation_is_one_line_a_tier_is_no_line(work, validation):
         lambda s: s["answers"].pop("Q7.5"),
         lambda s: s["diagnostic"].update({"3": ""}),
         lambda s: s["ledger"].pop("K4"),
-        lambda s: s["ledger"].update({"Z9": {"verdict": "CLEAR", "why": "x"}}),
-        lambda s: s["ledger"]["K2"].update(verdict="FIRE"),
         lambda s: s["ledger"]["K3"].update(verdict="MAYBE"),
         lambda s: s["ledger"]["K1"].update(why=["x"]),
         lambda s: s.update(core_files=[]),
@@ -364,19 +362,19 @@ def test_the_skeleton_holds_every_key_and_entry_union_asks_for(work, round_):
     assert (
         set(s["core_files"]) == {"a.py"} and s["core_files"]["a.py"]["tier"] == "TIER1"
     )
-    bad = _panel.step_problems(s, set(), _panel.Round(work))
+    bad = _panel.step_problems(s, _panel.Round(work))
     assert bad and not [b for b in bad if "lacks" in b or "is not an object" in b]
     keys = {"priors", "answers", "diagnostic", "core_files", "ledger"}
     for key in keys:
         cut = {k: v for k, v in s.items() if k != key}
         assert f"{key} is not an object" in _panel.step_problems(
-            cut, set(), _panel.Round(work)
+            cut, _panel.Round(work)
         )
     filled = steps(
         set(), backbone=["a.py"], priors={"r1.1.1": "fixed"} if prior else {}
     )
     assert set(filled) == set(s) == keys
-    assert _panel.step_problems(filled, set(), _panel.Round(work)) == []
+    assert _panel.step_problems(filled, _panel.Round(work)) == []
 
 
 def tier(work, path, value):
@@ -414,19 +412,16 @@ def test_every_enum_field_of_a_step_4_entry_is_checked(work, field, value):
     assert "core_files['a.py'] is not" in dropped
 
 
-def test_a_step_4_entry_names_a_file_of_the_pr(work):
-    """A Tier-3-by-Q4 file of the PR may have an entry; a file the PR does not touch
-    may not, at any tier."""
-    ok = finder(
-        work, "finder-1", [], step=steps(set(), backbone=["b.py"], tier="TIER3")
-    )
-    assert _panel.union(work, "", [ok]) == 0
-    bad = finder(
-        work, "finder-2", [], step=steps(set(), backbone=["untouched.py"], tier="TIER3")
-    )
-    assert _panel.union(work, "", [bad]) == 1
-    dropped = json.loads((work / "panel.json").read_text())["dropped"]["finder-2"]
-    assert "core_files has 'untouched.py', not a file of this PR" in dropped
+def test_an_entry_nothing_asked_for_is_not_read(work):
+    """A Step 4 entry of a file the PR does not touch, a ledger entry of a rule not
+    derived (even FIRE) and a disposition of no open finding: nothing reads them, so
+    none drops the finder or rejects anything."""
+    s = steps(set(), backbone=["untouched.py"], tier="TIER3")
+    s["ledger"]["Z9"] = {"verdict": "FIRE", "why": "x"}
+    s["priors"]["r1.9.9"] = {"disposition": "fixed", "why": "x"}
+    assert _panel.union(work, "", [finder(work, "finder-1", [], step=s)]) == 0
+    panel = json.loads((work / "panel.json").read_text())
+    assert panel["dropped"] == {} and panel["rejected"] == {}
 
 
 def test_a_rejected_important_line_backs_its_fire_and_the_review_is_not_verified(work):
@@ -437,59 +432,85 @@ def test_a_rejected_important_line_backs_its_fire_and_the_review_is_not_verified
     assert _panel.union(work, "", [a]) == 0
     panel = json.loads((work / "panel.json").read_text())
     assert panel["dropped"] == {} and panel["finders"] == [str(a)]
-    assert panel["rejected"]["finder-1"][0]["class"] == "K3"
+    assert panel["rejected"]["finder-1"] == [
+        {"line": 1, "why": ["line 999 is not a line of a.py at the head"]},
+        {"rule": "K3", "why": ["ledger FIRE K3, no accepted finding"]},
+    ]
     gate(work)
     assert verdict(work)["verdict"] == "not_verified"
-    assert "1 Important line(s) rejected" in verdict(work)["review"]
-    assert "1 Important, unchecked: finder-1:1" in panel_line(work)
+    assert "2 rejected, unchecked" in verdict(work)["review"]
+    assert "2 rejected, unchecked (finder-1:1, finder-1:K3)" in panel_line(work)
 
 
-def test_a_fire_with_no_line_of_its_class_at_all_drops_the_finder(work):
+def test_a_fire_with_no_line_of_its_class_keeps_the_finder_and_is_unchecked(work):
     a = finder(work, "finder-1", [finding("a.py", 1, "red", "K4")], fire={"K3", "K4"})
-    assert _panel.union(work, "", [a]) == 1
-    dropped = json.loads((work / "panel.json").read_text())["dropped"]["finder-1"]
-    assert "'K3' is FIRE with no finding of that class" in dropped
+    assert _panel.union(work, "", [a]) == 0
+    panel = json.loads((work / "panel.json").read_text())
+    assert panel["dropped"] == {} and len(union_rows(work)) == 1
+    assert panel["rejected"]["finder-1"] == [
+        {"rule": "K3", "why": ["ledger FIRE K3, no accepted finding"]}
+    ]
 
 
 @pytest.mark.parametrize(
-    "bad, verdict_code",
+    "raw",
     [
-        (finding("a.py", 999, "red", "K3"), "needs_work"),
-        (finding("a.py", 999, "nit", "K3"), "needs_work"),
-        (dict(finding("a.py", 999, "red", "K3"), **{"class": ["K3"]}), None),
+        "{not json\n",
+        json.dumps(finding("a.py", 1, "critical", "K3")) + "\n",
+        json.dumps(finding("a.py", 1, ["red"], "K3")) + "\n",
+    ],
+    ids=["non-json", "unknown-sev", "sev-not-text"],
+)
+def test_a_line_union_cannot_read_is_never_an_lgtm(work, raw):
+    """Nothing of a rejected line is read -- not its class, not its sev -- and K3's
+    FIRE then has no accepted finding: the finder stays, and the review is NOT
+    VERIFIED, never LGTM, whatever the line claimed."""
+    a = finder(work, "finder-1", [], raw=raw, fire={"K3"})
+    assert _panel.union(work, "", [a]) == 0
+    panel = json.loads((work / "panel.json").read_text())
+    assert panel["dropped"] == {}
+    assert [set(r) for r in panel["rejected"]["finder-1"]] == [
+        {"line", "why"},
+        {"rule", "why"},
+    ]
+    gate(work)
+    assert verdict(work)["verdict"] == "not_verified"
+
+
+@pytest.mark.parametrize(
+    "bad",
+    [
+        finding("a.py", 999, "red", "K3"),
+        finding("a.py", 999, "nit", "K3"),
+        dict(finding("a.py", 999, "red", "K3"), **{"class": ["K3"]}),
     ],
     ids=["important", "nit", "class-not-text"],
 )
-def test_one_bad_line_beside_good_ones_destroys_only_itself(work, bad, verdict_code):
-    """A finder with good K1 and K4 findings and one bad K3 line.
-    The good findings reach the union and the card whatever the bad line is; only a
-    bad line whose class cannot be read leaves K3's FIRE with nothing behind it."""
+def test_one_bad_line_beside_good_ones_destroys_only_itself(work, bad):
+    """A finder with good K1 and K4 findings and one bad K3 line: the good findings
+    reach the union and the card whatever the bad line is, and the bad line and K3's
+    FIRE with nothing accepted behind it are both named unchecked."""
     good = [finding("b.py", 2, "warn", "K1"), finding("a.py", 3, "warn", "K4")]
     a = finder(work, "finder-1", [good[0], bad, good[1]], fire={"K1", "K3", "K4"})
-    rc = _panel.union(work, "", [a])
+    assert _panel.union(work, "", [a]) == 0
     panel = json.loads((work / "panel.json").read_text())
-    if verdict_code is None:
-        assert rc == 1 and "'K3' is FIRE" in panel["dropped"]["finder-1"]
-        return
-    assert rc == 0 and panel["dropped"] == {}
+    assert panel["dropped"] == {}
     assert [(r["file"], r["line"]) for r in union_rows(work)] == [
         ("b.py", 2),
         ("a.py", 3),
     ]
-    assert [x["line"] for x in panel["rejected"]["finder-1"]] == [2]
     seat(work, "v1", [("r1.1.1", "SURVIVED"), ("r1.1.3", "SURVIVED")])
     gate(work)
-    assert verdict(work)["verdict"] == verdict_code
+    assert verdict(work)["verdict"] == "needs_work"
     assert len(verdict(work)["findings"]) == 2
-    important = bad["sev"] == "red"
-    assert ("1 Important, unchecked: finder-1:2" in panel_line(work)) is important
+    assert "2 rejected, unchecked (finder-1:2, finder-1:K3)" in panel_line(work)
 
 
-def test_a_rejected_nit_line_does_not_stop_an_lgtm(work):
+def test_a_rejected_nit_line_stops_an_lgtm(work):
     row = finding("a.py", 999, "nit", "K4")
     _panel.union(work, "", [finder(work, "finder-1", [row], fire={"K4"})])
     gate(work)
-    assert verdict(work)["verdict"] == "lgtm"
+    assert verdict(work)["verdict"] == "not_verified"
 
 
 @pytest.mark.parametrize("ruling", ["CLEAR", "N/A"])
@@ -500,14 +521,7 @@ def test_a_finding_of_a_class_the_ledger_did_not_fire_is_refused(work, ruling):
     assert _panel.union(work, "", [a]) == 0
     assert union_rows(work) == []
     rejected = json.loads((work / "panel.json").read_text())["rejected"]["finder-1"]
-    assert rejected == [
-        {
-            "line": 1,
-            "why": ["class K3 is not FIRE in the ledger"],
-            "class": "K3",
-            "sev": "red",
-        }
-    ]
+    assert rejected == [{"line": 1, "why": ["class K3 is not FIRE in the ledger"]}]
 
 
 def test_round_one_takes_the_prs_files_or_a_site_its_via_names(work):
@@ -650,10 +664,6 @@ PRIOR = [
     [
         ({"r1.1.1": "fixed"}, "priors lacks r1.1.2"),
         ({"r1.1.1": "fixed", "r1.1.2": "maybe"}, "priors['r1.1.2'] is not"),
-        (
-            {"r1.1.1": "fixed", "r1.1.2": "fixed", "r1.9.9": "withdrawn"},
-            "priors has 'r1.9.9', not an open finding of the last round",
-        ),
     ],
 )
 def test_every_prior_open_finding_needs_one_disposition(work, priors, why):

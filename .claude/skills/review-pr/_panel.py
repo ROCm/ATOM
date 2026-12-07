@@ -31,14 +31,15 @@ this PR, rules.json), `file` a path of that tree, or the PR text. A finding is i
 when its file is one of the PR's (round 1: scope.json `files`, git's list) or of the
 delta (later rounds), or, for a K2,
 K3 or K8 site, its `via` names one; a later round also takes old code marked `missed`.
-A ledger FIRE needs a finding line of that class -- accepted, or rejected with a class
-that is one line of text -- and a finding needs its class ruled FIRE. A rejected line
-rejects only itself: the finder's other lines stand, and a rejected line of an Important
-severity leaves the review at best NOT VERIFIED, its Panel line naming the rejection
-(nothing checked it, so a clean card would claim what nobody verified). Each `core_files` entry is a file of the PR, at the tier triage.py
-gave it (rules.json `tiers`). Nothing here parses text: the files are read with
-json.loads and git answers which files exist; the hidden block of a posted review is
-the text after its one fixed marker.
+A finding needs its class ruled FIRE, and a ledger FIRE an accepted finding of that
+class. Union never reads a field of a line it rejected, and a rejection never drops the
+finder: a rejected line, and a FIRE with no accepted finding, each leave the review at
+best NOT VERIFIED, its Panel line naming them (nothing checked them, so a clean card
+would claim what nobody verified). A `core_files` entry of a file of the PR is at the
+tier triage.py gave it (rules.json `tiers`); an entry nothing asked for is not read.
+Nothing here parses text: the files are read with json.loads and git answers which
+files exist; the hidden block of a posted review is the text after its one fixed
+marker.
 
 What the agents wrote is read through read_bytes: never through a link, only a regular
 file, at most MAX_FILE bytes. Each agent may write only its own directory (_run_lib.sh
@@ -487,83 +488,61 @@ def entries(steps, key, names, shape):
 
 
 def core_problems(core, rnd):
-    """Each Step 4 entry must be a file of this PR, at the tier triage.py gave it."""
+    """A Step 4 entry of a file of this PR must be at the tier triage.py gave it."""
     if rnd.tiers is None or not isinstance(core, dict):
         return []
-    bad = []
-    for path, entry in core.items():
-        if path not in rnd.tiers:
-            bad.append(f"core_files has {path!r}, not a file of this PR")
-        elif isinstance(entry, dict) and entry.get("tier") != rnd.tiers[path]:
-            bad.append(
-                f"core_files[{path!r}] is {entry.get('tier')}, triage.py says "
-                f"{rnd.tiers[path]}"
-            )
-    return bad
+    tiers = rnd.tiers
+    return [
+        f"core_files[{p!r}] is {e.get('tier')}, triage.py says {tiers[p]}"
+        for p, e in core.items()
+        if p in tiers and isinstance(e, dict) and e.get("tier") != tiers[p]
+    ]
 
 
-def step_problems(steps, classes, rnd):
+def step_problems(steps, rnd):
     """What steps.json leaves undone: a prior open finding without its disposition, an
-    answer, a check, a backbone file or a derived rule without its entry, an entry for
-    nothing asked (no file of the PR, at another tier, no prior id, a rule not derived),
-    or a rule ruled FIRE with no finding line of that class (`classes`: the classes of
-    the lines accepted and of those rejected whose class is one line of text)."""
+    answer, a check, a backbone file or a derived rule without its entry, or a file of
+    the PR at another tier than triage.py's."""
     if not isinstance(steps, dict):
         return [f"{STEPS} is not an object"]
     bad = entries(steps, "priors", list(rnd.prior), {"disposition": DISPOSITIONS})
-    priors = steps.get("priors") if isinstance(steps.get("priors"), dict) else {}
-    bad += [
-        f"priors has {n!r}, not an open finding of the last round"
-        for n in priors
-        if n not in rnd.prior
-    ]
     bad += entries(steps, "answers", ANSWERS, None)
     bad += entries(steps, "diagnostic", CHECKS, None)
     bad += entries(
         steps, "core_files", rnd.backbone, {"tier": TIERS, "status": STATUSES}
     )
     bad += core_problems(steps.get("core_files"), rnd)
-    bad += entries(steps, "ledger", rnd.rules, {"verdict": LEDGER})
-    ledger = steps.get("ledger") if isinstance(steps.get("ledger"), dict) else {}
-    bad += [
-        f"ledger has {r!r}, not derived for this PR"
-        for r in ledger
-        if r not in rnd.rules
-    ]
-    bad += [
-        f"{r!r} is FIRE with no finding of that class"
-        for r in ledger
-        if ruled(ledger, r) == "FIRE" and r not in classes
-    ]
-    return bad
+    return bad + entries(steps, "ledger", rnd.rules, {"verdict": LEDGER})
 
 
 def read_finder(finder, work, rnd):
-    """(card, steps, [(line number, finding)], [{"line", "why": [sentences], "class",
-    "sev"}]) of one finder, each of its files read once; PanelError drops it. A
-    rejection's class and sev are the line's own where each is one line of text, else
-    None."""
+    """(card, steps, [(line number, finding)], [rejection]) of one finder, each of its
+    files read once; PanelError drops it. A rejection is {"line", "why": [sentences]}
+    for a finding line, {"rule", "why"} for a ledger FIRE with no accepted finding;
+    nothing else of a rejected line is read."""
     card, steps = read_json(finder / CARD), read_json(finder / STEPS)
     why = card_problem(card)
     if why:
         raise PanelError(why)
-    ledger = steps.get("ledger") if isinstance(steps, dict) else None
-    ledger = ledger if isinstance(ledger, dict) else {}
+    bad = step_problems(steps, rnd)
+    if bad:
+        raise PanelError(f"{STEPS}: {'; '.join(bad[:3])}" + (" ..." if bad[3:] else ""))
+    ledger = steps["ledger"]
     kept, rejected = [], []
     for n, row in jsonl(finder / FINDINGS):
         bad = ["not a JSON object"] if row is None else problems(row, rnd)
         if not bad and ruled(ledger, row["class"]) != "FIRE":
             bad = [f"class {row['class']} is not FIRE in the ledger"]
         if bad:
-            said = {k: (row or {}).get(k) for k in ("class", "sev")}
-            said = {k: v if text(v) else None for k, v in said.items()}
-            rejected.append({"line": n, "why": bad, **said})
+            rejected.append({"line": n, "why": bad})
         else:
             kept.append((n, {k: row[k] for k in FIELDS if k in row}))
-    classes = {f["class"] for _, f in kept} | {r["class"] for r in rejected}
-    bad = step_problems(steps, classes - {None}, rnd)
-    if bad:
-        raise PanelError(f"{STEPS}: {'; '.join(bad[:3])}" + (" ..." if bad[3:] else ""))
+    classes = {f["class"] for _, f in kept}
+    rejected += [
+        {"rule": r, "why": [f"ledger FIRE {r}, no accepted finding"]}
+        for r in rnd.rules
+        if ruled(ledger, r) == "FIRE" and r not in classes
+    ]
     return card, steps, kept, rejected
 
 
@@ -582,20 +561,20 @@ def finding_line(finding):
 
 
 def unchecked(panel):
-    """The finding lines union rejected at an Important severity, as `finder:line`:
-    nothing verified them, so the review cannot say there is nothing to fix."""
+    """Everything union rejected, as `finder:line` (a finding line) or `finder:rule` (a
+    FIRE with no accepted finding): nothing verified it, so the review cannot say there
+    is nothing to fix."""
     return [
-        f"{name}:{r['line']}"
+        f"{name}:{r['line'] if 'line' in r else r['rule']}"
         for name, rows in sorted((panel.get("rejected") or {}).items())
         for r in rows
-        if r.get("sev") in IMPORTANT
     ]
 
 
 def review_line(posted, held, still, rejected=()):
     """(verdict code, the card's Review line) from what is posted, held back and still
-    open from an earlier round; the count is of both, each by its severity. An
-    Important line union `rejected` (unchecked) makes it at best NOT VERIFIED."""
+    open from an earlier round; the count is of both, each by its severity. Anything
+    union `rejected` (unchecked) makes it at best NOT VERIFIED."""
     imp = sum(1 for f in posted + still if f.get("sev") in IMPORTANT)
     nit = sum(1 for f in posted + still if f.get("sev") == "nit")
     count = f"{imp} Important, {nit} Nit"
@@ -608,7 +587,7 @@ def review_line(posted, held, still, rejected=()):
     elif held or rejected:
         verdict = "not_verified"
         why = [f"{len(held)} finding(s) held back"] if held else []
-        why += [f"{len(rejected)} Important line(s) rejected"] if rejected else []
+        why += [f"{len(rejected)} rejected, unchecked"] if rejected else []
         line = f"⏸ NOT VERIFIED — {', '.join(why)}, none posted"
     else:
         verdict, line = "lgtm", "✅ LGTM — 0 Important, 0 Nit, nothing to fix"
@@ -624,8 +603,8 @@ def coverage(facts):
 
 def verdict_of(rnd, card, findings, held, priors, notes, carry, rejected=()):
     """The verdict as data: everything the card and the posted review show. `priors`
-    is (still open, [(closed, why)]) of the last round's open findings; `rejected` the
-    Important lines union rejected (unchecked)."""
+    is (still open, [(closed, why)]) of the last round's open findings; `rejected` what
+    union rejected (unchecked)."""
     still, closed = priors
     verdict, review = review_line(findings, held, still, rejected)
     return {
@@ -806,8 +785,7 @@ def union(work, note, finders):
     for name, why in dropped.items():
         print(f"finder {name} dropped: {why}")
     for name, bad in rejected.items():
-        first = f"{FINDINGS}:{bad[0]['line']}: {'; '.join(bad[0]['why'])}"
-        print(f"finder {name}: {len(bad)} finding line(s) rejected: {first}")
+        print(f"finder {name}: {len(bad)} rejected: {'; '.join(bad[0]['why'])}")
     print(
         f"union: {len(rows) - len(rnd.prior)} finding(s) from {len(used)} of "
         f"{len(finders)} finder(s), and {len(rnd.prior)} open of the last round"
@@ -971,11 +949,9 @@ def panel_notes(panel, rows, voted, sat, quorum, capped, still):
     line += f" ({code(panel['note'])})" if panel.get("note") else ""
     if panel.get("dropped"):
         line += f", {len(panel['dropped'])} dropped ({', '.join(panel['dropped'])})"
-    nrej = sum(len(v) for v in panel.get("rejected", {}).values())
-    line += f", {nrej} finding line(s) rejected" if nrej else ""
-    imp = unchecked(panel)
-    # Finder names are the run's own plain names (plain_name), and the lines numbers.
-    line += f" ({len(imp)} Important, unchecked: {', '.join(imp)})" if imp else ""
+    bad = unchecked(panel)
+    # Finder names are the run's own plain names (plain_name), lines numbers, rules ids.
+    line += f", {len(bad)} rejected, unchecked ({', '.join(bad)})" if bad else ""
     line += f"; {len(voted)} of {len(sat)} verifier seat(s) voted"
     line += f" ({', '.join(voted) or 'none'}), {quorum} needed"
     line += (

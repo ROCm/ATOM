@@ -140,6 +140,13 @@ def test_a_refused_inline_review_is_posted_with_every_finding_in_the_summary(
     assert f"/blob/{AT}/atom/model_ops/moe.py#L23" in review["body"]
 
 
+def test_a_path_that_is_not_utf_8_links_to_gits_own_bytes():
+    """git printed the path's byte 0xff, which reads as the surrogate U+DCFF: the
+    link quotes that byte, never raises."""
+    f = row("a\udcff.py", 3, "warn", "x.", 1)
+    assert _publish.permalink(f).endswith(f"/blob/{AT}/a%FF.py#L3")
+
+
 def test_a_failed_call_carries_githubs_status_from_its_json_error(monkeypatch):
     # What gh api prints for a refused call: GitHub's JSON error body on stdout.
     answer = {"message": "Not Found", "documentation_url": "x", "status": "404"}

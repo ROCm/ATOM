@@ -102,7 +102,8 @@ def permalink(finding):
     at, line = finding.get("at"), finding.get("line")
     if not at or type(line) is not int:
         return None
-    path = urllib.parse.quote(finding["file"])
+    # A path git printed as bytes that are not UTF-8 holds surrogates: quote its bytes.
+    path = urllib.parse.quote(finding["file"], errors="surrogateescape")
     return f"https://github.com/{REPO}/blob/{at}/{path}#L{line}"
 
 
@@ -224,30 +225,28 @@ def post(pr, v):
 
 def main(argv):
     ap = argparse.ArgumentParser()
-    ap.add_argument("prs", nargs="+", help="PR number(s)")
+    ap.add_argument("pr", help="PR number")
     ap.add_argument("--post", action="store_true", help="post; default is a dry run")
     ap.add_argument(
         "--payload", action="store_true", help="print the review it would post"
     )
     a = ap.parse_args(argv)
     print(f"=== publish [{'POST' if a.post else 'DRY-RUN'}] as {BOT} on {REPO} ===")
-    failed = 0
+    pr = a.pr
     # What this prints quotes the verdict (the PR's paths, the findings): in the job
     # log, none of it is a workflow command.
     with _panel.commands_stopped():
-        for pr in a.prs:
-            v = verdict(pr)
-            try:
-                action, reason = decide(pr, v)
-                if action == "POST" and a.post:
-                    reason = post(pr, v)
-                if a.payload and v is not None:
-                    print(json.dumps(payload(pr, v), indent=2, ensure_ascii=False))
-            except (GhError, TooLong) as exc:
-                action, reason = "FAIL", str(exc)
-            print(f"  #{pr}: {action} — {reason}")
-            failed += action == "FAIL"
-    return 1 if failed else 0
+        v = verdict(pr)
+        try:
+            action, reason = decide(pr, v)
+            if action == "POST" and a.post:
+                reason = post(pr, v)
+            if a.payload and v is not None:
+                print(json.dumps(payload(pr, v), indent=2, ensure_ascii=False))
+        except (GhError, TooLong) as exc:
+            action, reason = "FAIL", str(exc)
+        print(f"  #{pr}: {action} — {reason}")
+    return 1 if action == "FAIL" else 0
 
 
 if __name__ == "__main__":

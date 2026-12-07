@@ -252,10 +252,10 @@ condition you looked at>"}`.
 
 `CLEAR` means you looked and it does not apply *to this diff*; it is a claim, and the
 reason is what makes it checkable ("ok", "fine" are not reasons). `union` takes the
-ledger only with exactly the derived rules (`rules.json`'s `rules`), a `FIRE` only with
-a finding line of that `class`, and a finding only of a class ruled `FIRE`; a bad
-finding line is rejected alone, and an Important one leaves the review NOT VERIFIED; a
-rule whose finding you refuted is `CLEAR`, saying so.
+ledger only with every derived rule (`rules.json`'s `rules`), and a finding only of a
+class ruled `FIRE`; a bad finding line is rejected alone, and it, or a `FIRE` with no
+accepted finding line of that `class`, leaves the review at best NOT VERIFIED; a rule
+whose finding you refuted is `CLEAR`, saying so.
 
 **The rule bodies are not in this file.** `$WORK/rules_expanded.txt`, written by
 `triage.py expand`, holds the full text of exactly the rules this diff derives — read
@@ -382,7 +382,7 @@ gh api repos/ROCm/ATOM/pulls/<N>/reviews -f event=COMMENT -F body=@"$WORK/card.m
 `union` checks each value's type and place (the file and line exist in the tree `side`
 names, the file is in scope, the class is derived and ruled FIRE) and that `steps.json`
 disposes of every prior open finding, answers every question and check, assesses each
-backbone file at its tier, and rules on exactly the derived rules. The gate reads every
+backbone file at its tier, and rules on every derived rule. The gate reads every
 file it decides from once, decides each
 finding from the ballots of the seats named, and writes `verdict.json` and `card.md` with
 the Scope line `fetch.sh` recorded; green only when the seats voted and the scope is
