@@ -2,8 +2,7 @@
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
 # Copyright (c) 2026 ATOM Project Contributors
 #
-# fetch.sh's parts that _replay_test.sh drives, as functions: fetch.sh sources this
-# file and calls them; the test sources it and calls the same functions. Each reads
+# fetch.sh's parts, as functions: fetch.sh sources this file and calls them. Each reads
 # and sets fetch.sh's globals (WORK, PROJECT_ROOT, SKILLS_ROOT, ...).
 
 # The value at <key>... in the JSON file <file>, "" when it is null or absent.
@@ -16,42 +15,13 @@ for k in sys.argv[2:]:
 print(v or "")' "$@"
 }
 
-# The issue GitHub links as closed by the PR (closingIssuesReferences), with what _asof.py
-# needs to take it as of a replay's head, through the jq filter <filter>.
-linked_issue() {  # <filter>; reads REPO PR
+# The issue GitHub links as closed by the PR (closingIssuesReferences): number, title, body.
+linked_issue() {  # reads REPO PR
   gh api graphql -F owner="${REPO%/*}" -F name="${REPO#*/}" -F number="$PR" -f query='
     query($owner: String!, $name: String!, $number: Int!) {
       repository(owner: $owner, name: $name) { pullRequest(number: $number) {
-        closingIssuesReferences(first: 1) { nodes { number title body createdAt
-          userContentEdits(first: 100) { totalCount nodes { createdAt diff } } } } } } }' \
-    --jq ".data.repository.pullRequest.closingIssuesReferences.nodes[0] | $1"
-}
-
-# The replay's repository, $WORK/repo, holding only what ATOM_REVIEW_HEAD and
-# AS_OF_BASE reach, with the skill as it ships and REVIEW.md copied in; from here on
-# PROJECT_ROOT names it.
-replay_repo() {
-  REAL_ROOT="$PROJECT_ROOT"
-  R="$WORK/repo"
-  TMP_REF="refs/review-pr-replay/${WORK##*/}"
-  git -C "$REAL_ROOT" update-ref "$TMP_REF/head" "$ATOM_REVIEW_HEAD"
-  git -C "$REAL_ROOT" update-ref "$TMP_REF/base" "$AS_OF_BASE"
-  # No reflog: a fetch's entry names the repository it came from, the real checkout.
-  git init -q "$R"
-  git -C "$R" config core.logAllRefUpdates false
-  if ! git -C "$R" fetch -q --no-tags --no-write-fetch-head "$REAL_ROOT" \
-       "$TMP_REF/head:refs/heads/replay-head" "$TMP_REF/base:refs/heads/replay-base"; then
-    git -C "$REAL_ROOT" update-ref -d "$TMP_REF/head"; git -C "$REAL_ROOT" update-ref -d "$TMP_REF/base"
-    echo "cannot build the replay's repository in $R" >&2; exit 1
-  fi
-  git -C "$REAL_ROOT" update-ref -d "$TMP_REF/head"
-  git -C "$REAL_ROOT" update-ref -d "$TMP_REF/base"
-  git -C "$R" checkout -q --detach replay-base
-  rm -rf "$R/.claude/skills/review-pr"
-  python3 "$SKILLS_ROOT/review-pr/_asof.py" ship "$SKILLS_ROOT/review-pr" \
-    "$R/.claude/skills/review-pr"
-  cp "$REAL_ROOT/REVIEW.md" "$R/REVIEW.md"
-  PROJECT_ROOT="$R"
+        closingIssuesReferences(first: 1) { nodes { number title body } } } } }' \
+    --jq '.data.repository.pullRequest.closingIssuesReferences.nodes[0] | select(.) | {number, title, body}'
 }
 
 # The run's attribute source into ATTR_SOURCE, as _scope.py decides it for every git call
@@ -68,7 +38,7 @@ git_attr() {  # reads PROJECT_ROOT ATTR_SOURCE
   git -C "$PROJECT_ROOT" --attr-source="${ATTR_SOURCE:?no attribute source: run attr_source}" "$@"
 }
 
-# pr.diff, a live review's and a replay's alike: git's diff from the merge base of
+# pr.diff: git's diff from the merge base of
 # pr_meta.json's base and head to that head, every binary change in it, at the merge
 # base's attributes (_scope.pr_diff). git has no line cap; an empty diff fails, and so
 # does one git cannot make, with git's reason.
@@ -83,8 +53,7 @@ merge_base_diff() {  # reads WORK PROJECT_ROOT SKILLS_ROOT; writes $WORK/pr.diff
 # 1 conflicted, anything else no answer. No working tree is read and no diff is applied,
 # and the merge drivers come from the merge base's .gitattributes (git_attr), never the
 # checkout's (a PR's own `merge=union` there would make a conflicting head merge cleanly):
-# a binary file, a rename or the checkout this runs in cannot change it, and a live review
-# and a replay ask the same question. No attribute source is no answer. The fact goes to
+# a binary file, a rename or the checkout this runs in cannot change it. No attribute source is no answer. The fact goes to
 # applies.json (run_one.sh and the reviewer read it there), with the merged tree git wrote
 # when the merge is
 # clean (`merged_tree`, the first field of its -z output: triage.py symbols resolves
@@ -197,18 +166,4 @@ pr_reviews() {  # reads WORK SKILLS_ROOT REPO PR
 # Bot, or this run's own login (_scope.inline_lines).
 inline_comments() {  # reads WORK SKILLS_ROOT
   python3 "$SKILLS_ROOT/review-pr/_scope.py" inline "$WORK" >> "$WORK/comments.txt"
-}
-
-# GitHub's file list for the PR into pr_files.jsonl, whole or not at all; none at a
-# historical head, where GitHub's list is the current head's.
-pr_file_list() {
-  if [ -n "${ATOM_REVIEW_HEAD:-}" ]; then
-    :  # a replay compares git with pr.diff alone: GitHub's list is the current head's
-  elif gh api --paginate "repos/$REPO/pulls/$PR/files" \
-       --jq '.[] | {filename,status,additions,deletions}' > "$WORK/pr_files.part"; then
-    mv "$WORK/pr_files.part" "$WORK/pr_files.jsonl"
-  else
-    rm -f "$WORK/pr_files.part"
-    echo "note: GitHub's file list was not fetched whole; the Scope line will say so" >&2
-  fi
 }

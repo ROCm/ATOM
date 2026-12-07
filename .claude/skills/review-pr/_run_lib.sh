@@ -5,7 +5,7 @@
 # run_one.sh's parts, as functions: run_one.sh sources this file first and calls them
 # in order, and _panel_test.sh sources it and calls the same functions with their
 # collaborators (say, fail, an agent) stubbed. Each
-# function reads and sets run_one.sh's globals (W, SKILL, PROJ, AGENT_ROOT, DEADLINE, ...).
+# function reads and sets run_one.sh's globals (W, SKILL, PROJ, DEADLINE, ...).
 
 # The knobs' defaults, set when this file is sourced.
 : "${ATOM_RUN_BUDGET:=7200}"      # 120 min, under the job's timeout-minutes of 150
@@ -17,9 +17,8 @@
 # commands AGENT_BASH allows, and writes its own output files. RUNNER-SETUP.md section 2e.
 AGENT_TOOLS="Read,Grep,Glob,Edit,Write,Bash"
 # The Bash commands an agent may run (Claude Code allow rules; dontAsk denies the rest):
-# git's read subcommands, wc, `git apply --check`, and, live, GitHub's public API without
-# a token (AGENT_GITHUB, K1: is another PR merged); a replay (ATOM_REVIEW_HEAD) asks
-# GitHub nothing, since it answers as of today.
+# git's read subcommands, wc, `git apply --check`, and GitHub's public API without a token
+# (AGENT_GITHUB, K1: is another PR merged).
 AGENT_BASH=("Bash(git log *)" "Bash(git show *)" "Bash(git blame *)" "Bash(git diff *)"
             "Bash(git grep *)" "Bash(git cat-file *)" "Bash(git ls-files *)"
             "Bash(git ls-tree *)" "Bash(git rev-parse *)" "Bash(git merge-base *)"
@@ -57,23 +56,22 @@ run_traps() {
 # read access to <own dir> and the <read tree>s besides its working directory
 # (--add-dir); and the allow rules: Edit (which covers Write) under <own dir>, the one
 # place it writes, AGENT_BASH, and the finder's own check (`_panel.py union`, the skill
-# in AGENT_ROOT). The list options take the words that follow them up to the next
+# in PROJ). The list options take the words that follow them up to the next
 # option, so -p ends them.
 agent_args() {  # <own dir> [<read tree>...]
-  local allow=("Edit(/$1/**)" "${AGENT_BASH[@]}")
-  if [ -z "${ATOM_REVIEW_HEAD:-}" ]; then allow+=("$AGENT_GITHUB"); fi
-  allow+=("Bash(python3 ${AGENT_ROOT:-$PWD}/.claude/skills/review-pr/_panel.py union *)")
+  local allow=("Edit(/$1/**)" "${AGENT_BASH[@]}" "$AGENT_GITHUB"
+               "Bash(python3 ${PROJ:-$PWD}/.claude/skills/review-pr/_panel.py union *)")
   AGENT_ARGS=(--tools "$AGENT_TOOLS" --disallowedTools 'mcp__*' --permission-mode dontAsk
               --add-dir "$@" --allowedTools "${allow[@]}" -p)
 }
 
-# <cmd...> as an agent runs: in AGENT_ROOT, within <seconds>, with no GitHub token in
+# <cmd...> as an agent runs: in PROJ (the checkout), within <seconds>, with no GitHub token in
 # its environment (the agents read GitHub's public API alone). Its exit code; 124 when
 # the time ran out. In the background and waited for, so a signal to run_one.sh is taken
 # at once (_on_signal ends it).
 agent_run() {  # <seconds> <log> <cmd...>
   local secs="$1" log="$2" rc=0; shift 2
-  (cd "$AGENT_ROOT" && exec env -u GH_TOKEN -u GITHUB_TOKEN timeout "$secs" "$@") > "$log" 2>&1 &
+  (cd "$PROJ" && exec env -u GH_TOKEN -u GITHUB_TOKEN timeout "$secs" "$@") > "$log" 2>&1 &
   wait $! || rc=$?
   return "$rc"
 }
@@ -125,19 +123,6 @@ reviewed_stop() {
   fi
 }
 
-# Where the agents run, AGENT_ROOT. A replay (ATOM_REVIEW_HEAD) runs them in the
-# repository fetch.sh built for it, $W/repo: only the objects of the replayed head, the
-# base tip of that time and the heads its kept reviews read, no remote, no FETCH_HEAD,
-# this skill and REVIEW.md copied in -- nothing of the checkout this runs from (later
-# branches, today's main, the skill's eval cases). A replay without it runs nothing. A
-# live review runs them in the checkout.
-agent_root() {
-  if [ -z "${ATOM_REVIEW_HEAD:-}" ]; then AGENT_ROOT="$PROJ"; return 0; fi
-  [ -d "$W/repo/.git" ] \
-    || fail 1 "a replay (ATOM_REVIEW_HEAD) has no repository of its own at $W/repo, so its agents would work in the checkout; nothing ran"
-  AGENT_ROOT="$W/repo"
-}
-
 # One agent: up to ATOM_REVIEW_RETRIES (default 2) attempts of ATOM_AGENT_TIMEOUT each,
 # none started past the run's DEADLINE; a timeout is not retried. It succeeds when the
 # agent exited 0 and left a non-empty <out-file>. What attempt n printed goes to
@@ -183,7 +168,7 @@ run_panel() {
   # steps.json with every key and entry union asks for, empty (_panel.skeleton).
   python3 "$SKILL/_panel.py" skeleton "$W" "$d" \
     || fail 8 "could not write the finder's steps.json skeleton (the line above says why)"
-  REVIEW_PROJ="$AGENT_ROOT" bash "$SKILL/render.sh" worker "$d" > "$LOGS/finder-1.prompt"
+  bash "$SKILL/render.sh" worker "$d" > "$LOGS/finder-1.prompt"
   agent_args "$d" ${TREES[@]+"${TREES[@]}"}
   run_agent finder "$LOGS/finder-1.prompt" "$d/card.json" "$LOGS/finder-1" "$AGENT" "${AGENT_ARGS[@]}" \
     || fail 6 "the finder did not finish (its last lines are above; what it printed is in $LOGS/finder-1/); nothing is posted"
@@ -199,7 +184,7 @@ run_panel() {
     name="v1-$(basename "$REFUTER_BIN")"
     say "verifier..."
     s=$(python3 "$SKILL/_panel.py" seat "$W" "$name") || fail 8 "could not make the verifier's seat"
-    VOTER="$name" REVIEW_PROJ="$AGENT_ROOT" bash "$SKILL/render.sh" refuter "$s" > "$LOGS/$name.prompt"
+    VOTER="$name" bash "$SKILL/render.sh" refuter "$s" > "$LOGS/$name.prompt"
     agent_args "$s" ${TREES[@]+"${TREES[@]}"}
     run_agent verifier "$LOGS/$name.prompt" "$s/ballot.jsonl" "$LOGS/$name" "$REFUTER_BIN" "${AGENT_ARGS[@]}" \
       || fail 6 "the verifier did not finish (its last lines are above; what it printed is in $LOGS/$name/); nothing is posted"

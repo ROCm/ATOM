@@ -26,16 +26,9 @@ ENV = dict(
     GIT_COMMITTER_EMAIL="t@t",
 )
 MOVED = "".join(f"line {i}\n" for i in range(40))
+
+
 # What GitHub's pulls/N/files says for the head the fixture builds.
-GITHUB = [
-    {"filename": "a.py", "status": "modified", "additions": 1, "deletions": 1},
-    {"filename": "new.py", "status": "added", "additions": 2, "deletions": 0},
-    {"filename": "gone.py", "status": "removed", "additions": 0, "deletions": 1},
-    {"filename": "moved.txt", "status": "renamed", "additions": 1, "deletions": 0},
-    {"filename": "logo.bin", "status": "modified", "additions": 0, "deletions": 0},
-]
-
-
 def run(root, *args):
     return subprocess.run(
         ["git", "-C", str(root), *args],
@@ -82,8 +75,6 @@ def pr(tmp_path, monkeypatch):
     }
     (work / "pr_meta.json").write_text(json.dumps(meta), encoding="utf-8")
     (work / "pr.diff").write_bytes(run(root, "diff", "-M", base, head))
-    rows = "".join(json.dumps(r) + "\n" for r in GITHUB)
-    (work / _scope.PR_FILES).write_text(rows, encoding="utf-8")
     (work / _scope.REVIEWS).write_text("", encoding="utf-8")  # no review yet
     return root, work
 
@@ -101,69 +92,6 @@ def test_the_whole_diff_passes_and_the_script_writes_the_scope_line(pr):
     assert whole is True
     assert line.startswith("Scope: full -- PR #7 round 1, the whole diff; at head ")
     assert line.endswith(": 5 files +4 -2")
-
-
-def test_a_diff_missing_a_file_is_partial(pr):
-    root, work = pr
-    text = (work / "pr.diff").read_text(encoding="utf-8")
-    cut = text.index("diff --git a/gone.py")
-    rest = text.index("diff --git", cut + 1)
-    (work / "pr.diff").write_text(text[:cut] + text[rest:], encoding="utf-8")
-    line, whole = scope(root, work)
-    assert whole is False and line.startswith("Scope: partial -- PR #7")
-
-
-@pytest.mark.parametrize(
-    "rows, shown",
-    [
-        (
-            [dict(GITHUB[0], additions=9)] + GITHUB[1:],
-            "a.py: GitHub has ('modified', 9, 1), git has ('M', 1, 1)",
-        ),
-        (
-            [dict(GITHUB[0], status="added")] + GITHUB[1:],
-            "a.py: GitHub has ('added', 1, 1), git has ('M', 1, 1)",
-        ),
-        (GITHUB[1:], "a.py: not in GitHub's file list"),
-        # A path is the author's: a code span, so it cannot hide the card.
-        (
-            GITHUB + [dict(GITHUB[0], filename="<!-- x.py")],
-            "<!-- x.py: GitHub has ('modified', 1, 1), git has (None, None, None)",
-        ),
-    ],
-    ids=["count", "status", "missing", "extra"],
-)
-def test_github_disagreeing_with_git_is_partial(pr, rows, shown):
-    root, work = pr
-    text = "".join(json.dumps(r) + "\n" for r in rows)
-    (work / _scope.PR_FILES).write_text(text, encoding="utf-8")
-    line, whole = scope(root, work)
-    assert whole is False and line.startswith("Scope: partial -- PR #7")
-    assert line.endswith(": " + _panel.code(shown)) and line.count("<!--") <= 1
-
-
-def test_a_file_only_pr_diff_has_is_partial(pr):
-    """pr.diff, the text the reviewer read, carries a file the PR does not change."""
-    root, work = pr
-    extra = (
-        "diff --git a/extra.py b/extra.py\nnew file mode 100644\n"
-        "--- /dev/null\n+++ b/extra.py\n@@ -0,0 +1 @@\n+x\n"
-    )
-    with (work / "pr.diff").open("a", encoding="utf-8") as fh:
-        fh.write(extra)
-    line, whole = scope(root, work)
-    assert whole is False and _panel.code("extra.py: only in pr.diff") in line
-
-
-def test_a_github_list_at_its_cap_is_unverified(pr):
-    """pulls/N/files stops at GITHUB_FILE_CAP files: a list that long may be cut."""
-    root, work = pr
-    rows = [dict(GITHUB[0], filename=f"f{i}.py") for i in range(_scope.GITHUB_FILE_CAP)]
-    text = "".join(json.dumps(r) + "\n" for r in rows)
-    (work / _scope.PR_FILES).write_text(text, encoding="utf-8")
-    line, whole = scope(root, work)
-    assert whole is False
-    assert line.startswith("Scope: unverified") and "at most 3000 files" in line
 
 
 def test_scope_json_carries_gits_file_list(pr):
@@ -227,23 +155,6 @@ def test_scope_json_says_a_head_is_already_reviewed_only_when_the_newest_is_on_i
     )
     scope(root, work)
     assert json.loads((work / _scope.RECORD).read_text())["reviewed"] is False
-    # A replay at this head re-reviews it on purpose and posts nothing: never stopped.
-    post(work, bot(here, [], at="2026-12-02T00:00:00Z"))
-    meta["asOf"] = {"cutoff": "2026-12-03T00:00:00+00:00", "later_head": False}
-    (work / "pr_meta.json").write_text(json.dumps(meta), encoding="utf-8")
-    scope(root, work)
-    assert json.loads((work / _scope.RECORD).read_text())["reviewed"] is False
-
-
-def test_numstat_reads_a_rename_and_sums_the_records_of_one_path():
-    """A rename's entry names its destination. `git apply --numstat` reads a type
-    change (a file made a link, a link a file, a file a submodule) as a deletion and an
-    addition of one path: two records, summed; a binary record makes the path binary."""
-    raw = b"1\t2\ta.py\x003\t0\t\x00old.txt\x00new.txt\x00-\t-\tlogo.bin\x00"
-    want = {"a.py": (1, 2, False), "new.txt": (3, 0, False), "logo.bin": (0, 0, True)}
-    assert _scope.numstat(raw) == want
-    raw = b"0\t1\ts\x001\t0\ts\x00-\t-\tb\x002\t0\tb\x00"
-    assert _scope.numstat(raw) == {"s": (1, 1, False), "b": (2, 0, True)}
 
 
 def test_changes_reads_raw_and_numstat_records_of_one_diff():
@@ -350,14 +261,6 @@ def test_type_changes_and_a_mode_change_are_whole_under_any_config(
         "s": ("T", 1, 1),
         "sub": ("T", 1, 1),
     }
-    status = {"M": "modified", "T": "changed"}
-    rows = [
-        {"filename": p, "status": status[s], "additions": a, "deletions": d}
-        for p, (s, a, d) in want.items()
-    ]
-    (work / _scope.PR_FILES).write_text(
-        "".join(json.dumps(r) + "\n" for r in rows), encoding="utf-8"
-    )
     (work / _scope.REVIEWS).write_text("", encoding="utf-8")
     line, whole = scope(root, work)
     assert whole is True, line
@@ -416,13 +319,6 @@ def rebased(root, work):
     old, base = meta["headRefOid"], meta["baseRefOid"]
     head = commit(root, {"a.py": "x = 3\n"})
     (work / "pr.diff").write_bytes(run(root, "diff", "-M", base, head))
-    rows = [
-        dict(r, additions=1, deletions=1) if r["filename"] == "a.py" else r
-        for r in GITHUB
-    ]
-    (work / _scope.PR_FILES).write_text(
-        "".join(json.dumps(r) + "\n" for r in rows), encoding="utf-8"
-    )
     post(work, bot(old, ["r1.1.1"]))
     meta.update(headRefOid=head)
     (work / "pr_meta.json").write_text(json.dumps(meta), encoding="utf-8")
@@ -446,7 +342,8 @@ def test_a_later_head_is_a_delta_round_with_its_range_diff(pr):
 
 def test_only_this_skills_own_reviews_are_rounds(pr):
     """Not the author, not another account carrying a block, not another login in
-    the bot's past names, not a review without a block, not this head, and one head once."""
+    the bot's past names, not a review without a block, not this head, and one head once.
+    """
     root, work = pr
     meta = json.loads((work / "pr_meta.json").read_text(encoding="utf-8"))
     b, c, d = "b" * 40, "c" * 40, "d" * 40
@@ -602,26 +499,6 @@ def test_a_last_reviewed_head_that_is_gone_makes_a_full_round(pr):
     assert not (work / _scope.RANGE_DIFF).exists()
 
 
-@pytest.mark.parametrize(
-    "later, words",
-    [
-        (True, "GitHub's file list is for a later head"),
-        (False, "GitHub's file list was not read"),
-    ],
-)
-def test_a_historical_head_compares_git_with_the_diff_alone(pr, later, words):
-    """A later head is named only when the PR's head moved after the replayed one."""
-    root, work = pr
-    meta = json.loads((work / "pr_meta.json").read_text(encoding="utf-8"))
-    meta["asOf"] = {"cutoff": "2026-11-01T00:00:00+00:00", "later_head": later}
-    (work / "pr_meta.json").write_text(json.dumps(meta), encoding="utf-8")
-    (work / _scope.PR_FILES).unlink()
-    line, whole = scope(root, work)
-    assert whole is True
-    assert "historical head" in line
-    assert words in line
-
-
 def test_the_round_is_the_carried_blocks_plus_one_even_at_a_head_seen_before(pr):
     """H1 was round 1, H2 round 2; the PR goes back to H1. H1 is not already reviewed
     (the bot's newest review is H2's: _scope.reviewed, the rule publish asks too), so
@@ -664,13 +541,6 @@ def test_a_block_whose_round_is_not_a_round_is_no_block(pr, rnd):
     assert _scope.prior_open(meta, rows) == []
 
 
-def test_no_github_file_list_is_unverified(pr):
-    root, work = pr
-    (work / _scope.PR_FILES).unlink()
-    line, whole = scope(root, work)
-    assert whole is False and line.startswith("Scope: unverified")
-
-
 def test_the_review_depth_attribute_is_the_merge_bases(tmp_path):
     """scope.json carries each file's review-depth from the .gitattributes of the merge
     base: the repository's declaration, which the PR's own .gitattributes does not
@@ -700,7 +570,6 @@ def test_the_review_depth_attribute_is_the_merge_bases(tmp_path):
         "number": 7,
         "baseRefOid": base,
         "headRefOid": head,
-        "asOf": {"cutoff": "2026-12-01T00:00:00+00:00", "later_head": False},
     }
     (work / "pr_meta.json").write_text(json.dumps(meta), encoding="utf-8")
     (work / "pr.diff").write_bytes(run(root, "diff", "-M", base, head))
@@ -733,12 +602,10 @@ def test_a_renames_status_and_counts_are_read_at_one_attribute_source(tmp_path):
     lf = "".join(f"{x}\n" for x in lines)
     head = commit(root, {".gitattributes": attrs + "*.cpp -diff\n", "k2.cpp": lf})
     meta = {"number": 7, "baseRefOid": base, "headRefOid": head}
-    meta["asOf"] = {"cutoff": "2026-12-01T00:00:00+00:00", "later_head": False}
     (work / "pr_meta.json").write_text(json.dumps(meta), encoding="utf-8")
     (work / "pr.diff").write_bytes(_scope.pr_diff(root, meta))
-    _head, _mbase, files, bad = _scope.facts(work, root)
+    _head, _mbase, files = _scope.facts(work, root)
     assert files["k2.cpp"] == ("R", 10, 10, False, "k.cpp") and "k.cpp" not in files
-    assert bad == []
 
 
 def test_a_base_that_moved_past_the_fork_is_read_at_the_merge_base(
@@ -759,7 +626,6 @@ def test_a_base_that_moved_past_the_fork_is_read_at_the_merge_base(
     run(root, "checkout", "-q", "main")
     tip = commit(root, {".gitattributes": "*.cpp review-depth=data\n", "m.py": "m=2\n"})
     meta = {"number": 7, "baseRefOid": tip, "headRefOid": head}
-    meta["asOf"] = {"cutoff": "2026-12-01T00:00:00+00:00", "later_head": False}
     (work / "pr_meta.json").write_text(json.dumps(meta), encoding="utf-8")
     (work / "pr.diff").write_bytes(_scope.pr_diff(root, meta))
     (work / _scope.REVIEWS).write_text("", encoding="utf-8")
@@ -786,14 +652,14 @@ def test_a_base_that_moved_past_the_fork_is_read_at_the_merge_base(
 
 # git's commands whose answer .gitattributes can change (diff drivers, binary, renames,
 # merge drivers, the attributes themselves).
-ATTRIBUTE_SENSITIVE = {"diff-tree", "range-diff", "apply", "check-attr", "merge-tree"}
+ATTRIBUTE_SENSITIVE = {"diff-tree", "range-diff", "check-attr", "merge-tree"}
 
 
 def test_every_attribute_sensitive_git_call_of_a_round_reads_the_merge_base(
     pr, monkeypatch
 ):
     """Every git call record makes on a delta round (the range-diff, the delta's names,
-    the diff, pr.diff's numstat, review-depth), seen at _scope.git, the one way to git:
+    the diff, review-depth), seen at _scope.git, the one way to git:
     each that .gitattributes can change names the merge base as --attr-source (git_at).
     """
     root, work = pr

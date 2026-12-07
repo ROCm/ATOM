@@ -101,7 +101,6 @@ def scoped_trees(top, base_tree, head_tree):
     base = commit(root, base_tree, "base")
     head = commit(root, head_tree, "head")
     meta = {"number": 7, "title": "t", "baseRefOid": base, "headRefOid": head}
-    meta["asOf"] = {"cutoff": "2026-12-01T00:00:00+00:00", "later_head": False}
     (work / "pr_meta.json").write_text(json.dumps(meta), encoding="utf-8")
     # pr.diff as fetch.sh writes it: its merge_base_diff.
     env = dict(

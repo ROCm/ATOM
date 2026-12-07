@@ -32,7 +32,7 @@ capped, at three. Dropping a real finding to hit a number is the one trade this 
 
 `{{WORK}}` holds all of Step 1's output: `pr.diff`, `pr_meta.json`, `base_head.txt`, `rules.txt`,
 `rules_expanded.txt`, `applies.txt`, `merge_target.txt`, `symbols.txt` (the imports the PR
-adds, resolved in the merged tree, and what was not checked), `index_width_scan.txt`,
+adds, resolved in the merged tree, and what was not checked),
 `validation_requirement.json`, `validation.txt`, `scope.json`,
 `reviews.jsonl`, `review_comments.json`, `comments.txt` (the prior and inline reviewer
 comments), `how_to_confirm.txt`, `prior.jsonl` (the last round's open findings,
@@ -41,13 +41,6 @@ later round `range_diff.txt`, plus `merge-target/` (the base-side worktree) and 
 (the PR head file tree). Guards, twins, sibling variants, tests and FlyDSL bounds are
 yours to read in the code: no script judges them for you.
 `artifacts.txt` is the list Step 1 actually wrote; it is the authority where this list differs.
-
-When `pr_meta.json` carries `asOf`, this is a replay at an earlier head (an eval): `WORK`
-holds the PR as it was then, and `{{PROJ}}` is a repository holding only that head, the
-base tip of that time and the heads the kept reviews read. Do not ask GitHub anything (the PR's reviews, comments, later
-commits or current body; another PR's state for K1; a CI run): GitHub answers as of
-today, and what came after the head is the answer being scored. Write such a check as
-not checkable in a replay.
 
 **Both worktrees are read-only**: do not write into them or create symlinks pointing at them.
 

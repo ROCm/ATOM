@@ -31,7 +31,7 @@ K1 K2 go to every PR, K5 K8 to every PR that changes code, and K3 K4 K6 K7 K9 K1
 every PR that changes product code; the reviewer decides whether each one applies.
 triage.py's FAMILIES table says which rules each family carries and which kinds of path
 -- and, for the few keyed on an import, which top-level package `ast` finds -- derive it
-(MAPPING.md is rendered from that table); this module says what kind each path is,
+this module says what kind each path is,
 decides rules.txt's `depth:` line from the areas and facts alone (DEEP_AREAS,
 DEEP_FACTS), never from which families fired, and writes the same facts as rules.json.
 """
@@ -340,8 +340,8 @@ def write_facts(path, coverage, depth, rules, families, tiers=None):
 
 # ---------------------------------------------------------------- validation triage
 # Whether this PR needs runtime evidence at all, and if so, what could carry it: decided
-# here, executable, for the same reason the D9 scan runs in fetch.sh -- a judgement the
-# checklist asks for mid-review is a judgement that does not get made, and a verdict line
+# here, executable: a judgement the checklist asks for mid-review is a judgement that
+# does not get made, and a verdict line
 # with two states reported a README fix as the same "NOT RUN" as an unvalidated kernel
 # rewrite. This review runs none: a run the reviewer READS -- a CI job at this head, the
 # numbers the PR posts -- is the evidence, and a required run nobody made is a gap in it.

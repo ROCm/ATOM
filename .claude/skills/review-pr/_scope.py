@@ -1,23 +1,13 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
 # Copyright (c) 2026 ATOM Project Contributors
-"""The card's Scope line and the round: was the diff the reviewer read the PR's whole
-diff, and what did earlier rounds leave open?
+"""The card's Scope line and the round: which diff the reviewer read, and what did
+earlier rounds leave open?
 
-Three lists of the PR's files, each from a structured source, must agree, path by
-path, on (status, additions, deletions):
-
-- GitHub's `pulls/N/files`, fetched by fetch.sh into pr_files.jsonl;
-- one `git diff-tree -r --raw --numstat -z` from the merge base of pr_meta.json's baseRefOid
-  and headRefOid to that head (status and counts from one rename detection);
-- `git apply --numstat -z` of pr.diff, the text the reviewer read.
-
-Each reads .gitattributes from the merge base (attr_source, git_at), never the checkout.
-
-At a head given explicitly (ATOM_REVIEW_HEAD, an eval case's historical head:
-pr_meta.json carries `asOf`) GitHub's list would be the PR's current head's, so fetch.sh
-does not fetch it; only git and pr.diff are compared, and the line says so, and that
-the list is for a later head only when the PR's head has moved since (`later_head`).
+The PR's files come from one `git diff-tree -r --raw --numstat -z` from the merge base of
+pr_meta.json's baseRefOid and headRefOid to that head (status and counts from one rename
+detection), reading .gitattributes from the merge base (attr_source, git_at), never the
+checkout. pr.diff is git's diff of the same two commits (pr_diff).
 
 The round comes from the reviews fetch.sh saved from GraphQL (its raw pages, mapped to
 reviews.jsonl by rows_from_graphql; a missing or malformed list stops the run), and only
@@ -52,8 +42,7 @@ rename's source -- and `from`, the merge base's path a rename was made from), an
 is the run's one list of the
 PR's files: triage.py gives each of them its tier and reads its lines and blobs from
 git (entry, blob), fetch.sh's head_images writes their head blobs (head-images), and _panel.py
-takes a finding's file scope from it. facts() reads pr.diff through `git apply --numstat
--z`, to compare it with git's lists; triage.py never opens it (triage_test.py).
+takes a finding's file scope from it; triage.py never opens pr.diff (triage_test.py).
 
 Already reviewed: the bot's newest submitted review is on this head (`reviewed`). One
 rule, decided here before any agent runs (scope.json `reviewed`: run_one.sh stops) and
@@ -62,8 +51,7 @@ newest, not any review on this head: a review is the bot's state as of its round
 PR that returns to a head reviewed before (H1, then H2, then H1 again) carries the
 findings round 2 left open at H2, which no review on H1 disposed of, so H1 is reviewed
 again as round 3 and that review is posted. A request at a head whose newest review is
-already the bot's has nothing new to say, and runs nothing. A replay at a historical
-head (`asOf`) posts nothing and re-reviews on purpose: it is never already reviewed.
+already the bot's has nothing new to say, and runs nothing.
 
 `record` runs in fetch.sh, before any agent: it writes scope.json with the Scope line
 and whether it is whole (`full` or `delta`), which _panel.py's gate copies into the
@@ -80,7 +68,6 @@ import _identity
 import _panel
 
 RECORD = "scope.json"
-PR_FILES = "pr_files.jsonl"
 REVIEWS = "reviews.jsonl"
 REVIEWS_RAW = "reviews_graphql.json"
 RANGE_DIFF = "range_diff.txt"
@@ -90,17 +77,6 @@ RANGE_DIFF = "range_diff.txt"
 REVIEW_DEPTH = "review-depth"
 # A symbolic link's mode in a git tree.
 SYMLINK = "120000"
-# pulls/N/files lists at most this many files; a PR that reaches it is unverified.
-GITHUB_FILE_CAP = 3000
-# git's status letter -> GitHub's statuses for the same change.
-GITHUB_STATUS = {
-    "A": ("added",),
-    "D": ("removed",),
-    "M": ("modified", "changed"),
-    "T": ("changed",),
-    "R": ("renamed",),
-    "C": ("copied",),
-}
 
 
 class ScopeError(Exception):
@@ -182,8 +158,7 @@ def diff_tree(root, source, *args):
 
 def pr_diff(root, meta):
     """git's diff from the merge base to pr_meta.json's head, with every binary change
-    in it (`--binary`): pr.diff, a live review's and a replay's (fetch.sh
-    merge_base_diff)."""
+    in it (`--binary`): pr.diff (fetch.sh merge_base_diff)."""
     source = attr_source(root, meta)
     return diff_tree(
         root, source, "-p", *DIFF_OPTS, "--binary", source, meta["headRefOid"]
@@ -218,11 +193,6 @@ def numstat_fields(f):
         )
         i += 1
     return out
-
-
-def numstat(raw):
-    """numstat_fields of a `--numstat -z` output (git apply's)."""
-    return numstat_fields(fields(raw))
 
 
 def changes(raw):
@@ -293,57 +263,20 @@ def base_path(path, change):
     return path if change["from"] is None else change["from"]
 
 
-def historical(meta):
-    """Whether this review reads the PR at an earlier head (_asof.py's `asOf`)."""
-    return bool(meta.get("asOf"))
-
-
 def read_meta(work):
-    """(pr_meta, GitHub's rows or None at a historical head)."""
+    """pr_meta.json."""
     try:
-        meta = json.loads((work / "pr_meta.json").read_text(encoding="utf-8"))
-        if historical(meta):
-            return meta, None
-        rows = (work / PR_FILES).read_text(encoding="utf-8").splitlines()
-        github = [json.loads(r) for r in rows if r.strip()]
+        return json.loads((work / "pr_meta.json").read_text(encoding="utf-8"))
     except (OSError, ValueError) as exc:
-        raise ScopeError(f"pr_meta.json or {PR_FILES} unreadable: {exc}") from exc
-    if len(github) >= GITHUB_FILE_CAP:
-        raise ScopeError(f"GitHub lists at most {GITHUB_FILE_CAP} files")
-    return meta, github
-
-
-def disagreements(ours, read, github):
-    """Where pr.diff (`read`) or GitHub's rows (unless None) differ from git's."""
-    bad = [
-        f"{p}: pr.diff has {read.get(p)}" for p in ours if read.get(p) != ours[p][1:4]
-    ]
-    bad += [f"{p}: only in pr.diff" for p in read if p not in ours]
-    if github is None:
-        return bad
-    for row in github:
-        path = row.get("filename")
-        want = ours.get(path, (None, None, None))[:3]
-        seen = (row.get("status"), row.get("additions"), row.get("deletions"))
-        same_status = seen[0] in GITHUB_STATUS.get(want[0], ())
-        if not same_status or seen[1:] != want[1:]:
-            bad.append(f"{path}: GitHub has {seen}, git has {want}")
-    named = {row.get("filename") for row in github}
-    bad.extend(f"{p}: not in GitHub's file list" for p in ours if p not in named)
-    return bad
+        raise ScopeError(f"pr_meta.json unreadable: {exc}") from exc
 
 
 def facts(work, root):
-    """(head, merge base, {path: (status, additions, deletions, binary, source)},
-    disagreements)."""
-    work = pathlib.Path(work)
-    meta, github = read_meta(work)
+    """(head, merge base, {path: (status, additions, deletions, binary, source)})."""
+    meta = read_meta(pathlib.Path(work))
     mbase, head = attr_source(root, meta), meta["headRefOid"]
     raw = diff_tree(root, mbase, "--raw", "--numstat", "-z", *DIFF_OPTS, mbase, head)
-    ours = changes(raw)
-    diff = (work / "pr.diff").read_bytes()
-    read = numstat(git_at(root, mbase, "apply", "--numstat", "-z", "-", stdin=diff))
-    return head, mbase, ours, disagreements(ours, read, github)
+    return head, mbase, changes(raw)
 
 
 def login_of(user):
@@ -569,24 +502,10 @@ def scope_line(meta, info, found):
     pr = meta.get("number")
     if isinstance(found, ScopeError):
         return f"Scope: unverified -- PR #{pr}: {found}", False
-    head, mbase, files, bad = found
+    head, mbase, files = found
     adds = sum(f[1] for f in files.values())
     dels = sum(f[2] for f in files.values())
     at = f"head {head[:12]}"
-    if historical(meta):
-        why = (
-            "is for a later head"
-            if meta["asOf"].get("later_head") is True
-            else "was not read"
-        )
-        at = (
-            f"historical head {head[:12]} (git and pr.diff compared; GitHub's file "
-            f"list {why})"
-        )
-    if bad:
-        more = f" (+{len(bad) - 1} more)" if len(bad) > 1 else ""
-        # A path is the PR author's: a code span, so a name opens no markdown or reference.
-        return f"Scope: partial -- PR #{pr} at {at}: {_panel.code(bad[0])}{more}", False
     kind, words = round_words(info, head)
     stat = f"{len(files)} files +{adds} -{dels}"
     line = (
@@ -639,9 +558,7 @@ def record(work, root):
     data = {
         "line": line,
         "whole": whole,
-        # A replay (an eval case's head) reviews a head again on purpose, and posts
-        # nothing: it is never already reviewed.
-        "reviewed": not historical(meta) and reviewed(meta.get("headRefOid"), rows),
+        "reviewed": reviewed(meta.get("headRefOid"), rows),
         "round": info,
         "delta": delta,
         # The PR's files as git names them (None when git could not say): the one list

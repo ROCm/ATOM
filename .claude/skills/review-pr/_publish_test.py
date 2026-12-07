@@ -139,7 +139,10 @@ def test_a_refused_inline_review_is_posted_with_every_finding_in_the_summary(
 def test_a_token_of_another_account_posts_nothing(report, gh, capsys):
     gh.login = "someone-else"
     assert _publish.main(["9999", "--post"]) == 1
-    assert gh.posted == [] and "the token belongs to someone-else" in capsys.readouterr().out
+    assert (
+        gh.posted == []
+        and "the token belongs to someone-else" in capsys.readouterr().out
+    )
 
 
 def test_no_verdict_is_a_failure_unless_the_head_was_already_reviewed(report, gh):
@@ -157,8 +160,13 @@ def test_a_merged_pr_is_not_posted(report, gh):
 
 def test_a_head_the_bot_already_reviewed_is_not_posted_again(report, gh):
     gh.reviews = [
-        {"user": {"login": "aiter-bot"}, "commit_id": HEAD, "state": "COMMENTED",
-         "submitted_at": "2026-01-01T00:00:00Z", "body": "x"}
+        {
+            "user": {"login": "aiter-bot"},
+            "commit_id": HEAD,
+            "state": "COMMENTED",
+            "submitted_at": "2026-01-01T00:00:00Z",
+            "body": "x",
+        }
     ]
     assert _publish.decide("9999", _publish.verdict("9999"))[0] == "SKIP"
     gh.reviews[0]["submitted_at"] = None  # a pending review was never posted

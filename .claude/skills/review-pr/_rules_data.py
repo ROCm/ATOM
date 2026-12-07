@@ -1,72 +1,12 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
 # Copyright (c) 2026 ATOM Project Contributors
-"""ATOM's review rules as data, one record per rule id: the source rules.md is
-rendered from (`triage.py render`) and `triage.py expand` looks a rule up in. Edit
-a record here, then run `python3 triage.py render` and commit both; the selftest
-lane's `triage.py rendered` fails on a rules.md that differs from its render.
+"""ATOM's review rules as data, one record per rule id: `triage.py expand` injects the
+bodies of the rules derived for a PR into its review.
 
-PREAMBLE is rules.md's text before its first category; CATEGORIES each heading, the
-text before its first rule (`intro`) and, optionally, after its table (`outro`); RULES each
+CATEGORIES holds each heading and the text before its first rule (`intro`); RULES each
 rule: `id`, `category` (a CATEGORIES key), `title` (its heading line after
 `**<id> — `) and `body`, or for a housekeeping row `title`, `trigger` and `flag`.
-"""
-
-PREAMBLE = """\
-# ATOM review rules
-
-Rendered from `_rules_data.py` by `triage.py render`. Do not edit — edit the record there
-and render; `triage.py rendered` (the selftest lane) fails on a copy that differs.
-
-Rule bodies, injected into a review by `triage.py expand` according to the
-families triage derived for the diff. They are NOT in SKILL.md: the median PR
-needs a fraction of them, and shipping all of them into every review costs
-attention that the derived subset is supposed to buy back.
-
-A rule is either anchored on a real ATOM PR, or it says in its own body that it is
-not. Seven bodies currently say so -- B1, D4, E3, G2, H1, H2 and T6 are carried from
-aiter with no ATOM-native instance found despite a search, and A3 cites an unmerged
-commit. They are kept as preventive rules and labelled, not quietly presented as
-evidenced; deleting them is a separate decision from pretending they are cited.
-
-The bar for ADDING one is unchanged and stricter: a merged ATOM fix of that exact
-shape, or it does not go in. "Carried from aiter" is a description of history, never
-a licence. One body entered short of it, and says so: J1 is an iron rule the user
-decided on 2026-12-01, anchored on a real defect in merged ATOM code whose failure was
-observed on ATOM's own suite, but whose fix was not yet merged when the rule was
-written. Its body names the branch; when the fix lands, the citation is to be replaced
-by the merged sha.
-
-## Descent from `references/rule-catalog.md`
-
-This file and the team's `references/rule-catalog.md` share an ancestor, which is
-why the A-G sections and ids `A1-A3`, `B1-B6`, `C1-C3`, `D1-D9`, `E1-E3`, `F1`, `G1`
-mean the same thing in both. The catalog is the human-facing authority; this file is
-what `triage.py expand` injects. Where they differ, they differ on purpose, and the
-two divergences are recorded here so neither reads as drift:
-
-**This file carries 31 rules the catalog does not.** `A4 A5 B7 D10 D11 E4 F2 G2`
-extend existing families; `H` (batch object invariants), `I` (stateful cache
-invariants), `J` (process environment invariants), `K` (the repo's `REVIEW.md`
-checklist) and `T` (Triton kernel review) are new families; `STEP4` is a pseudo-rule, a
-step to perform rather than a defect shape; `N1-N6` are distilled
-from `references/maintainer-lens.md` section 3 -- the maintainer's lens -- so a
-reviewer reading the lens and a bot applying `N1-N6` are applying the same standard.
-`HK1-HK7` are here too, as the Housekeeping table rather than numbered bodies.
-
-**This file does not carry `P1-P5`.** The catalog's performance-evidence family was
-removed here on evidence, not taste: none of the five had an ATOM citation, a
-targeted search for each found no ATOM instance, and they were the only ids in
-`UNREACHABLE_BY_DESIGN` whose section header claimed "always check" -- no evidence
-AND no trigger. The asks themselves did not disappear: SKILL.md Step 3's "Performance
-optimization" item asks the reviewer to read the PR's numbers (units, baseline, shapes)
-and its tests directly. The full reasoning is at the end of this file.
-**If an ATOM instance of any one of them turns up, re-add that one with its citation
--- not the family uncited.** Re-adding them wholesale from the catalog would undo a
-decision that was made with a search behind it.
-
----
-
 """
 
 CATEGORIES = [
@@ -230,101 +170,12 @@ uncited.
 """,
     },
     {
-        "key": "Performance",
-        "heading": "### Performance Evidence (P1-P5) — landed here, then removed",
-        "intro": """\
-
-The whole family (perf-claim benchmark numbers, production shapes, reproducibility, TP/PP/DP/
-DCP/EP split coverage, hidden recurring cost) had zero ATOM citations from the start — carried
-in from a pre-pipeline checklist, not derived from any ATOM commit, PR, or review comment, and
-a targeted search for each of the five (benchmark-numbers asks, toy-shape complaints, missing
-repro info, TP-split shape bugs, hidden-setup-cost benchmarks) found no ATOM instance for any
-of them. P1-P5 were also the only rule ids in `UNREACHABLE_BY_DESIGN` whose containing section
-header claimed "always check" — i.e. doubly weak: no evidence AND no trigger, unlike D6/D8/D9,
-which stay `UNREACHABLE_BY_DESIGN` on the strength of real cited evidence reached by another
-route (a scanner, a fake-function diff). A rule with neither a citation nor a path to firing
-is not a weaker version of a real rule, it is prose with nothing under it.
-
-The underlying asks have not disappeared from the skill: SKILL.md Step 3's "Performance
-optimization" item asks for "no units/baseline named," "shapes are all small," and similar
-evidence to be read in the PR body and its tests and judged directly, without citing a rule id
-that has no ATOM instance behind it. If an ATOM-evidenced instance of any of these five turns up
-later, re-add the specific one with that citation — not the whole family uncited.
-
----
-
-""",
-    },
-    {
         "key": "Housekeeping",
         "heading": "### Housekeeping (quick scan)",
         "intro": """\
 
 | Check | Trigger | Flag |
 |---|---|---|
-""",
-        "outro": """\
-
-
-""",
-    },
-    {
-        "key": "Refutation",
-        "heading": "## Refutation",
-        "intro": """\
-
-Step 7.6 attacks each finding before it is reported. What to attack, in the order that has
-actually killed things in the sibling aiter review skill's history (ATOM has not yet run this
-skill long enough to have its own refutation incidents on record — these are borrowed, not
-fabricated as ATOM's own):
-
-1. **The premise.** aiter's sibling skill once reported most rows of a tuned-config table as
-   unreachable, marked `[verified]`, reasoning about a padding chain — but the real lookup
-   function tried the exact value first, so the rows were reachable and the finding was false.
-   Ten seconds in the lookup function would have ended it. Read the code the claim depends on,
-   not the code the claim is about.
-2. **The tree you read.** A local worktree is not the merge target. Anchor line numbers with
-   `git show <base>:<path>`; `base_head.txt` has the sha.
-3. **Reachability.** Can the trigger you named actually occur, or does something upstream
-   already prevent it — a caller that never passes that value, a guard added since, an arch
-   gate?
-4. **Suspicion versus defect.** "This looks wrong" is not a finding. If you cannot name
-   inputs that produce a wrong result, it is a question, and 📝 is where questions go.
-5. **Severity.** A 🔴 asserts a wrong result or a crash. Without a reachable triggering case
-   it is ⚠️ at most.
-6. **The Action.** The fix the finding asks for is checked like the finding: traced into the
-   code that consumes it, under every value of the flags it touches. The most frequent
-   reviewer error in ATOM's logged misses is a requested fix or wording that was itself
-   wrong -- a remedy taken from a stale comment (ATOM#2616), an asked-for per-step flag the
-   author threaded as a kwarg through every layer, about 0.3 µs a layer on eager.
-
-Write the attempt into each surviving finding's `refutation`: what you opened and what it
-said. Name a file, a symbol or a command: a refutation nobody can repeat is not one.
-
-**This is the weaker of the two tiers, and aiter's numbers say how much weaker.** Across 200
-PRs in four waves on the aiter sibling skill, Step 7.6 killed 260–280 candidates per 50 PRs
-before they reached a card -- and 28% of what survived it was still killed by an independent
-reader told the findings were false until defended. Refuting your own finding catches a
-premise you never tested. It does not catch a conclusion you are committed to, and
-instructing yourself more firmly is not a substitute for a reader who was never committed.
-ATOM has not measured this on its own review history yet; treat the numbers above as aiter's
-until ATOM has its own.
-
-That is why Step 7.7 is a step and not a suggestion. Anthropic's code review runs several
-finders and has verifiers vote, so that one reader's blind spot or bad day does not decide
-a finding; the bot runs one finder and one verifier. A finding is posted
-on a majority of the verifier seats. A reader that does not finish abstains, and a finding
-short of a majority either way is held back, never posted: an unrefuted finding with an
-admission on the card read the same as a refuted one to everyone who skimmed it, and a
-reader of the card cannot weigh an admission it does not see. `_panel.py` decides each
-finding from the ballots and writes `verdict.json` and the card; the Panel line says who
-voted and what was held back.
-
-**A caveat that belongs next to that 28%:** it is the rate at which an adversary instructed
-to assume falsity judged a finding dead. That adversary has not itself been audited, so the
-number is an upper bound on the error rate, not a measurement of it. It says nothing about
-false *clearance* -- reporting nothing when something is wrong. That number has never been
-measured here at all.
 """,
     },
 ]
@@ -365,8 +216,7 @@ clause against the head: every claim (what changed, what is refused, what was me
 "every"/"all"/"no change") true at head; no status or review-history prose ("CI pending",
 "addressed review", "round 3", stale SHAs or commit counts); no `[skip ci]`; every PR it
 calls pending still pending (`curl -s https://api.github.com/repos/ROCm/ATOM/pulls/<N>`,
-its `state` and `merged`; in a replay GitHub answers as of today, so that check is not
-made and the verdict says so).
+its `state` and `merged`).
 A failure lands on main as its permanent description.
 Real example: ATOM#3615 squashed a commit list with two `[skip ci]` subjects into main's
 commit message, and main ran no CI on that commit.
@@ -637,31 +487,6 @@ Real example (ATOM#2320, `atom/model_ops/fused_moe/mori_prepare_finalize.py`, fi
 """,
     },
     {
-        "id": "B3",
-        "category": "B",
-        "title": "cudagraph capture compatibility** 🔴",
-        "body": """\
-New Python `if`/`else`/loop, dynamic shape computation (`tensor.item()`, `.tolist()`), or tensor allocation (`torch.empty`, `torch.zeros`) inside a cudagraph-captured region breaks capture — graph replays the original trace, any branching or dynamic allocation at replay time raises or silently corrupts.
-Static changes are safe: constant arithmetic, dtype cast on an existing tensor, forwarding kwargs without branching.
-Trigger: new control flow or allocation inside `model_runner.py` forward path, a model's `forward()` method, or any function decorated with cudagraph context. NOT a trigger: new fixed-shape kernel call with no branching.
-Real example (ATOM#1321): root cause of cudagraph fix unclear — reviewer asked for explanation.
-→ `🔴 [new if/allocation] inside cudagraph-captured region — explain why capture remains valid`
-
-""",
-    },
-    {
-        "id": "B4",
-        "category": "B",
-        "title": "Triton `tl.constexpr` safety check disabled without invariant proof** ⚠️",
-        "body": """\
-A `tl.constexpr` bool that gates a validity check (e.g., `CHECK_NEG_ONE_SENTINEL`, `CHECK_BOUNDS`) can be set `False` by a caller to skip the check. If the invariant the check enforces is not independently guaranteed on that path, illegal memory access or silent wrong values result.
-Trigger: new `tl.constexpr` bool in a Triton kernel that disables a bounds/sentinel/validity check; PR comment says "X path can disable this" without documenting what guarantees the invariant holds on that path.
-Real example (ATOM#1498): `CHECK_NEG_ONE_SENTINEL=False` disables -1 slot filter in paged prefill kernel; illegal access if any -1 slot appears without the check.
-→ `⚠️ [constexpr] disables [check] — document which caller invariant guarantees no [invalid value] on that path`
-
-""",
-    },
-    {
         "id": "B5",
         "category": "B",
         "title": "API propagation incompleteness** 🔴/⚠️",
@@ -746,21 +571,6 @@ from aiter and labeled as such, same convention as H1/G2.
 """,
     },
     {
-        "id": "C3",
-        "category": "C",
-        "title": "New GPU arch string or arch-specific constant hardcoded in dispatch** ⚠️",
-        "body": """\
-**FP self-check first (do this before deciding to fire):** Search the unchanged lines of this file for the same arch string or constant value (e.g., `'gfx942'`, `576`). If it already appears on an unchanged line → **do not fire** (pre-existing style). Only proceed if it is genuinely new to this file.
-Trigger (only after self-check passes): a new `+` line introduces an arch string literal in a dispatch condition (`if arch == 'gfx942':`, `'gfx950' in arch_str`), or a magic constant tied to a specific arch/model config (`576` for MLA kv_lora_rank+qk_rope_head_dim), rather than deriving from config or a named constant.
-Also exempt: strings in comments, docstrings, or directory names; values imported from a central registry; arch strings used as **capability guards inside a model-specific or kernel-specific function** (not in the centralized dispatch layer) — e.g., `gfx_name.startswith("gfx1201")` inside `activation.py`'s `_detect_gfx1201()` function determines backend availability; that check belongs at the detection layer and does not trigger C3.
-Real examples: hardcoded `576` in `_bind_kv_cache_to_modules()` instead of `kv_lora_rank + qk_rope_head_dim` — breaks any MLA variant where the sum ≠ 576 (ATOM#860 → fire C3); `'gfx942'` already in `attention_mla.py` and new `+` line extends same pattern (→ skip, pre-existing style); `gcnArchName.startswith("gfx1201")` in a dedicated `_detect_gfx1201()` helper (ATOM#749 → skip, capability guard).
-→ `⚠️ new arch-specific [string/constant] hardcoded in dispatch — derive from config or named constant`
-
----
-
-""",
-    },
-    {
         "id": "D1",
         "category": "D",
         "title": "Atomic reduction on uninitialized buffer** 🔴",
@@ -785,19 +595,6 @@ nothing under it. If an ATOM instance turns up later, re-add with that citation,
 """,
     },
     {
-        "id": "D1b",
-        "category": "D",
-        "title": "Python-side UnboundLocalError from conditional assignment** 🔴",
-        "body": """\
-A variable is assigned inside an `if/elif` branch but referenced unconditionally after the block. Python does not detect this statically — `UnboundLocalError` or `NameError` fires only at runtime when the skipped branch is exercised. Silent in test environments that never hit the uninitialized path.
-Trigger: new `if/elif` gate assigns a variable (`result = ...`) on some branches; a later line references it without a pre-block default. Check: is there a `var = None` or `var = default_val` before the if-block?
-Exception: if there is a definitive `else` branch that also assigns the variable, or if the variable is only ever used inside the branch that assigns it.
-Real example (ATOM#860): `needs_independent_noise` returned from `prepare_model()` tuple but assigned only in one branch of `prefill_forward` — other branch paths raised `NameError` when the sampler tried to use it.
-→ `🔴 [var] assigned only inside [branch] but referenced unconditionally — add [var = default] before the if-block`
-
-""",
-    },
-    {
         "id": "D4",
         "category": "D",
         "title": "Invariant reversal without citation** 🔴",
@@ -810,104 +607,6 @@ preventively: the trigger (a removed/reversed safety comment with no replacement
 the same class D1's own ATOM evidence shows actually happens on ATOM (an uninitialized-buffer
 invariant silently dropped), just not yet caught in this exact "comment reversal" shape.
 → `🔴 [operation] reverses a documented safety invariant — cite the spec/asm/test proving new assumption is safe`
-
-""",
-    },
-    {
-        "id": "D5",
-        "category": "D",
-        "title": "Verbatim duplication across backbone files** ⚠️",
-        "body": """\
-The same fix is copy-pasted into 2+ Tier 1/2 backbone files with trivial name substitution (different variable names, identical algorithm and comments). AI code signature: changes look symmetric but each file's invariants may differ and were not independently verified.
-Trigger: nearly identical `+` blocks appearing in two backbone files in the same PR diff; same formula / same comment structure / same magic constants, only variable names differ.
-Real example (ATOM#1493): chunked indexer loop copy-pasted verbatim between `deepseek_v2.py` (num_rows, total_kv) and `deepseek_v4.py` (total_tokens, total_committed) — same `(budget_rows // 128) * 128` formula and same `bit_length() - 1` fallback, same block of comments.
-→ `⚠️ identical algorithm in [file_a] and [file_b] — was correctness verified independently in each context, or copy-pasted?`
-
-""",
-    },
-    {
-        "id": "D6",
-        "category": "D",
-        "title": "Fake / meta function dtype or shape mismatch** 🔴",
-        "body": """\
-When a `gen_fake` / `_fake` / `abstract_impl` function is added or modified, its return tensor dtypes and shapes must match the real op exactly. torch.compile uses the fake to infer output types; a wrong dtype compiles cleanly but fails at runtime with a dtype mismatch or silently produces wrong values.
-Trigger (1): diff contains a `_fake` / `gen_fake` function alongside the real op; compare each return tensor's dtype and shape against the real op's actual output.
-Trigger (2): real op's return dtype or arity changes in the diff but no corresponding `_fake` / `gen_fake` change appears — the existing fake is now stale.
-Real example (aiter#4110): `fused_allreduce_rmsnorm_quant_fake` returned `torch.empty_like(res_inp)` (bf16) as first element, but real op returns fp8 — wrong dtype for torch.compile's dtype checks.
-Real example (ATOM, PR#119, merged, commit `c5fab3e49`): the DS FP4/FP8 fused-quant fake function's `transpose_scale` argument controls whether the returned scale tensor's shape is transposed against the real op; an earlier revision dropped the argument from the fake while the real op kept it, desyncing the fake's output shape from the real op's — commit message: "Added transpose_scale back to fp8 fake function." Older history of the same fix (commit `9dc331cb7`) sits on a separate PR#116 that was closed without merging; the content landed via PR#119 instead.
-→ `🔴 [fake_fn] return [N] dtype is [X] but real op returns [Y] — torch.compile will assert or silently miscompute`
-
-**D7 ("new torch.compile op without fake function") was landed here, then removed.** It had
-no ATOM citation from the start and a targeted search (`register_fake`/`abstract_impl`/"no
-fake"/"missing fake" across the full commit history) found zero matches — not even an
-adjacent near-miss the way C2 and D6 had before D6 was evidenced. D6 above covers the
-sibling defect (a fake function that exists but has *drifted* from the real op) with a real,
-merged ATOM instance; D7's narrower claim — that a fake is missing *entirely* — has no ATOM
-instance to show for it. Dropped rather than kept as a label with nothing under it. If an
-ATOM instance turns up later, re-add with that citation, not uncited.
-
-""",
-    },
-    {
-        "id": "D8",
-        "category": "D",
-        "title": "Kernel call missing contiguous check** ⚠️",
-        "body": """\
-Python code calls a C++ / aiter kernel but doesn't assert `.is_contiguous()` or call `.contiguous()` on inputs that may arrive strided (slice of larger tensor, `.T`, output of non-contiguous `view()`). Kernel reads from wrong addresses — completely silent wrong result.
-Trigger: new call to an aiter kernel or C-extension; check that non-trivially-shaped inputs are either asserted contiguous or made contiguous before the call.
-Real example (ATOM#2371, review comment from xytpai, found via the closed-PR channel —
-the PR itself was closed as superseded by #2431, not closed for this reason): *"The
-wrapper validates the index tensors' device, shape, and dtype, but the kernel reads them
-using `ptr + token_id`, which assumes contiguous storage. A non-contiguous view such as
-`buffer[::2]` passes validation but produces incorrect output."* xytpai reproduced it on
-GPU with logically identical index values — making only `src_token` non-contiguous
-produced 1,056 mismatched output bytes, with no exception raised. D8's first ATOM-native
-citation; until this, the rule had evidence from elsewhere (vendored prose) but no ATOM
-instance of its own.
-→ `⚠️ [tensor] passed to [kernel] without contiguous check — add .contiguous() or assert .is_contiguous()`
-
-""",
-    },
-    {
-        "id": "D9",
-        "category": "D",
-        "title": "INT32 overflow in GPU pointer arithmetic** 🔴 *(scanner-backed — read the scan output, not this prose)*",
-        "body": """\
-
-ATOM's best-evidenced rule (three independent production fixes below) is live: `fetch.sh`
-runs `review-pr/scan_index_width.py` over the PR's Python files and writes its candidate list to
-`$WORK/index_width_scan.txt` as part of Step 1 evidence, before the rule pass even starts.
-The defect this rule names is an *absence* — no int64 widening before a stride multiply
-that reaches pointer arithmetic — and detecting an absence on a diff hunk needs the index
-variable's type traced through the expression, which a regex cannot do (an earlier
-name-list trigger caught 0 of 3 known ATOM overflow fixes in a controlled run). The scanner
-is an AST pass whose trigger is aiter's `scan_index_width.py`'s; it takes its files from
-`scope.json` (git's list) and each file's added lines from its head and merge-base blobs, not
-from diff text, and a file it cannot read or parse is listed NOT SCANNED. A multiplication is a
-candidate when it feeds pointer/index arithmetic, at least one operand derives from a
-non-`constexpr` kernel parameter (runtime-supplied — the only kind that can grow past
-2^31), and no operand is 64-bit widened (counting widening on an earlier line, carried in
-through a local name). Only sites on lines the PR adds are reported.
-
-Python wrapper or model code computes a buffer offset or index in `int32` (or
-`torch.int32`) when the product of dimensions can exceed 2^31 (~2 billion) at production
-scale. Common patterns: `token_id * (num_heads * head_dim)` overflows at token_id > 16M
-with H=32, D=128; `total_tokens * head_dim` overflows for long-context batches.
-
-**The candidate list is already in context.** Work it: clear each candidate, and fire D9
-only where you can name the production scale at which the product exceeds 2^31. If the
-list is empty, say so rather than skipping the category silently. If the scan printed a
-`NOT SCANNED` section, D9 cannot be cleared for those files — an empty candidate list that
-excluded them is not evidence of absence.
-
-Real example (ATOM#2565, fixed `3795338967f`): packed KV output offsets computed in int32
-could exceed int32 for long cached batches — fixed by widening the stride multiply to
-int64 before it reaches pointer arithmetic. Scanned clean post-fix (see below).
-Real example (ATOM#2211, fixed `1580bf1af6a`): `address` wraps at `vocab*hidden >= 2^31`,
-shipped NaN at gqa=16 before the int64 widening landed. Scanned clean post-fix.
-Real example (ATOM#1460, fixed `7986573b10c`, `v4_kernels/inverse_rope.py`): same shape,
-same fix. Scanned clean post-fix.
-→ `🔴 [expr] in int32 — widen [token_id / total_tokens / seq_start] to int64 before multiplying by [stride]`
 
 """,
     },
@@ -1044,19 +743,6 @@ choice aiter itself could make.
 → `⚠️ new [file] implements a production kernel/dispatch with no aiter counterpart linked — confirm this doesn't duplicate (or belong in) aiter, per #2465/#1104/#2510/#1593`
 
 ---
-
-""",
-    },
-    {
-        "id": "F1",
-        "category": "F",
-        "title": "New weight variant alongside original** ⚠️",
-        "body": """\
-New `w13_weight_preshuffled` / `w_quantized` stored alongside `w13_weight`: both pinned simultaneously → double HBM.
-For large MoE models (w13 = 7B+), OOM only at peak load — silent until prod.
-Real example (ATOM#1469): valarLip: "this will make us pin double weight."
-Check: is the original freed after the new variant is created?
-→ `⚠️ [new_attr] alongside [original] — doubles HBM; is original freed?`
 
 """,
     },
@@ -1461,13 +1147,6 @@ Trigger: `grid = lambda` or `tl.program_id` on an added line.
         "flag": "`⚠️ [file] appears unrelated`",
     },
     {
-        "id": "HK3",
-        "category": "Housekeeping",
-        "title": "Bug fix without test",
-        "trigger": "No regression test or repro script",
-        "flag": "`📝 bug fix without test — how to prevent regression?`",
-    },
-    {
         "id": "HK4",
         "category": "Housekeeping",
         "title": "TODO/stub in new path",
@@ -1480,19 +1159,5 @@ Trigger: `grid = lambda` or `tl.program_id` on an added line.
         "title": "Undocumented new env var",
         "trigger": '`os.environ.get("ATOM_...` or `os.environ.get("AITER_...` on a `+` line',
         "flag": "`📝 new env var [NAME] — register in atom/utils/envs.py AND document in README`",
-    },
-    {
-        "id": "HK6",
-        "category": "Housekeeping",
-        "title": "Test reference dtype promotion",
-        "trigger": "New test reference impl uses Python float literal (`1.0 + weight`, `0.5 * x.float()`) or explicit upcast (`.to(torch.float32)`, `.double()`) promoting to fp32 while kernel runs in bf16/fp8 — comparison calibrated against wrong-precision baseline",
-        "flag": "`⚠️ reference [fn] promotes to fp32 — cast back to [kernel dtype] before comparison`",
-    },
-    {
-        "id": "HK7",
-        "category": "Housekeeping",
-        "title": "New third-party dependency",
-        "trigger": "New package in `requirements*.txt`, `setup.py`, `pyproject.toml`; or new top-level `import [pkg]` not already a project dep. Exception: ROCm system packages (`amdsmi`, `hip`, `rccl`) are intentionally not on PyPI — flag only if there is no `try/except ImportError` guard AND no comment explaining the ROCm-only dependency",
-        "flag": "`📝 new dependency [pkg] — add to requirements, or add try/except ImportError with a comment for ROCm system packages`",
     },
 ]

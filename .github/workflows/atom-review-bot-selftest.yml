@@ -43,6 +43,9 @@ jobs:
       - name: The panel, driven through run_one.sh's own functions
         run: bash .claude/skills/review-pr/_panel_test.sh .claude/skills/review-pr
 
+      - name: fetch.sh against a local "GitHub"
+        run: bash .claude/skills/review-pr/_livefetch_test.sh .claude/skills/review-pr
+
       # GH_TOKEN and REVIEW_PR_RENDER_REQUIRED: _panel_test.py's github_renders case asks
       # GitHub's renderer (gh api markdown, nothing posted) and does not skip here.
       - name: Unit tests

@@ -179,7 +179,9 @@ def decide(pr, v):
     pull = gh(f"repos/{REPO}/pulls/{pr}")
     if pull.get("merged_at") or pull.get("state") != "open":
         return "SKIP", "the PR is merged or closed"
-    if _scope.reviewed(v["head"], gh(f"repos/{REPO}/pulls/{pr}/reviews", paginate=True)):
+    if _scope.reviewed(
+        v["head"], gh(f"repos/{REPO}/pulls/{pr}/reviews", paginate=True)
+    ):
         return "SKIP", f"head {v['head'][:9]} is already reviewed by {BOT}"
     return "POST", "postable"
 
@@ -201,7 +203,9 @@ def post(pr, v):
     try:
         return gh(path, "POST", full)["html_url"]
     except GhError as exc:
-        print(f"  #{pr}: GitHub refused the inline review ({exc}); posting it all in the summary")
+        print(
+            f"  #{pr}: GitHub refused the inline review ({exc}); posting it all in the summary"
+        )
         return gh(path, "POST", payload(pr, v, inline_ok=False))["html_url"]
 
 

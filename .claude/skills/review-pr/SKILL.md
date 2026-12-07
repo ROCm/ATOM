@@ -18,8 +18,8 @@ A change here can break inference for all models using the affected kernel path.
 ## Step 1 — Fetch
 
 **Read `REVIEW.md` at the repo root first.** The code owners wrote it: what failure looks
-like in each part of ATOM, how a finding is written, and which paths to skip. `rules.md`
-family K turns each of its lines into a place to look; CLAUDE.md and `docs/` say how ATOM
+like in each part of ATOM, how a finding is written, and which paths to skip. Rule
+family K (`_rules_data.py`) turns each of its lines into a place to look; CLAUDE.md and `docs/` say how ATOM
 works.
 
 ```bash
@@ -114,7 +114,7 @@ _Answer:_
 
 **The rule set this PR is adjudicated against is `$WORK/rules.txt`** (`triage.py
 rules`). The rule ids this checklist names are a reading aid for what to look for, not
-the derived set; some (HK3) are never derived (`MAPPING.md`).
+the derived set.
 
 - [ ] **Performance optimization** → check for a benchmark number with units (ms, tokens/s,
   TFLOPS, %; accuracy tables and screenshots do not count), production shapes (not only
@@ -123,20 +123,20 @@ the derived set; some (HK3) are never derived (`MAPPING.md`).
   call or cold start (read them in the PR body and in the tests it adds)
 - [ ] **New aiter op usage / aiter API change** → E1 (aiter dep), B5 (param added/removed/renamed propagation), B6 (new kwarg unhandled by all ATOM dispatch branches?), E3 (dead param)
 - [ ] **API signature change** (param added / removed / renamed in an ATOM function or base class, default or return type changed) → B5 (propagation to all receivers), E1 (aiter dep if aiter-side), E2 (plugin bridge sync)
-- [ ] **New constexpr / routing flag / new attribute key added** → B6 (do ALL dispatch branches handle the new value, or assert on it?), C3 (new arch string literal?)
+- [ ] **New constexpr / routing flag / new attribute key added** → B6 (do ALL dispatch branches handle the new value, or assert on it?); a new arch string literal?
 - [ ] **Model integration** (`atom/models/*.py`) → A2 (shared backbone coverage), Step 4 risk
 - [ ] **Dispatch logic change** → B1 (silent bypass), B2 (phase proxy), B6 (new value unhandled?), A3 (scope too broad)
-- [ ] **cudagraph / capture path** → B3 (cudagraph compatibility)
+- [ ] **cudagraph / capture path** → does every captured branch replay correctly?
 - [ ] **Plugin / vLLM / SGLang interface** → E2 (bridge sync)
 - [ ] **Config / tuning** → A2 (other GPU archs), A3 (scope too broad)
-- [ ] **Bug fix** → A1 (sibling variant), HK3 (regression test); root cause explained?
+- [ ] **Bug fix** → A1 (sibling variant), a regression test; root cause explained?
 - [ ] **FP8 / quantization** → C1 (fnuz by dtype), C2 (dtype hardcoded)
-- [ ] **Weight transform / new weight attr** → F1 (double HBM pin)
+- [ ] **Weight transform / new weight attr** → is the old copy freed (no double HBM pin)?
 - [ ] **Async / multi-stream / weight prep** → G1 (stream sync missing), G1b (blocking queue.get without timeout in serving code)
-- [ ] **New if/elif dispatch with variable assignment** → D1b (UnboundLocalError on uninitialized path)
-- [ ] **New `@compile_ops` / `torch.library.custom_op`, or change to an op's return dtype/arity** → D6 (fake dtype/shape matches real op?)
-- [ ] **Kernel launcher / buffer-offset or index arithmetic (long-context or large-batch path)** → D9 (int32 overflow at production scale)
-- [ ] **New aiter / C-extension kernel call** → D8 (contiguous check)
+- [ ] **New if/elif dispatch with variable assignment** → is the variable bound on every path?
+- [ ] **New `@compile_ops` / `torch.library.custom_op`, or change to an op's return dtype/arity** → does the fake's dtype/shape match the real op?
+- [ ] **Kernel launcher / buffer-offset or index arithmetic (long-context or large-batch path)** → int32 overflow at production scale?
+- [ ] **New aiter / C-extension kernel call** → are its inputs contiguous?
 - [ ] **Removes or reverses a zero-init / assert / `.contiguous()` / documented invariant** → D4 (invariant reversal cited?)
 
 ---
@@ -259,7 +259,7 @@ rule whose finding you refuted is `CLEAR`, saying so.
 
 **The rule bodies are not in this file.** `$WORK/rules_expanded.txt`, written by
 `triage.py expand`, holds the full text of exactly the rules this diff derives — read
-that. All of them live in `rules.md`; the median PR needs a fraction of their lines,
+that. All of them live in `_rules_data.py`; the median PR needs a fraction of their lines,
 so keeping them here loaded irrelevant rule text into every review, on top of a skill
 that is already long enough that "read all of it" is a hope rather than a guarantee.
 
@@ -352,8 +352,7 @@ or an open finding in `prior.jsonl`. When every reader has exited, the gate is t
 the seats you made and reads each ballot once. A majority of those seats
 decides: posted at the severity most of them gave, killed, or folded into the posted
 finding it duplicates; short of a majority it is held back, never posted, so with no
-reader nothing is posted. Run as many readers as the run's verifiers (one by default).
-`rules.md` § Refutation has why.
+reader nothing is posted. The bot runs one reader.
 
 ---
 
@@ -470,16 +469,11 @@ Examples of bad findings (too vague, missing action verb):
 
 ## When a review misses something
 
-Fix the source, not the instance: `REVIEW.md` when a failure shape is new, `rules.md`
-when a place to look is missing, a gate when a step can be skipped. The miss itself
-goes into `evals/cases.yaml`, the regression set of confirmed misses and clean PRs; it
-may also be a `rules.md` example. A skill change must not lower recall on the misses nor
-raise false alarms on the clean PRs (`evals/README.md`).
+Fix the source, not the instance: `REVIEW.md` when a failure shape is new,
+`_rules_data.py` when a place to look is missing (the miss may be its example), a gate
+when a step can be skipped.
 Commit: `review-pr: add R[NAME] — [one line]`.
 
-**Nothing new goes in this file.** SKILL.md is budgeted at 505 lines and holds
-only the prose every review needs, with no code fence over 30 lines.
-Conditional content goes in `rules.md` and reaches the reviewer through
-`triage.py expand`; executable content goes in a script and gets called.
-Raising the budget is a decision to make this file less likely to be read in full
-— say why in the commit. Provenance lives in `references/README.md`, not here.
+**Keep this file short:** it holds only the prose every review needs. Conditional
+content goes in `_rules_data.py` and reaches the reviewer through `triage.py expand`;
+executable content goes in a script and gets called. Provenance lives in `references/README.md`, not here.

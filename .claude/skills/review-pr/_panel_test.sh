@@ -96,8 +96,8 @@ region() {  # <W> <agent> -> the lines that run run_panel on W with its collabor
   printf '. %q\n' "$S/_run_lib.sh"
   echo 'say() { :; }'
   echo 'fail() { echo "fail $1: $2"; exit 0; }'
-  printf 'W=%s\nSKILL=%s\nPROJ=%s\nAGENT_ROOT=%s\nAGENT=%s\nREFUTER_BIN=%s\n' \
-    "$1" "$T/skill" "$T" "$T" "$2" "$2"
+  printf 'W=%s\nSKILL=%s\nPROJ=%s\nAGENT=%s\nREFUTER_BIN=%s\n' \
+    "$1" "$T/skill" "$T" "$2" "$2"
   echo 'DEADLINE=$(( $(date +%s) + 3600 ))'
 }
 panel() {  # <scenario> [env...] -> the card's Review and Panel lines, or the failure

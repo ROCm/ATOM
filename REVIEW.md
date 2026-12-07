@@ -3,7 +3,7 @@
 What a review of an ATOM PR is for, written by ATOM's code owners. The `review-pr` skill
 reads this file first; a human reviewer can use it the same way. It defers to `CLAUDE.md`
 and `docs/` for how ATOM works and does not restate them. The checks that turn each line
-below into a command live in `.claude/skills/review-pr/rules.md` (family K; each line
+below into a command live in `.claude/skills/review-pr/_rules_data.py` (family K; each line
 names its item).
 
 ## What failure looks like here

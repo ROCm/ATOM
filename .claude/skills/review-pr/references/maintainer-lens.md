@@ -7,7 +7,7 @@ skill frontmatter -- the file is no longer a skill entry point, so the frontmatt
 would have declared a second skill with the same name. Sections 1 and 2 are for a
 review by hand only: the bot runs nothing they name (its fetch is fetch.sh's, its
 agents read, they run no command). The bot's
-`rules.md` is derived from this document and from `references/rule-catalog.md` --
+`_rules_data.py` is derived from this document and from `references/rule-catalog.md` --
 section 3 below is where the N-family rules come from.
 
 Read this to review a PR by hand. `SKILL.md` is how the bot does it.
@@ -169,7 +169,7 @@ written on an ATOM PR or corrected in development.
 ### 3.4 Performance: no lost perf, cost is cost
 "I don't like loss any perf" (#265). Memory (doubled weights, buffers outside the
 KV budget, caches that grow) and D2H syncs are findings at any size. Host time on
-the step is held to one threshold (the maintainer's rule; `rules.md` K6 points
+the step is held to one threshold (the maintainer's rule; `_rules_data.py` K6 points
 here): a per-call host cost on a default path (eager, prefill, a decode the
 graph does not replay, the feature flag off) is a finding when its estimated
 per-step total -- per-call cost × calls per step, per-layer work × layers -- is

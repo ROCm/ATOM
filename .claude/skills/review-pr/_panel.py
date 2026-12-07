@@ -103,10 +103,10 @@ MAX_FILE = 4 << 20
 VOTES = ("SURVIVED", "KILLED")
 # A PR-text finding has no repo path and no line; it is in every round's scope.
 PR_TEXT = ("PR title", "PR body")
-# Classes whose site is outside the diff by definition (rules.md K2, K3, K8): such a
+# Classes whose site is outside the diff by definition (_rules_data K2, K3, K8): such a
 # site is taken when `via` names the file of this round that makes it wrong.
 OUTSIDE = ("K2", "K3", "K8")
-# The one class whose site may be on the base tip: a caller the base gained (rules.md K3).
+# The one class whose site may be on the base tip: a caller the base gained (_rules_data K3).
 BASE_SIDE = "K3"
 ANSWERS = ("Q1", "Q2", "Q3", "Q4", "Q5", "Q7.5")
 CHECKS = ("1", "2", "3", "4", "5", "6")

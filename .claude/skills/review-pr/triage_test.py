@@ -524,7 +524,7 @@ def test_a_family_asked_of_part_of_product_code_names_the_atom_only_symbol():
             for rule in f.rules.split():
                 assert f.why in triage.derived_for(rule)
     assert triage.derived_for("H1").startswith("Derived by `scheduledbatch-mutation`")
-    assert triage.derived_for("B3") == ""  # UNREACHABLE_BY_DESIGN
+    assert triage.derived_for("NO-SUCH-RULE") == ""
 
 
 def facts_of(tmp_path, base, head):
@@ -592,10 +592,8 @@ def test_no_files_text_decides_a_family(tmp_path, base, head):
     assert got["families"] == [n for n, _ in triage.derive(files, no_imports)]
 
 
-def test_derive_emits_the_table_rows_in_order_and_mapping_renders_the_table():
-    """derive looks every family up in FAMILIES, nothing else; MAPPING.md is that table
-    (hostile12: a family named by an expression, or one call deeper, left the mapping).
-    """
+def test_derive_emits_the_table_rows_in_order():
+    """derive looks every family up in FAMILIES, nothing else."""
     every = families_of(
         "atom/config.py",
         "atom/model_ops/attentions/x.py",
@@ -615,12 +613,6 @@ def test_derive_emits_the_table_rows_in_order_and_mapping_renders_the_table():
     )
     names = [f.name for f in triage.FAMILIES]
     assert every == names, set(names) - set(every)
-    rendered = [
-        l.split("`")[1]
-        for l in triage.render_mapping().splitlines()
-        if l.startswith("| `")
-    ]
-    assert rendered == [triage.TEXT_ONLY.name] + names
 
 
 def test_every_family_names_a_real_area():
@@ -664,29 +656,8 @@ def test_both_tiers_are_asked_when_both_are_in_the_diff():
     assert "tier2-shared-op" not in families_of("atom/config.py")
 
 
-def test_rendered_files_are_their_renders_and_an_edit_is_red(tmp_path):
-    """rules.md and MAPPING.md are rendered from data (`triage.py render`); `triage.py
-    rendered` passes on the committed copies, and fails naming any copy edited by hand.
-    """
-    cmd = [sys.executable, str(HERE / "triage.py"), "rendered"]
-    subprocess.run(cmd, capture_output=True, check=True)
-    for name in ("rules.md", "MAPPING.md"):
-        for other in ("rules.md", "MAPPING.md"):
-            (tmp_path / other).write_bytes((HERE / other).read_bytes())
-        subprocess.run(cmd + [str(tmp_path)], capture_output=True, check=True)
-        edited = tmp_path / name
-        edited.write_text(
-            edited.read_text(encoding="utf-8").replace("K1", "K1x", 1), encoding="utf-8"
-        )
-        got = subprocess.run(
-            cmd + [str(tmp_path)], capture_output=True, text=True, check=False
-        )
-        assert got.returncode == 1 and f"NOT-RENDERED: {edited}" in got.stdout
-
-
 def test_every_rule_id_has_one_record_and_expands_under_its_heading():
-    """Every id has one record, and is carried by a family or UNREACHABLE_BY_DESIGN;
-    an expansion is the records' text, each under its category's heading."""
+    """Every id has one record, and is carried by a family; an expansion is the records' text, each under its category's heading."""
     ids = [r["id"] for r in triage._rules_data.RULES]
     assert len(ids) == len(set(ids))
     keys = {c["key"] for c in triage._rules_data.CATEGORIES}
@@ -695,7 +666,7 @@ def test_every_rule_id_has_one_record_and_expands_under_its_heading():
     assert emitted == ["K1", "J1", "HK2"] and missing == []
     assert text.startswith("### K — ") and "\n### J — " in text
     assert "| Check | Trigger | Flag |\n|---|---|---|\n| HK2 " in text
-    assert set(ids) - set(triage.UNREACHABLE_BY_DESIGN) == set(triage.ALL_RULES.split())
+    assert set(ids) == set(triage.ALL_RULES.split())
 
 
 @pytest.mark.parametrize(

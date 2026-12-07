@@ -6,7 +6,7 @@
 # step of the skill names artifacts inside it.
 
 set -euo pipefail
-. "$(dirname "${BASH_SOURCE[0]}")/_fetch_lib.sh"   # replay_repo, merge_base_diff, pr_file_list, attr_source, applies_check, ...
+. "$(dirname "${BASH_SOURCE[0]}")/_fetch_lib.sh"   # merge_base_diff, attr_source, applies_check, ...
 
 # Per-invocation scratch dir, so two reviews running at once never share a pr.diff. The
 # caller may make it and name it (REVIEW_WORK, a directory it just made: run_one.sh), so it
@@ -46,80 +46,17 @@ gh pr view "$PR" --repo "$REPO" \
 # The reviews (reviews.jsonl) and the inline comments (review_comments.json): pr_reviews.
 pr_reviews
 
-# The base branch, by name, for the API path of its tip (a replay's, below, and today's).
+# The base branch, by name, for the API path of its tip.
 BASE_REF=$(json_at "$WORK/pr_meta.json" baseRefName)
 BASE_REF_PATH=$(python3 -c \
   'import sys,urllib.parse; print(urllib.parse.quote(sys.argv[1], safe=""))' \
   "$BASE_REF")
 
-# An explicit head (ATOM_REVIEW_HEAD=<full sha>): review the PR as it was at that commit,
-# e.g. an eval case's historical head, with nothing dated after it (_asof.py: reviews,
-# comments, title, body, state, and the base tip of that time -- the last first-parent
-# commit of the base branch's tip dated at or before the head's commit time, which must
-# not contain the PR's own merge commit). pr_meta.json names that head as headRefOid and
-# carries `asOf`; GitHub's current head is not kept. pr.diff is git's diff from the merge
-# base. GitHub's file list is for the current head, so it is not fetched, and the Scope
-# line compares git with pr.diff alone, and says so. The API's raw records -- renames,
-# body edits, comment edit times, the linked issue -- are dated after the head too: they
-# go to a directory outside WORK that _asof.py reads and this script removes, so no agent
-# is handed them.
-if [ -n "${ATOM_REVIEW_HEAD:-}" ]; then
-  printf '%s\n' "$ATOM_REVIEW_HEAD" | grep -qE '^[0-9a-f]{40}$' || {
-    echo "ATOM_REVIEW_HEAD must be a full 40-hex commit sha, not '$ATOM_REVIEW_HEAD'" >&2
-    exit 1; }
-  RAW=$(mktemp -d "${TMPDIR:-/tmp}/review-pr-raw-XXXXXX")
-  # Gone however this script ends -- a failed step's exit included.
-  trap 'rm -rf "$RAW"' EXIT
-  BASE_TIP=$(gh api "repos/$REPO/branches/$BASE_REF_PATH" --jq .commit.sha) \
-    || { echo "cannot read the tip of PR #$PR's base branch '$BASE_REF'" >&2; exit 1; }
-  MERGED=$(json_at "$WORK/pr_meta.json" mergeCommit oid)
-  for c in "$ATOM_REVIEW_HEAD" "$BASE_TIP" ${MERGED:+"$MERGED"}; do
-    git -C "$PROJECT_ROOT" cat-file -e "${c}^{commit}" 2>/dev/null \
-      || git -C "$PROJECT_ROOT" fetch -q --no-write-fetch-head "$REPO_URL" "$c" \
-      || { echo "cannot fetch $c from $REPO_URL" >&2; exit 1; }
-  done
-  gh api --paginate "repos/$REPO/issues/$PR/timeline" \
-    --jq '.[] | select(.event == "renamed") | {created_at, rename}' > "$RAW/renames.jsonl" \
-    || { echo "cannot read PR #$PR's timeline, so not its title at that head" >&2; exit 1; }
-  gh api graphql -F owner="${REPO%/*}" -F name="${REPO#*/}" -F number="$PR" -f query='
-    query($owner: String!, $name: String!, $number: Int!) {
-      repository(owner: $owner, name: $name) { pullRequest(number: $number) {
-        body userContentEdits(first: 100) { totalCount nodes { createdAt diff } } } } }' \
-    > "$RAW/body_edits.json" 2>/dev/null || rm -f "$RAW/body_edits.json"
-  gh api --paginate "repos/$REPO/issues/$PR/comments" --jq '.[] | {node_id, updated_at}' \
-    > "$RAW/issue_comments.jsonl" \
-    || { echo "cannot read when PR #$PR's comments were last edited" >&2; exit 1; }
-  linked_issue '. // {}' > "$RAW/issue_raw.json" \
-    || { echo "cannot read PR #$PR's linked issue" >&2; exit 1; }
-  ISSUE=$(json_at "$RAW/issue_raw.json" number)
-  : > "$RAW/issue_renames.jsonl"
-  if [ -n "$ISSUE" ]; then
-    gh api --paginate "repos/$REPO/issues/$ISSUE/timeline" \
-      --jq '.[] | select(.event == "renamed") | {created_at, rename}' \
-      > "$RAW/issue_renames.jsonl" \
-      || { echo "cannot read issue #$ISSUE's timeline, so not its title at that head" >&2; exit 1; }
-  fi
-  python3 "$SKILLS_ROOT/review-pr/_asof.py" rewrite "$WORK" "$RAW" "$ATOM_REVIEW_HEAD" \
-    "$PROJECT_ROOT" "$BASE_TIP" || exit 1
-  AS_OF_BASE=$(json_at "$WORK/pr_meta.json" baseRefOid)
-  # From here on every git command, and every agent (run_one.sh), works in a repository
-  # holding only what the head and the base tip of that time reach (and, fetched below,
-  # the heads the kept reviews read): a fresh `git init`, fetched from two temporary refs,
-  # with no remote, no tags and no FETCH_HEAD. The reviewer under test -- this skill as
-  # it ships, without its eval cases, tests and reports (_asof.shipped), and REVIEW.md --
-  # is copied in.
-  replay_repo
-  echo "replay: agents work in $R (the objects of $ATOM_REVIEW_HEAD, $AS_OF_BASE and the heads of the reviews kept)"
-fi
-
 # Current base branch tip. PR metadata's base OID can remain the historical merge base after
 # main advances, so it is not sufficient for stale merge-simulation detection. A merged
 # PR's base is often a deleted branch whose tip lookup 404s: then the recorded base OID,
 # historical, so staleness cannot be judged from it -- said, and it beats no run.
-if [ -n "${ATOM_REVIEW_HEAD:-}" ]; then
-  # Today's tip would hand a replay callers that landed after its head (_asof.py).
-  printf '%s\n' "$AS_OF_BASE" > "$WORK/base_head.txt"
-elif ! gh api "repos/$REPO/branches/$BASE_REF_PATH" --jq .commit.sha \
+if ! gh api "repos/$REPO/branches/$BASE_REF_PATH" --jq .commit.sha \
      > "$WORK/base_head.txt" 2>/dev/null || [ ! -s "$WORK/base_head.txt" ]; then
   json_at "$WORK/pr_meta.json" baseRefOid > "$WORK/base_head.txt" 2>/dev/null || true
   # grep, not `[ -s ]`: a missing baseRefOid prints an empty line, and "\n" is not empty.
@@ -131,11 +68,9 @@ elif ! gh api "repos/$REPO/branches/$BASE_REF_PATH" --jq .commit.sha \
 fi
 
 # Linked issue: the one GitHub itself links as closed by this PR (closingIssuesReferences),
-# not a pattern over the body. A replay took it as of its head above (_asof.py).
-if [ -z "${ATOM_REVIEW_HEAD:-}" ]; then
-  linked_issue 'select(.) | {number, title, body}' > "$WORK/pr_issue.json" 2>/dev/null || true
-  [ -s "$WORK/pr_issue.json" ] || rm -f "$WORK/pr_issue.json"
-fi
+# not a pattern over the body.
+linked_issue > "$WORK/pr_issue.json" 2>/dev/null || true
+[ -s "$WORK/pr_issue.json" ] || rm -f "$WORK/pr_issue.json"
 
 # Prior reviewer comments (top-level), and below the inline ones: comments.txt, where a
 # headless finder reads them (it never sees this script's output).
@@ -151,21 +86,14 @@ for c in d.get('comments',[]):
 " < "$WORK/pr_meta.json" > "$WORK/comments.txt"
 
 # The PR head's objects, for the index-width scan, head_images and triage.py, which read
-# the head's blobs. A replay's repository already holds its head, and must not gain today's.
-if [ -z "${ATOM_REVIEW_HEAD:-}" ]; then
-  git -C "$PROJECT_ROOT" fetch -q "$REPO_URL" "refs/pull/$PR/head" 2>/dev/null || \
-    echo "note: could not fetch the PR head; the index-width scan will report unscanned files" >&2
-fi
+# the head's blobs.
+git -C "$PROJECT_ROOT" fetch -q "$REPO_URL" "refs/pull/$PR/head" 2>/dev/null || \
+  echo "note: could not fetch the PR head" >&2
 
 # Both SHAs, defined once here so every later step names the same two commits.
 BASE_SHA=$(cat "$WORK/base_head.txt")
 HEAD_SHA=$(json_at "$WORK/pr_meta.json" headRefOid)
 
-# The Scope line's facts: GitHub's own file list for the PR, the base it diffs against,
-# and pr.diff's sha256. _scope.py compares them with git at Step 8 and writes the card's
-# Scope line itself. A missing list or commit makes that line `unverified`, never `full`;
-# so does a list cut short -- a page that failed is no file list, not a shorter one.
-pr_file_list
 # Every commit the round needs: the PR's base and head (the metadata's, which the ref
 # fetched above may have moved past), and each head a review on it read (the last one
 # this skill reviewed is the old end of this round's range-diff).
@@ -179,8 +107,8 @@ print("\n".join(sorted({o for o in oids if o})))' "$WORK/pr_meta.json" "$WORK/re
       git -C "$PROJECT_ROOT" cat-file -e "${oid}^{commit}" 2>/dev/null \
         || git -C "$PROJECT_ROOT" fetch -q --no-write-fetch-head "$REPO_URL" "$oid" 2>/dev/null || true
     done
-# pr.diff: git's, from the merge base to the head (merge_base_diff), for a live review and
-# a replay alike; GitHub's diff stops at 20000 lines, git's has no cap.
+# pr.diff: git's, from the merge base to the head (merge_base_diff); GitHub's diff stops at
+# 20000 lines, git's has no cap.
 merge_base_diff
 python3 "$SKILLS_ROOT/review-pr/_scope.py" record "$WORK" "$PROJECT_ROOT"
 # The head's CI runs (ci/runs.json) and each failed run's failed-step log (ci/failed-<id>.log,
@@ -188,22 +116,12 @@ python3 "$SKILLS_ROOT/review-pr/_scope.py" record "$WORK" "$PROJECT_ROOT"
 mkdir -p "$WORK/ci"
 if gh run list --repo "$REPO" --commit "$HEAD_SHA" --limit 100 \
      --json databaseId,workflowName,name,status,conclusion,url > "$WORK/ci/runs.json"; then
-  python3 -c 'import json, sys; print("\n".join(str(r["databaseId"]) for r in json.load(open(sys.argv[1])) if r["conclusion"] == "failure"))' \
-    "$WORK/ci/runs.json" | while IFS= read -r id; do
+  gh run list --repo "$REPO" --commit "$HEAD_SHA" --limit 100 --status failure \
+    --json databaseId --jq '.[].databaseId' | while IFS= read -r id; do
       gh run view "$id" --repo "$REPO" --log-failed 2>&1 | tail -c 200000 > "$WORK/ci/failed-$id.log" || true
     done
 else
   echo "note: the head's CI runs could not be listed; ci/ is empty" >&2
-fi
-
-# Mechanical pre-filter for rule D9 (index x stride with no 64-bit widening), run here so
-# its candidate list is in context before the rule pass: an AST pass over scope.json's
-# files, each read as git holds it at the PR's head and at the merge base. A file whose
-# head blob git cannot give is NOT SCANNED, never silently dropped.
-if ! "$SKILLS_ROOT/review-pr/scan_index_width.py" --scope "$WORK/scope.json" \
-     | tee "$WORK/index_width_scan.txt"; then
-  echo "required index-width scan failed; do not report an empty candidate list" >&2
-  exit 1
 fi
 
 # Whether this PR needs runtime evidence at all, and what could carry it: validation.txt and
@@ -289,8 +207,8 @@ fi
 echo
 echo "WORK=$WORK"
 # Naming a file that was not written sends the reviewer looking for it.
-echo "artifacts: pr.diff pr_meta.json$([ -f "$WORK/pr_files.jsonl" ] && printf ' pr_files.jsonl') reviews.jsonl review_comments.json \
+echo "artifacts: pr.diff pr_meta.json reviews.jsonl review_comments.json \
 comments.txt how_to_confirm.txt scope.json prior.jsonl base_head.txt rules.txt rules.json rules_expanded.txt \
-applies.txt applies.json symbols.txt merge_target.txt validation_requirement.json validation.txt index_width_scan.txt\
+applies.txt applies.json symbols.txt merge_target.txt validation_requirement.json validation.txt\
 $([ -f "$WORK/ci/runs.json" ] && printf ' ci/runs.json')\
 $([ -s "$WORK/range_diff.txt" ] && printf ' range_diff.txt')" | tee "$WORK/artifacts.txt"

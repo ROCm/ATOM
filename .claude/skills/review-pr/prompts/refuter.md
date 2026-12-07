@@ -13,9 +13,7 @@ holds everything you read: `union.jsonl` (every finder's findings, each with its
 `steps.json` or `card.json`, or another seat under `seats/`: those are the finders'
 reasoning or other votes, and reading them destroys your independence. Do not write
 anywhere but your own `ballot.jsonl` (your seat is the one place the bot lets you
-write). When `pr_meta.json` carries `asOf` (a replay at an earlier
-head), do not ask GitHub anything either: it answers as of today, and what came later is
-the answer being scored.
+write).
 
 ---
 

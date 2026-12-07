@@ -32,8 +32,8 @@ mkdir -p "$T/bin" "$T/tmp"
 # fetch.sh fetches from https://github.com/x/y: here, the origin repository.
 export GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0="url.$O.insteadOf" GIT_CONFIG_VALUE_0="https://github.com/x/y"
 
-# gh: the PR's metadata, an empty page of reviews and
-# of inline comments, the base branch's tip; no file list, no linked issue, and any
+# gh: the PR's metadata, an empty page of reviews and of inline comments, the base
+# branch's tip, no CI run; no linked issue, and any
 # other call -- a diff among them -- is refused and recorded.
 cat > "$T/bin/gh" <<GH
 #!/usr/bin/env bash
@@ -51,9 +51,9 @@ case "\$1 \$2" in
   "api --paginate")
     case "\$3 \$4" in
       */comments*) : ;;
-      "--slurp repos/x/y/actions/runs?head_sha=$HEAD&per_page=100") echo '[{"total_count": 0, "workflow_runs": []}]' ;;
       *) exit 1 ;;
     esac ;;
+  "run list") case "\$*" in *--jq*) : ;; *) echo '[]' ;; esac ;;
   "api repos/x/y/branches/main") echo "$BASE" ;;
   *) echo "\$*" >> "$T/refused"; echo "gh stub: \$*" >&2; exit 1 ;;
 esac

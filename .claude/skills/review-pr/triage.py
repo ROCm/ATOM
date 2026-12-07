@@ -19,7 +19,6 @@ to read in the rule bodies the families expand to.
 
 import ast
 import collections
-import difflib
 import json
 import pathlib
 import sys
@@ -29,7 +28,7 @@ from typing import NamedTuple
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
 import _atom_triage  # ATOM-only and linted: file type, areas, depth, STEPn sections
 import _panel  # the PR's paths on stdout as git's bytes (git_stdio)
-import _rules_data  # the rules, one record per id: rules.md is rendered from it
+import _rules_data  # the rules, one record per id
 import _scope  # the PR's files and their blobs, from git
 
 # scope.json's fields triage.py reads, each with the types _scope.record writes it as.
@@ -209,7 +208,7 @@ TEXT_ONLY = Family("text-only", "K1 K2", types=frozenset(("prose",)))
 # alone or not.
 NEW_FILE = Family("new-file", "HK1", types=EVERY, new_only=True)
 
-# Every family derive can emit, in the order it emits them; MAPPING.md is rendered from
+# Every family derive can emit, in the order it emits them; the rule bodies are looked up by
 # this table and nothing else. Where a family's defect cannot be told from a path, the
 # row names the widest area its rules can apply to: a wrong family costs a rule body the
 # reviewer finds does not apply, a missing one a check never asked.
@@ -320,7 +319,7 @@ FAMILIES = (
     Family("triton-grid-map", "T6", None, PRODUCT, facts=TRITON_LAUNCH),
     Family("triton-launch-knob-hardcoded", "T8", None, PRODUCT, facts=TRITON_LAUNCH),
     Family("generic-code", "A1 B1 D4"),
-    # Family K (rules.md § K): REVIEW.md's checklist. Which file is code is
+    # Family K (_rules_data K): REVIEW.md's checklist. Which file is code is
     # _atom_triage.py's; whether each check applies is the reviewer's.
     Family("review-text", "K1 K2", types=EVERY),
     Family("review-evidence", "K5 K8", types=EVERY),
@@ -422,33 +421,8 @@ def derive(files, facts=None):
     return [(f.name, f.rules) for f in FAMILIES if fires(f, files, kinds, facts)]
 
 
-# Rules deliberately absent from every derivation, with the reason, listed in MAPPING.md:
-# every _rules_data id is either carried by a family (ALL_RULES) or here (triage_test).
-_P1_FAMILY_AXIS = (
-    "the P0 minimal deriver does not emit this family; P1 owns regrowing "
-    "ATOM's full rule-family axis from real ATOM review history, and this "
-    "body is its raw material, not dead text"
-)
-UNREACHABLE_BY_DESIGN = {
-    rid: _P1_FAMILY_AXIS
-    for rid in (
-        "B3",
-        "B4",
-        "C3",
-        "D1b",
-        "D5",
-        "D6",
-        "D8",
-        "D9",
-        "F1",
-        "HK3",
-        "HK6",
-        "HK7",
-    )
-}
-
-# Every rule id a family carries: the fallback set when derivation fails, and the
-# ids rules.md must hold a body for.
+# Every rule id a family carries: the fallback set when derivation fails, and the ids
+# _rules_data must hold a body for.
 ALL_RULES = " ".join(
     dict.fromkeys(r for f in (TEXT_ONLY,) + FAMILIES for r in f.rules.split())
 )
@@ -464,24 +438,13 @@ def derived_for(rule_id):
 
 
 def rule_text(rule):
-    """One rule as rules.md shows it: a housekeeping table row, else its bold heading
+    """One rule as the reviewer reads it: a housekeeping table row, else its bold heading
     line, the families that derive it (derived_for) and its body."""
     if "trigger" in rule:
         return (
             f"| {rule['id']} {rule['title']} | {rule['trigger']} | {rule['flag']} |\n"
         )
     return f"**{rule['id']} — {rule['title']}\n{derived_for(rule['id'])}{rule['body']}"
-
-
-def render_rules():
-    """rules.md, rendered from _rules_data: the preamble, then each category's heading,
-    its intro, its rules in table order and its outro."""
-    out = [_rules_data.PREAMBLE]
-    for cat in _rules_data.CATEGORIES:
-        out.append(f"{cat['heading']}\n{cat['intro']}")
-        out += [rule_text(r) for r in _rules_data.RULES if r["category"] == cat["key"]]
-        out.append(cat.get("outro", ""))
-    return "".join(out)
 
 
 def expand_rules(rule_ids):
@@ -509,9 +472,8 @@ def expand_rules(rule_ids):
     return "".join(out).rstrip() + "\n", emitted, unresolved
 
 
-# ------------------------------------------------------------------- mapping
 def condition(family):
-    """The paths that derive `family`, in words, for MAPPING.md."""
+    """The paths that derive `family`, in words (derived_for)."""
     if family is TEXT_ONLY:
         return "every path prose"
     where = f"area `{family.area}`" if family.area else "any path"
@@ -529,35 +491,6 @@ def condition(family):
     if family.at_least > 1:
         out += f", {family.at_least}+ {'top-level directories' if family.per_top else 'paths'}"
     return out
-
-
-def render_mapping():
-    """MAPPING.md: TEXT_ONLY and FAMILIES, the table derive looks families up in."""
-    rows = (TEXT_ONLY,) + FAMILIES
-    width = max(len(f.name) for f in rows)
-    lines = [
-        "# Family -> rule mapping",
-        "",
-        "Generated by `triage.py render`. Do not edit — regenerate with",
-        "`python3 triage.py render`; `triage.py rendered` (the selftest lane) fails",
-        "on a copy that differs, which is how a disagreement with the deriver is caught.",
-        "",
-        f"{len(rows)} families, {len(ALL_RULES.split())} distinct rule ids.",
-        "",
-        "| family | rules | derived for |",
-        "|---|---|---|",
-    ]
-    for f in rows:
-        lines.append(
-            f"| `{f.name}`{' ' * (width - len(f.name))} | {f.rules} | {condition(f)}"
-            + (f"; {f.why} |" if f.why else " |")
-        )
-    excl = sorted(UNREACHABLE_BY_DESIGN)
-    if excl:
-        lines += ["", "Documented but deliberately never derived:", ""]
-        for rid in excl:
-            lines.append(f"- **{rid}** — {UNREACHABLE_BY_DESIGN[rid]}")
-    return "\n".join(lines) + "\n"
 
 
 # ---------------------------------------------------------------- symbol sweep
@@ -797,9 +730,7 @@ def render_symbols(scope, applies):
 
 USAGE = """usage: triage.py rules <rules.json> <scope.json>
        triage.py symbols <scope.json> <applies.json>
-       triage.py expand <rules.json>
-       triage.py render [<dir>]
-       triage.py rendered [<dir>]"""
+       triage.py expand <rules.json>"""
 
 
 def rules_mode(facts, scope_path):
@@ -872,39 +803,8 @@ def expand_mode(facts):
     return 0
 
 
-# The files rendered from data, each with its renderer: never edited by hand.
-RENDERED = (("rules.md", render_rules), ("MAPPING.md", render_mapping))
-HERE = pathlib.Path(__file__).resolve().parent
-
-
-def render_mode(where, check):
-    """Write each RENDERED file into `where`, or with `check` compare it there and exit
-    1 naming every one that differs from its render (difflib's unified diff)."""
-    bad = 0
-    for name, render in RENDERED:
-        path, want = pathlib.Path(where) / name, render()
-        if not check:
-            path.write_text(want, encoding="utf-8")
-            continue
-        have = path.read_text(encoding="utf-8") if path.is_file() else ""
-        if have != want:
-            bad += 1
-            sys.stdout.writelines(
-                difflib.unified_diff(
-                    have.splitlines(True),
-                    want.splitlines(True),
-                    str(path),
-                    f"{name} (rendered)",
-                )
-            )
-            print(f"NOT-RENDERED: {path} differs from `triage.py render`")
-    return 1 if bad else 0
-
-
 def main(argv):
     _panel.git_stdio()
-    if argv[:1] in (["render"], ["rendered"]) and len(argv) <= 2:
-        return render_mode(argv[1] if len(argv) == 2 else HERE, argv[0] == "rendered")
     if len(argv) == 3 and argv[0] == "rules":
         return rules_mode(*argv[1:])
     if len(argv) == 2 and argv[0] == "expand":
