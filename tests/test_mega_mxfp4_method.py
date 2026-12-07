@@ -278,10 +278,15 @@ def test_mega_backend_uses_global_dispatch_width(monkeypatch):
 
     captured = {}
 
-    def fake_run(_layer, _hidden, _weights, _ids, **kwargs):
+    def fake_route(_layer, **kwargs):
         captured.update(kwargs)
+        return "route"
+
+    def fake_run(_layer, _hidden, _weights, _ids, *, route):
+        assert route == "route"
         return "output"
 
+    monkeypatch.setattr(mega_module, "mega_route", fake_route)
     monkeypatch.setattr(mega_module, "run_mega_moe", fake_run)
     layer = SimpleNamespace(
         _mega_w1=torch.empty(33, 1),
@@ -305,3 +310,4 @@ def test_mega_backend_uses_global_dispatch_width(monkeypatch):
     assert output == "output"
     assert captured["experts"] == 264
     assert captured["topk"] == 9
+    assert (captured["model_dim"], captured["inter_dim"]) == (16, 8)

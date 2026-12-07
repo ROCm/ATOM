@@ -2,14 +2,14 @@
 // Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
 // Copyright (c) 2026 ATOM Project Contributors
 //! A `GenerationPayload` as ATOM's GenerateRequest (the sampling fields ATOM's HTTP routes
-//! read, stop strings as id sequences, DP rank and session ids), which the Session sends
-//! as a RequestSpec.
+//! read, stop strings as id sequences, DP rank and session ids, a chat's
+//! StructuredOutput), which the Session sends as a RequestSpec.
 
 use http::StatusCode;
 use serde_json::Value as Json;
 
 use crate::atom_engine::{
-    grpc::{GenerateRequest, Sampling},
+    grpc::{self, GenerateRequest, Sampling},
     wire::pb::{
         value::Kind, MapEntry, RequestSpec, SamplingParams, TokenIds, Value, ValueList, ValueMap,
     },
@@ -18,7 +18,7 @@ use crate::core::Worker;
 use crate::protocols::common::StringOrArray;
 use crate::routers::atom_bridge::{session_ids, unserved};
 use crate::routers::grpc::engine::DispatchContext;
-use crate::routers::prepare::generation_payload::GenerationPayload;
+use crate::routers::prepare::generation_payload::{GenerationPayload, StructuredOutput};
 use crate::routers::token_handle::engine_error::EngineError;
 use crate::tokenizer::traits::Tokenizer;
 
@@ -55,7 +55,9 @@ pub(crate) fn generate_request(
         kv_transfer_params_json: None,
         data_parallel_rank: worker.dp_rank().map(|rank| rank as i32),
         stream: payload.stream,
-        structured_output: None,
+        structured_output: (payload.structured_output.as_ref())
+            .map(structured_output)
+            .transpose()?,
         dp_session_id,
         dp_parent_session_id,
     })
@@ -132,6 +134,21 @@ pub(super) fn value(json: &Json) -> Result<Value, String> {
         }
     };
     Ok(Value { kind: Some(kind) })
+}
+
+/// The chat's structured output with its fields as the JSON ATOM reads.
+fn structured_output(carried: &StructuredOutput) -> Result<grpc::StructuredOutput, EngineError> {
+    fn json<T: serde::Serialize + ?Sized>(value: &T) -> Result<String, EngineError> {
+        serde_json::to_string(value).map_err(|e| EngineError::RequestBuildFailed(e.to_string()))
+    }
+    Ok(grpc::StructuredOutput {
+        tools_json: carried.tools.as_ref().map(json).transpose()?,
+        tool_choice_json: carried.tool_choice.as_ref().map(json).transpose()?,
+        response_format_json: carried.response_format.as_ref().map(json).transpose()?,
+        chat_template_kwargs_json: json(&carried.chat_template_kwargs)?,
+        prompt_opens_reasoning: carried.prompt_opens_reasoning,
+        message_tools_json: None,
+    })
 }
 
 /// Each stop string as ATOM encodes one, without special tokens, dropping a
