@@ -614,6 +614,7 @@ def test_the_cumulative_counts_reduce_in_one_payload(world_size):
     "kwargs, match",
     [
         ({"num_logical": 385, "num_physical": 392}, "7 redundant"),
+        ({"dp_size": 16}, "dp_size=16"),
         ({"dp_size": 1}, "dp_size=1"),
     ],
 )
@@ -1187,9 +1188,14 @@ def test_one_pure_decode_pass_in_eight_is_sampled():
     assert policy.phys_decode.tolist() == [[2, 2, 2, 2]]
 
 
-def test_a_placement_reset_restarts_the_policy_statistics(monkeypatch):
-    """`_start_again` (a weight-cache reset or restore) drops the policy's
-    counts and plan state with the monitor's, and its observer stays armed."""
+@pytest.mark.parametrize("reset", ["start_again", "decode_arm"])
+def test_a_reset_restarts_the_policy_statistics(monkeypatch, reset):
+    """Both points that drop the load window drop the policy's counts and
+    plan state with it, and its observer stays armed: `_start_again` (a
+    weight-cache reset or restore) and the ATOM_EPLB_DECODE_STATS arm."""
+    if reset == "decode_arm":
+        monkeypatch.setenv("ATOM_EPLB_DECODE_STATS", "1")
+        monkeypatch.setenv("ATOM_EPLB_DECODE_ARM_TOKENS", "10")
     monkeypatch.setattr(
         eplb, "get_tp_group", lambda: types.SimpleNamespace(world_size=1)
     )
@@ -1221,7 +1227,12 @@ def test_a_placement_reset_restarts_the_policy_statistics(monkeypatch):
     policy.planned_prefill_picks, policy.decode_rows = 40, 12.0
     assert policy.prefill.any() and policy.decode.any() and policy.window_samples
 
-    mgr._start_again()
+    if reset == "start_again":
+        mgr._start_again()
+    else:
+        mgr._dp_is_migration_group = True
+        mgr._decode_step(10)
+        assert mgr.armed
     assert not policy.prefill.any() and not policy.decode.any()
     assert not policy.phys_prefill.any() and not policy.phys_decode.any()
     assert (

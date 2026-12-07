@@ -2503,6 +2503,8 @@ class EPLBManager:
             return
         self._armed = True
         self.monitor.reset()
+        self.policy.stop(self.monitor)
+        self.policy.start(self.monitor, self.live_metadata)
         logger.info(
             "EPLB armed by real decode load: %d group tokens over %d real-token "
             "forwards; load window reset, first rebalance after %d real-token "
