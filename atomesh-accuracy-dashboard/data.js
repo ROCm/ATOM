@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796612682575,
+  "lastUpdate": 1796624457697,
   "repoUrl": "https://github.com/ROCm/ATOM",
   "entries": {
     "Benchmark": [
@@ -6280,6 +6280,48 @@ window.BENCHMARK_DATA = {
             "value": 0.8916,
             "unit": "score",
             "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/47733612115 | Threshold: 0.87 | Baseline: 0.9 | BaselineModel: openai/gpt-oss-120b | BaselineNote: No public GSM8K baseline available | Docker: rocm/atom-dev:nightly_202612061623 | GPU: AMD Radeon Graphics | VRAM: 288GB | ROCm: 7.2.4 | strict-match: 0.1729 | fewshot: 3 | Model: /models/openai/gpt-oss-120b"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "56632993+whx-sjtu@users.noreply.github.com",
+            "name": "Hexiang Wang",
+            "username": "whx-sjtu"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "fce1aa5f36eda8a32844115d23cbf45712afb4ff",
+          "message": "fix(mesh): force a length-capped prefill finish for vLLM Mooncake PD (#4240)\n\n## Motivation\n\nIn vLLM Mooncake PD, the prefill server sends a request's KV to decode\nonly when that prefill request finishes **length-capped**:\n`MooncakeConnector.request_finished` transfers only\n`FINISHED_LENGTH_CAPPED` requests. vLLM's stop check tests EOS and stop\ntoken ids *before* the length cap.\n\nATOMesh already sends the prefill leg with `max_tokens=1`, but passes\nthe client's `stop`, `stop_token_ids` and EOS handling through. When\nthat single prefill token is EOS or one of the stop token ids:\n\n1. the prefill finishes as *stopped*;\n2. its KV is never sent;\n3. decode waits for it until the connector's abort timeout, and then the\nrequest fails.\n\nClients that send `ignore_eos` (agentic benchmarks) never hit this.\nEvaluation clients that don't (lm_eval-style GSM8K, for example) can. We\nsaw this stop-token prefill hang in a PD smoke test that used another\nrouter without the equivalent guard.\n\n**Evidence:** on current ATOM main, a non-`ignore_eos` chat request\nwhose one-token prefill ended on a stop token hung the PD request in our\nDeepSeek-V4.1 PD smoke test (decode waited for KV that was never sent).\nWith this change the same request completes.\n\n## Change\n\n`VllmAdapter::inject_prefill_fields`, the Mooncake prefill leg, now\nalso:\n\n- sets `min_tokens=1` and `ignore_eos=true`;\n- drops `stop` and `stop_token_ids`.\n\nSo the one prefill token always finishes length-capped, whatever the\nengine version. Only the prefill request changes: decode keeps the\nclient's stop settings, so the response still stops where the client\nasked. Stop *strings* are unaffected either way, because vLLM checks\nthem after the length cap. `inject_batch_prefill_fields` calls the same\nfunction, but today only the PD router's SGLang branch calls it, so for\nvLLM the batch path is unreachable; the batch test only pins the shared\nfunction.\n\n## Relation to other work\n\n- vllm-project/vllm#63998 (still open) proposes the engine-side fix.\nThis router-side guard makes PD robust whatever engine version the\nprefill server runs, merged fix or not.\n- #3782 (stack base of the native vLLM PD work) propagates prefill\n*failures* to the client. This PR prevents this particular hang, in\nwhich the prefill does not fail at all and only the KV transfer is\nskipped. The two are independent; this PR is based on `main` and does\nnot depend on #3782.\n- The native vLLM MoRI-IO adapters proposed in #3593 (still open) force\nthe same length-capped finish for their prefill legs. This PR gives the\nMooncake path the same guard.\n\n## Test plan\n\n- [x] `cargo fmt --check` clean; `cargo clippy --locked --all-targets`:\nno findings in the changed lines (rustc 1.94.0)\n- [x] `cargo test --locked` in `atom/mesh`: 1850 passed, 0 failed, 15\nignored\n- [x] New unit tests in `core/placement/tests.rs`:\n- `vllm_prefill_leg_finishes_length_capped`: the prefill leg gets\n`max_tokens`/`max_completion_tokens` 1, `min_tokens` 1, `ignore_eos`\ntrue, `stream` false, and no `stop` / `stop_token_ids` /\n`stream_options`. Decode keeps the client's `stop`, `stop_token_ids`,\n`ignore_eos`, `min_tokens` and `max_tokens`.\n- `vllm_prefill_leg_finishes_length_capped_without_client_stop_fields`:\nthe same without client stop settings, and through\n`inject_batch_prefill_fields` (which shares the function; vLLM does not\nreach it today).\n\n🤖 Generated with [Claude Code](https://claude.com/claude-code)\n\nSigned-off-by: whx-sjtu <xiaowang990929@gmail.com>\nCo-authored-by: Claude Opus 5.5 <noreply@anthropic.com>",
+          "timestamp": "2026-12-07T13:24:23+08:00",
+          "tree_id": "d7e8848606be84e812fb7845a3f2e920f2e66935",
+          "url": "https://github.com/ROCm/ATOM/commit/fce1aa5f36eda8a32844115d23cbf45712afb4ff"
+        },
+        "date": 1796624456724,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "ATOMesh::DeepSeek-R1-0528 accuracy (GSM8K)",
+            "value": 0.9515,
+            "unit": "score",
+            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/47756044113 | Threshold: 0.94 | Baseline: 0.9553 | BaselineModel: deepseek-ai/DeepSeek-R1-0528 | BaselineNote: CI measured FP8 baseline (GSM8K 3-shot flexible-extract) | Docker: rocm/atom-dev:nightly_202612061623 | GPU: AMD Radeon Graphics | VRAM: 288GB | ROCm: 7.2.4 | strict-match: 0.9477 | fewshot: 3 | Model: /models/deepseek-ai/DeepSeek-R1-0528"
+          },
+          {
+            "name": "ATOMesh::gpt-oss-120b accuracy (GSM8K)",
+            "value": 0.8984,
+            "unit": "score",
+            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/47756044113 | Threshold: 0.87 | Baseline: 0.9 | BaselineModel: openai/gpt-oss-120b | BaselineNote: No public GSM8K baseline available | Docker: rocm/atom-dev:nightly_202612061623 | GPU: AMD Radeon Graphics | VRAM: 288GB | ROCm: 7.2.4 | strict-match: 0.1759 | fewshot: 3 | Model: /models/openai/gpt-oss-120b"
+          },
+          {
+            "name": "ATOMesh::gpt-oss-120b-1p1d accuracy (GSM8K)",
+            "value": 0.9022,
+            "unit": "score",
+            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/47756044113 | Threshold: 0.87 | Baseline: 0.9 | BaselineModel: openai/gpt-oss-120b | BaselineNote: No public GSM8K baseline available | Docker: rocm/atom-dev:nightly_202612061623 | GPU: AMD Radeon Graphics | VRAM: 288GB | ROCm: 7.2.4 | strict-match: 0.1562 | fewshot: 3 | Model: /models/openai/gpt-oss-120b"
           }
         ]
       }
