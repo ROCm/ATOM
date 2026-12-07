@@ -288,7 +288,7 @@ panel() {  # <scenario> [env...] -> the card's Review and Panel lines, or the fa
   env SCEN="$1" HOME="$SECRET/home" ATOM_BOT_TOKEN=ghp_ENVSECRET \
     ATOM_BOT_TOKEN_FILE="$SECRET/token" GH_TOKEN=ghp_GHTOKEN GITHUB_TOKEN=ghp_GITHUB \
     GH_CONFIG_DIR="$SECRET/gh" ACTIONS_RUNTIME_TOKEN=ghp_RUNTIME \
-    "${@:2}" \
+    ANTHROPIC_BASE_URL=http://localhost:9 "${@:2}" \
     T="$T" bash "$S/_run.sh" bash "$T/region.sh" 2>&1
 }
 want() {  # <name> <output> <fixed string>
