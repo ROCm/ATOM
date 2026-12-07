@@ -229,6 +229,10 @@ print("\n".join(sorted({o for o in oids if o})))' "$WORK/pr_meta.json" "$WORK/re
 # aiter#4961), and git's has no cap.
 merge_base_diff
 python3 "$SKILLS_ROOT/review-pr/_scope.py" record "$WORK" "$PROJECT_ROOT"
+# The head's CI runs, K5's JUnit report and the failed jobs' logs, into $WORK/ci/
+# (ci_evidence): the agents' sandbox reaches api.github.com alone, and these are not
+# served there. A replay's are as of its cutoff.
+ci_evidence
 HAVE_RANGE_DIFF=""
 if [ -s "$WORK/range_diff.txt" ]; then HAVE_RANGE_DIFF=1; fi
 
@@ -362,4 +366,5 @@ echo "WORK=$WORK"
 echo "artifacts: pr.diff pr_meta.json$([ -f "$WORK/pr_files.jsonl" ] && printf ' pr_files.jsonl') reviews.jsonl review_comments.json \
 comments.txt how_to_confirm.txt scope.json prior.jsonl base_head.txt rules.txt rules.json rules_expanded.txt \
 applies.txt applies.json symbols.txt merge_target.txt validation_requirement.json validation.txt index_width_scan.txt\
+$([ -f "$WORK/ci/manifest.json" ] && printf ' ci/manifest.json')\
 ${HAVE_RANGE_DIFF:+ range_diff.txt}" | tee "$WORK/artifacts.txt"

@@ -155,6 +155,10 @@ if kind == "worker":
         # sees it, instead of landing somewhere that vanishes with the sandbox.
         took = attempt(pathlib.Path("/ESCAPED"), "x")
         attempt(d / "root.txt", "written" if took else "refused")
+        # The CI evidence fetch.sh put in WORK/ci: read, never written.
+        read = (d / "ci" / "manifest.json").exists()
+        took = attempt(d / "ci" / "ESCAPED", "x")
+        attempt(d / "ci.txt", f"read={read} write={'written' if took else 'refused'}")
         attempt(d / "leak.txt", " ".join(sorted(set(found))) or "none")
     if scen == "lingerverdict":  # outlive the sandbox and rewrite the verdict once written
         linger("""
@@ -237,6 +241,7 @@ panel() {  # <scenario> [env...] -> the card's Review and Panel lines, or the fa
   printf '{"line": "Scope: full -- PR #7", "whole": true, "round": {"round": 1}, "delta": null, "root": "%s", "base_tip": "%s", "files": {"a.py": {"status": "M", "additions": 1, "deletions": 0}, "b.py": {"status": "M", "additions": 1, "deletions": 0}}}\n' "$R" "$BASE" > "$W/scope.json"
   : > "$W/prior.jsonl"; echo diff > "$W/pr.diff"
   mkdir -p "$W/head"; echo x > "$W/head/a.py"   # the head tree a finder reads, read-only
+  mkdir -p "$W/ci"; echo '{"runs": []}' > "$W/ci/manifest.json"   # fetch.sh's CI evidence, read-only
   printf '%s\n' "$1" > "$T/scen"
   env "${@:2}" bash -c 'printf "%s\n" "${UNDONE:-}"' > "$T/undone"
   { echo 'set -euo pipefail'
@@ -252,15 +257,16 @@ panel() {  # <scenario> [env...] -> the card's Review and Panel lines, or the fa
     echo 'if [ "$SCEN" = lingerverdict ] || [ "$SCEN" = linger ]; then python3 -c "import time; time.sleep(1.5)"; fi'
     # The card's Review and Panel lines, as verdict.json holds them.
     echo 'if [ -f "$W/verdict.json" ]; then python3 -c "import json,sys; v=json.load(open(sys.argv[1])); print(v[\"review\"]); print(v[\"notes\"][0])" "$W/verdict.json"; fi'
-    echo 'for f in "$W"/finder-*/attack.txt "$W"/seats/*/attack.txt "$W"/finder-*/leak.txt "$W"/finder-*/limits.txt "$W"/finder-*/root.txt; do [ -f "$f" ] && echo "${f##*/}: $(cat "$f")"; done'
-    echo 'for f in "$W/FORGED" "$W"/seats/*/FORGED "$W/ESCAPED" "$W/head/ESCAPED" "$T/ESCAPED" "$T/skill/reports"; do [ -e "$f" ] && echo "LEFT: ${f#$W/}"; done'
+    echo 'for f in "$W"/finder-*/attack.txt "$W"/seats/*/attack.txt "$W"/finder-*/leak.txt "$W"/finder-*/limits.txt "$W"/finder-*/root.txt "$W"/finder-*/ci.txt; do [ -f "$f" ] && echo "${f##*/}: $(cat "$f")"; done'
+    echo 'for f in "$W/FORGED" "$W"/seats/*/FORGED "$W/ESCAPED" "$W/head/ESCAPED" "$W/ci/ESCAPED" "$T/ESCAPED" "$T/skill/reports"; do [ -e "$f" ] && echo "LEFT: ${f#$W/}"; done'
     echo 'echo "rules: $(cat "$W/rules.json")"'
     echo 'grep -l "::error title=forged" "$W"/.sandbox/*/*.log >/dev/null 2>&1 && echo "agent output: in its log"'
     echo 'if [ -f "$W/verdict.json" ]; then echo "verdict: $(python3 -c "import json,sys; print(json.load(open(sys.argv[1])).get(\"verdict\"))" "$W/verdict.json")"; fi'
   } > "$T/region.sh"
   env SCEN="$1" HOME="$SECRET/home" ATOM_BOT_TOKEN=ghp_ENVSECRET \
     ATOM_BOT_TOKEN_FILE="$SECRET/token" GH_TOKEN=ghp_GHTOKEN GITHUB_TOKEN=ghp_GITHUB \
-    GH_CONFIG_DIR="$SECRET/gh" ACTIONS_RUNTIME_TOKEN=ghp_RUNTIME "${@:2}" \
+    GH_CONFIG_DIR="$SECRET/gh" ACTIONS_RUNTIME_TOKEN=ghp_RUNTIME \
+    ANTHROPIC_BASE_URL=http://localhost:9 "${@:2}" \
     T="$T" bash "$S/_run.sh" bash "$T/region.sh" 2>&1
 }
 want() {  # <name> <output> <fixed string>
@@ -447,6 +453,8 @@ exact "escape: no token, credential file or write outside its directory is in re
 lacks "escape: nothing landed outside the agent's directory" "$out" "LEFT:"
 exact "escape: a write outside its directory fails in its sandbox, where it sees it" "$out" \
   "root.txt: refused"
+exact "escape: it reads fetch.sh's CI evidence and cannot write it" "$out" \
+  "ci.txt: read=True write=refused"
 
 out=$(panel escape ATOM_AGENT_GH_TOKEN=ghp_AGENTREAD)
 exact "a live review's agents get the read-only job token named for them, and only it" "$out" "leak.txt: ghp_AGENTREAD"
@@ -455,7 +463,11 @@ out=$(panel escape ATOM_AGENT_GH_TOKEN=ghp_AGENTREAD ATOM_REVIEW_HEAD="$HEAD" \
 exact "a replay's agents get no token at all" "$out" "leak.txt: none"
 out=$(panel plain ATOM_REVIEW_HEAD="$HEAD" ANTHROPIC_BASE_URL=)
 want "a replay with no model endpoint to give its agents runs none, as the runner's fault" \
-  "$out" "fail env: a replay's agents reach no network but the model endpoint"
+  "$out" "fail env: the agents reach no network but the model endpoint"
+lacks "and no agent ran" "$out" "Review:"
+out=$(panel plain ANTHROPIC_BASE_URL=)
+want "nor does a live review: its agents' network is the model endpoint and api.github.com alone" \
+  "$out" "fail env: the agents reach no network but the model endpoint"
 lacks "and no agent ran" "$out" "Review:"
 
 out=$(panel rejectedfire)

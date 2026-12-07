@@ -16,9 +16,10 @@ change is scored by hand, before and after.
    the same variable before `fetch.sh` in the interactive flow. `fetch.sh` then rebuilds
    the PR as it was at that head (`_asof.py`), and `run_one.sh`'s agents work in a
    repository holding only that head and the base tip of that time, in sandboxes whose
-   one way out is the model endpoint (`_sandbox.sh` `SBX_MODEL`, `_sandbox_net.py`; no
-   GitHub, no other host service, `_net_test.sh`): no GitHub data dated after the head
-   reaches a headless replay. It needs `ANTHROPIC_BASE_URL` naming that endpoint (a
+   one way out is the model endpoint (`_sandbox.sh` `sandbox_exits replay`,
+   `_sandbox_net.py`; no GitHub, no other host service, `_net_test.sh`), and whose CI
+   evidence (`$WORK/ci/`, `_ci.py`) holds only the runs GitHub updated by the head's
+   time: no GitHub data dated after the head reaches a headless replay. It needs `ANTHROPIC_BASE_URL` naming that endpoint (a
    host name, or a loopback address); a runner whose agent resolves its own endpoint
    (claude-glm's tunnel) runs no replay. The interactive flow is not sandboxed: there,
    the reviewer's own session can still ask GitHub about today, and only the prompt

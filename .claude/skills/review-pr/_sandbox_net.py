@@ -1,30 +1,38 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
 # Copyright (c) 2026 ATOM Project Contributors
-"""The one way out of a sandbox with no network: the model backend's endpoint.
+"""The only ways out of an agent's sandbox: its exits, each a host and port.
 
-A replay's agents (_sandbox.sh, SBX_MODEL) run in a network namespace of their own,
-_sandbox_run.py's, which holds a loopback and nothing else. _sandbox_run.py relays it,
-copying bytes and reading none of them, from its own process, outside the sandbox:
+Every agent (_sandbox.sh, SBX_EXITS) runs in a network namespace of its own,
+_sandbox_run.py's, which holds a loopback and nothing else: no route, no resolver, and
+no abstract UNIX socket of the host's (those belong to a network namespace). Its exits
+(`exits`) are the model endpoint ANTHROPIC_BASE_URL names and, for a live review,
+api.github.com:443 (GITHUB_API: PR state, K1; the CI evidence that GitHub serves from
+other hosts the runner fetches before, _ci.py). _sandbox_run.py relays them, copying
+bytes and reading none of them, from its own process, outside the sandbox:
 
-- `Dialer`, started before its main thread leaves the host's network, makes every
-  connection to the model endpoint, host and port, from a thread on the host's network
-  (a socket belongs to the namespace of the thread that made it), and to nothing else;
-- `listen`, on the main thread once it is in the new namespace, binds the endpoint's
-  port at the loopback addresses the endpoint's host name resolves to in the sandbox
-  (its /etc/hosts, `hosts`, names it the loopback); `relay` hands each connection taken
-  there to the Dialer. _net_test.sh shows, from a replay's sandbox, the endpoint
-  answering and GitHub (by name and address) and another host service out of reach.
+- a `Dialer` an exit, started before its main thread leaves the host's network, makes
+  every connection to that host and port, from a thread on the host's network (a
+  socket belongs to the namespace of the thread that made it), and to nothing else;
+- `listen`, on the main thread once it is in the new namespace, binds each exit's port
+  at the loopback addresses its host name resolves to in the sandbox (`addresses`: a
+  loopback address of its own a name, which the sandbox's /etc/hosts, `hosts`, gives
+  it; there is no other resolver); `relay` hands each connection taken there to its
+  exit's Dialer. _net_test.sh shows, from a live and a replay sandbox, each exit
+  answering and every other host -- by name and by address, a storage host GitHub
+  redirects to, a host service, an abstract socket -- out of reach.
 
-So ANTHROPIC_BASE_URL is unchanged inside, and TLS, when the endpoint speaks it, runs
-end to end between the agent and the endpoint, the endpoint's own name and
-certificate. An endpoint given as an IP address other than a loopback one has no name
-to point at the loopback, and is refused.
+So ANTHROPIC_BASE_URL and gh's host are unchanged inside, and TLS runs end to end
+between the agent and the exit, under the exit's own name and certificate. An exit
+given as an IP address other than a loopback one has no name to point at the loopback,
+and is refused.
 
-    python3 -I _sandbox_net.py endpoint <url>     -> "<host> <port>", or exit 1
+    python3 -I _sandbox_net.py exits live|replay <model url>
+        -> the exits as JSON ([[host, port], ...]), or exit 1
 """
 
 import ipaddress
+import json
 import queue
 import socket
 import sys
@@ -33,8 +41,13 @@ import urllib.parse
 
 DEFAULT_PORT = {"http": 80, "https": 443}
 CHUNK = 1 << 16
-# The loopback addresses a host name points at in the sandbox (hosts()).
+# localhost's addresses in the sandbox, as on the host.
 LOOPBACK = ("127.0.0.1", "::1")
+# The loopback network every other name of an exit gets an address of its own in.
+NAMED = ipaddress.ip_network("127.0.0.0/8")
+# A live review's exit besides the model: GitHub's API, which gh reads PR state from.
+GITHUB_API = ("api.github.com", 443)
+MODES = ("live", "replay")
 
 
 class NetError(Exception):
@@ -53,25 +66,71 @@ def endpoint(url):
     return parts.hostname, port
 
 
-def listen_at(host):
-    """The addresses the sandbox's listeners take for `host`: a loopback address as it
-    is, a name at every LOOPBACK address (hosts() points the name there)."""
-    try:
-        ip = ipaddress.ip_address(host)
-    except ValueError:
-        return LOOPBACK
-    if not ip.is_loopback:
-        raise NetError(
-            f"the model endpoint {host} is an address no name can point at the "
-            "sandbox's loopback; name it by a host name, or a loopback address"
-        )
-    return (str(ip),)
+def exits(mode, url):
+    """A sandbox's exits, [host, port] each: the model endpoint `url` names, and for a
+    live review GITHUB_API."""
+    if mode not in MODES:
+        raise NetError(f"{mode!r} is not one of {', '.join(MODES)}")
+    found = [list(endpoint(url))]
+    if mode == "live":
+        found.append(list(GITHUB_API))
+    addresses(found)  # an exit no name can serve: refused now
+    return found
 
 
-def hosts(host):
-    """The sandbox's /etc/hosts: localhost and the endpoint's name at the loopback."""
-    names = " ".join(dict.fromkeys(("localhost", host)))
-    return "".join(f"{addr} {names}\n" for addr in LOOPBACK)
+def checked(given):
+    """`given` (JSON-decoded) as a list of (host, port) exits, or NetError."""
+    if not isinstance(given, list):
+        raise NetError(f"the exits {given!r} are not a list")
+    out = []
+    for exit_ in given:
+        if (
+            not isinstance(exit_, list)
+            or len(exit_) != 2
+            or not isinstance(exit_[0], str)
+            or not exit_[0]
+            or type(exit_[1]) is not int
+            or not 0 < exit_[1] < 1 << 16
+        ):
+            raise NetError(f"the exit {exit_!r} is not [host, port]")
+        out.append((exit_[0], exit_[1]))
+    return out
+
+
+def addresses(given):
+    """{host: the loopback addresses its listeners take} for each host of `given`: a
+    loopback address as it is, localhost at LOOPBACK, and every other name an address
+    of NAMED of its own (hosts() points it there), none an exit's own address."""
+    taken, out = set(LOOPBACK), {}
+    for host, _ in given:
+        try:
+            ip = ipaddress.ip_address(host)
+        except ValueError:
+            continue
+        if not ip.is_loopback:
+            raise NetError(
+                f"the exit {host} is an address no name can point at the sandbox's "
+                "loopback; name it by a host name, or a loopback address"
+            )
+        out[host] = (str(ip),)
+        taken.add(str(ip))
+    free = (str(a) for a in NAMED.hosts() if str(a) not in taken)
+    for host, _ in given:
+        if host not in out:
+            out[host] = LOOPBACK if host == "localhost" else (next(free),)
+    return out
+
+
+def hosts(given):
+    """The sandbox's /etc/hosts, its only resolver: localhost, and each exit's name at
+    its own address (addresses)."""
+    names = {"localhost": LOOPBACK}
+    for host, addrs in addresses(given).items():
+        try:
+            ipaddress.ip_address(host)
+        except ValueError:
+            names[host] = addrs
+    return "".join(f"{a} {host}\n" for host, addrs in names.items() for a in addrs)
 
 
 def pump(src, dst):
@@ -179,14 +238,13 @@ def stop(listener):
 
 
 def main(argv):
-    if len(argv) == 2 and argv[0] == "endpoint":
+    if len(argv) == 3 and argv[0] == "exits":
         try:
-            host, port = endpoint(argv[1])
-            listen_at(host)
+            found = exits(argv[1], argv[2])
         except NetError as exc:
             print(f"sandbox network: {exc}", file=sys.stderr)
             return 1
-        print(host, port)
+        print(json.dumps(found))
         return 0
     print(__doc__, file=sys.stderr)
     return 2

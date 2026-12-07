@@ -365,10 +365,15 @@ seat_agent() {  # <k>
 
 cause_of() { cat "$SBX_DIR/$1.cause" 2>/dev/null || echo agent; }
 
-seed() {  # <dir>: a finder's own directory -- the fetched files copied, the two trees linked
+# The directories of WORK an agent reads and never writes: the head's files, the merge
+# target and the CI evidence (fetch.sh), each linked into its directory and bound
+# read-only into its sandbox.
+READ_TREES=(head merge-target ci)
+
+seed() {  # <dir>: a finder's own directory -- the fetched files copied, READ_TREES linked
   mkdir -p "$1"
   find "$W" -maxdepth 1 -type f -exec cp {} "$1/" \;
-  for t in head merge-target; do
+  for t in "${READ_TREES[@]}"; do
     if [ -d "$W/$t" ]; then ln -sfn "$W/$t" "$1/$t"; fi
   done
 }
@@ -403,24 +408,25 @@ run_panel() {
   # Every agent's scope is in the run's slice, and ends with the run (_run.sh).
   run_live || fail flow 9 "the panel is not in a live run (run_one.sh runs as one, through _run.sh); no agent starts outside one"
   TREES=()
-  for t in head merge-target; do if [ -d "$W/$t" ]; then TREES+=("$W/$t"); fi; done
+  for t in "${READ_TREES[@]}"; do if [ -d "$W/$t" ]; then TREES+=("$W/$t"); fi; done
   # Fail closed: no sandbox, no panel, nothing posted. Proven on a throwaway directory
   # before any agent starts, so a box that cannot build one says so as an environment fault
   # instead of retrying the agent as a backend error.
   sandbox_env || fail env 9 "the agent sandbox has no environment to start from; the panel did not run and nothing is posted"
-  # GitHub, per phase: a live review's agents read CI runs and PR state (K1, K5) with the
-  # token the workflow names for them, its own read-only job token, which expires with the
-  # run (ATOM_AGENT_GH_TOKEN; unset by hand, so `gh` there has none). A replay's get none:
-  # GitHub answers as of today, and today is the answer being scored.
+  # GitHub, per phase: a live review's agents read PR state on api.github.com (K1) with
+  # the token the workflow names for them, its own read-only job token, which expires with
+  # the run (ATOM_AGENT_GH_TOKEN; unset by hand, so `gh` there has none); the CI evidence
+  # they read is fetch.sh's, in WORK/ci. A replay's get no token and no GitHub: GitHub
+  # answers as of today, and today is the answer being scored.
   if [ -z "${ATOM_REVIEW_HEAD:-}" ] && [ -n "${ATOM_AGENT_GH_TOKEN:-}" ]; then
     SBX_ENV+=(GH_TOKEN="$ATOM_AGENT_GH_TOKEN")
   fi
-  # A replay's agents get no network but the model endpoint (_sandbox.sh SBX_MODEL): what
-  # GitHub says today, after the replayed head, is the answer being scored, and no
-  # prompt is what keeps it out.
-  SBX_MODEL=""
-  if [ -n "${ATOM_REVIEW_HEAD:-}" ] && ! sandbox_model 2> "$SBX_DIR/model.err"; then
-    fail env 9 "a replay's agents reach no network but the model endpoint ANTHROPIC_BASE_URL names, and it names none they can be given ($(cat "$SBX_DIR/model.err"); claude-glm's tunnel resolves an endpoint of its own); nothing ran -- RUNNER-SETUP.md 'Agent sandbox'"
+  # Every agent's network is a namespace of its own whose only ways out are the model
+  # endpoint and, live, api.github.com:443 (_sandbox.sh sandbox_exits): no prompt is what
+  # keeps it from the rest.
+  _mode=live; if [ -n "${ATOM_REVIEW_HEAD:-}" ]; then _mode=replay; fi
+  if ! sandbox_exits "$_mode" 2> "$SBX_DIR/exits.err"; then
+    fail env 9 "the agents reach no network but the model endpoint ANTHROPIC_BASE_URL names (and, live, api.github.com), and it names none they can be given ($(cat "$SBX_DIR/exits.err"); claude-glm's tunnel resolves an endpoint of its own); nothing ran -- RUNNER-SETUP.md 'Agent sandbox'"
   fi
   mkdir -p "$SBX_DIR/probe"
   sandbox_for "$SBX_DIR/probe"

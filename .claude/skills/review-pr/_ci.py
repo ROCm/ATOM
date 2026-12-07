@@ -1,0 +1,322 @@
+# SPDX-License-Identifier: MIT
+# Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026 ATOM Project Contributors
+"""The head's CI evidence, fetched by the runner, outside every agent's sandbox (K5).
+
+An agent's sandbox reaches GitHub at api.github.com:443 alone (_sandbox_net.py). An
+Actions artifact (the JUnit report K5 reads) and a job's log are not served there: the
+API answers 302 to a signed URL on a storage host of its own (blob.core.windows.net,
+a name that rotates). So fetch.sh (ci_evidence, _fetch_lib.sh) fetches them here, with
+the runner's gh, into $WORK/ci/, which every agent's sandbox binds read-only (_run_lib.sh
+READ_TREES), and the agents read that:
+
+- the runs GitHub lists for the head (`actions/runs?head_sha=`, every page);
+- for each run that has completed: when it is K5's workflow (WORKFLOW), the artifacts
+  K5 names (ARTIFACTS), each a zip of at most MAX_ZIP bytes, unpacked to at most
+  MAX_UNPACKED bytes; and the log of each job that failed (FAILED), its last MAX_LOG
+  bytes, at most MAX_FAILED_JOBS a run; all of it within MAX_TOTAL bytes;
+- a run not completed is listed as in progress, and nothing of it is fetched;
+- a replay (pr_meta.json's `asOf`, _asof.py) keeps only the runs GitHub last updated at
+  or before its cutoff (a run's `updated_at` is at or after its completion), and only
+  counts the others: what CI said after the head is the answer being scored.
+
+What was fetched, and what was not and why, is ci/manifest.json (MANIFEST). Nothing
+here fails the review: a listing, a download or a log GitHub does not give is a line in
+the manifest, `not_available`, with gh's own exit code and last line of error.
+
+    python3 _ci.py fetch <work> <owner/repo> <head sha>
+"""
+
+import collections
+import json
+import os
+import pathlib
+import subprocess
+import sys
+import zipfile
+
+# `python3 -I` puts no script directory on the path; a replay's dates are read as
+# _asof.py reads them.
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from _asof import when
+
+# K5's workflow (Pre Checkin), as the runs API names it (`path`), and the artifact
+# K5 reads from its runs: every shard's JUnit XML on current runs, the one report on
+# older ones.
+WORKFLOW = ".github/workflows/pre-checks.yaml"
+ARTIFACTS = ("unit-test-report",)
+# A job's conclusions that are a failure to read the log of.
+FAILED = ("failure", "timed_out", "startup_failure")
+# Where it all goes, under $WORK, and what says what is there.
+CI_DIR = "ci"
+MANIFEST = "manifest.json"
+# The bounds.
+MAX_ZIP = 16 << 20
+MAX_UNPACKED = 64 << 20
+MAX_LOG = 512 << 10
+MAX_FAILED_JOBS = 10
+MAX_TOTAL = 256 << 20
+CHUNK = 1 << 16
+# The commands an agent cannot run any more (they reach a storage host, not
+# api.github.com); check_prompts.py holds every rule and prompt to it.
+SANDBOX_UNREACHABLE = ("gh run download", "gh run view")
+
+
+class Unavailable(Exception):
+    """GitHub did not give this piece; the message says why."""
+
+
+def gh_json(*args):
+    """`gh api --paginate --slurp <args>`: GitHub's pages, as one JSON array."""
+    proc = subprocess.run(
+        ["gh", "api", "--paginate", "--slurp", *args],
+        capture_output=True,
+        check=False,
+    )
+    if proc.returncode != 0:
+        raise Unavailable(gh_error(proc.returncode, proc.stderr))
+    try:
+        pages = json.loads(proc.stdout)
+    except ValueError as exc:
+        raise Unavailable(f"gh api {args[0]}: not JSON ({exc})") from exc
+    if not isinstance(pages, list) or not all(isinstance(p, dict) for p in pages):
+        raise Unavailable(f"gh api {args[0]}: not a list of pages")
+    return pages
+
+
+def gh_error(code, stderr):
+    lines = stderr.decode("utf-8", "replace").strip().splitlines()
+    return f"gh exited {code}: {lines[-1] if lines else 'no message'}"
+
+
+def items(pages, key):
+    out = []
+    for page in pages:
+        got = page.get(key)
+        if not isinstance(got, list):
+            raise Unavailable(f"a page holds no {key!r} list")
+        out.extend(r for r in got if isinstance(r, dict))
+    return out
+
+
+class Budget:
+    """The bytes left of MAX_TOTAL."""
+
+    def __init__(self, total):
+        self.left = total
+
+    def take(self, n):
+        if n > self.left:
+            raise Unavailable("the CI evidence budget is spent")
+        self.left -= n
+
+
+def stream(args, limit, keep_tail):
+    """gh's stdout for `args`: the first `limit` bytes (more is Unavailable), or with
+    keep_tail its last `limit` bytes; (bytes, whether any were dropped)."""
+    proc = subprocess.Popen(
+        ["gh", *args], stdout=subprocess.PIPE, stderr=subprocess.PIPE
+    )
+    kept, size, dropped = collections.deque(), 0, False
+    try:
+        while True:
+            data = proc.stdout.read(CHUNK)
+            if not data:
+                break
+            kept.append(data)
+            size += len(data)
+            while size > limit:
+                if not keep_tail:
+                    raise Unavailable(f"larger than {limit} bytes")
+                dropped = True
+                head = kept.popleft()
+                size -= len(head)
+                if size < limit:
+                    kept.appendleft(head[len(head) - (limit - size) :])
+                    size = limit
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+        err = proc.stderr.read()
+        proc.wait()
+    if proc.returncode != 0:
+        raise Unavailable(gh_error(proc.returncode, err))
+    return b"".join(kept), dropped
+
+
+def unpack(blob, dest, budget):
+    """The zip `blob` into `dest`, each member no larger than its header says and the
+    whole at most MAX_UNPACKED; the files' paths under `dest`."""
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    path = dest.with_suffix(".zip")
+    path.write_bytes(blob)
+    try:
+        with zipfile.ZipFile(path) as zf:
+            members = [m for m in zf.infolist() if not m.is_dir()]
+            total = sum(m.file_size for m in members)
+            if total > MAX_UNPACKED:
+                raise Unavailable(f"unpacks to {total} bytes, more than {MAX_UNPACKED}")
+            budget.take(total)
+            dest.mkdir(parents=True)
+            return [
+                str(pathlib.Path(zf.extract(m, dest)).relative_to(dest.parent.parent))
+                for m in members
+            ]
+    except zipfile.BadZipFile as exc:
+        raise Unavailable(f"not a zip: {exc}") from exc
+    finally:
+        path.unlink()
+
+
+def artifacts(repo, run, out, budget):
+    """K5's artifacts of `run`, into out/<name>/."""
+    found = {
+        a.get("name"): a
+        for a in items(
+            gh_json(f"repos/{repo}/actions/runs/{run['id']}/artifacts?per_page=100"),
+            "artifacts",
+        )
+    }
+    got = []
+    for name in ARTIFACTS:
+        art, entry = found.get(name), {"name": name}
+        try:
+            if art is None:
+                raise Unavailable("the run uploaded no artifact of this name")
+            if art.get("expired"):
+                raise Unavailable("expired")
+            size = art.get("size_in_bytes")
+            if type(size) is not int or size > MAX_ZIP:
+                raise Unavailable(f"{size} bytes, more than {MAX_ZIP}")
+            budget.take(size)
+            blob, _ = stream(
+                ["api", f"repos/{repo}/actions/artifacts/{art['id']}/zip"],
+                MAX_ZIP,
+                keep_tail=False,
+            )
+            entry["files"] = unpack(blob, out / name, budget)
+        except Unavailable as exc:
+            entry["not_available"] = str(exc)
+        got.append(entry)
+    return got
+
+
+def failed_logs(repo, run, out, budget):
+    """The last MAX_LOG bytes of each failed job's log of `run`, into out/jobs/."""
+    jobs = items(
+        gh_json(f"repos/{repo}/actions/runs/{run['id']}/jobs?per_page=100"), "jobs"
+    )
+    got = []
+    for job in [j for j in jobs if j.get("conclusion") in FAILED]:
+        entry = {
+            "id": job.get("id"),
+            "name": job.get("name"),
+            "conclusion": job["conclusion"],
+        }
+        try:
+            if len(got) >= MAX_FAILED_JOBS:
+                raise Unavailable(f"past the first {MAX_FAILED_JOBS} failed jobs")
+            if type(job.get("id")) is not int:
+                raise Unavailable("no job id")
+            text, dropped = stream(
+                ["api", f"repos/{repo}/actions/jobs/{job['id']}/logs"],
+                MAX_LOG,
+                keep_tail=True,
+            )
+            budget.take(len(text))
+            (out / "jobs").mkdir(parents=True, exist_ok=True)
+            log = out / "jobs" / f"{job['id']}.log"
+            log.write_bytes(text)
+            entry.update(log=str(log.relative_to(out.parent)), truncated=dropped)
+        except Unavailable as exc:
+            entry["not_available"] = str(exc)
+        got.append(entry)
+    return got
+
+
+def as_of(work):
+    """A replay's cutoff (pr_meta.json asOf.cutoff, _asof.py), or None live."""
+    meta = json.loads((work / "pr_meta.json").read_text(encoding="utf-8"))
+    return ((meta.get("asOf") or {}).get("cutoff")) or None
+
+
+def visible(runs, cutoff):
+    """(the runs a review may read, how many are withheld): live every run; a replay
+    those GitHub last updated at or before the cutoff (an undated one is withheld)."""
+    if cutoff is None:
+        return runs, 0
+    limit = when(cutoff)
+    kept = [r for r in runs if (when(r.get("updated_at")) or limit + 1) <= limit]
+    return kept, len(runs) - len(kept)
+
+
+def one_run(repo, run, ci, budget):
+    entry = {
+        k: run.get(k)
+        for k in ("id", "name", "path", "event", "run_attempt", "status", "updated_at")
+    }
+    if run.get("status") != "completed":
+        entry["not_available"] = f"in progress ({run.get('status')}): no conclusion yet"
+        return entry
+    entry["conclusion"] = run.get("conclusion")
+    if type(run.get("id")) is not int:
+        entry["not_available"] = "no run id"
+        return entry
+    out = ci / str(run["id"])
+    try:
+        if run.get("path") == WORKFLOW:
+            entry["artifacts"] = artifacts(repo, run, out, budget)
+        entry["failed_jobs"] = failed_logs(repo, run, out, budget)
+    except Unavailable as exc:
+        entry["not_available"] = str(exc)
+    return entry
+
+
+def fetch(work, repo, head):
+    """$WORK/ci/ and its manifest; the manifest."""
+    work = pathlib.Path(work)
+    ci = work / CI_DIR
+    ci.mkdir()
+    cutoff = as_of(work)
+    manifest = {"head": head, "as_of": cutoff, "workflow": WORKFLOW, "runs": []}
+    try:
+        runs = items(
+            gh_json(f"repos/{repo}/actions/runs?head_sha={head}&per_page=100"),
+            "workflow_runs",
+        )
+    except Unavailable as exc:
+        manifest["not_available"] = f"the head's runs were not listed: {exc}"
+        runs = []
+    runs, manifest["withheld_after_as_of"] = visible(runs, cutoff)
+    budget = Budget(MAX_TOTAL)
+    manifest["runs"] = [one_run(repo, r, ci, budget) for r in runs]
+    (ci / MANIFEST).write_text(
+        json.dumps(manifest, indent=1, ensure_ascii=True) + "\n", encoding="ascii"
+    )
+    return manifest
+
+
+def summary(manifest):
+    runs = manifest["runs"]
+    done = [r for r in runs if "conclusion" in r]
+    line = (
+        f"CI evidence: {len(runs)} run(s) at the head, {len(done)} completed, "
+        f"{len(runs) - len(done)} not"
+    )
+    if manifest.get("as_of"):
+        line += f"; {manifest['withheld_after_as_of']} updated after {manifest['as_of']} withheld"
+    if manifest.get("not_available"):
+        line += f"; {manifest['not_available']}"
+    return line
+
+
+def main(argv):
+    if len(argv) != 4 or argv[0] != "fetch":
+        print(__doc__, file=sys.stderr)
+        return 2
+    print(summary(fetch(*argv[1:])))
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

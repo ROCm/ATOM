@@ -52,7 +52,11 @@ case "\$1 \$2" in
       *) exit 1 ;;
     esac ;;
   "api --paginate")
-    case "\$3" in */comments) : ;; *) exit 1 ;; esac ;;
+    case "\$3 \$4" in
+      */comments*) : ;;
+      "--slurp repos/x/y/actions/runs?head_sha=$HEAD&per_page=100") echo '[{"total_count": 0, "workflow_runs": []}]' ;;
+      *) exit 1 ;;
+    esac ;;
   "api repos/x/y/branches/main") echo "$BASE" ;;
   "api rate_limit") echo 5000 ;;
   *) echo "\$*" >> "$T/refused"; echo "gh stub: \$*" >&2; exit 1 ;;
@@ -76,6 +80,9 @@ check "the same bytes as git's diff from the merge base to the head" \
 check "gh was asked for no diff, nor anything else it does not answer" \
   "$(cat "$T/refused" 2>/dev/null)" ""
 check "the run's facts were recorded from it" "$([ -s "$W/scope.json" ] && echo yes || echo no)" "yes"
+check "the head's CI evidence is listed for the agents, in ci/manifest.json (_ci.py)" \
+  "$(python3 -c 'import json,sys; m=json.load(open(sys.argv[1])); print(m["head"], m["runs"], "not_available" in m)' "$W/ci/manifest.json" 2>&1)" \
+  "$HEAD [] False"
 git -C "$P" worktree remove --force "$W/merge-target" > /dev/null 2>&1
 
 # The metadata call fails: the fetch ends with gh's words, and fetch_work says env.

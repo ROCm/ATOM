@@ -133,14 +133,17 @@ none, or a constant in every build, means the guard is dead or decided at load.
 
 **K5 — The evidence is for this head and ran** ⚠️
 Derived by `review-evidence` (any path, build/product/prose/test).
-Read, do not run (and in a replay, not at all: GitHub answers as of today). For each
-test the PR adds or relies on, open the `Pre Checkin` run at head: `gh run list -R ROCm/ATOM --workflow pre-checks.yaml --commit <headRefOid>` with the
-full SHA from `pr_meta.json` (an abbreviated one matches nothing). List what that run
-uploaded, `gh api repos/ROCm/ATOM/actions/runs/<id>/artifacts --jq '.artifacts[].name'`,
-download the JUnit report among them (`gh run download <id> -R ROCm/ATOM -n <name>`;
-`unit-test-report` holds every shard's XML on current runs and the one report on older
-ones, which have no `unit-report-shard-N`), and confirm each new test case ran: present,
-not `<skipped>`. A new test file must also pass alone and in any
+Read, do not run. The head's CI evidence is in `$WORK/ci/`, fetched before the review
+(your sandbox reaches no host it is served from): `ci/manifest.json` lists every run
+at the head with its workflow `path`, `status` and `conclusion`; for the `Pre Checkin`
+run (`path` `.github/workflows/pre-checks.yaml`) the files of its `unit-test-report`
+artifact (every shard's JUnit XML on current runs, the one report on older ones); for
+every run, the end of each failed job's log (`failed_jobs[].log`, `truncated` when cut).
+A run `not_available` (in progress, a listing or download GitHub did not give, a
+bound passed) is no evidence either way: say which. In a replay the manifest holds only
+the runs updated by `as_of`; none at the head is the usual case, and the verdict says so.
+For each test the PR adds or relies on, confirm in that JUnit report that each new test
+case ran: present, not `<skipped>`. A new test file must also pass alone and in any
 order (no reliance on a module another test imported). For GPU numbers, accuracy runs
 and benchmarks, check the SHA they name is the head, or that `git diff <their-sha>
 <head>` does not touch the path they measure.

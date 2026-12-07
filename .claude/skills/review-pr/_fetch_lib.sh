@@ -191,3 +191,14 @@ pr_file_list() {
     echo "note: GitHub's file list was not fetched whole; the Scope line will say so" >&2
   fi
 }
+
+# The head's CI evidence into $WORK/ci/, read-only, with ci/manifest.json saying what is
+# there and what is not (_ci.py): the runs at the head, K5's JUnit report and each failed
+# job's log, bounded, a replay's as of its cutoff. The agents' sandbox reaches no host
+# these are served from (_sandbox_net.py), so the runner fetches them here. It never
+# fails the review: what GitHub did not give is in the manifest, and a fetch that wrote
+# none says so here.
+ci_evidence() {  # reads WORK SKILLS_ROOT REPO HEAD_SHA
+  python3 "$SKILLS_ROOT/review-pr/_ci.py" fetch "$WORK" "$REPO" "$HEAD_SHA" \
+    || echo "note: the CI evidence was not fetched (the lines above say why); the agents find no CI manifest" >&2
+}

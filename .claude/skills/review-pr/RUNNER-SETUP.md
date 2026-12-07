@@ -292,7 +292,10 @@ EOF
 
 Deliberately **not** set here: `ATOM_REVIEW_AGENT`. Leaving it unset is what keeps this
 box in tunnel mode (`run_one.sh` defaults `AGENT` to `claude-glm`, which resolves the
-AMD gateway on its own).
+AMD gateway on its own). An agent's sandbox reaches only the endpoint
+`ANTHROPIC_BASE_URL` names (section 2d), so until this `.env` names the gateway
+endpoint claude-glm uses, preflight.sh's "agents' exits" line is red and this box
+runs no review (`env`).
 
 **box308** (direct-agent mode — model served locally at `localhost:30000`):
 
@@ -434,26 +437,33 @@ What an agent can reach, and cannot: it writes only its own directory (and its p
 `/tmp` and `$HOME`, gone when it ends), all three in one tmpfs of `ATOM_SANDBOX_FS`
 bytes, and with everything it starts it stays inside its scope's memory and task limits; it reads no bot token, `~/.git-credentials`, gh
 login, runner `.env` or runner credential, and its environment holds only the model
-backend's variables, locale, proxy and `PATH` -- plus, in a live review, the run's
-read-only job token (`ATOM_AGENT_GH_TOKEN`) for the CI runs and PR state K1 and K5
-read; a replay's agents get none. Its time limit is enforced from outside it, by
+backend's variables, locale and `PATH` (no proxy) -- plus, in a live review, the run's
+read-only job token (`ATOM_AGENT_GH_TOKEN`) for the PR state K1 reads on
+api.github.com; a replay's agents get none. Its time limit is enforced from outside it, by
 `_sandbox_run.py` (past it, the sandbox's pid 1 is killed from a namespace no process in
 the sandbox can reach), and nothing it started outlives it: every process is in the sandbox's pid namespace, which the kernel
 empties, killing and reaping each one, before the sandbox returns; and none of them
 had the host's copy of its directory in reach, only the tmpfs copied back after.
 What an agent prints goes to a file under the run's `.sandbox/`, never to the job log,
-where a line could be a workflow command. A live review's agent shares the host's
-network and resolver -- it reads CI runs and PR state on GitHub (K1, K5) -- so it can
-reach GitHub anonymously or with that job token and any service on the host's loopback. A replay's
-agent (`ATOM_REVIEW_HEAD`, the eval cases) has a network namespace of its own whose one
-way out is `_sandbox_run.py`'s relay to the model endpoint `ANTHROPIC_BASE_URL` names
-(`_sandbox_net.py`: its host name points at the sandbox's loopback, where the relay
-listens; TLS runs end to end; no listener bound is `env`): `_net_test.sh` shows GitHub,
-another host service and a proxy out of reach. A replay therefore needs
+where a line could be a workflow command. Every agent, live or replay, has a network
+namespace of its own -- a loopback, no route, no resolver but its own `/etc/hosts`,
+none of the host's abstract UNIX sockets -- whose only ways out are `_sandbox_run.py`'s
+relays (`_sandbox_net.py`) to its exits: the model endpoint `ANTHROPIC_BASE_URL` names
+and, for a live review, `api.github.com:443` (PR state, K1). Each exit's host name
+points at a loopback address of its own in the sandbox, where its relay listens; TLS
+runs end to end; an exit with no listener bound is `env`. The CI evidence K5 reads
+(the head's runs, the `Pre Checkin` JUnit report, failed jobs' logs) GitHub serves
+from storage hosts no sandbox reaches (`*.blob.core.windows.net`, which rotate):
+`fetch.sh` fetches it before the agents start, bounded, into `$WORK/ci/`, read-only,
+with `ci/manifest.json` saying what is there and what is not (`_ci.py`,
+`_ci_test.py`). `_net_test.sh` shows, from a live and a replay sandbox, each exit
+answering (api.github.com over TLS) and github.com, a storage host, another host
+service, an abstract socket and a proxy out of reach. Every review therefore needs
 `ANTHROPIC_BASE_URL` set to the endpoint the agent uses (a host name, or a loopback
-address); a runner in tunnel mode (claude-glm resolves its own endpoint) refuses
-replays as `env`, and so does one whose agent can reach its endpoint only through a
-proxy. `selftest.sh`'s `[replay network]` (`_net_test.sh`) shows it in a real sandbox.
+address): a runner in tunnel mode (claude-glm resolves its own endpoint) refuses
+reviews, live and replay, as `env` until its `.env` names that endpoint, and so does
+one whose agent can reach its endpoint only through a proxy. `selftest.sh`'s
+`[sandbox network]` (`_net_test.sh`) shows it in a real sandbox.
 Every agent can read the model backend's own credentials, which it needs.
 
 ## 3. gh auth off the job environment

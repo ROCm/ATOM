@@ -49,7 +49,7 @@ fi
 echo "=== atom-review-bot runner preflight (user=$(whoami)) ==="
 
 echo "[skill scripts present]"
-for s in fetch.sh _fetch_lib.sh triage.py _scope.py render.sh run_one.sh _run.sh _run_lib.sh _collect.py _publish.py _notify.py _panel.py _atom_triage.py _asof.py _sandbox.sh _sandbox_run.py _sandbox_net.py; do
+for s in fetch.sh _fetch_lib.sh _ci.py triage.py _scope.py render.sh run_one.sh _run.sh _run_lib.sh _collect.py _publish.py _notify.py _panel.py _atom_triage.py _asof.py _sandbox.sh _sandbox_run.py _sandbox_net.py; do
   chk "$s present" "[ -f '$S/$s' ]" "missing $S/$s"
 done
 
@@ -125,6 +125,10 @@ chk "linger is on for $(id -un) (/var/lib/systemd/linger/$(id -un))" \
 sandbox_sweep
 _sbx_dir=$(mktemp -d)
 if sandbox_env; then
+  # A live review's exits: the sandbox below binds their relays, as a review's does.
+  chk "the agents' exits: the model endpoint ANTHROPIC_BASE_URL names, and api.github.com:443" \
+      'sandbox_exits live' \
+      "set ANTHROPIC_BASE_URL in the .env to the endpoint the agent uses (a host name, or a loopback address): an agent's sandbox reaches nothing else, so claude-glm's own tunnel endpoint is out of its reach (RUNNER-SETUP.md 'Agent sandbox')"
   sandbox_argv "$_sbx_dir" "$(git -C "$S" rev-parse --show-toplevel)" 60
   chk "a bounded sandbox opens (its cgroup scope, with memory and pids delegated; user, pid and mount namespaces)" 'sandbox_ok true' \
       "run the SBX line of _sandbox.sh by hand to see why: the cgroup line above, the user manager not delegated memory and pids (systemd 249 or later delegates both to user@.service by default; an older one, or a drop-in without Delegate=memory pids, does not), a systemd older than 253 (no OOMPolicy for a scope: memory.oom.group stays 0), systemd-run, unshare (unprivileged user namespaces: kernel.unprivileged_userns_clone=1; AppArmor's apparmor_restrict_unprivileged_userns=0; a container needs a seccomp profile that permits them), or bwrap (a path in ATOM_SANDBOX_RO that does not exist)"

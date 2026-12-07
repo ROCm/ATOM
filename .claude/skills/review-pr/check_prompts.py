@@ -29,6 +29,8 @@ import subprocess
 import sys
 
 import _atom_checks
+import _ci
+import _rules_data
 
 HERE = pathlib.Path(__file__).resolve().parent
 
@@ -311,6 +313,46 @@ def check_env_blocks():
     return bad
 
 
+def check_ci_evidence():
+    """The agents read the CI evidence fetch.sh put in WORK/ci (_ci.py): K5's record in
+    _rules_data.RULES names its manifest, the workflow and the artifacts _ci.py fetches;
+    and no rule record, prompt or SKILL.md asks an agent for a command its sandbox cannot
+    complete (_ci.SANDBOX_UNREACHABLE: those reach GitHub's storage hosts, not
+    api.github.com). Read off the records' fields and the files' text, each a string."""
+    k5 = next(r for r in _rules_data.RULES if r["id"] == "K5")["body"]
+    want = [f"{_ci.CI_DIR}/{_ci.MANIFEST}", _ci.WORKFLOW, *_ci.ARTIFACTS]
+    bad = [f"K5 does not name {w!r}" for w in want if w not in k5]
+    texts = {
+        f"{kind} {r.get('id') or r.get('key')}": "\n".join(
+            v for v in r.values() if isinstance(v, str)
+        )
+        for kind, records in (
+            ("rule", _rules_data.RULES),
+            ("family", _rules_data.CATEGORIES),
+        )
+        for r in records
+    }
+    texts["_rules_data.PREAMBLE"] = _rules_data.PREAMBLE
+    texts["SKILL.md"] = _skill_md()
+    for sub in ("prompts", "references"):
+        for doc in sorted((HERE / sub).glob("*.md")):
+            texts[f"{sub}/{doc.name}"] = doc.read_text(encoding="utf-8")
+    bad += [
+        f"{where} asks for `{cmd}`, which no agent's sandbox can complete"
+        for where, text in texts.items()
+        for cmd in _ci.SANDBOX_UNREACHABLE
+        if cmd in text
+    ]
+    for line in bad:
+        print(f"❌ {line}")
+    if not bad:
+        print(
+            f"✅ K5 reads {want[0]}; no rule, prompt or SKILL.md asks for "
+            f"{' / '.join(_ci.SANDBOX_UNREACHABLE)}"
+        )
+    return len(bad)
+
+
 def main():
     skill = _skill_md()
     bad = 0
@@ -331,6 +373,7 @@ def main():
             bad += 1
     bad += check_owners()
     bad += check_env_blocks()
+    bad += check_ci_evidence()
     wf, why = _workflow()
     if wf is None:
         _skip("the workflow checks", why)

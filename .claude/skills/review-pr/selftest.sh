@@ -242,11 +242,15 @@ echo "[sandbox bounds]"
 # open one this is red.
 shown "every bound of an agent's sandbox is enforced" bash "$S/_bounds_test.sh" "$S"
 
-echo "[replay network]"
-# A replay's agents reach the model endpoint and nothing else: not GitHub, not another
-# service on the host's loopback; a live review's share the host's network. Real
-# sandboxes, a stub model on the host; on a runner that cannot open one this is red.
-shown "a replay's sandbox reaches the model endpoint alone" bash "$S/_net_test.sh" "$S"
+echo "[sandbox network]"
+# Every agent's sandbox reaches its exits and nothing else: a replay's the model
+# endpoint, a live review's that and api.github.com:443 (over TLS); from either, not
+# github.com, not GitHub's storage hosts, not another service on the host's loopback, not
+# an abstract UNIX socket of the host's. Real sandboxes, a stub model on the host; on a
+# runner that cannot open one this is red. The filesystem the cgroups are on is said
+# first, so the log shows on what these ran.
+echo "  cgroup filesystem: $(stat -fc %T /sys/fs/cgroup)"
+shown "an agent's sandbox reaches its exits alone, live and replay" bash "$S/_net_test.sh" "$S"
 
 echo "[run lifetime]"
 # A run's lifetime is its units', by the user manager (_run.sh): a run SIGKILLed between

@@ -4,12 +4,13 @@
 """The part of an agent's sandbox between its cgroup and bwrap (_sandbox.sh).
 
     python3 -I _sandbox_run.py <parent pid> <status file> <seconds> <memory> <tasks> \
-        <fs bytes> <own dir> <model host> <model port> -- <bwrap argv...>
+        <fs bytes> <own dir> <exits> -- <bwrap argv...>
     python3 -I _sandbox_run.py outcome <status file>
     python3 -I _sandbox_run.py tether <parent pid> <started file> -- <command...>
 
-(`-` `-` for no model endpoint; `tether` runs a command that dies with its parent and says
-it started, see tether()). It runs in the agent's own systemd scope (memory.max <memory> bytes, pids.max <tasks>)
+(<exits>: the sandbox's ways out, JSON [[host, port], ...], `[]` for none, _sandbox_net.py;
+`tether` runs a command that dies with its parent and says it started, see tether()).
+It runs in the agent's own systemd scope (memory.max <memory> bytes, pids.max <tasks>)
 and in a user and mount namespace of its own (unshare -Urm), and:
 
 0. first of all, dies with its parent (PR_SET_PDEATHSIG, SIGKILL), and goes no further
@@ -32,11 +33,12 @@ and in a user and mount namespace of its own (unshare -Urm), and:
 3. mounts one tmpfs of <fs bytes> at <own dir>.fs, private to its mount namespace, with
    the sandbox's /tmp, its $HOME and its own directory in it: everything an agent can
    write is in that one bounded filesystem, its pages charged to the scope's memory;
-4. with a model endpoint (a sandbox with no network of its own, _sandbox.sh SBX_MODEL),
-   writes the sandbox's /etc/hosts into <own dir>.fs/net, moves its main thread into a
+4. writes the sandbox's /etc/hosts into <own dir>.fs/net, moves its main thread into a
    network namespace of its own holding a loopback alone, which bwrap shares
-   (--share-net), binds the endpoint's port there, and relays what connects to it to
-   that endpoint and nowhere else (_sandbox_net.py); with no listener bound it stops;
+   (--share-net), binds each exit's port there, and relays what connects to it to
+   that exit and nowhere else (_sandbox_net.py); an exit with no listener bound stops
+   it. Every sandbox has this network, a live review's as a replay's: they differ
+   only in their exits (_sandbox.sh sandbox_exits);
 5. copies <own dir> in, binds the copy over <own dir>, runs bwrap, and after bwrap has
    exited copies what the agent left there back into <own dir>, emptied first. The copy
    is `cp -a` from a tree no process writes any more into an empty directory, so a link
@@ -90,7 +92,7 @@ FAILED = 1
 PYTHON = (3, 9)
 USAGE = (
     "usage: _sandbox_run.py <parent pid> <status file> <seconds> <memory> <tasks> "
-    "<fs bytes> <own dir> <model host|-> <model port|-> -- <bwrap argv...>\n"
+    "<fs bytes> <own dir> <exits JSON> -- <bwrap argv...>\n"
     "       _sandbox_run.py outcome <status file>\n"
     "       _sandbox_run.py tether <parent pid> <started file> -- <command...>"
 )
@@ -239,33 +241,43 @@ def mount_fs(own, size):
     return fs
 
 
-def model_net(fs, host, port):
-    """Step 4: <fs>/net/hosts, this thread's own network namespace, and the endpoint's
-    listeners in it, each relayed to host:port; the listeners (stop them)."""
-    addrs = _sandbox_net.listen_at(host)  # an endpoint no name can serve: refused now
+def exits_net(fs, exits):
+    """Step 4: <fs>/net/hosts, this thread's own network namespace, and each exit's
+    listeners in it, relayed to that exit; the listeners (stop them)."""
+    addrs = _sandbox_net.addresses(exits)  # an exit no name can serve: refused now
     net = os.path.join(fs, NET)
     os.mkdir(net, 0o755)
     with open(os.path.join(net, HOSTS), "w", encoding="utf-8") as fh:
-        fh.write(_sandbox_net.hosts(host))
-    dialer = _sandbox_net.Dialer(host, port)  # its thread stays on the host's network
+        fh.write(_sandbox_net.hosts(exits))
+    # Their threads stay on the host's network.
+    dialers = [_sandbox_net.Dialer(host, port) for host, port in exits]
     own_network()
-    listeners = _sandbox_net.listen(addrs, port)
-    if not listeners:
-        raise SandboxError(
-            f"no listener for the model endpoint at {', '.join(addrs)} port {port}: "
-            "the sandbox would have no way to it"
-        )
-    for listener in listeners:
-        threading.Thread(
-            target=_sandbox_net.relay, args=(listener, dialer.put), daemon=True
-        ).start()
+    listeners = []
+    try:
+        for (host, port), dialer in zip(exits, dialers):
+            bound = _sandbox_net.listen(addrs[host], port)
+            if not bound:
+                raise SandboxError(
+                    f"no listener for the exit {host}:{port} at "
+                    f"{', '.join(addrs[host])}: the sandbox would have no way to it"
+                )
+            listeners += bound
+            for listener in bound:
+                threading.Thread(
+                    target=_sandbox_net.relay, args=(listener, dialer.put), daemon=True
+                ).start()
+    except BaseException:
+        for listener in listeners:
+            _sandbox_net.stop(listener)
+        raise
     return listeners
 
 
 def own_network():
     """Step 4's namespace: a network namespace of this thread's own, which bwrap, and
     so the sandbox, shares (--share-net). A namespace is a thread's: a thread started
-    before, the Dialer's, stays on the host's network and is the one way out. Its
+    before, each exit's Dialer's, stays on the host's network and is that exit's way
+    out. Its
     loopback is brought up. This process is root in the user namespace that owns the
     new one, so it binds any port there, 443 included; bwrap keeps no capability in
     the sandbox."""
@@ -370,9 +382,20 @@ def launch(bwrap, secs, sandbox, started):
     return "exited", codes[0], ""
 
 
-def sandbox_up(bounds, own, host, port, bwrap, sandbox, status):
+def read_exits(text):
+    """The exits argument, JSON, as _sandbox_net.checked takes it; SandboxError when it
+    is no JSON."""
+    try:
+        given = json.loads(text)
+    except ValueError as exc:
+        raise SandboxError(f"the exits {text!r} are not JSON: {exc}") from exc
+    return _sandbox_net.checked(given)
+
+
+def sandbox_up(bounds, own, exits, bwrap, sandbox, status):
     """Steps 1 and 3-6; the agent's outcome. What it set up is in `sandbox` for main to undo."""
     secs, memory, tasks, size = (count(v, n) for v, n in zip(bounds, BOUNDS))
+    exits = read_exits(exits)
     why = unbounded(memory, tasks)
     if why:
         raise SandboxError(
@@ -381,10 +404,7 @@ def sandbox_up(bounds, own, host, port, bwrap, sandbox, status):
             "delegated (RUNNER-SETUP.md 'Agent sandbox')"
         )
     sandbox["fs"] = mount_fs(own, size)
-    if host != "-":
-        sandbox["listeners"] = model_net(
-            sandbox["fs"], host, count(port, "the model endpoint's port")
-        )
+    sandbox["listeners"] = exits_net(sandbox["fs"], exits)
 
     def running(child):
         write_status(status, {"phase": "running", "child_pid": child})
@@ -445,11 +465,11 @@ def main(argv):
             file=sys.stderr,
         )
         return FAILED
-    if len(argv) < 11 or argv[9] != "--":
+    if len(argv) < 10 or argv[8] != "--":
         print(USAGE, file=sys.stderr)
         return FAILED
-    parent, status, own, host, port = argv[0], argv[1], argv[6], argv[7], argv[8]
-    bwrap = argv[10:]
+    parent, status, own, exits = argv[0], argv[1], argv[6], argv[7]
+    bwrap = argv[9:]
     write_status(status, {"phase": "setup"})
     # Until the agent's outcome is known, what ends main is the sandbox's own failure: a
     # refusal it states, or an exception, whose traceback follows in the log. Before the
@@ -470,7 +490,7 @@ def main(argv):
                 f"its parent {parent} ended before it could die with it (its parent is "
                 f"now {os.getppid()}): no agent starts that nothing would end"
             )
-        how = sandbox_up(argv[2:6], own, host, port, bwrap, sandbox, status)
+        how = sandbox_up(argv[2:6], own, exits, bwrap, sandbox, status)
         done.update(zip(("outcome", "exit_code", "reason"), how))
         finished = True
     except (SandboxError, _sandbox_net.NetError) as exc:
