@@ -384,8 +384,8 @@ Once both finders have exited:
 
 ```bash
 S=.claude/skills/review-pr
-# Every finder directory, in order (one finder: just finder-a); "" is the Panel note.
-python3 $S/_panel.py union "$WORK" "" "$WORK/finder-a" "$WORK/finder-b"
+# Every finder directory, in order (one finder: just finder-a).
+python3 $S/_panel.py union "$WORK" "$WORK/finder-a" "$WORK/finder-b"
 # Step 7.7: a seat per reader, then each reader, in its own fresh session:
 python3 $S/_panel.py seat "$WORK" reader-1   # prints the seat directory
 VOTER=reader-1 $S/render.sh refuter "$WORK/seats/reader-1"   # that reader's prompt
@@ -399,8 +399,11 @@ gh api repos/ROCm/ATOM/pulls/<N>/reviews -f event=COMMENT -F body=@"$WORK/card.m
 names, the file is in scope, the class is derived and ruled FIRE) and that each finder's
 `steps.json` disposes of every prior open finding, answers every question and check,
 assesses each backbone file at its tier, and rules on every derived rule. A finder whose
-`card.json` or `steps.json` fails is dropped and `union` is red: fix that finder's files
-and run `union` again, since the gate refuses a union that dropped a finder or took none.
+`card.json` or `steps.json` fails is dropped, and `union` is red and writes nothing: fix
+that finder's files and run `union` again. Each step deletes what it and every later step
+write before it checks anything (`union` the union, the seats and the card, the gate the
+card), so a red or crashed step never leaves an earlier run's card behind; the gate
+refuses a `union.jsonl` or `panel.json` that is not what `union` writes.
 The gate reads every file it decides from once, decides each finding from the ballots
 of the seats named, and only when every check passes writes `verdict.json` and
 `card.md` with the Scope line `fetch.sh` recorded: the seats voted, the scope is whole
