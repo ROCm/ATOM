@@ -200,7 +200,7 @@ fn dispatch_with_policy(
     let ctx = atom
         .prepare_pair(prefill.as_ref(), decode.as_ref())
         .unwrap();
-    router.atom_adapter = Some(atom);
+    router.adapter = atom;
     tokio::spawn(async move {
         let context = PDRequestContext {
             route: "/v1/chat/completions",
@@ -233,7 +233,7 @@ fn dispatch_with_policy(
                     json!({})
                 };
                 router
-                    .dispatch_atom_relay_internal(
+                    .dispatch_relay_internal(
                         headers.as_ref(),
                         json!({}),
                         decode_body,
@@ -379,6 +379,147 @@ async fn moriio_batch_requests_are_rejected_before_dispatch() {
     wait_load(&d.worker, 0).await;
 }
 
+/// `PDRouter::new` gives each vLLM KV connector its adapter, and the router
+/// runs the pair as that adapter's profile says: Mooncake and MoRI-IO WRITE
+/// push from a background P, MoRI-IO READ relays P's answer to D, and only
+/// the MoRI-IO adapters replace the caller's `x-request-id`.
+#[tokio::test]
+async fn pd_router_new_wires_each_vllm_kv_connector() {
+    use crate::{
+        app_context::AppContext,
+        config::{PolicyConfig, PreparePoolConfig, RouterConfig, RoutingMode, VllmMoriioPeer},
+        core::prepare_pool::PreparePoolRuntime,
+    };
+
+    // A Mooncake prefill's bootstrap server, which `PDRouter::new` queries.
+    let bootstrap = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let bootstrap_port = bootstrap.local_addr().unwrap().port();
+    let bootstrap_app = Router::new().route(
+        "/query",
+        axum::routing::get(|| async { axum::Json(json!({"0": {"engine_id": "engine-0"}})) }),
+    );
+    let bootstrap_task =
+        tokio::spawn(async move { axum::serve(bootstrap, bootstrap_app).await.unwrap() });
+
+    for (connector, flow, owns_id) in [
+        (VllmKvConnector::Mooncake, PdFlow::Push, false),
+        (VllmKvConnector::MoriioRead, PdFlow::PullAfterPrefill, true),
+        (VllmKvConnector::MoriioWrite, PdFlow::Push, true),
+    ] {
+        let mut p = IngressBackend::start(WorkerType::Prefill {
+            bootstrap_port: (connector == VllmKvConnector::Mooncake).then_some(bootstrap_port),
+        })
+        .await;
+        let mut d = IngressBackend::start(WorkerType::Decode).await;
+        let peer = |url: &str, port| VllmMoriioPeer {
+            url: url.into(),
+            host: "127.0.0.1".into(),
+            handshake_port: port,
+            notify_port: port + 100,
+            tp_size: 1,
+            dp_size: 1,
+        };
+        let config = RouterConfig {
+            mode: RoutingMode::PrefillDecode {
+                prefill_urls: vec![(p.worker.url().to_string(), p.worker.bootstrap_port())],
+                decode_urls: vec![d.worker.url().to_string()],
+                prefill_policy: None,
+                decode_policy: None,
+                encode: Default::default(),
+            },
+            policy: PolicyConfig::RoundRobin,
+            backend: BackendType::Vllm,
+            vllm_kv_connector: connector,
+            vllm_moriio_peers: if connector == VllmKvConnector::MoriioWrite {
+                vec![peer(p.worker.url(), 6300), peer(d.worker.url(), 6400)]
+            } else {
+                Vec::new()
+            },
+            disable_retries: true,
+            prepare_pool: PreparePoolConfig {
+                workers: Some(1),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let pool = PreparePoolRuntime::new(config.resolved_prepare_pool().unwrap()).unwrap();
+        let app = Arc::new(
+            AppContext::from_config(config, 5, pool.handle())
+                .await
+                .unwrap(),
+        );
+        app.worker_registry.register(p.worker.clone());
+        app.worker_registry.register(d.worker.clone());
+        let router = PDRouter::new(&app).await.unwrap();
+        let profile = router.adapter.profile();
+        assert_eq!(profile.flow, flow, "{connector:?}");
+        assert_eq!(profile.owns_worker_request_id, owns_id, "{connector:?}");
+
+        let placement = router
+            .reserve_pair(
+                PlacementPlan::Pair {
+                    prefill: p.worker.clone(),
+                    decode: d.worker.clone(),
+                    prefill_policy: "random",
+                    decode_policy: "random",
+                    prefill_tokens: 0,
+                },
+                None,
+            )
+            .unwrap();
+        let task = tokio::spawn(async move {
+            let context = PDRequestContext {
+                route: "/v1/chat/completions",
+                is_stream: false,
+                batch_size: None,
+                return_logprob: false,
+                request_text: None,
+                tokens: None,
+                media_count: 0,
+                model_id: None,
+                headers: None,
+            };
+            let mut headers = HeaderMap::new();
+            headers.insert("x-request-id", HeaderValue::from_static("caller-id"));
+            router
+                .execute_reserved(
+                    Some(&headers),
+                    json!({"messages": [{"role": "user", "content": "hi"}]}),
+                    context,
+                    placement,
+                )
+                .await
+        });
+        let (prefill_body, _reply) = p.next_request().await;
+        let kv = &prefill_body["kv_transfer_params"];
+        assert_eq!(kv["do_remote_decode"], true, "{connector:?}");
+        // WRITE gives P its decode peer up front; Mooncake and READ do not.
+        assert_eq!(
+            kv["remote_host"].is_string(),
+            connector == VllmKvConnector::MoriioWrite,
+            "{connector:?}"
+        );
+        let sent_id = p.headers.lock()[0]["x-request-id"].clone();
+        if owns_id {
+            assert_eq!(
+                sent_id,
+                kv["transfer_id"].as_str().unwrap(),
+                "{connector:?}"
+            );
+        } else {
+            assert_eq!(sent_id, "caller-id", "{connector:?}");
+        }
+        // D runs beside a pushing P; a relay holds D until P answers.
+        let decode_sent = timeout(Duration::from_millis(200), d.requests.recv())
+            .await
+            .is_ok();
+        assert_eq!(decode_sent, flow == PdFlow::Push, "{connector:?}");
+        task.abort();
+        drop(pool);
+    }
+    bootstrap_task.abort();
+}
+
 fn dispatch_moriio(
     p: &IngressBackend,
     d: &IngressBackend,
@@ -397,11 +538,6 @@ fn dispatch_moriio_mode(
 ) -> JoinHandle<Response> {
     let mut router = tests::create_test_pd_router();
     router.backend = BackendType::Vllm;
-    router.vllm_kv_connector = if write {
-        VllmKvConnector::MoriioWrite
-    } else {
-        VllmKvConnector::MoriioRead
-    };
     router.adapter = if write {
         let peer = |worker: &Arc<dyn Worker>, port, dp| crate::config::VllmMoriioPeer {
             url: worker.base_url().into(),
@@ -524,6 +660,103 @@ async fn moriio_relays_chat_completions_sse_and_tools_after_prefill() {
             wait_load(&d.worker, 0).await;
         }
     }
+}
+
+/// P's answer with metadata D cannot use is P's failure (502, one code for
+/// every relay adapter), and D is never sent the request.
+#[tokio::test]
+async fn moriio_read_rejects_unusable_prefill_metadata_as_bad_gateway() {
+    let mut p = IngressBackend::start(WorkerType::Prefill {
+        bootstrap_port: None,
+    })
+    .await;
+    let mut d = IngressBackend::start(WorkerType::Decode).await;
+    let task = dispatch_moriio(&p, &d, json!({"stream": false}), "/v1/chat/completions");
+    let (prefill_body, reply) = p.next_request().await;
+    let mut kv = moriio_metadata(&prefill_body);
+    kv["transfer_id"] = json!("another-transfer");
+    reply
+        .send(axum::Json(json!({"kv_transfer_params": kv})).into_response())
+        .unwrap();
+    let response = result(task).await;
+    assert_eq!(response.status(), StatusCode::BAD_GATEWAY);
+    assert_eq!(
+        error::extract_error_code_from_response(&response),
+        "invalid_kv_transfer_params"
+    );
+    drop(response);
+    assert!(d.requests.try_recv().is_err());
+    wait_load(&p.worker, 0).await;
+    wait_load(&d.worker, 0).await;
+}
+
+/// A WRITE worker without peer metadata is the deployment's error (500
+/// `unsupported_topology`), while a request for several completions is the
+/// client's (400 `unsupported_request`); neither reaches a worker.
+#[tokio::test]
+async fn moriio_deployment_errors_are_5xx_and_request_errors_are_400() {
+    let mut p = IngressBackend::start(WorkerType::Prefill {
+        bootstrap_port: None,
+    })
+    .await;
+    let mut d = IngressBackend::start(WorkerType::Decode).await;
+    let mut router = tests::create_test_pd_router();
+    router.backend = BackendType::Vllm;
+    router.adapter = Arc::new(VllmMoriioWriteAdapter::new(vec![
+        crate::config::VllmMoriioPeer {
+            url: p.worker.base_url().into(),
+            host: "127.0.0.1".into(),
+            handshake_port: 6300,
+            notify_port: 6400,
+            tp_size: 1,
+            dp_size: 1,
+        },
+    ]));
+    let placement = router
+        .reserve_pair(
+            PlacementPlan::Pair {
+                prefill: p.worker.clone(),
+                decode: d.worker.clone(),
+                prefill_policy: "random",
+                decode_policy: "random",
+                prefill_tokens: 0,
+            },
+            None,
+        )
+        .unwrap();
+    let context = PDRequestContext {
+        route: "/v1/chat/completions",
+        is_stream: false,
+        batch_size: None,
+        return_logprob: false,
+        request_text: None,
+        tokens: None,
+        media_count: 0,
+        model_id: None,
+        headers: None,
+    };
+    let response = router
+        .execute_reserved(None, json!({}), context, placement)
+        .await;
+    assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
+    assert_eq!(
+        error::extract_error_code_from_response(&response),
+        "unsupported_topology"
+    );
+    drop(response);
+
+    let task = dispatch_moriio(&p, &d, json!({"n": 2}), "/v1/chat/completions");
+    let response = result(task).await;
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(
+        error::extract_error_code_from_response(&response),
+        "unsupported_request"
+    );
+    drop(response);
+    assert!(p.requests.try_recv().is_err());
+    assert!(d.requests.try_recv().is_err());
+    wait_load(&p.worker, 0).await;
+    wait_load(&d.worker, 0).await;
 }
 
 #[tokio::test]

@@ -266,8 +266,10 @@ READ runs prefill non-streaming for one token, then validates and relays its
 worker contract is [vLLM 4fab5a0's explicit READ metadata](https://github.com/vllm-project/vllm/blob/4fab5a07475822c6eaa971dceb2e2220d0446808/vllm/distributed/kv_transfer/kv_connector/v1/moriio/moriio_connector.py):
 grouped block IDs, peer engine/address/ports, TP and DP metadata, actual rank
 ownership, and the matching transfer ID. Unknown metadata fields are preserved.
-Missing or invalid metadata fails before decode, with no local-prefill fallback.
-Each request must contain one prompt and request one completion.
+Missing or invalid metadata fails before decode with `502`
+(`prefill_missing_kv_transfer_params` or `invalid_kv_transfer_params`), with no
+local-prefill fallback. Each request must contain one prompt and request one
+completion; other requests get `400 unsupported_request` in READ and WRITE.
 The router assigns both worker request IDs (body and `X-Request-ID`) from its
 transfer ID; session-affinity headers still follow the incoming request.
 
@@ -282,7 +284,8 @@ Real RDMA, KV layout, offload and speculative decoding require GPU validation.
 For native vLLM **MoRI-IO WRITE**, use `--vllm-kv-connector moriio-write` and
 provide `--vllm-moriio-peers` as a JSON array covering every configured HTTP
 worker. Each entry supplies its exact advertised MoRI host, base handshake and
-notify ports, TP size and node-local DP size:
+notify ports, TP size and node-local DP size (a pair with a worker missing from
+them is refused with `500 unsupported_topology`):
 
 ```sh
 atomesh launch --backend vllm --pd-disaggregation \

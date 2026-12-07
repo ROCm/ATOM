@@ -9,7 +9,7 @@ use uuid::Uuid;
 
 use super::super::planner::{idx2idx, Idx2Idx};
 use super::super::types::AdapterError;
-use super::{BackendAdapter, PairCtx};
+use super::{prefill_kv, BackendAdapter, PairCtx, PdFlow, PdProfile};
 use crate::config::types::AtomPdRankMappingPolicy;
 use crate::core::{Worker, WorkerRegistry};
 
@@ -298,6 +298,13 @@ fn downcast(ctx: &PairCtx) -> Result<&AtomPairCtx, AdapterError> {
 }
 
 impl BackendAdapter for AtomAdapter {
+    fn profile(&self) -> PdProfile {
+        PdProfile {
+            flow: PdFlow::PullAfterPrefill,
+            owns_worker_request_id: false,
+        }
+    }
+
     fn prepare_pair(
         &self,
         prefill: &dyn Worker,
@@ -371,6 +378,24 @@ impl BackendAdapter for AtomAdapter {
 
     fn correlation_id(&self, ctx: &PairCtx) -> Option<String> {
         downcast(ctx).ok().map(|c| c.transfer_id.clone())
+    }
+
+    /// P's params, enriched for decode (`enrich_decode_kv`), with P's
+    /// prompt-id echo carried over.
+    fn decode_kv_from_prefill(
+        &self,
+        prefill_body: &Value,
+        ctx: &PairCtx,
+    ) -> Result<Value, AdapterError> {
+        let mut kv = prefill_kv(prefill_body)?;
+        self.enrich_decode_kv(&mut kv, ctx)?;
+        let carried = Self::carry_prompt_token_ids(prefill_body, &mut kv);
+        debug!(
+            "ATOM PD request_id={} carried {} prompt token ids to decode",
+            downcast(ctx)?.transfer_id,
+            carried
+        );
+        Ok(kv)
     }
 
     /// E runs for a chat with media. It answers once, without streaming.

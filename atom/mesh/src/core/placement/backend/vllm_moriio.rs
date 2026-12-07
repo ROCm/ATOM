@@ -1,9 +1,16 @@
+// SPDX-License-Identifier: MIT
+// Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+// Copyright (c) 2026 ATOM Project Contributors
 //! Native vLLM MoRI-IO READ using explicit, producer-returned metadata.
 use serde_json::Value;
 use uuid::Uuid;
 
 use super::super::types::AdapterError;
-use super::{vllm::inject_prefill, BackendAdapter, PairCtx};
+use super::{
+    prefill_kv,
+    vllm::{inject_prefill, require_one_completion},
+    BackendAdapter, PairCtx, PdFlow, PdProfile,
+};
 use crate::core::Worker;
 
 #[derive(Debug)]
@@ -21,7 +28,7 @@ fn downcast(ctx: &PairCtx) -> Result<&MoriioPairCtx, AdapterError> {
 impl VllmMoriioAdapter {
     /// Fail closed before D can fall back to local prefill or read the wrong peer.
     /// Keep the complete object, including grouped/hybrid block IDs and extension fields.
-    pub fn validate_decode_kv(kv: &Value, ctx: &PairCtx) -> Result<(), String> {
+    fn validate_decode_kv(kv: &Value, ctx: &PairCtx) -> Result<(), String> {
         let ctx = downcast(ctx).map_err(|e| e.to_string())?;
         let obj = kv
             .as_object()
@@ -77,36 +84,27 @@ impl VllmMoriioAdapter {
 }
 
 impl BackendAdapter for VllmMoriioAdapter {
+    fn profile(&self) -> PdProfile {
+        PdProfile {
+            flow: PdFlow::PullAfterPrefill,
+            owns_worker_request_id: true,
+        }
+    }
+
+    /// DP=1 is a deployment rule, checked by config validation (no DP-aware
+    /// workers) and, for P, by the metadata P returns (`validate_decode_kv`).
     fn prepare_pair(
         &self,
-        prefill: &dyn Worker,
-        decode: &dyn Worker,
+        _prefill: &dyn Worker,
+        _decode: &dyn Worker,
     ) -> Result<PairCtx, AdapterError> {
-        if [prefill, decode]
-            .iter()
-            .any(|w| w.dp_rank().unwrap_or(0) != 0 || w.dp_size().unwrap_or(1) != 1)
-        {
-            return Err(AdapterError::UnsupportedTopology(
-                "MoRI-IO READ requires DP=1".into(),
-            ));
-        }
         Ok(Box::new(MoriioPairCtx {
             transfer_id: format!("xfer-{}", Uuid::new_v4()),
         }))
     }
 
     fn inject_prefill_fields(&self, body: &mut Value, ctx: &PairCtx) -> Result<(), AdapterError> {
-        if ["n", "best_of"].iter().any(|key| {
-            body.get(key)
-                .is_some_and(|v| !v.is_null() && v.as_u64() != Some(1))
-        }) || body["prompt"]
-            .as_array()
-            .is_some_and(|items| items.iter().any(|item| item.as_u64().is_none()))
-        {
-            return Err(AdapterError::UnsupportedTopology(
-                "MoRI-IO READ requires one prompt and one completion per request".into(),
-            ));
-        }
+        require_one_completion(body)?;
         inject_prefill(body, &downcast(ctx)?.transfer_id)?;
         // inject_prefill forces the length-capped finish the producer needs to
         // return transferable blocks (FINISHED_LENGTH_CAPPED).
@@ -134,8 +132,8 @@ impl BackendAdapter for VllmMoriioAdapter {
         batch_size: usize,
     ) -> Result<(), AdapterError> {
         if batch_size != 1 {
-            return Err(AdapterError::UnsupportedTopology(
-                "MoRI-IO READ requires one prompt per request".into(),
+            return Err(AdapterError::UnsupportedRequest(
+                "vLLM MoRI-IO P/D serves one prompt per request".into(),
             ));
         }
         self.inject_prefill_fields(body, ctx)
@@ -143,6 +141,17 @@ impl BackendAdapter for VllmMoriioAdapter {
 
     fn correlation_id(&self, ctx: &PairCtx) -> Option<String> {
         downcast(ctx).ok().map(|ctx| ctx.transfer_id.clone())
+    }
+
+    /// P's params, unchanged, once they name this transfer and P's peer.
+    fn decode_kv_from_prefill(
+        &self,
+        prefill_body: &Value,
+        ctx: &PairCtx,
+    ) -> Result<Value, AdapterError> {
+        let kv = prefill_kv(prefill_body)?;
+        Self::validate_decode_kv(&kv, ctx).map_err(AdapterError::InvalidPrefillKv)?;
+        Ok(kv)
     }
 }
 

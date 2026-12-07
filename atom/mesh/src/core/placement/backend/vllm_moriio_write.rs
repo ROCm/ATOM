@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+// Copyright (c) 2026 ATOM Project Contributors
 //! Native MoRIIO WRITE: both peers are known before concurrent P/D dispatch.
 use std::collections::HashMap;
 
@@ -5,7 +8,10 @@ use serde_json::{json, Value};
 use uuid::Uuid;
 
 use super::super::types::AdapterError;
-use super::{vllm::inject_prefill, BackendAdapter, PairCtx};
+use super::{
+    vllm::{inject_prefill, require_one_completion},
+    BackendAdapter, PairCtx, PdFlow, PdProfile,
+};
 use crate::config::VllmMoriioPeer;
 use crate::core::Worker;
 
@@ -70,37 +76,29 @@ impl VllmMoriioWriteAdapter {
 }
 
 impl BackendAdapter for VllmMoriioWriteAdapter {
+    fn profile(&self) -> PdProfile {
+        PdProfile {
+            flow: PdFlow::Push,
+            owns_worker_request_id: true,
+        }
+    }
+
+    /// Prefill DP=1 and matching TP are deployment rules, checked against
+    /// the static peers by config validation.
     fn prepare_pair(
         &self,
         prefill: &dyn Worker,
         decode: &dyn Worker,
     ) -> Result<PairCtx, AdapterError> {
-        let prefill = self.peer(prefill)?;
-        let decode = self.peer(decode)?;
-        if prefill.dp_size != 1 || prefill.tp_size != decode.tp_size {
-            return Err(AdapterError::UnsupportedTopology(
-                "MoRIIO WRITE requires prefill DP=1 and matching TP; decode may use a native local DP pool".into(),
-            ));
-        }
         Ok(Box::new(WritePair {
             transfer_id: format!("tx-{}", Uuid::new_v4()),
-            prefill,
-            decode,
+            prefill: self.peer(prefill)?,
+            decode: self.peer(decode)?,
         }))
     }
 
     fn inject_prefill_fields(&self, body: &mut Value, ctx: &PairCtx) -> Result<(), AdapterError> {
-        if ["n", "best_of"].iter().any(|key| {
-            body.get(key)
-                .is_some_and(|v| !v.is_null() && v.as_u64() != Some(1))
-        }) || body["prompt"]
-            .as_array()
-            .is_some_and(|items| items.iter().any(|item| item.as_u64().is_none()))
-        {
-            return Err(AdapterError::UnsupportedTopology(
-                "MoRIIO WRITE requires one prompt and one completion".into(),
-            ));
-        }
+        require_one_completion(body)?;
         let ctx = pair(ctx)?;
         inject_prefill(body, &ctx.transfer_id)?;
         body["request_id"] = ctx.transfer_id.clone().into();
@@ -132,8 +130,8 @@ impl BackendAdapter for VllmMoriioWriteAdapter {
         batch_size: usize,
     ) -> Result<(), AdapterError> {
         if batch_size != 1 {
-            return Err(AdapterError::UnsupportedTopology(
-                "MoRIIO WRITE requires one prompt per request".into(),
+            return Err(AdapterError::UnsupportedRequest(
+                "vLLM MoRI-IO P/D serves one prompt per request".into(),
             ));
         }
         self.inject_prefill_fields(body, ctx)

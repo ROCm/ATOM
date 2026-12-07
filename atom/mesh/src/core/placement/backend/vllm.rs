@@ -5,7 +5,7 @@ use serde_json::{json, Value};
 use uuid::Uuid;
 
 use super::super::types::AdapterError;
-use super::{BackendAdapter, PairCtx};
+use super::{BackendAdapter, PairCtx, PdFlow, PdProfile};
 use crate::core::Worker;
 
 #[derive(Default)]
@@ -77,7 +77,32 @@ pub(super) fn inject_prefill(body: &mut Value, transfer_id: &str) -> Result<(), 
     Ok(())
 }
 
+/// Refuses a request for more than one prompt or completion: vLLM's MoRI-IO
+/// connector moves one request's KV per transfer ID.
+pub(super) fn require_one_completion(body: &Value) -> Result<(), AdapterError> {
+    let several_completions = ["n", "best_of"].iter().any(|key| {
+        body.get(key)
+            .is_some_and(|v| !v.is_null() && v.as_u64() != Some(1))
+    });
+    let several_prompts = body["prompt"]
+        .as_array()
+        .is_some_and(|items| items.iter().any(|item| item.as_u64().is_none()));
+    if several_completions || several_prompts {
+        return Err(AdapterError::UnsupportedRequest(
+            "vLLM MoRI-IO P/D serves one prompt and one completion per request".into(),
+        ));
+    }
+    Ok(())
+}
+
 impl BackendAdapter for VllmAdapter {
+    fn profile(&self) -> PdProfile {
+        PdProfile {
+            flow: PdFlow::Push,
+            owns_worker_request_id: false,
+        }
+    }
+
     fn prepare_pair(
         &self,
         prefill: &dyn Worker,
