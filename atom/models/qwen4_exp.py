@@ -555,7 +555,10 @@ class Qwen4ExpSparseMoeBlock(nn.Module):
         """Called when `experts` is bound a routes view: from here the
         single-token step captures its ids. Swapped in on the instance, so a
         layer never bound runs `_single_token_experts` as is. The model is not
-        Dynamo-traced, and the swap lands before CUDA graph capture."""
+        Dynamo-traced. Ordering matters: the view is bound in
+        `ModelRunner.allocate_kv_cache`, which runs before `capture_cudagraph`,
+        so the graphs record the capturing method. Bound after capture, replay
+        would run the plain one and leave this layer's rows at -1."""
         self._single_token_experts = self._single_token_experts_capturing
 
     def _single_token_experts_capturing(self, hidden_states, logits):

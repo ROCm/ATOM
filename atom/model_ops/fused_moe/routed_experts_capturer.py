@@ -29,6 +29,10 @@ ROUTES_VIEW_ATTR = "routed_experts_view"
 # Missed captures read as this, never as a valid expert id.
 UNCAPTURED = -1
 # The GPU capture buffer's element type; the KV pool budget is sized from it.
+# int32 on purpose: routing's `topk_ids` are int32, so each layer's capture is a
+# plain scatter, where int16 would add a cast kernel per MoE layer per forward.
+# The exported routes are int16: the gather casts before the copy to the host.
+# The cost is `layers * top_k * 4` bytes per KV slot.
 CAPTURE_DTYPE = torch.int32
 
 
