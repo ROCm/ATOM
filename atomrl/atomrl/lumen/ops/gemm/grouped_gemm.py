@@ -12,6 +12,7 @@ used in Mixture-of-Experts architectures.
 Backends:
     - **Triton GMM**: ``gmm`` / ``ptgmm`` / ``nptgmm`` (BF16/FP16 only)
     - **Triton MOE GEMM**: ``moe_gemm_a8w8``, ``moe_gemm_a8w8_blockscale``
+    - **Sonic grouped GEMM**: blockwise FP8 with in-kernel 1×128 / 128×128 scales
     - **Sequential AITER GEMM**: per-token and MXFP8 grouped execution
     - **CKTile DeepGEMM**: ``deepgemm`` (BF16/FP16/FP8 grouped flat MM)
 
@@ -20,18 +21,29 @@ Quantization modes:
     - ``delayed``    — per-tensor FP8 MOE GEMM via AITER Triton
     - ``dynamic``    — per-tensor FP8 MOE GEMM via AITER Triton
     - ``per_token``  — per-token FP8 via sequential AITER GEMM
-    - ``blockwise``  — per-block FP8 MOE GEMM via AITER Triton
-    - ``blockwise2d`` — same as blockwise (shared kernel)
+    - ``blockwise`` / ``blockwise2d`` — official Qwen/DeepSeek fine-grained
+      FP8: 128×128 weight tiles + dynamic 1×128 activations. Sonic grouped
+      GEMM applies the same recipe on forward, dgrad, and wgrad; AITER's
+      ``moe_gemm_a8w8_blockscale`` serves builds without Sonic.
     - ``mxfp8``      — MXFP8 via sequential AITER GEMM
 """
 
 import logging
+import os
 
 import torch
+import triton
+import triton.language as tl
 
 from atomrl.lumen.ops.dispatch import Backend, try_backends
 
 logger = logging.getLogger(__name__)
+
+
+def _default_fp8_dtype() -> torch.dtype:
+    from atomrl.lumen.quantize.config import _get_float8_e4m3
+
+    return _get_float8_e4m3()
 
 
 def _build_routing_data_from_group_sizes(group_sizes, total_tokens):
@@ -62,42 +74,47 @@ def _build_routing_data_from_group_sizes(group_sizes, total_tokens):
     )
 
 
+# id(nn.Parameter) -> (version, fp8_dtype, block_size, shape, w_fp8, w_scales)
+_weight_fp8_cache = {}
+
+
 def _quant_blockwise_2d(w, fp8_dtype, block_size=128):
     """Quantize a 3D weight tensor [E, K, N] with 2D block scales.
 
-    Each expert's [K, N] matrix is divided into [block_size, block_size]
-    blocks.  Per-block amax determines the FP8 scale.
+    Uses a batched GPU kernel and caches the result until the BF16 master
+    tensor's ``_version`` changes (optimizer in-place updates).
 
-    Returns (w_fp8 [E, K, N], w_scales [E, ceil(K/bs), ceil(N/bs)]).
+    Only ``nn.Parameter`` storage is cached. FSDP2 all-gather views are
+    ephemeral tensors whose ``data_ptr`` is recycled; caching those leaks
+    GPU memory and can serve stale scales.
     """
-    import triton
+    from atomrl.lumen.ops.quantize.ops import quant_fp8_blockwise_weight_3d
 
-    from atomrl.lumen.ops.quantize.padding import pad_to_block
+    if not isinstance(w, torch.nn.Parameter):
+        return quant_fp8_blockwise_weight_3d(w, fp8_dtype, block_size)
 
-    E, K, N = w.shape
-    bs = block_size
-    bk = triton.cdiv(K, bs)
-    bn = triton.cdiv(N, bs)
-    fp8_max = torch.finfo(fp8_dtype).max
+    cache_key = id(w)
+    version = int(w._version)
+    shape = tuple(w.shape)
+    cached = _weight_fp8_cache.get(cache_key)
+    if (
+        cached is not None
+        and cached[0] == version
+        and cached[1] == fp8_dtype
+        and cached[2] == block_size
+        and cached[3] == shape
+    ):
+        return cached[4], cached[5]
 
-    w_fp8 = torch.empty(E, K, N, dtype=fp8_dtype, device=w.device)
-    w_scales = torch.empty(E, bk, bn, dtype=torch.float32, device=w.device)
-
-    for e in range(E):
-        we = w[e]
-        we, orig_k = pad_to_block(we, bs, dim=0)
-        we, orig_n = pad_to_block(we, bs, dim=1)
-
-        blocks = we.reshape(bk, bs, bn, bs).permute(0, 2, 1, 3)
-        amax = blocks.float().abs().amax(dim=(-2, -1)).clamp(min=1e-12)
-        scales = amax / fp8_max
-        w_scales[e] = scales
-
-        scale_expanded = scales.unsqueeze(-1).unsqueeze(-1)
-        q_blocks = (blocks.float() / scale_expanded).clamp(-fp8_max, fp8_max)
-        q_full = q_blocks.permute(0, 2, 1, 3).reshape(we.size(0), we.size(1))
-        w_fp8[e] = q_full[:orig_k, :orig_n].to(fp8_dtype)
-
+    w_fp8, w_scales = quant_fp8_blockwise_weight_3d(w, fp8_dtype, block_size)
+    _weight_fp8_cache[cache_key] = (
+        version,
+        fp8_dtype,
+        block_size,
+        shape,
+        w_fp8,
+        w_scales,
+    )
     return w_fp8, w_scales
 
 
@@ -106,22 +123,25 @@ def _quant_blockwise_2d(w, fp8_dtype, block_size=128):
 # ---------------------------------------------------------------------------
 
 
-def _get_gmm():
-    from aiter.ops.triton.gemm.grouped.gmm import gmm
+def _gmm_module():
+    try:
+        from aiter.ops.triton.gemm.grouped import gmm as module
+    except ImportError:
+        # AITER builds before the gemm/ package split.
+        from aiter.ops.triton import gmm as module
+    return module
 
-    return gmm
+
+def _get_gmm():
+    return _gmm_module().gmm
 
 
 def _get_ptgmm():
-    from aiter.ops.triton.gemm.grouped.gmm import ptgmm
-
-    return ptgmm
+    return _gmm_module().ptgmm
 
 
 def _get_nptgmm():
-    from aiter.ops.triton.gemm.grouped.gmm import nptgmm
-
-    return nptgmm
+    return _gmm_module().nptgmm
 
 
 def _get_deepgemm():
@@ -164,7 +184,7 @@ def grouped_gemm(
     w_scale: torch.Tensor | None = None,
     bias: torch.Tensor | None = None,
     block_size: int = 128,
-    fp8_dtype: torch.dtype = torch.float8_e4m3fn,
+    fp8_dtype: torch.dtype | None = None,
     output_features: int | None = None,
 ) -> torch.Tensor:
     """Grouped GEMM dispatch with multi-backend fallback (all AITER).
@@ -172,8 +192,9 @@ def grouped_gemm(
     For BF16 (scaling_type="none"):
         out[g] = lhs[group_start:group_end] @ rhs[g].T + bias[g]
 
-    For FP8 modes:
-        Uses AITER MOE GEMM kernels where available.
+    For ``blockwise`` / ``blockwise2d``:
+        Quantizes ``lhs`` as 1×128 and ``rhs`` as 128×128, then runs Sonic
+        grouped GEMM. Sonic weights are ``[E, K, N]`` (``Y = X @ W``).
 
     Args:
         lhs: Activation tensor ``[total_tokens, K]``.
@@ -192,6 +213,8 @@ def grouped_gemm(
     Returns:
         Output tensor ``[total_tokens, N]``.
     """
+    if fp8_dtype is None:
+        fp8_dtype = _default_fp8_dtype()
     if scaling_type == "none":
         backends = [(Backend.TRITON, lambda: _gmm_triton(lhs, rhs, group_sizes, bias))]
         return try_backends(backends, op_name="grouped_gemm_bf16")
@@ -249,6 +272,40 @@ def grouped_gemm(
 
     if scaling_type in ("blockwise", "blockwise2d"):
         backends = []
+
+        def _sonic_blockscale():
+            lhs_2d = lhs.reshape(-1, lhs.shape[-1]).contiguous()
+            if lhs.dtype in (torch.float8_e4m3fn, torch.float8_e4m3fnuz):
+                if x_scale is None or w_scale is None:
+                    raise ValueError(
+                        "Pre-quantized FP8 inputs require explicit x_scale and w_scale"
+                    )
+                lhs_fp8, lhs_scales = lhs_2d, x_scale
+                rhs_fp8, rhs_scales = rhs, w_scale
+            else:
+                from atomrl.lumen.ops.quantize.ops import quant_fp8_blockwise_impl
+
+                lhs_fp8, lhs_scales = quant_fp8_blockwise_impl(
+                    lhs_2d, fp8_dtype, axis=1, block_size=block_size
+                )
+                rhs_fp8, rhs_scales = _quant_blockwise_2d(rhs, fp8_dtype, block_size)
+
+            from atomrl.lumen.ops.moe.sonic_aiter import (
+                grouped_gemm as sonic_grouped_gemm,
+            )
+
+            return sonic_grouped_gemm(
+                lhs_fp8,
+                rhs_fp8,
+                _cu_seqlens_from_group_sizes(group_sizes),
+                A_scale=lhs_scales,
+                B_scale=rhs_scales,
+                block_size=block_size,
+                out_dtype=torch.bfloat16,
+            )
+
+        if bias is None:
+            backends.append((Backend.TRITON, _sonic_blockscale))
 
         def _moe_blockscale():
             total_tokens = int(group_sizes.sum().item())
@@ -338,10 +395,12 @@ def _grouped_gemm_fp8_sequential(
     scaling_type,
     bias=None,
     block_size=128,
-    fp8_dtype=torch.float8_e4m3fn,
+    fp8_dtype=None,
     output_features=None,
 ):
     """Sequential per-expert FP8 GEMM via AITER Triton GEMM backends."""
+    if fp8_dtype is None:
+        fp8_dtype = _default_fp8_dtype()
     from atomrl.lumen.ops.quantize.linear import dispatch_gemm, quantize_input
 
     outputs = []
@@ -412,6 +471,8 @@ def grouped_gemm_wgrad(
 
     For BF16 uses AITER's ptgmm (Persistent Transposed GMM).
     For FP8 modes uses sequential per-expert wgrad via AITER Triton GEMM.
+    Blockwise FP8 wgrad in FP8 lives on ``grouped_quantized_linear`` /
+    ``grouped_fp8_expert_mlp``.
 
     Args:
         grad_output: ``[total_tokens, N]``.
@@ -426,7 +487,10 @@ def grouped_gemm_wgrad(
 
         def _ptgmm():
             fn = _get_ptgmm()
-            return fn(grad_output.t(), input_tensor, group_sizes)
+            # Pass the .t() view (TRANS_LHS). Materializing (N, T) with
+            # .contiguous() makes N == K ambiguous to AITER's layout check
+            # (fails at T == N == K == 256); the view matched the reference up to T=131072 in a probe.
+            return fn(grad_output.t(), input_tensor.contiguous(), group_sizes)
 
         backends = [(Backend.TRITON, _ptgmm)]
         return try_backends(backends, op_name="grouped_gemm_wgrad")
@@ -457,3 +521,501 @@ def grouped_gemm_wgrad(
         )
         offset += size
     return wgrad
+
+
+_DUMMY_WGRAD = {}
+
+
+def _expert_wgrad_accum_target(weight: torch.Tensor):
+    """fp32 ``main_grad`` for the in-kernel expert wgrad accumulate.
+
+    DDP adds a bf16 ``param.grad`` into this buffer after backward. The
+    grouped kernel can do that add in its store when the buffer matches
+    the weight. The parameter must already carry Megatron's
+    ``grad_added_to_main_grad`` flag so the post-hook skips a second add.
+    """
+    if os.environ.get("LUMEN_EXPERT_WGRAD_ACCUM", "0") != "1":
+        return None
+    if not hasattr(weight, "grad_added_to_main_grad"):
+        return None
+    main = getattr(weight, "main_grad", None)
+    if (
+        main is None
+        or main.dtype != torch.float32
+        or tuple(main.shape) != tuple(weight.shape)
+        or main.stride(-1) != 1
+        or not main.is_cuda
+    ):
+        return None
+    return main
+
+
+def _dummy_expert_wgrad(weight: torch.Tensor) -> torch.Tensor:
+    """Unwritten bf16 tensor so the DDP post-hook still sees a grad."""
+    key = (weight.device.index, tuple(weight.shape), weight.dtype)
+    buf = _DUMMY_WGRAD.get(key)
+    if buf is None:
+        # Zeros, not empty storage. The DDP hook skips this tensor when the
+        # in-kernel accumulate already updated main_grad; a stale add of
+        # uninitialized values would corrupt that buffer.
+        buf = torch.zeros(weight.shape, dtype=weight.dtype, device=weight.device)
+        _DUMMY_WGRAD[key] = buf
+    return buf
+
+
+def _cu_seqlens_from_group_sizes(group_sizes: torch.Tensor) -> torch.Tensor:
+    counts = group_sizes.to(dtype=torch.int32)
+    zeros = torch.zeros(1, dtype=torch.int32, device=counts.device)
+    return torch.cat([zeros, torch.cumsum(counts, dim=0).to(torch.int32)])
+
+
+def _sonic_grouped_linear_backward(
+    grad_output,
+    inp,
+    weight,
+    group_sizes,
+    cu_seqlens=None,
+    scaling_type="none",
+    fp8_dtype=None,
+    block_size=128,
+    accumulate_into=None,
+):
+    """Dgrad/wgrad via SonicMoE grouped GEMM.
+
+    ``blockwise`` / ``blockwise2d`` match the Qwen3-*-FP8 / DeepSeek recipe:
+    dgrad is 1×128 activations against a transposed 128×128 weight;
+    wgrad quantizes each expert's token segment independently (no scale
+    crossover). Other scaling types stay BF16 grouped GEMM.
+    """
+    from atomrl.lumen.ops.moe.sonic_aiter import (
+        grouped_gemm as sonic_grouped_gemm,
+    )
+
+    if cu_seqlens is None:
+        cu_seqlens = _cu_seqlens_from_group_sizes(group_sizes)
+    if scaling_type in ("blockwise", "blockwise2d"):
+        if fp8_dtype is None:
+            fp8_dtype = _default_fp8_dtype()
+        from atomrl.lumen.ops.quantize.ops import (
+            quant_fp8_blockwise_impl,
+            quant_fp8_blockwise_segment_m_dual,
+        )
+
+        grad_row, grad_row_scale = quant_fp8_blockwise_impl(
+            grad_output, fp8_dtype, axis=1, block_size=block_size
+        )
+        weight_fp8, weight_scale = _quant_blockwise_2d(weight, fp8_dtype, block_size)
+        grad_input = sonic_grouped_gemm(
+            grad_row,
+            weight_fp8,
+            cu_seqlens,
+            B_is_transposed=True,
+            A_scale=grad_row_scale,
+            B_scale=weight_scale,
+            block_size=block_size,
+            out_dtype=torch.bfloat16,
+        )
+
+        inp_col, inp_col_scale, grad_col, grad_col_scale = (
+            quant_fp8_blockwise_segment_m_dual(
+                inp,
+                grad_output,
+                len(group_sizes),
+                group_sizes,
+                cu_seqlens,
+                fp8_dtype,
+                block_size,
+            )
+        )
+        grad_weight = sonic_grouped_gemm(
+            inp_col,
+            grad_col,
+            cu_seqlens,
+            out=accumulate_into,
+            A_is_transposed=True,
+            A_scale=inp_col_scale,
+            B_scale=grad_col_scale,
+            block_size=block_size,
+            out_dtype=torch.bfloat16,
+            accumulate=accumulate_into is not None,
+        )
+        return grad_input, grad_weight
+
+    grad_input = sonic_grouped_gemm(
+        grad_output,
+        weight,
+        cu_seqlens,
+        B_is_transposed=True,
+    )
+    grad_weight = sonic_grouped_gemm(
+        inp,
+        grad_output,
+        cu_seqlens,
+        A_is_transposed=True,
+    )
+    return grad_input, grad_weight
+
+
+class _GroupedQuantizedLinear(torch.autograd.Function):
+    """Pre-routed grouped GEMM with BF16 master weights and FP8 compute.
+
+    Weight layout matches SonicMoE / AITER grouped GEMM: ``weight[e]`` is
+    ``[K, N]`` and ``Y_e = X_e @ weight[e]``.
+
+    ``blockwise`` / ``blockwise2d`` use FP8 grouped GEMM on forward, dgrad,
+    and wgrad. Failures propagate; there is no BF16 backward fallback.
+    """
+
+    @staticmethod
+    def forward(
+        ctx,
+        inp: torch.Tensor,
+        weight: torch.Tensor,
+        group_sizes: torch.Tensor,
+        scaling_type: str,
+        fp8_dtype: torch.dtype,
+        block_size: int,
+    ) -> torch.Tensor:
+        group_sizes = group_sizes.to(device=inp.device, dtype=torch.int32)
+        out = grouped_gemm(
+            inp,
+            weight,
+            group_sizes,
+            scaling_type=scaling_type,
+            block_size=block_size,
+            fp8_dtype=fp8_dtype,
+        )
+        ctx.save_for_backward(inp, weight, group_sizes)
+        ctx.scaling_type = scaling_type
+        ctx.fp8_dtype = fp8_dtype
+        ctx.block_size = block_size
+        return out
+
+    @staticmethod
+    def backward(ctx, grad_output: torch.Tensor):
+        inp, weight, group_sizes = ctx.saved_tensors
+        grad_output = grad_output.contiguous()
+        inp = inp.contiguous()
+        weight = weight.contiguous()
+        grad_input, grad_weight = _sonic_grouped_linear_backward(
+            grad_output,
+            inp,
+            weight,
+            group_sizes,
+            scaling_type=ctx.scaling_type,
+            fp8_dtype=ctx.fp8_dtype,
+            block_size=ctx.block_size,
+        )
+        return grad_input, grad_weight, None, None, None, None
+
+
+def grouped_quantized_linear(
+    inp: torch.Tensor,
+    weight: torch.Tensor,
+    group_sizes: torch.Tensor,
+    *,
+    scaling_type: str = "blockwise2d",
+    fp8_dtype: torch.dtype | None = None,
+    block_size: int = 128,
+) -> torch.Tensor:
+    """Autograd grouped Linear for expert-sorted tokens.
+
+    Default ``blockwise2d`` is the official Qwen3 FP8 recipe on this GEMM:
+    E4M3 128×128 weights, dynamic 1×128 activations, FP8 dgrad/wgrad.
+
+    Args:
+        inp: ``[total_tokens, K]``.
+        weight: ``[num_experts, K, N]``.
+        group_sizes: per-expert token counts ``[num_experts]``.
+    """
+    if fp8_dtype is None:
+        fp8_dtype = _default_fp8_dtype()
+    if inp.numel() == 0:
+        return inp.new_empty(inp.shape[0], weight.shape[-1])
+    return _GroupedQuantizedLinear.apply(
+        inp,
+        weight,
+        group_sizes,
+        scaling_type,
+        fp8_dtype,
+        block_size,
+    )
+
+
+@triton.jit
+def _swiglu_interleaved_fwd_kernel(
+    h_ptr,
+    a_ptr,
+    stride_h,
+    stride_a,
+    rows,
+    I: tl.constexpr,
+    BLOCK_M: tl.constexpr,
+    BLOCK_I: tl.constexpr,
+):
+    """SwiGLU on per-column gate/up pairs. Loads each pair as one vector."""
+    pid_m = tl.program_id(0)
+    pid_i = tl.program_id(1)
+    offs_m = pid_m * BLOCK_M + tl.arange(0, BLOCK_M)
+    offs_i = pid_i * BLOCK_I + tl.arange(0, BLOCK_I)
+    m_mask = offs_m < rows
+    i_mask = offs_i < I
+    pair = pid_i * (2 * BLOCK_I) + tl.arange(0, 2 * BLOCK_I)
+    packed = tl.load(
+        h_ptr + offs_m[:, None].to(tl.int64) * stride_h + pair[None, :],
+        mask=m_mask[:, None] & (pair[None, :] < 2 * I),
+        other=0.0,
+    )
+    gate_bf, up_bf = tl.split(tl.reshape(packed, (BLOCK_M, BLOCK_I, 2)))
+    gate = gate_bf.to(tl.float32)
+    up = up_bf.to(tl.float32)
+    out = gate * tl.sigmoid(gate) * up
+    tl.store(
+        a_ptr + offs_m[:, None].to(tl.int64) * stride_a + offs_i[None, :],
+        out.to(a_ptr.dtype.element_ty),
+        mask=m_mask[:, None] & i_mask[None, :],
+    )
+
+
+@triton.jit
+def _swiglu_interleaved_bwd_kernel(
+    h_ptr,
+    da_ptr,
+    dh_ptr,
+    stride_h,
+    stride_da,
+    stride_dh,
+    rows,
+    I: tl.constexpr,
+    BLOCK_M: tl.constexpr,
+    BLOCK_I: tl.constexpr,
+):
+    pid_m = tl.program_id(0)
+    pid_i = tl.program_id(1)
+    offs_m = pid_m * BLOCK_M + tl.arange(0, BLOCK_M)
+    offs_i = pid_i * BLOCK_I + tl.arange(0, BLOCK_I)
+    m_mask = offs_m < rows
+    i_mask = offs_i < I
+    pair = pid_i * (2 * BLOCK_I) + tl.arange(0, 2 * BLOCK_I)
+    pair_mask = pair[None, :] < 2 * I
+    packed = tl.load(
+        h_ptr + offs_m[:, None].to(tl.int64) * stride_h + pair[None, :],
+        mask=m_mask[:, None] & pair_mask,
+        other=0.0,
+    )
+    gate_bf, up_bf = tl.split(tl.reshape(packed, (BLOCK_M, BLOCK_I, 2)))
+    gate = gate_bf.to(tl.float32)
+    up = up_bf.to(tl.float32)
+    da = tl.load(
+        da_ptr + offs_m[:, None].to(tl.int64) * stride_da + offs_i[None, :],
+        mask=m_mask[:, None] & i_mask[None, :],
+        other=0.0,
+    ).to(tl.float32)
+    sig = tl.sigmoid(gate)
+    act = gate * sig
+    d_up = da * act
+    d_gate = da * up * sig * (1.0 + gate * (1.0 - sig))
+    packed_d = tl.reshape(
+        tl.join(d_gate.to(dh_ptr.dtype.element_ty), d_up.to(dh_ptr.dtype.element_ty)),
+        (BLOCK_M, 2 * BLOCK_I),
+    )
+    tl.store(
+        dh_ptr + offs_m[:, None].to(tl.int64) * stride_dh + pair[None, :],
+        packed_d,
+        mask=m_mask[:, None] & pair_mask,
+    )
+
+
+def _swiglu_interleaved_fwd(h: torch.Tensor, intermediate: int) -> torch.Tensor:
+    """Faster interleaved SwiGLU. Same rounding as the generic GLU kernel."""
+    h = h.contiguous()
+    out = torch.empty(h.shape[0], intermediate, dtype=h.dtype, device=h.device)
+    if h.shape[0] == 0:
+        return out
+    _swiglu_interleaved_fwd_kernel[
+        (triton.cdiv(h.shape[0], 64), triton.cdiv(intermediate, 128))
+    ](
+        h,
+        out,
+        h.stride(0),
+        out.stride(0),
+        h.shape[0],
+        I=intermediate,
+        BLOCK_M=64,
+        BLOCK_I=128,
+        num_warps=2,
+        num_stages=1,
+    )
+    return out
+
+
+def _swiglu_interleaved_bwd(
+    h: torch.Tensor, grad_act: torch.Tensor, intermediate: int
+) -> torch.Tensor:
+    h = h.contiguous()
+    grad_act = grad_act.contiguous()
+    grad_h = torch.empty_like(h)
+    if h.shape[0] == 0:
+        return grad_h
+    _swiglu_interleaved_bwd_kernel[
+        (triton.cdiv(h.shape[0], 64), triton.cdiv(intermediate, 128))
+    ](
+        h,
+        grad_act,
+        grad_h,
+        h.stride(0),
+        grad_act.stride(0),
+        grad_h.stride(0),
+        h.shape[0],
+        I=intermediate,
+        BLOCK_M=64,
+        BLOCK_I=128,
+        num_warps=2,
+        num_stages=1,
+    )
+    return grad_h
+
+
+class _GroupedFp8ExpertMlp(torch.autograd.Function):
+    """SwiGLU expert MLP: FP8 grouped w1/w2 GEMMs and FP8 grouped backward."""
+
+    @staticmethod
+    def forward(
+        ctx,
+        hidden: torch.Tensor,
+        w1: torch.Tensor,
+        w2: torch.Tensor,
+        group_sizes: torch.Tensor,
+        scaling_type: str,
+        fp8_dtype: torch.dtype,
+        block_size: int,
+        concat_layout: bool,
+    ):
+        from atomrl.lumen.ops.moe.sonic_aiter import activation_fwd
+
+        group_sizes = group_sizes.to(device=hidden.device, dtype=torch.int32)
+        fc1 = grouped_gemm(
+            hidden,
+            w1,
+            group_sizes,
+            scaling_type=scaling_type,
+            block_size=block_size,
+            fp8_dtype=fp8_dtype,
+        )
+        intermediate = w1.shape[-1] // 2
+        if concat_layout:
+            hidden_act = activation_fwd(
+                fc1, intermediate, "swiglu", concat_layout=concat_layout
+            )
+        else:
+            hidden_act = _swiglu_interleaved_fwd(fc1, intermediate)
+        output = grouped_gemm(
+            hidden_act,
+            w2,
+            group_sizes,
+            scaling_type=scaling_type,
+            block_size=block_size,
+            fp8_dtype=fp8_dtype,
+        )
+        ctx.save_for_backward(hidden, w1, w2, fc1, hidden_act, group_sizes)
+        ctx.w1_ref = w1
+        ctx.w2_ref = w2
+        ctx.intermediate = intermediate
+        ctx.scaling_type = scaling_type
+        ctx.fp8_dtype = fp8_dtype
+        ctx.block_size = block_size
+        ctx.concat_layout = concat_layout
+        return output
+
+    @staticmethod
+    def backward(ctx, grad_output: torch.Tensor):
+        from atomrl.lumen.ops.moe.sonic_aiter import activation_bwd
+
+        hidden, w1, w2, fc1, hidden_act, group_sizes = ctx.saved_tensors
+        grad_output = grad_output.contiguous()
+        hidden = hidden.contiguous()
+        w1 = w1.contiguous()
+        w2 = w2.contiguous()
+        cu_seqlens = _cu_seqlens_from_group_sizes(group_sizes)
+        w2_acc = _expert_wgrad_accum_target(ctx.w2_ref)
+        grad_act, grad_w2 = _sonic_grouped_linear_backward(
+            grad_output,
+            hidden_act,
+            w2,
+            group_sizes,
+            cu_seqlens=cu_seqlens,
+            scaling_type=ctx.scaling_type,
+            fp8_dtype=ctx.fp8_dtype,
+            block_size=ctx.block_size,
+            accumulate_into=w2_acc,
+        )
+        if w2_acc is not None:
+            ctx.w2_ref.grad_added_to_main_grad = True
+            grad_w2 = _dummy_expert_wgrad(ctx.w2_ref)
+        if ctx.concat_layout:
+            grad_fc1 = activation_bwd(
+                fc1,
+                grad_act,
+                ctx.intermediate,
+                "swiglu",
+                concat_layout=ctx.concat_layout,
+            )
+        else:
+            grad_fc1 = _swiglu_interleaved_bwd(fc1, grad_act, ctx.intermediate)
+        w1_acc = _expert_wgrad_accum_target(ctx.w1_ref)
+        grad_hidden, grad_w1 = _sonic_grouped_linear_backward(
+            grad_fc1,
+            hidden,
+            w1,
+            group_sizes,
+            cu_seqlens=cu_seqlens,
+            scaling_type=ctx.scaling_type,
+            fp8_dtype=ctx.fp8_dtype,
+            block_size=ctx.block_size,
+            accumulate_into=w1_acc,
+        )
+        if w1_acc is not None:
+            ctx.w1_ref.grad_added_to_main_grad = True
+            grad_w1 = _dummy_expert_wgrad(ctx.w1_ref)
+        return grad_hidden, grad_w1, grad_w2, None, None, None, None, None
+
+
+def grouped_fp8_expert_mlp(
+    hidden: torch.Tensor,
+    w1: torch.Tensor,
+    w2: torch.Tensor,
+    group_sizes: torch.Tensor,
+    *,
+    scaling_type: str = "blockwise2d",
+    fp8_dtype: torch.dtype | None = None,
+    block_size: int = 128,
+    concat_layout: bool = True,
+) -> torch.Tensor:
+    """Pre-routed SwiGLU expert MLP with official blockwise FP8.
+
+    Forward: grouped FP8 GEMM on fused ``w1`` (gate+up) and ``w2``, with
+    Sonic SwiGLU in between. Backward: FP8 dgrad/wgrad on both GEMMs
+    (activation backward stays BF16). Master ``w1``/``w2`` remain BF16.
+
+    ``concat_layout`` must match how ``w1`` interleaves its gate and up
+    halves, exactly as for the BF16 SonicMoE entry points: ``True`` for
+    ``[gate | up]`` (Megatron ``linear_fc1``), ``False`` for per-column
+    ``gate, up`` pairs (the FSDP expert slice). A mismatch silently computes
+    ``silu(up) * gate`` on shuffled columns instead of raising.
+    """
+    if fp8_dtype is None:
+        fp8_dtype = _default_fp8_dtype()
+    if hidden.numel() == 0:
+        return hidden.new_empty(hidden.shape[0], w2.shape[-1])
+    if w1.shape[-1] % 2 != 0:
+        raise ValueError(f"SwiGLU w1 last dim must be even, got {tuple(w1.shape)}")
+    return _GroupedFp8ExpertMlp.apply(
+        hidden,
+        w1,
+        w2,
+        group_sizes,
+        scaling_type,
+        fp8_dtype,
+        block_size,
+        concat_layout,
+    )

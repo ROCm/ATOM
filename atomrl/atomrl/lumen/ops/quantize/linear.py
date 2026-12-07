@@ -1003,14 +1003,57 @@ def _column_major(tensor):
     return tensor
 
 
+@functools.lru_cache(maxsize=1)
+def _blockscale_gemm_backend() -> str:
+    """gfx950 Gluon blockscale is faster than Triton on the Qwen QKV/proj shapes.
+
+    ``LUMEN_BLOCKSCALE_BACKEND=triton|gluon`` overrides the arch default.
+    """
+    override = os.environ.get("LUMEN_BLOCKSCALE_BACKEND", "")
+    if override:
+        if override not in ("triton", "gluon"):
+            raise ValueError(
+                f"LUMEN_BLOCKSCALE_BACKEND must be triton or gluon, got {override!r}"
+            )
+        return override
+    from aiter.ops.triton.utils._triton.arch_info import get_arch
+
+    return "gluon" if get_arch() == "gfx950" else "triton"
+
+
+@functools.lru_cache(maxsize=1)
+def _warn_gluon_blockscale_fallback(reason: str) -> None:
+    _logger.warning(
+        "Gluon blockscale GEMM failed to compile (%s); using the Triton kernel. "
+        "Set LUMEN_BLOCKSCALE_BACKEND=triton to skip the Gluon attempt.",
+        reason,
+    )
+
+
 def _gemm_blockscale_triton(a_fp8, w_fp8, scale_a, scale_w):
     from aiter.ops.triton.gemm.basic.gemm_a8w8_blockscale import gemm_a8w8_blockscale
 
+    backend = _blockscale_gemm_backend()
+    if backend == "gluon":
+        from triton.compiler.errors import CompilationError
+
+        try:
+            # The Gluon kernel assumes the weight's native row-major layout; the
+            # column-major copy below is only for the Triton kernel's N-axis bug.
+            return gemm_a8w8_blockscale(
+                a_fp8, w_fp8, scale_a, scale_w, backend=backend
+            )
+        except CompilationError as exc:
+            # Some AITER builds bake Gluon layouts for BLOCK_K=128 and fail to
+            # compile the config picked for other shapes. Runtime errors are
+            # not caught here.
+            _warn_gluon_blockscale_fallback(str(exc).strip().splitlines()[-1])
     return gemm_a8w8_blockscale(
         a_fp8,
         _column_major(w_fp8),
         scale_a,
         _column_major(scale_w),
+        backend="triton",
     )
 
 
@@ -1907,6 +1950,7 @@ class QuantizedLinearFunction(torch.autograd.Function):
             from aiter.ops.enum import QuantType
             from aiter.ops.quant import get_hip_quant
 
+            from atomrl.lumen.ops.quantize.fast_transpose import fast_transpose_fp8
             from atomrl.lumen.ops.quantize.gemm_primitives import _dequant_fp8_weight
             from atomrl.lumen.ops.quantize.ops import (
                 quant_fp8_blockwise_dual_axis_impl,
@@ -2021,10 +2065,8 @@ class QuantizedLinearFunction(torch.autograd.Function):
                         if _wt is not None:
                             w_t, w_s_t = _wt
                         else:
-                            w_t, w_s_t = (
-                                weight_data.t().contiguous(),
-                                weight_scale.t().contiguous(),
-                            )
+                            w_t = fast_transpose_fp8(weight_data)
+                            w_s_t = weight_scale.t().contiguous()
                     grad_input = gemm_blockscale(g_row, w_t, g_row_s, w_s_t)
                 except (AssertionError, RuntimeError) as e:
                     _logger.warning(
@@ -2054,8 +2096,8 @@ class QuantizedLinearFunction(torch.autograd.Function):
                         block_size,
                     )
                     return _gemm_blockscale_triton(
-                        g_col.t().contiguous(),  # (N_out, M) ∇Y^T
-                        x_col.t().contiguous(),  # (K_in,  M) X^T
+                        fast_transpose_fp8(g_col),  # (N_out, M) ∇Y^T
+                        fast_transpose_fp8(x_col),  # (K_in,  M) X^T
                         g_col_s.t().contiguous(),  # (N_out, M/128)
                         x_col_s.t().contiguous(),  # (K_in,  M/128)
                     )
@@ -2910,7 +2952,11 @@ class FP8StoredLinearFunction(torch.autograd.Function):
                     if _wt is not None:
                         w_t, w_s_t = _wt
                     else:
-                        w_t = weight_fp8.t().contiguous()
+                        from atomrl.lumen.ops.quantize.fast_transpose import (
+                            fast_transpose_fp8,
+                        )
+
+                        w_t = fast_transpose_fp8(weight_fp8)
                         w_s_t = weight_scale.t().contiguous()
                     g_row, g_row_s = get_hip_quant(QuantType.per_1x128)(
                         grad_flat,

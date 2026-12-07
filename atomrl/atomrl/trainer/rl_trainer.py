@@ -76,6 +76,24 @@ def _algo_num_generations(config: AtomRLConfig) -> int:
     return int(config.algorithm.grpo.num_generations)
 
 
+def _hf_metadata_dir(model_name: str, files: list[str]) -> Path:
+    """Local directory holding the config and tokenizer files of ``model_name``.
+
+    ``model_name`` may be a Hub repo id; the rollout engine reloads its config
+    from the weight-sync directory, so those files must be found locally.
+    """
+    path = Path(model_name)
+    if path.is_dir():
+        return path
+    try:
+        from huggingface_hub import snapshot_download
+
+        return Path(snapshot_download(repo_id=model_name, allow_patterns=files))
+    except (ImportError, OSError, ValueError) as exc:
+        logger.warning("Cannot resolve HF metadata for %s: %s", model_name, exc)
+        return path
+
+
 def _response_token_ids(
     sequence: torch.Tensor,
     attention_mask: torch.Tensor,
@@ -1386,14 +1404,15 @@ class RLTrainer:
         )
         export_meta = export_results[0]
 
-        orig = Path(self.config.policy.model_name)
-        for fname in [
+        metadata_files = [
             "config.json",
             "tokenizer_config.json",
             "tokenizer.json",
             "special_tokens_map.json",
             "generation_config.json",
-        ]:
+        ]
+        orig = _hf_metadata_dir(self.config.policy.model_name, metadata_files)
+        for fname in metadata_files:
             src = orig / fname
             if src.exists():
                 shutil.copy2(str(src), str(sync_dir / fname))
@@ -2272,8 +2291,7 @@ class RLTrainer:
                 json.dumps(index, indent=2)
             )
 
-            orig = Path(self.config.policy.model_name)
-            for fname in [
+            metadata_files = [
                 "config.json",
                 "tokenizer_config.json",
                 "tokenizer.json",
@@ -2281,7 +2299,9 @@ class RLTrainer:
                 "generation_config.json",
                 "vocab.json",
                 "merges.txt",
-            ]:
+            ]
+            orig = _hf_metadata_dir(self.config.policy.model_name, metadata_files)
+            for fname in metadata_files:
                 src = orig / fname
                 if src.exists():
                     shutil.copy2(str(src), str(sync_dir / fname))

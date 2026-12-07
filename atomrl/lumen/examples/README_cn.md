@@ -8,7 +8,7 @@
 
 MXFP4 跑在 gfx950（MI350 / MI355）。`run_qwen3_fsdp.sh` 遇到 `MODE=mxfp4` 会直接退出。
 
-超过 10B 的跑法，以及两机的 Qwen3-30B-A3B，不列在这里。Llama3.1 的真实数据预训练是 `examples/llama31/run_pretrain.sh`。细节见 [llama2](llama2/README.md)、[llama31](llama31/README.md)、[qwen3](qwen3/README.md)、[dsv4](dsv4/README.md)。
+超过 10B 的跑法，以及两机的 Qwen3-30B-A3B，不列在这里。Llama3.1 的真实数据预训练是 `examples/llama31/run_pretrain.sh`。细节见 [llama2](llama2/README.md)、[llama31](llama31/README.md)、[qwen3](qwen3/README.md)、[dsv4](dsv4/README.md)。单机 Qwen3-30B-A3B SonicMoE 的四个实验（Megatron 和 FSDP，BF16 和 FP8）见 [qwen3-30b-a3b](qwen3-30b-a3b/README.md)。
 
 ## Docker 环境
 
@@ -132,3 +132,22 @@ JSONL smoke 数据由 CI 确定性生成。每个容器都把当前 checkout 挂
 | 11 Qwen3-8B e4m3 blockwise2d FSDP LoRA | 720 ms | 1.90 | 1.91 |
 | 12 Qwen3-8B MXFP4 | 294 ms | 2.93 | 2.91 |
 | 13 Qwen3-8B MXFP4 FSDP2 LoRA | 570 ms | 1.90 | 1.91 |
+
+---
+
+## Qwen3-30B-A3B，单机，SonicMoE
+
+Qwen3-30B-A3B（128 experts，top-8），8×MI350X，TP=PP=CP=1，EP=8。Seq 4096，MBS 2，GBS 256，20 step，真实权重，FineWeb 样本。模型、序列长度和 batch 都和上表不同，不可直接比较。
+
+| 运行 | 精度 | 后端 | 步时中位数（step 11–20） | samples/s | 第 1 step lm loss / grad norm | 启动方式 |
+|---|---|---|---:|---:|---|---|
+| Megatron BF16 | BF16 | Megatron，SonicMoE FlyDSL | 8.486 s | 30.17 | 2.594373 / 6.609 | [§2](qwen3-30b-a3b/README.md#2-megatron-bf16) |
+| Megatron FP8 | blockwise2d | Megatron，SonicMoE Triton | 8.212 s | 31.17 | 2.594404 / 6.498 | [§3](qwen3-30b-a3b/README.md#3-megatron-fp8) |
+| FSDP BF16 | BF16 | FSDP2，SonicMoE | 10.143 s | 25.24 | 2.561523 / 6.727 | [§4](qwen3-30b-a3b/README.md#4-fsdp-bf16) |
+| FSDP FP8 | blockwise2d | FSDP2，SonicMoE Triton | 9.462 s | 27.06 | 2.562195 / 6.563 | [§5](qwen3-30b-a3b/README.md#5-fsdp-fp8) |
+
+原 runbook 的步时是 8.562 s、8.292 s、10.251 s、9.561 s。在这棵树上测得的第 1 step loss 与 runbook 一致到六位数字。步时噪声约 50–100 ms。
+
+这些步时是用旧的 `lumen/moe` AITER 分支（`79c1a41`）测的。现在代码在主线 AITER 可用时优先用主线；kernel benchmark 里主线在 BF16 上慢 6–9%，FP8 上慢约 23%，这四个运行还没有在主线上重测。见 [Mainline AITER status](qwen3-30b-a3b/README.md#mainline-aiter-status)。
+
+Megatron 运行需要转换好的 checkpoint：`/nobackup/checkpoints/Qwen3-30B-A3B-tp1-pp1-ep8`。BF16 的 Megatron 运行还需要 FlyDSL checkout（`FLYDSL_ROOT`）。下载和转换步骤见 [qwen3-30b-a3b §1](qwen3-30b-a3b/README.md#1-assets)。

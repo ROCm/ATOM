@@ -4,7 +4,7 @@
 
 """Qwen3-MoE train/infer consistency kernels (ATOMRL_CONSISTENT=1).
 
-Run inside the ATOM image: pytest tests/integration/atomrl/test_moe_consistency.py
+Run inside the ATOM image: pytest tests/integration/test_moe_consistency.py
 """
 
 from __future__ import annotations

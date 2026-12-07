@@ -4,7 +4,7 @@
 
 """Train/infer consistency (ATOMRL_CONSISTENT=1) helpers.
 
-Run inside the ATOM image: pytest tests/integration/atomrl/test_train_infer_consistency.py
+Run inside the ATOM image: pytest tests/integration/test_train_infer_consistency.py
 """
 
 from __future__ import annotations

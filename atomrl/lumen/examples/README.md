@@ -12,10 +12,14 @@ different settings and not comparable to this table.
 
 MXFP4 runs on gfx950 (MI350 / MI355). `run_qwen3_fsdp.sh` refuses `MODE=mxfp4`.
 
-Runs above 10B, and the two-node Qwen3-30B-A3B run, are not listed here. The
+Runs above 10B are not listed here, except the one-node Qwen3-30B-A3B runs in
+the last section. The two-node Qwen3-30B-A3B run is not listed. The
 Llama3.1 real-data pretrain is `examples/llama31/run_pretrain.sh`. Details are
 in [llama2](llama2/README.md), [llama31](llama31/README.md),
-[qwen3](qwen3/README.md), and [dsv4](dsv4/README.md).
+[qwen3](qwen3/README.md), and [dsv4](dsv4/README.md). The one-node
+Qwen3-30B-A3B SonicMoE runs (Megatron and FSDP, BF16 and FP8) are in the
+[Qwen3-30B-A3B section](#qwen3-30b-a3b-one-node-sonicmoe) below. Full launch
+commands and logs are in [qwen3-30b-a3b](qwen3-30b-a3b/README.md).
 
 ## Container setup
 
@@ -151,3 +155,34 @@ Step time is the median of steps 2–20.
 | 11 Qwen3-8B e4m3 blockwise2d FSDP LoRA | 720 ms | 1.90 | 1.91 |
 | 12 Qwen3-8B MXFP4 | 294 ms | 2.93 | 2.91 |
 | 13 Qwen3-8B MXFP4 FSDP2 LoRA | 570 ms | 1.90 | 1.91 |
+
+---
+
+## Qwen3-30B-A3B, one node, SonicMoE
+
+Qwen3-30B-A3B (128 experts, top-8) on 8× MI350X, TP=PP=CP=1, EP=8. Seq 4096,
+MBS 2, GBS 256, 20 steps, real weights on a FineWeb sample. These numbers are
+for a different model, sequence length, and batch than the table above, so do
+not compare them directly.
+
+| Run | Precision | Backend | Median step (steps 11–20) | samples/s | Step 1 lm loss / grad norm | Launch |
+|---|---|---|---:|---:|---|---|
+| Megatron BF16 | BF16 | Megatron, SonicMoE FlyDSL | 8.486 s | 30.17 | 2.594373 / 6.609 | [§2](qwen3-30b-a3b/README.md#2-megatron-bf16) |
+| Megatron FP8 | blockwise2d | Megatron, SonicMoE Triton | 8.212 s | 31.17 | 2.594404 / 6.498 | [§3](qwen3-30b-a3b/README.md#3-megatron-fp8) |
+| FSDP BF16 | BF16 | FSDP2, SonicMoE | 10.143 s | 25.24 | 2.561523 / 6.727 | [§4](qwen3-30b-a3b/README.md#4-fsdp-bf16) |
+| FSDP FP8 | blockwise2d | FSDP2, SonicMoE Triton | 9.462 s | 27.06 | 2.562195 / 6.563 | [§5](qwen3-30b-a3b/README.md#5-fsdp-fp8) |
+
+Reference step times from the original runbook: 8.562 s, 8.292 s, 10.251 s,
+and 9.561 s. Measured on this tree, the step-1 loss matches the runbook to six
+digits. Step-time noise is about 50–100 ms.
+
+These step times were measured with the older `lumen/moe` AITER branch
+(`79c1a41`). The code now uses mainline AITER when it is available. In a
+kernel benchmark mainline is 6–9% slower for BF16 and about 23% slower for FP8,
+and the four runs have not been remeasured on it. See
+[Mainline AITER status](qwen3-30b-a3b/README.md#mainline-aiter-status).
+
+The Megatron runs need the converted checkpoint at
+`/nobackup/checkpoints/Qwen3-30B-A3B-tp1-pp1-ep8`. The BF16 Megatron run also
+needs the FlyDSL checkout (`FLYDSL_ROOT`). The asset download and conversion
+steps are in [qwen3-30b-a3b §1](qwen3-30b-a3b/README.md#1-assets).

@@ -16,6 +16,7 @@ Model-specific code (batch construction, dataset providers, model-specific CLI
 arguments) remains in the per-model subpackages.
 """
 
+import inspect
 import os
 import warnings
 from collections.abc import Callable
@@ -92,6 +93,7 @@ _BACKEND_MAP = {
     "triton": ("aiter_triton", "aiter_triton_fp8"),
     "csrc": ("aiter_csrc", "aiter_csrc_fp8"),
     "asm": ("aiter_csrc", "aiter_asm_fp8"),
+    "opus": ("aiter_opus", "aiter_triton_fp8"),
 }
 
 
@@ -99,7 +101,7 @@ def resolve_attn_backend(backend: str, fp8_attn: str) -> str:
     """Derive the concrete ``aiter_*`` backend string from user-facing flags.
 
     Args:
-        backend: One of ``auto``, ``triton``, ``csrc``, ``asm``.
+        backend: One of ``auto``, ``triton``, ``csrc``, ``asm``, ``opus``.
         fp8_attn: One of ``none``, ``dpa``, ``mha``.
 
     Returns:
@@ -171,13 +173,51 @@ def _patch_cross_entropy():
     install_cross_entropy()
 
 
+def _apply_lumen_fused_rope(args, config) -> None:
+    """Make ``--lumen-fused-rope`` the only switch for Megatron rope fusion.
+
+    Rope fusion needs a kernel only TransformerEngine or Lumen's apex bridge
+    supplies, so it stays opt-in. ``get_model()`` may build the config before
+    the provider runs, so the flag is stamped onto that object as well as onto
+    the args ``core_transformer_config_from_args`` reads.
+    """
+    fused = getattr(args, "lumen_fused_rope", False)
+    args.apply_rope_fusion = fused
+    if config is not None and fused:
+        config.apply_rope_fusion = True
+    if fused:
+        print_rank_0("> Lumen fused RoPE enabled")
+
+
+def _legacy_grouped_gemm_kwargs(spec_fn, args) -> dict:
+    """Pass ``moe_use_legacy_grouped_gemm`` only to Megatron releases that take it."""
+    if "moe_use_legacy_grouped_gemm" not in inspect.signature(spec_fn).parameters:
+        return {}
+    return {
+        "moe_use_legacy_grouped_gemm": getattr(
+            args, "moe_use_legacy_grouped_gemm", False
+        )
+    }
+
+
+def _pg_collection_kwargs(pg_collection) -> dict:
+    """Forward an explicit process-group collection; None keeps GPTModel's default."""
+    return {} if pg_collection is None else {"pg_collection": pg_collection}
+
+
 # ---------------------------------------------------------------------------
 # Custom GPT builder that injects Lumen attention
 # ---------------------------------------------------------------------------
 
 
 def lumen_gpt_builder(
-    args, pre_process, post_process, vp_stage=None, config=None, model_name="GPT"
+    args,
+    pre_process,
+    post_process,
+    vp_stage=None,
+    config=None,
+    pg_collection=None,
+    model_name="GPT",
 ):
     """Build a GPTModel with Lumen attention replacing the default
     DotProductAttention in every layer.
@@ -196,6 +236,7 @@ def lumen_gpt_builder(
             post_process,
             vp_stage=vp_stage,
             config=config,
+            pg_collection=pg_collection,
             model_name=model_name,
         )
 
@@ -203,10 +244,7 @@ def lumen_gpt_builder(
 
     _override_te_args_for_lumen(args)
 
-    # Rope fusion needs a kernel only TransformerEngine or Lumen's apex bridge
-    # supplies, so it stays opt-in. Set on args because
-    # core_transformer_config_from_args reads it from there.
-    args.apply_rope_fusion = getattr(args, "lumen_fused_rope", False)
+    _apply_lumen_fused_rope(args, config)
 
     if config is None:
         config = core_transformer_config_from_args(args)
@@ -217,13 +255,13 @@ def lumen_gpt_builder(
     apply_config_build(config, args, tags={"lumen", "builder"})
 
     transformer_layer_spec = get_gpt_layer_local_spec(
-        args.num_experts,
-        args.moe_grouped_gemm,
-        args.qk_layernorm,
-        args.multi_latent_attention,
-        moe_use_legacy_grouped_gemm=args.moe_use_legacy_grouped_gemm,
-        normalization=args.normalization,
-        use_kitchen=config.use_kitchen,
+        getattr(args, "num_experts", None),
+        getattr(args, "moe_grouped_gemm", False),
+        getattr(args, "qk_layernorm", False),
+        getattr(args, "multi_latent_attention", False),
+        normalization=getattr(args, "normalization", "RMSNorm"),
+        use_kitchen=getattr(config, "use_kitchen", False),
+        **_legacy_grouped_gemm_kwargs(get_gpt_layer_local_spec, args),
     )
 
     apply_model_build(
@@ -248,6 +286,7 @@ def lumen_gpt_builder(
         rotary_base=args.rotary_base,
         rope_scaling=args.use_rope_scaling,
         vp_stage=vp_stage,
+        **_pg_collection_kwargs(pg_collection),
     )
 
     apply_model_build(
@@ -261,7 +300,13 @@ def lumen_gpt_builder(
 
 
 def lumen_gpt_builder_with_spec(
-    args, pre_process, post_process, vp_stage=None, config=None, model_name="GPT"
+    args,
+    pre_process,
+    post_process,
+    vp_stage=None,
+    config=None,
+    pg_collection=None,
+    model_name="GPT",
 ):
     """Build a GPTModel using the Lumen spec provider.
 
@@ -281,8 +326,9 @@ def lumen_gpt_builder_with_spec(
 
     _override_te_args_for_lumen(args)
 
+    _apply_lumen_fused_rope(args, config)
+
     if config is None:
-        args.apply_rope_fusion = getattr(args, "lumen_fused_rope", False)
         config = core_transformer_config_from_args(args)
         apply_config_build(config, args, tags={"lumen", "builder"})
 
@@ -300,10 +346,10 @@ def lumen_gpt_builder_with_spec(
             moe_grouped_gemm=getattr(args, "moe_grouped_gemm", False),
             qk_layernorm=getattr(args, "qk_layernorm", False),
             multi_latent_attention=getattr(args, "multi_latent_attention", False),
-            moe_use_legacy_grouped_gemm=getattr(
-                args, "moe_use_legacy_grouped_gemm", False
-            ),
             use_kitchen=getattr(config, "use_kitchen", False),
+            **_legacy_grouped_gemm_kwargs(
+                get_gpt_layer_with_transformer_engine_spec, args
+            ),
         )
     finally:
         if _orig_te_spec is not None:
@@ -341,6 +387,7 @@ def lumen_gpt_builder_with_spec(
         rotary_base=args.rotary_base,
         rope_scaling=args.use_rope_scaling,
         vp_stage=vp_stage,
+        **_pg_collection_kwargs(pg_collection),
     )
 
     apply_model_build(
@@ -455,6 +502,7 @@ def _enable_quantization_for_parallel_linear(
         LumenColumnParallelLinear,
         LumenRowParallelLinear,
     )
+    from atomrl.lumen.modules.sonic_moe import SonicMoEExperts
 
     if fp8_dtype is None:
         from atomrl.lumen.quantize.config import _get_float8_e4m3
@@ -506,6 +554,7 @@ def _enable_quantization_for_parallel_linear(
                 LumenRowParallelLinear,
                 LumenLayerNormLinear,
                 LumenGroupedLinear,
+                SonicMoEExperts,
             ),
         ):
             if bf16_prefixes and is_under_bf16_prefix(name, bf16_prefixes):
@@ -901,6 +950,16 @@ def get_cpu_offload_context(args):
     return lumen_cpu_offload_context(enabled=enabled)
 
 
+def _has_megatron_parallel_linear(model) -> bool:
+    """True if *model* holds Megatron's own Column/RowParallelLinear modules."""
+    from atomrl.lumen.quantize import _get_megatron_linear_types
+
+    linear_types = _get_megatron_linear_types()
+    return bool(linear_types) and any(
+        isinstance(module, linear_types) for module in model.modules()
+    )
+
+
 def make_lumen_model_provider(
     model_builder: Callable,
     *,
@@ -926,16 +985,19 @@ def make_lumen_model_provider(
         config=None,
         pg_collection=None,
     ):
-        # pg_collection is accepted but not forwarded: Megatron's get_model
-        # defaults it to ProcessGroupCollection.use_mpu_process_groups(), which is
-        # the same set GPTModel derives from parallel_state when given None.
         import os
         from dataclasses import replace as _replace
 
         from atomrl.lumen.config import LumenConfig
 
         args = get_args()
-        model = model_builder(args, pre_process, post_process, vp_stage, config=config)
+        builder_parameters = inspect.signature(model_builder).parameters
+        builder_kwargs = {"vp_stage": vp_stage}
+        if "config" in builder_parameters:
+            builder_kwargs["config"] = config
+        if "pg_collection" in builder_parameters:
+            builder_kwargs["pg_collection"] = pg_collection
+        model = model_builder(args, pre_process, post_process, **builder_kwargs)
 
         # 1. Megatron LoRA (not PEFT — stays separate)
         if getattr(args, "lora_rank", 0) > 0:
@@ -953,9 +1015,15 @@ def make_lumen_model_provider(
         # a partially quantized model -- norms patched, params wrapped, GEMMs
         # untouched -- and reported nothing, so the run looked like a working
         # FP8/FP4 run and trained in BF16. Fail before anything is patched.
+        #
+        # The local-spec path (no --lumen-linear) keeps Megatron's own
+        # Column/RowParallelLinear, which ``quant.enable`` does wrap; only a
+        # model with neither kind of linear is silently BF16.
         if (
-            getattr(args, "linear_fp8", False) or getattr(args, "linear_fp4", False)
-        ) and not getattr(args, "lumen_linear", False):
+            (getattr(args, "linear_fp8", False) or getattr(args, "linear_fp4", False))
+            and not getattr(args, "lumen_linear", False)
+            and not _has_megatron_parallel_linear(model)
+        ):
             _flag = (
                 "--linear-fp4" if getattr(args, "linear_fp4", False) else "--linear-fp8"
             )
@@ -1144,6 +1212,7 @@ def _run_warmup_eval_pass(model, args):
 
 _val_loss_ema: float | None = None
 _early_stop_logged = False
+_parity_loss_index = 0
 
 
 def loss_func(loss_mask: torch.Tensor, output_tensor: torch.Tensor, model=None):
@@ -1152,11 +1221,21 @@ def loss_func(loss_mask: torch.Tensor, output_tensor: torch.Tensor, model=None):
     previous per-step, per-rank training-loss EMA stop caused a DP desync
     (one rank crossed the threshold on its local loss and exited the train
     loop while others continued -> mismatched collectives -> NCCL deadlock)."""
+    global _parity_loss_index
     losses = output_tensor.view(-1).float()
     loss_mask = loss_mask.view(-1).float()
     loss = torch.sum(losses * loss_mask)
     num_tokens = loss_mask.sum().clone().detach().to(torch.int)
     reporting = torch.cat([loss.clone().detach().view(1), num_tokens.view(1)])
+    if os.environ.get("QWEN_PARITY_LOG_LOCAL_LOSS", "0") == "1":
+        rank = torch.distributed.get_rank() if torch.distributed.is_initialized() else 0
+        local_mean = loss.detach() / num_tokens.clamp_min(1)
+        print(
+            f"Qwen parity local loss: rank={rank} call={_parity_loss_index} "
+            f"lm_loss={local_mean.item():.9f}",
+            flush=True,
+        )
+        _parity_loss_index += 1
     return loss, num_tokens, {"lm loss": reporting}
 
 
@@ -1179,7 +1258,9 @@ def make_forward_step(
         zero_last_loss_mask: Forwarded to :func:`_get_synthetic_batch`.
     """
 
-    def forward_step(data_iterator, model: GPTModel):
+    def forward_step(
+        data_iterator, model: GPTModel, return_schedule_plan: bool = False
+    ):
         global _warmup_step_counter, _warmup_completed
 
         args = get_args()
@@ -1237,14 +1318,29 @@ def make_forward_step(
                 )
         timers("batch-generator").stop()
 
-        with stimer, get_cpu_offload_context(args):
-            output_tensor = model(
-                tokens,
-                position_ids,
-                attention_mask,
-                labels=labels,
-                loss_mask=loss_mask,
-            )
+        if return_schedule_plan:
+            if not getattr(args, "overlap_moe_expert_parallel_comm", False):
+                raise ValueError(
+                    "overlap_moe_expert_parallel_comm must be enabled to return "
+                    "the schedule plan"
+                )
+            with stimer:
+                output_tensor = model.build_schedule_plan(
+                    tokens,
+                    position_ids,
+                    attention_mask,
+                    labels=labels,
+                    loss_mask=loss_mask,
+                )
+        else:
+            with stimer, get_cpu_offload_context(args):
+                output_tensor = model(
+                    tokens,
+                    position_ids,
+                    attention_mask,
+                    labels=labels,
+                    loss_mask=loss_mask,
+                )
 
         return output_tensor, partial(loss_fn, loss_mask, model=model)
 

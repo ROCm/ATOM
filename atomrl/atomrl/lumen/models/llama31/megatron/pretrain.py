@@ -35,6 +35,8 @@ Example::
     )
 """
 
+import os
+
 import torch
 from megatron.core import tensor_parallel
 from megatron.training import get_args, get_tokenizer, print_rank_0
@@ -60,6 +62,8 @@ from atomrl.lumen.models.megatron import (  # noqa: F401  # Compatibility re-exp
 from atomrl.lumen.models.megatron import lumen_gpt_builder as _lumen_gpt_builder_generic
 from atomrl.lumen.models.utils import safe_add_argument
 from atomrl.lumen.patches.builders import apply_args_patches
+
+_PARITY_BATCH_INDEX = 0
 
 __all__ = [
     "PretrainTextDataset",
@@ -177,6 +181,7 @@ def train_valid_test_datasets_provider(train_val_test_num_samples):
 
 def get_batch(data_iterator, vp_stage=None):
     """Generate a batch for pretraining (standard LM, all tokens contribute)."""
+    global _PARITY_BATCH_INDEX
     if not is_first_or_last_pipeline_stage(vp_stage):
         return None, None, None, None, None
 
@@ -191,6 +196,22 @@ def get_batch(data_iterator, vp_stage=None):
 
     tokens = data_b["input_ids"].contiguous()
     labels = data_b["labels"].contiguous()
+    dump_dir = os.environ.get("QWEN_PARITY_DUMP_DIR")
+    if dump_dir:
+        rank = torch.distributed.get_rank() if torch.distributed.is_initialized() else 0
+        dump_path = os.path.join(
+            dump_dir, f"megatron-batch{_PARITY_BATCH_INDEX}-rank{rank}.pt"
+        )
+        if not os.path.exists(dump_path):
+            os.makedirs(dump_dir, exist_ok=True)
+            torch.save(
+                {
+                    "input_ids": tokens.detach().cpu(),
+                    "labels": labels.detach().cpu(),
+                },
+                dump_path,
+            )
+        _PARITY_BATCH_INDEX += 1
 
     tokenizer = get_tokenizer()
     if hasattr(tokenizer, "_tokenizer") and hasattr(

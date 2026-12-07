@@ -25,17 +25,27 @@ from operator import mul
 import torch
 import torch.distributed as dist
 import triton
-from aiter.ops.triton._triton_kernels.cross_entropy import (
-    _ce_fused_loss_grad_kernel,
-    _ce_local_softmax_stats_kernel,
-)
-from aiter.ops.triton.cross_entropy import (
-    cross_entropy_backward,
-)
-from aiter.ops.triton.cross_entropy import cross_entropy_forward as _aiter_ce_forward
-from aiter.ops.triton.cross_entropy import (
-    cross_entropy_forward_chunked as _aiter_ce_forward_chunked,
-)
+
+try:
+    from aiter.ops.triton._triton_kernels.cross_entropy import (
+        _ce_fused_loss_grad_kernel,
+        _ce_local_softmax_stats_kernel,
+    )
+    from aiter.ops.triton.cross_entropy import (
+        cross_entropy_backward,
+    )
+    from aiter.ops.triton.cross_entropy import (
+        cross_entropy_forward as _aiter_ce_forward,
+    )
+    from aiter.ops.triton.cross_entropy import (
+        cross_entropy_forward_chunked as _aiter_ce_forward_chunked,
+    )
+except ImportError as _exc:
+    # Older AITER builds lack these kernels. Importing this module must still
+    # work there because atomrl.lumen.modules re-exports it unconditionally.
+    _AITER_CE_IMPORT_ERROR: ImportError | None = _exc
+else:
+    _AITER_CE_IMPORT_ERROR = None
 
 __all__ = ["parallel_cross_entropy"]
 
@@ -307,6 +317,11 @@ class _ParallelCrossEntropy(torch.autograd.Function):
         use_sdma=False,
         chunk_rows=0,
     ):
+        if _AITER_CE_IMPORT_ERROR is not None:
+            raise ImportError(
+                "Lumen cross-entropy needs AITER's fused cross-entropy kernels, "
+                "which this AITER build does not provide"
+            ) from _AITER_CE_IMPORT_ERROR
         # AITER Triton kernels only check stride(-1) == 1 before using
         # stride(-2) as the row stride.  A transposed-but-last-dim-contiguous
         # tensor (e.g. from .transpose(0,1)) can have a huge stride(-2) that
