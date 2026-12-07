@@ -169,28 +169,63 @@ def test_sp_token_graphs_are_bucketed_by_step_rows(monkeypatch, load, model_runn
     model.model.__dict__["_token_graph"].release_graphs()
 
 
-@pytest.mark.parametrize("peer", ["get_dp_group", "get_tp_group", "get_pcp_group"])
-def test_memory_guard_skips_a_bucket_any_peer_cannot_fit(
-    monkeypatch, model_runner, peer
+@pytest.mark.parametrize("prefill", [False, True])
+@pytest.mark.parametrize("axis", ["tp", "dp", "pcp"])
+def test_token_buckets_match_on_peers_with_different_free_memory(
+    monkeypatch, model_runner, prefill, axis
 ):
-    # A rank with ample free memory must still skip the bucket a peer skips,
-    # or the peers' captured collectives pair mismatched buckets.
-    for name in ("get_dp_group", "get_tp_group", "get_pcp_group"):
-        group = SimpleNamespace(world_size=4 if name == peer else 1, cpu_group=name)
-        monkeypatch.setattr(model_runner, name, lambda group=group: group)
-    monkeypatch.setattr(torch.cuda, "mem_get_info", lambda: (40 << 30, 80 << 30))
-    reduced = []
+    free_bytes = [40 << 30, 7 << 30]
+    for name in ("tp", "dp", "pcp"):
+        size = len(free_bytes) if name == axis else 1
+        group = SimpleNamespace(
+            world_size=size, ranks=list(range(size)), cpu_group=name
+        )
+        monkeypatch.setattr(
+            model_runner, f"get_{name}_group", lambda group=group: group
+        )
+    runner = SimpleNamespace(
+        rank=0,
+        config=SimpleNamespace(
+            parallel_config=SimpleNamespace(
+                data_parallel_size=2 if axis == "dp" else 1
+            ),
+            hf_config=SimpleNamespace(hidden_size=6144),
+        ),
+    )
+    reductions = []
 
-    def all_reduce(free, op, group):
-        # group_min reduces negated values with MAX.
-        assert op == torch.distributed.ReduceOp.MAX
-        assert free.item() == -(40 << 30)
-        reduced.append(group)
-        free.fill_(-(5 << 30))
+    def group_min(free, group):
+        reductions.append(group)
+        return min(free, free_bytes[1 - runner.rank])
 
-    monkeypatch.setattr(torch.distributed, "all_reduce", all_reduce)
-    from atom.model_engine.recapture import RunnerRecapture
+    monkeypatch.setattr(model_runner, "group_min", group_min)
+    monkeypatch.setattr(
+        torch.cuda, "mem_get_info", lambda: (free_bytes[runner.rank], 80 << 30)
+    )
+    kept = []
+    for rank in range(2):
+        runner.rank = rank
+        kept.append(
+            [
+                size
+                for size in (1024, 512, 256)
+                if not model_runner.ModelRunner._skip_token_bucket(
+                    runner, size, prefill=prefill
+                )
+            ]
+        )
 
+    assert kept == [[512, 256], [512, 256]]
+    assert reductions == [axis] * 6
+
+
+def test_simulated_tp_on_one_gpu_uses_local_memory(monkeypatch, model_runner):
+    for name in ("tp", "dp", "pcp"):
+        group = SimpleNamespace(world_size=8 if name == "tp" else 1, ranks=[0])
+        monkeypatch.setattr(
+            model_runner, f"get_{name}_group", lambda group=group: group
+        )
+    monkeypatch.setattr(torch.cuda, "mem_get_info", lambda: (7 << 30, 80 << 30))
     runner = SimpleNamespace(
         rank=0,
         _recapture=RunnerRecapture(),
@@ -201,5 +236,6 @@ def test_memory_guard_skips_a_bucket_any_peer_cannot_fit(
             hf_config=SimpleNamespace(hidden_size=6144),
         ),
     )
-    assert model_runner.ModelRunner._skip_token_bucket(runner, 1024)
-    assert reduced == [peer]
+    skip = model_runner.ModelRunner._skip_token_bucket
+    assert skip(runner, 1024, prefill=True)
+    assert not skip(runner, 512, prefill=True)

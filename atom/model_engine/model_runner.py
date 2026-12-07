@@ -5395,10 +5395,7 @@ class ModelRunner:
     def _skip_token_bucket(self, running_tokens: int, *, prefill: bool = False) -> bool:
         """Whether to skip recording a token bucket of ``running_tokens`` rows.
 
-        Two guards (the decision must be identical on every rank,
-        else the ranks' capture loops record different buckets and a recorded
-        collective couples mismatched running_tokens -> "batch_id_per_q_token
-        len < T"):
+        Ranks that share a captured collective must record the same buckets.
 
         1. DP+spec hard cap: big bs*q buckets never run under DP but bloat the
            pool and don't overlap comm, so cap at ATOM_TOKEN_GRAPH_DP_MAX_TOKENS.
@@ -5406,8 +5403,8 @@ class ModelRunner:
            fit in free GPU memory (adapts to GPU size / config, no hardcoded
            cap). DP amplifies the retained per-token footprint (MoE all_gather
            ~dp_size x tokens); scale the slope by dp**0.6 to match
-           _estimate_cudagraph_overhead. Even after a successful wake, TP
-           peers can have different amounts of memory left for capture.
+           _estimate_cudagraph_overhead. Use the least free memory across TP,
+           DP and PCP peers.
         """
         dp_size = self.config.parallel_config.data_parallel_size
         if not prefill and dp_size > 1 and hasattr(self, "drafter"):
@@ -5430,10 +5427,10 @@ class ModelRunner:
         if dp_size > 1:
             slope *= float(dp_size) ** 0.6
         free = torch.cuda.mem_get_info()[0]
-        self._recapture.voter.vote()
-        for group in (get_dp_group(), get_tp_group(), get_pcp_group()):
-            if group.world_size > 1:
-                free = self._recapture.min_free_bytes(free, group.cpu_group)
+        for group in (get_tp_group(), get_dp_group(), get_pcp_group()):
+            # Simulated TP changes world_size but keeps the physical ranks.
+            if len(group.ranks) > 1:
+                free = group_min(free, group.cpu_group)
         need = slope * running_tokens * 1.25 + (4 << 30)
         skip = self._recapture.agree_skip_bucket((free >> 30) < (int(need) >> 30))
         if skip:
