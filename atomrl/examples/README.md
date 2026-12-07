@@ -140,7 +140,7 @@ pass yet.
       <td></td>
     </tr>
     <tr>
-      <td rowspan="8"><a href="GRPOPerf/README.md">GRPOPerf</a></td>
+      <td rowspan="8"><a href="GRPOPerf/README.md">GRPOPerf</a><br>(<a href="GRPOPerf/report/report.en.md">report</a>)</td>
       <td>B1: Qwen3-30B-A3B on-policy, Megatron EP8 + colocated ATOM</td>
       <td><code>grpoperf-qwen3moe-onpolicy-2node</code> (B1)</td>
       <td>2×8 MI355X</td>

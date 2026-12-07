@@ -1,0 +1,96 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1600" height="900" viewBox="0 0 1600 900" font-family="DejaVu Sans, Verdana, sans-serif">
+<rect x="0" y="0" width="1600" height="900" fill="#ffffff"/>
+<text x="60.0" y="58.0" font-size="30" fill="#1a1a1a" text-anchor="start" font-weight="bold">Step time against NeMo-RL's published GB200 figures (lower is better)</text>
+<text x="60.0" y="92.0" font-size="18" fill="#555555" text-anchor="start">Seconds per GRPO step, steps 3-8 of 10-step runs; same samples per step and maximum length as NeMo-RL.</text>
+<rect x="60.0" y="117.0" width="22.0" height="18.0" fill="#c8102e"/>
+<text x="90.0" y="132.0" font-size="17" fill="#1a1a1a" text-anchor="start">AtomRL on MI355X (measured)</text>
+<rect x="392.3" y="117.0" width="22.0" height="18.0" fill="#8a8d8f"/>
+<text x="422.3" y="132.0" font-size="17" fill="#1a1a1a" text-anchor="start">NeMo-RL v0.8 on GB200 (published)</text>
+<line x1="110.0" y1="700.0" x2="1555.0" y2="700.0" stroke="#8c8c8c" stroke-width="1.5"/>
+<text x="100.0" y="705.0" font-size="15" fill="#6e6e6e" text-anchor="end">0</text>
+<line x1="110.0" y1="643.3" x2="1555.0" y2="643.3" stroke="#e6e6e6" stroke-width="1"/>
+<text x="100.0" y="648.3" font-size="15" fill="#6e6e6e" text-anchor="end">50</text>
+<line x1="110.0" y1="586.7" x2="1555.0" y2="586.7" stroke="#e6e6e6" stroke-width="1"/>
+<text x="100.0" y="591.7" font-size="15" fill="#6e6e6e" text-anchor="end">100</text>
+<line x1="110.0" y1="530.0" x2="1555.0" y2="530.0" stroke="#e6e6e6" stroke-width="1"/>
+<text x="100.0" y="535.0" font-size="15" fill="#6e6e6e" text-anchor="end">150</text>
+<line x1="110.0" y1="473.3" x2="1555.0" y2="473.3" stroke="#e6e6e6" stroke-width="1"/>
+<text x="100.0" y="478.3" font-size="15" fill="#6e6e6e" text-anchor="end">200</text>
+<line x1="110.0" y1="416.7" x2="1555.0" y2="416.7" stroke="#e6e6e6" stroke-width="1"/>
+<text x="100.0" y="421.7" font-size="15" fill="#6e6e6e" text-anchor="end">250</text>
+<line x1="110.0" y1="360.0" x2="1555.0" y2="360.0" stroke="#e6e6e6" stroke-width="1"/>
+<text x="100.0" y="365.0" font-size="15" fill="#6e6e6e" text-anchor="end">300</text>
+<line x1="110.0" y1="303.3" x2="1555.0" y2="303.3" stroke="#e6e6e6" stroke-width="1"/>
+<text x="100.0" y="308.3" font-size="15" fill="#6e6e6e" text-anchor="end">350</text>
+<line x1="110.0" y1="246.7" x2="1555.0" y2="246.7" stroke="#e6e6e6" stroke-width="1"/>
+<text x="100.0" y="251.7" font-size="15" fill="#6e6e6e" text-anchor="end">400</text>
+<line x1="110.0" y1="190.0" x2="1555.0" y2="190.0" stroke="#e6e6e6" stroke-width="1"/>
+<text x="100.0" y="195.0" font-size="15" fill="#6e6e6e" text-anchor="end">450</text>
+<rect x="149.1" y="525.1" width="48.6" height="174.9" fill="#c8102e"/>
+<text x="173.4" y="518.1" font-size="15" fill="#1a1a1a" text-anchor="middle">154.3</text>
+<rect x="201.7" y="519.8" width="48.6" height="180.2" fill="#8a8d8f"/>
+<text x="226.0" y="512.8" font-size="15" fill="#1a1a1a" text-anchor="middle">159</text>
+<text x="199.7" y="728.0" font-size="15" fill="#1a1a1a" text-anchor="middle" font-weight="bold">30B-A3B</text>
+<text x="199.7" y="750.0" font-size="15" fill="#1a1a1a" text-anchor="middle">on-policy</text>
+<text x="199.7" y="772.0" font-size="14" fill="#6e6e6e" text-anchor="middle">BF16 gen, 16 GPUs</text>
+<rect x="308.6" y="549.5" width="48.6" height="150.5" fill="#c8102e"/>
+<text x="332.9" y="542.5" font-size="15" fill="#1a1a1a" text-anchor="middle">132.8</text>
+<rect x="361.2" y="464.3" width="48.6" height="235.7" fill="#8a8d8f"/>
+<text x="385.5" y="457.3" font-size="15" fill="#1a1a1a" text-anchor="middle">208</text>
+<text x="359.2" y="728.0" font-size="15" fill="#1a1a1a" text-anchor="middle" font-weight="bold">30B-A3B</text>
+<text x="359.2" y="750.0" font-size="15" fill="#1a1a1a" text-anchor="middle">1-step off</text>
+<text x="359.2" y="772.0" font-size="14" fill="#6e6e6e" text-anchor="middle">BF16 gen, 16 GPUs</text>
+<rect x="468.0" y="410.9" width="48.6" height="289.1" fill="#c8102e"/>
+<text x="492.3" y="403.9" font-size="15" fill="#1a1a1a" text-anchor="middle">255.1</text>
+<rect x="520.6" y="392.9" width="48.6" height="307.1" fill="#8a8d8f"/>
+<text x="544.9" y="385.9" font-size="15" fill="#1a1a1a" text-anchor="middle">271</text>
+<text x="518.6" y="728.0" font-size="15" fill="#1a1a1a" text-anchor="middle" font-weight="bold">32B</text>
+<text x="518.6" y="750.0" font-size="15" fill="#1a1a1a" text-anchor="middle">on-policy</text>
+<text x="518.6" y="772.0" font-size="14" fill="#6e6e6e" text-anchor="middle">BF16 gen, 16 GPUs</text>
+<rect x="627.4" y="553.8" width="48.6" height="146.2" fill="#c8102e"/>
+<text x="651.7" y="546.8" font-size="15" fill="#1a1a1a" text-anchor="middle">129.0</text>
+<rect x="680.1" y="540.2" width="48.6" height="159.8" fill="#8a8d8f"/>
+<text x="704.4" y="533.2" font-size="15" fill="#1a1a1a" text-anchor="middle">141</text>
+<text x="678.1" y="728.0" font-size="15" fill="#1a1a1a" text-anchor="middle" font-weight="bold">32B</text>
+<text x="678.1" y="750.0" font-size="15" fill="#1a1a1a" text-anchor="middle">1-step off</text>
+<text x="678.1" y="772.0" font-size="14" fill="#6e6e6e" text-anchor="middle">BF16 gen, 32 GPUs</text>
+<rect x="786.9" y="416.9" width="48.6" height="283.1" fill="#c8102e"/>
+<text x="811.2" y="409.9" font-size="15" fill="#1a1a1a" text-anchor="middle">249.8</text>
+<rect x="839.5" y="322.6" width="48.6" height="377.4" fill="#8a8d8f"/>
+<text x="863.8" y="315.6" font-size="15" fill="#1a1a1a" text-anchor="middle">333</text>
+<text x="837.5" y="728.0" font-size="15" fill="#1a1a1a" text-anchor="middle" font-weight="bold">235B-A22B</text>
+<text x="837.5" y="750.0" font-size="15" fill="#1a1a1a" text-anchor="middle">on-policy</text>
+<text x="837.5" y="772.0" font-size="14" fill="#6e6e6e" text-anchor="middle">BF16 gen, 64 GPUs</text>
+<rect x="946.3" y="535.8" width="48.6" height="164.2" fill="#c8102e"/>
+<text x="970.6" y="528.8" font-size="15" fill="#1a1a1a" text-anchor="middle">144.9</text>
+<rect x="998.9" y="437.1" width="48.6" height="262.9" fill="#8a8d8f"/>
+<text x="1023.3" y="430.1" font-size="15" fill="#1a1a1a" text-anchor="middle">232</text>
+<text x="996.9" y="728.0" font-size="15" fill="#1a1a1a" text-anchor="middle" font-weight="bold">30B-A3B</text>
+<text x="996.9" y="750.0" font-size="15" fill="#1a1a1a" text-anchor="middle">1-step off</text>
+<text x="996.9" y="772.0" font-size="14" fill="#6e6e6e" text-anchor="middle">MXFP8 gen, 16 GPUs</text>
+<rect x="1105.8" y="432.4" width="48.6" height="267.6" fill="#c8102e"/>
+<text x="1130.1" y="425.4" font-size="15" fill="#1a1a1a" text-anchor="middle">236.1</text>
+<rect x="1158.4" y="411.0" width="48.6" height="289.0" fill="#8a8d8f"/>
+<text x="1182.7" y="404.0" font-size="15" fill="#1a1a1a" text-anchor="middle">255</text>
+<text x="1156.4" y="728.0" font-size="15" fill="#1a1a1a" text-anchor="middle" font-weight="bold">32B</text>
+<text x="1156.4" y="750.0" font-size="15" fill="#1a1a1a" text-anchor="middle">on-policy</text>
+<text x="1156.4" y="772.0" font-size="14" fill="#6e6e6e" text-anchor="middle">MXFP8 gen, 16 GPUs</text>
+<rect x="1265.2" y="554.9" width="48.6" height="145.1" fill="#c8102e"/>
+<text x="1289.5" y="547.9" font-size="15" fill="#1a1a1a" text-anchor="middle">128.0</text>
+<rect x="1317.8" y="539.1" width="48.6" height="160.9" fill="#8a8d8f"/>
+<text x="1342.1" y="532.1" font-size="15" fill="#1a1a1a" text-anchor="middle">142</text>
+<text x="1315.8" y="728.0" font-size="15" fill="#1a1a1a" text-anchor="middle" font-weight="bold">32B</text>
+<text x="1315.8" y="750.0" font-size="15" fill="#1a1a1a" text-anchor="middle">1-step off</text>
+<text x="1315.8" y="772.0" font-size="14" fill="#6e6e6e" text-anchor="middle">MXFP8 gen, 32 GPUs</text>
+<rect x="1424.7" y="376.8" width="48.6" height="323.2" fill="#c8102e"/>
+<text x="1449.0" y="369.8" font-size="15" fill="#1a1a1a" text-anchor="middle">285.2</text>
+<rect x="1477.3" y="254.6" width="48.6" height="445.4" fill="#8a8d8f"/>
+<text x="1501.6" y="247.6" font-size="15" fill="#1a1a1a" text-anchor="middle">393</text>
+<text x="1475.3" y="728.0" font-size="15" fill="#1a1a1a" text-anchor="middle" font-weight="bold">235B-A22B</text>
+<text x="1475.3" y="750.0" font-size="15" fill="#1a1a1a" text-anchor="middle">on-policy</text>
+<text x="1475.3" y="772.0" font-size="14" fill="#6e6e6e" text-anchor="middle">MXFP8 gen, 64 GPUs</text>
+<text x="60.0" y="800.0" font-size="14" fill="#6e6e6e" text-anchor="start">Tokens per step depend on response lengths, which differ between runs; compare throughput (tokens/s/GPU) for the normalized view.</text>
+<text x="60.0" y="822.0" font-size="14" fill="#6e6e6e" text-anchor="start">235B BF16: generation at TP4, 2 of 2 runs pass. 235B MXFP8: 2 of 3 passed, one with a single-step spike. 30B 1-step off: mostly</text>
+<text x="60.0" y="844.0" font-size="14" fill="#6e6e6e" text-anchor="start">from the training/generation GPU split (our analysis). 32B: level-B kernel changes. Models are Qwen3-30B-A3B, Qwen3-32B and Qwen3-235B-A22B.</text>
+<text x="60.0" y="866.0" font-size="14" fill="#6e6e6e" text-anchor="start">Source: AtomRL final measurement (December 2026); NeMo-RL v0.8 performance summary (GB200, published).</text>
+</svg>

@@ -1,0 +1,56 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1600" height="900" viewBox="0 0 1600 900" font-family="DejaVu Sans, Verdana, sans-serif">
+<rect x="0" y="0" width="1600" height="900" fill="#ffffff"/>
+<text x="60.0" y="58.0" font-size="30" fill="#1a1a1a" text-anchor="start" font-weight="bold">Qwen3-235B-A22B on 64 GPUs: every run's throughput and gate result</text>
+<text x="60.0" y="92.0" font-size="18" fill="#555555" text-anchor="start">Filled = passed NeMo-RL's gate (median and last step of token_mult_prob_error &lt; 1.1) and counted; hollow = failed, not counted.</text>
+<line x1="110.0" y1="650.0" x2="1555.0" y2="650.0" stroke="#e6e6e6" stroke-width="1"/>
+<text x="100.0" y="655.0" font-size="15" fill="#6e6e6e" text-anchor="end">100</text>
+<line x1="110.0" y1="573.3" x2="1555.0" y2="573.3" stroke="#e6e6e6" stroke-width="1"/>
+<text x="100.0" y="578.3" font-size="15" fill="#6e6e6e" text-anchor="end">120</text>
+<line x1="110.0" y1="496.7" x2="1555.0" y2="496.7" stroke="#e6e6e6" stroke-width="1"/>
+<text x="100.0" y="501.7" font-size="15" fill="#6e6e6e" text-anchor="end">140</text>
+<line x1="110.0" y1="420.0" x2="1555.0" y2="420.0" stroke="#e6e6e6" stroke-width="1"/>
+<text x="100.0" y="425.0" font-size="15" fill="#6e6e6e" text-anchor="end">160</text>
+<line x1="110.0" y1="343.3" x2="1555.0" y2="343.3" stroke="#e6e6e6" stroke-width="1"/>
+<text x="100.0" y="348.3" font-size="15" fill="#6e6e6e" text-anchor="end">180</text>
+<line x1="110.0" y1="266.7" x2="1555.0" y2="266.7" stroke="#e6e6e6" stroke-width="1"/>
+<text x="100.0" y="271.7" font-size="15" fill="#6e6e6e" text-anchor="end">200</text>
+<line x1="110.0" y1="190.0" x2="1555.0" y2="190.0" stroke="#e6e6e6" stroke-width="1"/>
+<text x="100.0" y="195.0" font-size="15" fill="#6e6e6e" text-anchor="end">220</text>
+<text x="110.0" y="172.0" font-size="15" fill="#6e6e6e" text-anchor="start">tokens/s/GPU</text>
+<text x="470.0" y="712.0" font-size="17" fill="#1a1a1a" text-anchor="middle" font-weight="bold">Colocated, BF16 generation (Table 1)</text>
+<text x="470.0" y="736.0" font-size="15" fill="#6e6e6e" text-anchor="middle">64 GPUs train and generate, generation TP4; table value 179 = mean of r1 and probe</text>
+<line x1="140.0" y1="492.8" x2="800.0" y2="492.8" stroke="#8a8d8f" stroke-width="2.5" stroke-dasharray="10,7"/>
+<text x="800.0" y="514.8" font-size="15" fill="#555555" text-anchor="end">NeMo-RL GB200 BF16: 141</text>
+<circle cx="305.0" cy="349.5" r="11.0" fill="#c8102e"/>
+<text x="305.0" y="385.5" font-size="15" fill="#1a1a1a" text-anchor="middle" font-weight="bold">r1: 178.4</text>
+<text x="305.0" y="405.5" font-size="13" fill="#6e6e6e" text-anchor="middle">median 1.065</text>
+<text x="305.0" y="422.5" font-size="13" fill="#6e6e6e" text-anchor="middle">max 62.752</text>
+<text x="305.0" y="439.5" font-size="13" fill="#6e6e6e" text-anchor="middle">steps &gt;= 1.1: 3 of 10</text>
+<circle cx="635.0" cy="345.2" r="11.0" fill="#c8102e"/>
+<text x="635.0" y="381.2" font-size="15" fill="#1a1a1a" text-anchor="middle" font-weight="bold">probe: 179.5</text>
+<text x="635.0" y="401.2" font-size="13" fill="#6e6e6e" text-anchor="middle">median 1.066</text>
+<text x="635.0" y="418.2" font-size="13" fill="#6e6e6e" text-anchor="middle">max 1.194</text>
+<text x="635.0" y="435.2" font-size="13" fill="#6e6e6e" text-anchor="middle">steps &gt;= 1.1: 2 of 10</text>
+<text x="1210.0" y="712.0" font-size="17" fill="#1a1a1a" text-anchor="middle" font-weight="bold">Separated, MXFP8 generation (Table 4)</text>
+<text x="1210.0" y="736.0" font-size="15" fill="#6e6e6e" text-anchor="middle">48 GPUs train, 16 generate; table value 156 = mean of r2 and r3</text>
+<line x1="880.0" y1="565.7" x2="1540.0" y2="565.7" stroke="#8a8d8f" stroke-width="2.5" stroke-dasharray="10,7"/>
+<text x="1540.0" y="587.7" font-size="15" fill="#555555" text-anchor="end">NeMo-RL GB200 MXFP8: 122</text>
+<circle cx="990.0" cy="435.3" r="9.2" fill="#ffffff" stroke="#c8102e" stroke-width="3.5"/>
+<text x="990.0" y="471.3" font-size="15" fill="#1a1a1a" text-anchor="middle" font-weight="bold">r1: 156.0</text>
+<text x="990.0" y="491.3" font-size="13" fill="#6e6e6e" text-anchor="middle">median 1.098</text>
+<text x="990.0" y="508.3" font-size="13" fill="#6e6e6e" text-anchor="middle">max 1.4e6</text>
+<text x="990.0" y="525.3" font-size="13" fill="#6e6e6e" text-anchor="middle">steps &gt;= 1.1: 5 of 10</text>
+<circle cx="1210.0" cy="433.4" r="11.0" fill="#c8102e"/>
+<text x="1210.0" y="469.4" font-size="15" fill="#1a1a1a" text-anchor="middle" font-weight="bold">r2: 156.5</text>
+<text x="1210.0" y="489.4" font-size="13" fill="#6e6e6e" text-anchor="middle">median 1.086</text>
+<text x="1210.0" y="506.4" font-size="13" fill="#6e6e6e" text-anchor="middle">max 1.07e9</text>
+<text x="1210.0" y="523.4" font-size="13" fill="#6e6e6e" text-anchor="middle">steps &gt;= 1.1: 4 of 10</text>
+<circle cx="1430.0" cy="435.7" r="11.0" fill="#c8102e"/>
+<text x="1430.0" y="471.7" font-size="15" fill="#1a1a1a" text-anchor="middle" font-weight="bold">r3: 155.9</text>
+<text x="1430.0" y="491.7" font-size="13" fill="#6e6e6e" text-anchor="middle">median 1.080</text>
+<text x="1430.0" y="508.7" font-size="13" fill="#6e6e6e" text-anchor="middle">max 1.276</text>
+<text x="1430.0" y="525.7" font-size="13" fill="#6e6e6e" text-anchor="middle">steps &gt;= 1.1: 3 of 10</text>
+<text x="60.0" y="836.0" font-size="15" fill="#6e6e6e" text-anchor="start">Not plotted: the same colocated layout with generation at TP8 ran at 193-196 in five runs but passed the gate in 1 of 5 (21 of 40 steps at or above 1.1).</text>
+<text x="60.0" y="859.0" font-size="15" fill="#6e6e6e" text-anchor="start">"max" is the run's largest single-step token_mult_prob_error. Separated MXFP8 (generation TP8): 12 of 30 steps at or above 1.1.</text>
+<text x="60.0" y="882.0" font-size="15" fill="#6e6e6e" text-anchor="start">Source: AtomRL final measurement (December 2026); NeMo-RL v0.8 performance summary (GB200, published).</text>
+</svg>

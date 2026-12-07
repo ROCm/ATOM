@@ -4,6 +4,11 @@ The eight cases of [NeMo-RL v0.8's performance summary](https://docs.nvidia.com/
 run with AtomRL (Megatron native training, ATOM rollout) on 2 x 8 MI355X, with the
 metrics recomputed by NeMo-RL's formula. [中文](README_cn.md)
 
+**Report.** The final measurement against NeMo-RL on GB200, with all four precision tables
+(Qwen3-8B to Qwen3-235B-A22B on 8 to 64 GPUs), the method, the limits and the charts, is in
+[report/report.en.md](report/report.en.md) ([中文](report/report.zh.md)). The Results below are
+this example's first measurement, before the speedups the report includes.
+
 ## Examples
 
 | Alias | `run.sh` id | Model | Policy | Training | Rollout | Hosts |
