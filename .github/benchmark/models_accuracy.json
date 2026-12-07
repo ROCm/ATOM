@@ -231,6 +231,7 @@
     "test_level": "nightly",
     "accuracy_threshold": 0.94,
     "accuracy_timeout_minutes": 45,
+    "output_length_check": true,
     "accuracy_baseline": 0.95,
     "accuracy_baseline_model": "moonshotai/Kimi-K3",
     "_baseline_note": "Kimi-K3 (kimi_linear KDA+MLA, MXFP4 MoE) native ATOM FP8 kv-cache, TP8 (GSM8K 3-shot flexible-extract). Baseline 0.95; threshold 0.94 leaves ~1pp headroom. Refresh after the first CI run."
@@ -272,6 +273,7 @@
     "test_level": "pr",
     "accuracy_threshold": 0.96,
     "accuracy_timeout_minutes": 45,
+    "output_length_check": true,
     "accuracy_baseline": 0.97,
     "accuracy_baseline_model": "moonshotai/Kimi-K3.1-Pro",
     "_baseline_note": "Kimi-K3.1-Pro, TP8 DCP8, BF16 MLA KV, FP8 index cache, mono decode on, at the server's default compilation level and graph mode. Measured GSM8K 5-shot flexible-extract 0.9765 / 0.9757 on MI355X with the recipes/Kimi-K3.1.md launch (which also pins level 0, FULL graphs, 2048 batched tokens, 0.85 memory and AITER_CUSTOM_AR_MAX_SIZE); CI runs 3-shot at the defaults, so baseline 0.97 and threshold 0.96 until the first CI run reports its own value."
