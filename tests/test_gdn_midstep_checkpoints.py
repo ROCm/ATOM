@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2024-2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2024-2026 ATOM Project Contributors
 
 """Midstep state checkpoints on a grid coarser than the hash block, and on PAGE.
 
@@ -16,6 +17,7 @@ import random
 from types import SimpleNamespace
 
 import pytest
+from conftest import gpu_stack_import
 from test_state_checkpoint import (
     BLOCK,
     DEFAULT_STATE_RUNTIME,
@@ -502,9 +504,7 @@ class TestPagedMidstep:
         assert coord._max_ops_per_batch == 21
 
     def test_the_runner_stages_the_same_budget(self, monkeypatch):
-        backends = pytest.importorskip(
-            "atom.model_ops.attentions.backends", reason="needs aiter and torch"
-        )
+        backends = gpu_stack_import("atom.model_ops.attentions.backends")
         sized = []
         monkeypatch.setattr(
             backends, "DescriptorStaging", lambda n, device: sized.append(n)

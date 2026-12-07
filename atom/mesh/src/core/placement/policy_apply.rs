@@ -34,7 +34,7 @@ pub async fn apply_policy(
     let (idx, decision) = policy.select_with_decision(candidates, &info).await;
     let selected = idx.map(|idx| candidates[idx].clone());
     // The planner passes the candidates of one pool.
-    let pool = candidates[0].worker_type().as_metric_label();
+    let pool = candidates[0].worker_type().as_str();
     record_decision(pool, policy.name(), selected.as_ref(), decision);
     let worker = selected.ok_or(PlacementError::PolicyReturnedNone)?;
     let load_reservation = decision

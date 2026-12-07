@@ -6,7 +6,7 @@ use axum::response::Response;
 use http::HeaderMap;
 use tracing::error;
 
-use super::engine::{DispatchContext, Dispatcher, GrpcEngine};
+use super::engine::{DispatchContext, Dispatcher, GrpcEngine, PlanLoads};
 use crate::{
     app_context::AppContext,
     core::{
@@ -16,7 +16,7 @@ use crate::{
             traits::PdPlanner,
             types::{PlacementError, PlacementPlan, Protocol, RequestDescriptor},
         },
-        AttachedBody, WorkerLoadGuard, WorkerRegistry, UNKNOWN_MODEL_ID,
+        WorkerRegistry, UNKNOWN_MODEL_ID,
     },
     observability::metrics::{bool_to_static_str, metrics_labels, MeshMetrics},
     policies::PolicyRegistry,
@@ -131,27 +131,46 @@ impl Pipeline {
             worker_registry,
             policy_registry,
             metrics_labels::BACKEND_REGULAR,
+            false,
         )
     }
 
+    /// With `prefill_on_decode_rank`, decode is planned first and its prefill on its DP
+    /// rank (`DefaultPlanner::with_prefill_on_decode_rank`), as `AtomPairs` maps it.
     pub fn new_pd(
         worker_registry: Arc<WorkerRegistry>,
         policy_registry: Arc<PolicyRegistry>,
+        prefill_on_decode_rank: bool,
     ) -> Self {
-        Self::with_label(worker_registry, policy_registry, metrics_labels::BACKEND_PD)
+        Self::with_label(
+            worker_registry,
+            policy_registry,
+            metrics_labels::BACKEND_PD,
+            prefill_on_decode_rank,
+        )
+    }
+
+    /// Dispatches through `engine`, which the router built from its config.
+    pub(crate) fn with_engine(self, engine: GrpcEngine) -> Self {
+        Self {
+            engine: Arc::new(engine),
+            ..self
+        }
     }
 
     fn with_label(
         worker_registry: Arc<WorkerRegistry>,
         policy_registry: Arc<PolicyRegistry>,
         backend_label: &'static str,
+        prefill_on_decode_rank: bool,
     ) -> Self {
-        let planner: Arc<dyn PdPlanner> = Arc::new(DefaultPlanner::new(
+        let planner = DefaultPlanner::new(
             Arc::new(WorkerRegistryAdapter::new(worker_registry)),
             Arc::new(PolicyRegistryAdapter::new(policy_registry)),
-        ));
+        )
+        .with_prefill_on_decode_rank(prefill_on_decode_rank);
         Self {
-            planner,
+            planner: Arc::new(planner),
             engine: Arc::new(GrpcEngine::new()),
             backend_label,
             atom_output: None,
@@ -207,10 +226,15 @@ impl Pipeline {
             Ok(p) => p,
             Err(e) => return self.record_chat_err(&model, start, e),
         };
-        let guards = make_load_guards(&mut placement, resp_ctx.headers.as_ref());
+        let loads = PlanLoads::adopt(&mut placement, resp_ctx.headers.as_ref());
         let stream = match self
             .engine
-            .dispatch(&placement, &mut payload, DispatchContext::of(&resp_ctx))
+            .dispatch(
+                &placement,
+                loads,
+                &mut payload,
+                DispatchContext::of(&resp_ctx),
+            )
             .await
         {
             Ok(s) => s,
@@ -223,7 +247,6 @@ impl Pipeline {
         } else {
             render::chat_aggregator::process(stream, resp_ctx).await
         };
-        let response = AttachedBody::wrap_response(response, guards);
 
         MeshMetrics::record_router_duration(
             metrics_labels::ROUTER_GRPC,
@@ -267,10 +290,15 @@ impl Pipeline {
             Ok(p) => p,
             Err(e) => return self.record_generate_err(&model_for_metric, start, e),
         };
-        let guards = make_load_guards(&mut placement, resp_ctx.headers.as_ref());
+        let loads = PlanLoads::adopt(&mut placement, resp_ctx.headers.as_ref());
         let stream = match self
             .engine
-            .dispatch(&placement, &mut payload, DispatchContext::of(&resp_ctx))
+            .dispatch(
+                &placement,
+                loads,
+                &mut payload,
+                DispatchContext::of(&resp_ctx),
+            )
             .await
         {
             Ok(s) => s,
@@ -283,7 +311,6 @@ impl Pipeline {
         } else {
             render::generate_aggregator::process(stream, resp_ctx).await
         };
-        let response = AttachedBody::wrap_response(response, guards);
 
         MeshMetrics::record_router_duration(
             metrics_labels::ROUTER_GRPC,
@@ -312,10 +339,15 @@ impl Pipeline {
 
         let (mut payload, resp_ctx) = prepare::prepare_chat(req, headers, model_id, &components)?;
         let mut placement = self.plan_for(&payload, &resp_ctx).await?;
-        let _guards = make_load_guards(&mut placement, resp_ctx.headers.as_ref());
+        let loads = PlanLoads::adopt(&mut placement, resp_ctx.headers.as_ref());
         let stream = self
             .engine
-            .dispatch(&placement, &mut payload, DispatchContext::of(&resp_ctx))
+            .dispatch(
+                &placement,
+                loads,
+                &mut payload,
+                DispatchContext::of(&resp_ctx),
+            )
             .await
             .map_err(Response::from)?;
 
@@ -371,27 +403,6 @@ impl Pipeline {
             error_type_from_status(resp.status()),
         );
         resp
-    }
-}
-
-fn make_load_guards(plan: &mut PlacementPlan, headers: Option<&HeaderMap>) -> Vec<WorkerLoadGuard> {
-    match plan {
-        PlacementPlan::Single { worker, .. } => {
-            vec![WorkerLoadGuard::new(worker.clone(), headers)]
-        }
-        PlacementPlan::Pair {
-            prefill,
-            decode,
-            decode_load,
-            ..
-        } => {
-            let prefill_guard = WorkerLoadGuard::new(prefill.clone(), headers);
-            let decode_guard = match decode_load.take() {
-                Some(reservation) => WorkerLoadGuard::adopt(reservation),
-                None => WorkerLoadGuard::new(decode.clone(), headers),
-            };
-            vec![prefill_guard, decode_guard]
-        }
     }
 }
 

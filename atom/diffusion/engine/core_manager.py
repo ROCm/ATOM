@@ -125,15 +125,17 @@ class DiffusionCoreManager:
         deadline = time.monotonic() + self.ready_timeout_s
         while pending:
             remaining = deadline - time.monotonic()
-            if remaining <= 0:
-                raise TimeoutError(
-                    f"ranks {sorted(pending)} did not become ready within "
-                    f"{self.ready_timeout_s:.0f}s"
-                )
+            # Past the deadline the get no longer waits, but an output already
+            # queued is still taken; only an empty queue is a timeout.
             try:
-                output = self.outputs.get(timeout=min(remaining, 5.0))
+                output = self.outputs.get(timeout=max(0.0, min(remaining, 5.0)))
             except queue.Empty:
                 self._assert_workers_alive()
+                if remaining <= 0:
+                    raise TimeoutError(
+                        f"ranks {sorted(pending)} did not become ready within "
+                        f"{self.ready_timeout_s:.0f}s"
+                    ) from None
                 continue
             if output.type is OutputType.READY:
                 pending.discard(output.rank)

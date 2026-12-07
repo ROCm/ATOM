@@ -8,6 +8,7 @@ pub mod worker_client_cache;
 
 pub(crate) mod pd_stream_merge;
 
+use std::collections::VecDeque;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::task::{Context, Poll};
@@ -17,7 +18,7 @@ use futures::Stream;
 use http::HeaderMap;
 
 use crate::core::placement::PlacementPlan;
-use crate::core::{worker::RuntimeType, Worker};
+use crate::core::{LoadReservation, Worker, WorkerLoadGuard};
 use crate::routers::grpc::engine::proto_stream_wrapper::{
     ProtoGenerateRequest, ProtoResponseVariant, ProtoStream,
 };
@@ -49,11 +50,167 @@ impl<'a> DispatchContext<'a> {
     }
 }
 
+/// A plan's loads, taken when it is placed, as `ReservedPair` takes them over HTTP: each
+/// worker's, the plan's prefill tokens charged to the worker that prefills. Dispatch hands
+/// each to the part it covers, which releases it as that part ends.
+pub(crate) enum PlanLoads {
+    Single(WorkerLoadGuard),
+    Pair {
+        prefill: WorkerLoadGuard,
+        decode: WorkerLoadGuard,
+    },
+}
+
+impl PlanLoads {
+    pub(crate) fn reserve(plan: &PlacementPlan, headers: Option<&HeaderMap>) -> Self {
+        Self::reserve_with(plan, None, headers)
+    }
+
+    /// As `reserve`, adopting the decode reservation `least_load` took at selection
+    /// instead of charging decode again.
+    pub(crate) fn adopt(plan: &mut PlacementPlan, headers: Option<&HeaderMap>) -> Self {
+        let decode_load = match plan {
+            PlacementPlan::Pair { decode_load, .. } => decode_load.take(),
+            PlacementPlan::Single { .. } => None,
+        };
+        Self::reserve_with(plan, decode_load, headers)
+    }
+
+    fn reserve_with(
+        plan: &PlacementPlan,
+        decode_load: Option<LoadReservation>,
+        headers: Option<&HeaderMap>,
+    ) -> Self {
+        let load = |worker: &Arc<dyn Worker>, taken: Option<LoadReservation>| match taken {
+            Some(reservation) => WorkerLoadGuard::adopt(reservation),
+            None => WorkerLoadGuard::new(worker.clone(), headers),
+        };
+        match plan {
+            PlacementPlan::Single {
+                worker,
+                prefill_tokens,
+                ..
+            } => Self::Single(load(worker, None).with_prefill_tokens(*prefill_tokens)),
+            PlacementPlan::Pair {
+                prefill,
+                decode,
+                prefill_tokens,
+                ..
+            } => Self::Pair {
+                prefill: load(prefill, None).with_prefill_tokens(*prefill_tokens),
+                decode: load(decode, decode_load),
+            },
+        }
+    }
+
+    /// P's load, for P's leg, and the loads left.
+    fn take_prefill(self) -> (Option<WorkerLoadGuard>, Self) {
+        match self {
+            Self::Pair { prefill, decode } => (Some(prefill), Self::Single(decode)),
+            single => (None, single),
+        }
+    }
+
+    /// `handle`, holding these loads until it drops; their prefill charges end at its
+    /// first output, as HTTP's proxy body ends them at its first frame.
+    pub(crate) fn held_by(self, handle: TokenHandle) -> TokenHandle {
+        let loads = match self {
+            Self::Single(load) => vec![load],
+            Self::Pair { prefill, decode } => vec![prefill, decode],
+        };
+        TokenHandle::new(HoldingLoads { handle, loads })
+    }
+}
+
+/// A dual dispatch's prefill leg, holding P's load until P ends (its Complete, an error
+/// or its close), as HTTP's dual dispatch drops it when P answers.
+struct PrefillLeg {
+    handle: TokenHandle,
+    load: Option<WorkerLoadGuard>,
+    /// What `drain` read before the merge reads the leg.
+    read: VecDeque<Result<TokenChunk, EngineError>>,
+}
+
+impl PrefillLeg {
+    fn new(handle: TokenHandle, load: Option<WorkerLoadGuard>) -> Self {
+        Self {
+            handle,
+            load,
+            read: VecDeque::new(),
+        }
+    }
+
+    fn poll_handle(
+        &mut self,
+        cx: &mut Context<'_>,
+    ) -> Poll<Option<Result<TokenChunk, EngineError>>> {
+        let item = Pin::new(&mut self.handle).poll_next(cx);
+        if let Poll::Ready(None | Some(Err(_)) | Some(Ok(TokenChunk::Complete { .. }))) = &item {
+            self.load = None;
+        }
+        item
+    }
+
+    /// Reads P until it ends, keeping what it gives for the merge.
+    async fn drain(&mut self) {
+        while self.load.is_some() {
+            match std::future::poll_fn(|cx| self.poll_handle(cx)).await {
+                Some(item) => self.read.push_back(item),
+                None => break,
+            }
+        }
+    }
+}
+
+impl Stream for PrefillLeg {
+    type Item = Result<TokenChunk, EngineError>;
+
+    fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+        match self.read.pop_front() {
+            Some(item) => Poll::Ready(Some(item)),
+            None => self.poll_handle(cx),
+        }
+    }
+}
+
+impl TokenSource for PrefillLeg {
+    fn mark_completed(&mut self) {
+        self.handle.mark_completed();
+    }
+}
+
+struct HoldingLoads {
+    handle: TokenHandle,
+    loads: Vec<WorkerLoadGuard>,
+}
+
+impl Stream for HoldingLoads {
+    type Item = Result<TokenChunk, EngineError>;
+
+    fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+        let item = Pin::new(&mut self.handle).poll_next(cx);
+        if let Poll::Ready(Some(Ok(_))) = &item {
+            self.loads
+                .iter_mut()
+                .for_each(WorkerLoadGuard::release_prefill);
+        }
+        item
+    }
+}
+
+impl TokenSource for HoldingLoads {
+    fn mark_completed(&mut self) {
+        self.handle.mark_completed();
+    }
+}
+
 #[async_trait]
 pub(crate) trait Dispatcher: Send + Sync {
+    /// Runs `placement`, its `loads` reserved, releasing each as its part ends.
     async fn dispatch(
         &self,
         placement: &PlacementPlan,
+        loads: PlanLoads,
         payload: &mut GenerationPayload,
         ctx: DispatchContext<'_>,
     ) -> Result<TokenHandle, EngineError>;
@@ -64,28 +221,77 @@ impl Dispatcher for GrpcEngine {
     async fn dispatch(
         &self,
         placement: &PlacementPlan,
+        loads: PlanLoads,
         payload: &mut GenerationPayload,
         ctx: DispatchContext<'_>,
     ) -> Result<TokenHandle, EngineError> {
-        GrpcEngine::dispatch(self, placement, payload, ctx).await
+        GrpcEngine::dispatch(self, placement, loads, payload, ctx).await
     }
 }
 
 #[derive(Clone, Default)]
-pub struct GrpcEngine {}
+pub struct GrpcEngine {
+    /// Runs ATOM pairs; without it, an ATOM pair fails.
+    atom_pairs: Option<Arc<atom::pair::AtomPairs>>,
+    /// How each ATOM request is sent, alone or as a pair's leg.
+    atom_calls: atom::AtomCalls,
+}
 
 impl GrpcEngine {
     pub fn new() -> Self {
-        Self {}
+        Self::default()
     }
 
-    pub async fn dispatch(
+    /// Runs ATOM pairs through `pairs`, SGLang and vLLM pairs through the dual dispatch.
+    pub(crate) fn with_atom_pairs(pairs: atom::pair::AtomPairs) -> Self {
+        Self {
+            atom_pairs: Some(Arc::new(pairs)),
+            ..Self::default()
+        }
+    }
+
+    /// With `workers`, an ATOM request goes over its instance's Session rather than a
+    /// Generate call of its own, but one sampling `n` above 1; a Session is released once
+    /// none of its instance's workers is in `workers`.
+    pub(crate) fn with_atom_session(
+        self,
+        workers: Option<Arc<crate::core::WorkerRegistry>>,
+    ) -> Self {
+        let atom_calls = match workers {
+            Some(workers) => {
+                let sessions = atom::session::AtomSessions::releasing_removed(workers);
+                atom::AtomCalls::Session(Arc::new(sessions))
+            }
+            None => atom::AtomCalls::Generate,
+        };
+        Self { atom_calls, ..self }
+    }
+
+    pub(crate) async fn dispatch(
         &self,
         placement: &PlacementPlan,
+        loads: PlanLoads,
         payload: &mut GenerationPayload,
         ctx: DispatchContext<'_>,
     ) -> Result<TokenHandle, EngineError> {
-        match placement {
+        let atom_pair = atom::pair::atom_pair(placement);
+        let loads = match (&self.atom_pairs, atom_pair, loads) {
+            (
+                Some(pairs),
+                Some([prefill, decode]),
+                PlanLoads::Pair {
+                    prefill: p,
+                    decode: d,
+                },
+            ) => {
+                return pairs
+                    .dispatch(&self.atom_calls, prefill, decode, [p, d], payload, ctx)
+                    .await;
+            }
+            (_, _, loads) => loads,
+        };
+        let (prefill_load, loads) = loads.take_prefill();
+        let handle = match placement {
             PlacementPlan::Single { worker, .. } => {
                 self.dispatch_one(worker, payload, ProtoErrorRole::Worker, ctx)
                     .await
@@ -93,12 +299,16 @@ impl GrpcEngine {
             PlacementPlan::Pair {
                 prefill, decode, ..
             } => {
-                // Both legs would run one GenerateRequest whole: ATOM's P/D is another flow.
-                let is_atom = |w: &Arc<dyn Worker>| w.metadata().runtime_type == RuntimeType::Atom;
-                if is_atom(prefill) || is_atom(decode) {
-                    return Err(EngineError::RequestBuildFailed(
-                        "P/D over gRPC is not supported for ATOM workers".into(),
-                    ));
+                // ATOM pairs run through `AtomPairs`; here both legs would run one request whole.
+                if prefill.is_atom() || decode.is_atom() {
+                    let runtime = |worker: &Arc<dyn Worker>| worker.metadata().runtime_type.clone();
+                    return Err(EngineError::RequestBuildFailed(format!(
+                        "P/D over gRPC cannot pair {} prefill {} with {} decode {}",
+                        runtime(prefill),
+                        prefill.url(),
+                        runtime(decode),
+                        decode.url()
+                    )));
                 }
                 payload.pd_metadata = Some(PdMetadata {
                     bootstrap_host: prefill.bootstrap_host().to_string(),
@@ -106,11 +316,27 @@ impl GrpcEngine {
                     bootstrap_room: (rand::random::<u32>() & (i32::MAX as u32)) as i32,
                 });
                 let payload_ref: &GenerationPayload = payload;
-                let (prefill_result, decode_result) = tokio::join!(
-                    self.dispatch_one(prefill, payload_ref, ProtoErrorRole::Prefill, ctx),
-                    self.dispatch_one(decode, payload_ref, ProtoErrorRole::Decode, ctx),
-                );
-                let prefill_stream = prefill_result?;
+                let decode_opened = tokio::sync::Notify::new();
+                let prefill_leg = async {
+                    let role = ProtoErrorRole::Prefill;
+                    let handle = self.dispatch_one(prefill, payload_ref, role, ctx).await?;
+                    let mut leg = PrefillLeg::new(handle, prefill_load);
+                    // D's call may open only with its first token: read P meanwhile, so
+                    // P's load ends with P.
+                    tokio::select! {
+                        () = leg.drain() => {}
+                        () = decode_opened.notified() => {}
+                    }
+                    Ok::<_, EngineError>(leg)
+                };
+                let decode_call = async {
+                    let role = ProtoErrorRole::Decode;
+                    let stream = self.dispatch_one(decode, payload_ref, role, ctx).await;
+                    decode_opened.notify_one();
+                    stream
+                };
+                let (prefill_result, decode_result) = tokio::join!(prefill_leg, decode_call);
+                let prefill_stream = TokenHandle::new(prefill_result?);
                 let decode_stream = decode_result?;
                 Ok(merge_pd_streams(
                     prefill_stream,
@@ -118,7 +344,8 @@ impl GrpcEngine {
                     payload.logprob.input_logprobs,
                 ))
             }
-        }
+        }?;
+        Ok(loads.held_by(handle))
     }
 
     async fn dispatch_one(
@@ -141,7 +368,9 @@ impl GrpcEngine {
             }
             GrpcClient::Atom(atom_client) => {
                 let request = atom::request::generate_request(payload, worker.as_ref(), ctx)?;
-                let stream = atom::stream::AtomStream::open(atom_client, request).await?;
+                let streamed = request.stream;
+                let responses = self.atom_calls.start(worker, atom_client, request).await?;
+                let stream = atom::stream::AtomStream::start(responses, streamed).await?;
                 return Ok(TokenHandle::new(stream));
             }
         };

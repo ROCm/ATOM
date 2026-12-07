@@ -15,7 +15,6 @@ weight loading, tensor parallelism, AITER kernels, KV cache integration, MTP
 spec decode, torch.compile, server) land in PR2-PR6.
 """
 
-import json
 import logging
 import math
 import os
@@ -66,7 +65,7 @@ from atom.distributed.pcp_utils import (
     pcp_round_robin_split,
 )
 from atom.model_loader.loader import WeightsMapper
-from atom.model_loader.weight_utils import local_model_dir
+from atom.model_loader.weight_utils import local_model_dir, safetensors_weight_map
 
 # Side-effect import: registers `torch.ops.aiter.maybe_dual_stream_forward`
 # (shared with deepseek_v2) and `torch.ops.aiter.indexer_score_topk` (V4-only).
@@ -582,14 +581,11 @@ def _wo_a_is_bf16_on_disk(model_path):
     model_path = local_model_dir(model_path)
     if not model_path or not os.path.isdir(model_path):
         return False
-    idx_path = os.path.join(model_path, "model.safetensors.index.json")
-    if not os.path.isfile(idx_path):
-        return False
+    # The shard index, or the shard headers of a snapshot that lacks it:
+    # answering "no" there would build FP8+scale params for a BF16 wo_a.
     try:
-        with open(idx_path) as f:
-            idx = json.load(f)
-        wmap = idx.get("weight_map", {})
-    except Exception:  # noqa: BLE001 -- a probe: any unreadable index means "no"
+        wmap = safetensors_weight_map(model_path)
+    except Exception:  # noqa: BLE001 -- a probe: an unreadable checkpoint means "no"
         return False
     probe = "layers.0.attn.wo_a.weight"
     if probe not in wmap:
@@ -1686,7 +1682,7 @@ class Indexer(nn.Module):
             )
         if self._layout == MFMA:
             return IndexCache(self.kv_cache, self.kv_scale, self.kv_cache.size(2), MFMA)
-        # The row-group readers' packed-dword scale contract (N_PHYS == 1)
+        # The mqa_rowgroup readers' packed-dword scale contract (N_PHYS == 1)
         # holds at 64 rows a block only: fail loudly on any other.
         assert self.kv_cache.size(3) == 64, (
             f"FP4 indexer requires 64 CSA rows per block, got "

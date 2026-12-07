@@ -384,6 +384,8 @@ Index order in the vacant half is not a fairness choice. Allocating lowest-first
 
 **Two ways to keep one.** How a group reaches the index is the backend's `StateTransfer`, declared by `AttentionMetadataBuilder.state_transfer()`, and it decides *where* that backend may checkpoint.
 
+The builder that declares the state, its transfer and its image bytes is the target's attention backend, or a draft's when the draft holds the state: MiniMax-M3.1's DSpark window under `--dspark-config` `draft_window_state` (`AttentionMetadataBuilder.state_owner`, read through `ModelRunner.state_builder`).
+
 After pool sizing, the runner combines that capability with the optional `PagedStateCheckpointSpec` in one validated `StateRuntime`. COPY requires a spec with the same versioned layout id; FORK and NONE forbid one. The nested runtime wire payload is reconstructed once in `EngineCore` and passed explicitly through the scheduler to `BlockManager`, so neither `Config` nor downstream constructors can observe an invalid transfer/spec combination.
 
 *Fork* (`StateTransfer.fork(n)`, GDN). At a rung the request hands its group to the index and takes a fresh one; for exactly one forward it then reads the handed-over group and writes the new one (`non_spec_state_indices_in_tensor` / `non_spec_state_indices_tensor`). A checkpointed group is never written again, which is what makes it safe to share. Resuming is the same move in reverse. The cost is that the *next* forward is bound: it has to leave the replacement self-contained, which takes `n` committed tokens.
@@ -947,8 +949,15 @@ maximum valid context. The remaining histories stay short, bounding logical
 KV work instead of multiplying the context limit by maximum concurrency.
 Both sweeps retain the full scheduled token and sequence shapes; the persistent
 decode logits workspace is already included in the memory baseline.
-DSpark covers both full-width verification and q=1, retaining the full draft
-width in both cases. Allocator caches are retained across the sampled shapes.
+Mixed DSpark shapes cover both full-width verification and q=1, retaining the
+full draft width in both cases. With multiple DP ranks, both sweeps also run a
+DP-unified pure decode batch on every rank. This covers the DP-sharded LM head and its
+collective buffers when the head's own eligibility checks pass: native mode,
+head TP size 1, a sharded `ATOM_DP_LM_HEAD_MODE`, and a vocabulary divisible
+by a DP group larger than one. Enabling DPA alone does not select that head.
+The decode request count is bounded by both the sequence limit and the per-engine
+`max_num_batched_tokens` divided by the full verification width (K+1 with DSpark,
+1 without speculation). Allocator caches are retained across the sampled shapes.
 
 Old history can share a read-only zero page during this allocation profile;
 current writes use private pages and state slots. Temporary KV bindings are
@@ -960,3 +969,15 @@ once, without increasing graph-pool estimates. The sweep returns its peak
 and non-PyTorch usage to a single final KV budget calculation. There is no fixed
 5% mixed reserve. The sampled peak is configuration-dependent; it does not
 prove that every future allocator fragmentation pattern is bounded.
+
+With multiple DP ranks, warmup also forwards a maximum schedulable pure decode
+batch before KV sizing, even with mixed disabled. Dummy decode does not access
+the serving KV pool or recurrent state: GDN/KDA omit state metadata, and
+Qwen4Exp QSA uses its scratch profiling path. The LM head and sampler execute
+their decode path. Prefill and decode share one peak-memory measurement. The
+head's eligibility checks still determine whether the DP-sharded collective
+is selected. This includes ordinary
+DP (`-dp N -tp 1`), not only `--enable-dp-attention`.
+The decode shape uses the scheduler's full per-engine token and sequence bounds,
+not the DP-divided prefill warmup budget. P/D producers use one token per request
+without verification, even when a drafter is configured.

@@ -114,6 +114,13 @@ impl ConfigValidator {
         if let Some(policy) = &encode.policy {
             Self::validate_policy(policy)?;
         }
+        if encode.timeout_secs == 0 {
+            return Err(ConfigError::InvalidValue {
+                field: "encode_timeout_secs".to_string(),
+                value: encode.timeout_secs.to_string(),
+                reason: "Must be > 0".to_string(),
+            });
+        }
         Ok(())
     }
 
@@ -902,8 +909,11 @@ mod tests {
             config.backend = BackendType::Atom;
             config
         };
-        let encode =
-            |urls: Vec<String>, policy: Option<PolicyConfig>| EncodeConfig { urls, policy };
+        let encode = |urls: Vec<String>, policy: Option<PolicyConfig>| EncodeConfig {
+            urls,
+            policy,
+            ..Default::default()
+        };
         let power_of_two = || PolicyConfig::PowerOfTwo {
             load_check_interval_secs: 60,
         };
@@ -923,6 +933,12 @@ mod tests {
             PolicyConfig::Random,
         );
         assert!(ConfigValidator::validate(&malformed).is_err());
+
+        let mut no_timeout = ok.clone();
+        if let RoutingMode::PrefillDecode { encode, .. } = &mut no_timeout.mode {
+            encode.timeout_secs = 0;
+        }
+        assert!(error(&no_timeout).contains("encode_timeout_secs"));
 
         // A pool's own power-of-two needs 2 workers; the main one it inherits does not.
         let own = config(

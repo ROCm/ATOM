@@ -1,11 +1,12 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026 ATOM Project Contributors
 
 import pytest
 import torch
+from conftest import require_gpu_stack
 
-pytest.importorskip("aiter")
-pytest.importorskip("triton")
+require_gpu_stack("aiter", "triton")
 
 from aiter.ops.triton.utils.types import e4m3_dtype
 
