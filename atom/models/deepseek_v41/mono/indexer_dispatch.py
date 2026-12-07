@@ -5,7 +5,7 @@
 from torch import nn
 
 from atom.models.deepseek_v41.mono.decode_step import step_supported
-from atom.mono.dsa_indexer.paged.build import MAX_ROWS
+from atom.mono.dsa_indexer.paged.build import DP_MAX_ROWS, MAX_ROWS
 from atom.mono.dsa_indexer.paged.plan import WALK_ROWS
 from atom.mono.plan.execution import BLOCKS
 from atom.mono.runtime.route import LazyRunner
@@ -101,8 +101,12 @@ class MonoIndexerModel(nn.Module):
         # the mono layers' widths run their own indexer: the outer hook never
         # takes one (``uses_layer_mono``), so they need no standalone build
         layer_width = getattr(wrapped, "layer_width", None)
+        # under DP attention a rank's indexer serves up to DP_MAX_ROWS rows
+        widest = DP_MAX_ROWS if config.enable_dp_attention else MAX_ROWS
         precompile = [
-            w for w in graph_widths(config) if layer_width is None or not layer_width(w)
+            w
+            for w in graph_widths(config)
+            if w <= widest and (layer_width is None or not layer_width(w))
         ]
 
         preloader = _start_preloader(raw, config, workspace, precompile)

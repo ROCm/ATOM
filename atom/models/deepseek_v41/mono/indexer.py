@@ -43,13 +43,6 @@ logger = logging.getLogger("atom")
 
 # the visible bounds a padded step carries (one a selecting ratio)
 PAD_RATIOS = 3
-# A rank-local indexer's (DP attention: world 1) widths from which its FULL and
-# REINDEX layers take the native indexer and only the producer runs here:
-# agentic mixed contexts (8K..300K a request), per-layer-type indexer time vs
-# native at 288 / 384 rows, DEP8: FULL +7.4 / +6.4%, REINDEX +17 / +27%,
-# producer -8.1 / -8.8%. ``ATOM_V41_INDEXER_NATIVE_WIDE`` (rows; 0: never)
-# overrides it.
-NATIVE_WIDE_ROWS = 288
 
 
 @triton.jit
@@ -94,10 +87,10 @@ class MonoIndexer:
         self._replicated = replicated
         # coarse build widths (``build.width_bucket``); 0 builds every width
         self.bucketed = os.environ.get("ATOM_V41_INDEXER_BUCKETS", "1") != "0"
-        # rank-local widths whose FULL / REINDEX layers run natively (``run``)
-        self.native_wide = int(
-            os.environ.get("ATOM_V41_INDEXER_NATIVE_WIDE", NATIVE_WIDE_ROWS)
-        )
+        # a rank-local indexer (DP attention) serves up to DP_MAX_ROWS rows;
+        # wider steps run the native indexer (``prepare``)
+        if not replicated:
+            self.max_rows = build.DP_MAX_ROWS
         self.workspace = workspace
         self.model, self.fp4 = model, fp4
         self.layout = layout
@@ -391,17 +384,6 @@ class MonoIndexer:
             return rows in self._held
         return 0 < rows <= self.max_rows and self._hold(rows)
 
-    def _native_layer(self, spec) -> bool:
-        """Whether this step's ``spec`` layer takes the native indexer: a
-        rank-local indexer's FULL and REINDEX layers from ``native_wide`` rows
-        (the producer's candidates, published as the native ones are, feed a
-        native REINDEX alike)."""
-        return (
-            self.world == 1
-            and 0 < self.native_wide <= self.span
-            and not spec.produces_candidates
-        )
-
     def _launch_context(self, spec, rows):
         key = self._key(rows)
         if self.local_scratch is not None and spec.candidate_source is not None:
@@ -515,8 +497,6 @@ class MonoIndexer:
         if geometry.index_fp4 != self.fp4 or (self.fp4 and units.layout != self.layout):
             return False
         reindex = spec.candidate_source is not None
-        if self._native_layer(spec):
-            return False
         # the build's width: a padded step's rows past ``live`` are pads
         live, rows = rows, self.span
         launcher, scratch = self._launch_context(spec, rows)

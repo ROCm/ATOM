@@ -14,6 +14,11 @@ from atom.mono.runtime.abi import KernelAbi
 # rows past one wave run the wide (64-row tile) paths; the step metadata's
 # walk plans hold under BLOCKS rows
 MAX_ROWS = 384
+# A rank-local indexer's (DP attention) widest step: past it the native
+# indexer serves the step. Agentic mixed contexts (8K..300K a request), DEP8,
+# indexer time vs native at 288 / 384 rows: FULL +7.4 / +6.4%, REINDEX
+# +17 / +27%, producer -8.1 / -8.8%; at 192 rows every type is within 7%.
+DP_MAX_ROWS = 192
 # the ``irows`` of a launch whose every row is live (no row clamped)
 LIVE_ALL = 1 << 30
 # past the narrow widths, a step runs the build of the first of these at least

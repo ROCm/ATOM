@@ -368,24 +368,36 @@ def test_dp_native_install_is_local_and_explicit(
         hook.assert_not_called()
 
 
-@pytest.mark.parametrize(
-    "world,span,produces,native",
-    [
-        (1, 288, False, True),
-        (1, 384, False, True),
-        (1, 384, True, False),
-        (1, 240, False, False),
-        (4, 384, False, False),
-    ],
-)
-def test_wide_rank_local_steps_leave_full_and_reindex_native(
-    world, span, produces, native, gpu_module
-):
-    # DP attention (world 1), 288+ rows: FULL and REINDEX layers run the native
-    # indexer, the producer stays standalone; TP widths keep every layer.
+def test_rank_local_indexer_serves_up_to_dp_max_rows(gpu_module):
+    # DP attention: a rank's standalone indexer takes steps up to DP_MAX_ROWS
+    # rows (their coarse width held); wider ones run the native indexer.
+    from atom.mono.dsa_indexer.paged import build
+
     r = object.__new__(gpu_module.MonoIndexer)
-    r.world, r.span, r.native_wide = world, span, gpu_module.NATIVE_WIDE_ROWS
-    spec = SimpleNamespace(produces_candidates=produces)
-    assert r._native_layer(spec) is native
-    r.native_wide = 0
-    assert r._native_layer(spec) is False
+    r.max_rows, r.bucketed, r._frozen = build.DP_MAX_ROWS, True, True
+    r._held = {build.width_bucket(build.DP_MAX_ROWS)}
+    assert r.prepare(build.DP_MAX_ROWS)
+    assert not r.prepare(build.DP_MAX_ROWS + 6)
+    assert not r.prepare(288) and not r.prepare(384)
+
+
+def test_dp_precompile_stops_at_dp_max_rows(monkeypatch):
+    # The DP widths past DP_MAX_ROWS are not built at all (nor preloaded).
+    from atom.mono.dsa_indexer.paged.build import DP_MAX_ROWS, MAX_ROWS
+
+    monkeypatch.setattr(module, "LazyRunner", lambda *args: Mock())
+    monkeypatch.setattr(module, "graph_widths", lambda config: [6, 96, 192, 288, 384])
+    seen = []
+    monkeypatch.setattr(
+        module, "_start_preloader", lambda raw, cfg, ws, widths: seen.append(widths)
+    )
+    for dp, widest in ((True, DP_MAX_ROWS), (False, MAX_ROWS)):
+        seen.clear()
+        config = SimpleNamespace(
+            max_model_len=8192,
+            index_cache_dtype="fp4",
+            index_cache_layout="mfma",
+            enable_dp_attention=dp,
+        )
+        module.MonoIndexerModel(Model(), Model(), config)
+        assert seen == [[w for w in (6, 96, 192, 288, 384) if w <= widest]]
