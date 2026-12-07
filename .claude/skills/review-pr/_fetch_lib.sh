@@ -119,7 +119,7 @@ head_images() {  # reads WORK SKILLS_ROOT
   python3 "$SKILLS_ROOT/review-pr/_scope.py" head-images "$WORK" "$WORK/head" || rc=$?
   case "$rc" in
     0) ;;
-    1) echo "note: git could not name the PR's files; no head images for the agents" >&2 ;;
+    4) echo "note: git could not name the PR's files; no head images for the agents" >&2 ;;
     *) echo "head images could not be written (exit $rc)" >&2; return 1 ;;
   esac
 }

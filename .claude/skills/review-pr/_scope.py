@@ -597,15 +597,21 @@ def record(work, root):
     return 0
 
 
+# head-images' exit when git could not name the PR's files (fetch.sh goes on without
+# head images); any other non-zero exit stops the fetch.
+NO_FILES = 4
+
+
 def head_images(work, dest):
     """Write each of scope.json's files at the PR's head (every status but git's `D`, a
     rename by its destination) under `dest`, as the blob git holds: no attribute, filter
     or config of the PR's or the checkout's converts it, and a symbolic link is a file
     holding its target. A path the head tree holds no blob at fails (ScopeError); a
-    submodule is passed over. Exit 1 when git could not name the files."""
+    submodule is passed over. Exit NO_FILES when git could not name the files: 1 is
+    Python's for an error nothing caught, a write that failed among them."""
     kept = json.loads((pathlib.Path(work) / RECORD).read_text(encoding="utf-8"))
     if kept.get("files") is None:
-        return 1
+        return NO_FILES
     root, head = kept["root"], kept["head"]
     for path, change in kept["files"].items():
         if change["status"] == "D":

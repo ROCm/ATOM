@@ -114,6 +114,23 @@ def test_the_whole_diff_passes_and_the_script_writes_the_scope_line(pr):
     assert line.endswith(": 5 files +4 -2")
 
 
+def test_head_images_without_a_file_list_is_not_a_write_error(pr):
+    """No list from git is NO_FILES, an exit of its own, so fetch.sh goes on without
+    head images; a write that fails is an error nothing catches (exit 1), and the fetch
+    stops on it (_fetch_lib.sh head_images)."""
+    root, work = pr
+    scope(root, work)
+    dest = work / "head"
+    blocked = work / "blocked"
+    blocked.write_text("", encoding="utf-8")
+    with pytest.raises(OSError):
+        _scope.main(["head-images", str(work), str(blocked)])
+    assert _scope.main(["head-images", str(work), str(dest)]) == 0
+    kept = json.loads((work / _scope.RECORD).read_text(encoding="utf-8"))
+    (work / _scope.RECORD).write_text(json.dumps(dict(kept, files=None)), "utf-8")
+    assert _scope.main(["head-images", str(work), str(dest)]) == _scope.NO_FILES != 1
+
+
 def test_scope_json_carries_gits_file_list(pr):
     """The run's one list of the PR's files: git's, status and counts, as triage.py
     and _panel.py read it; None when git cannot name them."""

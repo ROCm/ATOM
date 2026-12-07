@@ -47,7 +47,7 @@ builds, runs a test or reruns CI: CI logs are evidence to read (K5), in `$WORK/c
 **Classify every CI failure before blaming the PR.** A red check is not automatically the PR's fault:
 - Read the failed step/service (`ci/failed-<id>.log`, each log's end). An external `docs/readthedocs.com` build failing on a `.claude/`-only or code-only change is unrelated infra (those files do not feed the RTD sphinx docs) — do not treat it as a content failure (ATOM#1549).
 - Compare against main: if main fails the same job in the same window, it is baseline/flaky, not a regression introduced here.
-- Expired CI logs (an empty or missing `ci/failed-<id>.log`) on old runs mean the failure is months-stale and meaningless against today's main — ask for a rebase + fresh run instead of quoting it.
+- A `ci/failed-<id>.log` that is gh's `log not found` is an expired log: on an old run the failure is months-stale and meaningless against today's main — ask for a rebase + fresh run instead of quoting it. Any other gh error text there (or a missing log) is a fetch that failed: report it as unread, never as expired or as green.
 
 ---
 

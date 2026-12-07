@@ -111,15 +111,20 @@ print("\n".join(sorted({o for o in oids if o})))' "$WORK/pr_meta.json" "$WORK/re
 merge_base_diff
 python3 "$SKILLS_ROOT/review-pr/_scope.py" record "$WORK" "$PROJECT_ROOT"
 # The head's CI runs (ci/runs.json) and each failed run's failed-step log (ci/failed-<id>.log,
-# its last 200 kB, empty when gh has no log: expired), for K5, so the finders read them
-# without gh (a seat holds no copy). gh's errors stay out of the files.
+# its last 200 kB), for K5, so the finders read them without gh (a seat holds no copy).
+# The failed runs are those of runs.json itself. gh's own error, when it gives no log,
+# is the log's text: `log not found` is a log GitHub no longer keeps, anything else a
+# fetch that failed (SKILL.md Step 1).
 mkdir -p "$WORK/ci"
 if gh run list --repo "$REPO" --commit "$HEAD_SHA" --limit 100 \
      --json databaseId,workflowName,name,status,conclusion,url > "$WORK/ci/runs.json"; then
-  gh run list --repo "$REPO" --commit "$HEAD_SHA" --limit 100 --status failure \
-    --json databaseId --jq '.[].databaseId' | while IFS= read -r id; do
-      gh run view "$id" --repo "$REPO" --log-failed 2>/dev/null | tail -c 200000 > "$WORK/ci/failed-$id.log" || true
-    done || true
+  python3 -c '
+import json, sys
+for run in json.load(open(sys.argv[1])):
+    if run.get("conclusion") == "failure":
+        print(run["databaseId"])' "$WORK/ci/runs.json" | while IFS= read -r id; do
+      gh run view "$id" --repo "$REPO" --log-failed 2>&1 | tail -c 200000 > "$WORK/ci/failed-$id.log" || true
+    done
 else
   rm -f "$WORK/ci/runs.json"
   echo "note: the head's CI runs could not be listed; ci/ is empty" >&2

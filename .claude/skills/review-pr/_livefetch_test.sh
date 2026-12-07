@@ -8,7 +8,9 @@
 #   - pr.diff is git's diff from the merge base to the head (merge_base_diff), so a PR
 #     over GitHub's 20000-line diff cap is fetched whole and the run goes on; gh is
 #     never asked for a diff;
-#   - the head is the metadata's, fetched by its sha when the PR's ref has moved off it.
+#   - the head is the metadata's, fetched by its sha when the PR's ref has moved off it;
+#   - a failed run of runs.json gets its failed-step log, and a `gh run view` that fails
+#     leaves gh's own error text in that run's log, never an empty file.
 # Exit 0 when every case holds.
 set -uo pipefail
 S="$(cd "$1" && pwd)"; T=$(mktemp -d)
@@ -33,8 +35,9 @@ mkdir -p "$T/bin" "$T/tmp"
 export GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0="url.$O.insteadOf" GIT_CONFIG_VALUE_0="https://github.com/x/y"
 
 # gh: the PR's metadata, an empty page of reviews and of inline comments, the base
-# branch's tip, no CI run; no linked issue, and any
-# other call -- a diff among them -- is refused and recorded.
+# branch's tip, three CI runs (11 failed, its log; 12 failed, its log not served; 13
+# green); no linked issue, and any other call -- a diff, a second run list among them --
+# is refused and recorded.
 cat > "$T/bin/gh" <<GH
 #!/usr/bin/env bash
 case "\$1 \$2" in
@@ -53,7 +56,17 @@ case "\$1 \$2" in
       */comments*) : ;;
       *) exit 1 ;;
     esac ;;
-  "run list") case "\$*" in *--jq*) : ;; *) echo '[]' ;; esac ;;
+  "run list")
+    case "\$*" in
+      *--status*|*--jq*) echo "\$*" >> "$T/refused"; exit 1 ;;
+      *) echo '[{"databaseId":11,"conclusion":"failure"},{"databaseId":12,"conclusion":"failure"},{"databaseId":13,"conclusion":"success"}]' ;;
+    esac ;;
+  "run view")
+    case "\$3" in
+      11) echo "build  step  boom" ;;
+      12) echo "HTTP 502: Bad Gateway" >&2; exit 1 ;;
+      *) echo "\$*" >> "$T/refused"; exit 1 ;;
+    esac ;;
   "api repos/x/y/branches/main") echo "$BASE" ;;
   *) echo "\$*" >> "$T/refused"; echo "gh stub: \$*" >&2; exit 1 ;;
 esac
@@ -76,6 +89,10 @@ check "the same bytes as git's diff from the merge base to the head" \
 check "gh was asked for no diff, nor anything else it does not answer" \
   "$(cat "$T/refused" 2>/dev/null)" ""
 check "the run's facts were recorded from it" "$([ -s "$W/scope.json" ] && echo yes || echo no)" "yes"
+check "a failed run's failed-step log is fetched" "$(cat "$W/ci/failed-11.log" 2>/dev/null)" "build  step  boom"
+check "a log gh could not fetch holds gh's error, not nothing" \
+  "$(cat "$W/ci/failed-12.log" 2>/dev/null)" "HTTP 502: Bad Gateway"
+check "a green run has no log" "$([ -e "$W/ci/failed-13.log" ] && echo yes || echo no)" "no"
 git -C "$P" worktree remove --force "$W/merge-target" > /dev/null 2>&1
 
 rm -rf "$T"
