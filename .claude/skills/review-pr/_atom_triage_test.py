@@ -206,7 +206,7 @@ def test_deep_outranks_quick():
 # Depth is the areas' and the imports', never which checklist rows fired (hostile13:
 # every change under atom/ derived dispatch-change, so a 9-line P/D fix read as Deep).
 DEPTH = [
-    # A small P/D fix like ATOM#4146 / #4152: the atom-code row, read at Standard.
+    # A small P/D fix like ATOM#4146 / #4152: the dispatch-and-state row, read at Standard.
     (
         "atom/kv_transfer/disaggregation/chunked_prefill.py",
         "import time\nx = 1\n",

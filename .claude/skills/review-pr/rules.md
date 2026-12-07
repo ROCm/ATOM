@@ -238,7 +238,7 @@ Real example (ATOM#1498): "[MI308]" backbone change still affects gfx950 (MI355X
 → `⚠️ [change] labeled [scope] but shared backbone [file] also affects [other models/archs]`
 
 **A3 — Activation condition broader than validated scope** ⚠️
-Derived by `atom-code` (area `atom`, build/product/test).
+Derived by `dispatch-and-state` (any path, product).
 New dispatch enables kernel for model family X, tested only on subcase Y.
 Real example (vLLM#16435): FusedMoE activated for wrong families → follow-up restrict PR needed.
 Real example (ATOM, commit `4c7067735`, branch `mono-glm52-k3`, **not yet merged, no PR
@@ -273,7 +273,7 @@ Real example (ATOM#1886): "Preserve mesh-selected DP ranks across streaming and 
 _"The code looks complete but certain inputs silently take the wrong path."_
 
 **B1 — Dispatch gate with unchecked parameter** 🔴
-Derived by `atom-code` (area `atom`, build/product/test), `generic-code` (any path, build/product/test).
+Derived by `dispatch-and-state` (any path, product), `generic-code` (any path, build/product/test).
 New `if/elif/else`: for each parameter gated off — is it **asserted** or **forwarded**?
 Trigger params: `block_table`, `alibi_slopes`, `window_size`, `logits_soft_cap`, `dropout_p`.
 Real example (aiter#3576): `block_table is not None` False-branch computed dense attention silently.
@@ -283,7 +283,7 @@ of five named params) matches its well-evidenced dispatch siblings B2 and B6 clo
 → `🔴 [param] silently ignored in [branch] — assert or forward`
 
 **B2 — Decode/prefill phase classified by size proxy** ⚠️
-Derived by `atom-code` (area `atom`, build/product/test).
+Derived by `dispatch-and-state` (any path, product).
 Code checks `max_q`, `q.shape[0] == 1`, or `seq_len <= 1` to decide decode vs. prefill:
 short prefill / chunked prefill with small `max_q` → misclassified as decode → wrong kernel path.
 Use explicit phase flag from batch metadata (`is_prefill`, `attn_metadata.is_prefill`).
@@ -325,7 +325,7 @@ Real example (attr-missing): `getattr(self.args,'n_shared_experts',0)` silent ze
 → `🔴/⚠️ [sub-type]: [what changed] — [downstream not updated] — [failure]`
 
 **B6 — New dispatch value not handled by all paths, no warning** ⚠️/🔴
-Derived by `tier2-shared-op` (area `tier2`, build/product/test), `atom-code` (area `atom`, build/product/test), `openai-entrypoint` (area `openai-entrypoint`, build/product/test).
+Derived by `tier2-shared-op` (area `tier2`, build/product/test), `dispatch-and-state` (any path, product), `openai-entrypoint` (area `openai-entrypoint`, build/product/test).
 When a PR introduces a new routing value to a multi-way dispatch — a new dtype, a new arch string, a new layout flag, a new `getattr` attribute key — every reachable dispatch branch must either (a) handle it explicitly, (b) fall through to a documented safe default, or (c) assert/warn before the wrong branch is reached. Silent fallback to an incorrect behavior is a bug.
 Severity: 🔴 if the wrong path produces incorrect output (wrong expert mapping, wrong kernel, wrong scale). ⚠️ if the wrong path is a safe-but-suboptimal default.
 Exception: an upstream assert/raise/isinstance check that prevents the bad value from reaching the branch → not B6. A runtime assert that fires for the dangerous combo → not B6.
@@ -492,7 +492,7 @@ same fix. Scanned clean post-fix.
 → `🔴 [expr] in int32 — widen [token_id / total_tokens / seq_start] to int64 before multiplying by [stride]`
 
 **D10 — Sentinel value collides with valid data** 🔴
-Derived by `atom-code` (area `atom`, build/product/test), `kv-transfer` (area `kv-transfer`, build/product/test).
+Derived by `dispatch-and-state` (any path, product), `kv-transfer` (area `kv-transfer`, build/product/test).
 A numeric sentinel (`-1`, `0`, `None`-as-0) is reused to mean "no limit / unset / unavailable" in a field that elsewhere holds a real count, offset, or limit. The collision is silent: the receiving code cannot tell "legitimately zero" from "not set."
 Trigger: a new/changed line sets or compares a sentinel constant (`-1`, `0`) against a field whose name suggests a count/limit/offset/index/deadline (`max_tokens`, `limit`, `stop_at_idx`, `deadline`, `timeout`, `seq_num`, `budget`, `tier`), especially where the same field is read elsewhere as real data; or a function's return narrows away an `Optional[int]` in favor of returning `0`/`-1` for "no answer."
 Real example (ATOM#2012): yitingw1 reproduced the hang independently — `max_tokens=0` → `stop_at_idx=-1` → the `if new_tokens` guard drops the terminal chunk → client blocks forever on `token_queue.get()`; the fix needed a second sentinel (`-2`) because `-1` was already load-bearing on the same path for the P/D `injected_t0` case. Fixed `9a70c95`, then `58ed37d3`.
@@ -611,7 +611,7 @@ Check: is the original freed after the new variant is created?
 → `⚠️ [new_attr] alongside [original] — doubles HBM; is original freed?`
 
 **F2 — Unbounded per-request/per-shape cache never evicted on the no-op path** ⚠️
-Derived by `atom-code` (area `atom`, build/product/test), `kv-transfer` (area `kv-transfer`, build/product/test).
+Derived by `dispatch-and-state` (any path, product), `kv-transfer` (area `kv-transfer`, build/product/test).
 A dict/set keyed by request id, sequence id, or tensor shape gets an entry on every call (or every success), but the matching cleanup only fires on a narrower event some calls never reach — short requests, error paths, or shapes that stop recurring leave the entry forever.
 Trigger: a new `+` line adds to a dict/set (`.add(`, `.append(`, `.setdefault(`, `[key] =`) whose name suggests request/shape tracking (`awaiting`, `pending`, `in_flight`/`inflight`, `finished_*`, `*_cache`, `retained`, `deferred`), while the removal (`del`, `.discard(`, `.pop(`) is reachable only from a different, narrower branch than the one that adds the entry.
 Real example (ATOM#2146): yhl-amd: "Do not retain finished IDs for requests that never issued a save — this adds every completed request to `_finished_awaiting_save`, but an ID is removed only if it later appears in `finished_saving`. Short requests with no aligned chunk... remain in this set for the lifetime of the worker."

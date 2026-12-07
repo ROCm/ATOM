@@ -12,7 +12,7 @@ on a copy that differs, which is how a disagreement with the deriver is caught.
 | `tier1-every-request`                 | STEP4 A2 D4 | area `tier1`, build/product/test |
 | `tier2-shared-op`                     | A1 A2 B6 | area `tier2`, build/product/test |
 | `plugin-bridge`                       | E2 E3 | area `plugin`, build/product/test |
-| `atom-code`                           | B1 B2 B6 A3 D10 F2 | area `atom`, build/product/test |
+| `dispatch-and-state`                  | B1 B2 B6 A3 D10 F2 | any path, product |
 | `aiter-dep`                           | E1 B5 | any path, product |
 | `fp8-quant`                           | C1 C2 | any path, product |
 | `cudagraph-capture`                   | D1 D4 | any path, product |

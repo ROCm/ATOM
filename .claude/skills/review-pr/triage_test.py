@@ -664,7 +664,7 @@ def test_no_files_text_decides_a_family(tmp_path, base, head):
     aiter-dep)."""
     paths = ("atom/model_engine/model_runner.py", "atom/model_engine/scheduler.py")
     got = facts_of(tmp_path, {p: base for p in paths}, {p: head for p in paths})
-    want = {"atom-code", "cpu-gpu-sync", "atom-env-var-outside-registry"}
+    want = {"dispatch-and-state", "cpu-gpu-sync", "atom-env-var-outside-registry"}
     assert want <= set(got["families"])
     no_imports = {p: frozenset() for p in paths}
     files = {p: {"added": 1, "status": "M"} for p in paths}

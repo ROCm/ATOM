@@ -251,8 +251,9 @@ FAMILIES = (
     Family("plugin-bridge", "E2 E3", "plugin"),
     # What a diff branches on, shards, compares against a sentinel or keeps in a tracking
     # set is in its text, which triage does not read: one checklist row, asked of every
-    # change to code under atom/ (it decides no depth).
-    Family("atom-code", "B1 B2 B6 A3 D10 F2", "atom"),
+    # product file, atomrl/ too -- none of its defects is about an ATOM-only symbol (it
+    # decides no depth).
+    Family("dispatch-and-state", "B1 B2 B6 A3 D10 F2", None, PRODUCT),
     # An aiter call needs no import of aiter: torch.ops.aiter.<op> reaches it through
     # torch (hostile16), and a module handed in reaches it through neither. Asked of
     # every product file, under atom/ or not (atomrl/ too).
