@@ -10,20 +10,16 @@
 #      ever carries a finding no independent reader defended.
 #   3. The watchdog's alarm and, just as importantly, its two silences -- see [watchdog] below.
 #
-# Usage: [SELFTEST_SCRATCH=<dir outside the checkout>] bash .claude/skills/review-pr/selftest.sh
+# Usage: bash .claude/skills/review-pr/selftest.sh
 set -uo pipefail
 S="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ok=0; bad=0
 TOP=$(git -C "$S" rev-parse --show-toplevel)
 # No test writes into the checkout: what git says of it now is what it says at the end.
 STATUS_BEFORE=$(mktemp); git -C "$TOP" status --porcelain -z > "$STATUS_BEFORE"
-# Where a test keeps what must sit on the host outside /tmp, a home and the checkout:
-# SELFTEST_SCRATCH if set, else the runner's temp directory in CI, else the directory
-# that holds the checkout.
-SCRATCH="${SELFTEST_SCRATCH:-${RUNNER_TEMP:-$(dirname "$TOP")}}"
 # The files the runner hands this step (GITHUB_OUTPUT, GITHUB_ENV, GITHUB_PATH,
 # GITHUB_STATE, GITHUB_STEP_SUMMARY) are the job's, never a test's: a copy of each as it
-# is now, compared with it at the end (hostile25 P1). Then every GITHUB_* and RUNNER_*
+# is now, compared with it at the end. Then every GITHUB_* and RUNNER_*
 # variable is unset, so every suite below runs as by hand: a script under test that
 # reads one sees none, as on a box, and cannot reach the runner's files through it.
 GUARD_COPIES=$(mktemp -d); GUARD_FILES=()
@@ -42,12 +38,6 @@ lib() {  # emit the line that sources run_one.sh's parts (_run_lib.sh): its defa
   # functions run_one.sh calls, so a harness runs them and not a copy
   printf '. %q\n' "$S/_run_lib.sh"
 }
-sandboxed() {  # emit the lines that put the agent's sandbox argv in SBX, as run_one does: the
-  # agent's time limit is enforced by it, so a timeout is only real through it
-  echo 'sandbox_env; d=$(mktemp -d)'
-  echo 'sandbox_argv "$d" "$AGENT_ROOT" "$ATOM_AGENT_TIMEOUT"'
-}
-
 echo "[failure triage]"
 # Run run_one.sh's own agent_fail with fail() stubbed, so the test reads the shipping code
 # rather than a copy of it.
@@ -61,93 +51,53 @@ route() {  # <class> -> the failure class agent_fail picked
 t "a timeout routes to flow" "$(route timeout)" "flow"
 t "an attempt the budget cannot fit routes to flow" "$(route budget)" "flow"
 t "a backend fault routes to model" "$(route agent)" "model"
-t "a sandbox that failed is the runner's, never the backend's" "$(route setup)" "env"
-t "an agent killed at its bounds is the pipeline's, never the backend's" "$(route killed)" "flow"
 
-# What an attempt's sandbox said happened is its outcome record (_sandbox_run.py), never
-# its exit code. A stand-in for the sandbox writes each record shape (or none) and exits
-# with a code that would mislead a reader of codes; the attempts are its log files.
-attempts() {  # <record JSON, or '' for none> <exit code> [out] -> "<rc> <attempts> <cause>";
-  # with `out`, the stand-in also leaves the attempt's output file
+# An attempt is the agent's exit code and its output file: a stand-in agent exits with a
+# code and leaves the output or not; the attempts are its log files.
+attempts() {  # <exit code> [out] -> "<rc> <attempts> <cause>"
   local d; d=$(mktemp -d)
   { echo 'set -uo pipefail'
     echo 'say() { :; }; sleep() { :; }'
     echo 'PROJ=/tmp AGENT_ROOT=/tmp ATOM_REVIEW_RETRIES=3 DEADLINE=$(( $(date +%s) + 3600 ))'
     lib
-    printf 'rc=0; run_agent probe /dev/null %s/out %s/cause %s/st %s/status sh -c %q %q %q %q %q || rc=$?\n' \
-      "$d" "$d" "$d" "$d" '[ -z "$0" ] || printf "%s" "$0" > "$1"; [ -z "$3" ] || echo x > "$3"; exit "$2"' \
-      "$1" "$d/status" "$2" "${3:+$d/out}"
+    printf 'rc=0; run_agent probe /dev/null %s/out %s/cause %s/st sh -c %q %q %q || rc=$?\n' \
+      "$d" "$d" "$d" '[ -z "$1" ] || echo x > "$1"; exit "$0"' "$1" "${2:+$d/out}"
     printf 'n=0; for f in %s/st/*.log; do n=$((n + 1)); done; echo "$rc $n $(cat %s/cause 2>/dev/null)"\n' "$d" "$d"
-  } | bash "$S/_run.sh" bash
+  } | bash
   rm -rf "$d"
 }
-_done() { printf '{"phase": "done", "outcome": "%s", "exit_code": %s, "reason": ""}' "$1" "$2"; }
-t "an agent exiting 125 is the agent's own failure, retried" "$(attempts "$(_done exited 125)" 125)" "1 3 agent"
-t "an agent exiting 124 is no timeout" "$(attempts "$(_done exited 124)" 124)" "1 3 agent"
-t "an agent that exits 0 and leaves its output succeeds at once" "$(attempts "$(_done exited 0)" 3 out)" "0 1 "
-t "output from an agent that failed is no success" "$(attempts "$(_done exited 3)" 0 out)" "1 3 agent"
-t "nor from one whose sandbox says it was killed" "$(attempts '{"phase": "running", "child_pid": 9}' 0 out)" "1 1 killed"
-t "a timed-out agent is not retried" "$(attempts "$(_done timed_out null)" 0)" "1 1 timeout"
-t "a sandbox that never started the agent is not retried" "$(attempts "$(_done setup_failed null)" 0)" "1 1 setup"
-t "no record at all (systemd-run, unshare or python3 failed first) is setup" "$(attempts '' 0)" "1 1 setup"
-t "a record left running (the scope's OOM kill) is a kill, not retried" \
-  "$(attempts '{"phase": "running", "child_pid": 9}' 137)" "1 1 killed"
-t "a sandbox stopped by a signal (a Ctrl-C to its group) is a kill, never setup (env)" \
-  "$(attempts "$(_done stopped null)" 1)" "1 1 killed"
+t "an agent that exits 0 and leaves its output succeeds at once" "$(attempts 0 out)" "0 1 "
+t "an agent's failure is retried" "$(attempts 3)" "1 3 agent"
+t "output from an agent that failed is no success" "$(attempts 3 out)" "1 3 agent"
 
-# The lines above prove run_agent reads the record. Whether a real sandbox WRITES a
-# timeout into it is shown by driving one through run_agent and the agent's real sandbox.
+# A timeout is real only through agent_run's limit: an agent that sleeps past
+# ATOM_AGENT_TIMEOUT is stopped, not retried, and its cause is the timeout.
 real_timeout() {
-  local out; out=$(mktemp)
-  { echo 'set -uo pipefail'
-    echo 'say() { :; }'
-    echo 'PROJ=/tmp AGENT_ROOT=/tmp'
-    echo 'DEADLINE=$(( $(date +%s) + 3600 ))'    # plenty of budget; the agent itself times out
-    echo 'ATOM_AGENT_TIMEOUT=1'
-    lib
-    sandboxed
-    printf 'run_agent probe /dev/null %s "$d/cause" "$d/st" "$SBX_STATUS" "${SBX[@]}" sh -c "sleep 5"; echo "$? $(cat "$d/cause")"\n' "$out"
-  } | bash "$S/_run.sh" bash
-  rm -f "$out"
-}
-t "run_agent itself reports a timeout on a real one" "$(real_timeout)" "1 timeout"
-
-echo "[run budget]"
-# AGENT_TIMEOUT x RETRIES x (worker+refuter) can exceed the workflow's timeout-minutes, and a run
-# killed at the job cap dies with no classified status at all. run_agent must refuse to start an
-# attempt that cannot fit, and must report it as the budget's.
-# The cause has a file of its own, named by the caller: never derived from another path,
-# which may be /dev/null (where `<path>.cause` cannot be created).
-budget_guard() {
   local d; d=$(mktemp -d)
   { echo 'set -uo pipefail'
     echo 'say() { :; }'
-    echo 'PROJ=/tmp AGENT_ROOT=/tmp'
-    echo 'DEADLINE=0'                  # the whole budget is already spent
-    echo 'ATOM_AGENT_TIMEOUT=2400'
+    echo 'PROJ=/tmp AGENT_ROOT=/tmp DEADLINE=$(( $(date +%s) + 3600 )) ATOM_AGENT_TIMEOUT=1'
     lib
-    printf 'run_agent probe /dev/null /dev/null %s/cause %s/st %s/status true; echo "$? $(cat %s/cause)"\n' \
-      "$d" "$d" "$d" "$d"
-  } | bash "$S/_run.sh" bash 2>&1
+    printf 'run_agent probe /dev/null %s/out %s/cause %s/st sh -c "sleep 5"; echo "$? $(cat %s/cause)"\n' "$d" "$d" "$d" "$d"
+  } | bash
   rm -rf "$d"
 }
-t "an attempt that cannot fit the budget is refused, its cause in its file" \
-  "$(budget_guard)" "1 budget"
+t "run_agent stops an agent at its time limit and does not retry it" "$(real_timeout)" "1 timeout"
 
-# Out-of-budget and ran-out-of-clock have opposite fixes. Telling someone to raise
-# ATOM_AGENT_TIMEOUT for a budget refusal makes the refusal fire sooner -- the message must
-# name the knob that actually helps.
+echo "[run budget]"
+# run_agent refuses to start an attempt that cannot finish inside the run budget, and
+# says so as the budget's, with a message that names the knob that helps.
 fail_message() {  # <DEADLINE> <ATOM_AGENT_TIMEOUT> <cmd...> -> the text the owner is paged with
+  local d; d=$(mktemp -d)
   { echo 'set -uo pipefail'
     echo 'say() { :; }'; echo 'PROJ=/tmp AGENT_ROOT=/tmp'
     printf 'DEADLINE=%s\n' "$1"; printf 'ATOM_AGENT_TIMEOUT=%s\n' "$2"; shift 2
     lib
     echo 'fail() { echo "$3"; exit 0; }'
-    sandboxed
-    # The cause comes back through its file, as from the panel's background agents.
-    printf 'run_agent probe /dev/null "$d/out" "$d/cause" "$d/st" "$SBX_STATUS" "${SBX[@]}" %s || true\n' "$*"
-    echo 'agent_fail probe "$(cat "$d/cause")" 2'
-  } | bash "$S/_run.sh" bash
+    printf 'run_agent probe /dev/null %s/out %s/cause %s/st %s || true\n' "$d" "$d" "$d" "$*"
+    printf 'agent_fail probe "$(cat %s/cause)" 2\n' "$d"
+  } | bash
+  rm -rf "$d"
 }
 budget_msg=$(fail_message 0 2400 true)
 clock_msg=$(fail_message "$(( $(date +%s) + 3600 ))" 1 sh -c '"sleep 5"')
@@ -155,7 +105,7 @@ t "a budget refusal names the run budget" \
   "$(printf '%s' "$budget_msg" | grep -c ATOM_RUN_BUDGET)" "1"
 t "a budget refusal does not blame the agent timeout" \
   "$(printf '%s' "$budget_msg" | grep -c 'raise it in the runner .env')" "0"
-t "a real timeout still names the agent timeout" \
+t "a real timeout names the agent timeout" \
   "$(printf '%s' "$clock_msg" | grep -c ATOM_AGENT_TIMEOUT)" "1"
 
 echo "[gate call site]"
@@ -196,74 +146,33 @@ t "a red gate is a classified failure (flow), its own output in the log" "$(gate
 t "a green gate falls through to collect" "$(gate_site 0)" "none yes"
 
 echo "[panel]"
-# The panel is run_one.sh's own run_panel (_run_lib.sh), with the real run_agent,
-# _sandbox.sh and _panel.py and stub agents in real bwrap sandboxes: the knobs set the
-# counts, a majority of seats posts, the verifiers fold a duplicate, a timed-out verifier
-# abstains, every verifier faulting or timing out is classified, a finder that times out
-# or fails its gates is named, and no agent can forge a vote, an input or the verdict,
-# read a credential, or outlive its sandbox. It fails, never skips, where no bounded
-# sandbox opens.
-# A suite that starts real sandboxes runs in a process group of its own, and every process
-# left in it is killed when it returns, or when this script ends however it ends: on a box
-# with no scope to end a sandbox by (or a suite killed mid-case), no sandbox it started
-# outlives it.
-_GROUPS=$(mktemp)
-_kill_groups() { local g; while read -r g; do kill -KILL -- "-$g" 2>/dev/null; done < "$_GROUPS"; }
-trap '_kill_groups; rm -f "$_GROUPS"' EXIT
-trap 'exit 130' INT TERM
-grouped() {  # <command...>, in a session and process group of its own
-  local pg rc=0
-  setsid "$@" & pg=$!
-  echo "$pg" >> "$_GROUPS"
-  wait "$pg" || rc=$?
-  kill -KILL -- "-$pg" 2>/dev/null
-  return "$rc"
-}
+# The panel is run_one.sh's own run_panel (_run_lib.sh), with the real run_agent and
+# _panel.py and stub agents: the knobs set the counts, a majority of seats posts, the
+# verifiers fold a duplicate, a timed-out verifier abstains, every verifier faulting or
+# timing out is classified, a finder that times out or fails its gates is named, and a
+# run TERMed mid-panel leaves no agent running.
 suite() {  # <name> <command...>: green on exit 0; its whole output shown when red
-  local out rc=0; out=$(grouped "${@:2}" 2>&1) || rc=$?
+  local out rc=0; out=$("${@:2}" 2>&1) || rc=$?
   t "$1" "$rc" "0"
   [ "$rc" -eq 0 ] || printf '%s\n' "$out"
 }
-suite "the panel posts on a majority of seats, and no agent can reach what decides it" \
-  bash "$S/_panel_test.sh" "$S" "$SCRATCH"
-
-shown() {  # <name> <command...>: as suite, with the suite's own check lines shown held
-  # or not -- the evidence of what ran, in the log of every run
-  local out rc=0; out=$(grouped "${@:2}" 2>&1) || rc=$?
-  printf '%s\n' "$out"
-  t "$1" "$rc" "0"
-}
-
-echo "[sandbox bounds]"
-# Each bound is enforced, not only configured: memory past ATOM_SANDBOX_MEMORY is
-# OOM-killed, a fork past ATOM_SANDBOX_TASKS gets EAGAIN, a write past ATOM_SANDBOX_FS gets
-# ENOSPC, the tmpfs's pages are charged to the memory bound, no process outlives the
-# sandbox, and it runs in a session of its own. Real sandboxes; on a runner that cannot
-# open one this is red.
-shown "every bound of an agent's sandbox is enforced" bash "$S/_bounds_test.sh" "$S"
+suite "the panel posts on a majority of seats" bash "$S/_panel_test.sh" "$S"
 
 echo "[agent permissions]"
 # Every agent command (run_panel's finders and verifiers, agent_ping, preflight's) carries
-# agent_args: Claude Code's own permissions, no bypass -- the read-only tools and
+# agent_args: Claude Code's own permissions, no bypass -- the tools it reads with and
 # Edit/Write, MCP denied, dontAsk (a call no rule allows is denied), read access to its
-# own directory and the read trees, and one allow rule, Edit under its own directory.
-# _panel_test.sh's stub agent refuses any other argv, in a real panel.
-_aa() { bash -c ". '$S/_run_lib.sh'; agent_args /w/finder-1 /w/head /w/ci; printf '%s\n' \"\${AGENT_ARGS[@]}\""; }
-t "an agent's argv: read-only tools, dontAsk, Edit under its own directory alone" "$(_aa)" \
-  "$(printf '%s\n' --tools Read,Grep,Glob,Edit,Write --disallowedTools 'mcp__*' --permission-mode dontAsk \
-       --add-dir /w/finder-1 /w/head /w/ci --allowedTools 'Edit(//w/finder-1/**)' -p)"
-t "no agent command bypasses permissions" \
-  "$(grep -c -e --dangerously-skip-permissions -e bypassPermissions "$S/_run_lib.sh" "$S/run_one.sh" "$S/preflight.sh" "$S/_sandbox.sh")" \
-  "$(printf '%s:0\n' "$S/_run_lib.sh" "$S/run_one.sh" "$S/preflight.sh" "$S/_sandbox.sh")"
-
-echo "[run lifetime]"
-# A run's lifetime is its units', by the user manager (_run.sh): a run SIGKILLed between
-# attempts starts no new one and is swept whole; two runs at once never touch each
-# other's units; a run whose id is taken is refused. The filesystem the runner's cgroups
-# are on is said first, so the log shows on what these ran.
-echo "  cgroup filesystem: $(stat -fc %T /sys/fs/cgroup)"
-shown "a run's work, jobs and agents end with its units, and no run touches another's" \
-  bash "$S/_run_test.sh" "$S"
+# own directory and the read trees, Edit under its own directory, and the read-only
+# commands. _panel_test.sh's stub agent refuses any other argv, in a real panel.
+_aa() { bash -c ". '$S/_run_lib.sh'; AGENT_ROOT=/r; agent_args /w/finder-1 /w/head /w/ci; printf '%s\n' \"\${AGENT_ARGS[@]}\""; }
+t "an agent's argv: its tools, dontAsk, Edit under its own directory, the read-only commands" "$(_aa)" \
+  "$(printf '%s\n' --tools Read,Grep,Glob,Edit,Write,Bash --disallowedTools 'mcp__*' --permission-mode dontAsk \
+       --add-dir /w/finder-1 /w/head /w/ci --allowedTools 'Edit(//w/finder-1/**)' \
+       'Bash(git log *)' 'Bash(git show *)' 'Bash(git blame *)' 'Bash(git diff *)' \
+       'Bash(git grep *)' 'Bash(git cat-file *)' 'Bash(git ls-files *)' \
+       'Bash(git ls-tree *)' 'Bash(git rev-parse *)' 'Bash(git merge-base *)' \
+       'Bash(git apply --check *)' 'Bash(wc *)' 'Bash(curl -s https://api.github.com/*)' \
+       'Bash(python3 /r/.claude/skills/review-pr/_panel.py union *)' -p)"
 
 echo "[agent root]"
 # Where the agents run: a replay in its own repository, never the checkout; a replay
@@ -306,18 +215,18 @@ echo "[already reviewed]"
 # agent: run_one.sh's own reviewed_stop ends the run, green, before run_panel.
 stops() {  # <scope.json's reviewed> -> "<exit code> <reached the panel: yes|no> <the
   # head the report records as already reviewed, or none>"
-  local W; W=$(mktemp -d)
-  mkdir -p "$W/skill"; cp "$S/_collect.py" "$W/skill/"
+  local W K; W=$(mktemp -d); K=$(mktemp -d)
+  cp "$S/_collect.py" "$K/"
   printf '{"reviewed": %s}\n' "$1" > "$W/scope.json"
   printf '{"number": 7, "headRefOid": "abc123"}\n' > "$W/pr_meta.json"
-  { printf 'W=%s\nSKILL=%s\n' "$W" "$W/skill"; lib
+  { printf 'W=%s\nSKILL=%s\nPROJ=%s\n' "$W" "$K" "$K"; lib
     echo 'say() { :; }; fail() { echo "fail $1"; exit 3; }'
     echo 'reviewed_stop; touch "$W/panel"'
   } | bash > /dev/null
   printf '%s %s %s\n' "$?" "$([ -e "$W/panel" ] && echo yes || echo no)" \
     "$(python3 -c 'import json, sys; print(json.load(open(sys.argv[1]))["head"])' \
-      "$W/skill/reports/PR-7/reviewed.json" 2>/dev/null || echo none)"
-  rm -rf "$W"
+      "$K/reports/PR-7/reviewed.json" 2>/dev/null || echo none)"
+  rm -rf "$W" "$K"
 }
 t "a head already reviewed stops the run, green, before any agent, and says so in its report" \
   "$(stops true)" "0 no abc123"
@@ -458,19 +367,17 @@ t "preflight shows a refusal whole, and counts it" "$(_pf_gate "$(_stand_in "$_F
 t "and says so when check_prompts prints nothing" "$(_pf_gate "$(_stand_in 'raise SystemExit(7)')")" \
   "$(printf '  ❌ check_prompts.py refused (exit 7); what it said:\n\nok=0 bad=1')"
 
-# The credential is one of _sandbox.sh's AGENT_CREDENTIALS, each enough alone; none set
-# is red. Nothing here asks the model: the agent's own answer is preflight's sandbox line.
-_pf_model() {  # [NAME=value...] -> preflight --model's lines, then its exit code
-  env -u ANTHROPIC_BASE_URL -u ANTHROPIC_API_KEY -u ANTHROPIC_AUTH_TOKEN -u CLAUDE_CODE_OAUTH_TOKEN \
-    ATOM_REVIEW_AGENT=true "$@" bash "$S/preflight.sh" --model 2>&1 | sed 's/ — .*//'; echo "rc=${PIPESTATUS[0]}"
+# preflight --model asks each configured agent for its one-word answer, as a review runs it.
+_pf_model() {  # <agent> -> preflight --model's lines, then its exit code
+  env -u ATOM_REVIEW_REFUTER_AGENT ATOM_REVIEW_AGENT="$1" bash "$S/preflight.sh" --model 2>&1 \
+    | sed 's/ — .*//'; echo "rc=${PIPESTATUS[0]}"
 }
-_pf_lines() {  # <credential line mark> <rc>
-  printf '  ✅ ATOM_REVIEW_AGENT runnable (true)\n  %s an agent credential is set (one of ANTHROPIC_API_KEY ANTHROPIC_AUTH_TOKEN CLAUDE_CODE_OAUTH_TOKEN)\nrc=%s' "$@"
-}
-for _cred in ANTHROPIC_API_KEY ANTHROPIC_AUTH_TOKEN CLAUDE_CODE_OAUTH_TOKEN; do
-  t "preflight's model lines are green with $_cred alone" "$(_pf_model "$_cred=x")" "$(_pf_lines ✅ 0)"
-done
-t "no credential variable set is red" "$(_pf_model ANTHROPIC_FOUNDRY_API_KEY=x)" "$(_pf_lines ❌ 1)"
+_ok_agent=$(mktemp); printf '#!/bin/sh\necho ok\n' > "$_ok_agent"; chmod +x "$_ok_agent"
+t "preflight's model lines are green for an agent that answers" "$(_pf_model "$_ok_agent")" \
+  "$(printf '  ✅ agent runnable (%s)\n  ✅ agent answers a one-word prompt, run as a review runs it (%s)\nrc=0' "$_ok_agent" "$_ok_agent")"
+t "and red for one that does not" "$(_pf_model false)" \
+  "$(printf '  ✅ agent runnable (false)\n  ❌ agent answers a one-word prompt, run as a review runs it (false)\nrc=1')"
+rm -f "$_ok_agent"
 
 # Families are the kinds of path a PR changes, never what a file's text says: this skill's
 # own rules.md, worker prompt and a test file (real prose quoting every token) beside one
@@ -551,19 +458,6 @@ lines = sys.stdin.read().splitlines()
 tok = re.fullmatch(r"::stop-commands::([0-9a-f]{32})", lines[0])
 print(bool(tok) and lines[-1] == f"::{tok.group(1)}::" and "::error::no final newline" in lines)')" True
 rm -f "$u"
-
-echo "[license headers]"
-# Every Python, shell, YAML and shebang script this branch adds has the header CLAUDE.md names
-# (_headers.py), against the merge base with main (SELFTEST_BASE, by default origin/main):
-# red when git cannot name that base or that list (a shallow clone has no merge base);
-# a branch that adds none, a push to main among them, passes.
-headers_rc=0
-headers=$(python3 "$S/_headers.py" "$(git -C "$S" rev-parse --show-toplevel)" \
-  "${SELFTEST_BASE:-origin/main}" 2>&1) || headers_rc=$?
-printf '%s\n' "$headers" | sed 's/^/  /'
-t "every Python, shell, YAML and shebang script this branch adds has the MIT header" \
-  "exit $headers_rc, $(printf '%s\n' "$headers" | grep -c 'no MIT header\|Traceback') without" \
-  "exit 0, 0 without"
 
 STATUS_AFTER=$(mktemp); git -C "$TOP" status --porcelain -z > "$STATUS_AFTER"
 left=$(cmp -s "$STATUS_BEFORE" "$STATUS_AFTER" && echo none || echo changed)

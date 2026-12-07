@@ -30,8 +30,7 @@ answer to "is that line in the diff" is GitHub's.
 What is posted is verdict.json alone, as _panel.py's gate wrote it and _collect.py
 copied it into reports/PR-<pr>/: the verdict, its severity, the summary lines, each
 posted finding, the head and the hidden block the next round reads. The review agents
-had exited, sandboxed, before the gate ran, and none of them could write the reports
-(run_one.sh, _sandbox.sh).
+had exited before the gate ran.
 
 Rules:
   - no verdict.json        -> SKIP when run_one.sh recorded that it stopped at a head

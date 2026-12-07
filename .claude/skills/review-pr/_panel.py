@@ -41,8 +41,8 @@ json.loads and git answers which files exist; the hidden block of a posted revie
 the text after its one fixed marker.
 
 What the agents wrote is read through read_bytes: never through a link, only a regular
-file, at most MAX_FILE bytes. The agents run sandboxed (run_one.sh, _sandbox.sh): each
-can write only its own directory, so the run's facts (scope.json, rules.json,
+file, at most MAX_FILE bytes. Each agent may write only its own directory (_run_lib.sh
+agent_args), so the run's facts (scope.json, rules.json,
 pr_meta.json, prior.jsonl, written before any agent ran), union.jsonl and the seats of
 the others are this module's and the script's alone.
 

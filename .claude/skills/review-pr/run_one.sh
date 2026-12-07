@@ -37,35 +37,8 @@ fail() {  # <class> <exit-code> <message...>
   exit "$code"
 }
 rm -f "$STATUS"   # fresh run: never inherit a previous run's verdict
-# A status for every unclassified end, however it ends (_run_lib.sh run_traps) -- set
-# before the run starts, so a run that cannot start says so too.
+# A status for every unclassified end, however it ends (_run_lib.sh run_traps).
 run_traps
-if [ -z "${REVIEW_PR_RUN:-}" ]; then
-  # A run's every unit is the user manager's (_run.sh): probed with what starts one, a
-  # scope of it. Where none starts, no run does.
-  systemd-run --user --scope --quiet --collect -- true >/dev/null 2>&1 \
-    || fail env 9 "systemd-run --user --scope starts no unit for this user (XDG_RUNTIME_DIR=${XDG_RUNTIME_DIR:-unset}); a review runs as units of its user manager -- see RUNNER-SETUP.md"
-  # A run SIGKILLed before this one ended nothing: its slice is stopped here.
-  sandbox_sweep
-  # This script is a run (_run.sh): it, its jobs and its agents' scopes are units of one
-  # slice, all stopped when it ends however it ends. _run.sh is this script's child, in
-  # the background so a TERM or INT sent here (the workflow step's pid is this script's:
-  # `exec bash run_one.sh`) is taken now, and passed on to it (_on_signal, RUN_PID),
-  # whose holder stops the slice. A signal before $! is recorded is held (signalled)
-  # and taken once it is, so the run it started is passed it, never left running.
-  signalled=""
-  trap 'signalled=1; [ -z "${RUN_PID:-}" ] || _on_signal' TERM INT
-  bash "$SKILL/_run.sh" bash "$SKILL/run_one.sh" "$@" <&0 &
-  RUN_PID=$!
-  [ -z "$signalled" ] || _on_signal
-  rc=0; wait "$RUN_PID" || rc=$?
-  # _run.sh's 9 with no status from the run is a run that never started (the probe
-  # above passed, the start did not): the runner's. A run that started and ended
-  # without a status (its holder SIGKILLed) is left to _on_exit.
-  [ "$rc" -ne 9 ] || [ -f "$STATUS" ] \
-    || fail env 9 "the run did not start (systemd-run --user --scope failed after the probe passed); nothing ran -- see the line above and RUNNER-SETUP.md"
-  exit "$rc"
-fi
 
 # The run's deadline, inside the job's timeout-minutes, anchored at the start: the fetch,
 # the prompt check and the ping spend the same wall clock the agents do.
@@ -73,14 +46,6 @@ DEADLINE=$(( $(date +%s) + ATOM_RUN_BUDGET ))
 
 # The model may not be in Claude's model catalog; disable the unknown-model window enforcement.
 export CLAUDE_CODE_DISABLE_UNKNOWN_MODEL_WINDOW_ENFORCEMENT=1 PYTHONUTF8=1
-
-# gh's own login may be broken while ~/.git-credentials is fine: then the token git gives
-# from that store (_identity.credential) is held in a PLAIN var, never exported, and handed
-# only to fetch.sh and its quota questions (_run_lib.sh with_fetch_token).
-GH_FALLBACK_TOK=""
-if ! gh api repos/"$REPO" --jq .full_name >/dev/null 2>&1; then
-  GH_FALLBACK_TOK=$(python3 "$SKILL/_identity.py" credential ~/.git-credentials) || GH_FALLBACK_TOK=""
-fi
 
 # The runner's Claude entrypoint: ATOM_REVIEW_AGENT, whose default _run_lib.sh sets
 # (`claude` on PATH), talking to the endpoint ANTHROPIC_BASE_URL names when it is set,
@@ -92,12 +57,6 @@ AGENT="$ATOM_REVIEW_AGENT"
 REFUTER_BIN="${ATOM_REVIEW_REFUTER_AGENT:-$AGENT}"
 
 prompt_gate
-
-# The agents' credential is a variable of the runner's .env (_sandbox.sh
-# AGENT_CREDENTIALS): none set, no agent can authenticate, and nothing runs. Whether the
-# model answers is asked of the agent itself, in its sandbox, before the panel
-# (run_panel, agent_ping).
-_cred_err=$(agent_credential 2>&1) || fail env 5 "$_cred_err"
 
 fetch_work
 say "WORK=$W"
@@ -128,8 +87,9 @@ for _v in ${VERIFIERS[@]+"${VERIFIERS[@]}"}; do [ "$_v" = "$AGENT" ] || _other=1
 gate_and_collect
 
 # Drop what git can make again (_drop_worktrees: the merge target's worktree, registered
-# in $PROJ, and the head images). WORK itself is the run's directory, _run.sh's to remove
-# once the run is over: on success, whole; on a failure kept for debug.
+# in $PROJ, and the head images), then WORK itself: the review is in reports/. On a
+# failure WORK is kept for whoever is paged.
 _drop_worktrees
+rm -rf "$W"
 
 say "done. report in $SKILL/reports/PR-$PR/ (uncommitted, unpublished)"

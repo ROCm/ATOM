@@ -31,17 +31,22 @@ runtime_checks() {
 }
 # One mode: the agent ATOM_REVIEW_AGENT names (default `claude`, _run_lib.sh) talks to the
 # model endpoint ANTHROPIC_BASE_URL names when the runner sets it, else Claude Code's
-# default, api.anthropic.com (RUNNER-SETUP.md section 2), with the credential variable the
-# runner sets (AGENT_CREDENTIALS). Whether the model answers is the agent's own one-word
-# answer in its sandbox, below ([agent sandbox], agent_ping).
+# default (RUNNER-SETUP.md section 2). Whether the model answers is the agent's own
+# one-word answer, run as a review runs it (agent_ping).
 model_checks() {
-  chk "ATOM_REVIEW_AGENT runnable ($ATOM_REVIEW_AGENT)" "[ -x '$ATOM_REVIEW_AGENT' ] || command -v '$ATOM_REVIEW_AGENT'" "ATOM_REVIEW_AGENT is not executable / not on PATH: set it in the runner's .env (RUNNER-SETUP.md section 2)"
-  chk "an agent credential is set (one of $AGENT_CREDENTIALS)" 'agent_credential' \
-      "set one of $AGENT_CREDENTIALS in the runner's .env (claude setup-token gives CLAUDE_CODE_OAUTH_TOKEN); a login under ~/.claude is not seen in the sandbox (RUNNER-SETUP.md section 2)"
+  local _d _a
+  _d=$(mktemp -d); AGENT_ROOT=$(git -C "$S" rev-parse --show-toplevel); agent_args "$_d"
+  for _a in "$ATOM_REVIEW_AGENT" ${ATOM_REVIEW_REFUTER_AGENT:+"$ATOM_REVIEW_REFUTER_AGENT"}; do
+    chk "agent runnable ($_a)" "command -v '$_a'" "$_a is not executable / not on PATH: set ATOM_REVIEW_AGENT in the runner's .env (RUNNER-SETUP.md section 2)"
+    chk "agent answers a one-word prompt, run as a review runs it ($_a)" \
+        'agent_ping "$_a" "$_d/ping.log"; [ "$PING_CLASS" = ok ]' \
+        "$_a gave no answer: the model endpoint (${ANTHROPIC_BASE_URL:-api.anthropic.com, the Claude Code default}) is down, refused the agent's credential, or does not serve its model; what it printed is in $_d/ping.log"
+  done
+  if [ "$bad" -eq 0 ]; then rm -rf "$_d"; fi
 }
 # The machine variables a review needs from the runner's .env (RUNNER-SETUP.md section
 # 2): the one list of them. check_prompts.py checks each .env block there names each.
-MACHINE_VARS="TMPDIR GH_CONFIG_DIR XDG_RUNTIME_DIR PATH"
+MACHINE_VARS="TMPDIR GH_CONFIG_DIR PATH"
 if [ "${1:-}" = --machine-vars ]; then
   echo "$MACHINE_VARS"; exit 0
 fi
@@ -54,18 +59,12 @@ if [ "${1:-}" = --model ]; then
   model_checks
   [ "$bad" -eq 0 ]; exit
 fi
-# The sandbox it opens below is in a run's slice, as a review's are: so this runs as a
-# run (_run.sh) wherever one starts (a scope of the user manager). Where none does, the sandbox lines are
-# red, as they must be, and say why.
-if [ -z "${REVIEW_PR_RUN:-}" ] && systemd-run --user --scope --quiet --collect -- true >/dev/null 2>&1; then
-  exec bash "$S/_run.sh" bash "$S/preflight.sh" "$@"
-fi
-. "$S/_run_lib.sh"   # preflight_prompts, and the sandbox _sandbox.sh builds
+. "$S/_run_lib.sh"   # preflight_prompts, agent_args, agent_ping
 
 echo "=== atom-review-bot runner preflight (user=$(whoami)) ==="
 
 echo "[skill scripts present]"
-for s in fetch.sh _fetch_lib.sh _ci.py triage.py _scope.py render.sh run_one.sh _run.sh _run_lib.sh _collect.py _publish.py _notify.py _panel.py _atom_triage.py _asof.py _sandbox.sh _sandbox_run.py; do
+for s in fetch.sh _fetch_lib.sh _ci.py triage.py _scope.py render.sh run_one.sh _run_lib.sh _collect.py _publish.py _notify.py _panel.py _atom_triage.py _asof.py; do
   chk "$s present" "[ -f '$S/$s' ]" "missing $S/$s"
 done
 
@@ -75,10 +74,9 @@ echo "[check_prompts]"
 preflight_prompts "$S"
 
 echo "[tooling guards]"
-# Its sandbox suites run real bounded sandboxes: a runner that cannot open one is red here.
 st=$(bash "$S/selftest.sh" 2>&1); st_rc=$?
 if [ "$st_rc" -eq 0 ]; then
-  echo "  ✅ guards hold (selftest.sh, the sandbox's bounds included)"; ok=$((ok+1))
+  echo "  ✅ guards hold (selftest.sh)"; ok=$((ok+1))
 else
   # A check that did not run is not a check that passed: all selftest said, as it said it.
   echo "  ❌ selftest.sh failed (exit $st_rc); what it said:"; printf '%s\n' "$st"; bad=$((bad+1))
@@ -94,50 +92,6 @@ runtime_checks
 
 echo "[headless agent + model endpoint]"
 model_checks
-
-echo "[agent sandbox]"
-# run_one.sh refuses to start an agent outside its sandbox (_sandbox.sh), and refuses a
-# sandbox its cgroup does not bound (_sandbox_run.py), so a box that fails any line here
-# runs no review at all (RUNNER-SETUP.md 'Agent sandbox'). After bwrap, the lines the
-# bound needs -- cgroup v2, a user manager, linger -- each checked the way RUNNER-SETUP.md
-# says to check it by hand; then one is built as run_one does -- which is where memory
-# and pids delegated to the
-# user manager is shown, by _sandbox_run.py reading its own scope's limits back -- and
-# each configured agent started inside it: an agent installed or configured outside the
-# system directories needs ATOM_SANDBOX_RO. selftest.sh above showed each bound enforced.
-_uid=$(id -u)
-chk "bwrap available ($(bwrap --version 2>/dev/null || echo none))" "command -v bwrap" \
-    "install bubblewrap (>= 0.4): every finder and verifier runs in its own bwrap sandbox"
-chk "cgroup v2 unified hierarchy (stat -fc %T /sys/fs/cgroup: $(stat -fc %T /sys/fs/cgroup 2>/dev/null))" \
-    '[ "$(stat -fc %T /sys/fs/cgroup)" = cgroup2fs ]' \
-    "this host mounts cgroup v1, where no unprivileged sandbox can be bounded: boot the host with systemd.unified_cgroup_hierarchy=1"
-chk "a systemd user manager answers (253 or later)" \
-    "systemctl --user show-environment" \
-    "no user manager for $(id -un): enable linger (below), and give the runner XDG_RUNTIME_DIR=/run/user/$_uid in its .env"
-chk "linger is on for $(id -un) (/var/lib/systemd/linger/$(id -un))" \
-    "[ -e '/var/lib/systemd/linger/$(id -un)' ]" \
-    "sudo loginctl enable-linger $(id -un): the runner runs outside any login session, and only linger keeps its user manager up"
-# A run SIGKILLed (the job's hard cap) ended nothing: its slice is stopped here, as at
-# the start of the next run (sandbox_sweep).
-sandbox_sweep
-_sbx_dir=$(mktemp -d)
-if sandbox_env; then
-  sandbox_argv "$_sbx_dir" "$(git -C "$S" rev-parse --show-toplevel)" "$ATOM_MODEL_PROBE_TIMEOUT"
-  agent_args "$_sbx_dir"
-  chk "a bounded sandbox opens (its cgroup scope, with memory and pids delegated; user, pid and mount namespaces)" 'sandbox_ok true' \
-      "run the SBX line of _sandbox.sh by hand to see why: the cgroup line above, the user manager not delegated memory and pids (systemd 249 or later delegates both to user@.service by default; an older one, or a drop-in without Delegate=memory pids, does not), a systemd older than 253 (no OOMPolicy for a scope: memory.oom.group stays 0), systemd-run, unshare (unprivileged user namespaces: kernel.unprivileged_userns_clone=1; AppArmor's apparmor_restrict_unprivileged_userns=0; a container needs a seccomp profile that permits them), or bwrap (a path in ATOM_SANDBOX_RO that does not exist)"
-  for _a in "$ATOM_REVIEW_AGENT" ${ATOM_REVIEW_REFUTER_AGENT:+"$ATOM_REVIEW_REFUTER_AGENT"}; do
-    chk "agent starts inside the sandbox ($_a --version)" 'sandbox_ok "$_a" --version' \
-        "$_a does not start in the sandbox: bind where it is installed and configured with ATOM_SANDBOX_RO, or raise ATOM_SANDBOX_MEMORY / ATOM_SANDBOX_TASKS"
-    chk "agent answers a one-word prompt inside the sandbox, run as a review runs it ($_a)" \
-        'agent_ping "$_a" "$_sbx_dir.ping"; [ "$PING_CLASS" = ok ]' \
-        "$_a started but gave no answer: the model endpoint (${ANTHROPIC_BASE_URL:-api.anthropic.com, the Claude Code default}) is down, refused the credential, or does not serve the agent's model; what it printed is in $_sbx_dir.ping and $_sbx_dir.ping.err"
-    if [ "${PING_CLASS:-}" = ok ]; then rm -f "$_sbx_dir.ping" "$_sbx_dir.ping.err"; fi
-  done
-else
-  echo "  ❌ the sandbox has no environment to start from (HOME unset or /)"; bad=$((bad+1))
-fi
-rm -rf "$_sbx_dir" "$_sbx_dir.status"
 
 echo "[persistence]"
 # Match the runner registered for THIS repo. A box registered for several repos lists several

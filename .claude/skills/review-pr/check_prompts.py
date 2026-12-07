@@ -299,9 +299,9 @@ def check_env_blocks():
 def check_ci_evidence():
     """The agents read the CI evidence fetch.sh put in WORK/ci (_ci.py): K5's record in
     _rules_data.RULES names its manifest, the workflow and the artifacts _ci.py fetches;
-    and no rule record, prompt or SKILL.md asks an agent for a command its sandbox cannot
-    complete (_ci.SANDBOX_UNREACHABLE: those reach GitHub's storage hosts, not
-    api.github.com). Read off the records' fields and the files' text, each a string."""
+    and no rule record, prompt or SKILL.md asks an agent for a command it may not run
+    (_ci.AGENT_CANNOT_RUN). Read off the records' fields and the files' text, each a
+    string."""
     k5 = next(r for r in _rules_data.RULES if r["id"] == "K5")["body"]
     want = [f"{_ci.CI_DIR}/{_ci.MANIFEST}", _ci.WORKFLOW, *_ci.ARTIFACTS]
     bad = [f"K5 does not name {w!r}" for w in want if w not in k5]
@@ -321,9 +321,9 @@ def check_ci_evidence():
         for doc in sorted((HERE / sub).glob("*.md")):
             texts[f"{sub}/{doc.name}"] = doc.read_text(encoding="utf-8")
     bad += [
-        f"{where} asks for `{cmd}`, which no agent's sandbox can complete"
+        f"{where} asks for `{cmd}`, which no agent may run"
         for where, text in texts.items()
-        for cmd in _ci.SANDBOX_UNREACHABLE
+        for cmd in _ci.AGENT_CANNOT_RUN
         if cmd in text
     ]
     for line in bad:
@@ -331,7 +331,7 @@ def check_ci_evidence():
     if not bad:
         print(
             f"✅ K5 reads {want[0]}; no rule, prompt or SKILL.md asks for "
-            f"{' / '.join(_ci.SANDBOX_UNREACHABLE)}"
+            f"{' / '.join(_ci.AGENT_CANNOT_RUN)}"
         )
     return len(bad)
 

@@ -197,20 +197,11 @@ jobs:
       - name: Review (headless agent)
         id: review
         env:
-          # fetch.sh shells out to `gh`, which refuses to use an ambient login once it sees
-          # GITHUB_ACTIONS=true -- without this the step dies at "fetch produced no WORK dir"
-          # with gh's own "set the GH_TOKEN environment variable" on the line above. The
-          # other three jobs already pass github.token the same way; this one was the gap.
-          #
-          # github.token, NOT ATOM_BOT_TOKEN: this step runs agents over untrusted PR
-          # content, so it must never hold a credential that can write. github.token is
-          # scoped by the permissions block above (read only) and expires with the run.
-          # No agent gets it: an agent's environment holds its model credential alone
-          # (_sandbox.sh sandbox_env).
+          # fetch.sh's gh: github.token, read-only by the permissions block above, never
+          # ATOM_BOT_TOKEN. The agents run without it (_run_lib.sh agent_run).
           GH_TOKEN: ${{ github.token }}
-        # exec: a cancelled or timed-out job's runner signals the step's own pid alone (INT,
-        # then TERM), which is then run_one.sh's, and it passes the signal on to the run
-        # (_run_test.sh: "a cancelled step leaves no process and no unit").
+        # exec: a cancelled or timed-out job's runner signals the step's own pid (INT, then
+        # TERM), which is then run_one.sh's, and it ends its agents (_on_signal).
         run: exec bash "${{ steps.rl.outputs.dir }}/run_one.sh" "$PR" "$GITHUB_REPOSITORY"
 
       # _publish.py posts over the bot's own token, never GITHUB_TOKEN, so the job needs no

@@ -91,8 +91,9 @@ A squash merge writes the PR title and body to main (`gh api repos/ROCm/ATOM --j
 clause against the head: every claim (what changed, what is refused, what was measured,
 "every"/"all"/"no change") true at head; no status or review-history prose ("CI pending",
 "addressed review", "round 3", stale SHAs or commit counts); no `[skip ci]`; every PR it
-calls pending still pending (`gh pr view <N> --json state`; in a replay GitHub answers as
-of today, so that check is not made and the verdict says so).
+calls pending still pending (`curl -s https://api.github.com/repos/ROCm/ATOM/pulls/<N>`,
+its `state` and `merged`; in a replay GitHub answers as of today, so that check is not
+made and the verdict says so).
 A failure lands on main as its permanent description.
 Real example: ATOM#3615 squashed a commit list with two `[skip ci]` subjects into main's
 commit message, and main ran no CI on that commit.
@@ -134,7 +135,7 @@ none, or a constant in every build, means the guard is dead or decided at load.
 **K5 — The evidence is for this head and ran** ⚠️
 Derived by `review-evidence` (any path, build/product/prose/test).
 Read, do not run. The head's CI evidence is in `$WORK/ci/`, fetched before the review
-(your sandbox reaches no host it is served from): `ci/manifest.json` lists every run
+(downloading it needs a token you do not hold): `ci/manifest.json` lists every run
 at the head with its workflow `path`, `status` and `conclusion`; for the `Pre Checkin`
 run (`path` `.github/workflows/pre-checks.yaml`) the files of its `unit-test-report`
 artifact (every shard's JUnit XML on current runs, the one report on older ones); for

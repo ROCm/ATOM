@@ -154,12 +154,12 @@ This registers as `actions.runner.ROCm-ATOM.<name>.service` once installed (sect
 ## 2. Machine config via the runner `.env` (loaded into every job)
 
 The workflow sets only the run's own values (the review job's `PR`, `COMMENTER` and
-`ATOM_BOT_LOGIN`; the review step's read-only job token as `GH_TOKEN`, which no agent
-is given) and no machine fact, so machine-specific config lives in the
+`ATOM_BOT_LOGIN`; the review step's read-only job token as `GH_TOKEN`, for `fetch.sh`,
+which the agents run without) and no machine fact, so machine-specific config lives in the
 runner's own `<runner-dir>/.env`, which the runner injects into every job.
 Every block below names each machine variable `preflight.sh --machine-vars` lists, the
 one list of them (preflight checks each is set; check_prompts.py checks each block
-names each). Run a block as the runner's user: `$(id -u)` is that user's uid. The two
+names each). The two
 blocks differ only in where the model is; `/srv/atom-runner` stands for `<runner-dir>`.
 
 Every runner sets the agent and its credential; the model endpoint is configuration
@@ -174,19 +174,16 @@ only when it is not Claude Code's default, and the default needs none:
   2e) after it, so a
   command that needs its own flags first is a one-line wrapper script the runner
   supplies (`exec <cmd> <flags> "$@"`). Unset, every seat is the worker's own family.
-- The agent's credential — one of `ANTHROPIC_API_KEY`, `ANTHROPIC_AUTH_TOKEN` or
-  `CLAUDE_CODE_OAUTH_TOKEN` (`_sandbox.sh` `AGENT_CREDENTIALS`, the variables Claude Code
-  authenticates with); `claude setup-token` gives a `CLAUDE_CODE_OAUTH_TOKEN`. The
-  sandbox passes these three and no other credential. Its `$HOME` is empty by design,
-  so a login Claude Code keeps under `~/.claude` is not seen there: a runner with none
-  of the three set reviews nothing (`env`, in `preflight.sh` and `run_one.sh`).
+- The agent's credential: what Claude Code authenticates with on this runner, e.g.
+  `ANTHROPIC_API_KEY`, or `CLAUDE_CODE_OAUTH_TOKEN` from `claude setup-token`, or the
+  runner user's own `claude` login.
 - `ANTHROPIC_BASE_URL` — optional, and not needed for Claude Code's default endpoint:
   the endpoint that agent talks to. Unset, the agent talks to Claude Code's default.
 
 Whether the model answers is asked of the agent itself, either way: before the panel,
-`run_one.sh` runs each agent in its sandbox exactly as the panel runs it, with a
-one-word prompt (`_run_lib.sh` `agent_ping`), and `preflight.sh` does the same. An
-agent that starts and does not answer is `model`; no request is made by hand.
+`run_one.sh` runs each agent exactly as the panel runs it, with a one-word prompt
+(`_run_lib.sh` `agent_ping`), and `preflight.sh` does the same. An agent that is not
+installed is `env`; one that does not answer is `model`.
 
 **A model endpoint reached over the network:**
 
@@ -196,7 +193,6 @@ cat > /srv/atom-runner/.env <<EOF
 # Machine facts only. Policy (budgets, owner map, allowlist) lives in the repo.
 TMPDIR=/srv/atom-runner/tmp
 GH_CONFIG_DIR=/srv/atom-runner/gh-config
-XDG_RUNTIME_DIR=/run/user/$(id -u)
 PATH=/usr/local/bin:/usr/bin:/bin
 ATOM_REVIEW_AGENT=claude
 CLAUDE_CODE_OAUTH_TOKEN=<the token claude setup-token printed>
@@ -211,7 +207,6 @@ mkdir -p /srv/atom-runner/tmp /srv/atom-runner/gh-config
 cat > /srv/atom-runner/.env <<EOF
 TMPDIR=/srv/atom-runner/tmp
 GH_CONFIG_DIR=/srv/atom-runner/gh-config
-XDG_RUNTIME_DIR=/run/user/$(id -u)
 PATH=/usr/local/bin:/usr/bin:/bin
 ATOM_REVIEW_AGENT=/usr/local/bin/claude   # or wherever the local claude binary lives
 ANTHROPIC_API_KEY=<the key the local server accepts>
@@ -221,7 +216,7 @@ EOF
 
 Do not copy another bot's `.env` verbatim without checking that it names this runner's
 agent, and its endpoint where it has one of its own: `preflight.sh`'s "headless agent"
-check runs that agent in its sandbox with a one-word prompt.
+check runs that agent with a one-word prompt.
 
 **Not** set in either block, because they are policy, not machine fact, and already
 live in the repo: `ATOM_RUN_BUDGET`, `ATOM_AGENT_TIMEOUT`, `ATOM_REVIEW_RETRIES`,
@@ -245,138 +240,45 @@ runs on `ubuntu-latest` and never sees the box's `.env`.
 
 Neither is required for a first run.
 
-## 2d. Agent sandbox (bubblewrap, a bounded cgroup scope)
+## 2d. A run
 
-Every finder and verifier runs in its own sandbox (`_sandbox.sh`), and `run_one.sh`
-builds one before any agent starts: a runner that cannot posts nothing and reports `env`
-("the agent sandbox (bubblewrap) could not be set up on this runner: <the reason>").
-Each sandbox is bounded as a whole -- memory, the files it writes included, and tasks --
-by a cgroup v2 scope of its own, and `_sandbox_run.py` reads its `memory.max`,
-`memory.swap.max` (0), `pids.max` and `memory.oom.group` (1: an OOM kill takes the whole
-sandbox, `_sandbox_run.py` included, whose outcome record then says `killed`) back from the kernel before the agent starts: where
-they do not hold it refuses, so **a runner without every item below reviews nothing**. Check each by hand (`preflight.sh`'s `[agent sandbox]` runs the
-same checks):
+`run_one.sh` makes the run's WORK directory (`mktemp`), runs fetch, the panel and the
+gate in it, and removes it when the review succeeded; on a failure it is kept (its
+worktrees dropped) for whoever is paged. Each agent runs in the repository checkout as
+the runner's user, with `timeout` at `ATOM_AGENT_TIMEOUT`, without the job's GitHub
+token in its environment; what it prints goes to `WORK/.agents/`, never to the job log,
+where a line could be a workflow command. A cancelled run or the job's timeout sends
+the step TERM, and `run_one.sh` ends its agents and classifies the run `flow`. The CI
+evidence K5 reads (the head's runs, the `Pre Checkin` JUnit report, failed jobs' logs)
+`fetch.sh` fetches first, bounded, into `$WORK/ci/`, with `ci/manifest.json` saying what
+is there and what is not (`_ci.py`).
 
-| needs | check | fix |
-|---|---|---|
-| cgroup v2, the unified hierarchy alone | `stat -fc %T /sys/fs/cgroup` prints `cgroup2fs` | boot the host with `systemd.unified_cgroup_hierarchy=1`; a v1 or hybrid host cannot be fixed from inside a container |
-| systemd 253 or later (a scope's `OOMPolicy=kill`: an OOM kill takes the whole sandbox), as the user manager of the runner's user | `systemctl --version` (first line); `systemd-run --user --scope --collect -- true` succeeds (what `run_one.sh` probes: where it fails, the run reports `env`) | a newer distribution, with a user D-Bus (`dbus-user-session` on Debian and Ubuntu); the runner's `.env` needs `XDG_RUNTIME_DIR=/run/user/<uid>` so `systemd-run --user` finds the manager |
-| that manager delegated the memory and pids controllers | `cat /sys/fs/cgroup/user.slice/user-$(id -u).slice/user@$(id -u).service/cgroup.controllers` lists `memory` and `pids`; `preflight.sh` shows it by opening a bounded sandbox, whose `_sandbox_run.py` reads the limits back | systemd 249+ delegates both by default; otherwise a `user@.service` drop-in with `Delegate=memory pids` |
-| linger, so that manager runs with no login session (the runner is a service) | `loginctl show-user "$(id -un)" -p Linger` prints `Linger=yes` (or `/var/lib/systemd/linger/<user>` exists) | `sudo loginctl enable-linger <user>` |
-| `bwrap` (bubblewrap) 0.4 or later (`--json-status-fd`, which `_sandbox_run.py` reads the agent's start and exit from), `unshare` (util-linux), `systemd-run` on `PATH` | `bwrap --version; unshare --version; systemd-run --version` | install them |
-| the runner's `python3` is a version `pyproject.toml`'s `requires-python` admits (3.10 or later). Nothing checks this: `_sandbox_run.py` itself refuses one older than 3.9 (the run reports `env`), and a product file whose syntax an older `ast` cannot parse is triaged as unparsed, which includes every family and reads it Deep, never fewer | `python3 --version` | install that Python first on the runner's `PATH` |
-| git 2.41 or later: `fetch.sh` asks `git merge-tree --write-tree` (2.38) whether the PR still merges into its base, and every git call whose answer `.gitattributes` can change (that merge, the diffs `_scope.py` counts, a replay's `pr.diff`, `review-depth`'s `check-attr`) reads them from the merge base, `git --attr-source` (2.41) | `preflight.sh` runs both in the checkout: `git merge-tree --write-tree HEAD HEAD`, `git --attr-source=HEAD diff --numstat HEAD HEAD`; `selftest.sh` runs `preflight.sh`'s `[runtime]` checks on the CI runner | install a newer git |
-| a `gh` whose `api` has `--slurp` (`fetch.sh` reads the PR's reviews with `gh api graphql --paginate --slurp`, one JSON array of pages) | `preflight.sh` runs `gh api --paginate --slurp rate_limit` | install a current gh |
-| unprivileged user namespaces | `unshare -Urm true` succeeds | `kernel.unprivileged_userns_clone=1` where that sysctl exists; `kernel.apparmor_restrict_unprivileged_userns=0` on Ubuntu 24.04 and later; in a container, a seccomp profile that permits `clone`/`unshare` of a user namespace (Docker's default does not) |
-
-A container meets the cgroup rows only on a cgroup v2 host and with a systemd user
-manager running inside it, which a plain `docker run` does not have; a machine that
-does not meet them fails `preflight.sh` and every review, by design.
-
-The limits, each a `.env` variable: memory of the whole sandbox, the agent's tmpfs
-included (`ATOM_SANDBOX_MEMORY`, default 8 GiB); its tasks (`ATOM_SANDBOX_TASKS`,
-default 1024); the one tmpfs that holds everything it can write -- its `/tmp`, its
-`$HOME` and its own directory, copied in before and back after (`ATOM_SANDBOX_FS`,
-default 2 GiB). There is no per-process limit besides: the memory bound covers every
-process of the sandbox, the tmpfs's pages included, and the tmpfs every file it can
-write. `selftest.sh`'s `[sandbox bounds]` (`_bounds_test.sh`) shows each enforced in a
-real sandbox: past the memory bound the agent is OOM-killed, past the task bound a fork
-gets `EAGAIN`, past the tmpfs a write gets `ENOSPC`, a tmpfs larger than the memory
-bound cannot be filled past it, and a double-forked process does not outlive the
-sandbox, and an agent that stops every process it can see is still killed at its time
-limit. Raise a bound if the agent cannot start under it.
-
-A review is a run (`_run.sh`; `<run>` the name of the run's WORK directory, from
-`mktemp`). Its processes and units:
-- the workflow step's `run_one.sh`, outside any unit of the run: it starts `_run.sh`,
-  passes it a TERM or INT as TERM, and classifies how the run ended;
-- `review-pr-<run>.scope`, the run's holder (`_run.sh` again): the run is live while
-  this unit is active. It stops the slice whole when the work ends or it is sent TERM;
-- the slice `review-pr-<run>.slice`, everything the run does: the work (`run_one.sh` in
-  its run) and its background jobs in `review-pr-<run>-body.scope`, each sandbox in
-  `review-pr-<run>-<agent>.scope`, with `RuntimeMaxSec` its time limit plus
-  `ATOM_SANDBOX_GRACE` (default 120s).
-
-The run started once its work runs: the work's tether (`_sandbox_run.py tether`) makes a
-file just before it execs the work, in a directory `_run.sh` keeps beside WORK and out of
-the work's reach; a run whose holder or body scope did not start ends `env`, exit 9 --
-unless `_run.sh` was sent TERM: a run told to stop exits 143 wherever the TERM found it,
-before its work started included, with no `env` message. `_run.sh` made WORK and removes
-it once the run is over: whole when the review succeeded, and on a failure keeps it (its
-worktrees dropped) for whoever is paged to read. The units, not the process tree, own the
-lifetime. A
-SIGKILL of:
-- the step's `run_one.sh` ends nothing of the run: the holder runs it to its end, which
-  stops the slice;
-- the holder: its unit is gone, so its jobs start no further attempt (`run_live`), the
-  work dies with it (the tether's `PR_SET_PDEATHSIG`), and what else is in the slice is
-  stopped by the next run's start or `preflight.sh` (`sandbox_sweep`, every slice whose
-  holder's unit is gone); the step's `run_one.sh` classifies it `flow`;
-- the work (in the body scope): the holder sees it end and stops the slice whole;
-- a sandbox's agent: its sandbox records the kill, and the run carries on.
-A sandbox ends at `RuntimeMaxSec`, by systemd, even with its own runner stopped. `systemctl --user
-list-units 'review-pr-*'` shows what is live.
-
-What happened to each agent is its sandbox's outcome record (`_sandbox_run.py`, beside
-the agent's directory, out of its reach), never an exit code: the agent's own exit code,
-a timeout, a sandbox that did not start it or copy its directory back (`env`, not
-retried), or a kill at its bounds. An agent's own failure, whatever code it exits with,
-is retried.
-
-The agent program and its configuration must be readable inside it. The sandbox sees
-the system directories (`/usr /bin /sbin /lib* /etc`), the repository and the run's
-trees; `$HOME` and `/tmp` are empty and private. An agent installed or configured
-anywhere else -- a wrapper's own configuration directory included -- needs
-`ATOM_SANDBOX_RO` in the `.env`: the paths it must read, space-separated.
-
-`preflight.sh`'s `[agent sandbox]` builds the same sandbox, starts each configured
-agent in it (`--version`) and asks each for a one-word answer there, run as a review
-runs it (`agent_ping`); `run_one.sh` does the same before any agent runs: a runner
-where one cannot start reports `env`, one that starts and does not answer `model`.
-
-What an agent can reach, and cannot: it writes only its own directory (and its private
-`/tmp` and `$HOME`, gone when it ends), all three in one tmpfs of `ATOM_SANDBOX_FS`
-bytes, and with everything it starts it stays inside its scope's memory and task limits; it reads no bot token, `~/.git-credentials`, gh
-login, runner `.env` or runner credential, and its environment holds only its own
-credential and endpoint variables (`_sandbox.sh` `AGENT_CREDENTIALS`,
-`AGENT_ENDPOINT_VARS`), locale and `PATH`: no GitHub token, live or replay
-(`_sandbox_test.py`, `_panel_test.sh`'s `escape`). Its time limit is enforced from outside it, by
-`_sandbox_run.py` (past it, the sandbox's pid 1 is killed from a namespace no process in
-the sandbox can reach), and nothing it started outlives it: every process is in the sandbox's pid namespace, which the kernel
-empties, killing and reaping each one, before the sandbox returns; and none of them
-had the host's copy of its directory in reach, only the tmpfs copied back after.
-What an agent prints goes to a file under the run's `.sandbox/`, never to the job log,
-where a line could be a workflow command. The sandbox shares the host's network
-(`--share-net`): the agent process reaches its model endpoint directly, and the agent
-has no tool that opens a connection (section 2e). The CI evidence K5 reads (the head's
-runs, the `Pre Checkin` JUnit report, failed jobs' logs) `fetch.sh` fetches before the
-agents start, bounded, into `$WORK/ci/`, read-only, with `ci/manifest.json` saying what
-is there and what is not (`_ci.py`, `_ci_test.py`).
-Every agent can read its own credential variable, which it needs.
+The runner needs git 2.41 or later (`fetch.sh` asks `git merge-tree --write-tree`
+whether the PR still merges into its base, and reads `.gitattributes` from the merge
+base with `git --attr-source`), a `gh` whose `api` has `--slurp`, and a `python3` that
+`pyproject.toml`'s `requires-python` admits (3.10 or later). `preflight.sh --runtime`
+checks the git and gh forms.
 
 ## 2e. Agent permissions (Claude Code's own, no bypass)
 
-The agents read code and write their own output files; nothing else. Every agent
-command -- each finder and verifier, and the one-word answer above -- runs in Claude
-Code's permission system, never past it, with the arguments `_run_lib.sh` `agent_args`
-gives (selftest.sh `[agent permissions]`; `_panel_test.sh`'s stub agent refuses any
-other argv):
+The agents read code, run read-only commands, and write their own output files.
+Every agent command -- each finder and verifier, and the one-word answer above -- runs
+in Claude Code's permission system, never past it, with the arguments `_run_lib.sh`
+`agent_args` gives (selftest.sh `[agent permissions]`; `_panel_test.sh`'s stub agent
+refuses any other argv):
 
 | argument | what it does (Claude Code docs) |
 |---|---|
-| `--tools Read,Grep,Glob,Edit,Write` | the only built-in tools the agent has: no `Bash`, `WebFetch`, `WebSearch`, `Agent` or any other ([CLI reference](https://code.claude.com/docs/en/cli-reference), `--tools`; naming `Glob` and `Grep` there is what gives them on Linux: [tools reference](https://code.claude.com/docs/en/tools-reference#glob-tool-behavior)) |
-| `--disallowedTools 'mcp__*'` | removes every MCP tool, which `--tools` does not cover ([CLI reference](https://code.claude.com/docs/en/cli-reference), `--tools` and `--disallowedTools`) |
-| `--permission-mode dontAsk` | every call that would ask is denied; reads in the working directories and calls an allow rule names still run ([permission modes](https://code.claude.com/docs/en/permission-modes#allow-only-pre-approved-tools-with-dontask-mode)). Set explicitly: a `-p` run's own default has changed across versions ([permission modes](https://code.claude.com/docs/en/permission-modes#which-mode-a-session-starts-in)) |
-| `--add-dir <own dir> <read trees>` | its own directory and `head/`, `merge-target/`, `ci/` become working directories, where Read, Grep and Glob need no approval ([permissions](https://code.claude.com/docs/en/permissions#permission-system)); the working directory itself is the repository |
-| `--allowedTools 'Edit(//<own dir>/**)'` | the one allow rule: editing and writing files under its own directory (`Edit` rules apply to every built-in tool that edits files, `//` an absolute path: [permissions](https://code.claude.com/docs/en/permissions), Read and Edit rules). Any other write asks, and so is denied |
-
-The sandbox (section 2d) bounds the agent process whatever Claude Code does; these
-arguments bound what the model can ask it to do.
+| `--tools Read,Grep,Glob,Edit,Write,Bash` | the built-in tools the agent has: no `WebFetch`, `WebSearch`, `Agent` or any other ([CLI reference](https://code.claude.com/docs/en/cli-reference), `--tools`) |
+| `--disallowedTools 'mcp__*'` | removes every MCP tool, which `--tools` does not cover |
+| `--permission-mode dontAsk` | every call that would ask is denied; reads in the working directories and calls an allow rule names still run ([permission modes](https://code.claude.com/docs/en/permission-modes#allow-only-pre-approved-tools-with-dontask-mode)) |
+| `--add-dir <own dir> <read trees>` | its own directory and `head/`, `merge-target/`, `ci/` become working directories, where Read, Grep and Glob need no approval; the working directory itself is the repository |
+| `--allowedTools 'Edit(//<own dir>/**)' 'Bash(git log *)' ...` | writing files under its own directory alone (`Edit` rules cover every tool that edits files, `//` an absolute path); git's read subcommands, `git apply --check`, `wc`, the finder's own `_panel.py union`, and live (not in a replay) `curl -s https://api.github.com/*`. A Bash rule matches each subcommand of a compound command, so `git log && rm x` needs `rm` allowed too ([permissions](https://code.claude.com/docs/en/permissions), "Compound commands") |
 
 ## 3. gh auth off the job environment
 
 `fetch.sh` calls `gh` to read the PR. Authenticate it under `GH_CONFIG_DIR` rather than exporting
-`GH_TOKEN`. The agents' sandbox hides both anyway (section 2d); this keeps the token out of
+`GH_TOKEN`; this keeps the token out of
 every other process of the job too. Substitute the runner's own `GH_CONFIG_DIR` from
 section 2:
 

@@ -16,29 +16,37 @@
 : "${ATOM_REVIEW_AGENT:=claude}"
 # How long the agent's one-word answer (agent_ping) may take, its start included.
 : "${ATOM_MODEL_PROBE_TIMEOUT:=120}"
-# The only tools an agent has (Claude Code --tools): it reads code and writes its own
-# output files. No Bash, no web tools, no subagents; MCP tools, which --tools does not
-# cover, are denied by name. RUNNER-SETUP.md 2e cites the Claude Code docs for each flag.
-AGENT_TOOLS="Read,Grep,Glob,Edit,Write"
+# The tools an agent has (Claude Code --tools): it reads code, runs the read-only
+# commands AGENT_BASH allows, and writes its own output files. RUNNER-SETUP.md section 2e.
+AGENT_TOOLS="Read,Grep,Glob,Edit,Write,Bash"
+# The Bash commands an agent may run (Claude Code allow rules; dontAsk denies the rest):
+# git's read subcommands, wc, `git apply --check`, and, live, GitHub's public API without
+# a token (AGENT_GITHUB, K1: is another PR merged); a replay (ATOM_REVIEW_HEAD) asks
+# GitHub nothing, since it answers as of today.
+AGENT_BASH=("Bash(git log *)" "Bash(git show *)" "Bash(git blame *)" "Bash(git diff *)"
+            "Bash(git grep *)" "Bash(git cat-file *)" "Bash(git ls-files *)"
+            "Bash(git ls-tree *)" "Bash(git rev-parse *)" "Bash(git merge-base *)"
+            "Bash(git apply --check *)" "Bash(wc *)")
+AGENT_GITHUB="Bash(curl -s https://api.github.com/*)"
 # The prompt agent_ping sends: the smallest answer an agent gives.
 PING_PROMPT="Reply with the single word: ok"
 
-. "$(dirname "${BASH_SOURCE[0]}")/_sandbox.sh"
-
 # Any non-zero exit or signal (a cancel or the job's timeout sends TERM, which skips a
 # plain EXIT trap) that did not classify itself still leaves a status (STATUS, `flow`) for
-# _notify.py, and a line in the log saying so. Ending the run's jobs and agents is _run.sh's.
+# _notify.py, and a line in the log saying so.
 _on_exit() { local ec=$?; if [ "$ec" -ne 0 ] && [ ! -f "$STATUS" ]; then printf "flow\trun_one exited unexpectedly (code %s) with no classified failure -- see the job log\n" "$ec" > "$STATUS"; echo "run_one exited unexpectedly (code $ec) with no classified failure -- the last line above is where it stopped" >&2; fi; _drop_worktrees; return 0; }
-# run_one.sh outside its run holds the run's _run.sh as its child (RUN_PID), which a
-# background child's ignored INT would never reach: a signal is passed on as TERM, and
-# the run waited for, its status its own.
-# What signals run_one.sh is the workflow: a cancelled run, or the job's timeout-minutes
-# reached (INT, then TERM, to the step's pid). An agent's own timeout never does: it is
-# _sandbox_run.py's, recorded as the attempt's outcome (run_agent, agent_fail).
-_on_signal() { if [ -n "${RUN_PID:-}" ]; then kill -TERM "$RUN_PID" 2>/dev/null || true; while kill -0 "$RUN_PID" 2>/dev/null; do wait "$RUN_PID" || true; done; fi; [ -f "$STATUS" ] || { printf "flow\trun_one was stopped by a signal: the workflow run was cancelled, or the job reached its timeout-minutes -- see the job log\n" > "$STATUS"; echo "run_one was stopped by a signal: the workflow run was cancelled, or the job reached its timeout-minutes" >&2; }; _drop_worktrees; exit 143; }
-# WORK is kept on failure for whoever is paged (_run.sh removes it on success); what git
-# can make again is dropped: the merge target's worktree (unregistered from $PROJ) and the
-# head images (head_images). The text artifacts stay.
+# A cancelled run or the job's timeout-minutes (INT, then TERM, to the step's pid, which
+# is run_one.sh's): every background job and the agent it runs end with it.
+_on_signal() {
+  local j
+  for j in $(jobs -p); do pkill -TERM -P "$j" 2>/dev/null || true; kill -TERM "$j" 2>/dev/null || true; done
+  wait || true
+  [ -f "$STATUS" ] || { printf "flow\trun_one was stopped by a signal: the workflow run was cancelled, or the job reached its timeout-minutes -- see the job log\n" > "$STATUS"; echo "run_one was stopped by a signal: the workflow run was cancelled, or the job reached its timeout-minutes" >&2; }
+  _drop_worktrees; exit 143
+}
+# WORK is kept on failure for whoever is paged (run_one.sh removes it on success); what
+# git can make again is dropped: the merge target's worktree (unregistered from $PROJ)
+# and the head images (head_images). The text artifacts stay.
 _drop_worktrees() {
   [ -n "${W:-}" ] || return 0
   if [ -d "$W/merge-target" ]; then
@@ -75,29 +83,41 @@ preflight_prompts() {  # <skill dir>
 
 # AGENT_ARGS, what every agent command carries after its entrypoint, the prompt after it
 # (run_panel's finders and verifiers, agent_ping): headless (-p) in dontAsk mode, so a
-# call no rule allows is denied, never run; AGENT_TOOLS alone; read access to <own dir>
-# and the <read tree>s besides its working directory (--add-dir); and one allow rule,
-# Edit (which covers Write) under <own dir>, the one place it writes its output. The
-# list options take the words that follow them up to the next option, so -p ends them.
+# call no rule allows is denied, never run; AGENT_TOOLS alone, MCP denied by name;
+# read access to <own dir> and the <read tree>s besides its working directory
+# (--add-dir); and the allow rules: Edit (which covers Write) under <own dir>, the one
+# place it writes, AGENT_BASH, and the finder's own check (`_panel.py union`, the skill
+# in AGENT_ROOT). The list options take the words that follow them up to the next
+# option, so -p ends them.
 agent_args() {  # <own dir> [<read tree>...]
+  local allow=("Edit(/$1/**)" "${AGENT_BASH[@]}")
+  if [ -z "${ATOM_REVIEW_HEAD:-}" ]; then allow+=("$AGENT_GITHUB"); fi
+  allow+=("Bash(python3 ${AGENT_ROOT:-$PWD}/.claude/skills/review-pr/_panel.py union *)")
   AGENT_ARGS=(--tools "$AGENT_TOOLS" --disallowedTools 'mcp__*' --permission-mode dontAsk
-              --add-dir "$@" --allowedTools "Edit(/$1/**)" -p)
+              --add-dir "$@" --allowedTools "${allow[@]}" -p)
 }
 
-# Whether the model answers, asked of the agent itself: <agent> run in SBX exactly as the
-# panel runs it (its argv, AGENT_ARGS; its environment, sandbox_env), with a one-word
-# prompt. No request is made here by hand, so what is checked
-# is what the review needs: that agent, with its credential, at its endpoint, naming its
-# model. PING_CLASS: `ok` (it exited 0 and printed an answer), else the sandbox's outcome
-# class (sandbox_outcome), `agent:0` when it exited 0 and printed nothing. What it
-# printed goes to <log> and <log>.err, never the job log. Run in the shell that built SBX
-# (sandbox_argv), never a command substitution.
+# <cmd...> as an agent runs: in AGENT_ROOT, within <seconds>, with no GitHub token in
+# its environment (the agents read GitHub's public API alone). Its exit code; 124 when
+# the time ran out. In the background and waited for, so a signal to run_one.sh is taken
+# at once (_on_signal ends it).
+agent_run() {  # <seconds> <log> <cmd...>
+  local secs="$1" log="$2" rc=0; shift 2
+  (cd "$AGENT_ROOT" && exec env -u GH_TOKEN -u GITHUB_TOKEN timeout "$secs" "$@") > "$log" 2>&1 &
+  wait $! || rc=$?
+  return "$rc"
+}
+
+# Whether the model answers, asked of the agent itself, run exactly as the panel runs it
+# (its argv, AGENT_ARGS), with a one-word prompt. PING_CLASS: `ok` (it exited 0 and
+# printed an answer), `timeout`, else `exit:<code>`. What it printed goes to <log>,
+# never the job log.
 agent_ping() {  # <agent> <log>
-  rm -f "$SBX_STATUS"
-  "${SBX[@]}" "$1" "${AGENT_ARGS[@]}" "$PING_PROMPT" > "$2" 2> "$2.err" || true
-  sandbox_end "$SBX_UNIT"
-  PING_CLASS=$(sandbox_outcome "$SBX_STATUS")
-  if [ "$PING_CLASS" = agent:0 ] && [ -s "$2" ]; then PING_CLASS=ok; fi
+  local rc=0
+  agent_run "$ATOM_MODEL_PROBE_TIMEOUT" "$2" "$1" "${AGENT_ARGS[@]}" "$PING_PROMPT" || rc=$?
+  if [ "$rc" -eq 0 ] && [ -s "$2" ]; then PING_CLASS=ok
+  elif [ "$rc" -eq 124 ]; then PING_CLASS=timeout
+  else PING_CLASS="exit:$rc"; fi
 }
 
 # A file whose text the PR or an agent controls, in the job log: between GitHub's
@@ -114,32 +134,19 @@ log_untrusted() {  # <file>
   printf '\n::%s::\n' "$tok"
 }
 
-# 1) fetch (the skill's own Step-1 fetcher) into the run's WORK dir, W -- the directory
-# _run.sh made for the run, whose name is the run's id -- and named to it (REVIEW_WORK):
-# where the run is is known before fetch.sh says anything. What it prints -- the PR's
-# own text among it: comments, paths, conflicted file names -- goes to $W/fetch.out, and
-# to the log only through log_untrusted.
+# 1) fetch (the skill's own Step-1 fetcher) into the run's WORK dir, W, made here (and
+# removed by run_one.sh when the review succeeds). What fetch.sh prints -- the PR's own
+# text among it: comments, paths, conflicted file names -- goes to $W/fetch.out, and to
+# the log only through log_untrusted.
 fetch_work() {
   say "fetch..."
-  W="$REVIEW_PR_RUN_DIR"
+  W=$(mktemp -d "${TMPDIR:-/tmp}/review-pr-XXXXXX")
   # errexit must not win here: a failing fetch is classified below, never an exit with
   # no status.
   local rc=0
-  (cd "$PROJ" && export REVIEW_WORK="$W" && with_fetch_token bash "$SKILL/fetch.sh" "$PR" "$REPO") > "$W/fetch.out" 2>&1 || rc=$?
+  (cd "$PROJ" && export REVIEW_WORK="$W" && bash "$SKILL/fetch.sh" "$PR" "$REPO") > "$W/fetch.out" 2>&1 || rc=$?
   log_untrusted "$W/fetch.out"
   [ "$rc" -eq 0 ] || fetch_failed "$rc"
-}
-
-# with_fetch_token <command...>: run it on the token fetch.sh fetches with -- run_one.sh's
-# GH_FALLBACK_TOK where it took one (gh's own login failed), else the environment's own
-# (the job's GH_TOKEN). fetch.sh and every question about its quota go through here, so
-# the quota asked is always the quota fetch.sh spent.
-with_fetch_token() {
-  if [ -n "$GH_FALLBACK_TOK" ]; then
-    GH_TOKEN="$GH_FALLBACK_TOK" GITHUB_TOKEN="$GH_FALLBACK_TOK" "$@"
-  else
-    "$@"
-  fi
 }
 
 # A head already reviewed (scope.json `reviewed`, _scope.reviewed: the bot's newest
@@ -155,6 +162,7 @@ reviewed_stop() {
     python3 "$SKILL/_collect.py" reviewed "$W" \
       || fail flow 8 "this head is already reviewed, and that could not be recorded for _publish.py -- see the line above"
     say "this head is already reviewed: ${ATOM_BOT_LOGIN:-the bot}'s newest review is on it; no agent runs and nothing is posted"
+    _drop_worktrees; rm -rf "$W"
     exit 0
   fi
 }
@@ -172,12 +180,12 @@ agent_root() {
   AGENT_ROOT="$W/repo"
 }
 
-# rate_limit <jq path>: one number of GitHub's own account of fetch.sh's token's quota
-# (with_fetch_token), or ''. /rate_limit does not itself count against the quota, so it
+# rate_limit <jq path>: one number of GitHub's own account of fetch.sh's token's quota,
+# or ''. /rate_limit does not itself count against the quota, so it
 # answers while it is spent.
 rate_limit() {
   local v
-  v=$(with_fetch_token gh api rate_limit --jq "$1" 2>/dev/null) || v=""
+  v=$(gh api rate_limit --jq "$1" 2>/dev/null) || v=""
   case "$v" in ''|*[!0-9]*) echo "" ;; *) echo "$v" ;; esac
 }
 
@@ -205,72 +213,49 @@ fetch_failed() {  # <fetch.sh's exit code>
   fail env 1 "fetch.sh failed (exit $1), its output is above ($W/fetch.out) -- check gh auth/token, network, git and disk on the runner"
 }
 
-# Each agent attempt gets ATOM_AGENT_TIMEOUT, enforced by _sandbox_run.py outside the
-# agent's sandbox. What happened to an attempt is its sandbox's outcome record (<status file>, _sandbox_run.py
-# `outcome`), never its exit code, which the agent and every layer between can set:
-# `agent:<code>` the agent exited with that code; `timeout`; `setup` (the sandbox did not
-# start the agent, failed while it ran, or did not copy its directory back: the runner's);
-# `killed` (_sandbox_run.py itself ended while the agent ran: the scope's OOM kill past
-# ATOM_SANDBOX_MEMORY, or the run being killed). Only an agent's own failure is retried, up to
-# ATOM_REVIEW_RETRIES (default 2) attempts -- a slow generation is slow again, and a
-# sandbox the same on a retry -- and an attempt succeeds when the agent exited 0 and left
-# a non-empty output file.
-run_agent() {  # <label> <prompt-file> <out-file> <cause file> <state dir> <status file> <cmd...>
+# Each agent attempt gets ATOM_AGENT_TIMEOUT (agent_run). Only an agent's own failure is
+# retried, up to ATOM_REVIEW_RETRIES (default 2) attempts; a timeout is not (a slow
+# generation is slow again). An attempt succeeds when the agent exited 0 and left a
+# non-empty output file.
+run_agent() {  # <label> <prompt-file> <out-file> <cause file> <log dir> <cmd...>
   # The agents of a phase run in background subshells, where a variable set here is lost:
   # the class of a failure goes to <cause file> for the caller to read (cause_of). In
-  # <state dir>, what attempt n's sandbox and agent printed goes to <n>.log: never to the
-  # job log, where a line an agent prints could be a workflow command (::error, ...).
-  local label="$1" pf="$2" out="$3" cause="$4" st="$5" status="$6"; shift 6
-  local n=0 max="${ATOM_REVIEW_RETRIES:-2}" class
+  # <log dir>, what attempt n's agent printed goes to <n>.log: never to the job log, where
+  # a line an agent prints could be a workflow command (::error, ...).
+  local label="$1" pf="$2" out="$3" cause="$4" st="$5"; shift 5
+  local n=0 max="${ATOM_REVIEW_RETRIES:-2}" rc
   mkdir -p "$st"
   while :; do
-    # Never start an attempt for a run that is over: a job left behind by a run
-    # SIGKILLed between attempts (its holder's unit gone, _run.sh) starts nothing.
-    if ! run_live; then
-      printf 'killed\n' > "$cause"
-      say "$label: the run is over (its unit is not active); no attempt started"; return 1
-    fi
     # Never start an attempt that cannot finish inside the run budget. The job cap would kill it
     # mid-flight, and a run killed there dies with no classified status at all.
     if [ $(( $(date +%s) + ${ATOM_AGENT_TIMEOUT} )) -gt "$DEADLINE" ]; then
       printf 'budget\n' > "$cause"
       say "$label: not enough run budget left to start an attempt"; return 1
     fi
-    n=$((n + 1)); rm -f "$out" "$status"
-    # exec: the sandbox's runner is this shell's own child, and dies with it
-    # (_sandbox_run.py step 0); no subshell is left between them to outlive a kill.
-    (cd "$AGENT_ROOT" && exec "$@" "$(cat "$pf")" >"$st/$n.log" 2>&1) || true
-    # Whatever of the attempt's scope is left is ended before the next takes its name.
-    if [ -n "${SBX_UNIT:-}" ]; then sandbox_end "$SBX_UNIT"; fi
-    class=$(sandbox_outcome "$status")
-    if [ "$class" = agent:0 ] && [ -s "$out" ]; then return 0; fi
-    case "$class" in
-      agent:*) ;;
-      *) printf '%s\n' "$class" > "$cause"
-         say "$label: $class ($st/$n.log) -- not retried"; return 1 ;;
-    esac
+    n=$((n + 1)); rm -f "$out"
+    rc=0; agent_run "$ATOM_AGENT_TIMEOUT" "$st/$n.log" "$@" "$(cat "$pf")" || rc=$?
+    if [ "$rc" -eq 0 ] && [ -s "$out" ]; then return 0; fi
+    if [ "$rc" -eq 124 ]; then
+      printf 'timeout\n' > "$cause"
+      say "$label: timed out ($st/$n.log) -- not retried"; return 1
+    fi
     if [ "$n" -ge "$max" ]; then
       printf 'agent\n' > "$cause"
       say "$label failed after $max attempts (model backend error?)"; return 1
     fi
-    say "$label attempt $n failed ($class, transient?); retrying in $((n * 10))s"; sleep $((n * 10))
+    say "$label attempt $n failed (exit $rc, transient?); retrying in $((n * 10))s"; sleep $((n * 10))
   done
 }
 
 # Triage an agent failure by its class (run_agent's cause). A timeout is this pipeline's own
 # budget, not a backend fault, so it routes to flow -- a review that needs longer must never
-# page the model owner. Nor does a sandbox that failed (the runner's: env) or one killed
-# while its agent ran (the agent's memory, or the run itself: flow).
+# page the model owner.
 agent_fail() {  # <label> <class> <exit-code-for-a-backend-fault>
   case "$2" in
     budget)
       fail flow 6 "the $1 never started: ATOM_RUN_BUDGET=${ATOM_RUN_BUDGET}s for the whole run was already spent. Raising ATOM_AGENT_TIMEOUT makes this refusal fire sooner, not later -- raise the budget and the job's timeout-minutes together" ;;
     timeout)
       fail flow 6 "the $1 did not finish within ATOM_AGENT_TIMEOUT=${ATOM_AGENT_TIMEOUT}s, so the review is withheld (nothing unverified is posted); the backend answered normally -- raise it in the runner .env and re-comment to retry" ;;
-    setup)
-      fail env 9 "the $1's sandbox did not start it, failed while it ran, or did not copy its directory back (the reason is in its log under .sandbox/); not a backend fault, not retried, and nothing is posted -- RUNNER-SETUP.md 'Agent sandbox'" ;;
-    killed)
-      fail flow 6 "the $1's sandbox was killed while it ran: past its ATOM_SANDBOX_MEMORY bound (an OOM kill takes the whole scope), or the run itself was stopped; not a backend fault, not retried, and nothing is posted" ;;
   esac
   fail model "$3" "the $1 failed -- the model backend errored or returned nothing"
 }
@@ -282,11 +267,8 @@ agent_fail() {  # <label> <class> <exit-code-for-a-backend-fault>
 # checks and keeps the rest. Each verifier gets its own seat (_panel.py seat: the union, the
 # diff, the PR, the rules and the two trees) and writes a ballot there. A finding is posted
 # on a majority of the seats; a verifier that does not finish abstains, so a finding short
-# of that majority is held back.
-# Every agent runs in its own sandbox (_sandbox.sh), its directory the one place it can
-# write: $W, the other seats, the union and the run's facts are the script's alone, and
-# the gate reads every file it needs once. ATOM_REVIEW_FINDERS and ATOM_REVIEW_VERIFIERS
-# set the counts, both 1 by default until evals/ scores the panel (evals/README.md).
+# of that majority is held back. ATOM_REVIEW_FINDERS and ATOM_REVIEW_VERIFIERS set the
+# counts, both 1 by default until evals/ scores the panel (evals/README.md).
 lens() {  # <k>: finder k's primary lens; one finder runs all of SKILL.md with none
   if [ "$NF" = 1 ]; then echo "all of SKILL.md, no primary lens"; else echo "${LENSES[$(( ($1 - 1) % 3 ))]}"; fi
 }
@@ -302,11 +284,10 @@ seat_agent() {  # <k>
   else echo "$AGENT"; fi
 }
 
-cause_of() { cat "$SBX_DIR/$1.cause" 2>/dev/null || echo agent; }
+cause_of() { cat "$LOGS/$1.cause" 2>/dev/null || echo agent; }
 
 # The directories of WORK an agent reads and never writes: the head's files, the merge
-# target and the CI evidence (fetch.sh), each linked into its directory and bound
-# read-only into its sandbox.
+# target and the CI evidence (fetch.sh), each linked into its directory.
 READ_TREES=(head merge-target ci)
 
 seed() {  # <dir>: a finder's own directory -- the fetched files copied, READ_TREES linked
@@ -315,10 +296,6 @@ seed() {  # <dir>: a finder's own directory -- the fetched files copied, READ_TR
   for t in "${READ_TREES[@]}"; do
     if [ -d "$W/$t" ]; then ln -sfn "$W/$t" "$1/$t"; fi
   done
-}
-
-sandbox_for() {  # <own dir>: SBX for an agent that writes only there
-  sandbox_argv "$1" "$AGENT_ROOT" "$ATOM_AGENT_TIMEOUT" ${TREES[@]+"${TREES[@]}"}
 }
 
 phase() {  # <label> -- refuse a phase the budget cannot fit, as run_agent refuses an attempt
@@ -341,45 +318,30 @@ run_panel() {
   # Seat k: the refuter alone for one seat; with more, a second family and the worker's own
   # alternate (the second family first), so the panel mixes families whenever one exists.
   SECOND="$(second_agent)"
-  # What each agent's sandbox reported and printed (SBX_DIR/<agent>/) and why a timeout
-  # happened (SBX_DIR/<agent>.cause): the script's, in $W.
-  SBX_DIR="$W/.sandbox"; mkdir -p "$SBX_DIR"
-  # Every agent's scope is in the run's slice, and ends with the run (_run.sh).
-  run_live || fail flow 9 "the panel is not in a live run (run_one.sh runs as one, through _run.sh); no agent starts outside one"
+  # What each agent printed (LOGS/<agent>/) and why it failed (LOGS/<agent>.cause).
+  LOGS="$W/.agents"; mkdir -p "$LOGS"
   TREES=()
   for t in "${READ_TREES[@]}"; do if [ -d "$W/$t" ]; then TREES+=("$W/$t"); fi; done
-  # Fail closed: no sandbox, no panel, nothing posted. Proven on a throwaway directory
-  # before any agent starts, so a box that cannot build one says so as an environment fault
-  # instead of retrying the agent as a backend error.
-  sandbox_env || fail env 9 "the agent sandbox has no environment to start from; the panel did not run and nothing is posted"
-  mkdir -p "$SBX_DIR/probe"
-  sandbox_argv "$SBX_DIR/probe" "$AGENT_ROOT" "$ATOM_MODEL_PROBE_TIMEOUT" ${TREES[@]+"${TREES[@]}"}
-  agent_args "$SBX_DIR/probe" ${TREES[@]+"${TREES[@]}"}
-  # In this shell, which built SBX (sandbox_argv), not a command substitution's.
-  sandbox_ok true 2> "$SBX_DIR/probe.err" \
-    || { _sbx_err=$(cat "$SBX_DIR/probe.err"); fail env 9 "the agent sandbox (bubblewrap) could not be set up on this runner: ${_sbx_err:-bwrap failed}; the panel did not run and nothing is posted -- RUNNER-SETUP.md 'Agent sandbox'"; }
-  # Each agent this run can launch must start inside it too, as preflight.sh checks: one
-  # that cannot is the runner's setup (where it is installed, its limits), not the backend.
   _agents=("$AGENT" "$REFUTER_BIN")
   if [ "$NV" != 1 ] && [ -n "$SECOND" ]; then _agents+=("$SECOND"); fi
-  for _a in "${_agents[@]}"; do
-    sandbox_ok "$_a" --version >/dev/null 2>&1 \
-      || fail env 9 "the agent $_a does not start inside its sandbox on this runner; the panel did not run and nothing is posted -- RUNNER-SETUP.md 'Agent sandbox' (ATOM_SANDBOX_RO, the ATOM_SANDBOX_* limits)"
-  done
-  # Then each answers a one-word prompt there, as it will be run (agent_ping): one that
-  # starts and does not answer is the model's -- its endpoint down, its credential
-  # refused, its model not served -- and nothing runs. One that answers slowly (past
-  # ATOM_SLOW_PROBE_S, default 15s) would not finish several concurrent finders inside
-  # the budget: this run uses one finder, and the card says so.
+  # Each agent this run can launch answers a one-word prompt first, as it will be run
+  # (agent_ping): one that is not installed is the runner's; one that does not answer is
+  # the model's -- its endpoint down, its credential refused, its model not served -- and
+  # nothing runs. One that answers slowly (past ATOM_SLOW_PROBE_S, default 15s) would not
+  # finish several concurrent finders inside the budget: this run uses one finder, and
+  # the card says so.
+  agent_args "$LOGS" ${TREES[@]+"${TREES[@]}"}
   _pinged=" "
   for _a in "${_agents[@]}"; do
     # One entrypoint named twice (the refuter is the worker's own) is asked once.
     case "$_pinged" in *" $_a "*) continue ;; esac
     _pinged="$_pinged$_a "
+    command -v "$_a" >/dev/null 2>&1 \
+      || fail env 9 "the agent $_a is not installed on this runner (not on PATH, not executable); the panel did not run and nothing is posted -- RUNNER-SETUP.md section 2"
     _ping_t0=$(date +%s)
-    agent_ping "$_a" "$SBX_DIR/ping.log"
+    agent_ping "$_a" "$LOGS/ping.log"
     [ "$PING_CLASS" = ok ] \
-      || fail model 5 "the agent $_a, run in its sandbox as the panel runs it, gave no answer to a one-word prompt ($PING_CLASS, within ATOM_MODEL_PROBE_TIMEOUT=${ATOM_MODEL_PROBE_TIMEOUT}s): the model endpoint (${ANTHROPIC_BASE_URL:-api.anthropic.com, the Claude Code default}) is down, refused the agent's credential, or does not serve its model; what it printed is in .sandbox/ping.log; the panel did not run and nothing is posted"
+      || fail model 5 "the agent $_a gave no answer to a one-word prompt ($PING_CLASS, within ATOM_MODEL_PROBE_TIMEOUT=${ATOM_MODEL_PROBE_TIMEOUT}s): the model endpoint (${ANTHROPIC_BASE_URL:-api.anthropic.com, the Claude Code default}) is down, refused the agent's credential, or does not serve its model; what it printed is in .agents/ping.log; the panel did not run and nothing is posted"
     _ping_s=$(( $(date +%s) - _ping_t0 ))
     if [ "$_a" = "$AGENT" ] && [ "$_ping_s" -gt "${ATOM_SLOW_PROBE_S:-15}" ] && [ "$NF" != 1 ]; then
       say "the agent took ${_ping_s}s for a one-word answer -- one finder this run"
@@ -395,12 +357,10 @@ run_panel() {
     # steps.json with every key and entry union asks for, empty (_panel.skeleton).
     python3 "$SKILL/_panel.py" skeleton "$W" "$d" \
       || fail flow 8 "could not write the finders' steps.json skeleton (the line above says why)"
-    LENS="$(lens "$k")" REVIEW_PROJ="$AGENT_ROOT" bash "$SKILL/render.sh" worker "$d" > "$SBX_DIR/finder-$k.prompt"
-    # The sandbox is built in the background job that runs it (sandbox_argv).
-    { sandbox_for "$d" && agent_args "$d" ${TREES[@]+"${TREES[@]}"} &&
-      run_agent "finder-$k" "$SBX_DIR/finder-$k.prompt" "$d/card.json" \
-        "$SBX_DIR/finder-$k.cause" "$SBX_DIR/finder-$k" "$SBX_STATUS" \
-        "${SBX[@]}" "$AGENT" "${AGENT_ARGS[@]}"; } &
+    LENS="$(lens "$k")" REVIEW_PROJ="$AGENT_ROOT" bash "$SKILL/render.sh" worker "$d" > "$LOGS/finder-$k.prompt"
+    agent_args "$d" ${TREES[@]+"${TREES[@]}"}
+    run_agent "finder-$k" "$LOGS/finder-$k.prompt" "$d/card.json" \
+      "$LOGS/finder-$k.cause" "$LOGS/finder-$k" "$AGENT" "${AGENT_ARGS[@]}" &
     pids+=("$!")
   done
   # A finder that did not finish keeps its place (an empty argument), so a finding's id
@@ -414,8 +374,6 @@ run_panel() {
       done_dirs+=(""); fclass=$(cause_of "finder-$((i + 1))")
       case "$fclass" in
         timeout|budget) why="timed out" ;;
-        setup) why="had no sandbox" ;;
-        killed) why="was killed" ;;
         *) why="failed" ;;
       esac
       PANEL_NOTE="${PANEL_NOTE:+$PANEL_NOTE; }finder-$((i + 1)) $why"
@@ -437,11 +395,10 @@ run_panel() {
       a="$(seat_agent "$k")"; VERIFIERS+=("$a"); name="v$k-$(basename "$a")"
       s=$(python3 "$SKILL/_panel.py" seat "$W" "$name") || fail flow 8 "could not make verifier seat $k"
       seats+=("$s"); SEAT_NAMES+=("$name")
-      VOTER="$name" REVIEW_PROJ="$AGENT_ROOT" bash "$SKILL/render.sh" refuter "$s" > "$SBX_DIR/$name.prompt"
-      { sandbox_for "$s" && agent_args "$s" ${TREES[@]+"${TREES[@]}"} &&
-        run_agent "verifier $k" "$SBX_DIR/$name.prompt" "$s/ballot.jsonl" \
-          "$SBX_DIR/$name.cause" "$SBX_DIR/$name" "$SBX_STATUS" \
-          "${SBX[@]}" "$a" "${AGENT_ARGS[@]}"; } &
+      VOTER="$name" REVIEW_PROJ="$AGENT_ROOT" bash "$SKILL/render.sh" refuter "$s" > "$LOGS/$name.prompt"
+      agent_args "$s" ${TREES[@]+"${TREES[@]}"}
+      run_agent "verifier $k" "$LOGS/$name.prompt" "$s/ballot.jsonl" \
+        "$LOGS/$name.cause" "$LOGS/$name" "$a" "${AGENT_ARGS[@]}" &
       pids+=("$!")
     done
     fault=""; timed=""

@@ -15,13 +15,11 @@ change is scored by hand, before and after.
    change, and keep each card: `ATOM_REVIEW_HEAD=<full sha of head> run_one.sh <PR>`, or
    the same variable before `fetch.sh` in the interactive flow. `fetch.sh` then rebuilds
    the PR as it was at that head (`_asof.py`), and `run_one.sh`'s agents work in a
-   repository holding only that head and the base tip of that time, with no tool that
-   reaches GitHub (`_run_lib.sh` `agent_args`: Read, Grep, Glob, and Edit/Write in its
-   own directory), and whose CI evidence (`$WORK/ci/`, `_ci.py`) holds only the runs
-   GitHub updated by the head's time: no GitHub data dated after the head reaches a
-   headless replay. The interactive flow is not sandboxed: there,
-   the reviewer's own session can still ask GitHub about today, and only the prompt
-   says not to.
+   repository holding only that head and the base tip of that time, may not ask GitHub
+   (`_run_lib.sh` `agent_args` drops the GitHub API rule in a replay), and read CI
+   evidence (`$WORK/ci/`, `_ci.py`) holding only the runs GitHub updated by the head's
+   time. In the interactive flow only the prompt keeps the reviewer from asking GitHub
+   about today.
 2. A miss is **found** when a finding on the card names the case's `at` file (and line,
    where the case gives one) and the defect `bug` describes, whatever its wording. A
    finding the verifiers killed or held back does not count. A case with `needs` is not

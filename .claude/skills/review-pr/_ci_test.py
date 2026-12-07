@@ -167,8 +167,6 @@ def fetch(gh, tmp_path, as_of=None, meta=True):
 
 
 def test_a_completed_runs_junit_report_and_failed_jobs_log_land_in_ci(gh, tmp_path):
-    """(Read-only to the agents: their sandboxes bind WORK/ci so, _panel_test.sh's
-    escape case.)"""
     gh.runs(
         run(1, 5),
         run(2, 6, path=".github/workflows/atom-test.yaml", conclusion="failure"),

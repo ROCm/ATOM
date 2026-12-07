@@ -11,7 +11,6 @@ import os
 import pathlib
 import shlex
 import subprocess
-import sys
 
 DEFAULT = "aiter-bot"
 
@@ -79,13 +78,3 @@ def credential(path, host="github.com"):
             f"git found no https://{host} credential in {store}: {why[-1]}"
         )
     return answer["password"]
-
-
-if __name__ == "__main__":
-    # credential <git credential store>: print its github.com token.
-    if len(sys.argv) != 3 or sys.argv[1] != "credential":
-        sys.exit("usage: _identity.py credential <git credential store>")
-    try:
-        print(credential(sys.argv[2]))
-    except CredentialError as exc:
-        sys.exit(f"_identity.py: {exc}")

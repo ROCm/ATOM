@@ -1,13 +1,12 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
 # Copyright (c) 2026 ATOM Project Contributors
-"""The head's CI evidence, fetched by the runner, outside every agent's sandbox (K5).
+"""The head's CI evidence, fetched by the runner for the agents (K5).
 
-An agent has no tool that reaches GitHub (_run_lib.sh agent_args). So fetch.sh
-(ci_evidence, _fetch_lib.sh) fetches the evidence K5 reads -- an Actions artifact (the
-JUnit report) and a job's log, which the API answers with a 302 to a signed URL on a
-storage host of its own -- here, with the runner's gh, into $WORK/ci/, which every agent's sandbox binds read-only (_run_lib.sh
-READ_TREES), and the agents read that:
+An Actions artifact (the JUnit report) and a job's log need a token to download, and
+the agents hold none (_run_lib.sh agent_run). So fetch.sh (ci_evidence, _fetch_lib.sh)
+fetches them here, with the runner's gh, into $WORK/ci/ (_run_lib.sh READ_TREES), and
+the agents read that:
 
 - the runs GitHub lists for the head (`actions/runs?head_sha=`, every page);
 - for each run that has completed: when it is K5's workflow (WORKFLOW), the artifacts
@@ -66,7 +65,7 @@ MAX_TOTAL = 256 << 20
 CHUNK = 1 << 16
 # Commands an agent cannot run (they reach GitHub); check_prompts.py holds every rule
 # and prompt to it.
-SANDBOX_UNREACHABLE = ("gh run download", "gh run view")
+AGENT_CANNOT_RUN = ("gh run download", "gh run view")
 
 
 class Unavailable(Exception):

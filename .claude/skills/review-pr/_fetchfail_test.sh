@@ -11,8 +11,6 @@ S="$1"; T=$(mktemp -d)
   echo 'say() { :; }'
   # The class, the message and the run's WORK dir, each in a file of its own.
   echo 'fail() { printf "%s" "$W" > "$T/W"; printf "%s" "$1" > "$T/class"; shift 2; printf "%s" "$*" > "$T/message"; exit 1; }'
-  # The run's directory, as _run.sh makes it.
-  echo 'REVIEW_PR_RUN_DIR=$(mktemp -d "$T/review-pr-XXXXXX")'
   echo 'fetch_work'
 } > "$T/region.sh"
 
@@ -22,7 +20,7 @@ mkdir -p "$T/skill" "$T/bin"
 printf '#!/usr/bin/env bash\necho "API rate limit exceeded"\nprintf %%s "$REVIEW_WORK" > "%s/told"\nprintf %%s "${GH_TOKEN:-${GITHUB_TOKEN:-}}" > "%s/fetchtok"\nexit "${FETCH_RC:-1}"\n' "$T" "$T" \
   > "$T/skill/fetch.sh"
 # As in the workflow: gh works with the job's token, so run_one.sh found no fallback.
-export SKILL="$T/skill" PROJ="$T" GH_FALLBACK_TOK="" GH_TOKEN=job-token PR=1 REPO=x/y T
+export SKILL="$T/skill" PROJ="$T" GH_TOKEN=job-token PR=1 REPO=x/y T
 unset GITHUB_TOKEN
 fails=0
 RESET=$(( $(date +%s) + 900 ))
@@ -84,17 +82,6 @@ FETCH_RC=3 run
 check "a failure with quota left is not called a quota" "$(cat "$T/message")" \
   "fetch.sh failed (exit 3), its output is above ($(cat "$T/W" 2>/dev/null)/fetch.out) -- check gh auth/token, network, git and disk on the runner"
 check "and is the environment's" "$(cat "$T/class")" "env"
-
-# 1-4 ran as the workflow runs: no fallback, fetch.sh on the job's token, and the quota
-# asked of that same token. Where gh's own login failed and run_one.sh took the store's
-# token, fetch.sh runs on it and its quota is the one asked: spent there, while the
-# job's token has calls left, is a spent quota.
-limits 5000 0 5000 4000 "$RESET"
-GH_FALLBACK_TOK=store-token run
-check "fetch.sh ran on the fallback token" "$(cat "$T/fetchtok")" "store-token"
-check "a fallback token's spent quota is the environment's" "$(cat "$T/class")" "env"
-check "and names the minute it refills" "$(cat "$T/message")" \
-  "GitHub's API quota for this bot is spent (the token is fine) -- it refills at $(date -u -d "@$RESET" '+%H:%M UTC'), in about 15 min; re-comment then. $EXAMINED"
 
 # 5) What fetch.sh prints carries the PR's text (a comment, a conflicted file name): it
 # goes to WORK/fetch.out, and reaches the job log only between ::stop-commands:: and the
