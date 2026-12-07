@@ -13,7 +13,7 @@ set -euo pipefail
 
 . "$(dirname "${BASH_SOURCE[0]}")/_run_lib.sh"   # the two defaults, and every part below
 # First, before the repo is located: the finder and then the verifier run in series, and an
-# attempt that cannot fit the budget is refused, so the budget must hold two agent timeouts.
+# agent that cannot fit the budget is refused, so the budget must hold two agent timeouts.
 if [ $(( ATOM_AGENT_TIMEOUT * 2 )) -gt "$ATOM_RUN_BUDGET" ]; then
   echo "::error title=review-pr::ATOM_AGENT_TIMEOUT=${ATOM_AGENT_TIMEOUT}s x2 (finder + verifier) exceeds ATOM_RUN_BUDGET=${ATOM_RUN_BUDGET}s, so the verifier could not start and the review would be withheld after the finder had already run. Raise ATOM_RUN_BUDGET to at least $(( ATOM_AGENT_TIMEOUT * 2 ))s, or lower ATOM_AGENT_TIMEOUT." >&2
   exit 2
@@ -24,8 +24,8 @@ REPO="${2:-ROCm/ATOM}"
 SKILL="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"   # .claude/skills/review-pr
 PROJ="$(git -C "$SKILL" rev-parse --show-toplevel)"     # repo root
 say() { echo "[run_one #$PR] $*"; }
-# A failed review: an ::error annotation with the reason, and a non-zero exit (the workflow
-# then comments on the PR with the run's URL).
+# A failed review: an ::error annotation with the reason, and a non-zero exit (the workflow's
+# report job then comments on the PR with the run's URL).
 fail() {  # <exit-code> <message...>
   local code="$1"; shift
   echo "::error title=review-pr::$*"

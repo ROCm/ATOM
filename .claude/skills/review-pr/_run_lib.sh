@@ -9,7 +9,7 @@
 
 # The knobs' defaults, set when this file is sourced.
 : "${ATOM_RUN_BUDGET:=7200}"      # 120 min, under the job's timeout-minutes of 150
-: "${ATOM_AGENT_TIMEOUT:=2400}"   # 40 min per agent attempt; one default, read everywhere below
+: "${ATOM_AGENT_TIMEOUT:=2400}"   # 40 min per agent; one default, read everywhere below
 # The headless Claude Code entrypoint every agent runs. A runner whose agent needs a
 # wrapper names it in its .env (RUNNER-SETUP.md section 2); nothing here names one.
 : "${ATOM_REVIEW_AGENT:=claude}"
@@ -127,29 +127,21 @@ reviewed_stop() {
   fi
 }
 
-# One agent: up to ATOM_REVIEW_RETRIES (default 2) attempts of ATOM_AGENT_TIMEOUT each,
-# none started past the run's DEADLINE; a timeout is not retried. It succeeds when the
-# agent exited 0 and left a non-empty <out-file>. What attempt n printed goes to
-# <log dir>/<n>.log, never to the job log (a line there could be a workflow command).
-run_agent() {  # <label> <prompt-file> <out-file> <log dir> <cmd...>
-  local label="$1" pf="$2" out="$3" st="$4"; shift 4
-  local n=0 max="${ATOM_REVIEW_RETRIES:-2}" rc
-  mkdir -p "$st"
-  while :; do
-    if [ $(( $(date +%s) + ATOM_AGENT_TIMEOUT )) -gt "$DEADLINE" ]; then
-      say "$label: not enough of ATOM_RUN_BUDGET=${ATOM_RUN_BUDGET}s left to start an attempt"; return 1
-    fi
-    n=$((n + 1)); rm -f "$out"
-    rc=0; agent_run "$ATOM_AGENT_TIMEOUT" "$st/$n.log" "$@" "$(cat "$pf")" || rc=$?
-    if [ "$rc" -eq 0 ] && [ -s "$out" ]; then return 0; fi
-    if [ "$rc" -eq 124 ]; then
-      say "$label: timed out after ATOM_AGENT_TIMEOUT=${ATOM_AGENT_TIMEOUT}s ($st/$n.log)"; return 1
-    fi
-    if [ "$n" -ge "$max" ]; then
-      say "$label failed after $max attempts (exit $rc; $st/$n.log)"; return 1
-    fi
-    say "$label attempt $n failed (exit $rc); retrying in $((n * 10))s"; sleep $((n * 10))
-  done
+# One agent, run once within ATOM_AGENT_TIMEOUT, not started past the run's DEADLINE. It
+# succeeds when the agent exited 0 and left a non-empty <out-file>; a failure fails the
+# run, which the workflow's report job says on the PR. What it printed goes to <log>,
+# never to the job log (a line there could be a workflow command).
+run_agent() {  # <label> <prompt-file> <out-file> <log> <cmd...>
+  local label="$1" pf="$2" out="$3" log="$4" rc=0; shift 4
+  if [ $(( $(date +%s) + ATOM_AGENT_TIMEOUT )) -gt "$DEADLINE" ]; then
+    say "$label: not enough of ATOM_RUN_BUDGET=${ATOM_RUN_BUDGET}s left to start it"; return 1
+  fi
+  agent_run "$ATOM_AGENT_TIMEOUT" "$log" "$@" "$(cat "$pf")" || rc=$?
+  if [ "$rc" -eq 0 ] && [ -s "$out" ]; then return 0; fi
+  if [ "$rc" -eq 124 ]; then
+    say "$label: timed out after ATOM_AGENT_TIMEOUT=${ATOM_AGENT_TIMEOUT}s ($log)"; return 1
+  fi
+  say "$label failed (exit $rc; $log)"; return 1
 }
 
 # The directories of WORK an agent reads and never writes: the head's files, the merge
@@ -174,8 +166,8 @@ run_panel() {
     || fail 8 "could not write the finder's steps.json skeleton (the line above says why)"
   bash "$SKILL/render.sh" worker "$d" > "$LOGS/finder-1.prompt"
   agent_args "$d" ${TREES[@]+"${TREES[@]}"}
-  run_agent finder "$LOGS/finder-1.prompt" "$d/card.json" "$LOGS/finder-1" "$AGENT" "${AGENT_ARGS[@]}" \
-    || fail 6 "the finder did not finish (its last lines are above; what it printed is in $LOGS/finder-1/); nothing is posted"
+  run_agent finder "$LOGS/finder-1.prompt" "$d/card.json" "$LOGS/finder-1.log" "$AGENT" "${AGENT_ARGS[@]}" \
+    || fail 6 "the finder did not finish (the line above says why; what it printed is in $LOGS/finder-1.log); nothing is posted"
   # What union says quotes what the finder wrote: to the log through log_untrusted.
   rc=0; python3 "$SKILL/_panel.py" union "$W" "" "$d" > "$W/union.out" 2>&1 || rc=$?
   log_untrusted "$W/union.out"
@@ -190,8 +182,8 @@ run_panel() {
     s=$(python3 "$SKILL/_panel.py" seat "$W" "$name") || fail 8 "could not make the verifier's seat"
     VOTER="$name" bash "$SKILL/render.sh" refuter "$s" > "$LOGS/$name.prompt"
     agent_args "$s" ${TREES[@]+"${TREES[@]}"}
-    run_agent verifier "$LOGS/$name.prompt" "$s/ballot.jsonl" "$LOGS/$name" "$REFUTER_BIN" "${AGENT_ARGS[@]}" \
-      || fail 6 "the verifier did not finish (its last lines are above; what it printed is in $LOGS/$name/); nothing is posted"
+    run_agent verifier "$LOGS/$name.prompt" "$s/ballot.jsonl" "$LOGS/$name.log" "$REFUTER_BIN" "${AGENT_ARGS[@]}" \
+      || fail 6 "the verifier did not finish (the line above says why; what it printed is in $LOGS/$name.log); nothing is posted"
     SEAT_NAMES=("$name")
   fi
 }

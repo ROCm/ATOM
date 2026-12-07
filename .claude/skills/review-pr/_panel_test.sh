@@ -113,12 +113,12 @@ panel() {  # <scenario> [env...] -> the card's Review and Panel lines, or the fa
   local W; W=$(work)
   printf '%s\n' "$1" > "$T/scen"
   { region "$W" "$T/agent"
-    echo 'ATOM_AGENT_TIMEOUT=2; ATOM_REVIEW_RETRIES=1'
+    echo 'ATOM_AGENT_TIMEOUT=2'
     echo 'run_panel'
     echo 'python3 "$SKILL/_panel.py" gate "$W" ${SEAT_NAMES[@]+"${SEAT_NAMES[@]}"} >/dev/null || true'
     # The card's Review and Panel lines, as verdict.json holds them.
     echo 'if [ -f "$W/verdict.json" ]; then python3 -c "import json,sys; v=json.load(open(sys.argv[1])); print(v[\"review\"]); print(v[\"notes\"][0])" "$W/verdict.json"; fi'
-    echo 'grep -l "::error title=forged" "$W"/.agents/*/*.log >/dev/null 2>&1 && echo "agent output: in its log"'
+    echo 'grep -l "::error title=forged" "$W"/.agents/*.log >/dev/null 2>&1 && echo "agent output: in its log"'
   } > "$T/region.sh"
   # The job's environment holds a GitHub token and a gh config directory: no agent gets them.
   env ANTHROPIC_BASE_URL=http://localhost:9 GH_TOKEN=t GITHUB_TOKEN=t GH_CONFIG_DIR="$T" \
@@ -172,7 +172,7 @@ want "a finder that left a step undone is refused" "$out" "fail 8: union refused
 W=$(work)
 printf 'hang\n' > "$T/scen"
 { region "$W" "$T/agent"
-  echo 'ATOM_AGENT_TIMEOUT=120; ATOM_REVIEW_RETRIES=2'
+  echo 'ATOM_AGENT_TIMEOUT=120'
   echo 'run_traps'
   echo 'run_panel'
 } > "$T/killed.sh"

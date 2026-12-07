@@ -60,8 +60,9 @@ it); a command that needs flags of its own is a one-line wrapper
 (`exec <cmd> <flags> "$@"`). Unset, the verifier is `ATOM_REVIEW_AGENT`.
 
 The run's knobs have defaults in `_run_lib.sh` and need no `.env` entry:
-`ATOM_RUN_BUDGET` (7200 s, under the job's 150-minute timeout), `ATOM_AGENT_TIMEOUT`
-(2400 s an attempt) and `ATOM_REVIEW_RETRIES` (2 attempts).
+`ATOM_RUN_BUDGET` (7200 s, under the job's 150-minute timeout) and `ATOM_AGENT_TIMEOUT`
+(2400 s an agent). An agent runs once; a failed one fails the run, and re-commenting is
+the retry.
 
 An agent's shell is Claude Code's built-in read-only set alone (read-only `git`, `wc`,
 `grep`, ...; a write- or exec-capable form prompts, and `dontAsk` denies it): Claude Code
