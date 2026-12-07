@@ -63,6 +63,45 @@ resharding. The model/hash/KV/index/draft contract must still match. Missing
 PAGE identities or schema differences fail registration. Native completion
 covers every destination part before ATOM may use the copied prefix.
 
+## Final canonical validation
+
+The integration contains main `43ef299b4b4e9e87a8d555b9d7a394d0a47dc1cf`.
+After the final main update, selected pool/lifecycle/scheduler and P/D/PP
+checks passed 573 tests and 7 subtests. NVFP4 and request-resource CPU checks
+passed 282 tests. Together: 855 passed and two skipped. The optional NVFP4 GPU page-view
+import needs a newer main AITER API than the model deployment provides;
+the CPU suite skips that stack-dependent test. Changed Python formatting,
+diff checks and the paired MORI Sphinx build passed.
+
+Final MORI runtime `1c7691ed` includes main `7be264a3`. Its native GPU matrix
+passed HBM 1→4, 4→1, 4→4 and DRAM 1→4, 4→1 with source HBM released first.
+Each case checked 36 slots, 380 named fields and 191,324,160 payload bytes,
+including reversed region order, guards and untouched suffix. Native pool,
+backing-store, peer, RPC, page-backend and peer-pool suites, 24 helper tests,
+and two GPU import orders also passed.
+
+The model port at `016e42cf343357261401a9c9afa1d179f103b427` uses the same
+canonical connection, PAGE identity and binding method ASTs as this tree.
+With that port and the final MORI runtime, D=DP4/EP4 source and P=PP4/TP1
+HBM target each completed four fixed five-shot GSM8K questions correctly.
+P fetched 9 slots / 50,872,320 bytes, loaded zero DRAM slots and reused 768
+prompt tokens per request. Four routed P/D requests also completed correctly;
+consumer digests matched all 380 PAGE regions from four producer stages.
+The router uses standard chat roles; it rejects the model-specific `root`
+role used to isolate the first cache block in direct model controls.
+
+After D exited, P and its Store restarted empty with peer HBM disabled. P
+restored 9 slots / 50,872,320 bytes from D's DRAM (Store GET local=0, remote=9).
+All four requests were correct and full messages matched the HBM controls.
+All model/service processes exited 0, pools were empty and task GPU processes
+and ports were gone; VRAM returned to approximately 179 MB per GPU.
+
+These controls do not establish full-model execution of this PR's exact tree.
+PP MORI-IO handoff still needs the supplied branch's compatible implementation,
+as described below. The paired runtime's broader transfer suite also has two
+local DeviceGather `invalid kernel file` failures (35 passed, 4 skipped).
+The recipe disables that local kernel; separate strict FABRIC byte checks pass.
+
 ## Deployment dependencies and earlier positional validation
 
 The full-model validation used the supplied M3.1 branch at `d62f6646be97f297117ca1b80c2688fd464b07c7`
