@@ -191,6 +191,7 @@ def test_last_stage_arms_only_its_own_taps():
     )
     drafter = types.SimpleNamespace(
         _aux_capture_spec=lambda: spec,
+        config=types.SimpleNamespace(enable_tbo=False),
         max_num_tokens=4,
         device="cpu",
         dtype=torch.float32,

@@ -276,6 +276,7 @@ def capture_fixture(monkeypatch):
     proposer.config = SimpleNamespace(
         hf_config=SimpleNamespace(hidden_size=8),
         speculative_config=proposer.speculative_config,
+        enable_tbo=False,
     )
     proposer.max_num_tokens, proposer.device, proposer.dtype = 9, "cpu", torch.float32
     target = nn.Module()

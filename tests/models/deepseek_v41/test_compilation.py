@@ -157,7 +157,9 @@ def test_runtime_guard_with_live_steps_and_aux_hooks(
     model = DeepseekV41RuntimeModel(config)
     names = tuple(model.state_dict())
     aux = torch.full((32, 8), float("nan"), device="cuda")
-    drafter = SimpleNamespace(_aux_buffers=[aux])
+    drafter = SimpleNamespace(
+        _aux_buffers=[aux], config=SimpleNamespace(enable_tbo=False)
+    )
 
     def extract(inputs, block):
         return inputs[0].residual.mean(-2).reshape(-1, 8)
