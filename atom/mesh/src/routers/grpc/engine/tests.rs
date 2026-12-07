@@ -843,7 +843,7 @@ mod e_engine_dispatch {
         match Dispatcher::dispatch(
             &e,
             &plan,
-            PlanLoads::reserve(&mut plan, None),
+            PlanLoads::reserve(&plan, None),
             &mut basic_payload(),
             context(),
         )
@@ -868,7 +868,7 @@ mod e_engine_dispatch {
         match Dispatcher::dispatch(
             &e,
             &plan,
-            PlanLoads::reserve(&mut plan, None),
+            PlanLoads::reserve(&plan, None),
             &mut basic_payload(),
             context(),
         )
@@ -891,7 +891,7 @@ mod e_engine_dispatch {
         let _s = mock
             .dispatch(
                 &plan,
-                PlanLoads::reserve(&mut plan, None),
+                PlanLoads::reserve(&plan, None),
                 &mut basic_payload(),
                 context(),
             )
@@ -923,7 +923,7 @@ mod e_engine_dispatch {
         let _s = mock
             .dispatch(
                 &plan,
-                PlanLoads::reserve(&mut plan, None),
+                PlanLoads::reserve(&plan, None),
                 &mut basic_payload(),
                 context(),
             )
@@ -946,7 +946,7 @@ mod e_engine_dispatch {
         match mock
             .dispatch(
                 &plan,
-                PlanLoads::reserve(&mut plan, None),
+                PlanLoads::reserve(&plan, None),
                 &mut basic_payload(),
                 context(),
             )

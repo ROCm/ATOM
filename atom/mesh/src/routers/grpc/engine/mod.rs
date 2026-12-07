@@ -62,8 +62,25 @@ pub(crate) enum PlanLoads {
 }
 
 impl PlanLoads {
-    /// Adopts a reservation the policy took at selection instead of charging again.
-    pub(crate) fn reserve(plan: &mut PlacementPlan, headers: Option<&HeaderMap>) -> Self {
+    pub(crate) fn reserve(plan: &PlacementPlan, headers: Option<&HeaderMap>) -> Self {
+        Self::reserve_with(plan, None, headers)
+    }
+
+    /// As `reserve`, adopting the decode reservation `least_load` took at selection
+    /// instead of charging decode again.
+    pub(crate) fn adopt(plan: &mut PlacementPlan, headers: Option<&HeaderMap>) -> Self {
+        let decode_load = match plan {
+            PlacementPlan::Pair { decode_load, .. } => decode_load.take(),
+            PlacementPlan::Single { .. } => None,
+        };
+        Self::reserve_with(plan, decode_load, headers)
+    }
+
+    fn reserve_with(
+        plan: &PlacementPlan,
+        decode_load: Option<LoadReservation>,
+        headers: Option<&HeaderMap>,
+    ) -> Self {
         let load = |worker: &Arc<dyn Worker>, taken: Option<LoadReservation>| match taken {
             Some(reservation) => WorkerLoadGuard::adopt(reservation),
             None => WorkerLoadGuard::new(worker.clone(), headers),
@@ -78,11 +95,10 @@ impl PlanLoads {
                 prefill,
                 decode,
                 prefill_tokens,
-                decode_load,
                 ..
             } => Self::Pair {
                 prefill: load(prefill, None).with_prefill_tokens(*prefill_tokens),
-                decode: load(decode, decode_load.take()),
+                decode: load(decode, decode_load),
             },
         }
     }
