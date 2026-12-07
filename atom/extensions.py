@@ -16,21 +16,21 @@ not scan the installed packages. This is not aiter's ``AITER_PLUGINS``, which
 *disables* aiter's kernel plugins when ``0`` and has them on by default:
 ``ATOM_EXTENSIONS=0`` names an extension called "0" and refuses the start. A named
 extension that is not installed, a name two packages provide and a ``load`` that
-raises refuse the start (`ExtensionLoadError`): in native ATOM serving, ATOM never
-runs without an extension that was asked for. ``ATOM_EXTENSIONS`` applies to native
-ATOM serving (``ModelRunner``) only; in vLLM/SGLang plugin mode the model runs in
-the host's runner and ``load_extensions`` is not called.
+raises refuse the start (`ExtensionLoadError`): ATOM never runs without an
+extension that was asked for.
 
-``load_extensions`` is idempotent and runs as the first statement of
-``ModelRunner.__init__``, before the model is built and its weights loaded or mapped
-(so ``register_*`` calls take effect before construction). Processes are spawned and
-share only the environment. The API server's processes, the engine core processes and
-a weight-cache daemon load none: extensions are controlled from outside ATOM (over
-HTTP) and the weight-cache daemon stays extension-agnostic. Because the weight-cache
-key has no extensions entry and ``client.py:_differs`` checks model structure only
-(module types, tensor shapes and dtypes), ATOM does not check weight values: an
-extension that changes weight values or post-load weight processing must not be run
-with ``ATOM_PRELOAD`` (see ``docs/weight_cache.md``).
+``load_extensions`` is idempotent and runs before model construction in every serving
+mode: as the first statement of ``ModelRunner.__init__`` in native ATOM serving, and in
+plugin mode from ``atom.plugin.vllm.register.register_model`` (vLLM),
+``atom.plugin.sglang.register.register_plugin`` / ``atom.plugin.sglang.prepare.prepare_model``
+(SGLang), and ``atom.plugin.prepare.prepare_model`` (RTP-LLM). Processes are spawned and
+share only the environment. In native serving, the API server's processes, the engine
+core processes and a weight-cache daemon load none: extensions are controlled from
+outside ATOM (over HTTP) and the weight-cache daemon stays extension-agnostic. Because
+the weight-cache key has no extensions entry and ``client.py:_differs`` checks model
+structure only (module types, tensor shapes and dtypes), ATOM does not check weight
+values: an extension that changes weight values or post-load weight processing must not
+be run with ``ATOM_PRELOAD`` (see ``docs/weight_cache.md``).
 
 Caching. An extension may change what ATOM compiles (the traced graph). The compile cache
 (`Config.compute_hash`) adds `compile_cache_key()`: the loaded extensions (name and

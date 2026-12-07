@@ -1,9 +1,13 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
 # Copyright (c) 2026 ATOM Project Contributors
+import getpass
+import hashlib
 import logging
 import os
+import tempfile
 
+from atom import extensions
 from atom.plugin.sglang.models.kimi_k3_processor import (
     register_kimi_k3_text_only_processor,
 )
@@ -248,10 +252,33 @@ def _keep_atom_full_attn_for_native_qwen4_exp() -> None:
     qsa_config._atom_keep_full_attn = True
 
 
+def _scope_sglang_compile_cache() -> None:
+    """Isolate SGLang's Inductor cache per extension set and compile-cache factors
+    without modifying SGLang's source. No-op when no extension is loaded."""
+    if not extensions.loaded_extensions():
+        return
+    if (ext_key := extensions.compile_cache_key()) is None:
+        return
+    tag = (
+        "ext_"
+        + hashlib.md5(
+            str(("extensions", ext_key)).encode(), usedforsecurity=False
+        ).hexdigest()[:10]
+    )
+    base = os.environ.get("TORCHINDUCTOR_CACHE_DIR") or os.path.join(
+        tempfile.gettempdir(), f"torchinductor_{getpass.getuser()}"
+    )
+    if os.path.basename(os.path.normpath(base)) == tag:
+        return
+    os.environ["TORCHINDUCTOR_CACHE_DIR"] = os.path.join(base, tag)
+
+
 def register_plugin() -> None:
     """Install ATOM patches that must run before SGLang parses server args."""
 
     setup_sglang_plugin_process(_aiter_gpu_archs())
+    extensions.load_extensions()
+    _scope_sglang_compile_cache()
     _install_model_config_quant_patch()
     _install_loader_quant_patch()
     _register_tc_piecewise_attention_split_ops()

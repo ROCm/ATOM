@@ -22,31 +22,44 @@ myextension = "mypackage.ext:load"
 `ATOM_EXTENSIONS` is an allow-list of entry point names, loaded in that order; `*` or
 `all` loads every installed extension. Unset or empty loads nothing and does not scan
 the installed packages. A named extension that is not installed, a name two packages
-provide, and a `load` that raises refuse the start (`ExtensionLoadError`): in native
-ATOM serving, ATOM never runs without an extension that was asked for.
-
-`ATOM_EXTENSIONS` applies to **native ATOM serving** (`ModelRunner`) only. In
-vLLM/SGLang plugin mode (`atom/plugin/`), the model runs in the host framework's
-runner and nothing calls `load_extensions()`, so `ATOM_EXTENSIONS` is not read there.
+provide, and a `load` that raises refuse the start (`ExtensionLoadError`): ATOM never
+runs without an extension that was asked for.
 
 This differs from aiter's `AITER_PLUGINS`, which *disables* aiter's kernel plugins
 when `0` (they are on by default). `ATOM_EXTENSIONS=0` names an extension called `0`
 and refuses the start.
 
-Processes are spawned and share only the environment, so each model runner loads the
-extensions itself as the first statement of `ModelRunner.__init__` — **before** the
-model is built and its weights loaded or mapped (so `register_*` calls take effect
-before construction). Nothing else loads them: the API server's processes, the engine
-core processes and a weight-cache daemon load none. An extension is controlled from
-outside ATOM over HTTP, not through a route it adds to the server, and must be
-installed on every node that runs a rank.
+Processes are spawned and share only the environment, so extensions are loaded before
+model construction in every serving mode:
+
+- **Native ATOM serving**: first statement of `ModelRunner.__init__` — **before** the
+  model is built and its weights loaded or mapped (so `register_*` calls take effect
+  before construction). Nothing else in native serving loads them: the API server's
+  processes, the engine core processes and a weight-cache daemon load none.
+- **Plugin mode** (`atom/plugin/`, with no modifications to host framework source):
+  - **vLLM**: `atom/plugin/vllm/register.py::register_model` (runs in EngineCore and
+    every worker before model build);
+  - **SGLang**: `atom/plugin/sglang/register.py::register_plugin` and
+    `atom/plugin/sglang/prepare.py::prepare_model`;
+  - **RTP-LLM**: `atom/plugin/prepare.py::prepare_model`.
+
+An extension is controlled from outside ATOM over HTTP, not through a route it adds to
+the server, and must be installed on every node that runs a rank.
 
 ## Keys
 
-The compile cache (`Config.compute_hash`) is keyed on an extension: it adds
-`atom.extensions.compile_cache_key()`, the loaded extensions by name and version (an
-extension's code may be traced), always, and the *factors* the extensions supplied. Without
-either there is no entry, so the hash of a run without extensions is what it was.
+The compile cache is keyed on loaded extensions (name and version, since their code may
+be traced) and the *factors* they supplied via `set_compile_cache_factor`:
+
+- **Native ATOM**: `Config.compute_hash` adds `atom.extensions.compile_cache_key()`
+  only when non-empty, so a run without extensions keeps its hash.
+- **vLLM plugin mode**: when at least one extension loads, `atom/plugin/vllm/register.py`
+  wraps `VllmConfig.compute_hash` to fold `("extensions", compile_cache_key())` into its
+  10-character digest (flag-off leaves `VllmConfig` untouched).
+- **SGLang plugin mode**: when at least one extension loads,
+  `atom/plugin/sglang/register.py` scopes `TORCHINDUCTOR_CACHE_DIR` with a deterministic
+  `ext_<10-hex>` subdirectory derived from `compile_cache_key()` (flag-off leaves the
+  environment untouched).
 
 The weight cache (`ATOM_PRELOAD`) is not keyed on extensions and a weight-cache daemon
 loads none. `load()` runs before the model is built, and the daemon's structure check
