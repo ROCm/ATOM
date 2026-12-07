@@ -669,7 +669,8 @@ def test_the_credential_store_alone_answers_whatever_config_says(tmp_path, monke
     """Every place git reads a credential helper from outside the store -- the home's
     and XDG's global config, a system config named by GIT_CONFIG_SYSTEM, helpers handed
     in by GIT_CONFIG_PARAMETERS and GIT_CONFIG_COUNT -- holds one answering another
-    token, listed before the store would be: the store's token is the one given. The
+    token, listed before the store would be, and the config files a github.com username
+    the store does not hold: the store's token is the one given. The
     store sits under a path with a space, which git's helper command must keep whole."""
     home, xdg = tmp_path / "home", tmp_path / "xdg"
     (xdg / "git").mkdir(parents=True)
@@ -679,8 +680,13 @@ def test_the_credential_store_alone_answers_whatever_config_says(tmp_path, monke
         (xdg / "git" / "config", "ghp_xdg"),
         (tmp_path / "system", "ghp_system"),
     ):
+        # A helper, and a username for github.com: the store then matches only that
+        # user's entry, which it does not hold -- a reset of credential.helper alone
+        # leaves the username standing.
         f.write_text(
-            f'[credential]\n\thelper = "{_answering(token)}"\n', encoding="utf-8"
+            f'[credential]\n\thelper = "{_answering(token)}"\n'
+            '[credential "https://github.com"]\n\tusername = other\n',
+            encoding="utf-8",
         )
     monkeypatch.setenv("HOME", str(home))
     monkeypatch.setenv("XDG_CONFIG_HOME", str(xdg))
@@ -806,26 +812,32 @@ def test_a_run_stopped_at_a_head_already_reviewed_is_skipped(
     assert gh.writes() == []
 
 
+STALE = "the record is not this run's"
+NO_RECORD = "recorded no already-reviewed head"
+
+
 @pytest.mark.parametrize(
-    "record, now",
+    "record, now, why",
     [
-        ({"pr": 9999, "head": "a" * 40}, HEAD),  # an earlier run's, at an older head
-        ({"pr": 9999, "head": HEAD}, "e" * 40),  # the PR moved on since
-        ({"pr": 9999, "head": HEAD}, None),  # GitHub did not say where the PR is
-        ({"pr": 9999}, HEAD),  # a record that names no head
+        # an earlier run's, at an older head
+        ({"pr": 9999, "head": "a" * 40}, HEAD, STALE),
+        ({"pr": 9999, "head": HEAD}, "e" * 40, STALE),  # the PR moved on since
+        ({"pr": 9999, "head": HEAD}, None, STALE),  # GitHub did not say where it is
+        ({"pr": 9999}, HEAD, NO_RECORD),  # a record that names no head is none
+        ({"pr": 9999, "head": ""}, HEAD, NO_RECORD),
     ],
 )
 def test_an_already_reviewed_record_not_at_the_prs_head_is_not_a_skip(
-    report, gh, record, now
+    report, gh, record, now, why
 ):
     """reviewed.json stands for this run only where its head is the PR's head now: a
-    record left by an earlier run, or one naming no head, is no verdict of this run's --
-    FAIL, nothing posted, never a SKIP that hides a run that made none."""
+    record left by an earlier run is not this run's, and one naming no head is no
+    record -- FAIL, nothing posted, never a SKIP that hides a run that made none."""
     (report / "verdict.json").unlink()
     (report / _collect.REVIEWED).write_text(json.dumps(record), encoding="utf-8")
     gh.pull = {"state": "open", "head": {"sha": now}}
-    action, _ = _publish.decide("9999")
-    assert action == "FAIL"
+    action, reason = _publish.decide("9999")
+    assert action == "FAIL" and why in reason
     assert _publish.main(["9999", "--post"]) == 1
     assert gh.writes() == []
 
