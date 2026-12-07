@@ -3,9 +3,7 @@
 This recipe serves
 [amd/MiniMax-M3.1-Flash-Quark-MXFP4](https://huggingface.co/amd/MiniMax-M3.1-Flash-Quark-MXFP4)
 with its DSpark draft (`dspark/` in the checkpoint) as **one TP4 instance on 4
-GPUs**, with the TP4 decode paths that ported the
-[LLM-Booster #310](https://github.com/wuhuikx/LLM-Booster/issues/310) branch's
-decode speed-ups to ATOM and aiter main: TP MegaMoE with the small-M MoE chain,
+GPUs**, with the TP4 decode paths in ATOM and aiter main: TP MegaMoE with the small-M MoE chain,
 the pull all-reduce + Gemma RMSNorm with MXFP8 output, the split4 indexer
 scorer, and MXFP8 hand-offs into the decode GEMMs. For the older single-instance
 config (PTPC FP8 attention, FP8 KV) see
@@ -63,7 +61,9 @@ python3 -m atom.entrypoints.openai_server \
   --max-num-seqs 256 --max-num-batched-tokens 8192 \
   --method dspark --draft-model $MODEL/dspark --num-speculative-tokens 7 \
   --spec-decode-kv-cache-dtype fp8 \
-  --cudagraph-capture-sizes "[1,8,16,32,64]" --moe-backend mega \
+  --cudagraph-capture-sizes \
+    "[1,2,3,4,5,6,7,8,10,12,14,16,20,24,28,32,40,48,56,64,80,96,112,128,144,160,176,192,208,224,240,256]" \
+  --moe-backend mega \
   --default-chat-template-kwargs '{"thinking_mode":"enabled"}' \
   2>&1 | tee server.log
 ```
@@ -88,10 +88,10 @@ python3 -m atom.entrypoints.openai_server \
 - **NVFP4 KV and index cache, FP8 draft KV.** `--kv_cache_dtype nvfp4` needs
   `--index-cache-dtype nvfp4`; `--spec-decode-kv-cache-dtype fp8` keeps the
   DSpark draft's KV in FP8. `--block-size 128` is required with DSpark.
-- **CUDA graphs** are captured for 1, 8, 16, 32 and 64 requests, the batch
-  sizes of the decode-step benchmark below. For higher concurrency add sizes up
-  to `--max-num-seqs`, as the decode instances of
-  [MiniMax-M3.1-PD.md](MiniMax-M3.1-PD.md) do.
+- **CUDA graphs** are captured for every batch size up to `--max-num-seqs`
+  (256 requests), as in the decode instances of
+  [MiniMax-M3.1-PD.md](MiniMax-M3.1-PD.md). The decode-step benchmark below
+  only needs 1, 8, 16, 32 and 64.
 - `--default-chat-template-kwargs '{"thinking_mode":"enabled"}'` turns thinking
   on for chat requests, as in the GSM8K run of
   [MiniMax-M3.md](MiniMax-M3.md#minimax-m31-flash-on-4xmi355-gpus). The decode-step benchmark sends
@@ -214,24 +214,3 @@ for B in BS:
 json.dump(res, open(f"result_{TAG}.json", "w"), indent=1)
 ```
 
-### Measured results
-
-Decode step time in ms, 142K context, forced acceptance 4.04, mean of 2 passes,
-one MI355X node with 4 GPUs.
-
-**These numbers were not measured on ATOM and aiter main.** They are the
-"stack5" prototype, where the PRs' logic was applied as prototype overlays on a
-`rocm/atom-dev:nightly_202612011644` image (trial merges on aiter `e161aeea8`
-and ATOM `533f817ed`), and the comparison column is the #310 branch. The
-prototype also carries a 449-512-row window that is not in these PRs (B=64 on
-main is expected about 3% behind the branch), and lacks #4227's o_proj hand-off
-(B=8 and 16 are expected slightly faster on main). Main with the merged PRs has
-not been published yet.
-
-| B | #310 branch | stack5 prototype |
-|---|---:|---:|
-| 1 | 5.66 | 5.75 |
-| 8 | 10.35 | 10.58 |
-| 16 | 13.48 | 14.29 |
-| 32 | 20.18 | 19.57 |
-| 64 | 28.28 | 28.73 |
