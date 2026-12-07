@@ -238,6 +238,10 @@ decode $B_IP 6301
 D registers its P/D KV on the NICs of GPUs 4-7 (`ib_device`), so P's sends
 and the Store traffic on `rdma0`-`rdma3` do not share a NIC with D's receives.
 
+On machines where HIP numbers GPUs differently from `rocm-smi`, select the GPUs
+of P and D with `ROCR_VISIBLE_DEVICES` by GPU UUID (`GPU-<hex>` from
+`rocm-smi --showuniqueid`) instead of `HIP_VISIBLE_DEVICES`.
+
 ### Step 5: Router (node A)
 
 ```bash
