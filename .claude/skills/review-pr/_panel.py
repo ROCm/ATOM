@@ -77,9 +77,10 @@ are unique: `union` and `gate` refuse a union in which two findings share one. T
 card lists the open ones apart from the new findings,
 counted in the Review line by their severity, and the hidden block holds them for the
 next round. Only when every check passes (a union as union writes it, a seat voted
-where there is a finding, the scope is whole, the body fits) does it render card.md,
-every model field a code span (code), and write verdict.json, with the Scope line
-scope.json recorded; a refusal, or a write that fails, leaves neither.
+where there is a finding, the scope is whole, the whole card within BODY_CAP, nothing
+cut) does it render card.md, every model field a code span (code), and write
+verdict.json, with the Scope line scope.json recorded; a refusal, or a write that
+fails, leaves neither.
 """
 
 import collections
@@ -145,8 +146,6 @@ CARRIED = ("id", "file", "side", "line", "sev", "class", "problem")
 CARRY_PROBLEM = 300
 # GitHub refuses a review body over 65536 characters, and with it the whole review.
 BODY_CAP = 60000
-# What of BODY_CAP the lines saying what was cut may take.
-NOTE_RESERVE = 2000
 # What the vote makes of an open finding of the last round, by its own outcome.
 PRIOR_OUTCOME = {"posted": "open", "killed": "closed", "held": "undecided"}
 # The outcomes an open finding of the last round stays open under: carried, folded
@@ -628,28 +627,6 @@ def verdict_of(rnd, card, findings, held, priors, notes, carry, rejected=()):
     }
 
 
-def head_lines(v):
-    """The top of a review body: the Review line, what the PR does, Coverage, Scope,
-    Validation and the notes. Never cut."""
-    lines = [v.get("coverage"), v.get("scope"), v["validation"], *v.get("notes", [])]
-    return [v["review"], f"**{v['what']}**", *(x for x in lines if x)]
-
-
-def uncuttable(v):
-    """The end of a review body no cut may drop: the findings still open from an earlier
-    round, those closed this round and the hidden block the next round reads. The gate
-    budgets it with head_lines."""
-    parts = []
-    if v.get("still_open"):
-        parts.append("\n".join([STILL_OPEN, *v["still_open"]]))
-    if v.get("closed"):
-        parts.append("\n".join([CLOSED, *v["closed"]]))
-    if v.get("carry"):
-        # Last, so the next round finds it after its one marker (carried).
-        parts.append(carry_line(v["carry"]))
-    return "\n\n".join(parts)
-
-
 def carry_line(data):
     """The hidden block. json.dumps emits `<` and `>` only inside strings, where they
     are written \\u003c and \\u003e, so neither marker can occur in its JSON."""
@@ -1120,12 +1097,11 @@ def vote(work, sat):
     v = verdict_of(
         rnd, card, posted, held, (still, closed), notes, carry, unchecked(panel)
     )
-    fixed = len("\n\n".join([*head_lines(v), uncuttable(v)]))
-    if fixed > BODY_CAP - NOTE_RESERVE:
+    body = render_card(v)
+    if len(body) > BODY_CAP:
         raise PanelError(
-            f"REVIEW BODY OVER BUDGET: what no cut may drop (the head lines, the "
-            f"still-open and closed lists, the marker and the hidden block) takes "
-            f"{fixed} characters, over {BODY_CAP - NOTE_RESERVE} of a review body"
+            f"REVIEW BODY OVER BUDGET: card.md would be {len(body)} characters, over "
+            f"{BODY_CAP} of a review body; nothing is cut"
         )
     if found and not voted:
         # Nothing is posted either way; red says the vote never happened, so the run
@@ -1136,7 +1112,7 @@ def vote(work, sat):
     if rnd.kept.get("whole") is not True:
         raise PanelError(f"SCOPE NOT WHOLE: {v['scope']}")
     # card.md first: a write that fails ends in not_run, which deletes both.
-    (work / CARD_MD).write_text(render_card(v), encoding="utf-8")
+    (work / CARD_MD).write_text(body, encoding="utf-8")
     write_json(work / VERDICT, v)
     print(f"PANEL: {v['review']}; {notes[0]}")
     return 0

@@ -830,16 +830,34 @@ def test_open_findings_past_the_budget_are_withheld_not_posted_cut(work):
 
 
 def test_a_review_whose_head_lines_pass_the_budget_is_withheld(work, capsys):
-    """The head lines are never cut either: a card whose own words would take the body
-    past BODY_CAP - NOTE_RESERVE is red at the gate, not refused by GitHub."""
+    """Nothing is cut: a card whose own words would take the body past BODY_CAP is red
+    at the gate, not refused by GitHub."""
     scope(work, 2, prior=PRIOR[:1])
     no_findings(work, {"r1.1.1": "fixed"})
     seat(work, "v1", [("r1.1.1", "SURVIVED")])
     kept = json.loads((work / "scope.json").read_text())
-    kept["line"] = "Scope: " + "w" * (_panel.BODY_CAP - _panel.NOTE_RESERVE)
+    kept["line"] = "Scope: " + "w" * _panel.BODY_CAP
     (work / "scope.json").write_text(json.dumps(kept), encoding="utf-8")
     assert gate(work) == 1
     assert "REVIEW BODY OVER BUDGET" in capsys.readouterr().out
+    assert not (work / "card.md").exists()
+    assert not (work / "verdict.json").exists()
+
+
+def test_many_long_posted_findings_past_the_budget_are_withheld(work, capsys):
+    """The budget is the whole card the gate renders, posted findings included: 33
+    posted findings of the longest fields make a card over BODY_CAP, so the gate is
+    red rather than write a card GitHub refuses."""
+    long = ("word " * 400)[:1990].strip() + "."
+    rows = [
+        finding(f, i, "warn", "K3", problem=long, action=long)
+        for f in FILES
+        for i in range(1, 4)
+    ]
+    assert _panel.union(work, [finder(work, "finder-1", rows)]) == 0
+    seat(work, "v1", [(r["id"], "SURVIVED") for r in union_rows(work)])
+    assert gate(work) == 1
+    assert "REVIEW BODY OVER BUDGET: card.md would be" in capsys.readouterr().out
     assert not (work / "card.md").exists()
     assert not (work / "verdict.json").exists()
 

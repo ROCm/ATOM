@@ -407,7 +407,8 @@ refuses a `union.jsonl` or `panel.json` that is not what `union` writes.
 The gate reads every file it decides from once, decides each finding from the ballots
 of the seats named, and only when every check passes writes `verdict.json` and
 `card.md` with the Scope line `fetch.sh` recorded: the seats voted, the scope is whole
-(GitHub's file list, git's diff and your `pr.diff` agree at the head) and the body fits.
+(GitHub's file list, git's diff and your `pr.diff` agree at the head) and the whole
+card fits one review body (nothing is cut).
 Red, it writes neither: there is nothing to post.
 
 **Who is trusted.** Your Claude Code session; the gate checks types, places and the
