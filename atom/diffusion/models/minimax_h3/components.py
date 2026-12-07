@@ -509,27 +509,6 @@ class MiniMaxH3TextEncoder:
         return rows, tags
 
 
-_INDEX_NAME = "model.safetensors.index.json"
-
-
-def _shard_files(path: str) -> dict[str, str]:
-    """Map tensor name -> shard filename, for sharded or single-file dirs."""
-    index_path = os.path.join(path, _INDEX_NAME)
-    if os.path.exists(index_path):
-        with open(index_path) as f:
-            return json.load(f)["weight_map"]
-
-    single = os.path.join(path, "model.safetensors")
-    if not os.path.exists(single):
-        raise FileNotFoundError(
-            f"no {_INDEX_NAME} and no model.safetensors under {path}"
-        )
-    from safetensors import safe_open
-
-    with safe_open(single, framework="pt") as f:
-        return dict.fromkeys(f.keys(), "model.safetensors")
-
-
 def load_minimax_h3_dit_weights(
     model: torch.nn.Module,
     path: str,
@@ -549,9 +528,12 @@ def load_minimax_h3_dit_weights(
     from safetensors import safe_open
 
     from atom.diffusion.models.minimax_h3.dit import reorder_grouped_qkv_to_qkv
+    from atom.model_loader.weight_utils import local_model_dir, safetensors_weight_map
 
     arch = model.arch
-    weight_map = _shard_files(path)
+    # The shard index, else the shard headers (one file or several).
+    path = local_model_dir(path)
+    weight_map = safetensors_weight_map(path)
     own = dict(model.state_dict())
 
     missing = sorted(set(own) - set(weight_map))

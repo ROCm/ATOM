@@ -6,7 +6,6 @@ use axum::response::Response;
 use http::HeaderMap;
 use tracing::error;
 
-use super::engine::atom::pair::AtomPairs;
 use super::engine::{DispatchContext, Dispatcher, GrpcEngine, PlanLoads};
 use crate::{
     app_context::AppContext,
@@ -151,10 +150,10 @@ impl Pipeline {
         )
     }
 
-    /// Runs ATOM pairs through `pairs` rather than the dual dispatch.
-    pub(crate) fn with_atom_pairs(self, pairs: AtomPairs) -> Self {
+    /// Dispatches through `engine`, which the router built from its config.
+    pub(crate) fn with_engine(self, engine: GrpcEngine) -> Self {
         Self {
-            engine: Arc::new(GrpcEngine::with_atom_pairs(pairs)),
+            engine: Arc::new(engine),
             ..self
         }
     }
