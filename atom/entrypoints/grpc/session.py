@@ -48,6 +48,9 @@ COUNTS = (
 )
 STRUCTURED_ERROR = "structured_output_error"  # a grammar failure's finish reason
 STRUCTURED_FAILED = "Structured decoding failed for this request"  # HTTP chat's 500
+# An early-handoff prefill that ended without handing its KV off, after its handoff
+# was answered: Generate's 502, a Rejected item on the Session.
+EARLY_PREFILL_FAILED = "P/D early handoff: the prefill ended without a handoff ({})"
 
 
 class State(enum.Enum):
@@ -70,6 +73,11 @@ class Submission:
     seq: object = None  # its Sequence, once preprocessed
     first_token_time: float = 0.0
     cached_tokens: int = 0  # the engine's count, from its latest output
+    # A prefill whose handoff is answered before it ends: its transfer id, whether P's
+    # scheduler has scheduled it, and whether its handoff has been sent.
+    early_transfer: str | None = None
+    scheduled: bool = False
+    handed_off: bool = False
 
     @property
     def client_id(self) -> int:
@@ -262,8 +270,9 @@ class Session:
         self.outbox.put_nowait(None)
 
     def flush(self) -> None:
-        """The step's outputs: one StreamBatch of those carrying ids, then a Completions
-        item, or a Rejected one, for each request the step ended."""
+        """The step's outputs: one StreamBatch of those carrying ids or an early
+        handoff, then a Completions item, or a Rejected one, for each request the
+        step ended."""
         pending = self.pending[:]
         self.pending.clear()  # the list `put` appends to
         entries, done = [], []
@@ -281,13 +290,28 @@ class Session:
                 if output.kv_transfer_params_output is not None:
                     streamed = _streamed(output)
                 entries.append((submission.client_id, streamed))
+            elif not output.finished and output.kv_transfer_params_output is not None:
+                # An early-handoff prefill's handoff: the one entry that carries its
+                # kv_transfer_params before the request ends.
+                entries.append((submission.client_id, output))
+            if (
+                output.finished
+                and submission.early_transfer is not None
+                and not submission.handed_off
+                and self.api._prefill_succeeded(output.finish_reason)
+            ):
+                # It ended having handed its KV off, the notice that P scheduled it
+                # still on the way: its handoff goes first, as HTTP's line 1 does.
+                handoff = self._handoff(submission)
+                if handoff is not None:
+                    entries.append((submission.client_id, handoff))
             if output.finished:
                 completion = _completion(submission, output, delivered)
                 self._count_kv_output(output, completion)
                 done.append((submission, completion))
         if self.open and entries:
             self.send(frames.encode_stream(entries))
-        ends = [(c, _rejection(c)) for _, c in done]
+        ends = [(c, _rejection(c) or self._unhanded(s, c)) for s, c in done]
         refused = [r for _, r in ends if r is not None]
         completed = [c for c, r in ends if r is None]
         if self.open and refused:
@@ -310,9 +334,55 @@ class Session:
         elif output.kv_transfer_params_output is not None:
             counts["decode_kv_outputs_withheld"] += 1
 
+    def scheduled(self, submission: Submission) -> None:
+        """P's scheduler scheduled an early-handoff prefill: its handoff is answered
+        now, or once `_submit` knows the rank it was dispatched to."""
+        submission.scheduled = True
+        self.hand_off(submission)
+
+    def hand_off(self, submission: Submission) -> None:
+        """Sends a scheduled early-handoff prefill its handoff, once: an entry of its
+        own on the request's stream, as line 1 of the HTTP answer."""
+        if not submission.scheduled or submission.state is not State.RUNNING:
+            return
+        handoff = self._handoff(submission)
+        if handoff is not None:
+            self.put((handoff, time.time()))
+            self.flush()
+
+    def _handoff(self, submission: Submission) -> RequestOutput | None:
+        """The handoff of an early-handoff prefill not yet handed off, which this
+        marks handed off; None while the rank it was dispatched to is unknown."""
+        seq = submission.seq
+        if submission.handed_off or seq is None or seq.pd_routed_dp_rank is None:
+            return None
+        submission.handed_off = True
+        self.api._early_answers().forget(submission.early_transfer)
+        handoff = self.api._early_handoff_answer(
+            submission.early_transfer, int(seq.pd_routed_dp_rank)
+        )
+        return RequestOutput(seq.id, [], False, kv_transfer_params_output=handoff)
+
+    def _unhanded(
+        self, submission: Submission, completion: frames.Completion
+    ) -> frames.Rejection | None:
+        """The Rejected item of an early-handoff prefill that ended without handing
+        its KV off. Its decode may have been sent at the handoff and waits for a KV
+        that will not come: the router must read its end as a failure, as it reads
+        Generate's 502."""
+        if submission.early_transfer is None or (
+            submission.handed_off
+            and self.api._prefill_succeeded(completion.leave_reason)
+        ):
+            return None
+        reason = EARLY_PREFILL_FAILED.format(completion.leave_reason)
+        return frames.Rejection(completion.seq_id, reason, v1.RejectedRequest.INTERNAL)
+
     def _end(self, submission: Submission) -> None:
         if submission.state is State.ENDED:
             return
+        if submission.early_transfer is not None and not submission.handed_off:
+            self.api._early_answers().forget(submission.early_transfer)
         submission.state = State.ENDED
         del self.live[submission.client_id]
         del self.by_engine[submission.engine_id]
