@@ -167,11 +167,14 @@ def gemm_mxfp8(
     from aiter import gemm_a8w8_blockscale
 
     m, k = xq.shape
-    if psc_layout(m, weight.shape[0], k):
+    psc = psc_layout(m, weight.shape[0], k)
+    if psc:
         scales = xs.view(-1).view(_E8M0), weight_scale_w4
     else:
         scales = xs[:m].view(_E8M0), weight_scale
-    return gemm_a8w8_blockscale(xq, weight, *scales, dtype=_BF16, isBpreshuffled=True)
+    return gemm_a8w8_blockscale(
+        xq, weight, *scales, dtype=_BF16, isBpreshuffled=True, scales_preshuffled=psc
+    )
 
 
 def quant_mxfp8(x: torch.Tensor, n: int) -> tuple[torch.Tensor, torch.Tensor]:

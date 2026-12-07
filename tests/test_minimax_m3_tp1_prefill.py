@@ -213,14 +213,15 @@ def test_psc_layout_asks_aiters_query(monkeypatch, kernel):
 @pytest.mark.parametrize("m", [1, 33, 3001, 8191])
 def test_the_mxfp8_gemm_is_aiters_public_one(monkeypatch, m, psc):
     """Both layouts run aiter's public `gemm_a8w8_blockscale(isBpreshuffled=True)`
-    on the producer's [m, k] activation: pre-shuffled, the 1-D scales of
-    `scale_rows(m)` rows and `weight_scale_w4`; row-major, the first m scale
-    rows and `weight_scale`."""
+    on the producer's [m, k] activation: pre-shuffled (`scales_preshuffled`),
+    the 1-D scales of `scale_rows(m)` rows and `weight_scale_w4`; row-major, the
+    first m scale rows and `weight_scale`."""
     n, k = 9856, 256
     seen = {}
 
-    def gemm(xq, w, xs, ws, dtype, isBpreshuffled):
+    def gemm(xq, w, xs, ws, dtype, isBpreshuffled, scales_preshuffled):
         seen.update(xq=xq, xs=xs, ws=ws, dtype=dtype, pre=isBpreshuffled)
+        seen["scales_pre"] = scales_preshuffled
         return torch.empty((xq.shape[0], w.shape[0]), dtype=dtype)
 
     monkeypatch.setitem(
@@ -233,6 +234,7 @@ def test_the_mxfp8_gemm_is_aiters_public_one(monkeypatch, m, psc):
     y = T.gemm_mxfp8(xq, xs, torch.empty(n, k, dtype=_FP8), ws, w4)
     assert y.shape == (m, n) and seen["xq"] is xq
     assert seen["dtype"] == torch.bfloat16 and seen["pre"] is True
+    assert seen["scales_pre"] is psc
     if psc:
         assert seen["xs"].shape == (T.scale_rows(m) * k // 32,) and seen["ws"] is w4
     else:
