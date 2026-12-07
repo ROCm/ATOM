@@ -1295,16 +1295,13 @@ def _d_merge(c, cl, jj, rcv, rsv, mg=None):
         amax = fx.max(amax, amax.shuffle_xor(1 << sh, 32))
     code = e8m0_of(amax)
     word = q8words(vals, inv_pow2(code))[0]
+    cx_ = code.shuffle_xor(8, 32)   # (p5fix B3) lane 8's code (qv half 1) to lane 0: both codes ride in the tag word's payload
     if live_q:
-        row = r0 + qm // HPAD
-        if pq == 0:
-            c["stx"](c["os"] + i64(row * (NQ // 32) + (qm % HPAD) * (HD // 32) + jj), code.to(fx.Int8))
-        c["stx"](c["o8"] + i64(row * NQ + (qm % HPAD) * HD + jj * 32 + pq * 4), word)
-    if fx.const_expr("dflag" in c):   # (v3 e6) this (row cluster, key segment)'s o8 / os out: one LL flag
-        hx.wait_storecnt0()
-        hx.bar()
-        if t == 0:
-            hx.put(c["dflag"] + i64(cl * CL + jj) * 8, I32(0), c["dtag"])
+        reg_ = c["ypart"] + i64(((cl * CL + jj) * 4 + w) * 256)
+        c["stx"](reg_ + i64(l * 4), word)
+    if (l == 0) & (w * 2 < H):
+        hx.put(c["ypart"] + i64(((cl * CL + jj) * 4 + w) * 256 + 72), (code & 255) | ((cx_ & 255) << 8), c["dtag"])
+
 
 
 
@@ -1659,34 +1656,70 @@ def stage_E4(c):
               for s in range(8)]
         if fx.const_expr(c["NDF"] % CL != 0):
             raise ValueError("e4c: NDF % CL")
-        hx.wait_flags(c["dflag"] + i64(b % CL * (c["NDF"] // CL)) * 8, c["NDF"] // CL, c["dtag"], w, l, 8)   # (e4c)
-        hx.cluster_barrier()   # (e4c) past it every CTA of the E4 cluster has all NDF D flags
-        hx.fence_acquire("workgroup")   # (e4c) the acquire the production bar() gave past its wait
-        lr = fx.min(l % 16, I32(TR - 1))   # (rows past TR: the last row again, cached)
-        arow = c["o8"] + i64(lr * NQ + g * KWOA + kq * 1024)
-        # (e4r) A through a 4-deep ring: 4 K steps of o8 in flight from the flag's exit (it ran ~1 step ahead: the A phase
-        # 2.3 us in-step with the other wo_a CTAs, 1.0 for a CTA reading alone)
-        acc = mx_loop(8, lambda s: (ld_op(arow, s * 128, l),
-                                    hx.gload(c["os"] + i64(lr * (NQ // 32) + (g * KWOA + kq * 1024 + s * 128) // 32), I32, align=4)),
-                      lambda s: (Bw[s], Bs[s]), D=4)
-        hx.lstore(sm + ((w * 32 + l) * 8) * 4, acc)
-        hx.bar()
-        if fx.const_expr(TR > 8):
-            raise ValueError("e4q: TR <= 8")
-        if w < TR:   # (e4q) wave r = row r, lane l = column l of the tile: sum + quantize in one pass
-            from atom.models.deepseek_v41.mono.gfx1250.kernels.front import _wmax
-            ntc = l // 16
-            qv = [hx.lload(sm + ((((ntc * 4 + qq) * 32 + l % 16) * 8) + w) * 4, F32) for qq in range(4)]
-            s_ = ((qv[0] + qv[1]) + (qv[2] + qv[3])).to(BF16).to(F32)
-            amax = _wmax(abs(s_).bitcast(I32)).bitcast(F32)
-            code = e8m0_of(amax)
-            cl = fx.min(fx.max(s_ * inv_pow2(code), F32(-448.0)), F32(448.0))
-            byte = hx.cvt_pk_fp8_w(0, cl, cl, False) & 0xFF
-            blk = g * (GROUP_ROWS // 32) + tt
-            c["stx"](c["y8"] + i64(w * NWOA + blk * 32 + l), byte.to(fx.Int8))
-            if l == 0:
-                c["stx"](c["ys"] + i64(w * (NWOA // 32) + blk), code.to(fx.Int8))
-        hx.wait_storecnt0()
-        hx.bar_lds()   # (e4q2) the waves' own storecnt 0 publishes y8 / ys (agent scope); no fence
-        if t == 0:
-            hx.put(c["eflag"] + i64(eb) * 8, I32(0), c["etag"])
+        adn_ = []
+        for jc_ in range_constexpr(3):
+            ic_ = fx.min(l + 32 * jc_, I32(95))
+            adn_.append(c["ypart"] + i64((((fx.min(ic_ // 16, I32(TR - 1)) * CL + ic_ % 16) * 4) + kq) * 256 + 72))
+        pgn_ = [hx.peek(a_) for a_ in adn_]
+        bdn_ = I32(0)
+        for jc_ in range_constexpr(3):
+            bdn_ = bdn_ | (pgn_[jc_][1] != c["dtag"]).select(I32(1), I32(0))
+        tn_ = fx.Int64(0)
+        while (bdn_ != 0) & (tn_ < fx.Int64(hx.POLL_ITERS)):
+            tn_ = tn_ + fx.Int64(1)
+            hx.s_sleep(1)
+            pgn_ = [hx.peek(a_) for a_ in adn_]
+            bdn_ = I32(0)
+            for jc_ in range_constexpr(3):
+                bdn_ = bdn_ | (pgn_[jc_][1] != c["dtag"]).select(I32(1), I32(0))
+        hx.fence_acquire("workgroup")
+        # (p5fix B3) the codes ride in the polled tag words' payloads (byte 0 / 1 = qv half 0 / 1): each lane puts its 3 words'
+        # bytes in the wave's LDS strip [half][row * 16 + jj] (sm + 8 KB, past the tail's 8 KB), then reads its own row's
+        lb_ = sm + 8192 + w * 256
+        for jc_ in range_constexpr(3):
+            hx.lstore(lb_ + l + 32 * jc_, (pgn_[jc_][0] & 255).to(fx.Int8))
+            hx.lstore(lb_ + 128 + l + 32 * jc_, ((pgn_[jc_][0] >> 8) & 255).to(fx.Int8))
+        _wave_sync()
+        lr = fx.min(l % 16, I32(TR - 1))
+        hh_n = (l // 16) * 16
+
+        pb_ = c["ypart"] + i64(((lr * CL) * 4 + kq) * 256 + hh_n)
+        ps_ = c["ypart"] + i64(((lr * CL) * 4 + kq) * 256 + 128)
+
+        def _fa_n(s):
+            hd_ = s // 4
+            parts_ = []
+            cds_ = []
+            for c_ in range_constexpr(4):
+                parts_.append(hx.gload(pb_ + i64(((4 * (s % 4) + c_) * 4) * 256 + hd_ * 32), I32, 4))
+                pass
+            a_n = fx.Vector.from_elements([parts_[c_][e_] for c_ in range(4) for e_ in range(4)], I32)
+            return a_n, hx.lload(lb_ + hd_ * 128 + lr * 16 + 4 * (s % 4), I32, align=4)
+
+        acc = mx_loop(8, _fa_n, lambda s: (Bw[s], Bs[s]), D=4)
+        _e4_tail(c, acc, t, b, w, l, sm, TR, g, tt, nt, kq, eb)
+
+
+@ASTRewriter.transform
+def _e4_tail(c, acc, t, b, w, l, sm, TR, g, tt, nt, kq, eb):
+    hx.lstore(sm + ((w * 32 + l) * 8) * 4, acc)
+    hx.bar()
+    if fx.const_expr(TR > 8):
+        raise ValueError("e4q: TR <= 8")
+    if w < TR:   # (e4q) wave r = row r, lane l = column l of the tile: sum + quantize in one pass
+        from atom.models.deepseek_v41.mono.gfx1250.kernels.front import _wmax
+        ntc = l // 16
+        qv = [hx.lload(sm + ((((ntc * 4 + qq) * 32 + l % 16) * 8) + w) * 4, F32) for qq in range(4)]
+        s_ = ((qv[0] + qv[1]) + (qv[2] + qv[3])).to(BF16).to(F32)
+        amax = _wmax(abs(s_).bitcast(I32)).bitcast(F32)
+        code = e8m0_of(amax)
+        cl = fx.min(fx.max(s_ * inv_pow2(code), F32(-448.0)), F32(448.0))
+        byte = hx.cvt_pk_fp8_w(0, cl, cl, False) & 0xFF
+        blk = g * (GROUP_ROWS // 32) + tt
+        c["stx"](c["y8"] + i64(w * NWOA + blk * 32 + l), byte.to(fx.Int8))
+        if l == 0:
+            c["stx"](c["ys"] + i64(w * (NWOA // 32) + blk), code.to(fx.Int8))
+    hx.wait_storecnt0()
+    hx.bar_lds()   # (e4q2) the waves' own storecnt 0 publishes y8 / ys (agent scope); no fence
+    if t == 0:
+        hx.put(c["eflag"] + i64(eb) * 8, I32(0), c["etag"])
