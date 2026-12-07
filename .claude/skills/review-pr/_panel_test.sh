@@ -309,14 +309,14 @@ out=$(panel mixed $three)
 exact "two faults and a timeout, no ballot: the fault is named" "$out" "agent_fail verifier agent"
 
 out=$(panel finder-timeout $three)
-want "a timed-out finder is named on the card" "$out" "finder\\-2 timed out"
+want "a timed-out finder is named on the card" "$out" "finder-2 timed out"
 want "the others' findings still go to the vote" "$out" "1 found, 1 posted"
 
 out=$(panel plain $three UNDONE=finder-2)
 want "a finder that left a step undone is dropped, the review is not" "$out" "Panel: 2 finder(s), 1 dropped (finder-2)"
 
 out=$(panel plain ATOM_REVIEW_FINDERS_WHY="backend slow: one token took 31s")
-want "a forced single finder says why" "$out" "Panel: 1 finder(s) (backend slow\\: one token took 31s)"
+want "a forced single finder says why" "$out" 'Panel: 1 finder(s) (`backend slow: one token took 31s`)'
 
 out=$(panel plain ATOM_REVIEW_VERIFIERS=0)
 want "a count of zero is refused" "$out" "fail flow: ATOM_REVIEW_FINDERS / ATOM_REVIEW_VERIFIERS must be a positive count"
