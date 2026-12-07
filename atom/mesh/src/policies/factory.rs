@@ -4,8 +4,8 @@ use std::sync::Arc;
 
 use super::{
     session_affinity::SessionAffinityScope, AgenticConfig, AgenticCost, AgenticPolicy,
-    CacheAwareConfig, CacheAwarePolicy, LoadBalancingPolicy, PowerOfTwoPolicy, PrefixHashConfig,
-    PrefixHashPolicy, RandomPolicy, RoundRobinPolicy, SessionAffinityPolicy,
+    CacheAwareConfig, CacheAwarePolicy, DpStickyConfig, LoadBalancingPolicy, PowerOfTwoPolicy,
+    PrefixHashConfig, PrefixHashPolicy, RandomPolicy, RoundRobinPolicy, SessionAffinityPolicy,
 };
 use crate::config::{PolicyConfig, SessionAffinityConfig, SessionParentMode};
 
@@ -18,7 +18,7 @@ impl PolicyFactory {
         match config {
             PolicyConfig::Random => Arc::new(RandomPolicy::new()),
             PolicyConfig::RoundRobin => Arc::new(RoundRobinPolicy::new()),
-            PolicyConfig::DpSticky => Arc::new(SessionAffinityPolicy::dp_sticky()),
+            PolicyConfig::DpSticky { .. } => Arc::new(SessionAffinityPolicy::dp_sticky()),
             PolicyConfig::PowerOfTwo { .. } => Arc::new(PowerOfTwoPolicy::new()),
             PolicyConfig::CacheAware {
                 cache_threshold,
@@ -62,19 +62,34 @@ impl PolicyFactory {
 
     /// Create a policy whose `dp_sticky` session table uses `affinity` and
     /// reports `scope`. Each call gets its own table, so prefill and decode do
-    /// not share bindings.
+    /// not share bindings. In the prefill scope `dp_sticky` places new sessions
+    /// by prefill load and asks for the routing text to size prompts that come
+    /// without tokens.
     pub(crate) fn create_in(
         config: &PolicyConfig,
         affinity: &SessionAffinityConfig,
         scope: SessionAffinityScope,
     ) -> Arc<dyn LoadBalancingPolicy> {
-        if matches!(config, PolicyConfig::DpSticky) {
-            return Arc::new(SessionAffinityPolicy::dp_sticky_scoped(
-                dp_sticky_affinity(affinity),
-                scope,
+        let PolicyConfig::DpSticky {
+            request_token_equivalent,
+            rebalance_factor,
+            rebalance_slack,
+        } = config
+        else {
+            return Self::create_from_config(config);
+        };
+        let affinity = dp_sticky_affinity(affinity);
+        if scope == SessionAffinityScope::Prefill {
+            return Arc::new(SessionAffinityPolicy::dp_sticky_prefill_with(
+                affinity,
+                DpStickyConfig {
+                    request_token_equivalent: *request_token_equivalent,
+                    rebalance_factor: *rebalance_factor,
+                    rebalance_slack: *rebalance_slack,
+                },
             ));
         }
-        Self::create_from_config(config)
+        Arc::new(SessionAffinityPolicy::dp_sticky_scoped(affinity, scope))
     }
 
     /// Create a policy by name (for dynamic loading)
@@ -124,6 +139,19 @@ fn dp_sticky_affinity(affinity: &SessionAffinityConfig) -> SessionAffinityConfig
 mod tests {
     use super::*;
 
+    #[test]
+    fn only_a_prefill_dp_sticky_asks_for_request_text() {
+        let dp_sticky = PolicyConfig::dp_sticky();
+        let affinity = SessionAffinityConfig::default();
+        let prefill =
+            |config| PolicyFactory::create_in(config, &affinity, SessionAffinityScope::Prefill);
+        assert!(prefill(&dp_sticky).needs_request_text());
+        assert!(!PolicyFactory::create_from_config(&dp_sticky).needs_request_text());
+        let prefill = prefill(&PolicyConfig::RoundRobin);
+        assert_eq!(prefill.name(), "round_robin");
+        assert!(!prefill.needs_request_text());
+    }
+
     #[tokio::test]
     async fn test_create_from_config() {
         let policy = PolicyFactory::create_from_config(&PolicyConfig::Random);
@@ -132,7 +160,7 @@ mod tests {
         let policy = PolicyFactory::create_from_config(&PolicyConfig::RoundRobin);
         assert_eq!(policy.name(), "round_robin");
 
-        let policy = PolicyFactory::create_from_config(&PolicyConfig::DpSticky);
+        let policy = PolicyFactory::create_from_config(&PolicyConfig::dp_sticky());
         assert_eq!(policy.name(), "dp_sticky");
 
         let policy = PolicyFactory::create_from_config(&PolicyConfig::PowerOfTwo {
@@ -195,7 +223,7 @@ mod tests {
         let configs = vec![
             ("random", PolicyConfig::Random),
             ("round_robin", PolicyConfig::RoundRobin),
-            ("dp_sticky", PolicyConfig::DpSticky),
+            ("dp_sticky", PolicyConfig::dp_sticky()),
             (
                 "power_of_two",
                 PolicyConfig::PowerOfTwo {
@@ -286,8 +314,11 @@ mod tests {
             parent_mode: SessionParentMode::Group,
             ..SessionAffinityConfig::default()
         };
-        let dp_sticky =
-            PolicyFactory::create_in(&PolicyConfig::DpSticky, &off, SessionAffinityScope::Regular);
+        let dp_sticky = PolicyFactory::create_in(
+            &PolicyConfig::dp_sticky(),
+            &off,
+            SessionAffinityScope::Regular,
+        );
         let workers: Vec<Arc<dyn crate::core::Worker>> = ["http://w1:8000", "http://w2:8000"]
             .into_iter()
             .map(|url| {
@@ -320,7 +351,7 @@ mod tests {
             (SessionAffinityScope::Prefill, "prefill"),
             (SessionAffinityScope::Decode, "decode"),
         ] {
-            let policy = PolicyFactory::create_in(&PolicyConfig::DpSticky, &affinity, scope);
+            let policy = PolicyFactory::create_in(&PolicyConfig::dp_sticky(), &affinity, scope);
             let dp_sticky = policy
                 .as_any()
                 .downcast_ref::<SessionAffinityPolicy>()

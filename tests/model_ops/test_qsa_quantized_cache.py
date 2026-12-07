@@ -1,13 +1,15 @@
 # SPDX-License-Identifier: MIT
+# Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026 ATOM Project Contributors
 """QSA FP8 K/V and FP8 / MXFP4 compressed index-key caches."""
 
 from types import SimpleNamespace
 
 import pytest
 import torch
+from conftest import require_gpu_stack
 
-pytest.importorskip("triton")
-pytest.importorskip("aiter")
+require_gpu_stack("triton", "aiter")
 
 from atom.model_ops.qwen4_exp.ops import qsa
 

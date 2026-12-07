@@ -12,7 +12,8 @@ MegaMoEV2 auto-selects its execution config from the runtime token count and
 ``max_tok_per_rank`` (MTPR): MTPR<=255 -> low-latency fixed-slot path,
 MTPR>=256 -> compact path (``FIXED_SLOT_MAX_MTPR``). MTPR must be a positive
 power of two. The configured ``max_num_tokens`` remains the fallback capacity.
-For native ATOM EP8 with 48 experts per rank, DP-unified forwards with at most 128
+For native ATOM EP8 with 48 experts per rank (plus EPLB redundant slots where
+AITER fuses that layout), DP-unified forwards with at most 128
 padded token rows can use a second, 128-token instance. Target verification
 and draft passes use their own token counts, including MTP and graph padding.
 MTPR also selects the p2p wire format, so the choice must use group-agreed
@@ -434,6 +435,59 @@ def _register_moe_forward_shared_mxfp8():
 _moe_forward_shared_mxfp8_op = _register_moe_forward_shared_mxfp8()
 
 
+@functools.cache
+def _redundant_layout_fused(
+    world: int,
+    model_dim: int,
+    inter_dim: int,
+    experts: int,
+    topk: int,
+    quant: str,
+    swiglu_limit: float,
+) -> bool:
+    """``mega_builds_fused_route`` for one layout, asked once: the decode
+    capacity check runs on every MegaMoE call."""
+    return mega_builds_fused_route(
+        world_size=world,
+        model_dim=model_dim,
+        inter_dim=inter_dim,
+        experts=experts,
+        topk=topk,
+        quant=quant,
+        swiglu_limit=swiglu_limit,
+    )
+
+
+def _redundant_decode_layout(
+    layer,
+    *,
+    world: int,
+    model_dim: int,
+    inter_dim: int,
+    experts: int,
+    topk: int,
+    quant: str,
+    swiglu_limit: float,
+) -> bool:
+    """Whether the decode capacity may serve an EPLB layout with redundant
+    slots: native EP8 with 48 routed experts a rank widened by R slots
+    (384 + R physical experts), where AITER fuses it (an AITER that does not
+    answers False, which keeps the capacity off). Asked only for R > 0 and
+    read from the layout alone, so every rank decides the same."""
+    return (
+        experts - layer.num_redundant_experts == world * 48
+        and _redundant_layout_fused(
+            world,
+            model_dim,
+            inter_dim,
+            experts,
+            topk,
+            quant,
+            float(swiglu_limit),
+        )
+    )
+
+
 def _max_tokens_hint(fc, *, pcp_merge: bool) -> int | None:
     """This step's max rows over the DP group, identical on every EP rank.
 
@@ -472,9 +526,10 @@ def build_mega_weights(layer) -> None:
     shuffle_weight in process_weights_after_loading (uses raw layout)."""
     from aiter.ops.shuffle import shuffle_scale_a16w4, shuffle_weight_a16w4
 
-    # a8w4 MegaMoEV2 uses the g1u1 gate-up INTERLEAVE layout for w1/w1_scale
-    # (gate_up=True); w2 has no gate/up split (gate_up=False). This matches the
-    # aiter reference op_tests/multigpu_tests/test_mega_moe_v2.py weight prep.
+    # MegaMoEV2 (a8w4 and a4w4 alike) uses the g1u1 gate-up INTERLEAVE layout
+    # for w1/w1_scale (gate_up=True); w2 has no gate/up split (gate_up=False).
+    # This matches the aiter reference
+    # op_tests/multigpu_tests/test_mega_moe_v2.py weight prep.
     w13 = layer.w13_weight.data  # [E, 2*inter, hidden//2] fp4-packed uint8
     E = int(w13.shape[0])
     expected_local = layer.local_num_experts
@@ -663,12 +718,30 @@ def run_mega_moe(
         # token rows. Some still report request counts for prefill.
         and not is_plugin_mode()
         and mtpr > _MEGA_DECODE_MTPR
-        and world == 8
-        and experts == world * 48
         # The small-input route of the configured capacity serves these steps
         # with the kernel the decode capacity's own small-input route would.
         # It is built from the layout alone, so every rank decides the same.
+        # Checked before the layout clause: where it is False
+        # (`small_m_mtpr >= ATOM_MEGA_DECODE_MTPR`, e.g. MI355X at the default
+        # capacity), a redundant EPLB layout asks AITER nothing.
         and mega.small_m_mtpr < _MEGA_DECODE_MTPR
+        and world == 8
+        and (
+            experts == world * 48
+            or (
+                layer.num_redundant_experts > 0
+                and _redundant_decode_layout(
+                    layer,
+                    world=world,
+                    model_dim=model_dim,
+                    inter_dim=inter_dim,
+                    experts=experts,
+                    topk=topk,
+                    quant=quant,
+                    swiglu_limit=swiglu_limit,
+                )
+            )
+        )
     )
     if use_decode_capacity:
         from atom.utils.tbo.ubatching import tbo_active

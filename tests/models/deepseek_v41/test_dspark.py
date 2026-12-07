@@ -1,8 +1,12 @@
 # SPDX-License-Identifier: MIT
+# Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026 ATOM Project Contributors
 """Independent draft masks, ragged positions and the draft heads' checkpoint names.
 
-Every import here is plain torch, so a CPU-only runner checks all of it. The
-one case that needed a Triton kernel is `test_draft_attention.py`.
+The module-level imports are plain torch, so a CPU-only runner checks the
+masks; the draft model and the cached RoPE reach AITER, and their tests skip
+where the GPU stack cannot run. The one case that needed a Triton kernel is
+`test_draft_attention.py`.
 """
 
 from types import SimpleNamespace
@@ -10,6 +14,7 @@ from unittest.mock import Mock
 
 import pytest
 import torch
+from conftest import require_gpu_stack
 
 from atom.model_ops.deepseek_v41.draft_block import draft_step, rotate_rows
 from atom.models.deepseek_v4_dspark import DSparkConfidenceHead, DSparkMarkovHead
@@ -17,7 +22,7 @@ from atom.models.deepseek_v4_dspark import DSparkConfidenceHead, DSparkMarkovHea
 
 def _rope():
     """The cached RoPE is an AITER kernel; the block mask above is not."""
-    pytest.importorskip("aiter", reason="the cached RoPE is an AITER kernel")
+    require_gpu_stack("aiter", reason="the cached RoPE is an AITER kernel")
     from atom.model_ops.deepseek_v41.rotary import RotaryEmbedding
 
     return RotaryEmbedding
@@ -25,7 +30,7 @@ def _rope():
 
 def _draft_module():
     """The draft model builds ATOM layers, which reach AITER."""
-    pytest.importorskip("aiter", reason="the draft model builds AITER-backed layers")
+    require_gpu_stack("aiter", reason="the draft model builds AITER-backed layers")
     from atom.models.deepseek_v41 import dspark
 
     return dspark
@@ -256,7 +261,7 @@ def test_project_context_projects_only_the_kv_rows_of_a_bf16_wqkv_a(runs_bf16):
     from types import SimpleNamespace
     from unittest.mock import Mock
 
-    pytest.importorskip("aiter", reason="the draft attention builds AITER layers")
+    require_gpu_stack("aiter", reason="the draft attention builds AITER layers")
     from atom.models.deepseek_v41.dspark import DraftAttention
 
     attention = object.__new__(DraftAttention)

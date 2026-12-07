@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2024-2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2024-2026 ATOM Project Contributors
 
 import threading
 from contextlib import nullcontext
@@ -44,6 +45,7 @@ def _config(role="offload"):
             kv_cache_block_size=4,
             decode_context_parallel_size=2,
             tensor_parallel_size=1,
+            kv_progress_doorbell_addr=None,
         )
     )
 

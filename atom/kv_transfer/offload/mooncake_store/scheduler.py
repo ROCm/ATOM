@@ -14,7 +14,9 @@ from __future__ import annotations
 
 import functools
 import logging
+import threading
 import time
+from collections import OrderedDict
 from typing import Any
 
 from atom.kv_transfer.disaggregation.factory import KVConnectorFactory
@@ -101,6 +103,10 @@ class _PoolLookups:
         self.tainted = False
 
 
+# Found-image lists kept for requests not yet admitted.
+_FOUND_IMAGES_CAP = 4096
+
+
 class _StoreLookup(StoreLookupBase):
     """The chunked scheduler's lookup client, answered by the Store's masters.
 
@@ -150,6 +156,11 @@ class _StoreLookup(StoreLookupBase):
                 pool.executor = DaemonExecutor(f"mooncake-store-lookup-{index}")
         # Per pool master: when its next warning may be logged.
         self._next_warning_at: dict[str, float] = {}
+        # A state tier's images, asked in the same RPC as the chunks
+        # (`state_tier.StoreImageProbe`), found ones kept by lookup id.
+        self.image_probe = None
+        self._found_images: OrderedDict[str, list[int]] = OrderedDict()
+        self._found_lock = threading.Lock()
 
     def lookup(self, seq: Any, lookup_id: str | None = None) -> int | None:
         """Tokens of ``seq``'s prompt prefix the Store holds on every rank.
@@ -167,9 +178,12 @@ class _StoreLookup(StoreLookupBase):
         if not chunks:
             return 0
         keys = self._rank_keys(hashes, 0, chunks)
-        merged = self._ask(keys)
+        probe = self.image_probe
+        images, image_keys = probe.keys(seq) if probe is not None else ([], [])
+        merged = self._ask(keys + image_keys)
         if merged is None:
             return None
+        merged, image_codes = merged[: len(keys)], merged[len(keys) :]
         # Per rank, the run of chunks from chunk 0 some pool holds: at least
         # `held` (an unanswered key counts as absent), at most `bound` (as
         # present).
@@ -195,7 +209,20 @@ class _StoreLookup(StoreLookupBase):
             hit,
             (time.perf_counter() - started) * 1000,
         )
+        if probe is not None and lookup_id is not None:
+            found = probe.present(images, image_codes)
+            with self._found_lock:
+                self._found_images[lookup_id] = found
+                self._found_images.move_to_end(lookup_id)
+                # A lookup whose request never reaches admission leaves one.
+                while len(self._found_images) > _FOUND_IMAGES_CAP:
+                    self._found_images.popitem(last=False)
         return hit
+
+    def take_found_images(self, lookup_id: str) -> list[int]:
+        """The state images `lookup_id`'s last lookup found, once."""
+        with self._found_lock:
+            return self._found_images.pop(lookup_id, [])
 
     def renew(self, seq: Any, start: int, end: int) -> int:
         """Renew the read leases of every rank's chunks in tokens ``[start, end)``.
@@ -401,6 +428,8 @@ class MooncakeStoreOffloadScheduler(KVStoreOffloadScheduler):
     LABEL = "Mooncake Store offload"
     # It answers `lookup_ready`, so the scheduler may start its loads early.
     supports_early_load = True
+    # Whether a load may park on its lease renewal (`ATOM_STORE_ASYNC_RENEW`).
+    supports_async_renew = True
 
     def __init__(self, config: Any) -> None:
         kvc = getattr(config, "kv_transfer_config", {}) or {}
@@ -412,7 +441,12 @@ class MooncakeStoreOffloadScheduler(KVStoreOffloadScheduler):
         namespace = store_namespace(config, cfg.chunk_tokens)
         # time.monotonic() of each request's last lookup; see `_ensure_lookup_pin`.
         self._looked_up_at: dict[str, float] = {}
-        self._async_renew = envs.ATOM_STORE_ASYNC_RENEW
+        self._async_renew = envs.ATOM_STORE_ASYNC_RENEW and self.supports_async_renew
+        if envs.ATOM_STORE_ASYNC_RENEW and not self._async_renew:
+            logger.warning(
+                "%s: ATOM_STORE_ASYNC_RENEW is off, renewing synchronously",
+                self.LABEL,
+            )
         self.cancels_undispatched_loads = self._async_renew
         super().__init__(
             config,
