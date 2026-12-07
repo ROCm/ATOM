@@ -483,16 +483,30 @@ def _hash_traced_graph(graph: fx.GraphModule, example_inputs) -> str:
     placeholder's ``example_value`` / ``val``), so a dynamic dim hashes as its
     symbol, not the size the first call happened to have; an input without
     one falls back to its example input.
+
+    A user Triton kernel launched in traced code appears in the code only as
+    two indexes into torch's kernel side table, numbered in the order this
+    process met the kernels. The kernel and its constant arguments are hashed
+    from that table instead (a flag that changes only a constexpr, ``num_warps``
+    or a scalar of such a launch keys a graph of its own), and the indexes are
+    left out of the code, so the same graph keys alike in every process.
     """
     import hashlib
     import operator
+    import re
+
+    from torch._higher_order_ops.triton_kernel_wrap import (
+        kernel_side_table,
+        triton_kernel_wrapper_functional,
+        triton_kernel_wrapper_mutation,
+    )
 
     def describe(value):
         if isinstance(value, torch.Tensor):
             return (value.dtype, tuple(value.shape), value.stride(), value.device.type)
         return value
 
-    content = [graph.code]
+    content = [re.sub(r"\b(kernel_idx|constant_args_idx) = \d+", r"\1 = _", graph.code)]
     placeholders = [n for n in graph.graph.nodes if n.op == "placeholder"]
     for i, node in enumerate(placeholders):
         value = node.meta.get("example_value", node.meta.get("val"))
@@ -503,6 +517,19 @@ def _hash_traced_graph(graph: fx.GraphModule, example_inputs) -> str:
         if node.op == "get_attr":
             value = operator.attrgetter(node.target)(graph)
             content.append(f"{node.target}: {describe(value)}")
+        elif node.op == "call_function" and node.target in (
+            triton_kernel_wrapper_mutation,
+            triton_kernel_wrapper_functional,
+        ):
+            fn = kernel_side_table.get_kernel(node.kwargs["kernel_idx"])
+            while hasattr(fn, "fn"):  # an Autotuner wraps a JITFunction wraps fn
+                fn = fn.fn
+            args = kernel_side_table.get_constant_args(node.kwargs["constant_args_idx"])
+            content.append(
+                f"{node.name}: {getattr(fn, '__module__', '')}."
+                f"{getattr(fn, '__qualname__', repr(fn))} "
+                f"{sorted(args.items(), key=lambda kv: kv[0])!r}"
+            )
     return hashlib.md5("\n".join(content).encode(), usedforsecurity=False).hexdigest()
 
 

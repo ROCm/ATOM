@@ -5,9 +5,9 @@
 
 A flag the model reads from the environment changes the traced graph without
 changing the config, the traced files or the compiler. Keyed on those alone,
-a restart with the flag flipped loaded the artifact compiled for the other
-graph (MiniMax-M3 D ranks died with "IndexError: list index out of range"
-after ATOM_MINIMAX_M3_PA_MXFP8_OUT went 0 -> 1 over a kept cache).
+a restart with the flag flipped loads the artifact compiled for the other
+graph. On main, ATOM_ENABLE_DS_QKNORM_FUSION is one: on a BF16 DeepSeek
+checkpoint it changes the traced graph, and no factor of the key covers it.
 """
 
 import os
@@ -123,3 +123,64 @@ def test_a_dynamic_dim_does_not_key_on_the_first_call_size(monkeypatch, tmp_path
         four.compilation_config.local_cache_dir
         == six.compilation_config.local_cache_dir
     )
+
+
+def _kernel_a(x):  # stand-ins for two user Triton kernels (only their names are read)
+    return x
+
+
+def _kernel_b(x):
+    return x
+
+
+class _Jit:
+    """What the side table keeps for a launch: a JITFunction around the kernel
+    function, or an Autotuner around one of those."""
+
+    def __init__(self, fn):
+        self.fn = fn
+
+
+def _triton_launch_graph(kernel, constant_args):
+    """A graph whose only op is a user Triton kernel launch, as Dynamo traces
+    one: the kernel and its constant arguments live in torch's side table."""
+    from torch._higher_order_ops.triton_kernel_wrap import (
+        kernel_side_table,
+        triton_kernel_wrapper_mutation,
+    )
+
+    graph = fx.Graph()
+    x = graph.placeholder("x")
+    graph.call_function(
+        triton_kernel_wrapper_mutation,
+        kwargs={
+            "kernel_idx": kernel_side_table.add_kernel(kernel),
+            "constant_args_idx": kernel_side_table.add_constant_args(constant_args),
+            "grid": [(1, 1, 1)],
+            "tma_descriptor_metadata": {},
+            "kwargs": {"x": x},
+        },
+    )
+    graph.output(x)
+    return fx.GraphModule(nn.Module(), graph)
+
+
+def test_a_triton_launch_keys_on_its_kernel_and_constant_args():
+    """The code names a launch by side-table index only; the key reads the
+    kernel and its constant arguments, not the indexes."""
+    x = torch.ones(8)
+
+    def key(kernel, args):
+        return backends._hash_traced_graph(_triton_launch_graph(kernel, args), [x])
+
+    # A wrapper with the same function behind it (an Autotuner's JITFunction)
+    # takes another side-table index, as the same kernel met in another order
+    # does in another process: the same key.
+    same_kernel_elsewhere = _Jit(_Jit(_kernel_a))
+    assert key(_Jit(_kernel_a), {"BLOCK": 64, "eps": 1e-6}) == key(
+        same_kernel_elsewhere, {"eps": 1e-6, "BLOCK": 64}
+    )
+    base = key(_Jit(_kernel_a), {"BLOCK": 64, "eps": 1e-6})
+    assert key(_Jit(_kernel_a), {"BLOCK": 128, "eps": 1e-6}) != base
+    assert key(_Jit(_kernel_a), {"BLOCK": 64, "eps": 1e-5}) != base
+    assert key(_Jit(_kernel_b), {"BLOCK": 64, "eps": 1e-6}) != base
