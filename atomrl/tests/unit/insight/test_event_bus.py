@@ -12,7 +12,9 @@ import time
 from atomrl.insight.api.events import SCHEMA_VERSION, InsightEvent
 from atomrl.insight.core.event_bus import (
     DROP_IN_FLIGHT,
+    DROP_NOT_RUNNING,
     DROP_QUEUE_FULL,
+    DROP_SINK_ERROR,
     DROP_UNDELIVERED,
     MAX_CONSECUTIVE_FAILURES,
     EventBus,
@@ -235,6 +237,59 @@ def test_flushes_that_keep_failing_disable_the_sink() -> None:
     channel.offer(_event(0), 10)
     _wait(lambda: channel.state == STATE_FAILED)
     assert sink.flushes == MAX_CONSECUTIVE_FAILURES
+
+
+class SlowKind:
+    """A queued event whose kind can be read only once ``release`` is set."""
+
+    def __init__(self, reading: threading.Event, release: threading.Event) -> None:
+        self._reading, self._release = reading, release
+
+    @property
+    def kind(self) -> str:
+        self._reading.set()
+        self._release.wait(5.0)
+        return "span"
+
+
+def test_a_failing_sink_doesnt_hold_the_lock_offer_needs() -> None:
+    channel = SinkChannel(
+        "test", RecordingSink(), max_events=1000, max_bytes=10**9, flush_interval_s=1.0
+    )
+    reading, release = threading.Event(), threading.Event()
+    channel._queue.append((SlowKind(reading, release), 10))
+    sweep = threading.Thread(target=channel._fail, args=(OSError("disk full"),))
+    sweep.start()
+    try:
+        assert reading.wait(2.0)
+        offered: list[bool] = []
+        offer = threading.Thread(
+            target=lambda: offered.append(channel.offer(_event(0), 10))
+        )
+        offer.start()
+        offer.join(1.0)
+        assert offered == [False], "offer() waited for the failure sweep"
+    finally:
+        release.set()
+        sweep.join(5.0)
+    snapshot = channel.snapshot()
+    assert snapshot["state"] == STATE_FAILED
+    assert snapshot["dropped"] == {DROP_SINK_ERROR: 1, DROP_NOT_RUNNING: 1}
+
+
+class CloseFailingSink(RecordingSink):
+    def close(self) -> None:
+        raise OSError("disk full")
+
+
+def test_a_sink_that_fails_to_close_is_failed_not_stopped() -> None:
+    bus = EventBus()
+    bus.add(_channel(CloseFailingSink()))
+    bus.publish(_event(0), 10)
+    assert bus.close(5.0) == {"test": True}
+    snapshot = bus.snapshot()["test"]
+    assert snapshot["state"] == STATE_FAILED and snapshot["written"] == 1
+    assert snapshot["reason"] == "close failed: OSError: disk full"
 
 
 class SlowSink(RecordingSink):

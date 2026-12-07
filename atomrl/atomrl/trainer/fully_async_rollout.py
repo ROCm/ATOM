@@ -206,6 +206,17 @@ class StreamingRollout:
                 with self._cv:
                     if self._stop:
                         return
+                    # Only a burst that starts the run or ends a pause is recorded
+                    # as submitting. Refills under the cap or the budget follow
+                    # each finished or rejected group, and would add two events
+                    # per group.
+                    if (
+                        observed
+                        and self._state in (None, STATE_PAUSED)
+                        and self._can_submit()
+                    ):
+                        self._state = STATE_SUBMITTING
+                        self._publish_state(STATE_SUBMITTING)
                     while self._can_submit():
                         index = self._next_index
                         handle = self._backend.submit(index)
