@@ -21,6 +21,7 @@ from atom.distributed.pcp_utils import (
 )
 from atom.model_loader.loader import load_model
 from atom.models.utils import PPMissingLayer
+from atom.spec_decode.aux_capture import capture_aux
 from atom.spec_decode.draft_graph import DraftGraph
 from atom.utils import CpuGpuBuffer, resolve_obj_by_qualname
 from atom.utils.forward_context import (
@@ -632,6 +633,16 @@ class Drafter(abc.ABC):
 
     def _make_aux_hook(self, buf_idx: int, extract):
         buffer = self._aux_buffers[buf_idx]
+
+        if self.config.enable_tbo:
+            # A compiled microbatch must read its live offset, not the offset
+            # of the microbatch that first traced the target layer.
+            def hook(module, _inputs, output):
+                tensor = extract(output, module)
+                if tensor is not None:
+                    capture_aux(tensor, buffer)
+
+            return hook
 
         def write(tensor, tokens):
             # In-place write into the fixed buffer (cudagraph-safe).
