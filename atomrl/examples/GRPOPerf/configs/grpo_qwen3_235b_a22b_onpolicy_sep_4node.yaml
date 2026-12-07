@@ -1,0 +1,187 @@
+# SPDX-License-Identifier: MIT
+# Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026 ATOM Project Contributors
+#
+# Q235-ON-SEP: Q235-ON (NeMo-RL v0.8's grpo-qwen3-235b-16n4g recipe on 32 GPUs) with the
+# rollout on GPUs of its own, still on-policy (each step generates with the weights the
+# previous one trained): Megatron PP2 x EP8 with the optimizer on the CPU on 087 + 043,
+# ATOM TP8 x 2 on 042 + 050, weights over RDMA. Colocated, an ATOM TP8 replica serves
+# eight actors, so the sync falls back to safetensors in each node's /dev/shm, where a
+# PP stage leaves only its own layers.
+
+cluster:
+  num_nodes: 4
+  gpus_per_node: 8
+  ray_address: "auto"
+
+weight_sync:
+  backend: rdma
+  bucket_size_mb: 1024
+  timeout_s: 600
+  verify_full_load: true
+  rdma:
+    backend: rccl
+    require_rdma: true
+    hca: mlx5_0
+    interface: ens3
+    gid_index: 3
+    gdr_mode: auto
+
+controller:
+  ray:
+    enabled: true
+    fuse_actor_ref: false
+    ref_in_actor: true
+    actor:
+      num_workers: 16
+      dispatch_mode: dp_compute_proto
+      process_on_nodes: [8, 8]
+    rollout:
+      num_workers: 16
+      process_on_nodes: [8, 8]
+
+policy:
+  model_name: "${oc.env:DATA_ROOT}/models/Qwen3-235B-A22B"
+  training_backend: megatron_native
+  generation_backend: atom
+  max_total_sequence_length: 8192
+  max_response_length: 8192
+  max_prompt_length: 8192
+  train_global_batch_size: 512
+  gen_batch_size: 0
+  train_micro_batch_size: 1
+  max_token_len_per_gpu: 16384
+  balance_batch: true
+  learning_rate: 5.0e-7
+  lr_warmup_steps: 2
+  lr_warmup_init: 5.0e-8
+  weight_decay: 0.0
+  max_grad_norm: 1.0
+  lr_decay_style: constant
+  adam_beta1: 0.9
+  adam_beta2: 0.999
+  adam_eps: 1.0e-8
+  training:
+    optimizer_dtype: bf16
+    megatron_cfg:
+      use_distributed_optimizer: true
+      tensor_model_parallel_size: 1
+      pipeline_model_parallel_size: 2
+      context_parallel_size: 1
+      expert_model_parallel_size: 8
+      sequence_parallel: false
+      moe_grouped_gemm: true
+      moe_permute_fusion: true
+      moe_token_dispatcher_type: alltoall
+      moe_flex_dispatcher_backend: mori
+      moe_mori_max_tokens_per_rank: null
+      moe_mori_kernel_type: null
+      moe_aux_loss_coeff: 0.0
+      moe_router_load_balancing_type: none
+      moe_router_dtype: fp64
+      freeze_moe_router: true
+      # Top-k in index order, as in the gradient pass (no-grad forwards are otherwise
+      # nondeterministic on ROCm).
+      moe_router_sorted_topk: true
+      log_probs_chunk_size: 1024
+      enable_dynamic_batch: true
+      max_tokens_per_gpu: 16384
+      recompute_granularity: full
+      recompute_method: uniform
+      recompute_num_layers: 1
+      # 16 GPUs hold the 227B expert weights at 14.2B a GPU with expert DP 1, so their
+      # Adam state (12 bytes a weight) cannot stay on the GPU.
+      optimizer_cpu_offload: true
+      optimizer_offload_fraction: 1.0
+  generation:
+    atom_cfg:
+      transport: ray_http
+      tensor_parallel_size: 8
+      expert_parallel_size: 1
+      kv_cache_dtype: bf16
+      gpu_memory_utilization: 0.85
+      enable_prefix_caching: false
+      engine_kwargs:
+        enforce_eager: false
+        compilation_config:
+          level: 3
+    vllm_cfg:
+      transport: ray_http
+      ray_http_start_server: false
+      gpu_memory_utilization: 0.85
+      max_model_len: 8192
+      dtype: bfloat16
+      enforce_eager: false
+      enable_chunked_prefill: true
+      max_num_batched_tokens: 16384
+      max_num_seqs: 256
+      quantization: ""
+      calculate_log_probs: true
+      enable_sleep_mode: false
+      sleep_level: 0
+      update_weights_bucket_megabytes: 4096
+      temperature: 1.0
+      top_p: 1.0
+      top_k: -1
+
+algorithm:
+  name: grpo
+  adv_estimator: grpo_leave_one_out
+  use_kl_in_reward: false
+  kl_penalty: k3
+  force_on_policy_ratio: true
+  loss_agg_mode: token-mean
+  clip_ratio: 0.2
+  clip_ratio_high: 0.2
+  grpo:
+    num_generations: 32
+    kl_coeff: 0.01
+    clip_ratio: 0.2
+    num_ppo_epochs: 1
+    num_mini_batches: 1
+
+quantization:
+  rollout:
+    precision: bf16
+  training:
+    fp8: null
+  rollout_correction:
+    rollout_is: token
+    rollout_is_threshold: "1e9"
+    rollout_is_batch_normalize: false
+    rollout_rs: ""
+
+moe:
+  r3:
+    enabled: false
+    record_router_logits: false
+    replay_mode: hard_assignment
+
+reward:
+  type: function
+  function: atomrl.rewards.math_reward.dapo_math_reward
+  scorer: hf_math_verify
+  num_workers: 8
+  dataset: "${oc.env:DATA_ROOT}/data/omi2_train_1M/train.parquet"
+  shuffle: true
+  shuffle_seed: 42
+
+val_dataset: ""
+val_steps: 0
+val_batch_size: 0
+eval:
+  enabled: false
+  num_samples: 0
+
+checkpointing:
+  checkpoint_dir: ""
+  save_steps: 100000
+  save_total_limit: 0
+  resume: false
+
+logger:
+  wandb_enabled: false
+  log_interval: 1
+
+num_training_steps: 10
+seed: 42
