@@ -11,9 +11,10 @@ A layer runs:
 * its input norm as one kernel: the previous MoE layer's fold
   ``routed * 2 + shared``, the residual add, Gemma RMSNorm and the MXFP8 quant
   of the qkv input (``norm_mxfp8``);
-* its MXFP8 GEMMs, from 1024 rows on the gfx950 8-wave kernel with preshuffled
-  activation and weight scales where aiter's tuned row is that kernel
-  (``psc_layout``: the scale producer and the GEMM agree on it by shape);
+* its MXFP8 GEMMs through aiter's public ``gemm_a8w8_blockscale``, from 1024
+  rows with preshuffled activation and weight scales where aiter says the GEMM
+  reads them (``psc_layout``: the scale producer and the GEMM agree on it by
+  shape);
 * o_proj's activation quant as one kernel (``linear_bf16``);
 * a MoE layer's post-attention norm as one kernel: bf16 for the router and the
   routed experts, MXFP8 for the shared expert (``norm_moe_input``);
@@ -126,22 +127,12 @@ def scale_rows(m: int) -> int:
 
 
 @functools.lru_cache(maxsize=8192)
-def _psc_kernel(m: int, n: int, k: int) -> str | None:
-    """The kernel name of aiter's tuned row for this GEMM when it is an unsplit
-    8-wave MXFP8 tile within the kernel's 32-bit indexing, else None (past that
-    bound aiter's dispatcher runs bmm instead, on row-major scales)."""
-    from aiter.ops import gemm_op_a8w8 as op
-    from aiter.ops.flydsl.gemm_a8w8_mxfp8_8wave import (
-        fits_shape,
-        parse_mxfp8_8wave_kernel_name,
-    )
+def _aiter_reads_preshuffled(m: int, n: int, k: int) -> bool:
+    """aiter's answer (ROCm/aiter#9353): whether its public GEMM runs this 1x32
+    MXFP8 GEMM on the kernel that reads pre-shuffled scales."""
+    from aiter.ops.gemm_op_a8w8 import mxscale_bpreshuffle_8wave_kernel
 
-    row = op.get_mxscale_bpreshuffle_config(m, n, k, "1x32")
-    name = None if row is None else str(row["kernelName"])
-    cfg = None if name is None else parse_mxfp8_8wave_kernel_name(name)
-    if cfg is None or cfg["n_split"] != 1 or not fits_shape(m, n, k):
-        return None
-    return name
+    return mxscale_bpreshuffle_8wave_kernel(m, n, k) is not None
 
 
 def psc_layout(m: int, n: int, k: int) -> bool:
@@ -151,7 +142,7 @@ def psc_layout(m: int, n: int, k: int) -> bool:
         m >= _PSC_MIN_M
         and n % 32 == 0
         and k % 256 == 0
-        and _psc_kernel(m, n, k) is not None
+        and _aiter_reads_preshuffled(m, n, k)
     )
 
 
@@ -170,26 +161,17 @@ def gemm_mxfp8(
     weight_scale: torch.Tensor,
     weight_scale_w4: torch.Tensor,
 ) -> torch.Tensor:
-    """[m, k] e4m3 x the preshuffled MXFP8 weight -> bf16 [m, n]; ``xs`` holds
-    the scales in the layout ``psc_layout`` names for the shape."""
-    m, k = xq.shape
-    n = weight.shape[0]
-    if psc_layout(m, n, k):
-        from aiter.ops.flydsl.gemm_a8w8_mxfp8_8wave import run_gemm_a8w8_mxfp8_8wave
-
-        return run_gemm_a8w8_mxfp8_8wave(
-            xq,
-            weight,
-            xs.view(-1).view(_E8M0),
-            weight_scale_w4,
-            torch.empty((m, n), dtype=_BF16, device=xq.device),
-            _psc_kernel(m, n, k),
-        )
+    """[m, k] e4m3 x the preshuffled MXFP8 weight -> bf16 [m, n] by aiter's public
+    GEMM; ``xs`` holds the scales in the layout ``psc_layout`` names for the
+    shape, pre-shuffled (1-D, with ``weight_scale_w4``) or row-major."""
     from aiter import gemm_a8w8_blockscale
 
-    return gemm_a8w8_blockscale(
-        xq, weight, xs[:m].view(_E8M0), weight_scale, dtype=_BF16, isBpreshuffled=True
-    )
+    m, k = xq.shape
+    if psc_layout(m, weight.shape[0], k):
+        scales = xs.view(-1).view(_E8M0), weight_scale_w4
+    else:
+        scales = xs[:m].view(_E8M0), weight_scale
+    return gemm_a8w8_blockscale(xq, weight, *scales, dtype=_BF16, isBpreshuffled=True)
 
 
 def quant_mxfp8(x: torch.Tensor, n: int) -> tuple[torch.Tensor, torch.Tensor]:

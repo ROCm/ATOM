@@ -180,67 +180,63 @@ def test_scale_rows_pad_to_256(m, want):
     assert T.scale_rows(m) == want
 
 
-def test_psc_layout_needs_an_unsplit_8wave_row_1024_rows_and_k_256(monkeypatch):
-    kernels = {(8192, 9856, 6144): "8w_a", (1000, 9856, 6144): "8w_b"}
-    monkeypatch.setattr(T, "_psc_kernel", lambda m, n, k: kernels.get((m, n, k)))
+def test_psc_layout_needs_aiters_8wave_answer_1024_rows_and_k_256(monkeypatch):
+    reads = {(8192, 9856, 6144), (1000, 9856, 6144)}
+    monkeypatch.setattr(T, "_aiter_reads_preshuffled", lambda *shape: shape in reads)
     assert T.psc_layout(8192, 9856, 6144)
-    assert not T.psc_layout(8192, 6144, 6144)  # no unsplit 8-wave row
+    assert not T.psc_layout(8192, 6144, 6144)  # aiter runs it row-major
     assert not T.psc_layout(1000, 9856, 6144)  # below 1024 rows
-    kernels[(8192, 9856, 6000)] = kernels[(8192, 9850, 6144)] = "8w_a"
+    reads |= {(8192, 9856, 6000), (8192, 9850, 6144)}
     assert not T.psc_layout(8192, 9856, 6000)  # K not a multiple of 256
     assert not T.psc_layout(8192, 9850, 6144)  # N not a multiple of 32
 
 
-def test_psc_layout_needs_m_to_fit_the_8wave_indexing(monkeypatch):
-    """Past the 8-wave kernel's 32-bit indexing aiter runs bmm; the path keeps
-    row-major scales there. The GEMM runs m rows (aiter covers a partial 32-row
-    scale group: ROCm/aiter#9040, an ancestor of the `fits_shape` it imports)."""
-    row = {"kernelName": "flydsl_mxfp8_8w_256x256x128_F8_F8_B16_1x4"}
-    cfg = {"n_split": 1, "waves_per_eu": 1, "xcd_swizzle": 4}
-    op = SimpleNamespace(get_mxscale_bpreshuffle_config=lambda m, n, k, b: row)
-    fly = SimpleNamespace(
-        fits_shape=lambda m, n, k: m * n * 2 < 2**31 - 1,  # bf16 C
-        parse_mxfp8_8wave_kernel_name=lambda name: cfg,
+@pytest.mark.parametrize("kernel", ["flydsl_mxfp8_8w_256x256x128_F8_F8_B16_1x4", None])
+def test_psc_layout_asks_aiters_query(monkeypatch, kernel):
+    """Whether the GEMM reads pre-shuffled scales is aiter's answer
+    (`mxscale_bpreshuffle_8wave_kernel`, ROCm/aiter#9353), not a reading of its
+    tuned table here."""
+    asked = []
+    op = SimpleNamespace(
+        mxscale_bpreshuffle_8wave_kernel=lambda *shape: asked.append(shape) or kernel
     )
-    monkeypatch.setitem(sys.modules, "aiter.ops", SimpleNamespace(gemm_op_a8w8=op))
-    monkeypatch.setitem(sys.modules, "aiter.ops.flydsl.gemm_a8w8_mxfp8_8wave", fly)
-    T._psc_kernel.cache_clear()
+    monkeypatch.setitem(sys.modules, "aiter.ops.gemm_op_a8w8", op)
+    T._aiter_reads_preshuffled.cache_clear()
     try:
-        assert T.psc_layout(108942, 9856, 6144)
-        assert not T.psc_layout(108943, 9856, 6144)
-        assert T._psc_kernel(108942, 9856, 6144) == row["kernelName"]
-        cfg["n_split"] = 2  # a split row's scales are not what the path writes
-        T._psc_kernel.cache_clear()
-        assert not T.psc_layout(8192, 9856, 6144)
+        assert T.psc_layout(8192, 9856, 6144) is (kernel is not None)
+        assert asked == [(8192, 9856, 6144)]
     finally:
-        T._psc_kernel.cache_clear()
+        T._aiter_reads_preshuffled.cache_clear()
 
 
+@pytest.mark.parametrize("psc", [True, False])
 @pytest.mark.parametrize("m", [1, 33, 3001, 8191])
-def test_the_psc_gemm_runs_aiters_8wave_row_on_m_rows(monkeypatch, m):
-    """aiter's own runner for the tuned row (`run_gemm_a8w8_mxfp8_8wave` with
-    its kernel name), on the producer's [m, k] activation in place and an
-    [m, n] output: no pad, no copy."""
+def test_the_mxfp8_gemm_is_aiters_public_one(monkeypatch, m, psc):
+    """Both layouts run aiter's public `gemm_a8w8_blockscale(isBpreshuffled=True)`
+    on the producer's [m, k] activation: pre-shuffled, the 1-D scales of
+    `scale_rows(m)` rows and `weight_scale_w4`; row-major, the first m scale
+    rows and `weight_scale`."""
     n, k = 9856, 256
     seen = {}
 
-    def run(xq, w, xs, ws_w4, out, kernel_name, w_scale_block="1x32"):
-        seen.update(xq=xq, xs=xs, ws_w4=ws_w4, out=out, kernel_name=kernel_name)
-        return out
+    def gemm(xq, w, xs, ws, dtype, isBpreshuffled):
+        seen.update(xq=xq, xs=xs, ws=ws, dtype=dtype, pre=isBpreshuffled)
+        return torch.empty((xq.shape[0], w.shape[0]), dtype=dtype)
 
-    fly = SimpleNamespace(run_gemm_a8w8_mxfp8_8wave=run)
-    monkeypatch.setitem(sys.modules, "aiter.ops.flydsl.gemm_a8w8_mxfp8_8wave", fly)
-    monkeypatch.setattr(T, "_psc_kernel", lambda m, n, k: "flydsl_mxfp8_8w_row")
+    monkeypatch.setitem(
+        sys.modules, "aiter", SimpleNamespace(gemm_a8w8_blockscale=gemm)
+    )
+    monkeypatch.setattr(T, "_aiter_reads_preshuffled", lambda *shape: psc)
     monkeypatch.setattr(T, "_PSC_MIN_M", 1)
     xq, xs = T._empty_mxfp8(m, k, "cpu")
-    assert xq.shape == (m, k) and xq.is_contiguous()
-    assert xs.shape == (T.scale_rows(m), k // 32)
-    w4 = torch.empty(n * k // 32, dtype=torch.uint8)
-    y = T.gemm_mxfp8(xq, xs, torch.empty(n, k, dtype=_FP8), None, w4)
-    assert seen["xq"] is xq and seen["ws_w4"] is w4
-    assert seen["kernel_name"] == "flydsl_mxfp8_8w_row"
-    assert seen["xs"].numel() == T.scale_rows(m) * k // 32
-    assert seen["out"] is y and y.shape == (m, n)
+    ws, w4 = torch.empty(n, k // 32, dtype=torch.uint8), torch.empty(n * k // 32)
+    y = T.gemm_mxfp8(xq, xs, torch.empty(n, k, dtype=_FP8), ws, w4)
+    assert y.shape == (m, n) and seen["xq"] is xq
+    assert seen["dtype"] == torch.bfloat16 and seen["pre"] is True
+    if psc:
+        assert seen["xs"].shape == (T.scale_rows(m) * k // 32,) and seen["ws"] is w4
+    else:
+        assert seen["xs"].shape == (m, k // 32) and seen["ws"] is ws
 
 
 @pytest.fixture(scope="module")
