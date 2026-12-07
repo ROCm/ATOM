@@ -1,6 +1,36 @@
 # Kimi-K3 1P1D on MI455X (gfx1250): P = PP8 × TP1, D = DP8 EP8
 
 > [!NOTE]
+> **12-06 (E17-05..08), c192: interactivity 66.77, 585 tok/s/GPU** (full 2x613 window, MLPerf Endpoints v1.0 method,
+> 30,626 turns, 0 failed; TPOT p50 / p90 13.1 / 16.3 ms, TTFT p50 / p90 0.70 / 1.03 s). It is compliant: the
+> approved RadixArk draft, with no draft window. These are now the script's c192 defaults:
+> - **RadixArk draft at k=4** (`DSPARK_DRAFT`, `DSPARK_K`). Leave `AITER_MLA_PS1_PACK_ROWS` unset: the target MLA
+>   then row-packs the k=4 verify (qlen 5), -2..-13% at 96K-192K.
+> - **P's `--max-num-batched-tokens` 4096** (`P_MBT`), down from 16384.
+> - **D's partial mono** (`D_MONO_DP`, LLM-Booster #879).
+> - **P on prefill token graphs** (`P_GRAPH`, LLM-Booster #856). This needs aiter with ROCm/aiter#9330.
+>
+> The progression on the 12-03 stack, each a full window:
+>
+> | step | interactivity | tok/s/GPU |
+> |---|---|---|
+> | RadixArk, k=7 | 50.46 | 459 |
+> | k=6 / k=5 | 53.36 / 56.70 | 475 / 515 |
+> | k=4 + MLA row packing | 59.90 | 522 |
+> | P_MBT 8192 | 60.69 | 535 |
+> | D_MONO_DP=1 | 61.50 | 547 |
+> | D on the fastest GPUs (see [Host preparation](#host-preparation-all-four-trays)) | 63.87 | 569 |
+> | P_MBT 4096 | 64.68 | 562 |
+> | P prefill token graphs | 66.77 | 585 |
+>
+> For reference, 12-02's R11d (Inferact + 96K window on the 11-26 stack, not compliant) gave 58.5 / 530.
+>
+> Code:
+> - Image `rocm/fw-bringup:gfx1250-atom-k3-20261203`, ID `2bf2650ce299`. Compare image IDs across the trays: one tray
+>   once held an older build under the same tag.
+> - ATOM `k3-455-dev` with this recipe.
+> - aiter `k3-455-dev` (`9a4efc793`) + ROCm/aiter#9330.
+>
 > **12-01: run as a 1P1D on four Helios trays (e15-05 / 06 / 07 / 09).**
 > - Image `rocm/fw-bringup:gfx1250-atom-k3-20261126`. Code: ATOM / aiter `k3-455-dev`; the PRs listed under
 >   [Software](#software) have since landed there. The runs used the branches `zejun/k3-455-dev` of both repos, which
@@ -133,12 +163,16 @@ GSM8K 5-shot through the router: 0.966–0.968.
   - ROCm/ATOM#4021: test only (the attn_res compat test's `gluon.jit` stub).
   - The runs used `zejun/k3-455-dev` of both repos (ATOM `f278335e3`, aiter `627e1ebd7`): the image's `k3-455-dev`
     plus the same commits, before they landed upstream.
+- **12-06, c192:** ATOM `k3-455-dev` with the RadixArk GQA draft, D's partial mono (#879) and P's prefill token graphs
+  (#856). aiter `k3-455-dev` needs ROCm/aiter#9330 for P's graphs. Without it, the split-KV FP8 attention looks up a
+  padded row's sequence past the end of `cu_seqlens` and faults on P's first long prompts.
+  - ROCm/aiter#9192 (RoPE of a lone tensor) is optional: the RadixArk draft ropes its context keys without it.
 - **Install over the image's editable `/app/ATOM` and `/app/aiter`.** Only Python sources change, so aiter's prebuilt
   JIT modules stay valid; clear `/root/.cache/atom` afterwards.
 - **Model.** `Kimi-K3` and the DSpark draft `Kimi-K3-DSpark` (Inferact), mounted at `/models/Kimi-K3` and
   `/models/Kimi-K3-DSpark` (on the e15 trays: `/mnt/data/k3/Kimi-K3`, `/mnt/data/gyu/Kimi-K3-DSpark`).
-  `DSPARK_DRAFT=radixark` takes `RadixArk/Kimi-K3-DSpark` at the approved revision instead, from
-  `/models/Kimi-K3-DSpark-RadixArk`:
+  c192 (and `DSPARK_DRAFT=radixark` at any point) takes `RadixArk/Kimi-K3-DSpark` at the approved revision instead,
+  from `/models/Kimi-K3-DSpark-RadixArk`:
   `hf download RadixArk/Kimi-K3-DSpark --revision 3c5bac301d9cf392706189d82ed947feca6c2f0f --local-dir <dir>/Kimi-K3-DSpark-RadixArk`
 
 ## Host preparation (all four trays)
@@ -170,16 +204,23 @@ GSM8K 5-shot through the router: 0.966–0.968.
 - **Keep the JIT caches per tray** (`/root/.flydsl` and `/root/.triton`, mounted below). A cold FlyDSL / Triton cache
   stalls a P stage for ~1 s per first-use kernel, and the PP coupling spreads each stall over the pipeline: #813's
   cold runs overstated P's slow stretches. Warm a new tray (or a code change) with one round of other prompts (not the performance dataset) before measuring.
+- **Put D on the trays whose GPUs hold the highest clock at the power cap.** D's DP8 ranks meet at every MoE
+  dispatch and combine, so each decode step runs at its slowest GPU's pace. P's PP stages are less sensitive.
+  - Sustained BF16 GEMM throughput spread ~15% between GPUs of the same SKU on E17 (109 vs 127 TFLOP/s), and the
+    ranking held across a reboot.
+  - At c192, moving D from the trays with the three slowest GPUs to the two fastest trays gave +3.9% (61.50 -> 63.87).
+  - Rank the trays before you assign roles. With nothing else on the GPUs, inside the container:
+    `python3 recipes/455-k3/gpu_sustain.py 60`.
 
 ## Container (all four trays)
 
 ```bash
-IMAGE=rocm/fw-bringup:gfx1250-atom-k3-20261126
+IMAGE=rocm/fw-bringup:gfx1250-atom-k3-20261203   # ID 2bf2650ce299 (12-06); compare IDs across the trays
 docker run -d --name k3pd -w /tmp --init \
   --device=/dev/kfd --device=/dev/dri --network=host --ipc=host --pid=host \
   --group-add "$(getent group video | cut -d: -f3)" --group-add "$(getent group render | cut -d: -f3)" \
   --cap-add=SYS_PTRACE --cap-add=SYS_ADMIN --security-opt seccomp=unconfined --shm-size=128g --ulimit memlock=-1:-1 \
-  -v <dir with Kimi-K3/ and Kimi-K3-DSpark/>:/models:ro \
+  -v <dir with Kimi-K3/, Kimi-K3-DSpark/ and Kimi-K3-DSpark-RadixArk/>:/models:ro \
   -v <work>/cache:/root/.cache -v <work>/triton:/root/.triton -v <work>/flydsl:/root/.flydsl \
   -v <kit>:/kit:ro \
   --entrypoint sleep "$IMAGE" infinity
@@ -223,6 +264,15 @@ mostly the image's `k3_455_tp8dcp8_server.sh` environment. The P and D parts com
 #   P_WRITE_THREAD  ATOM_MORIIO_WRITE_THREAD on P (default 1 at c192, else 0): serve each push from its own thread
 #              as soon as it is asked for, not at the stage's next step. Every 12-02 c192 run had it; the 64-way
 #              probe showed no draft-KV race on K3 (KV-ready is recorded after the draft's context rows)
+#   P_MBT      P's --max-num-batched-tokens (default 4096 at c192, else 16384). In the PP8 pipeline a chunk holds every
+#              stage for as long as it runs, so a short later-turn prefill waits behind a long prompt's chunk at each
+#              of the 8 stages; smaller chunks shorten that wait (c192 TTFT p90 1.77 -> 1.26 s at 8192, 1.45 -> 1.17
+#              s at 4096) at a cost in P throughput that c192 does not feel
+#   P_GRAPH    1: P replays prefill token graphs, one set per forward_vars slot (ATOM_PP_CUDAGRAPH=1, without
+#              --enforce-eager; LLM-Booster #856). Needs an aiter with ROCm/aiter#9330 (split-KV FP8 attention over a
+#              padded q). Default 1 at c192 (TTFT p50 0.90 -> 0.70 s, +3.2%), else 0
+#   P_GRAPH_SIZES  the prefill buckets P records (ATOM_TOKEN_GRAPH_SIZES; default 256,512,1024,2048,3072,4096, so a
+#              full 4096-token chunk has one; buckets above P's --max-num-batched-tokens are not recorded)
 #   D_LOSSLESS  ATOM_SPEC_LOSSLESS_SAMPLING on D: sampled drafts and the probability-ratio verify instead of a greedy
 #              draft with exact-match acceptance (default 1 at c192, else 0; c512 / c1024 are LLM-Booster #874;
 #              P, a producer, ignores it)
@@ -240,17 +290,20 @@ mostly the image's `k3_455_tp8dcp8_server.sh` environment. The P and D parts com
 #   AITER_MEGA_S1F  1 (default; the 1126 image has aiter #8189 + #8483) | 0 (fallback)
 #   D_MONO_DP  1: D's partial mono (LLM-Booster #879): the MoE layers' router + latent projections as fused
 #              launches (K2-DP, at the step widths it beats production: c192's 129-160 rows among them) and
-#              the KDA verify's f_b_proj inside its fused conv kernel (default 0)
+#              the KDA verify's f_b_proj inside its fused conv kernel (default 1 at c192: +1.3%; else 0)
 #   D_MONO_DP_PARTS  which of them: k2,gate (default both)
 #   P_MAILBOX  fabric (default: the in-tray mailbox plus the fabric hop, #813 F) | tray (the cross-tray hop on NCCL)
 #              | off (every hop on NCCL, as before #3948)
 #   P_SPLIT    PP layer split (default 12,13,13,13,12,11,11,8, #813)
 #   P_PREFILL_ATTN  asm (default: the ASM FP8 prefill attention) | flydsl (gyu's FlyDSL FP8 path: faster, but a
 #              prefill that hits a cached prefix comes out wrong on k3-455-dev as of 12-01, LLM-Booster #273)
-#   DSPARK_K   draft tokens on both ends (default 6 at c192, else 4); DSPARK_CONFIG: JSON for --dspark-config (default none)
-#   DSPARK_DRAFT  inferact (default: Inferact/Kimi-K3-DSpark @ cf6b8244, MLA, trained on <= 32K-token sequences) |
-#              radixark (RadixArk/Kimi-K3-DSpark @ 3c5bac30, GQA with a KV pool of its own, trained at 64K and evaluated
-#              to 1M; LLM-Booster #888). Both are on MLPerf Endpoints' approved drafter list for Kimi-K3, mounted at
+#   DSPARK_K   draft tokens on both ends (default 4; at c192 k=4 with MLA row packing beat k=5 / 6 / 7: 59.9 vs 56.7 /
+#              53.4 / 50.5, LLM-Booster #888); DSPARK_CONFIG: JSON for --dspark-config (default none)
+#   DSPARK_DRAFT  radixark (default at c192: RadixArk/Kimi-K3-DSpark @ 3c5bac30, GQA with a KV pool of its own, trained
+#              at 64K and evaluated to 1M; LLM-Booster #888) | inferact (default elsewhere: Inferact/Kimi-K3-DSpark @
+#              cf6b8244, MLA, trained on <= 32K-token sequences: past ~112K its acceptance collapses unless
+#              D_DRAFT_WINDOW cuts its context, which MLPerf Endpoints does not allow, endpoints_rules §2.9.6.5).
+#              Both are on MLPerf Endpoints' approved drafter list for Kimi-K3, mounted at
 #              /models/Kimi-K3-DSpark and /models/Kimi-K3-DSpark-RadixArk. On gfx1250 the radixark pool is SHUFFLE
 #              (ATOM_DSPARK_GQA_SHUFFLED_KV=auto), read by the Gluon kernel: its FLASH read does not compile there.
 #              ATOM_DSPARK_GQA_FP8_Q=1 also casts its q to fp8. Set both alike on P and D: the first P/D transfer refuses a mix
@@ -289,8 +342,8 @@ export ATOM_MONO_ENABLE=0 ATOM_PROFILER_TIMEOUT=3600 ROCPROFILER_REGISTER_FORCE_
 export TIKTOKEN_CACHE_DIR=
 # --- both ends: DSpark k=4 with ReplaySSM (one KDA state slot per request), KDA state in fp16
 export ATOM_ENABLE_REPLAYSSM=1 ATOM_GDN_SSM_DTYPE=fp16
-DSPARK_K=${DSPARK_K:-$([ "$POINT" = c192 ] && echo 7 || echo 4)}   # c192: k=7 is the draft's trained block size
-DSPARK_DRAFT=${DSPARK_DRAFT:-inferact}
+DSPARK_K=${DSPARK_K:-4}
+DSPARK_DRAFT=${DSPARK_DRAFT:-$([ "$POINT" = c192 ] && echo radixark || echo inferact)}
 case $DSPARK_DRAFT in
   inferact) DRAFT_DIR=/models/Kimi-K3-DSpark ;;
   radixark) DRAFT_DIR=/models/Kimi-K3-DSpark-RadixArk ;;   # its own GQA KV pool: ~43% more KV bytes per token on D
@@ -300,7 +353,7 @@ SPEC=(--method dspark --draft-model "$DRAFT_DIR" --num-speculative-tokens "$DSPA
 [ -n "${DSPARK_CONFIG:-}" ] && SPEC+=(--dspark-config "$DSPARK_CONFIG")   # e.g. '{"confidence_schedule": true}'
 ONLINE_QUANT='{"global_quant_config": "per_block_fp8", "layer_quant_config": {"*self_attn.kv_b_proj": "ptpc_fp8"}, "exclude_layer": ["*self_attn.[qkv]_conv1d*", "*block_sparse_moe.experts*", "*block_sparse_moe.routed_expert_*"]}'
 COMMON=(--model /models/Kimi-K3 --served-model-name moonshotai/Kimi-K3 --trust-remote-code --server-port 8000
-  --kv_cache_dtype fp8 --block-size 128 --max-num-batched-tokens 16384
+  --kv_cache_dtype fp8 --block-size 128
   --enable_prefix_caching --state-checkpoint-interval-tokens -1
   --online_quant_config "$ONLINE_QUANT" --torch-profiler-dir /root/.cache/torch_profile --disable-uvicorn-access-log)
 
@@ -346,14 +399,22 @@ P)
   # c192: pushes go out from their own thread once asked for and ready, not at each PP stage's next step (#883).
   [ "${P_WRITE_THREAD:-$([ "$POINT" = c192 ] && echo 1 || echo 0)}" = 1 ] && export ATOM_MORIIO_WRITE_THREAD=1
   KV='{"kv_role": "kv_producer", "kv_connector": "moriio", "moriio_backend": "fabric", "backend": "fabric", "moriio_mode": "write", "handshake_port": 6301'$XS'}'
+  # c192: 4096-token chunks; a short prefill waits behind at most one at each PP stage
+  MBT=${P_MBT:-$([ "$POINT" = c192 ] && echo 4096 || echo 16384)}
+  # c192: prefill token graphs, one set per forward_vars slot (#856); KDA and the attention stay eager regions.
+  # Off, PP runs eager.
+  PEAGER=(--enforce-eager)
+  if [ "${P_GRAPH:-$([ "$POINT" = c192 ] && echo 1 || echo 0)}" = 1 ]; then
+    export ATOM_PP_CUDAGRAPH=1 ATOM_TOKEN_GRAPH_SIZES=${P_GRAPH_SIZES:-256,512,1024,2048,3072,4096}
+    PEAGER=()
+  fi
   cd /tmp   # from /app, the image's aiter checkout would shadow the aiter package
-  # PP runs eager (PP requires --enforce-eager)
   exec python3 -m atom.entrypoints.openai_server "${COMMON[@]}" \
     -tp 1 -pp 8 --pipeline-parallel-size-local 4 --pipeline-parallel-rank "$FIRST" \
     --pipeline-parallel-node-ips "$P0,$P1" \
     --data-parallel-master-ip "$P0" --data-parallel-master-port 29500 --data-parallel-base-port 29700 \
-    --enforce-eager --max-num-seqs 256 --gpu-memory-utilization "${P_GMU:-0.88}" --attn-prefill-chunk-size 32768 \
-    "${SPEC[@]}" --kv-transfer-config "$KV" ;;
+    "${PEAGER[@]}" --max-num-seqs 256 --gpu-memory-utilization "${P_GMU:-0.88}" --attn-prefill-chunk-size 32768 \
+    --max-num-batched-tokens "$MBT" "${SPEC[@]}" --kv-transfer-config "$KV" ;;
 D)
   SEQS=${D_SEQS:-$([ "$POINT" = c1024 ] && echo 80 || echo 64)}
   # MegaMoE over mori v2, FP4 dispatch and combine wire (the #712 DP8 EP8 launch)
@@ -372,7 +433,8 @@ D)
   # The draft was verified only up to ~115K of context; past ~120K its acceptance collapses (#878).
   # The RadixArk draft (GQA, trained at 64K) does not need it, and the window applies to an MLA draft only.
   export ATOM_DSPARK_DRAFT_WINDOW=${D_DRAFT_WINDOW:-$([ "$POINT" = c192 ] && [ "$DSPARK_DRAFT" = inferact ] && echo 98304 || echo 0)}
-  [ "${D_MONO_DP:-0}" = 1 ] && export ATOM_KIMI_MONO_DP=1 ATOM_KIMI_MONO_DP_PARTS=${D_MONO_DP_PARTS:-k2,gate}
+  [ "${D_MONO_DP:-$([ "$POINT" = c192 ] && echo 1 || echo 0)}" = 1 ] && export ATOM_KIMI_MONO_DP=1 \
+    ATOM_KIMI_MONO_DP_PARTS=${D_MONO_DP_PARTS:-k2,gate}
   KV='{"kv_role": "kv_consumer", "kv_connector": "moriio", "moriio_backend": "fabric", "backend": "fabric", "moriio_mode": "write", "handshake_port": 6301}'
   # D0 serves the API: one process cannot read, tokenize and stream c1024's long agentic requests fast enough
   # (/health took 3.8 s, and each hand-off waited for it). Four front-end processes share :8000 (frontend_workers.py).
@@ -385,7 +447,8 @@ D)
     --data-parallel-master-ip "$D0" --data-parallel-master-port 29500 --data-parallel-base-port 29700 \
     --enable-expert-parallel --enable-dp-attention \
     --cudagraph-mode FULL --max-num-seqs "$SEQS" --cudagraph-capture-sizes "[$(seq -s, 1 "$SEQS")]" \
-    --gpu-memory-utilization "${D_GMU:-0.93}" "${SPEC[@]}" "${DX[@]}" --kv-transfer-config "$KV" ;;
+    --gpu-memory-utilization "${D_GMU:-0.93}" --max-num-batched-tokens 16384 "${SPEC[@]}" "${DX[@]}" \
+    --kv-transfer-config "$KV" ;;
 *) echo "usage: k3pd_server.sh <P|D> <0|4>" >&2; exit 2 ;;
 esac
 ```
@@ -563,8 +626,12 @@ cat <results>/k3pd-c1024/report.txt   # divide system tok/s by 16 for tok/s/GPU
 | D front-end processes (`--api-server-count` on D0) | 4 | 4 | 4 |
 | P KDA transfer slots (`state_transfer_slots`, `P_TRANSFER_SLOTS`) | 128 | 128 | 0 (#883) |
 | P MoRIIO write thread (`ATOM_MORIIO_WRITE_THREAD`, `P_WRITE_THREAD`) | off | off | on (#883) |
-| D DSpark draft window (`ATOM_DSPARK_DRAFT_WINDOW`, `D_DRAFT_WINDOW`) | 0 (all) | 0 (all) | 98304 (#878) |
-| DSpark draft tokens (`DSPARK_K`, both ends) | 4 | 4 | 7 |
+| DSpark draft (`DSPARK_DRAFT`, both ends) | inferact | inferact | radixark (#888) |
+| D DSpark draft window (`ATOM_DSPARK_DRAFT_WINDOW`, `D_DRAFT_WINDOW`) | 0 (all) | 0 (all) | 0 (all; 98304 only with inferact, #878) |
+| DSpark draft tokens (`DSPARK_K`, both ends) | 4 | 4 | 4 |
+| P `--max-num-batched-tokens` (`P_MBT`) | 16384 | 16384 | 4096 |
+| P prefill token graphs (`P_GRAPH`, buckets `P_GRAPH_SIZES`) | off (eager) | off (eager) | on, 256-4096 (#856) |
+| D partial mono (`D_MONO_DP`: K2-DP + K1-DP gate) | off | off | on (#879) |
 | D lossless speculative sampling (`ATOM_SPEC_LOSSLESS_SAMPLING`, `D_LOSSLESS`) | off (#874) | off (#874) | on |
 | D decode megakernel (`AITER_MEGAKERNEL`, `D_MEGAKERNEL`; needs aiter#7345) | off | off | off (A/B) |
 | P layer split | 12,13,13,13,12,11,11,8 | same | same |
