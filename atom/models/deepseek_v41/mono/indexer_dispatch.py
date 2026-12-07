@@ -75,8 +75,6 @@ def _start_preloader(raw, config, workspace, widths):
         from atom.models.deepseek_v41.mono import indexer_aot
         from atom.models.deepseek_v41.mono.indexer import PAD_RATIOS
 
-        if not indexer_aot.enabled():
-            return None
         plan = indexer_aot.key_plan(
             raw,
             config.max_model_len,

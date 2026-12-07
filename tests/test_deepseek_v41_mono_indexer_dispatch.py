@@ -222,10 +222,10 @@ def dispatch_module(monkeypatch):
     [
         (2, 0, True, True),
         (4, 0, True, True),
-        (8, 0, False, True),
-        (1, 2, False, True),
-        (1, 4, False, True),
-        (1, 8, False, True),
+        (8, 0, True, True),
+        (1, 2, True, True),
+        (1, 4, True, True),
+        (1, 8, True, True),
     ],
 )
 def test_indexer_default_and_explicit_override(
@@ -305,14 +305,14 @@ def test_workspace_is_shared_at_install_before_any_decode(
     "flag,dp,refusal,hi,installed",
     [
         ("1", 4, None, "0", True),
-        (None, 4, None, "0", False),
+        (None, 4, None, "0", True),
         ("0", 4, None, "0", False),
         ("1", 4, "unsupported geometry", "0", False),
         ("1", 4, None, "1", False),
         ("1", 8, None, "0", True),
     ],
 )
-def test_dp_native_install_is_local_and_explicit(
+def test_dp_native_install_is_local_and_default_on(
     monkeypatch, dispatch_module, flag, dp, refusal, hi, installed
 ):
     import sys

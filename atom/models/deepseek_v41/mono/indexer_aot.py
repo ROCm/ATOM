@@ -21,7 +21,6 @@ under DP attention the ranks reach the indexer's creation at different steps.
 
 A key the preloader does not hold (another plan, a failed build, no verdict)
 is built where the indexer is created, as without it.
-``ATOM_V41_INDEXER_AOT=0`` turns it off.
 """
 
 from __future__ import annotations
@@ -51,10 +50,6 @@ KINDS = ("indexer", "reindex", "full")
 BUILD_ORDER = ("indexer", "full", "reindex")
 # how long a child waits for another's gate verdict of an entry it found
 _VERDICT_WAIT_S = 120.0
-
-
-def enabled() -> bool:
-    return os.environ.get("ATOM_V41_INDEXER_AOT", "1") != "0"
 
 
 @dataclasses.dataclass(frozen=True)
@@ -134,8 +129,7 @@ def key_plan(model, max_model_len, mfma, world, workspace, pad_ratios_max) -> Ke
         full_ratio=full_ratio_of(model),
         local=workspace.local_scratch is not None,
         full=workspace.full_scratch is not None,
-        bucketed=os.environ.get("ATOM_V41_INDEXER_BUCKETS", "1") != "0"
-        and len(ratios) <= pad_ratios_max,
+        bucketed=len(ratios) <= pad_ratios_max,
         hidden=HIDDEN,
         query_rank=Q_RANK,
     )
@@ -158,7 +152,7 @@ def _cache():
             _CACHE = FlyDSLAotCache(
                 "atom_v41_mono_indexer",
                 sources=[str(mono)],
-                env=["ROCM_PATH", "ATOM_V41_INDEXER_AOT", "ATOM_V41_INDEXER_BUCKETS"],
+                env=["ROCM_PATH"],
             )
         return _CACHE
 

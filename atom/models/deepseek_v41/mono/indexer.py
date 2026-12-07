@@ -9,7 +9,6 @@ continue through Indexer.project/score.
 """
 
 import logging
-import os
 import time
 from types import SimpleNamespace
 
@@ -85,8 +84,9 @@ class MonoIndexer:
         if not fp4:
             raise MonoUnsupported("standalone V4.1 indexer requires FP4")
         self._replicated = replicated
-        # coarse build widths (``build.width_bucket``); 0 builds every width
-        self.bucketed = os.environ.get("ATOM_V41_INDEXER_BUCKETS", "1") != "0"
+        # coarse build widths (``build.width_bucket``; ``_bind`` turns them
+        # off for a model with more ratios than a padded step carries)
+        self.bucketed = True
         # a rank-local indexer (DP attention) serves up to DP_MAX_ROWS rows;
         # wider steps run the native indexer (``prepare``)
         if not replicated:
