@@ -13,8 +13,7 @@ A layer runs:
   of the qkv input (``norm_mxfp8``);
 * its MXFP8 GEMMs, from 1024 rows on the gfx950 8-wave kernel with preshuffled
   activation and weight scales where aiter's tuned row is that kernel
-  (``psc_layout``: the scale producer and the GEMM agree on it by shape), run
-  on M padded to 32 rows (``psc_rows``);
+  (``psc_layout``: the scale producer and the GEMM agree on it by shape);
 * o_proj's activation quant as one kernel (``linear_bf16``);
 * a MoE layer's post-attention norm as one kernel: bf16 for the router and the
   routed experts, MXFP8 for the shared expert (``norm_moe_input``);
@@ -35,6 +34,7 @@ import torch
 from torch import nn
 from torch.library import Library
 
+from atom.model_ops.minimax_m3.tp1_deployment import deployment
 from atom.utils import envs
 from atom.utils.custom_register import direct_register_custom_op
 
@@ -66,20 +66,6 @@ _PSC_MIN_M = 1024
 
 def kernels_available() -> bool:
     return _K is not None and bool(_K.is_supported())
-
-
-def deployment(atom_config) -> bool:
-    """The switch is on for a MiniMax-M3 TP1 P/D prefill producer. Reads no GPU
-    (the weight cache key, which a launch's main process takes)."""
-    from atom.config import _is_minimax_m3_config
-    from atom.kv_transfer.disaggregation.pd_producer import pd_producer_configured
-
-    return (
-        bool(envs.ATOM_M3_TP1_PREFILL)
-        and atom_config.tensor_parallel_size == 1
-        and _is_minimax_m3_config(atom_config.hf_config)
-        and pd_producer_configured(atom_config)
-    )
 
 
 def path_enabled(atom_config) -> bool:
@@ -139,19 +125,11 @@ def scale_rows(m: int) -> int:
     return (m + 255) // 256 * 256
 
 
-def want_w4_scales(*linears) -> None:
-    """Have these linears keep a copy of their weight scales in aiter's
-    ``shuffle_scale`` layout from load on (``weight_scale_w4``, N x K/32 bytes
-    each), which the 8-wave GEMM loads straight into VGPRs."""
-    for linear in linears:
-        linear.mxfp8_w4_scales = True
-
-
 @functools.lru_cache(maxsize=8192)
-def _psc_row(m: int, n: int, k: int) -> tuple[int, int] | None:
-    """(waves_per_eu, xcd_swizzle) of aiter's tuned row for this GEMM when it is
-    an unsplit 8-wave MXFP8 tile whose 32-bit indexing fits psc_rows(m) rows,
-    else None. Past that bound aiter's dispatcher runs bmm instead."""
+def _psc_kernel(m: int, n: int, k: int) -> str | None:
+    """The kernel name of aiter's tuned row for this GEMM when it is an unsplit
+    8-wave MXFP8 tile within the kernel's 32-bit indexing, else None (past that
+    bound aiter's dispatcher runs bmm instead, on row-major scales)."""
     from aiter.ops import gemm_op_a8w8 as op
     from aiter.ops.flydsl.gemm_a8w8_mxfp8_8wave import (
         fits_shape,
@@ -159,10 +137,11 @@ def _psc_row(m: int, n: int, k: int) -> tuple[int, int] | None:
     )
 
     row = op.get_mxscale_bpreshuffle_config(m, n, k, "1x32")
-    cfg = None if row is None else parse_mxfp8_8wave_kernel_name(str(row["kernelName"]))
-    if cfg is None or cfg["n_split"] != 1 or not fits_shape(psc_rows(m), n, k):
+    name = None if row is None else str(row["kernelName"])
+    cfg = None if name is None else parse_mxfp8_8wave_kernel_name(name)
+    if cfg is None or cfg["n_split"] != 1 or not fits_shape(m, n, k):
         return None
-    return cfg["waves_per_eu"], cfg["xcd_swizzle"]
+    return name
 
 
 def psc_layout(m: int, n: int, k: int) -> bool:
@@ -172,42 +151,14 @@ def psc_layout(m: int, n: int, k: int) -> bool:
         m >= _PSC_MIN_M
         and n % 32 == 0
         and k % 256 == 0
-        and _psc_row(m, n, k) is not None
+        and _psc_kernel(m, n, k) is not None
     )
 
 
-def psc_rows(m: int) -> int:
-    """Rows the 8-wave GEMM runs for an m-row activation: m padded to 32, so it
-    never sees a partial 32-row scale group (aiter without ROCm/aiter#9040
-    drops that group's scales). The rows past m are garbage the caller drops."""
-    return (m + 31) // 32 * 32
-
-
-def _empty_rows(m: int, k: int, dtype, device) -> torch.Tensor:
-    """[m, k] whose storage holds psc_rows(m) rows, for the 8-wave GEMM."""
-    return torch.empty((psc_rows(m), k), dtype=dtype, device=device)[:m]
-
-
-def _psc_rows_view(t: torch.Tensor) -> torch.Tensor:
-    """An [m, k] activation as psc_rows(m) rows: a view when its storage holds
-    them (`_empty_rows`), else a padded copy."""
-    m, k = t.shape
-    rows = psc_rows(m)
-    if rows == m:
-        return t
-    end = (t.storage_offset() + rows * k) * t.element_size()
-    if t.is_contiguous() and t.untyped_storage().nbytes() >= end:
-        return t.as_strided((rows, k), (k, 1))
-    padded = t.new_empty((rows, k))
-    padded[:m] = t
-    return padded
-
-
 def _empty_mxfp8(m: int, k: int, device) -> tuple[torch.Tensor, torch.Tensor]:
-    """e4m3 [m, k] (storage for psc_rows(m) rows) and its e8m0 scale bytes
-    [scale_rows(m), k/32]."""
+    """e4m3 [m, k] and its e8m0 scale bytes [scale_rows(m), k/32]."""
     return (
-        _empty_rows(m, k, _FP8, device),
+        torch.empty((m, k), dtype=_FP8, device=device),
         torch.empty((scale_rows(m), k // 32), dtype=torch.uint8, device=device),
     )
 
@@ -220,23 +171,20 @@ def gemm_mxfp8(
     weight_scale_w4: torch.Tensor,
 ) -> torch.Tensor:
     """[m, k] e4m3 x the preshuffled MXFP8 weight -> bf16 [m, n]; ``xs`` holds
-    the scales in the layout ``psc_layout`` names for the shape. The 8-wave
-    GEMM runs psc_rows(m) rows; the first m are returned."""
+    the scales in the layout ``psc_layout`` names for the shape."""
     m, k = xq.shape
     n = weight.shape[0]
     if psc_layout(m, n, k):
-        from aiter.ops.flydsl.gemm_a8w8_mxfp8_8wave import flydsl_mxfp8_8wave_gemm
+        from aiter.ops.flydsl.gemm_a8w8_mxfp8_8wave import run_gemm_a8w8_mxfp8_8wave
 
-        waves_per_eu, xcd_swizzle = _psc_row(m, n, k)
-        return flydsl_mxfp8_8wave_gemm(
-            _psc_rows_view(xq),
+        return run_gemm_a8w8_mxfp8_8wave(
+            xq,
             weight,
             xs.view(-1).view(_E8M0),
             weight_scale_w4,
-            torch.empty((psc_rows(m), n), dtype=_BF16, device=xq.device),
-            waves_per_eu=waves_per_eu,
-            xcd_swizzle=xcd_swizzle,
-        )[:m]
+            torch.empty((m, n), dtype=_BF16, device=xq.device),
+            _psc_kernel(m, n, k),
+        )
     from aiter import gemm_a8w8_blockscale
 
     return gemm_a8w8_blockscale(

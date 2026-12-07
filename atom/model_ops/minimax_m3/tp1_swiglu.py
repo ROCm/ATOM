@@ -7,16 +7,17 @@ shuffle_scale_w4 layout the gfx950 8-wave MXFP8 GEMM reads (MiniMax-M3.1 TP1;
 32-row x 256-column tiles: a tile's 256 scale bytes are one block of that layout).
 
 The values are ``swiglu_oai_split_mxfp8``'s (``atom.model_ops.swiglu_oai``, which
-writes row-major scales): ``_swiglu_oai_kernel``'s expressions rounded to bf16,
-then ``fp8_groups``, so the e4m3 bytes and e8m0 scales equal
-``quantize_fp8(swiglu_oai_split(gate_up))`` byte for byte.
+writes row-major scales): both kernels run ``swiglu_oai_mxfp8_groups``, so the
+e4m3 bytes and e8m0 scales equal ``quantize_fp8(swiglu_oai_split(gate_up))``
+byte for byte.
 """
 
 import torch
 import triton
 import triton.language as tl
 
-from atom.model_ops.blockscale_kernels.quantization import fp8_groups
+from atom.model_ops.minimax_m3.tp1_triton import _w4_index
+from atom.model_ops.swiglu_oai import swiglu_oai_mxfp8_groups
 
 _FP8 = torch.float8_e4m3fn
 
@@ -34,12 +35,6 @@ def _swiglu_oai_mxfp8_w4_kernel(
     limit,
     has_limit: tl.constexpr,
 ):
-    # FP32 math, as eager Triton types these Python floats; Inductor types them
-    # FP64 inside a compiled model (the row-major twin in swiglu_oai.py casts too).
-    alpha = tl.cast(alpha, tl.float32)
-    beta = tl.cast(beta, tl.float32)
-    limit = tl.cast(limit, tl.float32)
-
     rb = tl.program_id(0)
     kb = tl.program_id(1)
     rows = rb * 32 + tl.arange(0, 32)
@@ -50,40 +45,36 @@ def _swiglu_oai_mxfp8_w4_kernel(
     up = tl.load(gate_up_ptr + base + (n_inter + cols)[None, :], rmask, other=0.0).to(
         tl.float32
     )
-    if has_limit:
-        gate = tl.minimum(gate, limit)
-        up = tl.minimum(tl.maximum(up, -limit), limit)
-    out = gate * tl.sigmoid(alpha * gate) * (up + beta)
-    ob = out.to(tl.bfloat16).to(tl.float32)
-    q, code, _scale = fp8_groups(tl.reshape(ob, (256, 32)))
+    # a row's 256 columns are its 8 groups of 32
+    q, code = swiglu_oai_mxfp8_groups(
+        tl.reshape(gate, (256, 32)),
+        tl.reshape(up, (256, 32)),
+        alpha,
+        beta,
+        limit,
+        has_limit,
+    )
     tl.store(
         y_ptr + rows.to(tl.int64)[:, None] * n_inter + cols[None, :],
         tl.reshape(q, (32, 256)),
         rmask,
     )
     gi = tl.arange(0, 256)
-    r = gi // 8
-    g = gi % 8
-    # word (g % 4) * 16 + r % 16 of the block, byte (g // 4) * 2 + r // 16
-    dst = (
-        (rb * (n_inter // 256) + kb) * 256
-        + ((g % 4) * 16 + r % 16) * 4
-        + (g // 4) * 2
-        + r // 16
+    tl.store(
+        s_ptr + _w4_index(rb * 32 + gi // 8, kb * 8 + gi % 8, n_inter // 32),
+        code.to(tl.uint8),
     )
-    tl.store(s_ptr + dst, code.to(tl.uint8))
 
 
 def swiglu_oai_mxfp8_w4(gate_up: torch.Tensor, alpha, beta, limit):
     """As ``swiglu_oai_split_mxfp8``, the scales in the shuffle_scale_w4 layout over m
-    padded to 256 (rows past m unset; the GEMM drops them). y's storage holds m
-    padded to 32 rows, which the 8-wave GEMM runs (tp1_prefill.psc_rows)."""
+    padded to 256 (rows past m unset; the GEMM drops them)."""
     x2 = gate_up.reshape(-1, gate_up.shape[-1])
     m = x2.shape[0]
     n_inter = x2.shape[1] // 2
     if n_inter % 256 or x2.stride(1) != 1:
         raise ValueError("SwiGLU+MXFP8 w4 needs I % 256 == 0 and unit column stride")
-    y = torch.empty(((m + 31) // 32 * 32, n_inter), dtype=_FP8, device=x2.device)[:m]
+    y = torch.empty((m, n_inter), dtype=_FP8, device=x2.device)
     s = torch.empty(
         ((m + 255) // 256 * 256, n_inter // 32), dtype=torch.uint8, device=x2.device
     )

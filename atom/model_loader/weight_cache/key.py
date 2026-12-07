@@ -172,7 +172,7 @@ def compute_key(config, rank: int) -> dict:
     under the daemon's load leave it a key no server's files give. (So does
     the first load of a hub id, which downloads them: that launch or the next
     one loads from disk or replaces the daemon once, depending on timing.)"""
-    from atom.model_ops.minimax_m3 import tp1_prefill
+    from atom.model_ops.minimax_m3 import tp1_deployment
 
     hf = config.hf_config
     try:
@@ -213,10 +213,11 @@ def compute_key(config, rank: int) -> dict:
         "options": {k: _setting(config, k) for k in _CONFIG_FIELDS},
         "env": {k: os.environ.get(k) for k in _ENV_VARS},
         # The path keeps a preshuffled copy of its linears' weight scales
-        # (tp1_prefill.want_w4_scales). Its switch, not path_enabled: that asks
-        # the GPU, which the main process computing this must leave alone
-        # (preload.py); a daemon and its servers share the node's GPU and Triton.
-        "m3_tp1_prefill": tp1_prefill.deployment(config),
+        # (MiniMaxM3DecoderLayer.process_weights_after_loading). Its switch, not
+        # path_enabled: that asks the GPU, which the main process computing this
+        # must leave alone (preload.py); a daemon and its servers share the
+        # node's GPU and Triton.
+        "m3_tp1_prefill": tp1_deployment.deployment(config),
     }
 
 

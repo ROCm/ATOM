@@ -181,19 +181,20 @@ def test_scale_rows_pad_to_256(m, want):
 
 
 def test_psc_layout_needs_an_unsplit_8wave_row_1024_rows_and_k_256(monkeypatch):
-    rows = {(8192, 9856, 6144): (1, 4), (1000, 9856, 6144): (2, 8)}
-    monkeypatch.setattr(T, "_psc_row", lambda m, n, k: rows.get((m, n, k)))
+    kernels = {(8192, 9856, 6144): "8w_a", (1000, 9856, 6144): "8w_b"}
+    monkeypatch.setattr(T, "_psc_kernel", lambda m, n, k: kernels.get((m, n, k)))
     assert T.psc_layout(8192, 9856, 6144)
     assert not T.psc_layout(8192, 6144, 6144)  # no unsplit 8-wave row
     assert not T.psc_layout(1000, 9856, 6144)  # below 1024 rows
-    rows[(8192, 9856, 6000)] = rows[(8192, 9850, 6144)] = (1, 4)
+    kernels[(8192, 9856, 6000)] = kernels[(8192, 9850, 6144)] = "8w_a"
     assert not T.psc_layout(8192, 9856, 6000)  # K not a multiple of 256
     assert not T.psc_layout(8192, 9850, 6144)  # N not a multiple of 32
 
 
-def test_psc_layout_needs_psc_rows_to_fit_the_8wave_indexing(monkeypatch):
+def test_psc_layout_needs_m_to_fit_the_8wave_indexing(monkeypatch):
     """Past the 8-wave kernel's 32-bit indexing aiter runs bmm; the path keeps
-    row-major scales there, counting the psc_rows(m) rows the GEMM runs."""
+    row-major scales there. The GEMM runs m rows (aiter covers a partial 32-row
+    scale group: ROCm/aiter#9040, an ancestor of the `fits_shape` it imports)."""
     row = {"kernelName": "flydsl_mxfp8_8w_256x256x128_F8_F8_B16_1x4"}
     cfg = {"n_split": 1, "waves_per_eu": 1, "xcd_swizzle": 4}
     op = SimpleNamespace(get_mxscale_bpreshuffle_config=lambda m, n, k, b: row)
@@ -203,88 +204,43 @@ def test_psc_layout_needs_psc_rows_to_fit_the_8wave_indexing(monkeypatch):
     )
     monkeypatch.setitem(sys.modules, "aiter.ops", SimpleNamespace(gemm_op_a8w8=op))
     monkeypatch.setitem(sys.modules, "aiter.ops.flydsl.gemm_a8w8_mxfp8_8wave", fly)
-    T._psc_row.cache_clear()
+    T._psc_kernel.cache_clear()
     try:
-        assert T.psc_layout(108928, 9856, 6144)
-        assert not T.psc_layout(108929, 9856, 6144)  # runs 108960 rows
+        assert T.psc_layout(108942, 9856, 6144)
+        assert not T.psc_layout(108943, 9856, 6144)
+        assert T._psc_kernel(108942, 9856, 6144) == row["kernelName"]
+        cfg["n_split"] = 2  # a split row's scales are not what the path writes
+        T._psc_kernel.cache_clear()
+        assert not T.psc_layout(8192, 9856, 6144)
     finally:
-        T._psc_row.cache_clear()
+        T._psc_kernel.cache_clear()
 
 
-@pytest.mark.parametrize(
-    "m,want", [(1, 32), (31, 32), (32, 32), (33, 64), (3001, 3008)]
-)
-def test_psc_rows_pad_m_to_32(m, want):
-    assert T.psc_rows(m) == want
-
-
-@pytest.mark.parametrize("m", [1, 17, 31, 32, 33, 3001, 8191, 8192, 8193])
-def test_the_psc_gemm_runs_m_padded_to_32_and_returns_m_rows(monkeypatch, m):
-    """The producers' activation holds psc_rows(m) rows in its storage; the 8-wave
-    GEMM reads them in place and writes psc_rows(m) output rows, of which the
-    first m come back."""
+@pytest.mark.parametrize("m", [1, 33, 3001, 8191])
+def test_the_psc_gemm_runs_aiters_8wave_row_on_m_rows(monkeypatch, m):
+    """aiter's own runner for the tuned row (`run_gemm_a8w8_mxfp8_8wave` with
+    its kernel name), on the producer's [m, k] activation in place and an
+    [m, n] output: no pad, no copy."""
     n, k = 9856, 256
     seen = {}
 
-    def gemm(xq, w, xs, ws_w4, out, **kw):
-        seen.update(xq=xq, xs=xs, out=out)
-        out.copy_(torch.arange(out.shape[0]).view(-1, 1).expand_as(out))
+    def run(xq, w, xs, ws_w4, out, kernel_name, w_scale_block="1x32"):
+        seen.update(xq=xq, xs=xs, ws_w4=ws_w4, out=out, kernel_name=kernel_name)
         return out
 
-    fly = SimpleNamespace(flydsl_mxfp8_8wave_gemm=gemm)
+    fly = SimpleNamespace(run_gemm_a8w8_mxfp8_8wave=run)
     monkeypatch.setitem(sys.modules, "aiter.ops.flydsl.gemm_a8w8_mxfp8_8wave", fly)
-    monkeypatch.setattr(T, "_psc_row", lambda m, n, k: (1, 4))
+    monkeypatch.setattr(T, "_psc_kernel", lambda m, n, k: "flydsl_mxfp8_8w_row")
     monkeypatch.setattr(T, "_PSC_MIN_M", 1)
     xq, xs = T._empty_mxfp8(m, k, "cpu")
     assert xq.shape == (m, k) and xq.is_contiguous()
     assert xs.shape == (T.scale_rows(m), k // 32)
-    y = T.gemm_mxfp8(xq, xs, torch.empty(n, k, dtype=_FP8), None, None)
-    pad = T.psc_rows(m)
-    assert seen["xq"].shape == (pad, k) and seen["xq"].data_ptr() == xq.data_ptr()
-    assert seen["xs"].numel() >= pad * k // 32  # the w4 scales cover pad rows
-    assert seen["out"].shape == (pad, n)
-    assert y.shape == (m, n) and y.is_contiguous()
-    assert torch.equal(y[:, 0], torch.arange(m).to(y.dtype))
-
-
-def _holds_psc_rows(t: torch.Tensor) -> bool:
-    m, k = t.shape
-    return t.untyped_storage().nbytes() >= T.psc_rows(m) * k * t.element_size()
-
-
-@pytest.mark.parametrize("m", [1, 33, 3001])
-def test_the_mxfp8_producers_allocate_psc_rows(monkeypatch, m):
-    """mx8_quant and the fused norms write their e4m3 rows into buffers the
-    8-wave GEMM can read as psc_rows(m) rows without a copy."""
-    h = 6144
-    k = SimpleNamespace(
-        NORM_INPUT_MX8=1,
-        NORM_FOLD_MX8=2,
-        NORM_POST_BF16_MX8=3,
-        mx8_quant=lambda *a: None,
-        norm_mx=lambda *a: None,
-    )
-    monkeypatch.setattr(T, "_K", k)
-    monkeypatch.setattr(T, "_psc_row", lambda m, n, k: (1, 4))
-    x = torch.zeros(m, h, dtype=torch.bfloat16)
-    w = torch.zeros(h, dtype=torch.bfloat16)
-    xq, _ = T.quant_mxfp8(x, 9856)
-    assert xq.shape == (m, h) and _holds_psc_rows(xq)
-    for shared in (None, x):
-        _, xq, _ = T._norm_mxfp8(x, shared, x, w, 1e-6, 9856)
-        assert xq.shape == (m, h) and _holds_psc_rows(xq)
-    q8 = T._norm_moe_input(x, x, w, 1e-6, 6144)[2]
-    assert q8.shape == (m, h) and _holds_psc_rows(q8)
-
-
-def test_a_psc_activation_without_padded_storage_is_copied_padded():
-    x = torch.arange(33 * 8, dtype=torch.float32).view(33, 8)
-    padded = T._psc_rows_view(x)
-    assert padded.shape == (64, 8) and padded.data_ptr() != x.data_ptr()
-    assert torch.equal(padded[:33], x)
-    kept = T._empty_rows(33, 8, torch.float32, "cpu")
-    assert T._psc_rows_view(kept).data_ptr() == kept.data_ptr()
-    assert T._psc_rows_view(x[:32]).data_ptr() == x.data_ptr()  # m % 32 == 0
+    w4 = torch.empty(n * k // 32, dtype=torch.uint8)
+    y = T.gemm_mxfp8(xq, xs, torch.empty(n, k, dtype=_FP8), None, w4)
+    assert seen["xq"] is xq and seen["ws_w4"] is w4
+    assert seen["kernel_name"] == "flydsl_mxfp8_8w_row"
+    assert seen["xs"].numel() == T.scale_rows(m) * k // 32
+    assert seen["out"] is y and y.shape == (m, n)
 
 
 @pytest.fixture(scope="module")
@@ -691,11 +647,14 @@ def test_linears_equal_native_quant_linear(dev, n, k):
 
 
 @gpu
-def test_a_path_linear_keeps_w4_weight_scales_of_its_row_major_ones(dev, monkeypatch):
-    """`LinearBase.process_weights_after_loading` on a native MXFP8 1x32 weight
-    the path asked w4 scales of (`want_w4_scales`): `weight_scale_w4` is
-    `shuffle_scale` of the loaded row-major scales, taken before they are
-    shuffled in place for the group32 GEMM."""
+def test_a_tp1_layer_keeps_w4_weight_scales_of_its_linears_row_major_ones(
+    dev, monkeypatch, model
+):
+    """In the loader's order, the decoder layer before its linears: the tp1
+    layer gives each of its linears `weight_scale_w4`, `shuffle_scale` of the
+    loaded row-major scales, which `LinearBase.process_weights_after_loading`
+    then shuffles in place for the group32 GEMM. A layer off the path gives
+    none."""
     from aiter import dtypes
     from aiter.ops.shuffle import shuffle_mxfp8_bpreshuffle_scale, shuffle_scale
     from torch import nn
@@ -719,7 +678,11 @@ def test_a_path_linear_keeps_w4_weight_scales_of_its_row_major_ones(dev, monkeyp
         needs_preshuffled_weight=True,
         register_buffer=lambda name, t, persistent=True: buffers.update({name: t}),
     )
-    T.want_w4_scales(layer)
+    off = SimpleNamespace(tp1=False, tp1_linears=(layer,))
+    model.MiniMaxM3DecoderLayer.process_weights_after_loading(off)
+    assert not buffers
+    tp1 = SimpleNamespace(tp1=True, tp1_linears=(layer,))
+    model.MiniMaxM3DecoderLayer.process_weights_after_loading(tp1)
     # The weight's own shuffle is not what is under test.
     monkeypatch.setattr(linear_mod, "shuffle_weights", lambda *a, **k: None)
     linear_mod.LinearBase.process_weights_after_loading(layer)

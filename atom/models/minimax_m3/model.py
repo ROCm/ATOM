@@ -1197,6 +1197,8 @@ class MiniMaxM3DecoderLayer(nn.Module):
         self.tp1 = False
         self.tp1_defer = False
         self.tp1_ffn_name = ""
+        # The linears tp1 runs (qkv, o_proj, gate_up, down); a tuple, not submodules.
+        self.tp1_linears: tuple[nn.Module, ...] = ()
 
         # A TP MegaMoE layer before this one all-reduced its output already.
         self.input_reduced = _tp_mega_layer(config, layer_num - 1)
@@ -1231,7 +1233,7 @@ class MiniMaxM3DecoderLayer(nn.Module):
         linears = (attn.qkv_proj, attn.o_proj, mlp.gate_up_proj, mlp.down_proj)
         if not all(tp1_prefill.linear_supported(linear) for linear in linears):
             return
-        tp1_prefill.want_w4_scales(*linears)
+        self.tp1_linears = linears
         from atom.config import get_current_atom_config
 
         context = get_current_atom_config().compilation_config.static_forward_context
@@ -1240,6 +1242,24 @@ class MiniMaxM3DecoderLayer(nn.Module):
             raise ValueError(f"Duplicate layer: {self.tp1_ffn_name}")
         context[self.tp1_ffn_name] = ffn
         self.tp1 = True
+
+    def process_weights_after_loading(self) -> None:
+        """A tp1 layer's linears keep a copy of their weight scales in aiter's
+        ``shuffle_scale`` layout (``weight_scale_w4``, N x K/32 bytes each), which
+        the 8-wave GEMM loads straight into VGPRs (tp1_prefill.psc_layout). The
+        loader processes a parent before its children, so each linear still
+        holds the row-major scales its own processing then shuffles."""
+        if not self.tp1:
+            return
+        from aiter.ops.shuffle import shuffle_scale
+
+        for linear in self.tp1_linears:
+            # A buffer, so the weight cache exports it with the linear.
+            linear.register_buffer(
+                "weight_scale_w4",
+                shuffle_scale(linear.weight_scale.data).view(-1),
+                persistent=False,
+            )
 
     def _forward_tp1(
         self,
