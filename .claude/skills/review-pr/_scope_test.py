@@ -187,7 +187,7 @@ def test_changes_reads_raw_and_numstat_records_of_one_diff():
 
 # Configuration a runner's git might carry, in its global file or the clone's own: none
 # of it may change the lists scope.json and pr.diff are built from.
-HOSTILE_CONFIG = {
+ADVERSARIAL_CONFIG = {
     "diff.renames": "copies",
     "diff.noprefix": "true",
     "diff.mnemonicPrefix": "true",
@@ -215,7 +215,7 @@ def test_type_changes_and_a_mode_change_are_whole_under_any_config(
 ):
     """A file made a link, a link made a file, a file made a submodule, a mode-only
     change: git's list (status T, counts from one record), pr.diff as fetch.sh makes it
-    (_scope.pr_diff) read back by git apply, and GitHub's rows agree, under a hostile
+    (_scope.pr_diff) read back by git apply, and GitHub's rows agree, under an adversarial
     diff.* / core.* config in the clone or the global file."""
     root, work = tmp_path / "repo", tmp_path / "work"
     root.mkdir()
@@ -238,14 +238,14 @@ def test_type_changes_and_a_mode_change_are_whole_under_any_config(
     meta = {"number": 7, "baseRefOid": base, "headRefOid": head}
     clean = _scope.pr_diff(root, meta)
     if where == "repo":
-        for key, value in HOSTILE_CONFIG.items():
+        for key, value in ADVERSARIAL_CONFIG.items():
             run(root, "config", key, value)
     elif where == "global":
         cfg = tmp_path / "gitconfig"
         cfg.write_text(
             "".join(
                 f"[{k.split('.')[0]}]\n\t{k.split('.')[1]} = {v}\n"
-                for k, v in HOSTILE_CONFIG.items()
+                for k, v in ADVERSARIAL_CONFIG.items()
             )
         )
         monkeypatch.setenv("GIT_CONFIG_GLOBAL", str(cfg))

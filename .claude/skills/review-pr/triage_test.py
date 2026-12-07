@@ -3,7 +3,7 @@
 # Copyright (c) 2026 ATOM Project Contributors
 """triage.py's inputs are git's, never pr.diff; its families are FAMILIES' rows for the
 kinds of path a PR changes, never what a file's text says; and what it says about a PR's
-imports is what `ast` decides, on the hostile fixture (testdata/scoped_pr.py --hostile: a
+imports is what `ast` decides, on the adversarial fixture (testdata/scoped_pr.py --adversarial: a
 space, a non-ASCII name, a directory that became a file, a rename, a deletion and a
 symbolic link)."""
 
@@ -33,10 +33,10 @@ ARTIFACTS = (
 
 
 @pytest.fixture
-def hostile(tmp_path):
-    """(WORK, the fetch step) of the hostile PR, applies.json written by applies_check."""
+def adversarial(tmp_path):
+    """(WORK, the fetch step) of the adversarial PR, applies.json written by applies_check."""
     work = scoped_pr.scoped_trees(
-        tmp_path / "pr", scoped_pr.HOSTILE_BASE, scoped_pr.HOSTILE_HEAD
+        tmp_path / "pr", scoped_pr.ADVERSARIAL_BASE, scoped_pr.ADVERSARIAL_HEAD
     )
     meta = json.loads((work / "pr_meta.json").read_text(encoding="utf-8"))
     step = (
@@ -56,10 +56,10 @@ def hostile(tmp_path):
     return work, run
 
 
-def test_triage_artifacts_do_not_depend_on_pr_diff(hostile):
+def test_triage_artifacts_do_not_depend_on_pr_diff(adversarial):
     """Every artifact of fetch.sh's triage step is the same byte for byte with pr.diff
     as git made it, unreadable (mode 000) and replaced by garbage."""
-    work, run = hostile
+    work, run = adversarial
     diff = work / "pr.diff"
     first = run()
     diff.chmod(0o000)
@@ -70,10 +70,10 @@ def test_triage_artifacts_do_not_depend_on_pr_diff(hostile):
     assert first == unreadable == garbage
 
 
-def test_the_hostile_pr_is_read_whole(hostile):
+def test_the_adversarial_pr_is_read_whole(adversarial):
     """What the closing test compares is not empty: every file is tiered, its product
     files derive N6, and the import of a module that exists nowhere is reported."""
-    work, run = hostile
+    work, run = adversarial
     out = run()
     facts = json.loads(out["rules.json"])
     assert set(facts["tiers"]) == {
@@ -96,7 +96,7 @@ def test_the_hostile_pr_is_read_whole(hostile):
     assert "added by atom/fast path.py: import atom.does_not_exist" in symbols
     assert "checked 2 first-party import(s) the PR adds, in 4 Python file(s)" in symbols
     # A name that is no UTF-8 is read, tiered, imaged and printed as git's bytes, never a
-    # crash (hostile20 I1).
+    # crash.
     raw = scoped_pr.NONUTF8.encode("utf-8", "surrogateescape")
     assert b"added by " + raw + b": import atom.not_there_either" in out["symbols.txt"]
     image = work / "head" / scoped_pr.NONUTF8
@@ -190,7 +190,7 @@ def test_an_import_the_base_already_had_is_not_new(tmp_path):
 
 
 def test_a_renamed_files_imports_are_read_against_its_source(tmp_path):
-    """hostile22 I3: a rename's merge-base blob is its source's (scope.json `from`):
+    """A rename's merge-base blob is its source's (scope.json `from`):
     the imports it carried over are none the PR adds; the one its edit adds is."""
     body = "import atom.gone\n" + "".join(f"x{i} = {i}\n" for i in range(20))
     base = {**PKG, "atom/old.py": body}
@@ -231,7 +231,7 @@ def test_read_scope_refuses_a_from_that_disagrees_with_the_status(tmp_path):
     ],
 )
 def test_read_scope_refuses_a_review_depth_that_is_not_each_paths(tmp_path, depths):
-    """hostile23 I1: review-depth is a fact of each of a change's paths, the source of
+    """Review-depth is a fact of each of a change's paths, the source of
     a rename's included: a record with one value, or one for other paths, is no record
     _scope.record writes."""
     change = {"additions": 1, "binary": False, "status": "R", "from": "a.py"}
@@ -288,7 +288,7 @@ def families_of(*paths):
             "tools/scratch_bench.py",
             "A",
             True,
-        ),  # named like nothing on a list (hostile16)
+        ),  # named like nothing on a list
         ("runperf_x.sh", "A", True),
         ("docs/notes.md", "C", True),
         ("atom/renamed.py", "R", True),
@@ -316,7 +316,7 @@ def test_hk1_is_asked_of_every_file_the_pr_adds(path, status, hk1):
     ],
 )
 def test_hk1_is_asked_of_a_prose_only_pr_that_adds_a_file(status, want):
-    """hostile17: a PR of prose alone that adds a notes file (a scratch .md) is asked
+    """A PR of prose alone that adds a notes file (a scratch .md) is asked
     HK1 beside the text-only row; one that only edits prose is not."""
     got = triage.derive(
         {
@@ -480,7 +480,7 @@ def test_content_facts_of_no_regular_file_and_of_no_tree():
     assert triage.content_facts(files, None)["atom/m.py"] is None
 
 
-# The families whose defect no exact fact names (hostile15 I3-I5, N1: every list of
+# The families whose defect no exact fact names (every list of
 # API names had a gap): asked of every product file, or of atom/'s where the rule is
 # about an ATOM-only symbol (BY_PATH, Family.why).
 EVERY_PRODUCT = (
@@ -518,7 +518,7 @@ def test_families_no_fact_names_are_asked_of_product_code_by_path(
 
 
 def test_a_family_asked_of_part_of_product_code_names_the_atom_only_symbol():
-    """HOSTILE_SWEEPS D: a family asked of product code but narrowed to an area (or
+    """A family asked of product code but narrowed to an area (or
     `unless` one) says why (Family.why), and nothing else carries a `why`; every rule's
     "Derived by" sentence is FAMILIES' own (derived_for), with that reason."""
     for f in triage.FAMILIES:
@@ -596,7 +596,7 @@ def test_j1_is_derived_from_the_path_alone(tmp_path, path, line, j1):
 def test_no_files_text_decides_a_family(tmp_path, base, head):
     """The families are the path's and its imports': what a file's lines say -- a token
     moved, absent, in a docstring, or reached through another name -- derives nothing
-    more or less (hostile12: a moved `.item()` lost G2, a renamed file's old text derived
+    more or less (once a moved `.item()` lost G2, a renamed file's old text derived
     aiter-dep)."""
     paths = ("atom/model_engine/model_runner.py", "atom/model_engine/scheduler.py")
     got = facts_of(tmp_path, {p: base for p in paths}, {p: head for p in paths})
@@ -704,7 +704,7 @@ def test_every_rule_id_has_one_record_and_expands_under_its_heading():
     ],
 )
 def test_a_scope_json_this_cannot_read_falls_back_to_every_rule(tmp_path, data):
-    """hostile20 I3: a scope.json that is missing, no UTF-8 JSON or not of the shape
+    """A scope.json that is missing, no UTF-8 JSON or not of the shape
     _scope.record writes (read_scope) is the full rule set, exit 0."""
     scope = tmp_path / "scope.json"
     if data is not None:
@@ -726,7 +726,7 @@ def test_a_scope_json_this_cannot_read_falls_back_to_every_rule(tmp_path, data):
 
 @pytest.mark.parametrize("drop", [None, "head", "review-depth"])
 def test_a_scope_json_missing_one_field_alone_falls_back_to_every_rule(tmp_path, drop):
-    """hostile21: a real scope.json with one field gone, and nothing else wrong -- its
+    """A real scope.json with one field gone, and nothing else wrong -- its
     `head` (which may be null, but must be there) or a file's review-depth -- is the
     full rule set; the same record whole is derived."""
     work = scoped_pr.scoped(tmp_path / "pr", {"atom/m.py": "x = 2\n"})
@@ -755,7 +755,7 @@ def test_a_scope_json_missing_one_field_alone_falls_back_to_every_rule(tmp_path,
 
 @pytest.mark.parametrize("bug", [KeyError, ValueError])
 def test_a_bug_in_the_deriver_fails_the_run(tmp_path, monkeypatch, bug):
-    """hostile20 I3: an exception the code raises on a scope.json it read whole is its
+    """An exception the code raises on a scope.json it read whole is its
     own bug: the run fails, never a quiet fall back to every rule."""
     work = scoped_pr.scoped(tmp_path / "pr", {"atom/m.py": "x = 2\n"})
 
@@ -769,7 +769,7 @@ def test_a_bug_in_the_deriver_fails_the_run(tmp_path, monkeypatch, bug):
 
 @pytest.mark.parametrize("limit", [RecursionError, MemoryError])
 def test_a_blob_past_the_parsers_limits_did_not_parse(monkeypatch, limit):
-    """hostile20 N1, hostile25 I1: ast.parse giving up on a blob (RecursionError,
+    """A blob ast.parse gives up on (RecursionError,
     MemoryError: how deep a CPython nests is its own, 3.14 parses what 3.11 refuses) is
     a blob that did not parse: _parsed is None, and content_facts None for it."""
 
@@ -785,7 +785,7 @@ def test_a_blob_past_the_parsers_limits_did_not_parse(monkeypatch, limit):
 
 
 def test_a_file_that_does_not_parse_is_deep(tmp_path):
-    """hostile20 N1: a head blob that does not parse, on every Python: the PR is Deep
+    """A head blob that does not parse, on every Python: the PR is Deep
     for it, never a crash (its imports: test_a_module_the_pr_adds_resolves_...)."""
     broken = "import atom.x\ndef (:\n"
     work = scoped_pr.scoped(tmp_path / "pr", {"atom/model_ops/deep_gen.py": broken})
@@ -795,7 +795,7 @@ def test_a_file_that_does_not_parse_is_deep(tmp_path):
 
 
 def test_a_module_in_a_submodule_is_not_checked_never_unresolved(tmp_path):
-    """hostile20 N2: a gitlink (`commit` in the tree) holds another repository's tree.
+    """A gitlink (`commit` in the tree) holds another repository's tree.
     An import of a module in it, or of it, is not checked; a gitlink among the PR's
     files is `a submodule`; none is UNRESOLVED-IMPORT."""
     root = tmp_path / "repo"

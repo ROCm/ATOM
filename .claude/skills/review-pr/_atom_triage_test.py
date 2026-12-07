@@ -69,7 +69,7 @@ KINDS = [
 def test_one_classifier_decides_every_reader(path, want):
     """kind() is the one answer, and depth (rules.json) and the validation triage
     (validation_requirement.json) give it: product Python is Standard and runtime, any
-    other product file Deep (nothing reads it: hostile16 N5); build is runtime but
+    other product file Deep (nothing reads it); build is runtime but
     Quick; prose and tests are neither."""
     assert _atom_triage.kind(path).type == want
     product = "Deep" if not path.endswith(".py") else "Standard"
@@ -186,7 +186,7 @@ def test_deep_outranks_quick():
     assert _atom_triage.depth(files("docs/a.md", 300), {})[0] == "Quick"
 
 
-# Depth is the areas' and the imports', never which checklist rows fired (hostile13:
+# Depth is the areas' and the imports', never which checklist rows fired (once
 # every change under atom/ derived dispatch-change, so a 9-line P/D fix read as Deep).
 DEPTH = [
     # A small P/D fix like ATOM#4146 / #4152: the dispatch-and-state row, read at Standard.
@@ -236,7 +236,7 @@ DATA_DEPTH = [
 
 @pytest.mark.parametrize("path, text, want", DATA_DEPTH)
 def test_depth_reads_data_by_gits_word(tmp_path, path, text, want):
-    """hostile17: a one-line change to LICENSE, a .gitignore, a png or a csv read Deep
+    """A one-line change to LICENSE, a .gitignore, a png or a csv read Deep
     because it is not Python. Through fetch.sh's triage step on a repository whose
     merge base carries ATOM's .gitattributes: a file the repository declares
     `review-depth=data` is not Deep; any other file that is not Python still is, one
@@ -259,7 +259,7 @@ RENAME_DEPTH = [
 
 @pytest.mark.parametrize("source, dest, want", RENAME_DEPTH)
 def test_a_rename_is_data_only_where_both_its_paths_are(tmp_path, source, dest, want):
-    """hostile23 I1: review-depth is a fact of each path, read at the merge base for a
+    """Review-depth is a fact of each path, read at the merge base for a
     rename's source and destination alike (scope.json); a rename is data only where
     both are. A .cu or .sh file renamed to a .json path, and edited, read Standard."""
     base = {".gitattributes": GITATTRIBUTES, source: RENAME_BODY}
@@ -272,7 +272,7 @@ def test_a_rename_is_data_only_where_both_its_paths_are(tmp_path, source, dest, 
 
 
 def test_an_undeclared_binary_change_is_deep_and_named_unread(tmp_path):
-    """hostile18: one NUL byte made a C++ change binary to git, and binary was data, so
+    """One NUL byte once made a C++ change binary to git, and binary was data, so
     a kernel change read Standard. Only `review-depth=data` at the merge base is data:
     the binary change stays Deep, its why naming it binary and unread."""
     base = {".gitattributes": GITATTRIBUTES, "csrc/k.cpp": "int f();\n"}
@@ -285,7 +285,7 @@ def test_an_undeclared_binary_change_is_deep_and_named_unread(tmp_path):
 
 
 def test_the_prs_own_attributes_make_nothing_binary(tmp_path):
-    """hostile18: the PR's head .gitattributes (`*.cpp -diff`), checked out in the
+    """The PR's head .gitattributes (`*.cpp -diff`), checked out in the
     worktree a local self-scan runs in, made git read its C++ change as binary. numstat
     reads attributes from the merge base alone (`--attr-source`): the change is text,
     not Python, Deep."""
@@ -368,8 +368,8 @@ def test_no_file_list_from_git_requires_validation():
 )
 def test_the_validation_target_is_the_one_test_the_pr_touches(changed, target, blocker):
     """A target only from a test the PR touches (or adds, when it touches several), never
-    a benchmark; without one, no target: no existing test is read for one (hostile14 I4:
-    a regex over test source picked one naming the changed module in a comment).
+    a benchmark; without one, no target: no existing test is read for one (a
+    regex over test source once picked one naming the changed module in a comment).
     """
     files = {p: {"status": s} for p, s in changed.items()}
     facts, _ = _atom_triage.validation(files)
@@ -438,7 +438,7 @@ def test_a_finding_on_an_oddly_named_file_is_in_the_prs_scope(tmp_path):
 
 
 def test_a_backbone_file_moved_out_of_product_scope_is_read_by_its_source(tmp_path):
-    """hostile22 I3: a rename is classified by its source and its destination, the
+    """A rename is classified by its source and its destination, the
     stricter taken. A Tier-2 module moved under tests/ unedited (git: a rename, nothing
     added) is still a change to that module: Deep by its area and by what `ast` reads in
     it, TIER2, its families, counted as code, and runtime evidence REQUIRED."""

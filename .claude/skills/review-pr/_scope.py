@@ -125,7 +125,7 @@ def git_at(root, source, *args, stdin=None):
 # plumbing reads none of these: diff.context, diff.interHunkContext, color.diff,
 # color.ui, diff.noprefix, diff.mnemonicPrefix, diff.relative, diff.renames,
 # diff.algorithm, diff.external, diff.submodule; the core.* keys it reads that change
-# its bytes are PINNED_CONFIG's. _scope_test.py's HOSTILE_CONFIG sets each of these
+# its bytes are PINNED_CONFIG's. _scope_test.py's ADVERSARIAL_CONFIG sets each of these
 # keys, PINNED_CONFIG's included, to a value not its default, in the clone and in the
 # global file, and pr.diff and the lists stay the same bytes. What the plumbing does
 # read, each option below overrides: a driver's command or textconv (diff.<driver>.*,

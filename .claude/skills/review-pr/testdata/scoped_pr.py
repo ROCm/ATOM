@@ -7,10 +7,10 @@ pr.diff compared, no GitHub list), pr.diff (fetch.sh's merge_base_diff) and base
 scope.json, and triage.py's rules.txt and rules.json for it.
 
     python3 scoped_pr.py <dir> <path> <head text> [<path> <head text>...]
-    python3 scoped_pr.py <dir> --hostile
+    python3 scoped_pr.py <dir> --adversarial
 
-The first changes each path from "a" to its head text; the second is HOSTILE_BASE to
-HOSTILE_HEAD. Prints WORK (<dir>/work); <dir> must be empty or absent.
+The first changes each path from "a" to its head text; the second is ADVERSARIAL_BASE to
+ADVERSARIAL_HEAD. Prints WORK (<dir>/work); <dir> must be empty or absent.
 """
 
 import contextlib
@@ -42,14 +42,14 @@ RENAMED = "".join(f"line_{i} = {i}  # of a file the PR moves\n" for i in range(2
 # the tree, and a .gitattributes of the PR's that would rewrite x on checkout (ident
 # expands its $Id$).
 NONUTF8 = b"atom/l\xe9gacy.py".decode("utf-8", "surrogateescape")
-HOSTILE_BASE = {
+ADVERSARIAL_BASE = {
     "x/y": "a\n",
     "old.py": "gone at head\n",
     "r1.py": RENAMED,
     "atom/fast path.py": "a = 1\n",
     "atom/café.py": "a = 1\n",
 }
-HOSTILE_HEAD = {
+ADVERSARIAL_HEAD = {
     "x": "a file where a directory was $Id$\n",
     ".gitattributes": "x ident\n",
     "r2.py": RENAMED,
@@ -135,13 +135,13 @@ def scoped(top, files):
 
 if __name__ == "__main__":
     args = sys.argv[2:]
-    hostile = args == ["--hostile"]
-    if len(sys.argv) < 3 or (not hostile and (not args or len(args) % 2)):
+    adversarial = args == ["--adversarial"]
+    if len(sys.argv) < 3 or (not adversarial and (not args or len(args) % 2)):
         sys.exit(__doc__)
     # _scope.record prints the Scope line; this prints WORK alone.
     with contextlib.redirect_stdout(io.StringIO()):
-        if hostile:
-            work = scoped_trees(sys.argv[1], HOSTILE_BASE, HOSTILE_HEAD)
+        if adversarial:
+            work = scoped_trees(sys.argv[1], ADVERSARIAL_BASE, ADVERSARIAL_HEAD)
         else:
             work = scoped(sys.argv[1], dict(zip(args[::2], args[1::2])))
     print(work)

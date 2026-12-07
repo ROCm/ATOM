@@ -75,7 +75,7 @@ CI_DIR = ".github/"
 # `review-depth=data` at the merge base (is_data; git reading it as binary is no such
 # word, and such a change is named "binary, unread"), or a diff over DEEP_ADDED lines. A family
 # keyed on `atom` alone says nothing about depth: deriving it for every change under
-# atom/ once made every one of them Deep (hostile13: a 9-line P/D fix read like a kernel
+# atom/ once made every one of them Deep (a 9-line P/D fix read like a kernel
 # rewrite). aiter is no depth fact for the same reason: most product files import it.
 DEEP_AREAS = ("tier1", "tier2", "flydsl", "kernel")
 DEEP_FACTS = ("triton",)
@@ -262,8 +262,8 @@ def is_data(change):
     repository's .gitattributes sets REVIEW_DEPTH_DATA on every one of its paths
     (`review_depth`, {path: value} read at the merge base by _scope.depth_attrs: the
     file's, and a rename's or copy's source too -- code moved to a data path is still
-    code, hostile23), nothing else. Git reading it as binary is no such word: one NUL
-    byte makes a C++ change binary (hostile18), so an undeclared binary change is unread
+    code), nothing else. Git reading it as binary is no such word: one NUL
+    byte makes a C++ change binary, so an undeclared binary change is unread
     code, Deep (deep_reasons)."""
     depths = change.get("review_depth") or {}
     return bool(depths) and all(v == REVIEW_DEPTH_DATA for v in depths.values())
@@ -377,7 +377,7 @@ def pick_target(required, paths, added):
     # the change is not in its imports: an import is neither a call of the changed code
     # nor the only way to reach it (importlib, a fixture, a subprocess), and a test
     # importing a module may never reach the lines changed. Nothing exact decides it, so
-    # the target is the reviewer's to name (hostile14 I4: a regex over test source picked
+    # the target is the reviewer's to name (a regex over test source once picked
     # a test that named the module only in a comment).
     return (
         None,

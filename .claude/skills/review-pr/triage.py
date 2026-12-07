@@ -232,7 +232,7 @@ FAMILIES = (
     # decides no depth).
     Family("dispatch-and-state", "B1 B2 B6 A3 D10 F2", None, PRODUCT),
     # An aiter call needs no import of aiter: torch.ops.aiter.<op> reaches it through
-    # torch (hostile16), and a module handed in reaches it through neither. Asked of
+    # torch, and a module handed in reaches it through neither. Asked of
     # every product file, under atom/ or not (atomrl/ too).
     Family("aiter-dep", "E1 B5", None, PRODUCT),
     # What these defects use -- an fp8 dtype, a CUDA graph, the process environment, a
@@ -286,7 +286,7 @@ FAMILIES = (
     ),
     # I1 (issue #1417, PR #1423, #1573): today's locus of the stateful-cache invariant.
     Family("stateful-prefix-cache", "I1", "stateful-cache"),
-    # J1, the iron rule (user, 2026-12-01): product code under atom/ must not leave the
+    # J1 (ATOM maintainers' rule, 2026-12-01): product code under atom/ must not leave the
     # process environment changed. process_env.py is the home of the allowed forms;
     # atom/plugin/ runs in a host engine's process, which ATOM does not own.
     Family(
