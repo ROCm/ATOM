@@ -134,5 +134,5 @@ def test_a_gated_finding_is_collected_and_planned_on_its_head_line(
     plan = _publish.plan("7", v)
     assert plan["commit_id"] == meta["headRefOid"] and plan["event"] == "COMMENT"
     assert [(t["path"], t["line"]) for t in plan["threads"]] == [(PATH, 3)]
-    assert "x2 is never read." in plan["threads"][0]["body"]
+    assert _panel.esc("x2 is never read.") in plan["threads"][0]["body"]
     assert ("GET", "pulls/7/reviews") in [(m, p.split("?")[0]) for m, p in gh.calls]

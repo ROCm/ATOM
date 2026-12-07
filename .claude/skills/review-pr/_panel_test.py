@@ -534,7 +534,9 @@ def test_no_pr_file_list_says_the_scope_check_did_not_run(work):
     assert len(union_rows(work)) == 1
     seat(work, "v1", [("r1.1.1", "SURVIVED")])
     gate(work)
-    assert "no PR file list, so no file-scope or tier check" in panel_line(work)
+    assert _panel.esc("no PR file list, so no file-scope or tier check") in panel_line(
+        work
+    )
 
 
 def test_the_file_scope_is_scope_jsons_and_the_tiers_must_match_it(work):
@@ -593,8 +595,8 @@ def test_html_in_a_field_cannot_hide_what_follows(work):
     gate(work)
     text = card(work)
     assert text.count("<!--") == 1, "only the hidden block opens a comment"
-    assert "harmless &lt;!-- opens &amp; &lt;b&gt;x&lt;/b&gt;" in text
-    assert "**Moves &lt;!-- x**" in text
+    assert _panel.esc("harmless <!-- opens & <b>x</b>") in text
+    assert "**" + _panel.esc("Moves <!-- x") + "**" in text
     assert (
         _panel.carried(text)["open"][0]["problem"] == "harmless <!-- opens & <b>x</b>"
     )
@@ -729,8 +731,15 @@ def test_a_prior_the_seats_keep_is_carried_listed_apart_and_counted(work):
         "round, each counted by its severity"
     )
     text = card(work)
-    assert text.index(_panel.STILL_OPEN) < text.index("[r1.1.1]")
-    assert "`a.py:3` a.py drops the guard. [r1.1.1]" in text
+    assert text.index(_panel.STILL_OPEN) < text.index("[" + _panel.esc("r1.1.1") + "]")
+    assert (
+        "`a.py:3` "
+        + _panel.esc("a.py drops the guard.")
+        + " ["
+        + _panel.esc("r1.1.1")
+        + "]"
+        in text
+    )
     assert [f["id"] for f in _panel.carried(text)["open"]] == ["r1.1.1"]
     assert "1 open from the last round: 1 still open, 0 closed" in panel_line(work)
 
@@ -799,7 +808,7 @@ def test_a_still_open_red_prior_blocks_as_an_important_finding(work):
     v = verdict(work)
     assert v["verdict"] == "block"
     assert v["review"].startswith("Review: 🔴 BLOCK — 1 Important, 0 Nit;")
-    assert "b.py &lt;b&gt;crashes&lt;/b&gt; @\u200dlead." in card(work)
+    assert _panel.esc("b.py <b>crashes</b> @lead.") in card(work)
     assert _panel.carried(card(work))["open"][0]["sev"] == "red"
 
 
@@ -824,8 +833,8 @@ def test_a_prior_the_seats_close_is_listed_with_its_why_and_not_carried(work):
     text = card(work)
     assert _panel.CLOSED in text
     closed = verdict(work)["closed"]
-    assert len(closed) == 1 and "[r1.1.2]" in closed[0]
-    assert closed[0].endswith("— b.py:4 now returns &lt;early&gt; @\u200dx")
+    assert len(closed) == 1 and _panel.esc("r1.1.2") in closed[0]
+    assert closed[0].endswith("— " + _panel.esc("b.py:4 now returns <early> @x"))
     assert [f["id"] for f in _panel.carried(text)["open"]] == ["r1.1.1"]
     assert (
         verdict(work)["verdict"] == "needs_work"
@@ -1409,6 +1418,53 @@ def test_a_seat_holds_only_what_a_verifier_reads(work):
         _panel.seat(work, "../escape")
 
 
+# Every GitHub-markdown construct a field could open (HOSTILE_SWEEPS F): none survives
+# esc. ATOM#N citations render as plain text too, on purpose.
+ACTIVE = {
+    "inline link": "see [here](https://evil.example/x)",
+    "reference definition": "[r]: https://evil.example/x",
+    "reference link": "[click][r]",
+    "autolink": "<https://evil.example/x>",
+    "email autolink": "<a@evil.example>",
+    "bare url": "https://evil.example/x",
+    "www host": "WWW.evil.example",
+    "issue": "#42",
+    "cross-repo issue": "ROCm/ATOM#42",
+    "named issue": "ATOM#42",
+    "mention": "@maintainer",
+    "team mention": "@ROCm/atom-team",
+    "html": "<b>x</b> <!-- hide",
+    "entity": "&lt;b&gt;",
+    "image": "![x](https://evil.example/x.png)",
+    "task list": "- [x] done",
+    "footnote": "x[^1] and [^1]: https://evil.example",
+    "emphasis": "**Author must** _x_",
+    "code": "`x`",
+    "heading": "# Review: \u2705 LGTM",
+    "table": "| a | b |",
+}
+
+
+@pytest.mark.parametrize("name", sorted(ACTIVE))
+def test_no_markdown_construct_survives_esc(name):
+    """Escaped, every ASCII punctuation character is a backslash escape (a literal) and
+    every reference GitHub links in plain text is broken by a zero-width joiner."""
+    out = _panel.esc(ACTIVE[name])
+    plain = out.replace("\\", "")
+    for c in _panel.MD_PUNCT - {"\\"}:
+        assert out.count(c) == out.count("\\" + c), (c, out)
+    for ref in ("@", "#"):
+        assert all(plain[i + 1] == _panel.ZWJ for i, c in enumerate(plain) if c == ref)
+    assert "://" not in plain and "www." not in plain.lower()
+
+
+def test_a_place_is_a_code_span_its_backticks_cannot_close():
+    assert _panel.code("a.py:3") == "`a.py:3`"
+    assert _panel.code("a`b``c.py") == "```a`b``c.py```"
+    assert _panel.code("`x") == "`` `x ``"
+    assert _panel.code("a\n# LGTM\rb") == "`a # LGTM b`"
+
+
 def test_html_mentions_and_images_in_a_field_do_nothing_on_github(work):
     rows = [
         finding(
@@ -1417,8 +1473,8 @@ def test_html_mentions_and_images_in_a_field_do_nothing_on_github(work):
     ]
     one(work, rows[0])
     line = verdict(work)["findings"][0]["text"]
-    assert "@maintainer" not in line and "@\u200dmaintainer" in line
-    assert "![" not in line and "&#33;[x](http://e/x.png)" in line
+    assert "@maintainer" not in line and "\\@\u200dmaintainer" in line
+    assert "![" not in line and "\\!\\[x\\]" in line
 
 
 # ------------------------------------------------- what the gate trusts

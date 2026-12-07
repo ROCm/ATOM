@@ -239,7 +239,10 @@ def build_body(pr, v, inline, loose):
     # The URL alone on its own line: GitHub expands a bare blob permalink into the code
     # it points at only when nothing shares the line with it.
     shown = ["\n\n".join(x for x in (f["text"], permalink(f)) if x) for f in loose]
-    index = [f"- `{_panel.esc(f['file'])}:{f['line']}` — {clause(f)}" for f in inline]
+    index = [
+        "- " + _panel.code(f"{f['file']}:{f['line']}") + f" — {clause(f)}"
+        for f in inline
+    ]
     head = _panel.head_lines(v)
     # Of the findings that asked for a thread (threadable), none got one; the others
     # (the PR text, the base tip, no line) never asked, and are not counted.

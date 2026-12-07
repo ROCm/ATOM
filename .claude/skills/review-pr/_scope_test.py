@@ -128,7 +128,7 @@ def test_a_path_in_the_scope_line_cannot_hide_the_card(pr):
     (work / _scope.PR_FILES).write_text(text, encoding="utf-8")
     line, whole = scope(root, work)
     assert whole is False
-    assert "&lt;!-- x.py" in line and "<!--" not in line
+    assert _panel.esc("<!-- x.py") in line and "<!--" not in line
 
 
 def test_github_disagreeing_on_a_status_alone_is_partial(pr):
@@ -139,7 +139,7 @@ def test_github_disagreeing_on_a_status_alone_is_partial(pr):
     text = "".join(json.dumps(r) + "\n" for r in rows)
     (work / _scope.PR_FILES).write_text(text, encoding="utf-8")
     line, whole = scope(root, work)
-    assert whole is False and "a.py: GitHub has ('added', 1, 1)" in line
+    assert whole is False and _panel.esc("a.py: GitHub has ('added', 1, 1)") in line
 
 
 def test_a_file_only_pr_diff_has_is_partial(pr):
@@ -152,7 +152,7 @@ def test_a_file_only_pr_diff_has_is_partial(pr):
     with (work / "pr.diff").open("a", encoding="utf-8") as fh:
         fh.write(extra)
     line, whole = scope(root, work)
-    assert whole is False and "extra.py: only in pr.diff" in line
+    assert whole is False and _panel.esc("extra.py: only in pr.diff") in line
 
 
 def test_a_github_list_at_its_cap_is_unverified(pr):

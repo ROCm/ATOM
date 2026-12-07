@@ -75,10 +75,10 @@ escaped (esc).
 
 import collections
 import contextlib
-import html
 import json
 import os
 import pathlib
+import re
 import secrets
 import stat
 import subprocess
@@ -253,15 +253,40 @@ def plain_name(name):
     return text(name) and "/" not in name and not name.startswith(".")
 
 
+# Every ASCII punctuation character: CommonMark lets a backslash escape each of them
+# and makes the escaped one a literal, so with all of them escaped no field opens a link,
+# a reference definition, an image, emphasis, code, HTML, an entity, a heading or a list
+# item. An allowlist of what stays plain (letters, digits, space, any non-ASCII), not a
+# list of constructs: one missed construct cannot reopen markdown.
+MD_PUNCT = frozenset("!\"#$%&'()*+,-./:;<=>?@[\\]^_`{|}~")
+# What GitHub links in plain text after markdown is parsed (escapes already undone): a
+# mention, an issue or PR reference (`#N`, `owner/repo#N`, `ATOM#N` too), a bare URL
+# and a www. host. A zero-width joiner breaks each, so a field links to nothing.
+ZWJ = "\u200d"
+UNLINKED = (("@", "@" + ZWJ), ("#", "#" + ZWJ), ("://", ":" + ZWJ + "//"))
+
+
 def esc(value):
-    """A model's text for markdown on GitHub: `<`, `>` and `&` as entities, so no field
-    opens an HTML comment that hides what follows it; a zero-width joiner after every
-    `@`, so no field mentions anyone; `![` written `&#33;[`, so no field shows an image
-    (a reference does not open markdown syntax). A path that is no UTF-8 (git_stdio) shows its bytes as `\\udcXX`: a posted body is
-    UTF-8."""
+    """A model's text for markdown on GitHub, as plain text: every ASCII punctuation
+    character backslash-escaped (MD_PUNCT) and every GitHub reference broken (UNLINKED,
+    and `www.` in any case). A path that is no UTF-8 (git_stdio) shows its bytes as
+    `\\udcXX`: a posted body is UTF-8."""
     shown = value.encode("utf-8", "backslashreplace").decode("utf-8")
-    out = html.escape(shown, quote=False)
-    return out.replace("@", "@\u200d").replace("![", "&#33;[")
+    for found, broken in UNLINKED:
+        shown = shown.replace(found, broken)
+    shown = re.sub(r"(?i)(www)\.", lambda m: m.group(1) + ZWJ + ".", shown)
+    return "".join("\\" + c if c in MD_PUNCT else c for c in shown)
+
+
+def code(value):
+    """`value` as one inline code span: nothing in it is markdown, so it is shown as
+    it is but for backticks, which the fence outruns (one more than its longest run),
+    padded with a space where it begins or ends with one, and line breaks, each a space
+    (a line break would end the span's line and let the next open a block)."""
+    shown = " ".join(value.encode("utf-8", "backslashreplace").decode().splitlines())
+    fence = "`" * (max(map(len, re.findall("`+", shown)), default=0) + 1)
+    pad = " " if shown[:1] == "`" or shown[-1:] == "`" else ""
+    return f"{fence}{pad}{shown}{pad}{fence}"
 
 
 def git_stdio():
@@ -566,9 +591,10 @@ def read_finder(finder, work, rnd):
 
 
 def finding_line(finding):
-    """One card line, every model field escaped; the id goes last."""
-    where, line = esc(finding["file"]), finding.get("line")
-    anchor = f"`{where}:{line}`" if line else f"`{where}`"
+    """One card line, every model field escaped, the place a code span; the id goes
+    last."""
+    where, line = finding["file"], finding.get("line")
+    anchor = code(f"{where}:{line}" if line else where)
     if finding.get("side") == "base":
         anchor += " (base tip)"
     out = f"{SEVERITY[finding['sev']]} {anchor} {esc(finding['problem'])}"
@@ -694,9 +720,8 @@ def carried(body):
 def still_line(prior):
     """One card line for a finding of an earlier round still open: its own words, as
     that round's hidden block carried them, escaped."""
-    where = esc(str(prior.get("file")))
-    line = prior.get("line")
-    anchor = f"`{where}:{line}`" if type(line) is int else f"`{where}`"
+    where, line = str(prior.get("file")), prior.get("line")
+    anchor = code(f"{where}:{line}" if type(line) is int else where)
     sev = SEVERITY.get(prior.get("sev"), SEVERITY["warn"])
     problem = esc(short(str(prior.get("problem")), CARRY_PROBLEM))
     return f"{sev} {anchor} {problem} [{esc(str(prior['id']))}]"
@@ -972,7 +997,8 @@ def panel_notes(panel, rows, voted, sat, quorum, capped, still):
     nrej = sum(len(v) for v in panel.get("rejected", {}).values())
     line += f", {nrej} finding line(s) rejected" if nrej else ""
     imp = unchecked(panel)
-    line += f" ({len(imp)} Important, unchecked: {esc(', '.join(imp))})" if imp else ""
+    # Finder names are the run's own plain names (plain_name), and the lines numbers.
+    line += f" ({len(imp)} Important, unchecked: {', '.join(imp)})" if imp else ""
     line += f"; {len(voted)} of {len(sat)} verifier seat(s) voted"
     line += f" ({', '.join(voted) or 'none'}), {quorum} needed"
     line += (

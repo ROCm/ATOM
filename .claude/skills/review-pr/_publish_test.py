@@ -308,7 +308,7 @@ def test_a_lost_answer_is_read_back_so_nothing_posts_twice(report, gh):
     gh.lost = {("atom/model_ops/moe.py", 23)}
     _, body = post(gh)
     assert len(gh.added) == 1 and "1 finding(s) posted inline" in body
-    assert body.count("_FLYDSL_USE_HERD") == 1
+    assert body.count(_panel.esc("_FLYDSL_USE_HERD")) == 1
     assert [c[0] for c in gh.calls if c[0] == "READBACK"] == ["READBACK"]
 
 
@@ -318,7 +318,7 @@ def test_an_error_that_is_not_a_refusal_is_read_back_too(report, gh):
     gh.flaky = {("atom/model_ops/moe.py", 23)}
     _, body = post(gh)
     assert len(gh.added) == 1 and "1 finding(s) posted inline" in body
-    assert body.count("_FLYDSL_USE_HERD") == 1
+    assert body.count(_panel.esc("_FLYDSL_USE_HERD")) == 1
 
 
 def test_the_read_back_reads_every_page_of_the_reviews_threads(report, gh):
@@ -329,7 +329,7 @@ def test_the_read_back_reads_every_page_of_the_reviews_threads(report, gh):
     gh.lost = {("atom/model_ops/moe.py", 23)}
     _, body = post(gh)
     assert "1 finding(s) posted inline" in body
-    assert body.count("_FLYDSL_USE_HERD") == 1
+    assert body.count(_panel.esc("_FLYDSL_USE_HERD")) == 1
     assert [c[2]["after"] for c in gh.calls if c[0] == "READBACK"] == [None, "100"]
 
 
@@ -337,7 +337,7 @@ def test_a_read_back_that_does_not_come_back_is_asked_again(report, gh):
     gh.lost, gh.readback_fails = {("atom/model_ops/moe.py", 23)}, 1
     _, body = post(gh)
     assert "1 finding(s) posted inline" in body
-    assert body.count("_FLYDSL_USE_HERD") == 1
+    assert body.count(_panel.esc("_FLYDSL_USE_HERD")) == 1
 
 
 def test_a_thread_nobody_can_place_submits_nothing(report, gh, capsys):
@@ -353,7 +353,7 @@ def test_a_thread_nobody_can_place_submits_nothing(report, gh, capsys):
 def test_a_lost_answer_for_a_thread_never_added_goes_in_the_summary(report, gh):
     gh.lines, gh.lost = set(), {("atom/model_ops/moe.py", 23)}
     _, body = post(gh)
-    assert gh.added == [] and "imports `_FLYDSL_USE_HERD`" in body
+    assert gh.added == [] and _panel.esc("imports `_FLYDSL_USE_HERD`") in body
 
 
 def test_a_read_back_matches_the_body_not_only_the_file_and_line(report, gh):
@@ -373,8 +373,8 @@ def test_a_read_back_matches_the_body_not_only_the_file_and_line(report, gh):
     assert [(a["path"], a["line"]) for a in gh.added] == [(moe, 23)]
     assert [c[0] for c in gh.calls if c[0] == "READBACK"] == ["READBACK"]
     assert "1 finding(s) posted inline" in body
-    assert body.count("_FLYDSL_USE_HERD") == 1
-    assert "drops the `num_local_experts` guard." in body
+    assert body.count(_panel.esc("_FLYDSL_USE_HERD")) == 1
+    assert _panel.esc("drops the `num_local_experts` guard.") in body
 
 
 def test_a_refusal_is_not_read_back(report, gh):
@@ -392,9 +392,12 @@ def test_github_decides_which_findings_are_threads(report, gh):
     GitHub refuses it, and it is stated in the summary with its permalink."""
     _, body = post(gh)
     assert gh.threads() == [("atom/model_ops/moe.py", 23), ("elsewhere.py", 900)]
-    assert "- `atom/model_ops/moe.py:23` — imports `_FLYDSL_USE_HERD`" in body
+    assert (
+        "- `atom/model_ops/moe.py:23` — " + _panel.esc("imports `_FLYDSL_USE_HERD`")
+        in body
+    )
     assert "1 finding(s) posted inline" in body
-    assert "is context code nowhere near this diff." in body
+    assert _panel.esc("is context code nowhere near this diff.") in body
     assert f"/blob/{AT}/elsewhere.py#L900" in body
 
 
@@ -444,7 +447,7 @@ def test_a_review_that_anchors_nothing_says_so(report, gh):
     assert "finding(s) posted inline" not in body
     # Two findings asked for a thread on a head line; the PR body's never did.
     assert "**0 of 2 finding(s) on a line of the head got a thread**" in body
-    assert body.count("_FLYDSL_USE_HERD") == 1, "each finding stated once"
+    assert body.count(_panel.esc("_FLYDSL_USE_HERD")) == 1, "each finding stated once"
 
 
 @pytest.mark.parametrize("heads", [0, 1, 2])
@@ -481,9 +484,11 @@ def test_a_long_review_is_cut_under_githubs_limit_and_says_so(report, gh):
 
 def test_a_hundred_and_twenty_threads_with_the_longest_escaped_problems_fit(report, gh):
     """Every finding a thread, each problem the longest the index shows and all of it
-    escaped five-fold (`&` is `&amp;`), the hidden block carrying them all: the index is
-    cut, after any full finding, and says so; the block and the marker are never cut."""
-    many = [("atom/x.py", i, "warn", "&" * 2000) for i in range(1, 121)]
+    escaped three-fold (`@` is a backslash, `@` and a zero-width joiner: esc's widest),
+    the hidden block carrying them all: the index is cut, after any full finding, and
+    says so; the block and the marker are never cut."""
+    assert len(_panel.esc("@")) == 3 == max(len(_panel.esc(chr(c))) for c in range(128))
+    many = [("atom/x.py", i, "warn", "@" * 2000) for i in range(1, 121)]
     v = verdict(many)
     v["carry"] = {
         "v": 1,
