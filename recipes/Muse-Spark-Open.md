@@ -17,6 +17,11 @@ docker pull rocm/atom-dev:latest
 ```
 All the operations below will be executed inside the container.
 
+On MI355X, the Muse residual, expert-combine and split-router fusions require
+an AITER build with their gfx950 implementations. The fused attention output
+gate also requires AITER's grouped RMSNorm and sigmoid API. Set
+`ATOM_MUSE_FLYDSL=0` to run the unfused Muse paths on MI355X.
+
 ## Launching server
 
 ### TP4

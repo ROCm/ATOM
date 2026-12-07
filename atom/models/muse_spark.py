@@ -24,6 +24,7 @@ out below:
 * Logits are an fp32 lm_head times ``output_multiplier``, then a tanh softcap.
 """
 
+import inspect
 import logging
 import os
 from typing import ClassVar
@@ -149,11 +150,43 @@ def _slot_moe_unsupported(experts, atom_config) -> str | None:
 
 
 def _use_muse_flydsl(atom_config: Config) -> bool:
-    return (
-        os.environ.get("ATOM_MUSE_FLYDSL", "1") == "1"
-        and get_gfx() == "gfx1250"
-        and atom_config.torch_dtype == torch.bfloat16
-        and atom_config.hf_config.hidden_size == 8192
+    if (
+        os.environ.get("ATOM_MUSE_FLYDSL", "1") != "1"
+        or atom_config.torch_dtype != torch.bfloat16
+        or atom_config.hf_config.hidden_size != 8192
+    ):
+        return False
+    arch = get_gfx()
+    if arch == "gfx1250":
+        return True
+    if arch != "gfx950":
+        return False
+    try:
+        from aiter.ops.flydsl.muse_residual_gate import MUSE_RESIDUAL_GATE_ARCHS
+    except ImportError:
+        return False
+    return arch in MUSE_RESIDUAL_GATE_ARCHS
+
+
+def _use_muse_split_topk_gfx950() -> bool:
+    if get_gfx() != "gfx950" or os.environ.get("ATOM_MUSE_FLYDSL", "1") != "1":
+        return False
+    try:
+        from aiter.ops.topk import MUSE_SPLIT_TOPK_ARCHS
+    except ImportError:
+        return False
+    return "gfx950" in MUSE_SPLIT_TOPK_ARCHS
+
+
+def _has_muse_attention_output_gate() -> bool:
+    if get_gfx() == "gfx1250":
+        return True
+    try:
+        from aiter.ops.triton.fusions.fused_sigmoid_mul import fused_sigmoid_mul
+    except ImportError:
+        return False
+    return {"rms_group_size", "round_sigmoid"}.issubset(
+        inspect.signature(fused_sigmoid_mul).parameters
     )
 
 
@@ -260,7 +293,7 @@ class MuseRouter(nn.Module):
         if (
             self.weight.is_cuda
             and self.weight.shape == (256, 8192)
-            and get_gfx() == "gfx1250"
+            and (get_gfx() == "gfx1250" or _use_muse_split_topk_gfx950())
         ):
             # The activation is already BF16. Split the FP32 weight so one
             # BF16 GEMM produces the high and residual dot products in FP32.
@@ -332,6 +365,9 @@ class MuseSparkAttention(nn.Module):
         )
         sliding = config.layer_types[layer_num] == "sliding_attention"
         self.use_muse_flydsl = _use_muse_flydsl(atom_config)
+        self.use_fused_output_gate = (
+            self.use_muse_flydsl and _has_muse_attention_output_gate()
+        )
         has_rope_tables = (
             self.rotary_emb is not None
             and hasattr(self.rotary_emb, "cos_cache")
@@ -374,7 +410,7 @@ class MuseSparkAttention(nn.Module):
     def process_weights_after_loading(self) -> None:
         qkv, gate = self.qkv_proj, self.gate_proj
         if (
-            self.use_muse_flydsl
+            self.use_fused_output_gate
             and self.head_dim == 64
             and os.environ.get("ATOM_MUSE_ATTN_GATE_TWO_LAUNCH", "0") == "1"
         ):
@@ -427,7 +463,7 @@ class MuseSparkAttention(nn.Module):
                 q, k = self.rotary_emb(positions, q, k)
             o = self.attn(q, k, v.contiguous(), positions)
         if (
-            self.use_muse_flydsl
+            self.use_fused_output_gate
             and self.head_dim == 64
             and o.is_cuda
             and o.dtype == gate.dtype == dtype == torch.bfloat16
@@ -453,8 +489,13 @@ class MuseSparkMoE(nn.Module):
         if config.num_shared_experts:
             raise ValueError("Muse Spark has routed experts only")
         self.top_k = config.num_experts_per_tok
+        use_gfx950_split_topk = (
+            config.hidden_size == 8192
+            and atom_config.torch_dtype == torch.bfloat16
+            and _use_muse_split_topk_gfx950()
+        )
         self.use_aiter_routing = (
-            get_gfx() == "gfx1250"
+            (get_gfx() == "gfx1250" or use_gfx950_split_topk)
             and config.num_local_experts == 256
             and self.top_k == 8
         )
@@ -467,6 +508,7 @@ class MuseSparkMoE(nn.Module):
             and self.expert_dim == 4096
             and self.top_k == 8
         )
+        self.use_split_routing = self.use_muse_flydsl or use_gfx950_split_topk
         if self.use_muse_flydsl:
             from aiter.ops.flydsl.muse_post_expert_combine import (
                 flydsl_muse_post_expert_combine,
@@ -556,7 +598,7 @@ class MuseSparkMoE(nn.Module):
 
     def _route(self, x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
         if (
-            self.use_muse_flydsl
+            self.use_split_routing
             and self.use_aiter_routing
             and self.gate.split_weight is not None
             and x.dtype == torch.bfloat16
