@@ -1079,6 +1079,11 @@ class PagedAttentionImpl(nn.Module):
         # at 0 -- hence is_prefill False, which is the branch this method is
         # reached from. Every is_prefill batch sets the two counts equal.
         n_seqs = fwd_ctx.context.scheduled_bs
+        if n_seqs == 0:
+            # An idle DP rank's dummy step: no sequence to attend over. With
+            # zero sequences, aiter's gfx1250 split-rebalance reduce reads
+            # seq_lens[-1].
+            return o.zero_()
         unified_attention(
             q,
             k_for_attn,
