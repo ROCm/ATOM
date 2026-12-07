@@ -923,7 +923,7 @@ Trigger: `tl.load(`/`tl.store(` on a `+` line with no `mask=` kwarg, or a `tl.lo
 → `⚠️ [call] has no bounds mask ([or: no other= fallback]) — confirm the index range cannot exceed the tensor, or add mask=/other=`
 
 **T3 — Launch config (`num_warps`/`num_stages`) carried over unretuned** ⚠️
-Derived by `triton-launch-cfg` (any path, product, head blob imports `triton`).
+Derived by `triton-launch-cfg` (any path, product, head blob imports `triton` or passes a call `num_warps=` or passes a call `num_stages=`).
 ATOM evidence: `atom/model_ops/v4_kernels/paged_decode.py`'s `_kernel_config()` (lines
 105-133) picks `num_warps`/`num_stages` from an in-source heuristic ("without autotune",
 per its own docstring) based on `block_h`, and every call site that launches off it
@@ -936,7 +936,7 @@ also defines or calls a Triton kernel.
 → `⚠️ num_warps/num_stages set from [heuristic/literal] — confirm this was re-tuned for the new shape, not carried over from the shape it was picked for`
 
 **T8 — Launch knob hardcoded in kernel source instead of the config system** ⚠️
-Derived by `triton-launch-knob-hardcoded` (any path, product, head blob imports `triton`).
+Derived by `triton-launch-knob-hardcoded` (any path, product, head blob imports `triton` or passes a call `num_warps=` or passes a call `num_stages=`).
 ATOM evidence, same file: `paged_decode.py:896` hardcodes `num_warps=4` directly at a
 Triton kernel call site, bypassing `_kernel_config()`'s own heuristic entirely for that
 one launch. A literal at a call site is invisible to whatever tuning process the config
@@ -950,7 +950,7 @@ purpose, and `tl.range(..., num_stages=N)` is loop pipelining depth, not a launc
 → `⚠️ [knob]=[value] hardcoded at [location] instead of read from config — move it to the tuned config, or justify why this call site is exempt`
 
 **T6 — Grid / `program_id` axis disagreement** ⚠️
-Derived by `triton-grid-map` (any path, product, head blob imports `triton`).
+Derived by `triton-grid-map` (any path, product, head blob imports `triton` or passes a call `num_warps=` or passes a call `num_stages=`).
 Carried from aiter **without an ATOM citation** — labeled as such, same as aiter marks
 its own uncited rules, rather than silently presented as proven. The trigger shape
 (`grid = lambda` or `tl.program_id`) fires throughout `fla_ops`/`v4_kernels`, but no ATOM

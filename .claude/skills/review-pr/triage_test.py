@@ -404,6 +404,53 @@ def test_the_triton_families_are_the_product_files_importing_triton(
     assert ("triton-launch-knob-hardcoded" in got) is t8
 
 
+# atom/model_ops/minimax_m3/prefill_policy.py's shape: a launch config chosen for a
+# kernel another file defines, no triton import.
+POLICY = """\
+from typing import NamedTuple
+
+
+class Launch(NamedTuple):
+    num_warps: int
+    num_stages: int
+
+
+def pick(fp8):
+    return Launch(block=64, num_warps=4 if fp8 else 8, num_stages=1)
+"""
+
+
+@pytest.mark.parametrize(
+    "text, launch",
+    [
+        (POLICY, True),
+        ("k[grid](x, num_stages=2)\n", True),
+        # A name, an annotation, a string or a **mapping is no call keyword.
+        ("num_warps = 4\nnum_stages: int = 1\n", False),
+        ("s = 'f(num_warps=4)'\n", False),
+        ("f(**{'num_warps': 4})\n", False),
+        ("f(warps=4)\n", False),
+    ],
+)
+def test_a_file_passing_a_launch_knob_carries_the_triton_launch_families(
+    tmp_path, text, launch
+):
+    """T3, T6 and T8 for a product file passing a call `num_warps=` or `num_stages=`
+    (`ast`'s call keywords), triton imported or not; T1, a kernel body's mask, only for
+    a file importing triton."""
+    path = "atom/model_ops/minimax_m3/prefill_policy.py"
+    got = facts_of(tmp_path, {path: "a = 1\n"}, {path: text})["families"]
+    for fam in ("triton-launch-cfg", "triton-grid-map", "triton-launch-knob-hardcoded"):
+        assert (fam in got) is launch, fam
+    assert "triton-mask-bounds" not in got
+
+
+def test_a_test_passing_a_launch_knob_carries_no_triton_family(tmp_path):
+    path = "tests/test_minimax_m3_prefill_policy.py"
+    got = facts_of(tmp_path, {path: "a = 1\n"}, {path: POLICY})["families"]
+    assert not [f for f in got if f.startswith("triton-")]
+
+
 @pytest.mark.parametrize(
     "text, want",
     [
@@ -422,12 +469,14 @@ def test_the_triton_families_are_the_product_files_importing_triton(
         ('s = "import triton"\n', set()),
         ("import importlib\nt = importlib.import_module('triton')\n", {"importlib"}),
         ("cuda = __import__('torch.cuda')\n", set()),
+        ("f(num_warps=4, other=1)\n", {"num_warps="}),
+        ("import triton\nk[g](num_stages=2)\n", {"triton", "num_stages="}),
     ],
 )
 def test_content_facts_are_the_imported_top_level_packages(text, want):
-    """A product Python file's one content fact: the top-level package of each absolute
-    import `ast` finds in its head blob, nothing read from a name, a chain or a string.
-    """
+    """A product Python file's content facts: the top-level package of each absolute
+    import `ast` finds in its head blob, and `<knob>=` for a launch knob a call passes;
+    nothing read from a name, a chain or a string."""
     got = triage.content_facts({"atom/utils/m.py": {}}, lambda p: text.encode())
     assert got == {"atom/utils/m.py": frozenset(want)}
 

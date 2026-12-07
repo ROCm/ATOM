@@ -184,12 +184,19 @@ PRODUCT = frozenset(("product",))
 EVERY = frozenset(("prose", "product", "test", "build"))
 
 
+# A Triton launch's knobs, passed to a call as keywords (launch_knobs), and the content
+# facts of a file that launches a Triton kernel, whether or not it imports triton.
+LAUNCH_KNOBS = ("num_warps", "num_stages")
+TRITON_LAUNCH = ("triton", *(f"{k}=" for k in LAUNCH_KNOBS))
+
+
 class Family(NamedTuple):
     """One rule family: its rules, and the paths that derive it, by `_atom_triage.kind`
-    and, with `fact` (a top-level package), by content_facts. It is derived when at
-    least `at_least` of the PR's paths -- or of their top-level directories, with
-    `per_top` -- have a type in `types`, are in area `area` (None: any path), in none of
-    the areas `unless`, with `fact` import it (or their head blob did not parse), and
+    and, with `facts` (content facts: a top-level package, or a launch knob's `<name>=`),
+    by content_facts. It is derived when at least `at_least` of the PR's paths -- or of
+    their top-level directories, with `per_top` -- have a type in `types`, are in area
+    `area` (None: any path), in none of the areas `unless`, with `facts` hold one of
+    them (or their head blob did not parse), and
     with `new_only` are added by the PR (is_new). `why` says why a family asked of
     product code is asked of only part of it (an area or `unless`): the ATOM-only
     symbol or file its rules are about, which product code elsewhere (atomrl/) cannot
@@ -202,7 +209,7 @@ class Family(NamedTuple):
     unless: frozenset = frozenset()
     at_least: int = 1
     per_top: bool = False
-    fact: str | None = None
+    facts: tuple = ()
     new_only: bool = False
     why: str = ""
 
@@ -333,11 +340,14 @@ FAMILIES = (
     Family("workaround-not-root-fix", "N6", types=PRODUCT),
     # Triton (T1 T3 T6 T8), ported from aiter's own review-pr skill, for a product file
     # that imports triton, wherever it lives (atomrl/ too); a test is none -- it pins a
-    # launch knob on purpose.
-    Family("triton-mask-bounds", "T1", None, PRODUCT, fact="triton"),
-    Family("triton-launch-cfg", "T3", None, PRODUCT, fact="triton"),
-    Family("triton-grid-map", "T6", None, PRODUCT, fact="triton"),
-    Family("triton-launch-knob-hardcoded", "T8", None, PRODUCT, fact="triton"),
+    # launch knob on purpose. A launch's config, knobs and grid are also where a kernel
+    # another file defines is launched, which need not import triton: T3, T6 and T8 are
+    # asked too of a file passing a call a launch knob (LAUNCH_KNOBS; minimax_m3's
+    # prefill_policy.py). A mask is in the kernel's body, whose file imports triton.
+    Family("triton-mask-bounds", "T1", None, PRODUCT, facts=("triton",)),
+    Family("triton-launch-cfg", "T3", None, PRODUCT, facts=TRITON_LAUNCH),
+    Family("triton-grid-map", "T6", None, PRODUCT, facts=TRITON_LAUNCH),
+    Family("triton-launch-knob-hardcoded", "T8", None, PRODUCT, facts=TRITON_LAUNCH),
     Family("generic-code", "A1 B1 D4"),
     # Family K (rules.md § K): REVIEW.md's checklist. Which file is code is
     # _atom_triage.py's; whether each check applies is the reviewer's.
@@ -347,10 +357,10 @@ FAMILIES = (
 )
 
 
-def _holds(fact, got):
-    """Whether a path whose imported top-level packages are `got` (None: its blob did
-    not parse) imports `fact`."""
-    return fact is None or got is None or fact in got
+def _holds(facts, got):
+    """Whether a path whose content facts are `got` (None: its blob did not parse) holds
+    one of `facts` (none asked: every path)."""
+    return not facts or got is None or not got.isdisjoint(facts)
 
 
 def fires(family, files, kinds, facts):
@@ -364,7 +374,7 @@ def fires(family, files, kinds, facts):
         if k.type in family.types
         and (family.area is None or family.area in k.areas)
         and not family.unless & k.areas
-        and _holds(family.fact, facts.get(path, frozenset()))
+        and _holds(family.facts, facts.get(path, frozenset()))
         and (not family.new_only or is_new(files[path]))
     }
     return len(counted) >= family.at_least
@@ -373,10 +383,11 @@ def fires(family, files, kinds, facts):
 # ------------------------------------------------------------------ content facts
 # What a family or the depth needs of a file's content, read by `ast` from its head blob:
 # the top-level packages a product Python file imports, the root of each absolute
-# `import x.y` and `from x.y import z` (`x`). Nothing else is read: no attribute chain,
-# no binding, no list of APIs -- every list of names once had a gap the next round found.
-# A relative import names the file's own package, no top-level one. What `ast` cannot
-# name (importlib.import_module, __import__) is no import.
+# `import x.y` and `from x.y import z` (`x`), and `<name>=` for each LAUNCH_KNOBS name a
+# call in it passes as a keyword. Nothing else is read: no attribute chain, no binding,
+# no list of APIs -- every list of names once had a gap the next round found. A relative
+# import names the file's own package, no top-level one. What `ast` cannot name
+# (importlib.import_module, __import__, a keyword in a **mapping) is no fact.
 def imported_roots(tree):
     """The top-level package of every absolute import in the module `tree`."""
     out = set()
@@ -388,9 +399,21 @@ def imported_roots(tree):
     return out
 
 
+def launch_knobs(tree):
+    """`<name>=` for each LAUNCH_KNOBS name a call in the module `tree` passes as a
+    keyword (`=` is in no package name, so no import reads as one)."""
+    return {
+        f"{kw.arg}="
+        for node in ast.walk(tree)
+        if isinstance(node, ast.Call)
+        for kw in node.keywords
+        if kw.arg in LAUNCH_KNOBS
+    }
+
+
 def content_facts(files, source):
-    """{path: frozenset of imported top-level packages, or None when its head blob did
-    not parse} for the PR's product files: imported_roots of a Python file's head blob
+    """{path: frozenset of content facts, or None when its head blob did not parse} for
+    the PR's product files: imported_roots and launch_knobs of a Python file's head blob
     (`source(path)`: bytes, or None for no regular file there, which imports nothing).
     With no `source` -- no tree to read -- every product Python file is None: a family
     that needs an import is included, never dropped, and it counts toward depth."""
@@ -410,7 +433,8 @@ def content_facts(files, source):
         if tree is None and (data is not None or source is None):
             out[path] = None
             continue
-        out[path] = frozenset(imported_roots(tree) if tree is not None else ())
+        found = imported_roots(tree) | launch_knobs(tree) if tree is not None else ()
+        out[path] = frozenset(found)
     return out
 
 
@@ -536,8 +560,12 @@ def condition(family):
     out = f"{where}, {'/'.join(sorted(family.types))}"
     if family.unless:
         out += ", not " + "/".join(f"`{a}`" for a in sorted(family.unless))
-    if family.fact:
-        out += f", head blob imports `{family.fact}`"
+    if family.facts:
+        held = [
+            f"passes a call `{f}`" if f.endswith("=") else f"imports `{f}`"
+            for f in family.facts
+        ]
+        out += ", head blob " + " or ".join(held)
     if family.new_only:
         out += ", added by the PR"
     if family.at_least > 1:

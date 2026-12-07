@@ -40,9 +40,9 @@ on a copy that differs, which is how a disagreement with the deriver is caught.
 | `plugin-symbol-outside-plugin-dir`    | N5 | area `model-construction`, build/product/test |
 | `workaround-not-root-fix`             | N6 | any path, product |
 | `triton-mask-bounds`                  | T1 | any path, product, head blob imports `triton` |
-| `triton-launch-cfg`                   | T3 | any path, product, head blob imports `triton` |
-| `triton-grid-map`                     | T6 | any path, product, head blob imports `triton` |
-| `triton-launch-knob-hardcoded`        | T8 | any path, product, head blob imports `triton` |
+| `triton-launch-cfg`                   | T3 | any path, product, head blob imports `triton` or passes a call `num_warps=` or passes a call `num_stages=` |
+| `triton-grid-map`                     | T6 | any path, product, head blob imports `triton` or passes a call `num_warps=` or passes a call `num_stages=` |
+| `triton-launch-knob-hardcoded`        | T8 | any path, product, head blob imports `triton` or passes a call `num_warps=` or passes a call `num_stages=` |
 | `generic-code`                        | A1 B1 D4 | any path, build/product/test |
 | `review-text`                         | K1 K2 | any path, build/product/prose/test |
 | `review-evidence`                     | K5 K8 | any path, build/product/prose/test |
