@@ -94,6 +94,7 @@ from atom.model_ops.utils import (
     normalize_e4m3fn_to_e4m3fnuz,
     padded_partition_size,
     per_tensor_dequantize,
+    shuffle_expert_slices,
     shuffle_weights,
 )
 from atom.plugin.vllm.moe import FusedMoEDecoratorForPluginMode
@@ -3301,6 +3302,28 @@ class CompressedTensorsFp8MoEMethod(FusedMoEMethodBase):
             )
 
 
+def mxfp8_expert_layout(
+    weight: torch.Tensor, scale: torch.Tensor, experts: int, gate_up: bool
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """MXFP8 experts as aiter's MoE kernels read them: w13's gate/up rows
+    interleaved, and the E8M0 scales, flattened to 2-D, shuffled to match.
+
+    *weight* is (experts, rows, K) and *scale* (experts, rows, K // 32), both
+    row-major. Each expert is permuted on its own, so one expert's slice comes
+    out as that expert's part of the whole buffer's layout.
+    """
+    weight = moe_shuffle_weight(
+        weight, experts_cnt=experts, is_guinterleave=True, gate_up=gate_up
+    )
+    scale = moe_shuffle_scale(
+        scale.reshape(-1, scale.shape[-1]),
+        experts,
+        is_guinterleave=True,
+        gate_up=gate_up,
+    )
+    return weight, scale
+
+
 class Fp8MoEMethod(FusedMoEMethodBase):
     """MoE method for FP8.
     Supports three quantization strategies:
@@ -3540,43 +3563,16 @@ class Fp8MoEMethod(FusedMoEMethodBase):
             # isolated so the existing 1x128 FP8 path still uses shuffle_weights.
             # moe_shuffle_weight mirrors moe_shuffle_scale: arch-aware GUGU
             # handling (row interleave + WMMA tile shuffle on gfx1250).
-            layer.w13_weight.data = moe_shuffle_weight(
-                layer.w13_weight,
-                experts_cnt=self.num_experts,
-                is_guinterleave=True,
-                gate_up=True,
+            layer.w13_weight.data, w13_scale = mxfp8_expert_layout(
+                layer.w13_weight, layer.w13_weight_scale, self.num_experts, True
             )
-            layer.w2_weight.data = moe_shuffle_weight(
-                layer.w2_weight,
-                experts_cnt=self.num_experts,
-                is_guinterleave=True,
-                gate_up=False,
+            layer.w2_weight.data, w2_scale = mxfp8_expert_layout(
+                layer.w2_weight, layer.w2_weight_scale, self.num_experts, False
             )
             layer.w13_weight.is_shuffled = True
             layer.w2_weight.is_shuffled = True
-
-            w13_scale_2d = layer.w13_weight_scale.reshape(
-                -1, layer.w13_weight_scale.shape[-1]
-            )
-            w2_scale_2d = layer.w2_weight_scale.reshape(
-                -1, layer.w2_weight_scale.shape[-1]
-            )
-            layer.w13_weight_scale = atom_parameter(
-                moe_shuffle_scale(
-                    w13_scale_2d,
-                    self.num_experts,
-                    is_guinterleave=True,
-                    gate_up=True,
-                )
-            )
-            layer.w2_weight_scale = atom_parameter(
-                moe_shuffle_scale(
-                    w2_scale_2d,
-                    self.num_experts,
-                    is_guinterleave=True,
-                    gate_up=False,
-                )
-            )
+            layer.w13_weight_scale = atom_parameter(w13_scale)
+            layer.w2_weight_scale = atom_parameter(w2_scale)
             return
 
         shuffle_weights(layer.w13_weight, layer.w2_weight)
@@ -5471,13 +5467,18 @@ class FusedMoE(torch.nn.Module):
         target.copy_(value[0])
         return True
 
-    # The FP8 schemes a weight sync can requantize an expert shard into. Both
-    # quantize w1, w3 and w2 on their own, keep their scales row-major, and lay
-    # the weights out with `shuffle_weights`' default, which is what
-    # `shuffle_expert_slices` re-establishes per slice. MXFP8 (per_1x32) is held
-    # gate/up-interleaved with shuffled E8M0 scales, and per_Tensor shares one
-    # scale between w1 and w3, so neither can be rewritten one shard at a time.
-    _SYNC_REQUANTIZED_TYPES = (QuantType.per_1x128, QuantType.per_Token)
+    # The FP8 schemes a weight sync can requantize an expert shard into. All
+    # quantize w1, w3 and w2 on their own. 1x128 and per-channel keep their
+    # scales row-major and lay the weights out with `shuffle_weights`' default;
+    # MXFP8 (per_1x32) holds them gate/up-interleaved with shuffled E8M0 scales
+    # (`mxfp8_expert_layout`). Either is re-established per expert once its
+    # shards are in (`relayout_synced_experts`). per_Tensor shares one scale
+    # between w1 and w3, so it cannot be rewritten one shard at a time.
+    _SYNC_REQUANTIZED_TYPES = (
+        QuantType.per_1x128,
+        QuantType.per_Token,
+        QuantType.per_1x32,
+    )
 
     def _holds_syncable_fp8_experts(self) -> bool:
         """Whether the experts are FP8 of a scheme a sync can requantize one
@@ -5495,6 +5496,10 @@ class FusedMoE(torch.nn.Module):
             and self.w13_weight.element_size() == 1
             and self.num_fused_shared_experts == 0
             and self.shared_expert_staging is None
+            and (
+                method.quant_type != QuantType.per_1x32
+                or self._mxfp8_scales_per_expert()
+            )
         )
 
     def _w2_scales_span_tp(self) -> bool:
@@ -5530,6 +5535,69 @@ class FusedMoE(torch.nn.Module):
             f"on their own, or run TP1"
         )
 
+    def _mxfp8_scales_per_expert(self) -> bool:
+        """Whether this layer's shuffled MXFP8 scales hold each expert as a
+        block of rows, which is what lets a sync relay out one expert.
+
+        gfx950's shuffle keeps (experts * rows, K // 32 padded to 8); the
+        n32k4 one of gfx1250 is not known to. A rank's w2 columns must also
+        make whole 1x32 blocks: otherwise the load quantizes the gathered row.
+        """
+        if get_gfx() in ("gfx1250", "gfx1250-strict"):
+            return False
+        if self.intermediate_size_per_partition % 32:
+            return False
+        for weight, scale in (
+            (self.w13_weight, self.w13_weight_scale),
+            (self.w2_weight, self.w2_weight_scale),
+        ):
+            experts, rows, k = weight.shape
+            cols = -(-k // 32)
+            if tuple(scale.shape) != (experts * rows, -(-cols // 8) * 8):
+                return False
+        return True
+
+    def _synced_scale_slot(self, shard_id: str, expert_id: int) -> torch.Tensor:
+        """Where `requantize_expert_shard` writes an expert's row-major scale:
+        the expert's own slice, or under MXFP8 its block of rows of the
+        shuffled 2-D scale, as wide as the scale before the shuffle padded it.
+        """
+        gate_up = shard_id in ("w1", "w3")
+        weight = self.w13_weight if gate_up else self.w2_weight
+        scale = self.w13_weight_scale if gate_up else self.w2_weight_scale
+        # The load writes the per-expert (E, rows, K // 32) scale; only the
+        # shuffled MXFP8 one a sync writes into is a 2-D block of rows.
+        if self.quant_method.quant_type != QuantType.per_1x32 or scale.dim() != 2:
+            return scale.data[expert_id]
+        rows, k = weight.shape[1:]
+        return scale.data[expert_id * rows : (expert_id + 1) * rows, : -(-k // 32)]
+
+    def relayout_synced_experts(self, param_name: str, expert_ids: list[int]) -> None:
+        """Lay out, in place, experts a sync wrote row-major into *param_name*
+        (w13_weight or w2_weight) the way the load left them."""
+        weight = getattr(self, param_name)
+        method = self.quant_method
+        if not (
+            isinstance(method, Fp8MoEMethod) and method.quant_type == QuantType.per_1x32
+        ):
+            shuffle_expert_slices(weight, expert_ids)
+            return
+        gate_up = param_name == "w13_weight"
+        scale = self.w13_weight_scale if gate_up else self.w2_weight_scale
+        rows = weight.shape[1]
+        shard_id = "w1" if gate_up else "w2"
+        for expert_id in expert_ids:
+            block = slice(expert_id * rows, (expert_id + 1) * rows)
+            laid_out, laid_out_scale = mxfp8_expert_layout(
+                weight.data[expert_id : expert_id + 1],
+                self._synced_scale_slot(shard_id, expert_id).clone()[None],
+                1,
+                gate_up,
+            )
+            weight.data[expert_id].copy_(laid_out[0])
+            scale.data[block].copy_(laid_out_scale)
+        weight.is_shuffled = True
+
     def _write_online_quant_shard(
         self,
         expert_id: int,
@@ -5563,7 +5631,7 @@ class FusedMoE(torch.nn.Module):
                 load_full=True,
             )
             self._load_quant_weight_scale(
-                expert_data=self.w13_weight_scale.data[expert_id],
+                expert_data=self._synced_scale_slot(shard_id, expert_id),
                 shard_dim=0,
                 shard_id=shard_id,
                 loaded_weight=scale,
@@ -5581,7 +5649,7 @@ class FusedMoE(torch.nn.Module):
             load_full=not w2_full_row,
         )
         self._load_quant_weight_scale(
-            expert_data=self.w2_weight_scale.data[expert_id],
+            expert_data=self._synced_scale_slot("w2", expert_id),
             shard_dim=1,
             shard_id="w2",
             loaded_weight=scale,

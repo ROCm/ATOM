@@ -37,7 +37,7 @@ from conftest import atom_config_double
 
 from atom.model_engine.collective_rpc import WeightReloadRefused
 from atom.model_ops import moe as moe_module
-from atom.model_ops.moe import Fp8MoEMethod, FusedMoE
+from atom.model_ops.moe import Fp8MoEMethod, FusedMoE, mxfp8_expert_layout
 from atom.model_ops.utils import shuffle_weights
 from atom.quantization.quark.utils import quant_weight_online
 from atom.rollout import weight_sync
@@ -663,37 +663,49 @@ class _Fp8FusedMoEDouble(_FusedMoEDouble):
     _online_quant_gathers_w2 = FusedMoE._online_quant_gathers_w2
     requantize_expert_shard = FusedMoE.requantize_expert_shard
     _write_online_quant_shard = FusedMoE._write_online_quant_shard
+    relayout_synced_experts = FusedMoE.relayout_synced_experts
+    _mxfp8_scales_per_expert = FusedMoE._mxfp8_scales_per_expert
+    _synced_scale_slot = FusedMoE._synced_scale_slot
     _load_quant_weight_scale = FusedMoE._load_quant_weight_scale
     _SYNC_REQUANTIZED_TYPES = FusedMoE._SYNC_REQUANTIZED_TYPES
 
     def __init__(self, quant_type, *, tp_size=1, tp_rank=0, gathered_w2=False):
         nn.Module.__init__(self)
         inter = FP8_INTERMEDIATE // tp_size
+        rows = _mxfp8_rows(inter) if quant_type == QuantType.per_1x32 else inter
         self.w13_weight = nn.Parameter(
             torch.zeros(
-                NUM_EXPERTS, 2 * inter, FP8_HIDDEN, dtype=dtypes.fp8, device=DEVICE
+                NUM_EXPERTS, 2 * rows, FP8_HIDDEN, dtype=dtypes.fp8, device=DEVICE
             ),
             requires_grad=False,
         )
         self.w2_weight = nn.Parameter(
-            torch.zeros(
-                NUM_EXPERTS, FP8_HIDDEN, inter, dtype=dtypes.fp8, device=DEVICE
-            ),
+            torch.zeros(NUM_EXPERTS, FP8_HIDDEN, rows, dtype=dtypes.fp8, device=DEVICE),
             requires_grad=False,
         )
+
+        def scale(shape):
+            if quant_type == QuantType.per_1x32:
+                return torch.zeros(shape, dtype=torch.uint8, device=DEVICE).view(
+                    dtypes.fp8_e8m0
+                )
+            return torch.ones(shape, device=DEVICE)
+
         if quant_type == QuantType.per_Token:
             scales = ((NUM_EXPERTS, 2 * inter), (NUM_EXPERTS, FP8_HIDDEN))
+        elif quant_type == QuantType.per_1x32:
+            # As the load's shuffle leaves them: 2-D, one block of rows per expert.
+            scales = (
+                (NUM_EXPERTS * 2 * rows, _pad8(FP8_HIDDEN // 32)),
+                (NUM_EXPERTS * FP8_HIDDEN, _pad8(rows // 32)),
+            )
         else:
             scales = (
                 (NUM_EXPERTS, 2 * inter // 128, FP8_HIDDEN // 128),
                 (NUM_EXPERTS, FP8_HIDDEN // 128, inter // 128),
             )
-        self.w13_weight_scale = nn.Parameter(
-            torch.ones(scales[0], device=DEVICE), requires_grad=False
-        )
-        self.w2_weight_scale = nn.Parameter(
-            torch.ones(scales[1], device=DEVICE), requires_grad=False
-        )
+        self.w13_weight_scale = nn.Parameter(scale(scales[0]), requires_grad=False)
+        self.w2_weight_scale = nn.Parameter(scale(scales[1]), requires_grad=False)
         self.layer_quant_config = SimpleNamespace(
             quant_dtype=dtypes.fp8, quant_type=quant_type
         )
@@ -729,6 +741,15 @@ def _fp8_trainer_tensors(seed):
     return tensors
 
 
+def _mxfp8_rows(inter):
+    """An MXFP8 layer's intermediate size, padded as `create_weights` pads it."""
+    return -(-inter // 256) * 256
+
+
+def _pad8(cols):
+    return -(-cols // 8) * 8
+
+
 def _quantize(weight, quant_type):
     return quant_weight_online(
         weight.to(DEVICE).contiguous(),
@@ -742,6 +763,8 @@ def _fp8_reference(tensors, quant_type, *, tp_size=1, tp_rank=0):
     for these weights, worked out without the layer: this rank's rows of w1
     and w3 and columns of w2, each quantized on its own, stacked, then
     shuffled as the load does."""
+    if quant_type == QuantType.per_1x32:
+        return _mxfp8_reference(tensors, tp_size=tp_size, tp_rank=tp_rank)
     weights = dict(tensors)
     rows = FP8_INTERMEDIATE // tp_size
     own = slice(rows * tp_rank, rows * (tp_rank + 1))
@@ -771,6 +794,43 @@ def _fp8_reference(tensors, quant_type, *, tp_size=1, tp_rank=0):
     )
 
 
+def _mxfp8_reference(tensors, *, tp_size=1, tp_rank=0):
+    """The same for MXFP8: each half quantized on its own into a zeroed,
+    padded, row-major expert, then laid out by the load's own transform."""
+    weights = dict(tensors)
+    inter = FP8_INTERMEDIATE // tp_size
+    rows = _mxfp8_rows(inter)
+    own = slice(inter * tp_rank, inter * (tp_rank + 1))
+    u8 = torch.uint8
+    w13 = torch.zeros(NUM_EXPERTS, 2 * rows, FP8_HIDDEN, dtype=u8, device=DEVICE)
+    w13_scale = torch.zeros(
+        NUM_EXPERTS, 2 * rows, FP8_HIDDEN // 32, dtype=u8, device=DEVICE
+    )
+    w2 = torch.zeros(NUM_EXPERTS, FP8_HIDDEN, rows, dtype=u8, device=DEVICE)
+    w2_scale = torch.zeros(NUM_EXPERTS, FP8_HIDDEN, rows // 32, dtype=u8, device=DEVICE)
+    for e in range(NUM_EXPERTS):
+        for half, proj in enumerate(("gate_proj", "up_proj")):
+            q, s = _quantize(
+                weights[f"layers.0.mlp.experts.{e}.{proj}.weight"][own],
+                QuantType.per_1x32,
+            )
+            w13[e, half * rows : half * rows + inter] = q.view(u8)
+            w13_scale[e, half * rows : half * rows + inter] = s.view(u8)
+        q, s = _quantize(
+            weights[f"layers.0.mlp.experts.{e}.down_proj.weight"][:, own],
+            QuantType.per_1x32,
+        )
+        w2[e, :, :inter] = q.view(u8)
+        w2_scale[e, :, : inter // 32] = s.view(u8)
+    w13, w13_scale = mxfp8_expert_layout(
+        w13.view(dtypes.fp8), w13_scale.view(dtypes.fp8_e8m0), NUM_EXPERTS, True
+    )
+    w2, w2_scale = mxfp8_expert_layout(
+        w2.view(dtypes.fp8), w2_scale.view(dtypes.fp8_e8m0), NUM_EXPERTS, False
+    )
+    return w13, w13_scale, w2, w2_scale
+
+
 def _fp8_sync_target(quant_type, **tp):
     """A layer holding some other FP8 weights, through the post-load shuffle."""
     moe = _Fp8FusedMoEDouble(quant_type, **tp)
@@ -779,16 +839,19 @@ def _fp8_sync_target(quant_type, **tp):
         (moe.w13_weight, moe.w13_weight_scale, moe.w2_weight, moe.w2_weight_scale),
         old,
     ):
-        param.data.copy_(value)
+        param.data.view(torch.uint8).copy_(value.view(torch.uint8))
     return moe
 
 
 def _fp8_state(moe):
-    return (
-        moe.w13_weight.data.view(torch.uint8),
-        moe.w13_weight_scale.data,
-        moe.w2_weight.data.view(torch.uint8),
-        moe.w2_weight_scale.data,
+    return tuple(
+        t.data.view(torch.uint8) if t.element_size() == 1 else t.data
+        for t in (
+            moe.w13_weight,
+            moe.w13_weight_scale,
+            moe.w2_weight,
+            moe.w2_weight_scale,
+        )
     )
 
 
@@ -803,6 +866,9 @@ _FP8_CASES = [
     pytest.param(QuantType.per_Token, {}, id="per_Token"),
     pytest.param(QuantType.per_1x128, {"tp_size": 2, "tp_rank": 1}, id="per_1x128-tp2"),
     pytest.param(QuantType.per_Token, {"tp_size": 2, "tp_rank": 1}, id="per_Token-tp2"),
+    pytest.param(QuantType.per_1x32, {}, id="mxfp8"),
+    # A rank's 128 intermediate rows padded to 256, as create_weights pads them.
+    pytest.param(QuantType.per_1x32, {"tp_size": 2, "tp_rank": 1}, id="mxfp8-tp2"),
 ]
 
 
@@ -820,7 +886,7 @@ def test_an_fp8_sync_matches_a_fresh_online_quantization(quant_type, tp):
     _assert_matches(moe, _fp8_reference(tensors, quant_type, **tp))
 
 
-@pytest.mark.parametrize("quant_type, tp", _FP8_CASES[:2])
+@pytest.mark.parametrize("quant_type, tp", [*_FP8_CASES[:2], _FP8_CASES[4]])
 def test_two_fp8_syncs_both_land_in_the_same_buffers(quant_type, tp):
     moe = _fp8_sync_target(quant_type, **tp)
     runner = _Runner(_ModelDouble(moe))
@@ -834,7 +900,7 @@ def test_two_fp8_syncs_both_land_in_the_same_buffers(quant_type, tp):
     assert [t.data_ptr() for t in _fp8_state(moe)] == before
 
 
-@pytest.mark.parametrize("quant_type, tp", _FP8_CASES)
+@pytest.mark.parametrize("quant_type, tp", _FP8_CASES[:5])
 def test_fused_fp8_tensors_land_where_the_per_expert_ones_do(quant_type, tp):
     """A fused tensor is this rank's shard: under TP2, its rows of gate and of
     up, and its columns of down, which a layer that scales w2 within each
@@ -909,9 +975,9 @@ def test_a_layer_whose_w2_scales_span_tp_is_refused_before_any_write():
     assert all(torch.equal(a, b) for a, b in zip(_fp8_state(moe), before))
 
 
-def test_an_mxfp8_layer_is_still_refused():
-    """Gate/up-interleaved weights with shuffled E8M0 scales: not a layout a
-    sync rewrites one shard at a time."""
+def test_an_mxfp8_layer_without_per_expert_scales_is_refused():
+    """Relaying out one expert needs its shuffled scales to be a block of rows
+    of their own; scales held any other way are refused, not miswritten."""
     moe = _Fp8FusedMoEDouble(QuantType.per_1x128)
     moe.quant_method = _fp8_method(QuantType.per_1x32)
     before = _expert_bytes(moe)

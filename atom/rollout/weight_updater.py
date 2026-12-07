@@ -811,7 +811,11 @@ class WeightUpdaterMixin(ReloadPolicyMixin):
                     # catch mid-flight: a half-permuted expert reads as
                     # plausible garbage.
                     self._await_readers_of(buffer)
-                    shuffle_expert_slices(buffer, complete)
+                    relayout = getattr(module, "relayout_synced_experts", None)
+                    if callable(relayout):
+                        relayout(param_name, complete)
+                    else:
+                        shuffle_expert_slices(buffer, complete)
                     experts += len(complete)
                     buffers += 1
                 settled.append((module, param_name))
@@ -1312,12 +1316,13 @@ class WeightUpdaterMixin(ReloadPolicyMixin):
                 for expert, shards in arrived.items()
                 if _EXPERT_BUFFER_SHARDS[param_name] <= shards
             ]
-            relaid.append((params, complete))
+            relaid.append((params, complete, range(buffer.shape[0])))
         self._finalize_expert_weight_sync()
-        for params, experts in relaid:
+        for params, experts, every_expert in relaid:
+            # By the buffer's experts: an MXFP8 scale is (experts * rows, ...).
             for param in params:
                 for expert in experts:
-                    self._sync.credit_part(param, expert, range(param.shape[0]))
+                    self._sync.credit_part(param, expert, every_expert)
 
     def _complete_sync(self, require_full: bool, clear_kv_cache: bool = True) -> None:
         """Finish this rank's part of the open sync.
@@ -1584,6 +1589,9 @@ class WeightUpdaterMixin(ReloadPolicyMixin):
                 prepare=copy,
             )
         finally:
+            # The caller writes its next bucket into this buffer as soon as every
+            # rank has returned, and the copies out of it are asynchronous.
+            _synchronize(self.device)
             # The mapping is held for the whole sync, and released at its end.
             if is_last:
                 self._ipc_buffer = None

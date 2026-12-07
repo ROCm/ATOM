@@ -210,6 +210,43 @@ def _is_fp8_group32(quant_type, quant_dtype) -> bool:
     return _is_per_1x32(quant_type) and quant_dtype == dtypes.fp8
 
 
+def _settle_native_group32(layer) -> None:
+    """The load-time layout of a native group32 weight.
+
+    It keeps its compact scales, and its bytes too unless it is one the
+    preshuffled group32 GEMM reads; with `runs_bf16` it becomes a BF16 weight
+    without scales.
+    """
+    if layer.runs_bf16:
+        # No group32 FP8 GEMM here: a BF16 weight, never shuffled.
+        if layer.weight.numel() and layer.weight.dtype == torch.float8_e4m3fn:
+            layer.weight = atom_parameter(
+                dequantize_fp8_weight(
+                    layer.weight.data,
+                    layer.weight_scale.data,
+                    group_rows=layer.native_a8_group_rows,
+                )
+            )
+            # A fresh Parameter: weight_loader() reads this off it.
+            layer.weight.weight_loader_process = layer.weight_loader_process
+            layer.weight_scale = None
+        return
+    if layer.weight.numel() and weight_is_stored_preshuffled(
+        layer.quant_type,
+        layer.params_dtype,
+        needs_preshuffled_weight=getattr(layer, "needs_preshuffled_weight", False),
+        native_group_rows=layer.native_a8_group_rows,
+    ):
+        shuffle_weights(layer.weight)
+        if layer.native_a8_group_rows == 1:
+            # Needs aiter with ROCm/aiter#8084.
+            from aiter.ops.shuffle import shuffle_mxfp8_bpreshuffle_scale
+
+            layer.weight_scale.data = shuffle_mxfp8_bpreshuffle_scale(
+                layer.weight_scale.data
+            )
+
+
 def fp8_group32_k_pad_align(quant_config, prefix: str) -> int | None:
     """K step an MLP pair pads its intermediate to where its down projection
     (``prefix``) is a native 32x32 group32 FP8 linear that the load holds
@@ -1425,46 +1462,22 @@ class LinearBase(nn.Module):
         shuffled and its N left unpadded, with the RuntimeError that exists to
         catch exactly that skipped along with the padding.
         """
-        # A native group32 weight keeps its compact scales, and its bytes too
-        # unless it is one the preshuffled group32 GEMM reads; with
-        # `runs_bf16` it becomes a BF16 weight without scales.
         if self.native_a8_group_rows is not None:
-            if self.runs_bf16:
-                # No group32 FP8 GEMM here: a BF16 weight, never shuffled.
-                if self.weight.numel() and self.weight.dtype == torch.float8_e4m3fn:
-                    self.weight = atom_parameter(
-                        dequantize_fp8_weight(
-                            self.weight.data,
-                            self.weight_scale.data,
-                            group_rows=self.native_a8_group_rows,
-                        )
-                    )
-                    # A fresh Parameter: weight_loader() reads this off it.
-                    self.weight.weight_loader_process = self.weight_loader_process
-                    self.weight_scale = None
-                return
-            if self.weight.numel() and weight_is_stored_preshuffled(
-                self.quant_type,
-                self.params_dtype,
-                needs_preshuffled_weight=getattr(
-                    self, "needs_preshuffled_weight", False
-                ),
-                native_group_rows=self.native_a8_group_rows,
-            ):
-                shuffle_weights(self.weight)
-                if self.native_a8_group_rows == 1:
-                    # Needs aiter with ROCm/aiter#8084.
-                    from aiter.ops.shuffle import shuffle_mxfp8_bpreshuffle_scale
-
-                    self.weight_scale.data = shuffle_mxfp8_bpreshuffle_scale(
-                        self.weight_scale.data
-                    )
+            _settle_native_group32(self)
             return
         if self.weight.numel() == 0:
             return
         # Re-quantize before process_weights if online quantization is enabled
         if self.quant_config is not None and self.quant_config.online_quant:
             self.online_quantize_weight()
+            if _is_fp8_group32(self.quant_type, self.params_dtype):
+                # Online MXFP8 is a native 1x32 FP8 weight: E8M0 scales of shape
+                # (N, K // 32), laid out and read by the group32 FP8 GEMM. The
+                # generic per_1x32 path below is MXFP4's (gemm_a4w4).
+                self.native_a8_group_rows = 1
+                self.runs_bf16 = native_group32_runs_bf16()
+                _settle_native_group32(self)
+                return
         if self.params_dtype == NVFP4_DTYPE:
             raise RuntimeError(
                 f"{self.prefix}: NVFP4 weights were not converted to MXFP4 by "
