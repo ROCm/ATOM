@@ -242,15 +242,19 @@ echo "[sandbox bounds]"
 # open one this is red.
 shown "every bound of an agent's sandbox is enforced" bash "$S/_bounds_test.sh" "$S"
 
-echo "[sandbox network]"
-# Every agent's sandbox reaches its exits and nothing else: a replay's the model
-# endpoint, a live review's that and api.github.com:443 (over TLS); from either, not
-# github.com, not GitHub's storage hosts, not another service on the host's loopback, not
-# an abstract UNIX socket of the host's. Real sandboxes, a stub model on the host; on a
-# runner that cannot open one this is red. The filesystem the cgroups are on is said
-# first, so the log shows on what these ran.
-echo "  cgroup filesystem: $(stat -fc %T /sys/fs/cgroup)"
-shown "an agent's sandbox reaches its exits alone, live and replay" bash "$S/_net_test.sh" "$S"
+echo "[agent permissions]"
+# Every agent command (run_panel's finders and verifiers, agent_ping, preflight's) carries
+# agent_args: Claude Code's own permissions, no bypass -- the read-only tools and
+# Edit/Write, MCP denied, dontAsk (a call no rule allows is denied), read access to its
+# own directory and the read trees, and one allow rule, Edit under its own directory.
+# _panel_test.sh's stub agent refuses any other argv, in a real panel.
+_aa() { bash -c ". '$S/_run_lib.sh'; agent_args /w/finder-1 /w/head /w/ci; printf '%s\n' \"\${AGENT_ARGS[@]}\""; }
+t "an agent's argv: read-only tools, dontAsk, Edit under its own directory alone" "$(_aa)" \
+  "$(printf '%s\n' --tools Read,Grep,Glob,Edit,Write --disallowedTools 'mcp__*' --permission-mode dontAsk \
+       --add-dir /w/finder-1 /w/head /w/ci --allowedTools 'Edit(//w/finder-1/**)' -p)"
+t "no agent command bypasses permissions" \
+  "$(grep -c -e --dangerously-skip-permissions -e bypassPermissions "$S/_run_lib.sh" "$S/run_one.sh" "$S/preflight.sh" "$S/_sandbox.sh")" \
+  "$(printf '%s:0\n' "$S/_run_lib.sh" "$S/run_one.sh" "$S/preflight.sh" "$S/_sandbox.sh")"
 
 echo "[run lifetime]"
 # A run's lifetime is its units', by the user manager (_run.sh): a run SIGKILLed between
@@ -568,25 +572,19 @@ t "preflight shows a refusal whole, and counts it" "$(_pf_gate "$(_stand_in "$_F
 t "and says so when check_prompts prints nothing" "$(_pf_gate "$(_stand_in 'raise SystemExit(7)')")" \
   "$(printf '  ❌ check_prompts.py refused (exit 7); what it said:\n\nok=0 bad=1')"
 
-# The model endpoint is configuration only when it is not Claude Code's default: with
-# ANTHROPIC_BASE_URL unset the exit is api.anthropic.com:443, set it follows it. The
-# credential is one of _sandbox.sh's AGENT_CREDENTIALS, each enough alone; none set is
-# red. Nothing here asks the model: the agent's own answer is preflight's sandbox line.
+# The credential is one of _sandbox.sh's AGENT_CREDENTIALS, each enough alone; none set
+# is red. Nothing here asks the model: the agent's own answer is preflight's sandbox line.
 _pf_model() {  # [NAME=value...] -> preflight --model's lines, then its exit code
   env -u ANTHROPIC_BASE_URL -u ANTHROPIC_API_KEY -u ANTHROPIC_AUTH_TOKEN -u CLAUDE_CODE_OAUTH_TOKEN \
     ATOM_REVIEW_AGENT=true "$@" bash "$S/preflight.sh" --model 2>&1 | sed 's/ — .*//'; echo "rc=${PIPESTATUS[0]}"
 }
-_pf_lines() {  # <credential line mark> <exit> <rc>
-  printf '  ✅ ATOM_REVIEW_AGENT runnable (true)\n  %s an agent credential is set (one of ANTHROPIC_API_KEY ANTHROPIC_AUTH_TOKEN CLAUDE_CODE_OAUTH_TOKEN)\n  ✅ the agents'"'"' exits: the model endpoint (%s) and api.github.com:443\nrc=%s' "$@"
+_pf_lines() {  # <credential line mark> <rc>
+  printf '  ✅ ATOM_REVIEW_AGENT runnable (true)\n  %s an agent credential is set (one of ANTHROPIC_API_KEY ANTHROPIC_AUTH_TOKEN CLAUDE_CODE_OAUTH_TOKEN)\nrc=%s' "$@"
 }
 for _cred in ANTHROPIC_API_KEY ANTHROPIC_AUTH_TOKEN CLAUDE_CODE_OAUTH_TOKEN; do
-  t "preflight's model lines are green with $_cred alone and ANTHROPIC_BASE_URL unset" \
-    "$(_pf_model "$_cred=x")" "$(_pf_lines ✅ 'api.anthropic.com:443, the Claude Code default' 0)"
+  t "preflight's model lines are green with $_cred alone" "$(_pf_model "$_cred=x")" "$(_pf_lines ✅ 0)"
 done
-t "set, the exit follows it" "$(_pf_model CLAUDE_CODE_OAUTH_TOKEN=x ANTHROPIC_BASE_URL=http://127.0.0.1:9)" \
-  "$(_pf_lines ✅ http://127.0.0.1:9 0)"
-t "no credential variable set is red" "$(_pf_model ANTHROPIC_FOUNDRY_API_KEY=x)" \
-  "$(_pf_lines ❌ 'api.anthropic.com:443, the Claude Code default' 1)"
+t "no credential variable set is red" "$(_pf_model ANTHROPIC_FOUNDRY_API_KEY=x)" "$(_pf_lines ❌ 1)"
 
 # The pollution case needs REAL skill prose, not a one-line stand-in: a synthetic hunk
 # trips no family and the test passes with the filter removed -- it did, until this was

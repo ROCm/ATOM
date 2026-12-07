@@ -3,11 +3,10 @@
 # Copyright (c) 2026 ATOM Project Contributors
 """The head's CI evidence, fetched by the runner, outside every agent's sandbox (K5).
 
-An agent's sandbox reaches GitHub at api.github.com:443 alone (_sandbox_net.py). An
-Actions artifact (the JUnit report K5 reads) and a job's log are not served there: the
-API answers 302 to a signed URL on a storage host of its own (blob.core.windows.net,
-a name that rotates). So fetch.sh (ci_evidence, _fetch_lib.sh) fetches them here, with
-the runner's gh, into $WORK/ci/, which every agent's sandbox binds read-only (_run_lib.sh
+An agent has no tool that reaches GitHub (_run_lib.sh agent_args). So fetch.sh
+(ci_evidence, _fetch_lib.sh) fetches the evidence K5 reads -- an Actions artifact (the
+JUnit report) and a job's log, which the API answers with a 302 to a signed URL on a
+storage host of its own -- here, with the runner's gh, into $WORK/ci/, which every agent's sandbox binds read-only (_run_lib.sh
 READ_TREES), and the agents read that:
 
 - the runs GitHub lists for the head (`actions/runs?head_sha=`, every page);

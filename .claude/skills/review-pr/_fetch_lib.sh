@@ -194,8 +194,8 @@ pr_file_list() {
 
 # The head's CI evidence into $WORK/ci/, read-only, with ci/manifest.json saying what is
 # there and what is not (_ci.py): the runs at the head, K5's JUnit report and each failed
-# job's log, bounded, a replay's as of its cutoff. The agents' sandbox reaches no host
-# these are served from (_sandbox_net.py), so the runner fetches them here. It never
+# job's log, bounded, a replay's as of its cutoff. The agents have no tool that reaches
+# GitHub (_run_lib.sh agent_args), so the runner fetches them here. It never
 # fails the review: what GitHub did not give is in the manifest, and a fetch that wrote
 # none says so here.
 ci_evidence() {  # reads WORK SKILLS_ROOT REPO HEAD_SHA

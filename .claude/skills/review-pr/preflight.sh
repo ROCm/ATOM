@@ -4,7 +4,7 @@
 # on trigger. Fix any red per its hint. Read-only, changes nothing.
 #   bash .claude/skills/review-pr/preflight.sh
 #   bash .claude/skills/review-pr/preflight.sh --runtime   # the [runtime] checks alone
-#   bash .claude/skills/review-pr/preflight.sh --model     # the agent, its credential, its exits
+#   bash .claude/skills/review-pr/preflight.sh --model     # the agent and its credential
 # Run it as the same user the runner runs as, with the runner's .env loaded.
 set -uo pipefail
 S="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"   # the review-pr skill dir
@@ -30,19 +30,14 @@ runtime_checks() {
       "fetch.sh reads the PR's reviews with gh api graphql --paginate --slurp: install a gh that has --slurp (RUNNER-SETUP.md)"
 }
 # One mode: the agent ATOM_REVIEW_AGENT names (default `claude`, _run_lib.sh) talks to the
-# model endpoint, which with api.github.com is all its sandbox reaches: the endpoint
-# ANTHROPIC_BASE_URL names when the runner sets it, else Claude Code's default,
-# api.anthropic.com (RUNNER-SETUP.md section 2), with the credential variable the runner
-# sets (AGENT_CREDENTIALS). Whether the model answers is the agent's own one-word answer
-# in its sandbox, below ([agent sandbox], agent_ping); the exits line leaves a live
-# review's exits in SBX_EXITS for those lines.
+# model endpoint ANTHROPIC_BASE_URL names when the runner sets it, else Claude Code's
+# default, api.anthropic.com (RUNNER-SETUP.md section 2), with the credential variable the
+# runner sets (AGENT_CREDENTIALS). Whether the model answers is the agent's own one-word
+# answer in its sandbox, below ([agent sandbox], agent_ping).
 model_checks() {
   chk "ATOM_REVIEW_AGENT runnable ($ATOM_REVIEW_AGENT)" "[ -x '$ATOM_REVIEW_AGENT' ] || command -v '$ATOM_REVIEW_AGENT'" "ATOM_REVIEW_AGENT is not executable / not on PATH: set it in the runner's .env (RUNNER-SETUP.md section 2)"
   chk "an agent credential is set (one of $AGENT_CREDENTIALS)" 'agent_credential' \
       "set one of $AGENT_CREDENTIALS in the runner's .env (claude setup-token gives CLAUDE_CODE_OAUTH_TOKEN); a login under ~/.claude is not seen in the sandbox (RUNNER-SETUP.md section 2)"
-  chk "the agents' exits: the model endpoint (${ANTHROPIC_BASE_URL:-api.anthropic.com:443, the Claude Code default}) and api.github.com:443" \
-      'sandbox_exits live' \
-      "ANTHROPIC_BASE_URL must be an http(s) URL naming a host name or a loopback address: the sandbox points that name at its own relay, which a bare non-loopback address cannot be (RUNNER-SETUP.md 'Agent sandbox')"
 }
 # The machine variables a review needs from the runner's .env (RUNNER-SETUP.md section
 # 2): the one list of them. check_prompts.py checks each .env block there names each.
@@ -70,7 +65,7 @@ fi
 echo "=== atom-review-bot runner preflight (user=$(whoami)) ==="
 
 echo "[skill scripts present]"
-for s in fetch.sh _fetch_lib.sh _ci.py triage.py _scope.py render.sh run_one.sh _run.sh _run_lib.sh _collect.py _publish.py _notify.py _panel.py _atom_triage.py _asof.py _sandbox.sh _sandbox_run.py _sandbox_net.py; do
+for s in fetch.sh _fetch_lib.sh _ci.py triage.py _scope.py render.sh run_one.sh _run.sh _run_lib.sh _collect.py _publish.py _notify.py _panel.py _atom_triage.py _asof.py _sandbox.sh _sandbox_run.py; do
   chk "$s present" "[ -f '$S/$s' ]" "missing $S/$s"
 done
 
@@ -105,8 +100,8 @@ echo "[agent sandbox]"
 # sandbox its cgroup does not bound (_sandbox_run.py), so a box that fails any line here
 # runs no review at all (RUNNER-SETUP.md 'Agent sandbox'). After bwrap, the lines the
 # bound needs -- cgroup v2, a user manager, linger -- each checked the way RUNNER-SETUP.md
-# says to check it by hand; then one is built with the exits model_checks left in
-# SBX_EXITS, as run_one does -- which is where memory and pids delegated to the
+# says to check it by hand; then one is built as run_one does -- which is where memory
+# and pids delegated to the
 # user manager is shown, by _sandbox_run.py reading its own scope's limits back -- and
 # each configured agent started inside it: an agent installed or configured outside the
 # system directories needs ATOM_SANDBOX_RO. selftest.sh above showed each bound enforced.
@@ -127,8 +122,8 @@ chk "linger is on for $(id -un) (/var/lib/systemd/linger/$(id -un))" \
 sandbox_sweep
 _sbx_dir=$(mktemp -d)
 if sandbox_env; then
-  # A live review's exits (model_checks, SBX_EXITS): the sandbox below binds their relays.
   sandbox_argv "$_sbx_dir" "$(git -C "$S" rev-parse --show-toplevel)" "$ATOM_MODEL_PROBE_TIMEOUT"
+  agent_args "$_sbx_dir"
   chk "a bounded sandbox opens (its cgroup scope, with memory and pids delegated; user, pid and mount namespaces)" 'sandbox_ok true' \
       "run the SBX line of _sandbox.sh by hand to see why: the cgroup line above, the user manager not delegated memory and pids (systemd 249 or later delegates both to user@.service by default; an older one, or a drop-in without Delegate=memory pids, does not), a systemd older than 253 (no OOMPolicy for a scope: memory.oom.group stays 0), systemd-run, unshare (unprivileged user namespaces: kernel.unprivileged_userns_clone=1; AppArmor's apparmor_restrict_unprivileged_userns=0; a container needs a seccomp profile that permits them), or bwrap (a path in ATOM_SANDBOX_RO that does not exist)"
   for _a in "$ATOM_REVIEW_AGENT" ${ATOM_REVIEW_REFUTER_AGENT:+"$ATOM_REVIEW_REFUTER_AGENT"}; do

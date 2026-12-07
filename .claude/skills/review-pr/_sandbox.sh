@@ -6,9 +6,9 @@
 # run_panel runs each finder and verifier in one, and so by run_one.sh and preflight.sh,
 # which proves it can be set up.
 #
-# Why: the agents read untrusted PR content and run with --dangerously-skip-permissions,
-# so a prompt-injected or erring agent may try anything a shell can. What an agent can
-# reach decides what it can forge, so the reach is fixed here, not asked of the agent.
+# Why: the agents read untrusted PR content. Claude Code's own permissions give each
+# agent read-only tools and a write to its own directory alone (_run_lib.sh agent_args);
+# the sandbox bounds what the agent process itself can reach, whatever Claude Code does.
 # One bubblewrap (bwrap) sandbox per agent, with:
 #   - the system directories read-only (/usr /bin /sbin /lib* /etc), and nothing else of
 #     the host but what is bound below; /tmp and $HOME private and empty, so
@@ -26,12 +26,11 @@
 #   - an environment of named variables only (sandbox_env): the agent's credential
 #     (AGENT_CREDENTIALS, the variables Claude Code reads one from), the endpoint and
 #     model it is pointed at (AGENT_ENDPOINT_VARS) and the CLAUDE_ switch run_one.sh
-#     sets, locale and PATH; no other credential (another provider's key, a cloud's),
-#     and no proxy (nothing but the relays to reach). Its home is empty, so Claude
+#     sets, locale and PATH; no other credential (another provider's key, a cloud's).
+#     Its home is empty, so Claude
 #     Code's own login files (~/.claude) are not there: a credential variable is the
-#     only way the agent authenticates. No GH_TOKEN, GITHUB_*, ACTIONS_*, ATOM_BOT_*, GH_CONFIG_DIR: nothing names a
-#     credential or where one is (run_one.sh adds one, a live review's read-only job
-#     token; never a replay's);
+#     only way the agent authenticates. No GH_TOKEN, GITHUB_*, ACTIONS_*, ATOM_BOT_*,
+#     GH_CONFIG_DIR: nothing names a GitHub credential or where one is;
 #   - its own cgroup v2 scope (systemd-run --user --scope): memory, the tmpfs's pages
 #     included, at most ATOM_SANDBOX_MEMORY bytes, and at most ATOM_SANDBOX_TASKS tasks,
 #     for the whole sandbox and whatever it starts, however detached, and no swap.
@@ -60,21 +59,13 @@
 #     its name (sandbox_end). No sandbox is built outside a run. The parent chain --
 #     _sandbox_run.py dies with the shell that launched it, bwrap with it -- is the
 #     first line only (_sandbox_run.py step 0);
-#   - the network: every agent's is a namespace of its own (_sandbox_run.py), a loopback
-#     and nothing else -- no route, no resolver but the /etc/hosts written for it, none
-#     of the host's abstract UNIX sockets -- whose only ways out, SBX_EXITS
-#     (sandbox_exits), are _sandbox_run.py's relays (_sandbox_net.py): to the model
-#     endpoint (the one ANTHROPIC_BASE_URL names, else Claude Code's default,
-#     api.anthropic.com:443) and, live, to api.github.com:443 (PR state, K1).
-#     The CI evidence GitHub serves from other hosts, fetch.sh fetched before (_ci.py,
-#     WORK/ci). Every other host, the host's loopback and the storage hosts GitHub
-#     redirects to included, is out of reach (_net_test.sh).
 #   - what happened to it in an outcome record, SBX_STATUS, outside its reach: whether the
 #     agent ran, and its exit code, timed out, or was killed (_sandbox_run.py, read with
 #     sandbox_outcome); its exit code says none of it.
-# What it does not cover: a live review's agents can reach api.github.com (anonymously,
-# or with that job token), and every agent the model endpoint; every agent can read its
-# own credential (the variable above), which it needs.
+# What it does not cover: the network, which the agent shares with the host (--share-net)
+# to reach its model endpoint; the agent has no tool that opens a connection
+# (_run_lib.sh agent_args). Every agent can read its own credential (the variable
+# above), which it needs.
 
 _SBX_HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
@@ -122,11 +113,7 @@ agent_credential() {
 # The argv that runs a command in an agent's sandbox: SBX, and its outcome record,
 # SBX_STATUS (<own dir>.status/outcome.json: a directory beside it, so no copy of the
 # run's top-level files takes it, never in the sandbox). Append
-# the command to SBX. The sandbox's network is a namespace of _sandbox_run.py's holding
-# a loopback alone, its only ways out relays to SBX_EXITS (sandbox_exits; unset, `[]`:
-# none), and its only resolver the /etc/hosts _sandbox_run.py writes for those
-# (_sandbox_net.py). bwrap shares that namespace (--share-net); nothing here shares the
-# host's. SBX is run by the shell that built it: _sandbox_run.py goes no further unless
+# the command to SBX. SBX is run by the shell that built it: _sandbox_run.py goes no further unless
 # that shell ($BASHPID here) is its parent (run_agent's subshell execs it, so it is).
 sandbox_argv() {  # <own dir> <agent root> <seconds> [<read-only tree>...]
   local own="$1" root="$2" secs="$3" p
@@ -149,11 +136,9 @@ sandbox_argv() {  # <own dir> <agent root> <seconds> [<read-only tree>...]
        env -i "${SBX_ENV[@]}"
        unshare --user --map-root-user --mount --propagation private --
        python3 -I "$_SBX_HERE/_sandbox_run.py" "$BASHPID" "$SBX_STATUS" "$secs" "$mem" "$tasks"
-       "${ATOM_SANDBOX_FS:-2147483648}" "$own" "${SBX_EXITS:-[]}" --
+       "${ATOM_SANDBOX_FS:-2147483648}" "$own" --
        bwrap --unshare-all --share-net --die-with-parent --new-session --cap-drop ALL)
   for p in /usr /bin /sbin /lib /lib32 /lib64 /etc; do SBX+=(--ro-bind-try "$p" "$p"); done
-  # _sandbox_run.py writes it into the agent's filesystem before bwrap runs.
-  SBX+=(--ro-bind "$own.fs/net/hosts" /etc/hosts)
   SBX+=(--proc /proc --dev /dev --bind "$own.fs/tmp" /tmp --bind "$own.fs/home" "$HOME")
   for p in ${ATOM_SANDBOX_RO:-}; do SBX+=(--ro-bind "$p" "$p"); done
   SBX+=(--ro-bind "$root" "$root")
@@ -233,13 +218,4 @@ sandbox_ok() {  # <command...>
   "${SBX[@]}" "$@" || true
   sandbox_end "$SBX_UNIT"
   [ "$(sandbox_outcome "$SBX_STATUS")" = agent:0 ]
-}
-
-# SBX_EXITS, the ways out of a <mode>'s sandboxes (_sandbox_net.py exits, JSON): the
-# model endpoint ANTHROPIC_BASE_URL names, as urllib.parse reads the URL (unset: Claude
-# Code's default, api.anthropic.com:443), and for a live review api.github.com:443.
-# Fails, saying why, when the URL is not an http(s) URL or names an address no name can
-# point at the sandbox's loopback.
-sandbox_exits() {  # live|replay
-  SBX_EXITS=$(python3 -I "$_SBX_HERE/_sandbox_net.py" exits "$1" "${ANTHROPIC_BASE_URL:-}")
 }

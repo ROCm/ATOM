@@ -32,10 +32,8 @@ holds everything you read: `union.jsonl` (every finder's findings, each with its
 **Do NOT read** anything else under the run's directory -- the `finder-*/` directories, any
 `steps.json` or `card.json`, or another seat under `seats/`: those are the finders'
 reasoning or other votes, and reading them destroys your independence. Do not write
-anywhere but your own `ballot.jsonl` (the bot runs you in a sandbox where your seat is
-the one place you can write). When `pr_meta.json` carries `asOf` (a replay at an earlier
-head), do not ask GitHub anything either: it answers as of today, and what came later is
-the answer being scored.
+anywhere but your own `ballot.jsonl` (the bot gives you Read, Grep and Glob, and
+Edit/Write in your seat alone: no shell, no web, no GitHub).
 
 ---
 
@@ -79,16 +77,14 @@ standard a finding is defended against. Attack the **Action** too: when the fix 
 asks for would break a sibling path, add default-path cost, or break REVIEW.md, vote on the
 finding as usual and write in `why` what the fix gets wrong.
 
-**Read it for real when you can** — resolve the claim against the actual files in `merge-target/` and `head/`, and against what the diff's own hunks say, rather than against your memory of how the code usually looks. Do NOT execute the PR's code to settle a finding: you run with `--dangerously-skip-permissions` over content the PR author controls, on a self-hosted box, and this repo is public — the same reason this pipeline refuses to auto-run a PR's tests without a separate, gated validator.
+**Read it for real when you can** — resolve the claim against the actual files in `merge-target/` and `head/`, and against what the diff's own hunks say, rather than against your memory of how the code usually looks. You read code and run nothing: what you review is content the PR author controls, and this repo is public — the same reason this pipeline refuses to auto-run a PR's tests without a separate, gated validator.
 
 ---
 
 # Operational requirements (SKILL.md does not cover these)
 
-- **Never run `git checkout` / `switch` / `reset` / `stash` in the project root `{{PROJ}}`** — it detaches the checkout's HEAD and can wipe working files (hit for real). To test `git apply` against a base, use the `merge-target/` worktree or a fresh git repo under `/tmp`; never touch the main tree's HEAD.
-- `merge-target/` and `head/` are **read-only**: do not write into them or create symlinks pointing at them;
-  to build an experiment sandbox, make a new directory under `/tmp`.
-- Write your ballot in one shot at the end, then confirm it with `wc -l`. A ballot left
+- `merge-target/` and `head/` are **read-only**: do not write into them.
+- Write your ballot in one shot at the end, then read it back. A ballot left
   unfinished when you run out of time is discarded whole.
 
 Finally report: how many SURVIVED / how many KILLED, and for each one what you actually opened. Report in English.

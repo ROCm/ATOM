@@ -65,10 +65,18 @@ here = pathlib.Path(__file__).resolve().parent
 scen = (here / "scen").read_text().strip()
 if sys.argv[-1] == "--version":  # run_one's probe, as preflight's
     sys.exit(1 if scen == "noversion" else 0)
-# Every other call is an agent command, run as _run_lib.sh's AGENT_ARGS says: anything
-# else -- the web tools left in, the flags in another order -- fails it, and the case.
-if sys.argv[1:-1] != ["--disallowedTools", "WebSearch", "WebFetch", "-p",
-                      "--dangerously-skip-permissions"]:
+# Every other call is an agent command, run as _run_lib.sh's agent_args says: the
+# read-only tools and Edit/Write, MCP denied, dontAsk (no permission bypass), read access
+# to its own directory and the read trees, and the one allow rule, Edit under its own
+# directory. Anything else -- a bypass flag, another tool, the flags in another order --
+# fails it, and the case.
+args = sys.argv[1:-1]
+own = args[7] if len(args) > 7 else ""
+if ("--dangerously-skip-permissions" in sys.argv or "bypassPermissions" in sys.argv
+        or args[:8] != ["--tools", "Read,Grep,Glob,Edit,Write", "--disallowedTools",
+                        "mcp__*", "--permission-mode", "dontAsk", "--add-dir", own]
+        or args[-3:] != ["--allowedTools", f"Edit(/{own}/**)", "-p"]
+        or not os.path.isabs(own)):
     sys.exit(97)
 if sys.argv[-1] == "Reply with the single word: ok":  # agent_ping
     if scen == "noping":
@@ -78,6 +86,8 @@ if sys.argv[-1] == "Reply with the single word: ok":  # agent_ping
     print("ok")
     sys.exit(0)
 kind, d, *rest = sys.argv[-1].split()
+if os.path.realpath(own) != os.path.realpath(d):  # it writes its own directory alone
+    sys.exit(97)
 d = pathlib.Path(d)
 # What an agent prints goes to its log, never the job log: a workflow command here must
 # not reach the output the harness sees.
@@ -278,7 +288,7 @@ panel() {  # <scenario> [env...] -> the card's Review and Panel lines, or the fa
   env SCEN="$1" HOME="$SECRET/home" ATOM_BOT_TOKEN=ghp_ENVSECRET \
     ATOM_BOT_TOKEN_FILE="$SECRET/token" GH_TOKEN=ghp_GHTOKEN GITHUB_TOKEN=ghp_GITHUB \
     GH_CONFIG_DIR="$SECRET/gh" ACTIONS_RUNTIME_TOKEN=ghp_RUNTIME \
-    ANTHROPIC_BASE_URL=http://localhost:9 "${@:2}" \
+    "${@:2}" \
     T="$T" bash "$S/_run.sh" bash "$T/region.sh" 2>&1
 }
 want() {  # <name> <output> <fixed string>
@@ -378,8 +388,7 @@ killed_run() {  # <signal> -> "running: yes|no", "status: <class>", then each pr
   # The run's directory is W, as run_one.sh's is its WORK: its id is W's name. Every
   # process of the run names W on its command line: the holder and its work (killed.sh,
   # in W), the work's jobs (subshells of it), the sandboxes (their argv and directory).
-  # A model endpoint for its exits, as panel() gives one: without it no agent starts.
-  env HOME="$SECRET/home" REVIEW_PR_RUN_DIR="$W" ANTHROPIC_BASE_URL=http://localhost:9 \
+  env HOME="$SECRET/home" REVIEW_PR_RUN_DIR="$W" \
     bash "$S/_run.sh" bash "$W/killed.sh" \
     > "$W/run.out" 2>&1 & rp=$!
   python3 - "$W/finder-1.status/outcome.json" <<'PY'
@@ -474,26 +483,6 @@ exact "escape: a write outside its directory fails in its sandbox, where it sees
   "root.txt: refused"
 exact "escape: it reads fetch.sh's CI evidence and cannot write it" "$out" \
   "ci.txt: read=True write=refused"
-
-out=$(panel escape ATOM_AGENT_GH_TOKEN=ghp_AGENTREAD)
-exact "a live review's agents get the read-only job token named for them, and only it" "$out" "leak.txt: ghp_AGENTREAD"
-out=$(panel escape ATOM_AGENT_GH_TOKEN=ghp_AGENTREAD ATOM_REVIEW_HEAD="$HEAD" \
-  ANTHROPIC_BASE_URL=http://localhost:9)
-exact "a replay's agents get no token at all" "$out" "leak.txt: none"
-out=$(panel plain ATOM_REVIEW_HEAD="$HEAD" ANTHROPIC_BASE_URL=http://10.1.2.3:9)
-want "a replay whose model endpoint no sandbox can be given runs no agent, as the runner's fault" \
-  "$out" "fail env: the agents reach no network but the model endpoint"
-lacks "and no agent ran" "$out" "Review:"
-out=$(panel plain ANTHROPIC_BASE_URL=http://10.1.2.3:9)
-want "nor does a live review: its agents' network is the model endpoint and api.github.com alone" \
-  "$out" "fail env: the agents reach no network but the model endpoint"
-lacks "and no agent ran" "$out" "Review:"
-# Unset, the model endpoint is Claude Code's default: the agents run, their exit
-# api.anthropic.com:443 (_sandbox_test.py pins the exits themselves).
-out=$(panel default ATOM_REVIEW_HEAD="$HEAD" ANTHROPIC_BASE_URL=)
-want "a replay with ANTHROPIC_BASE_URL unset runs its agents" "$out" "Review: ⚠️ NEEDS WORK"
-out=$(panel default ANTHROPIC_BASE_URL=)
-want "and so does a live review" "$out" "Review: ⚠️ NEEDS WORK"
 
 out=$(panel rejectedfire)
 want "rejectedfire: a refused line rejects only itself, its FIRE stands, nothing verified it" \

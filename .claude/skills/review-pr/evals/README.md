@@ -15,13 +15,11 @@ change is scored by hand, before and after.
    change, and keep each card: `ATOM_REVIEW_HEAD=<full sha of head> run_one.sh <PR>`, or
    the same variable before `fetch.sh` in the interactive flow. `fetch.sh` then rebuilds
    the PR as it was at that head (`_asof.py`), and `run_one.sh`'s agents work in a
-   repository holding only that head and the base tip of that time, in sandboxes whose
-   one way out is the model endpoint (`_sandbox.sh` `sandbox_exits replay`,
-   `_sandbox_net.py`; no GitHub, no other host service, `_net_test.sh`), and whose CI
-   evidence (`$WORK/ci/`, `_ci.py`) holds only the runs GitHub updated by the head's
-   time: no GitHub data dated after the head reaches a headless replay. That endpoint is
-   the one `ANTHROPIC_BASE_URL` names, else Claude Code's default (`api.anthropic.com:443`).
-   The interactive flow is not sandboxed: there,
+   repository holding only that head and the base tip of that time, with no tool that
+   reaches GitHub (`_run_lib.sh` `agent_args`: Read, Grep, Glob, and Edit/Write in its
+   own directory), and whose CI evidence (`$WORK/ci/`, `_ci.py`) holds only the runs
+   GitHub updated by the head's time: no GitHub data dated after the head reaches a
+   headless replay. The interactive flow is not sandboxed: there,
    the reviewer's own session can still ask GitHub about today, and only the prompt
    says not to.
 2. A miss is **found** when a finding on the card names the case's `at` file (and line,

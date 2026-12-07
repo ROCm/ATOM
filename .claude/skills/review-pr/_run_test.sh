@@ -234,7 +234,7 @@ check "a command that removes its run's directory and exits 0: exit 0, no env me
 # is left.
 E="$T/e2e"; mkdir -p "$E/repo/skill" "$E/tmp" "$E/ws" "$E/bin"
 git -C "$E/repo" init -q
-for f in run_one.sh _run.sh _sandbox.sh _sandbox_run.py _sandbox_net.py; do ln -s "$S/$f" "$E/repo/skill/$f"; done
+for f in run_one.sh _run.sh _sandbox.sh _sandbox_run.py; do ln -s "$S/$f" "$E/repo/skill/$f"; done
 { printf '. %q\n' "$S/_run_lib.sh"
   echo 'prompt_gate() { :; }; reviewed_stop() { :; }'
   echo 'fetch_work() { W="$REVIEW_PR_RUN_DIR"; echo fetched > "$W/fetch.out"; }'

@@ -209,8 +209,8 @@ This registers as `actions.runner.ROCm-ATOM.<name>.service` once installed (sect
 ## 2. Machine config via the runner `.env` (loaded into every job)
 
 The workflow sets only the run's own values (the review job's `PR`, `COMMENTER` and
-`ATOM_BOT_LOGIN`; the review step's read-only job token as `GH_TOKEN` and
-`ATOM_AGENT_GH_TOKEN`) and no machine fact, so machine-specific config lives in the
+`ATOM_BOT_LOGIN`; the review step's read-only job token as `GH_TOKEN`, which no agent
+is given) and no machine fact, so machine-specific config lives in the
 runner's own `<runner-dir>/.env`, which the runner injects into every job.
 Every block below names each machine variable `preflight.sh --machine-vars` lists, the
 one list of them (preflight checks each is set; check_prompts.py checks each block
@@ -218,18 +218,15 @@ names each). Run a block as the runner's user: `$(id -u)` is that user's uid. Th
 blocks differ only in where the model is; `/srv/atom-runner` stands for `<runner-dir>`.
 
 Every runner sets the agent and its credential; the model endpoint is configuration
-only when it is not Claude Code's default, and the default needs none. The agents'
-sandbox reaches no network but the model endpoint and, live, `api.github.com:443`
-(section 2d):
+only when it is not Claude Code's default, and the default needs none:
 
 - `ATOM_REVIEW_AGENT` — the headless Claude Code entrypoint each finder and verifier
   runs (default `claude` on `PATH`). A runner whose agent needs a wrapper (its own
-  flags) installs that wrapper outside the repo and names it here; the wrapper's agent
-  reaches only the model endpoint below.
+  flags) installs that wrapper outside the repo and names it here.
 - `ATOM_REVIEW_REFUTER_AGENT` — optional: an entrypoint of a **different** model family
   for the verifier seats (`_run_lib.sh` `second_agent`). It must be one
-  executable: the panel appends `_run_lib.sh`'s `AGENT_ARGS` (`--disallowedTools
-  WebSearch WebFetch -p --dangerously-skip-permissions`) after it, so a
+  executable: the panel appends `_run_lib.sh`'s `AGENT_ARGS` (`agent_args`, section
+  2e) after it, so a
   command that needs its own flags first is a one-line wrapper script the runner
   supplies (`exec <cmd> <flags> "$@"`). Unset, every seat is the worker's own family.
 - The agent's credential — one of `ANTHROPIC_API_KEY`, `ANTHROPIC_AUTH_TOKEN` or
@@ -239,10 +236,7 @@ sandbox reaches no network but the model endpoint and, live, `api.github.com:443
   so a login Claude Code keeps under `~/.claude` is not seen there: a runner with none
   of the three set reviews nothing (`env`, in `preflight.sh` and `run_one.sh`).
 - `ANTHROPIC_BASE_URL` — optional, and not needed for Claude Code's default endpoint:
-  the endpoint that agent talks to, as an http(s) URL naming a host name or a loopback
-  address. Unset, the agent talks to Claude Code's default endpoint and the sandbox's
-  model exit is `api.anthropic.com:443` (`_sandbox_net.py` `DEFAULT_MODEL_URL`); set,
-  the exit follows it.
+  the endpoint that agent talks to. Unset, the agent talks to Claude Code's default.
 
 Whether the model answers is asked of the agent itself, either way: before the panel,
 `run_one.sh` runs each agent in its sandbox exactly as the panel runs it, with a
@@ -406,40 +400,39 @@ What an agent can reach, and cannot: it writes only its own directory (and its p
 bytes, and with everything it starts it stays inside its scope's memory and task limits; it reads no bot token, `~/.git-credentials`, gh
 login, runner `.env` or runner credential, and its environment holds only its own
 credential and endpoint variables (`_sandbox.sh` `AGENT_CREDENTIALS`,
-`AGENT_ENDPOINT_VARS`), locale and `PATH` (no proxy) -- plus, in a live review, the run's
-read-only job token (`ATOM_AGENT_GH_TOKEN`) for the PR state K1 reads on
-api.github.com; a replay's agents get none. Its time limit is enforced from outside it, by
+`AGENT_ENDPOINT_VARS`), locale and `PATH`: no GitHub token, live or replay
+(`_sandbox_test.py`, `_panel_test.sh`'s `escape`). Its time limit is enforced from outside it, by
 `_sandbox_run.py` (past it, the sandbox's pid 1 is killed from a namespace no process in
 the sandbox can reach), and nothing it started outlives it: every process is in the sandbox's pid namespace, which the kernel
 empties, killing and reaping each one, before the sandbox returns; and none of them
 had the host's copy of its directory in reach, only the tmpfs copied back after.
 What an agent prints goes to a file under the run's `.sandbox/`, never to the job log,
-where a line could be a workflow command. Every agent, live or replay, has a network
-namespace of its own -- a loopback, no route, no resolver but its own `/etc/hosts`,
-none of the host's abstract UNIX sockets -- whose only ways out are `_sandbox_run.py`'s
-relays (`_sandbox_net.py`) to its exits: the model endpoint (the one
-`ANTHROPIC_BASE_URL` names, else Claude Code's default, `api.anthropic.com:443`) and, for a
-live review, `api.github.com:443` (PR state, K1). Each exit's host name
-points at a loopback address of its own in the sandbox, where its relay listens; TLS
-runs end to end; an exit with no listener bound is `env`. The CI evidence K5 reads
-(the head's runs, the `Pre Checkin` JUnit report, failed jobs' logs) GitHub serves
-from storage hosts no sandbox reaches (`*.blob.core.windows.net`, which rotate):
-`fetch.sh` fetches it before the agents start, bounded, into `$WORK/ci/`, read-only,
-with `ci/manifest.json` saying what is there and what is not (`_ci.py`,
-`_ci_test.py`). `_net_test.sh` shows, from a live and a replay sandbox, each exit
-answering (api.github.com over TLS) and github.com, a storage host, another host
-service, an abstract socket and a proxy out of reach. An agent whose endpoint is
-neither of those -- one a wrapper resolves on its own, or one reachable only through a
-proxy -- reaches no model in its sandbox, and its reviews fail; an `ANTHROPIC_BASE_URL`
-naming a non-loopback address is refused before any agent starts (`env`). `selftest.sh`'s `[sandbox network]` (`_net_test.sh`)
-shows it in a real sandbox.
+where a line could be a workflow command. The sandbox shares the host's network
+(`--share-net`): the agent process reaches its model endpoint directly, and the agent
+has no tool that opens a connection (section 2e). The CI evidence K5 reads (the head's
+runs, the `Pre Checkin` JUnit report, failed jobs' logs) `fetch.sh` fetches before the
+agents start, bounded, into `$WORK/ci/`, read-only, with `ci/manifest.json` saying what
+is there and what is not (`_ci.py`, `_ci_test.py`).
 Every agent can read its own credential variable, which it needs.
 
-A hosted API's exit carries more than the model: the provider runs server-side tools
-on its own side, the web search among them, where the sandbox's network does not reach.
-So every agent command -- each finder and verifier, and the one-word answer above --
-carries `--disallowedTools WebSearch WebFetch` (`_run_lib.sh` `AGENT_ARGS`): no agent
-is offered a tool that reads the web.
+## 2e. Agent permissions (Claude Code's own, no bypass)
+
+The agents read code and write their own output files; nothing else. Every agent
+command -- each finder and verifier, and the one-word answer above -- runs in Claude
+Code's permission system, never past it, with the arguments `_run_lib.sh` `agent_args`
+gives (selftest.sh `[agent permissions]`; `_panel_test.sh`'s stub agent refuses any
+other argv):
+
+| argument | what it does (Claude Code docs) |
+|---|---|
+| `--tools Read,Grep,Glob,Edit,Write` | the only built-in tools the agent has: no `Bash`, `WebFetch`, `WebSearch`, `Agent` or any other ([CLI reference](https://code.claude.com/docs/en/cli-reference), `--tools`; naming `Glob` and `Grep` there is what gives them on Linux: [tools reference](https://code.claude.com/docs/en/tools-reference#glob-tool-behavior)) |
+| `--disallowedTools 'mcp__*'` | removes every MCP tool, which `--tools` does not cover ([CLI reference](https://code.claude.com/docs/en/cli-reference), `--tools` and `--disallowedTools`) |
+| `--permission-mode dontAsk` | every call that would ask is denied; reads in the working directories and calls an allow rule names still run ([permission modes](https://code.claude.com/docs/en/permission-modes#allow-only-pre-approved-tools-with-dontask-mode)). Set explicitly: a `-p` run's own default has changed across versions ([permission modes](https://code.claude.com/docs/en/permission-modes#which-mode-a-session-starts-in)) |
+| `--add-dir <own dir> <read trees>` | its own directory and `head/`, `merge-target/`, `ci/` become working directories, where Read, Grep and Glob need no approval ([permissions](https://code.claude.com/docs/en/permissions#permission-system)); the working directory itself is the repository |
+| `--allowedTools 'Edit(//<own dir>/**)'` | the one allow rule: editing and writing files under its own directory (`Edit` rules apply to every built-in tool that edits files, `//` an absolute path: [permissions](https://code.claude.com/docs/en/permissions), Read and Edit rules). Any other write asks, and so is denied |
+
+The sandbox (section 2d) bounds the agent process whatever Claude Code does; these
+arguments bound what the model can ask it to do.
 
 ## 3. gh auth off the job environment
 

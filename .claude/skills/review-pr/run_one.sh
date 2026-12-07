@@ -7,10 +7,6 @@
 #
 # This is the backend of the atom-bot review workflow, and can also be run by hand.
 #
-# ⚠️ Must run in a plain terminal / the runner, NOT inside an auto-mode Claude session — the
-#    auto-mode classifier blocks a headless sub-agent launched with
-#    --dangerously-skip-permissions as "Create Unsafe Agents". A runner is a plain shell.
-#
 # ⚠️ Cross-family strength: one verifier seat (the default) is the refuter alone --
 #    ATOM_REVIEW_REFUTER_AGENT, else the worker's own family. With more seats they alternate
 #    between a second family and the worker's, so a panel is mixed whenever one exists.
@@ -98,8 +94,8 @@ export CLAUDE_CODE_DISABLE_UNKNOWN_MODEL_WINDOW_ENFORCEMENT=1 IS_SANDBOX=1 PYTHO
 
 # gh's own login may be broken (GraphQL 401 observed) while ~/.git-credentials is fine. If so,
 # hold the token in a PLAIN var and hand it only to fetch.sh and the questions about its
-# quota (_run_lib.sh with_fetch_token) -- never `export` it, or the headless review agent (--dangerously-skip-permissions on untrusted PR content) inherits a
-# GitHub token from its environment. RUNNER-SETUP.md's GH_CONFIG_DIR path avoids needing this.
+# quota (_run_lib.sh with_fetch_token) -- never `export` it, or the headless review agent (reading untrusted PR content)
+# inherits a GitHub token from its environment. RUNNER-SETUP.md's GH_CONFIG_DIR path avoids needing this.
 # The token is the one git itself gives from that store (`git credential fill`,
 # _identity.credential); where git gives none, why goes to the log and gh goes on alone.
 GH_FALLBACK_TOK=""
@@ -109,12 +105,11 @@ fi
 
 # The runner's Claude entrypoint: ATOM_REVIEW_AGENT, whose default _run_lib.sh sets
 # (`claude` on PATH), talking to the endpoint ANTHROPIC_BASE_URL names when it is set,
-# else Claude Code's default -- the one model exit the agents' sandbox gives them. A
-# runner whose agent needs a wrapper names it in its .env.
+# else Claude Code's default. A runner whose agent needs a wrapper names it in its .env.
 AGENT="$ATOM_REVIEW_AGENT"
 # Cross-family (restores the verifiers' value): point ATOM_REVIEW_REFUTER_AGENT at an
 # entrypoint of a DIFFERENT model family. It must be a single executable: the panel
-# appends AGENT_ARGS (_run_lib.sh) after it, so a value carrying its own flags
+# appends AGENT_ARGS (_run_lib.sh agent_args) after it, so a value carrying its own flags
 # (`<cmd> --backend <family>`) is not runnable here: such a command is a one-line wrapper
 # script the runner supplies and names in that variable (RUNNER-SETUP.md section 2).
 # One verifier seat (ATOM_REVIEW_VERIFIERS=1, the default) is REFUTER_BIN, which stays

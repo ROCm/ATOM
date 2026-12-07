@@ -17,14 +17,10 @@
 : "${ATOM_REVIEW_AGENT:=claude}"
 # How long the agent's one-word answer (agent_ping) may take, its start included.
 : "${ATOM_MODEL_PROBE_TIMEOUT:=120}"
-# What every agent command carries after its entrypoint, the prompt after it (run_panel's
-# finders and verifiers, agent_ping): headless (-p), no permission prompt -- the sandbox
-# is the bound -- and no web tools. The model provider runs WebSearch on its own side,
-# where the sandbox's network does not reach, so a hosted endpoint would search the web
-# for an agent that the sandbox keeps off it; WebFetch goes the same way. Both are removed
-# from every agent's tools (RUNNER-SETUP.md 2d). --disallowedTools takes the names that
-# follow it up to the next option, so -p ends the list before the prompt.
-AGENT_ARGS=(--disallowedTools WebSearch WebFetch -p --dangerously-skip-permissions)
+# The only tools an agent has (Claude Code --tools): it reads code and writes its own
+# output files. No Bash, no web tools, no subagents; MCP tools, which --tools does not
+# cover, are denied by name. RUNNER-SETUP.md 2e cites the Claude Code docs for each flag.
+AGENT_TOOLS="Read,Grep,Glob,Edit,Write"
 # The prompt agent_ping sends: the smallest answer an agent gives.
 PING_PROMPT="Reply with the single word: ok"
 
@@ -94,9 +90,20 @@ preflight_prompts() {  # <skill dir>
   fi
 }
 
+# AGENT_ARGS, what every agent command carries after its entrypoint, the prompt after it
+# (run_panel's finders and verifiers, agent_ping): headless (-p) in dontAsk mode, so a
+# call no rule allows is denied, never run; AGENT_TOOLS alone; read access to <own dir>
+# and the <read tree>s besides its working directory (--add-dir); and one allow rule,
+# Edit (which covers Write) under <own dir>, the one place it writes its output. The
+# list options take the words that follow them up to the next option, so -p ends them.
+agent_args() {  # <own dir> [<read tree>...]
+  AGENT_ARGS=(--tools "$AGENT_TOOLS" --disallowedTools 'mcp__*' --permission-mode dontAsk
+              --add-dir "$@" --allowedTools "Edit(/$1/**)" -p)
+}
+
 # Whether the model answers, asked of the agent itself: <agent> run in SBX exactly as the
-# panel runs it (its argv, AGENT_ARGS; its environment, sandbox_env; its network,
-# SBX_EXITS), with a one-word prompt. No request is made here by hand, so what is checked
+# panel runs it (its argv, AGENT_ARGS; its environment, sandbox_env), with a one-word
+# prompt. No request is made here by hand, so what is checked
 # is what the review needs: that agent, with its credential, at its endpoint, naming its
 # model. PING_CLASS: `ok` (it exited 0 and printed an answer), else the sandbox's outcome
 # class (sandbox_outcome), `agent:0` when it exited 0 and printed nothing. What it
@@ -373,23 +380,9 @@ run_panel() {
   # before any agent starts, so a box that cannot build one says so as an environment fault
   # instead of retrying the agent as a backend error.
   sandbox_env || fail env 9 "the agent sandbox has no environment to start from; the panel did not run and nothing is posted"
-  # GitHub, per phase: a live review's agents read PR state on api.github.com (K1) with
-  # the token the workflow names for them, its own read-only job token, which expires with
-  # the run (ATOM_AGENT_GH_TOKEN; unset by hand, so `gh` there has none); the CI evidence
-  # they read is fetch.sh's, in WORK/ci. A replay's get no token and no GitHub: GitHub
-  # answers as of today, and today is the answer being scored.
-  if [ -z "${ATOM_REVIEW_HEAD:-}" ] && [ -n "${ATOM_AGENT_GH_TOKEN:-}" ]; then
-    SBX_ENV+=(GH_TOKEN="$ATOM_AGENT_GH_TOKEN")
-  fi
-  # Every agent's network is a namespace of its own whose only ways out are the model
-  # endpoint and, live, api.github.com:443 (_sandbox.sh sandbox_exits): no prompt is what
-  # keeps it from the rest.
-  _mode=live; if [ -n "${ATOM_REVIEW_HEAD:-}" ]; then _mode=replay; fi
-  if ! sandbox_exits "$_mode" 2> "$SBX_DIR/exits.err"; then
-    fail env 9 "the agents reach no network but the model endpoint (ANTHROPIC_BASE_URL, else api.anthropic.com) and, live, api.github.com, and ANTHROPIC_BASE_URL names none they can be given ($(cat "$SBX_DIR/exits.err")); nothing ran -- RUNNER-SETUP.md 'Agent sandbox'"
-  fi
   mkdir -p "$SBX_DIR/probe"
   sandbox_argv "$SBX_DIR/probe" "$AGENT_ROOT" "$ATOM_MODEL_PROBE_TIMEOUT" ${TREES[@]+"${TREES[@]}"}
+  agent_args "$SBX_DIR/probe" ${TREES[@]+"${TREES[@]}"}
   # In this shell, which built SBX (sandbox_argv), not a command substitution's.
   sandbox_ok true 2> "$SBX_DIR/probe.err" \
     || { _sbx_err=$(cat "$SBX_DIR/probe.err"); fail env 9 "the agent sandbox (bubblewrap) could not be set up on this runner: ${_sbx_err:-bwrap failed}; the panel did not run and nothing is posted -- RUNNER-SETUP.md 'Agent sandbox'"; }
@@ -432,7 +425,7 @@ run_panel() {
       || fail flow 8 "could not write the finders' steps.json skeleton (the line above says why)"
     LENS="$(lens "$k")" REVIEW_PROJ="$AGENT_ROOT" bash "$SKILL/render.sh" worker "$d" > "$SBX_DIR/finder-$k.prompt"
     # The sandbox is built in the background job that runs it (sandbox_argv).
-    { sandbox_for "$d" &&
+    { sandbox_for "$d" && agent_args "$d" ${TREES[@]+"${TREES[@]}"} &&
       run_agent "finder-$k" "$SBX_DIR/finder-$k.prompt" "$d/card.json" \
         "$SBX_DIR/finder-$k.cause" "$SBX_DIR/finder-$k" "$SBX_STATUS" \
         "${SBX[@]}" "$AGENT" "${AGENT_ARGS[@]}"; } &
@@ -473,7 +466,7 @@ run_panel() {
       s=$(python3 "$SKILL/_panel.py" seat "$W" "$name") || fail flow 8 "could not make verifier seat $k"
       seats+=("$s"); SEAT_NAMES+=("$name")
       VOTER="$name" REVIEW_PROJ="$AGENT_ROOT" bash "$SKILL/render.sh" refuter "$s" > "$SBX_DIR/$name.prompt"
-      { sandbox_for "$s" &&
+      { sandbox_for "$s" && agent_args "$s" ${TREES[@]+"${TREES[@]}"} &&
         run_agent "verifier $k" "$SBX_DIR/$name.prompt" "$s/ballot.jsonl" \
           "$SBX_DIR/$name.cause" "$SBX_DIR/$name" "$SBX_STATUS" \
           "${SBX[@]}" "$a" "${AGENT_ARGS[@]}"; } &

@@ -408,10 +408,9 @@ whole (GitHub's file list, git's diff and your `pr.diff` agree at the head).
 **Who is trusted.** By hand, this is your Claude Code session: you, your readers
 (Claude Code subagents) and your shell are trusted alike and nothing is sandboxed; the
 gate checks types, places and the vote, not intent. The bot (`run_one.sh`) runs every
-finder and reader in its own sandbox (`_sandbox.sh`): it writes only its own directory,
-reaches no host but the model endpoint and, live, api.github.com (`_net_test.sh`; CI
-evidence is `fetch.sh`'s, `_ci_test.py`), and holds no credential but a live review's
-read-only job token, and the gate reads
+finder and reader with Claude Code's own permissions (Read, Grep, Glob, and Edit/Write
+in its own directory alone; no shell, no web: `_run_lib.sh` `agent_args`) in its own
+sandbox (`_sandbox.sh`), holding no credential but the model's, and the gate reads
 only what the script and those directories hold.
 
 **Output rules (strictly enforced):**

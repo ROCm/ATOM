@@ -4,12 +4,11 @@
 """The part of an agent's sandbox between its cgroup and bwrap (_sandbox.sh).
 
     python3 -I _sandbox_run.py <parent pid> <status file> <seconds> <memory> <tasks> \
-        <fs bytes> <own dir> <exits> -- <bwrap argv...>
+        <fs bytes> <own dir> -- <bwrap argv...>
     python3 -I _sandbox_run.py outcome <status file>
     python3 -I _sandbox_run.py tether <parent pid> <started file> -- <command...>
 
-(<exits>: the sandbox's ways out, JSON [[host, port], ...], `[]` for none, _sandbox_net.py;
-`tether` runs a command that dies with its parent and says it started, see tether()).
+(`tether` runs a command that dies with its parent and says it started, see tether()).
 It runs in the agent's own systemd scope (memory.max <memory> bytes, pids.max <tasks>)
 and in a user and mount namespace of its own (unshare -Urm), and:
 
@@ -33,20 +32,14 @@ and in a user and mount namespace of its own (unshare -Urm), and:
 3. mounts one tmpfs of <fs bytes> at <own dir>.fs, private to its mount namespace, with
    the sandbox's /tmp, its $HOME and its own directory in it: everything an agent can
    write is in that one bounded filesystem, its pages charged to the scope's memory;
-4. writes the sandbox's /etc/hosts into <own dir>.fs/net, moves its main thread into a
-   network namespace of its own holding a loopback alone, which bwrap shares
-   (--share-net), binds each exit's port there, and relays what connects to it to
-   that exit and nowhere else (_sandbox_net.py); an exit with no listener bound stops
-   it. Every sandbox has this network, a live review's as a replay's: they differ
-   only in their exits (_sandbox.sh sandbox_exits);
-5. copies <own dir> in, binds the copy over <own dir>, runs bwrap, and after bwrap has
+4. copies <own dir> in, binds the copy over <own dir>, runs bwrap, and after bwrap has
    exited copies what the agent left there back into <own dir>, emptied first. The copy
    is `cp -a` from a tree no process writes any more into an empty directory, so a link
    the agent made is copied as a link and nothing is written through one. No process
    of the sandbox outlives bwrap: they are all in its pid namespace, and the kernel
    kills every one of them, and reaps them, before the namespace's pid 1 is gone; and
    none of them ever had the host's <own dir> in reach, only the copy;
-6. enforces the agent's time limit, <seconds>, from here, outside the sandbox's pid
+5. enforces the agent's time limit, <seconds>, from here, outside the sandbox's pid
    namespace: past it, the namespace's pid 1 (bwrap's --json-status-fd `child-pid`) is
    SIGKILLed from this namespace, which no process of the sandbox can see (an agent that
    SIGSTOPs every process it sees is still killed at its limit: _sandbox_test.py,
@@ -65,22 +58,14 @@ run_agent with records whose exit codes say otherwise. It runs under the runner'
 """
 
 import ctypes
-import fcntl
 import json
 import os
 import select
 import shutil
 import signal
-import socket
-import struct
 import subprocess
 import sys
-import threading
 import time
-
-# `python3 -I` puts no script directory on the path; the relay is this one's sibling.
-sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-import _sandbox_net
 
 # prctl(2)
 PR_SET_PDEATHSIG = 1
@@ -92,7 +77,7 @@ FAILED = 1
 PYTHON = (3, 9)
 USAGE = (
     "usage: _sandbox_run.py <parent pid> <status file> <seconds> <memory> <tasks> "
-    "<fs bytes> <own dir> <exits JSON> -- <bwrap argv...>\n"
+    "<fs bytes> <own dir> -- <bwrap argv...>\n"
     "       _sandbox_run.py outcome <status file>\n"
     "       _sandbox_run.py tether <parent pid> <started file> -- <command...>"
 )
@@ -103,13 +88,6 @@ BOUNDS = (
     "ATOM_SANDBOX_TASKS",
     "ATOM_SANDBOX_FS",
 )
-# Where in the agent's filesystem the sandbox's /etc/hosts is written.
-NET, HOSTS = "net", "hosts"
-# unshare(2), netdevice(7): a new network namespace; an interface's flags, as struct
-# ifreq holds them (its name, then the flags in its union); the up flag.
-CLONE_NEWNET = 0x40000000
-SIOCGIFFLAGS, SIOCSIFFLAGS, IFF_UP = 0x8913, 0x8914, 0x1
-IFREQ = "16sH22s"
 # Its cgroup's own files that bound it, swap included (systemd-run -p MemorySwapMax=0).
 LIMITS = ("memory.max", "memory.swap.max", "pids.max")
 # 1 when an OOM kill in the cgroup kills all of it (systemd-run -p OOMPolicy=kill): this
@@ -241,55 +219,6 @@ def mount_fs(own, size):
     return fs
 
 
-def exits_net(fs, exits):
-    """Step 4: <fs>/net/hosts, this thread's own network namespace, and each exit's
-    listeners in it, relayed to that exit; the listeners (stop them)."""
-    addrs = _sandbox_net.addresses(exits)  # an exit no name can serve: refused now
-    net = os.path.join(fs, NET)
-    os.mkdir(net, 0o755)
-    with open(os.path.join(net, HOSTS), "w", encoding="utf-8") as fh:
-        fh.write(_sandbox_net.hosts(exits))
-    # Their threads stay on the host's network.
-    dialers = [_sandbox_net.Dialer(host, port) for host, port in exits]
-    own_network()
-    listeners = []
-    try:
-        for (host, port), dialer in zip(exits, dialers):
-            bound = _sandbox_net.listen(addrs[host], port)
-            if not bound:
-                raise SandboxError(
-                    f"no listener for the exit {host}:{port} at "
-                    f"{', '.join(addrs[host])}: the sandbox would have no way to it"
-                )
-            listeners += bound
-            for listener in bound:
-                threading.Thread(
-                    target=_sandbox_net.relay, args=(listener, dialer.put), daemon=True
-                ).start()
-    except BaseException:
-        for listener in listeners:
-            _sandbox_net.stop(listener)
-        raise
-    return listeners
-
-
-def own_network():
-    """Step 4's namespace: a network namespace of this thread's own, which bwrap, and
-    so the sandbox, shares (--share-net). A namespace is a thread's: a thread started
-    before, each exit's Dialer's, stays on the host's network and is that exit's way
-    out. Its
-    loopback is brought up. This process is root in the user namespace that owns the
-    new one, so it binds any port there, 443 included; bwrap keeps no capability in
-    the sandbox."""
-    libc = ctypes.CDLL(None, use_errno=True)
-    if libc.unshare(CLONE_NEWNET) != 0:
-        raise SandboxError(f"unshare(CLONE_NEWNET): {os.strerror(ctypes.get_errno())}")
-    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
-        got = fcntl.ioctl(sock, SIOCGIFFLAGS, struct.pack(IFREQ, b"lo", 0, b""))
-        flags = struct.unpack(IFREQ, got)[1]
-        fcntl.ioctl(sock, SIOCSIFFLAGS, struct.pack(IFREQ, b"lo", flags | IFF_UP, b""))
-
-
 def copy_back(fs, own):
     """What the agent left in its directory, into the host's, once bwrap has exited."""
     run("umount", own)
@@ -382,20 +311,9 @@ def launch(bwrap, secs, sandbox, started):
     return "exited", codes[0], ""
 
 
-def read_exits(text):
-    """The exits argument, JSON, as _sandbox_net.checked takes it; SandboxError when it
-    is no JSON."""
-    try:
-        given = json.loads(text)
-    except ValueError as exc:
-        raise SandboxError(f"the exits {text!r} are not JSON: {exc}") from exc
-    return _sandbox_net.checked(given)
-
-
-def sandbox_up(bounds, own, exits, bwrap, sandbox, status):
-    """Steps 1 and 3-6; the agent's outcome. What it set up is in `sandbox` for main to undo."""
+def sandbox_up(bounds, own, bwrap, sandbox, status):
+    """Steps 1 and 3-5; the agent's outcome. What it set up is in `sandbox` for main to undo."""
     secs, memory, tasks, size = (count(v, n) for v, n in zip(bounds, BOUNDS))
-    exits = read_exits(exits)
     why = unbounded(memory, tasks)
     if why:
         raise SandboxError(
@@ -404,7 +322,6 @@ def sandbox_up(bounds, own, exits, bwrap, sandbox, status):
             "delegated (RUNNER-SETUP.md 'Agent sandbox')"
         )
     sandbox["fs"] = mount_fs(own, size)
-    sandbox["listeners"] = exits_net(sandbox["fs"], exits)
 
     def running(child):
         write_status(status, {"phase": "running", "child_pid": child})
@@ -413,9 +330,7 @@ def sandbox_up(bounds, own, exits, bwrap, sandbox, status):
 
 
 def undo(sandbox, own):
-    """Stop the relay; copy back what the agent left, when it started."""
-    for listener in sandbox.get("listeners", ()):
-        _sandbox_net.stop(listener)
+    """Copy back what the agent left, when it started."""
     if sandbox.get("started"):
         copy_back(sandbox["fs"], own)
 
@@ -465,11 +380,11 @@ def main(argv):
             file=sys.stderr,
         )
         return FAILED
-    if len(argv) < 10 or argv[8] != "--":
+    if len(argv) < 9 or argv[7] != "--":
         print(USAGE, file=sys.stderr)
         return FAILED
-    parent, status, own, exits = argv[0], argv[1], argv[6], argv[7]
-    bwrap = argv[9:]
+    parent, status, own = argv[0], argv[1], argv[6]
+    bwrap = argv[8:]
     write_status(status, {"phase": "setup"})
     # Until the agent's outcome is known, what ends main is the sandbox's own failure: a
     # refusal it states, or an exception, whose traceback follows in the log. Before the
@@ -490,10 +405,10 @@ def main(argv):
                 f"its parent {parent} ended before it could die with it (its parent is "
                 f"now {os.getppid()}): no agent starts that nothing would end"
             )
-        how = sandbox_up(argv[2:6], own, exits, bwrap, sandbox, status)
+        how = sandbox_up(argv[2:6], own, bwrap, sandbox, status)
         done.update(zip(("outcome", "exit_code", "reason"), how))
         finished = True
-    except (SandboxError, _sandbox_net.NetError) as exc:
+    except SandboxError as exc:
         done["reason"] = f"{type(exc).__name__}: {exc}"
     except Stopped as exc:
         done.update(outcome="stopped", reason=f"stopped by {exc}")
