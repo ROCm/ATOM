@@ -11,7 +11,7 @@
 #   - the head is the metadata's, fetched by its sha when the PR's ref has moved off it.
 # Exit 0 when every case holds.
 set -uo pipefail
-S="$1"; T=$(mktemp -d)
+S="$(cd "$1" && pwd)"; T=$(mktemp -d)
 g() { git -C "$1" -c user.name=t -c user.email=t@t "${@:2}"; }
 O="$T/origin"; mkdir -p "$O"; g "$O" init -q -b main
 echo base > "$O/a.txt"; g "$O" add -A; g "$O" commit -q -m base; FORK=$(g "$O" rev-parse HEAD)
