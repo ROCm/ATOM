@@ -866,6 +866,10 @@ def topk_v3(c, TR, pid_off, wts_off, write_ids):
             wfin = psc * frcp(fx.max(wl, F32(1e-20))) * F32(1.5)
             if fx.const_expr("tkpub" in c):   # (rtk) the top-k CTA: pick (row, l) -> one 16-byte pair of LL words
                 hx.put2(c["tkpub"] + i64(row * TOPK_ + l) * 16, sel, wfin.bitcast(I32), c["tag"])
+            if fx.const_expr("tkgrp" in c):   # (tkpr) the row's wave publishes its picks to the 8 copies itself (no LDS round trip, no CTA barrier)
+                pvg = fx.Vector.from_elements([sel, c["tag"], wfin.bitcast(I32), c["tag"]], fx.Int32)
+                for cp in range_constexpr(8):
+                    hx.gstore_b128_dev(c["tkgrp"] + i64(cp * 640) + i64(row * TOPK_ + l) * 16, pvg)
             hx.lstore(sm + wts_off + (row * TOPK_ + l) * 4, wfin)
             if fx.const_expr(write_ids):
                 hx.lstore(sm + pid_off + (row * TOPK_ + l) * 4, sel)

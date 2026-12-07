@@ -1204,9 +1204,6 @@ def layer_part(E, Ly, part):
         FS.x8_self(dict(t=t, w=w, l=l, sm=sm + FLO, x1g=plog(X1F), part2=plog(P2F), nw=ltab(fp, Ly, "nw")(),
                         norm_eps=D.RMS_EPS, **fpf), TR)
         jsh = b - MS.SC0
-        ip = jsh * MS.NRC
-        if (jsh < TR) & ((ip < MS.SC0).select(ip, ip + MS.NSC) >= FS.RCTA0):   # a row whose (r, 0) CTA routes: its x8 out
-            MS.x8_pub(cr, jsh, jsh)   # from here (x8_self: every row already in LDS)
         MS.shared_ug(cr, b - MS.SC0, TR)
         if (b >= MS.SC0 + 6) & (b < MS.SC0 + 6 + FS.NL1):
             FS.mix_l1(dict(t=t, part2=plog(P2F), part3=plog(P3F), cnt2=lc + i64(LY.MIX_POST), cnt3=lc + i64(LY.MIX_L1)),
@@ -1219,9 +1216,13 @@ def layer_part(E, Ly, part):
     else:
         crr = dict(cr, row=fx.min(rr_, fx.Int32(TR - 1)))
         if rr_ < TR:
-            if (ss_ == 0) & (b < FS.RCTA0):   # the row's x8 to global for the union UG (one CTA a row: the LDS row is
-                MS.f0_row(crr, rr_)          # read by nothing else; a router CTA's row: the shared CTA's)
-                MS.x8_pub(crr, rr_)
+            # (x45) the row's x8 to global for the union UG (one CTA a row: the LDS row is read by nothing else): rows 0..3 by their
+            # (r, 0) CTA, rows 4.. (whose (r, 0) CTA routes) by the slice-1 CTA of row r - 4 -- not by a shared CTA after its x8_self
+            # of every row (its x8 + the flag came 2.3 us after the others')
+            if (b < FS.RCTA0) & ((ss_ == 0) | ((ss_ == 1) & (rr_ + 4 < TR))):
+                prow = (ss_ == 0).select(rr_, rr_ + 4)
+                MS.f0_row(crr, prow)
+                MS.x8_pub(crr, prow)
             MS.shdn_prefetch(crr, ss_)
         # every row's top-k (wave r = row r) and the expert union (each (expert, group) of the UG once, its rows as N):
         # the union's lists initialized while the scores are on their way (the barrier: a router CTA's last reads of its
@@ -1241,18 +1242,8 @@ def layer_part(E, Ly, part):
             if b == FS.TKCTA:
                 tkb = [hx.gload(ltab(fp, Ly, "gbias")() + i64(l + 32 * i) * 4, fx.Float32) for i in range(RNE // 32)]
                 FS.topk_v3(dict(t=t, b=b, w=w, l=l, sm=sm + FLO, scores=fptr(fp, "plog"), gbias=ltab(fp, Ly, "gbias")(),
-                                tag=hx.epoch32(tep, Ly, 1), ne=RNE, ktop=RTOPK, bias=tkb, ucnt=1),
-                           TR, MS.O_PID, MS.O_WTS, True)
-                hx.bar()   # (tkgrp) every row wave's picks in LDS
-                tg_ = hx.epoch32(tep, Ly, 1)
-                NPK = TR * RTOPK
-                for i_ in range_constexpr((-(-NPK // 8) * 8 + 31) // 32):   # (tkgrp) wave w: copy w, lane i -> pick pair i, 8 lanes a line
-                    pi_ = l + 32 * i_
-                    if pi_ < -(-NPK // 8) * 8:
-                        pc_ = fx.min(pi_, fx.Int32(NPK - 1))
-                        pv_ = fx.Vector.from_elements([hx.lload(sm + FLO + MS.O_PID + pc_ * 4, fx.Int32), tg_,
-                                                       hx.lload(sm + FLO + MS.O_WTS + pc_ * 4, fx.Int32), tg_], fx.Int32)
-                        hx.gstore_b128_dev(tkg + i64(w * 640) + i64(pi_) * 16, pv_)
+                                tag=hx.epoch32(tep, Ly, 1), ne=RNE, ktop=RTOPK, bias=tkb, ucnt=1, tkgrp=tkg),
+                           TR, MS.O_PID, MS.O_WTS, True)   # (tkpr) each row wave publishes its picks itself
             else:
                 FS.topk_take(dict(w=w, l=l, sm=sm + FLO, tkpub=tkg + i64((b % 8) * 640), tag=hx.epoch32(tep, Ly, 1)), TR * RTOPK, MS.O_PID, MS.O_WTS)   # (tkgrp) copy b % 8
         else:
