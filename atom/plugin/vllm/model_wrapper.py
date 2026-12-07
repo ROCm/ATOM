@@ -1331,6 +1331,18 @@ class ATOMModelBase(nn.Module, VllmModel, SupportsQuant, SupportsPP):
                 self.atom_config,
                 metadata_builder=getattr(self, "_deepseek_v41_builder", None),
             )
+            if self._is_deepseek_v41:
+                from atom.models.deepseek_v41.attention import Attention as _NativeAttn
+                from atom.plugin.vllm.v41_core_overrides import (
+                    _EAGER_BREAK_MARKER,
+                    apply_v41_eager_break,
+                )
+
+                if getattr(_NativeAttn, _EAGER_BREAK_MARKER, False):
+                    for layer in getattr(self.model, "layers", ()):
+                        attn = getattr(getattr(layer, "block", layer), "attn", None)
+                        if attn is not None:
+                            apply_v41_eager_break(True, attention_cls=type(attn))
         return loaded_weights_record
 
     def compute_logits(

@@ -705,7 +705,9 @@ def _forward(
     self, hidden, hidden_scale, cache, step, rope, queries=None, *, hidden_fp8=None
 ):
     """`Attention.forward` with its attention half inside a capture break."""
-    fused = self._use_fused_attention(hidden, cache, rope)
+    fused = hasattr(self, "_use_fused_attention") and self._use_fused_attention(
+        hidden, cache, rope
+    )
     scale_view_kwargs = {}
     if fused:
         leading_shape = (
@@ -751,8 +753,11 @@ def _forward(
     )
 
 
-def apply_v41_eager_break(graphs_enabled: bool) -> bool:
-    """Install the broken-out forward on `Attention`. Idempotent.
+def apply_v41_eager_break(
+    graphs_enabled: bool, attention_cls: type | None = None
+) -> bool:
+    """Install the broken-out forward on `Attention` (or an extension-swapped
+    `attention_cls`). Idempotent.
 
     `graphs_enabled` is the deployment's effective setting, not the breakable
     flag: vLLM turns that flag on for V4.1 on ROCm by itself, so keying on it
@@ -767,9 +772,10 @@ def apply_v41_eager_break(graphs_enabled: bool) -> bool:
     except ImportError:
         return False
 
-    from atom.models.deepseek_v41.attention import Attention
+    if attention_cls is None:
+        from atom.models.deepseek_v41.attention import Attention as attention_cls
 
-    if getattr(Attention, _EAGER_BREAK_MARKER, False):
+    if getattr(attention_cls, _EAGER_BREAK_MARKER, False):
         return False
     wrapped = eager_break_during_capture(_attend_block)
     if wrapped is _attend_block:
@@ -778,12 +784,13 @@ def apply_v41_eager_break(graphs_enabled: bool) -> bool:
         # Core's own forward stays installed, which is right: with no break
         # there is no frozen argument to work around and no buffer to fill.
         return False
-    Attention._atom_v41_attend_block = wrapped
-    Attention.forward = _forward
-    setattr(Attention, _EAGER_BREAK_MARKER, True)
+    attention_cls._atom_v41_attend_block = wrapped
+    attention_cls.forward = _forward
+    setattr(attention_cls, _EAGER_BREAK_MARKER, True)
     logger.info(
-        "ATOM plugin: DeepSeek-V4.1 attention runs in an eager break, so a "
-        "capture does not freeze its per-step launch bounds."
+        "ATOM plugin: DeepSeek-V4.1 attention (%s) runs in an eager break, so a "
+        "capture does not freeze its per-step launch bounds.",
+        attention_cls.__qualname__,
     )
     return True
 
