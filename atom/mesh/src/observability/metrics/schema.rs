@@ -198,6 +198,12 @@ pub mod labels {
     pub const WORKER_HTTP: &str = "http";
     pub const WORKER_GRPC: &str = "grpc";
 
+    // Why a request with media fell back from E/P/D to PD
+    pub const ENCODE_FALLBACK_NO_WORKER: &str = "no_worker";
+    pub const ENCODE_FALLBACK_ERROR: &str = "error";
+    pub const ENCODE_FALLBACK_TIMEOUT: &str = "timeout";
+    pub const ENCODE_FALLBACK_NO_PARAMS: &str = "no_params";
+
     // Routing decisions
     pub const AFFINITY_HIT: &str = "hit";
     pub const AFFINITY_NEW: &str = "new";
@@ -288,6 +294,7 @@ pub mod names {
     pub const WORKER_RETRIES_TOTAL: &str = "mesh_worker_retries_total";
     pub const WORKER_RETRIES_EXHAUSTED_TOTAL: &str = "mesh_worker_retries_exhausted_total";
     pub const WORKER_RETRY_BACKOFF_SECONDS: &str = "mesh_worker_retry_backoff_seconds";
+    pub const ENCODE_FALLBACKS_TOTAL: &str = "mesh_encode_fallbacks_total";
 
     pub const DISCOVERY_REGISTRATIONS_TOTAL: &str = "mesh_discovery_registrations_total";
     pub const DISCOVERY_DEREGISTRATIONS_TOTAL: &str = "mesh_discovery_deregistrations_total";
@@ -579,6 +586,12 @@ pub const METRIC_INVENTORY: &[MetricSpec] = &[
         name: names::WORKER_RETRIES_EXHAUSTED_TOTAL,
         kind: MetricKind::Counter,
         help: "Requests that exhausted all retries by worker_type and endpoint",
+        status: MetricStatus::Active,
+    },
+    MetricSpec {
+        name: names::ENCODE_FALLBACKS_TOTAL,
+        kind: MetricKind::Counter,
+        help: "Requests with media whose prefill encoded the media itself, by reason",
         status: MetricStatus::Active,
     },
     MetricSpec {
