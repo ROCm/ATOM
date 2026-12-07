@@ -178,7 +178,9 @@ def test_apply_extension_model_installer_runs_only_when_extensions_loaded(monkey
     monkeypatch.setitem(
         registry.mono_decode_installers, "FakeArch", "_fake_ext_installer_mod.install"
     )
-    cfg = types.SimpleNamespace(hf_config=types.SimpleNamespace(architectures=["FakeArch"]))
+    cfg = types.SimpleNamespace(
+        hf_config=types.SimpleNamespace(architectures=["FakeArch"])
+    )
     model = object()
     builder = object()
 

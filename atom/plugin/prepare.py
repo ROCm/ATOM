@@ -275,4 +275,3 @@ def apply_extension_model_installer(
         drafter,
         metadata_builder=metadata_builder,
     )
-
