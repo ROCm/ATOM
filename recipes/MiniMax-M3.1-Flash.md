@@ -9,31 +9,6 @@ scorer, and MXFP8 hand-offs into the decode GEMMs. For 1P2D
 disaggregated serving with TP4 decodes see
 [MiniMax-M3.1-Flash-PD.md](MiniMax-M3.1-Flash-PD.md).
 
-## Software
-
-- **ATOM**: main at or after `30ef37fc9`
-  ([#4227](https://github.com/ROCm/ATOM/pull/4227)). It contains the other three
-  ATOM PRs of the set:
-  [#3512](https://github.com/ROCm/ATOM/pull/3512) (`e818fc840`),
-  [#4189](https://github.com/ROCm/ATOM/pull/4189) (`6aa2526fa`) and
-  [#4229](https://github.com/ROCm/ATOM/pull/4229) (`ec10a0bca`).
-- **aiter**: main at or after `28e877d5d`
-  ([aiter#9250](https://github.com/ROCm/aiter/pull/9250)). It contains
-  [aiter#9258](https://github.com/ROCm/aiter/pull/9258) (`df58dd3dc`),
-  [aiter#9260](https://github.com/ROCm/aiter/pull/9260) (`f0e05ad01`),
-  [aiter#8575](https://github.com/ROCm/aiter/pull/8575) (the attention's
-  `quant_out`) and [aiter#9296](https://github.com/ROCm/aiter/pull/9296) (M3.1
-  TP4 tuned rows of the mxscale block-scale GEMM, loaded by default).
-- **Image**: `rocm/atom-dev:latest`, provided its ATOM and aiter are at or
-  after the commits above; otherwise install both trees in the container.
-
-| PR | What it does on the TP4 decode | Switch |
-|---|---|---|
-| aiter#9250 + ATOM#3512 | TP MegaMoE (`--moe-backend mega` on pure TP); decode steps of 8-128 rows run aiter's `MegaMoeTP` small-M chain (router, top-4, quant, routed GEMMs with the MXFP8 shared expert folded in), whose TP-partial output the next norm reduces | `--moe-backend mega`; small-M on by default (`ATOM_M3_TP_SMALL_MOE=1`) |
-| aiter#9258 + ATOM#4189 | Pull all-reduce + residual add + Gemma RMSNorm in one launch at TP4 on gfx950; split4 indexer scorer across the four GPUs with fused top-16 | on by default (`AITER_FLY_AR_PULL=0`, `AITER_MINIMAX_M3_INDEX_SPLIT4=0` turn them off) |
-| aiter#9260 + ATOM#4229 | DSpark draft: persistent Markov block, SwiGLU + MXFP8 draft MLPs, the draft's all-reduce folded into the next MXFP8 norm | the fold needs `AITER_FLY_AR_PULL_MXFP8=1` |
-| aiter#9260 + ATOM#4227 | Sparse NVFP4 decode attention writes o_proj's MXFP8 input; the pull all-reduce + norm writes QKV's MXFP8 input | o_proj: on by default; QKV: `AITER_FLY_AR_PULL_MXFP8=1` |
-
 ## Launching Server
 
 ```bash
@@ -70,14 +45,14 @@ python3 -m atom.entrypoints.openai_server \
   steps of 8-128 rows (1-16 requests of a DSpark k=7 step) take the small-M
   chain. `ATOM_M3_TP_SMALL_MOE=0` keeps MegaMoE on every step. Without
   `--moe-backend mega` the MoE runs the standard path.
-- **`AITER_FLY_AR_PULL_MXFP8=1`** (aiter#9260, off by default) builds the pull
+- **`AITER_FLY_AR_PULL_MXFP8=1`** (off by default) builds the pull
   all-reduce's MXFP8-output kernels, so the all-reduce + norm writes QKV's
-  MXFP8 input (#4227) and the draft folds its all-reduce into the next MXFP8
-  norm (#4229). It doubles the pull engine's cold JIT builds at startup. Unset,
+  MXFP8 input and the draft folds its all-reduce into the next MXFP8
+  norm. It doubles the pull engine's cold JIT builds at startup. Unset,
   those GEMMs quantize their bf16 input themselves.
 - **On by default, no flag**: the pull all-reduce + residual add + Gemma
   RMSNorm (ATOM sets `AITER_FLY_AR_PULL=1` at TP4 on gfx950), the split4
-  indexer scorer, the attention's MXFP8 o_proj input (#4227, used with NVFP4
+  indexer scorer, the attention's MXFP8 o_proj input (used with NVFP4
   KV at TP4 on gfx950 and without indexer CP), and mono decode
   (`ATOM_MONO_ENABLE=1`). Indexer-only context parallelism
   (`ATOM_M3_INDEXER_CP`) is off by default; leave it off, the o_proj hand-off

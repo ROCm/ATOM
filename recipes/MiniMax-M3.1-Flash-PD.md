@@ -22,29 +22,6 @@ see [mesh/MiniMax-M3.md](mesh/MiniMax-M3.md); for single-instance M3.1 see
 | Mooncake Store | A (masters), A + B (owners) | none | 4 pools, one per NIC `rdma0`-`rdma3` | 26051 + 100 x pool | |
 | atomesh router | A | none | `cache_aware` | 8000 | |
 
-## Software
-
-- **ATOM**: main at or after `afd9fd095`
-  ([#4243](https://github.com/ROCm/ATOM/pull/4243), draft window state with
-  landing and the send process). It contains the other merged PRs this recipe
-  relies on: TP MegaMoE ([#3512](https://github.com/ROCm/ATOM/pull/3512)),
-  the send process ([#3866](https://github.com/ROCm/ATOM/pull/3866),
-  [#4152](https://github.com/ROCm/ATOM/pull/4152)), the draft window as
-  per-request state ([#3903](https://github.com/ROCm/ATOM/pull/3903)), the
-  M3.1 TP1 decoder layer ([#4069](https://github.com/ROCm/ATOM/pull/4069)),
-  and the TP4 decode changes [#4189](https://github.com/ROCm/ATOM/pull/4189),
-  [#4227](https://github.com/ROCm/ATOM/pull/4227) and
-  [#4229](https://github.com/ROCm/ATOM/pull/4229).
-- **aiter**: main at or after `28e877d5d`
-  ([aiter#9250](https://github.com/ROCm/aiter/pull/9250), the MegaMoE TP
-  small-M route), which includes
-  [aiter#9260](https://github.com/ROCm/aiter/pull/9260) (MXFP8 output of the
-  pull all-reduce + Gemma RMSNorm),
-  [aiter#9258](https://github.com/ROCm/aiter/pull/9258) and
-  [aiter#8575](https://github.com/ROCm/aiter/pull/8575).
-- **Image**: `rocm/atom-dev:latest`, provided its ATOM and aiter are at or
-  after the commits above; otherwise install both trees in the container.
-
 ## Why this layout
 
 - **P is PP4 x TP1, D is TP4.** On a TP1 P the M3.1 decoder layers run the
@@ -67,7 +44,7 @@ see [mesh/MiniMax-M3.md](mesh/MiniMax-M3.md); for single-instance M3.1 see
   `ATOM_PD_EARLY_HANDOFF=0`.
 - **`draft_window_state`.** `--dspark-config '{"draft_window_state":true}'`
   keeps the draft's sliding-window KV as one per-request ring instead of pages
-  beside every target block (see [DSpark.md](DSpark.md)). Since #4243 it works
+  beside every target block (see [DSpark.md](DSpark.md)). It works
   with landing and the send process: the PAGEs are landed and the ring is
   written straight into D's ring. Set it on P and D, together with
   `--state-checkpoint-interval-tokens -1` (prefix caching is on). With the
@@ -76,16 +53,15 @@ see [mesh/MiniMax-M3.md](mesh/MiniMax-M3.md); for single-instance M3.1 see
 - **Store objects of the last PP stage.** The Store keys each PP stage's chunks
   separately. The last stage hosts the draft, so without `draft_window_state`
   its objects also carry the draft's pages. With it they do not: measured
-  1.991 MB per key on the last stage, against 3.342 MB without it (measured
-  on development builds that also carried open PRs).
-- **D: `--moe-backend mega`** selects TP MegaMoE (#3512) for the routed
+  1.991 MB per key on the last stage, against 3.342 MB without it.
+- **D: `--moe-backend mega`** selects TP MegaMoE for the routed
   experts. The TP4 decode defaults on gfx950 need no flag: the pull
-  all-reduce + residual add + Gemma RMSNorm (#4189), the persistent Markov
-  draft block and SwiGLU + MXFP8 draft MLPs (#4229), and the sparse NVFP4
-  decode attention writing o_proj's MXFP8 input (#4227). Two hand-offs are
-  opt-in through `AITER_FLY_AR_PULL_MXFP8=1` (aiter#9260): the pull
-  all-reduce + norm then writes QKV's MXFP8 input (#4227), and the draft folds
-  its all-reduce into the next MXFP8 norm (#4229). The recipe sets it on D.
+  all-reduce + residual add + Gemma RMSNorm, the persistent Markov
+  draft block and SwiGLU + MXFP8 draft MLPs, and the sparse NVFP4
+  decode attention writing o_proj's MXFP8 input. Two hand-offs are
+  opt-in through `AITER_FLY_AR_PULL_MXFP8=1`: the pull
+  all-reduce + norm then writes QKV's MXFP8 input, and the draft folds
+  its all-reduce into the next MXFP8 norm. The recipe sets it on D.
 - **Decode admission.** D's `pd_admission` (`max_pending_kv_fraction` 0.15,
   `num_reserved_decode_tokens` 512) defers a new receive while pending
   receives would hold more than 15% of a D rank's KV pool, and keeps 512
@@ -305,25 +281,3 @@ aiperf profile --scenario agentx --url http://$A_IP:8000 \
   --public-dataset semianalysis_cc_traces_weka_062126 \
   --output-artifact-dir ./agentx-c240
 ```
-
-### Measured results
-
-1 h AgentX at concurrency 240 on 12 GPUs. Throughput is total (input +
-output) tokens per second divided by all 12 GPUs, P included.
-
-**These runs were not on ATOM and aiter main alone.** Both builds added the
-still-open PRs [ATOM#4070](https://github.com/ROCm/ATOM/pull/4070),
-[ATOM#4095](https://github.com/ROCm/ATOM/pull/4095),
-[ATOM#3930](https://github.com/ROCm/ATOM/pull/3930) and
-[aiter#9320](https://github.com/ROCm/aiter/pull/9320); run B also added
-[aiter#8922](https://github.com/ROCm/aiter/pull/8922). None of them has a
-setting in this recipe. Main without them has not been measured.
-
-| Run | Nodes | tok/s/GPU | TTFT p50 / p90 | P90 TPOT |
-|---|---|---|---|---|
-| A | two nodes | 122,114 | 1.03 s / 5.90 s | 6.66 ms |
-| B | two other nodes | 119,024 | 1.00 s / 5.92 s | 7.54 ms |
-
-Run B's D1 ran on a node measured to decode about 0.5-0.85 ms per step slower
-than other nodes (its D1 generated 12% fewer tokens per second than its D0);
-prefill and the P-to-D path measured the same as run A.
