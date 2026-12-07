@@ -128,21 +128,39 @@ def attr_source(root, meta):
     return git(root, "merge-base", base, head).decode().strip()
 
 
+# The clone's config keys that change the bytes of git_at's output (a diff's paths, its
+# blob ids, its context lines), each pinned to git's default on every call, so the
+# clone's own config -- which _panel.git keeps -- cannot change them: core.quotePath
+# (a non-ASCII path quoted as octal escapes), core.abbrev (the length git computes for
+# the repository's size), diff.suppressBlankEmpty (a blank context line keeps its space).
+PINNED_CONFIG = (
+    "-c",
+    "core.quotePath=true",
+    "-c",
+    "core.abbrev=auto",
+    "-c",
+    "diff.suppressBlankEmpty=false",
+)
+
+
 def git_at(root, source, *args, stdin=None):
-    """stdout of git in `root` with the .gitattributes of commit `source` (attr_source)."""
-    return git(root, f"--attr-source={source}", *args, stdin=stdin)
+    """stdout of git in `root` with the .gitattributes of commit `source` (attr_source),
+    under PINNED_CONFIG."""
+    return git(root, f"--attr-source={source}", *PINNED_CONFIG, *args, stdin=stdin)
 
 
 # The diff the reviewer reads (pr.diff) and the one facts() counts: both git's plumbing,
 # `git diff-tree -r` (diff_tree), with the same options. _panel.git drops the system and
-# global config but not the clone's own. The plumbing reads none of the porcelain's
-# diff.* and color.* keys (diff.context, color.diff / color.ui, diff.noprefix,
-# diff.mnemonicPrefix, diff.relative, diff.renames, diff.algorithm, diff.external,
-# diff.submodule): _scope_test.py's HOSTILE_CONFIG sets each, in the clone and the
-# global file, and pr.diff and the lists stay the same bytes. What it does read, each
-# option below overrides: a driver's command or textconv (diff.<driver>.*, through
-# .gitattributes), diff.ignoreSubmodules; and the rest fix what is asked of it whatever
-# its defaults: renames detected, myers, a/ and b/ prefixes, the whole tree, a
+# global config but not the clone's own. Of the clone's diff.* and color.* keys the
+# plumbing reads none of these: diff.context, diff.interHunkContext, color.diff,
+# color.ui, diff.noprefix, diff.mnemonicPrefix, diff.relative, diff.renames,
+# diff.algorithm, diff.external, diff.submodule; the core.* keys it reads that change
+# its bytes are PINNED_CONFIG's. _scope_test.py's HOSTILE_CONFIG sets each of these
+# keys, PINNED_CONFIG's included, to a value not its default, in the clone and in the
+# global file, and pr.diff and the lists stay the same bytes. What the plumbing does
+# read, each option below overrides: a driver's command or textconv (diff.<driver>.*,
+# through .gitattributes) and diff.ignoreSubmodules; and the rest fix what is asked of it
+# whatever its defaults: renames detected, myers, a/ and b/ prefixes, the whole tree, a
 # submodule as its commit ids.
 DIFF_OPTS = (
     "--no-ext-diff",

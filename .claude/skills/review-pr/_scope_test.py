@@ -324,7 +324,9 @@ HOSTILE_CONFIG = {
     "diff.interHunkContext": "9",
     "color.diff": "always",
     "color.ui": "always",
-    "core.quotePath": "true",
+    "core.quotePath": "false",
+    "core.abbrev": "40",
+    "diff.suppressBlankEmpty": "true",
     "core.autocrlf": "true",
     "core.symlinks": "false",
     "status.renames": "false",
@@ -345,12 +347,15 @@ def test_type_changes_and_a_mode_change_are_whole_under_any_config(
     work.mkdir()
     run(root, "init", "-q")
     (root / "l").symlink_to("tgt")
-    base = commit(root, {"s": "x\n", "sub": "y\n", "m.sh": "m\n", "f.txt": "a\n"})
+    base = commit(
+        root,
+        {"s": "x\n", "sub": "y\n", "m.sh": "m\n", "f.txt": "a\n", "é.txt": "x\n\ny\n"},
+    )
     (root / "s").unlink()
     (root / "s").symlink_to("target")
     (root / "l").unlink()
     (root / "m.sh").chmod(0o755)
-    commit(root, {"l": "now a file\n", "f.txt": "a\nb\n"})
+    commit(root, {"l": "now a file\n", "f.txt": "a\nb\n", "é.txt": "x\n\nz\n"})
     run(root, "rm", "-q", "sub")
     run(root, "update-index", "--add", "--cacheinfo", f"160000,{base},sub")
     run(root, "commit", "-q", "-m", "sub")
@@ -371,11 +376,15 @@ def test_type_changes_and_a_mode_change_are_whole_under_any_config(
         monkeypatch.setenv("GIT_CONFIG_GLOBAL", str(cfg))
     (work / "pr_meta.json").write_text(json.dumps(meta), encoding="utf-8")
     (work / "pr.diff").write_bytes(_scope.pr_diff(root, meta))
-    # The reviewer reads the same bytes under any config: its context, no color.
+    # The reviewer reads the same bytes under any config: its context, no color, a
+    # non-ASCII path quoted, abbreviated blob ids, a blank context line as a space.
     assert (work / "pr.diff").read_bytes() == clean
     assert b"\x1b[" not in clean and b"\n a\n" in clean
+    assert b'"a/\\303\\251.txt"' in clean and b"\n x\n \n-y\n" in clean
+    assert len(clean.split(b"\nindex ")[1].split(b"..")[0]) < 40
     want = {
         "f.txt": ("M", 1, 0),
+        "é.txt": ("M", 1, 1),
         "l": ("T", 1, 1),
         "m.sh": ("M", 0, 0),
         "s": ("T", 1, 1),
@@ -883,8 +892,10 @@ def test_every_attribute_sensitive_git_call_of_a_round_reads_the_merge_base(
     mbase = run(root, "merge-base", meta["baseRefOid"], meta["headRefOid"])
     source = f"--attr-source={mbase.decode().strip()}"
     sensitive = [a for a in calls if ATTRIBUTE_SENSITIVE & set(a)]
-    assert {a[1] for a in sensitive} == ATTRIBUTE_SENSITIVE - {"merge-tree"}
+    pins = len(_scope.PINNED_CONFIG)
+    assert {a[1 + pins] for a in sensitive} == ATTRIBUTE_SENSITIVE - {"merge-tree"}
     assert all(a[0] == source for a in sensitive), sensitive
+    assert all(a[1 : 1 + pins] == _scope.PINNED_CONFIG for a in sensitive), sensitive
 
 
 @pytest.mark.parametrize(
