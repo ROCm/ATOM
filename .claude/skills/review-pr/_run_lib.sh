@@ -440,6 +440,9 @@ run_panel() {
   pids=(); dirs=()
   for k in $(seq 1 "$NF"); do
     d="$W/finder-$k"; seed "$d"; dirs+=("$d")
+    # steps.json with every key and entry union asks for, empty (_panel.skeleton).
+    python3 "$SKILL/_panel.py" skeleton "$W" "$d" \
+      || fail flow 8 "could not write the finders' steps.json skeleton (the line above says why)"
     LENS="$(lens "$k")" REVIEW_PROJ="$AGENT_ROOT" bash "$SKILL/render.sh" worker "$d" > "$SBX_DIR/finder-$k.prompt"
     # The sandbox is built in the background job that runs it (sandbox_argv).
     { sandbox_for "$d" &&

@@ -267,19 +267,25 @@ This registers as `actions.runner.ROCm-ATOM.srdc-8-atom-review.service` once ins
 
 ## 2. Box config via the runner `.env` (loaded into every job)
 
-The workflow's review step sets no environment on purpose, so box-specific config lives
-in the runner's own `.env` (`/mnt/md0/atom-runner/.env` on srdc-24,
+The workflow sets only the run's own values (the review job's `PR`, `COMMENTER` and
+`ATOM_BOT_LOGIN`; the review step's read-only job token as `GH_TOKEN` and
+`ATOM_AGENT_GH_TOKEN`) and no machine fact, so box-specific config lives in the
+runner's own `.env` (`/mnt/md0/atom-runner/.env` on srdc-24,
 `/mnt/raid0/zufa/atom-runner/.env` on box308), which the runner injects into every job.
+Every block below names each machine variable `preflight.sh --machine-vars` lists, the
+one list of them (preflight checks each is set; check_prompts.py checks each block
+names each). Run a block as the runner's user: `$(id -u)` is that user's uid.
 
 **srdc-24** (tunnel mode — model reached over the network):
 
 ```bash
 mkdir -p /mnt/md0/atom-runner/tmp /mnt/md0/atom-runner/gh-config
-cat > /mnt/md0/atom-runner/.env <<'EOF'
+cat > /mnt/md0/atom-runner/.env <<EOF
 # Machine facts only. Policy (budgets, owner map, allowlist) lives in the repo --
 # see section 3.2 of the design spec.
 TMPDIR=/mnt/md0/atom-runner/tmp
 GH_CONFIG_DIR=/mnt/md0/atom-runner/gh-config
+XDG_RUNTIME_DIR=/run/user/$(id -u)
 PATH=/usr/local/bin:/usr/bin:/bin
 EOF
 ```
@@ -292,9 +298,10 @@ AMD gateway on its own).
 
 ```bash
 mkdir -p /mnt/raid0/zufa/atom-runner/tmp /mnt/raid0/zufa/atom-runner/gh-config
-cat > /mnt/raid0/zufa/atom-runner/.env <<'EOF'
+cat > /mnt/raid0/zufa/atom-runner/.env <<EOF
 TMPDIR=/mnt/raid0/zufa/atom-runner/tmp
 GH_CONFIG_DIR=/mnt/raid0/zufa/atom-runner/gh-config
+XDG_RUNTIME_DIR=/run/user/$(id -u)
 PATH=/usr/local/bin:/usr/bin:/bin
 ATOM_REVIEW_AGENT=/usr/local/bin/claude   # or wherever the local claude binary lives
 ANTHROPIC_BASE_URL=http://localhost:30000

@@ -84,8 +84,8 @@ round, a card a maintainer posts by hand included. The last round's open finding
 **Write the five answers into `$WORK/steps.json`'s `"answers"`, keys `"Q1"` … `"Q5"`,
 one line each.** `_panel.py union` will not take your findings without them — an
 inline `_Answer:_` blank left nothing behind, so a review that skipped this step read
-as identical to one that did it. (`steps.json` is one JSON object; Steps 1a, 4, 5, 6
-and 7.5 add their keys to it.)
+as identical to one that did it. (`steps.json` is there before you start, with every key
+and entry `union` asks for, empty: fill each in place, and keep every key.)
 
 **Q1 — What specifically changed computationally?**
 Not "improves MLA" — which kernel path, what data flow, what formula?

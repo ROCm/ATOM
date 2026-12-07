@@ -2,10 +2,11 @@
 
 The judgement standard this pipeline automates, written by the ATOM maintainers.
 Moved here from `SKILL.md` when the bot pipeline took that path (ROCm/ATOM PR #2762).
-It was authored in #2871. The 435-line body below is byte-identical to that file; the
-only change is this header, which replaces the five-line skill frontmatter -- the file
-is no longer a skill entry point, so the frontmatter would have declared a second skill
-with the same name. The bot's
+It was authored in #2871. The body below is that file's; this header replaces its
+skill frontmatter -- the file is no longer a skill entry point, so the frontmatter
+would have declared a second skill with the same name. Sections 1 and 2 are for a
+review by hand only: the bot runs nothing they name (its fetch is fetch.sh's, its
+agents read, they run no command). The bot's
 `rules.md` is derived from this document and from `references/rule-catalog.md` --
 section 3 below is where the N-family rules come from.
 
@@ -26,7 +27,7 @@ Two sources drive this review:
   type → rules, backbone file risk, rules A–G, perf evidence, housekeeping and
   AI-generated-code checks. Section 2 tells you which parts to open.
 
-## 1. Set up
+## 1. Set up (by hand only — the bot runs nothing here)
 
 1. The first tool call reads what the user gave (PR URL, issue, CI run). Then
    fetch the PR, its diff and every comment:
@@ -60,7 +61,7 @@ Two sources drive this review:
 
 Work in parallel throughout: independent reads and greps go out in the same turn.
 
-## 2. Understand before judging
+## 2. Understand before judging (by hand only — the bot runs nothing here)
 
 Answer these first, in your notes:
 1. What changed computationally — which kernel path, data flow, formula?

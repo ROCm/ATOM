@@ -267,6 +267,50 @@ def check_no_write_grants(wf):
     return 0
 
 
+ENV_START, ENV_END = "/.env <<EOF\n", "\nEOF\n"
+
+
+def check_env_blocks():
+    """Each runner `.env` block of RUNNER-SETUP.md (between ENV_START and ENV_END, the
+    heredoc every block writes) sets every machine variable preflight.sh lists
+    (`--machine-vars`, the one list): the block is read by bash itself, as a runner's
+    .env is a list of assignments, and each variable must come out non-empty."""
+    names = subprocess.run(
+        ["bash", str(HERE / "preflight.sh"), "--machine-vars"],
+        capture_output=True,
+        text=True,
+        check=True,
+    ).stdout.split()
+    text = (HERE / "RUNNER-SETUP.md").read_text(encoding="utf-8")
+    blocks, at = [], text.find(ENV_START)
+    while at >= 0:
+        end = text.find(ENV_END, at)
+        blocks.append(text[at + len(ENV_START) : end + 1])
+        at = text.find(ENV_START, end)
+    probe = (
+        'set -a; . /dev/stdin; for v in "$@"; do [ -n "${!v:-}" ] || echo "$v"; done'
+    )
+    bad = 0
+    for k, block in enumerate(blocks, 1):
+        missing = subprocess.run(
+            ["bash", "-c", probe, "probe", *names],
+            input=block,
+            capture_output=True,
+            text=True,
+            env={"PATH": os.environ.get("PATH", "")},
+            check=False,
+        ).stdout.split()
+        if missing:
+            print(f"❌ RUNNER-SETUP.md .env block {k} lacks {', '.join(missing)}")
+            bad += 1
+    if len(blocks) < 2 or not names:
+        print(f"❌ RUNNER-SETUP.md: {len(blocks)} .env block(s), {names} machine vars")
+        return 1
+    if not bad:
+        print(f"✅ each of the {len(blocks)} runner .env blocks sets {' '.join(names)}")
+    return bad
+
+
 def main():
     skill = _skill_md()
     bad = 0
@@ -286,6 +330,7 @@ def main():
             )
             bad += 1
     bad += check_owners()
+    bad += check_env_blocks()
     wf, why = _workflow()
     if wf is None:
         _skip("the workflow checks", why)

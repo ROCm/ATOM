@@ -153,8 +153,9 @@ left out: fix what it names and run it again.
 # 4. Operational requirements (SKILL.md does not cover these; they are the orchestration layer's)
 
 1. **Land it to disk before going deep.** The upstream gateway can interrupt. In this order: read SKILL.md → do the Step 2 five questions →
-   **immediately write `{{WORK}}/steps.json` with its `"answers"`** → then continue the rest,
-   adding each step's key to it as soon as that step is done. Write `card.json` LAST: it is
+   **immediately fill `{{WORK}}/steps.json`'s `"answers"`** (the run wrote it with every
+   key, empty) → then continue the rest, filling each step's key as soon as that step is
+   done, never dropping a key (`"priors": {}` too). Write `card.json` LAST: it is
    what tells the run you finished.
 2. **Name files by their repo-relative path**, with no `head/` / `merge-target/` prefix,
    in each finding's `file`, `via` and in the ledger's reasons, and say in `side` which

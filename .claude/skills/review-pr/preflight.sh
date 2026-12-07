@@ -28,6 +28,12 @@ runtime_checks() {
       "gh api --paginate --slurp rate_limit" \
       "fetch.sh reads the PR's reviews with gh api graphql --paginate --slurp: install a gh that has --slurp (RUNNER-SETUP.md)"
 }
+# The machine variables a review needs from the runner's .env (RUNNER-SETUP.md section
+# 2): the one list of them. check_prompts.py checks each .env block there names each.
+MACHINE_VARS="TMPDIR GH_CONFIG_DIR XDG_RUNTIME_DIR PATH"
+if [ "${1:-}" = --machine-vars ]; then
+  echo "$MACHINE_VARS"; exit 0
+fi
 if [ "${1:-}" = --runtime ]; then
   runtime_checks
   [ "$bad" -eq 0 ]; exit
@@ -61,6 +67,11 @@ else
   # A check that did not run is not a check that passed: all selftest said, as it said it.
   echo "  ❌ selftest.sh failed (exit $st_rc); what it said:"; printf '%s\n' "$st"; bad=$((bad+1))
 fi
+
+echo "[runner .env]"
+for _v in $MACHINE_VARS; do
+  chk "$_v set" "[ -n \"\${$_v:-}\" ]" "set $_v in the runner's .env (RUNNER-SETUP.md section 2)"
+done
 
 echo "[runtime]"
 runtime_checks

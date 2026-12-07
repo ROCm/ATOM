@@ -371,6 +371,39 @@ def test_steps_json_left_undone_drops_the_finder(work, broken):
     )
 
 
+@pytest.mark.parametrize("round_", [1, 2])
+def test_the_skeleton_holds_every_key_and_entry_union_asks_for(work, round_):
+    """The run writes steps.json before a finder runs (_panel.py skeleton): every key
+    step_problems asks for -- `"priors": {}` in round 1 --, each entry this round
+    requires; what is left is only values to fill, and a filled one passes."""
+    prior = [{"id": "r1.1.1"}] if round_ == 2 else []
+    scope(work, round_, prior=prior)
+    tier(work, "a.py", "TIER1")
+    d = work / "finder-1"
+    d.mkdir()
+    assert _panel.main(["skeleton", str(work), str(d)]) == 0
+    s = json.loads((d / "steps.json").read_text())
+    assert s["priors"] == (
+        {} if round_ == 1 else {"r1.1.1": {"disposition": "", "why": ""}}
+    )
+    assert (
+        set(s["core_files"]) == {"a.py"} and s["core_files"]["a.py"]["tier"] == "TIER1"
+    )
+    bad = _panel.step_problems(s, set(), _panel.Round(work))
+    assert bad and not [b for b in bad if "lacks" in b or "is not an object" in b]
+    keys = {"priors", "answers", "diagnostic", "core_files", "ledger"}
+    for key in keys:
+        cut = {k: v for k, v in s.items() if k != key}
+        assert f"{key} is not an object" in _panel.step_problems(
+            cut, set(), _panel.Round(work)
+        )
+    filled = steps(
+        set(), backbone=["a.py"], priors={"r1.1.1": "fixed"} if prior else {}
+    )
+    assert set(filled) == set(s) == keys
+    assert _panel.step_problems(filled, set(), _panel.Round(work)) == []
+
+
 def tier(work, path, value):
     facts = json.loads((work / "rules.json").read_text())
     facts["tiers"][path] = value

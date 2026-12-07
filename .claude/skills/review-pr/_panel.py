@@ -1120,10 +1120,31 @@ def gate(work, sat):
     return 0
 
 
+def skeleton(rnd):
+    """steps.json as the run writes it into a finder's directory before the finder
+    runs: every key step_problems asks for, with every entry this round requires (a
+    disposition per open finding of the last round -- `{}` in round 1 --, the answers,
+    the checks, a backbone file's entry at triage.py's tier, a verdict per derived rule),
+    each value empty for the finder to fill. The one list of steps.json's keys: SKILL.md
+    names none of them by heart."""
+    return {
+        "priors": {fid: {"disposition": "", "why": ""} for fid in rnd.prior},
+        "answers": dict.fromkeys(ANSWERS, ""),
+        "diagnostic": dict.fromkeys(CHECKS, ""),
+        "core_files": {
+            p: {"tier": rnd.tiers[p], "status": "", "why": ""} for p in rnd.backbone
+        },
+        "ledger": {r: {"verdict": "", "why": ""} for r in rnd.rules},
+    }
+
+
 def main(argv):
     """union <work> <note> <finder-dir or ''>... | seat <work> <name>
-    | gate <work> [<seat name>...]."""
+    | gate <work> [<seat name>...] | skeleton <work> <finder-dir>."""
     try:
+        if len(argv) == 3 and argv[0] == "skeleton":
+            write_json(pathlib.Path(argv[2]) / STEPS, skeleton(Round(argv[1])))
+            return 0
         if len(argv) >= 4 and argv[0] == "union":
             return union(argv[1], argv[2], argv[3:])
         if len(argv) == 3 and argv[0] == "seat":
