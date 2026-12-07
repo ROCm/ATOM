@@ -866,3 +866,22 @@ def gstore_b128_dev(addr, val):
     splits 16 B into two b64); visible to other CUs past the issuer's s_wait_storecnt 0, no fence / global_wb."""
     llvm.inline_asm(None, [_v(fx.Int64(addr)), _v(val)], "global_store_b128 $0, $1, off scope:SCOPE_DEV", "v,v,~{memory}",
                     has_side_effects=True)
+
+
+# (rot) runtime cluster rotation of the role index: ROT[0] = the kernel's rot argument (set at the start of the traced body), None = identity
+ROT = [None]
+
+
+def rot_bid():
+    x = fx.Int32(fx.block_idx.x)
+    r = ROT[0]
+    if r is None:
+        return x
+    return ((((x >> 4) + r) & fx.Int32(15)) * fx.Int32(16)) + (x & fx.Int32(15))
+
+
+@_ASTR.transform
+def lite_put(addr):
+    """(C2 kt-lite) thread 0 of the CTA stores the low 32 bits of the 100 MHz steady counter at addr."""
+    if fx.thread_idx.x == 0:
+        gstore(addr, fx.Int32(clock()))

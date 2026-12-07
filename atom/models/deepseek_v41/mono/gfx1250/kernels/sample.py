@@ -692,6 +692,7 @@ COM_N, COM_CUR, COM_CAND, COM_CST, COM_CS0, COM_CS1, COM_W, COM_FIRSTP, COM_SLOT
 # the target launch's steady-counter stamps (100 MHz): prep's entry (COM_T0), each CTA's exit from the target launch
 # (COM_EXIT + CTA): the host's poll-timeout check (``runner.launch``: no timing events on the step's stream)
 COM_T0, COM_EXIT, COM_NEXIT = 25, 32, 256
+COM_LITE = COM_EXIT + COM_NEXIT   # (kt-lite) 256 words, a CTA's [start stamp (low 32 bits) | exit of the entry's second handoff (high 32 bits)]: the cluster-rotation classifier
 COM_WMAX = 8                 # cursor row width bound (the history + 1: 4 for 4-grams)
 
 

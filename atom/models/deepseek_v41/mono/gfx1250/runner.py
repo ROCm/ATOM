@@ -52,6 +52,7 @@ logger = logging.getLogger("atom")
 # The TileRT-structured step (kernels/step.py: one row cluster a request, the mix partials' [8]-row layout) is the
 # c1 shape: one request (6 rows). Wider steps take the production path.
 MAX_STEP_ROWS = 6
+ROT_N = 4   # the cluster rotations (whole-cluster shifts 0..3 reach every split of the 8 cluster groups)
 
 
 def _base_model(model):
@@ -212,7 +213,13 @@ class SingleStepRunner(StepInputs):
             raise MonoUnsupported("tcom: fewer exit stamps than the step's CTAs")
         self._ts_words = (SPF.COM_T0, SPF.COM_EXIT + SPF.COM_NEXIT)
         self._ts_host = torch.zeros(self._ts_words[1] - self._ts_words[0], dtype=torch.int64, pin_memory=True)
-        self._ts_owed = False
+        self._ts_owed = self._ts_lite_owed = False
+        self._rot, self._rot_hist, self._rot_left, self._rot_rid = 0, [], self.ROT_VOTE, None   # (the step's cluster rotation; this request's votes; votes left; the request)
+        self._lite_host = torch.zeros(256, dtype=torch.int32, pin_memory=True)   # (kt-lite stamps: the receive buffer past the STOP word)
+        lo_ = self.K["step"].STOP_OFF + self.K["step"].LITE_PAD
+        if lo_ + 1024 > RECV_BYTES:
+            raise MonoUnsupported("receive buffer too small for the kt-lite stamps")
+        self._lite_src = self.peer.storage[lo_ : lo_ + 1024].view(torch.int32)
         logger.info(
             "V4.1 single-launch step: %.1f MB scratch, %.1f MB receive (rank %d)",
             sum(t.numel() for t in self.scratch.values()) / 2**20,
@@ -335,6 +342,7 @@ class SingleStepRunner(StepInputs):
             T_.tp.data_ptr(),
             0,  # lo / hi: the target layer range of a split launch (one launch: every layer)
             len(self.base.layers),
+            self._rot,
         )
 
     def _layer_ids(self):
@@ -373,7 +381,6 @@ class SingleStepRunner(StepInputs):
         self._sampling(batch, rows // ROWS_PER_REQ)
         engs, key = self._host_inputs(input_ids, forward_context)
         launches = self._fast_launchers(rows)
-        args = (*self._launch_args(), torch.cuda.current_stream())
 
         er = self._eng_rows
         if getattr(self, "_eng_staged", None) is not None:
@@ -403,14 +410,13 @@ class SingleStepRunner(StepInputs):
                 # kernels wait for this GPU's is a cross-GPU circular wait; the launch also reads the embedding rows
                 er.join()
             self._device_inputs(input_ids, forward_context, engs)
-            launches[0](*args[:-1], torch.cuda.current_stream())
+            launches[0](*self._launch_args(), torch.cuda.current_stream())
 
         # the device round's advance runs in this step's preparation (``advances``): its own build, so its own graph
         # (only on the device-round step the round laid out for it: a flag left by a step the launch did not serve lapses)
         md = forward_context.attn_metadata
         adv = self._adv = bool(self._adv_next) and md.served_by_round is RoundService.DEVICE
         self._adv_next = False
-        gk = (rows, adv)
         # the previous step's STOP copy (never waited for while a graph captures -- the check then runs at the next eager
         # launch), before this step's launch
         if not torch.cuda.is_current_stream_capturing():
@@ -433,6 +439,13 @@ class SingleStepRunner(StepInputs):
                 f"V4.1 single-launch step: a device poll timed out (STOP generation {stop & 0x7FFFFFFF:#x}, "
                 f"rank {self.rank}); the step's outputs are invalid"
             )
+        rid = tuple(batch.req_ids[: rows // ROWS_PER_REQ]) if batch is not None else None
+        if rid != self._rot_rid:   # (a new request: the hardware queue drew its split anew; vote its first steps' classes)
+            self._rot_rid, self._rot_hist, self._rot_left, self._ts_lite_owed = rid, [], self.ROT_VOTE, False
+        if self._ts_lite_owed and not torch.cuda.is_current_stream_capturing():
+            self._ts_lite_owed = False
+            self._rot_vote(self._lite_host)
+        gk = (rows, adv, self._rot)   # (a graph a rotation: the launch's rot argument is baked into it)
         g = self._graphs.get(gk)
         if g is not None and g[0] == key:
             g[1].replay()
@@ -440,23 +453,64 @@ class SingleStepRunner(StepInputs):
         elif self._seen.get(gk) == key:
             # the same addresses / shapes as the width's previous (eager) step: capture its preparation and first
             # launch, then replay -- a key change (a reallocation, a geometry or plan-capacity change) recaptures
-            gr = torch.cuda.CUDAGraph()
-            with torch.cuda.graph(gr, capture_error_mode="thread_local"):
-                first()
-            self._graphs[gk] = (key, gr, self._com)
+            t_cap = time.perf_counter()
+            cur = self._rot
+            for rot in range(ROT_N):   # every rotation at once: a later switch replays a graph that exists (the capture only records)
+                self._rot = rot
+                gr = torch.cuda.CUDAGraph()
+                with torch.cuda.graph(gr, capture_error_mode="thread_local"):
+                    first()
+                self._graphs[(rows, adv, rot)] = (key, gr, self._com)
+            self._rot = cur
             logger.info(
-                "V4.1 single-launch step: captured the preparation graph of %d rows (rank %d)",
+                "V4.1 single-launch step: captured the preparation graphs of %d rows, %d rotations, %.1f ms (rank %d)",
                 rows,
+                ROT_N,
+                (time.perf_counter() - t_cap) * 1000,
                 self.rank,
             )
-            gr.replay()
+            self._graphs[gk][1].replay()
         else:
             self._seen[gk] = key
             first()
         # the verdict is ready here (and the target launch's stamps); the draft launch follows on the same stream
         self._ev_verify.record()
-        self._draft_pending = (launches[1], args)
+        self._draft_pending = (launches[1], (*self._launch_args(), torch.cuda.current_stream()))
         self._qrow = self._qrow_next
+
+    # The step's 16 clusters (256 CTAs) are dispatched by the hardware queue to two halves of the GPU. Which clusters share a half
+    # is set whenever the queue starts again after it was drained (drawn anew each time; steady while the queue stays busy), and
+    # the step runs 3-5% slower for some splits (layers 1800 / 1840 / 1890 us). The launch's ``rot`` argument rotates the kernel's
+    # role index by whole clusters (kernels.device.rot_bid: role cluster = (hardware cluster + rot) % 16); every role computes what
+    # it always did. Each target launch stamps every CTA's start (the steady counter is the same on every XCD): the 8 cluster
+    # groups' mean start offsets show 4 early / 4 late groups (+-0.1 us); the late window's first group is the class c (0..7).
+    # Rotation (-c) % 4 puts the late window on the groups {0..3} | {4..7}, the fastest split. The last ROT_VOTE steps' classes vote
+    # (a single step's class is wrong ~3 % of the time).
+    ROT_VOTE = 5
+
+    def _rot_vote(self, w) -> None:
+        import numpy as np
+
+        a = w.numpy().astype(np.int64) & 0xFFFFFFFF
+        if (a == 0).any():
+            return
+        sk = ((a - a[0] + 2**31) & 0xFFFFFFFF) - 2**31   # (start offsets, 10 ns: later = larger; wrap-safe)
+        sk = sk - np.median(sk)
+        g = sk.reshape(16, 16).mean(1).reshape(2, 8).mean(0)   # (the 8 cluster groups: cluster % 8)
+        g = g - g.mean()
+        win = np.array([[1 if ((k - s) % 8) < 4 else -1 for k in range(8)] for s in range(8)], dtype=np.float64)
+        c = int(np.argmax(win @ g / (np.linalg.norm(win, axis=1) * np.linalg.norm(g) + 1e-12)))
+        h = self._rot_hist
+        h.append(c % 4)
+        self._rot_left -= 1
+        p = max(range(4), key=h.count)
+        if h.count(p) >= 3 or len(h) >= self.ROT_VOTE:   # (decided: the request's split is steady from here on)
+            self._rot_left = 0
+            d = (-p) % 4
+            self._rot_changes = getattr(self, "_rot_changes", 0) + int(d != self._rot)
+            logger.info("V4.1 single-launch step: cluster class %d, rotation %d -> %d (rank %d, %d rotation changes so far)",
+                        p, self._rot, d, self.rank, self._rot_changes)
+            self._rot = d
 
     def refresh_weights(self) -> None:
         """After a weight sync (``derived.refresh_derived_weights``, between steps): the tables' derived tensors rebuilt
@@ -563,6 +617,9 @@ class SingleStepRunner(StepInputs):
             self._stop_host.copy_(self._stop, non_blocking=True)
             a_, b_ = self._ts_words
             self._ts_host.copy_(self.scratch["tcom"].view(torch.int64)[a_:b_], non_blocking=True)
+            if self._rot_left > 0:   # (kt-lite stamps: only while this request's classes are being voted)
+                self._lite_host.copy_(self._lite_src, non_blocking=True)
+                self._ts_lite_owed = True
             self._ts_owed = True
             self._stop_ready.record()
         hb = self.scratch["outh"]
