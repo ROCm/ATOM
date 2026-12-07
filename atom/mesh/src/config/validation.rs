@@ -126,10 +126,18 @@ impl ConfigValidator {
 
     fn validate_policy(policy: &PolicyConfig) -> ConfigResult<()> {
         match policy {
-            PolicyConfig::Random
-            | PolicyConfig::RoundRobin
-            | PolicyConfig::DpSticky
-            | PolicyConfig::LeastLoad { .. } => {}
+            PolicyConfig::Random | PolicyConfig::RoundRobin | PolicyConfig::LeastLoad { .. } => {}
+            PolicyConfig::DpSticky {
+                rebalance_factor: Some(factor),
+                ..
+            } if !(factor.is_finite() && *factor >= 1.0) => {
+                return Err(ConfigError::InvalidValue {
+                    field: "dp_sticky_rebalance_factor".to_string(),
+                    value: factor.to_string(),
+                    reason: "Must be a finite number >= 1.0".to_string(),
+                });
+            }
+            PolicyConfig::DpSticky { .. } => {}
             PolicyConfig::Agentic {
                 request_token_equivalent: _,
                 eviction_interval_secs,
@@ -807,11 +815,40 @@ mod tests {
         };
 
         assert!(pd(PolicyConfig::Random, Some(agentic.clone()), None).is_ok());
-        let dp_sticky = Some(PolicyConfig::DpSticky);
+        let dp_sticky = Some(PolicyConfig::dp_sticky());
         assert!(pd(agentic.clone(), None, dp_sticky).is_ok());
         let error = pd(agentic.clone(), None, None).unwrap_err().to_string();
         assert!(error.contains("agentic places prefill only"), "{error}");
         assert!(pd(PolicyConfig::Random, None, Some(agentic)).is_err());
+    }
+
+    #[test]
+    fn test_validate_dp_sticky_rebalance_factor() {
+        let with_factor = |factor| {
+            let PolicyConfig::DpSticky {
+                request_token_equivalent,
+                rebalance_slack,
+                ..
+            } = PolicyConfig::dp_sticky()
+            else {
+                unreachable!()
+            };
+            ConfigValidator::validate_policy(&PolicyConfig::DpSticky {
+                request_token_equivalent,
+                rebalance_factor: factor,
+                rebalance_slack,
+            })
+        };
+        assert!(with_factor(None).is_ok());
+        assert!(with_factor(Some(1.0)).is_ok());
+        assert!(with_factor(Some(2.5)).is_ok());
+        for bad in [0.5, 0.0, -1.0, f64::NAN, f64::INFINITY] {
+            let error = with_factor(Some(bad)).unwrap_err().to_string();
+            assert!(
+                error.contains("dp_sticky_rebalance_factor"),
+                "{bad}: {error}"
+            );
+        }
     }
 
     #[test]
@@ -846,7 +883,7 @@ mod tests {
         };
         assert!(pd(
             PolicyConfig::Random,
-            Some(PolicyConfig::DpSticky),
+            Some(PolicyConfig::dp_sticky()),
             Some(least_load.clone())
         )
         .is_ok());

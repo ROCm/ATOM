@@ -1700,6 +1700,69 @@ mod e_adapter {
         assert_eq!(body, before);
     }
 
+    /// The prefill leg must finish length-capped for vLLM's Mooncake connector to
+    /// send its KV: one token, no EOS, no stop tokens. Decode keeps the client's
+    /// stop settings.
+    #[test]
+    fn vllm_prefill_leg_finishes_length_capped() {
+        let (adapter, ctx) = vllm_pair_for("http://p:8000", 0);
+        let client = json!({
+            "messages": [{"role": "user", "content": "hi"}],
+            "max_tokens": 64,
+            "max_completion_tokens": 64,
+            "stream": true,
+            "stream_options": {"include_usage": true},
+            "stop": ["\n"],
+            "stop_token_ids": [7],
+            "ignore_eos": false,
+            "min_tokens": 0,
+        });
+
+        let mut prefill = client.clone();
+        adapter.inject_prefill_fields(&mut prefill, &ctx).unwrap();
+        assert_eq!(prefill["max_tokens"], 1);
+        assert_eq!(prefill["max_completion_tokens"], 1);
+        assert_eq!(prefill["min_tokens"], 1);
+        assert_eq!(prefill["ignore_eos"], true);
+        assert_eq!(prefill["stream"], false);
+        for key in ["stop", "stop_token_ids", "stream_options"] {
+            assert!(prefill.get(key).is_none(), "prefill keeps {key}");
+        }
+        assert_eq!(prefill["messages"], client["messages"]);
+
+        let mut decode = client.clone();
+        adapter.inject_decode_fields(&mut decode, &ctx).unwrap();
+        for key in [
+            "stop",
+            "stop_token_ids",
+            "ignore_eos",
+            "min_tokens",
+            "max_tokens",
+        ] {
+            assert_eq!(decode[key], client[key], "decode changed {key}");
+        }
+    }
+
+    /// A client body without stop settings gets the same prefill fields, and the
+    /// batch path (one request per vLLM Mooncake prefill) matches it.
+    #[test]
+    fn vllm_prefill_leg_finishes_length_capped_without_client_stop_fields() {
+        let (adapter, ctx) = vllm_pair_for("http://p:8000", 0);
+        let mut prefill = json!({"prompt": "hi"});
+        adapter.inject_prefill_fields(&mut prefill, &ctx).unwrap();
+        assert_eq!(prefill["min_tokens"], 1);
+        assert_eq!(prefill["ignore_eos"], true);
+        assert!(prefill.get("max_completion_tokens").is_none());
+
+        let mut batch = json!({"prompt": "hi", "stop": ["x"]});
+        adapter
+            .inject_batch_prefill_fields(&mut batch, &ctx, 1)
+            .unwrap();
+        assert_eq!(batch["min_tokens"], 1);
+        assert_eq!(batch["ignore_eos"], true);
+        assert!(batch.get("stop").is_none());
+    }
+
     #[test]
     fn vllm_inject_decode_on_non_object_returns_body_not_object() {
         let (adapter, ctx) = vllm_pair_for("http://p:8000", 0);
