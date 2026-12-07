@@ -100,7 +100,6 @@ jobs:
     timeout-minutes: 150    # bound a wedged review; the single runner must not be pinned for GitHub's 6h default
     env:
       PR: ${{ github.event.issue.number }}          # issue number == PR number here
-      COMMENTER: ${{ github.event.comment.user.login }}
       # The bot's login, for every step: the review step counts the rounds by it
       # (_scope.py) and _publish.py refuses a token that is not its.
       ATOM_BOT_LOGIN: ${{ vars.ATOM_BOT_LOGIN }}
