@@ -96,7 +96,46 @@ def test_an_added_file_without_the_header_fails_and_markdown_is_not_read(
 def test_a_base_git_cannot_resolve_fails(tmp_path, capsys):
     rc, out = run(repo(tmp_path), capsys, "origin/no-such-branch")
     assert rc == 1
-    assert out.startswith("git merge-base failed (exit ")
+    assert out.startswith("git merge-base failed: ")
+
+
+def test_a_file_moved_then_edited_is_added_under_any_rename_config(
+    tmp_path, capsys, monkeypatch
+):
+    """HOSTILE_SWEEPS A: `git mv` plus an edit is a rename to git's default diff, never
+    `A`; the check reads no rename (`--no-renames`), so the new path is added, whatever
+    diff.renames the clone or the global file sets."""
+    top = repo(tmp_path)
+    commit(top, {"old_tool.py": "".join(f"x{i} = {i}\n" for i in range(30))})
+    git(top, "update-ref", "refs/remotes/origin/main", "HEAD")
+    git(top, "mv", "old_tool.py", "new_tool.py")
+    with (top / "new_tool.py").open("a") as fh:
+        fh.write("y = 1\n")
+    git(top, "commit", "-qam", "move and edit")
+    cfg = tmp_path / "gitconfig"
+    cfg.write_text("[diff]\n\trenames = copies\n\tnoprefix = true\n")
+    monkeypatch.setenv("GIT_CONFIG_GLOBAL", str(cfg))
+    git(top, "config", "diff.renames", "copies")
+    assert run(top, capsys) == (1, "new_tool.py: no MIT header\n1 added\n")
+
+
+def test_a_copy_is_added(tmp_path, capsys):
+    top = repo(tmp_path)
+    body = "".join(f"x{i} = {i}\n" for i in range(30))
+    commit(top, {"tool.py": HEADER + body})
+    git(top, "update-ref", "refs/remotes/origin/main", "HEAD")
+    commit(top, {"tool_copy.py": body})
+    assert run(top, capsys) == (1, "tool_copy.py: no MIT header\n1 added\n")
+
+
+def test_the_committed_blob_is_read_not_the_worktree(tmp_path, capsys):
+    """An uncommitted edit neither hides a committed file's missing header nor
+    invents one: the check is of HEAD."""
+    top = repo(tmp_path)
+    commit(top, {"bad.py": "x = 1\n", "good.py": HEADER})
+    (top / "bad.py").write_text(HEADER)
+    (top / "good.py").write_text("x = 1\n")
+    assert run(top, capsys) == (1, "bad.py: no MIT header\n2 added\n")
 
 
 def test_it_runs_as_selftest_runs_it(tmp_path):

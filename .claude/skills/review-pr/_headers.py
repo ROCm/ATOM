@@ -3,18 +3,23 @@
 # Copyright (c) 2026 ATOM Project Contributors
 """Every Python (.py), shell (.sh), YAML (.yaml, .yml) and shebang script (no extension,
 first line #!) a branch adds begins with the three-line header CLAUDE.md names, after its
-shebang; no other file is read (Markdown carries none in this repository). The added files are git's
-own list (-z), against HEAD's merge base with <base ref>; a branch that adds none passes,
-and a git that cannot name that base or that list fails the check (a shallow clone has
-no merge base).
+shebang; no other file is read (Markdown carries none in this repository). The added
+files are git's own list (-z), against HEAD's merge base with <base ref>, with no rename
+or copy detection (`--no-renames`: a file moved and edited is added), under _panel.git's
+neutral config; each is read as HEAD's blob, never the worktree's copy, and a symbolic
+link or a submodule is no file to read. A branch that adds none passes, and a git that
+cannot name that base or that list fails the check (a shallow clone has no merge base).
 
     python3 _headers.py <repository top> <base ref>    exit 0 when every one has it
 """
 
 import os
 import pathlib
-import subprocess
 import sys
+
+sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
+import _panel
+import _scope
 
 HEADER = [
     "# SPDX-License-Identifier: MIT",
@@ -24,25 +29,32 @@ HEADER = [
 COMMENTED = {".py", ".sh", ".yaml", ".yml"}
 
 
-def git(top, *args):
-    """git's stdout for `args` in `top`; CalledProcessError when git fails."""
-    argv = ["git", "-C", str(top), *args]
-    return subprocess.run(argv, capture_output=True, check=True).stdout
-
-
 def added(top, base_ref):
     """The paths HEAD adds since its merge base with `base_ref`, as git lists them."""
-    base = git(top, "merge-base", "HEAD", base_ref).decode().strip()
-    out = git(top, "diff", "-z", "--name-only", "--diff-filter=A", base, "HEAD")
+    base = _panel.git(top, "merge-base", "HEAD", base_ref).decode().strip()
+    out = _panel.git(
+        top,
+        "diff",
+        "-z",
+        "--name-only",
+        "--no-renames",
+        "--no-relative",
+        "--diff-filter=A",
+        base,
+        "HEAD",
+    )
     return [os.fsdecode(name) for name in out.split(b"\0") if name]
 
 
-def lacks_header(path):
-    """True when `path` is Python, shell, YAML or a shebang script and does not begin
-    with HEADER."""
-    head = path.read_bytes()[:4096].decode(errors="replace").splitlines()
+def lacks_header(name, data):
+    """True when the file `name`, whose bytes are `data` (None: no regular file), is
+    Python, shell, YAML or a shebang script and does not begin with HEADER."""
+    if data is None:
+        return False
+    head = data[:4096].decode(errors="replace").splitlines()
     shebang = bool(head) and head[0].startswith("#!")
-    if path.suffix not in COMMENTED and not (path.suffix == "" and shebang):
+    suffix = pathlib.PurePosixPath(name).suffix
+    if suffix not in COMMENTED and not (suffix == "" and shebang):
         return False
     return head[int(shebang) : int(shebang) + 3] != HEADER
 
@@ -54,11 +66,10 @@ def main(argv):
     top, base_ref = pathlib.Path(argv[0]), argv[1]
     try:
         names = added(top, base_ref)
-    except subprocess.CalledProcessError as exc:
-        err = exc.stderr.decode(errors="replace").strip()
-        print(f"git {exc.cmd[3]} failed (exit {exc.returncode}): {err}")
+        bad = [n for n in names if lacks_header(n, _scope.blob(top, "HEAD", n))]
+    except (_panel.GitError, _scope.ScopeError) as exc:
+        print(exc)
         return 1
-    bad = [name for name in names if lacks_header(top / name)]
     for name in bad:
         print(f"{name}: no MIT header")
     print(f"{len(names)} added")
