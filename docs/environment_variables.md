@@ -817,7 +817,7 @@ rank configuration, deployment requirements, and registration lifetime.
 
 ## Mooncake PD decode admission
 
-Read on the decode (`kv_consumer`); a prefill (`kv_producer`) ignores them, so one environment can be exported to both. See [Decode admission](../recipes/pd_disaggregation_guide.md#decode-admission) for what each limit bounds. The older `pd_admission` object in `--kv-transfer-config` (`enabled` and the same three keys) still works; a variable set here wins over its key.
+Read on the decode (`kv_consumer`); a prefill (`kv_producer`) ignores them, so one environment can be exported to both. See [Decode admission](../recipes/pd_disaggregation_guide.md#decode-admission) for what each limit bounds. These variables are the only way to configure it: a `pd_admission` object in `--kv-transfer-config` fails startup.
 
 | Variable | Type | Default | Description |
 |----------|------|---------|-------------|

@@ -14,32 +14,22 @@ from atom.utils import envs
 logger = logging.getLogger("atom")
 
 _LIMITS = (
-    "max_pending_kv_bytes",
-    "max_pending_kv_fraction",
-    "num_reserved_decode_tokens",
+    "ATOM_PD_ADMISSION_MAX_PENDING_KV_BYTES",
+    "ATOM_PD_ADMISSION_MAX_PENDING_KV_FRACTION",
+    "ATOM_PD_ADMISSION_NUM_RESERVED_DECODE_TOKENS",
 )
 
 
-def _env_name(limit: str) -> str:
-    return f"ATOM_PD_ADMISSION_{limit.upper()}"
-
-
-def _fraction(source: str, value):
-    if value is None:
-        return None
+def _fraction(name: str, value):
     # NaN and infinities fail the range check too.
-    if (
-        isinstance(value, bool)
-        or not isinstance(value, (int, float))
-        or not 0 < value <= 1
-    ):
-        raise ValueError(f"{source} must be in (0, 1]")
+    if value is not None and not 0 < value <= 1:
+        raise ValueError(f"{name} must be in (0, 1]")
     return value
 
 
-def _positive_int(source: str, value):
-    if value is not None and (type(value) is not int or value <= 0):
-        raise ValueError(f"{source} must be a positive integer")
+def _positive_int(name: str, value):
+    if value is not None and value <= 0:
+        raise ValueError(f"{name} must be a positive integer")
     return value
 
 
@@ -64,34 +54,27 @@ class PdAdmissionController:
 
     @classmethod
     def from_config(cls, config, connector, block_manager, *, first_decode_tokens):
-        # `ATOM_PD_ADMISSION*` configure it; the older `pd_admission` object in
-        # `kv_transfer_config` still does, and a variable set wins over its key.
-        options = (config.kv_transfer_config or {}).get("pd_admission", {})
-        if not isinstance(options, dict):
-            raise TypeError("pd_admission must be an object")
-        if type(options.get("enabled", False)) is not bool:
-            raise ValueError("pd_admission.enabled must be a boolean")
-        if kv_config_has_producer(config.kv_transfer_config) and not options.get(
-            "enabled", False
-        ):
-            # The variables are the decode's, and a prefill is often launched
-            # with the same environment.
+        if "pd_admission" in (config.kv_transfer_config or {}):
+            raise ValueError(
+                "kv_transfer_config.pd_admission is not read; set "
+                "ATOM_PD_ADMISSION=1 and the ATOM_PD_ADMISSION_* limits instead"
+            )
+        # The variables are the decode's, and a prefill is often launched with
+        # the same environment.
+        if kv_config_has_producer(config.kv_transfer_config):
             return None
-        env_limits = {
+        limits = {
             name: value
             for name in _LIMITS
-            if (value := getattr(envs, _env_name(name))) is not None
+            if (value := getattr(envs, name)) is not None
         }
-        if not (envs.ATOM_PD_ADMISSION or options.get("enabled", False)):
-            if env_limits:
+        if not envs.ATOM_PD_ADMISSION:
+            if limits:
                 logger.warning(
                     "%s set without ATOM_PD_ADMISSION=1; PD admission is off",
-                    ", ".join(_env_name(name) for name in env_limits),
+                    ", ".join(limits),
                 )
             return None
-        unknown = options.keys() - {"enabled", *_LIMITS}
-        if unknown:
-            raise ValueError(f"Unknown pd_admission options: {sorted(unknown)}")
         if connector is None or not connector.supports_pd_admission:
             raise ValueError("PD admission requires a Mooncake consumer")
         if (
@@ -111,36 +94,33 @@ class PdAdmissionController:
         if len(entry_bytes) != 1 or entry_bytes[0] <= 0:
             raise ValueError("PD admission requires a single paged KV pool layout")
         block_bytes = entry_bytes[0]
-        limits = {name: options[name] for name in _LIMITS if name in options}
-        for name, value in limits.items():
-            if value is None:
-                raise ValueError(f"pd_admission.{name} cannot be null; omit it")
-        limits.update(env_limits)
-
-        def source(name):
-            return _env_name(name) if name in env_limits else f"pd_admission.{name}"
-
         byte_limit = _positive_int(
-            source("max_pending_kv_bytes"), limits.get("max_pending_kv_bytes")
+            "ATOM_PD_ADMISSION_MAX_PENDING_KV_BYTES",
+            limits.get("ATOM_PD_ADMISSION_MAX_PENDING_KV_BYTES"),
         )
         # Each limit is opt-in; the 0.15 byte budget applies only when none is set.
         fraction = _fraction(
-            source("max_pending_kv_fraction"),
-            limits.get("max_pending_kv_fraction", None if limits else 0.15),
+            "ATOM_PD_ADMISSION_MAX_PENDING_KV_FRACTION",
+            limits.get(
+                "ATOM_PD_ADMISSION_MAX_PENDING_KV_FRACTION", None if limits else 0.15
+            ),
         )
         reserve_tokens = _positive_int(
-            source("num_reserved_decode_tokens"),
-            limits.get("num_reserved_decode_tokens"),
+            "ATOM_PD_ADMISSION_NUM_RESERVED_DECODE_TOKENS",
+            limits.get("ATOM_PD_ADMISSION_NUM_RESERVED_DECODE_TOKENS"),
         )
         # Less admits a receive whose first decode then preempts.
         if reserve_tokens is not None and reserve_tokens < first_decode_tokens:
             raise ValueError(
-                f"{source('num_reserved_decode_tokens')} must be at least the "
+                "ATOM_PD_ADMISSION_NUM_RESERVED_DECODE_TOKENS must be at least the "
                 f"{first_decode_tokens} tokens a P/D receive's first decode takes"
             )
         if fraction is not None:
             if byte_limit is not None:
-                raise ValueError("Set only one PD byte limit: bytes or fraction")
+                raise ValueError(
+                    "Set only one PD byte limit: ATOM_PD_ADMISSION_MAX_PENDING_KV_BYTES"
+                    " or ATOM_PD_ADMISSION_MAX_PENDING_KV_FRACTION"
+                )
             byte_limit = max(1, int(config.num_kvcache_blocks * block_bytes * fraction))
         return cls(
             byte_limit,

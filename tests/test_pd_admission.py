@@ -48,31 +48,20 @@ def build(monkeypatch, mooncake_module, seq_factory):
     def make(
         *,
         admission=None,
-        enabled=None,
-        options=None,
+        enabled=True,
         prefix=False,
         connector_wrapper=None,
         chunked=False,
         **overrides,
     ):
         """`admission`: the limits set as `ATOM_PD_ADMISSION_*`; `enabled`:
-        whether `ATOM_PD_ADMISSION=1` is set, by default unless `options`, the
-        older `kv_transfer_config.pd_admission` object, is given."""
+        whether `ATOM_PD_ADMISSION=1` is set."""
         for name in ENV_NAMES:
             monkeypatch.delenv(name, raising=False)
-        if enabled is None:
-            enabled = options is None
         if admission is None:
             # By default, exactly one 8-token request (2 blocks) fits.
-            admission = {"max_pending_kv_bytes": 2048} if options is None else {}
+            admission = {"max_pending_kv_bytes": 2048}
         set_admission_env(monkeypatch, admission, enabled=enabled)
-        kv_transfer_config = {
-            "kv_connector": "mooncake",
-            "kv_role": "kv_consumer",
-            "enable_chunked_transfer": chunked,
-        }
-        if options is not None:
-            kv_transfer_config["pd_admission"] = options
         config = MockConfig(
             num_kvcache_blocks=64,
             pool_entry_bytes={"kv": 1024},
@@ -84,7 +73,11 @@ def build(monkeypatch, mooncake_module, seq_factory):
                 data_parallel_rank=0,
             ),
             enable_prefix_caching=prefix,
-            kv_transfer_config=kv_transfer_config,
+            kv_transfer_config={
+                "kv_connector": "mooncake",
+                "kv_role": "kv_consumer",
+                "enable_chunked_transfer": chunked,
+            },
         )
         for k, v in overrides.items():
             setattr(config, k, v)
@@ -218,31 +211,13 @@ def test_bytes_limit_and_isolated_large_request(build, chunked):
     assert sched.pd_admission.deferred == {"bytes": 1, "free_kv": 0}
 
 
-@pytest.mark.parametrize("legacy", [False, True], ids=["env", "kv_transfer_config"])
 @pytest.mark.parametrize("fraction", [None, 0.25])
-def test_fraction_uses_physical_pool_bytes(build, fraction, legacy):
+def test_fraction_uses_physical_pool_bytes(build, fraction):
     limits = {} if fraction is None else {"max_pending_kv_fraction": fraction}
-    if legacy:
-        sched, _ = build(options={"enabled": True, **limits})
-    else:
-        sched, _ = build(admission=limits)
+    sched, _ = build(admission=limits)
     # 64 blocks of 1024 bytes; the default fraction is 0.15.
     assert sched.pd_admission.max_bytes == int(64 * 1024 * (fraction or 0.15))
     assert sched.pd_admission.reserve_tokens is None
-
-
-def test_an_env_limit_overrides_its_kv_transfer_config_key(build):
-    sched, _ = build(
-        options={
-            "enabled": True,
-            "max_pending_kv_bytes": 2048,
-            "num_reserved_decode_tokens": 8,
-        },
-        admission={"max_pending_kv_bytes": 3072},
-        enabled=False,
-    )
-    assert sched.pd_admission.max_bytes == 3072
-    assert sched.pd_admission.reserve_tokens == 8
 
 
 @pytest.mark.parametrize("chunked", [False, True])
@@ -728,19 +703,10 @@ def test_promoted_request_keeps_credit_until_batch_or_abort(build, chunked):
     assert set(sched.pd_admission.pending) == {str(b.id)}
 
 
-@pytest.mark.parametrize(
-    "off",
-    [
-        # The default 2048-byte limit is set, but not ATOM_PD_ADMISSION.
-        {"enabled": False},
-        {"options": {}},
-        {"options": {"enabled": False}},
-    ],
-    ids=["env_limit_without_switch", "empty_object", "enabled_false"],
-)
+@pytest.mark.parametrize("limits", [{}, {"max_pending_kv_bytes": 2048}])
 @pytest.mark.parametrize("chunked", [False, True])
-def test_disabled_preserves_admission(build, chunked, off, caplog):
-    sched, request = build(chunked=chunked, **off)
+def test_disabled_preserves_admission(build, chunked, limits, caplog):
+    sched, request = build(chunked=chunked, admission=limits, enabled=False)
     a, b = request(), request()
     sched.extend([a, b])
     batch, _ = sched.schedule()
@@ -748,7 +714,7 @@ def test_disabled_preserves_admission(build, chunked, off, caplog):
     assert sched.pd_admission is None
     # A limit set without the switch is reported, not silently dropped.
     warned = "without ATOM_PD_ADMISSION=1" in caplog.text
-    assert warned == ("options" not in off)
+    assert warned == bool(limits)
 
 
 @pytest.mark.parametrize("chunked", [False, True])
@@ -980,37 +946,29 @@ def test_multiconnector_uses_load_winner(build):
     assert not multi.supports_pd_admission
 
 
+@pytest.mark.parametrize("role", ["kv_consumer", "kv_producer"])
 @pytest.mark.parametrize(
-    "options",
-    [
-        {"enabled": "false"},
-        # There is no pending-request count; the option is unknown.
-        {"enabled": True, "max_pending_requests": 4},
-        {"enabled": True, "max_pending_kv_bytes": -1},
-        {"enabled": True, "max_pending_kv_bytes": True},
-        {"enabled": True, "max_pending_kv_fraction": float("nan")},
-        {"enabled": True, "max_pending_kv_fraction": 1.1},
-        {"enabled": True, "max_pending_kv_fraction": 0.1, "max_pending_kv_bytes": 10},
-        {"enabled": True, "max_pending_kv_fraction": None},
-        # A limit is either set or omitted; null does not disable it.
-        {
-            "enabled": True,
-            "max_pending_kv_fraction": None,
-            "num_reserved_decode_tokens": 512,
-        },
-        {"enabled": True, "max_pending_kv_bytes": None},
-        {"enabled": True, "extra_growth_blocks_per_request": 1},
-        {"enabled": True, "num_reserved_decode_tokens": 0},
-        {"enabled": True, "num_reserved_decode_tokens": -1},
-        {"enabled": True, "num_reserved_decode_tokens": True},
-        {"enabled": True, "num_reserved_decode_tokens": 1.5},
-        # Replaced by num_reserved_decode_tokens.
-        {"enabled": True, "min_free_kv_fraction": 0.1},
-    ],
+    "options", [{"enabled": True, "max_pending_kv_fraction": 0.15}, {"enabled": False}]
 )
-def test_invalid_config_rejected(build, options):
-    with pytest.raises(ValueError):
-        build(options=options)
+def test_a_kv_transfer_config_pd_admission_object_is_refused(
+    monkeypatch, role, options
+):
+    """Only the variables turn it on, so a config still carrying the object
+    must not start as though it were read."""
+    for name in ENV_NAMES:
+        monkeypatch.delenv(name, raising=False)
+    kv_transfer_config = {
+        "kv_connector": "mooncake",
+        "kv_role": role,
+        "pd_admission": options,
+    }
+    with pytest.raises(ValueError, match="ATOM_PD_ADMISSION=1"):
+        PdAdmissionController.from_config(
+            SimpleNamespace(kv_transfer_config=kv_transfer_config),
+            None,
+            None,
+            first_decode_tokens=2,
+        )
 
 
 @pytest.mark.parametrize(
@@ -1052,28 +1010,16 @@ def test_a_prefill_launched_with_the_decode_env_has_no_admission(
 ):
     set_admission_env(monkeypatch, {"max_pending_kv_bytes": 2048})
     producer = SimpleNamespace(supports_pd_admission=False)
-
-    def from_config(kv_transfer_config):
-        config = SimpleNamespace(kv_transfer_config=kv_transfer_config)
-        return PdAdmissionController.from_config(
-            config, producer, None, first_decode_tokens=2
-        )
-
-    assert from_config(kv_config) is None
-    # Asked for by its own kv_transfer_config, a producer is still refused.
-    with pytest.raises(ValueError, match="Mooncake consumer"):
-        from_config({**kv_config, "pd_admission": {"enabled": True}})
+    config = SimpleNamespace(kv_transfer_config=kv_config)
+    assert (
+        PdAdmissionController.from_config(config, producer, None, first_decode_tokens=2)
+        is None
+    )
 
 
-@pytest.mark.parametrize("legacy_fraction", [False, True])
-def test_one_byte_limit_across_env_and_kv_transfer_config(build, legacy_fraction):
-    fraction = {"max_pending_kv_fraction": 0.1}
-    admission = {"max_pending_kv_bytes": 10}
+def test_only_one_byte_limit(build):
     with pytest.raises(ValueError, match="only one PD byte limit"):
-        if legacy_fraction:
-            build(options={"enabled": True, **fraction}, admission=admission)
-        else:
-            build(admission={**admission, **fraction})
+        build(admission={"max_pending_kv_bytes": 10, "max_pending_kv_fraction": 0.1})
 
 
 @pytest.mark.parametrize(

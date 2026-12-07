@@ -61,17 +61,8 @@ the reserve until its load lands and it runs. D must have PP=1, DCP=1, PCP=1,
 SP=1 and a single paged KV pool. Metrics are listed under `atom:pd_admission_*`
 in the [metrics guide](../docs/metrics_guide.md#scheduler).
 
-The older form, a `pd_admission` object in the consumer's top-level
-`--kv-transfer-config` (next to `connectors` with `multi`), still works:
-
-```json
-"pd_admission": {"enabled": true, "max_pending_kv_fraction": 0.15}
-```
-
-Its keys are the variables' names in lower case without the
-`atom_pd_admission_` prefix; `null` is rejected. Admission is on when either
-`ATOM_PD_ADMISSION=1` or `"enabled": true` is set, and a variable that is set
-wins over its key.
+The `pd_admission` object that `--kv-transfer-config` used to take is no longer
+read; a config that still has one fails at startup and names these variables.
 
 ## Producer state transfer slots
 
