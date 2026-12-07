@@ -44,6 +44,9 @@ def test_a_prompt_end_anchor_split_leaves_what_the_heads_leave(monkeypatch):
         H * K, device=dev
     )
     layer._kda_gate_lower_bound = -5.0
+    from aiter.ops.triton.kimi_delta_attn import chunk_kimi_delta_attn
+
+    layer._chunk_kimi_delta_attn = chunk_kimi_delta_attn
 
     def bf16(*shape):
         return torch.randn(1, t, *shape, device=dev, dtype=torch.bfloat16)
@@ -55,7 +58,9 @@ def test_a_prompt_end_anchor_split_leaves_what_the_heads_leave(monkeypatch):
     pool0 = torch.randn(8, H, K, K, device=dev) * 0.1
     conv0 = torch.randn(8, 4, D, device=dev, dtype=torch.bfloat16).transpose(-1, -2)
     batch = step(scheduled, cached=cached, slots=slots)
-    plan = SimpleNamespace(device=dev, _midstep_targets=lambda batch, grid: targets)
+    plan = SimpleNamespace(
+        device=dev, _midstep_targets=lambda batch, grid: targets, _kda_off_main=True
+    )
     cu = torch.tensor([0, 300, t], device=dev, dtype=torch.int32)
     has = torch.tensor([False, True], device=dev)
 
@@ -75,9 +80,10 @@ def test_a_prompt_end_anchor_split_leaves_what_the_heads_leave(monkeypatch):
             ssm_checkpoints=ckpt,
             ssm_conv_state_len=3,
         )
+        meta.kda_route = builder._KimiMLAGDNCommon._kda_route(plan, meta)
         pool, conv = pool0.clone(), conv0.clone()
         initial = None
-        if not layer._paged_prefill(meta, pool):
+        if meta.kda_route == "main":
             initial = pool[slots].clone()
             initial[~has] = 0
         assert (initial is None) == split

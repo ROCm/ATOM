@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2024-2025, Advanced Micro Devices, Inc. All rights reserved.
 
+import functools
 import math
 
 import numpy as np
@@ -80,6 +81,33 @@ class _KimiMLAGDNCommon(PageUnitGeometryMixin, GDNStateMixin):
     def spec_honours_state_fork(self) -> bool:
         # K3's KDA forward reads the fork table; glm5_next's does not.
         return self.model_runner.hf_text_config.model_type == "kimi_linear"
+
+    @functools.cached_property
+    def _kda_off_main(self) -> bool:
+        """Whether Kimi-K3's prefill may leave main's path: the tile conv and
+        FlashKDA on the fp32 state pool. Measured on Kimi-K3.1 only, so
+        GLM-5.3-Flash keeps main's path."""
+        return (
+            self.model_runner.hf_text_config.model_type == "kimi_linear"
+            and self._state_dtypes()[1] == torch.float32
+        )
+
+    def _kda_route(self, gdn_metadata) -> str:
+        """This step's `GDNAttentionMetadata.kda_route`. A state fork reads one
+        slot and writes another, and interior checkpoints the builder could
+        not cut need the heads' final states: both keep main's path."""
+        if not self._kda_off_main or gdn_metadata.has_state_fork:
+            return "main"
+        ckpt = gdn_metadata.ssm_checkpoints or {}
+        if "kda_tokens" in ckpt:
+            return "split" if "kda_split" in ckpt else "main"
+        return "paged"
+
+    def finish_prefill(self, batch, attn_metadata, running_bs, running_tokens):
+        super().finish_prefill(batch, attn_metadata, running_bs, running_tokens)
+        md = attn_metadata.gdn_metadata
+        if md is not None:
+            md.kda_route = self._kda_route(md)
 
     def _module_kinds(self, module) -> tuple:
         """Two row spaces: the MLA pool's rows, and the KDA state slots.
@@ -461,7 +489,11 @@ class _KimiMLAGDNCommon(PageUnitGeometryMixin, GDNStateMixin):
         rows = midstep_rerun_rows(found, batch.num_scheduled_tokens)
         head_ranges = rows.pop("head_ranges", ())
         split = None
-        if head_ranges:
+        if (
+            head_ranges
+            and self._kda_off_main
+            and not any(int(src) >= 0 for src in batch.state_fork_srcs)
+        ):
             from atom.model_ops.kimi_k3.kda_ckpt_split import plan_checkpoint_split
 
             split = plan_checkpoint_split(found, batch)
@@ -478,8 +510,7 @@ class _KimiMLAGDNCommon(PageUnitGeometryMixin, GDNStateMixin):
             result[name] = packed[offset : offset + len(values)]
             offset += len(values)
         if split is not None:
-            # The heads stay planned: `_paged_prefill` may still turn the
-            # step down, and the gather path runs them.
+            # The heads stay in the transfer; a split step does not read them.
             result["kda_split"] = split.bind(
                 {name: result.pop(name) for name in split.values}
             )

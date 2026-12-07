@@ -71,6 +71,7 @@ def _adapt_kda_metadata_for_atom(kda_metadata: KimiK3KDAMetadata) -> None:
     kda_metadata.non_spec_state_indices_in_tensor = (  # type: ignore[attr-defined]
         kda_metadata.non_spec_state_indices_tensor
     )
+    kda_metadata.kda_route = "main"  # type: ignore[attr-defined]
 
 
 def _get_k3_state_shape(

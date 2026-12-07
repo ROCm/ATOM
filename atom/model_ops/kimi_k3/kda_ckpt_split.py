@@ -30,15 +30,11 @@ token recurrence KDA decode uses instead of FlashKDA.
 
 from __future__ import annotations
 
-import functools
-import inspect
 from itertools import pairwise
 from typing import NamedTuple
 
 import torch
 
-#: FlashKDA's chunk; `CheckpointSplit.runs` turns a plan down if it is not.
-CHUNK = 32
 #: Longest block (per row) that runs on the token recurrence. Measured on
 #: MI355X (Kimi-K3.1, TP8): a FlashKDA call costs 22-24 us whatever the block
 #: length, the token recurrence 10.5 us at 1 token, 21.1 at 8, 33.2 at 16; so
@@ -56,19 +52,6 @@ _LISTS = (
     "split_ck_ends",
     "split_ck_runtime",
 )
-
-
-def _flash_kda():
-    from aiter.ops.triton._triton_kernels.kimi_delta_attn import flash_kda
-
-    return flash_kda
-
-
-@functools.cache
-def _takes_host_bounds(wrapper) -> bool:
-    """Whether aiter's ``chunk_kimi_delta_attn`` takes ``cu_seqlens_cpu``
-    (aiter #8043)."""
-    return "cu_seqlens_cpu" in inspect.signature(wrapper).parameters
 
 
 class SplitBlock:
@@ -102,16 +85,6 @@ class SplitBlock:
 class CheckpointSplit:
     def __init__(self, blocks):
         self.blocks = tuple(blocks)
-
-    def runs(self) -> bool:
-        """Whether the forward takes the blocks rather than the heads: the
-        builder's cuts assume FlashKDA's chunk (a private aiter name: if it is
-        renamed, the heads run), and the blocks pass ``cu_seqlens_cpu``."""
-        from aiter.ops.triton.kimi_delta_attn import chunk_kimi_delta_attn
-
-        return getattr(
-            _flash_kda(), "FLASH_KDA_CHUNK", None
-        ) == CHUNK and _takes_host_bounds(chunk_kimi_delta_attn)
 
 
 class _HostBlock(NamedTuple):
@@ -170,17 +143,12 @@ def plan_checkpoint_split(targets, batch) -> CheckpointSplitPlan | None:
 
     Interior targets cut the step; end targets are written after the last
     block, when every row's slot holds its final state. None when there is no
-    interior target, or when a row has no state slot of its own, forks one (its
-    recurrence reads one slot and writes another) or has no tokens (FlashKDA
-    numbers only the sequences that have chunks).
+    interior target, or when a row has no state slot of its own or has no
+    tokens (FlashKDA numbers only the sequences that have chunks). The builder
+    plans no split for a step that forks a state.
     """
     scheduled = [int(n) for n in batch.num_scheduled_tokens]
-    forks = getattr(batch, "state_fork_srcs", None) or ()
-    if (
-        list(batch.state_rows) != list(range(len(scheduled)))
-        or any(int(src) >= 0 for src in forks)
-        or 0 in scheduled
-    ):
+    if list(batch.state_rows) != list(range(len(scheduled))) or 0 in scheduled:
         return None
     starts = [0]
     for n in scheduled:
@@ -254,7 +222,7 @@ def run_checkpoint_split(
     from atom.model_ops.fla_ops.state_checkpoint import write_state_checkpoints
 
     out = torch.empty_like(v)
-    beta = beta.float()
+    beta = beta.float()  # once for every block
     query_start_loc = kda_metadata.non_spec_query_start_loc
     for block in split.blocks:
         rows = slice(block.start, block.end)
@@ -279,22 +247,10 @@ def run_checkpoint_split(
             )
         else:
             layer._chunk_kda(
-                q=q[:, rows],
-                k=k[:, rows],
-                v=v[:, rows],
-                g=gate[:, rows],
-                beta=beta[:, rows],
-                A_log=layer.A_log,
-                dt_bias=layer.dt_bias,
+                *(x[:, rows] for x in (q, k, v, gate, beta)),
                 output_final_state=False,
-                use_qk_l2norm_in_kernel=True,
-                use_gate_in_kernel=True,
-                use_beta_sigmoid_in_kernel=True,
-                safe_gate=layer._kda_gate_lower_bound is not None,
-                lower_bound=layer._kda_gate_lower_bound,
                 cu_seqlens=block.cu_seqlens,
                 cu_seqlens_cpu=block.cu_seqlens_cpu,
-                state_v_first=True,
                 out=out[:, rows],
                 state_cache=ssm_state,
                 state_indices=block.state_indices,

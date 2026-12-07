@@ -496,9 +496,6 @@ class Glm5NextKDAAttention(KimiKDAAttention):
     unchanged.
     """
 
-    # No GLM-5.3-Flash run covers Kimi-K3's prefill paths yet.
-    k3_prefill = False
-
     def __init__(self, atom_config: Config, quant_config, prefix: str = "") -> None:
         super().__init__(atom_config, quant_config, prefix=prefix)
         # Coverage is tracked per packed shard: the loader's parameter-level

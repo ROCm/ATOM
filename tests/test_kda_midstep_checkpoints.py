@@ -150,7 +150,6 @@ def k3_modules():
             model=load("atom.models.kimi_k3.model"),
             writer=load("atom.model_ops.fla_ops.state_checkpoint"),
             initial=load("atom.model_ops.kimi_k3"),
-            glm=load("atom.models.glm5_next"),
         )
 
 
@@ -254,6 +253,7 @@ def test_the_builder_hands_the_forward_its_rows(k3_modules, heads):
     b.model_runner = builder(K3._KimiMLAGDNCommon).model_runner
     b.model_runner.mamba_k_cache = torch.empty(1, 64)
     b.device = "cpu"
+    b._kda_off_main = False  # the head re-run's layout
 
     got = b._checkpoint_targets(batch)
 
@@ -282,6 +282,7 @@ def test_checkpoint_metadata_transfers_only_small_descriptors(
     builder = SimpleNamespace(
         device="cpu",
         _midstep_targets=lambda batch, grid: [(0, 2, tokens - 512, 0, 0)],
+        _kda_off_main=False,
     )
     batch = SimpleNamespace(state_save_all=[[True]], num_scheduled_tokens=[tokens])
     transfers, make_tensor = [], torch.tensor
@@ -317,6 +318,7 @@ def test_finish_prefill_keeps_kda_targets_out_of_gdn_chunk_snapshots(
     b.model_runner = builder(K3._KimiMLAGDNCommon).model_runner
     b.model_runner.mamba_k_cache = torch.empty(1, 64)
     b.device = "cpu"
+    b._kda_off_main = False  # the head re-run's layout
     meta = SimpleNamespace(non_spec_query_start_loc=torch.tensor([0, 44]))
     b.prepare_gdn_metadata = lambda *a, **kw: meta
     monkeypatch.setattr(K3.AiterMLAMetadataBuilder, "finish_prefill", lambda *a: None)
@@ -445,20 +447,14 @@ def test_the_forward_writes_heads_ends_and_conv_windows(cpu_checkpoint_writer):
     assert not conv_state[:, :, 3].any()
 
 
-@pytest.mark.parametrize(
-    "glm, fork",
-    [(False, False), (True, False), (False, True)],
-    ids=["kimi", "glm", "fork"],
-)
 @pytest.mark.parametrize("kind", ["none", "end", "mixed"])
 def test_public_forward_reaches_the_prefill_and_checkpoint_writer(
-    kind, glm, fork, monkeypatch, k3_modules, cpu_checkpoint_writer
+    kind, monkeypatch, k3_modules, cpu_checkpoint_writer
 ):
-    """GLM-5.3-Flash's KDA, and a step that forks a state (aiter's tile conv
-    reads and writes one line), run the same forward on the row conv kernel."""
+    """A step on main's route: the row conv, the gathered state and the head
+    re-run."""
     model = k3_modules.model
-    cls = k3_modules.glm.Glm5NextKDAAttention if glm else model.KimiKDAAttention
-    layer = object.__new__(cls)
+    layer = object.__new__(model.KimiKDAAttention)
     torch.nn.Module.__init__(layer)
     layer.layer_name, layer.layer_num = "layer_0", 0
     layer.local_proj_size, layer.num_local_heads, layer.head_dim = 2, 1, 2
@@ -507,12 +503,10 @@ def test_public_forward_reaches_the_prefill_and_checkpoint_writer(
         non_spec_state_indices_in_tensor=torch.tensor([2, 3]),
         non_spec_query_start_loc=cu,
         has_initial_state=torch.tensor([True, True]),
-        has_state_fork=fork,
+        kda_route="main",
         ssm_checkpoints=ckpt,
         ssm_conv_state_len=3,
     )
-    # The gather path's head re-run is what this test pins.
-    monkeypatch.setattr(layer, "_paged_prefill", lambda *a: False)
     context = SimpleNamespace(
         tr_graph=None,
         in_hipgraph=False,
@@ -533,10 +527,10 @@ def test_public_forward_reaches_the_prefill_and_checkpoint_writer(
     monkeypatch.setattr(
         torch.ops.aiter, "kda_attention_with_output", model.kda_attention_with_output
     )
-    token_tiles = []
+    row_convs = []
 
     def conv1d(x, *a, **kw):
-        token_tiles.append(kw["token_tiles"])
+        row_convs.append(kw["cache_indices_in"])
         return x.T.split(2, dim=-1)
 
     monkeypatch.setattr(model, "causal_conv1d_fn", conv1d)
@@ -561,7 +555,7 @@ def test_public_forward_reaches_the_prefill_and_checkpoint_writer(
             layer, "_prefill_kda", lambda *a: pytest.fail("unneeded prefill wrapper")
         )
     output = layer.forward(torch.zeros(11, 2, dtype=torch.bfloat16))
-    assert token_tiles == [not (glm or fork)]
+    assert [t.tolist() for t in row_convs] == [[2, 3]]
     assert len(calls) == 1
     q, initial, offsets = calls[0]
     selected = [*range(9), 4, 5, 6] if kind == "mixed" else list(range(9))
@@ -575,15 +569,63 @@ def test_public_forward_reaches_the_prefill_and_checkpoint_writer(
     torch.testing.assert_close(conv, expected_conv, rtol=0, atol=0)
 
 
-def test_glm_keeps_the_gathered_state_where_kimi_runs_paged(k3_modules):
-    """GLM-5.3-Flash's KDA keeps main's prefill: a step Kimi-K3 runs on the
-    paged state (no fork, fp32 pool, no checkpoint heads) gathers there."""
+@pytest.mark.parametrize(
+    "model_type, ssm_dtype, off",
+    [
+        ("kimi_linear", torch.float32, True),
+        ("kimi_linear", torch.bfloat16, False),
+        ("glm5_next_text", torch.float32, False),
+    ],
+    ids=["kimi", "kimi-bf16-pool", "glm"],
+)
+def test_only_kimi_on_an_fp32_pool_leaves_mains_path(
+    model_type, ssm_dtype, off, k3_modules
+):
+    """GLM-5.3-Flash's KDA (same layer class) keeps main's prefill: the
+    builder never routes its steps to the tile conv or the paged state."""
+    builder = SimpleNamespace(
+        model_runner=SimpleNamespace(
+            hf_text_config=SimpleNamespace(model_type=model_type)
+        ),
+        _state_dtypes=lambda: (torch.bfloat16, ssm_dtype),
+    )
+    K3 = k3_modules.builder._KimiMLAGDNCommon
+    assert K3._kda_off_main.func(builder) is off
     meta = SimpleNamespace(has_state_fork=False, ssm_checkpoints=None)
-    pool = torch.zeros(2, 1, 2, 2)
-    kimi = object.__new__(k3_modules.model.KimiKDAAttention)
-    glm = object.__new__(k3_modules.glm.Glm5NextKDAAttention)
-    assert kimi._paged_prefill(meta, pool)
-    assert not glm._paged_prefill(meta, pool)
+    builder._kda_off_main = off
+    assert K3._kda_route(builder, meta) == ("paged" if off else "main")
+
+
+@pytest.mark.parametrize("route", ["main", "paged", "split"])
+def test_a_step_off_mains_route_runs_aiters_tile_conv(route, monkeypatch, k3_modules):
+    model = k3_modules.model
+    layer = object.__new__(model.KimiKDAAttention)
+    layer.local_proj_size, layer.activation, layer.conv_weight = 2, "silu", "w"
+    calls = []
+    layer._tile_conv = lambda *a, **kw: calls.append(("tile", a[4], kw)) or "qkv"
+    monkeypatch.setattr(
+        model,
+        "causal_conv1d_fn",
+        lambda *a, **kw: calls.append(("row", kw["cache_indices_in"])) or "qkv",
+    )
+    md = SimpleNamespace(
+        kda_route=route,
+        non_spec_query_start_loc="cu",
+        non_spec_state_indices_tensor="slots",
+        has_initial_state="has",
+    )
+    assert layer._conv(torch.zeros(3, 6), md, "conv", "read") == "qkv"
+    if route == "main":
+        assert calls == [("row", "read")]
+        return
+    [(kind, cu, kw)] = calls
+    assert (kind, cu) == ("tile", "cu")
+    assert kw == {
+        "cache_indices": "slots",
+        "has_initial_state": "has",
+        "activation": "silu",
+        "metadata": md,
+    }
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="FlashKDA needs a GPU")
@@ -602,6 +644,9 @@ def test_a_head_ends_on_the_state_a_forward_ending_there_would(k3_modules, heads
     )
     stub._run_kda = attn._run_kda.__get__(stub)
     stub._chunk_kda = attn._chunk_kda.__get__(stub)
+    from aiter.ops.triton.kimi_delta_attn import chunk_kimi_delta_attn
+
+    stub._chunk_kimi_delta_attn = chunk_kimi_delta_attn
 
     def bf16(*shape):
         return torch.randn(1, t, *shape, device=dev, dtype=torch.bfloat16)

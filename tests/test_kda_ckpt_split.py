@@ -182,28 +182,14 @@ def test_each_block_carries_its_bounds(k3):
     "targets, batch",
     [
         ([(0, 7, 1024, 1, 10)], step([1024])),
-        ([(0, 7, 512, 0, 10)], step([1024], forks=[5])),
         ([(0, 7, 512, 0, 10)], step([1024, 8], state_rows=[0])),
         ([(1, 7, 50, 0, 11)], step([100, 100, 100], state_rows=[0, 2, 1])),
         ([(1, 7, 50, 0, 11)], step([100, 100, 0])),
     ],
-    ids=["end-only", "fork", "stateless-row", "reordered", "empty-row"],
+    ids=["end-only", "stateless-row", "reordered", "empty-row"],
 )
 def test_the_heads_stay_where_the_blocks_cannot_run_in_place(targets, batch, k3):
     assert k3.split.plan_checkpoint_split(targets, batch) is None
-
-
-def flash_kda(**kw):
-    """The FlashKDA name `kda_ckpt_split` reads."""
-    return SimpleNamespace(**{"FLASH_KDA_CHUNK": 32, **kw})
-
-
-@pytest.fixture
-def aiter_main(monkeypatch, k3):
-    """An aiter the split runs on: FlashKDA's chunk is the split's and the
-    wrapper takes ``cu_seqlens_cpu``."""
-    monkeypatch.setattr(k3.split, "_flash_kda", flash_kda)
-    monkeypatch.setattr(k3.split, "_takes_host_bounds", lambda wrapper: True)
 
 
 def bound(k3, targets, batch):
@@ -212,45 +198,12 @@ def bound(k3, targets, batch):
     return plan.bind(tensors)
 
 
-@pytest.mark.parametrize(
-    "targets, scheduled",
-    [
-        ([(0, 7, 1024, 0, 10)], [1025]),
-        ([(0, 7, 1024, 0, 10)], [63 * 32 + 1]),
-        ([(0, 7, 1000, 0, 10)], [1025]),
-    ],
-    ids=["1k", "64-chunks", "off-grid"],
-)
-def test_a_split_runs_on_flash_kdas_chunk(targets, scheduled, k3, aiter_main):
-    assert bound(k3, targets, step(scheduled)).runs()
-
-
-@pytest.mark.parametrize("fk", [flash_kda(FLASH_KDA_CHUNK=64), SimpleNamespace()])
-def test_no_split_runs_on_another_or_a_renamed_chunk(fk, monkeypatch, k3, aiter_main):
-    monkeypatch.setattr(k3.split, "_flash_kda", lambda: fk)
-    split = bound(k3, [(0, 7, 1024, 0, 10)], step([1025]))
-    assert not split.runs()
-
-
-def test_no_split_runs_on_an_aiter_without_host_bounds(monkeypatch, k3, aiter_main):
-    """aiter before #8043: the wrapper has no ``cu_seqlens_cpu``."""
-    monkeypatch.setattr(k3.split, "_takes_host_bounds", lambda wrapper: False)
-    assert not bound(k3, [(0, 7, 1024, 0, 10)], step([1025])).runs()
-
-
-def test_host_bounds_support_is_read_off_the_wrappers_signature(k3):
-    def before(q, cu_seqlens=None, state_cache=None):
-        pass
-
-    def after(q, cu_seqlens=None, state_cache=None, cu_seqlens_cpu=None):
-        pass
-
-    assert not k3.split._takes_host_bounds(before)
-    assert k3.split._takes_host_bounds(after)
-
-
-def call_builder(k3, targets, batch, monkeypatch):
-    b = SimpleNamespace(device="cpu", _midstep_targets=lambda batch, grid: targets)
+def call_builder(k3, targets, batch, monkeypatch, off_main=True):
+    b = SimpleNamespace(
+        device="cpu",
+        _midstep_targets=lambda batch, grid: targets,
+        _kda_off_main=off_main,
+    )
     transfers, make_tensor = [], torch.tensor
 
     def record(values, **kwargs):
@@ -283,7 +236,7 @@ def test_the_builder_adds_the_blocks_to_its_one_transfer(split_on, monkeypatch, 
 
     assert len(transfers) == 1
     split = got.pop("kda_split", None)
-    # The heads stay planned either way, for `_paged_prefill` to fall back to.
+    # The heads stay planned either way.
     assert got["kda_cu"].tolist() == [0, 512, 1537, 2561]
     assert torch.equal(
         got["kda_tokens"], torch.cat([torch.arange(1537), torch.arange(512, 1536)])
@@ -324,33 +277,42 @@ def test_the_builder_cuts_off_flash_kdas_chunk_grid_too(monkeypatch, k3):
     ]
 
 
-class Verdict:
-    def __init__(self, runs):
-        self.runs = lambda: runs
+@pytest.mark.parametrize(
+    "off_main, fork, scheduled, split",
+    [(True, True, [1025], False), (False, False, [1025], False)],
+    ids=["fork", "glm"],
+)
+def test_no_split_is_planned_off_kimis_paths(
+    off_main, fork, scheduled, split, monkeypatch, k3
+):
+    batch = step(scheduled, forks=[5] if fork else None)
+    got, _ = call_builder(k3, [(0, 7, 1024, 0, 10)], batch, monkeypatch, off_main)
+    assert ("kda_split" in got) == split
+    assert "kda_tokens" in got
 
 
 @pytest.mark.parametrize(
-    "ckpt, paged",
+    "off_main, fork, ckpt, route",
     [
-        (None, True),
-        ({"rows": None}, True),
-        ({"kda_tokens": None}, False),
-        ({"kda_tokens": None, "kda_split": Verdict(True)}, True),
-        ({"kda_tokens": None, "kda_split": Verdict(False)}, False),
+        (False, False, None, "main"),
+        (True, True, None, "main"),
+        (True, False, None, "paged"),
+        (True, False, {"rows": None}, "paged"),
+        (True, False, {"kda_tokens": None}, "main"),
+        (True, False, {"kda_tokens": None, "kda_split": None}, "split"),
     ],
-    ids=["none", "end-only", "heads", "split", "split-turned-down"],
+    ids=["glm-or-bf16-pool", "fork", "none", "end-only", "heads", "split"],
 )
-def test_a_split_step_runs_on_the_paged_state(ckpt, paged, k3):
-    layer = object.__new__(k3.model.KimiKDAAttention)
-    meta = SimpleNamespace(has_state_fork=False, ssm_checkpoints=ckpt)
-    # The stub's FlashKDA flags are MagicMocks, so FlashKDA reads as enabled.
-    assert layer._paged_prefill(meta, torch.zeros(2, 1, 2, 2)) is paged
+def test_the_builder_routes_the_step_once(off_main, fork, ckpt, route, k3):
+    builder = SimpleNamespace(_kda_off_main=off_main)
+    meta = SimpleNamespace(has_state_fork=fork, ssm_checkpoints=ckpt)
+    assert k3.builder._KimiMLAGDNCommon._kda_route(builder, meta) == route
 
 
-def recurrence(**kw):
+def recurrence(q, k, v, g, beta, **kw):
     """A stand-in `_chunk_kda`, in either of FlashKDA's state modes: each token
     decays the state and adds its own outer product, then reads it with q."""
-    q, k, v, cu = kw["q"], kw["k"], kw["v"], kw["cu_seqlens"]
+    cu = kw["cu_seqlens"]
     bounds = cu.tolist()
     paged = kw.get("state_cache") is not None
     out = kw["out"] if paged else torch.zeros_like(v)
@@ -370,7 +332,7 @@ def recurrence(**kw):
             kw["state_cache"][slot] = state
         else:
             finals.append(state)
-    assert kw["state_v_first"] and kw["output_final_state"] == (not paged)
+    assert kw["output_final_state"] == (not paged)
     return out, None if paged else torch.stack(finals)
 
 
@@ -406,9 +368,7 @@ CASES = {
 
 
 @pytest.mark.parametrize("case", CASES)
-def test_the_split_leaves_what_the_heads_leave(
-    case, monkeypatch, k3, cpu_writer, aiter_main
-):
+def test_the_split_leaves_what_the_heads_leave(case, monkeypatch, k3, cpu_writer):
     scheduled, cached, slots, targets, height = CASES[case]
     if case == "fresh-rungs-end":
         targets = targets + [(0, 7, 12, 1, 2)]
@@ -445,9 +405,12 @@ def test_the_split_leaves_what_the_heads_leave(
             ssm_checkpoints=ckpt,
             ssm_conv_state_len=3,
         )
+        meta.kda_route = k3.builder._KimiMLAGDNCommon._kda_route(
+            SimpleNamespace(_kda_off_main=True), meta
+        )
         pool, conv = pool0.clone(), conv0.clone()
         initial = None
-        if not layer._paged_prefill(meta, pool):
+        if meta.kda_route == "main":
             initial = pool[torch.tensor(slots)].clone()
             initial[~has] = 0
         assert (initial is None) == (on == "1")

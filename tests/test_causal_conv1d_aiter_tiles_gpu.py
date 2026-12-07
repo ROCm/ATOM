@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
-"""`causal_conv1d_fn(token_tiles=True)` (aiter's tile conv) against the row
-kernel at Kimi-K3.1's KDA layout: x a transposed column slice wider than the
+"""aiter's tile conv, which Kimi-K3's KDA prefill calls off main's route,
+against `causal_conv1d_fn`'s row kernel at Kimi-K3.1's KDA layout: x a transposed column slice wider than the
 tokens it covers, a transposed conv pool wider than the window, a fresh and a
 resumed row, and a padded one."""
 
@@ -16,6 +16,10 @@ pytestmark = pytest.mark.skipif(
 
 @pytest.mark.parametrize("state_dtype", [torch.bfloat16, torch.float32])
 def test_the_tiles_match_the_row_kernel(state_dtype):
+    from aiter.ops.triton.gated_delta_net.causal_conv1d_prefill import (
+        causal_conv1d_split_qkv_triton_tile_fn as tile,
+    )
+
     with atom_without_aiter() as load:
         cc = load("atom.model_ops.mamba_ops.causal_conv1d")
     torch.manual_seed(0)
@@ -31,21 +35,34 @@ def test_the_tiles_match_the_row_kernel(state_dtype):
     got = {}
     for tiles in (False, True):
         states = pool.clone()
-        q, k, v = cc.causal_conv1d_fn(
-            x,
-            weight,
-            None,
-            conv_states=states,
-            query_start_loc=qsl,
-            k_dim_size=kd,
-            v_dim_size=kd,
-            cache_indices=slots,
-            cache_indices_in=slots,
-            has_initial_state=has,
-            activation="silu",
-            metadata=None,
-            token_tiles=tiles,
-        )
+        if tiles:
+            q, k, v = tile(
+                x,
+                weight,
+                None,
+                states,
+                qsl,
+                kd,
+                kd,
+                cache_indices=slots,
+                has_initial_state=has,
+                activation="silu",
+            )
+        else:
+            q, k, v = cc.causal_conv1d_fn(
+                x,
+                weight,
+                None,
+                conv_states=states,
+                query_start_loc=qsl,
+                k_dim_size=kd,
+                v_dim_size=kd,
+                cache_indices=slots,
+                cache_indices_in=slots,
+                has_initial_state=has,
+                activation="silu",
+                metadata=None,
+            )
         got[tiles] = [o[:1325].float() for o in (q, k, v)], states
     for a, b in zip(got[True][0], got[False][0]):
         torch.testing.assert_close(a, b, rtol=2e-2, atol=2e-2)

@@ -1075,11 +1075,6 @@ def _kda_recurrence(
 
 
 class KimiKDAAttention(nn.Module):
-    #: Kimi-K3's prefill paths: the token-tiled conv, FlashKDA on the paged
-    #: state and the checkpoint split (`_paged_prefill`). Measured on Kimi-K3.1
-    #: only; a subclass for another model sets it False to keep the gather path.
-    k3_prefill = True
-
     @property
     def mamba_type(self) -> str:
         return "kimi_kda"
@@ -1109,6 +1104,16 @@ class KimiKDAAttention(nn.Module):
         self.layer_num = _extract_layer_idx(prefix)
         self.activation = "silu"
         self.base_linear_attention = True
+        # aiter's public prefill ops, bound once: the KDA recurrence and the
+        # token x channel tile conv a step off main's path runs
+        # (`GDNAttentionMetadata.kda_route`).
+        from aiter.ops.triton.gated_delta_net.causal_conv1d_prefill import (
+            causal_conv1d_split_qkv_triton_tile_fn,
+        )
+        from aiter.ops.triton.kimi_delta_attn import chunk_kimi_delta_attn
+
+        self._tile_conv = causal_conv1d_split_qkv_triton_tile_fn
+        self._chunk_kimi_delta_attn = chunk_kimi_delta_attn
 
         # Register under a stable name so the kda_attention_with_output custom op
         # can recover this module from the forward context. The op is the
@@ -1312,6 +1317,20 @@ class KimiKDAAttention(nn.Module):
         output_final_state: bool,
     ):
         return self._chunk_kda(
+            q,
+            k,
+            v,
+            g,
+            beta,
+            initial_state=initial_state,
+            output_final_state=output_final_state,
+            cu_seqlens=cu_seqlens,
+        )
+
+    def _chunk_kda(self, q, k, v, g, beta, **call):
+        """``chunk_kimi_delta_attn`` with this layer's fixed arguments;
+        ``call`` carries the per-call ones (states, ``cu_seqlens``, ``out``)."""
+        return self._chunk_kimi_delta_attn(
             q=q,
             k=k,
             v=v,
@@ -1325,79 +1344,70 @@ class KimiKDAAttention(nn.Module):
             beta=beta.float(),
             A_log=self.A_log,
             dt_bias=self.dt_bias,
-            initial_state=initial_state,
-            output_final_state=output_final_state,
             use_qk_l2norm_in_kernel=True,
             use_gate_in_kernel=True,
             use_beta_sigmoid_in_kernel=True,
             safe_gate=self._kda_gate_lower_bound is not None,
             lower_bound=self._kda_gate_lower_bound,
-            cu_seqlens=cu_seqlens,
             # V-first state, matching the layout mamba_v_cache holds and the
             # fused decode kernel writes. Without it the state comes back
             # K-first and decode reads it transposed.
             state_v_first=True,
+            **call,
         )
-
-    def _chunk_kda(self, **kwargs):
-        """``chunk_kimi_delta_attn``, the prefill's one FlashKDA entry."""
-        from aiter.ops.triton.kimi_delta_attn import chunk_kimi_delta_attn
-
-        return chunk_kimi_delta_attn(**kwargs)
-
-    def _paged_prefill(self, kda_metadata, ssm_state) -> bool:
-        """Whether this prefill runs on the slot pool in place (FlashKDA's
-        paged ``state_cache``) instead of gathering the initial states, copying
-        them K-first and scattering the final states back. A fork reads one
-        slot and writes another, and interior checkpoints need the heads' final
-        states, so both keep the gather path unless the builder cut the step at
-        its checkpoints and the cut runs (``kda_split``, `kda_ckpt_split`); end
-        checkpoints read the pool either way."""
-        ckpt = getattr(kda_metadata, "ssm_checkpoints", None)
-        split = (ckpt or {}).get("kda_split")
-        if (
-            not self.k3_prefill
-            or getattr(kda_metadata, "has_state_fork", True)
-            or (
-                ckpt is not None
-                and "kda_tokens" in ckpt
-                and not (split is not None and split.runs())
-            )
-            or ssm_state.dtype != torch.float32
-            or not ssm_state[0].is_contiguous()
-        ):
-            return False
-        from aiter.ops.triton._triton_kernels.kimi_delta_attn import flash_kda
-
-        # A private aiter flag: if it is renamed, gather (main's path) rather
-        # than fail.
-        return bool(getattr(flash_kda, "AITER_FDA_ENABLE", False))
 
     def _run_kda_paged(self, q, k, v, g, beta, kda_metadata, ssm_state):
         """`_run_kda` with the state read from and written back to
         ``ssm_state[state_indices]`` by the kernels themselves."""
         out, _ = self._chunk_kda(
-            q=q,
-            k=k,
-            v=v,
-            g=g,
-            beta=beta.float(),
-            A_log=self.A_log,
-            dt_bias=self.dt_bias,
+            q,
+            k,
+            v,
+            g,
+            beta,
             output_final_state=False,
-            use_qk_l2norm_in_kernel=True,
-            use_gate_in_kernel=True,
-            use_beta_sigmoid_in_kernel=True,
-            safe_gate=self._kda_gate_lower_bound is not None,
-            lower_bound=self._kda_gate_lower_bound,
             cu_seqlens=kda_metadata.non_spec_query_start_loc,
-            state_v_first=True,
             out=torch.empty_like(v),
             state_cache=ssm_state,
             state_indices=kda_metadata.non_spec_state_indices_tensor,
             has_initial_state=kda_metadata.has_initial_state,
         )
         return out
+
+    def _conv(self, mixed_qkv, kda_metadata, conv_state, state_indices_in):
+        """A prefill's causal conv, split into q, k, v: aiter's token x channel
+        tile conv on a step the builder routed off main's path (no state fork),
+        else the row kernel."""
+        md = kda_metadata
+        if md.kda_route != "main":
+            return self._tile_conv(
+                mixed_qkv.transpose(0, 1),
+                self.conv_weight,
+                None,
+                conv_state,
+                md.non_spec_query_start_loc,
+                self.local_proj_size,
+                self.local_proj_size,
+                cache_indices=md.non_spec_state_indices_tensor,
+                has_initial_state=md.has_initial_state,
+                activation=self.activation,
+                # aiter memoizes its chunk schedule here, once a step
+                metadata=md,
+            )
+        return causal_conv1d_fn(
+            mixed_qkv.transpose(0, 1),
+            self.conv_weight,
+            None,
+            activation=self.activation,
+            conv_states=conv_state,
+            has_initial_state=md.has_initial_state,
+            cache_indices=md.non_spec_state_indices_tensor,
+            cache_indices_in=state_indices_in,
+            query_start_loc=md.non_spec_query_start_loc,
+            k_dim_size=self.local_proj_size,
+            v_dim_size=self.local_proj_size,
+            metadata=md,
+        )
 
     def _prefill_kda(self, q, k, v, gate, beta, initial, ckpt):
         """Run prefill with the interior checkpoint heads described by ``ckpt``.
@@ -1428,10 +1438,9 @@ class KimiKDAAttention(nn.Module):
     ) -> torch.Tensor:
         """An eager prefill's recurrence, each request's final state and the
         step's checkpoints; returns ``[1, T, heads, head_dim]``. ``initial`` is
-        None on the paged path (`_paged_prefill`), else the gathered initial
-        states."""
-        split = (getattr(kda_metadata, "ssm_checkpoints", None) or {}).get("kda_split")
-        if initial is None and split is not None:
+        None off main's path (``kda_route`` paged or split), else the gathered
+        initial states."""
+        if kda_metadata.kda_route == "split":
             from atom.model_ops.kimi_k3.kda_ckpt_split import run_checkpoint_split
 
             return run_checkpoint_split(
@@ -1445,7 +1454,7 @@ class KimiKDAAttention(nn.Module):
                 mixed_qkv,
                 conv_state,
                 ssm_state,
-                split,
+                kda_metadata.ssm_checkpoints["kda_split"],
             )
         state_indices = kda_metadata.non_spec_state_indices_tensor
         query_start_loc = kda_metadata.non_spec_query_start_loc
@@ -1596,22 +1605,7 @@ class KimiKDAAttention(nn.Module):
         query_start_loc = kda_metadata.non_spec_query_start_loc
 
         if kda_metadata.num_prefills > 0:
-            q, k, v = causal_conv1d_fn(
-                mixed_qkv.transpose(0, 1),
-                conv_weights,
-                None,
-                activation=self.activation,
-                conv_states=conv_state,
-                has_initial_state=kda_metadata.has_initial_state,
-                cache_indices=state_indices,
-                cache_indices_in=state_indices_in,
-                query_start_loc=query_start_loc,
-                k_dim_size=self.local_proj_size,
-                v_dim_size=self.local_proj_size,
-                metadata=kda_metadata,
-                token_tiles=self.k3_prefill
-                and not getattr(kda_metadata, "has_state_fork", True),
-            )
+            q, k, v = self._conv(mixed_qkv, kda_metadata, conv_state, state_indices_in)
             q = rearrange(q, "t (h d) -> 1 t h d", d=self.head_dim)
             k = rearrange(k, "t (h d) -> 1 t h d", d=self.head_dim)
             v = rearrange(v, "t (h d) -> 1 t h d", d=self.head_dim)
@@ -1620,10 +1614,10 @@ class KimiKDAAttention(nn.Module):
             # replacing the gather + separate zero-write.
             from atom.model_ops.kimi_k3 import gather_kda_initial_state
 
-            # None: `_paged_prefill`, the kernels read the pool in place.
+            # None off main's path: the kernels read the pool in place.
             initial = (
                 None
-                if self._paged_prefill(kda_metadata, ssm_state)
+                if kda_metadata.kda_route != "main"
                 else gather_kda_initial_state(
                     ssm_state, state_indices_in, kda_metadata.has_initial_state
                 )
@@ -1907,28 +1901,12 @@ class KimiKDAAttention(nn.Module):
         """A prefill's causal conv and chunked recurrence, reading and writing
         each request's conv/ssm state slots: ``[T, heads, head_dim]``.
         ``gate`` is ``[1, T, heads, head_dim]``, ``beta`` ``[1, T, heads]``."""
-        conv_weights = self.conv_weight
         state_indices = kda_metadata.non_spec_state_indices_tensor
         state_indices_in = kda_metadata.non_spec_state_indices_in_tensor
         if state_indices_in is None:
             state_indices_in = state_indices
         query_start_loc = kda_metadata.non_spec_query_start_loc
-        q, k, v = causal_conv1d_fn(
-            mixed_qkv.transpose(0, 1),
-            conv_weights,
-            None,
-            activation=self.activation,
-            conv_states=conv_state,
-            has_initial_state=kda_metadata.has_initial_state,
-            cache_indices=state_indices,
-            cache_indices_in=state_indices_in,
-            query_start_loc=query_start_loc,
-            k_dim_size=self.local_proj_size,
-            v_dim_size=self.local_proj_size,
-            metadata=kda_metadata,
-            token_tiles=self.k3_prefill
-            and not getattr(kda_metadata, "has_state_fork", True),
-        )
+        q, k, v = self._conv(mixed_qkv, kda_metadata, conv_state, state_indices_in)
         q = rearrange(q, "t (h d) -> 1 t h d", d=self.head_dim)
         k = rearrange(k, "t (h d) -> 1 t h d", d=self.head_dim)
         v = rearrange(v, "t (h d) -> 1 t h d", d=self.head_dim)
@@ -1937,7 +1915,7 @@ class KimiKDAAttention(nn.Module):
         # replacing the gather + separate zero-write.
         from atom.model_ops.kimi_k3 import gather_kda_initial_state
 
-        if self._paged_prefill(kda_metadata, ssm_state):
+        if kda_metadata.kda_route != "main":
             # The kernels read and write the states in the pool.
             kda_out = self._run_kda_paged(q, k, v, gate, beta, kda_metadata, ssm_state)
         else:
