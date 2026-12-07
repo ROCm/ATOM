@@ -8,7 +8,6 @@ from __future__ import annotations
 
 import os
 import socket
-import time
 from collections.abc import Iterable, Mapping, Sequence
 from typing import Any
 
@@ -167,50 +166,15 @@ class VllmRuntimeSide:
     def begin_checkpoint_load(self) -> None:
         from vllm.model_executor.model_loader.reload import initialize_layerwise_reload
 
-        from atomrl.weight_sync.adapters.rollouts.vllm import (
-            cache_guard,
-            fast_quant,
-            load_profile,
-        )
-
-        self._fast_quant = fast_quant.install() if fast_quant.enabled() else None
-        self._cache_guard = cache_guard.install() if cache_guard.enabled() else None
-        self._profile = None
-        if load_profile.enabled():
-            self._profile = load_profile.LoadProfile(self._model)
-            self._profile.start()
-            self._profile_s = 0.0
         initialize_layerwise_reload(self._model)
 
     def load_checkpoint(self, weights: list) -> None:
-        t = time.perf_counter()
         self._model.load_weights(weights)
-        if self._profile is not None:
-            self._profile_s += time.perf_counter() - t
 
     def end_checkpoint_load(self) -> None:
         from vllm.model_executor.model_loader.reload import finalize_layerwise_reload
 
-        t = time.perf_counter()
-        try:
-            finalize_layerwise_reload(self._model, self._model_config)
-        finally:
-            if self._fast_quant is not None:
-                self._fast_quant.undo()
-                self._fast_quant = None
-            if self._cache_guard is not None:
-                n = self._cache_guard.undo()
-                print(
-                    f"ATOMRL_WS_CACHE_GUARD skipped {n} empty_cache calls, "
-                    f"reserved {torch.cuda.memory_reserved() / 2**30:.1f} GiB",
-                    flush=True,
-                )
-                self._cache_guard = None
-            if self._profile is not None:
-                finalize_s = time.perf_counter() - t
-                self._profile.t["finalize"] = finalize_s
-                self._profile.stop(self._profile_s + finalize_s)
-                self._profile = None
+        finalize_layerwise_reload(self._model, self._model_config)
 
     def layout_key(self) -> dict:
         return dict(self._key)
