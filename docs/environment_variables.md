@@ -172,6 +172,12 @@ Experimental. `ATOM_PRELOAD=1` keeps a launch's loaded weights (and drafter) on 
 | **ATOM_DISABLE_VLLM_PLUGIN** | bool | 0 (false) | If set to `1`, disable the vLLM plugin registration entirely. |
 | **ATOM_V4_CG_INSTR_DIR** | str | — (off) | vLLM plugin, DeepSeek-V4 diagnostic: directory for per-process cudagraph dispatch counters (dispatched modes, steps whose uniform decode was overridden for a still-prefilling row, guard trips), one `cg_<pid>.json` per process, rewritten on every step. |
 
+## Extensions
+
+| Variable | Type | Default | Description |
+|----------|------|---------|-------------|
+| **ATOM_EXTENSIONS** | str | unset (none) | Allow-list of extensions (entry point group `atom.extensions`) loaded by processes that run ATOM's `ModelRunner` (native LLM serving, `ModelRunner.__init__`, before model build), comma-separated and loaded in that order; `*` or `all` loads every installed one. Unset or empty loads nothing. Not read by the diffusion server (`PipelineRunner`) or in vLLM, SGLang, or RTP-LLM plugin mode. A name that is not installed refuses the start (`ATOM_EXTENSIONS=0` is the extension "0", not "off": unlike aiter's `AITER_PLUGINS`). See [extensions.md](extensions.md). |
+
 ## Custom collectives
 
 | Variable | Type | Default | Description |

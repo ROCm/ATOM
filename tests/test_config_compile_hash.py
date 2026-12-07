@@ -5,6 +5,8 @@
 
 from types import SimpleNamespace
 
+import pytest
+
 from atom.config import Config
 
 
@@ -143,3 +145,63 @@ def test_m3_attn_qout_factor_is_off_under_tr_hybrid(monkeypatch):
     monkeypatch.setattr(config, "_m3_attn_qout_kernel", lambda: False)
     # with the hand-off off either way, the mode alone does not split the key
     assert _hash(compilation_config=cc(CUDAGraphMode.FULL_DECODE_ONLY)) == hybrid
+
+
+# -- extensions ---------------------------------------------------------------------
+
+
+@pytest.fixture
+def no_extension_state(monkeypatch):
+    from atom import extensions
+
+    monkeypatch.setattr(extensions, "_loaded", {})
+    monkeypatch.setattr(extensions, "_factors", {})
+    monkeypatch.setattr(extensions, "_keyed", False)
+    return extensions
+
+
+def _hashed_factors(monkeypatch, **overrides):
+    """The factors list `compute_hash` hashes (its md5 input)."""
+    import hashlib
+
+    seen = []
+    real = hashlib.md5
+
+    def spy(data, **kwargs):
+        seen.append(data.decode())
+        return real(data, **kwargs)
+
+    monkeypatch.setattr(hashlib, "md5", spy)
+    _hash(**overrides)
+    return seen[-1]
+
+
+def test_a_run_without_extensions_adds_nothing_to_the_hash(
+    monkeypatch, no_extension_state
+):
+    assert "extensions" not in _hashed_factors(monkeypatch)
+
+
+def test_hash_follows_the_loaded_extensions_and_their_factors(
+    monkeypatch, no_extension_state
+):
+    extensions = no_extension_state
+    base = _hash()
+    extensions._loaded["ext"] = "1.0"
+    assert "extensions" in _hashed_factors(monkeypatch)
+    with_ext = _hash()
+    assert with_ext != base
+    extensions._loaded["ext"] = "1.1"  # another version of it
+    assert _hash() not in (base, with_ext)
+    extensions._loaded["ext"] = "1.0"
+    extensions._factors["ext"] = "recipe-a"  # as set_compile_cache_factor
+    a = _hash()
+    assert a not in (base, with_ext)
+    extensions._factors["ext"] = "recipe-b"
+    assert _hash() not in (base, with_ext, a)
+
+
+def test_a_factor_alone_changes_the_hash(no_extension_state):
+    base = _hash()
+    no_extension_state._factors["ext"] = "recipe-a"
+    assert _hash() != base
