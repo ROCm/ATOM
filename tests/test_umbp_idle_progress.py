@@ -37,7 +37,7 @@ def engine(pool):
 @pytest.mark.parametrize("owner", ["fabric"], indirect=True)
 @pytest.mark.parametrize("late_release", [False, True])
 def test_dp_idle_commits_final_apply_only_after_the_owner_event(
-    owner, monkeypatch, late_release
+    owner, monkeypatch, late_release  # noqa: F811 - imported pytest fixture
 ):
     memory, _ = owner
     client = FakeL1()
@@ -185,3 +185,29 @@ def test_runner_records_on_its_device_without_creating_a_provider():
     runner._kv_pool_memory_provider = None
     with pytest.raises(RuntimeError, match="no resident"):
         progress(runner, 20)
+
+
+def test_pp_idle_progress_is_forwarded_once_after_flushing_the_head():
+    with stubbed_aiter():
+        from atom.model_engine.pp_engine_core import PPEngineCoreProc
+    from atom.distributed.pp_transport import PPPoolProgress
+
+    pool = make_pool(FakeL1(), "pp", 4, grant_batch=1)
+    slot = pool.pop()
+    pool.allocate(slot)
+    pool.publish(slot, 101, toks(1, 2, 3, 4))
+    proc = PPEngineCoreProc.__new__(PPEngineCoreProc)
+    proc.__dict__.update(engine(pool).__dict__)
+    sent = []
+
+    def send(marker):
+        assert marker.stamp == pool.owner_progress_stamp
+        proc.runner_mgr.call_func.assert_called_with(
+            "record_kv_pool_progress", marker.stamp, wait_out=True
+        )
+        sent.append(marker)
+
+    proc.pp_transport = SimpleNamespace(send_metadata=send)
+    proc._advance_pool_before_idle()
+    proc._advance_pool_before_idle()
+    assert sent == [PPPoolProgress(pool.owner_progress_stamp)]

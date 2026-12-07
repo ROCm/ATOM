@@ -1,0 +1,66 @@
+# UMBP multipart DRAM pools for MiniMax-M3
+
+MiniMax-M3's paged KV and index cache have no per-request replay state. They
+can use `umbp_pool` without DeepSeek's STATE replay prerequisite. The pool
+provider accepts MiniMax-M3, including its NVFP4 pages and draft pool.
+This reuses the stateless-backend and model-enablement approach in
+[ATOM #3886](https://github.com/ROCm/ATOM/pull/3886).
+
+## Pool contract
+
+- Attention TP1 and PCP1 are required. PP requires FABRIC and `share_ratio=1`.
+- A PP engine has one slot table and one allocation part per stage. Stage 0
+  schedules block IDs; downstream schedulers must not Open/reset the pool.
+- Each stage binds its local PAGE regions and reports Commit with its part ID.
+  A block becomes readable only after every part covers its write stamp.
+- Final owner progress travels through the existing FIFO metadata channel after
+  preceding forwards, including when the pipeline becomes idle.
+- PP size and explicit layer partition participate in the format group. PP
+  and DP objects cannot alias or directly reuse each other's different layouts.
+- Use the multipart DRAM support in [MORI #1119](https://github.com/ROCm/mori/pull/1119)
+  with `UMBP_L1_PEER_SOURCE=0`. Multipart HBM peer sharing remains unsupported.
+
+Both tray DRAM owners can store either compatible group. Use an explicit group
+that identifies the model revision, and identical KV/index/draft formats and
+partition settings for readers of that group. Each worker uses the same GPU
+ordinal as its local UMBP service. A matching native helper/runtime is required.
+
+Publishing an unchanged, previously published allocation must not revive an
+older slot after a duplicate prefix replaced it. Such a slot may still be read
+by a DRAM writer, even if the replacement was later evicted. Publication history
+therefore survives index remapping and is reset on explicit clear or recycling.
+The native read-pin and in-flight-copy protections remain enforced.
+
+## Model validation and its scope
+
+The full-model validation used the supplied M3.1 branch at `d62f6646be97f297117ca1b80c2688fd464b07c7`
+with a local port of this integration, and AITER at `bbd61bd52bdec61dd75355265c9bc31e34c2601a`.
+It is **not an end-to-end run of this PR's exact tree**. The supplied branch
+provides PP stage addressing, layer mapping and completion aggregation for
+MORI-IO FABRIC WRITE; this pool change does not transplant that P/D implementation.
+Deploying PP4 to DP4 P/D also requires that compatible handoff implementation.
+
+The checkpoint was `amd/MiniMax-M3.1-Flash-Quark-MXFP4` at
+`8543e8e665210c6866f1f8e6ef93a3b9ebe5718c`. Configuration: P=PP4/TP1,
+D=DP4/EP4 with attention TP1, NVFP4 sparse KV, FP4 index, block 128, real
+DSpark K7, CUDA/PP token graphs, and 8 GiB DRAM per tray. DRAM reads used
+strict FABRIC with host endpoints, zero staging/scratch and remote caching off.
+
+| Check on the validation port | Result |
+| --- | --- |
+| Official full GSM8K, 5-shot chat/multiturn, C16 | 1,319/1,319 completed; flexible-extract 95.60%, strict 95.15%; recipe gate 94.5% |
+| Arithmetic and parsed tool call | Passed |
+| Long inputs, 4,216 / 8,314 / 16,506 / 24,698 tokens | 8/8 correct, no truncations |
+| Finite 512 requests, C512, 64 neutral prefixes repeated eight times | 512/512 correct, no errors/truncations; 8,314 input tokens and output cap 1,024 |
+| PP and DP remote DRAM reload after source models exited | Both directions loaded 6 slots / 33,914,880 bytes; each Store reported local=0, remote=6 |
+| Earlier P/D data diagnostic | 466 transfers matched all 380 PAGE-region digests across four stages |
+| Final shutdown | Model/Store/master/router exits 0; pools empty; no positive retained VRAM relative to the initial baseline |
+
+Earlier concurrent runs exposed the slot-republication bug fixed here. After
+the fix, the original instruction-like filler still truncated 21/512 outputs
+with a 128-token cap and 1/512 with a 1,024-token cap. The final neutral filler
+is a different synthetic input set; it does not erase those results.
+
+These are bounded correctness checks, not sustained 512-session AgentX,
+universal token determinism, or a performance comparison. PP/DP layout
+conversion and multipart HBM sharing are outside this change.

@@ -10,6 +10,7 @@ import time
 from collections import deque
 
 from atom.distributed.pp_transport import (
+    PPPoolProgress,
     PPStageTransport,
     stages_push_load_terminals,
 )
@@ -112,6 +113,8 @@ class PPEngineCoreProc(EngineCore):
                     if self.has_pending_kv_work():
                         self._run_then_publish_kv_events(self._advance_idle_kv_transfer)
                     yield_gil()
+                if not self._in_flight:
+                    self._advance_pool_before_idle()
         finally:
             self._drain_kv_work_at_exit()
             try:
@@ -513,6 +516,14 @@ class PPEngineCoreProc(EngineCore):
                     self.runner_mgr.call_func("flush_pp_send", wait_out=True)
                     continue
 
+                if isinstance(batch, PPPoolProgress):
+                    recorded = self.runner_mgr.call_func(
+                        "record_kv_pool_progress", batch.stamp, wait_out=True
+                    )
+                    if not isinstance(recorded, int) or recorded < batch.stamp:
+                        raise RuntimeError("PP owner event did not cover pool metadata")
+                    continue
+
                 if (
                     self.kv_transfer_enabled
                     and getattr(batch, "connector_meta_output", None) is not None
@@ -558,3 +569,13 @@ class PPEngineCoreProc(EngineCore):
         kvoutput = self.runner_mgr.call_func_with_aggregation("async_proc_aggregation")
         if kvoutput is not None and not kvoutput.is_empty():
             self.pp_transport.send_kv_status(kvoutput)
+
+    def _advance_pool_before_idle(self) -> None:
+        previous = getattr(self, "_last_requested_pool_progress", 0)
+        super()._advance_pool_before_idle()
+        applied = getattr(self, "_last_requested_pool_progress", 0)
+        if applied > previous:
+            # FIFO on the existing metadata channel: every stage first issues
+            # its preceding forwards, then records an event. MORI waits for the
+            # slowest part's Commit before publishing/restoring a whole block.
+            self.pp_transport.send_metadata(PPPoolProgress(applied))

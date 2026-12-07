@@ -30,11 +30,19 @@
 import logging
 import pickle
 import threading
+from dataclasses import dataclass
 from typing import Any
 
 import zmq
 
 logger = logging.getLogger("atom")
+
+
+@dataclass(frozen=True)
+class PPPoolProgress:
+    """Record an owner event after all preceding pipeline batches were issued."""
+
+    stamp: int
 
 
 class PPStageTransport:

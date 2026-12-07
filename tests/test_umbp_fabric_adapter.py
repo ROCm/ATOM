@@ -291,3 +291,87 @@ def test_fabric_group_tracks_format_without_depending_on_local_model_paths():
     # IPC's explicit override remains verbatim, even across these formats.
     ipc = UmbpPoolSettings(ADDRESS, group="model-revision")
     assert share_group_for(config, ipc) == share_group_for(changed, ipc) == ipc.group
+
+
+def test_pp_parts_share_one_slot_table_but_not_the_dp_store_namespace(monkeypatch):
+    from atom.kv_transfer.pool.umbp.connector import UmbpPoolConnectorScheduler
+
+    settings = UmbpPoolSettings(
+        ADDRESS, transport="fabric", node_id="tray-p", group="m31-revision"
+    )
+    config = SimpleNamespace(
+        model="m31",
+        kv_cache_dtype="fp8",
+        index_cache_dtype="fp8",
+        index_cache_layout=None,
+        kv_cache_block_size=128,
+        quant_config=SimpleNamespace(online_quant_config_raw=None),
+        speculative_config=None,
+        pipeline_parallel_size=4,
+        parallel_config=SimpleNamespace(data_parallel_rank=0, pipeline_parallel_rank=0),
+        tensor_parallel_size=1,
+        hf_config=SimpleNamespace(
+            architectures=["MiniMaxM3SparseForConditionalGeneration"]
+        ),
+        kv_transfer_config=transfer(
+            transport="fabric", node_id="tray-p", group="m31-revision"
+        ),
+    )
+    native = Mock()
+    monkeypatch.setattr(umbp_pool, "_connect", lambda settings: (None, Mock()))
+    monkeypatch.setattr(umbp_pool, "_load_native_l1_helpers", lambda: (native, Mock()))
+    block_pool = Mock()
+    monkeypatch.setattr(umbp_pool, "make_umbp_block_pool", block_pool)
+    names, groups = set(), set()
+    for part in range(4):
+        config.parallel_config.pipeline_parallel_rank = part
+        memory = umbp_pool.make_umbp_pool_memory(config, settings)
+        names.add(memory.pool_id)
+        groups.add(memory.group)
+        assert native.call_args.kwargs == {"part": part, "num_parts": 4}
+        conn = UmbpPoolConnectorScheduler(config)
+        result = conn.make_block_pool(config, 8)
+        assert result is (block_pool.return_value if part == 0 else None)
+        memory.close()
+    assert len(names) == len(groups) == 1
+    assert block_pool.call_count == 1
+    monkeypatch.setenv("VLLM_PP_LAYER_PARTITION", "17,17,17,9")
+    partitioned = share_group_for(config, settings)
+    assert partitioned not in groups
+    monkeypatch.setenv("VLLM_PP_LAYER_PARTITION", "15,15,15,15")
+    assert share_group_for(config, settings) != partitioned
+    config.pipeline_parallel_size = 1
+    assert share_group_for(config, settings) not in groups
+
+
+@pytest.mark.parametrize("failure", ["ipc", "split", "tp", "pcp"])
+def test_pp_rejects_unsupported_pool_topologies(failure):
+    from atom.kv_transfer.pool.umbp.connector import _check_supported
+
+    config = SimpleNamespace(
+        hf_config=SimpleNamespace(
+            architectures=["MiniMaxM3SparseForConditionalGeneration"]
+        ),
+        pipeline_parallel_size=4,
+        tensor_parallel_size=2 if failure == "tp" else 1,
+        pcp_group_size=2 if failure == "pcp" else 1,
+        kv_transfer_config=transfer(
+            transport="ipc" if failure == "ipc" else "fabric",
+            node_id="p",
+            group="m31",
+            share_ratio=0.5 if failure == "split" else 1,
+        ),
+    )
+    with pytest.raises(ValueError):
+        _check_supported(config)
+
+
+def test_pp_open_waits_for_all_parts_and_preserves_real_failures(monkeypatch):
+    monkeypatch.setattr(umbp_pool.time, "sleep", lambda seconds: None)
+    client = Mock()
+    client.open.side_effect = [RuntimeError("pool is not attached and bound"), 8]
+    assert umbp_pool._open_pool(client, "pp", 4) == 8
+    for message, parts in [("quarantined", 4), ("not attached and bound", 1)]:
+        client.open.side_effect = RuntimeError(message)
+        with pytest.raises(RuntimeError, match=message):
+            umbp_pool._open_pool(client, "pp", parts)

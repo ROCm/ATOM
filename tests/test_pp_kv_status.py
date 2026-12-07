@@ -660,3 +660,29 @@ def test_the_head_takes_kv_reports_between_the_launches_of_a_step(pushes):
         assert order == ["schedule", "poll", "schedule", "poll", "schedule", "poll"]
     else:
         assert order == ["schedule", "schedule", "schedule", "poll"]
+
+
+@pytest.mark.parametrize("recorded", [100, None])
+def test_downstream_pool_progress_requires_a_confirmed_owner_event(recorded):
+    from atom.distributed.pp_transport import PPPoolProgress
+
+    proc = PPEngineCoreProc.__new__(PPEngineCoreProc)
+    proc.kv_transfer_enabled = False
+    proc.scheduler = MagicMock()
+    proc.utility_handler = MagicMock()
+    proc.utility_queue = MagicMock()
+    proc.pull_and_process_input_queue = MagicMock(side_effect=[False, True])
+    proc._is_engine_held = lambda: False
+    proc.runner_mgr = MagicMock()
+    proc.runner_mgr.call_func.return_value = recorded
+    proc.pp_transport = MagicMock()
+    proc.pp_transport.recv_metadata.return_value = PPPoolProgress(100)
+    if recorded is None:
+        with pytest.raises(RuntimeError, match="owner event"):
+            proc._downstream_busy_loop()
+    else:
+        proc._downstream_busy_loop()
+    proc.runner_mgr.call_func.assert_any_call(
+        "record_kv_pool_progress", 100, wait_out=True
+    )
+    assert all(c.args[0] != "forward" for c in proc.runner_mgr.call_func.call_args_list)

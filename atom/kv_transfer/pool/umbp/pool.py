@@ -50,6 +50,7 @@ import array
 import hashlib
 import json
 import logging
+import os
 import threading
 import time
 from collections import deque
@@ -65,6 +66,22 @@ from atom.model_engine.kv_block_pool import KVBlockPool, KVPoolMemory
 logger = logging.getLogger("atom")
 
 _KEY_BYTES = 8
+_PARTS_WAIT_S = 120.0
+
+
+def _pipeline_parts(config) -> int:
+    return int(getattr(config, "pipeline_parallel_size", 1) or 1)
+
+
+def _open_pool(client, pool_id: str, parts: int) -> int:
+    deadline = time.monotonic() + (_PARTS_WAIT_S if parts > 1 else 0)
+    while True:
+        try:
+            return client.open(pool_id)
+        except RuntimeError as exc:
+            if "not attached and bound" not in str(exc) or time.monotonic() >= deadline:
+                raise
+            time.sleep(0.2)
 
 
 class FabricFetchInDoubtError(RuntimeError):
@@ -148,6 +165,11 @@ def share_group_for(config, settings: UmbpPoolSettings) -> str:
             if spec is None
             else [str(spec.method), spec.draft_kv_dtype, spec.num_speculative_tokens]
         )
+    if _pipeline_parts(config) > 1:
+        # A PP block comprises different layer ranges, not the DP full-layer
+        # block. Their backing-store keys must never alias.
+        facts["pipeline_parallel_size"] = _pipeline_parts(config)
+        facts["pipeline_partition"] = os.getenv("VLLM_PP_LAYER_PARTITION")
     digest = hashlib.sha1(json.dumps(facts, sort_keys=True).encode()).hexdigest()
     if settings.transport == "fabric":
         return f"{settings.group}:atom-{digest[:16]}"
@@ -188,13 +210,14 @@ class UmbpL1Pool(KVBlockPool):
         on_remap: Callable[[int], None] | None = None,
         grant_batch: int = 32,
         transport: str = "ipc",
+        parts: int = 1,
     ):
         self._client = client
         self._fabric = transport == "fabric"
         self._fetch_error: FabricFetchInDoubtError | None = None
         self._op_hold, self._op_release, self._op_publish = ops
         self.pool_id = pool_id
-        opened = client.open(pool_id)
+        opened = _open_pool(client, pool_id, parts)
         if opened != num_blocks:
             raise ValueError(
                 f"UMBP pool {pool_id} has {opened} blocks but the scheduler "
@@ -209,6 +232,9 @@ class UmbpL1Pool(KVBlockPool):
         self.on_reclaim: Callable[[int, int, array.array], None] | None = None
         self.blocks: list[Block] = [Block(i) for i in range(num_blocks)]
         self._hash_to_block_id: dict[int, int] = {}
+        # Publication survives index remapping/eviction until this allocation
+        # is recycled or the group is explicitly cleared.
+        self._published_hashes: dict[int, int] = {}
         self.index_version = 0
         self._used: set[int] = set()
         # Free blocks whose content is still indexed, i.e. what a prefix hit
@@ -310,7 +336,10 @@ class UmbpL1Pool(KVBlockPool):
                 self._on_evict(old)
         block.update(h, token_ids)
         prev = index.get(h)
-        if prev == block_id:
+        # A superseded held copy may still be read into DRAM, even after its
+        # replacement is evicted. Do not resurrect that pinned slot. Clear
+        # and allocation recycling reset its publication record explicitly.
+        if prev == block_id or self._published_hashes.get(block_id) == h:
             return
         index[h] = block_id
         if prev is not None:
@@ -320,12 +349,14 @@ class UmbpL1Pool(KVBlockPool):
             self.index_version += 1
             if self._on_remap is not None:
                 self._on_remap(h)
+        self._published_hashes[block_id] = h
         self._defer(self._op_publish, block_id, _key(h))
 
     def clear_index(self) -> None:
         self.flush()
         self._client.clear(self.pool_id)
         self._hash_to_block_id.clear()
+        self._published_hashes.clear()
         self.index_version += 1
         self._clear_generation += 1
         for block in self.blocks:
@@ -353,6 +384,7 @@ class UmbpL1Pool(KVBlockPool):
                 self._on_evict(gone)
         block.hash = -1
         block.token_ids = array.array("i")
+        self._published_hashes.pop(block_id, None)
         return gone
 
     def _check_evicted(self, mine: list[int], theirs: list[bytes]) -> None:
@@ -509,6 +541,7 @@ class UmbpL1Pool(KVBlockPool):
             block = self.blocks[block_id]
             block.hash = h
             block.token_ids = tokens_of(i)
+            self._published_hashes[block_id] = h
             index[h] = block_id
             self._cached_free += 1
         elapsed = time.perf_counter() - started
@@ -728,6 +761,8 @@ class UmbpPoolMemory(KVPoolMemory):
         device_offset: int = 0,
         *,
         transport: str = "ipc",
+        part: int = 0,
+        num_parts: int = 1,
     ):
         if transport == "fabric" and device_offset:
             raise ValueError(
@@ -738,12 +773,15 @@ class UmbpPoolMemory(KVPoolMemory):
         self.pool_id = pool_id
         self.group = group
         self.ratio = ratio
+        self.part = part
+        self.num_parts = num_parts
         # Where this process's first device stands among the UMBP server's.
         self.device_offset = device_offset
         self._native_memory = None
         if transport == "fabric":
             NativeL1Memory, _ = _load_native_l1_helpers()
-            self._native_memory = NativeL1Memory(client, pool_id, group)
+            kwargs = {"part": part, "num_parts": num_parts} if num_parts > 1 else {}
+            self._native_memory = NativeL1Memory(client, pool_id, group, **kwargs)
         self._device = None
         # Where UMBP's part was adopted from; None until `bind_layout`.
         self._mapped_base: int | None = None
@@ -810,7 +848,10 @@ class UmbpPoolMemory(KVPoolMemory):
                 if self._native_memory is not None:
                     # Bound reporter shutdown separately from memory teardown.
                     # A timed-out Commit is not evidence that DMA has drained.
-                    self._client.commit(self.pool_id, pending_stamp, timeout_ms=1000)
+                    kwargs = {"part": self.part} if self.num_parts > 1 else {}
+                    self._client.commit(
+                        self.pool_id, pending_stamp, timeout_ms=1000, **kwargs
+                    )
                 else:
                     self._client.commit(self.pool_id, pending_stamp)
                 pending_stamp = None
@@ -947,6 +988,7 @@ def make_umbp_l1_pool(
         on_evict=on_evict,
         on_remap=on_remap,
         transport=settings.transport,
+        parts=_pipeline_parts(config),
     )
     pool.shares_content = settings.fetch
     return pool
@@ -970,6 +1012,8 @@ def make_umbp_pool_memory(
         settings.share_ratio,
         device_offset=settings.device_offset,
         transport=settings.transport,
+        part=getattr(config.parallel_config, "pipeline_parallel_rank", 0),
+        num_parts=_pipeline_parts(config),
     )
 
 

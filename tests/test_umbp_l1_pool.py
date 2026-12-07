@@ -422,6 +422,59 @@ class TestSameAnswersAsBlockPool:
         assert old in taken
         assert pool.lookup(11) == new
 
+    def test_republishing_an_older_held_copy_does_not_move_the_index_back(self, l1):
+        pool = make_pool(l1, "held-remap", 4)
+        old, new = pool.pop(), pool.pop()
+        pool.allocate(old)
+        pool.allocate(new)
+        pool.publish(old, 11, toks(11))
+        pool.flush()
+        pool.publish(new, 11, toks(11))
+        pool.flush()
+        # UMBP may still be reading old into DRAM after the new copy replaced
+        # its index entry. Rehashing unchanged old bytes must not republish
+        # that retired slot while it is pinned by the asynchronous reader.
+        version = pool.index_version
+        pool.publish(old, 11, toks(11))
+        assert pool.lookup(11) == new
+        assert pool.index_version == version
+        assert not pool._op_kinds
+        pool.free(old)
+        pool.free(new)
+        pool.flush()
+        assert pool.num_reusable_free == 1
+
+    def test_clear_allows_a_held_block_to_publish_the_same_hash_again(self, l1):
+        pool = make_pool(l1, "clear-held", 4)
+        block = pool.pop()
+        pool.allocate(block)
+        pool.publish(block, 11, toks(11))
+        pool.clear_index()
+        pool.publish(block, 11, toks(11))
+        pool.flush()
+        assert pool.lookup(11) == block
+
+    def test_retired_held_copy_stays_retired_after_canonical_copy_is_evicted(self, l1):
+        pool = make_pool(l1, "evicted-remap", 2, grant_batch=1)
+        old, new = pool.pop(), pool.pop()
+        pool.allocate(old)
+        pool.allocate(new)
+        pool.publish(old, 11, toks(11))
+        pool.publish(new, 11, toks(11))
+        pool.free(new)
+        pool.flush()
+        recycled = pool.pop()
+        assert recycled == new
+        pool.allocate(recycled)
+        assert pool.lookup(11) == -1
+        pool.publish(old, 11, toks(11))
+        assert pool.lookup(11) == -1
+        assert not pool._op_kinds
+        # A new allocation of the same slot can publish the same hash again.
+        pool.publish(recycled, 11, toks(11))
+        pool.flush()
+        assert pool.lookup(11) == recycled
+
 
 class TestGrants:
     def test_granted_blocks_still_count_as_free(self, l1):
