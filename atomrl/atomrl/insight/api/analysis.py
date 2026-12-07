@@ -66,6 +66,9 @@ class CompareOptions:
     common_steps: bool = False
     metric: str | None = None
     target: float | None = None
+    budget: float | None = None
+    smoothing: int = 1
+    direction: str = "max"
 
 
 @runtime_checkable

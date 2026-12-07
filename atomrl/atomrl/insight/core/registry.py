@@ -99,4 +99,33 @@ def builtin_registry() -> PluginRegistry:
     registry.register(
         "profiler", "rtl", "atomrl.insight.plugins.profilers.rtl:RtlProfiler"
     )
+    registry.register(
+        "reader", "jsonl", "atomrl.insight.plugins.readers.jsonl:JsonlReader"
+    )
+    registry.register("reader", "rtl", "atomrl.insight.plugins.readers.rtl:RtlReader")
+    analyzers = {
+        "stage_timing": ("pipeline", "StageTiming"),
+        "token_flow": ("pipeline", "TokenFlow"),
+        "staleness": ("pipeline", "Staleness"),
+        "rollout": ("pipeline", "Rollout"),
+        "bottleneck": ("pipeline", "Bottleneck"),
+        "kernels": ("execution", "Kernels"),
+        "weight_sync": ("communication", "WeightSync"),
+        "learning": ("quality", "Learning"),
+        "allocation": ("memory", "Allocation"),
+        "goodput": ("efficiency", "Goodput"),
+        "comparison": ("efficiency", "Comparison"),
+    }
+    for name, (domain, cls) in analyzers.items():
+        registry.register(
+            "analyzer", name, f"atomrl.insight.plugins.analyzers.{domain}.{name}:{cls}"
+        )
+    for name, module, cls in (
+        ("json", "summary_json", "SummaryJson"),
+        ("markdown", "markdown", "Markdown"),
+        ("perfetto", "perfetto.reporter", "Perfetto"),
+    ):
+        registry.register(
+            "reporter", name, f"atomrl.insight.plugins.reporters.{module}:{cls}"
+        )
     return registry

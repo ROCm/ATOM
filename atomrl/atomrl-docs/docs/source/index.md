@@ -77,6 +77,7 @@ advance/moe_r3
 advance/sddd
 advance/distributed
 advance/async_training
+advance/insight
 advance/algorithms
 ```
 
