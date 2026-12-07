@@ -371,6 +371,9 @@ class CoreManager:
     _backlog = None
     # No session moves unless a pool-sharing connector sets a margin.
     _session_migrate_margin = None
+    # New sessions placed by queued prefill unless ATOM_DP_SESSION_CONTEXT_EQUIV
+    # is set (`_session_context_loads_locked`).
+    _session_ctx_equiv = 0
     _bp_offline_batch = False
     _bp_dispatch_paused = False
     _input_send_lock = Lock()
@@ -485,6 +488,13 @@ class CoreManager:
         # growth is new prefill debt.  Keeping this small scalar per session
         # avoids charging the complete cached conversation on every turn.
         self._dp_session_prompt_tokens: dict[str, int] = {}
+        # ATOM_DP_SESSION_CONTEXT_EQUIV: each live session's owner, latest
+        # context, requests in flight and when its last one finished
+        # (time.monotonic()), and the session of each charged seq.
+        self._session_ctx_equiv = envs.ATOM_DP_SESSION_CONTEXT_EQUIV
+        self._session_idle_s = envs.ATOM_DP_SESSION_IDLE_S
+        self._session_live: dict[str, list] = {}
+        self._seq_session: dict[Any, str] = {}
         self._dp_route_counters = {
             "affinity_new_total": 0,
             "affinity_owner_hit_total": 0,
@@ -1795,13 +1805,25 @@ class CoreManager:
         to preserve, so use estimated outstanding prefill debt plus the
         configured token-equivalent decode pressure.  Rendezvous hashing is
         only the deterministic tie-breaker; it must not override real load.
+
+        With ATOM_DP_SESSION_CONTEXT_EQUIV set, the live sessions' step work
+        (`_session_context_loads_locked`) decides first: a decode rank keeps
+        its sessions for their whole life, and the rank whose sessions hold the
+        most context sets every lockstep step's attention time.
         """
         session_key = str(session_id).encode("utf-8")
+        context_loads = (
+            self._session_context_loads_locked() if self._session_ctx_equiv else None
+        )
         best_rank = 0
         best_load = None
         best_hash = -1
         for rank in range(self._routable_engine_count):
-            load = self._rank_load(rank)
+            load = (
+                self._rank_load(rank)
+                if context_loads is None
+                else (context_loads[rank], self._rank_load(rank))
+            )
             tie_hash = int.from_bytes(
                 hashlib.blake2b(
                     session_key + rank.to_bytes(4, "little"), digest_size=8
@@ -1817,6 +1839,23 @@ class CoreManager:
                 best_load = load
                 best_hash = tie_hash
         return best_rank
+
+    def _session_context_loads_locked(self) -> list[int]:
+        """Per rank, the step work of its live sessions in tokens: each weighs
+        ATOM_DP_SESSION_CONTEXT_EQUIV plus its latest context. A session with
+        nothing in flight past ATOM_DP_SESSION_IDLE_S has ended and is dropped.
+        Caller must hold _lb_lock."""
+        loads = [0] * self._routable_engine_count
+        now = time.monotonic()
+        ended = []
+        for session, (rank, context, in_flight, finished) in self._session_live.items():
+            if not in_flight and now - finished > self._session_idle_s:
+                ended.append(session)
+            elif 0 <= rank < len(loads):
+                loads[rank] += self._session_ctx_equiv + context
+        for session in ended:
+            del self._session_live[session]
+        return loads
 
     def _flush_credit_updates(self) -> None:
         """Send the successor credit corrections that are due, once, with no
@@ -1950,6 +1989,13 @@ class CoreManager:
         self._rank_reqs[dp_rank] += req_cost
         self._rank_tokens[dp_rank] += tok_cost
         self._seq_load[seq.id] = (dp_rank, req_cost, tok_cost)
+        session = getattr(seq, "dp_session_id", None)
+        if self._session_ctx_equiv and session:
+            live = self._session_live.setdefault(session, [dp_rank, 0, 0, 0.0])
+            live[0] = dp_rank
+            live[1] = prompt_tokens
+            live[2] += 1
+            self._seq_session[seq.id] = session
 
     def _deliver_terminal_output(self, seq) -> bool:
         """Give an online client the terminal output for a seq that never streamed.
@@ -2015,6 +2061,11 @@ class CoreManager:
         """``_release_load`` for a caller that already holds ``_lb_lock``."""
         if self._backlog is not None:
             self._backlog.release(seq_id)
+        if self._session_ctx_equiv:
+            live = self._session_live.get(self._seq_session.pop(seq_id, None))
+            if live is not None:
+                live[2] = max(0, live[2] - 1)
+                live[3] = time.monotonic()
         entry = self._seq_load.pop(seq_id, None)
         if entry is None:
             return
@@ -2113,6 +2164,9 @@ class CoreManager:
             # replacement; the public reset applies to all routing state.
             self._dp_session_owners.clear()
             self._dp_session_prompt_tokens.clear()
+            if self._session_ctx_equiv:
+                self._session_live.clear()
+                self._seq_session.clear()
             pending = getattr(self, "_bp_pending", None)
             if pending:
                 logger.warning(

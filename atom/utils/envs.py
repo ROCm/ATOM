@@ -415,6 +415,19 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "ATOM_DP_SESSION_AFFINITY": lambda: (
         os.getenv("ATOM_DP_SESSION_AFFINITY", "0").lower() in {"1", "true", "yes", "on"}
     ),
+    # Session affinity on a decode instance: place a new session by the work its
+    # rank's live sessions bring to every step rather than by queued prefill.
+    # A decode rank's attention reads each request's whole context every step
+    # while the rest of the step grows with its request count, so a session
+    # weighs this many tokens plus its context (its latest prompt). A session
+    # is live while a request of it is in flight and for
+    # ATOM_DP_SESSION_IDLE_S after its last one finished (the turn being
+    # prefilled elsewhere still comes back to its owner). 0 (default) keeps
+    # the queued-prefill placement.
+    "ATOM_DP_SESSION_CONTEXT_EQUIV": lambda: _nonnegative_int_env(
+        "ATOM_DP_SESSION_CONTEXT_EQUIV", 0
+    ),
+    "ATOM_DP_SESSION_IDLE_S": lambda: float(os.getenv("ATOM_DP_SESSION_IDLE_S", "30")),
     # DP engine loop: a rank votes "unfinished" only when a scheduling pass
     # could produce a batch (`Scheduler.has_forward_work`). Finished requests
     # awaiting their KV send (`deferred_free_blocks`), tier loads and lookups

@@ -2645,3 +2645,88 @@ def test_without_a_shared_pool_a_crowded_session_stays():
     )
     assert _route(mgr, [_FakeSeq("s-1", dp_session_id="s")]) == [owner]
     assert mgr._dp_route_counters["affinity_spill_total"] == 0
+
+
+# ── ATOM_DP_SESSION_CONTEXT_EQUIV: new sessions placed by live-session work ──
+
+
+def _context_mgr(n_ranks, equiv=50_000, idle_s=30.0):
+    mgr = _make_mgr(n_ranks, session_affinity=True)
+    mgr._session_ctx_equiv = equiv
+    mgr._session_idle_s = idle_s
+    mgr._session_live = {}
+    mgr._seq_session = {}
+    return mgr
+
+
+def test_context_placement_avoids_the_rank_holding_the_most_context():
+    # Rank 0 runs one 200K-token session, rank 1 two 10K ones. By in-flight
+    # requests rank 0 is the lighter; by the work each step does for them it is
+    # the heavier: 50K + 200K against 2 x (50K + 10K).
+    mgr = _context_mgr(2)
+    mgr._dp_session_owners.update({"long": 0, "a": 1, "b": 1})
+    seqs = [
+        _FakeSeq("long-1", 200_000, dp_session_id="long"),
+        _FakeSeq("a-1", 10_000, dp_session_id="a"),
+        _FakeSeq("b-1", 10_000, dp_session_id="b"),
+    ]
+    assert _route(mgr, seqs) == [0, 1, 1]
+    for seq in seqs:
+        mgr._mark_seq_prefill_complete(seq.id)
+    assert _route(mgr, [_FakeSeq("new-1", 1_000, dp_session_id="new")]) == [1]
+
+    off = _make_mgr(2, session_affinity=True)
+    off._dp_session_owners.update({"long": 0, "a": 1, "b": 1})
+    _route(off, seqs)
+    for seq in seqs:
+        off._mark_seq_prefill_complete(seq.id)
+    assert _route(off, [_FakeSeq("new-1", 1_000, dp_session_id="new")]) == [0]
+
+
+def test_context_placement_keeps_a_session_between_turns_until_it_idles(monkeypatch):
+    import atom.model_engine.engine_core_mgr as mgr_mod
+
+    clock = [100.0]
+    monkeypatch.setattr(mgr_mod.time, "monotonic", lambda: clock[0])
+    mgr = _context_mgr(2, idle_s=30.0)
+    mgr._dp_session_owners["s"] = 0
+    turn = _FakeSeq("s-1", 120_000, dp_session_id="s")
+    assert _route(mgr, [turn]) == [0]
+    mgr._release_seq(turn.id)
+    assert mgr._session_live["s"][2] == 0
+    assert mgr._rank_reqs == [0, 0]
+
+    # Its next turn is being prefilled: nothing in flight, but rank 0 still
+    # holds it, so a new session goes to rank 1.
+    clock[0] += 5.0
+    assert _route(mgr, [_FakeSeq("n1-1", 1_000, dp_session_id="n1")]) == [1]
+
+    # Past the idle time with nothing in flight both sessions have ended and
+    # are dropped.
+    clock[0] += 60.0
+    mgr._release_seq("n1-1")
+    clock[0] += 60.0
+    with mgr._lb_lock:
+        assert mgr._session_context_loads_locked() == [0, 0]
+    assert "s" not in mgr._session_live
+
+
+def test_context_placement_follows_each_turns_context():
+    mgr = _context_mgr(2, equiv=1)
+    mgr._dp_session_owners.update({"s": 0, "t": 1})
+    _route(mgr, [_FakeSeq("s-1", 10_000, dp_session_id="s")])
+    _route(mgr, [_FakeSeq("t-1", 20_000, dp_session_id="t")])
+    with mgr._lb_lock:
+        assert mgr._session_context_loads_locked() == [10_001, 20_001]
+    mgr._release_seq("s-1")
+    _route(mgr, [_FakeSeq("s-2", 40_000, dp_session_id="s")])
+    with mgr._lb_lock:
+        assert mgr._session_context_loads_locked() == [40_001, 20_001]
+    assert mgr._session_live["s"][2] == 1
+
+
+def test_context_placement_off_leaves_no_session_state():
+    mgr = _make_mgr(2, session_affinity=True)
+    _route(mgr, [_FakeSeq("s-1", 10_000, dp_session_id="s")])
+    mgr._release_seq("s-1")
+    assert not hasattr(mgr, "_session_live")
