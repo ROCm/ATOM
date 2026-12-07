@@ -926,7 +926,6 @@ def test_capture_cudagraph_clears_sp_mega_moe_warmup_before_raising_on_failure(
     assert pre_capture_raise < begin_line < after_line < final_verdict_raise
 
 
-
 def _drafter(model_runner, group):
     runner = SimpleNamespace(
         rank=1, capture_sizes=[1], capture_group=group, capture_failure=None
