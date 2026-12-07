@@ -1,4 +1,7 @@
 # SPDX-License-Identifier: MIT
+# Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026 ATOM Project Contributors
+
 """Native CSA2 mixed extends, including publication of two independent query layouts."""
 
 from types import SimpleNamespace
