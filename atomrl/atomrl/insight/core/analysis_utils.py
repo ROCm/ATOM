@@ -60,7 +60,10 @@ def metric(
     if result["status"] != "ok":
         result["reason"] = reason or "missing_data"
     if result["status"] == "partial":
-        result["coverage"] = dict(coverage or {"fraction": None, "basis": "unknown"})
+        result["coverage"] = dict(
+            coverage or {"fraction": None, "denominator": None, "basis": "unknown"}
+        )
+        result["coverage"].setdefault("denominator", samples if samples else None)
     return result
 
 

@@ -74,6 +74,8 @@ class TokenFlow:
         )
         closed = [e for e in data.selected("rollout_state") if e.name == "closed"]
         expired, _, _ = _sum_known(closed, "tokens_expired")
+        cancelled_groups, _, _ = _sum_known(closed, "groups_cancelled")
+        unresolved_groups, _, _ = _sum_known(closed, "groups_unresolved")
         truncated, _, _ = _sum_known(trims, "tokens_truncated")
         if not async_mode and rounds and not trims:
             truncated = 0 if generated == retained == consumed else None
@@ -88,6 +90,7 @@ class TokenFlow:
             "expired": expired if async_mode else 0,
         }
         metrics = {}
+        generated_samples = len(groups) if async_mode else len(rounds)
         for name, value in values.items():
             reason = "record_loss" if data.diagnostics and value is not None else None
             if value is not None and value < 0:
@@ -96,13 +99,34 @@ class TokenFlow:
                 value,
                 "tokens",
                 "window_sum",
-                count,
+                (
+                    generated_samples
+                    if name in ("generated", "retained", "rejected")
+                    else count
+                ),
                 reason,
                 {
                     "fraction": known / count if count else 0,
                     "basis": "batch_response_counts",
                 },
             )
+        metrics["rl.token.cancelled"] = metric(
+            0 if cancelled_groups == 0 else None,
+            "tokens",
+            "terminal_sum",
+            len(closed),
+            (
+                None
+                if cancelled_groups == 0
+                else "cancelled_generation_tokens_not_recorded"
+            ),
+        )
+        metrics["rl.group.cancelled"] = metric(
+            cancelled_groups, "groups", "terminal_sum", len(closed)
+        )
+        metrics["rl.group.unresolved"] = metric(
+            unresolved_groups, "groups", "terminal_sum", len(closed)
+        )
         resolved_generated = resolved_admitted = resolved = pending = 0
         if async_mode:
             cohort = [
@@ -123,8 +147,8 @@ class TokenFlow:
                 for batch_id in data.correlation.group_batches.get(group_id, []):
                     batch = data.correlation.batches[batch_id]
                     ids = list(batch.attrs.get("group_ids", ()))
-                    counts = batch.attrs.get("group_admitted_tokens", ())
-                    response_counts = batch.attrs.get("group_response_tokens", ())
+                    counts = batch.attrs.get("group_admitted_tokens") or ()
+                    response_counts = batch.attrs.get("group_response_tokens") or ()
                     if group_id not in ids or len(ids) != len(counts):
                         valid = False
                     else:

@@ -54,6 +54,7 @@ class Rollout:
             events.sort(key=lambda e: e.wall_time_ns)
             observed = active = running = waiting = kv = 0.0
             tokens = delta_time = 0.0
+            busy_tokens = busy_token_time = 0.0
             reset_count = 0
             kv_time = waiting_time = 0.0
             for previous, current in itertools.pairwise(events):
@@ -93,6 +94,9 @@ class Rollout:
                 ):
                     tokens += delta
                     delta_time += width
+                    if number(count) and count > 0:
+                        busy_tokens += delta
+                        busy_token_time += width
             coverage = {
                 "fraction": (
                     observed / data.window.wall_time_s if data.window.wall_time_s else 0
@@ -102,6 +106,14 @@ class Rollout:
             }
             reason = "snapshot_resolution_and_gaps"
             rates = {
+                "busy_generation_rate": metric(
+                    busy_tokens / busy_token_time if busy_token_time else None,
+                    "tokens/s",
+                    "observed_active_interval_rate",
+                    len(events),
+                    reason,
+                    coverage,
+                ),
                 "activity": metric(
                     active / observed if observed else None,
                     "ratio",
@@ -174,7 +186,7 @@ class Rollout:
                     "observed_s": observed,
                     "unknown_s": max(0, data.window.wall_time_s - observed),
                     "resets": reset_count,
-                    "counter_tokens": tokens,
+                    "counter_tokens": tokens if delta_time else None,
                     "counter_interval_s": delta_time,
                 }
             )
@@ -226,10 +238,58 @@ class Rollout:
                 "basis": "allocated_replica_seconds",
             },
         )
+        populations = (
+            data.selected("group")
+            if data.events("group")
+            else [
+                event
+                for event in data.selected("rollout_round")
+                if event.name == "round"
+            ]
+        )
+        token_key = "response_tokens" if data.events("group") else "tokens_generated"
+        training_counts = [event.attrs.get(token_key) for event in populations]
+        training_tokens = (
+            sum(training_counts)
+            if training_counts
+            and all(type(count) is int and count >= 0 for count in training_counts)
+            else None
+        )
+        engine_tokens = (
+            sum(row["counter_tokens"] for row in rows)
+            if rows and all(row["counter_tokens"] is not None for row in rows)
+            else None
+        )
+        reconciliation = [
+            {
+                "engine_observed_tokens": engine_tokens,
+                "training_generated_tokens": training_tokens,
+                "engine_minus_training": (
+                    engine_tokens - training_tokens
+                    if engine_tokens is not None and training_tokens is not None
+                    else None
+                ),
+                "validation_tokens": None,
+                "aborted_tokens": None,
+                "boundary_or_reset_tokens": None,
+                "unexplained_residual": None,
+                "counter_interval_s": sum(row["counter_interval_s"] for row in rows),
+                "possible_replica_interval_s": len(rows) * data.window.wall_time_s,
+                "status": (
+                    "partial"
+                    if engine_tokens is not None and training_tokens is not None
+                    else "unavailable"
+                ),
+                "reason": "validation_aborted_and_boundary_counts_unavailable; raw difference is not loss",
+            }
+        ]
         return result(
             "rollout",
             metrics,
-            tables={"rollout_replicas": rows},
+            tables={
+                "rollout_replicas": rows,
+                "engine_token_reconciliation": reconciliation,
+            },
             details={
                 "series": series,
                 "state_seconds": dict(states),

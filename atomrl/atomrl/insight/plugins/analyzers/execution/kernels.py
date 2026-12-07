@@ -14,7 +14,13 @@ from atomrl.insight.api.analysis import AnalysisResult, DataRequirements
 from atomrl.insight.api.dataset import RunDataset
 from atomrl.insight.core.alignment import ClockAlignment
 from atomrl.insight.core.analysis_utils import indexed, metric, options_checked, result
-from atomrl.insight.core.intervals import IntervalMeasure, duration, intersection, union
+from atomrl.insight.core.intervals import (
+    IntervalMeasure,
+    difference,
+    duration,
+    intersection,
+    union,
+)
 
 CLASSIFIER_VERSION = 1
 CATEGORY_PATTERNS = (
@@ -84,6 +90,7 @@ class Kernels:
         )
         unaligned = aligned = 0
         busy_tracks = []
+        device_sources = defaultdict(set)
         for kernel in data.kernel_intervals():
             left = alignment.convert(kernel.source_id, kernel.start_ns, kernel.clock)
             right = alignment.convert(kernel.source_id, kernel.end_ns, kernel.clock)
@@ -98,6 +105,7 @@ class Kernels:
             aligned += 1
             category = kernel.category or classify(kernel.name)
             identity = device_identity(data, kernel.source_id, kernel.device)
+            device_sources[identity].add(kernel.source_id)
             grouped[identity][category].extend(clips)
             top[(identity, kernel.name, category)][0] += sum(b - a for a, b in clips)
             top[(identity, kernel.name, category)][1] += 1
@@ -106,6 +114,7 @@ class Kernels:
         for event in data.events("span"):
             if (
                 event.name.startswith("rl.stage.")
+                and event.source_id == "controller"
                 and event.clock == "wall"
                 and event.start_ns is not None
                 and event.end_ns is not None
@@ -113,6 +122,23 @@ class Kernels:
                 stage_intervals[event.name].extend(
                     intersection(
                         [(event.start_ns, event.end_ns)],
+                        [(data.window.start_ns, data.window.end_ns)],
+                    )
+                )
+        local_stages = defaultdict(lambda: defaultdict(list))
+        for annotation in data.annotations():
+            if not annotation.name.startswith("rl.stage."):
+                continue
+            start = alignment.convert(
+                annotation.source_id, annotation.start_ns, annotation.clock
+            )
+            end = alignment.convert(
+                annotation.source_id, annotation.end_ns, annotation.clock
+            )
+            if start and end:
+                local_stages[annotation.source_id][annotation.name].extend(
+                    intersection(
+                        [(start[0], end[0])],
                         [(data.window.start_ns, data.window.end_ns)],
                     )
                 )
@@ -156,17 +182,58 @@ class Kernels:
                 IntervalMeasure(comm),
                 IntervalMeasure(compute),
             )
-            for name, intervals in stage_intervals.items():
+            local = defaultdict(list)
+            for source in device_sources[identity]:
+                for name, intervals in local_stages[source].items():
+                    local[name].extend(intervals)
+            locally_marked = union(
+                interval for intervals in local.values() for interval in intervals
+            )
+            effective = {
+                name: union(
+                    local.get(name, [])
+                    + difference(stage_intervals.get(name, []), locally_marked)
+                )
+                for name in local.keys() | stage_intervals.keys()
+            }
+            for name, intervals in sorted(effective.items()):
                 stages.append(
                     {
                         "device": identity,
                         "stage": name,
+                        "attribution": (
+                            "local_annotations_then_controller_fallback"
+                            if local
+                            else "controller_fallback"
+                        ),
                         "observed_busy_s": busy_measure.within(intervals) / 1e9,
                         "observed_communication_s": comm_measure.within(intervals)
                         / 1e9,
                         "observed_compute_s": compute_measure.within(intervals) / 1e9,
                     }
                 )
+            attributed = union(
+                interval for intervals in effective.values() for interval in intervals
+            )
+            stages.append(
+                {
+                    "device": identity,
+                    "stage": "unattributed",
+                    "attribution": "outside_known_stages",
+                    "observed_busy_s": (
+                        duration(busy) - busy_measure.within(attributed)
+                    )
+                    / 1e9,
+                    "observed_communication_s": (
+                        duration(comm) - comm_measure.within(attributed)
+                    )
+                    / 1e9,
+                    "observed_compute_s": (
+                        duration(compute) - compute_measure.within(attributed)
+                    )
+                    / 1e9,
+                }
+            )
         total = sum(d["observed_busy_s"] for d in devices)
         coverage = {
             "fraction": aligned / (aligned + unaligned) if aligned + unaligned else 0,

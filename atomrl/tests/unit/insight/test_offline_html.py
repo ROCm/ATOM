@@ -9,6 +9,7 @@ from __future__ import annotations
 import json
 from dataclasses import replace
 from html.parser import HTMLParser
+from pathlib import Path
 
 from atomrl.insight.api.analysis import AnalysisResult
 from atomrl.insight.api.reporting import ReportContext
@@ -144,3 +145,24 @@ def test_html_script_breakout_is_inert_and_csv_formula_is_escaped(tmp_path):
     )
     assert json.loads(payload)["run_id"] == malicious
     assert "'=2+3" in (tmp_path / "kernels.csv").read_text(encoding="utf-8")
+
+
+def test_fixed_summary_contract_and_markdown_sections(tmp_path):
+    expected = json.loads(
+        (Path(__file__).parent / "fixtures/offline_contract.json").read_text()
+    )
+    data = ten_second_run()
+    registry = builtin_registry()
+    context = ReportContext([data], run_analysis(data, registry))
+    registry.create("reporter", "json", {}).render(context, tmp_path)
+    registry.create("reporter", "markdown", {}).render(context, tmp_path)
+    actual = json.loads((tmp_path / "summary.json").read_text())
+    assert actual["summary_schema_version"] == expected["summary_schema_version"]
+    for key, value in expected["metrics"].items():
+        assert actual["metrics"][key] == value
+    headings = [
+        line
+        for line in (tmp_path / "report.md").read_text(encoding="utf-8").splitlines()
+        if line.startswith("## ")
+    ]
+    assert headings == expected["markdown_sections"]

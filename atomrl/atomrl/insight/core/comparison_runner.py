@@ -13,7 +13,7 @@ from typing import Any
 from atomrl.insight.api.analysis import AnalysisResult, CompareOptions
 from atomrl.insight.api.dataset import RunDataset
 from atomrl.insight.core.analysis_runner import run_analysis
-from atomrl.insight.core.analysis_utils import gpu_count, indexed
+from atomrl.insight.core.analysis_utils import gpu_count, indexed, number
 from atomrl.insight.core.dataset_builder import Window
 from atomrl.insight.core.registry import PluginRegistry
 
@@ -32,13 +32,16 @@ def compare_runs(
     if options.mode == "quality" and (options.metric is None or options.target is None):
         raise ValueError("quality comparison requires metric and target")
     if options.budget is not None and (
-        options.budget <= 0 or options.mode == "quality"
+        not number(options.budget) or options.budget <= 0 or options.mode == "quality"
     ):
         raise ValueError("budget must be positive and cannot be used with quality")
     selected = [copy.copy(indexed(data)) for data in datasets]
     if options.common_steps:
         common = set.intersection(
-            *[{e.step for e in data.selected("step")} for data in selected]
+            *[
+                {e.step for e in data.selected("step") if e.step is not None}
+                for data in selected
+            ]
         )
         if not common:
             raise ValueError("runs have no common steps")

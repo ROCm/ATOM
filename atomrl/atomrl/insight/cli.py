@@ -56,7 +56,8 @@ def parser() -> argparse.ArgumentParser:
             command.add_argument("-o", "--output", type=Path)
             command.add_argument("--kernels", type=step_range)
             continue
-        command.add_argument("--analyzers")
+        if name == "report":
+            command.add_argument("--analyzers")
         command.add_argument("--rollout-capacity", type=float)
         command.add_argument("--format", default="json,markdown")
         command.add_argument("--metric")
@@ -138,6 +139,16 @@ def main(argv: Sequence[str] | None = None) -> int:
             results = run_analysis(datasets[0], registry, selected, options)
         out = args.out_dir or paths[0].parent / (paths[0].name + "-insight-report")
         context = ReportContext(datasets, results)
+        output_location = (
+            (args.output or out / "timeline.json")
+            if args.command == "timeline"
+            else out
+        )
+        if any(
+            output_location.resolve().is_relative_to(Path(data.attempt_dir).resolve())
+            for data in datasets
+        ):
+            raise ValueError("output must be outside the input attempt directory")
         if args.command == "timeline":
             output = args.output or out / "timeline.json"
             registry.create(

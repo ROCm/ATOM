@@ -6,6 +6,10 @@
 
 from __future__ import annotations
 
+import hashlib
+import json
+import statistics
+from collections import defaultdict
 from collections.abc import Mapping, Sequence
 from typing import Any
 
@@ -56,14 +60,43 @@ class Comparison:
                     "metrics": metrics,
                     "config": dataset.manifest.get("config", {}),
                     "gpu_count": gpu_count(dataset),
+                    "gpu_types": sorted(
+                        {
+                            gpu.get("name", "unknown")
+                            for source in dataset.manifest.get("sources", {}).values()
+                            for gpu in source.get("gpus", ())
+                        }
+                    ),
                     "seed": config(dataset, "seed", config(dataset, "trainer.seed")),
                     "budget": self.budgets[i] if i < len(self.budgets) else None,
                 }
             )
+            missing = [
+                name
+                for name, value in (
+                    ("config_hash", dataset.manifest.get("config", {}).get("hash")),
+                    ("seed", rows[-1]["seed"]),
+                    ("gpu_count", rows[-1]["gpu_count"]),
+                )
+                if value is None
+            ]
+            if missing:
+                warnings.append({"run_index": i, "missing_provenance": missing})
+            if any(item.reason == "analyzer_error" for item in results.values()):
+                warnings.append({"run_index": i, "reason": "analyzer_error"})
+            if (
+                options.mode == "quality"
+                and metrics.get("rl.quality.time_to_target", {}).get("value") is None
+            ):
+                warnings.append(
+                    {"run_index": i, "reason": "quality_target_not_observed"}
+                )
         baseline = rows[0]
         for i, row in enumerate(rows[1:], 1):
             differences = [
-                name for name in ("config", "gpu_count") if row[name] != baseline[name]
+                name
+                for name in ("config", "gpu_count", "gpu_types")
+                if row[name] != baseline[name]
             ]
             # Absolute timestamps always differ; compare duration and native steps.
             if any(
@@ -74,6 +107,47 @@ class Comparison:
             if differences:
                 warnings.append({"run_index": i, "differences": differences})
         seeds = {row["seed"] for row in rows if row["seed"] is not None}
+        seed_groups = defaultdict(list)
+        for row in rows:
+            snapshot = {
+                key: value
+                for key, value in row["config"].get("snapshot", {}).items()
+                if key not in ("seed", "trainer.seed")
+            }
+            if snapshot and row["seed"] is not None:
+                key = hashlib.sha256(
+                    json.dumps(
+                        [snapshot, row["gpu_count"], row["gpu_types"]], sort_keys=True
+                    ).encode()
+                ).hexdigest()[:12]
+                seed_groups[key].append(row)
+        dispersion = []
+        for key, members in sorted(seed_groups.items()):
+            for name in (
+                "rl.token.admitted_goodput",
+                "rl.token.committed_goodput",
+                "rl.token.published_goodput",
+                "rl.quality.time_to_target",
+            ):
+                by_seed = defaultdict(list)
+                for row in members:
+                    observed = row["metrics"].get(name, {}).get("value")
+                    if isinstance(observed, (int, float)):
+                        by_seed[row["seed"]].append(observed)
+                # Repeated runs at one seed contribute one seed mean.
+                values = [statistics.mean(samples) for samples in by_seed.values()]
+                dispersion.append(
+                    {
+                        "config_group": key,
+                        "metric": name,
+                        "seeds": len(values),
+                        "mean": statistics.mean(values) if values else None,
+                        "sample_std": (
+                            statistics.stdev(values) if len(values) > 1 else None
+                        ),
+                        "reason": None if len(values) > 1 else "fewer_than_two_seeds",
+                    }
+                )
         delta_rows = []
         for i, row in enumerate(rows[1:], 1):
             for name, item in sorted(row["metrics"].items()):
@@ -109,7 +183,11 @@ class Comparison:
                     {"fraction": 1, "denominator": len(rows), "basis": "loaded_runs"},
                 )
             },
-            tables={"runs": rows, "comparison": delta_rows},
+            tables={
+                "runs": rows,
+                "comparison": delta_rows,
+                "seed_dispersion": dispersion,
+            },
             details={
                 "mode": options.mode,
                 "warnings": warnings,

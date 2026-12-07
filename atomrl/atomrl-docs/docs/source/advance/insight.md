@@ -118,8 +118,22 @@ Open the generated Chrome trace JSON in Perfetto. Timestamps are microseconds
 relative to the recorded controller origin; original integer nanoseconds are in
 metadata/arguments. Semantic records and deterministic lifecycle links are exported.
 Raw kernels require `--kernels A:B`; otherwise only analyzed busy intervals are used.
-Unalignable clocks are explicitly omitted from shared time tracks rather than
-drawing false cross-host arrows.
+Unalignable annotations and requested kernels use separate `UNALIGNED` processes
+with independent local origins. These tracks cannot be compared with controller
+time or filtered by controller step. They never create cross-host arrows.
+Kernel stage attribution prefers aligned source-local annotations and falls back
+to controller stages outside annotated regions. Unattributed busy time remains
+explicit; overlapping or nested stage rows must not be summed as exclusive time.
+
+The engine token reconciliation table displays observed engine tokens, training
+generation, and their raw difference. Validation, aborted-request and boundary
+counts remain null when P1 does not provide them. The raw difference is not an
+execution loss. Terminal cohort uncommitted/unpublished totals require lifecycle
+instrumentation; a missing event family does not prove failed work.
+
+IS maxima use the maximum of observed step maxima. Other learning diagnostics
+retain descriptive step means; histogram response-length quantiles are bucket
+bounds, including an unknown upper bound for overflow.
 
 ## Validation
 

@@ -12,7 +12,7 @@ from pathlib import Path
 
 import pytest
 from atomrl.insight.api.analysis import AnalysisResult, CompareOptions, DataRequirements
-from atomrl.insight.api.dataset import KernelInterval
+from atomrl.insight.api.dataset import Annotation, KernelInterval
 from atomrl.insight.api.reporting import ReportContext
 from atomrl.insight.cli import main
 from atomrl.insight.core.alignment import remote_to_controller
@@ -20,9 +20,15 @@ from atomrl.insight.core.analysis_runner import run_analysis
 from atomrl.insight.core.clock import OffsetEstimate
 from atomrl.insight.core.comparison_runner import compare_runs
 from atomrl.insight.core.dataset_builder import IndexedDataset, Window
+from atomrl.insight.core.intervals import (
+    IntervalMeasure,
+    difference,
+    exclusive_durations,
+)
 from atomrl.insight.core.registry import PluginRegistry, builtin_registry
 from atomrl.insight.core.report_model import build_report_model
 from atomrl.insight.core.status import inspect_status
+from atomrl.insight.plugins.analyzers.pipeline.bottleneck import Bottleneck
 from atomrl.insight.plugins.analyzers.pipeline.rollout import Rollout
 from atomrl.insight.plugins.analyzers.pipeline.staleness import Staleness
 from atomrl.insight.plugins.analyzers.pipeline.token_flow import TokenFlow
@@ -131,6 +137,37 @@ def test_publication_is_assigned_to_sync_window():
     results = run_analysis(data, builtin_registry(), ["goodput"])
     assert value(results, "goodput", "rl.token.committed") == 0
     assert value(results, "goodput", "rl.token.published") == 300
+
+
+def test_terminal_cohort_requires_lifecycle_evidence():
+    data = ten_second_run()
+    results = run_analysis(data, builtin_registry(), ["goodput"])
+    assert value(results, "goodput", "rl.token.cohort_uncommitted") == 50
+    assert value(results, "goodput", "rl.token.cohort_unpublished") == 100
+    for missing in (("update", "weight_sync"), ("weight_sync",)):
+        data = dataset(
+            [
+                record
+                for record in ten_second_run().records
+                if record.kind not in missing
+            ]
+        )
+        results = run_analysis(data, builtin_registry(), ["goodput"])
+        assert value(results, "goodput", "rl.token.cohort_unpublished") is None
+        if "update" in missing:
+            assert value(results, "goodput", "rl.token.cohort_uncommitted") is None
+
+
+def test_cli_rejects_source_overwrite(tmp_path):
+    write_events(tmp_path, [event(0, "run", "started"), event(1, "step", step=0)])
+    before = {path.name: path.read_bytes() for path in tmp_path.iterdir()}
+    assert (
+        main(
+            ["timeline", str(tmp_path), "-o", str(tmp_path / "events.controller.jsonl")]
+        )
+        == 2
+    )
+    assert {path.name: path.read_bytes() for path in tmp_path.iterdir()} == before
 
 
 def test_staleness_group_and_response_token_weights_differ():
@@ -247,6 +284,68 @@ def test_drift_inverts_remote_domain():
     )
 
 
+def test_local_kernel_markers_override_controller_and_keep_unattributed():
+    data = dataset(
+        [
+            dataclasses.replace(
+                event(0, "span", "rl.stage.gen"),
+                start_ns=0,
+                end_ns=8_000_000_000,
+                clock="wall",
+            )
+        ],
+        manifest={"artifacts": [{"producer": "rtl"}]},
+    )
+    data._kernels = [KernelInterval("gemm", "controller", 0, 0, 10_000_000_000, "wall")]
+    data._annotations = [
+        Annotation(
+            "rl.stage.update_actor", "controller", 4_000_000_000, 7_000_000_000, "wall"
+        )
+    ]
+    output = run_analysis(data, builtin_registry(), ["kernels"])["kernels"]
+    rows = {row["stage"]: row for row in output.values["tables"]["gpu_stages"]}
+    assert rows["rl.stage.gen"]["observed_busy_s"] == 5
+    assert rows["rl.stage.update_actor"]["observed_busy_s"] == 3
+    assert rows["unattributed"]["observed_busy_s"] == 2
+    assert difference([(0, 10), (15, 20)], [(2, 4), (3, 7), (9, 16)]) == [
+        (0, 2),
+        (7, 9),
+        (16, 20),
+    ]
+
+
+def test_unaligned_trace_is_separate_and_update_span_is_retained(tmp_path):
+    data = ten_second_run()
+    data._annotations = [Annotation("remote stage", "unknown-worker", 100, 300, "mono")]
+    builtin_registry().create("reporter", "perfetto", {}).render(
+        ReportContext([data], {}), tmp_path
+    )
+    report = json.loads((tmp_path / "timeline.json").read_text())
+    remote = next(
+        item for item in report["traceEvents"] if item["name"] == "remote stage"
+    )
+    assert remote["pid"] != 1
+    assert remote["dur"] == 0.2
+    assert remote["args"]["alignment"] == "unavailable"
+    assert any(
+        item["name"] == "learner update" and item["ph"] == "X"
+        for item in report["traceEvents"]
+    )
+
+
+def test_learning_invalid_histogram_and_maximum():
+    data = dataset(
+        [
+            event(0, "step", metrics={"rollout_is_max": 2}),
+            event(1, "step", metrics={"rollout_is_max": 8}),
+            event(2, "batch", batch_id=0, lengths={"edges": ["bad"], "counts": [1, 1]}),
+        ]
+    )
+    output = Learning({}).analyze(data, {})
+    assert output.values["metrics"]["rl.learning.is_max"]["value"] == 8
+    assert output.values["metrics"]["rl.learning.response_length_p50"]["value"] is None
+
+
 def test_engine_reset_and_long_gap_do_not_invent_capacity():
     records = []
     for seq, stamp, instance, reset, delta in (
@@ -336,6 +435,7 @@ def test_overlapping_kernels_are_unioned_and_split_across_stages():
     assert [r["observed_busy_s"] for r in output.values["tables"]["gpu_stages"]] == [
         5,
         5,
+        0,
     ]
 
 
@@ -422,3 +522,240 @@ def test_summary_rejects_metric_collisions():
     }
     with pytest.raises(ValueError, match="duplicate"):
         build_report_model(ReportContext([data], outputs))
+
+
+def test_histogram_quantiles_are_bounds_not_exact_samples():
+    data = dataset(
+        [
+            event(
+                0, "batch", batch_id=0, lengths={"edges": [10, 20], "counts": [2, 3, 5]}
+            ),
+            event(1, "step", step=0, metrics={"timing_s/step": 1}),
+        ]
+    )
+    output = Learning({}).analyze(data, {})
+    assert output.values["metrics"]["rl.learning.response_length_p50"]["value"] == {
+        "lower": 11,
+        "upper": 20,
+    }
+    assert output.values["metrics"]["rl.learning.response_length_p95"]["value"] == {
+        "lower": 21,
+        "upper": None,
+    }
+    assert (
+        output.values["metrics"]["rl.learning.response_length_p95"]["status"]
+        == "partial"
+    )
+
+
+def test_gpu_allocation_partition_conserves_physical_seconds():
+    outputs = run_analysis(ten_second_run(), builtin_registry(), ["allocation"])
+    rows = outputs["allocation"].values["tables"]["gpu_allocation"]
+    assert len(rows) == 2
+    assert sum(row["allocated_s"] for row in rows) == 20
+    assert all(
+        (row["observed_busy_s"] or 0) + row["unknown_s"] == row["allocated_s"]
+        for row in rows
+    )
+    assert all(row["roles"] == ["actor", "rollout"] for row in rows)
+
+
+def test_prefix_interval_measure_matches_integer_ground_truth():
+    intervals = [(2, 9), (5, 12), (20, 30), (29, 40), (50, 51)]
+    truth = {i for a, b in intervals for i in range(a, b)}
+    measure = IntervalMeasure(intervals)
+    for start in range(55):
+        for end in range(start, 56):
+            assert measure.within([(start, end)]) == len(truth & set(range(start, end)))
+
+
+def test_analyzer_failure_does_not_hide_other_results():
+    registry = PluginRegistry()
+
+    class Broken:
+        def requirements(self):
+            return DataRequirements()
+
+        def analyze(self, dataset, upstream):
+            raise ArithmeticError("fixture fault")
+
+    registry.register("analyzer", "broken", lambda _: Broken())
+    registry.register("analyzer", "tokens", lambda _: TokenFlow({}))
+    results = run_analysis(ten_second_run(), registry, ["broken", "tokens"])
+    assert results["broken"].reason == "analyzer_error"
+    assert results["tokens"].values["metrics"]["rl.token.admitted"]["value"] == 450
+
+
+def test_exclusive_stages_leave_ambiguous_overlap_untracked():
+    assert exclusive_durations({"a": [(0, 7)], "b": [(4, 10)]}) == ({"a": 4, "b": 3}, 3)
+    data = dataset(
+        [
+            dataclasses.replace(
+                event(1, "span", "rl.stage.gen"),
+                start_ns=0,
+                end_ns=7_000_000_000,
+                clock="wall",
+            ),
+            dataclasses.replace(
+                event(2, "span", "rl.stage.update_actor"),
+                start_ns=4_000_000_000,
+                end_ns=10_000_000_000,
+                clock="wall",
+            ),
+            event(9, "step", step=0, metrics={"timing_s/step": 10}),
+        ]
+    )
+    output = run_analysis(data, builtin_registry(), ["stage_timing"])["stage_timing"]
+    assert output.values["details"]["untracked_s"] == 3
+    assert output.values["details"]["stage_totals_s"] == {"gen": 4, "update_actor": 3}
+    assert output.values["metrics"]["rl.step.duration"]["status"] == "partial"
+
+
+def test_remote_event_clock_is_inverted_once_and_source_anchor_retained(tmp_path):
+    clocks = [
+        event(
+            0, "clock", host="remote", offset_ns=0, uncertainty_ns=1, local_wall_ns=0
+        ),
+        event(
+            10,
+            "clock",
+            host="remote",
+            offset_ns=10_000_000,
+            uncertainty_ns=2,
+            local_wall_ns=10_000_000_000,
+        ),
+    ]
+    remote = dataclasses.replace(
+        event(1, "span", "rl.stage.remote"),
+        source_id="worker",
+        wall_time_ns=5_005_000_000,
+        start_ns=4_004_000_000,
+        end_ns=5_005_000_000,
+        clock="wall",
+    )
+    data = dataset(
+        clocks + [remote],
+        manifest={"sources": {"worker": {"host": "remote", "boot_id": "remote-boot"}}},
+    )
+    span = data.events("span")[0]
+    assert span.wall_time_ns == 5_000_000_000
+    assert span.start_ns == 4_000_000_000
+    builtin_registry().create("reporter", "perfetto", {}).render(
+        ReportContext([data], {}), tmp_path
+    )
+    traces = json.loads((tmp_path / "timeline.json").read_text())["traceEvents"]
+    rendered = next(item for item in traces if item.get("name") == "rl.stage.remote")
+    assert rendered["ts"] == 4_000_000
+    assert rendered["dur"] == 1_000_000
+    assert rendered["args"]["original_start_ns"] == 4_004_000_000
+
+
+def test_one_step_staleness_uses_generation_version_with_group_ids():
+    data = dataset(
+        [
+            event(
+                1,
+                "batch",
+                step=4,
+                batch_id=4,
+                generation_version=3,
+                group_ids=[0, 1],
+                group_response_tokens=[60, 40],
+            )
+        ]
+    )
+    output = Staleness({}).analyze(data, {})
+    assert output.values["metrics"]["rl.staleness.s_max_token_mean"]["value"] == 1
+    assert output.values["metrics"]["rl.staleness.s_min_token_mean"]["value"] == 1
+
+
+def test_opportunity_serial_and_calibrated_async_formulas():
+    upstream = {
+        "stage_timing": AnalysisResult(
+            "stage_timing",
+            "ok",
+            {
+                "details": {
+                    "step_total_s": 10,
+                    "step_count": 1,
+                    "untracked_s": 0,
+                    "stage_totals_s": {
+                        "gen": 6,
+                        "update_actor": 3,
+                        "update_weights": 1,
+                    },
+                }
+            },
+        ),
+        "rollout": AnalysisResult(
+            "rollout",
+            "ok",
+            {
+                "metrics": {"rl.rollout.capacity": {"value": 100}},
+                "tables": {
+                    "rollout_replicas": [
+                        {"metrics": {"busy_generation_rate": {"value": 50}}}
+                    ]
+                },
+            },
+        ),
+        "token_flow": AnalysisResult(
+            "token_flow", "ok", {"metrics": {"rl.token.generated": {"value": 500}}}
+        ),
+        "goodput": AnalysisResult("goodput", "ok"),
+    }
+    serial = Bottleneck({}).analyze(dataset([]), upstream)
+    estimate = next(
+        row
+        for row in serial.values["tables"]["opportunities"]
+        if row["stage"] == "gen" and row["fraction_reduction"] == 0.5
+    )
+    assert estimate["step_seconds_lower"] == estimate["step_seconds_upper"] == 7
+    upstream["stage_timing"] = AnalysisResult(
+        "stage_timing",
+        "ok",
+        {
+            "details": {
+                "step_total_s": 10,
+                "step_count": 1,
+                "untracked_s": 0,
+                "stage_totals_s": {
+                    "wait_rollout": 3,
+                    "update_actor": 4,
+                    "old_log_prob": 2,
+                    "update_weights": 1,
+                },
+            }
+        },
+    )
+    data = dataset(
+        [event(1, "group", group_id=0)],
+        manifest={
+            "sources": {
+                "a": {"host": "h", "role": "actor", "gpus": [{"uuid": "a"}]},
+                "r": {"host": "h", "role": "rollout", "gpus": [{"uuid": "r"}]},
+            }
+        },
+    )
+    output = Bottleneck({}).analyze(data, upstream)
+    estimate = next(
+        row
+        for row in output.values["tables"]["opportunities"]
+        if row["stage"] == "update_actor" and row["fraction_reduction"] == 0.5
+    )
+    assert estimate["step_seconds_lower"] == estimate["step_seconds_upper"] == 6
+
+
+def test_comparison_runs_each_token_analysis_once(monkeypatch):
+    calls = []
+    analyze = TokenFlow.analyze
+
+    def counted(self, data, upstream):
+        calls.append(data)
+        return analyze(self, data, upstream)
+
+    monkeypatch.setattr(TokenFlow, "analyze", counted)
+    compare_runs(
+        [ten_second_run(), ten_second_run()], builtin_registry(), CompareOptions()
+    )
+    assert len(calls) == 2

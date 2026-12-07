@@ -87,6 +87,28 @@ class ClockAlignment:
                     )
                 )
         self.controller = self.sources.get("controller", {})
+        self.anchor_sources = {}
+        self.anchor_keys = {}
+        for source in sorted(set(self.sources) | set(self.anchors)):
+            info = self.sources.get(source, {})
+            anchors = self.anchors.get(source, [])
+            if not anchors and info.get("boot_id"):
+                anchors = next(
+                    (
+                        self.anchors.get(other, [])
+                        for other, meta in self.sources.items()
+                        if meta.get("boot_id") == info["boot_id"]
+                        and meta.get("host") == info.get("host")
+                        and self.anchors.get(other)
+                    ),
+                    [],
+                )
+            self.anchor_sources[source] = sorted(
+                anchors, key=lambda event: event.monotonic_time_ns
+            )
+            self.anchor_keys[source] = [
+                event.monotonic_time_ns for event in self.anchor_sources[source]
+            ]
 
     def convert(
         self, source: str, timestamp: int, clock: str
@@ -96,21 +118,12 @@ class ClockAlignment:
         if clock not in ("wall", "mono"):
             return None
         if clock == "mono":
-            anchors = self.anchors.get(source, [])
-            if not anchors:
-                # Sharing a host name alone does not establish the monotonic boot.
-                for other, meta in self.sources.items():
-                    if (
-                        info.get("boot_id")
-                        and meta.get("boot_id") == info["boot_id"]
-                        and meta.get("host") == info.get("host")
-                    ):
-                        anchors = self.anchors.get(other, [])
-                        if anchors:
-                            break
+            anchors = self.anchor_sources.get(source, [])
             if not anchors:
                 return None
-            anchor = min(anchors, key=lambda e: abs(e.monotonic_time_ns - timestamp))
+            position = bisect.bisect_left(self.anchor_keys[source], timestamp)
+            nearby = anchors[max(0, position - 1) : min(len(anchors), position + 1)]
+            anchor = min(nearby, key=lambda e: abs(e.monotonic_time_ns - timestamp))
             timestamp += anchor.wall_time_ns - anchor.monotonic_time_ns
         if source == "controller" or (
             info.get("host")

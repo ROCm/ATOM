@@ -1,0 +1,51 @@
+{
+  "summary_schema_version": 1,
+  "metrics": {
+    "rl.token.admitted": {
+      "value": 450,
+      "unit": "tokens",
+      "status": "ok",
+      "aggregation": "window_sum",
+      "samples": 3
+    },
+    "rl.token.committed": {
+      "value": 400,
+      "unit": "tokens",
+      "status": "ok",
+      "aggregation": "transition_time_sum",
+      "samples": 2
+    },
+    "rl.token.published": {
+      "value": 300,
+      "unit": "tokens",
+      "status": "ok",
+      "aggregation": "transition_time_sum",
+      "samples": 1
+    },
+    "rl.token.admitted_goodput": {
+      "value": 45,
+      "unit": "tokens/s",
+      "status": "ok",
+      "aggregation": "window_rate",
+      "samples": 3
+    },
+    "rl.token.cohort_uncommitted": {
+      "value": 50,
+      "unit": "tokens",
+      "status": "ok",
+      "aggregation": "admitted_in_window_final_outcome",
+      "samples": 1
+    }
+  },
+  "markdown_sections": [
+    "## Header",
+    "## Coverage",
+    "## L1 Outcome",
+    "## L2 Pipeline",
+    "## L3 GPU",
+    "## L4 Hardware",
+    "## Estimates",
+    "## NOT RUN",
+    "## Provenance"
+  ]
+}

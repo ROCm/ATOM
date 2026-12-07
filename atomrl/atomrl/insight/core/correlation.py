@@ -68,7 +68,7 @@ def correlate(events: Sequence[InsightEvent]) -> CorrelationIndex:
             else:
                 target[key] = event
     for batch_id, batch in result.batches.items():
-        for group_id in batch.attrs.get("group_ids", ()):
+        for group_id in batch.attrs.get("group_ids") or ():
             if type(group_id) is int:
                 result.group_batches.setdefault(group_id, []).append(batch_id)
     by_version: dict[int, tuple[int, int]] = {}

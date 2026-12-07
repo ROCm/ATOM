@@ -6,6 +6,7 @@
 
 from __future__ import annotations
 
+import math
 from collections.abc import Mapping
 from typing import Any
 
@@ -36,7 +37,7 @@ QUALITY_KEYS = {
         "rollout_is_fraction_low",
         "rollout_corr/rollout_is_fraction_low",
     ),
-    "k3_kl": ("mismatch/k3_kl",),
+    "k3_kl": ("mismatch/k3_kl", "rollout_corr/k3_kl"),
     "response_length": ("response_length/mean",),
     "response_clip_ratio": ("response_length/clip_ratio",),
 }
@@ -92,9 +93,13 @@ class Learning:
                         }
                     )
             metrics[f"rl.learning.{name}"] = metric(
-                sum(values) / len(values) if values else None,
+                (
+                    (max(values) if name == "is_max" else sum(values) / len(values))
+                    if values
+                    else None
+                ),
                 "tokens" if name == "response_length" else "scalar",
-                "step_mean",
+                "max_of_step_maxima" if name == "is_max" else "step_mean",
                 len(values),
                 "missing_step_metrics" if values and len(values) < len(steps) else None,
                 {
@@ -104,6 +109,60 @@ class Learning:
                 },
             )
         name, target = self.options.get("metric"), self.options.get("target")
+        histograms = [event.attrs.get("lengths") for event in data.selected("batch")]
+        histograms = [item for item in histograms if isinstance(item, Mapping)]
+        if histograms:
+            candidates = [
+                item
+                for item in histograms
+                if isinstance(item.get("edges"), (list, tuple))
+                and all(type(edge) is int and edge >= 0 for edge in item["edges"])
+                and all(a < b for a, b in zip(item["edges"], item["edges"][1:]))
+            ]
+            edges = list(candidates[0]["edges"]) if candidates else []
+            valid = [
+                item
+                for item in candidates
+                if list(item["edges"]) == edges
+                and isinstance(item.get("counts"), (list, tuple))
+                and len(item["counts"]) == len(edges) + 1
+                and all(type(count) is int and count >= 0 for count in item["counts"])
+            ]
+            counts = [
+                sum(item["counts"][i] for item in valid) for i in range(len(edges) + 1)
+            ]
+            population = sum(counts)
+            for label, quantile in (("p50", 0.5), ("p95", 0.95)):
+                rank, cumulative, bounds = math.ceil(population * quantile), 0, None
+                for i, count in enumerate(counts):
+                    cumulative += count
+                    if population and cumulative >= rank:
+                        bounds = {
+                            "lower": edges[i - 1] + 1 if i else 0,
+                            "upper": edges[i] if i < len(edges) else None,
+                        }
+                        break
+                metrics[f"rl.learning.response_length_{label}"] = metric(
+                    bounds,
+                    "tokens",
+                    "histogram_bounds",
+                    population,
+                    (
+                        "bucketed_response_lengths"
+                        if bounds
+                        else "length_histogram_unavailable"
+                    ),
+                    {
+                        "fraction": len(valid) / len(histograms),
+                        "denominator": len(histograms),
+                        "basis": "batch_histograms",
+                    },
+                )
+        else:
+            for label in ("p50", "p95"):
+                metrics[f"rl.learning.response_length_{label}"] = metric(
+                    None, "tokens", reason="length_histogram_unavailable"
+                )
         points, seen = [], []
         reached = None
         for event in steps:

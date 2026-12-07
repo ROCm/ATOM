@@ -204,6 +204,15 @@ class Html:
             .get("details", {})
             .get("stage_totals_s", {})
         )
+        stages = dict(stages)
+        untracked = (
+            model["analyses"]
+            .get("stage_timing", {})
+            .get("details", {})
+            .get("untracked_s")
+        )
+        if untracked is not None:
+            stages["untracked"] = untracked
         total = sum(max(0, v) for v in stages.values())
         segments, legend = [], []
         for i, (name, seconds) in enumerate(stages.items()):
@@ -216,8 +225,16 @@ class Html:
                 f'<span><i class="swatch" style="background:{color}"></i>{escape(name)} '
                 + bound(
                     seconds,
-                    pointer(
-                        "analyses", "stage_timing", "details", "stage_totals_s", name
+                    (
+                        pointer("analyses", "stage_timing", "details", "untracked_s")
+                        if name == "untracked"
+                        else pointer(
+                            "analyses",
+                            "stage_timing",
+                            "details",
+                            "stage_totals_s",
+                            name,
+                        )
                     ),
                     f"{seconds:.6g} s",
                 )

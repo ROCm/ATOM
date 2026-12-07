@@ -29,7 +29,7 @@ class Allocation:
 
     def requirements(self) -> DataRequirements:
         """Manifest allocation remains useful without memory samples."""
-        return DataRequirements()
+        return DataRequirements(analyzers=("kernels",))
 
     def analyze(
         self, dataset: RunDataset, upstream: Mapping[str, AnalysisResult]
@@ -62,10 +62,42 @@ class Allocation:
         metrics["rl.memory.headroom"] = metric(
             None, "bytes", reason="device_capacity_and_concurrent_peak_not_recorded"
         )
+        physical = {}
+        for source in data.manifest.get("sources", {}).values():
+            host = source.get("boot_id") or source.get("host")
+            for gpu in source.get("gpus", ()):
+                identity = gpu.get("uuid") or gpu.get("pci_bus_id")
+                if host and identity:
+                    physical.setdefault(f"{host}/{identity}", set()).add(
+                        source.get("role", "unknown")
+                    )
+        traced = {
+            row["device"]: row
+            for row in upstream.get(
+                "kernels", AnalysisResult("kernels", "unavailable", reason="not_run")
+            )
+            .values.get("tables", {})
+            .get("gpu_devices", ())
+            if row["physical_mapping"] == "verified"
+        }
+        partitions = []
+        for identity, roles in sorted(physical.items()):
+            busy = traced.get(identity, {}).get("observed_busy_s")
+            partitions.append(
+                {
+                    "physical_gpu": identity,
+                    "roles": sorted(roles),
+                    "allocated_s": data.window.wall_time_s,
+                    "observed_busy_s": busy,
+                    "idle_s": None,
+                    "unknown_s": data.window.wall_time_s - (busy or 0),
+                    "reason": "unobserved_time_is_unknown",
+                }
+            )
         return result(
             "allocation",
             metrics,
-            tables={"memory": rows},
+            tables={"memory": rows, "gpu_allocation": partitions},
             details={
                 "allocation_assumption": "manifest devices allocated throughout selected window",
                 "recommendation": "requires calibrated capacity and measured memory headroom",

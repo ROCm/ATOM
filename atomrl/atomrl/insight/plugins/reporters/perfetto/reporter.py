@@ -36,6 +36,42 @@ class Perfetto:
         data = indexed(context.datasets[0])
         origin = data.window.start_ns
         events, tracks = [], {}
+        unaligned_origins = {}
+
+        def unaligned_span(
+            name: str, source: str, clock: str, start: int, end: int
+        ) -> None:
+            # A separate process is deliberately unrelated to controller time.
+            key = (source, clock)
+            if key not in unaligned_origins:
+                unaligned_origins[key] = (len(unaligned_origins) + 2, start)
+                events.append(
+                    {
+                        "ph": "M",
+                        "name": "process_name",
+                        "pid": unaligned_origins[key][0],
+                        "args": {
+                            "name": f"UNALIGNED {source} ({clock}); local origin only"
+                        },
+                    }
+                )
+            pid, local_origin = unaligned_origins[key]
+            events.append(
+                {
+                    "ph": "X",
+                    "name": name,
+                    "pid": pid,
+                    "tid": 1,
+                    "ts": (start - local_origin) / 1000,
+                    "dur": (end - start) / 1000,
+                    "args": {
+                        "alignment": "unavailable",
+                        "original_start_ns": start,
+                        "original_end_ns": end,
+                        "clock": clock,
+                    },
+                }
+            )
 
         def track(name: str) -> int:
             if name not in tracks:
@@ -88,11 +124,15 @@ class Perfetto:
                     }
                 )
 
+        originals = {
+            (event.source_id, event.sequence_id): event for event in data.raw_records
+        }
         for event in data.records:
+            raw = originals[(event.source_id, event.sequence_id)]
             args = {
                 "source": event.source_id,
                 "step": event.step,
-                "original_wall_ns": event.wall_time_ns,
+                "original_wall_ns": raw.wall_time_ns,
                 **event.attrs,
             }
             if (
@@ -100,14 +140,18 @@ class Perfetto:
                 and event.start_ns is not None
                 and event.end_ns is not None
             ):
-                start = data.alignment.convert(
-                    event.source_id, event.start_ns, event.clock
+                span(
+                    event.name,
+                    event.start_ns,
+                    event.end_ns,
+                    event.source_id + "/stages",
+                    {
+                        **args,
+                        "original_start_ns": raw.start_ns,
+                        "original_end_ns": raw.end_ns,
+                        "original_clock": raw.clock,
+                    },
                 )
-                end = data.alignment.convert(event.source_id, event.end_ns, event.clock)
-                if start and end:
-                    span(
-                        event.name, start[0], end[0], event.source_id + "/stages", args
-                    )
             elif event.kind == "group":
                 start, end = event.attrs.get("submitted_wall_ns"), event.attrs.get(
                     "finished_wall_ns"
@@ -129,6 +173,41 @@ class Perfetto:
                     "controller/" + event.kind,
                     args,
                 )
+                if (
+                    event.name == "completed"
+                    and event.kind in ("update", "weight_sync")
+                    and data.window.contains(event)
+                ):
+                    version = event.attrs.get(
+                        "policy_version"
+                        if event.kind == "update"
+                        else "activated_version"
+                    )
+                    if type(version) is int:
+                        events.append(
+                            {
+                                "ph": "C",
+                                "name": (
+                                    "learner policy version"
+                                    if event.kind == "update"
+                                    else "rollout policy version"
+                                ),
+                                "pid": 1,
+                                "tid": track("controller/versions"),
+                                "ts": (event.wall_time_ns - origin) / 1000,
+                                "args": {"version": version},
+                            }
+                        )
+                    if event.kind == "weight_sync" and type(
+                        event.attrs.get("duration_s")
+                    ) in (int, float):
+                        span(
+                            "weight_sync",
+                            event.wall_time_ns - round(event.attrs["duration_s"] * 1e9),
+                            event.wall_time_ns,
+                            "controller/sync duration",
+                            args,
+                        )
             if event.kind in ("engine", "rollout_state"):
                 counters = (
                     event.attrs.get("gauges", {})
@@ -144,6 +223,17 @@ class Perfetto:
                     for key, value in counters.items()
                     if type(value) in (int, float)
                 }
+                if event.kind == "engine":
+                    preemptions = event.attrs.get("counters", {}).get("preemptions")
+                    if type(preemptions) is int:
+                        counters["preemptions"] = preemptions
+                    if event.attrs.get("reset"):
+                        instant(
+                            "engine counter reset",
+                            event.wall_time_ns,
+                            f"rollout/{event.attrs.get('replica')}",
+                            args,
+                        )
                 if counters and data.window.contains(event):
                     events.append(
                         {
@@ -196,6 +286,18 @@ class Perfetto:
                 )
 
         for update_id, update in data.correlation.updates.items():
+            started = data.correlation.update_starts.get(update_id)
+            if started and started.wall_time_ns <= update.wall_time_ns:
+                span(
+                    "learner update",
+                    started.wall_time_ns,
+                    update.wall_time_ns,
+                    "controller/update",
+                    {
+                        "update_id": update_id,
+                        "policy_version": update.attrs.get("policy_version"),
+                    },
+                )
             batch = data.correlation.batches.get(update.attrs.get("batch_id"))
             link(
                 "batch-update",
@@ -213,6 +315,15 @@ class Perfetto:
                 "controller/update",
                 "controller/weight_sync",
             )
+            published = data.correlation.published.get(update_id)
+            link(
+                "sync-activated-version",
+                update_id,
+                published,
+                published,
+                "controller/weight_sync",
+                "controller/versions",
+            )
         for group_id, batches in data.correlation.group_batches.items():
             for batch_id in batches:
                 group = data.correlation.groups.get(group_id)
@@ -223,6 +334,20 @@ class Perfetto:
                     data.correlation.batches.get(batch_id),
                     f"rollout/{group.attrs.get('replica') if group else 'unknown'}/groups",
                     "controller/batch",
+                )
+        sync_analysis = context.results.get("weight_sync")
+        if sync_analysis:
+            for row in sync_analysis.values.get("tables", {}).get("weight_sync", []):
+                instant(
+                    "sync phase measurements",
+                    row["wall_time_ns"],
+                    "controller/sync phases",
+                    {
+                        "sync_id": row["sync_id"],
+                        "backend": row["backend"],
+                        "phase_seconds": row["phases"],
+                        "timing": "durations reported at sync completion; start times and overlap are unknown",
+                    },
                 )
         kernels = context.results.get("kernels")
         if kernels:
@@ -249,6 +374,14 @@ class Perfetto:
                     annotation.source_id + "/annotations",
                     {},
                 )
+            else:
+                unaligned_span(
+                    annotation.name,
+                    annotation.source_id,
+                    annotation.clock,
+                    annotation.start_ns,
+                    annotation.end_ns,
+                )
         if self.kernels is not None:
             window = data._window(self.kernels)
             for kernel in data.kernel_intervals():
@@ -266,6 +399,24 @@ class Perfetto:
                         f"{kernel.source_id}/GPU{kernel.device}",
                         {},
                     )
+                elif start is None or end is None:
+                    # Native step selection is impossible without a clock mapping.
+                    unaligned_span(
+                        kernel.name,
+                        kernel.source_id,
+                        kernel.clock,
+                        kernel.start_ns,
+                        kernel.end_ns,
+                    )
+        for event in data.unaligned_events:
+            if event.start_ns is not None and event.end_ns is not None:
+                unaligned_span(
+                    event.name,
+                    event.source_id,
+                    event.clock or "unknown",
+                    event.start_ns,
+                    event.end_ns,
+                )
         write_text_atomic(
             out_dir / self.filename,
             encode_json(
@@ -274,7 +425,16 @@ class Perfetto:
                     "displayTimeUnit": "ms",
                     "metadata": {
                         "controller_origin_ns": origin,
-                        "unavailable_clocks": "unaligned intervals omitted",
+                        "unavailable_clocks": "separate UNALIGNED processes use independent local origins; no cross-source timing or step filtering",
+                        "unaligned_origins": [
+                            {
+                                "source": key[0],
+                                "clock": key[1],
+                                "pid": value[0],
+                                "origin_ns": value[1],
+                            }
+                            for key, value in unaligned_origins.items()
+                        ],
                         "window": data.window.to_dict(),
                     },
                 }

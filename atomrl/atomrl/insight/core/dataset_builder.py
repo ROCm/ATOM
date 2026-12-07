@@ -9,7 +9,7 @@ from __future__ import annotations
 import json
 from collections import defaultdict
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any
 
@@ -64,13 +64,81 @@ class IndexedDataset:
     ) -> None:
         self.attempt_dir = str(attempt_dir)
         self.manifest, self.health = manifest, health
-        self.records = tuple(sorted(events, key=lambda e: (e.source_id, e.sequence_id)))
-        self.alignment = ClockAlignment(manifest, self.records)
+        self.raw_records = tuple(
+            sorted(events, key=lambda e: (e.source_id, e.sequence_id))
+        )
+        self.alignment = ClockAlignment(manifest, self.raw_records)
+        normalized, alignment_issues = [], []
+        self.unaligned_events = []
+        for event in self.raw_records:
+            wall = self.alignment.convert(event.source_id, event.wall_time_ns, "wall")
+            start = (
+                self.alignment.convert(event.source_id, event.start_ns, event.clock)
+                if event.start_ns is not None
+                else None
+            )
+            end = (
+                self.alignment.convert(event.source_id, event.end_ns, event.clock)
+                if event.end_ns is not None
+                else None
+            )
+            if (
+                wall is None
+                or event.start_ns is not None
+                and (start is None or end is None)
+            ):
+                self.unaligned_events.append(event)
+                continue
+            attrs = dict(event.attrs)
+            for key in ("submitted_wall_ns", "finished_wall_ns"):
+                if type(attrs.get(key)) is int:
+                    converted = self.alignment.convert(
+                        event.source_id, attrs[key], "wall"
+                    )
+                    attrs[key] = converted[0] if converted else None
+            normalized.append(
+                replace(
+                    event,
+                    wall_time_ns=wall[0],
+                    start_ns=start[0] if start else None,
+                    end_ns=end[0] if end else None,
+                    clock="wall" if start else event.clock,
+                    attrs=attrs,
+                )
+            )
+            if wall[1] or wall[2]:
+                alignment_issues.append(
+                    {
+                        "source_id": event.source_id,
+                        "reason": "clock_uncertainty",
+                        "uncertainty_ns": wall[1],
+                        "extrapolated": wall[2],
+                    }
+                )
+        self.records = tuple(normalized)
         self._events: dict[str, list[InsightEvent]] = defaultdict(list)
         for event in self.records:
             self._events[event.kind].append(event)
         self.correlation = correlate(self.records)
         self.diagnostics: list[dict[str, Any]] = list(self.correlation.diagnostics)
+        if self.unaligned_events:
+            self.diagnostics.append(
+                {
+                    "reason": "unaligned_events",
+                    "count": len(self.unaligned_events),
+                    "sources": sorted({e.source_id for e in self.unaligned_events}),
+                }
+            )
+        for source in sorted({item["source_id"] for item in alignment_issues}):
+            items = [item for item in alignment_issues if item["source_id"] == source]
+            self.diagnostics.append(
+                {
+                    "source_id": source,
+                    "reason": "clock_uncertainty",
+                    "max_uncertainty_ns": max(item["uncertainty_ns"] for item in items),
+                    "extrapolated_records": sum(item["extrapolated"] for item in items),
+                }
+            )
         self._kernels: list[KernelInterval] = []
         self._annotations: list[Annotation] = []
         self.window = self._window(steps)

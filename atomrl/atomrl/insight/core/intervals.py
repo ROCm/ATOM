@@ -7,7 +7,8 @@
 from __future__ import annotations
 
 from bisect import bisect_right
-from collections.abc import Iterable
+from collections import defaultdict
+from collections.abc import Iterable, Mapping
 
 Interval = tuple[int, int]
 
@@ -42,6 +43,57 @@ def intersection(left: Iterable[Interval], right: Iterable[Interval]) -> list[In
 def duration(intervals: Iterable[Interval]) -> int:
     """Return union time, never the sum of concurrent work."""
     return sum(end - start for start, end in union(intervals))
+
+
+def difference(left: Iterable[Interval], right: Iterable[Interval]) -> list[Interval]:
+    """Subtract an interval union without double counting overlapping exclusions."""
+    excluded = union(right)
+    result = []
+    index = 0
+    for start, end in union(left):
+        while index < len(excluded) and excluded[index][1] <= start:
+            index += 1
+        cursor = start
+        current = index
+        while current < len(excluded) and excluded[current][0] < end:
+            a, b = excluded[current]
+            if a > cursor:
+                result.append((cursor, a))
+            cursor = max(cursor, b)
+            if cursor >= end:
+                break
+            current += 1
+        if cursor < end:
+            result.append((cursor, end))
+    return result
+
+
+def exclusive_durations(
+    labels: Mapping[str, Iterable[Interval]],
+) -> tuple[dict[str, int], int]:
+    """Partition labeled unions into unique ownership and ambiguous overlaps."""
+    endpoints = defaultdict(list)
+    totals = dict.fromkeys(labels, 0)
+    for name, intervals in labels.items():
+        for start, end in union(intervals):
+            endpoints[start].append((name, 1))
+            endpoints[end].append((name, -1))
+    active = set()
+    previous = None
+    ambiguous = 0
+    for timestamp, changes in sorted(endpoints.items()):
+        if previous is not None:
+            if len(active) == 1:
+                totals[next(iter(active))] += timestamp - previous
+            elif len(active) > 1:
+                ambiguous += timestamp - previous
+        for name, change in changes:
+            if change > 0:
+                active.add(name)
+            else:
+                active.discard(name)
+        previous = timestamp
+    return totals, ambiguous
 
 
 class IntervalMeasure:

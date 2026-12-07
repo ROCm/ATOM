@@ -104,7 +104,7 @@ class Goodput:
         )
         steps = len(data.selected("step"))
         metrics["rl.efficiency.steps_per_hour"] = metric(
-            steps * 3600 / seconds if seconds else None,
+            steps * 3600 / seconds if seconds and data.events("step") else None,
             "steps/hour",
             "window_rate",
             steps,
@@ -122,6 +122,66 @@ class Goodput:
             "ratio_of_sums",
             counts["admitted"],
         )
+        cohort = data.selected("batch")
+        committed_batches = {
+            event.attrs.get("batch_id") for event in links.updates.values()
+        }
+        published_batches = {
+            links.updates[key].attrs.get("batch_id") for key in links.published
+        }
+        terminal = data.health.get("state") in (
+            "complete",
+            "completed",
+            "failed",
+            "interrupted",
+        )
+        for name, population in (
+            (
+                "uncommitted",
+                [
+                    batch
+                    for batch in cohort
+                    if batch.attrs.get("batch_id") not in committed_batches
+                ],
+            ),
+            (
+                "unpublished",
+                [
+                    batch
+                    for batch in cohort
+                    if batch.attrs.get("batch_id") in committed_batches
+                    and batch.attrs.get("batch_id") not in published_batches
+                ],
+            ),
+        ):
+            tokens = [event.attrs.get("admitted_tokens") for event in population]
+            supported = bool(data.events("update")) and (
+                name == "uncommitted" or bool(data.events("weight_sync"))
+            )
+            complete_links = not links.diagnostics
+            total = (
+                sum(tokens)
+                if terminal
+                and supported
+                and complete_links
+                and all(type(token) is int and token >= 0 for token in tokens)
+                else None
+            )
+            metrics[f"rl.token.cohort_{name}"] = metric(
+                total,
+                "tokens",
+                "admitted_in_window_final_outcome",
+                len(population),
+                (
+                    "incomplete_lifecycle"
+                    if total is not None and data.diagnostics
+                    else (
+                        None
+                        if total is not None
+                        else "attempt_not_terminal_or_incomplete_lifecycle"
+                    )
+                ),
+            )
         return result(
             "goodput",
             metrics,

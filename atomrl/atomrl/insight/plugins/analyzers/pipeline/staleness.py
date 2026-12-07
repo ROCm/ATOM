@@ -35,11 +35,16 @@ class Staleness:
     ) -> AnalysisResult:
         """Weight bounds by consumed response tokens, never admitted masks."""
         data = indexed(dataset)
+        if not data.events("group") and not any(
+            type(event.attrs.get("generation_version")) is int
+            for event in data.events("batch")
+        ):
+            return AnalysisResult("staleness", "unavailable", reason="not_applicable")
         rows, missing = [], 0
         for batch in data.selected("batch"):
             version = batch.step
-            ids = batch.attrs.get("group_ids", ())
-            weights = batch.attrs.get("group_response_tokens", ())
+            ids = batch.attrs.get("group_ids") or ()
+            weights = batch.attrs.get("group_response_tokens") or ()
             if not ids and type(batch.attrs.get("generation_version")) is int:
                 ids, weights = [None], [batch.attrs.get("response_tokens")]
             for i, group_id in enumerate(ids):
