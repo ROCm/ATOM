@@ -141,6 +141,10 @@ def patch_vae(vae):
 
     Returns ``(n_causal_conv3d, n_conv2d, n_t1_rewrites)``. Only ``forward`` and
     ``_conv_forward`` are rebound; parameters and the module tree are untouched.
+
+    Call after the model has been moved to its target device (and dtype): the T=1
+    rewrite captures its 2-D weight at patch time, and a later ``.to()`` leaves it
+    behind.
     """
     n_c3 = n_c2 = n_t1 = 0
     for m in vae.modules():
@@ -162,7 +166,9 @@ def patch_vae(vae):
 
 
 def conv_calls():
-    """Calls of :func:`conv` that ran on the FlyDSL kernel and on torch."""
+    """Calls of :func:`conv` that ran on the FlyDSL kernel and on torch, cumulative
+    since this module was imported (never reset): take it before and after a window
+    and subtract to count that window."""
     return dict(_calls)
 
 

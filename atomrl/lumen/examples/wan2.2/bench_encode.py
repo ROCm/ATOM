@@ -58,6 +58,8 @@ def timed(fn, iters, warmup):
     }
 
 
+# Broad on purpose: "gemm" and "implicit" also match GEMM kernels that are not from
+# convolutions, so the printed convolution time is an upper bound.
 _CONV_KERNEL = re.compile(
     r"conv|igemm|miopen|winograd|implicit|xdlops|naive_|im2col|gemm", re.IGNORECASE
 )
