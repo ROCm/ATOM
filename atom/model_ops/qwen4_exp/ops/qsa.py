@@ -1798,11 +1798,12 @@ def qsa_paged_mqa_logits(
         and q.shape[2] >= 16
     ):
         # The FlyDSL kernel tiles 64 rows and makes one pass per request in
-        # the tile, so it only pays off for prefill; it is built for 16
-        # compressed rows per page (KV block size 64, as SGLang serving uses)
-        # and BF16 keys.
+        # the tile, so it only pays off for prefill; it is built for
+        # `qsa_flydsl_layout.Q_HEADS` index heads, 16 compressed rows per page
+        # (KV block size 64, as SGLang serving uses) and BF16 keys.
         if (
             allow_flydsl
+            and q.shape[1] == qsa_flydsl_layout.Q_HEADS
             and key_fmt == _FMT_BF16
             and compressed_k_cache.shape[1] == qsa_flydsl_layout.PAGE_SIZE
         ):
