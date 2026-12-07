@@ -43,12 +43,6 @@ def test_rollout_prepare_follows_the_env_switch(monkeypatch):
     assert weight_sync_bridge.rollout_prepare_from_config(_config(None))
 
 
-def test_ray_runtime_env_preloads_mori():
-    assert weight_sync_bridge.ray_runtime_env() == {
-        "worker_process_setup_hook": "mori.pull.exec.preload.mori"
-    }
-
-
 def test_megatron_engine_config_uses_the_adapter_key_names():
     cfg = AtomRLConfig()
     cfg.seed = 7
@@ -121,7 +115,6 @@ def test_dispatcher_waits_for_every_replica_before_raising():
 
 def test_the_weight_sync_symbols_atomrl_imports_exist():
     pytest.importorskip("mori.pull")
-    importlib.import_module("mori.pull.exec.preload")
     for module, name in (
         ("atomrl.weight_sync.adapters.rollouts.vllm.worker", "VllmWeightSyncMixin"),
         ("atomrl.weight_sync.adapters.trainers.megatron.adapter", "MegatronChunksSide"),

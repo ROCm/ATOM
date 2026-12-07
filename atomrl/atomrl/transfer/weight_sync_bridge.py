@@ -14,10 +14,6 @@ import asyncio
 import os
 from dataclasses import asdict, is_dataclass
 
-# Must run before transformer_engine is imported in any process that builds a
-# MORI engine; Ray runs it first in every worker process.
-MORI_PRELOAD_HOOK = "mori.pull.exec.preload.mori"
-
 _FP8_PER_BLOCK_PATCHES = (
     "atomrl.engine.inference.vllm_fp8_utils:apply_vllm_fp8_per_block_patches"
 )
@@ -61,11 +57,6 @@ async def _gather(refs) -> list:
     if errors:
         raise errors[0]
     return list(rows)
-
-
-def ray_runtime_env() -> dict:
-    """``runtime_env`` for ``ray.init`` so every worker preloads MORI's IO library."""
-    return {"worker_process_setup_hook": MORI_PRELOAD_HOOK}
 
 
 def rollout_prepare_from_config(config) -> tuple[str, ...]:

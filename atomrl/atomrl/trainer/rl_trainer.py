@@ -1571,13 +1571,8 @@ class RLTrainer:
         )
         ray_cfg = self.config.controller.ray
 
-        runtime_env = None
-        if str(getattr(self.config.weight_sync, "backend", "auto")) == "mori_pull":
-            from atomrl.transfer.weight_sync_bridge import ray_runtime_env
-
-            runtime_env = ray_runtime_env()
         self._ray_cluster = RayCluster(self.config.cluster)
-        self._ray_cluster.init(runtime_env=runtime_env)
+        self._ray_cluster.init()
 
         kl_coeff = 0.0
         algo_name = self.config.algorithm.name.lower()
