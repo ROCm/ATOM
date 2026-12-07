@@ -446,7 +446,7 @@ def test_a_later_head_is_a_delta_round_with_its_range_diff(pr):
 
 def test_only_this_skills_own_reviews_are_rounds(pr):
     """Not the author, not another account carrying a block, not another login in
-    _identity.KNOWN, not a review without a block, not this head, and one head once."""
+    the bot's past names, not a review without a block, not this head, and one head once."""
     root, work = pr
     meta = json.loads((work / "pr_meta.json").read_text(encoding="utf-8"))
     b, c, d = "b" * 40, "c" * 40, "d" * 40

@@ -763,7 +763,7 @@ def test_sixteen_large_open_findings_fit_the_review_body(work):
     assert all(
         len(f["problem"]) <= _panel.CARRY_PROBLEM + 1 for f in v["carry"]["open"]
     )
-    body = _publish.plan("7", v)["body"]
+    body = _publish.payload("7", v)["body"]
     assert len(body) <= _panel.BODY_CAP
     assert [f["id"] for f in _panel.carried(body)["open"]] == sorted(
         p["id"] for p in priors

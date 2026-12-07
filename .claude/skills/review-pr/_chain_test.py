@@ -77,18 +77,14 @@ def finder_outputs(work, d):
 
 
 class GitHub:
-    """The PR open, no review of the bot's yet."""
+    """`gh api` for a PR that is open, with no review of the bot's yet."""
 
     def __init__(self):
         self.calls = []
 
-    def api(self, path, method="GET", body=None):
+    def __call__(self, path, method="GET", body=None, paginate=False):
         self.calls.append((method, path))
-        return {"state": "open"} if path == "pulls/7" else None
-
-    def pages(self, path):
-        self.calls.append(("GET", path))
-        return []
+        return [] if paginate else {"state": "open"}
 
 
 @pytest.fixture
@@ -126,13 +122,12 @@ def test_a_gated_finding_is_collected_and_planned_on_its_head_line(
     assert (report / "GATES.txt").read_text(encoding="utf-8") == gates
 
     gh = GitHub()
-    monkeypatch.setattr(_publish, "_api", gh.api)
-    monkeypatch.setattr(_publish, "_pages", gh.pages)
-    assert _publish.decide("7") == ("POST", "postable")
-    meta = json.loads((work / "pr_meta.json").read_text(encoding="utf-8"))
+    monkeypatch.setattr(_publish, "gh", gh)
     v = _publish.verdict("7")
-    plan = _publish.plan("7", v)
+    assert _publish.decide("7", v) == ("POST", "postable")
+    meta = json.loads((work / "pr_meta.json").read_text(encoding="utf-8"))
+    plan = _publish.payload("7", v)
     assert plan["commit_id"] == meta["headRefOid"] and plan["event"] == "COMMENT"
-    assert [(t["path"], t["line"]) for t in plan["threads"]] == [(PATH, 3)]
-    assert _panel.code("x2 is never read.") in plan["threads"][0]["body"]
-    assert ("GET", "pulls/7/reviews") in [(m, p.split("?")[0]) for m, p in gh.calls]
+    assert [(t["path"], t["line"]) for t in plan["comments"]] == [(PATH, 3)]
+    assert _panel.code("x2 is never read.") in plan["comments"][0]["body"]
+    assert ("GET", f"repos/{_publish.REPO}/pulls/7/reviews") in gh.calls

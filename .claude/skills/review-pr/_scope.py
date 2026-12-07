@@ -23,7 +23,7 @@ The round comes from the reviews fetch.sh saved from GraphQL (its raw pages, map
 reviews.jsonl by rows_from_graphql; a missing or malformed list stops the run), and only
 from the reviews of the login _publish.py posts under (_identity.is_bot: ATOM_BOT_LOGIN,
 compared as GitHub compares logins). No other account's review counts, a maintainer's
-or one KNOWN lists included: a block anyone else writes is text, and the round and
+included: a block anyone else writes is text, and the round and
 the findings it carries are the bot's alone. A review counts on a head other than this
 one (GitHub's `commit_id`), with its hidden block (_panel.carried) for this PR at that
 head, in a body nobody edited after it was submitted (`unedited`). A user with write
