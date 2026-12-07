@@ -448,3 +448,31 @@ def test_producer_writes_each_block_to_its_rank_row():
     assert srcs == [10_000 + 1 * 16, 10_000 + 2 * 16, 10_000 + 3 * 16]
     assert dsts == [900_000 + 1 * 16, 900_000 + 2 * 16, 900_000 + 3 * 16]
     assert lens == [16, 16, 16]
+
+
+def test_split_pages_are_staged_to_their_rank_row():
+    # with staging, split regions ride it too (a send-process producer sends
+    # nothing else), each kept block written to page `b // P` of its rank
+    from atom.kv_transfer.disaggregation.gather import GatherLayout
+
+    host = SimpleNamespace(_check_staging_sources=lambda plan: plan)
+    whole = GatherLayout(16, 16, ((0, 16),))
+    unit_plan = SimpleNamespace(
+        cmap=[0, 1], cuts=[(8, None, GatherLayout(8, 8, ((0, 8),))), (16, None, whole)]
+    )
+    request = {"consumer_base_addrs": [500_000, 900_000]}
+    plan = mc.MooncakeConnector._make_split_page_plan(
+        host, request, unit_plan, {1: (P, 3)}, [0, 1, 2, 3], [4, 7, 11, 15]
+    )
+    # destination blocks 7, 11, 15 are rank 3's: rows 1, 2, 3
+    assert [r.source_region for r in plan.regions] == [1]
+    assert plan.regions[0].target_base == 900_000
+    assert plan.source_units.tolist() == [1, 2, 3]
+    assert plan.destination_pages.tolist() == [1, 2, 3]
+    # a rank that holds none of the blocks gets no plan
+    assert (
+        mc.MooncakeConnector._make_split_page_plan(
+            host, request, unit_plan, {1: (P, 1)}, [0], [4]
+        )
+        is None
+    )

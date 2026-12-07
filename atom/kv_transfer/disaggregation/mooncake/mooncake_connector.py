@@ -3930,26 +3930,25 @@ class MooncakeConnector(KVConnectorBase):
                 dst_block_ids,
                 skip_regions=split_regions,
             )
-            if split_regions:
-                # Direct RDMA reads the prefill's KV, so it waits for it.
-                kv_cache_ready_event.synchronize()
-                if (
-                    not self._write_split_regions(
-                        batch,
-                        split_regions,
-                        plan,
-                        consumer_base_addrs,
-                        cmap,
-                        src_block_ids,
-                        dst_block_ids,
-                    )
-                    or not batch.flush()
-                ):
-                    logger.error(
-                        "[PRODUCER] split block transfer failed for req %s",
-                        req_id,
-                    )
-                    return False
+            split_plan = self._make_split_page_plan(
+                request_data, plan, split_regions, src_block_ids, dst_block_ids
+            )
+            # Staged like the rest, so a producer that sends only from its
+            # staging (`ATOM_PD_SEND_PROCESS`) moves them too, but written to
+            # their pages rather than landed: a landing READY names units by
+            # their place in the request's blocks, and these are a subset.
+            if split_plan is not None and not self._execute_staged_transfer(
+                {k: v for k, v in request_data.items() if k != "mla_landing"},
+                target,
+                split_plan,
+                req_id,
+                kv_cache_ready_event,
+                engine=engine,
+            ):
+                logger.error(
+                    "[PRODUCER] split block transfer failed for req %s", req_id
+                )
+                return False
             return self._execute_staged_transfer(
                 request_data,
                 target,
@@ -4099,7 +4098,7 @@ class MooncakeConnector(KVConnectorBase):
         skip_regions=(),
     ) -> TransferPlan:
         """`plan`'s head cuts as one staged write of whole destination PAGEs,
-        but for `skip_regions` (split regions, written directly)."""
+        but for `skip_regions` (split regions, `_make_split_page_plan`)."""
         bases = request["consumer_base_addrs"]
         return self._check_staging_sources(
             page_transfer_plan(
@@ -4112,6 +4111,48 @@ class MooncakeConnector(KVConnectorBase):
                 ],
                 src_pages,
                 dst_pages,
+            )
+        )
+
+    def _make_split_page_plan(
+        self,
+        request: dict,
+        plan: _UnitPlan,
+        split_regions: dict[int, tuple[int, int]],
+        src_pages: list[int],
+        dst_pages: list[int],
+    ) -> TransferPlan | None:
+        """The staged write of the regions a consumer holds only its part of,
+        or None when it holds none of these blocks.
+
+        Destination block `b` goes to this consumer only when `b % splits` is
+        its rank, at page `b // splits` (`KVTransferRegion.unit_split`), so the
+        plan keeps those blocks and names their pages. Every split region of a
+        consumer is split alike (its index field, one split for the rank).
+        """
+        if not split_regions:
+            return None
+        splits = set(split_regions.values())
+        if len(splits) != 1:
+            raise RuntimeError(f"split regions disagree on their split: {splits}")
+        ((n_splits, rank),) = splits
+        src = np.asarray(src_pages, dtype=np.int64)
+        dst = np.asarray(dst_pages, dtype=np.int64)
+        keep = dst % n_splits == rank
+        if not keep.any():
+            return None
+        bases = request["consumer_base_addrs"]
+        return self._check_staging_sources(
+            page_transfer_plan(
+                [
+                    PlannedRegion(region, consumer, bases[consumer], gather)
+                    for region, (consumer, (_, _, gather)) in enumerate(
+                        zip(plan.cmap, plan.cuts)
+                    )
+                    if region in split_regions
+                ],
+                src[keep],
+                dst[keep] // n_splits,
             )
         )
 
