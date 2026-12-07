@@ -269,6 +269,11 @@ def test_fewer_heads_keep_sixteen(native, monkeypatch):
     assert _builder_width(native, monkeypatch, num_heads=8) == 16
 
 
+def test_layer_checks_its_template_geometry_on_first_use(native):
+    # The sparse DCP decode consumer asserts its width/dtypes once, on first use.
+    assert _layer(native)._template_geometry_checked is False
+
+
 def test_explicit_floor_wins(native):
     """A DSpark draft passes its own floor and plans its own work."""
     assert _layer(native, min_query_heads=32).padded_num_heads == 32
