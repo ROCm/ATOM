@@ -514,6 +514,8 @@ class AtomEngineServicer(pb_grpc.AtomEngineServicer):
         if seq.pd_routed_dp_rank is None:
             # Admitted where the rank is not reported: no decode could find this
             # source. Ended like an aborted request, as HTTP fails it closed.
+            # Its Rejected item says why, as HTTP's error does.
+            submission.early_failure = EARLY_RANK_UNKNOWN
             api.cleanup_stream(seq.id, aborted=True)
             logger.error("Session seq %d: %s", seq.id, EARLY_RANK_UNKNOWN)
             return

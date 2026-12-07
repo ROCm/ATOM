@@ -993,6 +993,66 @@ mod pairs {
     }
 
     #[tokio::test]
+    async fn a_decode_that_fails_after_the_handoff_ends_the_pair_and_hangs_up_on_prefill() {
+        let (p, p_url) = instance(vec![vec![]], true, early_prefill_info()).await;
+        // A status no retry follows, which would plan the pair again.
+        let d_script = vec![vec![error("no room", 400)]];
+        let (_d, d_url) = instance(d_script, false, decode_info(true)).await;
+        let (pw, dw) = (worker(&p_url, PREFILL), worker(&d_url, WorkerType::Decode));
+        let request = start(router(&[pw.clone(), dw.clone()]).await, false);
+
+        let prefill_call = calls(&p, 1).await.unwrap();
+        let answer = json!({"chunked_transfer": true, "transfer_id": "early-1", "dp_rank": 0});
+        prefill_call.send(Ok(handoff(answer))).await.unwrap();
+
+        let response = finish(request).await;
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        // P still prefilled: its call is dropped, which aborts it, and its load ends.
+        let cancelled = timeout(HANG, prefill_call.closed()).await;
+        cancelled.expect("P's call was not cancelled");
+        let released = async {
+            while (pw.load(), dw.load()) != (0, 0) {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        };
+        timeout(HANG, released)
+            .await
+            .expect("a worker stayed loaded");
+    }
+
+    #[tokio::test]
+    async fn a_client_that_leaves_after_the_handoff_hangs_up_on_prefill_and_decode() {
+        let (p, p_url) = instance(vec![vec![]], true, early_prefill_info()).await;
+        let (d, d_url) = instance(vec![vec![]], true, decode_info(true)).await;
+        let (pw, dw) = (worker(&p_url, PREFILL), worker(&d_url, WorkerType::Decode));
+        let request = start(router(&[pw.clone(), dw.clone()]).await, true);
+
+        let prefill_call = calls(&p, 1).await.unwrap();
+        let answer = json!({"chunked_transfer": true, "transfer_id": "early-1", "dp_rank": 0});
+        prefill_call.send(Ok(handoff(answer))).await.unwrap();
+        let decode_call = calls(&d, 1).await.unwrap();
+        decode_call.send(Ok(chunk(&[21]))).await.unwrap();
+        // The client reads the answer's start and leaves while P still prefills.
+        let response = finish(request).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!((pw.load(), dw.load()), (1, 1));
+        drop(response);
+
+        for (call, name) in [(&prefill_call, "P"), (&decode_call, "D")] {
+            let cancelled = timeout(HANG, call.closed()).await;
+            assert!(cancelled.is_ok(), "{name}'s call was not cancelled");
+        }
+        let released = async {
+            while (pw.load(), dw.load()) != (0, 0) {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        };
+        timeout(HANG, released)
+            .await
+            .expect("a worker stayed loaded");
+    }
+
+    #[tokio::test]
     async fn a_decode_that_accepts_no_chunked_receive_keeps_the_relay() {
         let params = json!({"remote_host": "10.0.0.1"});
         let p_script = vec![vec![prefill_done(params)]];

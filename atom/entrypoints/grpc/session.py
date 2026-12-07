@@ -78,6 +78,7 @@ class Submission:
     early_transfer: str | None = None
     scheduled: bool = False
     handed_off: bool = False
+    early_failure: str | None = None  # why it was ended without a handoff, if known
 
     @property
     def client_id(self) -> int:
@@ -375,7 +376,9 @@ class Session:
             and self.api._prefill_succeeded(completion.leave_reason)
         ):
             return None
-        reason = EARLY_PREFILL_FAILED.format(completion.leave_reason)
+        reason = submission.early_failure or EARLY_PREFILL_FAILED.format(
+            completion.leave_reason
+        )
         return frames.Rejection(completion.seq_id, reason, v1.RejectedRequest.INTERNAL)
 
     def _end(self, submission: Submission) -> None:

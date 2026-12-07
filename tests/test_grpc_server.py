@@ -352,9 +352,11 @@ def early(serve, monkeypatch):
     engine.early_answers = answers
     add_request = engine.core_mgr.add_request
 
+    engine.early_rank = 2  # None: an admission that does not report its rank
+
     def dispatch(seqs):
         for seq in seqs:
-            seq.pd_routed_dp_rank = 2  # as CoreManager reports the rank it chose
+            seq.pd_routed_dp_rank = engine.early_rank  # as CoreManager reports it
         add_request(seqs)
 
     engine.core_mgr.add_request = dispatch
@@ -534,6 +536,122 @@ def test_a_session_early_prefill_never_scheduled_is_rejected_without_a_handoff(e
         bodies.append(_envelope(session.outbox.get_nowait()))
     assert [b.WhichOneof("body") for b in bodies] == ["rejected"]
     assert len(engine.early_answers.forgotten) == 1 and not engine.early_answers.waiting
+
+
+def _bodies(session) -> list:
+    bodies = []
+    while not session.outbox.empty():
+        bodies.append(_envelope(session.outbox.get_nowait()))
+    return bodies
+
+
+def test_a_session_early_prefill_whose_rank_is_unknown_is_rejected_saying_so(early):
+    servicer, engine = early
+    engine.early_rank = None
+    session = servicer.sessions.open()
+    request = replace(_submit(), kv_transfer_params=dict(EARLY_KV))
+
+    async def run():
+        await _submitting(servicer, session, request)
+        await _delivered()
+        assert len(engine.aborted) == 1
+        if engine.running:
+            engine.step([], "aborted")  # the engine ends what was aborted
+            await _delivered()
+
+    asyncio.run(run())
+    bodies = _bodies(session)
+    # No handoff, as no decode could find this source: its end alone, as a failure.
+    assert [b.WhichOneof("body") for b in bodies] == ["rejected"]
+    (refused,) = bodies[0].rejected.items
+    assert refused.reason == grpc_server.EARLY_RANK_UNKNOWN
+    assert len(engine.early_answers.forgotten) == 1 and not engine.early_answers.waiting
+    assert engine.io_processor.requests == {}
+
+
+def test_a_session_early_prefill_the_engine_refuses_leaves_no_expectation(early):
+    servicer, engine = early
+    engine.early_answers.held = True
+
+    def refuse(seqs):
+        raise RuntimeError("the engine is not taking requests")
+
+    engine.core_mgr.add_request = refuse
+    session = servicer.sessions.open()
+    request = replace(_submit(), kv_transfer_params=dict(EARLY_KV))
+    submission = session.enter(request, 0.0)
+    submission.state = grpc_session.State.PREPARING
+
+    async def run():
+        await servicer._admit(session, submission)
+        await _delivered()
+        engine.early_answers.fire()  # nothing is left to fire
+        await _delivered()
+
+    asyncio.run(run())
+    bodies = _bodies(session)
+    assert [b.WhichOneof("body") for b in bodies] == ["rejected"]
+    assert "the engine is not taking requests" in bodies[0].rejected.items[0].reason
+    assert len(engine.early_answers.forgotten) == 1 and not engine.early_answers.waiting
+
+
+@pytest.mark.parametrize("leave", ["abort", "close"])
+def test_a_session_early_prefill_left_before_its_notice_gets_no_handoff(early, leave):
+    servicer, engine = early
+    engine.early_answers.held = True
+    session = servicer.sessions.open()
+    request = replace(_submit(), kv_transfer_params=dict(EARLY_KV))
+
+    async def run():
+        await _submitting(servicer, session, request)
+        if leave == "abort":
+            session.abort([request.seq_id])
+        else:
+            session.close()
+        assert len(engine.aborted) == 1
+        engine.step([], "aborted")
+        await _delivered()
+        engine.early_answers.fire()  # late: its request has ended
+        await _delivered()
+
+    asyncio.run(run())
+    bodies = _bodies(session)
+    # An aborted one ends as a failed early prefill; a closed Session sends nothing.
+    assert [b.WhichOneof("body") for b in bodies] == (
+        ["rejected"] if leave == "abort" else []
+    )
+    assert all(not b.stream.kv_transfer_params_outputs for b in bodies)
+    assert len(engine.early_answers.forgotten) == 1 and not engine.early_answers.waiting
+    assert engine.io_processor.requests == {}
+
+
+def test_a_notice_that_comes_while_the_engine_takes_the_request_is_answered_after(
+    early, monkeypatch
+):
+    # P scheduled it before the submit returned: the handoff waits for the rank.
+    servicer, _ = early
+    submit = api_server._submit_engine_requests
+    noticed = []
+
+    async def slow_submit(seqs):
+        await _delivered()  # the notice runs here, before the engine has the request
+        noticed.append(session.outbox.empty())
+        await submit(seqs)
+
+    monkeypatch.setattr(api_server, "_submit_engine_requests", slow_submit)
+    session = servicer.sessions.open()
+    request = replace(_submit(), kv_transfer_params=dict(EARLY_KV))
+
+    async def run():
+        await _submitting(servicer, session, request)
+        await _delivered()
+
+    asyncio.run(run())
+    assert noticed == [True]  # nothing was answered before the rank was known
+    bodies = _bodies(session)
+    assert [b.WhichOneof("body") for b in bodies] == ["stream"]
+    (handoff,) = bodies[0].stream.kv_transfer_params_outputs.values()
+    assert frames._get_value(handoff)["dp_rank"] == 2
 
 
 def test_a_session_early_prefill_answers_its_handoff_at_dispatch(early):
