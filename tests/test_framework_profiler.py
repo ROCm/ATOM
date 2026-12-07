@@ -3,40 +3,147 @@
 # Copyright (c) 2026 ATOM Project Contributors
 
 import json
-from contextlib import nullcontext
-from queue import Queue
+import queue
+from functools import partial
 from types import SimpleNamespace
 from unittest.mock import Mock, call
 
 import pytest
 import torch
 
-from atom.profiler import ProfilerSession, span
-from atom.profiler import session as implementation
+from atom.profiler import ProfilerSession
 from tools import merge_engine_runner_traces as traces
 
 
-def test_inactive_span_uses_one_shared_context(monkeypatch):
-    record = Mock()
-    monkeypatch.setattr(implementation.profiler, "record_function", record)
-    assert span("foo") is span("bar", "baz")
-    with span("unused"):
-        pass
-    record.assert_not_called()
+@pytest.fixture
+def engine_modules():
+    from aiter_stub import stubbed_aiter
+
+    with stubbed_aiter():
+        from atom.metrics import scheduler as metrics
+        from atom.model_engine import (
+            async_proc,
+            block_manager,
+            engine_core,
+            engine_utility,
+            scheduler,
+        )
+        from atom.profiler import engine as profiled
+
+        yield SimpleNamespace(
+            core=engine_core,
+            utility=engine_utility,
+            scheduler=scheduler,
+            metrics=metrics,
+            block_manager=block_manager,
+            async_proc=async_proc,
+            profiled=profiled,
+        )
 
 
-def test_cpu_profiler_exports_trace_and_clock(tmp_path):
+def test_traced_methods_exist_on_their_classes(engine_modules):
+    m = engine_modules
+    classes = {
+        cls.__name__: cls
+        for cls in (
+            m.core.EngineCore,
+            m.core.DPEngineCoreProc,
+            m.core.PrefillEngineCore,
+            m.utility.EngineUtilityHandler,
+            m.scheduler.Scheduler,
+            m.scheduler.PrefillScheduler,
+            m.metrics.SchedulerMetrics,
+            m.block_manager.BlockManager,
+            m.async_proc.AsyncIOProcManager,
+            queue.Queue,
+        )
+    }
+    assert classes.keys() == m.profiled.TRACED_METHODS.keys()
+    for name, methods in m.profiled.TRACED_METHODS.items():
+        for method in methods:
+            assert callable(getattr(classes[name], method)), (name, method)
+
+
+def _engine(m, cls, scheduler_cls):
+    engine = cls.__new__(cls)
+    engine.utility_handler = m.utility.EngineUtilityHandler.__new__(
+        m.utility.EngineUtilityHandler
+    )
+    engine.scheduler = scheduler_cls.__new__(scheduler_cls)
+    engine.scheduler.metrics = m.metrics.SchedulerMetrics.__new__(
+        m.metrics.SchedulerMetrics
+    )
+    engine.scheduler.block_manager = (
+        m.block_manager.BlockManager.__new__(m.block_manager.BlockManager)
+        if scheduler_cls is m.scheduler.Scheduler
+        else None
+    )
+    engine.runner_mgr = m.async_proc.AsyncIOProcManager.__new__(
+        m.async_proc.AsyncIOProcManager
+    )
+    engine.runner_mgr.outputs_queue = queue.Queue()
+    engine.runner_mgr.call_func = Mock(return_value="out")
+    return engine
+
+
+def _wrapped(obj):
+    return {name for name, value in vars(obj).items() if hasattr(value, "__wrapped__")}
+
+
+def test_engine_spans_wrap_per_class_and_restore(engine_modules, monkeypatch):
+    m = engine_modules
+    labels = []
+    record = m.profiled.profiler.record_function
+
+    def recording(name):
+        labels.append(name.removeprefix(m.profiled.ENGINE_PREFIX))
+        return record(name)
+
+    monkeypatch.setattr(m.profiled.profiler, "record_function", recording)
+    engine = _engine(m, m.core.DPEngineCoreProc, m.scheduler.Scheduler)
+    call_func = engine.runner_mgr.call_func
+    remove = m.profiled.install_engine_spans(engine)
+    assert {"_sync_dp_state", "_process_engine_step"} <= _wrapped(engine)
+    assert "_apply_pending_assignments" not in _wrapped(engine)
+    assert {"schedule", "postprocess"} <= _wrapped(engine.scheduler)
+    assert _wrapped(engine.scheduler.block_manager) == {
+        "complete_previous_checkpoint_batch"
+    }
+    engine.runner_mgr.outputs_queue.put(1)
+    assert engine.runner_mgr.call_func("forward", 2, wait_out=True) == "out"
+    assert engine.runner_mgr.outputs_queue.get() == 1
+    assert labels == ["runner_mgr.call_func/forward", "runner_mgr.outputs_queue.get"]
+    call_func.assert_called_once_with("forward", 2, wait_out=True)
+
+    remove()
+    assert engine.runner_mgr.call_func is call_func
+    for obj in (engine, engine.scheduler, engine.runner_mgr.outputs_queue):
+        assert not _wrapped(obj)
+
+    prefill = _engine(m, m.core.PrefillEngineCore, m.scheduler.PrefillScheduler)
+    m.profiled.install_engine_spans(prefill)
+    assert "_apply_pending_assignments" in _wrapped(prefill)
+    assert "_sync_dp_state" not in _wrapped(prefill)
+    assert _wrapped(prefill.scheduler) == {"schedule", "publish_kv_events"}
+
+
+def test_cpu_session_exports_engine_spans_and_clock(engine_modules, tmp_path):
+    m = engine_modules
+    engine = _engine(m, m.core.EngineCore, m.scheduler.Scheduler)
     session = ProfilerSession(
         tmp_path,
         "engine",
         [torch.profiler.ProfilerActivity.CPU],
         role="engine",
         dp_rank=2,
+        install_spans=partial(m.profiled.install_engine_spans, engine),
     )
+    assert not _wrapped(engine.runner_mgr.outputs_queue)
     session.start("capture")
-    with span("ATOM::engine/schedule"):
-        torch.arange(4).sum()
+    engine.runner_mgr.outputs_queue.put(1)
+    engine.runner_mgr.outputs_queue.get()
     path = session.stop()
+    assert not _wrapped(engine.runner_mgr.outputs_queue)
     assert path is not None
     assert path.match("engine_ts_*.pt.trace.json.gz")
     clock = json.loads(path.with_suffix(".gz.clock.json").read_text(encoding="utf-8"))
@@ -45,26 +152,15 @@ def test_cpu_profiler_exports_trace_and_clock(tmp_path):
     assert clock["dp_rank"] == 2 and clock["tp_rank"] is None
     assert clock["end"]["monotonic_ns"] > clock["monotonic_ns"]
     assert {
-        "ATOM::engine/schedule",
+        "ATOM::engine/runner_mgr.outputs_queue.get",
         "ATOM::profiler/clock_anchor",
         "ATOM::profiler/clock_anchor_end",
     } <= {e["name"] for e in traces.trace_events(path) if e.get("ph") == "X"}
     assert session.stop() is None
-    assert span("one") is span("two")
-
-
-@pytest.fixture
-def engine_modules():
-    from aiter_stub import stubbed_aiter
-
-    with stubbed_aiter():
-        from atom.model_engine import engine_core, engine_utility
-
-        yield engine_core, engine_utility
 
 
 def test_utility_controls_both_sessions(engine_modules, tmp_path):
-    _, utility = engine_modules
+    utility = engine_modules.utility
     calls = Mock()
     session = calls.session
     session.capture_id = "capture"
@@ -72,18 +168,18 @@ def test_utility_controls_both_sessions(engine_modules, tmp_path):
     session.stop.return_value = trace
     result = {"trace_dir": str(tmp_path), "elapsed": 0.5}
     calls.runner.call_func.side_effect = [True, result]
-    queue = Queue()
+    replies = queue.Queue()
     scheduler = SimpleNamespace(profile_active=False)
     handler = utility.EngineUtilityHandler(
-        calls.runner, queue, scheduler=scheduler, profiler_session=session
+        calls.runner, replies, scheduler=scheduler, profiler_session=session
     )
 
     handler._handle_start_profile({})
     assert scheduler.profile_active
-    assert queue.get_nowait()[1]["result"] is True
+    assert replies.get_nowait()[1]["result"] is True
     handler._handle_stop_profile({})
     assert not scheduler.profile_active
-    assert queue.get_nowait()[1]["result"] == {**result, "engine_trace": str(trace)}
+    assert replies.get_nowait()[1]["result"] == {**result, "engine_trace": str(trace)}
     assert calls.mock_calls == [
         call.session.start("capture"),
         call.runner.call_func("start_profiler", None, "capture", wait_out=True),
@@ -93,12 +189,12 @@ def test_utility_controls_both_sessions(engine_modules, tmp_path):
 
 
 def test_utility_cleans_up_on_failed_runner_rpc(engine_modules):
-    _, utility = engine_modules
+    utility = engine_modules.utility
     runner = Mock()
     session = Mock(capture_id=None)
     scheduler = SimpleNamespace(profile_active=False)
     handler = utility.EngineUtilityHandler(
-        runner, Queue(), scheduler=scheduler, profiler_session=session
+        runner, queue.Queue(), scheduler=scheduler, profiler_session=session
     )
     runner.call_func.side_effect = RuntimeError("runner failed")
     with pytest.raises(RuntimeError, match="runner failed"):
@@ -113,72 +209,22 @@ def test_utility_cleans_up_on_failed_runner_rpc(engine_modules):
     assert not scheduler.profile_active
 
 
-def test_dp_loop_marks_sync_and_dummy():
-    from test_engine_loop_idle_accounting import STALLED, _Engine, _extract
+def test_engine_core_hands_its_session_to_the_utility_handler():
+    import ast
+    from pathlib import Path
 
-    loop, scope = _extract("DPEngineCoreProc", "busy_loop")
-    engine = _Engine([(0, STALLED)])
-    labels = []
-
-    def record(name):
-        labels.append(name.removeprefix("ATOM::engine/"))
-        return nullcontext()
-
-    scope["span"] = record
-    scope["time"].monotonic = engine.now
-    with pytest.raises(StopIteration):
-        loop(engine)
-    assert labels[:8] == [
-        "utility",
-        "push_metrics",
-        "ingest",
-        "dp_vote",
-        "dp_sync",
-        "step",
-        "dummy",
-        "utility",
+    source = Path(__file__).parents[1] / "atom" / "model_engine" / "engine_core.py"
+    tree = ast.parse(source.read_text(encoding="utf-8"))
+    engine = next(n for n in tree.body if getattr(n, "name", "") == "EngineCore")
+    init = next(n for n in engine.body if getattr(n, "name", "") == "__init__")
+    (handler,) = [
+        n
+        for n in ast.walk(init)
+        if isinstance(n, ast.Call)
+        and getattr(n.func, "id", "") == "EngineUtilityHandler"
     ]
-
-
-@pytest.mark.parametrize("role", ["prefill", "decode"])
-def test_pd_marks_scheduler_forward_and_postprocess(engine_modules, monkeypatch, role):
-    core, _ = engine_modules
-    cls = core.PrefillEngineCore if role == "prefill" else core.DecodeEngineCore
-    engine = cls.__new__(cls)
-    labels = []
-
-    def record(name):
-        labels.append(name.removeprefix("ATOM::engine/"))
-        return nullcontext()
-
-    monkeypatch.setattr(core, "span", record)
-    monkeypatch.setattr(core, "yield_gil", lambda: None)
-    engine._apply_pending_assignments = Mock()
-    engine._p2d_sock = Mock()
-    engine.stream_output_queue = Queue()
-    engine.output_queue = Queue()
-    seq = SimpleNamespace(id=1)
-    batch = SimpleNamespace(req_ids=[1], num_scheduled_tokens=[4])
-    engine.scheduler = SimpleNamespace(
-        has_requests=lambda: True,
-        schedule=lambda: (batch, {1: seq}),
-        metrics=Mock(),
-        running=[seq],
-        postprocess=lambda *a, **kw: [],
-        publish_kv_events=Mock(),
-    )
-    engine.runner_mgr = Mock()
-    engine.runner_mgr.call_func.return_value = [14]
-    called = "prefill_forward" if role == "prefill" else "forward"
-    assert engine._process_engine_step()
-    engine.runner_mgr.call_func.assert_called_once_with(called, batch, wait_out=True)
-    assert {"schedule", "record_forward", "runner_forward", "postprocess"} <= set(
-        labels
-    )
-    if role == "prefill":
-        assert {"apply_assignments", "prefill_handoff"} <= set(labels)
-    else:
-        assert "publish_kv_events" in labels
+    (session,) = [k.value for k in handler.keywords if k.arg == "profiler_session"]
+    assert ast.unparse(session) == "engine_profiler_session(self, config)"
 
 
 def _event(name, ts, duration, **kwargs):
@@ -238,11 +284,11 @@ def test_merge_aligns_tracks_and_measures_gpu_idle(tmp_path):
         "engine",
         1000,
         [
-            _event(phase + "step", 1020, 40),
-            _event(phase + "runner_forward", 1040, 10),
-            _event(phase + "dp_sync", 1060, 10),
-            _event(phase + "step", 1070, 90),
-            _event(phase + "runner_forward", 1085, 60),
+            _event(phase + traces._STEP, 1020, 40),
+            _event(phase + "runner_mgr.call_func/forward", 1040, 10),
+            _event(phase + "_sync_dp_state", 1060, 10),
+            _event(phase + traces._STEP, 1070, 90),
+            _event(phase + "runner_mgr.call_func/forward", 1085, 60),
         ],
     )
     _trace(tmp_path, "runner", 2000, [_event("kernel", 2100, 15, cat="kernel")])
@@ -258,8 +304,8 @@ def test_merge_aligns_tracks_and_measures_gpu_idle(tmp_path):
     assert next(e for e in events if e["name"] == "kernel")["ts"] == 5100
     (step,) = json.loads(output.with_suffix(".summary.json").read_text())["steps"]
     assert step["gpu_idle_us"] == 85
-    assert step["phases"]["runner_forward"]["gpu_idle_overlap_us"] == 45
-    assert step["phases"]["dp_sync"]["gpu_idle_overlap_us"] == 10
+    assert step["phases"]["runner_mgr.call_func/forward"]["gpu_idle_overlap_us"] == 45
+    assert step["phases"]["_sync_dp_state"]["gpu_idle_overlap_us"] == 10
 
     traces.merge(engine, runners, output, window=(0.11, 0.01))
     events = json.loads(output.read_text(encoding="utf-8"))["traceEvents"]

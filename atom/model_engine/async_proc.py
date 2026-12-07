@@ -47,7 +47,6 @@ from atom.model_engine.collective_rpc import (
     is_plain_rpc_value,
 )
 from atom.process_env import setup_model_runner_process
-from atom.profiler import span
 from atom.utils import (
     envs,
     get_engine_inbound_addr,
@@ -317,12 +316,11 @@ class AsyncIOProc:
                     func = getattr(runner, func_name, None)
                     if func is None:
                         continue
-                    with span("ATOM::runner/rpc/", func_name):
-                        if func_name == "process_kvconnector_output":
-                            with self._kv_meta_lock:
-                                out = func(*call_args)
-                        else:
+                    if func_name == "process_kvconnector_output":
+                        with self._kv_meta_lock:
                             out = func(*call_args)
+                    else:
+                        out = func(*call_args)
                 if need_barrier and self.all_ranks_barrier is not None:
                     try:
                         self.all_ranks_barrier.wait()
@@ -347,8 +345,7 @@ class AsyncIOProc:
                         self.primary_output is not None
                         and func_name not in self._KV_FUNC_NAMES
                     ):
-                        with span("ATOM::runner/reply/", func_name):
-                            self.primary_output.send(out)
+                        self.primary_output.send(out)
                     if self.kv_output is not None and func_name in self._KV_FUNC_NAMES:
                         self.kv_output.send(out)
             if func_name == "exit":
@@ -987,24 +984,19 @@ class AsyncIOProcManager:
     def call_func(self, func_name: str, *args, wait_out: bool = False):
         """Standard RPC call for non-KV operations."""
         logger.debug(f"{self.label}: call_func {func_name} {args}")
-        with span("ATOM::engine/rpc/", func_name):
-            with span("ATOM::engine/rpc_enqueue"):
-                args = self._block_table_encoder.encode_rpc(func_name, args)
-                msg = (func_name, *args)
-                self.rpc_broadcast_mq.enqueue(msg)
-            if wait_out:
-                with span("ATOM::engine/rpc_wait"):
-                    ret = self.outputs_queue.get()
-                while ret is _WAKE:
-                    self._wake_queued = False
-                    if func_name in _FORWARD_RPCS and self.while_forward is not None:
-                        with span("ATOM::engine/while_forward"):
-                            self.while_forward()
-                    with span("ATOM::engine/rpc_wait"):
-                        ret = self.outputs_queue.get()
-                if isinstance(ret, SystemExit):
-                    raise ret
-                return ret
+        args = self._block_table_encoder.encode_rpc(func_name, args)
+        msg = (func_name, *args)
+        self.rpc_broadcast_mq.enqueue(msg)
+        if wait_out:
+            ret = self.outputs_queue.get()
+            while ret is _WAKE:
+                self._wake_queued = False
+                if func_name in _FORWARD_RPCS and self.while_forward is not None:
+                    self.while_forward()
+                ret = self.outputs_queue.get()
+            if isinstance(ret, SystemExit):
+                raise ret
+            return ret
 
     def wake(self) -> None:
         """Any thread: have the `call_func` that waits for a forward call

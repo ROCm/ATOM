@@ -818,6 +818,12 @@ CPU and GPU traces. The stop response includes the EngineCore file as
 one, engines handle the control commands on synchronization rounds. Compare
 time ranges inside the capture when aligning multiple DP ranks.
 
+The EngineCore phases are its methods, wrapped only while a capture runs and
+named `ATOM::engine/<path>` after the method (for example
+`ATOM::engine/scheduler.schedule`, `ATOM::engine/_sync_dp_state`, and
+`ATOM::engine/runner_mgr.call_func/forward`). The traced list is
+`TRACED_METHODS` in `atom/profiler/engine.py`.
+
 Run the merger on a directory containing the traces and their `.clock.json`
 sidecars, then open the generated JSON in Perfetto. In a TP group, allow the
 other Runner ranks to finish exporting after TP rank 0 replies.
@@ -831,8 +837,8 @@ EngineCore and each same-host ModelRunner. Add `--window START_MS LENGTH_MS`
 to crop relative to the EngineCore start anchor. The optional summary measures
 each interval from one completed forward step to the next. GPU idle time uses
 the union of observed kernels, GPU copies, and GPU memory sets across its
-runners. Phase overlaps are inclusive. RPC wait includes worker execution and
-synchronization alongside IPC.
+runners. Phase overlaps are inclusive. `runner_mgr.outputs_queue.get` is the wait
+for an RPC reply: worker execution and synchronization alongside IPC.
 
 ### Programmatic profiling
 

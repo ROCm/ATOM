@@ -18,6 +18,12 @@ _CLOCK_START = "ATOM::profiler/clock_anchor"
 _CLOCK_END = "ATOM::profiler/clock_anchor_end"
 _SIDECAR_SUFFIX = ".clock.json"
 _ENGINE = "ATOM::engine/"
+_STEP = "_process_engine_step"
+_FORWARDS = (
+    "runner_mgr.call_func/forward",
+    "runner_mgr.call_func/prefill_forward",
+    "_execute_dummy_batch",
+)
 _GPU_ACTIVITY = {"kernel", "gpu_memcpy", "gpu_memset"}
 
 
@@ -266,8 +272,8 @@ class StepSummary:
             self.active_gpu_ranks.add(event["pid"])
 
     def report(self, anchor, runner_count):
-        steps = sorted(self.phases.pop("step", []))
-        forward = Intervals(self.phases["runner_forward"] + self.phases["dummy"])
+        steps = sorted(self.phases.pop(_STEP, []))
+        forward = Intervals([s for name in _FORWARDS for s in self.phases[name]])
         steps = [(a, b) for a, b in steps if forward.duration(a, b)]
         phases = {phase: Intervals(spans) for phase, spans in self.phases.items()}
         gpu = Intervals(self.gpu)

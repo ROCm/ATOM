@@ -14,7 +14,6 @@ torch, aiter or GPU present.
 from __future__ import annotations
 
 import ast
-from contextlib import nullcontext
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -48,7 +47,6 @@ def _extract(class_name: str, method: str):
             ATOM_METRICS_UPDATE_INTERVAL_S=1e9, ATOM_DP_SYNC_INTERVAL=1
         ),
         "DPSyncGate": DPSyncGate,
-        "span": lambda _: nullcontext(),
         "logger": SimpleNamespace(info=lambda *a, **k: None, exception=lambda *a: None),
         "tracing": SimpleNamespace(shutdown=lambda: None),
         "time": SimpleNamespace(monotonic=lambda: 0.0, sleep=lambda _: None),

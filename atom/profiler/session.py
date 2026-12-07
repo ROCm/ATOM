@@ -9,23 +9,14 @@ import os
 import shutil
 import socket
 import time
-from contextlib import nullcontext
 from datetime import datetime
 from pathlib import Path
 
 from torch import profiler
 
 logger = logging.getLogger("atom")
-_ACTIVE = False
-_NO_SPAN = nullcontext()
 _CLOCK_START = "ATOM::profiler/clock_anchor"
 _CLOCK_END = "ATOM::profiler/clock_anchor_end"
-
-
-def span(name: str, suffix: str = ""):
-    if _ACTIVE:
-        return profiler.record_function(name + suffix)
-    return _NO_SPAN
 
 
 def _clock_sample(name: str) -> dict[str, int | str]:
@@ -62,8 +53,11 @@ class ProfilerSession:
         record_shapes=False,
         with_stack=False,
         profile_memory=False,
+        install_spans=None,
     ):
         self.out_dir = Path(out_dir)
+        self.install_spans = install_spans
+        self._remove_spans = None
         self.file_prefix = file_prefix
         self.activities = activities
         self.options = {
@@ -87,11 +81,8 @@ class ProfilerSession:
         self._trace_path = None
 
     def start(self, capture_id=None):
-        global _ACTIVE
         if self._profiler is not None:
             return
-        if _ACTIVE:
-            raise RuntimeError("A profiler session is already active in this process")
         self.out_dir.mkdir(parents=True, exist_ok=True)
         self._clock = self._trace_path = None
         active_profiler = profiler.profile(
@@ -102,7 +93,6 @@ class ProfilerSession:
         active_profiler.__enter__()
         self._profiler = active_profiler
         self.capture_id = capture_id
-        _ACTIVE = True
         try:
             with profiler.record_function("ATOM::profiler/clock_warmup"):
                 pass
@@ -111,14 +101,18 @@ class ProfilerSession:
                 "capture_id": capture_id,
                 **_clock_sample(_CLOCK_START),
             }
+            if self.install_spans is not None:
+                self._remove_spans = self.install_spans()
         except Exception:
             self.stop()
             raise
 
     def stop(self) -> Path | None:
-        global _ACTIVE
         if self._profiler is None:
             return None
+        if self._remove_spans is not None:
+            self._remove_spans()
+            self._remove_spans = None
         try:
             if self._clock is not None:
                 self._clock["end"] = _clock_sample(_CLOCK_END)
@@ -128,7 +122,6 @@ class ProfilerSession:
             )
             self._clock = None
         finally:
-            _ACTIVE = False
             try:
                 self._profiler.__exit__(None, None, None)
             except Exception:
