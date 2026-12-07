@@ -28,8 +28,7 @@ by a person who decides to execute the PR's code. review-pr does not run it.
   stated reason — base/head single-target comparison only.
 - **No runtime route/kernel-symbol receipt.** `execution_receipt` is permanently `"skip"` —
   this validator does not instrument which kernel route actually ran.
-- **No index-width scan.** `index_width_scan` is permanently `"skip"` — fetch.sh already
-  runs `scan_index_width.py` separately; this does not duplicate it.
+- **No index-width scan.** `index_width_scan` is permanently `"skip"`.
 
 Every stage above is still present in the report, `"skip"` with a reason, never omitted —
 `report_schema.json` requires all 9 stage keys so a minimal report can never overclaim by

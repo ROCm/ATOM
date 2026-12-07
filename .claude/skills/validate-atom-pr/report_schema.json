@@ -240,7 +240,7 @@
         },
         "index_width_scan": {
           "allOf": [{ "$ref": "#/definitions/stage" }],
-          "description": "Static index x stride overflow scan. Performed separately by review-pr/fetch.sh via scan_index_width.py and not duplicated here -- always 'skip'."
+          "description": "Static index x stride overflow scan. Not performed by this tool -- always 'skip'."
         }
       }
     },

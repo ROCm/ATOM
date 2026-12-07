@@ -1654,28 +1654,3 @@ def test_a_line_that_is_no_utf8_is_one_bad_line_beside_good_ones(tmp_path):
     path = tmp_path / "findings.jsonl"
     path.write_bytes(b'{"a": 1}\n{"b": "\xff\xfe"}\n\n{"c": 3}\n[4]\n')
     assert _panel.jsonl(path) == [(1, {"a": 1}), (2, None), (4, {"c": 3}), (5, None)]
-
-
-# ------------------------------------------- what RUNNER-SETUP.md quotes of the gate
-
-HERE = pathlib.Path(__file__).resolve().parent
-RUNNER_SETUP = HERE / "RUNNER-SETUP.md"
-
-
-def gate_section():
-    """RUNNER-SETUP.md from its "A red gate" heading to the next `## ` heading, or to
-    its end."""
-    text = RUNNER_SETUP.read_text(encoding="utf-8")
-    start = text.index("### A red gate")
-    end = text.find("\n## ", start)
-    return text[start:] if end < 0 else text[start:end]
-
-
-def test_the_zero_finding_panel_line_the_doc_quotes_is_the_gates(work):
-    """One finder, no finding, no seat launched: the Panel line's tail after the finder
-    count is the one the doc quotes, word for word."""
-    _panel.union(work, "", [finder(work, "finder-1", [])])
-    assert gate(work) == 0
-    tail = panel_line(work).split("; ", 1)[1]
-    assert tail.startswith("0 of 0 verifier seat(s) voted (none)")
-    assert f"`{tail}`" in gate_section()

@@ -38,8 +38,7 @@ SKIP_REASONS = {
         "no route or shape-grid instrumentation is performed"
     ),
     "index_width_scan": (
-        "performed separately by review-pr/fetch.sh via scan_index_width.py; not duplicated "
-        "here"
+        "not performed: an index x stride overflow is the reviewer's to read"
     ),
 }
 
