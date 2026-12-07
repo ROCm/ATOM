@@ -442,8 +442,30 @@ def test_a_review_that_anchors_nothing_says_so(report, gh):
     gh.lines = set()
     _, body = post(gh)
     assert "finding(s) posted inline" not in body
-    assert "0 of 3 finding(s) are on a line of this diff" in body
+    # Two findings asked for a thread on a head line; the PR body's never did.
+    assert "**0 of 2 finding(s) on a line of the head got a thread**" in body
     assert body.count("_FLYDSL_USE_HERD") == 1, "each finding stated once"
+
+
+@pytest.mark.parametrize("heads", [0, 1, 2])
+@pytest.mark.parametrize("others", [0, 1, 2])
+def test_the_no_thread_count_is_of_the_findings_that_asked_for_one(
+    report, gh, heads, others
+):
+    """HOSTILE_SWEEPS C: the count's denominator is the threadable findings (a head
+    line); a base-tip or PR-text finding never asked, in any mix of the two."""
+    gh.lines = set()
+    rows = [("a.py", i, "warn", "a head line.") for i in range(1, heads + 1)]
+    rows += [("PR body", None, "warn", "the text.")] * min(others, 1)
+    rows += [("a.py", 5, "warn", "base tip.")] * max(others - 1, 0)
+    v = verdict(rows)
+    if others > 1:
+        v["findings"][-1] = dict(v["findings"][-1], side="base", at=BASE)
+    write_report(report, v)
+    _, body = post(gh)
+    said = f"**0 of {heads} finding(s) on a line of the head got a thread**"
+    assert (said in body) is (heads > 0)
+    assert ("got a thread**" in body) is (heads > 0)
 
 
 def test_a_long_review_is_cut_under_githubs_limit_and_says_so(report, gh):

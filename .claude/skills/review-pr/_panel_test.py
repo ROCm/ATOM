@@ -1239,6 +1239,36 @@ def test_duplicates_fold_by_the_verifiers_marks_not_by_text(work):
     assert "1 folded into another" in panel_line(work)
 
 
+@pytest.mark.parametrize(
+    "own, outcome, words",
+    [
+        (("SURVIVED", "SURVIVED", "SURVIVED"), "duplicate", "1 folded into another"),
+        (("KILLED", "KILLED", "SURVIVED"), "killed", "1 killed"),
+        (("SURVIVED", "KILLED", None), "held", "1 held back"),
+    ],
+    ids=["posted", "killed", "held"],
+)
+def test_a_finding_folds_only_when_its_own_outcome_is_posted(work, own, outcome, words):
+    """HOSTILE_SWEEPS C (killed x duplicate, held x duplicate): a majority marks r1.2.1
+    a duplicate of the posted r1.1.1; it folds only where its own votes post it, and
+    the Panel line counts it once, under its own outcome."""
+    a = finder(work, "finder-1", [finding("a.py", 12, "warn", "K3")])
+    b = finder(work, "finder-2", [finding("a.py", 13, "warn", "K3")])
+    _panel.union(work, "", [a, b])
+    dup = {"duplicate_of": "r1.1.1"}
+    votes = {}
+    for name, vote in zip(("v1", "v2", "v3"), own):
+        votes[name] = [("r1.1.1", "SURVIVED")]
+        votes[name] += [("r1.2.1", vote, dup)] if vote else []
+    three(work, votes)
+    tally = json.loads((work / "panel_tally.json").read_text())
+    assert {d["id"]: d["outcome"] for d in tally["decided"]}["r1.2.1"] == outcome
+    line = panel_line(work)
+    assert words in line
+    assert ("folded into another" in line) is (outcome == "duplicate")
+    assert [f["id"] for f in verdict(work)["findings"]] == ["r1.1.1"]
+
+
 def test_a_survivor_marked_duplicate_of_a_killed_finding_stays(work):
     a = finder(work, "finder-1", [finding("a.py", 12, "warn", "K3")])
     b = finder(work, "finder-2", [finding("a.py", 13, "red", "K3")])

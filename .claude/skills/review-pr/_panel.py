@@ -908,8 +908,9 @@ def own_outcome(f, cast, quorum):
 def decide(found, votes, quorum):
     """([(finding, outcome, cast)], duplicate marks) of the new findings and the open
     ones of the last round (`prior`). A new one is posted | killed | held | duplicate |
-    repeat | dropped: a duplicate folds only into a posted finding or an open finding of
-    the last round still open (a repeat of it); the one it folds into takes the highest
+    repeat | dropped: a finding folds only where its own votes post it, and only into a
+    posted finding (a duplicate) or an open finding of the last round still open (a
+    repeat of it) -- a killed or held one stays killed or held; the one it folds into takes the highest
     severity among its own and the folded survivors'. An open one of the last round is
     open | closed | undecided (PRIOR_OUTCOME), folds into nothing, and is carried at the
     severity prior.jsonl carried it with, or a higher one folded into it."""
@@ -944,7 +945,7 @@ def decide(found, votes, quorum):
         top = final.get(stands[f["id"]], ("",))[0]
         if outcome == "posted" and top in STANDING:
             outcome = "repeat"
-        elif stands[f["id"]] != f["id"] and top == "posted":
+        elif outcome == "posted" and stands[f["id"]] != f["id"] and top == "posted":
             outcome = "duplicate"
         out.append((dict(f, sev=sev), outcome, cast[f["id"]]))
     return out, dups

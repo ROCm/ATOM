@@ -241,9 +241,12 @@ def build_body(pr, v, inline, loose):
     shown = ["\n\n".join(x for x in (f["text"], permalink(f)) if x) for f in loose]
     index = [f"- `{_panel.esc(f['file'])}:{f['line']}` — {clause(f)}" for f in inline]
     head = _panel.head_lines(v)
-    if not inline and any(threadable(f) for f in loose):
+    # Of the findings that asked for a thread (threadable), none got one; the others
+    # (the PR text, the base tip, no line) never asked, and are not counted.
+    asked = sum(1 for f in loose if threadable(f))
+    if not inline and asked:
         head.append(
-            f"**0 of {len(loose)} finding(s) are on a line of this diff** "
+            f"**0 of {asked} finding(s) on a line of the head got a thread** "
             "(GitHub took no thread on their lines) — each is stated in full below."
         )
     return capped(pr, head, shown, index, _panel.uncuttable(v))
