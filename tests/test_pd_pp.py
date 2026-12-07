@@ -1,4 +1,6 @@
 # SPDX-License-Identifier: MIT
+# Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026 ATOM Project Contributors
 # PD-disaggregation + pipeline-parallel unit tests (GPU-free).
 
 import logging
@@ -7,55 +9,31 @@ import subprocess
 import sys
 import threading
 import time
-import types
 from collections import deque
 from types import SimpleNamespace
 from unittest.mock import MagicMock
 
 import pytest
-
-from atom.utils import mooncake_hca
-
-# Ensure aiter.dist.parallel_state exposes symbols mooncake_connector needs.
-# The top-level name is taken back down below.
-_ps = sys.modules.get("aiter.dist.parallel_state")
-_stubbed: list[str] = []
-if _ps is not None:
-    for _fn in ("get_dp_group", "get_tp_group"):
-        if not hasattr(_ps, _fn):
-            setattr(_ps, _fn, MagicMock())
-else:
-    _aiter_pkg = types.ModuleType("aiter")
-    _aiter_pkg.__path__ = []
-    _dist = types.ModuleType("aiter.dist")
-    _dist.__path__ = []
-    _ps_stub = types.ModuleType("aiter.dist.parallel_state")
-    for _fn in ("get_dp_group", "get_tp_group"):
-        setattr(_ps_stub, _fn, MagicMock())
-    for _name, _mod in (
-        ("aiter", _aiter_pkg),
-        ("aiter.dist", _dist),
-        ("aiter.dist.parallel_state", _ps_stub),
-    ):
-        if _name not in sys.modules:
-            sys.modules[_name] = _mod
-            _stubbed.append(_name)
+from aiter_stub import stubbed_aiter
 
 from atom.kv_transfer.disaggregation.port_offset import (
     consumer_region_indices,
     side_channel_port_offset,
 )
 from atom.kv_transfer.disaggregation.types import ConnectorMetadata
+from atom.utils import mooncake_hca
 
-# Drop the top-level name now that the imports above are bound. The submodules
-# stay -- the connectors reach for them lazily, at call time -- but `aiter`
-# itself has no reader here, and leaving it is what made
-# `pytest.importorskip("aiter")` succeed in every module collected after this
-# one: the skip did not fire, and the real `from aiter import ...` inside the
-# module under test then raised ImportError during collection, which takes the
-# whole run down instead of skipping one file.
-if "aiter" in _stubbed:
-    del sys.modules["aiter"]
+
+@pytest.fixture(scope="module", autouse=True)
+def _aiter_stand_ins():
+    """The Mooncake connector and the engine cores, imported in a test, bind
+    `aiter.dist` (and `aiter.ops.communication`) names at import, and the
+    connectors look `parallel_state` up again at call time: both against
+    stand-ins for this file's tests, dropped with the modules that bound them
+    after. Module scope: a test's own `monkeypatch` of such a module is
+    undone before the stand-ins go, so the module still binds them then."""
+    with stubbed_aiter("aiter.ops", "aiter.ops.communication"):
+        yield
 
 
 @pytest.fixture(autouse=True)
@@ -373,6 +351,7 @@ def _mooncake_consumer_scheduler(mc, block_size=64, dcp_size=1):
     sched._pending_chunked_admissions = {}
     sched._chunked_waiting = {}
     sched._chunked_ready = set()
+    sched._speculative = False
     return sched
 
 
@@ -435,11 +414,10 @@ def test_symmetric_dcp_keeps_incremental_transfer():
     assert seq.kv_transfer_params["src_block_skip_factor"] == 1
 
 
-def test_per_request_state_keeps_the_dcp_block_ratio_on_a_full_transfer():
-    # Kimi-K3 from a PP prefill (dcp=1) to a DCP decode. Its KDA state rules
-    # out a block-only delta, so the transfer is full -- but the producer still
-    # pairs dcp_size source blocks with each destination block, and rejects
-    # the transfer outright if told the ratio is one.
+def test_per_request_state_keeps_its_delta_at_the_dcp_block_ratio():
+    # Kimi-K3 from a PP prefill (dcp=1) to a DCP decode. Its KDA state moves
+    # whole as a slot, so the blocks the decode holds are skipped; the producer
+    # pairs dcp_size source blocks with each destination block.
     mc = pytest.importorskip(
         "atom.kv_transfer.disaggregation.mooncake.mooncake_connector"
     )
@@ -451,7 +429,7 @@ def test_per_request_state_keeps_the_dcp_block_ratio_on_a_full_transfer():
 
     sched.update_state_after_alloc(seq)
 
-    assert seq.kv_transfer_params["num_computed_blocks"] == 0
+    assert seq.kv_transfer_params["num_computed_blocks"] == 2
     assert seq.kv_transfer_params["src_block_skip_factor"] == 4
 
 
@@ -585,6 +563,8 @@ def test_mooncake_control_address_is_independent_of_rdma_device(
         conn._send_on_socket = MagicMock()
         # Drive the write-request worker by hand: no thread, one round per call.
         conn._write_thread = object()
+        # The device-synchronize fallback; the event fence has its own tests.
+        monkeypatch.setenv("ATOM_PD_WRITE_EVENT_FENCE", "0")
         meta = ConnectorMetadata._build_req_meta(
             req_id="r0",
             local_block_ids=[0],
@@ -605,6 +585,7 @@ def test_mooncake_control_address_is_independent_of_rdma_device(
         # write-request worker, and only after the device has drained.
         conn._send_on_socket.assert_not_called()
         assert len(conn._write_queue) == 1
+        assert conn._write_fences == [(1, None)]
         order = []
         conn._send_on_socket.side_effect = lambda *a: order.append("send")
         monkeypatch.setattr(
@@ -636,6 +617,8 @@ def _one_row_staging_consumer(monkeypatch, send):
     monkeypatch.setenv("ATOM_HOST_IP", "10.19.0.140")
     monkeypatch.delenv("ATOM_MOONCAKE_IB_DEVICE", raising=False)
     monkeypatch.delenv("MC_FORCE_TCP", raising=False)
+    # The (stubbed) device-synchronize fallback unless a test fakes the events.
+    monkeypatch.setenv("ATOM_PD_WRITE_EVENT_FENCE", "0")
     monkeypatch.setattr(mc.torch.cuda, "current_device", lambda: 0)
     monkeypatch.setattr(mc, "gpu_pci_bdf", {0: "0000:05:00.0"}.__getitem__)
     monkeypatch.setattr(
@@ -679,20 +662,24 @@ def _one_row_staging_consumer(monkeypatch, send):
     return conn
 
 
-def _receive_two(conn):
-    """Run `start_load_kv` for two receives off-thread; return what it did."""
+def _receive_two(conn, slot_index=False):
+    """Run `start_load_kv` for two receives off-thread; return what it did.
+    With `slot_index`, receive i lands in state slot i."""
 
     def meta(i):
+        params = {
+            "remote_block_ids": [i],
+            "remote_host": "10.19.0.113",
+            "remote_handshake_port": 6301,
+            "tp_size": 1,
+            "transfer_id": i,
+        }
+        if slot_index:
+            params["local_slot_index"] = i
         return ConnectorMetadata._build_req_meta(
             req_id=f"r{i}",
             local_block_ids=[i],
-            kv_transfer_params={
-                "remote_block_ids": [i],
-                "remote_host": "10.19.0.113",
-                "remote_handshake_port": 6301,
-                "tp_size": 1,
-                "transfer_id": i,
-            },
+            kv_transfer_params=params,
         )
 
     outcome = {}
@@ -745,6 +732,122 @@ def test_consumer_posts_each_receive_before_taking_the_next_staging_row(
             conn._write_thread.join(5)
 
 
+def _fence_events(monkeypatch, conn, log, stream):
+    """Fake compute-stream events for `conn`, each logging its record; also
+    log every staging-row acquire and which fence each receive was queued
+    with. Returns the list of events made."""
+    from atom.kv_transfer.disaggregation.mooncake import mooncake_connector as mc
+
+    made = []
+
+    def make_event():
+        made.append(_FakeFence(log, f"e{len(made)}", pending=1))
+        return made[-1]
+
+    monkeypatch.setenv("ATOM_PD_WRITE_EVENT_FENCE", "1")
+    monkeypatch.setattr(mc.torch.cuda, "Event", make_event)
+    monkeypatch.setattr(mc.torch.cuda, "current_stream", lambda device=None: stream)
+    _no_device_sync(mc, monkeypatch)
+
+    acquire = conn._staging_slots.acquire
+
+    def logged_acquire():
+        row = acquire()
+        log.append(("acquire", row))
+        return row
+
+    conn._staging_slots.acquire = logged_acquire
+    enqueue = conn._enqueue_write_requests
+
+    def logged_enqueue(write_requests, fence=None):
+        for _, parts in write_requests:
+            rid = mc.msgpack.loads(parts[1])["request_id"]
+            log.append(("enqueue", rid, fence.name if fence else None))
+        enqueue(write_requests, fence)
+
+    conn._enqueue_write_requests = logged_enqueue
+    return made
+
+
+def test_start_load_kv_fences_each_receive_after_its_staging_row_is_taken(
+    monkeypatch,
+):
+    """`start_load_kv` records one event per receive on the runner's current
+    stream, after that receive's staging row is acquired, and queues the
+    receive's write request with it; the worker posts both receives once their
+    events complete and never synchronizes the device."""
+    posted = []
+    both_posted = threading.Event()
+
+    def send(conn, addr):
+        posted.append(addr)
+        conn._staging_slots.release(0)
+        if len(posted) == 2:
+            both_posted.set()
+
+    conn = _one_row_staging_consumer(monkeypatch, send)
+    log = []
+    stream = object()
+    made = _fence_events(monkeypatch, conn, log, stream)
+    try:
+        outcome = _receive_two(conn)
+        assert outcome["returned"] and "error" not in outcome
+        assert both_posted.wait(5), "write requests were never posted"
+        assert [e.recorded_on for e in made] == [stream, stream]
+        assert [x for x in log if x[0] != "query"] == [
+            ("acquire", 0),
+            ("record", "e0"),
+            ("enqueue", "r0", "e0"),
+            ("acquire", 0),
+            ("record", "e1"),
+            ("enqueue", "r1", "e1"),
+        ]
+        assert conn._write_request_error is None
+    finally:
+        conn.close()
+        if conn._write_thread is not None:
+            conn._write_thread.join(5)
+
+
+def test_a_reused_staging_row_is_fenced_after_the_previous_scatter(monkeypatch):
+    """The row r1 reuses was released by `_complete_recv` right after it
+    queued `_scatter_slot`, a copy *out of* that row into r0's state slot.
+    r1's write request must wait on an event recorded after that copy, or
+    the producer's RDMA can overwrite the row before r0's state is read."""
+    from atom.kv_transfer.disaggregation.mooncake import mooncake_connector as mc
+
+    both_posted = threading.Event()
+    conn = _one_row_staging_consumer(monkeypatch, lambda conn, addr: None)
+    log = []
+    _fence_events(monkeypatch, conn, log, object())
+    conn._scatter_slot = lambda slot, row: log.append(("scatter", row))
+
+    def send(addr, parts, repeat=1):
+        rid = mc.msgpack.loads(parts[1])["request_id"]
+        log.append(("send", rid))
+        if rid == "r0":
+            # r0's transfer finishes: the real completion path scatters the
+            # row into r0's state slot, then returns the row to the pool.
+            conn._complete_recv("r0", failed=False)
+        else:
+            both_posted.set()
+
+    conn._send_on_socket = send
+    try:
+        outcome = _receive_two(conn, slot_index=True)
+        assert outcome["returned"] and "error" not in outcome
+        assert both_posted.wait(5), "write requests were never posted"
+        gate = next(x[2] for x in log if x[:2] == ("enqueue", "r1"))
+        assert gate is not None
+        assert log.index(("record", gate)) > log.index(("scatter", 0)), log
+        assert log.index(("scatter", 0)) < log.index(("send", "r1"))
+        assert conn._write_request_error is None
+    finally:
+        conn.close()
+        if conn._write_thread is not None:
+            conn._write_thread.join(5)
+
+
 def test_a_failed_post_wakes_a_receive_waiting_for_a_staging_row(monkeypatch):
     """If the first request is never posted its row never comes back; the
     second receive must raise instead of blocking the engine thread."""
@@ -774,14 +877,130 @@ def _queue_only_consumer():
     conn.is_producer = False
     conn._cuda_device = 0
     conn._write_queue = []
+    conn._write_fences = []
     conn._write_cv = threading.Condition()
     conn._write_closed = False
     conn._write_thread = object()
     conn._write_request_error = None
     conn._verified_producers = set()
     conn._has_slot_regions = False
+    conn._slot_region_tp_segments = None
+    conn._slot_region_tp_replicated = None
+    conn.tp_size = 1
     conn._staging_slots = mc.SlotPool()
     return mc, conn
+
+
+class _FakeFence:
+    """A compute-stream event that completes after `pending` polls."""
+
+    def __init__(self, log, name, pending=2):
+        self.log, self.name, self.pending = log, name, pending
+        self.recorded_on = None
+
+    def record(self, stream):
+        self.recorded_on = stream
+        self.log.append(("record", self.name))
+
+    def query(self):
+        self.log.append(("query", self.name))
+        if self.pending:
+            self.pending -= 1
+            return False
+        return True
+
+
+def _no_device_sync(mc, monkeypatch):
+    def refuse(*_):
+        raise AssertionError("a fenced write request must not synchronize the device")
+
+    monkeypatch.setattr(mc.torch.cuda, "synchronize", refuse)
+    monkeypatch.setattr(mc, "WRITE_FENCE_POLL_S", 0.0)
+
+
+def test_fenced_write_requests_wait_for_their_event_not_the_device(monkeypatch):
+    """The decode stall: a whole-device synchronize on the write-request thread
+    waits for the device to go idle and holds up the runner's next launch. A
+    fenced batch polls its compute-stream events instead, then posts in order."""
+    mc, conn = _queue_only_consumer()
+    _no_device_sync(mc, monkeypatch)
+    log = []
+    conn._send_on_socket = lambda addr, parts: log.append(("send", parts[0]))
+    a, b = _FakeFence(log, "a"), _FakeFence(log, "b", pending=1)
+    conn._enqueue_write_requests([("tcp://p:1", [b"r0"]), ("tcp://p:1", [b"r1"])], a)
+    conn._enqueue_write_requests([("tcp://p:1", [b"r2"])], b)
+    assert conn._post_queued_write_requests()
+    sends = [x for x in log if x[0] == "send"]
+    assert sends == [("send", b"r0"), ("send", b"r1"), ("send", b"r2")]
+    # Nothing goes out before both events report done.
+    first_send = log.index(("send", b"r0"))
+    assert log[:first_send].count(("query", "a")) == 3
+    assert log[:first_send].count(("query", "b")) == 2
+    assert conn._write_fences == []
+
+
+def test_a_batch_with_an_unfenced_request_synchronizes_the_device(monkeypatch):
+    """Any request queued without an event (fence off when it was queued)
+    keeps the old guarantee for the whole batch."""
+    mc, conn = _queue_only_consumer()
+    log = []
+    monkeypatch.setattr(mc.torch.cuda, "synchronize", lambda *a: log.append("sync"))
+    conn._send_on_socket = lambda addr, parts: log.append(parts[0])
+    conn._enqueue_write_requests([("tcp://p:1", [b"r0"])], _FakeFence(log, "a", 0))
+    conn._enqueue_write_requests([("tcp://p:1", [b"r1"])], None)
+    assert conn._post_queued_write_requests()
+    assert log == ["sync", b"r0", b"r1"]
+
+
+def test_close_while_waiting_on_a_fence_posts_nothing(monkeypatch):
+    mc, conn = _queue_only_consumer()
+    _no_device_sync(mc, monkeypatch)
+    sent = []
+    conn._send_on_socket = lambda addr, parts: sent.append(parts)
+
+    class NeverDone:
+        def query(self):
+            conn.close()  # teardown lands while the worker polls
+            return False
+
+    conn._enqueue_write_requests([("tcp://p:1", [b"r0"])], NeverDone())
+    assert not conn._post_queued_write_requests()
+    assert sent == [] and conn._write_queue == [] and conn._write_fences == []
+
+
+def test_close_during_the_last_fence_query_skips_producer_verification(
+    monkeypatch,
+):
+    """`close()` lands while the final `query()` is in flight and that query
+    reports the event done: the worker must still stop, not go on to verify
+    the producer (a MSG_GET_META round trip of up to 10 s) during teardown."""
+    mc, conn = _queue_only_consumer()
+    _no_device_sync(mc, monkeypatch)
+    sent, verified = [], []
+    conn._send_on_socket = lambda addr, parts: sent.append(parts)
+    conn._verify_producer = verified.append
+
+    class DoneAsClosed:
+        def query(self):
+            conn.close()
+            return True
+
+    conn._enqueue_write_requests([("tcp://p:1", [b"r0"])], DoneAsClosed())
+    assert not conn._post_queued_write_requests()
+    assert verified == [] and sent == []
+
+
+def test_record_write_fence_uses_the_runner_threads_current_stream(monkeypatch):
+    mc, conn = _queue_only_consumer()
+    log = []
+    stream = object()
+    monkeypatch.setattr(mc.torch.cuda, "Event", lambda: _FakeFence(log, "e"))
+    monkeypatch.setattr(mc.torch.cuda, "current_stream", lambda device=None: stream)
+    monkeypatch.setenv("ATOM_PD_WRITE_EVENT_FENCE", "1")
+    fence = conn._record_write_fence()
+    assert isinstance(fence, _FakeFence) and fence.recorded_on is stream
+    monkeypatch.setenv("ATOM_PD_WRITE_EVENT_FENCE", "0")
+    assert conn._record_write_fence() is None
 
 
 def test_one_synchronize_posts_every_request_queued_before_it(monkeypatch):
@@ -880,6 +1099,92 @@ def test_consumer_refuses_a_producer_with_other_slot_sizes(monkeypatch):
     assert sent == [[b"r0"], [b"r1"]]
     assert sock.send_multipart.call_count == 2
 
+    # A TP4 consumer of a head-split slot takes a quarter of a TP1 producer's.
+    sock.recv_multipart.return_value = [
+        b"",
+        mc.msgspec.msgpack.encode(
+            mc.MooncakeAgentMetadata(
+                engine_id="p",
+                rpc_port=1,
+                has_slot_regions=True,
+                slot_bps=[8192],
+                tp_size=1,
+            )
+        ),
+    ]
+    _, conn3 = _queue_only_consumer()
+    conn3.__dict__.update(
+        _has_slot_regions=True,
+        _slot_regions=[(0, 2048)],
+        _slot_region_tp_segments=[(2048,)],
+        _slot_region_tp_replicated=[False],
+        tp_size=4,
+        _decoder=conn._decoder,
+        zmq_context=conn.zmq_context,
+        _send_on_socket=lambda addr, parts: sent.append(parts),
+    )
+    conn3._enqueue_write_requests([("tcp://p:1", [b"r2"])])
+    assert conn3._post_queued_write_requests()
+    assert sent[-1] == [b"r2"]
+
+    # From a TP2 producer the split slot is refused before any write: receives
+    # pair ranks round robin, which matches a split slot's owner only at TP1.
+    sock.recv_multipart.return_value = [
+        b"",
+        mc.msgspec.msgpack.encode(
+            mc.MooncakeAgentMetadata(
+                engine_id="p",
+                rpc_port=1,
+                has_slot_regions=True,
+                slot_bps=[4096],
+                tp_size=2,
+            )
+        ),
+    ]
+    _, conn4 = _queue_only_consumer()
+    conn4.__dict__.update(
+        _has_slot_regions=True,
+        _slot_regions=[(0, 2048)],
+        _slot_region_tp_segments=[(2048,)],
+        _slot_region_tp_replicated=[False],
+        tp_size=4,
+        _decoder=conn._decoder,
+        zmq_context=conn.zmq_context,
+        _send_on_socket=lambda addr, parts: sent.append(parts),
+    )
+    conn4._enqueue_write_requests([("tcp://p:1", [b"r3"])])
+    assert not conn4._post_queued_write_requests()
+    assert sent[-1] == [b"r2"]
+    assert "only from a TP1 producer" in str(conn4._write_request_error)
+
+    # A PP-stage producer, whose region count differs, is refused alike.
+    sock.recv_multipart.return_value = [
+        b"",
+        mc.msgspec.msgpack.encode(
+            mc.MooncakeAgentMetadata(
+                engine_id="p",
+                rpc_port=1,
+                has_slot_regions=True,
+                slot_bps=[4096, 4096],
+                tp_size=2,
+            )
+        ),
+    ]
+    _, conn5 = _queue_only_consumer()
+    conn5.__dict__.update(
+        {k: conn4.__dict__[k] for k in ("_has_slot_regions", "_slot_regions")},
+        _slot_region_tp_segments=[(2048,)],
+        _slot_region_tp_replicated=[False],
+        tp_size=4,
+        _decoder=conn._decoder,
+        zmq_context=conn.zmq_context,
+        _send_on_socket=lambda addr, parts: sent.append(parts),
+    )
+    conn5._enqueue_write_requests([("tcp://p:1", [b"r4"])])
+    assert not conn5._post_queued_write_requests()
+    assert sent[-1] == [b"r2"]
+    assert "only from a TP1 producer" in str(conn5._write_request_error)
+
 
 def test_mooncake_tcp_disables_rdma_device_even_when_configured():
     assert mooncake_hca.ib_device_filter("tcp", "rdma0", None) == ""
@@ -887,9 +1192,15 @@ def test_mooncake_tcp_disables_rdma_device_even_when_configured():
 
 
 def test_mooncake_tcp_forces_transfer_engine_transport(monkeypatch):
+    """Only while the TCP engine initializes: an engine the process builds
+    later with its own transport (a Mooncake store, a rail engine) is not
+    forced to TCP."""
     monkeypatch.delenv("MC_FORCE_TCP", raising=False)
-    mooncake_hca.configure_transport(" TCP ")
-    assert os.environ["MC_FORCE_TCP"] == "true"
+    with mooncake_hca.transfer_engine_env(" TCP "):
+        assert os.environ["MC_FORCE_TCP"] == "true"
+    assert "MC_FORCE_TCP" not in os.environ
+    with mooncake_hca.transfer_engine_env("rdma"):
+        assert "MC_FORCE_TCP" not in os.environ
 
 
 def test_mooncake_rdma_preserves_explicit_device():
@@ -1171,6 +1482,7 @@ def _make_connector(**overrides):
     conn._received_handoffs = {}
     conn._pending_recv_stages = {}
     conn._pending_recv_failed = set()
+    conn._pending_recv_started_writes = set()
     conn._pending_recv_nonce = {}
     conn._pending_recv_acks = {}
     conn._pending_recv_stall_watch = {}
@@ -1203,7 +1515,7 @@ def _make_transfer_connector(prefill_data, captured):
     conn.done_sending = set()
     conn._wait_for_prefill_data = lambda _transfer_id: dict(prefill_data)
     conn._execute_block_slot_transfer = (
-        lambda request, target, src, dst, data, req_id, *, engine=None: captured.append(
+        lambda request, target, src, dst, data, req_id, *, engine=None, **_: captured.append(
             (request, target, src, dst, data, req_id, engine)
         )
         or True
@@ -1300,6 +1612,94 @@ def test_slot_transfer_refuses_only_a_sharded_producer_of_another_dcp(
 
     assert len(captured) == int(sent)
     assert ("does not support asymmetric DCP" in caplog.text) != sent
+
+
+def _decode_holds(monkeypatch, send_write_done):
+    """Feed the producer's one failure write-done to a decode; whether it holds."""
+    mc = pytest.importorskip(
+        "atom.kv_transfer.disaggregation.mooncake.mooncake_connector"
+    )
+    monkeypatch.setenv("ATOM_PD_FAILED_WRITE_HOLD_S", "60")
+    (call,) = send_write_done.call_args_list
+    assert call.kwargs["success"] is False
+    decode = _make_connector(_staging_slots=mc.SlotPool(), _landing=None)
+    decode._pending_recv_expected["r1"] = 1
+    decode._pending_recv.add("r1")
+    started_writes = call.kwargs["started_writes"]
+    assert decode._record_write_done(
+        "r1", 0, 0, 0, success=False, started_writes=started_writes
+    )
+    assert len(decode.failed_recving) + len(decode._held_failures) == 1
+    return "r1" in decode._held_failures
+
+
+def _slot_write(conn, ret):
+    """Make the slot transfer one real ``_rdma_write`` on an engine returning ``ret``."""
+    engine = MagicMock()
+    engine.batch_transfer_sync_write.return_value = ret
+    conn._execute_block_slot_transfer = (
+        lambda request, target, *_args, **_kwargs: conn._rdma_write(
+            target,
+            [1],
+            [2],
+            [4],
+            request["request_id"],
+            "test",
+            engine=engine,
+            deadline=request.get("_deadline"),
+        )
+    )
+    return engine
+
+
+def _asymmetric_dcp(conn, request):
+    conn.pp_size, conn.dcp_size = 2, 2
+    request.update(src_block_ids=[3, 4, 5, 6], consumer_dcp_size=4)
+
+
+_PRE_WRITE_FAILURES = {
+    "missing-final-slot": lambda conn, request: request.update(src_slot_index=-1),
+    "prefill-data-timeout": lambda conn, request: setattr(
+        conn, "_wait_for_prefill_data", lambda _transfer_id: None
+    ),
+    "pp-missing-src-blocks": lambda conn, request: setattr(conn, "pp_size", 2),
+    "block-count-mismatch": lambda conn, request: request.update(dst_block_ids=[9, 10]),
+    "asymmetric-dcp": _asymmetric_dcp,
+    "deadline-before-post": lambda conn, request: request.update(_deadline=0),
+}
+
+
+@pytest.mark.parametrize("case", list(_PRE_WRITE_FAILURES))
+def test_a_transfer_failing_before_any_write_skips_the_hold(monkeypatch, case):
+    conn = _make_transfer_connector(
+        {"block_ids": [3], "slot_index": 3, "swa_block_ids": [3]}, []
+    )
+    conn._send_write_done = MagicMock()
+    # An earlier transfer on this worker posted a write and failed.
+    _slot_write(conn, -1)
+    conn._execute_transfer(_stateful_write_request())
+    conn._send_write_done.reset_mock()
+    engine = _slot_write(conn, 0)
+    request = _stateful_write_request()
+    _PRE_WRITE_FAILURES[case](conn, request)
+
+    conn._execute_transfer(request)
+
+    engine.batch_transfer_sync_write.assert_not_called()
+    assert not _decode_holds(monkeypatch, conn._send_write_done)
+
+
+def test_a_transfer_failing_after_a_posted_write_keeps_the_hold(monkeypatch):
+    conn = _make_transfer_connector(
+        {"block_ids": [3], "slot_index": 3, "swa_block_ids": [3]}, []
+    )
+    conn._send_write_done = MagicMock()
+    engine = _slot_write(conn, -1)
+
+    conn._execute_transfer(_stateful_write_request())
+
+    engine.batch_transfer_sync_write.assert_called_once()
+    assert _decode_holds(monkeypatch, conn._send_write_done)
 
 
 def test_write_done_correct_nonce_accepted():
@@ -1460,6 +1860,30 @@ def test_a_rank_that_never_acknowledged_keeps_the_receive_open():
     assert conn.failed_recving == set()
 
 
+def test_an_expired_receive_keeps_the_hold_though_no_reported_rank_wrote(
+    monkeypatch,
+):
+    """Its silent rank acknowledged it, so that rank may still be writing."""
+    mc = pytest.importorskip(
+        "atom.kv_transfer.disaggregation.mooncake.mooncake_connector"
+    )
+    monkeypatch.setenv("ATOM_PD_FAILED_WRITE_HOLD_S", "60")
+    conn = _make_connector(_staging_slots=mc.SlotPool(), _landing=None)
+    conn._pending_recv_expected["r1"] = 2
+    conn._pending_recv.add("r1")
+    assert not conn._record_write_done(
+        "r1", 1, 0, 0, success=False, started_writes=False
+    )
+    conn._record_write_ack(
+        {"request_id": "r1", "pp_rank": 0, "tp_rank": 0, "write_window_s": 60}
+    )
+    conn._pending_recv_acks["r1"][(0, 0)] = time.monotonic() - 1
+    conn._expire_pending_recvs()
+    assert set(conn._held_failures) == {"r1"}
+    conn._report_held_failures()
+    assert conn.failed_recving == set() and "r1" in conn._pending_recv
+
+
 @pytest.mark.parametrize("window", [None, -1, 0, float("inf"), True, "60"])
 def test_an_ack_without_a_usable_window_starts_no_deadline(window):
     pytest.importorskip("atom.kv_transfer.disaggregation.mooncake.mooncake_connector")
@@ -1568,7 +1992,7 @@ def test_a_stalled_receive_is_logged_once(monkeypatch, caplog, acked):
         conn._expire_pending_recvs()
     (record,) = [r for r in caplog.records if "has waited" in r.getMessage()]
     assert "1 of 2 reported" in record.getMessage()
-    assert ("never acknowledged" in record.getMessage()) == (not acked)
+    assert ("not started sending" in record.getMessage()) == (not acked)
     assert record.levelno == (logging.WARNING if acked else logging.ERROR)
     assert conn.failed_recving == set()
 
@@ -1642,17 +2066,7 @@ def _fake_batch(req_ids, meta, *, pp_completion_ack=False):
 
 
 def _pp_engine_core_cls():
-    # The aiter stubs above shadow the real package; fill in the submodules the
-    # engine-core import chain reaches for.
-    for name, attrs in (
-        ("aiter.dist.shm_broadcast", ("MessageQueue",)),
-        ("aiter.ops.communication", ("set_custom_all_reduce",)),
-    ):
-        if name not in sys.modules:
-            mod = types.ModuleType(name)
-            for attr in attrs:
-                setattr(mod, attr, MagicMock())
-            sys.modules[name] = mod
+    # Against the test's AITER stand-ins (`_aiter_stand_ins`).
     from atom.model_engine.pp_engine_core import PPEngineCoreProc
 
     return PPEngineCoreProc
@@ -1666,6 +2080,7 @@ def _fake_head(batch, *, launches=1, pp_size=4, pp_max_inflight=4):
         _defer_prefix_hash=False,
         pp_size=pp_size,
         pp_max_inflight=pp_max_inflight,
+        _stages_push_load_terminals=False,
         kv_transfer_enabled=True,
         output_queue=MagicMock(),
         runner_mgr=MagicMock(),
@@ -1911,6 +2326,7 @@ def _head_for_batch(batch, *, dynamic_chunking_active=False):
         _defer_prefix_hash=False,
         pp_size=2,
         pp_max_inflight=2,
+        _stages_push_load_terminals=False,
         kv_transfer_enabled=False,
         output_queue=MagicMock(),
         runner_mgr=MagicMock(),
@@ -2651,7 +3067,7 @@ def test_concurrent_pd_requests_keep_their_selected_engine(has_slot_data, matche
         conn._rail_pool = SimpleNamespace(get=engines.__getitem__)
     barrier = threading.Barrier(2)
 
-    def transfer(data, target, *_args, engine=None):
+    def transfer(data, target, *_args, engine=None, **_):
         # Both selections must finish before either write. Mutating the
         # connector's shared engine here would send a request on the wrong rail.
         barrier.wait(timeout=10)
@@ -2768,3 +3184,42 @@ def test_staged_index_write_preserves_selected_engine(monkeypatch):
     )
     staging_stream.synchronize.assert_called_once()
     conn._index_staging_slots.release.assert_called_once_with(3)
+
+
+def test_mooncake_refuses_per_request_state_it_cannot_move():
+    """GDN/KDA state moves only through slot regions: a model whose backend
+    publishes none is refused at registration, before any receive."""
+    mc = pytest.importorskip(
+        "atom.kv_transfer.disaggregation.mooncake.mooncake_connector"
+    )
+    from atom.kv_transfer.disaggregation.types import (
+        KVTransferRegion,
+        KVTransferTensors,
+        PageRegion,
+    )
+
+    pages = [PageRegion(KVTransferRegion(1 << 20, 64, 16))]
+    transfer = KVTransferTensors(pages=pages, slot_regions=[], num_slots=0)
+    conn = object.__new__(mc.MooncakeConnector)
+    state = SimpleNamespace(per_request_state=True)
+    with pytest.raises(NotImplementedError, match="moriio"):
+        conn.register_kv_caches({"gdn": state}, transfer_tensors=transfer)
+
+
+def test_a_tp1_producer_slot_is_the_head_split_regions_k_times_wider():
+    mc = pytest.importorskip(
+        "atom.kv_transfer.disaggregation.mooncake.mooncake_connector"
+    )
+    mine = [1146880, 1146880, 64]
+    segments = [(32768,) * 35, (32768,) * 35, (64,)]
+    replicated = [False, False, True]
+    assert mc.producer_slot_bps(mine, segments, replicated, 4, 1) == [
+        4587520,
+        4587520,
+        64,
+    ]
+    assert mc.producer_slot_bps(mine, segments, replicated, 4, 4) == mine
+    assert mc.producer_slot_bps(mine, None, None, 4, 1) == mine
+    # A producer that predates the field publishes no TP: read as equal.
+    assert mc.MooncakeAgentMetadata(engine_id="p", rpc_port=1).tp_size is None
+    assert mc.producer_slot_bps(mine, segments, replicated, 4, None) == mine

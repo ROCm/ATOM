@@ -86,26 +86,17 @@ use crate::{
     kv_index::PrefixMatchProvider,
 };
 
-/// Prefill and decode workers hold entirely different cache state for the same
-/// model: P owns the prompt prefix, D owns the generated suffix. Sharing one
-/// radix tree between them makes a P hit look like a D hit and routes on
-/// fiction, so each pool gets its own tree. Mirrors SGLang Model Gateway.
-fn pool_tag(worker_type: &WorkerType) -> &'static str {
-    match worker_type {
-        WorkerType::Regular => "regular",
-        WorkerType::Prefill { .. } => "prefill",
-        WorkerType::Decode => "decode",
-        WorkerType::Encode => "encode",
-    }
-}
-
 fn make_tree_key(pool: &str, model: &str) -> String {
     format!("{}::{}", pool, model)
 }
 
+/// Prefill and decode workers hold entirely different cache state for the same
+/// model: P owns the prompt prefix, D owns the generated suffix. Sharing one
+/// radix tree between them makes a P hit look like a D hit and routes on
+/// fiction, so each pool gets its own tree. Mirrors SGLang Model Gateway.
 fn tree_key_for_worker(worker: &dyn Worker) -> String {
     make_tree_key(
-        pool_tag(worker.worker_type()),
+        worker.worker_type().as_str(),
         normalize_model_key(worker.model_id()),
     )
 }
@@ -246,10 +237,7 @@ impl CacheAwarePolicy {
         // This URL-only API has no WorkerType, so it seeds the regular pool.
         // It must still use the namespaced key: a raw model_id would build a
         // tree that select_worker never looks up, silently disabling affinity.
-        let tree_key = make_tree_key(
-            pool_tag(&WorkerType::Regular),
-            normalize_model_key(model_id),
-        );
+        let tree_key = make_tree_key(WorkerType::Regular.as_str(), normalize_model_key(model_id));
         let tree = self
             .trees
             .entry(tree_key)

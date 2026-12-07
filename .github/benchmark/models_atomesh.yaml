@@ -1134,8 +1134,6 @@ models:
               LMCACHE_NUMA_MODE: auto
               ATOM_NUMA_BIND: "1"
               ATOM_NUMA_NODE: "0,0,0,0,1,1,1,1"
-              # Auto-binding off so the explicit ATOM_NUMA_NODE map is what takes effect.
-              ATOM_AUTO_NUMA_BIND: "0"
               OFFLOAD_PROFILE: "1"
               OFFLOAD_GPU_STAGING_CHUNKS: "32"
               PREFILL_KV_TRANSFER_CONFIG: >-
@@ -1325,7 +1323,6 @@ models:
               LMCACHE_NUMA_MODE: auto
               ATOM_NUMA_BIND: "1"
               ATOM_NUMA_NODE: "0,0,0,0,1,1,1,1"
-              ATOM_AUTO_NUMA_BIND: "0"
               OFFLOAD_PROFILE: "1"
               OFFLOAD_GPU_STAGING_CHUNKS: "32"
               # AgentX throughput band (CONC 16 up): with prefill and decode on

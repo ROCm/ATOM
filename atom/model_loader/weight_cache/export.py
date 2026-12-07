@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026 ATOM Project Contributors
 """What the daemon serves: the model state loading produced, found by
 diffing the model before and after loading, exported as CUDA IPC handles and
 applied to a client's meta-built model."""
@@ -443,9 +444,13 @@ def process_snapshot(config=None) -> dict:
 
 def process_export(states: list[dict]) -> dict:
     """What loading changed outside the model, as changes a client applies:
-    module globals and class attributes by value, and environment variables.
-    ``states``: process_snapshot before and after each load. A module a load
-    imported is left out: importing it again builds it again."""
+    module globals and class attributes by value. ``states``:
+    process_snapshot before and after each load. A module a load imported is
+    left out: importing it again builds it again. An environment variable the
+    load changed (a kernel library's lazy import may set one) makes the load
+    unshippable: a client may write its environment only at its entrypoint
+    (``atom.process_env``), not in the middle of loading, so it loads
+    from disk instead."""
     changed, env = set(), set()
     for before, after in zip(states[::2], states[1::2]):
         s0, s1 = before["state"], after["state"]
@@ -458,7 +463,11 @@ def process_export(states: list[dict]) -> dict:
         e0, e1 = before["env"], after["env"]
         env.update(k for k in set(e0) | set(e1) if e0.get(k) != e1.get(k))
     ex = _Exporter()
-    changes, unshippable = [], []
+    changes = []
+    unshippable = [
+        f"environment variable {name}: changed during load, a server cannot replay it"
+        for name in sorted(env)
+    ]
     for key in sorted(changed, key=str):
         kind, module, *rest = key
         where = f"{module}:{'.'.join(rest)}"
@@ -481,7 +490,6 @@ def process_export(states: list[dict]) -> dict:
             )
     return {
         "changes": changes,
-        "env": {k: os.environ.get(k) for k in sorted(env)},
         "views": ex.views,
         "host": ex.host,
         "unshippable": unshippable + ex.unshippable(),
@@ -563,11 +571,6 @@ def apply_process(export: dict, device: torch.device) -> int:
             (old.extend if isinstance(new, list) else old.update)(new)
         else:
             setattr(owner, rest[-1], new)
-    for k, v in export["env"].items():
-        if v is None:
-            os.environ.pop(k, None)
-        else:
-            os.environ[k] = v
     return mapped
 
 
@@ -626,6 +629,21 @@ def _leftover_meta(model: nn.Module) -> list[str]:
     for path, _, _, k, v in _entries(model):
         check(f"{path}.{k}", v)
     return left
+
+
+def run_post_load_hooks(model: nn.Module) -> int:
+    """Each module's ``post_load()``, once its weights are final, in the serving
+    process only: after a checkpoint load (``ModelRunner._build_and_load_model``)
+    and after a weight-cache hit (the client), which never re-runs
+    ``process_weights_after_loading``. Never inside the daemon's load: its
+    process changes would be exported to every client."""
+    n = 0
+    # children first: a parent's hook sees what its children's hooks decided
+    for mod in reversed(list(model.modules())):
+        if callable(getattr(type(mod), "post_load", None)):
+            mod.post_load()
+            n += 1
+    return n
 
 
 def _run_prepare_finalize(model: nn.Module) -> int:

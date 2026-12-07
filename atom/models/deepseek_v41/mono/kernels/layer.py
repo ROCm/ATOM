@@ -33,7 +33,11 @@ settled residual (layer 0, an Engram layer): the consumer layers, and the
 index-only layers (K1's index query, K2a's scorer). Token parallel (``tok_par``) as K1's and K2's: the seams on a
 rank's own tokens, the other ranks' window rows into ``kvrow`` and their KRDY
 from KG (``attn_pre.ring_row_from``), the normed rows gathered for the MoE
-(``layer_post.gather_x``); the residual is then not column-sharded.
+(``layer_post.gather_x``); the residual is then not column-sharded. DP
+attention as its K2 launch's (``layer_post.group_views`` /
+``attention_normed`` / ``moe_handoff``): K1 and K2a this rank's alone, the
+MoE every rank's rows, or the original path's after the launch
+(``experts_mega``).
 """
 
 from dataclasses import dataclass, replace
@@ -48,7 +52,7 @@ from atom.models.deepseek_v41.mono.kernels import attn_post as k2a
 from atom.models.deepseek_v41.mono.kernels import attn_pre as k1
 from atom.models.deepseek_v41.mono.kernels import compress as cp
 from atom.models.deepseek_v41.mono.kernels import layer_post as k2
-from atom.models.deepseek_v41.mono.kernels import moe as k2b
+from atom.models.deepseek_v41.mono.kernels import mla_rowgroup_stage
 from atom.models.deepseek_v41.mono.kernels.attn_post import (
     attn_post_args,
     attn_post_context,
@@ -70,9 +74,12 @@ from atom.models.deepseek_v41.mono.kernels.dims import HIDDEN, Dims
 from atom.models.deepseek_v41.mono.kernels.index_query import IQ_GROUPS, iq_in_place
 from atom.models.deepseek_v41.mono.kernels.layer_post import (
     LayerPostBuild,
-    gather_x,
-    publish_x,
-    publish_x_tok_par,
+    attention_normed,
+    bind_collapse_out,
+    bind_pad_row,
+    group_views,
+    half_layouts,
+    moe_handoff,
     seam_dot_norm,
 )
 from atom.models.deepseek_v41.mono.kernels.moe import (
@@ -82,14 +89,30 @@ from atom.models.deepseek_v41.mono.kernels.moe import (
     run_moe,
 )
 from atom.models.deepseek_v41.mono.kernels.moe_shape import route_shape
+from atom.models.deepseek_v41.mono.kernels.peer_layout import (
+    MOE_TAG0,
+    POST_TAG0,
+    peer_layout,
+    step_epoch,
+)
 from atom.models.deepseek_v41.mono.sources import SOURCES
-from atom.mono.device.ops import CM_DEV, kernel_symbol, launcher, rsrc
-from atom.mono.device.ranks import peer_bases
-from atom.mono.device.stamps import stamp_begin, stamp_flush
+from atom.mono.device.code_warm import warm_code
+from atom.mono.device.ops import (
+    CM_DEV,
+    kernel_symbol,
+    launcher,
+    own_kernarg_s32,
+    own_kernarg_s64,
+    rsrc,
+    traced,
+    uniform,
+)
+from atom.mono.device.stamps import stamp, stamp_begin, stamp_flush
 from atom.mono.plan.build_key import key_tuple
-from atom.mono.plan.execution import BLOCKS, THREADS
+from atom.mono.plan.execution import BLOCKS, THREADS, WAVES
 from atom.mono.plan.layout import pair_layout
 from atom.mono.runtime.abi import KernelAbi
+from atom.mono.runtime.kernels import builds
 
 _CURRENT_STREAM = fx.Stream(None)
 
@@ -98,6 +121,24 @@ TL_STAGES = k1.TL_STAGES + k2.TL_STAGES
 TL_POINTS = 1 + len(TL_STAGES)
 # K1's hand-over flags (module docstring), in its scratch past K2's regions
 FLAGS = ("sdone", "gdone", "krdy", "qp", "iqdone")
+
+# A layer's code meets its I-cache misses in an L2 a whole layer of weights has
+# streamed through since its last launch: an index layer's (296 .. 308 KB at
+# s6, once a step) and, as measured, an ordinary layer's (~100 KB, launched
+# every layer) too. At entry one wave of each of the last 8 CTAs (one an XCD)
+# reads it into its XCD's L2 (``warm_code``, from its pc up to CODE_WARM_SPAN
+# bytes, clamped at the code's end) and waits for it there: those CTAs hold no
+# slice, gate (block) or seam norm task, their first wait the normed rows'
+# (wqkv_a, a compressor's projection). Every layer build
+CODE_WARM_SPAN = 320 * 1024
+CODE_WARM_CTA0 = BLOCKS - 8
+CODE_WARM_WAVE = WAVES - 1
+
+
+@traced
+def warm_layer_code(tid, bid):
+    if (bid >= CODE_WARM_CTA0) & (uniform(tid // 64) == CODE_WARM_WAVE):
+        warm_code(tid % 64, CODE_WARM_SPAN)
 
 
 @dataclass(frozen=True)
@@ -143,7 +184,7 @@ class LayerBuild:
         assert pre.feeds_index == (
             post.index_bound_max > 0
         ), "K1's index query for K2a's"
-        assert pre.tok_par == post.tok_par and post.dp_ranks == 1
+        assert pre.tok_par == post.tok_par
         assert pre.kv_fp8 == post.kv_fp8, "one pool's rows"
         assert pre.shard == post.shard, "both seams sharded or neither"
 
@@ -162,7 +203,7 @@ COMPRESS_ARGS = tuple(
 )
 ABI = KernelAbi(
     (*_K1, *_K2, "kvrow", *COMPRESS_ARGS, "scratch", "numa_word", "sym", "peers",
-     "rank", "layer", "post_layer", "moe_layer", "tl")
+     "rank", "layer", "tl")
 )  # fmt: skip
 
 
@@ -236,36 +277,58 @@ def scratch_bytes(key: LayerBuild) -> int:
     return max(o + n for layout in scratch_layouts(key) for o, n in layout.values())
 
 
+@builds(LayerBuild, ABI)
 def build_layer(key: LayerBuild):
     pre, post = key.pre, key.post
     s, timeline = pre.tokens, pre.timeline
     key_a, key_b = post.halves()
     rs = route_shape(key_b)
     layout_1, layout = scratch_layouts(key)
-    layout_a = {n: layout[n] for n in k2a.scratch_layout(key_a)}
-    layout_b = {n: layout[n] for n in (*k2b.scratch_layout(key_b), "xrdy")}
+    layout_a, layout_b = half_layouts(post, layout)
+    peer = peer_layout(post.peer)
     keyed = key_tuple(key, SOURCES)
-    members_1 = attn_pre_smem(pre)
+    members_1 = attn_pre_smem(pre, fused=True)
     members_a = attn_post_smem(
-        s, False, post.index_bound_max, Dims(post.tp), post.kv_fp8
-    )
+        s, post.index_bound_max, Dims(post.tp), post.kv_fp8, post.attn_mla_rowgroup,
+    )  # fmt: skip
     members = dict(members_1)
     members.update(members_a)
-    members["moe"] = moe_smem(s, rs, False)
+    members["moe"] = moe_smem(post.moe_tokens, rs)
     comp = key.compress
     if comp is not None:
         members["cp"] = compress_smem(comp)
     Parts = lds_union("LayerLds", members)
+    # the seam norm's CTAs end before WQKV0 or at NORM0 + its rows
+    norm_rows = s // pre.tp if pre.tok_par else s
+    assert max(k1.NORM0 + norm_rows, k1.WQKV0) <= CODE_WARM_CTA0
 
     @fx.struct
     class Stamps:
         tls: fx.Array[fx.Int64, TL_POINTS if timeline else 1, 16]
 
+    # the symbol's marks of the options a build may leave off
+    marks = {}
+    if post.attn_mla_rowgroup:
+        marks["mr"] = 1
+    if post.ep > 1:
+        marks["ep"] = post.ep
+    if post.moe_tp > 1:
+        marks["mtp"] = post.moe_tp
+    if post.experts_mega:
+        marks["mg"] = 1
+    if not pre.fold:
+        # a settled residual's seam (layer 0, an Engram layer) is other code
+        marks["f"] = 0
+    if post.collapse_out:
+        marks["co"] = 1
+    if pre.tap_plane >= 0:
+        # a tap layer's TAPG plane is code (``AttnPreBuild.tap_plane``)
+        marks["tg"] = pre.tap_plane
     name = kernel_symbol(
         "v41_layer", s=s, a=int(pre.aux), tl=int(timeline),
         ix=int(post.index_bound_max > 0), i4=int(post.index_fp4),
         im=int(post.index_mfma), kv8=int(post.kv_fp8), tpar=int(pre.tok_par),
-        sh=int(pre.shard), e=int(pre.embed_in), c=key.compress_ratio,
+        sh=int(pre.shard), e=int(pre.embed_in), c=key.compress_ratio, **marks,
     )  # fmt: skip
 
     @flyc.kernel(name=name, known_block_size=[THREADS, 1, 1])
@@ -307,15 +370,26 @@ def build_layer(key: LayerBuild):
         c_table_stride: Int32, c_per_page: Int32, c_wk: Int64, c_k_norm_w: Int64,
         c_ivals: Int64, c_iscales: Int64, c_latent: Int64, c_keys: Int64,
         scratch: Int64, numa_word: Int64, sym: Int64, peers: Int64, rank: Int32,
-        layer: Int32, post_layer: Int32, moe_layer: Int32, tl: Int64,
+        layer: Int32, tl: Int64,
     ):  # fmt: skip
         tid = fx.thread_idx.x
         bid = fx.block_idx.x
+        warm_layer_code(tid, bid)
         alloc = fx.SharedAllocator()
         tls = alloc.allocate(Stamps).peek().tls.ptr
         smem = alloc.allocate(Parts)
         lds = {n: getattr(smem, n).peek() for n in members}
-        bases = peer_bases(peers, rs.dims.ranks)
+        # the kernarg tail's late-read scalars each a value of its own
+        # (``ops.own_kernarg_s64``): no merged kernarg tuple held across the kernel
+        scratch = own_kernarg_s64(scratch)
+        sym, peers, numa_word = (
+            own_kernarg_s64(sym),
+            own_kernarg_s64(peers),
+            own_kernarg_s64(numa_word),
+        )
+        rank, layer = own_kernarg_s32(rank), own_kernarg_s32(layer)
+        (bases_a, rank_a, _), (bases, rank_b, _) = group_views(post, peers, sym, rank)
+        normed_a = attention_normed(post, rank, normed)
         args_1 = attn_pre_args(
             k1_res_in, k1_pend, k1_post_in, k1_comb_in, k1_pre_in, k1_hc_fn,
             k1_hc_scale, k1_hc_base, k1_attn_w, k1_wqkv, k1_wqkv_s, k1_qn_w, k1_kvn_w,
@@ -333,7 +407,7 @@ def build_layer(key: LayerBuild):
             rows_per_page, page_rows, main_off, ring_off, ring_slots, sink, qk_scale,
             pos, cos, sin, woa, woa_s, wob, wob_s, res_in, post_in, comb_in, pre_in,
             hc_fn, hc_scale, hc_base, ffn_w, res_out, post_out, comb_out, pre_out,
-            normed,
+            normed_a,
         )  # fmt: skip
         args_a["kvrow"] = kvrow
         args_b = moe_args(
@@ -341,24 +415,24 @@ def build_layer(key: LayerBuild):
             queue_words,
         )  # fmt: skip
         args_1["numa_word"] = args_a["numa_word"] = args_b["numa_word"] = numa_word
-        mb_1 = mailbox(layer, scratch, pre.diag_off, layout_1)
+        epoch = step_epoch(sym)
+        mb_1 = mailbox(layer, scratch, pre.diag_off, layout_1, epoch)
         c1, co1 = attn_pre_context(
-            pre, lds, mb_1, layout_1, scratch, args_1, rank, sym, peers
+            pre, lds, mb_1, layout_1, scratch, args_1, rank, sym, peers, fused=True
         )
-        # the own-rows view too (token parallel: a copy of ``c1``)
-        c1["fused"] = co1["fused"] = True
         if const_expr(comp is not None):
             # the compressor reads K1's normed rows in this launch
             c1["normed_cm"] = co1["normed_cm"] = CM_DEV
         ca = attn_post_context(
-            key_a, s, lds, mailbox(post_layer, scratch, post.diag_off, layout),
-            bases, layout_a, scratch, args_a, rank, sym,
+            key_a, s, lds,
+            mailbox(layer + POST_TAG0, scratch, post.diag_off, layout, epoch),
+            bases_a, peer, layout_a, scratch, args_a, rank_a, sym,
         )  # fmt: skip
         ca["normed_cm"] = CM_DEV
         ca["fused"] = True
         # seam F sharded as seam A (``attn_pre_context`` from ``pre.shard``)
         if const_expr(pre.shard):
-            shard_seam(ca, ca["peer"], bases, sym, pre.tp, "pmixgf")
+            shard_seam(ca, peer, bases_a, sym, "pmixgf")
         ca["k1_poll"] = mb_1.poll
         for flag in FLAGS:
             ca[flag] = c1[flag]
@@ -367,21 +441,18 @@ def build_layer(key: LayerBuild):
             # past their CRDY (``attention._selected_row`` / ``await_selection``)
             ca["cp_ratio"], ca["cp_ncap"], ca["crdy"] = comp.ratio, c_ncap, c1["crdy"]
         cb = moe_context(
-            s, rs, lds["moe"], mailbox(moe_layer, scratch, post.diag_off, layout),
-            bases, layout_b, scratch, args_b, rank, sym, key_b.numa,
+            post.moe_tokens, rs, lds["moe"],
+            mailbox(layer + MOE_TAG0, scratch, post.diag_off, layout, epoch),
+            bases, peer, layout_b, scratch, args_b, rank_b, sym, key_b.numa,
         )  # fmt: skip
         cb["x_cm"], cb["x_ready"] = CM_DEV, True
+        bind_pad_row(cb, args_a["kmeta"])
         # the MoE output reduce-scattered too: the next seam A folds this
         # rank's columns only
         cb["shard_f"] = pre.shard
         assert key_b.after_seam != pre.tok_par
-        if const_expr(pre.tok_par):
-            # the other ranks' normed rows gathered for the MoE
-            cb["tok_par"] = True
-            cb["gather_x"] = lambda t: gather_x(cb, t)
-            after_norm = lambda t: publish_x_tok_par(ca, cb, t)
-        else:
-            after_norm = lambda t: publish_x(ca, cb, t)
+        bind_collapse_out(post, ca, cb, peer, bases_a)
+        after_norm = moe_handoff(post, ca, cb)
         if const_expr(rs.router_reads_seam):
             cb["dot_norm"] = seam_dot_norm(ca)
         stamp_begin(timeline, tls, tid, TL_POINTS)
@@ -390,7 +461,18 @@ def build_layer(key: LayerBuild):
         # hold up the wq_b tasks on their CTAs
         to_owner = k2a.wob_to_owner(ca)
         rot = k2a.seam_rot(s, ca["d"], to_owner, key_a.score0)
-        gates_at = k2a.seam_a_gates0(s, ca["d"], to_owner, key_a.score0)
+        own_n = s // pre.tp if pre.tok_par else s
+        # with the rowgroup units, past them where they fit, run before the
+        # units (``run_attn_post``'s ``before_units``)
+        units_end, wqb0 = (
+            mla_rowgroup_stage.units_place(key_a, ca["d"], True)
+            if key_a.attn_mla_rowgroup
+            else (0, k1.WQB_LAYER0)
+        )
+        gates_first = k2a.gates_past_units(units_end, own_n)
+        gates_at = k2a.seam_a_gates0(
+            s, ca["d"], to_owner, key_a.score0, units_end, own_n
+        )
         cc = None
         if const_expr(comp is not None):
             cargs = {
@@ -415,16 +497,17 @@ def build_layer(key: LayerBuild):
         run_attn_pre(
             c1, co1, pre, tls, 0, lds["k1_iw"].nbl.ptr, gates=False,
             after_norm=None if comp is None else lambda: compress_stage(cp.project, cc),
-            q_apart=key.q_apart,
+            q_apart=key.q_apart, wqb0=wqb0,
         )  # fmt: skip
         if const_expr(comp is not None):
             compress_stage(cp.plan_rows, cc)
         # the LDS union is handed over by K2a's first barrier (``run_attn_post``)
         tl1 = len(k1.TL_STAGES)
-        own_n = s // pre.tp if pre.tok_par else s
+        seam_a_gates = lambda: k1.run_seam_a_gates(c1, co1, bid, own_n, gates_at)
         run_attn_post(
             ca, key_a, bid, tls, tl1, after_norm, gates=False,
-            before_woa=lambda: k1.run_seam_a_gates(c1, co1, bid, own_n, gates_at),
+            before_woa=None if gates_first else seam_a_gates,
+            before_units=seam_a_gates if gates_first else None,
             after_index=(
                 (lambda: k1.run_wqb_late(c1, pre, bid)) if pre.feeds_index else None
             ),
@@ -435,10 +518,15 @@ def build_layer(key: LayerBuild):
         # the FFN gates on the CTAs past the route's (K2b's placement, turned):
         # the ug tasks' first round reaches them only with many experts
         gates0 = (rs.route0 + s + rot) % BLOCKS
-        run_moe(
-            cb, key_b, mbid, tls, tl1 + len(k2a.TL_STAGES) - 1,
-            before_ug=lambda: run_gates(ca, key_a, bid, gates0),
-        )  # fmt: skip
+        if const_expr(post.experts_mega):
+            # the MoE the original path's, after this launch (``layer_post``'s)
+            run_gates(ca, key_a, bid, gates0)
+            stamp(timeline, tls, tid, tl1 + len(k2a.TL_STAGES) - 1 + 5)
+        else:
+            run_moe(
+                cb, key_b, mbid, tls, tl1 + len(k2a.TL_STAGES) - 1,
+                before_ug=lambda: run_gates(ca, key_a, bid, gates0),
+            )  # fmt: skip
         stamp_flush(timeline, tls, tl, tid, bid, TL_POINTS)
         _ = keyed
 
@@ -481,7 +569,7 @@ def build_layer(key: LayerBuild):
         c_table_stride: Int32, c_per_page: Int32, c_wk: Int64, c_k_norm_w: Int64,
         c_ivals: Int64, c_iscales: Int64, c_latent: Int64, c_keys: Int64,
         scratch: Int64, numa_word: Int64, sym: Int64, peers: Int64, rank: Int32,
-        layer: Int32, post_layer: Int32, moe_layer: Int32, tl: Int64,
+        layer: Int32, tl: Int64,
         stream: fx.Stream = _CURRENT_STREAM,
     ):  # fmt: skip
         _ = keyed
@@ -499,14 +587,14 @@ def build_layer(key: LayerBuild):
             rows_per_page, page_rows, main_off, ring_off, ring_slots, sink, qk_scale,
             pos, cos, sin, woa, woa_s, wob, wob_s, res_in, post_in, comb_in, pre_in,
             hc_fn, hc_scale, hc_base, ffn_w, res_out, post_out, comb_out, pre_out,
-            normed, gate_w, bias, w13, w13_s, w2, w2_s, sgu, sgu_s, sw2, sw2_s, out, queue_words,
-            kvrow,
+            normed, gate_w, bias, w13, w13_s, w2, w2_s, sgu, sgu_s, sw2,
+            sw2_s, out, queue_words, kvrow,
             c_w, c_parts, c_cplan, c_ncap, c_wplan, c_nwcap, c_slots, c_kv_state,
             c_score_state, c_state_stride, c_ring, c_ape, c_norm_w, c_cos, c_sin,
             c_pages, c_page_stride, c_page_scale, c_scale_stride, c_tables,
             c_table_stride, c_per_page, c_wk, c_k_norm_w, c_ivals, c_iscales,
             c_latent, c_keys,
-            scratch, numa_word, sym, peers, rank, layer, post_layer, moe_layer, tl,
+            scratch, numa_word, sym, peers, rank, layer, tl,
         ).launch(grid=(BLOCKS,), block=(THREADS,), stream=stream)  # fmt: skip
 
     ABI.check(layer_kernel, launch)

@@ -1,4 +1,6 @@
 # SPDX-License-Identifier: MIT
+# Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026 ATOM Project Contributors
 """DCP support code: merge-path ops, the QREP config gate, and the QREP row view.
 
 Ops from ``atom/model_ops/dcp_ops.py`` that the sparse work leans on:
@@ -44,6 +46,7 @@ from types import MethodType, SimpleNamespace
 import numpy as np
 import pytest
 import torch
+from conftest import gpu_stack_import
 
 # atom.config and atom.distributed.dcp_utils both import cleanly without
 # triton/aiter, so the tests below run on the CPU gate.
@@ -1219,11 +1222,8 @@ def test_pcp_reindex_builds_work_plan_only_when_read(
 ):
     """Under PCP the owned-query reindex rebuilds the sparse-prefill work plan;
     the non-persistent kernel reads none, so it must not be built or attached."""
-    try:
-        from atom.distributed import pcp_utils
-        from atom.model_ops.attentions import aiter_mla
-    except ImportError as e:  # aiter/triton absent
-        pytest.skip(f"requires full atom import env: {e}")
+    pcp_utils = gpu_stack_import("atom.distributed.pcp_utils")
+    aiter_mla = gpu_stack_import("atom.model_ops.attentions.aiter_mla")
     built = []
     monkeypatch.setattr(
         aiter_mla, "get_mla_metadata_v1", lambda *a, **k: built.append(a)
@@ -1477,17 +1477,8 @@ def test_mlaattention_init_actually_calls_qrep_enabled_for_layer():
     ], f"qrep_enabled_for_layer's call site changed shape: got {arg_names}"
 
 
-@needs_gpu
-@pytest.mark.parametrize(
-    "world,decode_heads,prefill_heads", [(2, 32, 32), (4, 48, 64), (8, 96, 96)]
-)
-@pytest.mark.parametrize("cache_dtype", ["bf16", "fp8"])
-def test_sparse_prefill_builder_allocates_for_its_consumer(
-    monkeypatch, world, decode_heads, prefill_heads, cache_dtype
-):
-    """12 heads per rank need distinct decode and prefill work buffers."""
-    from aiter import get_mla_metadata_info_v1
-
+def _builder_runner(monkeypatch, world, cache_dtype, **hf_extra):
+    """A model runner the real `AiterMLAMetadataBuilder.__init__` accepts."""
     from atom.model_ops.attentions import aiter_mla, backends
 
     monkeypatch.setenv("ATOM_MLA_PAGE_SIZE", "1")
@@ -1505,6 +1496,7 @@ def test_sparse_prefill_builder_allocates_for_its_consumer(
             index_topk=2048,
             index_n_heads=32,
             index_head_dim=128,
+            **hf_extra,
         ),
         max_model_len=16384,
         max_num_batched_tokens=16,
@@ -1526,6 +1518,31 @@ def test_sparse_prefill_builder_allocates_for_its_consumer(
         has_mla_indexer=True,
         forward_vars={},
     )
+    return runner
+
+
+@needs_gpu
+@pytest.mark.parametrize(
+    "world,cache_dtype,decode_heads,prefill_heads",
+    [
+        (2, "bf16", 32, 32),
+        (2, "fp8", 32, 32),
+        (4, "bf16", 48, 64),
+        (4, "fp8", 48, 64),
+        # BF16 keeps its 128-head group; FP8 runs the native 96.
+        (8, "bf16", 96, 128),
+        (8, "fp8", 96, 96),
+    ],
+)
+def test_sparse_prefill_builder_allocates_for_its_consumer(
+    monkeypatch, world, cache_dtype, decode_heads, prefill_heads
+):
+    """12 heads per rank need distinct decode and prefill work buffers."""
+    from aiter import get_mla_metadata_info_v1
+
+    from atom.model_ops.attentions import aiter_mla
+
+    runner = _builder_runner(monkeypatch, world, cache_dtype)
     builder = aiter_mla.AiterMLAMetadataBuilder(runner)
     assert builder.persistent_num_heads == decode_heads
     assert builder.sparse_prefill_num_heads == prefill_heads
@@ -1555,6 +1572,34 @@ def test_sparse_prefill_builder_allocates_for_its_consumer(
             expected_shape = (shape,) if isinstance(shape, int) else tuple(shape)
             assert tuple(tensor.shape) == expected_shape
             assert tensor.dtype == dtype
+
+
+@needs_gpu
+@pytest.mark.parametrize(
+    "world,kpool,cache_dtype,granularity,local_granularity",
+    [
+        (1, 1, "bf16", 2048, 2048),
+        (1, 64, "bf16", 4096, 4096),
+        (1, 64, "fp8", 16, 16),
+        # The dcp>1 "q" plan is whole for FP8 too: its native use runs
+        # without split buffers.
+        (8, 64, "fp8", 4096, 16),
+    ],
+)
+def test_builder_plans_bf16_sparse_prefill_rows_whole(
+    monkeypatch, world, kpool, cache_dtype, granularity, local_granularity
+):
+    """A pooled BF16 row is 2176 wide (top-k plus the unscored tail pool), so
+    planning it whole takes 4096, not top-k's 2048."""
+    from atom.model_ops.attentions import aiter_mla
+
+    monkeypatch.setenv("ATOM_GLM5_KPOOL", "1")
+    runner = _builder_runner(monkeypatch, world, cache_dtype, index_kpool=kpool)
+    builder = aiter_mla.AiterMLAMetadataBuilder(runner)
+    assert builder._sparse_prefill_kv_granularity == granularity
+    assert builder._sparse_prefill_local_kv_granularity == local_granularity
+    if world > 1:
+        assert granularity >= builder.index_topk_out
 
 
 @needs_gpu
@@ -1923,7 +1968,7 @@ TOKENS = 512
 
 
 @pytest.fixture(scope="module")
-def tp_group():
+def tp_group(tmp_path_factory):
     """world=1 TP group so ColumnParallelLinear can be constructed.
 
     Deliberately 1: the layer must not re-shard, so `output_size` stays the
@@ -1951,16 +1996,16 @@ def tp_group():
     # The group and the environment it leaves must not outlive this module:
     # aiter pins HIP_VISIBLE_DEVICES to the world it starts ("0" here), and a
     # later test's spawned multi-GPU workers inherit it and see one device.
-    leaked = ("HIP_VISIBLE_DEVICES", "MASTER_ADDR", "MASTER_PORT")
+    leaked = ("HIP_VISIBLE_DEVICES",)
     saved = {name: os.environ.get(name) for name in leaked}
-    os.environ.setdefault("MASTER_ADDR", "127.0.0.1")
-    os.environ.setdefault("MASTER_PORT", "29578")
     torch.cuda.set_device(0)
+    # A file, not a fixed TCP port another run on the host may hold.
+    rendezvous = tmp_path_factory.mktemp("tp_group") / "init"
     init_distributed_environment(
         world_size=1,
         rank=0,
         local_rank=0,
-        distributed_init_method="tcp://127.0.0.1:29578",
+        distributed_init_method=f"file://{rendezvous}",
     )
     initialize_model_parallel(tensor_model_parallel_size=1)
     try:

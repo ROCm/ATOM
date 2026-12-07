@@ -223,10 +223,12 @@ USE_ATOMESH_ENTRYPOINTS=1 python -m atom.entrypoints.openai_server mesh-only \
 Prefill entries may include an optional bootstrap port (e.g. for Mooncake KV cache transfer).
 
 For E/P/D, add encode-only ATOM workers with `--encode <url>` (repeatable) and
-pick their policy with `--encode-policy` (defaults to `--policy`):
+pick their policy with `--encode-policy` (defaults to `--policy`). Encode
+workers need HTTP workers and `--backend atom`, whose PD router is the only
+one that sends to them:
 
 ```bash
-./target/release/atomesh launch --pd-disaggregation \
+./target/release/atomesh launch --pd-disaggregation --backend atom \
   --prefill http://prefill1:30001 \
   --decode http://decode1:30011 \
   --encode http://encode1:30021 \
@@ -239,6 +241,10 @@ counts them as `encode_count`.
 
 For an image chat request, prefill waits at most `--encode-timeout-secs`
 (default 30) for an encode worker, then encodes the media itself.
+
+Start each prefill ATOM server with `--accept-ec-transfer-params`. Without it,
+prefill drops the encode worker's `ec_transfer_params` and runs its own vision
+tower, so every request is encoded twice and E/P/D serves like PD.
 
 With `--backend atom`, `--atom-pd-concurrent` (default off) sends a relay-mode
 `/v1/chat/completions` request to decode while prefill runs, as a two-line body
@@ -307,6 +313,7 @@ Supported tool parsers: `json`, `python`, `xml`.
 | `cache_aware` | Prefix-tree matching for cache reuse, with configurable balance thresholds; with `--kv-events`, a request the router can tokenize goes by the blocks each worker's device cache holds, and with `--kv-storage-weight` by what its engine will load from the Mooncake Store it reads, at that weight per token, once one holds more of it than `cache_threshold`. Requests with media, imbalanced load and workers without indexed events stay on the tree |
 | `power_of_two` | Chooses the lighter of two randomly sampled workers |
 | `prefix_hash` | Consistent prefix hashing |
+| `agentic` | Prefill and regular pools. Lowest prefill cost: queued prefill tokens, plus the prompt tokens the worker's GPU cache does not hold (from `--kv-events`, or a text tree for requests the index cannot match), plus `--agentic-request-token-equivalent` (512) per in-flight request. See [agentic routing](docs/agentic_cost.md) |
 
 In PD mode, use `--prefill-policy`, `--decode-policy` and `--encode-policy` for per-mode overrides.
 

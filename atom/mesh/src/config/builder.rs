@@ -1,7 +1,7 @@
 use super::{
-    AtomPdRankMappingPolicy, BackendType, CircuitBreakerConfig, ConfigResult, FastokensConfig,
-    HealthCheckConfig, MetricsConfig, PolicyConfig, PreparePoolConfig, RetryConfig, RouterConfig,
-    RoutingMode, TokenizerCacheConfig,
+    AtomPdRankMappingPolicy, BackendType, CircuitBreakerConfig, ConfigResult, EncodeConfig,
+    FastokensConfig, HealthCheckConfig, MetricsConfig, PolicyConfig, PreparePoolConfig,
+    RetryConfig, RouterConfig, RoutingMode, TokenizerCacheConfig,
 };
 use crate::core::ConnectionMode;
 
@@ -65,6 +65,7 @@ impl RouterConfigBuilder {
             decode_urls,
             prefill_policy: None,
             decode_policy: None,
+            encode: EncodeConfig::default(),
         };
         self
     }
@@ -82,23 +83,8 @@ impl RouterConfigBuilder {
             decode_urls,
             prefill_policy,
             decode_policy,
+            encode: EncodeConfig::default(),
         };
-        self
-    }
-
-    /// Encode workers, valid only in prefill-decode mode
-    pub fn encode_urls(mut self, encode_urls: Vec<String>) -> Self {
-        self.config.encode_urls = encode_urls;
-        self
-    }
-
-    pub fn encode_policy(mut self, policy: Option<PolicyConfig>) -> Self {
-        self.config.encode_policy = policy;
-        self
-    }
-
-    pub fn encode_timeout_secs(mut self, timeout: u64) -> Self {
-        self.config.encode_timeout_secs = timeout;
         self
     }
 

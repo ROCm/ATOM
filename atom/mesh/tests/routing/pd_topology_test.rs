@@ -12,7 +12,10 @@ use axum::{
     routing::get,
 };
 use http_body_util::BodyExt;
-use mesh::{config::RouterConfig, core::WorkerType};
+use mesh::{
+    config::{RouterConfig, RoutingMode},
+    core::WorkerType,
+};
 use serde_json::json;
 use tower::ServiceExt;
 
@@ -197,7 +200,9 @@ mod test_1p1d {
         let (encode_url, encode_posts) = start_encode_stub().await;
 
         let mut config = pd_config(&[pp], &[dp], "round_robin");
-        config.encode_urls = vec![encode_url.clone()];
+        if let RoutingMode::PrefillDecode { encode, .. } = &mut config.mode {
+            encode.urls = vec![encode_url.clone()];
+        }
         let ctx = AppTestContext::new_with_config(
             config,
             vec![TestWorkerConfig::prefill(pp), TestWorkerConfig::decode(dp)],
@@ -216,7 +221,7 @@ mod test_1p1d {
         }
         let encode = registry.get_by_url(&encode_url).expect("encode worker");
         assert_eq!(encode.worker_type(), &WorkerType::Encode);
-        assert_eq!(encode.worker_type().as_metric_label(), "encode");
+        assert_eq!(encode.worker_type().as_str(), "encode");
         assert_eq!(registry.stats().encode_workers, 1);
 
         let app = ctx.create_app().await;

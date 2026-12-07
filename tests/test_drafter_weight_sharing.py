@@ -97,6 +97,8 @@ def test_minimax_sharing_only_requires_embedding_when_proposing(monkeypatch, pro
     target = SimpleNamespace(model=SimpleNamespace(embed_tokens=embed), lm_head=head)
 
     drafter = object.__new__(DSparkProposer)
+
+    drafter._fused_meta = False  # the generic block metadata path
     drafter.runner = SimpleNamespace(
         tokenID_processor=SimpleNamespace(is_pd_producer=producer)
     )

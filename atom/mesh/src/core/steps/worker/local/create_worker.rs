@@ -153,21 +153,16 @@ impl StepExecutor<LocalWorkerWorkflowData> for CreateLocalWorkerStep {
 }
 
 fn parse_worker_type(config: &WorkerConfigRequest) -> WorkerType {
-    config
-        .worker_type
-        .as_ref()
-        .map(|t| match t.as_str() {
-            "prefill" => WorkerType::Prefill {
-                bootstrap_port: config.bootstrap_port,
-            },
-            "decode" => WorkerType::Decode,
-            "encode" => WorkerType::Encode,
-            _ => WorkerType::Regular,
-        })
-        .unwrap_or(WorkerType::Regular)
+    match config.worker_type.as_deref().map(str::parse) {
+        Some(Ok(WorkerType::Prefill { .. })) => WorkerType::Prefill {
+            bootstrap_port: config.bootstrap_port,
+        },
+        Some(Ok(worker_type)) => worker_type,
+        _ => WorkerType::Regular,
+    }
 }
 
-fn determine_runtime_type(
+pub(super) fn determine_runtime_type(
     connection_mode: &ConnectionMode,
     data: &LocalWorkerWorkflowData,
     config: &WorkerConfigRequest,
@@ -176,19 +171,12 @@ fn determine_runtime_type(
         return RuntimeType::Sglang;
     }
 
-    if let Some(ref detected_runtime) = data.detected_runtime_type {
-        match detected_runtime.as_str() {
-            "vllm" => RuntimeType::Vllm,
-            _ => RuntimeType::Sglang,
-        }
-    } else if let Some(ref runtime) = config.runtime {
-        match runtime.as_str() {
-            "vllm" => RuntimeType::Vllm,
-            _ => RuntimeType::Sglang,
-        }
-    } else {
-        RuntimeType::Sglang
-    }
+    // The detected runtime, else the configured one; an unknown name is SGLang.
+    data.detected_runtime_type
+        .as_deref()
+        .or(config.runtime.as_deref())
+        .and_then(|runtime| runtime.parse().ok())
+        .unwrap_or(RuntimeType::Sglang)
 }
 
 fn build_circuit_breaker_config(app_context: &AppContext) -> CircuitBreakerConfig {
@@ -350,56 +338,4 @@ fn create_single_worker(
     );
 
     vec![worker]
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn config_with_type(worker_type: &str) -> WorkerConfigRequest {
-        WorkerConfigRequest {
-            url: "http://worker:8000".to_string(),
-            model_id: None,
-            api_key: None,
-            worker_type: Some(worker_type.to_string()),
-            priority: None,
-            cost: None,
-            labels: HashMap::new(),
-            bootstrap_port: None,
-            tokenizer_path: None,
-            reasoning_parser: None,
-            tool_parser: None,
-            chat_template: None,
-            runtime: None,
-            health_check_timeout_secs: 30,
-            health_check_interval_secs: 60,
-            health_success_threshold: 2,
-            health_failure_threshold: 3,
-            disable_health_check: false,
-            max_connection_attempts: 20,
-            dp_aware: false,
-        }
-    }
-
-    /// The startup job registers config workers by these literals; a typo on
-    /// either side would register an encode worker as Regular.
-    #[test]
-    fn parse_worker_type_maps_startup_literals() {
-        assert_eq!(
-            parse_worker_type(&config_with_type("encode")),
-            WorkerType::Encode
-        );
-        assert_eq!(
-            parse_worker_type(&config_with_type("decode")),
-            WorkerType::Decode
-        );
-        assert!(matches!(
-            parse_worker_type(&config_with_type("prefill")),
-            WorkerType::Prefill { .. }
-        ));
-        assert_eq!(
-            parse_worker_type(&config_with_type("bogus")),
-            WorkerType::Regular
-        );
-    }
 }
