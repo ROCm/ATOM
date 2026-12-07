@@ -55,8 +55,17 @@ class HiDecodeModel(MonoDecodeModel):
         # ATOM's K1 / K2 on the steps the hook does not serve (``plan``), with
         # their own output buffer; no mono LM head (the hook's verify head
         # runs) and no draft context launch (the draft writes its own context
-        # there)
-        super().__init__(model, drafter, plan, None, None, draft_context=False)
+        # there); the hook's derived weights and audits (``hi_runner``), its
+        # runner's too
+        super().__init__(
+            model,
+            drafter,
+            plan,
+            None,
+            None,
+            draft_context=False,
+            derived=hook.derived,
+        )
         self._hi = hook
         # the hook's in-graph verify, not ATOM's mono LM head
         self.verify_head = HiVerifyHead(hook)
@@ -155,8 +164,8 @@ class HiDraftModel(MonoDraftModel):
     the hi path. (The context-KV write of a served step is the hook's ``CTX`` launch, inside the target graph.)
     """
 
-    def __init__(self, draft: nn.Module, plan, hook) -> None:
-        super().__init__(draft, plan)
+    def __init__(self, draft: nn.Module, plan, hook, derived=None) -> None:
+        super().__init__(draft, plan, derived)
         self.hi = hook
 
     def block_backbone(self, input_ids, positions, num_draft):
@@ -195,7 +204,13 @@ def _tp() -> tuple:
 
 
 def install_hi(
-    model: nn.Module, atom_config, drafter, metadata_builder, plan, draft_plan
+    model: nn.Module,
+    atom_config,
+    drafter,
+    metadata_builder,
+    plan,
+    draft_plan,
+    derived=None,
 ) -> nn.Module:
     """``model`` wrapped for the hi hook (and ``drafter``'s draft model for its draft), on a deployment the hi path
     serves (``hi_gate.decide``); ATOM's mono decode on the steps it does not, by the deployment's ``plan`` and
@@ -204,7 +219,10 @@ def install_hi(
     (``hi_runner.check``: its weights, Engram host shards), before anything collective or allocated, its verdict
     agreed over the TP group (``consensus.tp_uniform_local_validation``): every rank builds, or every rank raises ``MonoUnsupported``
     naming the ranks that refused (``dispatch.install_mono_decode`` falls back under "auto") with nothing built, the
-    draft model left as it was."""
+    draft model left as it was. ``derived``: the deployment's derived weights (``weight_refresh``): the
+    hook's packed weights registered into it. Its weight-update audit (agreed) is the install's last refusal, made
+    once the hook is built: the draft model is restored, the hook's buffers left to the collector.
+    """
     group, world, rank = _tp()
     draft = drafter.model
     # whatever this rank's check raises is its refusal: a rank that alone raised would leave the others waiting in
@@ -222,7 +240,7 @@ def install_hi(
         raise agreed from refused
     try:
         return _install_hi(
-            model, atom_config, drafter, metadata_builder, plan, draft_plan
+            model, atom_config, drafter, metadata_builder, plan, draft_plan, derived
         )
     except MonoUnsupported:
         drafter.model = draft
@@ -230,20 +248,37 @@ def install_hi(
 
 
 def _install_hi(
-    model, atom_config, drafter, metadata_builder, plan, draft_plan
+    model, atom_config, drafter, metadata_builder, plan, draft_plan, derived
 ) -> nn.Module:
     engram = metadata_builder.engram
     # the hi runtime's layers for every layer: weights (packed from the target's and the draft's loaded tensors),
     # kernels and peer groups bound here, before the KV cache is sized (the Engram table lookup's hash constants from
     # ATOM's own hash mapping)
-    hook = hi_runner.install(model, atom_config, engram.mapping, drafter.model)
+    hook = hi_runner.install(model, atom_config, engram.mapping, drafter.model, derived)
     hook.runner = metadata_builder.model_runner
     if hook.eng:
         # the Engram lookup from ATOM's host shards, its staging skipped on served steps
         hook.use_host_tables(engram.host, engram.host.overlap)
     # the draft's context write and block draft on the hi path
-    drafter.model = HiDraftModel(drafter.model, draft_plan, hook)
+    draft = drafter.model
+    drafter.model = HiDraftModel(draft, draft_plan, hook, derived)
     hook.bind_draft(drafter)
+    # every weight pointer the hook binds in a parameter's storage or a derived buffer it registered: under a runner
+    # that takes weight updates, where not, the install refuses (every rank alike)
+    group, world, _ = _tp()
+    refused = None
+    try:
+        hook.audit_weights(draft)
+    except Exception as error:  # noqa: BLE001 - any error is this rank's refusal
+        # a rank that raised alone would leave the others in the agreement
+        refused = (
+            error
+            if isinstance(error, MonoUnsupported)
+            else MonoUnsupported(f"weight-update audit failed: {error!r}")
+        )
+    tp_uniform_local_validation(
+        refused, group=group, world_size=world, context="weight-update audit"
+    )
     # the round's host work at the builder's points (``round.HiRound``): the routing decision with lean host prep on the
     # steps it serves, the device-side round advance on top of it, the verdict / Engram commit inside the target graph
     metadata_builder.use_decode_round(hi_round.install(hook, metadata_builder))
