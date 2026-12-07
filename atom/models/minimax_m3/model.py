@@ -232,14 +232,14 @@ def _tp_group_any(flag: bool) -> bool:
 
 @functools.cache
 def _mega_moe_tp():
-    """aiter's `MegaMoeTP` where it picks, per step, between its decode-size
-    chain (TP-partial output) and the MegaMoE kernel (`forward_tp`,
-    `partial_rows`); None on an aiter without them: every step on the kernel."""
+    """aiter's `MegaMoeTP` where it has the decode-size chain's entries
+    (`small_weights`, `small_ok`, `forward_small`: a TP-partial output); None
+    on an aiter without them: every step on the MegaMoE kernel."""
     try:
         from aiter.ops.flydsl.mega_moe_tp import MegaMoeTP
     except ImportError:
         return None
-    entries = ("small_weights", "partial_rows", "forward_tp", "forward_small")
+    entries = ("small_weights", "small_ok", "forward_small")
     return MegaMoeTP if all(hasattr(MegaMoeTP, n) for n in entries) else None
 
 
@@ -481,12 +481,12 @@ class MiniMaxM3MoE(nn.Module):
         self.tp_mega = _tp_mega_layer(config, layer_id)
         self.tp_mega_shared: dict[str, torch.Tensor] | None = None
         self.tp_mega_backend = None
-        # TP MegaMoE's decode-size steps that aiter picks
-        # (`MegaMoeTP.partial_rows` / `forward_tp`) come back TP-partial: its
-        # operands (`MegaMoeTP.small_weights`; None: the kernel on every step)
-        # and (this block's layer, the next one) -- a tuple, so neither
-        # registers as a submodule -- wired by the model where the next
-        # layer's input norm can all-reduce this block's output.
+        # TP MegaMoE's decode-size steps (`tp_small_rows`) run aiter's chain
+        # (`MegaMoeTP.forward_small`), TP-partial: its operands
+        # (`MegaMoeTP.small_weights`; None: the kernel on every step) and
+        # (this block's layer, the next one) -- a tuple, so neither registers
+        # as a submodule -- wired by the model where the next layer's input
+        # norm can all-reduce this block's output.
         self.tp_small: dict[str, torch.Tensor] | None = None
         self.tp_small_layers: tuple[nn.Module, nn.Module] | None = None
         if self.tp_mega:
@@ -569,60 +569,45 @@ class MiniMaxM3MoE(nn.Module):
         """The block's all-reduced output; behind `tp_mega_moe_forward_op`."""
         self._check_tp_mega_ready()
         if self.tp_small_rows(hidden_states.shape[0]):
-            return self._tp_small_forward(hidden_states, self.tp_mega_backend.runtime)
+            return self._tp_small_forward(hidden_states)
         router_logits = self.gate(hidden_states)
         return self.tp_mega_backend.forward(
             self.experts, hidden_states, router_logits, self.tp_mega_shared
         )
 
     def tp_small_rows(self, rows: int) -> bool:
-        """Whether aiter leaves a ``rows``-row step's output TP-partial
-        (`MegaMoeTP.partial_rows`, its choice), where this block may take one:
-        outside TBO (the two micro-batches would share the chain's buffers)
-        and not where a hook reads the output as all-reduced (a DSpark tap on
-        this layer, a pre-hook on the next). A pure function of the step, so
-        `tp_mega_forward` and `tp_mega_next_norm` agree without any state."""
+        """Whether a ``rows``-row step runs aiter's decode-size chain
+        (`MegaMoeTP.forward_small`, TP-partial) instead of the MegaMoE kernel:
+        a row count the chain serves (`MegaMoeTP.small_ok`), where this block
+        may take a TP-partial output: outside TBO (the two micro-batches would
+        share the chain's buffers) and not where a hook reads the output as
+        all-reduced (a DSpark tap on this layer, a pre-hook on the next). A
+        pure function of the step, so `tp_mega_forward` and
+        `tp_mega_next_norm` agree without any state."""
         if self.tp_small is None:
             return False
         layer, nxt = self.tp_small_layers
         hooked = layer._forward_hooks or nxt._forward_pre_hooks
         partial_ok = not ubatching.tbo_active() and not hooked
-        return _mega_moe_tp().partial_rows(rows, self.tp_small, partial_ok)
+        return partial_ok and _mega_moe_tp().small_ok(rows)
 
-    def _tp_small_forward(
-        self, hidden_states: torch.Tensor, runtime=None
-    ) -> torch.Tensor:
-        """The block's TP-partial output of a step `tp_small_rows` takes:
-        aiter's `forward_tp` (``runtime``; at load, before the runtime exists,
-        its `forward_small` probe). A graph bucket's pad rows are masked inside
-        the launches (``num_valid_rows``)."""
+    def _tp_small_forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
+        """The block's TP-partial output of a step `tp_small_rows` takes
+        (`MegaMoeTP.forward_small`). A graph bucket's pad rows are masked
+        inside the launches (``num_valid_rows``)."""
         from atom.utils.forward_context import pass_scheduled_tokens_gpu
 
         experts = self.experts
-        weights = {
-            "w1": experts.w13_weight,
-            "w1_scale": experts.w13_weight_scale,
-            "w2": experts.w2_weight,
-            "w2_scale": experts.w2_weight_scale,
-        }
-        num_valid_rows = pass_scheduled_tokens_gpu(hidden_states.shape[0])
-        scale = float(self.routed_scaling_factor)
-        if runtime is None:
-            return _mega_moe_tp().forward_small(
-                hidden_states, *weights.values(), self.tp_small, scale,
-                num_valid_rows=num_valid_rows,
-            )  # fmt: skip
-        out, partial = runtime.forward_tp(
+        return _mega_moe_tp().forward_small(
             hidden_states,
-            None,  # (routes: the kernel path only, which a partial step skips)
-            **weights,
-            small=self.tp_small,
-            routed_scaling_factor=scale,
-            num_valid_rows=num_valid_rows,
-            partial_ok=True,
+            experts.w13_weight,
+            experts.w13_weight_scale,
+            experts.w2_weight,
+            experts.w2_weight_scale,
+            self.tp_small,
+            float(self.routed_scaling_factor),
+            num_valid_rows=pass_scheduled_tokens_gpu(hidden_states.shape[0]),
         )
-        assert partial, "MegaMoeTP.forward_tp disagrees with partial_rows"
-        return out
 
     def post_load(self) -> None:
         """Once every weight is final (`run_post_load_hooks`): keep the
@@ -641,7 +626,7 @@ class MiniMaxM3MoE(nn.Module):
         if not paired:
             why = None  # (nothing to drop: every step on MegaMoE)
         elif aiter is None:  # weights restored from a cache, an older aiter
-            why = "aiter without partial_rows / forward_tp"
+            why = "aiter without the decode-size chain"
         elif self.tp_small is None:
             why = "no chain weights on this rank"
         elif not _tp_small_norm_ok(nxt):
@@ -663,7 +648,8 @@ class MiniMaxM3MoE(nn.Module):
         # One verdict for the TP group (every rank of a paired block asks, in
         # the same order): a rank that dropped the chain alone would enter the
         # MegaMoE collective while its peers run the chain and the next norm's
-        # all-reduce.
+        # all-reduce. Without the aiter entries no rank asks: every rank of a
+        # job has the same aiter, so all drop the chain alike.
         if (
             paired
             and aiter is not None

@@ -430,34 +430,13 @@ def _small_moe(m3, world, monkeypatch, calls, tapped=False, pre_hooked=False):
         calls.append(("small", x.shape[0], small, scale, num_valid_rows))
         return x * 5
 
-    def partial_rows(rows, small, partial_ok):
-        return partial_ok and small is not None and 8 <= rows <= 128
+    def small_ok(rows):
+        return 8 <= rows <= 128
 
-    def forward_tp(
-        x,
-        route,
-        *,
-        w1,
-        w1_scale,
-        w2,
-        w2_scale,
-        small,
-        routed_scaling_factor,
-        num_valid_rows,
-        partial_ok,
-    ):
-        assert route is None and partial_rows(x.shape[0], small, partial_ok)
-        out = forward_small(
-            x, w1, w1_scale, w2, w2_scale, small, routed_scaling_factor, num_valid_rows
-        )
-        return out, True  # fmt: skip
-
-    aiter = SimpleNamespace(partial_rows=partial_rows, forward_small=forward_small)
+    aiter = SimpleNamespace(small_ok=small_ok, forward_small=forward_small)
     monkeypatch.setattr(m3, "_mega_moe_tp", lambda: aiter)
     monkeypatch.setattr(m3, "_tp_group_any", lambda flag: flag)  # the ranks agree
-    backend = SimpleNamespace(
-        forward=forward, runtime=SimpleNamespace(forward_tp=forward_tp)
-    )
+    backend = SimpleNamespace(forward=forward)
     moe = _moe(world.real_moe, backend)
     moe.experts = SimpleNamespace(
         w13_weight=1, w13_weight_scale=2, w2_weight=3, w2_weight_scale=4
@@ -487,8 +466,8 @@ def _small_moe(m3, world, monkeypatch, calls, tapped=False, pre_hooked=False):
 def test_only_a_step_aiter_serves_runs_the_small_chain(
     m3, world, monkeypatch, rows, small
 ):
-    """A row count aiter leaves TP-partial (`MegaMoeTP.partial_rows`):
-    `forward_tp` with the block's weights and the pass's real row count, no
+    """A row count the chain serves (`MegaMoeTP.small_ok`):
+    `forward_small` with the block's weights and the pass's real row count, no
     kernel launch; any other step: the MegaMoE kernel, all-reduced there."""
     from atom.utils import forward_context
 
@@ -600,16 +579,19 @@ def test_a_paired_layer_runs_its_input_norm_through_the_block_op(
 
 
 @pytest.mark.parametrize(
-    "why", ["kept", "refused", "build failed", "another rank failed"]
+    "why", ["kept", "refused", "build failed", "another rank failed", "old aiter"]
 )
 def test_the_load_probe_keeps_the_chain_only_where_aiter_takes_it(
     m3, world, monkeypatch, why
 ):
     """`post_load` runs one eager step; an error from aiter (operands it does
     not take, a kernel that does not build) leaves the block on MegaMoE on
-    every step."""
+    every step. Chain weights restored from the weight cache on an aiter
+    without the chain are dropped the same way, without a group vote."""
     calls = []
     moe = _small_moe(m3, world, monkeypatch, calls)
+    if why == "old aiter":
+        monkeypatch.setattr(m3, "_mega_moe_tp", lambda: None)
     if why == "refused":
 
         def refuse(*args, **kwargs):
@@ -623,6 +605,7 @@ def test_the_load_probe_keeps_the_chain_only_where_aiter_takes_it(
 
         m3._mega_moe_tp().forward_small = fail
     asked = []
+    monkeypatch.setattr(m3, "_tp_group_any", lambda flag: asked.append(flag) or flag)
     if why == "another rank failed":
         # this rank's probe passes; a peer's did not: all ranks drop the chain
         monkeypatch.setattr(
@@ -631,6 +614,8 @@ def test_the_load_probe_keeps_the_chain_only_where_aiter_takes_it(
     moe.post_load()
     if why == "another rank failed":
         assert asked == [False]
+    if why == "old aiter":
+        assert asked == [] and calls == []  # no vote, no probe
     if why == "kept":
         assert [c[1] for c in calls] == [m3.TP_SMALL_PROBE_ROWS]
         assert moe.tp_small_rows(64)
@@ -712,12 +697,12 @@ def test_a_next_layer_that_quantizes_after_the_pairing_keeps_megamoe(
 @pytest.mark.parametrize("aiter", ["with entries", "without entries", "no module"])
 def test_the_small_m_entries_are_feature_detected(m3, monkeypatch, aiter):
     """`_mega_moe_tp` is aiter's MegaMoeTP only where it has the entries that
-    pick its decode-size chain itself; an older aiter (or none) gives None:
+    run its decode-size chain; an older aiter (or none) gives None:
     every step on the kernel."""
     import sys
     from types import ModuleType
 
-    names = ("small_weights", "partial_rows", "forward_tp", "forward_small")
+    names = ("small_weights", "small_ok", "forward_small")
     have = names if aiter == "with entries" else names[:2]
     cls = type("MegaMoeTP", (), dict.fromkeys(have))
     module = ModuleType("aiter.ops.flydsl.mega_moe_tp")
