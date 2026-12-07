@@ -6,8 +6,9 @@ adapts SGLang scheduling, QSA KV pools, PLE state and HC hidden storage.
 Run this recipe inside the ATOM SGLang release Docker image with its bundled
 ATOM, SGLang, and AITER. The
 [release image definition](../../docker/sglang_release.dockerfile) currently
-pins SGLang v0.5.22. This integration requires SGLang 0.5.20 or
-newer; upstream recognizes `qwen4_exp`, and the recognition patch adds only
+pins SGLang v0.5.23. The plugin's full-attention backend imports the 0.5.23
+kernel layout (`sglang.kernels.ops.attention.kv_indices` and friends), so this
+integration requires SGLang 0.5.23; upstream recognizes `qwen4_exp`, and the recognition patch adds only
 the MTP draft-arch and HC-width adapters.
 The bundled AITER must include [ROCm/aiter#8083](https://github.com/ROCm/aiter/pull/8083)
 (`db870a851` or later), which provides the QSA support queries used by ATOM.

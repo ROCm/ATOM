@@ -1,11 +1,12 @@
 """Run SGLang prefill as Inductor compile-only.
 
-SGLang 0.5.22 rejects ``--cuda-graph-backend-prefill tc_piecewise``. The Qwen
+SGLang's CLI rejects ``--cuda-graph-backend-prefill tc_piecewise``: 0.5.23 accepts
+only ``full``, ``breakable`` and ``disabled``. The Qwen
 accuracy case launches with the supported ``breakable`` prefill backend, which
 still carries the prefill capture sizes. When
 ``ATOM_SGLANG_PREFILL_COMPILE_ONLY=1`` is set, this patch rewrites that
 published config to the internal piecewise backend, forces Inductor on the
-prefill config that 0.5.22 actually reads, and executes the compiled callable
+prefill config that SGLang actually reads, and executes the compiled callable
 against the live ForwardBatch instead of capturing per-bucket CUDA graphs.
 Capturing the 8192/16384 prefill graphs during server startup makes the ROCm
 worker exit before it is ready.
@@ -91,7 +92,7 @@ def _published_prefill_config():
 
 
 def _prefill_config_read_by_trace(server_args):
-    """Prefill config that 0.5.22 reads while compiling and tracing.
+    """Prefill config that 0.5.23 reads while compiling and tracing.
 
     ``TcPiecewiseCudaGraphBackend.build_compilation_config`` and the later
     ``fp8_utils`` forward both read
@@ -109,7 +110,7 @@ def _prefill_config_read_by_trace(server_args):
 def _pin_compile_only_inductor(server_args) -> None:
     """Leave ``tc_compiler=inductor`` on the config the trace reads.
 
-    0.5.22's default is eager, and the CLI rejects ``tc_compiler``. The
+    0.5.23's default is eager, and the CLI rejects ``tc_compiler``. The
     piecewise compile reads the field while building the compilation config,
     then the forward that traces activation quantization reads it again after
     that function returns. Restoring eager in between skips the PyTorch quant
@@ -144,7 +145,7 @@ def _promote_compile_only_prefill(server_args, backend_cls):
 
 
 def _install_piecewise_prefill_resolver(backend_cls, piecewise_backend_cls) -> None:
-    """Let the 0.5.22 runner construct the piecewise backend by name.
+    """Let the 0.5.23 runner construct the piecewise backend by name.
 
     ``resolve_prefill_backend`` only builds ``breakable`` and ``full``. The
     prefill runner imports that function by name, so the runner module has to

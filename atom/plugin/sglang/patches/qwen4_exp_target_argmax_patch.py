@@ -171,7 +171,7 @@ def register_qwen4_exp_target_argmax():
                 warned = True
             return current(verify_input, batch, logits_output, *args, **kwargs)
         if (
-            not qwen4_exp_rocm_patch._qwen4_exp_hip
+            not qwen4_exp_rocm_patch._qwen4_exp_loaded
             or batch.forward_mode.is_idle()
             or not batch.sampling_info.is_all_greedy
             or verify_input.tree_topk != 1

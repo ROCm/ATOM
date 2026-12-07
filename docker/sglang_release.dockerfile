@@ -9,7 +9,7 @@ ARG VENV_PYTHON="/opt/venv/bin/python"
 # Build-time only: keep downloaded wheels out of the layers.
 ARG PIP_NO_CACHE_DIR=1
 ARG SGLANG_REPO="https://github.com/sgl-project/sglang.git"
-ARG SGLANG_REF="v0.5.22"
+ARG SGLANG_REF="v0.5.23"
 LABEL com.rocm.atom.sglang_ref="${SGLANG_REF}"
 
 ENV PATH="/opt/venv/bin:${PATH}"
