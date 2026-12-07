@@ -477,15 +477,17 @@ def test_content_facts_of_no_regular_file_and_of_no_tree():
 
 
 # The families whose defect no exact fact names (hostile15 I3-I5, N1: every list of
-# API names had a gap): each is asked of every product file its area holds.
-BY_PATH = (
+# API names had a gap): asked of every product file, or of atom/'s where the rule is
+# about an ATOM-only symbol (BY_PATH, Family.why).
+EVERY_PRODUCT = (
     "fp8-quant",
-    "env-var-registry",
+    "cudagraph-capture",
+    "aiter-dep",
     "stream-sync",
     "blocking-queue",
-    "scheduledbatch-mutation",
     "production-kernel-belongs-in-aiter",
 )
+BY_PATH = ("env-var-registry", "scheduledbatch-mutation")
 
 
 @pytest.mark.parametrize(
@@ -503,6 +505,8 @@ BY_PATH = (
             True,
         ),
         ("scripts/x.py", "import aiter\n", False, True),
+        ("atomrl/atomrl/lumen/kernels/k.py", "x = 1\n", False, True),
+        ("atomrl/atomrl/engine/q.py", "import queue\n", False, True),
         ("atom/m.cu", "x\n", True, True),
         ("tests/test_x.py", "import aiter\n", False, False),
         ("atom/tests/test_x.py", "import aiter\n", False, False),
@@ -511,12 +515,39 @@ BY_PATH = (
 def test_families_no_fact_names_are_asked_of_product_code_by_path(
     tmp_path, path, text, atom_rows, product
 ):
-    """fp8, CUDA graph, env, stream, queue, batch and kernel rows by path (product code,
-    their area); CUDA graph and aiter-dep of every product file, whatever it imports."""
+    """fp8, CUDA graph, aiter, stream, queue and kernel rows of every product file,
+    whatever it imports (atomrl/ too); env-registry and batch rows of atom/'s only."""
     got = facts_of(tmp_path, {path: "a = 1\n"}, {path: text})["families"]
     assert {f: f in got for f in BY_PATH} == {f: atom_rows for f in BY_PATH}
-    assert ("cudagraph-capture" in got) is product
-    assert ("aiter-dep" in got) is product
+    assert {f: f in got for f in EVERY_PRODUCT} == {f: product for f in EVERY_PRODUCT}
+
+
+def test_a_family_asked_of_part_of_product_code_names_the_atom_only_symbol():
+    """HOSTILE_SWEEPS D: a family asked of product code but narrowed to an area (or
+    `unless` one) says why (Family.why), and nothing else carries a `why`; every rule's
+    "Derived by" sentence is FAMILIES' own (derived_for), with that reason."""
+    for f in triage.FAMILIES:
+        assert bool(f.why) is f.narrower_than_product(), f
+        if f.why:
+            for rule in f.rules.split():
+                assert f.why in triage.derived_for(rule)
+    assert triage.derived_for("H1").startswith("Derived by `scheduledbatch-mutation`")
+    assert triage.derived_for("B3") == ""  # UNREACHABLE_BY_DESIGN
+
+
+def test_every_family_the_rules_data_names_is_a_family():
+    """A family is named in rule prose as "`<name>` family"; each such name is a row
+    of FAMILIES (G's intro named a `stream-lifetime` family no row had)."""
+    import re
+
+    names = {f.name for f in (triage.TEXT_ONLY,) + triage.FAMILIES}
+    prose = json.dumps(
+        [triage._rules_data.PREAMBLE, triage._rules_data.CATEGORIES]
+        + triage._rules_data.RULES
+    )
+    said = set(re.findall(r"`([a-z0-9-]+)`(?:\\n|\s)+family", prose))
+    assert said and said <= names, said - names
+    assert not re.search(r"\bDerived for\b", prose)
 
 
 def facts_of(tmp_path, base, head):

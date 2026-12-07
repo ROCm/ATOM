@@ -14,12 +14,12 @@ on a copy that differs, which is how a disagreement with the deriver is caught.
 | `plugin-bridge`                       | E2 E3 | area `plugin`, build/product/test |
 | `atom-code`                           | B1 B2 B6 A3 D10 F2 | area `atom`, build/product/test |
 | `aiter-dep`                           | E1 B5 | any path, product |
-| `fp8-quant`                           | C1 C2 | area `atom`, product |
+| `fp8-quant`                           | C1 C2 | any path, product |
 | `cudagraph-capture`                   | D1 D4 | any path, product |
-| `env-var-registry`                    | HK5 | area `atom`, product |
-| `stream-sync`                         | G1 | area `atom`, product |
-| `blocking-queue`                      | G1b | area `atom`, product |
-| `scheduledbatch-mutation`             | H1 | area `atom`, product |
+| `env-var-registry`                    | HK5 | area `atom`, product; HK5 asks for a variable's entry in `atom/utils/envs.py`, ATOM's registry |
+| `stream-sync`                         | G1 | any path, product |
+| `blocking-queue`                      | G1b | any path, product |
+| `scheduledbatch-mutation`             | H1 | area `atom`, product; H1 is about `ScheduledBatch`, `atom/model_engine/scheduler.py`'s class |
 | `new-file`                            | HK1 | any path, build/product/prose/test, added by the PR |
 | `incomplete-code`                     | HK4 | any path, build/product/test |
 | `scattered-diff`                      | HK2 | any path, build/product/prose/test, 3+ top-level directories |
@@ -29,10 +29,10 @@ on a copy that differs, which is how a disagreement with the deriver is caught.
 | `flydsl-unbounded-descriptor`         | D11 | area `flydsl`, build/product/test |
 | `cpu-gpu-sync`                        | G2 | area `model-code`, build/product/test |
 | `batch-consumer-purity`               | H2 | area `model-runner`, build/product/test |
-| `production-kernel-belongs-in-aiter`  | E4 | area `atom`, product |
-| `model-construction-code`             | B7 | area `model-construction`, product |
+| `production-kernel-belongs-in-aiter`  | E4 | any path, product |
+| `model-construction-code`             | B7 | area `model-construction`, product; B7's `prefix=` is an argument of the parallel-linear constructors of `atom/model_ops/linear.py`, which ATOM's models build |
 | `stateful-prefix-cache`               | I1 | area `stateful-cache`, build/product/test |
-| `atom-process-code`                   | J1 | area `atom`, product, not `plugin`/`process-env-module` |
+| `atom-process-code`                   | J1 | area `atom`, product, not `plugin`/`process-env-module`; J1's allowed forms are `atom/process_env.py`'s, for the process ATOM's engine owns; atom/plugin/ runs in a host engine's process |
 | `atom-env-var-outside-registry`       | N1 | area `engine`, build/product/test |
 | `new-env-var-defaults-off`            | N2 | area `env-registry`, build/product/test |
 | `model-specific-logic-in-common-path` | N3 | area `common-path`, build/product/test |

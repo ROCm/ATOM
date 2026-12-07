@@ -157,9 +157,8 @@ _"The change pins the same data twice without freeing the original."_
         "intro": """\
 _"Written on stream A, consumed on stream B — no sync between them."_
 
-**Derived (both G1 and G1b)** for every code change under `atom/`: the `stream-lifetime`
-family is keyed on the path, not on the diff's text. A scan of added lines for stream API
-calls missed G1's own citation, ATOM#1369, whose hazard is a bare tensor handoff with no
+G1 and G1b are derived by path, not by the diff's text (each rule says which families):
+a scan of added lines for stream API calls missed G1's own citation, ATOM#1369, whose hazard is a bare tensor handoff with no
 stream call in the diff at all. What to look for is below: a stream created or handed off
 (`cuda.Stream(`, `.record_stream(`, `.wait_stream(`, `.set_stream(`, `.to(...,
 non_blocking=True)`), or a tensor produced on one stream and consumed on another.
@@ -635,8 +634,7 @@ Trigger params: `block_table`, `alibi_slopes`, `window_size`, `logits_soft_cap`,
 Real example (aiter#3576): `block_table is not None` False-branch computed dense attention silently.
 No ATOM-native instance found despite search — carried from aiter and labeled as such, the
 same way H1/G2 mark their uncited rules; kept because the trigger (new dispatch gate on one
-of five named params) matches B2/B6's well-evidenced siblings in the same `dispatch-change`
-family closely enough to be a sound preventive check, not because an ATOM PR proves it.
+of five named params) matches its well-evidenced dispatch siblings B2 and B6 closely enough to be a sound preventive check, not because an ATOM PR proves it.
 → `🔴 [param] silently ignored in [branch] — assert or forward`
 
 """,
@@ -725,7 +723,7 @@ Real examples: `getattr(self.args,'n_shared_experts',0)` silent zero fallback �
         "title": "Parallel linear layer constructed without `prefix=` takes the wrong quant path** 🔴",
         "body": """\
 A `ColumnParallelLinear` / `RowParallelLinear` / `ReplicatedLinear` / `MergedColumnParallelLinear` / `QKVParallelLinear` built without a `prefix=` argument queries `get_layer_quant_config` with the empty string, which cannot match any entry in the checkpoint's `quantization_config.modules_to_not_convert` (or any per-layer override list keyed the same way). A layer the checkpoint ships in BF16 silently falls through to the global quant spec instead, builds with an uninitialized `weight_scale`, and the weight loader casts the BF16 tensor into the quant dtype slot. No crash — wrong numerics only, and only on the layers that needed the exclusion.
-Derived for every PR changing product code under `atom/models/` or `atom/model_ops/` (triage reads the path, not the diff's text: a constructor call spans hunks, and another call's `prefix=` reads as its own). Check: every new/changed parallel-linear constructor call there passes `prefix=` — most often missing on a new or newly-wired auxiliary head (MTP/draft/entry-proj) where the main model's layers already pass `prefix` and the new one was copy-pasted without it.
+Triage reads the path, not the diff's text: a constructor call spans hunks, and another call's `prefix=` reads as its own. Check: every new/changed parallel-linear constructor call there passes `prefix=` — most often missing on a new or newly-wired auxiliary head (MTP/draft/entry-proj) where the main model's layers already pass `prefix` and the new one was copy-pasted without it.
 ATOM's own `.claude/commands/add-model.md` states the mechanism directly: "For the exclusion to work, `ColumnParallelLinear` must receive the correct `prefix` argument so `get_layer_quant_config(prefix)` can match" — `prefix=""` → `get_layer_quant_config("")` → global FP8 config → BF16 weight cast to FP8 → zeros; `prefix` matching a `modules_to_not_convert` entry → BF16 preserved.
 Real example (ATOM#755, fixed `954a66f8c`): Qwen3-Next MTP's `fc` was constructed via `ColumnParallelLinear` with no `prefix=`. `LinearBase` queried the empty string against `exclude_layers`, missed, fell back to the global FP8 spec, and built the layer with an uninitialized `weight_scale` — "the dtype-cast path... silently turned the bf16 weight into garbage FP8." Fixed by mirroring `qwen3_5_mtp.py:50`, which already passed `prefix` correctly. This was one of three independent root causes an ablation table in the same commit proves were all required: with it, MTP accept rate on Qwen3-Next-80B-A3B-Instruct-FP8/TP=4 went from 0.00% (0/11000) to 60.14% (4210/7000).
 → `🔴 [layer] constructed without prefix= — get_layer_quant_config("") cannot match modules_to_not_convert, [layer] silently takes the wrong quant path`
@@ -1052,8 +1050,8 @@ source of truth"); ATOM#2510 (new `ATOM_MHC_GLUON_POST_PRE` env-var — closed,
 fix should be in aiter side"). ATOM#987 is the same boundary one layer up (a CI
 job, not a kernel): closed as "wrong repo... the intent is a downstream CI check
 in ROCm/aiter."
-Derived for every product-code change under `atom/` (by path: whether a file holds a
-kernel is in its text), but the finding is about **new** files only: ATOM has 116
+Triage reads the path (whether a file holds a kernel is in its text), but the finding
+is about **new** files only: ATOM has 116
 existing Triton kernel files, and editing an existing, already-ATOM-resident kernel is
 not the thing these closures are about. The trigger is a
 **new** file (not a new function in an existing file) that is both self-contained
@@ -1147,8 +1145,8 @@ Trigger: a diff calls `.append(`, `.extend(`, `.add_(`, `.fill_(`, or slice/inde
 Source: sglang `.claude/rules/schedule-batch-out-of-place-mutation.md`, adapted to ATOM's `ScheduledBatch`. Borrowed, not ATOM-native — no ATOM PR citation yet.
 **Defect shape never found in a real PR.** This is a stronger statement than "no
 ATOM PR citation yet" above: across two increments, nobody has produced a real ATOM diff,
-open or closed, merged or not, with this shape (H1 is derived for every code change under
-`atom/`, by path, so its appearing in a `rules=` line says nothing about the diff).
+open or closed, merged or not, with this shape (H1 is derived by path, so its appearing
+in a `rules=` line says nothing about the diff).
 Re-searched: `gh search prs`/`gh search issues` for
 "ScheduledBatch mutate"/"prev_batch mutated"/"immutable snapshot" (no relevant hits), and
 grepped the full tree for `batch.<field>.append(`/`.extend(`/`.add_(`/`.fill_(`/`prev_batch.
@@ -1203,7 +1201,7 @@ Decided by the user on 2026-12-01, blocking: code under `atom/` must not leave t
 2. One entrypoint setup function per kind of process, called only from that process's entrypoint (the server's `main`, a spawned worker's entry function), for a library that reads the environment throughout the process's life: aiter's `AITER_*`, torch.distributed's `MASTER_ADDR` / `MASTER_PORT`.
 3. One named exception, `set_compile_cache_dirs`, called only by `compiler_inferface.InductorAdaptor.initialize_cache`: the Inductor / Triton cache dirs are known only once a compile has hashed what it traced, and torch (2.9) takes them only from the environment (`torch._inductor.runtime.cache_dir_utils`, its compile workers' env, its Triton heuristics' `os.getenv`), so neither an entrypoint nor a scope can carry them. A new exception needs the same kind of evidence that no other interface exists; revisit this one when torch grows a config setting.
 A child process gets its environment explicitly — `subprocess`'s `env=`, or for a multiprocessing `spawn` worker through the worker's arguments, applied by that worker's entrypoint setup; where the child reads the value as its interpreter starts, before any entrypoint of its own runs (the diffusion workers' `ATOM_LOG_LEVEL` in `atom/diffusion/engine/core_manager.py`, the API server's `LD_PRELOAD`), the spawn runs inside `scoped_env`, around just the spawn — never by otherwise changing this process before the spawn. Everything else is the defect, in any module other than `process_env.py`: `os.environ[...] = x`, `os.environ.setdefault` / `update` / `pop` / `clear`, `del os.environ[...]`, `os.putenv` / `os.unsetenv` — a hand-rolled save-and-restore around a call included: that is `scoped_env` written a second time, and it goes through `scoped_env`. Why 🔴 rather than a P-style convention: a leaked variable changes what an unrelated library computes later in the same process — another arch, another cache, another compile mode — far from the line that set it, and the failure moves with import and test order, so a serial run can pass because of the leak and a parallel one fail without it.
-Derived for every PR changing product code under `atom/`, outside `atom/process_env.py` and `atom/plugin/` (triage reads the path, not the diff's text: a line-by-line scan read a write inside a string as a write and missed one after `//`). Check every added or changed line there that writes the environment — `os.environ[...] =` or any augmented assignment (`+=`, `|=`, ...), `os.environ |=`, `os.environ.setdefault(` / `.update(` / `.pop(` / `.popitem(` / `.clear(`, `del os.environ`, `os.putenv(` / `os.unsetenv(` — and a write through an alias (`env = os.environ`, `from os import environ`) the same; the tree's CPU test `tests/test_process_env_rule.py` enforces this rule on every module.
+Triage reads the path, not the diff's text: a line-by-line scan read a write inside a string as a write and missed one after `//`. Check every added or changed line there that writes the environment — `os.environ[...] =` or any augmented assignment (`+=`, `|=`, ...), `os.environ |=`, `os.environ.setdefault(` / `.update(` / `.pop(` / `.popitem(` / `.clear(`, `del os.environ`, `os.putenv(` / `os.unsetenv(` — and a write through an alias (`env = os.environ`, `from os import environ`) the same; the tree's CPU test `tests/test_process_env_rule.py` enforces this rule on every module.
 Real example (fix not merged yet — on branch `fix/env-writes-entrypoint-only`, no PR number or merged sha at the time of writing; replace this note with them when it lands): `atom/models/deepseek_v41/mono/hi_contract.py`'s `check()` did `os.environ.setdefault("ARCH", "gfx950")` and `os.environ.setdefault("FLYDSL_GPU_ARCH", "gfx950")` and never restored them (lines 52-53 on `origin/main` at `99c4d7da12`). In the unit suite, `test_deepseek_v41_mono_hi_contract` ran before `tests/test_minimax_m3_mono_build_key.py` and `tests/test_minimax_m3_mono_contract.py` in the same process; those two set only `ARCH`, so they passed serially only on the leaked `FLYDSL_GPU_ARCH`, and 34 of their cases failed once the suite ran under pytest-xdist in separate worker processes — found 2026-12-01 while splitting the Pre Checkin unit tests. A sweep of `origin/main` found 43 such writes under `atom/`; the 41 outside `atom/plugin/` are being moved to the two allowed forms on the same branch.
 How this instance meets the bar at the top of this file: the defect is in merged ATOM code and its failure was observed on ATOM's own test suite, not carried from aiter or sglang. The "merged fix" half is not met yet, which is why the line above says so, as A3 does for its unmerged commit.
 → `🔴 [file]:[line] writes [VAR] into the process environment and leaves it changed — wrap just the library call in process_env.scoped_env(...), or move it into this process's entrypoint setup; a child gets it through env= or its spawn arguments`
@@ -1374,8 +1372,8 @@ The reviewer's standing objection to a special case is not that special cases ar
 that the PR stops at the symptom. A comment that calls its own code a workaround, a hack, or
 temporary is the author telling you where the real defect is — and the review's job is to ask
 why it is not fixed there instead.
-Derived for every product-code change: whether a change stops at the symptom is the
-reviewer's question for any of them, and a comment saying so is only the case the author
+Whether a change stops at the symptom is the reviewer's question for any product
+change, and a comment saying so is only the case the author
 admitted. Look for: an added comment calling the code a `workaround` / `work around` /
 `temporar*` / `for now` / `hack` / `WAR` (measured over 40 merged PRs: 5% carry one), and
 an unlabelled special case -- a branch on one model, shape or caller that patches where a

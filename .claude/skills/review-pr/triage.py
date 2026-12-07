@@ -190,7 +190,10 @@ class Family(NamedTuple):
     least `at_least` of the PR's paths -- or of their top-level directories, with
     `per_top` -- have a type in `types`, are in area `area` (None: any path), in none of
     the areas `unless`, with `fact` import it (or their head blob did not parse), and
-    with `new_only` are added by the PR (is_new)."""
+    with `new_only` are added by the PR (is_new). `why` says why a family asked of
+    product code is asked of only part of it (an area or `unless`): the ATOM-only
+    symbol or file its rules are about, which product code elsewhere (atomrl/) cannot
+    reach; every such family carries one (triage_test)."""
 
     name: str
     rules: str
@@ -201,6 +204,11 @@ class Family(NamedTuple):
     per_top: bool = False
     fact: str | None = None
     new_only: bool = False
+    why: str = ""
+
+    def narrower_than_product(self):
+        """Whether the family is asked of product code, but not of all of it."""
+        return self.types == PRODUCT and (self.area is not None or bool(self.unless))
 
 
 # git's status letters for a path the merge base already has: modified, type changed,
@@ -245,13 +253,26 @@ FAMILIES = (
     # What these defects use -- an fp8 dtype, a CUDA graph, the process environment, a
     # stream, a blocking queue, a ScheduledBatch -- is reached through names no list
     # holds whole (an alias, a re-export, a method of an object passed in): every such
-    # list had a gap. Asked of every product file their area holds.
-    Family("fp8-quant", "C1 C2", "atom", PRODUCT),
+    # list had a gap. Asked of every product file, atomrl/ too, unless the defect is
+    # about an ATOM-only symbol (`why`).
+    Family("fp8-quant", "C1 C2", None, PRODUCT),
     Family("cudagraph-capture", "D1 D4", None, PRODUCT),
-    Family("env-var-registry", "HK5", "atom", PRODUCT),
-    Family("stream-sync", "G1", "atom", PRODUCT),
-    Family("blocking-queue", "G1b", "atom", PRODUCT),
-    Family("scheduledbatch-mutation", "H1", "atom", PRODUCT),
+    Family(
+        "env-var-registry",
+        "HK5",
+        "atom",
+        PRODUCT,
+        why="HK5 asks for a variable's entry in `atom/utils/envs.py`, ATOM's registry",
+    ),
+    Family("stream-sync", "G1", None, PRODUCT),
+    Family("blocking-queue", "G1b", None, PRODUCT),
+    Family(
+        "scheduledbatch-mutation",
+        "H1",
+        "atom",
+        PRODUCT,
+        why="H1 is about `ScheduledBatch`, `atom/model_engine/scheduler.py`'s class",
+    ),
     NEW_FILE,
     Family("incomplete-code", "HK4"),
     # Three or more top-level directories.
@@ -269,11 +290,19 @@ FAMILIES = (
     Family("batch-consumer-purity", "H2", "model-runner"),
     # E4 (ATOM#2465, #1104, #2510, #1593): a kernel landed in ATOM's product code instead
     # of aiter. A kernel is written in more ways than a path or an import names (a
-    # FlyDSL builder, an inline HIP string): asked of every product file under atom/.
-    Family("production-kernel-belongs-in-aiter", "E4", "atom", PRODUCT),
+    # FlyDSL builder, an inline HIP string): asked of every product file, atomrl/ too
+    # (atomrl/atomrl/lumen/kernels/ holds Triton kernels of its own).
+    Family("production-kernel-belongs-in-aiter", "E4", None, PRODUCT),
     # B7 (ATOM#755): a parallel-linear constructor with no prefix= -- a call spans hunks,
     # so the reviewer is asked about every one in model construction code.
-    Family("model-construction-code", "B7", "model-construction", PRODUCT),
+    Family(
+        "model-construction-code",
+        "B7",
+        "model-construction",
+        PRODUCT,
+        why="B7's `prefix=` is an argument of the parallel-linear constructors of "
+        "`atom/model_ops/linear.py`, which ATOM's models build",
+    ),
     # I1 (issue #1417, PR #1423, #1573): today's locus of the stateful-cache invariant.
     Family("stateful-prefix-cache", "I1", "stateful-cache"),
     # J1, the iron rule (user, 2026-12-01): product code under atom/ must not leave the
@@ -285,6 +314,8 @@ FAMILIES = (
         "atom",
         PRODUCT,
         frozenset(("plugin", "process-env-module")),
+        why="J1's allowed forms are `atom/process_env.py`'s, for the process ATOM's "
+        "engine owns; atom/plugin/ runs in a host engine's process",
     ),
     # N1 (ATOM#2535): an engine tunable read outside atom/utils/envs.py.
     Family("atom-env-var-outside-registry", "N1", "engine"),
@@ -436,14 +467,23 @@ ALL_RULES = " ".join(
 )
 
 
+def derived_for(rule_id):
+    """The sentence saying which paths derive `rule_id`, from the FAMILIES rows that
+    carry it (and TEXT_ONLY's), or '' for none: the one source of every rule's
+    derivation, never written by hand in _rules_data."""
+    rows = [f for f in (TEXT_ONLY,) + FAMILIES if rule_id in f.rules.split()]
+    said = [f"`{f.name}` ({condition(f)}{'; ' + f.why if f.why else ''})" for f in rows]
+    return f"Derived by {', '.join(said)}.\n" if said else ""
+
+
 def rule_text(rule):
     """One rule as rules.md shows it: a housekeeping table row, else its bold heading
-    line and its body."""
+    line, the families that derive it (derived_for) and its body."""
     if "trigger" in rule:
         return (
             f"| {rule['id']} {rule['title']} | {rule['trigger']} | {rule['flag']} |\n"
         )
-    return f"**{rule['id']} — {rule['title']}\n{rule['body']}"
+    return f"**{rule['id']} — {rule['title']}\n{derived_for(rule['id'])}{rule['body']}"
 
 
 def render_rules():
@@ -528,7 +568,8 @@ def render_mapping():
     ]
     for f in rows:
         lines.append(
-            f"| `{f.name}`{' ' * (width - len(f.name))} | {f.rules} | {condition(f)} |"
+            f"| `{f.name}`{' ' * (width - len(f.name))} | {f.rules} | {condition(f)}"
+            + (f"; {f.why} |" if f.why else " |")
         )
     excl = sorted(UNREACHABLE_BY_DESIGN)
     if excl:

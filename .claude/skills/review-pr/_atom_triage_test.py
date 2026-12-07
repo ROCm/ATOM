@@ -173,12 +173,14 @@ def test_a_candidate_target_is_kinds_answer(path, want):
 
 
 def test_the_skills_own_source_is_code_and_derives_by_its_path(tmp_path):
-    """The skill's source is code (kind's type); no atom/ family reads it, whatever its
-    lines quote: one answer, kind()'s."""
+    """The skill's source is code (kind's type): every product family reads it, no
+    atom/ family does, whatever its lines quote: one answer, kind()'s."""
     assert _atom_triage.kind(".claude/skills/x/m.py").type == "product"
-    _, facts = scoped(tmp_path, [".claude/skills/x/m.py"], line="x = cast(y, fp8)\n")
-    assert "fp8-quant" not in facts["families"]
-    assert "product-code" in facts["families"]
+    _, facts = scoped(
+        tmp_path, [".claude/skills/x/m.py"], line="x = ScheduledBatch()\n"
+    )
+    assert "scheduledbatch-mutation" not in facts["families"]
+    assert {"product-code", "fp8-quant"} <= set(facts["families"])
 
 
 def test_a_diff_of_prose_alone_is_text_only():
