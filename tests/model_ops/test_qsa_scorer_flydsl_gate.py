@@ -61,16 +61,16 @@ def _stub_scorers(qsa, monkeypatch, calls):
 
 def _prefill_batch(index_heads, page_size=FLYDSL_PAGE, table_width=4):
     """A >256-row prefill, the row count at which the FlyDSL scorer applies."""
-    return dict(
-        q=torch.zeros(ROWS, index_heads, HEAD_DIM, dtype=torch.bfloat16),
-        compressed_k_cache=torch.zeros(
+    return {
+        "q": torch.zeros(ROWS, index_heads, HEAD_DIM, dtype=torch.bfloat16),
+        "compressed_k_cache": torch.zeros(
             PAGES, page_size, 1, HEAD_DIM, dtype=torch.bfloat16
         ),
-        page_table=torch.zeros(2, table_width, dtype=torch.int32),
-        token_to_request=torch.zeros(ROWS, dtype=torch.int32),
-        query_positions=torch.arange(ROWS, dtype=torch.int32),
-        context_lens=torch.full((2,), ROWS, dtype=torch.int32),
-    )
+        "page_table": torch.zeros(2, table_width, dtype=torch.int32),
+        "token_to_request": torch.zeros(ROWS, dtype=torch.int32),
+        "query_positions": torch.arange(ROWS, dtype=torch.int32),
+        "context_lens": torch.full((2,), ROWS, dtype=torch.int32),
+    }
 
 
 @pytest.mark.parametrize(
