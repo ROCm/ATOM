@@ -10,8 +10,13 @@ ATOM's step metadata.
 
 The FP4PTPC checkpoint runs only with its routed experts converted to per-channel FP8 at load, as in native ATOM: the
 launch passes ATOM's online quantization through `--model-loader-extra-config` (below). Without it the plugin refuses
-the checkpoint before loading weights, as native ATOM refuses it without `--online_quant_config`. Use aiter a53213dc4
-or later (the commit native ATOM's DeepSeek-V4.1-Flash recipe pins).
+the checkpoint before loading weights, as native ATOM refuses it without `--online_quant_config`.
+
+Use aiter aa62b8657 or later, with the FlyDSL version that aiter commit pins (0.5.3 at aa62b8657, 0.5.5 at 607b87792).
+When the plugin builds the model it imports ATOM's attention modules, which import aiter's `q_nope_prestored_supported`
+(`aiter.ops.triton.fusions.fused_kv_cache`, added in aa62b8657) on every GPU, although only gfx1250 uses the answer.
+With older aiter, a53213dc4 included, the server exits at start-up with that `ImportError`, before any weight is read.
+This configuration was validated on MI308X with aiter 607b87792 and FlyDSL 0.5.5.
 
 ## Launching Server
 
@@ -72,8 +77,8 @@ does not hold this model's (`dsv4`).
 
 `--kv-cache-dtype` takes `bfloat16` (BF16 pool) or `fp8_e4m3` (FP8 pool). `fp8_e4m3` is refused before the weights
 load when aiter's `get_mla_sparse_prefill_v41_backend` reports no FP8 backend for this model's attention on the device;
-with aiter a53213dc4 that covers gfx950 / gfx1250 only, so on MI308X (gfx942) launch with `bfloat16`. The indexer's FP8
-index plane is separate and is not affected.
+through aiter 607b87792 that covers gfx950 / gfx1250 only, so on MI308X (gfx942) launch with `bfloat16`. The indexer's
+FP8 index plane is separate and is not affected.
 
 ## Radix cache
 
