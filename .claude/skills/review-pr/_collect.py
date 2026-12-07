@@ -41,8 +41,6 @@ REQUIRED = [
 OPTIONAL = [
     # The diff the review read.
     "pr.diff",
-    # Which entrypoint ran each side, and whether the refutation was cross-family.
-    "agents.txt",
     # The Scope line fetch.sh recorded and the round it read, beside the card.
     "scope.json",
     # The panel's record: every finder's findings, which finders counted, every seat's

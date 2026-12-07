@@ -7,9 +7,8 @@
 #
 # This is the backend of the atom-bot review workflow, and can also be run by hand.
 #
-# ⚠️ Cross-family strength: one verifier seat (the default) is the refuter alone --
-#    ATOM_REVIEW_REFUTER_AGENT, else the worker's own family. With more seats they alternate
-#    between a second family and the worker's, so a panel is mixed whenever one exists.
+# The verifier is ATOM_REVIEW_REFUTER_AGENT (another model family, when the runner has one),
+# else the finder's own agent.
 set -euo pipefail
 
 . "$(dirname "${BASH_SOURCE[0]}")/_run_lib.sh"   # the two defaults, and every part below
@@ -24,20 +23,14 @@ PR="${1:?usage: run_one.sh <pr> [owner/repo]}"
 REPO="${2:-ROCm/ATOM}"
 SKILL="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"   # .claude/skills/review-pr
 PROJ="$(git -C "$SKILL" rev-parse --show-toplevel)"     # repo root
-STATUS="${GITHUB_WORKSPACE:-$PROJ}/.atom-review-status"
 say() { echo "[run_one #$PR] $*"; }
-# Classify a failed review so the notify step @-mentions its owner (_notify.py OWNERS):
-#   model -> the model backend | flow -> this review pipeline | env -> runner box.
-# Writes <class>TAB<message> to the status file the workflow reads, plus an ::error annotation.
-fail() {  # <class> <exit-code> <message...>
-  local cls="$1" code="$2"; shift 2
-  say "$*"
-  echo "::error title=${ATOM_BOT_LOGIN:-aiter-bot}::[$cls] $*"
-  printf '%s\t%s\n' "$cls" "$*" > "$STATUS"
+# A failed review: an ::error annotation with the reason, and a non-zero exit (the workflow
+# then comments on the PR with the run's URL).
+fail() {  # <exit-code> <message...>
+  local code="$1"; shift
+  echo "::error title=review-pr::$*"
   exit "$code"
 }
-rm -f "$STATUS"   # fresh run: never inherit a previous run's verdict
-# A status for every unclassified end, however it ends (_run_lib.sh run_traps).
 run_traps
 
 # The run's deadline, inside the job's timeout-minutes, anchored at the start: the fetch,
@@ -51,12 +44,8 @@ export CLAUDE_CODE_DISABLE_UNKNOWN_MODEL_WINDOW_ENFORCEMENT=1 PYTHONUTF8=1
 # (`claude` on PATH), talking to the endpoint ANTHROPIC_BASE_URL names when it is set,
 # else Claude Code's default. A runner whose agent needs a wrapper names it in its .env.
 AGENT="$ATOM_REVIEW_AGENT"
-# Cross-family: ATOM_REVIEW_REFUTER_AGENT names an entrypoint of another model family, a
-# single executable (AGENT_ARGS are appended to it; RUNNER-SETUP.md section 2). One seat
-# (the default) is REFUTER_BIN, the worker's own unless that is set.
+# The verifier's entrypoint, a single executable (AGENT_ARGS are appended to it).
 REFUTER_BIN="${ATOM_REVIEW_REFUTER_AGENT:-$AGENT}"
-
-prompt_gate
 
 fetch_work
 say "WORK=$W"
@@ -67,22 +56,6 @@ reviewed_stop
 agent_root
 
 run_panel
-
-# Who ran each seat, decided in the shell where no agent reports on itself. The card's
-# Panel line (written by _panel.py) carries the same, with each verifier's name.
-_other=""
-for _v in ${VERIFIERS[@]+"${VERIFIERS[@]}"}; do [ "$_v" = "$AGENT" ] || _other=1; done
-{ printf 'finders:   %s x %s\n' "$AGENT" "$NF"
-  printf 'verifiers: %s\n' "${VERIFIERS[*]:-none (no finding to vote on)}"
-  if [ "${#VERIFIERS[@]}" -eq 0 ]; then
-    printf 'cross-family: n/a -- no verifier ran\n'
-  elif [ -n "$_other" ]; then
-    printf 'cross-family: YES\n'
-  else
-    printf 'cross-family: NO -- every verifier is the finders own entrypoint; point\n'
-    printf '  ATOM_REVIEW_REFUTER_AGENT at a different model to restore it.\n'
-  fi
-} > "$W/agents.txt"
 
 gate_and_collect
 

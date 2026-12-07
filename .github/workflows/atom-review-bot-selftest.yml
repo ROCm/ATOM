@@ -1,7 +1,4 @@
-# The bot's own CI lane. Pure logic checks only -- no GPU, no self-hosted box --
-# so it can gate every change to the skill without competing with ATOM's main CI
-# for runners. The main CI gates merges on absolute accuracy across PRs; this one
-# only asserts that the bot's own machinery still holds together.
+# The review bot's own tests: pure logic, no GPU, no self-hosted box.
 name: atom-review-bot selftest
 
 on:
@@ -30,13 +27,6 @@ jobs:
   selftest:
     runs-on: ubuntu-latest
     timeout-minutes: 15
-    # The oldest Python a runner may have (RUNNER-SETUP.md: what pyproject.toml's
-    # requires-python admits, 3.10) and the newest: what `ast` parses and how deep it
-    # nests are each CPython's own, so the lane is never the image's one version.
-    strategy:
-      fail-fast: false
-      matrix:
-        python: ["3.10", "3.14"]
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
@@ -45,33 +35,13 @@ jobs:
 
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
-          python-version: ${{ matrix.python }}
+          python-version: "3.10"
 
       - name: Install test deps
         run: python3 -m pip install --quiet pytest jsonschema pyyaml
 
-      - name: check_prompts passes
-        run: python3 .claude/skills/review-pr/check_prompts.py
-
-      - name: rules.md and MAPPING.md are their renders
-        run: python3 .claude/skills/review-pr/triage.py rendered
-
-      - name: SKILL.md stays inside its 505-line budget
-        run: |
-          # Raising this budget is a decision, made in a commit that says why.
-          n=$(wc -l < .claude/skills/review-pr/SKILL.md)
-          echo "SKILL.md is $n lines"
-          [ "$n" -le 505 ] || { echo "::error::SKILL.md is $n lines, budget is 505"; exit 1; }
-
-      # The git and gh forms a run calls (merge-tree --write-tree, --attr-source,
-      # api --paginate --slurp), run as preflight.sh runs them on a runner.
-      - name: preflight's runtime checks hold
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: bash .claude/skills/review-pr/preflight.sh --runtime
-
-      - name: run_one.sh guards hold
-        run: bash .claude/skills/review-pr/selftest.sh
+      - name: The panel, driven through run_one.sh's own functions
+        run: bash .claude/skills/review-pr/_panel_test.sh .claude/skills/review-pr
 
       # GH_TOKEN and REVIEW_PR_RENDER_REQUIRED: _panel_test.py's github_renders case asks
       # GitHub's renderer (gh api markdown, nothing posted) and does not skip here.

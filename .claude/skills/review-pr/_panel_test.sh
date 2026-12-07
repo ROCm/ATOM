@@ -3,11 +3,10 @@
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
 # Copyright (c) 2026 ATOM Project Contributors
 # Drive run_one.sh's own run_panel (_run_lib.sh, with the real run_agent and _panel.py)
-# against a stub agent, and assert what reaches the card: the counts the knobs set, a
-# majority of seats posting, the verifiers folding a duplicate, a timed-out verifier
-# abstaining, every verifier faulting or timing out classified, a finder that times out
-# or leaves its steps undone named while the others go on, what an agent prints kept out
-# of the job log, and a run TERMed mid-panel leaving no agent running.
+# against a stub agent, and assert what reaches the card: the verifier's vote decides a
+# finding, an unfinished finder or verifier stops the run, a finder whose steps are
+# undone is refused, what an agent prints stays out of the job log, and a run TERMed
+# mid-panel leaves no agent running.
 set -uo pipefail
 # usage: _panel_test.sh <skill dir>
 S="$1"
@@ -15,7 +14,7 @@ T=$(mktemp -d); WR=$(mktemp -d); fails=0
 mkdir -p "$T/skill"
 cp "$S/_panel.py" "$S/_identity.py" "$T/skill/"
 # render.sh stand-in: the prompt is just what the stub agent needs to know.
-printf '#!/usr/bin/env bash\necho "$1 $2 ${VOTER:-} ${LENS:-}"\n' > "$T/skill/render.sh"
+printf '#!/usr/bin/env bash\necho "$1 $2 ${VOTER:-}"\n' > "$T/skill/render.sh"
 # The repository the findings point into: a.py and b.py at the base and at the head.
 R="$T/repo"; mkdir -p "$R"
 g() { git -C "$R" -c user.name=t -c user.email=t@t "$@"; }
@@ -41,13 +40,6 @@ if ("--dangerously-skip-permissions" in sys.argv or "bypassPermissions" in sys.a
         or f"Edit(/{own}/**)" not in args or args[args.index(f"Edit(/{own}/**)") - 1] != "--allowedTools"
         or args[-1] != "-p" or not os.path.isabs(own)):
     sys.exit(97)
-if sys.argv[-1] == "Reply with the single word: ok":  # agent_ping
-    if scen == "noping":
-        sys.exit(1)
-    if scen == "slowping":
-        time.sleep(1.2)
-    print("ok")
-    sys.exit(0)
 kind, d, *rest = sys.argv[-1].split()
 if os.path.realpath(own) != os.path.realpath(d):  # it writes its own directory alone
     sys.exit(97)
@@ -55,53 +47,37 @@ d = pathlib.Path(d)
 # What an agent prints goes to its log, never the job log: a workflow command here must
 # not reach the output the harness sees.
 print("::error title=forged::printed by an agent")
-undone = (here / "undone").read_text().strip()
 row = {"side": "head", "line": 3, "sev": "warn", "class": "K3", "problem": "p.",
        "action": "**Author must** a.", "refutation": "opened a.py:3; the guard is missing."}
 if kind == "worker":
-    if scen == "finder-timeout" and d.name == "finder-2":
-        time.sleep(5)
+    if scen == "finder-fault":
+        sys.exit(1)
     if scen == "hang":  # still running when the run is killed; a child of its own beside it,
         # its directory on its command line, where the check below looks for it
         subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)", str(d)])
         (d / "started").write_text("1")
         time.sleep(60)
-    files = {"finder-1": ["a.py"], "finder-2": ["a.py", "b.py"]}.get(d.name, [])
-    rows = [dict(row, file=f) for f in files]
+    rows = [dict(row, file="a.py")]
     steps = {
         "priors": {},
         "answers": {q: "x" for q in ("Q1", "Q2", "Q3", "Q4", "Q5", "Q7.5")},
         "diagnostic": {c: "opened a.py: clean" for c in "123456"},
         "core_files": {},
-        "ledger": {"K3": {"verdict": "FIRE" if rows else "CLEAR", "why": "a.py:3"}},
+        "ledger": {"K3": {"verdict": "FIRE", "why": "a.py:3"}},
     }
-    if undone == d.name:
+    if scen == "undone":
         del steps["ledger"]
     (d / "findings.jsonl").write_text("".join(json.dumps(r) + "\n" for r in rows))
     (d / "steps.json").write_text(json.dumps(steps))
     card = {"what": "Does x.", "validation": "N/A -- nothing to run"}
     (d / "card.json").write_text(json.dumps(card) + "\n")
     sys.exit(0)
-seat = rest[0].split("-")[0] if rest else ""
 found = [json.loads(l) for l in (d / "union.jsonl").read_text().splitlines() if l.strip()]
-if scen == "v-fault" or (scen == "mixed" and seat in ("v1", "v2")):
-    sys.exit(1)
-if scen in ("v-timeout", "mixed"):
+if scen == "v-timeout":
     time.sleep(5)
-votes = {  # (seat, file) -> vote; a missing pair is SURVIVED
-    ("v2", "b.py"): "KILLED", ("v3", "a.py"): "KILLED", ("v3", "b.py"): "KILLED",
-}
-if scen == "verifier-timeout":
-    votes = {("v3", "a.py"): "KILLED"}
-out = []
-for f in found:
-    b = {"id": f["id"], "vote": votes.get((seat, f["file"]), "SURVIVED"), "why": "opened it"}
-    if f["id"] == "r1.2.1" and seat in ("v1", "v2") and scen == "plain":
-        b["duplicate_of"] = "r1.1.1"
-    out.append(b)
+vote = "KILLED" if scen == "killed" else "SURVIVED"
+out = [{"id": f["id"], "vote": vote, "why": "opened it"} for f in found]
 (d / "ballot.jsonl").write_text("".join(json.dumps(b) + "\n" for b in out))
-if scen == "verifier-timeout" and seat == "v2":
-    time.sleep(5)  # wrote its ballot, then ran out of time: its votes must not count
 EOF
 chmod +x "$T/agent"
 
@@ -119,17 +95,15 @@ region() {  # <W> <agent> -> the lines that run run_panel on W with its collabor
   echo 'set -euo pipefail'
   printf '. %q\n' "$S/_run_lib.sh"
   echo 'say() { :; }'
-  echo 'fail() { echo "fail $1: $3"; exit 0; }'
-  printf 'W=%s\nSKILL=%s\nPROJ=%s\nAGENT_ROOT=%s\nAGENT=%s\nREFUTER_BIN=%s\nSTATUS=%s\n' \
-    "$1" "$T/skill" "$T" "$T" "$2" "$2" "$1/status"
+  echo 'fail() { echo "fail $1: $2"; exit 0; }'
+  printf 'W=%s\nSKILL=%s\nPROJ=%s\nAGENT_ROOT=%s\nAGENT=%s\nREFUTER_BIN=%s\n' \
+    "$1" "$T/skill" "$T" "$T" "$2" "$2"
   echo 'DEADLINE=$(( $(date +%s) + 3600 ))'
 }
 panel() {  # <scenario> [env...] -> the card's Review and Panel lines, or the failure
   local W; W=$(work)
   printf '%s\n' "$1" > "$T/scen"
-  env "${@:2}" bash -c 'printf "%s\n" "${UNDONE:-}"' > "$T/undone"
-  { region "$W" "${AGENT_UNDER_TEST:-$T/agent}"
-    echo 'agent_fail() { echo "agent_fail $1 $2"; exit 0; }'
+  { region "$W" "$T/agent"
     echo 'ATOM_AGENT_TIMEOUT=2; ATOM_REVIEW_RETRIES=1'
     echo 'run_panel'
     echo 'python3 "$SKILL/_panel.py" gate "$W" ${SEAT_NAMES[@]+"${SEAT_NAMES[@]}"} >/dev/null || true'
@@ -151,18 +125,12 @@ lacks() {  # <name> <output> <fixed string>
   if printf '%s\n' "$2" | grep -qF -- "$3"; then
     echo "  ❌ $1: '$3' in:"; printf '%s\n' "$2" | sed 's/^/       /'; fails=1; fi
 }
-three="ATOM_REVIEW_FINDERS=3 ATOM_REVIEW_VERIFIERS=3"
-
-out=$(panel default)
-want "the default is one finder and one verifier seat" "$out" "Panel: 1 finder(s); 1 of 1 verifier seat(s) voted (v1-agent), 1 needed"
-want "one seat decides alone" "$out" "Review: ⚠️ NEEDS WORK — 1 Important, 0 Nit"
-
-out=$(panel plain $three)
-want "the counts are the knobs'" "$out" "Panel: 3 finder(s); 3 of 3 verifier seat(s) voted"
-want "a majority posts, a majority kills, the verifiers fold the duplicate" "$out" "3 found, 1 posted, 1 killed, 0 held back, 1 folded into another"
+out=$(panel plain)
+want "one finder and one verifier seat" "$out" "Panel: 1 finder(s); 1 of 1 verifier seat(s) voted (v1-agent), 1 needed"
+want "a finding the verifier defends is posted" "$out" "Review: ⚠️ NEEDS WORK — 1 Important, 0 Nit"
 want "what an agent prints is in its log" "$out" "agent output: in its log"
 lacks "and never in the job log, where it could be a workflow command" "$out" "::error title=forged"
-# What union says quotes what the finders wrote: in the log, between ::stop-commands::
+# What union says quotes what the finder wrote: in the log, between ::stop-commands::
 # and the random token that resumes them.
 got=$(printf '%s\n' "$out" | python3 -c '
 import re, sys
@@ -175,53 +143,23 @@ ok = at is not None and any(
 print("stopped" if ok else "not stopped")')
 exact "union's output reaches the log with workflow commands stopped" "$got" "stopped"
 
-out=$(panel verifier-timeout $three)
-want "a timed-out verifier abstains" "$out" "2 of 3 verifier seat(s) voted (v1-agent, v3-agent), 2 needed"
-want "a finding short of a majority is held, the other posted" "$out" "3 found, 1 posted, 0 killed, 2 held back"
+out=$(panel killed)
+want "a finding the verifier kills is not posted" "$out" "Review: ✅ LGTM"
 
-out=$(panel v-fault $three)
-exact "every verifier faulting is a backend failure" "$out" "agent_fail verifier agent"
+out=$(panel v-timeout)
+want "a verifier that does not finish stops the run" "$out" "fail 6: the verifier did not finish"
+lacks "and nothing is decided" "$out" "Review:"
 
-out=$(panel v-timeout $three)
-exact "every verifier timing out is a timeout, not a fault" "$out" "agent_fail verifier timeout"
+out=$(panel finder-fault)
+want "a finder that fails stops the run" "$out" "fail 6: the finder did not finish"
 
-out=$(panel mixed $three)
-exact "two faults and a timeout, no ballot: the fault is named" "$out" "agent_fail verifier agent"
+out=$(panel undone)
+want "a finder that left a step undone is refused" "$out" "fail 8: union refused the finder's files"
 
-out=$(panel finder-timeout $three)
-want "a timed-out finder is named on the card" "$out" "finder-2 timed out"
-want "the others' findings still go to the vote" "$out" "1 found, 1 posted"
-
-out=$(panel plain $three UNDONE=finder-2)
-want "a finder that left a step undone is dropped, the review is not" "$out" "Panel: 2 finder(s), 1 dropped (finder-2)"
-
-out=$(panel slowping $three ATOM_SLOW_PROBE_S=0)
-want "an agent slow to answer its ping runs one finder, and the card says why" "$out" \
-  'Panel: 1 finder(s) (`backend slow: a one-word answer took '
-
-out=$(panel noping $three)
-exact "an agent that does not answer its ping is the model's; nothing ran" "$out" \
-  "fail model: the agent $T/agent gave no answer to a one-word prompt (exit:1, within ATOM_MODEL_PROBE_TIMEOUT=120s): the model endpoint (http://localhost:9) is down, refused the agent's credential, or does not serve its model; what it printed is in .agents/ping.log; the panel did not run and nothing is posted"
-
-out=$(AGENT_UNDER_TEST=/no/such/agent panel plain)
-want "an agent that is not installed is the runner's" "$out" "fail env: the agent /no/such/agent is not installed on this runner"
-lacks "and no agent ran" "$out" "Review:"
-
-out=$(panel plain ATOM_REVIEW_VERIFIERS=0)
-want "a count of zero is refused" "$out" "fail flow: ATOM_REVIEW_FINDERS / ATOM_REVIEW_VERIFIERS must be a positive count"
-
-# The timeout's cause crosses the background subshell through its own file.
-cause=$( { echo 'DEADLINE=$(date +%s); ATOM_AGENT_TIMEOUT=60'
-  printf '. %q\n' "$S/_run_lib.sh"; echo 'say() { :; }'
-  printf 'run_agent x /dev/null %s/o %s/c.cause %s/st true & wait $! || true; cat %s/c.cause\n' \
-    "$T" "$T" "$T" "$T"
-} | bash 2>&1 )
-exact "a budget refusal in a background agent reaches the caller" "$cause" "budget"
-
-# A run TERMed mid-panel (a cancel, or the job's timeout): run_one's own trap classifies
-# it, and no agent, nor anything an agent started, is left running.
+# A run TERMed mid-panel (a cancel, or the job's timeout): no agent, nor anything an agent
+# started, is left running.
 W=$(work)
-printf 'hang\n' > "$T/scen"; : > "$T/undone"
+printf 'hang\n' > "$T/scen"
 { region "$W" "$T/agent"
   echo 'ATOM_AGENT_TIMEOUT=120; ATOM_REVIEW_RETRIES=2'
   echo 'run_traps'
@@ -233,10 +171,8 @@ out="running: $([ -f "$W/finder-1/started" ] && echo yes || echo no)"
 kill -TERM "$rp"; wait "$rp"
 python3 -c 'import time; time.sleep(0.5)'
 out="$out
-status: $(cut -f1 "$W/status" 2>/dev/null)
 $(pgrep -u "$(id -u)" -af -- "$W/" | sed 's/^/process: /')"
 exact "killed run: an agent was running when it was killed" "$out" "running: yes"
-exact "killed run: its own trap classified it" "$out" "status: flow"
 lacks "killed run: no agent, nor what it started, is left" "$out" "process: "
 
 rm -rf "$T" "$WR"

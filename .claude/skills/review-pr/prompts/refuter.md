@@ -1,27 +1,7 @@
 You are verifier **{{VOTER}}** for the ROCm/ATOM `review-pr` skill, on PR #{{PR}}.
 
-Below is the **verbatim text** of Step 7.7 from SKILL.md; you are one of the readers it describes:
-
-```
-## Step 7.7 — Independent refutation
-
-**Readers who have not seen your reasoning vote on every finding**, with the findings
-false until defended. `_panel.py union` numbers them in `$WORK/union.jsonl`, beside the
-last round's open findings (`"prior": true`, with each finder's disposition), which the
-readers decide alike: SURVIVED keeps one open, KILLED closes it. For each
-reader, `_panel.py seat "$WORK" reader-<k>` makes its own directory (the union, the
-diff, the PR, the rules, `prior.jsonl` and the two trees, nothing of yours); spawn the
-readers at once, each given only `prompts/refuter.md` as `VOTER=reader-<k> render.sh
-refuter <its seat>` renders it. Each writes `ballot.jsonl` in its seat, one `{"id",
-"vote": "SURVIVED"|"KILLED", "why"}` a finding, adding `"sev"` when it ranks the
-severity otherwise and `"duplicate_of": "<id>"` when the finding repeats another one
-or an open finding in `prior.jsonl`. When every reader has exited, the gate is told
-the seats you made and reads each ballot once. A majority of those seats
-decides: posted at the severity most of them gave, killed, or folded into the posted
-finding it duplicates; short of a majority it is held back, never posted, so with no
-reader nothing is posted. Run as many readers as the run's verifiers (one by default).
-`rules.md` § Refutation has why.
-```
+Read `{{SKILL}}/SKILL.md` § Step 7.7 (Independent refutation) first: you are the reader it
+describes.
 
 **You are that "reader who has not seen your reasoning".** `{{WORK}}` is your seat, and it
 holds everything you read: `union.jsonl` (every finder's findings, each with its `id`),

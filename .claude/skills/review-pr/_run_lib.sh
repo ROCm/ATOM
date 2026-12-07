@@ -3,19 +3,16 @@
 # Copyright (c) 2026 ATOM Project Contributors
 #
 # run_one.sh's parts, as functions: run_one.sh sources this file first and calls them
-# in order, and selftest.sh, _panel_test.sh and _fetchfail_test.sh source it and call
-# the same functions with their collaborators (say, fail, an agent) stubbed. Each
+# in order, and _panel_test.sh sources it and calls the same functions with their
+# collaborators (say, fail, an agent) stubbed. Each
 # function reads and sets run_one.sh's globals (W, SKILL, PROJ, AGENT_ROOT, DEADLINE, ...).
 
-# The knobs' defaults, set when this file is sourced: before anything else in
-# run_one.sh, and in every harness that sources it (preflight.sh included).
+# The knobs' defaults, set when this file is sourced.
 : "${ATOM_RUN_BUDGET:=7200}"      # 120 min, under the job's timeout-minutes of 150
 : "${ATOM_AGENT_TIMEOUT:=2400}"   # 40 min per agent attempt; one default, read everywhere below
 # The headless Claude Code entrypoint every agent runs. A runner whose agent needs a
 # wrapper names it in its .env (RUNNER-SETUP.md section 2); nothing here names one.
 : "${ATOM_REVIEW_AGENT:=claude}"
-# How long the agent's one-word answer (agent_ping) may take, its start included.
-: "${ATOM_MODEL_PROBE_TIMEOUT:=120}"
 # The tools an agent has (Claude Code --tools): it reads code, runs the read-only
 # commands AGENT_BASH allows, and writes its own output files. RUNNER-SETUP.md section 2e.
 AGENT_TOOLS="Read,Grep,Glob,Edit,Write,Bash"
@@ -28,20 +25,14 @@ AGENT_BASH=("Bash(git log *)" "Bash(git show *)" "Bash(git blame *)" "Bash(git d
             "Bash(git ls-tree *)" "Bash(git rev-parse *)" "Bash(git merge-base *)"
             "Bash(git apply --check *)" "Bash(wc *)")
 AGENT_GITHUB="Bash(curl -s https://api.github.com/*)"
-# The prompt agent_ping sends: the smallest answer an agent gives.
-PING_PROMPT="Reply with the single word: ok"
 
-# Any non-zero exit or signal (a cancel or the job's timeout sends TERM, which skips a
-# plain EXIT trap) that did not classify itself still leaves a status (STATUS, `flow`) for
-# _notify.py, and a line in the log saying so.
-_on_exit() { local ec=$?; if [ "$ec" -ne 0 ] && [ ! -f "$STATUS" ]; then printf "flow\trun_one exited unexpectedly (code %s) with no classified failure -- see the job log\n" "$ec" > "$STATUS"; echo "run_one exited unexpectedly (code $ec) with no classified failure -- the last line above is where it stopped" >&2; fi; _drop_worktrees; return 0; }
 # A cancelled run or the job's timeout-minutes (INT, then TERM, to the step's pid, which
 # is run_one.sh's): every background job and the agent it runs end with it.
 _on_signal() {
   local j
   for j in $(jobs -p); do pkill -TERM -P "$j" 2>/dev/null || true; kill -TERM "$j" 2>/dev/null || true; done
   wait || true
-  [ -f "$STATUS" ] || { printf "flow\trun_one was stopped by a signal: the workflow run was cancelled, or the job reached its timeout-minutes -- see the job log\n" > "$STATUS"; echo "run_one was stopped by a signal: the workflow run was cancelled, or the job reached its timeout-minutes" >&2; }
+  echo "run_one was stopped by a signal: the run was cancelled or reached its timeout-minutes" >&2
   _drop_worktrees; exit 143
 }
 # WORK is kept on failure for whoever is paged (run_one.sh removes it on success); what
@@ -56,33 +47,12 @@ _drop_worktrees() {
   rm -rf "$W/head"
 }
 run_traps() {
-  trap _on_exit EXIT
+  trap _drop_worktrees EXIT
   trap _on_signal TERM INT
 }
 
-# Fail fast if check_prompts.py refuses (prompt drift, or the wiring it guards: the run
-# budget, OWNERS, the runner label, the workflow's grants). Its whole output goes to the
-# log, where it names the check that refused.
-prompt_gate() {
-  python3 "$SKILL/check_prompts.py" >&2 \
-    || fail flow 4 "check_prompts.py refused; which check, and why, is its output just above (exit $?)"
-}
-
-# preflight.sh's check_prompts line: green, or red with all it said. Counts in ok / bad.
-preflight_prompts() {  # <skill dir>
-  local rc=0 out
-  out="$(python3 "$1/check_prompts.py" 2>&1)" || rc=$?
-  if [ "$rc" -eq 0 ]; then
-    echo "  ✅ check_prompts.py passes (prompts verbatim, guards wired)"; ok=$((ok+1))
-  else
-    echo "  ❌ check_prompts.py refused (exit $rc); what it said:"
-    printf '%s\n' "$out"
-    bad=$((bad+1))
-  fi
-}
-
 # AGENT_ARGS, what every agent command carries after its entrypoint, the prompt after it
-# (run_panel's finders and verifiers, agent_ping): headless (-p) in dontAsk mode, so a
+# (run_panel's finder and verifier): headless (-p) in dontAsk mode, so a
 # call no rule allows is denied, never run; AGENT_TOOLS alone, MCP denied by name;
 # read access to <own dir> and the <read tree>s besides its working directory
 # (--add-dir); and the allow rules: Edit (which covers Write) under <own dir>, the one
@@ -106,18 +76,6 @@ agent_run() {  # <seconds> <log> <cmd...>
   (cd "$AGENT_ROOT" && exec env -u GH_TOKEN -u GITHUB_TOKEN timeout "$secs" "$@") > "$log" 2>&1 &
   wait $! || rc=$?
   return "$rc"
-}
-
-# Whether the model answers, asked of the agent itself, run exactly as the panel runs it
-# (its argv, AGENT_ARGS), with a one-word prompt. PING_CLASS: `ok` (it exited 0 and
-# printed an answer), `timeout`, else `exit:<code>`. What it printed goes to <log>,
-# never the job log.
-agent_ping() {  # <agent> <log>
-  local rc=0
-  agent_run "$ATOM_MODEL_PROBE_TIMEOUT" "$2" "$1" "${AGENT_ARGS[@]}" "$PING_PROMPT" || rc=$?
-  if [ "$rc" -eq 0 ] && [ -s "$2" ]; then PING_CLASS=ok
-  elif [ "$rc" -eq 124 ]; then PING_CLASS=timeout
-  else PING_CLASS="exit:$rc"; fi
 }
 
 # A file whose text the PR or an agent controls, in the job log: between GitHub's
@@ -146,7 +104,7 @@ fetch_work() {
   local rc=0
   (cd "$PROJ" && export REVIEW_WORK="$W" && bash "$SKILL/fetch.sh" "$PR" "$REPO") > "$W/fetch.out" 2>&1 || rc=$?
   log_untrusted "$W/fetch.out"
-  [ "$rc" -eq 0 ] || fetch_failed "$rc"
+  [ "$rc" -eq 0 ] || fail 1 "fetch.sh failed (exit $rc); its output is above ($W/fetch.out)"
 }
 
 # A head already reviewed (scope.json `reviewed`, _scope.reviewed: the bot's newest
@@ -157,10 +115,10 @@ fetch_work() {
 reviewed_stop() {
   local seen
   seen=$(python3 -c 'import json, sys; print(json.load(open(sys.argv[1]))["reviewed"] is True)' "$W/scope.json") \
-    || fail flow 8 "scope.json does not say whether this head was already reviewed -- see $W/fetch.out"
+    || fail 8 "scope.json does not say whether this head was already reviewed -- see $W/fetch.out"
   if [ "$seen" = True ]; then
     python3 "$SKILL/_collect.py" reviewed "$W" \
-      || fail flow 8 "this head is already reviewed, and that could not be recorded for _publish.py -- see the line above"
+      || fail 8 "this head is already reviewed, and that could not be recorded for _publish.py -- see the line above"
     say "this head is already reviewed: ${ATOM_BOT_LOGIN:-the bot}'s newest review is on it; no agent runs and nothing is posted"
     _drop_worktrees; rm -rf "$W"
     exit 0
@@ -176,245 +134,76 @@ reviewed_stop() {
 agent_root() {
   if [ -z "${ATOM_REVIEW_HEAD:-}" ]; then AGENT_ROOT="$PROJ"; return 0; fi
   [ -d "$W/repo/.git" ] \
-    || fail flow 1 "a replay (ATOM_REVIEW_HEAD) has no repository of its own at $W/repo, so its agents would work in the checkout; nothing ran"
+    || fail 1 "a replay (ATOM_REVIEW_HEAD) has no repository of its own at $W/repo, so its agents would work in the checkout; nothing ran"
   AGENT_ROOT="$W/repo"
 }
 
-# rate_limit <jq path>: one number of GitHub's own account of fetch.sh's token's quota,
-# or ''. /rate_limit does not itself count against the quota, so it
-# answers while it is spent.
-rate_limit() {
-  local v
-  v=$(gh api rate_limit --jq "$1" 2>/dev/null) || v=""
-  case "$v" in ''|*[!0-9]*) echo "" ;; *) echo "$v" ;; esac
-}
-
-# Name the cause the runner can act on, from GitHub's quota as GitHub reports it, not from
-# what fetch.sh printed: a spent quota is waited out, not a credential to fix.
-fetch_failed() {  # <fetch.sh's exit code>
-  local cl gl cr gr rs mins
-  cl=$(rate_limit .resources.core.limit); gl=$(rate_limit .resources.graphql.limit)
-  cr=$(rate_limit .resources.core.remaining); gr=$(rate_limit .resources.graphql.remaining)
-  rs=$(rate_limit '[.resources.core.reset, .resources.graphql.reset] | min')
-  # An authenticated account gets 5000/5000. 60 core with 0 graphql is the profile GitHub
-  # leaves on an account it has restricted, and waiting does not change it -- telling someone
-  # to come back in 40 minutes would send them to wait for something that never arrives.
-  if [ "$cl" = 60 ] && [ "$gl" = 0 ]; then
-    fail env 1 "GitHub is not throttling this bot, it has restricted the account: an authenticated token gets 5000 API calls an hour and this one is capped at 60 with GraphQL disabled entirely. Waiting will not clear it -- the account needs to be unflagged with GitHub, or the bot needs a different one. Nothing about this PR was examined."
-  fi
-  if [ "$cr" = 0 ] || [ "$gr" = 0 ]; then
-    # Say the minute; the vague form only when the reset time cannot be read.
-    if [ -n "$rs" ]; then
-      mins=$(( (rs - $(date +%s) + 59) / 60 )); [ "$mins" -lt 1 ] && mins=1
-      fail env 1 "GitHub's API quota for this bot is spent (the token is fine) -- it refills at $(date -u -d "@$rs" '+%H:%M UTC'), in about ${mins} min; re-comment then. Nothing about this PR was examined."
-    fi
-    fail env 1 "GitHub's API quota for this bot is spent (the token is fine) -- it refills on GitHub's own clock, within the hour; re-comment then. Nothing about this PR was examined."
-  fi
-  fail env 1 "fetch.sh failed (exit $1), its output is above ($W/fetch.out) -- check gh auth/token, network, git and disk on the runner"
-}
-
-# Each agent attempt gets ATOM_AGENT_TIMEOUT (agent_run). Only an agent's own failure is
-# retried, up to ATOM_REVIEW_RETRIES (default 2) attempts; a timeout is not (a slow
-# generation is slow again). An attempt succeeds when the agent exited 0 and left a
-# non-empty output file.
-run_agent() {  # <label> <prompt-file> <out-file> <cause file> <log dir> <cmd...>
-  # The agents of a phase run in background subshells, where a variable set here is lost:
-  # the class of a failure goes to <cause file> for the caller to read (cause_of). In
-  # <log dir>, what attempt n's agent printed goes to <n>.log: never to the job log, where
-  # a line an agent prints could be a workflow command (::error, ...).
-  local label="$1" pf="$2" out="$3" cause="$4" st="$5"; shift 5
+# One agent: up to ATOM_REVIEW_RETRIES (default 2) attempts of ATOM_AGENT_TIMEOUT each,
+# none started past the run's DEADLINE; a timeout is not retried. It succeeds when the
+# agent exited 0 and left a non-empty <out-file>. What attempt n printed goes to
+# <log dir>/<n>.log, never to the job log (a line there could be a workflow command).
+run_agent() {  # <label> <prompt-file> <out-file> <log dir> <cmd...>
+  local label="$1" pf="$2" out="$3" st="$4"; shift 4
   local n=0 max="${ATOM_REVIEW_RETRIES:-2}" rc
   mkdir -p "$st"
   while :; do
-    # Never start an attempt that cannot finish inside the run budget. The job cap would kill it
-    # mid-flight, and a run killed there dies with no classified status at all.
-    if [ $(( $(date +%s) + ${ATOM_AGENT_TIMEOUT} )) -gt "$DEADLINE" ]; then
-      printf 'budget\n' > "$cause"
-      say "$label: not enough run budget left to start an attempt"; return 1
+    if [ $(( $(date +%s) + ATOM_AGENT_TIMEOUT )) -gt "$DEADLINE" ]; then
+      say "$label: not enough of ATOM_RUN_BUDGET=${ATOM_RUN_BUDGET}s left to start an attempt"; return 1
     fi
     n=$((n + 1)); rm -f "$out"
     rc=0; agent_run "$ATOM_AGENT_TIMEOUT" "$st/$n.log" "$@" "$(cat "$pf")" || rc=$?
     if [ "$rc" -eq 0 ] && [ -s "$out" ]; then return 0; fi
     if [ "$rc" -eq 124 ]; then
-      printf 'timeout\n' > "$cause"
-      say "$label: timed out ($st/$n.log) -- not retried"; return 1
+      say "$label: timed out after ATOM_AGENT_TIMEOUT=${ATOM_AGENT_TIMEOUT}s ($st/$n.log)"; return 1
     fi
     if [ "$n" -ge "$max" ]; then
-      printf 'agent\n' > "$cause"
-      say "$label failed after $max attempts (model backend error?)"; return 1
+      say "$label failed after $max attempts (exit $rc; $st/$n.log)"; return 1
     fi
-    say "$label attempt $n failed (exit $rc, transient?); retrying in $((n * 10))s"; sleep $((n * 10))
+    say "$label attempt $n failed (exit $rc); retrying in $((n * 10))s"; sleep $((n * 10))
   done
 }
-
-# Triage an agent failure by its class (run_agent's cause). A timeout is this pipeline's own
-# budget, not a backend fault, so it routes to flow -- a review that needs longer must never
-# page the model owner.
-agent_fail() {  # <label> <class> <exit-code-for-a-backend-fault>
-  case "$2" in
-    budget)
-      fail flow 6 "the $1 never started: ATOM_RUN_BUDGET=${ATOM_RUN_BUDGET}s for the whole run was already spent. Raising ATOM_AGENT_TIMEOUT makes this refusal fire sooner, not later -- raise the budget and the job's timeout-minutes together" ;;
-    timeout)
-      fail flow 6 "the $1 did not finish within ATOM_AGENT_TIMEOUT=${ATOM_AGENT_TIMEOUT}s, so the review is withheld (nothing unverified is posted); the backend answered normally -- raise it in the runner .env and re-comment to retry" ;;
-  esac
-  fail model "$3" "the $1 failed -- the model backend errored or returned nothing"
-}
-
-# 2) the panel (SKILL.md Step 7.7; Anthropic's "How the Claude Code team does code review":
-# finders in parallel, then verifiers voting). Each finder follows all of SKILL.md, with a
-# primary lens when there are several, in its own directory, and writes card.json,
-# steps.json and findings.jsonl; `_panel.py union` drops a finder whose files fail its
-# checks and keeps the rest. Each verifier gets its own seat (_panel.py seat: the union, the
-# diff, the PR, the rules and the two trees) and writes a ballot there. A finding is posted
-# on a majority of the seats; a verifier that does not finish abstains, so a finding short
-# of that majority is held back. ATOM_REVIEW_FINDERS and ATOM_REVIEW_VERIFIERS set the
-# counts, both 1 by default until evals/ scores the panel (evals/README.md).
-lens() {  # <k>: finder k's primary lens; one finder runs all of SKILL.md with none
-  if [ "$NF" = 1 ]; then echo "all of SKILL.md, no primary lens"; else echo "${LENSES[$(( ($1 - 1) % 3 ))]}"; fi
-}
-
-second_agent() {  # the second family's entrypoint: ATOM_REVIEW_REFUTER_AGENT (the
-  # runner's .env), else none -- which entrypoint is another family is configuration
-  echo "${ATOM_REVIEW_REFUTER_AGENT:-}"
-}
-
-seat_agent() {  # <k>
-  if [ "$NV" = 1 ]; then echo "$REFUTER_BIN"
-  elif [ -n "$SECOND" ] && [ $(( $1 % 2 )) = 1 ]; then echo "$SECOND"
-  else echo "$AGENT"; fi
-}
-
-cause_of() { cat "$LOGS/$1.cause" 2>/dev/null || echo agent; }
 
 # The directories of WORK an agent reads and never writes: the head's files, the merge
 # target and the CI evidence (fetch.sh), each linked into its directory.
 READ_TREES=(head merge-target ci)
 
-seed() {  # <dir>: a finder's own directory -- the fetched files copied, READ_TREES linked
-  mkdir -p "$1"
-  find "$W" -maxdepth 1 -type f -exec cp {} "$1/" \;
-  for t in "${READ_TREES[@]}"; do
-    if [ -d "$W/$t" ]; then ln -sfn "$W/$t" "$1/$t"; fi
-  done
-}
-
-phase() {  # <label> -- refuse a phase the budget cannot fit, as run_agent refuses an attempt
-  if [ $(( $(date +%s) + ATOM_AGENT_TIMEOUT )) -gt "$DEADLINE" ]; then
-    agent_fail "$1" budget 2
-  fi
-}
-
+# 2) the panel (SKILL.md Step 7.7): one finder follows all of SKILL.md in its own
+# directory and writes card.json, steps.json and findings.jsonl; `_panel.py union` checks
+# them. One verifier (ATOM_REVIEW_REFUTER_AGENT, else the finder's agent) gets its own
+# seat (_panel.py seat) and writes ballot.jsonl there; the gate posts what it SURVIVED.
 run_panel() {
-  LENSES=(
-    "text and evidence: K1, K2, K5"
-    "correctness, callers and bug class: K3, K8, K9 and families A-J"
-    "default path, shared state, config and tests: K4, K6, K7, K10 and N"
-  )
-  NF="${ATOM_REVIEW_FINDERS:-1}"; NV="${ATOM_REVIEW_VERIFIERS:-1}"
-  for n in "$NF" "$NV"; do
-    case "$n" in ''|*[!0-9]*|0) fail flow 2 "ATOM_REVIEW_FINDERS / ATOM_REVIEW_VERIFIERS must be a positive count, not '$n'" ;; esac
-  done
-  PANEL_NOTE=""
-  # Seat k: the refuter alone for one seat; with more, a second family and the worker's own
-  # alternate (the second family first), so the panel mixes families whenever one exists.
-  SECOND="$(second_agent)"
-  # What each agent printed (LOGS/<agent>/) and why it failed (LOGS/<agent>.cause).
+  local d="$W/finder-1" t
   LOGS="$W/.agents"; mkdir -p "$LOGS"
   TREES=()
   for t in "${READ_TREES[@]}"; do if [ -d "$W/$t" ]; then TREES+=("$W/$t"); fi; done
-  _agents=("$AGENT" "$REFUTER_BIN")
-  if [ "$NV" != 1 ] && [ -n "$SECOND" ]; then _agents+=("$SECOND"); fi
-  # Each agent this run can launch answers a one-word prompt first, as it will be run
-  # (agent_ping): one that is not installed is the runner's; one that does not answer is
-  # the model's -- its endpoint down, its credential refused, its model not served -- and
-  # nothing runs. One that answers slowly (past ATOM_SLOW_PROBE_S, default 15s) would not
-  # finish several concurrent finders inside the budget: this run uses one finder, and
-  # the card says so.
-  agent_args "$LOGS" ${TREES[@]+"${TREES[@]}"}
-  _pinged=" "
-  for _a in "${_agents[@]}"; do
-    # One entrypoint named twice (the refuter is the worker's own) is asked once.
-    case "$_pinged" in *" $_a "*) continue ;; esac
-    _pinged="$_pinged$_a "
-    command -v "$_a" >/dev/null 2>&1 \
-      || fail env 9 "the agent $_a is not installed on this runner (not on PATH, not executable); the panel did not run and nothing is posted -- RUNNER-SETUP.md section 2"
-    _ping_t0=$(date +%s)
-    agent_ping "$_a" "$LOGS/ping.log"
-    [ "$PING_CLASS" = ok ] \
-      || fail model 5 "the agent $_a gave no answer to a one-word prompt ($PING_CLASS, within ATOM_MODEL_PROBE_TIMEOUT=${ATOM_MODEL_PROBE_TIMEOUT}s): the model endpoint (${ANTHROPIC_BASE_URL:-api.anthropic.com, the Claude Code default}) is down, refused the agent's credential, or does not serve its model; what it printed is in .agents/ping.log; the panel did not run and nothing is posted"
-    _ping_s=$(( $(date +%s) - _ping_t0 ))
-    if [ "$_a" = "$AGENT" ] && [ "$_ping_s" -gt "${ATOM_SLOW_PROBE_S:-15}" ] && [ "$NF" != 1 ]; then
-      say "the agent took ${_ping_s}s for a one-word answer -- one finder this run"
-      NF=1
-      PANEL_NOTE="${PANEL_NOTE:+$PANEL_NOTE; }backend slow: a one-word answer took ${_ping_s}s"
-    fi
-  done
-  phase worker
-  say "finders ($NF)..."
-  pids=(); dirs=()
-  for k in $(seq 1 "$NF"); do
-    d="$W/finder-$k"; seed "$d"; dirs+=("$d")
-    # steps.json with every key and entry union asks for, empty (_panel.skeleton).
-    python3 "$SKILL/_panel.py" skeleton "$W" "$d" \
-      || fail flow 8 "could not write the finders' steps.json skeleton (the line above says why)"
-    LENS="$(lens "$k")" REVIEW_PROJ="$AGENT_ROOT" bash "$SKILL/render.sh" worker "$d" > "$LOGS/finder-$k.prompt"
-    agent_args "$d" ${TREES[@]+"${TREES[@]}"}
-    run_agent "finder-$k" "$LOGS/finder-$k.prompt" "$d/card.json" \
-      "$LOGS/finder-$k.cause" "$LOGS/finder-$k" "$AGENT" "${AGENT_ARGS[@]}" &
-    pids+=("$!")
-  done
-  # A finder that did not finish keeps its place (an empty argument), so a finding's id
-  # carries the number of the finder that wrote it.
-  done_dirs=(); took=0; fclass=""
-  for i in "${!pids[@]}"; do
-    rc=0; wait "${pids[$i]}" || rc=$?
-    if [ "$rc" -eq 0 ]; then
-      done_dirs+=("${dirs[$i]}"); took=1
-    else
-      done_dirs+=(""); fclass=$(cause_of "finder-$((i + 1))")
-      case "$fclass" in
-        timeout|budget) why="timed out" ;;
-        *) why="failed" ;;
-      esac
-      PANEL_NOTE="${PANEL_NOTE:+$PANEL_NOTE; }finder-$((i + 1)) $why"
-    fi
-  done
-  [ "$took" = 1 ] || agent_fail worker "$fclass" 2
-  # What union says quotes what the finders wrote: to the log through log_untrusted.
-  rc=0; python3 "$SKILL/_panel.py" union "$W" "$PANEL_NOTE" "${done_dirs[@]}" > "$W/union.out" 2>&1 || rc=$?
+  say "finder..."
+  mkdir -p "$d"
+  find "$W" -maxdepth 1 -type f -exec cp {} "$d/" \;
+  for t in "${READ_TREES[@]}"; do if [ -d "$W/$t" ]; then ln -sfn "$W/$t" "$d/$t"; fi; done
+  # steps.json with every key and entry union asks for, empty (_panel.skeleton).
+  python3 "$SKILL/_panel.py" skeleton "$W" "$d" \
+    || fail 8 "could not write the finder's steps.json skeleton (the line above says why)"
+  REVIEW_PROJ="$AGENT_ROOT" bash "$SKILL/render.sh" worker "$d" > "$LOGS/finder-1.prompt"
+  agent_args "$d" ${TREES[@]+"${TREES[@]}"}
+  run_agent finder "$LOGS/finder-1.prompt" "$d/card.json" "$LOGS/finder-1" "$AGENT" "${AGENT_ARGS[@]}" \
+    || fail 6 "the finder did not finish (its last lines are above; what it printed is in $LOGS/finder-1/); nothing is posted"
+  # What union says quotes what the finder wrote: to the log through log_untrusted.
+  rc=0; python3 "$SKILL/_panel.py" union "$W" "" "$d" > "$W/union.out" 2>&1 || rc=$?
   log_untrusted "$W/union.out"
   [ "$rc" -eq 0 ] \
-    || fail flow 8 "union took no finder (the lines above say why: a finder's card.json, steps.json or findings.jsonl, or the run's scope.json) -- see $W/panel.json and $W/finder-*/"
+    || fail 8 "union refused the finder's files (the lines above say why) -- see $W/panel.json and $d/"
 
-  VERIFIERS=(); SEAT_NAMES=(); seats=()
+  SEAT_NAMES=()
   if [ -s "$W/union.jsonl" ]; then
-    phase verifier
-    say "verifiers ($NV)..."
-    pids=()
-    for k in $(seq 1 "$NV"); do
-      a="$(seat_agent "$k")"; VERIFIERS+=("$a"); name="v$k-$(basename "$a")"
-      s=$(python3 "$SKILL/_panel.py" seat "$W" "$name") || fail flow 8 "could not make verifier seat $k"
-      seats+=("$s"); SEAT_NAMES+=("$name")
-      VOTER="$name" REVIEW_PROJ="$AGENT_ROOT" bash "$SKILL/render.sh" refuter "$s" > "$LOGS/$name.prompt"
-      agent_args "$s" ${TREES[@]+"${TREES[@]}"}
-      run_agent "verifier $k" "$LOGS/$name.prompt" "$s/ballot.jsonl" \
-        "$LOGS/$name.cause" "$LOGS/$name" "$a" "${AGENT_ARGS[@]}" &
-      pids+=("$!")
-    done
-    fault=""; timed=""
-    for i in "${!pids[@]}"; do
-      rc=0; wait "${pids[$i]}" || rc=$?
-      [ "$rc" -eq 0 ] && continue
-      # An unfinished ballot is an abstention, not a partial vote.
-      rm -f "${seats[$i]}/ballot.jsonl"
-      vclass=$(cause_of "${SEAT_NAMES[$i]}")
-      case "$vclass" in timeout|budget) timed="$vclass" ;; *) fault="$vclass" ;; esac
-    done
-    # No ballot at all: nothing can be posted. A fault among them is named; only
-    # timeouts is the budget's. Some ballots: a timeout only holds findings back.
-    any=""
-    for s in "${seats[@]}"; do if [ -f "$s/ballot.jsonl" ]; then any=1; fi; done
-    if [ -z "$any" ]; then agent_fail verifier "${fault:-$timed}" 3; fi
+    local name s
+    name="v1-$(basename "$REFUTER_BIN")"
+    say "verifier..."
+    s=$(python3 "$SKILL/_panel.py" seat "$W" "$name") || fail 8 "could not make the verifier's seat"
+    VOTER="$name" REVIEW_PROJ="$AGENT_ROOT" bash "$SKILL/render.sh" refuter "$s" > "$LOGS/$name.prompt"
+    agent_args "$s" ${TREES[@]+"${TREES[@]}"}
+    run_agent verifier "$LOGS/$name.prompt" "$s/ballot.jsonl" "$LOGS/$name" "$REFUTER_BIN" "${AGENT_ARGS[@]}" \
+      || fail 6 "the verifier did not finish (its last lines are above; what it printed is in $LOGS/$name/); nothing is posted"
+    SEAT_NAMES=("$name")
   fi
 }
 
@@ -428,7 +217,7 @@ gate_and_collect() {
   rc=0; python3 "$SKILL/_panel.py" gate "$W" ${SEAT_NAMES[@]+"${SEAT_NAMES[@]}"} > "$W/gates.out" 2>&1 || rc=$?
   log_untrusted "$W/gates.out"
   if [ "$rc" -ne 0 ]; then
-    fail flow 7 "the review was withheld by the gate; why is its output just above (gates.out); re-comment to retry"
+    fail 7 "the review was withheld by the gate; why is its output just above (gates.out); re-comment to retry"
   fi
   say "collect..."
   python3 "$SKILL/_collect.py" "$W"

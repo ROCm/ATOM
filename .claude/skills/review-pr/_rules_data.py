@@ -312,8 +312,7 @@ until ATOM has its own.
 
 That is why Step 7.7 is a step and not a suggestion. Anthropic's code review runs several
 finders and has verifiers vote, so that one reader's blind spot or bad day does not decide
-a finding; here the counts are `ATOM_REVIEW_FINDERS` and `ATOM_REVIEW_VERIFIERS`, one each
-until `evals/` shows the panel finds more without more false alarms. A finding is posted
+a finding; the bot runs one finder and one verifier. A finding is posted
 on a majority of the verifier seats. A reader that does not finish abstains, and a finding
 short of a majority either way is held back, never posted: an unrefuted finding with an
 admission on the card read the same as a refuted one to everyone who skimmed it, and a
