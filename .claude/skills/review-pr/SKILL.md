@@ -112,13 +112,9 @@ _Answer:_
 
 ## Step 3 — PR Type Classification
 
-**The rule set this PR is actually adjudicated against is `$WORK/rules.txt`**, derived by
-`triage.py rules` in Step 1b and adjudicated in Step 7. Every rule id this step's checklist
-names below is pre-pipeline prose, carried over from before Step 1b existed: it is a reading
-aid for the human classifying the PR, not a derivation, and some of the ids it names (HK3)
-are not emitted by the current deriver at all -- see `MAPPING.md`'s "deliberately never
-derived" list. Treat this checklist as a prompt for what to look for, not as a citation of
-what will appear on the card.
+**The rule set this PR is adjudicated against is `$WORK/rules.txt`** (`triage.py
+rules`). The rule ids this checklist names are a reading aid for what to look for, not
+the derived set; some (HK3) are never derived (`MAPPING.md`).
 
 - [ ] **Performance optimization** → check for a benchmark number with units (ms, tokens/s,
   TFLOPS, %; accuracy tables and screenshots do not count), production shapes (not only
@@ -153,8 +149,7 @@ what will appear on the card.
 file in `rules.json`'s `tiers`, at that tier, and refuses one for a file the PR does not
 change. Only backbone files (Tier 1, 2, or
 Tier-3-by-Q4) get an entry; the `N/A` answers "do findings for THIS tier apply", not "is
-this file backbone". With none in the diff, `"core_files"` is `{}`. This step was prose
-only, so a review that skipped it was textually identical to one that performed it.
+this file backbone". With none in the diff, `"core_files"` is `{}`.
 
 **What makes an ATOM file "backbone"?** Apply these questions to any file in the diff.
 
@@ -187,19 +182,8 @@ Key difference from aiter: ATOM has no `import atom` — Tier 1 is defined by
 "executes on every request" or "base class for multiple model families", not by import chain.
 
 The table below is the current snapshot; Q1–Q4 classify new files not yet listed. A row
-whose File column ends in `/` is a directory entry — every file under it counts, not just
-the one it happens to name today. `atom/models/deepseek_v4.py` was a Tier-2 row here until
-it became the package `atom/models/deepseek_v4/` on origin/main; the old exact-file row
-could then never match a diff again, so the corefiles gate silently stopped demanding a
-Step 4 line for it. Measured with `git log --since=2026-04-27 --name-only --pretty=format:
-origin/main -- atom/`, aggregated two levels deep, over the last six months: `atom/model_ops/attentions`
-396 commits (only the single file `aiter_mla.py` was covered), `atom/plugin/sglang` 328,
-`atom/plugin/vllm` 323, `atom/models/deepseek_v41` 165, `atom/model_ops/v4_kernels` 138,
-`atom/models/deepseek_v4` 115 — several hotter than every current Tier-2 entry except
-`moe.py`. The plugin directories are deliberately not rows here: SKILL.md's own Q4 already
-puts a plugin bridge file at Tier 3, and `derive()`'s `plugin-bridge` family already fires
-on exactly `atom/plugin/`; adding them here would make the same PR derive both
-`tier2-shared-op` and `plugin-bridge` for the same reason.
+whose File column ends in `/` is a directory entry — every file under it counts. The
+plugin directories are Tier 3 by Q4 (the `plugin-bridge` family covers them), not rows.
 
 Backbone files ranked by git commit frequency (2025–2026) and blast radius:
 

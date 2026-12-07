@@ -56,54 +56,15 @@ produces `actions.runner.ROCm-ATOM.<name>.service` and the other repository's
 `actions.runner.ROCm-<other>.<name>.service`: the repo segment differs, so there is no
 name collision whatever `<name>` is chosen.
 
-`preflight.sh`'s persistence check asks systemd for the Id of the first loaded unit the
-glob `actions.runner.*ATOM*` names (`systemctl show --property=Id --value`, falling back
-to `--user` scope), then that unit's `Restart`. That glob matches
-`actions.runner.ROCm-ATOM.<name>.service` and does **not** match
-`actions.runner.ROCm-aiter.<name>.service` (systemd's glob matching is case-sensitive,
-and `aiter` is not `ATOM`) — a check that reported green by finding the neighbor's runner
-instead of its own would be exactly the kind of false pass this project keeps finding,
-so re-check it by eye any time either runner's name changes.
+`preflight.sh`'s persistence check reads the first unit the glob `actions.runner.*ATOM*`
+names; the glob is case-sensitive, so it never matches another repository's runner.
 
-Two bots on one machine may also share **one model server**, and neither side takes a
-lock — there is no `flock`, no cross-repo concurrency group, nothing. Each runner takes
-one job at a time; an ATOM job drives one stream by default (one finder, then one
-verifier) and `ATOM_REVIEW_FINDERS` / `ATOM_REVIEW_VERIFIERS` streams at once when the
-panel is turned on, so the ceiling is one more than the larger of the two counts.
-
-Measured against a self-hosted SGLang model server: three single 120-token completions took
-1.19 / 1.17 / 1.36 s, and three *pairs* fired concurrently took 1.11+1.14 / 1.27+1.14 /
-1.38+1.38 s. Concurrent requests land in the same range as lone ones — the server batches
-rather than serialises, so two bots are not two queues. **The bots do not collide.**
-
-That measurement is 120-token generations against a server that was otherwise quiet; a
-real review is tens of thousands of tokens over tens of minutes, alongside whatever else
-the server is serving. So it settles the architectural question (does a second stream
-serialise behind the first? no) without settling the capacity one. Two facts keep the
-latter worth watching:
-
-- A self-hosted backend's latency already has a long tail on its own. In a seven-PR batch on this branch,
-  one 7-file PR spent over 40 minutes in the worker alone and the run died in the
-  refuter. The run budget is 7200 s; a second concurrent stream eats into headroom that
-  a single stream has already been observed to exhaust.
-- The health gate sees little of this. It asks each agent for a one-word answer in its
-  sandbox (`_run_lib.sh` `agent_ping`), which catches a backend that is down or wedged,
-  and an answer slower than `ATOM_SLOW_PROBE_S` drops the run to one finder; but one
-  short answer says little about a review tens of thousands of tokens long, so a model
-  server that is congested can still pass it. The failure mode it would produce is a
-  timeout an hour later, not a refusal up front.
-
-`queue_gate.py` does not close this either: it reasons about ATOM's own queue ("the
-runner runs one review at a time") and has no visibility into the other repo's runner.
-Its ETA is about when a job *starts*, which the second runner does not delay; the
-contention lands on how long the job *takes*.
-
-No mechanism, then: a `flock` serialising the two bots would be a pessimisation against
-a server built to batch. If the capacity question ever does bite, the symptom is reviews
-timing out when the server is busy rather than when it is quiet, and the fix is a
-latency check in the health gate that widens the budget on a slow backend — not a lock.
-
-CPU and disk contention exists too; the review itself needs no GPU (see above).
+Two bots on one machine may share one model server; neither takes a lock. A model server
+batches concurrent requests, so a second stream costs latency, not a queue: on a busy
+server the symptom is reviews timing out (the run budget), not refusing. The health gate
+(`_run_lib.sh` `agent_ping`, a one-word answer per agent) catches a backend that is down;
+an answer slower than `ATOM_SLOW_PROBE_S` drops the run to one finder. `queue_gate.py`'s
+ETA sees ATOM's own queue only.
 
 ---
 
@@ -133,25 +94,15 @@ it merges, not before — configured runner or not.
    `secrets.ATOM_BOT_TOKEN` path still works and takes precedence if someone prefers
    GitHub-managed secrets.
 
-3. **The login is the repo variable `ATOM_BOT_LOGIN`** (section 4), set to `aiter-bot`:
-   `rocm-atom-bot` is suspended by GitHub (its profile 404s to everyone else, its quota is
-   the anonymous tier), so aiter-bot is the publishing account until an appeal clears.
-   The workflow sets it once on the whole review job, so the review step (which counts
-   the rounds by it) and the publish step (which posts and marks as it) read the same
-   value, and it overrides any `ATOM_BOT_LOGIN` in the `.env`; one there serves a hand
-   run only, and must say the same. `_publish.py` asks GitHub whose token it holds and
-   refuses to post unless it is that login's.
+3. **The login is the repo variable `ATOM_BOT_LOGIN`** (section 4). `_publish.py` asks
+   GitHub whose token it holds and refuses to post unless it is that login's.
 
 **Then:** anyone on `authorized.txt` writes `atom-bot review` on a line of
-its own in a PR comment. No `@` needed -- the trigger is text, not a mention, and it
-matches `atom-bot review` whatever account answers. The reply will come from `aiter-bot`
-while that is the configured login; the trigger word and the answering account do not
-have to match.
+its own in a PR comment. No `@` needed -- the trigger is text, not a mention, whatever
+account answers.
 
-**Write it exactly, lowercase, one space.** The gate job is cheap and deliberately
-literal (`contains(body, 'atom-bot review')`) so that most comments never take a hosted
-runner slot; the script behind it is the lenient one. Where they disagree, the literal
-test wins and the comment is simply ignored:
+**Write it exactly, lowercase, one space.** The gate job's literal
+`contains(body, 'atom-bot review')` runs first, so a near-miss is silently ignored:
 
 | written | triggers | |
 |---|---|---|
@@ -163,12 +114,6 @@ test wins and the comment is simply ignored:
 | `> atom-bot review` | no | quoted lines are skipped on purpose |
 | `atom-bot  review` | no | two spaces |
 | `Atom-Bot Review` | no | capitals |
-
-The last two are the ones that cost someone a minute: the regex accepts them, the
-literal `contains()` in front of it does not, and a near-miss produces **silence** --
-no run, no reply, nothing to notice. If that turns out to bite people, widen the gate's
-`contains()` to `'atom-bot'` and let the script keep deciding; the gate only exists to
-be cheap, not to be precise.
 
 **What the first run proves:** whether `aiter-bot`'s token can create a review on
 ROCm/ATOM. It answers loudly: a refused post exits non-zero with the API's own words
@@ -299,12 +244,6 @@ runs on `ubuntu-latest` and never sees the box's `.env`.
 | `ATOM_MAX_WAIT_HOURS` | the gate's queue check (`queue_gate.py`, as `MAX_WAIT_HOURS`) refuses a request whose wait would exceed its built-in 8 hours. |
 
 Neither is required for a first run.
-
-## 2c. The review runs no PR code
-
-Nothing in the review builds, tests or benchmarks the PR: validating a PR means running
-its code, and ROCm/ATOM is public. The card's Validation line says which run it read, or
-that none exists (`NOT RUN — <reason>`), and an action may ask the author for one.
 
 ## 2d. Agent sandbox (bubblewrap, a bounded cgroup scope)
 
@@ -454,12 +393,6 @@ The account is **configuration**, not a constant: `ATOM_BOT_LOGIN` (a repo *vari
 names the owner of `ATOM_BOT_TOKEN`, and defaults to `aiter-bot`. The review job sets it
 once for every step; `check_prompts.py` refuses a step that sets its own.
 
-It was a hard-coded literal until `rocm-atom-bot` was suspended by GitHub seven days
-after it was created — `users/rocm-atom-bot` returns 404 to anyone else, while its own
-token still authenticates, and its rate limit sits at the anonymous tier (60 core calls,
-GraphQL disabled). An identity a third party can take away from you is configuration
-whether or not you modelled it that way.
-
 **Set the variable whenever you change the secret.** The login decides two things that
 fail quietly when it is wrong:
 
@@ -474,18 +407,13 @@ fail quietly when it is wrong:
   a switch, the new login has no review on any PR yet, so the next request on each PR is
   a round 1 and posts.
 
-Appeal a suspension rather than minting a new account: `rocm-atom-bot` was 7 days old
-when it was suspended, and a fresh account doing automated review is the same profile.
-The two accounts that work here are 47 days and 12 years old.
-
 ## 5. Keep it running across reboots *and* container restarts (host only)
 
 Registering a runner does not keep it running, and there are two ways to lose it:
 
 - **Reboot**: a hand-started runner (`./run.sh`, `nohup`, a keeper loop) dies on the
-  next reboot and never comes back. aiter's runner was lost to exactly this and sat
-  silently offline for days before anyone noticed — nothing pages anyone, because with
-  no runner the job just sits `queued` instead of failing.
+  next reboot and never comes back; nothing pages anyone, because with no runner the
+  job just sits `queued` instead of failing.
 - **Container lifecycle**: if the runner process is ever started from inside an agent
   container instead of the host, it dies the moment that container stops or is rebuilt —
   same silent `queued` outcome, on a schedule nobody controls.
@@ -503,11 +431,6 @@ printf '[Service]\nRestart=always\nRestartSec=10\n' | sudo tee "/etc/systemd/sys
 sudo systemctl daemon-reload && sudo systemctl restart "$U"
 systemctl is-enabled "$U"; systemctl show -p Restart "$U"
 ```
-
-On a machine with another repository's runner, confirm `$U` resolved to ATOM's own unit
-(`actions.runner.ROCm-ATOM.<name>.service`) and not the neighbor's — the `*ATOM*` glob
-does not match `actions.runner.ROCm-aiter.<name>.service`, but it is cheap to eyeball
-`$U` before proceeding, especially the first time both units exist side by side.
 
 Expected: `enabled`, `Restart=always`. The unit `svc.sh` writes on its own carries no `Restart=`,
 so it survives a reboot but not a crash — the drop-in above is the other half.
@@ -539,21 +462,9 @@ bash .claude/skills/review-pr/selftest.sh
 
 ### Do not edit the skill while a run is using it
 
-Hit for real on 2026-11-03: a review was running from this checkout, the
-scripts were edited mid-run, and the job died with
-
-    run_one.sh: line 195: e: command not found
-    run_one exited unexpectedly (code 127)
-
-Nothing was wrong with line 195. Bash reads a script incrementally by byte
-offset; growing the file under a running shell leaves it resuming in the
-middle of a different line. The error names a line that never failed, which
-is the expensive part -- an hour can go into debugging code that is correct.
-
-CI is safe from this: a job runs against a checkout pinned to one commit, and
-a push during the run does not touch it. This is a hazard for hand-runs on a
-dev box only. If you need to edit while something is running, run it from a
-second checkout.
+Bash reads a script incrementally by byte offset, so editing `run_one.sh` under a
+running hand-run makes it fail on a line that is correct. CI jobs run a pinned checkout
+and are safe; for a hand-run, edit in a second checkout.
 
 
 ### The card
@@ -608,9 +519,6 @@ to. With zero findings the verifiers never run, and the Panel line says so itsel
 `0 of 0 verifier seat(s) voted (none), 1 needed; 0 found, 0 posted, 0 killed, 0 held back`.
 A `steps.json` whose ledger is all `CLEAR` passes `union` just the same. An empty card is therefore the cheapest path through the
 whole pipeline for a worker that did not look, and every gate can read green without a
-model ever having been asked to defend a finding.
-
-This is inherited from aiter, not a porting defect, and the fix is not to tighten the
-gates here. It is to read an all-green, zero-finding card the way you would read a human
-reviewer who approved without comment: plausible on a trivial PR, worth a second look on
-anything else.
+model ever having been asked to defend a finding. Read an all-green, zero-finding card
+the way you would read a human reviewer who approved without comment: plausible on a
+trivial PR, worth a second look on anything else.
