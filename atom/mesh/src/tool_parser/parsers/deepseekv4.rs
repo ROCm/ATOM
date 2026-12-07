@@ -48,6 +48,17 @@ fn strip_dsml_trailing(s: &str, closing_tag: &str) -> String {
 pub struct DsmlParser {
     block_open: String,
     block_close: String,
+    /// The block's other spelling, read as the block (V4.1: V4's block name
+    /// with V4.1's spacing, as vLLM's `DSML_TOOL_START_VARIANTS`).
+    block_variant: Option<(String, String)>,
+    /// V4.1: read as vLLM's `DeepSeekV41Parser` reads the block (a parameter
+    /// without a `string` attribute, a block cut off by the length limit, a
+    /// call whose name the request does not list, the text before and after
+    /// the block).
+    as_vllm: bool,
+    /// Streaming, as vLLM: the block has closed, and the rest of the reply
+    /// is dropped.
+    block_closed: bool,
     parameter_end_tag: String,
     invoke_end_tag: String,
     /// Regex for extracting full outer-block content
@@ -76,29 +87,46 @@ pub struct DsmlParser {
 impl DsmlParser {
     /// Create a DeepSeek V4 parser (outer block token `tool_calls`).
     pub fn new() -> Self {
-        Self::for_dialect("｜DSML｜", "tool_calls")
+        Self::for_dialect("｜DSML｜", "tool_calls", false)
     }
 
     /// The released V4.1 dialect has a space after the sentinel and calls.
+    /// It reads the block as vLLM's `DeepSeekV41Parser` does (`as_vllm`).
     pub fn v41() -> Self {
-        Self::for_dialect("｜DSML｜ ", "calls")
+        Self::for_dialect("｜DSML｜ ", "calls", true)
     }
 
-    fn for_dialect(prefix: &str, section: &str) -> Self {
+    fn for_dialect(prefix: &str, section: &str, as_vllm: bool) -> Self {
         let block_open = format!("<{prefix}{section}>");
         let block_close = format!("</{prefix}{section}>");
+        let block_variant = as_vllm.then(|| {
+            (
+                format!("<{prefix}tool_calls>"),
+                format!("</{prefix}tool_calls>"),
+            )
+        });
         let parameter_end_tag = format!("</{prefix}parameter>");
         let invoke_end_tag = format!("</{prefix}invoke>");
         let compile = |pattern: String| Regex::new(&pattern).expect("Valid DSML regex");
-        let tool_call_complete_regex = compile(format!("(?s){block_open}(.*?){block_close}"));
+        let tool_call_complete_regex = match &block_variant {
+            Some((open, close)) => compile(format!(
+                "(?s)(?:{block_open}|{open})(.*?)(?:{block_close}|{close})"
+            )),
+            None => compile(format!("(?s){block_open}(.*?){block_close}")),
+        };
         let invoke_complete_regex = compile(format!(
             r#"(?s)<{prefix}invoke\s+name="([^"]+)"\s*>(.*?){invoke_end_tag}"#
         ));
+        // vLLM's V4.1 parser reads a parameter without a `string` attribute.
+        let string_attr = match as_vllm {
+            true => r#"(?:\s+string="([^"]*)")?"#,
+            false => r#"\s+string="(true|false)""#,
+        };
         let parameter_complete_regex = compile(format!(
-            r#"(?s)<{prefix}parameter\s+name="([^"]+)"\s+string="(true|false)"\s*>(.*?){parameter_end_tag}"#
+            r#"(?s)<{prefix}parameter\s+name="([^"]+)"{string_attr}\s*>(.*?){parameter_end_tag}"#
         ));
         let partial_parameter_regex = compile(format!(
-            r#"(?s)<{prefix}parameter\s+name="([^"]+)"\s+string="(true|false)"\s*>(.*)$"#
+            r#"(?s)<{prefix}parameter\s+name="([^"]+)"{string_attr}\s*>(.*)$"#
         ));
         let invoke_regex = compile(format!(
             r#"(?s)<{prefix}invoke\s+name="([^"]*)"\s*>(.*?)({invoke_end_tag}|$)"#
@@ -107,6 +135,9 @@ impl DsmlParser {
         Self {
             block_open,
             block_close,
+            block_variant,
+            as_vllm,
+            block_closed: false,
             parameter_end_tag,
             invoke_end_tag,
             tool_call_complete_regex,
@@ -133,8 +164,8 @@ impl DsmlParser {
     fn parse_parameters_from_dsml(&self, invoke_content: &str, allow_partial: bool) -> String {
         let trimmed = invoke_content.trim();
 
-        // Direct JSON path
-        if trimmed.starts_with('{') {
+        // Direct JSON path (vLLM's V4.1 parser reads parameters only)
+        if trimmed.starts_with('{') && !self.as_vllm {
             if allow_partial {
                 // `strip_dsml_trailing` handles partial `</｜DSML｜invoke>` prefixes
                 // but can't match the EOS sentinel (different prefix). Strip it
@@ -150,7 +181,8 @@ impl DsmlParser {
 
         for cap in self.parameter_complete_regex.captures_iter(invoke_content) {
             let name = cap.get(1).map_or("", |m| m.as_str());
-            let is_string = cap.get(2).map_or("true", |m| m.as_str());
+            // Without the attribute, vLLM tries JSON and keeps the text otherwise.
+            let is_string = cap.get(2).map_or("false", |m| m.as_str());
             // Strip any stray EOS marker — should never legitimately appear
             // inside a closed parameter, but defend against malformed output.
             let value = cap.get(3).map_or("", |m| m.as_str()).replace(EOS_TOKEN, "");
@@ -182,7 +214,7 @@ impl DsmlParser {
 
             if let Some(cap) = self.partial_parameter_regex.captures(&cleaned) {
                 let name = cap.get(1).map_or("", |m| m.as_str());
-                let is_string = cap.get(2).map_or("true", |m| m.as_str());
+                let is_string = cap.get(2).map_or("false", |m| m.as_str());
                 // Strip EOS without trimming string values — `strip_dsml_trailing` above only
                 // handles `</｜DSML｜parameter>` prefixes, so a truncated turn
                 // with `value<EOS>` would otherwise stream EOS as arg bytes.
@@ -192,11 +224,74 @@ impl DsmlParser {
                 // Only add if we have actual content and this param isn't already complete
                 if is_string == "true" && !value.is_empty() && !params.contains_key(name) {
                     params.insert(name.to_string(), Value::String(value.to_string()));
+                } else if self.as_vllm && !params.contains_key(name) {
+                    // vLLM's converter keeps an open non-string value that parses.
+                    if let Ok(parsed) = serde_json::from_str::<Value>(value.trim()) {
+                        params.insert(name.to_string(), parsed);
+                    }
                 }
             }
         }
 
         serde_json::to_string(&Value::Object(params)).unwrap_or_else(|_| "{}".to_string())
+    }
+
+    /// The first block opener in `text`: its offset and length.
+    fn find_block_open(&self, text: &str) -> Option<(usize, usize)> {
+        let variant = self.block_variant.as_ref().map(|(open, _)| open.as_str());
+        [Some(self.block_open.as_str()), variant]
+            .into_iter()
+            .flatten()
+            .filter_map(|open| text.find(open).map(|at| (at, open.len())))
+            .min_by_key(|(at, _)| *at)
+    }
+
+    /// The first block closer in `text`: its offset and length.
+    fn find_block_close(&self, text: &str) -> Option<(usize, usize)> {
+        let variant = self.block_variant.as_ref().map(|(_, close)| close.as_str());
+        [Some(self.block_close.as_str()), variant]
+            .into_iter()
+            .flatten()
+            .filter_map(|close| text.find(close).map(|at| (at, close.len())))
+            .min_by_key(|(at, _)| *at)
+    }
+
+    /// vLLM's reading of a whole reply's first block: its calls, complete or
+    /// cut off (the open parameter's value recovered as when streaming), and
+    /// the text before it unless that is only whitespace; what follows the
+    /// block is dropped.
+    fn parse_complete_as_vllm(&self, text: &str) -> (String, Vec<ToolCall>) {
+        let Some((at, open_len)) = self.find_block_open(text) else {
+            return (text.to_string(), vec![]);
+        };
+        let before = &text[..at];
+        let normal_text = match before.trim().is_empty() {
+            true => String::new(),
+            false => before.to_string(),
+        };
+        let block = &text[at + open_len..];
+        let block = match self.find_block_close(block) {
+            Some((end, _)) => &block[..end],
+            None => block,
+        };
+        let tools = self
+            .invoke_regex
+            .captures_iter(block)
+            .filter_map(|cap| {
+                let name = cap.get(1).map_or("", |m| m.as_str()).trim();
+                let content = cap.get(2).map_or("", |m| m.as_str());
+                let complete = cap
+                    .get(3)
+                    .is_some_and(|m| m.as_str() == self.invoke_end_tag);
+                (!name.is_empty()).then(|| ToolCall {
+                    function: FunctionCall {
+                        name: name.to_string(),
+                        arguments: self.parse_parameters_from_dsml(content, !complete),
+                    },
+                })
+            })
+            .collect();
+        (normal_text, tools)
     }
 
     /// Parse a single complete invoke block into a ToolCall
@@ -223,6 +318,9 @@ impl ToolParser for DsmlParser {
     async fn parse_complete(&self, text: &str) -> ParserResult<(String, Vec<ToolCall>)> {
         if !self.has_tool_markers(text) {
             return Ok((text.to_string(), vec![]));
+        }
+        if self.as_vllm {
+            return Ok(self.parse_complete_as_vllm(text));
         }
 
         let idx = text
@@ -255,6 +353,9 @@ impl ToolParser for DsmlParser {
         chunk: &str,
         tools: &[Tool],
     ) -> ParserResult<StreamingParseResult> {
+        if self.block_closed {
+            return Ok(StreamingParseResult::default());
+        }
         self.buffer.push_str(chunk);
         let current_text = self.buffer.clone();
 
@@ -281,6 +382,18 @@ impl ToolParser for DsmlParser {
             .iter()
             .any(|tag| tag.starts_with(&current_text[i..]))
         });
+
+        if self.as_vllm && self.current_tool_id >= 0 && !has_dsml {
+            // Inside the block, between calls: vLLM drops text there, and
+            // everything from the block's closer on.
+            if self.find_block_close(&self.buffer).is_some() {
+                self.block_closed = true;
+                self.buffer.clear();
+            } else if !has_partial_prefix {
+                self.buffer.clear();
+            }
+            return Ok(StreamingParseResult::default());
+        }
 
         if !has_dsml && !has_partial_prefix {
             let mut normal_text = std::mem::take(&mut self.buffer);
@@ -340,8 +453,9 @@ impl ToolParser for DsmlParser {
             // `name=""` (quantifier `*` not `+`); the loosened regex + this
             // guard together ensure a malformed `name=""` block is advanced
             // past instead of trapping the buffer forever.
-            let name_invalid =
-                func_name.is_empty() || !tool_indices.contains_key(func_name.as_str());
+            // vLLM's V4.1 parser keeps a call whose name the request does not list.
+            let name_invalid = func_name.is_empty()
+                || (!self.as_vllm && !tool_indices.contains_key(func_name.as_str()));
             if name_invalid {
                 tracing::debug!("Invalid tool name '{}' - skipping", func_name);
                 if is_complete {
@@ -476,9 +590,13 @@ impl ToolParser for DsmlParser {
             }
         }
 
-        if let Some(end) = self.buffer.find(self.block_close.as_str()) {
-            let tail = end + self.block_close.len();
-            normal_text.push_str(&self.buffer[tail..]);
+        if let Some((end, close_len)) = self.find_block_close(&self.buffer) {
+            if self.as_vllm {
+                // vLLM drops what follows the block.
+                self.block_closed = true;
+            } else {
+                normal_text.push_str(&self.buffer[end + close_len..]);
+            }
             self.buffer.clear();
         }
         Ok(StreamingParseResult {
@@ -488,11 +606,34 @@ impl ToolParser for DsmlParser {
     }
 
     fn has_tool_markers(&self, text: &str) -> bool {
-        text.contains(self.block_open.as_str())
+        self.find_block_open(text).is_some()
     }
 
     fn get_unstreamed_tool_args(&self) -> Option<Vec<ToolCallItem>> {
-        helpers::get_unstreamed_args(&self.prev_tool_call_arr, &self.streamed_args_for_tool)
+        if !self.as_vllm {
+            return helpers::get_unstreamed_args(
+                &self.prev_tool_call_arr,
+                &self.streamed_args_for_tool,
+            );
+        }
+        // The arguments are kept as the JSON text streamed, not as a value:
+        // the rest of the last call's text (a call cut off by the length
+        // limit streams only the stable prefix of its arguments).
+        let tool_index = self.prev_tool_call_arr.len().checked_sub(1)?;
+        let expected = self.prev_tool_call_arr[tool_index].get("arguments")?;
+        let expected = match expected {
+            Value::String(text) => text.clone(),
+            other => serde_json::to_string(other).ok()?,
+        };
+        let streamed = self.streamed_args_for_tool.get(tool_index)?;
+        let remaining = expected.strip_prefix(streamed.as_str())?;
+        (!remaining.is_empty()).then(|| {
+            vec![ToolCallItem {
+                tool_index,
+                name: None,
+                parameters: remaining.to_string(),
+            }]
+        })
     }
 
     fn reset(&mut self) {
@@ -501,6 +642,7 @@ impl ToolParser for DsmlParser {
         self.current_tool_id = -1;
         self.current_tool_name_sent = false;
         self.streamed_args_for_tool.clear();
+        self.block_closed = false;
     }
 }
 
@@ -872,6 +1014,95 @@ mod tests {
                     assert_eq!(actual, call["arguments"]);
                 }
             }
+        }
+    }
+
+    /// A V4.1 reply streamed a character at a time: its content and calls.
+    async fn v41_streamed(text: &str, tools: &[Tool]) -> (String, Vec<(String, String)>) {
+        let mut parser = DsmlParser::v41();
+        let (mut content, mut calls) = (String::new(), Vec::<(String, String)>::new());
+        let mut take = |parsed: crate::tool_parser::types::StreamingParseResult| {
+            content.push_str(&parsed.normal_text);
+            for call in parsed.calls {
+                if let Some(name) = call.name {
+                    calls.push((name, String::new()));
+                }
+                calls[call.tool_index].1.push_str(&call.parameters);
+            }
+        };
+        for (i, c) in text.char_indices() {
+            take(
+                parser
+                    .parse_incremental(&text[i..i + c.len_utf8()], tools)
+                    .await
+                    .unwrap(),
+            );
+        }
+        for item in parser.get_unstreamed_tool_args().unwrap_or_default() {
+            calls[item.tool_index].1.push_str(&item.parameters);
+        }
+        (content, calls)
+    }
+
+    /// V4.1 reads the block as vLLM's `DeepSeekV41Parser` does.
+    #[tokio::test]
+    async fn v41_reads_the_block_as_vllm() {
+        let tools = create_test_tools();
+        let call = |name: &str, args: serde_json::Value| (name.to_string(), args);
+        let parsed = |calls: Vec<(String, String)>| -> Vec<(String, serde_json::Value)> {
+            calls
+                .into_iter()
+                .map(|(n, a)| (n, serde_json::from_str(&a).unwrap()))
+                .collect()
+        };
+        let cases = [
+            // No `string` attribute: JSON where it parses, else the text.
+            (
+                "<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"process\">\n<｜DSML｜ parameter name=\"count\">3</｜DSML｜ parameter>\n<｜DSML｜ parameter name=\"text\">hi</｜DSML｜ parameter>\n</｜DSML｜ invoke>\n</｜DSML｜ calls>",
+                "",
+                vec![call("process", json!({"count": 3, "text": "hi"}))],
+            ),
+            // V4's block name with V4.1's spacing; text after the block dropped.
+            (
+                "Let me check.\n\n<｜DSML｜ tool_calls>\n<｜DSML｜ invoke name=\"search\">\n<｜DSML｜ parameter name=\"query\" string=\"true\">x</｜DSML｜ parameter>\n</｜DSML｜ invoke>\n</｜DSML｜ tool_calls>\n\nTrailing.",
+                "Let me check.\n\n",
+                vec![call("search", json!({"query": "x"}))],
+            ),
+            // Cut off by the length limit: the open value recovered.
+            (
+                "<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"get_weather\">\n<｜DSML｜ parameter name=\"city\" string=\"true\">杭州</｜DSML｜ parameter>\n<｜DSML｜ parameter name=\"days\" string=\"false\">3",
+                "",
+                vec![call("get_weather", json!({"city": "杭州", "days": 3}))],
+            ),
+            // A name the request does not list is kept.
+            (
+                "<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"unknown\">\n<｜DSML｜ parameter name=\"a\" string=\"true\">b</｜DSML｜ parameter>\n</｜DSML｜ invoke>\n</｜DSML｜ calls>",
+                "",
+                vec![call("unknown", json!({"a": "b"}))],
+            ),
+        ];
+        for (text, content, calls) in cases {
+            let (got_content, got_calls) = DsmlParser::v41().parse_complete(text).await.unwrap();
+            let got_calls: Vec<_> = got_calls
+                .into_iter()
+                .map(|c| {
+                    (
+                        c.function.name,
+                        serde_json::from_str(&c.function.arguments).unwrap(),
+                    )
+                })
+                .collect();
+            assert_eq!(
+                (got_content.as_str(), &got_calls),
+                (content, &calls),
+                "{text}"
+            );
+            let (got_content, got_calls) = v41_streamed(text, &tools).await;
+            assert_eq!(
+                (got_content.as_str(), &parsed(got_calls)),
+                (content, &calls),
+                "streamed {text}"
+            );
         }
     }
 }

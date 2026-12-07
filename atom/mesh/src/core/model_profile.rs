@@ -11,9 +11,10 @@ use serde_json::Value;
 
 use crate::{
     app_context::AppContext,
-    core::Worker,
+    core::{ConnectionMode, RuntimeType, Worker},
     routers::prepare::{
         capabilities::Capabilities,
+        chat_render::RenderDialect,
         dialect::{ForcedToolChoice, ReasoningSpec, ReplyDialect, UsagePlacement},
         response_context::THINK_OPEN,
     },
@@ -67,6 +68,15 @@ pub(crate) struct ModelProfile {
     pub default_kwargs: HashMap<String, Value>,
     pub dialect: Arc<ReplyDialect>,
     pub caps: Capabilities,
+    /// Whose server a controlled chat (`ChatControls`) renders as: vLLM's for a model
+    /// whose workers are `vllm serve --grpc` (the router's token ids are what the engine
+    /// runs), ATOM's otherwise.
+    pub render: RenderDialect,
+    /// The worker advertised a rendering (template labels, or ATOM's GetModelInfo): the
+    /// model's tokenizer is its, released with its last worker. A vLLM gRPC worker's profile
+    /// is the router's reading alone, and the model keeps its tokenizer, as one without a
+    /// profile does.
+    pub advertised: bool,
 }
 
 impl ModelProfile {
@@ -80,19 +90,27 @@ impl ModelProfile {
         let advertised = PROFILE_LABELS
             .iter()
             .any(|label| labels.contains_key(*label));
-        if !advertised && !worker.is_atom() {
+        let vllm = is_vllm_grpc(worker);
+        if !advertised && !worker.is_atom() && !vllm {
             return Ok(None);
         }
         let template = worker.chat_template().or(configured).map(str::to_string);
-        let (dialect, caps) = match worker.is_atom() {
-            true => (atom_worker_dialect(worker)?, ATOM_GRPC),
-            false => (ReplyDialect::default(), Capabilities::default()),
+        let (dialect, caps, render) = match (worker.is_atom(), vllm) {
+            (true, _) => (atom_worker_dialect(worker)?, ATOM_GRPC, RenderDialect::Atom),
+            (false, true) => (vllm_servers(), Capabilities::default(), RenderDialect::Vllm),
+            (false, false) => (
+                ReplyDialect::default(),
+                Capabilities::default(),
+                RenderDialect::Atom,
+            ),
         };
         Ok(Some(Self {
             template: template.or_else(|| labels.get("chat_template").cloned()),
             default_kwargs: parse_label(labels, DEFAULT_TEMPLATE_KWARGS_LABEL)?.unwrap_or_default(),
             dialect: Arc::new(dialect),
             caps,
+            render,
+            advertised: advertised || worker.is_atom(),
         }))
     }
 
@@ -113,7 +131,29 @@ impl ModelProfile {
             default_kwargs: HashMap::new(),
             dialect: Arc::new(atom_servers(end_token_ids, reasoning)),
             caps: Capabilities::default(),
+            render: RenderDialect::Atom,
+            advertised: true,
         }
+    }
+}
+
+/// Whether `worker` is a `vllm serve --grpc` worker: the router renders and tokenizes its
+/// chats, so they must render as vLLM renders them.
+fn is_vllm_grpc(worker: &dyn Worker) -> bool {
+    worker.metadata().runtime_type == RuntimeType::Vllm
+        && matches!(worker.connection_mode(), ConnectionMode::Grpc { .. })
+}
+
+/// How vLLM's server reads a reply, where it differs from the router's own: a reply
+/// starts after the reasoning opener its prompt ends on. A DeepSeek-V4.1 model's opener
+/// and parsers are vLLM's (`deepseek_v41`, `dsml_v41`; `prepare_chat_with`).
+fn vllm_servers() -> ReplyDialect {
+    ReplyDialect {
+        reasoning: ReasoningSpec {
+            open_markers: vec![THINK_OPEN.to_string()],
+            ..Default::default()
+        },
+        ..Default::default()
     }
 }
 
@@ -256,7 +296,8 @@ impl ProfilesLock<'_> {
         let model = worker.model_id();
         match self.by_model.get(model) {
             None => {
-                if profile.is_some() && brings_template(app, worker) {
+                let advertised = profile.as_ref().is_some_and(|p| p.advertised);
+                if advertised && brings_template(app, worker) {
                     // Loaded without the worker's template (the router's own, or one the model's
                     // workers without a rendering left): its job loads it again with it.
                     app.release_tokenizer(model);
@@ -285,7 +326,8 @@ impl ProfilesLock<'_> {
         if !app.worker_registry.get_by_model(model).is_empty() {
             return;
         }
-        let rendered = self.by_model.remove(model).flatten().is_some();
+        let profile = self.by_model.remove(model).flatten();
+        let rendered = profile.is_some_and(|profile| profile.advertised);
         if rendered && !is_own(app, model) {
             app.release_tokenizer(model);
         }
@@ -322,6 +364,36 @@ mod tests {
             worker = worker.label(*key, *value);
         }
         ModelProfile::of(&worker.build(), None).unwrap()
+    }
+
+    /// A `vllm serve --grpc` worker gets vLLM's rendering and reading, without a rendering
+    /// of its own; a vLLM worker over HTTP renders its chats itself and gets none.
+    #[test]
+    fn a_vllm_grpc_workers_profile_renders_as_vllm() {
+        let worker = |mode| {
+            BasicWorkerBuilder::new("grpc://w:1")
+                .runtime_type(RuntimeType::Vllm)
+                .connection_mode(mode)
+                .build()
+        };
+        let grpc = ModelProfile::of(&worker(ConnectionMode::Grpc { port: None }), None)
+            .unwrap()
+            .expect("a vLLM gRPC worker has a profile");
+        assert_eq!(grpc.render, RenderDialect::Vllm);
+        assert!(!grpc.advertised, "the model keeps its tokenizer");
+        assert_eq!(grpc.caps, Capabilities::default());
+        assert_eq!(
+            grpc.dialect.reasoning.open_markers,
+            vec![THINK_OPEN.to_string()]
+        );
+        assert!(grpc.dialect.cut_at_stops);
+        assert_eq!(
+            ModelProfile::of(&worker(ConnectionMode::Http), None).unwrap(),
+            None
+        );
+        // ATOM's worker keeps ATOM's rendering.
+        let atom = profile(RuntimeType::Atom, &[]).unwrap();
+        assert_eq!((atom.render, atom.advertised), (RenderDialect::Atom, true));
     }
 
     /// The end ids, usage placement and parsers an ATOM worker's GetModelInfo gave.

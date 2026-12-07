@@ -363,6 +363,12 @@ async fn split_reasoning(
     let Some(mut parser) = create_reasoning_parser(factory, configured, model) else {
         return Ok(ParserResult::normal(text.to_string()));
     };
+    if parser.model_type() == crate::reasoning::DEEPSEEK_V41 {
+        // Bounded by no buffer, and trimmed as vLLM trims: whole.
+        return parser
+            .detect_and_parse_reasoning(&opened)
+            .map_err(|e| e.to_string());
+    }
     let (mut normal, mut reasoning, mut entered) = (String::new(), String::new(), false);
     // The opener is parsed, no answer of its own; a literal answer is read as written.
     let opener = opener.into_iter().map(|opener| (opener, false, false));
