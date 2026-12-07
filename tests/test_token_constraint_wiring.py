@@ -133,6 +133,7 @@ def test_forward_without_a_grammar_prepares_nothing(rule):
 def _postprocess_runner(ids, grammar):
     runner = object.__new__(mod.ModelRunner)
     runner._served = None
+    runner._settle_outputs = None
     # the head: the hidden states are the logits
     runner.model = SimpleNamespace(compute_logits=lambda hidden: hidden)
     runner.structured_output = grammar
