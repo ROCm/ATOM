@@ -7,14 +7,12 @@
 import types
 
 import pytest
-from import_guard import skip_if_dependency_missing
+from aiter_stub import atom_without_aiter
 
 torch = pytest.importorskip("torch")
 
-try:
-    from atom.model_ops import eplb
-except ImportError as _e:  # aiter/triton absent under bare non-GPU pytest
-    skip_if_dependency_missing(_e, "requires full atom import env")
+with atom_without_aiter() as _load:
+    eplb = _load("atom.model_ops.eplb")
 
 
 class _FakeTPGroup:
@@ -52,14 +50,21 @@ def _manager(monitor, interval):
         rebalance_balancedness_agg="min",
     )
     mgr.live_metadata = types.SimpleNamespace(ep_size=2)
+    mgr._ep_group = object()
     fired = []
 
-    def _fake():
-        fired.append(mgr.monitor.dump_global_physical_load().clone())
+    # The gate and the counting are the manager's; the policy's plan and the
+    # migration are faked.
+    def _plan(monitor, ctx):
+        fired.append(monitor.dump_global_physical_load().clone())
+        return types.SimpleNamespace(layer_ids=[0])
+
+    def _migrate(plan):
         return
         yield  # pragma: no cover - marks this a generator
 
-    mgr._execute_runtime_rebalance = _fake
+    mgr.policy.plan = _plan
+    mgr._execute_runtime_rebalance = _migrate
     return mgr, fired
 
 
