@@ -6,6 +6,27 @@
 # file and calls them; the test sources it and calls the same functions. Each reads
 # and sets fetch.sh's globals (WORK, PROJECT_ROOT, SKILLS_ROOT, ...).
 
+# The value at <key>... in the JSON file <file>, "" when it is null or absent.
+json_at() {  # <file> <key>...
+  python3 -c '
+import json, sys
+v = json.load(open(sys.argv[1]))
+for k in sys.argv[2:]:
+    v = (v or {}).get(k)
+print(v or "")' "$@"
+}
+
+# The issue GitHub links as closed by the PR (closingIssuesReferences), with what _asof.py
+# needs to take it as of a replay's head, through the jq filter <filter>.
+linked_issue() {  # <filter>; reads REPO PR
+  gh api graphql -F owner="${REPO%/*}" -F name="${REPO#*/}" -F number="$PR" -f query='
+    query($owner: String!, $name: String!, $number: Int!) {
+      repository(owner: $owner, name: $name) { pullRequest(number: $number) {
+        closingIssuesReferences(first: 1) { nodes { number title body createdAt
+          userContentEdits(first: 100) { totalCount nodes { createdAt diff } } } } } } }' \
+    --jq ".data.repository.pullRequest.closingIssuesReferences.nodes[0] | $1"
+}
+
 # The replay's repository, $WORK/repo, holding only what ATOM_REVIEW_HEAD and
 # AS_OF_BASE reach, with the skill as it ships and REVIEW.md copied in; from here on
 # PROJECT_ROOT names it.
@@ -61,11 +82,11 @@ merge_base_diff() {  # reads WORK PROJECT_ROOT SKILLS_ROOT; writes $WORK/pr.diff
 # the two commits (`merge-tree --write-tree`), whose exit code is the answer -- 0 clean,
 # 1 conflicted, anything else no answer. No working tree is read and no diff is applied,
 # and the merge drivers come from the merge base's .gitattributes (git_attr), never the
-# checkout's (a PR's own `merge=union` there made a conflicting head merge cleanly,
-# hostile19): a binary file, a rename or the checkout this runs in cannot change it, and a
-# live review and a replay ask the same question. No attribute source is no answer. The
-# fact goes to applies.json (run_one.sh
-# and the reviewer read it there), with the merged tree git wrote when the merge is
+# checkout's (a PR's own `merge=union` there would make a conflicting head merge cleanly):
+# a binary file, a rename or the checkout this runs in cannot change it, and a live review
+# and a replay ask the same question. No attribute source is no answer. The fact goes to
+# applies.json (run_one.sh and the reviewer read it there), with the merged tree git wrote
+# when the merge is
 # clean (`merged_tree`, the first field of its -z output: triage.py symbols resolves
 # the PR's imports in it); its words, printed, are applies.txt.
 applies_check() {  # reads WORK PROJECT_ROOT BASE_SHA HEAD_SHA MERGE_SHA ATTR_SOURCE
@@ -139,9 +160,9 @@ head_images() {  # reads WORK SKILLS_ROOT
 # PR's files), rules_expanded.txt (those rules' bodies from _rules_data.py) and symbols.txt
 # (the PR's new imports, resolved in the merged tree). pr.diff is no input of any of
 # them (triage_test.py: unreadable, or garbage, every artifact is the same).
-triage_artifacts() {  # reads WORK SKILLS_ROOT PR_TITLE; after applies_check
+triage_artifacts() {  # reads WORK SKILLS_ROOT; after applies_check
   local t="$SKILLS_ROOT/review-pr/triage.py"
-  "$t" rules "$PR_TITLE" "$WORK/rules.json" "$WORK/scope.json" | tee "$WORK/rules.txt"
+  "$t" rules "$WORK/rules.json" "$WORK/scope.json" | tee "$WORK/rules.txt"
   if ! "$t" expand "$WORK/rules.json" > "$WORK/rules_expanded.txt"; then
     echo "rule bodies could not be expanded; _rules_data.py has drifted from the deriver" >&2
     return 1

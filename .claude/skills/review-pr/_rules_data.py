@@ -7,7 +7,7 @@ a record here, then run `python3 triage.py render` and commit both; the selftest
 lane's `triage.py rendered` fails on a rules.md that differs from its render.
 
 PREAMBLE is rules.md's text before its first category; CATEGORIES each heading, the
-text before its first rule (`intro`) and after its table (`outro`); RULES each
+text before its first rule (`intro`) and, optionally, after its table (`outro`); RULES each
 rule: `id`, `category` (a CATEGORIES key), `title` (its heading line after
 `**<id> — `) and `body`, or for a housekeeping row `title`, `trigger` and `flag`.
 """
@@ -76,7 +76,6 @@ CATEGORIES = [
         "intro": """\
 
 """,
-        "outro": "",
     },
     {
         "key": "K",
@@ -93,7 +92,6 @@ The verdict names what you looked at (`K3 CLEAR -- git grep -n -w create_x $(cat
 $WORK/base_head.txt): 2 callers, both updated in the diff`).
 
 """,
-        "outro": "",
     },
     {
         "key": "A",
@@ -102,7 +100,6 @@ $WORK/base_head.txt): 2 callers, both updated in the diff`).
 _"Fixed one path; the same bug lives in a sibling."_
 
 """,
-        "outro": "",
     },
     {
         "key": "B",
@@ -111,7 +108,6 @@ _"Fixed one path; the same bug lives in a sibling."_
 _"The code looks complete but certain inputs silently take the wrong path."_
 
 """,
-        "outro": "",
     },
     {
         "key": "C",
@@ -120,7 +116,6 @@ _"The code looks complete but certain inputs silently take the wrong path."_
 _"The constant is correct for gfx942/bf16; it silently breaks on gfx950 or fp8."_
 
 """,
-        "outro": "",
     },
     {
         "key": "D",
@@ -131,7 +126,6 @@ _"The buffer is used before it's properly set up."_
 _Rule numbers are aligned with aiter's D-section. D3 (hipblaslt tuning config) is aiter-only and does not apply to ATOM._
 
 """,
-        "outro": "",
     },
     {
         "key": "E",
@@ -140,7 +134,6 @@ _Rule numbers are aligned with aiter's D-section. D3 (hipblaslt tuning config) i
 _"The change is incomplete without a matching update in another repo or file."_
 
 """,
-        "outro": "",
     },
     {
         "key": "F",
@@ -149,7 +142,6 @@ _"The change is incomplete without a matching update in another repo or file."_
 _"The change pins the same data twice without freeing the original."_
 
 """,
-        "outro": "",
     },
     {
         "key": "G",
@@ -164,7 +156,6 @@ stream call in the diff at all. What to look for is below: a stream created or h
 non_blocking=True)`), or a tensor produced on one stream and consumed on another.
 
 """,
-        "outro": "",
     },
     {
         "key": "H",
@@ -173,7 +164,6 @@ non_blocking=True)`), or a tensor produced on one stream and consumed on another
 _"`ScheduledBatch` is a snapshot, not a scratchpad."_
 
 """,
-        "outro": "",
     },
     {
         "key": "I",
@@ -182,7 +172,6 @@ _"`ScheduledBatch` is a snapshot, not a scratchpad."_
 _"The paged cache is content-addressed and shared; a per-request buffer beside it is neither."_
 
 """,
-        "outro": "",
     },
     {
         "key": "J",
@@ -191,7 +180,6 @@ _"The paged cache is content-addressed and shared; a per-request buffer beside i
 _"The process environment is state every library in the process reads; product code borrows it and gives it back."_
 
 """,
-        "outro": "",
     },
     {
         "key": "P",
@@ -210,7 +198,6 @@ than something inferred from a bug. Nobody should "upgrade" one of these to `�
 finding under this header asserts a wrong computed value, it belongs in A-I, not here.
 
 """,
-        "outro": "",
     },
     {
         "key": "T",
@@ -241,7 +228,6 @@ of this defect turns up later, it should be re-added with that citation, not res
 uncited.
 
 """,
-        "outro": "",
     },
     {
         "key": "Performance",
@@ -268,7 +254,6 @@ later, re-add the specific one with that citation — not the whole family uncit
 ---
 
 """,
-        "outro": "",
     },
     {
         "key": "Housekeeping",
@@ -342,7 +327,6 @@ number is an upper bound on the error rate, not a measurement of it. It says not
 false *clearance* -- reporting nothing when something is wrong. That number has never been
 measured here at all.
 """,
-        "outro": "",
     },
 ]
 

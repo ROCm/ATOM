@@ -1,11 +1,11 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
 # Copyright (c) 2026 ATOM Project Contributors
-"""Copy a gated WORK dir's report into reports/PR-<pr>/: _collect.py <WORK_DIR> [PR].
+"""Copy a gated WORK dir's report into reports/PR-<pr>/: _collect.py <WORK_DIR>.
 
 It copies what the gate wrote and runs nothing: the gate's own output (WORK/gates.out,
-which run_one.sh writes) becomes GATES.txt, so the verdict _publish.py posts is the one
-the gate decided, not a second run's.
+which run_one.sh writes before it calls this, after a green gate) becomes GATES.txt, so
+the verdict _publish.py posts is the one the gate decided, not a second run's.
 
 `_collect.py reviewed <WORK_DIR>` is the other way a run ends well: its head was already
 reviewed (run_one.sh reviewed_stop), no agent ran and no verdict was made. It writes
@@ -42,7 +42,6 @@ OPTIONAL = [
     # The diff the review read.
     "pr.diff",
     # Which entrypoint ran each side, and whether the refutation was cross-family.
-    # Optional because a run that died before the agents ran has nothing to record.
     "agents.txt",
     # The Scope line fetch.sh recorded and the round it read, beside the card.
     "scope.json",
@@ -96,24 +95,18 @@ def reviewed(work):
 def main(argv):
     if len(argv) == 2 and argv[0] == "reviewed":
         return reviewed(argv[1])
-    if not argv:
-        sys.exit("usage: _collect.py <WORK_DIR> [PR_number] | reviewed <WORK_DIR>")
+    if len(argv) != 1:
+        sys.exit("usage: _collect.py <WORK_DIR> | reviewed <WORK_DIR>")
     work = pathlib.Path(argv[0])
-    num = (pr_meta(work) or {}).get("number")
-    pr = argv[1] if len(argv) > 1 else (str(num) if num else None)
+    pr = (pr_meta(work) or {}).get("number")
     if not pr:
-        sys.exit(
-            f"cannot read PR number ({work}/pr_meta.json missing or corrupt); pass it "
-            f"explicitly: _collect.py {work} <PR_number>"
-        )
+        sys.exit(f"cannot read the PR number from {work}/pr_meta.json")
     missing = [f for f in REQUIRED if not nonempty(work / f)]
     if missing:
-        # Validate before making the dir: a refused collect must not leave an empty dir,
-        # or it gets picked up by the report index.
+        # Before making the dir: a refused collect leaves no empty report behind.
         sys.exit(
             f"refusing to collect: {work} is missing required artifacts "
-            f"{', '.join(missing)}.\n{work} is an incomplete WORK dir (fetch likely "
-            "failed) -- re-run the review."
+            f"{', '.join(missing)} -- re-run the review."
         )
     out = REPORTS / f"PR-{pr}"
     out.mkdir(parents=True, exist_ok=True)
@@ -124,15 +117,7 @@ def main(argv):
             copied += 1
         elif f in OPTIONAL:
             (out / f).unlink(missing_ok=True)
-    # GATES.txt is this report's credibility receipt: the gate's own output, as it ran.
-    if nonempty(work / "gates.out"):
-        shutil.copy2(work / "gates.out", out / "GATES.txt")
-    else:
-        (out / "GATES.txt").write_text(
-            "no gate output was recorded for this report (WORK/gates.out is missing); "
-            "do not treat it as a conclusion\n",
-            encoding="utf-8",
-        )
+    shutil.copy2(work / "gates.out", out / "GATES.txt")
     print(f"  collected into {out}  ({copied} items)")
     # reports/ is gitignored: a card is published to the PR, not committed to the repo.
     print(

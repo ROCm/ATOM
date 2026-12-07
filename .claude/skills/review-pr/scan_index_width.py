@@ -1,20 +1,9 @@
 #!/usr/bin/env python3
 """Structural pre-filter for rule D9 (int32 overflow in index x stride arithmetic).
 
-WHY THIS IS AN AST PASS AND NOT A REGEX
----------------------------------------
-The previous implementation matched `([\\w\\.\\[\\]]+)\\s*\\*\\s*([\\w\\.\\[\\]]+)` on raw diff
-text. That character class contains no comma and no space, so it cannot span a broadcast
-subscript -- and `ptr[:, None] * stride` is the standard Triton pointer-arithmetic idiom.
-Measured on ROCm/aiter#4978, the PR that introduced the moe_wgrad overflow later fixed by
-#5132: both real defect lines were missed, the single moe_wgrad candidate reported was an
-already-int64 line, and 390 candidates were emitted overall. 0 true positives, 1 false
-positive, 390 candidates. The defect lived in the syntax tree; the scanner was reading text.
-
-It also matched operand NAMES against two hard-coded lists (INDEXY / STRIDEY). A controlled
-14-PR run moved that name dependence from D9's trigger into the scanner's operands and the
-family still scored 0/3. Both lists are gone. The trigger below is derived from the code's
-structure only.
+An AST pass, not a text match: `ptr[:, None] * stride`, the standard Triton
+pointer-arithmetic idiom, is a subtree no line regex spans (ROCm/aiter#4978's overflow,
+fixed by #5132), and the trigger reads the code's structure, never operand names.
 
 THE TRIGGER
 -----------
@@ -25,7 +14,7 @@ Inside a GPU kernel function, a multiplication is a candidate when ALL hold:
   2. at least one operand derives from a **non-constexpr parameter of the enclosing kernel
      function**. Runtime-supplied parameters (strides, token counts, sequence extents) are the
      only values that can grow past 2^31; `tl.constexpr` parameters are compile-time tile
-     constants and are excluded. This replaces the STRIDEY name list with provenance.
+     constants and are excluded.
   3. no operand is 64-bit widened, counting widening applied on an EARLIER line and carried in
      through a local name. Without that propagation the scanner fires on the fixed code:
      #5132's fix hoists `token_row = (offs_token // top_k).to(tl.int64)` to its own line.
@@ -61,15 +50,9 @@ import _atom_triage
 import _panel
 import _scope
 
-# Recognised 64-bit widening spellings. This is a list of WIDENING FORMS, not of variable
-# names -- it says how a programmer writes "make this int64", not what they call their loop
-# counter. Missing a spelling here costs a false positive, never a miss.
-# Compared case-insensitively: FlyDSL spells it `fx.Int64(...)`, Triton `tl.int64`, C++
-# `int64_t`. An exact-case set reported explicitly widened FlyDSL code as a candidate.
-# This IS a spelling list, and it is the one remaining place where the scanner depends on how
-# a widening is written rather than on what it does. A missing spelling costs a false
-# positive, never a miss, which is the safe direction -- but add new spellings here rather
-# than working around the false positive somewhere else.
+# Recognised 64-bit widening spellings (widening forms, not variable names), compared
+# case-insensitively: FlyDSL `fx.Int64(...)`, Triton `tl.int64`, C++ `int64_t`. A missing
+# spelling costs a false positive, never a miss.
 WIDEN_ATTRS = {"int64", "int64_t", "long"}
 
 
@@ -137,11 +120,16 @@ def read_record(path):
 class KernelScopeScanner(ast.NodeVisitor):
     """One pass per function definition, so parameter provenance is scoped correctly."""
 
-    def __init__(self, path, added_lines):
-        self.path = path
+    def __init__(self, added_lines):
         self.added = added_lines
         self.hits = []
         self.untyped_params = []
+        # The enclosing function's scope, parameters and widened locals: a nested helper
+        # closes over them, and runs on the device when its enclosing function does.
+        self._scope = "host"
+        self._enclosing_runtime = set()
+        self._enclosing_constexpr = set()
+        self._enclosing_widened = set()
 
     # -- helpers ----------------------------------------------------------------
     @staticmethod
@@ -174,13 +162,8 @@ class KernelScopeScanner(ast.NodeVisitor):
 
     @staticmethod
     def _own_nodes(func):
-        """Walk this function's body without crossing into a nested function.
-
-        `ast.walk` descends through nested defs, so every expression inside a nested helper was
-        scanned in the ENCLOSING function's scope: with the outer function's parameters, the
-        outer function's widened locals, and the outer function's device/host verdict. Four
-        real candidates inside a `@flyc.kernel` body were classified host-side that way.
-        """
+        """Walk this function's body without crossing into a nested function, which
+        visit_FunctionDef scans in its own scope."""
         stack = list(func.body)
         while stack:
             node = stack.pop()
@@ -202,11 +185,9 @@ class KernelScopeScanner(ast.NodeVisitor):
 
         `k_ptrs += BLOCK_N * stride_kn` is a pointer advance by one tile. It matches
         "runtime parameter inside a multiplication inside pointer arithmetic" exactly, and it
-        cannot overflow, because the tile side is a `tl.constexpr`. Excluding operands with no
-        data-dependent name removed the largest false-positive family without naming any
-        variable: the test is where the value comes from, not what it is called.
+        cannot overflow, because the tile side is a `tl.constexpr`.
         """
-        names = {n.id for n in ast.walk(node) if isinstance(n, ast.Name)}
+        names = KernelScopeScanner._names_in(node)
         if not names:
             return True  # pure literal arithmetic
         return names <= constexpr_params
@@ -216,13 +197,8 @@ class KernelScopeScanner(ast.NodeVisitor):
     def _device_scope(node):
         """Is this function compiled for the device?
 
-        int32 overflow in index arithmetic is a DEVICE concern. Scanning every Python function
-        put host-side bookkeeping in the candidate list: on a held-out PR all four candidates
-        were `float` FLOP accounting in a `_flops_bytes()` helper and none were in the 916-line
-        kernel. The docstring and this class's own name already claimed kernel scope; the code
-        did not implement it.
-
-        Two structural signals, no variable names: a `constexpr`-annotated parameter (only a
+        int32 overflow in index arithmetic is a DEVICE concern. Two structural signals,
+        no variable names: a `constexpr`-annotated parameter (only a
         device function has compile-time tile parameters), or a decorator that names a JIT or
         kernel entry point. The decorator test IS a spelling test -- it is the one place this
         scanner asks how something is written -- so a function matching neither is still
@@ -264,28 +240,18 @@ class KernelScopeScanner(ast.NodeVisitor):
         constexpr_params = {
             a.arg for a in params if self._is_constexpr(getattr(a, "annotation", None))
         }
-        # A stride-like parameter with no width annotation is reported separately, but the
-        # judgement of which parameters are "stride-like" is left to the reviewer: we report
-        # every runtime scalar parameter the DIFF introduced, not every one that matches a
-        # name pattern.
-        # Inherited, not re-derived. A device function's nested helpers carry no decorator and
-        # no constexpr parameter of their own; deriving scope per function demoted four real
-        # candidates inside a `@flyc.kernel` body to host scope. Code that runs on the device
-        # because its enclosing function does is device code.
-        outer_scope = getattr(self, "_scope", "host")
-        outer_runtime = set(getattr(self, "_enclosing_runtime", set()))
-        outer_constexpr = set(getattr(self, "_enclosing_constexpr", set()))
-        outer_widened = set(getattr(self, "_enclosing_widened", set()))
+        # Scope, provenance and widening follow the enclosing function (__init__).
+        outer_scope = self._scope
+        outer_runtime = self._enclosing_runtime
+        outer_constexpr = self._enclosing_constexpr
+        outer_widened = self._enclosing_widened
         self._scope = (
             "device"
             if (outer_scope == "device" or self._device_scope(node))
             else "host"
         )
-        # A nested helper closes over the enclosing kernel's parameters, so provenance and
-        # widening both follow the scope chain.
         runtime_params = runtime_params | outer_runtime
         constexpr_params = constexpr_params | outer_constexpr
-        self._enclosing_widened = outer_widened
         widened_locals = self._collect_widened_locals(node)
         self._enclosing_runtime = runtime_params
         self._enclosing_constexpr = constexpr_params
@@ -293,10 +259,8 @@ class KernelScopeScanner(ast.NodeVisitor):
         before = len(self.hits)
         self._scan_body(node, runtime_params, constexpr_params, widened_locals)
 
-        # A runtime parameter is reported as "unannotated" only when this function actually
-        # uses it as a multiplicand in pointer arithmetic. The old scanner reported every
-        # parameter whose NAME looked stride-ish (244 on aiter#4978); reporting only the ones
-        # the code multiplies keeps the same signal without the name list.
+        # A runtime parameter is reported as "unannotated" only when this function uses it
+        # as a multiplicand in pointer arithmetic, on a line the PR adds.
         multiplicands = set()
         for _, _, provenance, _where in self.hits[before:]:
             multiplicands.update(provenance)
@@ -307,10 +271,8 @@ class KernelScopeScanner(ast.NodeVisitor):
                 and getattr(a, "annotation", None) is None
             ):
                 self.untyped_params.append((a.arg, a.lineno))
-        # `visit`, not `generic_visit`: generic_visit descends to a statement's CHILDREN, so a
-        # nested `def` that IS a statement of this body was never dispatched to this method.
-        # While _scan_body walked the whole subtree that went unnoticed; once it stopped at
-        # function boundaries, those bodies would have gone unscanned entirely.
+        # `visit` each statement, not `generic_visit`: a nested `def` that IS a statement
+        # of this body must reach this method.
         for child in node.body:
             self.visit(child)
         self._scope = outer_scope
@@ -351,10 +313,7 @@ class KernelScopeScanner(ast.NodeVisitor):
     def _scan_body(self, func, runtime_params, constexpr_params, widened_locals):
         for sub in self._own_nodes(func):
             # `a_ptrs += BLOCK_K * stride_ak` builds the same address as
-            # `a_ptrs = a_ptrs + BLOCK_K * stride_ak`, but an AugAssign is not a BinOp, so
-            # matching only BinOp(Add) left the standard Triton pointer-advance idiom
-            # unscanned. The constexpr filter in _is_compile_time was written for exactly
-            # this shape and could never reach it.
+            # `a_ptrs = a_ptrs + BLOCK_K * stride_ak`: an AugAssign is an addend too.
             if isinstance(sub, ast.AugAssign) and isinstance(sub.op, ast.Add):
                 self._check_mult(
                     sub.value, runtime_params, constexpr_params, widened_locals
@@ -409,7 +368,7 @@ def scan_file(path, data, added_lines):
         tree = ast.parse(data)
     except (SyntaxError, ValueError, RecursionError, MemoryError) as exc:
         return None, None, f"{path} does not parse: {type(exc).__name__}: {exc}"
-    scanner = KernelScopeScanner(path, added_lines)
+    scanner = KernelScopeScanner(added_lines)
     try:
         scanner.visit(tree)
     except (RecursionError, MemoryError) as exc:
@@ -489,8 +448,8 @@ def main():
         for name, lineno in untyped:
             params.append({"path": path, "line": lineno, "name": name})
 
-    device = [c for c in candidates if c.get("scope") == "device"]
-    host = [c for c in candidates if c.get("scope") != "device"]
+    device = [c for c in candidates if c["scope"] == "device"]
+    host = [c for c in candidates if c["scope"] != "device"]
     payload = {
         "index_stride_candidates": len(device),
         "host_scope_candidates": len(host),

@@ -1,23 +1,10 @@
-"""Which GitHub account this bot speaks as, and the credential it speaks with.
+"""Which GitHub account this bot speaks as (ATOM_BOT_LOGIN), and the credential it
+speaks with.
 
-This was a constant in _publish.py marked "fixed identity, not configuration", and
-nine files copied the literal. That held until the account it named was suspended by
-GitHub seven days after it was created, and the only way to keep reviewing was to speak
-as a different one. An identity that can be taken away from you by a third party is
-configuration whether or not you modelled it that way.
-
-Self-triggering. The bot's own cards, queue notices and failure reports arrive as
-issue_comment events, and the workflow must ignore them. If the guard names one account
-and the token belongs to another, every card the bot posts starts a run that posts a
-card. A card's body contains the trigger phrase, so this is certain, and it has happened
-here before (eighteen reviews, thirty-six runs competing with themselves). So the gate
-(queue_gate.py, is_self) refuses a request from every account this bot has EVER spoken
-as, KNOWN, and the login it speaks as now; the gate job's `if:` only saves a runner.
-
-KNOWN is that fail-safe and nothing else, never a trust list: an entry may be an
-account this bot no longer owns. What the bot trusts -- the rounds a review counts, the
-findings it carries over and whether a head is already reviewed (_scope.py, which
-_publish.py asks too) -- is what login() wrote, compared by is_bot().
+is_self() is the self-trigger guard (queue_gate.py): the bot's own comments contain the
+trigger phrase, so a request from any login it has ever spoken as (KNOWN) or speaks as
+now is refused. KNOWN is never a trust list; what the bot trusts (_scope.py, _publish.py)
+is login() alone, compared by is_bot().
 """
 
 import os
@@ -28,9 +15,8 @@ import sys
 
 DEFAULT = "aiter-bot"
 
-# Every login this bot has published under. Append, never replace: each entry is a claim
-# about history, and dropping one silently re-enables self-triggering for whatever is
-# still on an open PR.
+# Every login this bot has published under. Append only: dropping one re-enables
+# self-triggering on that login's comments still on open PRs.
 KNOWN = ("aiter-bot", "rocm-atom-bot", "atom-bot")
 
 
@@ -57,14 +43,11 @@ class CredentialError(Exception):
 
 
 def credential(path, host="github.com"):
-    """The token git's credential store at `path` gives for https://`host`, as git
-    itself answers it: `git credential fill` with that store as its only helper (git's
-    own pick when the store holds several, the first that matches). Its answer is git's
-    credential protocol, one key=value a line; the token is `password`. No system,
-    global or repository config and no inherited GIT_* variable takes part, and git is
-    told never to prompt. git runs the helper through a shell, so the store's path is
-    quoted for it. CredentialError, naming the store and git's reason, when git gives
-    no password."""
+    """The token (`password`) that `git credential fill` gives for https://`host` with
+    the store at `path` as its only helper: no system, global or repository config and
+    no inherited GIT_* variable takes part, and git never prompts. git runs the helper
+    through a shell, so the path is quoted. CredentialError, naming the store and git's
+    reason, when git gives no password."""
     store = pathlib.Path(path)
     if not store.is_file():
         raise CredentialError(f"no git credential store at {store}")

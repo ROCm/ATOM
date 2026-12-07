@@ -4,9 +4,8 @@
 #   VOTER=<name> render.sh refuter <WORK>   (a verifier)
 # PR number and title are read from <WORK>/pr_meta.json, not typed by hand (hand entry errs).
 set -euo pipefail
-T="${1:?usage: render.sh <template> <WORK_DIR> [findings-file]}"
+T="${1:?usage: render.sh <template> <WORK_DIR>}"
 WORK="${2:?work dir}"
-FIND="${3:-}"
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 # The project root the agent works in: this checkout, or a replay's own repository
 # (run_one.sh passes REVIEW_PROJ).
@@ -14,29 +13,18 @@ PROJ="${REVIEW_PROJ:-$(git -C "$HERE" rev-parse --show-toplevel)}"
 TPL="$HERE/prompts/$T.md"
 [ -f "$TPL" ] || { echo "no such template: $TPL" >&2; ls "$HERE/prompts"/*.md >&2; exit 1; }
 [ -s "$WORK/pr_meta.json" ] || { echo "missing $WORK/pr_meta.json -- run fetch.sh first" >&2; exit 1; }
-if [ -n "$FIND" ] && [ ! -s "$FIND" ]; then echo "findings file missing or empty: $FIND" >&2; exit 1; fi
 
-# Do all substitution in python: shell word-splitting shreds a title with spaces (hit that).
-TPL="$TPL" WORK="$WORK" PROJ="$PROJ" FIND="$FIND" python3 <<'PY'
+# Substitution in python: shell word-splitting would shred a title with spaces.
+TPL="$TPL" WORK="$WORK" PROJ="$PROJ" python3 <<'PY'
 import json,os,re,sys
 W=os.environ['WORK']; P=os.environ['PROJ']
 d=json.load(open(os.path.join(W,'pr_meta.json'),encoding='utf-8'))
-def dig(*ks):
-    for k in ks:
-        cur=d
-        for part in k.split('.'):
-            cur = cur.get(part) if isinstance(cur,dict) else None
-            if cur is None: break
-        if cur: return cur
-    return ''
 vals={
- 'PR':    str(dig('number','pr') or ''),
- 'TITLE': str(dig('title') or '').replace('\n',' ').strip(),
- 'REPO':  str(dig('repo','base.repo.full_name') or 'ROCm/ATOM'),
+ 'PR':    str(d.get('number') or ''),
+ 'TITLE': str(d.get('title') or '').replace('\n',' ').strip(),
  'WORK':  W,
  'PROJ':  P,
  'SKILL': os.path.join(P,'.claude','skills','review-pr'),
- 'FINDINGS': open(os.environ['FIND'],encoding='utf-8').read().rstrip() if os.environ.get('FIND') else '',
  # run_one.sh's panel: a finder's primary lens, a verifier's ballot name.
  'LENS':  os.environ.get('LENS', ''),
  'VOTER': os.environ.get('VOTER', ''),

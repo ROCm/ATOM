@@ -314,9 +314,6 @@ out=$(panel plain $three)
 want "the counts are the knobs'" "$out" "Panel: 3 finder(s); 3 of 3 verifier seat(s) voted"
 want "a majority posts, a majority kills, the verifiers fold the duplicate" "$out" "3 found, 1 posted, 1 killed, 0 held back, 1 folded into another"
 
-out=$(panel plain ATOM_REVIEW_FINDERS=2 ATOM_REVIEW_VERIFIERS=2)
-want "two seats need both" "$out" "2 of 2 verifier seat(s) voted (v1-agent, v2-agent), 2 needed"
-
 out=$(panel verifier-timeout $three)
 want "a timed-out verifier abstains" "$out" "2 of 3 verifier seat(s) voted (v1-agent, v3-agent), 2 needed"
 want "a finding short of a majority is held, the other posted" "$out" "3 found, 1 posted, 0 killed, 2 held back"

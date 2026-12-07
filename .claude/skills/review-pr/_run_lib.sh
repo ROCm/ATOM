@@ -4,9 +4,8 @@
 #
 # run_one.sh's parts, as functions: run_one.sh sources this file first and calls them
 # in order, and selftest.sh, _panel_test.sh and _fetchfail_test.sh source it and call
-# the same functions with their collaborators (say, fail, curl, an agent) stubbed. Each
-# function reads and sets run_one.sh's globals
-# (W, SKILL, PROJ, AGENT_ROOT, DEADLINE, ...), as the inline code it was did.
+# the same functions with their collaborators (say, fail, an agent) stubbed. Each
+# function reads and sets run_one.sh's globals (W, SKILL, PROJ, AGENT_ROOT, DEADLINE, ...).
 
 # The knobs' defaults, set when this file is sourced: before anything else in
 # run_one.sh, and in every harness that sources it (preflight.sh included).
@@ -26,18 +25,9 @@ PING_PROMPT="Reply with the single word: ok"
 
 . "$(dirname "${BASH_SOURCE[0]}")/_sandbox.sh"
 
-# GUARANTEE a responsible person is always identified: any non-zero exit OR a signal kill (a
-# cancel or the job's timeout sends TERM, which skips a plain EXIT trap) that did NOT classify
-# itself still leaves a status (STATUS) so _notify.py routes it -- to the bot owner (flow) for
-# triage -- instead of dying silently. run_traps sets both traps, for run_one.sh and for
-# _panel_test.sh's runs that are killed mid-panel.
-# "see the job log" is the one thing this must not say silently: the log is where the reader
-# already is. An unclassified exit used to write STATUS and print nothing, so a run that died
-# inside the fetch pipeline ended the log mid-sentence after "fetch..." with no line saying so.
-# Ending the run's jobs and agents is not theirs: run_one.sh runs as a run (_run.sh),
-# whose holder stops every unit of it by cgroup once this ends, or when it is stopped
-# (this TERM trap is how), and a run SIGKILLed has its slice stopped by the next run's
-# start (sandbox_sweep).
+# Any non-zero exit or signal (a cancel or the job's timeout sends TERM, which skips a
+# plain EXIT trap) that did not classify itself still leaves a status (STATUS, `flow`) for
+# _notify.py, and a line in the log saying so. Ending the run's jobs and agents is _run.sh's.
 _on_exit() { local ec=$?; if [ "$ec" -ne 0 ] && [ ! -f "$STATUS" ]; then printf "flow\trun_one exited unexpectedly (code %s) with no classified failure -- see the job log\n" "$ec" > "$STATUS"; echo "run_one exited unexpectedly (code $ec) with no classified failure -- the last line above is where it stopped" >&2; fi; _drop_worktrees; return 0; }
 # run_one.sh outside its run holds the run's _run.sh as its child (RUN_PID), which a
 # background child's ignored INT would never reach: a signal is passed on as TERM, and
@@ -46,13 +36,9 @@ _on_exit() { local ec=$?; if [ "$ec" -ne 0 ] && [ ! -f "$STATUS" ]; then printf 
 # reached (INT, then TERM, to the step's pid). An agent's own timeout never does: it is
 # _sandbox_run.py's, recorded as the attempt's outcome (run_agent, agent_fail).
 _on_signal() { if [ -n "${RUN_PID:-}" ]; then kill -TERM "$RUN_PID" 2>/dev/null || true; while kill -0 "$RUN_PID" 2>/dev/null; do wait "$RUN_PID" || true; done; fi; [ -f "$STATUS" ] || { printf "flow\trun_one was stopped by a signal: the workflow run was cancelled, or the job reached its timeout-minutes -- see the job log\n" > "$STATUS"; echo "run_one was stopped by a signal: the workflow run was cancelled, or the job reached its timeout-minutes" >&2; }; _drop_worktrees; exit 143; }
-# Keeping WORK on failure is deliberate (_run.sh, which made it, removes it whole only
-# when the run succeeded) -- a human paged about a failure needs steps.json and card.md to
-# see what the run actually produced. What is dropped is what git can make again: the
-# merge target, the one git worktree under it, whose registration in $PROJ nothing else
-# prunes on a failure path (on a long-lived self-hosted runner shared with aiter's bot,
-# that grows without bound), and the head images, a plain directory of the head's blobs
-# (head_images). The ~200K of text artifacts (not reproducible) stay.
+# WORK is kept on failure for whoever is paged (_run.sh removes it on success); what git
+# can make again is dropped: the merge target's worktree (unregistered from $PROJ) and the
+# head images (head_images). The text artifacts stay.
 _drop_worktrees() {
   [ -n "${W:-}" ] || return 0
   if [ -d "$W/merge-target" ]; then
@@ -66,12 +52,9 @@ run_traps() {
   trap _on_signal TERM INT
 }
 
-# Fail fast if check_prompts.py refuses. Drift is two of its checks; the rest guard the
-# wiring around the review -- the run budget, OWNERS, the runner label, the workflow's
-# grants. Its whole output goes to the log, where it names the check that refused (it
-# happened: aiter#8255's review aborted on 2026-11-19 with "prompts drifted" against a
-# tree whose prompts were verbatim-identical to SKILL.md, the real reason sent to
-# /dev/null); the failure says where to read it, and nothing here reads it.
+# Fail fast if check_prompts.py refuses (prompt drift, or the wiring it guards: the run
+# budget, OWNERS, the runner label, the workflow's grants). Its whole output goes to the
+# log, where it names the check that refused.
 prompt_gate() {
   python3 "$SKILL/check_prompts.py" >&2 \
     || fail flow 4 "check_prompts.py refused; which check, and why, is its output just above (exit $?)"
@@ -199,9 +182,7 @@ rate_limit() {
 }
 
 # Name the cause the runner can act on, from GitHub's quota as GitHub reports it, not from
-# what fetch.sh printed. "check gh auth/token" sends someone hunting a broken credential
-# when the credential is fine and a quota is empty -- that one resets on a clock and the
-# only correct response is to wait and re-run.
+# what fetch.sh printed: a spent quota is waited out, not a credential to fix.
 fetch_failed() {  # <fetch.sh's exit code>
   local cl gl cr gr rs mins
   cl=$(rate_limit .resources.core.limit); gl=$(rate_limit .resources.graphql.limit)
@@ -224,9 +205,8 @@ fetch_failed() {  # <fetch.sh's exit code>
   fail env 1 "fetch.sh failed (exit $1), its output is above ($W/fetch.out) -- check gh auth/token, network, git and disk on the runner"
 }
 
-# The model backend can be slow or time out on a shared box. Give each agent ATOM_AGENT_TIMEOUT
-# (default 2400s / 40min), enforced by _sandbox_run.py outside the agent's sandbox. What
-# happened to an attempt is its sandbox's outcome record (<status file>, _sandbox_run.py
+# Each agent attempt gets ATOM_AGENT_TIMEOUT, enforced by _sandbox_run.py outside the
+# agent's sandbox. What happened to an attempt is its sandbox's outcome record (<status file>, _sandbox_run.py
 # `outcome`), never its exit code, which the agent and every layer between can set:
 # `agent:<code>` the agent exited with that code; `timeout`; `setup` (the sandbox did not
 # start the agent, failed while it ran, or did not copy its directory back: the runner's);
@@ -303,18 +283,10 @@ agent_fail() {  # <label> <class> <exit-code-for-a-backend-fault>
 # diff, the PR, the rules and the two trees) and writes a ballot there. A finding is posted
 # on a majority of the seats; a verifier that does not finish abstains, so a finding short
 # of that majority is held back.
-# Every agent runs in its own sandbox (_sandbox.sh): its directory is the one place it can
-# write, and no credential is in reach. So $W itself, the seats of the others, the union
-# and the run's own facts (rules.json, scope.json, prior.jsonl, pr_meta.json, written by
-# fetch.sh before any agent ran) are the script's alone; the copies in an agent's
-# directory are its own to read, and nothing reads them back. When an agent's run returns,
-# no process of its sandbox is left (_sandbox.sh: its pid namespace is gone, and the host's
-# copy of its directory was never in its reach); the gate reads every file it needs once
-# and decides from those bytes.
-# ATOM_REVIEW_FINDERS and ATOM_REVIEW_VERIFIERS set the counts. Both default to 1 -- one
-# finder and the refuter, the path before the panel -- until evals/ scores the panel
-# against it (evals/README.md). A self-hosted model server batches concurrent requests
-# (RUNNER-SETUP.md), so a phase of several costs about the wall clock of one agent.
+# Every agent runs in its own sandbox (_sandbox.sh), its directory the one place it can
+# write: $W, the other seats, the union and the run's facts are the script's alone, and
+# the gate reads every file it needs once. ATOM_REVIEW_FINDERS and ATOM_REVIEW_VERIFIERS
+# set the counts, both 1 by default until evals/ scores the panel (evals/README.md).
 lens() {  # <k>: finder k's primary lens; one finder runs all of SKILL.md with none
   if [ "$NF" = 1 ]; then echo "all of SKILL.md, no primary lens"; else echo "${LENSES[$(( ($1 - 1) % 3 ))]}"; fi
 }

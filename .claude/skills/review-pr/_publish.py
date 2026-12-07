@@ -382,10 +382,7 @@ def identity_ok():
     under another account writes a marker BOT never earned, and the bot then skips
     that head for good."""
     if not TOK:
-        return (
-            False,
-            f"no token: {NO_TOK or 'set ATOM_BOT_TOKEN or ATOM_BOT_TOKEN_FILE'}",
-        )
+        return False, f"no token: {NO_TOK}"
     who = (_user() or {}).get("login") or ""
     if _identity.is_bot(who):
         return True, ""

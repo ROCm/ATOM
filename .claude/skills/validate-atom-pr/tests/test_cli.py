@@ -48,8 +48,7 @@ def argv(flags):
 
 @pytest.mark.parametrize("flag", FLAGS)
 def test_a_flag_with_no_value_is_a_cli_error(flag):
-    """hostile18: `--repo` last on the line hit set -u's unbound $2 and exited 1, the
-    BLOCK/NEEDS_WORK code, where SKILL.md says a CLI error is exit 2."""
+    """A flag last on the line is exit 2 (SKILL.md: a CLI error), not set -u's exit 1."""
     rc, err = validate(flag)
     assert rc == 2, err
     assert f"{flag} needs a value" in err
@@ -99,8 +98,8 @@ def test_a_repo_that_is_not_a_checkout_is_a_cli_error(tmp_path):
     ids=["missing", "a-directory", "mode-000"],
 )
 def test_a_patch_that_is_no_readable_file_is_a_cli_error(tmp_path, make):
-    """Every other flag valid; --patch names no file, a directory (readable, and no
-    patch: hostile20 N4) or a file this user cannot read: exit 2, said, no report."""
+    """Every other flag valid; --patch names no file, a directory or a file this user
+    cannot read: exit 2, said, no report."""
     flags = valid_flags(tmp_path)
     patch = tmp_path / "bad.diff"
     make(patch)

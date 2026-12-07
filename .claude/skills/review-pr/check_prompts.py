@@ -3,8 +3,7 @@
 Drift is two of the checks below; the rest assert the run budget, the OWNERS wiring, the
 runner label, the notified handoff and the workflow's grants. A refusal is not
 necessarily drift: each check prints its own line, and the callers show the whole
-output. That the bot's own comments start no review is not read from the gate job's
-`if:` here: queue_gate.py refuses them, and queue_gate_test.py runs that refusal.
+output.
 
 prompts/worker.md and prompts/refuter.md quote SKILL.md verbatim (the Step 8 Output rules and
 the Step 7.7 text). If SKILL.md changes and the copies do not, they drift silently and the
@@ -36,15 +35,8 @@ HERE = pathlib.Path(__file__).resolve().parent
 
 
 def _skill_md():
-    """SKILL.md sits next to this file; do not ask git where the repo root is.
-
-    `git rev-parse --show-toplevel` returns an empty string outside a checkout, and
-    Path("", ".claude", ...) is then a RELATIVE path resolved against the caller's cwd.
-    So the drift check died with FileNotFoundError on a clean `git archive HEAD` export
-    -- which is exactly how a reviewer is told to verify this PR, and the one place the
-    check absolutely has to work. It passed everywhere it was tried because every trial
-    was inside a git checkout.
-    """
+    """SKILL.md, next to this file: never located through git, so the check also runs
+    outside a checkout (a `git archive` export)."""
     return (HERE / "SKILL.md").read_text(encoding="utf-8")
 
 
@@ -75,7 +67,7 @@ def extract(text, start, end):
 
 WORKFLOW = HERE.parents[2] / ".github" / "workflows" / "atom-review-bot.yml"
 # The jobs these checks read in it.
-REVIEW_JOB, GATE_JOB, REPORT_JOB = "review", "gate", "report"
+REVIEW_JOB, REPORT_JOB = "review", "report"
 
 
 def _workflow():
@@ -213,17 +205,8 @@ def check_notified_handoff(wf):
 
 
 def check_runner_label_matches(wf):
-    """watchdog.py's RUNNER_LABEL must be the label the review job actually runs on.
-
-    This replaces a check that required the label to be exclusive to this workflow. That was
-    never a property the review needed -- the runner serialises work by itself, and queueing
-    behind another workflow is fine -- it was propping up a box_busy() that counted only this
-    workflow's runs. The cost of propping it up was the whole product: run_one.sh takes any
-    refusal here as fatal, so one unrelated workflow adopting the label stopped every review
-    in the repo. aiter#8255 lost 2026-11-18 to exactly that, under a message about prompt
-    drift. box_busy() asks about the label now, so the ban is unnecessary; what still has to
-    hold is that the two agree.
-    """
+    """watchdog.py's RUNNER_LABEL must be the label the review job runs on: box_busy()
+    asks about that label. Another workflow sharing the label is fine."""
     runs_on = wf["jobs"][REVIEW_JOB].get("runs-on")
     if not (
         isinstance(runs_on, list) and len(runs_on) == 2 and runs_on[0] == "self-hosted"

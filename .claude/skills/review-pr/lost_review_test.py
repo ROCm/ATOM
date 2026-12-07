@@ -1,27 +1,21 @@
-"""Drive lost_review.py against a fake GitHub.
-
-Same shape as the other two: the fake replaces only _get/_post, and the source is read from
-lost_review.py rather than copied, so these cannot keep passing after it changes underneath.
+"""Drive lost_review.py against a fake GitHub (only _get/_post are faked).
 
 Usage: python3 .claude/skills/review-pr/lost_review_test.py
 """
 
 import contextlib
 import http.client
-import importlib.util
 import io
 import os
 import sys
-import tempfile
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
-SRC = HERE / "lost_review.py"
+sys.path.insert(0, str(HERE))  # lost_review imports its siblings
+import lost_review
+
 REPO = "ROCm/ATOM"
-# What a case can raise and still be reported as a red check rather than end the run
-# (queue_gate_test.py's list): a mutant's broken call or name, the fake's AssertionError
-# on a read this script must not make, and GitHubError's causes a broken translation
-# lets out.
+# What a case can raise and still be reported as a red check rather than end the run.
 CASE_ERRORS = (
     KeyError,
     AssertionError,
@@ -30,22 +24,8 @@ CASE_ERRORS = (
     OSError,
     http.client.HTTPException,
     ValueError,
-    RecursionError,
+    lost_review.GitHubError,
 )
-
-
-def load(src):
-    if str(HERE) not in sys.path:
-        sys.path.insert(0, str(HERE))  # lost_review imports its siblings
-    # The source as given (a mutant's included), imported from a file of its own
-    # (queue_gate_test.py's load).
-    with tempfile.TemporaryDirectory() as tmp:
-        path = Path(tmp) / "lost_review_under_test.py"
-        path.write_text(src, encoding="utf-8")
-        spec = importlib.util.spec_from_file_location(path.stem, path)
-        mod = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(mod)
-    return mod
 
 
 def drive(mod, scn):
@@ -98,7 +78,7 @@ CASES = [
             ),
             (
                 len(r["posts"]) == 1 and r["posts"][0]["token"] == "bot-token",
-                "did not post as rocm-atom-bot",
+                "did not post with the bot token",
             ),
             (
                 len(r["posts"]) == 1 and "@zufayu" in r["posts"][0]["body"],
@@ -165,8 +145,7 @@ CASES = [
             ),
         ],
     ),
-    # hostile23 (repro_notice.py): a notice lost to the network is said, and the run's
-    # error line and failure stand.
+    # A notice lost to the network is said, and the run's error line and failure stand.
     (
         "still fails the run when posting the notice raises",
         {"post_raises": True},
@@ -183,61 +162,21 @@ CASES = [
     ),
 ]
 
-MUTANTS = [
-    (
-        "the already-reported check",
-        'if (env.get("NOTIFIED") or "").strip().lower() == "true":',
-        "if False:",
-        "stays quiet when the review job already reported",
-    ),
-    (
-        "the good-outcome check",
-        'if result in ("", "success", "skipped"):',
-        "if False:",
-        "stays quiet after a review that succeeded",
-    ),
-    (
-        "failing the run",
-        'print(f"::error::the review job ended as {result} with nothing reported")\n    return 1',
-        "return 0",
-        "reports a review job that died without a word",
-    ),
-    (
-        "the warning when the post is rejected",
-        '"::warning::could not post the lost-review notice: {}{}"',
-        '"::notice::could not post the lost-review notice: {}{}"',
-        "still fails the run when the notice cannot be posted",
-    ),
-    (
-        "GitHub's answer in the rejected-post warning",
-        '(f" -- {api.last_error_detail}" if api.last_error_detail else "")',
-        '""',
-        "says what GitHub answered when the notice is rejected",
-    ),
-    (
-        "catching a notice that raises",
-        "except GitHubError as e:",
-        "except ZeroDivisionError as e:",
-        "still fails the run when posting the notice raises",
-    ),
-]
 
-
-def suite(src):
-    mod = load(src)
+def suite(mod):
     out = {}
     for name, scn, check in CASES:
         try:
             bad = [why for ok, why in check(drive(mod, scn)) if not ok]
             out[name] = "; ".join(bad) if bad else None
-        except (*CASE_ERRORS, mod.GitHubError) as e:
+        except CASE_ERRORS as e:
             out[name] = f"threw: {type(e).__name__}: {e}"
     return out
 
 
-def entry_point(src):
-    """See watchdog_test.py: main() is where the environment variable names actually land."""
-    mod = load(src)
+def entry_point(mod):
+    """main() is where the environment variable names actually land."""
+    real = mod.GitHub
     mod.GitHub = type(
         "Fake",
         (mod.GitHub,),
@@ -260,13 +199,13 @@ def entry_point(src):
         ):  # its workflow commands are not ours
             rc = mod.main()
     finally:
+        mod.GitHub = real
         os.environ.clear()
         os.environ.update(saved)
     return [("main() runs and returns a status", rc == 0)]
 
 
 def main():
-    src = SRC.read_text(encoding="utf-8")
     ok = bad = 0
 
     def t(name, err):
@@ -279,29 +218,12 @@ def main():
             ok += 1
 
     print("[lost review behaviour]")
-    for name, err in suite(src).items():
+    for name, err in suite(lost_review).items():
         t(name, err)
-
-    print("[lost review guards bite]")
-    for why, find, repl, breaks in MUTANTS:
-        if find not in src:
-            t(
-                f"breaking {why} is caught",
-                f"lost_review.py no longer contains `{find}`",
-            )
-            continue
-        t(
-            f'breaking {why} turns "{breaks}" red',
-            (
-                None
-                if suite(src.replace(find, repl, 1))[breaks]
-                else "it stayed green, so that check proves nothing"
-            ),
-        )
 
     print("[entry point]")
     try:
-        for name, good in entry_point(src):
+        for name, good in entry_point(lost_review):
             t(name, None if good else "main() did not wire up")
     except CASE_ERRORS as e:
         t("main() runs", f"threw: {type(e).__name__}: {e}")

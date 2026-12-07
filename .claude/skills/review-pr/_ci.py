@@ -64,8 +64,8 @@ MAX_LOG = 512 << 10
 MAX_FAILED_JOBS = 10
 MAX_TOTAL = 256 << 20
 CHUNK = 1 << 16
-# The commands an agent cannot run any more (they reach a storage host, not
-# api.github.com); check_prompts.py holds every rule and prompt to it.
+# Commands an agent cannot run (they reach GitHub); check_prompts.py holds every rule
+# and prompt to it.
 SANDBOX_UNREACHABLE = ("gh run download", "gh run view")
 
 

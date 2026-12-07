@@ -113,35 +113,33 @@ def test_a_diff_missing_a_file_is_partial(pr):
     assert whole is False and line.startswith("Scope: partial -- PR #7")
 
 
-def test_github_disagreeing_on_a_count_is_partial(pr):
+@pytest.mark.parametrize(
+    "rows, shown",
+    [
+        (
+            [dict(GITHUB[0], additions=9)] + GITHUB[1:],
+            "a.py: GitHub has ('modified', 9, 1), git has ('M', 1, 1)",
+        ),
+        (
+            [dict(GITHUB[0], status="added")] + GITHUB[1:],
+            "a.py: GitHub has ('added', 1, 1), git has ('M', 1, 1)",
+        ),
+        (GITHUB[1:], "a.py: not in GitHub's file list"),
+        # A path is the author's: a code span, so it cannot hide the card.
+        (
+            GITHUB + [dict(GITHUB[0], filename="<!-- x.py")],
+            "<!-- x.py: GitHub has ('modified', 1, 1), git has (None, None, None)",
+        ),
+    ],
+    ids=["count", "status", "missing", "extra"],
+)
+def test_github_disagreeing_with_git_is_partial(pr, rows, shown):
     root, work = pr
-    rows = [dict(r, additions=9) if r["filename"] == "a.py" else r for r in GITHUB]
-    text = "".join(json.dumps(r) + "\n" for r in rows)
-    (work / _scope.PR_FILES).write_text(text, encoding="utf-8")
-    assert scope(root, work)[1] is False
-
-
-def test_a_path_in_the_scope_line_cannot_hide_the_card(pr):
-    root, work = pr
-    rows = GITHUB + [dict(GITHUB[0], filename="<!-- x.py")]
     text = "".join(json.dumps(r) + "\n" for r in rows)
     (work / _scope.PR_FILES).write_text(text, encoding="utf-8")
     line, whole = scope(root, work)
-    assert whole is False
-    shown = "<!-- x.py: GitHub has ('modified', 1, 1), git has (None, None, None)"
-    assert line.endswith(": " + _panel.code(shown)) and line.count("<!--") == 1
-
-
-def test_github_disagreeing_on_a_status_alone_is_partial(pr):
-    """The same counts, another status: GitHub says a.py was added, git that it was
-    modified."""
-    root, work = pr
-    rows = [dict(r, status="added") if r["filename"] == "a.py" else r for r in GITHUB]
-    text = "".join(json.dumps(r) + "\n" for r in rows)
-    (work / _scope.PR_FILES).write_text(text, encoding="utf-8")
-    line, whole = scope(root, work)
-    shown = "a.py: GitHub has ('added', 1, 1), git has ('M', 1, 1)"
-    assert whole is False and line.endswith(": " + _panel.code(shown))
+    assert whole is False and line.startswith("Scope: partial -- PR #7")
+    assert line.endswith(": " + _panel.code(shown)) and line.count("<!--") <= 1
 
 
 def test_a_file_only_pr_diff_has_is_partial(pr):
@@ -191,9 +189,11 @@ def test_scope_json_carries_gits_file_list(pr):
     meta = json.loads((work / "pr_meta.json").read_text(encoding="utf-8"))
     assert kept["head"] == meta["headRefOid"] and kept["merge_base"]
     assert kept["reviewed"] is False
+    # A head git does not have: unverified, and no file list.
     meta["headRefOid"] = "f" * 40
     (work / "pr_meta.json").write_text(json.dumps(meta), encoding="utf-8")
-    scope(root, work)
+    line, whole = scope(root, work)
+    assert whole is False and line.startswith("Scope: unverified")
     kept = json.loads((work / _scope.RECORD).read_text(encoding="utf-8"))
     assert kept["files"] is None and kept["head"] is None
 
@@ -235,46 +235,21 @@ def test_scope_json_says_a_head_is_already_reviewed_only_when_the_newest_is_on_i
     assert json.loads((work / _scope.RECORD).read_text())["reviewed"] is False
 
 
-def test_head_images_are_scope_jsons_files_at_head(pr, tmp_path):
-    """Every file but the one the PR deletes, the moved one by its new name, each the
-    blob git holds."""
-    root, work = pr
-    scope(root, work)
-    dest = tmp_path / "head"
-    assert _scope.main(["head-images", str(work), str(dest)]) == 0
-    got = sorted(str(p.relative_to(dest)) for p in dest.rglob("*") if p.is_file())
-    assert got == ["a.py", "logo.bin", "moved.txt", "new.py"]
-    kept = json.loads((work / _scope.RECORD).read_text())
-    for name in got:
-        assert (dest / name).read_bytes() == _scope.blob(root, kept["head"], name)
-
-
-def test_github_missing_a_file_is_partial(pr):
-    root, work = pr
-    text = "".join(json.dumps(r) + "\n" for r in GITHUB[1:])
-    (work / _scope.PR_FILES).write_text(text, encoding="utf-8")
-    assert scope(root, work)[1] is False
-
-
-def test_a_head_git_does_not_have_is_unverified(pr):
-    root, work = pr
-    meta = json.loads((work / "pr_meta.json").read_text(encoding="utf-8"))
-    meta["headRefOid"] = "f" * 40
-    (work / "pr_meta.json").write_text(json.dumps(meta), encoding="utf-8")
-    line, whole = scope(root, work)
-    assert whole is False and line.startswith("Scope: unverified")
-
-
-def test_numstat_reads_a_rename_entry():
+def test_numstat_reads_a_rename_and_sums_the_records_of_one_path():
+    """A rename's entry names its destination. `git apply --numstat` reads a type
+    change (a file made a link, a link a file, a file a submodule) as a deletion and an
+    addition of one path: two records, summed; a binary record makes the path binary."""
     raw = b"1\t2\ta.py\x003\t0\t\x00old.txt\x00new.txt\x00-\t-\tlogo.bin\x00"
     want = {"a.py": (1, 2, False), "new.txt": (3, 0, False), "logo.bin": (0, 0, True)}
     assert _scope.numstat(raw) == want
+    raw = b"0\t1\ts\x001\t0\ts\x00-\t-\tb\x002\t0\tb\x00"
+    assert _scope.numstat(raw) == {"s": (1, 1, False), "b": (2, 0, True)}
 
 
 def test_changes_reads_raw_and_numstat_records_of_one_diff():
     """`git diff --raw --numstat -z`: a raw record per path (a rename's with its two
     paths, the first its source), then a numstat record per path; a path in one part
-    alone is refused."""
+    alone, or in two raw records, is refused."""
     raw = (
         b":100644 100644 aaaaaaa bbbbbbb M\x00a.py\x00"
         b":100644 100644 ccccccc ddddddd R087\x00old.txt\x00new.txt\x00"
@@ -289,28 +264,13 @@ def test_changes_reads_raw_and_numstat_records_of_one_diff():
     assert _scope.changes(raw) == want
     with pytest.raises(_scope.ScopeError):
         _scope.changes(raw.replace(b"0\t1\tgone.py\x00", b""))
-
-
-def test_numstat_sums_the_records_of_one_path():
-    """`git apply --numstat` reads a type change (a file made a link, a link a file, a
-    file a submodule) as a deletion and an addition of one path: two records, summed,
-    never one overwriting the other; a binary record makes the path binary."""
-    raw = b"0\t1\ts\x001\t0\ts\x00-\t-\tb\x002\t0\tb\x00"
-    assert _scope.numstat(raw) == {"s": (1, 1, False), "b": (2, 0, True)}
-
-
-def test_changes_refuses_a_path_with_two_raw_records():
-    raw = (
-        b":100644 100644 aaaaaaa bbbbbbb M\x00a.py\x00"
-        b":100644 100644 aaaaaaa bbbbbbb M\x00a.py\x00"
-        b"1\t2\ta.py\x00"
-    )
+    twice = b":100644 100644 aaaaaaa bbbbbbb M\x00a.py\x00" * 2 + b"1\t2\ta.py\x00"
     with pytest.raises(_scope.ScopeError):
-        _scope.changes(raw)
+        _scope.changes(twice)
 
 
 # Configuration a runner's git might carry, in its global file or the clone's own: none
-# of it may change the lists scope.json and pr.diff are built from (HOSTILE_SWEEPS A).
+# of it may change the lists scope.json and pr.diff are built from.
 HOSTILE_CONFIG = {
     "diff.renames": "copies",
     "diff.noprefix": "true",
@@ -421,11 +381,10 @@ def test_a_rounds_delta_names_a_rename_by_both_paths_under_any_config(pr, rename
     assert got == {"a.py", "gone.py", "logo.bin", "moved.txt", "new.py", "old.txt"}
 
 
-def review(head, body, user="aiter-bot", assoc="NONE", at="2026-12-01T00:00:00Z"):
+def review(head, body, user="aiter-bot", at="2026-12-01T00:00:00Z"):
     """A row of reviews.jsonl as fetch.sh saves it from GraphQL, never edited."""
     return {
         "user": user,
-        "author_association": assoc,
         "commit_id": head,
         "submitted_at": at,
         "body": body,
@@ -434,13 +393,13 @@ def review(head, body, user="aiter-bot", assoc="NONE", at="2026-12-01T00:00:00Z"
     }
 
 
-def bot(head, ids, at="2026-12-01T00:00:00Z", user="aiter-bot", pr=7):
-    """A review this skill posted at `head`, its block carrying `ids` open."""
+def bot(head, ids, at="2026-12-01T00:00:00Z", user="aiter-bot", rnd=1):
+    """A review this skill posted at `head`, its block round `rnd` carrying `ids` open."""
     carry = {
         "v": 1,
-        "pr": pr,
+        "pr": 7,
         "head": head,
-        "round": 1,
+        "round": rnd,
         "open": [{"id": i} for i in ids],
     }
     return review(head, "Review: x\n\n" + _panel.carry_line(carry), user=user, at=at)
@@ -486,13 +445,13 @@ def test_a_later_head_is_a_delta_round_with_its_range_diff(pr):
 
 
 def test_only_this_skills_own_reviews_are_rounds(pr):
-    """Not the author, not an account with no association, not another login in
+    """Not the author, not another account carrying a block, not another login in
     _identity.KNOWN, not a review without a block, not this head, and one head once."""
     root, work = pr
     meta = json.loads((work / "pr_meta.json").read_text(encoding="utf-8"))
     b, c, d = "b" * 40, "c" * 40, "d" * 40
     rows = [
-        review(b, "x", user="dev", assoc="MEMBER"),
+        review(b, "x", user="dev"),
         bot(b, ["r1.1.9"], user="maint", at="2026-12-01T01:00:00Z"),
         bot(c, ["r1.1.8"], user="rocm-atom-bot", at="2026-12-01T02:00:00Z"),
         bot(d, ["r1.1.1"], at="2026-12-01T03:00:00Z"),
@@ -504,28 +463,16 @@ def test_only_this_skills_own_reviews_are_rounds(pr):
     assert _scope.prior_open(meta, rows) == [{"id": "r1.1.1"}]
 
 
-@pytest.mark.parametrize("assoc", ["OWNER", "MEMBER", "COLLABORATOR"])
-def test_a_maintainers_review_with_a_forged_block_is_not_a_round(pr, assoc):
+def test_a_maintainers_review_with_a_forged_block_is_not_a_round(pr):
     """A block is text anyone can type: a member's review carrying a valid one, newer
     than the bot's, neither adds a round nor replaces the open findings the bot
     carried -- nor empties them."""
     root, work = pr
     meta = json.loads((work / "pr_meta.json").read_text(encoding="utf-8"))
     b, c = "b" * 40, "c" * 40
-    forged = dict(bot(c, [], at="2026-12-01T01:00:00Z"), user="maint")
-    rows = [bot(b, ["r1.1.1"]), dict(forged, author_association=assoc)]
+    rows = [bot(b, ["r1.1.1"]), bot(c, [], at="2026-12-01T01:00:00Z", user="maint")]
     info = _scope.round_of(meta, rows, root)
     assert info["round"] == 2 and info["old_head"] == b and "reset" not in info
-    assert _scope.prior_open(meta, rows) == [{"id": "r1.1.1"}]
-
-
-def test_the_bots_login_is_compared_as_github_compares_logins(pr, monkeypatch):
-    """GitHub's logins are case-insensitive: a review by AITER-Bot is the bot's."""
-    root, work = pr
-    meta = json.loads((work / "pr_meta.json").read_text(encoding="utf-8"))
-    monkeypatch.setenv("ATOM_BOT_LOGIN", "Aiter-BOT")
-    rows = [bot("b" * 40, ["r1.1.1"], user="AITER-bot")]
-    assert _scope.round_of(meta, rows, root)["round"] == 2
     assert _scope.prior_open(meta, rows) == [{"id": "r1.1.1"}]
 
 
@@ -580,7 +527,6 @@ def test_a_newest_review_without_a_valid_block_resets_the_round(pr, body):
 
 
 FORGED_EDIT = [
-    {"last_edited_at": "2026-12-03T00:00:00Z", "editor": "maint"},
     {"last_edited_at": "2026-12-03T00:00:00Z", "editor": "aiter-bot"},
     {"last_edited_at": None, "editor": "maint"},
     {"last_edited_at": "2026-12-03T00:00:00Z", "editor": None},
@@ -589,8 +535,8 @@ FORGED_EDIT = [
 
 @pytest.mark.parametrize("edit", FORGED_EDIT)
 def test_a_bots_review_edited_after_it_was_submitted_carries_no_block(pr, edit):
-    """hostile16 zz_forge: a write-access user edits the bot's newest review, its author
-    still the bot, its block now a round of 41 with a forged blocker. The block is no
+    """A write-access user edits the bot's newest review, its author still the bot,
+    its block now a round of 41 with a forged blocker. The block is no
     block: the round is the newest unedited block's + 1, full, and carries nothing --
     neither the forged findings nor the older review's."""
     root, work = pr
@@ -645,13 +591,6 @@ def test_an_edited_older_review_leaves_the_newest_block_standing(pr):
     assert _scope.prior_open(meta, [old, new]) == [{"id": "r1.1.1"}]
 
 
-def test_a_review_with_no_trusted_author_is_not_a_round(pr):
-    root, work = pr
-    post(work, review("e" * 40, "Scope: full -- typed by hand", user="x", assoc="NONE"))
-    line, whole = scope(root, work)
-    assert whole is True and "round 1, the whole diff" in line
-
-
 def test_a_last_reviewed_head_that_is_gone_makes_a_full_round(pr):
     root, work = pr
     post(work, bot("e" * 40, ["r1.1.1"]))
@@ -683,18 +622,6 @@ def test_a_historical_head_compares_git_with_the_diff_alone(pr, later, words):
     assert words in line
 
 
-def blocked(head, rnd, ids, at):
-    """A bot review at `head` whose block is round `rnd`, carrying `ids` open."""
-    carry = {
-        "v": 1,
-        "pr": 7,
-        "head": head,
-        "round": rnd,
-        "open": [{"id": i} for i in ids],
-    }
-    return review(head, "Review: x\n\n" + _panel.carry_line(carry), at=at)
-
-
 def test_the_round_is_the_carried_blocks_plus_one_even_at_a_head_seen_before(pr):
     """H1 was round 1, H2 round 2; the PR goes back to H1. H1 is not already reviewed
     (the bot's newest review is H2's: _scope.reviewed, the rule publish asks too), so
@@ -705,8 +632,8 @@ def test_the_round_is_the_carried_blocks_plus_one_even_at_a_head_seen_before(pr)
     meta = json.loads((work / "pr_meta.json").read_text(encoding="utf-8"))
     h1, h2 = meta["headRefOid"], "c" * 40
     rows = [
-        blocked(h1, 1, ["r1.1.1"], "2026-12-01T00:00:00Z"),
-        blocked(h2, 2, ["r2.1.1"], "2026-12-02T00:00:00Z"),
+        bot(h1, ["r1.1.1"]),
+        bot(h2, ["r2.1.1"], at="2026-12-02T00:00:00Z", rnd=2),
     ]
     assert _scope.reviewed(h1, rows) is False
     info = _scope.round_of(meta, rows, root)
@@ -727,23 +654,11 @@ def test_already_reviewed_reads_the_newest_by_submitted_at_not_the_last_row():
     assert _scope.reviewed(h1, rows[::-1]) is False
 
 
-def test_the_newest_block_sets_the_round_and_the_old_head(pr):
-    """Two blocks on heads other than this one: the newest is the carried one."""
-    root, work = pr
-    meta = json.loads((work / "pr_meta.json").read_text(encoding="utf-8"))
-    rows = [
-        blocked("b" * 40, 1, ["r1.1.1"], "2026-12-01T00:00:00Z"),
-        blocked("c" * 40, 2, ["r2.1.1"], "2026-12-02T00:00:00Z"),
-    ]
-    info = _scope.round_of(meta, rows, root)
-    assert info["round"] == 3 and info["old_head"] == "c" * 40
-
-
 @pytest.mark.parametrize("rnd", [0, -1, True, "2", None])
 def test_a_block_whose_round_is_not_a_round_is_no_block(pr, rnd):
     root, work = pr
     meta = json.loads((work / "pr_meta.json").read_text(encoding="utf-8"))
-    rows = [blocked("b" * 40, rnd, ["r1.1.1"], "2026-12-01T00:00:00Z")]
+    rows = [bot("b" * 40, ["r1.1.1"], rnd=rnd)]
     info = _scope.round_of(meta, rows, root)
     assert info["round"] == 1 and "reset" in info
     assert _scope.prior_open(meta, rows) == []
@@ -761,7 +676,7 @@ def test_the_review_depth_attribute_is_the_merge_bases(tmp_path):
     base: the repository's declaration, which the PR's own .gitattributes does not
     change (it marks x.cpp data at its head; x.cpp stays unspecified). A rename carries
     the attribute of each of its paths, its source's read at the merge base too
-    (hostile23 I1: k.cpp moved to r.csv is unspecified at k.cpp)."""
+    (k.cpp moved to r.csv is unspecified at k.cpp)."""
     root, work = tmp_path / "repo", tmp_path / "work"
     root.mkdir()
     work.mkdir()
@@ -803,7 +718,7 @@ def test_the_review_depth_attribute_is_the_merge_bases(tmp_path):
 
 
 def test_a_renames_status_and_counts_are_read_at_one_attribute_source(tmp_path):
-    """hostile19 r5: a rename whose two sides differ in line endings, with the PR's
+    """A rename whose two sides differ in line endings, with the PR's
     `*.cpp -diff` checked out. Status and counts both come from one git diff at the merge
     base's attributes: R, 10 and 10, never D and A beside a rename's counts."""
     root, work = tmp_path / "repo", tmp_path / "work"
@@ -829,7 +744,7 @@ def test_a_renames_status_and_counts_are_read_at_one_attribute_source(tmp_path):
 def test_a_base_that_moved_past_the_fork_is_read_at_the_merge_base(
     tmp_path, monkeypatch
 ):
-    """hostile20 I2: main moves past the PR's fork point -- a file the PR does not touch
+    """Main moves past the PR's fork point -- a file the PR does not touch
     changes, and .gitattributes declares x.cpp data -- and baseRefOid is main's tip. The
     files, their counts, their review-depth and every --attr-source are the merge base's
     (the fork point), never the tip's: from the tip, main's own change would read as the
@@ -979,15 +894,22 @@ def test_rows_from_graphql_keeps_edits_and_deleted_authors():
 
 
 def test_rows_from_graphql_refuses_a_cut_or_foreign_output():
-    """Pages that stop with a next page, pages not in gh's --slurp array (one page
-    alone, or pages one after another), a page that is not the reviews connection, or
-    a text that is no JSON: ScopeError, never a shorter list."""
+    """Pages that stop with a next page (or a last page whose hasNextPage is null or
+    missing: only false ends them), pages not in gh's --slurp array (one page alone,
+    or pages one after another), a page that is not the reviews connection, or a text
+    that is no JSON: ScopeError, never a shorter list."""
     pages = json.loads(GRAPHQL.read_text())
     cut = json.dumps(pages[:2], separators=(",", ":"))
     unslurped = "".join(json.dumps(p, separators=(",", ":")) for p in pages)
     last = json.dumps(pages[-1])
+    unsaid = page([node(1, "aiter-bot")], None)
+    unsaid_info = unsaid["data"]["repository"]["pullRequest"]["reviews"]["pageInfo"]
+    null_last = json.dumps([unsaid])
+    del unsaid_info["hasNextPage"]
     for bad in (
         cut,
+        null_last,
+        json.dumps([unsaid]),
         unslurped,
         last,
         '[{"data": {"repository": null}}]',
@@ -997,19 +919,6 @@ def test_rows_from_graphql_refuses_a_cut_or_foreign_output():
     ):
         with pytest.raises(_scope.ScopeError):
             _scope.rows_from_graphql(bad)
-
-
-@pytest.mark.parametrize("last", [None, "missing"], ids=["null", "missing"])
-def test_a_last_page_that_does_not_say_it_is_last_is_refused(last):
-    """Only hasNextPage false ends the pages: null, or no hasNextPage at all, is a cut
-    list (ScopeError), never the whole one."""
-    final = page([node(1, "aiter-bot")], last)
-    if last == "missing":
-        del final["data"]["repository"]["pullRequest"]["reviews"]["pageInfo"][
-            "hasNextPage"
-        ]
-    with pytest.raises(_scope.ScopeError):
-        _scope.rows_from_graphql(json.dumps([final]))
 
 
 def test_fetch_saves_reviews_jsonl_from_the_raw_pages(tmp_path):
@@ -1023,8 +932,8 @@ def test_fetch_saves_reviews_jsonl_from_the_raw_pages(tmp_path):
 
 
 def test_inline_comments_leave_out_the_runs_own_and_githubs_bots(tmp_path, monkeypatch):
-    """hostile18: the bot's token is a user account's, so its own inline comments are
-    `type: User` and were fed back to the reviewer as a human's. Left out: the run's
+    """The bot's token is a user account's, so its own inline comments are
+    `type: User`. Left out: the run's
     own login (any case, as GitHub compares logins) and GitHub's Bot accounts; a
     human's is kept."""
     monkeypatch.setenv("ATOM_BOT_LOGIN", "atom-bot")

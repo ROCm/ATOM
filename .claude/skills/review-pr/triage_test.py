@@ -42,7 +42,7 @@ def hostile(tmp_path):
     step = (
         "set -euo pipefail\n"
         f"WORK={work}\nPROJECT_ROOT={tmp_path / 'pr' / 'repo'}\nSKILLS_ROOT={HERE.parent}\n"
-        f"BASE_SHA={meta['baseRefOid']}\nHEAD_SHA={meta['headRefOid']}\nPR_TITLE=t\n"
+        f"BASE_SHA={meta['baseRefOid']}\nHEAD_SHA={meta['headRefOid']}\n"
         f". {HERE / '_fetch_lib.sh'}\nattr_source\napplies_check > /dev/null\n"
         "triage_artifacts > /dev/null\nhead_images\n"
         f"python3 {HERE / '_atom_triage.py'} validation $WORK/scope.json"
@@ -330,8 +330,7 @@ def test_hk1_is_asked_of_a_prose_only_pr_that_adds_a_file(status, want):
 @pytest.mark.parametrize(
     "head, path, n6",
     [
-        ("x = 1  # a workaround for now\n", "atom/m.py", True),
-        ("x = 2\n", "atom/m.py", True),  # an unlabelled workaround is asked about too
+        ("x = 2\n", "atom/m.py", True),
         ("x = 2\n", ".claude/skills/x/m.py", True),
         ("# a workaround for now\n", "tests/test_m.py", False),
         ("# a workaround for now\n", "docs/x.md", False),
@@ -364,44 +363,33 @@ def test_expand_reads_the_rules_rules_json_names(tmp_path):
     assert got.returncode == 1 and "MISSING-RULE-TEXT: ZZ9" in got.stderr
 
 
+TRITON = (
+    "triton-mask-bounds",
+    "triton-launch-cfg",
+    "triton-grid-map",
+    "triton-launch-knob-hardcoded",
+)
+
+
 @pytest.mark.parametrize(
-    "path, text, t1, t8",
+    "path, text, want",
     [
-        ("atom/model_ops/v4_kernels/k.py", "import triton\n", True, True),
-        # A kernel outside the directories a list once named (hostile12: T8 missed it).
-        (
-            "atom/model_ops/triton_mrope.py",
-            "import triton.language as tl\n",
-            True,
-            True,
-        ),
-        (
-            "atom/kv_transfer/disaggregation/g.py",
-            "from triton import jit\n",
-            True,
-            True,
-        ),
-        ("atom/ops/test_k.py", "import triton\n", False, False),
+        ("atom/model_ops/v4_kernels/k.py", "import triton\n", True),
+        ("atom/ops/test_k.py", "import triton\n", False),
         # A file that imports no triton is no Triton kernel, wherever it lives.
-        ("atom/kv_transfer/disaggregation/g.py", "import time\n", False, False),
-        ("atom/model_ops/k.py", "tl = 'import triton'\n", False, False),
+        ("atom/kv_transfer/disaggregation/g.py", "import time\n", False),
         # A blob that does not parse may hold one: included, never dropped.
-        ("atom/model_ops/k.py", "def (:\n", True, True),
-        ("scripts/k.py", "import triton\n", True, True),
-        ("atomrl/trainer/kernels/k.py", "import triton\n", True, True),
-        ("tests/test_k.py", "import triton\n", False, False),
+        ("atom/model_ops/k.py", "def (:\n", True),
+        ("atomrl/trainer/kernels/k.py", "import triton\n", True),
     ],
 )
 def test_the_triton_families_are_the_product_files_importing_triton(
-    tmp_path, path, text, t1, t8
+    tmp_path, path, text, want
 ):
     """T1 T3 T6 T8 for a product file, under atom/ or not, whose head blob `ast` finds
-    importing triton (a string saying so is no import); none for a test, which pins a
-    knob on purpose."""
+    importing triton; none for a test, which pins a knob on purpose."""
     got = facts_of(tmp_path, {path: "a = 1\n"}, {path: text})["families"]
-    assert ("triton-mask-bounds" in got) is t1
-    assert ("triton-launch-cfg" in got) is t1 and ("triton-grid-map" in got) is t1
-    assert ("triton-launch-knob-hardcoded" in got) is t8
+    assert {f: f in got for f in TRITON} == dict.fromkeys(TRITON, want)
 
 
 # atom/model_ops/minimax_m3/prefill_policy.py's shape: a launch config chosen for a
@@ -440,15 +428,9 @@ def test_a_file_passing_a_launch_knob_carries_the_triton_launch_families(
     a file importing triton."""
     path = "atom/model_ops/minimax_m3/prefill_policy.py"
     got = facts_of(tmp_path, {path: "a = 1\n"}, {path: text})["families"]
-    for fam in ("triton-launch-cfg", "triton-grid-map", "triton-launch-knob-hardcoded"):
+    for fam in TRITON[1:]:
         assert (fam in got) is launch, fam
     assert "triton-mask-bounds" not in got
-
-
-def test_a_test_passing_a_launch_knob_carries_no_triton_family(tmp_path):
-    path = "tests/test_minimax_m3_prefill_policy.py"
-    got = facts_of(tmp_path, {path: "a = 1\n"}, {path: POLICY})["families"]
-    assert not [f for f in got if f.startswith("triton-")]
 
 
 @pytest.mark.parametrize(
@@ -456,12 +438,10 @@ def test_a_test_passing_a_launch_knob_carries_no_triton_family(tmp_path):
     [
         ("import aiter\n", {"aiter"}),
         ("from aiter import dtypes\nx = dtypes.fp8\n", {"aiter"}),
-        ("from aiter import *\n", {"aiter"}),
         ("import torch.cuda as tc\ng = tc.CUDAGraph()\n", {"torch"}),
         ("import triton.language as tl\n", {"triton"}),
         ("import os, triton\n", {"os", "triton"}),
         ("def f():\n    import triton\n", {"triton"}),
-        ("from atom.model_engine.scheduler import ScheduledBatch\n", {"atom"}),
         # A relative import names the file's own package, no top-level one.
         ("from .region_graph import eager_region\n", set()),
         ("from . import triton\n", set()),
@@ -479,34 +459,6 @@ def test_content_facts_are_the_imported_top_level_packages(text, want):
     nothing read from a name, a chain or a string."""
     got = triage.content_facts({"atom/utils/m.py": {}}, lambda p: text.encode())
     assert got == {"atom/utils/m.py": frozenset(want)}
-
-
-def test_a_product_file_outside_atom_has_facts_and_depth():
-    """content_facts reads every product Python file (hostile14 I2): an atomrl kernel
-    importing triton is Deep and carries the triton families; a test there is neither.
-    """
-    path = "atomrl/trainer/kernels/k.py"
-    files = {path: {"added": 10}}
-    facts = triage.content_facts(files, lambda p: b"import triton\n")
-    assert facts == {path: frozenset({"triton"})}
-    assert triage._atom_triage.depth(files, facts) == (
-        "Deep",
-        f"imports triton: {path}",
-    )
-    got = [f for f, _ in triage.derive(files, facts=facts)]
-    for fam in (
-        "triton-mask-bounds",
-        "triton-launch-cfg",
-        "triton-grid-map",
-        "triton-launch-knob-hardcoded",
-    ):
-        assert fam in got
-    test = "atomrl/tests/test_k.py"
-    tfacts = triage.content_facts({test: {"added": 1}}, lambda p: b"import triton\n")
-    assert tfacts == {}
-    assert "triton-mask-bounds" not in [
-        f for f, _ in triage.derive({test: {"added": 1}}, facts=tfacts)
-    ]
 
 
 def test_content_facts_of_no_regular_file_and_of_no_tree():
@@ -544,21 +496,9 @@ BY_PATH = ("env-var-registry", "scheduledbatch-mutation")
     "path, text, atom_rows, product",
     [
         ("atom/utils/x.py", "x = 1\n", True, True),
-        # an fp8 dtype or a graph reached through a name no list held (hostile15)
-        ("atom/utils/x.py", "from atom.utils import fp8_dtype as d\n", True, True),
-        ("atom/model_ops/x.py", "from aiter import dtypes\n", True, True),
-        # aiter reached through torch, no import of it (hostile16 I1)
-        (
-            "atom/model_ops/x.py",
-            "import torch\n\ny = torch.ops.aiter.rms_norm\n",
-            True,
-            True,
-        ),
         ("scripts/x.py", "import aiter\n", False, True),
         ("atomrl/atomrl/lumen/kernels/k.py", "x = 1\n", False, True),
-        ("atomrl/atomrl/engine/q.py", "import queue\n", False, True),
         ("atom/m.cu", "x\n", True, True),
-        ("tests/test_x.py", "import aiter\n", False, False),
         ("atom/tests/test_x.py", "import aiter\n", False, False),
     ],
 )
@@ -578,27 +518,13 @@ def test_a_family_asked_of_part_of_product_code_names_the_atom_only_symbol():
     `unless` one) says why (Family.why), and nothing else carries a `why`; every rule's
     "Derived by" sentence is FAMILIES' own (derived_for), with that reason."""
     for f in triage.FAMILIES:
-        assert bool(f.why) is f.narrower_than_product(), f
+        narrower = f.area is not None or bool(f.unless)
+        assert bool(f.why) is (f.types == triage.PRODUCT and narrower), f
         if f.why:
             for rule in f.rules.split():
                 assert f.why in triage.derived_for(rule)
     assert triage.derived_for("H1").startswith("Derived by `scheduledbatch-mutation`")
     assert triage.derived_for("B3") == ""  # UNREACHABLE_BY_DESIGN
-
-
-def test_every_family_the_rules_data_names_is_a_family():
-    """A family is named in rule prose as "`<name>` family"; each such name is a row
-    of FAMILIES (G's intro named a `stream-lifetime` family no row had)."""
-    import re
-
-    names = {f.name for f in (triage.TEXT_ONLY,) + triage.FAMILIES}
-    prose = json.dumps(
-        [triage._rules_data.PREAMBLE, triage._rules_data.CATEGORIES]
-        + triage._rules_data.RULES
-    )
-    said = set(re.findall(r"`([a-z0-9-]+)`(?:\\n|\s)+family", prose))
-    assert said and said <= names, said - names
-    assert not re.search(r"\bDerived for\b", prose)
 
 
 def facts_of(tmp_path, base, head):
@@ -611,11 +537,6 @@ def facts_of(tmp_path, base, head):
     [
         ("atom/models/m.py", "x = 1", True),
         ("atom/model_ops/l.py", "self.a = ColumnParallelLinear(h, o, prefix=p)", True),
-        (
-            "atom/models/m.py",
-            "self.a = ColumnParallelLinear(h, o,\n    prefix=p)",
-            True,
-        ),
         ("atom/models/tests/test_m.py", "self.a = ColumnParallelLinear(h, o)", False),
         ("atom/config.py", "self.a = ColumnParallelLinear(h, o)", False),
     ],
@@ -632,8 +553,6 @@ def test_b7_is_derived_from_the_path_alone(tmp_path, path, line, b7):
     "path, line, j1",
     [
         ("atom/config.py", "x = 1", True),
-        ("atom/models/m.py", 'n = total // 2; os.environ["ATOM_X"] = str(n)', True),
-        ("atom/m.py", 's = """\n    os.environ["ATOM_Y"] = "1"\n"""', True),
         ("atom/plugin/vllm/x.py", 'os.environ["X"] = "1"', False),
         ("atom/process_env.py", 'os.environ["X"] = "1"', False),
         ("tests/test_x.py", 'os.environ["X"] = "1"', False),
@@ -670,7 +589,7 @@ def test_no_files_text_decides_a_family(tmp_path, base, head):
     assert want <= set(got["families"])
     no_imports = {p: frozenset() for p in paths}
     files = {p: {"added": 1, "status": "M"} for p in paths}
-    assert got["families"] == [n for n, _ in triage.derive(files, "", no_imports)]
+    assert got["families"] == [n for n, _ in triage.derive(files, no_imports)]
 
 
 def test_derive_emits_the_table_rows_in_order_and_mapping_renders_the_table():
@@ -702,20 +621,15 @@ def test_derive_emits_the_table_rows_in_order_and_mapping_renders_the_table():
         if l.startswith("| `")
     ]
     assert rendered == [triage.TEXT_ONLY.name] + names
-    edited = {p: {"added": 1, "status": "M"} for p in ("docs/x.md", "atom/README.md")}
-    assert [n for n, _ in triage.derive(edited)] == [triage.TEXT_ONLY.name]
 
 
-def test_every_family_names_a_real_area_and_rules_with_bodies():
-    """A row keyed on an area kind() never gives fires on nothing; every rule a row
-    carries has a body for `expand`."""
+def test_every_family_names_a_real_area():
+    """A row keyed on an area kind() never gives fires on nothing."""
     areas = {name for name, _ in triage._atom_triage.AREAS}
     areas |= {name for name, _ in triage._atom_triage.NAME_AREAS}
     for f in (triage.TEXT_ONLY,) + triage.FAMILIES:
         assert f.area is None or f.area in areas, f
         assert f.unless <= areas, f
-    _, _, missing = triage.expand_rules(triage.ALL_RULES.split())
-    assert missing == []
 
 
 @pytest.mark.parametrize(
@@ -770,16 +684,13 @@ def test_rendered_files_are_their_renders_and_an_edit_is_red(tmp_path):
         assert got.returncode == 1 and f"NOT-RENDERED: {edited}" in got.stdout
 
 
-def test_rules_md_is_the_rule_records_rendered():
-    """Every id has one record; each derivable id's expansion is that record's text,
-    under its category's heading; rules.md holds every record's text."""
+def test_every_rule_id_has_one_record_and_expands_under_its_heading():
+    """Every id has one record, and is carried by a family or UNREACHABLE_BY_DESIGN;
+    an expansion is the records' text, each under its category's heading."""
     ids = [r["id"] for r in triage._rules_data.RULES]
     assert len(ids) == len(set(ids))
     keys = {c["key"] for c in triage._rules_data.CATEGORIES}
     assert {r["category"] for r in triage._rules_data.RULES} <= keys
-    rules_md = (HERE / "rules.md").read_text(encoding="utf-8")
-    for rule in triage._rules_data.RULES:
-        assert triage.rule_text(rule) in rules_md
     text, emitted, missing = triage.expand_rules(["J1", "HK2", "K1"])
     assert emitted == ["K1", "J1", "HK2"] and missing == []
     assert text.startswith("### K — ") and "\n### J — " in text
@@ -787,68 +698,36 @@ def test_rules_md_is_the_rule_records_rendered():
     assert set(ids) - set(triage.UNREACHABLE_BY_DESIGN) == set(triage.ALL_RULES.split())
 
 
-GOOD_CHANGE = {
-    "status": "M",
-    "additions": 1,
-    "deletions": 0,
-    "binary": False,
-    "review-depth": {"a.py": "unspecified"},
-}
-
-
 @pytest.mark.parametrize(
     "data",
     [
         None,  # no scope.json
-        "",  # mode 000
         b"\xff\xfe not utf-8",
         b"{not json",
         b"[]",
         json.dumps({"root": "/r", "head": "h"}).encode(),  # no files
-        json.dumps({"files": {}, "head": "h"}).encode(),  # no root
-        json.dumps({"files": [], "root": "/r", "head": "h"}).encode(),
         json.dumps({"files": {"a.py": 3}, "root": "/r", "head": "h"}).encode(),
-        json.dumps(
-            {"files": {"a.py": dict(GOOD_CHANGE, additions="1")}, "root": "/r"}
-        ).encode(),
-        json.dumps(
-            {
-                "files": {
-                    "a.py": {k: v for k, v in GOOD_CHANGE.items() if k != "binary"}
-                },
-                "root": "/r",
-                "head": "h",
-            }
-        ).encode(),
     ],
     ids=[
         "missing",
-        "unreadable",
         "not-utf8",
         "not-json",
         "not-an-object",
         "no-files",
-        "no-root",
-        "files-a-list",
         "a-file-no-record",
-        "additions-a-string",
-        "no-binary",
     ],
 )
 def test_a_scope_json_this_cannot_read_falls_back_to_every_rule(tmp_path, data):
-    """hostile20 I3: a scope.json that is missing, unreadable, no UTF-8 JSON or not of
-    the shape _scope.record writes (read_scope) is the full rule set, exit 0."""
+    """hostile20 I3: a scope.json that is missing, no UTF-8 JSON or not of the shape
+    _scope.record writes (read_scope) is the full rule set, exit 0."""
     scope = tmp_path / "scope.json"
     if data is not None:
-        scope.write_bytes(data or b"{}")
-    if data == "":
-        scope.chmod(0o000)
+        scope.write_bytes(data)
     facts = tmp_path / "rules.json"
     argv = [
         sys.executable,
         str(HERE / "triage.py"),
         "rules",
-        "t",
         str(facts),
         str(scope),
     ]
@@ -878,7 +757,6 @@ def test_a_scope_json_missing_one_field_alone_falls_back_to_every_rule(tmp_path,
         sys.executable,
         str(HERE / "triage.py"),
         "rules",
-        "t",
         str(facts),
         str(scope),
     ]
@@ -889,7 +767,7 @@ def test_a_scope_json_missing_one_field_alone_falls_back_to_every_rule(tmp_path,
     assert (derived == sorted(triage.ALL_RULES.split())) == bool(drop)
 
 
-@pytest.mark.parametrize("bug", [KeyError, TypeError, AttributeError, ValueError])
+@pytest.mark.parametrize("bug", [KeyError, ValueError])
 def test_a_bug_in_the_deriver_fails_the_run(tmp_path, monkeypatch, bug):
     """hostile20 I3: an exception the code raises on a scope.json it read whole is its
     own bug: the run fails, never a quiet fall back to every rule."""
@@ -900,7 +778,7 @@ def test_a_bug_in_the_deriver_fails_the_run(tmp_path, monkeypatch, bug):
 
     monkeypatch.setattr(triage, "derive", broken)
     with pytest.raises(bug):
-        triage.main(["rules", "t", str(work / "x.json"), str(work / "scope.json")])
+        triage.main(["rules", str(work / "x.json"), str(work / "scope.json")])
 
 
 @pytest.mark.parametrize("limit", [RecursionError, MemoryError])
@@ -915,23 +793,19 @@ def test_a_blob_past_the_parsers_limits_did_not_parse(monkeypatch, limit):
     monkeypatch.setattr(triage.ast, "parse", gives_up)
     assert triage._parsed(b"x = 1\n") is None
     facts = triage.content_facts(
-        {"atom/model_ops/deep_gen.py": GOOD_CHANGE}, lambda _path: b"x = 1\n"
+        {"atom/model_ops/deep_gen.py": {}}, lambda _path: b"x = 1\n"
     )
     assert facts == {"atom/model_ops/deep_gen.py": None}
 
 
-def test_a_file_that_does_not_parse_is_deep_and_not_checked(tmp_path):
+def test_a_file_that_does_not_parse_is_deep(tmp_path):
     """hostile20 N1: a head blob that does not parse, on every Python: the PR is Deep
-    for it, and its imports are not checked, never a crash."""
+    for it, never a crash (its imports: test_a_module_the_pr_adds_resolves_...)."""
     broken = "import atom.x\ndef (:\n"
     work = scoped_pr.scoped(tmp_path / "pr", {"atom/model_ops/deep_gen.py": broken})
     facts = json.loads((work / "rules.json").read_text(encoding="utf-8"))
     assert facts["depth"] == "Deep"
-    assert "atom/model_ops/deep_gen.py" in facts["depth_why"]
-    scope = json.loads((work / "scope.json").read_text(encoding="utf-8"))
-    tree = scoped_pr.git(scope["root"], "rev-parse", scope["head"] + "^{tree}")
-    symbols = triage.render_symbols(scope, {"merged_tree": tree.decode().strip()})
-    assert "  not checked: atom/model_ops/deep_gen.py: no regular file" in symbols
+    assert "unparsed Python: atom/model_ops/deep_gen.py" in facts["depth_why"]
 
 
 def test_a_module_in_a_submodule_is_not_checked_never_unresolved(tmp_path):

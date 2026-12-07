@@ -1,21 +1,9 @@
-"""Say so when a review ended without saying anything.
+"""Say so when a review job ended badly without reporting it.
 
-Everything that reports a failed review runs inside the review job: run_one.sh writes the status
-and _notify.py posts it. `if: always()` covers a step that failed, but not a job that stopped
-existing -- if the self-hosted runner loses contact mid-review the job is marked failed and not
-one of its steps runs, so nothing is written and nothing is posted. From the PR it looks exactly
-like a review that is still going, forever.
-
-This runs on hosted infra after the review job, whatever became of it, and speaks only when the
-review job ended badly AND left no sign that it had already reported. It is the same idea as the
-watchdog, moved to the other end: the watchdog covers a review that never started, this covers
-one that started and then disappeared.
-
-What lands here is "the job said nothing and the cause is in the log" -- a triage job, not
-necessarily a box problem -- so aiter's workflow pages the FLOW owner here, not the runner
-owner it pages from the watchdog. That owner is OWNER below: _notify.py's OWNERS is the only
-owner map, with no repo-variable override, and check_prompts.py keeps OWNER equal to its flow
-class.
+Failures are reported from inside the review job (run_one.sh writes the status, _notify.py
+posts it); a job whose runner lost contact runs none of its steps. This runs on hosted infra
+after the review job and speaks only when that job ended badly AND did not set `notified`.
+It pages the flow owner (OWNER; check_prompts.py keeps it equal to _notify.py's OWNERS).
 
 Usage (from the report job): python3 .claude/skills/review-pr/lost_review.py
 Reads REVIEW_RESULT, NOTIFIED, PR, RUN_URL, GH_TOKEN, ATOM_BOT_TOKEN and the GITHUB_* that
@@ -35,9 +23,7 @@ OWNER = "zufayu"
 
 
 def body(result, owner, run_url):
-    # Says what is known and no more. This fires for a runner that lost contact mid-review, for
-    # a review that ran fine and then failed to publish its card, and for a notice that could not
-    # be posted -- naming one of them as the cause would send the reader to the wrong place.
+    # Names no cause: a lost runner and a failed publish both land here.
     return (
         "\u26a0\ufe0f **"
         + _identity.login()

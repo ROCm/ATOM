@@ -92,7 +92,7 @@ def commit(root, tree, message):
     return git(root, "rev-parse", "HEAD").decode().strip()
 
 
-def scoped_trees(top, base_tree, head_tree, title="t"):
+def scoped_trees(top, base_tree, head_tree):
     """WORK for a PR whose merge base holds `base_tree` and whose head `head_tree`."""
     top = pathlib.Path(top)
     root, work = top / "repo", top / "work"
@@ -100,7 +100,7 @@ def scoped_trees(top, base_tree, head_tree, title="t"):
     git(top, "init", "-q", str(root))
     base = commit(root, base_tree, "base")
     head = commit(root, head_tree, "head")
-    meta = {"number": 7, "title": title, "baseRefOid": base, "headRefOid": head}
+    meta = {"number": 7, "title": "t", "baseRefOid": base, "headRefOid": head}
     meta["asOf"] = {"cutoff": "2026-12-01T00:00:00+00:00", "later_head": False}
     (work / "pr_meta.json").write_text(json.dumps(meta), encoding="utf-8")
     # pr.diff as fetch.sh writes it: its merge_base_diff.
@@ -119,7 +119,6 @@ def scoped_trees(top, base_tree, head_tree, title="t"):
             sys.executable,
             str(SKILL / "triage.py"),
             "rules",
-            title,
             str(work / "rules.json"),
             str(work / "scope.json"),
         ],
@@ -130,9 +129,9 @@ def scoped_trees(top, base_tree, head_tree, title="t"):
     return work
 
 
-def scoped(top, files, title="t"):
+def scoped(top, files):
     """WORK for a PR changing each of `files` (path -> head text) from "a\\n"."""
-    return scoped_trees(top, {p: "a\n" for p in files}, files, title)
+    return scoped_trees(top, {p: "a\n" for p in files}, files)
 
 
 if __name__ == "__main__":

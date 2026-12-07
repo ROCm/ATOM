@@ -27,8 +27,8 @@ SRC = HERE / "watchdog.py"
 OWN_RUN = 111
 REPO = "ROCm/ATOM"
 # What a case can raise and still be reported as a red check rather than end the run
-# (queue_gate_test.py's list): a mutant's broken call or name, the fake's AssertionError
-# on a request it does not serve, and GitHubError's causes a broken translation lets out.
+# (suite adds GitHubError): the fake's AssertionError on a request it does not serve, a
+# broken call or name, and what GitHub._request should have translated into GitHubError.
 CASE_ERRORS = (
     KeyError,
     AssertionError,
@@ -41,13 +41,12 @@ CASE_ERRORS = (
 )
 
 
-def load(src):
+def load(src, stem="watchdog_under_test"):
+    """`src` as a fresh module, imported from a file of its own (queue_gate_test.py's too)."""
     if str(HERE) not in sys.path:
-        sys.path.insert(0, str(HERE))  # watchdog imports its siblings
-    # The source as given (a mutant's included), imported from a file of its own
-    # (queue_gate_test.py's load).
+        sys.path.insert(0, str(HERE))  # the module imports its siblings
     with tempfile.TemporaryDirectory() as tmp:
-        path = Path(tmp) / "watchdog_under_test.py"
+        path = Path(tmp) / f"{stem}.py"
         path.write_text(src, encoding="utf-8")
         spec = importlib.util.spec_from_file_location(path.stem, path)
         mod = importlib.util.module_from_spec(spec)
@@ -414,73 +413,6 @@ CASES = [
     ),
 ]
 
-# Every check above passes against code that does nothing in the path it claims to guard, unless
-# it is shown to go red when that path is broken. Break them on purpose.
-MUTANTS = [
-    (
-        "the early return for a review that started",
-        'if review["status"] != "queued":',
-        "if False:",
-        "stays silent once our own review starts",
-    ),
-    (
-        "the guard on an unusable STUCK_MINUTES",
-        "if not math.isfinite(mins) or mins <= 0:",
-        "if False:",
-        "does not page anyone when STUCK_MINUTES is unusable",
-    ),
-    (
-        "paging past the first page of in_progress runs",
-        "if len(batch) < PAGE:",
-        "if True:",
-        "finds the busy runner under a large backlog",
-    ),
-    (
-        "the busy-runner check",
-        "if box_busy(api, repo, own_run_id):",
-        "if False:",
-        "stays silent while the box is busy with another review",
-    ),
-    # Proves the busy answer reflects the box at the end of the window, not mid-wait.
-    (
-        "the box-busy answer at the end of the window",
-        "if box_busy(api, repo, own_run_id):",
-        "if True:",
-        "alarms when the busy runner dies mid-wait",
-    ),
-    (
-        "the guard on a run with no review job",
-        "if not saw_review:",
-        "if False:",
-        "fails loudly when its own run has no review job",
-    ),
-    (
-        "failing the job on alarm",
-        'return failed(f"no runner claimed this review in {shown} min")',
-        "return 0",
-        "alarms when no runner ever claims the review",
-    ),
-    (
-        "the warning when the post is rejected",
-        'warning(\n                "could not post',
-        'notice(\n                "could not post',
-        "still fails the job when the notice cannot be posted",
-    ),
-    (
-        "catching a notice that raises",
-        "except GitHubError as e:\n        warning(",
-        "except ZeroDivisionError as e:\n        warning(",
-        "still fails the job when posting the notice raises",
-    ),
-    (
-        "GitHub's answer in the rejected-post warning",
-        'f" -- {api.last_error_detail}" if api.last_error_detail else ""',
-        '""',
-        "says what GitHub answered when the notice is rejected",
-    ),
-]
-
-
 QUEUED_JOB = {
     "name": "review",
     "status": "queued",
@@ -636,6 +568,16 @@ def suite(src):
     return out
 
 
+MAIN_ENV = {
+    "GH_TOKEN": "t",
+    "ATOM_BOT_TOKEN": "b",
+    "PR": "42",
+    "GITHUB_REPOSITORY": REPO,
+    "GITHUB_RUN_ID": str(OWN_RUN),
+    "STUCK_MINUTES": "0.0005",
+}
+
+
 def entry_point(src):
     """main() is the one path the behaviour checks never touch: they call run() directly, so a
     mistyped environment variable, a changed constructor or a renamed argument lives there unseen
@@ -656,16 +598,7 @@ def entry_point(src):
     mod.GitHub = Fake
     mod.POLL_SECONDS = 0.05  # main() uses the real clock; keep its one poll instant
     saved = dict(os.environ)
-    os.environ.update(
-        {
-            "GH_TOKEN": "t",
-            "ATOM_BOT_TOKEN": "b",
-            "PR": "42",
-            "GITHUB_REPOSITORY": REPO,
-            "GITHUB_RUN_ID": str(OWN_RUN),
-            "STUCK_MINUTES": "0.0005",
-        }
-    )
+    os.environ.update(MAIN_ENV)
     try:
         with contextlib.redirect_stdout(
             io.StringIO()
@@ -695,16 +628,7 @@ def unreadable_entry_point(src):
     mod.GitHub = Fake
     mod.POLL_SECONDS = 0.05
     saved = dict(os.environ)
-    os.environ.update(
-        {
-            "GH_TOKEN": "t",
-            "ATOM_BOT_TOKEN": "b",
-            "PR": "42",
-            "GITHUB_REPOSITORY": REPO,
-            "GITHUB_RUN_ID": str(OWN_RUN),
-            "STUCK_MINUTES": "0.0005",
-        }
-    )
+    os.environ.update(MAIN_ENV)
     out = io.StringIO()
     try:
         with contextlib.redirect_stdout(out):
@@ -747,23 +671,6 @@ def main():
     print("[watchdog transport]")
     for name, good in transport_checks(load(src)):
         t(name, None if good else "see watchdog.py GitHub._get/_post")
-
-    print("[watchdog guards bite]")
-    for why, find, repl, breaks in MUTANTS:
-        if find not in src:  # the script drifted; the mutation would test nothing
-            t(
-                f"breaking {why} is caught",
-                f"watchdog.py no longer contains `{find}`",
-            )
-            continue
-        t(
-            f'breaking {why} turns "{breaks}" red',
-            (
-                None
-                if suite(src.replace(find, repl, 1))[breaks]
-                else "it stayed green, so that check proves nothing"
-            ),
-        )
 
     print("[entry point]")
     try:

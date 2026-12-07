@@ -196,7 +196,7 @@ def linked_at(work, raw, limit):
 
 # What a replay does not copy of the skill: the regression set and archived reports, and
 # its tests: none is part of the reviewer.
-NOT_SHIPPED_DIRS = ("evals", "reports", "testdata", "__pycache__")
+NOT_SHIPPED_DIRS = ("evals", "reports", "testdata")
 
 
 def shipped(skill):

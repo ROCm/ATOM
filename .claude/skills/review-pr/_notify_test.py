@@ -1,22 +1,12 @@
 #!/usr/bin/env python3
-"""Drive _notify.py against a fake transport.
+"""Drive _notify.py's main() over a fake transport (only urlopen is faked).
 
-The property under test is one thing: `notified=true` reaches GITHUB_OUTPUT only when GitHub
-actually created a comment. The report job on hosted infra is silenced by that flag, so a
-notifier that sets it without posting turns a visible failure into a silent one -- which is
-what the first live run on ATOM did (PR #3088, run 43225144156).
-
-These drive `main()`, not the POST helper. The decision that matters -- whether to claim
-"notified" -- lives in main(), so a test that calls the helper and then re-implements that
-`if` proves the helper right while leaving the decision uncovered: restore the bug in main()
-and such a test stays green. Only the transport is faked; everything above it is shipping
-code. selftest.sh covers the two no-network paths by running _notify.py as a subprocess,
-and runs this file through its pytest block for the ones that do post.
+The property under test: `notified=true` reaches GITHUB_OUTPUT only when GitHub created
+a comment; the report job (lost_review.py) stays quiet when it is set.
 
 Usage: python3 -m pytest .claude/skills/review-pr/_notify_test.py
 """
 
-import importlib.util
 import io
 import json
 import sys
@@ -25,25 +15,12 @@ from pathlib import Path
 import pytest
 
 HERE = Path(__file__).resolve().parent
-SRC = HERE / "_notify.py"
+sys.path.insert(0, str(HERE))
+import _notify as MOD
+
 REPO = "ROCm/ATOM"
 PR = "42"
 URL = f"https://api.github.com/repos/{REPO}/issues/{PR}/comments"
-
-
-def load():
-    if str(HERE) not in sys.path:
-        sys.path.insert(0, str(HERE))
-    # The shipping file, imported under a name of its own (watchdog_test.py's load).
-    spec = importlib.util.spec_from_file_location("_notify_under_test", SRC)
-    mod = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(mod)
-    return mod
-
-
-# Once, not per test: isolation comes from monkeypatch-managed mutations (env, argv, urlopen),
-# not from re-reading disk; re-exec per test would buy nothing and repeat ~4KB of I/O each call.
-MOD = load()
 
 
 def drive(scn, tmp_path, monkeypatch, capsys):

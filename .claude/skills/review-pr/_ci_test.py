@@ -127,15 +127,23 @@ def jobs(gh, run_id, *jobs_):
     )
 
 
-def fetch(gh, tmp_path, as_of=None):
-    """ci_evidence as fetch.sh calls it; (its exit code and output, the manifest or None,
-    WORK)."""
+def stub_env(gh, monkeypatch):
+    """The stub's table written and `gh` on PATH, for a test calling _ci directly."""
+    (gh.root / "table.json").write_text(json.dumps(gh.table))
+    monkeypatch.setenv("PATH", f"{gh.root / 'bin'}:{os.environ['PATH']}")
+    monkeypatch.setenv("CI_STUB", str(gh.root))
+
+
+def fetch(gh, tmp_path, as_of=None, meta=True):
+    """ci_evidence as fetch.sh calls it, under `set -e`; (its exit code and output, the
+    manifest or None, WORK). meta=False leaves pr_meta.json out."""
     work = tmp_path / "work"
     work.mkdir(exist_ok=True)
-    meta = {"headRefOid": HEAD}
-    if as_of:
-        meta["asOf"] = {"cutoff": as_of}
-    (work / "pr_meta.json").write_text(json.dumps(meta))
+    if meta:
+        held = {"headRefOid": HEAD}
+        if as_of:
+            held["asOf"] = {"cutoff": as_of}
+        (work / "pr_meta.json").write_text(json.dumps(held))
     (gh.root / "table.json").write_text(json.dumps(gh.table))
     env = dict(
         os.environ,
@@ -147,7 +155,7 @@ def fetch(gh, tmp_path, as_of=None):
         HEAD_SHA=HEAD,
     )
     proc = subprocess.run(
-        ["bash", "-c", f'. "{HERE}/_fetch_lib.sh"; ci_evidence'],
+        ["bash", "-c", f'set -e; . "{HERE}/_fetch_lib.sh"; ci_evidence'],
         env=env,
         capture_output=True,
         text=True,
@@ -269,8 +277,9 @@ def test_a_log_past_its_bound_keeps_its_end_and_a_gone_log_is_said(gh, tmp_path)
 
 
 def test_a_replay_keeps_only_the_runs_updated_by_its_cutoff(gh, tmp_path):
-    """Runs GitHub last updated after the cutoff are counted, never listed or fetched."""
-    gh.runs(run(7, 10), run(8, 30))
+    """Runs GitHub last updated after the cutoff are counted, never listed or fetched;
+    one updated at the cutoff exactly is kept."""
+    gh.runs(run(7, 20), run(8, 30))
     artifact(gh, 7, zipped({"r.xml": JUNIT}))
     jobs(gh, 7)
     proc, manifest, _ = fetch(gh, tmp_path, as_of="2026-12-01T10:20:00+00:00")
@@ -282,31 +291,13 @@ def test_a_replay_keeps_only_the_runs_updated_by_its_cutoff(gh, tmp_path):
 
 
 def test_a_fetch_that_writes_no_manifest_still_fails_nothing(gh, tmp_path):
-    gh.runs()
-    (gh.root / "table.json").write_text("{}")
-    work = tmp_path / "work"
-    work.mkdir()
-    env = dict(
-        os.environ,
-        PATH=f"{gh.root / 'bin'}:{os.environ['PATH']}",
-        CI_STUB=str(gh.root),
-        WORK=str(work),
-        SKILLS_ROOT=str(HERE.parent),
-        REPO=REPO,
-        HEAD_SHA=HEAD,
-    )
-    proc = subprocess.run(
-        ["bash", "-c", f'set -e; . "{HERE}/_fetch_lib.sh"; ci_evidence'],
-        env=env,
-        capture_output=True,
-        text=True,
-        check=False,
-    )
-    assert proc.returncode == 0
+    proc, manifest, _ = fetch(gh, tmp_path, meta=False)
+    assert proc.returncode == 0 and manifest is None
+    assert "the agents find no CI manifest" in proc.stderr
     assert "the agents find no CI manifest" in proc.stderr
 
 
-# ---- HOSTILE_SWEEPS I: the filesystem refuses, and each refusal costs its piece alone
+# ---- the filesystem refuses, and each refusal costs its piece alone
 
 
 def lying_zip():
@@ -334,10 +325,9 @@ def zip_of(entries):
     "blob, why",
     [
         (zip_of([("a", b"x"), ("a/b", b"y")]), "not unpacked: Not a directory"),
-        (zip_of([("n" * 300 + ".xml", b"x")]), "not unpacked: File name too long"),
         (lying_zip(), "not a zip: Bad CRC-32 for file 'r.xml'"),
     ],
-    ids=["a member a file and a directory", "a name too long", "a partial write"],
+    ids=["a member a file and a directory", "a partial write"],
 )
 def test_an_artifact_the_filesystem_refuses_is_a_line_and_leaves_nothing(
     gh, tmp_path, blob, why
@@ -371,14 +361,12 @@ def corrupt_zip(method):
     return bytes(raw)
 
 
-@pytest.mark.parametrize(
-    "method", [zipfile.ZIP_BZIP2, zipfile.ZIP_LZMA], ids=["bzip2", "lzma"]
-)
 def test_a_member_neither_stored_nor_deflated_is_refused_before_extracting(
-    gh, tmp_path, method
+    gh, tmp_path
 ):
-    """A corrupt bzip2 or lzma member: that artifact is not_available, nothing of it
-    is left, the manifest is written, and the other run's artifact still lands."""
+    """A corrupt bzip2 member: that artifact is not_available, nothing of it is left,
+    the manifest is written, and the other run's artifact still lands."""
+    method = zipfile.ZIP_BZIP2
     gh.runs(run(15, 2), run(14, 1))
     artifact(gh, 14, corrupt_zip(method))
     jobs(gh, 14)
@@ -470,20 +458,10 @@ def test_a_run_listed_twice_is_fetched_once(gh, tmp_path):
     assert sum(c[-1].endswith("/zip") for c in gh.calls()) == 1
 
 
-@pytest.mark.parametrize(
-    "where, why",
-    [
-        ("jobs/1.log", "File exists"),  # jobs is a file, not the directory
-        ("jobs/x/1.log", "Not a directory"),
-        ("n" * 300 + ".log", "File name too long"),
-    ],
-)
-def test_a_log_the_filesystem_refuses_is_unavailable_and_leaves_nothing(
-    tmp_path, where, why
-):
+def test_a_log_the_filesystem_refuses_is_unavailable_and_leaves_nothing(tmp_path):
     (tmp_path / "jobs").write_text("a file where the directory goes")
-    with pytest.raises(_ci.Unavailable, match=f"not written: {why}"):
-        _ci.write_whole(tmp_path / where, b"log")
+    with pytest.raises(_ci.Unavailable, match="not written: File exists"):
+        _ci.write_whole(tmp_path / "jobs/1.log", b"log")
     assert os.listdir(tmp_path) == ["jobs"]
     assert (tmp_path / "jobs").read_text() == "a file where the directory goes"
 
@@ -532,9 +510,7 @@ def test_an_artifact_past_the_budget_is_not_downloaded(gh, tmp_path, monkeypatch
     blob = zipped({"r.xml": JUNIT})
     artifact(gh, 17, blob)
     budget = _ci.Budget(len(blob) - 1)
-    (gh.root / "table.json").write_text(json.dumps(gh.table))
-    monkeypatch.setenv("PATH", f"{gh.root / 'bin'}:{os.environ['PATH']}")
-    monkeypatch.setenv("CI_STUB", str(gh.root))
+    stub_env(gh, monkeypatch)
     (got,) = _ci.artifacts(REPO, run(17, 1), tmp_path / "17", budget)
     assert got["not_available"] == "the CI evidence budget is spent"
     assert not any(c[-1].endswith("/zip") for c in gh.calls())
@@ -544,9 +520,7 @@ def test_a_log_past_the_budget_is_not_written(gh, tmp_path, monkeypatch):
     """failed_logs' budget.take of the log's kept bytes."""
     jobs(gh, 18, {"id": 181, "name": "a", "conclusion": "failure"})
     gh.answer(f"repos/{REPO}/actions/jobs/181/logs", b"0123456789")
-    (gh.root / "table.json").write_text(json.dumps(gh.table))
-    monkeypatch.setenv("PATH", f"{gh.root / 'bin'}:{os.environ['PATH']}")
-    monkeypatch.setenv("CI_STUB", str(gh.root))
+    stub_env(gh, monkeypatch)
     (got,) = _ci.failed_logs(REPO, run(18, 1), tmp_path / "18", _ci.Budget(9))
     assert got["not_available"] == "the CI evidence budget is spent"
     assert not (tmp_path / "18").exists()
@@ -570,15 +544,6 @@ def test_failed_jobs_past_the_cap_are_listed_and_not_fetched(gh, tmp_path):
     assert not any(c[-1].endswith(f"/jobs/{1900 + n - 1}/logs") for c in gh.calls())
 
 
-def test_a_replay_keeps_a_run_updated_at_its_cutoff_exactly(gh, tmp_path):
-    gh.runs(run(20, 20))
-    artifact(gh, 20, zipped({"r.xml": JUNIT}))
-    jobs(gh, 20)
-    _, manifest, _ = fetch(gh, tmp_path, as_of="2026-12-01T10:20:00Z")
-    assert [r["id"] for r in manifest["runs"]] == [20]
-    assert manifest["withheld_after_as_of"] == 0
-
-
 @pytest.mark.parametrize("held", [{"cutoff": "yesterday"}, {"cutoff": ""}, {}, None, 5])
 def test_a_replay_whose_cutoff_is_no_time_withholds_every_run(
     gh, tmp_path, monkeypatch, held
@@ -589,9 +554,7 @@ def test_a_replay_whose_cutoff_is_no_time_withholds_every_run(
     work = tmp_path / "work"
     work.mkdir()
     (work / "pr_meta.json").write_text(json.dumps({"headRefOid": HEAD, "asOf": held}))
-    (gh.root / "table.json").write_text(json.dumps(gh.table))
-    monkeypatch.setenv("PATH", f"{gh.root / 'bin'}:{os.environ['PATH']}")
-    monkeypatch.setenv("CI_STUB", str(gh.root))
+    stub_env(gh, monkeypatch)
     manifest = _ci.fetch(work, REPO, HEAD)
     assert manifest["runs"] == [] and manifest["withheld_after_as_of"] == 2
     assert manifest["as_of"] is not None

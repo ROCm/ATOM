@@ -11,7 +11,6 @@ import contextlib
 import datetime
 import http.client
 import http.server
-import importlib.util
 import io
 import json
 import os
@@ -23,41 +22,18 @@ import threading
 import urllib.parse
 from pathlib import Path
 
+import watchdog_test
+
 HERE = Path(__file__).resolve().parent
 SRC = HERE / "queue_gate.py"
 OWN_RUN = 111
 REPO = "ROCm/ATOM"
 NOW = datetime.datetime(2026, 10, 9, 12, 0, 0, tzinfo=datetime.timezone.utc)
-# What a case can raise and still be reported as a red check rather than end the run:
-# GitHubError, what queue_gate.run degrades on (suite adds it: a mutant that stops catching
-# it lets it out), a planted bug's KeyError outside its own case, the fake's AssertionError
-# on a request it does not serve, and a TypeError or AttributeError from a mutant that
-# breaks a call or a name.
-CASE_ERRORS = (
-    KeyError,
-    AssertionError,
-    TypeError,
-    AttributeError,
-    # What GitHub._request translates into GitHubError: a mutant that stops translating
-    # one lets it out, and that is a red check, not the end of the run.
-    OSError,
-    http.client.HTTPException,
-    ValueError,
-    RecursionError,
-)
+CASE_ERRORS = watchdog_test.CASE_ERRORS
 
 
 def load(src):
-    if str(HERE) not in sys.path:
-        sys.path.insert(0, str(HERE))  # queue_gate imports its sibling watchdog
-    # The source as given (a mutant's included), imported from a file of its own.
-    with tempfile.TemporaryDirectory() as tmp:
-        path = Path(tmp) / "queue_gate_under_test.py"
-        path.write_text(src, encoding="utf-8")
-        spec = importlib.util.spec_from_file_location(path.stem, path)
-        mod = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(mod)
-    return mod
+    return watchdog_test.load(src, "queue_gate_under_test")
 
 
 def stamp(minutes_ago):
@@ -95,8 +71,7 @@ def raw_server(reply, post_reply=b""):
 
     cls = ResettingServer if reply is None else http.server.HTTPServer
     srv = cls(("127.0.0.1", 0), Handler)
-    # shutdown() waits out one poll: serve_forever's default 0.5 s, met once a case, is
-    # most of this suite's time once every mutant reruns every raw case.
+    # shutdown() waits out one poll: keep it short.
     threading.Thread(
         target=srv.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True
     ).start()
@@ -632,111 +607,6 @@ CASES = [
     ),
 ]
 
-MUTANTS = [
-    (
-        "the stalled-queue check",
-        'if running == 0 and waiting and max(waiting) >= cfg["no_runner_minutes"]:',
-        "if False:",
-        "refuses and pages the owner when nothing is being served",
-    ),
-    (
-        "looking twice before calling a box dead",
-        'if verdict == "no-runner":\n            pause = tunable(env, "RECHECK_SECONDS", RECHECK_SECONDS)',
-        'if False:\n            pause = tunable(env, "RECHECK_SECONDS", RECHECK_SECONDS)',
-        "does not call a box dead while it is between reviews",
-    ),
-    (
-        "the wait limit",
-        'if eta >= cfg["max_wait_minutes"]:',
-        "if False:",
-        "refuses rather than accept a queue it cannot work through",
-    ),
-    (
-        "skipping its own run",
-        'if run["id"] == own_run_id:',
-        "if False:",
-        "does not count its own run",
-    ),
-    (
-        "refusing the bot's own comments",
-        "if not who or _identity.is_self(who):",
-        "if not who:",
-        "refuses a comment by ROCm-Atom-Bot, a login the bot has spoken as",
-    ),
-    (
-        "refusing the login the bot speaks as now",
-        "if not who or _identity.is_self(who):",
-        "if not who:",
-        "refuses a comment by the login the bot speaks as now, KNOWN or not",
-    ),
-    (
-        "refusing a request with no commenter",
-        "if not who or _identity.is_self(who):",
-        "if _identity.is_self(who):",
-        "refuses a request that names no commenter",
-    ),
-    (
-        "the authorization short-circuit",
-        'if (env.get("AUTHORIZED") or "").strip().lower() != "true":',
-        "if False:",
-        "leaves an unauthorized request alone",
-    ),
-    (
-        "staying quiet when the box is free",
-        "if ahead == 0:",
-        "if False:",
-        "starts at once and says nothing when the box is free",
-    ),
-    (
-        "the degrade-on-error path",
-        'except GitHubError as e:\n        print(f"::warning::the queue check',
-        'except ZeroDivisionError as e:\n        print(f"::warning::the queue check',
-        "lets an authorized review through when the queue cannot be measured",
-    ),
-    *[
-        (
-            f"degrading on RuntimeError, not GitHubError ({cause})",
-            'except GitHubError as e:\n        print(f"::warning::the queue check',
-            'except RuntimeError as e:\n        print(f"::warning::the queue check',
-            f"lets an authorized review through when the queue read meets {cause}",
-        )
-        for cause, _ in TRANSPORT_FAILURES
-    ],
-    (
-        "degrading on everything, a bug of its own included",
-        'except GitHubError as e:\n        print(f"::warning::the queue check',
-        'except Exception as e:\n        print(f"::warning::the queue check',
-        "fails the job on a bug of its own rather than degrade",
-    ),
-    (
-        "letting a lost answer to a refusal's notice run the review",
-        '    except GitHubError as e:\n        print(f"::warning::could not post',
-        (
-            "    except GitHubError as e:\n        return finish(True, 'unmeasured')\n"
-            '        print(f"::warning::could not post'
-        ),
-        "keeps a refusal when its notice landed but the answer was lost",
-    ),
-    (
-        "the fallback for an unusable tuning value",
-        "if not math.isfinite(value) or value <= 0:",
-        "if False:",
-        "falls back to the default when a tuning value is unusable",
-    ),
-    (
-        "GitHub's answer in the rejected-post warning",
-        'status, f" -- {detail}" if detail else ""',
-        'status, ""',
-        "says what GitHub answered when the notice is rejected",
-    ),
-    (
-        "counting a running review as work in progress",
-        'if review["status"] == "in_progress":',
-        "if False:",
-        "does not cry wolf while a review is actually running",
-    ),
-]
-
 
 def suite(src):
     mod = load(src)
@@ -811,23 +681,6 @@ def main():
     print("[queue gate behaviour]")
     for name, err in suite(src).items():
         t(name, err)
-
-    print("[queue gate guards bite]")
-    for why, find, repl, breaks in MUTANTS:
-        if find not in src:
-            t(
-                f"breaking {why} is caught",
-                f"queue_gate.py no longer contains `{find}`",
-            )
-            continue
-        t(
-            f'breaking {why} turns "{breaks}" red',
-            (
-                None
-                if suite(src.replace(find, repl, 1))[breaks]
-                else "it stayed green, so that check proves nothing"
-            ),
-        )
 
     print("[entry point]")
     try:

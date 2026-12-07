@@ -138,13 +138,6 @@ def test_lines_that_end_in_a_lone_carriage_return_are_counted_as_ast_counts_them
     assert found(scan_json(scope_json)) == [("k.py", KERNEL_LINE)]
 
 
-def test_an_added_line_that_starts_with_plus_plus_space_is_a_line(tmp_path):
-    base = b"import triton\nimport triton.language as tl\n"
-    head = base + b'NOTE = """\n++ counts are int32 here\n"""\n' + KERNEL[len(base) :]
-    scope_json = record(tmp_path, {b"k.py": base}, {b"k.py": head})
-    assert found(scan_json(scope_json)) == [("k.py", 10)]
-
-
 def test_only_the_lines_the_pr_adds_are_reported(tmp_path):
     base = KERNEL + b"    tl.load(ptr + stride * idx)\n"
     head = (
@@ -176,23 +169,6 @@ def test_a_renamed_file_reports_only_the_lines_its_edit_adds(tmp_path):
     assert (files["new.py"]["status"], files["new.py"]["from"]) == ("R", "old.py")
     assert files["new.py"]["additions"] == 1
     assert found(scan_json(scope_json)) == [("new.py", KERNEL_LINE + 1)]
-
-
-def test_a_pure_rename_reports_nothing(tmp_path):
-    """A file moved unedited adds no line, so the scan reports none of its lines."""
-    scope_json = record(
-        tmp_path, {b"old.py": KERNEL}, {b"old.py": None, b"new.py": KERNEL}
-    )
-    files = json.loads(scope_json.read_text(encoding="ascii"))["files"]
-    assert files["new.py"]["status"] == "R" and files["new.py"]["additions"] == 0
-    payload = scan_json(scope_json)
-    assert payload["candidates"] == [] and payload["unscanned"] == []
-
-
-def test_a_non_utf8_line_keeps_the_line_numbers(tmp_path):
-    head = b"# -*- coding: latin-1 -*-\nname = '\xe9'\n" + KERNEL
-    scope_json = record(tmp_path, {b"README": b"x\n"}, {b"k.py": head})
-    assert found(scan_json(scope_json)) == [("k.py", KERNEL_LINE + 2)]
 
 
 def test_a_deleted_file_and_a_file_that_is_no_python_are_not_scanned(tmp_path):

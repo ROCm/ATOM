@@ -148,7 +148,7 @@ check "a PR already merged into the merge target applies, and says it is merged"
 g "$Q" checkout -q --orphan alone; printf 'q\n' > "$Q/t.py"; g "$Q" commit -q -am alone
 QALONE=$(g "$Q" rev-parse HEAD); g "$Q" checkout -q -f main; printf 'junk\n' > "$Q/t.py"
 check "a head with no merge base is no answer" "$(applies_of "$QCLEAN" "$QALONE")" "None False"
-# hostile19: the PR adds `*.cpp merge=union` and is checked out; its line conflicts with
+# The PR adds `*.cpp merge=union` and is checked out; its line conflicts with
 # the merge target's. The merge drivers are the merge base's: still stale.
 U="$T/union"; mkdir -p "$U"; g "$U" init -q -b main
 printf 'a\nb\nc\n' > "$U/k.cpp"; g "$U" add -A; g "$U" commit -q -m base

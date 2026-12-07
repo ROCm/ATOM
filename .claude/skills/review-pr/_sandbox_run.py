@@ -183,6 +183,16 @@ def die_with_parent():
         raise SandboxError(f"prctl: {os.strerror(ctypes.get_errno())}")
 
 
+def check_parent(parent):
+    """SandboxError unless this process's parent is still `parent`: one that died before
+    die_with_parent() was set would end nothing with it."""
+    if os.getppid() != count(parent, "its parent's pid"):
+        raise SandboxError(
+            f"its parent {parent} ended before it could die with it (its parent is "
+            f"now {os.getppid()})"
+        )
+
+
 def run(*argv):
     proc = subprocess.run(argv, capture_output=True, text=True, check=False)
     if proc.returncode != 0:
@@ -344,11 +354,7 @@ def tether(parent, started, argv):
     this process know, is what says the run started -- the work runs -- however the
     run then ends."""
     die_with_parent()
-    if os.getppid() != count(parent, "its parent's pid"):
-        raise SandboxError(
-            f"its parent {parent} ended before it could die with it (its parent is "
-            f"now {os.getppid()})"
-        )
+    check_parent(parent)
     try:
         with open(started, "x", encoding="utf-8"):
             pass
@@ -400,11 +406,7 @@ def main(argv):
         sig: signal.signal(sig, stop) for sig in (signal.SIGINT, signal.SIGTERM)
     }
     try:
-        if os.getppid() != count(parent, "its parent's pid"):
-            raise SandboxError(
-                f"its parent {parent} ended before it could die with it (its parent is "
-                f"now {os.getppid()}): no agent starts that nothing would end"
-            )
+        check_parent(parent)
         how = sandbox_up(argv[2:6], own, bwrap, sandbox, status)
         done.update(zip(("outcome", "exit_code", "reason"), how))
         finished = True

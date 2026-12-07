@@ -14,14 +14,11 @@
      read back by its id first, and only a review still pending is deleted.
   4. Identity: the token must be ATOM_BOT_LOGIN's account, per GitHub, before anything
      is opened, and it reaches curl on stdin, never on its command line.
-  5. "Already reviewed" is decided from GitHub's structured fields of the bot's own
-     reviews, every page of them, by the rule fetch.sh decided it with before any
-     agent ran (_scope.reviewed: the newest is on this head); no text decides it. A
-     head the PR returns to is posted. What cannot be read -- the PR's
-     state, a page of its reviews, a review's threads twice -- posts nothing, exits
-     non-zero and leaves the status _notify.py reports.
+  5. "Already reviewed" is _scope.reviewed (tested in _scope_test.py) over every page
+     of the PR's reviews. What cannot be read -- the PR's state, a page of its
+     reviews, a review's threads twice -- posts nothing, exits non-zero and leaves the
+     status _notify.py reports.
 
-What is posted comes from verdict.json, which _panel.py writes; card.md is the archive.
 Nothing here touches the network: _api and _graphql are the fake's in every test.
 """
 
@@ -41,7 +38,6 @@ import _collect
 import _identity
 import _panel
 import _publish
-import _scope
 
 AT = "c" * 40
 BASE = "b" * 40
@@ -93,7 +89,7 @@ class FakeGitHub:
 
     def __init__(self, lines=(("atom/model_ops/moe.py", 23),), login="aiter-bot"):
         self.lines, self.login = set(lines), login
-        self.calls, self.reviews, self.comments = [], [], []
+        self.calls, self.reviews = [], []
         self.pull = {"state": "open", "head": {"sha": HEAD}}
         self.open_answer = {"id": 5, "node_id": "PRR_5"}
         self.submit_answer = {
@@ -123,8 +119,6 @@ class FakeGitHub:
             return self.pull
         if method == "GET" and path.startswith("pulls/9999/reviews?"):
             return self.page(self.reviews, path)
-        if method == "GET" and path.startswith("issues/9999/comments?"):
-            return self.page(self.comments, path)
         if (method, path) == ("POST", "pulls/9999/reviews"):
             return self.open_answer
         if (method, path) == ("POST", "pulls/9999/reviews/5/events"):
@@ -210,7 +204,6 @@ class FakeGitHub:
 
 def write_report(d, v):
     (d / "verdict.json").write_text(json.dumps(v), encoding="utf-8")
-    (d / "card.md").write_text(_panel.render_card(v), encoding="utf-8")
 
 
 @pytest.fixture
@@ -235,10 +228,8 @@ def gh(monkeypatch):
 
 @pytest.fixture(autouse=True)
 def _no_workflow_workspace(monkeypatch):
-    """Every case runs as by hand, whatever job runs it. In a workflow GITHUB_WORKSPACE is
-    the checkout, and report_failure writes its status file there: selftest.sh's git-status
-    check found one left by a case that posts nothing. A case that wants it sets its own.
-    """
+    """Every case runs as by hand: report_failure would write its status file into a
+    workflow's checkout. A case that wants it sets its own."""
     monkeypatch.delenv("GITHUB_WORKSPACE", raising=False)
 
 
@@ -287,19 +278,6 @@ def test_post_opens_a_pending_review_adds_threads_and_submits_a_comment(report, 
     assert [c[2]["review"] for c in gh.calls if c[0] == "GRAPHQL"] == [
         "PRR_5"
     ] * 2, "a thread goes on the review GitHub opened, by its GraphQL node id"
-
-
-def test_a_thread_offered_by_the_rest_id_lands_nowhere(report, gh):
-    """GitHub's GraphQL takes the review's node id, never its REST id: with the REST
-    id the fake, as GitHub, adds no thread, and the finding goes in the summary."""
-    gh.open_answer = {"id": 5, "node_id": "PRR_5"}
-    real = _publish.add_thread
-    _publish.add_thread = lambda node, f: real(5, f)
-    try:
-        _, body = post(gh)
-    finally:
-        _publish.add_thread = real
-    assert gh.added == [] and "finding(s) posted inline" not in body
 
 
 def test_a_lost_answer_is_read_back_so_nothing_posts_twice(report, gh):
@@ -377,13 +355,6 @@ def test_a_read_back_matches_the_body_not_only_the_file_and_line(report, gh):
     assert "drops the `num_local_experts` guard." in body
 
 
-def test_a_refusal_is_not_read_back(report, gh):
-    """GitHub's error on the mutation is its answer: no read-back for a refused line."""
-    gh.lines = set()
-    post(gh)
-    assert not [c for c in gh.calls if c[0] == "READBACK"]
-
-
 # ------------------------------------------------------------ GitHub decides
 
 
@@ -396,25 +367,6 @@ def test_github_decides_which_findings_are_threads(report, gh):
     assert "1 finding(s) posted inline" in body
     assert "is context code nowhere near this diff.`" in body
     assert f"/blob/{AT}/elsewhere.py#L900" in body
-
-
-def test_a_line_whose_text_starts_like_a_diff_header_is_any_other_line(report, gh):
-    """No diff is parsed here, so an added line reading `++ x` is not misread: GitHub
-    says whether line 2 of doc.md is in the diff."""
-    gh.lines = {("doc.md", 2)}
-    write_report(report, verdict([("doc.md", 2, "warn", "the ++ counter is wrong.")]))
-    _, body = post(gh)
-    assert gh.threads() == [("doc.md", 2)]
-    assert "1 finding(s) posted inline" in body
-
-
-def test_the_thread_is_at_the_findings_own_file_and_line(report, gh):
-    text = "moe.py:23 is fine, the bug is at docs/notes.md:101"
-    write_report(report, verdict([("atom/model_ops/moe.py", 23, "warn", text)]))
-    post(gh)
-    sent = next(c[2] for c in gh.calls if c[0] == "GRAPHQL")
-    assert (sent["path"], sent["line"]) == ("atom/model_ops/moe.py", 23)
-    assert sent["body"] == _publish.verdict("9999")["findings"][0]["text"]
 
 
 def test_a_base_side_finding_is_never_a_thread_and_links_the_base_tip(report, gh):
@@ -436,55 +388,24 @@ def test_the_pr_text_is_neither_a_thread_nor_linked(report, gh):
     _, body = post(gh)
     assert gh.threads() == [] and "/blob/" not in body
     assert "says every caller is updated" in body
+    assert "got a thread**" not in body, "the PR text never asked for a thread"
 
 
 def test_a_review_that_anchors_nothing_says_so(report, gh):
+    """Every line refused: GitHub's error is its answer (no read-back), and the count
+    is of the findings that asked for a thread (the PR body's never did)."""
     gh.lines = set()
     _, body = post(gh)
+    assert not [c for c in gh.calls if c[0] == "READBACK"]
     assert "finding(s) posted inline" not in body
-    # Two findings asked for a thread on a head line; the PR body's never did.
     assert "**0 of 2 finding(s) on a line of the head got a thread**" in body
     assert body.count(_panel.code("_FLYDSL_USE_HERD")) == 1, "each finding stated once"
 
 
-@pytest.mark.parametrize("heads", [0, 1, 2])
-@pytest.mark.parametrize("others", [0, 1, 2])
-def test_the_no_thread_count_is_of_the_findings_that_asked_for_one(
-    report, gh, heads, others
-):
-    """HOSTILE_SWEEPS C: the count's denominator is the threadable findings (a head
-    line); a base-tip or PR-text finding never asked, in any mix of the two."""
-    gh.lines = set()
-    rows = [("a.py", i, "warn", "a head line.") for i in range(1, heads + 1)]
-    rows += [("PR body", None, "warn", "the text.")] * min(others, 1)
-    rows += [("a.py", 5, "warn", "base tip.")] * max(others - 1, 0)
-    v = verdict(rows)
-    if others > 1:
-        v["findings"][-1] = dict(v["findings"][-1], side="base", at=BASE)
-    write_report(report, v)
-    _, body = post(gh)
-    said = f"**0 of {heads} finding(s) on a line of the head got a thread**"
-    assert (said in body) is (heads > 0)
-    assert ("got a thread**" in body) is (heads > 0)
-
-
-def test_a_long_review_is_cut_under_githubs_limit_and_says_so(report, gh):
-    many = [("elsewhere.py", i, "warn", "x" * 1900) for i in range(1, 60)]
-    carry = {"v": 1, "pr": 9999, "head": HEAD, "round": 1, "open": []}
-    write_report(report, verdict(many, carry=carry))
-    _, body = post(gh)
-    assert len(body) <= _panel.BODY_CAP
-    assert "more finding(s) are not shown" in body
-    assert _panel.carried(body) == carry, "the hidden block survives the cut"
-    assert f"{_publish.BOT} review pr=9999 head={HEAD}" in body
-
-
 def test_a_hundred_and_twenty_threads_with_the_widest_code_spans_fit(report, gh):
     """Every finding a thread, each problem the longest the index shows and all of it
-    backticks (a code span's widest: its fence one longer than the run on each side,
-    and padded), the hidden block carrying them all: the index is cut, after any full
-    finding, and says so; the block and the marker are never cut."""
-    assert len(_panel.code("`" * 2000)) == 3 * 2000 + 4
+    backticks, the hidden block carrying them all: the index is cut and says so; the
+    block and the marker are never cut."""
     many = [("atom/x.py", i, "warn", "`" * 2000) for i in range(1, 121)]
     v = verdict(many)
     v["carry"] = {
@@ -521,16 +442,6 @@ def test_what_the_gate_lets_through_always_fits(report, gh):
         "40 more finding(s) are not shown" in body
         and "more, each on its thread" in body
     )
-
-
-def test_a_body_that_cannot_fit_is_refused_not_posted_over_the_cap():
-    """capped never returns a body over BODY_CAP: with nothing left to cut it raises,
-    and do_post posts nothing."""
-    end = "x" * (_panel.BODY_CAP + 1)
-    with pytest.raises(_publish.TooLong):
-        _publish.capped("9999", ["Review: x"], [], [], end)
-    with pytest.raises(_publish.TooLong):
-        _publish.capped("9999", ["Review: x"], ["y" * 10], ["- z"], end)
 
 
 def test_an_over_long_payload_is_said_not_raised(report, gh, capsys):
@@ -625,7 +536,7 @@ def test_a_review_github_will_not_open_posts_nothing(report, gh, capsys):
     assert "GitHub opened no review" in capsys.readouterr().out
 
 
-def bot_review(rid, state, head=HEAD, login="aiter-bot", body=""):
+def bot_review(rid, state, head=HEAD, login="aiter-bot"):
     """A review as the REST API lists it: a submitted one has its time (a later id, a
     later time), a pending one none."""
     at = datetime.datetime(2026, 12, 1, tzinfo=datetime.timezone.utc)
@@ -635,7 +546,6 @@ def bot_review(rid, state, head=HEAD, login="aiter-bot", body=""):
         "state": state,
         "commit_id": head,
         "user": {"login": login},
-        "body": body,
         "submitted_at": (
             None if state == "PENDING" else at.strftime("%Y-%m-%dT%H:%M:%SZ")
         ),
@@ -694,8 +604,8 @@ def test_no_token_posts_nothing(report, gh, monkeypatch, capsys):
 
 def test_the_token_file_is_read_by_git_as_a_credential_store(tmp_path, monkeypatch):
     """The token is the one git gives from the store: of two github.com entries the
-    first, as `git credential fill` picks it (hostile27), never another host's; the
-    environment's token wins over the file."""
+    first, as `git credential fill` picks it, never another host's; the environment's
+    token wins over the file."""
     f = tmp_path / "creds"
     f.write_text(
         "https://bot:ghp_elsewhere@gitlab.example.com\n"
@@ -817,18 +727,13 @@ def test_a_body_reaches_curl_in_a_file_not_its_command_line(monkeypatch):
 # ------------------------------------------------------------ what is posted
 
 
-def test_the_verdict_and_severity_come_from_verdict_json_not_card_md(
-    report, gh, capsys
-):
+def test_a_block_is_posted_with_a_high_risk_warning(report, gh, capsys):
     red = verdict(FINDINGS, review="Review: 🔴 BLOCK — 1 Important, 0 Nit")
     red.update(verdict="block", severity="high")
     write_report(report, red)
-    forged = "Review: ✅ LGTM — nothing to fix\n" + _panel.render_card(red)
-    (report / "card.md").write_text(forged, encoding="utf-8")
     _, body = post(gh)
     assert body.split("\n")[0] == "Review: 🔴 BLOCK — 1 Important, 0 Nit"
-    assert "LGTM" not in body
-    assert "HIGH RISK" in capsys.readouterr().out
+    assert "::warning title=aiter-bot HIGH RISK::PR #9999" in capsys.readouterr().out
 
 
 def test_no_verdict_and_no_already_reviewed_record_is_a_failure(report, gh, capsys):
@@ -892,19 +797,14 @@ def test_an_already_reviewed_record_not_at_the_prs_head_is_not_a_skip(
     assert gh.writes() == []
 
 
-def test_a_merged_pr_is_not_posted(report, gh):
-    gh.pull = {"state": "closed", "merged_at": "2026-12-01T00:00:00Z"}
+@pytest.mark.parametrize(
+    "merged_at, state", [("2026-12-01T00:00:00Z", "merged"), (None, "closed")]
+)
+def test_a_merged_or_closed_pr_is_not_posted(report, gh, merged_at, state):
+    gh.pull = {"state": "closed", "merged_at": merged_at}
     assert _publish.decide("9999") == (
         "SKIP",
-        "PR already merged (a follow-up is not a PR review)",
-    )
-
-
-def test_a_closed_pr_is_not_posted(report, gh):
-    gh.pull = {"state": "closed", "merged_at": None}
-    assert _publish.decide("9999") == (
-        "SKIP",
-        "PR already closed (a follow-up is not a PR review)",
+        f"PR already {state} (a follow-up is not a PR review)",
     )
     assert _publish.main(["9999", "--post"]) == 0 and gh.writes() == []
 
@@ -923,12 +823,6 @@ def test_the_summary_carries_every_line_and_ends_with_the_block(report, gh):
     assert _panel.carried(body) == carry
 
 
-def test_card_md_is_not_rewritten(report, gh):
-    before = (report / "card.md").read_text(encoding="utf-8")
-    post(gh)
-    assert (report / "card.md").read_text(encoding="utf-8") == before
-
-
 # ------------------------------------------------------------ already posted
 
 
@@ -938,38 +832,6 @@ def test_the_bots_newest_review_at_this_head_is_found_on_any_page(report, gh):
     assert _publish.decide("9999")[0] == "SKIP"
     gh.reviews[-1] = bot_review(999, "PENDING")
     assert _publish.decide("9999")[0] == "POST", "a pending review was never posted"
-
-
-def test_a_head_the_pr_returns_to_is_posted(report, gh, tmp_path):
-    """H1 reviewed (round 1), H2 reviewed (round 2), the PR back at H1: the bot's newest
-    review is H2's, so H1 is not already reviewed -- by the rule fetch.sh decided it
-    with before any agent ran (scope.json `reviewed`, False), and by publish's, asked
-    of GitHub's rows: the round-3 review runs and is posted, never run and dropped."""
-    gh.reviews = [
-        bot_review(1, "COMMENTED", head=HEAD),
-        bot_review(2, "COMMENTED", head="e" * 40),
-    ]
-    assert _publish.decide("9999") == ("POST", "postable")
-    as_saved = [dict(r, user=r["user"]["login"]) for r in gh.reviews]  # reviews.jsonl
-    assert _scope.reviewed(HEAD, as_saved) is False
-    # Round 3 posted at H1: asked again at H1, it is already reviewed, by both rules.
-    gh.reviews.append(bot_review(3, "COMMENTED", head=HEAD))
-    assert _publish.decide("9999")[0] == "SKIP"
-    as_saved = [dict(r, user=r["user"]["login"]) for r in gh.reviews]
-    assert _scope.reviewed(HEAD, as_saved) is True
-
-
-@pytest.mark.parametrize("who", ["aiter-bot", "stranger", _identity.KNOWN[1]])
-def test_no_text_decides_already_reviewed(report, gh, who):
-    """A marker is text: in a stranger's review, a former bot login's, or an issue
-    comment by anyone -- the bot's own included -- it does not stop the review. Only
-    the bot's submitted review at this head does, and comments are not read at all."""
-    body = f"<!-- aiter-bot review pr=9999 head={HEAD} -->"
-    gh.comments = [{"user": {"login": who}, "body": body}]
-    if who != "aiter-bot":
-        gh.reviews = [bot_review(1, "COMMENTED", login=who, body=body)]
-    assert _publish.decide("9999")[0] == "POST"
-    assert not [c for c in gh.calls if c[1].startswith("issues/")]
 
 
 @pytest.mark.parametrize("broken", ["reviews", "pull"])

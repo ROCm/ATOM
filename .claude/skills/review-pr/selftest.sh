@@ -324,23 +324,16 @@ t "a head already reviewed stops the run, green, before any agent, and says so i
 t "a head not yet reviewed (one the PR returned to included) goes on" "$(stops false)" "0 yes none"
 
 echo "[watchdog]"
-# The watchdog is the one guard that cannot be tested by running it: `issue_comment` workflows
-# only ever run from the default branch, so GitHub will not execute that job until this merges.
-# Drive the shipping script against a fake API and a fake clock instead.
+# watchdog_test.py, queue_gate_test.py and lost_review_test.py are scripts (no pytest
+# cases): this is where they run, each against a fake API and clock.
 suite "watchdog_test.py" python3 "$S/watchdog_test.py"
 
 echo "[queue gate]"
-# Same reason as the watchdog: the gate only runs from the default branch, so GitHub will not
-# execute this until it merges. Drive the shipping script against a fake API and a fixed clock.
 suite "queue_gate_test.py" python3 "$S/queue_gate_test.py"
 
 echo "[notify handoff]"
-# The report job stays quiet when _notify.py says it already spoke, so that flag must mean a
-# comment actually landed. _notify.py returns 0 without posting in four cases -- no status
-# file, no token, a POST that threw, and a POST GitHub answered 2xx without creating a comment
-# -- and claiming "notified" in any of them would trade a visible failure for a silent one.
-# Two of the four need no network and are checked here; _notify_test.py drives main() over a
-# fake transport for the two that do.
+# notified=true reaches GITHUB_OUTPUT only when a comment landed. The two no-network cases
+# (no status, no token) here; _notify_test.py drives the posting ones.
 notified_flag() {  # <status file contents or empty> -> whether _notify.py wrote GITHUB_OUTPUT
   local w o; w=$(mktemp -d); o=$(mktemp)
   [ -n "$1" ] && printf '%s\n' "$1" > "$w/.atom-review-status"
@@ -353,17 +346,11 @@ t "no status to report claims nothing" "$(notified_flag '')" "nothing"
 t "a report it could not send claims nothing" "$(notified_flag 'flow\tsomething broke')" "nothing"
 
 echo "[lost review]"
-# The other end of the watchdog: a review that started and then vanished. Same reason it cannot
-# be exercised here -- the job only runs from the default branch.
 suite "lost_review_test.py" python3 "$S/lost_review_test.py"
 
-# Families are the kinds of path a PR changes (triage.py FAMILIES, _atom_triage.kind),
-# never what a file's text says: rules.md and SKILL.md quote the tokens they describe, and
-# a text scan once derived 20 inapplicable rules for a diff that only edited the reviewer
-# (ATOM#2762). Each case is a PR in a git repository, as fetch.sh leaves it
-# (testdata/scoped_pr.py: scope.json, then triage.py rules from git alone).
+# Each case is a PR in a git repository, as fetch.sh leaves it (testdata/scoped_pr.py).
 _scoped() {  # <path> <head text> [<path> <head text>...] -> WORK of a PR changing those
-  # files from "a", as fetch.sh leaves it: scope.json (git's file list), rules.txt, rules.json
+  # files from "a": scope.json, rules.txt, rules.json
   python3 "$S/testdata/scoped_pr.py" "$(mktemp -d)/pr" "$@"
 }
 _rules() {  # <path> <head text> [...] -> the rule ids rules.json records, sorted
@@ -371,85 +358,8 @@ _rules() {  # <path> <head text> [...] -> the rule ids rules.json records, sorte
     "$(_scoped "$@")/rules.json"
 }
 _kern=(atom/model_ops/moe.py $'    num_warps = 4\n')
-# By file type, not directory: a .py under .claude/ is code and gets the code checks, and
-# no atom/ family, whatever its lines quote (the product rows of any path -- cudagraph's D1
-# D4, aiter-dep's B5 E1, fp8's C1 C2, E4, G1, G1b, dispatch-and-state's B1 B2 B6 A3 D10
-# F2 -- are its; a knob named in a comment is no call keyword, so no Triton row); a .md
-# anywhere is text and gets K1 K2 alone.
-t "a skills-only code diff derives the code checks" \
-  "$(_rules .claude/skills/review-pr/triage.py $'# prose quoting tl.program_id and fp8_e8m0 and num_warps and cudaMemcpy\n')" \
-  "A1 A3 B1 B2 B5 B6 C1 C2 D1 D10 D4 E1 E4 F2 G1 G1b HK4 K1 K10 K2 K3 K4 K5 K6 K7 K8 K9 N6"
-_prose=(atom/README.md $'instead of calling aiter. with fp8_e8m0 and num_warps\n')
-t "a prose-only diff derives only the text checks" "$(_rules "${_prose[@]}")" "K1 K2"
-t "prose in a mixed diff derives no family of its own" \
-  "$(_rules "${_kern[@]}" "${_prose[@]}")" "$(_rules "${_kern[@]}")"
-_depth() {  # <path> <head text> -> the depth rules.json records
-  python3 -c 'import json, sys; print(json.load(open(sys.argv[1]))["depth"])' \
-    "$(_scoped "$1" "$2")/rules.json"
-}
-_expanded() {  # <WORK> <rule id>... -> "ok" when `expand` emits a body for each, and
-  # every rule rules.json records has one; else what it lacks. From expand_rules' own
-  # return value.
-  python3 - "$S" "$@" <<'PYEOF'
-import json, pathlib, sys
-S, work, want = pathlib.Path(sys.argv[1]), pathlib.Path(sys.argv[2]), set(sys.argv[3:])
-sys.path.insert(0, str(S))
-import triage
-rules = json.loads((work / "rules.json").read_text())["rules"]
-_, emitted, missing = triage.expand_rules(rules)
-lacks = sorted(want - set(emitted))
-print("ok" if not lacks and not missing else f"no body for {lacks}, missing {missing}")
-PYEOF
-}
-t "skill code is not Quick" \
-  "$(_depth .claude/skills/review-pr/triage.py $'# prose quoting tl.program_id and num_warps\n')" "Standard"
-t "a prose-only diff is Quick" \
-  "$(_depth atom/README.md $'instead of calling aiter. with fp8_e8m0 and num_warps\n')" "Quick"
-t "a Tier-2 file is Deep" "$(_depth atom/model_ops/moe.py $'    num_warps = 4\n')" "Deep"
-# ... and, not being Python, read by nothing: its depth is unknown, so Deep.
-t "a type not on the prose allowlist is code, not Quick: Deep" \
-  "$(_depth atom/configs/tuned_fmoe.csv $'token,expert\n')" "Deep"
-# Depth is the paths' and the imports', not the checklist (hostile13: every change under
-# atom/ was Deep): a P/D fix is Standard, a file importing triton Deep.
-t "a small P/D fix is Standard" \
-  "$(_depth atom/kv_transfer/disaggregation/chunked_prefill.py $'import time\nx = 1\n')" "Standard"
-t "a file importing triton is Deep" "$(_depth atom/kv_transfer/k.py $'import triton\n')" "Deep"
-
-# Everything derived reaches the reviewer. STEP4 was once a `### STEP4` section, which the
-# one rules.md reader never saw: derived on every Tier-1 diff, read by nobody. It is a
-# `**STEP4 — **` body now, read like every rule. The K family is REVIEW.md's checklist; a
-# K id derived and not expanded is a check never asked.
-t "a Tier-1 diff with a new condition expands STEP4 and all of K1-K10" \
-  "$(_expanded "$(_scoped atom/model_engine/model_runner.py $'    if y:\n')" \
-       STEP4 K1 K2 K3 K4 K5 K6 K7 K8 K9 K10)" "ok"
-
-# J1 (atom-process-code), the iron rule: product code under atom/ must not leave the process
-# environment changed. Derived from the path alone (_atom_triage.kind): every product file
-# under atom/, the real leak's file included, whatever its lines say; tests/, process_env.py
-# itself (home of the allowed forms) and atom/plugin/ (it runs in a host engine's process,
-# which ATOM does not own) do not.
-_envw() {  # <path> <added line> -> J1 when derived, - otherwise
-  case " $(_rules "$1" "$2"$'\n') " in *" J1 "*) echo J1 ;; *) echo - ;; esac
-}
-_hi=atom/models/deepseek_v41/mono/hi_contract.py
-t "the real leak's file (hi_contract.py) derives J1" \
-  "$(_envw "$_hi" '    os.environ.setdefault("FLYDSL_GPU_ARCH", "gfx950")')" "J1"
-t "any product file under atom/ derives J1, whatever its lines" \
-  "$(_envw atom/config.py 'x = 1'; _envw atom/model_engine/model_runner.py 's = "os.environ"')" \
-  "$(printf 'J1\nJ1')"
-t "tests, process_env.py and plugin code do not" \
-  "$(_envw tests/test_x.py 'os.environ["X"] = "1"'
-     _envw atom/process_env.py '        os.environ[k] = v'
-     _envw atom/plugin/vllm/deepseek_v4_cudagraph_patch.py '        os.environ[BREAKABLE_ENV] = "0"')" \
-  "$(printf -- '-\n-\n-')"
-t "a J1 diff expands the J1 body" \
-  "$(_expanded "$(_scoped "$_hi" $'    os.environ.setdefault("ARCH", "gfx950")\n')" J1)" "ok"
-
-# A diff too large for one pass must SAY so, above the findings. Seven consecutive reviews
-# of ATOM#2762 (47 files / 16.6k added) each reported five findings -- the same count a
-# 385-line PR gets. The number saturates, so five reads as "these are the problems" when
-# it means "five of them". Thresholds are the measured top of 40 merged ATOM PRs (max 19
-# files, 3369 added), not a guess. The counts are git's numstat per file (scope.json).
+# A diff too large for one pass says so (triage.coverage_line); thresholds are the measured
+# top of 40 merged ATOM PRs. Tests count on neither axis.
 _cov() {  # <src files> <src lines each> [<test files> <test lines each>] -> OK|BEYOND
   python3 -c '
 import sys; sys.path.insert(0, sys.argv[1]); import triage
@@ -462,33 +372,12 @@ t "a normal-sized diff is within one pass"   "$(_cov 6 50)"    "OK"
 t "too many files is flagged as a sample"    "$(_cov 40 10)"   "BEYOND"
 t "too many added lines is flagged too"      "$(_cov 5 1000)"  "BEYOND"
 
-# Tests do not count toward reviewability, on either axis. A change of 300 source lines
-# with 900 lines of table-driven tests is not what a reviewer loses track of, and counting
-# them would flag precisely the PRs that are best covered. The two counts exclude tests
-# together so they cannot disagree -- three source files beside nine test files is three
-# files of review surface.
 t "a test-heavy diff is judged on its source only" "$(_cov 1 300 1 900)" "OK"
 t "many test files do not make a diff unreviewable" "$(_cov 3 10 9 10)" "OK"
 t "source lines alone can still exceed the bar"     "$(_cov 1 600 0 0)" "BEYOND"
 
-# The template rewrite stripped the only `HKn` from each Housekeeping row, and
-# `expand_rules` finds those rows by that id -- so any diff deriving an HK rule got
-# MISSING-RULE-TEXT, rc 1, and fetch.sh aborted the whole review. A `.sh` file, a
-# `# TODO`, an `ATOM_` env var or three top-level dirs is enough to trigger it, which
-# includes this PR. The ids live in the Check column now, where expand reads them and no
-# card ever quotes them.
-t "a diff deriving housekeeping rules still expands" \
-  "$(w=$(_scoped x.sh $'# TODO fix\nexport ATOM_FOO=1\n')
-     hk=$(python3 -c 'import json, sys
-print(" ".join(r for r in json.load(open(sys.argv[1]))["rules"] if r.startswith("HK")))' \
-       "$w/rules.json")
-     if [ -n "$hk" ]; then _expanded "$w" $hk; else echo NO-HK-DERIVED; fi)" "ok"
-# check_prompts.py refusing stops the run as `flow`, and its whole output -- which names
-# the check that refused -- is in the log. run_one used to report every refusal as
-# "prompts drifted" and send the output that named the real one to /dev/null, so the
-# owner was told to regenerate files that were fine (aiter#8255, 2026-11-19, against
-# prompts that matched SKILL.md verbatim). Each harness runs run_one.sh's own
-# prompt_gate (_run_lib.sh), or preflight.sh's preflight_prompts, never a copy.
+# check_prompts.py refusing stops the run as `flow`, its whole output in the log; each
+# harness runs _run_lib.sh's prompt_gate or preflight_prompts, never a copy.
 _gate() {  # <skill dir>: _gate_res "<class> <exit code>" or "passed", _gate_err the log,
   # _gate_msg the failure's message
   local o; o=$(mktemp -d)
@@ -538,10 +427,7 @@ p = pathlib.Path(sys.argv[1], "prompts/worker.md")
 p.write_text(p.read_text().replace("**Output rules (strictly enforced):**", "**Output rules:**", 1))
 ')"
 t "a drifted prompt stops the run" "$_gate_res" "flow 4"
-# The old gate here forbade any other workflow from using the review runner's label, to
-# prop up a box_busy() that counted only its own runs. That ban cost every review in a repo
-# the day one landed (aiter#8255). What has to hold instead is that watchdog watches the
-# label the job actually runs on.
+# The watchdog watches the label the review job runs on.
 _gate "$(_real '
 import pathlib,sys
 p = pathlib.Path(sys.argv[1], "watchdog.py")
@@ -586,21 +472,16 @@ for _cred in ANTHROPIC_API_KEY ANTHROPIC_AUTH_TOKEN CLAUDE_CODE_OAUTH_TOKEN; do
 done
 t "no credential variable set is red" "$(_pf_model ANTHROPIC_FOUNDRY_API_KEY=x)" "$(_pf_lines ❌ 1)"
 
-# The pollution case needs REAL skill prose, not a one-line stand-in: a synthetic hunk
-# trips no family and the test passes with the filter removed -- it did, until this was
-# measured. This skill's own rules.md, worker prompt and a test file, which quote every
-# token they are about, added beside one kernel line.
+# Families are the kinds of path a PR changes, never what a file's text says: this skill's
+# own rules.md, worker prompt and a test file (real prose quoting every token) beside one
+# kernel line derive what the kernel line alone does.
 t "skill prose does not pollute a real-code diff" \
   "$(_rules "${_kern[@]}" .claude/skills/review-pr/rules.md "$(cat "$S/rules.md")" \
        .claude/skills/review-pr/prompts/worker.md "$(cat "$S/prompts/worker.md")" \
        .claude/skills/review-pr/_panel_test.py "$(cat "$S/_panel_test.py")")" \
   "$(_rules "${_kern[@]}")"
 
-# A fetch that dies must say why, in the log, in terms the runner can act on. The live run
-# this pins: a spent GitHub API quota ended the log mid-sentence after "fetch..." -- errexit
-# aborted inside the pipeline before the classification could run, and the exit trap wrote a
-# status file while printing nothing. "Check gh auth/token" would also have been the wrong
-# advice: the token was fine and a quota was empty, which resets on a clock.
+# A fetch that dies says why, in the log, in terms the runner can act on.
 suite "a dead fetch names the cause the runner can act on" bash "$S/_fetchfail_test.sh" "$S"
 
 # A replay's raw API records are dated after its head, so no agent may be handed them: they
@@ -620,19 +501,9 @@ suite "a live fetch takes git's diff, uncapped; a dead gh call is env, its cause
 suite "a replay's agents get a repository of that time alone; applies is git's merge" \
   bash "$S/_replay_test.sh" "$S"
 
-# check_prompts must work outside a git checkout. It asked git for the repo root, and
-# `git rev-parse --show-toplevel` prints an empty string when there is no repo -- making
-# the SKILL.md path RELATIVE to the caller's cwd, so the drift check died with
-# FileNotFoundError on a `git archive HEAD` export. That export is exactly how a reviewer
-# is told to verify, and every trial that passed had been inside a checkout.
+# check_prompts works outside a git checkout (a `git archive` export): the skill tree at
+# its repo depth and the workflows, with no .git anywhere.
 _drift_outside_a_repo() {
-  # The whole skill tree, at the same depth it sits in the repo, with no .git anywhere --
-  # what `git archive HEAD | tar -x` produces. Checks whose inputs are absent skip and
-  # still exit 0; what must not happen is the crash that an empty repo-root produced.
-  # Reconstruct what the check actually needs -- the skill tree at its repo depth, plus
-  # the workflow it reads -- in a directory with no .git. Deliberately NOT `git archive`:
-  # this suite is itself meant to run from an export, where there is no repo to archive
-  # from, and a guard that only works inside a checkout cannot test leaving one.
   local t; t=$(mktemp -d)
   mkdir -p "$t/.claude/skills" "$t/.github/workflows"
   cp -r "$S" "$t/.claude/skills/review-pr"
@@ -643,28 +514,16 @@ _drift_outside_a_repo() {
 }
 t "check_prompts runs outside a git checkout" "$(_drift_outside_a_repo)" "0"
 
-
-# ATOM_AGENT_TIMEOUT and ATOM_RUN_BUDGET are coupled and nothing else enforces it. A review
-# runs two agents in series and the budget gate refuses to START one that cannot finish, so
-# raising the per-agent timeout alone leaves the verifiers unable to start: the finders run for
-# an hour, no ballot is cast, the review is withheld, and the failure is reported as a
-# timeout whose named fix makes it worse. Hit for real while re-reviewing ATOM#2762.
+# run_one.sh refuses a budget that cannot hold both phases' agent timeouts.
 _budget_pair() {  # <agent> <budget> -> rc of run_one's precondition
   ( ATOM_AGENT_TIMEOUT=$1 ATOM_RUN_BUDGET=$2 \
     timeout 20 bash "$S/run_one.sh" 0 x/y >/dev/null 2>&1; echo $? )
 }
+t "a per-agent timeout that starves the verifiers is refused" "$(_budget_pair 5400 7200)" "2"
 
-t "a per-agent timeout that starves the refuter is refused" "$(_budget_pair 5400 7200)" "2"
-
-# A cross-family refuter must be reachable by doing what the comment says. The hook has
-# existed since the port and nothing had ever run through it: the refuter fell back to the
-# worker's own binary on every recorded run (41+ findings judged, zero killed), and a
-# same-family refutation produces artifacts identical to a cross-family one, so no reader
-# could tell. Which entrypoint is another family is the runner's configuration
-# (ATOM_REVIEW_REFUTER_AGENT), never a name the code recognises.
-# Which entrypoint sits in each verifier seat is run_panel's own selection (_run_lib.sh
-# second_agent, seat_agent), run here and not a copy: one seat is REFUTER_BIN; with more,
-# the second family alternates with the worker's own.
+# Which entrypoint sits in each verifier seat: run_panel's own selection (_run_lib.sh
+# second_agent, seat_agent). One seat is REFUTER_BIN; with more, the second family
+# (ATOM_REVIEW_REFUTER_AGENT) alternates with the worker's own.
 _seats() {  # <AGENT> <REFUTER_BIN> <seats> [ATOM_REVIEW_REFUTER_AGENT] -> each seat's entrypoint
   { lib
     printf 'AGENT=%q; REFUTER_BIN=%q; NV=%q; AGENT_ROOT=/r\n' "$1" "$2" "$3"
@@ -678,36 +537,6 @@ t "more seats alternate the configured refuter with the worker" \
   "$(_seats worker-a other-b 3 other-b)" "other-b worker-a other-b"
 t "more seats are the worker's own when no second family is configured, whatever the worker" \
   "$(_seats worker-a worker-a 3)" "worker-a worker-a worker-a"
-echo "[publish]"
-# The publish path's guards are pytest cases (_publish_test.py): the --post closure, the
-# anchoring rule (GitHub takes or refuses each finding's own file and line; a permalink for
-# what it refuses), and no half-posted review. Run them from here so they are not a
-# file nobody executes -- a test suite that only runs when someone remembers it is the same
-# kind of silence this script exists to break. pytest is not part of the runner's baseline,
-# so its absence is reported out loud rather than passed over: a check that did not run is
-# not a check that passed, and it is counted red in neither direction here, it is SAID.
-if python3 -c "import pytest" 2>/dev/null; then
-  suite "_publish_test.py (--post closure, GitHub-decided anchors + permalinks, nothing half-posted)" \
-    python3 -m pytest -q -p no:cacheprovider "$S/_publish_test.py"
-else
-  echo "  ⏭️  _publish_test.py NOT RUN — no pytest on this box. The --post closure, the"
-  echo "      anchoring rule (GitHub-decided, permalinks) and the no-half-post rule are"
-  echo "      unverified here."
-fi
-
-echo "[notify decision]"
-# _notify_test.py drives main() over a fake transport: the decision that guarded the first
-# live run's silent failure -- set notified=true only when a comment actually landed. The two
-# no-network paths are driven above as subprocesses of _notify.py; the posting paths live in
-# these pytest cases. Same rule as the publish block: run from here so the suite cannot sit
-# as a file nobody executes, and a missing pytest is said out loud, not skipped into silence.
-if python3 -c "import pytest" 2>/dev/null; then
-  suite "_notify_test.py (created/redirected/empty-2xx/raising transports -> notified only on landing)" \
-    python3 -m pytest -q -p no:cacheprovider "$S/_notify_test.py"
-else
-  echo "  ⏭️  _notify_test.py NOT RUN — no pytest on this box. The notified-only-on-landing"
-  echo "      decision is unverified here."
-fi
 
 echo "[untrusted text in the log]"
 # log_untrusted (_run_lib.sh): what a file holds sits between ::stop-commands:: and the

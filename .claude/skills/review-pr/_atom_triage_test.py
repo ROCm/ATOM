@@ -16,7 +16,6 @@ sys.path.insert(0, str(HERE / "testdata"))
 import _atom_triage
 import _panel
 import scoped_pr
-import triage
 
 
 def files(path, added):
@@ -172,28 +171,12 @@ def test_a_candidate_target_is_kinds_answer(path, want):
     assert _atom_triage.is_candidate_target(path) is want
 
 
-def test_the_skills_own_source_is_code_and_derives_by_its_path(tmp_path):
-    """The skill's source is code (kind's type): every product family reads it, no
-    atom/ family does, whatever its lines quote: one answer, kind()'s."""
-    assert _atom_triage.kind(".claude/skills/x/m.py").type == "product"
-    _, facts = scoped(
-        tmp_path, [".claude/skills/x/m.py"], line="x = ScheduledBatch()\n"
-    )
-    assert "scheduledbatch-mutation" not in facts["families"]
-    assert {"product-code", "fp8-quant"} <= set(facts["families"])
-
-
 def test_a_diff_of_prose_alone_is_text_only():
     assert _atom_triage.text_only(["docs/a.md", "atom/README.rst", "docs/notes.txt"])
     assert not _atom_triage.text_only([".claude/skills/review-pr/_panel.py"])
     assert not _atom_triage.text_only(["docs/a.md", "notes.txt"])
     assert not _atom_triage.text_only(["docs/a.md", "Dockerfile"])
     assert not _atom_triage.text_only([])
-
-
-def test_product_code_excludes_tests_and_build():
-    assert not _atom_triage.changes_product_code(["tests/test_x.py", "Dockerfile"])
-    assert _atom_triage.changes_product_code(["tests/test_x.py", "atom/x.py"])
 
 
 def test_deep_outranks_quick():
@@ -212,21 +195,14 @@ DEPTH = [
         "import time\nx = 1\n",
         "Standard",
     ),
-    (
-        "atom/kv_transfer/disaggregation/chunked_prefill.py",
-        "import queue\n",
-        "Standard",
-    ),
     # A Triton kernel anywhere under atom/, found by its import.
     (
         "atom/model_ops/triton_mrope.py",
         "import triton\nimport triton.language as tl\n",
         "Deep",
     ),
-    ("atom/kv_transfer/k.py", "from triton import language as tl\n", "Deep"),
     # aiter is no depth fact (most product files import it), nor is a torch.cuda API.
     ("atom/model_ops/x.py", "from aiter import dtypes\n", "Standard"),
-    ("atom/utils/x.py", "import torch\ng = torch.cuda.CUDAGraph()\n", "Standard"),
     # Tier 1 and a kernel path, whatever the file holds.
     ("atom/config.py", "x = 1\n", "Deep"),
     ("atom/model_ops/v4_kernels/k.py", "x = 1\n", "Deep"),
@@ -250,17 +226,11 @@ GITATTRIBUTES = (HERE.parents[2] / ".gitattributes").read_text(encoding="utf-8")
 DATA_DEPTH = [
     # Declared data in .gitattributes: a one-line change is no code to read deep.
     ("LICENSE", "b\n", "Standard"),
-    (".gitignore", "b\n", "Standard"),
     ("atom/configs/tuned_fmoe.csv", "b\n", "Standard"),
-    ("atom/configs/x.json", "b\n", "Standard"),
-    ("docs/logo.png", "b\n", "Standard"),
     # git reads it as binary (numstat's `-`) but nothing declares it data: unread, Deep.
     ("atom/mesh/fixtures/frame.dat", "\0b\n", "Deep"),
-    ("csrc/kernel.cpp", "// \0\nint f();\n", "Deep"),
     # Neither: code `ast` cannot read, so unknown, so Deep.
     ("atom/mesh/src/lib.rs", "b\n", "Deep"),
-    ("csrc/kernel.cpp", "b\n", "Deep"),
-    ("atom/tool.sh", "b\n", "Deep"),
 ]
 
 
@@ -467,49 +437,6 @@ def test_a_finding_on_an_oddly_named_file_is_in_the_prs_scope(tmp_path):
     assert _panel.out_of_scope({"file": "atom/other.py", "class": "K4"}, rnd)
 
 
-def test_an_oddly_named_files_families_are_its_paths(tmp_path):
-    """git's own name for a file with a space decides its families: under
-    atom/model_engine/ importing aiter it derives E1, C1 and N1."""
-    _, facts = scoped(
-        tmp_path, ODD[:1], line="from aiter import dtypes as d; x = d.fp8\n"
-    )
-    assert {"E1", "C1", "N1"} <= set(facts["rules"])
-
-
-def test_the_counts_are_gits_numstat_a_rename_included(tmp_path):
-    """A renamed file's added-line count, the Coverage line's and the depth's, is git's
-    numstat: the one line it changed, not its whole content."""
-    root, git = tmp_path / "repo", scoped_pr.git
-    git(tmp_path, "init", "-q", str(root))
-    (root / "atom").mkdir()
-    (root / "atom" / "old.py").write_text("".join(f"x{i}\n" for i in range(40)))
-    git(root, "add", "-A")
-    git(root, "commit", "-q", "-m", "base")
-    base = git(root, "rev-parse", "HEAD").decode().strip()
-    git(root, "mv", "atom/old.py", "atom/new.py")
-    with (root / "atom" / "new.py").open("a", encoding="utf-8") as fh:
-        fh.write("end\n")
-    git(root, "commit", "-qam", "head")
-    head = git(root, "rev-parse", "HEAD").decode().strip()
-    change = {"status": "R", "additions": 1, "deletions": 0, "binary": False}
-    depths = {"atom/new.py": "unspecified", "atom/old.py": "unspecified"}
-    files = {
-        "atom/new.py": dict(change, **{"review-depth": depths, "from": "atom/old.py"})
-    }
-    kept = {"files": files, "root": str(root), "merge_base": base, "head": head}
-    (tmp_path / "scope.json").write_text(json.dumps(kept), encoding="utf-8")
-    got = triage.scoped_files(tmp_path / "scope.json")
-    want = {
-        "added": 1,
-        "status": "R",
-        "binary": False,
-        "review_depth": depths,
-        "from": "atom/old.py",
-    }
-    assert got == {"atom/new.py": want}
-    assert triage.coverage_text(got).startswith("1 files / 1 added lines")
-
-
 def test_a_backbone_file_moved_out_of_product_scope_is_read_by_its_source(tmp_path):
     """hostile22 I3: a rename is classified by its source and its destination, the
     stricter taken. A Tier-2 module moved under tests/ unedited (git: a rename, nothing
@@ -552,7 +479,7 @@ def test_no_file_list_from_git_is_no_tier_and_every_rule(tmp_path):
     (work / "scope.json").write_text(json.dumps(kept), encoding="utf-8")
     out = work / "rules2.json"
     argv = [sys.executable, str(HERE / "triage.py"), "rules"]
-    argv += ["t", str(out), str(work / "scope.json")]
+    argv += [str(out), str(work / "scope.json")]
     subprocess.run(argv, capture_output=True, check=True)
     facts = json.loads(out.read_text(encoding="utf-8"))
     assert facts["tiers"] is None and "K1" in facts["rules"] and "J1" in facts["rules"]

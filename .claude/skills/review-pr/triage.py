@@ -13,11 +13,8 @@ counts are scope.json's (_scope.py, git's `-z` lists and numstat); its imports `
 the blobs git holds at the merge base, the head and the merged tree (applies.json). No
 file's text decides a family: every family is FAMILIES' row for the kinds of path the PR
 changes, and every path is classified by `_atom_triage.kind`, the one classifier: its
-type, its areas and its top-level directory. A text scan of source lines decided what a
-line is -- a call, a comment, a string -- without parsing the language, and was wrong
-both ways (it read a write inside a docstring, missed `getenv` imported from `os`, a
-knob split over lines, a line moved into `forward`); which of those a diff holds is the
-reviewer's to read in the rule bodies the families expand to.
+type, its areas and its top-level directory. What a diff's lines hold is the reviewer's
+to read in the rule bodies the families expand to.
 """
 
 import ast
@@ -118,31 +115,10 @@ def head_source(scope_path):
 
 
 # Measured over 40 merged ATOM PRs (2026-11), counting only NON-TEST added lines: median
-# 139, p75 324, p90 519, p95 908, max 1950. Tests are excluded because they are the part
-# of a diff that is long without being hard -- a 300-line change with 900 lines of table
-# -driven tests is not the thing a reviewer loses track of, and counting them would flag
-# the PRs that are best covered.
-#
-# The bar is 500 non-test added lines, or 11 files. Three numbers were in play and the
-# spread is worth recording, because the next person to touch this will want to know
-# whether it was measured or guessed:
-#
-#   200   the effective-review ceiling in the human code-review literature (SmartBear's
-#         2500-review study, Google's eng-practices guidance). Fires on 40% here.
-#   400   where that literature puts the drop in defect-detection rate -- and, separately,
-#         where this bot's own output saturates: 385 lines already yields 5 findings, the
-#         same count 16,647 lines yields. Fires on 20%.
-#   519   this repo's p90 of non-test added lines. Fires on 7%.
-#
-# 500 was chosen between them: close to p90, so it stays the top of normal practice rather
-# than a routine annotation, while sitting near the point where the evidence says one pass
-# stops sweeping. It is a judgement between 400 and 519, not a measurement -- the
-# measurements are the three numbers above, and 400 is the one the evidence argues for if
-# the 20% firing rate turns out to be worth paying.
-#
-# Earlier this was 3500 lines / 20 files, anchored on "larger than anything ever merged".
-# That fires on 0 of 40 PRs: a warning that never warns, which is the failure this whole
-# line exists to prevent one level up.
+# 139, p75 324, p90 519, p95 908, max 1950. 500 is a judgement between 400 (where the
+# code-review literature, and this bot's own finding count, say one pass stops sweeping;
+# fires on 20%) and the p90 519 (fires on 7%). Tests are excluded on both axes: a long
+# table-driven test is not what a reviewer loses track of.
 BIG_FILES, BIG_ADDED = 11, 500
 
 
@@ -152,10 +128,8 @@ def coverage_line(files):
 
 
 def coverage_text(files):
-    """coverage_line's verdict, which rules.json carries as data."""
-    # Both counts exclude tests, for the same reason and so they cannot disagree: a diff
-    # of three source files and nine test files is three files of review surface, and
-    # counting the nine would flag exactly the PRs that are best covered.
+    """coverage_line's verdict, which rules.json carries as data; tests counted on
+    neither axis (BIG_ADDED)."""
     code = {
         path: f
         for path, f in files.items()
@@ -212,10 +186,6 @@ class Family(NamedTuple):
     facts: tuple = ()
     new_only: bool = False
     why: str = ""
-
-    def narrower_than_product(self):
-        """Whether the family is asked of product code, but not of all of it."""
-        return self.types == PRODUCT and (self.area is not None or bool(self.unless))
 
 
 # git's status letters for a path the merge base already has: modified, type changed,
@@ -439,7 +409,7 @@ def content_facts(files, source):
     return out
 
 
-def derive(files, title="", facts=None):
+def derive(files, facts=None):
     """[(family, rules)] for the PR's files: for a diff of prose alone TEXT_ONLY's row
     and NEW_FILE's where it adds a file, else every FAMILIES row the paths' kinds and
     content facts (content_facts; None: none read, so every product Python file is
@@ -452,16 +422,8 @@ def derive(files, title="", facts=None):
     return [(f.name, f.rules) for f in FAMILIES if fires(f, files, kinds, facts)]
 
 
-# Rules deliberately absent from every derivation, with the reason. A rule not on this
-# list and not emitted by any family is unreachable: documented, and read by nobody, ever.
-# The failure is invisible from inside a review -- the ledger only ever sees rules that
-# were derived -- so MAPPING.md (`triage.py render`) is what surfaces it.
-#
-# These 12 ids are rules.md bodies no FAMILIES row carries: the P0 minimal deriver emits
-# only ALL_RULES's ids, and these are the rest. Carried over verbatim from
-# the pre-pipeline SKILL.md prose, same as every rule here -- they are not dead weight, they
-# are P1's raw material for regrowing ATOM's own rule-family axis from real review history.
-# Do not trim rules.md to make this list shrink; the gap is the thing to see, not to hide.
+# Rules deliberately absent from every derivation, with the reason, listed in MAPPING.md:
+# every _rules_data id is either carried by a family (ALL_RULES) or here (triage_test).
 _P1_FAMILY_AXIS = (
     "the P0 minimal deriver does not emit this family; P1 owns regrowing "
     "ATOM's full rule-family axis from real ATOM review history, and this "
@@ -518,18 +480,13 @@ def render_rules():
     for cat in _rules_data.CATEGORIES:
         out.append(f"{cat['heading']}\n{cat['intro']}")
         out += [rule_text(r) for r in _rules_data.RULES if r["category"] == cat["key"]]
-        out.append(cat["outro"])
+        out.append(cat.get("outro", ""))
     return "".join(out)
 
 
 def expand_rules(rule_ids):
     """(text, emitted, unresolved): exactly the derived rules, looked up by id in
     _rules_data, each under its category heading; housekeeping rows under their table's.
-
-    The derivation cuts which rules the reviewer is TOLD to check: over the 20 merged
-    ATOM PRs of hostile13 (2026-12), a median of 34.5 of the 53 derivable ids, and every
-    rule's text still shipped in SKILL.md once and loaded on every review. Telling a
-    reader to ignore what is in front of them is not the same as not putting it there.
     """
     want = set(rule_ids)
     cats = {c["key"]: c for c in _rules_data.CATEGORIES}
@@ -575,12 +532,7 @@ def condition(family):
 
 
 def render_mapping():
-    """MAPPING.md: TEXT_ONLY and FAMILIES, the table derive looks families up in.
-
-    Step 3 carried this table by hand and it drifted: it claimed D9 was derived (D9 is
-    scanner-backed and deliberately is not) and omitted 21 rules that are. A mapping
-    read out of derive's source drifted the other way: a family named by an expression,
-    or emitted one call deeper, was silently left out. Both now read the one table."""
+    """MAPPING.md: TEXT_ONLY and FAMILIES, the table derive looks families up in."""
     rows = (TEXT_ONLY,) + FAMILIES
     width = max(len(f.name) for f in rows)
     lines = [
@@ -612,11 +564,9 @@ def render_mapping():
 # The first-party imports the PR adds, resolved against the tree git merged the PR's head
 # into its merge target (applies.json `merged_tree`, git merge-tree --write-tree): the
 # tree the PR lands as. A module the PR itself adds is in that tree; one deleted on the
-# merge target since the PR's base is not. aiter#4994 is the worked example: it imported
-# `aiter.ops.flydsl.utils`, which #5116 had deleted from main 19 hours earlier; it merged
-# green and was reverted (283e1d4b). A hit is a rebase signal, not an accusation that the
-# import was invented. Only what `ast` decides is said: an import, a file or a module it
-# cannot decide is counted as not checked, never as resolved.
+# merge target since the PR's base is not (aiter#4994), so a hit is a rebase signal.
+# Only what `ast` decides is said: an import, a file or a module it cannot decide is
+# counted as not checked, never as resolved.
 IMPORT_NODES = (ast.Import, ast.ImportFrom)
 # What a module defines that makes its exports undecidable from its own text.
 DYNAMIC = ("__getattr__", "__all__")
@@ -845,21 +795,21 @@ def render_symbols(scope, applies):
     return "\n".join(out) + "\n"
 
 
-USAGE = """usage: triage.py rules <title> <rules.json> <scope.json>
+USAGE = """usage: triage.py rules <rules.json> <scope.json>
        triage.py symbols <scope.json> <applies.json>
        triage.py expand <rules.json>
        triage.py render [<dir>]
        triage.py rendered [<dir>]"""
 
 
-def rules_mode(title, facts, scope_path):
+def rules_mode(facts, scope_path):
     """rules.txt on stdout and the same facts as rules.json (for _panel.py, so no reader
     has to find them in the text again). The PR's files are scope.json's, git's own list
     (_scope.py), each read from git path by path."""
     try:
         files = scoped_files(scope_path)
         content = content_facts(files or {}, head_source(scope_path))
-        types = derive(files, title, content) if files else []
+        types = derive(files, content) if files else []
     except (
         OSError,
         json.JSONDecodeError,
@@ -911,8 +861,7 @@ def expand_mode(facts):
     text, emitted, missing = expand_rules(rule_ids)
     sys.stdout.write(text)
     if missing:
-        # A derived rule with no body is a rule table that drifted from the deriver.
-        # Say so loudly: silently emitting 11 of 12 reads exactly like emitting 12.
+        # A derived rule with no body: the rule table drifted from the deriver.
         print(
             f"\nMISSING-RULE-TEXT: {' '.join(missing)} derived but not found in "
             "_rules_data.py",
@@ -956,7 +905,7 @@ def main(argv):
     _panel.git_stdio()
     if argv[:1] in (["render"], ["rendered"]) and len(argv) <= 2:
         return render_mode(argv[1] if len(argv) == 2 else HERE, argv[0] == "rendered")
-    if len(argv) == 4 and argv[0] == "rules":
+    if len(argv) == 3 and argv[0] == "rules":
         return rules_mode(*argv[1:])
     if len(argv) == 2 and argv[0] == "expand":
         return expand_mode(argv[1])

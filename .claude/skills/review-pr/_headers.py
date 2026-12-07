@@ -1,16 +1,10 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
 # Copyright (c) 2026 ATOM Project Contributors
-"""Every Python (.py), shell (.sh), YAML (.yaml, .yml) and shebang script (no extension,
-first line #!) a branch adds begins with the three-line header CLAUDE.md names, after its
-shebang; no other file is read (Markdown carries none in this repository). The added
-files are git's own list (diff-tree -z, A and T: a path made a file from a link or a
-submodule is a file added; a file made a link or a submodule is none, read or counted),
-against HEAD's merge base with <base ref>, with no rename
-or copy detection (`--no-renames`: a file moved and edited is added), under _panel.git's
-neutral config; each is read as HEAD's blob, never the worktree's copy, and a symbolic
-link or a submodule is no file to read. A branch that adds none passes, and a git that
-cannot name that base or that list fails the check (a shallow clone has no merge base).
+"""Every Python, shell, YAML and shebang script a branch adds (since HEAD's merge base
+with <base ref>, renames not detected) begins, after its shebang, with the three-line
+header CLAUDE.md names. Files are read as HEAD's blobs; a symbolic link or a submodule is
+no file. A git that cannot name the base fails the check (selftest.sh runs it).
 
     python3 _headers.py <repository top> <base ref>    exit 0 when every one has it
 """
@@ -32,9 +26,8 @@ COMMENTED = {".py", ".sh", ".yaml", ".yml"}
 
 
 def added(top, base_ref):
-    """The paths HEAD adds since its merge base with `base_ref`, as git's plumbing lists
-    them: added (A), or of another type there (T: a link or submodule made a file, whose
-    blob lacks_header reads; the reverse is no file to read)."""
+    """The paths HEAD adds since its merge base with `base_ref`: added (A), or of another
+    type there (T: a link made a file; main() drops the reverse, which is no blob)."""
     base = _panel.git(top, "merge-base", "HEAD", base_ref).decode().strip()
     out = _panel.git(
         top,
@@ -52,10 +45,8 @@ def added(top, base_ref):
 
 
 def lacks_header(name, data):
-    """True when the file `name`, whose bytes are `data` (None: no regular file), is
-    Python, shell, YAML or a shebang script and does not begin with HEADER."""
-    if data is None:
-        return False
+    """True when the file `name`, whose bytes are `data`, is Python, shell, YAML or a
+    shebang script and does not begin with HEADER."""
     head = data[:4096].decode(errors="replace").splitlines()
     shebang = bool(head) and head[0].startswith("#!")
     suffix = pathlib.PurePosixPath(name).suffix
@@ -70,8 +61,6 @@ def main(argv):
         return 2
     top, base_ref = pathlib.Path(argv[0]), argv[1]
     try:
-        # Only a path HEAD holds as a regular file is a file added; a link or a
-        # submodule git lists as T there is none, read or counted.
         files = {}
         for name in added(top, base_ref):
             data = _scope.blob(top, "HEAD", name)

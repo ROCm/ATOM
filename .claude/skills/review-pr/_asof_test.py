@@ -176,13 +176,14 @@ def test_nothing_dated_after_the_head_survives(pr):
     }, "the issue's title before its rename, and its body before its one edit"
 
 
-def test_an_issue_opened_after_the_head_is_dropped(pr):
+def test_an_issue_opened_after_the_head_or_undated_is_dropped(pr):
     root, work, head, _, later = pr
     raw = json.loads((raw_of(work) / _asof.ISSUE_RAW).read_text())
-    raw["createdAt"] = iso(HEAD_AT + 60)
-    (raw_of(work) / _asof.ISSUE_RAW).write_text(json.dumps(raw), encoding="utf-8")
-    line = _asof.rewrite(work, raw_of(work), head, root, later)
-    assert not (work / _asof.LINKED).exists() and "opened after the head" in line
+    for opened in (iso(HEAD_AT + 60), None):
+        raw["createdAt"] = opened
+        (raw_of(work) / _asof.ISSUE_RAW).write_text(json.dumps(raw), encoding="utf-8")
+        line = _asof.rewrite(work, raw_of(work), head, root, later)
+        assert not (work / _asof.LINKED).exists() and "opened after the head" in line
     (raw_of(work) / _asof.ISSUE_RAW).write_text("{}", encoding="utf-8")
     assert "linked issue none" in _asof.rewrite(work, raw_of(work), head, root, later)
 
@@ -306,16 +307,6 @@ def test_the_title_at_the_cutoff_is_the_old_title_of_the_next_rename():
     assert _asof.title_at("c", renames, T0 + 2) == "b", "a rename at the cutoff is in"
     assert _asof.title_at("c", renames, T0 + 3) == "b"
     assert _asof.title_at("c", renames, T0 + 9) == "c"
-
-
-def test_an_undated_linked_issue_is_dropped(pr):
-    """No createdAt says nothing about when it was opened: it is not kept."""
-    root, work, head, _, later = pr
-    raw = json.loads((raw_of(work) / _asof.ISSUE_RAW).read_text())
-    del raw["createdAt"]
-    (raw_of(work) / _asof.ISSUE_RAW).write_text(json.dumps(raw), encoding="utf-8")
-    line = _asof.rewrite(work, raw_of(work), head, root, later)
-    assert not (work / _asof.LINKED).exists() and "withheld" in line
 
 
 @pytest.mark.parametrize("moved", [True, False])

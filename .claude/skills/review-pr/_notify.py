@@ -1,14 +1,12 @@
-"""Route a failed review to the owner responsible for that CLASS of failure and post one PR
-comment. Single source of truth for the failure-class -> owner map, so run_one.sh (which tags
-the failure with `fail <class> ...`) and the workflow (which reports it) cannot drift:
-check_prompts.py asserts every class run_one.sh can emit is known here.
+"""Route a failed review to the owner of that CLASS of failure and post one PR comment.
 
-Called by the workflow's notify step as `python3 _notify.py <pr>`. Reads `.atom-review-status`
-(written by run_one.sh as "<class>\t<message>"). The class -> owner map is the table below --
-the single source of truth, as in aiter's copy of this file; check_prompts.py asserts every
-class run_one.sh can emit is known here, and that the standalone notifiers agree with it.
+Called by the workflow's notify step as `python3 _notify.py <pr>`. Reads
+`.atom-review-status` (run_one.sh writes "<class>\t<message>"). OWNERS is the one
+class -> owner map; check_prompts.py asserts every class run_one.sh emits is known here
+and that the standalone notifiers page the same owners.
 """
 
+import http.client
 import json
 import os
 import sys
@@ -16,11 +14,7 @@ import urllib.request
 
 import _identity
 
-# class -> (login, what is wrong). Hardcoded, not read from a file: aiter keeps the same
-# map inline in its own _notify.py, and a second file that only this module reads buys
-# nothing over a literal while adding a way for the two to drift. Changing who gets paged
-# stays an auditable commit either way. There is deliberately no repo-variable override:
-# an invisible settings edit is not an audit trail.
+# class -> (login, what is wrong). No repo-variable override: a change of owner is a commit.
 OWNERS = {
     "flow": ("zufayu", "the review pipeline itself (bot logic / prompts)"),
     "env": ("zufayu", "the runner environment (gh, token, git, disk)"),
@@ -31,19 +25,13 @@ OWNERS = {
 
 
 def owner_for(cls):
-    """An unknown class routes to the bot owner rather than to nobody."""
-    row = OWNERS.get(cls) or OWNERS.get("flow")
-    return row[0] if row else "zufayu"
+    """An unknown class routes to the bot owner (flow) rather than to nobody."""
+    return OWNERS.get(cls, OWNERS["flow"])[0]
 
 
 def mark_notified():
-    """Tell the report job this PR has been told -- only once a post has actually landed.
-
-    Every early return in main() is a path where nothing reached the PR: no status file, no
-    token, or a POST that threw. The report job on hosted infra is the last thing that could
-    speak in those cases, and it stays quiet when this flag is set, so setting it anywhere else
-    would trade a visible failure for a silent one.
-    """
+    """Tell the report job this PR has been told; called only once a post landed, since
+    the report job (lost_review.py) stays quiet when this flag is set."""
     out = os.environ.get("GITHUB_OUTPUT")
     if not out:
         return
@@ -52,15 +40,10 @@ def mark_notified():
 
 
 def post_comment(repo, pr, body, tok):
-    """POST one comment; -> (created comment id, failure detail or None). `None` id means nothing landed.
+    """POST one comment; -> (created comment id or None, failure detail or None).
 
-    Returning the id rather than the status is the point. A POST that GitHub answers 2xx but
-    does not act on is indistinguishable from a successful one by status alone, and that is
-    not hypothetical: urllib downgrades a POST to a GET when it follows a 301/302, so a
-    renamed or mis-cased repo answers 200 with the comment *list* and creates nothing. The
-    first live run on ATOM hit exactly this -- "reported" printed, notified=true written, the
-    report job silenced by that flag, and no comment on the PR. Reading back the id GitHub
-    assigned is the only answer here that cannot be faked by a redirect or an empty 2xx.
+    The id, not the status, says it landed: urllib turns a POST into a GET across a
+    301/302, so a moved repository answers 200 with the comment list and creates nothing.
     """
     url = f"https://api.github.com/repos/{repo}/issues/{pr}/comments"
     req = urllib.request.Request(
@@ -78,9 +61,9 @@ def post_comment(repo, pr, body, tok):
             landed = getattr(resp, "url", url)
             try:
                 data = json.load(resp)
-            except Exception:  # noqa: BLE001 - best effort
+            except ValueError:
                 data = None
-    except Exception as e:  # noqa: BLE001 - must not fail CI
+    except (OSError, ValueError, http.client.HTTPException) as e:
         return None, f"POST {url} raised: {e}"
 
     cid = data.get("id") if isinstance(data, dict) else None
@@ -107,8 +90,7 @@ def main():
     with open(path, encoding="utf-8") as fh:
         raw = fh.read()
     cls, _, msg = raw.strip().partition("\t")
-    if cls not in OWNERS:
-        cls = "flow"  # an unknown tag routes to the bot owner rather than nobody
+    cls = cls if cls in OWNERS else "flow"
     owner = owner_for(cls)
     domain = OWNERS[cls][1]
     body = (

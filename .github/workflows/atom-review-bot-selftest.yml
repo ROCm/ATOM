@@ -88,13 +88,7 @@ jobs:
 
       - name: SKILL.md stays inside its 505-line budget
         run: |
-          # 500 -> 505 once, for the Coverage line and the card format it belongs to.
-          # SKILL.md's own rule is that raising this is a decision to make the file less
-          # likely to be read in full, to be made in a commit that says why: the card had
-          # no way to say a diff is too large for one pass to cover, so five findings on a
-          # 16,000-line PR read exactly like five on a 400-line one. Two lines were
-          # compressed first; this is the remainder. The budget still binds -- it is not a
-          # number that moves whenever something new wants in.
+          # Raising this budget is a decision, made in a commit that says why.
           n=$(wc -l < .claude/skills/review-pr/SKILL.md)
           echo "SKILL.md is $n lines"
           [ "$n" -le 505 ] || { echo "::error::SKILL.md is $n lines, budget is 505"; exit 1; }
@@ -106,17 +100,13 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: bash .claude/skills/review-pr/preflight.sh --runtime
 
-      # Every model-written field reaches a body as a code span; GitHub's own renderer
-      # (gh api markdown: render-only, nothing is posted) shows the corpus links nothing.
-      # REVIEW_PR_RENDER_REQUIRED keeps the test from skipping here.
-      - name: GitHub renders every model field as plain text
-        env:
-          GH_TOKEN: ${{ github.token }}
-          REVIEW_PR_RENDER_REQUIRED: "1"
-        run: python3 -m pytest -q .claude/skills/review-pr/_panel_test.py -k github_renders
-
       - name: run_one.sh guards hold
         run: bash .claude/skills/review-pr/selftest.sh
 
+      # GH_TOKEN and REVIEW_PR_RENDER_REQUIRED: _panel_test.py's github_renders case asks
+      # GitHub's renderer (gh api markdown, nothing posted) and does not skip here.
       - name: Unit tests
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REVIEW_PR_RENDER_REQUIRED: "1"
         run: python3 -m pytest .claude/skills/review-pr/*_test.py .claude/skills/validate-atom-pr/tests/ -v

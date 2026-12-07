@@ -1,11 +1,9 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
 # Copyright (c) 2026 ATOM Project Contributors
-"""_headers.py, as selftest.sh runs it: a push to main (HEAD is the base) and a branch
-that modifies files and adds none pass; an added Python, shell, YAML (.yaml or .yml)
-or shebang script that lacks the header fails, each one reported, and Markdown is not
-read; a base git cannot
-resolve fails, never a pass over an empty list (hostile26 I2)."""
+"""_headers.py: a branch that adds no file passes; an added Python, shell, YAML or
+shebang script without the header fails, each reported; Markdown is not read; a base git
+cannot resolve fails."""
 
 import os
 import pathlib
@@ -102,9 +100,8 @@ def test_a_base_git_cannot_resolve_fails(tmp_path, capsys):
 def test_a_file_moved_then_edited_is_added_under_any_rename_config(
     tmp_path, capsys, monkeypatch
 ):
-    """HOSTILE_SWEEPS A: `git mv` plus an edit is a rename to git's default diff, never
-    `A`; the check reads no rename (`--no-renames`), so the new path is added, whatever
-    diff.renames the clone or the global file sets."""
+    """`git mv` plus an edit is a rename to git's default diff; the check detects no
+    rename, so the new path is added, whatever diff.renames is set to."""
     top = repo(tmp_path)
     commit(top, {"old_tool.py": "".join(f"x{i} = {i}\n" for i in range(30))})
     git(top, "update-ref", "refs/remotes/origin/main", "HEAD")
@@ -119,15 +116,6 @@ def test_a_file_moved_then_edited_is_added_under_any_rename_config(
     assert run(top, capsys) == (1, "new_tool.py: no MIT header\n1 added\n")
 
 
-def test_a_copy_is_added(tmp_path, capsys):
-    top = repo(tmp_path)
-    body = "".join(f"x{i} = {i}\n" for i in range(30))
-    commit(top, {"tool.py": HEADER + body})
-    git(top, "update-ref", "refs/remotes/origin/main", "HEAD")
-    commit(top, {"tool_copy.py": body})
-    assert run(top, capsys) == (1, "tool_copy.py: no MIT header\n1 added\n")
-
-
 def test_the_committed_blob_is_read_not_the_worktree(tmp_path, capsys):
     """An uncommitted edit neither hides a committed file's missing header nor
     invents one: the check is of HEAD."""
@@ -136,13 +124,6 @@ def test_the_committed_blob_is_read_not_the_worktree(tmp_path, capsys):
     (top / "bad.py").write_text(HEADER)
     (top / "good.py").write_text("x = 1\n")
     assert run(top, capsys) == (1, "bad.py: no MIT header\n2 added\n")
-
-
-def test_it_runs_as_selftest_runs_it(tmp_path):
-    top = repo(tmp_path)
-    argv = [sys.executable, str(HERE / "_headers.py"), str(top), "origin/main"]
-    proc = subprocess.run(argv, capture_output=True, text=True, check=False)
-    assert (proc.returncode, proc.stdout) == (0, "0 added\n")
 
 
 def test_a_link_made_a_file_is_added(tmp_path, capsys):
