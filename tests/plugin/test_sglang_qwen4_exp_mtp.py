@@ -1,6 +1,7 @@
 """SGLang-ATOM Flash MTP wiring: draft rewrite, HC flatten, QSA pool mapping."""
 
-from types import SimpleNamespace
+import sys
+from types import ModuleType, SimpleNamespace
 
 import pytest
 import torch
@@ -22,11 +23,15 @@ from atom.plugin.sglang.patches.qwen4_exp_recognition_patch import (
 from atom.plugin.sglang.patches.qwen4_exp_rocm_patch import (
     _hip_topk1_tree_builder,
     _hip_verify_tree_greedy,
+    bf16_config_avoiding_gfx950_hipblaslt,
     note_qwen4_exp_from_identity,
 )
 from atom.plugin.sglang.qwen4_exp_bridge import (
     _query_start_loc,
+    advance_draft_decode_mrope,
     bind_qsa_caches,
+    prepare_qwen4_exp_decode_graph_metadata,
+    stage_draft_graph_mrope,
 )
 
 
@@ -254,6 +259,27 @@ def test_bind_qsa_caches_uses_explicit_layer_mapping(model_type, pool_layer):
     assert model._atom_qwen4_exp_qsa_bound is True
 
 
+def test_qsa_side_caches_include_kv_padding_page():
+    layer = _QsaLayer(layer_num=48)
+    model = SimpleNamespace(
+        modules=lambda: [layer], parameters=lambda: iter([torch.zeros(1)])
+    )
+    pool = _Pool(layers=1)
+    pool._bufs[0] = (torch.zeros(128, 2, 4), torch.zeros(128, 2, 4))
+    fb = SimpleNamespace(token_to_kv_pool=pool, page_size=64)
+    config = SimpleNamespace(
+        hf_config=SimpleNamespace(
+            model_type="qwen4_exp_mtp", indexer_compress_ratio=4, indexer_head_dim=8
+        )
+    )
+    bind_qsa_caches(model, fb, config)
+    k, v, raw, compressed = layer.bound
+    assert k.shape[0] == v.shape[0] == raw.shape[0] == compressed.shape[0] == 2
+    # The last physical page remains addressable despite pool.size == 64.
+    raw[1].fill_(7)
+    assert raw[1].min() == 7
+
+
 def test_target_qsa_missing_layer_does_not_fall_back_to_zero():
     layer = _QsaLayer(layer_num=48)
     model = SimpleNamespace(
@@ -349,6 +375,72 @@ def test_qwen4_exp_identity_arms_hip_divert_without_is_qwen_qsa():
     note_qwen4_exp_from_identity("", "qwen4_exp")
     assert rocm_patch._qwen4_exp_hip is True
     rocm_patch._qwen4_exp_hip = False
+
+
+def test_qwen4_gfx950_bf16_hipblaslt_falls_back_to_torch():
+    tuned = {"libtype": "hipblaslt", "solidx": 21738, "kernelName": ""}
+    replaced = bf16_config_avoiding_gfx950_hipblaslt(tuned, qwen4=True, gfx="gfx950")
+    assert replaced == {"libtype": "torch", "solidx": 0, "kernelName": ""}
+    assert tuned["libtype"] == "hipblaslt"
+    assert (
+        bf16_config_avoiding_gfx950_hipblaslt(tuned, qwen4=False, gfx="gfx950") is tuned
+    )
+    assert (
+        bf16_config_avoiding_gfx950_hipblaslt(tuned, qwen4=True, gfx="gfx942") is tuned
+    )
+    flydsl = {"libtype": "flydsl", "solidx": 0}
+    assert (
+        bf16_config_avoiding_gfx950_hipblaslt(flydsl, qwen4=True, gfx="gfx950")
+        is flydsl
+    )
+
+
+def test_qwen4_gfx950_bf16_bypass_reads_the_gpu_arch_once(monkeypatch):
+    """The installed config hook runs on every BF16 GEMM. It queries the device
+    properties once per process and still rewrites each hipBLASLt row."""
+    arch = {"name": "gfx950:sramecc+:xnack-"}
+    queries = []
+
+    def device_properties(index):
+        queries.append(index)
+        return SimpleNamespace(gcnArchName=arch["name"])
+
+    tuned = {"libtype": "hipblaslt", "solidx": 21738, "kernelName": ""}
+    tuned_gemm = SimpleNamespace(get_GEMM_A16W16_config=lambda **kwargs: tuned)
+    fake_aiter = ModuleType("aiter")
+    fake_aiter.tuned_gemm = tuned_gemm
+    monkeypatch.setitem(sys.modules, "aiter", fake_aiter)
+    monkeypatch.setattr(torch.version, "hip", "7.2", raising=False)
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(torch.cuda, "get_device_properties", device_properties)
+    monkeypatch.setattr(rocm_patch, "_qwen4_exp_hip", True)
+    rocm_patch._live_gfx.cache_clear()
+    try:
+        rocm_patch._install_gfx950_bf16_hipblaslt_bypass()
+        lookup = tuned_gemm.get_GEMM_A16W16_config
+        for _ in range(5):
+            assert lookup(M=1056, N=324, K=10240) == {
+                "libtype": "torch",
+                "solidx": 0,
+                "kernelName": "",
+            }
+        assert queries == [0]
+        assert tuned["libtype"] == "hipblaslt"
+
+        # Other models keep their hipBLASLt rows; no further device query.
+        monkeypatch.setattr(rocm_patch, "_qwen4_exp_hip", False)
+        assert lookup(M=1056, N=324, K=10240) is tuned
+        assert queries == [0]
+
+        # A gfx942 process (fresh cache) keeps the row.
+        monkeypatch.setattr(rocm_patch, "_qwen4_exp_hip", True)
+        arch["name"] = "gfx942:sramecc+:xnack-"
+        rocm_patch._live_gfx.cache_clear()
+        assert lookup(M=1056, N=324, K=10240) is tuned
+        assert lookup(M=2112, N=513, K=2560) is tuned
+        assert queries == [0, 0]
+    finally:
+        rocm_patch._live_gfx.cache_clear()
 
 
 def test_hip_topk1_tree_build_uses_triton_only_for_qwen4_exp():
@@ -462,3 +554,141 @@ def test_stacked_loader_sees_only_the_routed_ep_range():
     assert experts.expert_map is fused_map
     assert experts.expert_map.shape[0] == num_routed + 2
     assert int(experts.expert_map[-2]) == local_num
+
+
+def test_draft_graph_mrope_broadcasts_text_positions_and_zeroes_padding():
+    """SGLang computed no mRoPE: stage the 1-D positions on all three rows."""
+    buf = torch.full((3, 6), 99, dtype=torch.int64)
+    batch = SimpleNamespace(
+        mrope_positions=None, positions=torch.tensor([64, 7, 300], dtype=torch.int64)
+    )
+    stage_draft_graph_mrope(buf, batch)
+    assert buf[:, :3].tolist() == [[64, 7, 300]] * 3
+    assert buf[:, 3:].eq(0).all()
+
+
+def test_draft_graph_mrope_keeps_multimodal_offsets():
+    """Live rows carry the image delta; staging must not rebuild them from positions."""
+    buf = torch.full((3, 4), 99, dtype=torch.int64)
+    live = torch.tensor([[10, 11], [12, 13], [14, 15]], dtype=torch.int64)
+    batch = SimpleNamespace(
+        mrope_positions=live, positions=torch.tensor([500, 501], dtype=torch.int64)
+    )
+    stage_draft_graph_mrope(buf, batch)
+    assert torch.equal(buf[:, :2], live)
+    assert buf[:, 2:].eq(0).all()
+
+
+def test_draft_decode_mrope_tracks_positions_across_steps():
+    """EAGLE draft_forward: forward, then positions.add_(1); mRoPE must follow."""
+    positions = torch.tensor([64, 7], dtype=torch.int64)
+    delta = torch.tensor([-1000, 0], dtype=torch.int64)
+    batch = SimpleNamespace(
+        positions=positions,
+        mrope_positions=(positions + delta).unsqueeze(0).repeat(3, 1),
+    )
+    for _ in range(3):
+        assert torch.equal(batch.mrope_positions - batch.positions, delta.expand(3, -1))
+        advance_draft_decode_mrope(batch)
+        batch.positions.add_(1)
+    advance_draft_decode_mrope(SimpleNamespace(mrope_positions=None))
+
+
+class EagleDraftInput:
+    pass
+
+
+class _DecodeMode:
+    @staticmethod
+    def is_decode_or_idle():
+        return True
+
+    @staticmethod
+    def is_target_verify():
+        return False
+
+
+def test_draft_decode_hook_never_builds_target_graph_metadata():
+    """Flash draft decode batches stop before the target's _DECODE_GRAPH fill."""
+    flash = SimpleNamespace(hf_config=SimpleNamespace(model_type="qwen4_exp_text"))
+    draft = SimpleNamespace(forward_mode=_DecodeMode(), spec_info=EagleDraftInput())
+    assert prepare_qwen4_exp_decode_graph_metadata(draft, atom_config=flash) is not None
+
+
+def test_draft_decode_hook_ignores_other_models():
+    """Another EAGLE drafter on the ATOM backend keeps its normal metadata path."""
+    other = SimpleNamespace(
+        hf_config=SimpleNamespace(model_type="qwen3_5_moe", architectures=["X"])
+    )
+    draft = SimpleNamespace(forward_mode=_DecodeMode(), spec_info=EagleDraftInput())
+    assert prepare_qwen4_exp_decode_graph_metadata(draft, atom_config=other) is None
+
+
+def test_draft_qsa_covers_the_graph_bucket_without_a_request_limit(monkeypatch):
+    """No --max-running-requests: the 32-row default must grow to the capture bucket."""
+    from atom.plugin.sglang import qwen4_exp_bridge as bridge
+
+    args = SimpleNamespace(
+        max_running_requests=None,
+        cuda_graph_config=SimpleNamespace(decode=SimpleNamespace(bs=[1, 8, 64])),
+    )
+    seen = {}
+    monkeypatch.setattr(bridge, "_server_args", lambda: args)
+    monkeypatch.setattr(bridge, "_get_qsa_graph_max_tokens_per_req", lambda: 5)
+    monkeypatch.setattr(
+        bridge,
+        "_DRAFT_QSA",
+        SimpleNamespace(allocate_once=lambda **kw: seen.update(kw)),
+    )
+    bridge._ensure_draft_qsa(torch.device("cpu"), block_size=64, ctx_len=8192)
+    assert seen["max_bs"] == 64
+    assert seen["max_tokens"] == 64 * 5
+
+
+@pytest.mark.parametrize(
+    "mode, native_qsa, built",
+    [
+        # Target prefill and, on the draft runner, the draft prefill.
+        ("EXTEND", True, []),
+        ("MIXED", True, []),
+        ("TARGET_VERIFY", True, []),
+        ("DRAFT_EXTEND_V2", True, []),
+        ("DECODE", True, ["decode", "fixup"]),
+        ("EXTEND", False, ["extend", "fixup"]),
+    ],
+    ids=["extend", "mixed", "verify", "draft-extend-v2", "decode", "not-qsa"],
+)
+def test_native_qsa_extend_builds_no_flashinfer_tables(
+    monkeypatch, mode, native_qsa, built
+):
+    """QSA reads none of the MHA tables; building them costs a host sync."""
+    from sglang.srt.model_executor.forward_batch_info import ForwardMode
+
+    from atom.plugin.sglang.attention_backend.full_attention.full_attention_backend import (
+        ATOMAttnBackendForSgl,
+    )
+
+    calls = []
+    for name, tag in (
+        ("_init_forward_metadata_decode", "decode"),
+        ("_init_forward_metadata_extend", "extend"),
+        ("_fixup_page_table", "fixup"),
+    ):
+        monkeypatch.setattr(
+            ATOMAttnBackendForSgl,
+            name,
+            lambda self, forward_batch, tag=tag: calls.append(tag),
+        )
+    backend = ATOMAttnBackendForSgl.__new__(ATOMAttnBackendForSgl)
+    backend._atom_native_qsa = native_qsa
+    backend.use_mla = False
+    backend.forward_metadata = None
+
+    backend.init_forward_metadata(
+        SimpleNamespace(forward_mode=ForwardMode[mode], batch_size=2, spec_info=None)
+    )
+
+    assert calls == built
+    if not built:
+        assert backend.forward_metadata.kv_indices is None
+        assert backend.forward_metadata.kv_indptr is None

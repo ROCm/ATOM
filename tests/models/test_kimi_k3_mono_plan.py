@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026 ATOM Project Contributors
 """The K3 mono decode's plain-Python decisions: the TP shard, the AttnRes block
 bookkeeping, and which steps the kernels are allowed to serve.
 
@@ -12,6 +13,7 @@ from types import SimpleNamespace
 
 import pytest
 import torch
+from conftest import gpu_stack_import
 
 from atom.models.kimi_k3.mono.config import (
     ATTN_RES_BLOCK,
@@ -22,7 +24,6 @@ from atom.models.kimi_k3.mono.config import (
     SUPPORTED_TP,
     Dims,
     layer_block,
-    num_blocks,
 )
 from atom.mono.plan.shard import shard_refusal
 
@@ -45,7 +46,7 @@ def test_tp8_shard_matches_the_kernel_constants():
 
 
 def test_tp8_moe_widths_match_the_kernel_constants():
-    moe = pytest.importorskip("atom.models.kimi_k3.mono.kernels.stages.moe")
+    moe = gpu_stack_import("atom.models.kimi_k3.mono.kernels.stages.moe")
     d = Dims(8)
     assert (d.inter, d.sh_inter, d.up_n) == (moe.RI, moe.SI, moe.UP_N)
 
@@ -69,11 +70,10 @@ def test_attn_res_block_bookkeeping():
     assert layer_block(ATTN_RES_BLOCK) == (1, 1)
     assert layer_block(ATTN_RES_BLOCK + 1) == (2, -1)
     assert layer_block(LAYERS - 1) == (8, -1)
-    assert num_blocks(LAYERS) == 8
     # every write lands in a distinct slot inside the buffer
     writes = [w for _, w in map(layer_block, range(LAYERS)) if w >= 0]
     assert writes == sorted(set(writes))
-    assert max(writes) < num_blocks(LAYERS)
+    assert max(writes) == 7
 
 
 def _metadata(**over):
@@ -87,6 +87,7 @@ def _metadata(**over):
         "spec_state_indices_tensor": torch.zeros(2, 4, dtype=torch.int32),
         "num_accepted_tokens": torch.ones(2, dtype=torch.int32),
         "replayssm": False,
+        "has_state_fork": False,
     }
     base.update(over)
     return SimpleNamespace(**base)
@@ -101,20 +102,122 @@ def test_step_rows_accepts_a_uniform_spec_verify():
 @pytest.mark.parametrize(
     "over",
     [
-        {"spec_sequence_masks": None},  # not a spec step
+        {"spec_sequence_masks": None},  # spec decodes in a plain step
         {"num_prefills": 1},  # a prefill in the batch
         {"num_decodes": 1},  # a plain decode mixed in
         {"num_spec_decodes": 0},
-        {"replayssm": True},  # only column 0 of the slot table is live
         {"num_accepted_tokens": None},
         {"num_actual_tokens": 7},  # disagrees with the rows
         {"spec_state_indices_tensor": torch.zeros(2, 4, dtype=torch.int64)},
+        {"has_state_fork": True},  # K1 has no read-side slot index
     ],
 )
 def test_step_rows_refuses_every_other_shape(over):
     from atom.models.kimi_k3.mono.plan import step_rows
 
     assert step_rows(_metadata(**over), 8) is None
+
+
+def _plain_metadata(requests=3, **over):
+    """A KDA metadata of a plain decode: one token a request, no speculation."""
+    base = {
+        "spec_sequence_masks": None,
+        "num_prefills": 0,
+        "num_decodes": requests,
+        "num_spec_decodes": 0,
+        "num_actual_tokens": requests,
+        "non_spec_state_indices_tensor": torch.arange(requests, dtype=torch.int32),
+        "has_state_fork": False,
+    }
+    base.update(over)
+    return SimpleNamespace(**base)
+
+
+def test_step_rows_accepts_a_plain_decode_as_one_token_a_request():
+    from atom.models.kimi_k3.mono.plan import step_rows
+
+    assert step_rows(_plain_metadata(), 3) == 1
+
+
+@pytest.mark.parametrize(
+    "over",
+    [
+        {"num_prefills": 1},  # a prefill in the batch
+        {"num_decodes": 0},
+        {"num_decodes": 2},  # disagrees with the rows
+        {"num_actual_tokens": 4},  # disagrees with the rows
+        {"non_spec_state_indices_tensor": None},
+        {"non_spec_state_indices_tensor": torch.arange(3, dtype=torch.int64)},
+        # a strided slot table: K1 reads it at a stride of one
+        {"non_spec_state_indices_tensor": torch.arange(6, dtype=torch.int32)[::2]},
+        {"has_state_fork": True},
+    ],
+)
+def test_step_rows_refuses_every_other_plain_shape(over):
+    from atom.models.kimi_k3.mono.plan import step_rows
+
+    assert step_rows(_plain_metadata(**over), 3) is None
+
+
+def test_step_rows_refuses_a_plain_decode_wider_than_the_buffers():
+    from atom.models.kimi_k3.mono.plan import step_rows
+
+    rows = MAX_ROWS + 1
+    assert step_rows(_plain_metadata(requests=rows), rows) is None
+
+
+@pytest.mark.parametrize(
+    ("rows", "served"),
+    [
+        (9, True),
+        (16, True),
+        (24, True),
+        (40, True),
+        (56, True),
+        (64, True),
+        (65, False),
+    ],
+)
+def test_past_one_token_group_a_plain_decode_is_served_to_the_buffers(rows, served):
+    """Past 16 rows the kernels run 16-row token groups and a partial last one
+    (``kda.group_rows``): every width up to the buffers has a build, 24 / 40 /
+    56 (a DSpark verify of 3 / 5 / 7 requests) as much as 32 / 48 / 64."""
+    from atom.models.kimi_k3.mono.plan import step_rows
+
+    assert (step_rows(_plain_metadata(requests=rows), rows) == 1) is served
+
+
+@pytest.mark.parametrize(
+    ("rows", "groups"), [(24, [16, 8]), (40, [16, 16, 8]), (64, [16] * 4), (8, [8])]
+)
+def test_a_wide_step_s_last_token_group_takes_the_rest(rows, groups):
+    from atom.models.kimi_k3.mono.config import group_rows
+    from atom.models.kimi_k3.mono.config import groups as n_groups
+
+    assert [group_rows(rows, g) for g in range(n_groups(rows))] == groups
+
+
+def test_a_plain_decode_reads_and_writes_each_request_s_one_slot():
+    from atom.models.kimi_k3.mono.plan import state_slots
+
+    metadata = _plain_metadata(
+        non_spec_state_indices_tensor=torch.tensor([5, 0, 9], dtype=torch.int32)
+    )
+    ones = torch.ones(MAX_ROWS, dtype=torch.int32)
+    slots, accepted = state_slots(metadata, ones)
+    # K1 resumes from slots[r][accepted - 1] and writes token 0 to slots[r][0]
+    assert slots.tolist() == [[5], [0], [9]]
+    assert slots.stride(0) == 1
+    assert accepted is ones
+
+
+def test_a_spec_verify_reads_the_spec_slot_table():
+    from atom.models.kimi_k3.mono.plan import state_slots
+
+    metadata = _metadata()
+    slots, accepted = state_slots(metadata, torch.ones(MAX_ROWS, dtype=torch.int32))
+    assert slots is metadata.spec_state_indices_tensor
+    assert accepted is metadata.num_accepted_tokens
 
 
 def test_step_rows_refuses_a_step_wider_than_the_buffers():
@@ -172,25 +275,6 @@ def test_the_row_cap_decides_which_uniform_steps_are_served(
         assert got is None and f"{rows} rows > the {cap}-row buffers" in why
 
 
-@pytest.mark.parametrize(
-    ("rows", "qlen"),
-    [(1, 1), (8, 8), (8, 2), (4, 4), (6, 3), (16, 8), (16, 16), (16, 1), (12, 4)],
-)
-def test_width_key_round_trips(rows, qlen):
-    from atom.models.kimi_k3.mono.plan import _width, width_key
-
-    assert _width(width_key(rows, qlen)) == (rows, qlen)
-
-
-def test_width_keys_stay_distinct_up_to_the_widest_cap():
-    from atom.models.kimi_k3.mono.config import MAX_QLEN, MAX_ROWS
-    from atom.models.kimi_k3.mono.plan import width_key
-
-    rows = MAX_ROWS
-    keys = {width_key(r, q) for r in range(1, rows + 1) for q in range(1, MAX_QLEN + 1)}
-    assert len(keys) == rows * MAX_QLEN
-
-
 def test_kda_head_count_is_the_model_s():
     assert KDA_HEADS % max(SUPPORTED_TP) == 0
 
@@ -208,7 +292,7 @@ BUILD_ROWS = (8, 16)
 def _single_pass_items(s: int) -> dict[str, int]:
     kda = pytest.importorskip("atom.models.kimi_k3.mono.kernels.attention.kda")
     back = pytest.importorskip("atom.models.kimi_k3.mono.kernels.attention.back")
-    moe = pytest.importorskip("atom.models.kimi_k3.mono.kernels.stages.moe")
+    moe = gpu_stack_import("atom.models.kimi_k3.mono.kernels.stages.moe")
     ns = ATTN_RES_BLOCK + 1  # the most sources an AttnRes seam ever mixes
     return {
         "kda.stage_mix mix": s * kda.QC,
@@ -278,3 +362,27 @@ def test_bind_moe_does_not_refuse_a_dual_stream_moe():
     with pytest.raises(Exception) as refusal:
         bind_moe(layer, 0, Dims(tp=8), rank=0)
     assert "dual-stream" not in str(refusal.value)
+
+
+def test_a_replay_buffer_too_long_for_the_lds_is_refused_by_name():
+    """K1 stages a task's ReplaySSM records in LDS (``kda_lds_words``): the
+    default cache_len fits; one long enough that the records pass the LDS is
+    a named refusal (``lds_refusal``), not a failed compile."""
+    pytest.importorskip("flydsl", reason="the K3 K1 kernel module needs FlyDSL")
+    from atom.models.kimi_k3.mono.kernels.attention import kda as k1
+
+    def key(cap, window):
+        return k1.KdaPreBuild(
+            tokens=64,
+            qlen=8,
+            nblocks=2,
+            delta=True,
+            state_len=10,
+            replay_cap=cap,
+            replay_window=window,
+        )
+
+    assert k1.lds_refusal(key(0, 0)) == ""
+    assert k1.lds_refusal(key(16, 8)) == ""
+    why = k1.lds_refusal(key(128, 8))
+    assert "ReplaySSM" in why and "cache_len 128" in why

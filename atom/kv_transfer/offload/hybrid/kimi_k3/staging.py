@@ -49,10 +49,11 @@ class StagedTransfer:
     * KV -- `connector.py` records the fence commit 7427e05e added to fix KV
       corruption on reload on the RPC thread and `synchronize()`s it through
       `save_ready_event` before handing the blocks over.
-    * State -- `state_tier.submit_store` needs no event: the PAGE units are
-      reserved out of the KV pool and engine-pinned for the whole transfer, so
-      nothing on the compute stream is writing them and the gather reads them
-      where they sit.
+    * State -- the PAGE units are reserved out of the KV pool and
+      engine-pinned for the whole transfer, so nothing writes them after the
+      copy that filled them; `connector._start_state_stores` records an event
+      behind that copy and `state_tier._do_store` synchronizes it before the
+      gather.
 
     Do not delete the KV `save_ready_event` believing this class covers it:
     without it the gather reads the staging entry's previous occupant, which is
@@ -150,8 +151,8 @@ class StagedTransfer:
         nothing about the *producer* side -- this gather runs on a private
         stream and does not wait for the forward that wrote the entry. Keeping
         the source quiescent is the caller's job (KV via `save_ready_event`,
-        state via reserved-and-pinned units in `state_tier.submit_store`); see
-        the class docstring.
+        state via pinned units and the `ready_event` `state_tier._do_store`
+        waits on); see the class docstring.
         """
         from atom.kv_transfer.offload.dense.triton_kv_staging import (
             fused_pack_chunk_major,
@@ -164,6 +165,16 @@ class StagedTransfer:
             dst,
             lambda buf: fused_pack_chunk_major(segments, seg_bytes, [1], [0], buf),
         )
+
+    def pack_units(self, backend, unit_ids, dst: Any) -> None:
+        """`backend`'s PAGE units `unit_ids` into `dst`: by segment addresses
+        where the backend gives them, else by unit views."""
+        segments = getattr(backend, "page_unit_segments", None)
+        if callable(segments):
+            ptrs, sizes = segments(unit_ids)
+            self.pack_segments(ptrs, sizes, dst)
+        else:
+            self.pack(backend.page_unit_views(unit_ids), dst)
 
     def pack_segments(self, ptrs, sizes, dst: Any) -> None:
         """`pack` for segments given as raw device addresses and byte sizes.
@@ -186,7 +197,10 @@ class StagedTransfer:
         if prepared is None:
             if len(gathers) >= 4:
                 gathers.pop(next(iter(gathers)))
-            with self._device_ctx():
+            state = self.thread_state()
+            # Allocated on the stream that reads it: storage freed on another
+            # stream, whose kernels may still write it, is never handed here.
+            with self._device_ctx(), state.stream_ctx(state.pack_stream):
                 prepared = gathers[key] = prepare_segment_gather(sizes, self.device)
         self._gather(
             prepared.nbytes,

@@ -1,4 +1,6 @@
 # SPDX-License-Identifier: MIT
+# Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026 ATOM Project Contributors
 """The broken-out attention region reads the step the cache holds now.
 
 A capture binds this call's arguments once, when the graph is recorded, and
@@ -26,12 +28,13 @@ from contextlib import suppress
 from types import SimpleNamespace
 
 import pytest
+from conftest import require_gpu_stack
 
 
 def test_core_attention_has_no_step_substitution():
     """`atom/models/deepseek_v41/attention.py` is untouched by this PR, so the
     substitution cannot be reintroduced there without this going red."""
-    pytest.importorskip("aiter", reason="the V4.1 attention module reaches AITER")
+    require_gpu_stack("aiter", reason="the V4.1 attention module reaches AITER")
     import pathlib
 
     import atom.models.deepseek_v41.attention as core_attention
@@ -58,7 +61,8 @@ def test_the_plugin_region_reads_the_live_step():
         _fork_select=lambda *a, **k: None,
         wq_b=lambda *a, **k: SimpleNamespace(unflatten=lambda *_: None),
     )
-    frozen, live = SimpleNamespace(width=8), SimpleNamespace(width=4)
+    frozen = SimpleNamespace(running_tokens=8)
+    live = SimpleNamespace(running_tokens=4)
     cache = SimpleNamespace(current_step=live)
     # Suppressed rather than required: what is pinned is which step reached
     # the first use, not that the stubbed tensors eventually fail.
@@ -86,7 +90,7 @@ def test_the_plugin_falls_back_when_no_pool_is_bound_yet():
         _fork_select=lambda *a, **k: None,
         wq_b=lambda *a, **k: SimpleNamespace(unflatten=lambda *_: None),
     )
-    given = SimpleNamespace(width=8)
+    given = SimpleNamespace(running_tokens=8)
     with suppress(Exception):
         mod._attend_block(stub, None, None, None, SimpleNamespace(), given, None, None)
     assert seen and seen[0] is given

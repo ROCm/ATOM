@@ -16,7 +16,7 @@ from torch.nn.modules.module import register_module_module_registration_hook
 from transformers import PretrainedConfig
 from typing_extensions import overload
 
-from atom.model_loader.weight_utils import local_model_dir
+from atom.model_loader.weight_utils import local_model_dir, safetensors_weight_map
 
 T = TypeVar("T")
 logger = logging.getLogger(__name__)
@@ -134,6 +134,23 @@ def make_layers(
         + [PPMissingLayer() for _ in range(end_layer, num_hidden_layers)]
     )
     return start_layer, end_layer, modules
+
+
+def pp_holds_embedding(atom_config) -> bool:
+    """Whether this PP stage builds the token embedding: the first stage embeds
+    the prompt, and the last holds a copy for a drafter that shares it. A P/D
+    producer's drafter only writes context K/V (`Drafter.context_kv_only`)."""
+    from aiter.dist.parallel_state import get_pp_group
+
+    from atom.kv_transfer.disaggregation import kv_config_has_producer
+    from atom.models.registry import serves_pp_speculation
+
+    pp = get_pp_group()
+    return pp.is_first_rank or (
+        pp.is_last_rank
+        and serves_pp_speculation(atom_config)
+        and not kv_config_has_producer(atom_config.kv_transfer_config)
+    )
 
 
 # NOTE: don't use lru_cache here because it can prevent garbage collection
@@ -259,60 +276,37 @@ def ckpt_has_tensor_suffix(model_path: str, suffix: str) -> bool:
     actually quantized on disk: when the HF quantization_config's exclude list
     is incomplete, falling back to the global quant spec creates an
     uninitialized weight_scale that silently corrupts inference. Checking the
-    safetensors index for a sibling ``*.weight_scale`` is the only reliable
-    signal.
+    checkpoint's tensor names (`safetensors_weight_map`) for a sibling
+    ``*.weight_scale`` is the only reliable signal.
     """
-    import glob
-    import json
-    import os
-
     # A hub id has a directory; it is in the hub cache, not at the id. Probing
     # the id itself answers "no suffix" for every remote checkpoint, and this
     # answer picks parameter dtypes.
-    model_path = local_model_dir(model_path)
-    if not model_path or not os.path.isdir(model_path):
+    model_dir = local_model_dir(model_path)
+    if not model_dir or not os.path.isdir(model_dir):
         logger.warning(
             "ckpt_has_tensor_suffix: model_path %r is not a directory; "
             "assuming suffix %r is absent",
-            model_path,
+            model_dir,
             suffix,
         )
         return False
+    names = _ckpt_tensor_names(model_dir, "ckpt_has_tensor_suffix")
+    return any(k.endswith(suffix) for k in names)
 
-    index_files = glob.glob(os.path.join(model_path, "*.safetensors.index.json"))
-    if index_files:
-        try:
-            with open(index_files[0]) as f:
-                weight_map = json.load(f)["weight_map"]
-        except (OSError, json.JSONDecodeError, KeyError) as e:
-            logger.warning(
-                "ckpt_has_tensor_suffix: failed to read %s (%s); "
-                "assuming suffix %r is absent",
-                index_files[0],
-                e,
-                suffix,
-            )
-            return False
-        return any(k.endswith(suffix) for k in weight_map)
 
-    safetensors_files = glob.glob(os.path.join(model_path, "*.safetensors"))
-    if safetensors_files:
-        try:
-            from safetensors import safe_open
-
-            with safe_open(safetensors_files[0], framework="pt") as sf:
-                return any(k.endswith(suffix) for k in sf.keys())  # noqa: SIM118
-        except Exception as e:  # noqa: BLE001 -- a probe: unreadable means "no"
-            logger.warning(
-                "ckpt_has_tensor_suffix: failed to read %s (%s); "
-                "assuming suffix %r is absent",
-                safetensors_files[0],
-                e,
-                suffix,
-            )
-            return False
-
-    return False
+def _ckpt_tensor_names(model_dir: str, caller: str) -> list[str]:
+    """Every tensor name of the checkpoint in `model_dir`
+    (`safetensors_weight_map`: the shard index, else every shard's header),
+    or none, logged, when it cannot be read: these are probes."""
+    try:
+        return list(safetensors_weight_map(model_dir))
+    # A missing or empty checkpoint, an unreadable file (`OSError`); a corrupt
+    # index or shard header (`ValueError`); an index without ``weight_map`` or
+    # not an object.
+    except (OSError, ValueError, KeyError, TypeError) as e:
+        logger.warning("%s: failed to read %s (%s)", caller, model_dir, e)
+        return []
 
 
 def ckpt_shared_expert_count(model_path: str | None) -> int:
@@ -330,9 +324,6 @@ def ckpt_shared_expert_count(model_path: str | None) -> int:
     config doesn't carry it. Non-local paths or unreadable indexes return 0
     (leaving the field unset, safer than fabricating one).
     """
-    import glob
-    import json
-    import os
     import re
 
     # Same reason as `ckpt_has_tensor_suffix`: a hub id is not where its files
@@ -342,28 +333,7 @@ def ckpt_shared_expert_count(model_path: str | None) -> int:
     if not model_path or not os.path.isdir(model_path):
         return 0
 
-    keys: list[str] | None = None
-    index_files = glob.glob(os.path.join(model_path, "*.safetensors.index.json"))
-    if index_files:
-        try:
-            with open(index_files[0]) as f:
-                keys = list(json.load(f)["weight_map"].keys())
-        except (OSError, json.JSONDecodeError, KeyError):
-            return 0
-    else:
-        safetensors_files = glob.glob(os.path.join(model_path, "*.safetensors"))
-        if safetensors_files:
-            try:
-                from safetensors import safe_open
-
-                with safe_open(safetensors_files[0], framework="pt") as sf:
-                    keys = list(sf.keys())
-            except Exception:  # noqa: BLE001 -- a probe: unreadable means "no"
-                return 0
-
-    if not keys:
-        return 0
-
+    keys = _ckpt_tensor_names(model_path, "ckpt_shared_expert_count")
     shared_keys = [k for k in keys if "shared_expert" in k]
     if not shared_keys:
         return 0

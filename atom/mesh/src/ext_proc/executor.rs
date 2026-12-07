@@ -217,14 +217,15 @@ impl PdExecutor {
                         ProcessingError::new(413, "body_too_large", "executor body limit exceeded")
                     })?;
             if parts.method != http::Method::POST
-                || parts.uri.path() != execution.path
+                || parts.uri.path_and_query().map(|v| v.as_str()).unwrap_or("") != execution.path
                 || blake3::hash(&body) != execution.body_hash
             {
                 return Err(ProcessingError::invalid(
                     "request does not match its execution lease",
                 ));
             }
-            let body = serde_json::from_slice(&body)?;
+            let mut body = serde_json::from_slice(&body)?;
+            crate::routers::ingress::drop_client_encode_output(&mut body);
             // Publish acceptance while holding the entry lock. Expiry and Drop
             // use the same lock, so they cannot observe a removed but unaccepted lease.
             match executor.pending.entry(id.clone()) {
@@ -249,6 +250,7 @@ impl PdExecutor {
                     &parts.headers,
                     body,
                     &execution.metadata,
+                    &execution.path,
                     execution.placement,
                 )
                 .await)

@@ -1,4 +1,6 @@
 # SPDX-License-Identifier: MIT
+# Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026 ATOM Project Contributors
 """DeepSeek-V4.1 decoder SWA bounded replay: a prefill computes only the rows
 anything after it reads.
 
@@ -82,6 +84,23 @@ def decoder_replay_unsupported(hf_config) -> str | None:
     return None
 
 
+def check_replay_taps(model, layer_ids) -> None:
+    """Refuse DSpark taps ``model``'s replay cannot serve, whichever
+    frontend arms them. A replay's taps hold the tail's rows
+    (`BatchStep.decoder_step`), which only the late layers run on: the
+    encoder runs every row, and the decoder's KV source runs outside its
+    module, where no capture hooks it."""
+    if not model.replay:
+        return
+    start = model.late.first
+    if min(layer_ids) < start:
+        raise ValueError(
+            f"DeepSeek-V4.1 DSpark taps {tuple(layer_ids)} under decoder SWA "
+            f"bounded replay must all be late layers >= {start}; turn the "
+            "replay off to tap earlier ones"
+        )
+
+
 def _gather_rows(rows, *tensors, dim=0):
     """`token_layout.gather_rows`: Triton-backed, imported here so this module
     imports without it."""
@@ -120,7 +139,7 @@ def replayable(forward, running_tokens: int) -> bool:
         step is not None
         and step.decoder is not None
         and not step.decode
-        and running_tokens == step.width
+        and running_tokens == step.running_tokens
     )
 
 
@@ -192,14 +211,20 @@ class QueryRows:
     ptr_rows: torch.Tensor
 
     def take(self, *tensors):
-        """``tensors`` ([1, rows, ...]) at the queries, in one launch."""
-        return _gather_rows(self.rows, *tensors, dim=1)
+        """``tensors`` ([1, rows, ...]) at the queries, in one launch; a None
+        (a BF16 Q's scale) stays None."""
+        taken = iter(
+            _gather_rows(self.rows, *(t for t in tensors if t is not None), dim=1)
+        )
+        return tuple(None if t is None else next(taken) for t in tensors)
 
-    def indices(self, cache, spec):
+    def indices(self, cache, spec, *, a8w4=False):
         """`cache.attention_indices` for the queries alone: built afresh, never
         the index group its step's other layers already built over every row."""
         prefix, pptr, extend, eptr = cache.attention_indices(
-            spec, replace(self.index, group_indices={})
+            spec,
+            replace(self.index, group_indices={}, a8w4_indptrs={}, window_rows=None),
+            a8w4=a8w4,
         )
         return prefix, pptr[self.ptr_rows], extend, eptr[self.ptr_rows]
 
@@ -208,7 +233,9 @@ class QueryRows:
 class ReplayPlan:
     """The decoder's rows of a replayed prefill, on the device at the
     addresses every step of its request bucket publishes (`TailLayout`).
-    ``tail``: their step."""
+    ``tail``: their step. ``filled_gpu`` / ``finishing_gpu``: [1] int32 on
+    the device, the real rows of the decoder's passes -- the tail's ``filled``
+    rows (layers 20-38), its finishing requests (layer 39's one row each)."""
 
     tail: BatchStep
     tail_rows: torch.Tensor
@@ -217,6 +244,8 @@ class ReplayPlan:
     query_ptrs: torch.Tensor
     last_rows: torch.Tensor
     filled: int
+    filled_gpu: torch.Tensor
+    finishing_gpu: torch.Tensor
 
     def queries(self) -> QueryRows:
         """Layer 39's queries. Built where they are read, so a recording reads

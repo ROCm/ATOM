@@ -3,7 +3,8 @@
 
 """ATOM tensor-parallel all_reduce layer.
 
-A thin wrapper over the aiter TP all_reduce that centralises the TBO-aware
+A thin wrapper over the aiter TP all_reduce -- and the fused all_reduce +
+RMSNorm (+ quant) the norms run -- that centralises the TBO-aware
 routing, so call sites (model AR points such as attention output-proj and MoE
 combine) don't each hand-roll an ``if tbo_aware: tbo_all_reduce else: plain``
 branch — nor even thread a ``tbo_aware`` flag through. Whether an all_reduce
@@ -39,6 +40,13 @@ def _tbo_aware_tp_reduce(tp_size: int) -> bool:
     )
 
 
+def _register_tbo_ops() -> None:
+    """Registers the TBO-aware ops (``torch.ops.aiter.tbo_*``). They live in
+    ``module_dispatch_ops``, which a model need not import: the model registry
+    imports a model's module only when it is built."""
+    from atom.model_ops import module_dispatch_ops  # noqa: F401
+
+
 def tensor_model_parallel_all_reduce(x: torch.Tensor) -> torch.Tensor:
     """TP all_reduce; routes through the TBO-aware custom op on the pure-TP+TBO
     path (decided internally via ``_tbo_aware_tp_reduce``), else a plain reduce.
@@ -52,7 +60,121 @@ def tensor_model_parallel_all_reduce(x: torch.Tensor) -> torch.Tensor:
     from aiter.dist.parallel_state import get_tp_group
 
     if _tbo_aware_tp_reduce(get_tp_group().world_size):
+        _register_tbo_ops()
         return torch.ops.aiter.tbo_all_reduce(x)
     from aiter.dist.communication_op import tensor_model_parallel_all_reduce as ar
 
     return ar(x)
+
+
+def tensor_model_parallel_fused_allreduce_rmsnorm(
+    x: torch.Tensor,
+    residual: torch.Tensor,
+    weight: torch.Tensor,
+    eps: float,
+    gemma_norm: bool = False,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """aiter's fused TP all_reduce + residual add + RMSNorm, ``(out,
+    residual_out)``; ``gemma_norm`` normalizes with ``x * (1 + w)``. Routed like
+    ``tensor_model_parallel_all_reduce``: on the pure-TP+TBO path through the
+    TBO-aware op, which on a split step hands the all_reduce to the comm stream
+    and runs the norm after it, and runs the fused kernel otherwise."""
+    from aiter.dist.parallel_state import get_tp_group
+
+    if _tbo_aware_tp_reduce(get_tp_group().world_size):
+        _register_tbo_ops()
+        return torch.ops.aiter.tbo_fused_allreduce_rmsnorm(
+            x, residual, weight, eps, gemma_norm
+        )
+    from aiter.dist.communication_op import (
+        tensor_model_parallel_fused_allreduce_rmsnorm as fused,
+    )
+
+    return fused(x, residual, weight, eps, gemma_norm=gemma_norm)
+
+
+def tensor_model_parallel_fused_allreduce_rmsnorm_quant(
+    x: torch.Tensor,
+    residual: torch.Tensor,
+    weight: torch.Tensor,
+    eps: float,
+    quant_type: str = "per_token",
+    group_size: int = 128,
+    emit_bf16: bool = False,
+    transpose_scale: bool = False,
+    gemma_norm: bool = False,
+    quant_dtype: torch.dtype | None = None,
+):
+    """aiter's fused TP all_reduce + residual add + RMSNorm + quant, ``(out,
+    residual_out, scale)``, plus the bf16 normed activation if ``emit_bf16``.
+    ``transpose_scale`` lays a per-group scale out column-major.
+    ``quant_dtype`` is aiter's element type of the quant: ``None`` keeps what
+    ``quant_type`` alone means there (FP8, or FP4 for ``"per_1x32"``), and
+    ``torch.float8_e4m3fn`` with ``"per_1x32"`` is MXFP8; it is passed on only
+    when set, so an aiter without the argument still takes the other quants.
+    Routed like ``tensor_model_parallel_fused_allreduce_rmsnorm`` for the FP8
+    quants a split step runs unfused, ``"per_token"`` and ``"per_group"`` with
+    no ``quant_dtype``; anything else keeps the fused kernel."""
+    from aiter.dist.parallel_state import get_tp_group
+
+    if (
+        quant_dtype is None
+        and quant_type in ("per_token", "per_group")
+        and _tbo_aware_tp_reduce(get_tp_group().world_size)
+    ):
+        _register_tbo_ops()
+        out, residual_out, scale, bf16 = (
+            torch.ops.aiter.tbo_fused_allreduce_rmsnorm_quant(
+                x,
+                residual,
+                weight,
+                eps,
+                quant_type,
+                group_size,
+                emit_bf16,
+                transpose_scale,
+                gemma_norm,
+            )
+        )
+        if emit_bf16:
+            return out, residual_out, scale, bf16
+        return out, residual_out, scale
+    from aiter.dist.communication_op import (
+        tensor_model_parallel_fused_allreduce_rmsnorm_quant as fused,
+    )
+
+    dtype_kw = {} if quant_dtype is None else {"quant_dtype": quant_dtype}
+    return fused(
+        x,
+        residual,
+        weight,
+        eps,
+        quant_type=quant_type,
+        group_size=group_size,
+        emit_bf16=emit_bf16,
+        transpose_scale=transpose_scale,
+        gemma_norm=gemma_norm,
+        **dtype_kw,
+    )
+
+
+def tensor_model_parallel_all_reduce_add(
+    x: torch.Tensor, y: torch.Tensor
+) -> torch.Tensor:
+    """All-reduce ``x + y`` across the TP group.
+
+    The result is the sum over ranks of each rank's ``x + y``, not
+    ``all_reduce(x) + y``. Requires aiter at or after ROCm/aiter#7499
+    (``06b7fd32``). aiter takes the gfx1250 HIP Lamport one-shot kernel where
+    the input fits and otherwise adds, then all-reduces. The TBO path stays
+    here, so it gets that materialized sum.
+    """
+    from aiter.dist.parallel_state import get_tp_group
+
+    if _tbo_aware_tp_reduce(get_tp_group().world_size):
+        return tensor_model_parallel_all_reduce(x + y)
+    from aiter.dist.communication_op import (
+        tensor_model_parallel_all_reduce_add as aiter_all_reduce_add,
+    )
+
+    return aiter_all_reduce_add(x, y)

@@ -1,8 +1,6 @@
 import functools
 import importlib
-import json
 import logging
-import os
 from collections.abc import Iterable
 
 import torch
@@ -33,6 +31,7 @@ from vllm.sequence import IntermediateTensors
 
 import atom  # noqa: F401
 from atom.model_ops.embed_head import empty_token_ids
+from atom.models.deepseek_v4_expert_dtype import pin_v4_expert_dtype
 from atom.plugin.config import (
     _generate_atom_config_from_vllm_config,
     generate_atom_config_for_plugin_mode,
@@ -48,11 +47,15 @@ logger = logging.getLogger("atom")
 _DEEPSEEK_MTP_ARCHES: set[str] = {
     "DeepSeekMTPModel",
     "DeepseekV32MTPModel",
+    # GLM-5.3-Flash's draft subclasses ATOM's DeepSeekMTP and keeps its
+    # forward contract (spec_step_idx in, (sample, recycle) hidden out).
+    "Glm5NextMTPModel",
 }
 _MTP_MASK_INPUT_ARCH: set[str] = {
     "DeepSeekMTPModel",
     "DeepseekV32MTPModel",
     "Glm4MoeMTPModel",
+    "Glm5NextMTPModel",
 }
 _MTP_DRAFT_MODEL_ARCHES: set[str] = {
     "DeepSeekMTPModel",
@@ -61,6 +64,7 @@ _MTP_DRAFT_MODEL_ARCHES: set[str] = {
     "DeepseekV4MTPModel",
     "Qwen3NextMTP",
     "Glm4MoeMTPModel",
+    "Glm5NextMTPModel",
 }
 _EAGLE3_DRAFT_ARCH_TO_ATOM_ARCH: dict[str, str] = {
     # vLLM/HF draft arch name: ATOM server-mode draft class
@@ -94,67 +98,11 @@ _DEEPSEEK_V41_ARCH = "DeepseekV41ForCausalLM"
 _DEEPSEEK_V41_ARCHES: set[str] = {_DEEPSEEK_V41_ARCH}
 
 
-def _probe_v4_routed_expert_dtype(model_path) -> str | None:
-    """Return ``"fp4"`` / ``"fp8"`` / ``None`` for a DeepSeek-V4 checkpoint's
-    routed-expert weights, read from the actual on-disk tensor dtype.
-
-    V4 stores routed experts (``ffn.experts.*.w{1,2,3}``) as either FP4 e2m1
-    (packed two-per-byte into (u)int8 + per_1x32 UE8M0 scale) or FP8 e4m3
-    (per-block 128x128). The checkpoint's global ``quantization_config`` only
-    describes the FP8 *projection* scheme, so the routed-expert dtype can only
-    be known by reading the weight tensor itself.
-    """
-    if not model_path or not os.path.isdir(model_path):
-        return None
-    idx_path = os.path.join(model_path, "model.safetensors.index.json")
-    if not os.path.isfile(idx_path):
-        return None
-    try:
-        with open(idx_path) as f:
-            wmap = json.load(f).get("weight_map", {})
-        probe = next(
-            (k for k in wmap if ".ffn.experts." in k and k.endswith(".w1.weight")),
-            None,
-        )
-        if probe is None:
-            return None
-        from safetensors import safe_open
-
-        with safe_open(os.path.join(model_path, wmap[probe]), framework="pt") as h:
-            dt = str(h.get_slice(probe).get_dtype()).upper()
-    except Exception:
-        return None
-    if dt in ("I8", "U8", "UINT8", "INT8"):
-        return "fp4"  # FP4 e2m1 packed two values per byte
-    if dt in ("F8_E4M3", "F8_E4M3FN", "F8_E4M3FNUZ"):
-        return "fp8"
-    return None
-
-
 def _maybe_set_v4_expert_dtype(atom_config, vllm_config) -> None:
-    """Pin DeepSeek-V4 ``hf_config.expert_dtype`` from the on-disk routed-expert
-    dtype so ``make_v4_quant_config`` selects the correct (FP4 vs FP8) spec.
-
-    Checkpoints like DeepSeek-V4-Flash ship FP4 routed experts + FP8
-    projections, but their global ``quantization_config`` only declares the FP8
-    scheme. The model's parser-based auto-detection therefore mis-classifies the
-    routed experts as FP8-block and dequantizes the FP4 expert weights wrongly,
-    producing garbage output. ``expert_dtype`` is the model's documented
-    override hook; we set it from the real on-disk dtype.
-    """
-    hf_config = getattr(atom_config, "hf_config", None)
-    if hf_config is None or getattr(hf_config, "expert_dtype", None):
-        return  # explicit config / prior setting wins
+    """Pin DeepSeek-V4 ``hf_config.expert_dtype`` from the routed-expert dtype
+    on disk of the checkpoint vLLM was given (`pin_v4_expert_dtype`)."""
     model_path = getattr(getattr(vllm_config, "model_config", None), "model", None)
-    dtype = _probe_v4_routed_expert_dtype(model_path)
-    if dtype:
-        hf_config.expert_dtype = dtype
-        logger.info(
-            "DeepSeek-V4: pinned expert_dtype=%s from on-disk routed-expert "
-            "weights (%s)",
-            dtype,
-            model_path,
-        )
+    pin_v4_expert_dtype(getattr(atom_config, "hf_config", None), model_path)
 
 
 _ATOM_MODEL_CLASSES: dict[str, str] = {
@@ -170,6 +118,7 @@ _ATOM_MODEL_CLASSES: dict[str, str] = {
     "DeepseekV32MTPModel": "atom.models.deepseek_mtp:DeepSeekMTP",
     "DeepSeekV4MTPModel": "atom.plugin.vllm.models.deepseek_v4_mtp:DeepseekV4MTP",
     "Glm4MoeMTPModel": "atom.models.glm4_moe_mtp:Glm4MoeMTP",
+    "Glm5NextMTPModel": "atom.plugin.vllm.models.glm5_next:Glm5NextMTPVllm",
     "Qwen3NextForCausalLM": "atom.plugin.vllm.models.qwen3_next:Qwen3NextForCausalLM",
     "Qwen3NextMTP": "atom.models.qwen3_next_mtp:Qwen3NextMTP",
     "Qwen3_5MoeForConditionalGeneration": "atom.plugin.vllm.models.qwen3_5:Qwen3_5MoeForConditionalGeneration_",
@@ -177,6 +126,9 @@ _ATOM_MODEL_CLASSES: dict[str, str] = {
     "KimiK25ForConditionalGeneration": "atom.plugin.vllm.models.kimi_k25:KimiK25ForConditionalGeneration_",
     "KimiK3ForConditionalGeneration": (
         "atom.plugin.vllm.models.kimi_k3:KimiK3ForConditionalGeneration_"
+    ),
+    "Glm5NextForConditionalGeneration": (
+        "atom.plugin.vllm.models.glm5_next:Glm5NextForConditionalGeneration_"
     ),
     "MiniMaxM2ForCausalLM": "atom.models.minimax_m2:MiniMaxM2ForCausalLM",
     "DeepseekV4ForCausalLM": "atom.plugin.vllm.models.deepseek_v4:DeepseekV4ForCausalLM",
@@ -360,6 +312,45 @@ def _patch_required_act_dtype_post_load_hooks(
     return patched
 
 
+def _maybe_register_v41_state_checkpoints(vllm_config) -> None:
+    """Register V4.1's state-checkpoint layers when prefix caching runs with
+    `--mamba-cache-mode align` (`v41_state_checkpoints_requested`).
+
+    Off otherwise: the layers make the pool hybrid, which changes how vLLM
+    sizes and splits it. Prefix caching and LMCache offload need them on.
+    """
+    from atom.plugin.vllm.deepseek_v41_state_checkpoint import (
+        register_deepseek_v41_state_checkpoint_layers,
+        v41_state_checkpoints_requested,
+    )
+
+    if not v41_state_checkpoints_requested(vllm_config):
+        return
+    from atom.plugin.vllm.scheduler import v41_scheduler_patches_missing
+
+    missing = v41_scheduler_patches_missing()
+    if missing:
+        raise ValueError(
+            "DeepSeek-V4.1 state checkpoints (prefix caching) need "
+            f"ATOM's patch on vLLM's Scheduler.{', Scheduler.'.join(missing)}, "
+            "which this vLLM does not carry; unpatched, local hits are not capped "
+            "to a checkpoint and prefill chunks do not end on one"
+        )
+    scheduler_config = getattr(vllm_config, "scheduler_config", None)
+    if getattr(vllm_config, "speculative_config", None) is not None and getattr(
+        scheduler_config, "async_scheduling", False
+    ):
+        # Checkpoint keeps are placed from the CPU's computed count, which
+        # async speculative scheduling advances optimistically (as if every
+        # draft were accepted), so they would land on unwritten boundaries.
+        raise ValueError(
+            "DeepSeek-V4.1 prefix caching with speculative decoding needs "
+            "--no-async-scheduling"
+        )
+
+    register_deepseek_v41_state_checkpoint_layers(vllm_config)
+
+
 class ATOMModelBase(nn.Module, VllmModel, SupportsQuant, SupportsPP):
     # forced_model_arch: str | None = None
 
@@ -371,6 +362,12 @@ class ATOMModelBase(nn.Module, VllmModel, SupportsQuant, SupportsPP):
         from atom.config import get_current_atom_config, use_custom_atom_config
 
         _set_framework_backbone("vllm")
+        # Before anything below can normalise `hf_config` for the model.
+        from atom.plugin.vllm.kv_transfer.offload_config import (
+            remember_page_geometry,
+        )
+
+        remember_page_geometry(vllm_config)
 
         self.cache_config = vllm_config.cache_config
         self.device_config = vllm_config.device_config
@@ -690,10 +687,13 @@ class ATOMModelBase(nn.Module, VllmModel, SupportsQuant, SupportsPP):
         if self._is_deepseek_v4:
             from atom.plugin.vllm.deepseek_v4_bridge import (
                 ATOM_DEEPSEEK_V4_PROXY_LAYER_NAME,
+                bind_deepseek_v4_proxy_cache_views,
+                check_deepseek_v4_model_runner,
                 deepseek_v4_draft_proxy_layer_name,
                 register_deepseek_v4_proxy_layer,
             )
 
+            check_deepseek_v4_model_runner(vllm_config, is_mtp=self._is_deepseek_v4_mtp)
             self._deepseek_v4_proxy_layer_name = (
                 deepseek_v4_draft_proxy_layer_name(self.atom_config.hf_config)
                 if self._is_deepseek_v4_mtp
@@ -702,7 +702,7 @@ class ATOMModelBase(nn.Module, VllmModel, SupportsQuant, SupportsPP):
             # The MTP draft's layers live in the target's slot, as natively:
             # its proxy only carries the drafter's metadata and reuses the
             # target proxy's KV, so vLLM gives it no pages of its own.
-            register_deepseek_v4_proxy_layer(
+            proxy = register_deepseek_v4_proxy_layer(
                 vllm_config,
                 self._deepseek_v4_proxy_layer_name,
                 kv_sharing_target_layer_name=(
@@ -710,6 +710,14 @@ class ATOMModelBase(nn.Module, VllmModel, SupportsQuant, SupportsPP):
                     if self._is_deepseek_v4_mtp
                     else None
                 ),
+            )
+            # The metadata builder reaches the model only through the proxy,
+            # and has to bind before the first forward under Model Runner V2.
+            proxy._atom_v4_bind = functools.partial(
+                bind_deepseek_v4_proxy_cache_views,
+                self.model,
+                vllm_config,
+                self._deepseek_v4_proxy_layer_name,
             )
             if not self._is_deepseek_v4_mtp:
                 from atom.plugin.vllm.deepseek_v4_state_checkpoint import (
@@ -749,6 +757,10 @@ class ATOMModelBase(nn.Module, VllmModel, SupportsQuant, SupportsPP):
             # capture and the first forward.
             enforce_deepseek_v41_constraints(vllm_config)
             register_deepseek_v41_proxy_layer(vllm_config)
+            # After the proxy, before the builder: the checkpoint layers are
+            # what make the pool hybrid, and both the group split and the
+            # builder's sizing read them.
+            _maybe_register_v41_state_checkpoints(vllm_config)
             self._deepseek_v41_builder = make_deepseek_v41_metadata_builder(
                 self.atom_config,
                 vllm_config,
@@ -769,6 +781,9 @@ class ATOMModelBase(nn.Module, VllmModel, SupportsQuant, SupportsPP):
             if proxy is not None:
                 proxy._atom_v41_model = self.model
                 proxy._atom_v41_builder = self._deepseek_v41_builder
+                # The KV-transfer connector's handle on this wrapper at
+                # `register_kv_caches`, before any forward has run.
+                proxy.atom_v41_owner = self
 
     # Attributes whose writes on the outer model must propagate to the
     # inner model so vLLM's weight-sharing reaches the forward path.

@@ -7,7 +7,12 @@ Native MTP verify does not snapshot a full SSM state per draft token. It
 appends (k, u, g) records and advances ``write_pos`` by the accepted count
 after the step. SGLang's later ``fused_mamba_state_scatter_with_mask`` would
 overwrite that checkpoint with a per-step snapshot, so once this path is
-engaged the commit hook scatters only the conv window.
+engaged the commit hook scatters only the conv window for the live slot.
+
+The mamba radix cache (extra_buffer) needs a full state in the track slot at
+each tracking boundary. The commit hook rebuilds that one from the checkpoint
+and the records up to the tracked step (``replayssm_materialize``), so the
+ring and the radix cache run together.
 """
 
 from __future__ import annotations
@@ -20,6 +25,8 @@ import torch
 from atom.model_ops.fla_ops.replayssm import (
     flush_threshold_ok,
     replayssm_commit,
+    replayssm_flush_wait,
+    replayssm_materialize,
 )
 from atom.utils import envs
 
@@ -29,21 +36,31 @@ _LOGGED = False
 
 
 class ReplaySSMRuntime:
-    """One record ring per GDN layer, one cursor shared by every layer."""
+    """One layer-major record ring, with a cursor shared by every layer."""
 
     def __init__(self) -> None:
         self.write_pos: torch.Tensor | None = None
-        self.bufs: dict[int, tuple[torch.Tensor, torch.Tensor, torch.Tensor]] = {}
+        self.bufs: dict[
+            int, tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]
+        ] = {}
+        self.flush_wait: str | None = None
         self.cache_len = 0
         self.max_query_len = 0
         self.engaged = False
+        self.layer_major_bufs: tuple[torch.Tensor, ...] | None = None
+        self.checked_temporal: torch.Tensor | None = None
+        self.checked_layout: tuple[int, int, int, torch.dtype] | None = None
 
     def reset(self) -> None:
         self.write_pos = None
         self.bufs.clear()
+        self.flush_wait = None
         self.cache_len = 0
         self.max_query_len = 0
         self.engaged = False
+        self.layer_major_bufs = None
+        self.checked_temporal = None
+        self.checked_layout = None
 
 
 _RUNTIME = ReplaySSMRuntime()
@@ -62,9 +79,14 @@ def reset_replay_runtime_for_tests() -> None:
 def replayssm_enabled() -> bool:
     """Match Native: on for speculative serving unless the env forces it off.
 
-    ``ATOM_ENABLE_REPLAYSSM=0`` keeps the per-step snapshot path.
+    ``ATOM_ENABLE_REPLAYSSM=0`` runs the batched verify path, which writes
+    every step's state into ``intermediate_ssm``.
     ``ATOM_ENABLE_REPLAYSSM=1`` forces the ring even without server args
-    (tests). Unset follows whether this process is an MTP server.
+    (tests). Unset follows the server's speculative steps or algorithm
+    (MTP, DFLASH, ...).
+
+    The SGLang radix cache does not change the choice: the commit hook
+    materializes the tracked step's state into the track slot itself.
     """
     override = envs.ATOM_ENABLE_REPLAYSSM
     if override is not None:
@@ -72,13 +94,17 @@ def replayssm_enabled() -> bool:
     return _server_is_speculative()
 
 
-def _server_is_speculative() -> bool:
+def _server_args() -> Any:
     try:
         from sglang.srt.runtime_context import get_server_args
 
-        args = get_server_args()
+        return get_server_args()
     except Exception:  # noqa: BLE001 - unit tests have no server
-        return False
+        return None
+
+
+def _server_is_speculative() -> bool:
+    args = _server_args()
     if args is None:
         return False
     if int(getattr(args, "speculative_num_steps", 0) or 0) > 0:
@@ -100,81 +126,103 @@ def _cache_len(max_query_len: int) -> int:
 
 def prepare_layer(
     layer_num: int,
-    temporal: torch.Tensor,
+    pool: Any,
     *,
     num_v_heads: int,
     head_k_dim: int,
     head_v_dim: int,
     max_query_len: int,
     activation: torch.Tensor,
-) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
-    """Allocate this layer's ring on the first verify. Addresses stay put."""
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, str]:
+    """Allocate every layer once, then return this pool index's stable views."""
     global _LOGGED
     install_sglang_replayssm_commit()
-    if torch.cuda.is_current_stream_capturing() and _RUNTIME.write_pos is None:
-        raise RuntimeError(
-            "ReplaySSM record buffers must be allocated on the eager "
-            "TARGET_VERIFY warmup, before CUDA graph capture."
-        )
+    # TARGET_VERIFY already called mamba2_layer_cache, which gets this index
+    # through mamba2_layer_index and performs the layer's HiCache wait.
+    layer_index = pool.mamba_map[layer_num]
+    temporal = pool.mamba_pool.mamba_cache.temporal
     cache_len = _cache_len(max_query_len)
-    if _RUNTIME.write_pos is None:
-        slots = int(temporal.shape[0])
-        _RUNTIME.write_pos = torch.zeros(
-            slots, dtype=torch.int32, device=temporal.device
-        )
-        _RUNTIME.cache_len = cache_len
-        _RUNTIME.max_query_len = max_query_len
-        _RUNTIME.engaged = True
-        if not _LOGGED:
-            _LOGGED = True
-            logger.info(
-                "ReplaySSM enabled for SGLang GDN verify: cache_len=%d, "
-                "route=%s, verify window=%d (1 state slot per request, "
-                "no per-draft SSM snapshot).",
-                cache_len,
-                envs.ATOM_REPLAYSSM_ROUTE,
-                max_query_len,
-            )
-    elif _RUNTIME.max_query_len != max_query_len or _RUNTIME.cache_len != cache_len:
+    if _RUNTIME.write_pos is not None and (
+        _RUNTIME.max_query_len != max_query_len or _RUNTIME.cache_len != cache_len
+    ):
         raise RuntimeError(
-            "ReplaySSM verify window changed from "
-            f"{_RUNTIME.max_query_len} to {max_query_len} after the ring "
-            "was allocated."
+            "ReplaySSM verify window or ring layout changed after allocation."
         )
-    bufs = _RUNTIME.bufs.get(layer_num)
-    if bufs is None:
-        slots = int(_RUNTIME.write_pos.shape[0])
-        if int(temporal.shape[0]) != slots:
-            raise RuntimeError(
-                "ReplaySSM temporal slot count "
-                f"{temporal.shape[0]} does not match the cursor length {slots}."
+    layout = (num_v_heads, head_k_dim, head_v_dim, activation.dtype)
+    if temporal is not _RUNTIME.checked_temporal or layout != _RUNTIME.checked_layout:
+        # The pool fixes tensor metadata at construction; requests only change
+        # its contents. Revalidate replacements without rebuilding ring shapes
+        # at every layer. Keep a strong reference so object IDs cannot be reused.
+        layers, slots = temporal.shape[:2]
+        if tuple(temporal.shape[2:]) != layout[:3]:
+            raise RuntimeError("ReplaySSM ring and checkpoint layouts must match.")
+        shape = (layers, slots, num_v_heads, cache_len)
+        if _RUNTIME.write_pos is None:
+            if torch.cuda.is_current_stream_capturing():
+                raise RuntimeError(
+                    "ReplaySSM record buffers must be allocated on the eager "
+                    "TARGET_VERIFY warmup, before CUDA graph capture."
+                )
+            device, dtype = temporal.device, activation.dtype
+            _RUNTIME.write_pos = torch.zeros(slots, dtype=torch.int32, device=device)
+            _RUNTIME.layer_major_bufs = (
+                torch.zeros(*shape, head_k_dim, dtype=dtype, device=device),
+                torch.zeros(*shape, head_v_dim, dtype=dtype, device=device),
+                torch.zeros(*shape, dtype=torch.float32, device=device),
+                torch.zeros(
+                    layers, slots, num_v_heads, dtype=torch.int32, device=device
+                ),
             )
-        hv = num_v_heads
-        device = temporal.device
-        dtype = activation.dtype
-        bufs = (
-            torch.zeros(slots, hv, cache_len, head_k_dim, dtype=dtype, device=device),
-            torch.zeros(slots, hv, cache_len, head_v_dim, dtype=dtype, device=device),
-            torch.zeros(slots, hv, cache_len, dtype=torch.float32, device=device),
-        )
-        _RUNTIME.bufs[layer_num] = bufs
-    return (*bufs, _RUNTIME.write_pos)
+            _RUNTIME.flush_wait = replayssm_flush_wait()
+            _RUNTIME.cache_len = cache_len
+            _RUNTIME.max_query_len = max_query_len
+            _RUNTIME.engaged = True
+            if not _LOGGED:
+                _LOGGED = True
+                logger.info(
+                    "ReplaySSM enabled for SGLang GDN verify: cache_len=%d, "
+                    "route=%s, verify window=%d (1 state slot per request, "
+                    "no per-draft SSM snapshot).",
+                    cache_len,
+                    envs.ATOM_REPLAYSSM_ROUTE,
+                    max_query_len,
+                )
+        elif (
+            _RUNTIME.layer_major_bufs[0].shape != (*shape, head_k_dim)
+            or _RUNTIME.layer_major_bufs[1].shape != (*shape, head_v_dim)
+            or _RUNTIME.layer_major_bufs[0].dtype != activation.dtype
+            or _RUNTIME.layer_major_bufs[0].device != temporal.device
+        ):
+            raise RuntimeError(
+                "ReplaySSM verify window or ring layout changed after allocation."
+            )
+        _RUNTIME.checked_temporal = temporal
+        _RUNTIME.checked_layout = layout
+    bufs = _RUNTIME.bufs.get(layer_index)
+    if bufs is None:
+        bufs = tuple(tensor[layer_index] for tensor in _RUNTIME.layer_major_bufs)
+        _RUNTIME.bufs[layer_index] = bufs
+    return (*bufs, _RUNTIME.write_pos, _RUNTIME.flush_wait)
 
 
-def note_full_state_write(slot_idx: torch.Tensor | None) -> None:
+def note_full_state_write(slot_idx: torch.Tensor) -> None:
     """A prefill just rewrote the checkpoint. Drop uncommitted records.
 
     Commit runs after verify, not before the next kernel, so the Native
     prefill sentinel (-1) would discard the first verify's accepts. Parking
     the cursor at 0 is the equivalent: the next verify folds nothing.
+
+    Pad rows (< 0) are routed to a spare trailing entry rather than dropped
+    with a boolean mask, whose size the host would have to read back.
     """
     write_pos = _RUNTIME.write_pos
-    if write_pos is None or slot_idx is None or slot_idx.numel() == 0:
+    if write_pos is None or slot_idx.numel() == 0:
         return
-    live = slot_idx[slot_idx >= 0].to(torch.int64)
-    if live.numel() == 0:
-        return
-    write_pos.index_fill_(0, live, 0)
+    slots = int(write_pos.shape[0])
+    rows = slot_idx.to(torch.int64).masked_fill(slot_idx < 0, slots)
+    parked = torch.zeros(slots + 1, dtype=torch.bool, device=write_pos.device)
+    parked.index_fill_(0, rows, True)
+    write_pos.masked_fill_(parked[:slots], 0)
 
 
 def install_sglang_replayssm_commit() -> None:
@@ -238,6 +286,16 @@ def _commit_accepted(
     slot_idx = metadata.mamba_cache_indices[:request_number]
     if slot_idx.dtype != torch.int32:
         slot_idx = slot_idx.to(torch.int32)
+    track = mamba_track_indices is not None and mamba_steps_to_track is not None
+    if track:
+        # Before the commit: the rebuild re-derives this step's record offset
+        # from the cursor the commit is about to advance.
+        _materialize_track_states(
+            linear,
+            slot_idx,
+            mamba_track_indices[:request_number],
+            mamba_steps_to_track[:request_number],
+        )
     # Chain verify: step index of the last accepted token, plus one, is the
     # accept count including the bonus. A full reject is -1 and commits 0.
     num_accepted = (last_correct_step_indices + 1).to(torch.int32)
@@ -258,7 +316,7 @@ def _commit_accepted(
             slot_idx,
             last_correct_step_indices,
         )
-    if mamba_track_indices is None:
+    if not track:
         return
     for conv_states, window in zip(
         mamba_caches.conv, mamba_caches.intermediate_conv_window
@@ -269,3 +327,39 @@ def _commit_accepted(
             mamba_track_indices,
             mamba_steps_to_track,
         )
+
+
+def _materialize_track_states(
+    linear: Any,
+    slot_idx: torch.Tensor,
+    track_idx: torch.Tensor,
+    steps: torch.Tensor,
+) -> None:
+    """Fold every layer into its radix track slot with the existing Native API."""
+    ring = _RUNTIME.layer_major_bufs
+    if ring is None or slot_idx.numel() == 0:
+        return
+    pool = linear.req_to_token_pool
+    # Keep each live accessor's HiCache wait before reading the shared storage.
+    for layer_num in pool.mamba_map:
+        pool.mamba2_layer_index(layer_num)
+    temporal = pool.mamba_pool.mamba_cache.temporal
+    layers, slots = temporal.shape[:2]
+    if temporal.shape[:2] != ring[0].shape[:2]:
+        raise RuntimeError("ReplaySSM checkpoint and ring slot counts changed.")
+    base = torch.arange(layers, device=slot_idx.device)[:, None] * slots
+    # Unlike Native's live-only callers, the plugin can carry negative pad IDs.
+    # Preserve them: adding a later layer's base must not turn -1 into a slot.
+    src = torch.where(slot_idx >= 0, base + slot_idx, -1).flatten()
+    dst = torch.where(track_idx >= 0, base + track_idx, -1).flatten()
+    replayssm_materialize(
+        *(
+            tensor.view(layers * slots, *tensor.shape[2:])
+            for tensor in (temporal, *ring[:3])
+        ),
+        _RUNTIME.write_pos.repeat(layers),
+        src,
+        dst,
+        steps.repeat(layers),
+        _RUNTIME.max_query_len,
+    )

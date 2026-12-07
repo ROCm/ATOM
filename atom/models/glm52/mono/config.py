@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026 ATOM Project Contributors
 """The deployments GLM-5.2 mono serves, and why any other is refused.
 
 The kernels themselves live in ``atom/models/glm52/mono/kernels`` and are built
@@ -29,8 +30,11 @@ from atom.utils import envs
 Q_HEADS = 64
 EXPERT_INTER = 2048  # moe_intermediate_size
 
-# the TP sizes the kernels are built for
-SUPPORTED_TP = (4,)
+# the TP sizes the kernels are built for: the kernel's reference shard is TP8
+# (``GLM5_CONFIG``, 8 heads / 256 intermediate) and TP4 is ``glm5_tp_config(4)``
+SUPPORTED_TP = (4, 8)
+# the TP size the fused indexer serves: ``Glm5TP4MonoKernel`` refuses any other
+FUSED_INDEXER_TP = 4
 # the batches a build covers, and the batches a step is routed at: only one and
 # two were measured faster than the production path, so only they are served
 GRAPH_BATCHES = GLM5_GRAPH_BATCHES
@@ -193,7 +197,7 @@ def model_geometry_refusal(hf_config, shard, tp_size: int) -> str | None:
     # its best two experts, keeps the best `topk_group` groups and zeroes every
     # expert outside them before taking the top-k (aiter `ops/topk.py`).
     # `route_top8` (`kernels/kernel.py`) is a plain global top-8 over all
-    # N_EXPERTS: `wave_umax_dpp` reduces across every lane and there is no group
+    # N_EXPERTS: `lane_max` reduces across every lane and there is no group
     # structure in it anywhere.
     #
     # The two agree only where the masking is a no-op. With every group kept,
@@ -233,7 +237,7 @@ def model_geometry_refusal(hf_config, shard, tp_size: int) -> str | None:
 
 def _is_gfx950() -> bool:
     """True on gfx950, and on no device at all -- a contract check builds
-    compile-only and never binds one, as ``_cu_count`` does for K3."""
+    compile-only and never binds one, as ``deployment._cu_count`` does."""
     import torch
 
     if not torch.cuda.is_available():
@@ -371,8 +375,9 @@ def indexer_cp_refusal(atom_config) -> str | None:
       ``index_cp_world(npes, samples, index_max_seq)``, which is the TP size
       except for TP8's single-query medium contexts. A group of one is not
       context parallelism, so TP1 is refused by name rather than silently
-      building a CP kernel that shards nothing. (``SUPPORTED_TP`` is ``(4,)``
-      today, so this is a guard against a future TP, not a live case.)
+      building a CP kernel that shards nothing. (The runner turns the fused
+      indexer on at ``FUSED_INDEXER_TP`` only, so this is a guard against a
+      future TP, not a live case.)
     - **``index_max_seq`` a positive multiple of 64 that accommodates every
       query.** The multiple-of-64 half is checked here against
       ``FUSED_INDEX_MAX_SEQ``; the "accommodates every query" half is already

@@ -1,4 +1,6 @@
 # SPDX-License-Identifier: MIT
+# Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026 ATOM Project Contributors
 """The row floor that routes MiniMax-M3 sparse selection to ASM.
 
 `_gluon_one_pass_max_rows` is where split-KV stops buying parallelism, so it has
@@ -9,8 +11,9 @@ still match, and only a row sweep in the 33..64 band shows the loss.
 
 #2205 shipped without a test here because the floor "needs aiter and a live CUDA
 device, neither of which CI has". The device is only read for one integer, so
-stubbing `get_device_properties` turns this into arithmetic that runs anywhere
-aiter imports -- which is what makes the factor testable at all.
+stubbing `get_device_properties` turns this into arithmetic -- which is what
+makes the factor testable at all. Importing sparse_attn still needs aiter and a
+GPU for it.
 """
 
 from __future__ import annotations
@@ -18,14 +21,18 @@ from __future__ import annotations
 from types import SimpleNamespace
 
 import pytest
+from conftest import require_gpu_stack
 
-pytest.importorskip("triton", reason="sparse_attn defines @triton.jit kernels")
-pytest.importorskip("aiter", reason="the floor reads aiter's own split ladder")
+# sparse_attn defines @triton.jit kernels, and the floor reads aiter's own
+# split ladder: its modules import only where aiter sees a GPU.
+require_gpu_stack(reason="the floor reads aiter's own split ladder")
 
 import torch
 from aiter.ops.triton.gluon import pa_decode_gluon
 
+from atom.distributed import ulysses_sp
 from atom.model_ops.minimax_m3 import sparse_attn
+from atom.models.minimax_m3 import model as minimax_m3_model
 
 
 def _floor(monkeypatch, *, cus, occupancy, cap):
@@ -95,3 +102,36 @@ def test_real_device_agrees_with_aiter(monkeypatch):
     budget = cus * pa_decode_gluon.get_occupancy()
     expected = max(1, budget // pa_decode_gluon.get_recommended_splits(1, 1))
     assert sparse_attn._gluon_one_pass_max_rows(0) == expected
+
+
+@pytest.mark.parametrize(
+    "gluon, enabled, arch, max_tokens, error",
+    [
+        (True, False, False, 65536, None),
+        (False, False, True, 32768, "requires ATOM_PA_FLYDSL=1"),
+        (False, True, False, 32768, "GPU supported"),
+        (False, True, True, 32768, None),
+        (False, True, True, 65536, "lower --max-num-batched-tokens"),
+    ],
+)
+def test_flydsl_startup_config(monkeypatch, gluon, enabled, arch, max_tokens, error):
+    monkeypatch.setattr(
+        minimax_m3_model, "pa_decode_gluon_supports_arch", lambda: gluon
+    )
+    monkeypatch.setattr(minimax_m3_model.envs, "ATOM_PA_FLYDSL", enabled)
+    monkeypatch.setattr(minimax_m3_model, "_flydsl_arch_supported", lambda: arch)
+    monkeypatch.setattr(ulysses_sp, "attn_head_shard_size", lambda: 4)
+    monkeypatch.setattr(minimax_m3_model, "_flydsl_plan_max_batch", lambda: 81792)
+    atom_config = SimpleNamespace(max_num_batched_tokens=max_tokens)
+    model_config = SimpleNamespace(
+        num_key_value_heads=8,
+        sparse_attention_config={"sparse_attention_freq": [1]},
+    )
+    call = lambda: minimax_m3_model._validate_sparse_flydsl_config(
+        atom_config, model_config
+    )
+    if error is None:
+        call()
+    else:
+        with pytest.raises(ValueError, match=error):
+            call()

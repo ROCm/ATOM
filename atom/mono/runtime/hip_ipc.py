@@ -11,6 +11,8 @@ import os
 HIP_IPC_HANDLE_BYTES = 64
 HIP_IPC_MEM_LAZY_ENABLE_PEER_ACCESS = 0x1
 HIP_DEVICE_MALLOC_UNCACHED = 0x3
+HIP_DEVICE_MALLOC_FINEGRAINED = 0x1
+_UNCACHED_PAGE = 4096
 _RANGE_START_ADDR = 11
 
 
@@ -89,6 +91,8 @@ class HipRuntime:
         library.hipFree.argtypes = [ctypes.c_void_p]
         library.hipMemset.restype = ctypes.c_int
         library.hipMemset.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_size_t]
+        library.hipDeviceSynchronize.restype = ctypes.c_int
+        library.hipDeviceSynchronize.argtypes = []
         self._configured_library = library
 
     def check(self, error: int, *, operation: str) -> None:
@@ -160,14 +164,25 @@ class HipRuntime:
         error = self.library().hipIpcCloseMemHandle(ctypes.c_void_p(int(mapped_base)))
         self.check(error, operation="hipIpcCloseMemHandle")
 
-    def allocate_uncached(self, size: int) -> int:
-        """Allocate and zero uncached device memory, returning its raw pointer."""
+    def allocate_uncached(
+        self, size: int, flags: int = HIP_DEVICE_MALLOC_UNCACHED
+    ) -> int:
+        """Allocate and zero uncached device memory, returning its raw pointer
+        once the zeros are in memory.
 
+        The size is rounded up to whole 4 KiB pages: ``hipIpcGetMemHandle``
+        refuses an uncached allocation under 2 MiB that is not. ``flags``:
+        ``HIP_DEVICE_MALLOC_FINEGRAINED`` for fine-grained (coherent, cached)
+        memory instead."""
+
+        if size < 1:
+            raise ValueError(f"allocation size must be positive, got {size}")
+        size = -(-int(size) // _UNCACHED_PAGE) * _UNCACHED_PAGE
         buffer = ctypes.c_void_p()
         error = self.library().hipExtMallocWithFlags(
             ctypes.byref(buffer),
             ctypes.c_size_t(size),
-            ctypes.c_uint(HIP_DEVICE_MALLOC_UNCACHED),
+            ctypes.c_uint(flags),
         )
         self.check(error, operation="hipExtMallocWithFlags")
         if buffer.value is None:
@@ -184,13 +199,12 @@ class HipRuntime:
                     ) from exc
                 raise
         self.check(error, operation="hipMemset")
+        # hipMemset may return before the fill lands: a peer that writes into
+        # the buffer once it holds the IPC handle would have that write erased
+        self.check(
+            self.library().hipDeviceSynchronize(), operation="hipDeviceSynchronize"
+        )
         return int(buffer.value)
-
-    def free_device_memory(self, device_pointer: int) -> None:
-        """Free a raw device allocation."""
-
-        error = self.library().hipFree(ctypes.c_void_p(int(device_pointer)))
-        self.check(error, operation="hipFree")
 
 
 _DEFAULT_RUNTIME = HipRuntime()
@@ -226,10 +240,11 @@ def allocate_uncached(size: int) -> int:
     return _DEFAULT_RUNTIME.allocate_uncached(size)
 
 
-def free_device_memory(device_pointer: int) -> None:
-    """Free a raw HIP device allocation."""
+def allocate_fine_grained(size: int) -> int:
+    """Allocate and zero fine-grained HIP device memory (never freed, as the
+    uncached allocations)."""
 
-    _DEFAULT_RUNTIME.free_device_memory(device_pointer)
+    return _DEFAULT_RUNTIME.allocate_uncached(size, HIP_DEVICE_MALLOC_FINEGRAINED)
 
 
 def load_runtime():
@@ -249,10 +264,10 @@ __all__ = [
     "HIP_IPC_HANDLE_BYTES",
     "HIP_IPC_MEM_LAZY_ENABLE_PEER_ACCESS",
     "HipRuntime",
+    "allocate_fine_grained",
     "allocate_uncached",
     "check_hip_error",
     "close_ipc_handle",
-    "free_device_memory",
     "get_allocation_base",
     "get_ipc_handle",
     "load_runtime",

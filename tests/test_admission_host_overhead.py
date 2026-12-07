@@ -9,6 +9,7 @@ import pickle
 import queue
 import random
 import sys
+import threading
 from contextlib import nullcontext
 from types import SimpleNamespace
 
@@ -25,7 +26,7 @@ from test_state_checkpoint import (
     stateful_seq,
 )
 
-from atom.model_engine.block_manager import BlockManager
+from atom.model_engine.block_manager import AdmissionProbe, BlockManager
 from atom.model_engine.prefix_hash import (
     attach_shipped_chains,
     chained_block_hashes,
@@ -74,11 +75,12 @@ def pool_state(bm):
 
 def admit(bm, seq, chunk=None):
     """Phase 2: probe, record, allocate, forward."""
-    hashes = []
-    hit = bm.can_allocate(seq, record=False, block_hashes=hashes)
+    probe = AdmissionProbe()
+    hit = bm.can_allocate(seq, record=False, probe=probe)
+    hashes = probe.block_hashes
     if hit < 0:
         return (hit, hashes)
-    bm.record_allocation(seq, hit, hashes)
+    bm.record_allocation(seq, probe)
     assert bm.allocate(seq, hit)
     replay = seq.replays_hit, seq.replay_kv_load
     todo = seq.num_tokens - seq.num_cached_tokens
@@ -464,6 +466,19 @@ def relinked(chain, i):
     return chain
 
 
+def test_a_chain_forged_between_its_sampled_links_is_adopted():
+    # What a chain's sender is trusted with, and why a gRPC Session's client is not
+    # by default (ATOM_GRPC_ROUTER_PREFIX_HASH): the fingerprint is of these tokens
+    # and links 0, 5 and 9 hold, so block 3 passes under PROMPT's hash and the
+    # request hits PROMPT's KV for all 10 blocks, where 3 are its own.
+    bm = published(range(40))
+    seq = shipped_seq(PROMPT[:12] + [777] * 4 + PROMPT[16:])
+    forged = shipped_seq(PROMPT).prompt_hash_chain.hashes
+    seq.prompt_hash_chain = seq.prompt_hash_chain._replace(hashes=forged)
+    assert bm.can_allocate(seq, record=False) == 10
+    assert (bm.shipped_chains_adopted, bm.shipped_chains_rejected) == (1, 0)
+
+
 @pytest.mark.parametrize("ship", [0, 1])
 def test_prompt_blocks_are_published_under_the_chain(monkeypatch, ship):
     """A preempted seq: 10 prompt blocks from the chain, 2 hashed at publish."""
@@ -543,6 +558,7 @@ def test_the_chain_rides_beside_the_seqs(monkeypatch, manager):
     poller = SimpleNamespace(register=lambda *a: None, poll=lambda: [(sock, 1)])
     monkeypatch.setattr(core.zmq, "Poller", lambda: poller)
     engine = object.__new__(core.EngineCore)
+    engine._wake_event = threading.Event()
     engine.label, engine.input_queue = "test", queue.Queue()
     engine.process_input_sockets("input", "control")
     want = reference_chain(tokens, BLOCK, -1, 10)
