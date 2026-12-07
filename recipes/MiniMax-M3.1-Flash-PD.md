@@ -263,6 +263,13 @@ lm_eval --model local-chat-completions \
   --apply_chat_template --fewshot_as_multiturn
 ```
 
+Measured with the commands above on two MI355X nodes (ATOM main `fce1aa5f3`,
+image `rocm/atom-dev:nightly_202612061623`), 1319 questions:
+
+| flexible-extract | strict-match | DSpark acceptance D0 / D1 | Tokens per forward D0 / D1 |
+|---:|---:|---:|---:|
+| 0.9484 ± 0.0061 | 0.9113 ± 0.0078 | 53.15% / 54.64% | 4.72 / 4.82 |
+
 ## Benchmark (AgentX)
 
 The measured runs used aiperf's AgentX scenario against the router, for 3600 s
