@@ -228,6 +228,10 @@ def stage_segment(c, row, g, segment, kind):
             "tl_pass": 0,
             "split_q": True,
             "capture_bucket": True,
+            # the fused indexer's dc1 options (``dsa_indexer.build.DC1_*``):
+            # off, as the selection here was checked
+            "packed_hist": False,
+            "active_poll": False,
         }
         if tid == 0:
             fx.ptr_store(fx.Int32(k), co["sel"] + k3.SEL_NEED)
