@@ -1853,6 +1853,14 @@ def test_a_union_that_refuses_leaves_nothing_of_the_last_run(work):
     assert _panel.gate(work, []) == 1 and nothing_to_post(work)
 
 
+def test_union_with_no_finder_named_leaves_nothing_of_the_last_run(work):
+    """`union <work>` alone is refused like any finder list union cannot take: after
+    its outputs, the gate's and the seats are gone."""
+    lgtm_run(work)
+    assert panel_cli("union", work).returncode == 1
+    assert not (work / "union.jsonl").exists() and nothing_to_post(work)
+
+
 def test_a_gate_that_refuses_leaves_no_earlier_card(work):
     """The gate deletes card.md and verdict.json before any check."""
     lgtm_run(work)

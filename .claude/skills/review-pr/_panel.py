@@ -1146,7 +1146,7 @@ def main(argv):
         if len(argv) == 3 and argv[0] == "skeleton":
             write_json(pathlib.Path(argv[2]) / STEPS, skeleton(Round(argv[1])))
             return 0
-        if len(argv) >= 3 and argv[0] == "union":
+        if len(argv) >= 2 and argv[0] == "union":
             return union(argv[1], argv[2:])
         if len(argv) == 3 and argv[0] == "seat":
             print(seat(argv[1], argv[2]))
