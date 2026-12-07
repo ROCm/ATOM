@@ -946,10 +946,11 @@ class ModelRunner:
         self.profiler = None
         self.profiler_dir = None
         dp_rank_local = config.parallel_config.data_parallel_rank_local or 0
-        self.profiler_dp_rank = dp_rank_local
         if dp_rank_local > 0 or config.parallel_config.data_parallel_size > 1:
+            self.profiler_dp_rank = dp_rank_local
             self.rank_name = f"dp{dp_rank_local}_tp{rank}"
         else:
+            self.profiler_dp_rank = None
             self.rank_name = f"rank_{rank}"
         if config.torch_profiler_dir is not None:
             rank_name = self.rank_name

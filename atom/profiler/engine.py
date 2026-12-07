@@ -124,11 +124,14 @@ def engine_profiler_session(engine, config):
     if config.torch_profiler_dir is None:
         return None
     parallel = config.parallel_config
+    # Same rule as ModelRunner's `rank_name`: a dp prefix only under DP.
     dp_rank = parallel.data_parallel_rank_local or 0
+    if dp_rank == 0 and parallel.data_parallel_size == 1:
+        dp_rank = None
     pp_rank = (
         parallel.pipeline_parallel_rank if config.pipeline_parallel_size > 1 else None
     )
-    rank_name = f"dp{dp_rank}_engine"
+    rank_name = "engine" if dp_rank is None else f"dp{dp_rank}_engine"
     if pp_rank is not None:
         rank_name = f"pp{pp_rank}_{rank_name}"
     return ProfilerSession(

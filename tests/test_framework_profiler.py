@@ -5,6 +5,7 @@
 import gzip
 import json
 import queue
+import sys
 from functools import partial
 from types import SimpleNamespace
 from unittest.mock import Mock, call
@@ -210,6 +211,26 @@ def test_utility_cleans_up_on_failed_runner_rpc(engine_modules):
     assert not scheduler.profile_active
 
 
+@pytest.mark.parametrize(
+    ("dp_size", "dp_local", "folder", "dp_rank"),
+    [(1, 0, "engine", None), (2, 1, "dp1_engine", 1)],
+)
+def test_engine_session_follows_runner_naming(
+    engine_modules, tmp_path, dp_size, dp_local, folder, dp_rank
+):
+    config = SimpleNamespace(
+        torch_profiler_dir=str(tmp_path),
+        pipeline_parallel_size=1,
+        parallel_config=SimpleNamespace(
+            data_parallel_rank_local=dp_local, data_parallel_size=dp_size
+        ),
+    )
+    engine = SimpleNamespace(runner_mgr=SimpleNamespace(local_proc_num=4))
+    session = engine_modules.profiled.engine_profiler_session(engine, config)
+    assert session.out_dir == tmp_path / folder
+    assert session.identity["dp_rank"] == dp_rank
+
+
 def test_engine_core_hands_its_session_to_the_utility_handler():
     import ast
     from pathlib import Path
@@ -240,7 +261,7 @@ def _event(name, ts, duration, **kwargs):
     }
 
 
-def _trace(root, role, base, events, end_shift_ns=0):
+def _trace(root, role, base, events, end_shift_ns=0, dp_rank=0):
     path = root / f"{role}.pt.trace.json.gz"
     with gzip.open(path, "wt", encoding="utf-8") as dest:
         json.dump(
@@ -260,7 +281,7 @@ def _trace(root, role, base, events, end_shift_ns=0):
                 "capture_id": "sample",
                 "role": role,
                 "hostname": "host",
-                "dp_rank": 0,
+                "dp_rank": dp_rank,
                 "tp_rank": 0 if role == "runner" else None,
                 "pp_rank": None,
                 "expected_runners": 1 if role == "engine" else None,
@@ -334,3 +355,13 @@ def test_merge_skips_runners_on_other_nodes(tmp_path):
     remote.with_suffix(".gz.clock.json").write_text(json.dumps(clock))
     _, _, runners = next(traces.captures(tmp_path))
     assert [runner.clock["hostname"] for runner in runners] == ["host"]
+
+
+def test_merge_names_without_dp(tmp_path, monkeypatch):
+    _trace(tmp_path, "engine", 1000, [], dp_rank=None)
+    _trace(tmp_path, "runner", 2000, [], dp_rank=None)
+    _, engine, runners = next(traces.captures(tmp_path))
+    assert [t.name for t in (engine, *runners)] == ["EngineCore", "Runner tp0"]
+    monkeypatch.setattr(sys, "argv", ["merge", str(tmp_path)])
+    traces.main()
+    assert [p.name for p in (tmp_path / "merged").iterdir()] == ["sample.json.gz"]

@@ -118,9 +118,10 @@ class CaptureTrace:
     @property
     def name(self):
         dp = self.clock["dp_rank"]
+        prefix = "" if dp is None else f"dp{dp} "
         if self.clock["role"] == "engine":
-            return f"dp{dp} EngineCore"
-        return f"dp{dp} Runner tp{self.clock['tp_rank']}"
+            return f"{prefix}EngineCore"
+        return f"{prefix}Runner tp{self.clock['tp_rank']}"
 
 
 def captures(root):
@@ -383,7 +384,8 @@ def main():
         count = 0
         for capture_id, engine, runners in captures(args.root):
             output_dir.mkdir(parents=True, exist_ok=True)
-            stem = output_dir / f"dp{engine.clock['dp_rank']}_{capture_id}"
+            dp = engine.clock["dp_rank"]
+            stem = output_dir / (capture_id if dp is None else f"dp{dp}_{capture_id}")
             error = merge(engine, runners, stem, args.window, args.summary)
             print(f"{stem}.json.gz ({error:.1f} us clock anchor error)")
             count += 1
