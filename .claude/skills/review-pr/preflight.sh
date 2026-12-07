@@ -64,7 +64,7 @@ fi
 echo "=== atom-review-bot runner preflight (user=$(whoami)) ==="
 
 echo "[skill scripts present]"
-for s in fetch.sh _fetch_lib.sh _ci.py triage.py _scope.py render.sh run_one.sh _run_lib.sh _collect.py _publish.py _notify.py _panel.py _atom_triage.py _asof.py; do
+for s in fetch.sh _fetch_lib.sh triage.py _scope.py render.sh run_one.sh _run_lib.sh _collect.py _publish.py _notify.py _panel.py _atom_triage.py _asof.py; do
   chk "$s present" "[ -f '$S/$s' ]" "missing $S/$s"
 done
 

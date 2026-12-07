@@ -32,14 +32,14 @@ GitHub's file list, the Step 1b artifacts, `rules.txt`, the prior and inline rev
 comments (`comments.txt`), how to confirm a finding (`how_to_confirm.txt`) and the list of
 what it wrote (`artifacts.txt`) into `$WORK`. Read the diff, the
 PR body and every prior comment before proceeding. It fetches facts. Nothing in this review
-builds, runs a test or reruns CI: CI logs and JUnit reports are evidence to read (K5), in `$WORK/ci/` (`ci/manifest.json`).
+builds, runs a test or reruns CI: CI logs are evidence to read (K5), in `$WORK/ci/` (`ci/runs.json`, `ci/failed-<id>.log`).
 
 **Cross-file verification — before reporting any kernel/dispatch finding.** The diff shows changed lines, not the whole story. Grep the entire symbol family (`.cu` + `.cuh` + `.h`, or the whole module), not just files in the diff — sync/fence/atomics or the "other half" of a scatter often live in a header, and dispatch/else-branch completeness must be read in the full function, not the hunk. A "no synchronization" or "missing branch" finding based only on the diff is how false positives happen.
 
 **Classify every CI failure before blaming the PR.** A red check is not automatically the PR's fault:
-- Read the failed step/service (`ci/manifest.json`'s `failed_jobs`, each log's end). An external `docs/readthedocs.com` build failing on a `.claude/`-only or code-only change is unrelated infra (those files do not feed the RTD sphinx docs) — do not treat it as a content failure (ATOM#1549).
+- Read the failed step/service (`ci/failed-<id>.log`, each log's end). An external `docs/readthedocs.com` build failing on a `.claude/`-only or code-only change is unrelated infra (those files do not feed the RTD sphinx docs) — do not treat it as a content failure (ATOM#1549).
 - Compare against main: if main fails the same job in the same window, it is baseline/flaky, not a regression introduced here.
-- Expired CI logs (the manifest's `not_available`: `HTTP 410 Gone`) on old runs mean the failure is months-stale and meaningless against today's main — ask for a rebase + fresh run instead of quoting it.
+- Expired CI logs (an empty or missing `ci/failed-<id>.log`) on old runs mean the failure is months-stale and meaningless against today's main — ask for a rebase + fresh run instead of quoting it.
 
 ---
 

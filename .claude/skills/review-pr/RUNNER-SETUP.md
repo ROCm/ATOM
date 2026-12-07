@@ -249,9 +249,8 @@ the runner's user, with `timeout` at `ATOM_AGENT_TIMEOUT`, without the job's Git
 token in its environment; what it prints goes to `WORK/.agents/`, never to the job log,
 where a line could be a workflow command. A cancelled run or the job's timeout sends
 the step TERM, and `run_one.sh` ends its agents and classifies the run `flow`. The CI
-evidence K5 reads (the head's runs, the `Pre Checkin` JUnit report, failed jobs' logs)
-`fetch.sh` fetches first, bounded, into `$WORK/ci/`, with `ci/manifest.json` saying what
-is there and what is not (`_ci.py`).
+evidence K5 reads (the head's runs and each failed run's failed-step log) `fetch.sh`
+fetches with the runner's `gh` into `$WORK/ci/`.
 
 The runner needs git 2.41 or later (`fetch.sh` asks `git merge-tree --write-tree`
 whether the PR still merges into its base, and reads `.gitattributes` from the merge

@@ -183,10 +183,18 @@ print("\n".join(sorted({o for o in oids if o})))' "$WORK/pr_meta.json" "$WORK/re
 # a replay alike; GitHub's diff stops at 20000 lines, git's has no cap.
 merge_base_diff
 python3 "$SKILLS_ROOT/review-pr/_scope.py" record "$WORK" "$PROJECT_ROOT"
-# The head's CI runs, K5's JUnit report and the failed jobs' logs, into $WORK/ci/
-# (ci_evidence): the agents have no tool that reaches GitHub. A replay's are as of its
-# cutoff.
-ci_evidence
+# The head's CI runs (ci/runs.json) and each failed run's failed-step log (ci/failed-<id>.log,
+# its last 200 kB), for K5: the agents hold no GitHub token, so the runner's gh fetches them.
+mkdir -p "$WORK/ci"
+if gh run list --repo "$REPO" --commit "$HEAD_SHA" --limit 100 \
+     --json databaseId,workflowName,name,status,conclusion,url > "$WORK/ci/runs.json"; then
+  python3 -c 'import json, sys; print("\n".join(str(r["databaseId"]) for r in json.load(open(sys.argv[1])) if r["conclusion"] == "failure"))' \
+    "$WORK/ci/runs.json" | while IFS= read -r id; do
+      gh run view "$id" --repo "$REPO" --log-failed 2>&1 | tail -c 200000 > "$WORK/ci/failed-$id.log" || true
+    done
+else
+  echo "note: the head's CI runs could not be listed; ci/ is empty" >&2
+fi
 
 # Mechanical pre-filter for rule D9 (index x stride with no 64-bit widening), run here so
 # its candidate list is in context before the rule pass: an AST pass over scope.json's
@@ -284,5 +292,5 @@ echo "WORK=$WORK"
 echo "artifacts: pr.diff pr_meta.json$([ -f "$WORK/pr_files.jsonl" ] && printf ' pr_files.jsonl') reviews.jsonl review_comments.json \
 comments.txt how_to_confirm.txt scope.json prior.jsonl base_head.txt rules.txt rules.json rules_expanded.txt \
 applies.txt applies.json symbols.txt merge_target.txt validation_requirement.json validation.txt index_width_scan.txt\
-$([ -f "$WORK/ci/manifest.json" ] && printf ' ci/manifest.json')\
+$([ -f "$WORK/ci/runs.json" ] && printf ' ci/runs.json')\
 $([ -s "$WORK/range_diff.txt" ] && printf ' range_diff.txt')" | tee "$WORK/artifacts.txt"

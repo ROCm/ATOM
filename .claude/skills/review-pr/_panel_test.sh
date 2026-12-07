@@ -112,7 +112,7 @@ work() {  # -> a WORK as fetch.sh leaves it, for a PR changing a.py and b.py
   printf '{"line": "Scope: full -- PR #7", "whole": true, "round": {"round": 1}, "delta": null, "root": "%s", "base_tip": "%s", "files": {"a.py": {"status": "M", "additions": 1, "deletions": 0}, "b.py": {"status": "M", "additions": 1, "deletions": 0}}}\n' "$R" "$BASE" > "$W/scope.json"
   : > "$W/prior.jsonl"; echo diff > "$W/pr.diff"
   mkdir -p "$W/head"; echo x > "$W/head/a.py"
-  mkdir -p "$W/ci"; echo '{"runs": []}' > "$W/ci/manifest.json"
+  mkdir -p "$W/ci"; echo '[]' > "$W/ci/runs.json"
   echo "$W"
 }
 region() {  # <W> <agent> -> the lines that run run_panel on W with its collaborators stubbed

@@ -80,7 +80,7 @@ These are the classes ATOM's reviews missed most, counted over the logged misses
 the findings asked of authors (the PR that added this family says how they were counted).
 Text that lies, K1 and K2, is the #1 finding: the squash text and the docs, recipes and
 comments a change makes false. Each item is a look you take and then READ: a `git grep`,
-a CI log, a JUnit report. None of them is run as a test, and none is settled by a name.
+a CI log. None of them is run as a test, and none is settled by a name.
 The verdict names what you looked at (`K3 CLEAR -- git grep -n -w create_x $(cat
 $WORK/base_head.txt): 2 callers, both updated in the diff`).
 
@@ -134,18 +134,13 @@ none, or a constant in every build, means the guard is dead or decided at load.
 
 **K5 — The evidence is for this head and ran** ⚠️
 Derived by `review-evidence` (any path, build/product/prose/test).
-Read, do not run. The head's CI evidence is in `$WORK/ci/`, fetched before the review
-(downloading it needs a token you do not hold): `ci/manifest.json` lists every run
-at the head with its workflow `path`, `status` and `conclusion`; for the `Pre Checkin`
-run (`path` `.github/workflows/pre-checks.yaml`) the files of its `unit-test-report`
-artifact (every shard's JUnit XML on current runs, the one report on older ones); for
-every run, the end of each failed job's log (`failed_jobs[].log`, `truncated` when cut).
-A run, artifact or job `not_available` (in progress, a listing or download GitHub did
-not give, a bound passed, a file the runner could not write) is no evidence either way:
-say which. In a replay the manifest holds only
-the runs updated by `as_of`; none at the head is the usual case, and the verdict says so.
-For each test the PR adds or relies on, confirm in that JUnit report that each new test
-case ran: present, not `<skipped>`. A new test file must also pass alone and in any
+Read, do not run. The head's CI evidence is in `$WORK/ci/`, fetched before the review:
+`ci/runs.json` lists every run at the head (`workflowName`, `status`, `conclusion`, `url`),
+and `ci/failed-<id>.log` holds the end of each failed run's failed-step log. A run still in
+progress, or a log that is missing, is no evidence either way: say which.
+For each test the PR adds or relies on, confirm from the logs that it ran (not skipped)
+where a log shows it; where none does, say the run is unread rather than assume it passed.
+A new test file must also pass alone and in any
 order (no reliance on a module another test imported). For GPU numbers, accuracy runs
 and benchmarks, check the SHA they name is the head, or that `git diff <their-sha>
 <head>` does not touch the path they measure.

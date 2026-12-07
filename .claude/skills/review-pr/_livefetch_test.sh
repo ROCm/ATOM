@@ -76,9 +76,6 @@ check "the same bytes as git's diff from the merge base to the head" \
 check "gh was asked for no diff, nor anything else it does not answer" \
   "$(cat "$T/refused" 2>/dev/null)" ""
 check "the run's facts were recorded from it" "$([ -s "$W/scope.json" ] && echo yes || echo no)" "yes"
-check "the head's CI evidence is listed for the agents, in ci/manifest.json (_ci.py)" \
-  "$(python3 -c 'import json,sys; m=json.load(open(sys.argv[1])); print(m["head"], m["runs"], "not_available" in m)' "$W/ci/manifest.json" 2>&1)" \
-  "$HEAD [] False"
 git -C "$P" worktree remove --force "$W/merge-target" > /dev/null 2>&1
 
 rm -rf "$T"
