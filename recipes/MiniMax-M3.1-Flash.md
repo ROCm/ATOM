@@ -12,21 +12,10 @@ disaggregated serving with TP4 decodes see
 ## Launching Server
 
 ```bash
-docker run -it --network host --ipc host --shm-size 64g --group-add video \
-  --device /dev/kfd --device /dev/dri --cap-add SYS_PTRACE --security-opt seccomp=unconfined \
-  -e ROCR_VISIBLE_DEVICES=0,1,2,3 -v <workdir>:<workdir> rocm/atom-dev:latest bash
-```
-
-On machines where HIP numbers GPUs differently from `rocm-smi`, select the GPUs
-with `ROCR_VISIBLE_DEVICES` by GPU UUID (`GPU-<hex>` from
-`rocm-smi --showuniqueid`) instead of by index.
-
-```bash
 MODEL=/models/MiniMax-M3.1-Flash-Quark-MXFP4   # includes dspark/
-export AITER_LOG_LEVEL=WARNING
-export AITER_FLY_AR_PULL_MXFP8=1
-export ATOM_TOKENIZE_CACHE_MB=2048
-
+HIP_VISIBLE_DEVICES=0,1,2,3 \
+AITER_LOG_LEVEL=WARNING AITER_FLY_AR_PULL_MXFP8=1 ATOM_TOKENIZE_CACHE_MB=2048 \
+HSA_ENABLE_IPC_MODE_LEGACY=1 \
 python3 -m atom.entrypoints.openai_server \
   --model $MODEL --trust-remote-code -tp 4 --server-port 8000 \
   --kv_cache_dtype nvfp4 --index-cache-dtype nvfp4 --block-size 128 \
@@ -40,6 +29,11 @@ python3 -m atom.entrypoints.openai_server \
   --default-chat-template-kwargs '{"thinking_mode":"enabled"}' \
   2>&1 | tee server.log
 ```
+
+On machines where HIP numbers GPUs differently from `rocm-smi`, select the GPUs
+with `ROCR_VISIBLE_DEVICES` by GPU UUID (`GPU-<hex>` from
+`rocm-smi --showuniqueid`) instead of `HIP_VISIBLE_DEVICES`. `HSA_ENABLE_IPC_MODE_LEGACY=1` is needed by
+aiter's TP MegaMoE in a host-network container.
 
 - **`--moe-backend mega`** selects TP MegaMoE for the routed experts; decode
   steps of 8-128 rows (1-16 requests of a DSpark k=7 step) take the small-M

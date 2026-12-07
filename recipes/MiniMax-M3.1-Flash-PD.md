@@ -87,38 +87,29 @@ see [mesh/MiniMax-M3.md](mesh/MiniMax-M3.md); for single-instance M3.1 see
   request goes to the less loaded D. The router's prefix trees are trimmed
   every 300 s.
 
-## Setup
+## Launch
 
-Start a container on each node with
+Run every command inside a container on each node, started with
 [`atom/mesh/scripts/docker_start.sh`](../atom/mesh/scripts/docker_start.sh)
-(host network, privileged, RDMA libraries mounted), as in
-[pd_disaggregation_guide.md](pd_disaggregation_guide.md#setup). All commands
-below run inside the containers.
+(host network, privileged, RDMA libraries mounted). The commands below use:
 
 ```bash
-# Both nodes
 A_IP=<node A IP>          # P, D0, Store masters, router
 B_IP=<node B IP>          # D1
 MODEL=/models/MiniMax-M3.1-Flash-Quark-MXFP4   # same path on both nodes
 NUMA_EXEC="python3 /app/ATOM/.github/scripts/atomesh/numa_exec.py"   # numactl -N n -m n
-
-export AITER_LOG_LEVEL=WARNING
-export MC_NUM_QP_PER_EP=1            # every Mooncake process: owners, masters, P and D
-export MC_DISABLE_HIP=1              # Mooncake: no HIP IPC transport between P and D0 on node A
-export MOONCAKE_DISABLE_HIP_DMABUF=1 # matches the measured AMD Pensando (ionic) NICs; adjust to yours
-export HSA_ENABLE_IPC_MODE_LEGACY=1  # aiter's TP MegaMoE in a host-network container
 ```
 
-Owners need transparent huge pages. Drop the page cache and compact memory on
+### Step 1: Mooncake Store
+
+Owners need transparent huge pages: drop the page cache and compact memory on
 both nodes before starting them (the atomesh launcher does this with
 `.github/scripts/atomesh/drop_page_cache.py` and `compact_huge_pages.py`).
-
-### Step 1: Mooncake Store
 
 ```bash
 # Node A: one master per pool (rdma0-rdma3), bound to NUMA 1.
 for i in 0 1 2 3; do
-  HIP_VISIBLE_DEVICES=-1 $NUMA_EXEC 1 mooncake_master \
+  HIP_VISIBLE_DEVICES=-1 MC_NUM_QP_PER_EP=1 $NUMA_EXEC 1 mooncake_master \
     --rpc_port=$((26051 + 100 * i)) --rpc_thread_num=32 \
     --enable_http_metadata_server=true --http_metadata_server_host=$A_IP \
     --http_metadata_server_port=$((26080 + 100 * i)) --metrics_port=$((26090 + 100 * i)) \
@@ -132,6 +123,7 @@ done
 # owner HOST NUMA POOL GIB PORT: one owner on NIC rdma<POOL>, registered with that pool's master.
 owner() {
   HIP_VISIBLE_DEVICES=-1 GLIBC_TUNABLES=glibc.malloc.hugetlb=1 \
+  MC_NUM_QP_PER_EP=1 MOONCAKE_DISABLE_HIP_DMABUF=1 \
   MC_MAX_MR_SIZE=68719476736 MC_TCP_BIND_ADDRESS=$1 \
   $NUMA_EXEC $2 mooncake_client --host=$1 --port=$5 \
     --master_server_address=$A_IP:$((26051 + 100 * $3)) \
@@ -169,6 +161,8 @@ POOLS=$(for i in 0 1 2 3; do
     $i $A_IP $((26051 + 100 * i)) $A_IP $((26080 + 100 * i)); done)
 
 HIP_VISIBLE_DEVICES=0,1,2,3 \
+AITER_LOG_LEVEL=WARNING \
+MC_NUM_QP_PER_EP=1 MC_DISABLE_HIP=1 MOONCAKE_DISABLE_HIP_DMABUF=1 \
 ATOM_HOST_IP=$A_IP \
 VLLM_PP_LAYER_PARTITION=16,16,16,12 \
 ATOM_PD_MINIMAX_LANDING=1 ATOM_PD_SEND_PROCESS=1 ATOM_PD_EARLY_HANDOFF=0 \
@@ -194,6 +188,8 @@ D_CUDAGRAPH="[1,2,3,4,5,6,7,8,10,12,14,16,20,24,28,32,40,48,56,64,80,96,112,128,
 # decode HOST HANDSHAKE_PORT
 decode() {
   HIP_VISIBLE_DEVICES=4,5,6,7 \
+  AITER_LOG_LEVEL=WARNING HSA_ENABLE_IPC_MODE_LEGACY=1 \
+  MC_NUM_QP_PER_EP=1 MC_DISABLE_HIP=1 MOONCAKE_DISABLE_HIP_DMABUF=1 \
   ATOM_HOST_IP=$1 \
   ATOM_PD_MINIMAX_LANDING=1 ATOM_TOKENIZE_CACHE_MB=2048 \
   AITER_FLY_AR_PULL_MXFP8=1 \
@@ -213,6 +209,12 @@ decode $B_IP 6301
 
 D registers its P/D KV on the NICs of GPUs 4-7 (`ib_device`), so P's sends
 and the Store traffic on `rdma0`-`rdma3` do not share a NIC with D's receives.
+
+The Mooncake variables: `MC_NUM_QP_PER_EP=1` in every Mooncake process,
+`MC_DISABLE_HIP=1` keeps P and D0 on node A off Mooncake's HIP IPC transport,
+and `MOONCAKE_DISABLE_HIP_DMABUF=1` matches the AMD Pensando (ionic) NICs these
+commands were run on; adjust it to your NICs. `HSA_ENABLE_IPC_MODE_LEGACY=1` is
+needed by aiter's TP MegaMoE in a host-network container.
 
 On machines where HIP numbers GPUs differently from `rocm-smi`, select the GPUs
 of P and D with `ROCR_VISIBLE_DEVICES` by GPU UUID (`GPU-<hex>` from
