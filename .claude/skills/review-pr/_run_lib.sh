@@ -15,6 +15,18 @@
 # The headless Claude Code entrypoint every agent runs. A runner whose agent needs a
 # wrapper names it in its .env (RUNNER-SETUP.md section 2); nothing here names one.
 : "${ATOM_REVIEW_AGENT:=claude}"
+# How long the agent's one-word answer (agent_ping) may take, its start included.
+: "${ATOM_MODEL_PROBE_TIMEOUT:=120}"
+# What every agent command carries after its entrypoint, the prompt after it (run_panel's
+# finders and verifiers, agent_ping): headless (-p), no permission prompt -- the sandbox
+# is the bound -- and no web tools. The model provider runs WebSearch on its own side,
+# where the sandbox's network does not reach, so a hosted endpoint would search the web
+# for an agent that the sandbox keeps off it; WebFetch goes the same way. Both are removed
+# from every agent's tools (RUNNER-SETUP.md 2d). --disallowedTools takes the names that
+# follow it up to the next option, so -p ends the list before the prompt.
+AGENT_ARGS=(--disallowedTools WebSearch WebFetch -p --dangerously-skip-permissions)
+# The prompt agent_ping sends: the smallest answer an agent gives.
+PING_PROMPT="Reply with the single word: ok"
 
 . "$(dirname "${BASH_SOURCE[0]}")/_sandbox.sh"
 
@@ -82,111 +94,20 @@ preflight_prompts() {  # <skill dir>
   fi
 }
 
-# Model-backend health gate: a review is worthless if the backend is down, and a dead one
-# otherwise hangs ~40s per agent call and dies silently mid-review. When the runner names an
-# endpoint of its own (ANTHROPIC_BASE_URL: a self-hosted backend or a gateway), deep-probe it
-# with a REAL 1-token inference -- not the shallow /health, which stays green while inference
-# is wedged -- and fail fast with a clear signal. With ANTHROPIC_BASE_URL unset the agent talks
-# to Claude Code's default endpoint, api.anthropic.com, with a credential Claude Code holds
-# itself (an API key or its own login) that this script has no copy of: nothing is probed
-# there, and an agent's failure is classified as any other (agent_fail).
-# The model the probe names is ANTHROPIC_MODEL, the one the agent sends too; unset, the
-# first the endpoint itself lists at /v1/models (probe_model), so no model name is assumed
-# here; an endpoint that lists none gets requests naming none, which an OpenAI-compatible
-# server serving one model answers, and which otherwise end as a probe failure saying so.
-model_probe() {
-  if [ -n "${ANTHROPIC_BASE_URL:-}" ]; then
-    say "model backend health probe..."
-    _probe_t0=$(date +%s)
-    # ANTHROPIC_BASE_URL names where to reach the backend, not what shape it speaks: a
-    # self-hosted one is usually OpenAI-compatible (/v1/chat/completions, tried first,
-    # below), but a gateway may serve the Anthropic shape (/v1/messages, its own headers)
-    # behind this same var. Forward any gateway-specific headers the operator configured
-    # (ANTHROPIC_CUSTOM_HEADERS, "Name: value, Name2: value2" -- same format Claude Code
-    # itself reads) to every request.
-    _hdrs=(-H 'Content-Type: application/json')
-    if [ -n "${ANTHROPIC_CUSTOM_HEADERS:-}" ]; then
-      while IFS= read -r _h; do
-        [ -n "$_h" ] && _hdrs+=(-H "$_h")
-      done < <(printf '%s' "$ANTHROPIC_CUSTOM_HEADERS" | tr ',' '\n' | sed 's/^ *//')
-    fi
-    _anth=(-H "x-api-key: ${ANTHROPIC_API_KEY:-}" -H 'anthropic-version: 2023-06-01')
-    _model=${ANTHROPIC_MODEL:-$(probe_model)}
-    _code=$(curl -s -m "${ATOM_MODEL_PROBE_TIMEOUT:-30}" --noproxy '*' \
-      "$ANTHROPIC_BASE_URL/v1/chat/completions" "${_hdrs[@]}" \
-      -d "$(probe_body "$_model")" -o /dev/null -w '%{http_code}' 2>/dev/null || true)
-    _code2=""
-    if [ "$_code" != "200" ]; then
-      _code2=$(curl -s -m "${ATOM_MODEL_PROBE_TIMEOUT:-30}" --noproxy '*' \
-        "$ANTHROPIC_BASE_URL/v1/messages" "${_hdrs[@]}" "${_anth[@]}" \
-        -d "$(probe_body "$_model")" -o /dev/null -w '%{http_code}' 2>/dev/null || true)
-      [ "$_code2" = "200" ] && _code="$_code2"
-    fi
-    if [ "$_code" != "200" ]; then
-      probe_failed "$_code" "$_code2"
-    else
-      say "model backend ok${_model:+ ($_model)}"
-      # Backend-slow fallback: one token this slow means several concurrent finders would not
-      # finish inside the budget, so this run uses one finder, and the card says so.
-      _probe_s=$(( $(date +%s) - _probe_t0 ))
-      if [ "$_probe_s" -gt "${ATOM_SLOW_PROBE_S:-15}" ] && [ "${ATOM_REVIEW_FINDERS:-1}" != 1 ]; then
-        say "the model backend took ${_probe_s}s for one token -- one finder this run"
-        ATOM_REVIEW_FINDERS=1
-        ATOM_REVIEW_FINDERS_WHY="backend slow: one token took ${_probe_s}s"
-      fi
-    fi
-  fi
-}
-
-# The first model id the endpoint lists (GET /v1/models: `data[0].id`, in the OpenAI and
-# the Anthropic shape alike), read by json; nothing when it lists none or does not answer.
-probe_model() {
-  curl -s -m "${ATOM_MODEL_PROBE_TIMEOUT:-30}" --noproxy '*' "$ANTHROPIC_BASE_URL/v1/models" \
-    "${_hdrs[@]}" "${_anth[@]}" 2>/dev/null \
-    | python3 -I -c '
-import json, sys
-try:
-    listed = json.load(sys.stdin)
-except ValueError:
-    sys.exit(0)
-data = listed.get("data") if isinstance(listed, dict) else None
-first = data[0] if isinstance(data, list) and data else None
-if isinstance(first, dict) and isinstance(first.get("id"), str):
-    print(first["id"])
-'
-}
-
-# A one-token request, as JSON, naming <model> (none when empty); one body serves both
-# shapes: each reads `model`, `messages` and `max_tokens` alike.
-probe_body() {  # <model>
-  python3 -I -c '
-import json, sys
-body = {"messages": [{"role": "user", "content": "ping"}], "max_tokens": 1}
-if sys.argv[1]:
-    body["model"] = sys.argv[1]
-print(json.dumps(body))
-' "$1"
-}
-
-# A probe neither shape answered 200, classified by what came back on the two (curl's
-# %{http_code}: 000 when no HTTP answer came, a connection refused or the timeout):
-#   - no answer or a 5xx on either: the backend is down or wedged -- model, its owner's;
-#   - else a 401 or 403 on either: the endpoint refused the probe's credential -- env,
-#     the runner's ANTHROPIC_API_KEY / ANTHROPIC_CUSTOM_HEADERS;
-#   - else any other status (a 404 on both shapes among them): the endpoint answered
-#     and serves neither request -- env, the runner's ANTHROPIC_BASE_URL / ANTHROPIC_MODEL.
-#     A 404 on both is no longer let through: the agents send the Anthropic shape the
-#     probe just saw refused, so the run would fail later, as a backend fault paging the
-#     model owner.
-probe_failed() {  # <OpenAI-shape code> <Anthropic-shape code>
-  local seen="'$1' / '$2'"
-  case " $1 $2 " in
-    *" 000 "*|*" 5"[0-9][0-9]" "*|"  "*|*"  ")
-      fail model 5 "model backend unavailable at $ANTHROPIC_BASE_URL: the deep inference probe got no answer or a server error (OpenAI / Anthropic shape: $seen)" ;;
-    *" 401 "*|*" 403 "*)
-      fail env 5 "the model endpoint $ANTHROPIC_BASE_URL refused the probe's credential (OpenAI / Anthropic shape: $seen) -- check ANTHROPIC_API_KEY and ANTHROPIC_CUSTOM_HEADERS in the runner .env" ;;
-  esac
-  fail env 5 "the model endpoint $ANTHROPIC_BASE_URL answered but served neither probe (OpenAI / Anthropic shape: $seen; model: ${_model:-none named, the endpoint lists none}) -- check ANTHROPIC_BASE_URL and ANTHROPIC_MODEL in the runner .env"
+# Whether the model answers, asked of the agent itself: <agent> run in SBX exactly as the
+# panel runs it (its argv, AGENT_ARGS; its environment, sandbox_env; its network,
+# SBX_EXITS), with a one-word prompt. No request is made here by hand, so what is checked
+# is what the review needs: that agent, with its credential, at its endpoint, naming its
+# model. PING_CLASS: `ok` (it exited 0 and printed an answer), else the sandbox's outcome
+# class (sandbox_outcome), `agent:0` when it exited 0 and printed nothing. What it
+# printed goes to <log> and <log>.err, never the job log. Run in the shell that built SBX
+# (sandbox_argv), never a command substitution.
+agent_ping() {  # <agent> <log>
+  rm -f "$SBX_STATUS"
+  "${SBX[@]}" "$1" "${AGENT_ARGS[@]}" "$PING_PROMPT" > "$2" 2> "$2.err" || true
+  sandbox_end "$SBX_UNIT"
+  PING_CLASS=$(sandbox_outcome "$SBX_STATUS")
+  if [ "$PING_CLASS" = agent:0 ] && [ -s "$2" ]; then PING_CLASS=ok; fi
 }
 
 # A file whose text the PR or an agent controls, in the job log: between GitHub's
@@ -437,7 +358,7 @@ run_panel() {
   for n in "$NF" "$NV"; do
     case "$n" in ''|*[!0-9]*|0) fail flow 2 "ATOM_REVIEW_FINDERS / ATOM_REVIEW_VERIFIERS must be a positive count, not '$n'" ;; esac
   done
-  PANEL_NOTE="${ATOM_REVIEW_FINDERS_WHY:-}"
+  PANEL_NOTE=""
   # Seat k: the refuter alone for one seat; with more, a second family and the worker's own
   # alternate (the second family first), so the panel mixes families whenever one exists.
   SECOND="$(second_agent)"
@@ -468,7 +389,7 @@ run_panel() {
     fail env 9 "the agents reach no network but the model endpoint (ANTHROPIC_BASE_URL, else api.anthropic.com) and, live, api.github.com, and ANTHROPIC_BASE_URL names none they can be given ($(cat "$SBX_DIR/exits.err")); nothing ran -- RUNNER-SETUP.md 'Agent sandbox'"
   fi
   mkdir -p "$SBX_DIR/probe"
-  sandbox_for "$SBX_DIR/probe"
+  sandbox_argv "$SBX_DIR/probe" "$AGENT_ROOT" "$ATOM_MODEL_PROBE_TIMEOUT" ${TREES[@]+"${TREES[@]}"}
   # In this shell, which built SBX (sandbox_argv), not a command substitution's.
   sandbox_ok true 2> "$SBX_DIR/probe.err" \
     || { _sbx_err=$(cat "$SBX_DIR/probe.err"); fail env 9 "the agent sandbox (bubblewrap) could not be set up on this runner: ${_sbx_err:-bwrap failed}; the panel did not run and nothing is posted -- RUNNER-SETUP.md 'Agent sandbox'"; }
@@ -479,6 +400,23 @@ run_panel() {
   for _a in "${_agents[@]}"; do
     sandbox_ok "$_a" --version >/dev/null 2>&1 \
       || fail env 9 "the agent $_a does not start inside its sandbox on this runner; the panel did not run and nothing is posted -- RUNNER-SETUP.md 'Agent sandbox' (ATOM_SANDBOX_RO, the ATOM_SANDBOX_* limits)"
+  done
+  # Then each answers a one-word prompt there, as it will be run (agent_ping): one that
+  # starts and does not answer is the model's -- its endpoint down, its credential
+  # refused, its model not served -- and nothing runs. One that answers slowly (past
+  # ATOM_SLOW_PROBE_S, default 15s) would not finish several concurrent finders inside
+  # the budget: this run uses one finder, and the card says so.
+  for _a in "${_agents[@]}"; do
+    _ping_t0=$(date +%s)
+    agent_ping "$_a" "$SBX_DIR/ping.log"
+    [ "$PING_CLASS" = ok ] \
+      || fail model 5 "the agent $_a, run in its sandbox as the panel runs it, gave no answer to a one-word prompt ($PING_CLASS, within ATOM_MODEL_PROBE_TIMEOUT=${ATOM_MODEL_PROBE_TIMEOUT}s): the model endpoint (${ANTHROPIC_BASE_URL:-api.anthropic.com, the Claude Code default}) is down, refused the agent's credential, or does not serve its model; what it printed is in .sandbox/ping.log; the panel did not run and nothing is posted"
+    _ping_s=$(( $(date +%s) - _ping_t0 ))
+    if [ "$_a" = "$AGENT" ] && [ "$_ping_s" -gt "${ATOM_SLOW_PROBE_S:-15}" ] && [ "$NF" != 1 ]; then
+      say "the agent took ${_ping_s}s for a one-word answer -- one finder this run"
+      NF=1
+      PANEL_NOTE="${PANEL_NOTE:+$PANEL_NOTE; }backend slow: a one-word answer took ${_ping_s}s"
+    fi
   done
   phase worker
   say "finders ($NF)..."
@@ -493,7 +431,7 @@ run_panel() {
     { sandbox_for "$d" &&
       run_agent "finder-$k" "$SBX_DIR/finder-$k.prompt" "$d/card.json" \
         "$SBX_DIR/finder-$k.cause" "$SBX_DIR/finder-$k" "$SBX_STATUS" \
-        "${SBX[@]}" "${WORKER_CMD[@]}"; } &
+        "${SBX[@]}" "$AGENT" "${AGENT_ARGS[@]}"; } &
     pids+=("$!")
   done
   # A finder that did not finish keeps its place (an empty argument), so a finding's id
@@ -534,7 +472,7 @@ run_panel() {
       { sandbox_for "$s" &&
         run_agent "verifier $k" "$SBX_DIR/$name.prompt" "$s/ballot.jsonl" \
           "$SBX_DIR/$name.cause" "$SBX_DIR/$name" "$SBX_STATUS" \
-          "${SBX[@]}" "$a" -p --dangerously-skip-permissions; } &
+          "${SBX[@]}" "$a" "${AGENT_ARGS[@]}"; } &
       pids+=("$!")
     done
     fault=""; timed=""

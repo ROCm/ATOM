@@ -236,18 +236,29 @@ E="$T/e2e"; mkdir -p "$E/repo/skill" "$E/tmp" "$E/ws" "$E/bin"
 git -C "$E/repo" init -q
 for f in run_one.sh _run.sh _sandbox.sh _sandbox_run.py _sandbox_net.py; do ln -s "$S/$f" "$E/repo/skill/$f"; done
 { printf '. %q\n' "$S/_run_lib.sh"
-  echo 'prompt_gate() { :; }; model_probe() { :; }; reviewed_stop() { :; }'
+  echo 'prompt_gate() { :; }; reviewed_stop() { :; }'
   echo 'fetch_work() { W="$REVIEW_PR_RUN_DIR"; echo fetched > "$W/fetch.out"; }'
   echo 'agent_root() { AGENT_ROOT="$PROJ"; }'
   echo 'run_panel() { NF=1; VERIFIERS=("$AGENT"); }'
   echo 'gate_and_collect() { mkdir -p "$SKILL/reports/PR-$PR"; echo card > "$SKILL/reports/PR-$PR/card.md"; }'
 } > "$E/repo/skill/_run_lib.sh"
 printf '#!/bin/sh\nexit 0\n' > "$E/bin/gh"; chmod +x "$E/bin/gh"
-rc=0; PATH="$E/bin:$PATH" TMPDIR="$E/tmp" GITHUB_WORKSPACE="$E/ws" \
+rc=0; env -u ANTHROPIC_API_KEY -u ANTHROPIC_AUTH_TOKEN CLAUDE_CODE_OAUTH_TOKEN=t \
+  PATH="$E/bin:$PATH" TMPDIR="$E/tmp" GITHUB_WORKSPACE="$E/ws" \
   bash "$E/repo/skill/run_one.sh" 1 o/r > "$E/out" 2>&1 || rc=$?
 check "a review that succeeds: exit 0, no status, its card, no run directory left" \
   "$rc $(cat "$E/ws/.atom-review-status" 2>/dev/null)$(cat "$E/repo/skill/reports/PR-1/card.md" 2>/dev/null) $(ls -A "$E/tmp")" \
   "0 card "
+# None of the agent's credential variables set (_sandbox.sh AGENT_CREDENTIALS): no agent
+# could authenticate, so the run stops before fetching anything, as the runner's (env).
+rm -rf "$E/repo/skill/reports"
+rc=0; env -u ANTHROPIC_API_KEY -u ANTHROPIC_AUTH_TOKEN -u CLAUDE_CODE_OAUTH_TOKEN \
+  PATH="$E/bin:$PATH" TMPDIR="$E/tmp" GITHUB_WORKSPACE="$E/ws" \
+  bash "$E/repo/skill/run_one.sh" 1 o/r > "$E/out" 2>&1 || rc=$?
+check "no agent credential set: exit 5, status env naming the three, nothing fetched" \
+  "$rc $(cut -f1 "$E/ws/.atom-review-status" 2>/dev/null) $(grep -c 'none of ANTHROPIC_API_KEY ANTHROPIC_AUTH_TOKEN CLAUDE_CODE_OAUTH_TOKEN is set' "$E/ws/.atom-review-status") $(ls "$E/repo/skill/reports" 2>/dev/null)" \
+  "5 env 1 "
+rm -f "$E/ws/.atom-review-status"
 
 # No user manager to ask (no XDG_RUNTIME_DIR runtime, no session bus): run_one.sh starts
 # no run, and its status names the runner (env), for the notify step to route.

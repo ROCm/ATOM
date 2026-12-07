@@ -353,9 +353,6 @@ echo "[lost review]"
 # be exercised here -- the job only runs from the default branch.
 suite "lost_review_test.py" python3 "$S/lost_review_test.py"
 
-# The model backend health probe's classes (model_probe), real curl against a stub HTTP server, are
-# _probe_test.py's, in the unit lane.
-
 # Families are the kinds of path a PR changes (triage.py FAMILIES, _atom_triage.kind),
 # never what a file's text says: rules.md and SKILL.md quote the tokens they describe, and
 # a text scan once derived 20 inapplicable rules for a diff that only edited the reviewer
@@ -572,16 +569,24 @@ t "and says so when check_prompts prints nothing" "$(_pf_gate "$(_stand_in 'rais
   "$(printf '  ❌ check_prompts.py refused (exit 7); what it said:\n\nok=0 bad=1')"
 
 # The model endpoint is configuration only when it is not Claude Code's default: with
-# ANTHROPIC_BASE_URL unset preflight's model lines are green and the exit is
-# api.anthropic.com:443; set, the exit follows it and the endpoint itself is probed.
-_pf_model() {  # [ANTHROPIC_BASE_URL] -> preflight --model's lines, then its exit code
-  env -u ANTHROPIC_BASE_URL ${1:+ANTHROPIC_BASE_URL="$1"} ATOM_REVIEW_AGENT=true \
-    bash "$S/preflight.sh" --model 2>&1 | sed 's/ — .*//'; echo "rc=${PIPESTATUS[0]}"
+# ANTHROPIC_BASE_URL unset the exit is api.anthropic.com:443, set it follows it. The
+# credential is one of _sandbox.sh's AGENT_CREDENTIALS, each enough alone; none set is
+# red. Nothing here asks the model: the agent's own answer is preflight's sandbox line.
+_pf_model() {  # [NAME=value...] -> preflight --model's lines, then its exit code
+  env -u ANTHROPIC_BASE_URL -u ANTHROPIC_API_KEY -u ANTHROPIC_AUTH_TOKEN -u CLAUDE_CODE_OAUTH_TOKEN \
+    ATOM_REVIEW_AGENT=true "$@" bash "$S/preflight.sh" --model 2>&1 | sed 's/ — .*//'; echo "rc=${PIPESTATUS[0]}"
 }
-t "preflight's model lines are green with ANTHROPIC_BASE_URL unset" "$(_pf_model)" \
-  "$(printf '  ✅ ATOM_REVIEW_AGENT runnable (true)\n  ✅ the agents'"'"' exits: the model endpoint (api.anthropic.com:443, the Claude Code default) and api.github.com:443\nrc=0')"
-t "set, the endpoint is probed and the exit follows it" "$(_pf_model http://127.0.0.1:9)" \
-  "$(printf '  ✅ ATOM_REVIEW_AGENT runnable (true)\n  ❌ model endpoint answers (http://127.0.0.1:9)\n  ✅ the agents'"'"' exits: the model endpoint (http://127.0.0.1:9) and api.github.com:443\nrc=1')"
+_pf_lines() {  # <credential line mark> <exit> <rc>
+  printf '  ✅ ATOM_REVIEW_AGENT runnable (true)\n  %s an agent credential is set (one of ANTHROPIC_API_KEY ANTHROPIC_AUTH_TOKEN CLAUDE_CODE_OAUTH_TOKEN)\n  ✅ the agents'"'"' exits: the model endpoint (%s) and api.github.com:443\nrc=%s' "$@"
+}
+for _cred in ANTHROPIC_API_KEY ANTHROPIC_AUTH_TOKEN CLAUDE_CODE_OAUTH_TOKEN; do
+  t "preflight's model lines are green with $_cred alone and ANTHROPIC_BASE_URL unset" \
+    "$(_pf_model "$_cred=x")" "$(_pf_lines ✅ 'api.anthropic.com:443, the Claude Code default' 0)"
+done
+t "set, the exit follows it" "$(_pf_model CLAUDE_CODE_OAUTH_TOKEN=x ANTHROPIC_BASE_URL=http://127.0.0.1:9)" \
+  "$(_pf_lines ✅ http://127.0.0.1:9 0)"
+t "no credential variable set is red" "$(_pf_model ANTHROPIC_FOUNDRY_API_KEY=x)" \
+  "$(_pf_lines ❌ 'api.anthropic.com:443, the Claude Code default' 1)"
 
 # The pollution case needs REAL skill prose, not a one-line stand-in: a synthetic hunk
 # trips no family and the test passes with the filter removed -- it did, until this was

@@ -86,10 +86,12 @@ latter worth watching:
   one 7-file PR spent over 40 minutes in the worker alone and the run died in the
   refuter. The run budget is 7200 s; a second concurrent stream eats into headroom that
   a single stream has already been observed to exhaust.
-- The health gate cannot see this. It deep-probes with a real one-token inference, which
-  catches a wedged backend, but it does not time the response — so a model server that
-  is healthy and congested is indistinguishable from one that is healthy and idle. The
-  failure mode it would produce is a timeout an hour later, not a refusal up front.
+- The health gate sees little of this. It asks each agent for a one-word answer in its
+  sandbox (`_run_lib.sh` `agent_ping`), which catches a backend that is down or wedged,
+  and an answer slower than `ATOM_SLOW_PROBE_S` drops the run to one finder; but one
+  short answer says little about a review tens of thousands of tokens long, so a model
+  server that is congested can still pass it. The failure mode it would produce is a
+  timeout an hour later, not a refusal up front.
 
 `queue_gate.py` does not close this either: it reasons about ATOM's own queue ("the
 runner runs one review at a time") and has no visibility into the other repo's runner.
@@ -110,9 +112,8 @@ CPU and disk contention exists too; the review itself needs no GPU (see above).
 Everything below is detail. This is what has to happen, and in what order.
 
 **The one hard gate: the workflow must be on `main`.** GitHub runs `issue_comment`
-workflows only from the default branch, so until ROCm/ATOM#2762 merges, nobody writing
-`atom-bot review` triggers anything — configured runner or not. Merging is the
-prerequisite for going live, not the result of it.
+workflows only from the default branch, so a change to the workflow takes effect once
+it merges, not before — configured runner or not.
 
 **Three things the runner's owner sets up once:**
 
@@ -141,7 +142,7 @@ prerequisite for going live, not the result of it.
    run only, and must say the same. `_publish.py` asks GitHub whose token it holds and
    refuses to post unless it is that login's.
 
-**Then:** anyone on `authorized.txt` (109 logins) writes `atom-bot review` on a line of
+**Then:** anyone on `authorized.txt` writes `atom-bot review` on a line of
 its own in a PR comment. No `@` needed -- the trigger is text, not a mention, and it
 matches `atom-bot review` whatever account answers. The reply will come from `aiter-bot`
 while that is the configured login; the trigger word and the answering account do not
@@ -169,10 +170,9 @@ no run, no reply, nothing to notice. If that turns out to bite people, widen the
 `contains()` to `'atom-bot'` and let the script keep deciding; the gate only exists to
 be cheap, not to be precise.
 
-**What is still unproven at that point:** whether `aiter-bot`'s token can create a
-review. Nothing has exercised it yet -- aiter's own bot has posted zero reviews since
-its PR merged. The first run answers it, and answers it loudly: a refused post exits
-non-zero with the API's own words rather than failing quietly.
+**What the first run proves:** whether `aiter-bot`'s token can create a review on
+ROCm/ATOM. It answers loudly: a refused post exits non-zero with the API's own words
+rather than failing quietly.
 
 ## 1. Register the runner (host only — needs your GitHub credentials)
 
@@ -217,9 +217,10 @@ one list of them (preflight checks each is set; check_prompts.py checks each blo
 names each). Run a block as the runner's user: `$(id -u)` is that user's uid. The two
 blocks differ only in where the model is; `/srv/atom-runner` stands for `<runner-dir>`.
 
-Every runner sets the agent; the model endpoint is configuration only when it is not
-Claude Code's default. The agents' sandbox reaches no network but the model endpoint and,
-live, `api.github.com:443` (section 2d):
+Every runner sets the agent and its credential; the model endpoint is configuration
+only when it is not Claude Code's default, and the default needs none. The agents'
+sandbox reaches no network but the model endpoint and, live, `api.github.com:443`
+(section 2d):
 
 - `ATOM_REVIEW_AGENT` — the headless Claude Code entrypoint each finder and verifier
   runs (default `claude` on `PATH`). A runner whose agent needs a wrapper (its own
@@ -227,14 +228,26 @@ live, `api.github.com:443` (section 2d):
   reaches only the model endpoint below.
 - `ATOM_REVIEW_REFUTER_AGENT` — optional: an entrypoint of a **different** model family
   for the verifier seats (`_run_lib.sh` `second_agent`). It must be one
-  executable: the panel appends `-p --dangerously-skip-permissions` after it, so a
+  executable: the panel appends `_run_lib.sh`'s `AGENT_ARGS` (`--disallowedTools
+  WebSearch WebFetch -p --dangerously-skip-permissions`) after it, so a
   command that needs its own flags first is a one-line wrapper script the runner
   supplies (`exec <cmd> <flags> "$@"`). Unset, every seat is the worker's own family.
-- `ANTHROPIC_BASE_URL` — optional: the endpoint that agent talks to, as an http(s) URL
-  naming a host name or a loopback address. Unset, the agent talks to Claude Code's
-  default endpoint and the sandbox's model exit is `api.anthropic.com:443`
-  (`_sandbox_net.py` `DEFAULT_MODEL_URL`); set, the exit follows it, and `run_one.sh`
-  deep-probes it before any agent starts (`_run_lib.sh` `model_probe`).
+- The agent's credential — one of `ANTHROPIC_API_KEY`, `ANTHROPIC_AUTH_TOKEN` or
+  `CLAUDE_CODE_OAUTH_TOKEN` (`_sandbox.sh` `AGENT_CREDENTIALS`, the variables Claude Code
+  authenticates with); `claude setup-token` gives a `CLAUDE_CODE_OAUTH_TOKEN`. The
+  sandbox passes these three and no other credential. Its `$HOME` is empty by design,
+  so a login Claude Code keeps under `~/.claude` is not seen there: a runner with none
+  of the three set reviews nothing (`env`, in `preflight.sh` and `run_one.sh`).
+- `ANTHROPIC_BASE_URL` — optional, and not needed for Claude Code's default endpoint:
+  the endpoint that agent talks to, as an http(s) URL naming a host name or a loopback
+  address. Unset, the agent talks to Claude Code's default endpoint and the sandbox's
+  model exit is `api.anthropic.com:443` (`_sandbox_net.py` `DEFAULT_MODEL_URL`); set,
+  the exit follows it.
+
+Whether the model answers is asked of the agent itself, either way: before the panel,
+`run_one.sh` runs each agent in its sandbox exactly as the panel runs it, with a
+one-word prompt (`_run_lib.sh` `agent_ping`), and `preflight.sh` does the same. An
+agent that starts and does not answer is `model`; no request is made by hand.
 
 **A model endpoint reached over the network:**
 
@@ -247,6 +260,7 @@ GH_CONFIG_DIR=/srv/atom-runner/gh-config
 XDG_RUNTIME_DIR=/run/user/$(id -u)
 PATH=/usr/local/bin:/usr/bin:/bin
 ATOM_REVIEW_AGENT=claude
+CLAUDE_CODE_OAUTH_TOKEN=<the token claude setup-token printed>
 ANTHROPIC_BASE_URL=https://model-gateway.example.com
 EOF
 ```
@@ -261,19 +275,21 @@ GH_CONFIG_DIR=/srv/atom-runner/gh-config
 XDG_RUNTIME_DIR=/run/user/$(id -u)
 PATH=/usr/local/bin:/usr/bin:/bin
 ATOM_REVIEW_AGENT=/usr/local/bin/claude   # or wherever the local claude binary lives
+ANTHROPIC_API_KEY=<the key the local server accepts>
 ANTHROPIC_BASE_URL=http://localhost:30000
 EOF
 ```
 
 Do not copy another bot's `.env` verbatim without checking that it names this runner's
 agent, and its endpoint where it has one of its own: `preflight.sh`'s "headless agent"
-check runs that agent and probes a named endpoint.
+check runs that agent in its sandbox with a one-word prompt.
 
 **Not** set in either block, because they are policy, not machine fact, and already
 live in the repo: `ATOM_RUN_BUDGET`, `ATOM_AGENT_TIMEOUT`, `ATOM_REVIEW_RETRIES`,
 `ATOM_REVIEW_FINDERS` and `ATOM_REVIEW_VERIFIERS` (counts, 1 each by default: one finder
-and the refuter, until `evals/` scores the panel; with more than one finder the health
-probe sets 1 again when one token takes over `ATOM_SLOW_PROBE_S`, default 15 s; with more
+and the refuter, until `evals/` scores the panel; with more than one finder the run
+uses 1 again when the agent's one-word answer takes over `ATOM_SLOW_PROBE_S`, default
+15 s; with more
 than one seat the verifiers alternate a second family and the worker's), any `*_OWNER`. A value parked in `.env` outlives the reason it was added, and nothing
 reviews it — follow `run_one.sh`'s own defaults and failure-message hints instead of
 pre-guessing an override here.
@@ -380,15 +396,17 @@ trees; `$HOME` and `/tmp` are empty and private. An agent installed or configure
 anywhere else -- a wrapper's own configuration directory included -- needs
 `ATOM_SANDBOX_RO` in the `.env`: the paths it must read, space-separated.
 
-`preflight.sh`'s `[agent sandbox]` builds the same sandbox and starts each configured
-agent in it (`--version`); `run_one.sh` does the same before any agent runs, and a
-runner where one cannot start reports `env`.
+`preflight.sh`'s `[agent sandbox]` builds the same sandbox, starts each configured
+agent in it (`--version`) and asks each for a one-word answer there, run as a review
+runs it (`agent_ping`); `run_one.sh` does the same before any agent runs: a runner
+where one cannot start reports `env`, one that starts and does not answer `model`.
 
 What an agent can reach, and cannot: it writes only its own directory (and its private
 `/tmp` and `$HOME`, gone when it ends), all three in one tmpfs of `ATOM_SANDBOX_FS`
 bytes, and with everything it starts it stays inside its scope's memory and task limits; it reads no bot token, `~/.git-credentials`, gh
-login, runner `.env` or runner credential, and its environment holds only the model
-backend's variables, locale and `PATH` (no proxy) -- plus, in a live review, the run's
+login, runner `.env` or runner credential, and its environment holds only its own
+credential and endpoint variables (`_sandbox.sh` `AGENT_CREDENTIALS`,
+`AGENT_ENDPOINT_VARS`), locale and `PATH` (no proxy) -- plus, in a live review, the run's
 read-only job token (`ATOM_AGENT_GH_TOKEN`) for the PR state K1 reads on
 api.github.com; a replay's agents get none. Its time limit is enforced from outside it, by
 `_sandbox_run.py` (past it, the sandbox's pid 1 is killed from a namespace no process in
@@ -415,7 +433,13 @@ neither of those -- one a wrapper resolves on its own, or one reachable only thr
 proxy -- reaches no model in its sandbox, and its reviews fail; an `ANTHROPIC_BASE_URL`
 naming a non-loopback address is refused before any agent starts (`env`). `selftest.sh`'s `[sandbox network]` (`_net_test.sh`)
 shows it in a real sandbox.
-Every agent can read the model backend's own credentials, which it needs.
+Every agent can read its own credential variable, which it needs.
+
+A hosted API's exit carries more than the model: the provider runs server-side tools
+on its own side, the web search among them, where the sandbox's network does not reach.
+So every agent command -- each finder and verifier, and the one-word answer above --
+carries `--disallowedTools WebSearch WebFetch` (`_run_lib.sh` `AGENT_ARGS`): no agent
+is offered a tool that reads the web.
 
 ## 3. gh auth off the job environment
 
@@ -567,23 +591,29 @@ not to the standard the gate checks. The rejection names the specific thing miss
   `_scope.py`, the instruction in `SKILL.md`, and one of the two needs fixing. Fix that, not the symptom.
 - **Never relax a gate to make it pass.** A gate exists to catch one specific way the
   model can cheat the review; loosening it to clear a red defeats the only thing it is for.
-- **`panel` red** means there were findings and no verifier ballot at all -- run_one
-  reports that itself (every verifier faulting is the backend's; every one timing out is
-  the budget's), so that is red only in a hand-run flow where no reader voted -- or
-  `PANEL NOT RUN: <file> changed after union` / `<seat>'s ballot changed after its
-  verifier exited`: an agent wrote a file the gate reads after its writer finished. The
-  review is withheld and nothing is decided. Re-run it; if it repeats, the agent's
-  transcript says what it wrote.
-- **`scope` red** is the one gate a re-run of the review does not clear: the card's `Scope:`
-  line says why. `unverified` names a fact the box could not fetch (GitHub's file list, a
-  commit git does not have); `partial` names the file where GitHub, git and `pr.diff`
-  disagree, most likely a push while fetch.sh ran. Fetch again.
+- **What the gate prints** (`_panel.py` `gate`, in `gates.out` and the job log), one
+  line, red unless it begins `PANEL: `:
+  - `PANEL NOT RUN: <why>` -- a file the gate reads (the union, `card.json`,
+    `panel.json`, the round's facts) could not be read or broke its contract, or the
+    seat names were not distinct; nothing is decided and no card is written. Re-run it;
+    if it repeats, `<why>` names the file.
+  - `PANEL NOT VOTED: <n> finding(s) and no verifier ballot` -- there were findings and
+    no seat voted. run_one reports that itself before the gate (every verifier faulting
+    is the backend's, every one timing out the budget's), so this is red only in a
+    hand-run flow where no verifier ran.
+  - `SCOPE NOT WHOLE: <the card's Scope line>` -- the one red a re-run of the review does
+    not clear: `unverified` names a fact the box could not fetch (GitHub's file list, a
+    commit git does not have); `partial` names the file where GitHub, git and `pr.diff`
+    disagree, most likely a push while fetch.sh ran. Fetch again.
+  - `REVIEW BODY OVER BUDGET: <...>` -- what no cut may drop does not fit in a review body.
+  - `PANEL: <the Review line>; <the Panel line>` -- green.
 
 ### Why `all gates green / 0 findings` proves less than it looks
 
 It is not evidence the gates did their work -- it may be evidence they were never asked
-to. With zero findings the verifiers never run and the panel writes the `NONE AVAILABLE`
-line itself; a `steps.json` whose ledger is all `CLEAR` passes `union` just the same. An empty card is therefore the cheapest path through the
+to. With zero findings the verifiers never run, and the Panel line says so itself:
+`0 of 0 verifier seat(s) voted (none), 1 needed; 0 found, 0 posted, 0 killed, 0 held back`.
+A `steps.json` whose ledger is all `CLEAR` passes `union` just the same. An empty card is therefore the cheapest path through the
 whole pipeline for a worker that did not look, and every gate can read green without a
 model ever having been asked to defend a finding.
 

@@ -904,6 +904,30 @@ def test_every_sandbox_has_its_own_network_and_the_hosts_file_alone(tmp_path, mo
     assert not any("proxy" in tok.lower() for tok in argv[: argv.index("unshare")])
 
 
+def test_the_sandbox_passes_the_agents_credential_variables_and_no_other(tmp_path):
+    """Each variable Claude Code authenticates with reaches the agent; another
+    provider's key, a cloud's token and any other CLAUDE_CODE_ variable do not."""
+    creds = ("ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "CLAUDE_CODE_OAUTH_TOKEN")
+    others = (
+        "ANTHROPIC_FOUNDRY_API_KEY",
+        "ANTHROPIC_AWS_API_KEY",
+        "AWS_BEARER_TOKEN_BEDROCK",
+        "AWS_SECRET_ACCESS_KEY",
+        "CLAUDE_CODE_CLIENT_KEY_PASSPHRASE",
+    )
+    argv = sandbox_argv(
+        tmp_path,
+        "[]",
+        **{name: "s3cret" for name in creds + others},
+        ANTHROPIC_BASE_URL="http://localhost:30000",
+    )
+    passed = argv[argv.index("-i") + 1 : argv.index("unshare")]
+    names = {word.split("=", 1)[0] for word in passed}
+    assert set(creds) <= names
+    assert not names & set(others)
+    assert "ANTHROPIC_BASE_URL" in names
+
+
 LIVE_DRIVER = r"""
 import json, os, socket, subprocess, sys, threading
 here, fs, own, status, name = sys.argv[1:6]

@@ -108,13 +108,13 @@ if ! gh api repos/"$REPO" --jq .full_name >/dev/null 2>&1; then
 fi
 
 # The runner's Claude entrypoint: ATOM_REVIEW_AGENT, whose default _run_lib.sh sets
-# (`claude` on PATH), talking to the endpoint ANTHROPIC_BASE_URL names -- the one exit
-# the agents' sandbox gives them. A runner whose agent needs a wrapper names it in its .env.
+# (`claude` on PATH), talking to the endpoint ANTHROPIC_BASE_URL names when it is set,
+# else Claude Code's default -- the one model exit the agents' sandbox gives them. A
+# runner whose agent needs a wrapper names it in its .env.
 AGENT="$ATOM_REVIEW_AGENT"
-WORKER_CMD=("$AGENT" -p --dangerously-skip-permissions)
 # Cross-family (restores the verifiers' value): point ATOM_REVIEW_REFUTER_AGENT at an
 # entrypoint of a DIFFERENT model family. It must be a single executable: the panel
-# appends `-p --dangerously-skip-permissions` after it, so a value carrying its own flags
+# appends AGENT_ARGS (_run_lib.sh) after it, so a value carrying its own flags
 # (`<cmd> --backend <family>`) is not runnable here: such a command is a one-line wrapper
 # script the runner supplies and names in that variable (RUNNER-SETUP.md section 2).
 # One verifier seat (ATOM_REVIEW_VERIFIERS=1, the default) is REFUTER_BIN, which stays
@@ -128,7 +128,11 @@ REFUTER_BIN="${ATOM_REVIEW_REFUTER_AGENT:-$AGENT}"
 
 prompt_gate
 
-model_probe
+# The agents' credential is a variable of the runner's .env (_sandbox.sh
+# AGENT_CREDENTIALS): none set, no agent can authenticate, and nothing runs. Whether the
+# model answers is asked of the agent itself, in its sandbox, before the panel
+# (run_panel, agent_ping).
+_cred_err=$(agent_credential 2>&1) || fail env 5 "$_cred_err"
 
 fetch_work
 say "WORK=$W"

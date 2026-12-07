@@ -65,6 +65,18 @@ here = pathlib.Path(__file__).resolve().parent
 scen = (here / "scen").read_text().strip()
 if sys.argv[-1] == "--version":  # run_one's probe, as preflight's
     sys.exit(1 if scen == "noversion" else 0)
+# Every other call is an agent command, run as _run_lib.sh's AGENT_ARGS says: anything
+# else -- the web tools left in, the flags in another order -- fails it, and the case.
+if sys.argv[1:-1] != ["--disallowedTools", "WebSearch", "WebFetch", "-p",
+                      "--dangerously-skip-permissions"]:
+    sys.exit(97)
+if sys.argv[-1] == "Reply with the single word: ok":  # agent_ping
+    if scen == "noping":
+        sys.exit(1)
+    if scen == "slowping":
+        time.sleep(1.2)
+    print("ok")
+    sys.exit(0)
 kind, d, *rest = sys.argv[-1].split()
 d = pathlib.Path(d)
 # What an agent prints goes to its log, never the job log: a workflow command here must
@@ -250,7 +262,7 @@ panel() {  # <scenario> [env...] -> the card's Review and Panel lines, or the fa
     echo 'fail() { echo "fail $1: $3"; exit 0; }'
     echo 'agent_fail() { echo "agent_fail $1 $2"; exit 0; }'
     printf 'W=%s\nSKILL=%s\nPROJ=%s\nAGENT_ROOT=%s\nAGENT=%s\nREFUTER_BIN=%s\n' "$W" "$T/skill" "$T" "$T" "$T/agent" "$T/agent"
-    echo 'WORKER_CMD=("$AGENT"); DEADLINE=$(( $(date +%s) + 3600 ))'
+    echo 'DEADLINE=$(( $(date +%s) + 3600 ))'
     echo 'ATOM_AGENT_TIMEOUT=2; ATOM_REVIEW_RETRIES=1'
     echo 'run_panel'
     echo 'python3 "$SKILL/_panel.py" gate "$W" ${SEAT_NAMES[@]+"${SEAT_NAMES[@]}"} >/dev/null || true'
@@ -315,8 +327,13 @@ want "the others' findings still go to the vote" "$out" "1 found, 1 posted"
 out=$(panel plain $three UNDONE=finder-2)
 want "a finder that left a step undone is dropped, the review is not" "$out" "Panel: 2 finder(s), 1 dropped (finder-2)"
 
-out=$(panel plain ATOM_REVIEW_FINDERS_WHY="backend slow: one token took 31s")
-want "a forced single finder says why" "$out" 'Panel: 1 finder(s) (`backend slow: one token took 31s`)'
+out=$(panel slowping $three ATOM_SLOW_PROBE_S=0)
+want "an agent slow to answer its ping runs one finder, and the card says why" "$out" \
+  'Panel: 1 finder(s) (`backend slow: a one-word answer took '
+
+out=$(panel noping $three)
+exact "an agent that starts and does not answer its ping is the model's; nothing ran" "$out" \
+  "fail model: the agent $T/agent, run in its sandbox as the panel runs it, gave no answer to a one-word prompt (agent:1, within ATOM_MODEL_PROBE_TIMEOUT=120s): the model endpoint (http://localhost:9) is down, refused the agent's credential, or does not serve its model; what it printed is in .sandbox/ping.log; the panel did not run and nothing is posted"
 
 out=$(panel plain ATOM_REVIEW_VERIFIERS=0)
 want "a count of zero is refused" "$out" "fail flow: ATOM_REVIEW_FINDERS / ATOM_REVIEW_VERIFIERS must be a positive count"
@@ -353,7 +370,7 @@ killed_run() {  # <signal> -> "running: yes|no", "status: <class>", then each pr
     echo 'fail() { echo "fail $1: $3"; exit 0; }'
     printf 'W=%s\nSKILL=%s\nPROJ=%s\nAGENT_ROOT=%s\nAGENT=%s\nREFUTER_BIN=%s\nSTATUS=%s\n' \
       "$W" "$T/skill" "$T" "$T" "$T/agent" "$T/agent" "$W/status"
-    echo 'WORKER_CMD=("$AGENT"); DEADLINE=$(( $(date +%s) + 3600 ))'
+    echo 'DEADLINE=$(( $(date +%s) + 3600 ))'
     echo 'ATOM_AGENT_TIMEOUT=120; ATOM_REVIEW_RETRIES=2'
     echo 'run_traps'
     echo 'run_panel'

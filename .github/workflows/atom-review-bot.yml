@@ -233,9 +233,10 @@ jobs:
           # write. github.token is scoped by the permissions block above (read only) and
           # expires with the run.
           GH_TOKEN: ${{ github.token }}
-          # The one credential an agent's sandbox is given (run_one.sh, _sandbox.sh): the
-          # same read-only job token, for the CI runs and PR state K1 and K5 read. Every
-          # other variable of this step -- GH_TOKEN included -- stays outside the sandbox.
+          # The one GitHub credential an agent's sandbox is given (run_one.sh, _sandbox.sh):
+          # the same read-only job token, for the PR state K1 reads. Every other variable
+          # of this step -- GH_TOKEN included -- stays outside the sandbox, but the agent's
+          # model credential from the runner's .env (_sandbox.sh AGENT_CREDENTIALS).
           ATOM_AGENT_GH_TOKEN: ${{ github.token }}
         # exec: a cancelled or timed-out job's runner signals the step's own pid alone (INT,
         # then TERM), which is then run_one.sh's, and it passes the signal on to the run

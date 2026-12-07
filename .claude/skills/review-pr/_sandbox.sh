@@ -23,9 +23,13 @@
 #     it has exited. What the script put there are copies too: the gate reads the run's
 #     facts from WORK, which no agent can reach. Everything else, the sandbox's own root
 #     included, is read-only (--remount-ro /);
-#   - an environment of named variables only (sandbox_env): the model backend's
-#     (ANTHROPIC_*, and the CLAUDE_ switch run_one.sh sets), locale and PATH; no
-#     proxy (nothing but the relays to reach). No GH_TOKEN, GITHUB_*, ACTIONS_*, ATOM_BOT_*, GH_CONFIG_DIR: nothing names a
+#   - an environment of named variables only (sandbox_env): the agent's credential
+#     (AGENT_CREDENTIALS, the variables Claude Code reads one from), the endpoint and
+#     model it is pointed at (AGENT_ENDPOINT_VARS) and the CLAUDE_ switch run_one.sh
+#     sets, locale and PATH; no other credential (another provider's key, a cloud's),
+#     and no proxy (nothing but the relays to reach). Its home is empty, so Claude
+#     Code's own login files (~/.claude) are not there: a credential variable is the
+#     only way the agent authenticates. No GH_TOKEN, GITHUB_*, ACTIONS_*, ATOM_BOT_*, GH_CONFIG_DIR: nothing names a
 #     credential or where one is (run_one.sh adds one, a live review's read-only job
 #     token; never a replay's);
 #   - its own cgroup v2 scope (systemd-run --user --scope): memory, the tmpfs's pages
@@ -69,10 +73,19 @@
 #     agent ran, and its exit code, timed out, or was killed (_sandbox_run.py, read with
 #     sandbox_outcome); its exit code says none of it.
 # What it does not cover: a live review's agents can reach api.github.com (anonymously,
-# or with that job token), and every agent the model endpoint; every agent can read the
-# backend's own credentials (the variables and files above), which it needs.
+# or with that job token), and every agent the model endpoint; every agent can read its
+# own credential (the variable above), which it needs.
 
 _SBX_HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+
+# The variables Claude Code authenticates to the Anthropic API with, each the credential
+# itself: an API key (sent as X-Api-Key), a bearer token (Authorization), an OAuth token
+# (`claude setup-token`). The runner's .env sets one; the sandbox passes these and no
+# other credential (run_one.sh, preflight.sh agent_credential: none set is env).
+AGENT_CREDENTIALS="ANTHROPIC_API_KEY ANTHROPIC_AUTH_TOKEN CLAUDE_CODE_OAUTH_TOKEN"
+# Where the agent sends its requests and which model it names there: configuration, no
+# credential among them.
+AGENT_ENDPOINT_VARS="ANTHROPIC_BASE_URL ANTHROPIC_CUSTOM_HEADERS ANTHROPIC_MODEL ANTHROPIC_SMALL_FAST_MODEL ANTHROPIC_DEFAULT_OPUS_MODEL ANTHROPIC_DEFAULT_SONNET_MODEL ANTHROPIC_DEFAULT_HAIKU_MODEL"
 
 # The variables an agent sees, as NAME=value words for `env -i`: SBX_ENV. Fails when there
 # is no home to hide.
@@ -84,12 +97,26 @@ sandbox_env() {
   SBX_ENV=(HOME="$HOME" TMPDIR=/tmp)
   local v
   for v in $(compgen -e); do
+    case " $AGENT_CREDENTIALS $AGENT_ENDPOINT_VARS " in
+      *" $v "*) SBX_ENV+=("$v=${!v}"); continue ;;
+    esac
     case "$v" in
       PATH|LANG|LANGUAGE|LC_*|TERM|TZ|USER|LOGNAME|XDG_CONFIG_HOME|IS_SANDBOX|PYTHONUTF8|\
-      ANTHROPIC_*|CLAUDE_CODE_DISABLE_UNKNOWN_MODEL_WINDOW_ENFORCEMENT)
+      CLAUDE_CODE_DISABLE_UNKNOWN_MODEL_WINDOW_ENFORCEMENT)
         SBX_ENV+=("$v=${!v}") ;;
     esac
   done
+}
+
+# True when the runner's environment sets one of AGENT_CREDENTIALS, non-empty; else
+# says which it looked for. A fact of the environment: nothing is sent anywhere.
+agent_credential() {
+  local v
+  for v in $AGENT_CREDENTIALS; do
+    if [ -n "${!v:-}" ]; then return 0; fi
+  done
+  echo "no agent credential: none of $AGENT_CREDENTIALS is set in the runner's .env (claude setup-token gives CLAUDE_CODE_OAUTH_TOKEN); the agent's sandbox has an empty home, so a login under ~/.claude is not seen there -- RUNNER-SETUP.md section 2" >&2
+  return 1
 }
 
 # The argv that runs a command in an agent's sandbox: SBX, and its outcome record,
