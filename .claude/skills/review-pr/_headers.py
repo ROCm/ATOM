@@ -1,9 +1,9 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
 # Copyright (c) 2026 ATOM Project Contributors
-"""Every file a branch adds that can carry a comment -- Python, shell, YAML, and a script
-without an extension (a shebang) -- begins with the three-line header CLAUDE.md names,
-after its shebang. Markdown carries none in this repository. The added files are git's
+"""Every Python (.py), shell (.sh), YAML (.yaml, .yml) and shebang script (no extension,
+first line #!) a branch adds begins with the three-line header CLAUDE.md names, after its
+shebang; no other file is read (Markdown carries none in this repository). The added files are git's
 own list (-z), against HEAD's merge base with <base ref>; a branch that adds none passes,
 and a git that cannot name that base or that list fails the check (a shallow clone has
 no merge base).
@@ -38,7 +38,8 @@ def added(top, base_ref):
 
 
 def lacks_header(path):
-    """True when `path` can carry a comment and does not begin with HEADER."""
+    """True when `path` is Python, shell, YAML or a shebang script and does not begin
+    with HEADER."""
     head = path.read_bytes()[:4096].decode(errors="replace").splitlines()
     shebang = bool(head) and head[0].startswith("#!")
     if path.suffix not in COMMENTED and not (path.suffix == "" and shebang):

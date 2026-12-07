@@ -2,8 +2,9 @@
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
 # Copyright (c) 2026 ATOM Project Contributors
 """_headers.py, as selftest.sh runs it: a push to main (HEAD is the base) and a branch
-that modifies files and adds none pass; an added file that can carry a comment and
-lacks the header fails, one that cannot (Markdown) is not read; a base git cannot
+that modifies files and adds none pass; an added Python, shell, YAML (.yaml or .yml)
+or shebang script that lacks the header fails, each one reported, and Markdown is not
+read; a base git cannot
 resolve fails, never a pass over an empty list (hostile26 I2)."""
 
 import os
@@ -72,6 +73,9 @@ def test_an_added_file_without_the_header_fails_and_markdown_is_not_read(
         {
             "ok.py": HEADER + "x = 1\n",
             "ok": "#!/bin/sh\n" + HEADER,
+            "bad.py": "x = 1\n",
+            "bad.sh": "echo\n",
+            "bad.yaml": "a: 1\n",
             "bad.yml": "a: 1\n",
             "bad": "#!/bin/sh\necho\n",
             "notes.md": "no header\n",
@@ -80,7 +84,10 @@ def test_an_added_file_without_the_header_fails_and_markdown_is_not_read(
     rc, out = run(top, capsys)
     assert rc == 1
     assert sorted(out.splitlines()) == [
-        "5 added",
+        "8 added",
+        "bad.py: no MIT header",
+        "bad.sh: no MIT header",
+        "bad.yaml: no MIT header",
         "bad.yml: no MIT header",
         "bad: no MIT header",
     ]

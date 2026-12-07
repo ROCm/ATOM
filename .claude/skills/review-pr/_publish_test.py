@@ -104,6 +104,8 @@ class FakeGitHub:
         # answers in order, then the last one again.
         self.review_back = [{"message": "Not Found"}]
         self.added, self.lost, self.unreadable, self.flaky = [], set(), set(), set()
+        # Thread bodies whose mutation never reaches GitHub and whose answer is lost.
+        self.dropped = set()
         # Read-backs that do not come back, the first n of them.
         self.readback_fails = 0
 
@@ -165,6 +167,8 @@ class FakeGitHub:
         self.calls.append(("GRAPHQL", variables["path"], variables))
         if variables["review"] != self.open_answer["node_id"]:
             return {"data": None, "errors": [{"type": "NOT_FOUND", "path": ["node"]}]}
+        if variables["body"] in self.dropped:
+            return None  # never added, and no answer either
         where = (variables["path"], variables["line"])
         if where in self.lines:
             self.added.append(
@@ -350,6 +354,27 @@ def test_a_lost_answer_for_a_thread_never_added_goes_in_the_summary(report, gh):
     gh.lines, gh.lost = set(), {("atom/model_ops/moe.py", 23)}
     _, body = post(gh)
     assert gh.added == [] and "imports `_FLYDSL_USE_HERD`" in body
+
+
+def test_a_read_back_matches_the_body_not_only_the_file_and_line(report, gh):
+    """Two findings on one file:line: the first is a thread; the second's mutation is
+    lost before GitHub adds it. The read-back holds the first thread alone at that
+    line, which is not the second finding, so the second goes in the summary."""
+    moe = "atom/model_ops/moe.py"
+    v = verdict(
+        [
+            (moe, 23, "warn", "imports `_FLYDSL_USE_HERD`, not exported."),
+            (moe, 23, "warn", "drops the `num_local_experts` guard."),
+        ]
+    )
+    write_report(report, v)
+    gh.dropped = {v["findings"][1]["text"]}
+    _, body = post(gh)
+    assert [(a["path"], a["line"]) for a in gh.added] == [(moe, 23)]
+    assert [c[0] for c in gh.calls if c[0] == "READBACK"] == ["READBACK"]
+    assert "1 finding(s) posted inline" in body
+    assert body.count("_FLYDSL_USE_HERD") == 1
+    assert "drops the `num_local_experts` guard." in body
 
 
 def test_a_refusal_is_not_read_back(report, gh):

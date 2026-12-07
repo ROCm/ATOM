@@ -351,6 +351,12 @@ lens() {  # <k>: finder k's primary lens; one finder runs all of SKILL.md with n
   if [ "$NF" = 1 ]; then echo "all of SKILL.md, no primary lens"; else echo "${LENSES[$(( ($1 - 1) % 3 ))]}"; fi
 }
 
+second_agent() {  # the second family's entrypoint: ATOM_REVIEW_REFUTER_AGENT, else
+  # refuter-kimi when the worker is claude-glm (whose Kimi backend it calls), else none
+  if [ -n "${ATOM_REVIEW_REFUTER_AGENT:-}" ]; then echo "$ATOM_REVIEW_REFUTER_AGENT"
+  elif [ "$AGENT" = claude-glm ]; then echo "$AGENT_ROOT/.claude/skills/review-pr/refuter-kimi"; fi
+}
+
 seat_agent() {  # <k>
   if [ "$NV" = 1 ]; then echo "$REFUTER_BIN"
   elif [ -n "$SECOND" ] && [ $(( $1 % 2 )) = 1 ]; then echo "$SECOND"
@@ -390,10 +396,7 @@ run_panel() {
   PANEL_NOTE="${ATOM_REVIEW_FINDERS_WHY:-}"
   # Seat k: the refuter alone for one seat; with more, a second family and the worker's own
   # alternate (the second family first), so the panel mixes families whenever one exists.
-  SECOND="${ATOM_REVIEW_REFUTER_AGENT:-}"
-  if [ -z "$SECOND" ] && [ "$AGENT" = claude-glm ]; then
-    SECOND="$AGENT_ROOT/.claude/skills/review-pr/refuter-kimi"
-  fi
+  SECOND="$(second_agent)"
   # What each agent's sandbox reported and printed (SBX_DIR/<agent>/) and why a timeout
   # happened (SBX_DIR/<agent>.cause): the script's, in $W.
   SBX_DIR="$W/.sandbox"; mkdir -p "$SBX_DIR"

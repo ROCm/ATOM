@@ -643,16 +643,24 @@ t "a per-agent timeout that starves the refuter is refused" "$(_budget_pair 5400
 # appends its own flags -- which a bare `claude-glm --backend kimi` silently is not.
 t "the cross-family refuter entrypoint is executable" \
   "$([ -x "$S/refuter-kimi" ] && echo yes || echo no)" "yes"
-t "SAME_FAMILY flips when a different refuter is configured" \
-  "$(ATOM_REVIEW_AGENT=a ATOM_REVIEW_REFUTER_AGENT=b bash -c '
-      AGENT="${ATOM_REVIEW_AGENT:-claude-glm}"
-      REFUTER_BIN="${ATOM_REVIEW_REFUTER_AGENT:-$AGENT}"
-      [ "$REFUTER_BIN" = "$AGENT" ] && echo 1 || echo 0')" "0"
-t "SAME_FAMILY is set when the refuter is left unconfigured" \
-  "$(ATOM_REVIEW_AGENT=a bash -c '
-      AGENT="${ATOM_REVIEW_AGENT:-claude-glm}"
-      REFUTER_BIN="${ATOM_REVIEW_REFUTER_AGENT:-$AGENT}"
-      [ "$REFUTER_BIN" = "$AGENT" ] && echo 1 || echo 0')" "1"
+# Which entrypoint sits in each verifier seat is run_panel's own selection (_run_lib.sh
+# second_agent, seat_agent), run here and not a copy: one seat is REFUTER_BIN; with more,
+# the second family alternates with the worker's own.
+_seats() {  # <AGENT> <REFUTER_BIN> <seats> [ATOM_REVIEW_REFUTER_AGENT] -> each seat's entrypoint
+  { lib
+    printf 'AGENT=%q; REFUTER_BIN=%q; NV=%q; AGENT_ROOT=/r\n' "$1" "$2" "$3"
+    echo 'SECOND="$(second_agent)"; s=(); for k in $(seq "$NV"); do s+=("$(seat_agent "$k")"); done; echo "${s[*]}"'
+  } | ATOM_REVIEW_REFUTER_AGENT="${4:-}" bash
+}
+_KIMI=/r/.claude/skills/review-pr/refuter-kimi
+t "one seat is the refuter, the worker's own when none is configured" \
+  "$(_seats claude-glm claude-glm 1)" "claude-glm"
+t "one seat is the configured refuter" "$(_seats a b 1 b)" "b"
+t "more seats alternate refuter-kimi with a claude-glm worker" \
+  "$(_seats claude-glm claude-glm 3)" "$_KIMI claude-glm $_KIMI"
+t "more seats alternate the configured refuter with the worker" \
+  "$(_seats claude-glm b 3 b)" "b claude-glm b"
+t "more seats are the worker's own when no second family exists" "$(_seats a a 3)" "a a a"
 echo "[publish]"
 # The publish path's guards are pytest cases (_publish_test.py): the --post closure, the
 # anchoring rule (GitHub takes or refuses each finding's own file and line; a permalink for
@@ -699,7 +707,7 @@ print(bool(tok) and lines[-1] == f"::{tok.group(1)}::" and "::error::no final ne
 rm -f "$u"
 
 echo "[license headers]"
-# Every file this branch adds that can carry a comment has the header CLAUDE.md names
+# Every Python, shell, YAML and shebang script this branch adds has the header CLAUDE.md names
 # (_headers.py), against the merge base with main (SELFTEST_BASE, by default origin/main):
 # red when git cannot name that base or that list (a shallow clone has no merge base);
 # a branch that adds none, a push to main among them, passes.
@@ -707,7 +715,7 @@ headers_rc=0
 headers=$(python3 "$S/_headers.py" "$(git -C "$S" rev-parse --show-toplevel)" \
   "${SELFTEST_BASE:-origin/main}" 2>&1) || headers_rc=$?
 printf '%s\n' "$headers" | sed 's/^/  /'
-t "every file this branch adds that can carry a comment has the MIT header" \
+t "every Python, shell, YAML and shebang script this branch adds has the MIT header" \
   "exit $headers_rc, $(printf '%s\n' "$headers" | grep -c 'no MIT header\|Traceback') without" \
   "exit 0, 0 without"
 

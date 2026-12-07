@@ -5,7 +5,7 @@
 # re-reading its own output: across every run recorded so far it has judged 41+ findings
 # and killed zero. A refutation that never refutes is a ceremony, and -- worse -- it is
 # indistinguishable on the card from one that genuinely tried, which is why run_one
-# records SAME_FAMILY and says so.
+# records each seat's entrypoint in agents.txt and says whether any is cross-family.
 #
 # `claude-glm --backend kimi` cannot be used as REFUTER_AGENT directly: the flag must come
 # first and run_one appends `-p --dangerously-skip-permissions` after the binary name.

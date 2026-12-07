@@ -37,6 +37,13 @@ permissions:
 
 concurrency:
   # Serialize repeated triggers on the same PR; do not cancel an in-flight review.
+  # Known limit: a run takes this group when it is created, before the gate, and GitHub
+  # keeps one pending run a group, so any later comment on the PR -- one the gate then
+  # ignores included -- replaces a pending review run, which is then never reviewed and
+  # never reported. It stays at the workflow level because on the review job a replaced
+  # pending review ends `cancelled`, as a review past its timeout-minutes does, and the
+  # report job (needs.review.result != 'success') would page the flow owner through
+  # lost_review.py for every replaced request; nothing it reads tells the two apart.
   group: atom-review-${{ github.event.issue.number }}
   cancel-in-progress: false
 
