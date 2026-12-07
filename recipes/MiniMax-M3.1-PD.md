@@ -76,8 +76,8 @@ see [mesh/MiniMax-M3.md](mesh/MiniMax-M3.md); for single-instance M3.1 see
 - **Store objects of the last PP stage.** The Store keys each PP stage's chunks
   separately. The last stage hosts the draft, so without `draft_window_state`
   its objects also carry the draft's pages. With it they do not: measured
-  1.991 MB per key on the last stage, against 3.342 MB without it (20-minute
-  AgentX runs on development builds that also carried open PRs).
+  1.991 MB per key on the last stage, against 3.342 MB without it (measured
+  on development builds that also carried open PRs).
 - **D: `--moe-backend mega`** selects TP MegaMoE (#3512) for the routed
   experts. The TP4 decode defaults on gfx950 need no flag: the pull
   all-reduce + residual add + Gemma RMSNorm (#4189), the persistent Markov
