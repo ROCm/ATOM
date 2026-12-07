@@ -642,7 +642,7 @@ few-shot 数写在 yaml 里，命令行不再给 `--num_fewshot`。1319 题在 6
 ## Qwen3.6-35B-A3B
 
 - 场景：MLPerf Endpoint；GPU：4（1 tray x 1P4G）
-- 并行：注意力 DP4（DP attention），MoE TP4（`perf.csv` 里记作 `dp4tp4`）；MTP，每步 3 个草稿 token，草稿层的 MoE 专家在线量化成 MXFP4；FP8 KV cache，block 128
+- 并行：注意力 DP4（DP attention），MoE TP4（`perf.csv` 里记作 `dp4tp4`）；MTP，每步 3 个草稿 token，草稿层的 MoE 专家在线量化成 MXFP4；FP8 KV cache，block size 用默认的 16（镜像是 128，见下面的「2026-12-07 去掉 `--block-size 128`」）
 - MODEL_PATH：`/models/Qwen3.6-35B-A3B-MXFP4`；PORT：`8000`。权重是 `Qwen3.6-35B-A3B-MXFP4.tar.xz` 解出来的目录。SHA-256 和下面三个检查值取自 2026-11-22 那轮 sweep 的说明，写这份 recipe 时没有重算：
 
   ```bash
@@ -681,7 +681,7 @@ export ATOM_PREFILL_DECODE_INTERVAL=8 ATOM_PREFILL_DELAYER_STALL_TICKS=1 ATOM_TO
 export ATOM_TOKEN_GRAPH_SIZES=256,512,1024,1536,2048,3072,4096,6144,8192,12288,16384
 python3 -u -m atom.entrypoints.openai_server --model /models/Qwen3.6-35B-A3B-MXFP4 --trust-remote-code \
   --host 0.0.0.0 --server-port 8000 -tp 4 --enable-dp-attention \
-  --kv_cache_dtype fp8 --block-size 128 --gpu-memory-utilization 0.9 \
+  --kv_cache_dtype fp8 --gpu-memory-utilization 0.9 \
   --max-model-len 262144 --max-num-batched-tokens 16384 --attn-prefill-chunk-size 16384 \
   --level 0 --max-num-seqs 20 --cudagraph-capture-sizes "[1,2,3,4,5,6,7,8,12,16,20]" \
   --method mtp --num-speculative-tokens 3 \
@@ -690,6 +690,14 @@ python3 -u -m atom.entrypoints.openai_server --model /models/Qwen3.6-35B-A3B-MXF
 ```
 
 `--enable-dp-attention` 把 `-tp 4` 改成 4 个 DP rank，`--max-num-seqs` 是每个 rank 的上限：c64 平均每个 rank 16 个。
+
+**2026-12-07 去掉 `--block-size 128`**，用默认的 16，DP4 不变。main 上 block 128 有两个问题（[repro](455-CI/runs/20261205/qwen3.6-35b-a3b/repro.md)）：
+- 不开 unified attention 时输出乱码（GSM8K 约 0.01）：attention 的 page 是 16，调度器的 block 要换算成多个 page，这条路径对这个模型算错，TP1 也复现，还没修。
+- 开 `ATOM_USE_UNIFIED_ATTN=1` 时，空闲 DP rank 的 dummy step 以 0 个序列调用 unified attention，gfx1250 的 split rebalance reduce 读 `seqused_k[-1]`，GPU 访存越界。修复：[ROCm/ATOM#4275](https://github.com/ROCm/ATOM/pull/4275)（不调）和 [ROCm/aiter#9359](https://github.com/ROCm/aiter/pull/9359)（直接返回），都未合入；挂上 ATOM 的修复后 DP4 + block 128 + unified attention + bf16 KV 的 GSM8K 是 0.8696 / 0.9401。main 的 unified attention 读不了逐 token 缩放的 FP8 KV，所以这条路要用 bf16 KV。
+
+这条命令（默认 block，FP8 KV + aiter#9220）测过 GSM8K 0.8840 / 0.9431（2026-12-07，e15-07，Qwen3.6-35B-A3B-BF16-MXFP4 权重，`max_gen_toks=2048`）。上面两个 PR 合入后再看是否改回 block 128。
+
+DP4 启动偶尔卡在 warmup（2026-12-05 e15-06 一次，2026-12-07 e15-07 一次；e15-07 上另外 8 次冷启动都正常）：一个 rank 的主队列停在 NCCL 前的一个 AMD vendor 包上，其余 rank 在 collective 里等它。按 §3.7 处理：卡住时停掉重跑。
 
 2026-12-05 第一次在 main 上跑时改了两处：加 `ATOM_PA_FLYDSL=1`，去掉镜像脚本里的 `ATOM_USE_UNIFIED_ATTN=1`。main 上 FP8 KV cache 带逐 token 的缩放，unified attention 不支持，gfx1250 上 decode 只能走 FlyDSL paged attention；而 `ATOM_USE_UNIFIED_ATTN=1` 会让 decode 留在 unified attention 上（`attention_mha.py` 的 `_flydsl_may_take_decode`）。两处不改，server 启动时都会退出：`NotImplementedError: layer 3 cannot decode its per-token FP8 KV cache on this GPU: set ATOM_PA_FLYDSL=1` / `FlyDSL paged decode did not take this call`, `unified_attention cannot carry per-token KV scales, and there is no gluon fallback`。
 
