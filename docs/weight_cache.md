@@ -127,6 +127,11 @@ What the key does not see:
 - Files that change during a load. They are taken as they are before it, so
   the launch that downloads a hub model, or the next one, loads from disk or
   replaces the daemon once.
+- Extensions (`ATOM_EXTENSIONS`, see [extensions.md](extensions.md)). A
+  weight-cache daemon loads no extensions; `client.py:_differs` refuses a
+  module-type or tensor-shape/dtype difference, but ATOM does not check weight
+  values, so an extension that changes weight values or post-load weight
+  processing must not be run with `ATOM_PRELOAD`.
 
 ## Routes
 

@@ -22,14 +22,24 @@ myextension = "mypackage.ext:load"
 `ATOM_EXTENSIONS` is an allow-list of entry point names, loaded in that order; `*` or
 `all` loads every installed extension. Unset or empty loads nothing and does not scan
 the installed packages. A named extension that is not installed, a name two packages
-provide, and a `load` that raises refuse the start (`ExtensionLoadError`): ATOM never
-runs without an extension that was asked for.
+provide, and a `load` that raises refuse the start (`ExtensionLoadError`): in native
+ATOM serving, ATOM never runs without an extension that was asked for.
+
+`ATOM_EXTENSIONS` applies to **native ATOM serving** (`ModelRunner`) only. In
+vLLM/SGLang plugin mode (`atom/plugin/`), the model runs in the host framework's
+runner and nothing calls `load_extensions()`, so `ATOM_EXTENSIONS` is not read there.
 
 This differs from aiter's `AITER_PLUGINS`, which *disables* aiter's kernel plugins
 when `0` (they are on by default). `ATOM_EXTENSIONS=0` names an extension called `0`
 and refuses the start.
 
-Processes are spawned and share only the environment, so the process that builds the model loads the extensions itself: a model runner (`ModelRunner.__init__`), and nothing else. The API server's processes, the engine core processes and a weight-cache daemon load none: an extension acts on the model and the runner, after the model was built and its weights mapped, so the daemon (which builds and holds the weights) is none of its business, and it is controlled from outside ATOM over HTTP, not through a route it adds to the server. An extension is installed on every node that runs a rank.
+Processes are spawned and share only the environment, so each model runner loads the
+extensions itself as the first statement of `ModelRunner.__init__` — **before** the
+model is built and its weights loaded or mapped (so `register_*` calls take effect
+before construction). Nothing else loads them: the API server's processes, the engine
+core processes and a weight-cache daemon load none. An extension is controlled from
+outside ATOM over HTTP, not through a route it adds to the server, and must be
+installed on every node that runs a rank.
 
 ## Keys
 
@@ -38,11 +48,14 @@ The compile cache (`Config.compute_hash`) is keyed on an extension: it adds
 extension's code may be traced), always, and the *factors* the extensions supplied. Without
 either there is no entry, so the hash of a run without extensions is what it was.
 
-The weight cache is not keyed on extensions: a daemon builds and holds the weights without
-loading any, an extension acts after the weights are mapped, and a class an extension swaps
-is not one the daemon's weights depend on (the structure check in `client.py` refuses a
-daemon whose modules differ from the server's model). An extension that changes the weights
-themselves is not served by a weight-cache daemon.
+The weight cache (`ATOM_PRELOAD`) is not keyed on extensions and a weight-cache daemon
+loads none. `load()` runs before the model is built, and the daemon's structure check
+(`atom/model_loader/weight_cache/client.py:_differs`) refuses a daemon whose module
+types or parameter/buffer shapes and dtypes differ from the server's model. However,
+ATOM does **not** check weight values or post-load weight processing, so an extension
+that changes weight values or post-load weight transforms without changing structure
+must **not** be run with `ATOM_PRELOAD` (see also `docs/weight_cache.md`, "What the
+key does not see").
 
 An extension whose own configuration (its env var or file, read in `load()`) changes
 what ATOM compiles supplies a factor: `atom.extensions.set_compile_cache_factor(name,
