@@ -335,6 +335,18 @@ def test_decode_step_reaches_triton_mega_moe(monkeypatch):
     assert call["n_local_experts"] == EPR
 
 
+def test_a_group_filling_the_arena_takes_no_bound(monkeypatch):
+    context = SimpleNamespace(
+        running_tokens_across_dp=[MAX_TOKENS] * WORLD,
+        running_tokens=MAX_TOKENS,
+        is_prefill=False,
+        running_tokens_are_unified=True,
+    )
+    (call,) = _forward(monkeypatch, _mega(), context)
+    # The group's rows reach the WORLD * MAX_TOKENS arena: no bound to pass.
+    assert call["recv_token_bound"] is None
+
+
 def test_no_context_keeps_the_full_arena(monkeypatch):
     (call,) = _forward(monkeypatch, _mega(), None)
     assert call["recv_token_bound"] is None and call["m_eff"] is None

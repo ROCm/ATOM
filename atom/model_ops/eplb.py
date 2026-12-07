@@ -2372,12 +2372,16 @@ class EPLBManager:
         self._real_forwards = 0
         self._group_tokens_seen = 0
 
-    def _start_again(self) -> None:
-        """Forget the load seen so far and a rebalance under way."""
+    def _reset_load_statistics(self) -> None:
+        """Drop the load window and the policy's own statistics, which it
+        reads through the placement now live."""
         self.monitor.reset()
-        # The policy's own statistics too, read through the placement now live.
         self.policy.stop(self.monitor)
         self.policy.start(self.monitor, self.live_metadata)
+
+    def _start_again(self) -> None:
+        """Forget the load seen so far and a rebalance under way."""
+        self._reset_load_statistics()
         self._gen = self._entrypoint()
         self._rebalance_count, self._rebalancing_stopped = 0, False
         self._disarm()
@@ -2502,9 +2506,7 @@ class EPLBManager:
         ):
             return
         self._armed = True
-        self.monitor.reset()
-        self.policy.stop(self.monitor)
-        self.policy.start(self.monitor, self.live_metadata)
+        self._reset_load_statistics()
         logger.info(
             "EPLB armed by real decode load: %d group tokens over %d real-token "
             "forwards; load window reset, first rebalance after %d real-token "

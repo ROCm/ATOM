@@ -453,8 +453,8 @@ def _redundant_layout_fused(
     quant: str,
     swiglu_limit: float,
 ) -> bool:
-    """``mega_builds_fused_route`` for one layout, asked once: the decode
-    capacity check runs on every MegaMoE call."""
+    """``mega_builds_fused_route`` for one layout, asked once: every MoE
+    layer's `mega_route` asks the same layout."""
     return mega_builds_fused_route(
         world_size=world,
         model_dim=model_dim,
