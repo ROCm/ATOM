@@ -1156,6 +1156,10 @@ def skeleton(rnd):
 def main(argv):
     """union <work> <finder-dir>... | seat <work> <name>
     | gate <work> | skeleton <work> <finder-dir>."""
+    if len(argv) >= 2 and not (argv[1] and pathlib.Path(argv[1]).is_dir()):
+        # Refused before anything is cleared: an empty <work> is the cwd.
+        print(f"{argv[0]} failed: <work> {argv[1]!r} is no directory", file=sys.stderr)
+        return 1
     try:
         if len(argv) == 3 and argv[0] == "skeleton":
             write_json(pathlib.Path(argv[2]) / STEPS, skeleton(Round(argv[1])))

@@ -593,6 +593,35 @@ def panel_cli(*args):
     return subprocess.run(cmd, capture_output=True, text=True, check=False)
 
 
+@pytest.mark.parametrize("work_arg", ["", "no-such-work"])
+@pytest.mark.parametrize(
+    "args",
+    [
+        ["union", "{w}", "finder-1"],
+        ["union", "{w}"],
+        ["seat", "{w}", "v1"],
+        ["gate", "{w}"],
+    ]
+    + [["skeleton", "{w}", "finder-1"]],
+)
+def test_an_empty_or_missing_work_is_refused_before_anything_is_cleared(
+    tmp_path, work_arg, args
+):
+    """`<work>` that is empty (the cwd) or names no directory is refused by every
+    subcommand, and nothing in the cwd a run clears (seats/, union.jsonl, card.md) is
+    touched."""
+    for name in ("union.jsonl", "card.md", "panel.json", "seats/v1/keep", "finder-1/x"):
+        (tmp_path / name).parent.mkdir(parents=True, exist_ok=True)
+        (tmp_path / name).write_text("keep", encoding="utf-8")
+    before = sorted(str(p.relative_to(tmp_path)) for p in tmp_path.rglob("*"))
+    cmd = [sys.executable, str(SKILL / "_panel.py")]
+    cmd += [a.format(w=work_arg) for a in args]
+    got = subprocess.run(cmd, cwd=tmp_path, capture_output=True, text=True, check=False)
+    assert sorted(str(p.relative_to(tmp_path)) for p in tmp_path.rglob("*")) == before
+    assert (tmp_path / "card.md").read_text(encoding="utf-8") == "keep"
+    assert got.returncode != 0 and "<work>" in got.stderr, got.stderr
+
+
 def render(seat_dir, **env):
     """render.sh's refuter prompt for a seat, as SKILL.md runs it."""
     cmd = ["bash", str(SKILL / "render.sh"), "refuter", str(seat_dir)]
