@@ -919,6 +919,19 @@ def test_the_seats_severity_does_not_raise_an_open_finding_either(work):
     assert [f["sev"] for f in v["carry"]["open"]] == ["warn"]
 
 
+def test_a_still_open_pre_existing_finding_never_decides_the_verdict(work):
+    """A pre-existing finding (already on main) is carried and listed while it holds,
+    but, like a posted one, it is neither Important nor a Nit: alone it is an LGTM."""
+    scope(work, 2, prior=[dict(PRIOR[0], sev="pre-existing")])
+    no_findings(work, {"r1.1.1": "still_open"})
+    seat(work, "v1", [("r1.1.1", "SURVIVED")])
+    gate(work)
+    v = verdict(work)
+    assert v["verdict"] == "lgtm"
+    assert [f["sev"] for f in v["carry"]["open"]] == ["pre-existing"]
+    assert len(v["still_open"]) == 1
+
+
 def test_a_prior_the_seats_close_is_listed_with_its_why_and_not_carried(work):
     scope(work, 2, prior=PRIOR)
     no_findings(work, {"r1.1.1": "fixed", "r1.1.2": "withdrawn"})
@@ -1389,7 +1402,7 @@ def test_a_duplicate_chain_folds_into_the_last_finding_that_stands(work):
     assert [f["id"] for f in verdict(work)["findings"]] == ["r1.2.1"]
 
 
-def test_a_seat_that_votes_twice_on_a_finding_casts_no_vote_on_it(work):
+def test_a_ballot_voting_twice_on_a_finding_or_on_an_unknown_id_is_void(work):
     _panel.union(work, [finder(work, "finder-1", [finding("a.py", 1, "warn", "K3")])])
     seat(work, "v1", [("r1.1.1", "SURVIVED"), ("r1.1.1", "KILLED")])
     seat(work, "v2", [("r1.1.1", "SURVIVED")])
@@ -1659,7 +1672,16 @@ def test_every_seat_made_counts_ballot_or_not(work):
     tally = json.loads((work / "panel_tally.json").read_text())
     assert tally["seats"] == ["v1", "v2", "v3"] and tally["quorum"] == 2
     assert [x["outcome"] for x in tally["decided"]] == ["held"]
-    assert _panel.main(["gate", str(work), "v1"]) == 2, "the gate takes no seat names"
+
+
+def test_a_gate_given_seat_names_refuses_and_leaves_no_card(work, capsys):
+    """The gate takes no seat names: an extra argument is a refusal that deletes the
+    gate's outputs, never a usage exit that leaves the last card to post."""
+    lgtm_run(work)
+    assert (work / "card.md").exists()
+    assert _panel.main(["gate", str(work), "v1"]) == 1
+    assert nothing_to_post(work) and not (work / "panel_tally.json").exists()
+    assert "PANEL NOT RUN: gate takes one <work> directory" in capsys.readouterr().out
 
 
 NOT_NAMES = ["../v1", ".v1", "v 1", "v1`x", "@lead", "v*1*", "<b>v", "v\u00e9"]
@@ -1702,7 +1724,9 @@ def test_the_gate_reads_every_file_once(work, monkeypatch):
     reads = []
     real = _panel.read_bytes
     monkeypatch.setattr(
-        _panel, "read_bytes", lambda path: reads.append(str(path)) or real(path)
+        _panel,
+        "read_bytes",
+        lambda path, name=None: reads.append(str(path)) or real(path, name),
     )
     assert gate(work) == 0
     rel = sorted(str(pathlib.Path(r).relative_to(work)) for r in reads)
@@ -1730,7 +1754,9 @@ def test_union_reads_each_finder_file_once(work, monkeypatch):
     reads = []
     real = _panel.read_bytes
     monkeypatch.setattr(
-        _panel, "read_bytes", lambda path: reads.append(str(path)) or real(path)
+        _panel,
+        "read_bytes",
+        lambda path, name=None: reads.append(str(path)) or real(path, name),
     )
     _panel.union(work, [a])
     mine = sorted(pathlib.Path(r).name for r in reads if pathlib.Path(r).parent == a)
@@ -1958,6 +1984,16 @@ def test_the_gate_refuses_a_union_union_would_not_write(work, line, where, capsy
     (work / where).write_text(row and row + "\n", encoding="utf-8")
     assert gate(work) == 1 and nothing_to_post(work)
     assert f"PANEL NOT RUN: {where} is not what union" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("where", ["union.jsonl", "seats/v1/union.jsonl"])
+def test_a_missing_union_is_refused_by_its_path_under_work(work, where, capsys):
+    """A refusal names the file by its path under WORK: a seat's missing copy is not
+    told apart from WORK's own union.jsonl by its file name alone."""
+    lgtm_run(work)
+    (work / where).unlink()
+    assert gate(work) == 1 and nothing_to_post(work)
+    assert f"PANEL NOT RUN: {where}: No such file" in capsys.readouterr().out
 
 
 @pytest.mark.parametrize("keep", [0, 1])

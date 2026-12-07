@@ -209,10 +209,10 @@ def git(root, *args, stdin=None):
     return proc.stdout
 
 
-def read_bytes(path):
+def read_bytes(path, name=None):
     """A file's bytes, opened without following a link, and only a regular file of at
-    most MAX_FILE bytes."""
-    name = pathlib.Path(path).name
+    most MAX_FILE bytes. A refusal names it `name`, by default the file's own name."""
+    name = name or pathlib.Path(path).name
     try:
         fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
     except OSError as exc:
@@ -628,7 +628,7 @@ def review_line(posted, held, still, rejected=()):
         count += f"; {len(still)} still open from an earlier round, each counted by its severity"
     if any(f.get("sev") == "red" for f in posted + still):
         verdict, line = "block", f"🔴 BLOCK — {count}"
-    elif imp or nit or still:
+    elif imp or nit:
         verdict, line = "needs_work", f"⚠️ NEEDS WORK — {count}"
     elif held or rejected:
         verdict = "not_verified"
@@ -637,7 +637,7 @@ def review_line(posted, held, still, rejected=()):
         line = f"⏸ NOT VERIFIED — {', '.join(why)}, none posted"
     else:
         verdict, line = "lgtm", "✅ LGTM — 0 Important, 0 Nit, nothing to fix"
-    if held and (imp or nit or still):
+    if held and (imp or nit):
         line += f"; {len(held)} more held back"
     return verdict, f"Review: {line}"
 
@@ -1047,14 +1047,18 @@ def seats(work):
     return names
 
 
-def gate(work):
+def gate(work, extra=()):
     """Step 8: decide every finding from the ballots of every seat under WORK/seats,
     write panel_tally.json, and, only when every check passes, card.md and
-    verdict.json. Its outputs are deleted first; any refusal, and any error at all,
-    ends in not_run."""
+    verdict.json. Its outputs are deleted first; any refusal, an `extra` argument, and
+    any error at all, ends in not_run."""
     work = pathlib.Path(work)
     try:
         clear(work, GATE_OUT)
+        if extra:
+            raise PanelError(
+                f"gate takes one <work> directory, not also {list(extra)!r}"
+            )
         return vote(work)
     except REFUSALS as exc:
         return not_run(work, exc)
@@ -1079,7 +1083,7 @@ def vote(work):
     if said != json_bytes(panel):
         raise PanelError(f"{PANEL} is not what union makes of its finders")
     for where in [pathlib.Path(), *(pathlib.Path(SEATS, name) for name in sat)]:
-        if read_bytes(work / where / UNION) != made:
+        if read_bytes(work / where / UNION, where / UNION) != made:
             raise PanelError(f"{where / UNION} is not what union makes of the finders")
     ids = {f["id"] for f in found}
     votes, void = {}, []
@@ -1162,8 +1166,8 @@ def main(argv):
         if len(argv) == 3 and argv[0] == "seat":
             print(seat(argv[1], argv[2]))
             return 0
-        if len(argv) == 2 and argv[0] == "gate":
-            return gate(argv[1])
+        if len(argv) >= 2 and argv[0] == "gate":
+            return gate(argv[1], argv[2:])
     except (PanelError, OSError) as exc:
         print(f"{argv[0]} failed: {exc}", file=sys.stderr)
         return 1

@@ -392,9 +392,11 @@ def block(review, meta):
 
 def mine(meta, rows):
     """[(review, block or None)], oldest first, on a head other than this one: every
-    review by the reviewer's login (`gh_login`) whose body holds the hidden block's
-    marker (_panel.CARRY), and no other. A reply in a thread or a plain approval is
-    no card, so it neither counts as a round nor resets one."""
+    submitted review by the reviewer's login (`gh_login`) whose body holds the hidden
+    block's marker (_panel.CARRY) or was edited after it was submitted, and no other.
+    An unedited reply in a thread or plain approval is no card, so it neither counts as
+    a round nor resets one; an edited body may be a card whose block was stripped, so
+    it resets the round. A PENDING review is not submitted: nobody else sees it."""
     head = meta.get("headRefOid") or ""
     if not rows:
         return []
@@ -404,8 +406,10 @@ def mine(meta, rows):
         oid = review.get("commit_id")
         if not isinstance(oid, str) or not oid or oid == head:
             continue
+        if review.get("state") == "PENDING":
+            continue
         body = review.get("body")
-        if not isinstance(body, str) or _panel.CARRY not in body:
+        if unedited(review) and not (isinstance(body, str) and _panel.CARRY in body):
             continue
         who = login_of(review.get("user"))
         if isinstance(who, str) and who.casefold() == me:

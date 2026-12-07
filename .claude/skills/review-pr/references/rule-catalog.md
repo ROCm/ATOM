@@ -181,7 +181,7 @@ when the skipped branch runs (ATOM#860).
 default and not grow an env var just to turn it off (maintainer, #2808). Ask for
 a rollback switch only when the PR replaces a path users depend on and the
 description states why it may need to be turned off; otherwise an env var added
-"for safety" is itself the finding (SKILL.md 3.8).
+"for safety" is itself the finding (maintainer-lens.md §3.8).
 
 **D4 Invariant reversed without citation** [blocker]. An old "must X because Y"
 comment, assert, zero-init or `.contiguous()` removed with no spec / asm / test
@@ -201,7 +201,7 @@ stale fake (aiter#4110).
 **D8 Kernel input not checked contiguous** [should fix]. A possibly strided input
 (slice, `.T`, `view`) to a C++ / aiter kernel with no assert or `.contiguous()`.
 But do not add copies aiter does not need — its quant and GEMM take strides
-(SKILL.md 3.4).
+(maintainer-lens.md §3.4).
 
 **D9 int32 overflow in offsets** [blocker, with the gate above]. `token_id *
 (H * D)`, `total_tokens * head_dim` without widening to int64.

@@ -49,7 +49,7 @@ builds, runs a test or reruns CI: CI logs are evidence to read (K5), in `$WORK/c
 **Classify every CI failure before blaming the PR.** A red check is not automatically the PR's fault:
 - Read the failed step/service (`ci/failed-<id>.log`, each log's end). An external `docs/readthedocs.com` build failing on a `.claude/`-only or code-only change is unrelated infra (those files do not feed the RTD sphinx docs) — do not treat it as a content failure (ATOM#1549).
 - Compare against main: if main fails the same job in the same window, it is baseline/flaky, not a regression introduced here.
-- A `ci/failed-<id>.log` that is gh's `log not found` is an expired log: on an old run the failure is months-stale and meaningless against today's main — ask for a rebase + fresh run instead of quoting it. Any other gh error text there (or a missing log) is a fetch that failed: report it as unread, never as expired or as green.
+- A `ci/failed-<id>.log` that is gh's `failed to get run log: HTTP 410` (GitHub's Gone: the log expired) or `failed to get run log: log not found` (404: GitHub has no log for it) is a log GitHub no longer serves: on an old run the failure is months-stale and meaningless against today's main — ask for a rebase + fresh run instead of quoting it. Any other gh error text there (or a missing log) is a fetch that failed: report it as unread, never as expired or as green.
 
 ---
 
@@ -66,10 +66,10 @@ reads every changed file whole, not its hunks.
 **Round** is on the Scope line in `scope.json`. `_scope.py` counts it from the GraphQL
 reviews (`reviews.jsonl`) of your own login alone (the account `gh` is logged in as,
 the one Step 8 posts under; when `gh` cannot name it, `fetch.sh` stops) whose body
-holds the hidden block's marker (`<!-- review-pr:`): one more than the `round` in the
-newest of them carrying a valid hidden block (1 when none does). No other account's
-review, and no review of yours without the marker (a reply in a thread, a plain
-approval), is a round or resets one. The last round's open findings are in
+holds the hidden block's marker (`<!-- review-pr:`) or was edited: one more than the
+`round` in the newest of them carrying a valid hidden block (1 when none does). No other
+account's review, no pending one, and no unedited review of yours without the marker (a
+reply in a thread, a plain approval), is a round or resets one. The last round's open findings are in
 `prior.jsonl`, read from your newest review's block.
 - Round 1, a round whose last reviewed head is gone, or one whose newest card's block
   is corrupt or was edited (an edited review carries no block and is no round; the

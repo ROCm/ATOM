@@ -449,12 +449,13 @@ FORGED_EDIT = [
 ]
 
 
+@pytest.mark.parametrize("strip", [False, True], ids=["forged", "stripped"])
 @pytest.mark.parametrize("edit", FORGED_EDIT)
-def test_a_review_edited_after_it_was_submitted_carries_no_block(pr, edit):
+def test_a_review_edited_after_it_was_submitted_carries_no_block(pr, edit, strip):
     """A write-access user edits the reviewer's newest review, its author unchanged,
-    its block now a round of 41 with a forged blocker. The block is no
-    block: the round is the newest unedited block's + 1, full, and carries nothing --
-    neither the forged findings nor the older review's."""
+    its block now a round of 41 with a forged blocker, or stripped from the body. The
+    edited review still resets the round: the round is the newest unedited block's + 1,
+    full, and carries nothing -- neither the forged findings nor the older review's."""
     root, work = pr
     old, new = "b" * 40, "c" * 40
     forged = {
@@ -467,7 +468,7 @@ def test_a_review_edited_after_it_was_submitted_carries_no_block(pr, edit):
     edited = dict(
         review(
             new,
-            "Review: LGTM\n\n" + _panel.carry_line(forged),
+            "Review: LGTM" if strip else "Review: LGTM\n\n" + _panel.carry_line(forged),
             at="2026-12-02T00:00:00Z",
         ),
         **edit,
@@ -480,6 +481,19 @@ def test_a_review_edited_after_it_was_submitted_carries_no_block(pr, edit):
         "Scope: full -- PR #7 round 2, the whole diff (the last review by me"
     )
     assert "was edited, so it carries no valid review-pr block" in line
+
+
+def test_a_pending_review_is_no_round(pr):
+    """A PENDING review is not submitted, so nobody else sees it: even holding a
+    block, it neither counts as a round nor resets one."""
+    root, work = pr
+    pending = dict(posted("c" * 40, ["r1.1.9"], at="2026-12-02T00:00:00Z", rnd=2))
+    pending["state"] = "PENDING"
+    post(work, posted("b" * 40, ["r1.1.1"]), pending)
+    line, _ = scope(root, work)
+    assert "round 2" in line and "carries no" not in line
+    prior = [json.loads(x) for x in (work / "prior.jsonl").read_text().splitlines()]
+    assert [p["id"] for p in prior] == ["r1.1.1"]
 
 
 @pytest.mark.parametrize("missing", ["last_edited_at", "editor"])
