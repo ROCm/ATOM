@@ -315,7 +315,8 @@ def test_the_pipeline_forward_check_is_a_spec_hook_not_a_dsv4_call():
 
     from atomrl.engine.training.megatron_native_engine import MegatronNativeEngine
 
-    for fn in ("engine_update_policy", "engine_compute_log_probs"):
+    # engine_update_policy only brings the gradient buffers back around this.
+    for fn in ("_update_policy", "engine_compute_log_probs"):
         src = inspect.getsource(getattr(MegatronNativeEngine, fn))
         assert "pre_forward_check" in src, f"{fn} does not use the hook"
         assert (

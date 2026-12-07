@@ -584,17 +584,66 @@ class MegatronBaseEngine(BaseEngine):
             _, ent = self._logprob_entropy_nograd(logits.detach(), targets, True)
         return ent.view(1, -1)
 
+    # ---- gradient buffers released between updates ----
+    def _grad_buffer_tensors(self) -> list:
+        ddp = getattr(self, "_ddp", None)
+        bufs = list(getattr(ddp, "buffers", None) or []) + list(
+            getattr(ddp, "expert_parallel_buffers", None) or []
+        )
+        return [b.grad_data for b in bufs if getattr(b, "grad_data", None) is not None]
+
+    def release_grad_buffers(self) -> None:
+        """Give the DDP gradient buffers' memory back between updates
+        (``release_grads_between_updates``), for a colocated rollout to use.
+
+        Nothing reads them between an optimizer step and the next update's
+        ``zero_grad_buffer``; ``main_grad`` and the buckets are views of the
+        same storage, which ``restore_grad_buffers`` sizes back."""
+        if not (getattr(self, "engine_config", None) or {}).get(
+            "release_grads_between_updates"
+        ) or getattr(self, "_released_grad_nbytes", None):
+            return
+        if torch.cuda.is_available():
+            torch.cuda.synchronize()
+        grads = self._grad_buffer_tensors()
+        self._released_grad_nbytes = [g.untyped_storage().nbytes() for g in grads]
+        for g in grads:
+            g.untyped_storage().resize_(0)
+
+    def restore_grad_buffers(self) -> None:
+        nbytes = getattr(self, "_released_grad_nbytes", None)
+        if not nbytes:
+            return
+        for g, n in zip(self._grad_buffer_tensors(), nbytes):
+            g.untyped_storage().resize_(n)
+            g.zero_()
+        self._released_grad_nbytes = None
+
     # ---- frozen reference policy held by the actor ----
     def snapshot_reference_weights(self) -> None:
-        """Keep this rank's current weights, on the GPU, as the reference policy.
+        """Keep this rank's current weights as the reference policy: on the GPU,
+        or with ``reference_weights_on_cpu`` in pinned host memory, which gives
+        their size back to a colocated rollout for a host round trip on each
+        reference forward.
 
         Taken before the first update (and before a checkpoint resume), so the
         reference is the initial model. Refuses ``overlap_param_gather`` here,
         at setup, rather than at the first reference forward after a rollout."""
         self._refuse_overlap_param_gather()
+        on_cpu = bool(
+            (getattr(self, "engine_config", None) or {}).get("reference_weights_on_cpu")
+        )
+        pin = on_cpu and torch.cuda.is_available()
+
+        def keep(p: torch.Tensor) -> torch.Tensor:
+            if not on_cpu:
+                return p.detach().clone()
+            host = torch.empty(p.shape, dtype=p.dtype, device="cpu", pin_memory=pin)
+            return host.copy_(p.detach())
+
         with torch.no_grad():
             self._reference_weights = {
-                name: p.detach().clone() for name, p in self.module.named_parameters()
+                name: keep(p) for name, p in self.module.named_parameters()
             }
 
     @contextmanager
@@ -645,6 +694,17 @@ class MegatronBaseEngine(BaseEngine):
         for m in self.module.modules():
             if hasattr(m, "is_first_microbatch"):
                 m.is_first_microbatch = True
+
+    def release_fp8_weight_caches(self) -> None:
+        """Drop TE's cached FP8 weight copies between updates, for a colocated
+        rollout to use (about 50 GB a GPU on a TP1 Qwen3-32B). The next
+        forward casts them again."""
+        if not isinstance(self.module, torch.nn.Module):
+            return
+        for m in self.module.modules():
+            workspaces = getattr(m, "_fp8_workspaces", None)
+            if workspaces:
+                workspaces.clear()
 
     # ---- engine-level compute_log_probs (actor delegates here) ----
     def engine_compute_log_probs(self, batch: DataProto) -> DataProto:
@@ -774,7 +834,9 @@ class MegatronBaseEngine(BaseEngine):
             # ---- dynamic-batch packing: concat rows into varlen forwards ----
             budget = self._max_tokens_per_gpu if self._max_tokens_per_gpu > 0 else 21504
             lengths = [L for (_, _, L) in rows]
-            for bin_rows in self._build_bins(lengths, budget):
+            bins = list(self._build_bins(lengths, budget))
+            for b, bin_rows in enumerate(bins):
+                last = b == len(bins) - 1
                 ids_list = [
                     seqs[rows[j][0], rows[j][1] : rows[j][1] + rows[j][2]].to("cuda")
                     for j in bin_rows
@@ -813,11 +875,16 @@ class MegatronBaseEngine(BaseEngine):
                         continue
                     bin_loss = loss if bin_loss is None else bin_loss + loss
                     _accum(stats)
+                if bin_loss is None and last and self._overlaps_grad_reduce():
+                    # The last backward issues the reduce-scatter, so it must run.
+                    bin_loss = logits_packed.sum() * 0.0
                 if bin_loss is not None:
-                    bin_loss.backward()
+                    with self._grad_sync(last):
+                        bin_loss.backward()
         else:
             # ---- per-sequence forward (original path) ----
-            for r, start, L in rows:
+            for i, (r, start, L) in enumerate(rows):
+                last = i == len(rows) - 1
                 ids = seqs[r, start : start + L].to("cuda")
                 logits = (
                     self._forward_logits(ids, model=self._ddp) / temperature
@@ -845,9 +912,13 @@ class MegatronBaseEngine(BaseEngine):
                     in_loss_is=meta.get("in_loss_rollout_is"),
                 )
                 if loss is None:
-                    continue
-                loss.backward()
-                _accum(stats)
+                    if not (last and self._overlaps_grad_reduce()):
+                        continue
+                    loss, stats = logits.sum() * 0.0, None
+                with self._grad_sync(last):
+                    loss.backward()
+                if stats is not None:
+                    _accum(stats)
 
         grad_norm = self._optimizer_step()
         lr = self._sched_step()
@@ -874,6 +945,11 @@ class MegatronBaseEngine(BaseEngine):
         Uses global token-mean normalization with cross-DP all-reduce,
         matching the FSDP2 path's ``sft_loss()`` behavior.
         """
+        if self._overlaps_grad_reduce():
+            raise NotImplementedError(
+                "overlap_grad_reduce is not wired into the SFT update: its rows can "
+                "skip the backward that would issue the reduce-scatter"
+            )
         meta = dict(batch.meta)
         t = batch.tensors
         seqs = t["input_ids"]
@@ -983,6 +1059,21 @@ class MegatronBaseEngine(BaseEngine):
             ),
             flush=True,
         )
+
+    def _overlaps_grad_reduce(self) -> bool:
+        return bool(getattr(self, "_overlap_grad_reduce", False))
+
+    def _grad_sync(self, last: bool):
+        """Hold DDP's gradient reduce-scatter back to the update's last backward.
+
+        Under ``overlap_grad_reduce`` DDP starts a bucket's reduce-scatter from a
+        backward hook once the bucket's gradients are in, so every backward but
+        the last runs in ``no_sync`` and the gradients accumulate locally first --
+        what Megatron's schedules do through ``config.no_sync_func``.
+        """
+        if last or not self._overlaps_grad_reduce():
+            return nullcontext()
+        return self._ddp.no_sync()
 
     def _optimizer_step(self) -> float:
         """Reduce grads across DP (+reduce-scatter for the distributed optimizer),

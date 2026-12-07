@@ -737,7 +737,7 @@ class RLTrainer:
             weight_backend,
         )
 
-    def _release_actor_cached_memory(self) -> None:
+    def _release_actor_cached_memory(self, before: str | None = None) -> None:
         """Drop the actors' cached-but-unused device memory before an ATOM replica
         sizes its KV cache.
 
@@ -747,19 +747,71 @@ class RLTrainer:
         Qwen3-30B-A3B -- would otherwise be charged against the KV budget and
         drive it negative. vLLM only charges its own increments, which is why
         this is needed on the ATOM path alone.
+
+        The driver clears released memory before it is free (5.1 s for the
+        ~164 GiB a Qwen3-32B actor gives back). ``before="weights"`` waits only
+        until ATOM's weights fit, so their sync overlaps the clearing;
+        ``before="kv_cache"`` then waits until it has finished.
         """
         if self._actor_wg is None:
             return
-        stats = self._actor_wg.execute_all_sync("free_cached_memory")
+        kwargs: dict[str, Any] = {}
+        if before == "kv_cache":
+            kwargs["drain"] = True
+        elif before == "weights":
+            need = self._atom_weight_wake_bytes()
+            if need is not None:
+                kwargs["need_free_bytes"] = need
+        stats = self._actor_wg.execute_all_sync("free_cached_memory", **kwargs)
         freed_gb = sum(
             (s.get("reserved_before_bytes", 0.0) - s.get("reserved_after_bytes", 0.0))
             for s in stats
         ) / (1 << 30)
+        if "drain" in kwargs:
+            until = "it had cleared everything released"
+        elif "need_free_bytes" in kwargs:
+            until = f"{kwargs['need_free_bytes'] / (1 << 30):.1f} GiB were free"
+        else:
+            until = "it had this release free"
         logger.info(
-            "Released actor allocator cache before ATOM rollout: %.2f GiB over %d ranks.",
+            "Released actor allocator cache before ATOM %s: %.2f GiB over %d "
+            "ranks; waited %.1f s for the driver, until %s.",
+            before or "rollout",
             freed_gb,
             len(stats),
+            max((float(s.get("free_wait_s", 0.0)) for s in stats), default=0.0),
+            until,
         )
+
+    def _atom_weight_wake_bytes(self) -> float | None:
+        """What one GPU needs free before ATOM wakes its weights, or None.
+
+        The checkpoint's size over ATOM's TP, with a quarter on top, plus the
+        IPC buckets and 8 GiB. None (wait for the whole release) for vLLM,
+        whose ROCm wake allocates its KV cache, or when the checkpoint's size
+        cannot be read.
+        """
+        if not getattr(self, "_ray_use_atom", False):
+            return None
+        if hasattr(self, "_atom_wake_bytes"):
+            return self._atom_wake_bytes
+        gen = self.config.policy.generation
+        value = None
+        try:
+            root = Path(self.config.policy.model_name)
+            index = root / "model.safetensors.index.json"
+            if index.exists():
+                total = float(json.loads(index.read_text())["metadata"]["total_size"])
+            else:
+                total = float(sum(p.stat().st_size for p in root.glob("*.safetensors")))
+            if total > 0:
+                tp = int(getattr(gen.atom_cfg, "tensor_parallel_size", 1) or 1)
+                bucket = float(gen.vllm_cfg.update_weights_bucket_megabytes) * (1 << 20)
+                value = 1.25 * total / tp + 2 * bucket + 8.0 * (1 << 30)
+        except (OSError, KeyError, TypeError, ValueError):
+            value = None
+        self._atom_wake_bytes = value
+        return value
 
     def _setup_ray_atom_rollout(
         self, model_name: str, vcfg: Any, atom_cfg: Any
@@ -1073,24 +1125,30 @@ class RLTrainer:
         """Can every actor find an IPC peer sitting on its own GPU?
 
         The sender addresses ``replica rank//TP, tp-rank rank%TP``
-        (``actor_worker.update_weights_ipc_send``), so what matters is whether
-        the rollout side publishes a socket per TP worker:
+        (``actor_worker.update_weights_ipc_send``), so what matters is how the
+        rollout side maps its sockets to TP workers:
 
         * vLLM's ``vLLMColocateWorkerExtension._get_zmq_handle`` keys on
           ``self.local_rank``, so a TP=N replica exposes N endpoints and any
           ``replicas * TP == actors`` layout pairs up one-to-one.
         * ATOM's ``ATOMRayServer._get_zmq_handle`` is hardcoded to ``rank-0``,
-          i.e. one endpoint per replica whatever TP is, so only TP=1 works
-          there. That single-backend limitation used to gate both engines,
-          which silently sent every TP>1 vLLM run down the safetensors path --
-          54.8 GB through /dev/shm per step on the 4-layer DSv4 slice.
+          i.e. one endpoint per replica whatever TP is, and the server copies
+          every bucket to each GPU of its replica itself. So the actor on the
+          replica's first GPU sends and the others send nothing
+          (``actor_worker.update_weights_ipc_send``), and the same
+          ``replicas * TP == actors`` layout pairs up.
+
+        Treating ATOM as TP=1-only used to send a colocated Qwen3-32B with ATOM
+        TP2 down the safetensors path; the single-backend limitation before
+        that did the same to every TP>1 vLLM run -- 54.8 GB through /dev/shm
+        per step on the 4-layer DSv4 slice.
         """
         workers = int(self._actor_wg.num_workers)
         replicas = int(getattr(mgr, "num_replicas", 0) or 0)
         if replicas == workers:
             return True
         tp = int(getattr(mgr, "tensor_parallel_size", 1) or 1)
-        return bool(getattr(self, "_ray_use_vllm", False)) and replicas * tp == workers
+        return replicas * tp == workers
 
     def _sync_weights_ipc(self) -> None:
         """verl-aligned weight sync: wake weights -> ZMQ IPC -> wake KV cache.
@@ -1165,7 +1223,7 @@ class RLTrainer:
             # resident) -- and a Megatron actor keeps its training peak in the
             # allocator cache (198 GiB reserved, 53 GiB live for Qwen3-30B-A3B at
             # EP=8), which left too little for ATOM's weights.
-            self._release_actor_cached_memory()
+            self._release_actor_cached_memory(before="weights")
             rollout_engine.wake(tags=["weights"])
         # 2) start receivers + senders concurrently, then join both.
         # Keyword, and only when it is on: `prequantized_fp8` exists on the vLLM
@@ -1274,8 +1332,13 @@ class RLTrainer:
                     "\n        ".join(_fmt(r) for r in send_results),
                     "\n        ".join(_fmt(r) for r in recv_results),
                 )
-        # 3) wake KV cache so the next rollout can run.
+        # 3) wake KV cache so the next rollout can run. The export's buckets and
+        # layout conversions went back to the actors' allocator caches after the
+        # release above; ATOM sized its KV cache without them, so they go back to
+        # the driver first. With them held, Qwen3-32B's KV wake overcommitted the
+        # device, KFD evicted the actors' memory, and RCCL deadlocked later.
         if sleeping:
+            self._release_actor_cached_memory(before="kv_cache")
             rollout_engine.wake(tags=["kv_cache"])
 
     def _sync_weights_rdma(self, mgr) -> None:

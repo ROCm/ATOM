@@ -6,6 +6,7 @@
 
 from __future__ import annotations
 
+import functools
 from types import SimpleNamespace
 
 import atomrl.engine.inference.rdma_weight_transfer as rdma
@@ -32,6 +33,9 @@ def _sent_dtypes(monkeypatch) -> dict[str, torch.dtype]:
         _engine=SimpleNamespace(get_per_tensor_param=lambda: (iter(_PARAMS), None)),
         rank=0,
         _rdma_weight_group=object(),
+    )
+    worker._broadcast_weights_rdma = functools.partial(
+        AtomActorWorker._broadcast_weights_rdma, worker
     )
     AtomActorWorker.send_weights_rdma(worker, version=1, bucket_size_mb=1)
     return sent

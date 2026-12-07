@@ -578,7 +578,7 @@ def test_ipc_sync_frees_actor_cache_before_waking_the_rollout(use_atom) -> None:
             wake=lambda tags=None: calls.append(("wake", tuple(tags or ()))),
         ),
         _ipc_endpoints_match_actors=lambda mgr: True,
-        _release_actor_cached_memory=lambda: calls.append("free"),
+        _release_actor_cached_memory=lambda before=None: calls.append(f"free:{before}"),
         global_step=0,
         config=SimpleNamespace(
             weight_sync=WeightSyncConfig(),
@@ -595,7 +595,88 @@ def test_ipc_sync_frees_actor_cache_before_waking_the_rollout(use_atom) -> None:
     with pytest.raises(_Stop):
         RLTrainer._sync_weights_ipc(stub)
 
-    assert calls == ["free", ("wake", ("weights",)), "send"]
+    assert calls == ["free:weights", ("wake", ("weights",)), "send"]
+
+
+class _Ref:
+    def __init__(self, value):
+        self.value = value
+
+
+def test_ipc_sync_frees_the_export_before_waking_the_kv_cache(monkeypatch) -> None:
+    # The export's buckets and conversions land in the actors' allocator caches
+    # after the first release. Held through ATOM's KV wake, they overcommitted
+    # Qwen3-32B's devices: KFD evicted the actors' memory and RCCL deadlocked.
+    from atomrl.core.config import WeightSyncConfig
+
+    fake_ray = ModuleType("ray")
+    fake_ray.wait = lambda pending, num_returns=1: ([pending[0]], pending[1:])
+    fake_ray.get = lambda ref: ref.value
+    monkeypatch.setitem(sys.modules, "ray", fake_ray)
+    calls: list = []
+
+    def recv(*a, **k):
+        calls.append("recv")
+        return _Ref([])
+
+    def send(*a, **k):
+        calls.append("send")
+        return [_Ref({"gather_s": 0.0})]
+
+    server = SimpleNamespace(update_weights_from_ipc=SimpleNamespace(remote=recv))
+    stub = SimpleNamespace(
+        _ray_rollout_mgr=SimpleNamespace(num_replicas=1, servers=[server]),
+        _actor_wg=SimpleNamespace(num_workers=1, execute_all_async=send),
+        _rollout_wg=None,
+        _ray_use_atom=True,
+        _ray_use_vllm=False,
+        _ray_vllm_engine=SimpleNamespace(
+            enable_sleep=True,
+            wake=lambda tags=None: calls.append(("wake", tuple(tags or ()))),
+        ),
+        _ipc_endpoints_match_actors=lambda mgr: True,
+        _release_actor_cached_memory=lambda before=None: calls.append(f"free:{before}"),
+        global_step=0,
+        config=SimpleNamespace(
+            weight_sync=WeightSyncConfig(),
+            policy=SimpleNamespace(
+                generation=SimpleNamespace(
+                    vllm_cfg=SimpleNamespace(
+                        update_weights_bucket_megabytes=512, use_shm=False
+                    )
+                )
+            ),
+        ),
+    )
+
+    RLTrainer._sync_weights_ipc(stub)
+
+    assert calls == [
+        "free:weights",
+        ("wake", ("weights",)),
+        "recv",
+        "send",
+        "free:kv_cache",
+        ("wake", ("kv_cache",)),
+    ]
+
+
+@pytest.mark.parametrize("use_vllm", [False, True], ids=["atom", "vllm"])
+def test_ipc_pairs_a_tp2_rollout_with_twice_as_many_actors(use_vllm) -> None:
+    # A colocated Qwen3-32B with ATOM TP2 (8 replicas, 16 TP1 actors) went down
+    # the safetensors fallback: the gate treated ATOM as TP=1-only, though the
+    # ATOM server fans each bucket out to its replica's GPUs itself.
+    def gate(replicas, tp, workers):
+        stub = SimpleNamespace(
+            _actor_wg=SimpleNamespace(num_workers=workers), _ray_use_vllm=use_vllm
+        )
+        mgr = SimpleNamespace(num_replicas=replicas, tensor_parallel_size=tp)
+        return RLTrainer._ipc_endpoints_match_actors(stub, mgr)
+
+    assert gate(8, 2, 16)
+    assert gate(16, 1, 16)
+    assert not gate(4, 2, 16)
+    assert not gate(8, 4, 16)
 
 
 def test_ipc_sync_refuses_fp8_quantize_on_the_safetensors_fallback() -> None:

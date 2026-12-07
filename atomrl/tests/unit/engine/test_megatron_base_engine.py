@@ -28,7 +28,11 @@ from atomrl.algorithms.loss_functions import asymmetric_clip_loss
 from atomrl.algorithms.rollout_correction import rollout_is_weights
 from atomrl.core.config import OptimizerConfig
 from atomrl.core.protocol import DataProto
-from atomrl.engine.training import megatron_engine, megatron_lumen_dsv4_engine
+from atomrl.engine.training import (
+    megatron_base_engine,
+    megatron_engine,
+    megatron_lumen_dsv4_engine,
+)
 from atomrl.engine.training.base_engine import EngineRegistry
 from atomrl.engine.training.megatron_base_engine import (
     MegatronBaseEngine,
@@ -375,6 +379,83 @@ def test_reference_weights_swap_in_and_back_bit_for_bit() -> None:
     with engine.reference_weights():
         for k, v in engine.module.state_dict().items():
             assert torch.equal(v, initial[k])
+
+
+def test_reference_weights_on_the_host_are_pinned_next_to_a_gpu(monkeypatch) -> None:
+    pinned = []
+
+    class _Torch:
+        # The engine module's own `torch`, so no other caller of torch.empty counts.
+        cuda = SimpleNamespace(is_available=lambda: True)
+
+        def __getattr__(self, name):
+            return getattr(torch, name)
+
+        @staticmethod
+        def empty(*args, pin_memory=False, **kwargs):
+            pinned.append(pin_memory)
+            return torch.empty(*args, **kwargs)
+
+    monkeypatch.setattr(megatron_base_engine, "torch", _Torch())
+    engine = object.__new__(MegatronBaseEngine)
+    engine.engine_config = {"reference_weights_on_cpu": True}
+    engine.module = torch.nn.Linear(4, 3)
+    engine.snapshot_reference_weights()
+
+    assert pinned == [True, True]
+
+
+def test_reference_weights_on_the_host_swap_in_and_back_bit_for_bit() -> None:
+    engine = object.__new__(MegatronBaseEngine)
+    engine.engine_config = {"reference_weights_on_cpu": True}
+    engine.module = torch.nn.Linear(4, 3)
+    initial = {k: v.clone() for k, v in engine.module.state_dict().items()}
+    engine.snapshot_reference_weights()
+    held = list(engine._reference_weights.values())
+    assert all(t.device.type == "cpu" for t in held)
+    assert not {t.data_ptr() for t in held} & {
+        p.data_ptr() for p in engine.module.parameters()
+    }
+    with torch.no_grad():
+        for p in engine.module.parameters():
+            p.add_(torch.randn_like(p))
+    trained = {k: v.clone() for k, v in engine.module.state_dict().items()}
+
+    with engine.reference_weights():
+        for k, v in engine.module.state_dict().items():
+            assert torch.equal(v, initial[k])
+    for k, v in engine.module.state_dict().items():
+        assert torch.equal(v, trained[k])
+
+
+def _engine_with_grad_buffers(release: bool):
+    engine = object.__new__(MegatronBaseEngine)
+    engine.engine_config = {"release_grads_between_updates": release}
+    grad_data = torch.arange(12, dtype=torch.float32)
+    buf = SimpleNamespace(grad_data=grad_data)
+    engine._ddp = SimpleNamespace(buffers=[buf], expert_parallel_buffers=[])
+    main_grad = grad_data[4:10].view(2, 3)  # a parameter's view, as DDP hands it out
+    return engine, grad_data, main_grad
+
+
+def test_grad_buffers_are_released_and_restored_zeroed_under_their_views() -> None:
+    engine, grad_data, main_grad = _engine_with_grad_buffers(release=True)
+    engine.release_grad_buffers()
+    assert grad_data.untyped_storage().nbytes() == 0
+    engine.release_grad_buffers()  # idempotent
+    engine.restore_grad_buffers()
+    assert grad_data.untyped_storage().nbytes() == 12 * 4
+    assert torch.equal(grad_data, torch.zeros(12))
+    main_grad.add_(1.0)  # the view writes the restored storage
+    assert float(grad_data[4:10].sum()) == 6.0
+    assert float(grad_data.sum()) == 6.0
+
+
+def test_grad_buffers_stay_without_the_option() -> None:
+    engine, grad_data, _ = _engine_with_grad_buffers(release=False)
+    engine.release_grad_buffers()
+    engine.restore_grad_buffers()
+    assert torch.equal(grad_data, torch.arange(12, dtype=torch.float32))
 
 
 def test_reference_forward_needs_a_snapshot() -> None:
