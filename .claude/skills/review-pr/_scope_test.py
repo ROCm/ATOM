@@ -289,6 +289,119 @@ def test_changes_reads_raw_and_numstat_records_of_one_diff():
         _scope.changes(raw.replace(b"0\t1\tgone.py\x00", b""))
 
 
+def test_numstat_sums_the_records_of_one_path():
+    """`git apply --numstat` reads a type change (a file made a link, a link a file, a
+    file a submodule) as a deletion and an addition of one path: two records, summed,
+    never one overwriting the other; a binary record makes the path binary."""
+    raw = b"0\t1\ts\x001\t0\ts\x00-\t-\tb\x002\t0\tb\x00"
+    assert _scope.numstat(raw) == {"s": (1, 1, False), "b": (2, 0, True)}
+
+
+def test_changes_refuses_a_path_with_two_raw_records():
+    raw = (
+        b":100644 100644 aaaaaaa bbbbbbb M\x00a.py\x00"
+        b":100644 100644 aaaaaaa bbbbbbb M\x00a.py\x00"
+        b"1\t2\ta.py\x00"
+    )
+    with pytest.raises(_scope.ScopeError):
+        _scope.changes(raw)
+
+
+# Configuration a runner's git might carry, in its global file or the clone's own: none
+# of it may change the lists scope.json and pr.diff are built from (HOSTILE_SWEEPS A).
+HOSTILE_CONFIG = {
+    "diff.renames": "copies",
+    "diff.noprefix": "true",
+    "diff.mnemonicPrefix": "true",
+    "diff.relative": "true",
+    "diff.external": "false",
+    "diff.algorithm": "patience",
+    "diff.ignoreSubmodules": "all",
+    "diff.submodule": "log",
+    "core.quotePath": "true",
+    "core.autocrlf": "true",
+    "core.symlinks": "false",
+    "status.renames": "false",
+}
+
+
+@pytest.mark.parametrize("where", ["none", "repo", "global"])
+def test_type_changes_and_a_mode_change_are_whole_under_any_config(
+    tmp_path, monkeypatch, where
+):
+    """A file made a link, a link made a file, a file made a submodule, a mode-only
+    change: git's list (status T, counts from one record), pr.diff as fetch.sh makes it
+    (_scope.pr_diff) read back by git apply, and GitHub's rows agree, under a hostile
+    diff.* / core.* config in the clone or the global file."""
+    monkeypatch.setenv("ATOM_BOT_LOGIN", "aiter-bot")
+    root, work = tmp_path / "repo", tmp_path / "work"
+    root.mkdir()
+    work.mkdir()
+    run(root, "init", "-q")
+    (root / "l").symlink_to("tgt")
+    base = commit(root, {"s": "x\n", "sub": "y\n", "m.sh": "m\n", "f.txt": "a\n"})
+    (root / "s").unlink()
+    (root / "s").symlink_to("target")
+    (root / "l").unlink()
+    (root / "m.sh").chmod(0o755)
+    commit(root, {"l": "now a file\n", "f.txt": "a\nb\n"})
+    run(root, "rm", "-q", "sub")
+    run(root, "update-index", "--add", "--cacheinfo", f"160000,{base},sub")
+    run(root, "commit", "-q", "-m", "sub")
+    head = run(root, "rev-parse", "HEAD").decode().strip()
+    if where == "repo":
+        for key, value in HOSTILE_CONFIG.items():
+            run(root, "config", key, value)
+    elif where == "global":
+        cfg = tmp_path / "gitconfig"
+        cfg.write_text(
+            "".join(
+                f"[{k.split('.')[0]}]\n\t{k.split('.')[1]} = {v}\n"
+                for k, v in HOSTILE_CONFIG.items()
+            )
+        )
+        monkeypatch.setenv("GIT_CONFIG_GLOBAL", str(cfg))
+    meta = {"number": 7, "baseRefOid": base, "headRefOid": head}
+    (work / "pr_meta.json").write_text(json.dumps(meta), encoding="utf-8")
+    (work / "pr.diff").write_bytes(_scope.pr_diff(root, meta))
+    want = {
+        "f.txt": ("M", 1, 0),
+        "l": ("T", 1, 1),
+        "m.sh": ("M", 0, 0),
+        "s": ("T", 1, 1),
+        "sub": ("T", 1, 1),
+    }
+    status = {"M": "modified", "T": "changed"}
+    rows = [
+        {"filename": p, "status": status[s], "additions": a, "deletions": d}
+        for p, (s, a, d) in want.items()
+    ]
+    (work / _scope.PR_FILES).write_text(
+        "".join(json.dumps(r) + "\n" for r in rows), encoding="utf-8"
+    )
+    (work / _scope.REVIEWS).write_text("", encoding="utf-8")
+    line, whole = scope(root, work)
+    assert whole is True, line
+    kept = json.loads((work / _scope.RECORD).read_text(encoding="utf-8"))
+    got = {
+        p: (f["status"], f["additions"], f["deletions"])
+        for p, f in kept["files"].items()
+    }
+    assert got == want
+
+
+@pytest.mark.parametrize("renames", [None, "true", "false", "copies"])
+def test_a_rounds_delta_names_a_rename_by_both_paths_under_any_config(pr, renames):
+    """delta_files' names: a moved file is in the delta by its old and its new path,
+    whatever diff.renames the clone sets."""
+    root, work = pr
+    if renames is not None:
+        run(root, "config", "diff.renames", renames)
+    meta = json.loads((work / "pr_meta.json").read_text(encoding="utf-8"))
+    got = _scope.names(root, meta["baseRefOid"], meta["baseRefOid"], meta["headRefOid"])
+    assert got == {"a.py", "gone.py", "logo.bin", "moved.txt", "new.py", "old.txt"}
+
+
 def review(head, body, user="aiter-bot", assoc="NONE", at="2026-12-01T00:00:00Z"):
     """A row of reviews.jsonl as fetch.sh saves it from GraphQL, never edited."""
     return {

@@ -134,7 +134,21 @@ def git_at(root, source, *args, stdin=None):
 
 
 # The diff the reviewer reads (pr.diff) and the one facts() counts: the same options.
-DIFF_OPTS = ("--no-ext-diff", "--no-textconv", "--diff-algorithm=myers", "-M")
+# _panel.git drops the system and global config but not the clone's own, so every diff.*
+# key that changes what git prints is pinned by its option here (git diff's options
+# override its config): an external driver or textconv, the algorithm, rename
+# detection, path prefixes, a relative root and how a submodule shows.
+DIFF_OPTS = (
+    "--no-ext-diff",
+    "--no-textconv",
+    "--diff-algorithm=myers",
+    "-M",
+    "--src-prefix=a/",
+    "--dst-prefix=b/",
+    "--no-relative",
+    "--ignore-submodules=none",
+    "--submodule=short",
+)
 
 
 def pr_diff(root, meta):
@@ -157,6 +171,9 @@ def numstat_fields(f):
     """{path: (additions, deletions, binary)} from the fields of `--numstat -z`; a
     rename's entry has an empty path followed by its source and destination fields. A
     file git counts no lines of (`-`) is binary, its counts 0, as GitHub reports them.
+    A path with several records is one change: `git apply` reads a type change (a file
+    made a link or a submodule, a link made a file) as the deletion and the addition of
+    one path, so its records are summed, binary if any of them is.
     """
     out, i = {}, 0
     while i < len(f):
@@ -164,7 +181,12 @@ def numstat_fields(f):
         if not path:
             path, i = f[i + 2], i + 2
         binary = add == "-"
-        out[path] = (0 if binary else int(add), 0 if binary else int(dele), binary)
+        was_add, was_del, was_binary = out.get(path, (0, 0, False))
+        out[path] = (
+            was_add + (0 if binary else int(add)),
+            was_del + (0 if binary else int(dele)),
+            was_binary or binary,
+        )
         i += 1
     return out
 
@@ -180,14 +202,16 @@ def changes(raw):
     path, or a rename's or copy's source and destination), then its numstat records, so
     a path's status and counts come from one rename detection. `source` is the path a
     rename or copy was made from (the record's first path), None for any other change.
-    A path in one part and not the other is ScopeError."""
+    A path in one part and not the other, or in two raw records, is ScopeError."""
     f, i, status = fields(raw), 0, {}
     while i < len(f) and f[i].startswith(":"):
         letter = f[i].split(" ")[4][0]
-        if letter in "RC":
-            status[f[i + 2]], i = (letter, f[i + 1]), i + 3
-        else:
-            status[f[i + 1]], i = (letter, None), i + 2
+        path, source, step = (
+            (f[i + 2], f[i + 1], 3) if letter in "RC" else (f[i + 1], None, 2)
+        )
+        if path in status:
+            raise ScopeError(f"git diff --raw named {path!r} twice")
+        status[path], i = (letter, source), i + step
     counts = numstat_fields(f[i:])
     if set(counts) != set(status):
         raise ScopeError("git diff --raw --numstat named different paths in its parts")
@@ -469,8 +493,10 @@ def prior_open(meta, rows):
 
 
 def names(root, source, *revs):
-    """The paths git diff names between `revs`, at the attributes of `source`."""
-    return set(fields(git_at(root, source, "diff", "--name-only", "-z", *revs)))
+    """The paths git diff names between `revs`, at the attributes of `source`: a rename
+    as both its paths (`--no-renames`), whatever the clone's diff.renames says."""
+    opts = ("--no-renames", "--no-relative", "--ignore-submodules=none")
+    return set(fields(git_at(root, source, "diff", "--name-only", "-z", *opts, *revs)))
 
 
 def delta_files(root, source, info, head):
