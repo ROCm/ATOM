@@ -517,6 +517,25 @@ impl ConfigValidator {
         Ok(())
     }
 
+    /// Native vLLM P/D over gRPC (`grpc://` workers) cannot place a request
+    /// on a DP rank.
+    fn validate_vllm_grpc(config: &RouterConfig) -> ConfigResult<()> {
+        if !matches!(config.connection_mode, ConnectionMode::Grpc { .. }) {
+            return Ok(());
+        }
+        if config.backend == BackendType::Vllm && config.dp_aware {
+            return Err(ConfigError::IncompatibleConfig {
+                reason: "--dp-aware with --backend vllm over gRPC is not supported: \
+                         smg-grpc-servicer 0.5.5 ignores GenerateRequest.data_parallel_rank, \
+                         so a request cannot be placed on a DP rank; run one vLLM server per \
+                         prefill DP rank (external load balancing) and leave decode DP to \
+                         vLLM's internal load balancer"
+                    .to_string(),
+            });
+        }
+        Ok(())
+    }
+
     fn validate_compatibility(config: &RouterConfig) -> ConfigResult<()> {
         if !config.dp_aware_pools.is_empty() {
             if !config.dp_aware {
@@ -571,6 +590,7 @@ impl ConfigValidator {
                 });
             }
         }
+        Self::validate_vllm_grpc(config)?;
         {
             if let PolicyConfig::PowerOfTwo { .. } = &config.policy {
                 let worker_count = config.mode.worker_count();
@@ -740,6 +760,32 @@ impl ConfigValidator {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn vllm_over_grpc_is_refused_with_dp_aware() {
+        let valid = RouterConfig {
+            backend: BackendType::Vllm,
+            connection_mode: ConnectionMode::Grpc { port: None },
+            mode: RoutingMode::PrefillDecode {
+                prefill_urls: vec![("grpc://p:50051".into(), Some(8998))],
+                decode_urls: vec!["grpc://d:50051".into()],
+                prefill_policy: None,
+                decode_policy: None,
+                encode: Default::default(),
+            },
+            ..Default::default()
+        };
+        assert!(ConfigValidator::validate_compatibility(&valid).is_ok());
+        let mut invalid = valid.clone();
+        invalid.dp_aware = true;
+        let error = ConfigValidator::validate_compatibility(&invalid).unwrap_err();
+        assert!(error.to_string().contains("data_parallel_rank"), "{error}");
+        // SGLang keeps --dp-aware over gRPC.
+        let mut sglang = valid;
+        sglang.backend = BackendType::Sglang;
+        sglang.dp_aware = true;
+        assert!(ConfigValidator::validate_compatibility(&sglang).is_ok());
+    }
     use crate::core::ConnectionMode;
 
     #[test]

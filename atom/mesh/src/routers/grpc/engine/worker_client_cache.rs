@@ -4,7 +4,7 @@
 use std::{future::Future, sync::Arc};
 
 use axum::response::Response;
-use mesh_grpc::{SglangSchedulerClient, VllmEngineClient};
+use mesh_grpc::SglangSchedulerClient;
 use tracing::error;
 
 use crate::core::Worker;
@@ -13,6 +13,7 @@ use crate::routers::grpc::engine::atom::AtomClient;
 use crate::routers::grpc::engine::proto_stream_wrapper::{
     ProtoEmbedRequest, ProtoEmbedResponse, ProtoGenerateRequest, ProtoStream,
 };
+use crate::routers::grpc::engine::vllm_engine::{proto as vllm_proto, VllmEngineClient};
 
 #[derive(Debug, Clone)]
 pub struct HealthCheckResponse {
@@ -186,7 +187,7 @@ impl GrpcClient {
 
 pub enum ModelInfo {
     Sglang(Box<mesh_grpc::sglang_proto::GetModelInfoResponse>),
-    Vllm(mesh_grpc::vllm_proto::GetModelInfoResponse),
+    Vllm(vllm_proto::GetModelInfoResponse),
     Atom(Box<crate::atom_engine::grpc::GetModelInfoResponse>),
 }
 

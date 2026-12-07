@@ -807,97 +807,12 @@ impl PDRouter {
         worker_registry: &WorkerRegistry,
         client: &Client,
     ) -> Result<VllmPrefillInfo, String> {
-        let prefill_workers = worker_registry.get_prefill_workers();
-        if prefill_workers.is_empty() {
-            return Err(
-                "vLLM PD mode requires at least one prefill worker, but none were registered"
-                    .to_string(),
-            );
-        }
-
-        let mut bootstrap_addrs = HashMap::new();
-        let mut engine_ids = HashMap::new();
-
-        for worker in &prefill_workers {
-            let worker_url = worker.url().to_string();
-            let parsed = url::Url::parse(&worker_url)
-                .map_err(|e| format!("Invalid prefill URL {}: {}", worker_url, e))?;
-            let host = parsed
-                .host_str()
-                .ok_or_else(|| format!("No host in prefill URL {}", worker_url))?
-                .to_string();
-            let port = worker.bootstrap_port().unwrap_or(8998);
-            let bootstrap_addr = format!("http://{}:{}", host, port);
-
-            info!("Querying vLLM prefill bootstrap: {}/query", bootstrap_addr);
-
-            let resp = client
-                .get(format!("{}/query", bootstrap_addr))
-                .send()
-                .await
-                .map_err(|e| {
-                    format!(
-                        "Failed to query vLLM bootstrap at {}/query: {}",
-                        bootstrap_addr, e
-                    )
-                })?;
-
-            if !resp.status().is_success() {
-                return Err(format!(
-                    "vLLM bootstrap {}/query returned status {}",
-                    bootstrap_addr,
-                    resp.status()
-                ));
-            }
-
-            let data: HashMap<String, Value> = resp.json().await.map_err(|e| {
-                format!(
-                    "Failed to parse vLLM bootstrap response from {}: {}",
-                    bootstrap_addr, e
-                )
-            })?;
-
-            let mut rank_map = HashMap::new();
-            for (rank_str, entry) in &data {
-                let rank: usize = rank_str.parse().map_err(|e| {
-                    format!(
-                        "Invalid dp_rank '{}' from {}: {}",
-                        rank_str, bootstrap_addr, e
-                    )
-                })?;
-                let eid = entry
-                    .get("engine_id")
-                    .and_then(|v| v.as_str())
-                    .ok_or_else(|| {
-                        format!(
-                            "Missing engine_id for rank {} from {}",
-                            rank, bootstrap_addr
-                        )
-                    })?
-                    .to_string();
-                rank_map.insert(rank, eid);
-            }
-
-            if rank_map.is_empty() {
-                return Err(format!(
-                    "vLLM bootstrap {}/query returned empty engine_id map",
-                    bootstrap_addr
-                ));
-            }
-
-            info!(
-                "vLLM prefill {} bootstrap_addr={} engine_ids={:?}",
-                worker_url, bootstrap_addr, rank_map
-            );
-
-            bootstrap_addrs.insert(worker_url.clone(), bootstrap_addr);
-            engine_ids.insert(worker_url, rank_map);
-        }
-
-        Ok(VllmPrefillInfo {
-            bootstrap_addrs,
-            engine_ids,
-        })
+        crate::core::placement::backend::vllm::fetch_vllm_prefill_info(
+            &worker_registry.get_prefill_workers(),
+            client,
+            crate::core::placement::backend::vllm::PrefillTransport::Http,
+        )
+        .await
     }
 
     async fn fetch_atom_prefill_info(

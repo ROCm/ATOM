@@ -1,9 +1,12 @@
-//! gRPC engine: the only subtree that imports `mesh_grpc::*`.
+//! gRPC engine: the only subtree that imports `mesh_grpc::*` (SGLang) and
+//! the vLLM engine protocol (`vllm_engine`).
 
 pub(crate) mod atom;
 pub mod payload_to_proto;
 pub mod proto_stream_wrapper;
 pub mod proto_to_chunk;
+pub mod vllm_engine;
+mod vllm_pd;
 pub mod worker_client_cache;
 
 pub(crate) mod pd_stream_merge;
@@ -17,6 +20,7 @@ use async_trait::async_trait;
 use futures::Stream;
 use http::HeaderMap;
 
+use crate::core::placement::backend::vllm::VllmAdapter;
 use crate::core::placement::PlacementPlan;
 use crate::core::{Worker, WorkerLoadGuard};
 use crate::routers::grpc::engine::proto_stream_wrapper::{
@@ -214,11 +218,23 @@ pub struct GrpcEngine {
     atom_pairs: Option<Arc<atom::pair::AtomPairs>>,
     /// How each ATOM request is sent, alone or as a pair's leg.
     atom_calls: atom::AtomCalls,
+    /// Set when the router routes native vLLM P/D (`--backend vllm`, Mooncake):
+    /// pairs are sent as `vllm_pd::dispatch_vllm_mooncake` sends them.
+    vllm_mooncake: Option<Arc<VllmAdapter>>,
 }
 
 impl GrpcEngine {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Also sends P/D pairs as vLLM Mooncake pairs, with the pair context
+    /// `adapter` gives (the HTTP path's `VllmAdapter`).
+    pub fn with_vllm_mooncake(self, adapter: Arc<VllmAdapter>) -> Self {
+        Self {
+            vllm_mooncake: Some(adapter),
+            ..self
+        }
     }
 
     /// Runs ATOM pairs through `pairs`, SGLang and vLLM pairs through the dual dispatch.
@@ -273,6 +289,13 @@ impl GrpcEngine {
         let handle = match placement {
             PlacementPlan::Single { worker, .. } => {
                 self.dispatch_one(worker, payload, ProtoErrorRole::Worker, ctx)
+                    .await
+            }
+            PlacementPlan::Pair {
+                prefill, decode, ..
+            } if self.vllm_mooncake.is_some() => {
+                let adapter = self.vllm_mooncake.as_deref().expect("guarded");
+                vllm_pd::dispatch_vllm_mooncake(adapter, prefill, decode, payload, prefill_load)
                     .await
             }
             PlacementPlan::Pair {
@@ -377,15 +400,40 @@ pub(crate) struct ProtoStreamSource {
     stream: ProtoStream,
     role: ProtoErrorRole,
     finished: bool,
+    /// vLLM: the output ids its stream chunks carried so far. A streamed vLLM
+    /// request's chunks are deltas and its `Complete` repeats only the last
+    /// one (smg-grpc-servicer `_complete_response`: "Rust accumulates"), so
+    /// the `Complete` is given the whole output and its count here.
+    vllm_streamed: Option<Vec<u32>>,
 }
 
 impl ProtoStreamSource {
     pub(crate) fn new(stream: ProtoStream, role: ProtoErrorRole) -> Self {
+        let vllm_streamed = matches!(stream, ProtoStream::Vllm(_)).then(Vec::new);
         Self {
             stream,
             role,
             finished: false,
+            vllm_streamed,
         }
+    }
+
+    /// A vLLM `Complete` after streamed chunks: the output the chunks carried,
+    /// and its length as the completion count. One without chunks (a request
+    /// that did not stream) already carries its whole output.
+    fn complete_vllm_stream(&self, mut chunk: TokenChunk) -> TokenChunk {
+        let Some(streamed) = self.vllm_streamed.as_ref().filter(|ids| !ids.is_empty()) else {
+            return chunk;
+        };
+        if let TokenChunk::Complete {
+            token_ids, usage, ..
+        } = &mut chunk
+        {
+            *token_ids = streamed.clone();
+            usage.completion_tokens = streamed.len() as u32;
+            usage.total_tokens = usage.prompt_tokens + usage.completion_tokens;
+        }
+        chunk
     }
 
     fn classify_proto_error(&self, message: String) -> EngineError {
@@ -429,13 +477,15 @@ impl Stream for ProtoStreamSource {
                 }
                 Some(Ok(response)) => match response.into_response() {
                     ProtoResponseVariant::Chunk(chunk) => {
+                        if let Some(streamed) = self.vllm_streamed.as_mut() {
+                            streamed.extend_from_slice(chunk.token_ids());
+                        }
                         return Poll::Ready(Some(Ok(proto_to_chunk::proto_chunk_to_chunk(chunk))));
                     }
                     ProtoResponseVariant::Complete(complete) => {
                         self.finished = true;
-                        return Poll::Ready(Some(Ok(proto_to_chunk::proto_complete_to_chunk(
-                            complete,
-                        ))));
+                        let chunk = proto_to_chunk::proto_complete_to_chunk(complete);
+                        return Poll::Ready(Some(Ok(self.complete_vllm_stream(chunk))));
                     }
                     ProtoResponseVariant::Error(err) => {
                         self.finished = true;
