@@ -34,11 +34,12 @@ scen = (here / "scen").read_text().strip()
 # through WebFetch, and union on its own directory as one exact command. Anything else
 # fails it, and the case.
 args = sys.argv[1:-1]
-own = args[7] if len(args) > 7 else ""
+own = args[9] if len(args) > 9 else ""
 union = f'Bash(python3 {os.getcwd()}/.claude/skills/review-pr/_panel.py union {own} "" {own})'
 if ("--dangerously-skip-permissions" in sys.argv or "bypassPermissions" in sys.argv
-        or args[:8] != ["--tools", "Read,Grep,Glob,Edit,Write,Bash,WebFetch", "--disallowedTools",
-                        "mcp__*", "--permission-mode", "dontAsk", "--add-dir", own]
+        or args[:10] != ["--tools", "Read,Grep,Glob,Edit,Write,Bash,WebFetch", "--disallowedTools",
+                         "mcp__*", "--permission-mode", "dontAsk", "--setting-sources", "project",
+                         "--add-dir", own]
         or "--allowedTools" not in args
         or args[args.index("--allowedTools"):] != ["--allowedTools", f"Edit(/{own}/**)",
                                                    "WebFetch(domain:api.github.com)", union, "-p"]

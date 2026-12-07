@@ -60,7 +60,9 @@ The run's knobs have defaults in `_run_lib.sh` and need no `.env` entry:
 
 An agent's shell is Claude Code's built-in read-only set alone (read-only `git`, `wc`,
 `grep`, ...; a write- or exec-capable form prompts, and `dontAsk` denies it): Claude Code
-docs, Configure permissions, "Read-only commands".
+docs, Configure permissions, "Read-only commands". The agents read only the repo's own
+settings (`--setting-sources project`), so an allow rule in the runner account's
+`~/.claude/settings.json` does not reach them.
 
 The runner needs git 2.41 or later (`merge-tree --write-tree`, `--attr-source`), `gh`
 2.48 or later (`api --slurp`), python 3.10 or later and the `claude` CLI.

@@ -47,7 +47,9 @@ run_traps() {
 
 # AGENT_ARGS, what every agent command carries after its entrypoint, the prompt after it
 # (run_panel's finder and verifier): headless (-p) in dontAsk mode, so a
-# call no rule allows is denied, never run; AGENT_TOOLS alone, MCP denied by name;
+# call no rule allows is denied, never run; only the repo's own settings read
+# (--setting-sources project), so no rule from the runner account's settings is added;
+# AGENT_TOOLS alone, MCP denied by name;
 # read access to <own dir> and the <read tree>s besides its working directory
 # (--add-dir); and the allow rules: Edit (which covers Write) under <own dir>, the one
 # place it writes, AGENT_GITHUB, and the finder's own check (`_panel.py union` on its own
@@ -57,7 +59,7 @@ agent_args() {  # <own dir> [<read tree>...]
   local allow=("Edit(/$1/**)" "$AGENT_GITHUB"
                "Bash(python3 ${PROJ:-$PWD}/.claude/skills/review-pr/_panel.py union $1 \"\" $1)")
   AGENT_ARGS=(--tools "$AGENT_TOOLS" --disallowedTools 'mcp__*' --permission-mode dontAsk
-              --add-dir "$@" --allowedTools "${allow[@]}" -p)
+              --setting-sources project --add-dir "$@" --allowedTools "${allow[@]}" -p)
 }
 
 # <cmd...> as an agent runs: in PROJ (the checkout), within <seconds>, with no GitHub token in
