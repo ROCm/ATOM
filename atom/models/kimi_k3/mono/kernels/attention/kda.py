@@ -1545,14 +1545,14 @@ def head_flush_readers(c, k, req, h):
     """A head split over parts (``head_parts``): on a ReplaySSM flush the
     first part rewrites the head's k / g records, so it waits until the
     others have staged them (their ``readers_done``). Off a flush no part
-    waits (the conv state waits for the norm, ``head_conv_state_late``)."""
+    waits (the conv state waits for the norm, ``head_conv_state_late``). A
+    ReplaySSM build's only (``kda_head_recur``)."""
     tid = c["tid"]
-    if const_expr(c["cap"]):  # noqa: SIM102
-        if k["flush"]:
-            r = k["m0"] // head_chunks(c)
-            readers_done(c, req, h, r, (tid == 0) & (k["m0"] != 0))
-            if k["m0"] == 0:
-                await_readers(c, req, h, c["hparts"] - 1)
+    if k["flush"]:
+        r = k["m0"] // head_chunks(c)
+        readers_done(c, req, h, r, (tid == 0) & (k["m0"] != 0))
+        if k["m0"] == 0:
+            await_readers(c, req, h, c["hparts"] - 1)
 
 
 @traced
@@ -1579,7 +1579,7 @@ def kda_head_recur(c, k, req, h):
     stv = [[live0.select(st[e], fx.Float32(0.0)) for e in range(4)] for st in k["st"]]
     if const_expr(c["cap"]):
         stv = kda_replay(c, k, h, k["rows"], (tid % 32) * 4, stv)
-    if const_expr(c["hparts"] > 1):
+    if const_expr(c["hparts"] > 1 and c["cap"]):
         head_flush_readers(c, k, req, h)
     if const_expr(c["cap"]):  # noqa: SIM102
         if k["flush"] & live0:

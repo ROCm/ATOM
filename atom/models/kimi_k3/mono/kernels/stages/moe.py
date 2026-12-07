@@ -107,8 +107,6 @@ from atom.mono.device.sync import publish
 from atom.mono.plan.execution import BLOCKS, THREADS, WAVES
 from atom.mono.plan.layout import (
     PAIR_BYTES,
-    PeerLayout,
-    Writers,
     byte_layout,
     pair_layout,
 )
@@ -268,19 +266,6 @@ def peer_pairs(s):
     }
 
 
-def peer_layout(s) -> PeerLayout:
-    """The peer regions (``peer_pairs``), every one put into by the TP ranks."""
-    return PeerLayout(
-        ((name, pairs, Writers.GROUP) for name, pairs in peer_pairs(s).items()),
-        {Writers.GROUP: TP},
-    )
-
-
-def peer_bytes(s):
-    lay = peer_layout(s)
-    return max(o + n for o, n in lay.values())
-
-
 def scratch_layout(key: MoeBuild) -> dict:
     s = key.tokens
     pairs = {
@@ -297,10 +282,6 @@ def scratch_layout(key: MoeBuild) -> dict:
     return pair_layout(pairs.items())
 
 
-def scratch_bytes(key: MoeBuild) -> int:
-    return max(o + n for o, n in scratch_layout(key).values())
-
-
 def plain_layout(key: MoeBuild) -> dict:
     """The plain words, in the step's ``plain`` buffer (``byte_layout``): INTER
     and ISC, a pick a row in the slot order (``load_route``), its MXFP4
@@ -315,10 +296,6 @@ def plain_layout(key: MoeBuild) -> dict:
             ("shp", s * UP_N * 2),
         )
     )
-
-
-def plain_bytes(key: MoeBuild) -> int:
-    return max(o + n for o, n in plain_layout(key).values())
 
 
 def group_view(c, g: int):
@@ -538,8 +515,8 @@ def early_loads(c, kind, i, q):
 
 @traced
 def early_compute(c, kind, i, q, ops):
-    """Early task (i, q): x's K slice (the input row, or -- ``xflags`` -- the
-    row this launch's AttnRes stage publishes) against ``ops`` -> ``early_out``.
+    """Early task (i, q): x's K slice (the row this launch's AttnRes stage
+    publishes, once its XRDY flags are up) against ``ops`` -> ``early_out``.
 
     The slice is staged a slab at a time (``gemv.slabs``). At every row count up
     to 8 that is one slab and the whole slice, as it always was; a wider step
@@ -550,13 +527,11 @@ def early_compute(c, kind, i, q, ops):
     klen, _ = early_shape(kind)
     plan = gemv.slabs(klen, sg)
     xrow = gemv.slab_width(klen, sg) + gemv.LDS_PAD
-    if const_expr(c.get("xflags") is not None):
-        if tid < c["xflags"]:
-            c["poll"]([(c["xrdy"], tid, 1)])
-        if const_expr(kind == 2 and yield_pays(s)):  # noqa: SIM102
-            if tid < R_TASKS + L_TASKS:
-                c["poll"]([(c["estg"], tid, 1)])
-        gpu.barrier()
+    if tid < c["xflags"]:
+        c["poll"]([(c["xrdy"], tid, 1)])
+    if const_expr(kind == 2 and yield_pays(s)):
+        wait_estg(c)
+    gpu.barrier()
     if const_expr(groups(s) > 1):
         acc = early_units(c, q, klen, [op for sl_ops in ops for op in sl_ops])
         for g in range_constexpr(groups(s)):
@@ -570,8 +545,7 @@ def early_compute(c, kind, i, q, ops):
     # weights. ``range_constexpr`` + indexing, not ``enumerate``: this body is
     # AST-rewritten (``@traced``), and a ``for`` over an arbitrary Python
     # iterable with tuple unpacking is not a form the rewriter is meant to see.
-    src = c["xbuf"] if const_expr(c.get("xflags") is not None) else c["args"]["x"]
-    cm = CM_DEV if const_expr(c.get("xflags") is not None) else 0
+    src, cm = c["xbuf"], CM_DEV
     acc = None
     for sl in range_constexpr(len(plan)):
         k0 = plan[sl][0]
@@ -609,6 +583,14 @@ def yield_pays(rows: int) -> bool:
     return groups(rows) == 1 and len(gemv.slabs(HIDDEN, rows)) > 1
 
 
+@traced
+def wait_estg(c):
+    """The shared gate/up's wait (``yield_pays``): every router / latent task's
+    ESTG flag (``early_staged``)."""
+    if c["tid"] < R_TASKS + L_TASKS:
+        c["poll"]([(c["estg"], c["tid"], 1)])
+
+
 def early_units(c, q, klen, ops):
     """``early_compute`` past one token group: ``gemv.staged_copies`` over the
     units -- a column group (``gemv.KGROUP``) of a token group -- x copied by
@@ -618,8 +600,7 @@ def early_units(c, q, klen, ops):
     lane, wave, G = c["lane"], c["wave"], groups(c["S"])
     xrow = gemv.KGROUP + gemv.LDS_PAD
     bufs = [c["xl"], c["xl"] + TG * xrow // 2]
-    src = c["xbuf"] if const_expr(c.get("xflags") is not None) else c["args"]["x"]
-    cm = CM_DEV if const_expr(c.get("xflags") is not None) else 0
+    src, cm = c["xbuf"], CM_DEV
 
     def width(i):
         return min(gemv.KGROUP, klen - i * gemv.KGROUP)

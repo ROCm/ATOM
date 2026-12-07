@@ -60,7 +60,7 @@ from atom.mono.device.ranks import (
     sum_partials_batch,
 )
 from atom.mono.plan.execution import THREADS, WAVES
-from atom.mono.plan.layout import PAIR_BYTES, PeerLayout, Writers, pair_layout
+from atom.mono.plan.layout import PAIR_BYTES, pair_layout
 
 TP = 8
 OROWS = HIDDEN  # o_proj rows (full hidden, a rank's K slice)
@@ -112,20 +112,6 @@ def group_view(c, g: int):
     )
 
 
-def peer_layout(s) -> PeerLayout:
-    """The standalone launch's peer regions: AR, then DG, both put into by the
-    TP ranks."""
-    return PeerLayout(
-        [("ar", ar_pairs(s), Writers.GROUP), ("dg", dg_pairs(s), Writers.GROUP)],
-        {Writers.GROUP: TP},
-    )
-
-
-def peer_bytes(max_tokens):
-    """The standalone launch's peer regions' bytes (``peer_layout``)."""
-    return max(o + n for o, n in peer_layout(max_tokens).values())
-
-
 def scratch_layout(key: AttnPostBuild) -> dict:
     s, ns = key.tokens, key.nblocks + 1
     pairs = {
@@ -135,10 +121,6 @@ def scratch_layout(key: AttnPostBuild) -> dict:
         "xrdy": NA * groups(s),
     }
     return pair_layout(pairs.items())
-
-
-def scratch_bytes(key: AttnPostBuild) -> int:
-    return max(o + n for o, n in scratch_layout(key).values())
 
 
 def o_task_or(own, task):
