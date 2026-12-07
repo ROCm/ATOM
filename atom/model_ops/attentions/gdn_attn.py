@@ -693,7 +693,7 @@ class GDNStateMixin(PoolRowsMixin):
             1,
             readable_midstep=True,
             midstep_grid=CHUNK_SIZE,
-            midstep_min_offset=self._conv_state_len(),
+            midstep_min_offset=self._midstep_min_offset(),
         )
 
     def _decode_keep(self) -> str:
@@ -1386,6 +1386,17 @@ class GDNStateMixin(PoolRowsMixin):
         """
         return self.model_runner.config.hf_config.linear_conv_kernel_dim - 1
 
+    def _midstep_min_offset(self) -> int:
+        """Tokens of a forward a midstep checkpoint needs before its position.
+
+        Every window a checkpoint holds is sliced out of the forward's own
+        tokens; here that is the conv window, the `midstep_min_offset`
+        `state_transfer` hands the scheduler. `_midstep_targets` asserts
+        reservations against this value, so a subclass whose state has longer
+        windows widens both (`Qwen4ExpMetadataBuilder`).
+        """
+        return self._conv_state_len()
+
     def _midstep_targets(self, batch: ScheduledBatch, grid: int) -> list:
         """Validate this step's nonempty checkpoint reservations."""
         # Every reservation is checked against the predicate the scheduler
@@ -1400,7 +1411,7 @@ class GDNStateMixin(PoolRowsMixin):
             batch.state_save_all,
             num_slots=self.model_runner.mamba_k_cache.shape[1],
             grid=grid,
-            min_offset=self._conv_state_len(),
+            min_offset=self._midstep_min_offset(),
         )
 
     def _needs_chunk_checkpoint_snapshots(self) -> bool:
@@ -2024,7 +2035,7 @@ class GDNAttentionMetadataBuilder(GDNStateMixin, AiterAttentionMetadataBuilder):
             layout_id,
             readable_midstep=True,
             midstep_grid=CHUNK_SIZE,
-            midstep_min_offset=self._conv_state_len(),
+            midstep_min_offset=self._midstep_min_offset(),
             decode_keep=self._decode_keep(),
         )
 

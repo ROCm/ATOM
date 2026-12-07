@@ -252,9 +252,10 @@ def test_placed_plan_keys_every_width(flash_config, deploy):
 @pytest.mark.parametrize("deploy", TARGET_DEPLOYS + DRAFT_DEPLOYS)
 def test_a_steps_kernels_are_every_build_its_forward_launches(flash_config, deploy):
     """``StepPlan.kernels``: each layer's K1 and K2 (or K2a and K2b split), the
-    layer kernel builds over each K2, the column gathers, the compressor a
-    ratio and the launches beside the layers that serve the step -- each
-    once, none None."""
+    layer kernel builds over each K2 and the run kernel over each that runs
+    one, the column gathers, the compressor a ratio and the launches beside
+    the layers that serve the step (the Engram gate alone where a host layer
+    projects) -- each once, none None."""
     draft = deploy in DRAFT_DEPLOYS
     of = bp.of_draft_config if draft else bp.of_target_config
     plan = of(flash_config, deploy).with_scratch_placed()
@@ -265,8 +266,8 @@ def test_a_steps_kernels_are_every_build_its_forward_launches(flash_config, depl
         want = {*plan.layer_keys(s), *plan.col_gathers(s).values()}
         want |= {plan.compress_key(s, ratio) for ratio, _ in plan.compress_eps}
         side = (
-            plan.lm_head_key(s), plan.engram_key(s), plan.draft_ctx_key(s),
-            plan.draft_head_key(s),
+            plan.lm_head_key(s), plan.engram_key(s), plan.engram_gate_key(s),
+            plan.draft_ctx_key(s), plan.draft_head_key(s),
         )  # fmt: skip
         want |= {key for key in side if key is not None}
         if plan.split_k2:
@@ -274,7 +275,9 @@ def test_a_steps_kernels_are_every_build_its_forward_launches(flash_config, depl
         else:
             want |= set(plan.stage_post_keys(s))
             for post in set(plan.stage_post_keys(s)):
-                want |= set(plan.fused_builds(s, post=post).values())
+                fused = set(plan.fused_builds(s, post=post).values())
+                want |= fused
+                want |= {plan.run_build(b) for b in fused} - {None}
         assert set(keys) == want, s
         assert plan.kernels(s) is keys
 

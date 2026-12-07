@@ -94,9 +94,10 @@ class _MockHFConfig:
     """Minimal hf_config stub. Default is non-V4 so Scheduler's V4 SWA-warmup
     detection stays inert; pass architectures=[...] to exercise the V4 path."""
 
-    def __init__(self, architectures=None, sliding_window=128):
+    def __init__(self, architectures=None, sliding_window=128, model_type="llama"):
         self.architectures = architectures or ["LlamaForCausalLM"]
         self.sliding_window = sliding_window
+        self.model_type = model_type
 
 
 class MockConfig:
@@ -134,6 +135,8 @@ class MockConfig:
             "scheduler_delay_factor": 0.0,
             "prefill_admit_policy": "interval",
             "speculative_config": None,
+            # What `Config.__post_init__` declares for a state no prefill rebuilds.
+            "state_rebuild": None,
             # What `Config` resolves: the env override, else the global default.
             "offload_min_load_tokens": int(
                 os.environ.get("OFFLOAD_MIN_LOAD_TOKENS", "8192")

@@ -114,12 +114,30 @@ impl ConfigValidator {
         if let Some(policy) = &encode.policy {
             Self::validate_policy(policy)?;
         }
+        if encode.timeout_secs == 0 {
+            return Err(ConfigError::InvalidValue {
+                field: "encode_timeout_secs".to_string(),
+                value: encode.timeout_secs.to_string(),
+                reason: "Must be > 0".to_string(),
+            });
+        }
         Ok(())
     }
 
     fn validate_policy(policy: &PolicyConfig) -> ConfigResult<()> {
         match policy {
-            PolicyConfig::Random | PolicyConfig::RoundRobin | PolicyConfig::DpSticky => {}
+            PolicyConfig::Random | PolicyConfig::RoundRobin => {}
+            PolicyConfig::DpSticky {
+                rebalance_factor: Some(factor),
+                ..
+            } if !(factor.is_finite() && *factor >= 1.0) => {
+                return Err(ConfigError::InvalidValue {
+                    field: "dp_sticky_rebalance_factor".to_string(),
+                    value: factor.to_string(),
+                    reason: "Must be a finite number >= 1.0".to_string(),
+                });
+            }
+            PolicyConfig::DpSticky { .. } => {}
             PolicyConfig::Agentic {
                 request_token_equivalent: _,
                 eviction_interval_secs,
@@ -839,11 +857,40 @@ mod tests {
         };
 
         assert!(pd(PolicyConfig::Random, Some(agentic.clone()), None).is_ok());
-        let dp_sticky = Some(PolicyConfig::DpSticky);
+        let dp_sticky = Some(PolicyConfig::dp_sticky());
         assert!(pd(agentic.clone(), None, dp_sticky).is_ok());
         let error = pd(agentic.clone(), None, None).unwrap_err().to_string();
         assert!(error.contains("agentic places prefill only"), "{error}");
         assert!(pd(PolicyConfig::Random, None, Some(agentic)).is_err());
+    }
+
+    #[test]
+    fn test_validate_dp_sticky_rebalance_factor() {
+        let with_factor = |factor| {
+            let PolicyConfig::DpSticky {
+                request_token_equivalent,
+                rebalance_slack,
+                ..
+            } = PolicyConfig::dp_sticky()
+            else {
+                unreachable!()
+            };
+            ConfigValidator::validate_policy(&PolicyConfig::DpSticky {
+                request_token_equivalent,
+                rebalance_factor: factor,
+                rebalance_slack,
+            })
+        };
+        assert!(with_factor(None).is_ok());
+        assert!(with_factor(Some(1.0)).is_ok());
+        assert!(with_factor(Some(2.5)).is_ok());
+        for bad in [0.5, 0.0, -1.0, f64::NAN, f64::INFINITY] {
+            let error = with_factor(Some(bad)).unwrap_err().to_string();
+            assert!(
+                error.contains("dp_sticky_rebalance_factor"),
+                "{bad}: {error}"
+            );
+        }
     }
 
     #[test]
@@ -891,8 +938,11 @@ mod tests {
             config.backend = BackendType::Atom;
             config
         };
-        let encode =
-            |urls: Vec<String>, policy: Option<PolicyConfig>| EncodeConfig { urls, policy };
+        let encode = |urls: Vec<String>, policy: Option<PolicyConfig>| EncodeConfig {
+            urls,
+            policy,
+            ..Default::default()
+        };
         let power_of_two = || PolicyConfig::PowerOfTwo {
             load_check_interval_secs: 60,
         };
@@ -912,6 +962,12 @@ mod tests {
             PolicyConfig::Random,
         );
         assert!(ConfigValidator::validate(&malformed).is_err());
+
+        let mut no_timeout = ok.clone();
+        if let RoutingMode::PrefillDecode { encode, .. } = &mut no_timeout.mode {
+            encode.timeout_secs = 0;
+        }
+        assert!(error(&no_timeout).contains("encode_timeout_secs"));
 
         // A pool's own power-of-two needs 2 workers; the main one it inherits does not.
         let own = config(
