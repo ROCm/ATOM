@@ -502,7 +502,6 @@ def test_one_bad_line_beside_good_ones_destroys_only_itself(work, bad):
     good = [finding("b.py", 2, "warn", "K1"), finding("a.py", 3, "warn", "K4")]
     a = finder(work, "finder-1", [good[0], bad, good[1]], fire={"K1", "K3", "K4"})
     assert _panel.union(work, [a]) == 0
-    panel = json.loads((work / "panel.json").read_text())
     assert [(r["file"], r["line"]) for r in union_rows(work)] == [
         ("b.py", 2),
         ("a.py", 3),
