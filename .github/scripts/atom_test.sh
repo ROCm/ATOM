@@ -239,6 +239,11 @@ PY
     set +m
   else
     echo "Using default lm-eval command."
+    # output_length_check cases keep every response (copied to the diag artifact).
+    LOG_SAMPLES_ARGS=()
+    if [ "${OUTPUT_LENGTH_CHECK:-0}" = "1" ]; then
+      LOG_SAMPLES_ARGS=("--log_samples")
+    fi
     set -m
     (
       lm_eval --model local-completions \
@@ -246,6 +251,7 @@ PY
               --tasks gsm8k \
               --num_fewshot 3 \
               --output_path "${OUTPUT_PATH}" \
+              ${LOG_SAMPLES_ARGS[@]+"${LOG_SAMPLES_ARGS[@]}"} \
               2>&1 | tee "$ATOM_CLIENT_LOG"
     ) &
     CLIENT_PID=$!
@@ -387,6 +393,10 @@ PY
     python3 .github/scripts/output_length_health.py \
       --result-file "${RESULT_FILENAME}" \
       --port "$ATOM_SERVER_PORT" || true
+    # lm_eval's per-request responses (--log_samples), into the diag artifact.
+    mkdir -p accuracy_test_results/diag
+    find "${OUTPUT_PATH}" -name 'samples_*.jsonl' \
+      -exec cp -f {} accuracy_test_results/diag/ \; || true
     bash .github/scripts/collect_diagnostics.sh "$ATOM_SERVER_PORT" \
       accuracy_test_results/diag post_eval || true
   fi
