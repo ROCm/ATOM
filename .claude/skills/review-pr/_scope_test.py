@@ -28,10 +28,25 @@ ENV = dict(
 MOVED = "".join(f"line {i}\n" for i in range(40))
 
 
+# gh_login itself, before any test replaces it.
+GH_LOGIN = _scope.gh_login
+
+
 @pytest.fixture(autouse=True)
 def reviewer_login(monkeypatch):
-    """The reviewer's login is named, so no test asks gh for it."""
-    monkeypatch.setenv(_scope.LOGIN_ENV, "me")
+    """gh's login is "me", so no test asks gh for it."""
+    monkeypatch.setattr(_scope, "gh_login", lambda: "me")
+
+
+def test_no_round_is_counted_when_gh_cannot_name_the_login(tmp_path, monkeypatch):
+    """No gh on PATH: ScopeError, never a login of nobody (every round 1)."""
+    monkeypatch.setenv("PATH", str(tmp_path))
+    GH_LOGIN.cache_clear()
+    try:
+        with pytest.raises(_scope.ScopeError, match="cannot name the reviewer's login"):
+            GH_LOGIN()
+    finally:
+        GH_LOGIN.cache_clear()
 
 
 # What GitHub's pulls/N/files says for the head the fixture builds.
@@ -351,7 +366,7 @@ def test_the_reviewers_own_login_is_the_one_trusted(pr, monkeypatch):
     root, work = pr
     meta = json.loads((work / "pr_meta.json").read_text(encoding="utf-8"))
     rows = [posted("b" * 40, ["r1.1.1"]), posted("c" * 40, ["r1.1.2"], user="New-Me")]
-    monkeypatch.setenv(_scope.LOGIN_ENV, "new-me")
+    monkeypatch.setattr(_scope, "gh_login", lambda: "new-me")
     assert _scope.round_of(meta, rows, root)["old_head"] == "c" * 40
     assert _scope.prior_open(meta, rows) == [{"id": "r1.1.2"}]
 

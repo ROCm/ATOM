@@ -11,9 +11,9 @@ checkout. pr.diff is git's diff of the same two commits (pr_diff).
 
 The round comes from the reviews fetch.sh saved from GraphQL (its raw pages, mapped to
 reviews.jsonl by rows_from_graphql; a missing or malformed list stops the run), and only
-from the reviews of the reviewer's own login (`reviewer`: REVIEW_PR_LOGIN, else the
-account gh is logged in as, the one SKILL.md Step 8 posts the card under; compared as
-GitHub compares logins). No other account's review counts: a block anyone else writes
+from the reviews of the reviewer's own login (`gh_login`: the account gh is logged in
+as, the one SKILL.md Step 8 posts the card under; compared as GitHub compares logins).
+When gh cannot name it, no round is counted (ScopeError). No other account's review counts: a block anyone else writes
 is text, and the round and the findings it carries are the reviewer's alone. A review
 counts on a head other than this one (GitHub's `commit_id`), with its hidden block
 (_panel.carried) for this PR at that head, in a body nobody edited after it was
@@ -51,7 +51,6 @@ at that head; it does not prove every hunk was read.
 
 import functools
 import json
-import os
 import pathlib
 import subprocess
 import sys
@@ -59,8 +58,6 @@ import sys
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
 import _panel
 
-# Names the GitHub login whose reviews are this skill's rounds; else gh's (`reviewer`).
-LOGIN_ENV = "REVIEW_PR_LOGIN"
 RECORD = "scope.json"
 REVIEWS = "reviews.jsonl"
 REVIEWS_RAW = "reviews_graphql.json"
@@ -281,7 +278,8 @@ def login_of(user):
 
 @functools.lru_cache(maxsize=1)
 def gh_login():
-    """The login gh is authenticated as: the account Step 8 posts the card under."""
+    """The login gh is authenticated as: the account Step 8 posts the card under, whose
+    reviews are this skill's rounds; ScopeError when gh cannot name it."""
     try:
         out = subprocess.run(
             ["gh", "api", "user", "--jq", ".login"],
@@ -294,12 +292,6 @@ def gh_login():
     if not out:
         raise ScopeError("gh named no login for the reviewer")
     return out
-
-
-def reviewer():
-    """The GitHub login whose reviews are this skill's rounds: LOGIN_ENV when set,
-    else the one gh is logged in as (gh_login)."""
-    return os.environ.get(LOGIN_ENV, "").strip() or gh_login()
 
 
 def reviews(work):
@@ -397,11 +389,11 @@ def block(review, meta):
 
 def mine(meta, rows):
     """[(review, block or None)], oldest first, on a head other than this one: every
-    review by the reviewer's login (`reviewer`), and no other."""
+    review by the reviewer's login (`gh_login`), and no other."""
     head = meta.get("headRefOid") or ""
     if not rows:
         return []
-    me = reviewer().casefold()
+    me = gh_login().casefold()
     out = []
     for review in rows:
         oid = review.get("commit_id")
@@ -430,7 +422,7 @@ def round_of(meta, rows, root):
         newest = posted[-1][0]
         why = "carries no" if unedited(newest) else "was edited, so it carries no"
         info["reset"] = (
-            f"the last review by {reviewer()}, at {newest['commit_id'][:12]}, "
+            f"the last review by {gh_login()}, at {newest['commit_id'][:12]}, "
             f"{why} valid review-pr block, so no open finding is carried over"
         )
         return info
