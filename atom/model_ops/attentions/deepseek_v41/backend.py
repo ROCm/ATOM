@@ -675,6 +675,9 @@ class DeepseekV41MetadataBuilder(CommonAttentionBuilder):
             yield self._seed_profile_state
         finally:
             torch.cuda.synchronize()
+            if self.engram is not None and self.engram.host.overlap is not None:
+                # The last staged step's cursor is a view into the scratch arena.
+                self.engram.host.overlap.step = None
             self.cache = None
 
     def _seed_profile_state(self, batch):
