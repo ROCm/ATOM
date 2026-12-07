@@ -177,7 +177,7 @@ def test_old_extension_is_rejected_for_fabric_without_changing_ipc(monkeypatch):
     helpers = Mock(side_effect=AssertionError("unexpected native helper import"))
     monkeypatch.setattr(umbp_pool, "_load_client_module", lambda: module)
     monkeypatch.setattr(umbp_pool, "_load_native_l1_helpers", helpers)
-    with pytest.raises(RuntimeError, match="NATIVE_L1_FABRIC_VERSION=2"):
+    with pytest.raises(RuntimeError, match="NATIVE_L1_FABRIC_VERSION=3"):
         umbp_pool._connect(UmbpPoolSettings(ADDRESS, transport="fabric"))
     module.L1Client.assert_not_called()
     helpers.assert_not_called()

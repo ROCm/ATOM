@@ -156,7 +156,7 @@ def test_the_runner_copies_staged_state_before_the_connector_sees_it():
     )
     plain = lift(MODEL_RUNNER, "ModelRunner", "process_kvconnector_output", scope)
     runner = types.SimpleNamespace(
-        attn_metadata_builder=types.SimpleNamespace(
+        state_builder=types.SimpleNamespace(
             relocate_state_slots=lambda pairs: calls.append(("copy", pairs))
         ),
     )
@@ -241,7 +241,7 @@ def test_the_runner_sizes_from_the_builder_and_warns_when_unsized():
         if isinstance(node, ast.Assign)
         and ast.unparse(node.targets[0]) == "config.state_transfer_slots"
     ]
-    assert assigned == ["self.attn_metadata_builder.state_transfer_slots()"]
+    assert assigned == ["self.state_builder.state_transfer_slots()"]
     warned = [
         [ast.unparse(arg) for arg in node.args]
         for node in ast.walk(sizing)
@@ -332,6 +332,24 @@ def test_the_scheduler_decides_staging_once(slots):
     assert type(sched.build_connector_meta()) is (
         staging if slots else ConnectorMetadata
     )
+
+
+@pytest.mark.parametrize(
+    "role, per_req, remote, supplied",
+    [
+        ("kv_consumer", True, True, True),
+        ("kv_consumer", False, True, False),
+        ("kv_consumer", True, False, False),
+        ("kv_producer", True, True, False),
+    ],
+)
+def test_a_consumer_supplies_the_state_of_a_state_receive(
+    role, per_req, remote, supplied
+):
+    seq = types.SimpleNamespace(
+        has_per_req_cache=per_req, kv_transfer_params={"do_remote_prefill": remote}
+    )
+    assert scheduler(role=role).supplies_state(seq) is supplied
 
 
 def test_a_staged_copy_rides_one_metadata_unless_its_send_is_released():

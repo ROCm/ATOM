@@ -210,6 +210,13 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "ATOM_TRACE_VERSION": lambda: os.getenv("ATOM_TRACE_VERSION", "unknown"),
     # Opt-in single-HCA engine pool: "auto" or explicit comma-separated HCAs.
     "ATOM_MOONCAKE_MATCHED_RAILS": lambda: os.getenv("ATOM_MOONCAKE_MATCHED_RAILS", ""),
+    # Mooncake HCAs this server's engines register on, comma-separated. Unset =
+    # each GPU's local HCA (rdmaN, else ionic_N).
+    "ATOM_MOONCAKE_IB_DEVICE": lambda: os.getenv("ATOM_MOONCAKE_IB_DEVICE", ""),
+    # E/P/D encoder: seconds an image embedding entry stays readable before its
+    # pool space may be reused. A full pool with every entry inside its lease
+    # refuses the encode.
+    "ATOM_EC_LEASE_S": lambda: _positive_float_env("ATOM_EC_LEASE_S", "60"),
     # Prefill (`kv_producer`, plain `mooncake`) only: gather the MLA tokens a
     # DCP decode rank owns into a GPU staging slot and send one RDMA descriptor
     # per run of adjacent destination pages instead of one per token.
@@ -223,19 +230,43 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "ATOM_PD_MLA_LANDING": lambda: _flag_env("ATOM_PD_MLA_LANDING", "1"),
     # MiniMax PP/TP1 -> TP landing, independent of incremental chunk transfer.
     "ATOM_PD_MINIMAX_LANDING": lambda: _flag_env("ATOM_PD_MINIMAX_LANDING", "0"),
+    # P->D sends of a MiniMax page-staging Mooncake producer from a process of
+    # their own per stage (`send_process.py`); 0 keeps them in the stage process.
+    "ATOM_PD_SEND_PROCESS": lambda: _flag_env("ATOM_PD_SEND_PROCESS", "0"),
     # Mooncake and MoRIIO P/D: how long a failed transfer may still land. A
     # decode holds a failed receive's KV pages this long before reporting the
-    # failure; a Mooncake prefill keeps a landing slot whose write failed out
+    # failure, unless every failed producer rank reported it never started
+    # writing (Mooncake); a Mooncake prefill keeps a landing slot whose write failed out
     # of use this long. 0 = release at once.
     "ATOM_PD_FAILED_WRITE_HOLD_S": lambda: float(
         os.getenv("ATOM_PD_FAILED_WRITE_HOLD_S", "60")
     ),
+    # Mooncake P/D consumer: order each receive's write request after the GPU
+    # work pending on its destination memory (pages and staging row) with one
+    # event on the compute stream per receive, recorded once that memory is
+    # assigned and polled by the write-request thread, instead of a
+    # whole-device synchronize there. The
+    # device synchronize waits for the device to go idle and, while it waits,
+    # holds up the runner thread's next launch (a DP-wide decode stall).
+    # 0 restores the device synchronize.
+    "ATOM_PD_WRITE_EVENT_FENCE": lambda: _flag_env("ATOM_PD_WRITE_EVENT_FENCE", "1"),
     # P/D decode side: serve /v1/pd/late_kv/chat/completions, the decode leg of
     # atomesh's concurrent dispatch (--atom-pd-concurrent). The router
     # streams the chat request first and P's kv_transfer_params as a second
     # line, so D parses the body while P works. 0 = route answers 404 and the
     # router falls back to its serial relay.
     "ATOM_PD_LATE_KV": lambda: _flag_env("ATOM_PD_LATE_KV", "0"),
+    # Mooncake P/D, prefill (`kv_producer`): offer early handoff in
+    # /kv_transfer_info (`early_handoff`). The router asks for it per request
+    # (`kv_transfer_params.early_handoff`) only when the chosen D declares it
+    # can receive chunked transfer (`chunked_receive`), so no D gets chunked
+    # metadata it cannot serve and no model needs a per-deployment opt-out.
+    # P then answers with chunked-transfer metadata (line 1 of an NDJSON body)
+    # when its scheduler first schedules the request's prefill, not while the
+    # request queues on P, and ends the body when the prefill ends (line 2),
+    # so the router keeps P's load guard for the whole prefill. Default 1; 0 =
+    # never offer (legacy relay for every pair).
+    "ATOM_PD_EARLY_HANDOFF": lambda: _flag_env("ATOM_PD_EARLY_HANDOFF", "1"),
     # MoRIIO P/D, decode side: "read" (the decode pulls) or "write" (the
     # prefill pushes). Unset = kv_transfer_config's moriio_mode, else read.
     "ATOM_MORIIO_MODE": lambda: os.getenv("ATOM_MORIIO_MODE", ""),
@@ -294,6 +325,10 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # so a larger value biases routing toward request-count balance (decode
     # pressure) and a smaller value toward prompt-token balance (prefill
     # pressure). See engine_core_mgr.CoreManager._select_dp_rank_locked.
+    # Also the per-request term of session-affinity placement and of the
+    # `share_cache` backlog rule (`SharedWorkPlacement`, the default); the
+    # opt-in `share_cache` lockstep rule (`LockstepCostPlacement`,
+    # --dp-share-cache-lockstep) does not read it.
     "ATOM_DP_LB_REQ_EQUIV": lambda: int(os.getenv("ATOM_DP_LB_REQ_EQUIV", "512")),
     # Per-rank cap on in-flight load-balanced requests. 0 sprays the whole
     # offline batch up front. >0 holds the rest and refills a rank only as it
@@ -402,11 +437,21 @@ environment_variables: dict[str, Callable[[], Any]] = {
         os.getenv("ATOM_USE_TRITON_MXFP4_BMM", "0") == "1"
     ),
     "ATOM_USE_TRITON_MLA": lambda: os.getenv("ATOM_USE_TRITON_MLA", "0") == "1",
+    # Keep MLA K/V absorb weights in BF16 instead of quantizing them to FP8.
+    "ATOM_MLA_ABSORB_BF16": lambda: os.getenv("ATOM_MLA_ABSORB_BF16", "0") == "1",
+    # Opt in to direct K-up output when aiter's capability query supports it.
+    "ATOM_MLA_ABSORB_BF16_FUSE_QOUT": lambda: (
+        os.getenv("ATOM_MLA_ABSORB_BF16_FUSE_QOUT", "0") == "1"
+    ),
     # Deprecated: use ATOM_MLA_KV_SHUFFLED. Only effective together with
     # ATOM_USE_TRITON_MLA=1.
     "ATOM_USE_TRITON_MLA_SHUFFLE_KV": lambda: (
         os.getenv("ATOM_USE_TRITON_MLA_SHUFFLE_KV", "0") == "1"
     ),
+    # gfx1250 MLA decode, BF16 absorb + fp8 shuffled KV + prestored q_out:
+    # one Gluon kernel for K-up GEMM + q_pe RoPE + KV-cache write (gfx1250 B0).
+    # Default off; it only changes FP8 KV decode.
+    "ATOM_MLA_FUSED_KUP_QPE": lambda: _flag_env("ATOM_MLA_FUSED_KUP_QPE", "0"),
     # Shuffled MLA KV cache: block_size=64 pages, NoPE/RoPE split into 16x16
     # tiles. Independent of the decode kernel.
     # Also set by the legacy ATOM_USE_TRITON_MLA=1 + ATOM_USE_TRITON_MLA_SHUFFLE_KV=1.
@@ -507,6 +552,13 @@ environment_variables: dict[str, Callable[[], Any]] = {
     ),
     # Rows per rank of that small instance: 128, 256, 512 or 1024 (see docs).
     "ATOM_MEGA_DECODE_MTPR": lambda: _int_env("ATOM_MEGA_DECODE_MTPR", 128),
+    # Activation x weight format of the MegaMoE (--moe-backend mega) routed
+    # experts: auto (the method's own choice, a8w4), a8w4 (MXFP8 activations)
+    # or a4w4 (MXFP4 activations). The MXFP4 expert weights and their MegaMoE
+    # layout are the same for every value.
+    "ATOM_MEGA_MOE_QUANT": lambda: os.getenv("ATOM_MEGA_MOE_QUANT", "auto")
+    .strip()
+    .lower(),
     "ATOM_MLA_PAGE_SIZE": lambda: int(os.getenv("ATOM_MLA_PAGE_SIZE", "1")),
     # Match SGLang's gfx950 prefill fast path, with or without a cached prefix:
     # cast Q/K/V to FP8 and use AITER's head-dim-256 per-tensor FMHA kernel.
@@ -605,8 +657,8 @@ environment_variables: dict[str, Callable[[], Any]] = {
     ),
     # Set to 1 to read Qwen GDN state checkpoints out of the chunk kernel's
     # interior states instead of cutting prefill chunks onto them, on both the
-    # PAGE and the fork-slot path; see `StateCache.publish_midstep`. Not
-    # Qwen3.8, whose PLE windows are checkpointed only where a forward ends.
+    # PAGE and the fork-slot path; see `StateCache.publish_midstep`. Qwen3.8's
+    # PLE layer writes its windows at the same positions.
     "ATOM_GDN_STATE_MIDSTEP": lambda: os.getenv("ATOM_GDN_STATE_MIDSTEP", "0") == "1",
     # Set to 0 to keep Qwen3.5's GDN input projection as two layers
     # (`in_proj_qkvz` + `in_proj_ba`) when the checkpoint quantizes them with
@@ -722,6 +774,24 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # occupancy in the block scorer, winning above ~1M batch*context tokens and
     # losing below. Unset leaves the config field alone.
     "ATOM_M3_INDEXER_CP": lambda: os.getenv("ATOM_M3_INDEXER_CP"),
+    # MiniMax-M3 sequence-parallel prefill (atom/models/minimax_m3/sp_prefill.py),
+    # in ATOM's own engine (not the vLLM / SGLang plugins) under pure TP only (no
+    # PP / DP / PCP): from ATOM_M3_SP_MIN_TOKENS tokens (each TBO micro-batch from
+    # ATOM_M3_SP_MIN_UBATCH_TOKENS) the residual stream is sharded by tokens and
+    # the two per-layer TP all-reduces become an all-to-all + reduce-scatter and
+    # gathers. Costs an unsharded o_proj (~3.1 GB per rank at TP4).
+    "ATOM_M3_SP_PREFILL": lambda: os.getenv("ATOM_M3_SP_PREFILL", "0") == "1",
+    "ATOM_M3_SP_MIN_TOKENS": lambda: int(os.getenv("ATOM_M3_SP_MIN_TOKENS", "4096")),
+    "ATOM_M3_SP_MIN_UBATCH_TOKENS": lambda: int(
+        os.getenv("ATOM_M3_SP_MIN_UBATCH_TOKENS", "8192")
+    ),
+    # SP MoE layers: gather MXFP4 codes + routing and run aiter's FlyDSL MXFP4
+    # prefill chain where it supports the layer (0: gather bf16 rows and call the
+    # layer).
+    "ATOM_M3_SP_FLYDSL_MOE": lambda: os.getenv("ATOM_M3_SP_FLYDSL_MOE", "1") == "1",
+    # TP MegaMoE + ATOM_M3_SP_PREFILL: an SP step that is also a TBO step runs
+    # SP prefill's own MoE path ("native") or MegaMoE, each launch exclusive.
+    "ATOM_M3_SP_MEGA_MOE_TBO": lambda: os.getenv("ATOM_M3_SP_MEGA_MOE_TBO", "native"),
     # Fused decode for measured model/deployment/step geometries. Unsupported
     # configurations and forwards keep the production path. 0 disables it.
     "ATOM_MONO_ENABLE": lambda: os.getenv("ATOM_MONO_ENABLE", "1") == "1",
@@ -883,10 +953,22 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # the Markov head is built, so it must be set before the server starts.
     # Once ATOM_SPEC_LOSSLESS_SAMPLING arms, Kimi-K3 honours this only on steps
     # that replay the greedy block (no row draws q).
-    # On DeepSeek-V4.1 under TP, "0" also has the sampled block gather the
-    # logits rather than keep the LM head sharded.
+    # Under TP, "0" also turns off the sharded greedy block of both
+    # DeepSeek-V4.1 and MiniMax-M3.1 (`_sharded_markov_sample` requires
+    # `markov.fused_sample`): their greedy blocks all-gather the logits
+    # instead of exchanging each position's (max, id), and on DeepSeek-V4.1
+    # the sampled block gathers them too rather than keep the LM head sharded.
     "ATOM_DSPARK_FUSED_MARKOV_SAMPLE": lambda: (
         os.getenv("ATOM_DSPARK_FUSED_MARKOV_SAMPLE", "1") == "1"
+    ),
+    # MiniMax-M3.1's sharded greedy DSpark block (TP 4, up to 64 requests,
+    # up to 8 positions, Markov rank 256) in one persistent launch per rank
+    # (`dspark_markov_persistent`): the ranks push each position's packed
+    # (max, id) words into each other's slots over HIP IPC instead of a launch
+    # and an all-gather per position. The same ids. "0" keeps the per-position
+    # launches. Read when the block buffers are built (eagerly, before capture).
+    "ATOM_DSPARK_MARKOV_PERSISTENT": lambda: (
+        os.getenv("ATOM_DSPARK_MARKOV_PERSISTENT", "1") == "1"
     ),
     # Lossless speculative sampling: the DSpark draft samples its block from q
     # and the verify accepts by the probability ratio (u * q < p). Off by
@@ -1029,10 +1111,8 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # like the other directory knobs.
     "ATOM_RTL_TRACE_DIR": lambda: _optional_path_env("ATOM_RTL_TRACE_DIR"),
     # --- Model Loading ---
-    # Weight cache (docs/environment_variables.md): off, server or daemon.
+    # Weight cache (docs/weight_cache.md): off, server or daemon.
     "ATOM_PRELOAD": _preload_mode,
-    # The launch's name, set by its API server for its own processes.
-    "ATOM_PRELOAD_LAUNCH": lambda: os.getenv("ATOM_PRELOAD_LAUNCH"),
     "ATOM_DISABLE_MMAP": lambda: (
         os.getenv("ATOM_DISABLE_MMAP", "false").lower() == "true"
     ),
@@ -1172,6 +1252,10 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "ATOM_USE_GLUON_PA_DECODE": lambda: (
         os.getenv("ATOM_USE_GLUON_PA_DECODE", "0") == "1"
     ),
+    # Extensions (`atom/extensions.py`, entry point group `atom.extensions`) loaded
+    # into the model runners: a comma-separated allow-list of entry point names in load order, `*` or `all` for every installed
+    # one; unset or empty loads nothing.
+    "ATOM_EXTENSIONS": lambda: os.getenv("ATOM_EXTENSIONS", ""),
     # --- Plugin Mode ---
     "ATOM_DISABLE_VLLM_PLUGIN": lambda: (
         os.getenv("ATOM_DISABLE_VLLM_PLUGIN", "0").lower() == "1"
@@ -1216,6 +1300,9 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # group so each rank reads [H, V/dp] instead of the full [H, V], exchanging
     # only the packed [N, 2]. Active only for a unified (rectangular) pure-DP
     # draft step; everything else falls back to the replicated local argmax.
+    # DeepSeek-V4.1's DSpark greedy block takes it too, with the Markov pick
+    # over the DP group and the GEMM padded to stay bit-identical
+    # (`dp_vocab_shard_pad`).
     "ATOM_DP_DRAFT_ARGMAX": lambda: (
         os.getenv("ATOM_DP_DRAFT_ARGMAX", "1").lower() in ("1", "true")
     ),
@@ -1245,7 +1332,12 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "ATOM_DUAL_STREAM_MOE_TOKEN_THRESHOLD": lambda: int(
         os.getenv("ATOM_DUAL_STREAM_MOE_TOKEN_THRESHOLD", "1024")
     ),
-    # Fuse into a per-rank replica without EPLB. EPLB always fuses it as routed.
+    # Fuse into a per-rank replica on a layer EPLB does not place; on a layer
+    # EPLB places it is fused as routed. Ignored on MegaMoE's MoRI dispatch
+    # (MoRI v2 DP + EP, stage 1 not fused) without EPLB, where the shared MLP
+    # stays separate: that dispatch gives wrong output for LOCAL_REPLICA rows
+    # (ROCm/aiter#8734). Under a global EPLB the switch is not read, and a
+    # layer EPLB does not place is refused on that dispatch.
     "ATOM_FUSE_SHARED_EXPERT": lambda: (
         os.getenv("ATOM_FUSE_SHARED_EXPERT", "1").lower() == "1"
     ),
@@ -1257,6 +1349,14 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "ATOM_FUSE_MXFP8_SHARED_INTO_MXFP4": lambda: (
         os.getenv("ATOM_FUSE_MXFP8_SHARED_INTO_MXFP4", "0") == "1"
     ),
+    # MiniMax-M3.1 as a TP1 P/D prefill producer on gfx950: decoder layers on fused
+    # kernels, same bits (atom/model_ops/minimax_m3/tp1_prefill.py). 0: generic.
+    "ATOM_M3_TP1_PREFILL": lambda: _flag_env("ATOM_M3_TP1_PREFILL", "1"),
+    # MiniMax-M3 `--moe-backend mega` on pure TP: the steps aiter serves that
+    # way (`MegaMoeTP.small_ok`, 8-128 rows) run `MegaMoeTP.forward_small`,
+    # TP-partial, all-reduced by the next layer's fused AR + RMSNorm, instead
+    # of the MegaMoE kernel. "0": MegaMoE on every step.
+    "ATOM_M3_TP_SMALL_MOE": lambda: os.getenv("ATOM_M3_TP_SMALL_MOE", "1") == "1",
     # Gate/Up interleave mode for MoE weight preshuffle and kernel gate_mode.
     # "0" (default) = SEPARATED layout; "1" = INTERLEAVE layout. Always
     # INTERLEAVE on gfx1250: aiter's gfx1250 fused_moe takes no other layout.
@@ -1271,6 +1371,31 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # keep that expert placement for the rest of the process. Rebalances the
     # balancedness gate skips do not count. 0 (default) = no limit.
     "ATOM_EPLB_MAX_REBALANCES": lambda: _int_env("ATOM_EPLB_MAX_REBALANCES", 0),
+    # Learn the EPLB placement from decode load too: on every real forward in
+    # which the DP group ran tokens, every rank commits its expert load (an
+    # idle rank a zero pass) and the schedule advances once. A P/D decode
+    # instance never prefills, so without this it never rebalances. Needs the
+    # DP group to be the EPLB migration group (DP attention + EP; refused at
+    # EPLB init otherwise) and an all-to-all MoE backend (MoRI or RCCL; the DP
+    # gather path is refused at start-up). Not supported under simulated DP
+    # (dp_logical_size above the real DP size), which takes the gather path
+    # whatever the backend when there is more than one real DP rank.
+    # 0 (default) = prefill-only statistics.
+    "ATOM_EPLB_DECODE_STATS": lambda: _flag_env("ATOM_EPLB_DECODE_STATS", "0"),
+    # With ATOM_EPLB_DECODE_STATS: hold the schedule until the DP group has run
+    # this many real scheduled tokens, then drop the load window and start.
+    # 0 (default) = start at once.
+    "ATOM_EPLB_DECODE_ARM_TOKENS": lambda: _int_env("ATOM_EPLB_DECODE_ARM_TOKENS", 0),
+    # The same start point in forwards that ran real tokens; with both set the
+    # first one reached starts the schedule. 0 (default) = off.
+    "ATOM_EPLB_DECODE_ARM_FORWARDS": lambda: _int_env(
+        "ATOM_EPLB_DECODE_ARM_FORWARDS", 0
+    ),
+    # With ATOM_EPLB_DECODE_STATS: a model that places only some MoE layers
+    # (DeepSeek-V4.1 with decoder bounded replay places the layers before the
+    # decoder) places every layer: on decode load every row runs every layer.
+    # Ignored without decode statistics. 0 (default) = the model's own choice.
+    "ATOM_EPLB_DECODER_LAYERS": lambda: _flag_env("ATOM_EPLB_DECODER_LAYERS", "0"),
     # --- Structured output ---
     # Hold tool calls to the declared schemas when the tool parser declares a
     # grammar for them (Kimi-K3) and the structured-output backend is available.
@@ -1453,6 +1578,15 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "ATOM_PREFILL_DECODE_INTERVAL": lambda: int(
         os.getenv("ATOM_PREFILL_DECODE_INTERVAL", "0")
     ),
+    # Initial ramp, armed only with a positive ATOM_PREFILL_DECODE_INTERVAL or the
+    # adaptive admit policy (off by default, "1" enables): while admission's
+    # own probe on every DP rank counts a fresh request into a free seq slot and
+    # fills target_fill of a prefill chunk (or the batch budget cannot take the
+    # next request), prefill is released at once, ahead of the interval and the
+    # adaptive rule. It ends when a rank cannot (or KV runs high) and re-arms
+    # once the group has no decode. A release whose forward also decodes (mixed
+    # batching) arms no interval, as no mixed forward does: intended.
+    "ATOM_PREFILL_INITIAL_RAMP": lambda: _flag_env("ATOM_PREFILL_INITIAL_RAMP"),
     # Memoise a waiting request's prefix walk across the per-tick probes (the
     # delayer, the DP chunk-cost estimate; `BlockManager.can_allocate_memoized`).
     # "0" re-walks every tick.
@@ -1461,6 +1595,33 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # "0" leaves all hashing to the engine.
     "ATOM_FRONTEND_PREFIX_HASH": lambda: (
         os.getenv("ATOM_FRONTEND_PREFIX_HASH", "1") == "1"
+    ),
+    # gRPC Session: a decode request (kv_transfer_params.do_remote_prefill) also
+    # returns its kv_transfer_params_output, this instance's own block table,
+    # in its Completions item. No router reads it and it is put Value by Value
+    # on the Session's loop, so "0" (the default) leaves it out; a prefill
+    # request's, which its router hands to the decode instance, always goes.
+    "ATOM_GRPC_DECODE_KV_OUTPUT": lambda: (
+        os.getenv("ATOM_GRPC_DECODE_KV_OUTPUT", "0") == "1"
+    ),
+    # gRPC Session: tell the router this engine's hash block size (GetServerInfo's
+    # `prefix_hash_block_size`), so it hashes each prompt's block chain itself
+    # and sends it as RequestSpec.prompt_hash_chain; the API process then ships
+    # that chain instead of hashing. "0" (the default): the router is told 0 and
+    # sends none, and a chain a client sends anyway is not read. The hashes are
+    # the client's word: only their fingerprint and three sampled links are
+    # checked, so a client can name another prompt's blocks and be served, and
+    # publish, KV that is not its prompt's. "1" only where nothing but a trusted
+    # router (atomesh) reaches the gRPC port.
+    "ATOM_GRPC_ROUTER_PREFIX_HASH": lambda: (
+        os.getenv("ATOM_GRPC_ROUTER_PREFIX_HASH", "0") == "1"
+    ),
+    # gRPC Session: kv_transfer_params block ids as packed int64 frames, not one
+    # Value per id. The server offers to read them (GetServerInfo's
+    # `packed_int_lists`) and packs its own for a client whose Session call says
+    # it reads them. "0": neither, as an older server.
+    "ATOM_GRPC_PACKED_INT_LISTS": lambda: (
+        os.getenv("ATOM_GRPC_PACKED_INT_LISTS", "1") == "1"
     ),
     # Read a chat request's `prompt_token_ids_b64` (base64 of
     # `array("I", ids).tobytes()`, uint32 little-endian) instead of a JSON id
@@ -1497,18 +1658,14 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "ATOM_TBO_TP_AR_MODE": lambda: os.getenv("ATOM_TBO_TP_AR_MODE", "overlap"),
     # --- NUMA binding ---
     # Master switch: pin each GPU worker to its GPU-local NUMA node's CPU cores
-    # and preferred memory. Default off so baseline/pinned A/B stays clean.
-    "ATOM_NUMA_BIND": lambda: os.getenv("ATOM_NUMA_BIND", "0") == "1",
-    # Auto-detect the GPU->NUMA-node mapping (amdsmi first, sysfs fallback).
-    # Default on, so `ATOM_NUMA_BIND=1` alone is zero-config.
-    "ATOM_AUTO_NUMA_BIND": lambda: os.getenv("ATOM_AUTO_NUMA_BIND", "1") == "1",
-    # Explicit per-global-rank node ids (comma separated), overriding auto, e.g.
-    # ATOM_NUMA_NODE="0,0,0,0,1,1,1,1". A single value applies to all ranks.
+    # and preferred memory (the node sysfs gives the GPU's PCI address). Default
+    # on: an unbound worker lands on either socket, and the ranks on the far
+    # one launch late every step.
+    "ATOM_NUMA_BIND": lambda: os.getenv("ATOM_NUMA_BIND", "1") == "1",
+    # Explicit node ids by the worker's local GPU index (comma separated),
+    # overriding the detected node, e.g. ATOM_NUMA_NODE="0,0,0,0,1,1,1,1". A
+    # single value applies to every GPU; an index past the list takes its last.
     "ATOM_NUMA_NODE": lambda: os.getenv("ATOM_NUMA_NODE", ""),
-    # Raise instead of warn when binding fails.
-    "ATOM_CRASH_ON_NUMA_BIND_FAILURE": lambda: (
-        os.getenv("ATOM_CRASH_ON_NUMA_BIND_FAILURE", "0") == "1"
-    ),
     # PP-boundary hidden_states/residual are TP-replicated; when on, each rank
     # sends only its 1/tp_size slice and the receiver all-gathers, cutting PP
     # link traffic by tp_size. Default on; set "0" for full-tensor sends.
@@ -1516,10 +1673,14 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # Batches the PP head keeps in flight, middle prefill chunks included,
     # before it waits for the oldest to come back. At the default (the stage
     # count), one slow batch stalls the head while the stages ahead of it
-    # drain. Unset or 0 means pipeline_parallel_size; negative is an error.
+    # drain. Unset or 0 means pipeline_parallel_size (twice it over the IPC
+    # boundary below); negative is an error.
     "ATOM_PP_MAX_INFLIGHT": lambda: (
         _optional_int_env("ATOM_PP_MAX_INFLIGHT", min_value=0) or 0
     ),
+    # PP stage boundary over HIP IPC (`pp_ipc.py`) on a MiniMax-M3 P/D prefill
+    # producer at PP4 with one rank a stage on gfx950; 0 keeps NCCL everywhere.
+    "ATOM_PP_IPC": lambda: os.getenv("ATOM_PP_IPC", "1") == "1",
     # Engram: read the n-gram tables with a device kernel over UVA instead of
     # gathering them on the host. Each rank's shard stays in host memory,
     # page-locked (`engram.host_memory.pin_rows`), not copied to HBM; the
@@ -1564,6 +1725,12 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # derives max(2, 2 * OFFLOAD_COPY_WORKERS) and the scheduler's state tier
     # uses 2. A kv_connector_extra_config "max_pending_saves" takes precedence.
     "OFFLOAD_MAX_PENDING_SAVES": lambda: _optional_int_env("OFFLOAD_MAX_PENDING_SAVES"),
+    # Retries of one request's failed chunked (dense / KV-store) save, counted
+    # since its last stored save, before the save is dropped and the request's
+    # blocks are released without it. 0 drops at the first failure.
+    "OFFLOAD_MAX_FAILED_SAVE_RETRIES": lambda: _nonnegative_int_env(
+        "OFFLOAD_MAX_FAILED_SAVE_RETRIES", 3
+    ),
     # Early tier load (a waiting request whose async lookup answered gets its
     # blocks and its load on any scheduler tick): the KV-pressure bounds.
     # No early allocation once the KV pool would be fuller than this fraction.
@@ -1614,6 +1781,33 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "ATOM_POOL_REFRESH_LOCAL_PREFIX": lambda: (
         os.getenv("ATOM_POOL_REFRESH_LOCAL_PREFIX", "1") == "1"
     ),
+    # Default on (0 turns it off). Offload load wait, the doorbell part
+    # (`atom/kv_transfer/offload/load_wait.py`): each step of the
+    # single-engine and DP loops runs the early tier load ahead of schedule()
+    # and ships its loads, workers ring a doorbell when a load job ends, and
+    # after a ring the engine fetches one completion answer before schedule()
+    # so a landed load is admitted one forward earlier. Installed only when
+    # the KV connector's offload tier loads early (`supports_early_load`:
+    # Mooncake Store); any other connector (dense or DSV4 offload, P/D only)
+    # gets no hook, so the flag changes nothing there.
+    "ATOM_OFFLOAD_LOAD_EVENT_WAIT": lambda: _flag_env(
+        "ATOM_OFFLOAD_LOAD_EVENT_WAIT", "1"
+    ),
+    # Default on (0 turns it off). With ATOM_OFFLOAD_LOAD_EVENT_WAIT, also
+    # hold the step for the loads it started while the trade pays
+    # (`LoadWaitState.budget_s`: tick * gain / (cost * dp_size), at most one
+    # forward, 0 while any rank of the DP group has a running decode). The DP
+    # peers the hold delays are charged through cost * dp_size, and their
+    # decodes through the group flag carried on the per-step DP state sync.
+    "ATOM_OFFLOAD_LOAD_WAIT_HOLD": lambda: _flag_env(
+        "ATOM_OFFLOAD_LOAD_WAIT_HOLD", "1"
+    ),
+    # Default off. With ATOM_OFFLOAD_LOAD_EVENT_WAIT on a P/D producer, also
+    # start tier loads while a forward runs: each tier lookup that answers
+    # wakes the engine thread out of its wait for the forward, and the loads it
+    # starts go to the workers beside the RPC stream
+    # (`OffloadLoadWait._midforward_pass`).
+    "ATOM_OFFLOAD_MIDFORWARD_LOAD": lambda: _flag_env("ATOM_OFFLOAD_MIDFORWARD_LOAD"),
     # Minimum external-tier hit worth loading, in tokens. None when unset: each
     # tier then uses its own default (`KVConnectorFactory.resolve_min_load_tokens`).
     "OFFLOAD_MIN_LOAD_TOKENS": lambda: _non_negative_or_none(
@@ -1727,11 +1921,11 @@ def __getattr__(name: str):
 # ---------------------------------------------------------------------------
 # Third-party / dependency env vars (documented only, NOT managed here)
 # ---------------------------------------------------------------------------
-# MASTER_ADDR, MASTER_PORT        — PyTorch distributed; set in model_runner.py
+# MASTER_ADDR, MASTER_PORT        — PyTorch distributed; set in process_env.py
 # AITER_LOG_LEVEL                 — AITER library log verbosity
-# AITER_QUICK_REDUCE_QUANTIZATION — AITER; set conditionally in model_runner.py
-# TORCHINDUCTOR_CACHE_DIR         — PyTorch Inductor; set in compiler_inferface.py
-# TRITON_CACHE_DIR                — Triton compiler; set in compiler_inferface.py
+# AITER_QUICK_REDUCE_QUANTIZATION — AITER; set conditionally in process_env.py
+# TORCHINDUCTOR_CACHE_DIR         — PyTorch Inductor; set in process_env.py
+# TRITON_CACHE_DIR                — Triton compiler; set in process_env.py
 # HF_TOKEN                        — HuggingFace Hub auth token
 # HF_HUB_ENABLE_HF_TRANSFER      — HuggingFace fast transfers
 # NCCL_DEBUG, NCCL_TIMEOUT        — NCCL diagnostics

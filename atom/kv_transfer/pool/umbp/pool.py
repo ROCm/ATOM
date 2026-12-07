@@ -113,10 +113,10 @@ def _load_native_l1_helpers():
 def _connect(settings: UmbpPoolSettings):
     module = _load_client_module()
     if settings.transport == "fabric":
-        if getattr(module, "NATIVE_L1_FABRIC_VERSION", None) != 2:
+        if getattr(module, "NATIVE_L1_FABRIC_VERSION", None) != 3:
             raise RuntimeError(
                 "UMBP FABRIC needs the MORI extension with "
-                "NATIVE_L1_FABRIC_VERSION=2"
+                "NATIVE_L1_FABRIC_VERSION=3"
             )
         if (
             settings.layout == "canonical"

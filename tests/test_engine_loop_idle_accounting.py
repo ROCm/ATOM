@@ -165,6 +165,9 @@ class _Engine:
     def _advance_pool_before_idle(self):
         pass
 
+    def _wait_for_input(self):
+        pass
+
     def _drain_kv_work_at_exit(self):
         return None
 

@@ -1,4 +1,6 @@
 # SPDX-License-Identifier: MIT
+# Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026 ATOM Project Contributors
 """DeepSeek-V4.1 FP4PTPC: `SharedExpertStaging(ptpc=True)` copies the per-channel
 FP8 shared expert into routed experts that online quant made per-channel FP8, on
 the MiniMax-M3.1 test's FusedMoE stand-in."""
@@ -7,7 +9,10 @@ from types import SimpleNamespace
 
 import pytest
 import torch
+from conftest import require_gpu_stack
 from torch import nn
+
+require_gpu_stack("aiter", reason="the FusedMoE stand-in is AITER-backed")
 
 from tests.test_minimax_m31_shared_fusion import (
     FP8,

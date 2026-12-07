@@ -33,7 +33,7 @@ def test_pool_allocation_is_counted_by_torch(transport, record_property):
     if transport == "fabric":
         pytest.importorskip("mori.umbp_l1")
         native = pytest.importorskip("mori_umbp_l1")
-        if getattr(native, "NATIVE_L1_FABRIC_VERSION", None) != 2:
+        if getattr(native, "NATIVE_L1_FABRIC_VERSION", None) != 3:
             pytest.skip("requires the native L1 FABRIC extension")
     device = torch.device("cuda", torch.cuda.current_device())
 

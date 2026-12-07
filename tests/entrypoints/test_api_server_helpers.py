@@ -16,6 +16,7 @@ from __future__ import annotations
 import ast
 import asyncio
 import inspect
+import os
 import sys
 import textwrap
 import threading
@@ -876,6 +877,37 @@ def test_tracing_initializes_off_event_loop_before_lifespan_yields(monkeypatch):
     assert events == ["initialize", "serving", "shutdown"]
 
 
+def test_shutdown_stops_grpc_before_closing_the_engine(monkeypatch):
+    """A gRPC call still running when the engine closes waits forever."""
+    events = []
+    for name in (
+        "tune_gc",
+        "maybe_attach_gc_debug_callback",
+        "freeze_gc_heap",
+        "arm_reclaim_watch",
+        "initialize_tracing",
+        "shutdown_tracing",
+    ):
+        monkeypatch.setattr(api_server, name, lambda *a, **k: None)
+    engine = SimpleNamespace(close=lambda: events.append("engine closed"))
+    monkeypatch.setattr(api_server, "engine", engine)
+
+    async def no_metrics():
+        pass
+
+    monkeypatch.setattr(api_server, "_refresh_metrics_once", no_metrics)
+    monkeypatch.setattr(
+        api_server, "_stop_grpc_server", lambda: events.append("grpc stopped")
+    )
+
+    async def drive():
+        async with api_server.lifespan(api_server.app):
+            pass
+
+    asyncio.run(drive())
+    assert events == ["grpc stopped", "engine closed"]
+
+
 # ---- /kv_event_sources: where a router follows each DP rank's KV events ----
 
 
@@ -1092,10 +1124,93 @@ def test_engine_routes_are_the_management_endpoints():
         "/kv_transfer_info",
         "/kv_event_sources",
         "/server_info",
+        "/model_weight/load",
+        "/model_weight/stop",
+        "/model_weight/restore",
+        "/model_weight/status",
         "/start_profile",
         "/stop_profile",
         "/offload/lookups",
     }
+
+
+def test_model_weight_routes_answer_what_the_launchs_daemon_says(monkeypatch):
+    from fastapi.testclient import TestClient
+
+    from atom.model_loader.weight_cache import session
+
+    asked = []
+
+    def change_weights(cmd, model, said):
+        # What the daemon answers a `restore` with.
+        said.update(undone=["EPLB"], storages_differed=0, bytes_rewritten=0)
+        asked.append((cmd, model))
+        return []
+
+    monkeypatch.setattr(session, "change_weights", change_weights)
+    client = TestClient(api_server.app)
+    reply = client.post("/model_weight/restore").json()
+    assert reply["success"] and reply["undone"] == ["EPLB"]
+    assert (reply["storages_differed"], reply["bytes_rewritten"]) == (0, 0)
+    assert client.post("/model_weight/stop").json()["success"]
+    assert asked == [("restore", None), ("stop", None)]  # each route its own
+    del asked[:]
+    # Not a body that names a checkpoint: refused in the routes' own form.
+    for body in (b"not json", b"[]", b'{"model_path": 3}'):
+        reply = client.post("/model_weight/load", content=body)
+        assert reply.status_code == 400 and reply.json()["success"] is False
+    assert not asked
+    reply = client.post("/model_weight/load", json={"model_path": "/b"})
+    assert reply.status_code == 200 and reply.json()["success"]
+    assert asked == [("load", "/b")]
+    # Why the daemon did not load it is the answer, e.g. a server with a KV
+    # connector, which takes no other weights: a refusal, 400, and the servers
+    # are as they were.
+    why = ["a server that has the weights cannot take others:", "a KV connector"]
+    answered = {"stopped": False, "unfollowed": False, "failed": False}
+
+    def not_done(cmd, model, said):
+        said.update(answered)
+        return why
+
+    monkeypatch.setattr(session, "change_weights", not_done)
+    refused = {"success": False, "message": "\n".join(why)}
+    reply = client.post("/model_weight/load", json={"model_path": "/b"})
+    assert reply.status_code == 400
+    assert reply.json() == {**refused, "stopped": False, "server_not_resumed": False}
+    # Not done after it began is no refusal: 500, and which servers serve
+    # nothing until a load, as `status` says it.
+    answered.update(stopped=True, unfollowed=True, failed=True)
+    for route, body in (("load", {"model_path": "/b"}), ("restore", {}), ("stop", {})):
+        reply = client.post(f"/model_weight/{route}", json=body)
+        assert reply.status_code == 500
+        assert reply.json() == {**refused, "stopped": True, "server_not_resumed": True}
+    # Another stop or load under way is a conflict, to ask again: 409.
+    answered.clear()
+    answered.update(busy=True)
+    reply = client.post("/model_weight/stop")
+    assert reply.status_code == 409 and reply.json() == refused
+    # A daemon that cannot be asked says nothing of its servers: 503, as
+    # `status` answers then.
+    answered.clear()
+    answered.update(unreachable=True)
+    reply = client.post("/model_weight/stop")
+    assert reply.status_code == 503 and reply.json() == refused
+    # A server whose weights are no daemon's: a refusal.
+    answered.clear()
+    reply = client.post("/model_weight/stop")
+    assert reply.status_code == 400 and reply.json() == refused
+    # A daemon that has gone is no server error of this route's.
+    gone = {"error": "the daemon does not answer: FileNotFoundError()"}
+    monkeypatch.setattr(session, "weights_status", lambda: gone)
+    reply = client.get("/model_weight/status")
+    assert reply.status_code == 503 and reply.json() == gone
+    monkeypatch.setattr(session, "weights_status", lambda: None)
+    assert client.get("/model_weight/status").status_code == 404
+    held = {"model_path": "/c", "stopped": False, "servers": 1}
+    monkeypatch.setattr(session, "weights_status", lambda: held)
+    reply = client.get("/model_weight/status")
+    assert reply.status_code == 200 and reply.json() == held
 
 
 _APPLIED = {"applied": True, "enabled": False}
@@ -1221,6 +1336,25 @@ def test_health_is_unavailable_once_a_frontend_worker_dies(monkeypatch):
     assert reply.status_code == 503 and "[2]" in reply.json()["detail"]
 
 
+def test_health_is_unavailable_once_the_weights_are_lost(monkeypatch):
+    from fastapi.testclient import TestClient
+
+    monkeypatch.setattr(
+        api_server,
+        "engine",
+        SimpleNamespace(core_mgr=SimpleNamespace(is_healthy=lambda: True)),
+    )
+    lost = []
+    session = api_server.weight_session
+    monkeypatch.setattr(session, "lost", lambda: lost[0] if lost else None)
+    client = TestClient(api_server.app)
+    assert client.get("/health").status_code == 200
+    # Stopped by its weight cache daemon, which then went: it serves no more.
+    lost.append("its weight cache daemon has gone")
+    reply = client.get("/health")
+    assert reply.status_code == 503 and "has gone" in reply.json()["detail"]
+
+
 def test_hub_flush_runs_even_when_the_local_flush_fails():
     # The engine output thread's flush with a hub. A failing local flush must
     # not keep the step's outputs from the workers' clients.
@@ -1231,12 +1365,12 @@ def test_hub_flush_runs_even_when_the_local_flush_fails():
         raise RuntimeError("local flush")
 
     hub = SimpleNamespace(flush=lambda: calls.append("hub"))
-    flush = api_server._flush_local_and_hub(local, hub)
+    flush = api_server.chain_flush(local, hub.flush)
     with pytest.raises(RuntimeError):
         flush()
     assert calls == ["local", "hub"]
     calls.clear()
-    api_server._flush_local_and_hub(None, hub)()
+    api_server.chain_flush(None, hub.flush)()
     assert calls == ["hub"]
 
 
@@ -1412,3 +1546,124 @@ def test_reasoning_and_tool_setup_publishes_every_module_global(
     assert api_server.preserve_tool_call_arguments is preserve
     assert api_server.required_tool_channel == "channel"
     assert api_server.mid_system_supported is False
+
+
+# --api-server-count > 1: the front-end workers are spawned with jemalloc
+# preloaded, and only they are.
+
+
+@pytest.fixture
+def no_preload(monkeypatch):
+    monkeypatch.delenv("LD_PRELOAD", raising=False)
+
+
+def test_preload_is_set_only_while_the_workers_are_spawned(monkeypatch, no_preload):
+    monkeypatch.setattr(api_server, "_find_jemalloc", lambda: "libjemalloc.so.2")
+    with api_server._frontend_allocator_env() as lib:
+        assert lib == "libjemalloc.so.2"
+        assert os.environ["LD_PRELOAD"] == "libjemalloc.so.2"
+    assert "LD_PRELOAD" not in os.environ
+
+
+def test_an_existing_preload_is_kept_behind_jemalloc_and_restored(monkeypatch):
+    monkeypatch.setenv("LD_PRELOAD", "/lib/libother.so")
+    monkeypatch.setattr(api_server, "_find_jemalloc", lambda: "libjemalloc.so.2")
+    with api_server._frontend_allocator_env():
+        assert os.environ["LD_PRELOAD"] == "libjemalloc.so.2:/lib/libother.so"
+    assert os.environ["LD_PRELOAD"] == "/lib/libother.so"
+
+
+def test_a_preload_that_already_has_jemalloc_is_left_alone(monkeypatch):
+    monkeypatch.setenv("LD_PRELOAD", "/opt/libjemalloc.so.2")
+    monkeypatch.setattr(
+        api_server, "_find_jemalloc", lambda: pytest.fail("must not search")
+    )
+    with api_server._frontend_allocator_env() as lib:
+        assert lib == "/opt/libjemalloc.so.2"
+    assert os.environ["LD_PRELOAD"] == "/opt/libjemalloc.so.2"
+
+
+def test_without_jemalloc_the_workers_keep_glibc(monkeypatch, no_preload, caplog):
+    monkeypatch.setattr(api_server, "_find_jemalloc", lambda: None)
+    with api_server._frontend_allocator_env() as lib:
+        assert lib is None
+        assert "LD_PRELOAD" not in os.environ
+    assert "LD_PRELOAD" not in os.environ
+    assert any("libjemalloc.so.2 not found" in r.message for r in caplog.records)
+
+
+def test_the_preload_is_restored_when_a_spawn_fails(monkeypatch, no_preload):
+    monkeypatch.setattr(api_server, "_find_jemalloc", lambda: "libjemalloc.so.2")
+    with pytest.raises(RuntimeError), api_server._frontend_allocator_env():
+        raise RuntimeError("spawn failed")
+    assert "LD_PRELOAD" not in os.environ
+
+
+def test_the_workers_are_started_with_jemalloc_preloaded(monkeypatch, no_preload):
+    # The spawn loop must run inside _frontend_allocator_env: each worker
+    # inherits LD_PRELOAD as it is when its start() runs.
+    preload_at_start = []
+
+    class FakeProcess:
+        def __init__(self, **kwargs):
+            self.pid = len(preload_at_start)
+
+        def start(self):
+            preload_at_start.append(os.environ.get("LD_PRELOAD"))
+
+    class FakeHub:
+        admin_uds = "/tmp/hub.sock"
+        stats = None
+
+        def __init__(self, *args, **kwargs):
+            pass
+
+        def start(self):
+            pass
+
+        def connection_info(self, index):
+            return {"index": index}
+
+        def wait_for_workers(self, processes):
+            pass
+
+        def flush(self):
+            pass
+
+    from atom.entrypoints.openai import frontend_workers
+
+    monkeypatch.setattr(frontend_workers, "FrontendHub", FakeHub)
+    monkeypatch.setattr(
+        "multiprocessing.get_context",
+        lambda method: SimpleNamespace(Process=FakeProcess),
+    )
+    monkeypatch.setattr(
+        api_server,
+        "engine",
+        SimpleNamespace(
+            core_mgr=SimpleNamespace(_flush_stream_batch_fn=None),
+            config=None,
+            prepare_structured_request=None,
+        ),
+    )
+    monkeypatch.setattr(
+        api_server._metrics_exporter, "attach_frontend_board", lambda stats: None
+    )
+    monkeypatch.setattr(api_server, "_find_jemalloc", lambda: "libjemalloc.so.2")
+    monkeypatch.setattr(api_server, "_frontend_hub", None)
+    args = SimpleNamespace(api_server_count=2, host="0.0.0.0", server_port=8000)
+
+    api_server._start_frontend_workers(args)
+
+    assert preload_at_start == ["libjemalloc.so.2", "libjemalloc.so.2"]
+    assert "LD_PRELOAD" not in os.environ
+
+
+def test_the_loaded_allocator_is_read_from_the_process_maps(tmp_path):
+    maps = tmp_path / "maps"
+    libc = "7f00-7f01 r-xp 00000000 08:01 1 /usr/lib/x86_64-linux-gnu/libc.so.6\n"
+    jemalloc = "7f02-7f03 r-xp 00000000 08:01 2 /usr/lib/libjemalloc.so.2\n"
+    maps.write_text(libc + jemalloc)
+    assert api_server._loaded_allocator(maps) == "/usr/lib/libjemalloc.so.2"
+    maps.write_text(libc)
+    assert api_server._loaded_allocator(maps) == "glibc malloc"

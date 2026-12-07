@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2024-2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2024-2026 ATOM Project Contributors
 """Unit tests for the Kimi-K3 DSpark GQA draft (RadixArk/Kimi-K3-DSpark, a
 SpecForge DFlash checkpoint).
 
@@ -19,6 +20,7 @@ The checkpoint these mirror is ``RadixArk/Kimi-K3-DSpark``: a 5-layer Qwen3-styl
 GQA draft (64 q / 16 kv heads, head_dim 64) for the Kimi-K3 MLA+KDA target.
 """
 
+import inspect
 import types
 
 import pytest
@@ -561,19 +563,22 @@ def _k3_target_stub(hidden=16, n_layers=16, block_size=4, enabled=True):
     import torch
 
     layer_cls = gpu_stack_import("atom.models.kimi_k3.model").KimiDecoderLayer
+    site_cls = gpu_stack_import("atom.model_ops.attention_residual").AttnRes
     torch.manual_seed(0)
     layers = []
     for i in range(n_layers):
+        site = site_cls(
+            torch.nn.Identity(),
+            torch.nn.Identity(),
+            enabled=enabled,
+            block_size=block_size,
+            layer_idx=i,
+        )
+        site.eps, site.out_eps = 1e-6, 1e-5
+        site.score_weight = torch.randn(hidden) * 0.1
         layer = types.SimpleNamespace(
             layer_idx=i,
-            self_attention_attn_res=types.SimpleNamespace(
-                enabled=enabled,
-                block_size=block_size,
-                layer_idx=i,
-                eps=1e-6,
-                out_eps=1e-5,
-                score_weight=torch.randn(hidden) * 0.1,
-            ),
+            self_attention_attn_res=site,
         )
         for name in ("check_aggregate_source", "aggregate_hidden_state"):
             setattr(layer, name, types.MethodType(getattr(layer_cls, name), layer))
@@ -879,6 +884,7 @@ def test_a_ragged_decode_stages_each_request_at_its_own_length(monkeypatch):
     batch = types.SimpleNamespace(
         is_dummy_run=False,
         block_tables=_TABLES,
+        total_seqs_num_prefill=0,
         total_seqs_num_decode=2,
         num_scheduled_tokens=np.array([3, 1], dtype=np.int32),
     )
@@ -1052,9 +1058,7 @@ def test_unified_block_read_matches_the_bidirectional_reference(kv_dtype, far_en
         dev,
         max_bs=8,
         max_model_len=W * E,
-        num_heads=hq,
         num_kv_heads=hkv,
-        block_rows=T,
         head_size=d,
         block_size=E,
         kv_dtype=k_pool.dtype,
@@ -1090,22 +1094,23 @@ def test_gqa_draft_is_refused_on_a_non_k3_target():
 
 
 def test_fp8_q_cast_asks_aiters_gluon_gate_with_the_reads_arguments(monkeypatch):
-    """The cast follows aiter's own gate, asked once when the read is built,
-    with every field the deployment fixes: q in the pool's dtype, the folded
-    query's heads (8 heads x 7 rows over 2 KV heads), the pool's head and
-    entry sizes, the read's scale and key bound, the device's CUs, no softcap,
-    all-decode. Only the fields no deployment fixes are left unset."""
+    """The cast follows aiter's public gate, asked once when the read is built,
+    with what the read fixes: q in the pool's dtype, the pool's head and entry
+    sizes, an unshuffled pool, one query row per sequence, no softcap, ALiBi
+    slopes or qq bias. The signature is aiter's own, so a renamed or dropped
+    argument raises."""
     torch = pytest.importorskip("torch")
     dba = _fold_mod()
     ua = dba.ua
+    real = inspect.signature(ua.unified_attention_gluon_supported)
     seen = []
 
-    def gate(params):
-        seen.append(params)
-        return params.head_size == 64
+    def gate(**kwargs):
+        real.bind(**kwargs)
+        seen.append(kwargs)
+        return kwargs["head_size"] == 64
 
-    monkeypatch.setattr(ua, "_gfx950_gluon_supported", gate)
-    monkeypatch.setattr(dba, "get_num_sms", lambda: 256)
+    monkeypatch.setattr(ua, "unified_attention_gluon_supported", gate)
     fp8 = torch.float8_e4m3fn
 
     def build(head_size, kv_dtype):
@@ -1113,9 +1118,7 @@ def test_fp8_q_cast_asks_aiters_gluon_gate_with_the_reads_arguments(monkeypatch)
             "cpu",
             max_bs=2,
             max_model_len=4096,
-            num_heads=8,
             num_kv_heads=2,
-            block_rows=7,
             head_size=head_size,
             block_size=1024,
             kv_dtype=kv_dtype,
@@ -1124,23 +1127,25 @@ def test_fp8_q_cast_asks_aiters_gluon_gate_with_the_reads_arguments(monkeypatch)
 
     assert build(64, fp8).casts_q
     (p,) = seen
-    assert (p.head_size, p.head_size_v, p.block_size) == (64, 64, 1024)
-    assert p.q_dtype == p.kv_cache_dtype == fp8
-    assert (p.num_query_heads, p.num_kv_heads, p.num_queries_per_kv) == (56, 2, 28)
-    assert (p.softmax_scale, p.max_seqlen_k, p.num_sms) == (0.125, 4096, 256)
-    assert p.softcap == 0 and p.causal and p.sliding_window == 0
-    assert p.max_seqlen_q == 1 and p.all_decode
-    assert not (p.shuffled_kv_cache or p.use_alibi_slopes or p.use_qq_bias)
-    unset = {f for f in ua._UAParams._fields if getattr(p, f) is None}
-    optional = set(ua._UAParams._field_defaults)
-    assert unset - optional == set(dba._UNFIXED_FIELDS)
+    assert p == {
+        "q_dtype": fp8,
+        "kv_cache_dtype": fp8,
+        "head_size": 64,
+        "block_size": 1024,
+        "head_size_v": 64,
+        "shuffled_kv_cache": False,
+        "softcap": 0.0,
+        "use_alibi_slopes": False,
+        "use_qq_bias": False,
+        "all_decode": True,
+    }
 
     assert not build(96, fp8).casts_q
     # A bf16 pool takes q as it is, without asking.
     assert not build(64, torch.bfloat16).casts_q
     assert len(seen) == 2
 
-    monkeypatch.delattr(ua, "_gfx950_gluon_supported")
+    monkeypatch.delattr(ua, "unified_attention_gluon_supported")
     assert not build(64, fp8).casts_q
 
 
@@ -1154,9 +1159,7 @@ def test_the_block_read_refuses_a_pool_it_was_not_built_for():
         "cpu",
         max_bs=2,
         max_model_len=4096,
-        num_heads=8,
         num_kv_heads=2,
-        block_rows=7,
         head_size=64,
         block_size=256,
         kv_dtype=torch.bfloat16,
@@ -1190,9 +1193,7 @@ def test_fp8_q_cast_saturates_instead_of_producing_nan():
         dev,
         max_bs=4,
         max_model_len=E,
-        num_heads=hkv * g,
         num_kv_heads=hkv,
-        block_rows=T,
         head_size=d,
         block_size=E,
         kv_dtype=dtypes.fp8,

@@ -1,4 +1,6 @@
 # SPDX-License-Identifier: MIT
+# Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026 ATOM Project Contributors
 """MiniMax-M3.1's NVFP4 KV pool and index pages, and their startup refusals.
 
 An NVFP4 KV page is one buffer [K side | V side] of ``2 * Hkv * 9216`` B (e2m1 data and
@@ -12,6 +14,7 @@ import types
 
 import pytest
 import torch
+from conftest import gpu_stack_import
 
 from atom.config import DCPConfig, _check_fp4_kv, resolve_draft_kv_dtype
 from atom.kv_transfer.disaggregation.sharded_transfer import consumer_head_slices
@@ -201,7 +204,7 @@ def test_the_own_pool_draft_of_an_nvfp4_target_is_bf16_a_shared_one_keeps_nvfp4(
 
 
 def test_nvfp4_index_cache_is_one_9216_byte_uint8_page():
-    mod = pytest.importorskip("atom.model_ops.attentions.aiter_attention")
+    mod = gpu_stack_import("atom.model_ops.attentions.aiter_attention")
 
     b = object.__new__(mod.AiterAttentionMetadataBuilder)
     b.block_size = 128
