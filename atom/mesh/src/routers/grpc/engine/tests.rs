@@ -409,7 +409,7 @@ mod b_proto_to_chunk {
 
     #[test]
     fn test_vllm_complete_to_chunk_parallel_to_sglang() {
-        let c = mesh_grpc::vllm_proto::GenerateComplete {
+        let c = crate::routers::grpc::engine::vllm_engine::proto::GenerateComplete {
             output_ids: vec![7, 8],
             finish_reason: "stop".to_string(),
             ..Default::default()
@@ -430,7 +430,7 @@ mod b_proto_to_chunk {
 
     #[test]
     fn test_vllm_chunk_to_chunk_parallel_to_sglang() {
-        let c = mesh_grpc::vllm_proto::GenerateStreamChunk {
+        let c = crate::routers::grpc::engine::vllm_engine::proto::GenerateStreamChunk {
             token_ids: vec![42],
             ..Default::default()
         };
