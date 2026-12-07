@@ -203,6 +203,29 @@ freed, which coalesces arrivals into fewer prefill steps: shorter wall time for 
 the running batch is full, so set `--max-running-requests` to the serving concurrency. SGLang then captures decode
 graphs only up to that size (it drops larger buckets and adds one at `--max-running-requests`).
 
+With DSpark the delay is on even when `--min-free-slots-delay` is not given: SGLang counts DSpark in the DFlash family
+and, for `--max-running-requests` 8 or more, holds admissions until `min(4, max(2, (max-running-requests + 5) // 6))`
+slots are free (3 at 16, 4 at 64). `--min-free-slots-delay 1` (any value of 1 or less) turns it off. Which one to use
+depends on the traffic. Measured on MI308X (TP4, DSpark K=5, radix cache, real acceptance, 2 server sessions each,
+values listed SGLang's default delay -> `--min-free-slots-delay 1`):
+
+| Workload | TTFT mean | TTFT p99 | Output tok/s | Max running |
+|---|---|---|---|---|
+| GSM8K, at most 256 output tokens, 16 concurrent, `--max-running-requests 16` | 333 -> 202 ms | — | 754 -> 680 | — |
+| 4096-token prompts, 2048 output tokens, 16 concurrent, `--max-running-requests 16` | 2.7 -> 1.3 s | 15.2 -> 3.4 s | 1415 -> 1336 (within the spread between sessions) | 15 -> 16 |
+| Same prompts, 64 concurrent, `--max-running-requests 64` | 6.2 -> 4.6 s | 47.1 -> 13.9 s | 2241 -> 2280 | 62 -> 64 |
+
+With short outputs the delay packs about 3.3 new requests into each prefill step instead of 1.4, and fewer prefill
+steps interrupt decoding, so throughput is about 10% higher. With long outputs and requests of equal length it costs
+TTFT instead: the last requests of a full wave wait until running ones finish, and at 64 concurrent the batch stops at
+62 running. The 64-concurrent row used a local fix for the MI308X draft-attention tile that ATOM main does not have
+yet; without it, DSpark on MI308X fails above 16 running requests. DSpark acceptance is the same with and without the
+delay (GSM8K, 16 concurrent: 49.28% and 49.34%).
+
+One SGLang limit applies either way: when the prefill step that fills the last free slots also finishes a chunked
+prompt, SGLang counts that prompt's slot twice and admits one request fewer, and the last queued request then waits
+until a running request finishes.
+
 ## Environment variables
 
 Read by the plugin (`atom/plugin/sglang/deepseek_v41_envs.py`). Every one is a bool with one parser: `0`, `false`,
