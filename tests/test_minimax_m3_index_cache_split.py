@@ -253,6 +253,19 @@ def _split_manager(monkeypatch, num_blocks, prefix_caching=False):
     )
 
 
+def test_flag_off_pops_without_a_position(monkeypatch, seq_factory):
+    # a connector's pool (`KVBlockPool.pop`, UMBP's) takes no position
+    bm = BlockManager(
+        MockConfig(num_kvcache_blocks=16, kv_cache_block_size=4, max_model_len=256)
+    )
+    pop = bm.kv.pop
+    monkeypatch.setattr(bm.kv, "pop", lambda: pop())
+    seq = seq_factory([1, 2, 3, 4, 5, 6])
+    assert bm.can_allocate(seq) >= 0
+    bm.allocate(seq)
+    assert len(seq.block_table) == 2
+
+
 def _assert_classes(seq):
     assert all(b % P == i % P for i, b in enumerate(seq.block_table)), seq.block_table
 
@@ -349,6 +362,19 @@ def test_split_decode_admits_only_remote_prefills():
     # admission), or a request sent straight to the decode
     assert "ATOM_M3_INDEX_CACHE_SPLIT" in _refusal(P, {"do_remote_prefill": False})
     assert "ATOM_M3_INDEX_CACHE_SPLIT" in _refusal(P, None)
+
+
+def test_schedule_ends_a_local_prefill_on_a_split_decode(monkeypatch, seq_factory):
+    # through `schedule`: a request with no remote KV is never prefilled here
+    monkeypatch.setattr(indexer_cp, "index_cache_splits", lambda config: P)
+    sched = Scheduler(
+        MockConfig(num_kvcache_blocks=32, kv_cache_block_size=4, max_model_len=256)
+    )
+    seq = seq_factory([1, 2, 3, 4, 5])
+    sched.extend([seq])
+    sched.schedule()
+    assert [s.id for s in sched.take_rejected()] == [seq.id]
+    assert server_abort(seq.leave_reason) is not None
 
 
 def test_a_refused_request_is_a_server_abort():

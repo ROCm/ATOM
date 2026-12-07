@@ -753,7 +753,9 @@ class BlockManager:
         span = None if position is None else (position, position + 1)
         if not self._ensure_page_units(1, span=span):
             raise AssertionError("No PAGE unit available for a fresh KV block")
-        block_id = self.kv.pop(position)
+        # Only ATOM's `BlockPool` places by residue (`make_block_pool` refuses a
+        # connector's pool under a split); `KVBlockPool.pop` takes nothing.
+        block_id = self.kv.pop() if position is None else self.kv.pop(position)
         self.kv.allocate(block_id)
         return block_id
 

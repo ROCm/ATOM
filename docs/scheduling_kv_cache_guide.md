@@ -77,8 +77,9 @@ delayer whether this tick allows prefill. It then selects work in three phases:
    Local checkpoint waiters permit a bounded scan for independent work and
    retain their relative FIFO order. See the [delayer settings](environment_variables.md#prefill-delayer-tpdcp-and-dp-attention).
 3. If no prefill was selected, or mixed prefill/decode is enabled, schedule
-   decode from `running` within the remaining token and request budgets. `_has_page_units(append_blocks_needed(...))`
-   checks extension capacity; pressure can preempt a running request back to
+   decode from `running` within the remaining token and request budgets. `can_append`
+   (`append_blocks_needed` units, for the table positions they extend) checks
+   extension capacity; pressure can preempt a running request back to
    `waiting`. `may_append` reserves the selected tokens, including speculative
    tokens when enabled. With mixed disabled, partial prefills skipped by the
    delayer return to the tail of `running`; mixed scheduling preserves their
@@ -372,7 +373,7 @@ That number, `successor_room`, is mutability quantified. A rolling state (GDN re
 
 **A store takes what its image needs and nothing more.** `begin_store` asks for `units_per_checkpoint`, and `ensure_free_units` takes vacant units first. Past them it spends whichever is colder, the next cached prefix block or the least recently used checkpoint (`_colder_victim`), so a checkpoint goes before the cache only when it was last used before that block was released. A store whose units are not reachable is dropped and counted in `checkpoints_dropped`, and it is dropped *before* evicting anything: eviction gives up only after it has emptied the cache, so an unreachable request would destroy the cache on its way to refusing.
 
-**There is no floor held back for live KV, and there cannot usefully be one.** `_fresh_block` raises when the pool is dry and nothing is evictable, so it is worth stating why the cache cannot take it there. A READY unpinned checkpoint is *already* available to live KV — `has_available_units` counts it and `ensure_free_units` will spend it — so the size of the cache is not the variable. What competes is the unevictable set, a checkpoint that is `COPYING` or held by a restore pin, and that set is confined to one pass: `schedule` publishes the previous batch's stores and releases its pins before it allocates anything, and this batch's stores are taken at batch construction, after every allocation. The one overlap is `allocate`, which pins a restore and then asks for fresh blocks in the same pass — and its own `can_allocate` counted that pin, protecting the checkpoint it is about to take and skipping the pins earlier admissions took. `may_append` follows `_has_page_units(append_blocks_needed(...))`, and the two ask about the same eligible set (`_is_evictable`): pins a mixed step's prefill admissions took earlier in the pass are outside it for both, and nothing is consumed between them -- the decode loop may preempt in between, which only frees. Under contention the reachable outcome is therefore a refused admission or a skipped decode, which the next pass retries, and never the raise. A floor would not improve on that in any case: live KV's demand is unbounded and legitimate — `allocate` takes a whole prompt's blocks, up to `max_model_len` of them — so no reserved quantity can promise it a block. *(The decode half used to rest on prefill and decode never sharing a pass; under mixed batching they do, and the argument above is the one that holds.)*
+**There is no floor held back for live KV, and there cannot usefully be one.** `_fresh_block` raises when the pool is dry and nothing is evictable, so it is worth stating why the cache cannot take it there. A READY unpinned checkpoint is *already* available to live KV — `has_available_units` counts it and `ensure_free_units` will spend it — so the size of the cache is not the variable. What competes is the unevictable set, a checkpoint that is `COPYING` or held by a restore pin, and that set is confined to one pass: `schedule` publishes the previous batch's stores and releases its pins before it allocates anything, and this batch's stores are taken at batch construction, after every allocation. The one overlap is `allocate`, which pins a restore and then asks for fresh blocks in the same pass — and its own `can_allocate` counted that pin, protecting the checkpoint it is about to take and skipping the pins earlier admissions took. `may_append` follows `can_append`, and the two ask about the same eligible set (`_is_evictable`): pins a mixed step's prefill admissions took earlier in the pass are outside it for both, and nothing is consumed between them -- the decode loop may preempt in between, which only frees. Under contention the reachable outcome is therefore a refused admission or a skipped decode, which the next pass retries, and never the raise. A floor would not improve on that in any case: live KV's demand is unbounded and legitimate — `allocate` takes a whole prompt's blocks, up to `max_model_len` of them — so no reserved quantity can promise it a block. *(The decode half used to rest on prefill and decode never sharing a pass; under mixed batching they do, and the argument above is the one that holds.)*
 
 **Eligibility and eviction policy are separate.** `_is_evictable` says whether a checkpoint may be spent — READY, unpinned, not the one the caller is protecting — and is the single rule `has_available_units` and `ensure_free_units` share. `_next_victim` says which eligible one to spend first: least recently used, which `_lru` orders. Whether it goes before a cached prefix block is `_colder_victim`'s call. `has_available_units` asks whether the eligible set reaches a count, which the order it is walked in cannot change -- only how soon the loop gets there -- so a new policy can change which checkpoint is spent and never what the gate answers. The refusal for an unreachable count sits in `ensure_free_units` itself rather than in a caller, because the bare loop gives up only after it has emptied the cache.
 
@@ -426,7 +427,7 @@ def allocate(self, seq: Sequence):
 1. Claims the hit blocks `can_allocate` found. On the fast walk (`ATOM_PREFIX_FAST_WALK`) it takes the ids of the seq's last walk as one run (`kv.claim_many`), after checking only that their hashes still resolve to them (no check while `kv.index_version` is unchanged). Otherwise, and for a joint tail past that run, it names each block from the prompt chain (`_prompt_hashes`) and claims `kv.lookup(h)`. It compares no tokens: the walk did (the last hit block on the fast walk, every hit block on the per-block walk).
    - `kv.claim(block_id)`: `ref_count += 1` if live, otherwise take it off the free list with its contents intact. Deliberately not `kv.allocate`, whose reset would drop the hash and destroy the entry for everyone else.
    - A hash evicted since the probe stops the claim there and lowers the cached count to what was claimed.
-2. The rest of the block table is fresh blocks (`_fresh_block`: `kv.pop()` then `kv.allocate()`), and `seq.num_cached_tokens` is the cached blocks times the hash block size.
+2. The rest of the block table is fresh blocks (`_fresh_block`: `kv.pop()` then `kv.allocate()`; under a split MiniMax-M3 index cache, `kv.pop(position)` takes a block of the position's residue class), and `seq.num_cached_tokens` is the cached blocks times the hash block size.
 3. Full blocks are registered after their forward by `hash_blocks` (`kv.publish(block_id, h, token_ids)`), which also revokes another hash the block was still indexed under: indexed content never changes.
 
 **Per-request cache allocation (if `seq.has_per_req_cache`):**
@@ -524,8 +525,8 @@ a hash the walk read leaves the index or is remapped, or the hash at its first
 miss is published (`ATOM_PREFIX_WALK_MEMO` lists every trigger), and runs the
 same evaluation on every call, so it returns what `can_allocate` would. `allocate` revalidates only the ids it claims.
 
-Decode checks `_has_page_units(append_blocks_needed(...))`, using the same
-demand calculation as mixed admission, including speculative lookahead and
+Decode checks `can_append`: `append_blocks_needed` units for the table
+positions they extend, using the same demand calculation as mixed admission, including speculative lookahead and
 the active cache layout.
 
 ### May-append (decode extension)
@@ -537,7 +538,7 @@ def may_append(self, seq: Sequence, num_new_tokens: int = 1):
 Called during decode scheduling to extend a sequence's block table:
 
 1. If the sequence length modulo `block_size` falls within `(0, num_new_tokens]`, or `block_size == 1`, a new block is needed:
-   - Takes a block via `kv.pop()` + `kv.allocate()` and appends to `block_table`.
+   - Takes a block via `_fresh_block` (`kv.pop()`, or `kv.pop(position)` under a split index cache, then `kv.allocate()`) and appends to `block_table`.
    - For `block_size == 1`, immediately computes and stores the hash.
 2. If `seq_len % block_size == 0`, the last block is now full — computes and stores its hash using the chained prefix.
 3. Otherwise the last block is partially filled with `hash = -1` (hash deferred until full).
