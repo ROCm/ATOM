@@ -5,7 +5,7 @@ seat name, that `run_one.sh` sets.
 
 Two of them:
 
-- `worker.md` -- the finder, Step 1b -> Step 8's files.
+- `worker.md` -- the finder, Step 1a -> Step 8's files.
 - `refuter.md` -- the Step 7.7 verifier, a fresh agent in its own seat, writes
   `ballot.jsonl` there.
 

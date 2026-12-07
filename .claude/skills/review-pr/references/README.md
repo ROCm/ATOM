@@ -5,8 +5,9 @@ the finders and the verifiers are asked. It does not invent the standard it appl
 ROCm/ATOM PR #2762 supersedes neither document that holds it. Both arrived with #2871 and
 both are cited rather than replaced.
 
-- **`maintainer-lens.md`** — the maintainer's lens, verbatim as the ATOM maintainers wrote
-  it, moved here when the bot pipeline took the `SKILL.md` path. Its section 3 is what a
+- **`maintainer-lens.md`** — the maintainer's lens, written by the ATOM maintainers (its
+  §3.4 host-time threshold is the maintainer's 2026-11 rule), moved here when the bot
+  pipeline took the `SKILL.md` path. Its section 3 is what a
   human applies by hand, and the `N1`-`N6` rules in `_rules_data.py` are distilled from it: a
   reviewer reading the lens and a bot applying `N1`-`N6` are applying the same standard.
   **Read this file to review a PR yourself.**

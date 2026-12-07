@@ -1,4 +1,4 @@
-You are the finder reviewing ROCm/ATOM PR #{{PR}} (`{{TITLE}}`) with the `review-pr` skill. Run **Step 1b through Step 7.6, and Step 8's files**.
+You are the finder reviewing ROCm/ATOM PR #{{PR}} (`{{TITLE}}`) with the `review-pr` skill. Run **Step 1a through Step 7.6, and Step 8's files**.
 
 Step 1 has already run; its artifacts are in `{{WORK}}`, which is yours alone. The skill is at `{{SKILL}}`, the project root is `{{PROJ}}`. python has `PYTHONUTF8=1`.
 

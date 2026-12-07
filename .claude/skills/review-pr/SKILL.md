@@ -28,7 +28,7 @@ REVIEW_WORK="$WORK" .claude/skills/review-pr/fetch.sh "$PR"   # writes into $WOR
 ```
 
 `fetch.sh` writes the diff, `pr_meta.json` (title, body, reviews, comments, base, head),
-GitHub's file list, the Step 1b artifacts, `rules.txt`, the prior and inline reviewer
+GitHub's file list, triage's artifacts, `rules.txt`, the prior and inline reviewer
 comments (`comments.txt`), how to confirm a finding (`how_to_confirm.txt`) and the list of
 what it wrote (`artifacts.txt`) into `$WORK`. Read the diff, the
 PR body and every prior comment before proceeding. It fetches facts. Nothing in this review

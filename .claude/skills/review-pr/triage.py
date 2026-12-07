@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
 # Copyright (c) 2026 ATOM Project Contributors
-"""Step 1b triage: derive which rule families apply, and check the PR's new imports.
+"""Step 1 triage: derive which rule families apply, and check the PR's new imports.
 
 Replaces Step 3's self-applied prose checklist. Emits only the matching rules so
 the model reads the families a diff's paths call for instead of all of them.

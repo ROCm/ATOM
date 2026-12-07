@@ -85,8 +85,7 @@ for c in d.get('comments',[]):
     if b: print(f'[COMMENT {c[\"author\"][\"login\"]}] {b[:200]}')
 " < "$WORK/pr_meta.json" > "$WORK/comments.txt"
 
-# The PR head's objects, for the index-width scan, head_images and triage.py, which read
-# the head's blobs.
+# The PR head's objects, for head_images and triage.py, which read the head's blobs.
 git -C "$PROJECT_ROOT" fetch -q "$REPO_URL" "refs/pull/$PR/head" 2>/dev/null || \
   echo "note: could not fetch the PR head" >&2
 

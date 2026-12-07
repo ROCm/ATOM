@@ -814,17 +814,14 @@ Trigger: a diff calls `.append(`, `.extend(`, `.add_(`, `.fill_(`, or slice/inde
 Source: sglang `.claude/rules/schedule-batch-out-of-place-mutation.md`, adapted to ATOM's `ScheduledBatch`. Borrowed, not ATOM-native — no ATOM PR citation yet.
 **Defect shape never found in a real PR.** This is a stronger statement than "no
 ATOM PR citation yet" above: across two increments, nobody has produced a real ATOM diff,
-open or closed, merged or not, with this shape (H1 is derived by path, so its appearing
-in a `rules=` line says nothing about the diff).
+open or closed, merged or not, with this shape.
 Re-searched: `gh search prs`/`gh search issues` for
 "ScheduledBatch mutate"/"prev_batch mutated"/"immutable snapshot" (no relevant hits), and
 grepped the full tree for `batch.<field>.append(`/`.extend(`/`.add_(`/`.fill_(`/`prev_batch.
 <field> +=`/`-=` outside tests (one hit, `atom/plugin/register.py:1084`'s
 `forward_batch.positions.add_(1)` — a different object, SGLang's own `ForwardBatch`, not
 ATOM's `ScheduledBatch`, and outside this trigger's `batch`/`prev_batch` name scope
-anyway). Kept derived rather than parked in `UNREACHABLE_BY_DESIGN` — the defect is
-possible by design, just not yet seen — but do not read H1 appearing in a `rules=` line
-as proof the rule has ever actually caught anything.
+anyway).
 → `🔴 [field] mutated in place on [batch/prev_batch] — rebind to a new value instead of mutating the captured snapshot`
 
 """,
