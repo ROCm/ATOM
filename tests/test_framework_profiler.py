@@ -2,6 +2,7 @@
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
 # Copyright (c) 2026 ATOM Project Contributors
 
+import gzip
 import json
 import queue
 from functools import partial
@@ -240,8 +241,6 @@ def _event(name, ts, duration, **kwargs):
 
 
 def _trace(root, role, base, events, end_shift_ns=0):
-    import gzip
-
     path = root / f"{role}.pt.trace.json.gz"
     with gzip.open(path, "wt", encoding="utf-8") as dest:
         json.dump(
@@ -277,6 +276,11 @@ def _trace(root, role, base, events, end_shift_ns=0):
     )
 
 
+def _merged_events(path):
+    with gzip.open(path, "rt", encoding="utf-8") as source:
+        return json.load(source)["traceEvents"]
+
+
 def test_merge_aligns_tracks_and_measures_gpu_idle(tmp_path):
     phase = traces._ENGINE
     _trace(
@@ -294,21 +298,21 @@ def test_merge_aligns_tracks_and_measures_gpu_idle(tmp_path):
     _trace(tmp_path, "runner", 2000, [_event("kernel", 2100, 15, cat="kernel")])
 
     _, engine, runners = next(traces.captures(tmp_path))
-    output = tmp_path / "merged.json"
-    assert traces.merge(engine, runners, output, summary=True) == pytest.approx(2)
-    events = json.loads(output.read_text(encoding="utf-8"))["traceEvents"]
+    stem = tmp_path / "merged"
+    assert traces.merge(engine, runners, stem, summary=True) == pytest.approx(2)
+    events = _merged_events(tmp_path / "merged.json.gz")
     assert {(e["pid"], e["args"]["name"]) for e in events if e["ph"] == "M"} == {
         (1, "dp0 EngineCore"),
         (2, "dp0 Runner tp0"),
     }
     assert next(e for e in events if e["name"] == "kernel")["ts"] == 5100
-    (step,) = json.loads(output.with_suffix(".summary.json").read_text())["steps"]
+    (step,) = json.loads((tmp_path / "merged.summary.json").read_text())["steps"]
     assert step["gpu_idle_us"] == 85
     assert step["phases"]["runner_mgr.call_func/forward"]["gpu_idle_overlap_us"] == 45
     assert step["phases"]["_sync_dp_state"]["gpu_idle_overlap_us"] == 10
 
-    traces.merge(engine, runners, output, window=(0.11, 0.01))
-    events = json.loads(output.read_text(encoding="utf-8"))["traceEvents"]
+    traces.merge(engine, runners, stem, window=(0.11, 0.01))
+    events = _merged_events(tmp_path / "merged.json.gz")
     assert next(e for e in events if e["name"] == "kernel")["dur"] == 5
 
 
@@ -317,7 +321,7 @@ def test_merge_rejects_clock_drift(tmp_path):
     _trace(tmp_path, "runner", 2000, [], end_shift_ns=200_000)
     _, engine, runners = next(traces.captures(tmp_path))
     with pytest.raises(ValueError, match="clock anchor error"):
-        traces.merge(engine, runners, tmp_path / "merged.json")
+        traces.merge(engine, runners, tmp_path / "merged")
 
 
 def test_merge_skips_runners_on_other_nodes(tmp_path):

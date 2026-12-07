@@ -825,7 +825,7 @@ named `ATOM::engine/<path>` after the method (for example
 `TRACED_METHODS` in `atom/profiler/engine.py`.
 
 Run the merger on a directory containing the traces and their `.clock.json`
-sidecars, then open the generated JSON in Perfetto. In a TP group, allow the
+sidecars, then open the generated `.json.gz` in Perfetto. In a TP group, allow the
 other Runner ranks to finish exporting after TP rank 0 replies.
 
 ```bash

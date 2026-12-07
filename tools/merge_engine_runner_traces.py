@@ -305,7 +305,8 @@ class StepSummary:
         return result
 
 
-def merge(engine, runners, output, window=None, summary=False):
+def merge(engine, runners, stem, window=None, summary=False):
+    """Write `<stem>.json.gz` (and `<stem>.summary.json`); returns the anchor error."""
     traces = [engine, *runners]
     offsets, errors = zip(*(trace.offset_and_error() for trace in traces))
     alignment_error_us = errors[0] + max(errors[1:])
@@ -325,9 +326,10 @@ def merge(engine, runners, output, window=None, summary=False):
         )
     )
     stats = StepSummary() if summary else None
-    temporary = output.with_suffix(".json.tmp")
+    output = stem.with_name(stem.name + ".json.gz")
+    temporary = stem.with_name(stem.name + ".json.gz.tmp")
     try:
-        with temporary.open("w", encoding="utf-8") as dest:
+        with gzip.open(temporary, "wt", encoding="utf-8", compresslevel=3) as dest:
             dest.write('{"traceEvents":[\n')
             separator = ""
             next_id = count(1)
@@ -347,7 +349,7 @@ def merge(engine, runners, output, window=None, summary=False):
             "alignment_error_us": alignment_error_us,
             "steps": stats.report(anchor, len(runners)),
         }
-        output.with_suffix(".summary.json").write_text(
+        stem.with_name(stem.name + ".summary.json").write_text(
             json.dumps(report, indent=2) + "\n", encoding="utf-8"
         )
     return alignment_error_us
@@ -381,9 +383,9 @@ def main():
         count = 0
         for capture_id, engine, runners in captures(args.root):
             output_dir.mkdir(parents=True, exist_ok=True)
-            output = output_dir / f"dp{engine.clock['dp_rank']}_{capture_id}.json"
-            error = merge(engine, runners, output, args.window, args.summary)
-            print(f"{output} ({error:.1f} us clock anchor error)")
+            stem = output_dir / f"dp{engine.clock['dp_rank']}_{capture_id}"
+            error = merge(engine, runners, stem, args.window, args.summary)
+            print(f"{stem}.json.gz ({error:.1f} us clock anchor error)")
             count += 1
         if not count:
             raise ValueError(f"{args.root}: no framework captures with clock sidecars")
