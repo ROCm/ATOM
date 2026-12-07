@@ -8,7 +8,7 @@ Three lists of the PR's files, each from a structured source, must agree, path b
 path, on (status, additions, deletions):
 
 - GitHub's `pulls/N/files`, fetched by fetch.sh into pr_files.jsonl;
-- one `git diff --raw --numstat -z` from the merge base of pr_meta.json's baseRefOid
+- one `git diff-tree -r --raw --numstat -z` from the merge base of pr_meta.json's baseRefOid
   and headRefOid to that head (status and counts from one rename detection);
 - `git apply --numstat -z` of pr.diff, the text the reviewer read.
 
@@ -133,11 +133,17 @@ def git_at(root, source, *args, stdin=None):
     return git(root, f"--attr-source={source}", *args, stdin=stdin)
 
 
-# The diff the reviewer reads (pr.diff) and the one facts() counts: the same options.
-# _panel.git drops the system and global config but not the clone's own, so every diff.*
-# key that changes what git prints is pinned by its option here (git diff's options
-# override its config): an external driver or textconv, the algorithm, rename
-# detection, path prefixes, a relative root and how a submodule shows.
+# The diff the reviewer reads (pr.diff) and the one facts() counts: both git's plumbing,
+# `git diff-tree -r` (diff_tree), with the same options. _panel.git drops the system and
+# global config but not the clone's own. The plumbing reads none of the porcelain's
+# diff.* and color.* keys (diff.context, color.diff / color.ui, diff.noprefix,
+# diff.mnemonicPrefix, diff.relative, diff.renames, diff.algorithm, diff.external,
+# diff.submodule): _scope_test.py's HOSTILE_CONFIG sets each, in the clone and the
+# global file, and pr.diff and the lists stay the same bytes. What it does read, each
+# option below overrides: a driver's command or textconv (diff.<driver>.*, through
+# .gitattributes), diff.ignoreSubmodules; and the rest fix what is asked of it whatever
+# its defaults: renames detected, myers, a/ and b/ prefixes, the whole tree, a
+# submodule as its commit ids.
 DIFF_OPTS = (
     "--no-ext-diff",
     "--no-textconv",
@@ -151,13 +157,18 @@ DIFF_OPTS = (
 )
 
 
+def diff_tree(root, source, *args):
+    """stdout of `git diff-tree -r <args>`, at the attributes of `source` (git_at)."""
+    return git_at(root, source, "diff-tree", "-r", *args)
+
+
 def pr_diff(root, meta):
     """git's diff from the merge base to pr_meta.json's head, with every binary change
     in it (`--binary`): pr.diff, a live review's and a replay's (fetch.sh
     merge_base_diff)."""
     source = attr_source(root, meta)
-    return git_at(
-        root, source, "diff", *DIFF_OPTS, "--binary", source, meta["headRefOid"]
+    return diff_tree(
+        root, source, "-p", *DIFF_OPTS, "--binary", source, meta["headRefOid"]
     )
 
 
@@ -197,7 +208,7 @@ def numstat(raw):
 
 
 def changes(raw):
-    """{path: (status letter, additions, deletions, binary, source)} from ONE `git diff
+    """{path: (status letter, additions, deletions, binary, source)} from ONE `git diff-tree
     --raw --numstat -z`: its raw records first (`:<modes> <oids> <status>`, then the
     path, or a rename's or copy's source and destination), then its numstat records, so
     a path's status and counts come from one rename detection. `source` is the path a
@@ -210,11 +221,13 @@ def changes(raw):
             (f[i + 2], f[i + 1], 3) if letter in "RC" else (f[i + 1], None, 2)
         )
         if path in status:
-            raise ScopeError(f"git diff --raw named {path!r} twice")
+            raise ScopeError(f"git diff-tree --raw named {path!r} twice")
         status[path], i = (letter, source), i + step
     counts = numstat_fields(f[i:])
     if set(counts) != set(status):
-        raise ScopeError("git diff --raw --numstat named different paths in its parts")
+        raise ScopeError(
+            "git diff-tree --raw --numstat named different paths in its parts"
+        )
     return {p: (status[p][0], *counts[p], status[p][1]) for p in counts}
 
 
@@ -308,9 +321,7 @@ def facts(work, root):
     work = pathlib.Path(work)
     meta, github = read_meta(work)
     mbase, head = attr_source(root, meta), meta["headRefOid"]
-    raw = git_at(
-        root, mbase, "diff", "--raw", "--numstat", "-z", *DIFF_OPTS, mbase, head
-    )
+    raw = diff_tree(root, mbase, "--raw", "--numstat", "-z", *DIFF_OPTS, mbase, head)
     ours = changes(raw)
     diff = (work / "pr.diff").read_bytes()
     read = numstat(git_at(root, mbase, "apply", "--numstat", "-z", "-", stdin=diff))
@@ -492,11 +503,11 @@ def prior_open(meta, rows):
     ]
 
 
-def names(root, source, *revs):
-    """The paths git diff names between `revs`, at the attributes of `source`: a rename
-    as both its paths (`--no-renames`), whatever the clone's diff.renames says."""
+def names(root, source, old, new):
+    """The paths git's plumbing names between `old` and `new`, at the attributes of
+    `source`: a rename as both its paths (`--no-renames`)."""
     opts = ("--no-renames", "--no-relative", "--ignore-submodules=none")
-    return set(fields(git_at(root, source, "diff", "--name-only", "-z", *opts, *revs)))
+    return set(fields(diff_tree(root, source, "--name-only", "-z", *opts, old, new)))
 
 
 def delta_files(root, source, info, head):

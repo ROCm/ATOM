@@ -320,6 +320,10 @@ HOSTILE_CONFIG = {
     "diff.algorithm": "patience",
     "diff.ignoreSubmodules": "all",
     "diff.submodule": "log",
+    "diff.context": "0",
+    "diff.interHunkContext": "9",
+    "color.diff": "always",
+    "color.ui": "always",
     "core.quotePath": "true",
     "core.autocrlf": "true",
     "core.symlinks": "false",
@@ -351,6 +355,8 @@ def test_type_changes_and_a_mode_change_are_whole_under_any_config(
     run(root, "update-index", "--add", "--cacheinfo", f"160000,{base},sub")
     run(root, "commit", "-q", "-m", "sub")
     head = run(root, "rev-parse", "HEAD").decode().strip()
+    meta = {"number": 7, "baseRefOid": base, "headRefOid": head}
+    clean = _scope.pr_diff(root, meta)
     if where == "repo":
         for key, value in HOSTILE_CONFIG.items():
             run(root, "config", key, value)
@@ -363,9 +369,11 @@ def test_type_changes_and_a_mode_change_are_whole_under_any_config(
             )
         )
         monkeypatch.setenv("GIT_CONFIG_GLOBAL", str(cfg))
-    meta = {"number": 7, "baseRefOid": base, "headRefOid": head}
     (work / "pr_meta.json").write_text(json.dumps(meta), encoding="utf-8")
     (work / "pr.diff").write_bytes(_scope.pr_diff(root, meta))
+    # The reviewer reads the same bytes under any config: its context, no color.
+    assert (work / "pr.diff").read_bytes() == clean
+    assert b"\x1b[" not in clean and b"\n a\n" in clean
     want = {
         "f.txt": ("M", 1, 0),
         "l": ("T", 1, 1),
@@ -854,7 +862,7 @@ def test_a_base_that_moved_past_the_fork_is_read_at_the_merge_base(
 
 # git's commands whose answer .gitattributes can change (diff drivers, binary, renames,
 # merge drivers, the attributes themselves).
-ATTRIBUTE_SENSITIVE = {"diff", "range-diff", "apply", "check-attr", "merge-tree"}
+ATTRIBUTE_SENSITIVE = {"diff-tree", "range-diff", "apply", "check-attr", "merge-tree"}
 
 
 def test_every_attribute_sensitive_git_call_of_a_round_reads_the_merge_base(
