@@ -11,11 +11,12 @@ reports completed owner writes, and prevents slot reuse on unknown completion.
 ## Requirements
 
 Install the matching MORI Python package and native extension from
-[MORI #1074](https://github.com/ROCm/mori/pull/1074) before enabling FABRIC.
+[MORI #1119](https://github.com/ROCm/mori/pull/1119) for this integration.
+It builds on the merged native L1 support from #1074.
 The base IPC connector alone is insufficient. The deployment needs:
 
 - `mori.umbp_l1.NativeL1Memory` and `mori_umbp_l1` with
-  `NATIVE_L1_FABRIC_VERSION=2`, FABRIC export, and the `commit(timeout_ms=...)`
+  `NATIVE_L1_FABRIC_VERSION=3`, FABRIC export, and the `commit(timeout_ms=...)`
   interface;
 - MORI's FABRIC allocator library and a PyTorch version supporting
   `torch.cuda.MemPool` and `torch.cuda.use_mem_pool`;
@@ -24,9 +25,10 @@ The base IPC connector alone is insufficient. The deployment needs:
   static peer. Use MORI's `tools/umbp_l1_fabric_server.py` and its FABRIC copy
   kernel. The gRPC endpoint carries control traffic; KV bytes use FABRIC.
 
-The connector supports DeepSeek-V4.1 with one runner per engine rank and
-attention TP=1. Use data-parallel attention; TP/EP collectives for each model
-replica remain local to its tray. IPC remains the default transport.
+The connector supports DeepSeek-V4.1 and MiniMax-M3/M3.1 at attention TP1.
+For MiniMax PP stage ownership and opt-in canonical PP/DP reuse, see
+[the multipart sharing contract](umbp-pp-dram.md). TP/EP collectives for each
+model replica remain local to its tray. IPC remains the default transport.
 FABRIC requires `device_offset=0`: the workers and their L1 service must use
 the same GPU ordering.
 
@@ -62,7 +64,8 @@ configuration. Local model paths are excluded so identical checkpoints mounted
 at different paths can share. The digest protects against format mismatches;
 it does not compare checkpoint contents or prove weight equality. Operators
 must use compatible model revisions and layer/shard layouts. MORI additionally
-checks per-region block sizes. IPC's existing group behavior is unchanged.
+checks per-region block sizes; canonical mode also checks the complete
+semantic PAGE schema across parts. IPC's existing group behavior is unchanged.
 
 `fetch: false` exports the engine's KV while disabling its own peer fetches.
 `share_ratio` selects the fraction of slots included in the shared index;

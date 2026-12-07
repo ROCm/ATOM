@@ -1,4 +1,4 @@
-# UMBP multipart DRAM pools for MiniMax-M3
+# UMBP multipart HBM/DRAM sharing for MiniMax-M3
 
 MiniMax-M3's paged KV and index cache have no per-request replay state. They
 can use `umbp_pool` without DeepSeek's STATE replay prerequisite. The pool
@@ -15,14 +15,20 @@ This reuses the stateless-backend and model-enablement approach in
   A block becomes readable only after every part covers its write stamp.
 - Final owner progress travels through the existing FIFO metadata channel after
   preceding forwards, including when the pipeline becomes idle.
-- PP size and explicit layer partition participate in the format group. PP
-  and DP objects cannot alias or directly reuse each other's different layouts.
-- Use the multipart DRAM support in [MORI #1119](https://github.com/ROCm/mori/pull/1119)
-  with `UMBP_L1_PEER_SOURCE=0`. Multipart HBM peer sharing remains unsupported.
+- The default `layout: "partitioned"` includes PP size and layer partition in
+  the format group. Opt-in `layout: "canonical"` instead identifies every PAGE
+  by namespace, global layer, field, dimension, dtype and head-major runs. PP
+  and DP can reuse a complete matching logical schema with different parts
+  and allocation offsets. Sharded PAGE regions remain unsupported.
+- Use [MORI #1119](https://github.com/ROCm/mori/pull/1119) with matching FABRIC
+  API v3 and named-layout API v1. `UMBP_L1_PEER_SOURCE=1` enables multipart HBM
+  peer copies; `0` selects DRAM-only sharing. Both use the same canonical
+  fragment order, without payload staging.
 
 Both tray DRAM owners can store either compatible group. Use an explicit group
 that identifies the model revision, and identical KV/index/draft formats and
-partition settings for readers of that group. Each worker uses the same GPU
+logical PAGE schema for readers of that group. Positional layouts also
+require matching partition settings. Each worker uses the same GPU
 ordinal as its local UMBP service. A matching native helper/runtime is required.
 
 Publishing an unchanged, previously published allocation must not revive an
@@ -31,7 +37,33 @@ by a DRAM writer, even if the replacement was later evicted. Publication history
 therefore survives index remapping and is reset on explicit clear or recycling.
 The native read-pin and in-flight-copy protections remain enforced.
 
-## Model validation and its scope
+## Canonical configuration
+
+Set the following extras on both engines, together with their distinct local
+`address`, `node_id` and `namespace`:
+
+```json
+{
+  "transport": "fabric",
+  "layout": "canonical",
+  "group": "same-model-and-draft-revisions",
+  "share_ratio": 1.0,
+  "fetch": true
+}
+```
+
+For P/D, P fetches prefixes while D normally uses `fetch: false` and publishes
+its own completed KV. Use one integrated native L1/Store service per tray.
+An HBM hit must report completed FABRIC bytes with no DRAM load; a DRAM control
+must identify the remote Store owner and actual loaded slots. An HTTP success
+or a prefix metric alone is insufficient evidence.
+
+This is a PAGE mapping between attention-TP1 layouts, not arbitrary tensor
+resharding. The model/hash/KV/index/draft contract must still match. Missing
+PAGE identities or schema differences fail registration. Native completion
+covers every destination part before ATOM may use the copied prefix.
+
+## Deployment dependencies and earlier positional validation
 
 The full-model validation used the supplied M3.1 branch at `d62f6646be97f297117ca1b80c2688fd464b07c7`
 with a local port of this integration, and AITER at `bbd61bd52bdec61dd75355265c9bc31e34c2601a`.
@@ -62,5 +94,5 @@ with a 128-token cap and 1/512 with a 1,024-token cap. The final neutral filler
 is a different synthetic input set; it does not erase those results.
 
 These are bounded correctness checks, not sustained 512-session AgentX,
-universal token determinism, or a performance comparison. PP/DP layout
-conversion and multipart HBM sharing are outside this change.
+universal token determinism, or a performance comparison. These earlier results do not validate the newly added canonical path.
+Canonical HBM/DRAM data checks and final model controls are recorded separately.

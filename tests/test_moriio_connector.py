@@ -1056,7 +1056,7 @@ class WritePathTest(unittest.TestCase):
         # block 7 is never touched.
         self.assertEqual(len(statuses), 4)
         self.assertEqual(
-            sorted((s, l, r) for s, l, r, _ in conn.writes),
+            sorted((size, local, remote) for size, local, remote, _ in conn.writes),
             sorted(
                 [
                     ("L0-01", [16], [8]),
