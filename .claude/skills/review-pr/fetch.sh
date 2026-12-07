@@ -183,7 +183,7 @@ applies_check | tee "$WORK/applies.txt"
 # adds resolved in the merged tree (triage_artifacts).
 triage_artifacts
 
-# Day-old worktrees are finished reviews; drop them. Scoped to this box's scratch base
+# Day-old worktrees are finished reviews; drop them. Scoped to the runner's scratch base
 # (${TMPDIR:-/tmp}) so a user worktree merely named review-pr-* elsewhere is never removed.
 git -C "$PROJECT_ROOT" worktree list --porcelain 2>/dev/null \
   | sed -n "s|^worktree \(${TMPDIR:-/tmp}/review-pr-.*\)\$|\1|p" \
