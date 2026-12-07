@@ -1,4 +1,4 @@
-# Qwen3.6-35B-A3B: `--block-size 128` gives garbage output on ATOM main; without it the recipe's server hangs in warmup (455-CI 2026-12-05)
+# Qwen3.6-35B-A3B: `--block-size 128` without unified attention gives garbage on ATOM main; DP4 at the default block size works (455-CI 2026-12-05, follow-up 2026-12-07)
 
 ## Environment
 - Image: `rocm/fw-bringup-mlperf:gfx1250-atom-ci455-20261205` (digest `sha256:fe8e84f5c6919227a64b24c94e0bd0a685516e90546777fa1ad4f73543e4a36e`), ROCm 10.2; ATOM `main@533f817ed`, aiter `main@e161aeea8`
@@ -61,3 +61,32 @@ GSM8K, 3-shot `local-completions`, flexible-extract / strict-match, one run each
 - Next: find which recipe setting hangs warmup at the default block size (DP attention, fp8 FlyDSL decode, or a variable), and get ROCm/ATOM#2842 (or an equivalent fix) onto main so `--block-size 128` works.
 - The original MLPerf image (`rocm/fw-bringup-mlperf:gfx1250-atom-qwen-20261121`, its official c64 environment and `serve_ep.sh dp`, weights A) gives GSM8K 0.276 / 0.298 with `max_gen_toks=2048`, finishing 1319 questions in 36 s. Its own check is the inline workflow accuracy of the agentic run (gate 0.5586), so it is no GSM8K reference either.
 - At TP4, `--max-model-len 262144` with the default `--max-num-seqs` fails at startup: the per-request state cache (3.93 GB for 512 slots) exceeds the KV budget at `--gpu-memory-utilization 0.90`. The plain TP4 run uses `--max-model-len 32768 --max-num-seqs 64`.
+
+## Follow-up 2026-12-07
+
+What changed in the conclusions above:
+- The ROCm/ATOM#2842 mechanism is not confirmed; the cause of the block-128 garbage is still unknown.
+- The 0.276 / 0.298 of the original image is not a reference: that check called `serve_ep.sh` directly, so it ran without MTP (`SPEC=3` is set by `run_ep.sh`) and without the c64 point's settings.
+- The warmup hang is intermittent, not caused by the default block size.
+
+### What the original recipe runs
+Dry run of the image's whole c64 chain (`official_point.sh 64` → `run_point.sh` → `run_ep.sh` → `serve_ep.sh dp`) without GPU, stopped where `serve_ep.sh` writes `server_cmd.txt` / `server_env.txt`: the command matches the 455-CI recipe except `--kv_cache_dtype fp8_k4v4pt` and `--block-size 128`, and `serve_ep.sh` sets `ATOM_USE_UNIFIED_ATTN=1`. The 455-CI recipe had that switch on 2026-12-04 and dropped it on 2026-12-05 (`d0e2d07a`): main's FP8 KV has per-token scales, which `unified_attention` cannot carry, so with FP8 KV decode must run on FlyDSL paged attention. Of the 130 variables, the others that main reads and the recipe does not set are EP-only (`ATOM_MORI_V2`, `MEGA_DISPATCH_WIRE`, `ATOM_MEGA_STAGE1_FUSED`; the c64 point does not use EP) or the image's own platform settings.
+
+### Three separate problems
+1. **`--block-size 128` without `ATOM_USE_UNIFIED_ATTN`: garbage.** The attention kernels then use 16-token pages, so each 128-token block is split into 8 pages; that path is wrong for this model. It reproduces at TP1, without MTP and without prefix caching. Cause not found. The original recipe does not take this path.
+2. **DP4 + `--block-size 128` + `ATOM_USE_UNIFIED_ATTN=1` (bf16 KV): GPU memory fault.** An idle DP rank's dummy step calls `unified_attention` with zero sequences; the gfx1250 split-rebalance reduce computes the sequence index as −1 and reads `seqused_k[-1]` (fault address `0xfffffffff000`, kernel `reduce_segments_split_rebalance_gluon`). Fixes: [ROCm/ATOM#4275](https://github.com/ROCm/ATOM/pull/4275) (skip the call on an idle rank) and [ROCm/aiter#9359](https://github.com/ROCm/aiter/pull/9359) (return early with no sequence), both open. With #4275: GSM8K 0.8696 / 0.9401.
+3. **DP4 startup sometimes hangs in warmup** (2026-12-05 e15-06, 2026-12-07 e15-07). All ranks wait in `warmup_model` → `_wait_for_pending_copies` → `Event.synchronize`; three ranks run `ncclDevKernel_Generic_32`, the fourth has no active dispatch and its main queue stops at an AMD vendor-specific packet (header `0x1500`) before its NCCL launch. With ROCm/ATOM#3191's DP capture barrier ported, 8 cold starts on e15-07 did not hang, which does not show that it helps. Restart when it happens.
+
+### GSM8K (`max_gen_toks=2048`, weights B, e15-07)
+
+| Server | KV | GSM8K |
+|---|---|---|
+| DP4, default block (the 455-CI recipe since 2026-12-07) | fp8 + ROCm/aiter#9220 | 0.8840 / 0.9431 |
+| the same + ROCm/ATOM#3191 ported | fp8 + ROCm/aiter#9220 | 0.8582 / 0.9363 |
+| DP4, `--block-size 128`, `ATOM_USE_UNIFIED_ATTN=1` + ROCm/ATOM#4275 | bf16 | 0.8696 / 0.9401 |
+
+### Next
+- After ROCm/ATOM#4275 / ROCm/aiter#9359 merge, decide whether 455-CI goes to block 128 with `ATOM_USE_UNIFIED_ATTN=1` (bf16 KV on main) or stays at the default block with FP8 KV.
+- Problem 1: compare a TP1 layer dump at block 16 and block 128.
+- Problem 3: if it recurs, take the same snapshot and report it to the ROCm runtime.
+- Tracked in [wuhuikx/LLM-Booster#909](https://github.com/wuhuikx/LLM-Booster/issues/909).
