@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2024-2025, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2024-2025 ATOM Project Contributors
 
 """
 Scheduling logic for batching prefill and decode requests.
@@ -3293,8 +3294,7 @@ class Scheduler:
                     # Partial reset by design: the KV/claim spans are left
                     # as-is, matching the pre-record code -- not a full
                     # `reset_joint`.
-                    seq.offload_joint.boundary_tokens = 0
-                    seq.offload_joint.boundary_hash = -1
+                    seq.offload_joint.drop_boundary()
                     seq.offload_joint.hbm_hit_tokens = 0
 
             if seq.offload_joint.load_hash != -1:
@@ -3409,10 +3409,12 @@ class Scheduler:
                 # out by the KV write stream they now share a pool with -- and
                 # that is a diagnosis the fork-era split could not make.
                 logger.info(
-                    "joint kv: boundaries=%d (state_hbm=%d state_tier=%d) | %s",
+                    "joint kv: boundaries=%d (state_hbm=%d state_tier=%d "
+                    "state_rebuilt=%d) | %s",
                     chosen,
                     self.block_manager.state_hbm_boundaries,
                     self.block_manager.state_tier_boundaries,
+                    self.block_manager.state_rebuilt_boundaries,
                     " ".join(f"{k}={v}" for k, v in sorted(skips.items())),
                 )
 
@@ -3805,8 +3807,7 @@ class Scheduler:
             seq.num_cached_tokens = 0
             seq.offload_joint.load_hash = -1
             # Partial reset by design: the KV/claim spans are left as-is.
-            seq.offload_joint.boundary_tokens = 0
-            seq.offload_joint.boundary_hash = -1
+            seq.offload_joint.drop_boundary()
             seq.offload_joint.hbm_hit_tokens = 0
             if not disowned:
                 # Cannot back private copies; drop the whole table so the
@@ -3848,7 +3849,8 @@ class Scheduler:
         tracing.prefill_complete(seq)
 
     def _finish_rejected_waiting(self, seq: Sequence, reason: str = "aborted") -> None:
-        """Finish an aborted or unschedulable waiting request.
+        """Finish a waiting request that is aborted, unschedulable or ended by
+        the server (`abort_waiting`).
 
         A preempted request may already have run before this rejection.
         """
@@ -3910,6 +3912,17 @@ class Scheduler:
                 seq.status = SequenceStatus.ABORTED
                 return True
         return False
+
+    def abort_waiting(self, reason: str) -> int:
+        """Finish every waiting request as ``reason``; how many. After
+        `preempt_running` those are every request the scheduler has."""
+        ended = 0
+        while self.waiting:
+            seq = self.waiting.popleft()
+            seq.status = SequenceStatus.ABORTED
+            self._finish_rejected_waiting(seq, reason)
+            ended += 1
+        return ended
 
     def _abort_failed_remote_receive(self, req_id) -> None:
         """End a request whose P/D KV receive failed, as aborted.
@@ -4007,6 +4020,9 @@ class Scheduler:
         # Partial reset by design: the KV/claim spans are left as-is, as the
         # pre-record code did -- not a full `reset_joint`.
         seq.offload_joint.load_hash = -1
+        # The boundary only: a rebuilt state's floor stays until the next
+        # `reset_joint` or deallocate (`OffloadJointRecord.state_floor`), and
+        # decides nothing once the prefill is past it.
         seq.offload_joint.boundary_tokens = 0
         seq.offload_joint.boundary_hash = -1
 
@@ -5690,6 +5706,9 @@ class Scheduler:
         # spec, the one-step lag slot).
         num_placeholder = self.mtp_k + 1
 
+        # Once a step, not once a sequence: the per-sequence f-string below
+        # would be built every step whether or not DEBUG is on.
+        debug = logger.isEnabledFor(logging.DEBUG)
         for seq in self.running:
             error = fwd_output.constraint_errors.get(seq.id)
             if error is not None:
@@ -6070,10 +6089,11 @@ class Scheduler:
                     logger.debug("KV transfer output present in stream output.")
 
                 stream_outputs.append((seq.id, request_output))
-                logger.debug(
-                    f"Scheduler: Created stream output for seq_id={seq.id}, "
-                    f"tokens={new_tokens}, finished={leave_reason is not None}"
-                )
+                if debug:
+                    logger.debug(
+                        f"Scheduler: Created stream output for seq_id={seq.id}, "
+                        f"tokens={new_tokens}, finished={leave_reason is not None}"
+                    )
 
             if leave_reason is not None:
                 # logger.info(
