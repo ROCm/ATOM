@@ -239,6 +239,7 @@ def test_fused_a8w4_attention_matches_dequantized_attention(
         _fork_compress=lambda *args: False,
         project_qkv=lambda q, kv: (q, kv),
         _use_fused_attention=lambda *args: False,
+        _use_norm_rope_a8w4=lambda *args: False,
         qk_norm=lambda q, kv: (q, None, kv),
         _fork_select=lambda *args, **kwargs: None,
         wq_b=lambda q, **kwargs: q.flatten(-2),

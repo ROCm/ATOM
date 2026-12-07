@@ -43,7 +43,7 @@ PLUGIN = ROOT / "atom/plugin/vllm/v41_core_overrides.py"
 # lines stripped. vLLM keeps preparation inside its existing attention break;
 # native TokenGraph's fixed/live placement does not change the copied math.
 CORE_PREPARE_DIGEST = "be867dc7c7620cf8"
-CORE_FORWARD_DIGEST = "f98f61aead2b3da4"
+CORE_FORWARD_DIGEST = "55e5824dc6bc0d95"
 
 
 @pytest.fixture
@@ -89,6 +89,7 @@ def test_plugin_forward_passes_fused_quant_into_capture_break(
             *,
             fused=False,
             fused_a8w4=False,
+            norm_a8w4=False,
         ):
             calls.append(
                 (
@@ -103,6 +104,7 @@ def test_plugin_forward_passes_fused_quant_into_capture_break(
                     hidden_fp8,
                     fused,
                     fused_a8w4,
+                    norm_a8w4,
                 )
             )
 
@@ -134,6 +136,7 @@ def test_plugin_forward_passes_fused_quant_into_capture_break(
     assert call[7] is queries and call[8] is hidden_fp8
     assert call[9] is False
     assert call[10] is False
+    assert call[11] is False
     attention._project_out.assert_called_once_with(
         attn_out, rope, queries.positions if bounded_queries else positions
     )
@@ -175,6 +178,7 @@ def test_plugin_forward_carries_mx_scale_across_the_break_as_bytes(
         "hidden_scale_dtype": torch.float8_e8m0fnu,
         "fused": False,
         "fused_a8w4": False,
+        "norm_a8w4": False,
     }
 
 
@@ -528,8 +532,15 @@ def test_copied_model_and_staging_sources_have_not_drifted(
 @pytest.mark.parametrize("bounded", [False, True])
 @pytest.mark.parametrize("fused_a8w4", [False, True])
 @pytest.mark.parametrize("decode", [False, True])
+@pytest.mark.parametrize("norm_rope", [False, True])
 def test_plugin_fused_forward_owns_both_output_planes(
-    plugin_attention, core_attention, bounded, fused_a8w4, decode, monkeypatch
+    plugin_attention,
+    core_attention,
+    bounded,
+    fused_a8w4,
+    decode,
+    norm_rope,
+    monkeypatch,
 ):
     calls = []
 
@@ -539,6 +550,7 @@ def test_plugin_fused_forward_owns_both_output_planes(
         _fused_output_buffers = core_attention._fused_output_buffers
         wo_a = SimpleNamespace(runs_bf16=False)
         softmax_scale = 0.5
+        _norm_rope_a8w4 = norm_rope
 
         def _atom_v41_attend_block(self, *args, **kwargs):
             calls.append((args, kwargs))
@@ -560,7 +572,7 @@ def test_plugin_fused_forward_owns_both_output_planes(
         plugin_attention._forward.__globals__, "supports_fused_a8w4_attention", probe
     )
     cache, step, rope = (
-        SimpleNamespace(packed=fused_a8w4),
+        SimpleNamespace(packed=fused_a8w4, window_fp8=True),
         SimpleNamespace(decode=decode),
         object(),
     )
@@ -577,6 +589,7 @@ def test_plugin_fused_forward_owns_both_output_planes(
     assert scales.dtype == torch.float8_e8m0fnu
     assert kwargs["fused"] is not fused_a8w4
     assert kwargs["fused_a8w4"] is fused_a8w4
+    assert kwargs["norm_a8w4"] is (fused_a8w4 and norm_rope)
     assert kwargs["attn_out_scale"].dtype == torch.uint8
     assert kwargs["attn_out_scale"].data_ptr() == scales.data_ptr()
     assert args[2].dtype == torch.uint8
@@ -633,6 +646,66 @@ def test_plugin_fused_a8w4_delegates_with_unrotated_q(plugin_attention, monkeypa
     query, *rest = model._attend_fused_a8w4.call_args.args
     assert query.shape == (1, 2, 8, 4) and query.data_ptr() == hidden.data_ptr()
     assert rest == [kv, cache, live, rope, None, out, scales]
+
+
+def test_plugin_norm_rope_a8w4_takes_kv_from_the_norm(plugin_attention, monkeypatch):
+    hidden = torch.empty(1, 2, 32, dtype=torch.bfloat16)
+    kv_pre = torch.empty(1, 2, 4, dtype=torch.bfloat16)
+    qr, qr_scale, kv, window = (object() for _ in range(4))
+    live = SimpleNamespace(requests=(object(),))
+    cache = SimpleNamespace(
+        current_step=live,
+        norm_rope_quant_window=Mock(return_value=(qr, qr_scale, kv, window)),
+    )
+    model = SimpleNamespace(
+        heads=8,
+        head_dim=4,
+        index_stream=None,
+        compress_stream=None,
+        spec=SimpleNamespace(layer_id=3),
+        _fork_compress=Mock(),
+        project_qkv=Mock(return_value=(hidden, kv_pre)),
+        qk_norm=Mock(),
+        _fork_select=Mock(),
+        wq_b=Mock(return_value=hidden),
+        _attend=Mock(),
+        _attend_fused_a8w4=Mock(),
+    )
+    out = torch.empty((2, 1, 32), dtype=torch.float8_e4m3fn)
+    scales = torch.empty((2, 1, 1), dtype=torch.uint8)
+    rope = object()
+    monkeypatch.setitem(
+        plugin_attention._attend_block.__globals__, "join_stream", Mock()
+    )
+    plugin_attention._attend_block(
+        model,
+        out,
+        hidden,
+        None,
+        cache,
+        object(),
+        rope,
+        None,
+        attn_out_scale=scales,
+        fused_a8w4=True,
+        norm_a8w4=True,
+    )
+    cache.norm_rope_quant_window.assert_called_once_with(
+        3, model.qk_norm, hidden, kv_pre, rope, live
+    )
+    model.qk_norm.assert_not_called()
+    model._attend_fused_a8w4.assert_not_called()
+    assert model.wq_b.call_args.args == (qr,)
+    assert model.wq_b.call_args.kwargs == {"x_scale": qr_scale}
+    query, *rest = model._attend.call_args.args
+    assert query.shape == (1, 2, 8, 4) and query.data_ptr() == hidden.data_ptr()
+    assert rest == [cache, live, None, (True, None, kv, window)]
+    assert model._attend.call_args.kwargs == {
+        "rope": rope,
+        "fused": True,
+        "out": out,
+        "out_scale": scales,
+    }
 
 
 @pytest.mark.parametrize("decode", [False, True])

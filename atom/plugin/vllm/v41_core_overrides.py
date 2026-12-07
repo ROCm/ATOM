@@ -559,6 +559,7 @@ def _attend_block(
     *,
     fused=False,
     fused_a8w4=False,
+    norm_a8w4=False,
 ):
     """Everything from the compressor fork to the attention rows, in place.
 
@@ -570,7 +571,9 @@ def _attend_block(
 
     `hidden_scale_dtype` is set when `_forward` passed the scale as a uint8
     view; the scale is viewed back to it here. `fused` explicitly selects
-    MXFP8 output; `fused_a8w4` uses the same buffers for packed A8W4. Both
+    MXFP8 output; `fused_a8w4` uses the same buffers for packed A8W4, and
+    `norm_a8w4` with it takes the KV row from `norm_rope_quant_window` rather
+    than a `rope_quant_window` after the dual RMSNorm. Both
     require `attn_out` and `attn_out_scale`; the latter
     crosses the capture break as uint8. A fused step with no requests zeros
     the data, writes unit scales and returns before launching attention.
@@ -597,6 +600,11 @@ def _attend_block(
         qr, qr_scale, kv, window_kv = cache.norm_rope_quant_window(
             self.spec.layer_id, self.qk_norm, q_lora, kv_pre, rope, step
         )
+    elif norm_a8w4:
+        # The same fold for A8W4: the ASM attention rotates Q itself.
+        qr, qr_scale, kv, window_kv = cache.norm_rope_quant_window(
+            self.spec.layer_id, self.qk_norm, q_lora, kv_pre, rope, step
+        )
     else:
         qr, qr_scale, kv_normed = self.qk_norm(q_lora, kv_pre)
     self._fork_select(hidden, qr, qr_scale, cache, step, rope, compressed=compressed)
@@ -605,9 +613,22 @@ def _attend_block(
     query = self.wq_b(qr, x_scale=qr_scale).unflatten(-1, (self.heads, self.head_dim))
     if fused_a8w4:
         join_stream(self.index_stream, self.compress_stream)
-        self._attend_fused_a8w4(
-            query, kv_normed, cache, step, rope, queries, attn_out, attn_out_scale
-        )
+        if norm_a8w4:
+            self._attend(
+                query,
+                cache,
+                step,
+                queries,
+                (True, None, kv, window_kv),
+                rope=rope,
+                fused=True,
+                out=attn_out,
+                out_scale=attn_out_scale,
+            )
+        else:
+            self._attend_fused_a8w4(
+                query, kv_normed, cache, step, rope, queries, attn_out, attn_out_scale
+            )
         return
     # On the unfused path, one launch for both rotations, KV FP8 bytes and, where a
     # decode allows it, the window write. `window_kv` is what is left for
@@ -737,6 +758,7 @@ def _forward(
             rope,
             q_shape=(leading_shape.numel(), self.heads, self.head_dim),
         )
+    norm_a8w4 = bool(fused_a8w4 and self._norm_rope_a8w4 and cache.window_fp8)
     scale_view_kwargs = {}
     if fused or fused_a8w4:
         attn_out, attn_out_scale = self._fused_output_buffers(
@@ -765,6 +787,7 @@ def _forward(
         hidden_fp8,
         fused=fused,
         fused_a8w4=fused_a8w4,
+        norm_a8w4=norm_a8w4,
         **scale_view_kwargs,
     )
     if fused or fused_a8w4:
