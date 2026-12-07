@@ -535,6 +535,7 @@ EVERY_PRODUCT = (
     "stream-sync",
     "blocking-queue",
     "production-kernel-belongs-in-aiter",
+    "dispatch-and-state",
 )
 BY_PATH = ("env-var-registry", "scheduledbatch-mutation")
 
@@ -564,8 +565,9 @@ BY_PATH = ("env-var-registry", "scheduledbatch-mutation")
 def test_families_no_fact_names_are_asked_of_product_code_by_path(
     tmp_path, path, text, atom_rows, product
 ):
-    """fp8, CUDA graph, aiter, stream, queue and kernel rows of every product file,
-    whatever it imports (atomrl/ too); env-registry and batch rows of atom/'s only."""
+    """fp8, CUDA graph, aiter, stream, queue, kernel and dispatch-and-state rows of
+    every product file, whatever it imports (atomrl/ too); env-registry and batch rows
+    of atom/'s only."""
     got = facts_of(tmp_path, {path: "a = 1\n"}, {path: text})["families"]
     assert {f: f in got for f in BY_PATH} == {f: atom_rows for f in BY_PATH}
     assert {f: f in got for f in EVERY_PRODUCT} == {f: product for f in EVERY_PRODUCT}
