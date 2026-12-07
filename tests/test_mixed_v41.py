@@ -4,6 +4,7 @@
 
 """Native CSA2 mixed extends, including publication of two independent query layouts."""
 
+from contextlib import nullcontext
 from types import SimpleNamespace
 
 import numpy as np
@@ -14,7 +15,12 @@ from aiter_stub import atom_without_aiter
 from atom.model_engine.sequence import BlockTable
 from atom.model_ops.attentions.pool_layout.v41_pool_geometry import V41PoolGeometry
 from atom.utils.h2d import PublicationOwner
-from tests.attentions.deepseek_v41.helpers import metadata_buffers, stage_query_layout
+from tests.attentions.deepseek_v41.helpers import (
+    PagedRequest,
+    metadata_buffers,
+    prepare_step,
+    stage_query_layout,
+)
 
 
 @pytest.fixture
@@ -114,6 +120,39 @@ def test_private_profile_state_and_release(builder, monkeypatch, fail):
     except RuntimeError as exc:
         assert fail and str(exc) == "failed probe"
     assert builder.cache is None
+
+
+@pytest.mark.parametrize("fail", [False, True])
+def test_profile_releases_arena_held_by_engram_overlap(builder, monkeypatch, fail):
+    from torch.multiprocessing.reductions import StorageWeakRef
+
+    from atom.model_ops.engram.device.staging import EngramStaging
+
+    overlap = EngramStaging.__new__(EngramStaging)
+    overlap.host = SimpleNamespace(max_num_tokens=1, buffers={})
+    overlap.collective = None
+    builder.engram = SimpleNamespace(host=SimpleNamespace(overlap=overlap))
+    step = prepare_step([PagedRequest(0, 0, 0, 1, 0, (0,))], "cpu")
+    synchronized = []
+
+    def synchronize():
+        assert overlap.step.cursor is builder.cache.cursor
+        synchronized.append(StorageWeakRef(overlap.step.cursor.untyped_storage()))
+
+    monkeypatch.setattr(torch.cuda, "synchronize", synchronize)
+    outcome = (
+        pytest.raises(RuntimeError, match="failed probe") if fail else nullcontext()
+    )
+    with outcome, builder.temporary_profile_cache(5):
+        arena = StorageWeakRef(builder.cache.backing.untyped_storage())
+        overlap.prepare(
+            builder._engram_step(step, builder.cache, torch.tensor([1]), False), 1
+        )
+        if fail:
+            raise RuntimeError("failed probe")
+    assert synchronized == [arena]
+    assert arena.expired()
+    assert overlap.step is None
 
 
 @pytest.mark.parametrize("local", ["mixed", "decode", "idle"])
