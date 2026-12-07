@@ -201,7 +201,6 @@ def ldb_g(row, srow, ks, l):
             hx.gload(srow + i64(ks * 4), I32))
 
 
-X4LO, X4LS = 220000 + 8192, 250720 + 2048   # (ugbq) the f0 row's MXFP4 row (2560 B) + codes (160 B), in the dead X8LO row's span
 X8LO, X8LS = 220000, 250720   # (fx-v3) = mhc_v2.X8LO / X8LS: the CTA's own x8 [TR][5120] + codes [TR][160] in LDS
 
 
@@ -528,44 +527,31 @@ UG1_KB = 8       # K steps in flight a wave (v2 tile UG)
 
 
 @ASTRewriter.transform
-def ldp_q(x4row, s4row, pi, l):
-    """(ugbq) the x4 plane's K-step pair pi (128 B of the row = 2 K steps): both steps' B operands (8 dwords + pad) + B codes."""
-    p = x4row + i64(pi) * i64(128) + i64((l // 16) * 16)
-    parts = [hx.gload(p + i64(cc * 32), I32, 4) for cc in range(4)]
-    z = I32(0)
-    v0 = fx.Vector.from_elements([parts[cc][e] for cc in range(2) for e in range(4)] + [z] * 8, I32)
-    v1 = fx.Vector.from_elements([parts[cc][e] for cc in range(2, 4) for e in range(4)] + [z] * 8, I32)
-    return (v0, v1, hx.gload(s4row + i64(pi) * i64(8), I32), hx.gload(s4row + i64(pi) * i64(8) + i64(4), I32))
-
-
 def ug_body1(c, pk, wb, sb, tile):
-    """(ugbq) One 16-row tile of the group at wb / sb, all 40 K steps, A as before (VGPR ring), B the picks' MXFP4 x4 rows in pair slots (4 = 8 steps in flight)."""
+    """One 16-row tile (8 gate + 8 up rows) of the group whose first tile is at wb / sb, all 40 K steps in this wave, a
+    ring of UG1_KB K steps in flight (A: the tile's contiguous K stream; B: the picks' MXFP8 rows)."""
     l = c["l"]
     lo = lane_offs(l, True)
     row = prow(pk, c["NP"], c["topk"])
-    TRq = c["NP"] // c["topk"]
-    x4row = c["x8"] + i64(TRq * H) + i64(row) * i64(H // 2)
-    s4row = c["xs"] + i64(TRq * (H // 32)) + i64(row) * (H // 32)
+    xrow = c["x8"] + i64(row) * H
+    srow = c["xs"] + i64(row) * (H // 32)
     KB = UG1_KB
-    NP2 = KB // 2
     ra, rb = [], []
     for kk in range_constexpr(KB):
         ra.append(lda(*ug_unit(wb, sb, kk, tile), lo))
-    for q in range_constexpr(NP2):
-        rb.append(ldp_q(x4row, s4row, q, l))
+        rb.append(ldb_x(c, row, kk, l))
     sched_barrier()
     acc = fx.Vector.filled(8, 0.0, F32)
     nsteps = I32(40)
     for j in range(nsteps // KB - 1):
         for kk in range_constexpr(KB):
             ks = j * KB + kk
-            acc = wmma_f44(avec(ra[kk]), ra[kk][2], rb[kk // 2][kk % 2], rb[kk // 2][2 + kk % 2], acc)
+            acc = wmma_fp4(avec(ra[kk]), ra[kk][2], rb[kk][0], rb[kk][1], acc)
             ra = ra[:kk] + [lda(*ug_unit(wb, sb, ks + KB, tile), lo)] + ra[kk + 1:]
-            if fx.const_expr(kk % 2 == 1):
-                rb = rb[:kk // 2] + [ldp_q(x4row, s4row, j * NP2 + kk // 2 + NP2, l)] + rb[kk // 2 + 1:]
+            rb = rb[:kk] + [ldb_x(c, row, ks + KB, l)] + rb[kk + 1:]
             sched_barrier()
     for kk in range_constexpr(KB):
-        acc = wmma_f44(avec(ra[kk]), ra[kk][2], rb[kk // 2][kk % 2], rb[kk // 2][2 + kk % 2], acc)
+        acc = wmma_fp4(avec(ra[kk]), ra[kk][2], rb[kk][0], rb[kk][1], acc)
     return acc
 
 
@@ -633,89 +619,66 @@ def ugt_base(wv):
     return (wv < UGT_N1).select(UGT_R1 + wv * UGT_WB, (wv < 3).select(UGT_RX + (wv - UGT_N1) * UGT_WB, (wv < 5).select(UGT_R2 + (wv - 3) * UGT_WB, UGT_R3 + (wv - 5) * UGT_WB)))
 
 
-def wmma_f44(a, sa, b, sb, c):
-    """(ugbh) A and B FP4, 8 dwords each used (of 16)."""
-    r = rocdl.wmma_scale_f32_16x16x128_f8f6f4(hx.vty(8, F32.ir_type), hx._v(a), hx._v(b), hx._v(c), hx._v(I32(sa)),
-                                              hx._v(I32(sb)), fmtA=4, fmtB=4)
-    return fx.Vector(r, (8,), F32)
-
-
-UGH_NS = 8
-UGH_REAL = 1
-
-
-def UGH_TR(c):
-    return c["NP"] // c["topk"]
-
-
-def _ugh_plan(NSEG, U, NB):
-    NL = U
-    while NL < NSEG - U or NL + NB < NSEG:
-        NL += U
-    return NL, max(0, NL + NB - NSEG)
-
-
 @ASTRewriter.transform
 def ug_body1t(c, pk, wb, sb, tile):
-    """(ugbh) see mkugbh.py"""
+    """ug_body1 (one 16-row tile, all 40 K steps, B the picks' x8 rows UG1_KB steps ahead in VGPRs) with A's weights --
+    the tile's 40 KB K stream -- moved by TDM into this wave's LDS ring (ugt_base), each lane's operand read back from
+    LDS; A's scale codes a b32 each step in the B ring. The same WMMA operands, the same K order (bit for bit). As
+    ug_body1: a runtime loop over 8 K steps (the ring slots static) while B is refilled, then the last 8 steps. A loop
+    segment past the stream issues a dummy (64 B of scale codes, L2-hot, into the ring slot it frees) instead, so every
+    wait in the loop is the same count."""
     l = c["l"]
     wv = hx.wave_s()
     lo = lane_offs(l, True)
     r = l % 16
     low = ((l // 16) * 16 + (r < 8).select(2 * r, 2 * r - 15)) * 16
     row = prow(pk, c["NP"], c["topk"])
-    NS, S, NB, SEG = UGH_NS, UGT_S, UGT_NB, UGT_SEG
+    KB, S, NB, SEG = UG1_KB, UGT_S, UGT_NB, UGT_SEG
     NSEG = 40 // S
-    PPS = S // 2
-    U = NS // PPS
-    assert NS % PPS == 0 and S % 2 == 0
-    NL, ND = _ugh_plan(NSEG, U, NB)
-    assert NL + NB >= NSEG
+    U = KB // S                          # segments a loop pass (8 K steps)
+    NL = NSEG - U                        # segments in the loop; the last U drain
+    ND = max(0, NL + NB - NSEG)          # dummies (loop segments whose seg + NB is past the stream)
+    assert NL + NB >= NSEG and NL % U == 0 and KB % S == 0
     base = c["sm"] + ugt_base(wv)
     wt = wb + i64(tile * W13_TS)
     stt = sb + i64((tile // 2) * W13_KC + (tile % 2) * 64)
     g1w = tdm_g1(S * 256, 1)
     g1d = tdm_g1(16, 1)
-    row8 = c["x8"] + i64(UGH_TR(c) * H) + i64(row) * i64(H // 2) + i64((l // 16) * 16)
-    srow = c["xs"] + i64(UGH_TR(c) * (H // 32)) + i64(row) * (H // 32)
-    zz = I32(0)
 
-    def ldp(pi):
-        p = row8 + i64(pi) * i64(128)
-        parts = [hx.gload(p + i64(cc * 32), I32, 4) for cc in range(4)]
-        v0 = fx.Vector.from_elements([parts[cc][e] for cc in range(2) for e in range(4)] + [zz] * 8, I32)
-        v1 = fx.Vector.from_elements([parts[cc][e] for cc in range(2, 4) for e in range(4)] + [zz] * 8, I32)
-        return (v0, v1, hx.gload(srow + i64(pi) * i64(8), I32), hx.gload(srow + i64(pi) * i64(8) + i64(4), I32),
-                hx.gload(stt + i64(pi) * i64(256) + lo[1], I32, nt=True), hx.gload(stt + i64(pi) * i64(256) + i64(128) + lo[1], I32, nt=True))
+    def ldb(ks):
+        return ldb_x(c, row, ks, l) + (hx.gload(stt + i64(ks * 128) + lo[1], I32, nt=True),)
+
+    def step(bb, k, rb, acc, kk):
+        pa = bb + k * 1024 + low
+        a0 = hx.lload(pa, I32, 4, align=16)
+        a1 = hx.lload(pa + 512, I32, 4, align=16)
+        return wmma_fp4(avec((a0, a1)), rb[kk][2], rb[kk][0], rb[kk][1], acc)
 
     def lda_l(bb, k):
         pa = bb + k * 1024 + low
         return (hx.lload(pa, I32, 4, align=16), hx.lload(pa + 512, I32, 4, align=16))
 
-    def wm(pre, slot, h, acc):
-        return wmma_f44(avec(pre), slot[4 + h], slot[h], slot[2 + h], acc)
-
     for q in range_constexpr(NB):
         tdm_ld(base + q * SEG, wt + i64(q * S * 1024), g1w)
     rb = []
-    for kk in range_constexpr(NS):
-        rb.append(ldp(kk))
+    for kk in range_constexpr(KB):
+        rb.append(ldb(kk))
         cbar()
     acc = fx.Vector.filled(8, 0.0, F32)
     for it in range(I32(NL // U)):
         for q in range_constexpr(U):
             seg = it * U + q
-            bb = base + (seg % NB) * SEG
+            buf = seg % NB
+            bb = base + buf * SEG
             tdm_wait(NB - 1)
             pre = [lda_l(bb, 0)]
             for k in range_constexpr(S):
-                kk = q * PPS + k // 2
+                kk = q * S + k
                 if fx.const_expr(k + 1 < S):
                     pre.append(lda_l(bb, k + 1))
                     sched_barrier()
-                acc = wm(pre[k], rb[kk], k % 2, acc)
-                if fx.const_expr(k % 2 == 1):
-                    rb = rb[:kk] + [ldp(fx.min(seg * PPS + (k // 2) + NS, I32(19)))] + rb[kk + 1:]
+                acc = wmma_fp4(avec(pre[k]), rb[kk][2], rb[kk][0], rb[kk][1], acc)
+                rb = rb[:kk] + [ldb(seg * S + k + KB)] + rb[kk + 1:]
                 cbar()
                 sched_barrier()
             llvm.inline_asm(None, [], "s_wait_dscnt 0x0", "~{memory}", has_side_effects=True)
@@ -731,8 +694,8 @@ def ug_body1t(c, pk, wb, sb, tile):
             if fx.const_expr(k + 1 < S):
                 pre.append(lda_l(bb, k + 1))
                 sched_barrier()
-            kk = (seg * PPS + k // 2) % NS
-            acc = wm(pre[k], rb[kk], k % 2, acc)
+            kk = (seg * S + k) % KB
+            acc = wmma_fp4(avec(pre[k]), rb[kk][2], rb[kk][0], rb[kk][1], acc)
             sched_barrier()
     return acc
 
@@ -1206,12 +1169,6 @@ def f0_row(c, r):
         hx.lstore(sm + X8LO + t * 32, fx.Vector.from_elements(words[:4], I32), align=16)
         hx.lstore(sm + X8LO + t * 32 + 16, fx.Vector.from_elements(words[4:], I32), align=16)
         hx.lstore(sm + X8LS + t, code.to(fx.Int8))
-        c4 = ((fx.max(am, F32(6.0 * 2.0 ** -126)) * F32(1.0 / 6.0)).bitcast(I32) + I32(0x7FFFFF)) >> 23
-        w4 = []
-        for h4 in range_constexpr(4):
-            w4.append(rocdl.cvt_scalef32_pk8_fp4_f32(I32.ir_type, hx._v(fx.Vector.from_elements(vals[8 * h4:8 * h4 + 8], F32)), hx._v((c4 << 23).bitcast(F32))))
-        hx.lstore(sm + X4LO + t * 16, fx.Vector.from_elements([I32(x) for x in w4], I32), align=16)
-        hx.lstore(sm + X4LS + t, c4.to(fx.Int8))
     hx.bar()
 
 
@@ -1638,11 +1595,6 @@ def x8_pub(c, r, lr=0):
         hx.stx_dev(c["x8"] + i64(r * H + t * 32 + 16), v1)
     if t < 40:   # the 160 codes as 40 words
         hx.stx_dev(c["xs"] + i64(r * (H // 32) + t * 4), hx.lload(c["sm"] + X8LS + lr * (H // 32) + t * 4, I32))
-    TRq = c["NP"] // c["topk"]
-    if t < 160:   # (ugbq) the MXFP4 row -> fx8 + TR * H + r * H / 2, its codes -> fxs + TR * H / 32 + r * H / 32
-        hx.stx_dev(c["x8"] + i64(TRq * H + r * (H // 2) + t * 16), hx.lload(c["sm"] + X4LO + t * 16, I32, 4, align=16))
-    if t < 40:
-        hx.stx_dev(c["xs"] + i64(TRq * (H // 32) + r * (H // 32) + t * 4), hx.lload(c["sm"] + X4LS + t * 4, I32))
     hx.wait_storecnt0()
     hx.bar()
     if t == 0:
