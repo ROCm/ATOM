@@ -16,14 +16,17 @@ set -uo pipefail
 S="$1"; T=$(mktemp -d)
 g() { git -C "$1" -c user.name=t -c user.email=t@t "${@:2}"; }
 O="$T/origin"; mkdir -p "$O"; g "$O" init -q -b main
-echo base > "$O/a.txt"; g "$O" add -A; g "$O" commit -q -m base; BASE=$(g "$O" rev-parse HEAD)
+echo base > "$O/a.txt"; g "$O" add -A; g "$O" commit -q -m base; FORK=$(g "$O" rev-parse HEAD)
 g "$O" checkout -q -b pr
 LINES=20500
 seq 1 "$LINES" > "$O/big.txt"; g "$O" add -A; g "$O" commit -q -m big; HEAD=$(g "$O" rev-parse HEAD)
 # The PR was force-pushed after its metadata was read: its ref names a commit that does
 # not hold the metadata's head, which is fetched by its sha (as GitHub serves one).
-g "$O" checkout -q -b pushed "$BASE"; echo later > "$O/c.txt"; g "$O" add -A; g "$O" commit -q -m later
+g "$O" checkout -q -b pushed "$FORK"; echo later > "$O/c.txt"; g "$O" add -A; g "$O" commit -q -m later
 g "$O" update-ref refs/pull/1/head "$(g "$O" rev-parse HEAD)"; g "$O" checkout -q main
+# The base branch moved on past the fork: its tip (the metadata's baseRefOid) is not the
+# merge base, and a diff from the tip would carry main's own change, reversed.
+echo moved > "$O/a.txt"; g "$O" commit -q -am moved; BASE=$(g "$O" rev-parse HEAD)
 g "$O" branch -q -D pr pushed; g "$O" config uploadpack.allowAnySHA1InWant true
 P="$T/repo"; git clone -q --no-local "$O" "$P"; mkdir -p "$P/.claude/skills"
 ln -s "$S" "$P/.claude/skills/review-pr"
@@ -69,7 +72,7 @@ check "a PR over GitHub's 20000-line diff cap is fetched, and the fetch goes on"
 [ "$rc" -eq 0 ] || sed 's/^/    /' "$T/out"
 check "its pr.diff is git's, every line of it" "$(grep -c '^+[0-9]' "$W/pr.diff" 2>/dev/null)" "$LINES"
 check "the same bytes as git's diff from the merge base to the head" \
-  "$(cmp -s "$W/pr.diff" <(git -C "$P" diff --no-ext-diff --no-textconv --diff-algorithm=myers -M --binary "$BASE" "$HEAD") && echo same || echo differs)" "same"
+  "$(cmp -s "$W/pr.diff" <(git -C "$P" diff --no-ext-diff --no-textconv --diff-algorithm=myers -M --binary "$FORK" "$HEAD") && echo same || echo differs)" "same"
 check "gh was asked for no diff, nor anything else it does not answer" \
   "$(cat "$T/refused" 2>/dev/null)" ""
 check "the run's facts were recorded from it" "$([ -s "$W/scope.json" ] && echo yes || echo no)" "yes"
