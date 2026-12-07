@@ -85,6 +85,13 @@ lm_eval \
   --output_path ./gsm8k-m31-tp4 2>&1 | tee gsm8k-m31-tp4.log
 ```
 
+Measured with the server command above on 4x MI355X (ATOM main `fce1aa5f3`,
+image `rocm/atom-dev:nightly_202612061623`), 1319 questions:
+
+| flexible-extract | strict-match | DSpark acceptance | Tokens per forward |
+|---:|---:|---:|---:|
+| 0.9553 ± 0.0057 | 0.9121 ± 0.0078 | 52.50% | 4.67 |
+
 M3.1 usually states its final answer as `\boxed{\$70{,}000}` or
 `**Answer: 12 years**` instead of M3's `#### 70000`, which lm-eval's regex
 extractors partly misread (hence a lower `strict-match`). To re-score from the
