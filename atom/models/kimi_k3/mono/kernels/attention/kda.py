@@ -1545,8 +1545,8 @@ def head_flush_readers(c, k, req, h):
     """A head split over parts (``head_parts``): on a ReplaySSM flush the
     first part rewrites the head's k / g records, so it waits until the
     others have staged them (their ``readers_done``). Off a flush no part
-    waits (the conv state waits for the norm, ``head_conv_state_late``). A
-    ReplaySSM build's only (``kda_head_recur``)."""
+    waits (the conv state waits for the norm, ``head_conv_state_late``).
+    Called for ReplaySSM builds only (``kda_head_recur``)."""
     tid = c["tid"]
     if k["flush"]:
         r = k["m0"] // head_chunks(c)

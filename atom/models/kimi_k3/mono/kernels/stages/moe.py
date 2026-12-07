@@ -13,7 +13,8 @@ lnorm and the final reduce run a token group at a time (``group_view``). The ori
 router and the latent down projection on every rank; here each rank computes
 its eighth and the rows are all-gathered over the peer buffer.
 
-    early (CTAs 0 .. 130, one task each, x from the input row; weights first):
+    early (CTAs 0 .. 130, one task each, x the row AttnRes publishes (XRDY);
+    weights first):
       router  (7 x 16 rows of this rank's 112 experts, 4 K parts): fp32
               partial logits -> every rank's RLOGP
       latent  (28 x 16 rows of this rank's 448): bf16, quantized once a
