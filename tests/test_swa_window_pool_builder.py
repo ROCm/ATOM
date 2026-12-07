@@ -330,6 +330,19 @@ def test_a_builder_subclass_is_not_the_dense_builder():
     assert "not the dense builder" in builder._swa_pool_decision()[1]
 
 
+def test_the_unified_attention_builder_admits_the_pool():
+    from atom.model_ops.attentions.triton_mha import TritonMHAMetadataBuilder
+
+    builder = object.__new__(TritonMHAMetadataBuilder)
+    builder.__dict__.update(_builder(_gpt_oss()).__dict__)
+    assert builder._swa_pool_decision()[1] is None
+    # a subclass of it that does not say so is still declined
+    sub = type("Sub", (TritonMHAMetadataBuilder,), {})
+    builder = object.__new__(sub)
+    builder.__dict__.update(_builder(_gpt_oss()).__dict__)
+    assert "not the dense builder" in builder._swa_pool_decision()[1]
+
+
 def test_the_decision_is_logged_once_for_a_model_with_sliding_layers(caplog):
     caplog.set_level("INFO", logger="atom")
     builder = _builder(_gpt_oss(), kv_transfer_config={"kv_connector": "x"})

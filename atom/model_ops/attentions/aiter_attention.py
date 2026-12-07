@@ -269,6 +269,12 @@ class AiterAttentionMetadataBuilder(CommonAttentionBuilder):
     # this one outright would size the pool at one block and index it at
     # another the day the two stop agreeing.
     BACKEND: ClassVar[type[AiterBackend]] = AiterBackend
+    # This builder builds the SWA window pool's tables, which any impl that
+    # follows them reads. A builder admits the pool by setting this in its own
+    # class body: `_plan_swa_pool` looks it up there, not by inheritance, so a
+    # subclass that keeps state or tables of its own (GDN, ...) stays on the
+    # single pool until it says otherwise.
+    admits_swa_window_pool: ClassVar[bool] = True
     BLOCK_TABLE_EXTENDER: ClassVar[list[list[int]]] = [[]]
     # SWA window pool (model_engine/swa_window_pool.py): `(window tokens, why
     # not)`, settled on first use because it reads the built layers. The
@@ -555,7 +561,7 @@ class AiterAttentionMetadataBuilder(CommonAttentionBuilder):
             refusal
             or (
                 f"{type(self).__name__} is not the dense builder"
-                if type(self) is not AiterAttentionMetadataBuilder
+                if not type(self).__dict__.get("admits_swa_window_pool", False)
                 else None
             )
             or swa_pool_refusal(runner.config)
