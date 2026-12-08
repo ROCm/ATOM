@@ -2688,9 +2688,10 @@ impl PDRouter {
         Self::send(request, worker, policy, headers).await
     }
 
-    /// Sends an ATOM prefill. Under idx2idx the prefill rank follows the decode
-    /// rank, so a failed prefill also releases the decode binding; otherwise
-    /// every retry maps back to the same prefill rank.
+    /// Sends a relay's prefill leg (ATOM, vLLM MoRI-IO READ). Under ATOM's
+    /// idx2idx rank mapping the prefill rank follows the decode rank, so a
+    /// failed prefill also releases the decode binding; otherwise every retry
+    /// maps back to the same prefill rank.
     async fn send_prefill(
         &self,
         request: reqwest::RequestBuilder,
