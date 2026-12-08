@@ -533,7 +533,7 @@ class DSparkProposer(Drafter):
             draft_atom_config,
             layer_offset=self.config.hf_config.num_hidden_layers,
         )
-        from atom.spec_decode.draft_kv import DraftRingKvBuilder, draft_kv_builder
+        from atom.spec_decode.draft_kv import draft_kv_builder
 
         # Whether this draft needs a pool of its own is decided by its attention
         # family (`selector.DRAFT_POOL_FAMILIES`) -- a draft whose rows are the
@@ -543,12 +543,26 @@ class DSparkProposer(Drafter):
         builder = draft_kv_builder(self.runner, draft_hf, model)
         if builder is not None:
             self.runner.draft_kv_builder = builder
+        self._bind_kv_writers(builder, model)
+        return model
+
+    def _bind_kv_writers(self, builder, model) -> None:
+        """Where the draft's context rows and block go, decided once by its KV
+        builder: the KDA-slot window ring (`DraftRingKvBuilder`), a window kept
+        as the draft's own state (`DraftWindowStateBuilder`), or slots of a
+        pool (the class defaults)."""
+        from atom.spec_decode.draft_kv import DraftRingKvBuilder
+        from atom.spec_decode.draft_window_state import DraftWindowStateBuilder
+
         if isinstance(builder, DraftRingKvBuilder):
             # The window ring writes and reads the requests' rings, not slots.
             self._ring_kv = builder
             self._write_context = partial(builder.write_context, model)
             self._block_tail = self._ring_block_tail
-        return model
+        elif isinstance(builder, DraftWindowStateBuilder):
+            # Its context rows go to the ring's slots; the block reads the
+            # ring's table through `_block_tables` like a pool's.
+            self._write_context = self._write_window_state_context
 
     @property
     def draft_tokens_per_seq(self) -> int:
@@ -840,19 +854,28 @@ class DSparkProposer(Drafter):
             return
         self._write_context(taps, positions, kw, forward_context, n)
 
+    def _write_window_state_context(
+        self, taps, positions, kw, forward_context, n
+    ) -> None:
+        """`compute_draft_kv`'s write for a draft window kept as per-request
+        state (`DraftWindowStateBuilder`): its rows go to the ring's slots,
+        which the builder staged (`draft_ring_slots`)."""
+        num_rows = positions.shape[0]
+        slot_mapping = self.runner.forward_vars["draft_ring_slots"].gpu[:num_rows]
+        scheduled_bs = forward_context.context.scheduled_bs
+        with record_function(f"draft_kv[bs={scheduled_bs} tok={min(n, num_rows)}]"):
+            self.model.write_context_kv(taps, positions, slot_mapping, **kw)
+
     def _write_pooled_context(self, taps, positions, kw, forward_context, n) -> None:
         """`compute_draft_kv`'s write for a draft whose context rows go to slots
-        of a pool: a draft window kept as per-request state (#3903), the draft's
-        own pages, or the target's. The window ring's writer replaces this at
-        load (`_build_draft_model`, `DraftRingKvBuilder.write_context`)."""
+        of a pool: the draft's own pages, or the target's. A draft window's
+        writer replaces this at load (`_build_draft_model`):
+        `_write_window_state_context` for a ring kept as the draft's own state,
+        `DraftRingKvBuilder.write_context` for the KDA-slot ring."""
         scheduled_bs = forward_context.context.scheduled_bs
         num_rows = positions.shape[0]
         spec = self.model.kv_pool_spec
-        ring_slots = self.runner.forward_vars.get("draft_ring_slots")
-        if ring_slots is not None:
-            # A draft window kept as per-request state: its rows go to the ring.
-            slot_mapping = ring_slots.gpu[:num_rows]
-        elif spec is not None and spec.needs_own_ctx_slots(self.config):
+        if spec is not None and spec.needs_own_ctx_slots(self.config):
             ctx_slots = self.runner.forward_vars.get("draft_ctx_slots")
             if ctx_slots is None:
                 raise RuntimeError(

@@ -68,10 +68,6 @@ from atom.spec_decode.draft_window import DraftWindow
 RING_HOST_MODEL_TYPES = ("kimi_linear",)
 
 
-def _cdiv(a: int, b: int) -> int:
-    return -(-a // b)
-
-
 @dataclass(frozen=True)
 class DSparkWindowRing:
     """One deployment's ring, per rank: `draft_window` its geometry, with one

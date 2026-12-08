@@ -483,6 +483,35 @@ def test_entry_views_stream_the_planes_in_checkpoint_order():
     assert int(t["dspark_ring_tag_store"][-1]) == -1
 
 
+def test_the_kimi_builders_entry_views_follow_its_checkpoint_planes():
+    """The builder's `state_entry_views` (what the offload tier gathers and
+    scatters) walks `_checkpoint_plane_tensors` (what a PAGE image stores) in
+    the same order, KDA planes first, then the ring's."""
+    from aiter_stub import atom_without_aiter
+
+    m = _ring_mod()
+    ring = _ring(window=10, k=3, page=4, kv_heads=2, head_dim=3, layers=2)
+    planner = m.WindowRingPlanner(ring)
+    with atom_without_aiter() as load:
+        K3 = load("atom.model_ops.attentions.kimi_mla_gdn_attn")
+        b = object.__new__(K3.KimiAiterMLAGDNMetadataBuilder)
+    t = planner.allocate(3, "cpu")
+    b.model_runner = types.SimpleNamespace(
+        mamba_k_cache=torch.randn(4, 3, 5),
+        mamba_v_cache=torch.randn(4, 3, 2, 2),
+        **t,
+    )
+    b.window_ring, b.ring_planner = ring, planner
+    b._kpool_tail_plane_shape = lambda: None
+    planes = b._checkpoint_plane_tensors()
+    assert planes[-2:] == [t["dspark_ring_kv"], t["dspark_ring_tag"]]
+    views = b.state_entry_views(2)
+    want = [p[layer, 2:3] for p in planes for layer in range(p.shape[0])]
+    assert [(v.data_ptr(), v.shape) for v in views] == [
+        (w.data_ptr(), w.shape) for w in want
+    ]
+
+
 def test_copy_slots_moves_a_slots_ring_and_tags_only():
     m = _ring_mod()
     ring = _ring(window=10, k=3, page=4, layers=2)
@@ -593,7 +622,6 @@ def test_ring_read_matches_the_window_mask(kv_dtype, T):
         layers=1,
         kv_heads=hkv,
         head_dim=d,
-        window=W,
         draft_window=_window(W, T, 64),
         kv_dtype=torch.bfloat16,
     )
@@ -678,7 +706,6 @@ def test_the_cache_store_lands_each_row_at_its_ring_slot():
         layers=2,
         kv_heads=2,
         head_dim=64,
-        window=2048,
         draft_window=_window(2048, 4, 64),
         kv_dtype=torch.bfloat16,
     )

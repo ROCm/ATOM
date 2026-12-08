@@ -90,6 +90,8 @@ def test_a_draft_window_kept_as_state_writes_the_context_at_its_ring_slots(
     )
     ring = SimpleNamespace(gpu=torch.arange(100, 108))
     p.runner = SimpleNamespace(forward_vars={"draft_ring_slots": ring})
+    # What `_build_draft_model` binds for a `DraftWindowStateBuilder`.
+    p._write_context = p._write_window_state_context
     p.compute_draft_kv(torch.arange(6), torch.zeros(6, 4), None)
     [written] = slots
     assert written.tolist() == list(range(100, 106))
@@ -111,3 +113,31 @@ def test_the_anchors_are_the_next_ids_on_every_step(
     staged = proposer._stage_anchors(proposer.block, 2, ids, positions, rows)
     assert staged["anchor_ids"].tolist() == [7, 9]
     assert staged["anchor_positions"].tolist() == [5, 11]
+
+
+def test_the_context_writer_and_block_tail_are_bound_once_by_the_kv_builder(
+    proposer_module,
+):
+    """`_bind_kv_writers`: a pool's slots by default, the window state ring's
+    slots for a `DraftWindowStateBuilder`, the KDA-slot ring's own writer and
+    block tail for a `DraftRingKvBuilder`; nothing chosen per step."""
+    from atom.spec_decode.draft_kv import DraftKvBuilder, DraftRingKvBuilder
+    from atom.spec_decode.draft_window_state import DraftWindowStateBuilder
+
+    cls = proposer_module.DSparkProposer
+    model = SimpleNamespace()
+    for builder in (None, DraftKvBuilder.__new__(DraftKvBuilder)):
+        p = cls.__new__(cls)
+        p._bind_kv_writers(builder, model)
+        assert p._write_context.__func__ is cls._write_pooled_context
+        assert p._block_tail.__func__ is cls._pooled_block_tail
+    p = cls.__new__(cls)
+    p._bind_kv_writers(DraftWindowStateBuilder.__new__(DraftWindowStateBuilder), model)
+    assert p._write_context.__func__ is cls._write_window_state_context
+    assert p._block_tail.__func__ is cls._pooled_block_tail
+    ring = DraftRingKvBuilder.__new__(DraftRingKvBuilder)
+    p = cls.__new__(cls)
+    p._bind_kv_writers(ring, model)
+    assert p._write_context.func.__func__ is DraftRingKvBuilder.write_context
+    assert p._write_context.args == (model,) and p._ring_kv is ring
+    assert p._block_tail.__func__ is cls._ring_block_tail
