@@ -4201,6 +4201,20 @@ class Config:
         # shared_experts() and how many experts it routes over (129 / top-5 vs
         # 128 / top-4), so it changes the compiled graph the same way.
         factors.append(bool(envs.ATOM_FUSE_MXFP8_SHARED_INTO_MXFP4))
+        # Kimi-K3's decode fusions are read when the layers are built.
+        # ATOM_KIMI_ATTN_RES_GROUP_QUANT makes an AttnRes site hand its consumer
+        # an (FP8, E8M0 scale) pair in place of a bf16 row, so the compiled
+        # pieces take and return other tensors: a run with it off that loaded
+        # an artifact built with it on failed assert_size_stride ((T, 56)
+        # where (T, 7168) was expected). ATOM_KIMI_KDA_ONORM_FUSION acts inside
+        # the opaque KDA op, but keys the artifact all the same.
+        factors.append(
+            (
+                "kimi_decode_fusion",
+                bool(envs.ATOM_KIMI_ATTN_RES_GROUP_QUANT),
+                bool(envs.ATOM_KIMI_KDA_ONORM_FUSION),
+            )
+        )
         # The sparse-attention indexer bakes max_model_len and max_num_seqs into
         # the graph as constants, so a cache built for a smaller max_model_len
         # faults on the first decode past the old width.
