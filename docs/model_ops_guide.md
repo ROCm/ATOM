@@ -13,7 +13,7 @@ ATOM (AiTer Optimized Model) wraps AITER kernels with model-level abstractions f
 | `MergedColumnParallelLinear` | `linear.py` | (inherits `LinearBase`) | Merged gate+up projection |
 | `Attention` | `base_attention.py` | `unified_attention_with_output_base` (custom op) | Unified attention entry |
 | MHA `Attention` | `attention_mha.py` | `flash_attn_varlen_func`, `pa_fwd_asm`, `pa_persistent_fwd`, `pa_decode_gluon` | Multi-head attention |
-| `MLAAttention` | `attention_mla.py` | `mla_decode_fwd`, `mla_prefill_fwd`, `concat_and_cache_mla`, `fused_qk_rope_concat_and_cache_mla` | Multi-head latent attention |
+| `MLAAttention` | `attention_mla.py` | `mla_decode_fwd`, `concat_and_cache_mla`, `fused_qk_rope_concat_and_cache_mla` | Multi-head latent attention |
 | Shared DSA indexer scorer | `indexer/` | `deepgemm_fp8_paged_mqa_logits`, `fp8_mqa_logits`, `flydsl_pa_mqa_logits_fp4`, `pa_mqa_logits_mxfp4`, `top_k_per_row_decode`, `top_k_per_row_prefill` | Scoring and top-k for every DSA indexer (DeepSeek-V3.2 / GLM-5.x, GLM-5.3 kpool, DeepSeek-V4, V4.1): the attention builder publishes a step's rows once (`attn_metadata.index_rows`: `fp8_rows`, `fp4_rows`, `concat_rows`, a DCP or TP rank's share by `RowSplit`) cut to its logits plane (`LogitsWorkspace`), and a model calls `score_topk` against its cache (`IndexCache`) |
 | DSA FP4 index cache | `sparse_indexer_fp4.py` | `indexer_qk_rope_quant_and_cache` | FP4 (E2M1 + e8m0) index-cache geometry and the DSA FP4 predicate |
 | `Fp4MqaRaggedMetadata` | `fp4_mqa_ragged_metadata.py` | `make_fp4_mqa_plan` | FP4 MQA scoring's ragged rows (DeepSeek-V4, V4.1, V3.2 decode and its DCP shard): rows grouped into sequences (`query_start_loc`, `max_qlen`, block tables, `pages_per_block`), each row's bound, and their shape-only launch plan |
@@ -21,6 +21,7 @@ ATOM (AiTer Optimized Model) wraps AITER kernels with model-level abstractions f
 | `FusedMoE` | `moe.py` | `aiter.fused_moe.fused_moe`, `asm_moe` | Mixture of experts |
 | `RMSNorm` | `layernorm.py` | `rmsnorm2d_fwd`, `rmsnorm2d_fwd_with_add`, `fused_add_rmsnorm_pad` | RMS normalization |
 | `LayerNorm` | `layernorm.py` | `layernorm2d_fwd`, `layernorm2d_fwd_with_add` | Layer normalization |
+| `GemmaRMSNorm` (per_1x32 FP8 mode) | `layernorm.py`, `gemma_rmsnorm_mxfp8.py` | Triton `_gemma_rmsnorm_mxfp8_kernel` | Gemma RMSNorm (`x * (1 + w)`, optional residual add) writing the MXFP8 input (E4M3 values, an E8M0 scale per 32 columns) of the native 1x32 FP8 linear it feeds; opted into with `mxfp8_out=True` and a per_1x32 FP8 quant config (a DSpark draft passes `mxfp8_input_config(linear)`); a per_1x32 config alone keeps the bf16 norm |
 | `SiluAndMul` | `activation.py` | `aiter.silu_and_mul` | SiLU gated activation |
 | `VocabParallelEmbedding` | `embed_head.py` | `F.embedding` + TP all-reduce | Vocab embedding |
 | `ParallelLMHead` | `embed_head.py` | `tgemm.mm` + `tensor_model_parallel_all_gather` | LM output head |
@@ -57,7 +58,7 @@ ATOM is a thin model-level inference engine. Every compute-heavy operation deleg
 | MHA decode (Triton) | `aiter.ops.triton.gluon.pa_decode_gluon` | Triton |
 | MHA prefill (Triton unified) | `aiter.ops.triton.unified_attention.unified_attention` | Triton |
 | MLA decode | `aiter.mla.mla_decode_fwd` | ASM |
-| MLA prefill | `aiter.mla.mla_prefill_fwd` | ASM |
+| MLA prefill (sglang plugin, dense) | `aiter.mla.mla_prefill_fwd` | ASM |
 | MLA KV cache | `aiter.concat_and_cache_mla` | CK |
 | RoPE | `aiter.rope_cached_positions_2c_fwd_inplace` | Triton |
 | RMSNorm | `aiter.rmsnorm2d_fwd` | CK |
@@ -201,7 +202,7 @@ class MLAModules:
 2. Otherwise: Fused Q projection + K up-projection via batched FP8/FP4 BMM (`_q_proj_and_k_up_proj`), then:
    - `fused_qk_rope_concat_and_cache_mla` writes to KV cache.
    - Decode: `mla_decode_fwd` (ASM persistent MLA kernel).
-   - Prefill (sparse): `mla_prefill_fwd`.
+   - Prefill (sparse): `mla_decode_fwd` with one query token per row, for every KV dtype; persistent except the non-persistent DCP sparse prefill. BF16 rows are planned whole, so a row's output does not depend on its batch.
 3. V up-projection + O projection via batched BMM (`_v_up_proj_and_o_proj`).
 
 **Decode query-head width.** A rank with fewer query heads than the decode dispatches pads its query with zero heads (`padded_num_heads`, dropped again after the kernel). `mla_dense_min_query_heads` is the one model-level floor: `MLAAttention` pads to it and `AiterMLAMetadataBuilder` plans the step's single `work_*` plan for it. It is 16, or 12 on a rank with exactly 12 heads (Kimi-K3 at `-tp 8`, which then decodes unpadded) when all of these hold:
@@ -292,9 +293,11 @@ The ASM MoE path (`asm_moe` from `aiter.fused_moe_bf16_asm`) is used by FP8 meth
 | `rocm_aiter_grouped_topk` | `aiter.grouped_topk` | Grouped top-k (DeepSeek) |
 | `rocm_aiter_biased_grouped_topk` | `aiter.biased_grouped_topk` | Biased grouped top-k (DeepSeek V3) |
 
-`rocm_aiter_topk_softmax` runs `triton_topk_softmax` instead (bit-identical) in launches of up to `triton_topk_softmax_rows` rows: 20 per CU on gfx950, for the shapes it takes. Under an `HSA_CU_MASK` set outside ATOM, export `CU_NUM` (the CUs it leaves) at process start: the cutoff counts AITER's cached `get_cu_num()`, which ignores the mask.
+`rocm_aiter_topk_softmax` selects `triton_topk_softmax` for power-of-two routed expert counts from 32 to 512, top-k from 4 to 32, and either no scored shared experts or 1, 2, 4, or 8 sigmoid-scored shared experts. gfx950 keeps its cutoff of 20 rows per effective CU. On gfx942, renormalized routing uses an absolute cutoff of 64 rows at 80 effective CUs; other CU counts keep AITER. This common cutoff covers the measured geometries without extrapolating their different crossovers into a per-CU rule.
 
-**Shared expert fusion:** When `is_rocm_aiter_fusion_shared_expert_enabled()` returns `True`, the top-k buffers are extended with shared expert IDs appended after routed expert IDs. This allows shared expert computation to be fused into the same MoE kernel call. The metadata is initialized via `init_aiter_topK_meta_data()`. Under DP attention with MoRI EP, fusion is wired up only for MXFP4 / NVFP4 routed experts; FP8 MoE models such as DeepSeek-V3 must run with `ATOM_FUSE_SHARED_EXPERT=0`, or `FusedMoE` raises `NotImplementedError`.
+The renormalized Triton path matches AITER's output bits for finite logits, including flushing FP32 subnormal routed weights and shared scores to positive zero on every architecture. NaN logits retain the documented kernel differences. Under an `HSA_CU_MASK` set outside ATOM, export `CU_NUM` (the CUs it leaves) at process start: the cutoff counts AITER's cached `get_cu_num()`, which ignores the mask. RapidServe uses its smallest stream's effective CU count.
+
+**Shared expert fusion:** When `is_rocm_aiter_fusion_shared_expert_enabled()` returns `True`, the top-k buffers are extended with shared expert IDs appended after routed expert IDs. This allows shared expert computation to be fused into the same MoE kernel call. The metadata is initialized via `init_aiter_topK_meta_data()`. On a layer EPLB places, the shared expert is fused as a routed expert. Without EPLB, DP + EP on MegaMoE's MoRI dispatch (MoRI v2 with stage 1 not fused, see `ATOM_MEGA_STAGE1_FUSED`) keeps the shared expert separate whatever `ATOM_FUSE_SHARED_EXPERT` says: that dispatch gives wrong output for `LOCAL_REPLICA` shared-expert rows ([ROCm/aiter#8734](https://github.com/ROCm/aiter/issues/8734)); with EPLB on, `FusedMoE` refuses a layer EPLB does not place there, since it would get such rows: use the compact dispatch or run without EPLB. The compact dispatch follows the switch. Under MoRI v1, fusion is wired up only for MXFP4 / NVFP4 routed experts; FP8 MoE models such as DeepSeek-V3 must run with `ATOM_FUSE_SHARED_EXPERT=0`, or `FusedMoE` raises `NotImplementedError`.
 
 ### `FusedMoEParallelConfig`
 
@@ -584,7 +587,7 @@ The flag arms both halves at once: the DSpark draft samples its block from `soft
 - **Defaults off**: both rules are target-exact, but they are not the same draw. A request's `seed` does not reach the draft's or the verify's draws: both are keyed on one SPMD step counter, so every TP rank draws alike without exchanging noise.
 - **Filters and `Sampler`**: once armed, every `Sampler` draw keeps a tie group at the top-k cut whole, as aiter's fused kernel does, rather than taking aiter's top-k-first path (exactly k ids for a uniform top-k <= 256 with a top-p at a vocab >= 65536); on such a cut tokens can differ from the flag off. An engine that does not arm (a refused configuration, a P/D producer, another drafter) keeps aiter's own law, and says why once at startup. The native fallback keeps exactly k, so the verify does not arm there.
 - **Which draft block runs**: greedy rows keep exact-match acceptance. Armed with `data_parallel_size == 1`, `DSparkProposer` captures the block twice, sampled (`block`) and greedy (`block_greedy`), and a step in which no row draws a `q` (all-greedy, dummy, align-only, or every row mid-prompt; `DraftQStaging.draws_q`) replays the greedy one: the argmax op's two launches per draft position, the same ids the sampled op drafts for such rows, and no `q` written. Any other step runs the sampled block for every row, greedy rows included: four launches per draft position: stage 1, the histogram (which reduces the row max), the compaction (which makes the cut) and finalize (which reduces the raw argmax); past 16 rows, whole vocab or TP, the combine (row max and raw argmax) and the cut run as their own launches, six in all; the histogram, compaction and (past 16 rows) cut programs of a greedy row return at once. With DP > 1 only the sampled block is declared, as the choice is per rank while a replay is agreed across the DP group. `ATOM_DSPARK_FUSED_MARKOV_SAMPLE=0` selects the reference block on Kimi-K3 only in the greedy block.
-- **Sharded draft head**: a flavor whose greedy block keeps the LM head vocab-sharded (DeepSeek-V4.1 under TP, `_sharded_markov_sample`) keeps it sharded in the sampled block too (`dspark_markov_sample_tp`, `select_and_draw_q_tp`): each rank scores its own shard; the stage-1 tile partials are gathered, so the row max and argmax are the whole row's; the level histograms are gathered, so every rank makes the same cut; each rank compacts only its own share of the stored entries into a `[2, B, K]` staging pair, and finalize reads the gathered pairs into the store, each slot from the rank that owns it, as it normalizes and draws: four launches per draft position up to 16 rows; past that, as on the whole vocab, the combine and the cut run as their own launches (six). The stored set and the draw are the whole-vocab op's bit for bit, and per draft position three small gathers cross the ranks instead of the `[B, V]` logits. Where the greedy head gathers the logits, so does the sampled one.
+- **Sharded draft head**: a flavor whose greedy block keeps the LM head vocab-sharded under TP (`_sharded_markov_sample`: DeepSeek-V4.1 per position through `dspark_markov_argmax_tp`, MiniMax-M3.1 through the block op `dspark_markov_block_argmax_tp`, which has no sampled form, as M3.1 does not arm lossless sampling) keeps it sharded in the sampled block too (`dspark_markov_sample_tp`, `select_and_draw_q_tp`): each rank scores its own shard; the stage-1 tile partials are gathered, so the row max and argmax are the whole row's; the level histograms are gathered, so every rank makes the same cut; each rank compacts only its own share of the stored entries into a `[2, B, K]` staging pair, and finalize reads the gathered pairs into the store, each slot from the rank that owns it, as it normalizes and draws: four launches per draft position up to 16 rows; past that, as on the whole vocab, the combine and the cut run as their own launches (six). The stored set and the draw are the whole-vocab op's bit for bit, and per draft position three small gathers cross the ranks instead of the `[B, V]` logits. Where the greedy head gathers the logits, so does the sampled one.
 - **Memory**, allocated before the KV cache is sized: the `q` store, `2 * max_num_seqs * T * (8 * K + 8)` bytes (128 MiB at `max_num_seqs=512`, T=16, K=1024); the draft's scratch, about 348 MiB at 512 (V=163840), of which 320 MiB are the `[max_num_seqs, V]` fp32 scores it keeps between its launches; the verify's per-step scratch, about 191 MiB, of which 160 MiB are the run maxima of the top-k count (`max_num_seqs * T * V / 8` bytes, `sampling_filter.CountRuns`), which only a batch with some top-k of at most 256 and no top-p reads. The `Lossless speculative sampling armed` log line prints the draft's; the verify's scratch is `RejectionSampler`'s (`arm_ratio`).
 - **Which K**: any K is exact, as the draft samples only the stored entries; a smaller K gives up `q`'s tail mass, i.e. some acceptance. The stored set is every id within 19 nats of the max, cut to K by 1/8-nat level (lowest ids first in the boundary level), which likewise only moves acceptance. K = V stores everything, for acceptance studies rather than throughput (~200-400 us per draft position on MI355X, vs ~5-20 us at 1024).
 - **Large batch**: the select reads the fp32 score scratch twice (histogram, then compact). On MI355X (V=163840, K=1024), with the combine and the cut as their own launches (before they were folded in up to 16 rows, which made B=1/8 faster still), it took 15.7/17.5/45.9/263.8 us per draft position at B=1/8/64/512 sampled rows, vs 46.4/50.3/56.7/141.1 us for `aiter.topk_select` plus the store: faster up to at least B=64, ~120 us per position slower at B=512, mostly the re-read.
@@ -610,6 +613,7 @@ ATOM uses fused kernels to reduce memory traffic by combining multiple operation
 | GEMM + split + cat (FP8) | KV_b_proj GEMM, split K_nope/V, cat K_rope | `ATOM_USE_TRITON_GEMM=True` + FP8 weights | `fused_gemm_a8w8_blockscale_preshuffle_split_cat` |
 | FP8 BMM + RoPE + cache (MLA) | Batched FP8 BMM, RoPE, MLA KV cache write | MLA decode with FP8 | `fused_fp8_bmm_rope_cat_and_cache_mla` |
 | FP4 BMM + RoPE + cache (MLA) | Batched FP4 BMM, RoPE, MLA KV cache write | MLA decode with MXFP4 | `fused_fp4_bmm_rope_cat_and_cache_mla` |
+| MiniMax-M3 QKV front chain | QKV MXFP8 GEMM, q/k/index RMSNorm, partial RoPE, NVFP4 K/V/index-K insert (1-128 decode rows) | `MiniMaxM3SparseAttention.qkv_front` (TP4, NVFP4 K/V + index caches, preshuffled 1x32 MXFP8 qkv weight; eager decode steps and CUDA-graph captured decode via `MiniMaxM3Model.runs_eager`, never compiled code) | `qkv_chain_insert` (`aiter.ops.flydsl.kernels.qkv_chain`) |
 
 ## Source files
 
@@ -620,6 +624,7 @@ ATOM uses fused kernels to reduce memory traffic by combining multiple operation
 | `linear.py` | `LinearBase`, `ColumnParallelLinear`, `RowParallelLinear`, `QKVParallelLinear`, `MergedColumnParallelLinear`, `ReplicatedLinear`, `MergedReplicatedLinear` |
 | `activation.py` | `SiluAndMul` with fused FP8/MXFP4 quantization |
 | `layernorm.py` | `RMSNorm`, `LayerNorm` with fused allreduce/quant/pad variants |
+| `gemma_rmsnorm_mxfp8.py` | `gemma_rmsnorm_mxfp8`: Gemma RMSNorm -> MXFP8, `GemmaRMSNorm`'s per_1x32 FP8 fused-quant mode |
 | `base_attention.py` | Top-level `Attention` dispatcher with custom op registration |
 | `attention_mha.py` | MHA implementation: prefill (flash), decode (ASM/Triton paged attention) |
 | `attention_mla.py` | `MLAAttention`, `MLAModules` — DeepSeek MLA with compressed KV |
@@ -628,15 +633,16 @@ ATOM uses fused kernels to reduce memory traffic by combining multiple operation
 | `embed_head.py` | `VocabParallelEmbedding`, `ParallelLMHead` |
 | `rotary_embedding.py` | `RotaryEmbedding`, `get_rope` |
 | `topK.py` | `rocm_aiter_topk_softmax`, `rocm_aiter_grouped_topk`, `init_aiter_topK_meta_data` |
-| `triton_topk_softmax.py` | `triton_topk_softmax` -- renormalized softmax top-k, bit-identical to AITER's `topk_softmax` |
+| `triton_topk_softmax.py` | `triton_topk_softmax` -- softmax top-k; renormalized finite-logit outputs match AITER, with subnormal output weights flushed on all architectures |
 | `sampler.py` | `Sampler` — unified greedy/random sampling |
 | `rejection_sampler.py` | `RejectionSampler` — speculative decoding rejection sampling; dispatches between the accept rules |
 | `verify_kernels.py` | `_draft_token`, `_finish_request` — the Triton helpers every verify kernel shares |
 | `tile_argmax.py` | `argmax_lowest_id`, `argmax_of_tiles` — the lowest-id tile argmax the greedy DSpark draft and the lossless sampling kernels share, and its combine over a row's tiles |
+| `packed_argmax.py` | `pack_max_id`, `unpack_id`, `ranks_best` — a `(value, id)` packed into one int64 whose signed order is value then lowest id, so tiles fold it with `atomic_max` and ranks with a max over the all-gathered words |
 | `spec_sampling/ratio_verify.py` | `RatioVerifyInputs`, `ratio_verify_scratch`, `warmup_ratio_verify`, `warmup_forms`, `filter_variant` — the probability-ratio accept rule: accept and a residual race that reads each rejecting row's `q` from the store |
 | `spec_sampling/ratio_target_p.py` | `_ratio_target_p`, `filter_floor` — the ratio verify's target p: per-row softmax statistics and raw argmax, then the filter floor |
-| `dspark_markov_stage1.py` | `markov_logits_tile`, `publish_tile_argmax`, `markov_launch_geometry` — stage 1 of both DSpark Markov ops: the bias GEMV tile, its (max, lowest id), and the launch both ops use |
-| `dspark_markov_argmax.py` | `dspark_markov_argmax` / `dspark_markov_argmax_tp` — the default greedy DSpark draft (full-vocab and vocab-sharded head) |
+| `dspark_markov_stage1.py` | `markov_logits_tile` / `markov_logits_tile_of`, `publish_tile_argmax`, `markov_launch_geometry` — stage 1 of the DSpark Markov ops: the bias GEMV tile (ids loaded, or handed in), its (max, lowest id), and the launch the ops use |
+| `dspark_markov_argmax.py` | `dspark_markov_argmax` / `dspark_markov_argmax_tp` — the default greedy DSpark draft position (full-vocab and vocab-sharded head); `dspark_markov_block_argmax_tp` — the whole greedy block over a vocab-sharded head: one launch per position with a packed-word `atomic_max` up to `MARKOV_ATOMIC_MAX_ROWS` rows, `dspark_markov_argmax_tp` per position above (MiniMax-M3.1 uses it; DeepSeek-V4.1 still calls `dspark_markov_argmax_tp`, as its confidence head needs each position's `W1[prev]` rows) |
 | `spec_sampling/dspark_markov_sample.py` | `dspark_markov_sample`, `dspark_markov_sample_tp` — the lossless DSpark draft: samples each block position and stores its top-K `q` for the ratio verify, over the whole vocab or a TP-sharded LM head |
 | `spec_sampling/sparse_q_select.py` | `select_and_draw_q`, `select_and_draw_q_tp` — the lossless DSpark draft's top-K `q` select by level, its store, and the draw from exactly the stored entries; the TP variant gathers histograms and stored entries across vocab shards |
 | `spec_sampling/sparse_q_store.py` | `SparseQStore`, `store_width` — the sparse draft `q` a drafter writes and the ratio verify reads, independent of any drafter |
@@ -648,6 +654,7 @@ ATOM uses fused kernels to reduce memory traffic by combining multiple operation
 | `required_channel.py` | `DeviceChannel` and the pure-torch twins of the channel kernels — `tool_choice="required"` channel mask (Kimi-K3) |
 | `triton_required_channel.py` | `constrain_logits`, `advance_states` — the channel mask kernels |
 | `base_config.py` | `QuantizeMethodBase` abstract class |
+| `minimax_m3/qkv_chain.py` | MiniMax-M3 decode QKV front chain: static eligibility (`layer_ok`, `linear_ok`), the per-call check (`takes_chain`: the step's sparse-metadata flag, then aiter's row window), the activation quantizer, the chain weight scale and the load-time warm-up around aiter's `qkv_chain_insert`; the layer's own path is `MiniMaxM3SparseAttention.qkv_front`, bound as its `project_qkv` by `post_load`, the insert `SparseMHAPagedAttentionImpl.rope_cache_chain` |
 | `utils.py` | Helper utilities: `shuffle_weights`, `normalize_e4m3fn_to_e4m3fnuz`, `per_tensor_dequantize`, etc. |
 
 ### `atom/spec_decode/` (lossless sampling)

@@ -3,6 +3,7 @@
 
 import logging
 import queue
+import threading
 import time
 import uuid
 from collections.abc import Iterable
@@ -46,6 +47,10 @@ WEIGHT_UPDATE_UTILITY_CMDS = frozenset(
 # As vLLM's pause_generation(mode="keep") / resume_generation.
 PAUSE_GENERATION_CMD = "pause_generation"
 RESUME_GENERATION_CMD = "resume_generation"
+# A weight cache daemon's `stop`, `load` and `restore`, for the engine whose
+# runners map its weights (weight_cache.session.serve_notices).
+WEIGHTS_STOPPED_CMD = "weights_stopped"
+WEIGHTS_IN_USE_CMD = "weights_in_use"
 
 
 def memory_tags(args) -> tuple[str, ...]:
@@ -64,6 +69,9 @@ def kv_change(cmd: str, args) -> str | None:
         return "weights" if completes_weight_sync(cmd, args) else None
     if cmd == "clear_kv_cache":
         return "kv"
+    # The daemon wrote other values into the weights the runners map.
+    if cmd == WEIGHTS_IN_USE_CMD and args.get("changed"):
+        return "weights"
     # A resume reallocates the pool too, so the block tables running sequences
     # hold no longer point at their KV.
     if cmd in ("release_memory", "resume_memory") and "kv_cache" in memory_tags(args):
@@ -176,7 +184,9 @@ class EngineUtilityHandler:
     Covers weight management, memory lifecycle, profiling, MTP statistics,
     and TorchSpec hidden-state extraction.  Every command is registered in
     ``_UTILITY_HANDLERS`` and executed in the main busy-loop thread so that
-    ``runner_mgr.call_func`` calls are serialized.
+    ``runner_mgr.call_func`` calls are serialized (`_together_on_every_rank`
+    makes its one call from a thread of its own, while the loop thread only
+    holds rounds).
 
     Parameters
     ----------
@@ -215,6 +225,8 @@ class EngineUtilityHandler:
         COLLECTIVE_RPC_CMD: "_handle_collective_rpc",
         PAUSE_GENERATION_CMD: "_handle_pause_generation",
         RESUME_GENERATION_CMD: "_handle_resume_generation",
+        WEIGHTS_STOPPED_CMD: "_handle_weights_stopped",
+        WEIGHTS_IN_USE_CMD: "_handle_weights_in_use",
     }
 
     def __init__(
@@ -947,6 +959,22 @@ class EngineUtilityHandler:
             }
         return {"cmd": cmd, "result": replies[0].value}
 
+    def _together_on_every_rank(self, cmd: str, method: str, timeout: float) -> dict:
+        """`_utility_on_every_rank` for what the runners of every engine the
+        command went to do together. Another engine may start it a round
+        later, so this one's held rounds go on until its own are done."""
+        replies: list = []
+        work = threading.Thread(
+            target=lambda: replies.append(
+                self._utility_on_every_rank(cmd, method, timeout=timeout)
+            ),
+            daemon=True,
+        )
+        work.start()
+        while work.is_alive():
+            self.engine.hold_round()
+        return replies[0]
+
     def _handle_release_memory(self, args: dict) -> dict:
         """Handle memory release command (sleep mode)."""
         tags = args.get("tags", ["weights", "kv_cache"])
@@ -1021,6 +1049,78 @@ class EngineUtilityHandler:
         self.engine.resume_generation()
         reply = {"cmd": RESUME_GENERATION_CMD}
         logger.info(f"{self.label}: generation resumed")
+        self.output_queue.put_nowait(("UTILITY_RESPONSE", reply))
+        return reply
+
+    def _handle_weights_stopped(self, args: dict) -> dict:
+        """Schedule nothing until ``weights_in_use``, and answer once what
+        the runners sent to their devices has run: nothing reads the weights
+        then. ``rewrite``: asked once, when the engine starts to serve, whether
+        its runners could go on once the weights hold other values
+        (`other_weights_refusal`): one whose runners could not refuses.
+        ``abort``: the reason every
+        request the engine has then ends with (the answer's ``aborted``: how
+        many ran, how many waited); those that come after wait, or with
+        ``closed`` (the weights are gone for good) end the same way. An engine
+        that takes neither (`weights_stop_refusal`) refuses before it pauses.
+        ``undo``: the runners undo what they did to the weights since their
+        load (the answer's ``result``: what)."""
+        deadline = time.monotonic() + _remaining_timeout(args, _KV_QUIESCE_TIMEOUT_S)
+        why = (
+            self.engine.weights_stop_refusal()
+            if args.get("rewrite") or args.get("abort")
+            else None
+        )
+        if why:
+            reply = {"cmd": WEIGHTS_STOPPED_CMD, "error": why}
+            self.output_queue.put_nowait(("UTILITY_RESPONSE", reply))
+            return reply
+        self.engine.pause_generation(deadline=deadline)
+        reply = self._utility_on_every_rank(
+            WEIGHTS_STOPPED_CMD,
+            "await_forwards",
+            timeout=_remaining_timeout(args, 300.0),
+        )
+        if args.get("rewrite") and "error" not in reply:
+            # The daemon refuses a load for a server that says it could not go
+            # on after it. The runners' reason is rank 0's, which is every
+            # rank's.
+            asked = self._utility_on_every_rank(
+                WEIGHTS_STOPPED_CMD,
+                "other_weights_refusal",
+                timeout=_remaining_timeout(args, 300.0),
+            )
+            why = asked.get("error") or asked["result"]
+            if why:
+                reply = {"cmd": WEIGHTS_STOPPED_CMD, "error": why}
+        if args.get("undo") and "error" not in reply:
+            reply = self._together_on_every_rank(
+                WEIGHTS_STOPPED_CMD,
+                "undo_weight_changes",
+                _remaining_timeout(args, 300.0),
+            )
+        if args.get("abort") and "error" not in reply:
+            reply["aborted"] = self.engine.abort_requests(
+                args["abort"], deadline, bool(args.get("closed"))
+            )
+        self.output_queue.put_nowait(("UTILITY_RESPONSE", reply))
+        return reply
+
+    def _handle_weights_in_use(self, args: dict) -> dict:
+        """Go on after ``weights_stopped``. With ``changed`` the KV and the
+        cached prefixes of the weights as they were are gone by now
+        (``kv_change``): what waits computes on the weights as they are, and
+        the runners start again from them (`ModelRunner.weights_changed`);
+        not resumed if a rank could not."""
+        reply = {"cmd": WEIGHTS_IN_USE_CMD}
+        if args.get("changed"):
+            reply = self._together_on_every_rank(
+                WEIGHTS_IN_USE_CMD,
+                "weights_changed",
+                _remaining_timeout(args, 300.0),
+            )
+        if "error" not in reply:
+            self.engine.resume_generation()
         self.output_queue.put_nowait(("UTILITY_RESPONSE", reply))
         return reply
 

@@ -97,6 +97,7 @@ pub struct MockPolicySource {
     pub regular_per_model: HashMap<String, Arc<dyn LoadBalancingPolicy>>,
     pub prefill: Arc<dyn LoadBalancingPolicy>,
     pub decode: Arc<dyn LoadBalancingPolicy>,
+    pub encode: Arc<dyn LoadBalancingPolicy>,
 }
 
 impl Default for MockPolicySource {
@@ -106,7 +107,8 @@ impl Default for MockPolicySource {
             regular: rr.clone(),
             regular_per_model: HashMap::new(),
             prefill: rr.clone(),
-            decode: rr,
+            decode: rr.clone(),
+            encode: rr,
         }
     }
 }
@@ -153,6 +155,9 @@ impl PolicySource for MockPolicySource {
     }
     fn decode_policy(&self) -> Arc<dyn LoadBalancingPolicy> {
         self.decode.clone()
+    }
+    fn encode_policy(&self) -> Arc<dyn LoadBalancingPolicy> {
+        self.encode.clone()
     }
 }
 
@@ -471,6 +476,7 @@ mod fixture_smoke_tests {
             request_text: Some("hi"),
             tokens: Some(&[1, 2, 3]),
             headers: Some(&hm),
+            session_counts: None,
             hash_ring: None,
             carries_media: false,
         };

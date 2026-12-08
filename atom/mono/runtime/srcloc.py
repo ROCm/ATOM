@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026 ATOM Project Contributors
 """The source locations of a mono build's trace.
 
 While it traces a kernel, FlyDSL gives every op the user call-site chain that built it
@@ -13,12 +14,13 @@ at any depth). ``unlocated()`` (the engine's builds) captures none, unless debug
 
 from __future__ import annotations
 
-import os
 from contextlib import contextmanager
 
 from flydsl._mlir import ir
 from flydsl.compiler import ast_rewriter, kernel_function
 from flydsl.expr import meta
+
+from atom.process_env import scoped_env
 
 _HOLDERS = (
     meta,
@@ -26,21 +28,12 @@ _HOLDERS = (
     kernel_function,
 )  # the modules that call it by a name of their own
 DEPTH = 1  # user frames a location's call-site chain keeps (FlyDSL's ``max_loc_depth``)
-_DEPTH_ENV = "FLYDSL_DEBUG_MAX_LOC_DEPTH"  # read by FlyDSL at every capture
 
 
-@contextmanager
 def scoped():
-    """Inside: FlyDSL captures ``DEPTH`` frames a location; its own setting again afterwards."""
-    before = os.environ.get(_DEPTH_ENV)
-    os.environ[_DEPTH_ENV] = str(DEPTH)
-    try:
-        yield
-    finally:
-        if before is None:
-            del os.environ[_DEPTH_ENV]
-        else:
-            os.environ[_DEPTH_ENV] = before
+    """Inside: FlyDSL captures ``DEPTH`` frames a location (``FLYDSL_DEBUG_MAX_LOC_DEPTH``, read at every capture);
+    its own setting again afterwards."""
+    return scoped_env(FLYDSL_DEBUG_MAX_LOC_DEPTH=str(DEPTH))
 
 
 def _unknown_location() -> ir.Location:

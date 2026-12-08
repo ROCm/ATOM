@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import asyncio
 import gc
+import inspect
 import json
 import pathlib
 import re
@@ -213,6 +214,11 @@ def test_closing_the_client_stream_at_its_yield_closes_what_it_wraps(no_collecto
 def test_every_streaming_response_closes_its_body():
     """A streaming route added with a plain `StreamingResponse` would bring
     the leak back for its requests."""
-    src = pathlib.Path(api_server.__file__).read_text()
+    src = pathlib.Path(api_server.__file__).read_text(encoding="utf-8")
+    # Not a client stream: P's two-line answer to the P/D router, which
+    # test_stream_silence_watchdog's count leaves out too.
+    p_to_router = inspect.getsource(api_server._nonstream_response)
+    assert p_to_router.count("StreamingResponse(") == 1
+    src = src.replace(p_to_router, "")
     responses = re.findall(r"(?<!class )\b(\w*StreamingResponse)\(", src)
     assert responses and set(responses) == {"_ClosingStreamingResponse"}

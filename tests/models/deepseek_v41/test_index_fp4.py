@@ -1,4 +1,6 @@
 # SPDX-License-Identifier: MIT
+# Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026 ATOM Project Contributors
 """The FP4 index plane: what its writer stores and what its scorer selects."""
 
 import pytest
@@ -367,7 +369,7 @@ def test_only_a_full_layers_fp4_rows_score_by_sequence(ratio):
 
 
 def test_fp4_scorer_builds_one_kernel_for_every_band_length():
-    """Bands of different lengths share one row-group build: its batch is a
+    """Bands of different lengths share one mqa_rowgroup build: its batch is a
     runtime argument, as Triton's is. A build per batch size was a JIT stall
     per new prefill length, on whichever rank met it first, every other rank
     waiting at the next all-reduce."""
