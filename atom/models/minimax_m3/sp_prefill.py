@@ -356,8 +356,9 @@ def _set_up(model: nn.Module, state: SpState) -> None:
 
 
 class GatheredLayerOutput(tuple):
-    """``(full, None)``: a layer's post-layer hidden state, gathered by SP, as its
-    forward hooks receive it -- the layer's ``(hidden_states, residual)`` with no
+    """``(full, None)``: a layer's post-layer hidden state, gathered by SP (or
+    summed by the norm paired with a TP MegaMoE block), as its forward hooks
+    receive it -- the layer's ``(hidden_states, residual)`` with no
     residual left to add (`MiniMaxM3DecoderLayer.aux_hidden_state`, TorchSpec's
     hidden-state export)."""
 
@@ -684,7 +685,7 @@ def _ffn_out_phase(
     return codes, scales, residual, full
 
 
-def _fire_output_hooks(layer: nn.Module, positions, full: torch.Tensor) -> None:
+def fire_output_hooks(layer: nn.Module, positions, full: torch.Tensor) -> None:
     out = GatheredLayerOutput((full, None))
     for hook in list(layer._forward_hooks.values()):
         hook(layer, (positions,), out)
@@ -724,7 +725,7 @@ def forward(model, positions: torch.Tensor, hidden_states: torch.Tensor, sp: Seq
         if full is not None:
             full = full[:t]
             if tap:
-                _fire_output_hooks(layer, positions, full)
+                fire_output_hooks(layer, positions, full)
             if eagle:
                 aux_hidden_states.append(full)
     hidden = codes[:t]

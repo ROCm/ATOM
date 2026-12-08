@@ -59,6 +59,7 @@ class _Block(nn.Module):
         super().__init__()
         self.gate_up_proj = "gate_up"
         self.tp_mega = False
+        self.tp_small_layers = None
 
     def forward(self, hidden_states, x_scale=None):
         return hidden_states
@@ -206,6 +207,20 @@ def test_the_dspark_tap_reduces_only_a_partial_output(m3, world, backend):
     out = layer.aux_hidden_state((torch.ones(4, 8), torch.ones(4, 8)))
     torch.testing.assert_close(out, torch.full((4, 8), 2.0))
     assert world.log == ([] if backend == "mega" else ["all_reduce"])
+
+
+def test_a_tap_on_a_paired_block_waits_for_the_next_norm(m3, world):
+    """A TP MegaMoE block paired with the next norm: its layer's tap records
+    nothing (that norm's residual out is the sum, `_fire_paired_tap`); an SP
+    step's gathered output is taken as is."""
+    world.backend["name"] = "mega"
+    layer = _layer(m3, _config([False, True]), 1)
+    layer.block_sparse_moe.tp_small_layers = (layer, None, _Norm())
+    assert layer.aux_hidden_state((torch.ones(4, 8), torch.ones(4, 8))) is None
+    full = torch.ones(4, 8)
+    gathered = m3.sp_prefill.GatheredLayerOutput((full, None))
+    assert layer.aux_hidden_state(gathered) is full
+    assert world.log == []
 
 
 # -- the model's final norm ----------------------------------------------------
@@ -444,7 +459,7 @@ def _small_moe(m3, world, monkeypatch, calls, tapped=False, pre_hooked=False):
     nxt.input_ar_mxfp8 = False
     if pre_hooked:
         nxt.register_forward_pre_hook(lambda *args: None)
-    moe.tp_small_layers = (layer, nxt)
+    moe.tp_small_layers = (layer, nxt, nxt.input_layernorm)
     return moe
 
 
@@ -474,22 +489,14 @@ def test_only_a_step_aiter_serves_runs_the_small_chain(
     assert world.log == []
 
 
-@pytest.mark.parametrize("why", ["tapped", "pre-hook", "tbo", "no chain"])
+@pytest.mark.parametrize("why", ["tbo", "no chain"])
 def test_a_decode_size_step_stays_on_the_kernel_where_partial_is_unsafe(
     m3, world, monkeypatch, why
 ):
-    """A DSpark-tapped layer or a pre-hook on the next layer (either reads
-    the output as all-reduced), a TBO micro-batch, a block without the chain's
-    weights: MegaMoE as on every other step."""
+    """A TBO micro-batch, a block without the chain's weights: MegaMoE as on
+    every other step."""
     calls = []
-    moe = _small_moe(
-        m3,
-        world,
-        monkeypatch,
-        calls,
-        tapped=why == "tapped",
-        pre_hooked=why == "pre-hook",
-    )
+    moe = _small_moe(m3, world, monkeypatch, calls)
     moe.gate = lambda hidden: hidden[:, :2]
     if why == "tbo":
         monkeypatch.setattr(m3.ubatching, "tbo_active", lambda: True)
@@ -498,6 +505,22 @@ def test_a_decode_size_step_stays_on_the_kernel_where_partial_is_unsafe(
     hidden = torch.ones(64, 4)
     torch.testing.assert_close(moe.tp_mega_forward(hidden), hidden * 3)
     assert calls == [64]
+
+
+@pytest.mark.parametrize("hook", ["tap", "next pre-hook"])
+def test_a_hooked_layer_still_runs_the_small_chain(m3, world, monkeypatch, hook):
+    """Only the row count picks the path: a DSpark tap on the block's layer
+    (served by the next norm) or a pre-hook on the next layer does not."""
+    from atom.utils import forward_context
+
+    monkeypatch.setattr(forward_context, "pass_scheduled_tokens_gpu", lambda n: n)
+    calls = []
+    moe = _small_moe(
+        m3, world, monkeypatch, calls, tapped=hook == "tap", pre_hooked=hook != "tap"
+    )
+    hidden = torch.ones(64, 4)
+    torch.testing.assert_close(moe.tp_mega_forward(hidden), hidden * 5)
+    assert [c[0] for c in calls] == ["small"]
 
 
 @pytest.mark.parametrize("rows, small", [(64, True), (256, False)])
@@ -522,9 +545,9 @@ def test_the_model_pairs_tp_mega_blocks_with_a_bf16_input_norm(
     m3, monkeypatch, world, backend, fp8_qkv, has_entry
 ):
     """Layers 1-3 are MoE. Under TP MegaMoE the blocks of 1 and 2 pair with
-    layers 2 and 3 (whose input norm then asks the block per step); the last
-    block has no next layer, and a quantizing input norm takes no pair. On
-    an aiter without the small-M entries nothing is paired: the layers run
+    layers 2 and 3 (whose input norm then asks the block per step), the last
+    block with the final norm; a quantizing input norm takes no pair. On an
+    aiter without the small-M entries nothing is paired: the layers run
     exactly as without this dispatch."""
     world.backend["name"] = backend
     monkeypatch.setattr(m3, "_mega_moe_tp", lambda: object() if has_entry else None)
@@ -535,8 +558,7 @@ def test_the_model_pairs_tp_mega_blocks_with_a_bf16_input_norm(
     layers = [_layer(m3, config, i) for i in range(4)]
     for layer in layers:
         layer.block_sparse_moe = layer.block_sparse_moe if layer.is_moe_layer else None
-    model = SimpleNamespace(layers=layers, start_layer=0, end_layer=4)
-    m3.MiniMaxM3Model._wire_tp_small_moe(model)
+    model = _wired_model(m3, monkeypatch, layers)
     paired = backend == "mega" and not fp8_qkv and has_entry
     for i, layer in enumerate(layers):
         prev = layers[i - 1] if i else None
@@ -544,7 +566,41 @@ def test_the_model_pairs_tp_mega_blocks_with_a_bf16_input_norm(
         assert (layer.prev_tp_small_block is not None) is expect
         if expect:
             assert layer.prev_tp_small_block[0] is prev.block_sparse_moe
-            assert prev.block_sparse_moe.tp_small_layers == (prev, layer)
+            pair = (prev, layer, layer.input_layernorm)
+            assert prev.block_sparse_moe.tp_small_layers == pair
+    # (the final norm takes any TP-partial output: bf16 add + norm)
+    last = layers[3].block_sparse_moe
+    final = backend == "mega" and has_entry
+    assert (model.norm_tp_small_block == (last,)) is final
+    if final:
+        assert last.tp_small_layers == (layers[3], None, model.norm)
+
+
+def _wired_model(m3, monkeypatch, layers, last_rank=True):
+    """`MiniMaxM3Model._wire_tp_small_moe` on these layers (one PP stage)."""
+    monkeypatch.setattr(
+        m3, "get_pp_group", lambda: SimpleNamespace(is_last_rank=last_rank)
+    )
+    model = SimpleNamespace(
+        layers=layers,
+        start_layer=0,
+        end_layer=len(layers),
+        norm=_Norm(),
+        norm_tp_small_block=None,
+    )
+    m3.MiniMaxM3Model._wire_tp_small_moe(model)
+    return model
+
+
+def test_the_last_block_of_an_earlier_pp_stage_stays_unpaired(m3, monkeypatch, world):
+    """No final norm on this stage: the last block keeps MegaMoE every step."""
+    world.backend["name"] = "mega"
+    monkeypatch.setattr(m3, "_mega_moe_tp", lambda: object())
+    config = _config([False, True])
+    layers = [_layer(m3, config, i) for i in range(2)]
+    model = _wired_model(m3, monkeypatch, layers, last_rank=False)
+    assert layers[1].block_sparse_moe.tp_small_layers is None
+    assert model.norm_tp_small_block is None
 
 
 def test_a_paired_layer_runs_its_input_norm_through_the_block_op(
@@ -554,7 +610,12 @@ def test_a_paired_layer_runs_its_input_norm_through_the_block_op(
     to `tp_mega_next_norm_op` instead of the static reduced norm."""
     world.backend["name"] = "mega"
     layer = _layer(m3, _config([False, True, True]), 2)
-    layer.prev_tp_small_block = (SimpleNamespace(layer_name="model.layers.1.moe"),)
+    prev = nn.Identity()
+    taps = []
+    prev.register_forward_hook(lambda module, inputs, out: taps.append(out))
+    layer.prev_tp_small_block = (
+        SimpleNamespace(layer_name="model.layers.1.moe", tp_small_layers=(prev,)),
+    )
     seen = []
 
     def op(hidden, residual, layer_name):
@@ -566,6 +627,71 @@ def test_a_paired_layer_runs_its_input_norm_through_the_block_op(
     layer.forward(None, x, torch.zeros_like(x))
     assert seen == ["model.layers.1.moe"]
     assert world.log == ["fused_allreduce_rmsnorm"]  # the post-attention norm
+    # the previous layer's tap: this norm's residual out, nothing left to add
+    assert len(taps) == 1 and taps[0][1] is None
+    torch.testing.assert_close(taps[0][0], x)
+
+
+def test_the_final_norm_reduces_a_paired_last_block_and_serves_its_tap(
+    m3, monkeypatch, world
+):
+    """A last TP MegaMoE block paired with the final norm: the model runs that
+    norm through `tp_mega_next_norm_op` and hands its residual out to the last
+    layer's tap."""
+    from atom.config import CompilationLevel
+
+    world.backend["name"] = "mega"
+    monkeypatch.setattr(m3, "pp_holds_embedding", lambda atom_config: False)
+    monkeypatch.setattr(
+        m3,
+        "get_pp_group",
+        lambda: SimpleNamespace(is_first_rank=False, is_last_rank=True),
+    )
+    monkeypatch.setattr(m3, "_mega_moe_tp", lambda: object())
+
+    def make_layers(num, layer_fn, prefix, layer_num_offset=0):
+        layers = [layer_fn(prefix=f"{prefix}.{i}", layer_num=i) for i in range(num)]
+        return 0, num, nn.ModuleList(layers)
+
+    monkeypatch.setattr(m3, "make_layers", make_layers)
+    config = _config([False, True])
+
+    def layer_type(config, prefix, layer_num, **kwargs):
+        layer = _layer(m3, config, layer_num)
+        layer.forward = lambda positions, hidden, residual: (hidden, residual)
+        return layer
+
+    atom_config = SimpleNamespace(
+        hf_config=config,
+        tensor_parallel_size=TP,
+        kv_cache_dtype="fp8",
+        index_cache_dtype="fp8",
+        quant_config=None,
+        torch_dtype=torch.bfloat16,
+        max_num_batched_tokens=64,
+        compilation_config=SimpleNamespace(level=CompilationLevel.NO_COMPILATION),
+    )
+    model = m3.MiniMaxM3Model(atom_config, prefix="model", layer_type=layer_type)
+    block = model.layers[1].block_sparse_moe
+    assert model.norm_tp_small_block == (block,)
+    block.layer_name = "model.layers.1.moe"
+    taps, seen = [], []
+    model.layers[1].register_forward_hook(lambda module, inputs, out: taps.append(out))
+
+    def op(hidden, residual, layer_name):
+        seen.append(layer_name)
+        return hidden + residual, hidden + residual
+
+    monkeypatch.setattr(m3, "tp_mega_next_norm_op", op)
+    x = torch.ones(3, 8)
+    out = model.forward(
+        None, None, intermediate_tensors={"hidden_states": x, "residual": x}
+    )
+    torch.testing.assert_close(out, x * 2)
+    assert seen == ["model.layers.1.moe"] and world.log == []
+    # the hook ran on the layer's own call (raw output) and on the final norm's
+    assert len(taps) == 2 and taps[1][1] is None
+    torch.testing.assert_close(taps[1][0], x * 2)
 
 
 @pytest.mark.parametrize(
@@ -665,12 +791,11 @@ def test_a_next_layer_that_quantizes_after_the_pairing_keeps_megamoe(
     world.backend["name"] = "mega"
     config = _config([False, True, True])
     layers = [_layer(m3, config, i) for i in range(3)]
-    model = SimpleNamespace(layers=layers, start_layer=0, end_layer=3)
     monkeypatch.setattr(m3, "_mega_moe_tp", lambda: object())
-    m3.MiniMaxM3Model._wire_tp_small_moe(model)
+    _wired_model(m3, monkeypatch, layers)
     assert layers[2].prev_tp_small_block is not None  # paired while bf16
     moe = _small_moe(m3, world, monkeypatch, [])
-    moe.tp_small_layers = (layers[1], layers[2])
+    moe.tp_small_layers = (layers[1], layers[2], layers[2].input_layernorm)
     monkeypatch.setattr(
         m3, "_linear_consumes_per_token_fp8", lambda linear: linear == "qkv"
     )
@@ -743,9 +868,8 @@ def test_a_block_pairs_with_a_bf16_or_mxfp8_input_norm_and_the_layer_asks_it(
     config = _config([False, True, True])
     layers = [_layer(m3, config, i) for i in range(3)]
     layers[2].input_ar_mxfp8 = input_norm == "mxfp8"
-    model = SimpleNamespace(layers=layers, start_layer=0, end_layer=3)
     layers[1].block_sparse_moe.layer_name = "model.layers.1.moe"
-    m3.MiniMaxM3Model._wire_tp_small_moe(model)
+    _wired_model(m3, monkeypatch, layers)
     assert (layers[2].prev_tp_small_block is not None) is (
         input_norm != "per-token fp8"
     )
