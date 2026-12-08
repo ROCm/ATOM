@@ -362,8 +362,10 @@ class VLLMRayServer:
     def rdma_preflight(self, interface: str, hca: str) -> dict[str, Any]:
         from pathlib import Path
 
+        from atomrl.utils.ib_devices import ib_devices_matching
+
         uverbs = sorted(Path("/dev/infiniband").glob("uverbs*"))
-        if not uverbs or not (Path("/sys/class/infiniband") / hca).exists():
+        if not uverbs or not ib_devices_matching(hca):
             raise RuntimeError(
                 f"RDMA unavailable in rollout container: uverbs={uverbs}, hca={hca}"
             )

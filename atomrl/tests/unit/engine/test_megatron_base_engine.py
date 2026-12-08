@@ -28,7 +28,11 @@ from atomrl.algorithms.loss_functions import asymmetric_clip_loss
 from atomrl.algorithms.rollout_correction import rollout_is_weights
 from atomrl.core.config import OptimizerConfig
 from atomrl.core.protocol import DataProto
-from atomrl.engine.training import megatron_engine, megatron_lumen_dsv4_engine
+from atomrl.engine.training import (
+    megatron_base_engine,
+    megatron_engine,
+    megatron_lumen_dsv4_engine,
+)
 from atomrl.engine.training.base_engine import EngineRegistry
 from atomrl.engine.training.megatron_base_engine import (
     MegatronBaseEngine,
@@ -269,9 +273,11 @@ _ON_POLICY_ROW = {
 }
 
 
-def _grpo_row_loss(tensors, token_lp, *, force, token_ent=None, in_loss_is=None, **cfg):
+def _grpo_row_loss(
+    tensors, token_lp, *, force, token_ent=None, in_loss_is=None, engine=None, **cfg
+):
     cfg = {"force_on_policy_ratio": force, "clip_ratio_high": 0.2, **cfg}
-    return object.__new__(MegatronBaseEngine)._row_policy_loss(
+    return (engine or object.__new__(MegatronBaseEngine))._row_policy_loss(
         tensors,
         r=0,
         start=2,
@@ -377,6 +383,132 @@ def test_reference_weights_swap_in_and_back_bit_for_bit() -> None:
             assert torch.equal(v, initial[k])
 
 
+def test_reference_weights_on_the_host_are_pinned_next_to_a_gpu(monkeypatch) -> None:
+    pinned = []
+
+    class _Torch:
+        # The engine module's own `torch`, so no other caller of torch.empty counts.
+        cuda = SimpleNamespace(is_available=lambda: True)
+
+        def __getattr__(self, name):
+            return getattr(torch, name)
+
+        @staticmethod
+        def empty(*args, pin_memory=False, **kwargs):
+            pinned.append(pin_memory)
+            return torch.empty(*args, **kwargs)
+
+    monkeypatch.setattr(megatron_base_engine, "torch", _Torch())
+    engine = object.__new__(MegatronBaseEngine)
+    engine.engine_config = {"reference_weights_on_cpu": True}
+    engine.module = torch.nn.Linear(4, 3)
+    engine.snapshot_reference_weights()
+
+    assert pinned == [True, True]
+
+
+def test_reference_weights_on_the_host_swap_in_and_back_bit_for_bit() -> None:
+    engine = object.__new__(MegatronBaseEngine)
+    engine.engine_config = {"reference_weights_on_cpu": True}
+    engine.module = torch.nn.Linear(4, 3)
+    initial = {k: v.clone() for k, v in engine.module.state_dict().items()}
+    engine.snapshot_reference_weights()
+    held = list(engine._reference_weights.values())
+    assert all(t.device.type == "cpu" for t in held)
+    assert not {t.data_ptr() for t in held} & {
+        p.data_ptr() for p in engine.module.parameters()
+    }
+    with torch.no_grad():
+        for p in engine.module.parameters():
+            p.add_(torch.randn_like(p))
+    trained = {k: v.clone() for k, v in engine.module.state_dict().items()}
+
+    with engine.reference_weights():
+        for k, v in engine.module.state_dict().items():
+            assert torch.equal(v, initial[k])
+    for k, v in engine.module.state_dict().items():
+        assert torch.equal(v, trained[k])
+
+
+def _engine_with_grad_buffers(release: bool):
+    engine = object.__new__(MegatronBaseEngine)
+    engine.engine_config = {"release_grads_between_updates": release}
+    grad_data = torch.arange(12, dtype=torch.float32)
+    buf = SimpleNamespace(grad_data=grad_data)
+    engine._ddp = SimpleNamespace(buffers=[buf], expert_parallel_buffers=[])
+    main_grad = grad_data[4:10].view(2, 3)  # a parameter's view, as DDP hands it out
+    return engine, grad_data, main_grad
+
+
+def test_grad_buffers_are_released_and_restored_zeroed_under_their_views() -> None:
+    engine, grad_data, main_grad = _engine_with_grad_buffers(release=True)
+    engine.release_grad_buffers()
+    assert grad_data.untyped_storage().nbytes() == 0
+    engine.release_grad_buffers()  # idempotent
+    engine.restore_grad_buffers()
+    assert grad_data.untyped_storage().nbytes() == 12 * 4
+    assert torch.equal(grad_data, torch.zeros(12))
+    main_grad.add_(1.0)  # the view writes the restored storage
+    assert float(grad_data[4:10].sum()) == 6.0
+    assert float(grad_data.sum()) == 6.0
+
+
+def test_grad_buffers_stay_without_the_option() -> None:
+    engine, grad_data, _ = _engine_with_grad_buffers(release=False)
+    engine.release_grad_buffers()
+    engine.restore_grad_buffers()
+    assert torch.equal(grad_data, torch.arange(12, dtype=torch.float32))
+
+
+def _stepping_engine(skip: bool, grad: torch.Tensor):
+    engine = object.__new__(MegatronBaseEngine)
+    engine.engine_config = {"skip_nonfinite_grad": skip}
+    engine._ddp = SimpleNamespace(
+        buffers=[SimpleNamespace(grad_data=grad)], expert_parallel_buffers=[]
+    )
+    steps, sched = [], []
+    engine.optimizer = SimpleNamespace(
+        step=lambda: steps.append(1) or (True, 0.5, 0), param_groups=[{"lr": 1e-6}]
+    )
+    engine.lr_scheduler = SimpleNamespace(
+        step=lambda increment: sched.append(increment)
+    )
+    return engine, steps, sched
+
+
+def test_a_nonfinite_gradient_skips_the_update_and_holds_the_schedule() -> None:
+    engine, steps, sched = _stepping_engine(True, torch.tensor([0.1, float("nan")]))
+    ok, grad_norm, _ = engine._step_optimizer()
+    engine._sched_step()
+    assert (ok, steps, sched) == (False, [], [])
+    assert torch.isnan(torch.tensor(grad_norm))
+    assert engine._skip_metrics() == {"nonfinite_update_skipped": 1.0}
+
+    engine._ddp.buffers[0].grad_data = torch.tensor([0.1, float("inf")])
+    assert engine._step_optimizer()[0] is False
+
+    engine._ddp.buffers[0].grad_data = torch.tensor([0.1, 0.2])
+    assert engine._step_optimizer() == (True, 0.5, 0)
+    engine._sched_step()
+    assert (steps, sched) == ([1], [1])
+    assert engine._skip_metrics() == {"nonfinite_update_skipped": 0.0}
+    assert engine._nonfinite_updates_skipped == 2
+
+
+def test_without_the_option_a_nonfinite_gradient_is_applied() -> None:
+    engine, steps, sched = _stepping_engine(False, torch.tensor([float("nan")]))
+    assert engine._step_optimizer() == (True, 0.5, 0)
+    engine._sched_step()
+    assert (steps, sched) == ([1], [1])
+    assert engine._skip_metrics() == {}
+
+
+def test_the_pipeline_update_steps_through_the_guard() -> None:
+    source = inspect.getsource(MegatronNativeEngine._pp_update_policy)
+    assert "self._step_optimizer()" in source
+    assert "self.optimizer.step()" not in source
+
+
 def test_reference_forward_needs_a_snapshot() -> None:
     engine = object.__new__(MegatronBaseEngine)
     engine.module = torch.nn.Linear(2, 2)
@@ -474,6 +606,81 @@ def test_row_policy_loss_still_needs_old_log_probs_without_the_flag() -> None:
     assert _grpo_row_loss(
         _ON_POLICY_ROW, _TRAIN_LP.clone().requires_grad_(True), force=False
     ) == (None, None)
+
+
+# Two of the three response tokens carry a non-finite rollout log-prob.
+_NONFINITE_ROW = {
+    **_ON_POLICY_ROW,
+    "rollout_log_probs": torch.tensor(
+        [[0.0, 0.0, -0.9, float("nan"), -0.2, float("-inf")]]
+    ),
+}
+
+
+def _masking_engine(on: bool):
+    engine = object.__new__(MegatronBaseEngine)
+    engine.engine_config = {"mask_nonfinite_rollout_logprobs": on}
+    return engine
+
+
+def test_a_nan_rollout_log_prob_makes_the_row_loss_nan_without_the_option() -> None:
+    loss, _ = _grpo_row_loss(
+        _NONFINITE_ROW,
+        _TRAIN_LP.clone().requires_grad_(True),
+        force=True,
+        in_loss_is=_IN_LOSS_IS,
+        engine=_masking_engine(False),
+    )
+    assert torch.isnan(loss)
+
+
+def test_nonfinite_rollout_log_probs_are_dropped_from_the_row_and_counted() -> None:
+    """The loss, its gradient, the importance weight and token_mult_prob_error
+    are those of the row with only its finite response token."""
+    lp = _TRAIN_LP.clone().requires_grad_(True)
+    loss, stats = _grpo_row_loss(
+        _NONFINITE_ROW,
+        lp,
+        force=True,
+        in_loss_is=_IN_LOSS_IS,
+        engine=_masking_engine(True),
+    )
+    loss.backward()
+
+    only = {**_ON_POLICY_ROW, "response_mask": torch.tensor([[0, 0, 0, 0, 1, 0]])}
+    ref_lp = _TRAIN_LP.clone().requires_grad_(True)
+    ref_loss, ref_stats = _grpo_row_loss(
+        only, ref_lp, force=True, in_loss_is=_IN_LOSS_IS
+    )
+    ref_loss.backward()
+
+    assert torch.isfinite(loss)
+    assert torch.equal(loss.detach(), ref_loss.detach())
+    assert torch.equal(lp.grad, ref_lp.grad)
+    assert (stats["nflp_sum"], stats["nflp_tok"]) == (2.0, 3.0)
+    for key in ("ris", "tmpe"):
+        assert stats[f"{key}_tok"] == ref_stats[f"{key}_tok"] == 1.0
+        assert stats[f"{key}_sum"] == pytest.approx(ref_stats[f"{key}_sum"], rel=1e-6)
+
+
+def test_finite_rollout_log_probs_are_counted_but_left_alone() -> None:
+    lp = _TRAIN_LP.clone().requires_grad_(True)
+    loss, stats = _grpo_row_loss(
+        _ON_POLICY_ROW,
+        lp,
+        force=True,
+        in_loss_is=_IN_LOSS_IS,
+        engine=_masking_engine(True),
+    )
+    plain, plain_stats = _grpo_row_loss(
+        _ON_POLICY_ROW,
+        _TRAIN_LP.clone().requires_grad_(True),
+        force=True,
+        in_loss_is=_IN_LOSS_IS,
+    )
+    assert torch.equal(loss.detach(), plain.detach())
+    assert (stats["nflp_sum"], stats["nflp_tok"]) == (0.0, 3.0)
+    assert plain_stats["nflp_tok"] == 0.0
 
 
 def test_native_pp_grpo_passes_sequence_normalization_under_dp_cp(

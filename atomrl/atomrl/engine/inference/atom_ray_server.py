@@ -526,7 +526,7 @@ class ATOMRayServer:
         socket.setsockopt(zmq.LINGER, 0)
         socket.connect(self._get_zmq_handle())
 
-        per_gpu_buffers = None
+        staging = None
         ipc_buffer = None
         try:
             comm_metadata = socket.recv_pyobj()
@@ -536,12 +536,9 @@ class ATOMRayServer:
             num_gpus = int(
                 self.engine_kwargs.get("tensor_parallel_size", 1) or 1
             ) * int(self.engine_kwargs.get("data_parallel_size", 1) or 1)
-            per_gpu_buffers = {
-                gpu_idx: torch.empty(
-                    bucket_size, dtype=torch.uint8, device=f"cuda:{gpu_idx}"
-                )
-                for gpu_idx in range(num_gpus)
-            }
+            # ATOM's load_weights repacks these tensors and copies the bucket to each
+            # of the num_gpus GPUs itself.
+            staging = torch.empty(bucket_size, dtype=torch.uint8, device="cuda:0")
             stats = {"buckets": 0, "weights": 0}
             first_metadata = socket.recv_pyobj()
             check_bucket_version(first_metadata, version)
@@ -555,7 +552,7 @@ class ATOMRayServer:
             shared_ipc_buffer = ipc_buffer
 
             def weights():
-                nonlocal bucket_size, pending_ack, last_bucket_seen, per_gpu_buffers
+                nonlocal bucket_size, pending_ack, last_bucket_seen, staging
                 metadata = first_metadata
                 while True:
                     if pending_ack:
@@ -581,34 +578,27 @@ class ATOMRayServer:
                                 "the sender must size its bucket to the largest tensor "
                                 "(see AtomActorWorker.update_weights_ipc_send)"
                             )
-                        del per_gpu_buffers
+                        del staging
                         bucket_size = used_bytes
-                        per_gpu_buffers = {
-                            gpu_idx: torch.empty(
-                                bucket_size,
-                                dtype=torch.uint8,
-                                device=f"cuda:{gpu_idx}",
-                            )
-                            for gpu_idx in range(num_gpus)
-                        }
-                    for gpu_idx, dst in per_gpu_buffers.items():
-                        for name, tensor in direct_tensors.items():
-                            meta = raw_bucket_meta[name]
-                            nbytes = (
-                                meta["dtype"].itemsize
-                                * torch.Size(meta["shape"]).numel()
-                            )
-                            offset = int(meta["offset"])
-                            dst[offset : offset + nbytes].copy_(
-                                tensor.contiguous().view(-1).view(torch.uint8),
-                                non_blocking=True,
-                            )
-                        if not direct_tensors:
-                            dst[:used_bytes].copy_(
-                                shared_ipc_buffer[:used_bytes], non_blocking=True
-                            )
-                        torch.cuda.synchronize(gpu_idx)
-                    source = per_gpu_buffers[0]
+                        staging = torch.empty(
+                            bucket_size, dtype=torch.uint8, device="cuda:0"
+                        )
+                    for name, tensor in direct_tensors.items():
+                        meta = raw_bucket_meta[name]
+                        nbytes = (
+                            meta["dtype"].itemsize * torch.Size(meta["shape"]).numel()
+                        )
+                        offset = int(meta["offset"])
+                        staging[offset : offset + nbytes].copy_(
+                            tensor.contiguous().view(-1).view(torch.uint8),
+                            non_blocking=True,
+                        )
+                    if not direct_tensors:
+                        staging[:used_bytes].copy_(
+                            shared_ipc_buffer[:used_bytes], non_blocking=True
+                        )
+                    torch.cuda.synchronize(0)
+                    source = staging
                     for name, meta in raw_bucket_meta.items():
                         nbytes = (
                             meta["dtype"].itemsize * torch.Size(meta["shape"]).numel()
@@ -644,7 +634,7 @@ class ATOMRayServer:
         finally:
             socket.close()
             ctx.term()
-            del per_gpu_buffers
+            del staging
             del ipc_buffer
             gc.collect()
             torch.cuda.ipc_collect()
@@ -807,8 +797,10 @@ class ATOMRayServer:
         """
         from pathlib import Path
 
+        from atomrl.utils.ib_devices import ib_devices_matching
+
         uverbs = sorted(Path("/dev/infiniband").glob("uverbs*"))
-        if not uverbs or not (Path("/sys/class/infiniband") / hca).exists():
+        if not uverbs or not ib_devices_matching(hca):
             raise RuntimeError(
                 f"RDMA unavailable in ATOM rollout container: "
                 f"uverbs={[p.name for p in uverbs]}, hca={hca!r}"
@@ -1122,17 +1114,32 @@ class ATOMReplicaManager:
             "0" if dynamo_required else "<inherited>",
             os.environ.get("TORCHDYNAMO_DISABLE", "<unset>"),
         )
-        for i, s in enumerate(self.servers):
-            ray.get(s.launch.remote())
-            logger.info(
-                "ATOMReplicaManager: replica %d/%d launched.", i + 1, num_replicas
-            )
+        self._launch_servers()
         logger.info(
             "ATOMReplicaManager: launched %d colocated rollout replicas (atom_tp=%d, workers=%d).",
             num_replicas,
             atom_tp,
             num_workers,
         )
+
+    def _launch_servers(self) -> None:
+        """Start every replica's engine, one after another unless
+        ``ATOMRL_ATOM_PARALLEL_LAUNCH=1``.
+
+        Each replica loads its own copy of the weights from local disk, so one at a
+        time costs the sum: about 10 minutes a TP8 Qwen3-235B-A22B replica, 40 for
+        four, before the first step.
+        """
+        import ray
+
+        n = len(self.servers)
+        if os.environ.get("ATOMRL_ATOM_PARALLEL_LAUNCH", "0") == "1":
+            ray.get([s.launch.remote() for s in self.servers])
+            logger.info("ATOMReplicaManager: %d replicas launched together.", n)
+            return
+        for i, s in enumerate(self.servers):
+            ray.get(s.launch.remote())
+            logger.info("ATOMReplicaManager: replica %d/%d launched.", i + 1, n)
 
     def _torch_compile_enabled(self) -> bool:
         """True when the ATOM engine will run torch.compile (no-eager or level>0)."""

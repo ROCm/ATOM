@@ -1,0 +1,117 @@
+# SPDX-License-Identifier: MIT
+# Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026 ATOM Project Contributors
+
+"""Colocated CUDA-IPC weight sync to an ATOM replica with TP > 1.
+
+An ATOM replica listens on its rank-0 socket only and copies every bucket to
+its other GPUs itself, so only the actor on the replica's first GPU sends.
+"""
+
+from __future__ import annotations
+
+import sys
+import typing
+from types import ModuleType, SimpleNamespace
+
+import pytest
+import torch
+from atomrl.workers.actor_worker import AtomActorWorker
+
+
+class _Sender:
+    built: typing.ClassVar[list[dict]] = []
+
+    def __init__(self, **kwargs):
+        _Sender.built.append(kwargs)
+        self.stats: dict[str, float] = {}
+
+    async def async_send_weights(self, stream):
+        # Not drained: the real stream moves every tensor to the device.
+        return True
+
+
+@pytest.fixture
+def worker(monkeypatch):
+    fake_ray = ModuleType("ray")
+    fake_ray.get_runtime_context = lambda: SimpleNamespace(get_job_id=lambda: "job-0")
+    monkeypatch.setitem(sys.modules, "ray", fake_ray)
+    fake_transfer = ModuleType("atomrl.engine.inference.bucketed_weight_transfer")
+    fake_transfer.BucketedWeightSender = _Sender
+    monkeypatch.setitem(
+        sys.modules,
+        "atomrl.engine.inference.bucketed_weight_transfer",
+        fake_transfer,
+    )
+    _Sender.built = []
+
+    w = object.__new__(AtomActorWorker)
+    # As an ATOM run's config: the TP is in atom_cfg, vllm_cfg keeps its default.
+    w.config = {
+        "policy": {
+            "generation_backend": "atom",
+            "model_name": "",
+            "generation": {"atom_cfg": {"tensor_parallel_size": 2}, "vllm_cfg": {}},
+        }
+    }
+    w._peak_carry_alloc = 0.0
+    w._peak_carry_reserved = 0.0
+    w.world_size = 4
+    return w
+
+
+@pytest.mark.parametrize("rank", [1, 3])
+def test_only_the_replicas_first_gpu_sends_to_atom(worker, rank) -> None:
+    drained: list[str] = []
+
+    def export():
+        # The Megatron engines' one-shot generator: its gathers are collectives,
+        # so a rank that sends nothing must still run it to the end.
+        for name in ("model.embed_tokens.weight", "model.norm.weight"):
+            drained.append(name)
+            yield name, torch.zeros(4, dtype=torch.bfloat16)
+
+    worker.rank = rank
+    worker._engine = SimpleNamespace(
+        get_per_tensor_param=lambda *a, **kw: (export(), None)
+    )
+
+    stats = worker.update_weights_ipc_send()
+
+    assert _Sender.built == []
+    assert drained == ["model.embed_tokens.weight", "model.norm.weight"]
+    assert stats["send_s"] == 0.0 and "total_s" in stats
+
+
+def test_a_replicas_first_gpu_sends_to_that_replica(worker) -> None:
+    worker.rank = 2
+    params = [("model.norm.weight", torch.zeros(4, dtype=torch.bfloat16))]
+    worker._engine = SimpleNamespace(
+        get_per_tensor_param=lambda *a, **kw: (params, None)
+    )
+
+    worker.update_weights_ipc_send()
+
+    [kwargs] = _Sender.built
+    assert kwargs["zmq_handle"].endswith("-replica-1-rank-0.sock")
+
+
+@pytest.mark.parametrize("rank", [1, 2])
+def test_the_export_is_read_by_the_replicas_first_ranks_only(worker, rank) -> None:
+    """The PP export may skip groups without a sender, and only during the sync."""
+    seen = []
+    engine = SimpleNamespace(export_consumer_ranks=None)
+
+    def get_per_tensor_param(*_a, **_kw):
+        seen.append(engine.export_consumer_ranks)
+        return [("model.norm.weight", torch.zeros(4, dtype=torch.bfloat16))], None
+
+    engine.get_per_tensor_param = get_per_tensor_param
+    worker.rank = rank
+    worker._engine = engine
+
+    worker.update_weights_ipc_send()
+
+    # TP2 replicas over 4 actors: ranks 0 and 2 send.
+    assert seen == [frozenset({0, 2})]
+    assert engine.export_consumer_ranks is None

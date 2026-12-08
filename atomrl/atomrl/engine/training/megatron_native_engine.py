@@ -319,6 +319,40 @@ import re
 _LAYER_RE = re.compile(r"(decoder\.layers\.)(\d+)(\.)")
 
 
+# A PP broadcast carries a run of a stage's tensors in one byte buffer, each at
+# an offset aligned for any dtype's view.
+_PP_CHUNK_ALIGN = 16
+
+
+def _pp_chunk_plan(metas, chunk_bytes: int) -> list[list[tuple[int, int, int]]]:
+    """Runs of a stage's ``(name, shape, dtype)`` entries that one PP broadcast
+    carries, as ``[(index, offset, nbytes), ...]``: consecutive, at most
+    ``chunk_bytes`` of aligned payload each; a tensor that does not fit an
+    empty chunk goes alone. Computed from the published metadata alone, so
+    every rank of the PP group cuts the same chunks."""
+    groups: list[list[tuple[int, int, int]]] = []
+    cur: list[tuple[int, int, int]] = []
+    size = 0
+    for i, (_, shape, dtype) in enumerate(metas):
+        nbytes = math.prod(shape) * torch.empty((), dtype=dtype).element_size()
+        padded = -(-nbytes // _PP_CHUNK_ALIGN) * _PP_CHUNK_ALIGN
+        if cur and size + padded > chunk_bytes:
+            groups.append(cur)
+            cur, size = [], 0
+        cur.append((i, size, nbytes))
+        size += padded
+    if cur:
+        groups.append(cur)
+    return groups
+
+
+def _pp_chunk_views(flat: torch.Tensor, metas, group):
+    """The tensors of one chunk, as views of its byte buffer."""
+    for i, off, n in group:
+        name, shape, dtype = metas[i]
+        yield name, flat[off : off + n].view(dtype).view(tuple(shape))
+
+
 def _pp_layer_offset(module) -> int:
     """Local->global layer offset for this pipeline stage, from the layers themselves.
 
@@ -651,6 +685,24 @@ class MegatronNativeEngine(MegatronBaseEngine):
             recompute_kwargs["recompute_num_layers"] = int(
                 ec.get("recompute_num_layers") or 1
             )
+        # Fused kernels for the same arithmetic, as NeMo-RL's Megatron defaults set
+        # them: TE's fused RoPE and Megatron's fused SwiGLU. Off unless asked, so a
+        # run that does not set them builds the config it did before.
+        fusion_kwargs: dict = {
+            key: True
+            for key in ("apply_rope_fusion", "bias_activation_fusion")
+            if ec.get(key)
+        }
+        # Uneven pipeline stages, as Megatron splits them: the first and last
+        # stage's layer counts, the layers between shared evenly. The layer
+        # offsets weights are named by come from Megatron (`_pp_layer_offset`).
+        pp_stage_kwargs: dict = {}
+        for key in (
+            "num_layers_in_first_pipeline_stage",
+            "num_layers_in_last_pipeline_stage",
+        ):
+            if ec.get(key) is not None:
+                pp_stage_kwargs[key] = int(ec[key])
 
         if self._spec.build_config is not None:
             det = ec.get("deterministic_mode")
@@ -707,6 +759,8 @@ class MegatronNativeEngine(MegatronBaseEngine):
                 # dispatchers pass the dense-model config validation that rejects
                 # the default allgather dispatcher under variable_seq_lengths.)
                 variable_seq_lengths=(pp > 1),
+                **pp_stage_kwargs,
+                **fusion_kwargs,
                 **moe_dispatcher_kwargs(
                     ec,
                     tp=tp,
@@ -914,7 +968,7 @@ class MegatronNativeEngine(MegatronBaseEngine):
         if self._overlap_param_gather and not self._overlap_grad_reduce:
             self._overlap_grad_reduce = True
         ddp_cfg = DistributedDataParallelConfig(
-            grad_reduce_in_fp32=True,
+            grad_reduce_in_fp32=bool(ec.get("grad_reduce_in_fp32", True)),
             overlap_grad_reduce=self._overlap_grad_reduce,
             overlap_param_gather=self._overlap_param_gather,
             use_distributed_optimizer=True,
@@ -969,6 +1023,8 @@ class MegatronNativeEngine(MegatronBaseEngine):
             **opt_kwargs,
         )
         self.optimizer = get_megatron_optimizer(opt_cfg, model_chunks=[self._ddp])
+        # Before a colocated rollout sizes its KV cache from what is left free.
+        self.release_grad_buffers()
 
         warmup = int(oc.get("lr_warmup_steps", 10))
         base_lr = float(oc.get("lr", 1e-6))
@@ -1563,28 +1619,136 @@ class MegatronNativeEngine(MegatronBaseEngine):
                 queue.append(item)
                 queued_bytes += item[1].numel() * item[1].element_size()
 
+        def _own_next(k, shape, dtype) -> torch.Tensor:
+            nonlocal queued_bytes
+            if queue:
+                name, t = queue.popleft()
+                queued_bytes -= t.numel() * t.element_size()
+            else:
+                name, t = next(own)
+            _prefetch()
+            t = t.contiguous()
+            if (name, tuple(t.shape), t.dtype) != (k, tuple(shape), dtype):
+                raise AssertionError(
+                    f"PP owner produced {(name, tuple(t.shape), t.dtype)}, "
+                    f"metadata said {(k, tuple(shape), dtype)}"
+                )
+            return t
+
+        # One broadcast per run of tensors rather than per tensor: a MoE stage
+        # holds tens of thousands of expert tensors, each broadcast across nodes
+        # a latency rather than a bandwidth (Qwen3-235B at PP2: 200 s a sync).
+        chunk_bytes = self._agreed_pp_chunk_mb() << 20
+        sink = getattr(self, "export_sink_rank", None)
+        if sink is not None:
+            yield from self._stream_to_sink(
+                sink,
+                pp_group,
+                pp_rank,
+                gathered_meta,
+                chunk_bytes,
+                _own_next,
+                _prefetch,
+            )
+            return
+        consumers = getattr(self, "export_consumer_ranks", None)
+        if consumers is not None and not any(
+            dist.get_global_rank(pp_group, i) in consumers for i in range(pp)
+        ):
+            # Nobody in this PP group reads the export, so each stage stays
+            # where it is. Its gathers still run: they are TP / EP collectives
+            # that the consuming ranks of the same stage wait on.
+            yield from own
+            return
         for src in range(pp):
             src_global = dist.get_global_rank(pp_group, src)
             if src != pp_rank:
                 _prefetch()
-            for k, shape, dtype in gathered_meta[src]:
-                if src == pp_rank:
-                    if queue:
-                        name, t = queue.popleft()
-                        queued_bytes -= t.numel() * t.element_size()
+            metas = gathered_meta[src]
+            for group in _pp_chunk_plan(metas, chunk_bytes):
+                if len(group) == 1:
+                    k, shape, dtype = metas[group[0][0]]
+                    if src == pp_rank:
+                        t = _own_next(k, shape, dtype)
                     else:
-                        name, t = next(own)
-                    _prefetch()
-                    t = t.contiguous()
-                    if (name, tuple(t.shape), t.dtype) != (k, tuple(shape), dtype):
-                        raise AssertionError(
-                            f"PP owner produced {(name, tuple(t.shape), t.dtype)}, "
-                            f"metadata said {(k, tuple(shape), dtype)}"
-                        )
-                else:
-                    t = torch.empty(shape, dtype=dtype, device="cuda")
-                dist.broadcast(t, src=src_global, group=pp_group)
-                yield k, t
+                        t = torch.empty(shape, dtype=dtype, device="cuda")
+                    dist.broadcast(t, src=src_global, group=pp_group)
+                    yield k, t
+                    continue
+                flat = torch.empty(
+                    group[-1][1] + group[-1][2], dtype=torch.uint8, device="cuda"
+                )
+                if src == pp_rank:
+                    for i, off, n in group:
+                        t = _own_next(*metas[i])
+                        flat[off : off + n].copy_(t.reshape(-1).view(torch.uint8))
+                dist.broadcast(flat, src=src_global, group=pp_group)
+                yield from _pp_chunk_views(flat, metas, group)
+
+    @staticmethod
+    def _stream_to_sink(
+        sink, pp_group, pp_rank, gathered_meta, chunk_bytes, own_next, prefetch
+    ):
+        """``_full_named_params`` for an export only ``sink`` (a global rank)
+        consumes, such as the RDMA sender: the whole model reaches the sink and
+        nobody else. Each stage still gathers its own tensors in the same order
+        on every rank; the other stages' members of the sink's PP group send
+        them to it point-to-point, in chunks, and every other rank keeps its
+        stage to itself -- no copies of a stage cross nodes for ranks that
+        throw them away."""
+        pp = dist.get_world_size(pp_group)
+        members = [dist.get_global_rank(pp_group, i) for i in range(pp)]
+        carry = sink in members
+        sink_stage = members.index(sink) if carry else None
+        is_sink = dist.get_rank() == sink
+        for src in range(pp):
+            if src != pp_rank:
+                prefetch()
+            metas = gathered_meta[src]
+            if src == pp_rank:
+                send = carry and src != sink_stage
+                for group in _pp_chunk_plan(metas, chunk_bytes):
+                    tensors = [own_next(*metas[i]) for i, _, _ in group]
+                    if send:
+                        if len(group) == 1:
+                            dist.send(tensors[0], dst=sink, group=pp_group)
+                        else:
+                            flat = torch.empty(
+                                group[-1][1] + group[-1][2],
+                                dtype=torch.uint8,
+                                device="cuda",
+                            )
+                            for (_, off, n), t in zip(group, tensors):
+                                flat[off : off + n].copy_(
+                                    t.reshape(-1).view(torch.uint8)
+                                )
+                            dist.send(flat, dst=sink, group=pp_group)
+                    for (i, _, _), t in zip(group, tensors):
+                        yield metas[i][0], t
+            elif is_sink:
+                src_global = members[src]
+                for group in _pp_chunk_plan(metas, chunk_bytes):
+                    if len(group) == 1:
+                        k, shape, dtype = metas[group[0][0]]
+                        t = torch.empty(shape, dtype=dtype, device="cuda")
+                        dist.recv(t, src=src_global, group=pp_group)
+                        yield k, t
+                        continue
+                    flat = torch.empty(
+                        group[-1][1] + group[-1][2], dtype=torch.uint8, device="cuda"
+                    )
+                    dist.recv(flat, src=src_global, group=pp_group)
+                    yield from _pp_chunk_views(flat, metas, group)
+
+    @staticmethod
+    def _agreed_pp_chunk_mb() -> int:
+        """``ATOMRL_SYNC_PP_CHUNK_MB`` (default 512; 0 = a broadcast per tensor),
+        the smallest set anywhere: every rank of a PP group must cut the same
+        chunks. Collective over the default group."""
+        local = int(os.environ.get("ATOMRL_SYNC_PP_CHUNK_MB", "512") or 0)
+        low = torch.tensor([local], dtype=torch.int64, device="cuda")
+        dist.all_reduce(low, op=dist.ReduceOp.MIN)
+        return max(0, int(low[0]))
 
     @staticmethod
     def _agreed_prefetch_mb() -> int:
@@ -2265,6 +2429,14 @@ class MegatronNativeEngine(MegatronBaseEngine):
             )
 
     def engine_update_policy(self, batch):
+        self.restore_grad_buffers()
+        try:
+            return self._update_policy(batch)
+        finally:
+            self.release_grad_buffers()
+            self.release_fp8_weight_caches()
+
+    def _update_policy(self, batch):
         if self._spec.pre_forward_check is not None:
             self._spec.pre_forward_check(self)
         if self._caps.requires_pipeline_forward:
@@ -2430,7 +2602,7 @@ class MegatronNativeEngine(MegatronBaseEngine):
 
         _mem_diag_end("update")
         self._nan_scan(losses)
-        update_successful, grad_norm, _ = self.optimizer.step()
+        update_successful, grad_norm, _ = self._step_optimizer()
         _mem_diag_end("update+optstep")
         if not update_successful:
             logger.warning("PP optimizer.step reported update_successful=False")
@@ -2441,7 +2613,7 @@ class MegatronNativeEngine(MegatronBaseEngine):
         # the (global) grad_norm/lr so the controller's metric averaging isn't
         # diluted with zeros from non-last stages.
         if not self._is_last_stage:
-            return {"grad_norm": gn, "lr": lr}
+            return {"grad_norm": gn, "lr": lr, **self._skip_metrics()}
 
         # Aggregate metrics on the last stage (where losses were computed).
         loss_accum = ppo_kl_sum = ppo_kl_tok = rc_kl_sum = rc_kl_tok = 0.0
@@ -2460,6 +2632,7 @@ class MegatronNativeEngine(MegatronBaseEngine):
             "loss": loss_accum / max(1, n_rows),
             "lr": lr,
             "grad_norm": gn,
+            **self._skip_metrics(),
         }
         if ppo_kl_tok > 0:
             metrics["ppo_kl_sum"] = ppo_kl_sum

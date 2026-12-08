@@ -643,3 +643,38 @@ def test_actor_grpo_reports_sum_of_global_microbatch_contributions(
     metrics = worker.update_policy(batch)
 
     assert metrics["loss"] == pytest.approx(0.5)
+
+
+def test_megatron_native_memory_and_fusion_options_reach_engine_config() -> None:
+    # The engine config is built from a list of keys; a key missing there is
+    # dropped without a word, as these were the first time they were set.
+    worker = object.__new__(AtomActorWorker)
+    worker.config = {}
+    options = {
+        "reference_weights_on_cpu": True,
+        "release_grads_between_updates": True,
+        "apply_rope_fusion": True,
+        "bias_activation_fusion": True,
+        "ddp_bucket_size": 40_000_000,
+        "overlap_grad_reduce": True,
+    }
+
+    engine_config = worker._build_engine_config(
+        "megatron_native", {"megatron_cfg": options}, {}
+    )
+
+    assert {k: engine_config[k] for k in options} == options
+
+
+def test_megatron_native_nonfinite_guards_reach_engine_config() -> None:
+    worker = object.__new__(AtomActorWorker)
+    worker.config = {}
+    options = {"skip_nonfinite_grad": True, "mask_nonfinite_rollout_logprobs": True}
+
+    engine_config = worker._build_engine_config(
+        "megatron_native", {"megatron_cfg": options}, {}
+    )
+    default = worker._build_engine_config("megatron_native", {"megatron_cfg": {}}, {})
+
+    assert {k: engine_config[k] for k in options} == options
+    assert not any(default[k] for k in options)
