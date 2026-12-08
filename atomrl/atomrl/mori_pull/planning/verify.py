@@ -10,7 +10,6 @@ import os
 from typing import Optional
 
 import torch
-
 from mori.pull.torch.apply import apply_plan
 from mori.pull.torch.views import apply_view
 

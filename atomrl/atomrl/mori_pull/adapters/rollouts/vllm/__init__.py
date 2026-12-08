@@ -5,9 +5,9 @@
 """vLLM rollout adapter.
 
 ``adapter``: ``VllmAdapter``, ``layout_key`` and the supported engine arguments.
-``runtime``: ``VllmRuntimeSide`` and ``VllmWeightSyncMixin``, used in the live engine.
+``runtime``: ``VllmRuntimeSide`` and ``rollout_call``, used in the live engine.
 ``model``: one rank on CPU (``CpuVllm``). ``probe`` and ``probe_worker``: every rank
-under torchrun. Names load on first use, so importing the mixin does not import vLLM's
+under torchrun. Names load on first use, so importing ``rollout_call`` does not import vLLM's
 probe code.
 """
 
@@ -16,13 +16,13 @@ _EXPORTS = {
     "VllmRuntimeSide": "runtime",
     "layout_key": "adapter",
     "check_engine_args": "adapter",
-    "VllmWeightSyncMixin": "runtime",
+    "rollout_call": "runtime",
 }
 
 __all__ = [
     "VllmAdapter",
     "VllmRuntimeSide",
-    "VllmWeightSyncMixin",
+    "rollout_call",
     "check_engine_args",
     "layout_key",
 ]

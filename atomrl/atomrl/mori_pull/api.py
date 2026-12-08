@@ -107,7 +107,7 @@ class WeightSink:
                 and rollout_key
                 and model_dir
             ):
-                from atomrl.mori_pull.build.builder import build_plan
+                from atomrl.mori_pull.planning.builder import build_plan
 
                 result = build_plan(
                     model_dir=model_dir,

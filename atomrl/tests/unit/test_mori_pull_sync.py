@@ -116,7 +116,7 @@ def test_dispatcher_waits_for_every_replica_before_raising():
 def test_the_weight_sync_symbols_atomrl_imports_exist():
     pytest.importorskip("mori.pull")
     for module, name in (
-        ("atomrl.mori_pull.adapters.rollouts.vllm.runtime", "VllmWeightSyncMixin"),
+        ("atomrl.mori_pull.adapters.rollouts.vllm.runtime", "rollout_call"),
         ("atomrl.mori_pull.adapters.trainers.megatron.runtime", "MegatronChunksSide"),
         ("atomrl.mori_pull.runtime", "trainer_call"),
         ("atomrl.mori_pull.session", "Session"),

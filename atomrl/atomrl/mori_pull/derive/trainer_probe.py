@@ -11,8 +11,8 @@ import os
 
 import torch
 
-from atomrl.mori_pull.build.launch import torchrun
 from atomrl.mori_pull.derive.source_map import ParamMap, SourceMap
+from atomrl.mori_pull.planning.launch import torchrun
 
 
 class SimulatedTrainer:

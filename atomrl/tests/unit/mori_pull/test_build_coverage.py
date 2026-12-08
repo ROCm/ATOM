@@ -6,14 +6,14 @@
 
 import pytest
 import torch
-from atomrl.mori_pull.build.builder import _require_full_coverage
-from atomrl.mori_pull.build.verify import verify_plan
 from atomrl.mori_pull.derive.join import correspond
 from atomrl.mori_pull.derive.source_map import (
     CheckpointIndex,
     CheckpointTensor,
     capture,
 )
+from atomrl.mori_pull.planning.builder import _require_full_coverage
+from atomrl.mori_pull.planning.verify import verify_plan
 from mori.pull.plan.plan import plan_rounds
 
 INDEX = CheckpointIndex([CheckpointTensor("W", (4, 6), "BF16", 100, 24)])

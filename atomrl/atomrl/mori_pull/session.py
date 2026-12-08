@@ -31,7 +31,7 @@ class Dispatcher(Protocol):
     forwarding call on every rank of every replica, replica ``i`` getting
     ``per_replica[i]``; one result per replica, a list in rank order when the replica
     has several ranks. For ``init_sink`` the forwarding call merges
-    ``per_replica[i]["ranks"][j]`` into rank ``j``'s kwargs (``VllmWeightSyncMixin``).
+    ``per_replica[i]["ranks"][j]`` into rank ``j``'s kwargs (``rollout_call``).
     """
 
     async def trainers(self, fn: str, **kw) -> list: ...
@@ -67,7 +67,7 @@ def resolve_plan(
         raise ValueError(
             "weight sync plan=auto needs model_dir, trainer and rollout layouts"
         )
-    from atomrl.mori_pull.build.builder import build_plan
+    from atomrl.mori_pull.planning.builder import build_plan
 
     result = build_plan(
         model_dir=model_dir,

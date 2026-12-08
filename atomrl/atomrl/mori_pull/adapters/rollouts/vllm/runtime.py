@@ -2,11 +2,10 @@
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
 # Copyright (c) 2026 ATOM Project Contributors
 
-"""Live vLLM ranks at sync time: the write targets and the worker-extension mixin.
+"""Live vLLM ranks at sync time: the write targets and the rollout-rank call.
 
-``VllmWeightSyncMixin`` is the rollout-rank forwarding target for any framework: mix
-it into the framework's vLLM worker extension and route the framework's
-``collective_rpc("weight_sync_call", kwargs={"fn": ..., "kw": ...})`` to it.
+``VllmRuntimeSide`` holds one rank's parameters; ``rollout_call`` is what a vLLM worker
+extension forwards ``weight_sync_call`` to.
 """
 
 from __future__ import annotations
@@ -71,41 +70,46 @@ class VllmRuntimeSide(RolloutSide):
         return Placement(self._rank, self._local_gpu, self._host)
 
 
-class VllmWeightSyncMixin:
-    def weight_sync_call(self, fn: str, kw: dict | None = None) -> Any:
-        kw = dict(kw or {})
-        if fn == "node":
-            return runtime.node()
-        if fn == "receive":
-            return runtime.receive(**kw)
-        if fn != "init_sink":
-            raise ValueError(f"unknown weight sync rollout call {fn!r}")
+def rollout_call(worker, fn: str, kw: dict | None = None) -> Any:
+    """Rollout-rank target of ``weight_sync_call``, for any framework's vLLM worker.
 
-        import torch.distributed as dist
-        from vllm.distributed import parallel_state
+    The framework's worker extension forwards its
+    ``collective_rpc("weight_sync_call", kwargs={"fn": ..., "kw": ...})`` here, as the
+    trainer side forwards to ``atomrl.mori_pull.runtime.trainer_call``.
+    """
+    kw = dict(kw or {})
+    if fn == "node":
+        return runtime.node()
+    if fn == "receive":
+        return runtime.receive(**kw)
+    if fn != "init_sink":
+        raise ValueError(f"unknown weight sync rollout call {fn!r}")
 
-        world_group = parallel_state.get_world_group()
-        world, me = int(world_group.world_size), int(world_group.rank_in_group)
-        replica = int(kw.pop("replica"))
-        engine_ranks = [replica * world + i for i in range(world)]
-        dst_rank = engine_ranks[me]
-        ranks = kw.pop("ranks", None)
-        if ranks is not None:
-            kw.update(ranks[me])
+    import torch.distributed as dist
+    from vllm.distributed import parallel_state
 
-        def exchange(obj):
-            out = [None] * world
-            dist.all_gather_object(out, obj, group=world_group.cpu_group)
-            return out
+    world_group = parallel_state.get_world_group()
+    world, me = int(world_group.world_size), int(world_group.rank_in_group)
+    replica = int(kw.pop("replica"))
+    engine_ranks = [replica * world + i for i in range(world)]
+    dst_rank = engine_ranks[me]
+    ranks = kw.pop("ranks", None)
+    if ranks is not None:
+        kw.update(ranks[me])
 
-        side = VllmRuntimeSide(
-            dict(self.model_runner.model.named_parameters()),
-            dst_rank,
-            local_gpu=int(getattr(self, "local_rank", 0)),
-            host=kw.get("host"),
-            model=self.model_runner.model,
-            model_config=self.model_runner.vllm_config.model_config,
-        )
-        return runtime.init_sink(
-            side, dst_rank=dst_rank, engine_ranks=engine_ranks, exchange=exchange, **kw
-        )
+    def exchange(obj):
+        out = [None] * world
+        dist.all_gather_object(out, obj, group=world_group.cpu_group)
+        return out
+
+    side = VllmRuntimeSide(
+        dict(worker.model_runner.model.named_parameters()),
+        dst_rank,
+        local_gpu=int(getattr(worker, "local_rank", 0)),
+        host=kw.get("host"),
+        model=worker.model_runner.model,
+        model_config=worker.model_runner.vllm_config.model_config,
+    )
+    return runtime.init_sink(
+        side, dst_rank=dst_rank, engine_ranks=engine_ranks, exchange=exchange, **kw
+    )

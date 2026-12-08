@@ -12,9 +12,10 @@ import os
 import time
 from typing import Any, Optional, Sequence
 
+from mori.pull.plan.plan import merge_plans, plan_rounds
+
 from atomrl.mori_pull import hooks, registry
 from atomrl.mori_pull.derive.join import correspond
-from mori.pull.plan.plan import merge_plans, plan_rounds
 from atomrl.mori_pull.derive.source_map import CheckpointIndex, checkpoint_map
 
 
@@ -28,9 +29,8 @@ def code_versions(adapters=()) -> dict:
     ``adapters`` are the trainer and rollout adapters in use: each names the files it
     owns (``code_paths``) and reports its engine's package versions (``versions()``).
     """
-    import torch
-
     import mori.pull.plan.plan as pull_plan
+    import torch
 
     root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
     paths = (
@@ -38,7 +38,7 @@ def code_versions(adapters=()) -> dict:
         "derive/trainer_probe_worker.py",
         "derive/trainer_probe.py",
         "derive/join.py",
-        "build/builder.py",
+        "planning/builder.py",
         *(p for a in adapters for p in a.code_paths),
         pull_plan.__file__,
     )
@@ -54,7 +54,7 @@ def code_versions(adapters=()) -> dict:
         elif os.path.isfile(path):
             with open(path, "rb") as fh:
                 h.update(fh.read())
-    out = {"weight_sync_sources": h.hexdigest(), "torch": torch.__version__}
+    out = {"mori_pull_sources": h.hexdigest(), "torch": torch.__version__}
     for a in adapters:
         out.update(a.versions())
     return out
@@ -291,7 +291,7 @@ def build_plan(
     _log(f"plan.pt -> {plan_path} ({report['total_s']}s)", t0)
 
     if verify:
-        from atomrl.mori_pull.build.verify import verify_checkpoint_plan, verify_plan
+        from atomrl.mori_pull.planning.verify import verify_checkpoint_plan, verify_plan
 
         src = trainer_a.real_states(
             model_dir,

@@ -266,7 +266,7 @@ def receive(version: int, verify: bool = False) -> dict:
 
 
 def _log_sync_stats(out: dict) -> None:
-    """One greppable ``ATOMRL_WS_STATS`` line per sync per rank (scalars only)."""
+    """One greppable ``ATOMRL_MORI_PULL_STATS`` line per sync per rank (scalars only)."""
     keys = {
         k: v for k, v in out.items() if isinstance(v, (int, float)) and k != "version"
     }
@@ -274,7 +274,8 @@ def _log_sync_stats(out: dict) -> None:
     if reads:
         keys["avg_read_kb"] = nbytes / reads / 1024
     print(
-        "ATOMRL_WS_STATS " + " ".join(f"{k}={v:.4g}" for k, v in sorted(keys.items())),
+        "ATOMRL_MORI_PULL_STATS "
+        + " ".join(f"{k}={v:.4g}" for k, v in sorted(keys.items())),
         flush=True,
     )
 

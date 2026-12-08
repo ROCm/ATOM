@@ -11,8 +11,8 @@ from typing import ClassVar
 import pytest
 import torch
 from atomrl.mori_pull import registry
-from atomrl.mori_pull.build.builder import build_plan
 from atomrl.mori_pull.derive.source_map import CheckpointIndex, capture
+from atomrl.mori_pull.planning.builder import build_plan
 from mori.pull.plan.plan import Plan
 from safetensors.torch import save_file
 

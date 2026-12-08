@@ -81,7 +81,7 @@ def test_framework_factory_builds_each_rank(tmp_path, monkeypatch, all_ranks):
 
 def test_any_framework_plans_through_the_factory_adapter(tmp_path, monkeypatch):
     from atomrl.mori_pull import registry
-    from atomrl.mori_pull.build.builder import build_plan
+    from atomrl.mori_pull.planning.builder import build_plan
     from mori.pull.plan.plan import Plan
 
     from tests.unit.mori_pull.test_registry import StubRollout

@@ -81,7 +81,7 @@ def _copy_vllm_runtime_env(env_vars: dict[str, str]) -> None:
     # mori_pull's tuning and debug switches are read in the vLLM worker; without
     # this they silently stop at the driver.
     for key, val in os.environ.items():
-        if key.startswith(("MORI_PULL_", "ATOMRL_WS_")):
+        if key.startswith(("MORI_PULL_", "ATOMRL_MORI_PULL_")):
             env_vars[key] = val
 
 

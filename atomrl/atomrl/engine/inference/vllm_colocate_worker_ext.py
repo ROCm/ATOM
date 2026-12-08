@@ -461,11 +461,11 @@ class vLLMColocateWorkerExtension:
     def weight_sync_call(self, fn: str, kw: dict | None = None) -> object:
         """Rollout-rank target of ``weight_sync.backend=mori_pull``."""
         from atomrl.mori_pull.adapters.rollouts.vllm.runtime import (
-            VllmWeightSyncMixin,
+            rollout_call,
         )
 
         try:
-            return VllmWeightSyncMixin.weight_sync_call(self, fn, kw)
+            return rollout_call(self, fn, kw)
         except Exception:
             # collective_rpc hands the driver only the error string; keep the stack.
             logger.exception(
