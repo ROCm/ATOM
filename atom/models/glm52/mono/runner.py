@@ -542,13 +542,16 @@ class Glm52MonoRunner:
                     weights = layer_weights(
                         layer, rank, npes, attention=attention, with_indexer=False
                     )
-                    mapped.append(
-                        (
-                            layer.layer_idx,
-                            weights,
-                            prepare_glm5_weights(weights, attention),
-                        )
-                    )
+                    prepared = prepare_glm5_weights(weights, attention)
+                    if attention is AttentionWeight.FP8_BLOCK128:
+                        # The row-major block-FP8 projections `layer_weights`
+                        # made are only the packer's input: the layer op reads
+                        # `prepared` over `weights.t`. Point `weights.t` at the
+                        # packed tensors so the row-major copies are freed here,
+                        # one layer at a time, instead of held for the run.
+                        for key in ("w_qkv_a", "w_q_b", "w_o"):
+                            weights.t[key] = prepared[key]
+                    mapped.append((layer.layer_idx, weights, prepared))
         # `Exception`, not (MonoUnsupported, ValueError): every one of these four
         # blocks hands its verdict to `tp_uniform_local_validation`, which is
         # COLLECTIVE. A failure the narrow tuple missed -- `torch.OutOfMemoryError`
