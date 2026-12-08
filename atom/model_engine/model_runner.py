@@ -2798,9 +2798,13 @@ class ModelRunner:
             # counts in its own page, and the transfer protocol addresses
             # ``req.block_ids``, which are the scheduler's.
             transfer_tensors.set_block_count(num_kvcache_blocks)
+        state_transfer = self.state_builder.state_transfer()
         if (
             self._kv_pool_memory().shares_blocks
-            and not self.state_builder.state_transfer().replays
+            and not state_transfer.replays
+            # No per-request state to hand over (MiniMax-M3's paged KV and
+            # index cache): another rank's PAGE block is the whole hit.
+            and state_transfer.kind != "none"
         ):
             # Another rank's block carries PAGE only; without bounded replay a
             # hit would need a STATE checkpoint it lacks.
@@ -2811,9 +2815,9 @@ class ModelRunner:
         if pool.numel():
             # A backend that moves blocks itself has to know where a block's
             # bytes are; the PAGE regions are that, in the scheduler's ids.
-            self._kv_pool_memory().bind_layout(
+            self._kv_pool_memory().bind_transfer_layout(
                 pool,
-                transfer_tensors.block_regions if transfer_tensors is not None else (),
+                transfer_tensors,
                 num_kvcache_blocks,
             )
         else:
@@ -4388,6 +4392,18 @@ class ModelRunner:
         callback = getattr(connector, "after_forward", None)
         if callable(callback):
             callback()
+
+    def record_kv_pool_progress(self, applied_stamp: int) -> int:
+        """Fence scheduler metadata on the owner stream without a forward."""
+        memory = self._kv_pool_memory_provider
+        if memory is None or not memory.shares_blocks:
+            raise RuntimeError("no resident shared KV pool to report progress for")
+        with torch.cuda.device(self.device):
+            stamp = memory.writes_issued()
+        if stamp is None or stamp < applied_stamp:
+            raise RuntimeError("KV pool event did not cover the applied metadata")
+        # The event is queued; the reporter still waits for it before Commit.
+        return stamp
 
     def _record_kv_cache_ready(self, batch: ScheduledBatch) -> None:
         """Publish completed chunk snapshots and the legacy final-ready event."""

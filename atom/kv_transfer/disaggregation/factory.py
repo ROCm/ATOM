@@ -638,10 +638,15 @@ class KVConnectorFactory:
         A transport that lets a peer map this rank's KV cache needs the pool
         in memory it can export (`KVConnectorBase.allocate_kv_pool`); None
         leaves the model runner to allocate it. Walks a `multi`'s subs like
-        `kv_budget_reserve_bytes`.
+        `kv_budget_reserve_bytes`. None too next to a ``umbp_pool``: that pool
+        supplies the arena (`KVConnectorBase.kv_pool_memory`), which the
+        other connectors register as it is.
         """
 
-        for name, leaf_config in cls.leaf_connectors(config) or ():
+        leaves = list(cls.leaf_connectors(config) or ())
+        if any(name == "umbp_pool" for name, _ in leaves):
+            return None
+        for name, leaf_config in leaves:
             pool = cls._worker_class(name, leaf_config).allocate_kv_pool(
                 leaf_config, nbytes, device
             )

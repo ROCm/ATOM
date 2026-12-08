@@ -22,10 +22,38 @@ from atom.kv_transfer.disaggregation.utils import (  # noqa: F401
     MAX_RDMA_CHUNK_BYTES,
     chunk_tensor_for_rdma,
 )
+from atom.model_engine.kv_block_pool import KVPoolMemory
 
 logger = logging.getLogger("atom")
 
 _chunk_tensor_for_rdma = chunk_tensor_for_rdma
+
+
+class FabricPoolMemory(KVPoolMemory):
+    """A final KV arena in MORI's scoped allocator, without pool sharing."""
+
+    def __init__(self):
+        self._arena = None
+
+    def allocate(self, nbytes, device):
+        import torch
+        from mori.io import make_fabric_mem_pool
+
+        if self._arena is not None:
+            raise RuntimeError("MORIIO FABRIC KV memory allows one allocation")
+        device = torch.device(device)
+        if device.type != "cuda" or nbytes <= 0:
+            raise ValueError("MORIIO FABRIC KV memory needs nonempty GPU memory")
+        pool = make_fabric_mem_pool()
+        with torch.cuda.device(device), torch.cuda.use_mem_pool(pool):
+            arena = torch.empty(nbytes, dtype=torch.uint8, device=device)
+            # Keep the pool alive with the allocation, including tensor views.
+            self._arena = arena
+            arena._mori_fabric_mem_pool = pool
+            # Some FABRIC runtimes do not implement hipMemset.
+            torch.bitwise_and(arena, 0, out=arena)
+        return arena
+
 
 # ---------------------------------------------------------------------------
 # MoRIIO availability check
@@ -71,7 +99,7 @@ class MoRIIOAgentMetadata(
     # Region-mode layout (JSON list of [name, kind, unit_bytes, total_bytes,
     # reverse_indexed, chunk_bytes]), or None for per-layer registration.
     region_layout: str | None = None
-    # PAGE layout (``moriio_backend`` ``fabric``): the packed descriptor of the
+    # PAGE layout (``protocol`` ``fabric``): the packed descriptor of the
     # one buffer holding every PAGE region, and per region, in publication
     # order, ``[offset in that buffer, bytes per block, semantic role]``.
     page_desc: bytes | None = None

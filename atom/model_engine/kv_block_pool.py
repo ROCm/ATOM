@@ -65,6 +65,14 @@ class KVBlockPool(ABC):
     #: a sequence back while `fetch_pending`), rather than `fetch` in line.
     async_fetch: bool = False
 
+    #: Whether other pools copy out what this one publishes, whether or not it
+    #: fetches itself: an indexed block may be read from outside this process
+    #: at any time, so its bytes have to stay as published.
+    read_by_other_pools: bool = False
+
+    #: Latest metadata Apply that needs an owner device event at or after it.
+    owner_progress_stamp: int = 0
+
     # ------------------------------- counts -------------------------------- #
     @property
     @abstractmethod
@@ -209,9 +217,16 @@ class KVBlockPool(ABC):
         """Whether a background copy for `owner` is still in flight."""
         return False
 
-    def poll_fetches(self) -> None:
+    def wait_fetch(self, owner: Hashable, timeout_s: float) -> bool:
+        """Wait at most `timeout_s` for `owner`'s background copy to finish.
+        True once none is in flight for it: landed or failed, either way
+        `poll_fetches` has what to do with it."""
+        return True
+
+    def poll_fetches(self, new_pass: bool = True) -> None:
         """Index what finished background copies brought in. Once per
-        scheduling pass, before any prefix walk."""
+        scheduling pass, before any prefix walk (`new_pass`), and again within
+        a pass by a scheduler that waited for copies it had just started."""
 
     def take_block_copies(self) -> tuple[tuple[int, int], ...]:
         """Whole-block copies (source id, destination id) the batch being
@@ -257,7 +272,15 @@ class KVPoolMemory(ABC):
         moves blocks itself needs this; one that does not ignores it.
         """
 
-    def writes_issued(self) -> None:
+    def bind_transfer_layout(self, buf, transfer_tensors, num_blocks: int) -> None:
+        """Bind the PAGE layout, retaining semantic identities when needed."""
+        self.bind_layout(
+            buf,
+            transfer_tensors.block_regions if transfer_tensors is not None else (),
+            num_blocks,
+        )
+
+    def writes_issued(self) -> int | None:
         """Every write of one forward into the pool has been issued.
 
         Called by the runner on the thread and stream it issues them on, once
@@ -265,6 +288,8 @@ class KVPoolMemory(ABC):
         device is done. A backend that lets another process read or fill
         blocks needs to know when they are, and this is where it can find out
         (a device event recorded here completes after every earlier write).
+        Also called before idle, after the scheduler's final metadata Apply.
+        Return the recorded event's progress stamp, or None for a local pool.
         """
 
     def close(self) -> None:

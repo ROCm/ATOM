@@ -383,6 +383,7 @@ def validate_runtime_config(config):
     """Gate unimplemented execution modes before weights or pools are loaded."""
     from atom.config import CUDAGraphMode
     from atom.kv_transfer.disaggregation.factory import KVConnectorFactory
+    from atom.utils import envs
 
     # The concrete legs, `multi` expanded; None for a `multi` that lists none.
     leaves = KVConnectorFactory.leaf_connectors(config)
@@ -425,38 +426,72 @@ def validate_runtime_config(config):
         ),
         (
             # `lmcache_mp` checkpoints STATE through the backend's PAGE-backed
-            # copies; Mooncake P/D moves whole PAGE units plus the request's one
+            # copies; P/D moves whole PAGE units plus the request's one
             # STATE slot (`get_kv_transfer_tensors`), and the Mooncake Store
-            # restores PAGE bytes and rebuilds the state by replay. MoRI-IO and
-            # in-process offload read SLOT codecs this runtime does not publish.
-            # P/D with CPU offload composes one Mooncake leg and one offload tier.
+            # restores PAGE bytes and rebuilds the state by replay. In-process
+            # offload reads SLOT codecs this runtime does not publish.
+            # P/D composes one transfer leg and one sharing tier.
             # A shared UMBP L1 pool (`umbp_pool`) moves PAGEs and replays STATE,
-            # like the Store; it provides the pool, so it stands alone.
+            # like the Store. It provides the pool and moves nothing a request
+            # waits for, so it runs alone or under the P/D leg, on
+            # either side: a producer's prefill takes a prefix another rank
+            # holds from the pool and replays the STATE; a consumer receives
+            # its PAGEs and its STATE slot whole and takes no prefix from the
+            # pool (`BlockManager._lands_whole_in_shared_pool`).
             (
-                "KV transfer other than lmcache_mp, mooncake_store, mooncake or "
-                "umbp_pool (multi: mooncake plus one offload tier)"
+                "KV transfer other than lmcache_mp, mooncake_store, mooncake, "
+                "moriio or umbp_pool (multi: one supported P/D and sharing tier)"
             ),
             names is None
             or any(
-                name not in ("lmcache_mp", "mooncake", "mooncake_store", "umbp_pool")
+                name
+                not in (
+                    "lmcache_mp",
+                    "mooncake",
+                    "mooncake_store",
+                    "moriio",
+                    "umbp_pool",
+                )
                 for name in names
             )
             or (
                 is_multi
                 and names
-                not in (["lmcache_mp", "mooncake"], ["mooncake", "mooncake_store"])
+                not in (
+                    ["lmcache_mp", "mooncake"],
+                    ["mooncake", "mooncake_store"],
+                    ["mooncake", "umbp_pool"],
+                    ["mooncake_store", "moriio"],
+                    ["moriio", "umbp_pool"],
+                )
             ),
         ),
         (
-            # Mooncake defaults a missing role to producer, but producer
+            # P/D connectors default a missing role to producer, but producer
             # detection (`kv_config_has_producer`) reads only an explicit one:
             # an implicit producer would keep deferred output and decode T0
             # into the slot before handing it over.
-            "Mooncake P/D without an explicit kv_role",
+            "P/D without an explicit kv_role",
             any(
-                name == "mooncake"
+                name in ("mooncake", "moriio")
                 and leaf.kv_transfer_config.get("kv_role")
                 not in ("kv_producer", "kv_consumer")
+                for name, leaf in leaves or ()
+            ),
+        ),
+        (
+            "MoRIIO P/D without protocol=fabric and moriio_mode=write",
+            any(
+                name == "moriio"
+                and (
+                    str(leaf.kv_transfer_config.get("protocol", "rdma")).strip().lower()
+                    != "fabric"
+                    or str(
+                        envs.ATOM_MORIIO_MODE
+                        or leaf.kv_transfer_config.get("moriio_mode", "read")
+                    ).lower()
+                    != "write"
+                )
                 for name, leaf in leaves or ()
             ),
         ),

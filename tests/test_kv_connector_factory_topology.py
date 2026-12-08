@@ -198,10 +198,10 @@ def test_mooncake_store_m3_reads_regions_dense_does_not():
 
 
 def test_nvfp4_pages_move_only_where_every_transport_declares_it():
-    """`moves_nvfp4_pages` on the registration: LMCache offload, Mooncake P/D and
-    the Store, alone or in a `multi`; one other transport beside them says no."""
+    """Declared NVFP4 transports compose; an incompatible leg refuses it."""
     pd, store = {"kv_connector": "mooncake"}, {"kv_connector": "mooncake_store"}
     lmcache = {"kv_connector": "lmcache_offload"}
+    pool = {"kv_connector": "umbp_pool"}
 
     def moves(kv_transfer_config):
         return KVConnectorFactory.topology_moves_nvfp4_pages(
@@ -215,9 +215,11 @@ def test_nvfp4_pages_move_only_where_every_transport_declares_it():
         "lmcache_offload",
         "mooncake",
         "mooncake_store",
+        "umbp_pool",
     )
-    assert moves(pd) and moves(store) and moves(lmcache)
+    assert moves(pd) and moves(store) and moves(lmcache) and moves(pool)
     assert moves(multi(pd, store)) and moves(multi(pd, lmcache))
+    assert moves(multi(pd, pool))
     assert not moves(multi(pd, {"kv_connector": "lmcache_mp"}))
     assert not moves({"kv_connector": "moriio"}) and not moves({})
     assert not moves(multi())  # unparsable: `_build_subconnectors` raises on it
