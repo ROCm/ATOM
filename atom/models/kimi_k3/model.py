@@ -1513,6 +1513,12 @@ class KimiKDAAttention(nn.Module):
     # custom op.
     k1_dp_f_b = None
     k1_dp_gate_stub = None
+    # ATOM_KIMI_KDA_ONORM_FUSION, read at construction: a speculative verify on
+    # aiter's Gluon conv + ReplaySSM kernel applies o_norm and o_proj's
+    # per-1x128 E8M0 quant to its output rows itself
+    # (`_spec_conv_replayssm_onorm`). A class default, as tests build modules
+    # with __new__.
+    onorm_fusion = False
 
     @property
     def mamba_type(self) -> str:
@@ -1657,6 +1663,9 @@ class KimiKDAAttention(nn.Module):
             quant_config=quant_config,
             prefix=f"{prefix}.o_proj",
         )
+        self.onorm_fusion = (
+            envs.ATOM_KIMI_KDA_ONORM_FUSION and o_norm_fuses_quant and o_e8m0
+        )
 
         # The decoder's input_layernorm can fuse its activation quant into the
         # single fused in_proj GEMM (q|k|v|g|b|f_a) that consumes the normed hidden
@@ -1771,11 +1780,13 @@ class KimiKDAAttention(nn.Module):
         cache,
         out,
         f_a=None,
+        onorm=None,
     ) -> bool:
         """Speculative verify under ReplaySSM with ATOM_REPLAYSSM_KDA_HIP=1: the
         short convolution and the recurrence as one aiter kernel, so q, k and v
         never go through memory.  False when that does not apply; the caller
         then runs causal_conv1d_update + replayssm_sigmoid_gating_delta_rule.
+        ``onorm``: ``replayssm_kda_conv_hip``'s (the output norm folded in).
         """
         if not getattr(kda_metadata, "replayssm", False):
             return False
@@ -1811,8 +1822,62 @@ class KimiKDAAttention(nn.Module):
             use_qk_l2norm_in_kernel=True,
             lower_bound=self._kda_gate_lower_bound,
             fork_slots=kda_metadata.replayssm_fork_slots,
+            onorm=onorm,
             **fused_gate,
         )
+
+    def _spec_conv_replayssm_onorm(
+        self,
+        kda_metadata,
+        mixed_qkv,
+        conv_state,
+        gate,
+        beta,
+        ssm_state,
+        cache,
+        out,
+        f_a,
+        out_gate,
+    ) -> tuple[torch.Tensor, torch.Tensor] | None:
+        """``_spec_conv_replayssm_hip`` with o_norm and o_proj's per-1x128 E8M0
+        quant applied by the kernel to its output rows
+        (``ATOM_KIMI_KDA_ONORM_FUSION``): ``o_norm``'s ``(fp8 [t, heads * 128],
+        E8M0 scale [t, heads])``, the same bytes, without ``out`` or the o_norm
+        launch. None where the kernel does not take the call (nothing ran)."""
+        if not self.onorm_fusion or not getattr(kda_metadata, "replayssm", False):
+            return None
+        t, heads, hd = out.shape
+        col_major = envs.ATOM_FP8_BLOCKSCALE_WEIGHT_PRESHUFFLE
+        o_fp8 = torch.empty(
+            (t, heads * hd), dtype=self.o_norm.quant_dtype, device=out.device
+        )
+        o_scale = torch.empty(
+            (heads, t) if col_major else (t, heads),
+            dtype=torch.uint8,
+            device=out.device,
+        )
+        onorm = (
+            self.o_norm.weight,
+            out_gate,
+            self.o_norm.variance_epsilon,
+            o_fp8,
+            o_scale,
+            col_major,
+        )
+        if not self._spec_conv_replayssm_hip(
+            kda_metadata,
+            mixed_qkv,
+            conv_state,
+            gate,
+            beta,
+            ssm_state,
+            cache,
+            out,
+            f_a,
+            onorm=onorm,
+        ):
+            return None
+        return o_fp8, o_scale.view(t, heads).view(dtypes.fp8_e8m0)
 
     def _run_kda(
         self,
@@ -2077,6 +2142,8 @@ class KimiKDAAttention(nn.Module):
             state_indices_in = state_indices
         query_start_loc = kda_metadata.non_spec_query_start_loc
 
+        # o_norm's (quantized, scale) where the verify kernel applied it
+        onormed = None
         if kda_metadata.num_prefills > 0:
             q, k, v = causal_conv1d_fn(
                 mixed_qkv.transpose(0, 1),
@@ -2235,6 +2302,23 @@ class KimiKDAAttention(nn.Module):
                     ssm_state_indices_in=decode_state_indices_in,
                     lower_bound=self._kda_gate_lower_bound,
                 )
+        elif kda_metadata.num_spec_decodes > 0 and (
+            onormed := self._spec_conv_replayssm_onorm(
+                kda_metadata,
+                mixed_qkv,
+                conv_state,
+                gate,
+                beta,
+                ssm_state,
+                cache,
+                out,
+                gate_f_a,
+                out_gate,
+            )
+        ):
+            # Speculative verify and o_norm done by one aiter kernel
+            # (ATOM_KIMI_KDA_ONORM_FUSION): `out` is not written.
+            pass
         elif kda_metadata.num_spec_decodes > 0 and self._spec_conv_replayssm_hip(
             kda_metadata,
             mixed_qkv,
@@ -2345,11 +2429,14 @@ class KimiKDAAttention(nn.Module):
         else:
             out.zero_()
 
-        normed = self.o_norm(
-            out,
-            rearrange(out_gate, "t (h d) -> t h d", d=self.head_dim),
-            is_prefill=kda_metadata.num_prefills > 0,
-        )
+        if onormed is not None:
+            normed = onormed
+        else:
+            normed = self.o_norm(
+                out,
+                rearrange(out_gate, "t (h d) -> t h d", d=self.head_dim),
+                is_prefill=kda_metadata.num_prefills > 0,
+            )
         # A fused per-token quant makes o_norm return (quantized, scale); feed it
         # straight to o_proj's x_scale path. Otherwise it is a bf16 tensor.
         if isinstance(normed, tuple):
