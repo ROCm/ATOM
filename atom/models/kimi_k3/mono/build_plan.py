@@ -10,6 +10,7 @@ import functools
 from dataclasses import dataclass
 from types import MappingProxyType
 
+from atom.models.kimi_k3.mono.kda_plan import gemv_staging
 from atom.models.kimi_k3.mono.kernels import layer as k2
 from atom.models.kimi_k3.mono.kernels.attention import kda as k1
 from atom.mono.dsa_indexer import kernel as kix
@@ -124,7 +125,7 @@ class K3Plan:
                 w8=c.w8,
                 replay_cap=self.replay_cap,
                 replay_window=self.replay_window,
-                **k1.gemv_staging(rows),
+                **gemv_staging(rows, qlen, c.w8),
             )
             for c in self.k1_layers
         }

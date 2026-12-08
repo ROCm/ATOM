@@ -279,7 +279,7 @@ class KdaPreBuild:
     replay_window: int = field(default=0, metadata={"sym": "w"})
     # column groups a ``gemv_groups`` unit (a staging: a load round trip and a
     # barrier). Two take that latency half as often; one holds half the weights
-    # in flight, leaving the VGPRs x loaded ahead needs (``gemv_staging``)
+    # in flight, leaving the VGPRs x loaded ahead needs (``kda_plan.gemv_staging``)
     gemv_unit: int = field(default=2, metadata={"sym": "u"})
     # units a ``gemv_groups`` unit's x is loaded ahead of its MFMAs (held in
     # VGPRs meanwhile): x was just written by other CTAs, so one unit ahead
@@ -796,23 +796,6 @@ def attnres(c, task, sg, on, tls):
     enter_stage("k1.mix")
     stage_mix(c, task)
     stamp(on, tls, c["tid"], 3)
-
-
-def gemv_staging(s: int) -> dict:
-    """``gemv_groups``' staging for an s-row step (``KdaPreBuild.gemv_unit`` /
-    ``x_ahead``): from three token groups on, a column group a unit with x
-    four units ahead; else two groups a unit with x one ahead; a width that
-    spills at those, its ``LEAN_STAGING``."""
-    if s in LEAN_STAGING:
-        return dict(LEAN_STAGING[s])
-    return {"gemv_unit": 1, "x_ahead": 4} if groups(s) >= 3 else {}
-
-
-# K4 (5-row) widths whose staging above spills (gfx950 AOT, both state pools,
-# with and without ReplaySSM), which the build gate then refuses: a column
-# group a unit, x fewer units ahead -- the same sums, served on mono.
-# shortcut: swept at K4 widths only; other spilling widths take the original path
-LEAN_STAGING = {25: {"gemv_unit": 1}, 45: {"gemv_unit": 1, "x_ahead": 3}}
 
 
 def xu_row(unit):
