@@ -6,7 +6,11 @@
 The wheel goes into other projects' images, pinned by version and sha256. So
 a commit has one version, a published version is never replaced, the wheel
 names no dependency and carries one executable that links no libpython, and
-atomesh's tags are not read as ATOM versions."""
+atomesh's tags are not read as ATOM versions.
+
+Not named test_atomesh_*.py: the ATOMesh benchmark workflow loads the files of
+that name with `unittest discover`, on a runner that has pyyaml and no pytest.
+These tests are pytest's, and the unit test job runs them."""
 
 import calendar
 import importlib.util

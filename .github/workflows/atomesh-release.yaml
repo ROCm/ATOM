@@ -76,7 +76,7 @@ concurrency:
 
 env:
   # The Rust the ATOM images build atomesh with (RUST_VERSION in docker/);
-  # tests/test_atomesh_release.py holds the three equal.
+  # tests/test_release_atomesh.py holds the three equal.
   RUST_VERSION: "1.94.0"
   MATURIN_VERSION: "1.16.0"
   # The oldest glibc the executable may need: Ubuntu 22.04's is 2.35.
