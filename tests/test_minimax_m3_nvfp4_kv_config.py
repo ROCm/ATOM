@@ -29,7 +29,8 @@ HEADS, KV_HEADS = 64, 4
     [
         ("gfx950", 4, False, None),  # TP4: 16 q heads per kv head
         ("gfx950", 2, False, None),  # TP2: 32 / 2 = 16
-        ("gfx942", 4, False, "needs gfx950"),
+        ("gfx1250", 4, False, None),
+        ("gfx942", 4, False, "needs gfx950 or gfx1250"),
         ("gfx950", 8, False, "got 8 at TP8"),  # kv heads replicate
         ("gfx950", 4, True, "top-k-reusing"),
     ],
@@ -166,3 +167,32 @@ def test_geometry_name():
     # The default name is what KV-transfer region roles were keyed on before.
     assert str(KvGeometry(1, 128)) == "h1d128"
     assert str(KvGeometry(1, 128, kv_format="nvfp4")) == "h1d128nvfp4"
+
+
+@pytest.mark.parametrize("heads", [1, 4])
+def test_nvfp4_pool_units_name_their_format_and_cut_by_head(heads):
+    """PD PAGE units of the pool: K/V and their scales are head-major per
+    128-token page (the page the sparse layers read them in), so each unit is
+    one run of this rank's heads, and each names its format: an e2m1 payload of
+    head_dim and E4M3 scales of head_dim / 16."""
+    block, dim = 128, 128
+    pool = MhaKvPool(
+        layers=2,
+        block_size=block,
+        num_kv_heads=heads,
+        head_dim=dim,
+        kv_dtype=torch.float8_e4m3fn,
+        kv_format="nvfp4",
+    )
+    pool.allocate(3, "cpu")
+    pages = pool.transfer_pages("mha", "mha.x", [10, 11], [block, block])
+    formats = {(p.unit_spec.field, p.unit_spec.dim, p.unit_spec.dtype) for p in pages}
+    assert formats == {
+        ("k", dim, "nvfp4"),
+        ("v", dim, "nvfp4"),
+        ("k_scale", dim // 16, "e4m3"),
+        ("v_scale", dim // 16, "e4m3"),
+    }
+    assert {p.unit_spec.layer for p in pages} == {10, 11}
+    for page in pages:
+        assert page.head_major_runs[0] == heads
