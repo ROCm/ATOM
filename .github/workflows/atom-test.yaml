@@ -851,6 +851,36 @@ jobs:
           path: accuracy_test_results/*.json
           if-no-files-found: ignore
 
+      # This run's per-rank checksums against the newest passing run's (main
+      # first) at the same points: post_load says whether the weights were
+      # loaded the same, post_eval whether they ended the same. Code that
+      # changes weight layout shows up here too. Reporting only.
+      - name: Compare checksums with a passing run
+        if: always() && matrix.output_length_check
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ github.token }}
+          MODEL_NAME: ${{ matrix.model_name }}
+        run: |
+          [ -d accuracy_test_results/diag ] || exit 0
+          base_dir=$(mktemp -d)
+          base=$(python3 .github/scripts/fetch_diag_baseline.py \
+            --model-name "$MODEL_NAME" --out "$base_dir" || true)
+          [ -n "$base" ] || { echo "No passing run to compare with."; exit 0; }
+          # The diag dir is root-owned (written in the container): keep the
+          # report on the host side.
+          report="${RUNNER_TEMP}/diag_baseline.txt"
+          echo "Baseline: run ${base}" | tee "$report"
+          for tag in post_load post_eval; do
+            python3 .github/scripts/diff_state_checksums.py \
+              --dir accuracy_test_results/diag --base-dir "$base_dir" \
+              --from "$tag" --to "$tag" --label "baseline ${tag}" | tee -a "$report"
+          done
+          {
+            echo "Checksums vs passing run ${base}:"
+            grep -h 'changed tensors in total\|skipped' "$report" | sed 's/^/- /'
+          } >> "$GITHUB_STEP_SUMMARY"
+
       # Fingerprint and per-rank state checksums of output_length_check cases
       # (collect_diagnostics.sh); kept out of accuracy-* so the dashboard
       # job's recursive *.json scan only sees lm_eval results.

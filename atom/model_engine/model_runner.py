@@ -1130,6 +1130,15 @@ class ModelRunner:
             self.attn_metadata_builder.build_mixed_prefill_banks()
         self.forward_done_event = torch.cuda.Event()
         initialize_eplb_runtime(self)
+        if envs.ATOM_DIAG_DIR:
+            # Weights as loaded and processed, before warmup or cudagraph
+            # capture run any kernel; pre_eval (after capture) and post_eval
+            # (after the eval) are diffed against this. Written by every rank
+            # itself, so pipeline stages are covered too.
+            try:
+                self.state_checksum("post_load")
+            except (OSError, RuntimeError) as e:  # never block startup
+                logger.warning(f"[{self.rank_name}] post_load checksum failed: {e}")
         self._maybe_warmup()
 
         # Restore the implicit CPU default. An explicit "cpu" leaves a

@@ -77,6 +77,16 @@ if [ "$TYPE" == "launch" ]; then
     mkdir -p "$ATOM_DIAG_DIR"
     export ATOM_DIAG_DIR
     echo "ATOM_DIAG_DIR=$ATOM_DIAG_DIR"
+    # The checkpoint on disk, hashed while the server loads it, so a bad run
+    # shows whether the file itself differs from the hub. Detached: the
+    # accuracy step (a separate docker exec) waits on the .done marker.
+    if [ -d "$MODEL_PATH" ]; then
+      rm -f "$ATOM_DIAG_DIR/verify_model_files.done"
+      setsid nohup bash -c 'python3 .github/scripts/verify_model_files.py \
+          --model-dir "$1" --repo-id "${1#/models/}" --out "$2" --workers 8; \
+          touch "$2/verify_model_files.done"' _ "$MODEL_PATH" "$ATOM_DIAG_DIR" \
+        > "$ATOM_DIAG_DIR/verify_model_files.log" 2>&1 < /dev/null &
+    fi
   fi
   SERVER_PORT_ARGS=("--server-port" "$ATOM_SERVER_PORT")
   print_device_mapping_debug
@@ -406,14 +416,16 @@ PY
       -exec cp -f {} accuracy_test_results/diag/ \; || true
     bash .github/scripts/collect_diagnostics.sh "$ATOM_SERVER_PORT" \
       accuracy_test_results/diag post_eval || true
-    # Only on a flagged run (hashing the checkpoint takes minutes): is the
-    # cached checkpoint still what the hub has for that revision?
-    verdict=$(python3 -c "import json,sys; print(json.load(open(sys.argv[1])).get('atom_ci_metadata',{}).get('output_length_health',{}).get('verdict',''))" "${RESULT_FILENAME}" 2>/dev/null || true)
-    if [ -n "$verdict" ] && [ "$verdict" != "ok" ] && [ -d "$MODEL_PATH" ]; then
-      python3 .github/scripts/verify_model_files.py \
-        --model-dir "$MODEL_PATH" \
-        --repo-id "${MODEL_PATH#/models/}" \
-        --out accuracy_test_results/diag || true
+    # The on-disk checkpoint hash started at launch: wait for it (30 min max).
+    vlog=accuracy_test_results/diag/verify_model_files.log
+    if [ -f "$vlog" ]; then
+      for ((i = 0; i < 180; i++)); do
+        [ -f accuracy_test_results/diag/verify_model_files.done ] && break
+        sleep 10
+      done
+      [ -f accuracy_test_results/diag/verify_model_files.done ] \
+        || echo "verify_model_files: still hashing after 30 min; not waiting"
+      cat "$vlog" || true
     fi
   fi
 

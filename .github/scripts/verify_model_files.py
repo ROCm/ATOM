@@ -5,8 +5,8 @@
 """sha256 every *.safetensors in a cached model directory and compare it with
 the LFS sha256 the hub records for the same revision.
 
-atom_test.sh runs this only after output_length_health flags a run, because
-hashing a 1.5 TB checkpoint takes minutes. Writes <out>/model_sha256.tsv
+atom_test.sh starts this detached at server launch for output_length_check
+cases, so hashing (minutes for a 1.5 TB checkpoint) overlaps the load. Writes <out>/model_sha256.tsv
 (file, bytes, local sha256, hub sha256, status) and prints one ::error per
 mismatching file. If the hub cannot be reached, the local hashes are still
 written so two machines' caches can be diffed. Reporting only; exits 0.
