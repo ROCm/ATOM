@@ -575,7 +575,8 @@ def _sparse_attn_v4_split_combine_kernel(
         + d_offs[None, :] * out_stride_d
     )
     tl.store(out_ptrs, out, mask=h_mask[:, None])
-    if ROPE_BLOCK >= 0:
+    # Keep the disabled specialization free of the dynamic program-id branch.
+    if ROPE_BLOCK >= 0:  # noqa: SIM102
         if tl.program_id(2) == ROPE_BLOCK:
             _inverse_rope_tile(
                 out_ptrs,
