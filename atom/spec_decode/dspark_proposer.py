@@ -513,36 +513,9 @@ class DSparkProposer(Drafter):
                 logger.info("DSpark draft: torch.compile disabled by env.")
             return model
 
-        # Standalone draft: build from the DRAFT's own hf_config, exactly as
-        # EagleProposer does for eagle3. Shallow-copy rather than deepcopy --
-        # atom_config can hold non-picklable cuda.Stream objects, and only
-        # hf_config / kv_cache_dtype / compilation_config are mutated here.
-        import copy
-
-        from atom.config import CompilationLevel
-
-        draft_hf = self.speculative_config.draft_model_hf_config
-        draft_atom_config = copy.copy(self.config)
-        draft_atom_config.hf_config = draft_hf
-        # Before the model is built: its attention reads this at construction.
-        draft_atom_config.kv_cache_dtype = self.speculative_config.draft_kv_dtype
-        draft_atom_config.compilation_config = copy.copy(self.config.compilation_config)
-        draft_atom_config.compilation_config.level = CompilationLevel.NO_COMPILATION
-        model = model_class(
-            draft_atom_config,
-            layer_offset=self.config.hf_config.num_hidden_layers,
+        return self._build_standalone_draft(
+            model_class, skip_online_quant=model_class.draft_skips_online_quant
         )
-        from atom.spec_decode.draft_kv import draft_kv_builder
-
-        # Whether this draft needs a pool of its own is decided by its attention
-        # family (`selector.DRAFT_POOL_FAMILIES`) -- a draft whose rows are the
-        # target's latent binds into the target's pool and answers None. ModelRunner
-        # keys its draft-pool allocation and per-module binding off the
-        # presence of this attribute, so None simply never sets it.
-        builder = draft_kv_builder(self.runner, draft_hf, model)
-        if builder is not None:
-            self.runner.draft_kv_builder = builder
-        return model
 
     @property
     def draft_tokens_per_seq(self) -> int:

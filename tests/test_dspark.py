@@ -2359,6 +2359,8 @@ def _non_mla_draft(monkeypatch, module, cls_name, *, dcp, max_model_len, block_s
     `get_rope` returns a cache of `max_model_len` rows, which is all the
     constructors read off it.
     """
+    from atom.config import QuantizationConfig
+
     mod = importlib.import_module(module)
     group = types.SimpleNamespace(rank_in_group=0, world_size=_DRAFT_TP)
     monkeypatch.setattr(linear, "get_tp_group", lambda: group)
@@ -2401,6 +2403,8 @@ def _non_mla_draft(monkeypatch, module, cls_name, *, dcp, max_model_len, block_s
         kv_cache_dtype="bf16",
         kv_transfer_config={},
         speculative_config=types.SimpleNamespace(num_speculative_tokens=7),
+        # What `Drafter._standalone_draft_config` builds for a BF16 draft.
+        quant_config=QuantizationConfig(),
         # M3.1's constructor reads `atom_config.dspark` unconditionally
         # (`MiniMaxM3DSpark.emits_confidence`); the K3 GQA draft ignores it.
         dspark=types.SimpleNamespace(confidence_schedule=False),
@@ -2882,9 +2886,13 @@ def test_window_rows_start_each_row_at_its_own_window(window):
         assert tables[row].tolist() == list(range(first, first + P))
 
 
-def test_standalone_draft_is_built_with_its_own_kv_dtype_target_untouched(monkeypatch):
+@pytest.mark.parametrize("skip", [False, True])
+def test_standalone_draft_is_built_with_its_own_kv_dtype_target_untouched(
+    monkeypatch, skip
+):
     """The draft model reads its KV dtype off the config it is built with: the shallow
-    copy carries the draft's (bf16 under a target fp4); the target's keeps its own."""
+    copy carries the draft's (bf16 under a target fp4); the target's keeps its own.
+    The run's online quant reaches the draft unless its class opts out."""
     from atom.config import CompilationConfig
     from atom.spec_decode import draft_kv
     from atom.spec_decode.dspark_proposer import DSparkProposer
@@ -2894,24 +2902,32 @@ def test_standalone_draft_is_built_with_its_own_kv_dtype_target_untouched(monkey
     p = DSparkProposer.__new__(DSparkProposer)
     p._fused_meta = False  # the generic block metadata path
     p.speculative_config = types.SimpleNamespace(
-        draft_model_hf_config=types.SimpleNamespace(),
+        draft_model_hf_config=types.SimpleNamespace(
+            model_type="dspark", torch_dtype=torch.bfloat16, quantization_config=None
+        ),
         draft_kv_dtype="bf16",  # as `Config` resolved it, under an fp4 target
         use_dspark_with_draft=lambda: True,
+        model=None,
     )
     p.runner = types.SimpleNamespace()
     p.config = types.SimpleNamespace(
         kv_cache_dtype="fp4",
         hf_config=types.SimpleNamespace(num_hidden_layers=3),
         compilation_config=CompilationConfig(),
+        online_quant_config={"global_quant_config": "ptpc_fp8"},
     )
 
     def model_class(cfg, layer_offset):
         seen["dtype"] = cfg.kv_cache_dtype
+        seen["online"] = bool(cfg.quant_config.online_quant)
         return object()
+
+    model_class.draft_skips_online_quant = skip
 
     p._build_draft_model(model_class)
 
-    assert seen == {"dtype": "bf16"} and p.config.kv_cache_dtype == "fp4"
+    assert seen == {"dtype": "bf16", "online": not skip}
+    assert p.config.kv_cache_dtype == "fp4"
 
 
 def test_dtype_q_follows_the_drafts_dtype_not_the_targets():
