@@ -44,7 +44,7 @@ from aiter.ops.flydsl.kernels import buffer_ops as bo
 from flydsl.expr import const_expr, gpu, range_constexpr
 from flydsl.expr.typing import Int32, Int64, T
 
-from atom.models.kimi_k3.mono.config import TOKEN_GROUP, group_rows, groups
+from atom.models.kimi_k3.mono.config import KERNEL_TP, TOKEN_GROUP, group_rows, groups
 from atom.models.kimi_k3.mono.kda_plan import fb_w8_dword, fb_w8_offset
 from atom.models.kimi_k3.mono.kernels import token_groups
 from atom.models.kimi_k3.mono.sources import SOURCES
@@ -72,7 +72,7 @@ from atom.mono.device.ops import (
 from atom.mono.device.stamps import stamp, stamp_begin, stamp_flush
 from atom.mono.device.sync import Mailbox, publish, sreg
 from atom.mono.plan.arith import pick
-from atom.mono.plan.build_key import key_tuple, symbol_params
+from atom.mono.plan.build_key import key_tuple, parallel_tag, symbol_params
 from atom.mono.plan.execution import BLOCKS, THREADS, WAVES, first_task
 from atom.mono.plan.layout import PAIR_BYTES, pair_layout
 from atom.mono.plan.trace import enter_stage
@@ -1739,7 +1739,9 @@ def build(key: KdaPreBuild):
         tls: fx.Array[fx.Int64, TL_POINTS, 16]
 
     keyed = key_tuple(key, _SOURCES)
-    name = kernel_symbol("k3_mono_kda_pre", **symbol_params(key))
+    name = kernel_symbol(
+        "k3_mono_kda_pre", **symbol_params(key), **parallel_tag(KERNEL_TP)
+    )
 
     @flyc.kernel(name=name, known_block_size=[THREADS, 1, 1])
     def kda_pre(
