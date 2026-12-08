@@ -820,8 +820,10 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # name in atom.models.glm52.mono.config.indexer_cp_refusal, and a refusal
     # leaves the fused indexer running exactly as it does with CP off.
     "ATOM_GLM52_INDEXER_CP": lambda: os.getenv("ATOM_GLM52_INDEXER_CP", "0") == "1",
-    # The shared mono LM head (atom/mono/lm_head) serves verify steps of at
-    # most this many rows; wider ones take ATOM's picks. 0: no cap.
+    # The shared mono LM head bound as a drafted model's verify head
+    # (atom.mono.lm_head.head.bind_verify_head) serves verify steps of at most
+    # this many rows; wider ones take ATOM's picks. DeepSeek-V4.1's mono step
+    # head does not read it. 0: no cap.
     "ATOM_MONO_LM_HEAD_MAX_ROWS": lambda: int(
         os.getenv("ATOM_MONO_LM_HEAD_MAX_ROWS", "0")
     ),

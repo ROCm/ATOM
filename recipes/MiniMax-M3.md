@@ -382,7 +382,9 @@ Without speculative decoding, drop the last three flags. Notes:
 - `--block-size 128` is required with DSpark: the draft's KV pool shares the target's pages.
 - `ATOM_MONO_LM_HEAD_MAX_ROWS=8`: the shared mono LM head serves a verify step of one request
   (8 rows) only; at TP4 its launch is slower than ATOM's head (bf16 GEMM over the vocab shard +
-  sharded argmax) on wider steps (64 rows: 136.8 us against about 112 us).
+  sharded argmax) on wider steps (M3.1, 64 rows: 136.7 us against about 118.5 us, greedy). A
+  sampled step with top-p < 1 wider than 8 rows takes the logits and the rejection sampler
+  instead; that path has not been measured against the launch.
 - Set `--max-model-len` explicitly; the model's default is 1M tokens.
 - `--hf-overrides '{"use_index_cache": true, ...}'` (index-cache sharing, used for MiniMax-M3
   above) is not used for M3.1; its accuracy on M3.1 has not been measured.

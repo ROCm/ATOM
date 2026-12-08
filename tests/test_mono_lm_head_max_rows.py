@@ -8,8 +8,9 @@ bound for (``bind_verify_head``), so wider verify steps take ATOM's picks;
 from types import SimpleNamespace
 
 import pytest
+from conftest import require_gpu_stack
 
-pytest.importorskip("aiter")
+require_gpu_stack("aiter", "flydsl", reason="atom.mono.lm_head")
 
 from atom.mono.lm_head import head
 
