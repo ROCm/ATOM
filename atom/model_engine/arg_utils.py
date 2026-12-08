@@ -4,6 +4,7 @@
 import argparse
 import json
 import logging
+import os
 from dataclasses import dataclass, fields
 
 from atom import LLMEngine
@@ -44,6 +45,22 @@ _KV_OFFLOAD_MODES = {
 }
 
 
+def _expand_env_strings(value):
+    """Expand ``$VAR`` / ``${VAR}`` inside the string values of parsed JSON.
+
+    Expansion runs after parsing, so a variable's value is taken verbatim: quotes or
+    backslashes in it can neither break the JSON nor turn into escapes. Keys and
+    non-string values are left alone; unset variables stay literal.
+    """
+    if isinstance(value, str):
+        return os.path.expandvars(value)
+    if isinstance(value, dict):
+        return {k: _expand_env_strings(v) for k, v in value.items()}
+    if isinstance(value, list):
+        return [_expand_env_strings(v) for v in value]
+    return value
+
+
 def kv_offload_connector_config(mode: str, extra_config: str) -> dict | None:
     """The offload connector ATOM_KV_OFFLOAD selects, or None when it is off.
 
@@ -51,6 +68,12 @@ def kv_offload_connector_config(mode: str, extra_config: str) -> dict | None:
     ``lmcache server`` one, and ``mooncake_store`` a Mooncake Store reached
     without LMCache. ATOM_KV_OFFLOAD_EXTRA_CONFIG, a JSON object, becomes the
     connector's ``kv_connector_extra_config``, which every backend reads.
+
+    ``$VAR`` / ``${VAR}`` references in its string values are expanded from
+    the environment after parsing (taken verbatim, so quotes or backslashes in a
+    value cannot break the JSON), so a multi-node launcher can point every worker at one
+    shared Mooncake master, e.g. ``"mooncake_store.master":
+    "${HEAD_NODE_IP}:26051"``. Unset variables are left as written.
     """
     mode = mode.strip().lower()
     if mode in ("", "0", "off", "none"):
@@ -65,7 +88,7 @@ def kv_offload_connector_config(mode: str, extra_config: str) -> dict | None:
         )
     offload = {"kv_connector": _KV_OFFLOAD_MODES[mode], "kv_role": "offload"}
     if extra_config.strip():
-        extra = json.loads(extra_config)
+        extra = _expand_env_strings(json.loads(extra_config))
         if not isinstance(extra, dict):
             raise TypeError("ATOM_KV_OFFLOAD_EXTRA_CONFIG must be a JSON object")
         offload["kv_connector_extra_config"] = extra

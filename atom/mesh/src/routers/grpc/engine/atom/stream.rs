@@ -15,7 +15,7 @@ use super::Responses;
 use crate::atom_engine::grpc::{
     generate_response::Response, GenerateComplete, GenerateError, GenerateResponse,
 };
-use crate::routers::atom_bridge::events::finish_reason;
+use crate::routers::atom_worker::finish_reason;
 use crate::routers::token_handle::engine_error::EngineError;
 use crate::routers::token_handle::token_chunk::{SeqTiming, TokenChunk, Usage, WorkerMeta};
 use crate::routers::token_handle::token_handle::TokenSource;
