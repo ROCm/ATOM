@@ -574,6 +574,14 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "ATOM_DSV41_MHC_BACKEND": lambda: os.getenv(
         "ATOM_DSV41_MHC_BACKEND", "auto"
     ).lower(),
+    # V4.1 on gfx942's ASM mHC seam: an attention input with no BF16 reader (no
+    # compressor or indexer) leaves the seam as per-token FP8 for the
+    # per-channel FP8 wqkv_a (aiter rmsnorm_quant), one launch fewer a layer;
+    # 0 keeps the BF16 RMSNorm and the GEMM's own quantize.
+    "ATOM_DSV41_SEAM_TOKEN_QUANT": lambda: os.getenv(
+        "ATOM_DSV41_SEAM_TOKEN_QUANT", "1"
+    )
+    == "1",
     # --- Kernel Fusion Toggles ---
     # fused_compress_attn: switch between Triton (default historical) and a
     # flydsl drop-in for V4-Pro Compressor (Main BF16 + Indexer FP8) paths.

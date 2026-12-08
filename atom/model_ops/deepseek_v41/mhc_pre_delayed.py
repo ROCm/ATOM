@@ -13,6 +13,9 @@ stay on Triton. ATOM_DSV41_MHC_BACKEND=triton forces Triton everywhere.
 
 The norm is the sublayer's own. Attention can request HIP's fused MXFP8
 output alongside BF16 for its other readers, and FFN for its shared expert.
+On gfx942's ASM seam an attention input with no BF16 reader can instead leave
+as per-token FP8 for a per-channel FP8 `wqkv_a` (`token_quant`): aiter's
+rmsnorm_quant in place of the RMSNorm and the GEMM's own quantize launch.
 Its consumers (wqkv_a's group32 GEMM, the bounded-replay row gather) read
 row-major (T, H/32) E8M0 scales. gfx950 writes those; gfx1250 writes its
 m32k4 GEMM A-scale layout unless asked for `scale_row_major`, which ATOM
@@ -58,6 +61,30 @@ def use_asm_seam(hc_mult: int, hidden: int) -> bool:
     return envs.ATOM_DSV41_MHC_BACKEND != "triton" and (
         mhc_fused_post_pre_delayed_asm_supported(hidden, hc_mult)
     )
+
+
+def token_quant_supported(hc_mult: int, hidden: int) -> bool:
+    """Whether a seam with a post can leave per-token FP8 (`token_quant`): the
+    gfx942 ASM seam, where aiter's mega_mhc takes out_dtype="fp8_per_token"."""
+    return (
+        envs.ATOM_DSV41_SEAM_TOKEN_QUANT
+        and "fp8_per_token" in _mega_mhc_out_dtypes()
+        and use_asm_seam(hc_mult, hidden)
+    )
+
+
+def _mega_mhc_out_dtypes():
+    """The output formats this aiter's mega_mhc takes (older aiter: no list)."""
+    import aiter.ops.mega_mhc as module
+
+    return getattr(module, "MEGA_MHC_OUT_DTYPES", ("bf16", "mxfp8"))
+
+
+def _token_quant_dtype():
+    """The per-token pair's FP8 values: aiter's platform FP8 (fnuz on gfx942)."""
+    from aiter import dtypes
+
+    return dtypes.fp8
 
 
 def fuse_quant_supported() -> bool:
@@ -106,6 +133,7 @@ def pre_delayed(
     norm_eps,
     w_preshuffle_bf16=False,
     fuse_quant=False,
+    token_quant=False,
     sublayer_output=None,
     post_mix=None,
     combination=None,
@@ -119,7 +147,16 @@ def pre_delayed(
     seams with a post, see `use_asm_seam`).
     With `fuse_quant`, `normed_input` is `(bf16, fp8, e8m0_scale)` with
     row-major scales; it needs the HIP backend and `fuse_quant_supported()`.
+    With `token_quant` (`token_quant_supported`) and a post, it is
+    `(None, fp8, fp32 [.., 1] per-token scale)`: no BF16 norm is written. A
+    seam without a post ignores `token_quant` and returns the BF16 norm.
     """
+    token_quant = (
+        token_quant
+        and sublayer_output is not None
+        and not w_preshuffle_bf16
+        and use_asm_seam(residual.shape[-2], residual.shape[-1])
+    )
     outputs = v41_mhc_pre_delayed(
         residual,
         pre_mix,
@@ -134,10 +171,16 @@ def pre_delayed(
         norm_eps=norm_eps,
         w_preshuffle_bf16=w_preshuffle_bf16,
         fuse_quant=fuse_quant,
+        token_quant=token_quant,
         sublayer_output=sublayer_output,
         post_mix=post_mix,
         combination=combination,
     )
+    if token_quant:
+        # [residual, quant, pre, post, comb, scale]: the quant in the norm's
+        # place, grouped with its scale as the norm's reader takes them.
+        outputs, scale = tuple(outputs[:-1]), outputs[-1]
+        return (outputs[0], (None, outputs[1], scale), *outputs[2:])
     # Keep the guarded op's outputs flat and preserve the no-post input alias
     # outside it. Only the attention-facing wrapper groups the norm outputs.
     if fuse_quant:
@@ -158,11 +201,14 @@ def _pre_delayed_fake(
     *,
     sublayer_output=None,
     fuse_quant=False,
+    token_quant=False,
     **kwargs,
 ):
     *outer, hc, hidden = residual.shape
     outputs = [
-        residual.new_empty((*outer, hidden)),
+        residual.new_empty(
+            (*outer, hidden), dtype=_token_quant_dtype() if token_quant else None
+        ),
         residual.new_empty((*outer, hc), dtype=torch.float32),
         residual.new_empty((*outer, hc), dtype=torch.float32),
         residual.new_empty((*outer, hc, hc), dtype=torch.float32),
@@ -174,6 +220,8 @@ def _pre_delayed_fake(
                 residual.new_empty((*outer, hidden // 32), dtype=torch.float8_e8m0fnu),
             ]
         )
+    if token_quant:
+        outputs.append(residual.new_empty((*outer, 1), dtype=torch.float32))
     return (
         outputs if sublayer_output is None else [torch.empty_like(residual), *outputs]
     )
@@ -195,6 +243,7 @@ def v41_mhc_pre_delayed(
     norm_eps: float,
     w_preshuffle_bf16: bool = False,
     fuse_quant: bool = False,
+    token_quant: bool = False,
     sublayer_output: torch.Tensor | None = None,
     post_mix: torch.Tensor | None = None,
     combination: torch.Tensor | None = None,
@@ -207,6 +256,13 @@ def v41_mhc_pre_delayed(
     options = {}
     if fuse_quant and not w_preshuffle_bf16:
         raise ValueError("Fused mHC quantization requires the HIP backend")
+    if token_quant and (
+        fuse_quant
+        or w_preshuffle_bf16
+        or not with_post
+        or not use_asm_seam(hc_mult, hidden)
+    ):
+        raise ValueError("Per-token seam quantization requires gfx942's ASM seam")
     if fuse_quant and not fuse_quant_supported():
         raise ValueError(
             "Fused mHC quantization requires row-major scales: gfx950 or gfx1250"
@@ -216,7 +272,9 @@ def v41_mhc_pre_delayed(
     # w_preshuffle_bf16, so the ASM branch always resolves to BF16.
     if w_preshuffle_bf16 or (with_post and use_asm_seam(hc_mult, hidden)):
         kernel = mega_mhc
-        options["out_dtype"] = "mxfp8" if fuse_quant else "bf16"
+        options["out_dtype"] = (
+            "mxfp8" if fuse_quant else "fp8_per_token" if token_quant else "bf16"
+        )
         if w_preshuffle_bf16:
             options["w_preshuffle_bf16"] = True
             if fuse_quant:
@@ -243,6 +301,8 @@ def v41_mhc_pre_delayed(
     )
     if fuse_quant:
         normed, quant, scale = normed
+    elif token_quant:
+        normed, token_scale = normed
     outputs = [
         normed.view(*outer, hidden),
         pre.view(*outer, hc_mult),
@@ -256,4 +316,6 @@ def v41_mhc_pre_delayed(
                 scale.view(torch.float8_e8m0fnu).view(*outer, hidden // 32),
             ]
         )
+    if token_quant:
+        outputs.append(token_scale.view(*outer, 1))
     return outputs if not with_post else [new_residual.view_as(residual), *outputs]
