@@ -23,10 +23,12 @@ the same tolerance. A NaN or Inf on either side of a comparison counts as outsid
 RESULT is PASS when the encode made no torch convolution call and gave a finite
 latent, and the ternary check found no failure (``--skip-ternary``: the encode alone).
 
-``--backend triton`` (default) patches with ``LumenConfig(aiter_conv=True)``, Lumen's
-library path (aiter's Triton conv). ``--backend flydsl`` patches with this example's
-``flydsl_conv.py`` (aiter's FlyDSL implicit-GEMM conv); without ROCm/aiter#7372's Wan2.2
-table its tile lookups take the heuristic tile (slower, still correct; aiter logs them).
+``--backend triton`` (default) patches with ``LumenConfig(aiter_conv=True)`` (aiter's
+Triton conv). ``--backend flydsl`` patches with ``flydsl_conv.patch_vae``:
+``LumenConfig(aiter_conv="flydsl")`` (aiter's FlyDSL implicit-GEMM conv) plus the exact
+T=1 rewrite of the causal convolutions; a call the kernel rejects fails the run. Without
+ROCm/aiter#7372's Wan2.2 table its tile lookups take the heuristic tile (slower, still
+correct; aiter logs them).
 
     SIMWAM_DIR=... WAN22_VAE=... python3 verify_vae.py
 
@@ -97,7 +99,7 @@ def main():
     )
     ap.add_argument("--backend", choices=("triton", "flydsl"), default="triton",
                     help="triton: LumenConfig(aiter_conv=True) (Lumen's library path); "
-                         "flydsl: this example's flydsl_conv.py (aiter's FlyDSL implicit-GEMM conv)")  # fmt: skip
+                         "flydsl: LumenConfig(aiter_conv='flydsl') plus flydsl_conv.py's T=1 rewrite")  # fmt: skip
     args = ap.parse_args()
 
     if args.backend == "triton":
@@ -147,12 +149,12 @@ def main():
             got = W.encode(patched, x)
         cc = calls.as_dict()
     else:
-        c0 = FC.conv_calls()
-        with FC.Trace() as trace:
+        with W.ConvCalls(patched) as calls, FC.Trace() as trace:
             got = W.encode(patched, x)
-        c1 = FC.conv_calls()
-        cc = {"aiter": c1["flydsl"] - c0["flydsl"], "torch": c1["torch"] - c0["torch"]}
-        print(f"FlyDSL: {len(trace.calls)} distinct convolutions")
+        cc = calls.as_dict()
+        print(f"FlyDSL: {len(trace.calls)} distinct convolutions, "
+              f"{trace.rejected} calls rejected by the kernel")  # fmt: skip
+        verdict &= trace.rejected == 0
     ms_stock = timed(lambda: W.encode(stock, x), args.iters)
     ms_patched = timed(lambda: W.encode(patched, x), args.iters)
     d, outside, n = compare(got, want)
@@ -170,13 +172,16 @@ def main():
         gen = torch.Generator().manual_seed(0)
         failed = []
         for call in trace.calls:
-            n_fly, d, got_t, ref = FC.ternary_check(call, gen)
-            if n_fly != 1 or compare(got_t, ref)[1]:
-                failed.append((call, n_fly, d))
+            with FC.Trace() as guard:
+                n_fly, d, got_t, ref = FC.ternary_check(call, gen)
+            if n_fly != 1 or guard.rejected or compare(got_t, ref)[1]:
+                failed.append((call, n_fly, guard.rejected, d))
         print(f"ternary per-convolution check, {len(trace.calls)} FlyDSL calls of the 1-frame encode: "
               f"{len(trace.calls) - len(failed)} exact at rtol=atol=1e-5, {len(failed)} failed")  # fmt: skip
-        for call, n_fly, d in failed:
-            print(f"    FAILED {call}: {n_fly} FlyDSL calls, max|d| {d:.3e}")
+        for call, n_fly, rejected, d in failed:
+            print(
+                f"    FAILED {call}: {n_fly} aiter calls, {rejected} rejected, max|d| {d:.3e}"
+            )
         verdict &= not failed
     elif not args.skip_ternary:
         gen = torch.Generator().manual_seed(0)

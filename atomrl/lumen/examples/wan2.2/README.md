@@ -9,12 +9,12 @@ SimWAM's Wan2.2-TI2V-5B VAE (`WanVideoVAE38`) in the case SimWAM's NAVSIM FlowGR
 | decode | none |
 | convolutions per encode | 30 calls, 16 distinct (11 Conv3d, 5 Conv2d) |
 
-Two ways to put the convolutions on aiter:
-- **Triton:** `LumenConfig(aiter_conv=True).enable(vae)`, the Lumen library path (`atomrl.lumen.ops.conv`, aiter's Triton conv).
-- **FlyDSL:** `flydsl_conv.patch_vae(vae)`, local to this example. It binds all 62 `CausalConv3d` and 10 `Conv2d` to aiter's FlyDSL implicit-GEMM kernel (`aiter.ops.flydsl.conv_kernels.flydsl_conv_implicit`).
-  - **T=1 rewrite.** An uncached `CausalConv3d` call prepends `kT - 1` zero frames, which happens on a 1-frame encode and on any encode's first chunk. Only the last time tap then sees data, so the call is exactly the 2-D convolution with `weight[:, :, -1]`. 60 of the 62 causal convolutions take this rewrite; the two stride-2 time downsamplers cannot.
+Two ways to put the convolutions on aiter, both through Lumen's `aiter_conv` (`atomrl.lumen.ops.conv`):
+- **Triton:** `LumenConfig(aiter_conv=True).enable(vae)`, aiter's Triton conv.
+- **FlyDSL:** `flydsl_conv.patch_vae(vae)`. It patches the VAE with `LumenConfig(aiter_conv="flydsl")`, which binds all 62 `CausalConv3d` and 10 `Conv2d` to aiter's FlyDSL implicit-GEMM kernel (`aiter.ops.flydsl.conv_kernels.flydsl_conv_implicit`). What the example adds is specific to the VAE:
+  - **T=1 rewrite.** An uncached `CausalConv3d` call prepends `kT - 1` zero frames, which happens on a 1-frame encode and on any encode's first chunk. Only the last time tap then sees data, so the call is exactly the 2-D convolution with `weight[:, :, -1]`, run by a Conv2d (kept off the module tree) that Lumen patches like any other. 60 of the 62 causal convolutions take this rewrite; the two stride-2 time downsamplers cannot.
   - **Other calls** keep the module's causal pad and cache; only the convolution under them moves.
-  - **Fallback.** BF16 CUDA calls without grad go to the kernel; any other call goes to torch. `conv_calls()` counts both.
+  - **Fallback.** Lumen sends BF16 CUDA calls without grad to the kernel and any other call to its Triton / torch route. `conv_calls()` counts FlyDSL calls as `aiter`; `flydsl_conv.Trace` counts calls the kernel rejected.
 
 Causal convolutions are found by their 6-tuple `_padding`, not by class name.
 
@@ -73,8 +73,8 @@ python3 bench_encode.py --order torch,torchdet,flydsl --out round1.json   # same
 
 | File | Role |
 |---|---|
-| `wan22_vae.py` | Loads SimWAM's VAE file and the weights (`strict=True`). Holds the GRPO shapes, `ConvCalls` (aiter / torch counts on the Triton path, from `atomrl.lumen.ops.conv.conv_calls()`) and the Triton per-convolution check. |
-| `flydsl_conv.py` | The FlyDSL patch, with the T=1 rewrite, call counts, `Trace` and the ternary check. |
+| `wan22_vae.py` | Loads SimWAM's VAE file and the weights (`strict=True`). Holds the GRPO shapes, `ConvCalls` (aiter / torch counts, from `atomrl.lumen.ops.conv.conv_calls()`) and the Triton per-convolution check. |
+| `flydsl_conv.py` | `patch_vae`: `LumenConfig(aiter_conv="flydsl")` plus the T=1 rewrite; `Trace` and the FlyDSL ternary check. |
 | `verify_vae.py` | One GPU, `--backend {triton,flydsl}`: calls, the comparison against stock (informational), SNR, timing and the ternary check. `RESULT` is PASS when no convolution fell back to torch, the latent is finite and the ternary check found no failure; a NaN or Inf counts as a failure in every comparison. |
 | `bench_encode.py` | Same-card timing of torch BF16 (deterministic off and on) against FlyDSL, plus the torch.profiler kernel split. |
 | `test_wan22_vae.py` | CPU and GPU tests for both backends. |
@@ -83,7 +83,8 @@ python3 bench_encode.py --order torch,torchdet,flydsl --out round1.json   # same
 
 - **Lumen paths:** Lumen is the in-tree `atomrl.lumen`.
 - **`ConvCalls`:** it reads `atomrl.lumen.ops.conv.conv_calls()` instead of wrapping Lumen's private conv loaders.
-- **No AITER patching:** `flydsl_conv.py` imports `flydsl_conv_implicit` directly. It no longer wraps aiter's private `_lookup_tuned_tile` to count tuned-table lookups, and drops `lookup_stats()` / `warn_if_untuned()`; aiter logs the lookups itself. The tests and `verify_vae.py` therefore no longer assert "25 / 25 exact lookups".
+- **FlyDSL through Lumen:** the kernel is reached through `LumenConfig(aiter_conv="flydsl")` (`atomrl.lumen.ops.conv`), not imported by the example; only the VAE's T=1 rewrite stays here.
+- **No AITER patching:** nothing wraps aiter's private `_lookup_tuned_tile` to count tuned-table lookups, and `lookup_stats()` / `warn_if_untuned()` are gone; aiter logs the lookups itself. The tests and `verify_vae.py` therefore no longer assert "25 / 25 exact lookups".
 - **No import probing:** `wan22_vae.aiter_route` calls aiter's `_resolve_route` directly, without a try/except.
 - **Known drift marked:** the two end-to-end 1e-5 comparisons, which fail by BF16 ulp drift, are marked `xfail`. They are separate from the assertions on call counts.
 - **README:** the full Chinese and English reports stay in Lumen#32; this README summarizes them.

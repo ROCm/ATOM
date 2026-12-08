@@ -2,19 +2,17 @@
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
 # Copyright (c) 2026 ATOM Project Contributors
 
-"""aiter's FlyDSL implicit-GEMM convolution for SimWAM's Wan2.2 VAE, local to this example.
+"""SimWAM's Wan2.2 VAE on aiter's FlyDSL implicit-GEMM convolution through Lumen.
 
-Lumen's library conv path (``LumenConfig(aiter_conv=True)``, ``atomrl.lumen.ops.conv``) is
-aiter's Triton conv; the library has no FlyDSL option. This module patches the VAE with aiter's
-``aiter.ops.flydsl.conv_kernels.flydsl_conv_implicit`` instead, the way
-``examples/perf-veomni`` does for Wan2.1 / Qwen-Image, without touching ``lumen/``.
-
-Two rewrites, both exact:
+``LumenConfig(aiter_conv="flydsl")`` (``atomrl.lumen.ops.conv``) puts every Conv2d and
+Conv3d on aiter's ``flydsl_conv_implicit``. What this module adds is specific to
+SimWAM's ``CausalConv3d``, plus the diagnostics the checks use:
 
 * **T = 1 without a feature cache** -- the 1-frame encode the NAVSIM GRPO rollout and the
   navtest eval run, and the first chunk of any encode. A ``CausalConv3d`` prepends
   ``kT - 1`` zero frames, so only the last temporal tap of the kernel ever meets data:
-  the call is the 2-D convolution with ``weight[:, :, -1]``.
+  the call is the 2-D convolution with ``weight[:, :, -1]``, run by a Conv2d that
+  Lumen patches like any other.
 * Every other call keeps the module's own causal padding and cache concat; only the
   convolution under it moves to the kernel.
 
@@ -23,64 +21,26 @@ The kernel picks launch tiles from per-model tuned tables
 ROCm/aiter#7372. Without it every lookup falls back to the heuristic tile: the encode is
 still correct but slower. aiter logs how each lookup resolves.
 
-The kernel is forward-only, so a call that is not BF16, not on the GPU, or needs a
-gradient goes to torch; :func:`conv_calls` counts both.
+The kernel is forward-only: a call that is not BF16, not on the GPU, or needs a gradient
+takes Lumen's Triton / torch route. ``atomrl.lumen.ops.conv.conv_calls`` counts FlyDSL
+calls as ``aiter``; :class:`Trace` counts the calls the kernel rejected.
 """
 
-import functools
 import logging
 import types
+import weakref
 
 import torch
 import torch.nn.functional as F
+from atomrl.lumen.config import LumenConfig
 from torch import nn
 
-logger = logging.getLogger(__name__)
-
-_calls = {"flydsl": 0, "torch": 0}
-_trace = None
+# Every convolution patch_vae bound, including the T=1 Conv2d off the module tree.
+_patched = weakref.WeakSet()
 
 
-@functools.lru_cache(maxsize=1)
-def load():
-    """aiter's ``flydsl_conv_implicit``, imported on first use (after the device is set)."""
-    from aiter.ops.flydsl.conv_kernels import flydsl_conv_implicit
-
-    return flydsl_conv_implicit
-
-
-def conv(x, weight, bias=None, stride=1, padding=0, dilation=1, groups=1):
-    """``F.conv2d`` / ``F.conv3d`` by filter rank: the FlyDSL kernel where it applies, torch otherwise."""
-    needs_grad = torch.is_grad_enabled() and (x.requires_grad or weight.requires_grad)
-    eligible = (
-        not needs_grad
-        and x.is_cuda
-        and x.dtype is torch.bfloat16
-        and weight.dtype is torch.bfloat16
-    )
-    if not eligible:
-        _calls["torch"] += 1
-        op = F.conv3d if weight.dim() == 5 else F.conv2d
-        return op(
-            x,
-            weight,
-            None if bias is None else bias.to(x.dtype),
-            stride,
-            padding,
-            dilation,
-            groups,
-        )
-    _calls["flydsl"] += 1
-    if _trace is not None:
-        key = (tuple(x.shape), tuple(weight.shape), _tuple(stride, weight), _tuple(padding, weight),
-               _tuple(dilation, weight), groups, bias is not None)  # fmt: skip
-        _trace[key] = _trace.get(key, 0) + 1
-    return load()(x, weight, bias, stride, padding, dilation, groups=groups)
-
-
-def _tuple(v, weight):
-    n = weight.dim() - 2
-    return tuple(v) if isinstance(v, (tuple, list)) else (v,) * n
+def _flydsl_config():
+    return LumenConfig(scaling="none", aiter_conv="flydsl")
 
 
 def _is_causal_conv3d(m):
@@ -104,97 +64,125 @@ def _t1_spatial_pad(m):
     return (pad_h_t, pad_w_l)
 
 
-def _bind_kernel(m):
-    def _conv_forward(self, input, weight, bias):
-        return conv(
-            input, weight, bias, self.stride, self.padding, self.dilation, self.groups
-        )
-
-    m._conv_forward = types.MethodType(_conv_forward, m)
-
-
 def _bind_t1_conv2d(m, spatial_pad):
-    # The VAE is frozen, so the last temporal tap is materialised once.
-    weight2d = m.weight[:, :, -1].contiguous()
+    # The VAE is frozen, so the last temporal tap is materialised once, in a Conv2d kept
+    # off the module tree: state_dict and .to() do not see it.
+    conv2d = nn.Conv2d(
+        m.in_channels,
+        m.out_channels,
+        m.kernel_size[1:],
+        stride=m.stride[1:],
+        padding=spatial_pad,
+        dilation=m.dilation[1:],
+        groups=m.groups,
+        bias=False,
+        device="meta",
+    )
+    conv2d.weight = nn.Parameter(
+        m.weight.detach()[:, :, -1].contiguous(), requires_grad=False
+    )
+    conv2d.bias = m.bias
+    vars(m)["_t1_conv2d"] = conv2d
     original = m.forward
 
-    def forward(self, x, cache_x=None, _w=weight2d, _pad=spatial_pad, _orig=original):
+    def forward(self, x, cache_x=None, _orig=original):
         # A cache means the leading frames are features, not zeros: the identity does not hold.
         if cache_x is not None or x.dim() != 5 or x.shape[2] != 1:
             return _orig(x, cache_x)
-        out = conv(
-            x[:, :, 0],
-            _w,
-            self.bias,
-            self.stride[1:],
-            _pad,
-            self.dilation[1:],
-            self.groups,
-        )
-        return out.unsqueeze(2)
+        return self._t1_conv2d(x[:, :, 0]).unsqueeze(2)
 
     m.forward = types.MethodType(forward, m)
+    return conv2d
 
 
 def patch_vae(vae):
-    """Route every convolution of ``vae`` (a SimWAM ``WanVideoVAE38``) to the FlyDSL kernel.
+    """Put every convolution of ``vae`` (a SimWAM ``WanVideoVAE38``) on the FlyDSL kernel.
 
-    Returns ``(n_causal_conv3d, n_conv2d, n_t1_rewrites)``. Only ``forward`` and
+    Rewrites the T=1 calls of each ``CausalConv3d`` that allows it, then patches the VAE
+    and those Conv2d with ``LumenConfig(aiter_conv="flydsl")``. Returns
+    ``(n_causal_conv3d, n_conv2d, n_t1_rewrites)``. Only ``forward`` and
     ``_conv_forward`` are rebound; parameters and the module tree are untouched.
 
     Call after the model has been moved to its target device (and dtype): the T=1
     rewrite captures its 2-D weight at patch time, and a later ``.to()`` leaves it
     behind.
     """
-    n_c3 = n_c2 = n_t1 = 0
-    for m in vae.modules():
+    n_c3 = n_c2 = 0
+    t1 = []
+    for m in list(vae.modules()):
         if _is_causal_conv3d(m):
             n_c3 += 1
             pad = _t1_spatial_pad(m)
             if pad is not None:
-                _bind_t1_conv2d(m, pad)
-                n_t1 += 1
-            _bind_kernel(m)
+                t1.append(_bind_t1_conv2d(m, pad))
         elif (
             type(m) is nn.Conv2d
             and m.padding_mode == "zeros"
             and not isinstance(m.padding, str)
         ):
             n_c2 += 1
-            _bind_kernel(m)
-    return n_c3, n_c2, n_t1
+    _flydsl_config().enable(nn.ModuleList([vae, *t1]))
+    for m in [*vae.modules(), *t1]:
+        if isinstance(m, (nn.Conv2d, nn.Conv3d)):
+            _patched.add(m)
+    return n_c3, n_c2, len(t1)
 
 
-def conv_calls():
-    """Calls of :func:`conv` that ran on the FlyDSL kernel and on torch, cumulative
-    since this module was imported (never reset): take it before and after a window
-    and subtract to count that window."""
-    return dict(_calls)
+class _Rejections(logging.Handler):
+    def __init__(self):
+        super().__init__(logging.WARNING)
+        self.count = 0
+
+    def emit(self, record):
+        if record.getMessage().startswith("FlyDSL conv rejected"):
+            self.count += 1
 
 
 class Trace:
-    """Collect the distinct FlyDSL calls (shapes and conv parameters) made while active."""
+    """While active, collect the distinct convolutions (as the kernel receives them) that
+    the modules :func:`patch_vae` bound run, and count the calls the kernel rejected."""
 
     def __enter__(self):
-        global _trace
-        _trace = {}
-        self.calls = _trace
+        self.calls = {}
+        self._saved = []
+        for m in list(_patched):
+            inner = m._conv_forward
+
+            def traced(x, w, b, _m=m, _inner=inner):
+                key = (tuple(x.shape), tuple(w.shape), tuple(_m.stride), tuple(_m.padding),
+                       tuple(_m.dilation), _m.groups, b is not None)  # fmt: skip
+                self.calls[key] = self.calls.get(key, 0) + 1
+                return _inner(x, w, b)
+
+            self._saved.append((m, inner))
+            m._conv_forward = traced
+        self._rejections = _Rejections()
+        logging.getLogger("atomrl.lumen.ops.conv").addHandler(self._rejections)
         return self
 
+    @property
+    def rejected(self):
+        return self._rejections.count
+
     def __exit__(self, *exc):
-        global _trace
-        _trace = None
+        logging.getLogger("atomrl.lumen.ops.conv").removeHandler(self._rejections)
+        for m, inner in self._saved:
+            m._conv_forward = inner
         return False
 
 
 def ternary_check(call, generator):
-    """One traced FlyDSL call on {-1, 0, 1} BF16 data against a CPU fp32 reference.
+    """One traced call on {-1, 0, 1} BF16 data through ``LumenConfig(aiter_conv="flydsl")``
+    against a CPU fp32 reference.
 
     Every product and partial sum is an integer far below 2**24, so an implicit-GEMM
     kernel accumulating in fp32 gets the exact sum, and the BF16 rounding is the same on
     both sides: the result has to equal the reference bit for bit.
-    Returns (flydsl_calls, max|d|, kernel output, reference).
+    Returns (aiter_calls, max|d|, kernel output, reference); a call the kernel rejected
+    is logged by Lumen and caught by :class:`Trace`.
     """
+    from atomrl.lumen.ops.conv import conv_calls
+
     x_shape, w_shape, stride, padding, dilation, groups, has_bias = call
     x = torch.randint(-1, 2, x_shape, generator=generator).to(torch.bfloat16)
     w = torch.randint(-1, 2, w_shape, generator=generator).to(torch.bfloat16)
@@ -213,19 +201,27 @@ def ternary_check(call, generator):
         dilation,
         groups,
     ).bfloat16()
-    before = _calls["flydsl"]
+    Conv = nn.Conv3d if len(w_shape) == 5 else nn.Conv2d
+    conv = Conv(
+        w_shape[1] * groups,
+        w_shape[0],
+        w_shape[2:],
+        stride=stride,
+        padding=padding,
+        dilation=dilation,
+        groups=groups,
+        bias=False,
+        device="meta",
+    )
+    conv.weight = nn.Parameter(w.cuda(), requires_grad=False)
+    if b is not None:
+        conv.bias = nn.Parameter(b.cuda(), requires_grad=False)
+    _flydsl_config().enable(conv)
+    before = conv_calls()["aiter"]
     with torch.no_grad():
-        got = conv(
-            x.cuda(),
-            w.cuda(),
-            None if b is None else b.cuda(),
-            stride,
-            padding,
-            dilation,
-            groups,
-        ).cpu()
+        got = conv(x.cuda()).cpu()
     return (
-        _calls["flydsl"] - before,
+        conv_calls()["aiter"] - before,
         (got.float() - ref.float()).abs().max().item(),
         got,
         ref,

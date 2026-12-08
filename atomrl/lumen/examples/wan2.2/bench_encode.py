@@ -3,7 +3,7 @@
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
 # Copyright (c) 2026 ATOM Project Contributors
 
-"""Single-GPU timing of the NAVSIM GRPO 1-frame encode: torch BF16 against this example's FlyDSL conv.
+"""Single-GPU timing of the NAVSIM GRPO 1-frame encode: torch BF16 against FlyDSL conv.
 
 One process, one card, one seeded (1, 3, 1, 384, 672) BF16 frame. Each variant is timed
 over --iters synchronized encodes after --warmup, in the order --order gives (run a
@@ -11,7 +11,7 @@ second round on another card in the reverse order and average the medians):
 
   torch      stock BF16, cudnn.deterministic=False (MIOpen's default algorithms)
   torchdet   stock BF16, cudnn.deterministic=True (what SimWAM's NAVSIM eval sets)
-  flydsl     the VAE patched by flydsl_conv.patch_vae
+  flydsl     the VAE patched by flydsl_conv.patch_vae (LumenConfig(aiter_conv="flydsl"))
 
 Then, as kernel-level evidence, torch.profiler records --prof-iters encodes of the stock
 (cudnn.deterministic=False) and the FlyDSL model and sums the GPU time of every kernel,

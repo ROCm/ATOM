@@ -91,7 +91,10 @@ def dit_tokens(latent_shape, patch=DIT_PATCH):
 
 
 def convs(model):
-    return [m for m in model.modules() if isinstance(m, (nn.Conv2d, nn.Conv3d))]
+    """Every Conv2d / Conv3d of ``model``, with the T=1 Conv2d flydsl_conv.patch_vae keeps
+    off the module tree."""
+    found = [m for m in model.modules() if isinstance(m, (nn.Conv2d, nn.Conv3d))]
+    return found + [vars(m)["_t1_conv2d"] for m in found if "_t1_conv2d" in vars(m)]
 
 
 class ConvCalls:
