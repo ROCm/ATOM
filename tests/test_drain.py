@@ -402,9 +402,7 @@ def test_a_timeout_reopens_every_engine_and_raises():
     with pytest.raises(TimeoutError, match="did not finish"), mgr.drained(0.2):
         pytest.fail("the body must not run")
 
-    assert (
-        sent[0] == DRAIN and sent[-1] == RESUME_ALL and not mgr._drain_lock.locked()
-    )
+    assert sent[0] == DRAIN and sent[-1] == RESUME_ALL and not mgr._drain_lock.locked()
 
 
 def test_an_exception_in_the_scope_resumes_and_propagates():
@@ -486,8 +484,8 @@ def test_a_nested_drain_is_refused_and_does_not_end_the_outer_one():
     with mgr.drained():
         with pytest.raises(RuntimeError, match="already active"), mgr.drained():
             pytest.fail("the body must not run")
-        assert (
-            mgr._drain_lock.locked() and not _resumes(sent)
+        assert mgr._drain_lock.locked() and not _resumes(
+            sent
         ), "the outer drain is untouched"
 
     assert _resumes(sent) == [RESUME_ALL]
