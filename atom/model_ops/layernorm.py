@@ -1301,8 +1301,8 @@ def fused_ar_mxfp8_served() -> bool:
 def fused_ar_mxfp8_shuffled_served() -> bool:
     """Whether `fused_ar_mxfp8_served`'s pull AR + RMSNorm also writes the
     MXFP8 output in the preshuffled GEMM operand layout in the same launch
-    (``fused_allreduce_gemma_rms_norm_quant(..., shuffle=True)``; opt-in on the
-    aiter side, ``AITER_FLY_AR_PULL_MXFP8_SHUFFLED=1``). Elsewhere a shuffled
+    (``fused_allreduce_gemma_rms_norm_quant(..., shuffle=True)``; aiter builds
+    it wherever it builds the MXFP8 output). Elsewhere a shuffled
     call still runs, as the row-major output and then a relayout, so callers
     ask for it only where this holds."""
     if not fused_ar_mxfp8_served():

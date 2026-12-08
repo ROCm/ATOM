@@ -59,6 +59,7 @@ from atom.model_ops.minimax_m3.sparse_attn import (
 from atom.model_ops.module_dispatch_ops import (
     tp_mega_moe_forward_op,
     tp_mega_next_norm_mxfp8_op,
+    tp_mega_next_norm_mxfp8_shuffled_op,
     tp_mega_next_norm_op,
 )
 from atom.model_ops.moe import FusedMoE, Mxfp4MoEMethod
@@ -659,18 +660,28 @@ class MiniMaxM3MoE(nn.Module):
             )
 
     def tp_mega_next_norm(
-        self, hidden_states: torch.Tensor, residual: torch.Tensor, mxfp8: bool = False
+        self,
+        hidden_states: torch.Tensor,
+        residual: torch.Tensor,
+        mxfp8: bool = False,
+        shuffle: bool = False,
     ) -> tuple[torch.Tensor, ...]:
         """The next layer's input add + norm of this block's output (behind the
         custom ops `tp_mega_next_norm` / `tp_mega_next_norm_mxfp8`): with the
         all-reduce fused in on a step `tp_small_rows` left TP-partial, without
         it on a MegaMoE step. ``mxfp8``: the norm that also quantizes to MXFP8
-        -> (codes, scales, residual)."""
+        -> (codes, scales, residual); ``shuffle``: as the preshuffled GEMM
+        operand, on a step this block left TP-partial (the AR writes it)."""
         norm = self.tp_small_layers[1].input_layernorm
         reduced = not self.tp_small_rows(hidden_states.shape[0])
         if mxfp8:
             return fused_allreduce_gemma_rms_norm_quant(
-                hidden_states, residual, norm, *_MXFP8_QUANT, reduced=reduced
+                hidden_states,
+                residual,
+                norm,
+                *_MXFP8_QUANT,
+                reduced=reduced,
+                **({"shuffle": True} if shuffle else {}),
             )
         return fused_allreduce_gemma_rms_norm(
             hidden_states, residual, norm, reduced=reduced
@@ -1390,9 +1401,23 @@ class MiniMaxM3DecoderLayer(nn.Module):
             hidden_states = self.input_layernorm(hidden_states)
         elif input_ar_quant == _MXFP8_QUANT and self.prev_tp_small_block is not None:
             # After a TP MegaMoE block whose decode-size steps are TP-partial:
-            # the same add + norm + MXFP8, its all-reduce decided per step.
-            hidden_states, hidden_states_scale, residual = tp_mega_next_norm_mxfp8_op(
-                hidden_states, residual, self.prev_tp_small_block[0].layer_name
+            # the same add + norm + MXFP8, its all-reduce decided per step;
+            # preshuffled for the chain where this step all-reduces here.
+            block = self.prev_tp_small_block[0]
+            rows = hidden_states.shape[0]
+            if (
+                getattr(self.self_attn, "qkv_chain", False)
+                and self.self_attn.takes_shuffled_input(rows)
+                and block.tp_small_rows(rows)
+            ):
+                op, hidden_states_layout = (
+                    tp_mega_next_norm_mxfp8_shuffled_op,
+                    "shuffled",
+                )
+            else:
+                op = tp_mega_next_norm_mxfp8_op
+            hidden_states, hidden_states_scale, residual = op(
+                hidden_states, residual, block.layer_name
             )
         elif input_ar_quant is not None:
             # the chain's activation preshuffled by the AR itself where it can

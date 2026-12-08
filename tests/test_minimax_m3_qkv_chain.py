@@ -837,3 +837,71 @@ def test_the_decoder_layer_asks_its_input_ar_for_the_shuffled_activation(
         assert got["hidden_states_layout"] == "shuffled"
     else:
         assert ar == {} and "hidden_states_layout" not in got
+
+
+@pytest.mark.parametrize(
+    "takes, small, want",
+    [(True, True, True), (True, False, False), (False, True, False)],
+)
+def test_the_paired_tp_mega_norm_asks_for_the_shuffled_activation(
+    monkeypatch, m, takes, small, want
+):
+    """After a TP MegaMoE block (`prev_tp_small_block`): the shuffled norm op
+    only on a step whose rows this norm all-reduces (`tp_small_rows`)."""
+    layer = object.__new__(m.model.MiniMaxM3DecoderLayer)
+    torch.nn.Module.__init__(layer)
+    got, called = {}, []
+
+    def attn(**kw):
+        got.update(kw)
+        return kw["hidden_states"]
+
+    layer.self_attn = attn
+    attn.qkv_proj = None
+    attn.qkv_chain = True
+    attn.takes_shuffled_input = lambda rows: takes
+    block = SimpleNamespace(layer_name="L0.moe", tp_small_rows=lambda rows: small)
+    layer.prev_tp_small_block = (block,)
+    layer.tp1 = False
+    layer.is_moe_layer = True
+    layer.input_reduced = True
+    layer.block_sparse_moe = lambda h: h
+    layer.input_layernorm = "in_norm"
+    layer.post_attention_layernorm = None
+    layer.input_ar_mxfp8, layer.post_attention_ar_mxfp8 = True, False
+    monkeypatch.setattr(m.model, "_linear_consumes_per_token_fp8", lambda lin: False)
+    for name in ("tp_mega_next_norm_mxfp8_op", "tp_mega_next_norm_mxfp8_shuffled_op"):
+        monkeypatch.setattr(
+            m.model,
+            name,
+            lambda h, r, ln, name=name: called.append((name, ln)) or (h, "s", r),
+        )
+    monkeypatch.setattr(
+        m.model, "fused_allreduce_gemma_rms_norm", lambda h, r, norm: (h, r)
+    )
+    layer.forward(torch.zeros(2), torch.zeros(2, 4), torch.zeros(2, 4))
+    op = "tp_mega_next_norm_mxfp8_shuffled_op" if want else "tp_mega_next_norm_mxfp8_op"
+    assert called == [(op, "L0.moe")]
+    assert got.get("hidden_states_layout", "row") == ("shuffled" if want else "row")
+
+
+@pytest.mark.parametrize("shuffle", [False, True])
+def test_tp_mega_next_norm_hands_shuffle_to_the_helper(monkeypatch, m, shuffle):
+    moe = object.__new__(m.model.MiniMaxM3MoE)
+    torch.nn.Module.__init__(moe)
+    nxt = SimpleNamespace(input_layernorm="norm")
+    moe.tp_small_layers = (None, nxt)
+    moe.tp_small_rows = lambda rows: True
+    seen = {}
+
+    def helper(h, r, norm, qt, qd, reduced=False, **kw):
+        seen.update(kw, reduced=reduced)
+        return "q", "s", r
+
+    monkeypatch.setattr(m.model, "fused_allreduce_gemma_rms_norm_quant", helper)
+    moe.tp_mega_next_norm(
+        torch.zeros(2, 4), torch.zeros(2, 4), mxfp8=True, shuffle=shuffle
+    )
+    assert seen == (
+        {"shuffle": True, "reduced": False} if shuffle else {"reduced": False}
+    )
