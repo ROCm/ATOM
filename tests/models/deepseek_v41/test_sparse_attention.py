@@ -179,3 +179,131 @@ def test_csa_split_kv_matches_the_unsplit_kernel(monkeypatch, count):
     torch.testing.assert_close(split, whole, rtol=1 / 64, atol=2**-10)
     # A step with no tokens has no programs to split.
     assert real(0, 1, 640.0) == 1
+
+
+def test_csa_split_table_is_gfx942_80cu_with_one_head_block(monkeypatch):
+    """MI308X takes its measured split per step width; another arch, CU count
+    or head blocking keeps the generic policy, and short rows cap the split."""
+    from atom.model_ops.v4_kernels import paged_2src
+
+    monkeypatch.setattr(paged_2src, "get_gfx_runtime", lambda: "gfx942")
+    monkeypatch.setattr(paged_2src, "_cu_count", lambda: 80)
+    # DSpark verify widths (6 rows a request) and plain decode widths:
+    # (splits, warps of the split kernel).
+    widths = {
+        1: (20, 4),
+        6: (16, 4),
+        12: (10, 4),
+        24: (6, 4),
+        48: (3, 4),
+        64: (5, 2),
+        72: (2, 4),
+        96: (3, 2),
+        120: (4, 2),
+        192: (3, 2),
+        288: (2, 2),
+        384: (2, 2),
+        1024: (2, 2),
+    }
+    for tokens, (splits, warps) in widths.items():
+        assert paged_2src._csa_num_splits(tokens, 1, 640.0) == splits
+        assert paged_2src._gfx942_80cu_split_row(tokens, 1) == (splits, warps)
+    assert paged_2src._csa_num_splits(1025, 1, 640.0) == 1
+    assert paged_2src._gfx942_80cu_split_row(1025, 1) is None
+    assert paged_2src._gfx942_80cu_split_row(0, 1) is None
+    assert paged_2src._csa_num_splits(6, 1, 100.0) == 3
+    assert paged_2src._csa_num_splits(0, 1, 640.0) == 1
+
+    def generic():
+        return [paged_2src._csa_num_splits(t, 1, 640.0) for t in (6, 96, 384)]
+
+    assert generic() == [16, 3, 2]
+    monkeypatch.setattr(paged_2src, "get_gfx_runtime", lambda: "gfx950")
+    assert generic() == [20, 1, 1]
+    monkeypatch.setattr(paged_2src, "get_gfx_runtime", lambda: "gfx942")
+    monkeypatch.setattr(paged_2src, "_cu_count", lambda: 304)
+    assert generic() == [20, 5, 1]
+    monkeypatch.setattr(paged_2src, "_cu_count", lambda: 80)
+    assert paged_2src._csa_num_splits(96, 2, 640.0) == 1
+    assert paged_2src._gfx942_80cu_split_row(96, 2) is None
+    monkeypatch.setattr(paged_2src, "get_gfx_runtime", lambda: "gfx950")
+    assert paged_2src._gfx942_80cu_split_row(96, 1) is None
+
+
+def _wide_verify_args(batch, seed):
+    """A DSpark verify of `batch` requests (6 rows each): 512 top-k rows in a
+    paged pool and 128 window rows in the request's ring, a row."""
+    torch.manual_seed(seed)
+    length, heads, dim, prefix_count, extend_count = 6, 16, 512, 512, 128
+    tokens = batch * length
+    q = torch.randn(tokens, heads, dim, device="cuda", dtype=torch.bfloat16)
+    pool = torch.randn(1 << 16, dim, device="cuda", dtype=torch.bfloat16)
+    ring = torch.randn(batch * 256, dim, device="cuda", dtype=torch.bfloat16)
+    sink = torch.randn(heads, device="cuda", dtype=torch.float32)
+    prefix = torch.randint(
+        0, pool.shape[0], (tokens * prefix_count,), device="cuda", dtype=torch.int32
+    )
+    rows = torch.arange(batch, device="cuda", dtype=torch.int32).repeat_interleave(
+        length
+    )
+    extend = (
+        rows[:, None] * 256
+        + torch.arange(extend_count, device="cuda", dtype=torch.int32)
+    ).flatten()
+    ptr = torch.arange(tokens + 1, device="cuda", dtype=torch.int32)
+    return (
+        q,
+        pool,
+        prefix,
+        ptr * prefix_count,
+        ring,
+        extend,
+        ptr * extend_count,
+        sink,
+        dim**-0.5,
+    )
+
+
+@pytest.mark.parametrize("batch", [16, 64])
+def test_csa_split_table_matches_the_unsplit_kernel_on_wide_verify(monkeypatch, batch):
+    """A 96- or 384-row verify, split by the MI308X table, gives the unsplit
+    kernel's output."""
+    from atom.model_ops.v4_kernels import paged_2src
+
+    args = _wide_verify_args(batch, 11)
+    tokens = args[0].shape[0]
+    monkeypatch.setattr(paged_2src, "get_gfx_runtime", lambda: "gfx942")
+    monkeypatch.setattr(paged_2src, "_cu_count", lambda: 80)
+    assert paged_2src._csa_num_splits(tokens, 1, 640.0) > 1
+    split = paged_2src._sparse_attn_v4_paged_2src_triton(*args)
+    monkeypatch.setattr(paged_2src, "_csa_num_splits", lambda *a: 1)
+    whole = paged_2src._sparse_attn_v4_paged_2src_triton(*args)
+    torch.testing.assert_close(split, whole, rtol=1 / 64, atol=2**-10)
+
+
+@pytest.mark.parametrize("batch", [1, 8, 16, 64])
+def test_csa_split_warps_on_gfx942_80cu_keep_the_four_warp_output(monkeypatch, batch):
+    """MI308X's split table runs the split kernel on two warps for a 96- or
+    384-row verify and on four for a 6- or 48-row one; the 16-key tile, and so
+    every reduction's order, is the four-warp kernel's: on MI308X the output is
+    bit for bit the same, elsewhere it is within BF16 rounding."""
+    from aiter.jit.utils.chip_info import get_gfx_runtime
+
+    from atom.model_ops.v4_kernels import paged_2src
+
+    args = _wide_verify_args(batch, 19)
+    tokens = args[0].shape[0]
+    monkeypatch.setattr(paged_2src, "get_gfx_runtime", lambda: "gfx942")
+    monkeypatch.setattr(paged_2src, "_cu_count", lambda: 80)
+    splits, warps = paged_2src._gfx942_80cu_split_row(tokens, 1)
+    assert splits > 1 and warps == (2 if tokens >= 64 else 4)
+    table = paged_2src._sparse_attn_v4_paged_2src_triton(*args)
+    monkeypatch.setattr(
+        paged_2src,
+        "_GFX942_80CU_SPLITS",
+        tuple((width, s, 4) for width, s, _ in paged_2src._GFX942_80CU_SPLITS),
+    )
+    four = paged_2src._sparse_attn_v4_paged_2src_triton(*args)
+    if get_gfx_runtime() == "gfx942":
+        assert torch.equal(table, four)
+    torch.testing.assert_close(table, four, rtol=1 / 64, atol=2**-10)
