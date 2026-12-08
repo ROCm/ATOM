@@ -45,7 +45,7 @@ BUILDS = {
         {"tokens": 24, "index_bound_max": 65536, "index_fp4": True, "index_mfma": True, "tp": 2,
          "timeline": True, "diag_off": DIAG, "tok_par": True, "kv_fp8": True,
          "numa": NUMA % "as", "attn_sel": False, "block_rows": 5,
-         "attn_mla_rowgroup": True},
+         "attn_mla_rowgroup": True, "ring_slots": 133},
     ),
     "k2b": (
         k2b.build_moe, k2b.ABI, MoeBuild(tokens=6, tp=1),
@@ -61,7 +61,8 @@ BUILDS = {
          "tok_par": True, "ep": 2, "moe_tp": 2, "kv_fp8": True,
          "numa": NUMA % "as", "shard": True, "attn_sel": False,
          "block_rows": 5,
-         "experts_mega": True, "attn_mla_rowgroup": True, "collapse_out": True},
+         "experts_mega": True, "attn_mla_rowgroup": True, "collapse_out": True,
+         "ring_slots": 133},
     ),
     "cg": (
         cg.build_col_gather, cg.ABI, cg.ColGatherBuild(rows=6),
@@ -73,9 +74,13 @@ BUILDS = {
     ),
     "cp": (
         cp.build_compress, cp.ABI,
-        cp.CompressBuild(rows=6, ratio=2, eps=1e-6, k_eps=1e-6),
+        cp.CompressBuild(
+            rows=6, ratio=2, eps=1e-6, k_eps=1e-6, page_rows=64, ring=7,
+            table_cols=8192,
+        ),
         {"rows": 12, "ratio": 1, "eps": 1e-5, "k_eps": 1e-5, "kv_fp8": True,
-         "timeline": True, "quarters": 2},
+         "timeline": True, "quarters": 2, "page_rows": 128, "ring": 6,
+         "table_cols": 4096},
     ),
     "dh": (
         dh.build_draft_head, dh.ABI,
@@ -199,3 +204,18 @@ def test_fp8_attention_build_compiles(cache, build):
     key = dataclasses.replace(BUILDS[build][2], tokens=6, tp=4, kv_fp8=True)
     _compile(build, key)
     assert _entries(cache)
+
+
+@pytest.mark.parametrize(
+    "fields, tag",
+    [
+        ({"tp": 8}, {"tp": 8}),
+        ({"tp": 8, "dp_attention": True}, {"dtp": 8}),
+        ({"tp": 1, "ep": 8, "dp_attention": True}, {"dep": 8}),
+        ({"tp": 8, "ep": 8}, {"tep": 8}),
+    ],
+)
+def test_moe_symbol_names_its_parallel_program(fields, tag):
+    """A standalone K2b's symbol tells apart the programs its key does: the MoE
+    TP under DP attention (``dtp``) is not the TP attention's (``tp``)."""
+    assert MoeBuild(tokens=6, **fields).parallel == tag

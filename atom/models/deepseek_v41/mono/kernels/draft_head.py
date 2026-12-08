@@ -9,7 +9,8 @@ Per request b and block position j (``x_{-1}``: the request's anchor)::
 
     x_j = argmax_v ( bf16(x[b, j] . W[v]) + W1[x_{j-1}] . W2[v] )
 
-``W`` this rank's vocab rows ``n`` (ids ``first .. first + n``, row-major
+``W`` this rank's vocab rows ``n`` (ids ``first .. first + n``, ``first``
+rank x n: the vocab-parallel head's shard, row-major
 [n, K] bf16: the target's LM head shard as loaded), ``W1`` / ``W2`` the whole
 [V, r] bf16 Markov tables. The positions are sequential: each one's bias needs
 the previous one's id, the argmax over every rank.
@@ -100,7 +101,7 @@ from atom.mono.lm_head.dot import (
     row_rstd,
     stage_words,
 )
-from atom.mono.plan.build_key import key_tuple
+from atom.mono.plan.build_key import key_tuple, parallel_tag
 from atom.mono.plan.execution import BLOCKS, THREADS, WAVES
 from atom.mono.plan.trace import enter_stage
 from atom.mono.runtime.abi import KernelAbi
@@ -118,7 +119,7 @@ _CURRENT_STREAM = fx.Stream(None)
 ABI = KernelAbi(
     (
         "x", "w", "w1", "w2", "anchor", "ids", "embeds", "res", "sub", "post",
-        "comb", "pre", "norm_w", "hidden", "cw", "conf", "first", "sym", "peers",
+        "comb", "pre", "norm_w", "hidden", "cw", "conf", "sym", "peers",
         "rank", "tl",
     )
 )  # fmt: skip
@@ -720,13 +721,13 @@ def build_draft_head(key: DraftHeadBuild):
         words: fx.Array[fx.Int32, key.lds_words, 16]
         tls: fx.Array[fx.Int64, points if key.timeline else 1, 16]
 
-    marks = {mark: n for mark, n in (("ep", key.ep), ("mtp", key.moe_tp)) if n > 1}
+    marks = parallel_tag(key.tp, key.ep, key.moe_tp)
     if key.gather_cols:
         marks["gc"] = 1
     if key.layer_pushes:
         marks["lp"] = 1
     name = kernel_symbol(
-        "v41_draft_head", b=key.requests, t=key.positions, n=key.vocab, tp=key.tp,
+        "v41_draft_head", b=key.requests, t=key.positions, n=key.vocab,
         fs=int(key.from_state), cf=int(key.confidence), tl=int(key.timeline),
         **marks,
     )  # fmt: skip
@@ -736,7 +737,7 @@ def build_draft_head(key: DraftHeadBuild):
         x: Int64, w: Int64, w1: Int64, w2: Int64, anchor: Int64, ids: Int64,
         embeds: Int64, res: Int64, sub: Int64, post: Int64, comb: Int64,
         pre: Int64, norm_w: Int64, hidden: Int64, cw: Int64, conf: Int64,
-        first: Int32, sym: Int64, peers: Int64, rank: Int32, tl: Int64,
+        sym: Int64, peers: Int64, rank: Int32, tl: Int64,
     ):  # fmt: skip
         tid = fx.thread_idx.x
         smem = fx.SharedAllocator().allocate(Smem).peek()
@@ -744,7 +745,8 @@ def build_draft_head(key: DraftHeadBuild):
         bases, rank, _ = group_view(peers, sym, rank, attn_ranks)
         c = {
             "key": key, "tid": tid, "lane": tid % 64, "wave": tid // 64,
-            "t": fx.block_idx.x, "first": first, "rank": rank,
+            # this rank's vocab shard's first id (the runner's ``_head_refusal``)
+            "t": fx.block_idx.x, "first": rank * key.vocab, "rank": rank,
             "lds": lds, "ldsf": fx.recast_iter(fx.Float32, lds),
             "args": {"x": x, "w": w, "w1": w1, "anchor": anchor, "ids": ids,
                      "embeds": embeds, "res": res, "sub": sub, "post": post,
@@ -787,13 +789,13 @@ def build_draft_head(key: DraftHeadBuild):
         x: Int64, w: Int64, w1: Int64, w2: Int64, anchor: Int64, ids: Int64,
         embeds: Int64, res: Int64, sub: Int64, post: Int64, comb: Int64,
         pre: Int64, norm_w: Int64, hidden: Int64, cw: Int64, conf: Int64,
-        first: Int32, sym: Int64, peers: Int64, rank: Int32, tl: Int64,
+        sym: Int64, peers: Int64, rank: Int32, tl: Int64,
         stream: fx.Stream = _CURRENT_STREAM,
     ):  # fmt: skip
         _ = keyed
         draft_head(
             x, w, w1, w2, anchor, ids, embeds, res, sub, post, comb, pre, norm_w,
-            hidden, cw, conf, first, sym, peers, rank, tl,
+            hidden, cw, conf, sym, peers, rank, tl,
         ).launch(grid=(key.tasks,), block=(THREADS,), stream=stream)  # fmt: skip
 
     ABI.check(draft_head, launch)
