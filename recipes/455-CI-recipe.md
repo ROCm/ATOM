@@ -460,6 +460,39 @@ python3 -u -m atom.entrypoints.openai_server --model /models/DeepSeek-V4.1-Flash
 
 按指南 §3.3，`MODEL_PATH=/models/DeepSeek-V4.1-Flash`，`PORT=8000`；前面加 `HF_HUB_OFFLINE=0`（镜像 ENV 里是 1）。
 
+#### InferenceX 口径（对照用，不进 CI 表）
+
+上面的 CI 口径是 completions 续写、3-shot、不套 chat template，V4.1 约 0.92，和官方 Base 模型 8-shot 的 93.0、ATOM CI 的基线 0.9224 是同一类数。SemiAnalysis InferenceX 上 V4.1-Flash 的 GSM8K（0.970-0.979）用的是 chat 接口加 chat template，两种数不能直接比。要和 InferenceX 对齐时，在同一个 server 上按它的写法跑（取自 [SemiAnalysisAI/InferenceX `7e5bf5b5a`](https://github.com/SemiAnalysisAI/InferenceX/blob/7e5bf5b5a26f021510ce2c0a824852c99e141402/inferencex-e2e/infx/bench/eval/lm_eval.py)，Apache-2.0）：
+
+```bash
+export OPENAI_API_KEY=EMPTY
+INFX=https://raw.githubusercontent.com/SemiAnalysisAI/InferenceX/7e5bf5b5a26f021510ce2c0a824852c99e141402/inferencex-e2e/infx/evals
+mkdir -p /tmp/infx/patch
+curl -sf -o /tmp/infx/gsm8k.yaml $INFX/gsm8k.yaml
+curl -sf -o /tmp/infx/patch/sitecustomize.py $INFX/patches/lm_eval_sitecustomize.py
+pip install -q --no-deps --break-system-packages \
+  "lm-eval @ git+https://github.com/EleutherAI/lm-evaluation-harness.git@b315ef3b05176acc9732bb7fdec116abe1ecc476"
+PYTHONPATH=/tmp/infx/patch HF_HUB_OFFLINE=0 python3 -m lm_eval --model local-chat-completions \
+  --apply_chat_template --tasks /tmp/infx/gsm8k.yaml --output_path "$ACC_DIR" --log_samples \
+  --model_args "model=/models/DeepSeek-V4.1-Flash,base_url=http://127.0.0.1:8000/v1/chat/completions,api_key=EMPTY,eos_string=</s>,max_retries=5,num_concurrent=64,timeout=1800,tokenized_requests=False,max_length=1048576" \
+  --gen_kwargs "max_tokens=16384,temperature=0" > "$ACC_DIR/lm_eval.log" 2>&1
+```
+
+和 CI 口径不同的地方：
+- 走 `/v1/chat/completions`，由 server 套 chat template。ATOM 对 V4.1 默认开 thinking（reasoning effort 默认 high），这里不另设。
+- 它自己的 `gsm8k.yaml`：5-shot，每题要求最后一行写 `#### [number]`；打分前去掉逗号、`$` 和末尾的句号。
+- `max_tokens` 是 min(上下文 − 4096, 16384)，V4.1 的上下文是 1048576，所以是 16384；temperature 0。
+- 它的 `sitecustomize.py` 在 `content` 为空时改读 `reasoning_content`。lm-eval 固定在 `b315ef3`（0.4.9.2）。
+- `num_concurrent` 在 InferenceX 里是那个点的并发，这里用 64。
+
+2026-12-08，e15-06，`gfx1250-atom-ci455-20261205` 镜像，上面两个 server 原样（strict-match / flexible-extract）：
+
+| server | InferenceX 口径 | CI 口径（2026-12-05 CI） |
+|---|---|---|
+| c4 TP4 | 0.9750 / 0.9742（1286 / 1319） | 0.9174 / 0.9189 |
+| c64 DEP4 | 0.9735 / 0.9727（1284 / 1319） | 0.9196 / 0.9196 |
+| InferenceX 自己的一次（eval 12787） | 0.9757（1287 / 1319） | — |
+
 ### bench
 
 按通用约定的 MLPerf Endpoint 命令：`SERVED_NAME=/models/DeepSeek-V4.1-Flash`，`TOKENIZER=<宿主机上的模型目录>/DeepSeek-V4.1-Flash`，`SERVER=127.0.0.1:8000`。c4 和 c64 的 server 不同（见上），bench 命令相同。
