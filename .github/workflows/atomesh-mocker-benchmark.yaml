@@ -9,6 +9,7 @@ on:
       - 'atom/entrypoints/grpc/atom_grpc.proto'  # compiled by every mesh build
       - '.github/scripts/atomesh/atomesh_mocker_benchmark.sh'
       - '.github/scripts/atomesh/atomesh_mocker_benchmark_summary.py'
+      - '.github/scripts/atomesh_release/router_features.py'  # the wheel's feature set, checked below
       - '.github/workflows/atomesh-mocker-benchmark.yaml'
       - '.github/dashboard/atomesh_mocker_index.html'
       - 'docs/assets/atomesh_logo.png'
@@ -67,6 +68,7 @@ jobs:
             atom/entrypoints/grpc/atom_grpc.proto
             .github/scripts/atomesh/atomesh_mocker_benchmark.sh
             .github/scripts/atomesh/atomesh_mocker_benchmark_summary.py
+            .github/scripts/atomesh_release/router_features.py
             .github/workflows/atomesh-mocker-benchmark.yaml
             .github/dashboard/atomesh_mocker_index.html
             docs/assets/atomesh_logo.png
@@ -202,6 +204,21 @@ jobs:
             --manifest-path atom/mesh/Cargo.toml \
             --target-dir atom/mesh/mocker/target/mesh \
             --profile ci --features ext-proc --tests
+
+      # The atomesh wheel is the router alone: every default feature but
+      # `python`, the token bridge and its pyo3, so that it links no libpython
+      # (atomesh-release.yaml). Nothing else builds that set; checking it, its
+      # tests included, keeps the router compiling without the bridge, so a
+      # change that reaches into the bridge from outside it fails on its own
+      # pull request and not at the next release.
+      - name: Check atomesh without the token bridge
+        run: |
+          set -euo pipefail
+          features="$(python3 .github/scripts/atomesh_release/router_features.py atom/mesh/Cargo.toml)"
+          cargo check \
+            --manifest-path atom/mesh/Cargo.toml \
+            --target-dir atom/mesh/mocker/target/mesh \
+            --profile ci --no-default-features --features "${features}" --tests
 
       # KV events: following the engines' streams, the prefix index, the shared store, and
       # the routing and observability code they feed.

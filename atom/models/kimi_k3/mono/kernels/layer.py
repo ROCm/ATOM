@@ -34,6 +34,7 @@ import flydsl.expr as fx
 from flydsl.expr import const_expr
 from flydsl.expr.typing import Int32, Int64
 
+from atom.models.kimi_k3.mono.config import KERNEL_TP
 from atom.models.kimi_k3.mono.kernels.attention import back as k2a
 from atom.models.kimi_k3.mono.kernels.attention.kda import (
     _SOURCES,
@@ -61,7 +62,7 @@ from atom.mono.device.ops import kernel_symbol, lds_bytes, traced
 from atom.mono.device.ranks import peer_bases
 from atom.mono.device.stamps import stamp, stamp_begin, stamp_flush
 from atom.mono.device.sync import Mailbox, preg, sreg
-from atom.mono.plan.build_key import key_tuple, symbol_params
+from atom.mono.plan.build_key import key_tuple, parallel_tag, symbol_params
 from atom.mono.plan.execution import BLOCKS, THREADS, WAVES
 from atom.mono.plan.layout import PeerLayout, Writers, byte_layout, pair_layout
 from atom.mono.plan.trace import enter_stage
@@ -98,6 +99,9 @@ class K2Build:
     reduce: bool = field(default=True, metadata={"sym": "r"})
     diag: bool = field(default=False, metadata={"sym": "g"})
     timeline: bool = field(default=False, metadata={"sym": "t"})
+    # o_proj, shared_gate_up and shared_down are ``ptpc_fp8`` planes
+    # (``preshuffle``) with a per-row fp32 scale (``gemv`` ``w8``), else bf16
+    w8: bool = field(default=False, metadata={"sym": "q"})
     # ``ATOM_MONO_MLA_POST``: an MLA layer's v-up, g_proj and sigmoid * mul as
     # this launch's first stage (``stages.mla_post``); in the symbol only when
     # set, so the default build's symbol is unchanged
@@ -152,6 +156,12 @@ ABI = KernelAbi(
         "reset",
         "diag",
         "tl",
+        # o_proj / the shared experts' FP8 row scales (``w8``; 0 and unread
+        # without). Last: an argument ahead of others moves their kernarg
+        # offsets, and with them every bf16 build's schedule
+        "w_o_s",
+        "w_sgu_s",
+        "w_sd_s",
     )
 )
 # an ``mla_post`` build: the stage's inputs past K2's own
@@ -252,6 +262,9 @@ def _body(
     reset: Int32,
     diag: Int64,
     tl: Int64,
+    w_o_s: Int64,
+    w_sgu_s: Int64,
+    w_sd_s: Int64,
     ext=None,
 ):
     """K2's kernel body, given ``build``'s constants ``bk`` and the kernel's
@@ -294,6 +307,7 @@ def _body(
         "delta": True,
         "reset": reset,
         "debug": False,
+        "w8": key.w8,
         "eps": key.eps,
         "out_eps": key.out_eps,
         "ln_eps": key.ln_eps,
@@ -343,6 +357,9 @@ def _body(
             "w_ld": w_ld,
             "w_sgu": w_sgu,
             "w_sd": w_sd,
+            "w_o_s": w_o_s,
+            "w_sgu_s": w_sgu_s,
+            "w_sd_s": w_sd_s,
             "w13": w13,
             "w13s": w13s,
             "w2": w2,
@@ -557,7 +574,9 @@ def build(key: K2Build):
     ext_sym = {"mp": 1} if key.mla_post else {}
     if key.mla_prep:
         ext_sym["pp"] = 1
-    name = kernel_symbol("k3_mono_k2", **symbol_params(key), **ext_sym)
+    name = kernel_symbol(
+        "k3_mono_k2", **symbol_params(key), **parallel_tag(KERNEL_TP), **ext_sym
+    )
 
     bk = {
         "key": key,
@@ -610,6 +629,9 @@ def build(key: K2Build):
         reset: Int32,
         diag: Int64,
         tl: Int64,
+        w_o_s: Int64,
+        w_sgu_s: Int64,
+        w_sd_s: Int64,
     ):
         _ = keyed
         _body(
@@ -644,6 +666,9 @@ def build(key: K2Build):
             reset,
             diag,
             tl,
+            w_o_s,
+            w_sgu_s,
+            w_sd_s,
         )
 
     @flyc.jit
@@ -678,6 +703,9 @@ def build(key: K2Build):
         reset: Int32,
         diag: Int64,
         tl: Int64,
+        w_o_s: Int64,
+        w_sgu_s: Int64,
+        w_sd_s: Int64,
         stream: fx.Stream = _STREAM,
     ):
         _ = keyed
@@ -712,6 +740,9 @@ def build(key: K2Build):
             reset,
             diag,
             tl,
+            w_o_s,
+            w_sgu_s,
+            w_sd_s,
         ).launch(grid=(BLOCKS,), block=(THREADS,), stream=stream)
 
     ABI.check(k2, launch)

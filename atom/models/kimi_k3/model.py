@@ -1006,28 +1006,37 @@ class KimiFullAttention(nn.Module):
         return hidden_states, hidden_states_scale, q, q_scale, kv, k_rope
 
     def _gated_core(
-        self, positions: torch.Tensor, hidden_states: torch.Tensor
+        self,
+        positions: torch.Tensor,
+        hidden_states: torch.Tensor,
+        fuse_o_quant: bool = True,
     ) -> tuple[torch.Tensor, torch.Tensor | None]:
         """sigmoid(g_proj) * attention output, i.e. ``o_proj``'s input, and its
-        activation scale when ``o_proj`` runs fp8 (else None)."""
+        activation scale when ``o_proj`` runs fp8 and ``fuse_o_quant`` (else
+        None, with the core in bf16)."""
         hidden_states, hidden_states_scale, q, q_scale, kv, k_rope = self._mla_inputs(
             positions, hidden_states
         )
         attn_out = self.attn(q, kv, k_rope, positions, q_scale=q_scale)
-        return self._gate(attn_out, hidden_states, hidden_states_scale)
+        return self._gate(attn_out, hidden_states, hidden_states_scale, fuse_o_quant)
 
     def _gate(
-        self, attn_out: torch.Tensor, x: torch.Tensor, x_scale: torch.Tensor | None
+        self,
+        attn_out: torch.Tensor,
+        x: torch.Tensor,
+        x_scale: torch.Tensor | None,
+        fuse_o_quant: bool = True,
     ) -> tuple[torch.Tensor, torch.Tensor | None]:
         """sigmoid(g_proj(``x``)) * ``attn_out`` and its activation scale when
-        ``o_proj`` runs fp8 (else None)."""
+        ``o_proj`` runs fp8 and ``fuse_o_quant`` (else None, with the core in
+        bf16)."""
         gate = self.g_proj(x, x_scale)
         # BF16 output gating uses the shared fused sigmoid/mul. When o_proj
         # runs FP8, the same helper also folds in its activation quantization.
         return fused_sigmoid_mul_maybe_quant(
             attn_out,
             gate,
-            quant=self.fuse_sigmoid_mul_quant,
+            quant=self.fuse_sigmoid_mul_quant and fuse_o_quant,
             quant_type_value=self.o_proj_quant_type_value,
         )
 
@@ -1041,10 +1050,9 @@ class KimiFullAttention(nn.Module):
         self, positions: torch.Tensor, hidden_states: torch.Tensor
     ) -> torch.Tensor:
         """``forward`` without ``o_proj``: the bf16 gated core, for the mono K2
-        kernel that applies ``o_proj`` itself (``mono.weights.bind_moe`` refuses
-        a quantized ``o_proj``, so there is never an activation scale)."""
-        attn_out, attn_scale = self._gated_core(positions, hidden_states)
-        assert attn_scale is None, "o_proj is quantized; K2 reads it as bf16"
+        kernel that applies ``o_proj`` itself. K2 reads a bf16 core against
+        ``o_proj``'s bf16 or FP8 weight, so the core is never quantized here."""
+        attn_out, _ = self._gated_core(positions, hidden_states, fuse_o_quant=False)
         return attn_out
 
     def forward_latent(self, positions: torch.Tensor, hidden_states):
@@ -1092,8 +1100,7 @@ class KimiFullAttention(nn.Module):
             attn_out = decode(q_out, kv_cache, meta)
         if latent_out:
             return attn_out
-        attn_out, attn_scale = self._gate(attn_out, x, x_scale)
-        assert attn_scale is None, "o_proj is quantized; K2 reads it as bf16"
+        attn_out, _ = self._gate(attn_out, x, x_scale, fuse_o_quant=False)
         return attn_out
 
     def _dummy_attn_out(self, rows: int, device, latent: bool) -> torch.Tensor:

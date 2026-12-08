@@ -395,7 +395,13 @@ def test_a_plan_folds_a_k2_s_mla_post_up_to_the_stage_s_width():
     from atom.models.kimi_k3.mono.kernels.stages import mla_post_plan
 
     post = K2Constants(
-        layer_id=3, nblocks=2, eps=1e-5, out_eps=1e-5, ln_eps=1e-5, mla_post=True
+        layer_id=3,
+        nblocks=2,
+        eps=1e-5,
+        out_eps=1e-5,
+        ln_eps=1e-5,
+        w8=False,
+        mla_post=True,
     )
     plan = K3Plan(
         k1_layers=(),

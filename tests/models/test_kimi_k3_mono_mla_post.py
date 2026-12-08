@@ -232,7 +232,7 @@ def test_bind_accepts_the_plain_fp8_decode_layer():
                 ),
                 "g_proj__params_dtype": torch.float8_e4m3fnuz,
             },
-            "the stages read",
+            "read bf16 or preshuffled",
         ),
         ({"g_proj__quant_type": SimpleNamespace(name="per_1x128")}, "per-token"),
         ({"g_proj__weight_scale": torch.ones(7)}, "per-output-channel scale"),

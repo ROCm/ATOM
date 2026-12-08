@@ -61,7 +61,7 @@ def _prep_fields(r, layer_id: int, rows: int) -> dict:
     from atom.models.kimi_k3.mono.build_plan import K2Constants, _fold_fields
 
     plain = K2Constants(
-        layer_id=layer_id, nblocks=8, eps=1e-5, out_eps=1e-5, ln_eps=1e-5
+        layer_id=layer_id, nblocks=8, eps=1e-5, out_eps=1e-5, ln_eps=1e-5, w8=False
     )
     (c,) = r._fold_constants((plain,))
     fields = _fold_fields(c, rows)
@@ -486,7 +486,8 @@ def test_forward_prepped_from_q_out(model, monkeypatch):
 
 def test_forward_prepped_gates_the_production_decode(model, monkeypatch):
     """Without ``latent_out``: the layer's own decode (v-up included) from the
-    stage's q_out, then the output gate."""
+    stage's q_out, then the output gate, unquantized (K2 reads a bf16 core
+    against a bf16 or FP8 o_proj)."""
     ctx, cache = _prepped_context(model, monkeypatch)
     q_out = torch.zeros(ROWS, 16, 576, dtype=FP8)
     vup = torch.ones(ROWS, 64)
@@ -499,11 +500,17 @@ def test_forward_prepped_gates_the_production_decode(model, monkeypatch):
         decode=_recorder(calls, vup),
     )
     gated = torch.full((ROWS, 64), 2.0)
-    sa = _attention(
-        model, impl, _gate=lambda a, x, xs: (gated, None) if a is vup else _no()
-    )
+    gates = []
+
+    def gate(a, x, xs, fuse_o_quant=True):
+        gates.append((a, x, xs, fuse_o_quant))
+        return gated, torch.ones(ROWS)
+
+    sa = _attention(model, impl, _gate=gate)
     got = sa.forward_prepped("x8", "xs", q_out)
     assert got is gated and len(calls) == 1
+    assert len(gates) == 1 and gates[0][0] is vup
+    assert gates[0][1:] == ("x8", "xs", False)
     args, kwargs = calls[0]
     assert not kwargs and len(args) == 3
     assert all(a is b for a, b in zip(args, (q_out, cache, ctx.attn_metadata)))
