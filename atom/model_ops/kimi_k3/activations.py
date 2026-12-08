@@ -347,6 +347,52 @@ def situ_and_mul_fp8_e8m0_quant(
     return out, scale.view(m, d // 128).view(dtypes.fp8_e8m0)
 
 
+@functools.cache
+def situ_gate_up_supported() -> bool:
+    """Whether aiter has the fused gate_up + SiTUv2 + E8M0 quant GEMM and the
+    running GPU is a gfx1250."""
+    try:
+        from aiter.ops.gemm_op_a8w8 import (  # noqa: F401
+            gemm_a8w8_blockscale_bpreshuffle_situ_quant,
+        )
+        from aiter.ops.triton.utils._triton.arch_info import get_arch
+    except ImportError:
+        return False
+    return get_arch() == "gfx1250"
+
+
+def situ_gate_up_fp8_e8m0_quant(
+    x: torch.Tensor,
+    x_scale: torch.Tensor | None,
+    gate_up_proj,
+    beta: float,
+    linear_beta: float | None,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """``situ_and_mul_fp8_e8m0_quant(gate_up_proj(x, x_scale), ...)`` in one
+    aiter launch: the gate_up GEMM's epilogue applies SiTUv2-and-mul and the
+    per-1x128 E8M0 FP8 quant of down_proj's input (gfx1250 FlyDSL).
+
+    ``gate_up_proj``: an FP8 per-1x128 E8M0 Linear with a (16, 16)-preshuffled
+    ``[gate; up]`` weight and no output padding. ``x`` is quantized here when
+    ``x_scale`` is None. Returns ``(fp8 [m, d], E8M0 scale (m, d // 128))``,
+    the scale bytes column-major as down_proj's preshuffle GEMM reads them --
+    the bytes of the unfused pair for the same GEMM configuration.
+    """
+    from aiter.ops.gemm_op_a8w8 import gemm_a8w8_blockscale_bpreshuffle_situ_quant
+
+    if x_scale is None:
+        x, x_scale = gate_up_proj.quantize_input(x)
+    return gemm_a8w8_blockscale_bpreshuffle_situ_quant(
+        x,
+        gate_up_proj.weight,
+        x_scale,
+        gate_up_proj.weight_scale,
+        float(beta),
+        None if linear_beta is None else float(linear_beta),
+        True,
+    )
+
+
 def situ_and_mul_maybe_quant(
     x: torch.Tensor,
     beta: float,

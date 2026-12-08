@@ -388,6 +388,7 @@ class KimiMLP(nn.Module):
         quant_config: QuantizationConfig | None = None,
         reduce_results: bool = True,
         prefix: str = "",
+        situ_gate_up_fusion: bool = False,
     ):
         super().__init__()
         hidden_size = hidden_size or config.hidden_size
@@ -433,6 +434,30 @@ class KimiMLP(nn.Module):
             fused_quant=self._fuse_act_quant,
             e8m0_scale=down_e8m0_scale,
         )
+        # ATOM_KIMI_SHARED_SITU_FUSION (`situ_gate_up_fusion`: the shared
+        # expert's; the dense layer's 67584-wide gate_up runs a 512-wide tile the
+        # fused epilogue cannot take, 46.5 vs 58.8 us at M 96): gate_up's epilogue
+        # applies the activation and down_proj's quant (situ_gate_up_fp8_e8m0_quant).
+        # It needs gate_up in down_proj's E8M0 per-1x128 scheme on preshuffled
+        # weights, with an unpadded 256-aligned [gate; up] output; else the
+        # unfused path runs.
+        from atom.model_ops.kimi_k3 import situ_gate_up_supported
+
+        gate_up_type, gate_up_dtype = effective_layer_quant(
+            quant_config, f"{prefix}.gate_up_proj"
+        )
+        self.fuse_gate_up_situ = bool(
+            situ_gate_up_fusion
+            and envs.ATOM_KIMI_SHARED_SITU_FUSION
+            and self._fuse_act_quant
+            and down_e8m0_scale
+            and gate_up_dtype == dtypes.fp8
+            and _is_e8m0_blockscale(quant_config, gate_up_type)
+            and envs.ATOM_FP8_BLOCKSCALE_WEIGHT_PRESHUFFLE
+            and not intermediate_pad
+            and self.gate_up_proj.output_size % 256 == 0
+            and situ_gate_up_supported()
+        )
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         # `x` arrives as a (fp8, scale) tuple when the preceding RMSNorm fused its
@@ -440,6 +465,13 @@ class KimiMLP(nn.Module):
         x_scale = None
         if isinstance(x, tuple):
             x, x_scale = x
+        if self.fuse_gate_up_situ:
+            from atom.model_ops.kimi_k3 import situ_gate_up_fp8_e8m0_quant
+
+            act, act_scale = situ_gate_up_fp8_e8m0_quant(
+                x, x_scale, self.gate_up_proj, self.act_fn.beta, self.act_fn.linear_beta
+            )
+            return self.down_proj(act, x_scale=act_scale)
         return self.act_and_down_proj(self.gate_up_proj(x, x_scale))
 
     def act_and_down_proj(
@@ -555,6 +587,7 @@ class KimiSparseMoeBlock(nn.Module):
                 quant_config=quant_config,
                 reduce_results=False,
                 prefix=f"{prefix}.shared_experts",
+                situ_gate_up_fusion=True,
             )
         else:
             self.shared_experts = None

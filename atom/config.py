@@ -4215,6 +4215,11 @@ class Config:
                 bool(envs.ATOM_KIMI_KDA_ONORM_FUSION),
             )
         )
+        # The fused shared-expert gate_up hands down_proj an (FP8, E8M0) pair
+        # from one op in place of the bf16 gate_up output and the activation op.
+        factors.append(
+            ("kimi_shared_situ_fusion", bool(envs.ATOM_KIMI_SHARED_SITU_FUSION))
+        )
         # The sparse-attention indexer bakes max_model_len and max_num_seqs into
         # the graph as constants, so a cache built for a smaller max_model_len
         # faults on the first decode past the old width.

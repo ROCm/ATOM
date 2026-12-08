@@ -947,6 +947,16 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "ATOM_KIMI_KDA_ONORM_FUSION": lambda: (
         os.getenv("ATOM_KIMI_KDA_ONORM_FUSION", "0") == "1"
     ),
+    # Kimi-K3 decode fusion (KimiMLP.forward): the shared expert's gate_up GEMM
+    # applies SiTUv2-and-mul and down_proj's per-1x128 E8M0 FP8 quant in its
+    # epilogue (aiter gemm_a8w8_blockscale_bpreshuffle_situ_quant, gfx1250), in
+    # place of a bf16 gate_up output and the situ_and_mul_fp8_e8m0_quant launch.
+    # The bytes of the unfused pair for the same GEMM configuration. Needs
+    # FP8 per-1x128 E8M0 gate_up / down_proj with preshuffled weights and an
+    # aiter that has the op; elsewhere the unfused path runs. Default off.
+    "ATOM_KIMI_SHARED_SITU_FUSION": lambda: (
+        os.getenv("ATOM_KIMI_SHARED_SITU_FUSION", "0") == "1"
+    ),
     # Kimi-K3 gfx1250 mono: all-reduce K2's routed and shared partials, and
     # o_proj's output, inside kernels over the TP group's torch.symm_mem
     # buffers (the transport aiter's custom all-reduce maps across trays)
