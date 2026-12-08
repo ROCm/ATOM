@@ -2,7 +2,14 @@
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
 # Copyright (c) 2026 ATOM Project Contributors
 
-"""The Side, RolloutSide and planner protocols each framework adapter implements."""
+"""The interfaces ``build_plan`` and the runtime call on atomrl's adapters.
+
+``Side`` and ``RolloutSide``: a live trainer or rollout rank at sync time.
+``TrainerPlanner`` and ``RolloutPlanner``: offline plan building, found by name in
+``registry``. ``TrainerModelFactory``: how the probe builds one trainer rank. The
+adapters inherit these, so a renamed or missing method fails at once; a new engine
+implements the same ones.
+"""
 
 from __future__ import annotations
 
@@ -20,15 +27,12 @@ from mori.pull.plan.types import Placement
 
 @runtime_checkable
 class Side(Protocol):
-    def load_hf(self, model_dir: str) -> None: ...
     def tensors(self) -> Iterable[tuple[str, torch.Tensor]]: ...
-    def layout_key(self) -> dict: ...
-    def placement(self) -> Placement: ...
 
 
 @runtime_checkable
 class RolloutSide(Side, Protocol):
-    def post_load(self) -> None: ...
+    def placement(self) -> Placement: ...
     def write_targets(self) -> Iterable[tuple[str, Any]]: ...
     def finalize(self, written: list[str]) -> None: ...
 
@@ -71,8 +75,8 @@ class Replicas:
 class TrainerModelFactory(Protocol):
     """How an RL framework builds one trainer rank, for the offline probe.
 
-    the torchrun probe worker (``atomrl.mori_pull.derive.trainer_probe_worker``) instantiates the factory
-    with no arguments on every rank, after joining a gloo process group, with one GPU
+    The torchrun probe worker (``atomrl.mori_pull.derive.trainer_probe_worker``)
+    instantiates the factory with no arguments on every rank, after joining a gloo process group, with one GPU
     visible and the weights on CPU. The framework implements it with its own model
     construction and HF loading, so the probe maps the layout the job trains.
     """

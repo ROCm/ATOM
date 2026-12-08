@@ -19,9 +19,10 @@ import torch
 from mori.pull.plan.types import Placement
 
 from atomrl.mori_pull import runtime
+from atomrl.mori_pull.adapters.protocols import RolloutSide
 
 
-class VllmRuntimeSide:
+class VllmRuntimeSide(RolloutSide):
     """Live vLLM rank: write targets are the engine's named parameters."""
 
     def __init__(
@@ -30,7 +31,6 @@ class VllmRuntimeSide:
         rank: int,
         local_gpu: int,
         host: str | None = None,
-        key: dict | None = None,
         finalize_fn=None,
         model=None,
         model_config=None,
@@ -40,14 +40,7 @@ class VllmRuntimeSide:
         self._rank = rank
         self._local_gpu = local_gpu
         self._host = host or socket.gethostname()
-        self._key = key or {}
         self._finalize_fn = finalize_fn
-
-    def load_hf(self, model_dir: str) -> None:
-        raise RuntimeError("runtime side is already loaded")
-
-    def post_load(self) -> None:
-        return None
 
     def tensors(self) -> Iterable[tuple[str, torch.Tensor]]:
         return self._params.items()
@@ -73,9 +66,6 @@ class VllmRuntimeSide:
         from vllm.model_executor.model_loader.reload import finalize_layerwise_reload
 
         finalize_layerwise_reload(self._model, self._model_config)
-
-    def layout_key(self) -> dict:
-        return dict(self._key)
 
     def placement(self) -> Placement:
         return Placement(self._rank, self._local_gpu, self._host)

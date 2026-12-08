@@ -9,6 +9,7 @@ from __future__ import annotations
 import importlib
 import os
 
+from atomrl.mori_pull.adapters.protocols import TrainerPlanner
 from atomrl.mori_pull.derive.source_map import SourceMap
 
 
@@ -40,7 +41,7 @@ def layout_key(
     return out
 
 
-class MegatronAdapter:
+class MegatronAdapter(TrainerPlanner):
     """Offline map capture for Megatron-native trainers."""
 
     name = "megatron"

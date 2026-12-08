@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import os
 
+from atomrl.mori_pull.adapters.protocols import TrainerPlanner
 from atomrl.mori_pull.derive.source_map import SourceMap
 
 
@@ -26,7 +27,7 @@ def _require(factory: str | None) -> str:
     return factory
 
 
-class FactoryTrainerAdapter:
+class FactoryTrainerAdapter(TrainerPlanner):
     name = "factory"
     # The worker and SimulatedTrainer are in the builder's own sources.
     code_paths = ()

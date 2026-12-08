@@ -1733,12 +1733,7 @@ class AtomActorWorker(BaseWorker):
                     "weight_sync.backend=mori_pull needs "
                     "policy.training_backend=megatron_native"
                 )
-            return MegatronChunksSide(
-                self._engine.module,
-                self.rank,
-                local_gpu=torch.cuda.current_device(),
-                n_trainer=self.world_size,
-            )
+            return MegatronChunksSide(self._engine.module)
 
         return runtime.trainer_call(
             fn, kw, side=side, rank=self.rank, world=self.world_size

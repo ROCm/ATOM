@@ -12,6 +12,7 @@ from collections.abc import Sequence
 from typing import Any
 
 from atomrl.mori_pull import hooks
+from atomrl.mori_pull.adapters.protocols import RolloutPlanner
 from atomrl.mori_pull.adapters.rollouts.vllm.model import CpuVllm
 from atomrl.mori_pull.adapters.rollouts.vllm.probe import VllmRanks
 from atomrl.mori_pull.derive.source_map import capture
@@ -150,7 +151,7 @@ def layout_key(engine_kwargs: dict, model_dir: str | None = None) -> dict:
     return out
 
 
-class VllmAdapter:
+class VllmAdapter(RolloutPlanner):
     name = "vllm"
     # Files, relative to the atomrl.mori_pull package, whose contents change the plan.
     code_paths = (

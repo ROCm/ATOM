@@ -17,7 +17,7 @@ from typing import Any
 
 import torch
 
-from atomrl.mori_pull.adapters.protocols import Replicas
+from atomrl.mori_pull.adapters.protocols import Replicas, TrainerModelFactory
 from atomrl.mori_pull.derive.source_map import mori_source_tensors
 
 
@@ -62,7 +62,7 @@ def megatron_replica_kind(name: str) -> str:
     return "expert" if expert_local_index(name) else "dense"
 
 
-class MegatronFactory:
+class MegatronFactory(TrainerModelFactory):
     def setup(self, model_dir: str, engine_config: dict) -> None:
         from atomrl.engine.training.megatron_native_engine import (
             MegatronNativeEngine,
