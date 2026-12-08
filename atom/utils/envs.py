@@ -929,6 +929,15 @@ environment_variables: dict[str, Callable[[], Any]] = {
         for part in os.getenv("ATOM_KIMI_MONO_DP_PARTS", "k2,gate").split(",")
         if part
     ),
+    # Kimi-K3 decode fusion (atom/model_ops/kimi_k3/attention_residual.py): an
+    # AttnRes site whose out_norm feeds a per-1x128 FP8 GEMM with E8M0 scales
+    # (the KDA in_proj, the MLA fused_qkv_a_proj + g_proj, the dense MLP's
+    # gate_up) emits that GEMM's (fp8, E8M0 scale) from the AttnRes kernel, in
+    # place of a bf16 row and a standalone per-group quant kernel. Same bytes
+    # as the unfused pair. Default off.
+    "ATOM_KIMI_ATTN_RES_GROUP_QUANT": lambda: (
+        os.getenv("ATOM_KIMI_ATTN_RES_GROUP_QUANT", "0") == "1"
+    ),
     # Kimi-K3 gfx1250 mono: all-reduce K2's routed and shared partials, and
     # o_proj's output, inside kernels over the TP group's torch.symm_mem
     # buffers (the transport aiter's custom all-reduce maps across trays)

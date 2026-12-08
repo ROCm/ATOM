@@ -44,10 +44,14 @@ from atom.utils.custom_register import direct_register_custom_op
 from atom.utils.decorators import mark_trace
 
 _USE_AITER_ATTN_RES = arch_info.get_arch() == "gfx1250"
+# The per-1x128 activation quant's group width (``quant_group``).
+_GROUP = 128
 
 try:
     import triton
     import triton.language as tl
+
+    from atom.model_ops.triton_e8m0_quant import fp8_e8m0_group_scale
 
     _HAS_TRITON = True
 except ImportError:  # pragma: no cover
@@ -95,6 +99,12 @@ if _HAS_TRITON:
         CLOSE_BLOCK: tl.constexpr,  # bank the prefix in the first inactive slot
         OUT_NORM: tl.constexpr,  # fold the caller's output rmsnorm into the store
         QUANT: tl.constexpr,  # fold the consumer's per-token quant into the store
+        # Fold the consumer's per-1x128 FP8 quant with E8M0 scales instead
+        # (byte s of group g of row t at ys_ptr + t * stride_ys_t + g * stride_ys_g).
+        GROUP_QUANT: tl.constexpr = False,
+        stride_ys_t=0,
+        stride_ys_g=0,
+        FP8_MAX: tl.constexpr = 448.0,
     ):
         # One program per row t: rmsnorm each of the Bp = B+1 candidates, score =
         # <normed, score_weight>, softmax over Bp, then weighted sum -> y[t].
@@ -213,6 +223,26 @@ if _HAS_TRITON:
             inv = tl.where(scale > 0.0, 1.0 / scale, 0.0)
             b_o = tl.minimum(tl.maximum(b_o * inv, -fp8_max), fp8_max)
             tl.store(ys_ptr + t, scale)
+        if GROUP_QUANT:
+            # The unfused pair quantizes the row this kernel would have stored,
+            # so round to that dtype first; the E8M0 scale and the power-of-two
+            # multiply are then per_1x128_e8m0_quant's, bit for bit
+            # (fp8_e8m0_group_scale). Padding columns are zero and their
+            # groups are not stored.
+            b_g = b_o.to(ps_ptr.dtype.element_ty).to(tl.float32)
+            b_g = b_g.reshape(BD // 128, 128)
+            code, multiplier = fp8_e8m0_group_scale(
+                tl.max(tl.abs(b_g), axis=1), FP8_MAX
+            )
+            b_g = b_g * multiplier[:, None]
+            b_g = tl.clamp(b_g, -FP8_MAX, FP8_MAX, propagate_nan=tl.PropagateNan.ALL)
+            b_o = b_g.reshape(BD)
+            groups = tl.arange(0, BD // 128)
+            tl.store(
+                ys_ptr + t * stride_ys_t + groups * stride_ys_g,
+                code,
+                mask=groups < H // 128,
+            )
         tl.store(y_ptr + t * stride_yt + o_d, b_o.to(y_ptr.dtype.element_ty), mask=m_d)
 
 
@@ -252,6 +282,8 @@ def _apply_attn_res_impl(
     quant_dtype: torch.dtype | None = None,  # folded: y = per-token quant(y)
     num_blocks: int | None = None,
     close_block: bool = False,
+    quant_group: int = 0,  # 128: per-1x128 E8M0 quant instead of per-token
+    scale_col_major: bool = False,  # the per-1x128 scale transposed
 ) -> (
     tuple[torch.Tensor, torch.Tensor | None]
     | tuple[torch.Tensor, torch.Tensor, torch.Tensor | None]
@@ -281,6 +313,13 @@ def _apply_attn_res_impl(
     well, returning ``(y_quantized, y_scale, prefix_out)`` instead of
     ``(y, prefix_out)``. It requires ``out_norm_weight``: quantizing an unnormed
     mix would hand the consumer an activation on the wrong scale entirely.
+
+    ``quant_group=128`` makes that quant the per-1x128 FP8 one with E8M0 scales
+    instead (``ATOM_KIMI_ATTN_RES_GROUP_QUANT``): ``y_scale`` is ``[T, H / 128]``
+    E8M0, its bytes transposed with ``scale_col_major`` (a ``[H / 128, T]``
+    buffer, as ``per_1x128_e8m0_quant(transpose_scale=True)`` returns it). The
+    row is rounded to ``prefix_sum``'s dtype before it is quantized, so the
+    bytes are those of the unfused mix followed by ``per_1x128_e8m0_quant``.
     """
     T, B, H = block_residual.shape
     if num_blocks is not None:
@@ -298,6 +337,12 @@ def _apply_attn_res_impl(
     quant = quant_dtype is not None
     if quant and not out_norm:
         raise ValueError("quant_dtype requires out_norm_weight")
+    group_quant = quant_group != 0
+    if group_quant and (quant_group != _GROUP or not quant or H % _GROUP):
+        raise ValueError(
+            f"quant_group {quant_group}: only {_GROUP}-column groups of a quantized "
+            f"row whose width ({H}) they divide"
+        )
 
     if block_residual.stride(-1) != 1:
         raise ValueError("block_residual must have unit stride in the hidden dimension")
@@ -308,6 +353,19 @@ def _apply_attn_res_impl(
         active_bank = (
             block_residual if B == block_residual.shape[1] else block_residual[:, :B]
         )
+        if group_quant:
+            return _gfx1250_group_quant(
+                prefix_sum,
+                active_bank,
+                score_weight,
+                eps,
+                add_hidden,
+                add_hidden2,
+                out_norm_weight,
+                out_eps,
+                quant_dtype,
+                scale_col_major,
+            )
         y, prefix_out = attn_res_gate(
             prefix_sum,
             active_bank,
@@ -333,11 +391,29 @@ def _apply_attn_res_impl(
         device=block_residual.device,
         dtype=quant_dtype if quant else prefix_sum.dtype,
     )
-    # Always allocated (triton needs a tensor); size 1 and never dereferenced
-    # when QUANT is False.
-    y_scale = torch.empty(
-        (T, 1) if quant else (1,), device=block_residual.device, dtype=torch.float32
-    )
+    groups = H // _GROUP
+    if group_quant:
+        # E8M0 bytes, viewed as [T, groups] on the way out
+        y_scale = torch.empty(
+            (groups, T) if scale_col_major else (T, groups),
+            device=block_residual.device,
+            dtype=torch.uint8,
+        )
+        group_kwargs = {
+            "GROUP_QUANT": True,
+            "stride_ys_t": 1 if scale_col_major else groups,
+            "stride_ys_g": T if scale_col_major else 1,
+            "FP8_MAX": fp8_max,
+        }
+    else:
+        # Always allocated (triton needs a tensor); size 1 and never
+        # dereferenced when QUANT is False.
+        y_scale = torch.empty(
+            (T, 1) if quant else (1,),
+            device=block_residual.device,
+            dtype=torch.float32,
+        )
+        group_kwargs = {}
     ow = out_norm_weight.contiguous() if out_norm else sw
     # hs/hs2/pref pointers are always passed (triton needs a tensor); when not
     # adding they alias ps and are never dereferenced (DO_ADD / DO_ADD2 /
@@ -347,9 +423,11 @@ def _apply_attn_res_impl(
     write_pref = do_add and not close_block
     pref = torch.empty_like(ps) if write_pref else ps
 
+    # The per-1x128 quant reads the row the BF16 store would write, so it keeps
+    # that store's batch-invariant reduction layout too.
     nw, ns, bl = (
         _ATTN_RES_BF16_CONFIG
-        if ps.dtype == torch.bfloat16 and quant_dtype is None
+        if ps.dtype == torch.bfloat16 and (quant_dtype is None or group_quant)
         else _pick_attn_res_config(T)
     )
     _attn_res_fused_kernel[(T,)](
@@ -389,12 +467,63 @@ def _apply_attn_res_impl(
         WRITE_PREF=write_pref,
         CLOSE_BLOCK=close_block,
         OUT_NORM=out_norm,
-        QUANT=quant,
+        QUANT=quant and not group_quant,
+        **group_kwargs,
     )
+    if group_quant:
+        y_scale = y_scale.view(T, groups).view(torch.float8_e8m0fnu)
     prefix_out = None if close_block else pref if do_add else prefix_sum
     if quant or close_block:
         return y, y_scale, prefix_out
     return y, prefix_out
+
+
+def _gfx1250_group_quant(
+    prefix_sum: torch.Tensor,
+    bank: torch.Tensor,
+    score_weight: torch.Tensor,
+    eps: float,
+    add_hidden: torch.Tensor | None,
+    add_hidden2: torch.Tensor | None,
+    out_norm_weight: torch.Tensor,
+    out_eps: float,
+    quant_dtype: torch.dtype,
+    scale_col_major: bool,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """A non-closing per-1x128 quant mix on gfx1250: ATOM's Gluon chunk kernel
+    (aiter's mix with the quant folded into its store) where it serves the
+    call, else the unfused pair it replaces -- aiter's mix, then
+    ``per_1x128_e8m0_quant``. The same bytes either way."""
+    from atom.model_ops.kimi_k3 import attention_residual_gluon as gluon
+
+    if gluon.serves(prefix_sum, bank, add_hidden, add_hidden2):
+        return gluon.attn_res_gate_e8m0(
+            prefix_sum,
+            bank,
+            score_weight,
+            eps,
+            add_hidden,
+            add_hidden2,
+            out_norm_weight,
+            out_eps,
+            quant_dtype,
+            scale_col_major,
+        )
+    from atom.model_ops.linear import per_1x128_e8m0_quant
+
+    y, prefix_out = attn_res_gate(
+        prefix_sum,
+        bank,
+        score_weight,
+        eps,
+        add_hidden,
+        add_hidden2,
+        output_rms_weight=out_norm_weight,
+        output_rms_eps=out_eps,
+        backend="arch",
+    )
+    y, y_scale = per_1x128_e8m0_quant(y, quant_dtype, scale_col_major)
+    return y, y_scale, prefix_out
 
 
 def _apply_attn_res_op(
@@ -486,7 +615,28 @@ direct_register_custom_op(
 
 # Quantizing variants. Separate ops rather than an optional `quant_dtype` on the
 # two above because the return arity differs (the scale), and a schema's return
-# type is fixed at registration.
+# type is fixed at registration. `quant_group` picks the scale: 0 the per-token
+# FP32 one ([T, 1]), 128 the per-1x128 E8M0 one ([T, H / 128], its bytes
+# transposed with `scale_col_major`).
+
+
+def _group_kwargs(quant_group: int, scale_col_major: bool) -> dict:
+    """The per-1x128 fold's arguments for ``_apply_attn_res_impl``, only where
+    it applies: without it an op makes the call it always made."""
+    if not quant_group:
+        return {}
+    return {"quant_group": quant_group, "scale_col_major": scale_col_major}
+
+
+def _quant_scale_fake(prefix_sum: torch.Tensor, quant_group: int) -> torch.Tensor:
+    tokens, hidden = prefix_sum.shape
+    if quant_group:
+        return torch.empty(
+            (tokens, hidden // quant_group),
+            device=prefix_sum.device,
+            dtype=torch.float8_e8m0fnu,
+        )
+    return torch.empty((tokens, 1), device=prefix_sum.device, dtype=torch.float32)
 
 
 def _apply_attn_res_quant_op(
@@ -498,6 +648,8 @@ def _apply_attn_res_quant_op(
     out_eps: float,
     quant_dtype: torch.dtype,
     num_blocks: int | None = None,
+    quant_group: int = 0,
+    scale_col_major: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     y, y_scale, _ = _apply_attn_res_impl(
         prefix_sum,
@@ -508,6 +660,7 @@ def _apply_attn_res_quant_op(
         out_eps=out_eps,
         quant_dtype=quant_dtype,
         num_blocks=num_blocks,
+        **_group_kwargs(quant_group, scale_col_major),
     )
     return y, y_scale
 
@@ -521,12 +674,12 @@ def _apply_attn_res_quant_op_fake(
     out_eps: float,
     quant_dtype: torch.dtype,
     num_blocks: int | None = None,
+    quant_group: int = 0,
+    scale_col_major: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     return (
         torch.empty_like(prefix_sum, dtype=quant_dtype),
-        torch.empty(
-            (prefix_sum.shape[0], 1), device=prefix_sum.device, dtype=torch.float32
-        ),
+        _quant_scale_fake(prefix_sum, quant_group),
     )
 
 
@@ -549,6 +702,8 @@ def _apply_attn_res_add_quant_op(
     quant_dtype: torch.dtype,
     add_hidden2: torch.Tensor | None = None,
     num_blocks: int | None = None,
+    quant_group: int = 0,
+    scale_col_major: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     return _apply_attn_res_impl(
         prefix_sum,
@@ -561,6 +716,7 @@ def _apply_attn_res_add_quant_op(
         add_hidden2=add_hidden2,
         quant_dtype=quant_dtype,
         num_blocks=num_blocks,
+        **_group_kwargs(quant_group, scale_col_major),
     )
 
 
@@ -575,12 +731,12 @@ def _apply_attn_res_add_quant_op_fake(
     quant_dtype: torch.dtype,
     add_hidden2: torch.Tensor | None = None,
     num_blocks: int | None = None,
+    quant_group: int = 0,
+    scale_col_major: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     return (
         torch.empty_like(prefix_sum, dtype=quant_dtype),
-        torch.empty(
-            (prefix_sum.shape[0], 1), device=prefix_sum.device, dtype=torch.float32
-        ),
+        _quant_scale_fake(prefix_sum, quant_group),
         torch.empty_like(prefix_sum),
     )
 
@@ -604,6 +760,8 @@ def _apply_attn_res_close_op(
     out_eps: float = 1e-6,
     add_hidden2: torch.Tensor | None = None,
     quant_dtype: torch.dtype | None = None,
+    quant_group: int = 0,
+    scale_col_major: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     result = _apply_attn_res_impl(
         prefix_sum,
@@ -617,6 +775,7 @@ def _apply_attn_res_close_op(
         quant_dtype,
         num_blocks,
         close_block=True,
+        **_group_kwargs(quant_group, scale_col_major),
     )
     return result[0], result[1]
 
@@ -632,13 +791,14 @@ def _apply_attn_res_close_op_fake(
     out_eps: float = 1e-6,
     add_hidden2: torch.Tensor | None = None,
     quant_dtype: torch.dtype | None = None,
+    quant_group: int = 0,
+    scale_col_major: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     y = torch.empty_like(prefix_sum, dtype=quant_dtype or prefix_sum.dtype)
-    scale = torch.empty(
-        (prefix_sum.shape[0], 1) if quant_dtype is not None else (1,),
-        device=prefix_sum.device,
-        dtype=torch.float32,
-    )
+    if quant_dtype is None:
+        scale = torch.empty((1,), device=prefix_sum.device, dtype=torch.float32)
+    else:
+        scale = _quant_scale_fake(prefix_sum, quant_group)
     return y, scale
 
 
@@ -663,6 +823,8 @@ def apply_attn_res(
     quant_dtype: torch.dtype | None = None,
     num_blocks: int | None = None,
     close_block: bool = False,
+    quant_group: int = 0,
+    scale_col_major: bool = False,
 ) -> tuple[torch.Tensor | tuple[torch.Tensor, torch.Tensor], torch.Tensor | None]:
     """Dispatch an opaque custom op whose CUDA implementation selects by architecture.
 
@@ -681,7 +843,10 @@ def apply_attn_res(
     ``quant_dtype`` additionally folds the consuming GEMM's per-token quant in,
     making the first element of the returned pair a ``(quantized, scale)`` tuple
     rather than a tensor -- the same shape the fused-quant RMSNorm hands its
-    consumers, so the call sites that already unpack one need no new branch."""
+    consumers, so the call sites that already unpack one need no new branch.
+    ``quant_group=128`` makes it the per-1x128 FP8 quant with E8M0 scales
+    (transposed with ``scale_col_major``), as that RMSNorm emits for a
+    block-FP8 consumer (``ATOM_KIMI_ATTN_RES_GROUP_QUANT``)."""
     if close_block:
         if num_blocks is None:
             raise ValueError("closing a block requires num_blocks")
@@ -696,6 +861,8 @@ def apply_attn_res(
             out_eps,
             add_hidden2,
             quant_dtype,
+            quant_group,
+            scale_col_major,
         )
         return (outputs[0] if quant_dtype is None else (outputs[0], outputs[1])), None
     if quant_dtype is not None:
@@ -711,6 +878,8 @@ def apply_attn_res(
                 out_eps,
                 quant_dtype,
                 num_blocks,
+                quant_group,
+                scale_col_major,
             )
             return (y, y_scale), prefix_sum
         y, y_scale, prefix_out = torch.ops.aiter.kimi_k3_apply_attn_res_add_quant(
@@ -724,6 +893,8 @@ def apply_attn_res(
             quant_dtype,
             add_hidden2,
             num_blocks,
+            quant_group,
+            scale_col_major,
         )
         return (y, y_scale), prefix_out
     if add_hidden is None:
