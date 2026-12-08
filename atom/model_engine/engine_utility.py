@@ -1083,9 +1083,7 @@ class EngineUtilityHandler:
             elif mode == "keep":
                 self.engine.resume_generation()
             else:
-                raise ValueError(
-                    f"unsupported resume mode {mode!r}; 'keep' or 'drain'"
-                )
+                raise ValueError(f"unsupported resume mode {mode!r}; 'keep' or 'drain'")
             reply = {"cmd": RESUME_GENERATION_CMD}
             logger.info(f"{self.label}: generation resumed (mode={mode})")
         except (ValueError, RuntimeError) as exc:
