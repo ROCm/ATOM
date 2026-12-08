@@ -66,6 +66,7 @@ from atom.model_engine.engine_utility import (
     RECEIVE_WEIGHTS_RDMA_CMD,
     RESUME_GENERATION_CMD,
     WEIGHT_UPDATE_UTILITY_CMDS,
+    WEIGHTS_STOPPED_CMD,
     completes_weight_sync,
     kv_change,
 )
@@ -2424,6 +2425,22 @@ class CoreManager:
                 f"{self.label}: resume_generation(mode='drain') is only used "
                 f"through CoreManager.drained()"
             )
+        if (
+            not from_drained
+            and getattr(self, "_drain_lock", None) is not None
+            and self._drain_lock.locked()
+            and (
+                cmd in WEIGHT_UPDATE_UTILITY_CMDS
+                or cmd
+                in (
+                    PAUSE_GENERATION_CMD,
+                    WEIGHTS_STOPPED_CMD,
+                    "release_memory",
+                    "resume_memory",
+                )
+            )
+        ):
+            raise RuntimeError(f"{self.label}: cannot run {cmd!r}: a drain is active")
         if cmd in WEIGHT_UPDATE_UTILITY_CMDS:
             self._refuse_what_an_engine_cannot_take(cmd, owns_sync)
             # Re-entrant, so the weight_sync_session() a bucket belongs to
