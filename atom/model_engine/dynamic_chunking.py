@@ -75,6 +75,10 @@ MIN_USEFUL_SHRINK_FRACTION = 0.05
 # rejected, and the feature would never turn on.
 USEFUL_SHRINK_REFERENCE_CHUNKS = 4
 
+# A solved chunk within this relative distance of a whole token count is that
+# count: far above a fit's float rounding, far below one token.
+CHUNK_ROUNDING_REL_TOL = 1e-9
+
 
 def chunk_alignment(block_size: int) -> int:
     """The grid a partial prefill chunk is aligned down onto."""
@@ -98,6 +102,19 @@ def _attention_area(prefix_len: Any, chunk_size: Any) -> Any:
     through this one expression.
     """
     return 2.0 * prefix_len * chunk_size + chunk_size * chunk_size
+
+
+def _whole_tokens(chunk: float) -> float:
+    """``chunk``, or the whole token count it is float rounding away from.
+
+    A fit's rounding puts an exact root, such as the budget itself at history 0,
+    a few ulp to either side. Truncating one just under an aligned size, or
+    rounding one just over it up, would move the chunk a whole alignment step.
+    """
+    whole = round(chunk)
+    if math.isclose(chunk, whole, rel_tol=CHUNK_ROUNDING_REL_TOL):
+        return whole
+    return chunk
 
 
 def _design_matrix(
@@ -550,9 +567,11 @@ class ChunkSizePredictor:
         ceiling -= ceiling % alignment
         if ceiling < alignment:
             return None
-        floor = max(min_chunk_size, math.ceil(self.prefix_bounded_chunk(history_len)))
+        prefix_bound = _whole_tokens(self.prefix_bounded_chunk(history_len))
+        floor = max(min_chunk_size, math.ceil(prefix_bound))
         floor = -(-floor // alignment) * alignment
-        smoothed = int(base_chunk_size + smooth_factor * (raw - base_chunk_size))
+        smoothed = base_chunk_size + smooth_factor * (raw - base_chunk_size)
+        smoothed = int(_whole_tokens(smoothed))
         smoothed -= smoothed % alignment
         return min(max(smoothed, floor, alignment), ceiling)
 

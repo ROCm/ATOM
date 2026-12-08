@@ -290,6 +290,65 @@ def test_prediction_equalizes_quadratic_increment_and_aligns_down():
     )
 
 
+def _predict_aligned(predictor, history_len, base_chunk_size, smooth_factor=1.0):
+    return predictor.predict(
+        history_len=history_len,
+        base_chunk_size=base_chunk_size,
+        smooth_factor=smooth_factor,
+        alignment=64,
+        max_chunk_size=base_chunk_size,
+        min_chunk_size=64,
+    )
+
+
+# The first fit is one a PP=2 startup fit installed for b = 0.002, a few ulp
+# low; the second holds the exact terms.
+@pytest.mark.parametrize(
+    "a, b, root",
+    [
+        (5.000000000000006e-08, 0.0019999999999999974, 2047.9999999999998),
+        (5.0000000000000004e-08, 0.002, 2048.000000000002),
+    ],
+)
+@pytest.mark.parametrize("smooth_factor", [0.75, 1.0])
+def test_first_chunk_is_the_aligned_budget_whichever_way_its_root_rounds(
+    a, b, root, smooth_factor
+):
+    # At history 0 the equal-latency root is the budget itself.
+    predictor = ChunkSizePredictor(a, b, 0.0)
+
+    assert predictor.equal_latency_chunk(0, 2048) == root
+    assert _predict_aligned(predictor, 0, 2048, smooth_factor) == 2048
+
+
+@pytest.mark.parametrize(
+    "a, root",
+    [(5.0000049999999994e-08, 1023.9999999999994), (5.00001e-08, 1024.0000000000002)],
+)
+def test_a_root_on_an_aligned_size_deeper_in_the_prompt_is_that_size(a, root):
+    # b = 1024 * a puts the equal-latency root after 2048 tokens at exactly 1024.
+    predictor = ChunkSizePredictor(a, 1024 * a, 0.0)
+
+    assert predictor.equal_latency_chunk(2048, 2048) == root
+    assert _predict_aligned(predictor, 2048, 2048) == 1024
+
+
+@pytest.mark.parametrize(
+    "a, gamma, bound",
+    [
+        (1.000001e-05, 0.00543625528, 1024.0000000000014),
+        (1.0000020000000002e-05, 0.005436260560000001, 1023.9999999999998),
+    ],
+)
+def test_a_prefix_bound_on_an_aligned_size_floors_the_chunk_at_it(a, gamma, bound):
+    # gamma = chunk_latency(16384, 1024) / (4 * 16384), 4 being the 20% overhead
+    # bound's (1 - f) / f, puts the bound at exactly 1024, above the root.
+    predictor = ChunkSizePredictor(a, 0.01, 0.0, gamma)
+
+    assert predictor.prefix_bounded_chunk(16384) == bound
+    assert _predict_aligned(predictor, 16384, 4096) == 1024
+
+
 def test_min_chunk_size_floors_the_prediction():
     # Equal latency asks for 32 tokens after this prefix. Every chunk re-pays the
     # per-chunk costs, so the configured floor is what stops the split there.
