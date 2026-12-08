@@ -45,6 +45,7 @@ from atomrl.core.registry import ALGORITHM_REGISTRY
 from atomrl.quantization.rollout_correction import apply_rollout_correction
 from atomrl.trainer.callbacks import Callback, LoggingCallback
 from atomrl.trainer.message_queue import AsyncMessageQueue, SampleItem
+from atomrl.trainer.option_paths import TrainerPath, check_setup
 from atomrl.trainer.weight_sync import FilesystemWeightSync
 from atomrl.utils.metrics import MetricsTracker
 
@@ -78,6 +79,7 @@ class AsyncRLTrainer:
             "controller.ray.one_step_off_policy instead (see "
             "atomrl-docs/docs/source/advance/async_training.md)."
         )
+        check_setup(config, TrainerPath("async"))
         self.config = config
         self.global_step: int = 0
         self.param_version: int = 0
@@ -450,10 +452,12 @@ class AsyncRLTrainer:
             response_mask[i, :plen] = 0
         response_mask = response_mask[:, 1:]
 
-        from atomrl.rewards.math_reward import compute_math_reward
+        from atomrl.rewards.math_verify_reward import score_math_responses
 
         expanded_gts = [gt for gt in ground_truths for _ in range(num_generations)]
-        rewards, _details = compute_math_reward(response_texts, expanded_gts)
+        rewards, _details = score_math_responses(
+            response_texts, expanded_gts, self.config.reward
+        )
 
         old_log_probs = None
         if self._use_rollout_log_probs:
