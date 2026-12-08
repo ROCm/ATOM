@@ -2088,6 +2088,23 @@ def _kda_token_update(b_h, b_o, b_u, row, i_t, o_t):
     return b_h, b_o, b_u
 
 
+@triton.jit
+def _kda_token_update_store(b_h, row, p_o, p_bu):
+    """`_kda_token_update` that stores the token's output and u record now.
+
+    Same arithmetic. It drops the [K, BT] output and u tiles, which the
+    state layout replicates across lanes (about 128 VGPRs between them)."""
+    q, k, e, v, beta = row
+    b_h *= e[:, None, :]
+    v -= tl.sum(tl.sum(b_h * k[:, None, :], 0), 1)
+    v *= tl.sigmoid(beta.to(tl.float32))
+    b_h += v[None, :, None] * k[:, None, :]
+    b_o = tl.sum(tl.sum(b_h * q[:, None, :], 0), 1)
+    tl.store(p_o, b_o.to(p_o.dtype.element_ty))
+    tl.store(p_bu, v.to(p_bu.dtype.element_ty))
+    return b_h
+
+
 @triton.jit(do_not_specialize=["T_MAX", "CAP"])
 def _replayssm_kda_fused_kernel(
     x,
@@ -2142,6 +2159,10 @@ def _replayssm_kda_fused_kernel(
     HAS_NUM_ACCEPTED: tl.constexpr,
     USE_LOWER_BOUND: tl.constexpr,
     DOT_MODE: tl.constexpr,
+    # Same values, fewer registers (two programs a CU with waves_per_eu=2):
+    # the state is built after the step's stores, and each token's output and
+    # u record are stored as the loop reaches it.
+    LEAN: tl.constexpr = False,
 ):
     KQ: tl.constexpr = K // 4
     i_nh = tl.program_id(0)
@@ -2234,9 +2255,10 @@ def _replayssm_kda_fused_kernel(
         BH,
         True,
     )
-    b_r = _replay_dot(tl.trans(b_ru), b_kw, False, DOT_MODE)
-    b_h = tl.load(p_ckpt) * tl.reshape(b_decay, (4, 1, KQ))
-    b_h += tl.permute(tl.reshape(b_r, (K, 4, KQ)), (1, 0, 2))
+    if not LEAN:
+        b_r = _replay_dot(tl.trans(b_ru), b_kw, False, DOT_MODE)
+        b_h = tl.load(p_ckpt) * tl.reshape(b_decay, (4, 1, KQ))
+        b_h += tl.permute(tl.reshape(b_r, (K, 4, KQ)), (1, 0, 2))
 
     # ---- 2. f_b_proj, the gate and the normalised q / k of every row --------
     b_fa = tl.load(
@@ -2266,7 +2288,7 @@ def _replayssm_kda_fused_kernel(
     tl.store(p_state, b_sq, mask=m_state)
     tl.store(p_state + D_WIN, b_sk, mask=m_state)
     tl.store(p_state + 2 * D_WIN, b_sv, mask=m_state)
-    if do_flush:
+    if do_flush and not LEAN:
         tl.store(p_ckpt, b_h)
     o_rec = (base + o_t[:, None]) * stride_bufk_pos + o_k[None, :]
     p_bk = buf_k + slot * stride_bufk_slot + i_hv * stride_bufk_hv + o_rec
@@ -2282,30 +2304,66 @@ def _replayssm_kda_fused_kernel(
     tl.store(p_row + 2 * K, exp(b_g), mask=m_t)
     tl.store(p_row + 3 * K, b_v.to(tl.float32), mask=m_t)
 
+    if LEAN:
+        # The state only now, past phase 2's registers. Its records were read
+        # in phase 1, before phase 3 could overwrite them on a flush.
+        b_r = _replay_dot(tl.trans(b_ru), b_kw, False, DOT_MODE)
+        b_h = tl.load(p_ckpt) * tl.reshape(b_decay, (4, 1, KQ))
+        b_h += tl.permute(tl.reshape(b_r, (K, 4, KQ)), (1, 0, 2))
+        if do_flush:
+            tl.store(p_ckpt, b_h)
+
     tl.debug_barrier()
 
     # ---- 4. the state through the step's tokens ----------------------------
     # Two tokens a trip, each one's row loaded while the other's is applied.
-    # The outputs and u records stay in registers until the loop ends.
+    # The outputs and u records stay in registers until the loop ends (LEAN:
+    # each is stored as its token is applied).
     p_row = rows + (bos * HV + i_hv) * (4 * K)
     p_b = b + bos * stride_b_token + i_hv
-    b_o = tl.zeros([K, BT], tl.float32)
-    b_u = tl.zeros([K, BT], tl.float32)
-    r_even = _kda_token_row(p_row, p_b, 0, T, o_kq, o_k, HV, K, stride_b_token)
-    for i_t in range(0, T, 2):
-        r_odd = _kda_token_row(p_row, p_b, i_t + 1, T, o_kq, o_k, HV, K, stride_b_token)
-        b_h, b_o, b_u = _kda_token_update(b_h, b_o, b_u, r_even, i_t, o_t)
-        r_even = _kda_token_row(
-            p_row, p_b, i_t + 2, T, o_kq, o_k, HV, K, stride_b_token
-        )
-        if i_t + 1 < T:
-            b_h, b_o, b_u = _kda_token_update(b_h, b_o, b_u, r_odd, i_t + 1, o_t)
-    m_t = (o_t < T)[None, :]
-    p_o = o + ((bos + o_t[None, :]) * HV + i_hv) * K + o_k[:, None]
-    tl.store(p_o, b_o.to(o.dtype.element_ty), mask=m_t)
-    p_bu = buf_u + slot * stride_bufu_slot + i_hv * stride_bufu_hv + o_k[:, None]
-    p_bu += (base + o_t[None, :]) * stride_bufu_pos
-    tl.store(p_bu, b_u.to(buf_u.dtype.element_ty), mask=m_t)
+    if LEAN:
+        p_o = o + (bos * HV + i_hv) * K + o_k
+        p_bu = buf_u + slot * stride_bufu_slot + i_hv * stride_bufu_hv + o_k
+        p_bu += base * stride_bufu_pos
+        D_O: tl.constexpr = HV * K
+        r_even = _kda_token_row(p_row, p_b, 0, T, o_kq, o_k, HV, K, stride_b_token)
+        for i_t in range(0, T, 2):
+            r_odd = _kda_token_row(
+                p_row, p_b, i_t + 1, T, o_kq, o_k, HV, K, stride_b_token
+            )
+            b_h = _kda_token_update_store(
+                b_h, r_even, p_o + i_t * D_O, p_bu + i_t * stride_bufu_pos
+            )
+            r_even = _kda_token_row(
+                p_row, p_b, i_t + 2, T, o_kq, o_k, HV, K, stride_b_token
+            )
+            if i_t + 1 < T:
+                b_h = _kda_token_update_store(
+                    b_h,
+                    r_odd,
+                    p_o + (i_t + 1) * D_O,
+                    p_bu + (i_t + 1) * stride_bufu_pos,
+                )
+    else:
+        b_o = tl.zeros([K, BT], tl.float32)
+        b_u = tl.zeros([K, BT], tl.float32)
+        r_even = _kda_token_row(p_row, p_b, 0, T, o_kq, o_k, HV, K, stride_b_token)
+        for i_t in range(0, T, 2):
+            r_odd = _kda_token_row(
+                p_row, p_b, i_t + 1, T, o_kq, o_k, HV, K, stride_b_token
+            )
+            b_h, b_o, b_u = _kda_token_update(b_h, b_o, b_u, r_even, i_t, o_t)
+            r_even = _kda_token_row(
+                p_row, p_b, i_t + 2, T, o_kq, o_k, HV, K, stride_b_token
+            )
+            if i_t + 1 < T:
+                b_h, b_o, b_u = _kda_token_update(b_h, b_o, b_u, r_odd, i_t + 1, o_t)
+        m_t = (o_t < T)[None, :]
+        p_o = o + ((bos + o_t[None, :]) * HV + i_hv) * K + o_k[:, None]
+        tl.store(p_o, b_o.to(o.dtype.element_ty), mask=m_t)
+        p_bu = buf_u + slot * stride_bufu_slot + i_hv * stride_bufu_hv + o_k[:, None]
+        p_bu += (base + o_t[None, :]) * stride_bufu_pos
+        tl.store(p_bu, b_u.to(buf_u.dtype.element_ty), mask=m_t)
 
 
 def replayssm_kda_fused_update(
@@ -2332,6 +2390,7 @@ def replayssm_kda_fused_update(
     scale: float | None = None,
     lower_bound: float | None = None,
     fork_slots: torch.Tensor | None = None,
+    lean: bool = False,
 ) -> torch.Tensor:
     """Kimi-K3's KDA decode / verify step from the in_proj output, in one kernel.
 
@@ -2351,6 +2410,10 @@ def replayssm_kda_fused_update(
     decode step. A sequence whose conv read slot is PAD or whose ReplaySSM
     slot is negative is skipped whole. Returns the ``[T, HV, K]`` output,
     written into ``o`` when given.
+
+    ``lean`` runs the same arithmetic in at most 256 VGPRs (``LEAN``), so
+    two programs fit a CU and up to twice the CU count finish in one round.
+    Outputs and buffers are bit-identical either way.
     """
     T_tot = mixed_qkv.shape[0]
     _, HV, V, K = ckpt.shape
@@ -2441,6 +2504,8 @@ def replayssm_kda_fused_update(
         HAS_NUM_ACCEPTED=num_accepted_tokens is not None,
         USE_LOWER_BOUND=lower_bound is not None,
         DOT_MODE=_replay_dot_mode(buf_u.dtype),
+        LEAN=lean,
         num_warps=4,
+        **({"waves_per_eu": 2} if lean else {}),
     )
     return o

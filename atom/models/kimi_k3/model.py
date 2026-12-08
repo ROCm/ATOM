@@ -103,7 +103,7 @@ def _log_fused_kda_route(tp_size, max_seqs, num_heads, capacity):
     log = logging.getLogger("atom")
     if capacity:
         log.info(
-            "Fused KDA one-wave guard: at most %d padded requests per step and "
+            "Fused KDA wave guard: at most %d padded requests per step and "
             "%d rows per verify window (tp=%d, local_heads=%d); other steps use "
             "the split fallback.",
             max_seqs,
@@ -1146,6 +1146,13 @@ def _kda_recurrence(
 
 
 class KimiKDAAttention(nn.Module):
+    # Fused KDA decode/verify takes up to two waves of programs (one per padded
+    # request x local head) before the split path. Kimi-K3.1 on MI355X at TP8,
+    # K5 (6 rows a request), fused / split per call: 22 requests 0.949, 26
+    # 0.892, 30 0.895, 36 0.868, 42 0.864; 43 (a third wave) 1.018. Past one
+    # wave the kernel launches lean (two programs a CU), another -25% at 24-40.
+    fused_kda_waves = 2
+
     @property
     def mamba_type(self) -> str:
         return "kimi_kda"
@@ -1383,9 +1390,12 @@ class KimiKDAAttention(nn.Module):
         )
         if supported and not plain_fb and self.tp_rank == 0:
             _log_fused_kda_route(self.tp_size, 0, self.num_local_heads, 0)
-        # One program per sequence/head; admit only batches that fit one wave.
+        # One program per sequence/head; admit batches that fit `fused_kda_waves` waves.
         num_cus = get_cu_num() if supported and plain_fb else 0
-        self._fused_kda_max_seqs = num_cus // self.num_local_heads
+        self._fused_kda_cus = num_cus
+        self._fused_kda_max_seqs = (
+            self.fused_kda_waves * num_cus // self.num_local_heads
+        )
         self._fused_kda_pool = None
 
     def _fused_kda_query_capacity(self, cache) -> int:
@@ -1560,7 +1570,7 @@ class KimiKDAAttention(nn.Module):
         # Otherwise the plain contiguous copy runs and f_b_proj quantizes (or
         # not) exactly as before.
         f_a_view = fused_in[..., 4 * lp + nlh : 4 * lp + nlh + hd]
-        # One program serves each sequence/head; the one-wave guard is an
+        # One program serves each sequence/head; the wave guard is an
         # admission policy, not a kernel legality constraint. Use the padded
         # request bucket so replay never changes the selected path.
         num_seqs = 0
@@ -1720,6 +1730,8 @@ class KimiKDAAttention(nn.Module):
                 o=out,
                 lower_bound=self._kda_gate_lower_bound,
                 fork_slots=kda_metadata.replayssm_fork_slots,
+                # Two programs a CU only pay once one a CU needs a second round.
+                lean=num_seqs * nlh > self._fused_kda_cus,
             )
         elif kda_metadata.num_decodes > 0:
             # Slice the per-token cache-slot indices once (used for both the

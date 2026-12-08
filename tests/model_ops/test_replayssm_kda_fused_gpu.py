@@ -179,7 +179,7 @@ def run_unfused(inp, a):
     return out.view(T, HV, D), {"conv": conv, **s}
 
 
-def run_fused(inp, a, o=None):
+def run_fused(inp, a, o=None, lean=False):
     s = {name: t.clone() for name, t in inp["state"].items()}
     conv = s.pop("conv")
     out = replayssm_kda_fused_update(
@@ -198,6 +198,7 @@ def run_fused(inp, a, o=None):
         lower_bound=LB,
         fork_slots=a["fork_slots"],
         o=o,
+        lean=lean,
         **s,
     )
     return out, {"conv": conv, **s}
@@ -322,3 +323,18 @@ def test_a_padded_sequence_writes_zero_rows(scene):
     keep = torch.ones(got.shape[0], dtype=torch.bool, device=got.device)
     keep[rows] = False
     assert torch.equal(got[keep], want[keep])
+
+
+@pytest.mark.parametrize("scene", list(SCENES))
+def test_lean_launch_is_bit_identical(scene):
+    """Two programs a CU (deferred state, per-token stores) write the same bits."""
+    lens, accepted, write_pos, fork = SCENES[scene]
+    inp = make_inputs(lens, write_pos)
+    a = step_args(lens, accepted, fork)
+
+    out, want = run_fused(inp, a)
+    out_lean, got = run_fused(inp, a, lean=True)
+
+    assert torch.equal(out_lean, out)
+    for name in want:
+        assert torch.equal(got[name], want[name]), name

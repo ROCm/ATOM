@@ -496,6 +496,9 @@ class Glm5NextKDAAttention(KimiKDAAttention):
     unchanged.
     """
 
+    # Past one wave the fused KDA kernel is unmeasured for GLM.
+    fused_kda_waves = 1
+
     def __init__(self, atom_config: Config, quant_config, prefix: str = "") -> None:
         super().__init__(atom_config, quant_config, prefix=prefix)
         # Coverage is tracked per packed shard: the loader's parameter-level
