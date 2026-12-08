@@ -86,8 +86,8 @@ examples:
       BACKEND: atom
       ATOM_FORCE_ATTN_TRITON: "1"
     smoke:
-      # The vLLM two-node config with the rollout on ATOM. No R3 (ATOM is
-      # fail-closed on it), so k3_kl runs about twice the vLLM example's.
+      # The vLLM two-node config with the rollout on ATOM. R3 is off here, so
+      # k3_kl runs about twice the vLLM example's.
       config: configs/grpo_qwen3_30b_a3b_atom_ep8_2node_longrun.yaml
       overrides: *ex8
       checks:
