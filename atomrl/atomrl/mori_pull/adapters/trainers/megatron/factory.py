@@ -2,11 +2,12 @@
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
 # Copyright (c) 2026 ATOM Project Contributors
 
-"""The default ``TrainerModelFactory`` for Megatron, over ``MegatronModelBuilder``.
+"""The default ``TrainerModelFactory`` for Megatron: atomrl's own ``MegatronNativeEngine``.
 
-Used when the framework passes no factory. ``MegatronModelBuilder`` is a copy of
-atomrl's ``MegatronNativeEngine`` model construction, so a framework that builds its model differently
-(verl's Megatron-Bridge) should pass a factory over its own code instead.
+The probe runs the engine's parallel setup, model construction and HF sharding, on
+CPU and without the optimizer, so the maps describe exactly the trainer the job
+runs. A framework that builds its model differently (verl's Megatron-Bridge)
+passes a factory over its own code instead.
 """
 
 from __future__ import annotations
@@ -63,27 +64,29 @@ def megatron_replica_kind(name: str) -> str:
 
 class MegatronFactory:
     def setup(self, model_dir: str, engine_config: dict) -> None:
-        from atomrl.mori_pull.adapters.trainers.megatron.build import (
-            MegatronModelBuilder,
+        from atomrl.engine.training.megatron_native_engine import (
+            MegatronNativeEngine,
         )
 
-        self._builder = MegatronModelBuilder(model_dir, engine_config)
+        # Only the engine's parallel setup, build_model and hf_state_for_rank run;
+        # initialize() (GPU load, optimizer) never does.
+        self._engine = MegatronNativeEngine({}, engine_config, {}, model_name=model_dir)
         # The default backend is already gloo. This flag only controls Megatron's extra
         # Gloo-only groups (data-parallel, expert data-parallel...), which the
         # distributed optimizer uses; the probe has no optimizer, so don't create them.
-        self._builder.init_parallel(create_gloo_process_groups=False)
+        self._engine._init_parallel(create_gloo_process_groups=False)
 
     def replicas(self) -> Replicas:
         return megatron_replicas()
 
     def build(self) -> Any:
-        return self._builder.build_model()
+        return self._engine.build_model()
 
     def load_hf(self, model: Any, hf: Mapping[str, torch.Tensor]) -> None:
         import torch.distributed as dist
 
         missing = model.load_state_dict(
-            self._builder.hf_state_for_rank(model, hf), strict=False
+            self._engine.hf_state_for_rank(model, hf), strict=False
         )
         check_loaded(missing.missing_keys, dist.get_rank())
 

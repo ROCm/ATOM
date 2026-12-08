@@ -96,7 +96,7 @@ def test_native_forwards_require_vllm_routes_not_logit_hooks() -> None:
     assert "megatron_replay_router_logits" not in update + logprob
     assert "self._r3_append = True" in update
     assert "self._r3_append = False" in logprob
-    source = inspect.getsource(MegatronNativeEngine.initialize)
+    source = inspect.getsource(MegatronNativeEngine.build_model)
     assert "moe_enable_routing_replay" in source
     cleanup = source.index("clear_stale_instances(")
     construction = source.index("model = GPTModel(")

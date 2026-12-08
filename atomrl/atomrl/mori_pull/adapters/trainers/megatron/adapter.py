@@ -107,7 +107,15 @@ class MegatronAdapter:
 
     name = "megatron"
     # Files, relative to the atomrl.mori_pull package, whose contents change the plan.
-    code_paths = ("adapters/trainers/megatron",)
+    code_paths = (
+        "adapters/trainers/megatron",
+        # The default factory builds and loads through the engine itself.
+        "../engine/training/megatron_native_engine.py",
+        "../engine/training/megatron_base_engine.py",
+        "../engine/training/model_registry.py",
+        "../engine/training/model_specs.py",
+        "../engine/training/bridges",
+    )
     # Used when the framework passes no ``TrainerModelFactory`` of its own.
     default_factory = (
         "atomrl.mori_pull.adapters.trainers.megatron.factory:MegatronFactory"

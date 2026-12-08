@@ -299,23 +299,14 @@ class MegatronNativeEngine(MegatronBaseEngine):
         """Capabilities of the resolved family, or the defaults pre-``initialize``."""
         return self._spec.caps if self._spec is not None else ModelCaps()
 
-    def initialize(self) -> None:
+    def _init_parallel(self, **mpu_kwargs) -> None:
+        """Parallel sizes from ``engine_config``, Megatron's process groups and RNG.
+
+        ``mpu_kwargs`` go to ``initialize_model_parallel``; the offline weight-map
+        probe passes ``create_gloo_process_groups=False``.
+        """
         from megatron.core import parallel_state as mpu
-        from megatron.core.models.gpt.gpt_layer_specs import (
-            get_gpt_decoder_block_spec,
-            get_gpt_layer_with_transformer_engine_spec,
-        )
-        from megatron.core.models.gpt.gpt_model import GPTModel
         from megatron.core.tensor_parallel.random import model_parallel_cuda_manual_seed
-        from megatron.core.transformer.transformer_config import TransformerConfig
-
-        from atomrl.engine.training.megatron_te_gemm_compat import (
-            install as install_te_gemm_compat,
-        )
-
-        # No-op unless megatron-core and TransformerEngine disagree about the
-        # general_gemm signature, which the MoE router path would otherwise hit.
-        install_te_gemm_compat()
 
         ec = self.engine_config
         tp = int(ec.get("tensor_model_parallel_size", 1))
@@ -348,6 +339,7 @@ class MegatronNativeEngine(MegatronBaseEngine):
                 context_parallel_size=cp,
                 expert_model_parallel_size=ep,
                 expert_tensor_parallel_size=etp,
+                **mpu_kwargs,
             )
         model_parallel_cuda_manual_seed(seed)
 
@@ -356,6 +348,22 @@ class MegatronNativeEngine(MegatronBaseEngine):
         self._is_first_stage = mpu.is_pipeline_first_stage()
         self._is_last_stage = mpu.is_pipeline_last_stage()
 
+    def build_model(self):
+        """This rank's ``GPTModel`` from the HF config, before any weights (CPU init).
+
+        Needs ``_init_parallel`` first. Sets ``_spec``, ``_dims`` and ``_tfcfg``.
+        """
+        from megatron.core import parallel_state as mpu
+        from megatron.core.models.gpt.gpt_layer_specs import (
+            get_gpt_decoder_block_spec,
+            get_gpt_layer_with_transformer_engine_spec,
+        )
+        from megatron.core.models.gpt.gpt_model import GPTModel
+        from megatron.core.transformer.transformer_config import TransformerConfig
+
+        ec = self.engine_config
+        tp, pp, cp, ep, etp = self._tp, self._pp, self._cp, self._ep, self._etp
+        sp = self._sp
         # ---- HF config -> Qwen3 dims / TransformerConfig (TE-compatible) ----
         cfg_path = os.path.join(self.model_name, "config.json")
         with open(cfg_path) as fh:
@@ -586,6 +594,38 @@ class MegatronNativeEngine(MegatronBaseEngine):
             # vocab-parallel log-prob; that optimization is phase 2a-optional.)
             parallel_output=False,
         )
+        self._tfcfg = tfcfg
+        self._built_fp8_kwargs = fp8_kwargs
+        return model
+
+    def hf_state_for_rank(self, model, hf_state) -> dict:
+        """This rank's Megatron state dict from full HF weights (``build_model``'s model)."""
+        if self._is_moe:
+            return self._shard_hf_for_moe(model, hf_state)
+        if self._tp == 1 and self._pp == 1:
+            return hf_to_megatron(hf_state, self._dims, te=True)
+        # TP/PP>1: each rank keeps only its model-parallel shard. For TP the
+        # tensor is sliced along the sharded axis; for PP only this stage's
+        # layers are kept (the local key's global layer index comes from the
+        # ShardedTensor's global_offset). See ``_shard_hf_for_mp``.
+        return self._shard_hf_for_mp(model, hf_state)
+
+    def initialize(self) -> None:
+        from atomrl.engine.training.megatron_te_gemm_compat import (
+            install as install_te_gemm_compat,
+        )
+
+        # No-op unless megatron-core and TransformerEngine disagree about the
+        # general_gemm signature, which the MoE router path would otherwise hit.
+        install_te_gemm_compat()
+
+        self._init_parallel()
+        model = self.build_model()
+        ec = self.engine_config
+        tfcfg = self._tfcfg
+        tp, pp, cp, ep, etp = self._tp, self._pp, self._cp, self._ep, self._etp
+        num_experts = self._num_experts
+        fp8_kwargs = self._built_fp8_kwargs
 
         if not self._caps.supports_hf_bridge:
             # DSv4 weights come from a torch_dist checkpoint converted offline
@@ -632,16 +672,7 @@ class MegatronNativeEngine(MegatronBaseEngine):
                 self.model_name,
             )
             hf_state = load_hf_safetensors(self.model_name)
-            if self._is_moe:
-                meg_state = self._shard_hf_for_moe(model, hf_state)
-            elif tp == 1 and pp == 1:
-                meg_state = hf_to_megatron(hf_state, self._dims, te=True)
-            else:
-                # TP/PP>1: each rank keeps only its model-parallel shard. For TP the
-                # tensor is sliced along the sharded axis; for PP only this stage's
-                # layers are kept (the local key's global layer index comes from the
-                # ShardedTensor's global_offset). See ``_shard_hf_for_mp``.
-                meg_state = self._shard_hf_for_mp(model, hf_state)
+            meg_state = self.hf_state_for_rank(model, hf_state)
             del hf_state
             missing = model.load_state_dict(meg_state, strict=False)
             real_missing = [k for k in missing.missing_keys if "_extra_state" not in k]
