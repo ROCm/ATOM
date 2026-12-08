@@ -151,8 +151,11 @@ Key entry points:
   page table / combine / logit sink its `WalkModel` (`key_walk`; V4.1's FP4
   scorer), the lane / wave max reductions every model shares (`lane_max`),
   a kernel's code read into L2 at entry (`code_warm`), raw LDS / global
-  pointer loads and stores beside `ops`' buffer loads (`pointers`) and wave / math
-  primitives), a model's
+  pointer loads and stores beside `ops`' buffer loads (`pointers`), a stage's
+  kernel arguments read at its start off the kernarg segment, by the stage's own
+  table, none held from the kernel's entry for it (`kernargs`: `arg_fields`,
+  `stage_args`; the offsets `runtime.abi.kernarg_fields`; V4.1's layer kernel's
+  `*_ARGS` tables) and wave / math primitives), a model's
   kernels in `atom/models/<model>/mono/kernels/` and every build key a
   deployment runs in its `build_plan.py` (MiniMax-M3, `M3Plan`; DeepSeek-V4.1 and
   Kimi-K3, both wrapped after load through

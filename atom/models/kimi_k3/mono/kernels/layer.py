@@ -34,6 +34,7 @@ import flydsl.expr as fx
 from flydsl.expr import const_expr, range_constexpr
 from flydsl.expr.typing import Int32, Int64
 
+from atom.models.kimi_k3.mono.config import KERNEL_TP
 from atom.models.kimi_k3.mono.kernels.attention import back as k2a
 from atom.models.kimi_k3.mono.kernels.attention.kda import (
     _SOURCES,
@@ -53,7 +54,7 @@ from atom.mono.device.ops import kernel_symbol, traced
 from atom.mono.device.ranks import peer_bases
 from atom.mono.device.stamps import stamp, stamp_begin, stamp_flush
 from atom.mono.device.sync import Mailbox, preg, sreg
-from atom.mono.plan.build_key import key_tuple, symbol_params
+from atom.mono.plan.build_key import key_tuple, parallel_tag, symbol_params
 from atom.mono.plan.execution import BLOCKS, THREADS, WAVES
 from atom.mono.plan.layout import PeerLayout, Writers, byte_layout
 from atom.mono.plan.trace import enter_stage
@@ -302,7 +303,7 @@ def build(key: K2Build):
         tls: fx.Array[fx.Int64, TL_POINTS, 16]
 
     keyed = key_tuple(key, _SOURCES)
-    name = kernel_symbol("k3_mono_k2", **symbol_params(key))
+    name = kernel_symbol("k3_mono_k2", **symbol_params(key), **parallel_tag(KERNEL_TP))
 
     @flyc.kernel(name=name, known_block_size=[THREADS, 1, 1])
     def k2(

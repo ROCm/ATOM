@@ -150,7 +150,7 @@ from atom.models.glm52.mono.kernels.geometry import (
     THREADS,
     TL_COLS,
 )
-from atom.mono.plan.build_key import source_digest
+from atom.mono.plan.build_key import parallel_tag, source_digest
 from atom.mono.plan.tiles import (
     atom_mxfp4_scale_index,
     atom_mxfp4_scale_pair,
@@ -564,7 +564,7 @@ def build_glm5_monokernel(
     kernel_name = kernel_symbol(
         "glm5_mono",
         s=S,
-        tp=npes,
+        **parallel_tag(npes),
         n=launches_per_step,
         ix=with_indexer,
         cp=indexer_cp,
