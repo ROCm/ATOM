@@ -975,6 +975,10 @@ class DeepseekV41DSpark(DSparkDraftModel):
         head = self.head
         if head is None or head.bias is not None or not self._fused_markov():
             return None
+        if getattr(head, "stores_dp_vocab_shard", False):
+            # The bitwise pad probe compares with a local full-vocab projection.
+            # The standard draft head now exchanges its DP shards instead.
+            return None
         if not head._can_use_dp_sharded_argmax(get_forward_context().context):
             return None
         # The anchors ride the hidden gather as one extra row.

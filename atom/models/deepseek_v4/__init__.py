@@ -3888,9 +3888,15 @@ class ParallelHead(ParallelLMHead):
     logits_are_head = False
 
     def __init__(
-        self, vocab_size: int, dim: int, norm_eps: float = 1e-6, hc_eps: float = 1e-6
+        self,
+        vocab_size: int,
+        dim: int,
+        norm_eps: float = 1e-6,
+        hc_eps: float = 1e-6,
+        *,
+        shard_dp_weights: bool = False,
     ):
-        super().__init__(vocab_size, dim, bias=False)
+        super().__init__(vocab_size, dim, bias=False, shard_dp_weights=shard_dp_weights)
         self.dim = dim
         self.norm_eps = norm_eps
         self.hc_eps = hc_eps

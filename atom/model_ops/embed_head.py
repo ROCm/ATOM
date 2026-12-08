@@ -140,21 +140,26 @@ def replicated_embedding(x: torch.Tensor, weight: torch.Tensor) -> torch.Tensor:
 
 
 class VocabParallelEmbedding(nn.Module):
-
     def __init__(
         self,
         num_embeddings: int,
         embedding_dim: int,
         prefix: str = "",
+        *,
+        vocab_group=None,
     ):
         super().__init__()
         self.prefix = prefix
-        self.tp_rank = get_tp_group().rank_in_group
-        self.tp_size = get_tp_group().world_size
-        assert num_embeddings % self.tp_size == 0
+        tp_group = get_tp_group()
+        self.tp_rank = tp_group.rank_in_group
+        self.tp_size = tp_group.world_size
+        if vocab_group is None:
+            vocab_group = tp_group
+        assert num_embeddings % vocab_group.world_size == 0
         self.num_embeddings = num_embeddings
-        self.num_embeddings_per_partition = self.num_embeddings // self.tp_size
-        self.vocab_start_idx = self.num_embeddings_per_partition * self.tp_rank
+        self._vocab_rank = vocab_group.rank_in_group
+        self.num_embeddings_per_partition = num_embeddings // vocab_group.world_size
+        self.vocab_start_idx = self.num_embeddings_per_partition * self._vocab_rank
         self.vocab_end_idx = self.vocab_start_idx + self.num_embeddings_per_partition
         self.weight = atom_parameter(
             torch.empty(self.num_embeddings_per_partition, embedding_dim),
@@ -164,7 +169,7 @@ class VocabParallelEmbedding(nn.Module):
     def weight_loader(self, param: nn.Parameter, loaded_weight: torch.Tensor):
         param_data = param.data
         shard_size = param_data.size(0)
-        start_idx = self.tp_rank * shard_size
+        start_idx = self._vocab_rank * shard_size
         loaded_weight = loaded_weight.narrow(0, start_idx, shard_size)
         assert param_data.size() == loaded_weight.size()
         param_data.copy_(loaded_weight)
@@ -248,15 +253,32 @@ class ParallelLMHead(VocabParallelEmbedding):
     # may take its argmax ids instead (``verify_head``); a head whose logits
     # are not (more than this projection) says False
     logits_are_head = True
+    stores_dp_vocab_shard = False
 
     def __init__(
         self,
         num_embeddings: int,
         embedding_dim: int,
         bias: bool = False,
+        *,
+        shard_dp_weights: bool = False,
         **kwargs,
     ):
-        super().__init__(num_embeddings, embedding_dim)
+        vocab_group = None
+        if shard_dp_weights:
+            if (
+                is_plugin_mode()
+                or envs.ATOM_DP_LM_HEAD_MODE not in ("allgather", "all2all")
+                or not dp_shards_vocab(get_tp_group().world_size, num_embeddings)
+            ):
+                raise ValueError(
+                    "DP LM head weight sharding needs standalone pure DP (TP 1, "
+                    "DP > 1, vocab divisible by DP) and "
+                    "ATOM_DP_LM_HEAD_MODE=allgather or all2all"
+                )
+            vocab_group = get_dp_group()
+        super().__init__(num_embeddings, embedding_dim, vocab_group=vocab_group)
+        self.stores_dp_vocab_shard = shard_dp_weights
         if bias:
             self.bias = atom_parameter(
                 torch.empty(self.num_embeddings_per_partition),
@@ -285,7 +307,7 @@ class ParallelLMHead(VocabParallelEmbedding):
                     last_indices = cu[1 : bs + 1] - 1 if bs else cu[:1]
                     # Under Ulysses SP, x is this rank's token shard.
                     x = sp_gather_rows(x, last_indices)
-            if self._can_use_dp_sharded_head(context):
+            if self.stores_dp_vocab_shard or self._can_use_dp_sharded_head(context):
                 return self._dp_sharded_logits(x, envs.ATOM_DP_LM_HEAD_MODE)
             if sp_is_enabled() and not self.num_embeddings % get_pcp_group().world_size:
                 return self._sp_sharded_logits(x)
@@ -341,6 +363,8 @@ class ParallelLMHead(VocabParallelEmbedding):
     def local_logits(self, x: torch.Tensor, out: torch.Tensor | None = None):
         """``x``'s logits over this rank's vocab shard [N, vocab/tp] (into
         ``out`` where given)."""
+        if self.stores_dp_vocab_shard:
+            raise RuntimeError("A DP-sharded LM head requires the DP logits exchange")
         return tgemm.mm(x, self.weight, self.bias, out=out)
 
     def argmax_of_logits(self, logits: torch.Tensor, *, out: torch.Tensor, draw=None):
@@ -389,9 +413,12 @@ class ParallelLMHead(VocabParallelEmbedding):
     def _vocab_shard_logits(
         self, x: torch.Tensor, rank: int, world: int
     ) -> torch.Tensor:
-        """``x``'s logits over the ``rank``-th of ``world`` equal vocab slices of
-        a replicated head."""
+        """``x``'s logits over the ``rank``-th of ``world`` equal vocab slices."""
         vshard = self.num_embeddings // world
+        if self.stores_dp_vocab_shard:
+            assert self.vocab_start_idx == rank * vshard
+            assert self.num_embeddings_per_partition == vshard
+            return tgemm.mm(x, self.weight, self.bias)
         vocab = slice(rank * vshard, (rank + 1) * vshard)
         bias = None if self.bias is None else self.bias[vocab]
         return tgemm.mm(x, self.weight[vocab], bias)
@@ -526,7 +553,14 @@ class ParallelLMHead(VocabParallelEmbedding):
         use_custom = envs.ATOM_USE_CUSTOM_ALL_GATHER
 
         local_rows = x.shape[0]
-        max_rows = int(get_forward_context().context.running_tokens)
+        forward_context = get_forward_context()
+        context = forward_context.context
+        max_rows = int(context.running_tokens)
+        if self.stores_dp_vocab_shard and not context.running_tokens_are_unified:
+            # Ragged steps agree on the largest running height before the head.
+            # Prefill's selected last-token rows fit in that same bound.
+            assert forward_context.dp_metadata is not None
+            max_rows = forward_context.dp_metadata.max_tokens_across_dp
         # running_tokens is the padded height, so local_rows <= max_rows always;
         # a loud tripwire beats a silent DP-wide hang on a size mismatch.
         assert local_rows <= max_rows, (

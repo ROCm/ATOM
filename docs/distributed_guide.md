@@ -604,6 +604,21 @@ tensor_parallel_size = 1
 
 This means each GPU runs an independent attention computation (no TP AllReduce for attention), while MoE layers still use the full EP group across all GPUs. This can reduce communication overhead for attention-heavy workloads.
 
+#### DeepSeek-V4.1 LM head weight storage
+
+For standalone DeepSeek-V4.1 with DP attention, set
+`ATOM_DP_LM_HEAD_SHARD_WEIGHTS=1` and `ATOM_DP_LM_HEAD_MODE=all2all` (or
+`allgather`) to load only each DP rank's vocabulary shard of the LM head.
+Apply the same settings to every rank. With DP16 and BF16, the head stores
+`[8080, 5120]` per rank (about 79 MiB) for a 129,280-token vocabulary.
+
+Target logits and the DSpark draft head gather hidden rows, project through
+the local weight shard, and return full-vocabulary logits for the requesting
+rank's rows. The draft backbone can still use a graph, and its head exchange
+and sampler run after replay. This mode uses the regular DeepSeek-V4.1
+forward path. `allgather` can use substantially more temporary memory for
+logits than `all2all`.
+
 ## Source files
 
 | File | Description |

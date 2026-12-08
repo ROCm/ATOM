@@ -1296,6 +1296,11 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "ATOM_DP_LM_HEAD_MODE": lambda: os.getenv(
         "ATOM_DP_LM_HEAD_MODE", "all2all"
     ).lower(),
+    # DeepSeek-V4.1 standalone: load only this DP rank's LM head vocabulary
+    # partition. Every target and DSpark head call then uses the DP exchange.
+    "ATOM_DP_LM_HEAD_SHARD_WEIGHTS": lambda: (
+        os.getenv("ATOM_DP_LM_HEAD_SHARD_WEIGHTS", "0") == "1"
+    ),
     # Pure-DP draft greedy argmax: shard the draft lm_head vocab across the DP
     # group so each rank reads [H, V/dp] instead of the full [H, V], exchanging
     # only the packed [N, 2]. Active only for a unified (rectangular) pure-DP

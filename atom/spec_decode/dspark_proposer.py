@@ -197,7 +197,10 @@ class DSparkProposer(Drafter):
         return DraftGraph(
             forward=self._block_backbone,
             epilogue=epilogue,
-            capture_epilogue=True,
+            # Keep the weight-sharded head's new DP exchanges outside the graph.
+            capture_epilogue=not getattr(
+                self.runner, "lm_head_shards_dp_weights", False
+            ),
             capture_supported=self.model.supports_block_graph,
             inputs={
                 "anchor_ids": StagedInput(dtype=torch.int32),

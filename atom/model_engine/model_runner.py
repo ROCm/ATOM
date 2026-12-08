@@ -1021,6 +1021,17 @@ class ModelRunner:
         )
 
         self.model = get_model(config, self.device, self._build_and_load_model)
+        lm_head = getattr(self.model, "head", None)
+        self.lm_head_shards_dp_weights = getattr(
+            lm_head, "stores_dp_vocab_shard", False
+        )
+        if self.lm_head_shards_dp_weights:
+            logger.info(
+                "DP LM head stores vocab rows [%d, %d) out of %d",
+                lm_head.vocab_start_idx,
+                lm_head.vocab_end_idx,
+                lm_head.num_embeddings,
+            )
         # After weight processing, before warmup and capture. Here rather than in
         # the loader so a runner that builds its model differently still sets it.
         from atom.model_ops.fused_moe.sp_mega_moe import initialize_sp_mega_moe
@@ -1099,7 +1110,7 @@ class ModelRunner:
         self.pp_aux_relay = PPAuxRelay.build(self.config, self.model)
         self._refuse_unrelayed_pp_taps(drafter)
         installer = mono_decode_installers.get(hf_config.architectures[0])
-        if installer is not None:
+        if installer is not None and not self.lm_head_shards_dp_weights:
             self.model = resolve_obj_by_qualname(installer)(
                 self.model,
                 config,
@@ -4420,6 +4431,9 @@ class ModelRunner:
         # Every KV write of this forward is enqueued; sampling is not needed.
         self._kv_after_forward()
         if pp_non_last or self._is_pure_middle_chunk(batch):
+            if self.lm_head_shards_dp_weights:
+                # Peers with output still enter the target head before the draft.
+                self.compute_logits(hidden_states)
             # This return skips `postprocess`, hence propose() and the DP
             # collectives it carries. Run it for those and drop the ids.
             if will_align_draft:
