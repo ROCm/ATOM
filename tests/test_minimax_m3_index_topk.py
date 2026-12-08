@@ -8,8 +8,10 @@ against another kernel -- a comparison can only catch a defect the two
 implementations do not share, and the second implementation was removed once
 it lost.
 
-One test breaks that rule on purpose:
-`test_the_two_selectors_agree_where_the_dispatch_switches`. Two selectors are
+Two tests break that rule on purpose:
+`test_the_two_selectors_agree_where_the_dispatch_switches` and its prefill
+counterpart `test_the_prefill_selectors_agree_where_the_dispatch_switches`.
+Two selectors are
 live again, chosen by row width, and the dispatch's whole claim is that the
 cheaper one computes the same answer -- so agreement between them is the
 property, not a stand-in for one.
@@ -508,91 +510,47 @@ class TestPerForwardHoist:
         assert self._call(owner, "decode", 4, 4, 2, 1) is not got
 
 
-class TestSelectorDispatch:
-    """`_aiter_selector_wins`: which selector a row width is cheaper on.
+def test_aiter_support_is_asked_once_per_width_k_and_device(monkeypatch):
+    """Steps of any length share one cached answer per (width, k, device); bounds
+    shorter than the rows decline before the cache."""
+    asked, ran = [], []
 
-    The thresholds are a fit to measured device time (the table beside them);
-    what is asserted is only that it is applied as stated -- monotone in width,
-    stricter when the call also emits.
-    """
+    def supported(score, bounds, idx, k):
+        asked.append(score.shape[1])
+        return score.shape[1] <= 512
 
-    @staticmethod
-    def _gfx950_wins(width, emit):
-        return m._aiter_selector_wins(
-            width,
-            emit,
-            arch="gfx950",
-            selector_rows=1,
-            compute_units=256,
-        )
-
-    def test_narrow_rows_stay_on_triton(self):
-        for width in (1, 64, 512, m._AITER_MIN_WIDTH - 1):
-            assert not self._gfx950_wins(width, emit=False)
-            assert not self._gfx950_wins(width, emit=True)
-
-    def test_emission_raises_the_bar(self):
-        between = m._AITER_MIN_WIDTH
-        assert between < m._AITER_MIN_WIDTH_WITH_EMIT
-        assert self._gfx950_wins(between, emit=False)
-        assert not self._gfx950_wins(between, emit=True)
-
-    def test_wide_rows_take_aiter(self):
-        for width in (m._AITER_MIN_WIDTH_WITH_EMIT, 8192):
-            assert self._gfx950_wins(width, emit=False)
-            assert self._gfx950_wins(width, emit=True)
-
-    @pytest.mark.parametrize(
-        "width,selector_rows,want",
-        [
-            (511, 65536, False),
-            (512, 8191, False),
-            (512, 8192, True),
-            (1895, 4104, True),
-        ],
+    monkeypatch.setattr(m, "_AITER_SERVES", {})
+    monkeypatch.setattr(
+        m, "_small_k_selector", lambda: (lambda *a: ran.append(a[0].shape), supported)
     )
-    def test_gfx1250_uses_work_per_cu(self, width, selector_rows, want):
-        assert (
-            m._aiter_selector_wins(
-                width,
-                emit=True,
-                arch="gfx1250",
-                selector_rows=selector_rows,
-                compute_units=256,
-            )
-            == want
+
+    def select(heads, total_q, width, bounds=None):
+        meta = {"device": "meta"}
+        return m._select_with_aiter(
+            torch.empty(heads, total_q, width, **meta),
+            torch.empty(heads, total_q, TOPK, dtype=torch.int32, **meta),
+            torch.empty(bounds or heads * total_q, dtype=torch.int32, **meta),
+            TOPK,
+            0,
+            1,
         )
 
-    @pytest.mark.parametrize(
-        "width,emit,want",
-        [
-            (1023, False, False),
-            (1024, False, True),
-            (2047, True, False),
-            (2048, True, True),
-        ],
-    )
-    def test_gfx1250_decode_uses_width_only_gate(self, width, emit, want):
-        assert (
-            m._aiter_selector_wins(
-                width,
-                emit=emit,
-                arch="gfx1250",
-                selector_rows=65536,
-                compute_units=256,
-                decode_max_q=4,
-            )
-            is want
-        )
+    assert [select(4, t, 300) for t in (1024, 2048, 3001)] == [True] * 3
+    assert [select(4, t, 600) for t in (1024, 2048)] == [False] * 2
+    assert asked == [300, 600] and len(m._AITER_SERVES) == 2
+    assert not select(1, 8, 300, bounds=4)  # decode bounds shorter than the rows
+    assert asked == [300, 600] and len(ran) == 3
 
 
 @gpu
-def test_the_two_selectors_agree_where_the_dispatch_switches():
+def test_the_two_selectors_agree_where_the_dispatch_switches(monkeypatch):
     """Above the width threshold both paths must return the same selection.
 
     The dispatch claims only that aiter computes the same answer more cheaply,
     so agreement is the property. 262144 tokens is 2048 columns, the first
-    width `_aiter_selector_wins` takes with emission on.
+    width `_aiter_selector_wins` takes with emission on
+    (`_AITER_MIN_WIDTH_WITH_EMIT`, in decode and prefill alike; prefill without
+    emission switches at `_AITER_MIN_PREFILL_WIDTH`, exercised below).
     """
     from atom.model_ops.minimax_m3 import index_topk as m2
     from atom.model_ops.minimax_m3.sparse_attn import make_sparse_decode_metadata
@@ -616,8 +574,24 @@ def test_the_two_selectors_agree_where_the_dispatch_switches():
             n_valid_column_per_row=bounds,
         )  # fmt: skip
 
+    # Spied so a declined aiter call (False -> Triton fallback) cannot make the
+    # comparison pass with Triton on both sides.
+    served = []
+    original_select = m2._select_with_aiter
+
+    def tracked_select(*a, **k):
+        ok = original_select(*a, **k)
+        served.append(ok)
+        return ok
+
+    monkeypatch.setattr(m2, "_select_with_aiter", tracked_select)
+
     ait_idx, ait_bt, ait_ctx = run(md.n_valid_column_per_row)
+    aiter_served = bool(served) and all(served)
+    assert aiter_served, "the bounds-enabled decode call was not served by aiter"
+    served.clear()
     tri_idx, tri_bt, tri_ctx = run(None)
+    assert not served, "the reference run must stay on Triton"
     rows = heads * batch
     assert torch.equal(
         torch.sort(ait_idx.reshape(rows, TOPK), dim=1).values,
@@ -625,6 +599,107 @@ def test_the_two_selectors_agree_where_the_dispatch_switches():
     )
     assert torch.equal(ait_ctx, tri_ctx)
     assert torch.equal(ait_bt, tri_bt)
+
+
+@gpu
+@pytest.mark.parametrize(
+    "width,emit,past_work_gate",
+    [
+        (m._AITER_MIN_PREFILL_WIDTH, False, False),
+        (m._AITER_MIN_PREFILL_WIDTH + 252, False, False),
+        (640, True, True),
+        (m._AITER_MIN_WIDTH_WITH_EMIT, True, True),
+    ],
+)
+def test_the_prefill_selectors_agree_where_the_dispatch_switches(
+    monkeypatch, width, emit, past_work_gate
+):
+    """Prefill counterpart of the decode agreement test (valarLip review, #3788).
+
+    At each prefill gate, the aiter selector must return the same selection as
+    the Triton fallback -- the dispatch's only claim is that the cheaper one
+    computes the same answer. Each gate is tested with the emission it governs:
+    ``_AITER_MIN_PREFILL_WIDTH`` (512, and a ragged width past it) without
+    emission, and with emission W640 and W2048 on a chunk whose rows * width
+    just passes ``_AITER_MIN_CELLS_PER_CU`` per CU (~6.6K / ~2K rows on 256
+    CUs) -- up to W2048 an emitting prefill at or below that work stays on
+    Triton, so comparing it there would be vacuous. (Past W2048 an emitting
+    prefill takes aiter at any row count; that route's agreement is covered
+    by the wide-W bench in the PR, not here.)
+    Ragged prefixes, and the page-16 SHUFFLE emitted table
+    (``pages_per_block=8``, ``block_page_stride=8`` -- the
+    ``minimax_m3_index_topk`` defaults).
+
+    Restricted to gfx950, where the prefill gate lives (on gfx942/gfx1250 these
+    shapes stay on Triton, so the comparison would be vacuous). The bounds-enabled
+    run is spied to assert aiter actually served it, so a silent fall back to
+    Triton cannot make the test pass for free. Scores can tie at a block boundary,
+    so the primary assertion is the selected block-id SET per row (sorted), which
+    a tie-break cannot change; the emitted table and sparse context match exactly.
+    """
+    if m.get_gfx_runtime() != "gfx950":
+        pytest.skip("the prefill aiter crossover is gfx950-only")
+
+    from atom.model_ops.minimax_m3.index_topk import minimax_m3_index_topk
+    from atom.model_ops.minimax_m3.sparse_attn import make_sparse_prefill_metadata
+
+    bs = SPARSE_BLOCK_SIZE
+    # Ragged q-lens and prefixes, every row exactly `width` valid blocks so the
+    # prefill dispatch routes to aiter at this width.
+    qlens = [8, 5, 11, 3]
+    if past_work_gate:
+        # Four ragged requests whose selector rows just pass the work gate.
+        need = m._compute_units(0) * m._AITER_MIN_CELLS_PER_CU // width + 64
+        qlens = [need // 4 + d for d in (40, -24, 8, -24)]
+    prefixes = [width * bs - q for q in qlens]
+    kw = _inputs(qlens, prefixes, 1, "cuda")
+    md = make_sparse_prefill_metadata(
+        cu_seqlens_q=kw["cu_seqlens_q"],
+        seq_lens=kw["seq_lens"],
+        block_table=kw["block_table"],
+        slot_mapping=torch.zeros(sum(qlens), dtype=torch.int64, device="cuda"),
+        max_query_len=kw["max_query_len"],
+        max_seq_len=kw["max_seq_len"],
+        num_prefills=len(qlens),
+        num_prefill_tokens=sum(qlens),
+        num_idx_heads=1,
+    )
+
+    served = []
+    original_select = m._select_with_aiter
+
+    def tracked_select(*a, **k):
+        # Record whether aiter actually served the call: `_select_with_aiter`
+        # returns False when aiter declines, and `_launch_select` then falls back
+        # to Triton, so an attempted call alone is not service.
+        ok = original_select(*a, **k)
+        served.append(ok)
+        return ok
+
+    monkeypatch.setattr(m, "_select_with_aiter", tracked_select)
+
+    ait = minimax_m3_index_topk(
+        **kw,
+        emit_sparse_block_table=emit,
+        n_valid_column_per_row=md.n_valid_column_per_row,
+    )
+    aiter_served = bool(served) and all(served)
+    assert aiter_served, "the bounds-enabled prefill call was not served by aiter"
+    served.clear()
+    tri = minimax_m3_index_topk(
+        **kw, emit_sparse_block_table=emit, n_valid_column_per_row=None
+    )
+    assert not served, "the reference run must stay on Triton"
+
+    ait_idx, tri_idx = (ait[0], tri[0]) if emit else (ait, tri)
+    rows = ait_idx.reshape(-1, TOPK).shape[0]
+    assert torch.equal(
+        torch.sort(ait_idx.reshape(rows, TOPK), dim=1).values,
+        torch.sort(tri_idx.reshape(rows, TOPK), dim=1).values,
+    )
+    if emit:
+        assert torch.equal(ait[2], tri[2])  # sparse ctx
+        assert torch.equal(ait[1], tri[1])  # emitted block table
 
 
 @gpu
@@ -731,9 +806,11 @@ def test_gfx1250_wave32_selector_matches_prefill_fallback(
     original_select = m._select_with_aiter
 
     def tracked_select(*args, **kwargs):
+        # Served, not merely attempted: a declined call returns False and falls
+        # back to Triton.
         nonlocal used_aiter
-        used_aiter = True
-        return original_select(*args, **kwargs)
+        used_aiter = original_select(*args, **kwargs)
+        return used_aiter
 
     monkeypatch.setattr(m, "_select_with_aiter", tracked_select)
     candidate = m.minimax_m3_index_topk(

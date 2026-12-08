@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2024-2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2024-2026 ATOM Project Contributors
 
 from __future__ import annotations
 
@@ -1742,7 +1743,9 @@ def test_slot_load_executor_stays_serial_regardless_of_env(monkeypatch, caplog):
     loudly, since a silently-ignored tuning knob reads as "measured, no effect".
     """
 
-    config = SimpleNamespace(kv_transfer_config={}, kv_cache_block_size=64)
+    config = SimpleNamespace(
+        kv_transfer_config={}, kv_cache_block_size=64, kv_progress_doorbell_addr=None
+    )
 
     connector = LMCacheOffloadConnector(config)
     try:
