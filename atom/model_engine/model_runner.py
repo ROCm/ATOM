@@ -239,6 +239,11 @@ def _draft_lossless(runner):
     return None if drafter is None else drafter.lossless
 
 
+# `ModelRunner._final_chunk_ready`'s bound: far above the requests a producer
+# hands off between two steps, so only ones that never stage a copy age out.
+_FINAL_CHUNK_READY_MAX = 4096
+
+
 def _needs_id_sync(
     is_deferred_out: bool, has_drafter: bool, ids_agree: bool = False
 ) -> bool:
@@ -284,6 +289,15 @@ class tokenIDProcessor:
         # keeps its drafter loaded: every decode it runs is q=1.
         self.is_pd_producer = _kv_config_has_producer(kv_cfg)
         self.is_deferred_out = defers_output(runner.config, runner.attn_family)
+        # The scheduler's `holds_t0`, from the same inputs: a step that samples
+        # nothing of its own hands back the previous step's ids
+        # (`take_prev_output`), so a held T0 does not wait for the next
+        # output-producing step.
+        self.holds_t0 = (
+            self.is_pd_producer
+            and self.is_deferred_out
+            and envs.ATOM_PD_PRODUCER_DEFER_OUTPUT
+        )
 
         self.runner = runner
         device = runner.device
@@ -564,6 +578,48 @@ class tokenIDProcessor:
         self.prev_token_ids = sampled_token_ids
         self.prev_channel_states = channel_states
         return token_id_dict, logprobs_map
+
+    def take_prev_output(self):
+        """`prev_batch`'s deferred output, taken now by a step that samples
+        nothing of its own (a pure middle chunk, an idle flush): what
+        `prepare_sampled_ids` would have returned for it, plus its speculative
+        status. None when nothing is owed.
+
+        Waits only for `prev_batch`'s forward. Afterwards no output is owed: the
+        next step starts as a first one (`prev_batch` None), so a request is
+        never carried over from a batch whose ids the host already took.
+        """
+        prev = self.prev_batch
+        if not self.is_deferred_out or prev is None or not self.token_ids_cpu:
+            return None
+        token_ids = self.recv_async_output(self.token_ids_cpu).tolist()
+        logprobs = self.recv_logprobs()
+        if token_ids and isinstance(token_ids[0], list):
+            processed = self._batch_process_token_ids(token_ids)
+        else:
+            processed = [(tid,) for tid in token_ids]
+        req_ids = list(prev.req_ids)
+        token_id_dict = dict(zip(req_ids, processed))
+        logprobs_map = None
+        if logprobs is not None:
+            logprobs_map = unpack_token_logprobs(
+                logprobs, req_ids, token_id_dict, prev.return_logprobs
+            )
+        # Each output step queued one status / one draft set (with a drafter);
+        # take them with the ids so the next step's reads stay aligned.
+        rejected, bonus = self.recv_spec_status()
+        draft_token_ids = None
+        if self.pre_num_decode_token_per_seq > 1:
+            draft_token_ids = self.recv_draft_token_ids()
+        n = prev.total_seqs_num
+        if rejected is None:
+            rejected = np.zeros(n, dtype=np.int32)
+            bonus = np.zeros(n, dtype=np.int32)
+        self.prev_batch = None
+        self.prev_req_ids = None
+        self.prev_token_ids = None
+        self.prev_channel_states = None
+        return token_id_dict, logprobs_map, rejected, bonus, draft_token_ids
 
     def get_token_locations(
         self, batch: ScheduledBatch, row_offset: int = 0
@@ -898,6 +954,11 @@ class ModelRunner:
     # Last PP stage under the IPC boundary: return before the sampled ids
     # reach the host, once the stage loop asks (`set_pp_async_out`).
     _pp_last_async_out = False
+    # ATOM_PD_PRODUCER_DEFER_OUTPUT with state transfer slots: each final
+    # chunk's forward by request (None otherwise), and the side stream its
+    # state copy runs on (`_relocate_behind_final_chunks`).
+    _final_chunk_ready: "OrderedDict[int, torch.cuda.Event] | None" = None
+    _relocate_stream: "torch.cuda.Stream | None" = None
 
     def __init__(self, rank: int, config: Config):
         # This process was spawned: it loads the extensions (ATOM_EXTENSIONS) itself.
@@ -2497,6 +2558,10 @@ class ModelRunner:
             self.process_kvconnector_output = (
                 self._process_kvconnector_output_relocating
             )
+            if self.tokenID_processor.holds_t0:
+                # Each final chunk's forward, by request, for its state copy
+                # (`_relocate_behind_final_chunks`).
+                self._final_chunk_ready = OrderedDict()
         state_runtime = self._state_runtime_for_plan(plan)
         self.state_runtime = state_runtime
         checkpoint_spec = state_runtime.checkpoint_spec
@@ -4348,6 +4413,15 @@ class ModelRunner:
             ]
         if not req_ids:
             return
+        ready = self._final_chunk_ready
+        if ready is not None:
+            event = torch.cuda.Event()
+            event.record()
+            for req_id in req_ids:
+                ready[req_id] = event
+            # Requests that never stage a copy (no handoff, aborted) age out.
+            while len(ready) > _FINAL_CHUNK_READY_MAX:
+                ready.popitem(last=False)
         callback = getattr(connector, "record_kv_cache_ready", None)
         if callable(callback):
             callback(req_ids)
@@ -4440,6 +4514,13 @@ class ModelRunner:
             # Mark this slot's GPU work (attention consumed its metadata) done.
             self._record_forward_vars_event()
             self._record_kv_cache_ready(batch)
+            if not pp_non_last and self.tokenID_processor.holds_t0:
+                # This step samples nothing; hand back the previous step's
+                # ids now (its forward only), so a held T0 is not kept
+                # waiting behind a run of middle chunks.
+                flushed = self._take_prev_output()
+                if flushed is not None:
+                    return flushed
             return ScheduledBatchOutput(
                 req_ids=list(batch.req_ids),
                 token_ids=[],
@@ -4463,6 +4544,40 @@ class ModelRunner:
         self._record_forward_vars_event()
         self._record_kv_cache_ready(batch)
         return fwd_output
+
+    def _take_prev_output(self) -> ScheduledBatchOutput | None:
+        """The previous step's deferred output as a step result, or None when
+        nothing is owed (`tokenIDProcessor.take_prev_output`)."""
+        taken = self.tokenID_processor.take_prev_output()
+        if taken is None:
+            return None
+        token_id_dict, logprobs_map, rejected, bonus, draft_token_ids = taken
+        return ScheduledBatchOutput(
+            req_ids=list(token_id_dict),
+            token_ids=list(token_id_dict.values()),
+            draft_token_ids=draft_token_ids,
+            is_deferred_out=True,
+            num_rejected=rejected,
+            num_bonus=bonus,
+            logprobs=logprobs_map,
+        )
+
+    @torch.inference_mode()
+    def flush_deferred_output(self) -> ScheduledBatchOutput:
+        """A step that forwards nothing: the previous step's deferred output,
+        for a producer holding T0 (`Scheduler.has_held_t0`). Local, no
+        collective; an empty result when nothing is owed."""
+        flushed = self._take_prev_output()
+        if flushed is not None:
+            return flushed
+        return ScheduledBatchOutput(
+            req_ids=[],
+            token_ids=[],
+            num_rejected=None,
+            num_bonus=None,
+            draft_token_ids=None,
+            is_deferred_out=self.tokenID_processor.is_deferred_out,
+        )
 
     @staticmethod
     def _is_pure_middle_chunk(batch) -> bool:
@@ -4518,12 +4633,38 @@ class ModelRunner:
         if connector_meta_output is not None:
             connector = get_kvconnector()
             stages = connector_meta_output.state_stages
-            if stages:
+            if stages and getattr(self, "_final_chunk_ready", None) is not None:
+                self._relocate_behind_final_chunks(connector, stages)
+            elif stages:
                 # Ahead of the next forward on this stream, which may reuse
                 # the live slots these copies read.
                 self.state_builder.relocate_state_slots(list(stages.values()))
                 connector.note_state_stages(stages)
             connector.start_load_kv(connector_meta_output)
+
+    def _relocate_behind_final_chunks(self, connector, stages) -> None:
+        """`holds_t0`: the staged requests' state copies on a side stream, behind
+        only their final chunk's forward (`_final_chunk_ready`), not behind the
+        step already queued on this stream -- in-flight prefill would otherwise
+        put one whole step on every handoff. This stream still waits for the
+        copies before its next forward, which may reuse the live slots read."""
+        main = torch.cuda.current_stream()
+        side = self._relocate_stream
+        if side is None:
+            side = self._relocate_stream = torch.cuda.Stream(self.device)
+        ready = self._final_chunk_ready
+        with torch.cuda.stream(side):
+            for transfer_id in stages:
+                event = ready.pop(transfer_id, None)
+                if event is None:
+                    # No final-chunk record: as before, behind this stream.
+                    side.wait_stream(main)
+                else:
+                    side.wait_event(event)
+            self.state_builder.relocate_state_slots(list(stages.values()))
+            # Records the copies' landing on the side stream.
+            connector.note_state_stages(stages)
+        main.wait_stream(side)
 
     @torch.inference_mode()
     def async_proc_aggregation(self) -> KVConnectorOutput:

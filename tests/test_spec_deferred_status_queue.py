@@ -172,10 +172,14 @@ def _processor_for(*, kv_config: dict, family: Family) -> tokenIDProcessor:
         return tokenIDProcessor(runner, max_num_batched_tokens=8)
 
 
+@pytest.mark.parametrize("flag", ["0", "1"])
 @pytest.mark.parametrize("pp_size", [1, 2])
-def test_the_scheduler_resolves_the_runners_deferral(pp_size):
+def test_the_scheduler_resolves_the_runners_deferral(monkeypatch, pp_size, flag):
     """The scheduler has no runner: it reads the family off the config, and
-    must land where the runner does for a recurrent-state producer."""
+    must land where the runner does for a recurrent-state producer. By default
+    the producer defers unless under PP; `ATOM_PD_PRODUCER_DEFER_OUTPUT=0`
+    restores the undeferred recurrent-state producer."""
+    monkeypatch.setenv("ATOM_PD_PRODUCER_DEFER_OUTPUT", flag)
     config = SimpleNamespace(
         pipeline_parallel_size=pp_size,
         kv_transfer_config={"kv_role": "kv_producer"},
@@ -187,7 +191,7 @@ def test_the_scheduler_resolves_the_runners_deferral(pp_size):
             "atom.model_engine.scheduler.attn_family", return_value=Family.KIMI_MLA
         ),
     ):
-        assert defers_output(config) is False
+        assert defers_output(config) is (pp_size == 1 and flag == "1")
     config.kv_transfer_config = {}
     assert defers_output(config) is (pp_size == 1)
 
@@ -205,26 +209,42 @@ def test_a_consumer_keeps_deferred_output():
     assert processor.is_deferred_out is True
 
 
-@pytest.mark.parametrize(
-    ("family", "expected"),
-    [
-        (Family.KIMI_MLA, False),
-        (Family.QSA_GDN, False),
-        (Family.GDN, False),
-        (Family.V4, True),
-        (Family.MLA, True),
-        (Family.MHA, True),
-        (Family.CSA2, False),
-    ],
-)
-def test_only_recurrent_state_producers_give_up_deferred_output(family, expected):
-    """A paged write lands at T0's own position, so the consumer repeating it
-    changes nothing -- V4 and the other paged models stay on the path they
-    used before P/D handoff existed. CSA2 (DeepSeek-V4.1) hands off a STATE
-    slot whose cursor, compressor rings and Engram history advance per token,
-    so like the recurrent families its producer emits T0 from the prefill."""
+_FAMILIES = [
+    Family.KIMI_MLA,
+    Family.QSA_GDN,
+    Family.GDN,
+    Family.V4,
+    Family.MLA,
+    Family.MHA,
+    Family.CSA2,
+]
+
+
+@pytest.mark.parametrize("family", _FAMILIES)
+def test_every_producer_keeps_deferred_output_by_default(monkeypatch, family):
+    """A producer with recurrent state defers too: it holds each request for
+    its T0 instead of decoding it (`holds_t0`), so the consumer applies T0 to
+    the prompt-end state exactly once."""
+    monkeypatch.delenv("ATOM_PD_PRODUCER_DEFER_OUTPUT", raising=False)
     processor = _processor_for(kv_config={"kv_role": "kv_producer"}, family=family)
-    assert processor.is_deferred_out is expected
+    assert processor.is_deferred_out is True
+    assert processor.holds_t0 is True
+
+
+@pytest.mark.parametrize("family", _FAMILIES)
+def test_with_the_flag_off_only_recurrent_state_producers_give_up_deferred_output(
+    monkeypatch, family
+):
+    """`ATOM_PD_PRODUCER_DEFER_OUTPUT=0`, the previous rule. A paged write lands
+    at T0's own position, so the consumer repeating it changes nothing -- V4
+    and the other paged models stay on the path they used before P/D handoff
+    existed. CSA2 (DeepSeek-V4.1) hands off a STATE slot whose cursor,
+    compressor rings and Engram history advance per token, so like the
+    recurrent families its producer emits T0 from the prefill."""
+    monkeypatch.setenv("ATOM_PD_PRODUCER_DEFER_OUTPUT", "0")
+    processor = _processor_for(kv_config={"kv_role": "kv_producer"}, family=family)
+    assert processor.is_deferred_out is not family.has_recurrent_state
+    assert processor.holds_t0 is False
 
 
 @pytest.mark.parametrize(
@@ -253,7 +273,8 @@ def _decode_batch(*, num_spec_step: int) -> ScheduledBatch:
 
 
 def _recurrent_producer_processor() -> tokenIDProcessor:
-    """Non-deferred, and `use_spec` still on: the runner keeps the drafter."""
+    """Non-deferred (`ATOM_PD_PRODUCER_DEFER_OUTPUT=0`), and `use_spec` still
+    on: the runner keeps the drafter."""
     processor = _processor()
     processor.is_deferred_out = False
     processor.is_pipeline_parallel = False
