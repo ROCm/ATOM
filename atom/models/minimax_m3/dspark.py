@@ -627,6 +627,8 @@ class MiniMaxM3DSpark(DSparkDraftModel):
     # Per-row MHA decode; its tables are built in `build_block_metadata` (with
     # a sliding window) or `prepare_paged_block`.
     block_attention_is_mla = False
+    # TP ranks the `fc` columns are split over (`__init__`); 1: replicated.
+    _fc_tp = 1
 
     weights_mapping: ClassVar[dict[str, str]] = {
         "language_model.model.dspark.": "",

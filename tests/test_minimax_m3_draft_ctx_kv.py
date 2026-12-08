@@ -124,7 +124,6 @@ def _model(projs, writes):
         layers.append(layer)
     model.layers = nn.ModuleList(layers)
     model.fc = nn.Identity()
-    model._fc_tp = 1
     model.hidden_norm = GemmaRMSNorm(H, eps=1e-6).cuda()
     model.hidden_norm.weight.data = (torch.randn(H, device="cuda") * 0.3).to(
         torch.bfloat16
