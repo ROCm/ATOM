@@ -151,6 +151,7 @@ def test_prepare_model_builds_and_passes_mixed_verify_metadata(monkeypatch):
         lambda: SimpleNamespace(context=captured["context"]),
     )
     runner = _index_runner()
+    runner._fv_idx = 0
     for var in runner.forward_vars.values():
         var.gpu = torch.from_numpy(var.np)
     runner.forward_vars["batch_info"] = SimpleNamespace(gpu=torch.zeros(3))
@@ -450,6 +451,7 @@ def test_prepare_inputs_uses_the_prepared_spec_indices(monkeypatch, phase, verif
     from atom.model_engine import model_runner as module
 
     runner = object.__new__(module.ModelRunner)
+    runner._fv_idx = 0
     runner.config = SimpleNamespace(speculative_config=object() if verify else None)
     runner.forward_vars = {"batch_info": SimpleNamespace(gpu=torch.zeros(3))}
     runner.running_tokens_per_dp_rank = None
