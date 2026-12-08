@@ -17,24 +17,26 @@ def mhc():
 
 
 @pytest.mark.parametrize(
-    "env, with_post, supported, expected",
+    "env, atom_seam, with_post, supported, rows, expected",
     [
-        ("auto", True, True, "mega"),  # gfx942 post seam where AITER supports it
-        ("triton", True, True, "triton"),  # forced Triton, even where ASM is supported
-        ("auto", True, False, "triton"),  # AITER does not support the ASM seam here
-        (
-            "auto",
-            False,
-            True,
-            "triton",
-        ),  # a seam without a post never takes the ASM seam
+        # gfx942 post seam where AITER supports the ASM seam: ATOM's
+        # two-launch seam up to ATOM_SEAM_MAX_ROWS rows, mega_mhc above
+        ("auto", "1", True, True, 2, "atom"),
+        ("auto", "1", True, True, 384, "atom"),
+        ("auto", "1", True, True, 385, "mega"),
+        ("auto", "0", True, True, 2, "mega"),  # ATOM_DSV41_MHC_ATOM_SEAM=0
+        ("triton", "1", True, True, 2, "triton"),  # forced Triton
+        ("auto", "1", True, False, 2, "triton"),  # AITER has no ASM seam here
+        # a seam without a post never takes the ASM seam
+        ("auto", "1", False, True, 2, "triton"),
     ],
 )
 def test_v41_mhc_pre_delayed_selects_backend(
-    env, with_post, supported, expected, monkeypatch, request, mhc
+    env, atom_seam, with_post, supported, rows, expected, monkeypatch, request, mhc
 ):
     """Which seam kernel v41_mhc_pre_delayed picks for each backend/support case."""
     monkeypatch.setenv("ATOM_DSV41_MHC_BACKEND", env)
+    monkeypatch.setenv("ATOM_DSV41_MHC_ATOM_SEAM", atom_seam)
     monkeypatch.setattr(
         mhc,
         "mhc_fused_post_pre_delayed_asm_supported",
@@ -43,8 +45,10 @@ def test_v41_mhc_pre_delayed_selects_backend(
     # Env and support are patched per case; clear before and after so no
     # result cached under the patches reaches a later test in the session.
     mhc.use_asm_seam.cache_clear()
+    mhc.use_atom_seam.cache_clear()
     request.addfinalizer(mhc.use_asm_seam.cache_clear)
-    rows, hc, hidden = 2, 4, 5120
+    request.addfinalizer(mhc.use_atom_seam.cache_clear)
+    hc, hidden = 4, 5120
     calls = []
 
     def stub(name):
@@ -61,6 +65,7 @@ def test_v41_mhc_pre_delayed_selects_backend(
         return kernel
 
     monkeypatch.setattr(mhc, "mega_mhc", stub("mega"))
+    monkeypatch.setattr(mhc, "seam_gates_norm", stub("atom"))
     monkeypatch.setattr(mhc, "mhc_fused_post_pre_delayed_rmsnorm", stub("triton"))
 
     residual = torch.randn(1, rows, hc, hidden)
