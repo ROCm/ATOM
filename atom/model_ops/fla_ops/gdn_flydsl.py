@@ -86,9 +86,9 @@ def backend(stage, *, vllm=False):
         # vLLM keeps its opt-in default. The old name is a vLLM-only alias;
         # an explicit common setting always takes precedence over it.
         if vllm:
-            value = (
-                "flydsl" if os.getenv("ATOM_USE_FLYDSL_GDR", "0") == "1" else "triton"
-            )
+            from atom.utils import envs
+
+            value = "flydsl" if envs.ATOM_USE_FLYDSL_GDR else "triton"
         else:
             value = "auto"
     if value not in ("auto", "triton", "flydsl"):

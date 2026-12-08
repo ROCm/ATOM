@@ -201,6 +201,22 @@ def test_vllm_default_and_legacy_alias_leave_native_defaults_alone(
     assert fly.backend("prefill") == "auto"
 
 
+def test_legacy_env_attribute_is_lazy_while_backend_is_cached(fly, monkeypatch):
+    from atom.utils import envs
+
+    monkeypatch.delenv("ATOM_GDN_DECODE_BACKEND", raising=False)
+    monkeypatch.delenv("ATOM_USE_FLYDSL_GDR", raising=False)
+    assert envs.ATOM_USE_FLYDSL_GDR is False
+    monkeypatch.setenv("ATOM_USE_FLYDSL_GDR", "1")
+    assert envs.ATOM_USE_FLYDSL_GDR is True
+    assert fly.backend("decode", vllm=True) == "flydsl"
+    monkeypatch.setenv("ATOM_USE_FLYDSL_GDR", "0")
+    assert envs.ATOM_USE_FLYDSL_GDR is False
+    assert fly.backend("decode", vllm=True) == "flydsl"
+    fly.backend.cache_clear()
+    assert fly.backend("decode", vllm=True) == "triton"
+
+
 @pytest.mark.parametrize("setting", ["triton", "auto", "flydsl"])
 @pytest.mark.parametrize("alias", ["0", "1"])
 def test_common_decode_switch_takes_precedence_for_vllm(
