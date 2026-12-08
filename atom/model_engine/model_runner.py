@@ -565,19 +565,32 @@ class tokenIDProcessor:
         self.prev_channel_states = channel_states
         return token_id_dict, logprobs_map
 
+    def owes_prev_output(self) -> bool:
+        """Whether `prev_batch`'s deferred ids are still owed to the host."""
+        return (
+            self.is_deferred_out
+            and self.prev_batch is not None
+            and bool(self.token_ids_cpu)
+        )
+
     def take_prev_output(self):
         """`prev_batch`'s deferred output, taken now by a step that samples
         nothing of its own (a pure middle chunk, an idle flush): what
         `prepare_sampled_ids` would have returned for it, plus its speculative
         status. None when nothing is owed.
 
-        Waits only for `prev_batch`'s forward. Afterwards no output is owed: the
-        next step starts as a first one (`prev_batch` None), so a request is
-        never carried over from a batch whose ids the host already took.
+        Waits only for `prev_batch`'s forward. Only the host's copy is taken:
+        `prev_batch`, its ids and its drafts stay on the device, so a request
+        of it that goes on decoding is carried over by the next decode
+        (`get_token_locations`, drafts staged from the GPU) exactly as without
+        the take. That step's `prepare_sampled_ids` finds nothing queued for
+        `prev_batch` and hands back nothing for it twice. The speculative
+        status is only read, not taken: that step still maps it onto the rows
+        it carries over (`_map_spec_status`), as it would have.
         """
-        prev = self.prev_batch
-        if not self.is_deferred_out or prev is None or not self.token_ids_cpu:
+        if not self.owes_prev_output():
             return None
+        prev = self.prev_batch
         token_ids = self.recv_async_output(self.token_ids_cpu).tolist()
         logprobs = self.recv_logprobs()
         if token_ids and isinstance(token_ids[0], list):
@@ -591,9 +604,10 @@ class tokenIDProcessor:
             logprobs_map = unpack_token_logprobs(
                 logprobs, req_ids, token_id_dict, prev.return_logprobs
             )
-        # Each output step queued one status / one draft set (with a drafter);
-        # take them with the ids so the next step's reads stay aligned.
-        rejected, bonus = self.recv_spec_status()
+        # Each output step queued one status / one draft set (with a drafter).
+        # The drafts go with the ids; the status stays queued for the next
+        # output step, which reads it for the rows it carries over.
+        rejected, bonus = self.spec_status_queue.peek() or (None, None)
         draft_token_ids = None
         if self.pre_num_decode_token_per_seq > 1:
             draft_token_ids = self.recv_draft_token_ids()
@@ -601,10 +615,7 @@ class tokenIDProcessor:
         if rejected is None:
             rejected = np.zeros(n, dtype=np.int32)
             bonus = np.zeros(n, dtype=np.int32)
-        self.prev_batch = None
         self.prev_req_ids = None
-        self.prev_token_ids = None
-        self.prev_channel_states = None
         return token_id_dict, logprobs_map, rejected, bonus, draft_token_ids
 
     def get_token_locations(
@@ -4554,7 +4565,12 @@ class ModelRunner:
     def _take_prev_output(self) -> ScheduledBatchOutput | None:
         """The previous step's deferred output as a step result, or None when
         nothing is owed (`tokenIDProcessor.take_prev_output`)."""
-        taken = self.tokenID_processor.take_prev_output()
+        processor = self.tokenID_processor
+        if self._settle_outputs is not None and processor.owes_prev_output():
+            # A hand-out like `postprocess`'s: the ids must belong to a step
+            # the model still stands behind (a step that timed out raises).
+            self._settle_outputs(processor.is_deferred_out)
+        taken = processor.take_prev_output()
         if taken is None:
             return None
         token_id_dict, logprobs_map, rejected, bonus, draft_token_ids = taken

@@ -240,6 +240,37 @@ def test_a_prefill_batch_asks_for_the_owed_output_while_one_is_held(seq_factory)
     assert batch.flush_prev is False
 
 
+def test_a_mixed_batch_with_a_hold_still_slices(seq_factory):
+    """A held request beside a mixed prefill+decode step: the step samples, so
+    it hands back the owed ids itself and asks for no flush. `flush_prev` on
+    it made `slice_rows` (DeepSeek V4's `prepare_mixed`) refuse the batch."""
+    sched = _sched(
+        max_num_batched_tokens=16,
+        enable_chunked_prefill=True,
+        enable_mixed_prefill_decode=True,
+    )
+    held = _prefill(sched, seq_factory)
+    decoding = _prefill(sched, seq_factory, max_tokens=8)
+    assert sched._inflight_token_block == {held.id}
+    long = seq_factory(
+        list(range(10, 50)), sampling_params=SamplingParams(max_tokens=4)
+    )
+    sched.add(long)
+    batch, _ = sched.schedule()
+    assert batch.is_mixed and decoding.id in batch.req_ids
+    assert held.id not in batch.req_ids and sched.owes_output()
+    assert batch.flush_prev is False
+    n_p = batch.total_seqs_num_prefill
+    prefill, decode = batch.slice_rows(0, n_p), batch.slice_rows(
+        n_p, batch.total_seqs_num
+    )
+    assert list(prefill.req_ids) == [long.id]
+    assert list(decode.req_ids) == [decoding.id]
+    # The flag is shared by a slice when set (an output-less parent).
+    batch.flush_prev = True
+    assert batch.slice_rows(0, n_p).flush_prev is True
+
+
 # ── Output identity: the hold drops only decode rows nobody reads ───────────
 
 
@@ -550,10 +581,10 @@ def test_take_prev_output_then_the_next_step_owes_nothing(processor):
     assert token_ids == {10: (5,), 11: (6,)}
     assert logprobs is None and drafts is None
     assert rejected.tolist() == [0, 0] and bonus.tolist() == [0, 0]
-    assert processor.prev_batch is None and processor.token_ids_cpu == []
+    assert processor.token_ids_cpu == []
     # Nothing is owed twice.
     assert processor.take_prev_output() is None
-    # The next sampling step starts as a first one: no stale ids.
+    # The next sampling step hands back nothing for `a` (already taken).
     b = _batch([12])
     got, _ = processor.prepare_sampled_ids(
         b, _FakeGpuTensor(torch.tensor([7], dtype=torch.int32)), mock.Mock()
@@ -567,12 +598,53 @@ def test_take_prev_output_then_the_next_step_owes_nothing(processor):
     assert got == {12: (7,)}
 
 
+class _CarriedOver(Exception):
+    pass
+
+
+def test_a_take_keeps_the_device_carryover_for_rows_that_continue(processor):
+    """Only the host copy is taken: `prev_batch`, its ids and its drafts stay
+    on the device, so a request of it that goes on decoding is carried over
+    (`get_token_locations`, its drafts staged from the GPU) as without the
+    flush. Dropping them sent it down the first-decode path, which stages
+    neither its drafts nor its previous status."""
+    a = _batch([10, 11])
+    ids = _FakeGpuTensor(torch.tensor([5, 6], dtype=torch.int32))
+    processor.prepare_sampled_ids(a, ids, mock.Mock())
+    drafts = object()
+    processor.draft_token_ids = drafts
+    processor.pre_num_decode_token_per_seq = 3
+    assert processor.take_prev_output() is not None
+    assert processor.prev_batch is a and processor.prev_token_ids is ids
+    assert processor.draft_token_ids is drafts
+    assert processor.pre_num_decode_token_per_seq == 3
+
+    processor.input_ids = SimpleNamespace(np=np.zeros(8, dtype=np.int32))
+    processor.use_spec = True
+    processor._publish_input_ids = mock.Mock(return_value="first decode")
+    processor.get_token_locations = mock.Mock(side_effect=_CarriedOver)
+    decode = SimpleNamespace(
+        scheduled_tokens=np.zeros(4, dtype=np.int32),
+        total_tokens_num=4,
+        total_tokens_num_prefill=0,
+        total_tokens_num_decode=4,
+        total_seqs_num_prefill=0,
+        is_mixed=False,
+    )
+    with pytest.raises(_CarriedOver):
+        processor._stage_input_ids(decode, 4, None)
+    processor._publish_input_ids.assert_not_called()
+
+
 def test_take_prev_output_takes_the_status_queued_with_the_ids(processor):
     processor.prepare_sampled_ids(
         _batch([10]), _FakeGpuTensor(torch.tensor([5], dtype=torch.int32)), mock.Mock()
     )
     processor.spec_status_queue.send(torch.tensor([[1], [0]], dtype=torch.int32))
     _, _, rejected, bonus, _ = processor.take_prev_output()
+    assert rejected.tolist() == [0] and bonus.tolist() == [1]
+    # Read, not taken: the next output step maps it onto its carried rows.
+    rejected, bonus = processor.recv_spec_status()
     assert rejected.tolist() == [0] and bonus.tolist() == [1]
     assert processor.recv_spec_status() == (None, None)
 
@@ -586,6 +658,7 @@ def test_take_prev_output_is_off_when_undeferred(processor):
 def test_flush_deferred_output_is_empty_when_nothing_is_owed(runner_mod, processor):
     runner = object.__new__(runner_mod.ModelRunner)
     runner.tokenID_processor = processor
+    runner._settle_outputs = None
     out = runner.flush_deferred_output()
     assert out.req_ids == [] and out.token_ids == []
     processor.prepare_sampled_ids(
@@ -594,6 +667,38 @@ def test_flush_deferred_output_is_empty_when_nothing_is_owed(runner_mod, process
     out = runner.flush_deferred_output()
     assert out.req_ids == [10] and out.token_ids == [(5,)]
     assert out.is_deferred_out is True and out.get_idx(10) == 0
+
+
+def test_a_flush_settles_the_ids_it_hands_out(runner_mod, processor):
+    """A flush is a hand-out like `postprocess`'s: the step override's guard
+    (gfx1250 `OutputGuard`) checks the ids' step before they leave, and counts
+    the hand-out. Nothing owed, nothing handed out, nothing settled."""
+    runner = object.__new__(runner_mod.ModelRunner)
+    runner.tokenID_processor = processor
+    settled = []
+    runner._settle_outputs = settled.append
+    assert runner.flush_deferred_output().req_ids == []
+    assert settled == []
+    processor.prepare_sampled_ids(
+        _batch([10]), _FakeGpuTensor(torch.tensor([5], dtype=torch.int32)), mock.Mock()
+    )
+    out = runner.flush_deferred_output()
+    assert out.req_ids == [10] and settled == [True]
+
+
+def test_a_timed_out_step_s_ids_do_not_leave_through_a_flush(runner_mod, processor):
+    runner = object.__new__(runner_mod.ModelRunner)
+    runner.tokenID_processor = processor
+
+    def settle(deferred):
+        raise RuntimeError("stale step")
+
+    runner._settle_outputs = settle
+    processor.prepare_sampled_ids(
+        _batch([10]), _FakeGpuTensor(torch.tensor([5], dtype=torch.int32)), mock.Mock()
+    )
+    with pytest.raises(RuntimeError, match="stale step"):
+        runner.flush_deferred_output()
 
 
 # ── Runner: the state copy behind its final chunk, and the events' lifetime ─

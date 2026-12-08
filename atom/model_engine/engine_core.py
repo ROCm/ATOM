@@ -593,7 +593,15 @@ class EngineCore:
         instead (`Scheduler.preempt_running`). When the weights
         change, the KV connector must also drop what it keeps for later
         requests. Raises with the reason, changing nothing that was running.
+
+        Output still owed to a held request is landed first (a held request
+        is not preemptable; landed, it finishes): a request that lands its
+        last token can hand off and start a KV send, which the wait below then
+        covers like any other.
         """
+        scheduler = self.scheduler
+        if scheduler.can_recompute_prompts:
+            flush_owed_output(self)
         if self.has_pending_kv_work():
             logger.info(
                 f"{self.label}: waiting up to "
@@ -606,7 +614,6 @@ class EngineCore:
             self._next_idle_kv_drain = 0.0
             self._advance_idle_kv_transfer(dispatch_new=False)
             time.sleep(0.01)
-        scheduler = self.scheduler
         if not scheduler.can_recompute_prompts and not scheduler.is_finished():
             raise RuntimeError(
                 f"{type(scheduler).__name__} cannot recompute the requests it "
@@ -621,9 +628,6 @@ class EngineCore:
         # One that cannot recompute is idle here, having been refused above;
         # a prefill scheduler has no preempt_running.
         if scheduler.can_recompute_prompts:
-            # A request held for its in-flight tokens is not preemptable;
-            # landing them first finishes it instead.
-            flush_owed_output(self)
             scheduler.preempt_running()
 
     def weights_stop_refusal(self) -> str | None:

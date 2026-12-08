@@ -707,6 +707,7 @@ class ScheduledBatch:
             "is_dummy_run",
             "num_spec_step",
             "cu_stream_fraction",
+            "flush_prev",
         )
     )
     _SEGMENT_FIELDS = frozenset(
@@ -3835,10 +3836,16 @@ class Scheduler:
             remote_kv_seq_blocks=remote_kv_seq_blocks,
             state_maintenance_ops=self.block_manager.take_state_maintenance_ops(),
         )
-        if self._inflight_token_block and self.is_deferred_out:
-            # A held request's output is owed: a step that samples nothing of
-            # its own (pure middle chunks) hands it back now instead of after
-            # the next sampling step (`ModelRunner._take_prev_output`).
+        if (
+            self._inflight_token_block
+            and self.is_deferred_out
+            and not batch.produces_output()
+        ):
+            # A held request's output is owed and this step samples nothing
+            # of its own (pure middle chunks): it hands the owed ids back now
+            # instead of after the next sampling step
+            # (`ModelRunner._take_prev_output`). A sampling step hands them
+            # back anyway.
             batch.flush_prev = True
         self._consume_state_forks(scheduled_seqs)
         if self.advance_on_schedule:
