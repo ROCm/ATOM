@@ -60,7 +60,7 @@ class _Rank:
         engine.scheduler = SimpleNamespace(has_running_decode=lambda: False)
         self.engine = engine
         self.ran = []
-        self.handler = EngineUtilityHandler(None, queue.Queue(), label="dp0")
+        self.handler = EngineUtilityHandler(None, engine.output_queue, label="dp0")
         self.handler._execute_utility_command = lambda cmd, args: self.ran.append(
             (cmd, args["request_id"])
         )

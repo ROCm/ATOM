@@ -491,11 +491,9 @@ def test_every_rank_runs_a_dp_sync_command_in_the_same_round(interval):
     assert request_id == _rid(1) and tick >= max(arrival.values())
     for e in engines:
         assert ("state", tick) in e.events, "a round that votes"
-        # before this round's step, not after it
+        # no step runs on the pre-command vote: the loop continues and re-votes next tick
         order = [kind for kind, t, *_ in e.events if t == tick]
-        assert order.index("dp_call") < min(
-            order.index(k) for k in ("forward", "dummy") if k in order
-        )
+        assert order == ["state", "dp_call"] and ("state", tick + 1) in e.events
 
 
 def test_commands_one_after_the_other_arrive_in_a_different_order_on_each_rank():
