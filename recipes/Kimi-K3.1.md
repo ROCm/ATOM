@@ -158,7 +158,10 @@ python -m atom.entrypoints.openai_server \
   `--gpu-memory-utilization 0.93`; at C1 one running request
   (`--max-num-seqs 1`) with `--num-speculative-tokens 7`.
 - KV offload: LMCache MP server with a 1600 GB L1 (`--chunk-size 1024`,
-  `--supported-transfer-mode lmcache_driven`).
+  `--supported-transfer-mode lmcache_driven`). On ROCm start the server with
+  `LMCACHE_ROCM_HOST_EVENT_WAIT=1` (LMCache/LMCache#7063): without it the
+  server's wait on the engine's producer fence can deadlock against the
+  persistent mono decode kernel.
 
 The released drafter itself (ring KV) needs no switch; it lands with ROCm/ATOM#4102.
 
@@ -170,4 +173,3 @@ merged):
 | `ATOM_PREFILL_DECODE_INTERVAL_BUSY=10`, `ATOM_PREFILL_DECODE_INTERVAL_BUSY_QUEUE=2`, `ATOM_SCHED_SHORTEST_FIRST_AGE_S=3`, `ATOM_SCHED_PARTIAL_RESERVE_TOKENS=12288` | TTFT scheduling under load |
 | `ATOM_SCHED_RETAIN_WAITING_PREFIX=1`, `ATOM_SCHED_ANCHOR_TIER_CHUNK=1`, `ATOM_SCHED_SAVE_PENDING_CKPT=1`, `ATOM_SCHED_DROP_SUPERSEDED_CKPT=1` | prefix-cache checkpoint retention |
 | `ATOM_DCP_FP4_PREFILL_PLANE=1`, `ATOM_TORCH_CAP_HEADROOM_GIB=6` | DCP prefill index plane memory |
-| `ATOM_LMCACHE_PRODUCER_READY=1` | ROCm producer-fence hang workaround until LMCache/LMCache#6977 lands |
