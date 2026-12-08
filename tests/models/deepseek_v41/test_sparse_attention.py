@@ -179,3 +179,86 @@ def test_csa_split_kv_matches_the_unsplit_kernel(monkeypatch, count):
     torch.testing.assert_close(split, whole, rtol=1 / 64, atol=2**-10)
     # A step with no tokens has no programs to split.
     assert real(0, 1, 640.0) == 1
+
+
+def test_csa_unsplit_tile_on_gfx942_80cu_matches_the_generic_tile(monkeypatch):
+    """A prefill-wide CSA step runs the unsplit kernel
+    with MI308X's 16-key tile; it gives the generic 32-key tile's output."""
+    from atom.model_ops.v4_kernels import paged_2src
+
+    torch.manual_seed(13)
+    tokens, heads, dim, prefix_count, extend_count = 1100, 16, 512, 512, 128
+    q = torch.randn(tokens, heads, dim, device="cuda", dtype=torch.bfloat16)
+    pool = torch.randn(1 << 16, dim, device="cuda", dtype=torch.bfloat16)
+    kv = torch.randn(tokens, dim, device="cuda", dtype=torch.bfloat16)
+    sink = torch.randn(heads, device="cuda", dtype=torch.float32)
+    prefix = torch.randint(
+        0, pool.shape[0], (tokens * prefix_count,), device="cuda", dtype=torch.int32
+    )
+    extend = torch.randint(
+        0, tokens, (tokens * extend_count,), device="cuda", dtype=torch.int32
+    )
+    ptr = torch.arange(tokens + 1, device="cuda", dtype=torch.int32)
+    args = (
+        q,
+        pool,
+        prefix,
+        ptr * prefix_count,
+        kv,
+        extend,
+        ptr * extend_count,
+        sink,
+        dim**-0.5,
+    )
+
+    monkeypatch.setattr(paged_2src, "_cu_count", lambda: 80)
+    monkeypatch.setattr(paged_2src, "get_gfx_runtime", lambda: "gfx942")
+    assert paged_2src._csa_num_splits(tokens, 1, 640.0) == 1
+    mi308x = paged_2src._sparse_attn_v4_paged_2src_triton(*args)
+    monkeypatch.setattr(paged_2src, "get_gfx_runtime", lambda: "gfx950")
+    generic = paged_2src._sparse_attn_v4_paged_2src_triton(*args)
+    torch.testing.assert_close(mi308x, generic, rtol=1 / 64, atol=2**-10)
+
+
+def test_csa_unsplit_warps_on_gfx942_80cu_keep_the_four_warp_output(monkeypatch):
+    """MI308X's unsplit CSA kernel runs its 16-key tile on two warps; the tile,
+    and so every reduction's order, is the four-warp kernel's: on MI308X the
+    output is bit for bit the same, elsewhere it is within BF16 rounding."""
+    from aiter.jit.utils.chip_info import get_gfx_runtime
+
+    from atom.model_ops.v4_kernels import paged_2src
+
+    torch.manual_seed(17)
+    tokens, heads, dim, prefix_count, extend_count = 1100, 16, 512, 512, 128
+    q = torch.randn(tokens, heads, dim, device="cuda", dtype=torch.bfloat16)
+    pool = torch.randn(1 << 16, dim, device="cuda", dtype=torch.bfloat16)
+    kv = torch.randn(tokens, dim, device="cuda", dtype=torch.bfloat16)
+    sink = torch.randn(heads, device="cuda", dtype=torch.float32)
+    prefix = torch.randint(
+        0, pool.shape[0], (tokens * prefix_count,), device="cuda", dtype=torch.int32
+    )
+    extend = torch.randint(
+        0, tokens, (tokens * extend_count,), device="cuda", dtype=torch.int32
+    )
+    ptr = torch.arange(tokens + 1, device="cuda", dtype=torch.int32)
+    args = (
+        q,
+        pool,
+        prefix,
+        ptr * prefix_count,
+        kv,
+        extend,
+        ptr * extend_count,
+        sink,
+        dim**-0.5,
+    )
+
+    monkeypatch.setattr(paged_2src, "_cu_count", lambda: 80)
+    monkeypatch.setattr(paged_2src, "get_gfx_runtime", lambda: "gfx942")
+    assert paged_2src._GFX942_80CU_CSA_NUM_WARPS == 2
+    two = paged_2src._sparse_attn_v4_paged_2src_triton(*args)
+    monkeypatch.setattr(paged_2src, "_GFX942_80CU_CSA_NUM_WARPS", 4)
+    four = paged_2src._sparse_attn_v4_paged_2src_triton(*args)
+    if get_gfx_runtime() == "gfx942":
+        assert torch.equal(two, four)
+    torch.testing.assert_close(two, four, rtol=1 / 64, atol=2**-10)

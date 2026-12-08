@@ -87,6 +87,9 @@ _NUM_WARPS = 4
 _NUM_STAGES = 1
 _WAVES_PER_EU = 2
 
+# Unsplit CSA prefill on the 80-CU MI308X with one local head block.
+_GFX942_80CU_CSA_NUM_WARPS = 2
+
 
 @triton.jit
 def _sparse_attn_v4_paged_2src_kernel(
@@ -713,6 +716,14 @@ def _sparse_attn_v4_paged_2src_triton(
         )
         return out
     if use_csa_fast_kernel:
+        if (
+            triton.cdiv(H, block_h) == 1
+            and get_gfx_runtime() == "gfx942"
+            and _cu_count() == 80
+        ):
+            block_k = prefix_block_k = 16
+            num_warps = _GFX942_80CU_CSA_NUM_WARPS
+            waves_per_eu = 0
         _sparse_attn_v4_paged_2src_csa_kernel[(T, triton.cdiv(H, block_h))](
             q,
             unified_kv,
