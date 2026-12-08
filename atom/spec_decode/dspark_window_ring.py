@@ -60,10 +60,6 @@ from dataclasses import dataclass
 import numpy as np
 import torch
 
-# The read's page: `unified_attention`'s block over the ring's flat K/V view
-# (`draft_window._WINDOW_READ_PAGES` for the Kimi-K3.1 draft).
-RING_PAGE_TOKENS = 64
-
 # The targets whose state slot hosts the ring: the KDA state's.
 RING_HOST_MODEL_TYPES = ("kimi_linear",)
 
@@ -152,8 +148,10 @@ def dspark_window_ring(config) -> DSparkWindowRing | None:
         kv_heads=max(1, total_kv // tp),
         head_dim=int(head_dim),
         window=window.window,
-        ring_tokens=_cdiv(window.ring_tokens, RING_PAGE_TOKENS) * RING_PAGE_TOKENS,
-        page_tokens=RING_PAGE_TOKENS,
+        # The read pages the ring at the draft's read page, whose slack the
+        # ring's length already counts (`_WINDOW_READ_PAGES`).
+        ring_tokens=_cdiv(window.ring_tokens, window.read_page) * window.read_page,
+        page_tokens=window.read_page,
         kv_dtype=kv_cache_torch_dtype(spec.draft_kv_dtype),
     )
 

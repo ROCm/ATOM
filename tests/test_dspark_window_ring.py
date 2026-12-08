@@ -57,8 +57,7 @@ def _ring(window=10, k=3, page=4, kv_heads=1, head_dim=1, layers=1, dtype=None):
 def test_released_draft_ring_at_tp8(k, tokens):
     """5 layers, 2 KV heads a rank, head_dim 64, window 2048, fp8: the ring
     is `DraftWindow`'s W + page + 2 * mtp_k, in whole 64-token pages."""
-    m = _ring_mod()
-    ring = _ring(2048, k, m.RING_PAGE_TOKENS, 2, 64, 5, torch.float8_e4m3fn)
+    ring = _ring(2048, k, 64, 2, 64, 5, torch.float8_e4m3fn)
     assert ring.ring_tokens == tokens
     assert ring.ring_tokens % ring.page_tokens == 0
     assert ring.pages * ring.page_tokens == tokens
