@@ -3381,6 +3381,23 @@ class Config:
                     )
                     self.kv_cache_dtype = "bf16"
 
+        # Muse Spark's FP8 KV is AITER's PS11 cache (`models/muse_spark_ps11.py`),
+        # whose 256-token page is the scheduler block: the V4 override's mechanism.
+        if (
+            self.hf_config.model_type == "muse_spark_text"
+            and self.kv_cache_dtype == "fp8"
+        ):
+            from atom.models.muse_spark_ps11 import PS11_PAGE, use_muse_ps11
+
+            if use_muse_ps11(self) and self.kv_cache_block_size != PS11_PAGE:
+                logger.warning(
+                    "Muse Spark FP8 KV (PS11) pages %d tokens: --block-size %d -> %d",
+                    PS11_PAGE,
+                    self.kv_cache_block_size,
+                    PS11_PAGE,
+                )
+                self.kv_cache_block_size = PS11_PAGE
+
         # GLM-5.3-Flash's indexer caches one pooled key per `index_kpool`
         # tokens, so a KV block of B tokens needs only B // index_kpool index
         # rows. Those rows are what `deepgemm_fp8_paged_mqa_logits` pages over,
@@ -3546,10 +3563,24 @@ class Config:
 
             # An M3 DSpark draft beside an NVFP4 KV moves as bytes of its own: Mooncake
             # P/D's pair_units refuses other draft units; the PAGE namespace hashes its dtype.
+            # So does Muse Spark's BF16 DFlash2 draft beside the PS11 FP8 cache, whose
+            # pages the dense codec moves as opaque bytes.
+            muse_ps11_draft = False
+            if self.hf_config.model_type == "muse_spark_text":
+                from atom.models.muse_spark_ps11 import use_muse_ps11
+
+                muse_ps11_draft = (
+                    use_muse_ps11(self)
+                    and draft_owns_kv_pool(self)
+                    and getattr(draft_hf, "architectures", None)
+                    == ["DFlash2DraftModel"]
+                    and KVConnectorFactory.topology_moves_own_dtype_draft(self)
+                )
             if (
                 spec.draft_kv_dtype != self.kv_cache_dtype
                 and self.kv_transfer_config
                 and not (is_m3 and draft_owns_kv_pool(self) and draft_dtype_moves(self))
+                and not muse_ps11_draft
             ):
                 # Not verified: no other KV connector or offload path (save,
                 # restore, P/D transfer) has run with a draft whose dtype differs

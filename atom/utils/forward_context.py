@@ -671,6 +671,11 @@ class AttentionMetaData:
     # builder fills them; None without the pool).
     slot_mapping_swa: torch.Tensor | None = None
     block_tables_swa: torch.Tensor | None = None
+    # Muse Spark's PS11 FP8 cache (`models/muse_spark_ps11.py`): the decode
+    # plans (`Ps12DecodePlans`) and a prefill's gather spans
+    # (`Ps11PrefillPlan`); None elsewhere.
+    muse_ps11_plans: object = None
+    muse_ps11_prefill: object = None
     dropout_p: float = 0.0
     # True for standard causal attention; False only for DSpark's bidirectional
     # draft block. The MLA asm decode kernel selects a different .co by this flag.

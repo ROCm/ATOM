@@ -286,6 +286,10 @@ class AiterAttentionMetadataBuilder(CommonAttentionBuilder):
     _swa_map: torch.Tensor | None = None
     _swa_block_tables: torch.Tensor | None = None
     _swa_slots: torch.Tensor | None = None
+    # Muse Spark's PS11 FP8 cache (`models/muse_spark_ps11.py`): its decode
+    # plans when a pool of this builder has the PS11 layout, False when none
+    # does; settled on first use (`_muse_ps11`), which reads the built layers.
+    _muse_ps11_state: object = None
     # EagleProposer fuses the per-draft-step position bump into
     # prepare_mtp_decode's kernel when this is set (block-paged MHA draft).
     fuse_mtp_decode_position_update = True
@@ -316,7 +320,10 @@ class AiterAttentionMetadataBuilder(CommonAttentionBuilder):
         self.block_size = type(self).BACKEND.attn_block_size(
             hf_config, model_runner.block_size
         )
-        if envs.ATOM_USE_UNIFIED_ATTN:
+        from atom.models.muse_spark_ps11 import use_muse_ps11
+
+        # (Muse Spark's FP8 cache is PS11's 256-token page, not SHUFFLE.)
+        if envs.ATOM_USE_UNIFIED_ATTN and not use_muse_ps11(model_runner.config):
             # The two coincide there, and only one scheduler block reads well:
             # fp8 packs x=16 -> 128, bf16 x=8 -> 64, both a 128 B physical page.
             expected = 128 if model_runner.kv_cache_dtype in ("fp8",) else 64
@@ -586,6 +593,33 @@ class AiterAttentionMetadataBuilder(CommonAttentionBuilder):
     def swa_window_tokens(self) -> int:
         return self._swa_pool_decision()[0]
 
+    def _muse_ps11(self):
+        """Muse Spark's PS11 decode plans (`models/muse_spark_ps11.py`) when a
+        pool of this builder has the PS11 layout, else None."""
+        state = self._muse_ps11_state
+        if state is None:
+            heads = {
+                kind.num_kv_heads
+                for kind in self.row_counts()
+                if getattr(getattr(kind, "layout", None), "muse_ps11", False)
+            }
+            state = False
+            if heads:
+                if len(heads) != 1:
+                    raise ValueError(f"PS11 pools of {sorted(heads)} KV heads")
+                if self.model_runner.config.enable_tbo:
+                    raise NotImplementedError(
+                        "Muse Spark's PS11 FP8 KV does not run TBO micro-batches"
+                    )
+                from atom.models.muse_spark_ps11 import Ps12DecodePlans
+
+                # Block-table mode: the launches read the step's block tables.
+                state = Ps12DecodePlans(
+                    heads.pop(), self.max_bs, self.device, self.block_table_cols
+                )
+            self._muse_ps11_state = state
+        return state or None
+
     def sub_pool_specs(self) -> list[SubPoolSpec]:
         """The paged KV pool, priced by the declaration it is built from; with
         the window pool, the sliding layers' pool beside it, a fixed-size STATE
@@ -661,8 +695,11 @@ class AiterAttentionMetadataBuilder(CommonAttentionBuilder):
                 self.swa_window_tokens()
             ):
                 # A sliding layer of the window pool: the same pages, its own
-                # pool (`SwaShuffleLayout`).
-                layout = SwaShuffleLayout(
+                # pool (`SwaShuffleLayout`, or the window variant of the impl's
+                # own layout).
+                layout = getattr(
+                    module.impl, "swa_kv_layout", None
+                ) or SwaShuffleLayout(
                     kv_cache_torch_dtype(self.model_runner.config.kv_cache_dtype)
                 )
             kinds.append(KvGeometry(module.num_kv_heads, module.head_dim, layout))
@@ -1270,8 +1307,10 @@ class AiterAttentionMetadataBuilder(CommonAttentionBuilder):
     def _prefill_block_table_rows(self, batch, running_bs, has_cached):
         # Sparse attention and `prefill_attention_triton` read the paged KV
         # cache, so they need the block tables even with no cached tokens.
+        # PS11 prefill gathers the step's KV back out of the pages it wrote.
         if self._has_sparse_attention or (
-            envs.ATOM_USE_UNIFIED_ATTN and batch.block_tables
+            (envs.ATOM_USE_UNIFIED_ATTN or self._muse_ps11() is not None)
+            and batch.block_tables
         ):
             return running_bs
         return super()._prefill_block_table_rows(batch, running_bs, has_cached)
@@ -1362,6 +1401,14 @@ class AiterAttentionMetadataBuilder(CommonAttentionBuilder):
 
     def _finish_prefill_batch(self, batch, attn_metadata, prefix=""):
         super()._finish_prefill_batch(batch, attn_metadata, prefix)
+        if self._muse_ps11() is not None:
+            from atom.models.muse_spark_ps11 import Ps11PrefillPlan
+
+            # The KV each PS11 layer gathers: the window, or the whole context.
+            bs = batch.scheduled_bs
+            attn_metadata.muse_ps11_prefill = Ps11PrefillPlan.build(
+                batch.context_lens[:bs], batch.seqlens_q[:bs], self.device
+            )
         if self._has_sparse_attention:
             bs = batch.scheduled_bs
             sparse_block_tables = self._get_sparse_attention_block_tables(
@@ -1503,12 +1550,16 @@ class AiterAttentionMetadataBuilder(CommonAttentionBuilder):
         self._swa_apply_assign(batch)
         self._swa_expand(attn_metadata)
         max_seqlen_k = attn_metadata.max_seqlen_k
-        if self.block_size in (256, 1024):
+        ps11 = self._muse_ps11()
+        if ps11 is not None:
+            # PS11 schedules itself: no persistent-PA plan, no FlyDSL plan.
+            self._finish_ps11_decode(ps11, attn_metadata, max_seqlen_q)
+        elif self.block_size in (256, 1024):
             for name, value in self.set_aiter_persistent_worker_buffers(
                 running_bs, self.model_runner.forward_vars["max_qlen"]
             ).items():
                 setattr(attn_metadata, name, value)
-        if self._dense_decode_metadata_read:
+        if self._dense_decode_metadata_read and ps11 is None:
             kv_indices_generate_triton(
                 attn_metadata.block_tables,
                 attn_metadata.kv_indices,
@@ -1556,6 +1607,15 @@ class AiterAttentionMetadataBuilder(CommonAttentionBuilder):
                     else self._index_scorers.get("")
                 ),
             )
+
+    def _finish_ps11_decode(self, plans, attn_metadata, max_seqlen_q):
+        """The decode metadata of the PS11 cache: the PS12 plans rewritten on
+        the GPU from the step's lengths. The kernels read the block tables
+        (`block_tables`, `block_tables_swa`) as they are."""
+        # The lengths `stage_decode` published (a verify's rows included),
+        # zero past the step's requests.
+        plans.update(attn_metadata.context_lens, max_seqlen_q)
+        attn_metadata.muse_ps11_plans = plans
 
     def finish_ubatch(
         self,
@@ -1638,6 +1698,14 @@ class AiterAttentionMetadataBuilder(CommonAttentionBuilder):
             return True
         return super().step_needs_eager(batch)
 
+    def _capture_layout_counts(self, bs: int, max_seqlen_q: int) -> dict[str, int]:
+        counts = super()._capture_layout_counts(bs, max_seqlen_q)
+        if self._muse_ps11() is not None:
+            # PS11 reads a request's query rows as its last `max_seqlen_q` keys:
+            # the capture's requests hold that many, all in page 0.
+            self.model_runner.forward_vars["context_lens"].np[:bs] = max_seqlen_q
+        return counts
+
     def build_for_cudagraph_capture(
         self, bs: int, *, decode_ubatch_slices=None
     ) -> AttentionMetaData:
@@ -1646,7 +1714,8 @@ class AiterAttentionMetadataBuilder(CommonAttentionBuilder):
         max_q_len = int(var["max_qlen"])
         self.publish_capture_layout(bs, max_q_len)
 
-        if self.block_size in (256, 1024):
+        ps11 = self._muse_ps11()
+        if self.block_size in (256, 1024) and ps11 is None:
             ctx_pa_ps = self.set_aiter_persistent_worker_buffers(bs, max_q_len)
         else:
             ctx_pa_ps = {}
@@ -1666,6 +1735,12 @@ class AiterAttentionMetadataBuilder(CommonAttentionBuilder):
             # The buffers every replay's `_swa_expand` rewrites in place.
             attn_metadata.slot_mapping_swa = self._swa_slots[:scheduled_tokens]
             attn_metadata.block_tables_swa = self._swa_block_tables[:bs]
+        if ps11 is not None:
+            # The capture's requests read page 0 (`publish_capture_layout`), a
+            # sliding layer's the window pool's scratch page; every replay's
+            # `finish_decode` rewrites the plans.
+            ps11.update(attn_metadata.context_lens, max_q_len)
+            attn_metadata.muse_ps11_plans = ps11
         if self._has_sparse_attention:
             seq_lens = attn_metadata.context_lens
             # Both plain decode (q==1) and eagle3 spec-verify (q==num_spec+1) use
@@ -1697,8 +1772,10 @@ class AiterAttentionMetadataBuilder(CommonAttentionBuilder):
 
         positions = var["positions"].copy_to_gpu(scheduled_tokens)
         # Decode replays a captured graph, so the op must see a plan HERE
-        attn_metadata.flydsl_work_plan = self.refresh_flydsl_plan(
-            attn_metadata.context_lens, create=True
+        attn_metadata.flydsl_work_plan = (
+            None
+            if ps11 is not None
+            else self.refresh_flydsl_plan(attn_metadata.context_lens, create=True)
         )
         if decode_ubatch_slices:
             self.capture_ubatch_decode(
