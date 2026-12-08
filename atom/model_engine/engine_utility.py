@@ -294,155 +294,153 @@ class EngineUtilityHandler:
         while True:
             try:
                 cmd, args = utility_queue.get_nowait()
-                if (
-                    isinstance(args, dict)
-                    and args.get("dp_sync")
-                    and getattr(engine, "dp_group", None) is not None
-                ):
-                    # Held until every rank of the DP group holds it, then run by all in
-                    # the same round (`DPEngineCoreProc._sync_dp_state`). One at a time
-                    # (`CoreManager`), so a slot suffices: a command it still holds has
-                    # been given up by its caller. The id is the same on every engine.
-                    dp_id = int(args["request_id"][:15], 16) or 1
-                    if dp_id not in engine._dp_expired_ids:  # else a late copy: dropped
-                        engine._dp_slot = (dp_id, cmd, args)
-                    continue
-                change = kv_change(cmd, args)
-                refusal = self._sync_refusal(cmd, args) or self._prepare_engine(
-                    engine, cmd, change, args
-                )
-                if refusal is not None and not self._continues_weight_sync(cmd, args):
-                    # Nothing of it has been written: the engine stays as it was.
-                    self._refuse(cmd, args, refusal)
-                    continue
-                if cmd in WEIGHT_UPDATE_UTILITY_CMDS:
-                    starts_sync = not self._continues_weight_sync(cmd, args)
-                    fenced = engine._weight_sync_fenced
-                    # Local success is not global success: another DP engine
-                    # can still fail this bucket. Stay fenced until CoreManager
-                    # explicitly finishes a complete sync on every engine.
-                    self._awaiting_finish = None
-                    self._awaiting_finish_stream = None
-                    engine._weight_sync_fenced = True
-                    if args.get("sync_id") != self._sync_id:
-                        self._begin_weight_sync(args.get("sync_id"))
-                    if starts_sync:
-                        self._fenced_before_sync = fenced
-                        self._sync_wrote = False
-                    self._weight_sync_in_progress = True
-                if refusal is None:
-                    reply = self._execute_utility_command(cmd, args)
-                    if change is not None and not _wrote_nothing(reply):
-                        self._forget_cached_prefixes()
-                else:
-                    # Its sync wrote earlier buckets, so it fails as a sync.
-                    reply = self._refuse(cmd, args, refusal)
-                # Track sleep/wake transitions
-                if cmd == "release_memory":
-                    if "weights" in memory_tags(args):
-                        # Some ranks may already have released their weights
-                        # before a peer reports failure. Conservatively stop
-                        # serving until an all-rank resume succeeds.
-                        engine._is_rl_weights_offloaded = True
-                        if _weights_discarded(reply):
-                            # Resumed, they are allocated, not written: only a
-                            # sync that rewrites every parameter makes them
-                            # whole, and nothing serves before it.
-                            engine._rl_weights_inconsistent = True
-                            engine._weight_sync_fenced = True
-                        if isinstance(reply, dict) and reply.get("error"):
-                            logger.error(
-                                f"{self.label}: partial weight release; engine "
-                                f"stays idle until resume succeeds: {reply['error']}"
-                            )
-                        else:
-                            logger.info(f"{self.label}: engine entered sleep mode")
-                elif cmd == "resume_memory":
-                    if "weights" in memory_tags(args) and not (
-                        isinstance(reply, dict) and reply.get("error")
-                    ):
-                        engine._is_rl_weights_offloaded = False
-                        if engine._weight_sync_fenced:
-                            logger.warning(
-                                f"{self.label}: weights resumed, but serving "
-                                f"stays fenced until a complete sync succeeds"
-                            )
-                        else:
-                            logger.info(f"{self.label}: engine exited sleep mode")
-                elif cmd in WEIGHT_UPDATE_UTILITY_CMDS:
-                    failed = isinstance(reply, dict) and bool(reply.get("error"))
-                    self._sync_wrote = self._sync_wrote or not _wrote_nothing(reply)
-                    if failed:
-                        self._weight_sync_in_progress = False
-                        self._weight_sync_failure = self._weight_sync_failure or str(
-                            reply["error"]
-                        )
-                    if failed and not self._sync_wrote:
-                        # Every rank refused before writing: the engine holds
-                        # what it held, so DISCARD leaves it so too.
-                        engine._weight_sync_fenced = self._fenced_before_sync
-                        logger.error(
-                            f"{self.label}: weight sync refused before it wrote, "
-                            f"so the weights and the prefix cache are as they "
-                            f"were; what it preempted recomputes on them: "
-                            f"{reply['error']}"
-                        )
-                    elif failed:
-                        engine._rl_weights_inconsistent = True
-                        logger.error(
-                            f"{self.label}: weight update failed; serving stays "
-                            f"fenced until a complete sync succeeds: {reply['error']}"
-                        )
-                    elif completes_weight_sync(cmd, args):
-                        self._awaiting_finish = args.get("request_id")
-                        if cmd == RECEIVE_WEIGHTS_RDMA_CMD:
-                            self._awaiting_finish_stream = (
-                                args.get("group_name"),
-                                int(args.get("version")),
-                            )
-                elif cmd == DISCARD_WEIGHT_SYNC_CMD and not engine._weight_sync_fenced:
-                    # No update of it ran here (the fence goes up with the
-                    # first), so this engine still holds the committed weights.
-                    logger.info(
-                        f"{self.label}: discarded weight sync wrote nothing "
-                        f"here; serving is unchanged"
-                    )
-                elif cmd == DISCARD_WEIGHT_SYNC_CMD:
-                    self._weight_sync_in_progress = False
-                    self._awaiting_finish = None
-                    self._awaiting_finish_stream = None
-                    self._weight_sync_failure = self._weight_sync_failure or str(
-                        args.get("error") or args.get("failed_cmd") or "aborted"
-                    )
-                    engine._rl_weights_inconsistent = True
-                    engine._weight_sync_fenced = True
-                    logger.error(
-                        f"{self.label}: global weight sync aborted; serving stays "
-                        f"fenced until a complete sync succeeds"
-                    )
-                elif cmd == FINISH_WEIGHT_SYNC_CMD:
-                    if isinstance(reply, dict) and reply.get("error"):
-                        logger.error(
-                            f"{self.label}: weight sync not committed; serving "
-                            f"stays fenced: {reply['error']}"
-                        )
-                    else:
-                        self._weight_sync_in_progress = False
-                        self._weight_sync_failure = None
-                        self._awaiting_finish = None
-                        if self._awaiting_finish_stream is not None:
-                            group, version = self._awaiting_finish_stream
-                            self._committed_stream_versions[group] = version
-                            self._awaiting_finish_stream = None
-                        engine._rl_weights_inconsistent = False
-                        engine._weight_sync_fenced = False
-                        engine._is_rl_weights_offloaded = False
-                        logger.info(
-                            f"{self.label}: globally complete weight sync "
-                            f"committed; engine exited sleep mode"
-                        )
             except queue.Empty:
                 break
+            if engine.hold_group_command(cmd, args):
+                continue
+            self.dispatch_command(cmd, args, engine)
+
+    def dispatch_command(self, cmd: str, args, engine) -> None:
+        """Apply all per-command guards, execute *cmd*, and update engine state.
+
+        Used both for commands dequeued in `process_queue` and for held
+        group-synchronized commands once every DP rank agrees to run them.
+        """
+        self.engine = engine
+        change = kv_change(cmd, args)
+        refusal = self._sync_refusal(cmd, args) or self._prepare_engine(
+            engine, cmd, change, args
+        )
+        if refusal is not None and not self._continues_weight_sync(cmd, args):
+            # Nothing of it has been written: the engine stays as it was.
+            self._refuse(cmd, args, refusal)
+            return
+        if cmd in WEIGHT_UPDATE_UTILITY_CMDS:
+            starts_sync = not self._continues_weight_sync(cmd, args)
+            fenced = engine._weight_sync_fenced
+            # Local success is not global success: another DP engine
+            # can still fail this bucket. Stay fenced until CoreManager
+            # explicitly finishes a complete sync on every engine.
+            self._awaiting_finish = None
+            self._awaiting_finish_stream = None
+            engine._weight_sync_fenced = True
+            if args.get("sync_id") != self._sync_id:
+                self._begin_weight_sync(args.get("sync_id"))
+            if starts_sync:
+                self._fenced_before_sync = fenced
+                self._sync_wrote = False
+            self._weight_sync_in_progress = True
+        if refusal is None:
+            reply = self._execute_utility_command(cmd, args)
+            if change is not None and not _wrote_nothing(reply):
+                self._forget_cached_prefixes()
+        else:
+            # Its sync wrote earlier buckets, so it fails as a sync.
+            reply = self._refuse(cmd, args, refusal)
+        # Track sleep/wake transitions
+        if cmd == "release_memory":
+            if "weights" in memory_tags(args):
+                # Some ranks may already have released their weights
+                # before a peer reports failure. Conservatively stop
+                # serving until an all-rank resume succeeds.
+                engine._is_rl_weights_offloaded = True
+                if _weights_discarded(reply):
+                    # Resumed, they are allocated, not written: only a
+                    # sync that rewrites every parameter makes them
+                    # whole, and nothing serves before it.
+                    engine._rl_weights_inconsistent = True
+                    engine._weight_sync_fenced = True
+                if isinstance(reply, dict) and reply.get("error"):
+                    logger.error(
+                        f"{self.label}: partial weight release; engine "
+                        f"stays idle until resume succeeds: {reply['error']}"
+                    )
+                else:
+                    logger.info(f"{self.label}: engine entered sleep mode")
+        elif cmd == "resume_memory":
+            if "weights" in memory_tags(args) and not (
+                isinstance(reply, dict) and reply.get("error")
+            ):
+                engine._is_rl_weights_offloaded = False
+                if engine._weight_sync_fenced:
+                    logger.warning(
+                        f"{self.label}: weights resumed, but serving "
+                        f"stays fenced until a complete sync succeeds"
+                    )
+                else:
+                    logger.info(f"{self.label}: engine exited sleep mode")
+        elif cmd in WEIGHT_UPDATE_UTILITY_CMDS:
+            failed = isinstance(reply, dict) and bool(reply.get("error"))
+            self._sync_wrote = self._sync_wrote or not _wrote_nothing(reply)
+            if failed:
+                self._weight_sync_in_progress = False
+                self._weight_sync_failure = self._weight_sync_failure or str(
+                    reply["error"]
+                )
+            if failed and not self._sync_wrote:
+                # Every rank refused before writing: the engine holds
+                # what it held, so DISCARD leaves it so too.
+                engine._weight_sync_fenced = self._fenced_before_sync
+                logger.error(
+                    f"{self.label}: weight sync refused before it wrote, "
+                    f"so the weights and the prefix cache are as they "
+                    f"were; what it preempted recomputes on them: "
+                    f"{reply['error']}"
+                )
+            elif failed:
+                engine._rl_weights_inconsistent = True
+                logger.error(
+                    f"{self.label}: weight update failed; serving stays "
+                    f"fenced until a complete sync succeeds: {reply['error']}"
+                )
+            elif completes_weight_sync(cmd, args):
+                self._awaiting_finish = args.get("request_id")
+                if cmd == RECEIVE_WEIGHTS_RDMA_CMD:
+                    self._awaiting_finish_stream = (
+                        args.get("group_name"),
+                        int(args.get("version")),
+                    )
+        elif cmd == DISCARD_WEIGHT_SYNC_CMD and not engine._weight_sync_fenced:
+            # No update of it ran here (the fence goes up with the
+            # first), so this engine still holds the committed weights.
+            logger.info(
+                f"{self.label}: discarded weight sync wrote nothing "
+                f"here; serving is unchanged"
+            )
+        elif cmd == DISCARD_WEIGHT_SYNC_CMD:
+            self._weight_sync_in_progress = False
+            self._awaiting_finish = None
+            self._awaiting_finish_stream = None
+            self._weight_sync_failure = self._weight_sync_failure or str(
+                args.get("error") or args.get("failed_cmd") or "aborted"
+            )
+            engine._rl_weights_inconsistent = True
+            engine._weight_sync_fenced = True
+            logger.error(
+                f"{self.label}: global weight sync aborted; serving stays "
+                f"fenced until a complete sync succeeds"
+            )
+        elif cmd == FINISH_WEIGHT_SYNC_CMD:
+            if isinstance(reply, dict) and reply.get("error"):
+                logger.error(
+                    f"{self.label}: weight sync not committed; serving "
+                    f"stays fenced: {reply['error']}"
+                )
+            else:
+                self._weight_sync_in_progress = False
+                self._weight_sync_failure = None
+                self._awaiting_finish = None
+                if self._awaiting_finish_stream is not None:
+                    group, version = self._awaiting_finish_stream
+                    self._committed_stream_versions[group] = version
+                    self._awaiting_finish_stream = None
+                engine._rl_weights_inconsistent = False
+                engine._weight_sync_fenced = False
+                engine._is_rl_weights_offloaded = False
+                logger.info(
+                    f"{self.label}: globally complete weight sync "
+                    f"committed; engine exited sleep mode"
+                )
 
     def _continues_weight_sync(self, cmd: str, args) -> bool:
         """Whether *cmd* is a later bucket of the sync in progress."""

@@ -554,6 +554,14 @@ class EngineCore:
         waits meanwhile for what its runners do with other engines'."""
         time.sleep(HELD_POLL_S)
 
+    def hold_group_command(self, cmd: str, args: object) -> bool:
+        """Hold a group-synchronized utility command until every peer holds it.
+
+        Returns True when this engine takes ownership of *cmd* for later paired
+        execution; single-engine cores run every command immediately.
+        """
+        return False
+
     def prepare_weight_sync(self, deadline: float) -> None:
         """Get ready for a weight sync's first update, or raise.
 
@@ -1214,8 +1222,6 @@ class EngineCore:
 
 
 class DPEngineCoreProc(EngineCore):
-    _in_hold_round: bool = False
-
     def __init__(self, config: Config, input_address: str, output_address: str):
         # self.dp_group = config.parallel_config.dp_group
         self.dp_rank = config.parallel_config.data_parallel_rank
@@ -1236,7 +1242,6 @@ class DPEngineCoreProc(EngineCore):
         # recent commands the group found past their deadlines (late copies are dropped).
         self._dp_slot: tuple[int, str, dict] | None = None
         self._dp_expired_ids: deque[int] = deque(maxlen=64)
-        self._in_hold_round = False
 
     def _resolve_idle_when_blocked(self, config: Config) -> bool:
         """`ATOM_DP_IDLE_WHEN_BLOCKED`: whether this rank reports work to its DP
@@ -1287,16 +1292,30 @@ class DPEngineCoreProc(EngineCore):
         if dp_group := getattr(self, "dp_group", None):
             stateless_destroy_torch_distributed_process_group(dp_group)
 
+    def hold_group_command(self, cmd: str, args: object) -> bool:
+        if not (isinstance(args, dict) and args.get("dp_sync")):
+            return False
+        if self.dp_group is None:
+            return False
+        # Held until every rank of the DP group holds it, then run by all in
+        # the same round (`_sync_dp_state`). One at a time (`CoreManager`), so
+        # a slot suffices: a command it still holds has been given up by its
+        # caller. The id is the same on every engine.
+        try:
+            dp_id = int(args["request_id"][:15], 16) or 1
+            float(args["deadline"])
+        except (KeyError, TypeError, ValueError):
+            return False
+        if dp_id not in self._dp_expired_ids:  # else a late copy: dropped
+            self._dp_slot = (dp_id, cmd, args)
+        return True
+
     def hold_round(self) -> None:
         # A peer reads its utility command only after the state sync it is
-        # in, which waits for this rank's. Keep `_in_hold_round` set across
-        # the sync so this rank votes `lacks=1` and no peer in `busy_loop`
-        # starts a `dp_sync` command while this rank cannot execute it.
-        self._in_hold_round = True
-        try:
-            self._sync_dp_state(False, False, True)
-        finally:
-            self._in_hold_round = False
+        # in, which waits for this rank's. Pass `ready=False` so this rank
+        # votes `ready_id=0` and no peer in `busy_loop` starts a `dp_sync`
+        # command while this rank cannot execute it.
+        self._sync_dp_state(False, False, True, ready=False)
         super().hold_round()
 
     def busy_loop(self):
@@ -1369,11 +1388,14 @@ class DPEngineCoreProc(EngineCore):
                     if gate is not None:
                         gate.synced(global_has_unfinished, global_shutdown, global_held)
                     if command_due:
-                        # Every rank holds this command: all run it now, paired, held
-                        # or not, as a command that is not a KV change or a weight sync.
+                        # Every rank holds this command: all run it now through
+                        # the normal utility dispatch path, paired, held or not.
+                        # Continue so the next round re-votes with any state
+                        # change the command made.
                         _, cmd, args = self._dp_slot
                         self._dp_slot = None
-                        self.utility_handler._execute_utility_command(cmd, args)
+                        self.utility_handler.dispatch_command(cmd, args, self)
+                        continue
                 else:
                     # The last sync found unfinished work in the group: stay
                     # paired, including a dummy on ranks with no local work.
@@ -1501,6 +1523,8 @@ class DPEngineCoreProc(EngineCore):
         local_shutdown: bool = False,
         local_held: bool = False,
         local_hidden: bool = False,
+        *,
+        ready: bool = True,
     ) -> tuple[bool, bool, bool, bool]:
         """MAX-reduce this rank's flags over the DP group. `local_hidden`
         (ATOM_DP_IDLE_WHEN_BLOCKED: unfinished work the vote left out) is
@@ -1512,12 +1536,13 @@ class DPEngineCoreProc(EngineCore):
         too (a step hook reads it). Kept until the next sync.
 
         The held `dp_sync` command rides the same all-reduce as ``(ready_id, -ready_id,
-        expired)`` where ``ready_id`` is the command id if this rank holds it and is in
-        ``busy_loop``, else ``0``: it is due (the fourth result) when ``head > 0`` and
-        ``head == -neg_head``, i.e. every rank is ready with the same command. ``expired``
-        is the id of a command past its deadline on this rank's clock; the reduced value
-        is the group's verdict, read alike by every rank, so the command fails on all of
-        them and runs on none. Returns ``(unfinished, shutdown, held, command_due)``."""
+        expired)`` where ``ready_id`` is the command id if this rank holds it and
+        ``ready`` is True (False in ``hold_round``), else ``0``: it is due (the fourth
+        result) when ``head > 0`` and ``head == -neg_head``, i.e. every rank is ready
+        with the same command. ``expired`` is the id of a command past its deadline on
+        this rank's clock; the reduced value is the group's verdict, read alike by
+        every rank, so the command fails on all of them and runs on none. Returns
+        ``(unfinished, shutdown, held, command_due)``."""
         local_decoding = self.scheduler.has_running_decode()
         self._dp_group_hidden_work = local_hidden
         self.dp_group_decoding = local_decoding
@@ -1526,7 +1551,7 @@ class DPEngineCoreProc(EngineCore):
 
         slot = self._dp_slot
         dp_id = slot[0] if slot else 0
-        ready_id = 0 if (slot is None or self._in_hold_round) else dp_id
+        ready_id = dp_id if (slot is not None and ready) else 0
         try:
             state_tensor = torch.tensor(
                 [

@@ -817,6 +817,9 @@ class _Engine:
         self._weight_sync_fenced = False
         self._rl_weights_inconsistent = False
 
+    def hold_group_command(self, cmd, args):
+        return False
+
     def prepare_weight_sync(self, deadline):
         pass
 

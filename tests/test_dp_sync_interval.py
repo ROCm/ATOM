@@ -69,7 +69,13 @@ def _loop_methods(scope):
         for node in ast.parse(SOURCE.read_text(encoding="utf-8")).body
         if isinstance(node, ast.ClassDef) and node.name == "DPEngineCoreProc"
     )
-    names = {"busy_loop", "_validate_dp_sync_interval", "_sync_dp_state", "hold_round"}
+    names = {
+        "busy_loop",
+        "_validate_dp_sync_interval",
+        "_sync_dp_state",
+        "hold_round",
+        "hold_group_command",
+    }
     methods = [
         node
         for node in cls.body
@@ -107,7 +113,6 @@ def _run(
             _dp_group_hidden_work=False,
             _dp_slot=None,
             _dp_expired_ids=deque(maxlen=64),
-            _in_hold_round=False,
             skew=skew.get(rank, 0.0),
             output_queue=queue.Queue(),  # where a failed dp_sync command answers
             _shutting_down=False,
@@ -213,7 +218,7 @@ def _run(
         engine.utility_handler = SimpleNamespace(
             process_queue=process_queue,
             push_metrics=lambda: None,
-            _execute_utility_command=lambda cmd, args, e=engine: e.events.append(
+            dispatch_command=lambda cmd, args, _eng, e=engine: e.events.append(
                 ("dp_call", e.tick, args["request_id"])
             ),
         )
