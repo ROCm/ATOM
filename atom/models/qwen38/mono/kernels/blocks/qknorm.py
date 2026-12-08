@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026 ATOM Project Contributors
 """``QKNormRope``: per-head q / k RMSNorm (zero-centred ``1 + w``) and partial RoPE of a fused
 attention projection, with the step's K / V appended to Atom's token-major paged cache, for any
 ``AttnGeometry`` with head_dim 256 and a rotary_dim with a power-of-two lane partner
@@ -53,13 +54,13 @@ from atom.models.qwen38.mono.kernels.device.ops import (
     bf16_round,
     fp8_pack4,
     global_store,
+    lane_amax,
     ld_i32,
     row_sum_torch,
     rsqrt_rn,
     rsrc,
     traced,
     uniform,
-    wave_max,
     xshfl,
 )
 from atom.models.qwen38.mono.kernels.geometry import AttnGeometry
@@ -319,7 +320,7 @@ def _quant_atom(vals):
     am = fx.Float32(0.0)
     for x in vals:
         am = fx.max(am, fx.Float32(fmath.absf(x)))
-    am = fx.max(wave_max(am), fx.Float32(1.0e-12))
+    am = fx.max(lane_amax(am), fx.Float32(1.0e-12))
     inv = fx.Float32(448.0) / am
     s = am / fx.Float32(448.0)
     q = [fx.min(fx.max(x * inv, fx.Float32(-448.0)), fx.Float32(448.0)) for x in vals]

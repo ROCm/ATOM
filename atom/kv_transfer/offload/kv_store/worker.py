@@ -32,7 +32,10 @@ Completion protocol, per worker and operation:
 * A chunk the store already holds when a save reaches its window is neither
   read nor put: it is source-safe at once and counts as stored, so a save
   whose every chunk was held ends in a success like any other.
-* A load ends in exactly one of done or failed, all-or-nothing.
+* A load ends in exactly one of done or failed, all-or-nothing. Where PP
+  stages push (``stages_push_load_terminals``), that terminal goes to the PP
+  head's kv_status socket as it lands, or to this stage's poll when the head's
+  pipe is full; a load that raises still reports through the poll (``_guard``).
 * A slot returns to the pool only once no GPU or store access can still reach
   it. One a store transfer or a GPU copy may still reach is quarantined for
   good, and the pool's memory then outlives the worker (``pool.close``).
@@ -60,7 +63,15 @@ from typing import Any
 
 import torch
 
-from atom.kv_transfer.disaggregation.types import SaveOperationId, SaveSourceGroupId
+from atom.distributed.pp_transport import (
+    PPKVStatusPusher,
+    stages_push_load_terminals,
+)
+from atom.kv_transfer.disaggregation.types import (
+    KVConnectorOutput,
+    SaveOperationId,
+    SaveSourceGroupId,
+)
 from atom.kv_transfer.offload import atom_lmcache_staging
 from atom.kv_transfer.offload._block_gpu_connector import (
     _DEFAULT_GPU_STAGING_BYTES,
@@ -201,6 +212,8 @@ class KVStoreOffloadConnector(DenseOffloadConnector):
         self._gpu_connector: BlockGPUConnector | None = None
         self._namespace: str | None = None
         self._world = 1
+        # Where load terminals go instead of this stage's KV poll, if anywhere.
+        self._load_terminal_pusher: PPKVStatusPusher | None = None
         self._chunk_bytes = 0
         self._stats_lock = threading.Lock()
         # Whether one-run windows are copied in place; see `register_kv_caches`.
@@ -394,6 +407,10 @@ class KVStoreOffloadConnector(DenseOffloadConnector):
                 executor.shutdown(wait=False)
             drained = self._sender.close()
         super().close()
+        # The load threads are joined: no terminal is still on its way out.
+        pusher, self._load_terminal_pusher = self._load_terminal_pusher, None
+        if pusher is not None:
+            pusher.close()
         if not drained and not self._sender.close():
             logger.warning(
                 "%s: the save sender is still busy; resources stay open",
@@ -435,6 +452,7 @@ class KVStoreOffloadConnector(DenseOffloadConnector):
         rank, world = pp_aware_rank_and_world(self._config, _tp_group())
         self._rank = rank
         self._world = world
+        self._load_terminal_pusher = self._open_load_terminal_pusher()
         # Scheduler blocks, threaded from the model runner. MLA stores its KV
         # token-major, so the codec cannot infer the count from shape[0].
         # The dense codec reads kv_caches. M3 and V4.1 read the PAGE region map.
@@ -528,41 +546,53 @@ class KVStoreOffloadConnector(DenseOffloadConnector):
             received_at = time.monotonic()
             for req in metadata.requests:
                 if req.save_spec is not None:
-                    req._kv_store_dispatched_at = self._dispatch_time(req, received_at)
+                    req._kv_store_dispatched_at = self._dispatch_time(
+                        req.dispatched_at,
+                        req.dispatch_clock,
+                        received_at,
+                        f"req={req.req_id}",
+                    )
         super().start_load_kv(metadata)
 
-    def _dispatch_time(self, req: LMCacheReqMeta, received_at: float) -> float:
-        """When the scheduler dispatched ``req``, on this worker's monotonic clock.
+    def _dispatch_time(
+        self,
+        dispatched_at: float | None,
+        dispatch_clock: str | None,
+        received_at: float,
+        what: str,
+    ) -> float:
+        """When the scheduler dispatched ``what``, on this worker's monotonic clock.
 
         The scheduler stamps it on its CLOCK_MONOTONIC, the clock its reclaim
         deadline runs on. Every process of an engine runs on one host -- the PP
         stages pass metadata over ipc:// sockets, the TP workers their calls
         over shared memory -- where that is one clock, shared by all and moved
-        by no wall-clock step: a save's age read off it is the age the
+        by no wall-clock step: a transfer's age read off it is the age the
         scheduler counts, never less. A stamp from another clock has no age
-        this worker can read, and one counted too short would let the save
-        read blocks the scheduler already handed to other requests: the save
-        is placed a whole read window before its receipt, so it reads nothing.
-        A save without a stamp counts from its receipt. Both sides refuse to
+        this worker can read, and one counted too short would let the transfer
+        touch memory the scheduler already handed to other requests: it is
+        placed a whole read window before its receipt, so it starts nothing (a
+        save reads no block, a state load writes no slot). A transfer without
+        a stamp counts from its receipt. Both sides refuse to
         start where the kernel does not name the boot
         (`require_monotonic_clock_id`), so the clock here is always named.
         """
-        if req.dispatched_at is None:
+        if dispatched_at is None:
             return received_at
         clock = monotonic_clock_id()
-        if req.dispatch_clock != clock:
+        if dispatch_clock != clock:
             self._warn_rate_limited(
                 "save:foreign_clock",
-                "%s: req=%s was dispatched on another clock "
-                "(boot %s; this worker's is %s); its save reads nothing",
+                "%s: %s was dispatched on another clock "
+                "(boot %s; this worker's is %s); it starts nothing",
                 self.LABEL,
-                req.req_id,
-                req.dispatch_clock,
+                what,
+                dispatch_clock,
                 clock,
             )
             return received_at - self._source_read_window_s
         # On one clock a dispatch never comes after its receipt.
-        return min(float(req.dispatched_at), received_at)
+        return min(float(dispatched_at), received_at)
 
     def _source_read_deadline(self, req: LMCacheReqMeta) -> float | None:
         """When a save must stop starting GPU reads of its source blocks.
@@ -877,6 +907,37 @@ class KVStoreOffloadConnector(DenseOffloadConnector):
                 SaveSourceGroupId(operation, ((index * chunk, (index + 1) * chunk),))
             )
 
+    def _open_load_terminal_pusher(self) -> PPKVStatusPusher | None:
+        """A PUSH to the PP head's kv_status socket, where stages push (else None)."""
+        if not stages_push_load_terminals(self._config):
+            return None
+        pc = self._config.parallel_config
+        return PPKVStatusPusher(pc.pipeline_parallel_rank, pc.pp_kv_status_addr)
+
+    def _report_load_terminal(self, req: LMCacheReqMeta, ok: bool) -> None:
+        """A load's one terminal: pushed to the PP head when a pusher is open and
+        takes it, else kept for this stage's next KV poll (`get_finished`)."""
+        completion = self._load_completion_id(req)
+        with self._lock:
+            if not ok:
+                self._record_load_error_blocks(req)
+            pusher = self._load_terminal_pusher
+            if (
+                pusher is not None
+                and self._pushes_load_terminal(completion)
+                and pusher.try_send(
+                    KVConnectorOutput(finished_loading={completion})
+                    if ok
+                    else KVConnectorOutput(failed_loading={completion})
+                )
+            ):
+                return
+            (self._done_load if ok else self._failed_load).add(completion)
+
+    def _pushes_load_terminal(self, completion) -> bool:
+        """Whether this load's terminal may skip this stage's poll."""
+        return True
+
     def _do_load_req(self, req: LMCacheReqMeta) -> None:
         ls = req.load_spec
         assert ls is not None
@@ -885,8 +946,7 @@ class KVStoreOffloadConnector(DenseOffloadConnector):
         lmc = int(ls.lmcache_cached_tokens)
         t_total0 = time.perf_counter()
         if lmc <= hbm:
-            with self._lock:
-                self._done_load.add(self._load_completion_id(req))
+            self._report_load_terminal(req, ok=True)
             return
         chunk = self.chunk_size
         end_tokens = (
@@ -910,9 +970,7 @@ class KVStoreOffloadConnector(DenseOffloadConnector):
                 chunk,
                 problem,
             )
-            with self._lock:
-                self._failed_load.add(self._load_completion_id(req))
-                self._record_load_error_blocks(req)
+            self._report_load_terminal(req, ok=False)
             return
 
         pool, client, gpu_connector = self._registered()
@@ -1030,12 +1088,7 @@ class KVStoreOffloadConnector(DenseOffloadConnector):
             )
         self._maybe_log_store_stats()
         # Last, for the reason `_do_save_req` gives.
-        with self._lock:
-            if failure is None:
-                self._done_load.add(self._load_completion_id(req))
-            else:
-                self._failed_load.add(self._load_completion_id(req))
-                self._record_load_error_blocks(req)
+        self._report_load_terminal(req, ok=failure is None)
 
     # -- in-place copies ---------------------------------------------------
     def _in_place_stream(self) -> torch.cuda.Stream:

@@ -1,4 +1,6 @@
 # SPDX-License-Identifier: MIT
+# Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026 ATOM Project Contributors
 """Which backend `_kv_b_proj_gather` picks, and when it asks.
 
 Dispatch policy only -- no device. The FlyDSL gather serves one corner (gfx950,
@@ -18,9 +20,10 @@ from unittest.mock import Mock
 
 import pytest
 import torch
+from conftest import require_gpu_stack
 
-pytest.importorskip("triton", reason="attention_mla defines @triton.jit kernels")
-pytest.importorskip("aiter", reason="attention_mla imports the AITER runtime")
+# attention_mla defines @triton.jit kernels and binds AITER's at import
+require_gpu_stack(reason="attention_mla imports the AITER runtime")
 
 from atom.model_ops import attention_mla as mla
 
@@ -128,6 +131,7 @@ def _prefill_impl(**over):
     impl = _impl(
         use_flydsl_fp8_prefill_attn=True,
         _flydsl_fp8_mha_ok=None,
+        _prefill_k_cat_arch=False,
         num_heads=12,
         qk_nope_head_dim=128,
         qk_rope_head_dim=64,
@@ -143,6 +147,9 @@ def _prefill_impl(**over):
         "_prepare_prefill_k",
         "_drop_rope_pad",
         "_flash_attn_prefill",
+        "_new_token_kv",
+        "_quantize_new_tokens",
+        "_chunked_prefill_attention",
     ):
         setattr(impl, name, MethodType(getattr(mla.MLAAttention, name), impl))
     impl.__dict__.update(over)

@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026 ATOM Project Contributors
 
 """`csa_translate_pack` on a striped split's rank-major selection: reading the
 first `T` rows of the gathered slots through the split packs exactly what the
@@ -7,12 +8,9 @@ same rows in row order pack. Needs a GPU."""
 
 import pytest
 import torch
+from conftest import require_gpu_stack
 
-pytest.importorskip(
-    "atom.model_ops.indexer.rows",
-    reason="the indexer's rows import aiter at load",
-    exc_type=ImportError,
-)
+require_gpu_stack(reason="the indexer's rows and the V4 kernels import aiter at load")
 
 from atom.model_ops.indexer.rows import RowSplit
 from atom.model_ops.v4_kernels.csa_translate_pack import (

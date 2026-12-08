@@ -1,4 +1,6 @@
 # SPDX-License-Identifier: MIT
+# Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026 ATOM Project Contributors
 """FusedMoE's online re-quantization where the platform FP8 is E4M3FNUZ: an
 FP8 source's OCP E4M3 bytes are decoded as E4M3 before the dequant.
 """
@@ -6,11 +8,11 @@ FP8 source's OCP E4M3 bytes are decoded as E4M3 before the dequant.
 import importlib
 from types import SimpleNamespace
 
-import pytest
 import torch
+from conftest import require_gpu_stack
 from torch import nn
 
-aiter = pytest.importorskip("aiter")
+aiter = require_gpu_stack("aiter")
 QuantType, dtypes = aiter.QuantType, aiter.dtypes
 
 moe_mod = importlib.import_module("atom.model_ops.moe")
