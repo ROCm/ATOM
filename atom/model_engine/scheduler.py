@@ -6854,6 +6854,9 @@ class PrefillScheduler:
         )
         self.waiting: deque[Sequence] = deque()
         self.running: deque[Sequence] = deque()
+        # Drain is refused on P/D, so this stays False; defined here so
+        # `EngineUtilityHandler._drain_refusal` can read it on any scheduler.
+        self.admission_closed: bool = False
         # spec decode not used on prefill side
         self.use_spec = False
         self.mtp_k = 0
