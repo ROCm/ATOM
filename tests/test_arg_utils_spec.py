@@ -350,6 +350,20 @@ class TestKVOffloadEnv:
             },
         }
 
+    def test_extra_config_expansion_keeps_quotes_and_backslashes(self, monkeypatch):
+        # Expanded after parsing: a quote cannot break the JSON and a backslash stays
+        # literal instead of becoming a JSON escape.
+        monkeypatch.setenv("ATOM_KV_OFFLOAD", "lmcache")
+        monkeypatch.setenv("LZ_DIR", 'C:\\tmp\\new "dir"')
+        monkeypatch.setenv(
+            "ATOM_KV_OFFLOAD_EXTRA_CONFIG",
+            '{"lmcache.local_disk": "${LZ_DIR}", "n": 3, "l": ["$LZ_DIR"]}',
+        )
+        extra = self._kv()["kv_connector_extra_config"]
+        assert extra["lmcache.local_disk"] == 'C:\\tmp\\new "dir"'
+        assert extra["l"] == ['C:\\tmp\\new "dir"']
+        assert extra["n"] == 3
+
     def test_extra_config_expands_env_vars(self, monkeypatch):
         monkeypatch.setenv("ATOM_KV_OFFLOAD", "mooncake_store")
         monkeypatch.setenv("HEAD_NODE_IP", "10.0.0.7")
