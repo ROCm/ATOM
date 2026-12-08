@@ -388,6 +388,7 @@ def _ratio_filter_byte_pick_kernel(
 def _ratio_filter_floor_kernel(
     logits_ptr,  # raw target logits
     logits_rows_ptr,  # [num_tokens] or None when already gathered
+    tile_maxima_ptr,  # [n_tiles, num_tokens] raw maxima, for the weighted floor
     cu_num_draft_tokens_ptr,  # [batch_size]
     temperatures_ptr,  # [batch_size] fp32, pre-clamped
     top_k_ptr,
@@ -476,33 +477,41 @@ def _ratio_filter_floor_kernel(
             logits_ptr, logits_rows_ptr, row, logits_row_stride
         )
         for tile in range(split * tiles_per_split, tile_end):
-            offs = tile * BLOCK_V + tl.arange(0, BLOCK_V)
-            vmask = offs < vocab_size
-            x = tl.load(
-                logits_row + offs,
-                mask=vmask,
-                other=float("-inf"),
-            ).to(tl.float32)
-            key = _logit_key(x, KEY_BITS)
-            if PREFIX == _PREFIX_ZERO:
-                counts += tl.histogram(
-                    (key >> (KEY_BITS - LAST_BITS)).to(tl.int32), LAST_BINS, mask=vmask
+            can_match = True
+            if tile_maxima_ptr is not None:
+                # Weighted passes already account for all mass above the prefix.
+                # A tile below it contributes no counts. A NaN bound is unknown.
+                tile_max = tl.load(tile_maxima_ptr + tile * num_tokens + row)
+                upper_prefix = _logit_key(tile_max, KEY_BITS) >> LAST_BITS
+                can_match = (upper_prefix >= prefix) | ~(tile_max >= -float("inf"))
+            if can_match:
+                offs = tile * BLOCK_V + tl.arange(0, BLOCK_V)
+                vmask = offs < vocab_size
+                x = tl.load(logits_row + offs, vmask, other=float("-inf")).to(
+                    tl.float32
                 )
-            else:
-                under = vmask & ((key >> LAST_BITS) == prefix)
-                counts += tl.histogram(
-                    (key & (LAST_BINS - 1)).to(tl.int32), LAST_BINS, mask=under
-                )
-            if (not WEIGHED) and (PREFIX != _PREFIX_ZERO):
-                above = vmask & ((key >> LAST_BITS) > prefix)
-                mass = 0.0
-                if tl.max(above.to(tl.int32), axis=0) > 0:
-                    x = tl.where(x >= float("-inf"), x, float("-inf"))
-                    mass = tl.sum(
-                        tl.where(above, tl.exp(x / temp - row_max) * inv_z, 0.0),
-                        axis=0,
+                key = _logit_key(x, KEY_BITS)
+                if PREFIX == _PREFIX_ZERO:
+                    counts += tl.histogram(
+                        (key >> (KEY_BITS - LAST_BITS)).to(tl.int32),
+                        LAST_BINS,
+                        mask=vmask,
                     )
-                tl.store(floor_mass_ptr + tile * num_tokens + row, mass)
+                else:
+                    under = vmask & ((key >> LAST_BITS) == prefix)
+                    counts += tl.histogram(
+                        (key & (LAST_BINS - 1)).to(tl.int32), LAST_BINS, mask=under
+                    )
+                if (not WEIGHED) and (PREFIX != _PREFIX_ZERO):
+                    above = vmask & ((key >> LAST_BITS) > prefix)
+                    mass = 0.0
+                    if tl.max(above.to(tl.int32), axis=0) > 0:
+                        x = tl.where(x >= float("-inf"), x, float("-inf"))
+                        mass = tl.sum(
+                            tl.where(above, tl.exp(x / temp - row_max) * inv_z, 0.0),
+                            axis=0,
+                        )
+                    tl.store(floor_mass_ptr + tile * num_tokens + row, mass)
         tl.store(
             floor_counts_ptr
             + (row * tl.num_programs(1) + split).to(tl.int64) * LAST_BINS
@@ -629,6 +638,7 @@ def descend_floor(
     parts: tuple[torch.Tensor, ...],
     counted: int,
     logits_rows: torch.Tensor | None = None,
+    tile_maxima: torch.Tensor | None = None,
 ) -> None:
     """Each descended row's floor and renormalized ``row_inv_z``, in ``rows =
     (row_max, row_inv_z, row_floor)``, through ``parts = (filter_f32,
@@ -703,6 +713,7 @@ def descend_floor(
         _ratio_filter_floor_kernel[(num_tokens, splits)](
             target_logits,
             logits_rows,
+            tile_maxima if weigh else None,
             cu_num_draft_tokens,
             temperatures,
             *request_filter,

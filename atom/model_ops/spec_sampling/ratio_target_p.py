@@ -16,6 +16,7 @@ import triton.language as tl
 from atom.model_ops.sampler import SAMPLER_EPS
 from atom.model_ops.spec_sampling.sampling_filter import (
     _BATCH_COUNTS,
+    _FILTER_BLOCK_V,
     _FILTER_COUNT_GROUPS,
     _FILTER_COUNT_MAX_K,
     FilterScratch,
@@ -167,6 +168,7 @@ def filter_floor(
     runs: tuple[torch.Tensor, torch.Tensor] | None,
     stats_block_v: int,
     logits_rows: torch.Tensor | None = None,
+    tile_maxima: torch.Tensor | None = None,
 ) -> None:
     """Each filtered draft row's floor, and its p's normalizer renormalized
     over the survivors.
@@ -198,6 +200,7 @@ def filter_floor(
             (work.filter_f32, work.floor_mass, work.filter_i32, work.floor_counts),
             _FILTER_COUNT_MAX_K if filters.counts else 0,
             logits_rows,
+            tile_maxima if stats_block_v == _FILTER_BLOCK_V else None,
         )
 
 
@@ -284,5 +287,6 @@ def _ratio_target_p(
         runs,
         _RATIO_BLOCK_V,
         logits_rows,
+        work.part_amax_val,
     )
     return True
