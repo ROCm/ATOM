@@ -332,6 +332,7 @@ def test_dp_sync_rejects_rank_subset_weight_updates_and_kv_changes():
     mgr = CoreManager.__new__(CoreManager)
     mgr.label = "mgr"
     mgr._weight_sync_context = SimpleNamespace(active=False)
+    mgr._drain_lock = threading.Lock()
     mgr._dp_sync_lock = threading.Lock()
 
     with pytest.raises(ValueError, match="_ranks"):
@@ -356,6 +357,7 @@ def test_dp_sync_lock_wait_honors_caller_timeout():
     mgr = CoreManager.__new__(CoreManager)
     mgr.label = "mgr"
     mgr._weight_sync_context = SimpleNamespace(active=False)
+    mgr._drain_lock = threading.Lock()
     mgr._dp_sync_lock = threading.Lock()
     mgr._dp_sync_lock.acquire()
     try:
