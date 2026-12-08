@@ -24,6 +24,7 @@ from atom.model_ops.base_attention import (
     reject_per_token_scales_on_unified,
     run_pa_decode,
     run_pa_fwd_asm,
+    window_left,
 )
 from atom.model_ops.minimax_m3.geometry import SPARSE_BLOCK_SIZE
 from atom.utils import envs
@@ -692,9 +693,8 @@ class PagedAttentionImpl(nn.Module):
         else:
             o = torch.empty_like(q)
 
-        sliding_window = (
-            (self.sliding_window - 1, 0) if self.sliding_window > 0 else (-1, -1)
-        )
+        left = window_left(self.sliding_window)
+        sliding_window = (left, 0) if left >= 0 else (-1, -1)
         unified_attention(
             q,
             k_cache,
@@ -994,9 +994,8 @@ class PagedAttentionImpl(nn.Module):
             )
             return o if o.dtype == output_dtype else o.to(output_dtype)
 
-        sliding_window = (
-            (self.sliding_window, 0, 0) if self.sliding_window > 0 else (-1, -1, 0)
-        )
+        left = window_left(self.sliding_window)
+        sliding_window = (left, 0, 0) if left >= 0 else (-1, -1, 0)
         o = aiter.flash_attn_varlen_func(
             q,
             k,
@@ -1038,9 +1037,8 @@ class PagedAttentionImpl(nn.Module):
         else:
             o = torch.empty_like(q)
 
-        sliding_window = (
-            (self.sliding_window - 1, 0) if self.sliding_window > 0 else (-1, -1)
-        )
+        left = window_left(self.sliding_window)
+        sliding_window = (left, 0) if left >= 0 else (-1, -1)
 
         # `block_tables` is always populated by TritonMHAMetadataBuilder.
         # For pure prefill (no cached tokens) it is, by default, the fake table
@@ -1079,6 +1077,11 @@ class PagedAttentionImpl(nn.Module):
         # at 0 -- hence is_prefill False, which is the branch this method is
         # reached from. Every is_prefill batch sets the two counts equal.
         n_seqs = fwd_ctx.context.scheduled_bs
+        if n_seqs == 0:
+            # An idle DP rank's dummy step: no sequence to attend over. With
+            # zero sequences, aiter's gfx1250 split-rebalance reduce reads
+            # seq_lens[-1].
+            return o.zero_()
         unified_attention(
             q,
             k_for_attn,
@@ -1273,6 +1276,11 @@ class SparseMHAPagedAttentionImpl(PagedAttentionImpl):
     """
 
     is_indexed_sparse_attention = True
+    # MiniMax-M3: the model's ``_attn_qout`` turns this on for a layer whose
+    # o_proj takes the attention's MXFP8 codes (``attn_qout.oproj_input``); each NVFP4
+    # decode call then parks ``(codes, scales, rows)`` in ``oproj_input_result``.
+    writes_oproj_input = False
+    oproj_input_result = None
 
     @staticmethod
     def qkv_fields(
@@ -2106,6 +2114,33 @@ class SparseMHAPagedAttentionImpl(PagedAttentionImpl):
             **self._select_page_kwargs,
         )
 
+    def _qout_buffers(self, q, rows: int):
+        """(codes, scales) byte buffers for the attention to write o_proj's MXFP8 input into, parked in
+        ``oproj_input_result`` for the layer's o_proj (``attn_qout.oproj_input``); None keeps the bf16 output.
+        Only when every row of q is a metadata row (no pad rows), at the decode rows where the hand-off is
+        faster (``attn_qout.ROWS``): a captured graph has one row count, so its choice is fixed.
+        """
+        self.oproj_input_result = None
+        if not self.writes_oproj_input or rows != q.shape[0]:
+            return None
+        from atom.model_ops.minimax_m3 import attn_qout
+
+        if not attn_qout.ROWS[0] <= rows <= attn_qout.ROWS[1]:
+            return None
+
+        codes = torch.empty(
+            (rows, q.shape[1] * q.shape[2]), dtype=torch.uint8, device=q.device
+        )
+        scales = torch.empty(
+            (rows, q.shape[1] * q.shape[2] // 32), dtype=torch.uint8, device=q.device
+        )
+        self.oproj_input_result = (
+            codes.view(attn_qout.FP8_DTYPE),
+            scales.view(torch.float8_e8m0fnu),
+            rows,
+        )
+        return codes, scales
+
     def _fused_index_select(self, rows: int, sparse_metadata) -> bool:
         """Whether this decode step lets the NVFP4 attention select the top-16 itself:
         an NVFP4 KV cache with a one-GPU NVFP4 index and a non-empty context, at a row
@@ -2164,17 +2199,20 @@ class SparseMHAPagedAttentionImpl(PagedAttentionImpl):
         assert rows <= q.shape[0], (rows, q.shape)
         cached_topk = self._load_cached_topk(sparse_metadata, topk_key)
         fused_scores = None
+        fused_select = False
         if cached_topk is None:
             if index_q is None:
                 raise RuntimeError("MiniMax-M3 index cache miss on a skip-index layer")
             index_q = index_q[:rows]
             if self._fused_index_select(rows, sparse_metadata):
-                # scorer only: the attention below selects the top-16 itself
+                # scorer only: the attention below selects the top-16 itself,
+                # unless aiter's fused four-GPU scorer + top-16 takes the step
                 from atom.model_ops.minimax_m3.index_topk import (
                     minimax_m3_index_score_decode,
+                    minimax_m3_index_split4_topk_decode,
                 )
 
-                fused_scores = minimax_m3_index_score_decode(
+                index_args = (
                     index_q,
                     self.index_cache,
                     decode_md.block_table,
@@ -2190,6 +2228,14 @@ class SparseMHAPagedAttentionImpl(PagedAttentionImpl):
                     dtype=torch.int32,
                     device=index_q.device,
                 )
+                if not (
+                    self.topk == 16
+                    and minimax_m3_index_split4_topk_decode(
+                        *index_args, topk_idx, self.init_blocks, self.local_blocks
+                    )
+                ):
+                    fused_scores = minimax_m3_index_score_decode(*index_args)
+                fused_select = True
                 sparse_bt = sparse_ctx = None
             elif self.indexer_cp_group is not None:
                 selected = self._cp_index_topk_decode(
@@ -2219,7 +2265,7 @@ class SparseMHAPagedAttentionImpl(PagedAttentionImpl):
                     index_scorer=self._index_scorer(sparse_metadata),
                     **self._select_page_kwargs,
                 )
-            if fused_scores is None:
+            if not fused_select:
                 topk_idx, sparse_bt, sparse_ctx = self._selection_triple(selected)
             self._store_cached_topk(
                 sparse_metadata, topk_key, (topk_idx, sparse_bt, sparse_ctx)
@@ -2264,6 +2310,9 @@ class SparseMHAPagedAttentionImpl(PagedAttentionImpl):
                         "local_blocks": self.local_blocks,
                     }
                 )
+                qout = self._qout_buffers(q, rows)
+                if qout is not None:
+                    fused_kw["quant_out"] = qout
                 self._sparse_pa_nvfp4_decode(
                     q[:rows],
                     k_cache,
@@ -2271,7 +2320,7 @@ class SparseMHAPagedAttentionImpl(PagedAttentionImpl):
                     decode_md.block_table,
                     decode_md.seq_lens,
                     self.scale,
-                    out=output[:rows],
+                    out=output[:rows] if qout is None else None,
                     k_scale=self.nvfp4_k_scale,
                     v_scale=self.nvfp4_v_scale,
                     query_len=max_query_len,

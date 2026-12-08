@@ -19,8 +19,8 @@ from atom.mono.runtime.consensus import MonoUnsupported
 @dataclass(frozen=True)
 class K1Constants:
     """A KDA layer's K1 build constants (``weights.KdaLayer``): its AttnRes
-    block sources, the block it writes (-1: none), its norms' epsilons and
-    the gate's lower bound."""
+    block sources, the block it writes (-1: none), its norms' epsilons, the
+    gate's lower bound and whether in_proj / f_b are FP8 (``w8``)."""
 
     layer_id: int
     nblocks: int
@@ -29,19 +29,21 @@ class K1Constants:
     out_eps: float
     onorm_eps: float
     lower_bound: float
+    w8: bool
 
 
 @dataclass(frozen=True)
 class K2Constants:
     """A layer's K2 build constants (``weights.MoeLayer``): the MLP seam's
-    block sources (its own block too where the layer writes one) and its
-    norms' epsilons."""
+    block sources (its own block too where the layer writes one), its norms'
+    epsilons and whether o_proj / the shared experts are FP8 (``w8``)."""
 
     layer_id: int
     nblocks: int
     eps: float
     out_eps: float
     ln_eps: float
+    w8: bool
 
 
 def k1_constants(plans) -> tuple[K1Constants, ...]:
@@ -56,6 +58,7 @@ def k1_constants(plans) -> tuple[K1Constants, ...]:
             out_eps=p.kda.seam.out_eps,
             onorm_eps=p.kda.onorm_eps,
             lower_bound=p.kda.lower_bound,
+            w8=p.kda.w_in_s is not None,
         )
         for p in plans
         if p.mono
@@ -71,6 +74,7 @@ def k2_constants(plans) -> tuple[K2Constants, ...]:
             eps=p.moe.seam.eps,
             out_eps=p.moe.seam.out_eps,
             ln_eps=p.moe.ln_eps,
+            w8=p.moe.w_o_s is not None,
         )
         for p in plans
         if p.moe is not None
@@ -117,6 +121,7 @@ class K3Plan:
                 lower_bound=c.lower_bound,
                 write_idx=c.write_idx,
                 state16=self.state16,
+                w8=c.w8,
                 replay_cap=self.replay_cap,
                 replay_window=self.replay_window,
                 **k1.gemv_staging(rows),
@@ -141,6 +146,7 @@ class K3Plan:
                 eps=c.eps,
                 out_eps=c.out_eps,
                 ln_eps=c.ln_eps,
+                w8=c.w8,
                 diag=self.diag,
             )
             for c in self.k2_layers

@@ -60,11 +60,14 @@ class MlaKvPool:
         index_head_dim: int = 0,
         index_fp4: bool = False,
         index_layout: str = PRESHUFFLE,
+        cache_fields: list[EntryField] | None = None,
     ):
         self.layers = layers
         self.block_size = block_size
         self.entry_dim = entry_dim
-        self.cache_fields = [
+        # A KV format other than the packed latent row (the builder's
+        # `kv_format`) declares its own fields.
+        self.cache_fields = cache_fields or [
             EntryField("kv", layers, (block_size, entry_dim), kv_dtype)
         ]
         self.index_fields: list[EntryField] = []
@@ -118,7 +121,9 @@ class MlaKvPool:
         self._views = {}
 
     def layer(self, name: str, layer: int) -> torch.Tensor:
-        """One layer's slice of a field, `[blocks, rows_per_block, dim]`.
+        """One layer's slice of a field, `[blocks, *shape]` as the field
+        declares it: `[blocks, rows_per_block, dim]` for the packed latent row,
+        `[blocks, bytes]` for a format's byte planes.
 
         Left at that shape rather than the one the kernels bind: MLA addresses
         its cache by row, and how many rows a block holds is the backend's
@@ -126,6 +131,10 @@ class MlaKvPool:
         reshape is a view.
         """
         return self._views[name][layer]
+
+    def field(self, name: str) -> torch.Tensor:
+        """Every layer of a field, `[layers, blocks, *shape]`."""
+        return self._views[name]
 
     def region_tensors(self) -> list[tuple[str, torch.Tensor]]:
         """One `(role, tensor)` per (field, layer), in declared field order.
