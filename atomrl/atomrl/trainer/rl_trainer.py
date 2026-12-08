@@ -735,7 +735,7 @@ class RLTrainer:
 
     def _check_mori_pull_weight_sync(self) -> None:
         """Fail before the replicas launch if ``mori_pull`` can't serve this run."""
-        from atomrl.transfer.weight_sync_bridge import require_weight_sync
+        from atomrl.transfer.mori_pull_sync import require_weight_sync
 
         require_weight_sync()
         backend = str(getattr(self.config.policy, "training_backend", "")).lower()
@@ -746,15 +746,15 @@ class RLTrainer:
             )
 
     def _init_mori_pull_weight_sync(self, mgr, engine_kwargs: dict) -> None:
-        """Register trainer sources and vLLM sinks through ``atomrl.weight_sync``."""
+        """Register trainer sources and vLLM sinks through ``atomrl.mori_pull``."""
         import asyncio
 
-        from atomrl.transfer.weight_sync_bridge import (
+        from atomrl.mori_pull.session import Session, resolve_plan
+        from atomrl.transfer.mori_pull_sync import (
             AtomRLDispatcher,
             megatron_engine_config_from_config,
             rollout_prepare_from_config,
         )
-        from atomrl.weight_sync.session import Session, resolve_plan
 
         cfg = self.config.weight_sync.mori_pull
         plan_path = resolve_plan(

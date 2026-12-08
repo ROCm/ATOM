@@ -1721,10 +1721,10 @@ class AtomActorWorker(BaseWorker):
 
     def weight_sync_call(self, fn: str, kw: dict | None = None) -> Any:
         """Trainer-rank target of ``weight_sync.backend=mori_pull``."""
-        from atomrl.weight_sync import runtime
+        from atomrl.mori_pull import runtime
 
         def side():
-            from atomrl.weight_sync.adapters.trainers.megatron.adapter import (
+            from atomrl.mori_pull.adapters.trainers.megatron.adapter import (
                 MegatronChunksSide,
             )
 

@@ -882,7 +882,7 @@ class MoriPullWeightSyncConfig:
 
     # plan.pt, or "auto": built at startup and cached under plan_cache_dir.
     plan: str = "auto"
-    plan_cache_dir: str = "~/.cache/atomrl/weight_sync/plans"
+    plan_cache_dir: str = "~/.cache/atomrl/mori_pull/plans"
     window: int = 0  # XGMI rounds in flight per rollout rank; <= 0 = no cap
     num_streams: int = 64
     strided: bool = True
