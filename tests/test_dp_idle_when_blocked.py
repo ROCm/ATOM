@@ -650,7 +650,7 @@ def test_sync_reduces_hidden_work_with_the_vote(monkeypatch):
     p._shutting_down = False
     p.dp_group = object()  # a real group: the flags go through all_reduce
     p.scheduler = SimpleNamespace(has_running_decode=lambda: False)
-    p._dp_slot = None  # no dp_sync command: this rank lacks one
+    p._dp_slot = None  # no dp_sync command: ready_id = 0
     sent = []
 
     def all_reduce(tensor, op=None, group=None):
@@ -659,7 +659,7 @@ def test_sync_reduces_hidden_work_with_the_vote(monkeypatch):
 
     monkeypatch.setattr(torch.distributed, "all_reduce", all_reduce)
     assert p._sync_dp_state(False, True, False) == (False, True, False, False)
-    assert sent == [[0, 1, 0, 0, 0, 1, 0, 0, 0]]
+    assert sent == [[0, 1, 0, 0, 0, 0, 0, 0]]
     assert p._dp_group_hidden_work is True
     assert p._sync_dp_state(True, False, False, local_hidden=True) == (
         True,
