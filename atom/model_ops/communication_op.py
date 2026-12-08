@@ -120,6 +120,10 @@ def tensor_model_parallel_fused_allreduce_rmsnorm_quant(
     passed on only when set, as ``quant_dtype``."""
     from aiter.dist.parallel_state import get_tp_group
 
+    if shuffle and quant_dtype is None:
+        raise ValueError(
+            "fused AR + RMSNorm quant: shuffle needs the MXFP8 quant_dtype"
+        )
     if (
         quant_dtype is None
         and quant_type in ("per_token", "per_group")

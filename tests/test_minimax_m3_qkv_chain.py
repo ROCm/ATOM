@@ -267,10 +267,18 @@ def test_post_load_prepares_and_warms_only_a_preshuffled_eligible_layer(
     layer.qkv_proj.weight.is_shuffled = shuffled
     warmed = []
     monkeypatch.setattr(m.qkv_chain, "chain_weight_scale", lambda s: "chain-scale")
-    monkeypatch.setattr(m.qkv_chain, "warm", lambda w, s: warmed.append((w, s)))
+    monkeypatch.setattr(
+        m.qkv_chain,
+        "warm",
+        lambda w, s, shuffled=False: warmed.append((w, s, shuffled)),
+    )
     layer.post_load()
     assert layer.qkv_chain is want
-    assert warmed == ([(layer.qkv_proj.weight, "chain-scale")] if want else [])
+    assert warmed == (
+        [(layer.qkv_proj.weight, "chain-scale", layer.qkv_chain_shuffled_input)]
+        if want
+        else []
+    )
     # the route each layer's forward calls: qkv_front only where the chain is on
     want_route = layer.qkv_front if want else layer.qkv_proj.__call__
     assert layer.project_qkv == want_route
@@ -661,7 +669,13 @@ def test_rope_cache_chain_refuses_codes_of_another_row_count(m):
     impl = _chain_impl(m)
     codes = m.sparse_attn.QkvChainCodes(torch.zeros(4, 8), "s", "w", "ws")
     q = torch.zeros(3, 8)
-    with pytest.raises(RuntimeError, match="parked codes for 4 rows"):
+    with pytest.raises(RuntimeError, match="parked row codes for 4 rows"):
+        impl.rope_cache_chain(q, q, q, codes, None, SimpleNamespace())
+    # shuffled: exactly the 16-row padded count, not merely enough rows
+    codes = m.sparse_attn.QkvChainCodes(torch.zeros(32, 8), "s", "w", "ws", "shuffled")
+    with pytest.raises(
+        RuntimeError, match="shuffled codes for 32 rows, attention needs 16"
+    ):
         impl.rope_cache_chain(q, q, q, codes, None, SimpleNamespace())
 
 
@@ -683,6 +697,42 @@ def test_warm_runs_every_served_row_count_once_per_device(monkeypatch, m):
     assert rows == list(range(1, 129))  # every tier, 121-128 included
     qc.warm(w, None)
     assert len(rows) == 128
+
+
+def test_warm_with_the_shuffled_input_also_builds_each_padded_shuffled_kernel(
+    monkeypatch, m
+):
+    """aiter compiles one shuffled-activation kernel per ceil16(m): warm builds
+    each one ``shuffled_rows`` reaches (17-64 -> 32, 48, 64), with codes padded
+    to 16 rows and scales to 32, so a graph capture compiles none."""
+    qc = m.qkv_chain
+    calls = []
+    monkeypatch.setattr(qc, "COOP_ROWS", (1, 64))
+    monkeypatch.setattr(qc, "SPLIT_ROWS", (65, 128))
+    monkeypatch.setattr(qc, "K", 64)
+    monkeypatch.setattr(qc, "chain_supported", lambda r: 1 <= r <= 128)
+    monkeypatch.setattr(qc, "shuffled_rows", lambda r: 17 <= r <= 64)
+    monkeypatch.setattr(
+        qc,
+        "quant_activation",
+        lambda x: (torch.zeros(x.shape[0], 64), torch.zeros(x.shape[0], 2)),
+    )
+    monkeypatch.setattr(
+        qc,
+        "qkv_chain_insert",
+        lambda *a, **k: calls.append(
+            (a[4], k.get("activation_layout", "row"), a[0].shape[0], a[1].shape[0])
+        ),
+    )
+    monkeypatch.setattr(torch.cuda, "synchronize", lambda *a: None)
+    monkeypatch.setattr(qc, "_warmed", set())
+    qc.warm(torch.zeros(2, 2), None, shuffled=True)
+    assert [c[0] for c in calls if c[1] == "row"] == list(range(1, 129))
+    assert [c for c in calls if c[1] == "shuffled"] == [
+        (32, "shuffled", 32, 32),
+        (48, "shuffled", 48, 64),
+        (64, "shuffled", 64, 64),
+    ]
 
 
 # ---- the preshuffled activation from the input AR (`takes_shuffled_input`) ----

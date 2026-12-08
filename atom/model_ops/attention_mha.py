@@ -1642,11 +1642,12 @@ class SparseMHAPagedAttentionImpl(PagedAttentionImpl):
         from atom.models.minimax_m3.model import _minimax_m3_cos_sin_cache
 
         num_tokens = q.shape[0]
-        # a shuffled operand carries its padding rows (aiter checks the padded counts)
-        if codes.codes.shape[0] != num_tokens and codes.layout == "row":
+        # a shuffled operand carries its padding rows: the 16-row padded count
+        code_rows = num_tokens if codes.layout == "row" else -(-num_tokens // 16) * 16
+        if codes.codes.shape[0] != code_rows:
             raise RuntimeError(
-                f"qkv chain: parked codes for {codes.codes.shape[0]} rows, "
-                f"attention has {num_tokens}"
+                f"qkv chain: parked {codes.layout} codes for "
+                f"{codes.codes.shape[0]} rows, attention needs {code_rows}"
             )
         layer = fwd_ctx.kv_cache_data[f"layer_{self.layer_num}"]
         k_cache = layer.k_cache

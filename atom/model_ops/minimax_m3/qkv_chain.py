@@ -124,9 +124,14 @@ def chain_weight_scale(weight_scale: torch.Tensor) -> torch.Tensor:
 _warmed: set[torch.device] = set()
 
 
-def warm(weight: torch.Tensor, chain_scale: torch.Tensor) -> None:
+def warm(
+    weight: torch.Tensor, chain_scale: torch.Tensor, shuffled: bool = False
+) -> None:
     """Eager calls at load, once per device: compile every row count ``qkv_chain_insert`` serves, so no kernel is
-    built mid-serving or inside a graph capture. Every slot is -1: no page is written.
+    built mid-serving or inside a graph capture. Every slot is -1: no page is written. ``shuffled``: the input AR
+    writes the activation preshuffled (`fused_ar_mxfp8_shuffled_served`), so also compile the shuffled-activation
+    kernel of every 16-row padded count ``shuffled_rows`` takes (aiter builds one per padded count and layout; the
+    eager warm-up step never takes that layout, only a graph capture does).
     """
     dev = weight.device
     if dev in _warmed:
@@ -136,12 +141,28 @@ def warm(weight: torch.Tensor, chain_scale: torch.Tensor) -> None:
     kv = torch.zeros((1, 2, 128, 72), dtype=torch.uint8, device=dev)
     idx = torch.zeros((1, 128, 72), dtype=torch.uint8, device=dev)
     one = torch.ones(1, dtype=torch.float32, device=dev)
-    for m in range(COOP_ROWS[0], SPLIT_ROWS[1] + 1):
-        if not chain_supported(m):
-            continue
-        codes, scales = quant_activation(
-            torch.zeros((m, K), dtype=torch.bfloat16, device=dev)
-        )
+    runs = [
+        (m, "row") for m in range(COOP_ROWS[0], SPLIT_ROWS[1] + 1) if chain_supported(m)
+    ]
+    if shuffled:
+        # one call per padded count: aiter keys the kernel on ceil16(m)
+        runs += [
+            (m, "shuffled")
+            for m in range(16, SPLIT_ROWS[1] + 1, 16)
+            if chain_supported(m)
+            and any(shuffled_rows(r) for r in range(m - 15, m + 1))
+        ]
+    for m, layout in runs:
+        if layout == "row":
+            codes, scales = quant_activation(
+                torch.zeros((m, K), dtype=torch.bfloat16, device=dev)
+            )
+        else:
+            # zeros: the same bytes in either layout; codes padded to 16 rows, scales to 32
+            codes, scales = quant_activation(
+                torch.zeros((-(-m // 32) * 32, K), dtype=torch.bfloat16, device=dev)
+            )
+            codes = codes[:m]
         pos = torch.zeros(m, dtype=torch.int64, device=dev)
         skip = torch.full((m,), -1, dtype=torch.int64, device=dev)
         q = torch.empty((m, 2048), dtype=torch.bfloat16, device=dev)
@@ -170,6 +191,7 @@ def warm(weight: torch.Tensor, chain_scale: torch.Tensor) -> None:
             num_kv_heads=1,
             num_index_heads=1,
             eps=1e-6,
+            **({"activation_layout": layout} if layout != "row" else {}),
         )
     torch.cuda.synchronize(dev)
     _warmed.add(dev)

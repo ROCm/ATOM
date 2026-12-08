@@ -1042,7 +1042,11 @@ class MiniMaxM3SparseAttention(nn.Module):
         self.qkv_chain_scale = qkv_chain.chain_weight_scale(
             self.qkv_proj.weight_scale.data
         )
-        qkv_chain.warm(weight, self.qkv_chain_scale)
+        # the input AR + RMSNorm can write the chain's activation preshuffled (aiter opt-in)
+        self.qkv_chain_shuffled_input = fused_ar_mxfp8_shuffled_served()
+        qkv_chain.warm(
+            weight, self.qkv_chain_scale, shuffled=self.qkv_chain_shuffled_input
+        )
         # bound once here: no import on the per-layer path (the module imports
         # FlyDSL, which a deployment without an NVFP4 cache must not need)
         self._takes_chain = qkv_chain.takes_chain
@@ -1050,8 +1054,6 @@ class MiniMaxM3SparseAttention(nn.Module):
         # the linear as a plain attribute too: a step that does not take the chain
         # skips nn.Module.__getattr__ (a submodule lookup) on its way to it
         self._qkv_linear = self.qkv_proj.__call__
-        # the input AR + RMSNorm can write the chain's activation preshuffled (aiter opt-in)
-        self.qkv_chain_shuffled_input = fused_ar_mxfp8_shuffled_served()
         self._chain_shuffled_rows = qkv_chain.shuffled_rows
         self.qkv_chain = True
         self.project_qkv = self.qkv_front
@@ -1077,8 +1079,8 @@ class MiniMaxM3SparseAttention(nn.Module):
         return (
             self.qkv_chain
             and self.qkv_chain_shuffled_input
-            and self._chain_shuffled_rows(m)
             and not torch.compiler.is_compiling()
+            and self._chain_shuffled_rows(m)
             # aiter serves the shuffled output in the AR launch only inside a graph
             # capture; an eager step would pay a separate relayout
             and torch.cuda.is_current_stream_capturing()
