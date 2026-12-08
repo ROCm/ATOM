@@ -1,4 +1,6 @@
 # SPDX-License-Identifier: MIT
+# Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026 ATOM Project Contributors
 """GLM-5.2 mono: the fused indexer's context-parallel switch.
 
 Two things are pinned here:
@@ -24,6 +26,7 @@ half is a narrower check that no CP region intrudes on the off path.
 from types import SimpleNamespace
 
 import pytest
+from conftest import require_gpu_stack
 
 from atom.models.glm52.mono.config import (
     FUSED_INDEX_MAX_SEQ,
@@ -262,7 +265,7 @@ def test_runner_passes_the_switch_through_to_the_kernel():
 
     # the kernel module compiles through FlyDSL at import, and the runner
     # imports the AITER runtime unconditionally
-    pytest.importorskip("aiter")
+    require_gpu_stack("aiter")
     pytest.importorskip("flydsl", reason="the mono kernel is FlyDSL source")
 
     from atom.models.glm52.mono.kernels.op import Glm5MonoKernel

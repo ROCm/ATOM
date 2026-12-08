@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2024-2025, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2024-2025 ATOM Project Contributors
 """Compact MLA index-cache tests."""
 
 from types import SimpleNamespace
@@ -7,22 +8,20 @@ from types import SimpleNamespace
 import numpy as np
 import pytest
 import torch
+from conftest import require_gpu_stack
 
 from atom.model_ops.indexer.layout import PRESHUFFLE
 from atom.models.utils import get_pp_indices
 from atom.utils.tbo.ubatch_splitting import cut_decode_ubatches
 
-try:
-    import aiter  # noqa: F401
+require_gpu_stack(reason="aiter MLA backend unavailable")
 
-    from atom.model_ops.attentions import aiter_mla
-    from atom.model_ops.attentions.aiter_mla import (
-        AiterMLAMetadataBuilder,
-        _pad_prefill_mla_draft_tail,
-        indexes_by_token_table,
-    )
-except (ImportError, RuntimeError) as exc:
-    pytest.skip(f"aiter MLA backend unavailable: {exc}", allow_module_level=True)
+from atom.model_ops.attentions import aiter_mla
+from atom.model_ops.attentions.aiter_mla import (
+    AiterMLAMetadataBuilder,
+    _pad_prefill_mla_draft_tail,
+    indexes_by_token_table,
+)
 
 
 @pytest.mark.parametrize("persistent", [False, True])
