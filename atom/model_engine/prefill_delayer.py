@@ -120,7 +120,8 @@ local delayer the count is admission's probe (after prefix-cache hits); on
 DP>1 it is the waiting prompts' upper bound, as for ``target_fill``. It does
 not depend on the step's budget, so a prefill cap that shrinks the budget does
 not shrink the threshold. A rank whose probe stops because the budget cannot
-take its next request counts as full: its step cannot grow. The stall release
+take its next request, or whose counted requests fill every free seq slot,
+counts as full: its step cannot grow. The stall release
 does not apply below the threshold unless nothing is counted (pending 0, e.g.
 slots reserved for remote-KV loads): under a closed loop few requests arrive,
 and the stall release would interrupt decode for each small arrival. The
@@ -872,6 +873,14 @@ class PrefillDelayer:
             found.budget_stopped or found.tokens >= self.target_fill * prefill_budget
         )
 
+    @staticmethod
+    def _step_cannot_grow(found: PrefillProbe, free_slots: int) -> bool:
+        """MIN_NEW_TOKENS: the probe counted work but no more can join this
+        step: the budget cannot take the next request, or the counted fresh
+        requests took every free seq slot. Nothing counted (e.g. an atomic
+        head larger than the budget) is left to the stall release."""
+        return found.tokens > 0 and (found.budget_stopped or found.fresh >= free_slots)
+
     def protects_decode(self, running_decode_batch: int) -> bool:
         """Whether the local decision can skip the prefillable probe during
         protection (an active initial ramp still probes its own fill)."""
@@ -1015,10 +1024,10 @@ class PrefillDelayer:
                 and self.prefill_decode_interval > 0
             )
             and pending_tokens < min(self.min_new_tokens, prefill_budget)
-            and probe().budget_stopped
+            and self._step_cannot_grow(probe(), free_slots)
         ):
-            # The budget cannot take this rank's next request: its step is as
-            # full as it gets, so it counts toward the threshold as full.
+            # This rank's step is as full as it gets, so it counts toward the
+            # threshold as full.
             pending_tokens = prefill_budget
         self._reduce_np[0] = 1 if prefillable else 0
         # A blocked rank counts toward alignment but can admit none of its

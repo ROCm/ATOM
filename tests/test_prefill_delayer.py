@@ -220,6 +220,25 @@ class TestMinNewTokens:
         assert call(d, pending_tokens=5000, probe=lambda: stopped) is True
         assert d._stat_fire_min_tokens == 1
 
+    def test_slot_limited_rank_counts_as_full(self):
+        # The counted request took the last free seq slot: nothing else can
+        # join this step.
+        d = make_delayer(min_new_tokens=7372)
+        skip_first(d)
+        found = PrefillProbe(True, 3000, 1, False)
+        assert call(d, pending_tokens=3000, free_slots=1, probe=lambda: found)
+        held = make_delayer(min_new_tokens=7372)
+        skip_first(held)
+        assert not call(held, pending_tokens=3000, free_slots=2, probe=lambda: found)
+
+    def test_nothing_counted_is_not_full(self):
+        # An atomic head larger than the budget: the probe stops on the budget
+        # with nothing counted, so admission could take nothing.
+        d = make_delayer(min_new_tokens=4096)
+        skip_first(d)
+        empty = PrefillProbe(True, 0, 0, True)
+        assert call(d, pending_tokens=0, probe=lambda: empty) is False
+
     def test_no_probe_inside_the_decode_interval(self):
         d = make_delayer(min_new_tokens=8192, prefill_decode_interval=2)
         skip_first(d)
