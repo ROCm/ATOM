@@ -124,16 +124,22 @@ def test_an_engine_without_a_dp_group_runs_a_dp_sync_command_at_once():
     assert rank.slot() is None
 
 
-def test_a_late_copy_of_a_command_the_group_expired_is_dropped():
+def test_a_late_copy_of_a_command_the_group_expired_is_answered_and_not_held():
     rank = _Rank()
     rank.engine._dp_expired_ids.append(_id(1))
     rank.engine._dp_expired_ids.append(_id(2))
 
-    # Even when a later command (#2) has also expired, an earlier late copy (#1)
-    # is still recognized and dropped.
+    # Even when a later command (#2) has also expired, an earlier late copy (#1) is
+    # still recognized: not held, not run, and answered as the ranks that held it did,
+    # so the caller hears from every engine that nothing ran.
     rank.receive(("recapture", _args(1)))
 
-    assert rank.slot() is None and rank.ran == [] and rank.replies() == []
+    assert rank.slot() is None and rank.ran == []
+    ((reply),) = rank.replies()
+    assert (
+        reply["request_id"] == _args(1)["request_id"]
+        and "none of them ran it" in reply["error"]
+    )
 
 
 def test_a_new_command_takes_the_slot_of_one_its_caller_gave_up():

@@ -282,7 +282,8 @@ is ready with the same command: all of them run it in that round through `dispat
 not (`_sync_dp_state` returns it with the other flags), then re-vote on the next round. The deadline
 is decided by the reduced vote (never applied locally by one rank's clock alone), so a command that
 is past it before every engine had it fails on all of them and runs on none; a late copy of any of
-the last 64 expired commands is dropped on arrival. An engine without a DP group just runs the command.
+the last 64 expired commands is not held and is answered with the same error on arrival, so the caller
+hears from every engine that nothing ran. An engine without a DP group just runs the command.
 
 Direct, SHM, IPC and RDMA (``AsyncLLMEngine.receive_weights_rdma``) weight
 updates are fenced sessions. The first bucket stops serving; CoreManager clears
