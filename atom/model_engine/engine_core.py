@@ -1230,6 +1230,8 @@ class EngineCore:
 
 
 class DPEngineCoreProc(EngineCore):
+    _in_hold_round: bool = False
+
     def __init__(self, config: Config, input_address: str, output_address: str):
         # self.dp_group = config.parallel_config.dp_group
         self.dp_rank = config.parallel_config.data_parallel_rank
@@ -1250,6 +1252,7 @@ class DPEngineCoreProc(EngineCore):
         # the last command the group found past its deadline (a late copy of it is dropped).
         self._dp_slot: tuple[int, str, dict] | None = None
         self._dp_expired_id = 0
+        self._in_hold_round = False
 
     def _resolve_idle_when_blocked(self, config: Config) -> bool:
         """`ATOM_DP_IDLE_WHEN_BLOCKED`: whether this rank reports work to its DP
@@ -1302,10 +1305,14 @@ class DPEngineCoreProc(EngineCore):
 
     def hold_round(self) -> None:
         # A peer reads its utility command only after the state sync it is
-        # in, which waits for this rank's. Vote `allow_dp_command=False` so no
-        # peer in `busy_loop` starts a `dp_sync` command while this rank is
-        # inside `hold_round` and cannot execute it.
-        self._sync_dp_state(False, False, True, allow_dp_command=False)
+        # in, which waits for this rank's. Keep `_in_hold_round` set across
+        # the sync so this rank votes `lacks=1` and no peer in `busy_loop`
+        # starts a `dp_sync` command while this rank cannot execute it.
+        self._in_hold_round = True
+        try:
+            self._sync_dp_state(False, False, True)
+        finally:
+            self._in_hold_round = False
         super().hold_round()
 
     def busy_loop(self):
@@ -1510,8 +1517,6 @@ class DPEngineCoreProc(EngineCore):
         local_shutdown: bool = False,
         local_held: bool = False,
         local_hidden: bool = False,
-        *,
-        allow_dp_command: bool = True,
     ) -> tuple[bool, bool, bool, bool]:
         """MAX-reduce this rank's flags over the DP group. `local_hidden`
         (ATOM_DP_IDLE_WHEN_BLOCKED: unfinished work the vote left out) is
@@ -1544,7 +1549,7 @@ class DPEngineCoreProc(EngineCore):
                     int(local_held),
                     int(local_hidden),
                     int(local_decoding),
-                    int(slot is None or not allow_dp_command),
+                    int(slot is None or self._in_hold_round),
                     dp_id,
                     -dp_id,
                     dp_id if slot and time.time() >= slot[2]["deadline"] else 0,

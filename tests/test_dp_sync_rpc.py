@@ -54,6 +54,7 @@ class _Rank:
         engine.dp_group = object()
         engine._dp_slot = None
         engine._dp_expired_id = 0
+        engine._in_hold_round = False
         engine._has_pending_utility = True
         engine.output_queue = queue.Queue()
         engine.scheduler = SimpleNamespace(has_running_decode=lambda: False)
@@ -303,7 +304,11 @@ def test_hold_round_votes_not_ready_so_no_peer_starts_dp_sync_alone(monkeypatch)
     due = {}
 
     def run_hold():
-        due[0] = r0.engine._sync_dp_state(False, False, True, allow_dp_command=False)[3]
+        r0.engine._in_hold_round = True
+        try:
+            due[0] = r0.engine._sync_dp_state(False, False, True)[3]
+        finally:
+            r0.engine._in_hold_round = False
 
     def run_loop():
         due[1] = r1.engine._sync_dp_state(False, False, False)[3]
