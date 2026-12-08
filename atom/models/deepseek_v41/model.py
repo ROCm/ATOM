@@ -272,12 +272,15 @@ class DeepseekV41ForCausalLM(nn.Module):
     }
 
     def __init__(
-        self, config, *, max_length, online_quant_config=None, eplb_layer_end=None
+        self,
+        config,
+        *,
+        max_length,
+        online_quant_config=None,
+        eplb_layer_end=None,
+        enable_dp_attention=False,
     ):
         super().__init__()
-        shard_head = envs.ATOM_DP_LM_HEAD_SHARD_WEIGHTS
-        if shard_head and not get_current_atom_config().enable_dp_attention:
-            raise ValueError("DP LM head weight sharding needs --enable-dp-attention")
         group = get_tp_group()
         config.validate_parallelism(group.world_size, group.world_size)
         if not 1 <= max_length <= config.max_position_embeddings:
@@ -335,7 +338,7 @@ class DeepseekV41ForCausalLM(nn.Module):
         self.head = ParallelHead(
             config.vocab_size,
             config.hidden_size,
-            shard_dp_weights=shard_head,
+            allow_dp_weight_sharding=enable_dp_attention,
         )
         self.window_rope = RotaryEmbedding(
             config.qk_rope_head_dim, max_length, base=config.rope_theta

@@ -261,24 +261,21 @@ class ParallelLMHead(VocabParallelEmbedding):
         embedding_dim: int,
         bias: bool = False,
         *,
-        shard_dp_weights: bool = False,
+        allow_dp_weight_sharding: bool = False,
         **kwargs,
     ):
+        use_dp_logits = not is_plugin_mode() and dp_shards_vocab(
+            get_tp_group().world_size, num_embeddings
+        )
         vocab_group = None
-        if shard_dp_weights:
-            if (
-                is_plugin_mode()
-                or envs.ATOM_DP_LM_HEAD_MODE not in ("allgather", "all2all")
-                or not dp_shards_vocab(get_tp_group().world_size, num_embeddings)
-            ):
-                raise ValueError(
-                    "DP LM head weight sharding needs standalone pure DP (TP 1, "
-                    "DP > 1, vocab divisible by DP) and "
-                    "ATOM_DP_LM_HEAD_MODE=allgather or all2all"
-                )
+        if (
+            allow_dp_weight_sharding
+            and use_dp_logits
+            and envs.ATOM_DP_LM_HEAD_MODE in ("allgather", "all2all")
+        ):
             vocab_group = get_dp_group()
         super().__init__(num_embeddings, embedding_dim, vocab_group=vocab_group)
-        self.stores_dp_vocab_shard = shard_dp_weights
+        self.stores_dp_vocab_shard = vocab_group is not None
         if bias:
             self.bias = atom_parameter(
                 torch.empty(self.num_embeddings_per_partition),
@@ -287,9 +284,7 @@ class ParallelLMHead(VocabParallelEmbedding):
         else:
             self.register_parameter("bias", None)
         # Static, read on every forward (`_can_use_dp_sharded_head`).
-        self.dp_shards_vocab = not is_plugin_mode() and dp_shards_vocab(
-            self.tp_size, self.num_embeddings
-        )
+        self.dp_shards_vocab = use_dp_logits
 
     def forward(self, x: torch.Tensor):
         if not is_plugin_mode():
@@ -307,7 +302,7 @@ class ParallelLMHead(VocabParallelEmbedding):
                     last_indices = cu[1 : bs + 1] - 1 if bs else cu[:1]
                     # Under Ulysses SP, x is this rank's token shard.
                     x = sp_gather_rows(x, last_indices)
-            if self.stores_dp_vocab_shard or self._can_use_dp_sharded_head(context):
+            if self._can_use_dp_sharded_head(context):
                 return self._dp_sharded_logits(x, envs.ATOM_DP_LM_HEAD_MODE)
             if sp_is_enabled() and not self.num_embeddings % get_pcp_group().world_size:
                 return self._sp_sharded_logits(x)
@@ -499,14 +494,12 @@ class ParallelLMHead(VocabParallelEmbedding):
     # under ATOM_DP_LM_HEAD_MODE=argmax).
     #
     # Precondition (checked by `_can_use_dp_sharded_head`): the model TP group is size 1
-    # (pure DP) and the DP group is size > 1. The lm_head weight is currently
-    # replicated on every DP rank, so each rank slices out its own vocab shard
-    # `weight[dp_rank*V/dp : (dp_rank+1)*V/dp]` at runtime — no weight-loader
-    # change needed for this prototype (the full weight still costs VRAM; a real
-    # rollout should shard it at load time).
+    # (pure DP) and the DP group is size > 1. A head with DP-sharded storage
+    # projects its resident shard. A replicated head slices its weight just
+    # for the projection.
     # ------------------------------------------------------------------
     def _can_use_dp_sharded_head(self, context) -> bool:
-        """Whether this step may run the DP-sharded LM head (pure-DP decode only).
+        """Whether this step runs the DP-sharded LM head.
 
         Every DP rank must reach the SAME verdict from globally-synced state, or
         the fixed-size collective in `_dp_sharded_logits` deadlocks. The exchange
@@ -519,6 +512,10 @@ class ParallelLMHead(VocabParallelEmbedding):
         """
         if not self.dp_shards_vocab:
             return False
+        if self.stores_dp_vocab_shard:
+            # Every rank must enter the exchange on every head call, including
+            # prefill, ragged steps and the draft. There is no local full head.
+            return True
         # Per-step: all ranks at one height. `is_draft` is its own question,
         # not shorthand for the flag below -- a drafter states uniformity per
         # pass, so a draft arrives with either answer. Prefill is excluded

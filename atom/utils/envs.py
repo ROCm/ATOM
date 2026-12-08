@@ -1277,8 +1277,10 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # Pure-DP LM head strategy (only active when the model TP group is size 1 and
     # the DP group is size > 1, i.e. pure DP attention on decode; every other
     # case — TP>1, DP off, prefill, ragged/draft rows — falls back to the
-    # replicated path via `_can_use_dp_sharded_head`, except that "argmax" fails
-    # at startup without pure DP):
+    # replicated path for heads with replicated weights, except that "argmax"
+    # fails at startup without pure DP. Standalone DeepSeek-V4.1 under DP
+    # attention stores its local shard with "all2all"/"allgather", so its
+    # prefill, ragged and draft steps also use the DP exchange.
     #   "all2all"   -> shard vocab across the DP group + gather hidden, then a
     #                  single all-to-all delivers each rank its own rows x full
     #                  vocab (config ③, minimal comm). DEFAULT.
@@ -1296,11 +1298,6 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "ATOM_DP_LM_HEAD_MODE": lambda: os.getenv(
         "ATOM_DP_LM_HEAD_MODE", "all2all"
     ).lower(),
-    # DeepSeek-V4.1 standalone: load only this DP rank's LM head vocabulary
-    # partition. Every target and DSpark head call then uses the DP exchange.
-    "ATOM_DP_LM_HEAD_SHARD_WEIGHTS": lambda: (
-        os.getenv("ATOM_DP_LM_HEAD_SHARD_WEIGHTS", "0") == "1"
-    ),
     # Pure-DP draft greedy argmax: shard the draft lm_head vocab across the DP
     # group so each rank reads [H, V/dp] instead of the full [H, V], exchanging
     # only the packed [N, 2]. Active only for a unified (rectangular) pure-DP

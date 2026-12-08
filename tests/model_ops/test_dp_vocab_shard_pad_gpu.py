@@ -34,7 +34,9 @@ def head():
     weight = (
         torch.randn(V, DIM, generator=gen, device="cuda", dtype=torch.float32) * 0.02
     ).bfloat16()
-    head = SimpleNamespace(weight=weight, bias=None, num_embeddings=V)
+    head = SimpleNamespace(
+        weight=weight, bias=None, num_embeddings=V, stores_dp_vocab_shard=False
+    )
     head.local_logits = functools.partial(ParallelLMHead.local_logits, head)
     head._vocab_shard_logits = functools.partial(
         ParallelLMHead._vocab_shard_logits, head

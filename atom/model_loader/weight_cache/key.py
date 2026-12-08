@@ -77,13 +77,14 @@ _ENV_VARS = (
     "ATOM_FORCE_ATTN_TRITON",
     "ATOM_USE_UNIFIED_ATTN",
     "ATOM_DSV41_MHC_BACKEND",
-    "ATOM_DP_LM_HEAD_SHARD_WEIGHTS",
     "ATOM_ENABLE_GLM_FUSED_INDEXER",
     "ATOM_MHC_USE_BF16",
     "ATOM_MLA_ABSORB_BF16",
     "ATOM_USE_TRITON_MXFP4_BMM",
     # Whether each rank holds the whole vocabulary embedding.
     "ATOM_REPLICATE_VOCAB_EMBED",
+    # Whether a DP-attention LM head stores a vocabulary shard.
+    "ATOM_DP_LM_HEAD_MODE",
     # Whether loading builds an unsharded copy of each attention's output
     # projection, for a sequence-parallel prefill.
     "ATOM_M3_SP_PREFILL",

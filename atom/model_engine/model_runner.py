@@ -128,6 +128,7 @@ from atom.model_ops.decode_input_ids import (
     NEW_SEQUENCE,
     fill_deferred_decode_ids,
 )
+from atom.model_ops.embed_head import ParallelLMHead
 from atom.model_ops.eplb import (
     initialize_eplb_runtime,
     reset_eplb_placement,
@@ -1021,11 +1022,16 @@ class ModelRunner:
         )
 
         self.model = get_model(config, self.device, self._build_and_load_model)
-        lm_head = getattr(self.model, "head", None)
-        self.lm_head_shards_dp_weights = getattr(
-            lm_head, "stores_dp_vocab_shard", False
+        lm_head = next(
+            (
+                module
+                for module in self.model.modules()
+                if isinstance(module, ParallelLMHead) and module.stores_dp_vocab_shard
+            ),
+            None,
         )
-        if self.lm_head_shards_dp_weights:
+        self.lm_head_shards_dp_weights = lm_head is not None
+        if lm_head is not None:
             logger.info(
                 "DP LM head stores vocab rows [%d, %d) out of %d",
                 lm_head.vocab_start_idx,
@@ -1180,8 +1186,6 @@ class ModelRunner:
         its greedy ids through."""
         if envs.ATOM_DP_LM_HEAD_MODE != "argmax":
             return
-        from atom.model_ops.embed_head import ParallelLMHead
-
         heads = [m for m in self.model.modules() if isinstance(m, ParallelLMHead)]
         if (
             self.verify_head is not None

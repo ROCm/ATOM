@@ -197,6 +197,7 @@ def test_lm_head_selects_prefill_ends_and_all_decode_tokens(monkeypatch, decode_
         weight=torch.eye(2),
         bias=None,
         tp_size=1,
+        stores_dp_vocab_shard=False,
         _can_use_dp_sharded_head=lambda _: False,
     )
     head.local_logits = embed_head.ParallelLMHead.local_logits.__get__(head)

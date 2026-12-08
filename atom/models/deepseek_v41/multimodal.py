@@ -11,13 +11,20 @@ from .vision import Aligner, ViT
 
 class DeepseekV41MultimodalModel(DeepseekV41ForCausalLM):
     def __init__(
-        self, config, *, max_length, online_quant_config=None, eplb_layer_end=None
+        self,
+        config,
+        *,
+        max_length,
+        online_quant_config=None,
+        eplb_layer_end=None,
+        enable_dp_attention=False,
     ):
         super().__init__(
             config,
             max_length=max_length,
             online_quant_config=online_quant_config,
             eplb_layer_end=eplb_layer_end,
+            enable_dp_attention=enable_dp_attention,
         )
         vision_config = config._multimodal_config.vision_config
         self.vision = ViT(vision_config)

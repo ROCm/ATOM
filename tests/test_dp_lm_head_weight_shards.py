@@ -14,6 +14,36 @@ def head_module():
         yield load("atom.model_ops.embed_head")
 
 
+@pytest.mark.parametrize(
+    "mode,allow_sharding,plugin,tp,dp,weight_rows",
+    [
+        ("all2all", True, False, 1, 4, 6),
+        ("allgather", True, False, 1, 4, 6),
+        ("default", True, False, 1, 4, 24),
+        ("argmax", True, False, 1, 4, 24),
+        ("all2all", False, False, 1, 4, 24),
+        ("all2all", True, True, 1, 4, 24),
+        ("all2all", True, False, 1, 1, 24),
+        ("all2all", True, False, 2, 4, 12),
+    ],
+)
+def test_dp_weight_storage_selection(
+    head_module, monkeypatch, mode, allow_sharding, plugin, tp, dp, weight_rows
+):
+    eh = head_module
+    monkeypatch.setattr(eh, "envs", SimpleNamespace(ATOM_DP_LM_HEAD_MODE=mode))
+    monkeypatch.setattr(eh, "is_plugin_mode", lambda: plugin)
+    monkeypatch.setattr(
+        eh, "get_tp_group", lambda: SimpleNamespace(world_size=tp, rank_in_group=0)
+    )
+    monkeypatch.setattr(
+        eh, "get_dp_group", lambda: SimpleNamespace(world_size=dp, rank_in_group=0)
+    )
+    head = eh.ParallelLMHead(24, 3, allow_dp_weight_sharding=allow_sharding)
+    assert head.weight.shape == (weight_rows, 3)
+    assert head.stores_dp_vocab_shard == (weight_rows == 6)
+
+
 @pytest.mark.parametrize("mode", ["allgather", "all2all"])
 @pytest.mark.parametrize("phase", ["decode", "ragged_decode", "prefill", "draft"])
 @pytest.mark.parametrize("rank", range(4))
@@ -87,7 +117,7 @@ def test_dp_weight_shard_forward(head_module, monkeypatch, mode, phase, rank):
             ),
         ),
     )
-    lm_head = eh.ParallelLMHead(vocab, hidden, bias=True, shard_dp_weights=True)
+    lm_head = eh.ParallelLMHead(vocab, hidden, bias=True, allow_dp_weight_sharding=True)
     lm_head.weight.weight_loader(lm_head.weight, weight)
     lm_head.bias.weight_loader(lm_head.bias, bias)
     assert lm_head.tp_size == 1

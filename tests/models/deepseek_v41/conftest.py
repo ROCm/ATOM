@@ -173,6 +173,7 @@ def build_v41(unallocated_moe, monkeypatch):
     def build(entrypoint, online=None, alt_stream=None):
         engine = SimpleNamespace(
             hf_config=hf,
+            enable_dp_attention=False,
             max_model_len=32,
             enforce_eager=True,
             compilation_config=SimpleNamespace(level=0, static_forward_context={}),

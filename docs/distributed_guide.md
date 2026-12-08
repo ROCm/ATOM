@@ -606,11 +606,12 @@ This means each GPU runs an independent attention computation (no TP AllReduce f
 
 #### DeepSeek-V4.1 LM head weight storage
 
-For standalone DeepSeek-V4.1 with DP attention, set
-`ATOM_DP_LM_HEAD_SHARD_WEIGHTS=1` and `ATOM_DP_LM_HEAD_MODE=all2all` (or
-`allgather`) to load only each DP rank's vocabulary shard of the LM head.
-Apply the same settings to every rank. With DP16 and BF16, the head stores
-`[8080, 5120]` per rank (about 79 MiB) for a 129,280-token vocabulary.
+Standalone DeepSeek-V4.1 with DP attention automatically loads only the
+local LM head vocabulary shard when `ATOM_DP_LM_HEAD_MODE` is `all2all`
+(the default) or `allgather` and the vocabulary divides evenly across DP.
+Set `ATOM_DP_LM_HEAD_MODE=default` for the replicated head. With DP16
+and BF16, the sharded head stores `[8080, 5120]` per rank (about 79 MiB)
+for a 129,280-token vocabulary.
 
 Target logits and the DSpark draft head gather hidden rows, project through
 the local weight shard, and return full-vocabulary logits for the requesting
