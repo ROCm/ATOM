@@ -22,23 +22,33 @@ from atom.mono.dsa_indexer.plan import (  # noqa: F401 - re-exported
     CHUNKS_PER_SEG,
     DIM,
     HEADS,
+    KINDS,
     REINDEX_CHUNKS,
     SEG,
     STEP,
     TOPK,
     TOPK_BLOCKS,
+    block_chunks,
     blocks,
     candidate_offset,
     cdiv,
     chunk_written,
     chunks,
     fan,
+    final_level,
     flat_task,
     flat_total,
     i32,
     imax,
     imin,
+    is_final,
     kind_bound,
+    levels,
+    list_count,
+    list_inputs,
+    list_slots,
+    list_valid,
+    lists,
     reindex_chunks,
     reindex_split,
     score_chunks,
@@ -48,15 +58,12 @@ from atom.mono.dsa_indexer.plan import (  # noqa: F401 - re-exported
     segments,
     selected,
     task_writes,
+    top_level,
     winners,
 )
 from atom.mono.plan.arith import sel
 
 WALK_ROWS = 6  # query rows an FP4 walk scores off each key load
-# the selections: a token's top rows, on a candidate-producing layer its top
-# blocks, and on a prefiltering FULL layer (``prefilters``) the blocks its rows
-# are ranked within -- each a tree over its own bound (``kind_bound``)
-KINDS = {"sel": TOPK, "blk": TOPK_BLOCKS, "bsel": TOPK}
 # a prefiltering row's columns ranked: its TOPK best blocks' rows
 PREFILTER_COLS = TOPK * BLOCK_ROWS
 
@@ -89,41 +96,6 @@ def share_chunks(any_scored, cols, s, seg=SEG):
 REINDEX_SEG = 4096
 
 
-def lists(bound, level, k, seg=SEG):
-    """Lists at ``level`` (static unroll: callers loop over levels in Python)."""
-    n = segments(bound, seg)
-    for _ in range(level):
-        n = cdiv(n, fan(k, seg))
-    return n
-
-
-def list_inputs(bound, level, j, k, seg=SEG):
-    """Values list j of ``level`` ranks: a segment's columns at level 0, else the
-    valid entries of the lists it merges."""
-    if level == 0:
-        return seg_len(bound, j, seg)
-    below = lists(bound, level - 1, k, seg)
-    first = j * fan(k, seg)
-    count = imin(below - first, fan(k, seg))
-    last = first + count - 1
-    return i32(imax(count - 1, 0) * k + list_valid(bound, level - 1, last, k, seg))
-
-
-def list_valid(bound, level, j, k, seg=SEG):
-    """Valid entries of list j at ``level``."""
-    return winners(list_inputs(bound, level, j, k, seg), k)
-
-
-def levels(bound_max, k, seg=SEG):
-    """Merge levels a build needs for bounds up to ``bound_max`` (Python ints):
-    the depth at which one list remains."""
-    level, n = 0, segments(bound_max, seg)
-    while n > 1:
-        n = cdiv(n, fan(k, seg))
-        level += 1
-    return level
-
-
 def per_thread(level, bound_max, k, threads, seg=SEG):
     """Values a thread holds in a ``level`` list of a build for bounds up to
     ``bound_max`` (Python ints): a segment at level 0, else the most the list
@@ -134,22 +106,6 @@ def per_thread(level, bound_max, k, threads, seg=SEG):
     else:
         most = min(lists(bound_max, level - 1, k, seg), fan(k, seg)) * k
     return cdiv(cdiv(most, threads), 4) * 4
-
-
-def is_final(bound, level, k, seg=SEG):
-    """Is ``level``'s list the token's answer (one list or none): the selection
-    publishes IRDY from it (a split row's share: its answer to every rank's
-    merge)."""
-    return lists(bound, level, k, seg) <= 1
-
-
-def final_level(bound, depth, k, seg=SEG):
-    """The level whose single list is the token's answer: the first that
-    ``is_final`` (a token below the build's maximum ends early)."""
-    at = depth
-    for level in range(depth, -1, -1):
-        at = sel(is_final(bound, level, k, seg), level, at)
-    return at
 
 
 def selects_within_candidates(cols):
@@ -231,15 +187,6 @@ def producer_ranks_every_column(rows: int) -> bool:
     (``selects_within_candidates``); a narrow build ranks every column, a wide
     one its candidates."""
     return rows <= PRODUCER_EVERY_COLUMN_ROWS
-
-
-def block_chunks(bound, j):
-    """(first chunk, chunk count) whose logits hold the rows of block segment j
-    (blocks [SEG j, SEG (j + 1))): the flags that segment's task polls."""
-    rows = SEG * BLOCK_ROWS
-    first = j * (rows // CHUNK)
-    count = cdiv(imax(imin(bound, (j + 1) * rows) - j * rows, 0), CHUNK)
-    return first, sel(scored(bound), count, 0)
 
 
 def walk_pieces(owners):
@@ -420,31 +367,12 @@ def fill_shares(shares, plan, lo, ctas, prefilter):
     plan.reshape(-1)[prefilter_at(ctas)] = prefilter
 
 
-def list_count(bound, level, k, seg=SEG):
-    """Lists a token runs at ``level``: level 0 always one (so a token that sees
-    nothing still emits its -1s), a higher level only while the one below had
-    more than one."""
-    if level == 0:
-        return imax(lists(bound, 0, k, seg), 1)
-    return sel(lists(bound, level - 1, k, seg) > 1, lists(bound, level, k, seg), 0)
-
-
 def kind_lists(kind, share, level, seg=SEG, gate=None):
     """Lists a token whose ``kind`` tree reads ``share`` (raw bound, columns,
     split) runs at ``level`` (``list_count``); ``gate(raw bound)``: none on a
     row it refuses (the prefilter's blocks' tree on the rows it takes)."""
     n = list_count(kind_bound(kind, share[1]), level, KINDS[kind], seg)
     return n if gate is None else sel(gate(share[0]), n, 0)
-
-
-def top_level(kind, bound_max, seg=SEG):
-    """A ``kind`` selection tree's last level for bounds up to ``bound_max``."""
-    return levels(kind_bound(kind, bound_max), KINDS[kind], seg)
-
-
-def list_slots(kind, level, bound_max, seg=SEG):
-    """Lists a token can have at ``level`` of one tree."""
-    return lists(kind_bound(kind, bound_max), level, KINDS[kind], seg)
 
 
 def reindex_bound(bound_max):

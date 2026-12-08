@@ -362,7 +362,7 @@ QS_M_TILES = -(-(HEADS // 16) // 4) * 4
 QS_BYTES = DIM // 32 * 16 * QS_M_TILES
 # the two selections: a token's top rows, and on a candidate-producing layer its
 # top blocks -- each a tree over its own bound (``kind_bound``)
-KINDS = {"sel": TOPK, "blk": TOPK_BLOCKS}
+KINDS = {"sel": TOPK, "blk": TOPK_BLOCKS, "bsel": TOPK}
 
 
 def seg_chunks(bound, s, seg=SEG):
@@ -415,8 +415,9 @@ def levels(bound_max, k, seg=SEG):
 
 def is_final(bound, level, k, seg=SEG):
     """Is ``level``'s list the token's answer (one list or none): the selection
-    publishes IRDY from it."""
-    return lists(bound, level, k, seg=seg) <= 1
+    publishes IRDY from it (a split row's share: its answer to every rank's
+    merge)."""
+    return lists(bound, level, k, seg) <= 1
 
 
 def final_level(bound, depth, k, seg=SEG):
@@ -509,8 +510,8 @@ def top_level(kind, bound_max, seg=SEG):
 
 
 def list_slots(kind, level, bound_max, seg=SEG):
-    """Lists a token can have at ``level`` (a region's per-token size)."""
-    return lists(kind_bound(kind, bound_max), level, KINDS[kind], seg=seg)
+    """Lists a token can have at ``level`` of one tree."""
+    return lists(kind_bound(kind, bound_max), level, KINDS[kind], seg)
 
 
 def own_rows(s, tp, rank):
