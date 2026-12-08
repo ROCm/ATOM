@@ -99,7 +99,7 @@ class _KimiMLAGDNCommon(PageUnitGeometryMixin, GDNStateMixin):
             )
         if ring:
             # Each batch row's state slot, the ring the draft block reads.
-            model_runner.forward_vars["draft_ring_slots"] = CpuGpuBuffer(
+            model_runner.forward_vars["draft_window_ring_rows"] = CpuGpuBuffer(
                 self.max_bs,
                 dtype=torch.int32,
                 device=self.device,
@@ -160,7 +160,7 @@ class _KimiMLAGDNCommon(PageUnitGeometryMixin, GDNStateMixin):
         forward, each batch row's state slot, and the step's write plan."""
         ring = _window_ring(self)
         var = self.model_runner.forward_vars
-        buf, row_buf = var["draft_ctx_slots"], var["draft_ring_slots"]
+        buf, row_buf = var["draft_ctx_slots"], var["draft_window_ring_rows"]
         reqs = len(seqlens_q)
         row_slots = np.full(reqs, -1, dtype=np.int64)
         for row, slot in zip(batch.state_rows, batch.state_slots_committed):
@@ -972,7 +972,7 @@ class _KimiMLAGDNCommon(PageUnitGeometryMixin, GDNStateMixin):
         # The draft's slots go up with either phase's attention metadata
         # (`stage_prefill` / `stage_decode`).
         members = super().h2d_group_members()
-        for name in ("draft_ctx_slots", "draft_ring_slots"):
+        for name in ("draft_ctx_slots", "draft_window_ring_rows"):
             if name in self.model_runner.forward_vars:
                 for phase in ("prefill_metadata", "decode_metadata"):
                     members[phase] = members.get(phase, ()) + (name,)
@@ -1057,7 +1057,7 @@ class _KimiMLAGDNCommon(PageUnitGeometryMixin, GDNStateMixin):
         buf = var.get("draft_ctx_slots")
         if buf is None or batch.is_dummy_run:
             return
-        if "draft_ring_slots" in var:
+        if "draft_window_ring_rows" in var:
             self._stage_ring_slots(batch, seqlens_q, rows, running_bs, group)
             return
         n = int(seqlens_q.sum())

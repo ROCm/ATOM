@@ -149,6 +149,14 @@ def draft_kv_builder(model_runner, draft_hf, model):
 
         ring = dspark_window_ring(model_runner.config)
         if ring is not None:
+            from atom.spec_decode.draft_window import draft_window
+
+            # One ring per draft: the KDA-slot ring or the draft-owned one.
+            if draft_window(model_runner.config) is not None:
+                raise ValueError(
+                    "a draft window kept both in the KDA state slot and as the "
+                    "draft's own per-request state"
+                )
             return DraftRingKvBuilder(model_runner, ring, kv_scale=spec.kv_scale)
 
     if spec is None:

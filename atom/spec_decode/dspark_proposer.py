@@ -1190,7 +1190,7 @@ class DSparkProposer(Drafter):
             ctx_lens = self._blk_ctx_lens[:running_bs]
             ctx_lens.copy_(anchor_positions + (1 + T))
             self.model.prepare_ring_block(
-                self.runner.forward_vars["draft_ring_slots"].gpu[:running_bs],
+                self.runner.forward_vars["draft_window_ring_rows"].gpu[:running_bs],
                 anchor_positions,
                 block_positions,
                 slots,

@@ -1,6 +1,17 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2024-2026, Advanced Micro Devices, Inc. All rights reserved.
-"""A fixed-size window ring for a sliding-window DSpark draft's own KV.
+"""A sliding-window DSpark draft's window ring, kept in a Kimi KDA state slot.
+
+Which drafts read a sliding window, and how long their ring is, is
+`draft_window.windowed_draft` / `DraftWindow.ring_tokens`, the same answer the
+MiniMax-M3.1 draft's ring (`draft_window_state`) gets. Where it lives differs:
+a target without per-request state lets the draft own the state
+(`DSparkConfig.draft_window_state`); a Kimi-K3.1 target already owns it (the
+KDA recurrent state), and the runner holds one state owner. The window must
+also travel inside the KDA checkpoint image: a resume restores the KDA state
+at its position, which no prefill can rewind to rebuild the window from. So
+for a Kimi target the ring is a plane of the KDA state entry (this module),
+and `draft_window_refusal` refuses `draft_window_state` there.
 
 The released Kimi-K3.1 draft (`K3DSparkGQASWAModel`) attends at most the last
 ``W = sliding_window`` keys of a row, so its KV need not ride the target's
@@ -23,12 +34,13 @@ What has to hold for a read to be exact, and why it does:
 
 * After each target forward ending at ``e`` the ring holds ``[e - R, e)``:
   the forward writes the last ``R`` of its own positions, and earlier
-  forwards wrote the rest. ``R >= W + lookahead + page_tokens`` keeps every
-  key a block row reads (``(P - W, P]``, ``P <= anchor + T``) from being
+  forwards wrote the rest. ``R >= W + page_tokens + 2 * mtp_k``
+  (`DraftWindow.read_tokens`, lookahead ``2 * mtp_k``) keeps every key a
+  block row reads (``(P - W, P]``, ``P <= anchor + T``) from being
   overwritten by the verify rows (up to ``anchor + mtp_k``) and block rows
-  written before it, with a page of slack for the page-aligned table.
-  ``R >= W + 2 * mtp_k`` keeps the same true for a decode-time image, which
-  copies the live ring as the last verify window left it.
+  written before it, with a page of slack for the page-aligned table, and
+  keeps the same true for a decode-time image, which copies the live ring as
+  the last verify window left it.
 * A checkpoint image at ``P`` gets the window ``[P - R, P)`` exactly: the
   runtime ring is copied into the image's slot BEFORE the forward's writes
   (it holds ``[s - R, s)`` for a forward starting at ``s``), and the rows
@@ -48,12 +60,12 @@ from dataclasses import dataclass
 import numpy as np
 import torch
 
-# The read's page: `unified_attention`'s block over the ring's flat K/V view.
+# The read's page: `unified_attention`'s block over the ring's flat K/V view
+# (`draft_window._WINDOW_READ_PAGES` for the Kimi-K3.1 draft).
 RING_PAGE_TOKENS = 64
 
-# The draft class the ring serves: causal, windowed, and outside the target's
-# DCP group, so every rank holds every in-window position.
-RING_DRAFT_ARCHS = ("K3DSparkGQASWAModel",)
+# The targets whose state slot hosts the ring: the KDA state's.
+RING_HOST_MODEL_TYPES = ("kimi_linear",)
 
 
 def _cdiv(a: int, b: int) -> int:
@@ -68,17 +80,9 @@ class DSparkWindowRing:
     kv_heads: int  # per rank
     head_dim: int
     window: int
-    lookahead: int  # positions past the anchor written before a read
+    ring_tokens: int  # `DraftWindow.ring_tokens`, in whole pages
     page_tokens: int
     kv_dtype: torch.dtype
-
-    @property
-    def ring_tokens(self) -> int:
-        need = max(
-            self.window + self.lookahead + self.page_tokens,
-            self.window + 2 * (self.lookahead - 1),
-        )
-        return _cdiv(need, self.page_tokens) * self.page_tokens
 
     @property
     def pages(self) -> int:
@@ -116,12 +120,24 @@ class DSparkWindowRing:
 
 
 def dspark_window_ring(config) -> DSparkWindowRing | None:
-    """The ring this deployment runs, or None for any draft other than the
-    released sliding-window one."""
+    """The ring this deployment runs: a sliding-window draft
+    (`draft_window.windowed_draft`) beside a target whose state slot hosts it
+    (`RING_HOST_MODEL_TYPES`). None otherwise, and None where the draft owns
+    its window as per-request state (`draft_window.draft_window`), which a
+    Kimi target refuses at startup (`draft_window_refusal`)."""
     spec = getattr(config, "speculative_config", None)
     hf = getattr(spec, "draft_model_hf_config", None)
-    archs = tuple(getattr(hf, "architectures", None) or ())
-    if not any(a in RING_DRAFT_ARCHS for a in archs) or spec.method != "dspark":
+    target = getattr(config, "hf_config", None)
+    if hf is None or target is None:
+        return None
+    from atom.utils import get_hf_text_config
+
+    if get_hf_text_config(target).model_type not in RING_HOST_MODEL_TYPES:
+        return None
+    from atom.spec_decode.draft_window import draft_window, windowed_draft
+
+    window = windowed_draft(config)
+    if window is None or draft_window(config) is not None:
         return None
     from atom.config import kv_cache_torch_dtype
 
@@ -135,8 +151,8 @@ def dspark_window_ring(config) -> DSparkWindowRing | None:
         # QKVParallelLinear's per-rank count: replicated below one head a rank.
         kv_heads=max(1, total_kv // tp),
         head_dim=int(head_dim),
-        window=int(hf.sliding_window),
-        lookahead=int(spec.num_speculative_tokens) + 1,
+        window=window.window,
+        ring_tokens=_cdiv(window.ring_tokens, RING_PAGE_TOKENS) * RING_PAGE_TOKENS,
         page_tokens=RING_PAGE_TOKENS,
         kv_dtype=kv_cache_torch_dtype(spec.draft_kv_dtype),
     )

@@ -17,8 +17,10 @@ import numpy as np
 from atom.model_engine.per_request_state import StateRebuild
 
 # Draft architectures whose block pass reads its window from a known page:
-# the MiniMax-M3.1 draft starts a row's keys on a 16-token ASM page.
-_WINDOW_READ_PAGES = {"DSparkMiniMaxDraftModel": 16}
+# the MiniMax-M3.1 draft starts a row's keys on a 16-token ASM page, the
+# Kimi-K3.1 draft on a 64-token `unified_attention` page of its ring
+# (`dspark_window_ring`, which a Kimi target keeps in its KDA state slot).
+_WINDOW_READ_PAGES = {"DSparkMiniMaxDraftModel": 16, "K3DSparkGQASWAModel": 64}
 
 
 @dataclass(frozen=True)
@@ -128,6 +130,16 @@ def draft_window_refusal(config: Any) -> str | None:
     """Why `config` cannot keep its draft's window as per-request state, or None."""
     if windowed_draft(config) is None:
         return "needs a sliding-window DSpark draft (MiniMax-M3.1's)"
+    from atom.spec_decode.dspark_window_ring import RING_HOST_MODEL_TYPES
+    from atom.utils import get_hf_text_config
+
+    if get_hf_text_config(config.hf_config).model_type in RING_HOST_MODEL_TYPES:
+        # The runner holds one state owner, the target's KDA state here, and a
+        # resume cannot rebuild the window: it travels in the KDA state slot.
+        return (
+            "a Kimi target keeps the draft's window in its KDA state slot "
+            "(dspark_window_ring); leave draft_window_state off"
+        )
     if config.enable_rapidserve:
         return "RapidServe takes no copy checkpoint of per-request state"
     from atom.kv_transfer.disaggregation.factory import (

@@ -27,15 +27,24 @@ def _ring_mod():
     return dspark_window_ring
 
 
-def _ring(window=10, lookahead=4, page=4, kv_heads=1, head_dim=1, layers=1):
+def _ring_tokens(window, k, page):
+    """`dspark_window_ring`'s ring length: `DraftWindow.ring_tokens` for a
+    draft reading `page`-token pages with `k` draft tokens, in whole pages."""
+    from atom.spec_decode.draft_window import DraftWindow
+
+    w = DraftWindow(window=window, read_page=page, lookahead=2 * k, block_size=page)
+    return -(-w.ring_tokens // page) * page
+
+
+def _ring(window=10, k=3, page=4, kv_heads=1, head_dim=1, layers=1, dtype=None):
     return _ring_mod().DSparkWindowRing(
         layers=layers,
         kv_heads=kv_heads,
         head_dim=head_dim,
         window=window,
-        lookahead=lookahead,
+        ring_tokens=_ring_tokens(window, k, page),
         page_tokens=page,
-        kv_dtype=torch.float32,
+        kv_dtype=dtype or torch.float32,
     )
 
 
@@ -44,20 +53,12 @@ def _ring(window=10, lookahead=4, page=4, kv_heads=1, head_dim=1, layers=1):
 # --------------------------------------------------------------------------
 
 
-@pytest.mark.parametrize("k,tokens", [(4, 2176), (7, 2176), (63, 2176), (64, 2240)])
+@pytest.mark.parametrize("k,tokens", [(4, 2176), (7, 2176), (32, 2176), (33, 2240)])
 def test_released_draft_ring_at_tp8(k, tokens):
     """5 layers, 2 KV heads a rank, head_dim 64, window 2048, fp8: the ring
-    is W + mtp_k + 1 rounded up past a page of slack, in whole pages."""
+    is `DraftWindow`'s W + page + 2 * mtp_k, in whole 64-token pages."""
     m = _ring_mod()
-    ring = m.DSparkWindowRing(
-        layers=5,
-        kv_heads=2,
-        head_dim=64,
-        window=2048,
-        lookahead=k + 1,
-        page_tokens=m.RING_PAGE_TOKENS,
-        kv_dtype=torch.float8_e4m3fn,
-    )
+    ring = _ring(2048, k, m.RING_PAGE_TOKENS, 2, 64, 5, torch.float8_e4m3fn)
     assert ring.ring_tokens == tokens
     assert ring.ring_tokens % ring.page_tokens == 0
     assert ring.pages * ring.page_tokens == tokens
@@ -72,12 +73,12 @@ def test_released_draft_ring_at_tp8(k, tokens):
 def test_the_ring_outlasts_a_decode_time_image(k):
     """A decode-time image copies the live ring as the last verify window left
     it, so the ring must hold W + 2k positions even with pages smaller than k."""
-    ring = _ring(window=10, lookahead=k + 1, page=4)
+    ring = _ring(window=10, k=k, page=4)
     assert ring.ring_tokens >= 10 + 2 * k
     assert ring.ring_tokens >= 10 + (k + 1) + 4
 
 
-def _config(arch="K3DSparkGQASWAModel", method="dspark", tp=8, k=4):
+def _config(arch="K3DSparkGQASWAModel", target="kimi_linear", tp=8, k=4, state=False):
     hf = types.SimpleNamespace(
         architectures=[arch],
         num_hidden_layers=5,
@@ -88,12 +89,18 @@ def _config(arch="K3DSparkGQASWAModel", method="dspark", tp=8, k=4):
         sliding_window=2048,
     )
     spec = types.SimpleNamespace(
-        method=method,
+        method="dspark",
         draft_model_hf_config=hf,
         num_speculative_tokens=k,
         draft_kv_dtype="fp8",
     )
-    return types.SimpleNamespace(speculative_config=spec, tensor_parallel_size=tp)
+    return types.SimpleNamespace(
+        speculative_config=spec,
+        tensor_parallel_size=tp,
+        hf_config=types.SimpleNamespace(model_type=target),
+        kv_cache_block_size=64,
+        dspark=types.SimpleNamespace(draft_window_state=state),
+    )
 
 
 def test_only_the_released_draft_gets_a_ring(monkeypatch):
@@ -106,14 +113,16 @@ def test_only_the_released_draft_gets_a_ring(monkeypatch):
     m = _ring_mod()
     ring = m.dspark_window_ring(_config())
     assert (ring.layers, ring.kv_heads, ring.head_dim, ring.window) == (5, 2, 64, 2048)
-    assert ring.lookahead == 5 and ring.ring_tokens == 2176
+    assert ring.ring_tokens == 2176
     assert ring.kv_dtype.itemsize == 1
     # 16 KV heads over TP32: replicated, one a rank.
     assert m.dspark_window_ring(_config(tp=32)).kv_heads == 1
-    # The preview (MLA) draft, the RadixArk GQA draft and MTP have no ring.
+    # The preview (MLA) draft and the RadixArk GQA draft read no window.
     assert m.dspark_window_ring(_config(arch="K3DSparkModel")) is None
     assert m.dspark_window_ring(_config(arch="K3DSparkGQAModel")) is None
-    assert m.dspark_window_ring(_config(method="mtp")) is None
+    # Only a KDA state slot hosts it; a draft owning its window has none.
+    assert m.dspark_window_ring(_config(target="minimax_m3")) is None
+    assert m.dspark_window_ring(_config(state=True)) is None
     assert m.dspark_window_ring(types.SimpleNamespace(speculative_config=None)) is None
 
 
@@ -297,7 +306,7 @@ class _Sim:
     def decode(self, req, slot, anchor, accepted):
         """A verify step from ``anchor``: the bonus and K drafts, ``accepted``
         of them right. Returns the new anchor."""
-        K = self.ring.lookahead - 1
+        K = self.T
         new_anchor = anchor + 1 + accepted
         self.forward(req, slot, anchor + 1, anchor + 2 + K, wrong_from=new_anchor + 1)
         return new_anchor
@@ -309,8 +318,8 @@ def test_a_requests_life_reads_exact_windows_through_every_path(T):
     ring many times: chunked prefill, a midstep image far from its chunk's
     end, decode with rejections, a restore of that image into another slot,
     a restore from a decode-time image, and a slot's next tenant."""
-    ring = _ring(window=10, lookahead=T + 1, page=4)
-    assert ring.ring_tokens == 20
+    ring = _ring(window=10, k=T, page=4)
+    assert ring.ring_tokens == {3: 20, 4: 24}[T]
     sim = _Sim(ring, slots=6, T=T)
     rng = np.random.default_rng(0)
 
@@ -365,7 +374,7 @@ def test_keys_the_ring_does_not_hold_are_cut_never_read():
     run up to the anchor is whole, so a row may lose up to a page of keys but
     never reads a wrong one. (A hole inside the anchor's own page is still
     read; see the shortcut in `fill_ring_rows`.)"""
-    ring = _ring(window=10, lookahead=4, page=4)
+    ring = _ring(window=10, k=3, page=4)
     sim = _Sim(ring, slots=2, T=3)
     sim.forward(1, 0, 0, 40)
     R = ring.ring_tokens
@@ -387,7 +396,7 @@ def test_keys_the_ring_does_not_hold_are_cut_never_read():
 
 def test_block_rows_drop_for_pads_and_slotless_rows_and_pads_read_page_0():
     m = _ring_mod()
-    ring = _ring(window=10, lookahead=4, page=4)
+    ring = _ring(window=10, k=3, page=4)
     sim = _Sim(ring, slots=3, T=3)
     sim.forward(1, 2, 0, 12)
     tables, lens, _, bslots = sim.block(
@@ -427,16 +436,16 @@ class _Group:
 def test_kimi_builder_stages_ring_slots_and_a_midstep_plan():
     kimi = gpu_stack_import("atom.model_ops.attentions.kimi_mla_gdn_attn")
     Common = kimi._KimiMLAGDNCommon
-    ring = _ring(window=10, lookahead=4, page=4)
+    ring = _ring(window=10, k=3, page=4)
     R = ring.ring_tokens
     positions = np.concatenate([np.arange(0, 30), np.arange(50, 54)])
     var = {
         "draft_ctx_slots": _Buf(40, np.int64),
-        "draft_ring_slots": _Buf(8, np.int32),
+        "draft_window_ring_rows": _Buf(8, np.int32),
         "positions": _Buf(40, np.int64),
     }
     var["positions"].np[: len(positions)] = positions
-    var["draft_ring_slots"].np[:] = 77
+    var["draft_window_ring_rows"].np[:] = 77
     fake = types.SimpleNamespace(
         model_runner=types.SimpleNamespace(forward_vars=var),
         _dspark_ring=ring,
@@ -449,9 +458,9 @@ def test_kimi_builder_stages_ring_slots_and_a_midstep_plan():
     assert slots[10:30].tolist() == [3 * R + p % R for p in range(10, 30)]
     assert slots[30:34].tolist() == [R + p % R for p in range(50, 54)]
     assert slots[34:36].tolist() == [-1, -1]
-    assert var["draft_ring_slots"].np.tolist() == [3, 1, -1, -1, 77, 77, 77, 77]
+    assert var["draft_window_ring_rows"].np.tolist() == [3, 1, -1, -1, 77, 77, 77, 77]
     assert group.counts[id(var["draft_ctx_slots"])] == 36
-    assert group.counts[id(var["draft_ring_slots"])] == 4
+    assert group.counts[id(var["draft_window_ring_rows"])] == 4
     # An interior image at 12 of request 0 into slot 5.
     Common._plan_ring_checkpoints(fake, [(0, 5, 12, False, 3)])
     plan = Common.take_dspark_ring_plan(fake)
@@ -510,7 +519,7 @@ def test_ring_read_matches_the_window_mask(kv_dtype, T):
         kv_heads=hkv,
         head_dim=d,
         window=W,
-        lookahead=T + 1,
+        ring_tokens=_ring_tokens(W, T, 64),
         page_tokens=64,
         kv_dtype=torch.bfloat16,
     )
@@ -596,7 +605,7 @@ def test_the_cache_store_lands_each_row_at_its_ring_slot():
         kv_heads=2,
         head_dim=64,
         window=2048,
-        lookahead=5,
+        ring_tokens=_ring_tokens(2048, 4, 64),
         page_tokens=64,
         kv_dtype=torch.bfloat16,
     )
