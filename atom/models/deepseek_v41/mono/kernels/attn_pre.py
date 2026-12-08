@@ -147,6 +147,14 @@ from atom.mono.device.ring_gemv import (
 )
 from atom.mono.device.stamps import stamp, stamp_begin, stamp_flush
 from atom.mono.device.sync import POLL_MAX, Mailbox, Quad, preg, publish, shift
+
+# shared with the standalone indexer (atom.mono.dsa_indexer.v4_index)
+from atom.mono.dsa_indexer.v4_index.tile import (
+    LDS_PAD,
+    TILE,
+    _fp8_step_load,
+    lds_row,
+)
 from atom.mono.plan.arith import sel
 from atom.mono.plan.build_key import key_tuple
 from atom.mono.plan.execution import BLOCKS, THREADS, WAVES, first_task, round_unit
@@ -179,7 +187,6 @@ KT_ROW = KT + 4
 assert MIX * KT % THREADS == 0
 PART = MIX + 1  # a slice's partials a token: the mixes, then the sum of squares
 ROWS = 16  # GEMV rows a task
-TILE = 16  # an MFMA's N: the tokens a GEMV pass takes (``token_tiles``)
 MAX_TOKENS = MAX_ROWS  # a step's rows at most (``config``)
 WQKV_TASKS = QKV_ROWS // ROWS  # 112
 # q's rows lead QKV: wq_b waits for them only (``stage_q_norm``)
@@ -406,9 +413,9 @@ class AttnPreBuild:
         assert self.tap_plane < 0 or (
             self.aux and self.shard and self.tap_plane < TAP_PLANES
         ), "taps are pushed by a sharded tap layer, into TAPG's planes"
-        assert not self.shard or seam_shardable(
-            self.tp
-        ), f"TP{self.tp}: a rank's slices are not whole gate blocks"
+        assert not self.shard or seam_shardable(self.tp), (
+            f"TP{self.tp}: a rank's slices are not whole gate blocks"
+        )
 
 
 # ``timeline`` stamps: kernel start, then the end of each stage's task loop
@@ -495,15 +502,6 @@ def token_tiles(s):
 def tile_rows(s):
     """The LDS rows an x tile holds."""
     return min(s, TILE)
-
-
-# a token's LDS row of MXFP8 words / E8M0 codes, 16 of which a MFMA B operand
-# gathers, is padded by 16 B: at a multiple of 64 words they share a bank group
-LDS_PAD = 4
-
-
-def lds_row(words):
-    return words + LDS_PAD
 
 
 def lds_at(u, row):
@@ -1345,35 +1343,6 @@ def put_x8(c, words_mb, codes_mb, k, t, col, tt, w0, w1, code, packed):
         value, code_at = fx.Int32(code), codes_mb.at(gat)
     if tt % 4 == 0:
         bo.buffer_store(value, codes, code_at, cache_modifier=CM_DEV)
-
-
-# ---------------------------------------------------------------- GEMV
-def _fp8_step_load(c, r_w, r_ws, k, rg, st):
-    """K step st's global operands of rows 16 rg ..: the two 64-column weight
-    chunks (the upper clamped into the row) and the raw scale word. The (16, 16)
-    shuffle lays a row group out in 32-column blocks of 16 rows, a chunk two of
-    them (lanes 0-31, 32-63); ``k`` % 64 = 32 (a last quarter step): the lanes
-    of a block past the row read its last block."""
-    lane = c["lane"]
-    j = lane // 16
-    kg = k // 32
-    if const_expr(k % 64 == 0):
-        lo_at = (rg * (k // 64) + 2 * st) * 256 + lane * 4
-    else:
-        lo_at = rg * (k * 4) + fx.min(4 * st + lane // 32, kg - 1) * 128 + lane % 32 * 4
-    lo = fx.Vector(
-        bo.buffer_load(r_w, lo_at, vec_width=4, dtype=T.i32, cache_modifier=CM_NT)
-    )
-    if const_expr(k % 64 == 0):
-        hi_at = (rg * (k // 64) + fx.min(2 * st + 1, k // 64 - 1)) * 256 + lane * 4
-    else:
-        hi_at = rg * (k * 4) + fx.min(2 * st + 1, k // 64 - 1) * 256 + lane * 4
-    hi = fx.Vector(
-        bo.buffer_load(r_w, hi_at, vec_width=4, dtype=T.i32, cache_modifier=CM_NT)
-    )
-    wsi = (rg // 2) * kg + fx.min(st * 4 + j, kg - 1)
-    word = fx.Int32(bo.buffer_load(r_ws, wsi // 4, vec_width=1, dtype=T.i32))
-    return lo, hi, (word >> (wsi % 4 * 8)) & 0xFF
 
 
 def _fp8_step_mfma(c, k, xl, xsl, st, ops, acc, live=None, rows=None):

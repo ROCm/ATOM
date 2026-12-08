@@ -63,46 +63,40 @@ from atom.mono.device.ops import (
     swizzle,
     traced,
 )
+
+# shared with the standalone indexer (atom.mono.dsa_indexer.v4_index)
+from atom.mono.dsa_indexer.v4_index.score_fp4 import (  # noqa: F401 - re-exported
+    DEPTH,
+    FLT_MAX,
+    M_TILES,
+    NEG,
+    PAGE,
+    PAGE_BYTES,
+    PAGE_SCALES,
+    Q_WORDS,
+    QS_WORDS,
+    REINDEX_TASK_CHUNKS,
+    ROW_WAVES,
+    ROW_WORDS,
+    STAGE_ARGS,
+    _lds_barrier,
+    _read_all,
+    _stage_args,
+    _swap_add,
+    _vop,
+)
 from atom.mono.plan.execution import BLOCKS, THREADS, WAVES
 from atom.mono.plan.trace import enter_stage
 
-PAGE = ip.BLOCK_ROWS
-PAGE_BYTES = PAGE * ip.DIM // 2
-PAGE_SCALES = PAGE * ip.DIM // 32
-M_TILES = ip.HEADS // 16
 # a row in LDS (words): its E2M1 query, its E8M0 scales (iqs), its weights;
 # the rows, then their bounds
-Q_WORDS, QS_WORDS = ip.HEADS * ip.DIM // 8, ip.HEADS * 2
-ROW_WORDS = Q_WORDS + QS_WORDS + ip.HEADS
 BOUNDS_AT = ip.WALK_ROWS * ROW_WORDS
 ROWS_LDS_WORDS = BOUNDS_AT + ip.WALK_ROWS
-# waves whose threads hold the rows' words
-ROW_WAVES = -(-ROW_WORDS // (4 * 64))
-DEPTH = 2  # steps of keys a wave has in flight
 # a SIMD pair's waves' relative time a step, side by side (issue goes to the
 # older wave first), over a power of two (``key_walk.pair_split``: a shift,
 # no division)
 OLDER_STEP, YOUNGER_STEP = 7, 9
 N_KV = 5  # a step's key buffer: four tiles and their scales
-# a REINDEX task's fewest chunks: a step a wave
-REINDEX_TASK_CHUNKS = WAVES * ip.STEP // ip.CHUNK
-NEG = float("-inf")
-FLT_MAX = 3.4028234663852886e38
-
-
-def _vop(asm, *args):
-    """One unpacked f32 op in asm: the SLP vectorizer would pair it into a
-    packed op, which does not co-issue in an MFMA's shadow. Its operands must
-    be VALU results: LLVM inserts no MFMA -> VALU wait states before an asm."""
-    return fx.Float32(
-        llvm.inline_asm(
-            T.f32,
-            [fx.Float32(x).ir_value() for x in args],
-            asm,
-            "=v" + ",v" * len(args),
-            has_side_effects=False,
-        )
-    )
 
 
 def sload4(addr):
@@ -111,21 +105,6 @@ def sload4(addr):
     ptr = llvm.IntToPtrOp(ir.Type.parse("!llvm.ptr<4>"), as_ir_value(addr)).result
     v = fx.Vector(llvm.LoadOp(T.vec(4, T.i32), ptr, alignment=16).result)
     return [fx.Int32(v[k]) for k in range(4)]
-
-
-# the kernel arguments this stage reads (of K2a's many: reading them all at
-# once asks for more SGPRs than there are)
-STAGE_ARGS = (
-    "iq", "iqs", "iw", "plane", "pscale", "iplan", "itab", "itab_stride",
-    "itab_len", "ibatch", "ishift", "ibound", "ilog", "lstride", "ilift", "iprod",
-    "ibmax", "bstride",
-)  # fmt: skip
-
-
-def _stage_args(c):
-    """The kernel arguments this stage may read: ``STAGE_ARGS`` alone, so a
-    read of any other fails while tracing rather than going unread up front."""
-    return {name: c["args"][name] for name in STAGE_ARGS}
 
 
 def _lane_lg(tid):
@@ -178,29 +157,6 @@ def _lane_block(c, l, g):
     if const_expr(c["index_mfma"]):
         return g * (MFMA_TILE_KEYS // PAGE) + l // PAGE
     return l // 2
-
-
-def _read_all(args):
-    """The stage's kernel arguments read here: LLVM loads one where it is first
-    used, so the walk's first reads would wait on a scalar-load trip."""
-    vals = [as_ir_value(v) for v in args if not isinstance(v, int)]
-    llvm.inline_asm(
-        T.i32, vals, "s_mov_b32 $0, 0", "=s" + ",s" * len(vals),
-        has_side_effects=True,
-    )  # fmt: skip
-
-
-def _swap_add(off, x, y):
-    a, b = permlane_swap(off, x.bitcast(Int32), y.bitcast(Int32))
-    return _vop("v_add_f32 $0, $1, $2", a.bitcast(fx.Float32), b.bitcast(fx.Float32))
-
-
-def _lds_barrier():
-    """A barrier for an LDS hand-off only: ``gpu.barrier`` would also wait on
-    the walk's first reads, issued ahead of it to overlap it."""
-    llvm.fence(llvm.AtomicOrdering.release, syncscope="workgroup")
-    rocdl.s_barrier()
-    llvm.fence(llvm.AtomicOrdering.acquire, syncscope="workgroup")
 
 
 @traced

@@ -10,7 +10,6 @@ chunk-aligned so rank/local ordering also preserves V4.1's global-index ties.
 
 from dataclasses import dataclass
 
-from atom.mono.dsa_indexer.paged import plan as ip
 from atom.mono.dsa_indexer.selection_plan import (
     DEFAULT_RADIX,
     ROW_COPIES,
@@ -18,6 +17,7 @@ from atom.mono.dsa_indexer.selection_plan import (
     SPLIT_MIN,
     split_request_keys,
 )
+from atom.mono.dsa_indexer.standalone import plan as ip
 from atom.mono.plan.arith import sel
 from atom.mono.plan.layout import byte_layout, pair_layout
 
@@ -122,7 +122,7 @@ def reference_work(bounds, batch_ids, world, rank, *, force_local=False):
     """
     if world not in (1, 2, 4, 8) or not 0 <= rank < world:
         raise ValueError("unsupported TP group")
-    from atom.mono.dsa_indexer.paged.build import MAX_ROWS
+    from atom.mono.dsa_indexer.standalone.build import MAX_ROWS
 
     if len(bounds) != len(batch_ids) or not 0 < len(bounds) <= MAX_ROWS:
         raise ValueError("unsupported query rows")

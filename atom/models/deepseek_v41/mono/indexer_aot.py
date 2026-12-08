@@ -36,9 +36,9 @@ from pathlib import Path
 
 import torch
 
-from atom.mono.dsa_indexer.paged import build
-from atom.mono.dsa_indexer.paged import plan as ip
-from atom.mono.dsa_indexer.paged import tp_plan as tp
+from atom.mono.dsa_indexer.standalone import build
+from atom.mono.dsa_indexer.standalone import plan as ip
+from atom.mono.dsa_indexer.standalone import tp_plan as tp
 from atom.mono.runtime.step_begin import FENCE_BYTES
 
 logger = logging.getLogger("atom")
@@ -171,7 +171,7 @@ def launcher_for(key: build.IndexerBuild, device: int):
     to the JIT."""
     from aiter.ops.flydsl.aot_launch import lazy_launcher
 
-    from atom.mono.dsa_indexer.paged import kernel
+    from atom.mono.dsa_indexer.standalone import kernel
 
     return lazy_launcher(
         _cache(),
@@ -236,7 +236,7 @@ def _write_verdict(path: Path, verdict) -> None:
 def _build_one(key, device, args) -> None:
     """``key``'s entry built (or found) and its verdict kept: by the child
     that compiled the entry, else waited for, else read here."""
-    from atom.mono.dsa_indexer.paged import kernel
+    from atom.mono.dsa_indexer.standalone import kernel
 
     path = _verdict_path(key)
     if path.exists():  # another builder's, entry and verdict

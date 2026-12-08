@@ -7,7 +7,7 @@ import pytest
 
 pytest.importorskip("aiter")
 pytest.importorskip("flydsl")
-from atom.mono.dsa_indexer.paged import build, kernel
+from atom.mono.dsa_indexer.standalone import build, kernel
 from atom.mono.runtime.code_objects import launcher_resources
 from atom.mono.runtime.compile import compile_only
 

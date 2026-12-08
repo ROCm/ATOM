@@ -17,16 +17,21 @@ from atom.mono.device.ops import (
     traced,
 )
 from atom.mono.device.sync import publish
-from atom.mono.dsa_indexer.paged import plan as ip
-from atom.mono.dsa_indexer.paged.query import (
+from atom.mono.dsa_indexer.standalone import plan as ip
+from atom.mono.dsa_indexer.standalone.query import (
     IDX_WEIGHTS_SCALE,
     head_weight_sum,
     quantize_fp4_pair,
 )
-from atom.mono.plan.execution import WAVES
 
-TILE = 16
-LDS_PAD = 4
+# shared with the V4.1 fused indexer
+from atom.mono.dsa_indexer.v4_index.tile import (  # noqa: F401 - re-exported
+    LDS_PAD,
+    TILE,
+    _fp8_step_load,
+    lds_row,
+)
+from atom.mono.plan.execution import WAVES
 
 
 def _x_tile(s):
@@ -50,38 +55,6 @@ def token_tiles(s):
 def tile_rows(s):
     """The LDS rows an x tile holds."""
     return min(s, _x_tile(s))
-
-
-def lds_row(words):
-    return words + LDS_PAD
-
-
-def _fp8_step_load(c, r_w, r_ws, k, rg, st):
-    """K step st's global operands of rows 16 rg ..: the two 64-column weight
-    chunks (the upper clamped into the row) and the raw scale word. The (16, 16)
-    shuffle lays a row group out in 32-column blocks of 16 rows, a chunk two of
-    them (lanes 0-31, 32-63); ``k`` % 64 = 32 (a last quarter step): the lanes
-    of a block past the row read its last block."""
-    lane = c["lane"]
-    j = lane // 16
-    kg = k // 32
-    if const_expr(k % 64 == 0):
-        lo_at = (rg * (k // 64) + 2 * st) * 256 + lane * 4
-    else:
-        lo_at = rg * (k * 4) + fx.min(4 * st + lane // 32, kg - 1) * 128 + lane % 32 * 4
-    lo = fx.Vector(
-        bo.buffer_load(r_w, lo_at, vec_width=4, dtype=T.i32, cache_modifier=CM_NT)
-    )
-    if const_expr(k % 64 == 0):
-        hi_at = (rg * (k // 64) + fx.min(2 * st + 1, k // 64 - 1)) * 256 + lane * 4
-    else:
-        hi_at = rg * (k * 4) + fx.min(2 * st + 1, k // 64 - 1) * 256 + lane * 4
-    hi = fx.Vector(
-        bo.buffer_load(r_w, hi_at, vec_width=4, dtype=T.i32, cache_modifier=CM_NT)
-    )
-    wsi = (rg // 2) * kg + fx.min(st * 4 + j, kg - 1)
-    word = fx.Int32(bo.buffer_load(r_ws, wsi // 4, vec_width=1, dtype=T.i32))
-    return lo, hi, (word >> (wsi % 4 * 8)) & 0xFF
 
 
 def _fp8_step_mfma(c, k, xl, xsl, st, ops, acc, live=None, rows=None, row0=0):

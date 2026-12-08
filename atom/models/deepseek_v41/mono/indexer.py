@@ -23,13 +23,13 @@ from atom.model_ops.deepseek_v41.index_plane import FP4_MFMA
 from atom.models.deepseek_v41.mono.kernels.dims import HIDDEN, Q_RANK
 
 # registers `IndexerBuild`'s builder (`kernel.build_indexer`)
-from atom.mono.dsa_indexer.paged import (
+from atom.mono.dsa_indexer.standalone import (
     build,
     kernel,  # noqa: F401
 )
-from atom.mono.dsa_indexer.paged import plan as ip
-from atom.mono.dsa_indexer.paged import tp_plan as tp
-from atom.mono.dsa_indexer.paged.metadata import KMETA, write_step_meta
+from atom.mono.dsa_indexer.standalone import plan as ip
+from atom.mono.dsa_indexer.standalone import tp_plan as tp
+from atom.mono.dsa_indexer.standalone.metadata import KMETA, write_step_meta
 from atom.mono.plan.execution import BLOCKS
 from atom.mono.runtime.code_objects import COMPILED_CODE
 from atom.mono.runtime.consensus import MonoUnsupported, bind_agreed

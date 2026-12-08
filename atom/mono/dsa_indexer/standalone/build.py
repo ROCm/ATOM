@@ -4,9 +4,9 @@
 
 from dataclasses import dataclass, replace
 
-from atom.mono.dsa_indexer.paged import plan as ip
-from atom.mono.dsa_indexer.paged import selection_plan as isp
-from atom.mono.dsa_indexer.paged import tp_plan as tp
+from atom.mono.dsa_indexer.standalone import plan as ip
+from atom.mono.dsa_indexer.standalone import selection_plan as isp
+from atom.mono.dsa_indexer.standalone import tp_plan as tp
 from atom.mono.plan.execution import BLOCKS
 from atom.mono.plan.layout import pair_layout
 from atom.mono.runtime.abi import KernelAbi
@@ -115,7 +115,7 @@ def scratch_layout(key: IndexerBuild):
             lists["ix_segment_ready"] = key.tokens * len(tp.KINDS) * BLOCKS * 2
             lists["ix_emitted_ready"] = key.tokens * len(tp.KINDS) * BLOCKS
             lists["ix_phase_ready"] = key.tokens * len(tp.KINDS) * 4 * 3
-    for kind in (("sel",) if key.full_only else ip.KINDS):
+    for kind in ("sel",) if key.full_only else ip.KINDS:
         tree_segment = (
             (8192 if kind == "blk" else 4096)
             if key.world > 1

@@ -27,10 +27,10 @@ from atom.mono.device.ops import (
 )
 from atom.mono.device.ranks import peer_bases
 from atom.mono.device.sync import Mailbox, publish, sreg
-from atom.mono.dsa_indexer.paged import plan as ip
-from atom.mono.dsa_indexer.paged import selection_plan as isp
-from atom.mono.dsa_indexer.paged import tp_plan as tp
-from atom.mono.dsa_indexer.paged.build import (
+from atom.mono.dsa_indexer.standalone import plan as ip
+from atom.mono.dsa_indexer.standalone import selection_plan as isp
+from atom.mono.dsa_indexer.standalone import tp_plan as tp
+from atom.mono.dsa_indexer.standalone.build import (
     ABI,
     MAX_ROWS,
     IndexerBuild,
@@ -39,8 +39,8 @@ from atom.mono.dsa_indexer.paged.build import (
     scratch_layout,
     selection_keys,
 )
-from atom.mono.dsa_indexer.paged.lanes import peer_addrs, preg, wave_max
-from atom.mono.dsa_indexer.paged.projection import (
+from atom.mono.dsa_indexer.standalone.lanes import peer_addrs, preg, wave_max
+from atom.mono.dsa_indexer.standalone.projection import (
     head_weight,
     lds_row,
     proj_weight_ops,
@@ -48,29 +48,29 @@ from atom.mono.dsa_indexer.paged.projection import (
     tile_rows,
     token_tiles,
 )
-from atom.mono.dsa_indexer.paged.rowstream import (
+from atom.mono.dsa_indexer.standalone.rowstream import (
     stage_prod_multi,
     stage_row_multi,
     stage_row_parts,
     stage_row_stream,
     stage_sel_in_blocks,
 )
-from atom.mono.dsa_indexer.paged.score import (
+from atom.mono.dsa_indexer.standalone.score import (
     PAIR_MAX,
     stage_ilist,
     stage_ilist_pair,
 )
-from atom.mono.dsa_indexer.paged.score_fp4 import run_scores4
-from atom.mono.dsa_indexer.paged.sources import SOURCES
-from atom.mono.dsa_indexer.paged.topk import lds_words
-from atom.mono.dsa_indexer.paged.tp_radix import (
+from atom.mono.dsa_indexer.standalone.score_fp4 import run_scores4
+from atom.mono.dsa_indexer.standalone.sources import SOURCES
+from atom.mono.dsa_indexer.standalone.topk import lds_words
+from atom.mono.dsa_indexer.standalone.tp_radix import (
     run_splits,
 )
-from atom.mono.dsa_indexer.paged.tp_select import finish_row
-from atom.mono.dsa_indexer.paged.tp_work import (
+from atom.mono.dsa_indexer.standalone.tp_select import finish_row
+from atom.mono.dsa_indexer.standalone.tp_work import (
     initialize as initialize_tp,
 )
-from atom.mono.dsa_indexer.paged.tp_work import (
+from atom.mono.dsa_indexer.standalone.tp_work import (
     initialize_scores,
     row_work,
 )

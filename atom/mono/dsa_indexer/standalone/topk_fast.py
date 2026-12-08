@@ -14,8 +14,8 @@ from atom.mono.device.ops import (
     wave_incl_scan,
 )
 from atom.mono.device.select import u32_lt
-from atom.mono.dsa_indexer.paged.lanes import wave_max
-from atom.mono.dsa_indexer.paged.topk import key_bits, order_key
+from atom.mono.dsa_indexer.standalone.lanes import wave_max
+from atom.mono.dsa_indexer.standalone.topk import key_bits, order_key
 from atom.mono.plan.execution import THREADS, WAVES
 
 # bits a mask word holds in the sparse emit: below the sign bit, so the

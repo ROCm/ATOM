@@ -21,16 +21,16 @@ from atom.mono.device.ops import (
     wave_incl_scan,
 )
 from atom.mono.device.select import u32_lt
-from atom.mono.dsa_indexer.paged import plan as ip
-from atom.mono.dsa_indexer.paged.score import (
+from atom.mono.dsa_indexer.standalone import plan as ip
+from atom.mono.dsa_indexer.standalone.score import (
     _final,
     _hist_store,
     _publish_all,
     _selected_rows,
     _wait_chunks,
 )
-from atom.mono.dsa_indexer.paged.topk import order_key
-from atom.mono.dsa_indexer.paged.topk_fast import lds_topk_fast
+from atom.mono.dsa_indexer.standalone.topk import order_key
+from atom.mono.dsa_indexer.standalone.topk_fast import lds_topk_fast
 from atom.mono.plan.execution import BLOCKS, THREADS, WAVES
 
 QUAD = 4

@@ -38,37 +38,40 @@ from flydsl.expr.typing import Int32, T
 
 from atom.mono.device.ops import (
     CM_SYS,
-    butterfly,
-    head_sum,
     ld_dev,
     ld_i32,
-    mfma_fp8,
     rsrc,
     st_dev,
     traced,
 )
 from atom.mono.device.sync import POLL_MAX, publish
-from atom.mono.dsa_indexer.paged import plan as ip
-from atom.mono.dsa_indexer.paged import selection_plan as isp
-from atom.mono.dsa_indexer.paged import tp_plan as tp
-from atom.mono.dsa_indexer.paged.lanes import preg
-from atom.mono.dsa_indexer.paged.plan import own_rows
-from atom.mono.dsa_indexer.paged.score_fp4 import run_scores4
-from atom.mono.dsa_indexer.paged.topk import key_bits, lds_topk
-from atom.mono.dsa_indexer.paged.topk_fast import key_offset, lds_topk_fast_pair
-from atom.mono.dsa_indexer.paged.tp_work import row_work
+from atom.mono.dsa_indexer.standalone import plan as ip
+from atom.mono.dsa_indexer.standalone import selection_plan as isp
+from atom.mono.dsa_indexer.standalone import tp_plan as tp
+from atom.mono.dsa_indexer.standalone.lanes import preg
+from atom.mono.dsa_indexer.standalone.plan import own_rows
+from atom.mono.dsa_indexer.standalone.score_fp4 import run_scores4
+from atom.mono.dsa_indexer.standalone.topk import key_bits, lds_topk
+from atom.mono.dsa_indexer.standalone.topk_fast import key_offset, lds_topk_fast_pair
+from atom.mono.dsa_indexer.standalone.tp_work import row_work
+
+# shared with the V4.1 fused indexer
+from atom.mono.dsa_indexer.v4_index.score import (  # noqa: F401 - re-exported
+    FLT_MAX,
+    NEG,
+    PER_THREAD,
+    TASK_CHUNKS,
+    TASK_CHUNKS_LOG2,
+    TILE,
+    TILE_BYTES,
+    _chunk_keys,
+    _plane_ptr,
+    _score_chunk,
+    _token_query,
+)
 from atom.mono.plan.arith import pick, sel
 from atom.mono.plan.execution import BLOCKS, THREADS, first_task
 from atom.mono.plan.trace import enter_stage
-
-TILE = ip.BLOCK_ROWS
-# a score task's chunks at most: 1 << this, loads in flight together
-TASK_CHUNKS_LOG2 = 3
-TASK_CHUNKS = 1 << TASK_CHUNKS_LOG2
-TILE_BYTES = TILE * ip.DIM + TILE * 4  # 8 preshuffled rows, then 8 fp32 scales
-PER_THREAD = ip.SEG // THREADS
-NEG = float("-inf")
-FLT_MAX = 3.4028234663852886e38
 
 
 def scratch_pairs(tokens: int, bound_max: int, tok_par: bool = False) -> dict[str, int]:
@@ -83,125 +86,6 @@ def scratch_pairs(tokens: int, bound_max: int, tok_par: bool = False) -> dict[st
             slots = ip.list_slots(kind, level, bound_max)
             out[f"i{kind}{level}"] = tokens * slots * k * 2
     return out
-
-
-def _plane_ptr(plane, tile, byte):
-    return fx.inttoptr(
-        fx.PointerType.get(T.i32, fx.AddressSpace.Global, 16),
-        plane + fx.Int64(tile) * TILE_BYTES + fx.Int64(byte),
-    )
-
-
-def _chunk_keys(a, t, ch0, width, wave, lane):
-    """This lane's keys of chunks [ch0, ch0 + width) through token t's tile
-    table (wave: a tile pair a chunk): every table load, then every key load,
-    none waited on. A slot past ``width`` re-reads the last chunk (cache hits);
-    a chunk past the table reads its last tile."""
-    j = lane // 16
-    r8 = lane % 8
-    blks = [
-        (ch0 + fx.min(width - 1, m)) * (ip.CHUNK // TILE) + 2 * wave + lane % 16 // 8
-        for m in range(TASK_CHUNKS)
-    ]
-    tiles = [
-        fx.Int32(
-            bo.buffer_load(
-                rsrc(a["itab"]),
-                t * a["itab_stride"] + fx.min(blk, a["itab_len"] - 1),
-                vec_width=1,
-                dtype=T.i32,
-            )
-        )
-        for blk in blks
-    ]
-    keys = []
-    for blk, tile in zip(blks, tiles):
-        ks = fx.Int32(
-            fx.ptr_load(_plane_ptr(a["plane"], tile, TILE * ip.DIM + r8 * 4))
-        ).bitcast(fx.Float32)
-        kv = [
-            fx.Vector(
-                fx.ptr_load(
-                    _plane_ptr(a["plane"], tile, ((4 * p + j) * TILE + r8) * 16),
-                    result_type=fx.Vector.make_type(4, fx.Int32),
-                )
-            )
-            for p in range(2)
-        ]
-        b64 = fx.Vector.from_elements(
-            [kv[p][d] for p in range(2) for d in range(4)], fx.Int32
-        ).bitcast(fx.Int64)
-        keys.append((blk, ks, b64))
-    return keys
-
-
-def _token_query(a, t, lane):
-    """Token t's index q (this lane's MFMA A operand) and head weights, per
-    16-head half."""
-    j = lane // 16
-    query = []
-    for h in range(2):
-        qw = [
-            fx.Vector(
-                bo.buffer_load(
-                    rsrc(a["iq"]),
-                    ((t * ip.HEADS + h * 16 + lane % 16) * ip.DIM + (4 * p + j) * 16)
-                    // 4,
-                    vec_width=4,
-                    dtype=T.i32,
-                )
-            )
-            for p in range(2)
-        ]
-        a64 = fx.Vector.from_elements(
-            [qw[p][d] for p in range(2) for d in range(4)], fx.Int32
-        ).bitcast(fx.Int64)
-        wts = [
-            fx.Float32(
-                bo.buffer_load(
-                    rsrc(a["iw"]),
-                    t * ip.HEADS + h * 16 + 4 * j + e,
-                    vec_width=1,
-                    dtype=T.f32,
-                )
-            )
-            for e in range(4)
-        ]
-        query.append((a64, wts))
-    return query
-
-
-@traced
-def _score_chunk(c, t, bound, blocks, query, blk, ks, b64):
-    """Token t's scores (``bound`` its columns, ``blocks`` its candidate
-    blocks) of the tile holding ``blk``, and its block's best on a candidate
-    producer; see the module."""
-    lane = c["lane"]
-    a = c["args"]
-    r8 = lane % 8
-    col = blk * TILE + r8
-    terms = {}
-    for h in range_constexpr(2):
-        a64, wts = query[h]
-        acc = fx.Vector.filled(4, 0.0, fx.Float32)
-        for x in range_constexpr(4):
-            acc = mfma_fp8(a64[x], b64[x], acc)
-        for e in range_constexpr(4):
-            terms[h, e] = (fx.max(acc[e] * ks, fx.Float32(0.0)), wts[e])
-    live = col < bound
-    score = fx.Float32(live.select(head_sum(terms), fx.Float32(NEG)))
-    if lane < 16:
-        st_dev(score, a["ilog"], t * a["lstride"] + col)
-    if a["iprod"] != 0:
-        # a block's best visible score: its 8 rows are 8 lanes
-        best = fx.Float32(fx.isnan(score).select(fx.Float32(NEG), score))
-        best = fx.Float32(live.select(best, fx.Float32(NEG)))
-        best = butterfly(best, (1, 2, 4), fx.max)
-        best = fx.min(best, fx.Float32(FLT_MAX))
-        newest = blk == blocks - 1
-        best = fx.Float32(newest.select(fx.Float32(float("inf")), best))
-        if (lane < 16) & (r8 == 0) & (blk < blocks):
-            st_dev(best, a["ibmax"], t * a["bstride"] + blk)
 
 
 @traced
@@ -298,8 +182,9 @@ def stage_ilist(c, t, j, raw, kind, level, bound_max, max_chunks):
         got = []
         if const_expr(level == 0):
             if const_expr(kind == "sel"):
-                first, count = (segment // ip.CHUNK) * j, ip.seg_chunks(
-                    bound, j, seg=segment
+                first, count = (
+                    (segment // ip.CHUNK) * j,
+                    ip.seg_chunks(bound, j, seg=segment),
                 )
             else:
                 first, count = ip.block_chunks(raw, j, seg=segment)
@@ -332,7 +217,7 @@ def stage_ilist(c, t, j, raw, kind, level, bound_max, max_chunks):
                     c["poll"](
                         [
                             (
-                                c[f"i{kind}ready{level-1}"],
+                                c[f"i{kind}ready{level - 1}"],
                                 t * below + j * ip.fan(k, seg=segment) + tid,
                                 1,
                             )
@@ -374,7 +259,7 @@ def stage_ilist(c, t, j, raw, kind, level, bound_max, max_chunks):
                 return [
                     fx.Int32(
                         ld_dev(
-                            c[f"i{kind}{level-1}"].value,
+                            c[f"i{kind}{level - 1}"].value,
                             ((t * below + j * ip.fan(k, seg=segment)) * k + i + e) * 4,
                         )
                     )
@@ -391,7 +276,7 @@ def stage_ilist(c, t, j, raw, kind, level, bound_max, max_chunks):
             if const_expr(list_ready):
                 return fx.Int32(
                     ld_dev(
-                        c[f"i{kind}{level-1}"].value,
+                        c[f"i{kind}{level - 1}"].value,
                         ((t * below + j * ip.fan(k, seg=segment)) * k + i) * 4 + 2,
                     )
                 )

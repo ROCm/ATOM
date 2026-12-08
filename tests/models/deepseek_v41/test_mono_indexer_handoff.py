@@ -21,7 +21,7 @@ def _build_waiter():
 
     from atom.mono.device.ops import kernel_symbol, launcher, rsrc
     from atom.mono.device.sync import Mailbox, sreg
-    from atom.mono.dsa_indexer.paged.score import _wait_chunks
+    from atom.mono.dsa_indexer.standalone.score import _wait_chunks
 
     name = kernel_symbol("validate_v41_score_handoff")
 
