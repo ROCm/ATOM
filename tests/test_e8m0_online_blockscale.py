@@ -194,3 +194,46 @@ def test_k3_fused_producers_stand_down_for_an_e8m0_consumer(
 ):
     cfg = SimpleNamespace(blockscale_e8m0_scale=switch)
     assert kimi_k3._is_e8m0_blockscale(cfg, quant_type) is expected
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a ROCm GPU")
+@torch.inference_mode()
+def test_an_e8m0_layer_writing_out_compiles_like_eager(monkeypatch, tmp_path):
+    """``forward(out=...)`` of an E8M0 layer compiled through ATOM's backend:
+    the GEMM into the caller's buffer mutates it, so torch.compile
+    functionalizes it, and Inductor does not decompose such an op while an
+    E8M0 tensor sits on it ("auto_functionalized_v2 was not removed"). Its
+    scales cross it as bytes. (Kimi-K3's one-reduce MoE split, TP > 1, takes
+    this GEMM for the shared expert's down_proj.)"""
+    from atom.config import CompilationConfig, CompilationLevel
+    from atom.utils.backends import VllmBackend
+
+    monkeypatch.setenv("ATOM_FP8_BLOCKSCALE_WEIGHT_PRESHUFFLE", "1")
+    source = torch.randn(256, 256, dtype=torch.bfloat16, device="cuda") * 0.02
+    with torch.device("cuda"):
+        layer = _bf16_layer(monkeypatch, True, 256, source, load=True)
+    x = torch.randn(8, 256, dtype=torch.bfloat16, device="cuda")
+    xq, xs = linear_mod.per_1x128_e8m0_quant(x, dtypes.fp8, True)
+    assert layer.weight_scale.dtype == xs.dtype == dtypes.fp8_e8m0
+    assert layer.supports_out()
+    want = layer(xq, x_scale=xs)
+
+    def into(xq, xs, out):
+        layer(xq, x_scale=xs, out=out)
+        return out
+
+    config = CompilationConfig(
+        level=CompilationLevel.PIECEWISE, cache_dir=str(tmp_path)
+    )
+    config.compile_sizes = []
+    torch._dynamo.reset()
+    backend = VllmBackend(SimpleNamespace(compilation_config=config))
+    out = torch.empty_like(want)
+    for t in (xq, xs, out):
+        torch._dynamo.mark_dynamic(t, 0)
+    try:
+        got = torch.compile(into, backend=backend, fullgraph=True)(xq, xs, out)
+    finally:
+        torch._dynamo.reset()
+    assert torch.equal(got, want)
+    assert torch.equal(out, want)
