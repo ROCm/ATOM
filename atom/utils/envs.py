@@ -1234,6 +1234,15 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # The residual is the same bytes; the norm's square sum is summed in another
     # order (rare one-step E4M3 / E8M0 differences). Opt-in for A/B.
     "ATOM_MINIMAX_M3_EP_TAIL_NORM": lambda: _flag_env("ATOM_MINIMAX_M3_EP_TAIL_NORM"),
+    # With ATOM_MINIMAX_M3_EP_TAIL_NORM: the fewest rows of a step whose combine
+    # tail is deferred into the next input norm (under DP every rank runs the
+    # group's height, so these are the step's rows, not a rank's own requests).
+    # Unset: mono/gfx1250/ep_combine_tail.TAIL_NORM_MIN_ROWS (64), where the fused
+    # launch -- one workgroup a row -- started to win on DP4 / EP4. An A/B knob
+    # for layouts whose ranks run fewer rows (DEP8); read at construction.
+    "ATOM_MINIMAX_M3_EP_TAIL_NORM_MIN_ROWS": lambda: _optional_int_env(
+        "ATOM_MINIMAX_M3_EP_TAIL_NORM_MIN_ROWS", min_value=1
+    ),
     # DSpark block sampling: replace the Markov head's
     #   bias = W1[x] @ W2.float().t() ; argmax(base_logits + bias)
     # with one fused Triton kernel (atom/model_ops/dspark_markov_argmax.py).

@@ -192,6 +192,20 @@ def test_moe_defers_only_into_a_norm_that_is_the_only_reader():
     assert not defer(_moe(_Layer(hooked_next)), x)
 
 
+def test_moe_defers_from_the_bound_the_model_set():
+    """ATOM_MINIMAX_M3_EP_TAIL_NORM_MIN_ROWS: the paired MoE layer's own bound replaces TAIL_NORM_MIN_ROWS."""
+    owner = _Layer(_Layer())
+    defer = mm.MiniMaxM3MoE._defer_ep_tail_now
+    moe = _moe(owner)
+    moe._ep_tail_min_rows = 24
+    assert not defer(moe, torch.zeros(16, 8))
+    assert defer(moe, torch.zeros(24, 8))
+    assert defer(moe, torch.zeros(T.TAIL_NORM_MIN_ROWS - 8, 8))
+    moe._ep_tail_min_rows = None  # unset: the kernel module's default
+    assert not defer(moe, torch.zeros(T.TAIL_NORM_MIN_ROWS - 8, 8))
+    assert defer(moe, torch.zeros(T.TAIL_NORM_MIN_ROWS, 8))
+
+
 def test_input_norm_op_falls_back_to_the_tp1_norm(monkeypatch):
     q = torch.zeros(8, H, dtype=torch.float8_e4m3fn)
     qs = torch.zeros(8, H // 32, dtype=torch.float8_e8m0fnu)
@@ -267,3 +281,27 @@ def test_model_pairs_ep_moe_layers_with_the_next_norm(monkeypatch, on, tp, expec
         False,
         False,
     ]
+
+
+@pytest.mark.parametrize("env, bound", [(None, None), ("24", 24), ("8", 8)])
+def test_model_hands_the_min_rows_env_to_the_paired_layers(monkeypatch, env, bound):
+    if env is None:
+        monkeypatch.delenv("ATOM_MINIMAX_M3_EP_TAIL_NORM_MIN_ROWS", raising=False)
+    else:
+        monkeypatch.setenv("ATOM_MINIMAX_M3_EP_TAIL_NORM_MIN_ROWS", env)
+    monkeypatch.setattr(mm.envs, "ATOM_MINIMAX_M3_EP_TAIL_NORM", True, raising=False)
+    monkeypatch.setattr(mm, "_linear_consumes_per_token_fp8", lambda linear: False)
+    monkeypatch.setattr(mm, "get_tensor_model_parallel_world_size", lambda: 1)
+    moes = [_ep_moe(), _ep_moe(ep=False), _ep_moe()]
+    layers = [_decoder_layer(m) for m in moes]
+    model = types.SimpleNamespace(layers=layers, start_layer=0, end_layer=len(layers))
+    mm.MiniMaxM3Model._bind_ep_tail_norm(model)
+    assert moes[0]._ep_tail_next and moes[0]._ep_tail_min_rows == bound
+    # an unpaired layer keeps no bound
+    assert not hasattr(moes[1], "_ep_tail_min_rows")
+
+
+def test_min_rows_env_refuses_a_non_positive_bound(monkeypatch):
+    monkeypatch.setenv("ATOM_MINIMAX_M3_EP_TAIL_NORM_MIN_ROWS", "0")
+    with pytest.raises(ValueError, match="ATOM_MINIMAX_M3_EP_TAIL_NORM_MIN_ROWS"):
+        _ = mm.envs.ATOM_MINIMAX_M3_EP_TAIL_NORM_MIN_ROWS
