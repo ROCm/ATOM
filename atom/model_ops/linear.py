@@ -565,6 +565,19 @@ def gemm_a8w8_blockscale_preshuffle_impl(
     return gemm_a8w8_blockscale_bpreshuffle(x, weight, x_scale, w_scale, dtype)
 
 
+def e8m0_as_bytes(scale: torch.Tensor) -> torch.Tensor:
+    """An E8M0 scale as its bytes, as it crosses a mutating op: torch.compile
+    wraps such an op in auto_functionalized_v2, which Inductor does not
+    decompose while an E8M0 tensor sits on it ("auto_functionalized_v2 was not
+    removed"). Any other scale as it is; ``e8m0_from_bytes`` undoes it."""
+    return scale.view(torch.uint8) if scale.dtype == dtypes.fp8_e8m0 else scale
+
+
+def e8m0_from_bytes(scale: torch.Tensor) -> torch.Tensor:
+    """The E8M0 scale ``e8m0_as_bytes`` handed over as bytes."""
+    return scale.view(dtypes.fp8_e8m0) if scale.dtype == torch.uint8 else scale
+
+
 def gemm_a8w8_blockscale_preshuffle_into_output_fake(
     x: torch.Tensor,
     weight: torch.Tensor,
@@ -594,8 +607,11 @@ def gemm_a8w8_blockscale_preshuffle_into_output(
     # the mutated tensor (Inductor functionalization then emits a getitem it
     # cannot lower). Lets the downstream attention cudagraph read this output at
     # a stable address with no per-step input copy. Mirrors 035db69's
-    # unified_attention_into_output.
-    gemm_a8w8_blockscale_bpreshuffle(x, weight, x_scale, w_scale, dtype, out=out)
+    # unified_attention_into_output. E8M0 scales arrive as their bytes
+    # (`e8m0_as_bytes`).
+    gemm_a8w8_blockscale_bpreshuffle(
+        x, weight, e8m0_from_bytes(x_scale), e8m0_from_bytes(w_scale), dtype, out=out
+    )
 
 
 def gemm_a8w8_blockscale_triton_fake(
@@ -1819,12 +1835,13 @@ class LinearBase(nn.Module):
                     if out is not None:
                         # Fixed-address output: write into `out` (returns None),
                         # then use it as y. Separate op because a mutates_args op
-                        # must not also return the mutated tensor.
+                        # must not also return the mutated tensor; as an op that
+                        # mutates, it takes E8M0 scales as their bytes.
                         gemm_a8w8_blockscale_preshuffle_into_output(
                             x,
                             self.weight,
-                            x_scale,
-                            self.weight_scale,
+                            e8m0_as_bytes(x_scale),
+                            e8m0_as_bytes(self.weight_scale),
                             out,
                             dtype=otype,
                             prefix=self.prefix,
