@@ -1481,6 +1481,30 @@ def _flash_kda_serves(
     )
 
 
+def _x_scale_rows(x_scale: torch.Tensor, rows: int, linear: nn.Module) -> torch.Tensor:
+    """The first ``rows`` rows of ``linear``'s activation scale ``x_scale``.
+
+    A per-1x128 scale for the preshuffle GEMM is a transposed ``[groups, T]``
+    buffer viewed as ``[T, groups]`` (``per_1x128_e8m0_quant``, the fused
+    RMSNorm and AttnRes quants), so its rows are columns of that buffer: a
+    plain row slice would hand the GEMM the wrong bytes. Only a step padded
+    past its tokens (an eager DP-padded decode) slices at all."""
+    if x_scale.shape[0] == rows:
+        return x_scale
+    if (
+        x_scale.dim() == 2
+        and getattr(linear, "quant_type", None) is not None
+        and linear.quant_type.value == QuantType.per_1x128.value
+        and envs.ATOM_FP8_BLOCKSCALE_WEIGHT_PRESHUFFLE
+    ):
+        tokens, groups = x_scale.shape
+        # E8M0 bytes moved as uint8 (a copy kernel for every scale dtype)
+        raw = x_scale.view(torch.uint8) if x_scale.element_size() == 1 else x_scale
+        rows_of = raw.view(groups, tokens)[:, :rows].contiguous().view(rows, groups)
+        return rows_of.view(x_scale.dtype)
+    return x_scale[:rows]
+
+
 class KimiKDAAttention(nn.Module):
     # K1-DP (``mono.k2_dp.install_k1_dp_gate``): f_b_proj's weight as plain
     # bf16 ``[heads * head_dim, head_dim]`` where a TP 1 decode rank runs the
@@ -1948,7 +1972,9 @@ class KimiKDAAttention(nn.Module):
         num_actual_tokens = kda_metadata.num_actual_tokens
         hidden_states = hidden_states[:num_actual_tokens]
         if hidden_states_scale is not None:
-            hidden_states_scale = hidden_states_scale[:num_actual_tokens]
+            hidden_states_scale = _x_scale_rows(
+                hidden_states_scale, num_actual_tokens, self.in_proj
+            )
         # Single fused in-proj GEMM producing [q | k | v | g]; slice out each
         # part. `out_gate` is the KDA output gate consumed at o_norm below
         # (computed here so it rides the same GEMM instead of a separate one
