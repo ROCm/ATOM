@@ -4879,7 +4879,7 @@ class Scheduler:
         will not carry has to be settled here rather than left to the
         reconciler's full timeout -- the units are already held.
         """
-        if self.kv_connector is None:
+        if self.admission_closed or self.kv_connector is None:
             return
         take = getattr(getattr(self, "block_manager", None), "take_state_stores", None)
         if take is None:
@@ -4920,7 +4920,7 @@ class Scheduler:
         once per pass and a load handed over twice would write the same entry
         into a group the first transfer is already filling.
         """
-        if self.kv_connector is None:
+        if self.admission_closed or self.kv_connector is None:
             return
         # Guarded like the `_settle_state_load` / `_publish_state_stores`
         # siblings: a scheduler built without a block manager (the connector
@@ -5303,8 +5303,9 @@ class Scheduler:
                 or not seq.block_table
                 or seq.id in self._pp_inflight_token_block
                 or not self._is_preemptable(seq)
-                # a drain holds it: not started, nor resolved here
-                or self._held_back(seq)
+                # a drain holds a landed remote-KV receive: do not resolve or
+                # start it here (a settled offload owner only frees its blocks)
+                or (received and self._held_back(seq))
             ):
                 continue
             index = self.waiting.index(seq)

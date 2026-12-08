@@ -379,7 +379,7 @@ def _manager(sent, *, polls=(), refused=(), engines=None, no_reply=False):
             for i in range(engines)
         ]
 
-    mgr.broadcast_utility_command_sync = sync
+    mgr._broadcast_and_wait = sync
     return mgr
 
 
@@ -535,7 +535,7 @@ def _group(engines):
         )
         return [getattr(_handler(engines[r])[0], handler)(kwargs) for r in ranks]
 
-    mgr.broadcast_utility_command_sync = sync
+    mgr._broadcast_and_wait = sync
     return mgr
 
 
@@ -578,6 +578,7 @@ def test_the_manager_sends_a_utility_command_to_the_engines_it_names():
     mgr.label = "mgr"
     mgr.control_sockets = [0, 1, 2]
     mgr._rpc_router = RpcResponseRouter()
+    mgr._drain_lock = threading.Lock()
     mgr._weight_sync_dispatch_token = None
     mgr._weight_sync_context = SimpleNamespace(active=False)
     sent = []
@@ -680,11 +681,21 @@ def test_drain_and_keep_resume_modes_do_not_cancel_each_other():
     assert _resume(engine) == {"cmd": RESUME_GENERATION_CMD}
     assert sched.admission_closed, "keep resume must not reopen a drain"
 
-    # Active drain refuses a concurrent keep pause, release_memory, and weights_stopped.
-    assert "a drain is active" in _pause(engine, mode="keep")["error"]
-    handler, _ = _handler(engine)
-    assert "a drain is active" in handler._handle_release_memory({})["error"]
-    assert "a drain is active" in handler._handle_weights_stopped({})["error"]
+    # Active drain refuses every command in DRAIN_EXCLUSIVE_UTILITY_CMDS via the
+    # single engine-side dispatch gate (covering both sync and async senders).
+    from atom.model_engine.engine_utility import DRAIN_EXCLUSIVE_UTILITY_CMDS
+
+    handler, out = _handler(engine)
+    engine._has_pending_utility = True
+    q = queue.Queue()
+    for cmd in sorted(DRAIN_EXCLUSIVE_UTILITY_CMDS):
+        q.put((cmd, {"request_id": f"async-{cmd}"}))
+    handler.process_queue(q, engine)
+    replies = []
+    while not out.empty():
+        replies.append(out.get_nowait()[1])
+    assert len(replies) == len(DRAIN_EXCLUSIVE_UTILITY_CMDS)
+    assert all("a drain is active" in r["error"] for r in replies)
 
     # Pre-existing keep pause + drain resume -> keep pause survives, admission reopens.
     engine._generation_paused = True
@@ -706,7 +717,7 @@ def test_a_refusal_on_a_later_poll_still_reopens_every_engine_that_accepted_earl
         e.resume_generation = lambda e=e: setattr(e, "_generation_paused", False)
     mgr = _group([e0, e1])
     polls = 0
-    real_sync = mgr.broadcast_utility_command_sync
+    real_sync = mgr._broadcast_and_wait
 
     def sync(cmd, timeout=300.0, _ranks=None, **kwargs):
         nonlocal polls
@@ -717,7 +728,7 @@ def test_a_refusal_on_a_later_poll_still_reopens_every_engine_that_accepted_earl
                 e1._generation_paused = True
         return real_sync(cmd, timeout=timeout, _ranks=_ranks, **kwargs)
 
-    mgr.broadcast_utility_command_sync = sync
+    mgr._broadcast_and_wait = sync
 
     with pytest.raises(RuntimeError, match="cannot drain"), mgr.drained(5.0):
         pytest.fail("must not enter body")
@@ -768,6 +779,7 @@ def test_direct_pause_or_resume_mode_drain_outside_drained_is_refused():
     bypass `CoreManager.drained()` and close admission without waiting or resuming."""
     mgr = CoreManager.__new__(CoreManager)
     mgr.label = "mgr"
+    mgr._drain_lock = threading.Lock()
     mgr._weight_sync_context = SimpleNamespace(active=False)
 
     with pytest.raises(ValueError, match="CoreManager.drained"):
@@ -777,9 +789,9 @@ def test_direct_pause_or_resume_mode_drain_outside_drained_is_refused():
 
 
 def test_conflicting_control_commands_are_refused_while_a_drain_is_active():
-    """While `CoreManager.drained()` holds `_drain_lock`, conflicting commands (keep
-    pause, weights_stopped, release/resume_memory, weight updates) are refused."""
-    from atom.model_engine.engine_utility import WEIGHTS_STOPPED_CMD
+    """While `CoreManager.drained()` holds `_drain_lock`, every command in
+    `DRAIN_EXCLUSIVE_UTILITY_CMDS` is refused."""
+    from atom.model_engine.engine_utility import DRAIN_EXCLUSIVE_UTILITY_CMDS
 
     mgr = CoreManager.__new__(CoreManager)
     mgr.label = "mgr"
@@ -787,13 +799,7 @@ def test_conflicting_control_commands_are_refused_while_a_drain_is_active():
     mgr._drain_lock = threading.Lock()
     mgr._drain_lock.acquire()
     try:
-        for cmd in (
-            PAUSE_GENERATION_CMD,
-            WEIGHTS_STOPPED_CMD,
-            "release_memory",
-            "resume_memory",
-            "update_weights",
-        ):
+        for cmd in sorted(DRAIN_EXCLUSIVE_UTILITY_CMDS):
             with pytest.raises(RuntimeError, match="a drain is active"):
                 mgr.broadcast_utility_command_sync(cmd)
     finally:
@@ -815,7 +821,7 @@ def test_near_deadline_poll_floors_rpc_timeout_and_reports_drain_timeout():
             return [{"cmd": cmd, "drained": False}] * 2
         return [{"cmd": cmd}] * 2
 
-    mgr.broadcast_utility_command_sync = sync
+    mgr._broadcast_and_wait = sync
 
     with (
         pytest.raises(TimeoutError, match="the running requests did not finish"),
