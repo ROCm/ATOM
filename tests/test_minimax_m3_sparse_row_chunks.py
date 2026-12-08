@@ -31,8 +31,10 @@ GFX1250_PLAN = 81792
 
 @pytest.fixture(autouse=True)
 def tiny_plan_floor(monkeypatch):
-    """Rows within 4096 sequences skip the cap lookup; the CPU cases use tiny caps."""
+    """Rows within 4096 sequences skip the cap lookup; the CPU cases use tiny caps.
+    The paged decode's chunks: no reuse prefill, whatever the row count."""
     monkeypatch.setattr(ba, "_FLYDSL_PLAN_MAX_BATCH", 1)
+    monkeypatch.setenv("ATOM_M3_SPARSE_PREFILL_REUSE", "0")
 
 
 @pytest.mark.parametrize(

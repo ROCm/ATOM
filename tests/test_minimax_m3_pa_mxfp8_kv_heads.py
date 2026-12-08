@@ -89,6 +89,8 @@ def _call(mods, monkeypatch, *, rows, bucket, kv_heads, mxfp8):
     kv head) sequence, what aiter writes: the MXFP8 quant of that sequence's BF16
     rows (q itself here) into the views it is handed, pad sequences inert."""
     nvfp4 = mods.nvfp4
+    # The paged decode's epilogue: no reuse prefill, whatever the row count.
+    monkeypatch.setenv("ATOM_M3_SPARSE_PREFILL_REUSE", "0")
     seen = {}
 
     def kernel(*args, **kw):

@@ -14,7 +14,9 @@ unfused one:
 - o_proj's FP8 input: the paged decode writes it (``quantized_output``) instead of
   the BF16 output plus a per-token quant;
 - o_proj's MXFP8 input (``ATOM_MINIMAX_M3_PA_MXFP8_OUT``): likewise, instead of
-  the BF16 output plus o_proj's own ``quantize_fp8``.
+  the BF16 output plus o_proj's own ``quantize_fp8``;
+- the prefill: aiter's plan-free reuse kernel (``ATOM_M3_SPARSE_PREFILL_REUSE``,
+  ``pa_sparse_prefill_nvfp4``) instead of the planned paged decode, to rounding.
 
 The table tests are plain Triton: without a GPU they run on the CPU under
 ``TRITON_INTERPRET=1`` (``TRITON_INTERPRET=1 GPU_ARCHS=gfx1250 pytest ...``). The
@@ -46,6 +48,24 @@ table_kernels = pytest.mark.skipif(
     reason="needs a GPU, or TRITON_INTERPRET=1 to run on the CPU",
 )
 gfx1250_only = pytest.mark.skipif(GFX != "gfx1250", reason="needs a gfx1250 GPU")
+
+
+@pytest.fixture
+def fresh_reuse_impl():
+    """The reuse kernel's lookup and keywords are cached from the env: re-read
+    them in a test that sets them, and leave no stale entry behind."""
+    from atom.model_ops.minimax_m3 import sparse_attn_nvfp4
+
+    sparse_attn_nvfp4._prefill_reuse_ops.cache_clear()
+    sparse_attn_nvfp4._prefill_reuse_call.cache_clear()
+    yield
+    sparse_attn_nvfp4._prefill_reuse_ops.cache_clear()
+    sparse_attn_nvfp4._prefill_reuse_call.cache_clear()
+
+
+def _needs_reuse_kernel():
+    """aiter's reuse prefill module (aiter#8459), or skip."""
+    pytest.importorskip("aiter.ops.flydsl.pa_sparse_prefill")
 
 
 @pytest.fixture
@@ -292,6 +312,8 @@ def test_nvfp4_attention_fp8_output_is_bf16_then_quant(phase, rows, pad, monkeyp
     )
 
     torch.manual_seed(9)
+    # the paged decode's epilogue: its BF16 oracle stays on the paged decode too
+    monkeypatch.setenv("ATOM_M3_SPARSE_PREFILL_REUSE", "0")
     blocks, topk, maxb = 4096, 16, 48
     stage = torch.randn(blocks, 2, PAGE, 1, D, device=DEV).to(torch.bfloat16)
     kp = torch.zeros(blocks, 1, PAGE, D // 2, dtype=torch.uint8, device=DEV)
@@ -342,10 +364,12 @@ def test_nvfp4_attention_fp8_output_is_bf16_then_quant(phase, rows, pad, monkeyp
 
 @gfx1250_only
 @pytest.mark.parametrize("hkv", [1, 4], ids=["hkv1", "hkv4"])
-@pytest.mark.parametrize("phase", ["decode", "prefill"])
+@pytest.mark.parametrize(
+    "phase", ["decode", "prefill", "prefill-reuse", "prefill-reuse-v3mx"]
+)
 @pytest.mark.parametrize("rows, pad", [(8, 0), (64, 0), (37, 11), (512, 0), (2048, 3)])
 def test_nvfp4_attention_mxfp8_output_is_bf16_then_quantize_fp8(
-    phase, rows, pad, hkv, monkeypatch
+    phase, rows, pad, hkv, monkeypatch, fresh_reuse_impl
 ):
     """o_proj's MXFP8 input from the attention (ATOM_MINIMAX_M3_PA_MXFP8_OUT)
     equals the split path it replaces bit for bit: the BF16-only attention, then
@@ -354,7 +378,14 @@ def test_nvfp4_attention_mxfp8_output_is_bf16_then_quantize_fp8(
     itself, not a re-split one. A padded bucket's extra rows are FP8 zeros with
     E8M0 1.0 scales. ``hkv`` 4: DP x TP1's 64 query heads over 4 KV heads a GPU,
     the (row, kv head) sequences writing the row-major ``[rows, 64 * D]``
-    activation."""
+    activation. ``prefill``: the paged decode (ATOM_M3_SPARSE_PREFILL_REUSE=0);
+    ``prefill-reuse``: the reuse kernel with its defaults (aiter's
+    ``M31_PREFILL_CALL``, v3's own MXFP8 store); ``prefill-reuse-v3mx``: v3 at 8
+    tokens with ``min_ctas=0``, which keeps these small grids on v3.
+
+    The oracle runs the same kernel: the reuse kernel accumulates a token's pages
+    in its tile's union order, so its BF16 rows equal the paged decode's to
+    rounding only."""
     from aiter import dtypes
 
     from atom.model_ops.blockscale import quantize_fp8
@@ -366,6 +397,17 @@ def test_nvfp4_attention_mxfp8_output_is_bf16_then_quantize_fp8(
     )
 
     torch.manual_seed(11)
+    reuse = phase.startswith("prefill-reuse")
+    if reuse:
+        _needs_reuse_kernel()
+    monkeypatch.setenv("ATOM_M3_SPARSE_PREFILL_REUSE_MIN_ROWS", "1")
+    monkeypatch.setenv("ATOM_M3_SPARSE_PREFILL_REUSE", str(int(reuse)))
+    for name in ("IMPL", "TQ", "OPTS"):
+        monkeypatch.delenv(f"ATOM_M3_SPARSE_PREFILL_REUSE_{name}", raising=False)
+    if phase == "prefill-reuse-v3mx":
+        monkeypatch.setenv("ATOM_M3_SPARSE_PREFILL_REUSE_IMPL", "v3")
+        monkeypatch.setenv("ATOM_M3_SPARSE_PREFILL_REUSE_TQ", "8")
+        monkeypatch.setenv("ATOM_M3_SPARSE_PREFILL_REUSE_OPTS", "min_ctas=0")
     blocks, topk, maxb, heads = 4096 // hkv, 16, 48, 16 * hkv
     stage = torch.randn(blocks, 2, PAGE, hkv, D, device=DEV).to(torch.bfloat16)
     kp = torch.zeros(blocks, hkv, PAGE, D // 2, dtype=torch.uint8, device=DEV)
@@ -401,3 +443,78 @@ def test_nvfp4_attention_mxfp8_output_is_bf16_then_quantize_fp8(
     assert torch.equal(scales[:rows].view(torch.uint8), ref_s.view(torch.uint8))
     assert not fp8[rows:].view(torch.uint8).any()
     assert (scales[rows:].view(torch.uint8) == 127).all()
+
+
+@gfx1250_only
+@pytest.mark.parametrize("hkv", [1, 4], ids=["hkv1", "hkv4"])
+@pytest.mark.parametrize(
+    "impl, tq, opts",
+    [
+        ("", 0, ""),
+        ("v1", 4, ""),
+        ("v2", 2, ""),
+        ("v3", 8, "min_ctas=0"),
+        ("v3", 8, ""),
+    ],
+    ids=["default", "v1", "v2", "v3", "v3-min-ctas"],
+)
+@pytest.mark.parametrize("rows", [256, 2048, 9000])
+def test_nvfp4_prefill_reuse_bf16_matches_paged_decode(
+    impl, tq, opts, rows, hkv, monkeypatch, fresh_reuse_impl
+):
+    """The reuse prefill (ATOM_M3_SPARSE_PREFILL_REUSE; ``default``: unset
+    ``_IMPL`` / ``_TQ``, aiter's M3.1 call, v3 at 8 tokens a tile) against the
+    paged decode it replaces, BF16 output, to rounding: a token's pages
+    accumulate in its tile's union order, and v3's PV runs on FP16 operands.
+    ``v3`` keeps these grids on v3 (``min_ctas=0``); ``v3-min-ctas`` and
+    ``default`` let aiter pick (v2 on grids under its ``min_ctas`` v3 CTAs)."""
+    _needs_reuse_kernel()
+    from atom.model_ops.minimax_m3.nvfp4_kernels.store import kv_nvfp4_store
+    from atom.model_ops.minimax_m3.sparse_attn_nvfp4 import (
+        nvfp4_page_table,
+        nvfp4_sparse_attention,
+        prefill_rows,
+    )
+
+    torch.manual_seed(13)
+    for name, value in (("IMPL", impl), ("TQ", str(tq)), ("OPTS", opts)):
+        monkeypatch.setenv(f"ATOM_M3_SPARSE_PREFILL_REUSE_{name}", value)
+    blocks, topk, heads = 4096 // hkv, 16, 16 * hkv
+    stage = torch.randn(blocks, 2, PAGE, hkv, D, device=DEV).to(torch.bfloat16)
+    kp = torch.zeros(blocks, hkv, PAGE, D // 2, dtype=torch.uint8, device=DEV)
+    ks = torch.zeros(blocks, hkv, PAGE, D // 16, dtype=torch.uint8, device=DEV)
+    vp, vs = torch.zeros_like(kp), torch.zeros_like(ks)
+    kv_nvfp4_store(stage, torch.arange(blocks * PAGE, device=DEV), kp, ks, vp, vs)
+    # Prefill rows of three requests (cached prefix + new tokens), each with its
+    # own block table (distinct pages). A request's tokens share most of their
+    # picks (a request-wide preference, one in eight re-drawn per token), so
+    # the tiles' unions are small and v3's shared ring runs; a token's picks
+    # are distinct earlier blocks, its tail block last.
+    nreq = 3
+    cu = torch.tensor([0, rows // 3, 2 * rows // 3, rows], device=DEV)
+    prefix = torch.tensor([3000, 500, 7000], device=DEV)
+    row_req, row_seq = prefill_rows(cu, prefix, rows)
+    maxb = int((prefix.max() + rows + PAGE - 1) // PAGE) + 1
+    bt = torch.stack([torch.randperm(blocks, device=DEV)[:maxb] for _ in range(nreq)])
+    bt = bt.to(torch.int32)
+    full = (row_seq + PAGE - 1) // PAGE - 1  # earlier full blocks a token sees
+    pref = torch.rand(hkv, nreq, maxb, device=DEV)[:, row_req.long()]
+    redraw = torch.rand(hkv, rows, maxb, device=DEV) < 0.125
+    key = torch.where(redraw, torch.rand(hkv, rows, maxb, device=DEV), pref)
+    blk = torch.arange(maxb, device=DEV)
+    key = key.masked_fill(blk >= full[None, :, None], 2.0)
+    order = key.argsort(-1)[..., : topk - 1]
+    idx = torch.full((hkv, rows, topk), -1, dtype=torch.int32, device=DEV)
+    idx[..., : topk - 1] = torch.where(order < full[None, :, None], order, -1)
+    idx[..., topk - 1] = full
+    q = torch.randn(rows, heads, D, device=DEV).to(torch.bfloat16)
+    q[:, ::5] *= 16
+    table = nvfp4_page_table(idx, bt, row_req, row_seq)
+    args = (q, kp, ks, vp, vs, idx, bt, row_req, row_seq, D**-0.5)
+    monkeypatch.setenv("ATOM_M3_SPARSE_PREFILL_REUSE", "0")
+    paged = nvfp4_sparse_attention(*args, page_table=table, quantized_direct=True)
+    monkeypatch.setenv("ATOM_M3_SPARSE_PREFILL_REUSE", "1")
+    reuse = nvfp4_sparse_attention(*args, page_table=table, quantized_direct=True)
+    torch.cuda.synchronize()
+    assert reuse.isfinite().all()
+    torch.testing.assert_close(reuse, paged, atol=3e-2, rtol=3e-2)
