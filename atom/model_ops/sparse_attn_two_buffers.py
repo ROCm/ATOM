@@ -181,6 +181,34 @@ def _cu_count(device):
     return torch.cuda.get_device_properties(device).multi_processor_count
 
 
+@functools.lru_cache
+def _max_shared_mem(device_index):
+    """The device's shared memory (LDS) a program may use, in bytes."""
+    props = triton.runtime.driver.active.utils.get_device_properties(device_index)
+    return props["max_shared_mem"]
+
+
+def _tile_shared_bytes(block_h, block_d, block_k, elem_size):
+    """Shared memory the kernel's tiles take: the query tile, one key tile and
+    the probability tile, in the query dtype. Triton 3.8 reports 83968 bytes
+    for the 64-head tile at D 512, key tile 16, BF16 -- this sum."""
+    return (block_h * block_d + block_k * block_d + block_h * block_k) * elem_size
+
+
+def _head_tile(rows, block_d, block_k, elem_size, max_shared):
+    """(heads a program, waves): the 64-head tile from `_WIDE_ROWS` rows on
+    where it fits the device's shared memory, else the 16-head tile.
+
+    The 64-head tile at D 512 takes 82 KiB: it fits MI355X (160 KiB) but not
+    MI308X (64 KiB), where it fails to launch. There the wide rows keep the
+    16-head tile, the concatenating `sparse_attn`'s output bit for bit."""
+    if rows >= _WIDE_ROWS and (
+        _tile_shared_bytes(_WIDE[0], block_d, block_k, elem_size) <= max_shared
+    ):
+        return _WIDE
+    return _NARROW
+
+
 def sparse_attn_two_buffers(
     q: torch.Tensor,
     kv: torch.Tensor,
@@ -198,8 +226,9 @@ def sparse_attn_two_buffers(
     `first_only`: how many leading list positions the caller guarantees to
     hold only rows of `kv` (or -1); 0 makes no assumption. Below
     `_WIDE_ROWS` query rows the result is `_sparse_attn_triton`'s on the
-    concatenation, bit for bit; from there on the 64-head tile sums the same
-    terms in another order.
+    concatenation, bit for bit; from there on the 64-head tile (where it fits
+    the device's shared memory, `_head_tile`) sums the same terms in another
+    order.
     """
     B, M, H, D = q.shape
     K = topk_idxs.shape[-1]
@@ -212,10 +241,13 @@ def sparse_attn_two_buffers(
     block_d = triton.next_power_of_2(D)
     block_k = 16 if D >= 256 else 32
     k_first = (first_only // block_k) * block_k
-    if B * M >= _WIDE_ROWS:
-        block_h, num_warps = _WIDE
-    else:
-        block_h, num_warps = _NARROW
+    device_index = q.device.index
+    if device_index is None:
+        device_index = torch.cuda.current_device()
+    block_h, num_warps = _head_tile(
+        B * M, block_d, block_k, q.element_size(), _max_shared_mem(device_index)
+    )
+    if block_h != _WIDE[0]:
         # The one-buffer tiles are worth their second loop only while every
         # program has a CU to itself. Past that the single-loop form (every
         # tile selects) shares a CU better: MI355X, 65 rows = 260 programs,

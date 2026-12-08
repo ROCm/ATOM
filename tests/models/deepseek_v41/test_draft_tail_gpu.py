@@ -178,6 +178,18 @@ def test_the_wide_tile_sums_the_same_terms(batch):
     torch.testing.assert_close(got, narrow, atol=4e-3, rtol=1.6e-2)
 
 
+# Rows 100 and 320 where the 64-head tile does not fit the device (MI308X).
+@pytest.mark.parametrize("batch", [20, 64])
+def test_the_wide_rows_keep_the_narrow_tile_where_the_wide_one_does_not_fit(
+    batch, monkeypatch
+):
+    inputs = _attention_inputs(batch, seed=200 + batch)
+    small = two_buffers._tile_shared_bytes(two_buffers._WIDE[0], DIM, 16, 2) - 1
+    monkeypatch.setattr(two_buffers, "_max_shared_mem", lambda _device: small)
+    got = draft_attention(*inputs[:4], inputs[4], SCALE)
+    assert torch.equal(got, _concatenating(*inputs))
+
+
 def test_the_draft_concatenates_off_the_triton_attention(monkeypatch):
     inputs = _attention_inputs(3, seed=7)
     monkeypatch.setenv("ATOM_USE_TRITON_ATTN", "0")
