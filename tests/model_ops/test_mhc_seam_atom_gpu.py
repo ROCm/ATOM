@@ -22,11 +22,11 @@ if not torch.cuda.is_available() or torch.version.hip is None:
     pytest.skip("requires a real ROCm GPU", allow_module_level=True)
 
 aiter = pytest.importorskip("aiter")
-from aiter.jit.utils.chip_info import get_gfx_runtime  # noqa: E402
-from aiter.ops.mega_mhc import mega_mhc  # noqa: E402
+from aiter.jit.utils.chip_info import get_gfx_runtime
+from aiter.ops.mega_mhc import mega_mhc
 
-from atom.model_ops.deepseek_v41 import mhc_pre_delayed as seam  # noqa: E402
-from atom.model_ops.deepseek_v41.mhc_seam_gfx942 import seam_gates_norm  # noqa: E402
+from atom.model_ops.deepseek_v41 import mhc_pre_delayed as seam
+from atom.model_ops.deepseek_v41.mhc_seam_gfx942 import seam_gates_norm
 
 if get_gfx_runtime() != "gfx942":
     pytest.skip("ATOM's seam replaces gfx942's ASM seam", allow_module_level=True)
@@ -129,17 +129,17 @@ def test_pre_delayed_dispatch_bitwise(rows, token_quant, monkeypatch, request):
     """`pre_delayed` with ATOM's seam on equals it off (mega_mhc), output for
     output, on the model's (1, T, ...) shapes."""
     residual, sublayer, fn, scale, base, post, comb, pre, weight = _inputs(rows, 5)
-    kwargs = dict(
-        rms_eps=1e-20,
-        hc_eps=1e-6,
-        sinkhorn_iters=20,
-        post_mult=2.0,
-        norm_eps=NORM_EPS,
-        token_quant=token_quant,
-        sublayer_output=sublayer[None],
-        post_mix=post.view(1, rows, HC),
-        combination=comb[None],
-    )
+    kwargs = {
+        "rms_eps": 1e-20,
+        "hc_eps": 1e-6,
+        "sinkhorn_iters": 20,
+        "post_mult": 2.0,
+        "norm_eps": NORM_EPS,
+        "token_quant": token_quant,
+        "sublayer_output": sublayer[None],
+        "post_mix": post.view(1, rows, HC),
+        "combination": comb[None],
+    }
     request.addfinalizer(seam.use_atom_seam.cache_clear)
     outs = []
     for flag in ("0", "1"):

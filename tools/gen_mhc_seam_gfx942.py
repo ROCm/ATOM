@@ -106,10 +106,10 @@ def main():
     for name, gen in BLOCKS.items():
         pat = re.compile(
             rf"(    # --- BEGIN GENERATED {name}\n).*?(    # --- END GENERATED {name}\n)",
-            re.S,
+            re.DOTALL,
         )
         assert pat.search(src), name
-        src = pat.sub(lambda m: m.group(1) + "\n".join(gen()) + "\n" + m.group(2), src)
+        src = pat.sub(lambda m, gen=gen: m.group(1) + "\n".join(gen()) + "\n" + m.group(2), src)
     MODULE.write_text(src)
 
 
