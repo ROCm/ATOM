@@ -682,7 +682,7 @@ def test_drain_and_keep_resume_modes_do_not_cancel_each_other():
 
     # Active drain refuses a concurrent keep pause, release_memory, and weights_stopped.
     assert "a drain is active" in _pause(engine, mode="keep")["error"]
-    handler, out = _handler(engine)
+    handler, _ = _handler(engine)
     assert "a drain is active" in handler._handle_release_memory({})["error"]
     assert "a drain is active" in handler._handle_weights_stopped({})["error"]
 
