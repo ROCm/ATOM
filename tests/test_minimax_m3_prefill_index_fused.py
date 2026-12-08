@@ -22,7 +22,6 @@ import types
 
 import pytest
 import torch
-
 from conftest import gpu_stack_import
 
 m = gpu_stack_import("atom.model_ops.minimax_m3.index_topk")

@@ -150,6 +150,7 @@ def test_a_declined_call_is_not_recorded(launches):
 
 # ---- the model side ----
 
+
 class _Layer(torch.nn.Module):
     """A decoder layer as `_defer_ep_tail_now` reads it: hooks, `_next_layer`, `_ep_tail_norm`."""
 
@@ -202,7 +203,7 @@ def test_input_norm_op_falls_back_to_the_tp1_norm(monkeypatch):
     monkeypatch.setitem(sys.modules, "atom.model_ops.gemma_rmsnorm_mxfp8", norm)
     monkeypatch.setattr(T, "ep_tail_input_norm", lambda *a: None)
     x = torch.zeros(2, 4, H, dtype=torch.bfloat16)
-    oq, oqs, orr = mm.minimax_m3_ep_tail_input_norm(x, x, torch.zeros(H), 1e-6)
+    oq, oqs, _ = mm.minimax_m3_ep_tail_input_norm(x, x, torch.zeros(H), 1e-6)
     assert len(seen) == 1 and tuple(seen[0][0].shape) == (8, H)
     assert tuple(oq.shape) == (2, 4, H) and tuple(oqs.shape) == (2, 4, H // 32)
 

@@ -36,7 +36,11 @@ def _runner(drafter, producer=False):
 
 
 def _stage(monkeypatch, mr, world_size=1, last=True):
-    monkeypatch.setattr(mr, "get_pp_group", lambda: types.SimpleNamespace(world_size=world_size, is_last_rank=last))
+    monkeypatch.setattr(
+        mr,
+        "get_pp_group",
+        lambda: types.SimpleNamespace(world_size=world_size, is_last_rank=last),
+    )
 
 
 def test_dspark_consumer_warms(mr, monkeypatch):
@@ -48,15 +52,25 @@ def test_dspark_consumer_warms(mr, monkeypatch):
     "drafter, producer, tr_hybrid",
     [
         (None, False, False),  # no drafter
-        (_Drafter(captures_aux=False), False, False),  # no aux taps: compute_draft_kv returns at once
-        (_Drafter(duplicates=True), False, False),  # EAGLE: the write is propose's own first step
+        (
+            _Drafter(captures_aux=False),
+            False,
+            False,
+        ),  # no aux taps: compute_draft_kv returns at once
+        (
+            _Drafter(duplicates=True),
+            False,
+            False,
+        ),  # EAGLE: the write is propose's own first step
         (_Drafter(), True, False),  # a PD producer: no decode graphs to serve
         (_Drafter(), False, True),  # TR hybrid: no whole-forward decode graph
     ],
 )
 def test_no_warm_where_no_decode_write(mr, monkeypatch, drafter, producer, tr_hybrid):
     _stage(monkeypatch, mr)
-    assert not mr.ModelRunner._draft_kv_warm_supported(_runner(drafter, producer), tr_hybrid)
+    assert not mr.ModelRunner._draft_kv_warm_supported(
+        _runner(drafter, producer), tr_hybrid
+    )
 
 
 def test_no_warm_on_a_non_last_pp_stage(mr, monkeypatch):

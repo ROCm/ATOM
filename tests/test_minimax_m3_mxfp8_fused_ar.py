@@ -495,7 +495,7 @@ def test_tp1_norm_writes_bf16_and_mxfp8_in_one_launch(mods, monkeypatch):
         x, residual, norm
     )
 
-    (q8, s8, xin, weight, eps), kw = fused.call_args
+    (_q8, s8, xin, weight, eps), kw = fused.call_args
     assert xin.shape == (6, HIDDEN) and eps == 1e-6
     assert weight.data_ptr() == norm.weight.data_ptr()
     assert s8.dtype == torch.float8_e8m0fnu and s8.shape == (6, HIDDEN // 32)

@@ -10,14 +10,14 @@ from atom.utils import envs
 if not torch.cuda.is_available():
     pytest.skip("needs a GPU", allow_module_level=True)
 
-from aiter.jit.utils.chip_info import get_gfx_runtime  # noqa: E402
+from aiter.jit.utils.chip_info import get_gfx_runtime
 
 if get_gfx_runtime() != "gfx1250":
     pytest.skip("the FlyDSL CP scorer is gfx1250-only", allow_module_level=True)
 
-from atom.model_ops.minimax_m3 import indexer_cp_score_flydsl as fly  # noqa: E402
-from atom.model_ops.minimax_m3.index_fp4 import index_fp4_store  # noqa: E402
-from atom.model_ops.minimax_m3.indexer_context_parallel import (  # noqa: E402
+from atom.model_ops.minimax_m3 import indexer_cp_score_flydsl as fly
+from atom.model_ops.minimax_m3.index_fp4 import index_fp4_store
+from atom.model_ops.minimax_m3.indexer_context_parallel import (
     indexer_context_scores,
 )
 
@@ -31,16 +31,24 @@ def _cache(bs, lens, bound_blocks, seed, mode):
     payload = torch.empty(pages, PAGE, D // 2, dtype=torch.uint8, device=DEV)
     scale = torch.empty(pages, PAGE, D // 16, dtype=torch.uint8, device=DEV)
     if mode == "ties":
-        base = (torch.randn(4 * PAGE, D, device=DEV, generator=g) * 3).to(torch.bfloat16)
+        base = (torch.randn(4 * PAGE, D, device=DEV, generator=g) * 3).to(
+            torch.bfloat16
+        )
         keys = base.repeat(-(-pages // 4), 1)[: pages * PAGE]
     elif mode == "zero":
         keys = torch.zeros(pages * PAGE, D, device=DEV, dtype=torch.bfloat16)
     else:
-        keys = (torch.randn(pages * PAGE, D, device=DEV, generator=g) * 3).to(torch.bfloat16)
+        keys = (torch.randn(pages * PAGE, D, device=DEV, generator=g) * 3).to(
+            torch.bfloat16
+        )
     index_fp4_store(keys, torch.arange(pages * PAGE, device=DEV), payload, scale)
     if mode == "nan":  # NaN E4M3 scales: single rows and whole pages
-        scale.view(-1)[torch.randint(0, scale.numel(), (64,), device=DEV, generator=g)] = 0x7F
-        scale[torch.randint(0, pages, (max(1, pages // 8),), device=DEV, generator=g)] = 0xFF
+        scale.view(-1)[
+            torch.randint(0, scale.numel(), (64,), device=DEV, generator=g)
+        ] = 0x7F
+        scale[
+            torch.randint(0, pages, (max(1, pages // 8),), device=DEV, generator=g)
+        ] = 0xFF
     if mode == "raw":  # every byte pattern, NaN scales included
         payload.random_(0, 256, generator=g)
         scale.random_(0, 256, generator=g)
@@ -60,8 +68,20 @@ CASES = [
     (8, [1, 2, 7, 8, 9, 127, 128, 129], 4096, 8, 4, 4, "rand"),
     (8, [1, 2, 7, 8, 9, 127, 128, 129], 4096, 1, 4, 4, "rand"),
     (5, [1000, 999, 4097, 70000, 3], 131072, 4, 4, 4, "rand"),
-    (24, [int(x) for x in torch.randint(1, 300000, (24,), generator=torch.Generator().manual_seed(1))],
-     307200, 8, 4, 4, "rand"),
+    (
+        24,
+        [
+            int(x)
+            for x in torch.randint(
+                1, 300000, (24,), generator=torch.Generator().manual_seed(1)
+            )
+        ],
+        307200,
+        8,
+        4,
+        4,
+        "rand",
+    ),
     (12, [17000 + 997 * i for i in range(12)], 65536, 8, 4, 4, "ties"),
     (6, [17000, 3000, 129, 40000, 640, 100000], 131072, 8, 4, 4, "zero"),
     (6, [17000, 3000, 1290, 40000, 6400, 100000], 131072, 8, 4, 4, "nan"),
@@ -88,15 +108,21 @@ def test_flydsl_scores_match_triton(case, monkeypatch):
         ref = indexer_context_scores(*args, index_scale=scale, fill_dead_slots=False)
         monkeypatch.setenv("ATOM_M3_CP_SCORE_FLYDSL", "1")
         got = torch.full_like(ref, float("nan"))
-        fly.cp_scores_fp4(q, payload, scale, bt, seq, bound, rank, world, mq, D**-0.5, got)
+        fly.cp_scores_fp4(
+            q, payload, scale, bt, seq, bound, rank, world, mq, D**-0.5, got
+        )
         via = indexer_context_scores(*args, index_scale=scale, fill_dead_slots=False)
         torch.cuda.synchronize()
         rb = torch.clamp((seq.long() + PAGE - 1) // PAGE, max=bound_blocks)
         live = torch.clamp((rb - rank + world - 1) // world, min=0)
         m = torch.arange(ref.shape[2], device=DEV)[None, :] < live[:, None]
         m = m.repeat_interleave(mq, 0)[None].expand(heads, -1, -1)
-        assert torch.equal(ref.view(torch.int32)[m], got.view(torch.int32)[m]), f"rank {rank}"
-        assert torch.equal(ref.view(torch.int32)[m], via.view(torch.int32)[m]), f"rank {rank} via flag"
+        assert torch.equal(
+            ref.view(torch.int32)[m], got.view(torch.int32)[m]
+        ), f"rank {rank}"
+        assert torch.equal(
+            ref.view(torch.int32)[m], via.view(torch.int32)[m]
+        ), f"rank {rank} via flag"
         assert torch.isnan(got[~m]).all(), f"rank {rank}: a dead slot was written"
 
 
@@ -120,8 +146,19 @@ def test_flydsl_scores_graph_replay(monkeypatch):
         out.fill_(float("nan"))
         graph.replay()
         monkeypatch.setenv("ATOM_M3_CP_SCORE_FLYDSL", "0")
-        ref = indexer_context_scores(q, payload, bt, seq, bound, 1, world, mq, D**-0.5,
-                                     index_scale=scale, fill_dead_slots=False)
+        ref = indexer_context_scores(
+            q,
+            payload,
+            bt,
+            seq,
+            bound,
+            1,
+            world,
+            mq,
+            D**-0.5,
+            index_scale=scale,
+            fill_dead_slots=False,
+        )
         monkeypatch.setenv("ATOM_M3_CP_SCORE_FLYDSL", "1")
         torch.cuda.synchronize()
         rb = (seq.long() + PAGE - 1) // PAGE
@@ -147,22 +184,59 @@ def test_flydsl_cp_selection_matches_tp(case, init, local_keep, monkeypatch):
         pytest.skip("one head a rank")
     bb = -(-bound // PAGE)
     payload, scale, bt, seq = _cache(bs, lens, bb, 100 + case, mode)
-    q = torch.randn(bs * mq, heads, D, device=DEV, dtype=torch.bfloat16,
-                    generator=torch.Generator(device=DEV).manual_seed(case))
+    q = torch.randn(
+        bs * mq,
+        heads,
+        D,
+        device=DEV,
+        dtype=torch.bfloat16,
+        generator=torch.Generator(device=DEV).manual_seed(case),
+    )
     monkeypatch.setenv("ATOM_M3_CP_SCORE_FLYDSL", "1")
     keys = [
         local_candidate_keys(
-            indexer_context_scores(q, payload, bt, seq, bound, r, world, mq, D**-0.5,
-                                   index_scale=scale, fill_dead_slots=False),
-            seq, 16, r, world, mq, bb, init, local_keep,
+            indexer_context_scores(
+                q,
+                payload,
+                bt,
+                seq,
+                bound,
+                r,
+                world,
+                mq,
+                D**-0.5,
+                index_scale=scale,
+                fill_dead_slots=False,
+            ),
+            seq,
+            16,
+            r,
+            world,
+            mq,
+            bb,
+            init,
+            local_keep,
         )
         for r in range(world)
     ]
     for h in range(heads):
-        got = merge_candidate_keys(torch.stack([k[h] for k in keys]), bt, seq, 16, init, local_keep, mq)
+        got = merge_candidate_keys(
+            torch.stack([k[h] for k in keys]), bt, seq, 16, init, local_keep, mq
+        )
         ref = minimax_m3_index_topk_decode(
-            q[:, h : h + 1].contiguous(), payload, bt, seq, bound, 16, init, local_keep, 1, D**-0.5,
-            emit_sparse_block_table=True, max_query_len=mq, index_kv_scale=scale,
+            q[:, h : h + 1].contiguous(),
+            payload,
+            bt,
+            seq,
+            bound,
+            16,
+            init,
+            local_keep,
+            1,
+            D**-0.5,
+            emit_sparse_block_table=True,
+            max_query_len=mq,
+            index_kv_scale=scale,
         )
         for name, a, b in zip(("indices", "sparse_bt", "sparse_ctx"), ref, got):
             assert torch.equal(a, b), f"head {h}: {name}"

@@ -40,10 +40,15 @@ def tp1_gemma_rms_norm_mxfp8(x, res, w, eps):
     from aiter.ops.fused_qk_rmsnorm_group_quant import fused_qk_rmsnorm_group_quant
 
     q = torch.empty(x.shape, dtype=torch.float8_e4m3fn, device=x.device)
-    qs = torch.empty((x.shape[0], x.shape[1] // 32), dtype=torch.float8_e8m0fnu, device=x.device)
+    qs = torch.empty(
+        (x.shape[0], x.shape[1] // 32), dtype=torch.float8_e8m0fnu, device=x.device
+    )
     ro = torch.empty_like(x)
-    fused_qk_rmsnorm_group_quant(q, qs, x, w, eps, q_res_out=ro, q_residual=res, group_size=32, gemma_norm=True)
+    fused_qk_rmsnorm_group_quant(
+        q, qs, x, w, eps, q_res_out=ro, q_residual=res, group_size=32, gemma_norm=True
+    )
     return q, qs, ro
+
 
 H, TOPK, EPS = 6144, 4, 1e-6
 SLOT = H * 2 + 512  # a padded slot pitch: the reduce must stay inside each slot's row

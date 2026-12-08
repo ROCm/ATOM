@@ -185,6 +185,9 @@ def _config(*, step=STEP, layout="m3", hf_config=None, dcp=1, pp=1, **kvc):
         pipeline_parallel_size=pp,
         offload_min_load_tokens=BLOCK,
         max_num_batched_tokens=step,
+        kv_progress_doorbell_addr=None,
+        prefill_context_parallel_size=1,
+        sequence_parallel_size=1,
     )
 
 
@@ -731,7 +734,9 @@ def test_a_demotion_whose_fence_fails_is_unsaved_and_backs_off(lmcache, monkeypa
     monkeypatch.setattr(dense_connector.torch.cuda, "Event", no_fence)
     worker = M3OffloadConnector.__new__(M3OffloadConnector)
     worker._init_worker_common(
-        SimpleNamespace(kv_transfer_config={"kv_role": "offload"})
+        SimpleNamespace(
+            kv_transfer_config={"kv_role": "offload"}, kv_progress_doorbell_addr=None
+        )
     )
     worker._early_release = True  # as the M3 worker runs
     worker.start_load_kv(meta)
@@ -1679,10 +1684,16 @@ def _pp_head(monkeypatch, connector, scheduler=None):
 
     def core_init(self, _config, *_args):
         self.scheduler, self.kv_transfer_enabled, self.label = scheduler, True, "head"
+        self.runner_mgr = SimpleNamespace(label="head")
 
     reports = _StageReports()
     monkeypatch.setattr(pp_engine_core.EngineCore, "__init__", core_init)
     monkeypatch.setattr(pp_engine_core, "PPStageTransport", lambda *a, **k: reports)
+    monkeypatch.setattr(pp_engine_core, "pp_ipc_enabled", lambda _config: False)
+    # a lazy LMCache tier: no stage pushes load terminals (Mooncake Store only)
+    monkeypatch.setattr(
+        pp_engine_core, "stages_push_load_terminals", lambda _config: False
+    )
     config = SimpleNamespace(
         pipeline_parallel_size=PP,
         parallel_config=SimpleNamespace(

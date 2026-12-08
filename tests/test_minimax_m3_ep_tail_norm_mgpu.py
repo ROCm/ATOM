@@ -59,15 +59,20 @@ def _emulate_tail(slots, add, scale):
         out = (out.float() * scale).bfloat16()
     return (out.float() + add.float()).bfloat16()
 
+
 def tp1_gemma_rms_norm_mxfp8(x, res, w, eps):
     """The TP 1 input norm the fused launch mirrors: aiter's fused_qk_rmsnorm_group_quant (residual add + Gemma
     RMSNorm + group-32 MXFP8): (E4M3, E8M0, residual)."""
     from aiter.ops.fused_qk_rmsnorm_group_quant import fused_qk_rmsnorm_group_quant
 
     q = torch.empty(x.shape, dtype=torch.float8_e4m3fn, device=x.device)
-    qs = torch.empty((x.shape[0], x.shape[1] // 32), dtype=torch.float8_e8m0fnu, device=x.device)
+    qs = torch.empty(
+        (x.shape[0], x.shape[1] // 32), dtype=torch.float8_e8m0fnu, device=x.device
+    )
     ro = torch.empty_like(x)
-    fused_qk_rmsnorm_group_quant(q, qs, x, w, eps, q_res_out=ro, q_residual=res, group_size=32, gemma_norm=True)
+    fused_qk_rmsnorm_group_quant(
+        q, qs, x, w, eps, q_res_out=ro, q_residual=res, group_size=32, gemma_norm=True
+    )
     return q, qs, ro
 
 

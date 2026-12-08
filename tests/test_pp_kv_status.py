@@ -606,8 +606,10 @@ def test_a_pp_engine_core_takes_the_push_choice_from_its_config(
 
     def engine_core_init(self, config, input_address, output_address):
         self.label = "pp-head"
+        self.runner_mgr = SimpleNamespace(label="mgr")
         self.scheduler = SimpleNamespace(
-            block_manager=SimpleNamespace(enable_prefix_caching=False)
+            block_manager=SimpleNamespace(enable_prefix_caching=False),
+            kv_connector=None,
         )
 
     # The class's own module and base: modules imported under the stub are dropped.

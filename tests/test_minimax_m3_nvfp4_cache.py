@@ -222,6 +222,8 @@ def test_nvfp4_index_cache_is_one_9216_byte_uint8_page():
         (INDEX_PAGE_BYTES,),
         torch.uint8,
         (-1, INDEX_PAGE_BYTES),
+        None,
+        None,
     )
     with pytest.raises(ValueError, match="NVFP4 index cache is 128-wide"):
         b._index_cache_spec(256)

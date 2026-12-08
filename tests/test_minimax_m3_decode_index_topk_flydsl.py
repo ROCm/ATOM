@@ -17,7 +17,6 @@ import types
 
 import pytest
 import torch
-
 from conftest import gpu_stack_import
 
 from atom.utils import envs
@@ -180,7 +179,6 @@ def test_aiter_runs_the_whole_indexer(monkeypatch, serves, emit):
     monkeypatch.setattr(m, "_decode_index_score_tiled_kernel", Launch())
     monkeypatch.setattr(m, "_launch_select", lambda *a, **kw: launched.append("select"))
     monkeypatch.setattr(m, "get_gfx_runtime", lambda: "gfx1250")
-    monkeypatch.setattr(m, "get_gfx", lambda: "gfx1250")
     q, payload, scale, bt, seq = _inputs()
     kw = {}
     if emit:

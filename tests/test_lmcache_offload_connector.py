@@ -5931,7 +5931,7 @@ def _m31_pp4_config(pp_rank: int):
         tensor_parallel_size=1,
         pipeline_parallel_size=4,
         kv_cache_dtype="fp8",
-        index_cache_dtype="fp4",
+        index_cache_dtype="v4g_fp4",
         parallel_config=SimpleNamespace(pipeline_parallel_rank=pp_rank),
         speculative_config=SimpleNamespace(draft_model_hf_config=draft),
     )
@@ -8582,6 +8582,8 @@ class TestBothSavePathsKeepTheAsyncSaveContract:
         lifecycle.finish(False)
         lifecycle.release_source()
         assert log == ["release", ("terminal", False)]
+
+
 @pytest.mark.parametrize("pp", [1, 4])
 def test_m31_tier_horizon_is_the_budget_over_kv_bytes_per_token(monkeypatch, pp):
     """`lmcache_tier_horizon_tokens`, the size of cached_first's tier index:

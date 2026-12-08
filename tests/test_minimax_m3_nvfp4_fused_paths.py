@@ -675,13 +675,13 @@ def test_nvfp4_prefill_reuse_bf16_matches_paged_decode(
 @pytest.mark.parametrize("mxfp8", [True, False], ids=["mxfp8", "bf16"])
 def test_nvfp4_attention_fused_reduce(rows, pad, mxfp8, monkeypatch):
     """ATOM_M3_PA_FUSED_REDUCE: decode rows merge their top-k window inside the
-    paged attention (a cluster a row while every row's cluster is resident,
-    else one CTA a row) instead of the PS reduce kernel. The MXFP8 bytes are
+    paged attention (aiter's ``pa_decode_m31``: a cluster a row while every
+    row's cluster is resident, else one CTA a row) instead of the PS reduce kernel. The MXFP8 bytes are
     o_proj's ``quantize_fp8`` of the BF16 output of that same call (store_output
     forced on), which matches the unfused split's BF16 output to BF16 rounding
     (a different split merges the softmax in another order); padded bucket rows
     are FP8 zeros with E8M0 1.0 scales."""
-    import aiter.ops.flydsl.pa_decode as flydsl_pa
+    import aiter.ops.flydsl.pa_decode_m31 as flydsl_pa
     from aiter import dtypes
 
     from atom.model_ops.blockscale import quantize_fp8
@@ -714,7 +714,7 @@ def test_nvfp4_attention_fused_reduce(rows, pad, mxfp8, monkeypatch):
     bf16_split = nvfp4_sparse_attention(*args, page_table=table, quantized_direct=False)
 
     monkeypatch.setenv("ATOM_M3_PA_FUSED_REDUCE", "1")
-    pa_decode = flydsl_pa.pa_decode
+    pa_decode = flydsl_pa.pa_decode_m31
     seen = []
 
     def keep_bf16(*a, **kw):
@@ -722,7 +722,7 @@ def test_nvfp4_attention_fused_reduce(rows, pad, mxfp8, monkeypatch):
         kw["store_output"] = True
         return pa_decode(*a, **kw)
 
-    monkeypatch.setattr(flydsl_pa, "pa_decode", keep_bf16)
+    monkeypatch.setattr(flydsl_pa, "pa_decode_m31", keep_bf16)
     kw = {}
     if mxfp8:
         fp8 = torch.full((rows + pad, 16 * D), 0x7F, dtype=torch.uint8, device=DEV)

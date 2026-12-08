@@ -17,23 +17,23 @@ import torch
 
 pytest.importorskip("lmcache")
 
-from lmcache.v1.token_database import ChunkedTokenDatabase  # noqa: E402
+from lmcache.v1.token_database import ChunkedTokenDatabase
 
-from atom.kv_transfer.disaggregation.types import SaveOperationId  # noqa: E402
-from atom.kv_transfer.offload import config as offcfg  # noqa: E402
-from atom.kv_transfer.offload.dense.connector import (  # noqa: E402
+from atom.kv_transfer.disaggregation.types import SaveOperationId
+from atom.kv_transfer.offload import config as offcfg
+from atom.kv_transfer.offload._offload_common import tokens_to_tensor
+from atom.kv_transfer.offload.dense.connector import (
     DenseOffloadConnector,
 )
-from atom.kv_transfer.offload.hybrid.m3.connector import (  # noqa: E402
+from atom.kv_transfer.offload.hybrid.m3.connector import (
     M3OffloadConnector,
     M3OffloadScheduler,
 )
-from atom.kv_transfer.offload.metadata import (  # noqa: E402
+from atom.kv_transfer.offload.metadata import (
     LMCacheReqMeta,
     PrehashedSave,
     SaveSpec,
 )
-from atom.kv_transfer.offload._offload_common import tokens_to_tensor  # noqa: E402
 
 CHUNK = 8
 
@@ -303,7 +303,7 @@ def test_worker_stores_the_token_path_keys():
         prehashed_save=PrehashedSave(start=2 * CHUNK, hashes=tuple(hashes[2:5])),
     )
     worker._do_save_req(req, producer_event=None)
-    keys, objs = engine.storage_manager.put[-1]
+    keys, _objs = engine.storage_manager.put[-1]
     legacy = _legacy_keys(tdb, tokens, 2 * CHUNK, 5 * CHUNK)
     assert keys == [k for _s, _e, k in legacy]
     starts, ends, kwargs = engine.gpu_connector.calls[-1]

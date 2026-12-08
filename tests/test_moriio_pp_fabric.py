@@ -87,7 +87,7 @@ class _SparseAttention(nn.Module):
         self.num_kv_heads = heads
         self.head_dim = M31_HEAD_DIM
         self.impl = types.SimpleNamespace(
-            is_indexed_sparse_attention=True, kv_format="nvfp4"
+            is_indexed_sparse_attention=True, kv_format="nvfp4", kv_layout=None
         )
 
 
@@ -107,7 +107,7 @@ def rank_pools(stack, layers, tp, draft, blocks, role):
     runner.config = types.SimpleNamespace(
         kv_transfer_config=kv_config(role),
         kv_cache_dtype="fp8",
-        index_cache_dtype="fp4",
+        index_cache_dtype="v4g_fp4",  # M3_V4G_INDEX_DTYPE: payload + scale planes
         hf_config=hf,
         speculative_config=(
             types.SimpleNamespace(num_speculative_tokens=7) if draft else None
@@ -157,7 +157,9 @@ def rank_pools(stack, layers, tp, draft, blocks, role):
         pool = runner._back_paged_pools(blocks)
     tt = builder.get_kv_transfer_tensors()
     if draft:
-        tt.merge_pages(runner.draft_kv_builder.get_kv_transfer_tensors())
+        tt.merge_pages_and_slot_regions(
+            runner.draft_kv_builder.get_kv_transfer_tensors()
+        )
     tt.set_block_count(blocks)
     # `page_table` checks a rank's regions against the pool its process
     # allocated; each side here is a process of its own.
@@ -767,6 +769,7 @@ class TestPushThreadUnderPP:
             parallel_config=types.SimpleNamespace(
                 data_parallel_size=1, data_parallel_rank=0
             ),
+            state_transfer_slots=0,
         )
         envs = types.SimpleNamespace(ATOM_MORIIO_WRITE_THREAD=flag)
         with (

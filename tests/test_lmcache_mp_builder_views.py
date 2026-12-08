@@ -279,7 +279,9 @@ def test_minimax_m3_builder_publishes_gqa_and_index_views_without_tp_collapse(
         block_size=128,
         block_ratio=1,
         _index_cache_spec=lambda entry_tokens: SimpleNamespace(
-            view_dtype=torch.float8_e4m3fnuz, view_shape=(-1, 128, 128)
+            view_dtype=torch.float8_e4m3fnuz,
+            view_shape=(-1, 128, 128),
+            scale_view_shape=None,
         ),
     )
 

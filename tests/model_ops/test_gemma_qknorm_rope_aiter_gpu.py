@@ -22,14 +22,9 @@ pytest.importorskip("aiter")
 
 from aiter.jit.utils.chip_info import get_gfx
 
-from atom.model_ops.attention_mha import aiter_qknorm_takes_dense_layers
-
 pytestmark = pytest.mark.skipif(
-    not torch.cuda.is_available()
-    or get_gfx() != "gfx1250"
-    or not aiter_qknorm_takes_dense_layers(),
-    reason="the aiter routes are gfx1250 only and need an aiter that takes "
-    "layers without index heads",
+    not torch.cuda.is_available() or get_gfx() != "gfx1250",
+    reason="the aiter routes are gfx1250 only",
 )
 
 NQ, NKV, HD, ROT, MAX_POS = 16, 1, 128, 64, 1 << 16

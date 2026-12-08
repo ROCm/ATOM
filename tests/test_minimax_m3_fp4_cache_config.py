@@ -167,4 +167,4 @@ def test_nvfp4_pool_fields_and_views():
 def test_geometry_name():
     # The default name is what KV-transfer region roles were keyed on before.
     assert str(KvGeometry(1, 128)) == "h1d128"
-    assert str(KvGeometry(1, 128, "nvfp4")) == "h1d128nvfp4"
+    assert str(KvGeometry(1, 128, kv_format="nvfp4")) == "h1d128nvfp4"

@@ -19,6 +19,7 @@ Covers:
 from __future__ import annotations
 
 import contextlib
+import threading
 import time
 from types import SimpleNamespace
 
@@ -840,6 +841,8 @@ class TestPPLoopPublication:
             has_pending_kv_work=lambda: work == "kv",
             _advance_idle_kv_transfer=do_work,
             _wait_for_input=lambda: None,
+            _wake_event=threading.Event(),
+            _wait_for_kv_progress=lambda: None,
             _drain_kv_work_at_exit=lambda: None,
             kv_transfer_enabled=False,
             pp_transport=SimpleNamespace(recv_metadata=recv_metadata),

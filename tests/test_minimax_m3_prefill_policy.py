@@ -52,7 +52,8 @@ def q256(chunk_blocks: int) -> PrefillScoreConfig:
     return PrefillScoreConfig(
         block_size_q=256,
         chunk_blocks=chunk_blocks,
-        num_warps=4,
+        # the 4-warp Q256 build spills and hangs the GPU at long prefill
+        num_warps=8,
         num_stages=1,
         store_group=1,
         prefetch_pages=False,
@@ -248,9 +249,6 @@ def test_fp4_takes_the_fp8_buckets_at_one_stage(q_len, blocks, batch, heads):
         FP4_WIDE_SCORE_BLOCK_SIZE_Q,
         FP4_WIDE_STORE_GROUP,
         FP4_WIDE_STORE_GROUP_MIN_BLOCKS,
-    )
-
-    from atom.model_ops.minimax_m3.prefill_policy import (
         _default_prefill_score_config,
     )
 
@@ -326,11 +324,10 @@ def test_fp4_batched_prefill_takes_the_wide_grouped_launch(q_len, blocks, batch)
 def test_fp4_small_or_single_prefill_keeps_its_bucket(q_len, blocks, batch):
     from atom.model_ops.minimax_m3.prefill_policy import (
         FP4_BATCHED_PREFILL_SCORE_CONFIG,
-        _gfx1250_prefill_score_config,
     )
 
     fp4 = prefill_score_config("gfx1250", False, q_len, blocks, batch, 1, 256, fp4=True)
-    bucket = _gfx1250_prefill_score_config(q_len, blocks, batch, 1, 256)
+    bucket = prefill_score_config("gfx1250", True, q_len, blocks, batch, 1, 256)
     assert fp4.block_size_q == bucket.block_size_q
     assert fp4.chunk_blocks == bucket.chunk_blocks
     assert batch == 1 or fp4 != FP4_BATCHED_PREFILL_SCORE_CONFIG

@@ -73,6 +73,7 @@ def _mlp(*, supported=True, down_per_token_fp8=True, splitk_consumer_max_m=0):
         swiglu_beta=1.0,
         swiglu_limit=7.0,
         swiglu_quant_supported=supported,
+        fuse_swiglu_mxfp8=False,
     )
 
 

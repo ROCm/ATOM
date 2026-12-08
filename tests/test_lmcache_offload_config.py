@@ -708,6 +708,8 @@ def test_v41_persistent_keys_include_the_page_format(monkeypatch, kv_dtype):
     # PAGE-only replay has no checkpoint identity to separate versions.
     for name in current:
         assert (current[name] == previous[name]) is (kv_dtype == "bf16"), name
+
+
 def test_nvfp4_sparse_kv_gets_its_own_offload_namespace(monkeypatch):
     """NVFP4 sparse K/V (an env switch) writes other bytes at the same block
     size, so it must not share an FP8 server's LMCache / Mooncake keys; with the

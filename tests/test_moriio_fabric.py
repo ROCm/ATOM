@@ -119,16 +119,17 @@ class _SparseAttention(nn.Module):
         self.num_kv_heads = M31_KV_HEADS // TP
         self.head_dim = M31_HEAD_DIM
         self.impl = types.SimpleNamespace(
-            is_indexed_sparse_attention=True, kv_format="nvfp4"
+            is_indexed_sparse_attention=True, kv_format="nvfp4", kv_layout=None
         )
 
 
 class _DraftKVBinding(nn.Module):
     """`atom.models.minimax_m3.dspark.KVCacheBinding`'s attributes (that module
-    needs FlyDSL to import): paged, not MLA."""
+    needs FlyDSL to import): paged, not MLA, read in page-16 pages."""
 
     base_attention = None
     use_mla = False
+    page_tokens = 16  # dspark's ASM_PAGE_SIZE
 
     def __init__(self, layer_num: int):
         super().__init__()
@@ -154,7 +155,7 @@ def m31_runner(stack, blocks: int, role: str, kv: dict | None = None):
     runner.config = types.SimpleNamespace(
         kv_transfer_config=kv if kv is not None else kv_config(role),
         kv_cache_dtype="fp8",
-        index_cache_dtype="fp4",
+        index_cache_dtype="v4g_fp4",  # M3_V4G_INDEX_DTYPE: payload + scale planes
         hf_config=hf,
         speculative_config=types.SimpleNamespace(num_speculative_tokens=7),
     )
@@ -200,7 +201,7 @@ def m31_runner(stack, blocks: int, role: str, kv: dict | None = None):
     # As ModelRunner.allocate_kv_cache puts them together
     # (`test_the_runner_still_assembles_the_regions_this_way` pins it).
     tt = builder.get_kv_transfer_tensors()
-    tt.merge_pages(runner.draft_kv_builder.get_kv_transfer_tensors())
+    tt.merge_pages_and_slot_regions(runner.draft_kv_builder.get_kv_transfer_tensors())
     tt.set_block_count(blocks)
     return runner, tt, pool
 
@@ -345,7 +346,9 @@ class TestM31RegionCoverage:
             if spec.field.startswith("index"):
                 assert page.head_major_runs is None
             else:
-                assert page.head_major_runs == (1, M31_KV_HEADS // TP)
+                heads, widths = page.head_major_runs
+                assert heads == M31_KV_HEADS // TP
+                assert heads * sum(widths) == page.region.unit_bytes
         formats = {
             (p.unit_spec.field, p.unit_spec.dim, p.unit_spec.dtype) for p in target
         }
@@ -647,8 +650,11 @@ class TestConfigPath:
 
     def test_the_runner_allocates_with_torch_without_fabric(self, stack, monkeypatch):
         monkeypatch.delenv("ATOM_MORIIO_MODE", raising=False)
+        from atom.model_engine.kv_block_pool import LocalPoolMemory
+
         runner = object.__new__(stack.runner.ModelRunner)
         runner.device = torch.device("cpu")
+        runner._kv_pool_memory_provider = LocalPoolMemory()
         runner.attn_metadata_builder = types.SimpleNamespace(
             invalidate_pool_rows=lambda: None,
             paged_pool_bytes=lambda blocks: blocks * 512,

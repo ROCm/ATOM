@@ -81,6 +81,11 @@ def kernel(monkeypatch):
     stub = _Kernel()
     monkeypatch.setattr(ex, "_select_exchange_merge", stub)
     monkeypatch.setattr(ex, "_prewarmed", set())
+    # CPU stand-ins for the GPU tensors the validators require
+    monkeypatch.setattr(
+        ex, "_validate_local_candidate_inputs", lambda scores, *_a: scores.shape
+    )
+    monkeypatch.setattr(ex, "_validate_merge_metadata", lambda *_a: None)
     monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: False)
     return stub
 

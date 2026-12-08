@@ -761,6 +761,7 @@ def test_concatenating_drafts_project_the_joined_taps(flavor):
         draft = MiniMaxM3DSpark.__new__(MiniMaxM3DSpark)
         nn.Module.__init__(draft)
         draft.fc, draft.hidden_norm = proj, lambda x: x
+        draft.fc_column_parallel = False
     taps = [torch.randn(5, 3) for _ in range(3)]
     assert torch.equal(draft.project_context(taps), torch.cat(taps, -1))
     joined = torch.randn(5, 9)

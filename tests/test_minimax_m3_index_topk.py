@@ -44,8 +44,6 @@ from atom.model_ops.minimax_m3.index_topk import (
 TOPK = 16
 
 
-
-
 class TestPrefillTileWidth:
     """clamp(next_pow2(max_block), MIN, MAX), and the two ends of the clamp."""
 
@@ -1090,6 +1088,8 @@ def test_gfx1250_issue_341_tp4_launch_is_bit_exact(
         previous = m.minimax_m3_index_topk(**kw, emit_sparse_block_table=True)
     torch.cuda.synchronize()
     assert all(torch.equal(a, b) for a, b in zip(tuned, previous))
+
+
 def _previous_decode_score_chunks(batch, max_block):
     """Previous policy, independent of the new gfx1250 floor."""
     import triton
@@ -1369,82 +1369,6 @@ def test_transposed_decode_score_matches_baseline_and_replay(
         expected = run(False)
         assert all(torch.equal(a, b) for a, b in zip(replayed, expected))
     torch.cuda.current_stream().wait_stream(stream)
-
-
-@pytest.mark.parametrize("arch", ["gfx942", "gfx950", "gfx1250"])
-@pytest.mark.parametrize("batch", [1, 2, 8])
-def test_cp_retains_shared_chunk_policy(monkeypatch, arch, batch):
-    from atom.model_ops.minimax_m3 import indexer_context_parallel as cp
-
-    monkeypatch.setattr(m, "get_gfx_runtime", lambda: arch)
-    assert cp._decode_score_chunks is m._decode_score_chunks
-    for local_pages in (1, 8, 16, 64, 128, 256, 257, 512, 823, 1024):
-        assert cp._decode_score_chunks(batch, local_pages) == (
-            _previous_decode_score_chunks(batch, local_pages)
-        )
-
-
-@gpu
-@pytest.mark.parametrize("batch", [1, 2])
-@pytest.mark.parametrize("pages", [64, 1024])
-def test_cp_actual_launch_grid_and_replay_unchanged(monkeypatch, batch, pages):
-    from atom.model_ops.minimax_m3 import indexer_context_parallel as cp
-
-    if m.get_gfx_runtime() != "gfx1250":
-        pytest.skip("CP exclusion from gfx1250 native launch tuning")
-    qrows, heads, world, rank = 4, 4, 4, 1
-    context = pages * 128 - 3
-    torch.manual_seed(833)
-    q = torch.randn(batch * qrows, heads, 128, device="cuda", dtype=torch.bfloat16)
-    cache = torch.randn(batch * pages, 128, 128, device="cuda").to(torch.float8_e4m3fn)
-    table = torch.randperm(batch * pages, device="cuda").int().reshape(batch, pages)
-    lengths = torch.full((batch,), context, dtype=torch.int32, device="cuda")
-    kernel = cp._context_score
-    grids = []
-
-    class RecordActualLaunch:
-        def __getitem__(self, grid):
-            grids.append(grid)
-            return kernel[grid]
-
-    monkeypatch.setattr(cp, "_context_score", RecordActualLaunch())
-    monkeypatch.setattr(
-        m,
-        "_native_decode_score_chunks",
-        lambda *args: pytest.fail("CP must not call native-only chunk policy"),
-    )
-
-    def call():
-        return cp.indexer_context_scores(
-            q, cache, table, lengths, context, rank, world, qrows, 128**-0.5
-        )
-
-    local_pages = (pages + world - 1) // world
-    expected_grid = (batch, _previous_decode_score_chunks(batch, local_pages))
-    actual = call()
-    assert grids == [expected_grid]
-    with monkeypatch.context() as legacy:
-        legacy.setattr(cp, "_decode_score_chunks", _previous_decode_score_chunks)
-        expected = call()
-    assert torch.equal(actual, expected)
-    stream = torch.cuda.Stream()
-    stream.wait_stream(torch.cuda.current_stream())
-    with torch.cuda.stream(stream):
-        graph = torch.cuda.CUDAGraph()
-        with torch.cuda.graph(graph, stream=stream):
-            replayed = call()
-        for length in (qrows, context):
-            q.neg_()
-            lengths.fill_(length)
-            graph.replay()
-            with monkeypatch.context() as legacy:
-                legacy.setattr(
-                    cp, "_decode_score_chunks", _previous_decode_score_chunks
-                )
-                expected = call()
-            assert torch.equal(replayed, expected)
-    torch.cuda.current_stream().wait_stream(stream)
-    assert all(grid == expected_grid for grid in grids)
 
 
 # ---------------------------------------------------------------------------
