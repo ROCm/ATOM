@@ -28,11 +28,13 @@ from typing import ClassVar
 
 import torch
 import torch.nn.functional as F
+from aiter import QuantType
 from aiter.dist.communication_op import (
     tensor_model_parallel_all_gather,
     tensor_model_parallel_all_reduce,
 )
 from aiter.dist.parallel_state import get_pp_group, get_tensor_model_parallel_world_size
+from aiter.fused_moe import fused_moe
 from aiter.rotary_embedding import get_rope
 from torch import nn
 
@@ -45,7 +47,7 @@ from atom.model_ops.linear import (
     ReplicatedLinear,
     RowParallelLinear,
 )
-from atom.model_ops.moe import FusedMoE
+from atom.model_ops.moe import FusedMoE, Mxfp4MoEMethod
 from atom.model_ops.utils import atom_parameter
 from atom.models.muse_spark_math import (
     muse_logits,
@@ -134,6 +136,33 @@ def _slot_moe_unsupported(experts, atom_config) -> str | None:
             "-dcp 1."
         )
     return None
+
+
+def _grouped_post_norm_supported(experts, atom_config) -> bool:
+    """Whether the experts take the real top-k routes on AITER's gfx1250 grouped
+    MoE, which applies the post-expert norm to each route before the weighted
+    sum, instead of ``top_k`` expanded slots.
+
+    Under EP every expert is whole on its owning rank, so a route's output is
+    complete there and the per-rank sums are reduced afterwards. EPLB stays on
+    the slot path, whose FusedMoE maps the expert ids to their replicas, and so
+    does gfx1250-strict (A0), which this path has not been run on.
+    """
+    method = experts.quant_method
+    return (
+        isinstance(method, Mxfp4MoEMethod)
+        and method.is_gfx1250
+        and experts.use_ep
+        and experts.tp_size == 1
+        and experts.dp_size == 1
+        and not atom_config.eplb_enable
+        and method.quant_type == QuantType.per_1x32
+        and method.is_guinterleave
+        and not method.use_triton_ep
+        and not method.static_input_scales
+        and not method.fp8_activations
+        and not experts.has_bias
+    )
 
 
 # ── modules ────────────────────────────────────────────────────────────────
@@ -328,6 +357,16 @@ class MuseSparkMoE(nn.Module):
         unsupported = _slot_moe_unsupported(self.experts, atom_config)
         if unsupported:
             raise NotImplementedError(unsupported)
+        self.grouped_post_norm = _grouped_post_norm_supported(self.experts, atom_config)
+        # Resolved here, not in forward: torch.compile cannot trace its
+        # ActivationType comparison and would break the model graph.
+        self.grouped_moe_args = (
+            self.experts.quant_method.fused_moe_extra_args(
+                self.experts, self.experts.activation
+            )
+            if self.grouped_post_norm
+            else None
+        )
         self.post_expert_proj = ReplicatedLinear(
             self.expert_dim,
             config.hidden_size,
@@ -346,6 +385,26 @@ class MuseSparkMoE(nn.Module):
             self.route_scale,
         )
         h = self.pre_expert_norm(self.pre_expert_proj(x)).to(x.dtype)
+        if self.grouped_post_norm:
+            ex = self.experts
+            out = fused_moe(
+                h,
+                ex.w13_weight,
+                ex.w2_weight,
+                scores,
+                ids,
+                expert_mask=ex.expert_mask,
+                activation=ex.activation,
+                quant_type=QuantType.per_1x32,
+                w1_scale=ex.w13_weight_scale,
+                w2_scale=ex.w2_weight_scale,
+                hidden_pad=ex.quant_method.hidden_pad,
+                intermediate_pad=ex.quant_method.intermediate_pad,
+                post_gemm2_rms_weight=self.post_expert_norm.effective_weight,
+                post_gemm2_rms_eps=self.post_norm_eps,
+                **self.grouped_moe_args,
+            )
+            return self.post_expert_proj(tensor_model_parallel_all_reduce(out))
         slots = h.repeat_interleave(self.top_k, dim=0)
         y = self.experts(slots, ids.reshape(-1, 1).float())
         # A TP-sharded expert returns a partial sum: complete it before the
