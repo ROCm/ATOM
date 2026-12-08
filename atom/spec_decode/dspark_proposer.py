@@ -561,8 +561,9 @@ class DSparkProposer(Drafter):
             self._block_tail = self._ring_block_tail
         elif isinstance(builder, DraftWindowStateBuilder):
             # Its context rows go to the ring's slots; the block reads the
-            # ring's table through `_block_tables` like a pool's.
+            # ring's table, then prepares it like a pool's.
             self._write_context = self._write_window_state_context
+            self._block_tables = self._window_state_block_tables
 
     @property
     def draft_tokens_per_seq(self) -> int:
@@ -1044,14 +1045,18 @@ class DSparkProposer(Drafter):
 
     # ---- separate-draft-model path (Kimi-K3) --------------------------------
 
-    def _block_tables(self, running_bs: int) -> torch.Tensor:
-        """The page table the block reads, fused route or not: a draft window
-        kept as per-request state reads its ring through a device table of the
-        target's shape, built each step (`DraftWindowStateBuilder.stage_step`)."""
-        fv = self.runner.forward_vars
-        ring_tables = fv.get("draft_block_tables")
-        tables = fv["block_tables"].gpu if ring_tables is None else ring_tables
-        return tables[:running_bs]
+    def _pooled_block_tables(self, running_bs: int) -> torch.Tensor:
+        """The page table the block reads, fused route or not: the target's."""
+        return self.runner.forward_vars["block_tables"].gpu[:running_bs]
+
+    def _window_state_block_tables(self, running_bs: int) -> torch.Tensor:
+        """A draft window kept as per-request state reads its ring through a
+        device table of the target's shape, built each step
+        (`DraftWindowStateBuilder.stage_step`); bound at load
+        (`_bind_kv_writers`)."""
+        return self.runner.forward_vars["draft_block_tables"][:running_bs]
+
+    _block_tables = _pooled_block_tables
 
     def _build_paged_block_metadata(
         self,

@@ -130,10 +130,12 @@ def test_the_context_writer_and_block_tail_are_bound_once_by_the_kv_builder(
         p = cls.__new__(cls)
         p._bind_kv_writers(builder, model)
         assert p._write_context.__func__ is cls._write_pooled_context
+        assert p._block_tables.__func__ is cls._pooled_block_tables
         assert p._block_tail.__func__ is cls._pooled_block_tail
     p = cls.__new__(cls)
     p._bind_kv_writers(DraftWindowStateBuilder.__new__(DraftWindowStateBuilder), model)
     assert p._write_context.__func__ is cls._write_window_state_context
+    assert p._block_tables.__func__ is cls._window_state_block_tables
     assert p._block_tail.__func__ is cls._pooled_block_tail
     ring = DraftRingKvBuilder.__new__(DraftRingKvBuilder)
     p = cls.__new__(cls)
@@ -141,3 +143,32 @@ def test_the_context_writer_and_block_tail_are_bound_once_by_the_kv_builder(
     assert p._write_context.func.__func__ is DraftRingKvBuilder.write_context
     assert p._write_context.args == (model,) and p._ring_kv is ring
     assert p._block_tail.__func__ is cls._ring_block_tail
+
+
+def test_building_the_draft_binds_its_kv_writers(monkeypatch, proposer_module):
+    """`_build_draft_model` hands the draft KV builder it gets to
+    `_bind_kv_writers`: a draft window kept as per-request state gets the
+    ring's context writer and block table, chosen once."""
+    from atom.config import CompilationConfig
+    from atom.spec_decode import draft_kv
+    from atom.spec_decode.draft_window_state import DraftWindowStateBuilder
+
+    cls = proposer_module.DSparkProposer
+    builder = DraftWindowStateBuilder.__new__(DraftWindowStateBuilder)
+    monkeypatch.setattr(draft_kv, "draft_kv_builder", lambda runner, hf, model: builder)
+    p = cls.__new__(cls)
+    p.speculative_config = SimpleNamespace(
+        draft_model_hf_config=SimpleNamespace(),
+        draft_kv_dtype="bf16",
+        use_dspark_with_draft=lambda: True,
+    )
+    p.runner = SimpleNamespace()
+    p.config = SimpleNamespace(
+        kv_cache_dtype="bf16",
+        hf_config=SimpleNamespace(num_hidden_layers=3),
+        compilation_config=CompilationConfig(),
+    )
+    p._build_draft_model(lambda cfg, layer_offset: object())
+    assert p.runner.draft_kv_builder is builder
+    assert p._write_context.__func__ is cls._write_window_state_context
+    assert p._block_tables.__func__ is cls._window_state_block_tables
