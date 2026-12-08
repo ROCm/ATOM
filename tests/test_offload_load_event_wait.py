@@ -263,6 +263,7 @@ def _engine(module, sched, sim, *, on=True, hold=True, tick_s=1.0, dp=1, **mgr_k
         _release_request_resources=Mock(),
         _wait_for_kv_progress=lambda: None,
         _advance_idle_kv_transfer=mgr.collect,
+        _advance_pool_before_idle=lambda: None,
         label="test",
         step_hooks=(),
     )

@@ -840,6 +840,7 @@ class TestPPLoopPublication:
             _run_then_publish_kv_events=run_then_publish,
             has_pending_kv_work=lambda: work == "kv",
             _advance_idle_kv_transfer=do_work,
+            _advance_pool_before_idle=lambda: None,
             _wait_for_input=lambda: None,
             _wake_event=threading.Event(),
             _wait_for_kv_progress=lambda: None,

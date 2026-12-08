@@ -3,11 +3,9 @@
 
 """Unit tests for the MoRIIO KV connector's transfer bookkeeping.
 
-The connector module pulls in aiter, which resolves the gfx arch from rocminfo
-while importing, so it only loads on a GPU host. The behavioural tests run
-there and skip elsewhere. So that the CPU lane still catches these regressions,
-the pure-Python functions are also lifted out of the source and executed on
-their own, and the rest is asserted against the source.
+The connector imports aiter's GPU architecture discovery. On CPU, its write
+bookkeeping and pure helpers are lifted from the source and run with fake IO;
+the remaining native-dependent tests skip.
 """
 
 from __future__ import annotations
@@ -59,6 +57,9 @@ class RemotePrefillLookupTest(unittest.TestCase):
                 CONNECTOR, "update_state_after_alloc", namespace, cls=scheduler
             )
         )
+        cls.rewrites = staticmethod(
+            load_function(CONNECTOR, "receive_rewrites_prefix", cls=scheduler)
+        )
 
     def test_a_held_back_request_is_still_a_remote_load(self):
         import types
@@ -87,8 +88,10 @@ class RemotePrefillLookupTest(unittest.TestCase):
         # Held back after the first yes (a full running set), asked again.
         self.assertEqual(self.lookup(sched, seq), (3, True))
         self.assertEqual(self.lookup(sched, seq), (3, True))
+        self.assertTrue(self.rewrites(sched, seq))
         self.after_alloc(sched, seq)
         self.assertEqual(self.lookup(sched, seq), (0, False))
+        self.assertFalse(self.rewrites(sched, seq))
         self.assertIn(7, sched._reqs_need_recv)
 
 
@@ -597,18 +600,26 @@ class WritePathTest(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         cls.connector = import_connector()
-        if cls.connector is None:
-            raise unittest.SkipTest("moriio_connector needs aiter, torch and a GPU")
+        import sys
+
         import msgpack
         import torch
+        from aiter_stub import atom_without_aiter
 
-        from atom.kv_transfer.disaggregation.moriio.moriio_common import (
-            MoRIIOConstants,
-        )
+        if cls.connector is None:
+            # Exercise the real bookkeeping on CPU with the existing fake IO
+            # edges: the module itself, under the AITER stand-ins.
+            with atom_without_aiter() as load:
+                cls.module = load(
+                    "atom.kv_transfer.disaggregation.moriio.moriio_connector"
+                )
+            cls.connector = cls.module.MoRIIOConnector
+        else:
+            cls.module = sys.modules[cls.connector.__module__]
 
         cls.msgpack = msgpack
         cls.torch = torch
-        cls.constants = MoRIIOConstants
+        cls.constants = cls.module.MoRIIOConstants
 
     def make(self, *, producer: bool, layers: int = 2, blocks: int = 8):
         """A connector holding only what the write path reads.
@@ -625,6 +636,8 @@ class WritePathTest(unittest.TestCase):
         names = [f"layer_{i}" for i in range(layers)]
         conn.is_producer = producer
         conn.transfer_mode = "write"
+        conn.protocol = "rdma"
+        conn._pool_memory = None
         conn.tp_rank = 1
         conn.tp_size = 8
         conn.dp_rank = 0
@@ -652,6 +665,7 @@ class WritePathTest(unittest.TestCase):
         conn._write_handshakes = {}
         conn._sending_writes = {}
         conn._awaiting_write = {}
+        conn._unreported_writes = set()
         conn._write_reports = {}
         conn._write_reports_lock = threading.Lock()
         conn._write_timeout_s = 600.0
@@ -901,6 +915,143 @@ class WritePathTest(unittest.TestCase):
         self.assertEqual(conn._failed_before_read, {"d1"})
         self.assertNotIn("d1", conn._awaiting_write)
 
+    def test_fabric_unknown_send_holds_receive_until_a_drain_report(self):
+        conn = self.make(producer=False)
+        conn.protocol = "fabric"
+        conn.moriio_wrapper.send_message = mock.Mock(
+            side_effect=RuntimeError("uncertain")
+        )
+        meta = self.recv_meta([4], [10])
+        conn._request_write("d1", meta)
+        conn.moriio_wrapper.send_message.assert_called_once()
+        self.assertIn("d1", conn._awaiting_write)
+        conn._awaiting_write["d1"] = (0, meta)
+        done, failed = set(), set()
+        conn._collect_write_reports(done, failed)
+        self.assertIn("d1", conn._awaiting_write)
+        self.assertEqual(
+            (done, failed, conn._failed_before_read), (set(), set(), set())
+        )
+        self.assertEqual(conn.notified, [])
+        conn._write_reports["d1"] = True
+        conn._collect_write_reports(done, failed)
+        self.assertEqual(done, {"d1"})
+        self.assertEqual(conn._awaiting_write, {})
+
+    def test_fabric_post_exception_keeps_sources_even_after_other_posts_finish(self):
+        for regions in (False, True):
+            for completed in ([], [FakeStatus("ok")]):
+                with self.subTest(regions=regions, completed=len(completed)):
+                    conn = self.make(producer=True)
+                    conn.protocol = "fabric"
+                    conn._drain_fabric_device = mock.Mock()
+                    conn._write_target_ready = lambda request: True
+                    conn._get_or_build_sessions = lambda eid: (
+                        self.block_sessions(),
+                        None,
+                    )
+                    if regions:
+                        conn._regions = []
+                        conn._region_plan = lambda *_: [("a", [0], [0], [8])] * 2
+                    conn.moriio_wrapper.write_remote_data_status = mock.Mock(
+                        side_effect=[*completed, RuntimeError("post status lost")]
+                    )
+                    conn._write_requests.put(self.push_request())
+                    conn._service_write_requests()
+                    conn._service_write_requests()
+                    ((statuses, _),) = conn._sending_writes.values()
+                    self.assertEqual(statuses[:-1], completed)
+                    self.assertFalse(statuses[-1].Failed() or statuses[-1].Succeeded())
+                    self.assertEqual((conn.done_sending, conn.sent), (set(), []))
+
+    def test_fabric_region_pushes_drain_the_device_before_posting(self):
+        # Region pushes (STATE slots) under FABRIC drain the device first; a
+        # consumer gates its push requests on an event after its forward.
+        with (
+            mock.patch.object(
+                self.torch.cuda,
+                "synchronize",
+                side_effect=[RuntimeError("not drained"), None],
+            ) as sync,
+            mock.patch("time.sleep") as sleep,
+        ):
+            producer = self.make(producer=True)
+            producer.protocol = "fabric"
+            producer._regions = []
+            producer._write_target_ready = lambda request: True
+            producer._write_blocks = (
+                lambda *_: self.assertEqual(sync.call_count, 2) or []
+            )
+            producer._write_requests.put(self.push_request())
+            producer._service_write_requests()
+            sleep.assert_called_once_with(0.1)
+            self.assertEqual(producer.done_sending, {9})
+
+    def test_fabric_reuses_umbp_provider_or_supplies_one_private_arena(self):
+        import types
+
+        conn = self.make(producer=False)
+        config = types.SimpleNamespace(kv_transfer_config={"kv_connector": "moriio"})
+        self.assertIsNone(conn.kv_pool_memory(config, 0))
+        conn.protocol = "fabric"
+        provider = conn.kv_pool_memory(config, 0)
+        self.assertIs(conn.kv_pool_memory(config, 0), provider)
+        extra = {
+            "address": "unix:///pool",
+            "transport": "fabric",
+            "group": "model",
+            "node_id": "d",
+        }
+        config.kv_transfer_config = {
+            "kv_connector": "multi",
+            "connectors": [
+                {"kv_connector": "moriio", "protocol": "fabric"},
+                {"kv_connector": "umbp_pool", "kv_connector_extra_config": extra},
+            ],
+        }
+        self.assertIsNone(conn.kv_pool_memory(config, 0))
+        extra["transport"] = "ipc"
+        with self.assertRaisesRegex(ValueError, "transport=fabric"):
+            conn.kv_pool_memory(config, 0)
+
+    def test_protocol_selects_fabric_and_rdma_keeps_its_options(self):
+        import logging
+        import types
+
+        is_fabric_backend = self.module.is_fabric_backend
+        self.assertTrue(is_fabric_backend({"protocol": " FABRIC "}))
+        self.assertFalse(is_fabric_backend({}))
+        # The key's earlier name is still read, and may not disagree.
+        self.assertTrue(is_fabric_backend({"moriio_backend": "fabric"}))
+        with self.assertRaisesRegex(ValueError, "disagree"):
+            is_fabric_backend({"protocol": "rdma", "moriio_backend": "fabric"})
+        with self.assertRaisesRegex(ValueError, "protocol"):
+            is_fabric_backend({"protocol": "fabirc"})
+
+        backend = types.SimpleNamespace(FABRIC="fabric", RDMA="rdma")
+        rdma = mock.Mock()
+        configure = load_function(
+            CONNECTOR,
+            "_create_rdma_backend",
+            {
+                "logger": logging.getLogger("atom"),
+                "BackendType": backend,
+                "RdmaBackendConfig": rdma,
+                "PollCqMode": types.SimpleNamespace(
+                    POLLING=types.SimpleNamespace(name="polling")
+                ),
+            },
+            cls="MoRIIOConnector",
+        )
+        conn = self.make(producer=True)
+        conn.moriio_wrapper.set_backend_type = mock.Mock()
+        configure(conn, {"qp_per_transfer": 8, "max_send_wr": 64})
+        self.assertEqual(rdma.call_args.args[:3], (8, -1, 4))
+        self.assertEqual(rdma.return_value.max_send_wr, 64)
+        conn.moriio_wrapper.set_backend_type.assert_called_with(
+            "rdma", rdma.return_value
+        )
+
     def test_the_producer_writes_its_blocks_into_the_consumers(self):
         conn = self.make(producer=True)
         sessions = [({(0, 0): f"L{i}-00", (0, 1): f"L{i}-01"}, {}) for i in range(2)]
@@ -914,7 +1065,7 @@ class WritePathTest(unittest.TestCase):
         # block 7 is never touched.
         self.assertEqual(len(statuses), 4)
         self.assertEqual(
-            sorted((s, l, r) for s, l, r, _ in conn.writes),
+            sorted((size, local, remote) for size, local, remote, _ in conn.writes),
             sorted(
                 [
                     ("L0-01", [16], [8]),
@@ -1032,9 +1183,8 @@ class WritePathTest(unittest.TestCase):
         Every post appends
         ``((transfer id, first, end), status)`` to ``statuses``, the status
         in progress, after calling ``hook`` with the same triple."""
-        import sys
 
-        module = sys.modules[self.connector.__module__]
+        module = self.module
         conn._kv_ready_events = dict.fromkeys(segments, conn._kv_ready_events[9])
         conn._write_target_ready = lambda request: True
 
@@ -1154,7 +1304,9 @@ class WritePathTest(unittest.TestCase):
         self.assertEqual(self.reports(conn), [(9, False)])
         self.assertEqual(conn.done_sending, {9})
 
-    def test_a_batch_that_cannot_be_posted_fails_the_push_once_the_rest_settle(self):
+    def test_a_batch_that_cannot_be_posted_holds_the_push_unreported(self):
+        # FABRIC: a post that raised may have queued copies, so the push
+        # neither fails nor succeeds and its source stays held.
         conn = self.make(producer=True)
         statuses = []
 
@@ -1169,15 +1321,14 @@ class WritePathTest(unittest.TestCase):
         self.assertEqual([post for post, _ in statuses], [(9, 0, 4)])
         self.assertEqual(conn.sent, [])
         statuses[0][1].state = "ok"
-        with self.assertLogs("atom", "ERROR"):
-            conn._service_write_requests()
-        self.assertEqual(self.reports(conn), [(9, False)])
+        conn._service_write_requests()
+        self.assertEqual((self.reports(conn), conn.done_sending), ([], set()))
         # The next push to the same consumer goes ahead.
         conn._write_requests.put(self.blocks_request(10, 1))
         conn._service_write_requests()
         self.assertEqual(statuses[-1][0], (10, 0, 1))
 
-    def test_a_push_whose_first_batch_cannot_be_posted_fails_at_once(self):
+    def test_a_push_whose_first_batch_cannot_be_posted_is_held_unreported(self):
         conn = self.make(producer=True)
         statuses = []
 
@@ -1185,15 +1336,11 @@ class WritePathTest(unittest.TestCase):
             raise RuntimeError("no stream")
 
         self.batched(conn, {9: 12}, 4, statuses, refuse)
-        conn._remote_agents = {"10.0.0.2:7400_dp0": {"agent"}}
         conn._write_requests.put(self.blocks_request(9, 6))
         with self.assertLogs("atom", "ERROR"):
             conn._service_write_requests()
         self.assertEqual(statuses, [])
-        self.assertEqual(self.reports(conn), [(9, False)])
-        self.assertEqual(conn.done_sending, {9})
-        # Re-handshaken by the next push, as for any failed one.
-        self.assertEqual(conn._remote_agents, {})
+        self.assertEqual((self.reports(conn), conn.done_sending), ([], set()))
 
     def test_no_batch_is_posted_past_the_consumers_deadline(self):
         import time
@@ -2023,6 +2170,7 @@ class RegionPlanTest(unittest.TestCase):
     def setUpClass(cls):
         import dataclasses
         import json
+        import types
 
         import numpy
 
@@ -2030,7 +2178,12 @@ class RegionPlanTest(unittest.TestCase):
 
         tree = ast.parse(CONNECTOR.read_text())
         classes = {n.name: n for n in tree.body if isinstance(n, ast.ClassDef)}
-        wanted = {"_remote_regions", "_region_plan", "merge_contiguous_blocks"}
+        wanted = {
+            "_register_regions",
+            "_remote_regions",
+            "_region_plan",
+            "merge_contiguous_blocks",
+        }
         methods = [
             n
             for n in classes["MoRIIOConnector"].body
@@ -2040,6 +2193,7 @@ class RegionPlanTest(unittest.TestCase):
             "Any": object,
             "EngineId": str,
             "KVTransferRegion": KVTransferRegion,
+            "MoRIIOAgentMetadata": types.SimpleNamespace,
             "MAX_RDMA_CHUNK_BYTES": 40,
             "dataclass": dataclasses.dataclass,
             "json": json,
@@ -2053,6 +2207,7 @@ class RegionPlanTest(unittest.TestCase):
         cls.local = [
             cls.Region("page.0.kv", "page", 0, 80, 10, False, 40),
             cls.Region("slot.0.swa", "slot", 0, 80, 10, True, 40),
+            cls.Region("state.0.state", "slot", 0, 160, 20, False, 40),
         ]
 
     def make(self, remote_regions):
@@ -2075,19 +2230,72 @@ class RegionPlanTest(unittest.TestCase):
             "dst_slot_index": 5,
         }
         fewer_slots = self.Region("slot.0.swa", "slot", 0, 60, 10, True, 40)
+        fewer_states = self.Region("state.0.state", "slot", 0, 120, 20, False, 40)
         self.assertEqual(
-            self.make([self.local[0], fewer_slots])._region_plan(request, "decode"),
+            self.make([self.local[0], fewer_slots, fewer_states])._region_plan(
+                request, "decode"
+            ),
             [
                 ((0, 0, 0), [30], [0], [10]),
                 ((0, 1, 1), [0], [10], [10]),
                 ((1, 1, 0), [30], [0], [10]),
+                ((2, 0, 2), [0], [20], [20]),
             ],
+        )
+
+    def test_registers_state_slots_with_pages(self):
+        import types
+
+        conn = self.make([])
+        conn.is_producer, conn._verify_kv, conn.engine_id = True, False, "prefill"
+        conn.moriio_wrapper = types.SimpleNamespace(
+            register_local_buffer=mock.Mock(return_value=b"descriptor"),
+            get_agent_metadata=lambda: b"agent",
+        )
+        page = types.SimpleNamespace(
+            unit_bytes=10,
+            total_bytes=80,
+            base_addr=1000,
+            reverse_indexed=False,
+            semantic_role="kv",
+        )
+        state = types.SimpleNamespace(
+            unit_bytes=20,
+            total_bytes=160,
+            base_addr=2000,
+            reverse_indexed=False,
+            semantic_role="state",
+        )
+        metadata = conn._register_regions(
+            types.SimpleNamespace(
+                block_regions=[page],
+                swa_block_regions=[],
+                slot_regions=[state],
+                pages=[
+                    types.SimpleNamespace(
+                        region=page,
+                        view=types.SimpleNamespace(
+                            device=types.SimpleNamespace(index=0)
+                        ),
+                    )
+                ],
+            )
+        )
+        self.assertEqual(
+            [r.name for r in conn._regions], ["page.0.kv", "state.0.state"]
+        )
+        self.assertEqual(
+            self.json.loads(metadata.region_layout)[1], conn._regions[1].layout()
+        )
+        self.assertEqual(
+            conn.moriio_wrapper.register_local_buffer.call_args_list[-1],
+            mock.call(2120, 40, 0),
         )
 
     def test_rejects_a_different_region_unit(self):
         other = self.Region("page.0.kv", "page", 0, 80, 20, False, 40)
         with self.assertRaises(ValueError):
-            self.make([other, self.local[1]])._remote_regions("decode")
+            self.make([other, *self.local[1:]])._remote_regions("decode")
 
     def test_of_keeps_each_unit_inside_one_chunk(self):
         import types

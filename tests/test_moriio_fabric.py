@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2024-2026, Advanced Micro Devices, Inc. All rights reserved.
 
-"""CPU tests for MoRIIO over the GPU scale-up fabric (`moriio_backend` `fabric`).
+"""CPU tests for MoRIIO over the GPU scale-up fabric (`protocol` `fabric`).
 
 - Region coverage for MiniMax-M3.1 (TP4, NVFP4 K/V, FP4 index, DSpark draft):
   the paged pool is carved by the runner's own `_back_paged_pools`, which
@@ -89,7 +89,7 @@ def kv_config(role: str, **extra) -> dict:
     cfg = {
         "kv_role": role,
         "kv_connector": "moriio",
-        "moriio_backend": "fabric",
+        "protocol": "fabric",
         "moriio_mode": "write",
         "handshake_port": 6301,
     }
@@ -101,7 +101,7 @@ def kv_config(role: str, **extra) -> dict:
 # (pd1123/README-fabric.md) passes it: no spaces, server.sh splits EXTRA_ARGS.
 P_MULTI = (
     '{"kv_connector":"multi","connectors":[{"kv_connector":"moriio",'
-    '"kv_role":"kv_producer","moriio_backend":"fabric","moriio_mode":"write",'
+    '"kv_role":"kv_producer","protocol":"fabric","moriio_mode":"write",'
     '"handshake_port":6301},{"kv_connector":"lmcache_offload","kv_role":"offload"}]}'
 )
 
@@ -783,11 +783,11 @@ class TestConfigPath:
 
     def test_a_misspelt_backend_is_refused(self, stack):
         fabric = stack.fabric
-        assert fabric.is_fabric_backend({"moriio_backend": " Fabric "})
+        assert fabric.is_fabric_backend({"protocol": " Fabric "})
         assert not fabric.is_fabric_backend({})
-        assert not fabric.is_fabric_backend({"moriio_backend": "rdma"})
-        with pytest.raises(ValueError, match="moriio_backend"):
-            fabric.is_fabric_backend({"moriio_backend": "fabirc"})
+        assert not fabric.is_fabric_backend({"protocol": "rdma"})
+        with pytest.raises(ValueError, match="protocol"):
+            fabric.is_fabric_backend({"protocol": "fabirc"})
 
     def test_a_fabric_consumer_in_read_mode_builds_no_engine(self, stack, monkeypatch):
         monkeypatch.delenv("ATOM_MORIIO_MODE", raising=False)
@@ -889,6 +889,25 @@ class TestMultiWithLMCache:
             assert all(
                 base <= r.base_addr and r.base_addr + r.total_bytes <= end
                 for r in tt.block_regions
+            )
+
+    def test_a_umbp_pool_supplies_the_arena_moriio_registers(self, stack):
+        kv = {
+            "kv_connector": "multi",
+            "connectors": [
+                {"kv_connector": "moriio", "protocol": "fabric"},
+                {"kv_connector": "umbp_pool", "kv_connector_extra_config": {}},
+            ],
+        }
+        config = types.SimpleNamespace(kv_transfer_config=kv)
+        factory = stack.factory.KVConnectorFactory
+        assert factory.allocate_kv_pool(config, 4096, "cpu") is None
+        # The PAGE regions are registered as the allocation they lie in.
+        arena = torch.zeros(4096, dtype=torch.uint8)
+        with mock.patch.object(stack.fabric, "_pool_range", None):
+            assert stack.fabric.registered_pool(arena[1024:2048]) == (
+                arena.data_ptr(),
+                4096,
             )
 
     def test_the_composite_registers_records_and_pushes_through_moriio(

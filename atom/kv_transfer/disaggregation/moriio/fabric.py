@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2024-2026, Advanced Micro Devices, Inc. All rights reserved.
 
-"""MoRIIO over the GPU scale-up fabric (UALink): ``moriio_backend`` ``fabric``.
+"""MoRIIO over the GPU scale-up fabric (UALink): ``protocol`` ``fabric``.
 
 - Both ranks back their paged KV pool with fabric-exportable VMM memory from
   mori's allocator (``mori.io.fabric_alloc``), through
@@ -45,14 +45,29 @@ _DESC_VPOD_ID = 11
 
 
 def is_fabric_backend(kv_transfer_config: dict) -> bool:
-    """Whether ``moriio_backend`` is ``fabric``; raises on a value that is
-    neither that nor ``rdma`` (the default), so a typo does not quietly run
-    RDMA."""
-    value = kv_transfer_config.get("moriio_backend", "rdma")
-    backend = str(value).strip().lower()
-    if backend not in ("rdma", "fabric"):
-        raise ValueError(f"moriio_backend must be 'rdma' or 'fabric', got {value!r}")
-    return backend == "fabric"
+    """Whether ``protocol`` is ``fabric``; raises on a value that is neither
+    that nor ``rdma`` (the default), so a typo does not quietly run RDMA.
+
+    ``moriio_backend``, this key's earlier name, is still read when
+    ``protocol`` is unset; the two may not disagree.
+    """
+    values = {
+        key: str(kv_transfer_config[key]).strip().lower()
+        for key in ("protocol", "moriio_backend")
+        if kv_transfer_config.get(key) is not None
+    }
+    for key, value in values.items():
+        if value not in ("rdma", "fabric"):
+            raise ValueError(
+                f"moriio {key} must be 'rdma' or 'fabric', "
+                f"got {kv_transfer_config[key]!r}"
+            )
+    if len(set(values.values())) > 1:
+        raise ValueError(
+            f"moriio protocol {values['protocol']!r} and moriio_backend "
+            f"{values['moriio_backend']!r} disagree; set protocol only"
+        )
+    return next(iter(values.values()), "rdma") == "fabric"
 
 
 class _FabricBuffer:
@@ -107,6 +122,17 @@ def allocate_fabric_pool(nbytes: int, device: Any) -> torch.Tensor:
     return tensor
 
 
+def registered_pool(view: torch.Tensor | None) -> tuple[int, int] | None:
+    """The fabric allocation to register for a PAGE view: this process's
+    (`allocate_fabric_pool`), else the whole allocation ``view`` lies in -- the
+    arena another provider made, a ``umbp_pool`` next to this connector
+    (`KVConnectorFactory.allocate_kv_pool`)."""
+    if _pool_range is not None or view is None:
+        return _pool_range
+    storage = view.untyped_storage()
+    return storage.data_ptr(), storage.nbytes()
+
+
 def page_table(
     regions: Sequence[Any],
     num_blocks: int,
@@ -126,7 +152,7 @@ def page_table(
         pool = _pool_range
     if pool is None:
         raise RuntimeError(
-            "moriio_backend fabric: this process allocated no fabric KV pool; "
+            "protocol fabric: this process allocated no fabric KV pool; "
             "the paged pool must come from MoRIIOConnector.allocate_kv_pool"
         )
     base, size = pool
@@ -135,7 +161,7 @@ def page_table(
         role = region.semantic_role or ""
         if region.reverse_indexed:
             raise NotImplementedError(
-                f"moriio_backend fabric addresses PAGE blocks forward only; "
+                f"protocol fabric addresses PAGE blocks forward only; "
                 f"region {role!r} is reverse indexed"
             )
         entries.append((int(region.base_addr) - base, int(region.unit_bytes), role))

@@ -44,6 +44,9 @@ def idle(monkeypatch, request):
         return True
 
     engine.scheduler = Mock(extend=pending.extend, is_finished=lambda: not pending)
+    engine.scheduler.block_manager = SimpleNamespace(
+        kv=SimpleNamespace(read_by_other_pools=False)
+    )
     engine.utility_handler = Mock()
     engine.label = "test"
     engine.kv_transfer_enabled = False

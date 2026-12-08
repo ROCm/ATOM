@@ -384,6 +384,7 @@ def producer(*, live: int = 4, transfer: int = 2):
     consumers handshaken and its RDMA writes settled as soon as issued."""
     conn = object.__new__(moriio.MoRIIOConnector)
     conn.is_producer = True
+    conn.protocol = "rdma"
     conn.tp_rank, conn.tp_size = 0, 1
     conn._config = types.SimpleNamespace(state_transfer_slots=transfer)
     conn._num_state_slots = live + transfer

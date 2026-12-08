@@ -40,6 +40,7 @@ def engine_step(monkeypatch):
         input_queue=queue.Queue(),
         utility_queue=queue.Queue(),
         _postprocess=Mock(),
+        _advance_pool_before_idle=Mock(),
         label="test",
         step_hooks=(),
     )
