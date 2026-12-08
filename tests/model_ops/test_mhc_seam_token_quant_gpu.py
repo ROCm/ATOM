@@ -21,19 +21,19 @@ if not torch.cuda.is_available() or torch.version.hip is None:
     pytest.skip("requires a real ROCm GPU", allow_module_level=True)
 
 aiter = pytest.importorskip("aiter")
-from aiter import QuantType, dtypes  # noqa: E402
-from aiter.jit.utils.chip_info import get_gfx_runtime  # noqa: E402
-from aiter.ops.quant import get_hip_quant  # noqa: E402
+from aiter import QuantType, dtypes
+from aiter.jit.utils.chip_info import get_gfx_runtime
+from aiter.ops.quant import get_hip_quant
 
-from atom.model_ops.deepseek_v41 import mhc_pre_delayed as seam  # noqa: E402
+from atom.model_ops.deepseek_v41 import mhc_pre_delayed as seam
 
 if get_gfx_runtime() != "gfx942":
     pytest.skip("the per-token seam is gfx942's ASM seam", allow_module_level=True)
 
 H, HC = 5120, 4
-OPTIONS = dict(
-    rms_eps=1e-20, hc_eps=1e-6, sinkhorn_iters=20, post_mult=2.0, norm_eps=1e-20
-)
+OPTIONS = {
+    "rms_eps": 1e-20, "hc_eps": 1e-6, "sinkhorn_iters": 20, "post_mult": 2.0, "norm_eps": 1e-20
+}
 
 
 def _inputs(tokens, seed):
@@ -65,7 +65,7 @@ def test_token_quant_seam_matches_norm_then_quant(tokens):
     residual, pre, fn, scale, base, weight, sublayer, post, comb = _inputs(
         tokens, tokens
     )
-    common = dict(sublayer_output=sublayer, post_mix=post, combination=comb)
+    common = {"sublayer_output": sublayer, "post_mix": post, "combination": comb}
     ref = seam.pre_delayed(
         residual, pre, fn, scale, base, weight, **OPTIONS, **common
     )
