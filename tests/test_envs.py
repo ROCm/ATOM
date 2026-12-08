@@ -404,6 +404,12 @@ class TestEnvsOverrides:
         monkeypatch.setenv("ATOM_OFFLOAD_LOAD_WAIT_HOLD", value)
         assert _get_envs().ATOM_OFFLOAD_LOAD_WAIT_HOLD is False
 
+    def test_offload_midforward_load_default_off(self, monkeypatch):
+        monkeypatch.delenv("ATOM_OFFLOAD_MIDFORWARD_LOAD", raising=False)
+        assert _get_envs().ATOM_OFFLOAD_MIDFORWARD_LOAD is False
+        monkeypatch.setenv("ATOM_OFFLOAD_MIDFORWARD_LOAD", "1")
+        assert _get_envs().ATOM_OFFLOAD_MIDFORWARD_LOAD is True
+
     def test_use_flydsl_gather_kv_b_proj_only_one_enables(self, monkeypatch):
         monkeypatch.setenv("ATOM_USE_FLYDSL_GATHER_KV_B_PROJ", "true")
         assert _get_envs().ATOM_USE_FLYDSL_GATHER_KV_B_PROJ is False

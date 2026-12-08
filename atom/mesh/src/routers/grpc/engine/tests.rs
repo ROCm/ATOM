@@ -53,6 +53,7 @@ mod a_payload_to_proto {
             stream: false,
             return_hidden_states: false,
             log_metrics: false,
+            structured_output: None,
         }
     }
 
@@ -548,7 +549,7 @@ mod d_pd_stream_merge {
     }
 
     #[tokio::test]
-    async fn pd_merge_t1_skip_prefill_when_no_input_logprobs() {
+    async fn pd_merge_t1_prefill_drained_beside_decode_when_no_input_logprobs() {
         let (prefill, prefill_poll_count) = scripted_stream_with_poll_counter(vec![
             ScriptedItem::Ok(partial(1)),
             ScriptedItem::Ok(complete_with_input_logprobs(None)),
@@ -568,8 +569,8 @@ mod d_pd_stream_merge {
         assert_eq!(yielded.len(), 4, "3 Partial + 1 Complete from decode only");
         assert_eq!(
             prefill_poll_count.load(std::sync::atomic::Ordering::SeqCst),
-            0,
-            "prefill must NOT be polled when need_input_logprobs=false"
+            2,
+            "prefill is drained to its Complete, and no further"
         );
     }
 
@@ -773,7 +774,7 @@ mod e_engine_dispatch {
 
     use crate::core::placement::types::PlacementPlan;
     use crate::core::worker::WorkerType;
-    use crate::routers::grpc::engine::{DispatchContext, Dispatcher, GrpcEngine};
+    use crate::routers::grpc::engine::{DispatchContext, Dispatcher, GrpcEngine, PlanLoads};
     use crate::routers::prepare::generation_payload::{
         GenerationPayload, LogprobConfig, SamplingParams, StopConfig,
     };
@@ -827,6 +828,7 @@ mod e_engine_dispatch {
             stream: false,
             return_hidden_states: false,
             log_metrics: false,
+            structured_output: None,
         }
     }
 
@@ -838,7 +840,15 @@ mod e_engine_dispatch {
             policy_name: "rr",
             prefill_tokens: 0,
         };
-        match Dispatcher::dispatch(&e, &plan, &mut basic_payload(), context()).await {
+        match Dispatcher::dispatch(
+            &e,
+            &plan,
+            PlanLoads::reserve(&plan, None),
+            &mut basic_payload(),
+            context(),
+        )
+        .await
+        {
             Ok(_) => panic!("expected ConnectionAcquireFailed"),
             Err(err) => assert!(matches!(err, EngineError::ConnectionAcquireFailed(_))),
         }
@@ -854,7 +864,15 @@ mod e_engine_dispatch {
             decode_policy: "rr",
             prefill_tokens: 0,
         };
-        match Dispatcher::dispatch(&e, &plan, &mut basic_payload(), context()).await {
+        match Dispatcher::dispatch(
+            &e,
+            &plan,
+            PlanLoads::reserve(&plan, None),
+            &mut basic_payload(),
+            context(),
+        )
+        .await
+        {
             Ok(_) => panic!("expected ConnectionAcquireFailed"),
             Err(err) => assert!(matches!(err, EngineError::ConnectionAcquireFailed(_))),
         }
@@ -870,7 +888,12 @@ mod e_engine_dispatch {
             prefill_tokens: 0,
         };
         let _s = mock
-            .dispatch(&plan, &mut basic_payload(), context())
+            .dispatch(
+                &plan,
+                PlanLoads::reserve(&plan, None),
+                &mut basic_payload(),
+                context(),
+            )
             .await
             .unwrap();
         let calls = mock.calls();
@@ -896,7 +919,12 @@ mod e_engine_dispatch {
             prefill_tokens: 0,
         };
         let _s = mock
-            .dispatch(&plan, &mut basic_payload(), context())
+            .dispatch(
+                &plan,
+                PlanLoads::reserve(&plan, None),
+                &mut basic_payload(),
+                context(),
+            )
             .await
             .unwrap();
         let calls = mock.calls();
@@ -913,7 +941,15 @@ mod e_engine_dispatch {
             policy_name: "rr",
             prefill_tokens: 0,
         };
-        match mock.dispatch(&plan, &mut basic_payload(), context()).await {
+        match mock
+            .dispatch(
+                &plan,
+                PlanLoads::reserve(&plan, None),
+                &mut basic_payload(),
+                context(),
+            )
+            .await
+        {
             Ok(_) => panic!("expected RequestBuildFailed"),
             Err(err) => assert!(matches!(err, EngineError::RequestBuildFailed(_))),
         }
