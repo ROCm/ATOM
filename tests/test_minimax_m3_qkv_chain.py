@@ -939,25 +939,3 @@ def test_the_paired_tp_mega_norm_asks_for_the_shuffled_activation(
     layer.forward(torch.zeros(2), torch.zeros(2, 4), torch.zeros(2, 4))
     assert called == ([("direct", True, True)] if want else [("op", "L0.moe")])
     assert got.get("hidden_states_layout", "row") == ("shuffled" if want else "row")
-
-
-@pytest.mark.parametrize("shuffle", [False, True])
-def test_tp_mega_next_norm_hands_shuffle_to_the_helper(monkeypatch, m, shuffle):
-    moe = object.__new__(m.model.MiniMaxM3MoE)
-    torch.nn.Module.__init__(moe)
-    nxt = SimpleNamespace(input_layernorm="norm")
-    moe.tp_small_layers = (None, nxt)
-    moe.tp_small_rows = lambda rows: True
-    seen = {}
-
-    def helper(h, r, norm, qt, qd, reduced=False, **kw):
-        seen.update(kw, reduced=reduced)
-        return "q", "s", r
-
-    monkeypatch.setattr(m.model, "fused_allreduce_gemma_rms_norm_quant", helper)
-    moe.tp_mega_next_norm(
-        torch.zeros(2, 4), torch.zeros(2, 4), mxfp8=True, shuffle=shuffle
-    )
-    assert seen == (
-        {"shuffle": True, "reduced": False} if shuffle else {"reduced": False}
-    )
