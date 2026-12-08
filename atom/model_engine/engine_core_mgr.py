@@ -382,7 +382,8 @@ class CoreManager:
         # position on a shared queue, where a late or unasked-for reply became
         # the next caller's answer.
         self._rpc_router = RpcResponseRouter()
-        self._draining = False  # inside `drained()`
+        # One drain at a time (`drained()`): held across close, poll, body, and resume.
+        self._drain_lock = Lock()
         # One `dp_sync` command at a time (`broadcast_utility_command_sync`): each DP
         # engine holds one, and every engine must hold the same.
         self._dp_sync_lock = Lock()
@@ -2416,6 +2417,25 @@ class CoreManager:
                 f"answers, so waiting on it could only time out. Send it with "
                 f"broadcast_utility_command instead."
             )
+        from_drained = kwargs.pop("_from_drained", False)
+        if (
+            cmd == PAUSE_GENERATION_CMD
+            and kwargs.get("mode") == "drain"
+            and not from_drained
+        ):
+            raise ValueError(
+                f"{self.label}: pause_generation(mode='drain') is only used "
+                f"through CoreManager.drained()"
+            )
+        if (
+            cmd == RESUME_GENERATION_CMD
+            and kwargs.get("mode") == "drain"
+            and not from_drained
+        ):
+            raise ValueError(
+                f"{self.label}: resume_generation(mode='drain') is only used "
+                f"through CoreManager.drained()"
+            )
         if cmd in WEIGHT_UPDATE_UTILITY_CMDS:
             self._refuse_what_an_engine_cannot_take(cmd, owns_sync)
             # Re-entrant, so the weight_sync_session() a bucket belongs to
@@ -2436,41 +2456,63 @@ class CoreManager:
         deployment is P/D or pipeline parallel (not supported), or an engine is held (paused,
         weights offloaded, a weight sync); ``TimeoutError`` at *timeout* (admission reopened).
         """
-        if self._draining:
-            raise RuntimeError(f"{self.label}: a drain is already active")
         if isinstance(self, DisaggCoreManager) or self.pp_size > 1 or self._pd:
             raise RuntimeError(f"{self.label}: a drain needs neither P/D nor PP")
-        self._draining = True
+        if not self._drain_lock.acquire(blocking=False):
+            raise RuntimeError(f"{self.label}: a drain is already active")
         deadline = time.monotonic() + timeout
-        reopen = None  # the engines to resume at the end (None: all of them)
+        # Every engine that ever accepted `mode="drain"` on any poll: reopened on exit
+        # even if a later poll is refused (e.g. a keep pause or weight sync arrived mid-drain).
+        closed: set[int] = set()
+        total_engines: int | None = None
+        unknown = False
         try:
             while True:
-                # ``mode="drain"`` is idempotent: sending it again asks whether they have drained
-                replies = self.broadcast_utility_command_sync(
-                    PAUSE_GENERATION_CMD,
-                    max(deadline - time.monotonic(), 0.01),
-                    mode="drain",
-                )
+                remaining = deadline - time.monotonic()
+                # ``mode="drain"`` is idempotent: sending it again asks whether they have
+                # drained. Floor the per-poll RPC timeout so a near-deadline poll does not
+                # masquerade as a transport hang ("no reply from DP rank").
+                try:
+                    replies = self.broadcast_utility_command_sync(
+                        PAUSE_GENERATION_CMD,
+                        max(remaining, 1.0),
+                        mode="drain",
+                        _from_drained=True,
+                    )
+                except Exception:
+                    unknown = True
+                    raise
+                total_engines = len(replies)
+                closed.update(i for i, r in enumerate(replies) if "refused" not in r)
                 refused = [r["refused"] for r in replies if "refused" in r]
                 if refused:
-                    # an engine that refused changed nothing and is sent nothing; the ones
-                    # that took the drain (a mixed case) only have admission to reopen
-                    reopen = [i for i, r in enumerate(replies) if "refused" not in r]
                     raise RuntimeError(f"{self.label}: {refused[0]}")
                 if all(r["drained"] for r in replies):
                     break
-                if time.monotonic() >= deadline:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
                     raise TimeoutError(
                         f"{self.label}: the running requests did not finish"
                     )
-                time.sleep(0.05)
+                time.sleep(min(0.05, remaining))
             yield
         finally:
-            self._draining = False
-            if reopen is None or reopen:
-                self.broadcast_utility_command_sync(
-                    RESUME_GENERATION_CMD, _ranks=reopen
-                )
+            try:
+                if unknown or closed:
+                    ranks = (
+                        None
+                        if unknown
+                        or (total_engines is not None and len(closed) == total_engines)
+                        else sorted(closed)
+                    )
+                    self.broadcast_utility_command_sync(
+                        RESUME_GENERATION_CMD,
+                        mode="drain",
+                        _ranks=ranks,
+                        _from_drained=True,
+                    )
+            finally:
+                self._drain_lock.release()
 
     def _refuse_what_an_engine_cannot_take(self, cmd: str, in_session: bool) -> None:
         """Refuse a reload some engine's runners cannot take, before any

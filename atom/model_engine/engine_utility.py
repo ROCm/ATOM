@@ -1197,11 +1197,29 @@ class EngineUtilityHandler:
         return reply
 
     def _handle_resume_generation(self, args: dict) -> dict:
-        """Let scheduling go on after ``pause_generation``."""
-        self.engine.resume_generation()
-        self.engine.scheduler.admission_closed = False  # a drain ends
-        reply = {"cmd": RESUME_GENERATION_CMD}
-        logger.info(f"{self.label}: generation resumed")
+        """Let scheduling go on after ``pause_generation``.
+
+        ``mode="keep"`` (the default): clears ``pause_generation(mode="keep")``
+        without touching a drain's ``admission_closed``.
+        ``mode="drain"`` (``CoreManager.drained``): reopens admission without
+        clearing a ``keep`` pause.
+        """
+        args = args if isinstance(args, dict) else {}
+        try:
+            mode = args.get("mode", "keep")
+            if mode == "drain":
+                self.engine.scheduler.admission_closed = False
+            elif mode == "keep":
+                self.engine.resume_generation()
+            else:
+                raise ValueError(
+                    f"unsupported resume mode {mode!r}; 'keep' or 'drain'"
+                )
+            reply = {"cmd": RESUME_GENERATION_CMD}
+            logger.info(f"{self.label}: generation resumed (mode={mode})")
+        except (ValueError, RuntimeError) as exc:
+            reply = self._error_reply(RESUME_GENERATION_CMD, exc)
+            logger.error(f"{self.label}: resume_generation failed: {reply['error']}")
         self.output_queue.put_nowait(("UTILITY_RESPONSE", reply))
         return reply
 

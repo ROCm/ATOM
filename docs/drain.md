@@ -18,7 +18,11 @@ with core_mgr.drained(timeout=300):
    engine's reply says `drained`: `scheduler.is_finished() and not engine.has_pending_kv_work()`, two existing
    predicates. At `timeout` it raises `TimeoutError`.
 2. The body runs.
-3. On exit, also on an exception or a timeout, it sends `resume_generation()`; what was held runs.
+3. On exit, also on an exception or a timeout, it sends `resume_generation(mode="drain")` (which reopens
+   `admission_closed` only, without disturbing a `keep` pause); what was held runs. Plain `resume_generation()`
+   (`mode="keep"`, the default) leaves `admission_closed` untouched, so `keep` and `drain` do not cancel each other.
+   Direct calls to `pause_generation(mode="drain")` outside `CoreManager.drained()` (including
+   `AsyncLLMEngine.pause_generation(mode="drain")`) are refused with `ValueError`.
 
 ## Drain outcomes
 
@@ -38,9 +42,10 @@ How C is detected, and what it leaves behind:
   answers `refused` (a reply, not an error, so the manager can tell which engines took the drain) and changes nothing,
   admission stays open. These states are group-wide, so normally every engine refuses together: exactly one
   `pause(drain)` was sent and nothing else, the other operation is untouched.
-- **A mixed result** (some engines accepted, some refused: only possible by a race) reopens admission **only on the
-  engines that accepted** (`resume_generation` with `_ranks`; they are not paused, so it only undoes the drain), then
-  raises. The refused engines are sent nothing.
+- **A mixed or mid-drain refusal** (some engines accepted, some refused; or an engine entered a held state on a later
+  poll after accepting on an earlier one) reopens admission (`resume_generation(mode="drain")` with `_ranks`) on every
+  engine that ever accepted during the drain — leaving any `keep` pause untouched — then raises. Engines that never
+  accepted are sent nothing.
 - **A failure of the drain's own change** is undone: a timeout after every engine accepted reopens admission on all of
   them (also not paused, so it only undoes the drain) and raises `TimeoutError`; so does an exception in the body (the
   scope's exit always resumes). If the first send itself fails, so that which engines closed is unknown, the resume goes

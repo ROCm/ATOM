@@ -209,7 +209,7 @@ def _run(
         engine.drain = lambda action, e=engine: (
             e._handle_pause_generation({"mode": "drain"})
             if action == "close"
-            else e._handle_resume_generation({})
+            else e._handle_resume_generation({"mode": "drain"})
         )
         engine.engine = engine
         engine._is_engine_held = lambda e=engine: bool(
