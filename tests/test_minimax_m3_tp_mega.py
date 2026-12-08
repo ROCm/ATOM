@@ -781,3 +781,25 @@ def test_a_rank_without_chain_weights_still_votes_for_its_paired_block(
     moe.tp_small_layers = None
     moe.post_load()
     assert asked == [True]
+
+
+@pytest.mark.parametrize("shuffle", [False, True])
+def test_tp_mega_next_norm_hands_shuffle_to_the_helper(monkeypatch, m3, shuffle):
+    """``shuffle=True`` reaches the AR + norm helper (only when set)."""
+    moe = object.__new__(m3.MiniMaxM3MoE)
+    nn.Module.__init__(moe)
+    moe.tp_small_layers = (None, SimpleNamespace(input_layernorm="norm"))
+    moe.tp_small_rows = lambda rows: True
+    seen = {}
+
+    def helper(h, r, norm, qt, qd, reduced=False, **kw):
+        seen.update(kw, reduced=reduced)
+        return "q", "s", r
+
+    monkeypatch.setattr(m3, "fused_allreduce_gemma_rms_norm_quant", helper)
+    moe.tp_mega_next_norm(
+        torch.zeros(2, 4), torch.zeros(2, 4), mxfp8=True, shuffle=shuffle
+    )
+    assert seen == (
+        {"shuffle": True, "reduced": False} if shuffle else {"reduced": False}
+    )
