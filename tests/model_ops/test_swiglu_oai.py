@@ -3,7 +3,8 @@
 # Copyright (c) 2026 ATOM Project Contributors
 
 """Which MLPs take the fused SwiGLU-OAI + MXFP8 kernel (CPU), and on a GPU the
-split route under torch.compile and the fused kernel against it (gfx1250)."""
+split route under torch.compile and the fused kernel against it (gfx1250,
+gfx950)."""
 
 from types import SimpleNamespace
 
@@ -21,20 +22,24 @@ def swiglu_oai():
 
 
 @pytest.mark.parametrize(
-    ("gfx", "group_rows", "fp8_weight", "runs_bf16", "expected"),
+    ("gfx", "tp", "group_rows", "fp8_weight", "runs_bf16", "expected"),
     [
-        ("gfx1250", 1, True, False, True),  # native MXFP8 1x32 down_proj
-        ("gfx950", 1, True, False, False),  # another arch
-        ("gfx1250", None, True, False, False),  # not a native group32 source
-        ("gfx1250", 32, True, False, False),  # 32x32 weight blocks
-        ("gfx1250", 1, False, False, False),  # W4A8: FP4 weight
-        ("gfx1250", 1, True, True, False),  # dequantized to BF16 at load
+        ("gfx1250", 8, 1, True, False, True),  # native MXFP8 1x32 down_proj
+        ("gfx950", 4, 1, True, False, True),  # the measured TP size
+        ("gfx950", 8, 1, True, False, False),  # e.g. MiniMax-M3 TP8: not served
+        ("gfx950", 1, 1, True, False, False),
+        ("gfx942", 4, 1, True, False, False),  # another arch
+        ("gfx1250", 4, None, True, False, False),  # not a native group32 source
+        ("gfx1250", 4, 32, True, False, False),  # 32x32 weight blocks
+        ("gfx1250", 4, 1, False, False, False),  # W4A8: FP4 weight
+        ("gfx1250", 4, 1, True, True, False),  # dequantized to BF16 at load
     ],
 )
-def test_fusion_needs_gfx1250_and_a_native_mxfp8_down_proj(
-    swiglu_oai, monkeypatch, gfx, group_rows, fp8_weight, runs_bf16, expected
+def test_fusion_needs_its_arch_and_a_native_mxfp8_down_proj(
+    swiglu_oai, monkeypatch, gfx, tp, group_rows, fp8_weight, runs_bf16, expected
 ):
     monkeypatch.setattr(swiglu_oai, "get_gfx_runtime", lambda: gfx)
+    monkeypatch.setattr(swiglu_oai, "get_tensor_model_parallel_world_size", lambda: tp)
     down_proj = SimpleNamespace(
         native_a8_group_rows=group_rows,
         params_dtype=swiglu_oai.FP8_DTYPE if fp8_weight else torch.float4_e2m1fn_x2,
@@ -68,7 +73,8 @@ def test_compiled_split_and_fused_bytes_equal_the_eager_split(
     """Inductor passes a user Triton kernel's float arguments as FP64 (eager
     Triton: FP32); the split kernel still computes in FP32, so compiled it
     writes the eager bytes (FP64 math moved about 60 of 3M values by one BF16
-    ulp). On gfx1250 the fused kernel writes the split route's MXFP8 bytes."""
+    ulp). On gfx1250 and gfx950 the fused kernel writes the split route's MXFP8
+    bytes."""
     from atom.model_ops.blockscale import quantize_fp8
 
     gate_up = _gate_up(rows, intermediate)
@@ -77,7 +83,7 @@ def test_compiled_split_and_fused_bytes_equal_the_eager_split(
         lambda x: swiglu_oai.swiglu_oai_split(x, *ARGS), dynamic=True
     )(gate_up)
     assert torch.equal(compiled.view(torch.int16), split.view(torch.int16))
-    if swiglu_oai.get_gfx_runtime() == "gfx1250":
+    if swiglu_oai.get_gfx_runtime() in swiglu_oai._FUSED_ARCHS:
         fused = swiglu_oai.swiglu_oai_split_mxfp8(gate_up, *ARGS)
         for got, want in zip(fused, quantize_fp8(split)):
             assert torch.equal(got.view(torch.uint8), want.view(torch.uint8))

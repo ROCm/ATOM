@@ -22,12 +22,13 @@ by one program. The block rows come back out of the pool with the prefix, so
 over an fp8 pool they are read quantized.
 
 Over an fp8 pool the query is cast to the pool's dtype only where aiter's own
-gfx950 Gluon gate accepts this read with q in that dtype, because Gluon needs q
-and KV in one dtype; anywhere else the cast would quantize q for nothing. The
-read asks the gate once, when it is built. The cast is clamped to the fp8
-range first, since a plain cast turns an out-of-range value into NaN. On
-gfx1250 the 3D Gluon path needs ``shuffled_kv_cache``, which this FLASH-layout
-pool is not, so q stays bf16 there, as everywhere else.
+Gluon gate (``unified_attention_gluon_supported``) accepts this read with q in
+that dtype, because Gluon needs q and KV in one dtype; anywhere else the cast
+would quantize q for nothing. aiter answers per architecture, and the read
+asks once, when it is built. The cast is clamped to the fp8 range first, since
+a plain cast turns an out-of-range value into NaN. On gfx1250 the 3D Gluon
+path needs ``shuffled_kv_cache``, which this FLASH-layout pool is not, so
+aiter's answer there is False and q stays bf16.
 """
 
 from __future__ import annotations
@@ -43,18 +44,19 @@ logger = logging.getLogger("atom")
 def gluon_takes_pool_dtype_q(
     head_size: int, block_size: int, kv_dtype: torch.dtype
 ) -> bool:
-    """Whether aiter's gfx950 Gluon gate accepts this read with q in ``kv_dtype``.
+    """Whether aiter's Gluon gate accepts this read with q in ``kv_dtype``.
 
-    Asked through aiter's public gate (``gfx950_gluon_supported``) with what
-    the read fixes, as `DSparkGQABlockAttention.__call__` passes it: q and
-    the pool in ``kv_dtype``, the pool's head and entry sizes, a FLASH-layout
-    (unshuffled) pool, and no softcap, ALiBi slopes or qq bias. An aiter
-    without the gate leaves q uncast and says so.
+    Asked through aiter's architecture-neutral gate
+    (``unified_attention_gluon_supported``) with what the read fixes, as
+    `DSparkGQABlockAttention.__call__` passes it: q and the pool in
+    ``kv_dtype``, the pool's head and entry sizes, a FLASH-layout (unshuffled)
+    pool, one query row per sequence, and no softcap, ALiBi slopes or qq bias.
+    An aiter without the gate leaves q uncast and says so.
     """
-    supported = getattr(ua, "gfx950_gluon_supported", None)
+    supported = getattr(ua, "unified_attention_gluon_supported", None)
     if supported is None:
         logger.warning(
-            "aiter unified_attention has no gfx950_gluon_supported; "
+            "aiter unified_attention has no unified_attention_gluon_supported; "
             "the DSpark block read keeps q in bf16 over an fp8 pool"
         )
         return False
@@ -69,6 +71,7 @@ def gluon_takes_pool_dtype_q(
             softcap=0.0,
             use_alibi_slopes=False,
             use_qq_bias=False,
+            all_decode=True,
         )
     )
 

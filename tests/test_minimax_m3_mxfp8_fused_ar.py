@@ -187,8 +187,8 @@ def test_the_tp_wrapper_hands_quant_dtype_to_aiter(
 
 
 def test_tp1_mxfp8_norms_then_quantizes_to_mxfp8(mods, monkeypatch):
-    """At TP 1 there is no all-reduce: the norm, then ``quantize_fp8`` (MXFP8),
-    not the per-token quant."""
+    """At TP 1 (or on an all-reduced input) there is no all-reduce: add + norm +
+    MXFP8 quant in one ``gemma_rmsnorm_mxfp8`` launch, not the per-token quant."""
     ln = mods.layernorm
     monkeypatch.setattr(ln, "get_tensor_model_parallel_world_size", lambda: 1)
     fused = Mock()
@@ -197,22 +197,22 @@ def test_tp1_mxfp8_norms_then_quantizes_to_mxfp8(mods, monkeypatch):
     )
     values = torch.empty(ROWS, HIDDEN, dtype=torch.float8_e4m3fn)
     scales = torch.empty(ROWS, HIDDEN // 32)
-    quantize = Mock(return_value=(values, scales))
-    monkeypatch.setattr(mods.blockscale, "quantize_fp8", quantize)
-    normed = torch.randn(ROWS, HIDDEN)
     residual_out = torch.randn(ROWS, HIDDEN)
-    norm = Mock(return_value=(normed, residual_out))
+    one_launch = Mock(return_value=(values, scales, residual_out))
+    gemma_mxfp8 = types.ModuleType("atom.model_ops.gemma_rmsnorm_mxfp8")
+    gemma_mxfp8.gemma_rmsnorm_mxfp8 = one_launch
+    monkeypatch.setitem(sys.modules, gemma_mxfp8.__name__, gemma_mxfp8)
+    norm = Mock()
     norm.weight, norm.variance_epsilon = object(), 1e-6
     x = torch.randn(ROWS, HIDDEN)
     residual = torch.randn_like(x)
 
     out = ln.fused_allreduce_gemma_rms_norm_quant(x, residual, norm, *MXFP8)
 
-    norm.assert_called_once_with(x, residual)
-    quantize.assert_called_once_with(normed)
+    one_launch.assert_called_once_with(x, norm.weight, 1e-6, residual)
+    norm.assert_not_called()
     fused.assert_not_called()
     assert out[0] is values and out[1] is scales and out[2] is residual_out
-    assert out[1].shape == (ROWS, HIDDEN // 32)
 
 
 @pytest.mark.parametrize(
@@ -294,6 +294,9 @@ def _layer(model, calls, *, is_moe, input_mxfp8=False, post_mxfp8=False):
     else:
         layer.mlp = _Call("mlp", calls, "ffn_out", gate_up_proj=SimpleNamespace())
     layer.input_ar_mxfp8, layer.post_attention_ar_mxfp8 = input_mxfp8, post_mxfp8
+    layer.tp1 = False
+    layer.input_reduced = False  # no TP MegaMoE layer before it
+    layer.prev_tp_small_block = None  # nor a TP MegaMoE small-M block
     return layer
 
 
@@ -310,6 +313,10 @@ def test_each_gate_reads_its_own_linear(
     model, monkeypatch, is_moe, qkv_ok, gate_up_ok, want
 ):
     layer = _layer(model, [], is_moe=is_moe)
+    monkeypatch.setattr(model, "_enable_tbo", lambda: False)
+    monkeypatch.setattr(
+        model, "fused_allreduce_gemma_rms_norm_mxfp8_served", lambda linear: False
+    )
     supported = {id(layer.self_attn.qkv_proj): qkv_ok}
     if not is_moe:
         supported[id(layer.mlp.gate_up_proj)] = gate_up_ok
@@ -319,6 +326,21 @@ def test_each_gate_reads_its_own_linear(
         lambda linear: supported[id(linear)],
     )
     assert layer._fused_ar_mxfp8() == want
+
+
+def test_gfx950_pull_ar_folds_qkv_only(model, monkeypatch):
+    """Where only the gfx950 pull AR serves the MXFP8 output (TP4,
+    `fused_allreduce_gemma_rms_norm_mxfp8_served`), the QKV input norm folds and
+    the dense layers' gate/up norm stays bf16: the QKV fold is the one measured."""
+    layer = _layer(model, [], is_moe=False)
+    monkeypatch.setattr(model, "_enable_tbo", lambda: False)
+    monkeypatch.setattr(
+        model, "fused_allreduce_gemma_rms_norm_mxfp8_supported", lambda linear: False
+    )
+    monkeypatch.setattr(
+        model, "fused_allreduce_gemma_rms_norm_mxfp8_served", lambda linear: True
+    )
+    assert layer._fused_ar_mxfp8() == (True, False)
 
 
 @pytest.mark.parametrize(
@@ -341,11 +363,13 @@ def test_each_fused_norm_hands_its_quant_to_its_consumer(
     norm's, the dense MLP the post-attention norm's (as ``x_scale``)."""
     calls = []
 
-    def fused_quant(hidden, residual, norm, quant_type, quant_dtype):
+    def fused_quant(hidden, residual, norm, quant_type, quant_dtype, reduced=False):
+        assert not reduced  # no TP MegaMoE layer before this one
         calls.append(("quant", (hidden, residual, norm, quant_type, quant_dtype), {}))
         return f"{norm}_values", f"{norm}_scale", f"{norm}_residual"
 
-    def fused_bf16(hidden, residual, norm):
+    def fused_bf16(hidden, residual, norm, reduced=False):
+        assert not reduced
         calls.append(("bf16", (hidden, residual, norm), {}))
         return f"{norm}_bf16", f"{norm}_residual"
 
@@ -401,10 +425,15 @@ def test_the_constructor_stores_each_gate_in_its_own_flag(
     monkeypatch.setattr(model, "GemmaRMSNorm", lambda *a, **kw: SimpleNamespace())
     monkeypatch.setattr(model, "_is_moe_layer", lambda config, layer_id: is_moe)
     monkeypatch.setattr(model, "_sparse_attention_layer_ids", lambda config: set())
+    monkeypatch.setattr(model, "_tp_mega_layer", lambda config, layer_id: False)
     monkeypatch.setattr(
         model,
         "fused_allreduce_gemma_rms_norm_mxfp8_supported",
         lambda linear: supported[id(linear)],
+    )
+    monkeypatch.setattr(model, "_enable_tbo", lambda: False)
+    monkeypatch.setattr(
+        model, "fused_allreduce_gemma_rms_norm_mxfp8_served", lambda linear: False
     )
     config = SimpleNamespace(
         hidden_size=8, rms_norm_eps=1e-6, dense_intermediate_size=8
@@ -415,3 +444,37 @@ def test_the_constructor_stores_each_gate_in_its_own_flag(
         qkv_ok,
         gate_up_ok and not is_moe,
     )
+
+
+def test_tbo_keeps_both_norms_bf16(model, monkeypatch):
+    """Under TBO a split step routes the TP all-reduce through its own op, which
+    has no MXFP8 output: neither norm emits MXFP8 there, served or not."""
+    linear = SimpleNamespace()
+
+    def attention(**kw):
+        return SimpleNamespace(qkv_proj=linear)
+
+    monkeypatch.setattr(model, "MiniMaxM3Attention", attention)
+    monkeypatch.setattr(model, "MiniMaxM3SparseAttention", attention)
+    monkeypatch.setattr(
+        model, "MiniMaxM3MLP", lambda **kw: SimpleNamespace(gate_up_proj=linear)
+    )
+    monkeypatch.setattr(model, "GemmaRMSNorm", lambda *a, **kw: SimpleNamespace())
+    monkeypatch.setattr(model, "_is_moe_layer", lambda config, layer_id: False)
+    monkeypatch.setattr(model, "_sparse_attention_layer_ids", lambda config: set())
+    monkeypatch.setattr(model, "_enable_tbo", lambda: True)
+    monkeypatch.setattr(
+        model, "fused_allreduce_gemma_rms_norm_mxfp8_supported", lambda linear: True
+    )
+    monkeypatch.setattr(
+        model, "fused_allreduce_gemma_rms_norm_mxfp8_served", lambda linear: True
+    )
+    # a tree with the TP MegaMoE layer pick: no MegaMoE layer here
+    monkeypatch.setattr(
+        model, "_tp_mega_layer", lambda config, layer_id: False, raising=False
+    )
+    config = SimpleNamespace(
+        hidden_size=8, rms_norm_eps=1e-6, dense_intermediate_size=8
+    )
+    layer = model.MiniMaxM3DecoderLayer(config, prefix="model.layers.0")
+    assert (layer.input_ar_mxfp8, layer.post_attention_ar_mxfp8) == (False, False)

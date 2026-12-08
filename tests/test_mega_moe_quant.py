@@ -120,7 +120,9 @@ def _sp_setup(monkeypatch, raw, sp_size):
     parallel_state.get_pcp_group = lambda: None
     monkeypatch.setitem(sys.modules, parallel_state.__name__, parallel_state)
     monkeypatch.setenv("ATOM_MEGA_MOE_QUANT", raw)
-    config = SimpleNamespace(moe_backend="mega", sequence_parallel_size=sp_size)
+    config = SimpleNamespace(
+        moe_backend="mega", sequence_parallel_size=sp_size, enable_expert_parallel=True
+    )
     model = SimpleNamespace(modules=list)
     return log, partial(sp_mod.initialize_sp_mega_moe, model, config)
 

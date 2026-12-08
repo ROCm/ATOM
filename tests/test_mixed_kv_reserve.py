@@ -479,10 +479,16 @@ def test_binding_falls_back_only_for_unrecognized_draft_modules():
     assert draft_calls == [draft, shared]
 
 
+@pytest.mark.parametrize("keeps_request_state", [False, True])
 @pytest.mark.parametrize("paged_state", [False, True])
 @pytest.mark.parametrize("daemon_extra_gib", [0, 3])
 def test_mixed_profile_is_not_charged_to_graph_pools(
-    monkeypatch, caplog, paged_state, daemon_extra_gib, runner_module
+    monkeypatch,
+    caplog,
+    paged_state,
+    daemon_extra_gib,
+    keeps_request_state,
+    runner_module,
 ):
     import torch
 
@@ -534,6 +540,7 @@ def test_mixed_profile_is_not_charged_to_graph_pools(
         [state_pool(STATE_SLOT_CLASS, 512, entries_per_req=1)] if paged_state else []
     )
     runner.attn_metadata_builder = SimpleNamespace(
+        state_owner=None,
         state_transfer_slots=lambda: 0,
         state_transfer=lambda: (
             StateTransfer.copy("test-layout")
@@ -543,6 +550,7 @@ def test_mixed_profile_is_not_charged_to_graph_pools(
         checkpoint_image_bytes=lambda: 256,
         checkpoint_page_unit_bytes=lambda: gib,
         sub_pool_specs=runner._sub_pool_specs,
+        keeps_request_state=lambda: keeps_request_state,
     )
 
     def profile(runner):
@@ -566,5 +574,6 @@ def test_mixed_profile_is_not_charged_to_graph_pools(
         result = runner.get_num_blocks()
     # 180 GiB budget - 112 live - 2 non-torch - 1.6 graphs - 4 safety.
     assert result["num_kvcache_blocks"] == 60
+    assert result["keeps_request_state"] is keeps_request_state
     assert profile.call_count == 1
     assert sum("Memory budget:" in r.message for r in caplog.records) == 1

@@ -6,32 +6,42 @@ from types import SimpleNamespace
 
 import pytest
 import torch
-from conftest import gpu_stack_import
+from aiter_stub import atom_without_aiter
 
-moe_mod = gpu_stack_import("atom.model_ops.moe")
+moe_mod = None
+
+
+@pytest.fixture(scope="module", autouse=True)
+def _moe_module():
+    """`atom.model_ops.moe`; on a host without a usable AITER (the CPU job)
+    loaded against its stand-ins, so these cases run there too."""
+    global moe_mod
+    with atom_without_aiter() as load:
+        moe_mod = load("atom.model_ops.moe")
+        yield
+    moe_mod = None
 
 
 def test_mega_method_is_mxfp4_specialization():
     assert issubclass(moe_mod.MegaMxfp4MoEMethod, moe_mod.Mxfp4MoEMethod)
 
 
-@pytest.mark.parametrize("sp", [False, True])
+@pytest.mark.parametrize("ep", [False, True])
 @pytest.mark.parametrize("backend_name", ["standard", "mega"])
-def test_mxfp4_method_selection(monkeypatch, backend_name, sp):
+def test_mxfp4_method_selection(monkeypatch, backend_name, ep):
     standard_method = object()
     mega_method = object()
-    config = SimpleNamespace(moe_backend=backend_name)
+    config = SimpleNamespace(moe_backend=backend_name, enable_expert_parallel=ep)
     monkeypatch.setattr(moe_mod, "get_current_atom_config", lambda: config)
-    monkeypatch.setattr(moe_mod, "sp_is_enabled", lambda: sp)
     monkeypatch.setattr(moe_mod, "Mxfp4MoEMethod", lambda *_args: standard_method)
     monkeypatch.setattr(moe_mod, "MegaMxfp4MoEMethod", lambda *_args: mega_method)
-
     selected = moe_mod._make_mxfp4_moe_method(object(), object())
 
-    # Under SP, `mega` is SP MegaMoE over the standard method's weights.
-    use_mega = backend_name == "mega" and not sp
+    # `mega` is the EP MegaMoE method; without EP (SP / TP MegaMoE) it runs
+    # over the standard method's weights.
+    use_mega = backend_name == "mega" and ep
     assert selected is (mega_method if use_mega else standard_method)
-    if sp:
+    if not ep:
         # Nor does it hold the layer to the EP backend's requirements.
         moe_mod.FusedMoE._validate_moe_backend(SimpleNamespace(quant_method=selected))
 
@@ -45,6 +55,8 @@ def _mxfp4_method(monkeypatch, gfx, fp8_activations):
     monkeypatch.setattr(moe_mod.envs, "is_set", lambda _name: True)
     monkeypatch.setattr(moe_mod.envs, "ATOM_USE_TRITON_MOE", False)
     monkeypatch.setattr(moe_mod.envs, "ATOM_MOE_GU_ITLV", False)
+    # AITER_FLYDSL_USE_HERD unset, as by default (AITER's stand-in reads it set).
+    monkeypatch.setattr(moe_mod, "_FLYDSL_USE_HERD", False)
     quant_config = SimpleNamespace(
         quant_type=object(), quant_dtype=object(), quant_method=None, is_dynamic=True
     )
@@ -237,7 +249,9 @@ def test_mega_eplb_views_include_shared_expert():
 
 def test_mega_rejects_the_legacy_shared_expert_fusion(monkeypatch):
     monkeypatch.setattr(
-        moe_mod, "get_current_atom_config", lambda: SimpleNamespace(moe_backend="mega")
+        moe_mod,
+        "get_current_atom_config",
+        lambda: SimpleNamespace(moe_backend="mega", enable_expert_parallel=True),
     )
     monkeypatch.setattr(moe_mod, "sp_is_enabled", lambda: False)
     layer = SimpleNamespace(
@@ -262,10 +276,15 @@ def test_mega_backend_uses_global_dispatch_width(monkeypatch):
 
     captured = {}
 
-    def fake_run(_layer, _hidden, _weights, _ids, **kwargs):
+    def fake_route(_layer, **kwargs):
         captured.update(kwargs)
+        return "route"
+
+    def fake_run(_layer, _hidden, _weights, _ids, *, route):
+        assert route == "route"
         return "output"
 
+    monkeypatch.setattr(mega_module, "mega_route", fake_route)
     monkeypatch.setattr(mega_module, "run_mega_moe", fake_run)
     layer = SimpleNamespace(
         _mega_w1=torch.empty(33, 1),
@@ -289,6 +308,7 @@ def test_mega_backend_uses_global_dispatch_width(monkeypatch):
     assert output == "output"
     assert captured["experts"] == 264
     assert captured["topk"] == 9
+    assert (captured["model_dim"], captured["inter_dim"]) == (16, 8)
 
 
 def _m31_experts(monkeypatch):
@@ -304,6 +324,7 @@ def _m31_experts(monkeypatch):
     monkeypatch.setattr(m3, "FusedMoE", Experts)
     monkeypatch.setattr(m3, "ReplicatedLinear", lambda *_a, **_k: torch.nn.Identity())
     monkeypatch.setattr(m3, "get_tensor_model_parallel_world_size", lambda: 1)
+    monkeypatch.setattr(m3, "_tp_mega_layer", lambda config, layer_id: False)
     config = SimpleNamespace(
         num_local_experts=128,
         num_experts_per_tok=4,
@@ -372,8 +393,11 @@ def test_m31_mega_combines_over_a_bf16_wire_with_swiglu_oai(monkeypatch):
     captured = {}
     monkeypatch.setattr(
         mega_module,
-        "run_mega_moe",
-        lambda _layer, hidden, *_args, **kwargs: captured.update(kwargs) or hidden,
+        "mega_route",
+        lambda _layer, **kwargs: captured.update(kwargs) or "route",
+    )
+    monkeypatch.setattr(
+        mega_module, "run_mega_moe", lambda _layer, hidden, *_args, route: hidden
     )
     experts._mega_w1 = torch.empty(4, 1)
     experts.local_num_experts = 4

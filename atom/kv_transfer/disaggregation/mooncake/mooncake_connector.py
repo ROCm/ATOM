@@ -111,6 +111,7 @@ from atom.kv_transfer.disaggregation.types import (
     produced_no_handoff,
 )
 from atom.model_engine.sequence import Sequence, SequenceStatus
+from atom.model_engine.state_runtime import NONE as NO_STATE_TRANSFER
 from atom.models.utils import get_pp_indices
 from atom.utils import envs, get_open_port, make_zmq_path, mooncake_hca, zmq_socket_ctx
 from atom.utils.network import get_ip
@@ -380,6 +381,9 @@ class MooncakeAgentMetadata(
     num_slots: int = 0
     # None from a producer that predates the field: read as an equal TP.
     tp_size: int | None = None
+    # Whether this side moves per-request state at all (`transfers_state`);
+    # None from a producer that predates the field: not compared.
+    transfers_state: bool | None = None
 
 
 def producer_slot_bps(
@@ -403,6 +407,13 @@ def producer_slot_bps(
         bps * ratio if seg is not None and not rep else bps
         for bps, seg, rep in zip(consumer_bps, segments, replicated)
     ]
+
+
+def transfers_state(transfer_tensors) -> bool:
+    """Whether a side moves per-request state at all, what a P/D pair must agree
+    on; its kind and layout id are local (checkpoint policy, TP shard)."""
+    backend = transfer_tensors.state_backend
+    return backend is not None and backend.state_transfer().kind != NO_STATE_TRANSFER
 
 
 # ===================================================================
@@ -1535,6 +1546,7 @@ class MooncakeConnector(KVConnectorBase):
 
         # --- region-based transfer state (populated in register_kv_caches) ---
         self._has_slot_regions: bool = False
+        self._transfers_state: bool = False
         # (base_addr, bytes_per_block) per region
         self._block_regions: list[tuple[int, int]] = []
         self._block_region_consumer_indices: list[int] | None = None
@@ -1807,6 +1819,7 @@ class MooncakeConnector(KVConnectorBase):
         tt: KVTransferTensors = transfer_tensors
 
         self._has_slot_regions = bool(tt.slot_regions or tt.staging_region is not None)
+        self._transfers_state = transfers_state(tt)
         if not self._has_slot_regions and any(
             c.per_request_state for c in kv_caches.values()
         ):
@@ -2052,7 +2065,9 @@ class MooncakeConnector(KVConnectorBase):
 
     def _build_kv_staging(self, tt) -> KVTransferRegion | None:
         """One bounded pool for every eligible byte-layout adapter on this P rank."""
-        if not self._kv_staging_reserve or self._has_slot_regions:
+        # Slot regions (a draft ring) go direct beside it: the reserve is what
+        # admits a model's PAGEs to staging.
+        if not self._kv_staging_reserve:
             return None
         views = tt.block_tensor_views
         if len(views) != len(tt.block_regions):
@@ -2126,6 +2141,7 @@ class MooncakeConnector(KVConnectorBase):
                 slot_bps=[bps for _, bps in self._slot_regions],
                 num_slots=num_slots,
                 tp_size=self.tp_size,
+                transfers_state=self._transfers_state,
             )
         return MooncakeAgentMetadata(
             engine_id=self.engine_id,
@@ -2133,11 +2149,13 @@ class MooncakeConnector(KVConnectorBase):
             kv_caches_base_addr=self.kv_caches_base_addr,
             num_blocks=self.num_blocks,
             block_len=self.block_len,
+            transfers_state=self._transfers_state,
         )
 
     def _build_landing(self) -> LandingReceiver | None:
         spec = self._landing_spec
-        if spec is None or self._has_slot_regions:
+        # Slot regions are written in place beside it (`_execute_block_slot_transfer`).
+        if spec is None:
             return None
         regions = [
             i
@@ -2747,8 +2765,10 @@ class MooncakeConnector(KVConnectorBase):
         return not self._write_closed
 
     def _verify_producer(self, addr: str) -> None:
-        """Refuse a producer whose state slot is not the size of ours, once,
-        on first contact.
+        """Refuse a producer whose state slot is not the size of ours, or whose
+        `transfers_state` differs from ours, once, on first contact. Only a
+        consumer with slot regions asks: a producer moving state to one without
+        them fails each transfer in `pair_units` instead.
 
         Both sizes are fixed at startup (DeepSeek-V4.1's follows the DSpark
         config), so a mismatch is a deployment error; caught here it fails
@@ -2774,6 +2794,16 @@ class MooncakeConnector(KVConnectorBase):
             meta = self._decoder.decode(sock.recv_multipart()[-1])
         finally:
             sock.close()
+        if (
+            meta.transfers_state is not None
+            and meta.transfers_state != self._transfers_state
+        ):
+            raise RuntimeError(
+                f"Mooncake producer at {addr} moves "
+                f"{'' if meta.transfers_state else 'no '}per-request state, this "
+                f"consumer {'does' if self._transfers_state else 'does not'}; "
+                "prefill and decode must run the same model and spec config"
+            )
         mine = [bps for _, bps in self._slot_regions]
         theirs = list(meta.slot_bps or [])
         segments = self._slot_region_tp_segments or [None] * len(mine)
@@ -4473,9 +4503,11 @@ class MooncakeConnector(KVConnectorBase):
         if plan.cuts is not None and src_block_ids:
             # PAGEs cut by head take the block-only path, staged where it can,
             # once the checks above passed; the slots below split by TP segment.
-            pages = {**request_data, "consumer_base_addrs": consumer_block_addrs}
+            # In place, not a copy: a landed transfer's `_landed_slots` must
+            # reach this request's write-done.
+            request_data["consumer_base_addrs"] = consumer_block_addrs
             if not self._execute_block_transfer(
-                pages,
+                request_data,
                 target,
                 src_block_ids,
                 dst_block_ids,

@@ -11,6 +11,7 @@ from torch import nn
 
 from atom.model_ops.deepseek_v41.mhc import SinglePassHCState
 from atom.model_ops.engram.device.staging import EngramStagedRows
+from atom.utils import envs
 from atom.utils.backends import set_model_tag
 from atom.utils.decorators import support_torch_compile
 from atom.utils.forward_context import get_forward_context
@@ -336,7 +337,17 @@ class DeepseekV41RuntimeModel(DeepseekV41MultimodalModel):
     @property
     def eplb_layer_end(self) -> int | None:
         """EPLB balances on prefill load, and under replay only the layers
-        before the decoder run a prefill's every row: it places those."""
+        before the decoder run a prefill's every row: it places those
+        (placement_policy "swap" places every layer).
+
+        ATOM_EPLB_DECODER_LAYERS=1 with ATOM_EPLB_DECODE_STATS=1 places every
+        layer: a decode-only (P/D decode) server balances on decode load,
+        where every row runs every layer. Without decode statistics the
+        decoder layers would be placed on prefill load, of which they see only
+        the tails (and a rank finishing no prompt, padding), so the flag
+        alone changes nothing."""
+        if envs.ATOM_EPLB_DECODER_LAYERS and envs.ATOM_EPLB_DECODE_STATS:
+            return None
         return self.decoder_start if self.replay else None
 
     def check_aux_taps(self, layer_ids):
@@ -396,7 +407,12 @@ class DeepseekV41RuntimeModel(DeepseekV41MultimodalModel):
         (`decoder_runs`): attention sees no request and writes no cache, so
         the rows only feed the collectives. EPLB places no decoder layer
         (`eplb_layer_end`), so their routing reaches no expert-load
-        statistics."""
+        statistics; with ATOM_EPLB_DECODER_LAYERS it does, but only under
+        ATOM_EPLB_DECODE_STATS, for a decode-only server that runs no replay
+        prefill. Under placement_policy "swap", which places every
+        layer, the decoder layers count the prompts' tail rows as prefill load;
+        a rank's padding tail routes to -1 (rows past the pass's filled count)
+        and is not counted."""
         forward = get_forward_context()
         metadata = forward.attn_metadata
         step, cache = metadata.step, metadata.cache
