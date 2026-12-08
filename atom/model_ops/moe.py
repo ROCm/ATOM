@@ -563,6 +563,18 @@ class FusedMoEMethodBase(QuantizeMethodBase):
         this method's routed experts on ``layer``. Asked once, at model init."""
         return True
 
+    def decode_m_tile(self, rows_per_rank: int, *, dp_size: int) -> int | None:
+        """The MoE kernel's M-tile (the row granularity a call pads each
+        local expert's routed rows to) for a decode step of
+        ``rows_per_rank`` rows a rank over ``dp_size`` ranks, as the
+        ``fused_experts`` backend answers it; None: no tile model."""
+        experts = self.fused_experts
+        return (
+            None
+            if experts is None
+            else experts.decode_m_tile(rows_per_rank, dp_size=dp_size)
+        )
+
     @abstractmethod
     def create_weights(
         self,

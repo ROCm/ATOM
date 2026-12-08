@@ -23,7 +23,7 @@ JSON dict parsed into `EPLBConfig`, and unknown keys fail at startup.
 | Key | Default | Meaning |
 |---|---|---|
 | `num_redundant_experts` | `0` | Extra physical slots a layer for replicas; a multiple of the GPU count. `0` re-places only (no extra memory). |
-| `placement_policy` | `"naive"` | `naive` or `biased` (below). |
+| `placement_policy` | `"naive"` | `naive`, `biased` or `swap` (below). |
 | `rebalance_interval` | `3000` | Steps between rebalance attempts. Only steps in which some rank of the migration group prefills count; pure-decode steps do not advance it. |
 | `load_window_size` | `1000` | Pure-prefill, non-dummy forward passes whose load the window holds for a decision; decode and mixed passes are not recorded into it. Must be `<= rebalance_interval`. |
 | `rebalance_min_balancedness` | `2.0` | Skip a rebalance when the measured balancedness is already at least this. Balancedness is at most about 1, so the default never skips; `0.85`-`0.9` lets balanced layers skip. |
@@ -39,8 +39,8 @@ keeps the placement from then on (see
 
 - Each MoE layer's router records the tokens routed to each physical slot
   (padding rows route to no slot and are not counted).
-- The load window takes only pure-prefill passes. Decode load does not move
-  the placement.
+- For `naive` and `biased`, the load window takes only pure-prefill passes.
+  Decode load does not move the placement. `swap` keeps its own counts (below).
 - The rebalance clock advances only on steps where some rank of the group
   prefills, in lockstep on every rank. The first rebalance comes after a
   quarter of `rebalance_interval`, and one whose window holds no load is
@@ -55,6 +55,7 @@ keeps the placement from then on (see
 |---|---|---|
 | `naive` | Re-places every expert from the window's load (greedy replication plus balanced packing, the DeepSeek reference algorithm). With `num_redundant_experts=0` it permutes the experts. | Any EP layout. |
 | `biased` | Like `naive`, but replicates the K hottest experts onto every GPU (K = `num_redundant_experts / GPUs`), trading memory for their cross-GPU traffic. With `num_redundant_experts=0`, K is 0 and it behaves as `naive`. | `num_redundant_experts > 0` to differ from `naive`. |
+| `swap` | Makes at most 16 cross-rank expert swaps a layer from the live placement, then re-sorts a moved layer's ranks cold first. It plans on the load since the start (every pure-prefill pass and one pure-decode pass a rank in 8, never decayed), plans only after new prefill load, and freezes the placement for good at the first plan in which no swap gains. It places every EP MoE layer (not a model's `eplb_layer_end`) and does not read `load_window_size` or `rebalance_min_balancedness`. | `num_redundant_experts=0`, `dp_size == ep_size`, the EP group on one host (not checked). |
 
 Memory: redundant slots each hold one more expert's weights; `0` costs nothing.
 
@@ -63,6 +64,7 @@ Memory: redundant slots each hold one more expert's weights; `0` costs nothing.
 | Deployment | Setting | Why |
 |---|---|---|
 | One node, DP attention over EP, aggregated serving | `naive`, `{"num_redundant_experts":0,"rebalance_interval":512,"load_window_size":128}` | No extra memory; measured +2.5% in the V4.1-Flash case below. |
+| Same, stopping on its own | `swap`, `{"num_redundant_experts":0,"rebalance_interval":200}` | Converges early and freezes, no rebalance count to tune; +1.5% P90 interactivity over `naive` at the same interval in the V4.1-Flash case below. With interval 800 it did not converge within a 900 s run. |
 | Prefill instance of a P/D pair | same `naive` setting, plus `ATOM_EPLB_MAX_REBALANCES` (the case below used `1`) | Balances on early traffic, then keeps that placement and pays no further migrations. |
 | Decode instance of a P/D pair | off | It never rebalances, and placement had no effect on the decode MoE time in the case below. |
 | Several nodes, or hot-expert replicas | `naive` or `biased` with `num_redundant_experts > 0` | Replicas spread or copy the hot experts; see the V4-Pro case below. |
@@ -97,6 +99,22 @@ total tok/s per GPU:
 
 `naive` on the P instance ran with `{"load_window_size":128,"rebalance_interval":512}`
 and `ATOM_EPLB_MAX_REBALANCES=1`.
+
+### DeepSeek-V4.1-Flash, `swap` vs `naive` (one node)
+
+One MI355X node, DEP8 + DSpark + MegaMoE, AgentX, 512 sessions, 900 s, three
+runs an arm interleaved, `num_redundant_experts` 0, `load_window_size` 200:
+
+| `rebalance_interval` | Policy | 1000 / P90 ITL | tok/s per GPU |
+|---|---|---|---|
+| 200 | `naive` | 148.1 | 310.9k |
+| 200 | `swap` | 150.3 | 311.4k |
+| 800 | `naive` | 148.1 | 311.0k |
+| 800 | `swap` | 146.9 | 310.2k |
+
+At interval 200 `swap` makes about 10 plans and its swaps a plan fall from 332
+to 42; at 800 it gets 3 plans, each at the 16-swap cap. Each plan stalls the
+group for 0.6-0.8 s of host time.
 
 ### DeepSeek-V4.1-Flash, decode instance
 
