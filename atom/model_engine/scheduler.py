@@ -2741,6 +2741,7 @@ class Scheduler:
             )
             protects_decode = self.prefill_delayer.protects_decode(running_decode_batch)
             found = None
+            queued_prefill_tokens = None
             if protects_decode or (
                 self._local_prefill_coalescing and not running_decode_batch
             ):
@@ -2757,11 +2758,14 @@ class Scheduler:
                 prefillable, pending_tokens, _, _ = found
             else:
                 prefillable = limits.tokens > 0 and self._can_admit_head_prefill()
-                pending_tokens = min(
+                # Retiring decodes free capacity without adding queued work.
+                # Only the fill target uses the budget left after reservation.
+                queued_prefill_tokens = min(
                     self._waiting_new_token_count()
                     + self._partial_prefill_remaining_tokens(),
-                    limits.tokens,
+                    self.max_num_batched_tokens,
                 )
+                pending_tokens = min(queued_prefill_tokens, limits.tokens)
             # DP prefill cost balancing: this rank's chunk cost rides the same
             # all_reduce, estimated only when this rank has prefill work. Not
             # skipped inside the decode-protection window: whether the delayer
@@ -2777,6 +2781,7 @@ class Scheduler:
             decision = self.prefill_delayer.should_allow_prefill(
                 prefillable=prefillable,
                 pending_tokens=pending_tokens,
+                queued_prefill_tokens=queued_prefill_tokens,
                 # decode-only: self.running also holds mid-chunked-prefill seqs,
                 # which are NOT decode load — counting them would defeat the
                 # coalescer's "no decode → fire" fast path.

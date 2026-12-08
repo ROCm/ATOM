@@ -32,6 +32,7 @@ class _Delayer:
         self.reported = []
         self.pending = []
         self.budgets = []
+        self.queued = []
         self.rank_prefill_costs = []
 
     def protects_decode(self, running_decode_batch: int) -> bool:
@@ -43,6 +44,7 @@ class _Delayer:
         self.reported.append(prefill_cost)
         self.pending.append(pending_tokens)
         self.budgets.append(kwargs.get("prefill_budget"))
+        self.queued.append(kwargs.get("queued_prefill_tokens"))
         self.rank_prefill_costs = [prefill_cost, *self.others]
         return PrefillDecision(allow=True, prefillable_ranks=1 + len(self.others))
 
@@ -155,6 +157,7 @@ def test_delayer_is_told_what_a_mixed_step_can_admit(monkeypatch, seq_factory):
     sched.schedule()
     assert delayer.budgets[-1] == 64 - 6  # one row per decode, no drafts
     assert delayer.pending[-1] == 64 - 6
+    assert delayer.queued[-1] == 64
 
 
 def test_per_tick_probes_keep_the_head_walk(monkeypatch, seq_factory):

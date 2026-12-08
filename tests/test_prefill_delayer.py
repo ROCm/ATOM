@@ -36,6 +36,7 @@ PREFILL_ONLY = 11
 PREFILL_BUDGET = 12
 # reduce-buffer slot of the ranks whose free seq slots fill a prefill chunk
 FULL_CHUNK = 13
+QUEUED_PREFILL = 14
 
 
 def _noop_all_reduce(tensor, op=None, group=None):
@@ -53,7 +54,11 @@ def _add_rank(slots):
     """
 
     def f(tensor, op=None, group=None):
-        contribution = {PREFILL_BUDGET: slots.get(0, 0) * MAX_BATCHED, **slots}
+        contribution = {
+            PREFILL_BUDGET: slots.get(0, 0) * MAX_BATCHED,
+            QUEUED_PREFILL: slots.get(1, 0),
+            **slots,
+        }
         for i, v in contribution.items():
             tensor[i] += v
         return tensor
@@ -264,6 +269,45 @@ class TestStall:
         assert call(d, pending_tokens=2000) is False  # grew → stall reset to 0
         assert call(d, pending_tokens=2000) is False  # stall 1
         assert call(d, pending_tokens=2000) is True  # stall 2 → fire
+
+    def test_released_decode_capacity_does_not_restart_stall(self):
+        d = make_delayer(dp_size=2, partial_max_ticks=100, stall_ticks=3)
+        skip_first(d)
+        peer = _add_rank({0: 1, 1: 1, 2: 1, PREFILL_BUDGET: 2048})
+        # Each completed decode exposes more of the same queued prompt.
+        decisions = [
+            call(
+                d,
+                pending_tokens=budget,
+                queued_prefill_tokens=1000,
+                prefill_budget=budget,
+                has_partial=True,
+                reduce=peer,
+            )
+            for budget in (600, 601, 602, 603)
+        ]
+        assert decisions == [False, False, False, True]
+        assert d._stat_fire_stall == 1
+
+    def test_peer_queue_growth_restarts_stall_at_constant_fill(self):
+        d = make_delayer(dp_size=2, partial_max_ticks=100, stall_ticks=3)
+        skip_first(d)
+        # The peer's growing queue is hidden behind its fixed 600-token budget.
+        decisions = [
+            call(
+                d,
+                pending_tokens=1,
+                queued_prefill_tokens=1,
+                prefill_budget=2048,
+                has_partial=True,
+                reduce=_add_rank(
+                    {0: 1, 1: 600, 2: 1, PREFILL_BUDGET: 600, QUEUED_PREFILL: work}
+                ),
+            )
+            for work in (1000, 1000, 1200, 1200, 1200, 1200)
+        ]
+        assert decisions == [False, False, False, False, False, True]
+        assert d._stat_fire_stall == 1
 
 
 class TestPartial:
