@@ -155,7 +155,7 @@ def pre_delayed(
         token_quant
         and sublayer_output is not None
         and not w_preshuffle_bf16
-        and use_asm_seam(residual.shape[-2], residual.shape[-1])
+        and token_quant_supported(residual.shape[-2], residual.shape[-1])
     )
     outputs = v41_mhc_pre_delayed(
         residual,
