@@ -781,11 +781,32 @@ def test_direct_pause_or_resume_mode_drain_outside_drained_is_refused():
     mgr.label = "mgr"
     mgr._drain_lock = threading.Lock()
     mgr._weight_sync_context = SimpleNamespace(active=False)
+    mgr._weight_sync_dispatch_token = object()
 
     with pytest.raises(ValueError, match="CoreManager.drained"):
         mgr.broadcast_utility_command_sync(PAUSE_GENERATION_CMD, mode="drain")
     with pytest.raises(ValueError, match="CoreManager.drained"):
         mgr.broadcast_utility_command_sync(RESUME_GENERATION_CMD, mode="drain")
+    with pytest.raises(ValueError, match="CoreManager.drained"):
+        mgr.broadcast_utility_command(PAUSE_GENERATION_CMD, mode="drain")
+    with pytest.raises(ValueError, match="CoreManager.drained"):
+        mgr.broadcast_utility_command(RESUME_GENERATION_CMD, mode="drain")
+
+
+def test_early_load_skips_held_back_waiting_requests_during_drain():
+    """While `admission_closed` is set, `_early_load_candidate` does not start tier
+    loads for held-back waiting requests (and does not mark them settled so they still
+    load normally once admission reopens)."""
+    from atom.model_engine.scheduler import EarlyLoadState
+
+    sched = Scheduler(MockConfig(num_kvcache_blocks=64))
+    seq = Sequence([1, 2, 3, 4], 4, SamplingParams(max_tokens=8))
+    sched.add(seq)
+    state = EarlyLoadState()
+
+    sched.admission_closed = True
+    assert sched._early_load_candidate(seq, state) is False
+    assert seq.id not in state.settled
 
 
 def test_conflicting_control_commands_are_refused_while_a_drain_is_active():
