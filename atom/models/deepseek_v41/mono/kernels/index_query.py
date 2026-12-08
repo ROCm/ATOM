@@ -51,8 +51,9 @@ from atom.mono.device.ops import (
 )
 from atom.mono.device.sync import Quad
 
-# shared with the standalone indexer (atom.mono.dsa_indexer.v4_index)
-from atom.mono.dsa_indexer.v4_index.query import (  # noqa: F401 - re-exported
+# the DeepSeek V4 indexer's pieces (atom.mono.dsa_indexer.v4), shared with
+# the standalone indexer
+from atom.mono.dsa_indexer.v4.query import (  # noqa: F401 - re-exported
     AMAX_SEED,
     FP4_MIN_AMAX,
     IDX_ROPE,

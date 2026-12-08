@@ -4,9 +4,9 @@
 
 from dataclasses import dataclass, replace
 
-from atom.mono.dsa_indexer.standalone import plan as ip
-from atom.mono.dsa_indexer.standalone import selection_plan as isp
-from atom.mono.dsa_indexer.standalone import tp_plan as tp
+from atom.mono.dsa_indexer.v4 import plan as ip
+from atom.mono.dsa_indexer.v4 import selection_plan as isp
+from atom.mono.dsa_indexer.v4 import tp_plan as tp
 from atom.mono.plan.execution import BLOCKS
 from atom.mono.plan.layout import pair_layout
 from atom.mono.runtime.abi import KernelAbi

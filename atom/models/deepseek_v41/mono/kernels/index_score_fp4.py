@@ -64,8 +64,9 @@ from atom.mono.device.ops import (
     traced,
 )
 
-# shared with the standalone indexer (atom.mono.dsa_indexer.v4_index)
-from atom.mono.dsa_indexer.v4_index.score_fp4 import (  # noqa: F401 - re-exported
+# the DeepSeek V4 indexer's pieces (atom.mono.dsa_indexer.v4), shared with
+# the standalone indexer
+from atom.mono.dsa_indexer.v4.score_fp4 import (  # noqa: F401 - re-exported
     DEPTH,
     FLT_MAX,
     M_TILES,

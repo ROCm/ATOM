@@ -9,9 +9,9 @@ The native-layer hook uses up to ``build.MAX_ROWS`` (384) rows.
 
 import torch
 
-from atom.mono.dsa_indexer.standalone import build
-from atom.mono.dsa_indexer.standalone import plan as ip
-from atom.mono.dsa_indexer.standalone import tp_plan as tp
+from atom.mono.dsa_indexer.v4 import build
+from atom.mono.dsa_indexer.v4 import plan as ip
+from atom.mono.dsa_indexer.v4 import tp_plan as tp
 from atom.mono.runtime.uncached import uncached_bytes
 
 

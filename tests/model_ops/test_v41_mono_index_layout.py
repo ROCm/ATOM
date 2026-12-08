@@ -14,7 +14,7 @@ def _key_probe(mfma):
     from flydsl.expr import range_constexpr
 
     from atom.mono.device.ops import ld_i32, rsrc
-    from atom.mono.dsa_indexer.standalone.score_fp4 import STAGE_ARGS, _keys
+    from atom.mono.dsa_indexer.v4.score_fp4 import STAGE_ARGS, _keys
 
     @flyc.kernel
     def probe(

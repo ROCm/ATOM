@@ -12,9 +12,9 @@ from atom.mono.device.ops import (
     wave_incl_scan,
     wave_sum,
 )
-from atom.mono.dsa_indexer.standalone import plan as ip
-from atom.mono.dsa_indexer.standalone import tp_plan as tp
-from atom.mono.dsa_indexer.standalone.lanes import wave_max
+from atom.mono.dsa_indexer.v4 import plan as ip
+from atom.mono.dsa_indexer.v4 import tp_plan as tp
+from atom.mono.dsa_indexer.v4.lanes import wave_max
 
 
 @traced

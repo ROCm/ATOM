@@ -37,7 +37,7 @@ from flydsl._mlir import ir
 from flydsl._mlir.dialects import llvm
 from flydsl.expr import const_expr, gpu, range_constexpr, rocdl
 from flydsl.expr import math as fmath
-from flydsl.expr.typing import T, as_ir_value
+from flydsl.expr.typing import Int32, T, as_ir_value
 
 from atom.mono.device.mx import FP4, mfma_scaled, mfma_scaled32
 from atom.mono.device.ops import (
@@ -46,39 +46,96 @@ from atom.mono.device.ops import (
     global_load,
     lane_gather,
     ld_i32,
+    permlane_swap,
     read_lane_i32,
     rsrc,
     traced,
     uniform,
     wave_incl_scan,
 )
-from atom.mono.dsa_indexer.standalone import plan as ip
-from atom.mono.dsa_indexer.standalone.lanes import wave_max
-from atom.mono.dsa_indexer.standalone.tp_work import row_work
-
-# shared with the V4.1 fused indexer
-from atom.mono.dsa_indexer.v4_index.score_fp4 import (  # noqa: F401 - re-exported
-    DEPTH,
-    FLT_MAX,
-    M_TILES,
-    NEG,
-    PAGE,
-    PAGE_BYTES,
-    PAGE_SCALES,
-    Q_WORDS,
-    QS_WORDS,
-    REINDEX_TASK_CHUNKS,
-    ROW_WAVES,
-    ROW_WORDS,
-    STAGE_ARGS,
-    _lds_barrier,
-    _read_all,
-    _stage_args,
-    _swap_add,
-    _vop,
-)
+from atom.mono.dsa_indexer.v4 import plan as ip
+from atom.mono.dsa_indexer.v4.lanes import wave_max
+from atom.mono.dsa_indexer.v4.tp_work import row_work
 from atom.mono.plan.execution import BLOCKS, THREADS, WAVES
 from atom.mono.plan.trace import enter_stage
+
+# shared with the V4.1 layer kernels' fused indexer
+PAGE = ip.BLOCK_ROWS
+
+PAGE_BYTES = PAGE * ip.DIM // 2
+
+PAGE_SCALES = PAGE * ip.DIM // 32
+
+M_TILES = ip.HEADS // 16
+
+Q_WORDS, QS_WORDS = ip.HEADS * ip.DIM // 8, ip.HEADS * 2
+ROW_WORDS = Q_WORDS + QS_WORDS + ip.HEADS
+
+# waves whose threads hold the rows' words
+ROW_WAVES = -(-ROW_WORDS // (4 * 64))
+
+DEPTH = 2  # steps of keys a wave has in flight
+
+# a REINDEX task's fewest chunks: a step a wave
+REINDEX_TASK_CHUNKS = WAVES * ip.STEP // ip.CHUNK
+
+NEG = float("-inf")
+
+FLT_MAX = 3.4028234663852886e38
+
+
+def _vop(asm, *args):
+    """One unpacked f32 op in asm: the SLP vectorizer would pair it into a
+    packed op, which does not co-issue in an MFMA's shadow. Its operands must
+    be VALU results: LLVM inserts no MFMA -> VALU wait states before an asm."""
+    return fx.Float32(
+        llvm.inline_asm(
+            T.f32,
+            [fx.Float32(x).ir_value() for x in args],
+            asm,
+            "=v" + ",v" * len(args),
+            has_side_effects=False,
+        )
+    )
+
+
+# the kernel arguments this stage reads (of K2a's many: reading them all at
+# once asks for more SGPRs than there are)
+STAGE_ARGS = (
+    "iq", "iqs", "iw", "plane", "pscale", "iplan", "itab", "itab_stride",
+    "itab_len", "ibatch", "ishift", "ibound", "ilog", "lstride", "ilift", "iprod",
+    "ibmax", "bstride",
+)  # fmt: skip
+
+
+def _stage_args(c):
+    """The kernel arguments this stage may read: ``STAGE_ARGS`` alone, so a
+    read of any other fails while tracing rather than going unread up front."""
+    return {name: c["args"][name] for name in STAGE_ARGS}
+
+
+def _read_all(args):
+    """The stage's kernel arguments read here: LLVM loads one where it is first
+    used, so the walk's first reads would wait on a scalar-load trip."""
+    vals = [as_ir_value(v) for v in args if not isinstance(v, int)]
+    llvm.inline_asm(
+        T.i32, vals, "s_mov_b32 $0, 0", "=s" + ",s" * len(vals),
+        has_side_effects=True,
+    )  # fmt: skip
+
+
+def _swap_add(off, x, y):
+    a, b = permlane_swap(off, x.bitcast(Int32), y.bitcast(Int32))
+    return _vop("v_add_f32 $0, $1, $2", a.bitcast(fx.Float32), b.bitcast(fx.Float32))
+
+
+def _lds_barrier():
+    """A barrier for an LDS hand-off only: ``gpu.barrier`` would also wait on
+    the walk's first reads, issued ahead of it to overlap it."""
+    llvm.fence(llvm.AtomicOrdering.release, syncscope="workgroup")
+    rocdl.s_barrier()
+    llvm.fence(llvm.AtomicOrdering.acquire, syncscope="workgroup")
+
 
 # a row in LDS (words): its E2M1 query, its E8M0 scales (iqs), its weights;
 # the rows, then their bounds
@@ -178,7 +235,7 @@ def _rows(c, rows):
     head (l // 4 % 2) x 16 + g x 4 + l % 4, half its weight -- for the terms'
     DPP broadcast (``_term``)."""
     if c.get("wide_score", False):
-        from atom.mono.dsa_indexer.standalone.score_fp4_single_row import query_row
+        from atom.mono.dsa_indexer.v4.score_fp4_single_row import query_row
 
         return query_row(c)
     lane, lds = c["lane"], c["sel_lds"]["keys"]
@@ -253,19 +310,19 @@ def _l1(c):
 
 
 def _l1_load(c, page, nt):
-    from atom.mono.dsa_indexer.standalone.score_fp4_single_row import load_keys_raw
+    from atom.mono.dsa_indexer.v4.score_fp4_single_row import load_keys_raw
 
     return load_keys_raw(c, page, nt)
 
 
 def _l1_raw(c, trow, st):
-    from atom.mono.dsa_indexer.standalone.score_fp4_single_row import key_page_raw
+    from atom.mono.dsa_indexer.v4.score_fp4_single_row import key_page_raw
 
     return key_page_raw(c, trow, st)
 
 
 def _l1_fin(c, raw, st):
-    from atom.mono.dsa_indexer.standalone.score_fp4_single_row import key_page_fin
+    from atom.mono.dsa_indexer.v4.score_fp4_single_row import key_page_fin
 
     return key_page_fin(c, raw, st)
 
@@ -618,7 +675,7 @@ def _step(c, lead, rows, outs, kv, kvs, st, after_mfmas):
     """Step st's logits of every row (and block maxima on a candidate
     producer); ``after_mfmas`` once its keys are read."""
     if const_expr(c.get("wide_score", False)):
-        from atom.mono.dsa_indexer.standalone.score_fp4_single_row import score_step
+        from atom.mono.dsa_indexer.v4.score_fp4_single_row import score_step
 
         score_step(c, lead, rows, outs, kv, kvs, st, after_mfmas)
         return

@@ -14,8 +14,9 @@ truncation agree; ``i32`` asserts the device's range on the CPU side.
 
 import numpy as np
 
-# shared with the standalone indexer (atom.mono.dsa_indexer.v4_index)
-from atom.mono.dsa_indexer.v4_index.plan import (  # noqa: F401 - re-exported
+# the DeepSeek V4 indexer's pieces (atom.mono.dsa_indexer.v4), shared with
+# the standalone indexer
+from atom.mono.dsa_indexer.v4.plan import (  # noqa: F401 - re-exported
     BLOCK_ROWS,
     CHUNK,
     CHUNKS_PER_SEG,

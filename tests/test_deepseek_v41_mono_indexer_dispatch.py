@@ -371,7 +371,7 @@ def test_dp_native_install_is_local_and_default_on(
 def test_rank_local_indexer_serves_up_to_dp_max_rows(gpu_module):
     # DP attention: a rank's standalone indexer takes steps up to DP_MAX_ROWS
     # rows (their coarse width held); wider ones run the native indexer.
-    from atom.mono.dsa_indexer.standalone import build
+    from atom.mono.dsa_indexer.v4 import build
 
     r = object.__new__(gpu_module.MonoIndexer)
     r.max_rows, r.bucketed, r._frozen = build.DP_MAX_ROWS, True, True
@@ -383,7 +383,7 @@ def test_rank_local_indexer_serves_up_to_dp_max_rows(gpu_module):
 
 def test_dp_precompile_stops_at_dp_max_rows(monkeypatch):
     # The DP widths past DP_MAX_ROWS are not built at all (nor preloaded).
-    from atom.mono.dsa_indexer.standalone.build import DP_MAX_ROWS, MAX_ROWS
+    from atom.mono.dsa_indexer.v4.build import DP_MAX_ROWS, MAX_ROWS
 
     monkeypatch.setattr(module, "LazyRunner", lambda *args: Mock())
     monkeypatch.setattr(module, "graph_widths", lambda config: [6, 96, 192, 288, 384])

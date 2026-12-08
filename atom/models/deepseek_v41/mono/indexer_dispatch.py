@@ -5,8 +5,8 @@
 from torch import nn
 
 from atom.models.deepseek_v41.mono.decode_step import step_supported
-from atom.mono.dsa_indexer.standalone.build import DP_MAX_ROWS, MAX_ROWS
-from atom.mono.dsa_indexer.standalone.plan import WALK_ROWS
+from atom.mono.dsa_indexer.v4.build import DP_MAX_ROWS, MAX_ROWS
+from atom.mono.dsa_indexer.v4.plan import WALK_ROWS
 from atom.mono.plan.execution import BLOCKS
 from atom.mono.runtime.route import LazyRunner
 from atom.utils.forward_context import get_forward_context

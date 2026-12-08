@@ -10,8 +10,8 @@ from flydsl.expr.typing import T
 
 from atom.mono.device.mx import FP4
 from atom.mono.device.ops import CM_DEV, butterfly, global_load, ld_i32, rsrc, traced
-from atom.mono.dsa_indexer.standalone import plan as ip
-from atom.mono.dsa_indexer.standalone.score_fp4 import (
+from atom.mono.dsa_indexer.v4 import plan as ip
+from atom.mono.dsa_indexer.v4.score_fp4 import (
     BOUNDS_AT,
     FLT_MAX,
     NEG,

@@ -11,8 +11,8 @@ import triton
 import triton.language as tl
 
 from atom.mono.dsa_indexer.selection_plan import SHORT_VERIFY_CTX, SPLIT_MIN
-from atom.mono.dsa_indexer.standalone import plan as ip
-from atom.mono.dsa_indexer.standalone.tp_plan import WIDE_SHORT_CTX
+from atom.mono.dsa_indexer.v4 import plan as ip
+from atom.mono.dsa_indexer.v4.tp_plan import WIDE_SHORT_CTX
 from atom.mono.plan.execution import BLOCKS
 
 # a token's window key metadata words: first window position, window count,

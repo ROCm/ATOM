@@ -148,8 +148,9 @@ from atom.mono.device.ring_gemv import (
 from atom.mono.device.stamps import stamp, stamp_begin, stamp_flush
 from atom.mono.device.sync import POLL_MAX, Mailbox, Quad, preg, publish, shift
 
-# shared with the standalone indexer (atom.mono.dsa_indexer.v4_index)
-from atom.mono.dsa_indexer.v4_index.tile import (
+# the DeepSeek V4 indexer's pieces (atom.mono.dsa_indexer.v4), shared with
+# the standalone indexer
+from atom.mono.dsa_indexer.v4.tile import (
     LDS_PAD,
     TILE,
     _fp8_step_load,
