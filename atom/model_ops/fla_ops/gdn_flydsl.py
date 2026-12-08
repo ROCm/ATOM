@@ -1,9 +1,14 @@
-"""AITER FlyDSL GDN kernels for Qwen3.8-Flash-Next, and the policy that picks them.
+"""AITER FlyDSL GDN kernels and the policy that picks them.
 
-Used by native ATOM and the SGLang, RTP-LLM and vLLM plugins. Decode updates the pool
-in place through a logical KV view of VK storage; prefill gathers its initial
-states into FP32 VK in one launch. No per-token state packing, pool-wide
-transpose, or device-to-host synchronization is required.
+Native ATOM and the SGLang/RTP-LLM plugins use these kernels for
+Qwen3.8-Flash-Next. Decode updates the pool in place through a logical KV view of
+VK storage; prefill gathers its initial states into FP32 VK in one launch. No
+per-token state packing, pool-wide transpose, or device-to-host synchronization
+is required.
+
+For Qwen3-Next/Qwen3.5, vLLM binds only `flydsl_gdr_decode` through
+`select_vllm_decode` on its native VK state (`need_shuffle_state=False`); it
+does not use the native KV view or FlyDSL prefill.
 """
 
 import functools
