@@ -66,6 +66,11 @@ see [mesh/MiniMax-M3.md](mesh/MiniMax-M3.md); for single-instance M3.1 see
   the decode skips the split4 scorer, the attention's fused top-16 select and
   the o_proj MXFP8 hand-off; at C240 it measured 1.9% lower throughput and
   0.2 ms more per decode step.
+- **No SP prefill or adaptive prefill admission.** The single-node recipe's
+  `ATOM_M3_SP_PREFILL=1` and `--prefill-admit-policy adaptive` are left out
+  here: SP prefill runs only under pure TP (no PP, DP or PCP), and the prefill
+  delayer the adaptive policy drives runs only at DP=1, PP=1, so neither
+  applies to the PP4 x TP1 P; D receives its KV from P and runs no prefill.
 - **Decode admission.** D's `pd_admission` (`max_pending_kv_fraction` 0.15,
   `num_reserved_decode_tokens` 512) defers a new receive while pending
   receives would hold more than 15% of a D rank's KV pool, and keeps 512

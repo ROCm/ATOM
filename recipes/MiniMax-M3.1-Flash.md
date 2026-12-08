@@ -26,7 +26,7 @@ python3 -m atom.entrypoints.openai_server \
   --spec-decode-kv-cache-dtype fp8 \
   --cudagraph-capture-sizes \
     "[1,2,3,4,5,6,7,8,10,12,14,16,20,24,28,32,40,48,56,64,80,96,112,128,144,160,176,192,208,224,240,256]" \
-  --moe-backend mega \
+  --moe-backend mega --prefill-admit-policy adaptive \
   --default-chat-template-kwargs '{"thinking_mode":"enabled"}' \
   2>&1 | tee server.log
 ```
@@ -59,6 +59,14 @@ aiter's TP MegaMoE in a host-network container.
   `--moe-backend mega` its MoE layers run MegaMoE's sequence-parallel mode.
   It costs an unsharded `o_proj`, about 3.1 GB per rank, and needs native
   MXFP8 attention and dense-MLP linears (no `--online_quant_config`).
+  The startup log shows `MiniMax-M3 sequence-parallel prefill (...): on`.
+- **`--prefill-admit-policy adaptive`** (default `interval`) decides when
+  new prefills interrupt decoding from measured step times instead of the
+  fixed `ATOM_PREFILL_DECODE_INTERVAL`: held requests are admitted once their
+  accumulated waiting cost reaches one prefill pass's cost times the decode
+  batch. It has nothing to tune, and on DP=1, PP=1 it turns the prefill
+  delayer on as a positive interval does. Check for
+  `'prefill_admit_policy': 'adaptive'` in the `Engine kwargs` line.
 - **NVFP4 KV and index cache, FP8 draft KV.** `--kv_cache_dtype nvfp4` needs
   `--index-cache-dtype nvfp4`; `--spec-decode-kv-cache-dtype fp8` keeps the
   DSpark draft's KV in FP8. `--block-size 128` is required with DSpark.
