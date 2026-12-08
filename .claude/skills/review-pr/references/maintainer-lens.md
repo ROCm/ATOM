@@ -137,7 +137,7 @@ against whether it is "worth it":
   `--enable-disagg` collides with multi-node disagg #860; `kv_scale` tensor vs a
   Python-float `one_scale` #346). A new name must not reuse a head word that
   already means something else in `atom/` (`block` = KV page / Triton tile,
-  `region` = memory layout, `seed` = RNG): `grep -rniow <word> atom/`. A name whose
+  `region` = memory layout, `seed` = RNG): `git grep -niw <word> <headRefOid> -- atom/`. A name whose
   behaviour changed in the diff is renamed in the same PR.
 - Readability of imports and aliases (#119).
 

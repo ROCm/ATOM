@@ -75,8 +75,9 @@ Snapshot of the most-changed backbone files (2025–2026; recount with
 | 2 | `models/deepseek_v4.py` | wrong sparse MLA, SWA layout break |
 
 When a Tier 1 file changes:
-- List every changed function and grep its callers (`grep -rn 'def <name>'
-  atom/`). A caller the PR does not mention is a finding to trace.
+- List every changed function and grep its callers at the head (`git grep -n
+  '<name>(' <headRefOid> -- atom/`). A caller the PR does not mention is a finding to
+  trace.
 - For `deepseek_v2.py`: is the changed method overridden in a subclass? If not,
   every DSv2/V3/V3-0324/Kimi is affected even when the PR says "Kimi-only".
 - Does anything new sit in the cudagraph-captured region (B3)?

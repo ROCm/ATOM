@@ -5,12 +5,10 @@ describes.
 
 **You are that "reader who has not seen your reasoning".** `{{WORK}}` is your seat, and it
 holds everything you read: `union.jsonl` (every finder's findings, each with its `id`),
-a copy of every fact the run fetched (`artifacts.txt` lists them: `pr.diff`,
-`pr_meta.json`, `prior.jsonl` -- the last round's open findings, empty in round 1 --,
-`rules.txt`, `rules_expanded.txt`, the reviewer comments, and `ci/`: the head's CI runs,
-`ci/runs.json`, and each failed run's log, `ci/failed-<id>.log`), `merge-target/` (the
-base-side worktree) and `head/` (the PR's changed files at its head; read any other head
-file with `git show <headRefOid>:<path>`, `headRefOid` from `pr_meta.json`), plus
+a copy of every fact the run fetched, which your seat's `artifacts.txt` names, and the
+links `head/` and `merge-target/`; SKILL.md Step 1, "The run's facts", says what each
+holds (`prior.jsonl` is the last round's open findings, empty in round 1), and "The PR's
+code is its head" how to read a head file the seat does not hold. Plus
 `{{PROJ}}/REVIEW.md`.
 
 **Do NOT read** anything else under the run's directory -- `findings.jsonl`, any
@@ -70,7 +68,7 @@ finding as usual and write in `why` what the fix gets wrong.
 # Operational requirements (SKILL.md does not cover these)
 
 - **Never run `git checkout` / `switch` / `reset` / `stash` in the project root `{{PROJ}}`** — it detaches the checkout's HEAD and can wipe working files.
-- `merge-target/`, `head/` and `ci/` are **read-only**: do not write into them or create symlinks pointing at them.
+- Do not write into `merge-target/` or `head/`, nor create symlinks pointing at them: they are links to the run's own trees, shared by every seat, so a write there shows in every other reader's seat. `ci/` is your copy, but it is evidence: do not write into it either.
 - The commands you may run: Claude Code's read-only ones (read-only `git`, `wc`, ...).
   GitHub's public API (no token) through the WebFetch tool, `https://api.github.com/...`.
 - Aim to finish within 20 minutes; an unfinished ballot is discarded.

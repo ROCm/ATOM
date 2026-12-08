@@ -26,7 +26,7 @@ from collections import OrderedDict
 from typing import NamedTuple
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
-import _atom_triage  # ATOM-only and linted: file type, areas, depth, STEPn sections
+import _atom_triage  # ATOM-only and linted: file type, areas, depth, tiers
 import _panel  # the PR's paths on stdout as git's bytes (git_stdio)
 import _rules_data  # the rules, one record per id
 import _scope  # the PR's files and their blobs, from git
@@ -221,7 +221,7 @@ NEW_FILE = Family("new-file", "HK1", types=EVERY, new_only=True)
 # row names the widest area its rules can apply to: a wrong family costs a rule body the
 # reviewer finds does not apply, a missing one a check never asked.
 FAMILIES = (
-    Family("tier1-every-request", "STEP4 A2 D4", "tier1"),
+    Family("tier1-every-request", "A2 D4", "tier1"),
     Family("tier2-shared-op", "A1 A2 B6", "tier2"),
     # atom/plugin/{sglang,vllm} are hot but Tier 3 by SKILL.md's Q4: this family's E2/E3
     # are the rules that cover them.

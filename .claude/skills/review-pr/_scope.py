@@ -17,7 +17,7 @@ When gh cannot name it, no round is counted (ScopeError). No other account's rev
 counts: a block anyone else writes is text, and the round and the findings it
 carries are the reviewer's alone, and only a review whose body holds the block's
 marker (_panel.CARRY) is a card: a reply in a thread or a plain approval is none and
-neither counts nor resets. A card counts on a head other than this one (GitHub's
+neither counts nor resets, nor does a pending or dismissed review. A card counts on a head other than this one (GitHub's
 `commit_id`), with its hidden block
 (_panel.carried) for this PR at that head, in a body nobody edited after it was
 submitted (`unedited`). An edited body is no longer the text the gate wrote, so its
@@ -396,7 +396,7 @@ def mine(meta, rows):
     block's marker (_panel.CARRY) or was edited after it was submitted, and no other.
     An unedited reply in a thread or plain approval is no card, so it neither counts as
     a round nor resets one; an edited body may be a card whose block was stripped, so
-    it resets the round. A PENDING review is not submitted: nobody else sees it."""
+    it resets the round. A pending or dismissed review is none (own_cards)."""
     head = meta.get("headRefOid") or ""
     return [
         (review, block(review, meta))
@@ -407,7 +407,9 @@ def mine(meta, rows):
 
 def own_cards(rows):
     """Every review of `rows` (oldest first) that is a card of this skill's by the
-    reviewer's login, at any head: mine()'s test of a card, the head aside."""
+    reviewer's login, at any head: mine()'s test of a card, the head aside. A PENDING
+    review is not submitted, and a DISMISSED one is a review a maintainer declared void:
+    neither is a card, so neither counts, resets, carries or refuses a round."""
     if not rows:
         return []
     me = gh_login().casefold()
@@ -416,7 +418,7 @@ def own_cards(rows):
         oid = review.get("commit_id")
         if not isinstance(oid, str) or not oid:
             continue
-        if review.get("state") == "PENDING":
+        if review.get("state") in ("PENDING", "DISMISSED"):
             continue
         body = review.get("body")
         if unedited(review) and not (isinstance(body, str) and _panel.CARRY in body):
@@ -427,13 +429,17 @@ def own_cards(rows):
     return out
 
 
-def newest_card_at_head(meta, rows):
-    """The reviewer's newest card when it is at the PR's head, else None. A run then
-    would count its round again with no open finding carried (mine() reads no review
-    at the head), and its card would replace that one's open findings for good."""
+def carrying_card_at_head(meta, rows):
+    """The reviewer's newest card when it is at the PR's head and carries a valid block
+    (`block`), else None. A run then would count that round again with none of its open
+    findings carried (mine() reads no review at the head), and its card would replace
+    them for good. A newest card at the head with no valid block (edited) carries
+    nothing to lose: the run goes on, a reset round."""
     cards = own_cards(rows)
     head = meta.get("headRefOid") or ""
-    return cards[-1] if cards and cards[-1]["commit_id"] == head else None
+    if not cards or cards[-1]["commit_id"] != head:
+        return None
+    return cards[-1] if block(cards[-1], meta) is not None else None
 
 
 def round_of(meta, rows, root):
@@ -558,7 +564,7 @@ def record(work, root):
     meta = json.loads((work / "pr_meta.json").read_text(encoding="utf-8"))
     try:
         rows = reviews(work)
-        at_head = newest_card_at_head(meta, rows)
+        at_head = carrying_card_at_head(meta, rows)
         info, delta = round_of(meta, rows, root), None
     except ScopeError as exc:
         # No round can be counted (no list of reviews, or no login to read it by): the
@@ -567,11 +573,12 @@ def record(work, root):
         return 3
     if at_head is not None:
         # The head this card reviewed has not moved: a second card would start its round
-        # over and drop the open findings it does not re-find. The run stops here.
+        # over and drop the open findings its block carries. The run stops here.
         print(
             f"Scope: refused -- PR #{meta.get('number')}: your newest review-pr card "
             f"({at_head.get('submitted_at')}) is at this head, "
-            f"{meta['headRefOid'][:12]}; review again once the PR moves, or edit that card",
+            f"{meta['headRefOid'][:12]}, and carries its round's open findings; "
+            "review again once the PR moves",
             file=sys.stderr,
         )
         return 4

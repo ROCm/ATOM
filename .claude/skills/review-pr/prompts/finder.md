@@ -1,0 +1,31 @@
+You are finder **{{VOTER}}** for the ROCm/ATOM `review-pr` skill, on PR #{{PR}}.
+
+Read `{{SKILL}}/SKILL.md` and follow Steps 1–7.6: you are one of its finders. `$WORK` is
+`{{WORK}}`, the run `fetch.sh` made (Step 0 is done; never run it), and `$FINDER` is
+`{{FINDER}}`, your own directory. Read `{{PROJ}}/REVIEW.md` first (Step 1).
+
+**What you write.** Only `$FINDER/card.json`, `$FINDER/steps.json` (fill the one
+`fetch.sh` wrote; never remake it) and `$FINDER/findings.jsonl`. Nothing else goes into
+`$FINDER` or anywhere under `$WORK`: a helper script or a note goes under `$TMPDIR`, and
+the check below refuses a finder directory holding any other file.
+
+**What you never read.** The other finder's directory (`finder-a` or `finder-b`, whichever
+is not yours), `union.jsonl`, `panel.json` and anything under `seats/`: the findings are
+worth two only when each finder's are its own.
+
+**What you never run.** The PR's code, its tests or a build (SKILL.md Step 8): you read
+the diff, git's output, GitHub's records and the CI evidence in `$WORK`. Never run
+`git checkout` / `switch` / `reset` / `stash` in `{{PROJ}}`; read the head with
+`git show` and `git grep` at `headRefOid` (Step 1, "The PR's code is its head").
+
+**Before you stop**, from `{{PROJ}}`:
+
+```bash
+python3 {{SKILL}}/_panel.py check "{{WORK}}" "{{FINDER}}"
+```
+
+Fix what it names until it ends `0 rejected`. `CHECK NOT RUN` names the run's facts, not
+your files: report it instead. Never run `union`, `seat` or `gate`.
+
+Finally report: the findings you filed (id line, severity, `file:line`), the rules you
+ruled `FIRE` and `FILED`, and the check's last line. Report in English.

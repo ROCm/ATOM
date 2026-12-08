@@ -11,13 +11,6 @@ rule: `id`, `category` (a CATEGORIES key), `title` (its heading line after
 
 CATEGORIES = [
     {
-        "key": "STEP",
-        "heading": "### STEP — Steps a diff makes mandatory",
-        "intro": """\
-
-""",
-    },
-    {
         "key": "K",
         "heading": "### K — REVIEW.md checklist",
         "intro": """\
@@ -168,30 +161,6 @@ from ATOM". Neither claim should be read as more than it is.
 ]
 
 RULES = [
-    {
-        "id": "STEP4",
-        "category": "STEP",
-        "title": "Full backbone assessment required**",
-        "body": """\
-
-Not a defect pattern: a pseudo-rule that says this diff touches a Tier 1
-backbone file, so Step 4's assessment is mandatory rather than optional, and
-`steps.json`'s `core_files` must carry an entry for every backbone file in the diff.
-
-ATOM's Tier 1 is not an import chain -- there is no `import atom` to break.
-It is "executes on every forward-pass request regardless of model"
-(`model_runner.py`, `config.py`) or "base class for more than two production
-model families" (`deepseek_v2.py` backs DSv2 / V3 / V3-0324 / Kimi, so a
-change there reaches all four even when the PR says it is Kimi-only).
-
-The reason must name what THIS PR changed. "core file, large blast radius" is
-equally true of every PR ever opened against that file, and the corefiles
-gate rejects it as UNANCHORED.
-
----
-
-""",
-    },
     {
         "id": "K1",
         "category": "K",

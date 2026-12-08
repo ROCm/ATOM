@@ -483,12 +483,14 @@ def test_a_review_edited_after_it_was_submitted_carries_no_block(pr, edit, strip
     assert "was edited, so it carries no valid review-pr block" in line
 
 
-def test_a_pending_review_is_no_round(pr):
-    """A PENDING review is not submitted, so nobody else sees it: even holding a
-    block, it neither counts as a round nor resets one."""
+@pytest.mark.parametrize("state", ["PENDING", "DISMISSED"])
+def test_a_pending_or_dismissed_review_is_no_round(pr, state):
+    """A PENDING review is not submitted, so nobody else sees it, and a DISMISSED one a
+    maintainer declared void: even holding a block, neither counts as a round nor
+    resets one."""
     root, work = pr
     pending = dict(posted("c" * 40, ["r1.1.9"], at="2026-12-02T00:00:00Z", rnd=2))
-    pending["state"] = "PENDING"
+    pending["state"] = state
     post(work, posted("b" * 40, ["r1.1.1"]), pending)
     line, _ = scope(root, work)
     assert "round 2" in line and "carries no" not in line
@@ -550,9 +552,10 @@ def test_the_round_is_the_carried_blocks_plus_one_even_at_a_head_seen_before(pr)
 
 
 def test_a_second_run_at_the_head_of_the_newest_card_is_refused(pr):
-    """The newest card is at the PR's head: a second run would count that round again
-    with no open finding carried, so record stops (4) and writes no scope.json. A card
-    at the head that is not the newest (the PR came back to it) is a new round."""
+    """The newest card is at the PR's head and its block carries that round's open
+    findings: a second run would count the round again with none of them carried, so
+    record stops (4) and writes no scope.json. A card at the head that is not the newest
+    (the PR came back to it) is a new round."""
     root, work = pr
     meta = json.loads((work / "pr_meta.json").read_text(encoding="utf-8"))
     head = meta["headRefOid"]
@@ -564,7 +567,28 @@ def test_a_second_run_at_the_head_of_the_newest_card_is_refused(pr):
         posted(head, ["r1.1.1"]),
         posted("c" * 40, ["r2.1.1"], at="2026-12-02T00:00:00Z", rnd=2),
     )
-    assert _scope.newest_card_at_head(meta, _scope.reviews(work)) is None
+    assert _scope.carrying_card_at_head(meta, _scope.reviews(work)) is None
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        FORGED_EDIT[0],
+        {"body": "LGTM", **FORGED_EDIT[0]},
+        {"state": "DISMISSED"},
+    ],
+    ids=["edited-card", "edited-approval", "dismissed-card"],
+)
+def test_a_review_at_the_head_that_carries_nothing_does_not_refuse(pr, change):
+    """Only a card whose block carries open findings is protected: an edited card (its
+    block void), an edited plain approval, or a dismissed card at the head carries none
+    a second run could drop, so the run goes on as a full round."""
+    root, work = pr
+    meta = json.loads((work / "pr_meta.json").read_text(encoding="utf-8"))
+    post(work, dict(posted(meta["headRefOid"], ["r1.1.1"]), **change))
+    assert _scope.carrying_card_at_head(meta, _scope.reviews(work)) is None
+    line, _ = scope(root, work)
+    assert "round 1" in line or "carries no" in line
 
 
 @pytest.mark.parametrize("rnd", [0, -1, True, "2", None])

@@ -127,6 +127,19 @@ def scoped_trees(top, base_tree, head_tree):
         check=True,
     )
     (work / "rules.txt").write_bytes(rules.stdout)
+    # Whether the PR needs runtime evidence, as fetch.sh has triage.py decide it.
+    validation = subprocess.run(
+        [
+            sys.executable,
+            str(SKILL / "triage.py"),
+            "validation",
+            str(work / "scope.json"),
+            str(work / "validation_requirement.json"),
+        ],
+        capture_output=True,
+        check=True,
+    )
+    (work / "validation.txt").write_bytes(validation.stdout)
     # fetch.sh's own list of what it wrote, as it ends a run (a verifier's seat is it).
     wrote = sorted(p.name for p in work.iterdir() if p.is_file())
     (work / "artifacts.txt").write_text(

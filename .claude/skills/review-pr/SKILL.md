@@ -31,8 +31,11 @@ independent finders: two sessions, each handed the same `$WORK` and its own dire
 `$WORK/finder-a` or `$WORK/finder-b`, writing only that one and never opening the other's.
 One finder is allowed. A finder starts at Step 1 and never runs Step 0: `fetch.sh` made
 both directories, each with its `steps.json` ready to fill (`_panel.py skeleton`), and
-refuses a `$WORK` it already filled. Below, `$FINDER` is your own directory: the
-`card.json`, `steps.json` and `findings.jsonl` you write are `$FINDER`'s. When both have
+refuses a `$WORK` it already filled. Each finder is given only `prompts/finder.md` as
+`render.sh finder "$WORK/finder-a"` (or `finder-b`) renders it. Below, `$FINDER` is your
+own directory: the `card.json`, `steps.json` and `findings.jsonl` you write are
+`$FINDER`'s, and it holds nothing else (a helper or a note goes under `$TMPDIR`; `check`
+and `union` refuse a finder directory holding any other file). When both have
 exited, Step 8 merges them (`union`), independent readers vote (Step 7.7), and the gate
 decides.
 
@@ -45,13 +48,39 @@ like in each part of ATOM, how a finding is written, and which paths to skip. Ru
 family K (`_rules_data.py`) turns each of its lines into a place to look; CLAUDE.md and `docs/` say how ATOM
 works.
 
-`fetch.sh` writes the diff, `pr_meta.json` (title, body, reviews, comments, base, head),
-`pr_issue.json` (only when GitHub links an issue as closed by the PR: the failure it reports,
-which Step 6's root-cause question holds the fix against), GitHub's file list, triage's artifacts, `rules.txt`, the prior and inline reviewer
-comments (`comments.txt`), how to confirm a finding (`how_to_confirm.txt`) and the list of
-what it wrote (`artifacts.txt`) into `$WORK`. Read the diff, the
-PR body and every prior comment before proceeding. It fetches facts. Nothing in this review
-builds, runs a test or reruns CI: CI logs are evidence to read (K5), in `$WORK/ci/` (`ci/runs.json`, each run with its `headSha`; `ci/check_runs.json`, every job at the head with its `head_sha` and conclusion; `ci/failed-<id>.log`). A run's conclusion is its workflow's: a run whose every job was skipped concludes `success`. A job that was skipped, or a run whose `headSha` is not the head, is no evidence for this head.
+**The run's facts.** `fetch.sh` writes them into `$WORK` and names every one it wrote in
+`artifacts.txt` (a reader's seat holds copies, its own `artifacts.txt` naming them). This
+list is the one description of what each holds:
+- `pr.diff`: git's diff from the merge base to the head; `pr_meta.json`: GitHub's title,
+  body, reviews, comments, base and head (`headRefOid`).
+- `comments.txt`: the prior and inline reviewer comments; `reviews.jsonl`,
+  `review_comments.json`: the same, as GitHub returned them.
+- `pr_issue.json`, only when GitHub links an issue as closed by the PR: the failure it
+  reports, which Step 6's root-cause question holds the fix against.
+- `rules.txt`, `rules.json`, `rules_expanded.txt`: triage's rules for this diff (Step 2);
+  `symbols.txt`: the PR's new imports, resolved in the merged tree; `validation_requirement.json`,
+  `validation.txt`: whether the PR needs runtime evidence; `how_to_confirm.txt`: how to
+  confirm a finding.
+- `scope.json`, `prior.jsonl`, `range_diff.txt`: the round, the last round's open
+  findings and its delta (Step 1a); `base_head.txt`, `merge_target.txt`: the base tip and
+  the merge target; `applies.txt`, `applies.json`: whether the head still merges into it.
+- `ci/runs.json`: `gh run list` at the head, each run with its `headSha` and its
+  workflow's conclusion. `ci/check_runs.json`: GitHub's check-runs pages for the head,
+  as returned: a list of pages `[{"total_count", "check_runs": [{"name", "head_sha",
+  "status", "conclusion", ...}]}]`, every job at the head across the pages.
+  `ci/failed-<id>.log`: the failed-step log of each failed or timed-out run.
+- `head/`: the PR's changed files at its head; `merge-target/`: a worktree of the merge
+  target, the code as it is merged.
+
+Read the diff, the PR body and every prior comment before proceeding. Nothing in this
+review builds, runs a test or reruns CI: CI logs are evidence to read (K5). A run's
+conclusion is its workflow's: a run whose every job was skipped concludes `success`. A job
+that was skipped, or a run whose `headSha` is not the head, is no evidence for this head.
+
+**The PR's code is its head, not your checkout.** The working tree is the skill's own
+checkout. Read a changed file in `head/`; any other file at the head with `git show
+<headRefOid>:<path>`; search the head with `git grep -n <pattern> <headRefOid> -- <paths>`.
+The base side is `merge-target/`.
 
 **Cross-file verification — before reporting any kernel/dispatch finding.** The diff shows changed lines, not the whole story. Grep the entire symbol family (`.cu` + `.cuh` + `.h`, or the whole module), not just files in the diff — sync/fence/atomics or the "other half" of a scatter often live in a header, and dispatch/else-branch completeness must be read in the full function, not the hunk. A "no synchronization" or "missing branch" finding based only on the diff is how false positives happen.
 
@@ -81,10 +110,11 @@ holds the hidden block's marker (`<!-- review-pr:`) or was edited: one more than
 `round` in the newest of them carrying a valid hidden block (1 when none does). No other
 account's review, no pending one, and no unedited review of yours without the marker (a
 reply in a thread, a plain approval), is a round or resets one. The last round's open findings are in
-`prior.jsonl`, read from your newest review's block. When your newest card is already at
-the PR's head, `fetch.sh` stops: a second card at the same head would count that round
-again and drop the open findings it does not re-find. Review again once the PR moves, or
-edit that card.
+`prior.jsonl`, read from your newest review's block. A pending or dismissed review is no
+card. When your newest card is already at the PR's head and its block is valid,
+`fetch.sh` stops: a second card at the same head would count that round again and drop
+the open findings that block carries. Review again once the PR moves. `fetch.sh` checks
+this when it runs, so two runs fetched before either card is posted both post.
 - Round 1, a round whose last reviewed head is gone, or one whose newest card's block
   is corrupt or was edited (an edited review carries no block and is no round; the
   Scope line says so; review it at Deep): review the whole diff, and name each bug's class (K8) so
@@ -170,7 +200,8 @@ of the diff on a `backbone: TIER1|TIER2 <path>` line, and `steps.json`'s
 each entry's `"status": "COVERED"|"GAP"|"N/A"` and `"why": "<reason>"`; the `N/A`
 answers "do findings for THIS tier apply", not "is this file backbone". With no
 backbone file in the diff, `"core_files"` is `{}`. `union` requires every entry it
-asked for and reads no other.
+asked for and reads no other. The `why` names what THIS PR changed in that file: "core
+file, large blast radius" is true of every PR ever opened against it and says nothing.
 
 **What the tiers mean.** Tier 1 runs on every forward pass whatever the model, or is a
 base class of several model families (ATOM has no `import atom` chain to rank by).
@@ -213,8 +244,8 @@ Check: is the changed method overridden in subclasses? If not, all variants are 
 **Mandatory backbone checks — must be answered before writing the verdict:**
 
 For **Tier 1** files (model_runner, config, deepseek_v2):
-- [ ] List every function/method changed. Grep for callers: `git grep -n 'def <name>' atom/models/ atom/model_engine/`. If any caller not mentioned in the PR exists, flag it.
-- [ ] For `deepseek_v2.py`: run `git grep -n 'def <changed_method>' atom/models/` — does any subclass override it differently? If not overridden → all DSv2/V3/V3-0324/Kimi are affected.
+- [ ] List every function/method changed. Grep for callers at the head: `git grep -n '<name>(' <headRefOid> -- atom/`. If any caller not mentioned in the PR exists, flag it.
+- [ ] For `deepseek_v2.py`: run `git grep -n 'def <changed_method>' <headRefOid> -- atom/models/` — does any subclass override it differently? If not overridden → all DSv2/V3/V3-0324/Kimi are affected.
 - [ ] Is there an integration test (full forward pass, not unit test alone) exercising this path after the change? If not, say so in a 📝 finding.
 - [ ] State explicitly: if this change is wrong, what breaks? (crash / silent wrong value / OOM / cudagraph break) and how would it be detected?
 
@@ -246,7 +277,9 @@ Six failure categories — work all six in order. Severity: 🔴 block / ⚠️ 
 
 **Adjudicate every rule in `$WORK/rules.txt` into `steps.json`'s `"ledger"`, one entry
 per rule id:** `"<RULE-ID>": {"verdict": "FIRE"|"FILED"|"CLEAR"|"N/A", "why": "<file:line
-or the condition you looked at>"}`. `FILED` is a rule that applies whose defect you filed
+or the condition you looked at>"}`. `FIRE` is a rule whose defect you filed under its own
+class: at least one line of your `findings.jsonl` has that `class`, which is the link
+(no `"finding"` key). `FILED` is a rule that applies whose defect you filed
 under another class: add `"finding": <n>`, that finding's line number in your
 `findings.jsonl` (1 the first line); `union` takes it only when line `n` is a finding it
 accepted, and otherwise rejects it like a `FIRE` with no finding.
@@ -344,13 +377,13 @@ finding does not ship until its Action holds.
 findings false until defended. When every finder has exited, `_panel.py union` merges
 their findings and numbers them in `$WORK/union.jsonl`, beside the
 last round's open findings (`"prior": true`, as that round carried them), which the
-readers decide alike: SURVIVED keeps one open, KILLED closes it. For each
+readers decide alike: SURVIVED keeps one open, KILLED closes it. The standard is two
+readers, one is allowed: with one, that reader alone decides each finding and each
+severity it raises, and the Panel line says so. For each
 reader, `_panel.py seat "$WORK" reader-<k>` makes its own directory (a copy of the union
-and of every fact the run fetched: the diff, the PR, the rules, `prior.jsonl`, the CI
-evidence `ci/`; and `merge-target/` and `head/`, links to the run's own trees, shared by
-every seat and read-only; nothing of yours;
-`head/` holds the PR's changed files at its head, and any other head file is read with
-`git show <headRefOid>:<path>`); spawn the
+and of every fact the run fetched, its `artifacts.txt` naming them (Step 1, "The run's
+facts"); and `merge-target/` and `head/`, links to the run's own trees, shared by every
+seat, so no reader writes into them; nothing of yours); spawn the
 readers at once, each given only `prompts/refuter.md` as `render.sh refuter <its seat>`
 renders it, the reader named by its seat. Each writes `ballot.jsonl` in its seat, one `{"id",
 "vote": "SURVIVED"|"KILLED", "why"}` a finding, adding `"sev"` when it ranks the
@@ -367,7 +400,8 @@ reader nothing is posted.
 
 **You write `$FINDER/card.json`, `steps.json` and `findings.jsonl`; scripts write the
 card.** `card.json` is `{"what": "<one sentence for a reviewer who has not read the
-diff>", "validation": "<the line after the colon>"}`. `findings.jsonl` is one JSON
+diff>", "validation": {...}}`, `validation` the facts of the Validation line (below,
+"You run nothing"), which `_panel.py` renders. `findings.jsonl` is one JSON
 object a finding (`_panel.py` lists the fields): `file` (a path, or `PR title` / `PR
 body`), `side` (`head`, or `base` for a K3 caller only the base tip has; no other
 class is on the base), `line` (a line of that file
@@ -389,6 +423,8 @@ Once both finders have exited:
 
 ```bash
 S=.claude/skills/review-pr
+# Before: each finder, in its own fresh session, given its prompt:
+$S/render.sh finder "$WORK/finder-a"   # and finder-b
 # Every finder directory, in order (one finder: just finder-a).
 python3 $S/_panel.py union "$WORK" "$WORK/finder-a" "$WORK/finder-b"
 # Step 7.7: a seat per reader, then each reader, in its own fresh session:
@@ -407,7 +443,10 @@ assesses each backbone file at its tier, and rules on every derived rule. A find
 `card.json` or `steps.json` fails is dropped, and `union` is red and writes nothing: fix
 that finder's files and run `union` again. Each step deletes what it and every later step
 write before it checks anything (`union` the union, the seats and the card, the gate the
-card), so a red or crashed step never leaves an earlier run's card behind. The gate
+card), so in a run a red or crashed step never leaves an earlier card behind. A directory
+without the run's mark (`review-pr.run`, which `fetch.sh` writes first) is refused before
+anything in it is touched, whatever it holds: no step deletes in a directory that is not
+a run. The gate
 makes the union again from the finder directories and refuses a `union.jsonl`,
 `panel.json` or seat copy that is not those bytes: change a finder's files after
 `union` and run `union` again. It decides each finding from the ballots of every
@@ -430,8 +469,8 @@ vote, not intent.
 - `red`/`warn` (🔴/⚠️) are Important, `nit` (📝) a Nit (at most three are posted),
   `pre-existing` a defect already on main, which never decides the verdict. Formatting
   or naming taste is not a finding.
-- `validation` is mandatory, one line; it renders as `Validation: <validation>`. Never
-  omit it: silence on it reads as clearance.
+- `validation` is mandatory, its facts in their fields (below); `_panel.py` writes the
+  Validation line from them. Never omit it: silence on it reads as clearance.
 
 The card as `_panel.py` renders it (`verdict.json` holds the same, as data); every
 text a model or the PR wrote is one code span:
@@ -442,14 +481,17 @@ Review: [✅ LGTM — 0 Important, 0 Nit, nothing to fix | ⚠️ NEEDS WORK —
 
 Coverage: [rules.json's coverage verdict]
 Scope: [the scope gate's, with the round and the range it read]
-Validation: `[<the run you read> — <where: CI job and run id at this head>[; author-reported, at <sha> — <the numbers and where the PR posts them>] | author-reported, at <sha> — <the numbers and where the PR posts them> | N/A — no runtime surface changed | NOT RUN — <reason>]`
-Panel: <f> finder(s)[ (`no PR file list, so no file-scope or backbone-entry check`)][, <r> rejected, unchecked (<finder>:<line or rule>, ...)]; <v> of <s> verifier seat(s) voted (<seats>), <q> needed; <n> found, <p> posted, <k> killed, <h> held back[, folded, restated, below-Important and over-the-Nit-cap counts][; <o> open from the last round: ... still open, ... closed, ... undecided (kept open)]
+Validation: `[<run.what> — <run.where>[; author-reported, at <author.sha> — <author.numbers>, <author.where>] | author-reported, at <author.sha> — <author.numbers>, <author.where> | N/A — <none.why> | NOT RUN — <none.why>]`
+Panel: <f> finder(s)[ (`no PR file list, so no file-scope or backbone-entry check`)][, <r> rejected, unchecked (<finder>:<line or rule>, ...)]; <v> of <s> verifier seat(s) voted (<seats>), <q> needed[ (one reader: no severity was checked by a second)]; <n> found, <p> posted, <k> killed, <h> held back[, folded, restated, below-Important and over-the-Nit-cap counts][; <o> open from the last round: ... still open, ... closed, ... undecided (kept open)]
 [Round <N>: an Important finding is still open after <N-1> rounds -- reconsider the approach rather than patch it again.]
+[Filed under `<id>`, which is not on this card (killed | held back | old code below Important | over the cap of 3 Nits): <rules> -- re-check that rule's concern on its own.]
 
 🔴 `file:line`[ (base tip)] `[problem]` `[action]`[ (old code, missed in an earlier round)] [`r<round>.<k>.<n>`]
+  [↳ also `<id of a finding folded into it>`[ at `<its file:line>`, when not this one's]]
 
 **Still open from an earlier round:**
 ⚠️ `file:line` `[problem, as that round carried it]` [`<its id>`]
+  [↳ also `<id of a new finding restating it>`[ at `<its file:line>`]]
 
 **Closed this round:**
 🔴 `file:line` `[problem, as that round carried it]` [`<its id>`] — `[the closing reader's why]`
@@ -459,24 +501,26 @@ arguments, `<n>` the finding's line in that finder's `findings.jsonl`.
 
 **You run nothing: no build, no test, no benchmark.** The evidence is a run someone else
 made that you READ — a CI job at this head (K5) — or numbers the PR's author reports.
-Each line below is one state, never blended into another: a run you read and the author's
-numbers may both stand, and then both are named, the run first (`<the run> — <where>;
-author-reported, at <sha> — <...>`); neither ever stands in for the other.
-- a run you read → `<the run> — <where>`: its job result (`ci/check_runs.json`) or log is in
-  front of you; a run's conclusion alone, with no job read, is not a run you read. Not a
-  finding, not clearance either.
+`card.json`'s `validation` holds the facts of one state, each field one line, and
+`union` refuses any other shape; a run you read and the author's numbers may both stand,
+and the line names the run first; neither ever stands in for the other.
+- a run you read → `"run": {"what", "where"}` (`what` it showed, `where` the CI job and
+  run id at this head): its job result (`ci/check_runs.json`) or log is in front of you;
+  a run's conclusion alone, with no job read, is not a run you read. Not a finding, not
+  clearance either.
 - numbers the author reports from a run you did not see (the PR body, a comment) →
-  `author-reported, at <sha> — <the numbers, where they are posted>`, `<sha>` the commit
-  the author says they ran (`unstated` when they do not say): a claim, not a run you read,
-  and not `NOT RUN` either.
-- triage decided no runtime surface changed → `N/A — no runtime surface changed`; never
-  `NOT RUN` here, there is no gap to report.
-- required but no run at this head exists → `NOT RUN — <reason>`, e.g. `NOT RUN — ships
-  no test target`: a gap in the evidence, which an action may ask the author to fill
-  with ONE run.
-- `N/A` and `NOT RUN` are different facts, never merge them into one word: `N/A` = nothing
-  to validate, `NOT RUN` = something should have been validated and wasn't. Nor is
-  `author-reported` a run you read: you saw the numbers, not the run.
+  `"author": {"sha", "numbers", "where"}`, `sha` the commit the author says they ran, a
+  git object name, or `unstated` when they do not say (nothing else: what they said about
+  it goes in `numbers`): a claim, not a run you read, and not `NOT RUN` either.
+- triage requires no runtime evidence (`validation.txt`) → `"none": {"kind": "N/A",
+  "why"}`; never `NOT RUN` here, there is no gap to report.
+- triage requires it and no run at this head exists → `"none": {"kind": "NOT RUN",
+  "why"}`, e.g. `ships no test target`: a gap in the evidence, which an action may ask the
+  author to fill with ONE run.
+- `N/A` and `NOT RUN` are different facts, and `union` holds each to triage's
+  requirement: `N/A` = nothing to validate, `NOT RUN` = something should have been
+  validated and wasn't. Nor is `author-reported` a run you read: you saw the numbers, not
+  the run.
 
 Each finding must have **three parts**, the first two in `problem`, the third in `action`:
 1. **Problem** — what exactly is wrong, at `file`/`line` of the head (or the PR-body sentence); never a guess from a name

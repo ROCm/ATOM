@@ -4,10 +4,11 @@
 """The panel: finders' findings, verifiers' ballots, and the verdict they make.
 
 A finder (one agent following SKILL.md, or the interactive reviewer) writes three JSON
-files. `card.json` is {"what": "...", "validation": "..."}: the Validation line, which
-names a run read (a CI job at this head) and the author's report of one (the PR's
-numbers, author-reported at the SHA they name), or why there is none; nothing here
-runs one. `findings.jsonl` is one object a finding:
+files. `card.json` is {"what": "...", "validation": {...}}: the facts of the Validation
+line, which the panel renders (validation_problem, validation_line): a run read (a CI job
+at this head) and the author's report of one (the PR's numbers, at the commit they
+name), or why there is none; nothing here runs one. `findings.jsonl` is one object a
+finding:
 
     {"file": "atom/x.py", "side": "head", "line": 12, "sev": "warn", "class": "K3",
      "problem": "...", "action": "Author must ...",
@@ -144,6 +145,7 @@ ROUND_CAP = 4
 FINDINGS = "findings.jsonl"
 CARD = "card.json"
 STEPS = "steps.json"
+FINDER_FILES = (CARD, STEPS, FINDINGS)
 UNION = "union.jsonl"
 PANEL = "panel.json"
 TALLY = "panel_tally.json"
@@ -153,6 +155,7 @@ PRIOR = "prior.jsonl"
 SCOPE = "scope.json"
 RULES = "rules.json"
 META = "pr_meta.json"
+REQUIREMENT = "validation_requirement.json"
 SEATS = "seats"
 # What each stage writes, the last stage's first; a stage deletes its own and every
 # later stage's on entry, in this order, so what is left after a failed delete is
@@ -425,6 +428,14 @@ class Round:
             )
         self.files = None if files is None else list(files)
         self.backbone = [p for p, t in (self.tiers or {}).items() if t != "TIER3"]
+        # Whether triage requires runtime evidence (validation.txt says why): the one
+        # fact that tells the Validation line's N/A from its NOT RUN.
+        requirement = read_json(work / REQUIREMENT)
+        self.required = (
+            requirement.get("required") if isinstance(requirement, dict) else None
+        )
+        if type(self.required) is not bool:
+            raise PanelError(f"{REQUIREMENT}: required is not true or false")
         lines = jsonl(work / PRIOR)
         bad = [n for n, row in lines if row is None or not text(row.get("id"))]
         if bad:
@@ -518,13 +529,76 @@ def ruled(ledger, cls):
     return entry.get("verdict") if isinstance(entry, dict) else None
 
 
-def card_problem(card):
-    """Why card.json is unusable, or ''."""
+def card_problem(card, required):
+    """Why card.json is unusable, or ''. `required`: whether triage requires runtime
+    evidence (Round.required)."""
     if not isinstance(card, dict) or not text(card.get("what")):
         return f"{CARD} needs `what`, one line"
-    if not text(card.get("validation")):
-        return f"{CARD} needs `validation`, one line"
+    why = validation_problem(card.get("validation"), required)
+    return f"{CARD} `validation`: {why}" if why else ""
+
+
+# The Validation line's states with no evidence (SKILL.md Step 8): N/A, nothing to
+# validate; NOT RUN, evidence the PR needs and nobody ran.
+NO_EVIDENCE = ("N/A", "NOT RUN")
+# The commit an author names: a git object name, or `unstated` when they name none.
+SHA = re.compile(r"[0-9a-f]{7,40}")
+
+
+def validation_problem(v, required):
+    """Why a card's `validation` is no Validation line, or ''. It is {"run": {"what",
+    "where"}, "author": {"sha", "numbers", "where"}} with one or both -- a CI job read at
+    this head, and the numbers the author reports at the commit they name -- or
+    {"none": {"kind": "N/A" | "NOT RUN", "why"}}: N/A only where triage requires no
+    runtime evidence, NOT RUN only where it does."""
+    if not isinstance(v, dict) or not v or set(v) - {"run", "author", "none"}:
+        return 'not an object of "run" and "author", or "none"'
+    if "none" in v:
+        none = v["none"]
+        if len(v) != 1:
+            return '"none" stands alone: no run and no author\'s numbers beside it'
+        if not isinstance(none, dict) or none.get("kind") not in NO_EVIDENCE:
+            return f'"none" is not {{"kind": {" | ".join(NO_EVIDENCE)}, "why"}}'
+        if set(none) != {"kind", "why"} or not text(none["why"]):
+            return '"none" needs its "why", one line'
+        if (none["kind"] == "N/A") == required:
+            return (
+                f"{none['kind']}, but triage says runtime evidence is "
+                f"{'required' if required else 'not required'} (validation.txt)"
+            )
+        return ""
+    run, author = v.get("run"), v.get("author")
+    if "run" in v and not (
+        isinstance(run, dict)
+        and set(run) == {"what", "where"}
+        and all(map(text, run.values()))
+    ):
+        return '"run" is not {"what", "where"}, each one line'
+    if "author" in v and not (
+        isinstance(author, dict)
+        and set(author) == {"sha", "numbers", "where"}
+        and all(map(text, author.values()))
+    ):
+        return '"author" is not {"sha", "numbers", "where"}, each one line'
+    if "author" in v and not (
+        author["sha"] == "unstated" or SHA.fullmatch(author["sha"])
+    ):
+        return f'author\'s "sha" {author["sha"]!r} is no commit name nor "unstated"'
     return ""
+
+
+def validation_line(v):
+    """The card's Validation line from a checked `validation`: the run read first, then
+    the author's numbers, or the state with no evidence."""
+    if "none" in v:
+        return f"{v['none']['kind']} — {v['none']['why']}"
+    parts = []
+    if "run" in v:
+        parts.append(f"{v['run']['what']} — {v['run']['where']}")
+    if "author" in v:
+        a = v["author"]
+        parts.append(f"author-reported, at {a['sha']} — {a['numbers']}, {a['where']}")
+    return "; ".join(parts)
 
 
 def entries(steps, key, names, shape):
@@ -569,9 +643,13 @@ def read_finder(finder, work, rnd):
     """(card, steps, [(line number, finding)], [rejection]) of one finder, each of its
     files read once; PanelError drops it. A rejection is {"line", "why": [sentences]}
     for a finding line, {"rule", "why"} for a ledger FIRE with no accepted finding or
-    a FILED naming none; nothing else of a rejected line is read."""
+    a FILED naming none; nothing else of a rejected line is read. A finder directory
+    holds those three files and nothing else (a helper belongs under TMPDIR)."""
+    extra = sorted(p.name for p in finder.iterdir() if p.name not in FINDER_FILES)
+    if extra:
+        raise PanelError(f"holds {extra!r}: a finder writes only {list(FINDER_FILES)}")
     card, steps = read_json(finder / CARD), read_json(finder / STEPS)
-    why = card_problem(card)
+    why = card_problem(card, rnd.required)
     if why:
         raise PanelError(why)
     bad = step_problems(steps, rnd)
@@ -606,8 +684,7 @@ def read_finder(finder, work, rnd):
 def finding_line(finding):
     """One card line, the place and every model field a code span each; the id goes
     last."""
-    where, line = finding["file"], finding.get("line")
-    anchor = code(f"{where}:{line}" if line else where)
+    anchor = code(anchor_of(finding))
     if finding.get("side") == "base":
         anchor += " (base tip)"
     out = f"{SEVERITY[finding['sev']]} {anchor} {code(finding['problem'])}"
@@ -617,12 +694,21 @@ def finding_line(finding):
     return out + f" [{code(finding['id'])}]" + folded_lines(finding)
 
 
+def anchor_of(finding):
+    """`file:line` of a finding, or its file when it names no line; a carried one's
+    fields are as an earlier block holds them, so each is read as its type allows."""
+    where, line = str(finding.get("file")), finding.get("line")
+    return f"{where}:{line}" if type(line) is int and line else where
+
+
 def folded_lines(finding):
     """Under a finding, each finding folded into it (a duplicate of it, or a repeat of
-    an open one) with its own problem: a fold keeps one defect off the card twice,
-    never what only the folded one said."""
+    an open one) by its id: the readers judged it the same defect, so all it can add is
+    another place, named when it differs from this finding's."""
+    here = anchor_of(finding)
     return "".join(
-        f"\n  ↳ also {code(f['id'])}: {code(f['problem'])}"
+        f"\n  ↳ also {code(f['id'])}"
+        + (f" at {code(anchor_of(f))}" if anchor_of(f) != here else "")
         for f in finding.get("folded", ())
     )
 
@@ -681,7 +767,7 @@ def verdict_of(rnd, card, findings, held, priors, notes, carry, rejected=()):
         "what": code(card["what"]),
         "coverage": coverage(rnd.facts),
         "scope": rnd.kept.get("line"),
-        "validation": f"Validation: {code(card['validation'])}",
+        "validation": f"Validation: {code(validation_line(card['validation']))}",
         "notes": list(notes),
         "findings": [dict(f, text=finding_line(f)) for f in findings],
         "still_open": [still_line(f) for f in still],
@@ -713,8 +799,7 @@ def carried(body):
 def still_line(prior):
     """One card line for a finding of an earlier round still open: its own words, as
     that round's hidden block carried them, each a code span."""
-    where, line = str(prior.get("file")), prior.get("line")
-    anchor = code(f"{where}:{line}" if type(line) is int else where)
+    anchor = code(anchor_of(prior))
     sev = SEVERITY.get(prior.get("sev"), SEVERITY["warn"])
     problem = code(short(str(prior.get("problem")), CARRY_PROBLEM))
     return f"{sev} {anchor} {problem} [{code(str(prior['id']))}]" + folded_lines(prior)
@@ -892,17 +977,20 @@ def seat_facts(work):
 
 
 def seat(work, name):
-    """A verifier's own directory under WORK/seats, with only what it reads."""
+    """A verifier's own directory under WORK/seats, with only what it reads, and its own
+    ARTIFACTS naming exactly the facts copied into it."""
     work = pathlib.Path(work)
     if not plain_name(name):
         raise PanelError(f"seat name {name!r} is not {NAME.pattern}")
-    facts = [pathlib.PurePosixPath(n) for n in (UNION, ARTIFACTS)] + seat_facts(work)
     d = work / SEATS / name
     d.mkdir(parents=True, exist_ok=False)
-    for f in facts:
+    copied = []
+    for f in [pathlib.PurePosixPath(UNION)] + seat_facts(work):
         if (work / f).is_file() and not (work / f).is_symlink():
             (d / f).parent.mkdir(parents=True, exist_ok=True)
             (d / f).write_bytes((work / f).read_bytes())
+            copied.append(str(f))
+    (d / ARTIFACTS).write_text(f"artifacts: {' '.join(copied[1:])}\n", encoding="utf-8")
     for t in SEAT_TREES:
         if (work / t).is_dir():
             (d / t).symlink_to((work / t).resolve(), target_is_directory=True)
@@ -1111,15 +1199,18 @@ OFF_CARD = {
 }
 
 
-def filed_off_card(panel, rows, shown):
+def filed_off_card(panel, rows, stands, shown):
     """A card line for each finding a rule was ruled FILED under (panel.json `filed`)
     that the card does not show -- killed, held back, dropped, or cut by the Nit cap:
-    that rule's concern would otherwise leave the card unsaid."""
+    that rule's concern would otherwise leave the card unsaid. A finding is on the card
+    as the finding it stands as (`stands`: itself, or the one it folds into), so one
+    folded into a finding that is off the card is off it too, for that one's reason."""
     outcome = {f["id"]: out for f, out, _ in rows}
     lines = []
     for fid, rules in sorted(panel.get("filed", {}).items()):
-        out = outcome.get(fid)
-        if out in OFF_CARD and fid not in shown:
+        host = stands.get(fid, fid)
+        out = outcome.get(host)
+        if out in OFF_CARD and host not in shown:
             lines.append(
                 f"Filed under {code(fid)}, which is not on this card ({OFF_CARD[out]}): "
                 f"{', '.join(rules)} -- re-check that rule's concern on its own."
@@ -1211,11 +1302,13 @@ def vote(work):
     quorum = len(sat) // 2 + 1
     rows, stands = decide(found, votes, quorum)
     # Every fold -- a duplicate into a posted finding, a repeat into one still open --
-    # puts the folded one's own words under the finding it folds into (folded_lines).
+    # names the folded one and its place under the finding it folds into (folded_lines).
     folded = collections.defaultdict(list)
     for f, out, _ in rows:
         if out in ("duplicate", "repeat"):
-            folded[stands[f["id"]]].append({"id": f["id"], "problem": f["problem"]})
+            folded[stands[f["id"]]].append(
+                {"id": f["id"], "file": f["file"], "line": f.get("line")}
+            )
 
     def with_folds(f):
         return dict(f, folded=folded[f["id"]]) if folded[f["id"]] else f
@@ -1235,7 +1328,7 @@ def vote(work):
     still, closed = priors_after(rnd, rows)
     still = [with_folds(f) for f in still]
     notes = panel_notes(panel, rnd, rows, voted, sat, quorum, capped, still)
-    notes += filed_off_card(panel, rows, {f["id"] for f in posted})
+    notes += filed_off_card(panel, rows, stands, {f["id"] for f in posted + still})
     carry = {
         "v": 1,
         "pr": rnd.meta.get("number"),
