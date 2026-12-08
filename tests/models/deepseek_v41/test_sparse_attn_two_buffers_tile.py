@@ -7,6 +7,7 @@ the 16-head tile where it does not (MI308X, 64 KiB)."""
 
 import pytest
 
+pytest.importorskip("triton")
 from atom.model_ops import sparse_attn_two_buffers as two_buffers
 
 D, K, BF16 = 512, 16, 2

@@ -247,15 +247,10 @@ def sparse_attn_two_buffers(
     block_h, num_warps = _head_tile(
         B * M, block_d, block_k, q.element_size(), _max_shared_mem(device_index)
     )
-    if block_h != _WIDE[0]:
-        # The one-buffer tiles are worth their second loop only while every
-        # program has a CU to itself. Past that the single-loop form (every
-        # tile selects) shares a CU better: MI355X, 65 rows = 260 programs,
-        # 21.8 us against 28.4 us; at 25-60 rows it is the slower one,
-        # 18.0-18.6 us against 15.2-15.9 us. Either way the bytes out are the
-        # same.
-        if B * M * triton.cdiv(H, block_h) > _cu_count(q.device):
-            k_first = 0
+    # The one-buffer tiles pay for their second loop while every program
+    # has a CU to itself. Beyond that, a single selection loop is faster.
+    if block_h != _WIDE[0] and B * M * triton.cdiv(H, block_h) > _cu_count(q.device):
+        k_first = 0
     _sparse_attn_2buf_triton_kernel[(B * M, triton.cdiv(H, block_h))](
         q,
         kv,
