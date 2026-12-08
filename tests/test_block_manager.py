@@ -6,7 +6,7 @@ import sys
 from types import SimpleNamespace
 
 import pytest
-from conftest import MockConfig
+from conftest import MockConfig, _MockHFConfig
 
 from atom.model_engine import block_manager as bm_module
 from atom.model_engine import state_offload as so
@@ -960,6 +960,7 @@ _OFFLOAD_KVC = {
 def _bm_with_state_tier(monkeypatch, kv_transfer_config):
     cfg = MockConfig(
         enable_prefix_caching=True,
+        hf_config=_MockHFConfig(model_type="kimi_linear"),
         kv_transfer_config=kv_transfer_config,
         pool_entries={"state": 4},
         pool_entries_per_req={"state": 1},
@@ -1018,6 +1019,7 @@ def test_pipeline_parallelism_hosts_the_state_tier(monkeypatch):
     PP here left K3 under PP with no CPU state and so no joint LMCache hit."""
     cfg = MockConfig(
         enable_prefix_caching=True,
+        hf_config=_MockHFConfig(model_type="kimi_linear"),
         kv_transfer_config=_OFFLOAD_KVC,
         pool_entries={"state": 4},
         pool_entries_per_req={"state": 1},
@@ -1037,6 +1039,7 @@ def test_qwen_keeps_no_state_tier_under_pipeline_parallelism(monkeypatch):
     monkeypatch.setattr(offcfg, "select_offload_layout", lambda _config: "qwen")
     cfg = MockConfig(
         enable_prefix_caching=True,
+        hf_config=_MockHFConfig(model_type="kimi_linear"),
         kv_transfer_config=_OFFLOAD_KVC,
         pool_entries={"state": 4},
         pool_entries_per_req={"state": 1},
@@ -1073,6 +1076,7 @@ def test_the_index_cap_counts_images_not_slots(monkeypatch):
     spec = PagedStateCheckpointSpec(1 << 19, 3 << 19, "cap-test", image_bytes=1 << 20)
     cfg = MockConfig(
         enable_prefix_caching=True,
+        hf_config=_MockHFConfig(model_type="kimi_linear"),
         kv_transfer_config=_OFFLOAD_KVC,
         pool_entries={"state": 4},
         pool_entries_per_req={"state": 1},
@@ -1101,6 +1105,7 @@ def test_pp_stages_split_the_state_budget_by_image(monkeypatch):
     ).for_pipeline("pp2-joint:cap-test", 4, 3 << 20)
     cfg = MockConfig(
         enable_prefix_caching=True,
+        hf_config=_MockHFConfig(model_type="kimi_linear"),
         kv_transfer_config=_OFFLOAD_KVC,
         pool_entries={"state": 4},
         pool_entries_per_req={"state": 1},
@@ -1375,6 +1380,7 @@ class TestJointChunkProbeIsGated:
     def _bm(self, kv_transfer_config):
         cfg = MockConfig(
             enable_prefix_caching=True,
+            hf_config=_MockHFConfig(model_type="kimi_linear"),
             kv_transfer_config=kv_transfer_config,
             pool_entries={"state": 4},
             pool_entries_per_req={"state": 1},

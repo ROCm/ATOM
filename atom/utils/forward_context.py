@@ -670,6 +670,9 @@ class AttentionMetaData:
     # True for standard causal attention; False only for DSpark's bidirectional
     # draft block. The MLA asm decode kernel selects a different .co by this flag.
     causal: bool = True
+    # The MLA KV format's per-step metadata when it is not the FP8 pool's
+    # (`Nvfp4Step` under `--kv-cache-dtype nvfp4`).
+    kv_format_step: object | None = None
 
     state: AttnState = AttnState.PREFILL_NATIVE
     """One of `DECODE / PREFILL_NATIVE / PREFILL_PREFIX` — controls which

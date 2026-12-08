@@ -1501,6 +1501,7 @@ def _builder_runner(monkeypatch, world, cache_dtype, **hf_extra):
         max_model_len=16384,
         max_num_batched_tokens=16,
         kv_cache_dtype=cache_dtype,
+        mla_kv_format=None,
         index_cache_dtype="fp8",
         attn_prefill_chunk_size=0,
         speculative_config=None,
