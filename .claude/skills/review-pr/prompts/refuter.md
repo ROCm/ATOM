@@ -38,9 +38,11 @@ fails makes the whole ballot no vote.
 you actually refute it. If you cannot refute it, it is `SURVIVED`. For an open finding of
 the last round, `SURVIVED` keeps it open and `KILLED` closes it: re-check it at the head
 yourself; your `why` is what the card shows for one you close. If it is true but its
-severity is wrong (`red`, `warn`, `nit`, `pre-existing` — `red` needs a concrete input
-that triggers it, `pre-existing` is a defect already on main), add `"sev"` with the one
-you would give; the severity most voters give is the one posted. The findings come from
+severity is wrong (`red`, `warn`, `nit`, `pre-existing` on REVIEW.md's scale — `red`
+needs a concrete input that triggers it, Important is a defect or rule break this PR
+brings in, `pre-existing` is a defect already on main), add `"sev"` with the one you would
+give; the severity most voters give is the one posted. A `sev` above the finding's own
+counts only with `"sev_why"`, one line naming what makes it worse than its finder said. The findings come from
 several finders and may say the same thing twice: when one is the same defect as another
 in `union.jsonl`, or as an open finding in `prior.jsonl`, add `"duplicate_of": "<that
 id>"`: a survivor that restates an open finding keeps that finding open, and is not
@@ -53,7 +55,9 @@ posted twice. Decide that by reading both, not by their wording.
 Open each cited file:line and check it; look for a guard, call site, test or doc it did not see;
 use the already-merged implementation in `merge-target/` to judge whether it is a **pre-existing repo convention** rather than a defect of this PR;
 check the time order of the PR base vs the relevant commits — "the author got it wrong" and "the PR is stale" are two different things;
-confirm the trigger condition is actually reachable.
+confirm the trigger condition is actually reachable: write its call chain from an entry point
+the server runs, every subclass override on it checked (SKILL.md Step 1, "Reachability is a
+call chain").
 Read `{{PROJ}}/REVIEW.md` first: it is what ATOM's code owners call a failure, and it is the
 standard a finding is defended against. Attack the **Action** too: when the fix a finding
 asks for would break a sibling path, add default-path cost, or break REVIEW.md, vote on the

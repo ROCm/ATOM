@@ -59,7 +59,11 @@ case "\$1 \$2" in
   "api --paginate")
     case "\$3 \$4" in
       */comments*) : ;;
-      *) exit 1 ;;
+      # Every job at the head, in one call: a gpu job skipped (its workflow concluded
+      # success) and a unit job that failed.
+      "--slurp repos/x/y/commits/$HEAD/check-runs?per_page=100")
+        echo '[{"total_count":2,"check_runs":[{"name":"gpu tests","head_sha":"$HEAD","status":"completed","conclusion":"skipped"},{"name":"unit tests","head_sha":"$HEAD","status":"completed","conclusion":"failure"}]}]' ;;
+      *) echo "\$*" >> "$T/refused"; exit 1 ;;
     esac ;;
   "run list")
     case "\$*" in
@@ -102,6 +106,9 @@ check "a failed run's failed-step log is fetched" "$(cat "$W/ci/failed-11.log" 2
 check "a log gh could not fetch holds gh's error, not nothing" \
   "$(cat "$W/ci/failed-12.log" 2>/dev/null)" "HTTP 502: Bad Gateway"
 check "a green run has no log" "$([ -e "$W/ci/failed-13.log" ] && echo yes || echo no)" "no"
+check "every job at the head is fetched in one call: a skipped one reads as skipped" \
+  "$(grep -c '"conclusion":"skipped"' "$W/ci/check_runs.json" 2>/dev/null)" "1"
+check "the jobs are facts a seat copies" "$(grep -c ' ci/check_runs.json' "$W/artifacts.txt")" "1"
 check "a timed-out run's failed-step log is fetched" "$(cat "$W/ci/failed-14.log" 2>/dev/null)" "test  step  timed out"
 check "an expired log holds gh's 410 error" "$(cat "$W/ci/failed-15.log" 2>/dev/null)" \
   "failed to get run log: HTTP 410: Server Error (https://api.github.com/repos/x/y/actions/runs/15/logs)"
@@ -124,6 +131,10 @@ check "and leaves a finder's steps.json as it was" "$(cat "$W/finder-a/steps.jso
 touch -d '2 days ago' "$W/merge-target"
 # Its REVIEW_WORK is a bare relative name, and CDPATH names a directory holding one alike:
 # the run is the caller's directory, never the one CDPATH would find.
+# A review's merge target whose directory is already gone: the next fetch unlocks its
+# record (git's own prune then expires it) instead of leaving it locked for ever.
+g "$P" worktree add -q --lock --reason review-pr --detach "$T/gone" "$FORK"
+rm -rf "$T/gone"
 W2="$P/w2rel"; mkdir -p "$W2" "$T/decoy/w2rel"
 rc=0; (cd "$P" && PATH="$T/bin:$PATH" TMPDIR="$T/tmp" CDPATH="$T/decoy" REVIEW_WORK=w2rel \
   bash "$S/fetch.sh" 'x/y#1') > "$T/out3" 2>&1 || rc=$?
@@ -133,6 +144,9 @@ check "into the caller's relative REVIEW_WORK, with CDPATH set" \
 check "and removes the day-old review's merge target" \
   "$([ -e "$W/merge-target" ] && echo kept || echo removed)" "removed"
 check "and keeps its own" "$(git -C "$P" worktree list --porcelain | grep -c '^locked review-pr$')" "1"
+check "and unlocks the one whose directory is gone" \
+  "$(git -C "$P" worktree list --porcelain | grep -A3 "^worktree $T/gone\$" | grep -c '^locked')" "0"
+check "the run is marked as fetch.sh's" "$([ -f "$W2/review-pr.run" ] && echo yes || echo no)" "yes"
 git -C "$P" worktree remove --force --force "$W2/merge-target" > /dev/null 2>&1
 
 rm -rf "$T"

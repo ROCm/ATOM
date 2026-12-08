@@ -398,13 +398,23 @@ def mine(meta, rows):
     a round nor resets one; an edited body may be a card whose block was stripped, so
     it resets the round. A PENDING review is not submitted: nobody else sees it."""
     head = meta.get("headRefOid") or ""
+    return [
+        (review, block(review, meta))
+        for review in own_cards(rows)
+        if review["commit_id"] != head
+    ]
+
+
+def own_cards(rows):
+    """Every review of `rows` (oldest first) that is a card of this skill's by the
+    reviewer's login, at any head: mine()'s test of a card, the head aside."""
     if not rows:
         return []
     me = gh_login().casefold()
     out = []
     for review in rows:
         oid = review.get("commit_id")
-        if not isinstance(oid, str) or not oid or oid == head:
+        if not isinstance(oid, str) or not oid:
             continue
         if review.get("state") == "PENDING":
             continue
@@ -413,8 +423,17 @@ def mine(meta, rows):
             continue
         who = login_of(review.get("user"))
         if isinstance(who, str) and who.casefold() == me:
-            out.append((review, block(review, meta)))
+            out.append(review)
     return out
+
+
+def newest_card_at_head(meta, rows):
+    """The reviewer's newest card when it is at the PR's head, else None. A run then
+    would count its round again with no open finding carried (mine() reads no review
+    at the head), and its card would replace that one's open findings for good."""
+    cards = own_cards(rows)
+    head = meta.get("headRefOid") or ""
+    return cards[-1] if cards and cards[-1]["commit_id"] == head else None
 
 
 def round_of(meta, rows, root):
@@ -539,12 +558,23 @@ def record(work, root):
     meta = json.loads((work / "pr_meta.json").read_text(encoding="utf-8"))
     try:
         rows = reviews(work)
+        at_head = newest_card_at_head(meta, rows)
         info, delta = round_of(meta, rows, root), None
     except ScopeError as exc:
         # No round can be counted (no list of reviews, or no login to read it by): the
         # run stops here.
         print(f"Scope: unverified -- PR #{meta.get('number')}: {exc}", file=sys.stderr)
         return 3
+    if at_head is not None:
+        # The head this card reviewed has not moved: a second card would start its round
+        # over and drop the open findings it does not re-find. The run stops here.
+        print(
+            f"Scope: refused -- PR #{meta.get('number')}: your newest review-pr card "
+            f"({at_head.get('submitted_at')}) is at this head, "
+            f"{meta['headRefOid'][:12]}; review again once the PR moves, or edit that card",
+            file=sys.stderr,
+        )
+        return 4
     if info["round"] > 1 and not info.get("gone") and not info.get("reset"):
         try:
             source, head = attr_source(root, meta), meta["headRefOid"]

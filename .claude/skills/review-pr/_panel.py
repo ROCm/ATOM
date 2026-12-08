@@ -5,11 +5,12 @@
 
 A finder (one agent following SKILL.md, or the interactive reviewer) writes three JSON
 files. `card.json` is {"what": "...", "validation": "..."}: the Validation line, which
-names a run someone else made (CI at this head, the PR's numbers) or why there is none;
-nothing here runs one. `findings.jsonl` is one object a finding:
+names a run read (a CI job at this head) and the author's report of one (the PR's
+numbers, author-reported at the SHA they name), or why there is none; nothing here
+runs one. `findings.jsonl` is one object a finding:
 
     {"file": "atom/x.py", "side": "head", "line": 12, "sev": "warn", "class": "K3",
-     "problem": "...", "action": "**Author must** ...",
+     "problem": "...", "action": "Author must ...",
      "refutation": "what was opened to kill it, and what it said",
      "missed": true, "via": "atom/y.py"}
 
@@ -179,6 +180,9 @@ CARRY_END = " -->"
 # ARTIFACTS: the CI evidence a K5 finding quotes included -- copied, never linked, so no
 # seat can change what another reads), and the two trees -- never a finder's steps.json.
 ARTIFACTS = "artifacts.txt"
+# A run's mark: fetch.sh writes it into the directory it takes, before anything else and
+# never on ARTIFACTS, so no seat holds one (is_work).
+RUN_MARK = "review-pr.run"
 SEAT_TREES = ("head", "merge-target")
 # A seat's or a finder directory's name: each is shown in the Panel line as it is.
 NAME = re.compile(r"[A-Za-z0-9_-]+")
@@ -610,7 +614,17 @@ def finding_line(finding):
     out += f" {code(finding['action'])}"
     if finding.get("missed"):
         out += " (old code, missed in an earlier round)"
-    return out + f" [{code(finding['id'])}]"
+    return out + f" [{code(finding['id'])}]" + folded_lines(finding)
+
+
+def folded_lines(finding):
+    """Under a finding, each finding folded into it (a duplicate of it, or a repeat of
+    an open one) with its own problem: a fold keeps one defect off the card twice,
+    never what only the folded one said."""
+    return "".join(
+        f"\n  ↳ also {code(f['id'])}: {code(f['problem'])}"
+        for f in finding.get("folded", ())
+    )
 
 
 def unchecked(panel):
@@ -703,7 +717,7 @@ def still_line(prior):
     anchor = code(f"{where}:{line}" if type(line) is int else where)
     sev = SEVERITY.get(prior.get("sev"), SEVERITY["warn"])
     problem = code(short(str(prior.get("problem")), CARRY_PROBLEM))
-    return f"{sev} {anchor} {problem} [{code(str(prior['id']))}]"
+    return f"{sev} {anchor} {problem} [{code(str(prior['id']))}]" + folded_lines(prior)
 
 
 STILL_OPEN = "**Still open from an earlier round:**"
@@ -764,13 +778,19 @@ def prior_item(prior):
     return dict(keep, sev=sev, missed=False, prior=True)
 
 
-def finder_dirs(finders):
+def finder_dirs(finders, work):
     """The finder directories as paths; PanelError unless there is one or more, each a
-    NAME, no two the same directory or of the same name (the Panel line names each)."""
+    NAME and a directory directly in `work` (a finder is a run's: a directory elsewhere,
+    or a link out of the run, is none), no two the same directory or of the same name
+    (the Panel line names each)."""
     dirs = [pathlib.Path(f) for f in finders]
     names = [d.name for d in dirs]
     if not dirs or not all(map(plain_name, names)):
         raise PanelError(f"finder directory names {names!r} are not {NAME.pattern}")
+    run = pathlib.Path(work).resolve()
+    outside = [str(d) for d in dirs if d.resolve().parent != run]
+    if outside:
+        raise PanelError(f"finder directories {outside!r} are not directly in {work}")
     where = {d.resolve() for d in dirs}
     if len(set(names)) != len(names) or len(where) != len(dirs):
         raise PanelError(f"a finder directory is named twice in {finders!r}")
@@ -781,10 +801,10 @@ def collect(work, dirs, rnd):
     """(union rows, panel.json, the first finder's card) as `union` makes them from the
     finder directories: the one computation `union` writes and `gate` checks what it
     reads against. PanelError naming every finder it drops."""
-    dropped, rejected, rows, cards = [], {}, [], []
+    dropped, rejected, rows, cards, filed = [], {}, [], [], {}
     for k, finder in enumerate(dirs, 1):
         try:
-            card, _, found, bad = take_finder(work, finder, k, rnd)
+            card, steps, found, bad = take_finder(work, finder, k, rnd)
         except PanelError as exc:
             dropped.append(f"finder {finder.name} dropped: {exc}")
             continue
@@ -792,11 +812,20 @@ def collect(work, dirs, rnd):
         rows += found
         if bad:
             rejected[finder.name] = bad
+        # Each FILED rule by the finding it is filed under (its id is that line's), so
+        # the gate can say when that finding is killed and takes the rule's concern off.
+        ids = {f["id"] for f in found}
+        for r in rnd.rules:
+            n = steps["ledger"][r].get("finding")
+            fid = f"r{rnd.number}.{k}.{n}"
+            if ruled(steps["ledger"], r) == "FILED" and fid in ids:
+                filed.setdefault(fid, []).append(r)
     if dropped:
         raise PanelError("; ".join(dropped))
     rows += [prior_item(f) for f in rnd.prior.values()]
     distinct(rows, UNION)
-    return rows, {"finders": list(map(str, dirs)), "rejected": rejected}, cards[0]
+    panel = {"finders": list(map(str, dirs)), "rejected": rejected, "filed": filed}
+    return rows, panel, cards[0]
 
 
 def union(work, finders):
@@ -805,7 +834,7 @@ def union(work, finders):
     work = pathlib.Path(work)
     clear(work, UNION_OUT)
     try:
-        dirs, rnd = finder_dirs(finders), Round(work)
+        dirs, rnd = finder_dirs(finders, work), Round(work)
         rows, panel, _ = collect(work, dirs, rnd)
     except PanelError as exc:
         print(f"PANEL NOT RUN: {exc}")
@@ -821,21 +850,21 @@ def union(work, finders):
     return 0
 
 
-def check(finder):
-    """A finder's own self-check before it stops: what `union` would say of this one
-    finder directory (WORK is its parent), through the code union runs; writes nothing.
-    0 when union would take it with nothing rejected. The run's facts are read apart
-    from the finder's files: facts union cannot read are the run's to fix, not the
-    finder's, and are said so."""
-    finder = pathlib.Path(finder).absolute()
-    work = finder.parent
+def check(work, finder):
+    """A finder's own self-check before it stops: what `union <work>` would say of this
+    one finder directory, through the code union runs; writes nothing. 0 when union
+    would take it with nothing rejected. The run's facts are read apart from the
+    finder's files: facts union cannot read are the run's to fix, not the finder's, and
+    are said so."""
+    work = pathlib.Path(work)
     try:
         rnd = Round(work)
     except PanelError as exc:
         print(f"CHECK NOT RUN: the run's facts in {work} (not this finder's): {exc}")
         return 1
+    finder = pathlib.Path(finder)
     try:
-        (finder,) = finder_dirs([finder])
+        (finder,) = finder_dirs([finder], work)
         _, _, _, rejected = take_finder(work, finder, 1, rnd)
     except PanelError as exc:
         print(f"CHECK FAILED: finder {finder.name} dropped: {exc}")
@@ -867,7 +896,7 @@ def seat(work, name):
     work = pathlib.Path(work)
     if not plain_name(name):
         raise PanelError(f"seat name {name!r} is not {NAME.pattern}")
-    facts = [pathlib.PurePosixPath(UNION), *seat_facts(work)]
+    facts = [pathlib.PurePosixPath(n) for n in (UNION, ARTIFACTS)] + seat_facts(work)
     d = work / SEATS / name
     d.mkdir(parents=True, exist_ok=False)
     for f in facts:
@@ -916,6 +945,8 @@ def ballot_problem(row, ids):
         return "why is not one line of text"
     if sev is not None and (not isinstance(sev, str) or sev not in SEVERITY):
         return f"sev {sev!r} is not a severity"
+    if row.get("sev_why") is not None and not text(row["sev_why"]):
+        return "sev_why is not one line of text"
     if dup is not None and (not isinstance(dup, str) or dup not in ids):
         return f"duplicate_of {dup!r} is not another finding"
     return ""
@@ -929,8 +960,16 @@ def majority(values, quorum):
 
 def severity_of(finding, alive):
     """The severity most SURVIVED votes gave (a vote without one keeps the finder's);
-    a tie goes to the lower severity."""
-    count = collections.Counter(b.get("sev") or finding["sev"] for b in alive)
+    a tie goes to the lower severity. A vote raising it over the finder's counts only
+    with its reason (`sev_why`): a severity no one argued up stays where it was found.
+    """
+
+    def given(b):
+        sev = b.get("sev") or finding["sev"]
+        raised = RANK.index(sev) > RANK.index(finding["sev"])
+        return finding["sev"] if raised and not b.get("sev_why") else sev
+
+    count = collections.Counter(given(b) for b in alive)
     best = max(count.values())
     return min((s for s, n in count.items() if n == best), key=RANK.index)
 
@@ -1034,6 +1073,8 @@ def panel_notes(panel, rnd, rows, voted, sat, quorum, capped, still):
     line += f", {len(bad)} rejected, unchecked ({', '.join(bad)})" if bad else ""
     line += f"; {len(voted)} of {len(sat)} verifier seat(s) voted"
     line += f" ({', '.join(voted) or 'none'}), {quorum} needed"
+    if len(voted) == 1:
+        line += " (one reader: no severity was checked by a second)"
     line += (
         f"; {len(new)} found, {said['posted']} posted, {said['killed']} killed, "
         f"{said['held']} held back"
@@ -1058,6 +1099,32 @@ def panel_notes(panel, rnd, rows, voted, sat, quorum, capped, still):
             "patch it again."
         )
     return notes
+
+
+# Why a new finding is not on the card, by its outcome (decide); a fold is on it, under
+# the finding it folds into (folded_lines).
+OFF_CARD = {
+    "killed": "killed",
+    "held": "held back",
+    "dropped": "old code below Important",
+    "posted": f"over the cap of {MAX_NITS} Nits",
+}
+
+
+def filed_off_card(panel, rows, shown):
+    """A card line for each finding a rule was ruled FILED under (panel.json `filed`)
+    that the card does not show -- killed, held back, dropped, or cut by the Nit cap:
+    that rule's concern would otherwise leave the card unsaid."""
+    outcome = {f["id"]: out for f, out, _ in rows}
+    lines = []
+    for fid, rules in sorted(panel.get("filed", {}).items()):
+        out = outcome.get(fid)
+        if out in OFF_CARD and fid not in shown:
+            lines.append(
+                f"Filed under {code(fid)}, which is not on this card ({OFF_CARD[out]}): "
+                f"{', '.join(rules)} -- re-check that rule's concern on its own."
+            )
+    return lines
 
 
 def priors_after(rnd, rows):
@@ -1128,7 +1195,7 @@ def vote(work):
         raise PanelError(f"{PANEL} names no finder directories: {exc}") from exc
     if not (isinstance(finders, list) and all(isinstance(f, str) for f in finders)):
         raise PanelError(f"{PANEL}: finders is not a list of directories")
-    found, panel, card = collect(work, finder_dirs(finders), rnd)
+    found, panel, card = collect(work, finder_dirs(finders, work), rnd)
     made = jsonl_bytes(found)
     sat = seats(work)
     if said != json_bytes(panel):
@@ -1143,7 +1210,18 @@ def vote(work):
         void += bad
     quorum = len(sat) // 2 + 1
     rows, stands = decide(found, votes, quorum)
-    posted, capped = cap_nits([f for f, out, _ in rows if out == "posted"])
+    # Every fold -- a duplicate into a posted finding, a repeat into one still open --
+    # puts the folded one's own words under the finding it folds into (folded_lines).
+    folded = collections.defaultdict(list)
+    for f, out, _ in rows:
+        if out in ("duplicate", "repeat"):
+            folded[stands[f["id"]]].append({"id": f["id"], "problem": f["problem"]})
+
+    def with_folds(f):
+        return dict(f, folded=folded[f["id"]]) if folded[f["id"]] else f
+
+    candidates = [with_folds(f) for f, out, _ in rows if out == "posted"]
+    posted, capped = cap_nits(candidates)
     held = [f for f, out, _ in rows if out == "held"]
     decided = [
         {"id": f["id"], "outcome": o, "stands": stands[f["id"]], "votes": c}
@@ -1155,7 +1233,9 @@ def vote(work):
     )
     voted = [name for name in sat if votes.get(name)]
     still, closed = priors_after(rnd, rows)
+    still = [with_folds(f) for f in still]
     notes = panel_notes(panel, rnd, rows, voted, sat, quorum, capped, still)
+    notes += filed_off_card(panel, rows, {f["id"] for f in posted})
     carry = {
         "v": 1,
         "pr": rnd.meta.get("number"),
@@ -1204,40 +1284,33 @@ def skeleton(rnd):
 
 
 def is_work(path):
-    """Whether `path` is a run fetch.sh made: its first facts, scope.json and
-    pr_meta.json, are regular files in it."""
+    """Whether `path` is a run fetch.sh made: its RUN_MARK, written the moment fetch.sh
+    takes the directory and on no list a seat copies, is a regular file in it. Not its
+    facts: a run whose facts are gone or broken is still that run (its stale outputs are
+    cleared and the step refused as not run), and a seat holds copies of them."""
     if not path:
         return False
-    work = pathlib.Path(path)
-    return all(
-        (work / name).is_file() and not (work / name).is_symlink()
-        for name in (SCOPE, META)
-    )
+    mark = pathlib.Path(path) / RUN_MARK
+    return mark.is_file() and not mark.is_symlink()
 
 
 def main(argv):
     """union <work> <finder-dir>... | seat <work> <name>
-    | gate <work> | skeleton <work> <finder-dir> | check <finder-dir>."""
-    # `check` names a finder directory, its run being the parent; every other subcommand
-    # names the run.
-    work = (
-        str(pathlib.Path(argv[1]).absolute().parent)
-        if len(argv) == 2 and argv[0] == "check" and argv[1]
-        else (argv[1] if len(argv) >= 2 else "")
-    )
-    if len(argv) >= 2 and not is_work(work):
+    | gate <work> | skeleton <work> <finder-dir> | check <work> <finder-dir>."""
+    if len(argv) >= 2 and not is_work(argv[1]):
         # Refused before anything is cleared or written: every subcommand deletes or
         # writes in <work>, so it must be a run fetch.sh made (an empty one is the cwd).
         print(
-            f"{argv[0]} failed: <work> {work!r} is not a run fetch.sh made "
-            f"(no {SCOPE} and {META} in it)",
+            f"{argv[0]} failed: <work> {argv[1]!r} is not a run fetch.sh made "
+            f"(no {RUN_MARK} in it)",
             file=sys.stderr,
         )
         return 1
     try:
-        if len(argv) == 2 and argv[0] == "check":
-            return check(argv[1])
+        if len(argv) == 3 and argv[0] == "check":
+            return check(argv[1], argv[2])
         if len(argv) == 3 and argv[0] == "skeleton":
+            finder_dirs([argv[2]], argv[1])
             path = pathlib.Path(argv[2]) / STEPS
             if path.exists() or path.is_symlink():
                 # fetch.sh writes it once; a finder's filled one is never remade.

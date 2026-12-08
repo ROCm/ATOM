@@ -18,13 +18,20 @@ set -euo pipefail
 if [ -n "${REVIEW_WORK:-}" ]; then
   WORK="$REVIEW_WORK"
   [ -d "$WORK" ] || { echo "REVIEW_WORK=$WORK is not a directory" >&2; exit 1; }
-  [ -z "$(ls -A "$WORK")" ] || {
-    echo "REVIEW_WORK=$WORK is not empty: it is a run already fetched (SKILL.md Step 0)" >&2
+  # `--`: a name starting with `-` is a directory, not an option; a listing that fails
+  # stops the run rather than reading as empty.
+  entries=$(ls -A -- "$WORK") || exit 1
+  [ -z "$entries" ] || {
+    echo "REVIEW_WORK=$WORK is not empty: a run already fetched, or a fetch that failed" \
+      "part way -- make a new directory for a new run (SKILL.md Step 0)" >&2
     exit 1
   }
 else
   WORK=$(mktemp -d "${TMPDIR:-/tmp}/review-pr-XXXXXX")
 fi
+# This directory is a run's from here on (_panel.RUN_MARK, which _panel.py's every
+# subcommand requires and no seat copies), before anything else is written into it.
+: > "$WORK/review-pr.run"
 # The repository reviewed is the one this is run in; the skill's code is this script's
 # own checkout (a skill linked or installed elsewhere runs its own helpers, never the
 # reviewed checkout's), as render.sh and the Python helpers resolve themselves.
@@ -90,7 +97,7 @@ linked_issue > "$WORK/pr_issue.json" 2>/dev/null || true
 [ -s "$WORK/pr_issue.json" ] || rm -f "$WORK/pr_issue.json"
 
 # Prior reviewer comments (top-level), and below the inline ones: comments.txt, which
-# the finders read (a reader's seat holds no copy).
+# the finders read (and each reader's seat holds a copy of, as of every fact).
 python3 -c "
 import json,sys
 d = json.load(sys.stdin)
@@ -136,9 +143,13 @@ python3 "$SKILLS_ROOT/review-pr/_scope.py" record "$WORK" "$PROJECT_ROOT"
 # gh's own error, when it gives no log, is the log's text: `failed to get run log: HTTP
 # 410` (Gone) is a log GitHub no longer keeps, `failed to get run log: log not found`
 # (404) one it does not have, anything else a fetch that failed (SKILL.md Step 1).
+# A run's conclusion is the workflow's alone: one whose every job was skipped concludes
+# success. So every job at the head, from one paginated call, as GitHub gives them
+# (ci/check_runs.json: the check-runs pages, each job its name, head_sha, status and
+# conclusion), is what K5 reads; runs.json names each run's headSha too.
 mkdir -p "$WORK/ci"
 if gh run list --repo "$REPO" --commit "$HEAD_SHA" --limit 100 \
-     --json databaseId,workflowName,name,status,conclusion,url > "$WORK/ci/runs.json"; then
+     --json databaseId,headSha,workflowName,name,status,conclusion,url > "$WORK/ci/runs.json"; then
   python3 -c '
 import json, sys
 for run in json.load(open(sys.argv[1])):
@@ -150,6 +161,11 @@ else
   rm -f "$WORK/ci/runs.json"
   echo "note: the head's CI runs could not be listed; ci/ is empty" >&2
 fi
+gh api --paginate --slurp "repos/$REPO/commits/$HEAD_SHA/check-runs?per_page=100" \
+  > "$WORK/ci/check_runs.json" 2>/dev/null || {
+  rm -f "$WORK/ci/check_runs.json"
+  echo "note: the head's jobs could not be listed; no ci/check_runs.json" >&2
+}
 
 # Whether this PR needs runtime evidence at all, and what could carry it: validation.txt and
 # validation_requirement.json, from scope.json's files by _atom_triage.kind, the one classifier.
@@ -214,8 +230,14 @@ triage_artifacts
 # with the reason `review-pr` (below), so git's own record names them, wherever their
 # WORK was and however its path was spelled; no other worktree carries that lock.
 git -C "$PROJECT_ROOT" worktree list --porcelain -z 2>/dev/null \
-  | awk 'BEGIN { RS = "\0" } /^worktree / { w = substr($0, 10) }
-         $0 == "locked review-pr" { printf "%s%c", w, 0 }' \
+  | python3 -c '
+import sys
+# Each record is its NUL-ended lines, an empty one between records (git-worktree(1)).
+for rec in sys.stdin.buffer.read().split(b"\0\0"):
+    lines = rec.split(b"\0")
+    if b"locked review-pr" in lines and lines[0].startswith(b"worktree "):
+        sys.stdout.buffer.write(lines[0][len(b"worktree "):] + b"\0")
+' \
   | while IFS= read -r -d '' w; do
       # `if`, not an `&&` chain: a newer worktree must not end the loop non-zero (errexit).
       # One whose directory is gone is unlocked, so git's own prune expires its record.
@@ -250,5 +272,7 @@ echo "artifacts: pr.diff pr_meta.json reviews.jsonl review_comments.json \
 comments.txt how_to_confirm.txt scope.json prior.jsonl base_head.txt rules.txt rules.json rules_expanded.txt \
 applies.txt applies.json symbols.txt merge_target.txt validation_requirement.json validation.txt finder-a/steps.json finder-b/steps.json\
 $([ -f "$WORK/ci/runs.json" ] && printf ' ci/runs.json')\
+$([ -f "$WORK/ci/check_runs.json" ] && printf ' ci/check_runs.json')\
 $(for f in "$WORK"/ci/failed-*.log; do [ -e "$f" ] && printf ' ci/%s' "${f##*/}"; done)\
-$([ -s "$WORK/range_diff.txt" ] && printf ' range_diff.txt')" | tee "$WORK/artifacts.txt"
+$([ -s "$WORK/range_diff.txt" ] && printf ' range_diff.txt')\
+$([ -s "$WORK/pr_issue.json" ] && printf ' pr_issue.json')" | tee "$WORK/artifacts.txt"

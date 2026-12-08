@@ -549,6 +549,24 @@ def test_the_round_is_the_carried_blocks_plus_one_even_at_a_head_seen_before(pr)
     assert _scope.prior_open(meta, rows) == [{"id": "r2.1.1"}]
 
 
+def test_a_second_run_at_the_head_of_the_newest_card_is_refused(pr):
+    """The newest card is at the PR's head: a second run would count that round again
+    with no open finding carried, so record stops (4) and writes no scope.json. A card
+    at the head that is not the newest (the PR came back to it) is a new round."""
+    root, work = pr
+    meta = json.loads((work / "pr_meta.json").read_text(encoding="utf-8"))
+    head = meta["headRefOid"]
+    post(work, posted(head, ["r1.1.1"]))
+    assert _scope.record(work, root) == 4
+    assert not (work / _scope.RECORD).exists()
+    post(
+        work,
+        posted(head, ["r1.1.1"]),
+        posted("c" * 40, ["r2.1.1"], at="2026-12-02T00:00:00Z", rnd=2),
+    )
+    assert _scope.newest_card_at_head(meta, _scope.reviews(work)) is None
+
+
 @pytest.mark.parametrize("rnd", [0, -1, True, "2", None])
 def test_a_block_whose_round_is_not_a_round_is_no_block(pr, rnd):
     root, work = pr

@@ -282,7 +282,8 @@ A clean description is cheap to produce; when the diff changes code, run these.
 3. **Claims and numbers.** Does the code enforce what the description or a
    comment says? Trace the most impressive number to its output; a number you
    cannot trace is `[unverified]`.
-4. **Safety theater.** Is each new guard reachable, can it fire, does an
+4. **Safety theater.** Is each new guard reachable (its call chain from an entry point,
+   subclass overrides included), can it fire, does an
    `except: pass` swallow a real error?
 5. **Tests that cannot fail.** Reference twin of the kernel, loosened tolerance,
    self-comparison.

@@ -24,6 +24,7 @@ import sys
 
 SKILL = pathlib.Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(SKILL))
+import _panel
 import _scope
 
 GIT = dict(
@@ -97,6 +98,7 @@ def scoped_trees(top, base_tree, head_tree):
     top = pathlib.Path(top)
     root, work = top / "repo", top / "work"
     work.mkdir(parents=True)
+    (work / _panel.RUN_MARK).write_text("", encoding="utf-8")  # as fetch.sh takes WORK
     git(top, "init", "-q", str(root))
     base = commit(root, base_tree, "base")
     head = commit(root, head_tree, "head")

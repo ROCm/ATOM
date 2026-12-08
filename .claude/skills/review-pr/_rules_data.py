@@ -265,9 +265,13 @@ none, or a constant in every build, means the guard is dead or decided at load.
         "title": "The evidence is for this head, and a run read is told from one reported** ⚠️",
         "body": """\
 Read, do not run. The head's CI evidence is in `$WORK/ci/`, fetched before the review:
-`ci/runs.json` lists every run at the head (`workflowName`, `status`, `conclusion`, `url`),
-and `ci/failed-<id>.log` holds the end of each failed run's failed-step log. A run still in
-progress is no evidence either way: say so. An `action_required` run (awaiting a
+`ci/runs.json` lists every run at the head (`headSha`, `workflowName`, `status`,
+`conclusion`, `url`), `ci/check_runs.json` every job at the head with its own `head_sha`
+and conclusion, and
+`ci/failed-<id>.log` the end of each failed run's failed-step log. A run's conclusion is the
+workflow's: one whose every job was skipped concludes `success`, so read the job that would
+run the test; a skipped job, or a run whose `headSha` is not the head, is no evidence for
+this head. A run still in progress is no evidence either way: say so. An `action_required` run (awaiting a
 maintainer's approval) or a `startup_failure` run (it never started) has no log by
 design: report it as not run, naming its conclusion, never as a failed fetch. Only a
 `failure` or `timed_out` run whose log is missing or holds a gh error text is a failed
@@ -511,7 +515,7 @@ Real example (attr-missing): `getattr(self.args,'n_shared_experts',0)` silent ze
 When a PR introduces a new routing value to a multi-way dispatch — a new dtype, a new arch string, a new layout flag, a new `getattr` attribute key — every reachable dispatch branch must either (a) handle it explicitly, (b) fall through to a documented safe default, or (c) assert/warn before the wrong branch is reached. Silent fallback to an incorrect behavior is a bug.
 Severity: 🔴 if the wrong path produces incorrect output (wrong expert mapping, wrong kernel, wrong scale). ⚠️ if the wrong path is a safe-but-suboptimal default.
 Exception: an upstream assert/raise/isinstance check that prevents the bad value from reaching the branch → not B6. A runtime assert that fires for the dangerous combo → not B6.
-FP self-check: Is the uncovered branch actually reachable with the new value? Is there a caller contract preventing the bad combo?
+FP self-check: Is the uncovered branch actually reachable with the new value (its call chain, SKILL.md Step 1)? Is there a caller contract preventing the bad combo?
 Real examples: `getattr(self.args,'n_shared_experts',0)` silent zero fallback — shared expert slots silently dropped from mapping with no warning if attribute absent (ATOM#1548); `x_pad_to_multiple=256` kwarg added to fused AR+RMSNorm call before aiter PR merged — TypeError at dispatch for all callers (ATOM#841).
 → `🔴/⚠️ [new value/attribute] reaches [branch] which assumes [old behavior] — [what wrong thing happens] — add assert or explicit handling`
 
@@ -680,7 +684,7 @@ Real example (ATOM#1423): paged-SWA layout changed; bridge still used old layout
         "category": "E",
         "title": "New param with backward-compatible default is dead code** 📝",
         "body": """\
-New aiter param added with default that preserves old behavior: fix only activates when consumer passes non-default. Who updates the consumer?
+New aiter param added with default that preserves old behavior: fix only activates when consumer passes non-default. Who updates the consumer? A fix no caller's call chain activates is dead (SKILL.md Step 1, "Reachability is a call chain").
 Real example (aiter#3773): `max_seqlen=-1` — fix never activated until ATOM passed actual value.
 No ATOM-native instance found despite search — carried from aiter and labeled as such. Kept
 preventively in the same `plugin-bridge` family as E2, whose own ATOM evidence (#1423) shows
@@ -738,7 +742,13 @@ Trigger: a new `+` line adds to a dict/set (`.add(`, `.append(`, `.setdefault(`,
 Real example (ATOM#2146): yhl-amd: "Do not retain finished IDs for requests that never issued a save — this adds every completed request to `_finished_awaiting_save`, but an ID is removed only if it later appears in `finished_saving`. Short requests with no aligned chunk... remain in this set for the lifetime of the worker."
 Real example (ATOM#1316, `atom/distributed/kv_events.py`): yitingw1: replay ring buffer reuses `buffer_steps`, "adding a long-lived, count-based memory retention... retaining up to 10000 encoded payloads (including potentially large token_ids) for the lifetime of the publisher." Fixed with a dedicated, decoupled knob in `75792547`.
 Real example (ATOM#1881, `atom/plugin/sglang/attention_backend/attention_gdn.py`): zovonoir: per-shape caches "can grow unbounded over time as `bs` varies" — same defect class.
+A size bound is not a release. For an entry keyed by a request or sequence, ask whether the
+release path that already exists for it -- the request's finish and abort hooks, where its
+other per-request state is dropped -- drops this entry too; a cap that evicts the oldest
+keeps a finished request's entry until enough newer ones push it out, and an aborted one
+the same.
 → `⚠️ [tracking_structure] grows on every call but is only cleared on [narrower path] — bound it or evict unconditionally`
+→ `⚠️ [tracking_structure] is bounded by size, not released by the request's finish/abort hook ([hook]) — drop the entry there`
 
 ---
 

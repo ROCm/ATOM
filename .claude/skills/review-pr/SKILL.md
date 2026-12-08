@@ -46,13 +46,16 @@ family K (`_rules_data.py`) turns each of its lines into a place to look; CLAUDE
 works.
 
 `fetch.sh` writes the diff, `pr_meta.json` (title, body, reviews, comments, base, head),
-GitHub's file list, triage's artifacts, `rules.txt`, the prior and inline reviewer
+`pr_issue.json` (only when GitHub links an issue as closed by the PR: the failure it reports,
+which Step 6's root-cause question holds the fix against), GitHub's file list, triage's artifacts, `rules.txt`, the prior and inline reviewer
 comments (`comments.txt`), how to confirm a finding (`how_to_confirm.txt`) and the list of
 what it wrote (`artifacts.txt`) into `$WORK`. Read the diff, the
 PR body and every prior comment before proceeding. It fetches facts. Nothing in this review
-builds, runs a test or reruns CI: CI logs are evidence to read (K5), in `$WORK/ci/` (`ci/runs.json`, `ci/failed-<id>.log`).
+builds, runs a test or reruns CI: CI logs are evidence to read (K5), in `$WORK/ci/` (`ci/runs.json`, each run with its `headSha`; `ci/check_runs.json`, every job at the head with its `head_sha` and conclusion; `ci/failed-<id>.log`). A run's conclusion is its workflow's: a run whose every job was skipped concludes `success`. A job that was skipped, or a run whose `headSha` is not the head, is no evidence for this head.
 
 **Cross-file verification — before reporting any kernel/dispatch finding.** The diff shows changed lines, not the whole story. Grep the entire symbol family (`.cu` + `.cuh` + `.h`, or the whole module), not just files in the diff — sync/fence/atomics or the "other half" of a scatter often live in a header, and dispatch/else-branch completeness must be read in the full function, not the hunk. A "no synchronization" or "missing branch" finding based only on the diff is how false positives happen.
+
+**Reachability is a call chain.** "Reachable", "unreachable", "never fires" and "dead" are claims about a call chain: write the chain from an entry point the server runs to the line, and check every subclass that overrides a method on it (a subclass's own loop or step method can bypass the base's path entirely). A line reached only from a test is not reachable in production. Every rule that asks whether something is reachable asks this.
 
 **Classify every CI failure before blaming the PR.** A red check is not automatically the PR's fault:
 - Read the failed step/service (`ci/failed-<id>.log`, each log's end). An external `docs/readthedocs.com` build failing on a `.claude/`-only or code-only change is unrelated infra (those files do not feed the RTD sphinx docs) — do not treat it as a content failure (ATOM#1549).
@@ -78,7 +81,10 @@ holds the hidden block's marker (`<!-- review-pr:`) or was edited: one more than
 `round` in the newest of them carrying a valid hidden block (1 when none does). No other
 account's review, no pending one, and no unedited review of yours without the marker (a
 reply in a thread, a plain approval), is a round or resets one. The last round's open findings are in
-`prior.jsonl`, read from your newest review's block.
+`prior.jsonl`, read from your newest review's block. When your newest card is already at
+the PR's head, `fetch.sh` stops: a second card at the same head would count that round
+again and drop the open findings it does not re-find. Review again once the PR moves, or
+edit that card.
 - Round 1, a round whose last reviewed head is gone, or one whose newest card's block
   is corrupt or was edited (an edited review carries no block and is no round; the
   Scope line says so; review it at Deep): review the whole diff, and name each bug's class (K8) so
@@ -270,7 +276,7 @@ that is already long enough that "read all of it" is a hope rather than a guaran
 | Test only shows token_num ≤ 256 or only M=1? | AI default toy shapes |
 | Dispatch gate: are gated-off params asserted or silent? | Silent → B1 |
 | Unrelated files committed? | AI commit artifact → HK2 |
-| Root cause of bug fix explained? | "fix the issue" without mechanism → AI guess |
+| Root cause of bug fix explained, and does it account for the failure `pr_issue.json` reports? | "fix the issue" without mechanism → AI guess |
 | "Test Plan" / "Test Result" section left as template placeholder? | Untested PR, AI-generated description |
 | `sys.path.insert` or `sys.path.append` at module level? | Global state leak — use relative imports |
 | PR description footer says "🤖 Generated with Claude Code" or similar AI attribution? | Author may not understand the change — elevate review priority on dispatch logic and test coverage |
@@ -283,7 +289,7 @@ that is already long enough that "read all of it" is a hope rather than a guaran
    → `🔴/⚠️ [detail] differs between [twin A] and [twin B] — copy-paste left [side] unadapted`
 3. **Claim/comment ↔ code, and number provenance.** Does the code actually enforce the invariant the description or a comment asserts? Then take the single most impressive number in the PR and trace it to its source (script output / log line). A number or PR/issue citation you cannot trace is `[unverified]` — never repeat it as fact. (A "1.14x" attributed to aiter#4166 that the PR never claimed is exactly what this catches — verify, do not trust.)
    → `⚠️ [claim/comment] asserted but code does [X]; or [number] not traceable to any output — mark [unverified] and ask for the source`
-4. **Safety theater.** For each new `if`/`try`/`assert` guard: is it reachable, will it ever fire, does `except: pass` swallow a real error? AI adds defensive code that is unreachable or silently hides failures.
+4. **Safety theater.** For each new `if`/`try`/`assert` guard: is it reachable, will it ever fire, does `except: pass` swallow a real error? AI adds defensive code that is unreachable or silently hides failures. Write the guard's call chain (Step 1, "Reachability is a call chain").
    → `⚠️ guard on [line] is [unreachable / swallows errors] — remove it or make it actually enforce the invariant`
 5. **Test calibrated to pass, not to falsify.** Is the reference impl structurally a twin of the kernel (the same bug lives in both, so they always agree)? Is `atol`/`rtol` loosened with no justification? Does it assert against the kernel's own output? AI writes tests that pass rather than tests that could catch a regression.
    → `⚠️ test [name] cannot fail because [mirrored ref / loose tol / self-comparison] — replace with an independent oracle`
@@ -339,9 +345,10 @@ findings false until defended. When every finder has exited, `_panel.py union` m
 their findings and numbers them in `$WORK/union.jsonl`, beside the
 last round's open findings (`"prior": true`, as that round carried them), which the
 readers decide alike: SURVIVED keeps one open, KILLED closes it. For each
-reader, `_panel.py seat "$WORK" reader-<k>` makes its own directory (the union, the
-diff, the PR, the rules, `prior.jsonl`, `merge-target/`, `head/` and the CI evidence
-`ci/`, nothing of yours;
+reader, `_panel.py seat "$WORK" reader-<k>` makes its own directory (a copy of the union
+and of every fact the run fetched: the diff, the PR, the rules, `prior.jsonl`, the CI
+evidence `ci/`; and `merge-target/` and `head/`, links to the run's own trees, shared by
+every seat and read-only; nothing of yours;
 `head/` holds the PR's changed files at its head, and any other head file is read with
 `git show <headRefOid>:<path>`); spawn the
 readers at once, each given only `prompts/refuter.md` as `render.sh refuter <its seat>`
@@ -370,9 +377,11 @@ its impact), `action`, `refutation` (Step 7.6), and Step 1a's `missed` / `via`.
 Every text field is one line of at most 2000 characters. A refusal means a step did not
 happen: go back to it rather than reporting.
 
-**Before you stop, check your own directory:** `python3
-.claude/skills/review-pr/_panel.py check "$FINDER"` runs the checks `union` runs, on your
-directory alone, and writes nothing; fix what it names until it ends `0 rejected`. Never
+**Before you stop, check your own directory:** from the repository's top level (the
+script path is relative to it; `$WORK` and `$FINDER` are absolute), `python3
+.claude/skills/review-pr/_panel.py check "$WORK" "$FINDER"` runs the checks `union` runs,
+on your directory alone, and writes nothing; fix what it names until it ends `0 rejected`.
+`CHECK NOT RUN` names the run's facts, not your files: report it instead. Never
 run `union`, `seat` or `gate` yourself: they are the run's, and each clears what the
 stages after it wrote.
 
@@ -433,7 +442,7 @@ Review: [✅ LGTM — 0 Important, 0 Nit, nothing to fix | ⚠️ NEEDS WORK —
 
 Coverage: [rules.json's coverage verdict]
 Scope: [the scope gate's, with the round and the range it read]
-Validation: `[<the run you read> — <where: CI job and run id at this head> | author-reported, at <sha> — <the numbers and where the PR posts them> | N/A — no runtime surface changed | NOT RUN — <reason>]`
+Validation: `[<the run you read> — <where: CI job and run id at this head>[; author-reported, at <sha> — <the numbers and where the PR posts them>] | author-reported, at <sha> — <the numbers and where the PR posts them> | N/A — no runtime surface changed | NOT RUN — <reason>]`
 Panel: <f> finder(s)[ (`no PR file list, so no file-scope or backbone-entry check`)][, <r> rejected, unchecked (<finder>:<line or rule>, ...)]; <v> of <s> verifier seat(s) voted (<seats>), <q> needed; <n> found, <p> posted, <k> killed, <h> held back[, folded, restated, below-Important and over-the-Nit-cap counts][; <o> open from the last round: ... still open, ... closed, ... undecided (kept open)]
 [Round <N>: an Important finding is still open after <N-1> rounds -- reconsider the approach rather than patch it again.]
 
@@ -450,9 +459,12 @@ arguments, `<n>` the finding's line in that finder's `findings.jsonl`.
 
 **You run nothing: no build, no test, no benchmark.** The evidence is a run someone else
 made that you READ — a CI job at this head (K5) — or numbers the PR's author reports.
-Pick exactly one state, never blend them:
-- a run you read → `<the run> — <where>`: its log or job result is in front of you; not
-  a finding, not clearance either.
+Each line below is one state, never blended into another: a run you read and the author's
+numbers may both stand, and then both are named, the run first (`<the run> — <where>;
+author-reported, at <sha> — <...>`); neither ever stands in for the other.
+- a run you read → `<the run> — <where>`: its job result (`ci/check_runs.json`) or log is in
+  front of you; a run's conclusion alone, with no job read, is not a run you read. Not a
+  finding, not clearance either.
 - numbers the author reports from a run you did not see (the PR body, a comment) →
   `author-reported, at <sha> — <the numbers, where they are posted>`, `<sha>` the commit
   the author says they ran (`unstated` when they do not say): a claim, not a run you read,
@@ -469,7 +481,13 @@ Pick exactly one state, never blend them:
 Each finding must have **three parts**, the first two in `problem`, the third in `action`:
 1. **Problem** — what exactly is wrong, at `file`/`line` of the head (or the PR-body sentence); never a guess from a name
 2. **Impact** — what goes wrong at runtime if this is not fixed (wrong output / crash / OOM / perf regression)
-3. **Action** — end with a verb phrase: "**Author must** [do X]" or "**Reviewer should ask** [Y]" — no verb = incomplete finding, do not include. If the impact was reasoned about rather than observed, name the check from `how_to_confirm.txt` in WORK.
+3. **Action** — end with a verb phrase: "Author must [do X]" or "Reviewer should ask [Y]", in plain words (the card shows every field as code, where `**` stays two literal asterisks) — no verb = incomplete finding, do not include. If the impact was reasoned about rather than observed, name the check from `how_to_confirm.txt` in WORK.
+
+**Severity is REVIEW.md's scale.** `red` / `warn` (Important) only for a defect or a rule
+break this PR brings in -- a concrete input that makes it fire, for `red`; a missing test,
+a maintainability point or a worth-checking question is `nit` unless a REVIEW.md line
+names it a rule; a defect already on main is `pre-existing`. The panel ranks no finding
+above where its finder put it unless a reader gives the reason (`sev_why`).
 
 **Tag every finding [verified] or [inferred], and never ship a root cause you only inferred.**
 - `[verified]` — traced to the actual code/evidence chain.
@@ -483,10 +501,10 @@ change the verdict and the result that settles it; offer "or name the existing r
 A same-node A/B is one run, a third arm or extra metrics a matrix. Cost, not hedging: a real BLOCK still blocks.
 
 Examples of good findings:
-- `🔴 deepseek_v2.py:1245 changes torch.zeros → torch.empty, but the old comment explicitly says "trailing pad must be zero for asm reader" and the new comment claims "never read" — if padding IS read, every quantized token in the batch gets corrupted output silently. **Author must** cite the asm spec or a test proving padding is not read.`
-- `⚠️ PR claims 1.3–1.5x speedup but the benchmark starts after shuffle_weight() completes — users pay that cost on every cold start. **Author must** re-run with shuffle_weight included in the timing window and confirm the speedup holds.`
-- `⚠️ Chunked indexer logic is copy-pasted verbatim into deepseek_v2.py and deepseek_v4.py with only variable names changed — if v4's variable semantics differ, the formula silently produces wrong KV offsets for all v4 callers. **Author must** confirm correctness was verified independently under v4's variable layout.`
-- `📝 No corresponding ATOM consumer PR mentioned. **Reviewer should ask** who will pass emit_bf16=True to activate this path.`
+- `🔴 deepseek_v2.py:1245 changes torch.zeros → torch.empty, but the old comment explicitly says "trailing pad must be zero for asm reader" and the new comment claims "never read" — if padding IS read, every quantized token in the batch gets corrupted output silently. Author must cite the asm spec or a test proving padding is not read.`
+- `⚠️ PR claims 1.3–1.5x speedup but the benchmark starts after shuffle_weight() completes — users pay that cost on every cold start. Author must re-run with shuffle_weight included in the timing window and confirm the speedup holds.`
+- `⚠️ Chunked indexer logic is copy-pasted verbatim into deepseek_v2.py and deepseek_v4.py with only variable names changed — if v4's variable semantics differ, the formula silently produces wrong KV offsets for all v4 callers. Author must confirm correctness was verified independently under v4's variable layout.`
+- `📝 No corresponding ATOM consumer PR mentioned. Reviewer should ask who will pass emit_bf16=True to activate this path.`
 
 Examples of bad findings (too vague, missing action verb):
 - `⚠️ Missing perf numbers` — no impact, no action
