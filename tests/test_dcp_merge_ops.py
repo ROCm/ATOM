@@ -1633,7 +1633,10 @@ def test_builder_preallocates_a_fallback_set_for_decode_and_verify(
     monkeypatch.setattr(cls, "_concat_prefill_scored", lambda self: False)
     monkeypatch.setattr(cls, "_publishes_decode_index_rows", lambda self: False)
     monkeypatch.setattr(cls, "_resolve_dcp_sparse_prefill_mode", lambda s, d: None)
-    cfg = SimpleNamespace(
+    from conftest import atom_config_double
+
+    # Every Config field __init__ may read, at its real default.
+    cfg = atom_config_double(
         hf_config=SimpleNamespace(
             num_attention_heads=96,
             index_topk=2048,
