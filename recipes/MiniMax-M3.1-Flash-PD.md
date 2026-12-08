@@ -12,7 +12,7 @@ Mooncake P/D connector, P keeps a Mooncake Store offload tier whose owners run
 on both nodes, and the atomesh router routes with `cache_aware`. It is tuned
 for the AgentX agentic trace at concurrency 240. For MiniMax-M3 1P1D and 2P1D
 see [mesh/MiniMax-M3.md](mesh/MiniMax-M3.md); for single-instance M3.1 see
-[MiniMax-M3.md](MiniMax-M3.1-Flash.md).
+[MiniMax-M3.1-Flash.md](MiniMax-M3.1-Flash.md).
 
 | Instance | Node | GPUs | Parallelism | Port | Mooncake handshake |
 |---|---|---|---|---|---|
