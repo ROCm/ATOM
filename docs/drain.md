@@ -65,9 +65,10 @@ in `DRAIN_EXCLUSIVE_UTILITY_CMDS` (`pause_generation(mode="keep")`, `weights_sto
   before, so they finish; an aborted request is reclaimed as always. Aborts, shutdown, metrics and the DP load
   accounting see a held request as a waiting one. Under data parallelism the engines keep stepping together (an engine
   with nothing to run takes dummy forwards while a peer still finishes), so no group-wide state is needed.
-- **KV connector (P/D, offload).** A request whose remote-KV receive is in flight is already admitted (its blocks are
-  allocated and the transfer writes into them), so the drain lets the receive land; a request whose receive has landed
-  (or failed) has produced no token and is held like any other: neither the admission pass, the mixed-decode promotion
-  nor page-pressure preemption starts it until the scope exits.
+- **KV connector (P/D, offload).** A request whose remote-KV receive or tier load is already in flight finishes and
+  settles; a waiting request that has not started is held by `_held_back`: neither the admission pass, early-load
+  prefetch (`_early_load_candidate`), mixed-decode promotion nor remote-KV page-pressure preemption starts it until the
+  scope exits. Under offload page pressure, a held request whose tier load has already landed (`settled`) can still have
+  its KV blocks reclaimed without starting it, so running decodes do not livelock.
 - **Caller**: the recapture of the recipe switch (`LLMEngine.recapture`, ROCm/ATOM#4080, which depends on this PR) runs
   its capture inside `with core_mgr.drained(timeout):`. Nothing in this PR calls it.

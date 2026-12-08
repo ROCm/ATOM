@@ -4880,7 +4880,7 @@ class Scheduler:
         will not carry has to be settled here rather than left to the
         reconciler's full timeout -- the units are already held.
         """
-        if self.admission_closed or self.kv_connector is None:
+        if self.kv_connector is None:
             return
         take = getattr(getattr(self, "block_manager", None), "take_state_stores", None)
         if take is None:
@@ -4921,7 +4921,7 @@ class Scheduler:
         once per pass and a load handed over twice would write the same entry
         into a group the first transfer is already filling.
         """
-        if self.admission_closed or self.kv_connector is None:
+        if self.kv_connector is None:
             return
         # Guarded like the `_settle_state_load` / `_publish_state_stores`
         # siblings: a scheduler built without a block manager (the connector
@@ -4990,7 +4990,11 @@ class Scheduler:
         A request that fails one for good is remembered (`settled`) so the next
         ticks do not look at it again.
         """
-        if seq.status != SequenceStatus.WAITING or seq.id in state.settled:
+        if (
+            seq.status != SequenceStatus.WAITING
+            or seq.id in state.settled
+            or self._held_back(seq)
+        ):
             return False
         retry = state.retry_at.get(seq.id)
         if retry is not None and state.tick < retry:

@@ -2309,20 +2309,23 @@ class CoreManager:
         self, cmd: str, *, _dispatch_token=None, _ranks=None, **kwargs
     ):
         self._refuse_unowned_weight_sync_cmd(cmd, _dispatch_token)
-        if kwargs.get("dp_sync"):
-            req_id = kwargs.get("request_id")
-            deadline = kwargs.get("deadline")
-            valid = isinstance(req_id, str) and isinstance(deadline, (int, float))
-            if valid:
-                try:
-                    int(req_id[:15], 16)
-                except ValueError:
-                    valid = False
-            if not valid:
-                raise ValueError(
-                    f"{cmd!r} with dp_sync goes through broadcast_utility_command_sync "
-                    "(it names the command and bounds it, one at a time)"
-                )
+        if (
+            kwargs.get("dp_sync")
+            and _dispatch_token is not self._weight_sync_dispatch_token
+        ):
+            raise ValueError(
+                f"{cmd!r} with dp_sync goes through broadcast_utility_command_sync "
+                "(it names the command and bounds it, one at a time)"
+            )
+        if (
+            cmd in (PAUSE_GENERATION_CMD, RESUME_GENERATION_CMD)
+            and kwargs.get("mode") == "drain"
+            and _dispatch_token is not self._weight_sync_dispatch_token
+        ):
+            raise ValueError(
+                f"{self.label}: {cmd}(mode='drain') is only used "
+                f"through CoreManager.drained()"
+            )
         payload = {"cmd": cmd, **kwargs}
         # Serialize once and reuse for all ranks (optimization: avoid repeated pickle.dumps)
         serialized_payload = pickle.dumps((EngineCoreRequestType.UTILITY, payload))
