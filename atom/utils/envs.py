@@ -947,6 +947,18 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "ATOM_KIMI_KDA_ONORM_FUSION": lambda: (
         os.getenv("ATOM_KIMI_KDA_ONORM_FUSION", "0") == "1"
     ),
+    # Kimi-K3 MLA layers (KimiFullAttention): g_proj reads the same quantized
+    # input as fused_qkv_a_proj, so both run as one FP8 GEMM over their weights
+    # concatenated by rows at load time (memory unchanged), for steps of at
+    # most ATOM_KIMI_MLA_GPROJ_MERGE_MAX_TOKENS rows; the gate is a view of its
+    # output. Needs both in one per-1x128 FP8 scheme on preshuffled weights.
+    # Default off.
+    "ATOM_KIMI_MLA_GPROJ_MERGE": lambda: (
+        os.getenv("ATOM_KIMI_MLA_GPROJ_MERGE", "0") == "1"
+    ),
+    "ATOM_KIMI_MLA_GPROJ_MERGE_MAX_TOKENS": lambda: int(
+        os.getenv("ATOM_KIMI_MLA_GPROJ_MERGE_MAX_TOKENS", "1024")
+    ),
     # Kimi-K3 gfx1250 mono: all-reduce K2's routed and shared partials, and
     # o_proj's output, inside kernels over the TP group's torch.symm_mem
     # buffers (the transport aiter's custom all-reduce maps across trays)
