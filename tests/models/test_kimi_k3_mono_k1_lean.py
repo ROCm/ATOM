@@ -25,7 +25,8 @@ from atom.mono.runtime.compile import compile_kernels
 BLOCKS = [(b, -1) for b in range(1, 9)] + [(b, b) for b in range(1, 8)]
 
 
-def _scratch(rows, w8, nblocks, write_idx, tmp_path, monkeypatch):
+def _scratch(rows, w8, nblocks, write_idx, pool, tmp_path, monkeypatch):
+    state16, replay_cap = pool
     monkeypatch.setenv("ARCH", "gfx950")
     monkeypatch.setenv("FLYDSL_RUNTIME_CACHE_DIR", str(tmp_path))
     key = k1.KdaPreBuild(
@@ -35,10 +36,10 @@ def _scratch(rows, w8, nblocks, write_idx, tmp_path, monkeypatch):
         write_idx=write_idx,
         delta=True,
         state_len=k1.CONV_W - 1 + 7,
-        state16=True,
+        state16=state16,
         w8=w8,
-        replay_cap=24,
-        replay_window=5,
+        replay_cap=replay_cap,
+        replay_window=5 if replay_cap else 0,
         **gemv_staging(rows, 5, w8),
     )
     launcher = k1.build(key)
@@ -47,17 +48,25 @@ def _scratch(rows, w8, nblocks, write_idx, tmp_path, monkeypatch):
     return r["scratch"], r["vgpr_spill"]
 
 
+# (fp16 state pool, ReplaySSM cap): the served config, and the default one
+POOLS = [(True, 24), (False, 0)]
+
+
+@pytest.mark.parametrize("pool", POOLS)
 @pytest.mark.parametrize("blocks", [(8, -1), (7, 7)])
 @pytest.mark.parametrize("w8", [False, True])
 @pytest.mark.parametrize("rows", range(5, 61, 5))
-def test_k4_widths_compile_without_scratch(rows, w8, blocks, tmp_path, monkeypatch):
-    assert _scratch(rows, w8, *blocks, tmp_path, monkeypatch) == (0, 0)
+def test_k4_widths_compile_without_scratch(
+    rows, w8, blocks, pool, tmp_path, monkeypatch
+):
+    assert _scratch(rows, w8, *blocks, pool, tmp_path, monkeypatch) == (0, 0)
 
 
+@pytest.mark.parametrize("pool", POOLS)
 @pytest.mark.parametrize("blocks", BLOCKS)
 @pytest.mark.parametrize("rows", sorted({r for r, _, _ in LEAN_STAGING}))
 def test_lean_shapes_compile_without_scratch_at_every_block_count(
-    rows, blocks, tmp_path, monkeypatch
+    rows, blocks, pool, tmp_path, monkeypatch
 ):
     assert (rows, 5, False) in LEAN_STAGING
-    assert _scratch(rows, False, *blocks, tmp_path, monkeypatch) == (0, 0)
+    assert _scratch(rows, False, *blocks, pool, tmp_path, monkeypatch) == (0, 0)
