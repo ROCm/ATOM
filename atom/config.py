@@ -4215,6 +4215,15 @@ class Config:
                 bool(envs.ATOM_KIMI_KDA_ONORM_FUSION),
             )
         )
+        # The MLA's merged q_a / kv_a + g_proj GEMM replaces two GEMMs (and its
+        # row cap picks the graphs that take it).
+        factors.append(
+            (
+                "kimi_mla_gproj_merge",
+                bool(envs.ATOM_KIMI_MLA_GPROJ_MERGE),
+                envs.ATOM_KIMI_MLA_GPROJ_MERGE_MAX_TOKENS,
+            )
+        )
         # The sparse-attention indexer bakes max_model_len and max_num_seqs into
         # the graph as constants, so a cache built for a smaller max_model_len
         # faults on the first decode past the old width.
