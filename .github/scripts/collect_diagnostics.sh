@@ -4,10 +4,12 @@
 # Copyright (c) 2026 ATOM Project Contributors
 #
 # collect_diagnostics.sh <port> <out_dir> <tag>
-# For catalog cases with output_length_check, after lm_eval with the server
-# still up: the host fingerprint (which machine, virtualized or not, driver and
-# firmware) and every rank's state checksums (POST /debug/state_checksum, served
-# because the launch set ATOM_DIAG_DIR). Reporting only; never fails the job.
+# For catalog cases with output_length_check, run once as pre_eval (server up,
+# before any request) and once as post_eval (after lm_eval): the host
+# fingerprint (which machine, virtualized or not, driver and firmware) and
+# every rank's state checksums (POST /debug/state_checksum, served because the
+# launch set ATOM_DIAG_DIR). post_eval also reports which ranks' param digests
+# moved since pre_eval. Reporting only; never fails the job.
 set -uo pipefail
 PORT=${1:-8000}
 OUT=${2:-accuracy_test_results/diag}
@@ -45,13 +47,30 @@ elif [ "$CODE" != "200" ]; then
   echo "state_checksum: request failed (HTTP $CODE) $(head -c 300 "$REPLY" 2>/dev/null)"
   exit 0
 fi
-python3 - "$REPLY" <<'PY'
-import json, sys
+python3 - "$REPLY" "$OUT/state_checksum_pre_eval.json" "$TAG" <<'PY'
+import json, os, sys
+
+def digests(path):
+    out = {}
+    for r in json.load(open(path)):
+        v = r.get("value") or {}
+        out[r.get("rank_name") or f"tp{r['tp_rank']}"] = v.get("param_digest")
+    return out
+
 replies = json.load(open(sys.argv[1]))
 for r in replies:
     v = r.get("value") or {}
     name = r.get("rank_name") or f"tp{r['tp_rank']}"
     print(f"state_checksum {name}: ok={r['ok']} tensors={v.get('tensors')} "
           f"param_digest={v.get('param_digest')} {v.get('seconds')}s {r.get('error') or ''}")
+
+pre_path, tag = sys.argv[2], sys.argv[3]
+if tag != "pre_eval" and os.path.exists(pre_path):
+    pre, now = digests(pre_path), digests(sys.argv[1])
+    moved = sorted(k for k in now if pre.get(k) != now[k])
+    if moved:
+        print(f"state_checksum: param digest moved since pre_eval on {', '.join(moved)}")
+    else:
+        print("state_checksum: param digests unchanged since pre_eval")
 PY
 exit 0

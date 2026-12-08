@@ -122,6 +122,13 @@ if [ "$TYPE" == "launch" ]; then
       exit 1
   fi
 
+  # Checksum the weights as loaded, before any request runs, so post_eval can
+  # tell a bad load (pre_eval already off) from a write during the run.
+  if [ -n "${ATOM_DIAG_DIR:-}" ]; then
+    bash .github/scripts/collect_diagnostics.sh "$ATOM_SERVER_PORT" \
+      accuracy_test_results/diag pre_eval || true
+  fi
+
   # Phase 2: Warmup - send a real completion request to ensure model is fully ready
   # (CUDA graph capture, JIT compilation, etc. may still be in progress after /health returns OK)
   echo "========== Warming up ATOM server =========="
