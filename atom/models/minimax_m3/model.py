@@ -553,13 +553,15 @@ class MiniMaxM3MoE(nn.Module):
         # (`post_load`).
         self.reduce_adds_shared = False
         # ATOM_MINIMAX_M3_EP_TAIL_NORM: set by the model when the next layer's input
-        # norm can take this layer's EP combine tail (`_defer_ep_tail_now`)
+        # norm can take this layer's EP combine tail (`_defer_ep_tail_now`), and the
+        # fewest rows it defers at (None: the kernel module's TAIL_NORM_MIN_ROWS)
         self._ep_tail_next = False
         # ... and the pair itself (weak: the model owns the layers), and the name
         # `minimax_m3_moe_ep_tail` finds this block under (`_bind_ep_tail_norm`)
         self._ep_tail_owner = None
         self._ep_tail_nxt = None
         self._ep_tail_name: str | None = None
+        self._ep_tail_min_rows: int | None = None
 
     def process_weights_after_loading(self) -> None:
         """TP MegaMoE's copy of the shared expert. The loader processes a
@@ -802,9 +804,10 @@ class MiniMaxM3MoE(nn.Module):
     def _defer_ep_tail_now(self, hidden_states: torch.Tensor) -> bool:
         """Whether this call's EP combine tail may run in the next layer's input norm
         (ATOM_MINIMAX_M3_EP_TAIL_NORM): that norm is the output's only reader -- a
-        decode-sized call of at least TAIL_NORM_MIN_ROWS rows (fewer run faster as the
-        plain tail + norm), a next layer that takes it, no hook on this layer (a DSpark
-        tap reads the layer's output) or on the next one, no global module hook."""
+        decode-sized call of at least TAIL_NORM_MIN_ROWS rows (fewer ran faster as the
+        plain tail + norm on DP4 / EP4; ATOM_MINIMAX_M3_EP_TAIL_NORM_MIN_ROWS moves the
+        bound), a next layer that takes it, no hook on this layer (a DSpark tap reads
+        the layer's output) or on the next one, no global module hook."""
         if not getattr(self, "_ep_tail_next", False):
             return False
         from torch.nn.modules import module as _nn_module
@@ -814,7 +817,8 @@ class MiniMaxM3MoE(nn.Module):
             TAIL_NORM_MIN_ROWS,
         )
 
-        if not TAIL_NORM_MIN_ROWS <= hidden_states.shape[0] <= TAIL_MAX_TOKENS:
+        min_rows = getattr(self, "_ep_tail_min_rows", None) or TAIL_NORM_MIN_ROWS
+        if not min_rows <= hidden_states.shape[0] <= TAIL_MAX_TOKENS:
             return False
         if _nn_module._global_forward_hooks or _nn_module._global_forward_pre_hooks:
             return False
@@ -1755,6 +1759,12 @@ class MiniMaxM3Model(nn.Module):
             and get_tensor_model_parallel_world_size() == 1
         ):
             return
+        from atom.models.minimax_m3.mono.gfx1250.ep_combine_tail import (
+            TAIL_NORM_MIN_ROWS,
+        )
+
+        # read once: the per-call check runs on every MoE layer of an eager step
+        min_rows = envs.ATOM_MINIMAX_M3_EP_TAIL_NORM_MIN_ROWS
         pairs = 0
         for idx in range(self.start_layer, self.end_layer - 1):
             layer, nxt = self.layers[idx], self.layers[idx + 1]
@@ -1787,11 +1797,13 @@ class MiniMaxM3Model(nn.Module):
             )
             context[moe._ep_tail_name] = moe
             moe._ep_tail_next = True
+            moe._ep_tail_min_rows = min_rows
             nxt._ep_tail_norm = True
             pairs += 1
         logger.info(
             f"MiniMax-M3: {pairs} EP MoE layer(s) hand their combine tail to the next "
-            "layer's input norm (ATOM_MINIMAX_M3_EP_TAIL_NORM)"
+            "layer's input norm (ATOM_MINIMAX_M3_EP_TAIL_NORM) on steps of at least "
+            f"{min_rows or TAIL_NORM_MIN_ROWS} rows",
         )
 
     def post_load(self) -> None:
