@@ -40,6 +40,7 @@ from atom.model_ops.layernorm import (
     fused_allreduce_gemma_rms_norm_mxfp8_served,
     fused_allreduce_gemma_rms_norm_mxfp8_supported,
     fused_allreduce_gemma_rms_norm_quant,
+    fused_ar_mxfp8_shuffled_served,
 )
 from atom.model_ops.linear import (
     MergedColumnParallelLinear,
@@ -974,6 +975,7 @@ class MiniMaxM3SparseAttention(nn.Module):
         # projection + norm / RoPE / NVFP4 inserts as aiter's fused chain. Set up after
         # load (`post_load`); `qkv_chain` stays False wherever that never runs.
         self.qkv_chain = False
+        self.qkv_chain_shuffled_input = False
         # Attention -> o_proj MXFP8 hand-off (`_attn_qout`), decided in `post_load`:
         # outside the traced forward, whose aiter probes would break the graph.
         self.attn_qout = False
@@ -1037,6 +1039,8 @@ class MiniMaxM3SparseAttention(nn.Module):
         # the linear as a plain attribute too: a step that does not take the chain
         # skips nn.Module.__getattr__ (a submodule lookup) on its way to it
         self._qkv_linear = self.qkv_proj.__call__
+        # the input AR + RMSNorm can write the chain's activation preshuffled (aiter opt-in)
+        self.qkv_chain_shuffled_input = fused_ar_mxfp8_shuffled_served()
         self.qkv_chain = True
         self.project_qkv = self.qkv_front
 
@@ -1052,8 +1056,26 @@ class MiniMaxM3SparseAttention(nn.Module):
     def resume_weight_memory(self) -> None:
         """Nothing to restore: the parameters are placeholders until a load."""
 
+    def takes_shuffled_input(self, m: int) -> bool:
+        """Whether this forward's ``m``-row MXFP8 input AR + RMSNorm writes the
+        chain's activation preshuffled (`fused_ar_mxfp8_shuffled_served`; the
+        chain reads it ~1.6 us faster at 64 rows than the row-major codes): an
+        eager step that takes the chain (`qkv_front`), at the rows its
+        one-launch tier serves. Asked by the decoder layer before the AR."""
+        return (
+            self.qkv_chain
+            and self.qkv_chain_shuffled_input
+            and m <= 64
+            and not torch.compiler.is_compiling()
+            and self._takes_chain(m)
+        )
+
     def qkv_front(
-        self, hidden_states: torch.Tensor, x_scale: torch.Tensor | None = None
+        self,
+        hidden_states: torch.Tensor,
+        x_scale: torch.Tensor | None = None,
+        rows: int | None = None,
+        layout: str = "row",
     ) -> torch.Tensor:
         """The qkv projection of a chain layer (`project_qkv`). Eagerly, on a step
         whose sparse metadata allows the chain and whose rows aiter serves
@@ -1063,7 +1085,18 @@ class MiniMaxM3SparseAttention(nn.Module):
         AR + RMSNorm's MXFP8: row-major E4M3 codes and 1x32 E8M0 scales, the
         bytes `quant_activation` writes) is parked as it is. In compiled code
         (traced once, it serves every step: it holds no chain), or on any other
-        step: the qkv linear."""
+        step: the qkv linear. ``layout="shuffled"`` (`takes_shuffled_input`
+        said yes for ``rows``): the pre-quantized input is the preshuffled
+        operand, its rows padded."""
+        if layout != "row":
+            m = rows
+            codes, scales = hidden_states, x_scale
+            self.attn.impl.park_qkv_chain_codes(
+                QkvChainCodes(
+                    codes, scales, self.qkv_proj.weight, self.qkv_chain_scale, layout
+                )
+            )
+            return hidden_states.new_empty((m, self.qkv_width), dtype=torch.bfloat16)
         if not torch.compiler.is_compiling():
             m = hidden_states.shape[0]
             if self._takes_chain(m):
@@ -1086,11 +1119,21 @@ class MiniMaxM3SparseAttention(nn.Module):
         positions: torch.Tensor,
         hidden_states: torch.Tensor,
         hidden_states_scale: torch.Tensor | None = None,
+        hidden_states_layout: str = "row",
     ) -> torch.Tensor:
         # Keep index Q/K packed with main QKV. Layers that reuse cached top-k skip
         # the indexer norm/rope/top-k path, but still compute the packed GEMM.
-        # `project_qkv`: the qkv linear, or `qkv_front` on a chain layer (post_load).
-        qkv = self.project_qkv(hidden_states, x_scale=hidden_states_scale)
+        # `project_qkv`: the qkv linear, or `qkv_front` on a chain layer (post_load);
+        # a preshuffled input (`takes_shuffled_input`) goes to the chain.
+        if hidden_states_layout != "row":
+            qkv = self.qkv_front(
+                hidden_states,
+                hidden_states_scale,
+                rows=positions.shape[-1],
+                layout=hidden_states_layout,
+            )
+        else:
+            qkv = self.project_qkv(hidden_states, x_scale=hidden_states_scale)
         attn_output = self.attend(positions, qkv)
         if isinstance(attn_output, tuple):
             return self.o_proj(*attn_output)
@@ -1327,6 +1370,7 @@ class MiniMaxM3DecoderLayer(nn.Module):
         if self.tp1:
             return self._forward_tp1(positions, hidden_states, residual, capture_aux)
         hidden_states_scale = None
+        hidden_states_layout = "row"
         input_ar_quant = _fused_ar_rms_quant(
             self.self_attn.qkv_proj, self.input_ar_mxfp8
         )
@@ -1347,6 +1391,13 @@ class MiniMaxM3DecoderLayer(nn.Module):
                 hidden_states, residual, self.prev_tp_small_block[0].layer_name
             )
         elif input_ar_quant is not None:
+            # the chain's activation preshuffled by the AR itself where it can
+            shuffle = (
+                input_ar_quant == _MXFP8_QUANT
+                and not self.input_reduced
+                and getattr(self.self_attn, "qkv_chain", False)
+                and self.self_attn.takes_shuffled_input(hidden_states.shape[0])
+            )
             hidden_states, hidden_states_scale, residual = (
                 fused_allreduce_gemma_rms_norm_quant(
                     hidden_states,
@@ -1354,8 +1405,11 @@ class MiniMaxM3DecoderLayer(nn.Module):
                     self.input_layernorm,
                     *input_ar_quant,
                     reduced=self.input_reduced,
+                    shuffle=shuffle,
                 )
             )
+            if shuffle:
+                hidden_states_layout = "shuffled"
         elif self.prev_tp_small_block is not None:
             # After a TP MegaMoE block whose decode-size steps are TP-partial:
             # the same add + norm, its all-reduce decided per step.
@@ -1380,6 +1434,12 @@ class MiniMaxM3DecoderLayer(nn.Module):
             positions=positions,
             hidden_states=hidden_states,
             hidden_states_scale=hidden_states_scale,
+            # only on a shuffled input: the dense attention takes no layout
+            **(
+                {"hidden_states_layout": hidden_states_layout}
+                if hidden_states_layout != "row"
+                else {}
+            ),
         )
         ffn = self.block_sparse_moe if self.is_moe_layer else self.mlp
         if post_attention_ar_quant is not None:
