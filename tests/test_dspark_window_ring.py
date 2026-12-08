@@ -15,8 +15,10 @@ request's. The read itself (aiter `unified_attention` over the ring's pages)
 and the cache store need a GPU.
 """
 
+import sys
 import types
 
+import dspark_ring_reference as ring_ref
 import numpy as np
 import pytest
 from conftest import gpu_stack_import
@@ -272,7 +274,9 @@ class _Sim:
         anchors_t = torch.tensor(anchors, dtype=torch.int64)
         positions = anchors_t.view(-1, 1) + 1 + torch.arange(T).view(1, T)
         bslots = torch.empty(bs, T, dtype=torch.int64)
-        m.ring_block_slots(row_slots, positions, scheduled_bs, ring.ring_tokens, bslots)
+        ring_ref.ring_block_slots(
+            row_slots, positions, scheduled_bs, ring.ring_tokens, bslots
+        )
         for b in range(scheduled_bs):
             for i in range(T):
                 if int(bslots[b, i]) >= 0:
@@ -281,11 +285,11 @@ class _Sim:
                     )
         dump = self.store.shape[0] - 1
         self.store.index_fill_(0, torch.where(bslots >= 0, bslots, dump).view(-1), -1)
-        avail = m.ring_window_avail(self.tags, row_slots, anchors_t, ring.window)
+        avail = ring_ref.ring_window_avail(self.tags, row_slots, anchors_t, ring.window)
         ncol = m.window_table_cols(ring.window, ring.page_tokens)
         tables = torch.full((bs * T, ncol), -9, dtype=torch.int32)
         lens = torch.zeros(bs * T, dtype=torch.int32)
-        m.fill_ring_rows(
+        ring_ref.fill_ring_rows(
             row_slots,
             positions,
             avail,
@@ -382,7 +386,7 @@ def test_keys_the_ring_does_not_hold_are_cut_never_read():
     outside the anchor's own page: each row starts at the first page whose
     run up to the anchor is whole, so a row may lose up to a page of keys but
     never reads a wrong one. (A hole inside the anchor's own page is still
-    read; see the shortcut in `fill_ring_rows`.)"""
+    read; see the shortcut in `ring_block_meta`.)"""
     ring = _ring(window=10, k=3, page=4)
     sim = _Sim(ring, slots=2, T=3)
     sim.forward(1, 0, 0, 40)
@@ -404,7 +408,6 @@ def test_keys_the_ring_does_not_hold_are_cut_never_read():
 
 
 def test_block_rows_drop_for_pads_and_slotless_rows_and_pads_read_page_0():
-    m = _ring_mod()
     ring = _ring(window=10, k=3, page=4)
     sim = _Sim(ring, slots=3, T=3)
     sim.forward(1, 2, 0, 12)
@@ -419,7 +422,11 @@ def test_block_rows_drop_for_pads_and_slotless_rows_and_pads_read_page_0():
     assert all(int(sim.tags[2, p % R]) == -1 for p in (12, 13, 14))
     assert all(int(sim.tags[2, p % R]) == p for p in range(12))
     assert (
-        int(m.ring_window_avail(sim.tags, torch.tensor([2]), torch.tensor([11]), 10)[0])
+        int(
+            ring_ref.ring_window_avail(
+                sim.tags, torch.tensor([2]), torch.tensor([11]), 10
+            )[0]
+        )
         == 3
     )
 
@@ -571,6 +578,13 @@ def test_a_staged_step_writes_the_ring_through_the_kv_builder(monkeypatch):
     kvb = object.__new__(draft_kv.DraftRingKvBuilder)
     kvb.model_runner = runner
     monkeypatch.setattr(torch.Tensor, "pin_memory", lambda self, *a, **k: self)
+    # The tag write's Triton kernel needs a GPU; its reference writes the same
+    # values (test_dspark_fused_prep.py).
+    monkeypatch.setitem(
+        sys.modules,
+        "atom.spec_decode.dspark_fused_prep",
+        types.SimpleNamespace(write_ring_tags=ring_ref.write_ring_tags),
+    )
 
     def write(positions, scheduled_bs):
         n = len(positions)
@@ -668,14 +682,15 @@ def test_a_row_always_reads_its_own_page():
     """With the ring missing every key up to the anchor's own (avail past the
     anchor's page start), each block row still starts its table at its own
     page and reads its own key; nothing before avail's page."""
-    m = _ring_mod()
     W, E, T, pages = 10, 4, 3, 6
     anchor = 20  # page 5 holds 20..23
     positions = torch.tensor([[anchor + 1 + i for i in range(T)]])
     avail = torch.tensor([anchor + 1])
     tables = torch.full((T, 3), -9, dtype=torch.int32)
     lens = torch.zeros(T, dtype=torch.int32)
-    m.fill_ring_rows(torch.tensor([0]), positions, avail, 1, W, E, pages, tables, lens)
+    ring_ref.fill_ring_rows(
+        torch.tensor([0]), positions, avail, 1, W, E, pages, tables, lens
+    )
     for i in range(T):
         P = anchor + 1 + i
         assert int(tables[i, 0]) == (P // E) % pages, i
@@ -760,7 +775,8 @@ def test_ring_read_matches_the_window_mask(kv_dtype, T):
     q[..., 0] += 4
     k_ring = torch.randn(n_slots, R, hkv, d, device=dev, dtype=torch.bfloat16) * 3
     v_ring = torch.randn_like(k_ring) * 3
-    tags = torch.full((n_slots, R), -1, dtype=torch.int32, device=dev)
+    store = torch.full((n_slots * R + 1,), -1, dtype=torch.int32, device=dev)
+    tags = store[: n_slots * R].view(n_slots, R)
     for b, (a, s) in enumerate(zip(anchors, slots)):
         k_seq[b][..., 0] -= 4
         hot = list(range(a + 1, a + 1 + T))
@@ -795,9 +811,12 @@ def test_ring_read_matches_the_window_mask(kv_dtype, T):
     row_slots = torch.tensor(slots + [4], dtype=torch.int32, device=dev)
     anchors_t = torch.tensor(anchors + [0], device=dev)
     positions = anchors_t.view(-1, 1) + 1 + torch.arange(T, device=dev).view(1, T)
-    avail = m.ring_window_avail(tags, row_slots, anchors_t, W)
+    avail = ring_ref.ring_window_avail(tags, row_slots, anchors_t, W)
     assert avail.tolist()[:bs] == [0, anchors[1] + 2 - W, 9002 - W, 4500]
-    read.prepare_ring(row_slots, positions, avail, bs, ring.pages)
+    bslots = torch.empty(bs + 1, T, dtype=torch.int64, device=dev)
+    read.prepare_ring(row_slots, anchors_t, positions, bslots, bs, tags, store)
+    want = torch.tensor(slots, device=dev).view(-1, 1) * R + positions[:bs] % R
+    assert torch.equal(bslots[:bs], want) and (bslots[bs] == -1).all()
     k_pages = k_ring.view(n_slots * ring.pages, E, hkv, d)
     v_pages = v_ring.view(n_slots * ring.pages, E, hkv, d)
     one = torch.ones(1, dtype=torch.float32, device=dev)

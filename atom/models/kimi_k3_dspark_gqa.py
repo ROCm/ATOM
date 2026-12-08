@@ -78,11 +78,8 @@ from atom.models.dspark_draft import (
 from atom.models.qwen3 import Qwen3MLP
 from atom.spec_decode.draft_kv import DraftKvPoolSpec, draft_kv_dtype
 from atom.spec_decode.drafter import AuxCaptureSpec
-from atom.spec_decode.dspark_window_ring import (
-    dspark_window_ring,
-    ring_block_slots,
-    ring_window_avail,
-)
+from atom.spec_decode.dspark_fused_prep import saturate_kv
+from atom.spec_decode.dspark_window_ring import dspark_window_ring
 from atom.utils.forward_context import get_forward_context
 
 logger = logging.getLogger("atom")
@@ -205,9 +202,7 @@ class KimiK3DSparkGQAAttention(nn.Module):
             # an out-of-range value into NaN, which a context row -- written
             # once -- would carry for the request's life. Saturate, as the read
             # does for q.
-            fmax = torch.finfo(k_cache.dtype).max
-            k = k.clamp(-fmax, fmax)
-            v = v.clamp(-fmax, fmax)
+            k, v = saturate_kv(k, v, torch.finfo(k_cache.dtype).max)
         aiter.reshape_and_cache_flash(
             k.view(-1, self.num_kv_heads, self.head_dim),
             v.view(-1, self.num_kv_heads, self.head_dim),
@@ -602,14 +597,8 @@ class KimiK3DSparkGQASWA(KimiK3DSparkGQA):
     ) -> None:
         """The block over the window ring: its rows' write slots, their tags
         cleared (a block row is not a context row), and every row's window cut
-        to what its request's ring holds (`ring_window_avail`)."""
-        ring = self.window_ring
-        ring_block_slots(
-            row_slots, block_positions, scheduled_bs, ring.ring_tokens, slots
-        )
-        dump = tag_store.shape[0] - 1
-        tag_store.index_fill_(0, torch.where(slots >= 0, slots, dump).view(-1), -1)
-        avail = ring_window_avail(tags, row_slots, anchors, ring.window)
+        to what its request's ring holds (`DSparkGQAWindowBlockAttention.prepare_ring`).
+        """
         self._block_attn.prepare_ring(
-            row_slots, block_positions, avail, scheduled_bs, ring.pages
+            row_slots, anchors, block_positions, slots, scheduled_bs, tags, tag_store
         )
