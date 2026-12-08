@@ -5,7 +5,6 @@ import torch
 import triton
 import triton.language as tl
 from aiter.dist.parallel_state import get_tp_group
-from aiter.ops.triton.utils.fast_launch import fast_launch
 from einops import rearrange
 from torch import nn
 
@@ -23,6 +22,13 @@ from atom.utils import envs
 
 # from atom.model_ops.attentions.gdn_attn import GDNAttentionMetadata
 from atom.utils.forward_context import ForwardContext, get_forward_context
+
+try:
+    from aiter.ops.triton.utils.fast_launch import fast_launch
+except ImportError:  # aiter before ROCm/aiter#8061: Triton's own dispatch
+
+    def fast_launch(kernel, **_):
+        return kernel
 
 
 @triton.jit

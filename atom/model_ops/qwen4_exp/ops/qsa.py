@@ -30,7 +30,6 @@ from aiter import dtypes
 from aiter.jit.utils.chip_info import get_cu_num, get_gfx_runtime
 from aiter.ops.flydsl.kernels.mqa_logits import qsa_flydsl_layout
 from aiter.ops.topk import top_k_per_row_prefill
-from aiter.ops.triton.utils.fast_launch import fast_launch
 
 from atom.model_ops.qwen4_exp.ops.qsa_gfx1250 import (
     qsa_gfx1250_supports,
@@ -38,6 +37,14 @@ from atom.model_ops.qwen4_exp.ops.qsa_gfx1250 import (
 )
 from atom.model_ops.qwen4_exp.ops.qsa_split_k import reduce_split_k, split_k_buffers
 from atom.utils import envs
+
+try:
+    from aiter.ops.triton.utils.fast_launch import fast_launch
+except ImportError:  # aiter before ROCm/aiter#8061: Triton's own dispatch
+
+    def fast_launch(kernel, **_):
+        return kernel
+
 
 # Quantized cache rows. FP8 rows carry one FP32 scale (row amax / FP8 max), so
 # any magnitude is representable and nothing saturates. FP4 rows are MXFP4:

@@ -8,7 +8,14 @@
 import torch
 import triton
 import triton.language as tl
-from aiter.ops.triton.utils.fast_launch import fast_launch
+
+try:
+    from aiter.ops.triton.utils.fast_launch import fast_launch
+except ImportError:  # aiter before ROCm/aiter#8061: Triton's own dispatch
+
+    def fast_launch(kernel, **_):
+        return kernel
+
 
 # from vllm.v1.attention.backends.utils import PAD_SLOT_ID
 

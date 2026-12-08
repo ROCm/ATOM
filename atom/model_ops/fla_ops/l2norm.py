@@ -12,7 +12,14 @@ import os
 import torch
 import triton
 import triton.language as tl
-from aiter.ops.triton.utils.fast_launch import fast_launch
+
+try:
+    from aiter.ops.triton.utils.fast_launch import fast_launch
+except ImportError:  # aiter before ROCm/aiter#8061: Triton's own dispatch
+
+    def fast_launch(kernel, **_):
+        return kernel
+
 
 BT_LIST = [8, 16, 32, 64, 128]
 
