@@ -163,8 +163,12 @@ def test_flydsl_runs_bf16_calls_without_grad_and_counts_them_as_aiter(monkeypatc
         output, nn.functional.conv2d(x, model.weight, model.bias, 1, 1)
     )
 
-    # A call that needs a gradient takes Lumen's Triton route; non-BF16 takes torch.
+    # A call that needs a gradient, or whose bias is not BF16, takes Lumen's Triton
+    # route (which casts the bias); non-BF16 input takes torch.
     assert run(x, grad=True)[1:] == (["triton"], {"aiter": 1, "torch": 0})
+    model.bias.data = model.bias.data.float()
+    assert run(x)[1:] == (["triton"], {"aiter": 1, "torch": 0})
+    model.bias.data = model.bias.data.bfloat16()
     model.float()
     assert run(x.float())[1:] == ([], {"aiter": 0, "torch": 1})
 

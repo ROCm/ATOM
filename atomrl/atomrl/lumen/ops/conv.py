@@ -186,7 +186,8 @@ def patch_conv(model: nn.Module) -> tuple[int, int]:
 def _patch_conv_flydsl(model: nn.Module) -> tuple[int, int]:
     """:func:`patch_conv` with aiter's FlyDSL implicit-GEMM kernel in front.
 
-    A BF16 CUDA call with groups 1 that needs no gradient runs on
+    A CUDA call with BF16 input, weight and bias (or no bias), groups 1 and no
+    gradient needed runs on
     ``aiter.ops.flydsl.conv_kernels.flydsl_conv_implicit`` (forward only) and counts
     as ``aiter`` in :func:`conv_calls`; any other call, or one the kernel rejects,
     takes :func:`conv`. The kernel is imported here, so patch after the device is set.
@@ -217,6 +218,7 @@ def _patch_conv_flydsl(model: nn.Module) -> tuple[int, int]:
                 and inputs.is_cuda
                 and inputs.dtype is torch.bfloat16
                 and weight.dtype is torch.bfloat16
+                and (bias is None or bias.dtype is torch.bfloat16)
                 and self.groups == 1
             ):
                 try:

@@ -52,8 +52,9 @@ def timed(fn, iters, warmup):
     q = sorted(ts)
     return {
         "median_ms": st.median(ts),
-        "p10_ms": q[len(q) // 10],
-        "p90_ms": q[(9 * len(q)) // 10],
+        # Nearest rank: the ceil(p * n)-th smallest, 1-based.
+        "p10_ms": q[-(-len(q) // 10) - 1],
+        "p90_ms": q[-(-9 * len(q) // 10) - 1],
         "cv_pct": 100 * st.pstdev(ts) / st.mean(ts),
     }
 
