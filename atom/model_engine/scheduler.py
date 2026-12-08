@@ -107,8 +107,15 @@ def defers_output(config, family=None) -> bool:
     that token, so the consumer applies T0 to a state that already has it. A
     paged write lands at T0's own position, so only a recurrent state notices.
     `family` is the config's `attn_family`, resolved here when not given.
+
+    Not under DWDP: a deferred prefill token surfaces only in the next
+    forward, so a request ending at prefill would wait a forward for it and,
+    with nothing else to run, pay a whole decode forward -- under DWDP one
+    more pull of every peer's experts.
     """
     if getattr(config, "pipeline_parallel_size", 1) > 1:
+        return False
+    if getattr(config, "enable_dwdp", False):
         return False
     if not kv_config_has_producer(getattr(config, "kv_transfer_config", {}) or {}):
         return True

@@ -12,7 +12,9 @@ from aiter.jit.utils.torch_guard import torch_compile_guard
 from aiter.tuned_gemm import tgemm
 from torch import nn
 
+from atom.config import get_current_atom_config
 from atom.distributed.ulysses_sp import sp_gather_rows, sp_is_enabled
+from atom.model_engine.capabilities import dp_lockstep
 from atom.model_ops.lm_head_argmax import lm_head_argmax_pack, lm_head_draw_pack
 from atom.model_ops.utils import atom_parameter
 from atom.plugin import is_plugin_mode
@@ -265,8 +267,11 @@ class ParallelLMHead(VocabParallelEmbedding):
         else:
             self.register_parameter("bias", None)
         # Static, read on every forward (`_can_use_dp_sharded_head`).
-        self.dp_shards_vocab = not is_plugin_mode() and dp_shards_vocab(
-            self.tp_size, self.num_embeddings
+        # A DWDP engine steps alone: no peer would run the vocab exchange.
+        self.dp_shards_vocab = (
+            not is_plugin_mode()
+            and dp_lockstep(get_current_atom_config())
+            and dp_shards_vocab(self.tp_size, self.num_embeddings)
         )
 
     def forward(self, x: torch.Tensor):

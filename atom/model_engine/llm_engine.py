@@ -73,6 +73,9 @@ def prepare_config(model, tokenizer=None, **kwargs):
         and config.parallel_config.data_parallel_size != 1
     ):
         raise ValueError("Ulysses SP currently requires data_parallel_size=1")
+    # After the legacy DP kwargs: DWDP's checks read the final DP topology.
+    if config.enable_dwdp:
+        config._init_dwdp()
     # PCP and DP-attention together are unverified. The refusal's original
     # cause, a DP all-gather of the hash-routing input ids sized for the
     # un-split token count, is gone: the MoE now routes before its DP

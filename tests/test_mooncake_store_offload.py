@@ -656,6 +656,26 @@ def test_config_defaults_and_shared_master():
     assert cfg.pool_of("rdma3") == StorePool(MASTER, METADATA)
 
 
+def test_a_session_migrate_margin_is_what_routing_may_move_sessions_on():
+    """Without one, the Store offers routing nothing, as before."""
+    from atom.kv_transfer.offload.mooncake_store.config import pool_sharing
+
+    assert parse_mooncake_store_config(_extra()).session_migrate_margin is None
+    assert pool_sharing(_extra()) is None
+    assert pool_sharing(_extra(session_migrate_margin=0.2)) == {
+        "loads": True,
+        "session_migrate_margin": 0.2,
+    }
+    # Reached through the registry, as the CoreManager reads it.
+    from atom.kv_transfer.disaggregation.factory import KVConnectorFactory
+
+    store = {"kv_connector": "mooncake_store", "kv_role": "offload"}
+    config = SimpleNamespace(
+        kv_transfer_config={**store, **_extra(session_migrate_margin=0.2)}
+    )
+    assert KVConnectorFactory.pool_sharing(config)["session_migrate_margin"] == 0.2
+
+
 def test_config_falls_back_to_the_top_level_dict_and_resolves_the_host(monkeypatch):
     monkeypatch.setenv("ATOM_HOST_IP", "10.9.9.9")
     cfg = parse_mooncake_store_config(
@@ -737,6 +757,8 @@ def test_config_takes_the_launcher_worker_config(launcher_json):
         ({"save_abandon_timeout_s": float("inf")}, "finite and > 0"),
         ({"save_abandon_timeout_s": "300"}, "number of seconds"),
         ({"rdma_devices": ["rdma0"]}, "comma-separated string"),
+        ({"session_migrate_margin": -0.1}, "finite and >= 0"),
+        ({"session_migrate_margin": "0.2"}, "must be a number"),
     ],
 )
 def test_config_refuses_bad_settings(overrides, match):

@@ -174,6 +174,7 @@ class EngineArgs:
     fake_eplb: bool = False
     torch_profiler_dir: str | None = None
     enable_dp_attention: bool = False
+    enable_dwdp: bool = False
     dp_load_balance: str = DP_LB_DEFAULT
     dp_share_cache_lockstep: bool = False
     enable_tbo: str | None = None
@@ -448,6 +449,13 @@ class EngineArgs:
             "--enable-dp-attention",
             action="store_true",
             help="Enable DP attention.",
+        )
+        parser.add_argument(
+            "--enable-dwdp",
+            action="store_true",
+            help="Distributed Weight Data Parallelism: run the "
+            "--data-parallel-size engines (TP 1, pure DP) with no cross-rank "
+            "collective in the forward, each stepping on its own.",
         )
         parser.add_argument(
             "--dp-load-balance",

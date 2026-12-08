@@ -13,6 +13,7 @@ import numpy as np
 import torch
 
 from atom.config import Config, KVCacheTensor, ParallelConfig
+from atom.model_engine.capabilities import forward_dp_size
 
 # Modules, not their names: `region_graph` reads this one back at call time,
 # and `envs` reads a variable each time it is asked.
@@ -1161,7 +1162,7 @@ def set_forward_context(
     global _forward_context
     dp_metadata = (
         DPMetadata(running_tokens_per_dp_rank)
-        if atom_config.parallel_config.data_parallel_size > 1
+        if forward_dp_size(atom_config) > 1
         else None
     )
 

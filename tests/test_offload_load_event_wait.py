@@ -542,11 +542,20 @@ MULTI_STORE = {
 }
 
 
-def _hook_config(kv_transfer_config, dp_size=4):
+def _hook_config(kv_transfer_config, dp_size=4, enable_dwdp=False):
     return SimpleNamespace(
         kv_transfer_config=kv_transfer_config,
         parallel_config=SimpleNamespace(data_parallel_size=dp_size),
+        enable_dwdp=enable_dwdp,
     )
+
+
+def test_a_dwdp_engine_holds_for_itself_alone():
+    """DWDP engines do not step together: a hold delays only this engine, so
+    its budget is not divided by the DP size."""
+    engine = SimpleNamespace(_wake_event=threading.Event())
+    hook = load_wait.load_wait_hook(engine, _hook_config(STORE, enable_dwdp=True))
+    assert hook is not None and hook.state.dp_size == 1
 
 
 def test_load_wait_hook_follows_its_envs(monkeypatch):

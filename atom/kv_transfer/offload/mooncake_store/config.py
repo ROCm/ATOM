@@ -54,6 +54,10 @@ class MooncakeStoreOffloadConfig:
     load_pool_mib: int
     save_pool_mib: int
     save_abandon_timeout_s: float
+    # How crowded (a fraction of the mean) a session-affinity owner may get
+    # before a session moves off it and loads its history from the Store;
+    # None keeps sessions pinned.
+    session_migrate_margin: float | None = None
 
     @property
     def load_pool_bytes(self) -> int:
@@ -180,7 +184,21 @@ def parse_mooncake_store_config(
             "mooncake_store.save_abandon_timeout_s",
             values.get("save_abandon_timeout_s", 300.0),
         ),
+        session_migrate_margin=_margin(
+            "mooncake_store.session_migrate_margin",
+            values.get("session_migrate_margin"),
+        ),
     )
+
+
+def pool_sharing(kv_transfer_config: Mapping[str, Any] | None) -> dict[str, Any] | None:
+    """What DP routing may count on (`KVConnectorFactory.pool_sharing`): every
+    rank loads from the one Store, so a session may move off a crowded owner
+    once a margin is set. None without one, which leaves routing as it was."""
+    margin = parse_mooncake_store_config(kv_transfer_config).session_migrate_margin
+    if margin is None:
+        return None
+    return {"loads": True, "session_migrate_margin": margin}
 
 
 def store_state_tier(config: Any) -> bool:
@@ -308,6 +326,17 @@ def _choice(name: str, value: Any, choices: tuple[str, ...]) -> str:
     if value not in choices:
         raise ValueError(f"{name} must be one of {list(choices)}, got {value!r}")
     return value
+
+
+def _margin(name: str, value: Any) -> float | None:
+    if value is None:
+        return None
+    if isinstance(value, bool) or not isinstance(value, Real):
+        raise ValueError(f"{name} must be a number")  # noqa: TRY004
+    margin = float(value)
+    if not math.isfinite(margin) or margin < 0:
+        raise ValueError(f"{name} must be finite and >= 0, got {value!r}")
+    return margin
 
 
 def _positive_seconds(name: str, value: Any) -> float:

@@ -51,6 +51,7 @@ from atom.model_ops.fused_moe.config import (
     mxfp4_w4a8_moe_quant_config,
     mxfp4_w4a16_moe_quant_config,
 )
+from atom.model_ops.fused_moe.dwdp import dwdp_experts, register_dwdp_layer
 from atom.model_ops.fused_moe.expert_layout import (
     MoEExpertLayout,
     SharedExpertMode,
@@ -238,6 +239,9 @@ class FusedMoEParallelConfig:
     # ATOM_PCP_MOE_MERGE folded the PCP group into the expert sharding above:
     # every PCP rank must run the experts over the same rows.
     pcp_merge: bool = False
+    # DWDP: experts sharded as EP, but the rest are fetched from the peers
+    # (`fused_moe/dwdp.py`) instead of exchanging tokens.
+    dwdp: bool = False
 
     @property
     def exchanges_tokens(self) -> bool:
@@ -245,7 +249,12 @@ class FusedMoEParallelConfig:
         more than one real DP rank. TP-only EP (one DP rank) reduces instead,
         and simulated DP (``dp_logical_ratio`` > 1) has a finer expert map than
         the launched process group, so neither exchanges tokens."""
-        return self.use_ep and self.dp_size > 1 and self.dp_logical_ratio == 1
+        return (
+            self.use_ep
+            and self.dp_size > 1
+            and self.dp_logical_ratio == 1
+            and not self.dwdp
+        )
 
     @property
     def selected_all2all_backend(self) -> str | None:
@@ -311,6 +320,22 @@ class FusedMoEParallelConfig:
 
         dp_size = dp_size_
         dp_rank = get_dp_group().rank_in_group if dp_size > 1 else 0
+        if getattr(parallel_config, "enable_dwdp", False):
+            # Each DP engine owns the EP slice dp_rank of every layer's routed
+            # experts and runs every expert on its own rows.
+            return FusedMoEParallelConfig(
+                tp_size=1,
+                tp_rank=0,
+                dp_size=dp_size,
+                dp_rank=dp_rank,
+                ep_size=dp_size,
+                ep_rank=dp_rank,
+                use_ep=True,
+                local_ep_size=dp_size,
+                requested_all2all_backend="none",
+                low_latency=low_latency,
+                dwdp=True,
+            )
 
         if flatten_tp_across_dp_for_moe:
             tp_size, tp_rank = flatten_tp_across_dp(dp_rank)
@@ -3861,6 +3886,8 @@ class FusedMoE(torch.nn.Module):
         self.moe_parallel_config = FusedMoEParallelConfig.make(
             tp_size, dp_size, atom_config
         )
+        if self.moe_parallel_config.dwdp:
+            register_dwdp_layer(self)
         # Attached by `initialize_sp_mega_moe` under -sp --moe-backend mega.
         self.sp_mega_moe = None
         self._comm_fused_moe = None
@@ -4012,19 +4039,22 @@ class FusedMoE(torch.nn.Module):
             dp_logical_ratio=self.moe_parallel_config.dp_logical_ratio,
         )
         if self.expert_layout.mode is SharedExpertMode.LEGACY_AITER:
+            # EP ranks split the shared expert's rows between them; a DWDP rank
+            # holds its rows alone and runs the shared expert on all of them.
+            ep_shares_rows = self.use_ep and not self.moe_parallel_config.dwdp
             init_aiter_topK_meta_data(
                 n_routed_experts=num_experts,
                 n_shared_experts=self.num_fused_shared_experts,
                 top_k=self.top_k,
-                tp_rank=self.ep_rank if self.use_ep else self.tp_rank,
-                tp_size=self.ep_size if self.use_ep else self.tp_size,
+                tp_rank=self.ep_rank if ep_shares_rows else self.tp_rank,
+                tp_size=self.ep_size if ep_shares_rows else self.tp_size,
                 shared_experts_score=(
                     1.0
                     if is_rocm_aiter_fuse_routed_scaling_factor()
                     else 1 / self.routed_scaling_factor
                 ),
                 max_num_tokens=moe_token_capacity,
-                is_EP=self.use_ep,
+                is_EP=ep_shares_rows,
             )
         assert intermediate_size % self.tp_size == 0
         self.hidden_size = hidden_size
@@ -6003,15 +6033,23 @@ class FusedMoE(torch.nn.Module):
             hidden_states, topk_weights, topk_ids, *scale = out
             x_scale = scale[0] if scale else None
 
-        final_hidden_states = self._run_experts(
-            hidden_states,
-            topk_weights,
-            topk_ids,
-            x_scale,
-            use_dp_gather_scatter,
-            shared_add=shared_add,
-            shared_ready=shared_ready,
-            placed=placed,
+        def run_experts():
+            return self._run_experts(
+                hidden_states,
+                topk_weights,
+                topk_ids,
+                x_scale,
+                use_dp_gather_scatter,
+                shared_add=shared_add,
+                shared_ready=shared_ready,
+                placed=placed,
+            )
+
+        # DWDP: the whole table, staged from the peers' slices and this rank's.
+        final_hidden_states = (
+            dwdp_experts(self, run_experts)
+            if self.moe_parallel_config.dwdp
+            else run_experts()
         )
 
         # Use reduce_scatter when DP > 1 but not using mori all2all kernels

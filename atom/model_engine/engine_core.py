@@ -21,6 +21,7 @@ from atom.kv_transfer.disaggregation.types import connector_metadata_has_work
 from atom.kv_transfer.engine_step_hooks import kv_transfer_step_hooks
 from atom.metrics.scheduler import SchedulerMetrics
 from atom.model_engine.async_proc import AsyncIOProcManager
+from atom.model_engine.capabilities import dp_lockstep, forward_dp_size
 from atom.model_engine.disagg_types import BlockAssignment, DisaggMsgType, PrefillDone
 from atom.model_engine.dp_sync_gate import MAX_DP_SYNC_INTERVAL, DPSyncGate
 from atom.model_engine.dynamic_chunking import (
@@ -131,6 +132,17 @@ def publish_idle_state_work(scheduler) -> None:
     """Publish the state loads and stores `scheduler` holds while no batch runs."""
     scheduler._publish_state_loads()
     scheduler._publish_state_stores()
+
+
+def reports_prefill_backlog(config) -> bool:
+    """Whether an engine that steps alone reports its prefill backlog: what
+    `share_cache` routing balances on. A lockstep DP engine reports from
+    `DPEngineCoreProc`'s loop instead."""
+    return (
+        config.dp_load_balance == "share_cache"
+        and config.parallel_config.data_parallel_size > 1
+        and not dp_lockstep(config)
+    )
 
 
 class EngineCore:
@@ -319,7 +331,7 @@ class EngineCore:
                 ),
             )
             if (
-                config.parallel_config.data_parallel_size == 1
+                not dp_lockstep(config)
                 and config.pipeline_parallel_size == 1
                 and (
                     envs.ATOM_PREFILL_DECODE_INTERVAL > 0
@@ -330,6 +342,8 @@ class EngineCore:
 
         self._dynamic_chunking_enabled = config.enable_dynamic_chunking
         self._dynamic_chunking_poll_countdown = DYNAMIC_CHUNKING_POLL_STEPS
+
+        self._report_backlog = reports_prefill_backlog(config)
 
         self.kv_transfer_enabled = bool(config.kv_transfer_config)
         self._next_idle_kv_drain = 0.0
@@ -366,7 +380,7 @@ class EngineCore:
 
         self.scheduler.set_prefill_delayer(
             PrefillDelayer(
-                dp_size=config.parallel_config.data_parallel_size,
+                dp_size=forward_dp_size(config),
                 cpu_group=cpu_group,
                 max_num_batched_tokens=config.max_num_batched_tokens,
                 target_fill=envs.ATOM_PREFILL_DELAYER_TARGET_FILL,
@@ -525,7 +539,7 @@ class EngineCore:
                 from atom.model_engine.pp_engine_core import PPEngineCoreProc
 
                 engine = PPEngineCoreProc(config, input_address, output_address)
-            elif config.parallel_config.data_parallel_size > 1:
+            elif dp_lockstep(config):
                 engine = DPEngineCoreProc(config, input_address, output_address)
             else:
                 engine = EngineCore(config, input_address, output_address)
@@ -671,6 +685,8 @@ class EngineCore:
                 shutdown = shutdown or self.pull_and_process_input_queue()
                 if shutdown:
                     break
+                if self._report_backlog:
+                    self._report_prefill_backlog(time.monotonic())
                 if self._is_engine_held():
                     # An RL rollout parks the weights for minutes. No forward
                     # can run meanwhile, so the window must not be charged.

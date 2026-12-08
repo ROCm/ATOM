@@ -108,4 +108,6 @@ def register_backends(factory) -> None:
         moves_own_dtype_draft=True,
         # Its state tier moves a draft window kept as state (`store_state_tier`).
         keeps_draft_window_state=True,
+        # Sessions may move off a crowded owner when a margin is set.
+        shares_pool="atom.kv_transfer.offload.mooncake_store.config:pool_sharing",
     )
