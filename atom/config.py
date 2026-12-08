@@ -3655,6 +3655,13 @@ class Config:
                     "ATOM_M3_SPARSE_KV_NVFP4 runs under --kv-cache-dtype fp8, "
                     f"got {self.kv_cache_dtype}"
                 )
+            if self.index_cache_dtype in FP4_CACHE_DTYPES:
+                # The pool's writer stages K/V beside an FP8 / BF16 index only;
+                # the FP4 index pages pair with the FP4 K/V page formats.
+                raise ValueError(
+                    "ATOM_M3_SPARSE_KV_NVFP4 pairs with an FP8 or BF16 index "
+                    f"cache, got --index-cache-dtype {self.index_cache_dtype}"
+                )
             from aiter.jit.utils.chip_info import get_gfx
 
             nvfp4_off = m3_sparse_kv_nvfp4_unsupported_reason(
