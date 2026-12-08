@@ -36,12 +36,13 @@ waiting work whose head cannot be admitted, which no wait changes; it runs a
 dummy prefill beside its peers and adds no pending tokens), except when a
 must-fire bound forces release regardless, the group's work stops changing
 (stall), or the cost gate measures that waiting longer no longer pays
-off. Pending-token probes are capped per rank, so a flat pending sum alone is
-not "no more work": the stall count also restarts when a rank becomes (or stops
-being) prefillable or a request arrives anywhere in the group. Nor does stall
-release an unaligned group while every rank without prefill will finish a
-decode, and so free a slot for its next request, within the TTFT bound: under a
-closed loop that rank aligns then, however quiet the group is meanwhile.
+off. The stall count restarts when queued prefill grows, the number of
+prefillable ranks changes, or a request arrives anywhere in the group.
+A decode completion can free capacity for already queued tokens and raise
+the fill estimate while queued work stays flat. The stall bound allows an
+unaligned group to keep waiting if every rank without prefill will finish a
+decode within the TTFT bound. Under a closed loop that completion frees a
+slot for the next request on the rank.
 
 Decision (evaluated every tick, on every rank, in lockstep)
 -----------------------------------------------------------
@@ -54,8 +55,11 @@ every rank computes the SAME FIRE/HOLD from the reduced values:
   n_unreachable   = #ranks with neither, whose next decode completion (the
                     slot a new request would fill) lies past the hold's TTFT
                     bound, or that run no decode
-  G_pending       = total pending prefill tokens across prefillable ranks
-                    (fresh + partial remaining, each capped at the budget)
+  G_pending       = sum of pending prefill estimates on prefillable ranks,
+                    each capped at this tick's prefill budget
+  G_queued_prefill = sum of fresh and remaining partial tokens on prefillable
+                    ranks, capped per rank at max_num_batched_tokens before
+                    decode reservations (defaults to pending_tokens per rank)
   G_running_dec   = total decode seqs across ranks
   G_arrived       = requests added across ranks since the previous tick
   any_kv_high     = any prefillable rank at/above the KV watermark
@@ -85,7 +89,8 @@ every rank computes the SAME FIRE/HOLD from the reduced values:
   if adaptive:                                    rent-or-buy FIRE / HOLD
   if any_partial and hold_ticks >= partial_max_ticks: FIRE  # partial holds KV — tight bound
   # -- adaptive give-up: the group's work stopped changing --
-  if G_pending > prev_G_pending or n_prefillable != prev_n_prefillable
+  if G_queued_prefill > prev_G_queued_prefill
+     or n_prefillable != prev_n_prefillable
      or G_arrived > 0:                            stall = 0
   else:                                           stall += 1
   # -- alignment gate: hold while some rank lacks prefill and could take
