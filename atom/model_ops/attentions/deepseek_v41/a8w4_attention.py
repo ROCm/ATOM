@@ -6,11 +6,6 @@ from aiter.ops.mla_sparse_prefill import get_mla_sparse_prefill_v41_backend
 
 from atom.utils import envs
 
-try:
-    from aiter.ops.mla_sparse_prefill_v41_asm import _asm_sparse_prefill_v41
-except ImportError:
-    _asm_sparse_prefill_v41 = None
-
 
 def _a8w4_backend(query, softmax_scale, q_dtype, q_shape=None):
     if envs.ATOM_DSV41_A8W4_ATTN == "off":
@@ -43,8 +38,7 @@ def supports_a8w4_attention(query, softmax_scale):
 def supports_fused_a8w4_attention(query, softmax_scale, rope, *, q_shape=None):
     """Check the raw-Q, quantized-output ASM interface."""
     return (
-        _asm_sparse_prefill_v41 is not None
-        and query.dtype == torch.bfloat16
+        query.dtype == torch.bfloat16
         and rope.rope_dim == 64
         and rope.cos_cache.dtype == rope.sin_cache.dtype == torch.bfloat16
         and _a8w4_backend(query, softmax_scale, torch.bfloat16, q_shape) == "asm"
@@ -78,8 +72,7 @@ def configured_a8w4_attention(config, device):
     # Native V4.1 constructs contiguous BF16 RoPE tables. Match the
     # fused output's eight-head grouping when checking the new ASM ABI.
     return (
-        _asm_sparse_prefill_v41 is not None
-        and getattr(model, "qk_rope_head_dim", None) == 64
+        getattr(model, "qk_rope_head_dim", None) == 64
         and getattr(model, "o_groups", 0) // tp * 8 == query.shape[-2]
         and _a8w4_backend(query, scale, torch.bfloat16) == "asm"
     )

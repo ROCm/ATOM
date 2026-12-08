@@ -13,12 +13,11 @@ from aiter.ops.fused_norm_rope_attn_rope_cast import (
     is_fused_norm_rope_attn_rope_cast_supported,
 )
 from aiter.ops.mla_sparse_prefill import mla_sparse_prefill_v41
+from aiter.ops.mla_sparse_prefill_v41_asm import _asm_sparse_prefill_v41
 
 from atom.model_ops.blockscale_kernels.quantization import FP8_DTYPE
 from atom.model_ops.v4_kernels import sparse_attn_v4_paged_2src_reference
 from atom.utils.decorators import mark_trace
-
-from . import a8w4_attention
 
 # Re-export the AITER predicate; the operator owns its capability rules.
 fused_attention_available = is_fused_norm_rope_attn_rope_cast_supported
@@ -146,7 +145,7 @@ def fused_a8w4_attention(
 ):
     """Write inverse-rotated MXFP8 rows into the grouped projection buffers."""
     dim = query.shape[-1]
-    a8w4_attention._asm_sparse_prefill_v41(
+    _asm_sparse_prefill_v41(
         query,
         rope.cos_cache,
         rope.sin_cache,

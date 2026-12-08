@@ -42,7 +42,6 @@ def api():
         {
             "envs": SimpleNamespace(ATOM_DSV41_A8W4_ATTN="auto"),
             "get_mla_sparse_prefill_v41_backend": Mock(return_value="opus"),
-            "_asm_sparse_prefill_v41": Mock(),
             "mla_sparse_prefill_v41": Mock(side_effect=lambda *a, **kw: kw["out"]),
         },
     )

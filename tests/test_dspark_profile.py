@@ -259,8 +259,6 @@ def test_fp4_calibration_distinguishes_actual_target_backend(
 def test_fp4_calibration_detects_raw_bf16_asm_backend(
     tmp_path, monkeypatch, a8w4_runtime
 ):
-    name = "atom.model_ops.attentions.deepseek_v41.a8w4_attention"
-    monkeypatch.setattr(sys.modules[name], "_asm_sparse_prefill_v41", Mock())
     monkeypatch.setenv("ATOM_DSV41_A8W4_ATTN", "auto")
     a8w4_runtime.side_effect = lambda *args, q_dtype, **kwargs: (
         "asm" if q_dtype == torch.bfloat16 else None
