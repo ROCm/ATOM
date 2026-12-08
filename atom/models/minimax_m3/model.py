@@ -284,7 +284,12 @@ def _fire_paired_tap(block: nn.Module, positions: torch.Tensor, residual) -> Non
     run by the norm paired with it (`MiniMaxM3MoE.tp_small_layers`) on that
     norm's residual out: the layer's all-reduced output plus its residual, on
     a decode-size step as on a MegaMoE one, so the tap neither all-reduces nor
-    adds, and needs no MegaMoE step."""
+    adds, and needs no MegaMoE step.
+
+    Every output hook of the layer runs twice per step: on the layer's own
+    output (TP-partial on a decode-size step) and here. A hook that keeps the
+    last value per layer (DSpark, TorchSpec export) gets the right one; one
+    that keeps the first or counts calls (the debug dump) does not."""
     layer = block.tp_small_layers[0]
     if layer._forward_hooks:
         sp_prefill.fire_output_hooks(layer, positions, residual)
@@ -1413,7 +1418,7 @@ class MiniMaxM3DecoderLayer(nn.Module):
             return hidden_states, residual, aux_hidden_state
         return hidden_states, residual
 
-    def aux_hidden_state(self, output: tuple) -> torch.Tensor:
+    def aux_hidden_state(self, output: tuple) -> torch.Tensor | None:
         """This layer's output as a DSpark draft reads it: the residual stream
         after the layer, ``hidden + residual``.
 
