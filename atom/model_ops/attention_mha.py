@@ -1808,6 +1808,12 @@ class SparseMHAPagedAttentionImpl(PagedAttentionImpl):
         block_table,
         row_req,
         row_seq,
+        page_table,
+        plan_step_owner=None,
+        plan_cache_owner=None,
+        quantized_output=None,
+        output_scale=None,
+        quantized_direct=True,
     ):
         from atom.model_ops.minimax_m3.sparse_attn_nvfp4 import (
             check_nvfp4_sparse_attention,
@@ -1830,15 +1836,39 @@ class SparseMHAPagedAttentionImpl(PagedAttentionImpl):
             row_req,
             row_seq,
             self.scale,
+            page_table=page_table,
+            plan_step_owner=plan_step_owner,
+            plan_cache_owner=plan_cache_owner,
+            quantized_output=quantized_output,
+            output_scale=output_scale,
+            quantized_direct=quantized_direct,
         )
 
-    def _select_kwargs(self) -> dict:
-        """Every selector's emitted-table keywords: none for the NVFP4 sparse K/V
-        pool and the NVFP4 page cache, whose attention reads the logical block
-        ids; else the page-16 SHUFFLE or MXFP4 page table
-        (`_select_page_kwargs`)."""
-        if self.kv_nvfp4:
+    def _nvfp4_emit_kwargs(self) -> dict:
+        """Selector kwargs for the NVFP4 pool's attention: gfx1250's paged decode
+        reads the page-128 table of `nvfp4_page_table`, which the launch that
+        selects emits (one page a block, page ``p * Hkv + h``); gfx950's Gluon
+        kernel reads the top-k ids, no table."""
+        from atom.model_ops.minimax_m3.sparse_attn_nvfp4 import (
+            NVFP4_PAGES_PER_BLOCK,
+            reads_page_table,
+        )
+
+        if not reads_page_table():
             return {"emit_sparse_block_table": False}
+        return {
+            "emit_sparse_block_table": True,
+            "pages_per_block": NVFP4_PAGES_PER_BLOCK,
+            "block_page_stride": NVFP4_PAGES_PER_BLOCK,
+        }
+
+    def _select_kwargs(self) -> dict:
+        """Every selector's emitted-table keywords: the NVFP4 sparse K/V pool's
+        (`_nvfp4_emit_kwargs`); none for the NVFP4 page cache, whose attention
+        reads the logical block ids; else the page-16 SHUFFLE or MXFP4 page
+        table (`_select_page_kwargs`)."""
+        if self.kv_nvfp4:
+            return self._nvfp4_emit_kwargs()
         return {
             "emit_sparse_block_table": self.kv_cache_dtype != "nvfp4",
             **self._select_page_kwargs,
@@ -2036,14 +2066,20 @@ class SparseMHAPagedAttentionImpl(PagedAttentionImpl):
             topk_idx, sparse_bt, sparse_ctx = cached_topk
         fp4_kv = self.kv_cache_dtype == "fp4"
         if self.kv_nvfp4:
-            # The NVFP4 sparse K/V pool (ATOM_M3_SPARSE_KV_NVFP4); pad rows zero.
-            from atom.model_ops.minimax_m3.sparse_attn_nvfp4 import prefill_rows
+            # The NVFP4 sparse K/V pool (ATOM_M3_SPARSE_KV_NVFP4). With an FP8
+            # output it also writes the pad rows past `rows` (as FP8 zeros with a
+            # unit descale), like `sparse_pa_fp8_per_row`; else they are zero.
+            row_req = row_seq = None
+            if sparse_bt is None:
+                # gfx950's attention reads the rows; with the page table the
+                # selector emits (gfx1250) nothing does.
+                from atom.model_ops.minimax_m3.sparse_attn_nvfp4 import prefill_rows
 
-            row_req, row_seq = self._row_map(
-                prefill_md,
-                ("prefill", rows),
-                lambda: prefill_rows(cu_seqlens_q, prefix_lens, rows),
-            )
+                row_req, row_seq = self._row_map(
+                    prefill_md,
+                    ("prefill", rows),
+                    lambda: prefill_rows(cu_seqlens_q, prefix_lens, rows),
+                )
             output = self._nvfp4_attention(
                 q[:rows],
                 k_cache,
@@ -2054,8 +2090,19 @@ class SparseMHAPagedAttentionImpl(PagedAttentionImpl):
                 block_tables,
                 row_req,
                 row_seq,
+                (sparse_bt, sparse_ctx),
+                # As the FP8 path: one plan refresh a step while the tail
+                # block is forced; the plan and scratch live with the step.
+                plan_step_owner=prefill_md if self.local_blocks >= 1 else None,
+                plan_cache_owner=prefill_md,
+                quantized_output=quantized_output,
+                output_scale=output_scale,
+                # Short causal rows: one task a token, as the FP8 path.
+                quantized_direct=True,
             )
-            if rows < q.shape[0]:
+            if quantized_output is not None:
+                output = quantized_output
+            elif rows < q.shape[0]:
                 output = torch.cat(
                     (output, output.new_zeros((q.shape[0] - rows, *output.shape[1:])))
                 )
@@ -2333,15 +2380,6 @@ class SparseMHAPagedAttentionImpl(PagedAttentionImpl):
         rows = decode_md.seq_lens.shape[0] * max_query_len
         assert rows <= q.shape[0], (rows, q.shape)
         cached_topk = self._load_cached_topk(sparse_metadata, topk_key)
-        if self.kv_nvfp4:
-            from atom.model_ops.minimax_m3.sparse_attn_nvfp4 import decode_rows
-
-            # One mapping per forward, read by the attention of every sparse layer.
-            row_req, row_seq = self._row_map(
-                decode_md,
-                ("decode", rows, max_query_len),
-                lambda: decode_rows(decode_md.seq_lens, rows, max_query_len),
-            )
         fused_scores = None
         fused_select = False
         if cached_topk is None:
@@ -2416,7 +2454,19 @@ class SparseMHAPagedAttentionImpl(PagedAttentionImpl):
             topk_idx, sparse_bt, sparse_ctx = cached_topk
         fp4_kv = self.kv_cache_dtype == "fp4"
         if self.kv_nvfp4:
-            # The NVFP4 sparse K/V pool (ATOM_M3_SPARSE_KV_NVFP4); pad rows zero.
+            # The NVFP4 sparse K/V pool (ATOM_M3_SPARSE_KV_NVFP4); pads as prefill.
+            row_req = row_seq = None
+            if sparse_bt is None:
+                # gfx950's attention reads the rows; with the page table the
+                # selector emits (gfx1250) nothing does. One mapping a forward,
+                # shared by every sparse layer.
+                from atom.model_ops.minimax_m3.sparse_attn_nvfp4 import decode_rows
+
+                row_req, row_seq = self._row_map(
+                    decode_md,
+                    ("decode", rows, max_query_len),
+                    lambda: decode_rows(decode_md.seq_lens, rows, max_query_len),
+                )
             output = self._nvfp4_attention(
                 q[:rows],
                 k_cache,
@@ -2427,8 +2477,17 @@ class SparseMHAPagedAttentionImpl(PagedAttentionImpl):
                 decode_md.block_table,
                 row_req,
                 row_seq,
+                (sparse_bt, sparse_ctx),
+                # Once per step only when the tail block is forced (see sparse_attn).
+                plan_step_owner=decode_md if self.local_blocks >= 1 else None,
+                quantized_output=quantized_output,
+                output_scale=output_scale,
+                # A full top-k window a row: keep the split (cluster of 8).
+                quantized_direct=False,
             )
-            if rows < q.shape[0]:
+            if quantized_output is not None:
+                output = quantized_output
+            elif rows < q.shape[0]:
                 output = torch.cat(
                     (output, output.new_zeros((q.shape[0] - rows, *output.shape[1:])))
                 )

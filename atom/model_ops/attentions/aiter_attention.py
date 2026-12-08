@@ -814,7 +814,9 @@ class AiterAttentionMetadataBuilder(CommonAttentionBuilder):
         pages = []
         for geometry, pool in self.kv_pools.items():
             # Each unit names its layer, so a PP stage's match the unsplit
-            # model's; M3's sparse layers view their cache in page-16 SHUFFLE.
+            # model's. M3's sparse layers view an FP8/BF16 cache in page-16
+            # SHUFFLE (`rope_cache`), and an NVFP4 one in the pool's own
+            # 128-token page (`sparse_attn_nvfp4`: "sparse block == cache page").
             modules = sorted(self.pool_rows[geometry], key=self.pool_rows[geometry].get)
             extra = {}
             if pool.extra_fields:
@@ -831,7 +833,7 @@ class AiterAttentionMetadataBuilder(CommonAttentionBuilder):
                 [
                     (
                         ASM_PAGE_SIZE
-                        if _is_indexed_sparse_attention(m)
+                        if _is_indexed_sparse_attention(m) and pool.kv_format != "nvfp4"
                         else pool.block_size
                     )
                     for m in modules

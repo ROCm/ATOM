@@ -359,6 +359,24 @@ def _flydsl_plan_max_batch() -> int:
     return max(_FLYDSL_PLAN_MAX_BATCH, by_lds)
 
 
+def flydsl_row_chunks(rows: int, num_kv_heads: int) -> list[tuple[int, int]]:
+    """Balanced query-row ranges ``[start, end)`` whose (row, kv head)
+    sequences each fit one FlyDSL plan (``_flydsl_plan_max_batch``).
+
+    Sparse paged attention plans a sequence a (row, kv head); a TP1 prefill
+    keeps every KV head, so 32768 rows x 4 heads outgrow gfx1250's 81792. One
+    range -- the whole call -- whenever it fits.
+    """
+    if rows * num_kv_heads <= _FLYDSL_PLAN_MAX_BATCH:  # every plan's floor
+        return [(0, rows)]
+    per_chunk = _flydsl_plan_max_batch() // num_kv_heads
+    chunks = -(-rows // per_chunk)
+    if chunks <= 1:
+        return [(0, rows)]
+    step = -(-rows // chunks)
+    return [(start, min(start + step, rows)) for start in range(0, rows, step)]
+
+
 _FLYDSL_RUNTIME_PLANS: dict[tuple, object] = {}
 
 
