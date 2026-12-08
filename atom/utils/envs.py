@@ -1078,27 +1078,33 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "ATOM_M3_PA_FUSED_REDUCE": lambda: _flag_env("ATOM_M3_PA_FUSED_REDUCE"),
     # MiniMax-M3 NVFP4 sparse prefill on gfx1250: aiter's K/V-reuse kernel
     # (`pa_sparse_prefill_nvfp4`: a CTA walks the union of the selected pages of
-    # ATOM_M3_SPARSE_PREFILL_REUSE_TQ consecutive tokens, 4 or 8) instead of the
+    # ATOM_M3_SPARSE_PREFILL_REUSE_TQ consecutive tokens) instead of the
     # one-token-a-CTA paged decode, for prefills of at least
     # ATOM_M3_SPARSE_PREFILL_REUSE_MIN_ROWS tokens; BF16 or MXFP8 output. Same
-    # result to rounding.
-    # Opt-in for A/B.
-    "ATOM_M3_SPARSE_PREFILL_REUSE": lambda: _flag_env("ATOM_M3_SPARSE_PREFILL_REUSE"),
+    # result to rounding. On by default: it needs no work plan, where the paged
+    # decode refreshes a planner per step for every prefill layer (one plan a
+    # 65536-sequence chunk), and is the M3.1 recipes' prefill. 0 keeps the paged
+    # decode for A/B.
+    "ATOM_M3_SPARSE_PREFILL_REUSE": lambda: _flag_env(
+        "ATOM_M3_SPARSE_PREFILL_REUSE", "1"
+    ),
+    # Tokens a reuse CTA takes; 0 (default): the implementation's own (v1 4,
+    # v2 2, v3 8: `sparse_attn_nvfp4.PREFILL_REUSE_TILE_ROWS`).
     "ATOM_M3_SPARSE_PREFILL_REUSE_TQ": lambda: int(
-        os.getenv("ATOM_M3_SPARSE_PREFILL_REUSE_TQ", "4")
+        os.getenv("ATOM_M3_SPARSE_PREFILL_REUSE_TQ", "0")
     ),
     "ATOM_M3_SPARSE_PREFILL_REUSE_MIN_ROWS": lambda: int(
         os.getenv("ATOM_M3_SPARSE_PREFILL_REUSE_MIN_ROWS", "256")
     ),
-    # The reuse kernel's implementation: v1 (default), v2 (rows batched in
-    # one basic block, lazy softmax rebase) or v3 (the tile's rows split over
-    # the waves, ATOM_M3_SPARSE_PREFILL_REUSE_TQ 8; aiter runs v2 on small
+    # The reuse kernel's implementation: v1, v2 (default, the M3.1 D recipe's:
+    # rows batched in one basic block, lazy softmax rebase) or v3 (the tile's
+    # rows split over the waves, 8 tokens a CTA; aiter runs v2 on small
     # grids); ATOM_M3_SPARSE_PREFILL_REUSE_OPTS "key=int,..." passes that
     # implementation's options (v2: rebase_log2, waves_per_eu, all_rows,
     # v_hoist, fence, v_wide, ...; v3: mxfp8=1 lets v3 write o_proj's MXFP8
     # input itself instead of running v2 for it).
     "ATOM_M3_SPARSE_PREFILL_REUSE_IMPL": lambda: os.getenv(
-        "ATOM_M3_SPARSE_PREFILL_REUSE_IMPL", "v1"
+        "ATOM_M3_SPARSE_PREFILL_REUSE_IMPL", "v2"
     ),
     "ATOM_M3_SPARSE_PREFILL_REUSE_OPTS": lambda: os.getenv(
         "ATOM_M3_SPARSE_PREFILL_REUSE_OPTS", ""
