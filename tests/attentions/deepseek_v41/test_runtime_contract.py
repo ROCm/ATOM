@@ -1,4 +1,6 @@
 # SPDX-License-Identifier: MIT
+# Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026 ATOM Project Contributors
 """Admission gates, empty ranks and exact production owner accounting."""
 
 import json
@@ -8,6 +10,7 @@ from types import SimpleNamespace
 import numpy as np
 import pytest
 import torch
+from conftest import require_gpu_stack
 
 from atom.model_ops.attentions.pool_layout.v41_pool_geometry import V41PoolGeometry
 from atom.models.deepseek_v41.config import (
@@ -15,6 +18,8 @@ from atom.models.deepseek_v41.config import (
     validate_runtime_config,
     validate_tbo_parallelism,
 )
+from atom.models.deepseek_v41.mono.config import atom_refusal, config_refusal
+from atom.mono.runtime import deployment
 from tests.attentions.deepseek_v41.helpers import PagedRequest, begin_step
 
 
@@ -22,10 +27,10 @@ def _runtime_pieces():
     """The cache and the runtime model, which reach AITER through their ops.
 
     Everything else in this module is admission and geometry arithmetic, which
-    a CPU-only runner can and should still check -- so these two come in here
-    rather than at module scope.
+    a host without the GPU stack can and should still check -- so these two
+    come in here rather than at module scope.
     """
-    pytest.importorskip("aiter", reason="the paged cache and runtime reach AITER")
+    require_gpu_stack("aiter", reason="the paged cache and runtime reach AITER")
     from atom.model_ops.attentions.deepseek_v41.cache import PagedAttentionCache
     from atom.models.deepseek_v41.runtime import DeepseekV41RuntimeModel
 
@@ -98,9 +103,6 @@ def test_runtime_decides_eplb_layout_before_allocating_layers(
 
 
 def test_mono_eplb_refusal_is_cpu_tested(monkeypatch):
-    from atom.models.deepseek_v41.mono.config import config_refusal
-    from atom.mono.runtime import deployment
-
     monkeypatch.setattr(deployment, "_gfx", lambda: "gfx950")
     monkeypatch.setattr(deployment, "is_vllm", lambda: False)
     monkeypatch.setattr(deployment, "is_sglang", lambda: False)
@@ -113,8 +115,51 @@ def test_mono_eplb_refusal_is_cpu_tested(monkeypatch):
         is_multinode_tp=False,
     )
     assert config_refusal(config) is None
+    assert atom_refusal(config) is None
     config.eplb_enable = True
-    assert config_refusal(config) == "EPLB"
+    config.eplb_config = SimpleNamespace(num_redundant_experts=0)
+    assert config_refusal(config) is None
+    assert atom_refusal(config) is None
+    # ATOM's MoE kernel's constraint alone: the shared premises still hold
+    for redundant in (1, 8):
+        config.eplb_config = SimpleNamespace(num_redundant_experts=redundant)
+        assert config_refusal(config) is None
+        assert atom_refusal(config) == "EPLB with redundant experts"
+    # EPLB on decode load: the mono MoE records no expert load, so neither
+    # mono path serves (the steps it served would commit empty load)
+    config.eplb_config = SimpleNamespace(num_redundant_experts=0)
+    monkeypatch.setenv("ATOM_EPLB_DECODE_STATS", "1")
+    assert "ATOM_EPLB_DECODE_STATS" in config_refusal(config)
+    config.eplb_enable = False
+    assert config_refusal(config) is None
+
+
+def test_mono_refuses_megamoe_only_under_weight_updates(monkeypatch):
+    """MegaMoE's routed experts are its own copies, which a rollout sync does
+    not rewrite: the layer-kernel path refuses them under a runner that takes
+    weight updates, by name, and serves them under any other."""
+    import atom.models.deepseek_v41.mono.config as mono_config
+
+    monkeypatch.setattr(deployment, "_gfx", lambda: "gfx950")
+    monkeypatch.setattr(deployment, "is_vllm", lambda: False)
+    monkeypatch.setattr(deployment, "is_sglang", lambda: False)
+    monkeypatch.setenv("ATOM_MONO_ENABLE", "1")
+    monkeypatch.setenv("ATOM_DSV41_SIDE_STREAMS", "0")
+    fixture = Path(__file__).parents[2] / "models/deepseek_v41/fixtures/config.json"
+    config = runtime_config(
+        hf_config=normalize_hf_config(json.loads(fixture.read_text())),
+        enable_expert_parallel=False,
+        is_multinode_tp=False,
+        moe_backend="mega",
+    )
+    monkeypatch.setattr(mono_config, "_takes_weight_updates", lambda c: False)
+    assert atom_refusal(config) is None
+    monkeypatch.setattr(mono_config, "_takes_weight_updates", lambda c: True)
+    assert atom_refusal(config) == (
+        "MegaMoE's routed expert copies under rollout weight updates"
+    )
+    config.moe_backend = "standard"
+    assert atom_refusal(config) is None
 
 
 def test_production_geometry_has_only_four_global_owners():
@@ -170,6 +215,7 @@ def runtime_config(**overrides):
         "plugin_config": None,
         "online_quant_config": None,
         "eplb_enable": False,
+        "moe_backend": "standard",
         "kv_cache_dtype": "bf16",
         "index_cache_dtype": "fp8",
         "kv_cache_block_size": 16,
@@ -854,7 +900,7 @@ def test_the_attention_output_buffer_is_one_row_per_token_not_per_sequence():
     """
     import torch
 
-    pytest.importorskip("aiter", reason="the attention module reaches AITER")
+    require_gpu_stack("aiter", reason="the attention module reaches AITER")
     from atom.plugin.vllm.v41_core_overrides import _attn_out_buffer
 
     heads, head_dim = 16, 512

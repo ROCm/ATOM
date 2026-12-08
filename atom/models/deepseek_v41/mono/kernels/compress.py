@@ -47,15 +47,16 @@ from flydsl.expr.typing import Int32, Int64, T
 from atom.models.deepseek_v41.mono import index_plan as ip
 from atom.models.deepseek_v41.mono.kernels.dims import HEAD_DIM, HIDDEN, kvrow_scale0
 from atom.models.deepseek_v41.mono.kernels.index_query import FP4_MIN_AMAX, _e2m1
-from atom.models.deepseek_v41.mono.kernels.mailbox import Mailbox, sreg
-from atom.models.deepseek_v41.mono.kernels.mx import AMAX_FLOOR
 from atom.models.deepseek_v41.mono.sources import SOURCES
-from atom.mono.device.mx import FP8_MAX, clamp_fp8, code_ceil, rcp_pow2
+from atom.mono.device.lane_max import lane_amax
+from atom.mono.device.mx import clamp_fp8, quantize_fp8_code
 from atom.mono.device.ops import (
     CM_DEV,
     CM_NT,
     bf16_pair,
     bf16_round,
+    bf_hi,
+    bf_lo,
     butterfly,
     exp_f32,
     fp8_pack4,
@@ -70,12 +71,13 @@ from atom.mono.device.ops import (
     xshfl,
 )
 from atom.mono.device.stamps import stamp, stamp_begin, stamp_flush
-from atom.mono.device.sync import publish
+from atom.mono.device.sync import Mailbox, publish, sreg
 from atom.mono.plan.build_key import key_tuple
 from atom.mono.plan.execution import BLOCKS, THREADS, WAVES
 from atom.mono.plan.layout import pair_layout
 from atom.mono.plan.trace import enter_stage
 from atom.mono.runtime.abi import KernelAbi
+from atom.mono.runtime.kernels import builds
 
 _CURRENT_STREAM = fx.Stream(None)
 
@@ -89,6 +91,9 @@ FP4_PAGE = 64  # rows a 64-row group of the FP4_MFMA plane
 FP4_GROUP_BYTES = FP4_PAGE * ip.DIM // 2
 FP4_GROUP_SCALES = FP4_PAGE * ip.DIM // 32
 CP_SLICES = 8  # the most slices a compress plan row (``CompressBuild.parts``)
+# a hosted projection's (``project``'s ``hosts``) first span of units, on CTAs
+# 0 .. HOST_SPAN; the second on CTAs hosts .. hosts + HOST_SPAN
+HOST_SPAN = 64
 
 ABI = KernelAbi(
     (
@@ -238,6 +243,14 @@ def _f32x2(ptr, i):
     return [v[0], v[1]]
 
 
+def _bf16x2(ptr, i):
+    """bf16 elements i, i + 1 (i even) of the buffer at ``ptr`` as f32, one
+    word (bf16 -> f32 is exact): the model's own norm weights, read in place
+    like K1's ``qn_w`` / ``kvn_w``, so a weight reload reaches the kernel."""
+    w = fx.Int32(bo.buffer_load(rsrc(ptr), i // 2, vec_width=1, dtype=T.i32))
+    return [bf_lo(w), bf_hi(w)]
+
+
 def _rope_at(a, comp, rp):
     """cos, sin (bf16 tables, as f32) of RoPE pair ``rp`` at position ``comp``."""
     at = comp * (ROPE // 2) + rp
@@ -251,16 +264,29 @@ def _state_row(a, slot, pos, ring):
 
 
 @traced
-def project(c):
+def project(c, when=None):
     """CTA (row group, quarter) < ``proj_ctas``: its partial of every row
-    (module docstring, 1.), then its CPF flag."""
+    (module docstring, 1.), then its CPF flag. ``c["hosts"]`` (the layer
+    kernel's split projection, ``layer.split_projection``): unit u on CTA u
+    below HOST_SPAN, else on CTA hosts + u - HOST_SPAN. ``when``: this call's
+    CTAs (the split's two calls, ``attn_pre.run_attn_pre``)."""
     enter_stage("cp.project")
     p, t, tid = c["key"], c["t"], c["tid"]
     lane, wave = c["lane"], c["wave"]
     # read outside the traced region (a ``c`` method call in it makes the
     # context the region's state)
     x_wait, x_cm = c.get("x_wait"), c.get("x_cm", 0)
-    if t < p.proj_ctas:
+    hosts = c.get("hosts")
+    if const_expr(hosts is not None):
+        assert p.proj_ctas == 2 * HOST_SPAN
+        assert HOST_SPAN <= hosts <= BLOCKS - HOST_SPAN
+        run = (t < HOST_SPAN) | ((t >= hosts) & (t < hosts + HOST_SPAN))
+        t = (t < HOST_SPAN).select(t, t - (hosts - HOST_SPAN))
+    else:
+        run = t < p.proj_ctas
+    if const_expr(when is not None):
+        run = run & when
+    if run:
         g, q = t // p.quarters, t % p.quarters
         k0 = (q * WAVES + wave) * (p.wsteps * KSTEP) + 8 * (lane // 16)
         wrow = g * RG + lane % 16
@@ -386,7 +412,7 @@ def pool(c, i, h):
         ci = pos // p.ratio
         comp = ci * p.ratio
         block = _word(a["tables"], bid * a["table_stride"] + ci // a["per_page"])
-        nw = _f32x2(a["norm_w"], 2 * tt)
+        nw = _bf16x2(a["norm_w"], 2 * tt)
         cs, sn = _rope_at(a, comp, fx.max(tt - NOPE_PAIRS, fx.Int32(0)))
         rings = []
         for k in range_constexpr(p.ratio):
@@ -533,11 +559,9 @@ def _main_row(c, block, row, tt, mine, e, o, rid):
                 bo.buffer_store(word, rsrc(cdst), tt)
     else:
         x = [bf16_round(e), bf16_round(o)]
-        amax = butterfly(fx.max(abs(x[0]), abs(x[1])), (1, 2, 4, 8), fx.max)
-        code = code_ceil(
-            fx.max(amax, fx.Float32(AMAX_FLOOR)) * fx.Float32(1.0 / FP8_MAX)
-        )
-        q = [clamp_fp8(v * rcp_pow2(code)) for v in x]
+        amax = lane_amax(fx.max(abs(x[0]), abs(x[1])), 16)
+        code, inv = quantize_fp8_code(amax)
+        q = [clamp_fp8(v * inv) for v in x]
         nb = [xshfl(v, 1) for v in q]
         word = fp8_pack4(q[0], q[1], nb[0], nb[1])
         dst = a["pages"] + fx.Int64(block) * a["page_stride"] + fx.Int64(row) * HEAD_DIM
@@ -605,7 +629,7 @@ def _key_out(c, i, comp, flat):
         rsrc(a["keys"]),
         i * (ip.DIM // 2) + lane,
     )
-    w = _f32x2(a["k_norm_w"], 2 * lane)
+    w = _bf16x2(a["k_norm_w"], 2 * lane)
     ss = butterfly(k[0] * k[0] + k[1] * k[1], (1, 2, 4, 8, 16, 32))
     rstd = hw_rsq(ss * fx.Float32(1.0 / ip.DIM) + fx.Float32(p.k_eps))
     kn = [bf16_round((k[j] * rstd) * w[j]) for j in range(2)]
@@ -613,7 +637,7 @@ def _key_out(c, i, comp, flat):
     rot = lane >= KEY_NOPE_PAIRS
     e = rot.select(bf16_round(kn[0] * cs - kn[1] * sn), kn[0])
     o = rot.select(bf16_round(kn[1] * cs + kn[0] * sn), kn[1])
-    amax = butterfly(fx.max(abs(e), abs(o)), (1, 2, 4, 8), fx.max)
+    amax = lane_amax(fx.max(abs(e), abs(o)), 16)
     bits = (fx.max(amax, fx.Float32(FP4_MIN_AMAX)) * fx.Float32(1.0 / 6.0)).bitcast(
         fx.Int32
     )
@@ -680,6 +704,7 @@ def plan_rows(c):
         ring_row(c, i - n)
 
 
+@builds(CompressBuild, ABI)
 def build_compress(key: CompressBuild):
     keyed = key_tuple(key, SOURCES)
     regions = {r: off for r, (off, _) in scratch_layout(key.rows).items()}
@@ -724,6 +749,8 @@ def build_compress(key: CompressBuild):
             "r_w": rsrc(w, key.cols * HIDDEN * 2),
             "r_x": rsrc(x, key.rows * HIDDEN * 2),
             "r_parts": rsrc(parts, parts_bytes(key.rows)),
+            # no epoch: this launch's scratch is zeroed every step (it has no
+            # peer buffer to read the epoch from; ``StepPlan.every_step_clear``)
             "mb": Mailbox(layer),
             "cpf": sreg(scratch, regions["cpf"], "cpf"),
             "css": sreg(scratch, regions["css"], "css"),

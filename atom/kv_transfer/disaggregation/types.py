@@ -482,12 +482,20 @@ class KVTransferTensors:
         pages.slot_regions = []
         return pages
 
-    def merge_pages(self, other: KVTransferTensors) -> None:
-        """Append another contributor's PAGE units (a draft's own pool).
+    def merge_pages_and_slot_regions(self, other: KVTransferTensors) -> None:
+        """Append another contributor's PAGE units (a draft's own pool), or its
+        per-request slot regions (a draft window kept as state).
 
         Replication is a whole-PAGE declaration: one sharded contributor makes
         the combined object sharded even when this one alone is replicated.
         """
+        if other.slot_regions:
+            # Only one has them: `ModelRunner._draft_state_owner` refuses two.
+            self.slot_regions = list(other.slot_regions)
+            self.num_slots = other.num_slots
+            self.slot_region_consumer_indices = other.slot_region_consumer_indices
+            self.slot_region_tp_segments = other.slot_region_tp_segments
+            self.slot_region_tp_replicated = other.slot_region_tp_replicated
         if not other.pages:
             return
         self.pages.extend(other.pages)
@@ -499,7 +507,8 @@ class KVTransferTensors:
         """Fix the block id space, and check every region is in it.
 
         Called once the last contributor's regions are in; a draft's are merged
-        after construction (`merge_pages`), so this cannot be a `__post_init__`.
+        after construction (`merge_pages_and_slot_regions`), so this cannot be a
+        `__post_init__`.
 
         A region that does not divide into exactly `num_blocks` units was
         registered in some other unit. Both ends would still agree on
