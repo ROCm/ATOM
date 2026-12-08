@@ -22,9 +22,9 @@ logger = logging.getLogger("atom")
 
 # Keys carried between pipeline stages. `sparse_kv_indices` is optional: present
 # only when a PP boundary splits a DSA IndexShare group (see model_runner).
-# `block_residual` is Kimi-K3's AttnRes block window [T, k, H]. `PP_AUX_KEY`
-# relays a drafter's target aux hidden states (`PPAuxRelay`, set/popped by
-# model_runner). Keys missing here are silently dropped by the send.
+# `block_residual` is Kimi-K3's written AttnRes prefix [T, closed_blocks, H].
+# `PP_AUX_KEY` relays a drafter's target aux hidden states (`PPAuxRelay`,
+# set/popped by model_runner). Keys missing here are silently dropped by the send.
 PP_AUX_KEY = "pp_aux"
 
 _PP_PROXY_KEYS = (
@@ -61,17 +61,21 @@ def init_pp_aware_dist_env(
     world_size: int,
     distributed_init_method: str,
     backend: str = "nccl",
+    local_rank: int = -1,
     data_parallel_size: int = 1,
     prefill_context_model_parallel_size: int = 1,
     decode_context_parallel_size: int = 1,
+    disable_custom_all_reduce: bool = False,
+    device_communicators: bool = True,
 ) -> None:
     """PP-aware distributed init (aiter's init_dist_env pins pp=1)."""
-    set_custom_all_reduce(True)
+    set_custom_all_reduce(not disable_custom_all_reduce)
     init_distributed_environment(
         world_size=world_size,
         rank=global_rank,
         distributed_init_method=distributed_init_method,
         backend=backend,
+        local_rank=local_rank,
         data_parallel_size=1,
     )
     ensure_model_parallel_initialized(
@@ -80,6 +84,7 @@ def init_pp_aware_dist_env(
         decode_context_model_parallel_size=decode_context_parallel_size,
         data_parallel_size=data_parallel_size,
         prefill_context_model_parallel_size=prefill_context_model_parallel_size,
+        device_communicators=device_communicators,
     )
 
     # No per-rank signal/input-buffer registration here (this used to copy

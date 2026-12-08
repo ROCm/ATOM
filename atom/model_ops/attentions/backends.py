@@ -39,6 +39,7 @@ from atom.model_ops.attentions.token_layout.batch_ids import (
     build_cu_seqlens,
     build_query_layout,
 )
+from atom.model_ops.attentions.token_layout.decode import mrope_decode_positions
 from atom.model_ops.attentions.token_layout.prefill import (
     PrefillBatch,
     prefill_positions,
@@ -48,7 +49,7 @@ from atom.model_ops.dcp_ops import dcp_prefill_slot_mapping
 from atom.utils import CpuGpuBuffer
 from atom.utils.block_convert import kv_indices_generate_triton
 from atom.utils.block_tables import block_table_state
-from atom.utils.forward_context import AttentionMetaData, AttnState
+from atom.utils.forward_context import AttentionMetaData, AttnState, Context
 from atom.utils.h2d import h2d_producer
 from atom.utils.tbo.ubatch_splitting import (
     NUM_TBO_UBATCHES,
@@ -111,6 +112,14 @@ class AttentionBackend(ABC):
 
 class AttentionMetadataBuilder(ABC, Generic[T]):
     """Abstract class for attention metadata builders."""
+
+    # Whether the builder keeps state it read from the checkpoint itself: a
+    # write of other weights in place (a weight cache `load`) leaves it.
+    keeps_checkpoint_state = False
+
+    #: The builder holding the per-request state when this one does not: a
+    #: draft's, set by `ModelRunner` once every builder exists.
+    state_owner = None
 
     @abstractmethod
     def __init__(self, block_size: int) -> None:
@@ -178,6 +187,9 @@ class AttentionMetadataBuilder(ABC, Generic[T]):
     def ubatch_forward(self, metadata):
         """Keep parent resources alive until all microbatch work is enqueued."""
         return nullcontext()
+
+    def publish_draft_state(self, metadata):
+        """Publish target state-slot addresses consumed by the draft forward."""
 
     def prepare_model_inputs(self, input_ids, metadata):
         """Prepare model inputs after state maintenance and final token staging."""
@@ -373,6 +385,10 @@ class AttentionMetadataBuilder(ABC, Generic[T]):
         """
         return StateTransfer.none()
 
+    def state_transfer_slots(self) -> int:
+        """State slots past the live ones, kept for a P/D producer's pushes."""
+        return 0
+
     def checkpoint_image_bytes(self) -> int | None:
         """Bytes of an Active Slot a checkpoint image has to hold.
 
@@ -402,6 +418,21 @@ class AttentionMetadataBuilder(ABC, Generic[T]):
         raise NotImplementedError(
             f"{type(self).__name__} owns per-request state but does not "
             "implement relocate_state_slots"
+        )
+
+    def owned_pool_layout(self):
+        """`(arena, PAGE regions)` of a paged pool this builder allocated
+        itself rather than carving from the runner's buffer, or None. A
+        backend that allocates its own arena (DeepSeek-V4.1) implements it, so
+        a pool-providing connector learns where its blocks are."""
+
+    def copy_paged_blocks(self, copies: Sequence[tuple[int, int]]) -> None:
+        """Copy whole paged blocks `(source, destination)` on the compute
+        stream, before the forward (a split pool demoting a private block into
+        its shared part). A backend whose pool can be split implements it."""
+        raise NotImplementedError(
+            f"{type(self).__name__} cannot copy paged blocks; "
+            "a share_ratio below 1 (umbp_pool connector) is not supported for this model"
         )
 
     def execute_paged_state_copies(
@@ -557,6 +588,18 @@ class AttentionMetadataBuilder(ABC, Generic[T]):
         declarations. A rollout sleep frees the runner's paged buffer, and a
         pool's views would hold it alive; `allocate_kv_cache_tensors` puts the
         backing back. A builder that holds no pool has nothing to drop.
+        """
+
+    def keeps_request_state(self) -> bool:
+        """Whether this builder keeps state per request that only
+        `release_requests` frees. Reported to the engine through
+        `ModelRunner.get_num_blocks`, which then sends finished requests."""
+        return False
+
+    def release_requests(self, request_ids) -> None:
+        """Free what this builder keeps per request for the finished
+        `request_ids`, after the last forward that carries them. A builder
+        that keeps nothing per request has nothing to free.
         """
 
     def build_kv_cache_tensor(self, module):
@@ -1147,19 +1190,13 @@ class CommonAttentionBuilder(PoolRowsMixin, AttentionMetadataBuilder[T], Generic
         width = scheduled_tokens if running_tokens is None else running_tokens
         positions = self._mrope_cpu_view(width)
         positions[:, scheduled_tokens:] = 0
-        lengths = batch.num_scheduled_tokens[: len(context_lens)]
-        offset = 0
-        for req_id, context_len, length in zip(batch.req_ids, context_lens, lengths):
-            start = int(context_len) - int(length)
-            stop = int(context_len)
-            delta = batch.mrope_position_deltas.get(req_id)
-            if delta is None:
-                base = np.arange(start, stop, dtype=np.int64)
-            else:
-                base = np.arange(start + int(delta), stop + int(delta), dtype=np.int64)
-            positions[:, offset : offset + int(length)] = base[None, :]
-            offset += int(length)
-
+        mrope_decode_positions(
+            batch.req_ids,
+            context_lens,
+            batch.num_scheduled_tokens[: len(context_lens)],
+            batch.mrope_position_deltas,
+            positions,
+        )
         return self._stage_mrope(width, group)
 
     @h2d_producer("early", runner="model_runner")
@@ -1223,7 +1260,7 @@ class CommonAttentionBuilder(PoolRowsMixin, AttentionMetadataBuilder[T], Generic
         group.publish()
 
     def decode_spans(self, batch: ScheduledBatch) -> tuple[int, np.ndarray, np.ndarray]:
-        """A pure-decode step's `(bs, per-request lengths, exclusive prefix sum)`.
+        """The decode region's `(bs, per-request lengths, exclusive prefix sum)`.
 
         One place, so no caller can pair a length vector with someone else's
         cumsum: both come off `num_scheduled_tokens` and the buffer
@@ -1233,7 +1270,7 @@ class CommonAttentionBuilder(PoolRowsMixin, AttentionMetadataBuilder[T], Generic
         bs = batch.total_seqs_num_decode
         return (
             bs,
-            batch.num_scheduled_tokens[:bs],
+            batch.num_scheduled_tokens[batch.total_seqs_num_prefill :],
             self.model_runner.forward_vars["cu_seqlens_q"].np[: bs + 1],
         )
 
@@ -1676,14 +1713,20 @@ class CommonAttentionBuilder(PoolRowsMixin, AttentionMetadataBuilder[T], Generic
         the LM head runs every running token, and `postprocess` cuts back to
         the scheduled ones, the one place it does.
         """
-        # Run state maintenance on the compute stream before the forward.
+        # Run state maintenance on the compute stream before the forward, on
+        # whichever builder holds the state.
         state_ops = batch.state_maintenance_ops
+        owner = self.state_owner or self
         if state_ops.relocations:
-            self.relocate_state_slots(state_ops.relocations)
+            owner.relocate_state_slots(state_ops.relocations)
         if state_ops.checkpoint_stores or state_ops.checkpoint_restores:
-            self.execute_paged_state_copies(
+            owner.execute_paged_state_copies(
                 state_ops.checkpoint_stores, state_ops.checkpoint_restores
             )
+        if state_ops.block_copies:
+            self.copy_paged_blocks(state_ops.block_copies)
+        if batch.is_mixed:
+            return self.prepare_mixed(batch, running_bs, running_tokens, ubatch_slices)
         if is_prefill:
             built = self.prepare_prefill(
                 batch, running_bs, running_tokens, ubatch_slices, pcp_groups
@@ -1692,6 +1735,9 @@ class CommonAttentionBuilder(PoolRowsMixin, AttentionMetadataBuilder[T], Generic
             built = self.prepare_decode(
                 batch, running_bs, running_tokens, max_seqlen_q, ubatch_slices
             )
+        if owner is not self:
+            # Its step addressing reads the positions and rows staged above.
+            owner.stage_step(batch, running_bs, running_tokens)
         attn_metadata = built[0]
         if attn_metadata.batch_id_per_q_token is None:
             # Published with the query prefix (`prepare_query_metadata`).
@@ -1705,10 +1751,44 @@ class CommonAttentionBuilder(PoolRowsMixin, AttentionMetadataBuilder[T], Generic
     # alone.
     supports_token_graph = False
 
+    def build_for_token_graph_capture(
+        self, tokens: int
+    ) -> tuple[AttentionMetaData, Context]:
+        """A request-less prefill of ``tokens`` rows for recording that
+        token-graph bucket. A dummy step: the model's eager regions hand back
+        a tensor of their output's shape (Kimi-K3's split regions, zeros) and
+        write no KV or state -- a replay runs them on the live step -- and the
+        segments need only its shape."""
+        limit = self.model_runner.config.max_num_batched_tokens
+        if not 0 < tokens <= limit:
+            raise ValueError(
+                f"token-graph bucket {tokens} is outside "
+                f"(0, max_num_batched_tokens={limit}]"
+            )
+        positions = self.model_runner.forward_vars["positions"].gpu[:tokens]
+        positions.zero_()
+        context = Context(
+            positions=positions,
+            is_prefill=True,
+            is_dummy_run=True,
+            scheduled_bs=1,
+            scheduled_tokens=tokens,
+            running_bs=1,
+            running_tokens=tokens,
+        )
+        return AttentionMetaData(max_seqlen_q=tokens, max_seqlen_k=tokens), context
+
     # The `running_bs` a prefill's model records some of its layers at as
     # `ReqGraph`s, each on `build_for_req_graph_capture`'s step
     # (`ModelRunner._record_prefill_req_graphs`). Empty: none.
     prefill_req_graph_sizes: tuple[int, ...] = ()
+
+    def prepare_mixed(self, batch, running_bs, running_tokens, ubatch_slices=None):
+        raise NotImplementedError(
+            f"{type(self).__name__} does not support mixed prefill+decode "
+            "batches: this metadata builder has no prepare_mixed. Disable "
+            "--enable-mixed-prefill-decode."
+        )
 
 
 class AttentionImpl(nn.Module):

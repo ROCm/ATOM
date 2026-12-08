@@ -38,15 +38,19 @@ def _runner(monkeypatch, *, dp_size, enable_tbo, warmup_tokens=16384):
         max_num_seqs=256,
         enable_dp_attention=True,
         enable_tbo=enable_tbo,
+        max_num_batched_tokens=warmup_tokens,
         prefill_context_parallel_size=1,
         speculative_config=None,
     )
     runner.block_size, runner.label = 16, "test"
-    runner.tokenID_processor = SimpleNamespace(clean=lambda: None)
+    runner.tokenID_processor = SimpleNamespace(clean=lambda: None, is_pd_producer=False)
     runner.warmup_max_tokens = lambda: warmup_tokens
     forwards = []
 
     def forward(batch):
+        # The DP decode warmup after the prefills is test_warmup_batch_phase's.
+        if not batch.has_prefill:
+            return
         # The group's decision from this rank's vote, every rank casting the
         # same one: each warms up the same batch.
         meets_min, can_split, ub0, ub1 = runner._local_tbo_eligibility(batch)

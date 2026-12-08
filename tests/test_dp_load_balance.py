@@ -72,6 +72,7 @@ def _make_mgr(
     mgr._rank_reqs = [0] * n_ranks
     mgr._rank_tokens = [0] * n_ranks
     mgr._seq_load = {}
+    mgr._seq_id_to_callback = {}
     mgr._prefix_router = None
     mgr._lb_lock = Lock()
     mgr._backlog = BacklogLedger(n_ranks) if strategy == "share_cache" else None
@@ -470,6 +471,19 @@ def test_resolve_and_validate_hints_rejects_out_of_range_without_side_effects():
     assert mgr._seq_load == {}
 
 
+def test_a_batch_with_a_bad_rank_hint_registers_no_callback():
+    # No engine receives the batch, so a callback registered for it would never
+    # see a terminal output to retire it.
+    mgr = _make_mgr(2, strategy="least_requests")
+    mgr.pp_size = 1
+    mgr._seq_id_to_callback = {}
+    seq = _FakeSeq("bad", 10, data_parallel_rank=2)
+    seq.stream_callback = lambda output: None
+    with pytest.raises(ValueError, match="data_parallel_rank=2"):
+        mgr._add_prepared_requests([seq])
+    assert mgr._seq_id_to_callback == {}
+
+
 def test_resolve_and_validate_hints_accepts_and_returns_resolved():
     mgr = _make_mgr(4, strategy="least_requests")
     # In-range hint and no-hint (None) are both fine, and the resolved hints are
@@ -511,6 +525,41 @@ def test_send_failure_rolls_back_undispatched_charge():
     assert mgr._rank_reqs == [1, 1, 0, 0]
     assert mgr._rank_tokens == [10, 10, 0, 0]
     assert set(mgr._seq_load.keys()) == {0, 1}
+
+
+class _SendSocket:
+    def __init__(self, fail=False):
+        self.fail = fail
+
+    def send_multipart(self, parts, copy=False):
+        if self.fail:
+            raise RuntimeError("send failed")
+
+
+@pytest.mark.parametrize("strategy", ["least_requests", "round_robin"])
+def test_a_failed_send_drops_the_callbacks_of_seqs_no_rank_received(strategy):
+    # No terminal output ever reaches a seq no rank received, so nothing else
+    # would retire its callback; a dispatched rank's seqs keep theirs.
+    mgr = _make_mgr(4, strategy=strategy)
+    mgr.pp_size = 1
+    mgr.engine_core_identities = [b"e0", b"e1", b"e2", b"e3"]
+    mgr.input_sockets = [_SendSocket(), _SendSocket(), _SendSocket(fail=True)]
+    mgr.input_sockets.append(_SendSocket())
+    seqs = [_FakeSeq(i, num_prompt_tokens=10, data_parallel_rank=i) for i in range(4)]
+    for seq in seqs:
+        seq.stream_callback = lambda output: None
+    with pytest.raises(RuntimeError):
+        mgr._add_prepared_requests(seqs)
+    assert set(mgr._seq_id_to_callback) == {0, 1}
+
+    one = _make_mgr(1, strategy=strategy)
+    one.pp_size = 1
+    one.engine_core_identities, one.input_sockets = [b"e0"], [_SendSocket(fail=True)]
+    seq = _FakeSeq("only", num_prompt_tokens=10)
+    seq.stream_callback = lambda output: None
+    with pytest.raises(RuntimeError):
+        one._add_prepared_requests([seq])
+    assert one._seq_id_to_callback == {}
 
 
 def test_reset_clears_even_with_charged_in_flight():
@@ -571,7 +620,7 @@ def test_concurrent_store_dispatch_accounts_in_socket_send_order():
 
     mgr = _make_mgr(1, strategy="share_cache")
 
-    mgr._prefix_router = ShareCacheRouter(OffloadTierProfile(True, 0, 256, True), 100)
+    mgr._prefix_router = ShareCacheRouter(OffloadTierProfile(True, 0, 256, True))
     first_sent, second_started = Event(), Event()
     order = []
 
@@ -2296,7 +2345,7 @@ def test_share_cache_explicit_rank_records_completed_prefix():
     from atom.model_engine.dp_routing.policies import ShareCachePolicy
     from atom.model_engine.dp_routing.share_cache import ShareCacheRouter
 
-    router = ShareCacheRouter(OffloadTierProfile(True, 0, 256, True), 100)
+    router = ShareCacheRouter(OffloadTierProfile(True, 0, 256, True))
     policy = ShareCachePolicy(
         router, lambda: [0, 0], lambda: [0, 0], lambda r: 0, lambda: 0
     )
@@ -2340,7 +2389,7 @@ def test_late_reuse_miss_splits_a_merged_placement_credit_boundary():
     from atom.kv_transfer.offload.tier import OffloadTierProfile
     from atom.model_engine.dp_routing.share_cache import ShareCacheRouter
 
-    router = ShareCacheRouter(OffloadTierProfile(True, 0, 1), 64)
+    router = ShareCacheRouter(OffloadTierProfile(True, 0, 1))
     a, b, c = (_chain_seq(11, 1280), _chain_seq(12, 1408), _chain_seq(13, 1408))
     for item in (a,):
         route = router.place(item, 0, 2)
@@ -2360,7 +2409,7 @@ def test_share_cache_completed_hit_is_not_a_producing_source():
     from atom.kv_transfer.offload.tier import OffloadTierProfile
     from atom.model_engine.dp_routing.share_cache import ShareCacheRouter
 
-    router = ShareCacheRouter(OffloadTierProfile(True, 128, 256, True), 100)
+    router = ShareCacheRouter(OffloadTierProfile(True, 128, 256, True))
     first = _chain_seq(21, 768)
     route = router.select(first, [0, 0], [0, 0], None, None)
     router.charge(first.id, route.credit)
@@ -2532,3 +2581,67 @@ def test_prefix_spread_index_counters_are_exported_in_router_statistics():
     assert snapshot["prefix_index"]["tail_trim_total"] == 1
     # Without the prefix router the section is absent.
     assert "prefix_index" not in _make_mgr(2).get_dp_router_statistics()
+
+
+def test_a_pool_sharing_margin_lets_sessions_move():
+    """A connector whose ranks share their pools sets the margin; the session
+    policy then watches each rank's requests (`SessionPolicy.rank_reqs`)."""
+    plain = _make_mgr(4, session_affinity=True)
+    assert plain._get_dp_policy().rank_reqs is None
+    shared = _make_mgr(4, session_affinity=True)
+    shared._session_migrate_margin = 0.25
+    policy = shared._get_dp_policy()
+    assert policy.margin == 0.25
+    assert policy.rank_reqs() is shared._rank_reqs
+
+
+def _session_on_rank(mgr, session, reqs):
+    """Pin `session` to a rank, then set every rank's request count."""
+    (owner,) = _route(mgr, [_FakeSeq(f"{session}-0", dp_session_id=session)])
+    mgr._rank_reqs = list(reqs(owner))
+    return owner
+
+
+def test_a_crowded_rank_moves_its_session_to_the_emptiest_over_a_shared_pool():
+    mgr = _make_mgr(4, session_affinity=True)
+    mgr._session_migrate_margin = 0.25
+    owner = _session_on_rank(
+        mgr,
+        "s",
+        lambda o: [12 if r == o else (0 if r == (o + 1) % 4 else 4) for r in range(4)],
+    )
+    emptiest = (owner + 1) % 4
+    (rank,) = _route(mgr, [_FakeSeq("s-1", dp_session_id="s")])
+    assert rank == emptiest
+    assert mgr._dp_route_counters["affinity_spill_total"] == 1
+    # The session now lives there.
+    mgr._rank_reqs = [5, 5, 5, 5]
+    assert _route(mgr, [_FakeSeq("s-2", dp_session_id="s")]) == [emptiest]
+
+
+def test_a_session_stays_while_its_rank_is_within_the_margin():
+    mgr = _make_mgr(4, session_affinity=True)
+    mgr._session_migrate_margin = 0.25
+    # Over the mean, but by less than the margin.
+    owner = _session_on_rank(mgr, "s", lambda o: [6 if r == o else 5 for r in range(4)])
+    assert _route(mgr, [_FakeSeq("s-1", dp_session_id="s")]) == [owner]
+    assert mgr._dp_route_counters["affinity_spill_total"] == 0
+
+
+def test_a_session_stays_when_no_rank_is_much_emptier():
+    mgr = _make_mgr(4, session_affinity=True)
+    mgr._session_migrate_margin = 0.25
+    # The owner is past the margin, but no rank is that far below the mean.
+    owner = _session_on_rank(
+        mgr, "s", lambda o: [20 if r == o else 10 for r in range(4)]
+    )
+    assert _route(mgr, [_FakeSeq("s-1", dp_session_id="s")]) == [owner]
+
+
+def test_without_a_shared_pool_a_crowded_session_stays():
+    mgr = _make_mgr(4, session_affinity=True)
+    owner = _session_on_rank(
+        mgr, "s", lambda o: [40 if r == o else 0 for r in range(4)]
+    )
+    assert _route(mgr, [_FakeSeq("s-1", dp_session_id="s")]) == [owner]
+    assert mgr._dp_route_counters["affinity_spill_total"] == 0
