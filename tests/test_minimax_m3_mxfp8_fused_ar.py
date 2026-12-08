@@ -512,7 +512,20 @@ def test_the_helper_passes_shuffle_to_the_tp_wrapper_and_on_to_aiter(mods, monke
     assert fused.call_args.kwargs["shuffle"] is True
     ln.fused_allreduce_gemma_rms_norm_quant(x, x, norm, *MXFP8)
     assert "shuffle" not in fused.call_args.kwargs
+    # reduced: no all-reduce, the norm's own launch writes the shuffled layout
+    seen = {}
+
+    def norm_mxfp8(x, w, eps, residual=None, shuffle=False):
+        seen["shuffle"] = shuffle
+        return x, x, residual
+
+    monkeypatch.setattr(
+        "atom.model_ops.gemma_rmsnorm_mxfp8.gemma_rmsnorm_mxfp8", norm_mxfp8
+    )
+    fused.reset_mock()
+    ln.fused_allreduce_gemma_rms_norm_quant(
+        x, x, norm, *MXFP8, shuffle=True, reduced=True
+    )
+    assert seen == {"shuffle": True} and not fused.called
     with pytest.raises(ValueError, match="shuffle"):
-        ln.fused_allreduce_gemma_rms_norm_quant(
-            x, x, norm, *MXFP8, shuffle=True, reduced=True
-        )
+        ln.fused_allreduce_gemma_rms_norm_quant(x, x, norm, shuffle=True)

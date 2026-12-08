@@ -84,3 +84,43 @@ def test_gemma_rmsnorm_mxfp8(rows, with_res):
     assert int(step.max()) <= 1, int(step.max())
     exact = (q.view(torch.uint8) == ref_q.view(torch.uint8)).float().mean().item()
     assert exact > 0.995, exact
+
+
+@pytest.mark.parametrize("rows", [1, 17, 136, 200, 512])
+@pytest.mark.parametrize("with_res", [False, True])
+def test_gemma_rmsnorm_mxfp8_shuffled(rows, with_res):
+    """``shuffle=True`` writes the row-major call's bytes in the preshuffled GEMM
+    operand layout (aiter ``shuffle_weight(layout=(16, 16))`` codes,
+    ``shuffle_scale_a16w4`` scales; padding rows unwritten, not compared)."""
+    from aiter.ops.shuffle import shuffle_scale_a16w4, shuffle_weight
+
+    from atom.model_ops.gemma_rmsnorm_mxfp8 import gemma_rmsnorm_mxfp8
+
+    torch.manual_seed(rows)
+    K = 6144
+    w = (torch.randn(K, device="cuda") * 0.3).to(torch.bfloat16)
+    x = (torch.randn(rows, K, device="cuda") * 3).to(torch.bfloat16)
+    res = (torch.randn(rows, K, device="cuda") * 3).to(torch.bfloat16)
+    q, s, r = gemma_rmsnorm_mxfp8(x, w, 1e-6, res if with_res else None)
+    qs, ss, rs = gemma_rmsnorm_mxfp8(
+        x, w, 1e-6, res if with_res else None, shuffle=True
+    )
+    r16, r32 = -(-rows // 16) * 16, -(-rows // 32) * 32
+    assert qs.shape == (r16, K) and ss.shape == (r32, K // 32)
+    # the expected bytes, and which of them the real rows own (a marker through the same shuffles)
+    qp = torch.zeros(r16, K, dtype=torch.uint8, device="cuda")
+    qp[:rows] = q.view(torch.uint8)
+    sp = torch.zeros(r32, K // 32, dtype=torch.uint8, device="cuda")
+    sp[:rows] = s.view(torch.uint8)
+    qm = torch.zeros_like(qp)
+    qm[:rows] = 1
+    sm = torch.zeros_like(sp)
+    sm[:rows] = 1
+    want_q = shuffle_weight(qp, layout=(16, 16)).view(-1)
+    own_q = shuffle_weight(qm, layout=(16, 16)).view(-1).bool()
+    shuf_s = lambda t: shuffle_scale_a16w4(t, 1, False).contiguous().view(-1)
+    want_s, own_s = shuf_s(sp), shuf_s(sm).bool()
+    assert torch.equal(qs.view(torch.uint8).view(-1)[own_q], want_q[own_q])
+    assert torch.equal(ss.view(torch.uint8).view(-1)[own_s], want_s[own_s])
+    if with_res:
+        assert torch.equal(r, rs)

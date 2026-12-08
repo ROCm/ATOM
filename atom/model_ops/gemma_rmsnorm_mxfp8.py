@@ -40,6 +40,7 @@ def _gemma_rmsnorm_mxfp8_kernel(
     G: tl.constexpr,  # K / 32
     GP: tl.constexpr,  # G rounded up to a power of two
     HAS_RES: tl.constexpr,
+    SHUFFLE: tl.constexpr,  # write the preshuffled GEMM operand layout
 ):
     row = tl.program_id(0).to(tl.int64)
     groups = tl.arange(0, GP)
@@ -56,8 +57,22 @@ def _gemma_rmsnorm_mxfp8_kernel(
     w = tl.load(w_ptr + offs, mask=mask, other=0.0).to(tl.float32)
     y = (x * tl.rsqrt(var + eps) * (1.0 + w)).to(tl.bfloat16).to(tl.float32)
     q, code, _ = fp8_groups(y)
-    tl.store(q_ptr + row * K + offs, q, mask=mask)
-    tl.store(s_ptr + row * G + groups, code.to(tl.uint8), mask=groups < G)
+    if SHUFFLE:
+        # codes: aiter shuffle_weight(layout=(16, 16)) of [ceil16(M), K] -- 16-row tiles, each 32-K block two 16-byte
+        # halves of the tile's 16 rows; scales: shuffle_scale_a16w4(., 1, False) of [ceil32(M), G] -- per 32-row group
+        # and 8-group K block, [K lane 4][row 16][K pack 2][row half 2] bytes
+        kb, kh, kk = offs // 32, (offs // 16) % 2, offs % 16
+        q_off = ((row // 16 * (K // 32) + kb) * 2 + kh) * 256 + (row % 16) * 16 + kk
+        s_off = (
+            ((((row // 32) * (G // 8) + groups // 8) * 4 + groups % 4) * 16 + row % 16)
+            * 2
+            + (groups // 4) % 2
+        ) * 2 + (row // 16) % 2
+        tl.store(q_ptr + q_off, q, mask=mask)
+        tl.store(s_ptr + s_off, code.to(tl.uint8), mask=groups < G)
+    else:
+        tl.store(q_ptr + row * K + offs, q, mask=mask)
+        tl.store(s_ptr + row * G + groups, code.to(tl.uint8), mask=groups < G)
 
 
 def gemma_rmsnorm_mxfp8(
@@ -65,18 +80,25 @@ def gemma_rmsnorm_mxfp8(
     weight: torch.Tensor,  # [K]
     eps: float,
     residual: torch.Tensor | None = None,
+    shuffle: bool = False,
 ):
     """``GemmaRMSNorm(x [+ residual])`` quantized to MXFP8: ``(values [M, K]
-    E4M3, scales [M, K / 32] E8M0, residual out or None)``."""
+    E4M3, scales [M, K / 32] E8M0, residual out or None)``. ``shuffle``: the
+    same bytes as the preshuffled GEMM operand instead -- values
+    ``shuffle_weight(layout=(16, 16))`` of ``[ceil16(M), K]``, scales
+    ``shuffle_scale_a16w4(., 1, False)`` of ``[ceil32(M), K / 32]`` (K a
+    multiple of 256); the padding rows are left unwritten."""
     M, K = x.shape
     assert x.dtype == torch.bfloat16 and K % 32 == 0 and x.stride(1) == 1
+    assert not shuffle or K % 256 == 0
     assert residual is None or (
         residual.shape == x.shape
         and residual.dtype == x.dtype
         and residual.stride(1) == 1
     )
-    q = torch.empty(M, K, dtype=FP8_DTYPE, device=x.device)
-    s = torch.empty(M, K // 32, dtype=torch.uint8, device=x.device)
+    code_rows, scale_rows = (-(-M // 16) * 16, -(-M // 32) * 32) if shuffle else (M, M)
+    q = torch.empty(code_rows, K, dtype=FP8_DTYPE, device=x.device)
+    s = torch.empty(scale_rows, K // 32, dtype=torch.uint8, device=x.device)
     res_out = torch.empty_like(x) if residual is not None else None
     if M:
         _gemma_rmsnorm_mxfp8_kernel[(M,)](
@@ -84,6 +106,6 @@ def gemma_rmsnorm_mxfp8(
             x if res_out is None else res_out,
             x.stride(0), 0 if residual is None else residual.stride(0), float(eps),
             K=K, G=K // 32, GP=1 << (K // 32 - 1).bit_length(),
-            HAS_RES=residual is not None, num_warps=8,
+            HAS_RES=residual is not None, SHUFFLE=shuffle, num_warps=8,
         )  # fmt: skip
     return q, s.view(_E8M0), res_out

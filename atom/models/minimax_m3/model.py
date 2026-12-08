@@ -670,7 +670,8 @@ class MiniMaxM3MoE(nn.Module):
         all-reduce fused in on a step `tp_small_rows` left TP-partial, without
         it on a MegaMoE step. ``mxfp8``: the norm that also quantizes to MXFP8
         -> (codes, scales, residual); ``shuffle``: as the preshuffled GEMM
-        operand, on a step this block left TP-partial (the AR writes it)."""
+        operand (the AR writes it on a step this block left TP-partial, the
+        norm's own launch on a MegaMoE step)."""
         norm = self.tp_small_layers[1].input_layernorm
         reduced = not self.tp_small_rows(hidden_states.shape[0])
         if mxfp8:
@@ -1073,8 +1074,9 @@ class MiniMaxM3SparseAttention(nn.Module):
         """Whether this forward's ``m``-row MXFP8 input AR + RMSNorm writes the
         chain's activation preshuffled (`fused_ar_mxfp8_shuffled_served`; the
         chain reads it ~1.6 us faster at 64 rows than the row-major codes): an
-        eager step that takes the chain (`qkv_front`), at the rows its
-        one-launch tier serves. Asked by the decoder layer before the AR."""
+        eager step that takes the chain (`qkv_front`), at the rows aiter asks
+        for it (`shuffled_rows`: the one-launch tier's 17-64 and the split
+        tier's 129-512). Asked by the decoder layer before the AR / norm."""
         return (
             self.qkv_chain
             and self.qkv_chain_shuffled_input
@@ -1083,7 +1085,7 @@ class MiniMaxM3SparseAttention(nn.Module):
             # aiter serves the shuffled output in the AR launch only inside a graph
             # capture; an eager step would pay a separate relayout
             and torch.cuda.is_current_stream_capturing()
-            and self._takes_chain(m)
+            and self._takes_chain(m, "shuffled")
         )
 
     def qkv_front(
@@ -1404,10 +1406,11 @@ class MiniMaxM3DecoderLayer(nn.Module):
         elif input_ar_quant == _MXFP8_QUANT and self.prev_tp_small_block is not None:
             # After a TP MegaMoE block whose decode-size steps are TP-partial:
             # the same add + norm + MXFP8, its all-reduce decided per step;
-            # preshuffled for the chain on a step it all-reduces here (eager:
+            # preshuffled for the chain (the AR writes it on a step it
+            # all-reduces here, the norm's own launch on a MegaMoE step; eager:
             # `takes_shuffled_input` is False in compiled code, so no custom op)
             block = self.prev_tp_small_block[0]
-            if shuffle_ok and block.tp_small_rows(hidden_states.shape[0]):
+            if shuffle_ok:
                 hidden_states_layout = "shuffled"
                 hidden_states, hidden_states_scale, residual = block.tp_mega_next_norm(
                     hidden_states, residual, mxfp8=True, shuffle=True
@@ -1420,9 +1423,7 @@ class MiniMaxM3DecoderLayer(nn.Module):
                 )
         elif input_ar_quant is not None:
             # the chain's activation preshuffled by the AR itself where it can
-            shuffle = (
-                shuffle_ok and input_ar_quant == _MXFP8_QUANT and not self.input_reduced
-            )
+            shuffle = shuffle_ok and input_ar_quant == _MXFP8_QUANT
             hidden_states, hidden_states_scale, residual = (
                 fused_allreduce_gemma_rms_norm_quant(
                     hidden_states,
@@ -1590,13 +1591,17 @@ class MiniMaxM3Model(nn.Module):
         weight is not preshuffled stays off, and alone it must not make a capture
         run the eager forward, `runs_eager`)."""
         self._qkv_chain_rows = None
-        if any(
-            getattr(self.layers[i].self_attn, "qkv_chain", False)
-            for i in range(self.start_layer, self.end_layer)
-        ):
+        attns = [
+            self.layers[i].self_attn for i in range(self.start_layer, self.end_layer)
+        ]
+        if any(getattr(a, "qkv_chain", False) for a in attns):
             from atom.model_ops.minimax_m3 import qkv_chain
 
-            self._qkv_chain_rows = qkv_chain.chain_supported
+            # the split tier's 129-512 rows take the chain only on the shuffled activation
+            shuffled = any(getattr(a, "qkv_chain_shuffled_input", False) for a in attns)
+            self._qkv_chain_rows = (
+                qkv_chain.capture_rows if shuffled else qkv_chain.chain_supported
+            )
 
     def _wire_tp_small_moe(self) -> None:
         """TP MegaMoE's decode-size steps (`MiniMaxM3MoE.tp_small_rows`): pair
