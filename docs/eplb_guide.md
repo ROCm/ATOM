@@ -152,9 +152,12 @@ The busiest rank's tiles set the time and the token split barely matters, but
 every rank already activates nearly all of its experts in a step, so moving
 experts can only trim the hot experts' extra tiles. In serving, re-placing
 experts to balance either the tokens or the active experts of each rank
-(experimental decode policies, no redundant experts) left the kernel at 177 us
-a call (trace before and after) and the D step time within run-to-run
-noise.
+(experimental decode policies, no redundant experts, without decode statistics)
+left the kernel at 177 us a call (trace before and after) and the D step time
+within run-to-run noise. That kernel is the decode CUDA graph's MegaMoE
+small-input staged route (`megamoe_small_stage1_t32x256x256...fused256`,
+`--moe-backend mega`, AITER `7ecd46b07` with 32-row tiles; AITER main now
+picks 64-row tiles there), about 53% of D's GPU time.
 
 ### DeepSeek-V4.1-Flash, decode instance with decode statistics
 
