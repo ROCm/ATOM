@@ -279,9 +279,6 @@ tp_mega_moe_forward_op = direct_register_custom_op(
 #   `tp_mega_next_norm(hidden_states, residual) -> (normed, residual)`
 #   `tp_mega_next_norm_mxfp8(hidden_states, residual) -> (codes, scales, residual)`
 #   (the MXFP8 input norm: E4M3 codes, row-major group-32 E8M0 scales)
-#   `tp_mega_next_norm_mxfp8_shuffled(hidden_states, residual)` -> the same
-#   bytes as the preshuffled GEMM operand (rows padded to 16 / 32), on a step
-#   whose rows are all-reduced here (`tp_small_rows`)
 
 
 def _tp_mega_block(layer_name: str):
@@ -308,26 +305,6 @@ def tp_mega_next_norm_mxfp8(
     return block.tp_mega_next_norm(hidden_states, residual, mxfp8=True)
 
 
-def tp_mega_next_norm_mxfp8_shuffled(
-    hidden_states: torch.Tensor, residual: torch.Tensor, layer_name: str
-) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-    block = _tp_mega_block(layer_name)
-    return block.tp_mega_next_norm(hidden_states, residual, mxfp8=True, shuffle=True)
-
-
-def _shuffled_mxfp8_fake(hidden_states, residual, layer_name):
-    rows, hidden = hidden_states.shape
-    return (
-        hidden_states.new_empty(
-            (-(-rows // 16) * 16, hidden), dtype=torch.float8_e4m3fn
-        ),
-        hidden_states.new_empty(
-            (-(-rows // 32) * 32, hidden // 32), dtype=torch.float8_e8m0fnu
-        ),
-        torch.empty_like(residual),
-    )
-
-
 tp_mega_next_norm_op = direct_register_custom_op(
     op_name="tp_mega_next_norm",
     op_func=tp_mega_next_norm,
@@ -350,13 +327,6 @@ tp_mega_next_norm_mxfp8_op = direct_register_custom_op(
         ),
         torch.empty_like(residual),
     ),
-)
-
-tp_mega_next_norm_mxfp8_shuffled_op = direct_register_custom_op(
-    op_name="tp_mega_next_norm_mxfp8_shuffled",
-    op_func=tp_mega_next_norm_mxfp8_shuffled,
-    mutates_args=(),
-    fake_impl=_shuffled_mxfp8_fake,
 )
 
 

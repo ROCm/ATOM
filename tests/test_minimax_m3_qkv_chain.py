@@ -911,7 +911,14 @@ def test_the_paired_tp_mega_norm_asks_for_the_shuffled_activation(
     attn.qkv_proj = None
     attn.qkv_chain = True
     attn.takes_shuffled_input = lambda rows: takes
-    block = SimpleNamespace(layer_name="L0.moe", tp_small_rows=lambda rows: small)
+    block = SimpleNamespace(
+        layer_name="L0.moe",
+        tp_small_rows=lambda rows: small,
+        tp_mega_next_norm=lambda h, r, mxfp8, shuffle: called.append(
+            ("direct", mxfp8, shuffle)
+        )
+        or (h, "s", r),
+    )
     layer.prev_tp_small_block = (block,)
     layer.tp1 = False
     layer.is_moe_layer = True
@@ -921,18 +928,16 @@ def test_the_paired_tp_mega_norm_asks_for_the_shuffled_activation(
     layer.post_attention_layernorm = None
     layer.input_ar_mxfp8, layer.post_attention_ar_mxfp8 = True, False
     monkeypatch.setattr(m.model, "_linear_consumes_per_token_fp8", lambda lin: False)
-    for name in ("tp_mega_next_norm_mxfp8_op", "tp_mega_next_norm_mxfp8_shuffled_op"):
-        monkeypatch.setattr(
-            m.model,
-            name,
-            lambda h, r, ln, name=name: called.append((name, ln)) or (h, "s", r),
-        )
+    monkeypatch.setattr(
+        m.model,
+        "tp_mega_next_norm_mxfp8_op",
+        lambda h, r, ln: called.append(("op", ln)) or (h, "s", r),
+    )
     monkeypatch.setattr(
         m.model, "fused_allreduce_gemma_rms_norm", lambda h, r, norm: (h, r)
     )
     layer.forward(torch.zeros(2), torch.zeros(2, 4), torch.zeros(2, 4))
-    op = "tp_mega_next_norm_mxfp8_shuffled_op" if want else "tp_mega_next_norm_mxfp8_op"
-    assert called == [(op, "L0.moe")]
+    assert called == ([("direct", True, True)] if want else [("op", "L0.moe")])
     assert got.get("hidden_states_layout", "row") == ("shuffled" if want else "row")
 
 

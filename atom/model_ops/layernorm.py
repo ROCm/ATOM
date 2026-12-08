@@ -1308,12 +1308,10 @@ def fused_ar_mxfp8_shuffled_served() -> bool:
     if not fused_ar_mxfp8_served():
         return False
     try:
-        from aiter.dist.device_communicators.flydsl_backends import (
-            pull_mxfp8_shuffled_enabled,
-        )
+        from aiter.dist.ar_rms_quant import GROUP_QUANTS
     except ImportError:
         return False
-    return pull_mxfp8_shuffled_enabled()
+    return "mxfp8_shuffled" in GROUP_QUANTS
 
 
 def fused_allreduce_gemma_rms_norm_mxfp8_served(linear: nn.Module) -> bool:

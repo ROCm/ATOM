@@ -59,7 +59,6 @@ from atom.model_ops.minimax_m3.sparse_attn import (
 from atom.model_ops.module_dispatch_ops import (
     tp_mega_moe_forward_op,
     tp_mega_next_norm_mxfp8_op,
-    tp_mega_next_norm_mxfp8_shuffled_op,
     tp_mega_next_norm_op,
 )
 from atom.model_ops.moe import FusedMoE, Mxfp4MoEMethod
@@ -1404,7 +1403,8 @@ class MiniMaxM3DecoderLayer(nn.Module):
         elif input_ar_quant == _MXFP8_QUANT and self.prev_tp_small_block is not None:
             # After a TP MegaMoE block whose decode-size steps are TP-partial:
             # the same add + norm + MXFP8, its all-reduce decided per step;
-            # preshuffled for the chain where this step all-reduces here.
+            # preshuffled for the chain on a step it all-reduces here (eager:
+            # `takes_shuffled_input` is False in compiled code, so no custom op)
             block = self.prev_tp_small_block[0]
             rows = hidden_states.shape[0]
             if (
@@ -1412,15 +1412,16 @@ class MiniMaxM3DecoderLayer(nn.Module):
                 and self.self_attn.takes_shuffled_input(rows)
                 and block.tp_small_rows(rows)
             ):
-                op, hidden_states_layout = (
-                    tp_mega_next_norm_mxfp8_shuffled_op,
-                    "shuffled",
+                hidden_states_layout = "shuffled"
+                hidden_states, hidden_states_scale, residual = block.tp_mega_next_norm(
+                    hidden_states, residual, mxfp8=True, shuffle=True
                 )
             else:
-                op = tp_mega_next_norm_mxfp8_op
-            hidden_states, hidden_states_scale, residual = op(
-                hidden_states, residual, block.layer_name
-            )
+                hidden_states, hidden_states_scale, residual = (
+                    tp_mega_next_norm_mxfp8_op(
+                        hidden_states, residual, block.layer_name
+                    )
+                )
         elif input_ar_quant is not None:
             # the chain's activation preshuffled by the AR itself where it can
             shuffle = (
