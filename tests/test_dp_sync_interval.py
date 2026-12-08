@@ -11,8 +11,8 @@ with the other engines' (`EngineUtilityHandler._together_on_every_rank`).
 import ast
 import queue
 import threading
-from pathlib import Path
 from collections import deque
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
