@@ -610,8 +610,13 @@ class DSV4PageSlotCodec:
         *,
         device: torch.device | str,
         stream: torch.cuda.Stream,
+        pinned_upload: bool = False,
     ) -> _PreparedBlockIdGroups:
         """Validate all PAGE groups, then upload their IDs once before staging.
+
+        ``pinned_upload``: copy the IDs from pinned host memory, an enqueue
+        that never waits on the host for ``stream`` (a pageable upload may);
+        the caching host allocator keeps the pinned block until the copy ran.
 
         The caller must retain the returned owner through the pipeline fence,
         including recovery, and use the same explicit stream for every launch.
@@ -653,12 +658,21 @@ class DSV4PageSlotCodec:
             ):
                 region_plan = self._region_plan(DSV4PayloadKind.PAGE, stream=stream)
                 with torch.cuda.stream(stream):
-                    device_ids = upload_numpy(np.asarray(ids, np.int64), target)
+                    host_ids = np.asarray(ids, np.int64)
+                    device_ids = (
+                        torch.from_numpy(host_ids)
+                        .pin_memory()
+                        .to(target, non_blocking=True)
+                        if pinned_upload
+                        else upload_numpy(host_ids, target)
+                    )
         return _PreparedBlockIdGroups(
             self, stream, plans, tuple(offsets), device_ids, region_plan
         )
 
     supports_strided_restore = True
+    # `prepare_block_id_groups(..., pinned_upload=True)` is available.
+    supports_pinned_id_upload = True
 
     def _copy_prepared_block_id_group(
         self,

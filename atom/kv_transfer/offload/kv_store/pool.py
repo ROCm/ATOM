@@ -157,6 +157,8 @@ class TransferSlotPool:
         self._exhausted: set[str] = set()
         self._cond = threading.Condition()
         self._closed = False
+        # Bumped by every release and quarantine; see `wait_for_release`.
+        self._releases = 0
 
     def holding(self) -> threading.Condition:
         """The pool's lock, re-entrant: no slot is acquired while it is held."""
@@ -178,6 +180,12 @@ class TransferSlotPool:
         region = self._region(region)
         with self._cond:
             return self._quarantined[region]
+
+    def free_count(self, region: str) -> int:
+        """Slots of the region free right now: a snapshot (stats and tests)."""
+        region = self._region(region)
+        with self._cond:
+            return len(self._free[region])
 
     def window(self, region: str, n_threads: int) -> int:
         """Slots one of ``n_threads`` threads may hold at once in ``region``.
@@ -225,6 +233,59 @@ class TransferSlotPool:
                 # leave the region too small for `n`.
                 self._cond.wait()
 
+    def try_acquire(
+        self, region: str, n: int, *, run_only: bool = False
+    ) -> list[Slot] | None:
+        """``acquire`` without the wait: None unless ``n`` slots are free now,
+        and with ``run_only`` unless ``n`` consecutive ones are. For a caller
+        whose own leases (the deferred unpack's) are what it waits for, so it
+        returns them itself between tries (`wait_for_release`).
+
+        Raises as ``acquire`` does.
+        """
+        region = self._region(region)
+        n = int(n)
+        if n <= 0 or n > self._capacity[region]:
+            raise ValueError(
+                f"cannot acquire {n} slots of the {self._capacity[region]}-slot "
+                f"{region} region"
+            )
+        with self._cond:
+            if self._closed:
+                raise RuntimeError("the transfer pool is closed")
+            quarantined = self._quarantined[region]
+            usable = self._capacity[region] - quarantined
+            if n > usable:
+                raise SlotPoolExhausted(
+                    f"the {region} region has {usable} usable slots of "
+                    f"{self._capacity[region]} ({quarantined} quarantined); "
+                    f"{n} requested"
+                )
+            if len(self._free[region]) < n:
+                return None
+            slots = self._take_locked(region, n, run_only=run_only)
+            if slots is None:
+                return None
+            for slot in slots:
+                slot.leased = True
+            return slots
+
+    @property
+    def releases(self) -> int:
+        """Releases and quarantines so far: a mark for `wait_for_release`."""
+        with self._cond:
+            return self._releases
+
+    def wait_for_release(self, timeout: float, since: int | None = None) -> bool:
+        """Wait at most ``timeout`` seconds for a release or quarantine after
+        mark ``since`` (``releases``; now if None); True if one came (or the
+        pool closed)."""
+        with self._cond:
+            releases = self._releases if since is None else since
+            return self._cond.wait_for(
+                lambda: self._releases != releases or self._closed, timeout
+            )
+
     def contiguous_view(self, slots: list[Slot]) -> torch.Tensor | None:
         """``slots`` as one chunk-major buffer, or None when they are not one.
 
@@ -271,6 +332,7 @@ class TransferSlotPool:
                 self._require_leased(slot)
                 slot.leased = False
                 self._free[slot.region].append(slot)
+            self._releases += 1
             self._cond.notify_all()
 
     def quarantine(
@@ -301,6 +363,7 @@ class TransferSlotPool:
                 and region not in self._exhausted
             ]
             self._exhausted.update(exhausted)
+            self._releases += 1
             self._cond.notify_all()
         logger.warning(
             "%s: quarantined %d transfer slot(s) for good "
@@ -366,7 +429,9 @@ class TransferSlotPool:
             raise ValueError(f"unknown transfer pool region {region!r}")
         return region
 
-    def _take_locked(self, region: str, n: int) -> list[Slot]:
+    def _take_locked(
+        self, region: str, n: int, *, run_only: bool = False
+    ) -> list[Slot] | None:
         """``n`` free slots of ``region`` in index order, one run if there is one.
 
         The lowest run of ``n`` consecutive slots, so a window is one buffer:
@@ -374,11 +439,11 @@ class TransferSlotPool:
         run including inter-slot padding) for a codec that restores padded
         slots in place. Only a region that quarantine or other windows have
         broken up hands out scattered slots, and those go through the staging
-        copy instead.
+        copy instead; with ``run_only`` it hands out none (None).
         """
         free = self._free[region]
         ordered = sorted(free, key=lambda slot: slot.index)
-        chosen = ordered[:n]
+        chosen = None if run_only else ordered[:n]
         run_start = 0
         for position in range(1, len(ordered) + 1):
             if (
@@ -389,6 +454,8 @@ class TransferSlotPool:
                     chosen = ordered[run_start : run_start + n]
                     break
                 run_start = position
+        if chosen is None:
+            return None
         taken = {slot.index for slot in chosen}
         self._free[region] = deque(slot for slot in free if slot.index not in taken)
         return chosen
