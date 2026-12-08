@@ -159,6 +159,8 @@ def test_the_runner_copies_staged_state_before_the_connector_sees_it():
         state_builder=types.SimpleNamespace(
             relocate_state_slots=lambda pairs: calls.append(("copy", pairs))
         ),
+        # Not a deferred producer: no final-chunk events, copies in order.
+        _final_chunk_ready=None,
     )
     stages = {9: (1, 4), 10: (2, 5)}
     meta = types.SimpleNamespace(state_stages=stages)

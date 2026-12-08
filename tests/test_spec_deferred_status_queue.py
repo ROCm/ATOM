@@ -211,12 +211,12 @@ _FAMILIES = [
 
 @pytest.mark.parametrize("family", _FAMILIES)
 def test_every_producer_keeps_deferred_output(family):
-    """A producer with recurrent state defers too: it holds each request for
-    its T0 instead of decoding it (`holds_t0`), so the consumer applies T0 to
-    the prompt-end state exactly once."""
+    """A producer with recurrent state defers too: the scheduler holds each
+    handoff request for its T0 instead of decoding it, so the consumer applies
+    T0 to the prompt-end state exactly once."""
     processor = _processor_for(kv_config={"kv_role": "kv_producer"}, family=family)
     assert processor.is_deferred_out is True
-    assert processor.holds_t0 is True
+    assert processor.is_pd_producer is True
 
 
 @pytest.mark.parametrize(

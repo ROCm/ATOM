@@ -133,15 +133,14 @@ def publish_idle_state_work(scheduler) -> None:
     scheduler._publish_state_stores()
 
 
-def flush_held_t0(core) -> bool:
-    """A producer holding T0 (`Scheduler.holds_t0`) on a step that
-    forwards nothing: take the last step's deferred output from the runner and
-    land it, so the held requests hand off now. Local RPC, no collective;
-    under DP the dummy that follows finds nothing owed. Whether it flushed."""
-    scheduler = core.scheduler
-    if getattr(scheduler, "holds_t0", False) is not True:
-        return False
-    if not scheduler.has_held_t0():
+def flush_owed_output(core) -> bool:
+    """A step with nothing to forward while output is still owed
+    (`Scheduler.owes_output`: a request held for its in-flight tokens): take
+    the last step's deferred output from the runner and land it, so the held
+    requests finish (or, on a P/D producer, hand off) now. Local RPC, no
+    collective; under DP the dummy that follows finds nothing owed. Whether
+    it flushed."""
+    if not core.scheduler.owes_output():
         return False
     fwd_out = core.runner_mgr.call_func("flush_deferred_output", wait_out=True)
     core._postprocess((), fwd_out, None)
@@ -622,6 +621,9 @@ class EngineCore:
         # One that cannot recompute is idle here, having been refused above;
         # a prefill scheduler has no preempt_running.
         if scheduler.can_recompute_prompts:
+            # A request held for its in-flight tokens is not preemptable;
+            # landing them first finishes it instead.
+            flush_owed_output(self)
             scheduler.preempt_running()
 
     def weights_stop_refusal(self) -> str | None:
@@ -782,14 +784,14 @@ class EngineCore:
             self.output_queue.put_nowait(rejected)
 
         if result is None:
-            flush_held_t0(self)
+            flush_owed_output(self)
             self._advance_idle_kv_transfer()
             return False
         scheduled_batch, seqs = result
 
         if scheduled_batch is None:
             logger.debug("%s: No sequences to schedule, skipping forward", self.label)
-            flush_held_t0(self)
+            flush_owed_output(self)
             self._advance_idle_kv_transfer()
             return False
 
@@ -830,7 +832,7 @@ class EngineCore:
 
         if not has_seqs:
             logger.debug("%s: Empty scheduled batch, skipping postprocess", self.label)
-            if flush_held_t0(self):
+            if flush_owed_output(self):
                 return False
             if self.kv_transfer_enabled and not kv_progress:
                 self._wait_for_kv_progress()

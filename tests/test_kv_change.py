@@ -230,7 +230,10 @@ def test_a_refused_last_bucket_fails_its_sync(monkeypatch):
 
 def test_refused_while_a_token_is_in_the_pipeline(monkeypatch):
     sched, seqs = _running(2)
-    sched._pp_inflight_token_block.add(seqs[0].id)
+    # The pipeline's in-flight token (PP is undeferred; a deferred hold is
+    # landed by `flush_owed_output` before the preemption instead).
+    sched.is_deferred_out = False
+    sched._inflight_token_block.add(seqs[0].id)
 
     _assert_refused(monkeypatch, sched, seqs, _engine(sched), "in the pipeline")
 

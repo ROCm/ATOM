@@ -1,18 +1,21 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
 # Copyright (c) 2026 ATOM Project Contributors
-"""A P/D producer, also one with recurrent state, keeps deferred output
-(in-flight prefill) unless PP > 1 and holds each request's T0 instead of
-decoding it. There is no opt-out switch.
+"""The in-flight hold under deferred output, and a P/D producer on it.
 
-Covers the one decision (`defers_output`), the scheduler's hold (never decoded,
-never preempted, released by its T0 or its end), the runner taking the
-previous step's ids on a step that samples nothing, the engine's idle flush and
-the state copy queued behind the final chunk only. CPU only.
+Deferred output (every role unless PP > 1, a P/D producer included) holds a
+seq whose in-flight tokens already reach its output budget in the scheduler's
+one in-flight set (`_inflight_token_block`, shared with PP): never decoded,
+never preempted, released when its output lands -- with the next step, a pure
+middle-chunk step (`ScheduledBatch.flush_prev`) or an idle flush
+(`owes_output` / `flush_owed_output`). A producer caps each handoff request at
+`max_tokens` 1 on admission, so the hold always keeps its T0 from a decode on
+P. Covers the rule (output identical, one decode row fewer per capped finish),
+PP left as is, the producer wiring through the real constructor, the runner
+taking owed ids and the final-chunk events' lifetime. CPU only.
 """
 
 import logging
-from collections import OrderedDict, deque
 from types import SimpleNamespace
 from unittest import mock
 
@@ -22,7 +25,9 @@ import torch
 from aiter_stub import atom_without_aiter
 from conftest import MockConfig
 
+import atom.model_engine.scheduler as sched_mod
 from atom.model_engine.scheduler import (
+    ProducerHoldWatch,
     ScheduledBatchOutput,
     Scheduler,
     defers_output,
@@ -48,23 +53,32 @@ def test_every_role_defers_unless_under_pp(kv):
     assert defers_output(_cfg(kv, pp=2)) is False
 
 
-# ── Scheduler: the held T0 ──────────────────────────────────────────────────
+# ── Scheduler: the generic in-flight hold ───────────────────────────────────
 
 
-def _sched(hold=True, **overrides):
-    config = {
-        "num_kvcache_blocks": 32,
-        "kv_cache_block_size": 4,
-        "max_num_batched_tokens": 64,
-        "max_model_len": 64,
-        **overrides,
-    }
-    sched = Scheduler(MockConfig(**config))
+def _config(**overrides):
+    return MockConfig(
+        **{
+            "num_kvcache_blocks": 64,
+            "kv_cache_block_size": 4,
+            "max_num_batched_tokens": 64,
+            "max_model_len": 64,
+            **overrides,
+        }
+    )
+
+
+def _sched(**overrides):
+    sched = Scheduler(_config(**overrides))
     assert sched.is_deferred_out
-    # The decision itself is `defers_output` + the producer role (above); a
-    # producer scheduler needs a connector, so the hold is armed directly.
-    sched.holds_t0 = hold
     return sched
+
+
+def _producer_sched(kv=PRODUCER, **overrides):
+    """The real constructor with a producer/consumer role; the connector
+    itself is not needed for the hold."""
+    with mock.patch("atom.utils.forward_context.get_kvconnector", return_value=None):
+        return Scheduler(_config(kv_transfer_config=kv, **overrides))
 
 
 def _out(ids_tokens, deferred=True):
@@ -80,10 +94,13 @@ def _out(ids_tokens, deferred=True):
     )
 
 
-def _prefill_to_held(sched, seq_factory, max_tokens=1, prompt=6):
+def _prefill(sched, seq_factory, max_tokens=1, prompt=6, kv_transfer_params=None):
     seq = seq_factory(
-        list(range(prompt)), sampling_params=SamplingParams(max_tokens=max_tokens)
+        list(range(10, 10 + prompt)),
+        sampling_params=SamplingParams(max_tokens=max_tokens),
     )
+    if kv_transfer_params is not None:
+        seq.kv_transfer_params = kv_transfer_params
     sched.add(seq)
     batch, seqs = sched.schedule()
     assert batch.total_seqs_num_prefill == 1 and seq.id in seqs
@@ -99,80 +116,360 @@ def _scheduled_ids(result):
     return list(result[0].req_ids)
 
 
-def test_a_final_chunk_holds_its_request_until_t0(seq_factory):
+def test_a_one_token_request_is_held_for_its_first_token(seq_factory):
+    """Any server: the final chunk's token is in flight and is the whole
+    budget, so the request is not decoded again for it."""
     sched = _sched()
-    seq = _prefill_to_held(sched, seq_factory)
-    assert sched.has_held_t0() and seq.id in sched._t0_inflight
+    seq = _prefill(sched, seq_factory)
+    assert sched.owes_output() and seq.id in sched._inflight_token_block
     assert list(seq.output_tokens) == [sched.eos_token_id]  # the placeholder
 
-    # Not decoded for its T0: the decode that would write T0 into its state.
     assert seq.id not in _scheduled_ids(sched.schedule())
     assert seq in sched.running
-    # Not preemptable while its T0 is in flight.
+    # Not preemptable while its token is in flight.
     assert not sched._is_preemptable(seq)
     assert not sched.preempt(seq)
 
-    # T0 arrives with a later step (a flush: no batch) and finishes it.
+    # It lands with a later step's output (here an idle flush: no batch).
     finished = sched.postprocess((), _out([(seq.id, (42,))]), batch=None)
     assert finished == [seq]
     assert list(seq.output_tokens) == [42]
     assert seq.leave_reason == "max_tokens"
-    assert not sched.has_held_t0()
+    assert not sched.owes_output()
 
 
-def test_a_request_with_more_tokens_decodes_after_its_t0(seq_factory):
+def test_a_decode_is_held_when_its_in_flight_token_is_the_last(seq_factory):
     sched = _sched()
-    seq = _prefill_to_held(sched, seq_factory, max_tokens=3)
+    seq = _prefill(sched, seq_factory, max_tokens=3)
+    # Room for 3, one in flight: decoded as usual.
+    assert not sched.owes_output()
+    batch, seqs = sched.schedule()
+    assert list(batch.req_ids) == [seq.id]
+    sched.postprocess(list(seqs.values()), _out([(seq.id, (40,))]), batch=batch)
+    assert not sched.owes_output()  # 1 landed + 1 in flight < 3
+    batch, seqs = sched.schedule()
+    assert list(batch.req_ids) == [seq.id]
+    sched.postprocess(list(seqs.values()), _out([(seq.id, (41,))]), batch=batch)
+    # 2 landed + 1 in flight reach the cap: held, not decoded a 4th time.
+    assert sched._inflight_token_block == {seq.id}
     assert seq.id not in _scheduled_ids(sched.schedule())
-    sched.postprocess((), _out([(seq.id, (42,))]), batch=None)
-    assert not sched.has_held_t0()
-    assert list(seq.output_tokens) == [42]
-    # Now an ordinary decode, from the host's T0.
+    finished = sched.postprocess((), _out([(seq.id, (42,))]), batch=None)
+    assert finished == [seq] and list(seq.output_tokens) == [40, 41, 42]
+    assert not sched._inflight_token_block
+
+
+def test_a_seq_that_did_not_run_is_not_held(seq_factory):
+    """Only a seq with a forward in flight is held: one that landed its token
+    without running this step has nothing coming."""
+    sched = _sched()
+    seq = _prefill(sched, seq_factory, max_tokens=2)
+    finished = sched.postprocess((), _out([(seq.id, (40,))]), batch=None)
+    assert finished == [] and not sched.owes_output()
     assert _scheduled_ids(sched.schedule()) == [seq.id]
 
 
-def test_an_aborted_held_request_ends_without_its_t0(seq_factory):
+def test_an_eos_finish_is_not_held(seq_factory):
     sched = _sched()
-    seq = _prefill_to_held(sched, seq_factory)
+    seq = _prefill(sched, seq_factory, max_tokens=3)
+    batch, seqs = sched.schedule()
+    sched.postprocess(list(seqs.values()), _out([(seq.id, (40,))]), batch=batch)
+    batch, seqs = sched.schedule()
+    finished = sched.postprocess(
+        list(seqs.values()), _out([(seq.id, (sched.eos_token_id,))]), batch=batch
+    )
+    assert finished == [seq] and seq.leave_reason == "eos"
+    assert not sched._inflight_token_block
+
+
+def test_an_aborted_held_request_ends_without_its_output(seq_factory):
+    sched = _sched()
+    seq = _prefill(sched, seq_factory)
     assert sched.abort_request(seq.id)
     finished = sched.postprocess((), _out([]), batch=None)
     assert finished == [seq]
-    assert not sched.has_held_t0()
-    # A late T0 for it lands on nothing.
+    assert not sched.owes_output()
+    # A late token for it lands on nothing.
     assert sched.postprocess((), _out([(seq.id, (42,))]), batch=None) == []
 
 
-def test_a_hold_whose_request_left_running_is_dropped(seq_factory):
+def test_a_flush_with_nothing_owed_drops_the_holds(seq_factory, caplog):
+    """The runner owed nothing, so nothing held is in flight: the holds end
+    instead of making every idle step flush again."""
     sched = _sched()
-    _prefill_to_held(sched, seq_factory)
-    sched.running = deque()
-    sched.postprocess((), _out([]), batch=None)
-    assert not sched.has_held_t0()
+    seq = _prefill(sched, seq_factory)
+    with caplog.at_level(logging.WARNING, logger="atom"):
+        assert sched.postprocess((), _out([]), batch=None) == []
+    assert not sched.owes_output()
+    assert any("no output owed" in r.getMessage() for r in caplog.records)
+    assert _scheduled_ids(sched.schedule()) == [seq.id]
 
 
 def test_a_middle_chunk_is_not_held(seq_factory):
     sched = _sched(max_num_batched_tokens=16, enable_chunked_prefill=True)
-    seq = seq_factory(list(range(40)), sampling_params=SamplingParams(max_tokens=1))
+    seq = seq_factory(list(range(10, 50)), sampling_params=SamplingParams(max_tokens=1))
     sched.add(seq)
     batch, seqs = sched.schedule()
     assert list(batch.is_final_chunk) == [False]
-    sched.postprocess(list(seqs.values()), _out([]), batch=batch)
-    assert not sched.has_held_t0()
-    # Its last chunk is what holds it.
+    assert batch.flush_prev is False
+    # A pure middle chunk's runner output: no ids, not deferred.
+    sched.postprocess(list(seqs.values()), _out([], deferred=False), batch=batch)
+    assert not sched.owes_output()
     for _ in range(3):
         batch, seqs = sched.schedule()
         sched.postprocess(list(seqs.values()), _out([]), batch=batch)
         if list(batch.is_final_chunk) == [True]:
             break
-    assert sched._t0_inflight == {seq.id}
+    assert sched._inflight_token_block == {seq.id}
 
 
-def test_a_scheduler_without_the_hold_decodes_for_its_t0(seq_factory):
-    sched = _sched(hold=False)
-    seq = _prefill_to_held(sched, seq_factory)
-    assert not sched.has_held_t0()
-    # A non-producer's deferred path: the next step decodes it.
+def test_a_prefill_batch_asks_for_the_owed_output_while_one_is_held(seq_factory):
+    """`flush_prev`: a later step of pure middle chunks hands the held
+    request's output back (`ModelRunner._take_prev_output`)."""
+    sched = _sched(max_num_batched_tokens=16, enable_chunked_prefill=True)
+    held = _prefill(sched, seq_factory)
+    long = seq_factory(
+        list(range(10, 50)), sampling_params=SamplingParams(max_tokens=4)
+    )
+    sched.add(long)
+    batch, _ = sched.schedule()
+    assert list(batch.req_ids) == [long.id] and list(batch.is_final_chunk) == [False]
+    assert batch.flush_prev is True
+    sched.postprocess([long], _out([(held.id, (42,))]), batch=batch)
+    assert held.leave_reason == "max_tokens" and not sched.owes_output()
+    batch, _ = sched.schedule()
+    assert batch.flush_prev is False
+
+
+# ── Output identity: the hold drops only decode rows nobody reads ───────────
+
+
+class _DeferredRunner:
+    """The runner's deferred output on the host: each step hands back the
+    previous sampling step's ids; output token k of a request is
+    `_token(id, k)`. Counts the decode rows it ran."""
+
+    def __init__(self):
+        self.prev = None
+        self.next_index = {}
+        self.decode_rows = 0
+
+    @staticmethod
+    def token(req_id, k):
+        return 1_000_000 + 100 * req_id + k
+
+    def _owed(self):
+        prev, self.prev = self.prev, None
+        return _out(prev or [])
+
+    def forward(self, batch):
+        if not batch.produces_output():
+            if batch.flush_prev:
+                return self._owed()
+            return _out([], deferred=False)
+        out = _out(self.prev or [])
+        sampled = []
+        final = batch.is_final_chunk
+        n_prefill = batch.total_seqs_num_prefill
+        for i, rid in enumerate(batch.req_ids):
+            if i < n_prefill and final is not None and not final[i]:
+                sampled.append((rid, (-1,)))  # dropped by postprocess
+                continue
+            k = self.next_index.get(rid, 0)
+            self.next_index[rid] = k + 1
+            self.decode_rows += i >= n_prefill
+            sampled.append((rid, (self.token(rid, k),)))
+        self.prev = sampled
+        return out
+
+    def flush(self):
+        return self._owed()
+
+
+def _drive(sched, requests, seq_factory):
+    """The engine loop: forward, or flush on a step with nothing to forward
+    while output is owed. Returns {id: output} and the runner."""
+    runner = _DeferredRunner()
+    seqs = []
+    for prompt, max_tokens in requests:
+        seq = seq_factory(
+            list(range(10, 10 + prompt)),
+            sampling_params=SamplingParams(max_tokens=max_tokens),
+        )
+        seqs.append(seq)
+        sched.add(seq)
+    done = {}
+    for _ in range(500):
+        result = sched.schedule()
+        if result is None or result[0] is None or not result[0].req_ids:
+            if not sched.owes_output():
+                assert not sched.running, "stalled with nothing owed"
+                if not sched.waiting:
+                    break
+                continue
+            finished = sched.postprocess((), runner.flush(), batch=None)
+        else:
+            batch, ran = result
+            finished = sched.postprocess(
+                list(ran.values()), runner.forward(batch), batch=batch
+            )
+        for seq in finished:
+            done[seq.id] = list(seq.output_tokens)
+    assert len(done) == len(seqs)
+    return {seq.id: done[seq.id] for seq in seqs}, runner, seqs
+
+
+_REQUESTS = [(6, 1), (5, 2), (7, 3), (20, 5), (3, 1), (9, 4), (30, 2)]
+
+
+def test_the_hold_keeps_output_identical_and_drops_the_wasted_decode(
+    seq_factory, monkeypatch
+):
+    held_out, held_runner, seqs = _drive(
+        _sched(max_num_batched_tokens=16), _REQUESTS, seq_factory
+    )
+    for seq, (_, max_tokens) in zip(seqs, _REQUESTS):
+        assert held_out[seq.id] == [
+            _DeferredRunner.token(seq.id, k) for k in range(max_tokens)
+        ]
+    # Exactly the rows the output needs: one per token after the first.
+    assert held_runner.decode_rows == sum(n - 1 for _, n in _REQUESTS)
+
+    # Without the hold (the previous rule): the same output, plus a decode
+    # row for each request whose last token was still in flight.
+    monkeypatch.setattr(Scheduler, "_settle_deferred_holds", lambda *a, **k: None)
+    plain_out, plain_runner, plain_seqs = _drive(
+        _sched(max_num_batched_tokens=16), _REQUESTS, seq_factory
+    )
+    for seq, plain in zip(seqs, plain_seqs):
+        assert [t - 100 * seq.id for t in held_out[seq.id]] == [
+            t - 100 * plain.id for t in plain_out[plain.id]
+        ]
+    assert plain_runner.decode_rows > held_runner.decode_rows
+
+
+# ── PP keeps its own semantics ──────────────────────────────────────────────
+
+
+def test_pp_postprocess_neither_holds_nor_releases(seq_factory):
+    """Under PP the set belongs to the head (`mark_pp_inflight` /
+    `release_pp_inflight`): an undeferred postprocess never clears a mark,
+    even one whose seq just landed its token (a middle-chunk batch landing
+    before the final chunk's), and adds no budget hold."""
+    sched = Scheduler(_config(pipeline_parallel_size=2))
+    assert not sched.is_deferred_out and not sched.owes_output()
+    seq = seq_factory(list(range(10, 16)), sampling_params=SamplingParams(max_tokens=2))
+    sched.add(seq)
+    batch, seqs = sched.schedule()
+    sched.mark_pp_inflight(batch)
+    assert sched._inflight_token_block == {seq.id}
+    sched.postprocess(list(seqs.values()), _out([(seq.id, (40,))], False), batch=batch)
+    assert sched._inflight_token_block == {seq.id}  # only the head releases
+    sched.release_pp_inflight(batch)
+    assert not sched._inflight_token_block
+    # One token short of the cap, undeferred: no hold, decoded as before.
     assert _scheduled_ids(sched.schedule()) == [seq.id]
+    assert not sched._inflight_token_block
+
+
+# ── A P/D producer, through the real constructor ────────────────────────────
+
+
+@pytest.mark.parametrize("role", ["producer", "consumer"])
+def test_the_producer_wiring_arms_only_on_a_producer(seq_factory, role):
+    sched = _producer_sched(PRODUCER if role == "producer" else CONSUMER)
+    producer = role == "producer"
+    assert sched.is_deferred_out
+    assert sched.caps_handoff_output is producer
+    assert isinstance(sched._producer_watch, ProducerHoldWatch) is producer
+    # A handoff request with a budget its proxy did not cap.
+    seq = _prefill(
+        sched, seq_factory, max_tokens=8, kv_transfer_params={"do_remote_decode": True}
+    )
+    assert seq.max_tokens == (1 if producer else 8)
+    # The producer holds it for its T0; elsewhere it is an ordinary decode.
+    assert (seq.id in sched._inflight_token_block) is producer
+    assert (seq.id in _scheduled_ids(sched.schedule())) is not producer
+
+
+def test_a_producer_under_pp_is_left_as_it_was(seq_factory):
+    sched = _producer_sched(pipeline_parallel_size=2)
+    assert not sched.caps_handoff_output and sched._producer_watch is None
+    seq = seq_factory(list(range(10, 16)), sampling_params=SamplingParams(max_tokens=8))
+    seq.kv_transfer_params = {"do_remote_decode": True}
+    sched.add(seq)
+    assert seq.max_tokens == 8
+
+
+def test_a_producer_request_without_handoff_keeps_its_budget(seq_factory):
+    sched = _producer_sched()
+    seq = _prefill(sched, seq_factory, max_tokens=3)
+    assert seq.max_tokens == 3 and not sched.owes_output()
+    assert _scheduled_ids(sched.schedule()) == [seq.id]
+
+
+# ── Watchdog and rate-limited warnings (producer only, observe only) ────────
+
+
+def _defer_warnings(caplog, text):
+    return [r.getMessage() for r in caplog.records if text in r.getMessage()]
+
+
+def test_a_hold_kept_too_long_warns_once_per_interval(seq_factory, caplog):
+    sched = _producer_sched()
+    watch = sched._producer_watch
+    seq = _prefill(sched, seq_factory)
+    held = sched._inflight_token_block
+    # Postprocess saw it first on the real clock; restart on this test's.
+    watch.held_since.clear()
+    t0 = 1.0e9  # past any real monotonic clock, so later real scans are gated
+    with caplog.at_level(logging.WARNING, logger="atom"):
+        watch.observe(held, now=t0)  # first seen
+        assert watch.holds_stuck == 0
+        watch.observe(held, now=t0 + sched_mod._HOLD_WARN_S + 1)
+        assert watch.holds_stuck == 1
+        # Within the warning interval: counted, not logged again.
+        watch.observe(held, now=t0 + sched_mod._HOLD_WARN_S + 5)
+        assert watch.holds_stuck == 1
+        # Scans faster than `_HOLD_SCAN_S` are skipped.
+        watch.observe(held, now=t0 + sched_mod._HOLD_WARN_S + 5.5)
+    msgs = _defer_warnings(caplog, "waiting for their output")
+    assert len(msgs) == 1 and f"oldest {seq.id} " in msgs[0]
+
+    # Observe only: still held and not decoded; its T0 still releases it.
+    assert seq.id not in _scheduled_ids(sched.schedule())
+    finished = sched.postprocess((), _out([(seq.id, (42,))]), batch=None)
+    assert finished == [seq] and list(seq.output_tokens) == [42]
+    assert watch.held_since == {} and watch.holds_stuck == 0
+
+
+def test_decoding_a_handoff_request_warns_once_per_interval(caplog):
+    watch = ProducerHoldWatch()
+
+    def _seq(i, handoff=True):
+        return SimpleNamespace(
+            id=i, kv_transfer_params={"do_remote_decode": True} if handoff else None
+        )
+
+    with caplog.at_level(logging.WARNING, logger="atom"):
+        for i in range(5):
+            watch.note_decodes([_seq(7), _seq(9, handoff=False)], now=100.0 + i)
+        watch.note_decodes([_seq(8)], now=100.0 + sched_mod._PD_DEFER_WARN_INTERVAL_S)
+    msgs = _defer_warnings(caplog, "decoding handoff request")
+    assert watch.handoff_decodes == 6
+    assert msgs == [
+        "[PD-PRODUCER-DEFER] decoding handoff request 7 (1 so far)",
+        "[PD-PRODUCER-DEFER] decoding handoff request 8 (6 so far)",
+    ]
+
+
+def test_the_schedule_path_counts_a_handoff_decode(seq_factory):
+    """Only reachable if the cap is bypassed: the decode is counted."""
+    sched = _producer_sched()
+    seq = _prefill(sched, seq_factory, max_tokens=3)
+    seq.kv_transfer_params = {"do_remote_decode": True}
+    batch, _ = sched.schedule()
+    assert list(batch.req_ids) == [seq.id]
+    assert sched._producer_watch.handoff_decodes == 1
 
 
 # ── Runner: the previous step's ids on a step that samples nothing ──────────
@@ -224,7 +521,6 @@ def processor(runner_mod, monkeypatch):
     proc._output_request_capacity = 4
     proc.num_spec_tokens = 0
     proc.is_deferred_out = True
-    proc.holds_t0 = True
     proc.clean()
     return proc
 
@@ -300,7 +596,10 @@ def test_flush_deferred_output_is_empty_when_nothing_is_owed(runner_mod, process
     assert out.is_deferred_out is True and out.get_idx(10) == 0
 
 
-def test_the_state_copy_waits_only_for_its_final_chunk(runner_mod, monkeypatch):
+# ── Runner: the state copy behind its final chunk, and the events' lifetime ─
+
+
+def _relocating_runner(runner_mod, monkeypatch, ready):
     main, side = mock.Mock(name="main"), mock.Mock(name="side")
     monkeypatch.setattr(torch.cuda, "current_stream", lambda *a: main)
     monkeypatch.setattr(torch.cuda, "Stream", lambda *a, **k: side)
@@ -319,15 +618,25 @@ def test_the_state_copy_waits_only_for_its_final_chunk(runner_mod, monkeypatch):
     monkeypatch.setattr(torch.cuda, "stream", _Ctx)
     runner = object.__new__(runner_mod.ModelRunner)
     runner.device = "cuda:0"
-    final = object()
-    runner._final_chunk_ready = OrderedDict({7: final})
+    runner._final_chunk_ready = ready
+    runner._final_chunk_released = []
     calls = []
     runner.attn_metadata_builder = SimpleNamespace(
         state_owner=None,
         relocate_state_slots=lambda pairs: calls.append(("copy", entered[-1], pairs)),
+        release_requests=lambda ids: calls.append(("release", ids)),
     )
+    runner._kv_pool_memory = lambda: SimpleNamespace(writes_issued=lambda: None)
     connector = SimpleNamespace(
         note_state_stages=lambda stages: calls.append(("note", entered[-1], stages))
+    )
+    return runner, connector, main, side, calls
+
+
+def test_the_state_copy_waits_only_for_its_final_chunk(runner_mod, monkeypatch):
+    final = object()
+    runner, connector, main, side, calls = _relocating_runner(
+        runner_mod, monkeypatch, {7: final}
     )
     stages = {7: (3, 60), 8: (4, 61)}
     runner._relocate_behind_final_chunks(connector, stages)
@@ -339,32 +648,54 @@ def test_the_state_copy_waits_only_for_its_final_chunk(runner_mod, monkeypatch):
     assert 7 not in runner._final_chunk_ready
 
 
+def test_a_released_requests_event_survives_until_its_copy(runner_mod, monkeypatch):
+    """`release_requests` comes with the postprocess that finished the
+    request, before the metadata that relocates its copy: dropping its event
+    there would put the copy behind the whole queued step again. It is
+    dropped at the next forward instead, after that relocation."""
+    handed_off, aborted = object(), object()
+    runner, connector, _main, side, calls = _relocating_runner(
+        runner_mod, monkeypatch, {7: handed_off, 9: aborted}
+    )
+    runner.release_requests([], [], [7, 9])
+    assert ("release", [7, 9]) in calls
+    assert set(runner._final_chunk_ready) == {7, 9}
+    # The next step's metadata relocates 7's copy behind its own final chunk.
+    runner._relocate_behind_final_chunks(connector, {7: (3, 60)})
+    side.wait_event.assert_called_once_with(handed_off)
+    side.wait_stream.assert_not_called()
+    # The next forward drops what was released before it (9 never staged).
+    decode = SimpleNamespace(total_seqs_num_prefill=0)
+    runner._record_kv_cache_ready(decode)
+    assert runner._final_chunk_ready == {} and runner._final_chunk_released == []
+
+
+def test_a_runner_without_the_map_only_releases_the_builder(runner_mod):
+    runner = object.__new__(runner_mod.ModelRunner)
+    released = []
+    runner.attn_metadata_builder = SimpleNamespace(release_requests=released.append)
+    runner.release_requests([], [], [7])
+    assert released == [[7]]
+    assert runner._final_chunk_ready is None and runner._final_chunk_released == ()
+
+
 # ── EngineCore: the idle flush ──────────────────────────────────────────────
 
 
-@pytest.mark.parametrize("held", [False, True])
-def test_an_idle_step_flushes_a_held_t0(engine_mod, held):
+@pytest.mark.parametrize("owed", [False, True])
+def test_an_idle_step_flushes_owed_output(engine_mod, owed):
     core = object.__new__(engine_mod.EngineCore)
-    core.scheduler = SimpleNamespace(holds_t0=True, has_held_t0=lambda: held)
+    core.scheduler = SimpleNamespace(owes_output=lambda: owed)
     out = object()
     core.runner_mgr = SimpleNamespace(call_func=mock.Mock(return_value=out))
     core._postprocess = mock.Mock()
-    assert engine_mod.flush_held_t0(core) is held
-    if held:
+    assert engine_mod.flush_owed_output(core) is owed
+    if owed:
         core.runner_mgr.call_func.assert_called_once_with(
             "flush_deferred_output", wait_out=True
         )
         core._postprocess.assert_called_once_with((), out, None)
     else:
-        core.runner_mgr.call_func.assert_not_called()
-
-
-def test_a_scheduler_without_the_hold_is_never_flushed(engine_mod):
-    core = object.__new__(engine_mod.EngineCore)
-    for scheduler in (SimpleNamespace(), mock.Mock(), SimpleNamespace(holds_t0=False)):
-        core.scheduler = scheduler
-        core.runner_mgr = SimpleNamespace(call_func=mock.Mock())
-        assert engine_mod.flush_held_t0(core) is False
         core.runner_mgr.call_func.assert_not_called()
 
 
@@ -375,8 +706,7 @@ def test_an_empty_schedule_flushes_before_idling(engine_mod):
     core.scheduler = SimpleNamespace(
         schedule=lambda: None,
         take_rejected=list,
-        holds_t0=True,
-        has_held_t0=lambda: True,
+        owes_output=lambda: True,
     )
     order = []
     core.runner_mgr = SimpleNamespace(
@@ -390,78 +720,5 @@ def test_an_empty_schedule_flushes_before_idling(engine_mod):
 
 def test_held_status_does_not_leak_into_running(seq_factory):
     sched = _sched()
-    seq = _prefill_to_held(sched, seq_factory)
+    seq = _prefill(sched, seq_factory)
     assert seq.status == SequenceStatus.RUNNING
-
-
-# ── Watchdog and rate-limited warnings (observe only) ───────────────────────
-
-
-def _defer_warnings(caplog, text):
-    return [r.getMessage() for r in caplog.records if text in r.getMessage()]
-
-
-def test_a_t0_held_too_long_warns_once_per_interval(seq_factory, caplog):
-    import atom.model_engine.scheduler as sched_mod
-
-    sched = _sched()
-    seq = _prefill_to_held(sched, seq_factory, max_tokens=1)
-    t0 = 1.0e9  # past any real monotonic clock, so later real scans are gated
-    with caplog.at_level(logging.WARNING, logger="atom"):
-        sched._watch_t0_holds(now=t0)  # first seen
-        assert sched.t0_holds_stuck == 0
-        sched._watch_t0_holds(now=t0 + sched_mod._T0_HOLD_WARN_S + 1)
-        assert sched.t0_holds_stuck == 1
-        # Within the warning interval: counted, not logged again.
-        sched._watch_t0_holds(now=t0 + sched_mod._T0_HOLD_WARN_S + 5)
-        assert sched.t0_holds_stuck == 1
-        # Scans faster than `_T0_HOLD_SCAN_S` are skipped.
-        sched._watch_t0_holds(now=t0 + sched_mod._T0_HOLD_WARN_S + 5.5)
-    msgs = _defer_warnings(caplog, "waiting for T0")
-    assert len(msgs) == 1 and f"oldest {seq.id} " in msgs[0]
-
-    # Observe only: still held and not decoded; its T0 still releases it.
-    assert seq.id not in _scheduled_ids(sched.schedule())
-    assert sched.has_held_t0()
-    finished = sched.postprocess((), _out([(seq.id, (42,))]), batch=None)
-    assert finished == [seq] and list(seq.output_tokens) == [42]
-    sched.postprocess((), _out([]), batch=None)
-    assert sched._t0_held_since == {} and sched.t0_holds_stuck == 0
-
-
-def test_the_watchdog_costs_nothing_without_a_hold(seq_factory):
-    sched = _sched(hold=False)
-    _prefill_to_held(sched, seq_factory)
-    assert sched._t0_held_since == {} and sched._t0_scan_at == 0.0
-
-
-def test_decoding_a_handoff_request_warns_once_per_interval(caplog):
-    import atom.model_engine.scheduler as sched_mod
-
-    sched = _sched()
-    with caplog.at_level(logging.WARNING, logger="atom"):
-        for i in range(5):
-            sched._warn_handoff_decode(7, now=100.0 + i)
-        sched._warn_handoff_decode(8, now=100.0 + sched_mod._PD_DEFER_WARN_INTERVAL_S)
-    msgs = _defer_warnings(caplog, "decoding handoff request")
-    assert sched.handoff_decodes == 6
-    assert msgs == [
-        "[PD-PRODUCER-DEFER] decoding handoff request 7 (1 so far)",
-        "[PD-PRODUCER-DEFER] decoding handoff request 8 (6 so far)",
-    ]
-
-
-def test_the_schedule_path_rate_limits_the_handoff_decode_warning(seq_factory, caplog):
-    sched = _sched()
-    seq = _prefill_to_held(sched, seq_factory, max_tokens=8)
-    seq.kv_transfer_params = {"do_remote_decode": True}
-    sched.postprocess((), _out([(seq.id, (42,))]), batch=None)
-    with caplog.at_level(logging.WARNING, logger="atom"):
-        for tok in range(43, 46):
-            batch, seqs = sched.schedule()
-            assert list(batch.req_ids) == [seq.id]
-            sched.postprocess(
-                list(seqs.values()), _out([(seq.id, (tok,))]), batch=batch
-            )
-    assert sched.handoff_decodes == 3
-    assert len(_defer_warnings(caplog, "decoding handoff request")) == 1

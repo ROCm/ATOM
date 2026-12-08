@@ -34,8 +34,9 @@ def kv_config_has_producer(kv_config: object) -> bool:
     Both the scheduler and the model runner branch on this: a producer
     prefills and hands the request off after one token, so it never
     speculates. It still defers output unless PP > 1, also with recurrent
-    state (`defers_output`): the request whose final chunk ran holds its T0
-    in flight and is not decoded on P (`Scheduler.holds_t0`).
+    state (`defers_output`): a handoff request (`max_tokens` 1) is held while
+    its T0 is in flight and is not decoded on P
+    (`Scheduler._inflight_token_block`).
     """
     if not isinstance(kv_config, dict):
         return False

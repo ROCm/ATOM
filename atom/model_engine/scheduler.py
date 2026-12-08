@@ -93,12 +93,12 @@ class PrefillLimits(NamedTuple):
 # `PrefillProbe`'s fields as a plain tuple; only the initial ramp names them.
 ProbedWork = tuple[bool, int, int, bool]
 
-# `holds_t0` watchdog (`Scheduler._watch_t0_holds`): a T0 normally lands one
-# step after its final chunk, so a hold this old means a lost step output or
+# `ProducerHoldWatch`: a held request's output normally lands one step after
+# the forward that sampled it, so a hold this old means a lost step output or
 # flush. Reported only; the hold itself is unchanged.
-_T0_HOLD_WARN_S = 30.0
+_HOLD_WARN_S = 30.0
 # How often the held set is scanned.
-_T0_HOLD_SCAN_S = 1.0
+_HOLD_SCAN_S = 1.0
 # Each `[PD-PRODUCER-DEFER]` warning repeats at most this often.
 _PD_DEFER_WARN_INTERVAL_S = 60.0
 
@@ -112,10 +112,88 @@ def defers_output(config) -> bool:
     Not under PP, where the ids cross stages on the host. A P/D producer
     defers too, also with recurrent state: it hands off prompt-end state plus
     the first sampled token, and its scheduler never decodes a request to
-    surface that token (`holds_t0`), so the state is advanced once, on the
-    consumer.
+    surface that token (its `max_tokens` is 1, so the in-flight hold keeps
+    it; `Scheduler._inflight_token_block`), so the state is advanced once, on
+    the consumer.
     """
     return getattr(config, "pipeline_parallel_size", 1) <= 1
+
+
+class ProducerHoldWatch:
+    """Observes a deferred P/D producer's in-flight holds; bound once at
+    `Scheduler` init (`_producer_watch`, None on every other engine).
+
+    Reports only, the hold and its release are unchanged: a request held past
+    `_HOLD_WARN_S` (a lost step output or flush would otherwise hold it
+    silently forever), and a handoff request decoded on P (must not happen:
+    its T0 is handed off, not decoded). Each warning is rate-limited to one
+    per `_PD_DEFER_WARN_INTERVAL_S` and carries its running count.
+    """
+
+    def __init__(self) -> None:
+        # When each held id was first seen by a scan.
+        self.held_since: dict[int, float] = {}
+        # Held past `_HOLD_WARN_S` at the last scan.
+        self.holds_stuck: int = 0
+        # Handoff requests decoded on P (must stay 0).
+        self.handoff_decodes: int = 0
+        self._scan_at: float = 0.0
+        self._stuck_warn_at: float = 0.0
+        self._decode_warn_at: float = 0.0
+
+    def observe(self, held: set[int], now: float | None = None) -> None:
+        """Scan the held ids at most once per `_HOLD_SCAN_S`, so an id's age
+        runs from the first scan that saw it held."""
+        since = self.held_since
+        if not held:
+            if since:
+                since.clear()
+            self.holds_stuck = 0
+            return
+        if now is None:
+            now = time.monotonic()
+        if now < self._scan_at:
+            return
+        self._scan_at = now + _HOLD_SCAN_S
+        for seq_id in [s for s in since if s not in held]:
+            del since[seq_id]
+        stuck, oldest_id, oldest_age = 0, None, 0.0
+        for seq_id in held:
+            age = now - since.setdefault(seq_id, now)
+            if age >= _HOLD_WARN_S:
+                stuck += 1
+                if age > oldest_age:
+                    oldest_id, oldest_age = seq_id, age
+        self.holds_stuck = stuck
+        if stuck and now >= self._stuck_warn_at:
+            self._stuck_warn_at = now + _PD_DEFER_WARN_INTERVAL_S
+            logger.warning(
+                "[PD-PRODUCER-DEFER] %d of %d held request(s) waiting for their "
+                "output over %.0f s; oldest %s for %.1f s",
+                stuck,
+                len(held),
+                _HOLD_WARN_S,
+                oldest_id,
+                oldest_age,
+            )
+
+    def note_decodes(self, seqs: Iterable[Sequence], now: float | None = None):
+        """The decodes one step scheduled: each handoff request among them is
+        counted, warned about at most once per `_PD_DEFER_WARN_INTERVAL_S`."""
+        for seq in seqs:
+            if not (seq.kv_transfer_params or {}).get("do_remote_decode"):
+                continue
+            self.handoff_decodes += 1
+            if now is None:
+                now = time.monotonic()
+            if now < self._decode_warn_at:
+                continue
+            self._decode_warn_at = now + _PD_DEFER_WARN_INTERVAL_S
+            logger.warning(
+                "[PD-PRODUCER-DEFER] decoding handoff request %s (%d so far)",
+                seq.id,
+                self.handoff_decodes,
+            )
 
 
 class ChunkKind(enum.Enum):
@@ -229,6 +307,10 @@ class ScheduledBatch:
     """
 
     scheduled_spec_decode_tokens: np.ndarray | None = None
+    # Set by the scheduler while a held request's output is owed
+    # (`Scheduler._inflight_token_block`, deferred): a step of pure middle
+    # chunks then hands back the previous step's output.
+    flush_prev: bool = False
 
     def __init__(
         self,
@@ -889,6 +971,14 @@ class Scheduler:
     # whose media its prefill kept cannot, and is finished instead.
     can_recompute_prompts = True
     pd_admission: PdAdmissionController | None = None
+    # A deferred P/D producer's: `max_tokens` capped at 1 for each handoff
+    # request (`_cap_handoff_output`), and the in-flight holds' watchdog.
+    caps_handoff_output: bool = False
+    _producer_watch: ProducerHoldWatch | None = None
+    # Deferred output: hold a seq whose in-flight tokens reach its budget
+    # (`_settle_deferred_holds`). Needs a decode loop that skips the held
+    # seqs and an engine that flushes owed output when idle.
+    holds_inflight_budget: bool = True
 
     def __init__(
         self,
@@ -987,8 +1077,9 @@ class Scheduler:
         # `PrefillScheduler` is: it prefills, samples T0 and hands the request
         # off, so it never proposes. That holds for every producer, so this
         # does not follow the deferred-output decision (`defers_output`): a
-        # producer defers unless PP > 1, and the request whose final chunk ran
-        # holds its T0 in flight and is not decoded on P (`holds_t0`).
+        # producer defers unless PP > 1, and a handoff request (`max_tokens`
+        # 1, `add`) is held while its T0 is in flight, never decoded on P
+        # (`_inflight_token_block`).
         # Leaving speculation on here would still pad every sequence with
         # `mtp_k` placeholders and size its decode window to `mtp_k + 1`, and
         # the padding holds `num_tokens` `mtp_k` short of `max_tokens` so the
@@ -1024,25 +1115,13 @@ class Scheduler:
         )
         self.block_manager.draft_lookahead = self.draft_lookahead
         self.is_deferred_out = defers_output(config)
-        # A deferred producer holds each request whose final prefill chunk ran
-        # until its T0 comes back with a later step's output, rather than
-        # decoding it to surface T0 (which would write T0 into its state before
-        # the consumer applies it again).
-        self.holds_t0: bool = is_pd_producer and self.is_deferred_out
-        # Ids whose T0 is still in flight (`holds_t0` only): never decoded,
-        # never preempted, released once postprocess has their T0 or they end.
-        self._t0_inflight: set[int] = set()
-        # Watchdog over the hold (`_watch_t0_holds`): when each held id was
-        # first seen, how many are held past `_T0_HOLD_WARN_S`, and when the
-        # next scan / warning may run.
-        self._t0_held_since: dict[int, float] = {}
-        self.t0_holds_stuck: int = 0
-        self._t0_scan_at: float = 0.0
-        self._t0_warn_at: float = 0.0
-        # Handoff requests decoded on a `holds_t0` producer (must stay 0),
-        # warned at most once per `_PD_DEFER_WARN_INTERVAL_S`.
-        self.handoff_decodes: int = 0
-        self._handoff_decode_warn_at: float = 0.0
+        if is_pd_producer and self.is_deferred_out:
+            # A P/D producer hands each request off after its first token
+            # (`add` caps `max_tokens` at 1), so the in-flight hold keeps every
+            # handoff request from a decode on P. Its watchdog and counters
+            # are bound here, once; the class defaults leave both off.
+            self.caps_handoff_output = True
+            self._producer_watch = ProducerHoldWatch()
         if self.use_spec and pp_size > 1:
             logger.info(
                 "Speculative decoding: verifying locally under pipeline "
@@ -1109,10 +1188,18 @@ class Scheduler:
         self.advance_on_schedule: bool = (
             getattr(config, "pipeline_parallel_size", 1) > 1
         )
-        # Seq ids whose sampled token is in flight; the decode scheduler skips
-        # them until the head releases the id after postprocess, so a seq is
-        # never decoded against a token not yet appended.
-        self._pp_inflight_token_block: set[int] = set()
+        # Seq ids held while their sampled tokens are in flight: never decoded
+        # (the decode scheduler skips them) and never preempted until those
+        # tokens land. Two modes fill it, never both on one engine:
+        # - PP: every seq whose token is in the pipeline, so none is decoded
+        #   against a token not yet appended (`mark_pp_inflight`, released by
+        #   the head after postprocess, `release_pp_inflight`).
+        # - Deferred output: a seq whose in-flight tokens already reach its
+        #   output budget (`_settle_deferred_holds`), so it is not decoded once
+        #   more for tokens it can never emit -- on a P/D producer that decode
+        #   would write T0 into the state it hands off. Released when its
+        #   output lands, on the next step or an idle flush (`owes_output`).
+        self._inflight_token_block: set[int] = set()
         # Seqs whose last chunk ended on a state-checkpoint rung not yet filed,
         # by that chunk's end; prefill skips them. Under PP the next chunk would
         # otherwise overwrite the state slot before it is filed under the rung's
@@ -1603,9 +1690,7 @@ class Scheduler:
         return (
             seq
             for seq in self.running
-            if not seq.is_partial_prefill
-            and seq.id not in self._pp_inflight_token_block
-            and seq.id not in self._t0_inflight
+            if not seq.is_partial_prefill and seq.id not in self._inflight_token_block
         )
 
     def _budget_for_decodes(self, n_decode, reserved_blocks):
@@ -2207,6 +2292,8 @@ class Scheduler:
         return False
 
     def add(self, seq: Sequence):
+        if self.caps_handoff_output:
+            self._cap_handoff_output(seq)
         tracing.enqueue(seq)
         self.metrics.enqueue(seq)
         self._warn_if_unschedulable(seq)
@@ -2217,11 +2304,26 @@ class Scheduler:
     def extend(self, seqs: list[Sequence]):
         tracing.enqueue_many(seqs)
         for seq in seqs:
+            if self.caps_handoff_output:
+                self._cap_handoff_output(seq)
             self.metrics.enqueue(seq)
             self._warn_if_unschedulable(seq)
             self._register_connector_admission(seq)
         self.waiting.extend(seqs)
         self._arrived_requests += len(seqs)
+
+    @staticmethod
+    def _cap_handoff_output(seq: Sequence) -> None:
+        """A P/D producer emits one token per handoff request (T0) and the
+        consumer generates the rest. ATOMesh already sends `max_tokens` 1 on
+        the prefill leg (`AtomPairPlan::PREFILL_MAX_TOKENS`), as does the
+        in-process P/D pair; any other front end gets it here, at
+        admission, so the in-flight hold always keeps T0 from a decode on P
+        (which would advance the handed-off state past it)."""
+        if seq.max_tokens > 1 and (seq.kv_transfer_params or {}).get(
+            "do_remote_decode"
+        ):
+            seq.max_tokens = 1
 
     def _register_connector_admission(self, seq: Sequence) -> None:
         # Register every logical P request, including those behind a capacity
@@ -3507,14 +3609,12 @@ class Scheduler:
         remote_kv_blocks: set[int] = set()
         remote_kv_seq_blocks: dict[int, list[int]] = {}
         skipped_partial_prefills: list[Sequence] = []
-        # Pipeline-parallel: seqs whose sampled token is still in flight cannot
-        # be decoded yet. Re-queue them at the tail (like partial prefills) so
-        # they are reconsidered once the head releases them post-postprocess.
-        skipped_pp_inflight: list[Sequence] = []
-        _pp_block = self._pp_inflight_token_block
-        # A deferred producer's requests whose T0 is still in flight
-        # (`holds_t0`): requeued the same way, never decoded.
-        _t0_block = self._t0_inflight
+        # Seqs whose sampled tokens are still in flight (PP, or a deferred
+        # budget hold; `_inflight_token_block`) cannot be decoded yet. Re-queue
+        # them at the tail (like partial prefills) so they are reconsidered
+        # once their tokens land.
+        skipped_inflight: list[Sequence] = []
+        _inflight_block = self._inflight_token_block
         while self.running and num_seqs_decode < max_decode_seqs:
             if num_decode_tokens + tokens_per_decode_seq > self.max_num_batched_tokens:
                 break
@@ -3522,10 +3622,8 @@ class Scheduler:
             if seq.is_partial_prefill:
                 skipped_partial_prefills.append(seq)
                 continue
-            if (_pp_block and seq.id in _pp_block) or (
-                _t0_block and seq.id in _t0_block
-            ):
-                skipped_pp_inflight.append(seq)
+            if _inflight_block and seq.id in _inflight_block:
+                skipped_inflight.append(seq)
                 continue
             blocked_by_pinned_save = False
             preempted_current = False
@@ -3545,11 +3643,6 @@ class Scheduler:
             if blocked_by_pinned_save:
                 break
             if not preempted_current:
-                if self.holds_t0 and (seq.kv_transfer_params or {}).get(
-                    "do_remote_decode"
-                ):
-                    # Must not happen: its T0 is handed off, not decoded here.
-                    self._warn_handoff_decode(seq.id)
                 if self.use_spec and seq.spec_token_ids.size > 0:
                     scheduled_spec_decode_tokens[seq.id] = seq.spec_token_ids
                 num_seqs_decode += 1
@@ -3597,8 +3690,15 @@ class Scheduler:
             # The default path retains its tail requeue. Mixed scheduling
             # restores survivor order even when no prefill could run this tick.
             self.running.extend(skipped_partial_prefills)
-        if skipped_pp_inflight:
-            self.running.extend(skipped_pp_inflight)
+        if skipped_inflight:
+            self.running.extend(skipped_inflight)
+        if self._producer_watch is not None and num_seqs_decode:
+            # Once a step: a handoff request decoded on P must not happen.
+            self._producer_watch.note_decodes(
+                seq
+                for seq in scheduled_seqs.values()
+                if seq.type == SequenceType.DECODE
+            )
 
         if mixed_order:
             retained = {seq.id for seq in self.running}
@@ -3735,6 +3835,11 @@ class Scheduler:
             remote_kv_seq_blocks=remote_kv_seq_blocks,
             state_maintenance_ops=self.block_manager.take_state_maintenance_ops(),
         )
+        if self._inflight_token_block and self.is_deferred_out:
+            # A held request's output is owed: a step that samples nothing of
+            # its own (pure middle chunks) hands it back now instead of after
+            # the next sampling step (`ModelRunner._take_prev_output`).
+            batch.flush_prev = True
         self._consume_state_forks(scheduled_seqs)
         if self.advance_on_schedule:
             # Advance only after the batch snapshots the old token cursors.
@@ -4550,7 +4655,7 @@ class Scheduler:
         # before this one retires. File the checkpoint now where the class
         # allows it, else hold the next chunk until it is filed. A rung at
         # prompt end needs neither: the first decode is already held by
-        # `_pp_inflight_token_block`.
+        # `_inflight_token_block` (`mark_pp_inflight`).
         if (
             on_rung
             and self.advance_on_schedule
@@ -5258,75 +5363,71 @@ class Scheduler:
             return self.kv_connector.adjust_prefill_chunk_after_alloc(seq, chunk)
         return chunk
 
-    def has_held_t0(self) -> bool:
-        """Whether some request waits for its T0 to come back (`holds_t0`).
-
-        A step that forwards nothing returns no deferred output, so the engine
-        flushes the runner's (`ModelRunner.flush_deferred_output`) instead.
+    def owes_output(self) -> bool:
+        """Whether a held request (deferred `_inflight_token_block`) waits for
+        output the runner still owes. A step that forwards nothing returns no
+        deferred output, so the engine flushes the runner's instead
+        (`flush_owed_output`). Never under PP, whose holds the head releases.
         """
-        return bool(self._t0_inflight)
+        return self.is_deferred_out and bool(self._inflight_token_block)
 
-    def _warn_handoff_decode(self, seq_id: int, now: float | None = None) -> None:
-        """A handoff request decoded on a `holds_t0` producer (must not
-        happen): counted every time, warned at most once per
-        `_PD_DEFER_WARN_INTERVAL_S`, so a regression cannot log every step.
-        """
-        self.handoff_decodes += 1
-        if now is None:
-            now = time.monotonic()
-        if now < self._handoff_decode_warn_at:
-            return
-        self._handoff_decode_warn_at = now + _PD_DEFER_WARN_INTERVAL_S
-        logger.warning(
-            "[PD-PRODUCER-DEFER] decoding handoff request %s (%d so far)",
-            seq_id,
-            self.handoff_decodes,
-        )
+    def _settle_deferred_holds(
+        self,
+        fwd_output: ScheduledBatchOutput,
+        new_holds: list[int],
+        prefill_ids: set[int],
+        running_by_id: dict[int, Sequence],
+        finished_seqs: list[Sequence],
+        flushed_nothing: bool,
+    ) -> None:
+        """Deferred output only (PP holds are the head's): end the holds
+        whose output landed with `fwd_output` or whose request ended, then add
+        this step's.
 
-    def _watch_t0_holds(self, now: float | None = None) -> None:
-        """Report T0 holds older than `_T0_HOLD_WARN_S` (`holds_t0`): a lost
-        step output or flush would otherwise hold a request silently forever.
-        Observes only; the hold and its release are unchanged. Scans at most
-        once per `_T0_HOLD_SCAN_S`, so an id's age runs from the first scan
-        that saw it held; warns at most once per `_PD_DEFER_WARN_INTERVAL_S`.
+        A seq is held when its in-flight tokens already reach its output
+        budget, `landed + 1 >= max_tokens`: each forward yields at least one
+        token (a verify step possibly more), so the bound is conservative and
+        the seq finishes when they land. Decoded seqs come from postprocess
+        (`new_holds`); a final prefill chunk is checked here, so a P/D
+        producer's handoff request (`max_tokens` 1) is held for its T0.
         """
-        held = self._t0_inflight
-        since = self._t0_held_since
-        if not held:
-            since.clear()
-            self.t0_holds_stuck = 0
-            return
-        if now is None:
-            now = time.monotonic()
-        if now < self._t0_scan_at:
-            return
-        self._t0_scan_at = now + _T0_HOLD_SCAN_S
-        for seq_id in [s for s in since if s not in held]:
-            del since[seq_id]
-        stuck, oldest_id, oldest_age = 0, None, 0.0
-        for seq_id in held:
-            age = now - since.setdefault(seq_id, now)
-            if age >= _T0_HOLD_WARN_S:
-                stuck += 1
-                if age > oldest_age:
-                    oldest_id, oldest_age = seq_id, age
-        self.t0_holds_stuck = stuck
-        if stuck and now >= self._t0_warn_at:
-            self._t0_warn_at = now + _PD_DEFER_WARN_INTERVAL_S
-            logger.warning(
-                "[PD-PRODUCER-DEFER] %d of %d held request(s) waiting for T0 "
-                "over %.0f s; oldest %s for %.1f s",
-                stuck,
-                len(held),
-                _T0_HOLD_WARN_S,
-                oldest_id,
-                oldest_age,
-            )
+        held = self._inflight_token_block
+        if held:
+            if flushed_nothing:
+                # The runner owed nothing, so nothing held is in flight: a
+                # hold without its output would otherwise never end.
+                logger.warning(
+                    "Dropping %d in-flight hold(s) with no output owed: %s",
+                    len(held),
+                    sorted(held)[:8],
+                )
+                held.clear()
+            else:
+                landed = [sid for sid in held if fwd_output.get_idx(sid) is not None]
+                if landed:
+                    held.difference_update(landed)
+        for req_id in prefill_ids:
+            seq = running_by_id.get(req_id)
+            if (
+                seq is not None
+                and seq.status == SequenceStatus.RUNNING
+                and not seq.is_partial_prefill
+                and seq.num_placeholder_tokens > 0
+                and seq.num_completion_tokens - seq.num_placeholder_tokens + 1
+                >= seq.max_tokens
+            ):
+                held.add(req_id)
+        if new_holds:
+            held.update(new_holds)
+        if held:
+            for seq in finished_seqs:
+                held.discard(seq.id)
 
     def _is_preemptable(self, seq: Sequence) -> bool:
-        # A held T0 (`holds_t0`) is still in flight: preempting would strip its
-        # placeholder while the forward that fills it has already run.
-        if seq.id in self._t0_inflight:
+        # A deferred hold is still in flight: preempting would strip its
+        # placeholder while the forward that fills it has already run. (Under
+        # PP the in-flight set is checked by each caller, as before.)
+        if self.is_deferred_out and seq.id in self._inflight_token_block:
             return False
         return not self._connector_should_defer_free(seq)
 
@@ -5370,7 +5471,7 @@ class Scheduler:
             if (
                 not (settled or received)
                 or not seq.block_table
-                or seq.id in self._pp_inflight_token_block
+                or seq.id in self._inflight_token_block
                 or not self._is_preemptable(seq)
             ):
                 continue
@@ -5414,7 +5515,7 @@ class Scheduler:
         held = [
             seq.id
             for seq in self.running
-            if not self._is_preemptable(seq) or seq.id in self._pp_inflight_token_block
+            if not self._is_preemptable(seq) or seq.id in self._inflight_token_block
         ]
         if held:
             raise RuntimeError(
@@ -5442,8 +5543,8 @@ class Scheduler:
         # restarts from real context only.
         #
         # Deferred output appends its placeholder on every decode step, not
-        # only under speculation: it is on unless PP or a P/D handoff turns it
-        # off, so a plain TP-only engine takes that path for every running
+        # only under speculation: it is on unless PP turns it off, so a plain
+        # TP-only engine takes that path for every running
         # sequence. The placeholder is `eos_token_id`, and postprocess
         # overwrites it in place one step later -- a step this sequence will
         # never reach, because it is being preempted now. Left in place it
@@ -5601,7 +5702,7 @@ class Scheduler:
         stale token while the pipeline is filled.
         """
         for req_id in self._pp_inflight_req_ids(batch):
-            self._pp_inflight_token_block.add(req_id)
+            self._inflight_token_block.add(req_id)
 
     def release_pp_inflight(self, batch: ScheduledBatch) -> None:
         """Head: release seqs blocked by mark_pp_inflight after postprocess.
@@ -5611,7 +5712,7 @@ class Scheduler:
         later final-chunk batch set for the same seq.
         """
         for req_id in self._pp_inflight_req_ids(batch):
-            self._pp_inflight_token_block.discard(req_id)
+            self._inflight_token_block.discard(req_id)
 
     def _batch_seq_lookup(self, seqs: Iterable[Sequence] | None) -> dict[int, Sequence]:
         """Look up batch seqs directly; falls back to ``running`` if None."""
@@ -5712,11 +5813,6 @@ class Scheduler:
         prefill_ids = set(batch.req_ids[:num_prefill]) if num_prefill else set()
         # `seqs` is the batch just run (empty for a DP dummy); `batch` may be None.
         ran_ids = {seq.id for seq in seqs}
-        if self._t0_inflight:
-            # A held request that left `running` by any path ends its hold.
-            self._t0_inflight.intersection_update(seq.id for seq in self.running)
-        if self._t0_inflight or self._t0_held_since:
-            self._watch_t0_holds()
         if self._connector_flag("is_offload") and num_prefill:
             for req_id in batch.req_ids[:num_prefill]:
                 seq = running_by_id.get(req_id)
@@ -5802,6 +5898,10 @@ class Scheduler:
         finished_seqs = []
         stream_outputs = []
         num_new_generation_tokens = 0
+        # Deferred: decoded seqs whose in-flight tokens reach their output
+        # budget (`_inflight_token_block`), held once this step's landed
+        # holds are released below.
+        new_holds: list[int] = []
 
         need_placeholder = is_deferred_out or self.use_spec
         # Drafts occupy trailing slots only on an engine that verifies them; a
@@ -5852,6 +5952,17 @@ class Scheduler:
             # Update the running status
             idx = fwd_output.get_idx(seq.id)
             if idx is None:
+                if (
+                    is_deferred_out
+                    and seq.id in ran_ids
+                    and seq.id not in prefill_ids
+                    and seq.num_completion_tokens - seq.num_placeholder_tokens + 1
+                    >= seq.max_tokens
+                ):
+                    # A decode that ran this step with nothing landing for it
+                    # (it sat out the step before): the budget rule as for a
+                    # final prefill chunk (`_settle_deferred_holds`).
+                    new_holds.append(seq.id)
                 continue
             # An immediate preempt/resume can retain the same request ID in
             # the runner's deferred output. That result belongs to execution
@@ -5911,8 +6022,6 @@ class Scheduler:
                     self._note_prefill_complete(seq)
                 seq.prefix_hashes_published = True
             token_ids = prev_token_ids[idx]
-            # Its T0 (or any later token) is on the host now (`holds_t0`).
-            self._t0_inflight.discard(seq.id)
             num_new_token = len(token_ids)
             # Over the forward's own tokens only: a P/D consumer's T0 joins
             # `new_tokens` below but was counted when it was appended.
@@ -6029,11 +6138,11 @@ class Scheduler:
                 seq._injected_t0 = None
 
             # `draft_token_ids` is None whenever the runner skipped propose(),
-            # which a P/D producer does on every step: it disables deferred
-            # output so the consumer consumes T0 exactly once (KDA state would
-            # otherwise advance twice). The seq is handed off rather than
-            # decoded here, so it keeps its empty spec_token_ids and the
-            # consumer proposes for itself.
+            # which a P/D producer does on every step: it never speculates, so
+            # the consumer consumes T0 exactly once (KDA state would otherwise
+            # advance twice). The seq is handed off rather than decoded here,
+            # so it keeps its empty spec_token_ids and the consumer proposes
+            # for itself.
             if self.mtp_k > 0 and draft_token_ids is not None:
                 seq.spec_token_ids = draft_token_ids[idx]
 
@@ -6097,8 +6206,11 @@ class Scheduler:
             # above and the output cap, then reuse the common truncation path
             # for both internal and client-visible tokens.
             completion_tokens = num_tokens - seq.num_prompt_tokens
-            if completion_tokens >= seq.max_tokens:
-                overflow = completion_tokens - seq.max_tokens
+            # Output budget left; only a seq at most one token short of its cap
+            # takes the branch.
+            room = seq.max_tokens - completion_tokens
+            if room <= 0:
+                overflow = -room
                 # ``stop_at_idx`` indexes this step's model output, excluding
                 # an injected P/D T0.  -1 therefore keeps T0 but no model
                 # output; when the cap retains no tokens, -2 is the boundary
@@ -6108,6 +6220,17 @@ class Scheduler:
                 if stop_at_idx is None or max_stop_at_idx < stop_at_idx:
                     stop_at_idx = max_stop_at_idx
                     leave_reason = "max_tokens"
+            elif (
+                room == 1
+                and is_deferred_out
+                and leave_reason is None
+                and seq.id in ran_ids
+            ):
+                # Deferred and it ran this step: a forward yielding at least
+                # one more token is in flight, which reaches the cap. A decode
+                # now could only sample tokens it never emits, so it is held
+                # until they land (`_inflight_token_block`).
+                new_holds.append(seq.id)
 
             # Drop accepted-draft tokens past the stop position (MTP only —
             # for non-spec the sampler emits exactly 1 token so this is a
@@ -6239,12 +6362,22 @@ class Scheduler:
                     # a sequence that went two steps without a row -- nothing
                     # consumed the first run, and this one appends beyond it.
                     seq.num_placeholder_tokens += num
-                    if self.holds_t0 and is_deferred_out and seq.id in prefill_ids:
-                        # Final chunk just ran: its T0 comes back with a later
-                        # step. Held from decode and preemption until then.
-                        self._t0_inflight.add(seq.id)
+        if (
+            is_deferred_out
+            and self.holds_inflight_budget
+            and (self._inflight_token_block or new_holds or prefill_ids)
+        ):
+            self._settle_deferred_holds(
+                fwd_output,
+                new_holds,
+                prefill_ids,
+                running_by_id,
+                finished_seqs,
+                flushed_nothing=batch is None and not seqs and not fwd_output.req_ids,
+            )
+        if self._producer_watch is not None:
+            self._producer_watch.observe(self._inflight_token_block)
         for seq in finished_seqs:
-            self._t0_inflight.discard(seq.id)
             logger.debug("Freeing blocks for finished seq %s", seq.id)
             if seq.is_partial_prefill:
                 seq.is_partial_prefill = False
@@ -7142,6 +7275,9 @@ class DecodeScheduler(Scheduler):
     # Its prompts are prefilled by the prefill engine: preempted, a request
     # would wait for a PrefillDone that is not coming again.
     can_recompute_prompts = False
+    # Its `_schedule` decodes every running seq and `DecodeEngineCore` has no
+    # idle flush, so a held seq would gain nothing and could not be preempted.
+    holds_inflight_budget = False
 
     def abort_request(self, req_id: int) -> bool:
         # RapidServe does not drain the standard scheduler's rejection queue.

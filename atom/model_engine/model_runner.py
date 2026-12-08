@@ -239,11 +239,6 @@ def _draft_lossless(runner):
     return None if drafter is None else drafter.lossless
 
 
-# `ModelRunner._final_chunk_ready`'s bound: far above the requests a producer
-# hands off between two steps, so only ones that never stage a copy age out.
-_FINAL_CHUNK_READY_MAX = 4096
-
-
 def _needs_id_sync(
     is_deferred_out: bool, has_drafter: bool, ids_agree: bool = False
 ) -> bool:
@@ -289,11 +284,6 @@ class tokenIDProcessor:
         # keeps its drafter loaded: every decode it runs is q=1.
         self.is_pd_producer = _kv_config_has_producer(kv_cfg)
         self.is_deferred_out = defers_output(runner.config)
-        # The scheduler's `holds_t0`, from the same inputs: a step that samples
-        # nothing of its own hands back the previous step's ids
-        # (`take_prev_output`), so a held T0 does not wait for the next
-        # output-producing step.
-        self.holds_t0 = self.is_pd_producer and self.is_deferred_out
 
         self.runner = runner
         device = runner.device
@@ -950,10 +940,14 @@ class ModelRunner:
     # Last PP stage under the IPC boundary: return before the sampled ids
     # reach the host, once the stage loop asks (`set_pp_async_out`).
     _pp_last_async_out = False
-    # A producer holding T0 with state transfer slots: each final
-    # chunk's forward by request (None otherwise), and the side stream its
-    # state copy runs on (`_relocate_behind_final_chunks`).
-    _final_chunk_ready: "OrderedDict[int, torch.cuda.Event] | None" = None
+    # A deferred P/D producer with state transfer slots: each final chunk's
+    # forward by request (None otherwise), and the side stream its state copy
+    # runs on (`_relocate_behind_final_chunks`). Finished requests' entries
+    # are dropped one forward after `release_requests` names them
+    # (`_final_chunk_released`): a handed-off request's copy is relocated
+    # just before that forward, and must still find its event.
+    _final_chunk_ready: "dict[int, torch.cuda.Event] | None" = None
+    _final_chunk_released: "list[int] | tuple[()]" = ()
     _relocate_stream: "torch.cuda.Stream | None" = None
 
     def __init__(self, rank: int, config: Config):
@@ -1395,14 +1389,18 @@ class ModelRunner:
     def release_requests(self, constraint_ids, multimodal_ids, attention_ids):
         """Free what finished requests held on this worker, in the one call of
         `EngineCore._release_request_resources`: their token constraints,
-        their vision embeddings, and the attention builder's per-request
-        state."""
+        their vision embeddings, the attention builder's per-request state and
+        their final-chunk events (`_final_chunk_ready`). The events are
+        dropped at the next forward, not here: a handed-off request's state
+        copy is relocated just before it (`_relocate_behind_final_chunks`)."""
         if constraint_ids:
             self.release_constraints(constraint_ids)
         if multimodal_ids:
             self.release_multimodal_requests(multimodal_ids)
         if attention_ids:
             self.attn_metadata_builder.release_requests(attention_ids)
+            if self._final_chunk_ready is not None:
+                self._final_chunk_released.extend(attention_ids)
 
     def exit(self):
         if not self.still_running:
@@ -2554,10 +2552,13 @@ class ModelRunner:
             self.process_kvconnector_output = (
                 self._process_kvconnector_output_relocating
             )
-            if self.tokenID_processor.holds_t0:
+            processor = self.tokenID_processor
+            if processor.is_pd_producer and processor.is_deferred_out:
                 # Each final chunk's forward, by request, for its state copy
-                # (`_relocate_behind_final_chunks`).
-                self._final_chunk_ready = OrderedDict()
+                # (`_relocate_behind_final_chunks`); per-request state, so the
+                # engine sends finished requests (`keeps_request_state`).
+                self._final_chunk_ready = {}
+                self._final_chunk_released = []
         state_runtime = self._state_runtime_for_plan(plan)
         self.state_runtime = state_runtime
         checkpoint_spec = state_runtime.checkpoint_spec
@@ -2651,7 +2652,10 @@ class ModelRunner:
             "pool_entries_per_req": dict(plan.entries_per_req),
             "state_transfer_slots": config.state_transfer_slots,
             "state_runtime": state_runtime.to_wire(),
-            "keeps_request_state": self.attn_metadata_builder.keeps_request_state(),
+            "keeps_request_state": (
+                self.attn_metadata_builder.keeps_request_state()
+                or self._final_chunk_ready is not None
+            ),
         }
 
     def _carve_paged_pool(self, blocks: int, buf=None):
@@ -4391,6 +4395,13 @@ class ModelRunner:
         """Publish completed chunk snapshots and the legacy final-ready event."""
         # Before the early return: decodes write the pool too.
         self._kv_pool_memory().writes_issued()
+        if self._final_chunk_released:
+            # Released before this forward, so any copy they staged was
+            # relocated ahead of it (`process_kvconnector_output`).
+            ready = self._final_chunk_ready
+            for req_id in self._final_chunk_released:
+                ready.pop(req_id, None)
+            self._final_chunk_released.clear()
         if batch.total_seqs_num_prefill <= 0:
             return
         connector = get_kvconnector()
@@ -4415,9 +4426,6 @@ class ModelRunner:
             event.record()
             for req_id in req_ids:
                 ready[req_id] = event
-            # Requests that never stage a copy (no handoff, aborted) age out.
-            while len(ready) > _FINAL_CHUNK_READY_MAX:
-                ready.popitem(last=False)
         callback = getattr(connector, "record_kv_cache_ready", None)
         if callable(callback):
             callback(req_ids)
@@ -4510,10 +4518,12 @@ class ModelRunner:
             # Mark this slot's GPU work (attention consumed its metadata) done.
             self._record_forward_vars_event()
             self._record_kv_cache_ready(batch)
-            if not pp_non_last and self.tokenID_processor.holds_t0:
-                # This step samples nothing; hand back the previous step's
-                # ids now (its forward only), so a held T0 is not kept
-                # waiting behind a run of middle chunks.
+            if not pp_non_last and batch.flush_prev:
+                # This step samples nothing and a held request's output is
+                # owed (`ScheduledBatch.flush_prev`): hand back the previous
+                # step's ids now (its forward only), so the hold is not kept
+                # waiting behind a run of middle chunks. Without a hold the
+                # ids stay on device, as before.
                 flushed = self._take_prev_output()
                 if flushed is not None:
                     return flushed
@@ -4561,7 +4571,7 @@ class ModelRunner:
     @torch.inference_mode()
     def flush_deferred_output(self) -> ScheduledBatchOutput:
         """A step that forwards nothing: the previous step's deferred output,
-        for a producer holding T0 (`Scheduler.has_held_t0`). Local, no
+        while a request is held for it (`Scheduler.owes_output`). Local, no
         collective; an empty result when nothing is owed."""
         flushed = self._take_prev_output()
         if flushed is not None:
@@ -4629,7 +4639,7 @@ class ModelRunner:
         if connector_meta_output is not None:
             connector = get_kvconnector()
             stages = connector_meta_output.state_stages
-            if stages and getattr(self, "_final_chunk_ready", None) is not None:
+            if stages and self._final_chunk_ready is not None:
                 self._relocate_behind_final_chunks(connector, stages)
             elif stages:
                 # Ahead of the next forward on this stream, which may reuse
@@ -4639,11 +4649,12 @@ class ModelRunner:
             connector.start_load_kv(connector_meta_output)
 
     def _relocate_behind_final_chunks(self, connector, stages) -> None:
-        """`holds_t0`: the staged requests' state copies on a side stream, behind
-        only their final chunk's forward (`_final_chunk_ready`), not behind the
-        step already queued on this stream -- in-flight prefill would otherwise
-        put one whole step on every handoff. This stream still waits for the
-        copies before its next forward, which may reuse the live slots read."""
+        """A deferred producer: the staged requests' state copies on a side
+        stream, behind only their final chunk's forward (`_final_chunk_ready`),
+        not behind the step already queued on this stream -- in-flight prefill
+        would otherwise put one whole step on every handoff. This stream still
+        waits for the copies before its next forward, which may reuse the live
+        slots read."""
         main = torch.cuda.current_stream()
         side = self._relocate_stream
         if side is None:
