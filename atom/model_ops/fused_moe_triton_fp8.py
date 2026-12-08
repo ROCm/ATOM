@@ -11,7 +11,7 @@ per_1x128 experts here on gfx1250. The weights keep their checkpoint bytes and
 
 import torch
 from aiter import ActivationType, QuantType, dtypes, get_hip_quant
-from aiter.jit.utils.chip_info import get_gfx
+from aiter.jit.utils.chip_info import get_gfx_runtime
 
 _BLOCK = 128
 
@@ -21,7 +21,7 @@ def use_triton_blockscale_experts(quant_type: QuantType, use_ep: bool) -> bool:
     return (
         quant_type == QuantType.per_1x128
         and not use_ep
-        and get_gfx() in ("gfx1250", "gfx1250-strict")
+        and get_gfx_runtime() in ("gfx1250", "gfx1250-strict")
     )
 
 
