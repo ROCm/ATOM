@@ -23,7 +23,8 @@ TP workers, so there is no cross-rank phase to align. Only the batching value
 remains (fill / stall / ttft / kv bounds decide FIRE/HOLD from this rank's own
 counts); the ``n_prefillable < dp_size`` alignment gate is vacuous.
 EngineCore opts TP/DCP into this mode when DP=1, PP=1, the master switch is
-on, and ``ATOM_PREFILL_DECODE_INTERVAL > 0``. During local decode protection,
+on, and ``ATOM_PREFILL_DECODE_INTERVAL > 0`` or
+``ATOM_PREFILL_DELAYER_MIN_NEW_TOKENS > 0``. During local decode protection,
 ``protects_decode`` lets the scheduler skip the prefillable probe and queue-age
 scans (an active initial ramp still probes its own fill).
 The interval precedes all coalescing bounds, including ``max_queue_ms``; those
@@ -101,10 +102,25 @@ every rank computes the SAME FIRE/HOLD from the reduced values:
       HOLD
   # -- goal: fire once the aggregate fills a worthwhile forward --
   G_prefill_budget = sum(prefill budgets on prefillable ranks)
+  if min_new_tokens > 0:   # absolute threshold replaces the fill fraction
+      if G_pending >= min(min_new_tokens, G_prefill_budget): FIRE
+      HOLD                   # no stall release below it
   fill = G_pending / G_prefill_budget if G_prefill_budget > 0 else 1.0
   if fill >= target_fill:                         FIRE
   if stall >= stall_ticks:                        FIRE
   HOLD
+
+Minimum new tokens
+------------------
+With ``min_new_tokens`` (``ATOM_PREFILL_DELAYER_MIN_NEW_TOKENS``) the goal is an
+absolute count: while decode runs, prefill is held until the group's pending
+new tokens (after prefix-cache hits) reach ``min_new_tokens``, capped at what
+one step can admit. It does not depend on the step's budget, so a prefill cap
+that shrinks the budget does not shrink the threshold. The stall release does
+not apply below it: under a closed loop few requests arrive, and the stall
+release would interrupt decode for each small arrival. The must-fire bounds
+still apply (no decode, KV, ``MAX_QUEUE_MS``, ``TTFT_MAX_TICKS``, the partial
+bound). Ignored by the adaptive admit policy.
 
 Initial ramp
 ------------
@@ -537,6 +553,7 @@ class PrefillDelayer:
         "dp_size",
         "kv_high_watermark",
         "max_queue_ms",
+        "min_new_tokens",
         "partial_max_ticks",
         "prefill_decode_interval",
         "prefill_ramp",
@@ -565,6 +582,7 @@ class PrefillDelayer:
         cost_gate: bool = False,
         clock=time.perf_counter,
         admit_policy: str = "interval",
+        min_new_tokens: int = 0,
     ):
         if dp_size > 1 and cpu_group is None:
             raise ValueError("Cross-DP prefill coalescing requires a CPU group")
@@ -615,6 +633,18 @@ class PrefillDelayer:
         if admit_policy not in PREFILL_ADMIT_POLICIES:
             raise ValueError(f"unknown admit_policy={admit_policy!r}")
         self.admit_policy = admit_policy
+        if min_new_tokens < 0:
+            raise ValueError(
+                f"min_new_tokens must be non-negative; got {min_new_tokens}"
+            )
+        if admit_policy == "adaptive" and min_new_tokens:
+            logger.info(
+                "prefill_admit_policy=adaptive: ignoring "
+                f"min_new_tokens={min_new_tokens}"
+            )
+            min_new_tokens = 0
+        # Absolute coalescing goal in new tokens; 0 keeps the target_fill goal.
+        self.min_new_tokens = min_new_tokens
         if admit_policy == "adaptive" and prefill_decode_interval:
             logger.info(
                 "prefill_admit_policy=adaptive: ignoring "
@@ -775,6 +805,7 @@ class PrefillDelayer:
             f"token_usage_low_watermark={token_usage_low_watermark} "
             f"max_queue_ms={max_queue_ms} "
             f"prefill_decode_interval={prefill_decode_interval} "
+            f"min_new_tokens={self.min_new_tokens} "
             f"cost_gate={self._cost_gate} "
             f"admit_policy={admit_policy!r}"
         )
@@ -1210,6 +1241,13 @@ class PrefillDelayer:
         # under mixed batching a rank holds decode rows back, and pending past
         # its prefill budget is work it cannot take in one step anyway.
         budget = g_prefill_budget
+        if self.min_new_tokens:
+            # Absolute goal, capped at what one step can admit (pending is
+            # capped there). No stall release below it: see "Minimum new
+            # tokens"; the must-fire bounds above still apply.
+            if g_pending >= min(self.min_new_tokens, budget):
+                return self._fire("fill", g_pending)
+            return self._hold(g_pending)
         fill = g_pending / budget if budget > 0 else 1.0
         if fill >= self.target_fill:
             return self._fire("fill", g_pending)

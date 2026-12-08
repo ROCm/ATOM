@@ -314,6 +314,7 @@ class EngineCore:
                 and config.pipeline_parallel_size == 1
                 and (
                     envs.ATOM_PREFILL_DECODE_INTERVAL > 0
+                    or envs.ATOM_PREFILL_DELAYER_MIN_NEW_TOKENS > 0
                     or config.prefill_admit_policy == "adaptive"
                 )
             ):
@@ -372,6 +373,7 @@ class EngineCore:
                 exchange_prefill_costs=self.scheduler.cost_balance,
                 cost_gate=envs.ATOM_PREFILL_DELAYER_COST_GATE,
                 admit_policy=config.prefill_admit_policy,
+                min_new_tokens=envs.ATOM_PREFILL_DELAYER_MIN_NEW_TOKENS,
             )
         )
 

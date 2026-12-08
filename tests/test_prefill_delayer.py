@@ -171,6 +171,58 @@ class TestFillTarget:
         assert call(d, pending_tokens=11469) is True  # ceil(0.7*16384)
 
 
+class TestMinNewTokens:
+    def test_holds_below_threshold_without_stall_release(self):
+        # stall_ticks=3 would release a flat queue; the threshold does not.
+        d = make_delayer(min_new_tokens=4096, ttft_max_ticks=1000)
+        skip_first(d)
+        for _ in range(20):
+            assert call(d, pending_tokens=1000) is False
+        assert d._stat_fire_stall == 0
+
+    def test_fires_at_threshold_below_target_fill(self):
+        # 4096 < target_fill 0.7 * 16384: the absolute count is the goal.
+        d = make_delayer(min_new_tokens=4096)
+        skip_first(d)
+        assert call(d, pending_tokens=4095) is False
+        assert call(d, pending_tokens=4096) is True
+        assert d._stat_fire_fill == 1
+
+    def test_threshold_capped_at_step_budget(self):
+        # pending is capped at the step's budget, so a larger threshold would
+        # otherwise be unreachable.
+        d = make_delayer(min_new_tokens=8192)
+        skip_first(d)
+        assert call(d, pending_tokens=2048, prefill_budget=2048) is True
+
+    def test_must_fire_bounds_still_apply(self):
+        d = make_delayer(min_new_tokens=4096, ttft_max_ticks=5)
+        skip_first(d)
+        assert call(d, pending_tokens=100, running_decode_batch=0) is True
+        assert call(d, pending_tokens=100, kv_usage=0.95) is True
+        fired = [call(d, pending_tokens=100) for _ in range(6)]
+        assert fired[-1] is True and d._stat_fire_ttft == 1
+
+    def test_decode_interval_still_precedes(self):
+        d = make_delayer(min_new_tokens=1, prefill_decode_interval=2)
+        skip_first(d)
+        d.notify_prefill_executed(100)
+        assert call(d, pending_tokens=100) is False
+        assert call(d, pending_tokens=100) is False
+        assert call(d, pending_tokens=100) is True
+
+    def test_off_by_default(self):
+        assert make_delayer().min_new_tokens == 0
+
+    def test_ignored_by_adaptive_policy(self):
+        d = make_delayer(min_new_tokens=4096, admit_policy="adaptive")
+        assert d.min_new_tokens == 0
+
+    def test_negative_rejected(self):
+        with pytest.raises(ValueError):
+            make_delayer(min_new_tokens=-1)
+
+
 class TestMustFireBounds:
     def test_no_decode_fires(self):
         d = make_delayer()
@@ -1006,6 +1058,26 @@ def test_engine_core_passes_the_ramp_env_to_the_delayer(monkeypatch, raw, armed)
     )
     EngineCore._init_prefill_delayer(engine, config)
     assert delayers[0].prefill_ramp is armed
+
+
+def test_engine_core_passes_min_new_tokens_to_the_delayer(monkeypatch):
+    monkeypatch.setenv("ATOM_ENABLE_PREFILL_DELAYER", "1")
+    monkeypatch.setenv("ATOM_PREFILL_DELAYER_MIN_NEW_TOKENS", "4096")
+    delayers = []
+    engine = SimpleNamespace(
+        scheduler=SimpleNamespace(
+            cost_balance=False, set_prefill_delayer=delayers.append
+        )
+    )
+    config = SimpleNamespace(
+        enable_rapidserve=False,
+        parallel_config=SimpleNamespace(data_parallel_size=1),
+        max_num_batched_tokens=MAX_BATCHED,
+        prefill_admit_policy="interval",
+    )
+    EngineCore._init_prefill_delayer(engine, config)
+    assert delayers[0].min_new_tokens == 4096
+    assert delayers[0].is_local
 
 
 if __name__ == "__main__":

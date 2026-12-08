@@ -1526,6 +1526,14 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "ATOM_PREFILL_DELAYER_TARGET_FILL": lambda: float(
         os.getenv("ATOM_PREFILL_DELAYER_TARGET_FILL", "0.9")
     ),
+    # Absolute goal: while decode runs, hold prefill until pending new tokens
+    # (after prefix-cache hits) reach this count, capped at one step's prefill
+    # budget. Replaces TARGET_FILL and the stall release; the must-fire bounds
+    # (no decode, KV, MAX_QUEUE_MS, TTFT_MAX_TICKS) still apply. A positive
+    # value also enables local coalescing on TP without PP. 0 (default) = off.
+    "ATOM_PREFILL_DELAYER_MIN_NEW_TOKENS": lambda: int(
+        os.getenv("ATOM_PREFILL_DELAYER_MIN_NEW_TOKENS", "0")
+    ),
     # TTFT bound: max consecutive scheduler ticks a held prefill waits before
     # force-release (deterministic across ranks; replaces the old wall-clock +
     # pass-count pair).

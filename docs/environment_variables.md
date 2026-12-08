@@ -69,10 +69,11 @@ The nodes trust each other: the engine's store and the workers' reply channels a
 
 Coalesces waiting prefills while decode continues. DP attention enables it by
 default through `ATOM_ENABLE_PREFILL_DELAYER`. For a single scheduler (DP=1,
-PP=1), including TP/DCP, it is opt-in: set `ATOM_PREFILL_DECODE_INTERVAL` above
-zero and keep the master switch enabled. Interval 0 leaves TP scheduling
-unchanged; setting only the master switch does not enable TP coalescing.
-On TP, the interval and coalescer are enabled together.
+PP=1), including TP/DCP, it is opt-in: set `ATOM_PREFILL_DECODE_INTERVAL` or
+`ATOM_PREFILL_DELAYER_MIN_NEW_TOKENS` above zero and keep the master switch
+enabled. With both 0, TP scheduling is unchanged; setting only the master switch
+does not enable TP coalescing. On TP, a positive interval enables the interval
+and coalescer together; `MIN_NEW_TOKENS` alone enables the coalescer only.
 This applies to the standard scheduler, including connector-based P/D roles.
 RapidServe's dedicated `PrefillScheduler`/`DecodeScheduler` do not use the delayer.
 
@@ -114,6 +115,7 @@ make duplicate prefill useful. Pure-attention models do not use checkpoint waits
 |----------|------|---------|-------------|
 | **ATOM_ENABLE_PREFILL_DELAYER** | bool | true | Master switch for the prefill coalescer. |
 | **ATOM_PREFILL_DELAYER_TARGET_FILL** | float | 0.9 | Release once accumulated pending tokens reach `target_fill × prefill_budget` (averaged across prefillable ranks). Each rank's prefill budget excludes tokens reserved for decode when mixed prefill/decode is enabled. In (0, 1]; higher = fewer, larger prefills at some TTFT cost. Clamped to (0, 1]. |
+| **ATOM_PREFILL_DELAYER_MIN_NEW_TOKENS** | int | 0 | Absolute coalescing goal: while decode runs, hold prefill until pending new tokens (after prefix-cache hits, summed across prefillable ranks) reach this count, capped at what one step can admit. Replaces `TARGET_FILL` and the stall release, so decode is not interrupted for each small arrival; the must-fire bounds (no decode, KV watermarks, `MAX_QUEUE_MS`, `TTFT_MAX_TICKS`, `PARTIAL_MAX_TICKS`) still apply. On DP=1, PP=1 a positive value also enables local coalescing (no decode interval needed). Ignored with `--prefill-admit-policy adaptive`. `0` = off. |
 | **ATOM_PREFILL_DELAYER_TTFT_MAX_TICKS** | int | 200 | Max consecutive scheduler ticks a held prefill waits before force-release. Values `< 1` clamped to 1. |
 | **ATOM_PREFILL_DELAYER_PARTIAL_MAX_TICKS** | int | 100 | Tighter bound for a held mid-chunked-prefill (it holds allocated KV). Values `< 1` clamped to 1. |
 | **ATOM_PREFILL_DELAYER_STALL_TICKS** | int | 10 | After this many consecutive ticks in which the group's work does not change, release an underfilled or unaligned prefill. A tick counts only if pending tokens did not grow, no rank turned prefillable or non-prefillable, and no request arrived on any rank: pending-token probes are capped per rank, so a flat sum alone does not mean decoding peers stopped receiving work. An unaligned group is released this way only when some rank without prefill cannot align before `TTFT_MAX_TICKS`: it runs no decode, or none of its decodes reaches `max_tokens` in time (a completion frees the slot its next request takes). By default an unaligned group (some rank has no prefill and no waiting work it cannot admit) waits for its peers until this stall bound, the cost gate (`COST_GATE`, under the same condition), or a TTFT, partial, KV or no-decode bound fires (`MAX_QUEUE_MS` is off by default). Values `< 1` clamped to 1. |
