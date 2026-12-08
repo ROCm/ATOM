@@ -574,6 +574,13 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "ATOM_DSV41_MHC_BACKEND": lambda: os.getenv(
         "ATOM_DSV41_MHC_BACKEND", "auto"
     ).lower(),
+    # V4.1 BF16 wo_a (gfx942): the attention output's inverse RoPE rides on the
+    # sparse attention's split-KV combine launch instead of its own; 0 keeps
+    # the standalone `inverse_rope_inplace`. Bit for bit either way.
+    "ATOM_DSV41_FOLD_INVERSE_ROPE": lambda: os.getenv(
+        "ATOM_DSV41_FOLD_INVERSE_ROPE", "1"
+    )
+    == "1",
     # --- Kernel Fusion Toggles ---
     # fused_compress_attn: switch between Triton (default historical) and a
     # flydsl drop-in for V4-Pro Compressor (Main BF16 + Indexer FP8) paths.

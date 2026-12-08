@@ -52,6 +52,7 @@ import torch
 import triton
 import triton.language as tl
 
+from atom.model_ops.v4_kernels.inverse_rope import inverse_rope_inplace
 from atom.model_ops.v4_kernels.paged_decode import _cu_count
 from atom.model_ops.v4_kernels.pool_index import row_offset
 from atom.utils import envs
@@ -521,13 +522,20 @@ def _sparse_attn_v4_split_combine_kernel(
     out_stride_t: tl.constexpr,
     out_stride_h: tl.constexpr,
     out_stride_d: tl.constexpr,
+    rope_cos_ptr,
+    rope_sin_ptr,
+    rope_pos_ptr,
+    rope_cos_stride,
     H: tl.constexpr,
     NUM_SPLITS: tl.constexpr,
     BLOCK_H: tl.constexpr,
     BLOCK_D: tl.constexpr,
     BLOCK_DC: tl.constexpr,
+    ROPE_BLOCK: tl.constexpr,
 ):
     # Merge the splits, then finalize with the sink as the unsplit kernel does.
+    # ROPE_BLOCK >= 0: that D block is the RoPE tail and leaves inverse-rotated
+    # (GPT-J pairs), as `inverse_rope_inplace` would leave the stored output.
     t = tl.program_id(0)
     pid_h = tl.program_id(1)
     h_offs = pid_h * BLOCK_H + tl.arange(0, BLOCK_H)
@@ -560,14 +568,58 @@ def _sparse_attn_v4_split_combine_kernel(
         )
     denom = tl.maximum(l_final, 1.0e-30)
     out = tl.where(l_final[:, None] > 0.0, acc / denom[:, None], 0.0)
-    tl.store(
+    out_ptrs = (
         out_ptr
         + t * out_stride_t
         + h_offs[:, None] * out_stride_h
-        + d_offs[None, :] * out_stride_d,
-        out,
-        mask=h_mask[:, None],
+        + d_offs[None, :] * out_stride_d
     )
+    tl.store(out_ptrs, out, mask=h_mask[:, None])
+    if ROPE_BLOCK >= 0:
+        if tl.program_id(2) == ROPE_BLOCK:
+            _inverse_rope_tile(
+                out_ptrs,
+                out,
+                rope_cos_ptr,
+                rope_sin_ptr,
+                rope_pos_ptr,
+                rope_cos_stride,
+                t,
+                h_mask,
+                BLOCK_H,
+                BLOCK_DC,
+            )
+
+
+@triton.jit
+def _inverse_rope_tile(
+    out_ptrs,
+    out,
+    cos_ptr,
+    sin_ptr,
+    pos_ptr,
+    cos_stride,
+    t,
+    h_mask,
+    BLOCK_H: tl.constexpr,
+    BLOCK_DC: tl.constexpr,
+):
+    """Overwrite a stored [heads, BLOCK_DC] RoPE tail with its inverse rotation:
+    `_inverse_rope_gptj_kernel`'s arithmetic on the stored (rounded) value, so
+    the result is bit for bit the unfused pair's. The plain store before it
+    keeps the combine's own code identical with or without the fold."""
+    x = out.to(out_ptrs.dtype.element_ty).to(tl.float32)
+    pos = tl.load(pos_ptr + t)
+    lanes = tl.arange(0, BLOCK_DC)
+    cos = tl.load(cos_ptr + pos * cos_stride + lanes // 2).to(tl.float32)
+    sin = tl.load(sin_ptr + pos * cos_stride + lanes // 2).to(tl.float32)
+    x_sin = x * sin[None, :]
+    x_neg = tl.where((lanes % 2 == 0)[None, :], -x_sin, x_sin)
+    x_neg = tl.reshape(x_neg, (BLOCK_H, BLOCK_DC // 2, 2))
+    x_neg = tl.flip(x_neg, 2)
+    x_rot = tl.reshape(x_neg, (BLOCK_H, BLOCK_DC))
+    rotated = x * cos[None, :] + x_rot
+    tl.store(out_ptrs, rotated.to(out_ptrs.dtype.element_ty), mask=h_mask[:, None])
 
 
 # Split-KV for few-token CSA steps: about two programs per CU, at least
@@ -600,7 +652,10 @@ def _sparse_attn_v4_paged_2src_triton(
     attn_sink: torch.Tensor,
     softmax_scale: float,
     out: torch.Tensor | None = None,
+    inverse_rope: tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None = None,
 ) -> torch.Tensor:
+    """`inverse_rope`: see `sparse_attn_v4_paged_2src`. A split step folds it
+    into the combine; every other path runs `inverse_rope_inplace` after."""
     if not q.is_cuda:
         raise RuntimeError("Triton sparse_attn_v4_paged_2src requires CUDA/HIP tensors")
     if q.dtype not in (torch.bfloat16, torch.float16):
@@ -660,6 +715,12 @@ def _sparse_attn_v4_paged_2src_triton(
         if use_csa_fast_kernel
         else 1
     )
+    rope_block = -1
+    if inverse_rope is not None and num_splits > 1:
+        cos, _, _ = inverse_rope
+        rope_dim = 2 * cos.shape[-1]
+        if rope_dim == _COMBINE_BLOCK_DC and D % _COMBINE_BLOCK_DC == 0:
+            rope_block = D // _COMBINE_BLOCK_DC - 1
     if num_splits > 1:
         head_blocks = triton.cdiv(H, block_h)
         part_acc = torch.empty(
@@ -704,13 +765,22 @@ def _sparse_attn_v4_paged_2src_triton(
             out.stride(0),
             out.stride(1),
             out.stride(2),
+            *(
+                (inverse_rope[0], inverse_rope[1], inverse_rope[2])
+                if rope_block >= 0
+                else (attn_sink, attn_sink, attn_sink)
+            ),
+            inverse_rope[0].stride(0) if rope_block >= 0 else 0,
             H,
             NUM_SPLITS=num_splits,
             BLOCK_H=block_h,
             BLOCK_D=block_d,
             BLOCK_DC=_COMBINE_BLOCK_DC,
+            ROPE_BLOCK=rope_block,
             num_warps=2,
         )
+        if inverse_rope is not None and rope_block < 0:
+            _inverse_rope_out(out, inverse_rope)
         return out
     if use_csa_fast_kernel:
         _sparse_attn_v4_paged_2src_csa_kernel[(T, triton.cdiv(H, block_h))](
@@ -743,6 +813,8 @@ def _sparse_attn_v4_paged_2src_triton(
             num_stages=num_stages,
             waves_per_eu=waves_per_eu,
         )
+        if inverse_rope is not None:
+            _inverse_rope_out(out, inverse_rope)
         return out
 
     _sparse_attn_v4_paged_2src_kernel[(T, triton.cdiv(H, block_h))](
@@ -779,7 +851,23 @@ def _sparse_attn_v4_paged_2src_triton(
         num_stages=num_stages,
         waves_per_eu=waves_per_eu,
     )
+    if inverse_rope is not None:
+        _inverse_rope_out(out, inverse_rope)
     return out
+
+
+def _inverse_rope_out(out, inverse_rope):
+    """The inverse RoPE `inverse_rope` asks for, in place on `out` [T, H, D]."""
+    cos, sin, positions = inverse_rope
+    if not out.numel():
+        return
+    inverse_rope_inplace(
+        out,
+        cos[:, None, None, :],
+        sin[:, None, None, :],
+        positions,
+        2 * cos.shape[-1],
+    )
 
 
 def sparse_attn_v4_paged_2src_reference(
@@ -860,6 +948,9 @@ def sparse_attn_v4_paged_2src(
     q_rope: torch.Tensor | None = None,
     k_packed: torch.Tensor | None = None,
     k_rope: torch.Tensor | None = None,
+    rope_cos: torch.Tensor | None = None,
+    rope_sin: torch.Tensor | None = None,
+    rope_positions: torch.Tensor | None = None,
     prefix: str = "",
 ) -> torch.Tensor:
     """Sparse attention over two KV sources (paged unified_kv + flat kv),
@@ -897,12 +988,24 @@ def sparse_attn_v4_paged_2src(
       q_packed / q_rope: fp8 2buff Q ([T, H, 512] fp8 / [T, H, 64] bf16).
       k_packed / k_rope: fp8 2buff extend K ([T, 512] fp8 / [T, 64] bf16, or the
         [T, 1, *] views produced by the quant kernel — flattened here).
+      rope_cos / rope_sin / rope_positions: optional inverse GPT-J RoPE of the
+        output's trailing ``2 * rope_cos.shape[-1]`` lanes, ``[max_pos, rd/2]``
+        tables and ``[T]`` positions, bit for bit `inverse_rope_inplace` on the
+        returned output. A split Triton step folds it into the combine launch.
 
     Returns:
       out: [T, H, D] bf16.
     """
     if out is not None and not out.is_contiguous():
         raise ValueError("prefill output must be contiguous")
+    inverse_rope = None
+    if rope_cos is not None:
+        positions = rope_positions.flatten()
+        if positions.stride(0) != 1:
+            positions = positions.contiguous()
+        inverse_rope = (rope_cos, rope_sin, positions)
+        if positions.numel() != q.shape[0]:
+            raise ValueError("rope_positions must hold one position per query row")
     if unified_kv_rope is not None:
         # Native fp8 prefill (op4): 2buff fp8 prefix pool + op-quantized fp8 Q
         # and extend K fed directly. No dequant of the prefix, no torch quant.
@@ -933,13 +1036,20 @@ def sparse_attn_v4_paged_2src(
             and q_packed.shape[1] == _PREFILL_ASM_HEADS
         ):
             try:
-                return mla_sparse_prefill_fp8_asm(*args, out=out)
+                result = mla_sparse_prefill_fp8_asm(*args, out=out)
             except RuntimeError:
                 # The ASM path has stricter runtime dtype/shape constraints;
                 # OPUS covers configurations it cannot serve.
                 pass
+            else:
+                if inverse_rope is not None:
+                    _inverse_rope_out(result, inverse_rope)
+                return result
 
-        return pa_sparse_prefill_fp8_opus(*args, out=out)
+        result = pa_sparse_prefill_fp8_opus(*args, out=out)
+        if inverse_rope is not None:
+            _inverse_rope_out(result, inverse_rope)
+        return result
     # Backend selection: prefer OPUS when available; fall back to Triton on
     # import failure, env override, or runtime error (e.g. unsupported GPU).
     # OPUS covers both archs: gfx950 from source, gfx1250 from a prebuilt code
@@ -952,7 +1062,7 @@ def sparse_attn_v4_paged_2src(
         and (out is None or out.stride() == q.stride())
     ):
         try:
-            return pa_sparse_prefill_opus(
+            result = pa_sparse_prefill_opus(
                 q,
                 unified_kv,
                 kv_indices_prefix,
@@ -966,8 +1076,12 @@ def sparse_attn_v4_paged_2src(
             )
         except RuntimeError:
             pass
+        else:
+            if inverse_rope is not None:
+                _inverse_rope_out(result, inverse_rope)
+            return result
     if get_gfx() == "gfx1250":
-        return pa_prefill_sparse(
+        result = pa_prefill_sparse(
             q,
             unified_kv,
             kv_indices_prefix,
@@ -979,6 +1093,9 @@ def sparse_attn_v4_paged_2src(
             softmax_scale,
             out=out,
         )
+        if inverse_rope is not None:
+            _inverse_rope_out(result, inverse_rope)
+        return result
     # Native Triton kernels use independent Q and output strides.
     return _sparse_attn_v4_paged_2src_triton(
         q,
@@ -991,4 +1108,5 @@ def sparse_attn_v4_paged_2src(
         attn_sink,
         softmax_scale,
         out=out,
+        inverse_rope=inverse_rope,
     )
