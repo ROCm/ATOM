@@ -99,6 +99,8 @@ impl ModelProfile {
     /// The ATOM bridge's, its engine's `end_token_ids` given: chats render with the
     /// router's `--chat-template`, else its tokenizer's, replies are read as ATOM's servers
     /// read them, and the bridge refuses what it does not serve itself.
+    // Unused in a build without the bridge (the `python` feature).
+    #[cfg_attr(not(feature = "python"), allow(dead_code))]
     pub(crate) fn bridge(app: &AppContext, end_token_ids: Vec<u32>) -> Self {
         let reasoning = ReasoningSpec {
             open_markers: vec![THINK_OPEN.to_string()],
@@ -210,6 +212,7 @@ impl ModelProfiles {
     }
 
     /// `model`'s profile where no worker registers it: the ATOM bridge's served model.
+    #[cfg_attr(not(feature = "python"), allow(dead_code))]
     pub(crate) fn insert(&self, model: &str, profile: ModelProfile) {
         let profile = Some(Arc::new(profile));
         self.by_model.write().insert(model.to_string(), profile);
