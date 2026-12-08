@@ -1528,12 +1528,13 @@ class DPEngineCoreProc(EngineCore):
         delays this rank's next forward delays those decodes at the collective
         too (a step hook reads it). Kept until the next sync.
 
-        The held `dp_sync` command rides the same all-reduce as ``(lacks, id, -id,
-        expired)``: it is due (the fourth result) when no rank lacks one and the largest
-        id is the smallest, i.e. every rank holds the same command. ``expired`` is the
-        id of a command past its deadline on this rank's clock; the reduced value is the
-        group's verdict, read alike by every rank, so the command fails on all of them
-        and runs on none. Returns ``(unfinished, shutdown, held, command_due)``."""
+        The held `dp_sync` command rides the same all-reduce as ``(ready_id, -ready_id,
+        expired)`` where ``ready_id`` is the command id if this rank holds it and is in
+        ``busy_loop``, else ``0``: it is due (the fourth result) when ``head > 0`` and
+        ``head == -neg_head``, i.e. every rank is ready with the same command. ``expired``
+        is the id of a command past its deadline on this rank's clock; the reduced value
+        is the group's verdict, read alike by every rank, so the command fails on all of
+        them and runs on none. Returns ``(unfinished, shutdown, held, command_due)``."""
         local_decoding = self.scheduler.has_running_decode()
         self._dp_group_hidden_work = local_hidden
         self.dp_group_decoding = local_decoding
@@ -1542,6 +1543,7 @@ class DPEngineCoreProc(EngineCore):
 
         slot = self._dp_slot
         dp_id = slot[0] if slot else 0
+        ready_id = 0 if (slot is None or self._in_hold_round) else dp_id
         try:
             state_tensor = torch.tensor(
                 [
@@ -1550,9 +1552,8 @@ class DPEngineCoreProc(EngineCore):
                     int(local_held),
                     int(local_hidden),
                     int(local_decoding),
-                    int(slot is None or self._in_hold_round),
-                    dp_id,
-                    -dp_id,
+                    ready_id,
+                    -ready_id,
                     dp_id if slot and time.time() >= slot[2]["deadline"] else 0,
                 ],
                 dtype=torch.int64,
@@ -1568,7 +1569,6 @@ class DPEngineCoreProc(EngineCore):
                 held,
                 hidden,
                 decoding,
-                lacks,
                 head,
                 neg_head,
                 expired,
@@ -1595,7 +1595,7 @@ class DPEngineCoreProc(EngineCore):
                         )
                     )
             else:
-                due = not lacks and head == -neg_head
+                due = head > 0 and head == -neg_head
             return unfinished == 1, shutdown == 1, held == 1, due
         except RuntimeError as e:
             logger.warning(f"{self.label}: _sync_dp_state failed: {e}")
