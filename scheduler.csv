@@ -1,0 +1,9 @@
+signal,mix,round,chunk_span_steps,held_for_fill,held_for_alignment
+before,off,time1,224,80,128
+before,off,time2,224,80,128
+before,on,time1,313,170,127
+before,on,time2,308,165,127
+after,off,time1,224,80,128
+after,off,time2,224,80,128
+after,on,time1,223,80,127
+after,on,time2,223,80,127

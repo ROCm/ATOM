@@ -1,0 +1,12 @@
+# DeepSeek V4.1 Flash mixed-batch scheduler profile
+
+These pdpool captures and streaming HTTP measurements accompany the prefill stall fix in ROCm/ATOM and the V4.1 mixed graph in [#4294](https://github.com/ROCm/ATOM/pull/4294). The paired GPU runs used [c3b2af4e](https://github.com/ROCm/ATOM/commit/c3b2af4ec977b7028f087a9c57e186ac5ec60df3) before and after the scheduler signal change. The four rank-0 Kineto captures were collected **before** the fix. The scheduler counters and HTTP results include both revisions.
+
+- `mix-{off,on}-late-prefill.json.gz` covers four late prefill steps. `mix-{off,on}-tail.json.gz` covers four steps after 95% of responses completed. Load a decompressed JSON in Perfetto. Each capture retains CPU ops, HIP runtime calls, device kernels/copies, step markers, durations, relative timestamps and numeric correlation fields. Process and thread IDs are mapped to local trace IDs. Timestamps start at the first retained event. Synthetic profile steps use `p` for prefill rows, `d` for decode rows, and `h` for the graph size.
+- `windows.csv` lists step markers, event counts, device-active time and SHA-256 for each downloadable file. GPU-active time is the union of device intervals across streams. HIP graph launch counts are restricted to calls inside the four CPU step markers.
+- `gpu-groups.csv` gives kernel counts and summed durations by name-based category. These durations can overlap across streams.
+- `scheduler.csv` counts scheduler steps from first to last prefill chunk of the last-completing request in each profiled round. The request had 2,048 input tokens split into 16 chunks.
+- `throughput.csv` records two uninstrumented HTTP rounds per configuration. The request trace digest covers the generated workload. Throughput combines total output tokens across the two rounds divided by their combined wall time. Drain is the final completion offset minus the linearly interpolated p95 completion offset within each round.
+
+All four arms used 4× MI355X, TP4/DPA4, BF16 KV, FP8 index, FULL graphs, a 128-token long-prompt chunk and a 2,048-token batch budget per rank. The effective prefill graph buckets were 256, 512, 576, 704, 1024 and 2048. Each server received a 48-request warmup. Each measured round used 192 requests, in bursts of eight every 250 ms, with 256/512/1024/2048-token prompts and 128 output tokens per request. The partial wait cap was 100 ticks and the stall threshold was 10 ticks.
+
