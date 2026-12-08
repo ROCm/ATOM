@@ -1301,11 +1301,7 @@ class DPEngineCoreProc(EngineCore):
         # the same round (`_sync_dp_state`). One at a time (`CoreManager`), so
         # a slot suffices: a command it still holds has been given up by its
         # caller. The id is the same on every engine.
-        try:
-            dp_id = int(args["request_id"][:15], 16) or 1
-            float(args["deadline"])
-        except (KeyError, TypeError, ValueError):
-            return False
+        dp_id = int(args["request_id"][:15], 16) or 1
         if dp_id not in self._dp_expired_ids:  # else a late copy: dropped
             self._dp_slot = (dp_id, cmd, args)
         return True
