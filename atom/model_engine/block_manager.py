@@ -292,6 +292,7 @@ class BlockManager:
         self.walk_memo: bool = envs.ATOM_PREFIX_WALK_MEMO
         # `_hit_walk`, whose ids `allocate` claims; off = per-block walks.
         self.fast_prefix_walk: bool = envs.ATOM_PREFIX_FAST_WALK
+        self.prompt_chain_publish: bool = envs.ATOM_OFFLOAD_PUBLISH_PROMPT_CHAIN
         # Each seq's last fast walk, for its `allocate` to claim.
         self._admission_walks: WeakKeyDictionary[Sequence, _PrefixWalk] = (
             WeakKeyDictionary()
@@ -3737,6 +3738,18 @@ class BlockManager:
         if parent_hash is None:
             return 0
 
+        # ATOM_OFFLOAD_PUBLISH_PROMPT_CHAIN: take each block's hash from the
+        # prompt's chain (`_prompt_hashes`, the frontend's when adopted) instead
+        # of rehashing every loaded block here, on the step's critical path.
+        # The chain is a function of the prompt alone, so its entries are the
+        # hashes this loop would compute -- provided it continues from the same
+        # parent, which is checked once before it is used.
+        chain = None
+        if self.prompt_chain_publish:
+            chain = self._prompt_hashes(seq)
+            anchor = chain[start_block - 1] if 0 < start_block <= len(chain) else None
+            if start_block > 0 and anchor != parent_hash:
+                chain = None
         indexed_tokens = 0
         log = self._event_log
         # The BlockStored the blocks indexed in a row join, as `hash_blocks`
@@ -3749,7 +3762,10 @@ class BlockManager:
             token_ids = self._hash_block_tokens(seq, i)
             block_id = seq.block_table[i]
             block = self.kv.block(block_id)
-            block_hash = self.compute_hash(token_ids, parent_hash)
+            if chain is not None and i < len(chain):
+                block_hash = chain[i]
+            else:
+                block_hash = self.compute_hash(token_ids, parent_hash)
             canonical_id = self.kv.lookup(block_hash)
 
             if block.hash not in (-1, block_hash):

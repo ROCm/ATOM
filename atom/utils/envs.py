@@ -1745,6 +1745,14 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # unpacks on side streams instead of the forward's stream. Risk of an
     # engine hang with persistent kernels (`STAGES_ON_FORWARD_STREAM`).
     "ATOM_STORE_SIDE_STREAM_COPY": lambda: _flag_env("ATOM_STORE_SIDE_STREAM_COPY"),
+    # Opt-in (default off). Offload promotion: publish a loaded prefix into
+    # the HBM cache index with the prompt's block-hash chain (the one admission
+    # built, or the frontend's when adopted) instead of rehashing every loaded
+    # block on the scheduler thread. Used only when the chain continues from
+    # the same parent; otherwise the blocks are rehashed as before.
+    "ATOM_OFFLOAD_PUBLISH_PROMPT_CHAIN": lambda: _flag_env(
+        "ATOM_OFFLOAD_PUBLISH_PROMPT_CHAIN"
+    ),
     # Running-plus-queued save bound. None means unset: the connector then
     # derives max(2, 2 * OFFLOAD_COPY_WORKERS) and the scheduler's state tier
     # uses 2. A kv_connector_extra_config "max_pending_saves" takes precedence.
