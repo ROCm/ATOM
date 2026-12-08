@@ -2,7 +2,7 @@
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
 # Copyright (c) 2026 ATOM Project Contributors
 
-"""vLLM rollout adapter: offline CPU/GPU probe and runtime write targets."""
+"""vLLM rollout adapter: offline map capture and runtime write targets."""
 
 from __future__ import annotations
 
@@ -59,68 +59,6 @@ def layout_key(engine_kwargs: dict, model_dir: str | None = None) -> dict:
     if model_dir:
         out["model"] = os.path.abspath(model_dir)
     return out
-
-
-class VllmProbeSide:
-    """One vLLM rank built offline for probing."""
-
-    def __init__(
-        self, model_dir: str, key: dict, rank: int = 0, device: str = "cpu"
-    ) -> None:
-        self.model_dir = model_dir
-        self.key = key
-        self.rank = rank
-        self.device = device
-        world = key["tp"] * key["pp"] * key["dp"] * key["pcp"]
-        self._vm = CpuVllm(
-            model_dir,
-            tp=key["tp"],
-            pp=key["pp"],
-            dp=key["dp"],
-            pcp=key["pcp"],
-            dcp=key["dcp"],
-            expert_parallel=key["expert_parallel"],
-            rank=rank,
-            world=world,
-            engine_args=key.get("engine_args"),
-        )
-        if device == "cuda":
-            # Gpu path: load onto the rank's device instead of forcing CPU.
-            self._vm.cfg.load_config.device = (
-                f"cuda:{rank % max(1, torch.cuda.device_count())}"
-            )
-        self._loader: dict[str, torch.Tensor] = {}
-        self._final: dict[str, torch.Tensor] = {}
-
-    def layout_key(self) -> dict:
-        return dict(self.key)
-
-    def placement(self) -> Placement:
-        return Placement(
-            self.rank,
-            self.rank % max(1, torch.cuda.device_count()),
-            socket.gethostname(),
-        )
-
-    def load_hf(self, model_dir: str) -> None:
-        self._loader, self._final = self._vm.load(
-            self._vm.real_weights(), keep_loader_stage=True
-        )
-
-    def load_pass(self, weights, keep_loader_stage: bool = True):
-        return self._vm.load(weights, keep_loader_stage=keep_loader_stage)
-
-    def post_load(self) -> None:
-        pass  # CpuVllm.load already runs process_weights_after_loading
-
-    def tensors(self) -> Iterable[tuple[str, torch.Tensor]]:
-        return self._loader.items()
-
-    def write_targets(self) -> Iterable[tuple[str, torch.Tensor]]:
-        return self._final.items()
-
-    def finalize(self, written: list[str]) -> None:
-        return None
 
 
 class VllmRuntimeSide:
@@ -190,12 +128,6 @@ class VllmAdapter:
         "adapters/rollouts/vllm/probe.py",
         "adapters/rollouts/vllm/shard_maps.py",
     )
-
-    def build_side(self, layout_key: dict, rank: int, device: str):
-        return VllmProbeSide(layout_key["model"], layout_key, rank=rank, device=device)
-
-    def distinct_ranks(self, layout_key: dict) -> list[list[int]]:
-        return [[r] for r in range(self.world_size(layout_key))]
 
     # -- offline plan building (``atomrl.mori_pull.adapters.protocols.RolloutPlanner``) ----------------------
 

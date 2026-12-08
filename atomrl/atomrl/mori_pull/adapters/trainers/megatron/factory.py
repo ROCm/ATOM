@@ -5,7 +5,7 @@
 """The default ``TrainerModelFactory`` for Megatron, over ``MegatronModelBuilder``.
 
 Used when the framework passes no factory. ``MegatronModelBuilder`` is a copy of
-Lumen-RL's model construction, so a framework that builds its model differently
+atomrl's ``MegatronNativeEngine`` model construction, so a framework that builds its model differently
 (verl's Megatron-Bridge) should pass a factory over its own code instead.
 """
 

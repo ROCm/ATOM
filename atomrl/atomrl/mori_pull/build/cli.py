@@ -2,7 +2,7 @@
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
 # Copyright (c) 2026 ATOM Project Contributors
 
-"""``siphon build-plan`` implementation."""
+"""``python -m atomrl.mori_pull build-plan`` implementation."""
 
 from __future__ import annotations
 

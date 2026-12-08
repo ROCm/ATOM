@@ -4,7 +4,7 @@
 
 """Build one Megatron-native rank's GPTModel and its HF-loaded state for probing.
 
-Extracted from Lumen-RL's ``MegatronNativeEngine``: parallel sizes, model
+Copied from atomrl's ``MegatronNativeEngine``: parallel sizes, model
 construction, and HF-to-Megatron sharding. Training, optimizer and forward
 paths stay out.
 """

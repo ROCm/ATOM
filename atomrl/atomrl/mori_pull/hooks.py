@@ -9,7 +9,7 @@ key records each one's source (``identity``). Two kinds: rollout prepare hooks (
 and the trainer's ``TrainerModelFactory`` (``build_plan(trainer_factory=...)``).
 
 An RL framework patches its rollout engine before the engine loads weights (verl's
-``apply_vllm_quant_patches``, Lumen-RL's ``apply_vllm_fp8_per_block_patches``). The probe
+``apply_vllm_quant_patches``, atomrl's ``apply_vllm_fp8_per_block_patches``). The probe
 must load through the same patched engine, or its maps describe a layout the job never
 has. A framework passes those functions to ``build_plan(rollout_prepare=...)`` as
 ``"package.module:function"`` strings. Each takes no arguments.

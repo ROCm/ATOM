@@ -2,7 +2,7 @@
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
 # Copyright (c) 2026 ATOM Project Contributors
 
-"""The Side, Adapter and planner protocols each framework adapter implements."""
+"""The Side, RolloutSide and planner protocols each framework adapter implements."""
 
 from __future__ import annotations
 
@@ -37,12 +37,6 @@ class RolloutSide(Side, Protocol):
     def begin_checkpoint_load(self) -> None: ...
     def load_checkpoint(self, weights: list) -> None: ...
     def end_checkpoint_load(self) -> None: ...
-
-
-@runtime_checkable
-class Adapter(Protocol):
-    def build_side(self, layout_key: dict, rank: int, device: str) -> Side: ...
-    def distinct_ranks(self, layout_key: dict) -> list[list[int]]: ...
 
 
 class _Planner(Protocol):
