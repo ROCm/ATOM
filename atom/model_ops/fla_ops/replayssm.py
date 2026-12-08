@@ -2081,6 +2081,7 @@ def replayssm_kda_conv_hip(
     fork_slots: torch.Tensor | None = None,
     f_a: torch.Tensor | None = None,
     f_b_weight: torch.Tensor | None = None,
+    onorm: tuple | None = None,
 ) -> bool:
     """Speculative verify of a KDA layer as one aiter HIP kernel.
 
@@ -2098,7 +2099,21 @@ def replayssm_kda_conv_hip(
     ``[H * 128, head_dim]``): the Gluon kernel computes the gate
     ``a = f_b_proj(f_a)`` itself, and ``a`` is only read by its support check;
     no other kernel takes that call (False).
+
+    ``onorm`` (``ATOM_KIMI_KDA_ONORM_FUSION``): ``(weight, gate, eps, out,
+    out_scale, col_major)`` of the KDA output norm with o_proj's per-1x128 E8M0
+    quant, which the Gluon kernel then applies to its output rows itself
+    (``kda_replayssm_conv.onorm_supported``), writing ``out`` / ``out_scale``
+    instead of ``o``. Only that kernel takes it: False, touching nothing,
+    where it does not, and the caller runs the call without it.
     """
+    if onorm is not None:
+        gc = _kda_gluonconv_op() if envs.ATOM_REPLAYSSM_KDA_GLUONCONV else None
+        if gc is None or not hasattr(gc, "onorm_supported"):
+            return False
+        weight, gate, _eps, out, out_scale, col_major = onorm
+        if not gc.onorm_supported(o, weight, gate, out, out_scale, col_major):
+            return False
     if envs.ATOM_REPLAYSSM_KDA_GLUONCONV:
         gc = _kda_gluonconv_op()
         if gc is not None and gc.replayssm_kda_conv_gluon_supported(
@@ -2140,9 +2155,10 @@ def replayssm_kda_conv_hip(
                 lower_bound=lower_bound,
                 f_a=f_a,
                 f_b_weight=f_b_weight,
+                **({} if onorm is None else {"onorm": onorm}),
             )
             return True
-    if f_b_weight is not None or not envs.ATOM_REPLAYSSM_KDA_HIP:
+    if onorm is not None or f_b_weight is not None or not envs.ATOM_REPLAYSSM_KDA_HIP:
         return False
     hip = _kda_hip_op()
     if hip is None or not hasattr(hip, "kda_replayssm_decode_conv"):

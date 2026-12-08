@@ -938,6 +938,15 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "ATOM_KIMI_ATTN_RES_GROUP_QUANT": lambda: (
         os.getenv("ATOM_KIMI_ATTN_RES_GROUP_QUANT", "0") == "1"
     ),
+    # Kimi-K3 decode fusion (KimiKDAAttention._spec_conv_replayssm_onorm): a
+    # speculative verify on aiter's Gluon conv + ReplaySSM kernel applies the
+    # KDA output norm (rmsnorm * w * sigmoid(gate)) and o_proj's per-1x128 E8M0
+    # quant to its own output rows, in place of a bf16 output and the o_norm
+    # launch. Same bytes. Needs an aiter whose kda_replayssm_conv has
+    # `onorm_supported`; elsewhere the unfused path runs. Default off.
+    "ATOM_KIMI_KDA_ONORM_FUSION": lambda: (
+        os.getenv("ATOM_KIMI_KDA_ONORM_FUSION", "0") == "1"
+    ),
     # Kimi-K3 gfx1250 mono: all-reduce K2's routed and shared partials, and
     # o_proj's output, inside kernels over the TP group's torch.symm_mem
     # buffers (the transport aiter's custom all-reduce maps across trays)
