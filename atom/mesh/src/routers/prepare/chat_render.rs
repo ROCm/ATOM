@@ -14,7 +14,7 @@ use serde_json::{json, Map, Value};
 
 use super::{
     chat_template::{merged_template_kwargs, process_chat_messages, render_chat_messages},
-    response_context::{prompt_opener, THINK_OPEN},
+    response_context::{prompt_opener, MM_THINK_OPEN, THINK_OPEN},
 };
 use crate::{
     protocols::chat::ChatCompletionRequest,
@@ -324,14 +324,14 @@ pub(crate) fn render_chat(
             None => process_chat_messages(chat, tokenizer),
         }?
         .text;
-        let opener = prompt_opener(&text, &[THINK_OPEN.to_string()]);
+        let opener = prompt_opener(&text, &[THINK_OPEN.to_string(), MM_THINK_OPEN.to_string()]);
         return Ok((text, opener));
     };
     let sent = body_as_sent(chat, sent)?;
     let text = controls.render(chat, &sent, tokenizer)?;
     let openers: &[&str] = match controls {
         ChatControls::KimiK3 => &K3_OPENERS,
-        _ => &[THINK_OPEN],
+        _ => &[THINK_OPEN, MM_THINK_OPEN],
     };
     let tail = text.trim_end();
     let opener = openers

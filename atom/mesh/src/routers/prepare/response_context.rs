@@ -71,6 +71,8 @@ impl ResponseContext {
 
 /// The opener a `<think>` template's generation prompt can end on.
 pub const THINK_OPEN: &str = "<think>";
+/// MiniMax-M3's reasoning opener; its template ends a thinking prompt on it.
+pub const MM_THINK_OPEN: &str = "<mm:think>";
 
 /// ATOM's `prompt_starts_in_reasoning`: the marker among `markers` (GetModelInfo's
 /// `reasoning_open_markers`) that the prompt, trailing whitespace aside, ends with.

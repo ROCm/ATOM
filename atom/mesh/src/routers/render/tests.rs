@@ -4085,6 +4085,36 @@ mod f_atom_reasoning_opener {
         assert_eq!(streamed("still planning", Some("<think>")).await, expected);
     }
 
+    /// A MiniMax-M3 thinking prompt ends on `<mm:think>`: the reply reads as
+    /// reasoning up to `</mm:think>`, with no parser configured.
+    #[tokio::test]
+    async fn a_minimax_m3_reply_to_a_thinking_prompt_splits_at_mm_think() {
+        let m3 = |stream| {
+            let mut ctx = ctx(stream, Some("<mm:think>"));
+            let req = ChatCompletionRequest {
+                model: "minimax-m3-pro".to_string(),
+                stream,
+                separate_reasoning: true,
+                ..Default::default()
+            };
+            ctx.original = ProtocolRequest::Chat(Arc::new(req));
+            ctx.model_id = Some("minimax-m3-pro".to_string());
+            ctx.configured_reasoning_parser = None;
+            let factory = test_mocks::reasoning_parser_factory();
+            crate::reasoning::register(&factory);
+            ctx.reasoning_parser_factory = Some(factory);
+            ctx
+        };
+        let reply = "plan it</mm:think>The answer";
+        let expected = ("plan it".to_string(), "The answer".to_string());
+        assert_eq!(unary_in(reply, m3(false)).await, expected);
+        let (reasoning, content) = streamed_in(reply, m3(true)).await;
+        assert_eq!(
+            (reasoning.trim(), content.trim()),
+            ("plan it", "The answer")
+        );
+    }
+
     /// An ATOM reply keeps each half as written, unary as streamed, as ATOM's split does.
     #[tokio::test]
     async fn an_atom_reply_keeps_its_whitespace_unary_as_streamed() {
