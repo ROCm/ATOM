@@ -1578,6 +1578,26 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "ATOM_PREFILL_DECODE_INTERVAL": lambda: int(
         os.getenv("ATOM_PREFILL_DECODE_INTERVAL", "0")
     ),
+    # With an interval set and DP=1: the shorter interval armed instead after a
+    # prefill while at least two requests wait (capped at the interval), so a
+    # queue drains sooner. 0 (default) keeps one interval.
+    "ATOM_PREFILL_DECODE_INTERVAL_BUSY": lambda: int(
+        os.getenv("ATOM_PREFILL_DECODE_INTERVAL_BUSY", "0") or "0"
+    ),
+    # Shortest-first admission: order the head of `waiting` by the prefill
+    # tokens each request would compute; requests that own blocks and requests
+    # waiting at least this many seconds keep their order ahead of the rest.
+    # 0 (default) keeps FIFO.
+    "ATOM_SCHED_SHORTEST_FIRST_AGE_S": lambda: max(
+        0.0, float(os.getenv("ATOM_SCHED_SHORTEST_FIRST_AGE_S", "0") or "0")
+    ),
+    # While a chunked prefill is in progress, leave up to this many tokens of
+    # the step's prefill budget to waiting requests whose whole prefill fits
+    # in it, so short requests are admitted beside the long prefill instead of
+    # queueing until its last chunk. 0 (default) disables.
+    "ATOM_SCHED_PARTIAL_RESERVE_TOKENS": lambda: max(
+        0, int(os.getenv("ATOM_SCHED_PARTIAL_RESERVE_TOKENS", "0") or "0")
+    ),
     # Initial ramp, armed only with a positive ATOM_PREFILL_DECODE_INTERVAL or the
     # adaptive admit policy (off by default, "1" enables): while admission's
     # own probe on every DP rank counts a fresh request into a free seq slot and

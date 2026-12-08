@@ -1,0 +1,336 @@
+"""Waiting requests behind long prefills: shortest-first admission and the
+partial-prefill reserve (both off by default).
+
+ATOM_SCHED_SHORTEST_FIRST_AGE_S: the head of `waiting` is ordered by the
+prefill tokens each request would compute; requests that own blocks and
+requests older than the age cap keep arrival order ahead of the rest.
+
+ATOM_SCHED_PARTIAL_RESERVE_TOKENS: Phase 1 sizes a running chunked prefill's
+chunk on the budget minus a reserve, so Phase 2 admits waiting requests beside
+the long prefill instead of queueing them until its last chunk. The reserve is
+what the waiting heads would compute, capped.
+"""
+
+import time
+from unittest import mock
+
+from conftest import MockConfig
+
+from atom.model_engine.prefill_delayer import PrefillDecision
+from atom.model_engine.scheduler import ScheduledBatchOutput, Scheduler
+
+
+def _sched(budget, *, age_s=0.0, reserve=0, blocks=2000, max_len=4096):
+    with mock.patch.multiple(
+        "atom.model_engine.scheduler.envs",
+        ATOM_SCHED_SHORTEST_FIRST_AGE_S=age_s,
+        ATOM_SCHED_PARTIAL_RESERVE_TOKENS=reserve,
+    ):
+        return Scheduler(
+            MockConfig(
+                max_num_batched_tokens=budget,
+                num_kvcache_blocks=blocks,
+                kv_cache_block_size=4,
+                max_model_len=max_len,
+                enable_chunked_prefill=True,
+            )
+        )
+
+
+def _three(seq_factory):
+    long_seq = seq_factory(list(range(600)))
+    mid = seq_factory(list(range(1000, 1200)))
+    short = seq_factory(list(range(2000, 2040)))
+    now = time.time()
+    for s in (long_seq, mid, short):
+        s.arrive_time = now  # LLMEngine stamps it at submit
+    return long_seq, mid, short
+
+
+def _add(sched, seqs):
+    for s in seqs:
+        sched.add(s)
+
+
+class TestShortestFirst:
+    def test_off_keeps_fifo(self, seq_factory):
+        sched = _sched(4096)
+        seqs = _three(seq_factory)
+        _add(sched, seqs)
+        sched._order_waiting_shortest_first()
+        assert list(sched.waiting) == list(seqs)
+
+    def test_on_orders_by_new_tokens(self, seq_factory):
+        sched = _sched(4096, age_s=60.0)
+        long_seq, mid, short = _three(seq_factory)
+        _add(sched, (long_seq, mid, short))
+        sched._order_waiting_shortest_first()
+        assert list(sched.waiting) == [short, mid, long_seq]
+
+    def test_aged_requests_keep_their_place_first(self, seq_factory):
+        sched = _sched(4096, age_s=5.0)
+        long_seq, mid, short = _three(seq_factory)
+        _add(sched, (long_seq, mid, short))
+        long_seq.arrive_time -= 10.0  # waited past the cap
+        sched._order_waiting_shortest_first()
+        assert list(sched.waiting) == [long_seq, short, mid]
+
+    def test_an_aged_request_moves_ahead_of_a_single_young_one(self, seq_factory):
+        sched = _sched(4096, age_s=5.0)
+        long_seq, _, short = _three(seq_factory)
+        _add(sched, (short, long_seq))  # a previous tick put the short one first
+        long_seq.arrive_time -= 10.0
+        sched._order_waiting_shortest_first()
+        assert list(sched.waiting) == [long_seq, short]
+
+    def test_unstamped_requests_are_never_passed(self, seq_factory):
+        sched = _sched(4096, age_s=5.0)
+        long_seq, mid, short = _three(seq_factory)
+        long_seq.arrive_time = 0.0
+        _add(sched, (long_seq, mid, short))
+        sched._order_waiting_shortest_first()
+        assert list(sched.waiting) == [long_seq, short, mid]
+
+    def test_requests_owning_blocks_stay_first(self, seq_factory):
+        sched = _sched(4096, age_s=60.0)
+        long_seq, mid, short = _three(seq_factory)
+        _add(sched, (long_seq, mid, short))
+        long_seq.block_table = [0]  # e.g. a tier resume
+        sched._order_waiting_shortest_first()
+        assert list(sched.waiting) == [long_seq, short, mid]
+
+    def test_requests_parked_for_a_load_stay_behind(self, seq_factory):
+        from atom.model_engine.sequence import SequenceStatus
+
+        sched = _sched(4096, age_s=60.0)
+        long_seq, mid, short = _three(seq_factory)
+        _add(sched, (long_seq, mid, short))
+        long_seq.status = SequenceStatus.WAITING_FOR_REMOTE_KVS
+        sched._order_waiting_shortest_first()
+        assert list(sched.waiting) == [short, mid, long_seq]
+
+    def test_aborted_requests_sort_first_to_be_reclaimed(self, seq_factory):
+        from atom.model_engine.sequence import SequenceStatus
+
+        sched = _sched(4096, age_s=60.0)
+        long_seq, mid, short = _three(seq_factory)
+        _add(sched, (long_seq, mid, short))
+        long_seq.status = SequenceStatus.ABORTED
+        sched._order_waiting_shortest_first()
+        assert list(sched.waiting) == [long_seq, short, mid]
+
+    def test_cached_prefix_counts_as_short(self, seq_factory):
+        sched = _sched(4096, age_s=60.0)
+        sched.block_manager.can_allocate_memoized = lambda seq: (
+            150 if len(seq.token_ids) == 600 else 0
+        )
+        long_seq, mid, short = _three(seq_factory)
+        _add(sched, (long_seq, mid, short))
+        sched._order_waiting_shortest_first()
+        # 600 tokens with 150 cached 4-token blocks compute 0.
+        assert list(sched.waiting) == [long_seq, short, mid]
+
+    def test_only_the_head_is_ordered(self, seq_factory):
+        sched = _sched(4096, age_s=60.0)
+        sched._SHORTEST_FIRST_DEPTH = 2
+        long_seq, mid, short = _three(seq_factory)
+        _add(sched, (long_seq, mid, short))
+        sched._order_waiting_shortest_first()
+        assert list(sched.waiting) == [mid, long_seq, short]
+
+    def test_admission_takes_the_short_one_when_budget_is_tight(self, seq_factory):
+        sched = _sched(256, age_s=60.0)
+        long_seq, mid, short = _three(seq_factory)
+        _add(sched, (long_seq, mid, short))
+        batch, _ = sched.schedule()
+        # 40 + 200 fit whole; FIFO would give the whole budget to the long
+        # prompt's first chunk.
+        assert list(batch.req_ids)[:2] == [short.id, mid.id]
+        assert list(batch.num_scheduled_tokens)[:2] == [40, 200]
+
+
+BUDGET = 256  # partial chunks are floored onto a 64-token grid
+
+
+def _empty_output():
+    return ScheduledBatchOutput(
+        req_ids=[],
+        token_ids=[],
+        num_rejected=None,
+        num_bonus=None,
+        draft_token_ids=None,
+    )
+
+
+def _long_then_short(sched, seq_factory, short_len=64):
+    """A 900-token prompt takes the first step alone; a short one arrives."""
+    long_seq = seq_factory(list(range(900)))
+    sched.add(long_seq)
+    batch1, _ = sched.schedule()
+    assert list(batch1.num_scheduled_tokens) == [BUDGET]
+    sched.postprocess(list(sched.running), _empty_output(), batch=batch1)
+    assert long_seq.is_partial_prefill
+    short = seq_factory(list(range(5000, 5000 + short_len)))
+    sched.add(short)
+    batch2, _ = sched.schedule()
+    return long_seq, short, batch2
+
+
+def _reserve_sched(reserve):
+    return _sched(BUDGET, reserve=reserve, blocks=800, max_len=2048)
+
+
+class TestPartialReserve:
+    def test_off_short_request_waits_for_the_long_prefill(self, seq_factory):
+        sched = _reserve_sched(0)
+        long_seq, short, batch2 = _long_then_short(sched, seq_factory)
+        assert list(batch2.req_ids) == [long_seq.id]
+        assert list(batch2.num_scheduled_tokens) == [BUDGET]
+        assert short in sched.waiting
+
+    def test_on_short_request_rides_beside_the_long_prefill(self, seq_factory):
+        sched = _reserve_sched(128)
+        long_seq, short, batch2 = _long_then_short(sched, seq_factory)
+        # The head needs 64: the partial leaves them, the short prompt is
+        # admitted whole in the same step.
+        assert list(batch2.req_ids) == [long_seq.id, short.id]
+        assert list(batch2.num_scheduled_tokens) == [192, 64]
+        assert short not in sched.waiting
+
+    def test_a_head_that_would_not_finish_in_the_reserve_gets_none(self, seq_factory):
+        sched = _reserve_sched(128)
+        long_seq, short, batch2 = _long_then_short(sched, seq_factory, short_len=150)
+        # 150 new tokens do not fit the 128 reserve: admitting it would only
+        # start another partial, so the running prefill keeps the budget.
+        assert list(batch2.req_ids) == [long_seq.id]
+        assert list(batch2.num_scheduled_tokens) == [BUDGET]
+        assert short in sched.waiting
+
+    def test_no_reserve_without_waiting_requests(self, seq_factory):
+        sched = _reserve_sched(128)
+        long_seq = seq_factory(list(range(900)))
+        sched.add(long_seq)
+        batch1, _ = sched.schedule()
+        sched.postprocess(list(sched.running), _empty_output(), batch=batch1)
+        batch2, _ = sched.schedule()
+        assert list(batch2.num_scheduled_tokens) == [BUDGET]
+
+    def test_no_reserve_when_no_slot_is_free(self, seq_factory):
+        sched = _reserve_sched(128)
+        sched.max_num_seqs = 1
+        long_seq, short, batch2 = _long_then_short(sched, seq_factory)
+        assert list(batch2.req_ids) == [long_seq.id]
+        assert list(batch2.num_scheduled_tokens) == [BUDGET]
+        assert short in sched.waiting
+
+    def test_no_reserve_when_the_head_cannot_be_allocated(self, seq_factory):
+        sched = _reserve_sched(128)
+        sched.block_manager.can_allocate_memoized = lambda seq: -1
+        *_, batch2 = _long_then_short(sched, seq_factory)
+        assert list(batch2.num_scheduled_tokens) == [BUDGET]
+
+    def test_partials_keep_one_aligned_unit(self, seq_factory):
+        sched = _reserve_sched(BUDGET)
+        long_seq, short, batch2 = _long_then_short(sched, seq_factory, short_len=250)
+        # A reserve that would leave the partial less than one 64-token unit
+        # is not taken: the long prefill must not starve.
+        assert list(batch2.req_ids) == [long_seq.id]
+        assert list(batch2.num_scheduled_tokens) == [BUDGET]
+        assert short in sched.waiting
+
+
+def _partial_running(sched, seq_factory, *lens):
+    """A 900-token prefill mid-way, then waiting prompts of `lens` tokens."""
+    long_seq = seq_factory(list(range(900)))
+    sched.add(long_seq)
+    batch1, _ = sched.schedule()
+    sched.postprocess(list(sched.running), _empty_output(), batch=batch1)
+    heads = [
+        seq_factory(list(range(5000 + 1000 * i, 5000 + 1000 * i + n)))
+        for i, n in enumerate(lens)
+    ]
+    _add(sched, heads)
+    return heads
+
+
+class TestPartialReserveCount:
+    """`_partial_reserve_tokens` counts only the heads admission will prefill
+    now, whole, in order."""
+
+    def test_whole_heads_in_order_until_one_does_not_fit(self, seq_factory):
+        sched = _reserve_sched(200)
+        _partial_running(sched, seq_factory, 64, 64, 100, 8)
+        # 64 + 64 fit; 100 more would not, and the 8 behind it wait their turn.
+        assert sched._partial_reserve_tokens(BUDGET) == 128
+
+    def test_heads_parked_this_step_are_not_counted(self, seq_factory):
+        sched = _reserve_sched(200)
+        a, _ = _partial_running(sched, seq_factory, 64, 40)
+        sched._head_waits_on_tier_lookup = lambda seq: seq is a
+        assert sched._partial_reserve_tokens(BUDGET) == 40
+
+    def test_parked_heads_skipped_only_as_far_as_phase_2_walks(self, seq_factory):
+        sched = _reserve_sched(200)
+        *_, c = _partial_running(sched, seq_factory, 64, 64, 40)
+        sched._head_waits_on_tier_lookup = lambda seq: seq is not c
+        sched._prefix_bypass_limit = lambda: 1
+        assert sched._partial_reserve_tokens(BUDGET) == 0
+
+    def test_the_whole_prefill_counts_not_a_capped_chunk(self, seq_factory):
+        sched = _reserve_sched(48)
+        sched.long_prefill_token_threshold = 32
+        _partial_running(sched, seq_factory, 64)
+        # Its first chunk would be 32, but it would not finish in 48.
+        assert sched._partial_reserve_tokens(BUDGET) == 0
+
+    def test_a_head_with_a_tier_load_coming_is_not_counted(self, seq_factory):
+        sched = _reserve_sched(200)
+        a, _ = _partial_running(sched, seq_factory, 64, 40)
+        a.offload_joint.kv_prefix_tokens = 48  # the tier holds more than HBM
+        assert sched._partial_reserve_tokens(BUDGET) == 40
+
+    def test_stops_at_an_in_flight_prefix_wait(self, seq_factory):
+        sched = _reserve_sched(200)
+        _partial_running(sched, seq_factory, 64, 40)
+        sched._local_prefill_coalescing = True
+        sched._waits_for_inflight_prefix = lambda seq, cached: True
+        assert sched._partial_reserve_tokens(BUDGET) == 0
+
+    def test_stops_at_the_remote_kv_slots(self, seq_factory):
+        sched = _reserve_sched(200)
+        _partial_running(sched, seq_factory, 64)
+        sched._num_parked_remote_kv = sched.max_num_seqs - len(sched.running)
+        assert sched._partial_reserve_tokens(BUDGET) == 0
+
+    def test_a_small_mixed_budget_keeps_its_aligned_unit(self, seq_factory):
+        sched = _reserve_sched(200)
+        _partial_running(sched, seq_factory, 64)
+        assert sched._partial_reserve_tokens(BUDGET) == 64
+        # Decode-first reservation left 100: 100 - 64 is under one 64-token unit.
+        assert sched._partial_reserve_tokens(100) == 0
+
+
+class _SpyDelayer:
+    is_local = True
+    max_queue_ms = None
+
+    def __init__(self):
+        self.kwargs = []
+
+    def protects_decode(self, running_decode_batch):
+        return False
+
+    def should_allow_prefill(self, prefillable, pending_tokens, **kwargs):
+        self.kwargs.append(kwargs)
+        return PrefillDecision(allow=True, prefillable_ranks=int(prefillable))
+
+
+def test_the_delayer_sees_the_waiting_queue(seq_factory):
+    """The busy decode interval (ATOM_PREFILL_DECODE_INTERVAL_BUSY) reads the
+    queue length on the arming tick."""
+    sched = _sched(4096)
+    spy = _SpyDelayer()
+    sched.prefill_delayer = spy
+    _add(sched, _three(seq_factory))
+    sched.schedule()
+    assert spy.kwargs[-1]["queued_requests"] == 3
