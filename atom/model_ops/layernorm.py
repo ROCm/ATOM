@@ -1365,6 +1365,44 @@ def fused_allreduce_gemma_rms_norm_mxfp8_served(linear: nn.Module) -> bool:
     )
 
 
+def gemma_rms_norm_bf16_and_mxfp8(
+    hidden_states: torch.Tensor,
+    residual: torch.Tensor,
+    norm: GemmaRMSNorm,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    """TP 1: residual add + ``norm`` in one aiter launch that writes the
+    normalized row both as ``norm`` does (bf16) and as its group-32 MXFP8
+    quant (E4M3, row-major E8M0): (E4M3, E8M0 scale, normalized row,
+    residual)."""
+    assert get_tensor_model_parallel_world_size() == 1, "the TP 1 norm's"
+    shape = hidden_states.shape
+    x = hidden_states.view(-1, shape[-1])
+    out_fp8 = torch.empty(x.shape, dtype=aiter.dtypes.fp8, device=x.device)
+    scale_out = torch.empty(
+        (x.shape[0], shape[-1] // 32), dtype=torch.float8_e8m0fnu, device=x.device
+    )
+    residual_out = torch.empty_like(x)
+    normed = torch.empty_like(x)
+    fused_qk_rmsnorm_group_quant(
+        out_fp8,
+        scale_out,
+        x,
+        norm.weight.data,
+        norm.variance_epsilon,
+        q_out_unquantized=normed,
+        q_res_out=residual_out,
+        q_residual=residual.view(-1, shape[-1]),
+        group_size=32,
+        gemma_norm=True,
+    )
+    return (
+        out_fp8.view(shape),
+        scale_out.view(*shape[:-1], shape[-1] // 32),
+        normed.view(shape),
+        residual_out.view(shape),
+    )
+
+
 # ---------------------------------------------------------------------------
 # Fused Q/K RMSNorm Triton kernel
 # ---------------------------------------------------------------------------

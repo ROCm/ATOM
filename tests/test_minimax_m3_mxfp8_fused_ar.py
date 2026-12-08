@@ -478,3 +478,29 @@ def test_tbo_keeps_both_norms_bf16(model, monkeypatch):
     )
     layer = model.MiniMaxM3DecoderLayer(config, prefix="model.layers.0")
     assert (layer.input_ar_mxfp8, layer.post_attention_ar_mxfp8) == (False, False)
+
+
+def test_tp1_norm_writes_bf16_and_mxfp8_in_one_launch(mods, monkeypatch):
+    """ATOM_M3_TP1_NORM_MXFP8's norm: residual add + Gemma norm, the bf16 row
+    and its group-32 MXFP8 quant (E8M0 scales), one aiter launch."""
+    ln = mods.layernorm
+    monkeypatch.setattr(ln, "get_tensor_model_parallel_world_size", lambda: 1)
+    fused = Mock()
+    monkeypatch.setattr(ln, "fused_qk_rmsnorm_group_quant", fused)
+    x = torch.randn(2, 3, HIDDEN, dtype=torch.bfloat16)
+    residual = torch.randn_like(x)
+    norm = SimpleNamespace(weight=torch.zeros(HIDDEN), variance_epsilon=1e-6)
+
+    values, scales, row, residual_out = ln.gemma_rms_norm_bf16_and_mxfp8(
+        x, residual, norm
+    )
+
+    (q8, s8, xin, weight, eps), kw = fused.call_args
+    assert xin.shape == (6, HIDDEN) and eps == 1e-6
+    assert weight.data_ptr() == norm.weight.data_ptr()
+    assert s8.dtype == torch.float8_e8m0fnu and s8.shape == (6, HIDDEN // 32)
+    assert kw["group_size"] == 32 and kw["gemma_norm"] is True
+    assert kw["q_residual"].data_ptr() == residual.data_ptr()
+    assert row.data_ptr() == kw["q_out_unquantized"].data_ptr()
+    assert residual_out.data_ptr() == kw["q_res_out"].data_ptr()
+    assert values.shape == (2, 3, HIDDEN) and scales.shape == (2, 3, HIDDEN // 32)

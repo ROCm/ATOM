@@ -1167,6 +1167,11 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "ATOM_ENABLE_GLUON_FUSED_AR": lambda: (
         os.getenv("ATOM_ENABLE_GLUON_FUSED_AR", "1") == "1"
     ),
+    # MiniMax-M3 at TP 1: a MoE layer's post-attention residual add + Gemma
+    # RMSNorm also writes its separate shared expert's native MXFP8 input in the
+    # same aiter fused_qk_rmsnorm_group_quant launch (the routed experts take
+    # the bf16 row). Same bytes as the gate_up's own quant. Opt-in for A/B.
+    "ATOM_M3_TP1_NORM_MXFP8": lambda: _flag_env("ATOM_M3_TP1_NORM_MXFP8"),
     # DSpark block sampling: replace the Markov head's
     #   bias = W1[x] @ W2.float().t() ; argmax(base_logits + bias)
     # with one fused Triton kernel (atom/model_ops/dspark_markov_argmax.py).
