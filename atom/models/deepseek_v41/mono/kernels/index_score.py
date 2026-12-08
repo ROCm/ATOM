@@ -78,9 +78,9 @@ from atom.mono.device.select import (
 )
 from atom.mono.device.sync import POLL_MAX, preg, publish
 
-# the DeepSeek V4 indexer's pieces (atom.mono.dsa_indexer.v4), shared with
+# the DeepSeek V4 indexer's pieces (atom.mono.dsa_indexer), shared with
 # the standalone indexer
-from atom.mono.dsa_indexer.v4.score import (  # noqa: F401 - re-exported
+from atom.mono.dsa_indexer.score import (  # noqa: F401 - re-exported
     FLT_MAX,
     NEG,
     PER_THREAD,

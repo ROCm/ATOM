@@ -4,7 +4,7 @@
 import unittest
 from itertools import pairwise
 
-from atom.mono.dsa_indexer.v4 import tp_plan as tp
+from atom.mono.dsa_indexer import tp_plan as tp
 
 
 class IndexTPPlanTests(unittest.TestCase):

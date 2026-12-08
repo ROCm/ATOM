@@ -53,9 +53,9 @@ from atom.mono.device.ops import (
     uniform,
     wave_incl_scan,
 )
-from atom.mono.dsa_indexer.v4 import plan as ip
-from atom.mono.dsa_indexer.v4.lanes import wave_max
-from atom.mono.dsa_indexer.v4.tp_work import row_work
+from atom.mono.dsa_indexer import plan as ip
+from atom.mono.dsa_indexer.lanes import wave_max
+from atom.mono.dsa_indexer.tp_work import row_work
 from atom.mono.plan.execution import BLOCKS, THREADS, WAVES
 from atom.mono.plan.trace import enter_stage
 

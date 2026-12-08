@@ -17,15 +17,15 @@ from atom.mono.device.ops import (
     traced,
 )
 from atom.mono.device.sync import publish
-from atom.mono.dsa_indexer.v4 import plan as ip
-from atom.mono.dsa_indexer.v4.query import (
+from atom.mono.dsa_indexer import plan as ip
+from atom.mono.dsa_indexer.query import (
     IDX_WEIGHTS_SCALE,
     head_weight_sum,
     quantize_fp4_pair,
 )
 
 # shared with the V4.1 fused indexer
-from atom.mono.dsa_indexer.v4.tile import (  # noqa: F401 - re-exported
+from atom.mono.dsa_indexer.tile import (  # noqa: F401 - re-exported
     LDS_PAD,
     TILE,
     _fp8_step_load,

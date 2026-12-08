@@ -37,7 +37,7 @@ from atom.mono.device.select import (  # noqa: F401 - re-exported
     u32_lt,
 )
 from atom.mono.device.select import lds_topk as _cta_topk
-from atom.mono.dsa_indexer.v4.lanes import wave_max
+from atom.mono.dsa_indexer.lanes import wave_max
 from atom.mono.plan.execution import THREADS, WAVES
 
 

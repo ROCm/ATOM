@@ -44,7 +44,7 @@ from atom.mono.device.ops import (
     rsrc,
     traced,
 )
-from atom.mono.dsa_indexer.v4 import plan as ip
+from atom.mono.dsa_indexer import plan as ip
 
 # shared with the V4.1 layer kernels' fused indexer
 IDX_ROWS = ip.HEADS * ip.DIM  # 4096

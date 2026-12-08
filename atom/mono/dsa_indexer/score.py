@@ -48,19 +48,19 @@ from atom.mono.device.ops import (
     traced,
 )
 from atom.mono.device.sync import POLL_MAX, publish
-from atom.mono.dsa_indexer.v4 import plan as ip
-from atom.mono.dsa_indexer.v4 import selection_plan as isp
-from atom.mono.dsa_indexer.v4 import tp_plan as tp
-from atom.mono.dsa_indexer.v4.lanes import preg
-from atom.mono.dsa_indexer.v4.plan import own_rows
-from atom.mono.dsa_indexer.v4.score_fp4 import run_scores4
-from atom.mono.dsa_indexer.v4.topk import (
+from atom.mono.dsa_indexer import plan as ip
+from atom.mono.dsa_indexer import selection_plan as isp
+from atom.mono.dsa_indexer import tp_plan as tp
+from atom.mono.dsa_indexer.lanes import preg
+from atom.mono.dsa_indexer.plan import own_rows
+from atom.mono.dsa_indexer.score_fp4 import run_scores4
+from atom.mono.dsa_indexer.topk import (
     key_bits,
     key_offset,
     lds_topk,
     lds_topk_fast_pair,
 )
-from atom.mono.dsa_indexer.v4.tp_work import row_work
+from atom.mono.dsa_indexer.tp_work import row_work
 from atom.mono.plan.arith import pick, sel
 from atom.mono.plan.execution import BLOCKS, THREADS, first_task
 from atom.mono.plan.trace import enter_stage
