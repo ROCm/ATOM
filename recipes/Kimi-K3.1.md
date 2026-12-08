@@ -135,7 +135,7 @@ export AITER_LOG_LEVEL=WARNING
 export ATOM_MONO_ENABLE=1 ATOM_ENABLE_REPLAYSSM=1 ATOM_GDN_SSM_DTYPE=fp32
 export ATOM_MLA_ABSORB_BF16=1 ATOM_DCP_PREFILL_QREP=1
 export ATOM_USE_FLYDSL_FP8_PREFILL_ATTN=1 ATOM_DUAL_STREAM_MOE_TOKEN_THRESHOLD=0
-export ATOM_STATE_CHECKPOINT_DEMAND=0 ATOM_PREFILL_DECODE_INTERVAL=12
+export ATOM_STATE_CHECKPOINT_DEMAND=0 ATOM_PREFILL_DECODE_INTERVAL=24
 export ATOM_PREFILL_DELAYER_STALL_TICKS=3
 export AITER_FLYDSL_USE_HERD=1 AITER_FLYDSL_HERD_MIN_M=64
 export AITER_CUSTOM_AR_DISABLE_LAMPORT=1 AITER_REUSE_IDENTICAL_COMM_GROUPS=0
@@ -154,9 +154,15 @@ python -m atom.entrypoints.openai_server \
   --kv-transfer-config '{"kv_connector":"lmcache_mp","kv_role":"offload"}'
 ```
 
-- Concurrency: `--max-num-seqs 42` at C48; at C64 `--max-num-seqs 50` with
-  `--gpu-memory-utilization 0.93`; at C1 one running request
-  (`--max-num-seqs 1`) with `--num-speculative-tokens 7`.
+- Concurrency: the launch above is C48. Other points change only these
+  settings (the busy interval is pending, see below):
+
+  | point | `--max-num-seqs` | `--num-speculative-tokens` | `ATOM_PREFILL_DECODE_INTERVAL` | busy interval | other |
+  |---|---:|---:|---:|---:|---|
+  | C1 | 1 | 7 | 0 | - | |
+  | C12 | 7 | 5 | 32 | - | |
+  | C48 | 42 | 5 | 24 | 16 | |
+  | C64 | 50 | 4 | 12 | 10 | `--gpu-memory-utilization 0.93` |
 - KV offload: LMCache MP server with a 1600 GB L1 (`--chunk-size 1024`,
   `--supported-transfer-mode lmcache_driven`). On ROCm start the server with
   `LMCACHE_ROCM_HOST_EVENT_WAIT=1` (LMCache/LMCache#7063): without it the
@@ -170,6 +176,6 @@ merged):
 
 | switch | purpose |
 |---|---|
-| `ATOM_PREFILL_DECODE_INTERVAL_BUSY=10`, `ATOM_PREFILL_DECODE_INTERVAL_BUSY_QUEUE=2`, `ATOM_SCHED_SHORTEST_FIRST_AGE_S=3`, `ATOM_SCHED_PARTIAL_RESERVE_TOKENS=12288` | TTFT scheduling under load |
+| `ATOM_PREFILL_DECODE_INTERVAL_BUSY=16` (busy interval above), `ATOM_PREFILL_DECODE_INTERVAL_BUSY_QUEUE=2`, `ATOM_SCHED_SHORTEST_FIRST_AGE_S=3`, `ATOM_SCHED_PARTIAL_RESERVE_TOKENS=12288` | TTFT scheduling under load |
 | `ATOM_SCHED_RETAIN_WAITING_PREFIX=1`, `ATOM_SCHED_ANCHOR_TIER_CHUNK=1`, `ATOM_SCHED_SAVE_PENDING_CKPT=1`, `ATOM_SCHED_DROP_SUPERSEDED_CKPT=1` | prefix-cache checkpoint retention |
 | `ATOM_DCP_FP4_PREFILL_PLANE=1`, `ATOM_TORCH_CAP_HEADROOM_GIB=6` | DCP prefill index plane memory |
