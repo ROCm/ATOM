@@ -1,17 +1,22 @@
-# SPDX-License-Identifier: Apache-2.0
-# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-# Ported from vLLM PR #60683, vllm/models/kimi_k3/amd/mono/stages/gemv.py, whose own device layer was a
-# fork of ATOM's atom/mono (MIT, Copyright (C) 2026, Advanced Micro
-# Devices, Inc.). This port reads those primitives from atom.mono
-# directly and takes ATOM's mailbox discipline in place of the fork's.
-"""bf16 GEMV pieces mono kernels share (K3's K1 / K2, the DSA indexer): 16
-weight rows a task against up to 16 token rows in LDS, one
+# SPDX-License-Identifier: MIT
+# Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026 ATOM Project Contributors
+"""GEMV pieces mono kernels share (K3's K1 / K2, the DSA indexer): 16 bf16
+(or ``w8``) weight rows a task against up to 16 token rows in LDS, one
 ``mfma_f32_16x16x32_bf16`` per 32 K.
 
 K is walked in 128-wide chunks, wave w taking chunks w, w + 8, ...; a lane reads
-64 contiguous bytes of its row a chunk (4 dwordx4 at q 32 + g 8 elements: lane
-group g = lane / 16), and the token rows are read at the same K. The K order
-inside a chunk is a permutation both operands share, so the dot is unchanged.
+8 elements of its row at each of a chunk's 4 q steps (from 32 q + 8 g: lane group
+g = lane / 16; a dwordx4 each, a dwordx2 with ``w8``), and the token rows are
+read at the same K. The K order inside a chunk is a permutation both operands
+share, so the dot is unchanged.
+
+``w8``: the weight is the ``ptpc_fp8`` plane (``preshuffle``), with an fp32
+scale a row. A lane's 8 elements of a q step are then 8 contiguous bytes
+(``preshuffle.w8_offset``), widened to the same bf16 operand exactly
+(``fp8x8_bf16_pk``): the MFMAs and the K order are the bf16 path's, and the
+row's scale multiplies the reduced sum (``row_value``), loaded before the MFMAs
+so that it lands under them (``pair_scales``).
 """
 
 import flydsl.expr as fx
@@ -19,8 +24,23 @@ from aiter.ops.flydsl.kernels import buffer_ops as bo
 from flydsl.expr import const_expr, gpu, range_constexpr
 from flydsl.expr.typing import T
 
-from atom.mono.device.ops import CM_DEV, CM_NT, mfma_bf16, rsrc, traced, xshfl
+from atom.mono.device.ops import (
+    CM_DEV,
+    CM_NT,
+    bf16_round,
+    fp8x8_bf16_pk,
+    ld_f32,
+    lds_dma,
+    mfma_bf16,
+    ring_copies_landed,
+    row_sum,
+    rsrc,
+    traced,
+    uniform,
+    xshfl,
+)
 from atom.mono.plan.execution import THREADS, WAVES
+from atom.mono.plan.preshuffle import w8_lane_dwords
 
 ROWS = 16
 KCH = 128
@@ -69,33 +89,38 @@ def chunks(k):
     return (n + WAVES - 1) // WAVES, n
 
 
-def loads(lane, wave, w, row0, k, nt=True, ldk=None, k0=0, paired=False):
-    """This wave's operands of weight rows ``row0`` .. + 16 (row-major, ``ldk``
-    bf16 a row at ``w``, K columns ``k0`` .. ``k0 + k``): a list a chunk
-    (clamped into K: ``mfmas`` zeroes the extra), ``chunk_ops``' each."""
+def loads(lane, wave, w, row0, k, nt=True, ldk=None, k0=0, paired=False, w8=False):
+    """This wave's operands of weight rows ``row0`` .. + 16 (``ldk`` columns a
+    row at ``w``: row-major bf16, or with ``w8`` the preshuffled E4M3 plane; K
+    columns ``k0`` .. ``k0 + k``): a list a chunk (clamped into K: ``mfmas``
+    zeroes the extra), ``chunk_ops``' each."""
     per, n = chunks(k)
     ldk = k if ldk is None else ldk
     r_w = rsrc(w)
     cm = CM_NT if nt else 0
+
+    def kcol(i):
+        return k0 + fx.min(wave + WAVES * i, n - 1) * KCH
+
     return [
-        chunk_ops(
-            r_w, row0, ldk, k0 + fx.min(wave + WAVES * i, n - 1) * KCH, lane, paired, cm
-        )
-        for i in range(per)
+        chunk_ops(r_w, row0, ldk, kcol(i), lane, paired, cm, w8) for i in range(per)
     ]
 
 
-def chunk_ops(r_w, row0, ldk, kcol, lane, paired=False, cm=CM_NT):
+def chunk_ops(r_w, row0, ldk, kcol, lane, paired=False, cm=CM_NT, w8=False):
     """The four MFMA A operands of one 128-column chunk (columns ``kcol`` ..)
-    of weight rows ``row0`` .. + 16 (``ldk`` bf16 a row): slab q's lane holds
-    row lane % 16, 8 columns from 32 q + (lane / 16) 8.
+    of weight rows ``row0`` .. + 16 (``ldk`` columns a row: row-major bf16, or
+    with ``w8`` the preshuffled E4M3 plane, ``w8_chunk_ops``'): slab q's lane
+    holds row lane % 16, 8 columns from 32 q + (lane / 16) 8.
 
-    A load takes one slab of the 16 rows (64 B each, rows a row apart), or
+    A bf16 load takes one slab of the 16 rows (64 B each, rows a row apart), or
     with ``paired`` two slabs of 8 rows -- whole 128 B lines: lane r < 8 the
     even slab of row r, lane r >= 8 the odd slab of row r - 8, and a lane ^ 8
     swap and a select put the layout back, the same values. Coalescing sees a
     load's addresses, not its lane order. It holds the pair's registers a
     while: a build at the VGPR edge spills with it (K3 K1 at S <= 16)."""
+    if w8:
+        return w8_chunk_ops(r_w, row0, ldk, kcol, lane, cm)
     r16 = lane % ROWS
     k = kcol + (lane // ROWS) * 8
 
@@ -133,12 +158,54 @@ def _select4(cond, a, b):
     )
 
 
-def mfmas(lane, wave, xl, xrow, k, s, ops, acc=None):
+def w8_chunk_ops(r_w, row0, ldk, kcol, lane, cm=CM_NT):
+    """``chunk_ops`` of a preshuffled E4M3 plane: two dwords a lane a q step
+    (``w8_lane_dwords``), which ``operand`` widens. A wave's 64 lanes read a
+    step's 512 B in one piece, so there is no ``paired`` form."""
+    return [
+        fx.Vector(bo.buffer_load(r_w, at, vec_width=2, dtype=T.i32, cache_modifier=cm))
+        for at in w8_lane_dwords(row0, lane, kcol, ldk)
+    ]
+
+
+def operand(op, w8=False):
+    """A ``chunk_ops`` operand, or (``w8``) a ``w8_chunk_ops`` one widened:
+    the bf16 MFMA A operand."""
+    return fp8x8_bf16_pk([op[0], op[1]]) if w8 else op.bitcast(fx.BFloat16)
+
+
+def pair_scales(scale, row0, tid):
+    """A ``w8`` GEMV's row scales (fp32 at ``scale``) of thread tid's
+    ``row_pair``, rows row0 + 2 (tid % 8) and the next: loaded before the
+    MFMAs, so that they land under them rather than after the reduce."""
+    r = row0 + 2 * (tid % (ROWS // 2))
+    return [ld_f32(scale, r), ld_f32(scale, r + 1)]
+
+
+def row_value(red, r, t, scale=None):
+    """Row r, token t of the waves' accumulators at ``red`` (``row_sum``), times
+    ``scale`` (a ``w8`` GEMV's row scale), rounded to bf16."""
+    v = row_sum(red, r, t)
+    if scale is not None:
+        v = v * scale
+    return bf16_round(v)
+
+
+def row_pair(red, rp, t, scales=None):
+    """Rows 2 rp and 2 rp + 1, token t (``row_value``; ``scales``:
+    ``pair_scales``'): a thread's column pair."""
+    scales = [None, None] if scales is None else scales
+    return [row_value(red, 2 * rp + i, t, scales[i]) for i in range(2)]
+
+
+def mfmas(lane, wave, xl, xrow, k, s, ops, acc=None, w8=False):
     """``loads``' operands against token rows 0 .. s - 1 of the LDS rows ``xl``
     (``xrow`` bf16 a row) -> this wave's 16x16 accumulator.
 
     ``acc`` carries an earlier slab's partial in, so a K split on group
     boundaries accumulates in the same order one pass over the whole K would.
+    ``w8``: the operands are ``loads(w8=True)``'s; the sum is unscaled (the
+    caller scales the reduced row: ``row_value``).
     """
     per, n = chunks(k)
     g = lane // ROWS
@@ -160,13 +227,11 @@ def mfmas(lane, wave, xl, xrow, k, s, ops, acc=None):
                 xb = fx.Vector.from_elements(
                     [live.select(xb[d], fx.Int32(0)) for d in range(4)], fx.Int32
                 )
-            acc = mfma_bf16(
-                ops[i][q].bitcast(fx.BFloat16), xb.bitcast(fx.BFloat16), acc
-            )
+            acc = mfma_bf16(operand(ops[i][q], w8), xb.bitcast(fx.BFloat16), acc)
     return acc
 
 
-def mfmas_unit(lane, wave, xl, xrow, i, k, s, op, acc):
+def mfmas_unit(lane, wave, xl, xrow, i, k, s, op, acc, w8=False):
     """``mfmas``' chunk ``i`` alone: ``op`` (``loads``' entry i) against the
     LDS rows of column group i only (``KGROUP`` columns from local column 0,
     ``xrow`` bf16 a row) -> ``acc``. Groups i = 0, 1, .. in turn accumulate in
@@ -189,13 +254,36 @@ def mfmas_unit(lane, wave, xl, xrow, i, k, s, op, acc):
             xb = fx.Vector.from_elements(
                 [live.select(xb[d], fx.Int32(0)) for d in range(4)], fx.Int32
             )
-        acc = mfma_bf16(op[q].bitcast(fx.BFloat16), xb.bitcast(fx.BFloat16), acc)
+        acc = mfma_bf16(operand(op[q], w8), xb.bitcast(fx.BFloat16), acc)
     return acc
 
 
 def const_live(per, n):
     """Whether some wave's last chunk is past K (its MFMA must add zero)."""
     return per * WAVES != n
+
+
+# RED, a CTA's GEMV accumulators in LDS: each wave's 16x16 MFMA C, lane
+# 16 g + col holding rows 4 g .. 4 g + 3 of token column col, and the reduction
+# over the waves that reads them back a (row, token) a thread. A reduction's
+# lanes walk the rows down a lane group and the tokens across the groups; in
+# the C layout those rows sit a lane group (a multiple of the banks' words)
+# apart, so they would read one bank. The column is swizzled within its group
+# by the group: the same values, spread over the banks.
+
+
+def acc_word(w, g, col):
+    """RED's word of wave ``w``'s lane (g, col) C quad."""
+    return (w * 64 + g * 16 + (col ^ (4 * g))) * 4
+
+
+def acc_sum(red, r, t, waves=None):
+    """Row r, token t of the waves' accumulators at ``red``, summed in wave
+    order from 0 (``waves``: which, in order; all of them by default)."""
+    tot = fx.Float32(0.0)
+    for w in waves if waves is not None else range(WAVES):
+        tot = tot + fx.ptr_load(red + (acc_word(w, r // 4, t) + r % 4))
+    return tot
 
 
 @traced
@@ -275,6 +363,90 @@ def staged_units(n, ahead, bufs, load, store, compute):
         compute(u, bufs[u % 2])
         if const_expr(u + 1 < n):
             store(u + 1, pending.pop(u + 1), bufs[(u + 1) % 2])
+            gpu.barrier()
+
+
+DMA_PIECE = 16  # bytes a lane of an LDS DMA copy
+DMA_RUN = 64 * DMA_PIECE  # bytes a wave's copy
+DMA_OFFSET_SPAN = 4096  # a buffer instruction's offset field: bytes 0 .. 4095
+
+
+def dma_rows(
+    r_src, wave, lane, rows, src_row_bytes, nbytes, lds, lds_row_words, aux=0, src_at=0
+):
+    """Bytes 0 .. ``nbytes`` (whole 16 B) of rows 0 .. rows - 1 of the
+    resource ``r_src`` from its byte ``src_at`` (wave-uniform: one resource for
+    every slice of a source), rows ``src_row_bytes`` apart, into LDS rows of
+    ``lds_row_words`` words at the word pointer ``lds`` by LDS DMA, no VGPR
+    holding them: a row in runs of 64 lanes' 16-byte pieces, a run one wave's
+    copy -- the row's whole KBs, then its tail as the row's last KB (a whole
+    run over bytes the one before copied too: source and LDS move alike, so
+    the same bytes land on the same words); a row short of a KB one run
+    whose lanes past its end are masked off (``_dma_lanes``). The rows are dealt over the
+    waves, a wave every run of its rows: a row's address and LDS word once,
+    its runs at build-time offsets from them (no division, no per-run read
+    of a lane). A wave past the last row copies it again, the same bytes to
+    the same place, so the dealing takes no branch. The caller waits for its
+    wave's copies (``ring_copies_landed``) before the barrier that publishes
+    them."""
+    wide = nbytes // DMA_RUN * DMA_RUN
+    runs = [(at, 64) for at in range(0, wide, DMA_RUN)]
+    if const_expr(nbytes > wide > 0):
+        runs.append((nbytes - DMA_RUN, 64))
+    elif const_expr(nbytes > wide):
+        runs.append((0, nbytes // DMA_PIECE))
+    w = uniform(wave)
+    piece = lane * DMA_PIECE
+    first, dst0 = src_at + w * src_row_bytes, lds + uniform(w * lds_row_words)
+    for i in range_constexpr(-(-rows // WAVES)):
+        if const_expr((i + 1) * WAVES <= rows):
+            # a whole group of rows: a build-time step from the first
+            row_at = first + i * WAVES * src_row_bytes
+            dst = dst0 + i * WAVES * lds_row_words
+        else:
+            row = fx.min(w + i * WAVES, fx.Int32(rows - 1))
+            row_at = src_at + row * src_row_bytes
+            dst = lds + uniform(row * lds_row_words)
+        for at, lanes in runs:
+            # the run's distance into the row: whole DMA_OFFSET_SPANs on the
+            # row's address (wave uniform, the copy's SGPR offset: the lane's
+            # piece one VGPR for every copy), the rest the copy's own offset
+            # (source and LDS alike)
+            span = at // DMA_OFFSET_SPAN * DMA_OFFSET_SPAN
+            _dma_lanes(
+                r_src, piece, row_at + span, dst + span // 4, lane, lanes, aux,
+                at - span,
+            )  # fmt: skip
+
+
+@traced
+def _dma_lanes(r_src, piece, base, dst, lane, lanes, aux, offset):
+    """One wave's 16-byte LDS DMA copy by its lanes below ``lanes``, at
+    ``offset`` bytes past ``base`` + ``piece`` / ``dst`` (``lds_dma``): lane l
+    lands at a fixed l * 16 bytes past that, so a run short of 64 pieces masks
+    its lanes past the end -- moved back over the bytes before, its pieces
+    would land at the wrong LDS words."""
+    if const_expr(lanes == 64):
+        lds_dma(r_src, piece, dst, DMA_PIECE, aux, offset, base)
+    else:
+        if lane < lanes:
+            lds_dma(r_src, piece, dst, DMA_PIECE, aux, offset, base)
+
+
+def staged_copies(n, bufs, copy, compute):
+    """``staged_units`` with each unit's rows copied by LDS DMA (``copy(u,
+    buf)``, ``dma_rows``) one unit ahead, no register holding them: unit u + 1
+    copied into the buffer unit u - 1 freed, under unit u's ``compute``; a
+    wave's copies landed, then a barrier, between units."""
+    copy(0, bufs[0])
+    ring_copies_landed()
+    gpu.barrier()
+    for u in range_constexpr(n):
+        if const_expr(u + 1 < n):
+            copy(u + 1, bufs[(u + 1) % 2])
+        compute(u, bufs[u % 2])
+        if const_expr(u + 1 < n):
+            ring_copies_landed()
             gpu.barrier()
 
 

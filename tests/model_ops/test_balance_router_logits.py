@@ -1,7 +1,11 @@
+# SPDX-License-Identifier: MIT
+# Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026 ATOM Project Contributors
 import pytest
 import torch
+from conftest import require_gpu_stack
 
-pytest.importorskip(
+require_gpu_stack(
     "aiter", reason="init_balance_router_logits lives in atom.model_ops.moe"
 )
 
