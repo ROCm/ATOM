@@ -133,6 +133,69 @@ def linear_ptpc_fp8(
     return weight.data, scale.data.view(-1)
 
 
+def linear_block128_fp8(
+    linear,
+    *,
+    name: str,
+    logical_rows: int,
+    logical_cols: int,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Return a 128x128 block-scaled FP8 linear as the checkpoint stores it:
+    its own FP8 codes, row-major (AITER's preshuffle undone), and its own fp32
+    ``[ceil(rows / 128), cols / 128]`` block scales, both cut to the logical
+    rows. Nothing is re-quantized: the kernel's ``unit_fp8x2`` reads exactly
+    these codes and scales (scale row = weight row // 128)."""
+
+    weight = linear.weight
+    scale = getattr(linear, "weight_scale", None)
+    fp8_dtypes = tuple(
+        dtype
+        for dtype in (
+            getattr(torch, "float8_e4m3fn", None),
+            getattr(torch, "float8_e4m3fnuz", None),
+        )
+        if dtype is not None
+    )
+    _need(
+        getattr(getattr(linear, "quant_type", None), "name", None) == "per_1x128",
+        f"{name} must use 128x128 block FP8",
+    )
+    _need(
+        getattr(linear, "params_dtype", None) in fp8_dtypes
+        and weight.dtype == getattr(linear, "params_dtype", None),
+        f"{name} must use E4M3 FP8 weights",
+    )
+    _need(
+        weight.ndim == 2
+        and weight.shape[0] >= logical_rows
+        and weight.shape[1] == logical_cols
+        and logical_cols % 128 == 0,
+        f"{name} weight shape {tuple(weight.shape)} for {(logical_rows, logical_cols)}",
+    )
+    _need(
+        not getattr(linear, "is_output_padded", False)
+        or getattr(linear, "_output_size_before_padding", None) == logical_rows,
+        f"{name} output padding does not preserve {logical_rows} logical rows",
+    )
+    storage_rows = weight.shape[0]
+    _need(
+        scale is not None
+        and scale.dtype == torch.float32
+        and tuple(scale.shape) == ((storage_rows + 127) // 128, logical_cols // 128),
+        f"{name} block scale {None if scale is None else (scale.dtype, tuple(scale.shape))}",
+    )
+    if getattr(weight, "is_shuffled", False):
+        _need(
+            storage_rows % 16 == 0 and logical_cols % 32 == 0,
+            f"{name} preshuffled FP8 shape must align to (16, 32), got {(storage_rows, logical_cols)}",
+        )
+    # the Parameter, not ``.data``: ``is_shuffled`` lives on the Parameter
+    rows = _unshuffle_linear_weight(weight)
+    rows = rows.detach().narrow(0, 0, logical_rows).contiguous()
+    scale_rows = (logical_rows + 127) // 128
+    return rows, scale.data.narrow(0, 0, scale_rows).contiguous()
+
+
 def linear_bf16(
     linear,
     *,

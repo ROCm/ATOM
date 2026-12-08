@@ -32,6 +32,7 @@ from atom.mono.weights.layer import (
     LayerWeights,
     atom_mxfp4_storage_view,
     linear_bf16,
+    linear_block128_fp8,
     linear_ptpc_fp8,
 )
 
@@ -320,6 +321,23 @@ def layer_weights(
         name="W_V",
         shape=(cfg.local_heads, cfg.v_dim, cfg.kv_lora),
     )
+    if attention is AttentionWeight.FP8_BLOCK128:
+        # The block path reads W_UK / W_UV through block scales: W_UK one per
+        # (128 rows, 64 k) (`unit_fp8`, BK 64), W_UV one per (128 rows, 128 k)
+        # (`unit_fp8x2`). Production's one per-tensor scale is the same value
+        # in every block, so the codes and their dequantized values are
+        # unchanged.
+        uk_rows, uk_k = w_uk.shape
+        uv_rows, uv_k = w_uv.shape
+        need(
+            uk_rows % 128 == 0
+            and uk_k % 64 == 0
+            and uv_rows % 128 == 0
+            and uv_k % 128 == 0,
+            f"W_K {tuple(w_uk.shape)} / W_V {tuple(w_uv.shape)} do not tile into the block scales",
+        )
+        s_uk = s_uk.expand(uk_rows // 128, uk_k // 64).contiguous()
+        s_uv = s_uv.expand(uv_rows // 128, uv_k // 128).contiguous()
     bias = moe.gate.e_score_correction_bias
     need(
         bias is not None and bias.dtype is torch.float32,
@@ -383,9 +401,11 @@ def attention_impl(layer):
 
 def attention_format(layer) -> AttentionWeight:
     """The attention storage production loaded, which mono reads as is: PTPC
-    FP8 projections (``online_quant_config`` or an AttnFP8 checkpoint), or a
-    BF16 checkpoint's own BF16 projections. Either way production holds the
-    absorbed W_K / W_V per-tensor FP8; ``ATOM_MLA_ABSORB_BF16`` is refused."""
+    FP8 projections (``online_quant_config`` or an AttnFP8 checkpoint), a
+    128x128 block FP8 checkpoint's own codes and block scales (repacked for the
+    kernel, never re-quantized), or a BF16 checkpoint's own BF16 projections.
+    Every way production holds the absorbed W_K / W_V per-tensor FP8;
+    ``ATOM_MLA_ABSORB_BF16`` is refused."""
 
     attn = layer.self_attn
     kinds = {name: getattr(attn, name).quant_type.name for name in _PROJECTIONS}
@@ -398,7 +418,12 @@ def attention_format(layer) -> AttentionWeight:
     kind = kinds["o_proj"]
     if kind == "per_Token":
         return AttentionWeight.FP8_PTPC
-    need(kind == "No", f"attention projections are {kind}, not PTPC FP8 or BF16")
+    if kind == "per_1x128":
+        return AttentionWeight.FP8_BLOCK128
+    need(
+        kind == "No",
+        f"attention projections are {kind}, not PTPC FP8, 128x128 block FP8 or BF16",
+    )
     return AttentionWeight.BF16_ABSORB_FP8
 
 
@@ -418,6 +443,10 @@ def projection_weights(attn, cfg, attention: AttentionWeight) -> dict:
         linear = getattr(attn, name)
         if attention is AttentionWeight.FP8_PTPC:
             tensors[f"w_{key}"], tensors[f"s_{key}"] = linear_ptpc_fp8(
+                linear, name=name, logical_rows=rows, logical_cols=cols
+            )
+        elif attention is AttentionWeight.FP8_BLOCK128:
+            tensors[f"w_{key}"], tensors[f"s_{key}"] = linear_block128_fp8(
                 linear, name=name, logical_rows=rows, logical_cols=cols
             )
         else:

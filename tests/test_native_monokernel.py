@@ -821,6 +821,63 @@ def test_glm_recipe_per_token_fp8_attention_mapping():
     assert head_scale.data_ptr() == batched_scale.data_ptr()
 
 
+@pytest.mark.skipif(
+    not hasattr(__import__("torch"), "float8_e4m3fn"),
+    reason="E4M3 FP8 dtype is unavailable",
+)
+def test_glm_block128_fp8_attention_mapping():
+    import torch
+
+    module = _glm_mono_weights_module()
+    from atom.mono.weights.layer import linear_block128_fp8
+
+    # 272 stored rows, 264 logical (a merged projection whose last scale
+    # block is partial), 256 columns: two 128-column scale blocks.
+    codes = torch.randn(272, 256).to(torch.float8_e4m3fn)
+    scale = torch.rand(3, 2, dtype=torch.float32) + 0.5
+    weight = torch.nn.Parameter(
+        _preshuffle_linear_weight(codes), requires_grad=False
+    )
+    weight.is_shuffled = True
+    linear = SimpleNamespace(
+        weight=weight,
+        weight_scale=scale,
+        quant_type=SimpleNamespace(name="per_1x128"),
+        params_dtype=torch.float8_e4m3fn,
+        is_output_padded=False,
+    )
+    rows, row_scale = linear_block128_fp8(
+        linear,
+        name="fused_qkv_a_proj",
+        logical_rows=264,
+        logical_cols=256,
+    )
+
+    # the checkpoint's own codes, row-major, cut to the logical rows
+    assert torch.equal(rows.view(torch.uint8), codes[:264].view(torch.uint8))
+    assert torch.equal(row_scale, scale)
+    # dequantized the way the kernel's unit_fp8x2 indexes the scale:
+    # scale row = weight row // 128, scale column = k // 128
+    r = torch.arange(264).view(-1, 1)
+    k = torch.arange(256).view(1, -1)
+    kernel_scale = row_scale.view(-1)[(r // 128) * 2 + k // 128]
+    expected = codes[:264].float() * scale.repeat_interleave(128, 0)[
+        :264
+    ].repeat_interleave(128, 1)
+    assert torch.equal(rows.float() * kernel_scale, expected)
+
+    linear.quant_type = SimpleNamespace(name="per_Token")
+    with pytest.raises(module.MonoUnsupported, match="must use 128x128 block FP8"):
+        linear_block128_fp8(
+            linear,
+            name="fused_qkv_a_proj",
+            logical_rows=264,
+            logical_cols=256,
+        )
+
+
+
+
 def test_glm_default_page_size_accepted_and_segmented_refused(monkeypatch):
     module = _glm_mono_module()
     # ``config_refusal`` is where ``is_plugin_mode`` and these two env vars are
