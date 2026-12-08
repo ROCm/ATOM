@@ -1,4 +1,6 @@
 # SPDX-License-Identifier: MIT
+# Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026 ATOM Project Contributors
 """CSA2 model projections; cache storage and sparse kernels have separate owners."""
 
 import logging
@@ -26,6 +28,8 @@ from atom.model_ops.attentions.deepseek_v41.a8w4_attention import (
     supports_a8w4_attention,
 )
 from atom.model_ops.attentions.deepseek_v41.fp8_attention import (
+    fused_attention_available,
+    fused_sparse_attn_v41_paged_2src,
     sparse_attn_v41_paged_2src,
 )
 from atom.model_ops.attentions.deepseek_v41.packed_attention import (
@@ -33,7 +37,7 @@ from atom.model_ops.attentions.deepseek_v41.packed_attention import (
     packed_prefill,
 )
 from atom.model_ops.attentions.deepseek_v41.score_planner import score_layout
-from atom.model_ops.blockscale_kernels.quantization import AMAX_FLOOR
+from atom.model_ops.blockscale_kernels.quantization import AMAX_FLOOR_VALUE, FP8_DTYPE
 from atom.model_ops.deepseek_v41.compressor import Compressor
 from atom.model_ops.deepseek_v41.paged_scoring import (
     quantize_query_fp4,
@@ -41,6 +45,8 @@ from atom.model_ops.deepseek_v41.paged_scoring import (
     score_topk_quantized,
 )
 from atom.model_ops.fp4_mqa_ragged_metadata import Fp4MqaRaggedMetadata
+from atom.model_ops.indexer.layout import _MAX_FUSED_PROJECT_ROWS, NATURAL
+from atom.model_ops.indexer.query import project_query_fp4
 from atom.model_ops.layernorm import (
     DualRMSNormBF16,
     DualRMSNormMXFP8,
@@ -106,6 +112,9 @@ class Indexer(nn.Module):
             quant_config=converted_linear_config(config),
         )
         self.weights_proj = ReplicatedLinear(config.hidden_size, self.heads, bias=False)
+        # Read the fuse flag once: `project` runs it under `@eager_region`, so
+        # an `os.getenv` there would cost ~1.5us every step.
+        self.fuse_weights_proj = envs.ATOM_DSV41_FUSE_WEIGHTS_PROJ
         if spec.mode == AttentionMode.FULL:
             self.wk = ReplicatedLinear(config.head_dim, self.head_dim, bias=False)
             self.k_norm = RMSNorm(self.head_dim, config.rms_norm_eps)
@@ -141,9 +150,10 @@ class Indexer(nn.Module):
         The query is left on the grid its reader rounds it to. The published
         model FP4-rounds both sides whatever it holds; the FP8 scorer quantizes
         the query itself, so rounding first would round twice, and on the FP4
-        plane one kernel rotates and quantizes it (`quantize_query_fp4`). `qr`
-        arrives quantized, so this GEMM reuses that pair rather than quantizing
-        the tensor a second time.
+        plane one kernel rotates and quantizes it (`quantize_query_fp4`, or
+        `project_query_fp4` on the gfx1250 NATURAL plane, which also folds in
+        the `weights_proj` projection). `qr` arrives quantized, so this GEMM
+        reuses that pair rather than quantizing the tensor a second time.
 
         Apart from `score` so that a compressor's join has somewhere to sit
         that is neither before this nor after the plane is read.
@@ -152,13 +162,30 @@ class Indexer(nn.Module):
         query = self.wq_b(qr, x_scale=qr_scale).unflatten(
             -1, (self.heads, self.head_dim)
         )
-        weights = self.weights_proj(hidden)[0]
         if cache.geometry.index_fp4:
             units = cache.index_units[self.spec.kv_owner]
+            # `query.shape` is read only after the layout test. MFMA and
+            # PRESHUFFLE never fuse, and that Size read is measurable on every
+            # FP4 step. `fuse_weights_proj` is set once in `__init__`.
+            if (
+                self.fuse_weights_proj
+                and units.layout == NATURAL
+                and 0 < query.shape[1] <= _MAX_FUSED_PROJECT_ROWS
+            ):
+                # The query's RoPE + MXFP4 quant launch also projects the head
+                # weights, folding `weights_proj` into it rather than running it
+                # as a separate GEMM. The scorer still folds `weights_scale`
+                # (see score_quantized), so the fused weights stay raw
+                # (weights_scale=1.0 here).
+                return project_query_fp4(
+                    query[0], rope, positions, hidden[0], self.weights_proj.weight
+                )
+            weights = self.weights_proj(hidden)[0]
             return (
                 quantize_query_fp4(query[0], rope, positions, layout=units.layout),
                 weights,
             )
+        weights = self.weights_proj(hidden)[0]
         return rope(query, positions)[0], weights
 
     def score(self, query, weights, cache, step):
@@ -313,7 +340,7 @@ class Attention(nn.Module):
             self.qk_norm = DualRMSNormBF16(self.q_norm, self.kv_norm, name)
         else:
             self.qk_norm = DualRMSNormMXFP8(
-                self.q_norm, self.kv_norm, name, amax_floor=AMAX_FLOOR.value
+                self.q_norm, self.kv_norm, name, amax_floor=AMAX_FLOOR_VALUE
             )
         # wo_a: grouped LoRA, FP8 + 32x32 e8m0 block scale in the checkpoint.
         # Allocated as a quantized ColumnParallelLinear so both tensors load
@@ -327,6 +354,16 @@ class Attention(nn.Module):
             quant_config=native_quant_config(),
         )
         self.wo_a.needs_preshuffled_weight = True
+        # Fusion produces MXFP8 Q latents and eight-head output groups.
+        # Per-token and BF16 projections need their original norm/output path.
+        # AITER owns kernel support; the forward checks device/RoPE metadata.
+        self.fused_attn = (
+            self.groups * 8 == self.heads
+            and isinstance(self.qk_norm, DualRMSNormMXFP8)
+            and not self.wo_a.runs_bf16
+            and fused_attention_available(self.heads, self.head_dim)
+        )
+        self._fused_attention_support = None
         self.wo_b = RowParallelLinear(
             config.o_groups * self.o_rank,
             config.hidden_size,
@@ -451,6 +488,11 @@ class Attention(nn.Module):
             num_groups=self.groups,
             quant_group_size=32,
         )
+        return self._project_quantized_out(
+            x_fp8, x_scale, output.shape[:-2], output.dtype
+        )
+
+    def _project_quantized_out(self, x_fp8, x_scale, leading_shape, dtype):
         wo_a_w = self.wo_a.weight.view(self.groups, self.o_rank, -1)
         wo_a_ws = self.wo_a.weight_scale.view(self.groups, self.o_rank // 32, -1)
         if self._fuse_woa_quant:
@@ -460,21 +502,62 @@ class Attention(nn.Module):
                 x_fp8, wo_a_w, x_scale, wo_a_ws
             )
             return self.wo_b(
-                y8.view(*output.shape[:-2], -1),
-                x_scale=y_scale.view(*output.shape[:-2], -1),
+                y8.view(*leading_shape, -1),
+                x_scale=y_scale.view(*leading_shape, -1),
             )
         y = batched_gemm_a8w8_mxscale_bpreshuffle(
             x_fp8,
             wo_a_w,
             x_scale,
             wo_a_ws,
-            dtype=output.dtype,
+            dtype=dtype,
         )
-        return self.wo_b(y.view(*output.shape[:-2], -1))
+        return self.wo_b(y.view(*leading_shape, -1))
+
+    def _use_fused_attention(self, activation, cache, rope):
+        """Whether this forward attends through `fused_sparse_attn_v41_paged_2src`:
+        the layer's output groups and cache layout qualify, and AITER supports
+        wq_b's BF16 output and the RoPE metadata. The normed layer input
+        `activation` supplies the device. Other cases keep the unfused path.
+        """
+        if not (self.fused_attn and cache.kv_fp8 and not cache.packed):
+            return False
+        # Device and RoPE metadata are fixed for the lifetime of this layer.
+        # Cache both answers after the first eligible forward.
+        if self._fused_attention_support is None:
+            self._fused_attention_support = fused_attention_available(
+                self.heads,
+                self.head_dim,
+                q_dtype=torch.bfloat16,
+                cos_dtype=rope.cos_cache.dtype,
+                sin_dtype=rope.sin_cache.dtype,
+                rope_dim=rope.rope_dim,
+                device=activation.device,
+            )
+        return self._fused_attention_support
 
     def _use_a8w4_attention(self, query, cache):
         """The choice precedes RoPE: Q8 production does not rotate BF16 Q."""
         return cache.packed and supports_a8w4_attention(query, self.softmax_scale)
+
+    def _fused_output_buffers(self, rows, device):
+        """Allocate the MXFP8 planes owned by the caller's captured graph."""
+        group_dim = 8 * self.head_dim
+        values = torch.empty(
+            (rows, self.groups, group_dim), dtype=FP8_DTYPE, device=device
+        )
+        scales = torch.empty(
+            (rows, self.groups, group_dim // 32),
+            dtype=torch.float8_e8m0fnu,
+            device=device,
+        )
+        return values, scales
+
+    @staticmethod
+    def _zero_mxfp8(values, scales):
+        """Initialize an idle graph's MXFP8 planes: zero values, unit scales."""
+        values.view(torch.uint8).zero_()
+        scales.view(torch.uint8).fill_(127)
 
     def _fork_compress(self, hidden, cache, step, rope):
         """The compressor, issued before the projections, beside them.
@@ -530,7 +613,17 @@ class Attention(nn.Module):
         q_lora, kv_pre = self.project_qkv(
             hidden if hidden_fp8 is None else hidden_fp8, hidden_scale
         )
-        qr, qr_scale, kv_normed = self.qk_norm(q_lora, kv_pre)
+        # The fused kernel rotates and quantizes Q itself, which leaves the
+        # KV row alone on `rope_quant_window`; it rides on the dual RMSNorm
+        # instead. A decode's window store moving ahead of the scorer is
+        # safe: the scorer reads the index plane, the compressor its arena.
+        fused = self._use_fused_attention(hidden, cache, rope)
+        if fused:
+            qr, qr_scale = self._prepare_fused_attention(
+                q_lora, kv_pre, cache, step, rope
+            )
+        else:
+            qr, qr_scale, kv_normed = self.qk_norm(q_lora, kv_pre)
         self._fork_select(
             hidden, qr, qr_scale, cache, step, rope, compressed=compressed
         )
@@ -539,18 +632,66 @@ class Attention(nn.Module):
         query = self.wq_b(qr, x_scale=qr_scale).unflatten(
             -1, (self.heads, self.head_dim)
         )
-        prepared = self._prepare_attention(query, kv_normed, cache, step, rope, queries)
+        prepared = (
+            None
+            if fused
+            else self._prepare_attention(query, kv_normed, cache, step, rope, queries)
+        )
         # A forked compressor was already waited at the scorer; it is named
         # too because a TR recording holds every forked stream until it is
         # joined -- with or without a forked scorer (`ATOM_DSV41_SIDE_STREAMS`
         # 1 forks the compressor alone).
         join_stream(self.index_stream, self.compress_stream)
+        if fused:
+            x_fp8, x_scale = self._fused_output_buffers(
+                query.shape[:-2].numel(), query.device
+            )
+            self._attend(
+                query,
+                cache,
+                step,
+                queries,
+                rope=rope,
+                fused=True,
+                out=x_fp8,
+                # The eager recorder weak-refs bytes; vLLM may reject E8M0.
+                out_scale=x_scale.view(torch.uint8),
+            )
+            return self._project_quantized_out(
+                x_fp8, x_scale, query.shape[:-2], query.dtype
+            )
         output = self._attend(query, cache, step, queries, prepared)
         return self._project_out(
             output.view_as(query),
             rope,
             cache.rope_positions(step) if queries is None else queries.positions,
         )
+
+    def _prepare_fused_attention(self, q, kv, cache, step, rope):
+        """Graph-owned Q planes; request-dependent KV destinations stay live."""
+        qr = torch.empty_like(q, dtype=FP8_DTYPE)
+        qr_scale = torch.empty(
+            (*q.shape[:-1], q.shape[-1] // 32), dtype=torch.uint8, device=q.device
+        )
+        self._prepare_fused_attention_live(q, kv, qr, qr_scale, cache, step, rope)
+        return qr, qr_scale.view(torch.float8_e8m0fnu)
+
+    @eager_region(live=_live_step)
+    def _prepare_fused_attention_live(self, q, kv, qr, qr_scale, cache, step, rope):
+        if not step.requests:
+            self._zero_mxfp8(qr, qr_scale)
+            return
+        # q_out is written in place; keep the caller's graph-owned Q views.
+        _, _, source, window = cache.norm_rope_quant_window(
+            self.spec.layer_id,
+            self.qk_norm,
+            q,
+            kv,
+            rope,
+            step,
+            q_out=(qr, qr_scale.view(torch.float8_e8m0fnu)),
+        )
+        step.attention_inputs = False, None, source, window
 
     def _prepare_attention(self, query, kv_normed, cache, step, rope, queries):
         """Capture fixed-shape preparation; stage variable sources live.
@@ -596,8 +737,34 @@ class Attention(nn.Module):
         return a8w4, query_fp8, kv, window_kv
 
     @eager_region(live=_live_rows)
-    def _attend(self, query, cache, step, queries, prepared=None):
+    def _attend(
+        self,
+        query,
+        cache,
+        step,
+        queries,
+        prepared=None,
+        *,
+        rope=None,
+        fused=False,
+        out=None,
+        out_scale=None,
+    ):
+        """Consume live sources in one of two output modes.
+
+        `fused=True` writes inverse-rotated MXFP8 into the caller's `out` and
+        `out_scale` graph buffers and returns None. Otherwise return BF16
+        attention for `_project_out`.
+        """
+        if fused:
+            assert out is not None and out_scale is not None
+            out_scale = out_scale.view(torch.float8_e8m0fnu)
+        else:
+            assert out is None and out_scale is None
         if not step.requests:  # a dummy prefill on a token graph
+            if fused:
+                self._zero_mxfp8(out, out_scale)
+                return None
             return query
         if prepared is None:
             prepared = step.attention_inputs
@@ -613,7 +780,18 @@ class Attention(nn.Module):
         if cache.packed and not a8w4:
             pool = (pool, cache.ring_view(self.spec.layer_id))
         kwargs = {"out": flat_query}
-        if a8w4 or cache.kv_fp8:
+        if fused:
+            attend = fused_sparse_attn_v41_paged_2src
+            attending = flat_query
+            kwargs = {
+                "rope": rope,
+                "positions": (
+                    cache.rope_positions(step) if queries is None else queries.positions
+                ),
+                "out": out,
+                "out_scale": out_scale,
+            }
+        elif a8w4 or cache.kv_fp8:
             attend = sparse_attn_v41_paged_2src
             attending = tuple(part.flatten(0, 1) for part in query_fp8)
             if a8w4:
@@ -662,4 +840,4 @@ class Attention(nn.Module):
             )
             # Preserve the prior ring until every query has consumed its prefix.
             cache.write_window(self.spec.layer_id, window_kv, step)
-        return output
+        return None if fused else output

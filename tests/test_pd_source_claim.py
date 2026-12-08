@@ -96,6 +96,10 @@ def _mooncake(is_producer=True, pp_size=1):
         dcp_size=1,
         hash_block_size=16,
         pp_size=pp_size,
+        # Early handoff off: no early-handoff state may be touched.
+        _speculative=False,
+        # What a scheduled batch's hook reads: no early answer is pending.
+        _pending_early_answers={},
     )
 
 
@@ -106,6 +110,7 @@ def _moriio(is_producer=True):
 def _seq(seq_id=7, **params):
     return SimpleNamespace(
         id=seq_id,
+        num_prompt_tokens=40,
         block_table=[1, 2, 3],
         kv_transfer_params=dict(params),
         output_tokens=[42],
@@ -229,6 +234,7 @@ def test_mooncake_preadmission_cancel_cannot_release_a_dispatched_source():
 def test_nonchunked_mooncake_publishes_only_a_completed_prefill():
     sched = _mooncake()
     seq = _seq(do_remote_decode=True)
+    seq.num_prompt_tokens = 60
     seq.output_tokens = []
     sched.update_state_after_alloc(seq)
     assert not sched.build_connector_meta().reqs_to_save
@@ -279,6 +285,7 @@ def test_nonchunked_decode_waits_for_successful_publication(monkeypatch):
     sched.update_state_after_alloc(seq)
     worker = MooncakeConnector.__new__(MooncakeConnector)
     worker.is_producer = True
+    worker.pp_size = 1
     worker._completed_prefills = {}
     worker._completed_prefills_lock = threading.Lock()
     worker._completed_prefills_cv = threading.Condition(worker._completed_prefills_lock)
@@ -333,6 +340,7 @@ def _producer_rank():
         is_producer=True,
         tp_rank=0,
         tp_size=1,
+        pp_size=1,
         request_id_to_transfer_id={},
         _completion_lock=threading.Lock(),
         _completed_prefills={},
@@ -406,7 +414,8 @@ def _engine(rank):
     core.utility_queue = queue.Queue()
     core.output_queue = queue.Queue()
     core.stream_output_queue = queue.Queue()
-    core._kv_progress_event = threading.Event()
+    core._wake_event = threading.Event()
+    core._release_attention_requests = False
     return core
 
 

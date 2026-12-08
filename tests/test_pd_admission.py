@@ -39,6 +39,7 @@ def build(monkeypatch, mooncake_module, seq_factory):
         config = MockConfig(
             num_kvcache_blocks=64,
             pool_entry_bytes={"kv": 1024},
+            pool_entries_per_req={"kv": 0},
             tensor_parallel_size=4,
             pipeline_parallel_size=1,
             parallel_config=SimpleNamespace(
@@ -372,7 +373,7 @@ def test_decode_reserve_counts_the_draft_lookahead_once(
     sched.schedule()
     # A receives its two prompt blocks; its lookahead block waits for its
     # first decode. A first decode takes 8 tokens past the prompt (T0, 3
-    # verify slots, then `can_append`'s 4-token reach), so A and B each
+    # verify slots, then `append_blocks_needed`'s 4-token reach), so A and B each
     # reserve two more blocks however little B has left: B is admitted with
     # none to spare in the larger pool and deferred in the smaller. Charging
     # B's lookahead now, or reserving it on top of the growth, defers the 8-
@@ -527,7 +528,7 @@ def test_prefix_hits_charge_only_receive_targets(
 
 
 @pytest.mark.parametrize("chunked", [False, True])
-def test_overlapping_receive_targets_charge_their_physical_union(
+def test_full_transfers_over_one_hit_never_share_a_receive_target(
     build, seq_factory, chunked
 ):
     sched, request = build(
@@ -546,10 +547,86 @@ def test_overlapping_receive_targets_charge_their_physical_union(
         seq.kv_transfer_params["block_size"] = 8
     sched.extend([a, b])
     batch, _ = sched.schedule()
-    # A holds {p, x}; B adds only y, so {p, x, y} fills the three-block W.
-    assert set(batch.connector_meta_output.reqs_to_recv) == {a.id, b.id}
-    assert a.block_table[0] == b.block_table[0]
-    assert sched.pd_admission.pending_bytes == 3072
+    # A full transfer writes the hit block, so admission lowers A's hit to
+    # nothing (`Scheduler._lower_hbm_hit_for_receive`): A takes a private
+    # block for it and its two blocks are charged. B would write two more:
+    # past the three-block W, so it waits.
+    assert set(batch.connector_meta_output.reqs_to_recv) == {a.id}
+    assert all(bm.kv.block(block).hash == -1 for block in a.block_table)
+    assert a.num_cached_tokens == 0
+    assert sched.pd_admission.pending_bytes == 2048
+
+
+def _live_hit_and_full_receive(build, seq_factory, chunked):
+    """Five free pages, and a four-page full transfer whose first three pages
+    hit the prefix of a request still holding them."""
+    sched, request = build(
+        chunked=chunked,
+        prefix=True,
+        options={"enabled": True, "num_reserved_decode_tokens": 4},
+        num_kvcache_blocks=8,
+    )
+    bm = sched.block_manager
+    holder = seq_factory(list(range(12)))
+    assert bm.allocate(holder, bm.can_allocate(holder))
+    bm.hash_blocks(holder, holder.num_tokens)
+    assert bm.pool_occupancy()["free"] == 5
+    seq = request(16)
+    # Another page size on the producer: no usable geometry, a full transfer.
+    seq.kv_transfer_params["block_size"] = 8
+    probe = sched._probe_hbm_prefix(seq)
+    assert (probe.num_cached_blocks, probe.num_new_blocks) == (3, 1)
+    return sched, holder, seq, probe
+
+
+@pytest.mark.parametrize("chunked", [False, True])
+def test_a_full_transfer_over_a_live_hit_is_charged_its_private_copies(
+    build, seq_factory, chunked
+):
+    from copy import copy
+
+    sched, holder, seq, probe = _live_hit_and_full_receive(build, seq_factory, chunked)
+    unlowered = copy(probe)
+    # Charged as one new page, the receive would pass the growth reserve and
+    # then take four (its three live hit pages are made private), leaving one.
+    admitted, _ = sched.pd_admission.check(seq, unlowered, running=[holder])
+    assert admitted
+    # Lowered to the prefix it keeps, it is charged all four, and waits.
+    assert sched._lower_hbm_hit_for_receive(seq, probe)
+    assert (probe.num_cached_blocks, probe.num_new_blocks) == (0, 4)
+    admitted, _ = sched.pd_admission.check(seq, probe, running=[holder])
+    assert not admitted
+
+
+@pytest.mark.parametrize("chunked", [False, True])
+def test_admission_holds_a_full_transfer_whose_private_copies_break_the_reserve(
+    build, seq_factory, chunked
+):
+    """The same request through `schedule`: the holder is an admitted receive
+    whose growth the reserve covers. Charged one page, the request would be
+    admitted and leave one free page for two pages of growth."""
+    sched, holder, seq, _ = _live_hit_and_full_receive(build, seq_factory, chunked)
+    sched.pd_admission.commit(holder, ReceivePlan(3, 3))
+    sched.add(seq)
+    result = sched.schedule()
+    recv = (result[0].connector_meta_output.reqs_to_recv or {}) if result else {}
+    assert seq.id not in recv
+    assert seq.status == SequenceStatus.WAITING and not seq.block_table
+    assert sched.block_manager.pool_occupancy()["free"] == 5
+
+
+@pytest.mark.parametrize("chunked", [False, True])
+def test_a_full_transfer_over_a_live_hit_waits_for_the_decode_reserve(
+    build, seq_factory, chunked
+):
+    sched, _, seq, probe = _live_hit_and_full_receive(build, seq_factory, chunked)
+    bm = sched.block_manager
+    bm.reserved_decode_blocks = 2  # the unlowered demand, 1 + 2, fits in 5
+    assert not sched._lower_hbm_hit_for_receive(seq, probe)  # 4 + 2 does not
+    assert (probe.num_cached_blocks, probe.num_new_blocks) == (3, 1)
+    bm.reserved_decode_blocks = 1
+    assert sched._lower_hbm_hit_for_receive(seq, probe)
+    assert (probe.num_cached_blocks, probe.num_new_blocks) == (0, 4)
 
 
 @pytest.mark.parametrize("chunked", [False, True])
@@ -895,6 +972,36 @@ def test_invalid_config_rejected(build, options):
 def test_unsupported_layout_rejected(build, override):
     with pytest.raises(ValueError):
         build(**override)
+
+
+def test_a_state_class_is_admitted_beside_the_pages(build):
+    """A per-request state class is one slot a request; only pages are credited."""
+    scheduler, _ = build(
+        pool_entry_bytes={"kv": 1024, "state": 64},
+        pool_entries_per_req={"kv": 0, "state": 1},
+    )
+    assert scheduler.pd_admission.block_bytes == 1024
+
+
+def test_a_state_receive_keeps_its_delta(build, seq_factory):
+    """The state moves whole as a slot: blocks the decode holds are skipped."""
+    scheduler, _ = build()
+    seq = seq_factory(list(range(8)))
+    seq.has_per_req_cache = True
+    assert scheduler.kv_connector._receive_prefix(seq, 1, (4, 1)) == (1, 1)
+
+
+def test_the_block_manager_asks_the_connector_whether_state_comes_whole(
+    build, seq_factory
+):
+    """A Mooncake consumer supplies the state of a state model's receive only."""
+    scheduler, _ = build()
+    seq = seq_factory(list(range(8)), kv_transfer_params={"do_remote_prefill": True})
+    assert not scheduler.block_manager.receives_state_whole(seq)
+    seq.has_per_req_cache = True
+    assert scheduler.block_manager.receives_state_whole(seq)
+    seq.kv_transfer_params = {}
+    assert not scheduler.block_manager.receives_state_whole(seq)
 
 
 def test_physical_targets_are_deduplicated_and_release_is_idempotent():
