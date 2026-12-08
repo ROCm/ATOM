@@ -7,7 +7,7 @@ A command that runs a collective across the DP engines (a graph recording over t
 model's collectives) deadlocks when each engine runs it whenever its own busy loop gets to
 it: peers are in the loop's DP state all-reduce. With ``dp_sync`` the engine holds the
 command in its one slot (`EngineUtilityHandler.process_queue`), the loop's own vote
-carries ``(lacks, id, -id, expired)`` (`DPEngineCoreProc._sync_dp_state`), and when every
+carries ``(ready_id, -ready_id, expired)`` (`DPEngineCoreProc._sync_dp_state`), and when every
 rank holds the same command all of them run it in that round. `CoreManager` sends one
 such command at a time (``test_collective_rpc_dp.py``). The loop wiring is tested in
 ``test_dp_sync_interval.py``.
@@ -25,7 +25,7 @@ with stubbed_aiter():
     from atom.model_engine.engine_core import DPEngineCoreProc
 from atom.model_engine.engine_utility import EngineUtilityHandler
 
-NONE = (1, 0, 0, 0)  # the vote of a rank that holds no command
+NONE = (0, 0, 0)  # the vote of a rank that holds no command (ready_id = 0)
 
 
 def _args(n, deadline=1e18):
@@ -42,7 +42,7 @@ def _id(n):
 
 
 def _has(n, expired=False):
-    return (0, _id(n), -_id(n), _id(n) if expired else 0)
+    return (_id(n), -_id(n), _id(n) if expired else 0)
 
 
 class _Rank:
@@ -91,11 +91,10 @@ def _vote(rank, monkeypatch, peers=(NONE,)):
 
     def all_reduce(tensor, op=None, group=None):
         sent.append(tensor.tolist())
-        for lacks, head, neg_head, expired in peers:
-            tensor[5] = max(int(tensor[5]), lacks)
-            tensor[6] = max(int(tensor[6]), head)
-            tensor[7] = max(int(tensor[7]), neg_head)
-            tensor[8] = max(int(tensor[8]), expired)
+        for head, neg_head, expired in peers:
+            tensor[5] = max(int(tensor[5]), head)
+            tensor[6] = max(int(tensor[6]), neg_head)
+            tensor[7] = max(int(tensor[7]), expired)
 
     monkeypatch.setattr(torch.distributed, "all_reduce", all_reduce)
     due = rank.engine._sync_dp_state(False, False, False)[3]
@@ -156,7 +155,7 @@ def test_a_rank_with_no_command_votes_that_it_lacks_one_and_the_group_waits(
 
     vote, due = _vote(rank, monkeypatch, peers=(_has(1),))
 
-    assert vote == [1, 0, 0, 0], "what this rank sent: it lacks a command"
+    assert vote == [0, 0, 0], "what this rank sent: ready_id = 0"
     assert not due
 
 
@@ -171,7 +170,7 @@ def test_the_command_runs_only_where_every_rank_holds_the_same_one(monkeypatch):
     assert rank.slot() == _id(2), "nothing is lost while waiting"
     # all hold it
     vote, due = _vote(rank, monkeypatch, peers=(_has(2), _has(2)))
-    assert vote == [0, _id(2), -_id(2), 0] and due
+    assert vote == [_id(2), -_id(2), 0] and due
 
 
 def test_a_command_expired_on_one_rank_is_failed_on_every_rank(monkeypatch):
@@ -199,7 +198,7 @@ def test_this_ranks_own_clock_only_proposes_the_expiry(monkeypatch):
     # alone in the vote it proposes, and the reduced value decides, here the same
     vote, due = _vote(rank, monkeypatch)
 
-    assert vote[3] == _id(1) and not due
+    assert vote[2] == _id(1) and not due
     assert rank.replies()
 
 
