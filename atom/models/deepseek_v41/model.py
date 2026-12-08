@@ -272,13 +272,7 @@ class DeepseekV41ForCausalLM(nn.Module):
     }
 
     def __init__(
-        self,
-        config,
-        *,
-        max_length,
-        online_quant_config=None,
-        eplb_layer_end=None,
-        enable_dp_attention=False,
+        self, config, *, max_length, online_quant_config=None, eplb_layer_end=None
     ):
         super().__init__()
         group = get_tp_group()
@@ -335,11 +329,7 @@ class DeepseekV41ForCausalLM(nn.Module):
             for spec in self.topology
         )
         self.norm = RMSNorm(config.hidden_size, config.rms_norm_eps)
-        self.head = ParallelHead(
-            config.vocab_size,
-            config.hidden_size,
-            allow_dp_weight_sharding=enable_dp_attention,
-        )
+        self.head = ParallelHead(config.vocab_size, config.hidden_size)
         self.window_rope = RotaryEmbedding(
             config.qk_rope_head_dim, max_length, base=config.rope_theta
         )

@@ -272,7 +272,6 @@ class DeepseekV41RuntimeModel(DeepseekV41MultimodalModel):
             max_length=config.max_model_len,
             online_quant_config=config.online_quant_config,
             eplb_layer_end=self.eplb_layer_end,
-            enable_dp_attention=config.enable_dp_attention,
         )
         for i, layer in enumerate(self.layers):
             atom_config.compilation_config.static_forward_context[layer.layer_name] = (

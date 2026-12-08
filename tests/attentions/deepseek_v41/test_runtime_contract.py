@@ -93,7 +93,6 @@ def test_runtime_decides_eplb_layout_before_allocating_layers(
         config = SimpleNamespace(
             hf_config=hf,
             enable_decoder_swa_bounded_replay=requested,
-            enable_dp_attention=False,
             max_model_len=8192,
             online_quant_config=None,
             compilation_config=SimpleNamespace(static_forward_context={}),

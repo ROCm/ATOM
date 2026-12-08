@@ -15,31 +15,49 @@ def head_module():
 
 
 @pytest.mark.parametrize(
-    "mode,allow_sharding,plugin,tp,dp,weight_rows",
+    "mode,model_type,dp_attention,plugin,tp,dp,weight_rows",
     [
-        ("all2all", True, False, 1, 4, 6),
-        ("allgather", True, False, 1, 4, 6),
-        ("default", True, False, 1, 4, 24),
-        ("argmax", True, False, 1, 4, 24),
-        ("all2all", False, False, 1, 4, 24),
-        ("all2all", True, True, 1, 4, 24),
-        ("all2all", True, False, 1, 1, 24),
-        ("all2all", True, False, 2, 4, 12),
+        ("all2all", "deepseek_v41_text", True, False, 1, 4, 6),
+        ("allgather", "deepseek_v41_text", True, False, 1, 4, 6),
+        ("default", "deepseek_v41_text", True, False, 1, 4, 24),
+        ("argmax", "deepseek_v41_text", True, False, 1, 4, 24),
+        ("all2all", "deepseek_v41_text", False, False, 1, 4, 24),
+        ("all2all", "deepseek_v4", True, False, 1, 4, 24),
+        ("all2all", "qwen3", True, False, 1, 4, 24),
+        ("all2all", "deepseek_v41_text", True, True, 1, 4, 24),
+        ("all2all", "deepseek_v41_text", True, False, 1, 1, 24),
+        ("all2all", "deepseek_v41_text", True, False, 2, 4, 12),
     ],
 )
 def test_dp_weight_storage_selection(
-    head_module, monkeypatch, mode, allow_sharding, plugin, tp, dp, weight_rows
+    head_module,
+    monkeypatch,
+    mode,
+    model_type,
+    dp_attention,
+    plugin,
+    tp,
+    dp,
+    weight_rows,
 ):
     eh = head_module
     monkeypatch.setattr(eh, "envs", SimpleNamespace(ATOM_DP_LM_HEAD_MODE=mode))
     monkeypatch.setattr(eh, "is_plugin_mode", lambda: plugin)
+    monkeypatch.setattr(
+        eh,
+        "get_current_atom_config",
+        lambda: SimpleNamespace(
+            enable_dp_attention=dp_attention,
+            hf_config=SimpleNamespace(model_type=model_type),
+        ),
+    )
     monkeypatch.setattr(
         eh, "get_tp_group", lambda: SimpleNamespace(world_size=tp, rank_in_group=0)
     )
     monkeypatch.setattr(
         eh, "get_dp_group", lambda: SimpleNamespace(world_size=dp, rank_in_group=0)
     )
-    head = eh.ParallelLMHead(24, 3, allow_dp_weight_sharding=allow_sharding)
+    head = eh.ParallelLMHead(24, 3)
     assert head.weight.shape == (weight_rows, 3)
     assert head.stores_dp_vocab_shard == (weight_rows == 6)
 
@@ -71,6 +89,14 @@ def test_dp_weight_shard_forward(head_module, monkeypatch, mode, phase, rank):
         SimpleNamespace(ATOM_DP_LM_HEAD_MODE=mode, ATOM_USE_CUSTOM_ALL_GATHER=False),
     )
     monkeypatch.setattr(eh, "is_plugin_mode", lambda: False)
+    monkeypatch.setattr(
+        eh,
+        "get_current_atom_config",
+        lambda: SimpleNamespace(
+            enable_dp_attention=True,
+            hf_config=SimpleNamespace(model_type="deepseek_v41_text"),
+        ),
+    )
     monkeypatch.setattr(
         eh, "get_tp_group", lambda: SimpleNamespace(world_size=1, rank_in_group=0)
     )
@@ -117,7 +143,7 @@ def test_dp_weight_shard_forward(head_module, monkeypatch, mode, phase, rank):
             ),
         ),
     )
-    lm_head = eh.ParallelLMHead(vocab, hidden, bias=True, allow_dp_weight_sharding=True)
+    lm_head = eh.ParallelLMHead(vocab, hidden, bias=True)
     lm_head.weight.weight_loader(lm_head.weight, weight)
     lm_head.bias.weight_loader(lm_head.bias, bias)
     assert lm_head.tp_size == 1

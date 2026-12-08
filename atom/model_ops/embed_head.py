@@ -12,6 +12,7 @@ from aiter.jit.utils.torch_guard import torch_compile_guard
 from aiter.tuned_gemm import tgemm
 from torch import nn
 
+from atom.config import get_current_atom_config
 from atom.distributed.ulysses_sp import sp_gather_rows, sp_is_enabled
 from atom.model_ops.lm_head_argmax import lm_head_argmax_pack, lm_head_draw_pack
 from atom.model_ops.utils import atom_parameter
@@ -157,9 +158,10 @@ class VocabParallelEmbedding(nn.Module):
             vocab_group = tp_group
         assert num_embeddings % vocab_group.world_size == 0
         self.num_embeddings = num_embeddings
-        self._vocab_rank = vocab_group.rank_in_group
         self.num_embeddings_per_partition = num_embeddings // vocab_group.world_size
-        self.vocab_start_idx = self.num_embeddings_per_partition * self._vocab_rank
+        self.vocab_start_idx = (
+            self.num_embeddings_per_partition * vocab_group.rank_in_group
+        )
         self.vocab_end_idx = self.vocab_start_idx + self.num_embeddings_per_partition
         self.weight = atom_parameter(
             torch.empty(self.num_embeddings_per_partition, embedding_dim),
@@ -169,8 +171,7 @@ class VocabParallelEmbedding(nn.Module):
     def weight_loader(self, param: nn.Parameter, loaded_weight: torch.Tensor):
         param_data = param.data
         shard_size = param_data.size(0)
-        start_idx = self._vocab_rank * shard_size
-        loaded_weight = loaded_weight.narrow(0, start_idx, shard_size)
+        loaded_weight = loaded_weight.narrow(0, self.vocab_start_idx, shard_size)
         assert param_data.size() == loaded_weight.size()
         param_data.copy_(loaded_weight)
 
@@ -260,20 +261,21 @@ class ParallelLMHead(VocabParallelEmbedding):
         num_embeddings: int,
         embedding_dim: int,
         bias: bool = False,
-        *,
-        allow_dp_weight_sharding: bool = False,
         **kwargs,
     ):
         use_dp_logits = not is_plugin_mode() and dp_shards_vocab(
             get_tp_group().world_size, num_embeddings
         )
         vocab_group = None
-        if (
-            allow_dp_weight_sharding
-            and use_dp_logits
-            and envs.ATOM_DP_LM_HEAD_MODE in ("allgather", "all2all")
-        ):
-            vocab_group = get_dp_group()
+        if use_dp_logits and envs.ATOM_DP_LM_HEAD_MODE in ("allgather", "all2all"):
+            config = get_current_atom_config()
+            # V4.1's native target and shared DSpark head can enter the DP
+            # exchange in every phase, as required with resident shards.
+            if (
+                config.enable_dp_attention
+                and config.hf_config.model_type == "deepseek_v41_text"
+            ):
+                vocab_group = get_dp_group()
         super().__init__(num_embeddings, embedding_dim, vocab_group=vocab_group)
         self.stores_dp_vocab_shard = vocab_group is not None
         if bias:

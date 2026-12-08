@@ -144,7 +144,6 @@ def test_runtime_guard_with_live_steps_and_aux_hooks(
     monkeypatch.setattr(VllmBackend, "__call__", record_backend)
     config = SimpleNamespace(
         hf_config=SimpleNamespace(hc_mult=4, hidden_size=8),
-        enable_dp_attention=False,
         max_model_len=32,
         online_quant_config=None,
         compilation_config=CompilationConfig(
