@@ -136,7 +136,7 @@ def test_a_drain_closes_admission_a_new_request_queues_and_starts_after_it_ends(
     assert not sched.schedule()[1] and not sched.has_forward_work()
     assert new in sched.waiting
 
-    assert "error" not in _resume(engine)
+    assert "error" not in _resume(engine, mode="drain")
     assert not sched.admission_closed
     _, active = sched.schedule()
     assert new.id in active
@@ -240,7 +240,7 @@ def test_a_drain_lets_a_receive_in_flight_land_then_holds_it_until_it_ends(mixed
     assert seq.status == SequenceStatus.WAITING_FOR_REMOTE_KVS
     assert not sched.has_forward_work() and _drained(engine)
 
-    _resume(engine)
+    _resume(engine, mode="drain")
 
     _, active = sched.schedule()
     assert seq.id in active and list(sched.running) == [seq]
@@ -389,10 +389,10 @@ def test_the_body_runs_once_every_engine_is_drained_and_the_resume_follows_it():
 
     with mgr.drained(10.0):
         assert sent == [DRAIN, DRAIN, DRAIN]
-        assert mgr._draining
+        assert mgr._drain_lock.locked()
         sent.append("body")
 
-    assert sent[-2:] == ["body", RESUME_ALL] and not mgr._draining
+    assert sent[-2:] == ["body", RESUME_ALL] and not mgr._drain_lock.locked()
 
 
 def test_a_timeout_reopens_every_engine_and_raises():
@@ -402,7 +402,9 @@ def test_a_timeout_reopens_every_engine_and_raises():
     with pytest.raises(TimeoutError, match="did not finish"), mgr.drained(0.2):
         pytest.fail("the body must not run")
 
-    assert sent[0] == DRAIN and sent[-1] == RESUME_ALL and not mgr._draining
+    assert (
+        sent[0] == DRAIN and sent[-1] == RESUME_ALL and not mgr._drain_lock.locked()
+    )
 
 
 def test_an_exception_in_the_scope_resumes_and_propagates():
@@ -412,7 +414,7 @@ def test_an_exception_in_the_scope_resumes_and_propagates():
     with pytest.raises(KeyError), mgr.drained():
         raise KeyError("the body failed")
 
-    assert sent[-1] == RESUME_ALL and not mgr._draining
+    assert sent[-1] == RESUME_ALL and not mgr._drain_lock.locked()
     with mgr.drained():  # the next drain is not blocked
         pass
 
@@ -427,7 +429,7 @@ def test_a_keep_paused_group_refuses_the_drain_one_send_and_no_resume():
     assert sent == [
         DRAIN
     ], "every engine refused: nothing to resume, someone else's pause stays"
-    assert not mgr._draining
+    assert not mgr._drain_lock.locked()
 
 
 def test_a_partial_refusal_resumes_only_the_engines_that_accepted():
@@ -472,7 +474,9 @@ def test_a_pipeline_parallel_or_p_d_deployment_refuses_before_any_command():
         with pytest.raises(RuntimeError, match="neither P/D nor PP"), mgr.drained():
             pytest.fail("the body must not run")
 
-        assert sent == [] and not mgr._draining, attr  # not one command was sent
+        assert (
+            sent == [] and not mgr._drain_lock.locked()
+        ), attr  # not one command was sent
 
 
 def test_a_nested_drain_is_refused_and_does_not_end_the_outer_one():
@@ -482,7 +486,9 @@ def test_a_nested_drain_is_refused_and_does_not_end_the_outer_one():
     with mgr.drained():
         with pytest.raises(RuntimeError, match="already active"), mgr.drained():
             pytest.fail("the body must not run")
-        assert mgr._draining and not _resumes(sent), "the outer drain is untouched"
+        assert (
+            mgr._drain_lock.locked() and not _resumes(sent)
+        ), "the outer drain is untouched"
 
     assert _resumes(sent) == [RESUME_ALL]
 
@@ -783,9 +789,10 @@ def test_near_deadline_poll_floors_rpc_timeout_and_reports_drain_timeout():
 
     mgr.broadcast_utility_command_sync = sync
 
-    with pytest.raises(TimeoutError, match="the running requests did not finish"):
-        with mgr.drained(timeout=0.02):
-            pytest.fail("must not enter body")
+    with (
+        pytest.raises(TimeoutError, match="the running requests did not finish"),
+        mgr.drained(timeout=0.02),
+    ):
+        pytest.fail("must not enter body")
 
     assert timeouts and all(t >= 1.0 for t in timeouts)
-
