@@ -144,6 +144,7 @@ def _run(
             _dp_group_hidden_work=False,
             _dp_slot=None,
             _dp_expired_id=0,
+            _in_hold_round=False,
             skew=skew.get(rank, 0.0),
             output_queue=queue.Queue(),  # where a failed dp_sync command answers
             _shutting_down=False,
