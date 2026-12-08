@@ -924,7 +924,7 @@ class MLAAttention(nn.Module):
         # A layer that runs its own top-k produces a new layer-local DCP compact
         # indptr. A layer that skips it (IndexShare "shared", or a DeepSeek
         # index_topk_freq skip, which still holds its indexer module) reuses
-        # both the prior layer's indices and the work plan rebuilt from them.
+        # the prior layer's indices and compact indptr for its work plan.
         self.owns_sparse_indexer = mla_modules.indexer is not None and not (
             skips_index_topk(atom_config.hf_config, layer_num)
         )
@@ -1149,6 +1149,8 @@ class MLAAttention(nn.Module):
         self.sparse_dcp_metadata_rebuild = (
             self.is_sparse_mla and self.dcp_world_size > 1
         )
+        # Set by the first decode step that reuses a builder template.
+        self._template_geometry_checked = False
 
         self._configure_dcp_decode_head_padding(self.dcp_world_size)
         # Read from the same predicate the width/rebuild decision came from,
@@ -1161,8 +1163,8 @@ class MLAAttention(nn.Module):
         ) and not getattr(log_cls, "_sparse_dcp_persistent_logged", False):
             log_cls._sparse_dcp_persistent_logged = True
             logger.info(
-                "Sparse DCP persistent attention enabled: rebuilding metadata "
-                "after each full indexer layer (kernel heads=%d).",
+                "Sparse DCP persistent attention enabled: patching qualified "
+                "step plans or rebuilding per layer (kernel heads=%d).",
                 self.dcp_kernel_num_heads,
             )
 
@@ -3029,16 +3031,6 @@ class MLAAttention(nn.Module):
         # [num_token_slots, 1, d] -> [num_blocks, block_size, d] -> [.., 1, ..]
         return kv_cache.view(num_blocks, block_size, d).unsqueeze(1)
 
-    def _should_rebuild_sparse_dcp_persistent_metadata(
-        self, use_persistent_mode: bool
-    ) -> bool:
-        return (
-            use_persistent_mode
-            and self.is_sparse_mla
-            and self.dcp_world_size > 1
-            and self.owns_sparse_indexer
-        )
-
     def _rebuild_sparse_dcp_persistent_metadata(
         self,
         attn_metadata: AttentionMetaData,
@@ -3049,15 +3041,14 @@ class MLAAttention(nn.Module):
         paged_kv_last_page_lens: torch.Tensor,
         gathered_num_heads: int,
         work_prefix: str = "",
+        work_buffers: tuple[torch.Tensor, ...] | None = None,
     ) -> None:
         """Rebuild persistent work/reduce metadata from this layer's DCP top-k.
 
-        A full GLM IndexShare layer rewrites ``dcp_sparse_kv_indptr``
-        after selecting and compacting the rank-owned top-k. Persistent work
-        descriptors embed those region boundaries, so they must be rebuilt
-        after that mutation rather than once per decode step from the global
-        sparse indptr. Shared IndexShare layers reuse the preceding full layer's
-        indices, compact indptr, and work plan and therefore skip this call.
+        The caller uses this fallback when it cannot patch a native whole-row
+        plan. It must run after an indexer owner compacts its rank-local top-k.
+        Shared layers can reuse the owner's rebuilt plan, except when their
+        geometry requires separate work buffers.
 
         ``gathered_num_heads`` is the caller's gathered/padded width; it is not
         inferred here. Sparse prefill patches a native whole-row plan;
@@ -3074,6 +3065,12 @@ class MLAAttention(nn.Module):
                 "a q_len=1 step must use the unprefixed ones."
             )
         assert q.shape[1] == gathered_num_heads
+        if work_buffers is None:
+            work_buffers = tuple(
+                getattr(attn_metadata, f"{work_prefix}{name}")
+                for name in PERSISTENT_WORK_BUFFERS
+            )
+        wmd, wi, wis, ri, rfm, rpm = work_buffers
         get_mla_metadata_v1(
             paged_cu_seqlens_q,
             paged_kv_indptr,
@@ -3081,12 +3078,12 @@ class MLAAttention(nn.Module):
             gathered_num_heads,
             1,  # nhead_kv
             True,
-            getattr(attn_metadata, f"{work_prefix}work_meta_data"),
-            getattr(attn_metadata, f"{work_prefix}work_info_set"),
-            getattr(attn_metadata, f"{work_prefix}work_indptr"),
-            getattr(attn_metadata, f"{work_prefix}reduce_indptr"),
-            getattr(attn_metadata, f"{work_prefix}reduce_final_map"),
-            getattr(attn_metadata, f"{work_prefix}reduce_partial_map"),
+            wmd,
+            wis,
+            wi,
+            ri,
+            rfm,
+            rpm,
             page_size=1,
             dtype_q=q.dtype,
             dtype_kv=kv_buffer.dtype,
@@ -3103,6 +3100,46 @@ class MLAAttention(nn.Module):
             fast_mode=1,
             max_split_per_batch=_MLA_SPLIT_BUDGET_AUTO,
         )
+
+    def _sparse_dcp_decode_work_buffers(
+        self, attn_metadata, q, kv_buffer, qptr, kvptr, last, work_prefix
+    ):
+        buffers = tuple(
+            getattr(attn_metadata, f"{work_prefix}{name}")
+            for name in PERSISTENT_WORK_BUFFERS
+        )
+        plan = attn_metadata.sparse_dcp_decode_plan
+        if plan is not None:
+            rows, heads, dtype_q, dtype_kv, fallback = plan
+            # The builder qualified this geometry and q is built at its width
+            # and dtype; both are fixed, so check once per layer.
+            if not self._template_geometry_checked:
+                assert (q.shape[1], q.dtype, kv_buffer.dtype) == (
+                    heads,
+                    dtype_q,
+                    dtype_kv,
+                ), f"sparse DCP decode consumer differs from its template {plan[:4]}"
+                self._template_geometry_checked = True
+            if rows <= q.shape[0]:
+                # Shared layers read the preceding owner's indptr; patch anyway.
+                patch_work_kv_ranges(buffers[2], buffers[1], kvptr, rows)
+                return buffers
+            # An unpadded drafter holds fewer rows than the template: rebuild
+            # into the step's fallback set and keep the template for later layers.
+            buffers = fallback
+        if self.owns_sparse_indexer or plan is not None:
+            self._rebuild_sparse_dcp_persistent_metadata(
+                attn_metadata,
+                q,
+                kv_buffer,
+                qptr,
+                kvptr,
+                last,
+                self.dcp_kernel_num_heads,
+                work_prefix=work_prefix,
+                work_buffers=buffers,
+            )
+        return buffers
 
     def decode_is_persistent(self) -> bool:
         """Whether this layer's aiter decode runs the persistent kernel over the
@@ -3214,8 +3251,7 @@ class MLAAttention(nn.Module):
                     # MTP verify: per-token layout with max_q_len=1.
                     # Persistent metadata is per-token (from _set_mla_persistent_worker_buffers_sparse_mtp).
                     # Cut to q's rows: the drafter's step 0 runs fewer than the
-                    # padded running_tokens these are published for, and the
-                    # DCP rebuild below plans from them.
+                    # padded running_tokens these are published for.
                     paged_cu_seqlens_q = attn_metadata.sparse_cu_seqlens_q[: B + 1]
                     paged_kv_indptr = attn_metadata.sparse_kv_indptr
                     paged_kv_last_page_lens = attn_metadata.sparse_kv_last_page_lens[:B]
@@ -3226,7 +3262,7 @@ class MLAAttention(nn.Module):
                     # The MTP drafter's step 0 reuses this plan with the
                     # target's unpadded stream (#287), hence the check on q's
                     # own rows. Host ints only: no sync, safe under capture.
-                    # DCP rebuilds the sparse_mtp_ plan per layer below.
+                    # DCP checks template coverage or rebuilds from q's rows below.
                     planned_tokens = getattr(
                         attn_metadata, "sparse_mtp_num_tokens", None
                     )
@@ -3253,9 +3289,8 @@ class MLAAttention(nn.Module):
                     paged_kv_indptr = attn_metadata.dcp_sparse_kv_indptr[: B + 1]
 
             use_persistent_mode = self.decode_is_persistent()
-            # Sparse DCP persistent decode rebuilds the work plan below from
-            # the layer-local compact indptr; MTP verify is per-token q_len=1
-            # rows and rebuilds into the sparse_mtp_ buffers.
+            # Sparse DCP points a qualified template at the current selection,
+            # or rebuilds from it. MTP verify has per-token q_len=1 rows.
             if self.is_sparse_mla and self.dcp_world_size > 1:
                 use_persistent_mode = (
                     use_persistent_mode and self.sparse_dcp_metadata_rebuild
@@ -3266,15 +3301,15 @@ class MLAAttention(nn.Module):
             # (max_seqlen_qo=2).
             is_sparse_mtp = self.is_sparse_mla and attn_metadata.max_seqlen_q > 1
 
-            if self._should_rebuild_sparse_dcp_persistent_metadata(use_persistent_mode):
-                self._rebuild_sparse_dcp_persistent_metadata(
+            decode_work_buffers = None
+            if use_persistent_mode and self.is_sparse_mla and self.dcp_world_size > 1:
+                decode_work_buffers = self._sparse_dcp_decode_work_buffers(
                     attn_metadata,
                     q,
                     kv_buffer,
                     paged_cu_seqlens_q,
                     paged_kv_indptr,
                     paged_kv_last_page_lens,
-                    self.dcp_kernel_num_heads,
                     work_prefix="sparse_mtp_" if is_sparse_mtp else "",
                 )
 
@@ -3299,6 +3334,16 @@ class MLAAttention(nn.Module):
                 reduce_indptr = attn_metadata.reduce_indptr
                 reduce_final_map = attn_metadata.reduce_final_map
                 reduce_partial_map = attn_metadata.reduce_partial_map
+
+            if decode_work_buffers is not None:
+                (
+                    work_meta_data,
+                    work_indptr,
+                    work_info_set,
+                    reduce_indptr,
+                    reduce_final_map,
+                    reduce_partial_map,
+                ) = decode_work_buffers
 
             # persistent lets metadata (reduce_partial_map) drive the split, so
             # 16 is inert; the non-persistent fallback (gfx942 DCP) still needs
