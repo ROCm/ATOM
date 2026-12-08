@@ -387,12 +387,7 @@ def test_bounded_queries_do_not_reuse_full_step_a8w4_indptrs():
     scope = functions(
         "atom/models/deepseek_v41/bounded_replay.py",
         ["indices"],
-        {
-            "replace": replace,
-            "_gather_rows": lambda rows, *tables: tuple(
-                table.index_select(0, rows) for table in tables
-            ),
-        },
+        {"replace": replace},
         class_name="QueryRows",
     )
     original = Step({0: object()}, {2: object()}, object())
