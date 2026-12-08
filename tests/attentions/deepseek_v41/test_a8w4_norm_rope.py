@@ -1,5 +1,8 @@
 import pytest
 import torch
+from conftest import require_gpu_stack
+
+require_gpu_stack("aiter", reason="V4.1 fused A8W4 normalization and RoPE need AITER")
 
 from atom.model_ops.layernorm import DualRMSNormMXFP8, RMSNorm
 from atom.models.deepseek_v41.layers import native_quant_config
