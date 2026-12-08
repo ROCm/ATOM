@@ -846,38 +846,49 @@ def w13_scale_word(e, rg, st, lane):
     )
 
 
+UG_QUEUED = 2  # the last rounds, at least, left to the queue (``run_ug``)
+
+
 @traced
-def claim_ug_task(c, total):
-    """Claim an ug task past the first round from the launch's ug queue
-    (``queue_word``) into LDS ``scan[0]`` (tid 0; read it past a barrier). A
-    CTA its early or route work delayed takes fewer tasks, where round-robin
-    gave every CTA the same count and the stage ended with the latest
-    starter; a task's result is the same whichever CTA runs it. One round's
-    worth of tasks or fewer: no claim (``total``)."""
+def claim_ug_task(c, total, r, placed):
+    """Task ``r`` (a round) of this CTA's ug tasks into LDS ``scan[0]`` (tid 0;
+    read it past a barrier): rounds below ``placed`` placed like the first,
+    with no atomic (tid 0 waits out its round trip before its wave's next
+    weights go out, and every wave waits for it at the task's first barrier);
+    the rest claimed from the launch's ug queue (``queue_word``). A CTA its
+    early or route work delayed takes fewer of those, where round-robin gave
+    every CTA the same count and the stage ended with the latest starter; a
+    task's result is the same whichever CTA runs it. No task left: ``total``."""
     if c["tid"] == 0:
         task = total
-        if total > BLOCKS:
-            task = BLOCKS + queue.take(queue_word(c, "ug"))
+        if r < placed:
+            task = BLOCKS - 1 - c["bid"] + BLOCKS * r
+        else:
+            if total > BLOCKS * placed:
+                task = BLOCKS * placed + queue.take(queue_word(c, "ug"))
         fx.ptr_store(fx.Int32(task), c["scan"])
 
 
 @traced
 def run_ug(c, bid, nu):
-    """Every ug task of the step's union: the first round placed (reversed:
-    its leftover tasks go to the high CTAs, whose early work ends first), the
-    rest from the queue. A task's weights are in flight under the one before
-    it (past the end: the last task's, cache hits), and its claim one task
-    further ahead: the atomic's round trip under a whole task."""
+    """Every ug task of the step's union: all but the last UG_QUEUED rounds
+    placed (reversed: the first round's leftover tasks go to the high CTAs,
+    whose early work ends first), the rest from the queue. A task's weights
+    are in flight under the one before it (past the end: the last task's,
+    cache hits), and its claim one task further ahead."""
     total = nu * UG_GROUPS
     last = total - 1
     task = BLOCKS - 1 - bid
-    claim_ug_task(c, total)
+    placed = fx.max(total // BLOCKS - UG_QUEUED, 1)
+    r = fx.Int32(1)
+    claim_ug_task(c, total, r, placed)
     ops = ug_loads(c, fx.min(task, last))
     gpu.barrier()
     nxt = fx.ptr_load(c["scan"])
     while task < total:
         gpu.barrier()  # every thread read the claim before the next one lands
-        claim_ug_task(c, total)
+        r = r + 1
+        claim_ug_task(c, total, r, placed)
         ops_n = ug_loads(c, fx.min(nxt, last))
         stage_ug(c, task, ops)
         # ``stage_ug`` ends at a barrier: the claim is visible
@@ -1124,6 +1135,26 @@ def down_loads(c, rgd, nu, b0):
     return av + sw
 
 
+def batch_slots(b0, nu):
+    """A wave's batch from slot b0: slots b0, b0 + 8, ..; past |U| the last."""
+    return [fx.min(b0 + WAVES * j, nu - 1) for j in range(DOWN_BATCH)]
+
+
+def ug_flag_specs(c, slots):
+    """The ug flags of a down batch's ``slots``: lanes l, l + 64, ..
+    (DOWN_BATCH x 12 of them)."""
+    lane = c["lane"]
+    nf = DOWN_BATCH * UG_GROUPS
+    specs = []
+    for q in range_constexpr(-(-nf // 64)):
+        f = fx.min(lane + 64 * q, nf - 1)
+        mine = slots[0]
+        for j in range_constexpr(1, DOWN_BATCH):
+            mine = (f // UG_GROUPS == j).select(slots[j], mine)
+        specs.append((c["ugf"], mine * UG_GROUPS + f % UG_GROUPS, 1))
+    return specs
+
+
 @traced
 def stage_down(c, rgd, nu, ops0):
     """Latent rows 16 rgd ..: every slot's w2 against its picks (wave w the slots
@@ -1131,56 +1162,20 @@ def stage_down(c, rgd, nu, ops0):
     one's MFMAs; ``ops0`` the first, issued before any ug flag was waited for;
     a batch waits only for its own slots' ug tasks) -> bf16(w acc) a (token,
     k) in LDS -> folded in top-k order with a bf16 rounding an add -> every
-    rank's LATR."""
-    s, tid, lane, wave = c["S"], c["tid"], c["lane"], c["wave"]
-    rt = c["rt"]
-    b0 = wave
+    rank's LATR.
+
+    A batch's ug flags are loaded under the batch before it, ahead of its
+    weights (``Mailbox.peek``): a batch whose ug tasks were in by then starts
+    on its B operands with no flag round trip; any other polls them."""
+    s, tid = c["S"], c["tid"]
+    b0 = c["wave"]
     ops = ops0
+    seen = c["peek"](ug_flag_specs(c, batch_slots(b0, nu)))
     while b0 < nu:
-        nb = b0 + WAVES * DOWN_BATCH
-        slots = [fx.min(b0 + WAVES * j, nu - 1) for j in range(DOWN_BATCH)]
-        # the batch's ug flags, lanes l, l + 64, .. (DOWN_BATCH x 12 of them)
-        nf = DOWN_BATCH * UG_GROUPS
-        specs = []
-        for q in range_constexpr(-(-nf // 64)):
-            f = fx.min(lane + 64 * q, nf - 1)
-            mine = slots[0]
-            for j in range_constexpr(1, DOWN_BATCH):
-                mine = (f // UG_GROUPS == j).select(slots[j], mine)
-            specs.append((c["ugf"], mine * UG_GROUPS + f % UG_GROUPS, 1))
-        c["poll"](specs)
-        firsts, counts, bss = [], [], []
-        for j in range_constexpr(DOWN_BATCH):
-            first = fx.ptr_load(rt["first"] + slots[j])
-            count = fx.ptr_load(rt["first"] + slots[j] + 1) - first
-            # a slot past U repeats the last: its picks are written once
-            firsts.append(first)
-            counts.append(((b0 + WAVES * j) < nu).select(count, fx.Int32(0)))
-        # every slot's B operands, then the next batch's weights: a B load
-        # issued after them waited for them (vmcnt counts in order)
-        for j in range_constexpr(DOWN_BATCH):
-            row, live = tile_row(c, firsts[j], counts[j])
-            bss.append(inter_operands(c, row, live))
-        ops_n = down_loads(c, rgd, nu, fx.min(nb, nu - 1))
-        for j in range_constexpr(DOWN_BATCH):
-            down_tile(c, rgd, ops, j, firsts[j], counts[j], bss[j])
-            if const_expr(s > TG):
-                # past 16 picks: the next tiles against the same weights
-                j0 = fx.Int32(TG)
-                while j0 < counts[j]:
-                    row, live = tile_row(c, firsts[j] + j0, counts[j] - j0)
-                    down_tile(
-                        c,
-                        rgd,
-                        ops,
-                        j,
-                        firsts[j] + j0,
-                        counts[j] - j0,
-                        inter_operands(c, row, live),
-                    )
-                    j0 = j0 + TG
-        b0 = nb
-        ops = ops_n
+        if c["stale"](seen):
+            c["poll"](ug_flag_specs(c, batch_slots(b0, nu)))
+        ops, seen = down_batch(c, rgd, nu, b0, ops)
+        b0 = b0 + WAVES * DOWN_BATCH
     gpu.barrier()
     if tid < (ROWS // 2) * s:
         rp = tid % (ROWS // 2)
@@ -1206,6 +1201,50 @@ def stage_down(c, rgd, nu, ops0):
                     [y0, y1],
                 )
     gpu.barrier()
+
+
+@traced
+def down_batch(c, rgd, nu, b0, ops):
+    """``stage_down``'s batch from slot b0, its ug flags seen: its B operands,
+    then the next batch's flags and its weights, under this one's MFMAs.
+    Returns the next batch's weights and the flags' tags (``Mailbox.peek``)."""
+    s, rt = c["S"], c["rt"]
+    nb = b0 + WAVES * DOWN_BATCH
+    slots = batch_slots(b0, nu)
+    firsts, counts, bss = [], [], []
+    for j in range_constexpr(DOWN_BATCH):
+        first = fx.ptr_load(rt["first"] + slots[j])
+        count = fx.ptr_load(rt["first"] + slots[j] + 1) - first
+        # a slot past U repeats the last: its picks are written once
+        firsts.append(first)
+        counts.append(((b0 + WAVES * j) < nu).select(count, fx.Int32(0)))
+    # every slot's B operands, then the next batch's weights: a B load
+    # issued after them waited for them (vmcnt counts in order)
+    for j in range_constexpr(DOWN_BATCH):
+        row, live = tile_row(c, firsts[j], counts[j])
+        bss.append(inter_operands(c, row, live))
+    seen = c["peek"](ug_flag_specs(c, batch_slots(nb, nu)))
+    # ahead of the weights, or its test waits for them
+    rocdl.sched_barrier(0)
+    ops_n = down_loads(c, rgd, nu, fx.min(nb, nu - 1))
+    for j in range_constexpr(DOWN_BATCH):
+        down_tile(c, rgd, ops, j, firsts[j], counts[j], bss[j])
+        if const_expr(s > TG):
+            # past 16 picks: the next tiles against the same weights
+            j0 = fx.Int32(TG)
+            while j0 < counts[j]:
+                row, live = tile_row(c, firsts[j] + j0, counts[j] - j0)
+                down_tile(
+                    c,
+                    rgd,
+                    ops,
+                    j,
+                    firsts[j] + j0,
+                    counts[j] - j0,
+                    inter_operands(c, row, live),
+                )
+                j0 = j0 + TG
+    return ops_n, seen
 
 
 # ---------------------------------------------------------------- shared down

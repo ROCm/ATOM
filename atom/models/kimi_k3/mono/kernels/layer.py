@@ -382,6 +382,8 @@ def build(key: K2Build):
             "put_bf": mb.put_bf,
             "put_words": mb.put_words,
             "poll": mb.poll,
+            "peek": mb.peek,
+            "stale": mb.stale,
             "queue": queue,
             "red": lds.red.ptr,
             "peer": peer,
