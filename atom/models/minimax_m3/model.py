@@ -342,19 +342,29 @@ def _fused_qkv_chain_supported(attn: nn.Module) -> bool:
     from atom.distributed.ulysses_sp import get_sp_world_size
     from atom.plugin.prepare import is_plugin_mode
 
+    served = mxfp8_qkv_chain_supported(
+        1,
+        attn.num_heads,
+        attn.num_kv_heads,
+        attn.head_dim,
+        attn.rotary_emb.rotary_dim,
+        attn.hidden_size,
+        num_index_heads=attn.num_idx_heads,
+    )
+    # Once per verdict: which head shape the rank asked aiter for, and its answer
+    # (a DP-attention rank's rows are aiter's opt-in, AITER_QKV_CHAIN_TP1).
+    _log_once(
+        f"qkv_chain_heads:{served}",
+        "MiniMax-M3 QKV chain (ATOM_M3_FUSED_QKV_CHAIN): aiter "
+        f"{'serves' if served else 'does not serve'} this rank's head shape "
+        f"(q {attn.num_heads} / kv {attn.num_kv_heads} / index-q "
+        f"{attn.num_idx_heads})",
+    )
     return (
         not is_plugin_mode()
         and get_sp_world_size() == 1
         and attn.idx_head_dim == attn.head_dim
-        and mxfp8_qkv_chain_supported(
-            1,
-            attn.num_heads,
-            attn.num_kv_heads,
-            attn.head_dim,
-            attn.rotary_emb.rotary_dim,
-            attn.hidden_size,
-            num_index_heads=attn.num_idx_heads,
-        )
+        and served
         and isinstance(getattr(attn.attn, "impl", None), SparseMHAPagedAttentionImpl)
         # sp_attention_fp8 (per-token FP8 o_proj input) has no q_scale to carry
         # the activation scales.
