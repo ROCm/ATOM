@@ -5503,3 +5503,480 @@ def test_scheduler_binds_the_cancelling_abort_only_for_such_a_connector(
     engine = Scheduler(MockConfig(num_kvcache_blocks=8, max_model_len=64))
     # Without such a connector the abort path is the class's method, not a wrapper.
     assert ("_finish_rejected_waiting" in vars(engine)) is bool(flag)
+
+
+# --- the deferred in-place unpack (ATOM_STORE_DEFER_UNPACK) ---------------------
+
+
+@pytest.fixture
+def deferred_events(monkeypatch):
+    """torch.cuda.Event over synthetic streams: completes when told to, after
+    ``after`` queries (a GPU that gets there slowly), or on synchronize()."""
+    events = []
+
+    class Event:
+        def __init__(self, **_):
+            self.stream = None
+            self.done = False
+            self.waits = 0
+            self.after = None
+            self.queries = 0
+            events.append(self)
+
+        def record(self, stream):
+            self.stream = stream
+
+        def query(self):
+            self.queries += 1
+            if self.after is not None and self.queries >= self.after:
+                self.done = True
+            return self.done
+
+        def synchronize(self):
+            self.waits += 1
+            self.done = True
+
+    monkeypatch.setattr(torch.cuda, "Event", Event)
+    return events
+
+
+def _defer(worker, stream):
+    worker._defer_unpack = True
+    worker._model_stream = stream
+
+
+def _unpacks(codec):
+    return [call[1] for call in codec.calls if call[0] == "unpack"]
+
+
+def test_deferred_unpack_reports_without_a_fence_and_holds_its_slots(
+    cluster, make_in_place_worker, deferred_events
+):
+    worker, gpu, codec, stream = make_in_place_worker(save_slots=8, load_slots=8)
+    worker._do_save_req(_save_req(42, 40))
+    codec.calls.clear()
+    _defer(worker, stream)
+    destination = list(range(100, 110))
+    load = _load_req(42, hbm=8, lmc=40, block_ids=destination)
+    synced = stream.synchronized
+    free = worker._pool.free_count("load")
+    worker._do_load_req(load)
+
+    assert gpu.calls == []
+    assert _unpacks(codec) == [[102, 103, 104, 105], [106, 107, 108, 109]]
+    # No host fence: each window records one event on the forward's stream.
+    assert stream.synchronized == synced
+    assert [event.stream for event in deferred_events] == [stream, stream]
+    assert all(event.waits == 0 for event in deferred_events)
+    # Reported done while the slots still wait for their events.
+    output = worker.get_finished()
+    assert output.finished_loading == {load.load_operation}
+    assert output.failed_loading == set()
+    assert worker._pool.free_count("load") == free - 4
+    for chunk in range(1, 5):
+        for half in range(2):
+            source = 2 * chunk + half
+            assert codec.kv[destination[source]] == _page_pattern(source)
+    # An unfinished event keeps its slots; a finished one returns them.
+    deferred_events[0].done = True
+    worker._reap_deferred()
+    assert worker._pool.free_count("load") == free - 2
+    deferred_events[1].done = True
+    worker._reap_deferred()
+    assert worker._pool.free_count("load") == free
+    assert not worker._deferred
+    assert worker._unpack_stats.windows == 2
+    assert worker._unpack_stats.fence_ms == 0.0
+
+
+def test_deferred_unpack_writes_what_the_fenced_unpack_writes(
+    cluster, make_in_place_worker, deferred_events
+):
+    kv = []
+    for defer in (False, True):
+        worker, _gpu, codec, stream = make_in_place_worker(save_slots=8, load_slots=8)
+        worker._do_save_req(_save_req(7, 40))
+        if defer:
+            _defer(worker, stream)
+        destination = list(range(200, 210))
+        worker._do_load_req(_load_req(7, hbm=8, lmc=40, block_ids=destination))
+        assert worker.get_finished().failed_loading == set()
+        kv.append({block: codec.kv[block] for block in destination[2:]})
+    assert kv[0] == kv[1]
+
+
+def _fill_load_region(worker, stream, monkeypatch, req_id=1):
+    """Four one-chunk windows deferred into a four-slot load region (the
+    share check off), none of them finished: the region is full."""
+    monkeypatch.setattr(store_worker_mod, "_DEFER_UNPACK_MAX_FRAC", 1.0)
+    worker._do_save_req(_save_req(req_id, 40))
+    _defer(worker, stream)
+    first = _load_req(req_id, hbm=8, lmc=40, block_ids=list(range(100, 110)))
+    worker._do_load_req(first)
+    assert worker._pool.free_count("load") == 0
+    assert len(worker._deferred) == 4
+    return first
+
+
+def test_deferred_windows_keep_to_their_share_of_the_load_region(
+    cluster, make_in_place_worker, deferred_events
+):
+    worker, _gpu, codec, stream = make_in_place_worker(save_slots=8, load_slots=4)
+    worker._do_save_req(_save_req(1, 40))
+    worker._do_save_req(_save_req(2, 16))
+    _defer(worker, stream)
+    synced = stream.synchronized
+    first = _load_req(1, hbm=8, lmc=40, block_ids=list(range(100, 110)))
+    worker._do_load_req(first)
+    # One chunk per window: three of four slots may stay deferred (0.75), the
+    # fourth window is unpacked with a fence and its slot is free again.
+    assert len(worker._deferred) == 3 and len(deferred_events) == 3
+    assert stream.synchronized == synced + 1
+    assert worker._unpack_stats.over_cap == 1
+    assert worker._pool.free_count("load") == 1
+    for source in range(2, 10):
+        assert codec.kv[100 + source] == _page_pattern(source)
+    # The GPU has run none of them: the next load still never waits for one.
+    second = _load_req(2, hbm=8, lmc=16, block_ids=list(range(300, 304)))
+    worker._do_load_req(second)
+    assert all(event.waits == 0 and not event.done for event in deferred_events)
+    assert worker._unpack_stats.reap_waits == 0
+    assert worker._unpack_stats.over_cap == 2
+    output = worker.get_finished()
+    assert output.finished_loading == {first.load_operation, second.load_operation}
+    assert output.failed_loading == set()
+    for event in deferred_events:
+        event.done = True
+    worker._reap_deferred()
+    assert worker._pool.free_count("load") == 4
+
+
+def test_a_full_load_region_takes_any_finished_window_not_the_oldest(
+    cluster, make_in_place_worker, deferred_events, monkeypatch
+):
+    worker, _gpu, _codec, stream = make_in_place_worker(save_slots=8, load_slots=4)
+    first = _fill_load_region(worker, stream, monkeypatch)
+    worker._do_save_req(_save_req(2, 16))
+    # The third window finished, the oldest never does.
+    deferred_events[2].done = True
+    second = _load_req(2, hbm=8, lmc=16, block_ids=list(range(300, 304)))
+    worker._do_load_req(second)
+    assert all(event.waits == 0 for event in deferred_events)
+    assert worker._unpack_stats.reap_waits == 0
+    # It went in the finished window's slot, still deferred.
+    assert [entry.slots[0].index for entry in worker._deferred] == [0, 1, 3, 2]
+    output = worker.get_finished()
+    assert output.finished_loading == {first.load_operation, second.load_operation}
+
+
+def test_a_load_polls_slow_events_instead_of_blocking_on_the_oldest(
+    cluster, make_in_place_worker, deferred_events, monkeypatch
+):
+    """The starvation of the c384 run: every load slot held by deferred
+    windows the GPU has not reached. The load waits, but on no one event: it
+    takes the first window that finishes, here the second (out of order)."""
+    monkeypatch.setattr(store_worker_mod, "_DEFER_UNPACK_POLL_S", 0.001)
+    worker, _gpu, _codec, stream = make_in_place_worker(save_slots=8, load_slots=4)
+    first = _fill_load_region(worker, stream, monkeypatch)
+    worker._do_save_req(_save_req(2, 16))
+    queried = deferred_events[1].queries
+    deferred_events[1].after = queried + 4  # the GPU gets there a few polls on
+    second = _load_req(2, hbm=8, lmc=16, block_ids=list(range(300, 304)))
+    worker._do_load_req(second)
+    assert all(event.waits == 0 for event in deferred_events)
+    assert not deferred_events[0].done
+    assert deferred_events[1].done
+    stats = worker._unpack_stats
+    assert stats.reap_waits == 1 and stats.reap_wait_ms > 0
+    output = worker.get_finished()
+    assert output.finished_loading == {first.load_operation, second.load_operation}
+
+
+def test_a_waiting_load_reaps_windows_no_other_load_reaps(
+    cluster, make_in_place_worker, deferred_events, monkeypatch
+):
+    """Before, a thread past its check slept in ``pool.acquire`` until some
+    other load reaped; with none coming, finished windows held its slots."""
+    worker, _gpu, _codec, stream = make_in_place_worker(save_slots=8, load_slots=4)
+    _fill_load_region(worker, stream, monkeypatch)
+    got = []
+    waiter = threading.Thread(
+        target=lambda: got.append(worker._acquire_load_slots(worker._pool, 2))
+    )
+    waiter.start()
+    time.sleep(0.02)
+    assert not got  # all four slots still unfinished
+    deferred_events[0].done = deferred_events[1].done = True
+    waiter.join(timeout=5)
+    assert not waiter.is_alive()
+    assert [slot.index for slot in got[0]] == [0, 1]
+    assert all(event.waits == 0 for event in deferred_events)
+    worker._pool.release(got[0])
+
+
+def test_a_load_holds_out_for_a_run_of_slots_then_takes_scattered_ones(
+    cluster, make_in_place_worker, deferred_events, monkeypatch
+):
+    worker, _gpu, _codec, stream = make_in_place_worker(save_slots=8, load_slots=4)
+    _fill_load_region(worker, stream, monkeypatch)
+    pool = worker._pool
+    deferred_events[0].done = deferred_events[2].done = True
+    # A run appears while it holds out: it takes the run.
+    monkeypatch.setattr(store_worker_mod, "_DEFER_UNPACK_RUN_WAIT_S", 5.0)
+    timer = threading.Timer(0.02, lambda: setattr(deferred_events[1], "done", True))
+    timer.start()
+    slots = worker._acquire_load_slots(pool, 2)
+    timer.join()
+    assert [slot.index for slot in slots] == [0, 1]
+    assert pool.contiguous_view(slots) is not None
+    pool.release(slots)
+    # None appears: past the hold-out it takes scattered slots.
+    other, _gpu, _codec, other_stream = make_in_place_worker(save_slots=8, load_slots=4)
+    base = len(deferred_events)
+    _fill_load_region(other, other_stream, monkeypatch)
+    events = deferred_events[base:]
+    events[0].done = events[2].done = True
+    monkeypatch.setattr(store_worker_mod, "_DEFER_UNPACK_RUN_WAIT_S", 0.01)
+    slots = other._acquire_load_slots(other._pool, 2)
+    assert [slot.index for slot in slots] == [0, 2]
+    assert other._pool.contiguous_view(slots) is None
+    assert other._unpack_stats.reap_waits == 1
+    assert other._unpack_stats.reap_wait_ms >= 5
+    other._pool.release(slots)
+
+
+def test_a_fenced_window_waits_for_a_deferred_unpack_into_its_blocks(
+    cluster, make_in_place_worker, deferred_events, monkeypatch
+):
+    """A block freed while its deferred unpack is still queued and handed to
+    another request: the fenced copy into it is not ordered after that
+    unpack on the forward's stream, so it waits for that one window."""
+    worker, _gpu, codec, stream = make_in_place_worker(save_slots=8, load_slots=8)
+    monkeypatch.setattr(store_worker_mod, "_DEFER_UNPACK_MAX_FRAC", 1.0)
+    worker._do_save_req(_save_req(1, 40))
+    worker._do_save_req(_save_req(2, 40))
+    _defer(worker, stream)
+    worker._do_load_req(_load_req(1, hbm=8, lmc=40, block_ids=list(range(100, 110))))
+    assert [sorted(entry.blocks) for entry in worker._deferred] == [
+        [102, 103, 104, 105],
+        [106, 107, 108, 109],
+    ]
+    monkeypatch.setattr(store_worker_mod, "_DEFER_UNPACK_MAX_FRAC", 0.0)
+    # Blocks 106..109 handed out again (the first request aborted).
+    reused = [200, 201, 202, 203, 204, 205, 106, 107, 108, 109]
+    worker._do_load_req(_load_req(2, hbm=8, lmc=40, block_ids=reused))
+    assert [event.waits for event in deferred_events] == [0, 1]
+    assert worker._unpack_stats.over_cap == 2
+    for source in range(2, 10):
+        assert codec.kv[reused[source]] == _page_pattern(source)
+
+
+def test_try_acquire_and_wait_for_release(cluster):
+    pool = TransferSlotPool(
+        device="cpu",
+        chunk_bytes=SLOT,
+        save_bytes=SLOT,
+        load_bytes=4 * SLOT,
+        client=_client(),
+    )
+    held = pool.try_acquire("load", 4)
+    assert [slot.index for slot in held] == [0, 1, 2, 3]
+    assert pool.try_acquire("load", 1) is None
+    pool.release([held[0], held[2]])
+    assert pool.try_acquire("load", 2, run_only=True) is None
+    scattered = pool.try_acquire("load", 2)
+    assert [slot.index for slot in scattered] == [0, 2]
+    pool.release(scattered)
+    assert pool.wait_for_release(0.01) is False
+    releaser = threading.Timer(0.02, lambda: pool.release([held[1]]))
+    releaser.start()
+    assert pool.wait_for_release(5.0) is True
+    releaser.join()
+    run = pool.try_acquire("load", 2, run_only=True)
+    assert [slot.index for slot in run] == [0, 1]
+    pool.release(run + [held[3]])
+    assert pool.free_count("load") == 4
+    with pytest.raises(ValueError):
+        pool.try_acquire("load", 5)
+    pool.close()
+
+
+def test_a_forward_on_another_stream_waits_for_deferred_unpacks(
+    cluster, make_in_place_worker, deferred_events
+):
+    worker, _gpu, _codec, stream = make_in_place_worker(save_slots=8, load_slots=8)
+    worker._do_save_req(_save_req(3, 40))
+    _defer(worker, stream)
+    worker._do_load_req(_load_req(3, hbm=8, lmc=40, block_ids=list(range(100, 110))))
+    pending = list(deferred_events)
+    deferred_events[0].done = True
+    worker._reap_deferred()
+    other = FakeStream()
+    worker.set_forward_stream(other)
+    # Only the one still in flight: the settled one already ran.
+    assert other.waited == pending[1:]
+    assert worker._model_stream is other
+    # The same stream again waits for nothing.
+    worker.set_forward_stream(other)
+    assert other.waited == pending[1:]
+
+
+def test_the_fenced_unpack_ignores_a_stream_switch(cluster, make_in_place_worker):
+    worker, _gpu, _codec, stream = make_in_place_worker()
+    worker._model_stream = stream
+    other = FakeStream()
+    worker.set_forward_stream(other)
+    assert other.waited == [] and worker._model_stream is other
+
+
+def test_close_settles_deferred_unpacks(cluster, make_in_place_worker, deferred_events):
+    worker, _gpu, _codec, stream = make_in_place_worker(save_slots=8, load_slots=8)
+    worker._do_save_req(_save_req(4, 40))
+    _defer(worker, stream)
+    worker._do_load_req(_load_req(4, hbm=8, lmc=40, block_ids=list(range(100, 110))))
+    pool = worker._pool
+    assert pool.free_count("load") == 4
+    worker._drain_deferred()
+    assert all(event.waits == 1 for event in deferred_events)
+    assert pool.free_count("load") == 8
+    assert not worker._deferred
+
+
+class FakePinnedCodec(FakeInPlaceCodec):
+    supports_pinned_id_upload = True
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.pinned: list = []
+
+    def prepare_block_id_groups(self, groups, *, device, stream, pinned_upload=False):
+        self.pinned.append(pinned_upload)
+        return super().prepare_block_id_groups(groups, device=device, stream=stream)
+
+
+def test_deferred_unpack_uploads_block_ids_from_pinned_memory(
+    cluster, make_in_place_worker, deferred_events
+):
+    codec = FakePinnedCodec()
+    worker, _gpu, codec, stream = make_in_place_worker(codec=codec)
+    worker._do_save_req(_save_req(5, 40))
+    codec.pinned.clear()
+    worker._do_load_req(_load_req(5, hbm=8, lmc=40, block_ids=list(range(100, 110))))
+    assert codec.pinned == [False, False]  # the fenced path is unchanged
+    _defer(worker, stream)
+    worker._do_save_req(_save_req(6, 40))
+    codec.pinned.clear()
+    worker._do_load_req(_load_req(6, hbm=8, lmc=40, block_ids=list(range(300, 310))))
+    assert codec.pinned == [True, True]
+
+
+def test_a_deferred_unpack_that_raises_holds_nothing(
+    cluster, make_in_place_worker, deferred_events, monkeypatch
+):
+    worker, _gpu, codec, stream = make_in_place_worker(save_slots=8, load_slots=8)
+    worker._do_save_req(_save_req(8, 40))
+    _defer(worker, stream)
+    fences = []
+    monkeypatch.setattr(store_worker_mod, "_synchronize", fences.append)
+
+    def boom(*_, **__):
+        raise RuntimeError("launch failed")
+
+    monkeypatch.setattr(codec, "chunk_major_device_buffer_to_gpu_prepared", boom)
+    with pytest.raises(RuntimeError, match="launch failed"):
+        worker._do_load_req(
+            _load_req(8, hbm=8, lmc=40, block_ids=list(range(100, 110)))
+        )
+    assert not worker._deferred
+    assert fences  # the slots went back only after a device fence
+    assert worker._pool.free_count("load") == 8
+
+
+def test_the_fenced_unpack_counts_its_wait_with_offload_profile(
+    cluster, make_in_place_worker, monkeypatch
+):
+    worker, _gpu, _codec, _stream = make_in_place_worker(save_slots=8, load_slots=8)
+    monkeypatch.setattr(worker, "_profile_enabled", lambda: True)
+    worker._do_save_req(_save_req(9, 40))
+    worker._do_load_req(_load_req(9, hbm=8, lmc=40, block_ids=list(range(100, 110))))
+    stats = worker._unpack_stats
+    assert stats.windows == 2 and stats.chunks == 4
+    assert stats.bytes == 4 * PAGE_CHUNK_BYTES
+    assert stats.gpu_n == 0  # synthetic streams are never timed
+
+
+def test_flag_off_fenced_unpack_keeps_no_stats_and_records_no_event(
+    cluster, make_in_place_worker, monkeypatch
+):
+    """Without OFFLOAD_PROFILE and the deferred unpack, the fenced unpack is
+    the one before [UNPACK-PROF]: no timing event, no extra synchronize."""
+    worker, _gpu, _codec, stream = make_in_place_worker(save_slots=8, load_slots=8)
+    worker._defer_unpack = False  # whatever the environment says
+    monkeypatch.setattr(worker, "_profile_enabled", lambda: False)
+    # Every window would be sampled if the stats were kept.
+    monkeypatch.setattr(store_worker_mod, "_UNPACK_GPU_TIMING_EVERY", 1)
+    monkeypatch.setattr(store_worker_mod, "_timeable", lambda stream: True)
+    events = []
+    monkeypatch.setattr(
+        torch.cuda, "Event", lambda **kw: events.append(kw) or pytest.fail("event")
+    )
+    worker._do_save_req(_save_req(10, 40))
+    synced = stream.synchronized
+    worker._do_load_req(_load_req(10, hbm=8, lmc=40, block_ids=list(range(100, 110))))
+    assert worker.get_finished().failed_loading == set()
+    assert events == []
+    assert worker._unpack_stats.windows == 0
+    assert stream.synchronized == synced + 2  # one fence per window, as before
+
+
+def test_store_copy_knobs_default_off(monkeypatch):
+    from atom.utils import envs
+
+    for name in (
+        "ATOM_STORE_DEFER_UNPACK",
+        "ATOM_STORE_DEFER_UNPACK_MAX_FRAC",
+        "ATOM_STORE_DEFER_UNPACK_RUN_WAIT_MS",
+        "ATOM_STORE_UNPACK_GPU_TIMING_EVERY",
+        "ATOM_STORE_SIDE_STREAM_COPY",
+    ):
+        monkeypatch.delenv(name, raising=False)
+    assert envs.ATOM_STORE_DEFER_UNPACK is False
+    assert envs.ATOM_STORE_SIDE_STREAM_COPY is False
+    assert envs.ATOM_STORE_DEFER_UNPACK_MAX_FRAC == 0.75
+    assert envs.ATOM_STORE_DEFER_UNPACK_RUN_WAIT_MS == 50.0
+    assert envs.ATOM_STORE_UNPACK_GPU_TIMING_EVERY == 8
+    monkeypatch.setenv("ATOM_STORE_DEFER_UNPACK_MAX_FRAC", "")
+    assert envs.ATOM_STORE_DEFER_UNPACK_MAX_FRAC == 0.75
+    monkeypatch.setenv("ATOM_STORE_DEFER_UNPACK_MAX_FRAC", "3")
+    assert envs.ATOM_STORE_DEFER_UNPACK_MAX_FRAC == 1.0
+    monkeypatch.setenv("ATOM_STORE_DEFER_UNPACK_MAX_FRAC", "-1")
+    with pytest.raises(ValueError, match="ATOM_STORE_DEFER_UNPACK_MAX_FRAC"):
+        _ = envs.ATOM_STORE_DEFER_UNPACK_MAX_FRAC
+
+
+def test_defer_unpack_flag_is_read_per_worker(cluster, monkeypatch):
+    monkeypatch.setenv("ATOM_STORE_DEFER_UNPACK", "1")
+    worker = MooncakeStoreOffloadConnector(_config())
+    try:
+        assert worker._defer_unpack is True
+    finally:
+        worker.close()
+
+
+@pytest.mark.parametrize("side", [False, True])
+def test_side_stream_copy_switch(cluster, monkeypatch, side):
+    if side:
+        monkeypatch.setenv("ATOM_STORE_SIDE_STREAM_COPY", "1")
+    else:
+        monkeypatch.delenv("ATOM_STORE_SIDE_STREAM_COPY", raising=False)
+    worker = MooncakeStoreOffloadConnector(_config())
+    try:
+        stream = FakeStream()
+        worker.set_forward_stream(stream)
+        # Off: the copies stage on the forward's stream, as before.
+        assert worker.STAGES_ON_FORWARD_STREAM is (not side)
+        assert worker._forward_stream is (None if side else stream)
+        # The class default is untouched either way.
+        assert MooncakeStoreOffloadConnector.STAGES_ON_FORWARD_STREAM is True
+    finally:
+        worker.close()

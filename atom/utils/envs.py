@@ -1721,6 +1721,30 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # Opt-in (default off). Mooncake Store only: renew a load's lease keys on
     # the bounded renewal executor instead of blocking the scheduler thread.
     "ATOM_STORE_ASYNC_RENEW": lambda: _flag_env("ATOM_STORE_ASYNC_RENEW"),
+    # Opt-in (default off). Mooncake Store only: a load's in-place unpacks are
+    # enqueued on the forward's stream without a host fence; their slots come
+    # back once each window's event completed.
+    "ATOM_STORE_DEFER_UNPACK": lambda: _flag_env("ATOM_STORE_DEFER_UNPACK"),
+    # With it: the share (0-1) of the usable load region deferred windows may
+    # hold; a window past it is unpacked with a fence.
+    "ATOM_STORE_DEFER_UNPACK_MAX_FRAC": lambda: min(
+        1.0,
+        _finite_float_env("ATOM_STORE_DEFER_UNPACK_MAX_FRAC", 0.75, allow_zero=True),
+    ),
+    # With it: ms a load waits for deferred windows to free one run of slots
+    # before it takes scattered ones (the staged, fenced copy).
+    "ATOM_STORE_DEFER_UNPACK_RUN_WAIT_MS": lambda: _finite_float_env(
+        "ATOM_STORE_DEFER_UNPACK_RUN_WAIT_MS", 50.0, allow_zero=True
+    ),
+    # With OFFLOAD_PROFILE or the deferred unpack: time every Nth in-place
+    # unpack kernel with a pair of GPU timing events ([UNPACK-PROF]); 0: none.
+    "ATOM_STORE_UNPACK_GPU_TIMING_EVERY": lambda: _nonnegative_int_env(
+        "ATOM_STORE_UNPACK_GPU_TIMING_EVERY", 8
+    ),
+    # Opt-in (default off), experimental. Mooncake Store only: stage packs and
+    # unpacks on side streams instead of the forward's stream. Risk of an
+    # engine hang with persistent kernels (`STAGES_ON_FORWARD_STREAM`).
+    "ATOM_STORE_SIDE_STREAM_COPY": lambda: _flag_env("ATOM_STORE_SIDE_STREAM_COPY"),
     # Running-plus-queued save bound. None means unset: the connector then
     # derives max(2, 2 * OFFLOAD_COPY_WORKERS) and the scheduler's state tier
     # uses 2. A kv_connector_extra_config "max_pending_saves" takes precedence.
