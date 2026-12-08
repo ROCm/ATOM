@@ -204,3 +204,18 @@ def test_fp8_attention_build_compiles(cache, build):
     key = dataclasses.replace(BUILDS[build][2], tokens=6, tp=4, kv_fp8=True)
     _compile(build, key)
     assert _entries(cache)
+
+
+@pytest.mark.parametrize(
+    "fields, tag",
+    [
+        ({"tp": 8}, {"tp": 8}),
+        ({"tp": 8, "dp_attention": True}, {"dtp": 8}),
+        ({"tp": 1, "ep": 8, "dp_attention": True}, {"dep": 8}),
+        ({"tp": 8, "ep": 8}, {"tep": 8}),
+    ],
+)
+def test_moe_symbol_names_its_parallel_program(fields, tag):
+    """A standalone K2b's symbol tells apart the programs its key does: the MoE
+    TP under DP attention (``dtp``) is not the TP attention's (``tp``)."""
+    assert MoeBuild(tokens=6, **fields).parallel == tag

@@ -221,8 +221,6 @@ def test_gemv_indexes_through_w8_lane_dwords():
         ((1, 8), {"dep": 8}),
         ((8, 8), {"tep": 8}),
         ((1, 1, 8), {"dtp": 8}),
-        ((2, 8), {"tp": 2, "ep": 8}),
-        ((2, 1, 4), {"tp": 2, "dtp": 4}),
     ],
 )
 def test_parallel_tag_names_every_deployment_apart(ranks, tag):

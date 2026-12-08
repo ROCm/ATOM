@@ -60,7 +60,8 @@ def stage_args(c, table) -> None:
     """A stage's start: ``table``'s arguments read here into ``c["args"]``
     (``c["arg_fields"]``), the others kept, off one segment copy. One the
     build fixes (a Python int in ``c["args"]``) has nothing to read: a table
-    names a stage's arguments whichever a build fixes. A view of some rows
+    names a stage's arguments whichever a build fixes; nor has one made from
+    a parameter (no field, ``arg_fields``), which keeps its value. A view of some rows
     (``c["own_rows"]``: an argument -> its bytes a row, from row
     ``c["own_lo"]`` on) moves those it reads as it moved its own."""
     fields = c.get("arg_fields")
@@ -70,7 +71,7 @@ def stage_args(c, table) -> None:
     loaded = {
         n: kernarg_load(segment, *fields[n])
         for n in table
-        if not isinstance(c["args"][n], int)
+        if not isinstance(c["args"][n], int) and n in fields
     }
     rows = c.get("own_rows", {})
     args = dict(c["args"])

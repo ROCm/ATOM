@@ -1310,6 +1310,8 @@ def attn_post_context(
         "poll": mb.poll, "epoch": mb.epoch, "bases": bases, "rank": rank,
         "sym": sym, "peer": peer, "fold": True, "index": False, "aux": False, "tap_plane": -1, "ffn": True,
         "normed_out": False, "normed_gather": False,
+        # the FFN's normed row feeds the experts and the router: its rstd kept
+        "norm_rstd": True,
         "index_fp4": key.index_fp4, "index_mfma": key.index_mfma,
         "index_split": key.index_split,
         "index_prefilter": key.index_prefilter,

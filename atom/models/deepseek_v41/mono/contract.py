@@ -66,27 +66,31 @@ S, P = Space.SCRATCH, Space.PEER
 MODEL = os.environ.get("MODEL", "/mnt/DeepSeek-V4.1-Flash")
 
 
-def seam_regions(part: str, shard: bool, gate: str) -> list[RegionDecl]:
-    """Part ``part``'s seam: the slice's LIN, its squares and the mixes'
-    partials; column-sharded (``attn_pre.shard_seam``), LIN and its squares
-    into every rank's gathered copy, and the gate blocks' sums of the partials
-    into every rank's ``gate`` region (seam A's PMIXG, seam F's PMIXGF)."""
+def seam_regions(
+    part: str, shard: bool, gate: str, norm_rstd: bool = True
+) -> list[RegionDecl]:
+    """Part ``part``'s seam: the slice's LIN, its squares (where its norm
+    takes the rstd, ``AttnPreBuild.norm_rstd``) and the mixes' partials;
+    column-sharded (``attn_pre.shard_seam``), LIN and its squares into every
+    rank's gathered copy, and the gate blocks' sums of the partials into
+    every rank's ``gate`` region (seam A's PMIXG, seam F's PMIXGF)."""
     slice_ = f"{part}.slice"
     regions = [RegionDecl("pmix", S, slice_)]
     if shard:
-        return regions + [
+        regions += [
             RegionDecl("ling", P, slice_),
-            RegionDecl("lssqg", P, slice_),
             RegionDecl(gate, P, f"{part}.gate_block"),
         ]
-    return regions + [RegionDecl("lin", S, slice_), RegionDecl("lssq", S, slice_)]
+        return regions + ([RegionDecl("lssqg", P, slice_)] if norm_rstd else [])
+    regions += [RegionDecl("lin", S, slice_)]
+    return regions + ([RegionDecl("lssq", S, slice_)] if norm_rstd else [])
 
 
 def k1_regions(key: k1.AttnPreBuild) -> list[RegionDecl]:
     """K1's: stages slice, gate, norm, wqkv_a, qkv, wq_b, then (a selecting
     layer's plain norm) index_w, index_quant."""
     regions = [
-        *seam_regions("k1", key.shard, "pmixg"),
+        *seam_regions("k1", key.shard, "pmixg", key.norm_rstd),
         RegionDecl("x8", S, "k1.norm"),
         RegionDecl("x8s", S, "k1.norm"),
         RegionDecl("qkv", S, "k1.wqkv_a"),

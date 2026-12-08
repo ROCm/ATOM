@@ -158,7 +158,7 @@ from atom.mono.device.ranks import group_view, sum_partials
 from atom.mono.device.select import KEY_LEAST, f32_key
 from atom.mono.device.stamps import stamp, stamp_begin, stamp_flush
 from atom.mono.device.sync import Quad, preg, publish, shift
-from atom.mono.plan.build_key import key_tuple, parallel_tag
+from atom.mono.plan.build_key import key_tuple
 from atom.mono.plan.execution import (
     BLOCKS,
     LDS_BYTES,
@@ -3362,7 +3362,7 @@ def build_moe(key: MoeBuild):
 
     name = kernel_symbol(
         "v41_moe", s=s, e=rs.experts, k=rs.topk, tl=int(timeline),
-        **parallel_tag(key.tp, key.ep),
+        **key.parallel,
     )  # fmt: skip
 
     @flyc.kernel(name=name, known_block_size=[THREADS, 1, 1])

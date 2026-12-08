@@ -93,18 +93,18 @@ def parallel_tag(tp: int, ep: int = 1, moe_tp: int = 1) -> dict:
     """The parallel strategy a kernel's code is built for, one ``kernel_symbol``
     parameter: the attention's TP or DP, then the MoE's TP or EP -- ``tp8``
     (TP attention, the MoE TP over the same ranks), ``dep8`` (DP attention,
-    EP), ``tep8`` (TP attention, EP), ``dtp8`` (DP attention, the MoE TP over
-    the DP ranks); none on one rank. Attention TP over fewer ranks than the
-    MoE's gives both counts (``tp2_ep8``, ``tp2_dtp4``). A kernel without a
-    MoE gives its TP alone; one whose code depends on a rank count alone (the
-    step begin, the LM head, the DSA indexer's local step) keeps that count's
-    own parameter."""
+    EP), ``tep8`` (TP attention, EP over the same ranks), ``dtp8`` (DP
+    attention, the MoE TP over the DP ranks); none on one rank. DP attention
+    is TP 1 attention (``deployment.common_refusals``): no attention TP spans
+    fewer ranks than the MoE's. A kernel without a MoE gives its TP alone; one
+    whose code depends on a rank count alone (the step begin, the LM head, the
+    DSA indexer's local step) keeps that count's own parameter."""
     if ep > 1:
-        if tp == 1:
-            return {"dep": ep}
-        return {"tep": ep} if tp == ep else {"tp": tp, "ep": ep}
+        assert tp in (1, ep), f"attention TP {tp} under EP {ep}"
+        return {"dep": ep} if tp == 1 else {"tep": ep}
     if moe_tp > 1:
-        return {"dtp": moe_tp} if tp == 1 else {"tp": tp, "dtp": moe_tp}
+        assert tp == 1, f"attention TP {tp} under DP attention"
+        return {"dtp": moe_tp}
     return {"tp": tp} if tp > 1 else {}
 
 

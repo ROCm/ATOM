@@ -47,26 +47,45 @@ def mods():
         )
 
 
-def _plan(m, deploy: dict, draft: bool):
-    """The CI deployment's target (or DSpark draft) plan over the fixture."""
-    d = m.bp.Deploy(
+MAX_MODEL_LEN = 1 << 20
+
+
+def _deploy(m, deploy: dict):
+    """The CI deployment over the fixture."""
+    return m.bp.Deploy(
         kv_fp8=True, index_fp4=True, index_layout=m.fp4_mfma,
-        max_model_len=1 << 20, aux_ids=tuple(m.config.dspark_target_layer_ids),
+        max_model_len=MAX_MODEL_LEN,
+        aux_ids=tuple(m.config.dspark_target_layer_ids),
         num_speculative_tokens=m.config.dspark_block_size, **deploy,
     )  # fmt: skip
+
+
+def _plan(m, deploy: dict, draft: bool):
+    """The deployment's target (or DSpark draft) plan."""
     of = m.bp.of_draft_config if draft else m.bp.of_target_config
-    return of(m.config, d).with_scratch_placed()
+    return of(m.config, _deploy(m, deploy)).with_scratch_placed()
+
+
+def _geometry(m, deploy: dict):
+    """The pool the engine lays out for the deployment
+    (``build_v41_pool_geometry``, the pool's one authority), not the plan's
+    view of it."""
+    d = _deploy(m, deploy)
+    return m.bp.build_v41_pool_geometry(
+        m.config, d.block_size, kv_dtype="fp8",
+        speculative_tokens=d.num_speculative_tokens, index_fp4=True,
+        index_layout=d.index_layout,
+    )  # fmt: skip
 
 
 def _tensor(*shape):
     return torch.zeros(shape or (1,), dtype=torch.int32)
 
 
-def _selection_args(m, plan, shape, build):
-    """The runner's ``_selection_args`` for layer ``shape`` (its layer kernel
-    ``build``), on stand-ins: the step's tables as wide as the plan's, the
-    index blocks a PAGE as the build's."""
-    per_page = build.index_page_rows // m.ip.BLOCK_ROWS
+def _selection_args(m, geometry, shape):
+    """The runner's ``_selection_args`` for layer ``shape``, on stand-ins: the
+    engine's pool and a step's PAGE tables a column a PAGE of the context
+    (the attention builder's ``block_table_cols``)."""
     units = SimpleNamespace(layout=m.fp4_mfma, values=_tensor(), scales=_tensor())
     me = SimpleNamespace(
         no_selection=_tensor(), ilog=_tensor(), ibmax=_tensor(),
@@ -77,13 +96,9 @@ def _selection_args(m, plan, shape, build):
         _selection_bound=lambda spec, step: _tensor(),
         candidate_table=[_tensor(4, m.ip.TOPK_BLOCKS)],
     )  # fmt: skip
-    cache = SimpleNamespace(
-        geometry=SimpleNamespace(index_blocks_per_page=lambda ratio: per_page),
-        index_units=defaultdict(lambda: units),
-    )
-    step = SimpleNamespace(
-        block_tables=_tensor(4, plan.table_cols), batch_ids=_tensor(4)
-    )
+    cache = SimpleNamespace(geometry=geometry, index_units=defaultdict(lambda: units))
+    cols = -(-MAX_MODEL_LEN // geometry.block_size)
+    step = SimpleNamespace(block_tables=_tensor(4, cols), batch_ids=_tensor(4))
     kind = shape.index_kind
     spec = SimpleNamespace(
         layer_id=shape.layer_id, ratio=shape.ratio, kv_owner=shape.layer_id,
@@ -98,6 +113,7 @@ def _cases(m):
     """(deployment, draft, width, layer shape, its layer kernel build) of every
     selecting layer the plans fuse."""
     for name, deploy in DEPLOYS.items():
+        geometry = _geometry(m, deploy)
         for draft in (False, True):
             plan = _plan(m, deploy, draft)
             for s in WIDTHS:
@@ -109,20 +125,21 @@ def _cases(m):
                     if not shape.index_kind or not plan.fuses(s, shape, key):
                         continue
                     build = plan.layer_build(s, key, shape, post=post)
-                    yield name, draft, s, plan, shape, build
+                    yield name, draft, s, geometry, shape, build
 
 
 def test_every_fixed_index_argument_is_the_launchs(mods):
     kinds = set()
-    for name, draft, s, plan, shape, build in _cases(mods):
+    for name, draft, s, geometry, shape, build in _cases(mods):
         fixed = mods.kl.index_constants(build)
-        # the runner's ``_layer_args``: the selection's, then what the build
-        # never reads
-        args = _selection_args(mods, plan, shape, build)
+        # the runner's ``_layer_args``: the selection's, the attention's PAGE
+        # rows (``_attn_post_args``), then what the build never reads
+        args = _selection_args(mods, geometry, shape)
+        args["rows_per_page"] = geometry.rows_per_page(shape.ratio or 1)
         args.update(mods.kl.unread_index_args(build))
-        got = {n: args[n] for n in fixed if n in args}
-        want = {n: fixed[n] for n in got}
-        assert got == want, (name, draft, s, shape.layer_id, build.index_kind)
+        # every argument the build fixes, none left out of the comparison
+        got = {n: args[n] for n in fixed}
+        assert got == fixed, (name, draft, s, shape.layer_id, build.index_kind)
         kinds.add((name, build.index_kind))
     # every deployment's selecting kinds were checked
     for name in DEPLOYS:

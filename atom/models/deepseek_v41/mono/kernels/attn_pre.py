@@ -34,7 +34,10 @@ compressor (``normed_out``).
 Every elementwise step follows the original seam's rounding (aiter's
 ``mhc_fused_post_pre_delayed_rmsnorm``, then ATOM's ``quantize_fp8``); the mix
 projection and the sums of squares, split-K reductions, differ only in their
-split and order.
+split and order. One step is deferred: where the normed row feeds wqkv_a
+alone (``AttnPreBuild.norm_rstd``), x is quantized without the row's rstd,
+which q_norm and kv_norm take out of both latents as they normalize them --
+the same at every width, so a token's x8 does not depend on its step.
 """
 
 import functools
@@ -377,14 +380,22 @@ class AttnPreBuild:
     embed_in: bool = False
 
     @property
+    def norm_rstd(self) -> bool:
+        """The seam's norm multiplies the row's rstd: only where its normed
+        row feeds the indexer and the compressor, whose projections no norm
+        follows. Elsewhere it feeds wqkv_a alone, whose q and kv latents
+        q_norm and kv_norm normalize, taking the row's scale out: x is
+        bf16(bf16(LIN) w), and no slice pushes the squares (LSSQ)."""
+        return self.feeds_index
+
+    @property
     def slice_x8(self) -> bool:
         """An ordinary sharded layer (it folds, feeds no indexer, takes no
-        embedding): seam A's slices hand wqkv_a its x themselves, as TK's QKV
-        takes it -- bf16(bf16(LIN) w) without the attention rstd (q_norm and
-        kv_norm cancel the row's scale), MXFP8 over a slice's 32 columns, each
-        word to its destination rank's X8G with its code in its tag
-        (``slice_direct_pair``, ``load_slice_x8``). No norm stage, no LIN /
-        LSSQ pushes, no X8 flag: wqkv_a waits on the words themselves.
+        embedding): seam A's slices hand wqkv_a its x themselves -- the
+        norm's x without the rstd (``norm_rstd``), MXFP8 over a slice's 32
+        columns, each word to its destination rank's X8G with its code in
+        its tag (``slice_direct_pair``, ``load_slice_x8``). No norm stage, no
+        LIN pushes, no X8 flag: wqkv_a waits on the words themselves.
         At most ``SLICE_X8_MAX_TOKENS`` rows, ``load_slice_x8`` polling them
         ``SLICE_X8_POLL_ROWS`` at a time."""
         return (
@@ -620,11 +631,12 @@ def slice_input(c, task, idx):
                 acc = acc + ld_f32(a["pre_in"], t * HC + h) * rb
             outs.append(acc)
         put_out(c, "put_bf", "lin", t * HIDDEN + c0 + cc, outs)
-        # the squares of the bf16 values put, summed over the token's 16 lanes
-        ys = [bf16_round(v) for v in outs]
-        sq = butterfly(ys[0] * ys[0] + ys[1] * ys[1], (1, 2, 4, 8))
-        if idx % (COLS // 2) == 0:
-            put_out(c, "put", "lssq", t * SLICES + task, sq)
+        if const_expr(c["norm_rstd"]):
+            # the squares of the bf16 values put, summed over the token's 16 lanes
+            ys = [bf16_round(v) for v in outs]
+            sq = butterfly(ys[0] * ys[0] + ys[1] * ys[1], (1, 2, 4, 8))
+            if idx % (COLS // 2) == 0:
+                put_out(c, "put", "lssq", t * SLICES + task, sq)
         if const_expr(c["aux"]):
             # the drafter's tap: torch mean over the bf16 streams (sum in order, / 4)
             taps = []
@@ -727,6 +739,7 @@ def slice_direct_pair(c, task, q, got, wn0=None):
     # read here, not in the region below: a method call on ``c`` there would
     # make the rewriter carry ``c`` as the if's state
     slice_x8 = c.get("slice_x8", False)
+    norm_rstd = c["norm_rstd"]
     # (run kernel) a row's two pend values: past the run's first iteration
     # its previous iteration's MoE output (``layer_run.pend_of``)
     pend_of = c.get("pend_of")
@@ -769,9 +782,10 @@ def slice_direct_pair(c, task, q, got, wn0=None):
                 acc = acc + from_lane(pre[h % own] * new[h % own][d], h // own)
             outs.append(acc)
         ys = [bf16_round(v) for v in outs]
-        sq = butterfly(
-            ys[0] * ys[0] + ys[1] * ys[1], tuple(split * k for k in (1, 2, 4, 8))
-        )
+        if const_expr(norm_rstd):
+            sq = butterfly(
+                ys[0] * ys[0] + ys[1] * ys[1], tuple(split * k for k in (1, 2, 4, 8))
+            )
         taps = []
         if const_expr(c["aux"]):
             for d in range_constexpr(2):
@@ -818,7 +832,7 @@ def slice_direct_pair(c, task, q, got, wn0=None):
                 bo.buffer_store(
                     taps[d].to(fx.BFloat16), rsrc(a["aux"]), t * HIDDEN + col + d
                 )
-        if const_expr(not slice_x8):  # noqa: SIM102
+        if const_expr(norm_rstd):  # noqa: SIM102
             if q % (COLS // 2 * split) == 0:
                 put_out(c, "put", "lssq", t * SLICES + task, sq)
 
@@ -1250,7 +1264,8 @@ def lin_rstd(lane, got):
 
 @traced
 def stage_norm(c, t):
-    """The seam's RMSNorm (rstd ``lin_rstd``, bf16((x rstd) w); 256
+    """The seam's RMSNorm (rstd ``lin_rstd``, bf16((x rstd) w); bf16(x w)
+    where the rstd is deferred, ``AttnPreBuild.norm_rstd``; 256
     threads, 3 chunks of 8 at 8 t + 2048 c), then ATOM's quantize_fp8 of the bf16
     row (amax floored at AMAX_FLOOR, the ceil code, x / scale) -> x8 words and codes;
     the FFN seam (``ffn``, whose x8 K2b quantizes itself) stores the bf16 row as
@@ -1269,9 +1284,10 @@ def stage_norm(c, t):
     bases = [t * HIDDEN + fx.min(cols[ch], HIDDEN - 8) for ch in range(3)]
     # a chunk's 8 columns: 4 bf16-pair words, two 16-byte polls (two quads: the
     # base a multiple of 8); with the LSSQ partials one poll batch (``POLL_MAX``)
+    norm_rstd = c["norm_rstd"]
     words = c["poll"](
         [(c["lin"], Quad(bases[ch] // 4 + k), 2) for ch in range(3) for k in range(2)]
-        + lssq_specs(c["lssq"], t, lane)
+        + (lssq_specs(c["lssq"], t, lane) if norm_rstd else [])
     )
     xs = []
     for ch in range_constexpr(3):
@@ -1279,11 +1295,15 @@ def stage_norm(c, t):
         for w in words[2 * ch] + words[2 * ch + 1]:
             v += [bf_lo(w), bf_hi(w)]
         xs.append([(cols[ch] < HIDDEN).select(x, fx.Float32(0.0)) for x in v])
-    r = lin_rstd(lane, words[6:])
+    if const_expr(norm_rstd):
+        r = lin_rstd(lane, words[6:])
     rows = []
     for ch in range_constexpr(3):
         col = fx.min(cols[ch], HIDDEN - 8)
-        ys = [bf16_round((xs[ch][j] * r) * wts[ch][j]) for j in range(8)]
+        if const_expr(norm_rstd):
+            ys = [bf16_round((xs[ch][j] * r) * wts[ch][j]) for j in range(8)]
+        else:
+            ys = [bf16_round(xs[ch][j] * wts[ch][j]) for j in range(8)]
         amax = fx.Float32(0.0)
         for y in ys:
             amax = fx.max(amax, abs(y))
@@ -3168,6 +3188,7 @@ def attn_pre_context(
         "fan": {}, "shard_f": False, "dst": None,  # outputs put locally (``put_out``)
         "args": args,
         "fold": key.fold, "index": key.feeds_index, "aux": key.aux, "ffn": False,
+        "norm_rstd": key.norm_rstd,
         "normed_out": key.normed_out,
         "normed_gather": key.normed_out and key.tok_par,
         "tap_plane": key.tap_plane, "embed_in": key.embed_in,

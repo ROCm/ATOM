@@ -486,7 +486,7 @@ class V41MonoDecodeRunner:
             if block.attn.indexer is None or spec.candidate_source is not None:
                 continue
             per_page = geometry.index_blocks_per_page(spec.ratio)
-            if per_page & (per_page - 1):
+            if per_page < 1 or per_page & (per_page - 1):
                 return f"{per_page} FP4 index blocks a page at ratio {spec.ratio}"
         return None
 
@@ -846,6 +846,13 @@ class V41MonoDecodeRunner:
         cache, step = metadata.cache, metadata.step
         if cache.packed:
             raise MonoUnsupported("packed KV cache")
+        if step.block_tables.stride() != (self.plan.table_cols, 1):
+            # the builds fix the PAGE tables' row stride (``table_columns``:
+            # the FULL FP4 layers' table walk, the compressor's)
+            raise ValueError(
+                f"V4.1 Mono PAGE tables {tuple(step.block_tables.stride())},"
+                f" the builds fix ({self.plan.table_cols}, 1)"
+            )
         rows = input_ids.numel()
         self._use_rows(rows)
         launchers = self.kernels[rows]
@@ -1280,7 +1287,11 @@ class V41MonoDecodeRunner:
         if build.index_kind:
             fixed = kl.index_constants(build)
             got = {name: args[name] for name in fixed}
-            assert got == fixed, (layer_id, got, fixed)
+            if got != fixed:
+                raise ValueError(
+                    f"V4.1 Mono layer {layer_id}: index arguments {got}, the"
+                    f" build fixes {fixed}"
+                )
         for name in kl.LAYER_FIXED:
             del args[name]
         args.update(self._moe_args(weights))
@@ -1555,9 +1566,9 @@ class V41MonoDecodeRunner:
             table = self.candidate_table[0]
         elif self.index_fp4:
             # the request's PAGE table, an entry 2 ** shift pages of the plane
-            # (a power of two: ``_cache_refusal``)
+            # (a power of two, at least 1: ``_cache_refusal``)
             per_page = cache.geometry.index_blocks_per_page(spec.ratio)
-            assert per_page & (per_page - 1) == 0, per_page
+            assert per_page >= 1 and per_page & (per_page - 1) == 0, per_page
             shift = per_page.bit_length() - 1
             table = step.block_tables
         else:

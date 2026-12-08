@@ -203,6 +203,10 @@ class LayerBuild:
         if self.compress_ratio:
             assert pre.feeds_index, "a compressing layer feeds its indexer"
             assert not pre.tok_par, "the compressor reads every row's normed"
+        if self.index_kind not in ("", INDEX_REINDEX) and post.index_fp4:
+            assert (
+                self.table_cols > 0
+            ), "a FULL FP4 layer walks PAGE tables of table_cols"
         assert pre.tokens == post.tokens and pre.tp == post.tp
         assert pre.timeline == post.timeline and pre.diag_off == post.diag_off
         assert pre.feeds_index == (
@@ -251,7 +255,7 @@ def index_constants(key: LayerBuild) -> dict:
         out["itab_stride"] = out["itab_len"] = ip.TOPK_BLOCKS
         return out | unread_index_args(key)
     per_page = key.index_page_rows // ip.BLOCK_ROWS
-    assert per_page & (per_page - 1) == 0, per_page
+    assert per_page >= 1 and per_page & (per_page - 1) == 0, per_page
     out["ishift"] = per_page.bit_length() - 1
     out["itab_stride"] = out["itab_len"] = key.table_cols
     return out
