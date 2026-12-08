@@ -1351,14 +1351,19 @@ class ModelRunner:
 
         if not envs.ATOM_DIAG_DIR:
             raise RuntimeError("ATOM_DIAG_DIR is not set")
+        # Pipeline stages repeat the same TP ranks: name the stage too, as the
+        # profiler dir does, or stage 1 overwrites stage 0's file.
+        name = self.rank_name
+        if self.config.pipeline_parallel_size > 1:
+            name = f"pp{self.config.parallel_config.pipeline_parallel_rank}_{name}"
         summary = write_state_checksum(
             getattr(self, "model", None),
             getattr(self, "drafter", None),
-            self.rank_name,
+            name,
             tag,
             envs.ATOM_DIAG_DIR,
         )
-        logger.info(f"[{self.rank_name}] state checksum: {summary}")
+        logger.info(f"[{name}] state checksum: {summary}")
         return summary
 
     def release_requests(self, constraint_ids, multimodal_ids, attention_ids):
