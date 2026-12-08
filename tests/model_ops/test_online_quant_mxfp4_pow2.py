@@ -16,7 +16,7 @@ pytestmark = pytest.mark.skipif(
 )
 QuantType, dtypes = aiter.QuantType, aiter.dtypes
 
-from atom.quantization.quark.utils import (  # noqa: E402
+from atom.quantization.quark.utils import (
     dequant_weight_online,
     quant_weight_online,
 )
@@ -119,7 +119,8 @@ def test_pow2_scale_never_overflows():
 def test_checkpoint_experts_round_trip_exactly():
     from safetensors import safe_open
 
-    index = json.load(open(f"{CKPT}/model.safetensors.index.json"))["weight_map"]
+    with open(f"{CKPT}/model.safetensors.index.json") as index_file:
+        index = json.load(index_file)["weight_map"]
     for layer, expert in ((2, 0), (20, 383)):
         for w in ("w1", "w2", "w3"):
             name = f"layers.{layer}.ffn.experts.{expert}.{w}"
