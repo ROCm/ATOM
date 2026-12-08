@@ -1008,7 +1008,12 @@ class PrefillDelayer:
             and prefillable
             and running_decode_batch
             and probe is not None
+            # no probe while the decode interval holds anyway
             and self._decode_interval_remaining == 0
+            and not (
+                self._prefill_only_since_last_decision
+                and self.prefill_decode_interval > 0
+            )
             and pending_tokens < min(self.min_new_tokens, prefill_budget)
             and probe().budget_stopped
         ):

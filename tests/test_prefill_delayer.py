@@ -220,6 +220,17 @@ class TestMinNewTokens:
         assert call(d, pending_tokens=5000, probe=lambda: stopped) is True
         assert d._stat_fire_min_tokens == 1
 
+    def test_no_probe_inside_the_decode_interval(self):
+        d = make_delayer(min_new_tokens=8192, prefill_decode_interval=2)
+        skip_first(d)
+        d.notify_prefill_executed(100)
+
+        def probe():
+            raise AssertionError("probed inside the decode interval")
+
+        assert call(d, pending_tokens=0, probe=probe) is False
+        assert call(d, pending_tokens=0, probe=probe) is False
+
     def test_uncounted_work_still_releases_on_stall(self):
         # Prefillable but nothing counted (e.g. slots kept for remote-KV
         # loads): the stall release still applies.
