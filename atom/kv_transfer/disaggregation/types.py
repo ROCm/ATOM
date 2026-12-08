@@ -36,9 +36,6 @@ def kv_config_has_producer(kv_config: object) -> bool:
     speculates. It still defers output unless PP > 1, also with recurrent
     state (`defers_output`): the request whose final chunk ran holds its T0
     in flight and is not decoded on P (`Scheduler.holds_t0`).
-    `ATOM_PD_PRODUCER_DEFER_OUTPUT=0` restores the previous rule: a producer
-    with recurrent state runs undeferred, and a paged one surfaces that token
-    with one extra q=1 decode.
     """
     if not isinstance(kv_config, dict):
         return False

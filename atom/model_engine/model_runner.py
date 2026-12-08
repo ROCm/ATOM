@@ -288,16 +288,12 @@ class tokenIDProcessor:
         # The scheduler never speculates for a P/D producer, though the runner
         # keeps its drafter loaded: every decode it runs is q=1.
         self.is_pd_producer = _kv_config_has_producer(kv_cfg)
-        self.is_deferred_out = defers_output(runner.config, runner.attn_family)
+        self.is_deferred_out = defers_output(runner.config)
         # The scheduler's `holds_t0`, from the same inputs: a step that samples
         # nothing of its own hands back the previous step's ids
         # (`take_prev_output`), so a held T0 does not wait for the next
         # output-producing step.
-        self.holds_t0 = (
-            self.is_pd_producer
-            and self.is_deferred_out
-            and envs.ATOM_PD_PRODUCER_DEFER_OUTPUT
-        )
+        self.holds_t0 = self.is_pd_producer and self.is_deferred_out
 
         self.runner = runner
         device = runner.device
@@ -954,7 +950,7 @@ class ModelRunner:
     # Last PP stage under the IPC boundary: return before the sampled ids
     # reach the host, once the stage loop asks (`set_pp_async_out`).
     _pp_last_async_out = False
-    # ATOM_PD_PRODUCER_DEFER_OUTPUT with state transfer slots: each final
+    # A producer holding T0 with state transfer slots: each final
     # chunk's forward by request (None otherwise), and the side stream its
     # state copy runs on (`_relocate_behind_final_chunks`).
     _final_chunk_ready: "OrderedDict[int, torch.cuda.Event] | None" = None

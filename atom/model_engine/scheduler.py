@@ -73,8 +73,7 @@ from atom.model_engine.state_runtime import (
 from atom.observability import tracing
 from atom.sampling_params import RequiredChannel
 from atom.structured_output import StructuredRequest, is_structured
-from atom.utils import envs, get_hf_text_config
-from atom.utils.selector import attn_family
+from atom.utils import envs
 
 if TYPE_CHECKING:
     from atom.model_engine.prefill_delayer import PrefillDelayer
@@ -95,7 +94,7 @@ class PrefillLimits(NamedTuple):
 ProbedWork = tuple[bool, int, int, bool]
 
 
-def defers_output(config, family=None) -> bool:
+def defers_output(config) -> bool:
     """Whether each step's sampled ids reach the host a step late, read on
     device by the next forward. The scheduler and the runner's
     `tokenIDProcessor` both take it from here: the two modes leave different
@@ -106,22 +105,8 @@ def defers_output(config, family=None) -> bool:
     the first sampled token, and its scheduler never decodes a request to
     surface that token (`holds_t0`), so the state is advanced once, on the
     consumer.
-
-    `ATOM_PD_PRODUCER_DEFER_OUTPUT=0` restores the previous rule: a producer
-    with recurrent state runs undeferred (deferring would make it decode once
-    more, so the consumer would apply T0 to a state that already has it). A
-    paged write lands at T0's own position, so only a recurrent state notices.
-    `family` is the config's `attn_family`, resolved here when not given.
     """
-    if getattr(config, "pipeline_parallel_size", 1) > 1:
-        return False
-    if not kv_config_has_producer(getattr(config, "kv_transfer_config", {}) or {}):
-        return True
-    if envs.ATOM_PD_PRODUCER_DEFER_OUTPUT:
-        return True
-    if family is None:
-        family = attn_family(get_hf_text_config(config.hf_config))
-    return not family.has_recurrent_state
+    return getattr(config, "pipeline_parallel_size", 1) <= 1
 
 
 class ChunkKind(enum.Enum):
@@ -995,8 +980,6 @@ class Scheduler:
         # does not follow the deferred-output decision (`defers_output`): a
         # producer defers unless PP > 1, and the request whose final chunk ran
         # holds its T0 in flight and is not decoded on P (`holds_t0`).
-        # `ATOM_PD_PRODUCER_DEFER_OUTPUT=0` restores the previous rule, under
-        # which a producer with recurrent state runs undeferred.
         # Leaving speculation on here would still pad every sequence with
         # `mtp_k` placeholders and size its decode window to `mtp_k + 1`, and
         # the padding holds `num_tokens` `mtp_k` short of `max_tokens` so the
@@ -1032,15 +1015,11 @@ class Scheduler:
         )
         self.block_manager.draft_lookahead = self.draft_lookahead
         self.is_deferred_out = defers_output(config)
-        # ATOM_PD_PRODUCER_DEFER_OUTPUT: a deferred producer holds each request
-        # whose final prefill chunk ran until its T0 comes back with a later
-        # step's output, rather than decoding it to surface T0 (which would
-        # write T0 into its state before the consumer applies it again).
-        self.holds_t0: bool = (
-            is_pd_producer
-            and self.is_deferred_out
-            and envs.ATOM_PD_PRODUCER_DEFER_OUTPUT
-        )
+        # A deferred producer holds each request whose final prefill chunk ran
+        # until its T0 comes back with a later step's output, rather than
+        # decoding it to surface T0 (which would write T0 into its state before
+        # the consumer applies it again).
+        self.holds_t0: bool = is_pd_producer and self.is_deferred_out
         # Ids whose T0 is still in flight (`holds_t0` only): never decoded,
         # never preempted, released once postprocess has their T0 or they end.
         self._t0_inflight: set[int] = set()

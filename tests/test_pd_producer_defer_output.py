@@ -1,9 +1,9 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
 # Copyright (c) 2026 ATOM Project Contributors
-"""ATOM_PD_PRODUCER_DEFER_OUTPUT (default on): a P/D producer, also one with
-recurrent state, keeps deferred output (in-flight prefill) and holds each
-request's T0 instead of decoding it.
+"""A P/D producer, also one with recurrent state, keeps deferred output
+(in-flight prefill) unless PP > 1 and holds each request's T0 instead of
+decoding it. There is no opt-out switch.
 
 Covers the one decision (`defers_output`), the scheduler's hold (never decoded,
 never preempted, released by its T0 or its end), the runner taking the
@@ -31,8 +31,6 @@ from atom.sampling_params import SamplingParams
 
 PRODUCER = {"kv_connector": "mooncake", "kv_role": "kv_producer"}
 CONSUMER = {"kv_connector": "mooncake", "kv_role": "kv_consumer"}
-RECURRENT = SimpleNamespace(has_recurrent_state=True)
-PAGED = SimpleNamespace(has_recurrent_state=False)
 
 
 def _cfg(kv, pp=1):
@@ -42,27 +40,11 @@ def _cfg(kv, pp=1):
 # ── defers_output ───────────────────────────────────────────────────────────
 
 
-def test_a_recurrent_producer_defers_by_default(monkeypatch):
-    monkeypatch.delenv("ATOM_PD_PRODUCER_DEFER_OUTPUT", raising=False)
-    assert defers_output(_cfg(PRODUCER), RECURRENT) is True
+@pytest.mark.parametrize("kv", [PRODUCER, CONSUMER, {}])
+def test_every_role_defers_unless_under_pp(kv):
+    assert defers_output(_cfg(kv)) is True
     # Never under PP (Kimi-K3 PP2 verifies its own drafts on the host path).
-    assert defers_output(_cfg(PRODUCER, pp=2), RECURRENT) is False
-
-
-@pytest.mark.parametrize("flag", ["0", "1"])
-def test_the_flag_turns_deferred_output_on_for_a_recurrent_producer(monkeypatch, flag):
-    monkeypatch.setenv("ATOM_PD_PRODUCER_DEFER_OUTPUT", flag)
-    assert defers_output(_cfg(PRODUCER), RECURRENT) is (flag == "1")
-
-
-@pytest.mark.parametrize("flag", ["0", "1"])
-def test_the_flag_changes_nothing_else(monkeypatch, flag):
-    monkeypatch.setenv("ATOM_PD_PRODUCER_DEFER_OUTPUT", flag)
-    # PP stays undeferred; consumers, aggregated and paged producers stay on.
-    assert defers_output(_cfg(PRODUCER, pp=2), RECURRENT) is False
-    assert defers_output(_cfg(CONSUMER), RECURRENT) is True
-    assert defers_output(_cfg({}), RECURRENT) is True
-    assert defers_output(_cfg(PRODUCER), PAGED) is True
+    assert defers_output(_cfg(kv, pp=2)) is False
 
 
 # ── Scheduler: the held T0 ──────────────────────────────────────────────────
@@ -184,11 +166,11 @@ def test_a_middle_chunk_is_not_held(seq_factory):
     assert sched._t0_inflight == {seq.id}
 
 
-def test_off_the_producer_decodes_for_its_t0_as_before(seq_factory):
+def test_a_scheduler_without_the_hold_decodes_for_its_t0(seq_factory):
     sched = _sched(hold=False)
     seq = _prefill_to_held(sched, seq_factory)
     assert not sched.has_held_t0()
-    # The pre-existing deferred path: the next step decodes it.
+    # A non-producer's deferred path: the next step decodes it.
     assert _scheduled_ids(sched.schedule()) == [seq.id]
 
 

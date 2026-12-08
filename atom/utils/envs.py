@@ -267,16 +267,6 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # so the router keeps P's load guard for the whole prefill. Default 1; 0 =
     # never offer (legacy relay for every pair).
     "ATOM_PD_EARLY_HANDOFF": lambda: _flag_env("ATOM_PD_EARLY_HANDOFF", "1"),
-    # P/D producer (`kv_producer`): keep deferred output (in-flight prefill: the
-    # host prepares step N+1 while step N still runs), also for a model with
-    # recurrent state. A request whose final chunk ran waits for its T0 to come
-    # back with a later step instead of being decoded for it, so its state is
-    # advanced exactly once (on D). Never under PP (`defers_output`). Default 1;
-    # 0 = the previous rule: a producer with recurrent state runs undeferred,
-    # a paged producer defers and decodes once to surface T0.
-    "ATOM_PD_PRODUCER_DEFER_OUTPUT": lambda: _flag_env(
-        "ATOM_PD_PRODUCER_DEFER_OUTPUT", "1"
-    ),
     # MoRIIO P/D, decode side: "read" (the decode pulls) or "write" (the
     # prefill pushes). Unset = kv_transfer_config's moriio_mode, else read.
     "ATOM_MORIIO_MODE": lambda: os.getenv("ATOM_MORIIO_MODE", ""),

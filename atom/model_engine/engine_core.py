@@ -134,7 +134,7 @@ def publish_idle_state_work(scheduler) -> None:
 
 
 def flush_held_t0(core) -> bool:
-    """A producer holding T0 (ATOM_PD_PRODUCER_DEFER_OUTPUT) on a step that
+    """A producer holding T0 (`Scheduler.holds_t0`) on a step that
     forwards nothing: take the last step's deferred output from the runner and
     land it, so the held requests hand off now. Local RPC, no collective;
     under DP the dummy that follows finds nothing owed. Whether it flushed."""
