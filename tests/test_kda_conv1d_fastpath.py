@@ -35,7 +35,10 @@ def run_update(monkeypatch):
             launch = self.kernel[grid]
 
             def run(*args, **kwargs):
-                launches.append((self.name, kwargs))
+                name = self.name
+                if name == "gluon_decode" and kwargs["USE_HISTORY_TDM"]:
+                    name = "gluon_decode_history_tdm"
+                launches.append((name, kwargs))
                 return launch(*args, **kwargs)
 
             return run
@@ -261,23 +264,27 @@ def test_unsupported_modes_keep_generic_dispatch(run_update, guard):
 
 
 @pytest.mark.parametrize(
-    "spec,batch,alias,ragged",
+    "spec,batch,alias,ragged,expected",
     [
-        (False, 32, "inplace", False),
-        (False, 128, "fork", False),
-        (False, 256, "shared_read", False),
-        (False, 512, "inplace", False),
-        (True, 128, "inplace", False),
-        (True, 128, "fork", True),
-        (True, 128, "shared_read", True),
+        (False, 32, "inplace", False, "gluon_decode"),
+        (False, 128, "fork", False, "gluon_decode"),
+        (False, 255, "inplace", False, "gluon_decode"),
+        (False, 256, "shared_read", False, "gluon_decode_history_tdm"),
+        (False, 257, "fork", False, "gluon_decode_history_tdm"),
+        (False, 512, "inplace", False, "gluon_decode_history_tdm"),
+        (True, 128, "inplace", False, "gluon_tdm"),
+        (True, 128, "fork", True, "gluon_tdm"),
+        (True, 128, "shared_read", True, "gluon_tdm"),
     ],
 )
 def test_gluon_opt_in_matches_generic(
-    monkeypatch, run_update, spec, batch, alias, ragged
+    monkeypatch, run_update, spec, batch, alias, ragged, expected
 ):
     device = torch.device("cuda", torch.cuda.current_device())
     if conv._get_kda_conv1d_gluon_kernel(device, spec) is None:
         pytest.skip("requires gfx1250 and the CDNA5 Gluon descriptor APIs")
+    if expected == "gluon_decode_history_tdm" and not conv._has_gluon_tdm():
+        pytest.skip("requires CDNA5 TDM")
     lengths = [i % 6 for i in range(batch)] if ragged else [5 if spec else 1] * batch
     case = _case(spec, lengths, alias)
     if spec:
@@ -297,9 +304,7 @@ def test_gluon_opt_in_matches_generic(
     if not spec:
         # The fast SiLU opt-in only applies to speculative verification.
         monkeypatch.setattr(conv, "_KDA_CONV1D_FAST_SILU_ENABLED", True)
-    _compare(
-        run_update, case, expected="gluon_tdm" if spec else "gluon_decode", steps=3
-    )
+    _compare(run_update, case, expected=expected, steps=3)
 
 
 def test_gluon_fast_silu_matches_speculative_outputs(monkeypatch, run_update):
@@ -347,10 +352,18 @@ def test_separate_history_pool_uses_generic(monkeypatch, run_update):
     _same_bytes(source, original_source)
 
 
-@pytest.mark.parametrize("spec", [False, True])
-def test_gluon_unsupported_batch_keeps_reuse(monkeypatch, run_update, spec):
+def test_gluon_unsupported_spec_batch_keeps_reuse(monkeypatch, run_update):
     monkeypatch.setattr(conv, "_KDA_CONV1D_GLUON_ENABLED", True)
-    _compare(run_update, _case(spec), expected="fast")
+    _compare(run_update, _case(spec=True), expected="fast")
+
+
+def test_gluon_decode_without_tdm_uses_buffer(monkeypatch, run_update):
+    device = torch.device("cuda", torch.cuda.current_device())
+    if conv._get_kda_conv1d_gluon_kernel(device, False) is None:
+        pytest.skip("requires gfx1250 and the CDNA5 buffer API")
+    monkeypatch.setattr(conv, "_KDA_CONV1D_GLUON_ENABLED", True)
+    monkeypatch.setattr(conv, "_has_gluon_tdm", lambda: False)
+    _compare(run_update, _case(lengths=[1] * 256), expected="gluon_decode")
 
 
 @pytest.mark.parametrize("spec", [False, True])

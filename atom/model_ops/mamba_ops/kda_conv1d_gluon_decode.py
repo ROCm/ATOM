@@ -2,8 +2,8 @@
 """GFX1250 KDA W4 single-token decode using explicit Gluon buffer accesses.
 
 Channels are assigned in adjacent pairs per lane. Four contiguous FP32 weight
-taps are loaded together, and input/history registers serve both convolution
-and state updates. Input is issued before history and weights to overlap latency.
+taps are loaded together, and the three history values serve both convolution
+and state updates. Large batches stage history in LDS while weights load.
 
 One descriptor per tensor covers this request's rows; request and state-slot
 bases remain 64-bit while bounded within-request offsets are int32. Read and
@@ -109,6 +109,7 @@ def kda_conv1d_gluon_decode_kernel(
     NP2_STATELEN: gl.constexpr,
     USE_PAD_SLOT: gl.constexpr,
     BLOCK_N: gl.constexpr,
+    USE_HISTORY_TDM: gl.constexpr = False,
 ):
     gl.static_assert(KERNEL_WIDTH == 4 and not HAS_BIAS and not IS_APC_ENABLED)
     gl.static_assert(SILU_ACTIVATION and seqlen == 1 and state_len == 3)
@@ -160,10 +161,41 @@ def kda_conv1d_gluon_decode_kernel(
     src = (
         conv_state_ptr + read_slot * stride_conv_state_seq + off * stride_conv_state_tok
     )
-    history_desc = buffer.make_buffer_descriptor(src, HISTORY_BOUND)
-    h0 = buffer.load(history_desc, state_offset, valid, 0)
-    h1 = buffer.load(history_desc, state_offset + stride_conv_state_tok, valid, 0)
-    h2 = buffer.load(history_desc, state_offset + 2 * stride_conv_state_tok, valid, 0)
+    if USE_HISTORY_TDM:
+        channel_base = gl.program_id(1) * BLOCK_N
+        shared: gl.constexpr = gl.SwizzledSharedLayout(1, 1, 1, [1, 0])
+        history_desc = gl.amd.cdna5.tdm.make_tensor_descriptor(
+            base=src,
+            shape=(3, dim),
+            strides=(stride_conv_state_tok, 1),
+            block_shape=(4, BLOCK_N),
+            layout=shared,
+        )
+        history_buf = gl.allocate_shared_memory(
+            history_desc.dtype, history_desc.block_shape, history_desc.layout
+        )
+        # The fourth LDS row is only tile padding. Keep it outside the global bounds.
+        history_desc = gl.amd.cdna5.tdm.update_tensor_descriptor(
+            history_desc, add_offsets=[0, channel_base], set_bounds=[3, dim - channel_base]
+        )
+        gl.amd.cdna5.tdm.async_load(history_desc, dest=history_buf, warp_used_hint=1)
+    else:
+        history_desc = buffer.make_buffer_descriptor(src, HISTORY_BOUND)
+        h0 = buffer.load(history_desc, state_offset, valid, 0)
+        h1 = buffer.load(history_desc, state_offset + stride_conv_state_tok, valid, 0)
+        h2 = buffer.load(
+            history_desc, state_offset + 2 * stride_conv_state_tok, valid, 0
+        )
+        # Keep both bases live through the history loads. Reusing the X
+        # descriptor registers here forces an exchange-counter wait on gfx1250.
+        gl.inline_asm_elementwise(
+            asm="; keep X and history bases live: $1 $2",
+            constraints="=s,0,s,~{memory}",
+            args=[xbase.to(gl.uint64), src.to(gl.uint64)],
+            dtype=gl.uint64,
+            is_pure=False,
+            pack=1,
+        )
     weight_desc = buffer.make_buffer_descriptor(w_ptr, dim * stride_w_dim * 4)
     # Each lane owns four contiguous FP32 taps. The tap axis is register-only.
     # Splitting it changes register indexing, without cross-lane shuffles.
@@ -193,6 +225,21 @@ def kda_conv1d_gluon_decode_kernel(
     q_desc = buffer.make_buffer_descriptor(query_ptr + row * stride_q_seq, Q_BOUND)
     k_desc = buffer.make_buffer_descriptor(key_ptr + row * stride_k_seq, K_BOUND)
     v_desc = buffer.make_buffer_descriptor(value_ptr + row * stride_v_seq, V_BOUND)
+    if USE_HISTORY_TDM:
+        # Finish reading the input slot before any potentially aliasing state write.
+        gl.amd.cdna5.tdm.async_wait(0)
+        row_layout: gl.constexpr = gl.BlockedLayout(
+            [1, 2], [1, 32], [1, gl.num_warps()], [1, 0]
+        )
+        h0 = gl.convert_layout(
+            gl.reshape(history_buf.slice(0, 1).load(row_layout), (BLOCK_N,)), layout
+        )
+        h1 = gl.convert_layout(
+            gl.reshape(history_buf.slice(1, 1).load(row_layout), (BLOCK_N,)), layout
+        )
+        h2 = gl.convert_layout(
+            gl.reshape(history_buf.slice(2, 1).load(row_layout), (BLOCK_N,)), layout
+        )
     buffer.store(h1, state_desc, state_offset, valid)
     buffer.store(h2, state_desc, state_offset + stride_conv_state_tok, valid)
     for t in range(nt):
