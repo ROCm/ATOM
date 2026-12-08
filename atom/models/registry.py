@@ -43,6 +43,17 @@ support_model_arch_dict = {
         "atom.models.glm5_next.Glm5NextForConditionalGeneration"
     ),
 }
+# An architecture's own weight-cache key factors (weight_cache/key.py): a
+# function of the resolved Config returning a JSON-able value, for model
+# switches that change what loading produces. It runs without the GPU.
+weight_cache_key_factors = {
+    "MiniMaxM3SparseForCausalLM": (
+        "atom.model_ops.minimax_m3.tp1_deployment.weight_cache_key_factors"
+    ),
+    "MiniMaxM3SparseForConditionalGeneration": (
+        "atom.model_ops.minimax_m3.tp1_deployment.weight_cache_key_factors"
+    ),
+}
 # Model-specific Mono setup runs after the drafter arms the original layers.
 # An installer may wrap the model or finish binding routing already inside it.
 mono_decode_installers = {

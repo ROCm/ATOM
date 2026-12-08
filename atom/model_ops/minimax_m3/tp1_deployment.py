@@ -4,7 +4,7 @@
 
 """Whether a launch is a MiniMax-M3 TP1 P/D prefill producer, the switch of
 ``tp1_prefill``'s path, from the config alone. The weight cache key asks it in a
-launch's main process, so this module imports neither aiter nor Triton / Gluon
+launch's main process (``models.registry.weight_cache_key_factors``), so this module imports neither aiter nor Triton / Gluon
 (``tp1_prefill`` does at import; preload.py keeps the GPU runtime out of that
 process)."""
 
@@ -22,3 +22,11 @@ def deployment(atom_config) -> bool:
         and _is_minimax_m3_config(atom_config.hf_config)
         and pd_producer_configured(atom_config)
     )
+
+
+def weight_cache_key_factors(atom_config) -> dict:
+    """MiniMax-M3's weight-cache key factors. On, the path keeps a preshuffled
+    copy of its linears' weight scales (MiniMaxM3DecoderLayer.
+    process_weights_after_loading). The switch, not ``path_enabled``: that asks
+    the GPU; a daemon and its servers share the node's GPU and Triton."""
+    return {"tp1_prefill": deployment(atom_config)}

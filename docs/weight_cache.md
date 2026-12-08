@@ -118,10 +118,12 @@ A server uses a daemon's weights when the cache key matches:
 - the rank and parallel layout, and the quantization config;
 - the launch options and environment variables listed in
   `atom/model_loader/weight_cache/key.py` (`_CONFIG_FIELDS`, `_ENV_VARS`);
-- whether MiniMax-M3.1's TP1 prefill path is switched on (`ATOM_M3_TP1_PREFILL`
-  on a MiniMax-M3 TP1 P/D producer; other models key the same in any P/D role).
-  It is read without the GPU; whether the node's GPU and Triton can run the
-  path, a daemon and its servers share.
+- what the architecture's own function returns, if `atom/models/registry.py`
+  names one (`weight_cache_key_factors`). MiniMax-M3 adds whether its TP1
+  prefill path is switched on (`ATOM_M3_TP1_PREFILL` on a TP1 P/D producer;
+  other models key the same in any P/D role). It is read without the GPU;
+  whether the node's GPU and Triton can run the path, a daemon and its servers
+  share.
 
 What the key does not see:
 

@@ -462,13 +462,19 @@ def test_the_quantization_config_is_in_the_key(tmp_path, monkeypatch):
 
 def test_the_m3_tp1_prefill_switch_is_in_the_key(tmp_path, monkeypatch):
     # On, loading keeps preshuffled weight-scale copies a daemon without it lacks.
+    # key.py names no model: the registry's weight_cache_key_factors does.
     from atom.model_ops.minimax_m3 import tp1_deployment
 
+    m3 = SimpleNamespace(
+        to_dict=lambda: {"hidden_size": 8},
+        architectures=["MiniMaxM3SparseForCausalLM"],
+    )
     keys = []
     for on in (False, True):
         monkeypatch.setattr(tp1_deployment, "deployment", lambda config, on=on: on)
-        keys.append(_key(tmp_path, monkeypatch))
-    assert key._diff_key(*keys) == ["m3_tp1_prefill: daemon=False client=True"]
+        keys.append(_key(tmp_path, monkeypatch, hf_config=m3))
+    assert key._diff_key(*keys) == ["model.tp1_prefill: daemon=False client=True"]
+    assert _key(tmp_path, monkeypatch)["model"] is None  # no architecture
 
 
 def test_only_a_minimax_m3_producer_keys_the_tp1_prefill_path(tmp_path, monkeypatch):
@@ -484,9 +490,14 @@ def test_only_a_minimax_m3_producer_keys_the_tp1_prefill_path(tmp_path, monkeypa
         ]
 
     assert key._diff_key(*role_keys("LlamaForCausalLM")) == []
-    assert key._diff_key(*role_keys("MiniMaxM3SparseForCausalLM")) == [
-        "m3_tp1_prefill: daemon=False client=True"
-    ]
+    assert role_keys("LlamaForCausalLM")[0]["model"] is None
+    for arch in (
+        "MiniMaxM3SparseForCausalLM",
+        "MiniMaxM3SparseForConditionalGeneration",
+    ):
+        assert key._diff_key(*role_keys(arch)) == [
+            "model.tp1_prefill: daemon=False client=True"
+        ]
 
 
 def test_the_m3_tp1_prefill_switch_imports_neither_aiter_nor_gluon(
@@ -494,7 +505,8 @@ def test_the_m3_tp1_prefill_switch_imports_neither_aiter_nor_gluon(
 ):
     # A launch's main process takes the key, where preload.py keeps the GPU
     # runtime out; aiter or Gluon imported there would bring it in. The key reads
-    # the switch from tp1_deployment, never tp1_prefill (whose import loads both).
+    # the switch from tp1_deployment, never tp1_prefill (whose import loads both),
+    # through the registry's weight_cache_key_factors.
     monkeypatch.setenv("ATOM_M3_TP1_PREFILL", "1")
     monkeypatch.setitem(sys.modules, "atom.model_ops.minimax_m3.tp1_prefill", None)
     m3 = SimpleNamespace(
@@ -503,15 +515,14 @@ def test_the_m3_tp1_prefill_switch_imports_neither_aiter_nor_gluon(
     )
     producer = {"kv_connector": "mooncake", "kv_role": "kv_producer"}
     got = _key(tmp_path, monkeypatch, hf_config=m3, kv_transfer_config=producer)
-    assert got["m3_tp1_prefill"] is True
+    assert got["model"] == {"tp1_prefill": True}
     code = (
         "import sys\n"
         "from types import SimpleNamespace as N\n"
-        "import atom.model_loader.weight_cache.key\n"
-        "from atom.model_ops.minimax_m3 import tp1_deployment\n"
+        "from atom.model_loader.weight_cache import key\n"
         "m3 = N(architectures=['MiniMaxM3SparseForCausalLM'])\n"
         f"cfg = N(tensor_parallel_size=1, hf_config=m3, kv_transfer_config={producer})\n"
-        "assert tp1_deployment.deployment(cfg)\n"
+        "assert key._model_factors(cfg) == {'tp1_prefill': True}\n"
         "bad = [m for m in sys.modules if m.split('.')[0] == 'aiter'"
         " or m.startswith('triton.experimental')]\n"
         "assert not bad, sorted(bad)\n"
