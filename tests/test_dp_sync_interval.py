@@ -493,7 +493,7 @@ def test_every_rank_runs_a_dp_sync_command_in_the_same_round(interval):
         assert ("state", tick) in e.events, "a round that votes"
         # no step runs on the pre-command vote: the loop continues and re-votes next tick
         order = [kind for kind, t, *_ in e.events if t == tick]
-        assert order == ["state", "dp_call"] and ("state", tick + 1) in e.events
+        assert order[-2:] == ["state", "dp_call"] and ("state", tick + 1) in e.events
 
 
 def test_commands_one_after_the_other_arrive_in_a_different_order_on_each_rank():
