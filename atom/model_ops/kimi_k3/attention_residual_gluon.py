@@ -37,59 +37,30 @@ from aiter.ops.triton._gluon_kernels.gfx1250.fusions.attn_res import (
 )
 from triton.experimental import gluon
 from triton.experimental.gluon import language as gl
-from triton.language import PropagateNan
 
-_PROPAGATE_NAN = gl.constexpr(PropagateNan.ALL)  # keep NaN through the FP8 clamp
 GROUP_SIZE = 128  # per_1x128: one E8M0 scale per 128 columns of a row
 _GROUP = gl.constexpr(GROUP_SIZE)
 
 
 @gluon.jit
-def _group_quant_store(
-    y,
-    t,
-    o,
-    o_scale,
-    offs,
-    c,
-    stride_s_t,
-    stride_s_g,
-    D: gl.constexpr,
-    FP8_MAX: gl.constexpr,
-    CW: gl.constexpr,
-):
-    """Quantize chunk ``c`` of row ``t`` (``y``: FP32 values already rounded to
-    the activation dtype, layout ``offs``'s) per 128 columns and store it with
-    its E8M0 codes. ``triton_e8m0_quant.fp8_e8m0_group_scale`` (Gluon cannot
-    call a Triton helper)."""
+def _group_quant(x, ACT_DTYPE: gl.constexpr, FP8_MAX: gl.constexpr, CW: gl.constexpr):
+    """``per_1x128_e8m0_quant`` of the ``ACT_DTYPE`` rounding of a [CW] chunk
+    ``x`` (FP32): per 128 columns an E8M0 code rounded up from
+    ``amax / FP8_MAX`` (``triton_e8m0_quant.fp8_e8m0_group_scale``), the values
+    divided by it and cast to FP8 by the hardware's scaled convert, as aiter's
+    quant does. Returns ``(fp8 [CW / 128, 128], code [CW / 128, 1])``."""
     gl.static_assert(CW % _GROUP == 0)
-    # [groups, lanes of a group, elements of a lane]: the row layout puts 8
-    # consecutive elements in a lane and 16 lanes on a group.
-    g = gl.reshape(gl.abs(y), [CW // _GROUP, _GROUP // 8, 8])
-    amax = gl.max(gl.max(g, axis=2), axis=1)
+    G: gl.constexpr = CW // _GROUP
+    y = gl.reshape(x.to(ACT_DTYPE), [G, _GROUP])
+    # max |round(x)| = round(max |x|): rounding to nearest is monotonic
+    amax = gl.max(gl.abs(gl.reshape(x, [G, _GROUP])), axis=1, keep_dims=True)
+    amax = amax.to(ACT_DTYPE).to(gl.float32)
     amax = gl.minimum(gl.maximum(amax, 1e-10), 448.0 * 2.0**119)
     bits = (amax * (1.0 / FP8_MAX)).to(gl.uint32, bitcast=True)
     code = (bits >> 23) & 0xFF
     code += ((code < 0xFF) & ((bits & 0x7FFFFF) != 0)).to(gl.uint32)
-    multiplier = ((254 - code) << 23).to(gl.float32, bitcast=True)
-    # each group's multiplier and code back on its elements, in the row layout
-    m = gl.expand_dims(gl.expand_dims(multiplier, 1), 2)
-    m = gl.reshape(gl.broadcast(m, g)[0], [CW])
-    m = gl.convert_layout(m, y.type.layout, assert_trivial=True)
-    k = gl.expand_dims(gl.expand_dims(code, 1), 2)
-    k = gl.reshape(gl.broadcast(k, g)[0], [CW])
-    k = gl.convert_layout(k, y.type.layout, assert_trivial=True)
-    q = y * m
-    q = gl.maximum(q, -FP8_MAX, propagate_nan=_PROPAGATE_NAN)
-    q = gl.minimum(q, FP8_MAX, propagate_nan=_PROPAGATE_NAN)
-    gl.amd.cdna5.buffer_store(q.to(o.dtype.element_ty), o + t * D, offs + c * CW)
-    # the group's first lane stores its code
-    col = offs + c * CW
-    gl.store(
-        o_scale + t * stride_s_t + (col // _GROUP) * stride_s_g,
-        k.to(gl.uint8),
-        mask=(col % _GROUP) == 0,
-    )
+    code = code.to(gl.uint8)
+    return gl.amd.cdna5.scaled_downcast(y, code, "e4m3", axis=1), code
 
 
 @gluon.jit
@@ -110,8 +81,12 @@ def _finish_e8m0(
     NCH: gl.constexpr,
     CW: gl.constexpr,
 ):
-    """aiter's ``_finish`` with HAS_ONORM up to its store, then the row rounded
-    to ``ACT_DTYPE`` (what that store writes) and quantized per 128 columns."""
+    """aiter's ``_finish`` with HAS_ONORM up to its store, then the row stored
+    as ``per_1x128_e8m0_quant`` of its ``ACT_DTYPE`` rounding (what that store
+    writes). The scale codes go out after all of the row: a store by a
+    group's first lane changes EXEC, which waits for the stores in flight, so
+    the seven chunks' codes share one such wait instead of one each."""
+    G: gl.constexpr = CW // _GROUP
     inv_acc = 1.0 / b_acc
     z = (b_o[0] * inv_acc,)
     for c in gl.static_range(1, NCH):
@@ -121,11 +96,20 @@ def _finish_e8m0(
     for c in gl.static_range(1, NCH):
         sq = gl.fma(b_o[c], b_o[c], sq)
     rstd = gl.rsqrt(gl.fma(gl.sum(sq, axis=0), 1.0 / D, out_eps))
+    codes = ()
     for c in gl.static_range(NCH):
-        y = (b_o[c] * rstd * b_ow[c]).to(ACT_DTYPE).to(gl.float32)
-        _group_quant_store(
-            y, t, o, o_scale, offs, c, stride_s_t, stride_s_g, D, FP8_MAX, CW
+        q, code = _group_quant(b_o[c] * rstd * b_ow[c], ACT_DTYPE, FP8_MAX, CW)
+        gl.amd.cdna5.buffer_store(
+            gl.convert_layout(
+                gl.reshape(q, [CW]), offs.type.layout, assert_trivial=True
+            ),
+            o + t * D,
+            offs + c * CW,
         )
+        codes = codes + (code,)
+    group = gl.arange(0, G, layout=gl.SliceLayout(1, codes[0].type.layout))[:, None]
+    for c in gl.static_range(NCH):
+        gl.store(o_scale + t * stride_s_t + (c * G + group) * stride_s_g, codes[c])
 
 
 def _attn_res_gate_e8m0_chunk_kernel(
