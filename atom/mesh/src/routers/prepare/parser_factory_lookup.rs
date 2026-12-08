@@ -12,6 +12,8 @@ pub(crate) fn check_reasoning_parser_availability(
     configured_parser: Option<&str>,
     model: &str,
 ) -> bool {
+    let configured_parser =
+        configured_parser.or_else(|| crate::reasoning::model_reasoning_parser(model));
     if let Some(parser_name) = configured_parser {
         reasoning_parser_factory.registry().has_parser(parser_name)
     } else {
@@ -27,6 +29,8 @@ pub(crate) fn get_reasoning_parser(
     configured_parser: Option<&str>,
     model: &str,
 ) -> ReasoningPooledParser {
+    let configured_parser =
+        configured_parser.or_else(|| crate::reasoning::model_reasoning_parser(model));
     if let Some(parser_name) = configured_parser {
         reasoning_parser_factory
             .registry()
@@ -49,6 +53,8 @@ pub(crate) fn create_reasoning_parser(
     configured_parser: Option<&str>,
     model: &str,
 ) -> Option<Box<dyn ReasoningParser>> {
+    let configured_parser =
+        configured_parser.or_else(|| crate::reasoning::model_reasoning_parser(model));
     if let Some(parser_name) = configured_parser {
         reasoning_parser_factory
             .registry()
@@ -101,5 +107,26 @@ mod tests {
         // The model name alone picks MiniMax-M2's parser, which never leaves reasoning here.
         let by_model = factory.registry().create_for_model(model).unwrap();
         assert_eq!(by_model.model_type(), "minimax");
+    }
+
+    #[tokio::test]
+    async fn a_minimax_m3_model_without_a_configured_parser_reads_mm_think() {
+        let factory = ReasoningParserFactory::new();
+        crate::reasoning::register(&factory);
+        for model in ["minimax-m3", "MiniMax-M3"] {
+            assert!(check_reasoning_parser_availability(&factory, None, model));
+            let mut parser = create_reasoning_parser(&factory, None, model).unwrap();
+            assert_eq!(parser.model_type(), crate::reasoning::MINIMAX_M3);
+            let r = parser
+                .detect_and_parse_reasoning("<mm:think>17*23=391.</mm:think>391")
+                .unwrap();
+            assert_eq!(
+                (r.reasoning_text.as_str(), r.normal_text.as_str()),
+                ("17*23=391.", "391")
+            );
+        }
+        // MiniMax-M2 keeps the crate's parser.
+        let m2 = create_reasoning_parser(&factory, None, "MiniMax-M2.5").unwrap();
+        assert_eq!(m2.model_type(), "minimax");
     }
 }
