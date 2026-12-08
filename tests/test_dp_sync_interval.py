@@ -12,6 +12,7 @@ import ast
 import queue
 import threading
 from pathlib import Path
+from collections import deque
 from types import SimpleNamespace
 
 import pytest
@@ -143,7 +144,7 @@ def _run(
             _idle_when_blocked=False,
             _dp_group_hidden_work=False,
             _dp_slot=None,
-            _dp_expired_id=0,
+            _dp_expired_ids=deque(maxlen=64),
             _in_hold_round=False,
             skew=skew.get(rank, 0.0),
             output_queue=queue.Queue(),  # where a failed dp_sync command answers

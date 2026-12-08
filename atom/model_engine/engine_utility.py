@@ -323,7 +323,7 @@ class EngineUtilityHandler:
                     # (`CoreManager`), so a slot suffices: a command it still holds has
                     # been given up by its caller. The id is the same on every engine.
                     dp_id = int(args["request_id"][:15], 16) or 1
-                    if dp_id != engine._dp_expired_id:  # else a late copy: dropped
+                    if dp_id not in engine._dp_expired_ids:  # else a late copy: dropped
                         engine._dp_slot = (dp_id, cmd, args)
                     continue
                 change = kv_change(cmd, args)
