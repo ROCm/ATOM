@@ -65,7 +65,16 @@ def test_dp_weight_storage_selection(
 @pytest.mark.parametrize("mode", ["allgather", "all2all"])
 @pytest.mark.parametrize(
     "phase",
-    ["decode", "ragged_decode", "prefill", "draft", "idle_decode", "idle_prefill"],
+    [
+        "decode",
+        "ragged_decode",
+        "prefill",
+        "mixed",
+        "draft",
+        "ragged_draft",
+        "idle_decode",
+        "idle_prefill",
+    ],
 )
 @pytest.mark.parametrize("rank", range(4))
 def test_dp_weight_shard_forward(head_module, monkeypatch, mode, phase, rank):
@@ -78,11 +87,12 @@ def test_dp_weight_shard_forward(head_module, monkeypatch, mode, phase, rank):
     ]
     weight = torch.arange(vocab * hidden, dtype=torch.float32).view(vocab, hidden)
     bias = torch.arange(vocab, dtype=torch.float32)
-    # Each prefill request contributes its last row from two input rows.
-    prefill = phase in ("prefill", "idle_prefill")
+    prefill = phase in ("prefill", "mixed", "idle_prefill")
     has_idle_rank = phase.startswith("idle_")
     idle = has_idle_rank and rank == 0
-    max_rows = max(len(x) for x in local_inputs) * (2 if prefill else 1)
+    max_head_rows = max(len(x) for x in local_inputs)
+    max_running_tokens = 8192
+    max_rows = max_running_tokens if phase == "ragged_draft" else max_head_rows
     padded = [
         torch.nn.functional.pad(x, (0, 0, 0, max_rows - len(x))) for x in local_inputs
     ]
@@ -145,25 +155,49 @@ def test_dp_weight_shard_forward(head_module, monkeypatch, mode, phase, rank):
     monkeypatch.setattr(torch.distributed, "all_to_all_single", all_to_all)
     unified = phase in ("decode", "draft", "idle_decode")
     scheduled_bs = 0 if idle else len(x)
-    input_rows = (
-        torch.stack((x - 100, x), dim=1).flatten(0, 1) if prefill and not idle else x
-    )
+    prefill_span = 2048
+    input_rows = x
+    cu_seqlens_q = torch.arange(scheduled_bs + 1) * prefill_span
+    sampled_token_indices = None
+    if prefill and not idle:
+        if phase == "mixed":
+            sampled_token_indices = torch.cat(
+                (
+                    torch.tensor([prefill_span - 1]),
+                    torch.arange(prefill_span, prefill_span + len(x) - 1),
+                )
+            )
+            input_rows = x.new_full((prefill_span + len(x) - 1, hidden), -100)
+            input_rows[sampled_token_indices] = x
+        else:
+            input_rows = x.new_full((scheduled_bs, prefill_span, hidden), -100)
+            input_rows[:, -1] = x
+            input_rows = input_rows.flatten(0, 1)
+    elif phase == "ragged_decode":
+        # A peer's prefill token graph can pad a decode far beyond its rows.
+        input_rows = torch.nn.functional.pad(x, (0, 0, 0, max_running_tokens - len(x)))
     context = SimpleNamespace(
         is_prefill=prefill,
-        is_draft=phase == "draft",
+        is_draft=phase in ("draft", "ragged_draft"),
         is_dummy_run=False,
         scheduled_bs=scheduled_bs,
+        scheduled_tokens=0 if idle else (len(input_rows) if prefill else len(x)),
         running_tokens=max_rows if unified else len(input_rows),
         running_tokens_are_unified=unified,
+        forward_mode=SimpleNamespace(
+            sync=SimpleNamespace(max_lm_head_rows_across_dp=max_head_rows)
+        ),
     )
     monkeypatch.setattr(
         eh,
         "get_forward_context",
         lambda: SimpleNamespace(
             context=context,
-            dp_metadata=SimpleNamespace(max_tokens_across_dp=max_rows),
+            dp_metadata=SimpleNamespace(max_tokens_across_dp=max_running_tokens),
             attn_metadata=SimpleNamespace(
-                is_mixed=False, cu_seqlens_q=torch.arange(scheduled_bs + 1) * 2
+                is_mixed=sampled_token_indices is not None,
+                cu_seqlens_q=cu_seqlens_q,
+                sampled_token_indices=sampled_token_indices,
             ),
         ),
     )

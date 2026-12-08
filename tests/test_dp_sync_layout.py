@@ -95,6 +95,20 @@ def test_the_batch_and_the_token_count_do_not_read_each_other(monkeypatch):
     assert r.max_bs_across_dp == 3
 
 
+def test_lm_head_padding_uses_a_separate_row_from_tokens_and_draft_width(monkeypatch):
+    def peer(local):
+        return torch.tensor([32768, 3, 1, 0, 3, 6, 3], dtype=local.dtype)
+
+    r = _sync(
+        monkeypatch,
+        peers=[peer],
+        **_base(scheduled_lm_head_rows=10, max_seqlen_q=4),
+    )
+    assert r.max_lm_head_rows_across_dp == 10
+    assert r.max_seqlen_q_across_dp == 6
+    assert r.scheduled_tokens_per_dp_rank.tolist() == [10, 32768]
+
+
 def test_the_prefill_flag_still_reads_as_a_flag_after_the_batch_row(monkeypatch):
     """`is_prefill` moved down one row when the batch was folded in.
 

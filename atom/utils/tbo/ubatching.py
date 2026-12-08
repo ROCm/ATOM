@@ -92,6 +92,8 @@ class DPSyncResult:
     max_seqlen_q_across_dp: int | None = None
     # DP-MAX of the requests whose prompt a rank's prefill finishes this step.
     max_final_requests_across_dp: int = 0
+    # DP-MAX of target LM-head rows when its vocabulary weights are sharded.
+    max_lm_head_rows_across_dp: int | None = None
 
     @property
     def any_rank_has_prefill(self) -> bool:
@@ -113,6 +115,7 @@ def sync_dp_metadata(
     local_can_split: bool = False,
     local_ub_tokens: tuple[int, int] = (0, 0),
     max_seqlen_q: int | None = None,
+    scheduled_lm_head_rows: int | None = None,
 ) -> DPSyncResult:
     """Single packed DP all_gather over all per-rank scalars a decode/prefill
     step needs synchronized: DP token padding, the prefill fan-out, whether the
@@ -122,8 +125,8 @@ def sync_dp_metadata(
     A block drafter folds its per-seq length sync in here too (one extra field),
     so the step issues one collective instead of two.
 
-    One all_gather of ``n_fields`` int32 values per rank. When TBO is off
-    only the first 5 fields are exchanged.
+    One all_gather of ``n_fields`` int32 values per rank, with five base
+    fields followed by fields for the enabled features.
 
     Layout (``sync`` is ``[n_fields, dp_size]``):
 
@@ -137,6 +140,7 @@ def sync_dp_metadata(
       row 7 : ub0_tokens               -> ub_tokens_across_dp[0]  [TBO prefill only]
       row 8 : ub1_tokens               -> ub_tokens_across_dp[1]  [TBO prefill only]
       row k+0 : max_seqlen_q           -> max_seqlen_q_across_dp (MAX)  [DSpark only]
+      last row: scheduled_lm_head_rows -> max_lm_head_rows_across_dp (MAX) [sharded head only]
 
     ``final_requests``: the requests whose prompt this rank's prefill
     finishes, for a model whose prefill runs some layers on those requests'
@@ -168,7 +172,8 @@ def sync_dp_metadata(
     """
     tbo_fields = 9 if tbo_on else 5
     dspark_on = max_seqlen_q is not None
-    n_fields = tbo_fields + (1 if dspark_on else 0)
+    head_rows_field = tbo_fields + int(dspark_on)
+    n_fields = head_rows_field + int(scheduled_lm_head_rows is not None)
     local = torch.zeros(n_fields, dtype=torch.int32, device="cpu")
     local[0] = scheduled_tokens
     local[1] = scheduled_bs
@@ -182,6 +187,8 @@ def sync_dp_metadata(
         local[8] = local_ub_tokens[1]
     if dspark_on:
         local[tbo_fields + 0] = max_seqlen_q
+    if scheduled_lm_head_rows is not None:
+        local[head_rows_field] = scheduled_lm_head_rows
 
     # A group of one is its own row, with nothing to exchange.
     gathered = [local]
@@ -241,6 +248,11 @@ def sync_dp_metadata(
         ub_tokens_across_dp=ub_tokens_across_dp,
         max_seqlen_q_across_dp=max_seqlen_q_across_dp,
         max_final_requests_across_dp=int(sync[4].max()),
+        max_lm_head_rows_across_dp=(
+            max(1, int(sync[head_rows_field].max()))
+            if scheduled_lm_head_rows is not None
+            else None
+        ),
     )
 
 

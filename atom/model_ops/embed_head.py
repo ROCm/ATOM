@@ -548,7 +548,7 @@ class ParallelLMHead(VocabParallelEmbedding):
     def _dp_sharded_logits(self, x: torch.Tensor, mode: str) -> torch.Tensor:
         """This rank's own rows out of a DP-vocab-sharded lm_head.
 
-        Shared front half: pad x to the DP-agreed ``running_tokens``, all-gather
+        Shared front half: pad x to the DP-agreed head height, all-gather
         hidden across DP (fixed-size, identical on all ranks), and project onto
         this rank's vocab slice. ``mode`` then picks the exchange:
 
@@ -564,19 +564,23 @@ class ParallelLMHead(VocabParallelEmbedding):
         dp_rank = dp_group.rank_in_group
         vshard = self.num_embeddings // dp_size
 
-        local_rows = x.shape[0]
         forward_context = get_forward_context()
         context = forward_context.context
         max_rows = int(context.running_tokens)
         if self.stores_dp_vocab_shard and not context.running_tokens_are_unified:
-            # Ragged steps agree on the largest running height before the head.
-            # Prefill's selected last-token rows fit in that same bound.
-            assert forward_context.dp_metadata is not None
-            max_rows = forward_context.dp_metadata.max_tokens_across_dp
-        # running_tokens is the padded height, so local_rows <= max_rows always;
-        # a loud tripwire beats a silent DP-wide hang on a size mismatch.
+            if context.is_draft:
+                assert forward_context.dp_metadata is not None
+                max_rows = forward_context.dp_metadata.max_tokens_across_dp
+            else:
+                max_rows = context.forward_mode.sync.max_lm_head_rows_across_dp
+                assert max_rows is not None
+                if not context.is_prefill:
+                    # A decode beside a prefilling rank can run in a padded
+                    # prefill graph bucket. Only its scheduled rows are scored.
+                    x = x[: max(1, context.scheduled_tokens)]
+        local_rows = x.shape[0]
         assert local_rows <= max_rows, (
-            f"DP sharded head: local_rows={local_rows} > running_tokens={max_rows}; "
+            f"DP sharded head: local_rows={local_rows} > max_rows={max_rows}; "
             "hidden height exceeds the DP-uniform gather bucket."
         )
         if local_rows < max_rows:

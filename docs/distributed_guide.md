@@ -616,9 +616,16 @@ for a 129,280-token vocabulary.
 Target logits and the DSpark draft head gather hidden rows, project through
 the local weight shard, and return full-vocabulary logits for the requesting
 rank's rows. The draft backbone can still use a graph, and its head exchange
-and sampler run after replay. This mode uses the regular DeepSeek-V4.1
-forward path. `allgather` can use substantially more temporary memory for
-logits than `all2all`.
+and sampler run after replay. On prefill and mixed steps, the exchange pads to
+the DP maximum of the selected head rows (one per prefill request plus all
+scheduled decode tokens). `allgather` holds the full-vocabulary logits for
+those padded rows from every rank, while `all2all` only returns each rank's
+own rows.
+
+Physical DP head shards use the regular DeepSeek-V4.1 decode path and disable
+mono decode at startup, including otherwise eligible DP2 and DP8 deployments.
+Set `ATOM_DP_LM_HEAD_MODE=default` to use a replicated head and allow mono
+decode on eligible deployments.
 
 ## Source files
 

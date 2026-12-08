@@ -224,6 +224,7 @@ class ForwardMode:
         graph_shapes: Container[tuple[int, int]] | None = None,
         tbo_decode: bool = False,
         tbo_decode_graphs: bool = False,
+        sharded_lm_head: bool = False,
     ) -> "ForwardMode":
         """Run the step's DP collective and settle its shape from the result.
 
@@ -265,6 +266,13 @@ class ForwardMode:
             # Only a block drafter needs the group to agree on it; every other
             # flavor keeps its own and the extra wire row is not sent.
             max_seqlen_q=max_seqlen_q if is_block_drafter else None,
+            # Prefill contributes one logit row per request; every decode
+            # token is scored, including those in a mixed batch.
+            scheduled_lm_head_rows=(
+                batch.total_seqs_num_prefill + batch.total_tokens_num_decode
+                if sharded_lm_head
+                else None
+            ),
         )
         # The group's query length, taken BEFORE the rows are read off it: a
         # rank still on its local q settles on a different `running_tokens`

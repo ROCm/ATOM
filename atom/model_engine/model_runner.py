@@ -1116,13 +1116,20 @@ class ModelRunner:
         self.pp_aux_relay = PPAuxRelay.build(self.config, self.model)
         self._refuse_unrelayed_pp_taps(drafter)
         installer = mono_decode_installers.get(hf_config.architectures[0])
-        if installer is not None and not self.lm_head_shards_dp_weights:
-            self.model = resolve_obj_by_qualname(installer)(
-                self.model,
-                config,
-                drafter,
-                metadata_builder=self.attn_metadata_builder,
-            )
+        if installer is not None:
+            if self.lm_head_shards_dp_weights:
+                logger.info(
+                    "Mono decode off: the DP-sharded LM head requires a logits "
+                    "exchange. ATOM_DP_LM_HEAD_MODE=default keeps a replicated "
+                    "head for eligible mono decode deployments."
+                )
+            else:
+                self.model = resolve_obj_by_qualname(installer)(
+                    self.model,
+                    config,
+                    drafter,
+                    metadata_builder=self.attn_metadata_builder,
+                )
         self._bind_verify_head()
         self._init_dp_argmax_head()
         # A model that can run a whole decode step itself (sampling and
@@ -3302,6 +3309,7 @@ class ModelRunner:
             graph_shapes=self._producer_graph_shapes(),
             tbo_decode=self.config.enable_tbo_decode,
             tbo_decode_graphs=self.tbo_decode_graphs,
+            sharded_lm_head=getattr(self, "lm_head_shards_dp_weights", False),
         )
         forward_mode = self._cut_ubatches(forward_mode, batch)
         # The step's DP sync, identical on every rank, for readers after the
@@ -4435,7 +4443,7 @@ class ModelRunner:
         # Every KV write of this forward is enqueued; sampling is not needed.
         self._kv_after_forward()
         if pp_non_last or self._is_pure_middle_chunk(batch):
-            if self.lm_head_shards_dp_weights:
+            if not pp_non_last and self.lm_head_shards_dp_weights:
                 # Peers with output still enter the target head before the draft.
                 self.compute_logits(hidden_states)
             # This return skips `postprocess`, hence propose() and the DP
