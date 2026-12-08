@@ -461,24 +461,45 @@ def _host_sparse_kv_indptr(builder, attn_metadata, prefix):
     return host.np[: kv_indptr.numel()]
 
 
+def _plans_heads_natively(builder, num_heads) -> bool:
+    """Whether aiter plans ``num_heads`` query heads as they are, without
+    folding them into 16-head pseudo-batches. Only an unfolded plan is one
+    work item a row (gfx942 folds the K3.1 head counts: six items a row)."""
+    from aiter.ops.attention import get_mla_decode_shape_support
+
+    return (
+        get_mla_decode_shape_support(
+            num_heads,
+            1,
+            builder.dtype_q,
+            builder.dtype_kv,
+            persistent=True,
+            page_size=builder.block_size,
+            fast_mode=True,
+        ).fold_factor
+        == 1
+    )
+
+
 def _sparse_prefill_q_plan(
     builder, attn_metadata, prefix, num_heads, last_page_lens, work
 ) -> None:
     """A "q" (rank-local keys) sparse prefill plan over
     ``attn_metadata.sparse_kv_indptr``. Under DCP, where aiter's plan would be
     one whole-row work item a query row, dealt out evenly over the workgroups
-    (page size 1, every row within the split granularity, enough rows to fill
-    every workgroup) and the indptr was uploaded from the host, it is written
-    here on the device from the indptr instead (8.5 us against
-    aiter's 2.7 ms for a 16K-row step on MI355X). The first such plan in a
-    process is checked against aiter's, and aiter plans from then on if they
-    differ."""
+    (page size 1, heads not folded, every row within the split granularity,
+    enough rows to fill every workgroup) and the indptr was uploaded from the
+    host, it is written here on the device from the indptr instead (8.5 us
+    against aiter's 2.7 ms for a 16K-row step on MI355X). The first such plan
+    in a process is checked against aiter's, and aiter plans from then on if
+    they differ."""
     rows_per_cu = None
     if (
         builder.dcp_world_size > 1
         and builder.block_size == 1
         and getattr(builder, "_whole_row_plan_ok", True)
         and (host := _host_sparse_kv_indptr(builder, attn_metadata, prefix)) is not None
+        and _plans_heads_natively(builder, num_heads)
     ):
         rows_per_cu = whole_row_plan_rows_per_cu(
             host,

@@ -68,6 +68,17 @@ def _lens(rows, seed):
     return lens
 
 
+def _folds(dtype):
+    """aiter plans the heads in 16-head pseudo-batches (gfx942): its plan is
+    then several items a row, which the whole-row plan does not write."""
+    from aiter.ops.attention import get_mla_decode_shape_support
+
+    support = get_mla_decode_shape_support(
+        HEADS, 1, dtype, dtype, persistent=True, page_size=1, fast_mode=True
+    )
+    return support.fold_factor != 1
+
+
 def _assert_same_plan(mine, ref):
     for name in mine:
         if name == "work_meta_data":
@@ -101,6 +112,8 @@ def test_whole_row_plan_is_aiters_plan(cache_dtype, rows):
     )
 
     dtype = dtypes.fp8 if cache_dtype == "fp8" else torch.bfloat16
+    if _folds(dtype):
+        pytest.skip("aiter folds these heads here; the builder keeps its planner")
     host = np.zeros(rows + 1, dtype=np.int32)
     host[1:] = np.cumsum(_lens(rows, rows))
     kv_indptr = torch.from_numpy(host).cuda()
@@ -136,6 +149,8 @@ def test_builder_writes_the_row_plan_and_checks_it_once(monkeypatch):
     from atom.model_ops.attentions.aiter_mla import AiterMLAMetadataBuilder
 
     dtype, rows = dtypes.fp8, 16384
+    if _folds(dtype):
+        pytest.skip("aiter folds these heads here; the builder keeps its planner")
     host = np.zeros(rows + 1, dtype=np.int32)
     host[1:] = np.cumsum(_lens(rows, 3))
     gpu = torch.from_numpy(host).cuda()
@@ -185,3 +200,49 @@ def test_builder_writes_the_row_plan_and_checks_it_once(monkeypatch):
     meta.sparse_kv_indptr = gpu.clone()
     AiterMLAMetadataBuilder._sparse_prefill_work_plan(builder, meta, "", HEADS, last)
     assert len(aiter_calls) == 2
+
+
+def test_folded_heads_keep_aiters_planner(monkeypatch):
+    from aiter import dtypes
+    from aiter.ops import attention
+
+    from atom.model_ops.attentions import aiter_mla
+    from atom.model_ops.attentions.aiter_mla import AiterMLAMetadataBuilder
+
+    monkeypatch.setattr(
+        attention,
+        "get_mla_decode_shape_support",
+        lambda *args, **kwargs: SimpleNamespace(fold_factor=6),
+    )
+    dtype, rows = dtypes.fp8, 4096
+    host = np.zeros(rows + 1, dtype=np.int32)
+    host[1:] = np.cumsum(_lens(rows, 5))
+    gpu = torch.from_numpy(host).cuda()
+    work = _buffers(dtype, rows)
+    builder = SimpleNamespace(
+        dcp_sparse_prefill_nonps=False,
+        dcp_world_size=8,
+        block_size=1,
+        dtype_q=dtype,
+        dtype_kv=dtype,
+        _sparse_prefill_kv_granularity=TOPK,
+        model_runner=SimpleNamespace(
+            forward_vars={"sparse_kv_indptr": SimpleNamespace(np=host, gpu=gpu)}
+        ),
+        _sparse_prefill_work_views=lambda prefix, heads: work,
+    )
+    calls = []
+    planner = aiter_mla.get_mla_metadata_v1
+    monkeypatch.setattr(
+        aiter_mla,
+        "get_mla_metadata_v1",
+        lambda *a, **k: calls.append(1) or planner(*a, **k),
+    )
+    meta = SimpleNamespace(
+        sparse_cu_seqlens_q=torch.arange(rows + 1, dtype=torch.int32, device="cuda"),
+        sparse_kv_indptr=gpu,
+    )
+    last = torch.ones(rows, dtype=torch.int32, device="cuda")
+    AiterMLAMetadataBuilder._sparse_prefill_work_plan(builder, meta, "", HEADS, last)
+    assert calls == [1]
+    assert not getattr(builder, "_whole_row_plan_checked", False)
