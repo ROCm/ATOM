@@ -109,6 +109,7 @@ from atom.models.deepseek_v41.mono.kernels.token_par import own_view
 from atom.models.deepseek_v41.mono.sources import SOURCES
 from atom.mono.device import queue, route
 from atom.mono.device.gemv import acc_sum
+from atom.mono.device.kernargs import stage_args
 from atom.mono.device.lane_max import lane_amax, lane_max
 from atom.mono.device.mx import (
     AMAX_FLOOR,
@@ -157,7 +158,7 @@ from atom.mono.device.ranks import group_view, sum_partials
 from atom.mono.device.select import KEY_LEAST, f32_key
 from atom.mono.device.stamps import stamp, stamp_begin, stamp_flush
 from atom.mono.device.sync import Quad, preg, publish, shift
-from atom.mono.plan.build_key import key_tuple
+from atom.mono.plan.build_key import key_tuple, parallel_tag
 from atom.mono.plan.execution import (
     BLOCKS,
     LDS_BYTES,
@@ -244,6 +245,12 @@ ABI = KernelAbi(
         "sym", "peers", "rank", "layer", "tl",
     )
 )  # fmt: skip
+
+# each half's arguments in the layer kernel (``kernargs.stage_args``): xq /
+# router / route / shared, then ug / down / reduce -- the front's at its
+# start, the tail's weight addresses at the shared stage's start (``moe_front``)
+FRONT_ARGS = ("x", "gate_w", "bias", "sgu", "sgu_s")
+TAIL_ARGS = ("w13", "w13_s", "w2", "w2_s", "sw2", "sw2_s", "out", "queue_words")
 
 
 def scratch_layout(key: MoeBuild) -> dict[str, tuple[int, int]]:
@@ -3059,18 +3066,21 @@ def x8_dispatch(s, mb, bases, sym, peer) -> dict:
 
 
 @traced
-def run_moe(c, key, bid, tls, tl0, before_ug=None):
+def run_moe(c, key, bid, tls, tl0, before_ug=None, before_ug_args=None):
     """K2b's stages, in order; ``timeline`` stamps from point ``tl0`` + 1.
     ``before_ug()``: a caller's stage between shared and ug, stamped there (the
-    later stamps one point on)."""
+    later stamps one point on). ``before_ug_args()``: its argument reads
+    (``kernargs.stage_args``), at the shared stage's start with the tail's
+    own."""
     tl_ug = tl0 + int(before_ug is not None)
-    moe_front(c, key, bid, tls, tl0, before_ug)
+    moe_front(c, key, bid, tls, tl0, before_ug, before_ug_args)
     moe_tail(c, key, bid, tls, tl_ug)
 
 
 @traced
-def moe_front(c, key, bid, tls, tl0, before_ug):
+def moe_front(c, key, bid, tls, tl0, before_ug, before_ug_args=None):
     """xq, router, route, shared, then ``before_ug()``."""
+    stage_args(c, FRONT_ARGS)
     s, timeline, tid = key.tokens, key.timeline, c["tid"]
     router_tasks = c["rs"].router_tasks
     route0, shared0 = c["rs"].route0, c["rs"].shared0
@@ -3116,6 +3126,13 @@ def moe_front(c, key, bid, tls, tl0, before_ug):
     for t in range(first_task(bid, route0), rows, BLOCKS):
         stage_route(cr, t)
     stamp(timeline, tls, tid, tl0 + 3)
+    # the tail's weight addresses (and ``before_ug``'s) under the shared
+    # stage's work: read at the tail's start the ug weights would wait for
+    # them, just before the barrier into it the barrier would, at the front's
+    # start they would be held through every front stage
+    stage_args(c, TAIL_ARGS)
+    if const_expr(before_ug_args is not None):
+        before_ug_args()
     enter_stage("k2b.shared")
     c["xl"], c["xsl"] = c["x8l"], c["x8sl"]
     # a CTA's one shared unit (task, token tile) a round: straight-line code,
@@ -3343,7 +3360,10 @@ def build_moe(key: MoeBuild):
         # original path
         raise MonoUnsupported(f"K2b's LDS outgrows a CU's at {rs}")
 
-    name = kernel_symbol("v41_moe", s=s, e=rs.experts, k=rs.topk, tl=int(timeline))
+    name = kernel_symbol(
+        "v41_moe", s=s, e=rs.experts, k=rs.topk, tl=int(timeline),
+        **parallel_tag(key.tp, key.ep),
+    )  # fmt: skip
 
     @flyc.kernel(name=name, known_block_size=[THREADS, 1, 1])
     def moe(

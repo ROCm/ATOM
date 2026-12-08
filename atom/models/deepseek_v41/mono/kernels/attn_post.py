@@ -131,6 +131,7 @@ from atom.models.deepseek_v41.mono.kernels.token_par import own_view
 from atom.models.deepseek_v41.mono.sources import SOURCES
 from atom.models.deepseek_v41.mono.step_meta import KMETA
 from atom.mono.device.gemv import acc_sum, acc_word
+from atom.mono.device.kernargs import stage_args
 from atom.mono.device.lane_max import lane_amax
 from atom.mono.device.mx import clamp_fp8, quantize_fp8_code
 from atom.mono.device.numa import region_addrs
@@ -160,7 +161,7 @@ from atom.mono.device.ring_gemv import (
 from atom.mono.device.select import lds_topk_words
 from atom.mono.device.stamps import stamp, stamp_begin, stamp_flush
 from atom.mono.device.sync import preg, publish
-from atom.mono.plan.build_key import key_tuple
+from atom.mono.plan.build_key import key_tuple, parallel_tag
 from atom.mono.plan.execution import (
     BLOCKS,
     THREADS,
@@ -253,6 +254,10 @@ class AttnPostBuild:
     # dim) / 32] E8M0 bytes) and its flag, which wo_a (its tasks from CTA 0)
     # polls before it reads them
     attn_mla_rowgroup: bool = False
+    # a layer's window ring slots: a window position's ring slot is it modulo
+    # these. A plan's builds take the deployment's (``build_plan.pool_layout``:
+    # the window and the drafted rows); the default V4.1's window alone
+    ring_slots: int = 128
 
     def __post_init__(self):
         assert self.attn_sel or not self.index_bound_max, "window-only keys select none"
@@ -324,6 +329,19 @@ K2A_OWN = (
 )  # fmt: skip
 
 
+# each later stage's arguments in the layer kernel (``kernargs.stage_args``):
+# wo_a's, wo_b's and seam F's (slices, norm) weight addresses each read a
+# stage ahead, before the wait into it, so the stage's weights issue as the
+# wait ends (the FFN gates': ``k1.GATE_ARGS``). The indexer reads its own
+# (``index_score_fp4.SCORE4_ARGS``, ``index_score.TREE_ARGS``) on a copy of
+# the context; the attention core (score / merge, rowgroup units) keeps the
+# kernel's parameters: its own descriptors and loop state hold the SGPR
+# budget, a read there would be spilled at once
+WOA_ARGS = ("woa", "woa_s")
+WOB_ARGS = ("wob", "wob_s")
+SEAM_F_ARGS = ("res_in", "post_in", "comb_in", "pre_in", "hc_fn", "attn_w", "res_out")
+
+
 # ``timeline`` stamps: kernel start, then the end of each stage's task loop
 TL_STAGES = (
     "index",
@@ -342,10 +360,10 @@ ABI = KernelAbi(
     (
         "iact", "iq", "iw", "plane", "iqs", "pscale", "iplan", "itab", "itab_stride",
         "itab_len", "ibatch", "ishift", "ibound",
-        "ilog", "lstride", "isel", "icand", "ilift", "iprod", "ibmax", "bstride",
-        "icout", "irow", "ixsel", "sbound",
-        "q", "pool", "pool_scale", "window", "window_scale", "sel", "topk", "kmeta", "table", "rows_per_page", "page_rows",
-        "main_off", "ring_off", "ring_slots", "sink", "qk_scale", "pos", "cos", "sin",
+        "ilog", "isel", "icand", "ilift", "iprod", "ibmax",
+        "irow", "ixsel", "sbound",
+        "q", "pool", "pool_scale", "window", "window_scale", "sel", "kmeta", "table", "rows_per_page", "page_rows",
+        "main_off", "ring_off", "sink", "pos", "cos", "sin",
         "woa", "woa_s", "wob", "wob_s",
         "res_in", "post_in", "comb_in", "pre_in", "hc_fn", "hc_scale", "hc_base",
         "ffn_w", "res_out", "post_out", "comb_out", "pre_out", "normed",
@@ -1165,12 +1183,41 @@ def reduce_attn_pair(c, task, idx):
         fx.ptr_store(bf16_round(acc1), lds + 1)
 
 
-def attn_post_args(*values) -> dict:
-    """K2a's kernel arguments by name (``ABI`` order, less the shared tail)."""
+def attn_post_args(key: AttnPostBuild, *values) -> dict:
+    """K2a's kernel arguments by name (``ABI`` order, less the shared tail),
+    and those build ``key`` fixes (``build_constants``)."""
     names = ABI.names[: ABI.names.index("scratch")]
     assert len(values) == len(names)
     out = dict(zip(names, values))
     out["attn_w"] = out.pop("ffn_w")
+    out.update(build_constants(key))
+    return out
+
+
+def build_constants(key: AttnPostBuild) -> dict:
+    """The arguments build ``key`` fixes, by name: the indexer's logits and
+    block maxima rows (``ilog`` / ``ibmax``, the runner's, a row its widest
+    bound), the window ring's slots; and those it never reads, a 0 (so a
+    stage's read table skips them, ``kernargs.stage_args``): the split rows'
+    answers (``ixsel``: ``stage_imerge`` / ``_put_place``) in a build that
+    does not split, the main pool's rows a page and offset (``page_rows`` /
+    ``main_off``) on an FP8 cache (``index_score._selected_rows`` takes its
+    PAGE's rows instead)."""
+    return {
+        "lstride": key.index_bound_max,
+        "bstride": ip.blocks(key.index_bound_max),
+        "ring_slots": key.ring_slots,
+    } | unread_args(key)
+
+
+def unread_args(key: AttnPostBuild) -> dict:
+    """The arguments build ``key`` never reads, a 0 (``build_constants``'):
+    what a launch passes for them (the runner's ``_attn_post_args``)."""
+    out = {}
+    if not key.index_split:
+        out["ixsel"] = 0
+    if key.kv_fp8:
+        out["page_rows"] = out["main_off"] = 0
     return out
 
 
@@ -1368,7 +1415,14 @@ def run_attn_post(
         if const_expr(key.woa_warm):
             woa_l2_warm(c, mla_rowgroup_stage.cta_count(s, d.heads))
         stamp(timeline, tls, tid, tl0 + 2)
+        # each weight address a stage ahead of its stage (``stage_args``'
+        # loads stay where they are traced): wo_a's past the units, whose
+        # own values hold the SGPR budget
+        stage_args(c, WOA_ARGS)
     else:
+        # wo_a's ahead of the attention core: the core's work hides the
+        # load; read just before wo_a's barrier, the barrier would wait for it
+        stage_args(c, WOA_ARGS)
         tid = run_attention_core(c, key, bid, head_tiles, tls, tl0)
     if const_expr(before_woa is not None):
         gpu.barrier()
@@ -1376,6 +1430,7 @@ def run_attn_post(
     woa_0 = attn_woa0(key, head_tiles)
     gpu.barrier()
     stamp(timeline, tls, tid, tl0 + 3)
+    stage_args(c, WOB_ARGS)
     enter_stage("k2a.wo_a")
     # a CTA's wo_a task (at most one): its weights in flight before the
     # attention output's wait
@@ -1406,6 +1461,10 @@ def run_attn_post(
             woa_ops = woa_loads(c, woa_task)
             woa_tile(c, woa_task, woa_ops, t0, fx.min(fx.Int32(TILE), s - t0))
     stamp(timeline, tls, tid, tl0 + 4)
+    # seam F's a stage ahead, under wo_b's wait for wo_a: read at seam F's
+    # start (its inputs ready once wo_b ends) their latency would be the
+    # slice's first wait
+    stage_args(c, SEAM_F_ARGS)
     enter_stage("k2a.wo_b")
     assert d.wob_k // 4 <= d.group_k // 4  # xl holds a part
     assert BLOCKS < WOB_TASKS <= 2 * BLOCKS
@@ -1580,6 +1639,7 @@ def build_attn_post(key: AttnPostBuild):
         ix=int(bound_max > 0),
         i4=int(key.index_fp4),
         im=int(key.index_mfma),
+        **parallel_tag(key.tp),
     )
 
     @flyc.kernel(name=name, known_block_size=[THREADS, 1, 1])
@@ -1587,14 +1647,12 @@ def build_attn_post(key: AttnPostBuild):
         iact: Int32, iq: Int64, iw: Int64, plane: Int64, iqs: Int64,
         pscale: Int64, iplan: Int64, itab: Int64,
         itab_stride: Int32, itab_len: Int32, ibatch: Int64, ishift: Int32,
-        ibound: Int64, ilog: Int64,
-        lstride: Int32, isel: Int64, icand: Int64, ilift: Int32, iprod: Int32,
-        ibmax: Int64, bstride: Int32, icout: Int64, irow: Int64, ixsel: Int64,
+        ibound: Int64, ilog: Int64, isel: Int64, icand: Int64, ilift: Int32,
+        iprod: Int32, ibmax: Int64, irow: Int64, ixsel: Int64,
         sbound: Int64,
-        q: Int64, pool: Int64, pool_scale: Int64, window: Int64, window_scale: Int64, sel: Int64, topk: Int32, kmeta: Int64, table: Int64,
+        q: Int64, pool: Int64, pool_scale: Int64, window: Int64, window_scale: Int64, sel: Int64, kmeta: Int64, table: Int64,
         rows_per_page: Int32, page_rows: Int32, main_off: Int32, ring_off: Int32,
-        ring_slots: Int32, sink: Int64,
-        qk_scale: Int32, pos: Int64, cos: Int64, sin: Int64, woa: Int64, woa_s: Int64,
+        sink: Int64, pos: Int64, cos: Int64, sin: Int64, woa: Int64, woa_s: Int64,
         wob: Int64, wob_s: Int64, res_in: Int64, post_in: Int64, comb_in: Int64,
         pre_in: Int64, hc_fn: Int64, hc_scale: Int64, hc_base: Int64, ffn_w: Int64,
         res_out: Int64, post_out: Int64, comb_out: Int64, pre_out: Int64,
@@ -1609,11 +1667,12 @@ def build_attn_post(key: AttnPostBuild):
         smem = alloc.allocate(Smem)
         lds = {name: getattr(smem, name).peek() for name in members}
         args = attn_post_args(
+            key,
             iact, iq, iw, plane, iqs, pscale, iplan, itab, itab_stride, itab_len,
-            ibatch, ishift, ibound, ilog, lstride,
-            isel, icand, ilift, iprod, ibmax, bstride, icout, irow, ixsel, sbound,
-            q, pool, pool_scale, window, window_scale, sel, topk, kmeta, table, rows_per_page, page_rows, main_off,
-            ring_off, ring_slots, sink, qk_scale, pos, cos, sin, woa, woa_s, wob,
+            ibatch, ishift, ibound, ilog,
+            isel, icand, ilift, iprod, ibmax, irow, ixsel, sbound,
+            q, pool, pool_scale, window, window_scale, sel, kmeta, table, rows_per_page, page_rows, main_off,
+            ring_off, sink, pos, cos, sin, woa, woa_s, wob,
             wob_s, res_in, post_in, comb_in, pre_in, hc_fn, hc_scale, hc_base, ffn_w,
             res_out, post_out, comb_out, pre_out, normed,
         )  # fmt: skip
@@ -1634,14 +1693,12 @@ def build_attn_post(key: AttnPostBuild):
         iact: Int32, iq: Int64, iw: Int64, plane: Int64, iqs: Int64,
         pscale: Int64, iplan: Int64, itab: Int64,
         itab_stride: Int32, itab_len: Int32, ibatch: Int64, ishift: Int32,
-        ibound: Int64, ilog: Int64,
-        lstride: Int32, isel: Int64, icand: Int64, ilift: Int32, iprod: Int32,
-        ibmax: Int64, bstride: Int32, icout: Int64, irow: Int64, ixsel: Int64,
+        ibound: Int64, ilog: Int64, isel: Int64, icand: Int64, ilift: Int32,
+        iprod: Int32, ibmax: Int64, irow: Int64, ixsel: Int64,
         sbound: Int64,
-        q: Int64, pool: Int64, pool_scale: Int64, window: Int64, window_scale: Int64, sel: Int64, topk: Int32, kmeta: Int64, table: Int64,
+        q: Int64, pool: Int64, pool_scale: Int64, window: Int64, window_scale: Int64, sel: Int64, kmeta: Int64, table: Int64,
         rows_per_page: Int32, page_rows: Int32, main_off: Int32, ring_off: Int32,
-        ring_slots: Int32, sink: Int64,
-        qk_scale: Int32, pos: Int64, cos: Int64, sin: Int64, woa: Int64, woa_s: Int64,
+        sink: Int64, pos: Int64, cos: Int64, sin: Int64, woa: Int64, woa_s: Int64,
         wob: Int64, wob_s: Int64, res_in: Int64, post_in: Int64, comb_in: Int64,
         pre_in: Int64, hc_fn: Int64, hc_scale: Int64, hc_base: Int64, ffn_w: Int64,
         res_out: Int64, post_out: Int64, comb_out: Int64, pre_out: Int64,
@@ -1652,10 +1709,10 @@ def build_attn_post(key: AttnPostBuild):
         _ = keyed
         attn_post(
             iact, iq, iw, plane, iqs, pscale, iplan, itab, itab_stride, itab_len,
-            ibatch, ishift, ibound, ilog, lstride,
-            isel, icand, ilift, iprod, ibmax, bstride, icout, irow, ixsel, sbound,
-            q, pool, pool_scale, window, window_scale, sel, topk, kmeta, table, rows_per_page, page_rows, main_off,
-            ring_off, ring_slots, sink, qk_scale, pos, cos, sin, woa, woa_s, wob,
+            ibatch, ishift, ibound, ilog,
+            isel, icand, ilift, iprod, ibmax, irow, ixsel, sbound,
+            q, pool, pool_scale, window, window_scale, sel, kmeta, table, rows_per_page, page_rows, main_off,
+            ring_off, sink, pos, cos, sin, woa, woa_s, wob,
             wob_s, res_in, post_in, comb_in,
             pre_in, hc_fn, hc_scale, hc_base, ffn_w, res_out, post_out, comb_out,
             pre_out, normed, scratch, numa_word, sym, peers, rank,
