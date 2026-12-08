@@ -183,4 +183,74 @@ def patch_conv(model: nn.Module) -> tuple[int, int]:
     return count_2d, count_3d
 
 
+def _patch_conv_flydsl(model: nn.Module) -> tuple[int, int]:
+    """:func:`patch_conv` with aiter's FlyDSL implicit-GEMM kernel in front.
+
+    A BF16 CUDA call with groups 1 that needs no gradient runs on
+    ``aiter.ops.flydsl.conv_kernels.flydsl_conv_implicit`` (forward only) and counts
+    as ``aiter`` in :func:`conv_calls`; any other call, or one the kernel rejects,
+    takes :func:`conv`. The kernel is imported here, so patch after the device is set.
+    """
+    from aiter.ops.flydsl.conv_kernels import flydsl_conv_implicit
+
+    count_2d = 0
+    count_3d = 0
+    for module in model.modules():
+        if not isinstance(module, (nn.Conv2d, nn.Conv3d)) or not _supported(module):
+            continue
+        if isinstance(module, nn.Conv3d):
+            count_3d += 1
+        else:
+            count_2d += 1
+        if getattr(module._conv_forward, "_lumen_conv", False):
+            continue
+        original = module._conv_forward
+
+        def _conv_forward(self, inputs, weight, bias, _original=original):
+            if self.padding_mode != "zeros" or isinstance(self.padding, str):
+                return _original(inputs, weight, bias)
+            needs_grad = torch.is_grad_enabled() and (
+                inputs.requires_grad or weight.requires_grad
+            )
+            if (
+                not needs_grad
+                and inputs.is_cuda
+                and inputs.dtype is torch.bfloat16
+                and weight.dtype is torch.bfloat16
+                and self.groups == 1
+            ):
+                try:
+                    output = flydsl_conv_implicit(
+                        inputs,
+                        weight,
+                        bias,
+                        self.stride,
+                        self.padding,
+                        self.dilation,
+                        groups=self.groups,
+                    )
+                except (AssertionError, RuntimeError, ValueError) as error:
+                    logger.warning(
+                        "FlyDSL conv rejected weight %s; using Lumen conv: %s",
+                        tuple(weight.shape),
+                        error,
+                    )
+                else:
+                    _CALLS["aiter"] += 1
+                    return output
+            return conv(
+                inputs,
+                weight,
+                bias,
+                self.stride,
+                self.padding,
+                self.dilation,
+                self.groups,
+            )
+
+        _conv_forward._lumen_conv = True
+        module._conv_forward = types.MethodType(_conv_forward, module)
+    return count_2d, count_3d
+
+
 __all__ = ["conv", "conv_calls", "patch_conv"]

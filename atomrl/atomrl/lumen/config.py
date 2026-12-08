@@ -173,7 +173,9 @@ class LumenConfig:
     lumen_linear: bool = False
 
     # -- Tier 2: Conv2d/Conv3d (AITER forward, PyTorch backward) --
-    aiter_conv: bool = False
+    # True or "triton": aiter's Triton conv. "flydsl": aiter's FlyDSL implicit-GEMM
+    # conv for BF16 calls without grad, the Triton route for the rest.
+    aiter_conv: bool | str = False
 
     # -- Tier 2: Diffusion-model attention and norm routing --
     dit_sdpa_efficient: bool = False
@@ -733,13 +735,22 @@ class LumenConfig:
 
     def _patch_conv(self, model) -> None:
         """Route supported Conv2d and Conv3d modules through Lumen."""
-        from atomrl.lumen.ops.conv import patch_conv
+        if self.aiter_conv not in (True, "triton", "flydsl"):
+            raise ValueError(
+                f"aiter_conv must be False, True, 'triton' or 'flydsl', "
+                f"got {self.aiter_conv!r}"
+            )
+        if self.aiter_conv == "flydsl":
+            from atomrl.lumen.ops.conv import _patch_conv_flydsl as patch_conv
+        else:
+            from atomrl.lumen.ops.conv import patch_conv
 
         count_2d, count_3d = patch_conv(model)
         if count_2d or count_3d:
+            backend = " (FlyDSL)" if self.aiter_conv == "flydsl" else ""
             _rank0_print(
                 f"> Replaced {count_2d} Conv2d and {count_3d} Conv3d forwards "
-                "with Lumen AITER convolution"
+                f"with Lumen AITER convolution{backend}"
             )
 
     def _apply_pre_quant(self, model) -> None:
@@ -899,7 +910,9 @@ class LumenConfig:
             parts.append("hf_attn_patch")
         if self.lumen_linear:
             parts.append("lumen_linear")
-        if self.aiter_conv:
+        if self.aiter_conv == "flydsl":
+            parts.append("aiter_conv=flydsl")
+        elif self.aiter_conv:
             parts.append("aiter_conv")
         if self.dit_sdpa_efficient:
             parts.append("dit_sdpa_efficient")

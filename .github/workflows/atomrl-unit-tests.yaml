@@ -195,4 +195,5 @@ jobs:
             atomrl/tests/lumen/patches/test_registry.py \
             atomrl/tests/lumen/patches/test_cli.py \
             atomrl/tests/lumen/models/test_launcher_parity.py \
-            atomrl/tests/lumen/models/test_training_stack_policy.py -q
+            atomrl/tests/lumen/models/test_training_stack_policy.py \
+            atomrl/tests/lumen/ops/test_conv.py -q
