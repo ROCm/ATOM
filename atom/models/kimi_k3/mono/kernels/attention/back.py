@@ -4,17 +4,17 @@
 # fork of ATOM's atom/mono (MIT, Copyright (C) 2026, Advanced Micro
 # Devices, Inc.). This port reads those primitives from atom.mono
 # directly and takes ATOM's mailbox discipline in place of the fork's.
-"""K2a ``attn_post``: one Kimi-K3 KDA layer from the gated core output to the
-MoE's input row -- o_proj, its TP all-reduce inside the kernel, and the MLP
-AttnRes seam.
+"""K2a: one Kimi-K3 layer (KDA, or MLA past its attention) from o_proj's
+input to the MoE's input row -- o_proj, its TP all-reduce inside the kernel,
+and the MLP AttnRes seam.
 
-One launch a layer and rank, ``BLOCKS`` x ``THREADS``:
+Stages ``layer.build`` places in K2's launch (its CTA map: ``layer``):
 
-    gemv CTAs 56 ..   o_proj (448 x 16 rows, K = 1536 local): bf16 GEMV of the
-                      core rows (plain loads: the previous launch wrote them) ->
-                      bf16 partial -> pushed to every rank's AR region (system
-                      scope, this rank's slot)
-    attn CTAs 0 .. 55 per 128 columns: the 8 ranks' partials summed in rank
+    gemv              o_proj (448 x 16 rows, K = 1536 local): GEMV (``w8``: FP8)
+                      of the core rows (plain loads: the previous launch wrote
+                      them) -> bf16 partial -> pushed to its owner rank's AR
+                      region (system scope, this rank's slot)
+    attn              per 128 columns: the 8 ranks' partials summed in rank
                       order (fp32 -> bf16: the custom all-reduce's result) ->
                       LDS delta; then K1's AttnRes stages with the MLP's weights:
                       prefix + delta -> prefix out, the sources' softmax mix,
@@ -50,7 +50,6 @@ from atom.mono.device.ops import (
     bf2_f32,
     bf16_round,
     mfma_bf16,
-    row_sum,
     rsrc,
     traced,
 )
@@ -71,10 +70,10 @@ OKCH = OK // 128  # 12 chunks
 
 @dataclass(frozen=True)
 class AttnPostBuild:
-    """K2a's regions' shape (``scratch_layout``): the layer kernel
-    (``layer.K2Build``) runs its stages."""
+    """The step's shape ``scratch_layout`` sizes K2a's regions for."""
 
     tokens: int
+    # the MLP AttnRes block sources
     nblocks: int
 
 
@@ -137,7 +136,13 @@ def o_loads(c, rg, paired=False):
     r_w = rsrc(c["args"]["w_o"])
     return [
         gemv.chunk_ops(
-            r_w, rg * ROWS, OK, fx.min(wave + WAVES * i, OKCH - 1) * 128, lane, paired
+            r_w,
+            rg * ROWS,
+            OK,
+            fx.min(wave + WAVES * i, OKCH - 1) * 128,
+            lane,
+            paired,
+            w8=c["w8"],
         )
         for i in range(2)
     ]
@@ -169,6 +174,9 @@ def stage_o(c, rg, ops):
     g = lane // ROWS
     t = fx.min(lane % ROWS, s - 1)
     row = OK + LDS_PAD
+    scales = None
+    if const_expr(c["w8"]):
+        scales = gemv.pair_scales(c["args"]["w_o_s"], rg * ROWS, tid)
     acc = fx.Vector.filled(4, 0.0, fx.Float32)
     for i in range_constexpr(2):
         ch = wave + WAVES * i
@@ -185,15 +193,14 @@ def stage_o(c, rg, ops):
                 [live.select(xb[d], fx.Int32(0)) for d in range(4)], fx.Int32
             )
             acc = mfma_bf16(
-                ops[i][q].bitcast(fx.BFloat16), xb.bitcast(fx.BFloat16), acc
+                gemv.operand(ops[i][q], c["w8"]), xb.bitcast(fx.BFloat16), acc
             )
     fx.ptr_store(acc, red + (wave * 64 + lane) * 4)
     gpu.barrier()
     if tid < s * (ROWS // 2):
         tt = tid // (ROWS // 2)
         rp = tid % (ROWS // 2)
-        v0 = bf16_round(row_sum(red, 2 * rp, tt))
-        v1 = bf16_round(row_sum(red, 2 * rp + 1, tt))
+        v0, v1 = gemv.row_pair(red, rp, tt, scales)
         groups_own = OWN_COLS // ROWS
         for p in range_constexpr(TP):
             if rg // groups_own == p:

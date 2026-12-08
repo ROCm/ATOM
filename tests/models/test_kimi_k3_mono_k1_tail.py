@@ -60,6 +60,7 @@ def _plan():
         out_eps=1e-5,
         onorm_eps=1e-5,
         lower_bound=-5.0,
+        w8=False,
     )
     return K3Plan(
         k1_layers=(c,),

@@ -27,9 +27,21 @@ enum DispatchKind {
 
 const KINDS: [DispatchKind; 3] = [DispatchKind::Atom, DispatchKind::Vllm, DispatchKind::Sglang];
 
+/// Notifies when a request handler's future is dropped: it answered, or the
+/// router closed the connection before it did.
+struct DropSignal(Arc<Notify>);
+
+impl Drop for DropSignal {
+    fn drop(&mut self) {
+        self.0.notify_one();
+    }
+}
+
 struct GatedServer {
     worker: Arc<dyn Worker>,
     entered: Arc<Notify>,
+    /// The handler's future was dropped (see [`DropSignal`]).
+    handler_dropped: Arc<Notify>,
     captured: mpsc::UnboundedReceiver<HeaderMap>,
     bodies: mpsc::UnboundedReceiver<Bytes>,
     response: Option<oneshot::Sender<Response>>,
@@ -46,6 +58,8 @@ impl GatedServer {
         let url = format!("http://{}", listener.local_addr().unwrap());
         let entered = Arc::new(Notify::new());
         let notify = entered.clone();
+        let handler_dropped = Arc::new(Notify::new());
+        let dropped = handler_dropped.clone();
         let (tx, rx) = oneshot::channel::<Response>();
         let response = Arc::new(Mutex::new(Some(rx)));
         let (capture, captured) = mpsc::unbounded_channel();
@@ -54,10 +68,12 @@ impl GatedServer {
             "/v1/chat/completions",
             post(move |headers: HeaderMap, body: Bytes| {
                 let notify = notify.clone();
+                let dropped = dropped.clone();
                 let response = response.clone();
                 let capture = capture.clone();
                 let capture_body = capture_body.clone();
                 async move {
+                    let _signal = DropSignal(dropped);
                     capture.send(headers).unwrap();
                     capture_body.send(body).unwrap();
                     let rx = response.lock().await.take().unwrap();
@@ -75,11 +91,20 @@ impl GatedServer {
         Self {
             worker: Arc::new(worker.build()),
             entered,
+            handler_dropped,
             captured,
             bodies,
             response: Some(tx),
             task,
         }
+    }
+
+    /// Waits until the handler's future is dropped, e.g. because the router
+    /// cancelled the request before it was answered.
+    async fn wait_handler_dropped(&self) {
+        timeout(Duration::from_secs(5), self.handler_dropped.notified())
+            .await
+            .expect("the request to this worker was not dropped");
     }
 
     async fn wait_entered(&self) {
@@ -960,11 +985,15 @@ async fn a_prefill_server_error_releases_only_the_prefill_binding() {
         p.wait_entered().await;
         p.respond(StatusCode::SERVICE_UNAVAILABLE.into_response());
         if matches!(kind, DispatchKind::Vllm) {
-            // vLLM's prefill is detached: the decode answers the client.
+            // vLLM sends decode beside prefill; P's failure ends D
+            // (`PrefillTask::race`), and the client gets P's 503.
             d.wait_entered().await;
-            d.respond(prefill_response());
+            let response = result(task).await;
+            assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+            d.wait_handler_dropped().await;
+        } else {
+            drop(result(task).await);
         }
-        drop(result(task).await);
         wait_load(&p.worker, 0).await;
 
         let (selected, decision) = prefill_policy.select_with_decision(&prefill, &info).await;
@@ -1086,6 +1115,156 @@ async fn vllm_detached_prefill_retains_load_until_it_finishes() {
     p.respond(prefill_response());
     wait_load(&p.worker, 0).await;
     drop(tx);
+}
+
+async fn check_vllm_prefill_failure_before_decode_headers(streaming: bool) {
+    let (mut p, d) = servers().await;
+    let task = dispatch(DispatchKind::Vllm, &p, &d, streaming);
+    p.wait_entered().await;
+    d.wait_entered().await;
+    p.respond((StatusCode::SERVICE_UNAVAILABLE, "prefill overloaded").into_response());
+    let response = result(task).await;
+    assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+    // The router cancelled D, which was still waiting for KV.
+    d.wait_handler_dropped().await;
+    let body = response.into_body().collect().await.unwrap().to_bytes();
+    let body = String::from_utf8_lossy(&body);
+    assert!(body.contains("prefill_error"), "{body}");
+    assert!(
+        body.contains("prefill overloaded"),
+        "P's body reaches the client: {body}"
+    );
+    wait_load(&p.worker, 0).await;
+    wait_load(&d.worker, 0).await;
+}
+
+#[tokio::test]
+async fn vllm_prefill_failure_cancels_pending_streaming_decode() {
+    check_vllm_prefill_failure_before_decode_headers(true).await;
+}
+
+#[tokio::test]
+async fn vllm_prefill_failure_cancels_pending_buffered_decode() {
+    check_vllm_prefill_failure_before_decode_headers(false).await;
+}
+
+#[tokio::test]
+async fn vllm_prefill_failure_interrupts_open_decode_stream() {
+    let (mut p, mut d) = servers().await;
+    let task = dispatch(DispatchKind::Vllm, &p, &d, true);
+    p.wait_entered().await;
+    d.wait_entered().await;
+    let (response, tx) = stream_response(StatusCode::OK);
+    d.respond(response);
+    let response = result(task).await;
+    p.respond(StatusCode::SERVICE_UNAVAILABLE.into_response());
+    let bytes = timeout(Duration::from_secs(5), response.into_body().collect())
+        .await
+        .expect("prefill failure left the decode stream open")
+        .unwrap()
+        .to_bytes();
+    assert!(String::from_utf8_lossy(&bytes).contains("prefill_error"));
+    // The router dropped D's open stream.
+    timeout(Duration::from_secs(5), tx.closed())
+        .await
+        .expect("the decode stream was not dropped");
+    wait_load(&p.worker, 0).await;
+    wait_load(&d.worker, 0).await;
+    drop(tx);
+}
+
+#[tokio::test]
+async fn vllm_prefill_failure_interrupts_buffered_decode_body() {
+    let (mut p, mut d) = servers().await;
+    let task = dispatch(DispatchKind::Vllm, &p, &d, false);
+    p.wait_entered().await;
+    d.wait_entered().await;
+    let (response, tx) = stream_response(StatusCode::OK);
+    d.respond(response);
+    p.respond(StatusCode::SERVICE_UNAVAILABLE.into_response());
+    let response = result(task).await;
+    assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+    drop(response);
+    // The router dropped D's body while it was still being read.
+    timeout(Duration::from_secs(5), tx.closed())
+        .await
+        .expect("the decode body was not dropped");
+    wait_load(&p.worker, 0).await;
+    wait_load(&d.worker, 0).await;
+    drop(tx);
+}
+
+#[tokio::test]
+async fn vllm_prefill_failure_reports_transport_error() {
+    let (p, d) = servers().await;
+    p.task.abort();
+    tokio::task::yield_now().await;
+    let response = result(dispatch(DispatchKind::Vllm, &p, &d, false)).await;
+    assert_eq!(response.status(), StatusCode::BAD_GATEWAY);
+    let body = response.into_body().collect().await.unwrap().to_bytes();
+    assert!(String::from_utf8_lossy(&body).contains("prefill_server_error"));
+    wait_load(&p.worker, 0).await;
+    wait_load(&d.worker, 0).await;
+}
+
+/// A 200 response whose body breaks after its first chunk. `flushed` fires
+/// once the server asks the body for its next chunk, which it does after
+/// writing the headers and the first chunk; the body then fails when `broken`
+/// is sent. On the test's single-threaded runtime the server flushes those
+/// bytes before the test runs again, so the client sees a body-read error
+/// rather than a transport error.
+fn response_broken_after_headers() -> (Response, Arc<Notify>, oneshot::Sender<()>) {
+    let flushed = Arc::new(Notify::new());
+    let (broken, broken_rx) = oneshot::channel::<()>();
+    let signal = flushed.clone();
+    let body = futures_util::stream::unfold(
+        (0, Some(broken_rx), signal),
+        |(step, broken_rx, signal)| async move {
+            match step {
+                0 => Some((
+                    Ok::<_, std::io::Error>(Bytes::from_static(b"{\"choices\":")),
+                    (1, broken_rx, signal),
+                )),
+                1 => {
+                    signal.notify_one();
+                    let _ = broken_rx?.await;
+                    Some((
+                        Err(std::io::Error::other("prefill body interrupted")),
+                        (2, None, signal),
+                    ))
+                }
+                _ => None,
+            }
+        },
+    );
+    let response = Response::builder()
+        .status(StatusCode::OK)
+        .header(CONTENT_TYPE, "application/json")
+        .body(Body::from_stream(body))
+        .unwrap();
+    (response, flushed, broken)
+}
+
+/// A 200 means P finished and its KV waits for D's pull: a body-read error
+/// after it does not fail the request.
+#[tokio::test]
+async fn vllm_prefill_body_read_error_after_success_keeps_decode() {
+    let (mut p, mut d) = servers().await;
+    let task = dispatch(DispatchKind::Vllm, &p, &d, false);
+    p.wait_entered().await;
+    d.wait_entered().await;
+    let (response, flushed, broken) = response_broken_after_headers();
+    p.respond(response);
+    timeout(Duration::from_secs(5), flushed.notified())
+        .await
+        .expect("P's headers were not sent");
+    broken.send(()).unwrap();
+    wait_load(&p.worker, 0).await;
+    d.respond(axum::Json(json!({"choices": []})).into_response());
+    let response = result(task).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    drop(response);
+    wait_load(&d.worker, 0).await;
 }
 
 #[tokio::test]
@@ -1248,6 +1427,35 @@ async fn atom_chunked_http_error_cancels_the_pending_peer() {
         assert_eq!(p.worker.load(), 0);
         assert_eq!(d.worker.load(), 0);
     }
+}
+
+/// A chunked P error whose body stalls: D, which has already allocated KV, is
+/// dropped as soon as P's error status arrives, before P's body is read; the
+/// client then gets P's status and body.
+#[tokio::test]
+async fn atom_chunked_prefill_error_drops_decode_before_reading_the_body() {
+    let (mut p, mut d) = servers().await;
+    let task = dispatch(DispatchKind::AtomChunked, &p, &d, false);
+    p.wait_entered().await;
+    d.wait_entered().await;
+    let (response, body) = stream_response(StatusCode::SERVICE_UNAVAILABLE);
+    p.respond(response);
+    // P's body has not ended, yet D's request and reservation are already gone.
+    d.wait_handler_dropped().await;
+    wait_load(&d.worker, 0).await;
+    assert!(!task.is_finished());
+    body.send(Ok(Bytes::from_static(b"prefill overloaded")))
+        .unwrap();
+    drop(body);
+    let response = result(task).await;
+    assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+    let bytes = response.into_body().collect().await.unwrap().to_bytes();
+    assert!(
+        String::from_utf8_lossy(&bytes).contains("prefill overloaded"),
+        "{bytes:?}"
+    );
+    wait_load(&p.worker, 0).await;
+    assert_eq!(d.worker.load(), 0);
 }
 
 #[tokio::test]
@@ -1582,4 +1790,145 @@ async fn atom_early_handoff_multi_prefill_routes_by_in_flight_prefill_load() {
         (p1.worker.load(), p2.worker.load(), d.worker.load()),
         (0, 0, 0)
     );
+}
+
+/// Places a request of `session` on a prefill of `prefills` with dp_sticky and sends it
+/// through the vLLM dispatch, charged as the planner charges it.
+async fn dispatch_dp_sticky_vllm(
+    router: &PDRouter,
+    policy: &SessionAffinityPolicy,
+    prefills: &[Arc<dyn Worker>],
+    decode: &Arc<dyn Worker>,
+    session: &str,
+    prompt: &str,
+) -> (usize, JoinHandle<Response>) {
+    let mut headers = HeaderMap::new();
+    headers.insert("x-session-id", HeaderValue::from_str(session).unwrap());
+    let info = SelectWorkerInfo {
+        headers: Some(&headers),
+        request_text: Some(prompt),
+        ..Default::default()
+    };
+    let (selected, decision) = policy.select_with_decision(prefills, &info).await;
+    let selected = selected.unwrap();
+    let placement = router
+        .reserve_pair(
+            PlacementPlan::Pair {
+                prefill: prefills[selected].clone(),
+                decode: decode.clone(),
+                prefill_policy: "dp_sticky",
+                decode_policy: "round_robin",
+                prefill_tokens: decision.prefill_tokens.unwrap_or(0),
+            },
+            Some(&headers),
+        )
+        .unwrap();
+    let router = router.clone();
+    let task = tokio::spawn(async move {
+        let context = PDRequestContext {
+            route: "/v1/chat/completions",
+            batch_size: None,
+            is_stream: false,
+            return_logprob: false,
+            request_text: None,
+            tokens: None,
+            media_count: 0,
+            model_id: None,
+            headers: Some(Arc::new(headers.clone())),
+        };
+        router
+            .dispatch_vllm_mooncake_internal(
+                Some(&headers),
+                json!({}),
+                json!({}),
+                context,
+                placement,
+                Instant::now(),
+                None,
+            )
+            .await
+    });
+    (selected, task)
+}
+
+/// dp_sticky places a new prefill session on the rank with the least prefill in
+/// flight; the vLLM prefill leg's completion, failure and cancellation release it.
+#[tokio::test]
+async fn dp_sticky_places_new_sessions_by_in_flight_vllm_prefill() {
+    let prefill = || {
+        IngressBackend::start(WorkerType::Prefill {
+            bootstrap_port: None,
+        })
+    };
+    let (mut p0, mut p1) = (prefill().await, prefill().await);
+    let mut decode = IngressBackend::start(WorkerType::Decode).await;
+    let decode_worker = decode.worker.clone();
+    let prefills = [p0.worker.clone(), p1.worker.clone()];
+    let router = tests::create_test_pd_router();
+    let policy = SessionAffinityPolicy::dp_sticky_prefill(Default::default());
+    // 4096 bytes of routing text stand for 1024 prompt tokens.
+    let prompt = "x".repeat(4096);
+    let place = |session: &'static str| {
+        dispatch_dp_sticky_vllm(
+            &router,
+            &policy,
+            &prefills,
+            &decode_worker,
+            session,
+            &prompt,
+        )
+    };
+
+    let (rank, a) = place("a").await;
+    assert_eq!(rank, 0);
+    assert_eq!((p0.worker.load(), p0.worker.prefill_tokens()), (1, 1024));
+    let (rank, b) = place("b").await;
+    assert_eq!(rank, 1, "rank 0 is prefilling a");
+    let (_, a_prefill) = p0.next_request().await;
+    let (_, b_prefill) = p1.next_request().await;
+
+    // Completion releases rank 0, which then takes c over rank 1 (equal sessions).
+    a_prefill.send(prefill_response()).unwrap();
+    wait_load(&p0.worker, 0).await;
+    assert_eq!(p0.worker.prefill_tokens(), 0);
+    let (rank, c) = place("c").await;
+    assert_eq!(rank, 0);
+
+    // A failed prefill releases rank 0: d goes there though it holds two sessions.
+    let (_, c_prefill) = p0.next_request().await;
+    c_prefill
+        .send(StatusCode::SERVICE_UNAVAILABLE.into_response())
+        .unwrap();
+    // The failed prefill ends c's request with P's status and drops its decode.
+    assert_eq!(result(c).await.status(), StatusCode::SERVICE_UNAVAILABLE);
+    wait_load(&p0.worker, 0).await;
+    assert_eq!(p0.worker.prefill_tokens(), 0);
+    let (rank, d_task) = place("d").await;
+    assert_eq!(rank, 0);
+
+    // A cancelled request aborts its prefill leg and releases rank 0.
+    let (_, _d_prefill) = p0.next_request().await;
+    d_task.abort();
+    assert!(d_task.await.unwrap_err().is_cancelled());
+    wait_load(&p0.worker, 0).await;
+    assert_eq!(p0.worker.prefill_tokens(), 0);
+    assert_eq!(p1.worker.prefill_tokens(), 1024, "b is still prefilling");
+    let (rank, e) = place("e").await;
+    assert_eq!(rank, 0);
+    let (_, e_prefill) = p0.next_request().await;
+
+    for reply in [b_prefill, e_prefill] {
+        reply.send(prefill_response()).unwrap();
+    }
+    // vLLM sends decode beside prefill; it answers only now.
+    let _decode = tokio::spawn(async move {
+        while let Some((_, reply)) = decode.requests.recv().await {
+            let _ = reply.send(axum::Json(json!({"choices": []})).into_response());
+        }
+    });
+    for task in [a, b, e] {
+        assert_eq!(result(task).await.status(), StatusCode::OK);
+    }
+    wait_load(&p0.worker, 0).await;
+    wait_load(&p1.worker, 0).await;
 }

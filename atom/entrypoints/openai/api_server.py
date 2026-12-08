@@ -60,7 +60,8 @@ from atom.kv_transfer.disaggregation.mooncake.endpoint import (
     producer_endpoint,
 )
 from atom.model_engine.arg_utils import EngineArgs
-from atom.model_engine.llm_engine import InputOutputProcessor, load_tokenizer
+from atom.model_engine.llm_engine import load_tokenizer
+from atom.model_engine.per_request_state import STATE_MODEL_TYPES
 from atom.model_engine.request import RequestOutput
 from atom.model_engine.segment_tokenizer import PrefixEncoding
 from atom.model_engine.sequence import leaves_media_on_prefill, new_token_ids
@@ -1164,8 +1165,7 @@ def _per_request_state_under_dcp(cfg) -> bool:
     # Not checkable at startup on P: P learns D's DCP only from a request.
     return (
         cfg.decode_context_parallel_size > 1
-        and cfg.hf_config.model_type
-        in InputOutputProcessor._per_req_cache_model_types()
+        and cfg.hf_config.model_type in STATE_MODEL_TYPES
     )
 
 

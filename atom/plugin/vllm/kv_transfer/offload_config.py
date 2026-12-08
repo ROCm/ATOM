@@ -1,4 +1,6 @@
 # SPDX-License-Identifier: MIT
+# Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026 ATOM Project Contributors
 """Present a ``VllmConfig`` as the config ATOM's offload path expects.
 
 ATOM's offload code was written against ``atom.config.Config``. It reads a
@@ -214,6 +216,10 @@ class OffloadConfigShim:
         self.offload_page_hf_geometry = getattr(
             vllm_config, _PAGE_GEOMETRY_ATTR, None
         ) or _page_hf_geometry(self.hf_config, v41=is_v41)
+
+        # vLLM runs the workers: no ATOM engine serves them a KV progress
+        # doorbell (`progress_doorbell.serve`).
+        self.kv_progress_doorbell_addr = None
 
         self.parallel_config = parallel_config
         self.pipeline_parallel_size = int(

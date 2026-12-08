@@ -682,18 +682,23 @@ class DeepseekV41MetadataBuilder(CommonAttentionBuilder):
             zip(batch.req_ids, batch.num_scheduled_tokens, batch.context_lens)
         ):
             length, end = int(length), int(end)
+            # A fabricated request stands where its batch puts it (a warmup
+            # verify comes with its prefix): it has no previous verdict to
+            # shift its start (`start_positions`) or settle it later.
+            position = (
+                end - length
+                if start_positions is None or batch.is_dummy_run
+                else int(start_positions[i])
+            )
             if batch.is_dummy_run:
-                # Warmup uses private scratch. A dummy rank may never mutate
-                # a live slot or PAGE, even when its fabricated block ID is 0.
-                position = 0
-                count = -(-length // self.block_size)
+                # Only its storage differs: private scratch, since a dummy
+                # rank may never mutate a live slot or PAGE, even when its
+                # fabricated block ID is 0.
+                count = -(-(position + length) // self.block_size)
                 blocks = np.arange(next_page, next_page + count, dtype=np.int32)
                 next_page += count
                 slot = len(spans)
             else:
-                position = (
-                    end - length if start_positions is None else int(start_positions[i])
-                )
                 blocks = batch.block_tables[i]
                 slot = slots[i]
             spans.append(RequestSpan(request_id, position, offset, length, slot))
@@ -932,7 +937,7 @@ class DeepseekV41MetadataBuilder(CommonAttentionBuilder):
         out over them are restaged (`stage_positions`). True when a request
         moved, its compress plans then the caller's to rebuild. Nothing else
         a step stages depends on where its requests start."""
-        if batch.is_dummy_run:  # fabricated requests start at 0 whatever
+        if batch.is_dummy_run:  # fabricated requests have no verdict to move them
             return False
         moved = False
         for i, (span, head) in enumerate(zip(spans, heads.tolist())):

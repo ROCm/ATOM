@@ -7,21 +7,22 @@
 """K2b ``moe``: one Kimi-K3 latent-MoE layer, from the MoE input row x to the
 layer's output, every TP reduction inside the kernel.
 
-One launch a layer and rank, ``BLOCKS`` x ``THREADS``, up to ``MAX_ROWS``
-rows: the MFMA's B operand holds 16 token rows, so past 16 the GEMVs after
-lnorm and the final reduce run a token group at a time (``group_view``). The original path (vLLM ROCm, see MOE_SPEC.md) replicates the
-router and the latent down projection on every rank; here each rank computes
-its eighth and the rows are all-gathered over the peer buffer.
+Stages ``layer.build`` places in K2's launch, up to ``MAX_ROWS`` rows: the
+MFMA's B operand holds 16 token rows, so past 16 the GEMVs after lnorm and the
+final reduce run a token group at a time (``group_view``). The original path
+(vLLM ROCm) replicates the router and the latent down projection on every
+rank; here each rank computes its eighth and the rows are all-gathered over
+the peer buffer.
 
-    early (CTAs 0 .. 130, one task each, x the row AttnRes publishes (XRDY);
-    weights first):
+    early (one task each, x the row K2a's AttnRes publishes (XRDY); weights
+    first):
       router  (7 x 16 rows of this rank's 112 experts, 4 K parts): fp32
               partial logits -> every rank's RLOGP
       latent  (28 x 16 rows of this rank's 448): bf16, quantized once a
               32-column block (two row groups) to MXFP4 as aiter's inline
               quant -> every rank's LATQ / LATSC
       sgu     (96 x 16 rows of the shared gate | up): bf16 -> SGU
-    route   (S, CTAs 131 ..): sigmoid (v_rcp), + bias, top-16, the pre-bias
+    route   (S): sigmoid (v_rcp), + bias, top-16, the pre-bias
             sigmoids renormalized (IEEE 1 / sum) -> ROUTE (every rank alike)
     sdown   (448 x 16 rows, K 768): SiTU of SGU (vLLM's kernel) -> bf16 ->
             GEMV -> bf16 partial; this rank's up columns -> SHP (plain, SHRDY
@@ -55,9 +56,7 @@ from flydsl.expr.typing import T, as_ir_value
 
 from atom.models.kimi_k3.mono.config import group_rows, groups
 from atom.models.kimi_k3.mono.kernels import token_groups
-from atom.models.kimi_k3.mono.kernels.attention.kda import (
-    TG,
-)
+from atom.models.kimi_k3.mono.kernels.attention.kda import TG
 from atom.mono.device import gemv, queue, route
 from atom.mono.device.lane_max import lane_amax
 from atom.mono.device.mx import (
@@ -106,11 +105,7 @@ from atom.mono.device.select import (
 from atom.mono.device.stamps import stamp
 from atom.mono.device.sync import publish
 from atom.mono.plan.execution import BLOCKS, THREADS, WAVES
-from atom.mono.plan.layout import (
-    PAIR_BYTES,
-    byte_layout,
-    pair_layout,
-)
+from atom.mono.plan.layout import PAIR_BYTES, byte_layout, pair_layout
 
 REGIONS = (
     "sgu",
@@ -238,8 +233,8 @@ def group_row(src, t, s):
 
 @dataclass(frozen=True)
 class MoeBuild:
-    """K2b's regions' shape (``scratch_layout`` / ``plain_layout``): the layer
-    kernel (``layer.K2Build``) runs its stages."""
+    """The step's shape ``scratch_layout`` / ``plain_layout`` size K2b's
+    regions for."""
 
     tokens: int
 
@@ -375,12 +370,12 @@ def pk_fp4_bf16(old, word, scale, j):
 
 # ---------------------------------------------------------------- early
 @traced
-def early_out(c, kind, i, q, red, t0=0):
+def early_out(c, kind, i, q, red, t0=0, scales=None):
     """Task (i, q) of ``kind`` (0 router, 1 latent, 2 sgu): its 16 rows for
     tokens t0 .. (``red`` holds that token group). The router's parts q > 0
     each send their fp32 partial to every rank's RLOGP, where the route adds
-    them in part order (``route_logits``); the latent: ``latent_out``;
-    sgu bf16 to SGU."""
+    them in part order (``route_logits``); the latent: ``latent_out``; sgu
+    bf16 to SGU (``scales``: a ``w8`` sgu's, ``gemv.pair_scales``)."""
     s, tid = c["S"], c["tid"]
     sg = group_rows(s, t0 // TG)
     if const_expr(kind == 1):
@@ -390,8 +385,7 @@ def early_out(c, kind, i, q, red, t0=0):
         if tid < (ROWS // 2) * sg:
             rp = tid % (ROWS // 2)
             t = tid // (ROWS // 2)
-            v0 = bf16_round(row_sum(red, 2 * rp, t))
-            v1 = bf16_round(row_sum(red, 2 * rp + 1, t))
+            v0, v1 = gemv.row_pair(red, rp, t, scales)
             c["put_bf"](c["sgu"], (t0 + t) * 2 * SI + i * ROWS + 2 * rp, [v0, v1])
     elif tid < ROWS * sg:
         r = tid % ROWS
@@ -488,6 +482,12 @@ def early_shape(kind):
     }[kind]
 
 
+def early_w8(c, kind):
+    """Whether early ``kind``'s weight is FP8 (``w8``): sgu's alone, the
+    router and the latent are not dense linears of the quant."""
+    return kind == 2 and c["w8"]
+
+
 def early_loads(c, kind, i, q):
     """Early task (i, q) of ``kind``'s weights for this wave: issued as early as
     the CTA can, then ``early_compute`` takes them."""
@@ -509,6 +509,7 @@ def early_loads(c, kind, i, q):
             ldk=HIDDEN,
             k0=q * klen + k0,
             paired=True,
+            w8=early_w8(c, kind),
         )
         for k0, n in gemv.slabs(klen, min(c["S"], TG))
     ]
@@ -528,25 +529,29 @@ def early_compute(c, kind, i, q, ops):
     klen, _ = early_shape(kind)
     plan = gemv.slabs(klen, sg)
     xrow = gemv.slab_width(klen, sg) + gemv.LDS_PAD
+    scales = None
+    if const_expr(early_w8(c, kind)):
+        scales = gemv.pair_scales(c["args"]["w_sgu_s"], i * ROWS, tid)
     if tid < c["xflags"]:
         c["poll"]([(c["xrdy"], tid, 1)])
     if const_expr(kind == 2 and yield_pays(s)):
         wait_estg(c)
     gpu.barrier()
     if const_expr(groups(s) > 1):
-        acc = early_units(c, q, klen, [op for sl_ops in ops for op in sl_ops])
+        acc = early_units(
+            c, q, klen, [op for sl_ops in ops for op in sl_ops], early_w8(c, kind)
+        )
         for g in range_constexpr(groups(s)):
             fx.ptr_store(acc[g], red + (wave * 64 + lane) * 4)
             gpu.barrier()
             if const_expr(g == 0):
                 early_staged(c, kind, i, q)
-            early_out(c, kind, i, q, red, TG * g)
+            early_out(c, kind, i, q, red, TG * g, scales)
         return
     # one token group: its rows staged a slab at a time against the slab's
     # weights. ``range_constexpr`` + indexing, not ``enumerate``: this body is
     # AST-rewritten (``@traced``), and a ``for`` over an arbitrary Python
     # iterable with tuple unpacking is not a form the rewriter is meant to see.
-    src, cm = c["xbuf"], CM_DEV
     acc = None
     for sl in range_constexpr(len(plan)):
         k0 = plan[sl][0]
@@ -555,13 +560,15 @@ def early_compute(c, kind, i, q, ops):
             # the previous slab's readers before its LDS is overwritten
             gpu.barrier()
         gemv.rows_to_lds(
-            tid, src, n, sg, c["xl"], xrow, cm, ldk=HIDDEN, k0=q * klen + k0
+            tid, c["xbuf"], n, sg, c["xl"], xrow, CM_DEV, ldk=HIDDEN, k0=q * klen + k0
         )
-        acc = gemv.mfmas(lane, wave, c["xl"], xrow, n, sg, ops[sl], acc)
+        acc = gemv.mfmas(
+            lane, wave, c["xl"], xrow, n, sg, ops[sl], acc, early_w8(c, kind)
+        )
     fx.ptr_store(acc, red + (wave * 64 + lane) * 4)
     gpu.barrier()
     early_staged(c, kind, i, q)
-    early_out(c, kind, i, q, red, 0)
+    early_out(c, kind, i, q, red, 0, scales)
 
 
 @traced
@@ -592,7 +599,7 @@ def wait_estg(c):
         c["poll"]([(c["estg"], c["tid"], 1)])
 
 
-def early_units(c, q, klen, ops):
+def early_units(c, q, klen, ops, w8=False):
     """``early_compute`` past one token group: ``gemv.staged_copies`` over the
     units -- a column group (``gemv.KGROUP``) of a token group -- x copied by
     LDS DMA one unit ahead (``ops``: ``gemv.loads``' entries, one a column
@@ -601,7 +608,6 @@ def early_units(c, q, klen, ops):
     lane, wave, G = c["lane"], c["wave"], groups(c["S"])
     xrow = gemv.KGROUP + gemv.LDS_PAD
     bufs = [c["xl"], c["xl"] + TG * xrow // 2]
-    src, cm = c["xbuf"], CM_DEV
 
     def width(i):
         return min(gemv.KGROUP, klen - i * gemv.KGROUP)
@@ -616,14 +622,14 @@ def early_units(c, q, klen, ops):
         i, g = units[u]
         col = q * klen + i * gemv.KGROUP
         gemv.dma_rows(
-            rsrc(src), wave, lane, rows(g), HIDDEN * 2, width(i) * 2, buf, xrow // 2,
-            cm, src_at=(TG * g * HIDDEN + col) * 2,
+            rsrc(c["xbuf"]), wave, lane, rows(g), HIDDEN * 2, width(i) * 2, buf,
+            xrow // 2, CM_DEV, src_at=(TG * g * HIDDEN + col) * 2,
         )  # fmt: skip
 
     def multiply(u, buf):
         i, g = units[u]
         acc[g] = gemv.mfmas_unit(
-            lane, wave, buf, xrow, i, klen, rows(g), ops[i], acc[g]
+            lane, wave, buf, xrow, i, klen, rows(g), ops[i], acc[g], w8
         )
 
     gemv.staged_copies(len(units), bufs, copy, multiply)
@@ -1338,10 +1344,13 @@ def stage_sdown(c, j, ops):
     tid = c["tid"]
     lo = c["rank"] * UP_TASKS
     mine = (j >= lo) & (j < lo + UP_TASKS)
+    scales = None
+    if const_expr(c["w8"]):
+        scales = gemv.pair_scales(c["args"]["w_sd_s"], j * ROWS, tid)
     for g in range_constexpr(groups(c["S"])):
         if const_expr(g):
             gpu.barrier()  # the previous group's readers of ``red``
-        sdown_rows(group_view(c, g), j, ops, TG * g)
+        sdown_rows(group_view(c, g), j, ops, TG * g, scales)
     publish(
         c["put"],
         c["shrdy"],
@@ -1353,11 +1362,12 @@ def stage_sdown(c, j, ops):
 
 
 @traced
-def sdown_rows(c, j, ops, t0):
-    """``stage_sdown`` for one token group: h rows t0 .. of LDS."""
+def sdown_rows(c, j, ops, t0, scales=None):
+    """``stage_sdown`` for one token group: h rows t0 .. of LDS (``scales``: a
+    ``w8`` shared down's, ``gemv.pair_scales``)."""
     s, tid, lane, wave, red = c["S"], c["tid"], c["lane"], c["wave"], c["red"]
     hrow = SI + gemv.LDS_PAD
-    acc = gemv.mfmas(lane, wave, c["xl"] + t0 * hrow // 2, hrow, SI, s, ops)
+    acc = gemv.mfmas(lane, wave, c["xl"] + t0 * hrow // 2, hrow, SI, s, ops, w8=c["w8"])
     fx.ptr_store(acc, red + (wave * 64 + lane) * 4)
     gpu.barrier()
     lo = c["rank"] * UP_TASKS
@@ -1365,8 +1375,7 @@ def sdown_rows(c, j, ops, t0):
     if tid < (ROWS // 2) * s:
         rp = tid % (ROWS // 2)
         tt = tid // (ROWS // 2)
-        v0 = bf16_round(row_sum(red, 2 * rp, tt))
-        v1 = bf16_round(row_sum(red, 2 * rp + 1, tt))
+        v0, v1 = gemv.row_pair(red, rp, tt, scales)
         if mine:
             w = (
                 fx.Vector.from_elements([v0, v1], fx.Float32)
@@ -1431,7 +1440,9 @@ def run_sdown(c, bid, w_sd):
             stage_sdown(
                 c,
                 j,
-                gemv.loads(c["lane"], c["wave"], w_sd, j * ROWS, SI, paired=True),
+                gemv.loads(
+                    c["lane"], c["wave"], w_sd, j * ROWS, SI, paired=True, w8=c["w8"]
+                ),
             )
         more = k < SD_TASKS
 
