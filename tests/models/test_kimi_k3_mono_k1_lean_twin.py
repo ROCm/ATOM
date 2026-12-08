@@ -44,6 +44,7 @@ def test_lean_staging_writes_what_the_default_writes(rows, replay):
         key = replace(case.key, **{"gemv_unit": 2, "x_ahead": 1, **staging})
         assert not k1.lds_refusal(key)
         runs[name] = _launch(replace(case, key=key), state16=True)
+    assert runs["default"]["core"].any(), "K1 wrote no core rows"
     for name in [*case.written, "rstate"]:
         assert torch.equal(
             _bits(runs["lean"][name]), _bits(runs["default"][name])
