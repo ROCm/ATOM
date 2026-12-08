@@ -113,6 +113,14 @@ class AttentionBackend(ABC):
 class AttentionMetadataBuilder(ABC, Generic[T]):
     """Abstract class for attention metadata builders."""
 
+    # Whether the builder keeps state it read from the checkpoint itself: a
+    # write of other weights in place (a weight cache `load`) leaves it.
+    keeps_checkpoint_state = False
+
+    #: The builder holding the per-request state when this one does not: a
+    #: draft's, set by `ModelRunner` once every builder exists.
+    state_owner = None
+
     @abstractmethod
     def __init__(self, block_size: int) -> None:
         """Create the builder, remember some configuration and parameters."""
@@ -580,6 +588,18 @@ class AttentionMetadataBuilder(ABC, Generic[T]):
         declarations. A rollout sleep frees the runner's paged buffer, and a
         pool's views would hold it alive; `allocate_kv_cache_tensors` puts the
         backing back. A builder that holds no pool has nothing to drop.
+        """
+
+    def keeps_request_state(self) -> bool:
+        """Whether this builder keeps state per request that only
+        `release_requests` frees. Reported to the engine through
+        `ModelRunner.get_num_blocks`, which then sends finished requests."""
+        return False
+
+    def release_requests(self, request_ids) -> None:
+        """Free what this builder keeps per request for the finished
+        `request_ids`, after the last forward that carries them. A builder
+        that keeps nothing per request has nothing to free.
         """
 
     def build_kv_cache_tensor(self, module):
@@ -1693,12 +1713,14 @@ class CommonAttentionBuilder(PoolRowsMixin, AttentionMetadataBuilder[T], Generic
         the LM head runs every running token, and `postprocess` cuts back to
         the scheduled ones, the one place it does.
         """
-        # Run state maintenance on the compute stream before the forward.
+        # Run state maintenance on the compute stream before the forward, on
+        # whichever builder holds the state.
         state_ops = batch.state_maintenance_ops
+        owner = self.state_owner or self
         if state_ops.relocations:
-            self.relocate_state_slots(state_ops.relocations)
+            owner.relocate_state_slots(state_ops.relocations)
         if state_ops.checkpoint_stores or state_ops.checkpoint_restores:
-            self.execute_paged_state_copies(
+            owner.execute_paged_state_copies(
                 state_ops.checkpoint_stores, state_ops.checkpoint_restores
             )
         if state_ops.block_copies:
@@ -1713,6 +1735,9 @@ class CommonAttentionBuilder(PoolRowsMixin, AttentionMetadataBuilder[T], Generic
             built = self.prepare_decode(
                 batch, running_bs, running_tokens, max_seqlen_q, ubatch_slices
             )
+        if owner is not self:
+            # Its step addressing reads the positions and rows staged above.
+            owner.stage_step(batch, running_bs, running_tokens)
         attn_metadata = built[0]
         if attn_metadata.batch_id_per_q_token is None:
             # Published with the query prefix (`prepare_query_metadata`).

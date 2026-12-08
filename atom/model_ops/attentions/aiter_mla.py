@@ -54,6 +54,7 @@ from atom.model_ops.attention_mla import (
     mla_dense_min_query_heads,
     mla_kernel_num_heads,
 )
+from atom.model_ops.attentions.nvfp4_mla import Nvfp4MlaFormat
 from atom.model_ops.attentions.selection_pack import (
     pack_row_selections,
 )
@@ -398,6 +399,7 @@ class AiterMLAMetadataBuilder(CommonAttentionBuilder):
     # field, as tests do.
     _indexer_fp4 = False
     mtp_keeps_selection = False
+    kv_format = None
 
     def _global_num_draft_layers(self) -> int:
         """Return draft layers in the target MLA pool across all PP stages."""
@@ -519,6 +521,9 @@ class AiterMLAMetadataBuilder(CommonAttentionBuilder):
         # Set by `allocate_kv_cache_tensors`, which runs long after
         # construction -- on the P/D decode side too, over the imported pool.
         self.kv_pool: MlaKvPool | None = None
+        # The MLA KV format when it is not the FP8 pool's: `Nvfp4MlaFormat`
+        # under `--kv-cache-dtype nvfp4`, with its workspaces (built below).
+        self.kv_format: Nvfp4MlaFormat | None = None
         # Each prefill batch's host-side sparse plan, by buffer prefix, from
         # `_stage_prefill_batch` to `_finish_prefill_batch`; None for a dense
         # one.
@@ -784,6 +789,12 @@ class AiterMLAMetadataBuilder(CommonAttentionBuilder):
             )
         mla_metadata["kv_last_page_lens"].cpu.fill_(1)
         mla_metadata["kv_last_page_lens"].copy_to_gpu()
+        if config.mla_kv_format == "nvfp4":
+            # Each row's BF16 tail-ring row, staged per step with the other
+            # decode metadata so a captured graph reads the same address.
+            mla_metadata["nvfp4_tail_slots"] = CpuGpuBuffer(
+                self.max_bs, publication_group="mla_csr", **i32_kwargs
+            )
         if self.is_sparse:
             mla_metadata["cu_seqlen_ks"] = CpuGpuBuffer(
                 self.max_num_batched_tokens,
@@ -1011,6 +1022,17 @@ class AiterMLAMetadataBuilder(CommonAttentionBuilder):
 
         if config.enable_tbo:
             self._allocate_ubatch_buffers(max_seqlen_qo)
+        if config.mla_kv_format == "nvfp4":
+            Nvfp4MlaFormat.check(self)
+            layers = self._kv_pool_layers()
+            if layers:
+                self.kv_format = Nvfp4MlaFormat(
+                    self.max_bs,
+                    layers,
+                    mla_kv_entry_dim(hf_config),
+                    self.block_table_cols,
+                    model_runner.device,
+                )
 
     def h2d_group_members(self) -> dict[str, tuple[str, ...]]:
         # Ready together before `kv_indices_generate_triton`, the step's first
@@ -1021,6 +1043,7 @@ class AiterMLAMetadataBuilder(CommonAttentionBuilder):
             "sparse_kv_indptr",
             "index_row_ends",
             "index_mtp_row_ends",
+            "nvfp4_tail_slots",
         )
         sparse_prefill = (
             "cu_seqlen_ks",
@@ -1496,6 +1519,8 @@ class AiterMLAMetadataBuilder(CommonAttentionBuilder):
     def release_kv_pools(self) -> None:
         if self.kv_pool is not None:
             self.kv_pool.release()
+        if self.kv_format is not None:
+            self.kv_format.unbind(m.impl for m in self.pool_rows.get(MLA_ROWS, {}))
 
     def _module_kinds(self, module) -> tuple:
         """One row space: the MLA layers, target and shared draft alike."""
@@ -1546,11 +1571,18 @@ class AiterMLAMetadataBuilder(CommonAttentionBuilder):
             if runner.has_mla_indexer
             else {}
         )
+        layers = self._kv_pool_layers()
         return MlaKvPool(
-            layers=self._kv_pool_layers(),
+            layers=layers,
             block_size=runner.block_size,
             entry_dim=mla_kv_entry_dim(hf_config),
             kv_dtype=kv_cache_torch_dtype(runner.config.kv_cache_dtype),
+            # `__init__` chose the format and checked it.
+            cache_fields=(
+                self.kv_format.cache_fields(layers, runner.block_size)
+                if self.kv_format is not None
+                else None
+            ),
             **indexer,
         )
 
@@ -1576,6 +1608,26 @@ class AiterMLAMetadataBuilder(CommonAttentionBuilder):
         hf_config = runner.config.hf_config
         self.kv_pool = self._declare_kv_pool()
         self.kv_pool.allocate(blocks, runner.device, buf=buf)
+        layers = self._kv_pool_layers()
+        if self.kv_format is not None:
+            # The paged pool is the FP4 cache: one scheduler block is one page,
+            # so `blocks` is the page count. No FP8 rows are allocated.
+            cache = self.kv_format.build_cache(
+                layers,
+                blocks,
+                mla_kv_entry_dim(hf_config),
+                self.kv_pool.field("kv_nope"),
+                self.kv_pool.field("kv_aux"),
+                runner.device,
+            )
+            logger.info(
+                "NVFP4 MLA cache: %d layers x %d pages, %.1f GiB FP4 (paged pool, "
+                "no FP8 rows) + %.2f GiB BF16 tail",
+                layers,
+                blocks,
+                self.kv_pool.pool_bytes(blocks) / 2**30,
+                cache.ring.nbytes() / 2**30,
+            )
         out: dict = {}
         if runner.has_mla_indexer:
             index_cache_layer_ids, _ = self._index_cache_layout()
@@ -1608,9 +1660,14 @@ class AiterMLAMetadataBuilder(CommonAttentionBuilder):
         # The row the sizing walk gave this module. Its `layer_num` would
         # agree only while every layer of the model is MLA and this is stage 0.
         row = self.pool_rows[MLA_ROWS][module]
-        # The pool's slice is `[blocks, rows, dim]`; MLA addresses by row, so
-        # the block axis folds away. Contiguous, so this is a view.
-        kv_cache = self.kv_pool.layer("kv", row).view(-1, 1, self.kv_pool.entry_dim)
+        if self.kv_format is not None:
+            # `k_cache` is the C plane, `[pages, 16384]` uint8. No FP8 writer
+            # or reader runs under NVFP4; the planes are reached through impl.kv_format.
+            kv_cache = self.kv_pool.layer("kv_nope", row)
+        else:
+            # The pool's slice is `[blocks, rows, dim]`; MLA addresses by row,
+            # so the block axis folds away. Contiguous, so this is a view.
+            kv_cache = self.kv_pool.layer("kv", row).view(-1, 1, self.kv_pool.entry_dim)
         module.max_model_len = runner.config.max_model_len
         index_cache = None
         index_scale = None
@@ -1652,6 +1709,10 @@ class AiterMLAMetadataBuilder(CommonAttentionBuilder):
                     -1, 1, runner.aligned_index_dim
                 )
         module.kv_cache = kv_cache
+        if self.kv_format is not None:
+            # `module` is the paged Attention wrapper; MLAAttention.forward_impl
+            # runs on its `impl`.
+            self.kv_format.bind(module.impl, row)
         return KVCacheTensor(
             layer_num=module.layer_num,
             k_cache=kv_cache,
@@ -1674,6 +1735,11 @@ class AiterMLAMetadataBuilder(CommonAttentionBuilder):
 
         runner = self.model_runner
         if self.kv_pool is None:
+            return None
+        if self.kv_format is not None:
+            # P/D transports and offload parse one packed latent region per
+            # layer; the FP4 planes are not that layout, and
+            # `Nvfp4MlaFormat.check` refuses KV transfer.
             return None
         from atom.kv_transfer.disaggregation.factory import KVConnectorFactory
 
@@ -2097,7 +2163,23 @@ class AiterMLAMetadataBuilder(CommonAttentionBuilder):
             batch, running_bs, running_tokens, group
         )
         self._attach_selection(attn_metadata)
+        if self.kv_format is not None and not batch.is_dummy_run:
+            prefill = self.prefill_batch(batch, running_tokens)
+            self.kv_format.stage_prefill(
+                attn_metadata,
+                batch.req_ids[: prefill.scheduled_bs],
+                prefill.cached_lens,
+                prefill.seqlens_q,
+                prefill.block_tables,
+            )
         return attn_metadata, positions
+
+    def keeps_request_state(self) -> bool:
+        return self.kv_format is not None
+
+    def release_requests(self, request_ids) -> None:
+        if self.kv_format is not None:
+            self.kv_format.release_requests(request_ids)
 
     def stage_ubatch_prefill(self, batch, attn_metadata, ubatches, pcp_groups):
         groups = super().stage_ubatch_prefill(
@@ -3399,13 +3481,18 @@ class AiterMLAMetadataBuilder(CommonAttentionBuilder):
 
         if self.dcp_world_size > 1:
             # DCP round-robin: each new token is written only on the rank
-            # owning its global pos.
-            slots = [
-                self._dcp_round_robin_slot(block_tables[request], pos)
-                for request, pos in zip(
-                    np.repeat(np.arange(scheduled_bs), lengths), positions
-                )
-            ]
+            # owning its global pos. Pre-KV dummy warmup has no page tables
+            # and bypasses attention, so it has no valid write destinations.
+            slots = (
+                -1
+                if batch.is_dummy_run
+                else [
+                    self._dcp_round_robin_slot(block_tables[request], pos)
+                    for request, pos in zip(
+                        np.repeat(np.arange(scheduled_bs), lengths), positions
+                    )
+                ]
+            )
         else:
             slots = slot_mapping(
                 positions,
@@ -3551,6 +3638,12 @@ class AiterMLAMetadataBuilder(CommonAttentionBuilder):
             counts["index_mtp_row_ends"] = running_tokens
         if self.dcp_world_size > 1:
             counts["g_kv_indptr"] = running_bs + 1
+        if self.kv_format is not None:
+            reqs = () if batch.is_dummy_run else batch.req_ids[:scheduled_bs]
+            var["nvfp4_tail_slots"].np[:running_bs] = self.kv_format.decode_rows(
+                reqs, running_bs
+            )
+            counts["nvfp4_tail_slots"] = running_bs
         group.set_counts(counts)
         ctx["block_tables"] = block_table_state(var["block_tables"]).stage(
             running_bs, group
@@ -3566,6 +3659,10 @@ class AiterMLAMetadataBuilder(CommonAttentionBuilder):
             **ctx,
         )
         attn_metadata.dtype_q = self.dtype_q
+        if self.kv_format is not None:
+            self.kv_format.stage_decode(
+                attn_metadata, var["nvfp4_tail_slots"].gpu[:running_bs]
+            )
 
         # Round-robin CP global kv_indptr (only under DCP; None otherwise so the
         # non-DCP / qlen=1 paths keep the plain kernel). Consumed by
@@ -3617,6 +3714,8 @@ class AiterMLAMetadataBuilder(CommonAttentionBuilder):
             self.block_ratio,
             attn_metadata.max_seqlen_k,
         )
+        if self.kv_format is not None:
+            self.kv_format.finish_decode(attn_metadata, running_bs)
 
         is_sparse_mtp = self.is_sparse and max_seqlen_q > 1
         if is_sparse_mtp:
@@ -3825,6 +3924,15 @@ class AiterMLAMetadataBuilder(CommonAttentionBuilder):
             self.capture_ubatch_decode(
                 attn_metadata, bs, decode_ubatch_slices, max_q_len
             )
+        if self.kv_format is not None:
+            # No request is live in a capture: every row uses the scratch tail
+            # row, and its slot (PAD) makes the FP4 producer skip the write.
+            tail = var["nvfp4_tail_slots"]
+            tail.acquire_write()
+            tail.np[:bs] = self.kv_format.cache.pad_row
+            tail.copy_to_gpu(bs)
+            self.kv_format.stage_decode(attn_metadata, tail.gpu[:bs])
+            self.kv_format.finish_decode(attn_metadata, bs)
         positions = var["positions"].copy_to_gpu(scheduled_tokens)
         context = Context(
             positions=positions,

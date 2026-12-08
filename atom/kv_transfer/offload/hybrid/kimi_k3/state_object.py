@@ -119,6 +119,9 @@ class StateByteCodec:
             self.entry_bytes / (1 << 20),
         )
 
+    def close(self) -> None:
+        """Nothing to release: the CPU pool is the storage manager's."""
+
     def bind_storage_manager(self, storage_manager) -> None:
         self._local_cpu = _local_cpu_lru(storage_manager)
         self._storage = storage_manager
@@ -157,7 +160,8 @@ class StateByteCodec:
             torch.uint8,
         )
 
-    def put(self, h: int, unit_ids, on_source_released=None) -> bool:
+    def put(self, h: int, unit_ids, on_source_released=None, deadline=None) -> bool:
+        # Its connector sets no `deadline` (`_state_transfer_deadline`).
         # Bound state independently of KV while retaining the shared allocator.
         # Only stores serialize; a load holds its MemoryObj reference while
         # unpacking, so removing its cache entry cannot free live bytes.
@@ -277,12 +281,7 @@ class StateByteCodec:
         # and shrinking the CPU pool one entry per failure. `get` guards its own
         # reference with `finally` for the same reason.
         try:
-            segments = getattr(self._backend, "page_unit_segments", None)
-            if callable(segments):
-                ptrs, sizes = segments(unit_ids)
-                self._staged.pack_segments(ptrs, sizes, obj)
-            else:
-                self._staged.pack(self._backend.page_unit_views(unit_ids), obj)
+            self._staged.pack_units(self._backend, unit_ids, obj)
             # Source first: `pack` has synchronized the stream that reads the
             # units, so nothing on the device touches them from here.
             if on_source_released is not None:
@@ -293,7 +292,7 @@ class StateByteCodec:
             raise
         return True
 
-    def get(self, h: int, slot) -> bool:
+    def get(self, h: int, slot, deadline=None) -> bool:
         """Load one image back into `slot`. False on a miss.
 
         `slot` is whatever the bound backend addresses an entry by, and is

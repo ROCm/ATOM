@@ -12,6 +12,13 @@ use super::{
     tokenizer::tokenizer_registry_with_hf,
 };
 
+/// Registers `worker` with the profile it sets as its model's first worker
+/// (`ModelProfile`), keeping the tokenizer the test loaded.
+pub(crate) fn register_worker(ctx: &AppContext, worker: Arc<dyn Worker>) {
+    ctx.model_profiles.set(ctx, worker.as_ref());
+    ctx.worker_registry.register(worker);
+}
+
 pub(crate) fn app_context() -> Arc<AppContext> {
     app_context_with(Vec::new())
 }

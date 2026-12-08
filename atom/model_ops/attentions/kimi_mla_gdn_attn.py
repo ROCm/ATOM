@@ -599,7 +599,7 @@ class _KimiMLAGDNCommon(PageUnitGeometryMixin, GDNStateMixin):
             decode_keep=self._decode_keep(),
             readable_midstep=True,
             midstep_grid=1,
-            midstep_min_offset=self._conv_state_len(),
+            midstep_min_offset=self._midstep_min_offset(),
         )
 
     def _checkpoint_targets(self, batch) -> dict | None:

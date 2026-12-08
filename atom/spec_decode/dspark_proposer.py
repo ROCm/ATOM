@@ -839,7 +839,11 @@ class DSparkProposer(Drafter):
                 self._write_ring_context(taps, positions, num_rows)
             return
         spec = self.model.kv_pool_spec
-        if spec is not None and spec.needs_own_ctx_slots(self.config):
+        ring_slots = self.runner.forward_vars.get("draft_ring_slots")
+        if ring_slots is not None:
+            # A draft window kept as per-request state: its rows go to the ring.
+            slot_mapping = ring_slots.gpu[:num_rows]
+        elif spec is not None and spec.needs_own_ctx_slots(self.config):
             ctx_slots = self.runner.forward_vars.get("draft_ctx_slots")
             if ctx_slots is None:
                 raise RuntimeError(
@@ -1045,6 +1049,15 @@ class DSparkProposer(Drafter):
 
     # ---- separate-draft-model path (Kimi-K3) --------------------------------
 
+    def _block_tables(self, running_bs: int) -> torch.Tensor:
+        """The page table the block reads, fused route or not: a draft window
+        kept as per-request state reads its ring through a device table of the
+        target's shape, built each step (`DraftWindowStateBuilder.stage_step`)."""
+        fv = self.runner.forward_vars
+        ring_tables = fv.get("draft_block_tables")
+        tables = fv["block_tables"].gpu if ring_tables is None else ring_tables
+        return tables[:running_bs]
+
     def _build_paged_block_metadata(
         self,
         forward_context,
@@ -1102,7 +1115,7 @@ class DSparkProposer(Drafter):
             # Everything below for a non-MLA block, in one launch (MiniMax-M3.1).
             published, self._alloc_published = self._alloc_published, 0
             fv = self.runner.forward_vars
-            block_tables = fv["block_tables"].gpu[:running_bs]
+            block_tables = self._block_tables(running_bs)
             slots = self._blk_slots[: running_bs * T].view(running_bs, T)
             ctx_lens = self._blk_ctx_lens[:running_bs]
             # `stage_sampling` publishes one step's pages per propose, for the
@@ -1170,7 +1183,7 @@ class DSparkProposer(Drafter):
             # `_bound_draft_k_cache`.
             return
 
-        block_tables = self.runner.forward_vars["block_tables"].gpu[:running_bs]
+        block_tables = self._block_tables(running_bs)
         slots = self._blk_slots[: running_bs * T].view(running_bs, T)  # stable
         if getattr(self.model, "window_ring", None) is not None:
             # The block reads and writes the requests' rings, not the table.

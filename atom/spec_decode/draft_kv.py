@@ -171,9 +171,38 @@ def draft_kv_builder(model_runner, draft_hf, model):
     # A way to build it, not the pool: how many rows it has is the walk's to
     # say, and this runs from the proposer's `__init__` -- `build_drafter`
     # still running, `runner.drafter` not yet set, nothing to walk.
+    from atom.spec_decode.draft_window import draft_window
+
+    window = draft_window(model_runner.config)
+    if window is not None:
+        # A sliding-window draft keeps only its window, as per-request state.
+        from atom.spec_decode.draft_window_state import DraftWindowStateBuilder
+
+        return DraftWindowStateBuilder(
+            model_runner, make_pool, window, block_size=block_size, kv_scale=kv_scale
+        )
     return DraftKvBuilder(
         model_runner, make_pool, block_size=block_size, kv_scale=kv_scale
     )
+
+
+def stage_draft_state_builder(model_runner):
+    """The builder holding the draft's per-request state on this stage, None
+    where the draft keeps none; a PP stage without the draft declares the same
+    state with no pool."""
+    from atom.spec_decode.draft_window import draft_window
+
+    window = draft_window(model_runner.config)
+    if window is None:
+        return None
+    builder = getattr(model_runner, "draft_kv_builder", None)
+    if builder is None:
+        from atom.spec_decode.draft_window_state import DraftWindowStateBuilder
+
+        builder = model_runner.draft_kv_builder = DraftWindowStateBuilder(
+            model_runner, None, window
+        )
+    return builder
 
 
 class DraftKvBuilder(PoolRowsMixin):
