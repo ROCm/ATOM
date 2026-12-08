@@ -1224,8 +1224,10 @@ def down_batch(c, rgd, nu, b0, ops):
         row, live = tile_row(c, firsts[j], counts[j])
         bss.append(inter_operands(c, row, live))
     seen = c["peek"](ug_flag_specs(c, batch_slots(nb, nu)))
-    # ahead of the weights, or its test waits for them
-    rocdl.sched_barrier(0)
+    # ahead of the weights, or its test waits for them. ALU may cross (0x7):
+    # a full barrier holds the B operands' selects above it, and they wait
+    # for the B loads before the next weights can issue.
+    rocdl.sched_barrier(0x7)
     ops_n = down_loads(c, rgd, nu, fx.min(nb, nu - 1))
     for j in range_constexpr(DOWN_BATCH):
         down_tile(c, rgd, ops, j, firsts[j], counts[j], bss[j])
