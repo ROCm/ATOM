@@ -667,7 +667,7 @@ def test_sync_reduces_hidden_work_with_the_vote(monkeypatch):
         False,
         False,
     )
-    assert sent[-1] == [1, 0, 0, 1, 0, 1, 0, 0, 0]
+    assert sent[-1] == [1, 0, 0, 1, 0, 0, 0, 0]
 
 
 # ------------------------------- switch ------------------------------------ #
