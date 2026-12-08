@@ -55,10 +55,6 @@ def _marks(live, keys, prefix, whole_bucket):
     return greater, equal, (ng << 16) | ne
 
 
-def histogram_pairs(rows, world):
-    return len(tp.KINDS) * rows * DEFAULT_RADIX.passes * world * DEFAULT_RADIX.bins
-
-
 def run_splits(c, kind, base=0):
     """Choose a segment size that keeps every participating CTA resident."""
     if c["S"] > 64:

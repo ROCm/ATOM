@@ -385,8 +385,6 @@ MAX_ROWS = 384
 # indexer time vs native at 288 / 384 rows: FULL +7.4 / +6.4%, REINDEX
 # +17 / +27%, producer -8.1 / -8.8%; at 192 rows every type is within 7%.
 DP_MAX_ROWS = 192
-# the ``irows`` of a launch whose every row is live (no row clamped)
-LIVE_ALL = 1 << 30
 # past the narrow widths, a step runs the build of the first of these at least
 # as wide (its rows past the step's padded): fewer widths to build
 WIDE_WIDTHS = (60, 72, 96, 120, 144, 192, 288, 384)

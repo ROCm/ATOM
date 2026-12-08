@@ -140,7 +140,6 @@ def _lds_barrier():
 # a row in LDS (words): its E2M1 query, its E8M0 scales (iqs), its weights;
 # the rows, then their bounds
 BOUNDS_AT = ip.WALK_ROWS * ROW_WORDS
-ROWS_LDS_WORDS = BOUNDS_AT + ip.WALK_ROWS
 OLDER_SHARE = 55  # percent of a SIMD pair's steps the older wave walks
 
 
@@ -430,12 +429,6 @@ def _kvs_kc2(words, shifts):
         byte = (shifts >> (t * 8)) & 255
         kvs = kvs | (((words[t] >> (byte * 8)) & 255) << (t * 8))
     return kvs
-
-
-def _lz(c):
-    """A multi-row walk: a step's keys (``_keys_kc2``) issued off the raw
-    table entry loaded a step earlier."""
-    return not c.get("wide_score", False)
 
 
 def _lz_blk(c, st):

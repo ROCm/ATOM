@@ -27,21 +27,13 @@ heads, as the original does.
 """
 
 import flydsl.expr as fx
-from aiter.ops.flydsl.kernels import buffer_ops as bo
-from flydsl.expr import const_expr, gpu, range_constexpr
 from flydsl.expr import math as fmath
-from flydsl.expr.typing import T
+from flydsl.expr import range_constexpr
 
-from atom.mono.device.mx import FP8_MAX, clamp_fp8
 from atom.mono.device.ops import (
-    CM_NT,
-    bf2_f32,
-    bf16_round,
     bf_hi,
     bf_lo,
     butterfly,
-    fp8_pack4,
-    rsrc,
     traced,
 )
 from atom.mono.dsa_indexer import plan as ip
@@ -107,7 +99,6 @@ def _e2m1(x):
 
 
 from atom.mono.device.ops import lane_gather, row_shr
-from atom.mono.plan.execution import WAVES
 
 
 @traced
@@ -129,94 +120,6 @@ def head_weight_sum(xvs, wvs, ks, hidden, lane):
     return _wv_reduce(total, lane)
 
 
-@traced
-def stage_iw(c, task, hidden, nbl, load_group):
-    """Row ``task`` of weights_proj; wave w its tokens w, w + WAVES, ..., a group
-    of WAVES tokens' normed rows at a time in LDS ``nbl`` (bf16 pairs,
-    row-packed; ``load_group(first token, tokens)`` puts them there) -> IW. The
-    weights load once; each (row, token) sum keeps wv_splitk's per-lane order,
-    so spreading the tokens over waves changes nothing but the latency."""
-    s, lane, wave = c["S"], c["lane"], c["wave"]
-    a = c["args"]
-    m = task
-    ks = [
-        k1 + k2 * 512
-        for k1 in range(0, hidden, 2048)
-        for k2 in range(4)
-        if k1 + k2 * 512 < hidden
-    ]
-    wvs = []
-    for k0 in ks:
-        kk = fx.min(k0 + lane * 8, hidden - 8)
-        wvs.append(
-            fx.Vector(
-                bo.buffer_load(
-                    rsrc(a["iw_w"]),
-                    (m * hidden + kk) // 2,
-                    vec_width=4,
-                    dtype=T.i32,
-                    cache_modifier=CM_NT,
-                )
-            )
-        )
-    for g in range_constexpr(0, s, WAVES):
-        n = min(WAVES, s - g)
-        load_group(g, n)
-        tl = fx.min(wave, n - 1)
-        t = tl if g == 0 else tl + g
-        xvs = [
-            fx.Vector(
-                fx.ptr_load(
-                    nbl + (tl * hidden + fx.min(k0 + lane * 8, hidden - 8)) // 2,
-                    result_type=fx.Vector.make_type(4, fx.Int32),
-                )
-            )
-            for k0 in ks
-        ]
-        w = head_weight_sum(xvs, wvs, ks, hidden, lane)
-        if (lane == 0) & (wave < n):
-            if const_expr(c["tok_par"]):
-                # token parallel: to every rank, at the token's row of the step
-                for p in range_constexpr(c["d"].tp):
-                    dst = c["iw_dsts"][p]
-                    c["put"](dst, (c["t0"] + t) * ip.HEADS + m, bf16_round(w))
-            else:
-                c["put"](c["iw"], t * ip.HEADS + m, bf16_round(w))
-        gpu.barrier()
-
-
-@traced
-def stage_iquant(c, task):
-    """Token task // 32, head task % 32: a wave, 2 dims a lane (wave 0)."""
-    lane, wave = c["lane"], c["wave"]
-    a = c["args"]
-    t = task // ip.HEADS
-    h = task % ip.HEADS
-    if wave == 0:
-        got = poll_query(c, t, h, lane)
-        x0, x1 = bf2_f32(got[0][0])
-        amax = butterfly(
-            fx.max(fx.max(abs(x0), abs(x1)), fx.Float32(AMAX_SEED)),
-            (1, 2, 4, 8, 16, 32),
-            fx.max,
-        )
-        scale = amax * fx.Float32(1.0 / FP8_MAX)
-        inv = fx.Float32(1.0) / scale
-        q = fp8_pack4(
-            clamp_fp8(x0 * inv), clamp_fp8(x1 * inv), fx.Float32(0.0), fx.Float32(0.0)
-        )
-        row = t * ip.HEADS + h
-        bo.buffer_store(
-            fx.Int16(q & 0xFFFF), rsrc(a["iq_out"]), row * (ip.DIM // 2) + lane
-        )
-        if lane == 0:
-            w = got[1][0].bitcast(fx.Float32)
-            bo.buffer_store(scale, rsrc(a["iqs_out"]), row)
-            bo.buffer_store(
-                (w * scale) * fx.Float32(IDX_WEIGHTS_SCALE), rsrc(a["iw_out"]), row
-            )
-
-
 def quantize_fp4_pair(x0, x1):
     """Group-32 E8M0 scale and two E2M1 nibbles in the reader's lane order."""
     amax = butterfly(fx.max(abs(x0), abs(x1)), (1, 2, 4, 8), fx.max)
@@ -228,34 +131,3 @@ def quantize_fp4_pair(x0, x1):
     )
     inv = ((fx.Int32(254) - code) << 23).bitcast(fx.Float32)
     return _e2m1(x0 * inv) | (_e2m1(x1 * inv) << 4), code
-
-
-@traced
-def stage_iquant_fp4(c, task):
-    """``stage_iquant`` on the FP4 plane: token task // 32, head task % 32, a
-    wave (wave 0), 2 dims a lane and a 32-dim group 16 lanes. ``quantize_fp4``
-    to the bit: code = ceil(log2(max(amax, FP4_MIN_AMAX) x f32(1/6))), the
-    value times 2^(127 - code) (its scale's exact inverse) to E2M1, the even
-    dim the low nibble."""
-    lane, wave = c["lane"], c["wave"]
-    a = c["args"]
-    t = task // ip.HEADS
-    h = task % ip.HEADS
-    if wave == 0:
-        got = poll_query(c, t, h, lane)
-        x0, x1 = bf2_f32(got[0][0])
-        byte, code = quantize_fp4_pair(x0, x1)
-        row = t * ip.HEADS + h
-        bo.buffer_store(fx.Int8(byte), rsrc(a["iq_out"]), row * (ip.DIM // 2) + lane)
-        if lane % 16 == 0:
-            bo.buffer_store(
-                fx.Int8(code),
-                rsrc(a["iqs_out"]),
-                t * ip.QS_BYTES
-                + lane // 16 * (16 * ip.QS_M_TILES)
-                + h % 16 * ip.QS_M_TILES
-                + h // 16,
-            )
-        if lane == 0:
-            w = got[1][0].bitcast(fx.Float32)
-            bo.buffer_store(w * fx.Float32(IDX_WEIGHTS_SCALE), rsrc(a["iw_out"]), row)

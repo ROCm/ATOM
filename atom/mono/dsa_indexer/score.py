@@ -47,13 +47,11 @@ from atom.mono.device.ops import (
     st_dev,
     traced,
 )
-from atom.mono.device.sync import POLL_MAX, publish
+from atom.mono.device.sync import publish
 from atom.mono.dsa_indexer import plan as ip
 from atom.mono.dsa_indexer import selection_plan as isp
 from atom.mono.dsa_indexer import tp_plan as tp
 from atom.mono.dsa_indexer.lanes import preg
-from atom.mono.dsa_indexer.plan import own_rows
-from atom.mono.dsa_indexer.score_fp4 import run_scores4
 from atom.mono.dsa_indexer.topk import (
     key_bits,
     key_offset,
@@ -61,9 +59,7 @@ from atom.mono.dsa_indexer.topk import (
     lds_topk_fast_pair,
 )
 from atom.mono.dsa_indexer.tp_work import row_work
-from atom.mono.plan.arith import pick, sel
-from atom.mono.plan.execution import BLOCKS, THREADS, first_task
-from atom.mono.plan.trace import enter_stage
+from atom.mono.plan.execution import THREADS
 
 # shared with the V4.1 layer kernels' fused indexer
 TILE = ip.BLOCK_ROWS
@@ -199,44 +195,6 @@ def _score_chunk(c, t, bound, blocks, query, blk, ks, b64):
         best = fx.Float32(newest.select(fx.Float32(float("inf")), best))
         if (lane < 16) & (r8 == 0) & (blk < blocks):
             st_dev(best, a["ibmax"], t * a["bstride"] + blk)
-
-
-def scratch_pairs(tokens: int, bound_max: int, tok_par: bool = False) -> dict[str, int]:
-    """The indexer's mailbox regions. The last level's list is always a token's
-    final one (global), so only levels below it have a region. A token-parallel
-    launch's selection flags are peer regions (``peer_layout``: its owner's)."""
-    out = {"isf": tokens * ip.chunks(bound_max)}
-    if not tok_par:
-        out["irdy"] = tokens
-    for kind, k in ip.KINDS.items():
-        for level in range(ip.top_level(kind, bound_max)):
-            slots = ip.list_slots(kind, level, bound_max)
-            out[f"i{kind}{level}"] = tokens * slots * k * 2
-    return out
-
-
-@traced
-def stage_iscore(c, lead, span, ch0, width, max_chunks):
-    """Chunks [ch0, ch0 + width) of the ``span`` tokens from ``lead``, which
-    read lead's tile table (``index_plan.score_tasks``): the keys loaded once,
-    every (token, chunk) scored, then one drain and the chunks' flags."""
-    tid, lane, wave = c["tid"], c["lane"], c["wave"]
-    a = c["args"]
-    # a thread a (token, chunk) flag; its bound loaded with the keys
-    row = lead + tid // TASK_CHUNKS
-    m = tid % TASK_CHUNKS
-    row_bound = ld_i32(a["ibound"], fx.min(row, c["S"] - 1))
-    keys = _chunk_keys(a, lead, ch0, width, wave, lane)
-    for r in range(span):
-        tok = lead + r
-        tok_bound = ld_i32(a["ibound"], tok)
-        query = _token_query(a, tok, lane)
-        tok_blocks = ip.blocks(tok_bound)
-        for k in range_constexpr(TASK_CHUNKS):
-            if ip.task_writes(tok_bound, ch0, width, k):
-                _score_chunk(c, tok, tok_bound, tok_blocks, query, *keys[k])
-    who = (tid < span * TASK_CHUNKS) & ip.task_writes(row_bound, ch0, width, m)
-    publish(c["put"], c["isf"], row * max_chunks + ch0 + m, 1, who)
 
 
 @traced
@@ -706,80 +664,6 @@ def _publish_all(c, region, t):
         publish(put_each, flags, t, 1, c["tid"] == 0)
     else:
         publish(c["put"], c[region], t, 1, c["tid"] == 0)
-
-
-@traced
-def await_candidates(c, s, bid):
-    """A token-parallel launch of the candidate-producing layer ends only once
-    every rank's rows' candidate blocks are in this rank's copy: the host's
-    candidate table reads them after it (one CTA waits, at the launch's end)."""
-    enter_stage("k2a.icwait")
-    if (c["args"]["iact"] != 0) & (c["args"]["iprod"] != 0) & (bid == 0):
-        flags = preg(c["sym"], c["peer"]["icrdy"], "icrdy")
-        for t0 in range_constexpr(0, s, POLL_MAX):
-            c["poll"]([(flags, t, 1) for t in range(t0, min(t0 + POLL_MAX, s))])
-
-
-def _own_rows(c, s):
-    """(first row, rows) this rank scores and selects: every row, or in a
-    token-parallel launch its own (``token_par.own_rows``) -- a row's
-    selection depends on that row alone, and ``_st_out`` hands it to every rank."""
-    if const_expr(c["tok_par"]):
-        return own_rows(s, c["d"].tp, c["rank"])
-    return 0, s
-
-
-@traced
-def run_indexer(c, s, bid, bound_max):
-    """Every indexer stage of a selecting layer, the tasks of each laid out from
-    the step's bounds (``index_plan``): only live tasks. The bounds were written
-    before this launch: plain loads."""
-    a = c["args"]
-    max_chunks = ip.chunks(bound_max)
-    t0, n = _own_rows(c, s)
-    bounds = [ld_i32(a["ibound"], t0 + t) for t in range(n)]
-    if const_expr(c["index_fp4"]):
-        run_scores4(c, t0, n, bid, max_chunks)
-    else:
-        run_scores(c, t0, n, bid, bounds, max_chunks)
-    _run_tree(c, t0, n, bid, "sel", bounds, bound_max, max_chunks)
-    if a["iprod"] != 0:
-        _run_tree(c, t0, n, bid, "blk", bounds, bound_max, max_chunks)
-
-
-@traced
-def run_scores(c, t0, n, bid, bounds, max_chunks):
-    """The score stage's tasks (``index_plan.score_tasks``) over rows t0 ..
-    t0 + n. A request's tokens share its tile table (key metadata word 2: its
-    block table offset); a REINDEX layer's are each token's own candidates."""
-    assert n * TASK_CHUNKS <= THREADS, n  # a thread a (token, chunk) flag
-    a = c["args"]
-    reindex = a["ilift"] != 0
-    owners = [
-        sel(reindex, t0 + t, ld_i32(a["kmeta"], (t0 + t) * ip.KEY_META_WORDS + 2))
-        for t in range(n)
-    ]
-    counts, spans, width_log2 = ip.score_tasks(bounds, owners, BLOCKS, TASK_CHUNKS_LOG2)
-    width = Int32(1) << width_log2
-    enter_stage("k2a.iscore")
-    for task in range(first_task(bid, 0), ip.flat_total(counts), BLOCKS):
-        lead, i = ip.flat_task(counts, task)
-        stage_iscore(
-            c, t0 + lead, pick(spans, lead), i << width_log2, width, max_chunks
-        )
-
-
-@traced
-def _run_tree(c, t0, n, bid, kind, bounds, bound_max, max_chunks):
-    k = ip.KINDS[kind]
-    for level in range_constexpr(ip.top_level(kind, bound_max) + 1):
-        counts = [ip.list_count(ip.kind_bound(kind, b), level, k) for b in bounds]
-        enter_stage(f"k2a.i{kind}{level}")
-        for task in range(first_task(bid, 0), ip.flat_total(counts), BLOCKS):
-            t, j = ip.flat_task(counts, task)
-            stage_ilist(
-                c, t0 + t, j, pick(bounds, t), kind, level, bound_max, max_chunks
-            )
 
 
 @traced
