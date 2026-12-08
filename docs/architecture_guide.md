@@ -75,8 +75,9 @@ A request flows through the system in ten steps:
 
 7. **`ModelRunner.forward()`** — executes the three-phase forward pass:
    - `prepare_model()` — assembles input IDs (handling deferred output from previous steps), builds attention metadata, and gathers sampling temperatures.
-   - `run_model()` — runs the model forward. Prefill and large batches run eagerly; decode batches replay captured CUDA graphs. Returns logits and hidden states.
-   - `postprocess()` — samples tokens (or runs rejection sampling for speculative decoding), prepares deferred output via `tokenIDProcessor`, and optionally proposes draft tokens through `EagleProposer`.
+   - `run_model()` — runs the model forward. Prefill and large batches run eagerly; decode batches replay captured CUDA graphs. Returns the hidden states.
+   - `run_lm_head()` — the LM head on the forward's stream: a verify head's ids where they stand for the step, else the logits (`compute_logits()`).
+   - `postprocess()` — samples tokens from the head's output (or runs rejection sampling for speculative decoding), prepares deferred output via `tokenIDProcessor`, and optionally proposes draft tokens through `EagleProposer`.
 
 8. **`Scheduler.postprocess()`** — appends sampled tokens to each `Sequence`, records `first_token_time`, checks stop conditions (EOS, stop token IDs, stop token sequences, `max_tokens`), and moves finished sequences out of the running queue. The `BlockManager` deallocates blocks for finished sequences.
 
@@ -112,37 +113,49 @@ ATOM uses a module-level global `ForwardContext` to pass metadata through CUDA g
 
 This pattern enables stateless dispatch: attention backends and model operators call `get_forward_context()` to access metadata without requiring it as a function parameter, which is critical for CUDA graph compatibility.
 
-## Model hooks (head output, deferred status, decode round)
+## Model hooks (verify head, deferred status, decode round)
 
 Two switches of `ModelRunner` let a model take over part of a step; neither
 is specific to one model, and a model that uses neither runs exactly as before.
 
-- **The in-graph head output.** A model may give its own head output,
-  `compute_head(hidden_states)`, resolved once at install (`ModelRunner.compute_head`):
-  the forward's logits, or a speculative verify's output token ids
-  `[requests, num_spec_steps + 1]` and verdict `[3, requests]` (accepted,
-  rejected, anchor row: the rejection sampler's layout), computed inside its
-  forward; None leaves the head to the logits. `ModelRunner._head_output` takes
-  it after an eager forward and records it at the tail of a decode graph's
-  capture, as `logits_in_graph` records the logits at TP 1, so a replay returns
-  it. `ModelRunner._step_head` keeps a verify's ids and verdict only where they
-  stand for the step (`_head_ids_serve`: nothing reads the logits but each
-  row's pick -- no logprobs, structured output or required channel, exact or
-  forced acceptance -- every request verifies the full draft span, and the rows
-  are all greedy or all sampled from temperature and top-p alone), else it
-  computes the logits; `postprocess` then branches once, on whether the head
-  output carries ids. As on every other step, the output ids are broadcast over
-  TP and each request's next id (the next forward's ids, the drafter's anchor)
-  is gathered from the broadcast ids. ATOM's own greedy argmax and rejection
-  verdict could move into the graph the same way.
+- **The verify head.** `ModelRunner.run_model` returns the forward's hidden
+  states; a decode graph records the forward alone, and the head runs after it,
+  eagerly, on the forward's stream (`ModelRunner.run_lm_head`, whose `LmHeadOutput`
+  `postprocess` takes; under RapidServe inside the CU-masked decode stream).
+  A verify head (`atom/model_ops/verify_head.py`
+  `VerifyHead`, bound once at install by `ModelRunner._bind_verify_head`: the
+  model's own `verify_head`, else for a drafted model whose logits are its
+  `ParallelLMHead` the shared mono LM head launch, `atom/mono/lm_head`, in
+  front of ATOM's Triton `ArgmaxVerifyHead` on the steps it does not serve)
+  picks each row's id itself and
+  verifies the drafts on them: `sample_token_ids(hidden_states)` gives a
+  speculative verify's output token ids `[requests, num_spec_steps + 1]` and
+  spec status `[3, requests]` (accepted, rejected, anchor row: the rejection
+  sampler's layout; `verify_ids.VerifyOutput`), or None where it serves no
+  such step. `run_lm_head` asks it only where its ids stand for the step
+  (`VerifyHead.samples_step`: nothing reads the logits but each row's pick --
+  no logprobs, structured output or required channel, exact or forced
+  acceptance -- every request verifies the full draft span, and the rows are
+  all greedy or all sampled the ways the head draws, `samples` /
+  `draws_top_p(rows)`: the mono LM head draws a row within its top-p in the
+  launch, `atom/mono/lm_head/top_p*.py`) and
+  no lossless drafter verifies a sampled step by the probability ratio;
+  otherwise, or where it gives None, the logits (`ModelRunner.compute_logits`,
+  which an RLHF rollout masks past the true vocabulary, binding no verify head),
+  the sampler and the rejection sampler run as before. As on every other step,
+  the output ids are broadcast over TP unless the head's agree
+  (`VerifyHead.ids_agree`), and each request's next id (the next forward's
+  ids, the drafter's anchor) is gathered from the broadcast ids.
 - **The deferrable status wait.** An attention builder may say a step consumes
   the previous verify's verdict on the device rather than its host-side status
   (`AttentionMetadataBuilder.consumes_device_verdict`, asked once a step in
   `prepare_model`): `tokenIDProcessor.prepare_input_ids` then builds the step
   from zero rejected / bonus counts and the runner takes the status
   (`take_deferred_spec_status`) right after the target's launch, where
-  `postprocess` needs it. The GDN builder (Qwen3-Next, Qwen3.5) does so on
-  every MTP verify that carries requests over
+  `postprocess` needs it. A prefill defers it the same way: it carries no
+  request over, so nothing before its launch reads the status. The GDN builder
+  (Qwen3-Next, Qwen3.5) consumes the verdict on the device on every MTP verify
+  that carries requests over
   (`AiterAttentionMetadataBuilder.rebases_decode_on_verdict`): it lays the
   step out at the scheduler's lengths and moves it on the device, from the
   verdict the previous forward left there (`tokenIDProcessor.device_spec_counts`,
@@ -167,8 +180,8 @@ and the model's forward all read it, so they agree on every step.
 DeepSeek-V4.1's high-interactivity monokernels (`atom/models/deepseek_v41/mono/hi_*.py`,
 `round/`, the FlyDSL runtime in `hi/`; `ATOM_DSV41_MONO_HI`, on by default where
 `hi_gate` says they serve: MI355X at TP2, TP4 or TP8) use all three: `hi_dispatch` wraps the model
-(`HiDecodeModel`, whose `compute_head` is the in-graph verify head and
-post-verify, `round/post_verify.py`), and `round.HiRound` is its decode round
+(`HiDecodeModel`, whose verify head, `HiVerifyHead`, takes the in-graph head and
+post-verify's outputs, `round/post_verify.py`), and `round.HiRound` is its decode round
 (the device round, `round/device_round.py`, consumes the device verdict).
 
 ## Multi-process architecture
@@ -216,7 +229,12 @@ ATOM uses a multi-process design with ZMQ sockets for inter-process communicatio
 | Input | `ROUTER` (CoreManager) / `DEALER` (EngineCore) | CoreManager → EngineCore | Send requests and control commands |
 | Control | `ROUTER` (CoreManager) / `DEALER` (EngineCore) | CoreManager → EngineCore | Serialized utility and collective-RPC commands |
 | Output | `PUSH` (EngineCore) / `PULL` (CoreManager) | EngineCore → CoreManager | Return finished sequences and stream outputs |
+| Worker forward output | `PUSH` (TP rank 0) / `PULL` (AsyncIOProcManager) | ModelRunner → AsyncIOProcManager | Rank 0's forward results |
+| Worker KV output | one `PUSH` / `PULL` pair per TP rank | ModelRunner → AsyncIOProcManager | Each rank's KV completion answer |
 | Worker RPC output | one `PUSH` / `PULL` pair per TP rank | ModelRunner → AsyncIOProcManager | One correlated collective-RPC reply per worker |
+| KV progress doorbell | one `PULL` per engine, one `PUSH` per worker | offload load pool → EngineCore | Only on an engine that runs step hooks (`EngineCore.runs_step_hooks`; not the P/D or PP cores) where `progress_doorbell.enabled` (`ATOM_OFFLOAD_LOAD_EVENT_WAIT` and an offload tier that loads early): bound before its workers start and stopped by its `exit` (`progress_doorbell.serve`); a worker connects only to the address it is handed (`progress_doorbell.connect`) |
+
+A worker sends on its three output channels from its main thread (`PushSender`, no lock): a handoff to a sender thread waits for the GIL the main thread holds, measured at up to a switch interval (5 ms) on rank 0's forward results.
 
 **Process hierarchy:**
 
@@ -410,7 +428,7 @@ Each attention backend provides its own `prepare_mtp_decode()` implementation:
 | `atom/model_engine/model_runner.py` | `ModelRunner` per-GPU execution (model loading, CUDA graph capture, forward pass), `tokenIDProcessor` deferred output handling |
 | `atom/model_engine/model_hooks.py` | `DecodeRound`, the decode round a model's install may give DeepSeek-V4.1's metadata builder |
 | `atom/model_engine/dp_routing/prefix_spread.py` | `PrefixSpreadRouter`: the `--dp-load-balance prefix_spread` prefix index and placement rule `CoreManager` calls under its load-balancing lock |
-| `atom/model_engine/dp_routing/share_cache.py` | `ShareCacheRouter`: the `--dp-load-balance share_cache` placement over the prefix index, balanced on each rank's reported prefill backlog |
+| `atom/model_engine/dp_routing/share_cache.py` | `ShareCacheRouter`: the `--dp-load-balance share_cache` placement over the prefix index. Default: the backlog rule with `ATOM_DP_LB_REQ_EQUIV` (`SharedWorkPlacement`). With `--dp-share-cache-lockstep` and a loading Mooncake Store on an aggregated engine (`LOCKSTEP_TIERS`): the rank where a request adds the least lockstep step time (reported prefill backlog, in-flight requests, the request's own wait: tier load and the prefill queued on that rank; `LockstepCostPlacement`) |
 | `atom/model_engine/dp_routing/backlog.py` | `BacklogLedger`: per-rank prefill backlog as `CoreManager` sees it (reports plus the charges they do not cover yet) |
 | `atom/model_engine/dp_routing/policies.py` | Stateless, session-affinity, prefix-spread and share-cache placement policies with common request lifecycle hooks |
 | `atom/model_engine/dp_routing/route.py` | Placement rank, prefix credit, moved tokens and routing counter/label names |

@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2024-2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2024-2026 ATOM Project Contributors
 
 """
 DeepSeek-V4 model for ATOM (PR1: skeleton + tiny-config eager forward).
@@ -14,14 +15,13 @@ weight loading, tensor parallelism, AITER kernels, KV cache integration, MTP
 spec decode, torch.compile, server) land in PR2-PR6.
 """
 
-import json
 import logging
 import math
 import os
 from collections.abc import Iterable
-from contextlib import nullcontext
+from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass, field
-from functools import lru_cache
+from functools import lru_cache, partial
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any, ClassVar, Literal, cast
 
@@ -65,7 +65,7 @@ from atom.distributed.pcp_utils import (
     pcp_round_robin_split,
 )
 from atom.model_loader.loader import WeightsMapper
-from atom.model_loader.weight_utils import local_model_dir
+from atom.model_loader.weight_utils import local_model_dir, safetensors_weight_map
 
 # Side-effect import: registers `torch.ops.aiter.maybe_dual_stream_forward`
 # (shared with deepseek_v2) and `torch.ops.aiter.indexer_score_topk` (V4-only).
@@ -73,6 +73,10 @@ from atom.model_loader.weight_utils import local_model_dir
 # code as opaque; Indexer.forward_batched dispatches via the latter to hide
 # its dynamic-shape internals from Dynamo / fake-tensor mode.
 from atom.model_ops import module_dispatch_ops as _module_dispatch_ops  # noqa: F401
+from atom.model_ops.activation import (
+    silu_and_mul_mxfp8_available,
+    silu_and_mul_mxfp8_fuse,
+)
 from atom.model_ops.attentions.pool_layout.v4_pool_fields import (
     FP4_GFX950_OPUS,
     FP4_GFX1250_NATURAL,
@@ -82,6 +86,7 @@ from atom.model_ops.communication_op import (
     tensor_model_parallel_all_reduce_add,
 )
 from atom.model_ops.embed_head import ParallelLMHead, VocabParallelEmbedding
+from atom.model_ops.fused_moe.flydsl_mega_experts import attach_mega_shared_expert
 from atom.model_ops.indexer import (
     MFMA,
     NATURAL,
@@ -133,6 +138,7 @@ from atom.utils.decorators import mark_trace, support_torch_compile
 from atom.utils.forward_context import (
     AttnState,
     get_forward_context,
+    graph_may_fork,
     pass_scheduled_tokens_gpu,
 )
 from atom.utils.region_graph import token_graph
@@ -575,14 +581,11 @@ def _wo_a_is_bf16_on_disk(model_path):
     model_path = local_model_dir(model_path)
     if not model_path or not os.path.isdir(model_path):
         return False
-    idx_path = os.path.join(model_path, "model.safetensors.index.json")
-    if not os.path.isfile(idx_path):
-        return False
+    # The shard index, or the shard headers of a snapshot that lacks it:
+    # answering "no" there would build FP8+scale params for a BF16 wo_a.
     try:
-        with open(idx_path) as f:
-            idx = json.load(f)
-        wmap = idx.get("weight_map", {})
-    except Exception:  # noqa: BLE001 -- a probe: any unreadable index means "no"
+        wmap = safetensors_weight_map(model_path)
+    except Exception:  # noqa: BLE001 -- a probe: an unreadable checkpoint means "no"
         return False
     probe = "layers.0.attn.wo_a.weight"
     if probe not in wmap:
@@ -1679,7 +1682,7 @@ class Indexer(nn.Module):
             )
         if self._layout == MFMA:
             return IndexCache(self.kv_cache, self.kv_scale, self.kv_cache.size(2), MFMA)
-        # The row-group readers' packed-dword scale contract (N_PHYS == 1)
+        # The mqa_rowgroup readers' packed-dword scale contract (N_PHYS == 1)
         # holds at 64 rows a block only: fail loudly on any other.
         assert self.kv_cache.size(3) == 64, (
             f"FP4 indexer requires 64 CSA rows per block, got "
@@ -1690,8 +1693,36 @@ class Indexer(nn.Module):
 
 
 # ---------------------------------------------------------------------------
-# Stubs — implementations land in tasks #5-#8
+# Attention execution
 # ---------------------------------------------------------------------------
+
+
+_NULL_SPAN = nullcontext()
+
+
+@contextmanager
+def _segment_forward_context(fc, ctx, seg_md, *, is_prefill: bool):
+    """Select segment metadata and phase, restoring them on exit.
+
+    Other context fields describe the whole batch. Segment operations must
+    size their work from the supplied tensors and metadata."""
+    saved_md = fc.attn_metadata
+    saved_is_prefill = ctx.is_prefill
+    fc.attn_metadata = seg_md
+    ctx.is_prefill = is_prefill
+    try:
+        yield
+    finally:
+        fc.attn_metadata = saved_md
+        ctx.is_prefill = saved_is_prefill
+
+
+def _mixed_span(tag: str):
+    """Create a span only while profiling. Called inside the opaque attention op,
+    so the predicate is evaluated at runtime rather than captured by Dynamo."""
+    if torch.autograd._profiler_enabled():
+        return torch.profiler.record_function(tag)
+    return _NULL_SPAN
 
 
 class DeepseekV4Attention(nn.Module):
@@ -1897,6 +1928,9 @@ class DeepseekV4Attention(nn.Module):
         )
         self.layer_name = prefix
         atom_config = get_current_atom_config()
+        if atom_config.enable_mixed_prefill_decode:
+            self.forward_impl_default = self.forward_impl
+            self.forward_impl = self._forward_impl_mixed
         atom_config.compilation_config.static_forward_context[self.layer_name] = self
         # Frozen bool: when KV cache dtype is fp8, route writes/attention to the
         # native 2buff fp8 path (compute-only 2buff quant, op4 fp8 prefill, op5
@@ -2019,9 +2053,9 @@ class DeepseekV4Attention(nn.Module):
 
     def _compressors_async(self) -> bool:
         """Whether the compressors run on their side streams this forward: only
-        under a graph, where the fork and join are recorded with it."""
-        fc = get_forward_context()
-        return self._use_async_compress and fc.in_hipgraph and not tbo_active()
+        under a graph, where the fork and join are recorded with it, and not
+        where that graph stays on one stream (`graph_may_fork`)."""
+        return self._use_async_compress and graph_may_fork() and not tbo_active()
 
     def _launch_compressors(self, x: torch.Tensor) -> None:
         """Fire the compressors, on side streams when `_compressors_async`, and
@@ -2114,6 +2148,11 @@ class DeepseekV4Attention(nn.Module):
     ) -> torch.Tensor:
         """TR_HYBRID order: compressor launch -> pre/proj+norm -> paged core
         (which joins the compressors) -> post, each a piece of its own."""
+        # No mixed form: a mixed batch runs only on the FULL path
+        # (`forward_impl`), and `Config._validate_mixed_prefill_decode` refuses
+        # TR_HYBRID with mixed at launch. Not checked here: this order is
+        # traced, and Dynamo would fold an `is_mixed` read against the warmup
+        # batch, so the check could never fire.
         torch.ops.aiter.v4_attn_compress_launch(x, self.layer_name)
 
         (
@@ -2336,20 +2375,96 @@ class DeepseekV4Attention(nn.Module):
             x, positions, run_indexer_proj=False
         )
         qkn = self._qk_norm_rope(q, kv_pre, positions)
-        o = self._sparse_attention(
-            qkn,
-            positions,
-            x=x,
-            qr=qr,
-            qr_scale=qr_scale,
-        )
+        o = self._sparse_attention(qkn, positions, x=x, qr=qr, qr_scale=qr_scale)
         return self._attn_post(o, positions)
+
+    def _forward_impl_mixed(self, x: torch.Tensor, positions: torch.Tensor):
+        fc = get_forward_context()
+        if fc.context.is_dummy_run or os.environ.get("ATOM_V4_BYPASS_ATTN") == "1":
+            return torch.zeros_like(x)
+        if not fc.attn_metadata.is_mixed:
+            return self.forward_impl_default(x, positions)
+        # Each half owns its compressor plan; the carrier has none.
+        q, kv_pre, qr, qr_scale, *_ = self._attn_pre(
+            x, positions, run_indexer_proj=False
+        )
+        o = self._attn_mixed(fc.attn_metadata, q, kv_pre, qr, qr_scale, x, positions)
+        return self._attn_post(o, positions)
+
+    def _attn_mixed(
+        self,
+        attn_md: "AttentionMetaData_DSV4",
+        q: torch.Tensor,
+        kv_pre: torch.Tensor,
+        qr: torch.Tensor,
+        qr_scale: torch.Tensor | None,
+        x: torch.Tensor,
+        positions: torch.Tensor,
+    ) -> torch.Tensor:
+        """Run QK-norm/RoPE once, then compressors and sparse attention per segment.
+
+        The carrier masks prefill SWA writes until attention has consumed the
+        preceding window. BF16 output reuses Q; FP8 uses a separate BF16 buffer."""
+        fc = get_forward_context()
+        ctx = fc.context
+        n_p = attn_md.num_prefill_tokens
+        n_d = x.size(0) - n_p
+        # q_norm scales can be column-major or padded/shuffled. Their apparent
+        # first dimension is not a token axis: project before splitting them.
+        idx_q_quant = idx_weights = idx_q_scale = None
+        if self.indexer is not None and not self.skip_topk:
+            idx_q_quant, idx_weights, idx_q_scale = self.indexer.forward_pre(
+                x, qr, positions, qr_scale
+            )
+        qkn = self._qk_norm_rope(q, kv_pre, positions, True)
+
+        # Each segment writes only its own rows, preserving the other query slice.
+        out = qkn.q_sa
+        if out is None:
+            out = torch.empty(
+                (n_p + n_d, self.n_local_heads, self.head_dim),
+                dtype=x.dtype,
+                device=x.device,
+            )
+
+        def _seg(lo: int, hi: int, seg_md, is_prefill: bool) -> None:
+            sl = slice(lo, hi)
+            tag = "prefill" if is_prefill else "decode"
+            with (
+                _segment_forward_context(
+                    fc,
+                    ctx,
+                    seg_md,
+                    is_prefill=is_prefill,
+                ),
+                _mixed_span(f"mixed_seg[{tag}] n={hi - lo}"),
+            ):
+                # Launch and join decide side streams by the same predicate
+                # (`_compressors_async`), so the join in `_sparse_attention`
+                # always matches what this launch did.
+                self._launch_compressors(x[sl])
+                self._sparse_attention(
+                    qkn.slice_tokens(sl),
+                    positions[sl],
+                    idx_q_quant=None if idx_q_quant is None else idx_q_quant[sl],
+                    idx_weights=None if idx_weights is None else idx_weights[sl],
+                    idx_q_scale=None if idx_q_scale is None else idx_q_scale[sl],
+                    x=x[sl],
+                    out=out[sl],
+                    decode=partial(sparse_attn_v4_paged_decode, out=out[sl]),
+                )
+
+        with _mixed_span(f"mixed[n_p={n_p} n_d={n_d}]"):
+            _seg(0, n_p, attn_md.prefill_attn_metadata, True)
+            _seg(n_p, n_p + n_d, attn_md.decode_attn_metadata, False)
+        return out.view(n_p + n_d, -1)
 
     def _qk_norm_rope(
         self,
         q: torch.Tensor,
         kv_pre: torch.Tensor,
         positions: torch.Tensor,
+        mixed: bool = False,
     ) -> "QKNormRopeOut":
         """The fused QK-norm/RoPE (+ decode SWA write). Single source.
 
@@ -2368,10 +2483,10 @@ class DeepseekV4Attention(nn.Module):
         # `_attn_pre` this sits UPSTREAM of that guard and needs its own.
         if fc.context.is_dummy_run or os.environ.get("ATOM_V4_BYPASS_ATTN") == "1":
             return _qkn_placeholder(self, q, q.shape[0], zeros=True)
-        attn_md = cast("AttentionMetaData_DSV4", fc.attn_metadata)
+        attn_md = fc.attn_metadata
         rd = self.rope_head_dim
         ratio = self.compress_ratio
-        is_decode = attn_md.state is AttnState.DECODE
+        is_decode = attn_md.state is AttnState.DECODE or mixed
         swa_dest_rows = (
             attn_md.swa_dest_rows[ratio]
             if (is_decode and attn_md.swa_dest_rows is not None)
@@ -2393,8 +2508,8 @@ class DeepseekV4Attention(nn.Module):
         #
         # Decode has no ordering hazard, so writing before the attention reads
         # the window is safe. Prefill does — chunked prefix reads must see the
-        # PRIOR chunk — so it passes `swa_*=None` and scatters its window tail
-        # after sparse_attn below.
+        # PRIOR chunk — so pure prefill passes `swa_*=None`; mixed masks its
+        # prefill rows. Both scatter the prefill window after sparse_attn.
         #
         # bf16 → qkn.q_sa / qkn.kv populated; fp8 2buff → qkn.q_packed / qkn.q_rope
         # / qkn.k_packed / qkn.k_rope populated (the 2buff layout nope-fp8 [.,512] +
@@ -2443,9 +2558,15 @@ class DeepseekV4Attention(nn.Module):
         x: torch.Tensor | None = None,  # FULL only: inline `forward_batched`
         qr: torch.Tensor | None = None,  # FULL only, same
         qr_scale: torch.Tensor | None = None,  # FULL only, same
+        out: torch.Tensor | None = None,
+        decode=sparse_attn_v4_paged_decode,
     ) -> torch.Tensor:
         """The TOKEN-shaped tail: indexer top-k, CSA pack, the paged attention, and
         prefill's SWA write.
+
+        ``out``, when given, is the ``[num_tokens, n_local_heads, head_dim]``
+        prefill destination. Mixed decode binds its destination to ``decode``
+        in `_attn_mixed`, keeping the ordinary decode kernel call unchanged.
 
         Every launch here is sized by the token count -- `csa_translate_pack`'s grid
         is `(T, ...)`, the paged kernels take `N = qo_indptr.numel()-1`, the FP8
@@ -2522,7 +2643,7 @@ class DeepseekV4Attention(nn.Module):
             # (unified_kv_rope set) → aiter ASM with pre-packed fp8 Q + the
             # 2buff fp8/bf16 pools read with no requant. The optional H=128
             # prefill-ASM decode route also consumes the shared empty CSR.
-            o = sparse_attn_v4_paged_decode(
+            o = decode(
                 qkn.q_sa,
                 self.unified_kv,
                 kv_indices,
@@ -2603,9 +2724,9 @@ class DeepseekV4Attention(nn.Module):
             # quant; bf16 → OPUS / Triton over q_sa and the bf16 extend kv_full.
             # Under PCP the extend K is the PCP all-gathered full sequence
             # (k_*_full for fp8, kv_full for bf16); off PCP it is this fwd's
-            # tensor unchanged. On bf16 the wrapper reuses out=qkn.q_sa as the
-            # attention output buffer (q_sa is not needed after this call →
-            # avoids an extra empty_like); fp8 ignores both q_sa and out.
+            # tensor unchanged. Without a caller's `out`, the output reuses
+            # q_sa (not needed after this call), which the fp8 path, whose
+            # q_sa is None, turns into a fresh allocation.
             o = sparse_attn_v4_paged_2src(
                 qkn.q_sa,
                 self.unified_kv,
@@ -2616,9 +2737,7 @@ class DeepseekV4Attention(nn.Module):
                 attn_md.kv_indptr_extend,
                 self.attn_sink,
                 self.softmax_scale,
-                # Reuse q_sa as the attention output buffer; q_sa is not needed
-                # after this call and this avoids an extra empty_like allocation.
-                out=qkn.q_sa,
+                out=qkn.q_sa if out is None else out,
                 unified_kv_rope=self.unified_kv_rope,
                 q_packed=qkn.q_packed,
                 q_rope=qkn.q_rope,
@@ -2807,18 +2926,59 @@ class Expert(nn.Module):
             self.w2.input_size
         )
 
+    def reads_mxfp8_input(self) -> bool:
+        """Whether ``forward`` can take ``x``'s MXFP8 pair (``x_fp8`` /
+        ``x_scale``): a native group32 FP8 ``gate_up_proj``, which would
+        quantize ``x`` to exactly that pair itself."""
+        gate_up = self.gate_up_proj
+        return (
+            gate_up.native_a8_group_rows is not None
+            and not gate_up.runs_bf16
+            and gate_up.weight.dtype == torch.float8_e4m3fn
+        )
+
+    def w2_takes_silu_and_mul_mxfp8(self) -> bool:
+        """Whether SiLU-mul and ``w2``'s input quant run as one launch (AITER
+        ``silu_and_mul_mxfp8``): a native group32 FP8 ``w2``, which would
+        quantize the BF16 ``silu_and_mul`` output to exactly that MXFP8 pair
+        itself, and a ``[gate | up]`` output twice ``w2``'s (padded) input
+        width, a multiple of 32."""
+        w2 = self.w2
+        width = int(w2.weight.shape[-1])
+        return (
+            w2.native_a8_group_rows is not None
+            and not w2.runs_bf16
+            and w2.weight.dtype == torch.float8_e4m3fn
+            and width % 32 == 0
+            and int(self.gate_up_proj.weight.shape[0]) == 2 * width
+            and silu_and_mul_mxfp8_available()
+        )
+
     def forward(
         self,
         x: torch.Tensor,  # [num_tokens, dim]
         weights: torch.Tensor | None = None,  # [num_tokens, 1]  optional gate
+        x_fp8: torch.Tensor | None = None,  # [num_tokens, dim]  x's MXFP8 pair,
+        x_scale: torch.Tensor | None = None,  # [num_tokens, dim / 32]  if made
     ) -> torch.Tensor:  # [num_tokens, dim]
 
         dtype = x.dtype
         # Single fused GEMM. Layout is [gate | up] concat on last dim — matches
         # aiter silu_and_mul's split([d, d], dim=-1) contract. The kernel does
         # silu/clamp/mul in fp32 internally regardless of input dtype, so we
-        # feed the bf16 GEMM output directly.
-        combined = self.gate_up_proj(x)  # [num_tokens, 2*inter_dim_per_tp]
+        # feed the bf16 GEMM output directly. A caller holding x's MXFP8 pair
+        # (`reads_mxfp8_input`; bit for bit what the GEMM would quantize x to)
+        # saves that quantize launch.
+        if x_fp8 is not None:
+            # A pair reaching a gate_up that would not quantize x to it (BF16
+            # fallback, per-channel) would run a wrong GEMM: refuse it.
+            assert self.reads_mxfp8_input(), "x's MXFP8 pair needs a group32 gate_up"
+            assert (
+                x_scale is not None and x_scale.shape[-1] * 32 == x_fp8.shape[-1]
+            ), "x_scale must hold one E8M0 scale per 32 columns of x"
+            combined = self.gate_up_proj(x_fp8, x_scale=x_scale)
+        else:
+            combined = self.gate_up_proj(x)  # [num_tokens, 2*inter_dim_per_tp]
         # A BF16 w2 (no group32 FP8 GEMM here) takes no quantized input, and a
         # per-channel one quantizes its own.
         scale_kwargs = fused_scale_kwargs(
@@ -2838,6 +2998,11 @@ class Expert(nn.Module):
             if native_mx:
                 x_scale = x_scale.view(torch.float8_e8m0fnu)
             return self.w2(x_fp8, x_scale=x_scale)
+        if weights is None and self.w2_takes_silu_and_mul_mxfp8():
+            # One launch for silu_and_mul + w2's quantize_fp8 of its BF16
+            # output; the same codes and E8M0 scales.
+            act_fp8, act_scale = silu_and_mul_mxfp8_fuse(combined, self.swiglu_limit)
+            return self.w2(act_fp8, x_scale=act_scale)
         out = torch.empty(
             (combined.shape[0], combined.shape[-1] // 2),
             dtype=dtype,
@@ -2903,6 +3068,8 @@ class MoE(nn.Module):
         args: DeepseekV4Args,
         prefix: str = "",
         alt_stream: torch.cuda.Stream | None = None,
+        *,
+        enable_eplb: bool = True,
     ):
         super().__init__()
         self.layer_id = layer_id
@@ -2969,6 +3136,7 @@ class MoE(nn.Module):
             pad_align=128,
             enable_comm_fused=True,
             mxfp4_fp8_activations=args.moe_fp8_activations,
+            enable_eplb=enable_eplb,
         )
         self.experts.swiglu_limit = args.swiglu_limit
         self._fuse_shared_into_routed = self.experts.num_fused_shared_experts > 0
@@ -2993,13 +3161,15 @@ class MoE(nn.Module):
         # Dual-stream: run shared_experts on `alt_stream` in parallel with
         # routed experts on the current stream. Mirrors V2's pattern. Only
         # active when shared_experts exist (not fused into routed) AND the
-        # env threshold is positive AND we got an alt_stream from the model.
+        # env threshold is positive AND we got an alt_stream from the model
+        # AND the experts' method allows a concurrent shared-expert stream.
         # Per-call row gating happens inside the custom op dispatcher: a call
         # with more rows than its step's bound (set below) stays single-stream.
         self._use_dual_stream = (
             self.shared_experts is not None
             and self.alt_stream is not None
             and envs.ATOM_DUAL_STREAM_MOE_TOKEN_THRESHOLD > 0
+            and self.experts.allows_concurrent_shared_stream
         )
         # V4 family with an expert-parallel token exchange: the routed MoE
         # waits on it for a large part of each layer, which the side-stream
@@ -3016,6 +3186,18 @@ class MoE(nn.Module):
         )
         # Keep comm-fused token-bucket dispatch dynamic under torch.compile.
         self._use_comm_fused_dispatch = self.experts._comm_fused_moe is not None
+        # A target layer's routed MegaMoE call may compute its shared expert
+        # too (AITER's shared_in); the experts then hold it in
+        # `_shared_in_expert`. MTP / DSpark draft layers, numbered after the
+        # backbone's (`MTPBlock(args.n_layers + i)`, V4.1's topology past
+        # num_hidden_layers), keep theirs.
+        attach_mega_shared_expert(
+            self.experts,
+            self.shared_experts,
+            is_draft_layer=layer_id >= args.n_layers,
+            tp_size=self.tp_size,
+            use_dual_stream=self._use_dual_stream,
+        )
         # Register self in static_forward_context so the custom op dispatcher
         # can look us up by `layer_name` (= self.prefix): maybe_dual_stream_forward
         # (dual-stream) and the comm-fused token-bucket dispatch.
@@ -3089,6 +3271,35 @@ class MoE(nn.Module):
         )
         return topk_weights, topk_ids
 
+    def router_logits(self, x: torch.Tensor) -> torch.Tensor:
+        return self.gate(x)  # [num_tokens, n_routed_experts]
+
+    def takes_mxfp8_input(self) -> bool:
+        """Whether ``single_stream_moe_forward`` can take the MXFP8 pair of its
+        rows for the shared expert: one that reads it
+        (`Expert.reads_mxfp8_input`), on the layer's own stream (the
+        dual-stream and comm-fused ops carry the BF16 rows alone)."""
+        return (
+            self.shared_experts is not None
+            and self.shared_experts.reads_mxfp8_input()
+            and not self._use_dual_stream
+            and not self._use_comm_fused_dispatch
+        )
+
+    def routed_with_shared_mxfp8(
+        self, x: torch.Tensor, x_fp8: torch.Tensor, x_scale: torch.Tensor
+    ) -> torch.Tensor:
+        """The routed call of a layer whose experts hold its shared expert
+        (``experts._shared_in_expert``; routed + shared), the shared expert
+        reading ``x``'s MXFP8 pair."""
+        from atom.model_ops.fused_moe.flydsl_mega_experts import (
+            moe_forward_shared_mxfp8,
+        )
+
+        return moe_forward_shared_mxfp8(
+            self.experts, x, self.router_logits(x), x_fp8, x_scale
+        )
+
     def routed_expert_forward(
         self,
         x: torch.Tensor,  # [num_tokens, dim]
@@ -3105,10 +3316,9 @@ class MoE(nn.Module):
         `forward_context.context.input_ids` before each forward, and
         `_hash_topk` (FusedMoE's custom_routing_function) reads it there.
         """
-        router_logits = self.gate(x)  # [num_tokens, n_routed_experts]
         return self.experts.forward_maybe_comm_fused(
             x,
-            router_logits,
+            self.router_logits(x),
             shared_partial,
             before_stage2_for_rows=before_stage2_for_rows,
             before_shared_add=before_shared_add,
@@ -3167,6 +3377,8 @@ class MoE(nn.Module):
     def single_stream_moe_forward(
         self,
         x: torch.Tensor,  # [num_tokens, dim]
+        x_fp8: torch.Tensor | None = None,  # x's MXFP8 pair for the shared
+        x_scale: torch.Tensor | None = None,  # expert (`takes_mxfp8_input`)
     ) -> torch.Tensor:  # [num_tokens, dim]
         """Sequential: shared_experts → routed_experts → combine.
 
@@ -3177,7 +3389,21 @@ class MoE(nn.Module):
         `torch.compile` traces this method (the CUDA event is not traceable);
         the traced graph keeps the separate add in `combine_outputs`.
         """
-        shared = self.shared_experts(x) if self.shared_experts is not None else None
+        if self.experts._shared_in_expert is not None:
+            # The routed MegaMoE call adds the shared expert (run_mega_moe).
+            if x_fp8 is None:
+                routed, _ = self.routed_expert_forward(x)
+            else:
+                routed = self.routed_with_shared_mxfp8(x, x_fp8, x_scale)
+            return self.combine_outputs(
+                routed, None, prefix=f"{self.prefix}.combine_outputs"
+            )
+        if self.shared_experts is None:
+            shared = None
+        elif x_fp8 is None:
+            shared = self.shared_experts(x)
+        else:
+            shared = self.shared_experts(x, x_fp8=x_fp8, x_scale=x_scale)
         if (
             shared is not None
             and not torch.compiler.is_compiling()
@@ -3657,6 +3883,9 @@ class ParallelHead(ParallelLMHead):
     bf16-on-disk weight has the same effective precision as the reference's
     fp32 path while halving VRAM and using the faster a16w16 kernel.
     """
+
+    # its logits are the mHC reduction and norm, then the projection
+    logits_are_head = False
 
     def __init__(
         self, vocab_size: int, dim: int, norm_eps: float = 1e-6, hc_eps: float = 1e-6

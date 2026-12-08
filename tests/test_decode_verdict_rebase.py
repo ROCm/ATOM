@@ -150,6 +150,7 @@ def _builder(cls, sc, *, rebase, kv_block, page, use_mrope, running_bs):
     builder.block_ratio = kv_block // page
     builder.token_axis_scratch = np.empty(MAX_TOKENS, np.int64)
     builder._has_sparse_attention = False
+    builder._dense_decode_metadata_read = True
     builder.num_accepted_tokens = torch.ones(MAX_BS, dtype=torch.int32)
     builder.refresh_flydsl_plan = lambda *a, **k: None
     return builder
