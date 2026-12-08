@@ -2443,6 +2443,11 @@ class CoreManager:
             with self._weight_sync_lock:
                 return self._sync_weight_update(cmd, timeout, owns_sync, kwargs)
         if kwargs.get("dp_sync"):
+            if kwargs.get("_ranks") is not None:
+                raise ValueError(
+                    f"{self.label}: dp_sync=True must run on every DP engine "
+                    f"(cannot combine with _ranks={kwargs['_ranks']!r})"
+                )
             # The next dp_sync command waits for this one to end or time out.
             with self._dp_sync_lock:
                 return self._broadcast_and_wait(cmd, timeout, **kwargs)
