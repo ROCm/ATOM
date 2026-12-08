@@ -287,3 +287,51 @@ def test_every_rank_runs_each_command_in_the_same_round(monkeypatch):
         _args(2)["request_id"],
     ]
     assert log[0][0][0] >= 5, "1 waits for rank 1's copy"
+
+
+def test_hold_round_votes_not_ready_so_no_peer_starts_dp_sync_alone(monkeypatch):
+    """If rank 0 is inside `hold_round()` while rank 1 is in `busy_loop()`, rank 0
+    cannot execute `_dp_slot`; its vote must keep `command_due` False on every rank
+    so rank 1 never enters cross-DP collectives alone."""
+    dp = _Group(2)
+    monkeypatch.setattr(
+        torch.distributed, "all_reduce", lambda t, op=None, group=None: dp.reduce(t)
+    )
+    r0, r1 = _Rank(), _Rank()
+    r0.receive(("recapture", _args(1)))
+    r1.receive(("recapture", _args(1)))
+    due = {}
+
+    def run_hold():
+        due[0] = r0.engine._sync_dp_state(
+            False, False, True, allow_dp_command=False
+        )[3]
+
+    def run_loop():
+        due[1] = r1.engine._sync_dp_state(False, False, False)[3]
+
+    t0 = threading.Thread(target=run_hold)
+    t1 = threading.Thread(target=run_loop)
+    t0.start()
+    t1.start()
+    t0.join(10)
+    t1.join(10)
+    assert due == {0: False, 1: False}
+    assert r0.engine._dp_slot is not None and r1.engine._dp_slot is not None
+
+
+def test_dp_sync_rejects_rank_subset():
+    """`dp_sync=True` requires every DP engine to participate; passing `_ranks`
+    would strand the engines that did receive it until deadline."""
+    from types import SimpleNamespace
+
+    from atom.model_engine.engine_core_mgr import CoreManager
+
+    mgr = CoreManager.__new__(CoreManager)
+    mgr.label = "mgr"
+    mgr._weight_sync_context = SimpleNamespace(active=False)
+    mgr._dp_sync_lock = threading.Lock()
+
+    with pytest.raises(ValueError, match="_ranks"):
+        mgr.broadcast_utility_command_sync("recapture", dp_sync=True, _ranks=[0])
+
