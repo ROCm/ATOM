@@ -11,6 +11,7 @@ previous step's ids on a step that samples nothing, the engine's idle flush and
 the state copy queued behind the final chunk only. CPU only.
 """
 
+import logging
 from collections import OrderedDict, deque
 from types import SimpleNamespace
 from unittest import mock
@@ -391,3 +392,76 @@ def test_held_status_does_not_leak_into_running(seq_factory):
     sched = _sched()
     seq = _prefill_to_held(sched, seq_factory)
     assert seq.status == SequenceStatus.RUNNING
+
+
+# ── Watchdog and rate-limited warnings (observe only) ───────────────────────
+
+
+def _defer_warnings(caplog, text):
+    return [r.getMessage() for r in caplog.records if text in r.getMessage()]
+
+
+def test_a_t0_held_too_long_warns_once_per_interval(seq_factory, caplog):
+    import atom.model_engine.scheduler as sched_mod
+
+    sched = _sched()
+    seq = _prefill_to_held(sched, seq_factory, max_tokens=1)
+    t0 = 1.0e9  # past any real monotonic clock, so later real scans are gated
+    with caplog.at_level(logging.WARNING, logger="atom"):
+        sched._watch_t0_holds(now=t0)  # first seen
+        assert sched.t0_holds_stuck == 0
+        sched._watch_t0_holds(now=t0 + sched_mod._T0_HOLD_WARN_S + 1)
+        assert sched.t0_holds_stuck == 1
+        # Within the warning interval: counted, not logged again.
+        sched._watch_t0_holds(now=t0 + sched_mod._T0_HOLD_WARN_S + 5)
+        assert sched.t0_holds_stuck == 1
+        # Scans faster than `_T0_HOLD_SCAN_S` are skipped.
+        sched._watch_t0_holds(now=t0 + sched_mod._T0_HOLD_WARN_S + 5.5)
+    msgs = _defer_warnings(caplog, "waiting for T0")
+    assert len(msgs) == 1 and f"oldest {seq.id} " in msgs[0]
+
+    # Observe only: still held and not decoded; its T0 still releases it.
+    assert seq.id not in _scheduled_ids(sched.schedule())
+    assert sched.has_held_t0()
+    finished = sched.postprocess((), _out([(seq.id, (42,))]), batch=None)
+    assert finished == [seq] and list(seq.output_tokens) == [42]
+    sched.postprocess((), _out([]), batch=None)
+    assert sched._t0_held_since == {} and sched.t0_holds_stuck == 0
+
+
+def test_the_watchdog_costs_nothing_without_a_hold(seq_factory):
+    sched = _sched(hold=False)
+    _prefill_to_held(sched, seq_factory)
+    assert sched._t0_held_since == {} and sched._t0_scan_at == 0.0
+
+
+def test_decoding_a_handoff_request_warns_once_per_interval(caplog):
+    import atom.model_engine.scheduler as sched_mod
+
+    sched = _sched()
+    with caplog.at_level(logging.WARNING, logger="atom"):
+        for i in range(5):
+            sched._warn_handoff_decode(7, now=100.0 + i)
+        sched._warn_handoff_decode(8, now=100.0 + sched_mod._PD_DEFER_WARN_INTERVAL_S)
+    msgs = _defer_warnings(caplog, "decoding handoff request")
+    assert sched.handoff_decodes == 6
+    assert msgs == [
+        "[PD-PRODUCER-DEFER] decoding handoff request 7 (1 so far)",
+        "[PD-PRODUCER-DEFER] decoding handoff request 8 (6 so far)",
+    ]
+
+
+def test_the_schedule_path_rate_limits_the_handoff_decode_warning(seq_factory, caplog):
+    sched = _sched()
+    seq = _prefill_to_held(sched, seq_factory, max_tokens=8)
+    seq.kv_transfer_params = {"do_remote_decode": True}
+    sched.postprocess((), _out([(seq.id, (42,))]), batch=None)
+    with caplog.at_level(logging.WARNING, logger="atom"):
+        for tok in range(43, 46):
+            batch, seqs = sched.schedule()
+            assert list(batch.req_ids) == [seq.id]
+            sched.postprocess(
+                list(seqs.values()), _out([(seq.id, (tok,))]), batch=batch
+            )
+    assert sched.handoff_decodes == 3
+    assert len(_defer_warnings(caplog, "decoding handoff request")) == 1

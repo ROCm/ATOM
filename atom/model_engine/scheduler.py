@@ -93,6 +93,15 @@ class PrefillLimits(NamedTuple):
 # `PrefillProbe`'s fields as a plain tuple; only the initial ramp names them.
 ProbedWork = tuple[bool, int, int, bool]
 
+# `holds_t0` watchdog (`Scheduler._watch_t0_holds`): a T0 normally lands one
+# step after its final chunk, so a hold this old means a lost step output or
+# flush. Reported only; the hold itself is unchanged.
+_T0_HOLD_WARN_S = 30.0
+# How often the held set is scanned.
+_T0_HOLD_SCAN_S = 1.0
+# Each `[PD-PRODUCER-DEFER]` warning repeats at most this often.
+_PD_DEFER_WARN_INTERVAL_S = 60.0
+
 
 def defers_output(config) -> bool:
     """Whether each step's sampled ids reach the host a step late, read on
@@ -1023,6 +1032,17 @@ class Scheduler:
         # Ids whose T0 is still in flight (`holds_t0` only): never decoded,
         # never preempted, released once postprocess has their T0 or they end.
         self._t0_inflight: set[int] = set()
+        # Watchdog over the hold (`_watch_t0_holds`): when each held id was
+        # first seen, how many are held past `_T0_HOLD_WARN_S`, and when the
+        # next scan / warning may run.
+        self._t0_held_since: dict[int, float] = {}
+        self.t0_holds_stuck: int = 0
+        self._t0_scan_at: float = 0.0
+        self._t0_warn_at: float = 0.0
+        # Handoff requests decoded on a `holds_t0` producer (must stay 0),
+        # warned at most once per `_PD_DEFER_WARN_INTERVAL_S`.
+        self.handoff_decodes: int = 0
+        self._handoff_decode_warn_at: float = 0.0
         if self.use_spec and pp_size > 1:
             logger.info(
                 "Speculative decoding: verifying locally under pipeline "
@@ -3529,9 +3549,7 @@ class Scheduler:
                     "do_remote_decode"
                 ):
                     # Must not happen: its T0 is handed off, not decoded here.
-                    logger.warning(
-                        "[PD-PRODUCER-DEFER] decoding handoff request %s", seq.id
-                    )
+                    self._warn_handoff_decode(seq.id)
                 if self.use_spec and seq.spec_token_ids.size > 0:
                     scheduled_spec_decode_tokens[seq.id] = seq.spec_token_ids
                 num_seqs_decode += 1
@@ -5248,6 +5266,63 @@ class Scheduler:
         """
         return bool(self._t0_inflight)
 
+    def _warn_handoff_decode(self, seq_id: int, now: float | None = None) -> None:
+        """A handoff request decoded on a `holds_t0` producer (must not
+        happen): counted every time, warned at most once per
+        `_PD_DEFER_WARN_INTERVAL_S`, so a regression cannot log every step.
+        """
+        self.handoff_decodes += 1
+        if now is None:
+            now = time.monotonic()
+        if now < self._handoff_decode_warn_at:
+            return
+        self._handoff_decode_warn_at = now + _PD_DEFER_WARN_INTERVAL_S
+        logger.warning(
+            "[PD-PRODUCER-DEFER] decoding handoff request %s (%d so far)",
+            seq_id,
+            self.handoff_decodes,
+        )
+
+    def _watch_t0_holds(self, now: float | None = None) -> None:
+        """Report T0 holds older than `_T0_HOLD_WARN_S` (`holds_t0`): a lost
+        step output or flush would otherwise hold a request silently forever.
+        Observes only; the hold and its release are unchanged. Scans at most
+        once per `_T0_HOLD_SCAN_S`, so an id's age runs from the first scan
+        that saw it held; warns at most once per `_PD_DEFER_WARN_INTERVAL_S`.
+        """
+        held = self._t0_inflight
+        since = self._t0_held_since
+        if not held:
+            since.clear()
+            self.t0_holds_stuck = 0
+            return
+        if now is None:
+            now = time.monotonic()
+        if now < self._t0_scan_at:
+            return
+        self._t0_scan_at = now + _T0_HOLD_SCAN_S
+        for seq_id in [s for s in since if s not in held]:
+            del since[seq_id]
+        stuck, oldest_id, oldest_age = 0, None, 0.0
+        for seq_id in held:
+            age = now - since.setdefault(seq_id, now)
+            if age >= _T0_HOLD_WARN_S:
+                stuck += 1
+                if age > oldest_age:
+                    oldest_id, oldest_age = seq_id, age
+        self.t0_holds_stuck = stuck
+        if stuck and now >= self._t0_warn_at:
+            self._t0_warn_at = now + _PD_DEFER_WARN_INTERVAL_S
+            logger.warning(
+                "[PD-PRODUCER-DEFER] %d of %d held request(s) waiting for T0 "
+                "over %.0f s; oldest %s for %.1f s",
+                stuck,
+                len(held),
+                _T0_HOLD_WARN_S,
+                oldest_id,
+                oldest_age,
+            )
+
     def _is_preemptable(self, seq: Sequence) -> bool:
         # A held T0 (`holds_t0`) is still in flight: preempting would strip its
         # placeholder while the forward that fills it has already run.
@@ -5640,6 +5715,8 @@ class Scheduler:
         if self._t0_inflight:
             # A held request that left `running` by any path ends its hold.
             self._t0_inflight.intersection_update(seq.id for seq in self.running)
+        if self._t0_inflight or self._t0_held_since:
+            self._watch_t0_holds()
         if self._connector_flag("is_offload") and num_prefill:
             for req_id in batch.req_ids[:num_prefill]:
                 seq = running_by_id.get(req_id)

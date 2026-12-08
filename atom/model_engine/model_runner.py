@@ -4650,8 +4650,10 @@ class ModelRunner:
             side = self._relocate_stream = torch.cuda.Stream(self.device)
         ready = self._final_chunk_ready
         with torch.cuda.stream(side):
-            for transfer_id in stages:
-                event = ready.pop(transfer_id, None)
+            # Both keyed by seq.id: `stages` by `stage_state_for_send`,
+            # `ready` by the final chunk's `batch.req_ids`.
+            for seq_id in stages:
+                event = ready.pop(seq_id, None)
                 if event is None:
                     # No final-chunk record: as before, behind this stream.
                     side.wait_stream(main)
