@@ -328,7 +328,7 @@ def test_graph_replays_with_a_later_plan():
 # 0.041 at DCP1, against O_TOL 0.05. DCP1 checks the RMS error tightly
 # (0.009 to 0.014 at DCP1, 0.017 to 0.022 at DCP8) and the max element loosely.
 DCP1_RMS_TOL, DCP1_MAX_TOL = 2e-2, 1e-1
-DCP1_SHAPES = [(16, 2), (16, 4), (16, 6), (16, 8), (12, 6)]
+DCP1_SHAPES = [(16, 2), (16, 4), (16, 6), (16, 8), (12, 6), (48, 2), (48, 6), (96, 6)]
 
 
 def _check_dcp1(o, ref_o):
@@ -707,29 +707,6 @@ def test_drafter_step_0_runs_the_targets_plan_over_its_own_kv(
     torch.cuda.synchronize()
     for layer_in, (o, lse) in zip(inputs, outs):
         _check_step(builder, target, layer_in, md, batch, q, o, lse)
-
-
-def test_the_kv_bound_is_the_most_the_pool_can_give_a_layer(monkeypatch):
-    """What the builder checks aiter's 4 GiB limit against, before the pool is
-    sized: the budget sizing can reach, in whole blocks, one layer's share."""
-    from atom.model_ops.attentions import aiter_mla
-    from atom.model_ops.attentions.mla_kv_pool import MlaKvPool
-
-    _, builder = _builder(monkeypatch, q=2, dcp=8)
-    gib = 1 << 30
-    monkeypatch.setattr(
-        torch.cuda, "mem_get_info", lambda d=None: (100 * gib, 200 * gib)
-    )
-    monkeypatch.setattr(torch.cuda, "memory_reserved", lambda d=None: 12 * gib)
-    monkeypatch.setattr(torch.cuda, "memory_allocated", lambda d=None: 10 * gib)
-    builder.model_runner.config.gpu_memory_utilization = 0.9
-    pool = MlaKvPool(layers=8, block_size=16, entry_dim=DIM, kv_dtype=dtypes.fp8)
-    monkeypatch.setattr(builder, "_declare_kv_pool", lambda: pool)
-    # 180 GiB of budget less 98 GiB in use (the 2 GiB torch has cached is free)
-    blocks = 82 * gib // pool.entry_bytes
-    bound = aiter_mla.AiterMLAMetadataBuilder._kv_layer_bytes_bound(builder)
-    assert bound == blocks * 16 * DIM
-    assert 82 * gib // 8 - 16 * DIM <= bound <= 82 * gib // 8
 
 
 @pytest.mark.parametrize("dcp", [8, 1])

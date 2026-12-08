@@ -3385,7 +3385,7 @@ class MLAAttention(nn.Module):
             # The builder published an opus flat-row plan for this decode
             # bucket (`opus_mla`): run it where this call is the decode it was
             # built for. A drafter reuses the step's metadata for its own.
-            opus_plan = attn_metadata.opus_plan
+            opus_plan = getattr(attn_metadata, "opus_plan", None)
             if opus_plan is not None and opus_plan.serves(
                 q, seg_kv_buffer_4d, max_q_len, causal
             ):

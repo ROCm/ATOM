@@ -3634,6 +3634,7 @@ class AiterMLAMetadataBuilder(CommonAttentionBuilder):
             max_bs=self.max_bs,
             max_q_len=max_q_len,
             device=self.device,
+            kv_format=self.model_runner.config.mla_kv_format,
             kv_bytes=self._kv_layer_bytes_bound(),
         )
 
@@ -3641,13 +3642,16 @@ class AiterMLAMetadataBuilder(CommonAttentionBuilder):
         """The most one layer of this rank's KV pool can take. The pool is sized
         after the builder, from ``gpu_memory_utilization`` of the device less
         what is in use then, which is at least what is in use now (memory
-        torch holds cached but unallocated is counted as free)."""
+        torch holds cached but unallocated is counted as free, and so is what
+        a weight cache daemon holds beside the weights, as sizing leaves it
+        out)."""
+        from atom.model_loader.weight_cache.client import daemon_load_extra
 
         free, total = torch.cuda.mem_get_info(self.device)
         cached = torch.cuda.memory_reserved(self.device) - torch.cuda.memory_allocated(
             self.device
         )
-        in_use = total - free - cached
+        in_use = total - free - cached - daemon_load_extra()
         budget = int(total * self.model_runner.config.gpu_memory_utilization) - in_use
         pool = self._declare_kv_pool()
         # the walk counted the modules as built so far; sizing walks again

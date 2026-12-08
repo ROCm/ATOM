@@ -49,6 +49,7 @@ def unusable_reason(
     max_bs: int,
     max_q_len: int,
     kv_bytes: int = 0,
+    kv_format: str | None = None,
 ) -> str | None:
     """Why no decode bucket of up to ``max_bs`` requests and ``max_q_len``
     query tokens on this rank runs the kernel, or None. The KV cache itself
@@ -58,7 +59,12 @@ def unusable_reason(
     gathered head width a target layer decodes at (it does where aiter has a
     persistent kernel at that width; elsewhere its width is the rank's own).
     ``kv_bytes``: the most a layer's KV cache can reach on this rank.
+    ``kv_format``: the MLA cache's page format where it is not the packed
+    latent row (``Config.mla_kv_format``), whose ``kv_cache_dtype`` still
+    reads FP8.
     """
+    if kv_format is not None:
+        return f"an {kv_format} MLA KV cache (--kv-cache-dtype {kv_format})"
     if kv_shuffled:
         return "a shuffled KV cache (ATOM_MLA_KV_SHUFFLED)"
     if triton:
@@ -230,6 +236,7 @@ def build(
     max_q_len: int,
     device: torch.device,
     kv_bytes: int = 0,
+    kv_format: str | None = None,
 ) -> OpusMla | None:
     """This rank's flat-row decode, or None where no decode bucket runs it
     (:func:`unusable_reason`); logs which. A metadata builder calls it once, at
@@ -248,6 +255,7 @@ def build(
         max_bs=max_bs,
         max_q_len=max_q_len,
         kv_bytes=kv_bytes,
+        kv_format=kv_format,
     )
     if why is not None:
         logger.info(

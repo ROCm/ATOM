@@ -108,6 +108,7 @@ def test_a_usable_decode_has_no_reason():
         ({"sparse": True}, "sparse"),
         ({"dcp_gathered": False}, "gathered head width"),
         ({"max_q_len": 1}, "no speculative decoding"),
+        ({"kv_format": "nvfp4"}, "nvfp4 MLA KV cache"),
         # aiter keeps mla_decode_fwd at every bucket
         ({"num_heads": 32, "cp_world_size": 1}, "aiter keeps mla_decode_fwd"),
         # 12 or 16 heads without CP start at batch 4
