@@ -721,7 +721,12 @@ def test_warm_with_the_shuffled_input_also_builds_each_padded_shuffled_kernel(
         qc,
         "qkv_chain_insert",
         lambda *a, **k: calls.append(
-            (a[4], k.get("activation_layout", "row"), a[0].shape[0], a[1].shape[0])
+            (
+                a[4],
+                "shuffled" if k.get("shuffle") else "row",
+                a[0].shape[0],
+                a[1].shape[0],
+            )
         ),
     )
     monkeypatch.setattr(torch.cuda, "synchronize", lambda *a: None)
@@ -822,11 +827,11 @@ def test_rope_cache_chain_passes_a_shuffled_layout_and_its_padded_codes(monkeypa
     q = torch.zeros(3, 8)
     impl.rope_cache_chain(q, q, q, codes, "pos", fctx)
     ((args, kw),) = calls
-    assert args[4] == 3 and kw["activation_layout"] == "shuffled"
+    assert args[4] == 3 and kw["shuffle"] is True
 
 
 def test_rope_cache_chain_passes_no_layout_for_row_codes(monkeypatch, m):
-    """An aiter without ``activation_layout`` still serves the row layout."""
+    """An aiter without ``shuffle`` still serves the row layout."""
     impl = _chain_impl(m)
     calls = []
     monkeypatch.setattr(
@@ -845,7 +850,7 @@ def test_rope_cache_chain_passes_no_layout_for_row_codes(monkeypatch, m):
     )
     q = torch.zeros(3, 8)
     impl.rope_cache_chain(q, q, q, codes, "pos", fctx)
-    assert "activation_layout" not in calls[0]
+    assert "shuffle" not in calls[0]
 
 
 @pytest.mark.parametrize("shuffle", [False, True])

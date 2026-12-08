@@ -136,7 +136,7 @@ class QkvChainCodes(NamedTuple):
     weight_scale: torch.Tensor  # its scale in the chain's layout (`chain_weight_scale`)
     # "row", or "shuffled": codes / scales as the preshuffled GEMM operand (rows padded
     # to 16 / 32), what the shuffled MXFP8 AR + RMSNorm writes (aiter's
-    # ``qkv_chain_insert(..., activation_layout=)``)
+    # ``qkv_chain_insert(..., shuffle=True)``)
     layout: str = "row"
 
 

@@ -191,7 +191,7 @@ def warm(
             num_kv_heads=1,
             num_index_heads=1,
             eps=1e-6,
-            **({"activation_layout": layout} if layout != "row" else {}),
+            **({"shuffle": True} if layout == "shuffled" else {}),
         )
     torch.cuda.synchronize(dev)
     _warmed.add(dev)

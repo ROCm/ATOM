@@ -1692,7 +1692,7 @@ class SparseMHAPagedAttentionImpl(PagedAttentionImpl):
             num_index_heads=self.num_idx_heads,
             eps=self.q_norm.variance_epsilon,
             # only when shuffled: an aiter without the argument serves the row layout
-            **({"activation_layout": codes.layout} if codes.layout != "row" else {}),
+            **({"shuffle": True} if codes.layout == "shuffled" else {}),
         )
         self._stash_index_q(index_q, num_tokens, torch.float8_e4m3fn, q.device)
         q = q_out.view(-1, self.num_heads, self.head_dim)
