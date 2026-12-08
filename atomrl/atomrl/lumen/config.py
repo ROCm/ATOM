@@ -28,9 +28,13 @@ from __future__ import annotations
 
 import logging
 import os
+import re
 from dataclasses import dataclass, field, fields
 
 logger = logging.getLogger(__name__)
+
+# The modes a string ``LumenConfig.hf_attn_patch`` can combine.
+HF_ATTN_MODES = ("mask_fallback", "drop_true_masks", "aiter_backward")
 
 
 def _rank0_print(msg: str) -> None:
@@ -88,16 +92,11 @@ _ARG_MAP: dict[str, tuple[str, ...]] = {
     "attn_quant_type": ("lumen_fp8_quant_type",),
     "lumen_norm": ("lumen_norm",),
     "hf_attn_patch": ("hf_attn_patch",),
-    "hf_attn_mask_fallback": ("hf_attn_mask_fallback",),
     "lumen_linear": ("lumen_linear",),
     "aiter_conv": ("lumen_aiter_conv", "aiter_conv"),
     "dit_sdpa_efficient": ("lumen_dit_sdpa_efficient",),
     "dit_sdpa_triton_forward": ("lumen_dit_sdpa_triton_forward",),
     "diffusers_rmsnorm_fuse": ("lumen_diffusers_rmsnorm_fuse",),
-    "sdpa_drop_true_masks": ("lumen_sdpa_drop_true_masks",),
-    "sdpa_aiter_backward": ("lumen_sdpa_aiter_backward",),
-    "sdpa_aiter_backward_deterministic": ("lumen_sdpa_aiter_backward_deterministic",),
-    "aiter_layernorm": ("lumen_aiter_layernorm",),
     "local_shard_adamw": ("lumen_local_shard_adamw",),
     "sonic_moe": ("lumen_sonic_moe",),
     "fused_router": ("lumen_fused_router",),
@@ -193,13 +192,20 @@ class LumenConfig:
     attn_quant_type: str = "blockwise"
 
     # -- Tier 2: Norm replacement --
-    lumen_norm: bool = False
+    # True: norm modules replaced by class name. "class": affine bf16 CUDA
+    # nn.LayerNorm routed to AITER's Triton layer_norm on the class instead.
+    lumen_norm: bool | str = False
 
     # -- Tier 2: Attention patching --
-    hf_attn_patch: bool = False
-    # With hf_attn_patch: bool keep-masks become additive biases and masked
-    # calls that need a gradient stay on PyTorch SDPA.
-    hf_attn_mask_fallback: bool = False
+    # True: SDPA through Lumen attention. A string of HF_ATTN_MODES (``,`` or
+    # ``:`` separated) also installs that route, with:
+    #   mask_fallback   - bool keep-masks become additive biases; masked calls
+    #                     that need a gradient stay on PyTorch SDPA
+    #   drop_true_masks - bool masks declared all True with
+    #                     ``hf_patch.sdpa_masks_all_true()`` are dropped
+    #   aiter_backward  - those dropped grad-enabled calls run PyTorch's flash
+    #                     forward and AITER's deterministic flash backward
+    hf_attn_patch: bool | str = False
 
     # -- Tier 2: Linear GEMM patching (BF16) --
     lumen_linear: bool = False
@@ -211,14 +217,6 @@ class LumenConfig:
     dit_sdpa_efficient: bool = False
     dit_sdpa_triton_forward: bool = False
     diffusers_rmsnorm_fuse: bool = False
-    # Drop bool SDPA masks inside ``hf_patch.sdpa_masks_all_true()`` blocks
-    # (wraps any SDPA route); sdpa_aiter_backward runs those grad-enabled
-    # calls' backward with AITER's flash-attention backward.
-    sdpa_drop_true_masks: bool = False
-    sdpa_aiter_backward: bool = False
-    sdpa_aiter_backward_deterministic: bool = False
-    # Affine nn.LayerNorm (bf16, CUDA) on AITER's Triton layer_norm, class-level.
-    aiter_layernorm: bool = False
 
     # -- Tier 3: FSDP2 local-shard optimizer fast path --
     local_shard_adamw: bool = False
@@ -312,22 +310,30 @@ class LumenConfig:
     # -----------------------------------------------------------------------
 
     @property
+    def hf_attn_modes(self) -> tuple[str, ...]:
+        """The modes named by a string ``hf_attn_patch``, in HF_ATTN_MODES order; ``()`` for a bool."""
+        if not isinstance(self.hf_attn_patch, str):
+            return ()
+        names = {m.strip() for m in re.split(r"[,:]", self.hf_attn_patch) if m.strip()}
+        unknown = names - set(HF_ATTN_MODES)
+        if unknown:
+            raise ValueError(
+                f"hf_attn_patch: unknown modes {sorted(unknown)}; known: {', '.join(HF_ATTN_MODES)}"
+            )
+        return tuple(m for m in HF_ATTN_MODES if m in names)
+
+    @property
     def has_any_features(self) -> bool:
         """Return True if any Lumen feature is enabled."""
         return (
             self.quant_config.is_quantized
             or self.lumen_norm
             or self.hf_attn_patch
-            or self.hf_attn_mask_fallback
             or self.lumen_linear
             or self.aiter_conv
             or self.dit_sdpa_efficient
             or self.dit_sdpa_triton_forward
             or self.diffusers_rmsnorm_fuse
-            or self.sdpa_drop_true_masks
-            or self.sdpa_aiter_backward
-            or self.sdpa_aiter_backward_deterministic
-            or self.aiter_layernorm
             or self.local_shard_adamw
             or self.sonic_moe
             or self.fused_router
@@ -375,10 +381,15 @@ class LumenConfig:
                 "which requires BF16/FP32 masters. Disable fp8_param_manager; "
                 "MXFP4 already caches packed FP4 weights per master-weight version."
             )
-        if self.sdpa_aiter_backward and not self.sdpa_drop_true_masks:
+        modes = self.hf_attn_modes
+        if "aiter_backward" in modes and "drop_true_masks" not in modes:
             raise ValueError(
-                "sdpa_aiter_backward applies to the calls sdpa_drop_true_masks "
-                "drops; enable both"
+                "hf_attn_patch: aiter_backward applies to the calls drop_true_masks "
+                "drops; list both"
+            )
+        if isinstance(self.lumen_norm, str) and self.lumen_norm != "class":
+            raise ValueError(
+                f"lumen_norm must be True, False or 'class', not {self.lumen_norm!r}"
             )
         if self.dit_sdpa_triton_forward and not self.dit_sdpa_efficient:
             raise ValueError(
@@ -402,7 +413,7 @@ class LumenConfig:
             model = self._apply_lora(model)
 
         # 1. Norm patching
-        if self.lumen_norm:
+        if self.lumen_norm and self.lumen_norm != "class":
             self._patch_norms(model)
 
         # 1b. Attention patching (monkey-patch F.scaled_dot_product_attention)
@@ -440,20 +451,17 @@ class LumenConfig:
             from atomrl.lumen.ops.normalization.rmsnorm import patch_diffusers_rmsnorm
 
             patch_diffusers_rmsnorm()
-        if self.aiter_layernorm:
+        if self.lumen_norm == "class":
             from atomrl.lumen.ops.normalization.class_routes import (
                 patch_torch_layernorm,
             )
 
             patch_torch_layernorm()
         # after every SDPA route above, so it wraps them
-        if self.sdpa_drop_true_masks:
+        if "drop_true_masks" in modes:
             from atomrl.lumen.ops.attention.hf_patch import install_drop_true_masks
 
-            install_drop_true_masks(
-                aiter_backward=self.sdpa_aiter_backward,
-                deterministic=self.sdpa_aiter_backward_deterministic,
-            )
+            install_drop_true_masks(aiter_backward="aiter_backward" in modes)
         if self.local_shard_adamw:
             from atomrl.lumen.quantize.local_adamw import install_local_shard_adamw
 
@@ -684,9 +692,12 @@ class LumenConfig:
 
     def _patch_sdpa(self) -> None:
         """Monkey-patch ``F.scaled_dot_product_attention`` with AITER attention."""
-        from atomrl.lumen.ops.attention.hf_patch import patch_sdpa
+        from atomrl.lumen.ops.attention import hf_patch
 
-        patch_sdpa(mask_fallback=self.hf_attn_mask_fallback)
+        if "mask_fallback" in self.hf_attn_modes:
+            hf_patch.patch_sdpa_mask_fallback()
+        else:
+            hf_patch.patch_sdpa()
 
     @staticmethod
     def _patch_hf_rope() -> None:
@@ -1112,11 +1123,14 @@ class LumenConfig:
         if self.fp8_attn != "none":
             parts.append(f"fp8_attn={self.fp8_attn}")
         if self.lumen_norm:
-            parts.append("lumen_norm")
+            parts.append(
+                "lumen_norm=class" if self.lumen_norm == "class" else "lumen_norm"
+            )
         if self.hf_attn_patch:
-            parts.append("hf_attn_patch")
-            if self.hf_attn_mask_fallback:
-                parts.append("hf_attn_mask_fallback")
+            modes = self.hf_attn_modes
+            parts.append(
+                f"hf_attn_patch={'+'.join(modes)}" if modes else "hf_attn_patch"
+            )
         if self.lumen_linear:
             parts.append("lumen_linear")
         if self.aiter_conv:
@@ -1127,13 +1141,6 @@ class LumenConfig:
             parts.append("dit_sdpa_triton_forward")
         if self.diffusers_rmsnorm_fuse:
             parts.append("diffusers_rmsnorm_fuse")
-        if self.sdpa_drop_true_masks:
-            parts.append("sdpa_drop_true_masks")
-            if self.sdpa_aiter_backward:
-                det = self.sdpa_aiter_backward_deterministic
-                parts.append(f"sdpa_aiter_backward(deterministic={det})")
-        if self.aiter_layernorm:
-            parts.append("aiter_layernorm")
         if self.sonic_moe:
             parts.append("sonic_moe")
         if self.fused_router:

@@ -13,7 +13,7 @@ defaults:
   log_mode: stdout
   notes: >-
     Judged by exit code and by no "[grpo]" step line with gnorm=inf or gnorm=nan
-    (without hf_attn_mask_fallback every step logs gnorm=inf). The step time and the
+    (without the mask_fallback entry every step logs gnorm=inf). The step time and the
     loss, KL and grad norm per step are in the log; README.md lists the reference numbers.
   env:
     WORK: "{data_root}/simwam"
@@ -37,9 +37,9 @@ examples:
       RUN_NAME={id} bash {ex_dir}/run_grpo.sh max_steps={steps}
       data.train.scene_filter=$WORK/navtrain_pdm_score_below0p9_complete.yaml
   - id: simwam-navsim-grpo-bitexact
-    title: "SimWAM NAVSIM FlowGRPO, bit-identical mode (configs/optimizations_bitexact.yaml)"
+    title: "SimWAM NAVSIM FlowGRPO, bit-identical mode (LUMEN_PATCH=bitexact)"
     command: >-
       bash {ex_dir}/setup_env.sh &&
       python3 {ex_dir}/tools/make_scene_filter.py --out $WORK/navtrain_pdm_score_below0p9_complete.yaml &&
-      OPT_CONFIG={ex_dir}/configs/optimizations_bitexact.yaml RUN_NAME={id} bash {ex_dir}/run_grpo.sh max_steps={steps}
+      LUMEN_PATCH=bitexact RUN_NAME={id} bash {ex_dir}/run_grpo.sh max_steps={steps}
       data.train.scene_filter=$WORK/navtrain_pdm_score_below0p9_complete.yaml

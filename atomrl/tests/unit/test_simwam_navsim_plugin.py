@@ -2,161 +2,229 @@
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
 # Copyright (c) 2026 ATOM Project Contributors
 
-"""CPU tests for how the SimWAM NAVSIM example reads its switches (options.py) and Lumen flags."""
+"""CPU tests for how the SimWAM NAVSIM example reads its switches (options.py, LUMEN_PATCH) and
+applies its Lumen entries."""
 
 import logging
 import sys
 import types
-from pathlib import Path
 
 import pytest
 import torch
 import torch.nn.functional as F
+from atomrl.lumen.config import LumenConfig
 from examples.SimWAM_NAVSIM import options, plugin
 
-CONFIGS = Path(options.__file__).resolve().parent / "configs"
-BITEXACT = CONFIGS / "optimizations_bitexact.yaml"
-# switches whose results differ from the unpatched run
-NOT_BITEXACT = (
-    "batched_gemm",
-    "batched_logp_nograd",
-    "prefill_graph",
-    "xattn_kv",
-    "aiter_rmsnorm",
-)
-ALL_LUMEN = [
-    "hf_attn_patch",
-    "hf_attn_mask_fallback",
-    "aiter_conv",
-    "sdpa_drop_true_masks",
-    "sdpa_aiter_backward",
-    "sdpa_aiter_backward_deterministic",
-    "aiter_layernorm",
-]
+# The switch files this example had before LUMEN_PATCH, as they were: configs/optimizations.yaml and
+# the keys configs/optimizations_bitexact.yaml changed. The presets must mean the same runs.
+OLD_DEFAULT = {
+    "lumen": {
+        "hf_attn_patch": True,
+        "hf_attn_mask_fallback": True,
+        "aiter_conv": True,
+        "sdpa_drop_true_masks": True,
+        "sdpa_aiter_backward": True,
+        "sdpa_aiter_backward_deterministic": True,
+        "aiter_layernorm": True,
+    },
+    "simwam": {
+        "lora_seed": 42,
+        "ref_cache": True,
+        "lean_attn": True,
+        "lean_attn_verify": False,
+        "cuda_graph": True,
+        "cuda_graph_verify": False,
+        "kv_slot": True,
+        "batched_logp": True,
+        "shared_kv": True,
+        "kv_slot_train": True,
+        "xattn_grouped": "nograd",
+        "pdm_workers": 8,
+        "pdm_prefetch": True,
+        "overlap_reward": True,
+        "fused_lora": True,
+        "manual_dp": True,
+        "train_graph": True,
+        "train_graph_verify": False,
+        "train_grad_flat": True,
+        "batched_gemm": True,
+        "batched_logp_nograd": True,
+        "prefill_graph": True,
+        "xattn_kv": True,
+        "aiter_rmsnorm": True,
+    },
+}
+OLD_BITEXACT_CHANGES = {
+    "lumen": {
+        "aiter_conv": False,
+        "sdpa_drop_true_masks": False,
+        "sdpa_aiter_backward": False,
+        "sdpa_aiter_backward_deterministic": False,
+        "aiter_layernorm": False,
+    },
+    "simwam": dict.fromkeys(
+        (
+            "batched_gemm",
+            "batched_logp_nograd",
+            "prefill_graph",
+            "xattn_kv",
+            "aiter_rmsnorm",
+        ),
+        False,
+    ),
+}
+# SimWAM's configs/train_grpo.yaml, which lora_seed now takes its seed from
+SIMWAM_SEED = 42
 
 
 @pytest.fixture(autouse=True)
 def _fresh(monkeypatch):
     monkeypatch.setattr(options, "_RESOLVED", {})
-    for key in ("OPT_CONFIG", "LUMEN_PATCH"):
-        monkeypatch.delenv(key, raising=False)
+    monkeypatch.delenv("LUMEN_PATCH", raising=False)
 
 
-def _resolve(overlay=None, environ=None):
-    defaults = options._read(options.DEFAULT_CONFIG)
-    overlay = {"lumen": {}, "simwam": {}} if overlay is None else options._read(overlay)
-    return options.resolve(defaults, overlay, environ or {})
-
-
-def test_defaults():
-    out = _resolve()
-    assert out["lumen"] == ALL_LUMEN
-    for key in NOT_BITEXACT:
-        assert out["simwam"][key] == "1", key
-    assert out["simwam"]["lora_seed"] == "42"
-    assert out["simwam"]["xattn_grouped"] == "nograd"
-
-
-def test_bitexact_config_changes_only_the_not_bitexact_switches():
-    default, bitexact = _resolve(), _resolve(BITEXACT)
-    changed = {
-        k for k in default["simwam"] if default["simwam"][k] != bitexact["simwam"][k]
+def _old_effect(old):
+    """What the old switches did: the Lumen behaviours and the patches turned on."""
+    lumen, simwam = old["lumen"], old["simwam"]
+    route = lumen["hf_attn_patch"]
+    drop = lumen["sdpa_drop_true_masks"]
+    aiter = drop and lumen["sdpa_aiter_backward"]
+    effect = {
+        "lumen_sdpa": route,
+        "mask_fallback": route and lumen["hf_attn_mask_fallback"],
+        "drop_true_masks": drop,
+        "aiter_backward": aiter,
+        "aiter_backward_deterministic": aiter
+        and lumen["sdpa_aiter_backward_deterministic"],
+        "layernorm_class": lumen["aiter_layernorm"],
+        "aiter_conv": lumen["aiter_conv"],
     }
-    assert changed == set(NOT_BITEXACT)
-    assert all(bitexact["simwam"][k] == "0" for k in NOT_BITEXACT)
-    assert bitexact["lumen"] == ["hf_attn_patch", "hf_attn_mask_fallback"]
-
-
-def test_environment_overrides():
-    out = _resolve(
-        BITEXACT,
-        {"SIMWAM_GRPO_CUDA_GRAPH": "0", "SIMWAM_GRPO_XATTN_KV": "On"},
+    on = {k: str(v).lower() not in options._OFF for k, v in simwam.items()}
+    verify = [
+        on.pop(k)
+        for k in ("lean_attn_verify", "cuda_graph_verify", "train_graph_verify")
+    ]
+    assert len(set(verify)) == 1, "the three verify switches are one entry now"
+    on["verify"] = verify[0]
+    assert (
+        simwam["lora_seed"] == SIMWAM_SEED
+        and simwam["pdm_workers"] == options.PDM_WORKERS
     )
-    assert out["simwam"]["cuda_graph"] == "0"
-    assert out["simwam"]["xattn_kv"] == "on"
-    assert out["simwam"]["aiter_rmsnorm"] == "0"
+    return effect, on
+
+
+def _new_effect(spec):
+    out = options.resolve(spec)
+    cfg = LumenConfig(**out["lumen"])
+    modes = cfg.hf_attn_modes
+    effect = {
+        "lumen_sdpa": bool(cfg.hf_attn_patch),
+        "mask_fallback": "mask_fallback" in modes,
+        "drop_true_masks": "drop_true_masks" in modes,
+        "aiter_backward": "aiter_backward" in modes,
+        # the AITER backward is always deterministic now
+        "aiter_backward_deterministic": "aiter_backward" in modes,
+        "layernorm_class": cfg.lumen_norm == "class",
+        "aiter_conv": cfg.aiter_conv,
+    }
+    return effect, {k: k in out["patches"] for k in options.PATCHES}
+
+
+def _merged(base, changes):
+    return {sec: {**base[sec], **changes[sec]} for sec in base}
+
+
+@pytest.mark.parametrize(
+    "spec, old",
+    [
+        (None, OLD_DEFAULT),
+        ("default", OLD_DEFAULT),
+        ("bitexact", _merged(OLD_DEFAULT, OLD_BITEXACT_CHANGES)),
+    ],
+)
+def test_presets_equal_the_old_switch_files(spec, old):
+    assert _new_effect(spec) == _old_effect(old)
+
+
+def test_default_lumen_arguments():
+    assert options.resolve(None)["lumen"] == {
+        "hf_attn_patch": "mask_fallback,drop_true_masks,aiter_backward",
+        "lumen_norm": "class",
+        "aiter_conv": True,
+    }
+    assert options.resolve("bitexact")["lumen"] == {"hf_attn_patch": "mask_fallback"}
+    assert options.resolve("none") == {"entries": [], "patches": [], "lumen": {}}
+
+
+def test_entries_add_and_remove():
+    out = options.resolve("default:-cuda_graph:-aiter_conv")
+    assert "cuda_graph" not in out["patches"] and "aiter_conv" not in out["lumen"]
+    out = options.resolve("none:hf_attn_patch:lean_attn,verify")
+    assert out["patches"] == ["lean_attn", "verify"]
+    assert out["lumen"] == {"hf_attn_patch": True}
+    # any off-by-default LumenConfig switch, by name
+    assert options.resolve("none:fused_rope")["lumen"] == {"fused_rope": True}
+
+
+@pytest.mark.parametrize(
+    "spec, match",
+    [
+        ("default:capture_oplog", "capture_oplog"),
+        ("none:mask_fallback", "need hf_attn_patch"),
+        ("none:hf_attn_patch:layernorm_class:lumen_norm", "exclusive"),
+        ("default:-batched_gemm", "together"),
+    ],
+)
+def test_invalid_lists(spec, match):
+    with pytest.raises(ValueError, match=match):
+        options.resolve(spec)
 
 
 def test_switches_that_need_batched_logp_are_refused_without_it():
     with pytest.raises(ValueError) as err:
-        _resolve(environ={"SIMWAM_GRPO_BATCHED_LOGP": "0"})
-    for key in ("TRAIN_GRAPH", "BATCHED_GEMM", "BATCHED_LOGP_NOGRAD"):
-        assert f"SIMWAM_GRPO_{key}=0" in str(err.value)
-    off = {
-        f"SIMWAM_GRPO_{k}": "0"
-        for k in ("BATCHED_LOGP", "TRAIN_GRAPH", "BATCHED_GEMM", "BATCHED_LOGP_NOGRAD")
-    }
-    assert _resolve(environ=off)["simwam"]["batched_logp"] == "0"
-    with pytest.raises(ValueError, match="on or off together"):
-        _resolve(environ={"SIMWAM_GRPO_BATCHED_GEMM": "0"})
+        options.resolve("default:-batched_logp")
+    assert "-train_graph:-batched_gemm:-batched_logp_nograd" in str(err.value)
+    out = options.resolve(
+        "default:-batched_logp:-train_graph:-batched_gemm:-batched_logp_nograd"
+    )
+    assert "batched_logp" not in out["patches"]
 
 
-def test_lumen_patch_replaces_the_lumen_section():
-    assert _resolve(environ={"LUMEN_PATCH": "hf_attn_patch"})["lumen"] == [
-        "hf_attn_patch"
-    ]
-    assert _resolve(environ={"LUMEN_PATCH": "off"})["lumen"] == []
-    assert _resolve(environ={"LUMEN_PATCH": "hf_attn_patch:aiter_conv"})["lumen"] == [
-        "hf_attn_patch",
-        "aiter_conv",
-    ]
+def test_lumen_patch_is_read_once(monkeypatch):
+    monkeypatch.setenv("LUMEN_PATCH", "bitexact:-xattn_grouped")
+    assert not options.on("xattn_kv") and not options.on("xattn_grouped")
+    assert options.on("cuda_graph") and options.listed("mask_fallback")
+    assert options.lumen_kwargs() == {"hf_attn_patch": "mask_fallback"}
+    with pytest.raises(KeyError):
+        options.on("mask_fallback")
 
 
-def test_lumen_keys_are_lumenconfig_switches(tmp_path):
-    bad = tmp_path / "bad.yaml"
-    bad.write_text("lumen:\n  rmsnorm_fuse: true\n")
-    with pytest.raises(ValueError, match="rmsnorm_fuse"):
-        _resolve(bad)
-    defaults = options._read(options.DEFAULT_CONFIG)
-    assert set(defaults["lumen"]) <= options.lumen_fields()
-
-
-def test_unknown_switches_are_rejected(tmp_path):
-    bad = tmp_path / "bad.yaml"
-    bad.write_text("simwam:\n  capture_oplog: true\n")
-    with pytest.raises(ValueError, match="capture_oplog"):
-        _resolve(bad)
-
-
-def test_opt_config_and_env_are_read_once(monkeypatch):
-    monkeypatch.setenv("OPT_CONFIG", str(BITEXACT))
-    monkeypatch.setenv("SIMWAM_GRPO_PDM_WORKERS", "2")
-    assert options.text("pdm_workers") == "2"
-    assert not options.on("xattn_kv")
-    assert options.lumen_flags() == ["hf_attn_patch", "hf_attn_mask_fallback"]
-
-
-def test_unsupported_unknown_and_no_flags_apply_nothing(caplog):
+def test_unsupported_and_empty_apply_nothing(caplog):
     model = torch.nn.Linear(4, 4)
     forward = model.forward
     with caplog.at_level(logging.WARNING, logger=plugin.__name__):
-        assert plugin.enable_lumen(model, ["lumen_linear", "nope"]) is model
-    assert plugin.enable_lumen(model, []) is model
+        assert plugin.enable_lumen(model, {"lumen_linear": True}) is model
+    assert plugin.enable_lumen(model, {}) is model
     assert model.forward == forward
     assert "lumen_linear is not supported" in caplog.text
-    assert "Unknown LUMEN_PATCH flag 'nope'" in caplog.text
 
 
-def test_one_lumenconfig_for_all_flags(monkeypatch):
+def test_one_lumenconfig_for_all_entries(monkeypatch):
     from atomrl.lumen import config
 
     seen = []
 
     class FakeConfig:
-        def __init__(self, scaling, **flags):
-            seen.append(flags)
+        def __init__(self, scaling, **kwargs):
+            seen.append(kwargs)
 
         def enable(self, model):
             return None, model
 
-    fields = options.lumen_fields()
-    monkeypatch.setattr(options, "lumen_fields", lambda: fields)
+    kwargs = options.resolve(None)["lumen"]
     monkeypatch.setattr(config, "LumenConfig", FakeConfig)
-    model = torch.nn.Linear(4, 4)
-    plugin.enable_lumen(model, ["hf_attn_patch", "aiter_conv", "hf_attn_mask_fallback"])
-    assert seen == [
-        {"hf_attn_patch": True, "aiter_conv": True, "hf_attn_mask_fallback": True}
-    ]
+    plugin.enable_lumen(torch.nn.Linear(4, 4), kwargs)
+    assert seen == [kwargs]
 
 
 def _fake_simwam(monkeypatch):
@@ -189,7 +257,7 @@ def _fake_simwam(monkeypatch):
     return ActionGRPOMixin
 
 
-def _configure(monkeypatch, opt_config, lumen_patch):
+def _configure(monkeypatch, lumen_patch):
     from atomrl.lumen import config
 
     # QuantConfig imports AITER; nothing here is quantized
@@ -198,8 +266,7 @@ def _configure(monkeypatch, opt_config, lumen_patch):
         "quant_config",
         property(lambda self: types.SimpleNamespace(is_quantized=False)),
     )
-    monkeypatch.setenv("OPT_CONFIG", str(opt_config))
-    # aiter_conv and aiter_layernorm need a GPU and patch nn modules; the SDPA order does not depend on them
+    # aiter_conv and layernorm_class need a GPU and patch nn modules; the SDPA order does not depend on them
     monkeypatch.setenv("LUMEN_PATCH", lumen_patch)
     monkeypatch.setattr(plugin, "_LEAN_ATTN", {"on": False, "flag": None})
     mixin = _fake_simwam(monkeypatch)
@@ -213,12 +280,7 @@ def _configure(monkeypatch, opt_config, lumen_patch):
 
 def test_sdpa_order_default(monkeypatch, load_hf_patch):
     load_hf_patch()
-    sdpa = _configure(
-        monkeypatch,
-        options.DEFAULT_CONFIG,
-        "hf_attn_patch:hf_attn_mask_fallback:sdpa_drop_true_masks:"
-        "sdpa_aiter_backward:sdpa_aiter_backward_deterministic",
-    )
+    sdpa = _configure(monkeypatch, "default:-aiter_conv:-layernorm_class")
     # drop -> _lumen_sdpa; the lean attention adds no wrapper, its calls are dropped before it
     assert getattr(sdpa, "_lumen_drop_masks", False)
     assert sdpa._lumen_inner.__name__ == "_lumen_sdpa"
@@ -228,14 +290,14 @@ def test_sdpa_order_default(monkeypatch, load_hf_patch):
 
 def test_sdpa_order_bitexact(monkeypatch, load_hf_patch):
     load_hf_patch()
-    sdpa = _configure(monkeypatch, BITEXACT, "hf_attn_patch:hf_attn_mask_fallback")
+    sdpa = _configure(monkeypatch, "bitexact")
     # lean -> _lumen_sdpa, no drop wrapper
     assert not getattr(sdpa, "_lumen_drop_masks", False)
     assert sdpa._simwam_lean_inner.__name__ == "_lumen_sdpa"
 
 
 def test_train_graphs_off_installs_nothing(monkeypatch):
-    monkeypatch.setenv("SIMWAM_GRPO_TRAIN_GRAPH", "0")
+    monkeypatch.setenv("LUMEN_PATCH", "default:-train_graph")
     from examples.SimWAM_NAVSIM import train_graphs
 
     # off: returns before importing SimWAM

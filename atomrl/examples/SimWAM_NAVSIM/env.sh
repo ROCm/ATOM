@@ -14,8 +14,8 @@ fi
 # GPU_MAX_HW_QUEUES (HIP hardware queues per device, default 4) is read when HIP initializes, so
 # export it before launching, e.g. GPU_MAX_HW_QUEUES=1 (or 2) where the first FSDP2 forward at world
 # size 2 stalls on a cross-queue wait. It is not set here: the default runs keep HIP's 4 queues.
-# optimization switches (options.py); configs/optimizations_bitexact.yaml for the bit-identical mode
-export OPT_CONFIG="${OPT_CONFIG:-$HERE/configs/optimizations.yaml}"
+# optimization switches: LUMEN_PATCH (options.py), default when unset; LUMEN_PATCH=bitexact for the
+# bit-identical mode
 export DIFFSYNTH_MODEL_BASE_PATH="${DIFFSYNTH_MODEL_BASE_PATH:-$SIMWAM/checkpoints}"
 export NUPLAN_MAP_VERSION="${NUPLAN_MAP_VERSION:-nuplan-maps-v1.0}"
 export NUPLAN_MAPS_ROOT="${NUPLAN_MAPS_ROOT:-$SIMWAM/data/navsim/maps}"

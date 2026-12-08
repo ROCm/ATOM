@@ -169,7 +169,7 @@ def test_two_ranks_broadcast_and_average():
 def test_gradients_written_into_the_flat_buffer(monkeypatch):
     # train_grad_flat: the training graphs write .grad as views of flat_grad
     monkeypatch.setattr(options, "_RESOLVED", {})
-    monkeypatch.setenv("SIMWAM_GRPO_TRAIN_GRAD_FLAT", "1")
+    monkeypatch.setenv("LUMEN_PATCH", "train_grad_flat")
     params = _params(8)
     grads = _grads(8)
     expected = _reference_step(params, grads)

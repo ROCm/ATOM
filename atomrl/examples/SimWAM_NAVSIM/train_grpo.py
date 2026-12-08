@@ -4,8 +4,8 @@
 
 """FlowGRPO entry for SimWAM on NAVSIM that applies the runtime patches of this directory.
 
-Same Hydra config as SimWAM's ``scripts/train_grpo.py``. The switches come from ``OPT_CONFIG``
-(``options.py``); the Lumen flags are applied inside the ``configure_grpo`` hook
+Same Hydra config as SimWAM's ``scripts/train_grpo.py``. The switches come from ``LUMEN_PATCH``
+(``options.py``); the Lumen entries are applied inside the ``configure_grpo`` hook
 (``plugin.install_grpo_hook``). SimWAM is not modified.
 """
 
@@ -51,7 +51,6 @@ options.load()
 install_grpo_hook()
 # before the trainer is built; decides whether DeepSpeed is used
 install_manual_data_parallel()
-install_lora_init_seed()
 # before the reference cache, which wraps action_chain_logprobs
 install_batched_logprobs()
 install_ref_logprob_cache()
@@ -78,6 +77,8 @@ register_default_resolvers()
     version_base="1.3",
 )
 def main(cfg: DictConfig):
+    # outermost configure_grpo wrapper, with the config's seed
+    install_lora_init_seed(int(cfg.seed))
     run_grpo_training(cfg)
 
 

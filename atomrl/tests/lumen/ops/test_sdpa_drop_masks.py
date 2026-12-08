@@ -2,7 +2,7 @@
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
 # Copyright (c) 2026 ATOM Project Contributors
 
-"""CPU tests for hf_patch.install_drop_true_masks and LumenConfig.sdpa_drop_true_masks."""
+"""CPU tests for hf_patch.install_drop_true_masks and LumenConfig(hf_attn_patch="drop_true_masks")."""
 
 import types
 
@@ -93,7 +93,7 @@ def test_aiter_backward_only_for_grad_enabled_dropped_calls(
         return torch._C._nn.scaled_dot_product_attention(q, k, v, None)
 
     monkeypatch.setattr(hf_patch.FlashFwdAiterBwd, "apply", fake_apply)
-    hf_patch.install_drop_true_masks(aiter_backward=True, deterministic=True)
+    hf_patch.install_drop_true_masks(aiter_backward=True)
     mask = torch.ones(8, 8, dtype=torch.bool)
     with hf_patch.sdpa_masks_all_true():
         F.scaled_dot_product_attention(*_qkv(), attn_mask=mask)
@@ -160,12 +160,9 @@ def test_lumen_config_drop_path_with_a_gqa_attention(load_hf_patch, monkeypatch)
             return F.scaled_dot_product_attention(q, k, v, mask, enable_gqa=True)
 
     model = Attention()
-    LumenConfig(
-        scaling="none",
-        hf_attn_patch=True,
-        hf_attn_mask_fallback=True,
-        sdpa_drop_true_masks=True,
-    ).enable(model)
+    LumenConfig(scaling="none", hf_attn_patch="mask_fallback,drop_true_masks").enable(
+        model
+    )
     try:
         drop = F.scaled_dot_product_attention
         assert getattr(drop, "_lumen_drop_masks", False)
@@ -189,7 +186,7 @@ def test_lumen_config_drop_path_with_a_gqa_attention(load_hf_patch, monkeypatch)
 
 
 def test_aiter_backward_needs_drop_masks():
-    with pytest.raises(ValueError, match="sdpa_drop_true_masks"):
-        LumenConfig(scaling="none", sdpa_aiter_backward=True).enable(
+    with pytest.raises(ValueError, match="drop_true_masks"):
+        LumenConfig(scaling="none", hf_attn_patch="aiter_backward").enable(
             torch.nn.Linear(2, 2)
         )

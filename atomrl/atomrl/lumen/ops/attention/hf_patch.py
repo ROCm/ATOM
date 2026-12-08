@@ -94,19 +94,28 @@ def keep_mask_to_bias(
     return view.expand(target)
 
 
-def patch_sdpa(mask_fallback: bool = False) -> None:
-    """Route PyTorch SDPA calls through Lumen attention.
+def patch_sdpa() -> None:
+    """Route every PyTorch SDPA call through Lumen attention.
 
-    ``mask_fallback=False`` passes ``attn_mask`` to Lumen attention as it is; Lumen
-    takes ``enable_gqa`` (fewer K/V heads) natively, and any other keyword goes to
-    PyTorch.
-    ``mask_fallback=True`` converts a bool keep-mask to an additive bias and
-    keeps masked calls that need a gradient, and calls with extra kwargs, on
-    PyTorch: the Lumen/AITER backward does not apply an additive bias (the
-    Triton backward kernels have no bias argument, and CK's bias backward is
-    wrong for short query lengths), so a mask that blocks keys gives wrong
-    gradients that can overflow in bf16.
+    ``attn_mask`` goes to Lumen attention as it is; Lumen takes ``enable_gqa``
+    (fewer K/V heads) natively, and any other keyword goes to PyTorch.
     """
+    _install_sdpa(mask_fallback=False)
+
+
+def patch_sdpa_mask_fallback() -> None:
+    """``patch_sdpa`` that converts a bool keep-mask to an additive bias and keeps
+    masked calls that need a gradient, and calls with extra kwargs, on PyTorch.
+
+    The Lumen/AITER backward does not apply an additive bias (the Triton backward
+    kernels have no bias argument, and CK's bias backward is wrong for short
+    query lengths), so a mask that blocks keys gives wrong gradients that can
+    overflow in bf16.
+    """
+    _install_sdpa(mask_fallback=True)
+
+
+def _install_sdpa(mask_fallback: bool) -> None:
     if not _claim_mode("lumen"):
         return
     from atomrl.lumen.ops.attention import attention as lumen_attention
@@ -432,7 +441,7 @@ class FlashFwdAiterBwd(torch.autograd.Function):
         return t(dq), t(dk), t(dv), None, None
 
 
-def _aiter_backward_sdpa(query, key, value, args, kwargs, deterministic):
+def _aiter_backward_sdpa(query, key, value, args, kwargs):
     # SDPA's positional order after attn_mask: dropout_p, is_causal, scale
     opts = dict(zip(("dropout_p", "is_causal", "scale"), args))
     opts.update(kwargs)
@@ -451,21 +460,19 @@ def _aiter_backward_sdpa(query, key, value, args, kwargs, deterministic):
         key,
         value,
         scale if scale is not None else query.shape[-1] ** (-0.5),
-        deterministic,
+        True,
     )
 
 
-def install_drop_true_masks(
-    aiter_backward: bool = False, deterministic: bool = False
-) -> None:
+def install_drop_true_masks(aiter_backward: bool = False) -> None:
     """Drop bool SDPA masks the caller declared all True (``sdpa_masks_all_true``).
 
     Wraps whatever ``F.scaled_dot_product_attention`` is installed, without
     claiming a mode, so it combines with ``patch_sdpa``. A dropped call goes to
     PyTorch's SDPA without a mask (its flash path); with ``aiter_backward`` a
     grad-enabled dropped call keeps the flash forward and runs AITER's
-    flash-attention backward. Everything else, and every call outside a
-    declaration, passes through unchanged.
+    flash-attention backward in its deterministic mode. Everything else, and
+    every call outside a declaration, passes through unchanged.
     """
     prev = F.scaled_dot_product_attention
     if getattr(prev, "_lumen_drop_masks", False):
@@ -480,9 +487,7 @@ def install_drop_true_masks(
         ):
             _drop_stats["dropped"] += 1
             if aiter_backward:
-                out = _aiter_backward_sdpa(
-                    query, key, value, args, kwargs, deterministic
-                )
+                out = _aiter_backward_sdpa(query, key, value, args, kwargs)
                 if out is not None:
                     return out
             return torch_sdpa(query, key, value, None, *args, **kwargs)

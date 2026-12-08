@@ -4,7 +4,7 @@
 
 """Runtime patches for SimWAM NAVSIM FlowGRPO: Lumen kernels and a faster training loop.
 
-SimWAM is not modified. Every patch has a switch in ``configs/optimizations.yaml``, read
+SimWAM is not modified. Every patch has an entry in the ``LUMEN_PATCH`` list, read
 through ``options.py``; README.md describes each one. Manual data parallel and the training
 CUDA graphs live in ``manual_dp.py`` and ``train_graphs.py``.
 """
@@ -14,7 +14,6 @@ from __future__ import annotations
 import logging
 
 from examples.SimWAM_NAVSIM import options
-from examples.SimWAM_NAVSIM.options import _OFF
 
 logger = logging.getLogger(__name__)
 
@@ -36,30 +35,29 @@ def install_grpo_hook() -> None:
 
     def configure_grpo(self, grpo_cfg):
         original(self, grpo_cfg)
-        flags = options.lumen_flags()
-        if flags:
-            enable_lumen(self, flags)
+        kwargs = options.lumen_kwargs()
+        if kwargs:
+            enable_lumen(self, kwargs)
 
     configure_grpo._lumen_hook = True
     ActionGRPOMixin.configure_grpo = configure_grpo
 
 
-def install_lora_init_seed() -> None:
-    """Seed every RNG (plus rank) right before ``configure_grpo`` draws LoRA A.
+def install_lora_init_seed(seed: int) -> None:
+    """Seed every RNG (plus rank) with ``seed`` (the config's) right before ``configure_grpo`` draws LoRA A.
 
     On the NAVSIM path SimWAM seeds only in the trainer, after LoRA A is drawn, so two runs of the
     same config start from different adapters. The trainer re-seeds later as before, so rollout
-    noise is unchanged. ``lora_seed``: the seed, or ``off``.
+    noise is unchanged. ``lora_seed``.
     """
-    value = options.text("lora_seed")
-    if value in _OFF:
+    if not options.on("lora_seed"):
         return
     from simwam.models.wan22.simwam_grpo import ActionGRPOMixin
     from simwam.utils.pytorch_utils import set_global_seed
 
     if getattr(ActionGRPOMixin.configure_grpo, "_lora_seed", False):
         return
-    seed = int(value)
+    seed = int(seed)
     original = ActionGRPOMixin.configure_grpo
 
     def configure_grpo(self, grpo_cfg):
@@ -124,12 +122,12 @@ def install_lean_lumen_attention() -> None:
     ``hf_attn_patch`` copies unit scales from the host, which falls back to torch SDPA under capture.
     Inside ``action_velocity`` the masks are all True (checked per condition, outside capture), so a
     resident zero bias broadcast over the batch gives one launch for all samples; other calls go to
-    ``hf_attn_patch`` and are never captured. With ``sdpa_drop_true_masks`` those calls are dropped
+    ``hf_attn_patch`` and are never captured. With ``drop_true_masks`` those calls are dropped
     before they reach it, so only the graphs' mask flag is kept and no wrapper is installed.
     """
     if not options.on("lean_attn"):
         return
-    if "sdpa_drop_true_masks" in options.load()["lumen"]:
+    if options.listed("drop_true_masks"):
         _STATS["lean_attn"] = {"lean": 0}
 
         def flag(cond, action_len):
@@ -155,7 +153,7 @@ def install_lean_lumen_attention() -> None:
 
         return impl(*args)
 
-    verify = options.on("lean_attn_verify")
+    verify = options.on("verify")
     stats = {"lean": 0, "mismatch": 0, "max_diff": 0.0}
     inner = {"sdpa": None, "ones": {}, "zeros": {}}
 
@@ -308,14 +306,13 @@ def _prefill_masks_all_true(video_context_payload, video_attention_mask) -> bool
 
 
 def install_drop_true_masks() -> None:
-    """Declare the all-True masks to Lumen's ``sdpa_drop_true_masks`` (installed by ``enable_lumen``).
+    """Declare the all-True masks to Lumen's ``drop_true_masks`` mode (installed by ``enable_lumen``).
 
     The action expert's and the video prefill's masks are all True here; they are checked once per
     condition and per prefill, outside any CUDA graph, and the calls run inside
     ``hf_patch.sdpa_masks_all_true(flag)``.
     """
-    flags = options.load()["lumen"]
-    if "sdpa_drop_true_masks" not in flags:
+    if not options.listed("drop_true_masks"):
         return
     import torch
     from atomrl.lumen.ops.attention.hf_patch import sdpa_masks_all_true
@@ -446,7 +443,7 @@ def install_action_velocity_graphs() -> None:
     if getattr(ActionGRPOMixin.action_velocity, "_cuda_graph", False):
         return
     eager = ActionGRPOMixin.action_velocity
-    verify = options.on("cuda_graph_verify")
+    verify = options.on("verify")
     kv_slot = options.on("kv_slot")
     xattn_kv = options.on("xattn_kv")
     graphs = {}
@@ -1365,7 +1362,7 @@ def install_parallel_pdm_reward() -> None:
     Each worker holds a reward object built with the same arguments; scores, failure counters and
     sub-metrics are reassembled in order. ``pdm_workers`` (``0``: serial).
     """
-    workers = int(options.text("pdm_workers") or 0)
+    workers = options.PDM_WORKERS if options.on("pdm_workers") else 0
     if workers <= 0:
         return
 
@@ -1486,7 +1483,7 @@ def install_overlap_reward_logprobs() -> None:
         )
         return
     rollout_orig = SimWAMGRPOTrainer._rollout
-    workers = int(options.text("pdm_workers") or 8)
+    workers = options.PDM_WORKERS
     prefetch = options.on("pdm_prefetch")
     if prefetch:
         # Some metric caches take 0.3-0.6 s to load. The next batch is fetched one call early and its caches are
@@ -1664,27 +1661,22 @@ def install_overlap_reward_logprobs() -> None:
     )
 
 
-def enable_lumen(model, flags):
-    """Turn on the ``LumenConfig`` switches named in ``flags`` with one ``LumenConfig``.
+def enable_lumen(model, kwargs):
+    """Apply the ``LumenConfig`` arguments ``kwargs`` (``options.lumen_kwargs``) with one ``LumenConfig``.
 
-    ``LumenConfig.enable`` installs the SDPA routes in a fixed order: ``hf_attn_patch``, then the
-    ``sdpa_drop_true_masks`` wrapper around it. ``install_lean_lumen_attention`` adds its wrapper
-    later, and only when the drop wrapper is off.
+    ``LumenConfig.enable`` installs the SDPA routes in a fixed order: ``hf_attn_patch``, then its
+    ``drop_true_masks`` wrapper around it. ``install_lean_lumen_attention`` adds its wrapper later,
+    and only when the drop wrapper is off.
     """
-    flags = list(flags)
-    if "lumen_linear" in flags:
+    kwargs = dict(kwargs)
+    if kwargs.pop("lumen_linear", False):
         # LumenConfig binds its GEMM on each nn.Linear instance, which bypasses the per-step GEMM split of
         # install_batched_logprobs, and LoRA A/B have no route.
         logger.warning("lumen_linear is not supported by this example; ignored")
-        flags.remove("lumen_linear")
-    known = options.lumen_fields()
-    for key in [k for k in flags if k not in known]:
-        logger.warning("Unknown LUMEN_PATCH flag %r; ignored", key)
-        flags.remove(key)
-    if not flags:
+    if not kwargs:
         return model
     from atomrl.lumen.config import LumenConfig
 
-    _, model = LumenConfig(scaling="none", **dict.fromkeys(flags, True)).enable(model)
-    logger.info("Lumen enabled on SimWAM: %s", flags)
+    _, model = LumenConfig(scaling="none", **kwargs).enable(model)
+    logger.info("Lumen enabled on SimWAM: %s", kwargs)
     return model

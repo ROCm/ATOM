@@ -2,8 +2,8 @@
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
 # Copyright (c) 2026 ATOM Project Contributors
 
-"""CPU tests for how ``patch_sdpa`` hands masks to Lumen attention, with and without
-``mask_fallback``.
+"""CPU tests for how ``patch_sdpa`` and ``patch_sdpa_mask_fallback`` hand masks to Lumen
+attention.
 
 ``hf_patch.py`` is loaded on its own and ``atomrl.lumen.ops.attention`` is a
 stand-in whose ``attention`` computes the same additive-bias softmax in fp32,
@@ -32,7 +32,7 @@ def _reference_attention(
 
 @pytest.fixture
 def hf_patch(request, load_hf_patch):
-    """``patch_sdpa(mask_fallback=True)``, or the parametrized value."""
+    """``patch_sdpa_mask_fallback()``, or ``patch_sdpa()`` when parametrized with False."""
     calls = []
 
     def attention(q, k, v, **kwargs):
@@ -40,7 +40,10 @@ def hf_patch(request, load_hf_patch):
         return _reference_attention(q, k, v, **kwargs)
 
     module = load_hf_patch(attention)
-    module.patch_sdpa(mask_fallback=getattr(request, "param", True))
+    if getattr(request, "param", True):
+        module.patch_sdpa_mask_fallback()
+    else:
+        module.patch_sdpa()
     module.calls = calls
     yield module
     module.uninstall_sdpa_patch()
@@ -118,8 +121,8 @@ def test_unbroadcastable_mask_is_rejected(hf_patch):
         )
 
 
-# mask_fallback=False (the default) keeps the route as it was: every call takes
-# Lumen and the mask is the bias as given.
+# patch_sdpa keeps the route as it was on main: every call takes Lumen and the mask
+# is the bias as given.
 
 
 @plain
