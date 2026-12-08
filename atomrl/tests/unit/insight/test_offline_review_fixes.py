@@ -71,13 +71,20 @@ def test_timeline_tracks_are_grouped_into_layered_processes(tmp_path: Path) -> N
     processes = {
         e["pid"]: e["args"]["name"] for e in trace if e["name"] == "process_name"
     }
-    assert "1 RL steps and stages" in processes.values()
-    assert "2 weight sync" in processes.values()
-    assert "3 rollout" in processes.values()
     threads = {e["args"]["name"]: e["pid"] for e in trace if e["name"] == "thread_name"}
-    assert processes[threads["controller/batch"]] == "1 RL steps and stages"
-    assert processes[threads["controller/weight_sync"]] == "2 weight sync"
-    assert processes[threads["rollout/0/groups"]] == "3 rollout"
+    assert processes[threads["controller/batch"]] == "1 RL controller"
+    assert processes[threads["controller/update"]] == "2 learner"
+    assert processes[threads["rollout/0/groups"]] == "3 rollout groups"
+    assert processes[threads["controller/weight_sync"]] == "4 weight sync"
+    assert processes[threads["controller/versions"]] == "5 active policy"
+    order = {
+        e["pid"]: e["args"]["sort_index"]
+        for e in trace
+        if e["name"] == "process_sort_index"
+    }
+    assert sorted(processes.values()) == [
+        processes[p] for p in sorted(processes, key=order.get)
+    ]
     # Every slice and flow sits in a named process.
     assert all(
         e["pid"] in processes for e in trace if e["ph"] in ("X", "C", "s", "f", "i")
@@ -139,13 +146,18 @@ def test_html_overview_is_readable_line_by_line() -> None:
     data = ten_second_run()
     page = render_html(build_report_model(ReportContext([data], synthetic_results())))
     overview = page.split('<section id="overview">', 1)[1].split("</section>", 1)[0]
-    # Model and nodes, the top-1 stage, and the finding on separate lines.
+    # Model and nodes; top-1 named inside the bar; one row per stage with
+    # seconds per step and share; only the primary finding; coverage rows.
     assert "<dt>model</dt>" in overview and "<dt>nodes</dt>" in overview
-    assert '<b class="top">top-1</b>' in overview
-    primary = overview.split('<div class="finding primary">', 1)[1].split(
-        '<div class="finding secondary">', 1
-    )[0]
-    assert primary.count("<div") >= 2
+    assert '<span class="in-bar">top-1 wait_rollout 60.0%</span>' in overview
+    stages = overview.split('<table class="stages">', 1)[1].split("</table>", 1)[0]
+    first = stages.split("<tbody>", 1)[1].split("</tr>", 1)[0]
+    assert "wait_rollout" in first and ">30 s<" in first and ">60.0%<" in first
+    assert "finding secondary" not in overview and "SECONDARY" not in overview
+    primary = overview.split('<div class="finding primary">', 1)[1]
+    assert primary.split("</div></div>", 1)[0].count("<div") >= 2
+    assert "<td>RL events captured</td>" in overview
+    assert "<td>MORI RAS</td>" in overview
     assert "timeline.json" in overview
     assert "font:18px" in page
 

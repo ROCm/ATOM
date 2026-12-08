@@ -120,10 +120,11 @@ The tool does not stop workers or infer remote process death from local PIDs.
 ## Timeline
 
 Open the generated Chrome trace JSON in Perfetto. Tracks are grouped into
-processes by layer, top to bottom: RL steps and stages, weight sync and policy
-versions, rollout (groups and engine counters per replica), learner execution
-(stage annotations), and GPU (observed busy intervals, or raw kernels with
-`--kernels`). Non-finite metric values (NaN/Inf) appear as strings in event
+processes, top to bottom: RL controller (steps, stages, batches), learner
+(updates and stage annotations), rollout groups (groups, scheduler queue gauges
+and engine running/waiting/KV counters per replica), weight sync, active policy
+(learner and rollout versions), and GPU (observed busy intervals, or raw kernels
+with `--kernels`; only when RTL traces were captured). Non-finite metric values (NaN/Inf) appear as strings in event
 arguments. Timestamps are microseconds
 relative to the recorded controller origin; original integer nanoseconds are in
 metadata/arguments. Semantic records and deterministic lifecycle links are exported.

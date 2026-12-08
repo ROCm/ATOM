@@ -172,6 +172,14 @@ def _derived(analyses: Mapping[str, Any], metrics: Mapping[str, Any]) -> dict:
     }
     if "untracked_s" in timing:
         stage_share["untracked"] = _ratio(timing["untracked_s"], total)
+    # The same totals per observed step, shown beside each share.
+    steps = timing.get("step_count")
+    stage_seconds = {
+        name: _ratio(seconds, steps)
+        for name, seconds in timing.get("stage_totals_s", {}).items()
+    }
+    if "untracked_s" in timing:
+        stage_seconds["untracked"] = _ratio(timing["untracked_s"], steps)
     states = {
         key.removeprefix("rl.rollout.state."): item.get("value")
         for key, item in metrics.items()
@@ -181,6 +189,7 @@ def _derived(analyses: Mapping[str, Any], metrics: Mapping[str, Any]) -> dict:
     outcomes = analyses.get("weight_sync", {}).get("details", {}).get("outcomes") or {}
     return {
         "stage_share": stage_share,
+        "stage_seconds_per_step": stage_seconds,
         "rollout_submission_share": {
             name: _ratio(seconds, state_total) for name, seconds in states.items()
         },

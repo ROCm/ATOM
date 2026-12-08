@@ -48,9 +48,9 @@ main{min-width:0;overflow-wrap:anywhere}.cards{display:grid;grid-template-column
 .card,section{background:white;border:1px solid var(--border);border-radius:10px;padding:24px;margin-bottom:22px}
 .card{margin:0}.card .value{font-size:28px;font-weight:650;margin-top:10px}.label,small,.muted{color:var(--muted)}
 .finding{border-left:4px solid var(--teal);padding-left:16px;margin-top:18px}.finding small{font-size:15px;letter-spacing:.6px}
-.finding .what{font-size:22px;font-weight:650}.finding.secondary{border-left-color:#93aab6}.finding.secondary .what{font-size:19px}
-.job{display:grid;grid-template-columns:max-content 1fr;gap:4px 18px;margin:0 0 8px}.job dt{color:var(--muted)}.job dd{margin:0;font-weight:600}
-.top{background:var(--teal);color:white;border-radius:4px;padding:1px 6px;font-size:13px}.top-entry{font-weight:650}
+.finding .what{font-size:22px;font-weight:650}.job{display:grid;grid-template-columns:max-content 1fr;gap:4px 18px;margin:0 0 8px}.job dt{color:var(--muted)}.job dd{margin:0;font-weight:600}
+.segment{display:flex;align-items:center;overflow:hidden;white-space:nowrap}.in-bar{color:white;font-weight:650;font-size:16px;padding:0 12px}
+table.stages,table.facts{margin-top:10px}table.stages td,table.facts td{border-bottom:1px solid var(--border)}.num{text-align:right;white-space:nowrap}.top-row td{font-weight:650}
 ul.lines{margin:0;padding-left:20px}ul.lines li{margin:4px 0}
 table{width:100%;border-collapse:collapse;font-size:16px;margin-top:8px}td,th{text-align:left;border-bottom:1px solid var(--border);padding:9px;vertical-align:top}
 th{background:#f3f6f8}.scroll{overflow:auto;max-height:560px}
@@ -58,7 +58,7 @@ pre{white-space:pre-wrap;font-size:15px;background:#f3f6f8;padding:14px;border-r
 button,select{font:inherit;border:1px solid #b4c6cf;background:white;color:var(--ink);border-radius:5px;padding:4px 8px}
 th button{border:0;background:none;padding:0;font-weight:650;cursor:pointer}:focus-visible{outline:3px solid #1596ad;outline-offset:3px}
 .bar{display:flex;height:30px;border-radius:4px;overflow:hidden;background:#e9eef1}.segment{min-width:1px}
-.bar{height:36px}.legend{display:flex;flex-wrap:wrap;gap:8px 20px;font-size:16px;margin-top:12px}.swatch{display:inline-block;width:12px;height:12px;margin-right:6px}
+.bar{height:36px}.swatch{display:inline-block;width:12px;height:12px;margin-right:6px}
 .note{background:#f1f7f9;border-radius:6px;padding:12px 14px;font-size:16px}
 section{scroll-margin-top:20px}footer{padding:20px;text-align:center;color:var(--muted)}
 @media(max-width:900px){.layout{display:block}nav{position:static;display:flex;flex-wrap:wrap;gap:3px}.cards{grid-template-columns:repeat(2,1fr)}}
@@ -243,57 +243,74 @@ def overview_html(model: Mapping[str, Any]) -> str:
     for i, name in enumerate(ordered):
         color = PALETTE[i % len(PALETTE)]
         width = max(0.0, shares[name]) * 100
-        segments.append(
-            f'<div class="segment" style="width:{width:.4f}%;background:{color}" title="{escape(name)}"></div>'
+        share = refs.value("derived", "stage_share", name, unit="ratio")
+        # The largest stage is named inside its own segment: it is what a
+        # reader looks for first.
+        label = (
+            f'<span class="in-bar">top-1 {escape(name)} {escape(share.text)}</span>'
+            if i == 0
+            else ""
         )
-        # The largest share is called out: it is what a reader looks for first.
-        opening = (
-            '<span class="top-entry"><b class="top">top-1</b> ' if i == 0 else "<span>"
+        segments.append(
+            f'<div class="segment" style="width:{width:.4f}%;background:{color}" '
+            f'title="{escape(name)}">{label}</div>'
         )
         legend.append(
-            opening
-            + f'<i class="swatch" style="background:{color}"></i>{escape(name)} '
-            + fragment(refs.value("derived", "stage_share", name, unit="ratio"))
-            + "</span>"
+            f'<tr{" class=top-row" if i == 0 else ""}>'
+            f'<td><i class="swatch" style="background:{color}"></i>{escape(name)}</td>'
+            '<td class="num">'
+            + fragment(refs.value("derived", "stage_seconds_per_step", name, unit="s"))
+            + '</td><td class="num">'
+            + fragment(share)
+            + "</td></tr>"
         )
     bar = (
         '<div class="bar" role="img" aria-label="Step time by stage; values are listed below">'
         + "".join(segments)
         + "</div>"
-        + f'<div class="legend">{"".join(legend)}</div>'
+        + '<table class="stages"><thead><tr><th scope="col">stage</th>'
+        '<th scope="col" class="num">per step</th><th scope="col" class="num">'
+        f'share</th></tr></thead><tbody>{"".join(legend)}</tbody></table>'
         if ordered
         else '<p class="muted">Step time by stage: n/a (stage_timing not available)</p>'
     )
     coverage = model["header"]["coverage"]
-    kernels = "on" if coverage.get("kernel_traces") in ("ok", "partial") else "off"
-
-    def finding(key: str, title: str) -> str:
-        lines = finding_lines(refs, key)
-        return (
-            f'<div class="finding {key}"><small>{title}</small>'
-            f'<div class="what">{line_html(lines[0])}</div>'
-            + "".join(f"<div>{line_html(line)}</div>" for line in lines[1:])
-            + "</div>"
-        )
-
+    kernels = (
+        "Enabled" if coverage.get("kernel_traces") in ("ok", "partial") else "Disabled"
+    )
+    lines = finding_lines(refs, "primary")
+    # One finding: the stage table above already ranks every other stage.
+    finding = (
+        '<div class="finding primary"><small>PRIMARY FINDING</small>'
+        f'<div class="what">{line_html(lines[0])}</div>'
+        + "".join(f"<div>{line_html(line)}</div>" for line in lines[1:])
+        + "</div>"
+    )
+    c = ("header", "coverage")
+    facts = [
+        ("RL events captured", fragment(refs.value(*c, "events_written"))),
+        ("Dropped events", fragment(refs.value(*c, "events_dropped"))),
+        ("Engine snapshots", fragment(refs.value(*c, "engine_snapshots"))),
+        ("Engine collection timeouts", fragment(refs.value(*c, "engine_timeouts"))),
+        ("GPU kernel traces", kernels),
+        ("MORI RAS", "Not running"),
+    ]
     return (
         f'<div class="cards">{cards}</div>'
         '<section id="overview"><h2>Overview</h2>'
         + job_html(refs)
         + "<h3>STEP TIME BY STAGE</h3>"
         + bar
-        + finding("primary", "PRIMARY FINDING")
-        + finding("secondary", "SECONDARY")
+        + finding
+        + '<h3>COVERAGE</h3><table class="facts"><tbody>'
+        + "".join(
+            f'<tr><td>{title}</td><td class="num">{value}</td></tr>'
+            for title, value in facts
+        )
+        + "</tbody></table>"
         + '<p class="note">timeline: open <code>timeline.json</code> (next to this '
         "file) in ui.perfetto.dev for the per-step timeline with RL stages, rollout "
-        "state, learner annotations and, when traced, GPU kernels</p>"
-        + '<p class="note">coverage: events '
-        + fragment(refs.value("header", "coverage", "events_written"))
-        + " written, "
-        + fragment(refs.value("header", "coverage", "events_dropped"))
-        + " dropped; engine "
-        + fragment(refs.value("header", "coverage", "engine_replicas", unit="replicas"))
-        + f"; kernels {kernels}; RAS off</p></section>"
+        "state, learner annotations and, when traced, GPU kernels</p></section>"
     )
 
 

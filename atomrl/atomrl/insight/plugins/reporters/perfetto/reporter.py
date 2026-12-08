@@ -34,31 +34,35 @@ ROLLOUT_STATE_COUNTERS = (
     "tokens_queued",
 )
 UNALIGNED_PID_BASE = 100  # separate processes, after the grouped tracks
-# Tracks grouped into processes, top to bottom in Perfetto: RL semantics
-# first, down to the kernels (RFC timeline layers).
+# Tracks grouped into processes, top to bottom in Perfetto: the controller,
+# the learner, rollout groups and engine, weight sync, the active policy
+# version, then GPU kernels.
 PROCESS_GROUPS = (
-    (10, "1 RL steps and stages"),
-    (11, "2 weight sync"),
-    (12, "3 rollout"),
-    (13, "4 learner execution"),
-    (14, "5 GPU"),
-    (15, "6 other"),
+    (10, "1 RL controller"),
+    (11, "2 learner"),
+    (12, "3 rollout groups"),
+    (13, "4 weight sync"),
+    (14, "5 active policy"),
+    (15, "6 GPU"),
+    (16, "7 other"),
 )
 
 
 def process_of(lane: str) -> int:
     """The process a track is shown under."""
-    if lane.startswith("controller/") and ("sync" in lane or "versions" in lane):
+    if lane == "controller/versions":
+        return 14
+    if lane.startswith("controller/") and "sync" in lane:
+        return 13
+    if lane == "controller/update" or lane.endswith("/annotations"):
         return 11
     if lane.startswith("controller/"):
         return 10
     if lane.startswith("rollout/"):
         return 12
-    if lane.endswith("/annotations"):
-        return 13
     if "/GPU" in lane or "device" in lane:
-        return 14
-    return 15
+        return 15
+    return 16
 
 
 def finite(value: Any) -> Any:
