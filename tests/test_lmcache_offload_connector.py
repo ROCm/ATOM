@@ -8352,6 +8352,7 @@ class TestBothSavePathsKeepTheAsyncSaveContract:
                 kv_cache_block_size=4,
                 decode_context_parallel_size=1,
                 tensor_parallel_size=1,
+                kv_progress_doorbell_addr=None,
             )
         )
         worker.chunk_size = 8

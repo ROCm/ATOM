@@ -1575,3 +1575,330 @@ mod h_completion_adapter {
         assert_eq!(total, prompt + compl);
     }
 }
+
+mod i_atom_refusals {
+    use std::sync::Arc;
+
+    use axum::http::StatusCode;
+    use http::{header::CONTENT_TYPE, HeaderMap, HeaderValue};
+    use serde_json::{json, Value};
+
+    use crate::app_context::AppContext;
+    use crate::config::RouterConfig;
+    use crate::core::placement::types::PlacementPlan;
+    use crate::core::prepare_pool::PreparePoolRuntime;
+    use crate::core::{BasicWorkerBuilder, ConnectionMode, RuntimeType, Worker, WorkerType};
+    use crate::observability::metrics::metrics_labels;
+    use crate::routers::comm::error::extract_error_code_from_response;
+    use crate::routers::grpc::engine::{
+        atom::request::generate_request, DispatchContext, Dispatcher, PlanLoads,
+    };
+    use crate::routers::grpc::{pipeline::Pipeline, router::GrpcRouter};
+    use crate::routers::ingress::InferenceEnvelope;
+    use crate::routers::prepare::generation_payload::GenerationPayload;
+    use crate::routers::test_mocks::{
+        app_context::register_worker, hf_tokenizer, MockDispatcher, MockPdPlanner,
+    };
+    use crate::routers::token_handle::engine_error::EngineError;
+    use crate::routers::token_handle::test_support::synthetic_single_stream;
+    use crate::routers::token_handle::token_chunk::{FinishReason, TokenChunk, Usage, WorkerMeta};
+    use crate::routers::token_handle::token_handle::TokenHandle;
+    use crate::routers::RouterTrait;
+    use crate::tokenizer::registry::TokenizerRegistry;
+
+    type Answer = (StatusCode, &'static str); // a status and its error code
+    const SERVED: Answer = (StatusCode::OK, "");
+    const MEDIA: Answer = (StatusCode::BAD_REQUEST, "unsupported_media");
+    // ATOM's request builder refuses logprobs (`atom_worker::unserved`).
+    const LOGPROBS: Answer = (StatusCode::BAD_REQUEST, "engine_request_build_failed");
+    const MESSAGE_TOOLS: Answer = (StatusCode::BAD_REQUEST, "unsupported_message_tools");
+    const NAMESPACED: Answer = (StatusCode::BAD_REQUEST, "unsupported_namespaced_tools");
+    const FUNCTIONS: Answer = (StatusCode::BAD_REQUEST, "unsupported_functions");
+    const UNSUPPORTED: Answer = (StatusCode::NOT_IMPLEMENTED, "unsupported_api");
+
+    fn owned((status, code): Answer) -> (StatusCode, String) {
+        (status, code.to_owned())
+    }
+
+    /// Each request to model "m", and the answer when ATOM gRPC workers serve "m".
+    fn requests() -> Vec<(&'static str, Value, Answer)> {
+        let text = json!({"type": "text", "text": "test"});
+        let image = json!({"type": "image_url", "image_url": {"url": "https://x/a.png"}});
+        let video = json!({"type": "video_url", "video_url": {"url": "https://x/a.mp4"}});
+        let chat = |parts: Vec<&Value>| {
+            let message = json!({"role": "user", "content": parts});
+            json!({"model": "m", "messages": [message]})
+        };
+        let generate = |media: Option<&str>| {
+            let mut body = json!({"model": "m", "text": "test"});
+            if let Some(field) = media {
+                body[field] = json!("https://x/a");
+            }
+            body
+        };
+        // A tool a message declares, which the typed request keeps on a developer message only.
+        let tool = json!({"type": "function", "function": {"name": "f", "parameters": {}}});
+        let message_tools = |role: &str| {
+            let message = json!({"role": role, "content": "test", "tools": [tool]});
+            json!({"model": "m", "messages": [message]})
+        };
+        let (system_tools, developer_tools) = (message_tools("system"), message_tools("developer"));
+        // A plain tool, chosen under a namespace beside or inside its function.
+        let namespaced_choice = |inside: bool| {
+            let mut choice = json!({"type": "function", "function": {"name": "f"}});
+            match inside {
+                true => choice["function"]["namespace"] = json!("files"),
+                false => choice["namespace"] = json!("files"),
+            }
+            let message = json!({"role": "user", "content": "test"});
+            json!({"model": "m", "messages": [message], "tools": [tool], "tool_choice": choice})
+        };
+        // A plain tool, chosen by its name alone.
+        let plain_choice = json!({
+            "model": "m", "messages": [{"role": "user", "content": "test"}], "tools": [tool],
+            "tool_choice": {"type": "function", "function": {"name": "f"}},
+        });
+        // No images: no media.
+        let mut no_images = generate(None);
+        no_images["image_data"] = json!([]);
+        // The deprecated functions, forcing one by `function_call`.
+        let functions = json!({
+            "model": "m", "messages": [{"role": "user", "content": "test"}],
+            "functions": [{"name": "f", "parameters": {}}], "function_call": {"name": "f"},
+        });
+        // A tool under a namespace, beside or inside its function.
+        let namespaced = |inside: bool| {
+            let mut tool = tool.clone();
+            match inside {
+                true => tool["function"]["namespace"] = json!("files"),
+                false => tool["namespace"] = json!("files"),
+            }
+            json!({"model": "m", "messages": [{"role": "user", "content": "test"}], "tools": [tool]})
+        };
+        let mut chat_logprobs = chat(vec![&text]);
+        chat_logprobs["logprobs"] = json!(true);
+        chat_logprobs["top_logprobs"] = json!(2);
+        let mut generate_logprobs = generate(None);
+        generate_logprobs["return_logprob"] = json!(true);
+        // ATOM's HTTP /v1/completions answers logprobs null; so does this route, past
+        // ATOM's request builder, which refuses logprobs.
+        let completion_logprobs = json!({"model": "m", "prompt": "test", "logprobs": 1});
+        let responses = json!({"model": "m", "input": "test"});
+        let message = json!({"role": "user", "content": "test"});
+        let messages = json!({"model": "m", "max_tokens": 8, "messages": [message]});
+        vec![
+            ("/v1/chat/completions", chat(vec![&text]), SERVED),
+            ("/v1/chat/completions", chat(vec![&text, &image]), MEDIA),
+            ("/v1/chat/completions", chat(vec![&text, &video]), MEDIA),
+            ("/v1/chat/completions", chat_logprobs, LOGPROBS),
+            ("/v1/chat/completions", system_tools, MESSAGE_TOOLS),
+            ("/v1/chat/completions", developer_tools, MESSAGE_TOOLS),
+            ("/v1/chat/completions", namespaced(false), NAMESPACED),
+            ("/v1/chat/completions", namespaced(true), NAMESPACED),
+            ("/v1/chat/completions", namespaced_choice(false), NAMESPACED),
+            ("/v1/chat/completions", namespaced_choice(true), NAMESPACED),
+            ("/v1/chat/completions", plain_choice, SERVED),
+            ("/v1/chat/completions", functions, FUNCTIONS),
+            ("/generate", generate(None), SERVED),
+            ("/generate", no_images, SERVED),
+            ("/generate", generate(Some("image_data")), MEDIA),
+            ("/generate", generate(Some("video_data")), MEDIA),
+            ("/generate", generate(Some("audio_data")), MEDIA),
+            ("/generate", generate_logprobs, LOGPROBS),
+            ("/v1/completions", completion_logprobs, SERVED),
+            ("/v1/responses", responses, UNSUPPORTED),
+            ("/v1/messages", messages, UNSUPPORTED),
+        ]
+    }
+
+    fn completed() -> Result<TokenHandle, EngineError> {
+        Ok(synthetic_single_stream(vec![Ok(TokenChunk::Complete {
+            token_ids: vec![0],
+            finish_reason: FinishReason::Stop,
+            matched_stop: None,
+            usage: Usage {
+                prompt_tokens: 1,
+                completion_tokens: 1,
+                total_tokens: 2,
+            },
+            logprobs: None,
+            input_logprobs: None,
+            meta: WorkerMeta {
+                request_id: "req".to_string(),
+                weight_version: None,
+                cached_tokens: 0,
+                timing: None,
+            },
+        })]))
+    }
+
+    fn worker(model: &str, runtime: RuntimeType, kind: WorkerType) -> Arc<dyn Worker> {
+        let worker = BasicWorkerBuilder::new(format!("grpc://{model}-{kind}:1"))
+            .worker_type(kind)
+            .connection_mode(ConnectionMode::Grpc { port: None })
+            .runtime_type(runtime)
+            .model_id(model)
+            // An ATOM worker reporting none has its chats refused.
+            .label("chat_template", "{{ messages }}")
+            .build();
+        Arc::new(worker)
+    }
+
+    /// `MockDispatcher`'s answer to what ATOM's request builder accepts for an ATOM worker.
+    struct AtomBuilding(Arc<MockDispatcher>);
+
+    #[async_trait::async_trait]
+    impl Dispatcher for AtomBuilding {
+        async fn dispatch(
+            &self,
+            placement: &PlacementPlan,
+            loads: PlanLoads,
+            payload: &mut GenerationPayload,
+            ctx: DispatchContext<'_>,
+        ) -> Result<TokenHandle, EngineError> {
+            if let PlacementPlan::Single { worker, .. } = placement {
+                if worker.metadata().runtime_type == RuntimeType::Atom {
+                    generate_request(payload, worker.as_ref(), ctx)?;
+                }
+            }
+            self.0.dispatch(placement, loads, payload, ctx).await
+        }
+    }
+
+    /// Each request's status and error code through `route_inference` when one `runtime`
+    /// worker serves "m" beside an ATOM worker of model "a", and how many were dispatched.
+    async fn answers(runtime: RuntimeType) -> (Vec<(StatusCode, String)>, usize) {
+        let config = RouterConfig::default();
+        let pool = PreparePoolRuntime::new(config.resolved_prepare_pool().unwrap()).unwrap();
+        let ctx = Arc::new(
+            AppContext::from_config(config, 5, pool.handle())
+                .await
+                .unwrap(),
+        );
+        let id = TokenizerRegistry::generate_id();
+        ctx.tokenizer_registry
+            .load(&id, "m", "hf-test", || async { Ok(hf_tokenizer()) })
+            .await
+            .unwrap();
+        let served = worker("m", runtime, WorkerType::Regular);
+        register_worker(&ctx, served.clone());
+        register_worker(&ctx, worker("a", RuntimeType::Atom, WorkerType::Regular));
+        let dispatcher = Arc::new(MockDispatcher::repeat_with_stream(completed));
+        let planner = Arc::new(MockPdPlanner::repeat_single(served, "random"));
+        let building = Arc::new(AtomBuilding(dispatcher.clone()));
+        let pipeline = Pipeline::with_injected(planner, building, metrics_labels::BACKEND_REGULAR);
+        let router = GrpcRouter::with_pipeline(&ctx, pipeline);
+
+        let mut answers = Vec::new();
+        for (path, body, _) in requests() {
+            let mut headers = HeaderMap::new();
+            headers.insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
+            let body = body.to_string().into();
+            let request = InferenceEnvelope::parse(path.parse().unwrap(), headers, body, &ctx)
+                .await
+                .unwrap();
+            let response = router.route_inference(request, &ctx).await;
+            let code = extract_error_code_from_response(&response).to_owned();
+            answers.push((response.status(), code));
+        }
+        (answers, dispatcher.calls().len())
+    }
+
+    #[tokio::test]
+    async fn test_atom_workers_get_no_media_logprobs_responses_or_messages_request() {
+        let (answers, dispatched) = answers(RuntimeType::Atom).await;
+        let expected: Vec<_> = requests().into_iter().map(|(_, _, a)| owned(a)).collect();
+        assert_eq!(answers, expected);
+        assert_eq!(
+            dispatched, 5,
+            "the text chat, the plain tool choice, the two generates and the completion"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_sglang_and_vllm_workers_keep_serving_media_logprobs_and_responses() {
+        for runtime in [RuntimeType::Sglang, RuntimeType::Vllm] {
+            let (answers, dispatched) = answers(runtime.clone()).await;
+            let expected: Vec<_> = requests()
+                .into_iter()
+                .map(|(path, _, _)| match path {
+                    "/v1/messages" => owned(UNSUPPORTED),
+                    _ => owned(SERVED),
+                })
+                .collect();
+            assert_eq!(answers, expected, "{runtime}");
+            assert_eq!(dispatched, expected.len() - 1, "{runtime}");
+        }
+    }
+}
+
+mod j_atom_stops {
+    use std::sync::Arc;
+
+    use axum::body::to_bytes;
+    use serde_json::{json, Value};
+
+    use crate::core::{BasicWorkerBuilder, ConnectionMode, RuntimeType, WorkerType};
+    use crate::observability::metrics::metrics_labels;
+    use crate::routers::grpc::pipeline::Pipeline;
+    use crate::routers::test_mocks::{self, MockDispatcher, MockPdPlanner};
+    use crate::routers::token_handle::test_support::synthetic_single_stream;
+    use crate::routers::token_handle::token_chunk::{FinishReason, TokenChunk, Usage, WorkerMeta};
+
+    /// The text `/generate` answers when a registered `runtime` worker returns
+    /// "test test test" for a request whose stop string is "test".
+    async fn text(runtime: RuntimeType) -> String {
+        let worker = BasicWorkerBuilder::new("grpc://w:1")
+            .worker_type(WorkerType::Regular)
+            .connection_mode(ConnectionMode::Grpc { port: None })
+            .runtime_type(runtime)
+            .model_id("m")
+            .build();
+        let worker: Arc<dyn crate::core::Worker> = Arc::new(worker);
+        let ctx = test_mocks::app_context_with_hf_tokenizer("m");
+        test_mocks::app_context::register_worker(&ctx, Arc::clone(&worker));
+        let output = || {
+            Ok(synthetic_single_stream(vec![Ok(TokenChunk::Complete {
+                token_ids: vec![0, 0, 0],
+                finish_reason: FinishReason::Stop,
+                matched_stop: None,
+                usage: Usage {
+                    prompt_tokens: 1,
+                    completion_tokens: 3,
+                    total_tokens: 4,
+                },
+                logprobs: None,
+                input_logprobs: None,
+                meta: WorkerMeta {
+                    request_id: "req".to_string(),
+                    weight_version: None,
+                    cached_tokens: 0,
+                    timing: None,
+                },
+            })]))
+        };
+        let pipeline = Pipeline::with_injected(
+            Arc::new(MockPdPlanner::repeat_single(worker, "random")),
+            Arc::new(MockDispatcher::repeat_with_stream(output)),
+            metrics_labels::BACKEND_REGULAR,
+        );
+        let body = json!({"model": "m", "text": "test", "sampling_params": {"stop": ["test"]}});
+        let request = Arc::new(serde_json::from_value(body).unwrap());
+        let response = pipeline
+            .execute_generate(request, None, Some("m".to_string()), ctx)
+            .await;
+        let body = to_bytes(response.into_body(), 64 * 1024).await.unwrap();
+        let answer: Value = serde_json::from_slice(&body).unwrap();
+        let answer = if answer.is_array() {
+            &answer[0]
+        } else {
+            &answer
+        };
+        answer["text"].as_str().unwrap().to_string()
+    }
+
+    #[tokio::test]
+    async fn test_an_atom_output_keeps_what_atom_returned_past_a_stop_string() {
+        assert_eq!(text(RuntimeType::Atom).await, "test test test");
+    }
+}
