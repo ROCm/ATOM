@@ -406,6 +406,15 @@ PY
       -exec cp -f {} accuracy_test_results/diag/ \; || true
     bash .github/scripts/collect_diagnostics.sh "$ATOM_SERVER_PORT" \
       accuracy_test_results/diag post_eval || true
+    # Only on a flagged run (hashing the checkpoint takes minutes): is the
+    # cached checkpoint still what the hub has for that revision?
+    verdict=$(python3 -c "import json,sys; print(json.load(open(sys.argv[1])).get('atom_ci_metadata',{}).get('output_length_health',{}).get('verdict',''))" "${RESULT_FILENAME}" 2>/dev/null || true)
+    if [ -n "$verdict" ] && [ "$verdict" != "ok" ] && [ -d "$MODEL_PATH" ]; then
+      python3 .github/scripts/verify_model_files.py \
+        --model-dir "$MODEL_PATH" \
+        --repo-id "${MODEL_PATH#/models/}" \
+        --out accuracy_test_results/diag || true
+    fi
   fi
 
   echo "Accuracy test results saved to ${RESULT_FILENAME}"
