@@ -280,7 +280,7 @@ busy loop's DP vote carries it: the same all-reduce as the other flags carries
 lacks the command or is inside `hold_round`. When ``head > 0`` and ``head == -neg_head``, every rank
 is ready with the same command: all of them run it in that round through `dispatch_command`, held or
 not (`_sync_dp_state` returns it with the other flags), then re-vote on the next round. The deadline
-is decided by the group (the maximum of `expired`, never a rank's clock alone), so a command that
+is decided by the reduced vote (never applied locally by one rank's clock alone), so a command that
 is past it before every engine had it fails on all of them and runs on none; a late copy of any of
 the last 64 expired commands is dropped on arrival. An engine without a DP group just runs the command.
 

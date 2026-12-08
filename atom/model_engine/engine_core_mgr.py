@@ -17,7 +17,7 @@ import weakref
 from collections import deque
 from contextlib import contextmanager
 from dataclasses import dataclass
-from threading import Event, Lock, RLock, Thread, local
+from threading import TIMEOUT_MAX, Event, Lock, RLock, Thread, local
 from typing import Any
 
 import zmq
@@ -2458,17 +2458,21 @@ class CoreManager:
                 )
             timeout = checked_timeout(timeout)
             # The next dp_sync command waits for this one to end or time out,
-            # within its own timeout budget.
+            # within its own timeout budget. Raise RuntimeError (not TimeoutError)
+            # when the lock wait itself expires before anything is sent, so callers
+            # can distinguish lock contention from an unanswered engine RPC.
             wait_start = time.monotonic()
-            if not self._dp_sync_lock.acquire(timeout=timeout):
-                raise TimeoutError(
+            acquire_timeout = min(max(timeout, 0.0), TIMEOUT_MAX)
+            if not self._dp_sync_lock.acquire(timeout=acquire_timeout):
+                raise RuntimeError(
                     f"{self.label}: timed out waiting for previous dp_sync command"
                 )
             try:
                 remaining = timeout - (time.monotonic() - wait_start)
                 if remaining <= 0:
-                    raise TimeoutError(
-                        f"{self.label}: timed out waiting for previous dp_sync command"
+                    raise RuntimeError(
+                        f"{self.label}: no timeout budget left after waiting for "
+                        f"previous dp_sync command"
                     )
                 return self._broadcast_and_wait(cmd, remaining, **kwargs)
             finally:

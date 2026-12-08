@@ -6,7 +6,7 @@
 A command that runs a collective across the DP engines (a graph recording over the
 model's collectives) deadlocks when each engine runs it whenever its own busy loop gets to
 it: peers are in the loop's DP state all-reduce. With ``dp_sync`` the engine holds the
-command in its one slot (`EngineUtilityHandler.process_queue`), the loop's own vote
+command in its one slot (`DPEngineCoreProc.hold_group_command`), the loop's own vote
 carries ``(ready_id, -ready_id, expired)`` (`DPEngineCoreProc._sync_dp_state`), and when every
 rank holds the same command all of them run it in that round. `CoreManager` sends one
 such command at a time (``test_collective_rpc_dp.py``). The loop wiring is tested in
@@ -37,7 +37,7 @@ def _args(n, deadline=1e18):
 
 
 def _id(n):
-    """What the engines derive from the request id (`process_queue`)."""
+    """What the engines derive from the request id (`hold_group_command`)."""
     return int(_args(n)["request_id"][:15], 16)
 
 
@@ -348,8 +348,9 @@ def test_dp_sync_rejects_rank_subset_weight_updates_and_kv_changes():
 
 
 def test_dp_sync_lock_wait_honors_caller_timeout():
-    """A second caller waiting on `_dp_sync_lock` fails with TimeoutError within its
-    own timeout instead of blocking indefinitely behind a stuck first caller."""
+    """A second caller waiting on `_dp_sync_lock` fails with RuntimeError within its
+    own timeout (distinct from an unanswered RPC TimeoutError) and async
+    `broadcast_utility_command(..., dp_sync=True)` is refused even with crafted args."""
     import pytest
 
     from atom.model_engine.engine_core_mgr import CoreManager
@@ -358,10 +359,15 @@ def test_dp_sync_lock_wait_honors_caller_timeout():
     mgr.label = "mgr"
     mgr._weight_sync_context = SimpleNamespace(active=False)
     mgr._drain_lock = threading.Lock()
+    mgr._weight_sync_dispatch_token = object()
     mgr._dp_sync_lock = threading.Lock()
+    with pytest.raises(ValueError, match="broadcast_utility_command_sync"):
+        mgr.broadcast_utility_command(
+            "recapture", dp_sync=True, request_id="1" * 32, deadline=1e18
+        )
     mgr._dp_sync_lock.acquire()
     try:
-        with pytest.raises(TimeoutError, match="previous dp_sync"):
+        with pytest.raises(RuntimeError, match="previous dp_sync"):
             mgr.broadcast_utility_command_sync("recapture", timeout=0.05, dp_sync=True)
     finally:
         mgr._dp_sync_lock.release()
