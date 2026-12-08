@@ -5,13 +5,20 @@
 
 from __future__ import annotations
 
-import ast
+import types
 from itertools import pairwise
-from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
 import torch
+from aiter_stub import atom_under_stubs
+
+# The real modules, under the stand-ins unless already imported (a GPU host may
+# return its real ones); tests only rebind their functions or monkeypatch them.
+with atom_under_stubs() as load:
+    stub_aiter_mla = load("atom.model_ops.attentions.aiter_mla")
+    stub_attention_mla = load("atom.model_ops.attention_mla")
+    stub_dcp_ops = load("atom.model_ops.dcp_ops")
 
 WORK = (
     "work_meta_data",
@@ -37,16 +44,18 @@ DECODE = {
 }
 
 
-def methods(path, names, namespace):
-    tree = ast.parse((Path(__file__).parents[2] / path).read_text(encoding="utf-8"))
-    nodes = [
-        n for n in ast.walk(tree) if isinstance(n, ast.FunctionDef) and n.name in names
-    ]
-    assert {n.name for n in nodes} == names
-    exec(  # noqa: S102 -- real production bodies without importing GPU dependencies
-        compile(ast.Module(body=nodes, type_ignores=[]), path, "exec"), namespace
-    )
-    return {name: namespace[name] for name in names}
+def methods(owner, names, namespace):
+    """The real functions ``names`` of a module or class, rebound to read their
+    globals from ``namespace``: production bodies over CPU stand-ins."""
+    found = {}
+    for name in names:
+        real = vars(owner)[name]
+        found[name] = types.FunctionType(
+            real.__code__, namespace, name, real.__defaults__, real.__closure__
+        )
+        found[name].__kwdefaults__ = real.__kwdefaults__
+    namespace.update(found)
+    return found
 
 
 @pytest.fixture
@@ -65,15 +74,15 @@ def runtime():
     ns["get_mla_decode_fwd_max_splits"] = lambda *a: 256
     ns["_decode_groups"] = lambda *a: ns["get_mla_decode_fwd_max_splits"](*a)
     # Production caches these per geometry; stubs change mid-test, so call through.
-    methods("atom/model_ops/attentions/aiter_mla.py", {"_native_template_floor"}, ns)
+    methods(stub_aiter_mla, {"_native_template_floor"}, ns)
     ns["_template_floor"] = lambda *a: ns["_native_template_floor"](*a)
     # Contract tests use small fake geometries; the measured floor has its own test.
     ns["sparse_dcp_decode_template_min_rows"] = lambda *a: 1
     ns["Builder"] = type(
-        "Builder", (), methods("atom/model_ops/attentions/aiter_mla.py", BUILD, ns)
+        "Builder", (), methods(stub_aiter_mla.AiterMLAMetadataBuilder, BUILD, ns)
     )
     ns["Attention"] = type(
-        "Attention", (), methods("atom/model_ops/attention_mla.py", DECODE, ns)
+        "Attention", (), methods(stub_attention_mla.MLAAttention, DECODE, ns)
     )
     calls = []
 
@@ -293,9 +302,9 @@ def test_empty_partials_are_masked_by_the_dcp_merge(runtime):
         # Stop at the collective boundary; the real merge must mask first.
         "cp_lse_ag_out_rs": lambda out, lse, group, ctx: (out, lse),
     }
-    merge = methods(
-        "atom/model_ops/dcp_ops.py", {"mask_empty_dcp_lse", "dcp_lse_merge"}, ns
-    )["dcp_lse_merge"]
+    merge = methods(stub_dcp_ops, {"mask_empty_dcp_lse", "dcp_lse_merge"}, ns)[
+        "dcp_lse_merge"
+    ]
     merged_out, masked_lse = merge(
         out, lse, object(), backend="ag_rs", owned_counts=counts
     )
@@ -378,9 +387,7 @@ def test_unqualified_builder_keeps_existing_geometry(runtime, native, supported)
 
 def test_template_floor_covers_only_measured_gfx950_geometry(runtime):
     floor = methods(
-        "atom/model_ops/attentions/aiter_mla.py",
-        {"sparse_dcp_decode_template_min_rows"},
-        {"torch": torch},
+        stub_aiter_mla, {"sparse_dcp_decode_template_min_rows"}, {"torch": torch}
     )["sparse_dcp_decode_template_min_rows"]
     gfx950, gfx942 = SimpleNamespace(arch="gfx950"), SimpleNamespace(arch="gfx942")
     bf16, fp8 = torch.bfloat16, torch.float8_e4m3fn
@@ -409,9 +416,7 @@ def test_template_floor_covers_only_measured_gfx950_geometry(runtime):
 
 def test_verify_template_floor_reads_the_captured_width(runtime):
     runtime["sparse_dcp_decode_template_min_rows"] = methods(
-        "atom/model_ops/attentions/aiter_mla.py",
-        {"sparse_dcp_decode_template_min_rows"},
-        {"torch": torch},
+        stub_aiter_mla, {"sparse_dcp_decode_template_min_rows"}, {"torch": torch}
     )["sparse_dcp_decode_template_min_rows"]
     runtime["get_mla_decode_shape_support"] = lambda *a, **kw: SimpleNamespace(
         arch="gfx950", native=True, supported=True
@@ -430,29 +435,13 @@ def test_verify_template_floor_reads_the_captured_width(runtime):
     assert builder._sparse_dcp_decode_plan(243, 96, capacity) is not None
 
 
-def test_finish_decode_plans_verify_at_the_captured_width():
-    tree = ast.parse(
-        (
-            Path(__file__).parents[2] / "atom/model_ops/attentions/aiter_mla.py"
-        ).read_text()
-    )
-    body = [
-        n
-        for n in ast.walk(tree)
-        if isinstance(n, ast.FunctionDef) and n.name == "finish_decode"
-    ]
-    base = ast.Name("Base", ast.Load())
-    cls = ast.ClassDef("Builder", [base], [], body[:1], [], type_params=[])
+def test_finish_decode_plans_verify_at_the_captured_width(monkeypatch):
+    cls = stub_aiter_mla.AiterMLAMetadataBuilder
+    # The real finish_decode, its parent and the KV-index kernel stubbed.
+    monkeypatch.setattr(cls.__mro__[1], "finish_decode", lambda *a: None)
+    monkeypatch.setattr(stub_aiter_mla, "kv_indices_generate_triton", lambda *a: None)
     calls = []
-
-    class Base:
-        def finish_decode(self, *a):
-            pass
-
-    ns = {"Base": Base, "kv_indices_generate_triton": lambda *a: None}
-    code = compile(ast.fix_missing_locations(ast.Module([cls], [])), "x", "exec")
-    exec(code, ns)  # noqa: S102 -- the real finish_decode body under stand-ins
-    builder = ns["Builder"]()
+    builder = object.__new__(cls)
     builder.__dict__.update(
         is_sparse=True,
         block_ratio=1,
@@ -583,33 +572,20 @@ def test_unqualified_mtp_still_publishes_active_workers(runtime, native, support
     assert torch.all(backing[257:] == -12345)
 
 
-def test_decode_ubatch_publishes_the_plan(runtime):
+def test_decode_ubatch_publishes_the_plan(runtime, monkeypatch):
     builder, _, _ = setup(runtime)
     var = builder.model_runner.forward_vars
-    var.update({"ub0_" + name: value for name, value in tuple(var.items())})
-    path = Path(__file__).parents[2] / "atom/model_ops/attentions/aiter_mla.py"
-    method = next(
-        n
-        for n in ast.walk(ast.parse(path.read_text()))
-        if isinstance(n, ast.FunctionDef) and n.name == "finish_ubatch"
+    # Separate ub0_ storage, so a plan written to the unprefixed buffers shows.
+    var.update(
+        {
+            "ub0_" + name: value.clone() if isinstance(value, torch.Tensor) else value
+            for name, value in tuple(var.items())
+        }
     )
-    cls = ast.ClassDef(
-        name="Child",
-        bases=[ast.Name(id="Parent", ctx=ast.Load())],
-        keywords=[],
-        body=[method],
-        decorator_list=[],
-    )
-    ns = {"Parent": type("Parent", (), {"finish_ubatch": lambda *a: None})}
-    exec(  # noqa: S102 -- actual caller, with only its parent boundary stubbed
-        compile(
-            ast.fix_missing_locations(ast.Module(body=[cls], type_ignores=[])),
-            str(path),
-            "exec",
-        ),
-        ns,
-    )
-    child = ns["Child"]()
+    cls = stub_aiter_mla.AiterMLAMetadataBuilder
+    # The real finish_ubatch, with only its parent boundary stubbed.
+    monkeypatch.setattr(cls.__mro__[1], "finish_ubatch", lambda *a: None)
+    child = object.__new__(cls)
     child.model_runner = builder.model_runner
     child.set_mla_persistent_worker_buffers = builder.set_mla_persistent_worker_buffers
     child._decode_index_rows = lambda *a, **kw: None
