@@ -350,6 +350,41 @@ class TestKVOffloadEnv:
             },
         }
 
+    def test_extra_config_expands_env_vars(self, monkeypatch):
+        monkeypatch.setenv("ATOM_KV_OFFLOAD", "mooncake_store")
+        monkeypatch.setenv("HEAD_NODE_IP", "10.0.0.7")
+        monkeypatch.setenv(
+            "ATOM_KV_OFFLOAD_EXTRA_CONFIG",
+            '{"mooncake_store.master": "${HEAD_NODE_IP}:26051", '
+            '"mooncake_store.metadata": "http://$HEAD_NODE_IP:26080/metadata"}',
+        )
+        assert self._kv()["kv_connector_extra_config"] == {
+            "mooncake_store.master": "10.0.0.7:26051",
+            "mooncake_store.metadata": "http://10.0.0.7:26080/metadata",
+        }
+
+    def test_extra_config_without_dollar_is_unchanged(self, monkeypatch):
+        monkeypatch.setenv("ATOM_KV_OFFLOAD", "mooncake_store")
+        monkeypatch.setenv("HEAD_NODE_IP", "10.0.0.7")
+        monkeypatch.setenv(
+            "ATOM_KV_OFFLOAD_EXTRA_CONFIG",
+            '{"mooncake_store.master": "HEAD_NODE_IP:26051"}',
+        )
+        assert self._kv()["kv_connector_extra_config"] == {
+            "mooncake_store.master": "HEAD_NODE_IP:26051"
+        }
+
+    def test_extra_config_unset_env_var_is_left_literal(self, monkeypatch):
+        monkeypatch.setenv("ATOM_KV_OFFLOAD", "mooncake_store")
+        monkeypatch.delenv("ATOM_TEST_UNSET_HEAD_IP", raising=False)
+        monkeypatch.setenv(
+            "ATOM_KV_OFFLOAD_EXTRA_CONFIG",
+            '{"mooncake_store.master": "${ATOM_TEST_UNSET_HEAD_IP}:26051"}',
+        )
+        assert self._kv()["kv_connector_extra_config"] == {
+            "mooncake_store.master": "${ATOM_TEST_UNSET_HEAD_IP}:26051"
+        }
+
     def test_pd_connector_and_offload_become_multi(self, monkeypatch):
         monkeypatch.setenv("ATOM_KV_OFFLOAD", "lmcache")
         pd = {"kv_connector": "mooncake", "kv_role": "kv_producer"}
