@@ -1626,13 +1626,33 @@ class Scheduler:
         Promotion executes no prefill, but its decode reserve reduces the prefill
         budget. A receive without a running slot remains a possible KV victim.
         """
-        if self._connector_flag("is_offload") or not self.finished_recving_kv_req_ids:
-            return limits
-        ready = {str(req_id) for req_id in self.finished_recving_kv_req_ids}
         count = limits.num_decodes
         blocks = limits.reserved_decode_blocks
         seats = self._mixed_decode_seats()
         width = self.mtp_k + 1
+        for seq in self._promote_ready_remote_decodes():
+            if count < seats:
+                blocks += self.block_manager.append_blocks_needed(
+                    seq, width, self.draft_lookahead
+                )
+            count += 1
+        return PrefillLimits(limits.tokens, blocks, count)
+
+    def _promote_ready_remote_decodes(self) -> list[Sequence]:
+        """Move each P/D receive whose KV landed to its first decode, if it has
+        a running slot; return the promoted requests in queue order.
+
+        Called once a tick, before the prefill delayer, with or without mixed
+        scheduling: a first decode runs no prefill, so it does not wait for a
+        tick the delayer fires. Promotion runs no collective; the delayer is
+        still asked once a tick on every rank, and counts a promoted request as
+        decode. A promoted request leaves `waiting` and its report is consumed,
+        so neither admission nor `_preempt_waiting_kv_owner` resolves it again.
+        """
+        if self._connector_flag("is_offload") or not self.finished_recving_kv_req_ids:
+            return []
+        ready = {str(req_id) for req_id in self.finished_recving_kv_req_ids}
+        promoted = []
         for _ in range(len(self.waiting)):
             seq = self.waiting.popleft()
             if (
@@ -1649,14 +1669,10 @@ class Scheduler:
             remote_ready = self._resolve_waiting_remote_kv(seq, self.waiting)
             if remote_ready:
                 self._schedule_first_decode_after_remote_kv(seq)
-                if count < seats:
-                    blocks += self.block_manager.append_blocks_needed(
-                        seq, width, self.draft_lookahead
-                    )
-                count += 1
+                promoted.append(seq)
             elif remote_ready is False:
                 self.waiting.append(seq)
-        return PrefillLimits(limits.tokens, blocks, count)
+        return promoted
 
     def _estimate_prefill_chunk_cost(self, limits: PrefillLimits) -> float:
         """Cost of the chunk this rank would prefill with its prefill budget
@@ -2717,6 +2733,10 @@ class Scheduler:
                     limits.num_decodes, limits.reserved_decode_blocks
                 )
             )
+        else:
+            # Without mixed scheduling too: a landed P/D receive joins this
+            # tick's decode even when the delayer holds Phase 2.
+            self._promote_ready_remote_decodes()
         if self.enable_dynamic_chunking:
             self._record_prefill_supply()
         # Start tier loads for waiting requests whose lookup answered, on this
@@ -3747,7 +3767,10 @@ class Scheduler:
         With an offload tier every receive is resolved once, at the top of the
         tick (`_prioritize_ready_remote_kv_requests`): one still waiting here is in
         flight and is requeued, never taken down the P/D first-decode path
-        (which would skip its suffix prefill).
+        (which would skip its suffix prefill). Without one, a finished receive
+        with a running slot was promoted at the top of the tick
+        (`_promote_ready_remote_decodes`), so admission sees it here only when
+        it found none.
 
         Returns:
           - ``None`` when the request is still blocked and has been requeued.
@@ -6421,8 +6444,8 @@ class Scheduler:
         position, and nothing is re-sorted on those ticks. The other ways a
         blocker gets ahead of a resume are `preempt` and parking
         (`_park_ready_offload_partial_prefills`), which both queue behind them.
-        A P/D-only receive is only reordered here; admission resolves it before
-        its first decode.
+        A P/D-only receive is only reordered here;
+        `_promote_ready_remote_decodes` resolves it into its first decode next.
         """
         if not self.waiting:
             return
