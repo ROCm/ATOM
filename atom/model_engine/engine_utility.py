@@ -979,7 +979,8 @@ class EngineUtilityHandler:
         """Handle memory release command (sleep mode)."""
         if self.engine.scheduler.admission_closed:
             reply = self._error_reply(
-                "release_memory", RuntimeError("cannot release_memory: a drain is active")
+                "release_memory",
+                RuntimeError("cannot release_memory: a drain is active"),
             )
             self.output_queue.put_nowait(("UTILITY_RESPONSE", reply))
             return reply
