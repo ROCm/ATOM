@@ -52,13 +52,12 @@ SHARED_INTER = 2304  # the shared expert's
 # the loader pads a routed expert's rank share to a multiple of this (``FusedMoE``
 # ``pad_align``) with zero weights
 MOE_PAD = 128
-# the loader pads the shared expert's rank share (split over TP) to a multiple of
-# this, zero rows of gate_up and columns of w2 (``linear.fp8_group32_k_pad_align``,
-# gfx950's group32 FP8 GEMM: TP8's 288 -> 320). Must equal
-# ``linear.GROUP32_FP8_K_ALIGN`` (this module stays free of AITER;
-# tests/test_fp8_group32_k_pad_pair.py holds the two equal).
-# TODO(ROCm/aiter#7967): temporary, as that constant; it goes once the GEMM takes
-# a 32-wide K tail
+# the loader stores the shared expert's rank share (split over TP) padded to a
+# multiple of this, zero rows of gate_up and columns of w2
+# (``linear.fp8_group32_k_pad_align``: TP8's 288 stored as 320): the kernels read
+# that stride (``Dims.sh_stored``) and compute the share alone (``sh_inter``).
+# Must equal ``linear.GROUP32_FP8_K_ALIGN`` (this module stays free of AITER;
+# tests/test_fp8_group32_k_pad_pair.py holds the two equal)
 SHARED_PAD = 64
 ROWS = 16  # GEMV rows a task
 WOA_ROWS = 32  # a wo_a task's rows: one FP8 group of y
@@ -67,6 +66,14 @@ TOPK = 6  # routed experts a token (the target's; the DSpark draft's fewer)
 # CTA b polls route copy b % ROUTE_COPIES: every CTA on one small region
 # serializes on its lines (K2b S=24 -0.5 us)
 ROUTE_COPIES = 8
+# a route lane's experts (routed experts / 64) sorted descending, ties kept in
+# index order: the network by their count, the routed experts the MoE serves
+# (``weights.refuse_unsorted_experts``)
+SORT_NETS = {
+    6: [(0, 1), (2, 3), (4, 5), (0, 2), (1, 4), (3, 5), (0, 1), (2, 3), (4, 5),
+        (1, 2), (3, 4), (2, 3)],
+    2: [(0, 1)],
+}  # fmt: skip
 HEAD_TILE = 16  # heads an attention MFMA takes (its N)
 
 
@@ -176,11 +183,19 @@ class Dims:
 
     @property
     def sh_inter(self) -> int:
-        """The shared expert's intermediate width on this rank: under TP
-        attention its share padded as the loader pads it (the rest zero
-        weights); under DP attention its part of the replicated weight."""
-        share = SHARED_INTER // self.ranks
-        return share if self.dp_attention else padded(share, SHARED_PAD)
+        """The shared expert's intermediate width this rank computes: its
+        share (under DP attention, its part of the replicated weight)."""
+        return SHARED_INTER // self.ranks
+
+    @property
+    def sh_stored(self) -> int:
+        """The shared expert's intermediate as the loader stores it on this
+        rank, gate_up's rows a half and w2's row length: under TP attention
+        the share padded (``SHARED_PAD``, zero weights past ``sh_inter``),
+        under DP attention the replicated weight's whole width."""
+        if self.dp_attention:
+            return SHARED_INTER
+        return padded(self.sh_inter, SHARED_PAD)
 
     @property
     def shared_tasks(self) -> int:

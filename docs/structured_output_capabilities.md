@@ -1,14 +1,15 @@
 # Structured output and deployment discovery
 
 The native Chat and Responses endpoints support JSON output constraints through
-the optional `atom[structured-output]` dependency. This is separate from the
+llguidance and RE2, which the base install includes. This is separate from the
 SGLang plugin's structured-output implementation.
 
-The backend needs exactly the llguidance release pinned by that extra (1.9.1),
-plus `google-re2`. Without them, or with another llguidance release (the vLLM
-plugin image pins `<1.8`), structured output is off: requests that ask for it
-get a 400 naming the extra, `ATOM_TOOL_CALL_GRAMMAR=1` leaves tool calls
-unconstrained, and `/v1/models` omits `structured_output`.
+The backend needs exactly the llguidance release ATOM pins (1.9.1), plus
+`google-re2` and `jsonschema`. Without them (ATOM installed with `--no-deps`), or with another
+llguidance release (the vLLM plugin image pins `<1.8`), structured output is
+off: requests that ask for it get a 400 naming what it needs,
+`ATOM_TOOL_CALL_GRAMMAR=1` leaves tool calls unconstrained, and `/v1/models`
+omits `structured_output`.
 
 ## Code organization
 
@@ -86,7 +87,7 @@ preventing an executor task from enqueueing after cancellation cleanup.
 Only local references are allowed, including references reached transitively
 through a local pointer into an otherwise literal `const` or `enum` value.
 Every runtime validator also disables external resource retrieval. Schema regexes
-use the non-backtracking RE2 evaluator from the optional `google-re2` dependency
+use the non-backtracking RE2 evaluator from the `google-re2` dependency
 for candidate filtering and final validation, including property-name matching.
 Each compiled regex has a 2 MiB memory limit; patterns are limited to 262,144
 characters and the cache retains at most 32 compiled expressions. Unsupported
@@ -128,8 +129,10 @@ Constraints apply to the final answer. Grammar activation uses the same rendered
 prompt or token-ID prefix and reasoning-channel state as response parsing, rather
 than assuming a missing reasoning toggle means thinking is enabled. If generation
 starts inside an inline reasoning block, it remains unconstrained until its
-configured end-marker text; the grammar recognizes that text across alternative
-tokenizations and inside speculative prefixes. Otherwise JSON is constrained immediately. Framed/multiple-
+configured end marker, also inside speculative prefixes: a marker that is one
+special token of the vocabulary ends reasoning as that token, and the reasoning
+may not spell it out as text; a marker that is text is recognized across
+alternative tokenizations. Otherwise JSON is constrained immediately. Framed/multiple-
 transition reasoning dialects such as Kimi-K3 are rejected before worker admission
 until their complete channel framing is supported. Target logits are masked before sampling. For speculative
 decoding each verification row uses the grammar state after its proposed draft

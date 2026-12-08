@@ -316,16 +316,21 @@ def test_conv_window_goes_to_the_slot_the_backend_did_not_cache(gdn, monkeypatch
 @pytest.fixture
 def run(monkeypatch):
     """Run a layer's forward for a forward batch. The plugin runtime, which
-    imports SGLang, is replaced by its current-batch lookup."""
+    imports SGLang, is replaced by batch metadata and its current-batch lookup."""
     current = []
     runtime = ModuleType("atom.plugin.sglang.runtime")
+    runtime.SGLangForwardBatchMetadata = SimpleNamespace(
+        build=lambda fb: SimpleNamespace(forward_batch=fb)
+    )
     runtime.get_current_forward_batch = lambda: current[-1]
     monkeypatch.setitem(sys.modules, runtime.__name__, runtime)
 
-    def forward(impl, fb):
-        x = torch.zeros(4, 3)
+    def forward(impl, fb, *inputs):
+        if not inputs:
+            x = torch.zeros(4, 3)
+            inputs = (x, x[:, :2], x[:, :2], x)
         current.append(fb)
-        impl.forward(x, x[:, :2], x[:, :2], x, "layer")
+        return impl.forward(*inputs, "layer")
 
     return forward
 
@@ -356,6 +361,98 @@ def test_verify_forward_takes_the_verify_path(gdn, monkeypatch, run):
     impl = _layer(gdn, monkeypatch)
     with pytest.raises(RuntimeError, match="TARGET_VERIFY requires an active"):
         run(impl, _batch(None, "verify"))
+
+
+@pytest.mark.parametrize("replay", [False, True], ids=["batched", "replayssm"])
+def test_verify_forward_passes_constructed_arguments(gdn, monkeypatch, run, replay):
+    ag = gdn.attention_gdn
+    pool = _Pool()
+    state = pool.mamba_pool.mamba_cache
+    layer_cache = SimpleNamespace(
+        conv=[state.conv[0][pool.mamba_map[4]]],
+        temporal=state.temporal[pool.mamba_map[4]],
+        intermediate_ssm=object(),
+        intermediate_conv_window=object(),
+    )
+    layers = []
+
+    def layer_cache_for(layer):
+        layers.append(layer)
+        return layer_cache
+
+    pool.mamba2_layer_cache = layer_cache_for
+    indices = torch.tensor([2, 4, 1], dtype=torch.int32)
+    expected = {
+        "layer_cache": layer_cache,
+        "conv_states": layer_cache.conv[0],
+        "ssm_states": layer_cache.temporal,
+        "bs": 2,
+        "draft_token_num": 3,
+    }
+
+    class Indices:
+        def __getitem__(self, index):
+            expected["cache_indices"] = indices[index]
+            return expected["cache_indices"]
+
+    linear = _Linear(SimpleNamespace(mamba_cache_indices=Indices()), pool)
+    fb = _batch(linear, "verify", mask=None)
+    fb.batch_size = 2
+    fb.spec_info = SimpleNamespace(draft_token_num=3)
+    fb.req_to_token_pool = _Pool()  # The helper must receive the linear pool.
+    impl = _layer(gdn, monkeypatch)
+    impl.conv1d = torch.nn.Conv1d(1, 12, 3)
+    mixed, b, a, out = (torch.randn(6, n) for n in (12, 2, 2, 8))
+
+    def record_view(tensor, name):
+        view = tensor.view
+
+        def build(*shape):
+            expected[name] = view(*shape)
+            return expected[name]
+
+        monkeypatch.setattr(tensor, "view", build)
+
+    for tensor, name in (
+        (mixed, "mixed_blocks"),
+        (a, "a_blocks"),
+        (b, "b_blocks"),
+        (out, "output_blocks"),
+        (impl.conv1d.weight, "conv_weights"),
+    ):
+        record_view(tensor, name)
+    calls = []
+    monkeypatch.setattr(ag, "replayssm_enabled", lambda: replay)
+    for route in ("replayssm", "batched_ssm"):
+        monkeypatch.setattr(
+            impl,
+            f"_verify_{route}",
+            lambda route=route, **kwargs: calls.append((route, kwargs)),
+        )
+    assert run(impl, fb, mixed, b, a, out) is out
+    assert layers == [impl.layer_num]
+    if replay:
+        expected["req_to_token_pool"] = pool
+    assert len(calls) == 1
+    route, kwargs = calls[0]
+    assert route == ("replayssm" if replay else "batched_ssm")
+    assert kwargs.keys() == expected.keys()
+    assert all(kwargs[name] is value for name, value in expected.items())
+    assert torch.equal(kwargs["cache_indices"], indices[: fb.batch_size])
+
+
+def test_build_keeps_the_step_of_its_own_forward(gdn, monkeypatch, run):
+    ag = gdn.attention_gdn
+    config = SimpleNamespace(
+        compilation_config=SimpleNamespace(static_forward_context={})
+    )
+    monkeypatch.setattr(ag, "get_current_atom_config", lambda: config)
+    for _ in range(2):
+        fb = _batch(_Linear(_metadata()), "verify")
+        fb.batch_size = 1
+        fb.positions = torch.arange(2)
+        fb.forward_mode.is_idle = lambda: False
+        assert ag.SGLangGDNForwardContext.build(fb).step.forward_batch is fb
 
 
 def test_bind_publishes_the_step_only_inside_the_forward(gdn, monkeypatch):
