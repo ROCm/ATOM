@@ -7,10 +7,12 @@ import triton
 import triton.language as tl
 from einops import rearrange
 from torch import nn
+from vllm.config import get_current_vllm_config
 from vllm.distributed import get_tensor_model_parallel_world_size
 
 # from atom.model_ops.attentions.gdn_attn import GDNAttentionMetadata
 from vllm.forward_context import get_forward_context
+from vllm.model_executor.layers.mamba.mamba_utils import MambaStateDtypeCalculator
 from vllm.v1.attention.backend import AttentionMetadata
 from vllm.v1.attention.backends.gdn_attn import GDNAttentionMetadata
 
@@ -20,15 +22,11 @@ from atom.model_ops.fla_ops.chunk_vk import chunk_gated_delta_rule_vk
 from atom.model_ops.fla_ops.fused_sigmoid_gating import (
     fused_sigmoid_gating_delta_rule_update,
 )
+from atom.model_ops.fla_ops.gdn_flydsl import select_vllm_decode
 from atom.model_ops.mamba_ops.causal_conv1d import (
     causal_conv1d_fn,
     causal_conv1d_update,
 )
-from atom.utils import envs
-
-USE_FLYDSL_GDR = envs.ATOM_USE_FLYDSL_GDR
-if USE_FLYDSL_GDR:
-    from aiter.ops.flydsl.linear_attention_kernels import flydsl_gdr_decode
 
 
 @triton.jit
@@ -141,6 +139,20 @@ class GatedDeltaNet(nn.Module):
         self.num_v_heads = num_v_heads
         self.head_k_dim = head_k_dim
         self.head_v_dim = head_v_dim
+        vllm_config = get_current_vllm_config()
+        _, state_dtype = MambaStateDtypeCalculator.gated_delta_net_state_dtype(
+            vllm_config.model_config.dtype,
+            vllm_config.cache_config.mamba_cache_dtype,
+            vllm_config.cache_config.mamba_ssm_cache_dtype,
+        )
+        self._flydsl_decode = select_vllm_decode(
+            head_k_dim=head_k_dim,
+            head_v_dim=head_v_dim,
+            activation_dtype=vllm_config.model_config.dtype,
+            state_dtype=state_dtype,
+            dt_bias_dtype=dt_bias.dtype,
+            a_log_dtype=A_log.dtype,
+        )
 
     def rearrange_mixed_qkv(self, mixed_qkv):
         if mixed_qkv is None:
@@ -232,16 +244,16 @@ class GatedDeltaNet(nn.Module):
         Uses the fused sigmoid-gating + delta-rule kernel which reads/
         writes ssm_state inplace via the slot table.
 
-        When `ATOM_USE_FLYDSL_GDR=1`, takes the FlyDSL decode fast-path from AITER.
+        The common GDN policy binds the optional AITER FlyDSL kernel at init.
         `o` is required for this path (there is no `output_final_state` return).
         """
-        if USE_FLYDSL_GDR:
+        if self._flydsl_decode is not None:
             assert o is not None, "flydsl_gdr_decode requires a pre-allocated o"
             core_attn_out = o
             # flydsl expects (seq, batch, num_v_heads, head_v_dim).
             q_perm = q.permute(1, 0, 2, 3)
             # NOTE: a and b use the (batch, seq, num_v_heads) layout.
-            flydsl_gdr_decode(
+            self._flydsl_decode(
                 query=q_perm,
                 key=k,
                 value=v,

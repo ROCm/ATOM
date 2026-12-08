@@ -183,3 +183,97 @@ def test_flydsl_is_validated_on_gfx942_only(fly, monkeypatch, arch, validated):
     chip_info.get_gfx_runtime = lambda: arch
     monkeypatch.setitem(sys.modules, chip_info.__name__, chip_info)
     assert fly._validated_on_gfx942() is validated
+
+
+@pytest.mark.parametrize(
+    "alias,expected", [(None, "triton"), ("0", "triton"), ("1", "flydsl")]
+)
+def test_vllm_default_and_legacy_alias_leave_native_defaults_alone(
+    fly, monkeypatch, alias, expected
+):
+    monkeypatch.delenv("ATOM_GDN_DECODE_BACKEND", raising=False)
+    monkeypatch.delenv("ATOM_GDN_PREFILL_BACKEND", raising=False)
+    monkeypatch.delenv("ATOM_USE_FLYDSL_GDR", raising=False)
+    if alias is not None:
+        monkeypatch.setenv("ATOM_USE_FLYDSL_GDR", alias)
+    assert fly.backend("decode", vllm=True) == expected
+    assert fly.backend("decode") == "auto"
+    assert fly.backend("prefill") == "auto"
+
+
+@pytest.mark.parametrize("setting", ["triton", "auto", "flydsl"])
+@pytest.mark.parametrize("alias", ["0", "1"])
+def test_common_decode_switch_takes_precedence_for_vllm(
+    fly, monkeypatch, setting, alias
+):
+    monkeypatch.setenv("ATOM_GDN_DECODE_BACKEND", setting)
+    monkeypatch.setenv("ATOM_USE_FLYDSL_GDR", alias)
+    assert fly.backend("decode", vllm=True) == setting
+    assert fly.backend("decode") == setting
+
+
+def _vllm_config():
+    return {
+        "head_k_dim": 128,
+        "head_v_dim": 128,
+        "activation_dtype": torch.bfloat16,
+        "state_dtype": torch.float32,
+        "dt_bias_dtype": torch.bfloat16,
+        "a_log_dtype": torch.float32,
+    }
+
+
+@pytest.mark.parametrize(
+    "arch,enabled", [("gfx942", True), ("gfx950", True), ("gfx1250", False)]
+)
+@pytest.mark.parametrize("state_dtype", [torch.float32, torch.bfloat16])
+def test_vllm_native_vk_policy_keeps_both_existing_architectures(
+    fly, monkeypatch, arch, enabled, state_dtype
+):
+    monkeypatch.setenv("ATOM_GDN_DECODE_BACKEND", "flydsl")
+    monkeypatch.setattr(fly.torch.version, "hip", "6.4")
+    monkeypatch.setattr(fly, "_gpu_arch", lambda: arch)
+    kernel = object()
+    monkeypatch.setattr(fly, "decode_op", lambda: kernel)
+    config = {**_vllm_config(), "state_dtype": state_dtype}
+    assert fly.select_vllm_decode(**config) is (kernel if enabled else None)
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        {"head_k_dim": 64},
+        {"head_v_dim": 64},
+        {"activation_dtype": torch.float16},
+        {"state_dtype": torch.float16},
+        {"dt_bias_dtype": torch.float32},
+        {"a_log_dtype": torch.float16},
+    ],
+)
+def test_vllm_unsupported_config_does_not_load_a_kernel(fly, monkeypatch, change):
+    monkeypatch.setenv("ATOM_GDN_DECODE_BACKEND", "flydsl")
+    monkeypatch.setattr(fly.torch.version, "hip", "6.4")
+
+    def no_probe():
+        pytest.fail("an ineligible vLLM layer must not probe AITER")
+
+    monkeypatch.setattr(fly, "decode_op", no_probe)
+    monkeypatch.setattr(fly, "_gpu_arch", no_probe)
+    assert fly.select_vllm_decode(**{**_vllm_config(), **change}) is None
+
+
+@pytest.mark.parametrize("setting", ["triton", "auto", "flydsl", "bad"])
+def test_vllm_non_hip_validates_setting_without_probing(fly, monkeypatch, setting):
+    monkeypatch.setenv("ATOM_GDN_DECODE_BACKEND", setting)
+    monkeypatch.setattr(fly.torch.version, "hip", None)
+
+    def no_probe():
+        pytest.fail("a non-HIP layer must not probe AITER")
+
+    monkeypatch.setattr(fly, "decode_op", no_probe)
+    monkeypatch.setattr(fly, "_gpu_arch", no_probe)
+    if setting == "bad":
+        with pytest.raises(ValueError, match="Invalid ATOM GDN decode backend"):
+            fly.select_vllm_decode(**_vllm_config())
+    else:
+        assert fly.select_vllm_decode(**_vllm_config()) is None

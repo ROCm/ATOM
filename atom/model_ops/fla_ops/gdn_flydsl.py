@@ -1,6 +1,6 @@
 """AITER FlyDSL GDN kernels for Qwen3.8-Flash-Next, and the policy that picks them.
 
-Used by native ATOM and the SGLang and RTP-LLM plugins. Decode updates the pool
+Used by native ATOM and the SGLang, RTP-LLM and vLLM plugins. Decode updates the pool
 in place through a logical KV view of VK storage; prefill gathers its initial
 states into FP32 VK in one launch. No per-token state packing, pool-wide
 transpose, or device-to-host synchronization is required.
@@ -34,12 +34,17 @@ class GDNFlyDSLPolicy:
 
 
 @functools.cache
+def _gpu_arch():
+    from aiter.jit.utils.chip_info import get_gfx_runtime
+
+    return get_gfx_runtime()
+
+
+@functools.cache
 def _validated_on_gfx942():
     # Measurement scope, not a kernel limit: aiter's FlyDSL GDN decode and
     # prefill (`gdn_prepare_flydsl_supported`) also run on gfx950.
-    from aiter.jit.utils.chip_info import get_gfx_runtime
-
-    return get_gfx_runtime() == "gfx942"
+    return _gpu_arch() == "gfx942"
 
 
 def select_policy(*, allowed, replayssm, lossy_decode, state, activation_dtype):
@@ -75,18 +80,63 @@ def _log_dispatch(stage):
 
 
 @functools.cache
-def backend(stage):
-    value = os.getenv(f"ATOM_GDN_{stage.upper()}_BACKEND", "auto")
+def backend(stage, *, vllm=False):
+    value = os.getenv(f"ATOM_GDN_{stage.upper()}_BACKEND")
+    if value is None:
+        # vLLM keeps its opt-in default. The old name is a vLLM-only alias;
+        # an explicit common setting always takes precedence over it.
+        if vllm:
+            value = (
+                "flydsl" if os.getenv("ATOM_USE_FLYDSL_GDR", "0") == "1" else "triton"
+            )
+        else:
+            value = "auto"
     if value not in ("auto", "triton", "flydsl"):
         raise ValueError(f"Invalid ATOM GDN {stage} backend: {value}")
     return value
 
 
 @functools.cache
-def ops():
+def decode_op():
     if torch.version.hip is None:
         return None
     from aiter.ops.flydsl.linear_attention_kernels import flydsl_gdr_decode
+
+    return flydsl_gdr_decode
+
+
+def select_vllm_decode(
+    *, head_k_dim, head_v_dim, activation_dtype, state_dtype, dt_bias_dtype, a_log_dtype
+):
+    """Bind the non-speculative vLLM decoder, whose allocator stores VK already.
+
+    The model and Mamba cache config fix these dimensions and dtypes before the
+    cache is allocated. vLLM's prefill and speculative paths stay on Triton.
+    Unlike native's KV-view path, the existing vLLM route also serves gfx950.
+    """
+    if backend("decode", vllm=True) == "triton" or torch.version.hip is None:
+        return None
+    if (
+        head_k_dim != 128
+        or head_v_dim != 128
+        or activation_dtype != torch.bfloat16
+        or state_dtype not in (torch.bfloat16, torch.float32)
+        or dt_bias_dtype != activation_dtype
+        or a_log_dtype not in (torch.bfloat16, torch.float32)
+    ):
+        return None
+    if _gpu_arch() not in ("gfx942", "gfx950"):
+        return None
+    # An eligible opt-in must resolve the dependency without hiding failure.
+    # A decode-only consumer does not require the prefill kernels in ops().
+    return decode_op()
+
+
+@functools.cache
+def ops():
+    kernel = decode_op()
+    if kernel is None:
+        return None
     from aiter.ops.flydsl.linear_attention_prefill_kernels import (
         chunk_gated_delta_rule_fwd_h_flydsl_opt,
         gdn_prepare_flydsl_supported,
@@ -97,7 +147,7 @@ def ops():
     )
 
     return (
-        flydsl_gdr_decode,
+        kernel,
         gdn_prepare_fwd_flydsl,
         chunk_gated_delta_rule_fwd_h_flydsl_opt,
         build_gated_delta_rule_prefill_metadata,
