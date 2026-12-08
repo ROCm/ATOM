@@ -35,10 +35,7 @@ def sha256_file(path):
 
 
 def hub_hashes(repo_id, revision):
-    url = (
-        f"https://huggingface.co/api/models/{repo_id}/tree/{revision}"
-        "?recursive=true"
-    )
+    url = f"https://huggingface.co/api/models/{repo_id}/tree/{revision}?recursive=true"
     headers = {}
     token = os.environ.get("HF_TOKEN", "").strip()
     if token:
@@ -79,10 +76,11 @@ def main():
     rev_file = os.path.join(args.model_dir, ".hf-revision")
     revision = "main"
     if os.path.exists(rev_file):
-        revision = open(rev_file).read().strip() or "main"
+        with open(rev_file) as f:
+            revision = f.read().strip() or "main"
     try:
         expected = hub_hashes(args.repo_id, revision)
-    except Exception as e:  # network, auth, rate limit: keep the local hashes
+    except (OSError, ValueError) as e:  # network/auth/rate limit, bad JSON
         print(f"verify_model_files: hub lookup failed ({e}); local hashes only")
         expected = {}
 
