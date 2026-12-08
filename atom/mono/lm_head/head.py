@@ -33,6 +33,7 @@ from atom.mono.runtime.code_objects import COMPILED_CODE
 from atom.mono.runtime.consensus import MonoUnsupported, bind_agreed
 from atom.mono.runtime.lifecycle import owned_peer_buffer
 from atom.mono.runtime.step_kernels import StepKernels
+from atom.utils import envs
 from atom.utils.forward_context import get_forward_context
 
 logger = logging.getLogger("atom")
@@ -195,6 +196,10 @@ def bind_verify_head(fallback: ArgmaxVerifyHead, max_rows: int) -> VerifyHead:
     lm_head: ParallelLMHead = fallback.lm_head
     tp = get_tp_group()
     bound = []
+    # A deployment where the launch loses to ATOM's picks past some width caps
+    # its steps there; wider steps take `fallback`.
+    if envs.ATOM_MONO_LM_HEAD_MAX_ROWS > 0:
+        max_rows = min(max_rows, envs.ATOM_MONO_LM_HEAD_MAX_ROWS)
 
     def bind() -> None:
         head = MonoLmHead.bind(

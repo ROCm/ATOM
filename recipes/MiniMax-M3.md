@@ -352,6 +352,7 @@ export AITER_LOG_LEVEL=WARNING
 export ATOM_FORCE_ATTN_TRITON=1
 export AITER_QUICK_REDUCE_QUANTIZATION=INT4
 export ATOM_FUSE_MXFP8_SHARED_INTO_MXFP4=1
+export ATOM_MONO_LM_HEAD_MAX_ROWS=8
 
 python -m atom.entrypoints.openai_server \
   --model "$model_path" \
@@ -379,6 +380,9 @@ Without speculative decoding, drop the last three flags. Notes:
 - `--default-chat-template-kwargs '{"thinking_mode": "enabled"}'` turns thinking on; the
   accuracy below is measured with it.
 - `--block-size 128` is required with DSpark: the draft's KV pool shares the target's pages.
+- `ATOM_MONO_LM_HEAD_MAX_ROWS=8`: the shared mono LM head serves a verify step of one request
+  (8 rows) only; at TP4 its launch is slower than ATOM's head (bf16 GEMM over the vocab shard +
+  sharded argmax) on wider steps (64 rows: 136.8 us against about 112 us).
 - Set `--max-model-len` explicitly; the model's default is 1M tokens.
 - `--hf-overrides '{"use_index_cache": true, ...}'` (index-cache sharing, used for MiniMax-M3
   above) is not used for M3.1; its accuracy on M3.1 has not been measured.

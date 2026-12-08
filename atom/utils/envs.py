@@ -820,6 +820,11 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # name in atom.models.glm52.mono.config.indexer_cp_refusal, and a refusal
     # leaves the fused indexer running exactly as it does with CP off.
     "ATOM_GLM52_INDEXER_CP": lambda: os.getenv("ATOM_GLM52_INDEXER_CP", "0") == "1",
+    # The shared mono LM head (atom/mono/lm_head) serves verify steps of at
+    # most this many rows; wider ones take ATOM's picks. 0: no cap.
+    "ATOM_MONO_LM_HEAD_MAX_ROWS": lambda: int(
+        os.getenv("ATOM_MONO_LM_HEAD_MAX_ROWS", "0")
+    ),
     # Debug: run each mono layer next to the original one and log the difference
     # (atom/models/minimax_m3/mono/check.py; the gfx1250 V4.1 step: the launch
     # beside the production forward, mono/gfx1250/debug.py). Use with --enforce-eager.
