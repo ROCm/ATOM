@@ -262,7 +262,7 @@ none, or a constant in every build, means the guard is dead or decided at load.
     {
         "id": "K5",
         "category": "K",
-        "title": "The evidence is for this head and ran** ⚠️",
+        "title": "The evidence is for this head, and a run read is told from one reported** ⚠️",
         "body": """\
 Read, do not run. The head's CI evidence is in `$WORK/ci/`, fetched before the review:
 `ci/runs.json` lists every run at the head (`workflowName`, `status`, `conclusion`, `url`),
@@ -275,9 +275,10 @@ fetch: say it is unread.
 For each test the PR adds or relies on, confirm from the logs that it ran (not skipped)
 where a log shows it; where none does, say the run is unread rather than assume it passed.
 A new test file must also pass alone and in any
-order (no reliance on a module another test imported). For GPU numbers, accuracy runs
-and benchmarks, check the SHA they name is the head, or that `git diff <their-sha>
-<head>` does not touch the path they measure.
+order (no reliance on a module another test imported). GPU numbers, accuracy runs and
+benchmarks the PR posts are the author's report, not a run you read: cite them as
+author-reported, at the SHA they name, and check that SHA is the head, or that
+`git diff <their-sha> <head>` does not touch the path they measure.
 → `⚠️ [test] did not run in [job] at [head] ([skip reason]) — load it under the CPU-lane stub so it runs`
 
 """,
@@ -614,10 +615,10 @@ Real example (ATOM#1316, `atom/distributed/kv_events.py`): yitingw1: sequence nu
 
 ATOM authors its own FlyDSL kernels under `atom/mono/` (plus the model-specific trees
 `atom/models/{deepseek_v41,minimax_m3}/mono/`) — a surface discovered mid-project during
-P1 mining, about five months old, never mined before. `atom/mono/device/ops.py` defines
+the mining pass, about five months old, never mined before. `atom/mono/device/ops.py` defines
 `rsrc(addr, nbytes=None)`, wrapping `bo.create_buffer_resource_from_addr(addr,
 num_records_bytes=nbytes)`: omitting `nbytes` yields an **unbounded** descriptor
-(`num_records_bytes=None`), the same shape as aiter's `max_size=True` default — D9's
+(`num_records_bytes=None`), the same shape as aiter's `max_size=True` default — aiter's D9's
 sibling mechanism for FlyDSL, see its docstring for the aiter-side citations this rule
 is modeled on.
 
@@ -900,7 +901,7 @@ flips `enable_prefix_caching`'s default from `False` to `True` because the off-b
 value had shipped a feature nobody ran by default — "aligning ATOM with every other major
 serving runtime" — and had to add an explicit auto-disable fallback for the two MTP variants
 that cannot support it. The PR itself was closed, not merged, but its own title and stated
-motivation are exactly the question P2 asks a new off-by-default switch to answer up front.
+motivation are exactly the question N2 asks a new off-by-default switch to answer up front.
 → `📝 [NAME] defaults off — why not on by default, or what's the plan to flip it?`
 
 """,
@@ -982,7 +983,7 @@ Trigger: an added line referencing `vllm` or `sglang` (case-insensitive token) i
 `atom/plugin/`", because that is where the cited instance actually landed and where
 `atom-patterns`'s own model-file contract applies; `atom/config.py` and the entrypoints
 already do legitimate framework detection (`is_plugin_mode()`, `is_vllm`) as part of the
-dispatch layer itself, the same kind of exemption C3 carves out for a centralized detection
+dispatch layer itself, the same kind of exemption rule-catalog.md's C3 carves out for a centralized detection
 function.
 Real example (ATOM#1910, "feat(k3): Kimi-K3 vLLM plugin vision + DSpark draft support", MERGED,
 review-time path `atom/models/kimi_k3_dspark.py` — removed from the PR's final diff): a

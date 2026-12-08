@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
-# Step 1 of the review-pr skill: fetch a PR and write every artifact the later steps read.
+# Step 0 of the review-pr skill, run once per review: fetch a PR and write every artifact
+# the finders' steps read.
 #
 # usage: fetch.sh <PR|owner/repo#N>
 # Everything it prints is meant to be read. It ends by printing the scratch dir; every later
@@ -9,23 +10,35 @@ set -euo pipefail
 . "$(dirname "${BASH_SOURCE[0]}")/_fetch_lib.sh"   # merge_base_diff, attr_source, applies_check, ...
 
 # Per-invocation scratch dir, so two reviews running at once never share a pr.diff. The
-# caller may make it and name it (REVIEW_WORK, a directory it just made: SKILL.md Step 1),
-# so it knows where the run is without reading this script's output; else it is made here.
+# caller may make it and name it (REVIEW_WORK, an empty directory it just made: SKILL.md
+# Step 0), so it knows where the run is without reading this script's output; else it is
+# made here. One fetch per WORK: a WORK holding anything is a run already fetched, which a
+# second finder reads and never fetches into again (that would remake every finder's
+# steps.json and the merge-target worktree).
 if [ -n "${REVIEW_WORK:-}" ]; then
   WORK="$REVIEW_WORK"
   [ -d "$WORK" ] || { echo "REVIEW_WORK=$WORK is not a directory" >&2; exit 1; }
+  [ -z "$(ls -A "$WORK")" ] || {
+    echo "REVIEW_WORK=$WORK is not empty: it is a run already fetched (SKILL.md Step 0)" >&2
+    exit 1
+  }
 else
   WORK=$(mktemp -d "${TMPDIR:-/tmp}/review-pr-XXXXXX")
 fi
+# The repository reviewed is the one this is run in; the skill's code is this script's
+# own checkout (a skill linked or installed elsewhere runs its own helpers, never the
+# reviewed checkout's), as render.sh and the Python helpers resolve themselves.
 PROJECT_ROOT=$(git rev-parse --show-toplevel) || {
-  echo "review-pr must run inside the repository that owns .claude/skills" >&2
+  echo "review-pr must run inside the repository it reviews" >&2
   exit 1
 }
-# Run from anywhere inside the repository: the scratch dir made absolute first (a relative
-# REVIEW_WORK names the caller's directory), then everything below from the top level.
-WORK=$(cd "$WORK" && pwd)
+# Run from anywhere inside the repository: every path the caller gave relative to where
+# it stands (REVIEW_WORK, this script's own) is made absolute first, then everything below
+# runs from the top level. `CDPATH=`: a relative name is the caller's directory, never one
+# CDPATH finds (whose `cd` would also print it into the result).
+WORK=$(CDPATH='' cd -- "$WORK" && pwd)
+SKILLS_ROOT=$(CDPATH='' cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
 cd "$PROJECT_ROOT"
-SKILLS_ROOT="$PROJECT_ROOT/.claude/skills"
 
 PR=$1  # PR number from skill argument
 # ROCm/ATOM, or the repository a PR given as owner/repo#N names (the selftest's local
@@ -175,7 +188,7 @@ head_images
 
 # The merge target, fetched fresh: the PR's imports are resolved in the tree git merges
 # its head into, and the agents read base files from it. $BASE_SHA is the base branch tip
-# read from the API in Step 1, not a local ref and not the PR's historical merge base --
+# read from the API above, not a local ref and not the PR's historical merge base --
 # the two differ by exactly the window in which an import goes stale.
 git -C "$PROJECT_ROOT" cat-file -e "${BASE_SHA}^{commit}" 2>/dev/null \
   || git -C "$PROJECT_ROOT" fetch -q --no-write-fetch-head "$REPO_URL" "$BASE_SHA" 2>/dev/null || true
@@ -197,19 +210,25 @@ applies_check | tee "$WORK/applies.txt"
 # adds resolved in the merged tree (triage_artifacts).
 triage_artifacts
 
-# Day-old worktrees are finished reviews; drop them. Scoped to the scratch base
-# (${TMPDIR:-/tmp}) so a user worktree merely named review-pr-* elsewhere is never removed.
-git -C "$PROJECT_ROOT" worktree list --porcelain 2>/dev/null \
-  | sed -n "s|^worktree \(${TMPDIR:-/tmp}/review-pr-.*\)\$|\1|p" \
-  | while IFS= read -r w; do
+# Day-old merge-target worktrees are finished reviews; drop them. Each was added locked
+# with the reason `review-pr` (below), so git's own record names them, wherever their
+# WORK was and however its path was spelled; no other worktree carries that lock.
+git -C "$PROJECT_ROOT" worktree list --porcelain -z 2>/dev/null \
+  | awk 'BEGIN { RS = "\0" } /^worktree / { w = substr($0, 10) }
+         $0 == "locked review-pr" { printf "%s%c", w, 0 }' \
+  | while IFS= read -r -d '' w; do
       # `if`, not an `&&` chain: a newer worktree must not end the loop non-zero (errexit).
-      if [ -d "$w" ] && [ -z "$(find "$w" -maxdepth 0 -mtime -1 2>/dev/null)" ]; then
-        git -C "$PROJECT_ROOT" worktree remove --force "$w" >/dev/null 2>&1 || true
+      # One whose directory is gone is unlocked, so git's own prune expires its record.
+      if [ ! -d "$w" ]; then
+        git -C "$PROJECT_ROOT" worktree unlock "$w" >/dev/null 2>&1 || true
+      elif [ -z "$(find "$w" -maxdepth 0 -mtime -1 2>/dev/null)" ]; then
+        git -C "$PROJECT_ROOT" worktree remove --force --force "$w" >/dev/null 2>&1 || true
       fi
     done || true
 # The tree that decides a finding's premise about base code, at BASE_SHA.
 TARGET_WT="$WORK/merge-target"
-if git -C "$PROJECT_ROOT" worktree add --detach "$TARGET_WT" "$BASE_SHA" >/dev/null 2>&1; then
+if git -C "$PROJECT_ROOT" worktree add --lock --reason review-pr --detach \
+  "$TARGET_WT" "$BASE_SHA" >/dev/null 2>&1; then
   echo "MERGE TARGET: $TARGET_WT (checked out at $BASE_SHA)" | tee "$WORK/merge_target.txt"
   echo "  read base files from there, or: git show $BASE_SHA:<path>" \
     | tee -a "$WORK/merge_target.txt"
@@ -218,7 +237,7 @@ else
     | tee "$WORK/merge_target.txt"
 fi
 # Each finder's directory, with steps.json holding every key and entry union asks for,
-# empty (_panel.skeleton; SKILL.md Step 1, two finders).
+# empty (_panel.skeleton, which never remakes one; SKILL.md Step 0, two finders).
 for finder in finder-a finder-b; do
   mkdir -p "$WORK/$finder"
   python3 "$SKILLS_ROOT/review-pr/_panel.py" skeleton "$WORK" "$WORK/$finder"

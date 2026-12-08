@@ -392,6 +392,25 @@ def test_the_triton_families_are_the_product_files_importing_triton(
     assert {f: f in got for f in TRITON} == dict.fromkeys(TRITON, want)
 
 
+@pytest.mark.parametrize(
+    "path, text, want",
+    [
+        # router.py's shape: a FlyDSL kernel building descriptors, outside mono/.
+        ("atom/model_ops/deepseek_v41/router.py", "import flydsl.expr as fx\n", True),
+        ("atom/mono/device/ops.py", "from flydsl.expr import gpu\n", True),
+        # A mono host file -- a plan, a runner -- builds no descriptor and imports none.
+        ("atom/models/deepseek_v41/mono/numa_plan.py", "import torch\n", False),
+        ("atom/model_ops/k.py", "def (:\n", True),
+    ],
+)
+def test_d11_is_the_product_files_importing_flydsl(tmp_path, path, text, want):
+    """D11 for a product file whose head blob `ast` finds importing flydsl, wherever it
+    lives; every file that builds a buffer descriptor does, and a mono file that does
+    not import it builds none."""
+    got = facts_of(tmp_path, {path: "a = 1\n"}, {path: text})["families"]
+    assert ("flydsl-unbounded-descriptor" in got) is want
+
+
 # atom/model_ops/minimax_m3/prefill_policy.py's shape: a launch config chosen for a
 # kernel another file defines, no triton import.
 POLICY = """\

@@ -41,9 +41,10 @@ names its item).
   there. A guess from a name is not a finding.
 - Name the class, not one instance: list every site with the same shape, so all of them
   get fixed in one round. (K8)
-- Read runtime evidence; do not run it. CI logs, JUnit reports and the PR's own numbers
-  are evidence when they are for this head, or when the commits since do not touch the
-  path they measure. (K5)
+- Read runtime evidence; do not run it. CI logs and JUnit reports are evidence when they
+  are for this head, or when the commits since do not touch the path they measure. The
+  PR's own numbers are the author's report of a run, not a run you read: cite them as
+  author-reported, at the SHA they name. (K5)
 - Severity: **Important** (🔴/⚠️) is a defect or rule break this PR brings in.
   **Nit** (📝) is a small change worth making; at most three per review. **Pre-existing**
   (`📝 Pre-existing:`) is a defect already on main; it never decides the verdict.

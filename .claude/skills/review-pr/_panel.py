@@ -20,7 +20,7 @@ leaves it out of union.jsonl, so no reader sees it.
 gained, which no line of the diff shows, and for nothing else -- the base tip.
 `steps.json` holds Steps 1a, 2, 4, 5 and 6 as data: {"priors": {open id: {"disposition":
 fixed|still_open|withdrawn, "why"}}, "answers": {"Q1".."Q5", "Q7.5"}, "diagnostic":
-{"1".."6"}, "core_files": {path: {"tier", "status", "why"}}, "ledger": {rule id:
+{"1".."6"}, "core_files": {path: {"status", "why"}}, "ledger": {rule id:
 {"verdict": FIRE|FILED|CLEAR|N/A, "why", "finding"?}}}: FILED is a rule that
 applies whose defect is filed under another class, `finding` that finding's line in
 the same finder's findings.jsonl. `priors` holds exactly the ids of prior.jsonl, the
@@ -31,19 +31,21 @@ them themselves.
 
 Every value a model wrote is checked for its type here, at the one place each file is
 read: a text field is one line of at most MAX_FIELD characters, `line` an int (never a
-bool) within the file at its side's tree, `sev`, `class`, `side`, `tier`, `status`,
+bool) within the file at its side's tree, `sev`, `class`, `side`, `status`,
 `verdict` and `disposition` one of a fixed set (`class` one of the rules derived for
 this PR, rules.json), `file` a path of that tree, or the PR text. A finding is in scope
 when its file is one of the PR's (round 1: scope.json `files`, git's list) or of the
 delta (later rounds), or, for a K2,
-K3 or K8 site, its `via` names one; a later round also takes old code marked `missed`.
+K3 or K8 site, its `via` names one; a later round also takes old code of the PR's files
+marked `missed` (outside the delta, never outside the PR).
 A finding needs its class ruled FIRE, a ledger FIRE an accepted finding of that
 class, and a ledger FILED the line of an accepted finding in its `finding`. Union never
 reads a field of a line it rejected, and a rejection never drops the finder: a rejected
 line, and a FIRE or FILED with no accepted finding, each leave the review at
 best NOT VERIFIED, its Panel line naming them (nothing checked them, so a clean card
-would claim what nobody verified). A `core_files` entry of a file of the PR is at the
-tier triage.py gave it (rules.json `tiers`); an entry nothing asked for is not read.
+would claim what nobody verified). `core_files` holds an entry for each backbone file
+(TIER1 or TIER2 in rules.json `tiers`, triage.py's alone: no finder restates a tier);
+an entry nothing asked for is not read.
 Nothing here parses text: the files are read with json.loads and git answers which
 files exist; the hidden block of a posted review is the text after its one fixed
 marker.
@@ -173,10 +175,11 @@ BALLOT = "ballot.jsonl"
 # GitHub does not render, the last thing in the posted review.
 CARRY = "<!-- review-pr:"
 CARRY_END = " -->"
-# A verifier's seat: the findings, the diff, the PR, the rules, the two trees and the
-# head's CI evidence (fetch.sh's ci/: runs.json and each failed run's log).
-SEAT_FILES = (UNION, PRIOR, "pr.diff", META, "rules.txt", "rules_expanded.txt")
-SEAT_TREES = ("head", "merge-target", "ci")
+# A verifier's seat: union.jsonl, a copy of every fact fetch.sh wrote (its own list,
+# ARTIFACTS: the CI evidence a K5 finding quotes included -- copied, never linked, so no
+# seat can change what another reads), and the two trees -- never a finder's steps.json.
+ARTIFACTS = "artifacts.txt"
+SEAT_TREES = ("head", "merge-target")
 # A seat's or a finder directory's name: each is shown in the Panel line as it is.
 NAME = re.compile(r"[A-Za-z0-9_-]+")
 
@@ -234,7 +237,8 @@ def read_bytes(path, name=None):
 def read_json(path):
     try:
         return json.loads(read_bytes(path).decode("utf-8"))
-    except ValueError as exc:
+    except (ValueError, RecursionError) as exc:
+        # RecursionError: nesting deeper than json.loads parses is no JSON a run uses.
         raise PanelError(f"{pathlib.Path(path).name}: {exc}") from exc
 
 
@@ -248,7 +252,7 @@ def jsonl(path):
             continue
         try:
             row = json.loads(raw.decode("utf-8"))
-        except ValueError:
+        except (ValueError, RecursionError):
             row = None
         rows.append((n, row if isinstance(row, dict) else None))
     return rows
@@ -400,8 +404,8 @@ class Round:
         if type(self.meta.get("number")) is not int:
             raise PanelError(f"{META}: number is not a number")
         # The PR's files are scope.json's, git's list (_scope.py); None when git could
-        # not name them, and then the file-scope and tier checks cannot run. triage.py
-        # tiers exactly those paths, or none when its derivation failed.
+        # not name them, and then the file-scope and backbone-entry checks cannot run.
+        # triage.py tiers exactly those paths, or none when its derivation failed.
         files = self.kept.get("files")
         if files is not None and not (
             isinstance(files, dict) and all(isinstance(p, str) and p for p in files)
@@ -427,12 +431,18 @@ class Round:
         self.seen = {}
 
     def site(self, path, side):
-        """The line count of `path` in `side`'s tree, or None where it is no file."""
+        """The line count of `path` in `side`'s tree, or None where it is no file. A
+        string no path can be (a NUL, a lone surrogate no file name encodes) is no file
+        either: this is where a finder's path first meets git, so it is decided here and
+        never reaches a process argument."""
         key = (path, side)
         if key not in self.seen:
             try:
+                if "\0" in path:
+                    raise GitError("a NUL is in no path")
+                os.fsencode(path)
                 blob = git(self.root, "cat-file", "blob", f"{self.trees[side]}:{path}")
-            except GitError:
+            except (GitError, UnicodeEncodeError):
                 blob = None
             if blob is None:
                 self.seen[key] = None
@@ -445,15 +455,17 @@ class Round:
 def out_of_scope(finding, rnd):
     """Why a finding is outside this round's files, or []: the PR's files in round 1,
     the delta's later (None when unknown: no check)."""
-    scope = rnd.delta if rnd.delta is not None else rnd.files
+    # `missed` is old code an earlier round missed: it lifts the delta, never the PR's
+    # files, which every earlier round's scope was drawn from.
+    missed = finding.get("missed") is True
+    delta = rnd.delta if not missed else None
+    scope = delta if delta is not None else rnd.files
     where = finding["file"]
     if scope is None or where in scope or where in PR_TEXT:
         return []
-    if finding.get("missed"):
-        return []
-    span = "this round's delta" if rnd.delta is not None else "the PR's files"
+    span = "this round's delta" if delta is not None else "the PR's files"
     if finding["class"] not in OUTSIDE:
-        old = "; old code is `missed`" if rnd.delta is not None else ""
+        old = "; old code is `missed`" if delta is not None else ""
         return [f"{where} is outside {span}{old}"]
     if finding.get("via") not in scope:
         return [f"{where} is outside {span}; `via` names none of them"]
@@ -535,31 +547,17 @@ def entries(steps, key, names, shape):
     return bad
 
 
-def core_problems(core, rnd):
-    """A Step 4 entry of a file of this PR must be at the tier triage.py gave it."""
-    if rnd.tiers is None or not isinstance(core, dict):
-        return []
-    tiers = rnd.tiers
-    return [
-        f"core_files[{p!r}] is {e.get('tier')}, triage.py says {tiers[p]}"
-        for p, e in core.items()
-        if p in tiers and isinstance(e, dict) and e.get("tier") != tiers[p]
-    ]
-
-
 def step_problems(steps, rnd):
     """What steps.json leaves undone: a prior open finding without its disposition, an
-    answer, a check, a backbone file or a derived rule without its entry, or a file of
-    the PR at another tier than triage.py's."""
+    answer, a check, a backbone file or a derived rule without its entry. A backbone
+    file's tier is triage.py's alone (rules.json `tiers`); its entry holds what the
+    finder found, not the tier again."""
     if not isinstance(steps, dict):
         return [f"{STEPS} is not an object"]
     bad = entries(steps, "priors", list(rnd.prior), {"disposition": DISPOSITIONS})
     bad += entries(steps, "answers", ANSWERS, None)
     bad += entries(steps, "diagnostic", CHECKS, None)
-    bad += entries(
-        steps, "core_files", rnd.backbone, {"tier": TIERS, "status": STATUSES}
-    )
-    bad += core_problems(steps.get("core_files"), rnd)
+    bad += entries(steps, "core_files", rnd.backbone, {"status": STATUSES})
     return bad + entries(steps, "ledger", rnd.rules, {"verdict": LEDGER})
 
 
@@ -693,7 +691,7 @@ def carried(body):
         return None
     try:
         data = json.loads(rest[: -len(CARRY_END)])
-    except ValueError:
+    except (ValueError, RecursionError):
         return None
     return data if isinstance(data, dict) else None
 
@@ -826,12 +824,19 @@ def union(work, finders):
 def check(finder):
     """A finder's own self-check before it stops: what `union` would say of this one
     finder directory (WORK is its parent), through the code union runs; writes nothing.
-    0 when union would take it with nothing rejected."""
+    0 when union would take it with nothing rejected. The run's facts are read apart
+    from the finder's files: facts union cannot read are the run's to fix, not the
+    finder's, and are said so."""
     finder = pathlib.Path(finder).absolute()
     work = finder.parent
     try:
+        rnd = Round(work)
+    except PanelError as exc:
+        print(f"CHECK NOT RUN: the run's facts in {work} (not this finder's): {exc}")
+        return 1
+    try:
         (finder,) = finder_dirs([finder])
-        _, _, _, rejected = take_finder(work, finder, 1, Round(work))
+        _, _, _, rejected = take_finder(work, finder, 1, rnd)
     except PanelError as exc:
         print(f"CHECK FAILED: finder {finder.name} dropped: {exc}")
         return 1
@@ -842,15 +847,32 @@ def check(finder):
     return 1 if rejected else 0
 
 
+def seat_facts(work):
+    """What a verifier reads besides union.jsonl: every file fetch.sh lists as written
+    (ARTIFACTS, the one list of the run's facts), less a finder's steps.json -- the facts
+    every finding cites, never a finder's reasoning. A fact fetch adds is in every seat
+    without a second list here to keep in step."""
+    names = read_bytes(work / ARTIFACTS).decode("utf-8").split()
+    facts = []
+    for name in names[1:] if names[:1] == ["artifacts:"] else names:
+        p = pathlib.PurePosixPath(name)
+        if p.is_absolute() or ".." in p.parts or p.name == STEPS:
+            continue
+        facts.append(p)
+    return facts
+
+
 def seat(work, name):
     """A verifier's own directory under WORK/seats, with only what it reads."""
     work = pathlib.Path(work)
     if not plain_name(name):
         raise PanelError(f"seat name {name!r} is not {NAME.pattern}")
+    facts = [pathlib.PurePosixPath(UNION), *seat_facts(work)]
     d = work / SEATS / name
     d.mkdir(parents=True, exist_ok=False)
-    for f in SEAT_FILES:
-        if (work / f).is_file():
+    for f in facts:
+        if (work / f).is_file() and not (work / f).is_symlink():
+            (d / f).parent.mkdir(parents=True, exist_ok=True)
             (d / f).write_bytes((work / f).read_bytes())
     for t in SEAT_TREES:
         if (work / t).is_dir():
@@ -1004,7 +1026,9 @@ def panel_notes(panel, rnd, rows, voted, sat, quorum, capped, still):
     new = [f for f, _, _ in rows if not f.get("prior")]
     line = f"Panel: {len(panel['finders'])} finder(s)"
     if rnd.files is None:
-        line += f" ({code('no PR file list, so no file-scope or tier check')})"
+        line += (
+            f" ({code('no PR file list, so no file-scope or backbone-entry check')})"
+        )
     bad = unchecked(panel)
     # Finder names are NAME's (union checks them), lines numbers, rules ids.
     line += f", {len(bad)} rejected, unchecked ({', '.join(bad)})" if bad else ""
@@ -1167,32 +1191,60 @@ def skeleton(rnd):
     """steps.json as the run writes it into a finder's directory before the finder
     runs: every key step_problems asks for, with every entry this round requires (a
     disposition per open finding of the last round -- `{}` in round 1 --, the answers,
-    the checks, a backbone file's entry at triage.py's tier, a verdict per derived rule),
+    the checks, an entry per backbone file, a verdict per derived rule),
     each value empty for the finder to fill. The one list of steps.json's keys: SKILL.md
     names none of them by heart."""
     return {
         "priors": {fid: {"disposition": "", "why": ""} for fid in rnd.prior},
         "answers": dict.fromkeys(ANSWERS, ""),
         "diagnostic": dict.fromkeys(CHECKS, ""),
-        "core_files": {
-            p: {"tier": rnd.tiers[p], "status": "", "why": ""} for p in rnd.backbone
-        },
+        "core_files": {p: {"status": "", "why": ""} for p in rnd.backbone},
         "ledger": {r: {"verdict": "", "why": "", "finding": None} for r in rnd.rules},
     }
+
+
+def is_work(path):
+    """Whether `path` is a run fetch.sh made: its first facts, scope.json and
+    pr_meta.json, are regular files in it."""
+    if not path:
+        return False
+    work = pathlib.Path(path)
+    return all(
+        (work / name).is_file() and not (work / name).is_symlink()
+        for name in (SCOPE, META)
+    )
 
 
 def main(argv):
     """union <work> <finder-dir>... | seat <work> <name>
     | gate <work> | skeleton <work> <finder-dir> | check <finder-dir>."""
-    if len(argv) >= 2 and not (argv[1] and pathlib.Path(argv[1]).is_dir()):
-        # Refused before anything is cleared: an empty <work> is the cwd.
-        print(f"{argv[0]} failed: <work> {argv[1]!r} is no directory", file=sys.stderr)
+    # `check` names a finder directory, its run being the parent; every other subcommand
+    # names the run.
+    work = (
+        str(pathlib.Path(argv[1]).absolute().parent)
+        if len(argv) == 2 and argv[0] == "check" and argv[1]
+        else (argv[1] if len(argv) >= 2 else "")
+    )
+    if len(argv) >= 2 and not is_work(work):
+        # Refused before anything is cleared or written: every subcommand deletes or
+        # writes in <work>, so it must be a run fetch.sh made (an empty one is the cwd).
+        print(
+            f"{argv[0]} failed: <work> {work!r} is not a run fetch.sh made "
+            f"(no {SCOPE} and {META} in it)",
+            file=sys.stderr,
+        )
         return 1
     try:
         if len(argv) == 2 and argv[0] == "check":
             return check(argv[1])
         if len(argv) == 3 and argv[0] == "skeleton":
-            write_json(pathlib.Path(argv[2]) / STEPS, skeleton(Round(argv[1])))
+            path = pathlib.Path(argv[2]) / STEPS
+            if path.exists() or path.is_symlink():
+                # fetch.sh writes it once; a finder's filled one is never remade.
+                raise PanelError(
+                    f"{path} exists: a finder's steps.json is written once"
+                )
+            write_json(path, skeleton(Round(argv[1])))
             return 0
         if len(argv) >= 2 and argv[0] == "union":
             return union(argv[1], argv[2:])

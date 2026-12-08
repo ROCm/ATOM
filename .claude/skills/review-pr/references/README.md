@@ -11,8 +11,8 @@ both are cited rather than replaced.
   distilled from its section 3: a reviewer reading the lens and one applying `N1`-`N6`
   are applying the same standard.
 - **`rule-catalog.md`** — the team rule catalog. `_rules_data.py` shares its A-G taxonomy and
-  rule ids by descent; it carries rules the catalog does not, and not the `P1`-`P5`
-  performance family, which had no ATOM citation.
+  rule ids by descent; it carries rules the catalog does not, and not the catalog's
+  performance family (section 4), which had no ATOM citation.
 
 This lives here rather than in `SKILL.md` because `SKILL.md` is injected into every review
 prompt; provenance a reviewer reads once does not need to

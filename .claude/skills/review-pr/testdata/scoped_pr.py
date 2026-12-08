@@ -125,6 +125,11 @@ def scoped_trees(top, base_tree, head_tree):
         check=True,
     )
     (work / "rules.txt").write_bytes(rules.stdout)
+    # fetch.sh's own list of what it wrote, as it ends a run (a verifier's seat is it).
+    wrote = sorted(p.name for p in work.iterdir() if p.is_file())
+    (work / "artifacts.txt").write_text(
+        "artifacts: " + " ".join(wrote) + "\n", encoding="utf-8"
+    )
     return work
 
 

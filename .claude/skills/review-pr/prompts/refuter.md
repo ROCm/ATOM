@@ -5,11 +5,12 @@ describes.
 
 **You are that "reader who has not seen your reasoning".** `{{WORK}}` is your seat, and it
 holds everything you read: `union.jsonl` (every finder's findings, each with its `id`),
-`prior.jsonl` (the last round's open findings; empty in round 1), `pr.diff`, `pr_meta.json`,
-`rules.txt` and `rules_expanded.txt`, `merge-target/` (the base-side worktree), `head/`
-(the PR's changed files at its head; read any other head file with
-`git show <headRefOid>:<path>`, `headRefOid` from `pr_meta.json`) and `ci/` (the head's CI
-runs, `ci/runs.json`, and each failed run's log, `ci/failed-<id>.log`), plus
+a copy of every fact the run fetched (`artifacts.txt` lists them: `pr.diff`,
+`pr_meta.json`, `prior.jsonl` -- the last round's open findings, empty in round 1 --,
+`rules.txt`, `rules_expanded.txt`, the reviewer comments, and `ci/`: the head's CI runs,
+`ci/runs.json`, and each failed run's log, `ci/failed-<id>.log`), `merge-target/` (the
+base-side worktree) and `head/` (the PR's changed files at its head; read any other head
+file with `git show <headRefOid>:<path>`, `headRefOid` from `pr_meta.json`), plus
 `{{PROJ}}/REVIEW.md`.
 
 **Do NOT read** anything else under the run's directory -- `findings.jsonl`, any

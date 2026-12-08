@@ -27,8 +27,8 @@ test target); nothing else classifies a path.
   `/`), and every NAME_AREAS entry one of whose patterns the path's file name matches.
 - top: the path's first component (`atom` for `atom/x.py`; a top-level file's own name).
 
-K1 to K10 go to every PR, a prose-only one too; the reviewer decides whether each one
-applies.
+Which K checks a PR gets is triage.py's FAMILIES (`review-md`) and TEXT_ONLY (a
+prose-only PR); the reviewer decides whether each one applies.
 triage.py's FAMILIES table says which rules each family carries and which kinds of path
 -- and, for the few keyed on an import, which top-level package `ast` finds -- derive
 it. This module says what kind each path is, decides rules.txt's `depth:` line from the
@@ -78,7 +78,9 @@ CI_DIR = ".github/"
 # atom/ would make every one of them Deep (a 9-line P/D fix would read like a kernel
 # rewrite). aiter is no depth fact for the same reason: most product files import it.
 DEEP_AREAS = ("tier1", "tier2", "flydsl", "kernel")
-DEEP_FACTS = ("triton",)
+# A kernel author's language, wherever its file lives: a FlyDSL kernel outside mono/
+# (atom/model_ops/deepseek_v41/router.py) is as deep as one under it.
+DEEP_FACTS = ("triton", "flydsl")
 # Over this many added lines a review reads every changed file whole.
 DEEP_ADDED = 300
 # The value of the `review-depth` git attribute that declares a file data (is_data).
@@ -343,8 +345,10 @@ def write_facts(path, coverage, depth, rules, families, tiers=None):
 # here, executable: a judgement the checklist asks for mid-review is a judgement that
 # does not get made, and a verdict line
 # with two states reported a README fix as the same "NOT RUN" as an unvalidated kernel
-# rewrite. This review runs none: a run the reviewer READS -- a CI job at this head, the
-# numbers the PR posts -- is the evidence, and a required run nobody made is a gap in it.
+# rewrite. This review runs none: a run the reviewer READS -- a CI job at this head -- is
+# the evidence; numbers the PR posts are the author's report of a run, cited as such
+# (author-reported, at the SHA they name), never a run read; a required run nobody made
+# is a gap in it.
 RUNTIME = ("build", "product")
 
 
@@ -430,7 +434,8 @@ def validation(files):
     else:
         lines.append(
             f"validation REQUIRED: {blocker or 'this review runs nothing'}. Read the CI runs at "
-            "this head (K5) and the PR's own numbers; name what ran, or report the gap. A "
+            "this head (K5) and name what ran; numbers the PR posts are author-reported, "
+            "at the SHA they name, not a run you read; else report the gap. A "
             "missing test target is a finding about the PR only if the changed path is "
             "EXECUTED at run time: this triage counts every build and product path "
             "(_atom_triage.kind) as runtime surface, and a tuned-config table, a tuner input "

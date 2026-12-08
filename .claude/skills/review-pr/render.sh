@@ -5,10 +5,11 @@
 # neither is typed by hand (hand entry errs).
 set -euo pipefail
 T="${1:?usage: render.sh refuter <WORK>/seats/<reader>}"
-WORK="$(cd "${2:?usage: render.sh refuter <WORK>/seats/<reader>}" && pwd -P)"
+# `CDPATH=`: a relative name is the caller's directory, never one CDPATH finds.
+WORK="$(CDPATH='' cd -- "${2:?usage: render.sh refuter <WORK>/seats/<reader>}" && pwd -P)"
 [ "$(basename "$(dirname "$WORK")")" = seats ] || {
   echo "$WORK is not a seat: _panel.py seat makes one under <WORK>/seats/" >&2; exit 1; }
-HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+HERE="$(CDPATH='' cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 PROJ="$(git -C "$HERE" rev-parse --show-toplevel)"
 TPL="$HERE/prompts/$T.md"
 [ -f "$TPL" ] || { echo "no such template: $TPL" >&2; ls "$HERE/prompts"/*.md >&2; exit 1; }

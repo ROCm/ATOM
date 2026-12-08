@@ -15,15 +15,11 @@ A change here can break inference for all models using the affected kernel path.
 
 ---
 
-## Step 1 — Fetch
+## Step 0 — Fetch, once per review
 
-**Read `REVIEW.md` at the repo root first.** The code owners wrote it: what failure looks
-like in each part of ATOM, how a finding is written, and which paths to skip. Rule
-family K (`_rules_data.py`) turns each of its lines into a place to look; CLAUDE.md and `docs/` say how ATOM
-works.
-
-The scripts need Python 3.10 or later as `python3`. `fetch.sh` runs from anywhere inside
-the repository (it moves to the top level itself); the paths below are from the top level.
+Whoever starts the review runs this once, before any finder. The scripts need Python 3.10
+or later as `python3`. `fetch.sh` runs from anywhere inside the repository (it moves to
+the top level itself); the paths below are from the top level.
 
 ```bash
 WORK=$(mktemp -d "${TMPDIR:-/tmp}/review-pr-XXXXXX")
@@ -31,12 +27,23 @@ REVIEW_WORK="$WORK" .claude/skills/review-pr/fetch.sh "$PR"   # writes into $WOR
 ```
 
 **Two finders, each on its own.** Steps 1–7.6 are one finder's pass. The standard is two
-independent finders: two sessions, each reading `$WORK` and writing only its own
-directory, `$WORK/finder-a` or `$WORK/finder-b`, never opening the other's. One finder
-is allowed. `fetch.sh` makes both directories, each with its `steps.json` ready to fill
-(`_panel.py skeleton`). Below, `$FINDER` is your own directory: the `card.json`,
-`steps.json` and `findings.jsonl` you write are `$FINDER`'s. When both have exited,
-Step 8 merges them (`union`), independent readers vote (Step 7.7), and the gate decides.
+independent finders: two sessions, each handed the same `$WORK` and its own directory,
+`$WORK/finder-a` or `$WORK/finder-b`, writing only that one and never opening the other's.
+One finder is allowed. A finder starts at Step 1 and never runs Step 0: `fetch.sh` made
+both directories, each with its `steps.json` ready to fill (`_panel.py skeleton`), and
+refuses a `$WORK` it already filled. Below, `$FINDER` is your own directory: the
+`card.json`, `steps.json` and `findings.jsonl` you write are `$FINDER`'s. When both have
+exited, Step 8 merges them (`union`), independent readers vote (Step 7.7), and the gate
+decides.
+
+---
+
+## Step 1 — Read
+
+**Read `REVIEW.md` at the repo root first.** The code owners wrote it: what failure looks
+like in each part of ATOM, how a finding is written, and which paths to skip. Rule
+family K (`_rules_data.py`) turns each of its lines into a place to look; CLAUDE.md and `docs/` say how ATOM
+works.
 
 `fetch.sh` writes the diff, `pr_meta.json` (title, body, reviews, comments, base, head),
 GitHub's file list, triage's artifacts, `rules.txt`, the prior and inline reviewer
@@ -58,7 +65,7 @@ builds, runs a test or reruns CI: CI logs are evidence to read (K5), in `$WORK/c
 
 **Depth** is `rules.txt`'s `depth:` line (`_atom_triage.py depth`; a `.py` or `.sh` under
 `.claude/` is code). Deep when the diff holds a product file that is Tier 1/2, FlyDSL or
-under a kernel path, one `ast` finds importing triton (or cannot parse), or one that is not
+under a kernel path, one `ast` finds importing triton or flydsl (or cannot parse), or one that is not
 Python (C++, HIP, Rust, a shell script; a binary one named `binary, unread`) unless the
 base's `.gitattributes` declares it `review-depth=data`; or when it adds over 300 lines. Quick
 only when no product file changes (prose, tests, build/CI only); Standard otherwise. Deep
@@ -87,9 +94,9 @@ reply in a thread, a plain approval), is a round or resets one. The last round's
   with an Important finding still open, the card asks the author to reconsider the
   approach.
 - Every round: a finding is in a file of the PR (round 1) or of the delta (later), or
-  is refused -- unless it is Important old code marked `"missed": true` (round 2 on),
-  or a K2, K3 or K8 site whose `"via"` names the file of the PR or delta that makes it
-  wrong. The PR text is always in scope.
+  is refused -- unless it is Important old code of a file of the PR, outside the delta,
+  marked `"missed": true` (round 2 on), or a K2, K3 or K8 site whose `"via"` names the
+  file of the PR or delta that makes it wrong. The PR text is always in scope.
 
 ---
 
@@ -151,47 +158,24 @@ the derived set.
 
 ## Step 4 — Backbone File Risk Assessment
 
-**Write one entry per backbone file this diff touches into `steps.json`'s
-`"core_files"`: `"<path>": {"tier": "TIER1"|"TIER2"|"TIER3", "status":
-"COVERED"|"GAP"|"N/A", "why": "<reason>"}`** — `union` requires one for every Tier 1/2
-file in `rules.json`'s `tiers`, at that tier, and refuses one for a file the PR does not
-change. Only backbone files (Tier 1, 2, or
-Tier-3-by-Q4) get an entry; the `N/A` answers "do findings for THIS tier apply", not "is
-this file backbone". With none in the diff, `"core_files"` is `{}`.
+**A file's tier is triage.py's, never yours.** `rules.txt` names each backbone file
+of the diff on a `backbone: TIER1|TIER2 <path>` line, and `steps.json`'s
+`"core_files"` already holds an entry for each of them (`_panel.py skeleton`). Fill
+each entry's `"status": "COVERED"|"GAP"|"N/A"` and `"why": "<reason>"`; the `N/A`
+answers "do findings for THIS tier apply", not "is this file backbone". With no
+backbone file in the diff, `"core_files"` is `{}`. `union` requires every entry it
+asked for and reads no other.
 
-**What makes an ATOM file "backbone"?** Apply these questions to any file in the diff.
-
-```
-Q1 — Tier 1 test: Is this file executed on EVERY forward-pass request,
-     regardless of which model is being served?
-     (model_runner, engine_core, scheduler, config = YES)
-     → YES → Tier 1 (system-critical: every inference is affected)
-
-Q2 — Tier 1 alt: Is this file a base class inherited by >2 production model
-     implementations, so a bug here affects all of them even if the PR says
-     "model-specific fix"?
-     (deepseek_v2.py is base for DSv2/V3/V3-0324/Kimi = YES)
-     → YES → Tier 1
-
-Q3 — Tier 2 test: Does this file implement an op (attention, linear, norm, MoE)
-     that is shared across >1 model family, where a correctness bug
-     silently produces wrong results for all users of that op?
-     (attention_mla.py, linear.py, moe.py = YES)
-     → YES → Tier 2
-
-Q4 — Tier 3 note: Is this a plugin bridge file (vllm/*.py, sglang/*.py)?
-     → Tier 3 by blast radius, but HIGH VISIBILITY — only plugin users
-       are affected, but those users see the API break immediately.
-
-Otherwise → Tier 3 (model-specific or kernel-specific).
-```
-
-Key difference from aiter: ATOM has no `import atom` — Tier 1 is defined by
-"executes on every request" or "base class for multiple model families", not by import chain.
-
-The table below is the current snapshot; Q1–Q4 classify new files not yet listed. A row
-whose File column ends in `/` is a directory entry — every file under it counts. The
-plugin directories are Tier 3 by Q4 (the `plugin-bridge` family covers them), not rows.
+**What the tiers mean.** Tier 1 runs on every forward pass whatever the model, or is a
+base class of several model families (ATOM has no `import atom` chain to rank by).
+Tier 2 implements an op or kernel shared across model families, where a correctness bug
+silently gives every user of it wrong results. Everything else is Tier 3; a plugin bridge
+(`atom/plugin/vllm/`, `sglang/`) is Tier 3 by blast radius, but its users see an API
+break at once (the `plugin-bridge` family covers it). Triage's lists are `_atom_triage.py`'s
+`TIER1` / `TIER2`, and the table below is them, row for row (a test keeps the two equal):
+a row whose File column ends in `/` covers every file under it. A new file that belongs
+on a tier goes into those lists and this table in the same PR, not into a reviewer's
+judgement.
 
 Backbone files ranked by git commit frequency (2025–2026) and blast radius:
 
@@ -233,7 +217,7 @@ For **Tier 2** files (every Tier 2 row of the table above: moe, scheduler, atten
 - [ ] Are production shapes covered? (TP=4, TP=8, decode single-token, prefill ISL≥4096)
 - [ ] Does the change affect the FP8 path, the BF16 path, or both? If both, are both tested?
 
-**AI code red flag — verbatim duplication across backbone files:** If the same algorithmic block appears in 2+ backbone files with only variable names changed (same formula, same comments, same structure), ask: was each file's invariant verified independently, or was the fix copy-pasted? See D5.
+**AI code red flag — verbatim duplication across backbone files:** If the same algorithmic block appears in 2+ backbone files with only variable names changed (same formula, same comments, same structure), ask: was each file's invariant verified independently, or was the fix copy-pasted? See `rule-catalog.md`'s D5.
 
 ---
 
@@ -241,7 +225,7 @@ For **Tier 2** files (every Tier 2 row of the table above: moe, scheduler, atten
 
 Six failure categories — work all six in order. Severity: 🔴 block / ⚠️ should fix / 📝 note.
 
-**🔴 gate — before firing any 🔴, write down the concrete input that triggers it.** Name the specific shape / scale / dtype / arch / value that makes the finding fire (e.g. "at `token_id` > 16M with H=32, D=128 the int32 product exceeds 2^31", or "when the new attribute is absent the `getattr` default silently drops shared-expert slots"). If you cannot state a concrete triggering case, the 🔴 is unproven — **downgrade to ⚠️ ("worth checking") or drop it.** A 🔴 that reads as a definite blocker but names no demonstrable triggering input is exactly how a false positive lands on a maintainer's PR. This gate applies to every rule below — including those whose own text omits an explicit FP self-check (e.g. D9): the same index expression is safe in a capped/small-batch path and unsafe only at a scale you must actually exhibit.
+**🔴 gate — before firing any 🔴, write down the concrete input that triggers it.** Name the specific shape / scale / dtype / arch / value that makes the finding fire (e.g. "at `token_id` > 16M with H=32, D=128 the int32 product exceeds 2^31", or "when the new attribute is absent the `getattr` default silently drops shared-expert slots"). If you cannot state a concrete triggering case, the 🔴 is unproven — **downgrade to ⚠️ ("worth checking") or drop it.** A 🔴 that reads as a definite blocker but names no demonstrable triggering input is exactly how a false positive lands on a maintainer's PR. This gate applies to every rule below — including those whose own text omits an explicit FP self-check (e.g. `rule-catalog.md`'s D9, int32 offset overflow): the same index expression is safe in a capped/small-batch path and unsafe only at a scale you must actually exhibit.
 
 | Category | Core question | Key triggers |
 |---|---|---|
@@ -295,7 +279,7 @@ that is already long enough that "read all of it" is a hope rather than a guaran
 
 1. **Hallucinated-symbol sweep.** List every symbol NEW to this diff — function name, kwarg, enum/constant, attribute, import — and grep each against its real definition (aiter API, ATOM module, torch). AI invents plausible names and signatures that do not exist or do not match. Any symbol you cannot locate is a defect until proven real.
    → `🔴 [symbol] on [line] not found in [module] / signature mismatch — confirm it exists or it is a hallucinated API`
-2. **Twin divergence (copy-paste half-adapted).** Identify mirrored code — fwd/bwd, v2/v3, prefill/decode, per-arch branches. Compare field by field; any asymmetry (one side int64 the other int32, one masked the other not, one stride order flipped) is an unfinished copy. This is the signature AI bug (cf. D9's fwd-int32/bwd-int64 case).
+2. **Twin divergence (copy-paste half-adapted).** Identify mirrored code — fwd/bwd, v2/v3, prefill/decode, per-arch branches. Compare field by field; any asymmetry (one side int64 the other int32, one masked the other not, one stride order flipped) is an unfinished copy. This is the signature AI bug (cf. `rule-catalog.md`'s D9, its fwd-int32/bwd-int64 case).
    → `🔴/⚠️ [detail] differs between [twin A] and [twin B] — copy-paste left [side] unadapted`
 3. **Claim/comment ↔ code, and number provenance.** Does the code actually enforce the invariant the description or a comment asserts? Then take the single most impressive number in the PR and trace it to its source (script output / log line). A number or PR/issue citation you cannot trace is `[unverified]` — never repeat it as fact. (A "1.14x" attributed to aiter#4166 that the PR never claimed is exactly what this catches — verify, do not trust.)
    → `⚠️ [claim/comment] asserted but code does [X]; or [number] not traceable to any output — mark [unverified] and ask for the source`
@@ -450,7 +434,7 @@ Review: [✅ LGTM — 0 Important, 0 Nit, nothing to fix | ⚠️ NEEDS WORK —
 Coverage: [rules.json's coverage verdict]
 Scope: [the scope gate's, with the round and the range it read]
 Validation: `[<the run you read> — <where: CI job and run id at this head> | author-reported, at <sha> — <the numbers and where the PR posts them> | N/A — no runtime surface changed | NOT RUN — <reason>]`
-Panel: <f> finder(s)[ (`no PR file list, so no file-scope or tier check`)][, <r> rejected, unchecked (<finder>:<line or rule>, ...)]; <v> of <s> verifier seat(s) voted (<seats>), <q> needed; <n> found, <p> posted, <k> killed, <h> held back[, folded, restated, below-Important and over-the-Nit-cap counts][; <o> open from the last round: ... still open, ... closed, ... undecided (kept open)]
+Panel: <f> finder(s)[ (`no PR file list, so no file-scope or backbone-entry check`)][, <r> rejected, unchecked (<finder>:<line or rule>, ...)]; <v> of <s> verifier seat(s) voted (<seats>), <q> needed; <n> found, <p> posted, <k> killed, <h> held back[, folded, restated, below-Important and over-the-Nit-cap counts][; <o> open from the last round: ... still open, ... closed, ... undecided (kept open)]
 [Round <N>: an Important finding is still open after <N-1> rounds -- reconsider the approach rather than patch it again.]
 
 🔴 `file:line`[ (base tip)] `[problem]` `[action]`[ (old code, missed in an earlier round)] [`r<round>.<k>.<n>`]

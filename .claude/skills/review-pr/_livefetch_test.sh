@@ -110,7 +110,30 @@ check "a run awaiting approval has no log" "$([ -e "$W/ci/failed-17.log" ] && ec
 check "a run that failed to start has no log" "$([ -e "$W/ci/failed-18.log" ] && echo yes || echo no)" "no"
 check "run from a subdirectory, the merge target is in the scratch dir" \
   "$([ -f "$W/merge-target/a.txt" ] && echo yes || echo no)" "yes"
-git -C "$P" worktree remove --force "$W/merge-target" > /dev/null 2>&1
+check "the merge target is a worktree locked as review-pr's, which is how a later fetch finds it" \
+  "$(git -C "$P" worktree list --porcelain | grep -c '^locked review-pr$')" "1"
+# A second fetch into a run already fetched (a second finder re-running Step 0) is refused
+# before it writes anything: every finder's steps.json and the merge target are as they were.
+echo filled > "$W/finder-a/steps.json"
+rc=0; (cd "$P" && PATH="$T/bin:$PATH" TMPDIR="$T/tmp" REVIEW_WORK="$W" bash "$S/fetch.sh" 'x/y#1') \
+  > "$T/out2" 2>&1 || rc=$?
+check "a second fetch into a fetched run is refused" "$rc" "1"
+check "and leaves a finder's steps.json as it was" "$(cat "$W/finder-a/steps.json")" "filled"
+# A day-old review's merge target is removed by the next fetch, found by its lock and not
+# by its path: this run's WORK is outside TMPDIR, where no path pattern would look.
+touch -d '2 days ago' "$W/merge-target"
+# Its REVIEW_WORK is a bare relative name, and CDPATH names a directory holding one alike:
+# the run is the caller's directory, never the one CDPATH would find.
+W2="$P/w2rel"; mkdir -p "$W2" "$T/decoy/w2rel"
+rc=0; (cd "$P" && PATH="$T/bin:$PATH" TMPDIR="$T/tmp" CDPATH="$T/decoy" REVIEW_WORK=w2rel \
+  bash "$S/fetch.sh" 'x/y#1') > "$T/out3" 2>&1 || rc=$?
+check "a later fetch runs" "$rc" "0"
+check "into the caller's relative REVIEW_WORK, with CDPATH set" \
+  "$([ -s "$W2/pr.diff" ] && [ -z "$(ls -A "$T/decoy/w2rel")" ] && echo yes || echo no)" "yes"
+check "and removes the day-old review's merge target" \
+  "$([ -e "$W/merge-target" ] && echo kept || echo removed)" "removed"
+check "and keeps its own" "$(git -C "$P" worktree list --porcelain | grep -c '^locked review-pr$')" "1"
+git -C "$P" worktree remove --force --force "$W2/merge-target" > /dev/null 2>&1
 
 rm -rf "$T"
 [ "$fails" -eq 0 ] && echo "ok" || { echo "FAILED"; exit 1; }

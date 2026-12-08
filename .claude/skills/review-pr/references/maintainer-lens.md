@@ -1,9 +1,8 @@
 # The maintainer's lens
 
 The judgement standard `SKILL.md` applies, written by the ATOM maintainers (ROCm/ATOM
-#2871). Only its section 3 is kept, under its own number: `_rules_data.py`'s N-family
-rules are distilled from it and cite it (§3.4). Where it and `rule-catalog.md` differ,
-the lens wins.
+#2871). Only its section 3 is kept, under its own number; K6 (`_rules_data.py`) and
+`REVIEW.md` point at its §3.4. Where it and `rule-catalog.md` differ, the lens wins.
 
 ## 3. The maintainer's lens
 

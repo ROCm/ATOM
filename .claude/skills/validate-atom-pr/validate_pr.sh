@@ -14,7 +14,9 @@
 # nothing to read. Exit code: 0 PASS, 2 INCONCLUSIVE, 1 otherwise (BLOCK/NEEDS_WORK).
 
 set -u
-HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+# `CDPATH=`: a relative name is the caller's directory, never one CDPATH finds (whose `cd`
+# would also print it into the result).
+HERE="$(CDPATH='' cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 
 REPO=""
 PATCH=""
@@ -53,6 +55,8 @@ if [ ! -d "$REPO/.git" ] && ! git -C "$REPO" rev-parse --git-dir >/dev/null 2>&1
   echo "validate_pr.sh: --repo $REPO is not a git checkout" >&2
   exit 2
 fi
+# Absolute once, here: every later `cd "$REPO"` then goes where the caller meant.
+REPO=$(CDPATH='' cd -- "$REPO" && pwd)
 # A directory is readable too, and no patch: a regular file this user can read.
 if ! { [ -f "$PATCH" ] && [ -r "$PATCH" ]; }; then
   echo "validate_pr.sh: --patch $PATCH is not a readable file" >&2

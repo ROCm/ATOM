@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
 # Copyright (c) 2026 ATOM Project Contributors
-"""Step 1 triage: derive which rule families apply, and check the PR's new imports.
+"""Step 0 triage (fetch.sh): derive which rule families apply, and check the PR's new imports.
 
 Replaces Step 3's self-applied prose checklist. Emits only the matching rules so
 the model reads the families a diff's paths call for instead of all of them.
@@ -265,8 +265,11 @@ FAMILIES = (
     Family("mesh-routing", "A5", "mesh"),
     # A1: ATOM#1803; B6: ATOM#2041, both in atom/entrypoints/openai.
     Family("openai-entrypoint", "A1 B6", "openai-entrypoint"),
-    # D11: PR#2683 (e1e8cb034), ATOM's FlyDSL kernel surface.
-    Family("flydsl-unbounded-descriptor", "D11", "flydsl"),
+    # D11: PR#2683 (e1e8cb034), ATOM's FlyDSL kernel surface: a product file that imports
+    # flydsl, wherever it lives -- every file that builds a buffer descriptor does, and a
+    # mono host file (a plan, a runner) does not (atom/model_ops/deepseek_v41/router.py
+    # is outside mono/ and builds them).
+    Family("flydsl-unbounded-descriptor", "D11", None, PRODUCT, facts=("flydsl",)),
     Family("cpu-gpu-sync", "G2", "model-code"),
     Family("batch-consumer-purity", "H2", "model-runner"),
     # E4 (ATOM#2465, #1104, #2510, #1593): a kernel landed in ATOM's product code instead
@@ -323,8 +326,9 @@ FAMILIES = (
     Family("triton-grid-map", "T6", None, PRODUCT, facts=TRITON_LAUNCH),
     Family("triton-launch-knob-hardcoded", "T8", None, PRODUCT, facts=TRITON_LAUNCH),
     Family("generic-code", "A1 B1 D4"),
-    # Family K (_rules_data K): REVIEW.md's checklist, asked of every PR (a tests-only
-    # or prose-only one too); whether each check applies is the reviewer's.
+    # Family K (_rules_data K): REVIEW.md's checklist, asked of every PR that changes
+    # anything but prose (a tests-only one too); a prose-only PR gets TEXT_ONLY's rows
+    # instead (derive). Whether each check applies is the reviewer's.
     Family("review-md", "K1 K2 K3 K4 K5 K6 K7 K8 K9 K10", types=EVERY),
 )
 
@@ -793,6 +797,9 @@ def rules_mode(facts, scope_path):
     _atom_triage.write_facts(
         facts, coverage_text(files), depth, rules, [n for n, _ in types], tiers
     )
+    for p, t in sorted(tiers.items()):
+        if t != "TIER3":
+            print(f"  backbone: {t} {p}")
     for n, rs in types:
         print(f"    [{n:20s}] {rs}")
     return 0

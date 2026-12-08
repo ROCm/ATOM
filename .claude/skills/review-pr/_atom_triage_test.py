@@ -323,6 +323,8 @@ def test_depth_reads_no_family():
     )
     got = _atom_triage.depth(small, {"atom/kv_transfer/x.py": frozenset({"triton"})})
     assert got == ("Deep", "imports triton: atom/kv_transfer/x.py")
+    got = _atom_triage.depth(small, {"atom/kv_transfer/x.py": frozenset({"flydsl"})})
+    assert got == ("Deep", "imports flydsl: atom/kv_transfer/x.py")
     assert _atom_triage.depth(small, {"atom/kv_transfer/x.py": None})[0] == "Deep"
 
 
@@ -414,7 +416,17 @@ def test_triage_gives_every_file_of_the_pr_its_tier(tmp_path):
     backbone table: Tier 1, Tier 2 (a directory entry covers every file under it), Tier
     3 for the rest -- a name with a space or a non-ASCII one included."""
     paths = ["atom/config.py", "atom/model_ops/attentions/x.py", "atom/models/foo.py"]
-    _, facts = scoped(tmp_path, paths + ODD)
+    work, facts = scoped(tmp_path, paths + ODD)
+    # rules.txt names each backbone file at its tier, the one place a finder reads it.
+    backbone = [
+        line.strip()
+        for line in (work / "rules.txt").read_text(encoding="utf-8").splitlines()
+        if line.strip().startswith("backbone:")
+    ]
+    assert backbone == [
+        "backbone: TIER1 atom/config.py",
+        "backbone: TIER2 atom/model_ops/attentions/x.py",
+    ]
     assert facts["tiers"] == {
         "atom/config.py": "TIER1",
         "atom/model_ops/attentions/x.py": "TIER2",

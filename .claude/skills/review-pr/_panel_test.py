@@ -54,7 +54,7 @@ def write_rows(path, rows):
     path.write_text("".join(json.dumps(r) + "\n" for r in rows), encoding="utf-8")
 
 
-def steps(classes, backbone=(), tier="TIER1", priors=None):
+def steps(classes, backbone=(), priors=None):
     """steps.json for these FIRE classes; `priors` maps each prior open id to its
     disposition."""
     return {
@@ -64,10 +64,7 @@ def steps(classes, backbone=(), tier="TIER1", priors=None):
         },
         "answers": {q: f"answer {q}" for q in _panel.ANSWERS},
         "diagnostic": {c: f"check {c}: opened x.py, clean" for c in _panel.CHECKS},
-        "core_files": {
-            p: {"tier": tier, "status": "COVERED", "why": "read whole"}
-            for p in backbone
-        },
+        "core_files": {p: {"status": "COVERED", "why": "read whole"} for p in backbone},
         "ledger": {
             r: {"verdict": "FIRE" if r in classes else "CLEAR", "why": "looked at x.py"}
             for r in RULES
@@ -105,6 +102,11 @@ def work(tmp_path):
     facts = {"coverage": "1 files / 9 added lines", "rules": RULES, "tiers": tiers}
     (w / "rules.json").write_text(json.dumps(facts), encoding="utf-8")
     (w / "pr.diff").write_text("diff\n", encoding="utf-8")
+    # What fetch.sh wrote, its own list (the seat's facts), as fetch.sh ends a run.
+    (w / "artifacts.txt").write_text(
+        "artifacts: pr.diff pr_meta.json scope.json prior.jsonl rules.json\n",
+        encoding="utf-8",
+    )
     REPO[w] = (repo, base)
     scope(w, 1)
     return w
@@ -216,6 +218,27 @@ def test_a_bad_line_is_rejected_alone_and_the_card_says_so(work):
     seat(work, "v1", [("r1.1.1", "SURVIVED")])
     gate(work)
     assert "2 rejected, unchecked (finder-1:2, finder-1:3)" in panel_line(work)
+
+
+@pytest.mark.parametrize(
+    "bad",
+    [
+        json.dumps(finding("a\u0000.py", 1, "red", "K3")),
+        json.dumps(finding("a\ud800.py", 1, "red", "K3")),
+        "[" * 200_000,
+    ],
+    ids=["nul-in-path", "lone-surrogate-path", "nested-past-the-parser"],
+)
+def test_a_line_no_path_or_parse_can_hold_is_rejected_alone(work, bad):
+    """A file no git tree can hold (a NUL, a surrogate no file name encodes) and a line
+    nested deeper than json.loads parses: each is that line's rejection, and the finder's
+    good finding is kept -- never a traceback that takes the run down."""
+    good = json.dumps(finding("a.py", 1, "red", "K3"))
+    a = finder(work, "finder-1", [], raw=f"{good}\n{bad}\n", fire={"K3"})
+    assert _panel.union(work, [a]) == 0
+    assert [r["file"] for r in union_rows(work)] == ["a.py"]
+    panel = json.loads((work / "panel.json").read_text())
+    assert [x["line"] for x in panel["rejected"]["finder-1"]] == [2]
 
 
 @pytest.mark.parametrize(
@@ -362,9 +385,7 @@ def test_the_skeleton_holds_every_key_and_entry_union_asks_for(work, round_):
     assert s["priors"] == (
         {} if round_ == 1 else {"r1.1.1": {"disposition": "", "why": ""}}
     )
-    assert (
-        set(s["core_files"]) == {"a.py"} and s["core_files"]["a.py"]["tier"] == "TIER1"
-    )
+    assert s["core_files"] == {"a.py": {"status": "", "why": ""}}
     bad = _panel.step_problems(s, _panel.Round(work))
     assert bad and not [b for b in bad if "lacks" in b or "is not an object" in b]
     keys = {"priors", "answers", "diagnostic", "core_files", "ledger"}
@@ -394,23 +415,19 @@ def test_a_backbone_file_needs_its_step_4_entry(work):
     assert _panel.union(work, [good]) == 0
 
 
-def test_a_step_4_entry_is_at_the_tier_triage_gave_its_file(work, capsys):
+def test_a_step_4_entry_never_restates_the_tier(work):
+    """A backbone file's tier is triage.py's (rules.json): an entry holds the finder's
+    status and why, and a tier a finder writes into it anyway is not read."""
     tier(work, "a.py", "TIER2")
-    a = finder(work, "finder-1", [], step=steps(set(), backbone=["a.py"]))
-    assert _panel.union(work, [a]) == 1
-    dropped = capsys.readouterr().out
-    assert "core_files['a.py'] is TIER1, triage.py says TIER2" in dropped
-    b = finder(work, "finder-2", [], step=steps(set(), backbone=["a.py"], tier="TIER2"))
-    assert _panel.union(work, [b]) == 0
+    s = steps(set(), backbone=["a.py"])
+    s["core_files"]["a.py"]["tier"] = "TIER1"
+    assert _panel.union(work, [finder(work, "finder-1", [], step=s)]) == 0
 
 
-@pytest.mark.parametrize("field, value", [("tier", "TIER9"), ("status", "MAYBE")])
-def test_every_enum_field_of_a_step_4_entry_is_checked(work, field, value, capsys):
-    """Both of an entry's enum fields, each on its own: a right tier does not carry a
-    wrong status, nor the other way round."""
+def test_a_step_4_entrys_status_is_checked(work, capsys):
     tier(work, "a.py", "TIER1")
     s = steps(set(), backbone=["a.py"])
-    s["core_files"]["a.py"][field] = value
+    s["core_files"]["a.py"]["status"] = "MAYBE"
     assert _panel.union(work, [finder(work, "finder-1", [], step=s)]) == 1
     dropped = capsys.readouterr().out
     assert "core_files['a.py'] is not" in dropped
@@ -420,7 +437,7 @@ def test_an_entry_nothing_asked_for_is_not_read(work):
     """A Step 4 entry of a file the PR does not touch, a ledger entry of a rule not
     derived (even FIRE) and a disposition of no open finding: nothing reads them, so
     none drops the finder or rejects anything, whatever its shape."""
-    s = steps(set(), backbone=["untouched.py"], tier="TIER3")
+    s = steps(set(), backbone=["untouched.py"])
     s["ledger"]["Z9"] = {"verdict": "FIRE", "why": "x"}
     s["ledger"]["Z8"] = "junk"
     s["priors"]["r1.9.9"] = {"disposition": "fixed", "why": "x"}
@@ -609,7 +626,7 @@ def test_round_one_takes_the_prs_files_or_a_site_its_via_names(work):
 
 def test_no_pr_file_list_says_the_scope_check_did_not_run(work):
     """git could not name the PR's files (scope.json `files` None), so triage.py tiered
-    none: no file-scope or tier check runs, and the Panel line says so."""
+    none: no file-scope or backbone-entry check runs, and the Panel line says so."""
     facts = json.loads((work / "rules.json").read_text())
     (work / "rules.json").write_text(json.dumps(dict(facts, tiers=None)), "utf-8")
     kept = json.loads((work / "scope.json").read_text())
@@ -619,9 +636,9 @@ def test_no_pr_file_list_says_the_scope_check_did_not_run(work):
     assert len(union_rows(work)) == 1
     seat(work, "v1", [("r1.1.1", "SURVIVED")])
     gate(work)
-    assert _panel.code("no PR file list, so no file-scope or tier check") in panel_line(
-        work
-    )
+    assert _panel.code(
+        "no PR file list, so no file-scope or backbone-entry check"
+    ) in panel_line(work)
 
 
 def test_the_file_scope_is_scope_jsons_and_the_tiers_must_match_it(work):
@@ -656,7 +673,7 @@ def panel_cli(*args):
     return subprocess.run(cmd, capture_output=True, text=True, check=False)
 
 
-@pytest.mark.parametrize("work_arg", ["", "no-such-work"])
+@pytest.mark.parametrize("work_arg", ["", "no-such-work", "."])
 @pytest.mark.parametrize(
     "args",
     [
@@ -667,12 +684,12 @@ def panel_cli(*args):
     ]
     + [["skeleton", "{w}", "finder-1"]],
 )
-def test_an_empty_or_missing_work_is_refused_before_anything_is_cleared(
+def test_a_work_fetch_sh_did_not_make_is_refused_before_anything_is_cleared(
     tmp_path, work_arg, args
 ):
-    """`<work>` that is empty (the cwd) or names no directory is refused by every
-    subcommand, and nothing in the cwd a run clears (seats/, union.jsonl, card.md) is
-    touched."""
+    """`<work>` that is empty (the cwd), names no directory, or names one fetch.sh did
+    not make (`.`: a repo root, $HOME) is refused by every subcommand, and nothing there
+    a run clears or writes (seats/, union.jsonl, card.md, verdict.json) is touched."""
     for name in ("union.jsonl", "card.md", "panel.json", "seats/v1/keep", "finder-1/x"):
         (tmp_path / name).parent.mkdir(parents=True, exist_ok=True)
         (tmp_path / name).write_text("keep", encoding="utf-8")
@@ -683,6 +700,19 @@ def test_an_empty_or_missing_work_is_refused_before_anything_is_cleared(
     assert sorted(str(p.relative_to(tmp_path)) for p in tmp_path.rglob("*")) == before
     assert (tmp_path / "card.md").read_text(encoding="utf-8") == "keep"
     assert got.returncode != 0 and "<work>" in got.stderr, got.stderr
+
+
+def test_skeleton_never_remakes_a_finders_steps(work):
+    """fetch.sh writes each finder's steps.json once; a second skeleton -- a second
+    fetch into the same run, a finder re-running Step 0 -- is refused and leaves the
+    filled one as it was."""
+    d = work / "finder-1"
+    d.mkdir()
+    assert _panel.main(["skeleton", str(work), str(d)]) == 0
+    filled = json.dumps(steps(set()))
+    (d / "steps.json").write_text(filled, encoding="utf-8")
+    assert _panel.main(["skeleton", str(work), str(d)]) == 1
+    assert (d / "steps.json").read_text(encoding="utf-8") == filled
 
 
 def render(seat_dir, **env):
@@ -779,6 +809,21 @@ def test_html_in_a_field_cannot_hide_what_follows(work):
 def test_no_scope_record_runs_no_panel(work):
     (work / "scope.json").unlink()
     assert _panel.union(work, [finder(work, "finder-1", [])]) == 1
+
+
+def test_missed_lifts_the_delta_never_the_prs_files(work):
+    """Old code an earlier round missed is still a file of the PR: a `missed` finding on
+    a head file the PR never touched is out of scope, as no earlier round read it."""
+    scope(work, 2, delta=["a.py"])
+    rows = [
+        finding("b.py", 1, "red", "K4", missed=True),
+        finding("untouched.py", 1, "red", "K4", missed=True),
+    ]
+    assert _panel.union(work, [finder(work, "finder-1", rows)]) == 0
+    assert [r["file"] for r in union_rows(work)] == ["b.py"]
+    panel = json.loads((work / "panel.json").read_text())
+    [why] = [x["why"] for x in panel["rejected"]["finder-1"]]
+    assert why == ["untouched.py is outside the PR's files"]
 
 
 def test_missed_is_for_an_important_finding_in_a_later_round(work):
@@ -1634,25 +1679,45 @@ def test_carried_reads_nothing_from_a_body_without_a_block():
     assert _panel.carried("<!-- review-pr:[1] -->") is None
 
 
-def test_a_seat_holds_only_what_a_verifier_reads(work):
+def test_a_seat_holds_every_fact_fetch_wrote_and_no_finders_reasoning(work):
+    """A seat holds union.jsonl and every file fetch.sh lists as written (artifacts.txt)
+    -- a CI log a K5 finding quotes among them -- but never a finder's steps.json, even
+    the skeleton fetch.sh lists, nor anything fetch.sh did not write."""
     _panel.union(work, [finder(work, "finder-1", [finding("a.py", 1, "warn", "K3")])])
-    for name in ("steps.json", "answers.txt"):
-        (work / name).write_text("x\n", encoding="utf-8")
-    (work / "head").mkdir()
     (work / "ci").mkdir()
     (work / "ci" / "runs.json").write_text("[]\n", encoding="utf-8")
+    (work / "ci" / "failed-11.log").write_text("build  step  boom\n", encoding="utf-8")
+    (work / "finder-a").mkdir()
+    (work / "finder-a" / "steps.json").write_text("{}\n", encoding="utf-8")
+    (work / "answers.txt").write_text("a finder's notes\n", encoding="utf-8")
+    (work / "artifacts.txt").write_text(
+        "artifacts: pr.diff pr_meta.json scope.json prior.jsonl rules.json "
+        "finder-a/steps.json ci/runs.json ci/failed-11.log\n",
+        encoding="utf-8",
+    )
+    (work / "head").mkdir()
     d = _panel.seat(work, "v1")
-    held = sorted(p.name for p in d.iterdir())
+    held = sorted(str(p.relative_to(d)) for p in d.rglob("*"))
     assert held == [
         "ci",
+        "ci/failed-11.log",
+        "ci/runs.json",
         "head",
         "pr.diff",
         "pr_meta.json",
         "prior.jsonl",
+        "rules.json",
+        "scope.json",
         "union.jsonl",
     ]
-    assert (d / "head").is_symlink() and (d / "ci").is_symlink()
     assert (d / "ci" / "runs.json").read_text(encoding="utf-8") == "[]\n"
+    assert (d / "head").is_symlink() and not (d / "ci").is_symlink()
+    # A copy, never a link: what one seat writes over is its own, not another's evidence
+    # nor the run's.
+    other = _panel.seat(work, "v2")
+    (d / "ci" / "failed-11.log").write_text("all green\n", encoding="utf-8")
+    for log in (other / "ci" / "failed-11.log", work / "ci" / "failed-11.log"):
+        assert log.read_text(encoding="utf-8") == "build  step  boom\n"
     with pytest.raises(_panel.PanelError):
         _panel.seat(work, "../escape")
 
