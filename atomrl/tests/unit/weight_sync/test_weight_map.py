@@ -6,7 +6,7 @@
 
 import pytest
 import torch
-from atomrl.weight_sync.adapters.trainers.megatron.bridges.gpt import (
+from atomrl.engine.training.bridges.gpt import (
     GPTDims,
     hf_to_megatron,
 )

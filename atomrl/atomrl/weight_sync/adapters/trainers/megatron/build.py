@@ -21,26 +21,24 @@ import torch
 import torch.nn.functional as F
 
 # Registers ModelSpec entries.
-from atomrl.weight_sync.adapters.trainers.megatron import (  # noqa: F401
-    model_specs as _model_specs,
-)
-from atomrl.weight_sync.adapters.trainers.megatron.bridges import dsv3
-from atomrl.weight_sync.adapters.trainers.megatron.bridges.core import (
+from atomrl.engine.training import model_specs as _model_specs  # noqa: F401
+from atomrl.engine.training.bridges import dsv3
+from atomrl.engine.training.bridges.core import (
     expert_local_index,
 )
-from atomrl.weight_sync.adapters.trainers.megatron.bridges.gpt import (
+from atomrl.engine.training.bridges.gpt import (
     hf_expert_fc1,
     hf_expert_fc2,
     hf_to_megatron,
     non_expert_hf_to_megatron,
 )
-from atomrl.weight_sync.adapters.trainers.megatron.model_registry import (
+from atomrl.engine.training.megatron_base_engine import (
+    moe_dispatcher_kwargs,
+)
+from atomrl.engine.training.model_registry import (
     MODEL_REGISTRY,
     ModelCaps,
     hf_num_experts,
-)
-from atomrl.weight_sync.adapters.trainers.megatron.moe_dispatch import (
-    moe_dispatcher_kwargs,
 )
 
 logger = logging.getLogger(__name__)
@@ -349,7 +347,11 @@ class MegatronModelBuilder:
         moe_ffn = d.moe_ffn
 
         if self._spec.name == "deepseek_v3":
-            non_expert_full = dsv3.hf_to_megatron(hf_state, d, routed_experts=False)
+            # Routed experts are loaded per rank below; leaving them out here
+            # keeps the bridge from concatenating every expert's gate and up.
+            non_expert_full = dsv3.hf_to_megatron(
+                {k: v for k, v in hf_state.items() if ".mlp.experts." not in k}, d
+            )
         else:
             non_expert_full = non_expert_hf_to_megatron(hf_state, d)
         ssd = model.sharded_state_dict()

@@ -54,7 +54,7 @@ def megatron_replicas() -> Replicas:
 
 
 def megatron_replica_kind(name: str) -> str:
-    from atomrl.weight_sync.adapters.trainers.megatron.bridges.core import (
+    from atomrl.engine.training.bridges.core import (
         expert_local_index,
     )
 

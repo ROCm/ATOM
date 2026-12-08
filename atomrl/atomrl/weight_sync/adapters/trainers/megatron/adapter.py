@@ -75,7 +75,7 @@ class MegatronProbeSide:
         )
 
     def load_hf(self, model_dir: str) -> None:
-        from atomrl.weight_sync.adapters.trainers.megatron.bridges.core import (
+        from atomrl.engine.training.bridges.core import (
             load_hf_safetensors,
         )
         from atomrl.weight_sync.adapters.trainers.megatron.build import (
