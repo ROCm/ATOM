@@ -683,3 +683,157 @@ def test_warm_runs_every_served_row_count_once_per_device(monkeypatch, m):
     assert rows == list(range(1, 129))  # every tier, 121-128 included
     qc.warm(w, None)
     assert len(rows) == 128
+
+
+# ---- the preshuffled activation from the input AR (`takes_shuffled_input`) ----
+
+
+def _shuffled_layer(m, monkeypatch, *, served=True, capturing=True, chain_rows=True):
+    layer = _layer(m)
+    layer.qkv_chain_shuffled_input = served
+    layer._chain_one_launch = lambda rows: 1 <= rows <= 64
+    layer._takes_chain = lambda rows: chain_rows
+    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: capturing)
+    return layer
+
+
+@pytest.mark.parametrize(
+    "kw, rows, want",
+    [
+        ({}, 64, True),
+        ({}, 65, False),  # the split tier reads the row-major activation only
+        ({"served": False}, 8, False),  # aiter does not write it in the AR launch
+        ({"capturing": False}, 8, False),  # eager: a separate relayout, slower
+        ({"chain_rows": False}, 8, False),  # the step does not take the chain
+    ],
+)
+def test_takes_shuffled_input_only_on_a_captured_one_launch_chain_step(
+    monkeypatch, m, kw, rows, want
+):
+    layer = _shuffled_layer(m, monkeypatch, **kw)
+    assert layer.takes_shuffled_input(rows) is want
+
+
+def test_takes_shuffled_input_is_off_without_the_chain_or_while_compiling(
+    monkeypatch, m
+):
+    layer = _shuffled_layer(m, monkeypatch)
+    layer.qkv_chain = False
+    assert not layer.takes_shuffled_input(8)
+    layer.qkv_chain = True
+    monkeypatch.setattr(torch.compiler, "is_compiling", lambda: True)
+    assert not layer.takes_shuffled_input(8)
+
+
+def test_qkv_front_parks_a_shuffled_input_with_its_layout_and_true_rows(m):
+    """The shuffled operand carries padding rows: the qkv placeholder has the
+    step's rows, and the parked codes say their layout."""
+    layer = _layer(m)
+    layer._takes_chain = lambda rows: pytest.fail("decided before the AR")
+    codes, scales = torch.zeros(16, 8), torch.zeros(32, 1)
+    out = layer.qkv_front(codes, scales, rows=5, layout="shuffled")
+    assert out.shape == (5, 16) and layer.qkv_proj.calls == []
+    (parked,) = layer.attn.impl.parked
+    assert parked.codes is codes and parked.scales is scales
+    assert parked.layout == "shuffled"
+
+
+def test_forward_sends_a_shuffled_input_to_the_chain_front(m):
+    layer = _layer(m)
+    layer.project_qkv = lambda *a, **k: pytest.fail("the linear cannot read it")
+    seen = []
+    layer.qkv_front = lambda x, s, rows, layout: seen.append((rows, layout)) or (
+        torch.ones((rows, 16))
+    )
+    layer.attn = lambda q, k, v, positions, qkv: q
+    layer.o_proj = lambda x: x
+    layer.forward(torch.zeros(3), torch.zeros(16, 8), torch.ones(32, 1), "shuffled")
+    assert seen == [(3, "shuffled")]
+
+
+def test_rope_cache_chain_passes_a_shuffled_layout_and_its_padded_codes(monkeypatch, m):
+    impl = _chain_impl(m)
+    calls = []
+    monkeypatch.setattr(
+        m.qkv_chain, "qkv_chain_insert", lambda *a, **k: calls.append((a, k))
+    )
+    monkeypatch.setattr(m.model, "_minimax_m3_cos_sin_cache", lambda rope, t: "cs")
+    k_cache = torch.zeros(2, 2 * 128 * 72, dtype=torch.uint8)
+    fctx = SimpleNamespace(
+        kv_cache_data={"layer_0": SimpleNamespace(k_cache=k_cache, v_cache=k_cache)},
+        attn_metadata=SimpleNamespace(
+            sparse_attention_metadata=SimpleNamespace(slot_mapping=torch.arange(3))
+        ),
+    )
+    codes = m.sparse_attn.QkvChainCodes(
+        torch.zeros(16, 8, dtype=torch.uint8), "s", "w", "ws", "shuffled"
+    )
+    q = torch.zeros(3, 8)
+    impl.rope_cache_chain(q, q, q, codes, "pos", fctx)
+    ((args, kw),) = calls
+    assert args[4] == 3 and kw["activation_layout"] == "shuffled"
+
+
+def test_rope_cache_chain_passes_no_layout_for_row_codes(monkeypatch, m):
+    """An aiter without ``activation_layout`` still serves the row layout."""
+    impl = _chain_impl(m)
+    calls = []
+    monkeypatch.setattr(
+        m.qkv_chain, "qkv_chain_insert", lambda *a, **k: calls.append(k)
+    )
+    monkeypatch.setattr(m.model, "_minimax_m3_cos_sin_cache", lambda rope, t: "cs")
+    k_cache = torch.zeros(2, 2 * 128 * 72, dtype=torch.uint8)
+    fctx = SimpleNamespace(
+        kv_cache_data={"layer_0": SimpleNamespace(k_cache=k_cache, v_cache=k_cache)},
+        attn_metadata=SimpleNamespace(
+            sparse_attention_metadata=SimpleNamespace(slot_mapping=torch.arange(3))
+        ),
+    )
+    codes = m.sparse_attn.QkvChainCodes(
+        torch.zeros(3, 8, dtype=torch.uint8), "s", "w", "ws"
+    )
+    q = torch.zeros(3, 8)
+    impl.rope_cache_chain(q, q, q, codes, "pos", fctx)
+    assert "activation_layout" not in calls[0]
+
+
+@pytest.mark.parametrize("shuffle", [False, True])
+def test_the_decoder_layer_asks_its_input_ar_for_the_shuffled_activation(
+    monkeypatch, m, shuffle
+):
+    layer = object.__new__(m.model.MiniMaxM3DecoderLayer)
+    torch.nn.Module.__init__(layer)
+    got, ar = {}, {}
+
+    def attn(**kw):
+        got.update(kw)
+        return kw["hidden_states"]
+
+    layer.self_attn = attn
+    attn.qkv_proj = None
+    attn.qkv_chain = True
+    attn.takes_shuffled_input = lambda rows: shuffle
+    layer.tp1 = False
+    layer.is_moe_layer = True
+    layer.prev_tp_small_block = None
+    layer.input_reduced = False
+    layer.block_sparse_moe = lambda h: h
+    layer.input_layernorm = "in_norm"
+    layer.post_attention_layernorm = None
+    layer.input_ar_mxfp8, layer.post_attention_ar_mxfp8 = True, False
+    monkeypatch.setattr(m.model, "_linear_consumes_per_token_fp8", lambda lin: False)
+
+    def fused_quant(h, r, norm, qt, qd, reduced=False, **kw):
+        ar.update(kw)
+        return h, "scale", r
+
+    monkeypatch.setattr(m.model, "fused_allreduce_gemma_rms_norm_quant", fused_quant)
+    monkeypatch.setattr(
+        m.model, "fused_allreduce_gemma_rms_norm", lambda h, r, norm: (h, r)
+    )
+    layer.forward(torch.zeros(2), torch.zeros(2, 4), torch.zeros(2, 4))
+    if shuffle:
+        assert ar == {"shuffle": True}
+        assert got["hidden_states_layout"] == "shuffled"
+    else:
+        assert ar == {} and "hidden_states_layout" not in got

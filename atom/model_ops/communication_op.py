@@ -104,6 +104,7 @@ def tensor_model_parallel_fused_allreduce_rmsnorm_quant(
     transpose_scale: bool = False,
     gemma_norm: bool = False,
     quant_dtype: torch.dtype | None = None,
+    shuffle: bool = False,
 ):
     """aiter's fused TP all_reduce + residual add + RMSNorm + quant, ``(out,
     residual_out, scale)``, plus the bf16 normed activation if ``emit_bf16``.
@@ -114,7 +115,9 @@ def tensor_model_parallel_fused_allreduce_rmsnorm_quant(
     when set, so an aiter without the argument still takes the other quants.
     Routed like ``tensor_model_parallel_fused_allreduce_rmsnorm`` for the FP8
     quants a split step runs unfused, ``"per_token"`` and ``"per_group"`` with
-    no ``quant_dtype``; anything else keeps the fused kernel."""
+    no ``quant_dtype``; anything else keeps the fused kernel. ``shuffle``
+    (MXFP8): the values and scales in the preshuffled GEMM operand layout,
+    passed on only when set, as ``quant_dtype``."""
     from aiter.dist.parallel_state import get_tp_group
 
     if (
@@ -144,6 +147,8 @@ def tensor_model_parallel_fused_allreduce_rmsnorm_quant(
     )
 
     dtype_kw = {} if quant_dtype is None else {"quant_dtype": quant_dtype}
+    if shuffle:
+        dtype_kw["shuffle"] = True
     return fused(
         x,
         residual,

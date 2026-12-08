@@ -1041,6 +1041,7 @@ class MiniMaxM3SparseAttention(nn.Module):
         self._qkv_linear = self.qkv_proj.__call__
         # the input AR + RMSNorm can write the chain's activation preshuffled (aiter opt-in)
         self.qkv_chain_shuffled_input = fused_ar_mxfp8_shuffled_served()
+        self._chain_one_launch = qkv_chain.one_launch_rows
         self.qkv_chain = True
         self.project_qkv = self.qkv_front
 
@@ -1065,8 +1066,11 @@ class MiniMaxM3SparseAttention(nn.Module):
         return (
             self.qkv_chain
             and self.qkv_chain_shuffled_input
-            and m <= 64
+            and self._chain_one_launch(m)
             and not torch.compiler.is_compiling()
+            # aiter serves the shuffled output in the AR launch only inside a graph
+            # capture; an eager step would pay a separate relayout
+            and torch.cuda.is_current_stream_capturing()
             and self._takes_chain(m)
         )
 
@@ -1405,7 +1409,8 @@ class MiniMaxM3DecoderLayer(nn.Module):
                     self.input_layernorm,
                     *input_ar_quant,
                     reduced=self.input_reduced,
-                    shuffle=shuffle,
+                    # only when set: the helper's other callers (and fakes) take no shuffle
+                    **({"shuffle": True} if shuffle else {}),
                 )
             )
             if shuffle:

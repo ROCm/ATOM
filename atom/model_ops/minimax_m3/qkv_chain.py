@@ -44,6 +44,7 @@ __all__ = [
     "chain_weight_scale",
     "layer_ok",
     "linear_ok",
+    "one_launch_rows",
     "qkv_chain_insert",
     "quant_activation",
     "takes_chain",
@@ -84,6 +85,12 @@ def linear_ok(linear) -> bool:
         and not linear.runs_bf16
         and linear.bias is None
     )
+
+
+def one_launch_rows(m: int) -> bool:
+    """``m`` rows run aiter's one-launch tier, the one that also reads the
+    preshuffled activation (``activation_layout="shuffled"``)."""
+    return COOP_ROWS[0] <= m <= COOP_ROWS[1]
 
 
 def takes_chain(m: int) -> bool:
