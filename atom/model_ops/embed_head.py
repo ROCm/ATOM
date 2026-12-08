@@ -270,8 +270,8 @@ class ParallelLMHead(VocabParallelEmbedding):
         # A DWDP engine steps alone: no peer would run the vocab exchange.
         self.dp_shards_vocab = (
             not is_plugin_mode()
-            and dp_lockstep(get_current_atom_config())
             and dp_shards_vocab(self.tp_size, self.num_embeddings)
+            and dp_lockstep(get_current_atom_config())
         )
 
     def forward(self, x: torch.Tensor):

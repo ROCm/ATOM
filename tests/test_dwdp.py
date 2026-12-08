@@ -40,9 +40,15 @@ def modules():
 
 
 def _pc(dp=4, local=None):
+    # `ParallelConfig.__post_init__` resolves an unset local size to the DP size.
     return types.SimpleNamespace(
-        data_parallel_size=dp, data_parallel_size_local=local, data_parallel_rank=0
+        data_parallel_size=dp,
+        data_parallel_size_local=dp if local is None else local,
+        data_parallel_rank=0,
     )
+
+
+_PRODUCER = {"kv_connector": "mooncake", "kv_role": "kv_producer"}
 
 
 def _dwdp(**overrides):
@@ -51,7 +57,8 @@ def _dwdp(**overrides):
         enforce_eager=True,
         tensor_parallel_size=1,
         parallel_config=_pc(),
-        kv_transfer_config=None,
+        kv_transfer_config=_PRODUCER,
+        max_num_batched_tokens=65536,
     )
     values.update(overrides)
     return atom_config_double(**values)
@@ -67,12 +74,30 @@ def test_forward_dp_size(dp, dwdp, size, lockstep):
     assert dp_lockstep(config) is lockstep
 
 
-_PRODUCER = {"kv_connector": "mooncake", "kv_role": "kv_producer"}
-
-
-def test_pure_dp_tp1_is_accepted():
+def test_a_pure_dp_tp1_prefill_instance_is_accepted():
     Config._init_dwdp(_dwdp())
-    Config._init_dwdp(_dwdp(kv_transfer_config=_PRODUCER))
+
+
+def test_aggregated_serving_needs_its_opt_in(monkeypatch):
+    """Aggregated, every decode step pulls every peer's experts."""
+    with pytest.raises(ValueError, match="ATOM_DWDP_AGGREGATED"):
+        Config._init_dwdp(_dwdp(kv_transfer_config=None))
+    monkeypatch.setenv("ATOM_DWDP_AGGREGATED", "1")
+    Config._init_dwdp(_dwdp(kv_transfer_config=None))
+
+
+@pytest.mark.parametrize("env", ["ATOM_USE_TRITON_MOE", "ATOM_USE_TRITON_MOE_A4W4"])
+def test_triton_moe_layouts_are_refused(monkeypatch, env):
+    """They read prepared expert layouts the staged table does not replace."""
+    monkeypatch.setenv(env, "1")
+    with pytest.raises(ValueError, match="ATOM_USE_TRITON_MOE"):
+        Config._init_dwdp(_dwdp())
+
+
+def test_a_small_token_budget_is_flagged(caplog):
+    with caplog.at_level("WARNING", logger="atom"):
+        Config._init_dwdp(_dwdp(max_num_batched_tokens=16384))
+    assert "--max-num-batched-tokens 16384" in caplog.text
 
 
 def test_a_producer_may_carry_a_dspark_drafter():
@@ -96,7 +121,10 @@ def test_a_producer_may_carry_a_dspark_drafter():
         ({"prefill_context_parallel_size": 2}, "PCP"),
         ({"decode_context_parallel_size": 2}, "DCP"),
         ({"sequence_parallel_size": 2}, "SP"),
-        ({"speculative_config": object()}, "speculative"),
+        (
+            {"speculative_config": types.SimpleNamespace(use_dspark=lambda: False)},
+            "speculative",
+        ),
         (
             {
                 "speculative_config": types.SimpleNamespace(use_dspark=lambda: True),
@@ -188,12 +216,15 @@ def test_a_dp_sharded_argmax_head_is_refused(monkeypatch):
 
 @pytest.mark.parametrize("preset,value", [(None, "0"), ("1", "1")])
 def test_peer_pulls_use_rocr_engine_round_robin(monkeypatch, preset, value):
-    """Set before the engines start; an explicit setting wins."""
+    """Set before the engines start; an explicit setting wins. Validation
+    alone leaves the environment as it was."""
     # setenv first so the variable is restored after the test either way
     monkeypatch.setenv("HSA_ENABLE_SDMA_RECOMMENDED_ENG", preset or "")
     if preset is None:
         monkeypatch.delenv("HSA_ENABLE_SDMA_RECOMMENDED_ENG")
     Config._init_dwdp(_dwdp())
+    assert os.environ.get("HSA_ENABLE_SDMA_RECOMMENDED_ENG") == preset
+    Config.dwdp_engine_env()
     assert os.environ["HSA_ENABLE_SDMA_RECOMMENDED_ENG"] == value
 
 
@@ -211,17 +242,24 @@ def test_a_dwdp_engine_reads_sampled_ids_back_each_step(dwdp, deferred):
 @pytest.mark.parametrize("legacy", [False, True])
 def test_prepare_config_validates_the_final_topology(monkeypatch, modules, legacy):
     """The legacy DP kwargs land after `Config.__init__`: validating there
-    would see one engine and refuse every legacy DWDP launch."""
+    would see one engine and refuse every legacy DWDP launch. The real
+    `ParallelConfig` resolved its local size from DP 1 by then."""
+    from atom.config import ParallelConfig
+
     le = modules[1]
     checked = []
+    monkeypatch.setenv("HSA_ENABLE_SDMA_RECOMMENDED_ENG", "0")
 
     class _Config(Config):
         def __new__(cls, model, **kwargs):
-            pc = kwargs.get("parallel_config", _pc(dp=1))
+            pc = kwargs.get("parallel_config", ParallelConfig())
             double = _dwdp(parallel_config=pc, stop_token_ids=[])
-            double._init_dwdp = lambda: checked.append(
-                double.parallel_config.data_parallel_size
-            )
+
+            def validate():
+                checked.append(double.parallel_config.data_parallel_size)
+                Config._init_dwdp(double)
+
+            double._init_dwdp = validate
             return double
 
     monkeypatch.setattr(le, "Config", _Config)
@@ -230,7 +268,7 @@ def test_prepare_config_validates_the_final_topology(monkeypatch, modules, legac
     if legacy:
         kwargs["data_parallel_size"] = 4
     else:
-        kwargs["parallel_config"] = _pc(dp=4)
+        kwargs["parallel_config"] = ParallelConfig(data_parallel_size=4)
     le.prepare_config("m", tokenizer, **kwargs)
     assert checked == [4]
 
@@ -321,3 +359,160 @@ def test_the_staging_slot_is_the_whole_table_in_global_order(world):
     assert covered == list(range(129))
     assert rows[-1][0] == -1
     assert [src for src, _, _ in rows[:-1]] == list(range(world))
+
+
+def _replay(schedule, layers):
+    """Run `layers` in order; per run, (slot, loads issued before, load after)."""
+    out = []
+    for i in layers:
+        s, loads = schedule.before(i)
+        out.append((s, loads, schedule.after(i, s)))
+    return out
+
+
+def test_steady_forwards_never_load_on_the_critical_path():
+    """After the first forward's first run, every layer was loaded by an
+    earlier run: the run itself issues nothing for its own slot."""
+    from atom.model_ops.fused_moe.dwdp import SlotSchedule
+
+    n = 5
+    trace = _replay(SlotSchedule(n), list(range(n)) * 3)
+    assert trace[0][1] == [(0, 0), (1, 1)]  # cold start loads both slots
+    for k, (s, loads, after) in enumerate(trace):
+        i = k % n
+        assert s == k % 2
+        if k:
+            assert loads == []
+        # the slot just freed takes the layer two runs on, next forward included
+        assert after == ((i + 2) % n, s)
+
+
+def test_a_forward_cut_short_loads_in_place():
+    """A forward that stops after layer 1 leaves the slots holding 2 and 3;
+    the next forward's layer 0 must load there and then, not run stale."""
+    from atom.model_ops.fused_moe.dwdp import SlotSchedule
+
+    schedule = SlotSchedule(5)
+    _replay(schedule, [0, 1])
+    s, loads, _ = _replay(schedule, [0])[0]
+    assert (s, loads) == (0, [(0, 0), (1, 1)])
+
+
+def test_a_drafter_built_after_the_target_is_not_staged(monkeypatch):
+    """A producer's drafter never runs its MoE: staging its layers would make
+    the next forward's first layer load on the critical path."""
+    from atom.model_ops.fused_moe import dwdp
+
+    monkeypatch.setattr(dwdp, "_LAYERS", [])
+    monkeypatch.setattr(dwdp, "_SEALED", False)
+    target, draft = object(), object()
+    dwdp.register_dwdp_layer(target)
+    dwdp.seal_dwdp_layers()
+    dwdp.register_dwdp_layer(draft)
+    assert dwdp._LAYERS == [target]
+
+
+def test_the_dwdp_moe_config_shards_as_ep_without_exchanging_tokens(monkeypatch):
+    pytest.importorskip("aiter")
+    from atom.model_ops import moe
+
+    monkeypatch.setattr(
+        moe, "get_dp_group", lambda: types.SimpleNamespace(rank_in_group=2)
+    )
+    config = atom_config_double(enable_dwdp=True, parallel_config=_pc(4))
+    pc = moe.FusedMoEParallelConfig.make(1, 4, config)
+    assert (pc.dwdp, pc.use_ep, pc.ep_size, pc.ep_rank, pc.tp_size) == (
+        True,
+        True,
+        4,
+        2,
+        1,
+    )
+    assert pc.exchanges_tokens is False
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a GPU")
+def test_a_run_sees_the_whole_table_and_no_ep_map():
+    """Same-device tensors stand in for the peers' IPC slices: the expert pass
+    sees every rank's slice in global order plus the shared tail, with no EP
+    mask or map, and the layer gets its own tensors back afterwards."""
+    from atom.model_ops.fused_moe import dwdp
+
+    world, per, shared, rank, rows = 4, 2, 1, 1, 3
+    full = torch.arange(world * per + shared, device="cuda").repeat_interleave(rows)
+    full = full.view(-1, 1).float()
+    local = torch.cat(
+        [full[rank * per * rows : (rank + 1) * per * rows], full[world * per * rows :]]
+    )
+
+    class Layer(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.w13_weight = torch.nn.Parameter(local.clone(), requires_grad=False)
+            self.register_buffer("expert_mask", torch.ones(1))
+            self.register_buffer("expert_map", torch.zeros(1))
+
+    layer = Layer()
+    rt = object.__new__(dwdp.DWDPRuntime)
+    rt.layers, rt.rank, rt.world, rt.device = [layer], rank, world, full.device
+    rt.per_rank, rt.local_experts, rt.shared = per, per + shared, shared
+    rt.names = ["w13_weight"]
+    rt.rows = dwdp.table_rows(per, world, shared)
+    layer._dwdp_index = 0
+    rt.peers = {
+        p: [[full[p * per * rows : (p + 1) * per * rows]]]
+        for p in range(world)
+        if p != rank
+    }
+    rt.slots = [
+        {"w13_weight": torch.nn.Parameter(torch.empty_like(full), requires_grad=False)}
+        for _ in range(2)
+    ]
+    rt.order = [p for p in range(world) if p != rank]
+    rt.streams = {p: torch.cuda.Stream() for p in rt.order}
+    rt.ready = [{p: torch.cuda.Event() for p in rt.order} for _ in range(2)]
+    rt.consumed = [torch.cuda.Event() for _ in range(2)]
+    rt.schedule = dwdp.SlotSchedule(1)
+    rt.stats, rt.waits = False, []
+
+    seen = {}
+
+    def expert_pass():
+        seen["table"] = layer.w13_weight.clone()
+        seen["mask"], seen["map"] = layer.expert_mask, layer.expert_map
+        return 0
+
+    for _ in range(3):
+        rt.run(layer, expert_pass)
+        torch.cuda.synchronize()
+        assert torch.equal(seen["table"], full)
+        assert seen["mask"] is None and seen["map"] is None
+    assert torch.equal(layer.w13_weight, local)
+    assert layer.expert_mask is not None and layer.expert_map is not None
+
+
+def test_static_input_scales_become_the_max_over_all_ranks(monkeypatch):
+    """Each EP slice's scale is the max over its own experts; the staged
+    table runs every expert on one scale, so all ranks take the max of all."""
+    from atom.model_ops.fused_moe import dwdp
+
+    def layer(w13, w2):
+        return types.SimpleNamespace(
+            w13_input_scale=torch.nn.Parameter(torch.tensor(w13), requires_grad=False),
+            w2_input_scale=torch.nn.Parameter(torch.tensor(w2), requires_grad=False),
+        )
+
+    mine = [layer(1.0, 4.0), layer(2.0, 0.5)]
+    peer = [[3.0, 2.0], [1.0, 6.0]]
+
+    def gather(out, local, group=None):
+        out[0], out[1] = local, peer
+
+    monkeypatch.setattr(torch.distributed, "all_gather_object", gather)
+    rt = object.__new__(dwdp.DWDPRuntime)
+    rt.layers, rt.world = mine, 2
+    rt._share_input_scales(group=None)
+    assert [(float(x.w13_input_scale), float(x.w2_input_scale)) for x in mine] == [
+        (3.0, 4.0),
+        (2.0, 6.0),
+    ]

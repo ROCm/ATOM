@@ -1635,6 +1635,12 @@ class Mxfp4MoEMethod(FusedMoEMethodBase):
             self.use_triton = False
             self.use_triton_decode = False
             self.use_triton_ep = False
+        # DWDP swaps only the expert tensors for a staged whole table: the
+        # Triton paths read their own prepared layouts and an EP expert map.
+        if self.moe.moe_parallel_config.dwdp:
+            self.use_triton = False
+            self.use_triton_decode = False
+            self.use_triton_ep = False
 
         # AITER_FLYDSL_USE_HERD: aiter's gfx1250 HERD drop, TP only (no expert_mask).
         self.use_flydsl_herd = (

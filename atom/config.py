@@ -2340,6 +2340,12 @@ def _aiter_has_tp_small_moe() -> bool:
     return all(hasattr(MegaMoeTP, name) for name in entries)
 
 
+# Below this per-forward token budget a DWDP forward cannot hide the pull of
+# the peers' experts (12-08, M3.1-Flash on MI355X: 32K prompts at MNBT 32K left
+# 0.36 s of waiting per forward, MNBT 64K under 25 ms).
+DWDP_MIN_BATCHED_TOKENS = 65536
+
+
 @dataclass
 class Config:
     model: str
@@ -2788,8 +2794,9 @@ class Config:
 
     def _init_dwdp(self) -> None:
         """Validate DWDP: pure-DP engines (TP 1, no DP attention, no EP) that
-        each run a whole forward alone, single node, prefill or aggregated.
-        Called from `prepare_config`, once the DP topology is final."""
+        each run a whole forward alone on one node, as a P/D prefill instance
+        (aggregated only with ATOM_DWDP_AGGREGATED). Called from
+        `prepare_config`, once the DP topology is final."""
         from atom.kv_transfer.disaggregation.pd_producer import (
             disaggregated_kv_role,
         )
@@ -2798,12 +2805,11 @@ class Config:
         dp = pc.data_parallel_size
         local = pc.data_parallel_size_local
         spec = self.speculative_config
+        role = disaggregated_kv_role(self)
         # A P/D producer's DSpark drafter only writes the draft's context KV
         # for the consumer: it never proposes, so it issues no DP collective.
         dspark_producer = (
-            spec is not None
-            and disaggregated_kv_role(self) == "kv_producer"
-            and spec.use_dspark()
+            spec is not None and role == "kv_producer" and spec.use_dspark()
         )
         checks = (
             (dp < 2, f"--data-parallel-size {dp}: DWDP needs at least 2 engines"),
@@ -2831,13 +2837,21 @@ class Config:
             (self.moe_backend == "mega", "--moe-backend mega is not supported"),
             (self.enable_mixed_prefill_decode, "mixed prefill/decode is not supported"),
             (
-                local is not None and local != dp,
+                local != dp,
                 "DWDP runs on one node: --data-parallel-size-local must equal "
                 "--data-parallel-size",
             ),
+            (role == "kv_consumer", "a P/D decode instance cannot run DWDP"),
             (
-                disaggregated_kv_role(self) == "kv_consumer",
-                "a P/D decode instance cannot run DWDP",
+                role != "kv_producer" and not envs.ATOM_DWDP_AGGREGATED,
+                "DWDP serves P/D prefill (kv_role kv_producer): aggregated, "
+                "every decode step pulls every peer's experts; set "
+                "ATOM_DWDP_AGGREGATED=1 to run it anyway",
+            ),
+            (
+                envs.ATOM_USE_TRITON_MOE or envs.ATOM_USE_TRITON_MOE_A4W4,
+                "ATOM_USE_TRITON_MOE / ATOM_USE_TRITON_MOE_A4W4 read their own "
+                "expert layouts, which the staged expert table does not replace",
             ),
             (self.enable_rapidserve, "RapidServe is not supported"),
             (self.dp_logical_size > 0, "simulated DP is not supported"),
@@ -2871,10 +2885,22 @@ class Config:
                 "--enable-dwdp: ATOM_DP_DISPATCH_DEPTH paces dispatch for "
                 "lockstep DP engines; it has no use here."
             )
-        # Before the engines start: with the driver's per-pair recommended
-        # SDMA engine, a GPU pulling from several peers can put two of them
-        # on one engine; ROCr's own round-robin spreads them. Only GPU-to-GPU
-        # copies are affected.
+        if self.max_num_batched_tokens < DWDP_MIN_BATCHED_TOKENS:
+            logger.warning(
+                "--enable-dwdp: --max-num-batched-tokens %d; every forward pulls "
+                "every peer's experts once, which a forward of fewer than about "
+                "%d tokens does not hide.",
+                self.max_num_batched_tokens,
+                DWDP_MIN_BATCHED_TOKENS,
+            )
+
+    @staticmethod
+    def dwdp_engine_env() -> None:
+        """Process environment the DWDP engines must start with: set in the
+        launching process before they spawn. With the driver's per-pair
+        recommended SDMA engine, a GPU pulling from several peers can put two
+        of them on one engine; ROCr's own round-robin spreads them. Only
+        GPU-to-GPU copies are affected."""
         if os.environ.setdefault("HSA_ENABLE_SDMA_RECOMMENDED_ENG", "0") != "0":
             logger.warning(
                 "--enable-dwdp: HSA_ENABLE_SDMA_RECOMMENDED_ENG is set; expert "

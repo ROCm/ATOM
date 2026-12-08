@@ -353,6 +353,15 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # request on that immutable cache owner. Existing sessions never spill;
     # child correlation ids are independently load-placed rather than
     # inheriting their parent's owner.
+    # --enable-dwdp: after mapping the peers' expert slices, stage every layer
+    # once and check each block against its owner's (byte sums) before serving.
+    "ATOM_DWDP_VERIFY": lambda: os.getenv("ATOM_DWDP_VERIFY", "0") == "1",
+    # --enable-dwdp: time the compute stream's waits on the expert copies and
+    # log them every 50 forwards (two events per MoE layer run).
+    "ATOM_DWDP_STATS": lambda: os.getenv("ATOM_DWDP_STATS", "0") == "1",
+    # --enable-dwdp without a P/D kv_producer role: aggregated serving, where
+    # every decode step pulls every peer's experts. Off: DWDP is for prefill.
+    "ATOM_DWDP_AGGREGATED": lambda: os.getenv("ATOM_DWDP_AGGREGATED", "0") == "1",
     "ATOM_DP_SESSION_AFFINITY": lambda: (
         os.getenv("ATOM_DP_SESSION_AFFINITY", "0").lower() in {"1", "true", "yes", "on"}
     ),

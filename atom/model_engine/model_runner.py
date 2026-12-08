@@ -1022,6 +1022,11 @@ class ModelRunner:
         )
 
         self.model = get_model(config, self.device, self._build_and_load_model)
+        if config.enable_dwdp:
+            # The target's MoE layers are all built; a drafter's are not staged.
+            from atom.model_ops.fused_moe.dwdp import seal_dwdp_layers
+
+            seal_dwdp_layers()
         # After weight processing, before warmup and capture. Here rather than in
         # the loader so a runner that builds its model differently still sets it.
         from atom.model_ops.fused_moe.sp_mega_moe import initialize_sp_mega_moe
@@ -1565,7 +1570,8 @@ class ModelRunner:
         torch.cuda.empty_cache()
         torch.cuda.reset_peak_memory_stats()
         max_model_len = self.config.max_model_len
-        dp_size = get_dp_group().world_size
+        # Engines that step together; a DWDP engine profiles alone.
+        dp_size = forward_dp_size(self.config)
         warmup_max_tokens = self.warmup_max_tokens()
 
         num_seqs = min(warmup_max_tokens // max_model_len, self.config.max_num_seqs)

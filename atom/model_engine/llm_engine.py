@@ -65,6 +65,10 @@ def prepare_config(model, tokenizer=None, **kwargs):
     # multi-node topology back to a single local rank.
     if "parallel_config" not in config_kwargs:
         config.parallel_config.data_parallel_size = data_parallel_size
+        if config.enable_dwdp:
+            # `ParallelConfig` resolved the local size from the default DP of
+            # 1; DWDP runs every engine on this node.
+            config.parallel_config.data_parallel_size_local = data_parallel_size
         if data_parallel_master_port is not None:
             config.parallel_config.data_parallel_master_port = data_parallel_master_port
     # Config validated SP before the legacy DP kwargs above landed.
@@ -76,6 +80,7 @@ def prepare_config(model, tokenizer=None, **kwargs):
     # After the legacy DP kwargs: DWDP's checks read the final DP topology.
     if config.enable_dwdp:
         config._init_dwdp()
+        Config.dwdp_engine_env()
     # PCP and DP-attention together are unverified. The refusal's original
     # cause, a DP all-gather of the hash-routing input ids sized for the
     # un-split token count, is gone: the MoE now routes before its DP

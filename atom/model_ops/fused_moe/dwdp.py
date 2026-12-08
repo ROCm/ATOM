@@ -12,17 +12,18 @@ in global order -- the peers' slices, its own slice and its fused shared
 expert -- which the copy streams filled while the layers before it ran
 (`dwdp_experts`): two slots, the copies of the layer two runs on issued once a
 layer lets go of its slot, one stream per peer so the copies land on all the
-links at once. The pass is then the unsharded expert pass, with no mask: an
-EP mask over a partial table does not map ids the same way on every aiter
-MoE path.
+links at once. The pass is then the unsharded expert pass, with no mask and no
+expert map: an EP mask over a partial table does not map ids the same way on
+every aiter MoE path.
 """
 
 from __future__ import annotations
 
 import logging
-import os
 
 import torch
+
+from atom.utils import envs
 
 logger = logging.getLogger("atom")
 
@@ -35,18 +36,31 @@ EXPERT_TENSORS = (
     "w13_bias",
     "w2_bias",
 )
+# Static per-tensor activation scales: each EP slice holds the max over its own
+# experts, and the whole table runs on one, so every rank takes the max of all.
+INPUT_SCALES = ("w13_input_scale", "w2_input_scale")
 SLOTS = 2
-# Forwards between two lines of the prefetch-stall log.
+# Forwards between two lines of the prefetch-stall log (ATOM_DWDP_STATS).
 STATS_EVERY = 50
 
 _RUNTIME: DWDPRuntime | None = None
-# The DWDP MoE layers in construction order, which is the order they run in:
-# a model wrapper (mono, SP) need not expose them through `modules()`.
+# The target model's DWDP MoE layers in construction order, which is the order
+# they run in: a model wrapper (mono, SP) need not expose them through
+# `modules()`. Sealed once the target is built: a drafter built after it never
+# runs its MoE on a producer, and would break the cross-forward prefetch.
 _LAYERS: list = []
+_SEALED = False
 
 
 def register_dwdp_layer(layer) -> None:
-    _LAYERS.append(layer)
+    if not _SEALED:
+        _LAYERS.append(layer)
+
+
+def seal_dwdp_layers() -> None:
+    """The target model is built: later MoE layers (a drafter's) are not staged."""
+    global _SEALED
+    _SEALED = True
 
 
 def _open_here(rebuild, args, device: torch.device) -> torch.Tensor:
@@ -54,10 +68,16 @@ def _open_here(rebuild, args, device: torch.device) -> torch.Tensor:
     import inspect
 
     names = list(inspect.signature(rebuild).parameters)
+    if "storage_device" not in names:
+        raise RuntimeError(
+            "--enable-dwdp: torch's CUDA IPC rebuild takes no storage_device "
+            f"(parameters {names}); peer slices cannot be mapped on this GPU"
+        )
     args = list(args)
     args[names.index("storage_device")] = device.index
     t = rebuild(*args)
-    assert t.device == device, f"DWDP peer slice opened on {t.device}"
+    if t.device != device:
+        raise RuntimeError(f"DWDP peer slice opened on {t.device}, not {device}")
     return t
 
 
@@ -71,6 +91,43 @@ def table_rows(per_rank: int, world: int, shared: int) -> list[tuple[int, int, i
     return rows
 
 
+class SlotSchedule:
+    """Which layer each staging slot holds, by run count rather than layer
+    index: layer i's run frees its slot for the layer `SLOTS` runs on, so the
+    next forward's first layers load while this one's last run. A run that
+    finds its slot holding another layer (a forward cut short) loads it there
+    and then."""
+
+    def __init__(self, n_layers: int, slots: int = SLOTS) -> None:
+        self.n_layers, self.slots = n_layers, slots
+        # The layer each slot holds or is loading, and the runs so far.
+        self.pending: list[int | None] = [None] * slots
+        self.runs = 0
+
+    def claim(self, layer: int, slot: int) -> bool:
+        """Whether `slot` must be (re)filled with `layer`, recording it."""
+        if self.pending[slot] == layer:
+            return False
+        self.pending[slot] = layer
+        return True
+
+    def before(self, i: int) -> tuple[int, list[tuple[int, int]]]:
+        """The slot run `i` uses, and the (layer, slot) loads to issue first:
+        its own, then the next layer's into the other slot."""
+        s = self.runs % self.slots
+        loads = [((i + k) % self.n_layers, (s + k) % self.slots) for k in range(2)]
+        return s, [(j, t) for j, t in loads if self.claim(j, t)]
+
+    def after(self, i: int, s: int) -> tuple[int, int] | None:
+        """The load slot `s` takes once run `i` let go of it, if any."""
+        self.runs += 1
+        j = (i + self.slots) % self.n_layers
+        return (j, s) if self.claim(j, s) else None
+
+    def forget(self) -> None:
+        self.pending = [None] * self.slots
+
+
 class DWDPRuntime:
     def __init__(self, layers, rank: int, world: int, device: torch.device, group):
         from torch.multiprocessing.reductions import reduce_tensor
@@ -82,14 +139,23 @@ class DWDPRuntime:
         self.local_experts = first.local_num_experts
         self.shared = self.local_experts - self.per_rank
         self.names = [n for n in EXPERT_TENSORS if getattr(first, n, None) is not None]
+        for n in self.names:
+            if getattr(first, n).shape[0] % self.local_experts:
+                raise ValueError(
+                    f"--enable-dwdp: {n} is not expert-major "
+                    f"({tuple(getattr(first, n).shape)} over "
+                    f"{self.local_experts} experts)"
+                )
+        self.rows = table_rows(self.per_rank, world, self.shared)
 
         # This rank's routed slice of every layer (its fused shared expert,
         # the table's tail, stays home), shared with the peers.
         own = []
         for i, layer in enumerate(layers):
-            assert layer.local_num_experts == self.local_experts and all(
-                getattr(layer, n).shape == getattr(first, n).shape for n in self.names
-            ), "DWDP shares one staging layout across MoE layers"
+            if layer.local_num_experts != self.local_experts or any(
+                getattr(layer, n).shape != getattr(first, n).shape for n in self.names
+            ):
+                raise ValueError("DWDP shares one staging layout across MoE layers")
             layer._dwdp_index = i
             own.append([reduce_tensor(self._routed(layer, n)) for n in self.names])
         handles = [None] * world
@@ -105,6 +171,7 @@ class DWDPRuntime:
             for p in range(world)
             if p != rank
         }
+        self._share_input_scales(group)
 
         table = self.per_rank * world + self.shared
         self.slots = []
@@ -112,10 +179,9 @@ class DWDPRuntime:
             slot = {}
             for n in self.names:
                 src = getattr(first, n)
-                rows = src.shape[0] // self.local_experts
                 param = torch.nn.Parameter(
                     torch.empty(
-                        (table * rows, *src.shape[1:]),
+                        (table * self._rows(n), *src.shape[1:]),
                         dtype=src.dtype,
                         device=device,
                     ),
@@ -132,11 +198,11 @@ class DWDPRuntime:
         }
         self.ready = [{p: torch.cuda.Event() for p in self.order} for _ in range(SLOTS)]
         self.consumed = [torch.cuda.Event() for _ in range(SLOTS)]
-        # The layer each slot holds or is loading, and the runs so far.
-        self.pending: list[int | None] = [None] * SLOTS
-        self.runs = 0
-        # (before, after) the compute stream's wait on a slot, read back only
-        # when the log line is due: the time the copies were not hidden.
+        self.schedule = SlotSchedule(len(layers))
+        # (before, after) the compute stream's wait on a slot, recorded only
+        # with ATOM_DWDP_STATS and read back when the log line is due: the time
+        # the copies were not hidden.
+        self.stats = envs.ATOM_DWDP_STATS
         self.waits: list[tuple[torch.cuda.Event, torch.cuda.Event]] = []
 
         slot_bytes = sum(t.numel() * t.element_size() for t in self.slots[0].values())
@@ -153,80 +219,96 @@ class DWDPRuntime:
         )
 
     def _routed(self, layer, name: str) -> torch.Tensor:
-        t = getattr(layer, name)
-        rows = t.shape[0] // self.local_experts
-        return t.narrow(0, 0, self.per_rank * rows)
+        return getattr(layer, name).narrow(0, 0, self.per_rank * self._rows(name))
 
     def _rows(self, name: str) -> int:
         return getattr(self.layers[0], name).shape[0] // self.local_experts
+
+    def _share_input_scales(self, group) -> None:
+        """Every rank's static activation scales become the max over all ranks'."""
+        local = [
+            [
+                float(getattr(layer, n).max())
+                for n in INPUT_SCALES
+                if getattr(layer, n, None) is not None
+            ]
+            for layer in self.layers
+        ]
+        if not any(local):
+            return
+        every = [None] * self.world
+        torch.distributed.all_gather_object(every, local, group=group)
+        for i, layer in enumerate(self.layers):
+            names = [n for n in INPUT_SCALES if getattr(layer, n, None) is not None]
+            for k, n in enumerate(names):
+                getattr(layer, n).data.fill_(max(r[i][k] for r in every))
 
     def issue(self, i: int, s: int) -> None:
         """Fill slot `s` with layer `i`'s table once its last user let go: the
         peers' slices over their streams, this rank's slice and shared tail on
         the compute stream."""
-        if self.pending[s] == i:
-            return
-        self.pending[s] = i
         layer = self.layers[i]
-        for p in self.order:
-            stream = self.streams[p]
+        for src, first, count in self.rows:
+            if src < 0 or src == self.rank:
+                continue
+            stream = self.streams[src]
             stream.wait_event(self.consumed[s])
             with torch.cuda.stream(stream):
-                for n, src in zip(self.names, self.peers[p][i]):
+                for n, peer in zip(self.names, self.peers[src][i]):
                     rows = self._rows(n)
-                    self.slots[s][n].narrow(
-                        0, p * self.per_rank * rows, src.shape[0]
-                    ).copy_(src, non_blocking=True)
-            self.ready[s][p].record(stream)
+                    self.slots[s][n].narrow(0, first * rows, count * rows).copy_(
+                        peer, non_blocking=True
+                    )
+            self.ready[s][src].record(stream)
         compute = torch.cuda.current_stream()
         compute.wait_event(self.consumed[s])
-        for n in self.names:
-            rows = self._rows(n)
-            own = getattr(layer, n)
-            dst = self.slots[s][n]
-            dst.narrow(0, self.rank * self.per_rank * rows, self.per_rank * rows).copy_(
-                own.narrow(0, 0, self.per_rank * rows), non_blocking=True
-            )
-            if self.shared:
-                dst.narrow(
-                    0, self.per_rank * self.world * rows, self.shared * rows
-                ).copy_(
-                    own.narrow(0, self.per_rank * rows, self.shared * rows),
+        for src, first, count in self.rows:
+            if src not in (self.rank, -1):
+                continue
+            # This rank's slice is the head of its local table, the shared
+            # experts its tail.
+            local = 0 if src == self.rank else self.per_rank
+            for n in self.names:
+                rows = self._rows(n)
+                self.slots[s][n].narrow(0, first * rows, count * rows).copy_(
+                    getattr(layer, n).narrow(0, local * rows, count * rows),
                     non_blocking=True,
                 )
 
     def run(self, layer, fn):
-        """Layer runs alternate slots in the order they happen, across
-        forwards too: layer i's run frees its slot for the layer two runs on,
-        (i + 2) % layers, so the next forward's first layers load while this
-        one's last run. A run that finds its slot holding another layer (a
-        forward cut short) loads it there and then."""
-        n_layers = len(self.layers)
-        i = layer._dwdp_index
-        s = self.runs % SLOTS
-        self.issue(i, s)
-        self.issue((i + 1) % n_layers, (s + 1) % SLOTS)
+        i = getattr(layer, "_dwdp_index", None)
+        if i is None:
+            raise RuntimeError(
+                "--enable-dwdp: a MoE layer outside the target model ran (a "
+                "drafter's?); only the target's layers are staged"
+            )
+        s, loads = self.schedule.before(i)
+        for j, t in loads:
+            self.issue(j, t)
         compute = torch.cuda.current_stream()
-        before = torch.cuda.Event(enable_timing=True)
-        before.record(compute)
+        if self.stats:
+            before = torch.cuda.Event(enable_timing=True)
+            before.record(compute)
         for p in self.order:
             compute.wait_event(self.ready[s][p])
-        after = torch.cuda.Event(enable_timing=True)
-        after.record(compute)
-        self.waits.append((before, after))
+        if self.stats:
+            after = torch.cuda.Event(enable_timing=True)
+            after.record(compute)
+            self.waits.append((before, after))
         saved = {n: layer._parameters[n] for n in self.names}
-        saved_mask = layer._buffers["expert_mask"]
+        saved_buffers = {n: layer._buffers[n] for n in ("expert_mask", "expert_map")}
         try:
             layer._parameters.update(self.slots[s])
-            layer._buffers["expert_mask"] = None
+            layer._buffers.update(dict.fromkeys(saved_buffers))
             out = fn()
         finally:
             layer._parameters.update(saved)
-            layer._buffers["expert_mask"] = saved_mask
+            layer._buffers.update(saved_buffers)
         self.consumed[s].record(compute)
-        self.runs += 1
-        self.issue((i + SLOTS) % n_layers, s)
-        if self.runs % (STATS_EVERY * n_layers) == 0:
+        load = self.schedule.after(i, s)
+        if load is not None:
+            self.issue(*load)
+        if self.stats and self.schedule.runs % (STATS_EVERY * len(self.layers)) == 0:
             self._log_stalls()
         return out
 
@@ -245,7 +327,8 @@ class DWDPRuntime:
         bad = 0
         for i in range(len(self.layers)):
             s = i % SLOTS
-            self.pending[s] = None
+            self.schedule.forget()
+            self.schedule.claim(i, s)
             self.issue(i, s)
             compute = torch.cuda.current_stream()
             for p in self.order:
@@ -262,9 +345,10 @@ class DWDPRuntime:
                     )
                     bad += got != sums[p][i][k]
             self.consumed[s].record(compute)
-        self.pending = [None] * SLOTS
+        self.schedule.forget()
         logger.info("DWDP verify: rank %d, %d mismatched blocks", self.rank, bad)
-        assert bad == 0, f"DWDP staging mismatch on rank {self.rank}"
+        if bad:
+            raise RuntimeError(f"DWDP staging mismatch on rank {self.rank}")
 
     def _log_stalls(self) -> None:
         """The copies' time the layers waited for, over the last forwards."""
@@ -297,11 +381,12 @@ def init_dwdp_runtime(device: torch.device) -> None:
         layers, group.rank_in_group, group.world_size, device, group.cpu_group
     )
     torch.cuda.synchronize()
-    if os.environ.get("ATOM_DWDP_VERIFY") == "1":
+    if envs.ATOM_DWDP_VERIFY:
         _RUNTIME.verify(group.cpu_group)
 
 
 def dwdp_experts(layer, fn):
     """`fn()` (the layer's expert pass) on its whole staged expert table."""
-    assert _RUNTIME is not None, "DWDP runtime not initialized"
+    if _RUNTIME is None:
+        raise RuntimeError("DWDP runtime not initialized")
     return _RUNTIME.run(layer, fn)
