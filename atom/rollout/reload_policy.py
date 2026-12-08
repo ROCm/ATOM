@@ -44,6 +44,33 @@ def _requantise_per_token(module, weight: torch.Tensor, fp8_dtype):
     return (weight / scale).to(fp8_dtype), scale
 
 
+def _requantise_per_1x32(module, weight: torch.Tensor, fp8_dtype):
+    """MXFP8: an E8M0 scale per 1x32 block, (N, K // 32), quantised as the
+    load-time online quantization does. A preshuffled weight's scale is
+    returned in the layout the load gives it; the weight's own shuffle is the
+    updater's post-processing (``_post_process_fp8_weight``)."""
+    from aiter import QuantType
+
+    from atom.model_ops.linear import weight_is_stored_preshuffled
+    from atom.quantization.quark.utils import quant_weight_online
+
+    # The load quantises the checkpoint's BF16 weight; a sync sends BF16 too,
+    # widened to FP32 on the way, so narrowing it back is exact.
+    q_weight, scale = quant_weight_online(
+        weight.to(torch.bfloat16), QuantType.per_1x32, fp8_dtype
+    )
+    if weight_is_stored_preshuffled(
+        module.quant_type,
+        module.params_dtype,
+        needs_preshuffled_weight=getattr(module, "needs_preshuffled_weight", False),
+        native_group_rows=1,
+    ):
+        from aiter.ops.shuffle import shuffle_mxfp8_bpreshuffle_scale
+
+        scale = shuffle_mxfp8_bpreshuffle_scale(scale)
+    return q_weight, scale
+
+
 # How a full-precision weight is requantised into an FP8 quant type, by the
 # type's name, so that asking which parameters a reload can rewrite needs no
 # aiter. A type missing here is one a reload refuses.
@@ -51,7 +78,43 @@ FP8_REQUANTISERS = {
     "per_1x128": _requantise_per_1x128,
     "per_Tensor": _requantise_per_tensor,
     "per_Token": _requantise_per_token,
+    "per_1x32": _requantise_per_1x32,
 }
+
+
+def requantises_in_place(module: torch.nn.Module, quant_type: str | None) -> bool:
+    """Whether a full-precision write into this module's FP8 weight goes
+    through ``FP8_REQUANTISERS``. ``per_1x32`` there is MXFP8 on a linear held
+    as native 1x32 FP8 (``native_a8_group_rows == 1``). An MoE with that quant
+    type keeps its experts gate/up-interleaved with shuffled scales, which its
+    own path rewrites (``requantizes_synced_experts``); MXFP4's ``per_1x32``
+    packs two values a byte, which no whole-tensor requantisation produces."""
+    if quant_type not in FP8_REQUANTISERS:
+        return False
+    return (
+        quant_type != "per_1x32" or getattr(module, "native_a8_group_rows", None) == 1
+    )
+
+
+# The fused buffers a sync requantizes when their MoE can (`requantizes_synced_experts`),
+# and their scales: no sender sends those, and MXFP8's are one-byte E8M0.
+REQUANTIZED_EXPERT_BUFFERS = frozenset(
+    {"w13_weight", "w2_weight", "w13_weight_scale", "w2_weight_scale"}
+)
+
+
+def requantizes_synced_experts(module: torch.nn.Module) -> bool:
+    """Whether a sync writes this MoE's FP8 experts by requantizing what it is
+    sent (``FusedMoE.requantize_expert_shard``)."""
+    ask = getattr(module, "requantizes_synced_experts", None)
+    return callable(ask) and bool(ask())
+
+
+def synced_experts_refusal(module: torch.nn.Module) -> str | None:
+    """Why a sync cannot requantize this MoE's FP8 experts although their
+    scheme allows it (``FusedMoE.synced_experts_refusal``), or None."""
+    ask = getattr(module, "synced_experts_refusal", None)
+    return ask() if callable(ask) else None
 
 
 def is_expert_parallel(module: torch.nn.Module) -> bool:
@@ -70,8 +133,9 @@ class ReloadPolicyMixin:
 
         A floating-point parameter of two bytes or more is written as sent,
         and an FP8 one is requantised if ``FP8_REQUANTISERS`` has its quant
-        type. Anything else -- FP4 or MXFP4 packed bytes, integer quantisation,
-        FP8 of another scheme -- is cast into garbage where the shapes agree.
+        type, or if it is the expert buffer of an MoE that requantizes them.
+        Anything else -- FP4 or MXFP4 packed bytes, integer quantisation, FP8
+        of another scheme -- is cast into garbage where the shapes agree.
         A module that writes its weights itself (``sync_weight``) knows their
         format, an int64 parameter is a constant, an index or a hash: no
         quantisation stores weights in it, and no sync sends a calibrated one
@@ -82,6 +146,7 @@ class ReloadPolicyMixin:
             if callable(getattr(module, "sync_weight", None)):
                 continue
             quant_type = getattr(getattr(module, "quant_type", None), "name", None)
+            requantized_experts = requantizes_synced_experts(module)
             for name, param in module.named_parameters(recurse=False):
                 if (
                     is_calibrated(name)
@@ -89,7 +154,11 @@ class ReloadPolicyMixin:
                     or (param.dtype.is_floating_point and param.element_size() >= 2)
                 ):
                     continue
-                if self._is_fp8_param(module, param) and quant_type in FP8_REQUANTISERS:
+                if self._is_fp8_param(module, param) and requantises_in_place(
+                    module, quant_type
+                ):
+                    continue
+                if requantized_experts and name in REQUANTIZED_EXPERT_BUFFERS:
                     continue
                 unreloadable.append(f"{prefix}.{name}" if prefix else name)
         return unreloadable
@@ -127,6 +196,14 @@ class ReloadPolicyMixin:
                 f"slots through expert_map, and the replicas are filled after "
                 f"loading, neither of which the updater tracks"
             )
+        refused_experts = [
+            (prefix, why)
+            for prefix, module in model.named_modules()
+            if (why := synced_experts_refusal(module))
+        ]
+        if refused_experts:
+            prefix, why = refused_experts[0]
+            return f"{len(refused_experts)} MoE layer(s), {prefix!r} among them: {why}"
         held = self._unreloadable_params()
         if held:
             return (

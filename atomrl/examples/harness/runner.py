@@ -7,6 +7,7 @@
 from __future__ import annotations
 
 import dataclasses
+import itertools
 import os
 import re
 import secrets
@@ -265,6 +266,13 @@ class Runner:
         mounts.update({m: m for m in self.site.mounts})
         if self.opts.atom_src and image.atom_mount:
             mounts[image.atom_mount] = self.opts.atom_src
+        # A container another site created without these (e.g. a host library
+        # bound over the image's) must not be restarted in their place.
+        args = list(image.run_args)
+        for flag, value in itertools.pairwise(args):
+            if flag in ("-v", "--volume"):
+                src, _, rest = value.partition(":")
+                mounts[rest.split(":")[0]] = src
         return {os.path.normpath(k): os.path.normpath(v) for k, v in mounts.items()}
 
     # ---------------------------------------------------------------- preflight
@@ -277,15 +285,17 @@ class Runner:
             raise Skip(
                 f"image {image.ref} is not on {host.name}: `docker pull {image.ref}`{hint}"
             )
+        # Only a running container can hold GPU memory; a stopped one, such as
+        # another site's container that its last run stopped, is left alone.
         r = self.docker(
             host,
-            ["ps", "-a", "--filter", f"ancestor={image.ref}", "--format", "{{.Names}}"],
+            ["ps", "--filter", f"ancestor={image.ref}", "--format", "{{.Names}}"],
         )
         others = [n for n in r.out.split() if n != name]
         if others:
             if not self.opts.force:
                 raise RunError(
-                    f"{host.name}: other containers on {image.ref} may hold GPU memory: "
+                    f"{host.name}: other containers running on {image.ref} may hold GPU memory: "
                     f"{' '.join(others)} (remove them, or pass --force to remove them)"
                 )
             self.docker(host, ["rm", "-f", *others])

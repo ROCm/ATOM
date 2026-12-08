@@ -214,8 +214,9 @@ def test_every_example_builds_its_commands(ex, full: bool) -> None:
     if full and ex.full is None:
         pytest.skip("no full variant")
     lines: list[str] = []
+    # Eight hosts: the largest GRPOPerf rows (Qwen3-235B-A22B on 64 GPUs) span eight nodes.
     runner = Runner(
-        CATALOG, _site(), Options(dry_run=True, full=full), None, echo=lines.append
+        CATALOG, _site(8), Options(dry_run=True, full=full), None, echo=lines.append
     )
     out = runner.run(ex)
     assert out.status == "SKIP" and out.reason == "dry run", out.reason
@@ -282,6 +283,16 @@ def test_image_references_follow_cli_then_site() -> None:
     assert Runner(CATALOG, site, Options(), None).image("release").ref == "site:tag"
     opts = Options(images={"release": "cli:tag"})
     assert Runner(CATALOG, site, opts, None).image("release").ref == "cli:tag"
+
+
+def test_a_container_without_the_sites_extra_volumes_is_not_reused() -> None:
+    # A container from a site without the host's libionic, restarted for one
+    # with it, leaves RCCL without the NICs the site names.
+    site = _site()
+    lib = "/usr/lib/x86_64-linux-gnu/libionic.so"
+    site.images = {"release": {"run_args": ["--rm", "-v", f"{lib}.1.1:{lib}.1.0:ro"]}}
+    runner = Runner(CATALOG, site, Options(), None)
+    assert runner.expected_mounts(runner.image("release"))[f"{lib}.1.0"] == f"{lib}.1.1"
 
 
 @pytest.mark.parametrize(

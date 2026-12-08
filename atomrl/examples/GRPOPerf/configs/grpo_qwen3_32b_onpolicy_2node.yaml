@@ -1,0 +1,182 @@
+# SPDX-License-Identifier: MIT
+# Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026 ATOM Project Contributors
+#
+# NeMo-RL's GRPO loss and data: KL 0.01 (k3) to the initial model, whose
+# log-probs the actors compute with its weights swapped in; leave-one-out
+# advantages; Math-Verify reward; prompts up to 4096 tokens; warmup from 3e-8;
+# old log-probs from the training forward (force_on_policy_ratio).
+
+# Q32-ON: GRPO Qwen3-32B, on-policy, 16 GPUs on two nodes, colocated training + ATOM.
+#
+# B1's layout for the dense 32B, following NeMo-RL v0.8's grpo-qwen3-32b-4n4g recipe
+# (the GB200 row with 16 GPUs):
+#   64 prompts x 32 generations = 2048 samples, one optimizer step per step,
+#   prompt + response <= 4096, T=1.0, top_p=1.0, Adam lr 3e-7 (2 warmup steps
+#   from 3e-8), wd 0.01, betas (0.9, 0.999), clip 1.0, symmetric PPO clip 0.2,
+#   force_on_policy_ratio, no rollout IS correction, every GPU shared.
+# Training: megatron_native TP=1, DP=16, BF16 gradient reduction, 16 of 64 layers recomputed, the reference
+# weights in host memory and the gradient buffers released while ATOM runs.
+# NeMo-RL's layout is TP2 x PP4 ([2,1,1,4]); TP collectives are slow on MI355X.
+# Rollout: ATOM BF16, TP=2 x 8 replicas (CUDA IPC sync), asleep while training.
+# TP1 decodes about as fast (TP2's all-reduces ride one xGMI link), but its 16
+# replicas wake and load their weights one after another on a node: 17-27 s
+# per sync against 9 s.
+
+cluster:
+  num_nodes: 2
+  gpus_per_node: 8
+  ray_address: "auto"
+
+weight_sync:
+  backend: auto
+
+controller:
+  ray:
+    enabled: true
+    fuse_actor_ref: false
+    ref_in_actor: true
+    actor:
+      num_workers: 16
+      dispatch_mode: dp_compute_proto
+      process_on_nodes: [8, 8]
+
+policy:
+  model_name: "${oc.env:DATA_ROOT}/models/Qwen3-32B"
+  training_backend: megatron_native
+  generation_backend: atom
+  max_total_sequence_length: 4096
+  max_response_length: 4096
+  max_prompt_length: 4096
+  train_global_batch_size: 2048
+  gen_batch_size: 0
+  train_micro_batch_size: 1
+  max_token_len_per_gpu: 16384
+  balance_batch: true
+  learning_rate: 3.0e-7
+  lr_warmup_steps: 2
+  lr_warmup_init: 3.0e-8
+  weight_decay: 0.01
+  max_grad_norm: 1.0
+  lr_decay_style: constant
+  adam_beta1: 0.9
+  adam_beta2: 0.999
+  adam_eps: 1.0e-8
+  training:
+    optimizer_dtype: bf16
+    megatron_cfg:
+      use_distributed_optimizer: true
+      tensor_model_parallel_size: 1
+      pipeline_model_parallel_size: 1
+      context_parallel_size: 1
+      sequence_parallel: false
+      # TP1: on MI355X a TP group's collectives each ride the one xGMI link between
+      # two GPUs, 35-50% of the training and reference time at TP2 / TP4. The
+      # memory comes from NeMo-RL's BF16 gradient reduction (its v0.8 Megatron
+      # default; the optimizer stays FP32), recomputing 16 of the 64 layers and
+      # holding the reference weights in pinned host memory: 257 GB at peak.
+      grad_reduce_in_fp32: false
+      # NeMo-RL's DDP: overlap_grad_reduce with 40M-element buckets. Without the
+      # overlap Megatron keeps one bucket, and the DP reduce-scatter is a single
+      # 65 GB collective that hung RCCL after 5-8 steps in seven of seven runs.
+      overlap_grad_reduce: true
+      ddp_bucket_size: 40000000
+      recompute_granularity: full
+      recompute_method: block
+      recompute_num_layers: 16
+      reference_weights_on_cpu: true
+      # NeMo-RL's Megatron defaults: fused RoPE and fused SwiGLU.
+      apply_rope_fusion: true
+      bias_activation_fusion: true
+      # Colocated: the gradient buffers (131 GB a GPU at TP1) go back between updates.
+      release_grads_between_updates: true
+      log_probs_chunk_size: 1024
+      enable_dynamic_batch: true
+      # 16384 tokens a micro-batch run out of memory in the backward at TP2 without
+      # pipelining (NeMo-RL's PP4 holds a quarter of the activations a GPU).
+      max_tokens_per_gpu: 8192
+      optimizer_cpu_offload: false
+  generation:
+    atom_cfg:
+      transport: ray_http
+      tensor_parallel_size: 2
+      kv_cache_dtype: bf16
+      gpu_memory_utilization: 0.80
+      enable_prefix_caching: false
+      engine_kwargs:
+        enforce_eager: false
+        compilation_config:
+          level: 3
+    vllm_cfg:
+      transport: ray_http
+      ray_http_start_server: false
+      gpu_memory_utilization: 0.80
+      max_model_len: 4096
+      dtype: bfloat16
+      enforce_eager: false
+      enable_chunked_prefill: true
+      max_num_batched_tokens: 16384
+      max_num_seqs: 256
+      quantization: ""
+      calculate_log_probs: true
+      enable_sleep_mode: true
+      sleep_level: 2
+      update_weights_bucket_megabytes: 2048
+      temperature: 1.0
+      top_p: 1.0
+      top_k: -1
+
+algorithm:
+  name: grpo
+  adv_estimator: grpo_leave_one_out
+  use_kl_in_reward: false
+  kl_penalty: k3
+  force_on_policy_ratio: true
+  loss_agg_mode: token-mean
+  clip_ratio: 0.2
+  clip_ratio_high: 0.2
+  grpo:
+    num_generations: 32
+    kl_coeff: 0.01
+    clip_ratio: 0.2
+    num_ppo_epochs: 1
+    num_mini_batches: 1
+
+quantization:
+  rollout:
+    precision: bf16
+  training:
+    fp8: null
+  rollout_correction:
+    rollout_is: null
+    rollout_rs: ""
+
+
+reward:
+  type: function
+  function: atomrl.rewards.math_reward.dapo_math_reward
+  scorer: hf_math_verify
+  num_workers: 8
+  dataset: "${oc.env:DATA_ROOT}/data/omi2_train_1M/train.parquet"
+  shuffle: true
+  shuffle_seed: 42
+
+val_dataset: ""
+val_steps: 0
+val_batch_size: 0
+eval:
+  enabled: false
+  num_samples: 0
+
+checkpointing:
+  checkpoint_dir: ""
+  save_steps: 100000
+  save_total_limit: 0
+  resume: false
+
+logger:
+  wandb_enabled: false
+  log_interval: 1
+
+num_training_steps: 10
+seed: 42

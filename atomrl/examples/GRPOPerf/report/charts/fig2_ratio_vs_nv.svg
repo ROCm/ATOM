@@ -1,0 +1,56 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1600" height="900" viewBox="0 0 1600 900" font-family="DejaVu Sans, Verdana, sans-serif">
+<rect x="0" y="0" width="1600" height="900" fill="#ffffff"/>
+<text x="60.0" y="58.0" font-size="30" fill="#1a1a1a" text-anchor="start" font-weight="bold">AtomRL on MI355X relative to NeMo-RL on GB200 (tokens/s/GPU ratio)</text>
+<text x="60.0" y="92.0" font-size="18" fill="#555555" text-anchor="start">1.0 = NeMo-RL v0.8's published GB200 figure for the same case. Every row with a NeMo-RL figure is shown.</text>
+<line x1="430.0" y1="140.0" x2="430.0" y2="766.0" stroke="#e6e6e6" stroke-width="1"/>
+<text x="430.0" y="788.0" font-size="15" fill="#6e6e6e" text-anchor="middle">0.0</text>
+<line x1="606.5" y1="140.0" x2="606.5" y2="766.0" stroke="#e6e6e6" stroke-width="1"/>
+<text x="606.5" y="788.0" font-size="15" fill="#6e6e6e" text-anchor="middle">0.5</text>
+<line x1="782.9" y1="140.0" x2="782.9" y2="766.0" stroke="#e6e6e6" stroke-width="1"/>
+<text x="782.9" y="788.0" font-size="15" fill="#6e6e6e" text-anchor="middle">1.0</text>
+<line x1="959.4" y1="140.0" x2="959.4" y2="766.0" stroke="#e6e6e6" stroke-width="1"/>
+<text x="959.4" y="788.0" font-size="15" fill="#6e6e6e" text-anchor="middle">1.5</text>
+<text x="60.0" y="190.0" font-size="18" fill="#555555" text-anchor="start" font-weight="bold">BF16 training, BF16 generation (Table 1)</text>
+<text x="414.0" y="248.0" font-size="17" fill="#1a1a1a" text-anchor="end">Qwen3-30B-A3B · on-policy · 16 GPUs</text>
+<rect x="430.0" y="228.0" width="361.4" height="30.0" fill="#c8102e"/>
+<text x="801.4" y="249.0" font-size="18" fill="#1a1a1a" text-anchor="start" font-weight="bold">1.02×</text>
+<text x="871.4" y="249.0" font-size="15" fill="#6e6e6e" text-anchor="start">parity: a 2.4% lead over one published figure of unknown spread</text>
+<text x="414.0" y="304.0" font-size="17" fill="#1a1a1a" text-anchor="end">Qwen3-30B-A3B · 1-step off · 16 GPUs</text>
+<rect x="430.0" y="284.0" width="549.7" height="30.0" fill="#c8102e"/>
+<text x="989.7" y="305.0" font-size="18" fill="#1a1a1a" text-anchor="start" font-weight="bold">1.56×</text>
+<text x="1059.7" y="305.0" font-size="15" fill="#6e6e6e" text-anchor="start">mostly from the training/generation GPU split</text>
+<text x="414.0" y="360.0" font-size="17" fill="#1a1a1a" text-anchor="end">Qwen3-32B · on-policy · 16 GPUs</text>
+<rect x="430.0" y="340.0" width="371.6" height="30.0" fill="#c8102e"/>
+<text x="811.6" y="361.0" font-size="18" fill="#1a1a1a" text-anchor="start" font-weight="bold">1.05×</text>
+<text x="881.6" y="361.0" font-size="15" fill="#6e6e6e" text-anchor="start">uses level-B kernel changes</text>
+<text x="414.0" y="416.0" font-size="17" fill="#1a1a1a" text-anchor="end">Qwen3-32B · 1-step off · 32 GPUs</text>
+<rect x="430.0" y="396.0" width="381.6" height="30.0" fill="#c8102e"/>
+<text x="821.6" y="417.0" font-size="18" fill="#1a1a1a" text-anchor="start" font-weight="bold">1.08×</text>
+<text x="891.6" y="417.0" font-size="15" fill="#6e6e6e" text-anchor="start">uses level-B kernel changes</text>
+<text x="414.0" y="472.0" font-size="17" fill="#1a1a1a" text-anchor="end">Qwen3-235B-A22B · on-policy · 64 GPUs</text>
+<rect x="430.0" y="452.0" width="448.1" height="30.0" fill="#c8102e"/>
+<text x="888.1" y="473.0" font-size="18" fill="#1a1a1a" text-anchor="start" font-weight="bold">1.27×</text>
+<text x="958.1" y="473.0" font-size="15" fill="#6e6e6e" text-anchor="start">generation at TP4, 2 of 2 pass; TP8 is ~8% faster, not counted (1 of 5 pass)</text>
+<text x="60.0" y="526.0" font-size="18" fill="#555555" text-anchor="start" font-weight="bold">BF16 training, MXFP8 generation (Table 4)</text>
+<text x="414.0" y="584.0" font-size="17" fill="#1a1a1a" text-anchor="end">Qwen3-30B-A3B · 1-step off · 16 GPUs</text>
+<rect x="430.0" y="564.0" width="561.3" height="30.0" fill="#c8102e"/>
+<text x="1001.3" y="585.0" font-size="18" fill="#1a1a1a" text-anchor="start" font-weight="bold">1.59×</text>
+<text x="1071.3" y="585.0" font-size="15" fill="#6e6e6e" text-anchor="start">mostly from the training/generation GPU split</text>
+<text x="414.0" y="640.0" font-size="17" fill="#1a1a1a" text-anchor="end">Qwen3-32B · on-policy · 16 GPUs</text>
+<rect x="430.0" y="620.0" width="379.2" height="30.0" fill="#c8102e"/>
+<text x="819.2" y="641.0" font-size="18" fill="#1a1a1a" text-anchor="start" font-weight="bold">1.07×</text>
+<text x="889.2" y="641.0" font-size="15" fill="#6e6e6e" text-anchor="start">lead depends on a level-B change (tuned MXFP8 GEMM table)</text>
+<text x="414.0" y="696.0" font-size="17" fill="#1a1a1a" text-anchor="end">Qwen3-32B · 1-step off · 32 GPUs</text>
+<rect x="430.0" y="676.0" width="390.0" height="30.0" fill="#c8102e"/>
+<text x="830.0" y="697.0" font-size="18" fill="#1a1a1a" text-anchor="start" font-weight="bold">1.10×</text>
+<text x="900.0" y="697.0" font-size="15" fill="#6e6e6e" text-anchor="start">uses level-B kernel changes</text>
+<text x="414.0" y="752.0" font-size="17" fill="#1a1a1a" text-anchor="end">Qwen3-235B-A22B · on-policy · 64 GPUs</text>
+<rect x="430.0" y="732.0" width="451.3" height="30.0" fill="#c8102e"/>
+<text x="891.3" y="753.0" font-size="18" fill="#1a1a1a" text-anchor="start" font-weight="bold">1.28×</text>
+<text x="961.3" y="753.0" font-size="15" fill="#6e6e6e" text-anchor="start">2 of 3 runs passed; one has a single-step spike</text>
+<line x1="782.9" y1="140.0" x2="782.9" y2="770.0" stroke="#1a1a1a" stroke-width="2" stroke-dasharray="8,6"/>
+<text x="782.9" y="134.0" font-size="15" fill="#1a1a1a" text-anchor="middle" font-weight="bold">NeMo-RL GB200 = 1.0</text>
+<text x="60.0" y="836.0" font-size="15" fill="#6e6e6e" text-anchor="start">Ratio = AtomRL tokens/s/GPU / NeMo-RL tokens/s/GPU. 30B on-policy's 1.02× is parity, not a lead. 235B rows run on NeMo-RL's GPU count (64).</text>
+<text x="60.0" y="859.0" font-size="15" fill="#6e6e6e" text-anchor="start">30B 1-step off: against NeMo-RL's fastest 30B figure (2,656, BF16 on-policy) the rows are 1.19× (BF16) and 1.09× (MXFP8); "mostly GPU split" is our analysis.</text>
+<text x="60.0" y="882.0" font-size="15" fill="#6e6e6e" text-anchor="start">Source: AtomRL final measurement (December 2026); NeMo-RL v0.8 performance summary (GB200, published).</text>
+</svg>
