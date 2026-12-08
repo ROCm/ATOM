@@ -193,7 +193,7 @@ def _run(
         engine.drain = lambda action, e=engine: (
             e._handle_pause_generation({"mode": "drain"})
             if action == "close"
-            else e._handle_resume_generation({})
+            else e._handle_resume_generation({"mode": "drain"})
         )
         engine.output_queue = SimpleNamespace(put_nowait=lambda reply: None)
         engine.engine = engine

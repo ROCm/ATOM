@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: MIT
-# Copyright (C) 2024-2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026 ATOM Project Contributors
 
 """``CoreManager.drained``: the running requests finish, new ones are held until the scope ends.
 
@@ -79,9 +80,9 @@ def _pause(engine, **args):
     return reply
 
 
-def _resume(engine):
+def _resume(engine, **args):
     handler, out = _handler(engine)
-    reply = handler._handle_resume_generation({})
+    reply = handler._handle_resume_generation(args)
     assert out.get_nowait() == ("UTILITY_RESPONSE", reply)
     return reply
 
@@ -304,7 +305,8 @@ def test_the_drain_is_idempotent_and_a_resume_reopens_admission():
     assert _pause(engine, mode="drain")["drained"] is True and sched.admission_closed
 
     assert (
-        _resume(engine) == {"cmd": RESUME_GENERATION_CMD} and not sched.admission_closed
+        _resume(engine, mode="drain") == {"cmd": RESUME_GENERATION_CMD}
+        and not sched.admission_closed
     )
 
 
@@ -355,12 +357,13 @@ def _manager(sent, *, polls=(), refused=(), engines=None, no_reply=False):
     a transport that fails. A resume is recorded with its ``_ranks``."""
     mgr = CoreManager.__new__(CoreManager)
     mgr.label = "mgr"
-    mgr._draining, mgr.pp_size, mgr._pd = False, 1, False
+    mgr._drain_lock, mgr.pp_size, mgr._pd = threading.Lock(), 1, False
     engines = engines or (len(polls[0]) if polls else 2)
     script = iter(polls)
 
     def sync(cmd, timeout=300.0, _ranks=None, **kwargs):
         if cmd == RESUME_GENERATION_CMD:
+            assert kwargs.get("mode") == "drain"
             sent.append((cmd, None if _ranks is None else list(_ranks)))
             return [{"cmd": cmd}]
         sent.append((cmd, kwargs.get("mode")))
@@ -515,7 +518,7 @@ def _group(engines):
     """A manager whose commands reach real engines' handlers (``_ranks`` honoured), as ``_broadcast_and_wait`` does."""
     mgr = CoreManager.__new__(CoreManager)
     mgr.label = "mgr"
-    mgr._draining, mgr.pp_size, mgr._pd = False, 1, False
+    mgr._drain_lock, mgr.pp_size, mgr._pd = threading.Lock(), 1, False
     mgr.sent = []
 
     def sync(cmd, timeout=300.0, _ranks=None, **kwargs):
@@ -654,3 +657,135 @@ def test_held_back_requests_do_not_report_prefill_demand_to_the_delayer():
     assert sched._is_admittable_prefill(preempted) is True
     assert sched._can_admit_head_prefill() is True
     assert sched._waiting_new_token_count() > 0
+
+
+def test_drain_and_keep_resume_modes_do_not_cancel_each_other():
+    """Plain ``resume_generation()`` (``mode="keep"``) must not clear a drain's
+    ``admission_closed``, and ``resume_generation(mode="drain")`` must not clear a
+    ``keep`` pause."""
+    sched, _ = _running(1)
+    engine = _engine(sched)
+    engine.pause_generation = lambda deadline: setattr(
+        engine, "_generation_paused", True
+    )
+    engine.resume_generation = lambda: setattr(engine, "_generation_paused", False)
+
+    # Active drain + plain keep resume -> admission stays closed.
+    _pause(engine, mode="drain")
+    assert sched.admission_closed
+    assert _resume(engine) == {"cmd": RESUME_GENERATION_CMD}
+    assert sched.admission_closed, "keep resume must not reopen a drain"
+
+    # Active keep pause + drain resume -> keep pause survives, admission reopens.
+    _pause(engine, mode="keep")
+    assert engine._generation_paused and sched.admission_closed
+    assert _resume(engine, mode="drain") == {"cmd": RESUME_GENERATION_CMD}
+    assert not sched.admission_closed and engine._generation_paused
+
+    # Unsupported resume mode -> error reply.
+    assert "unsupported resume mode" in _resume(engine, mode="abort")["error"]
+
+
+def test_a_refusal_on_a_later_poll_still_reopens_every_engine_that_accepted_earlier():
+    """If engines accept drain on poll 1 (`admission_closed=True`) and then all refuse
+    on poll 2 (e.g. a keep pause arrived mid-drain), `drained()` still sends
+    `resume_generation(mode="drain")` to every engine that closed admission, without
+    clearing the keep pause."""
+    e0, e1 = _engine(_running(1)[0]), _engine(_running(1)[0])
+    for e in (e0, e1):
+        e.resume_generation = lambda e=e: setattr(e, "_generation_paused", False)
+    mgr = _group([e0, e1])
+    polls = 0
+    real_sync = mgr.broadcast_utility_command_sync
+
+    def sync(cmd, timeout=300.0, _ranks=None, **kwargs):
+        nonlocal polls
+        if cmd == PAUSE_GENERATION_CMD:
+            polls += 1
+            if polls == 2:
+                e0._generation_paused = True
+                e1._generation_paused = True
+        return real_sync(cmd, timeout=timeout, _ranks=_ranks, **kwargs)
+
+    mgr.broadcast_utility_command_sync = sync
+
+    with pytest.raises(RuntimeError, match="cannot drain"), mgr.drained(5.0):
+        pytest.fail("must not enter body")
+
+    assert not e0.scheduler.admission_closed and not e1.scheduler.admission_closed
+    assert e0._generation_paused and e1._generation_paused, "keep pause survives"
+
+
+def test_concurrent_drains_are_serialized_by_the_drain_lock():
+    """Two threads racing into `drained()` simultaneously via a barrier: strictly one
+    succeeds and the other raises RuntimeError('a drain is already active')."""
+    sent = []
+    mgr = _manager(sent, polls=[[True, True]])
+    barrier = threading.Barrier(2)
+    inside = threading.Event()
+    release = threading.Event()
+    outcomes = []
+    lock = threading.Lock()
+
+    def worker():
+        barrier.wait()
+        try:
+            with mgr.drained(5.0):
+                inside.set()
+                release.wait(5.0)
+                with lock:
+                    outcomes.append("ok")
+        except RuntimeError as exc:
+            with lock:
+                outcomes.append(str(exc))
+
+    threads = [threading.Thread(target=worker) for _ in range(2)]
+    for t in threads:
+        t.start()
+    assert inside.wait(5.0)
+    # Give the losing thread time to hit the lock before releasing.
+    deadline = threading.Event()
+    deadline.wait(0.05)
+    release.set()
+    for t in threads:
+        t.join(5.0)
+
+    assert sorted(outcomes) == ["mgr: a drain is already active", "ok"]
+
+
+def test_direct_pause_or_resume_mode_drain_outside_drained_is_refused():
+    """Public callers (including `AsyncLLMEngine.pause_generation(mode='drain')`) cannot
+    bypass `CoreManager.drained()` and close admission without waiting or resuming."""
+    mgr = CoreManager.__new__(CoreManager)
+    mgr.label = "mgr"
+    mgr._weight_sync_context = SimpleNamespace(active=False)
+
+    with pytest.raises(ValueError, match="CoreManager.drained"):
+        mgr.broadcast_utility_command_sync(PAUSE_GENERATION_CMD, mode="drain")
+    with pytest.raises(ValueError, match="CoreManager.drained"):
+        mgr.broadcast_utility_command_sync(RESUME_GENERATION_CMD, mode="drain")
+
+
+def test_near_deadline_poll_floors_rpc_timeout_and_reports_drain_timeout():
+    """A poll near the drain deadline still gives the RPC >= 1.0 s to answer, so an
+    alive engine reports `TimeoutError('... the running requests did not finish')`
+    rather than a transport 'no reply' error."""
+    timeouts = []
+    mgr = CoreManager.__new__(CoreManager)
+    mgr.label = "mgr"
+    mgr._drain_lock, mgr.pp_size, mgr._pd = threading.Lock(), 1, False
+
+    def sync(cmd, timeout=300.0, _ranks=None, **kwargs):
+        if cmd == PAUSE_GENERATION_CMD:
+            timeouts.append(timeout)
+            return [{"cmd": cmd, "drained": False}] * 2
+        return [{"cmd": cmd}] * 2
+
+    mgr.broadcast_utility_command_sync = sync
+
+    with pytest.raises(TimeoutError, match="the running requests did not finish"):
+        with mgr.drained(timeout=0.02):
+            pytest.fail("must not enter body")
+
+    assert timeouts and all(t >= 1.0 for t in timeouts)
+
