@@ -303,13 +303,14 @@ class LLMEngine:
     def graph_faults(self) -> list[str]:
         """What each engine's last recapture left it with, as it pushed it
         (`EngineUtilityHandler.graphs_fault`): "failed", "blocked", "wedged" or "". A
-        recapture that no engine answered left the hold in place (`_wedged_scope`): those
-        engines cannot push anything, so they count as wedged."""
-        faults = [
+        recapture that left the hold in place (`_wedged_scope`) holds every engine, and
+        one that is stuck cannot push anything: they all count as wedged."""
+        if self._wedged_scope is not None:
+            return ["wedged"] * self.data_parallel_size
+        return [
             s.get("graphs_fault", "")
             for s in self.core_mgr.latest_metrics.copy().values()
         ]
-        return faults + ["wedged"] * (self._wedged_scope is not None)
 
     def recapture(
         self,
@@ -354,8 +355,10 @@ class LLMEngine:
             scope.enter_context(self.core_mgr.drained(timeout))
             drained = time.perf_counter()
             # Every DP engine runs it in the same round of its loop: the capture runs the
-            # model's collectives. The engines answer within the capture's watchdog; a
-            # reply that is an error (a refusal) raises.
+            # model's collectives. Each engine answers within its own watchdog
+            # (`capture_timeout`); twice that leaves room for the round all engines hold
+            # the command in and for the reply. A reply that is an error (a refusal)
+            # raises, and so does a wait for an earlier `dp_sync` command (nothing sent).
             try:
                 replies = self.core_mgr.broadcast_utility_command_sync(
                     RECAPTURE_CMD,
@@ -363,32 +366,23 @@ class LLMEngine:
                     dp_sync=True,
                     capture_timeout=capture_timeout,
                 )
+                engines = [
+                    {"engine": i, **reply["result"]} for i, reply in enumerate(replies)
+                ]
             except TimeoutError as exc:
-                self._wedged_scope = scope.pop_all()  # as below
-                capture_s = time.perf_counter() - drained
-                return {
-                    "recaptured": False,
-                    "restart_required": True,
-                    "phases": {
-                        "drain_s": drained - started,
-                        "capture_s": capture_s,
-                        "total_s": time.perf_counter() - started,
-                    },
-                    "engines": [
-                        {
-                            "engine": i,
-                            "status": "wedged",
-                            "graphs": "failed",
-                            "capture_s": capture_s,
-                            "error": f"no engine answered: {exc}",
-                            "restart_required": True,
-                        }
-                        for i in range(self.data_parallel_size)
-                    ],
-                }
-            engines = [
-                {"engine": i, **reply["result"]} for i, reply in enumerate(replies)
-            ]
+                # An engine that was sent the command never answered, past its own
+                # watchdog: it is stuck, whatever it was doing.
+                engines = [
+                    {
+                        "engine": i,
+                        "status": "wedged",
+                        "graphs": "failed",
+                        "capture_s": time.perf_counter() - drained,
+                        "error": f"no engine answered: {exc}",
+                        "restart_required": True,
+                    }
+                    for i in range(self.data_parallel_size)
+                ]
             if any(e["status"] == "wedged" for e in engines):
                 # The engines are stuck inside the capture: leaving the scope would reopen
                 # admission on them. It is not left, and not dropped (that closes the
@@ -677,8 +671,7 @@ class LLMEngine:
 
         kv_total = summed("kv_blocks_total")
         kv_used = summed("kv_blocks_used")
-        faults = [stats.get("graphs_fault", "") for stats in rank_stats]
-        faults += ["wedged"] * (self._wedged_scope is not None)
+        faults = self.graph_faults()
 
         mtp_rank_stats = [
             stats.get("mtp", {})
@@ -777,7 +770,7 @@ class LLMEngine:
             "kv_blocks_free": summed("kv_blocks_free"),
             "kv_blocks_total": kv_total,
             "kv_blocks_indexed": summed("kv_blocks_indexed"),
-            "graphs_degraded_engines": sum(bool(f) for f in faults),
+            "graphs_degraded_engines": sum(f in ("failed", "blocked") for f in faults),
             "wedged_engines": faults.count("wedged"),
             "kv_cache_usage_ratio": kv_used / kv_total if kv_total else 0.0,
             "scheduler_metrics": [

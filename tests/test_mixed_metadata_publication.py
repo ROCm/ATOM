@@ -132,7 +132,7 @@ def _runner(monkeypatch, slots):
     runner.max_bs = 8
     runner.arange_np = np.arange(32, dtype=np.int32)
     runner.enforce_eager = True
-    runner.graphs_off = True
+    runner.graphs_failed = None
     runner.use_mrope = False
     runner.config = SimpleNamespace(
         pipeline_parallel_size=slots,

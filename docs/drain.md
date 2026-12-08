@@ -70,5 +70,4 @@ in `DRAIN_EXCLUSIVE_UTILITY_CMDS` (`pause_generation(mode="keep")`, `weights_sto
   prefetch (`_early_load_candidate`), mixed-decode promotion nor remote-KV page-pressure preemption starts it until the
   scope exits. Under offload page pressure, a held request whose tier load has already landed (`settled`) can still have
   its KV blocks reclaimed without starting it, so running decodes do not livelock.
-- **Caller**: the recapture of the recipe switch (`LLMEngine.recapture`, ROCm/ATOM#4080, which depends on this PR) runs
-  its capture inside `with core_mgr.drained(timeout):`. Nothing in this PR calls it.
+- **Caller**: `LLMEngine.recapture` (`POST /recapture`) runs its capture inside `with core_mgr.drained(timeout):`.

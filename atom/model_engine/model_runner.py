@@ -927,14 +927,15 @@ class ModelRunner:
         self.enforce_eager = config.enforce_eager
         # Why a capture failed and the graphs are gone (None: they are not): the runner
         # serves eagerly meanwhile, and the next recapture tries again
-        # (`recapture_graphs`). `enforce_eager` stays what the user set.
+        # (`recapture_graphs`). A recapture never writes `enforce_eager` (a wake whose
+        # capture fails still does, as on main).
         self.graphs_failed: str | None = None
-        # The first exception of this rank's capture, agreed with the other ranks at the
-        # next vote of `capture_cudagraph` (None: this rank is fine so far).
+        # This rank's failure in a recapture, told to the other ranks at the next vote
+        # (None: this rank is fine so far). Set only while `recapture_graphs` runs.
         self.capture_failure: Exception | None = None
         # The ranks that vote while a recapture captures, the world's CPU group: all ranks
-        # of all engines, their collectives span the world. None: no vote (the boot capture
-        # is the one it always was, and a lone rank has nobody to tell).
+        # of all engines, their collectives span the world. None: no vote (the boot
+        # capture runs no collective more than on main, and a lone rank has nobody to tell).
         self.capture_group = None
         # What the last capture took for its graphs' pool (0: none was recorded): what
         # `_check_can_recapture` asks to be free once the old pool is returned.
@@ -4752,6 +4753,19 @@ class ModelRunner:
             raise exc
         self.capture_failure = exc
 
+    def _capture_vote_or_raise(self) -> None:
+        """A recapture's vote at a point every rank must pass together: raise on every
+        rank when any rank failed, this rank's own exception or that a peer did. What it
+        raises is ``capture_failure``, which is how `recapture_graphs` tells it from host
+        code that raised between two votes. The boot capture has no vote."""
+        if self.capture_group is not None and not group_agree(
+            self.capture_failure is None, self.capture_group
+        ):
+            self.capture_failure = self.capture_failure or RuntimeError(
+                "a peer rank failed during the capture"
+            )
+            raise self.capture_failure
+
     @property
     def graphs_off(self) -> bool:
         """Whether steps run without a recorded graph: the user asked for eager
@@ -4786,7 +4800,7 @@ class ModelRunner:
     def recapture_graphs(self, blocked: str | None = None) -> dict:
         """Drop the CUDA graphs and record them again over the weights and the KV pool this
         runner holds, with nothing running (the engine's ``recapture`` command,
-        `EngineUtilityHandler._handle_recapture`); say how it went, never raise.
+        `EngineUtilityHandler._handle_recapture`); the result says how it went.
 
         The ranks of all engines agree (`group_agree` on the world's CPU group) at the
         points `capture_cudagraph` names; every rank takes part, an eager one too. The
@@ -4803,7 +4817,7 @@ class ModelRunner:
         # marker its wake reads; that is the sleep path's state, and left as it was found.
         from atom.rollout.memory_manager import release_cudagraphs
 
-        marker = self.__dict__.get("_graphs_released_for_sleep", None)
+        marker = getattr(self, "_graphs_released_for_sleep", False)
         # What a capture that failed leaves in aiter's custom all-reduce (buffers recorded
         # by position, unequal across ranks) is undone by `release_graph_buffers` (ROCm/aiter
         # #9134); without it they stay until the process ends and no capture can succeed.
@@ -4812,7 +4826,6 @@ class ModelRunner:
         except ImportError:
             release_graph_buffers = None
         self.capture_failure = error = None
-        self.capture_voted = False
         self.capture_group = (
             world.cpu_group if (world := get_world_group()).world_size > 1 else None
         )
@@ -4841,29 +4854,34 @@ class ModelRunner:
             if not group_agree(self.capture_failure is None, self.capture_group):
                 raise self.capture_failure or RuntimeError("a peer rank cannot capture")
             dropped = True
-            try:
-                torch.cuda.synchronize()
-                release_cudagraphs(self)
-                if release_graph_buffers is not None:
-                    release_graph_buffers()
-                torch.cuda.empty_cache()  # the graph pool goes back before the next one
-                self.graphs_failed = None
-            except Exception as exc:  # noqa: BLE001 - told at the capture's first vote
-                self.note_capture_failure(exc)
+            torch.cuda.synchronize()
+            release_cudagraphs(self)
+            if release_graph_buffers is not None:
+                release_graph_buffers()
+            torch.cuda.empty_cache()  # the graph pool goes back before the next one
+            self.graphs_failed = None
+            # Before the capture's `warmup_exchange` (a cross-rank all-to-all): a rank
+            # that could not drop its graphs says so, and every rank stops here.
+            self._capture_vote_or_raise()
             self.capture_cudagraph()
         except Exception as exc:
             if dropped:
                 logger.exception(
                     f"[{self.rank_name}] recapture of the CUDA graphs failed"
                 )
-            if self.capture_group is not None and dropped and not self.capture_voted:
-                # Host code before the capture's first vote raised: it is this rank's
-                # failure there, the vote its peers are about to call.
-                self.capture_failure = exc
-                group_agree(False, self.capture_group)
+                if exc is not self.capture_failure:
+                    # Not a vote's verdict: host code outside the `graph_capture()`
+                    # block raised (the drop above, the capture's setup, or what follows
+                    # its last collective). The vote its peers call next is one that
+                    # raises, so this rank's "no" there stops every rank at it. Inside
+                    # the block nothing is left to here: `note_capture_failure` keeps a
+                    # failure for each of the block's votes.
+                    self.capture_failure = exc
+                    group_agree(False, self.capture_group)
             error = exc
         finally:
-            self.capture_group = None  # what runs next is the boot capture's path again
+            # What runs next is the boot capture's path again: no group, no failure kept.
+            self.capture_group = self.capture_failure = None
         if dropped and error is not None:
             # Every rank got here: whatever was recorded goes, a partial set is none.
             self.graphs_failed = repr(error)
@@ -4871,10 +4889,7 @@ class ModelRunner:
             if release_graph_buffers is not None:
                 release_graph_buffers()
             self.req_graph = None
-        if marker is None:
-            self.__dict__.pop("_graphs_released_for_sleep", None)
-        else:
-            self._graphs_released_for_sleep = marker
+        self._graphs_released_for_sleep = marker
         return {
             "status": "ok" if error is None else "failed" if dropped else "refused",
             "graphs": (
@@ -4997,15 +5012,6 @@ class ModelRunner:
         # collectives, so a rank that fails does not strand the others: its exceptions are
         # kept in `capture_failure` and told at the next vote, where every rank stops.
         group = self.capture_group
-        if group is not None:
-            # Vote before `warmup_exchange()` (a cross-rank all-to-all): if releasing
-            # the old graphs or host prep failed on any rank, every rank stops here.
-            agreed = group_agree(self.capture_failure is None, group)
-            self.capture_voted = True  # what raises before this is told there
-            if not agreed:
-                raise self.capture_failure or RuntimeError(
-                    "a peer rank failed during the capture"
-                )
 
         # M3 indexer-only CP puts an all-to-all in the captured decode path, and
         # NCCL sets up peer connections on a group's FIRST collective -- doing
@@ -5184,10 +5190,7 @@ class ModelRunner:
 
         # Entering `graph_capture()` agrees the custom all-reduce's capture path across the
         # ranks (a collective), so a rank that failed in `warmup_exchange` or setup says so.
-        if group is not None and not group_agree(self.capture_failure is None, group):
-            raise self.capture_failure or RuntimeError(
-                "a peer rank failed during the capture"
-            )
+        self._capture_vote_or_raise()
         sp_mega_moe = getattr(self, "sp_mega_moe", None)
         if sp_mega_moe is not None:
             # SP-prefill warmups below run before_step; their timeouts wait
@@ -5398,13 +5401,6 @@ class ModelRunner:
             except Exception as exc:  # noqa: BLE001 - told at the verdict vote
                 self.note_capture_failure(exc)
 
-        # The verdict, read alike by every rank (nothing after it runs a collective, but
-        # all of them must raise, or none).
-        if group is not None and not group_agree(self.capture_failure is None, group):
-            raise self.capture_failure or RuntimeError(
-                "a peer rank failed during the capture"
-            )
-
         # How much GPU memory the CUDA graph capture consumed (pool = reserved
         # delta; the allocated delta is what the graphs pin live).
         _pool_bytes = max(torch.cuda.memory_reserved() - _rsv_before_capture, 0)
@@ -5439,6 +5435,9 @@ class ModelRunner:
                 f"Consider reducing gpu_memory_utilization."
             )
 
+        # The verdict, read alike by every rank: all of them raise, or none. Last, so that
+        # nothing after it can fail on one rank alone.
+        self._capture_vote_or_raise()
         self._graph_pool_bytes = _pool_bytes
         return time.time() - start_time, self.capture_sizes, _pool_bytes
 

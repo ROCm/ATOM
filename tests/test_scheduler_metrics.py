@@ -352,7 +352,7 @@ def test_deferred_free_counts_shared_blocks_once():
     assert ranks[0]["requests_deferred_free"] == 2
     assert ranks[0]["kv_blocks_deferred_free"] == 5
     engine = SimpleNamespace(
-        _wedged_scope=None,
+        graph_faults=list,
         core_mgr=SimpleNamespace(latest_metrics=ranks, get_dp_router_statistics=dict),
     )
     stats = LLMEngine.get_metrics_statistics(engine)
@@ -384,7 +384,7 @@ def test_cache_tiers_preserve_admitted_reuse_through_snapshots():
     ranks[0]["offload"] = {"loaded_tokens": 99999}
     ranks[2] = {"enabled": False, "cache": ranks[0]["cache"]}
     engine = SimpleNamespace(
-        _wedged_scope=None,
+        graph_faults=list,
         core_mgr=SimpleNamespace(latest_metrics=ranks, get_dp_router_statistics=dict),
     )
     exporter, _, _ = create_metrics_exporter()

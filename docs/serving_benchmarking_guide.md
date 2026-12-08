@@ -70,13 +70,17 @@ moved:
    capture?" (a rank that cannot refuses before anything is dropped), then before each step that
    runs collectives, so a rank that fails in host code does not strand its peers in a collective,
    and last the verdict: when any rank failed, every rank drops its graphs and every engine serves
-   eagerly together. Only a recapture votes: the capture at start-up is the one it always was;
+   eagerly together. Only a recapture votes: the capture at start-up runs no collective more than
+   it did and raises what it raised;
 4. the scope ends (admission opens) and the held requests run. The prefix index is dropped (the
    capture may zero the pool).
 
 Body (all optional): `{"timeout": 300, "capture_timeout": 120}`, seconds in `(0, 3600]`:
 `timeout` bounds the drain, `capture_timeout` the capture itself: the watchdog of an engine
 waiting for its ranks (a rank stuck in a collective, or in a vote a stuck peer never reached).
+It cannot tell a slow capture from a stuck one, and its verdict (`wedged`, below) is final: give
+it well more than the capture at start-up took (the `cudagraph capture ... cost` line of the log). One
+call at a time: a second one while the first runs is a 409.
 
 200, every engine has its graphs again:
 
@@ -88,15 +92,18 @@ waiting for its ranks (a rank stuck in a collective, or in a vote a stuck peer n
 ```
 
 `graphs` is `"captured"`, `"eager"` (the runner was started with `enforce_eager`: nothing to
-record) or `"failed"`. Other statuses: 409 `{"detail": reason}` when nothing changed (an engine
-cannot drain, a rank is not ready to capture, a restart is required already); 504 the drain
+record) or `"failed"`. Other statuses: 409 `{"detail": reason}` when no graph was dropped (an
+engine cannot drain, a rank is not ready to capture, a restart is required already; a held request
+whose KV was already loaded has given it back by then and recomputes); 504 the drain
 missed its deadline (nothing changed); 422 malformed body. **500 with the report above** when a
 capture did not end well: `recaptured` is false and each engine's `status` is `"failed"` (the
 graphs are gone on every rank of every engine, which serve eagerly together; `enforce_eager` is
 not touched) or `"wedged"`. The service continues after a `"failed"`: call `POST /recapture`
-again to record them again; success clears the state (sleep / wake has its own graph handling
-and does not read it). `atom:cudagraph_degraded_engines` counts the engines that serve eagerly
-because of it.
+again to record them again; success clears the state. `atom:cudagraph_degraded_engines` counts
+the engines that serve eagerly because of it. Sleep / wake keeps its own graph handling, as
+before: a wake whose capture fails sets `enforce_eager` on that runner, which this state does not
+show and a recapture does not undo (ranks that all run eager answer `"eager"`; ranks that
+disagree refuse, 409).
 
 Two outcomes cannot be recovered in process, and the report says `restart_required: true`:
 
@@ -105,11 +112,13 @@ Two outcomes cannot be recovered in process, and the report says `restart_requir
   collectives, or inside a collective kernel: only the watchdog sees it). The drain scope is not
   left, so the hold stays (the engines cannot exit it cleanly while a rank is stuck); every later
   call is a 409; restart the process.
-- the engines serve eagerly but no capture can succeed any more (a `"failed"` that says so, then
-  409 for every later call): after a failure in the recording on one rank of a TP group, aiter's
-  custom all-reduce keeps the graph buffers the ranks recorded and registers them by position,
-  so the ranks' lists stay unequal (`ranks recorded different numbers of CUDA graph buffers`).
-  A restart brings the graphs back. (The upstream fix is a reset of those buffers; see the PR.)
+- with an aiter that has no `aiter.dist.parallel_state.release_graph_buffers`: the engines serve
+  eagerly but no capture can succeed any more (a `"failed"` that says so, then 409 for every later
+  call). After a failure in the recording on one rank of a TP group, the custom all-reduce keeps
+  the graph buffers the ranks recorded and registers them by position, so the ranks' lists stay
+  unequal (`ranks recorded different numbers of CUDA graph buffers`), and a restart brings the
+  graphs back. Where aiter has that function the runner calls it when it drops its graphs, and
+  this is an ordinary `"failed"`: the next call records them again.
 
 ### Request models
 

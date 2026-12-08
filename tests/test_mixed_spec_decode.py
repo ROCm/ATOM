@@ -226,7 +226,7 @@ def test_idle_decode_keeps_padding_and_deferred_status_contract(
         builder_cls=DeepseekV4AttentionMetadataBuilder,
     )
     runner.enforce_eager = False
-    runner.graphs_off = False
+    runner.graphs_failed = None
     runner.capture_sizes = [4, 2, 1]
     processor = runner.tokenID_processor
     processor.use_spec = speculative

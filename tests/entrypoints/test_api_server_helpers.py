@@ -162,6 +162,28 @@ def test_health_reports_worker_readiness(monkeypatch, state, expected):
     assert response.status_code == expected
 
 
+@pytest.mark.parametrize(
+    "faults,expected", [(["", "wedged"], 503), (["failed", "blocked"], 200)]
+)
+def test_health_is_unavailable_while_a_recapture_left_an_engine_wedged(
+    monkeypatch, faults, expected
+):
+    """Wedged engines are held and need a restart; ones that serve eagerly still serve."""
+    from fastapi.testclient import TestClient
+
+    monkeypatch.setattr(
+        api_server,
+        "engine",
+        SimpleNamespace(
+            core_mgr=SimpleNamespace(is_healthy=lambda: True),
+            graph_faults=lambda: faults,
+        ),
+    )
+    response = TestClient(api_server.app).get("/health")
+    assert response.status_code == expected
+    assert ("wedged" in response.text) == (expected == 503)
+
+
 class TestMultimodalInputs:
     @pytest.mark.parametrize(
         "part",

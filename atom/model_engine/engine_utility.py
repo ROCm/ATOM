@@ -272,8 +272,9 @@ class EngineUtilityHandler:
         # as captured. "failed": it serves eagerly, the next recapture tries again.
         # "blocked": it serves eagerly and no capture can succeed in this process.
         # "wedged": a capture never ended on a rank or a peer and its collectives are
-        # broken. The last two need a restart. The one place the state is held: /health,
-        # the metrics and `LLMEngine.recapture` read it.
+        # broken. The last two need a restart. Pushed with the metrics: /health, the
+        # gauges and `LLMEngine.recapture` read it there (the runner's `graphs_failed`
+        # is what makes the forward eager).
         self.graphs_fault: tuple[str, str] | None = None
         self._weight_sync_in_progress = False
         # Why the current sync can no longer complete. Its later updates and
@@ -1104,8 +1105,10 @@ class EngineUtilityHandler:
             try:
                 # The capture may rewrite the pool: nothing may be left that reads it.
                 self.scheduler.release_held_kv()
-            except RuntimeError as exc:
-                blocked = str(exc)
+            except Exception as exc:  # noqa: BLE001 - told to the ranks, which refuse
+                # Whatever it is: answering here instead would leave the ranks of the
+                # other engines waiting for this engine's in their first vote.
+                blocked = str(exc) or repr(exc)
         payload = RpcPayload(
             request_id=f"{RECAPTURE_CMD}-{uuid.uuid4().hex}", args=(blocked,)
         )

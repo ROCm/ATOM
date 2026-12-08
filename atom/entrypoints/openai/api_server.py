@@ -4528,29 +4528,25 @@ class RecaptureRequest(BaseModel):
     capture_timeout: float = Field(DEFAULT_CAPTURE_TIMEOUT_S, gt=0, le=3600)
 
 
-# One call at a time: a second one waits for the first to end. Only /recapture takes this
-# lock, and the blocking work runs in a thread: /health and /metrics never wait for it.
-_recapture_lock = asyncio.Lock()
-
-
 @_engine_route("/recapture", methods=["POST"])
 async def recapture(request: RecaptureRequest | None = None):
     """Drain the engines and record their CUDA graphs again over the KV pool they hold
     (``LLMEngine.recapture``). 200 with the report when every engine has its graphs
     again. 500 with the report otherwise: the engines serve eagerly and a later call tries
-    again, unless ``restart_required``. 409: nothing changed (an engine cannot, a rank is
-    not ready, a restart is required already). 504: the drain missed its deadline.
+    again, unless ``restart_required``. 409: no graph was dropped (an engine cannot, a
+    rank is not ready, a restart is required already, or another recapture is running:
+    one drain at a time). 504: the drain missed its deadline. The blocking work runs in a
+    thread: /health and /metrics never wait for it.
     """
     request = request or RecaptureRequest()
-    async with _recapture_lock:
-        try:
-            report = await asyncio.to_thread(
-                engine.recapture, request.timeout, request.capture_timeout
-            )
-        except TimeoutError as e:
-            raise HTTPException(status_code=504, detail=f"recapture: {e}")
-        except RuntimeError as e:
-            raise HTTPException(status_code=409, detail=f"recapture: {e}")
+    try:
+        report = await asyncio.to_thread(
+            engine.recapture, request.timeout, request.capture_timeout
+        )
+    except TimeoutError as e:
+        raise HTTPException(status_code=504, detail=f"recapture: {e}")
+    except RuntimeError as e:
+        raise HTTPException(status_code=409, detail=f"recapture: {e}")
     if not report["recaptured"]:
         return JSONResponse(status_code=500, content=report)
     return report

@@ -902,13 +902,11 @@ class AsyncIOProcManager:
                 # still the reason this one never answered.
                 dead = dict(self._dead_ranks)
                 if rank in dead:
-                    unanswered = True
                     error = (
                         f"TP rank {rank} died before answering {func_name!r} "
                         f"(exitcode={dead[rank]})"
                     )
                 elif not self.still_running:
-                    unanswered = True
                     # Teardown stops every rank and their reply threads with
                     # them, so no answer can come any more.
                     cause = f", after TP rank(s) {sorted(dead)} died" if dead else ""
@@ -917,13 +915,12 @@ class AsyncIOProcManager:
                         f"{func_name!r}{cause}"
                     )
                 elif rank < len(procs) and not _alive(procs[rank]):
-                    unanswered = True
                     error = f"TP rank {rank} died before answering {func_name!r}"
                 elif remaining <= 0:
-                    unanswered = True
                     error = f"timed out waiting for {func_name!r} on TP rank {rank}"
                 else:
                     continue
+                unanswered = True  # each reason above is why no answer came
             else:
                 if isinstance(reply, _RpcReceiveError):
                     if reply.request_id != payload.request_id:
