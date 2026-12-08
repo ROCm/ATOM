@@ -2,12 +2,13 @@
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
 # Copyright (c) 2026 ATOM Project Contributors
 
-"""The optimization switches of this example, declared in YAML.
+"""The optimization switches of this example: the ``LUMEN_PATCH`` list, as in FlowGRPO.
 
-``configs/optimizations.yaml`` lists every switch; ``OPT_CONFIG`` names another file with only the
-keys it changes. ``lumen``: ``LumenConfig`` switches (``plugin.enable_lumen``); ``simwam``: the
-patches of this directory. ``SIMWAM_GRPO_<KEY>`` overrides ``simwam.<key>`` and ``LUMEN_PATCH``
-(``,`` or ``:`` separated, as in FlowGRPO) replaces the ``lumen`` section.
+``LUMEN_PATCH`` names patches, ``,`` or ``:`` separated. ``default`` (also when it is unset),
+``bitexact`` and ``none`` stand for the lists in ``PRESETS``, and ``-name`` removes a patch named
+before it: ``LUMEN_PATCH=default:-cuda_graph`` is the default without CUDA graphs. Lumen entries
+become ``LumenConfig`` arguments (``lumen_kwargs``, applied by ``plugin.enable_lumen``); the others
+are the patches of this directory (``on``).
 """
 
 from __future__ import annotations
@@ -15,19 +16,75 @@ from __future__ import annotations
 import logging
 import os
 import re
-from pathlib import Path
 
 logger = logging.getLogger(__name__)
 
 _OFF = {"", "0", "false", "none", "off"}
-DEFAULT_CONFIG = Path(__file__).resolve().parent / "configs" / "optimizations.yaml"
-ENV_PREFIX = "SIMWAM_GRPO_"
+
+# Lumen entries besides LumenConfig's off-by-default switches, which are accepted by name:
+# hf_attn_patch with the modes LumenConfig.hf_attn_patch combines, and lumen_norm="class"
+LUMEN_ATTN = "hf_attn_patch"
+LUMEN_NORM_CLASS = "layernorm_class"
+
+# bit-identical to the same run without them
+EXACT = (
+    "lora_seed",  # seeds every RNG (plus rank) with the config's seed before LoRA A is drawn
+    "ref_cache",
+    "lean_attn",
+    "cuda_graph",
+    "kv_slot",
+    "batched_logp",
+    "shared_kv",
+    "kv_slot_train",
+    "xattn_grouped",
+    "pdm_workers",  # PDM_WORKERS workers; without it, serial scoring
+    "pdm_prefetch",
+    "overlap_reward",
+    "fused_lora",
+    "manual_dp",  # without it, DeepSpeed ZeRO-1
+    "train_graph",
+    "train_grad_flat",
+)
+# faster, not bit-identical
+INEXACT = (
+    "batched_gemm",
+    "batched_logp_nograd",
+    "prefill_graph",
+    "xattn_kv",
+    "aiter_rmsnorm",
+)
+# checks the lean attention, the no-grad graphs and the training graphs against eager on every call
+DEBUG = ("verify",)
+PATCHES = EXACT + INEXACT + DEBUG
+
+PDM_WORKERS = 8
+
+PRESETS = {
+    "none": (),
+    # bit-identical to LUMEN_PATCH=none:hf_attn_patch:mask_fallback
+    "bitexact": (LUMEN_ATTN, "mask_fallback", *EXACT),
+    "default": (
+        LUMEN_ATTN,
+        "mask_fallback",
+        "drop_true_masks",
+        "aiter_backward",
+        LUMEN_NORM_CLASS,
+        "aiter_conv",
+        *EXACT,
+        *INEXACT,
+    ),
+}
+
+# switches that need batched_logp: the training graphs capture one forward per backward, and without the
+# batched call each backward follows several forwards that overwrite the activations it reads (wrong
+# gradients, then NaN log-probs); the other two only act inside the batched call
+NEEDS_BATCHED_LOGP = ("train_graph", "batched_gemm", "batched_logp_nograd")
 
 _RESOLVED = {}
 
 
 def lumen_fields() -> set[str]:
-    """The ``LumenConfig`` switches that default to off: the keys the ``lumen`` section accepts."""
+    """The ``LumenConfig`` switches that default to off, accepted by name (``True``)."""
     import dataclasses
 
     from atomrl.lumen.config import LumenConfig
@@ -35,114 +92,108 @@ def lumen_fields() -> set[str]:
     return {f.name for f in dataclasses.fields(LumenConfig) if f.default is False}
 
 
-def _read(path) -> dict:
-    import yaml
+def _attn_modes() -> tuple[str, ...]:
+    from atomrl.lumen.config import HF_ATTN_MODES
 
-    with open(path, encoding="utf-8") as f:
-        doc = yaml.safe_load(f) or {}
-    unknown = set(doc) - {"lumen", "simwam"}
-    if unknown:
-        raise ValueError(f"{path}: unknown sections {sorted(unknown)}")
-    return {
-        "lumen": dict(doc.get("lumen") or {}),
-        "simwam": dict(doc.get("simwam") or {}),
-    }
+    return HF_ATTN_MODES
 
 
-def _text(value) -> str:
-    if isinstance(value, bool):
-        return "1" if value else "0"
-    return str(value).strip().lower()
-
-
-# switches that need batched_logp: the training graphs capture one forward per backward, and without the
-# batched call each backward follows several forwards that overwrite the activations it reads (wrong
-# gradients, then NaN log-probs); the other two only act inside the batched call
-NEEDS_BATCHED_LOGP = ("train_graph", "batched_gemm", "batched_logp_nograd")
-
-
-def _check_dependencies(simwam: dict) -> None:
+def _check_dependencies(on) -> None:
     """Refuse switch combinations that run but train wrongly, instead of changing them silently."""
-
-    def on(key):
-        return simwam[key] not in _OFF
-
     if not on("batched_logp"):
         bad = [k for k in NEEDS_BATCHED_LOGP if on(k)]
         if bad:
-            env = " ".join(f"{ENV_PREFIX}{k.upper()}=0" for k in bad)
+            drop = ":".join(f"-{k}" for k in bad)
             raise ValueError(
-                f"batched_logp is off, so {', '.join(bad)} must be off too ({env})"
+                f"batched_logp is off, so {', '.join(bad)} must be off too (LUMEN_PATCH ...:{drop})"
             )
     if on("batched_gemm") != on("batched_logp_nograd"):
         # one GEMM over the steps only in training makes the rollout's log-probs differ from the update's
         raise ValueError(
-            "batched_gemm and batched_logp_nograd must be on or off together "
-            f"({ENV_PREFIX}BATCHED_GEMM, {ENV_PREFIX}BATCHED_LOGP_NOGRAD)"
+            "batched_gemm and batched_logp_nograd must be listed together or not at all"
         )
 
 
-def resolve(defaults: dict, overlay: dict, environ) -> dict:
-    """Merge ``overlay`` over ``defaults`` (both as read from YAML), then the environment overrides.
+def resolve(spec: str | None) -> dict:
+    """The patches a ``LUMEN_PATCH`` value names, and the ``LumenConfig`` arguments of its Lumen entries.
 
-    Returns ``{"lumen": [enabled flags], "simwam": {key: lower-case text}}``.
+    Returns ``{"entries": [every listed name], "patches": [the patches of this directory],
+    "lumen": {LumenConfig argument: value}}``, in the order listed.
     """
-    known = set(defaults["simwam"])
-    unknown = set(overlay["simwam"]) - known
-    unknown_lumen = (set(defaults["lumen"]) | set(overlay["lumen"])) - lumen_fields()
-    if unknown or unknown_lumen:
+    modes = _attn_modes()
+    lumen = lumen_fields() | {LUMEN_NORM_CLASS, *modes}
+    names: list[str] = []
+    for token in re.split(r"[,:]", "default" if spec is None else spec):
+        token = token.strip()
+        if not token:
+            continue
+        if token in PRESETS:
+            names += [n for n in PRESETS[token] if n not in names]
+            continue
+        name = token.removeprefix("-")
+        if name not in PATCHES and name not in lumen:
+            raise ValueError(
+                f"LUMEN_PATCH: unknown entry {name!r}; presets {sorted(PRESETS)}, "
+                f"patches {list(PATCHES)}, Lumen {sorted(lumen)}"
+            )
+        if token.startswith("-"):
+            names = [n for n in names if n != name]
+        elif name not in names:
+            names.append(name)
+    listed = set(names)
+    _check_dependencies(lambda key: key in listed)
+    kwargs = {}
+    attn = [m for m in modes if m in listed]
+    if attn and LUMEN_ATTN not in listed:
+        raise ValueError(f"LUMEN_PATCH: {', '.join(attn)} need {LUMEN_ATTN}")
+    if LUMEN_NORM_CLASS in listed and "lumen_norm" in listed:
         raise ValueError(
-            f"unknown switches: simwam {sorted(unknown)}, lumen {sorted(unknown_lumen)}"
+            f"LUMEN_PATCH: {LUMEN_NORM_CLASS} and lumen_norm are exclusive"
         )
-    simwam = {
-        k: _text(v) for k, v in {**defaults["simwam"], **overlay["simwam"]}.items()
+    for name in names:
+        if name == LUMEN_ATTN:
+            kwargs[name] = ",".join(attn) or True
+        elif name == LUMEN_NORM_CLASS:
+            kwargs["lumen_norm"] = "class"
+        elif name in lumen and name not in modes:
+            kwargs[name] = True
+    return {
+        "entries": names,
+        "patches": [n for n in names if n in PATCHES],
+        "lumen": kwargs,
     }
-    for key in known:
-        env = environ.get(ENV_PREFIX + key.upper())
-        if env is not None:
-            simwam[key] = _text(env)
-    _check_dependencies(simwam)
-    lumen = {**defaults["lumen"], **overlay["lumen"]}
-    flags = [k for k, v in lumen.items() if v]
-    spec = environ.get("LUMEN_PATCH")
-    if spec is not None:
-        flags = [
-            k.strip() for k in re.split(r"[,:]", spec) if k.strip().lower() not in _OFF
-        ]
-    return {"lumen": flags, "simwam": simwam}
 
 
-def load(path=None, environ=None) -> dict:
-    """Resolve the switches once per process (``OPT_CONFIG`` or the default file)."""
+def load(environ=None) -> dict:
+    """Resolve ``LUMEN_PATCH`` once per process (``default`` when it is unset)."""
     environ = os.environ if environ is None else environ
-    path = path or environ.get("OPT_CONFIG") or DEFAULT_CONFIG
-    cached = _RESOLVED.get(str(path))
+    spec = environ.get("LUMEN_PATCH")
+    cached = _RESOLVED.get(spec)
     if cached is not None:
         return cached
-    defaults = _read(DEFAULT_CONFIG)
-    overlay = {"lumen": {}, "simwam": {}}
-    if Path(path).resolve() != DEFAULT_CONFIG:
-        overlay = _read(path)
-    out = resolve(defaults, overlay, environ)
-    _RESOLVED[str(path)] = out
+    out = resolve(spec)
+    _RESOLVED[spec] = out
     logger.info(
-        "SimWAM optimizations from %s: lumen=%s, simwam=%s",
-        path,
+        "SimWAM optimizations (LUMEN_PATCH=%s): lumen=%s, patches=%s",
+        "default" if spec is None else spec,
         out["lumen"],
-        out["simwam"],
+        out["patches"],
     )
     return out
 
 
-def text(key: str) -> str:
-    """The resolved value of ``simwam.<key>`` as lower-case text (booleans as ``1`` / ``0``)."""
-    return load()["simwam"][key]
+def on(name: str) -> bool:
+    """Whether the patch ``name`` of this directory is listed."""
+    if name not in PATCHES:
+        raise KeyError(f"not a patch of this example: {name!r}")
+    return name in load()["patches"]
 
 
-def on(key: str) -> bool:
-    return text(key) not in _OFF
+def listed(name: str) -> bool:
+    """Whether ``name`` (a patch or a Lumen entry such as ``drop_true_masks``) is listed."""
+    return name in load()["entries"]
 
 
-def lumen_flags() -> list[str]:
-    """The ``LumenConfig`` switches to turn on (``plugin.enable_lumen``)."""
-    return list(load()["lumen"])
+def lumen_kwargs() -> dict:
+    """The ``LumenConfig`` arguments of the listed Lumen entries (``plugin.enable_lumen``)."""
+    return dict(load()["lumen"])

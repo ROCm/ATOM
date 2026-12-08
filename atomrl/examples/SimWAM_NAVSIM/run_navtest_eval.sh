@@ -6,7 +6,7 @@
 # NAVSIM navtest inference for a LoRA-merged FlowGRPO checkpoint with SimWAM's eval script;
 # the trajectories it saves are then scored with the official PDM weights.
 # Applies patches/eval_navsim_lumen.patch to the SimWAM checkout once (merged-checkpoint
-# loading and the Lumen flags of OPT_CONFIG inside the eval).
+# loading and the Lumen entries of LUMEN_PATCH inside the eval).
 #
 # Usage (container):
 #   WORK=/path/to/work CKPT=/path/to/step_020000.pt bash run_navtest_eval.sh
@@ -24,7 +24,12 @@ export NAVSIM_SPLIT=navtest
 export HYDRA_FULL_ERROR=1
 mkdir -p "$OUT"
 
-if ! grep -q "Lumen patches enabled" "$SIMWAM/experiments/navsim/eval_navsim.py"; then
+EVAL_PY="$SIMWAM/experiments/navsim/eval_navsim.py"
+if grep -q "import lumen_flags" "$EVAL_PY"; then
+  # an earlier version of the patch; SimWAM is otherwise unmodified
+  git -C "$SIMWAM" checkout -- experiments/navsim/eval_navsim.py
+fi
+if ! grep -q "Lumen patches enabled" "$EVAL_PY"; then
   git -C "$SIMWAM" apply "$HERE/patches/eval_navsim_lumen.patch"
 fi
 

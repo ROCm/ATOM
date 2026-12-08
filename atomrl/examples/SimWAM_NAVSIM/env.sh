@@ -11,8 +11,8 @@ SIMWAM="${SIMWAM_ROOT:-${WORK:?set WORK or SIMWAM_ROOT}/src/SimWAM}"
 if [[ -n "${CUDA_VISIBLE_DEVICES:-}" ]]; then
   export HIP_VISIBLE_DEVICES="${HIP_VISIBLE_DEVICES:-$CUDA_VISIBLE_DEVICES}"
 fi
-# optimization switches (options.py); configs/optimizations_bitexact.yaml for the bit-identical mode
-export OPT_CONFIG="${OPT_CONFIG:-$HERE/configs/optimizations.yaml}"
+# optimization switches: LUMEN_PATCH (options.py), default when unset; LUMEN_PATCH=bitexact for the
+# bit-identical mode
 export DIFFSYNTH_MODEL_BASE_PATH="${DIFFSYNTH_MODEL_BASE_PATH:-$SIMWAM/checkpoints}"
 export NUPLAN_MAP_VERSION="${NUPLAN_MAP_VERSION:-nuplan-maps-v1.0}"
 export NUPLAN_MAPS_ROOT="${NUPLAN_MAPS_ROOT:-$SIMWAM/data/navsim/maps}"

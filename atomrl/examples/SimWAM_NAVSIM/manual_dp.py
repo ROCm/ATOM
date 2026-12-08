@@ -176,7 +176,7 @@ def _drop_deepspeed_check(fn) -> None:
         raise RuntimeError(
             f"manual_dp: expected one DeepSpeed check in SimWAMGRPOTrainer.__init__, found "
             f"{len(fn.body) - len(body)}; SimWAM changed, so update manual_dp.py or set "
-            "SIMWAM_GRPO_MANUAL_DP=0 to train with DeepSpeed"
+            "LUMEN_PATCH=default:-manual_dp to train with DeepSpeed"
         )
     fn.body = body
 

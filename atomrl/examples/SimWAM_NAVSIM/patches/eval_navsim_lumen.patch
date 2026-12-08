@@ -15,10 +15,10 @@ index b5b93cb..c3485c6 100644
 +    atomrl_root = os.environ["ATOMRL_ROOT"]
 +    if atomrl_root not in sys.path:
 +        sys.path.insert(0, atomrl_root)
-+    from examples.SimWAM_NAVSIM.options import lumen_flags
++    from examples.SimWAM_NAVSIM.options import lumen_kwargs
 +    from examples.SimWAM_NAVSIM.plugin import enable_lumen
 +
-+    lumen_spec = lumen_flags()
++    lumen_spec = lumen_kwargs()
 +    enable_lumen(model, lumen_spec)
 +    logging.info("Lumen patches enabled: %s", lumen_spec)
  

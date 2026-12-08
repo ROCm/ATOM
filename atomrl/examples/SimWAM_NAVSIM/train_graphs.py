@@ -21,7 +21,6 @@ from examples.SimWAM_NAVSIM.plugin import (
     _GRAD_FLAT,
     _KV_TRAIN_SLOTS,
     _LEAN_ATTN,
-    _OFF,
     _STATS,
     _XKV,
     _copy_changed,
@@ -47,7 +46,10 @@ def install_train_graphs() -> None:
     """
     if not options.on("train_graph"):
         return
-    if os.environ.get("ACCELERATE_USE_DEEPSPEED", "false").strip().lower() not in _OFF:
+    if (
+        os.environ.get("ACCELERATE_USE_DEEPSPEED", "false").strip().lower()
+        not in options._OFF
+    ):
         logger.info(
             "Training CUDA graphs need manual_dp (not DeepSpeed); not installed"
         )
@@ -59,7 +61,7 @@ def install_train_graphs() -> None:
         return
     inner = ActionGRPOMixin.action_velocity
     eager = getattr(inner, "eager", None) or inner
-    verify = options.on("train_graph_verify")
+    verify = options.on("verify")
     # eager calls before a capture
     warmup = 3
     graphs = {}
