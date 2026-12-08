@@ -124,6 +124,7 @@ def _model(projs, writes):
         layers.append(layer)
     model.layers = nn.ModuleList(layers)
     model.fc = nn.Identity()
+    model._fc_tp = 1
     model.hidden_norm = GemmaRMSNorm(H, eps=1e-6).cuda()
     model.hidden_norm.weight.data = (torch.randn(H, device="cuda") * 0.3).to(
         torch.bfloat16
@@ -165,6 +166,38 @@ def test_one_gemm_context_kv_writes_each_layers_kv(projs, rows):
         ulps = _row_ulps(torch.cat([k, v], 1), torch.cat([rk, rv], 1))
         worst = max(worst, float(ulps.max()))
     assert worst <= 1.0, worst  # measured worst on gfx950: 0.25
+
+
+def test_fc_out_gathers_each_ranks_columns(monkeypatch):
+    """Under TP the draft's ``fc`` gives this rank's output columns and
+    `_fc_out` gathers every rank's along the last dim: the whole projection."""
+    torch.manual_seed(0)
+    tp, rows = 4, 8
+    taps = [(torch.randn(rows, H, device="cuda")).to(torch.bfloat16) for _ in "ab"]
+    full = nn.Linear(2 * H, H, bias=False).cuda().to(torch.bfloat16)
+    shards = full.weight.chunk(tp, dim=0)
+    rank = 1
+    calls = []
+
+    class _Group:
+        device_communicator = None
+
+        def all_gather(self, out, use_custom, dim):
+            calls.append((use_custom, dim))
+            x = dspark.MiniMaxM3DSpark.concat_taps(taps)
+            parts = [x @ w.t() for w in shards]
+            assert torch.equal(out, parts[rank])
+            return torch.cat(parts, dim=dim)
+
+    monkeypatch.setattr(dspark, "get_tp_group", lambda: _Group())
+    model = dspark.MiniMaxM3DSpark.__new__(dspark.MiniMaxM3DSpark)
+    nn.Module.__init__(model)
+    model.fc = nn.Linear(2 * H, H // tp, bias=False).cuda().to(torch.bfloat16)
+    model.fc.weight.data = shards[rank].clone()
+    model._fc_tp = tp
+    got = model._fc_out(taps)
+    assert calls == [(False, -1)]
+    torch.testing.assert_close(got, full(torch.cat(taps, dim=-1)))
 
 
 class _Proj(nn.Module):
