@@ -436,6 +436,18 @@ if [ "$TYPE" == "benchmark" ]; then
   BENCH_KIND="${BENCH_KIND:-random}"
   ATOM_BUNDLE_WORK="${ATOM_BUNDLE_WORK:-$PWD/benchmark-evidence/${RESULT_FILENAME}}"
   mkdir -p "$ATOM_BUNDLE_WORK"
+  # Read-only stall diagnostics, reported once the run ends: every second a
+  # GPU process's KFD queues were evicted, beside what khugepaged / compaction
+  # did in it (a decode frozen for seconds while the median is unchanged).
+  KFD_THP_SAMPLER="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)/kfd_thp_sampler.sh"
+  KFD_THP_DIR=/tmp/atom_kfd_thp
+  bash "$KFD_THP_SAMPLER" start "$KFD_THP_DIR" || true
+  kfd_thp_report() {
+    bash "$KFD_THP_SAMPLER" stop "$KFD_THP_DIR" || true
+    echo "========== KFD eviction / THP report =========="
+    bash "$KFD_THP_SAMPLER" report "$KFD_THP_DIR" || true
+    bash "$KFD_THP_SAMPLER" smaps || true
+  }
   AGENTIC_OUT_DIR="$ATOM_BUNDLE_WORK/aiperf"
   PROFILE_ARG=""
   if [ "${ENABLE_TORCH_PROFILER:-0}" == "1" ]; then
@@ -511,6 +523,7 @@ if [ "$TYPE" == "benchmark" ]; then
     "$ATOM_CLIENT_LOG" "$benchmark_stuck_polls"
   DRAIN_RC=$?
   set -e
+  kfd_thp_report
   if [ "$DRAIN_RC" -ne 0 ]; then
     echo "wait_infer_drain.sh exit=$DRAIN_RC — killing benchmark pgid $CLIENT_PID"
     stop_benchmark_client
