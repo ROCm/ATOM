@@ -992,8 +992,11 @@ class Scheduler:
         # Speculative decoding. A P/D producer is excluded for the same reason
         # `PrefillScheduler` is: it prefills, samples T0 and hands the request
         # off, so it never proposes. That holds for every producer, so this
-        # does not follow the runner's deferred-output decision, which
-        # additionally asks whether the model keeps recurrent state.
+        # does not follow the deferred-output decision (`defers_output`): a
+        # producer defers unless PP > 1, and the request whose final chunk ran
+        # holds its T0 in flight and is not decoded on P (`holds_t0`).
+        # `ATOM_PD_PRODUCER_DEFER_OUTPUT=0` restores the previous rule, under
+        # which a producer with recurrent state runs undeferred.
         # Leaving speculation on here would still pad every sequence with
         # `mtp_k` placeholders and size its decode window to `mtp_k + 1`, and
         # the padding holds `num_tokens` `mtp_k` short of `max_tokens` so the

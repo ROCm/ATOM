@@ -33,8 +33,12 @@ def kv_config_has_producer(kv_config: object) -> bool:
 
     Both the scheduler and the model runner branch on this: a producer
     prefills and hands the request off after one token, so it never
-    speculates. It still defers output (unless its attention keeps recurrent
-    state), so surfacing that token can take one extra q=1 decode.
+    speculates. It still defers output unless PP > 1, also with recurrent
+    state (`defers_output`): the request whose final chunk ran holds its T0
+    in flight and is not decoded on P (`Scheduler.holds_t0`).
+    `ATOM_PD_PRODUCER_DEFER_OUTPUT=0` restores the previous rule: a producer
+    with recurrent state runs undeferred, and a paged one surfaces that token
+    with one extra q=1 decode.
     """
     if not isinstance(kv_config, dict):
         return False
