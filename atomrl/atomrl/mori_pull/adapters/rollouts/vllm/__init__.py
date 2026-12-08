@@ -2,20 +2,21 @@
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
 # Copyright (c) 2026 ATOM Project Contributors
 
-"""vLLM rollout adapter: layout key, probe, shard maps and the worker mixin.
+"""vLLM rollout adapter.
 
-``adapter`` has ``VllmAdapter``, ``VllmRuntimeSide`` and ``layout_key``; ``probe`` the CPU
-vLLM and its rank capture; ``shard_maps`` the torchrun entry point; ``worker`` the mixin a
-vLLM worker extension inherits. Names are loaded on first use so importing the worker
-mixin does not import the probe.
+``adapter``: ``VllmAdapter``, ``layout_key`` and the supported engine arguments.
+``runtime``: ``VllmRuntimeSide`` and ``VllmWeightSyncMixin``, used in the live engine.
+``model``: one rank on CPU (``CpuVllm``). ``probe`` and ``probe_worker``: every rank
+under torchrun. Names load on first use, so importing the mixin does not import vLLM's
+probe code.
 """
 
 _EXPORTS = {
     "VllmAdapter": "adapter",
-    "VllmRuntimeSide": "adapter",
+    "VllmRuntimeSide": "runtime",
     "layout_key": "adapter",
-    "check_engine_args": "probe",
-    "VllmWeightSyncMixin": "worker",
+    "check_engine_args": "adapter",
+    "VllmWeightSyncMixin": "runtime",
 }
 
 __all__ = [

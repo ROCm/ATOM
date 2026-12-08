@@ -460,7 +460,7 @@ class vLLMColocateWorkerExtension:
 
     def weight_sync_call(self, fn: str, kw: dict | None = None) -> object:
         """Rollout-rank target of ``weight_sync.backend=mori_pull``."""
-        from atomrl.mori_pull.adapters.rollouts.vllm.worker import (
+        from atomrl.mori_pull.adapters.rollouts.vllm.runtime import (
             VllmWeightSyncMixin,
         )
 

@@ -71,7 +71,7 @@ class Replicas:
 class TrainerModelFactory(Protocol):
     """How an RL framework builds one trainer rank, for the offline probe.
 
-    the torchrun probe worker (``atomrl.mori_pull.derive.trainer_worker``) instantiates the factory
+    the torchrun probe worker (``atomrl.mori_pull.derive.trainer_probe_worker``) instantiates the factory
     with no arguments on every rank, after joining a gloo process group, with one GPU
     visible and the weights on CPU. The framework implements it with its own model
     construction and HF loading, so the probe maps the layout the job trains.

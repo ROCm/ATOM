@@ -35,8 +35,8 @@ def code_versions(adapters=()) -> dict:
     root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
     paths = (
         "derive/source_map.py",
-        "derive/trainer_worker.py",
-        "derive/trainer_ranks.py",
+        "derive/trainer_probe_worker.py",
+        "derive/trainer_probe.py",
         "derive/join.py",
         "build/builder.py",
         *(p for a in adapters for p in a.code_paths),

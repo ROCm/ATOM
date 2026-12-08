@@ -43,7 +43,7 @@ class FactoryTrainerAdapter:
         return out
 
     def _trainer(self, model_dir, out, engine_config, n_trainer, all_ranks, factory):
-        from atomrl.mori_pull.derive.trainer_ranks import SimulatedTrainer
+        from atomrl.mori_pull.derive.trainer_probe import SimulatedTrainer
 
         return SimulatedTrainer(
             model_dir, out, engine_config, n_trainer, _require(factory), all_ranks

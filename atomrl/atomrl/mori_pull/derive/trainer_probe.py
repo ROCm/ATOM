@@ -16,7 +16,7 @@ from atomrl.mori_pull.derive.source_map import ParamMap, SourceMap
 
 
 class SimulatedTrainer:
-    """Trainer ranks simulated by ``trainer_worker`` (torchrun, gloo, CPU).
+    """Trainer ranks simulated by ``trainer_probe_worker`` (torchrun, gloo, CPU).
 
     Each rank's map comes from ``factory``, a ``TrainerModelFactory`` (``module:Class``)
     that builds and loads the rank as the framework does, under the run's engine
@@ -51,7 +51,7 @@ class SimulatedTrainer:
     def _run(self, real: bool) -> None:
         cmd = [
             "-m",
-            "atomrl.mori_pull.derive.trainer_worker",
+            "atomrl.mori_pull.derive.trainer_probe_worker",
             "--factory",
             self.factory,
             "--model",

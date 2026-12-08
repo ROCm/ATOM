@@ -16,8 +16,8 @@ replica kinds (``Replicas.leaders``), or shares the factory's ``build_group`` wi
 rank that does. The others write their leaders and stop; ``--all-ranks`` builds
 every rank instead, to check that the copies really match.
 
-    torchrun --nproc-per-node 4 -m atomrl.mori_pull.derive.trainer_worker \\
-        --factory atomrl.mori_pull.adapters.trainers.megatron.factory:MegatronFactory \\
+    torchrun --nproc-per-node 4 -m atomrl.mori_pull.derive.trainer_probe_worker \\
+        --factory atomrl.mori_pull.adapters.trainers.megatron.model:MegatronFactory \\
         --model /data/rl_data/models/Qwen3-8B-Base --out /tmp/maps \\
         --engine-config /tmp/maps/trainer_engine_config.json
 """

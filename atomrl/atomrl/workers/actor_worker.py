@@ -1724,7 +1724,7 @@ class AtomActorWorker(BaseWorker):
         from atomrl.mori_pull import runtime
 
         def side():
-            from atomrl.mori_pull.adapters.trainers.megatron.adapter import (
+            from atomrl.mori_pull.adapters.trainers.megatron.runtime import (
                 MegatronChunksSide,
             )
 

@@ -9,7 +9,7 @@ whole experts across that group instead of tensor-sharding each expert. Ranks ru
 the same ``load_weights`` and post-processing as ``CpuVllm``. ``--real`` saves the
 loaded parameters for verification.
 
-    torchrun --nproc-per-node 2 -m atomrl.mori_pull.adapters.rollouts.vllm.shard_maps \\
+    torchrun --nproc-per-node 2 -m atomrl.mori_pull.adapters.rollouts.vllm.probe_worker \\
         --model /data/rl_data/models/Qwen3-8B-Base --out /tmp/maps --tp 2
 """
 
@@ -23,7 +23,7 @@ import time
 import torch
 
 from atomrl.mori_pull import hooks
-from atomrl.mori_pull.adapters.rollouts.vllm.probe import CpuVllm
+from atomrl.mori_pull.adapters.rollouts.vllm.model import CpuVllm
 from atomrl.mori_pull.derive.source_map import CheckpointIndex, capture
 
 

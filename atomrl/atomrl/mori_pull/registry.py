@@ -24,7 +24,7 @@ KINDS = (TRAINERS, ROLLOUTS)
 _BUILTIN: dict[str, dict[str, str]] = {
     TRAINERS: {
         "megatron": "atomrl.mori_pull.adapters.trainers.megatron.adapter:MegatronAdapter",
-        "factory": "atomrl.mori_pull.adapters.trainers.factory:FactoryTrainerAdapter",
+        "factory": "atomrl.mori_pull.adapters.trainers.factory.adapter:FactoryTrainerAdapter",
     },
     ROLLOUTS: {
         "vllm": "atomrl.mori_pull.adapters.rollouts.vllm.adapter:VllmAdapter",

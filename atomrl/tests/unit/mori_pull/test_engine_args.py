@@ -7,7 +7,7 @@
 import json
 
 import pytest
-from atomrl.mori_pull.adapters.rollouts.vllm.probe import (
+from atomrl.mori_pull.adapters.rollouts.vllm.adapter import (
     ONLINE_QUANTIZATION,
     check_engine_args,
     map_engine_args,

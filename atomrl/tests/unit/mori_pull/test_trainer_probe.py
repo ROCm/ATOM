@@ -11,7 +11,7 @@ import pytest
 import torch
 import torch.distributed as dist
 from atomrl.mori_pull.adapters.protocols import Replicas
-from atomrl.mori_pull.derive.trainer_ranks import SimulatedTrainer
+from atomrl.mori_pull.derive.trainer_probe import SimulatedTrainer
 from safetensors.torch import save_file
 
 pytestmark = pytest.mark.skipif(not shutil.which("torchrun"), reason="needs torchrun")
@@ -19,7 +19,7 @@ pytestmark = pytest.mark.skipif(not shutil.which("torchrun"), reason="needs torc
 _ROOT = os.path.dirname(
     os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 )
-_FACTORY = "tests.unit.mori_pull.test_trainer_worker:ToyFactory"
+_FACTORY = "tests.unit.mori_pull.test_trainer_probe:ToyFactory"
 
 TP = 2
 

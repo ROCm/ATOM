@@ -211,7 +211,7 @@ def test_trainer_factory_reaches_the_probe_and_keys_the_cache(tmp_path):
             trainer_factory=factory,
         )
 
-    factory = "atomrl.mori_pull.adapters.trainers.megatron.factory:MegatronFactory"
+    factory = "atomrl.mori_pull.adapters.trainers.megatron.model:MegatronFactory"
     try:
         default, framework = build(None), build(factory)
     finally:
