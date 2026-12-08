@@ -394,8 +394,11 @@ class MergedBF16Linears(nn.Module):
         return y.split([linear.weight.shape[0] for linear in self.linears()], dim=-1)
 
 
-# At this many rows and above the merged front GEMM measured slower than the
-# three split GEMMs (8.9K-token prefill +0.55% TTFT, gfx950 TP8), so they run apart.
+# At this many rows and above the front runs split. On TP8 these steps take
+# `row_sharded_moe`, which never merges: there the merged GEMM measured slower
+# (8.9K-token prefill +0.55% TTFT, gfx950). This bound itself acts only where
+# the row tail does not apply, mainly TP < 8; that case was not timed, and the
+# bound keeps it on the same split front as TP8.
 _FRONT_MERGE_MAX_ROWS = 4096
 
 
