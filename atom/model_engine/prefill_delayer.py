@@ -505,8 +505,8 @@ class PrefillDelayer:
         "_prefill_executed_since_last_decision",
         "_prefill_only_since_last_decision",
         "_prefill_ps_per_cost",
-        "_prev_queued_prefill",
         "_prev_prefillable",
+        "_prev_queued_prefill",
         "_prev_running_dec",
         # buffer / episode state
         "_ramp_done",
