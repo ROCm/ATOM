@@ -22,6 +22,7 @@ from atom.model_ops.spec_sampling.sampling_filter import (
     RowFilters,
     _counted_row,
     _logit_key,
+    _logits_row_ptr,
     _request_filter,
     _request_of_row,
     filter_scratch,
@@ -42,7 +43,8 @@ _RATIO_BLOCK_V = 4096
 
 @triton.jit(do_not_specialize=_BATCH_COUNTS + ["search_steps", "top_k_val"])
 def _ratio_stats_kernel(
-    logits_ptr,  # [num_tokens, V] raw target logits
+    logits_ptr,  # raw target logits
+    logits_rows_ptr,  # [num_tokens] or None when already gathered
     cu_num_draft_tokens_ptr,  # [batch_size]
     temperatures_ptr,  # [batch_size] fp32, pre-clamped
     part_max_ptr,  # [n_tiles, num_tokens] fp32: max of logits / T
@@ -93,7 +95,7 @@ def _ratio_stats_kernel(
     offs = tile * BLOCK_V + tl.arange(0, BLOCK_V)
     vmask = offs < vocab_size
     x = tl.load(
-        logits_ptr + row.to(tl.int64) * logits_row_stride + offs,
+        _logits_row_ptr(logits_ptr, logits_rows_ptr, row, logits_row_stride) + offs,
         mask=vmask,
         other=float("-inf"),
     ).to(tl.float32)
@@ -164,6 +166,7 @@ def filter_floor(
     work: FilterScratch,
     runs: tuple[torch.Tensor, torch.Tensor] | None,
     stats_block_v: int,
+    logits_rows: torch.Tensor | None = None,
 ) -> None:
     """Each filtered draft row's floor, and its p's normalizer renormalized
     over the survivors.
@@ -183,6 +186,7 @@ def filter_floor(
             runs,
             stats_block_v,
             _FILTER_COUNT_MAX_K,
+            logits_rows,
         )
     if filters.descends:
         descend_floor(
@@ -193,6 +197,7 @@ def filter_floor(
             rows,
             (work.filter_f32, work.floor_mass, work.filter_i32, work.floor_counts),
             _FILTER_COUNT_MAX_K if filters.counts else 0,
+            logits_rows,
         )
 
 
@@ -203,6 +208,7 @@ def _ratio_target_p(
     top_ks: int | torch.Tensor | None,
     top_ps: float | torch.Tensor | None,
     work: TargetPScratch,
+    logits_rows: torch.Tensor | None = None,
 ) -> bool:
     """Each draft row's p, and p_f where its request filters.
 
@@ -215,7 +221,8 @@ def _ratio_target_p(
     Returns whether the batch filters at all; ``row_floor`` is written only
     then.
     """
-    num_tokens, vocab_size = target_logits.shape
+    vocab_size = target_logits.shape[1]
+    num_tokens = target_logits.shape[0] if logits_rows is None else logits_rows.numel()
     batch_size = cu_num_draft_tokens.shape[0]
     n_tiles = triton.cdiv(vocab_size, _RATIO_BLOCK_V)
     stride = target_logits.stride(0)
@@ -226,6 +233,7 @@ def _ratio_target_p(
     runs = work.filter.runs if filters.counts else (None, None)
     _ratio_stats_kernel[(num_tokens, n_tiles)](
         target_logits,
+        logits_rows,
         cu_num_draft_tokens,
         temperatures,
         work.part_max,
@@ -275,5 +283,6 @@ def _ratio_target_p(
         work.filter,
         runs,
         _RATIO_BLOCK_V,
+        logits_rows,
     )
     return True

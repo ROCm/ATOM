@@ -18,6 +18,7 @@ from atom.model_ops.spec_sampling.sampling_filter import (
     _counted_row,
     _key_logit,
     _logit_key,
+    _logits_row_ptr,
     _request_filter,
     _request_of_row,
 )
@@ -52,8 +53,7 @@ def _key_search(keys, weight, top_k, KEY_BITS: tl.constexpr):
 
 @triton.jit
 def _count_floor(
-    logits_ptr,
-    row_base,
+    logits_row,
     runs_ptr,
     n_runs,
     vocab_size,
@@ -76,7 +76,7 @@ def _count_floor(
     run = tl.load(runs_ptr + j, mask=j < n_runs, other=0)
     ids = run[:, None] * RUN + tl.arange(0, RUN)[None, :]
     real = (j < n_runs)[:, None] & (ids < vocab_size)
-    x = tl.load(logits_ptr + row_base + ids, mask=real, other=float("-inf"))
+    x = tl.load(logits_row + ids, mask=real, other=float("-inf"))
     keys = _logit_key(x.to(tl.float32), KEY_BITS)
     above = real & (keys > low)
     n_above = tl.sum(tl.sum(above.to(tl.int32), axis=1), axis=0)
@@ -94,7 +94,8 @@ def _count_floor(
 
 @triton.jit(do_not_specialize=_BATCH_COUNTS + ["top_k_val", "search_steps"])
 def _ratio_filter_count_kernel(
-    logits_ptr,  # [num_tokens, V] raw target logits
+    logits_ptr,  # raw target logits
+    logits_rows_ptr,  # [num_tokens] or None when already gathered
     cu_num_draft_tokens_ptr,  # [batch_size]
     temperatures_ptr,  # [batch_size] fp32, pre-clamped
     top_k_ptr,
@@ -163,7 +164,7 @@ def _ratio_filter_count_kernel(
         tl.debug_barrier()
         tl.store(runs_ptr + slot, g[None, :], mask=up)
         tl.debug_barrier()
-        row_base = row.to(tl.int64) * logits_row_stride
+        row_base = _logits_row_ptr(logits_ptr, logits_rows_ptr, row, logits_row_stride)
         row_max = tl.load(row_max_ptr + row)
         inv_z = tl.load(row_inv_z_ptr + row)
         # Exactly one window (previous width, width] holds n_runs: WIDTHS
@@ -176,7 +177,6 @@ def _ratio_filter_count_kernel(
         for w in tl.static_range(len(WIDTHS)):
             if (n_runs > below) & (n_runs <= WIDTHS[w]):
                 cut, mass = _count_floor(
-                    logits_ptr,
                     row_base,
                     runs_ptr,
                     n_runs,
@@ -212,18 +212,21 @@ def count_floor(
     runs: tuple[torch.Tensor, torch.Tensor],
     stats_block_v: int,
     max_k: int,
+    logits_rows: torch.Tensor | None = None,
 ) -> None:
     """Each counted row's floor and renormalized ``row_inv_z``, in ``rows =
     (row_max, row_inv_z, row_floor)``; every other row's floor is -inf.
     ``runs = (run_max, run_at_max)`` are what the stats pass kept per
     ``stats_block_v`` tile; ``max_k`` is the largest top-k it counted."""
-    num_tokens, vocab_size = target_logits.shape
+    vocab_size = target_logits.shape[1]
+    num_tokens = target_logits.shape[0] if logits_rows is None else logits_rows.numel()
     batch_size = cu_num_draft_tokens.shape[0]
     n_tiles = triton.cdiv(vocab_size, stats_block_v)
     row_max, row_inv_z, row_floor = rows
     run_max, run_at_max = runs
     _ratio_filter_count_kernel[(num_tokens,)](
         target_logits,
+        logits_rows,
         cu_num_draft_tokens,
         temperatures,
         *filters.args,

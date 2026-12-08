@@ -35,6 +35,7 @@ from atom.model_ops.spec_sampling.sampling_filter import (
     _FILTER_COUNT_MAX_K,
     RowFilters,
     _count_below,
+    _logits_row_ptr,
     row_filters,
 )
 from atom.model_ops.spec_sampling.sampling_scratch import (
@@ -159,9 +160,8 @@ def _stored_q(q_ids_ptr, q_probs_ptr, q_row, n, x, BLOCK_Q: tl.constexpr):
 
 @triton.jit
 def _target_p_of(
-    logits_ptr,
+    logits_row,
     row,
-    logits_row_stride,
     x,
     temp,
     row_max_ptr,
@@ -171,9 +171,7 @@ def _target_p_of(
 ):
     """``p_f(x)`` of one draft row: the tempered softmax at ``x`` from the
     row's max and 1/Z, and under ``FILTER`` 0 below the row's floor."""
-    logit = tl.load(logits_ptr + row.to(tl.int64) * logits_row_stride + x).to(
-        tl.float32
-    )
+    logit = tl.load(logits_row + x).to(tl.float32)
     p = tl.exp(logit / temp - tl.load(row_max_ptr + row)) * tl.load(row_inv_z_ptr + row)
     if FILTER:
         # Filtered out: p_f(x) is 0, so x is rejected whatever q.
@@ -217,9 +215,8 @@ def _draft_q_of(
 
 @triton.jit
 def _block_residual_mass(
-    logits_ptr,
+    logits_row,
     row,
-    logits_row_stride,
     temp,
     row_max_ptr,
     row_inv_z_ptr,
@@ -250,9 +247,8 @@ def _block_residual_mass(
             tl.load(q_probs_ptr + q_row * q_width + offs, mask=mask, other=0.0)
         )
         p = _target_p_tile(
-            logits_ptr,
+            logits_row,
             row,
-            logits_row_stride,
             ids,
             mask,
             temp,
@@ -275,7 +271,8 @@ def _ratio_accept_kernel(
     cu_num_draft_tokens_ptr,  # [batch_size]
     input_ids_ptr,  # the step's input ids
     target_logits_indices_ptr,  # [num_tokens]
-    logits_ptr,  # [num_tokens, V] raw target logits
+    logits_ptr,  # raw target logits
+    logits_rows_ptr,  # [num_tokens] or None when already gathered
     temperatures_ptr,  # [batch_size] fp32, pre-clamped
     row_max_ptr,  # [num_tokens] fp32
     row_inv_z_ptr,  # [num_tokens] fp32
@@ -362,9 +359,10 @@ def _ratio_accept_kernel(
                 row = start_idx + pos
                 x = _draft_token(input_ids_ptr, target_logits_indices_ptr, row)
                 p = _target_p_of(
-                    logits_ptr,
+                    _logits_row_ptr(
+                        logits_ptr, logits_rows_ptr, row, logits_row_stride
+                    ),
                     row,
-                    logits_row_stride,
                     x,
                     temp,
                     row_max_ptr,
@@ -393,10 +391,12 @@ def _ratio_accept_kernel(
                 )
                 h = weight
                 if pos + 1 < num_draft_tokens:
+                    next_row = row + 1
                     mass = _block_residual_mass(
-                        logits_ptr,
-                        row + 1,
-                        logits_row_stride,
+                        _logits_row_ptr(
+                            logits_ptr, logits_rows_ptr, next_row, logits_row_stride
+                        ),
+                        next_row,
                         temp,
                         row_max_ptr,
                         row_inv_z_ptr,
@@ -442,9 +442,10 @@ def _ratio_accept_kernel(
                 accept = x == target_argmax
             else:
                 p = _target_p_of(
-                    logits_ptr,
+                    _logits_row_ptr(
+                        logits_ptr, logits_rows_ptr, row, logits_row_stride
+                    ),
                     row,
-                    logits_row_stride,
                     x,
                     temp,
                     row_max_ptr,
@@ -500,9 +501,8 @@ def _ratio_accept_kernel(
 
 @triton.jit
 def _target_p_tile(
-    logits_ptr,
+    logits_row,
     row,
-    logits_row_stride,
     offs,
     vmask,
     temp,
@@ -515,7 +515,7 @@ def _target_p_tile(
     max and 1/Z, 0 on masked lanes and, under ``FILTER``, below the row's
     floor. The residual race and its p fallback both race this p."""
     x = tl.load(
-        logits_ptr + row.to(tl.int64) * logits_row_stride + offs,
+        logits_row + offs,
         mask=vmask,
         other=float("-inf"),
     ).to(tl.float32)
@@ -529,7 +529,8 @@ def _target_p_tile(
 def _ratio_residual_race_kernel(
     residual_row_ptr,  # [batch_size] int32, the rejecting row, or -1
     cu_num_draft_tokens_ptr,  # [batch_size]
-    logits_ptr,  # [num_tokens, V] raw target logits
+    logits_ptr,  # raw target logits
+    logits_rows_ptr,  # [num_tokens] or None when already gathered
     temperatures_ptr,  # [batch_size] fp32
     row_max_ptr,  # [num_tokens] fp32
     row_inv_z_ptr,  # [num_tokens] fp32
@@ -569,9 +570,8 @@ def _ratio_residual_race_kernel(
         offs = tile_lo + tl.arange(0, BLOCK_V)
         vmask = offs < vocab_size
         p = _target_p_tile(
-            logits_ptr,
+            _logits_row_ptr(logits_ptr, logits_rows_ptr, row, logits_row_stride),
             row,
-            logits_row_stride,
             offs,
             vmask,
             temp,
@@ -621,7 +621,8 @@ def _ratio_residual_pick_kernel(
     cu_num_draft_tokens_ptr,  # [batch_size]
     part_key_ptr,
     part_idx_ptr,
-    logits_ptr,  # [num_tokens, V] raw target logits, for the fallback only
+    logits_ptr,  # raw target logits, for the fallback only
+    logits_rows_ptr,  # [num_tokens] or None when already gathered
     temperatures_ptr,  # [batch_size] fp32
     row_max_ptr,  # [num_tokens] fp32
     row_inv_z_ptr,  # [num_tokens] fp32
@@ -671,13 +672,15 @@ def _ratio_residual_pick_kernel(
             # row_argmax fallback below rather than emitting id 0.
             pbest = 0.0
             token = 2147483647
+            logits_row = _logits_row_ptr(
+                logits_ptr, logits_rows_ptr, row, logits_row_stride
+            )
             for v_start in range(0, vocab_size, BLOCK_V):
                 v = v_start + tl.arange(0, BLOCK_V)
                 vmask = v < vocab_size
                 p = _target_p_tile(
-                    logits_ptr,
+                    logits_row,
                     row,
-                    logits_row_stride,
                     v,
                     vmask,
                     temp,
@@ -713,16 +716,20 @@ def _ratio_sample(
     cu_num_draft_tokens: torch.Tensor,
     input_ids: torch.Tensor,
     target_logits_indices: torch.Tensor,
-    target_logits: torch.Tensor,  # [num_tokens, V] raw
+    target_logits: torch.Tensor,  # raw [num_tokens, V] or full LM head output
     ratio: RatioVerifyInputs,
     bonus_token_ids: torch.Tensor,
     bonus_logits_indices: torch.Tensor,
     num_spec_steps: int,
+    *,
+    indexed_logits: bool = False,
 ) -> None:
     """Launch the probability-ratio verify: stats, combine, the filter where
     the batch has one, accept, residual, carving its partials out of
     ``ratio.scratch`` (`ratio_verify_scratch`)."""
-    num_tokens, vocab_size = target_logits.shape
+    num_tokens = target_logits_indices.numel()
+    vocab_size = target_logits.shape[1]
+    logits_rows = target_logits_indices if indexed_logits else None
     batch_size = cu_num_draft_tokens.shape[0]
     store = ratio.q
     assert all(t.is_contiguous() for t in store)
@@ -749,6 +756,7 @@ def _ratio_sample(
         ratio.top_ks,
         ratio.top_ps,
         target,
+        logits_rows,
     )
     _ratio_accept_kernel[(batch_size,)](
         output_token_ids,
@@ -759,6 +767,7 @@ def _ratio_sample(
         input_ids,
         target_logits_indices,
         target_logits,
+        logits_rows,
         temperatures,
         row_max,
         row_inv_z,
@@ -783,6 +792,7 @@ def _ratio_sample(
         residual_row,
         cu_num_draft_tokens,
         target_logits,
+        logits_rows,
         temperatures,
         row_max,
         row_inv_z,
@@ -810,6 +820,7 @@ def _ratio_sample(
         part_key,
         part_idx,
         target_logits,
+        logits_rows,
         temperatures,
         row_max,
         row_inv_z,
@@ -874,7 +885,8 @@ def warmup_ratio_verify(
     Triton cache each variant would otherwise compile inside the first serving
     step that needs it, seconds per rank, with DP peers waiting in the
     collective. So this verifies a one-request dummy batch once per filter
-    variant (`warmup_forms`). It matches a serving batch in everything Triton specializes on: the
+    variant (`warmup_forms`) with both gathered and indexed logits. It matches
+    a serving batch in everything Triton specializes on: the
     logits' dtype and width, the index dtypes, ``num_spec_steps``, the store's
     width and ``scratch``'s alignment, and ``block``, the rule the
     drafter's verifies take (batch counts are not specialized on,
@@ -893,30 +905,35 @@ def warmup_ratio_verify(
         return torch.tensor(values, dtype=dtype, device=device)
 
     store = SparseQStore.allocate(num_tokens, q_width, device)
+    input_ids = ints([0] * (num_tokens + 2))
+    target_indices = torch.arange(num_tokens, dtype=torch.int64, device=device)
+    all_logits = torch.zeros(
+        (num_tokens + 1, vocab_size), dtype=logits_dtype, device=device
+    )
+    bonus_ids = ints([0])
+    bonus_indices = ints([num_tokens], torch.int64)
+    q_base = ints([-1])
+    cu_draft_tokens = ints([num_tokens])
+    temperatures = torch.ones(1, dtype=torch.float32, device=device)
+    output_token_ids = torch.empty(
+        (1, num_spec_steps + 1), dtype=torch.int32, device=device
+    )
+    verdict = torch.empty((3, 1), dtype=torch.int32, device=device)
     for top_ks, top_ps in warmup_forms(logits_dtype, device):
-        # The buffers `rejection_sample` hands the verify.
-        output_token_ids = torch.empty(
-            (1, num_spec_steps + 1), dtype=torch.int32, device=device
+        ratio = RatioVerifyInputs(
+            store, q_base, 0, temperatures, top_ks, top_ps, scratch, block
         )
-        verdict = torch.empty((3, 1), dtype=torch.int32, device=device)
-        _ratio_sample(
-            output_token_ids,
-            verdict,
-            ints([num_tokens]),
-            ints([0] * (num_tokens + 2)),
-            torch.arange(num_tokens, dtype=torch.int64, device=device),
-            torch.zeros((num_tokens, vocab_size), dtype=logits_dtype, device=device),
-            RatioVerifyInputs(
-                store,
-                ints([-1]),
-                0,
-                torch.ones(1, dtype=torch.float32, device=device),
-                top_ks,
-                top_ps,
-                scratch,
-                block,
-            ),
-            ints([0]),
-            ints([num_tokens], torch.int64),
-            num_spec_steps,
-        )
+        for indexed_logits in (False, True):
+            _ratio_sample(
+                output_token_ids,
+                verdict,
+                cu_draft_tokens,
+                input_ids,
+                target_indices,
+                all_logits if indexed_logits else all_logits[:num_tokens],
+                ratio,
+                bonus_ids,
+                bonus_indices,
+                num_spec_steps,
+                indexed_logits=indexed_logits,
+            )

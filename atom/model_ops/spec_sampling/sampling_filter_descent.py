@@ -26,6 +26,7 @@ from atom.model_ops.spec_sampling.sampling_filter import (
     _is_filtered,
     _key_logit,
     _logit_key,
+    _logits_row_ptr,
     _request_filter,
     _request_of_row,
 )
@@ -190,7 +191,8 @@ def _filter_descend(
     do_not_specialize=_BATCH_COUNTS + ["top_k_val", "search_steps", "filter_pass"]
 )
 def _ratio_filter_pass_kernel(
-    logits_ptr,  # [num_tokens, V] raw target logits
+    logits_ptr,  # raw target logits
+    logits_rows_ptr,  # [num_tokens] or None when already gathered
     cu_num_draft_tokens_ptr,  # [batch_size]
     temperatures_ptr,  # [batch_size] fp32, pre-clamped
     top_k_ptr,  # [batch_size] int32, or None for the batch's one value
@@ -282,11 +284,14 @@ def _ratio_filter_pass_kernel(
             counts = tl.zeros((BINS,), dtype=tl.int32)
         n_tiles = tl.cdiv(vocab_size, BLOCK_V)
         tile_end = tl.minimum((split + 1) * tiles_per_split, n_tiles)
+        logits_row = _logits_row_ptr(
+            logits_ptr, logits_rows_ptr, row, logits_row_stride
+        )
         for tile in range(split * tiles_per_split, tile_end):
             offs = tile * BLOCK_V + tl.arange(0, BLOCK_V)
             vmask = offs < vocab_size
             x = tl.load(
-                logits_ptr + row.to(tl.int64) * logits_row_stride + offs,
+                logits_row + offs,
                 mask=vmask,
                 other=float("-inf"),
             ).to(tl.float32)
@@ -381,7 +386,8 @@ def _ratio_filter_byte_pick_kernel(
     + ["top_k_val", "search_steps", "last_pass", "tiles_per_split"]
 )
 def _ratio_filter_floor_kernel(
-    logits_ptr,  # [num_tokens, V] raw target logits
+    logits_ptr,  # raw target logits
+    logits_rows_ptr,  # [num_tokens] or None when already gathered
     cu_num_draft_tokens_ptr,  # [batch_size]
     temperatures_ptr,  # [batch_size] fp32, pre-clamped
     top_k_ptr,
@@ -466,11 +472,14 @@ def _ratio_filter_floor_kernel(
         counts = tl.zeros((LAST_BINS,), dtype=tl.int32)
         n_tiles = tl.cdiv(vocab_size, BLOCK_V)
         tile_end = tl.minimum((split + 1) * tiles_per_split, n_tiles)
+        logits_row = _logits_row_ptr(
+            logits_ptr, logits_rows_ptr, row, logits_row_stride
+        )
         for tile in range(split * tiles_per_split, tile_end):
             offs = tile * BLOCK_V + tl.arange(0, BLOCK_V)
             vmask = offs < vocab_size
             x = tl.load(
-                logits_ptr + row.to(tl.int64) * logits_row_stride + offs,
+                logits_row + offs,
                 mask=vmask,
                 other=float("-inf"),
             ).to(tl.float32)
@@ -619,12 +628,14 @@ def descend_floor(
     rows: tuple[torch.Tensor, ...],
     parts: tuple[torch.Tensor, ...],
     counted: int,
+    logits_rows: torch.Tensor | None = None,
 ) -> None:
     """Each descended row's floor and renormalized ``row_inv_z``, in ``rows =
     (row_max, row_inv_z, row_floor)``, through ``parts = (filter_f32,
     floor_mass, filter_i32, floor_counts)``. ``counted`` is the count's
     largest top-k, 0 when the batch counts none; those rows are skipped."""
-    num_tokens, vocab_size = target_logits.shape
+    vocab_size = target_logits.shape[1]
+    num_tokens = target_logits.shape[0] if logits_rows is None else logits_rows.numel()
     batch_size = cu_num_draft_tokens.shape[0]
     stride = target_logits.stride(0)
     search_steps = batch_size.bit_length() + 1
@@ -652,6 +663,7 @@ def descend_floor(
     for filter_pass in range(0 if top_byte else passes):
         _ratio_filter_pass_kernel[(num_tokens, _FILTER_SPLIT)](
             target_logits,
+            logits_rows,
             cu_num_draft_tokens,
             temperatures,
             *request_filter,
@@ -690,6 +702,7 @@ def descend_floor(
     def launch_floor(last_pass, prefix):
         _ratio_filter_floor_kernel[(num_tokens, splits)](
             target_logits,
+            logits_rows,
             cu_num_draft_tokens,
             temperatures,
             *request_filter,

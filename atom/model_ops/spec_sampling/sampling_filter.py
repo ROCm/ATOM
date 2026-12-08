@@ -88,6 +88,15 @@ def _request_of_row(cu_num_draft_tokens_ptr, row, batch_size, search_steps):
 
 
 @triton.jit
+def _logits_row_ptr(logits_ptr, logits_rows_ptr, row, row_stride):
+    # Scratch and RNG use the logical draft row. Only logits can be indexed
+    # through the original LM head output, which also contains the bonus rows.
+    if logits_rows_ptr is not None:
+        row = tl.load(logits_rows_ptr + row)
+    return logits_ptr + row.to(tl.int64) * row_stride
+
+
+@triton.jit
 def _request_filter(
     top_k_ptr,
     top_k_val,
