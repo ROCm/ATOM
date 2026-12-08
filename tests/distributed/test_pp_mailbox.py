@@ -10,6 +10,7 @@ The send / recv paths need HIP streams and peer memory; they are exercised by
 
 import importlib
 import math
+from collections import deque
 from contextlib import nullcontext
 from types import SimpleNamespace
 
@@ -287,6 +288,46 @@ def test_nccl_hop_hands_block_bank_a_bank_it_takes(kimi, first_layer, trim):
     assert torch.equal(incoming[:, :closed], prefix)
 
 
+@pytest.mark.parametrize("first_layer", _STAGE_STARTS)
+def test_a_capture_records_on_the_layout_recv_hands_over(
+    monkeypatch, kimi, first_layer
+):
+    """A PP prefill graph records on ``as_received``'s inputs and replays a
+    step only on equal shapes (`TokenGraph.key`): they must be ``recv``'s."""
+    box, _ = _receiving_mailbox(monkeypatch, first_layer)
+    box.recv_enabled, box.trim_nccl_bank = True, False
+    stage = _k3_stage(kimi, first_layer, K3_LAYERS)
+    captured = stage.make_empty_intermediate_tensors(
+        _ROWS, torch.bfloat16, torch.device("cpu")
+    ).tensors
+    box.as_received(captured)
+    received = box.recv(_ROWS)
+    assert {k: t.shape for k, t in captured.items()} == {
+        k: t.shape for k, t in received.items()
+    }
+
+
+@pytest.mark.parametrize("first_layer", _STAGE_STARTS)
+@pytest.mark.parametrize("trim", [False, True])
+def test_a_capture_records_on_the_layout_an_nccl_hop_hands_over(
+    kimi, first_layer, trim
+):
+    closed = closed_bank_blocks(first_layer, K3_BLOCK, K3_BLOCKS)
+    receiver = _trimmer(out_closed=None, in_closed=closed)
+    receiver.recv_enabled, receiver.trim_nccl_bank = False, trim
+    stage = _k3_stage(kimi, first_layer, K3_LAYERS)
+    sent = _k3_stage(kimi, 0, first_layer).block_bank_prefix(
+        torch.randn(_ROWS, K3_BLOCKS, _HIDDEN)
+    )
+    received = {"block_residual": sent}
+    receiver.expand_from_nccl(received)
+    captured = stage.make_empty_intermediate_tensors(
+        _ROWS, torch.float32, torch.device("cpu")
+    ).tensors
+    receiver.as_received(captured)
+    assert captured["block_residual"].shape == received["block_residual"].shape
+
+
 def test_build_is_off_unless_asked(monkeypatch):
     monkeypatch.delenv("ATOM_PP_MAILBOX", raising=False)
     monkeypatch.delenv("ATOM_PP_TRIM_BANK", raising=False)
@@ -310,3 +351,99 @@ def test_env_defaults(monkeypatch):
     monkeypatch.setenv("ATOM_PP_MAILBOX_SLOTS", "0")
     with pytest.raises(ValueError):
         _ = envs.ATOM_PP_MAILBOX_SLOTS
+
+
+def _delayed_sender(monkeypatch, *, kind, closed=3, aux_cols=8):
+    """Real send()/CPU tensors, with HIP dispatch held until a later forward.
+
+    This models a copy stream waiting for downstream credit. It checks source
+    ownership, not actual HIP progress or graph execution.
+    """
+    box = object.__new__(PPMailbox)
+    box.device, box.hidden = "cpu", 4
+    box.out_layout = HopLayout(8, 4, 4, closed, aux_cols, 4, 2)
+    box.send_seq, box.send_kind = 0, kind
+    box._send_done = deque()
+    retained, pending, waits = [], [], []
+    compute = SimpleNamespace(wait_event=lambda event: waits.append(event))
+    box.send_stream = SimpleNamespace(wait_event=lambda event: None)
+    monkeypatch.setattr(torch.cuda, "current_stream", lambda device: compute)
+    monkeypatch.setattr(torch.cuda, "stream", lambda stream: nullcontext())
+    monkeypatch.setattr(
+        torch.cuda, "Event", lambda: SimpleNamespace(record=lambda stream: None)
+    )
+    monkeypatch.setattr(
+        torch.Tensor, "record_stream", lambda tensor, stream: retained.append(tensor)
+    )
+
+    def delayed(stream, hidden, bank, aux, rows, seq, slot):
+        pending.append((hidden, bank, aux, rows, seq, slot))
+
+    box._send_ipc = box._send_fabric = delayed
+    return box, pending, retained, waits
+
+
+@pytest.mark.parametrize("kind", ["ipc", "fabric"])
+@pytest.mark.parametrize("closed,aux_cols", [(0, 0), (3, 8), (4, 8)])
+def test_graph_handoff_survives_delayed_reads_and_reused_storage(
+    monkeypatch, kind, closed, aux_cols
+):
+    box, pending, retained, waits = _delayed_sender(
+        monkeypatch, kind=kind, closed=closed, aux_cols=aux_cols
+    )
+    # All graph slots share this output storage. Revisit a slot, change bucket,
+    # and send a one-row tail before the downstream reader releases credit.
+    hidden, bank, aux = (
+        torch.empty(8, 4),
+        torch.empty(8, 4, 4),
+        torch.empty(8, aux_cols),
+    )
+    expected = []
+    for slot, rows, value in ((0, 8, 2.0), (1, 3, 5.0), (0, 8, 7.0), (3, 1, 11.0)):
+        hidden.fill_(value)
+        bank.fill_(value + 1)
+        aux.fill_(value + 2)
+        payload = {
+            "hidden_states": hidden[:rows],
+            "block_residual": bank[:rows],
+            "pp_aux": aux[:rows],
+        }
+        expected.append((rows, value))
+        box.send(payload, rows, copy_sources=True)
+    hidden.fill_(-1)
+    bank.fill_(-1)
+    aux.fill_(-1)
+    for (h, b, a, rows, seq, ring_slot), (want_rows, value) in zip(pending, expected):
+        assert rows == want_rows and ring_slot == seq % 2
+        torch.testing.assert_close(h, torch.full((rows, 4), value))
+        if closed:
+            assert b.is_contiguous() and b.stride(0) == closed * 4
+            torch.testing.assert_close(b, torch.full((rows, closed, 4), value + 1))
+        else:
+            assert b is None
+        if aux_cols:
+            torch.testing.assert_close(a, torch.full((rows, aux_cols), value + 2))
+        else:
+            assert a is None
+        assert sum(
+            t.numel() * t.element_size() for t in (h, b, a) if t is not None
+        ) == box.snapshot_bytes(rows)
+    assert len(retained) == 4 * (1 + bool(closed) + bool(aux_cols))
+    assert len(waits) == 2  # existing outstanding-send backpressure only
+
+
+def test_without_snapshot_a_delayed_reader_observes_the_next_replay(monkeypatch):
+    """Negative control: record_stream keeps allocation alive, not its values."""
+    box, pending, retained, _ = _delayed_sender(monkeypatch, kind="ipc")
+    payload = {
+        "hidden_states": torch.ones(4, 4),
+        "block_residual": torch.ones(4, 4, 4),
+        "pp_aux": torch.ones(4, 8),
+    }
+    box.send(payload, 4)  # unchanged eager ownership contract, no extra copies
+    for source, original in zip(pending[0][:3], payload.values()):
+        assert source is original
+        original.fill_(9)
+        assert torch.equal(source, torch.full_like(source, 9))
+        assert not torch.equal(source, torch.ones_like(source))
+    assert len(retained) == 3

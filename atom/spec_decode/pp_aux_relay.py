@@ -24,6 +24,8 @@ from atom.spec_decode.drafter import (
     AuxCaptureSpec,
     _aux_hook,
     _resolve_decoder_layers,
+    draft_aux_capture_spec,
+    draft_model_class,
     install_aux_taps,
     tap_is_resident,
 )
@@ -42,6 +44,9 @@ class PPAuxRelay:
         self,
         spec: AuxCaptureSpec,
         target_model: torch.nn.Module,
+        *,
+        max_tokens: int | None = None,
+        dtype: torch.dtype | None = None,
     ) -> None:
         pp = get_pp_group()
         layers = _resolve_decoder_layers(target_model)
@@ -61,16 +66,20 @@ class PPAuxRelay:
         )
         self.outgoing_ids = () if pp.is_last_rank else self.incoming_ids + self.own_ids
 
-        # The send payload, allocated per forward at its row count (a resident
-        # max_num_batched_tokens buffer is ~0.5 GB per rank) by the lowest own
-        # tap, which fires first; every own tap captures into its columns and
-        # pack() copies the received taps into the leading ones. The last
-        # stage's hooks write into the drafter's own buffers instead.
-        # The write reads no bookkeeping: inside the compiled forward Dynamo
-        # freezes it to the warmup trace.
-        # shortcut: a recorded graph would bake the capture-time buffer, so
-        # this holds only while PP stages run their target eagerly.
-        self._send: torch.Tensor | None = None
+        # Graph replay runs the hook's writes without its Python bookkeeping.
+        # Its destination must remain resident; the send path snapshots it
+        # before an asynchronous send can wait on downstream credit. Eager-only
+        # keeps per-forward ownership. The last stage uses the drafter's buffers.
+        self.resident = max_tokens is not None and bool(
+            self.own_ids and self.outgoing_ids
+        )
+        self._send: torch.Tensor | None = (
+            torch.empty(
+                max_tokens, len(self.outgoing_ids) * spec.hidden_size, dtype=dtype
+            )
+            if self.resident
+            else None
+        )
         self._col = {lid: col for col, lid in enumerate(self.outgoing_ids)}
 
     @classmethod
@@ -78,14 +87,28 @@ class PPAuxRelay:
         """This stage's armed relay, or None when no tap crosses a PP boundary.
 
         Every stage takes the drafter class's config-only spec, so all agree on
-        the columns; a draft with its own contract refuses PP when it arms.
+        the columns; where the draft declares a contract of its own (Kimi-K3's
+        DSpark GQA draft taps the AttnRes aggregate), every stage builds that
+        from the draft's class over its own layers, as the last stage does.
         """
-        if get_pp_group().world_size <= 1 or config.speculative_config is None:
+        pp_size = get_pp_group().world_size
+        if pp_size <= 1 or config.speculative_config is None:
             return None
         spec = drafter_class(config).aux_capture_spec(config)
         if spec is None:
             return None
-        relay = cls(spec, target_model)
+        spec = draft_aux_capture_spec(
+            spec, draft_model_class(config), target_model, pp_size
+        )
+        from atom.utils import envs
+
+        graph = envs.ATOM_PP_CUDAGRAPH and not config.enforce_eager
+        relay = cls(
+            spec,
+            target_model,
+            max_tokens=config.max_num_batched_tokens if graph else None,
+            dtype=config.torch_dtype if graph else None,
+        )
         if not relay.incoming_ids and not relay.outgoing_ids:
             return None
         relay.arm(target_model)
@@ -112,6 +135,15 @@ class PPAuxRelay:
         h, col = self.spec.hidden_size, self._col[lid]
         width = len(self.outgoing_ids) * h
 
+        if self.resident:
+            # Close over the tensor itself, not changing Python bookkeeping.
+            send = self._send
+
+            def write_resident(tensor, _tokens):
+                send[: tensor.shape[0], col * h : (col + 1) * h].copy_(tensor)
+
+            return write_resident
+
         opens = lid == self.own_ids[0]
 
         def write(tensor, _tokens):
@@ -132,8 +164,12 @@ class PPAuxRelay:
             self._check_received(received)
             if not self.own_ids:
                 return received[:num_tokens]
-        # Hand the step's buffer over: the send path owns it from here.
-        send, self._send = self._send, None
+        # Resident captures outlive pack; their handoff must copy the rows.
+        send = self._send
+        if not self.resident:
+            self._send = None
+        elif send is not None:
+            send = send[:num_tokens]
         assert (
             send is not None and send.shape[0] == num_tokens
         ), f"PPAuxRelay: no capture of {num_tokens} rows to send"

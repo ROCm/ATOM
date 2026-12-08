@@ -26,13 +26,14 @@ def _nested(num_hidden_layers=24):
     )
 
 
-def _keys(pp_size=2, make_hf=_flat):
+def _keys(pp_size=2, make_hf=_flat, *, enforce_eager=False):
     """Every stage's compile cache key, in stage order."""
     return [
         _config_hash(
             pipeline_parallel_size=pp_size,
             parallel_config=ParallelConfig(pipeline_parallel_rank=rank),
             hf_config=make_hf(),
+            enforce_eager=enforce_eager,
         )
         for rank in range(pp_size)
     ]
@@ -92,3 +93,20 @@ def test_runs_without_pp_keep_their_key(monkeypatch):
         parallel_config=ParallelConfig(),
         hf_config=_flat(),
     ) == _config_hash(parallel_config=ParallelConfig(), hf_config=_flat())
+
+
+def test_pp_graph_hooks_have_a_separate_compile_key(monkeypatch):
+    monkeypatch.setenv(PARTITION, "12,12")
+    monkeypatch.delenv("ATOM_PP_CUDAGRAPH", raising=False)
+    before = _keys()
+    eager = _keys(enforce_eager=True)
+    monkeypatch.setenv("ATOM_PP_CUDAGRAPH", "1")
+    assert _keys() != before
+    assert _keys(enforce_eager=True) == eager
+
+
+def test_pp_graph_flag_does_not_change_a_non_pp_compile_key(monkeypatch):
+    monkeypatch.delenv("ATOM_PP_CUDAGRAPH", raising=False)
+    before = _config_hash(hf_config=_flat())
+    monkeypatch.setenv("ATOM_PP_CUDAGRAPH", "1")
+    assert _config_hash(hf_config=_flat()) == before
