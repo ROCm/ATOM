@@ -54,8 +54,12 @@ from atom.mono.dsa_indexer.v4 import tp_plan as tp
 from atom.mono.dsa_indexer.v4.lanes import preg
 from atom.mono.dsa_indexer.v4.plan import own_rows
 from atom.mono.dsa_indexer.v4.score_fp4 import run_scores4
-from atom.mono.dsa_indexer.v4.topk import key_bits, lds_topk
-from atom.mono.dsa_indexer.v4.topk_fast import key_offset, lds_topk_fast_pair
+from atom.mono.dsa_indexer.v4.topk import (
+    key_bits,
+    key_offset,
+    lds_topk,
+    lds_topk_fast_pair,
+)
 from atom.mono.dsa_indexer.v4.tp_work import row_work
 from atom.mono.plan.arith import pick, sel
 from atom.mono.plan.execution import BLOCKS, THREADS, first_task
@@ -280,7 +284,7 @@ def stage_ilist(c, t, j, raw, kind, level, bound_max, max_chunks):
     compact_rows = c.get("compact_selected_rows", False)
     list_ready = c.get("list_ready", False)
     distributed = c.get("world", 1) > 1
-    # The sparse emit (``topk_fast._sparse_emit``) where a winner's index
+    # The sparse emit (``topk._sparse_emit``) where a winner's index
     # alone is stored: compact rows on a rank-local tree. Decided here,
     # outside the traced branches. A list that may go on up the tree too
     # reads its winners' values back from the keys it keeps in LDS.

@@ -29,8 +29,7 @@ from atom.mono.dsa_indexer.v4.score import (
     _selected_rows,
     _wait_chunks,
 )
-from atom.mono.dsa_indexer.v4.topk import order_key
-from atom.mono.dsa_indexer.v4.topk_fast import lds_topk_fast
+from atom.mono.dsa_indexer.v4.topk import lds_topk_fast, order_key
 from atom.mono.plan.execution import BLOCKS, THREADS, WAVES
 
 QUAD = 4
