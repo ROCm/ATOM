@@ -170,3 +170,24 @@ class Attention(BaseAttention):
             query, q_scale, key, value, positions, self.layer_name, self.use_mla, qkv
         )
         return output
+
+    def forward_mxfp8(
+        self,
+        query: torch.Tensor,
+        key: torch.Tensor,
+        value: torch.Tensor,
+        positions: torch.Tensor = None,
+        qkv: torch.Tensor = None,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """o_proj's MXFP8 input from an impl that writes it (the gfx1250 NVFP4
+        sparse attention, ``ATOM_MINIMAX_M3_PA_MXFP8_OUT``): OCP-FP8 rows and
+        E8M0 scales ``[tokens, heads * head_dim // 32]`` (one per 32 consecutive
+        values, row-major: a native MXFP8 GEMM's activation). An E8M0
+        ``output_scale`` is what selects the MXFP8 output in the impl."""
+        scale = query.new_empty(
+            (query.shape[0], query.shape[-1] // 32), dtype=torch.float8_e8m0fnu
+        )
+        output = torch.ops.aiter.unified_attention_fp8(
+            query, key, value, positions, self.layer_name, qkv, scale
+        )
+        return output, scale
