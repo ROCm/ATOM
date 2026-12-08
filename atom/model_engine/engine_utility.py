@@ -463,8 +463,7 @@ class EngineUtilityHandler:
             self.scheduler is not None
             and self.scheduler.admission_closed
             and (
-                cmd in DRAIN_EXCLUSIVE_UTILITY_CMDS
-                or kv_change(cmd, args) is not None
+                cmd in DRAIN_EXCLUSIVE_UTILITY_CMDS or kv_change(cmd, args) is not None
             )
             and not (
                 cmd == PAUSE_GENERATION_CMD
