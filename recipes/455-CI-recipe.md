@@ -4,6 +4,8 @@
 
 收录了 [`455-CI-guide.md`](455-CI-guide.md) §1 的全部 8 个模型：Kimi-K3 (2.8T)、GLM-5.2、MiniMax-M3 (428B)、DeepSeek R1、DeepSeek-V4.1-Flash、DeepSeek-V4-Pro、Qwen-3.8 Flash、Qwen3.6-35B-A3B。
 
+这些命令按 B0（e15）写。MI455 A0（J07）上能跑哪些模型、需要哪些改动和完整命令，见 [`455-CI-A0-recipe.md`](455-CI-A0-recipe.md)。
+
 ## 通用约定
 
 - 下面的命令都在测试容器里执行，路径都是容器内的路径。容器参数：
