@@ -1198,7 +1198,8 @@ def fused_allreduce_gemma_rms_norm_quant(
     """MiniMax-M3 helper for AR + Gemma RMSNorm + quant: (values, scales,
     residual). ``shuffle`` (MXFP8 through the TP all-reduce only, see
     `fused_ar_mxfp8_shuffled_served`): the values and scales in the
-    preshuffled GEMM operand layout (rows padded to 16 / 32) instead. ``(quant_type, quant_dtype)`` as aiter's fused op takes them:
+    preshuffled GEMM operand layout (rows padded to 16 / 32) instead.
+    ``(quant_type, quant_dtype)`` as aiter's fused op takes them:
     ``"per_token"`` FP8 (the default, one scale a row), or ``"per_1x32"`` with
     ``torch.float8_e4m3fn``, MXFP8 (row-major group-32 E8M0 scales).
     At TP 1, or when ``reduced``, the norm and then the same quant, in launches
@@ -1213,8 +1214,6 @@ def fused_allreduce_gemma_rms_norm_quant(
     if shuffle and not (mxfp8 and tp):
         raise ValueError("shuffle is the TP all-reduce's MXFP8 output only")
     if tp:
-        # ``shuffle`` only when asked: an aiter without the argument still serves the rest
-        extra = {"shuffle": True} if shuffle else {}
         out_fp8, residual_out, scale_out = (
             tensor_model_parallel_fused_allreduce_rmsnorm_quant(
                 hidden_states.contiguous(),
@@ -1224,7 +1223,8 @@ def fused_allreduce_gemma_rms_norm_quant(
                 quant_type=quant_type,
                 gemma_norm=True,
                 quant_dtype=quant_dtype,
-                **extra,
+                # only when set: every other call keeps its keywords
+                **({"shuffle": True} if shuffle else {}),
             )
         )
         return out_fp8, scale_out, residual_out
