@@ -113,6 +113,38 @@ bash "$RL_ROOT/ATOM/atomrl/examples/DAPO/run_dapo.sh"
 | `ENABLE_MORI` | `true` routes Megatron MoE dispatch through MORI |
 | `RAY_ROLE`, `NODE_IP`, `HEAD_IP` | multi-node: `head` / `worker` start a Ray node, `driver` runs the trainer |
 
+### Score centering
+
+Score centering ([guide](../../docs/score_centering.md)) on Qwen3-8B-Base with Megatron
+training and an FP8 vLLM rollout. The smoke, 2 steps:
+
+```bash
+CONFIG_OVERRIDE=examples/DAPO/configs/dapo_qwen3_8b_ray_megatron_vllm_fp8_sc_smoke.yaml \
+MODE=fp8 STEPS=2 LOG="$DATA_ROOT/logs/dapo-sc-smoke.log" \
+bash "$RL_ROOT/ATOM/atomrl/examples/DAPO/run_dapo.sh"
+```
+
+The A/B long run, 200 steps per arm; each arm is the long-run config plus its overrides:
+
+```bash
+for arm in sc-tis sc-nois dapo-tis dapo-nois; do
+  case $arm in
+    sc-tis)    EXTRA="" ;;
+    sc-nois)   EXTRA="algorithm.score_centering.is_mode=none" ;;
+    dapo-tis)  EXTRA="algorithm.score_centering.enabled=false quantization.rollout_correction.rollout_is=token" ;;
+    dapo-nois) EXTRA="algorithm.score_centering.enabled=false" ;;
+  esac
+  CONFIG_OVERRIDE=examples/DAPO/configs/dapo_qwen3_8b_ray_megatron_vllm_fp8_sc_longrun.yaml \
+  MODE=fp8 STEPS=200 LOG="$DATA_ROOT/logs/dapo-sc-ab-$arm.log" \
+  EXTRA_OVERRIDE="checkpointing.checkpoint_dir=$DATA_ROOT/ckpts/sc-ab-$arm $EXTRA" \
+  bash "$RL_ROOT/ATOM/atomrl/examples/DAPO/run_dapo.sh"
+done
+```
+
+AIME-2024 accuracy is `val-core/acc/mean@1`, validated every 10 steps. The results in
+ROCm/ATOM#3980 come from 7× MI300X, so they add `cluster.gpus_per_node=7
+controller.ray.actor.num_workers=7 policy.train_global_batch_size=448` to each arm.
+
 ## Configs
 
 | Config (`configs/`) | Used by |
@@ -122,6 +154,7 @@ bash "$RL_ROOT/ATOM/atomrl/examples/DAPO/run_dapo.sh"
 | `dapo_qwen3_8b_ray_atom_fp8_{4k_smoke,longrun,debug}.yaml` | 4 |
 | `dapo_qwen3_8b_ray_atom_bf16_{4k_smoke,longrun}.yaml` | 5 |
 | `dapo_qwen3_8b_ray_megatron_{smoke,longrun}.yaml` | Qwen3-8B on Megatron |
+| `dapo_qwen3_8b_ray_megatron_vllm_fp8_sc_{smoke,longrun}.yaml` | [Score centering](#score-centering) on Qwen3-8B (Megatron, FP8 vLLM rollout) |
 | `dapo_qwen3moe_a3b_ray_vllm_verlref_{4k_smoke,longrun}.yaml` | 6 |
 | `dapo_qwen3moe_a3b_ray_megatron_verlref_{4k_smoke,4k_longrun,longrun}.yaml` | 7 |
 | `dapo_qwen3moe_a3b_ray_megatron_smoke.yaml` | Qwen3-30B-A3B on Megatron with MORI dispatch |
