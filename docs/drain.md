@@ -51,8 +51,11 @@ How C is detected, and what it leaves behind:
   scope's exit always resumes). If the first send itself fails, so that which engines closed is unknown, the resume goes
   to all of them.
 
-**Ownership is by construction.** There is no pause id and no owner check: the scope is the owner, and a second
-`drained()` while one is active is refused (`RuntimeError`).
+**Ownership and mutual exclusion are by construction.** There is no pause id and no owner check: the scope is the
+owner, a second `drained()` while one is active is refused (`RuntimeError`), and while a drain is active conflicting
+engine-wide control commands (`pause_generation(mode="keep")`, `weights_stopped`, `release_memory`, `resume_memory`,
+weight updates) are refused both by `CoreManager` and by the engine utility handler (`admission_closed`). Conversely,
+if any of those operations started first, `drained()` is refused on the first poll via `_is_engine_held()`.
 
 - **Held requests are ordinary waiting requests.** The handler sets `scheduler.admission_closed`; while it is set a
   request that has produced no token stays in the scheduler's waiting queue, in order (`_held_back`), and Phase 2 steps

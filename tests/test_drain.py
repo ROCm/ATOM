@@ -680,8 +680,14 @@ def test_drain_and_keep_resume_modes_do_not_cancel_each_other():
     assert _resume(engine) == {"cmd": RESUME_GENERATION_CMD}
     assert sched.admission_closed, "keep resume must not reopen a drain"
 
-    # Active keep pause + drain resume -> keep pause survives, admission reopens.
-    _pause(engine, mode="keep")
+    # Active drain refuses a concurrent keep pause, release_memory, and weights_stopped.
+    assert "a drain is active" in _pause(engine, mode="keep")["error"]
+    handler, out = _handler(engine)
+    assert "a drain is active" in handler._handle_release_memory({})["error"]
+    assert "a drain is active" in handler._handle_weights_stopped({})["error"]
+
+    # Pre-existing keep pause + drain resume -> keep pause survives, admission reopens.
+    engine._generation_paused = True
     assert engine._generation_paused and sched.admission_closed
     assert _resume(engine, mode="drain") == {"cmd": RESUME_GENERATION_CMD}
     assert not sched.admission_closed and engine._generation_paused
@@ -768,6 +774,30 @@ def test_direct_pause_or_resume_mode_drain_outside_drained_is_refused():
         mgr.broadcast_utility_command_sync(PAUSE_GENERATION_CMD, mode="drain")
     with pytest.raises(ValueError, match="CoreManager.drained"):
         mgr.broadcast_utility_command_sync(RESUME_GENERATION_CMD, mode="drain")
+
+
+def test_conflicting_control_commands_are_refused_while_a_drain_is_active():
+    """While `CoreManager.drained()` holds `_drain_lock`, conflicting commands (keep
+    pause, weights_stopped, release/resume_memory, weight updates) are refused."""
+    from atom.model_engine.engine_utility import WEIGHTS_STOPPED_CMD
+
+    mgr = CoreManager.__new__(CoreManager)
+    mgr.label = "mgr"
+    mgr._weight_sync_context = SimpleNamespace(active=False)
+    mgr._drain_lock = threading.Lock()
+    mgr._drain_lock.acquire()
+    try:
+        for cmd in (
+            PAUSE_GENERATION_CMD,
+            WEIGHTS_STOPPED_CMD,
+            "release_memory",
+            "resume_memory",
+            "update_weights",
+        ):
+            with pytest.raises(RuntimeError, match="a drain is active"):
+                mgr.broadcast_utility_command_sync(cmd)
+    finally:
+        mgr._drain_lock.release()
 
 
 def test_near_deadline_poll_floors_rpc_timeout_and_reports_drain_timeout():

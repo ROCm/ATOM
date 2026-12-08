@@ -1009,6 +1009,12 @@ class EngineUtilityHandler:
 
     def _handle_release_memory(self, args: dict) -> dict:
         """Handle memory release command (sleep mode)."""
+        if self.engine.scheduler.admission_closed:
+            reply = self._error_reply(
+                "release_memory", RuntimeError("cannot release_memory: a drain is active")
+            )
+            self.output_queue.put_nowait(("UTILITY_RESPONSE", reply))
+            return reply
         tags = args.get("tags", ["weights", "kv_cache"])
         reply = self._utility_on_every_rank(
             "release_memory",
@@ -1184,6 +1190,8 @@ class EngineUtilityHandler:
                 return reply
             if mode != "keep":
                 raise ValueError(f"unsupported pause mode {mode!r}; 'keep' or 'drain'")
+            if self.engine.scheduler.admission_closed:
+                raise RuntimeError("cannot pause_generation: a drain is active")
             self.engine.pause_generation(
                 deadline=time.monotonic()
                 + _remaining_timeout(args, _KV_QUIESCE_TIMEOUT_S)
@@ -1235,6 +1243,13 @@ class EngineUtilityHandler:
         ``undo``: the runners undo what they did to the weights since their
         load (the answer's ``result``: what)."""
         deadline = time.monotonic() + _remaining_timeout(args, _KV_QUIESCE_TIMEOUT_S)
+        if self.engine.scheduler.admission_closed:
+            reply = self._error_reply(
+                WEIGHTS_STOPPED_CMD,
+                RuntimeError("cannot weights_stopped: a drain is active"),
+            )
+            self.output_queue.put_nowait(("UTILITY_RESPONSE", reply))
+            return reply
         why = (
             self.engine.weights_stop_refusal()
             if args.get("rewrite") or args.get("abort")
