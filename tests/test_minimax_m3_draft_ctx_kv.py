@@ -249,9 +249,10 @@ def test_mxfp8_norm_layer_matches_the_bf16_norm_layer(projs, rows, first):
     assert worst <= 1.0, worst  # measured worst on gfx950: 0.25
 
 
+@pytest.mark.parametrize("heads", [1, 2, 4])  # KV heads per rank: TP>=4, TP2, TP1
 @pytest.mark.parametrize("fp8", [False, True])
 @pytest.mark.parametrize("rows", [8, 64, 448])
-def test_ctx_rope_cache_one_launch(rows, fp8):
+def test_ctx_rope_cache_one_launch(rows, fp8, heads):
     """`ctx_rope_cache_write` (every layer in one launch) writes the caches the
     per-layer `triton_fused_norm_rope_cache` calls write, bit for bit."""
     from atom.model_ops.triton_fused_qkv_norm_rope_cache import (
@@ -259,8 +260,8 @@ def test_ctx_rope_cache_one_launch(rows, fp8):
     )
     from atom.models.minimax_m3.dspark import ctx_rope_cache_write
 
-    torch.manual_seed(rows + fp8)
-    L, H, D, R, P16, MAXPOS = 5, 1, 128, 64, 64, 8192
+    torch.manual_seed(rows + fp8 + 10 * heads)
+    L, H, D, R, P16, MAXPOS = 5, heads, 128, 64, 64, 8192
     dt = torch.float8_e4m3fn if fp8 else torch.bfloat16
     X = 16 // torch.empty(0, dtype=dt).element_size()
     kv = (torch.randn(rows, L * 2 * H * D, device="cuda") * 2).to(torch.bfloat16)
