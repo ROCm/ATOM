@@ -1,6 +1,6 @@
 import logging
+from functools import partial
 
-import numpy as np
 import torch
 import triton
 import triton.language as tl
@@ -533,7 +533,7 @@ class DSparkProposer(Drafter):
             draft_atom_config,
             layer_offset=self.config.hf_config.num_hidden_layers,
         )
-        from atom.spec_decode.draft_kv import draft_kv_builder
+        from atom.spec_decode.draft_kv import DraftRingKvBuilder, draft_kv_builder
 
         # Whether this draft needs a pool of its own is decided by its attention
         # family (`selector.DRAFT_POOL_FAMILIES`) -- a draft whose rows are the
@@ -543,6 +543,11 @@ class DSparkProposer(Drafter):
         builder = draft_kv_builder(self.runner, draft_hf, model)
         if builder is not None:
             self.runner.draft_kv_builder = builder
+        if isinstance(builder, DraftRingKvBuilder):
+            # The window ring writes and reads the requests' rings, not slots.
+            self._ring_kv = builder
+            self._write_context = partial(builder.write_context, model)
+            self._block_tail = self._ring_block_tail
         return model
 
     @property
@@ -817,7 +822,6 @@ class DSparkProposer(Drafter):
         if metadata is not None and metadata.served_by_round:
             return
         forward_context = get_forward_context()
-        scheduled_bs = forward_context.context.scheduled_bs
         num_rows = positions.shape[0]
         n = hidden_states.shape[0]
         n_local = pcp_aux_rows(n)
@@ -834,10 +838,15 @@ class DSparkProposer(Drafter):
             kw = {"pcp_num_tokens": min(n, num_rows)}
         if taps is None:
             return
-        if getattr(self.model, "window_ring", None) is not None:
-            with record_function(f"draft_kv_ring[bs={scheduled_bs} tok={num_rows}]"):
-                self._write_ring_context(taps, positions, num_rows)
-            return
+        self._write_context(taps, positions, kw, forward_context, n)
+
+    def _write_pooled_context(self, taps, positions, kw, forward_context, n) -> None:
+        """`compute_draft_kv`'s write for a draft whose context rows go to slots
+        of a pool: a draft window kept as per-request state (#3903), the draft's
+        own pages, or the target's. The window ring's writer replaces this at
+        load (`_build_draft_model`, `DraftRingKvBuilder.write_context`)."""
+        scheduled_bs = forward_context.context.scheduled_bs
+        num_rows = positions.shape[0]
         spec = self.model.kv_pool_spec
         ring_slots = self.runner.forward_vars.get("draft_ring_slots")
         if ring_slots is not None:
@@ -863,43 +872,6 @@ class DSparkProposer(Drafter):
                 slot_mapping = slot_mapping[:num_rows]
         with record_function(f"draft_kv[bs={scheduled_bs} tok={min(n, num_rows)}]"):
             self.model.write_context_kv(taps, positions, slot_mapping, **kw)
-
-    def _write_ring_context(self, taps, positions: torch.Tensor, num_rows: int) -> None:
-        """`compute_draft_kv` under the window ring (`dspark_window_ring`).
-
-        The target's builder staged the plan with the forward: midstep images'
-        rings are copied first, then only each request's last
-        ``R`` rows are projected and written into its live ring, plus each
-        midstep image's own window into the image's slot, and the written ring
-        slots are tagged with their positions.
-        """
-        runner = self.runner
-        builder = runner.attn_metadata_builder
-        plan = builder.take_dspark_ring_plan()
-        builder.copy_ring_slots_for_plan(plan)
-        ctx = runner.forward_vars["draft_ctx_slots"]
-        rows, extra = plan["rows"], plan["ckpt_toks"]
-        if rows is None and (extra is None or not len(extra)):
-            slots = ctx.gpu[:num_rows]
-        else:
-            idx = np.arange(num_rows, dtype=np.int64) if rows is None else rows
-            host_slots = ctx.np[idx]
-            if extra is not None and len(extra):
-                idx = np.concatenate([idx, extra])
-                host_slots = np.concatenate([host_slots, plan["ckpt_slots"]])
-            if not len(idx):
-                return
-            dev = positions.device
-            idx_d = torch.from_numpy(idx).pin_memory().to(dev, non_blocking=True)
-            slots = torch.from_numpy(host_slots).pin_memory().to(dev, non_blocking=True)
-            taps = [t.index_select(0, idx_d) for t in taps]
-            positions = positions.index_select(0, idx_d)
-        self.model.write_context_kv(taps, positions, slots)
-        store = runner.dspark_ring_tag_store
-        dump = store.shape[0] - 1
-        store.index_copy_(
-            0, torch.where(slots >= 0, slots, dump), positions.to(torch.int32)
-        )
 
     def _propose(
         self,
@@ -1099,7 +1071,6 @@ class DSparkProposer(Drafter):
         kernel eagerly at any `running_bs` the startup sweep did not capture.
         """
         T = self.draft_tokens_per_seq
-        block_size = self.runner.block_size
         running_bs = anchor_positions.shape[0]
 
         # The block is bidirectional -- every draft position attends the whole
@@ -1185,26 +1156,35 @@ class DSparkProposer(Drafter):
 
         block_tables = self._block_tables(running_bs)
         slots = self._blk_slots[: running_bs * T].view(running_bs, T)  # stable
-        if getattr(self.model, "window_ring", None) is not None:
-            # The block reads and writes the requests' rings, not the table.
-            ctx_lens = self._blk_ctx_lens[:running_bs]
-            ctx_lens.copy_(anchor_positions + (1 + T))
-            self.model.prepare_ring_block(
-                self.runner.forward_vars["draft_window_ring_rows"].gpu[:running_bs],
-                anchor_positions,
-                block_positions,
-                slots,
-                scheduled_bs,
-                self.runner.dspark_ring_tag[0],
-                self.runner.dspark_ring_tag_store,
-            )
-            attn_metadata.slot_mapping = slots.view(-1)
-            attn_metadata.block_tables = block_tables
-            attn_metadata.cu_seqlens_q = self._blk_cu_seqlens_q[: running_bs + 1]
-            attn_metadata.context_lens = ctx_lens
-            attn_metadata.max_seqlen_q = T
-            attn_metadata.max_seqlen_k = max_seqlen_k
-            return
+        self._block_tail(
+            attn_metadata,
+            anchor_positions,
+            block_positions,
+            block_tables,
+            slots,
+            dtype_q,
+            scheduled_bs=scheduled_bs,
+            max_seqlen_k=max_seqlen_k,
+        )
+
+    def _pooled_block_tail(
+        self,
+        attn_metadata,
+        anchor_positions: torch.Tensor,  # [running_bs]
+        block_positions: torch.Tensor,  # [running_bs, T]
+        block_tables: torch.Tensor,  # [running_bs, C]
+        slots: torch.Tensor,  # [running_bs, T] out: the block rows' slots
+        dtype_q,
+        *,
+        scheduled_bs: int,
+        max_seqlen_k: int,
+    ) -> None:
+        """`_build_paged_block_metadata` for a draft whose block reads a pool
+        through `block_tables`. The window ring's replaces this at load
+        (`_build_draft_model`, `_ring_block_tail`)."""
+        T = self.draft_tokens_per_seq
+        block_size = self.runner.block_size
+        running_bs = anchor_positions.shape[0]
         # Each request's KV spans [0, anchor] (context) ++ the T block rows.
         ctx_lens = self._blk_ctx_lens[:running_bs]  # stable
         global_lens = anchor_positions + (1 + T)
@@ -1376,6 +1356,41 @@ class DSparkProposer(Drafter):
         attn_metadata.reduce_indptr = ps["reduce_indptr"]
         attn_metadata.reduce_final_map = ps["reduce_final_map"]
         attn_metadata.reduce_partial_map = ps["reduce_partial_map"]
+
+    def _ring_block_tail(
+        self,
+        attn_metadata,
+        anchor_positions: torch.Tensor,
+        block_positions: torch.Tensor,
+        block_tables: torch.Tensor,
+        slots: torch.Tensor,
+        dtype_q,
+        *,
+        scheduled_bs: int,
+        max_seqlen_k: int,
+    ) -> None:
+        """`_pooled_block_tail` for a draft whose KV lives in the window ring:
+        the block reads and writes the requests' rings, not the table
+        (`DraftRingKvBuilder.prepare_block`)."""
+        del dtype_q
+        T = self.draft_tokens_per_seq
+        running_bs = anchor_positions.shape[0]
+        ctx_lens = self._blk_ctx_lens[:running_bs]
+        ctx_lens.copy_(anchor_positions + (1 + T))
+        self._ring_kv.prepare_block(
+            self.model, anchor_positions, block_positions, slots, scheduled_bs
+        )
+        attn_metadata.slot_mapping = slots.view(-1)
+        attn_metadata.block_tables = block_tables
+        attn_metadata.cu_seqlens_q = self._blk_cu_seqlens_q[: running_bs + 1]
+        attn_metadata.context_lens = ctx_lens
+        attn_metadata.max_seqlen_q = T
+        attn_metadata.max_seqlen_k = max_seqlen_k
+
+    # Where the draft's context rows and block go, bound once: a pool's slots by
+    # default, the window ring's once `_build_draft_model` finds its builder.
+    _write_context = _write_pooled_context
+    _block_tail = _pooled_block_tail
 
     @property
     def _paged_pad_ctx_len(self) -> int:

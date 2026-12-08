@@ -2,7 +2,9 @@ import logging
 from dataclasses import dataclass
 from functools import partial
 
+import numpy as np
 import torch
+from torch.profiler import record_function
 
 from atom.config import KVCacheTensor, kv_cache_torch_dtype
 from atom.model_ops.attentions.pool_layout.pool_rows import PoolRowsMixin
@@ -422,7 +424,10 @@ class DraftRingKvBuilder(DraftKvBuilder):
     It charges the paged pool nothing and publishes no PAGE region: the ring
     is sized by slots, and moves with the KDA checkpoint images. What is left
     is binding each draft layer to its K and V planes, paged at the ring's
-    page for the block read.
+    page for the block read, and the draft's two writes into the ring
+    (`write_context`, `prepare_block`), which `DSparkProposer` binds once at
+    load. The ring's per-step plan is the target builder's
+    (`WindowRingPlanner`, ``attn_metadata_builder.ring_planner``).
     """
 
     def __init__(self, model_runner, ring, kv_scale: float = 1.0):
@@ -486,3 +491,63 @@ class DraftRingKvBuilder(DraftKvBuilder):
         from atom.kv_transfer.disaggregation.types import KVTransferTensors
 
         return KVTransferTensors()
+
+    def write_context(self, model, taps, positions, kw, forward_context, n) -> None:
+        """`DSparkProposer.compute_draft_kv` under the ring.
+
+        The target's builder staged the plan with the forward: midstep images'
+        rings are copied first, then only each request's last ``R`` rows are
+        projected and written into its live ring, plus each midstep image's own
+        window into the image's slot, and the written ring slots are tagged
+        with their positions. No PCP row split reaches here (PCP is refused).
+        """
+        del kw, n
+        runner = self.model_runner
+        planner = runner.attn_metadata_builder.ring_planner
+        num_rows = positions.shape[0]
+        scheduled_bs = forward_context.context.scheduled_bs
+        plan = planner.take()
+        planner.copy_slots(
+            runner.dspark_ring_kv, runner.dspark_ring_tag, plan["ckpt_pairs"]
+        )
+        ctx = runner.forward_vars["draft_ctx_slots"]
+        rows, extra = plan["rows"], plan["ckpt_toks"]
+        if rows is None and (extra is None or not len(extra)):
+            slots = ctx.gpu[:num_rows]
+        else:
+            idx = np.arange(num_rows, dtype=np.int64) if rows is None else rows
+            host_slots = ctx.np[idx]
+            if extra is not None and len(extra):
+                idx = np.concatenate([idx, extra])
+                host_slots = np.concatenate([host_slots, plan["ckpt_slots"]])
+            if not len(idx):
+                return
+            dev = positions.device
+            idx_d = torch.from_numpy(idx).pin_memory().to(dev, non_blocking=True)
+            slots = torch.from_numpy(host_slots).pin_memory().to(dev, non_blocking=True)
+            taps = [t.index_select(0, idx_d) for t in taps]
+            positions = positions.index_select(0, idx_d)
+        with record_function(f"draft_kv_ring[bs={scheduled_bs} tok={num_rows}]"):
+            model.write_context_kv(taps, positions, slots)
+            store = runner.dspark_ring_tag_store
+            dump = store.shape[0] - 1
+            store.index_copy_(
+                0, torch.where(slots >= 0, slots, dump), positions.to(torch.int32)
+            )
+
+    def prepare_block(
+        self, model, anchor_positions, block_positions, slots, scheduled_bs: int
+    ) -> None:
+        """The block's ring slots and per-row tables
+        (`KimiK3DSparkGQASWA.prepare_ring_block`), outside any recording."""
+        runner = self.model_runner
+        running_bs = anchor_positions.shape[0]
+        model.prepare_ring_block(
+            runner.forward_vars["draft_window_ring_rows"].gpu[:running_bs],
+            anchor_positions,
+            block_positions,
+            slots,
+            scheduled_bs,
+            runner.dspark_ring_tag[0],
+            runner.dspark_ring_tag_store,
+        )

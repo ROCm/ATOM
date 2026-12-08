@@ -789,7 +789,9 @@ def test_the_builder_declares_draft_slots_only_under_dcp(dcp, own):
     from atom.spec_decode.draft_kv import DraftKvPoolSpec
 
     kimi = gpu_stack_import("atom.model_ops.attentions.kimi_mla_gdn_attn")
-    builder = types.SimpleNamespace(max_num_batched_tokens=16, device="cpu")
+    builder = types.SimpleNamespace(
+        max_num_batched_tokens=16, device="cpu", window_ring=None
+    )
     for spec, expected in ((DraftKvPoolSpec(), own), (None, False)):
         runner = types.SimpleNamespace(
             config=types.SimpleNamespace(

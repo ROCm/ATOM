@@ -1,5 +1,7 @@
 # SPDX-License-Identifier: MIT
-# Copyright (C) 2024-2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026 ATOM Project Contributors
+
 """A sliding-window DSpark draft's window ring, kept in a Kimi KDA state slot.
 
 Which drafts read a sliding window, and how long their ring is, is
@@ -55,10 +57,12 @@ Pure numpy/torch, so the arithmetic is testable without the GPU stack.
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
 import numpy as np
 import torch
+
+from atom.spec_decode.draft_window import DraftWindow
 
 # The targets whose state slot hosts the ring: the KDA state's.
 RING_HOST_MODEL_TYPES = ("kimi_linear",)
@@ -70,15 +74,26 @@ def _cdiv(a: int, b: int) -> int:
 
 @dataclass(frozen=True)
 class DSparkWindowRing:
-    """One deployment's ring geometry, per rank."""
+    """One deployment's ring, per rank: `draft_window` its geometry, with one
+    ring entry a read page (``block_size == read_page``), and its storage."""
 
     layers: int
     kv_heads: int  # per rank
     head_dim: int
-    window: int
-    ring_tokens: int  # `DraftWindow.ring_tokens`, in whole pages
-    page_tokens: int
+    draft_window: DraftWindow
     kv_dtype: torch.dtype
+
+    @property
+    def window(self) -> int:
+        return self.draft_window.window
+
+    @property
+    def ring_tokens(self) -> int:
+        return self.draft_window.ring_tokens
+
+    @property
+    def page_tokens(self) -> int:
+        return self.draft_window.block_size
 
     @property
     def pages(self) -> int:
@@ -147,11 +162,9 @@ def dspark_window_ring(config) -> DSparkWindowRing | None:
         # QKVParallelLinear's per-rank count: replicated below one head a rank.
         kv_heads=max(1, total_kv // tp),
         head_dim=int(head_dim),
-        window=window.window,
-        # The read pages the ring at the draft's read page, whose slack the
-        # ring's length already counts (`_WINDOW_READ_PAGES`).
-        ring_tokens=_cdiv(window.ring_tokens, window.read_page) * window.read_page,
-        page_tokens=window.read_page,
+        # One ring entry is one read page, so the ring is whole pages and its
+        # length counts the read page's slack (`DraftWindow.read_tokens`).
+        draft_window=replace(window, block_size=window.read_page),
         kv_dtype=kv_cache_torch_dtype(spec.draft_kv_dtype),
     )
 
@@ -163,26 +176,25 @@ def ring_ctx_slots(
     positions: np.ndarray,  # [n] the forward's positions, request-major
     seqlens_q: np.ndarray,  # [reqs] tokens each request scheduled
     row_slots: np.ndarray,  # [reqs] each request's state slot, -1 for none
-    ring_tokens: int,
+    window: DraftWindow,  # the ring's geometry (`DSparkWindowRing.draft_window`)
     out: np.ndarray,  # [n] int64 ring slot, -1 where not written
 ) -> np.ndarray | None:
-    """Ring slots for the last ``ring_tokens`` positions of each request's
-    forward, -1 for the rest. Returns the written token indices, or None when
-    every token is written (every decode, and a prefill no longer than R)."""
+    """Ring slots for the rows `DraftWindow.context_rows` keeps (each request's
+    last ``ring_tokens`` positions of this forward), at ``s * R + p % R``; -1
+    for the rest. Returns the written token indices, or None when every token
+    is written (every decode, and a prefill no longer than R)."""
     n = int(positions.shape[0])
     if n == 0:
         return None
     seqlens_q = np.asarray(seqlens_q, dtype=np.int64)
     req = np.repeat(np.arange(seqlens_q.shape[0]), seqlens_q)
     ends = np.cumsum(seqlens_q)
-    last = positions[ends[seqlens_q > 0] - 1]
-    end_pos = np.zeros(seqlens_q.shape[0], dtype=np.int64)
-    end_pos[seqlens_q > 0] = last + 1
+    seq_ends = np.zeros(seqlens_q.shape[0], dtype=np.int64)
+    seq_ends[seqlens_q > 0] = positions[ends[seqlens_q > 0] - 1] + 1
+    keep = window.context_rows(positions, req, seq_ends, row_slots)
+    R = window.ring_tokens
     slots = np.asarray(row_slots, dtype=np.int64)[req]
-    keep = (positions >= end_pos[req] - ring_tokens) & (slots >= 0)
-    np.copyto(
-        out[:n], np.where(keep, slots * ring_tokens + positions % ring_tokens, -1)
-    )
+    np.copyto(out[:n], np.where(keep, slots * R + positions % R, -1))
     if keep.all():
         return None
     return np.flatnonzero(keep)
@@ -214,6 +226,112 @@ def ring_checkpoint_rows(
         empty = np.zeros(0, dtype=np.int64)
         return empty, empty, pairs
     return np.concatenate(toks), np.concatenate(slots), pairs
+
+
+class WindowRingPlanner:
+    """The ring's host side, owned by the Kimi builder (``ring_planner``):
+    its tensors, each step's write plan, midstep images' windows, slot copies,
+    and its planes in the order a checkpoint and the offload tier stream them.
+    Pure numpy/torch, so the CPU lane tests it."""
+
+    def __init__(self, ring: DSparkWindowRing):
+        self.ring = ring
+        self._plan = None
+
+    def allocate(self, num_slots: int, device) -> dict:
+        """The ring's tensors for ``num_slots`` state slots, as runner
+        attributes: layer l's K is plane 2l and its V plane 2l+1, each a
+        slot-major run of `pages` pages the block read pages through; the tag
+        store has one element past the plane, where a scatter with no slot
+        lands."""
+        ring, R = self.ring, self.ring.ring_tokens
+        store = torch.full((num_slots * R + 1,), -1, dtype=torch.int32, device=device)
+        return {
+            "dspark_ring_kv": torch.zeros(
+                (2 * ring.layers, num_slots, R, ring.kv_heads, ring.head_dim),
+                dtype=ring.kv_dtype,
+                device=device,
+            ),
+            "dspark_ring_tag_store": store,
+            "dspark_ring_tag": store[: num_slots * R].view(1, num_slots, R),
+        }
+
+    @staticmethod
+    def planes(kv: torch.Tensor, tag: torch.Tensor) -> list[torch.Tensor]:
+        """The ring's checkpoint planes, in `plane_shapes` order."""
+        return [kv, tag]
+
+    def entry_views(self, kv, tag, slot: int) -> list[torch.Tensor]:
+        """Slot ``slot``'s bytes, plane by plane and layer by layer: the order
+        `planes` stream them, which the offload tier's load scatters back."""
+        return [
+            plane[layer, slot : slot + 1]
+            for plane in self.planes(kv, tag)
+            for layer in range(plane.shape[0])
+        ]
+
+    @staticmethod
+    def copy_slots(kv, tag, pairs) -> None:
+        """Copy the ring of each ``(src, dst)`` slot pair, tags included."""
+        dsts, srcs = [], []
+        for src, dst in pairs:
+            if src == dst:
+                continue
+            dsts += [kv[:, dst], tag[:, dst]]
+            srcs += [kv[:, src], tag[:, src]]
+        if dsts:
+            torch._foreach_copy_(dsts, srcs)
+
+    def stage(self, batch, positions, seqlens_q, ctx_slots, row_slots) -> None:
+        """A forward's writes: each scheduled token's ring slot (or -1) into
+        ``ctx_slots``, each batch row's state slot into ``row_slots``, and the
+        plan `take` hands the draft's context write."""
+        reqs = len(seqlens_q)
+        slots = DraftWindow.request_slots(batch, reqs)
+        n = int(np.asarray(seqlens_q).sum())
+        written = ring_ctx_slots(
+            positions[:n], seqlens_q, slots, self.ring.draft_window, ctx_slots
+        )
+        row_slots[:reqs] = slots
+        cu = np.concatenate(([0], np.cumsum(seqlens_q, dtype=np.int64)))
+        # Each row's first position, which a midstep offset counts from.
+        starts = positions[np.minimum(cu[:-1], max(n - 1, 0))].astype(np.int64)
+        self._plan = {
+            "rows": written,
+            "ckpt_toks": None,
+            "ckpt_slots": None,
+            "ckpt_pairs": [],
+            "starts": starts,
+            "cu": cu,
+        }
+
+    def plan_checkpoints(self, found) -> None:
+        """Add a midstep image's window to this step's plan."""
+        if self._plan is None:
+            # The image would keep its scratch slot's last tenant's window.
+            raise RuntimeError(
+                "DSpark window ring: a midstep image with no staged write plan"
+            )
+        plan = self._plan
+        plan["ckpt_toks"], plan["ckpt_slots"], plan["ckpt_pairs"] = (
+            ring_checkpoint_rows(
+                found, plan["cu"], plan["starts"], self.ring.ring_tokens
+            )
+        )
+
+    def take(self) -> dict:
+        """This step's plan, once: ``rows`` the forward's token indices written
+        into the live rings (None for all), ``ckpt_pairs`` the ``(runtime,
+        image)`` slots copied before any write, ``ckpt_toks`` / ``ckpt_slots``
+        the image windows' rows and ring slots. No ReplaySSM fork reaches
+        here: under PAGE checkpoints admission never forks a slot
+        (`BlockManager`), so a request's ring only moves by relocation."""
+        if self._plan is None:
+            raise RuntimeError(
+                "DSpark window ring: no staged write plan for this forward"
+            )
+        plan, self._plan = self._plan, None
+        return plan
 
 
 # ---- device side: the block pass -----------------------------------------

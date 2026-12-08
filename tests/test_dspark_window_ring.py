@@ -1,9 +1,12 @@
 # SPDX-License-Identifier: MIT
-# Copyright (C) 2024-2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026 ATOM Project Contributors
+
 """The DSpark window ring (`atom/spec_decode/dspark_window_ring.py`).
 
 The ring's arithmetic runs on CPU: geometry, which rows a forward writes, a
-midstep image's window, and the block read's per-row tables. A
+midstep image's window, the block read's per-row tables, and the planner the
+Kimi builder owns (staging, midstep plans, slot copies, plane order). A
 simulation drives a request's whole life through those functions -- chunked
 prefill with an interior checkpoint, decode with rejected drafts and block
 rows, a restore into another slot, slot reuse -- and checks that every block
@@ -27,13 +30,20 @@ def _ring_mod():
     return dspark_window_ring
 
 
-def _ring_tokens(window, k, page):
-    """`dspark_window_ring`'s ring length: `DraftWindow.ring_tokens` for a
-    draft reading `page`-token pages with `k` draft tokens, in whole pages."""
+def _window(window, k, page):
+    """The ring's geometry as `dspark_window_ring` builds it: `DraftWindow`
+    for a draft reading `page`-token pages with `k` draft tokens, one ring
+    entry a page."""
     from atom.spec_decode.draft_window import DraftWindow
 
-    w = DraftWindow(window=window, read_page=page, lookahead=2 * k, block_size=page)
-    return -(-w.ring_tokens // page) * page
+    return DraftWindow(window=window, read_page=page, lookahead=2 * k, block_size=page)
+
+
+def _flat(R):
+    """A `DraftWindow` whose ring is exactly `R` positions (1-token pages)."""
+    from atom.spec_decode.draft_window import DraftWindow
+
+    return DraftWindow(window=R - 2, read_page=1, lookahead=1, block_size=1)
 
 
 def _ring(window=10, k=3, page=4, kv_heads=1, head_dim=1, layers=1, dtype=None):
@@ -41,9 +51,7 @@ def _ring(window=10, k=3, page=4, kv_heads=1, head_dim=1, layers=1, dtype=None):
         layers=layers,
         kv_heads=kv_heads,
         head_dim=head_dim,
-        window=window,
-        ring_tokens=_ring_tokens(window, k, page),
-        page_tokens=page,
+        draft_window=_window(window, k, page),
         kv_dtype=dtype or torch.float32,
     )
 
@@ -138,7 +146,7 @@ def test_a_forward_writes_each_requests_last_ring_positions_only():
     positions = np.concatenate([np.arange(20, 33), np.arange(40, 43), np.arange(5, 7)])
     seqlens = np.array([13, 3, 2])
     out = np.full(positions.shape[0] + 3, 99, dtype=np.int64)
-    rows = m.ring_ctx_slots(positions, seqlens, np.array([2, 0, -1]), R, out)
+    rows = m.ring_ctx_slots(positions, seqlens, np.array([2, 0, -1]), _flat(R), out)
     want = [-1] * 5 + [2 * R + p % R for p in range(25, 33)]
     want += [p % R for p in range(40, 43)] + [-1, -1]
     assert out[: positions.shape[0]].tolist() == want
@@ -146,7 +154,7 @@ def test_a_forward_writes_each_requests_last_ring_positions_only():
     assert rows.tolist() == [i for i, s in enumerate(want) if s >= 0]
     # Every token in-window (each decode): no gather.
     assert (
-        m.ring_ctx_slots(np.arange(40, 43), np.array([3]), np.array([1]), R, out)
+        m.ring_ctx_slots(np.arange(40, 43), np.array([3]), np.array([1]), _flat(R), out)
         is None
     )
     assert out[:3].tolist() == [R + p % R for p in range(40, 43)]
@@ -232,7 +240,9 @@ class _Sim:
         m, R = _ring_mod(), self.ring.ring_tokens
         pos = np.arange(start, end)
         out = np.empty(pos.shape[0], dtype=np.int64)
-        rows = m.ring_ctx_slots(pos, np.array([len(pos)]), np.array([slot]), R, out)
+        rows = m.ring_ctx_slots(
+            pos, np.array([len(pos)]), np.array([slot]), self.ring.draft_window, out
+        )
         targets = [(0, dst, P - start, P == end, slot) for P, dst in ckpts]
         toks, cslots, pairs = m.ring_checkpoint_rows(
             targets, np.array([0, len(pos)]), np.array([start]), R
@@ -415,60 +425,126 @@ def test_block_rows_drop_for_pads_and_slotless_rows_and_pads_read_page_0():
 
 
 # --------------------------------------------------------------------------
-# The Kimi builder's staging
+# The planner the Kimi builder owns
 # --------------------------------------------------------------------------
 
 
-class _Buf:
-    def __init__(self, n, dtype):
-        self.np = np.zeros(n, dtype=dtype)
-
-
-class _Group:
-    def __init__(self):
-        self.counts = {}
-
-    def set_count(self, buf, n):
-        self.counts[id(buf)] = n
-
-
-def test_kimi_builder_stages_ring_slots_and_a_midstep_plan():
-    kimi = gpu_stack_import("atom.model_ops.attentions.kimi_mla_gdn_attn")
-    Common = kimi._KimiMLAGDNCommon
+def test_the_planner_stages_ring_slots_and_a_midstep_plan():
+    m = _ring_mod()
     ring = _ring(window=10, k=3, page=4)
     R = ring.ring_tokens
+    planner = m.WindowRingPlanner(ring)
     positions = np.concatenate([np.arange(0, 30), np.arange(50, 54)])
-    var = {
-        "draft_ctx_slots": _Buf(40, np.int64),
-        "draft_window_ring_rows": _Buf(8, np.int32),
-        "positions": _Buf(40, np.int64),
-    }
-    var["positions"].np[: len(positions)] = positions
-    var["draft_window_ring_rows"].np[:] = 77
-    fake = types.SimpleNamespace(
-        model_runner=types.SimpleNamespace(forward_vars=var),
-        _dspark_ring=ring,
-    )
+    ctx = np.full(40, 99, dtype=np.int64)
+    rows = np.full(8, 77, dtype=np.int32)
     batch = types.SimpleNamespace(state_rows=[0, 1], state_slots_committed=[3, 1])
-    group = _Group()
-    Common._stage_ring_slots(fake, batch, np.array([30, 4]), 36, 4, group)
-    slots = var["draft_ctx_slots"].np
-    assert slots[:10].tolist() == [-1] * 10
-    assert slots[10:30].tolist() == [3 * R + p % R for p in range(10, 30)]
-    assert slots[30:34].tolist() == [R + p % R for p in range(50, 54)]
-    assert slots[34:36].tolist() == [-1, -1]
-    assert var["draft_window_ring_rows"].np.tolist() == [3, 1, -1, -1, 77, 77, 77, 77]
-    assert group.counts[id(var["draft_ctx_slots"])] == 36
-    assert group.counts[id(var["draft_window_ring_rows"])] == 4
+    with pytest.raises(RuntimeError, match="no staged write plan"):
+        planner.plan_checkpoints([(0, 5, 12, False, 3)])
+    planner.stage(batch, positions, np.array([30, 4]), ctx, rows)
+    assert ctx[:10].tolist() == [-1] * 10
+    assert ctx[10:30].tolist() == [3 * R + p % R for p in range(10, 30)]
+    assert ctx[30:34].tolist() == [R + p % R for p in range(50, 54)]
+    assert ctx[34:].tolist() == [99] * 6  # the builder pads to its width
+    assert rows.tolist() == [3, 1, 77, 77, 77, 77, 77, 77]
     # An interior image at 12 of request 0 into slot 5.
-    Common._plan_ring_checkpoints(fake, [(0, 5, 12, False, 3)])
-    plan = Common.take_dspark_ring_plan(fake)
+    planner.plan_checkpoints([(0, 5, 12, False, 3)])
+    plan = planner.take()
     assert plan["rows"].tolist() == list(range(10, 34))
     assert plan["ckpt_pairs"] == [(3, 5)]
     assert plan["ckpt_toks"].tolist() == list(range(12))
     assert plan["ckpt_slots"].tolist() == [5 * R + p for p in range(12)]
     with pytest.raises(RuntimeError, match="no staged write plan"):
-        Common.take_dspark_ring_plan(fake)
+        planner.take()
+
+
+def test_entry_views_stream_the_planes_in_checkpoint_order():
+    """The offload tier loads what `state_entry_views` names in the order the
+    checkpoint planes (`planes`, `plane_shapes`) store it: K/V layer by layer,
+    then the tags, one slot's bytes."""
+    m = _ring_mod()
+    ring = _ring(window=10, k=3, page=4, kv_heads=2, head_dim=3, layers=2)
+    planner = m.WindowRingPlanner(ring)
+    t = planner.allocate(3, "cpu")
+    kv, tag = t["dspark_ring_kv"], t["dspark_ring_tag"]
+    kv.copy_(torch.arange(kv.numel(), dtype=kv.dtype).view_as(kv))
+    tag.copy_(torch.arange(tag.numel(), dtype=tag.dtype).view_as(tag))
+    planes = planner.planes(kv, tag)
+    assert [(p.shape[0], p[0, 0].numel() * p.element_size()) for p in planes] == [
+        (n, b) for b, n in ring.plane_shapes()
+    ]
+    views = planner.entry_views(kv, tag, 1)
+    want = [p[layer, 1:2] for p in planes for layer in range(p.shape[0])]
+    assert len(views) == len(want)
+    for got, ref in zip(views, want):
+        assert got.data_ptr() == ref.data_ptr() and torch.equal(got, ref)
+    assert sum(v.numel() * v.element_size() for v in views) == ring.slot_bytes
+    # The scatter dump sits one past the tag plane, and starts empty.
+    assert t["dspark_ring_tag_store"].numel() == tag.numel() + 1
+    assert int(t["dspark_ring_tag_store"][-1]) == -1
+
+
+def test_copy_slots_moves_a_slots_ring_and_tags_only():
+    m = _ring_mod()
+    ring = _ring(window=10, k=3, page=4, layers=2)
+    planner = m.WindowRingPlanner(ring)
+    t = planner.allocate(4, "cpu")
+    kv, tag = t["dspark_ring_kv"], t["dspark_ring_tag"]
+    kv.normal_()
+    tag.copy_(torch.randint(0, 99, tag.shape, dtype=tag.dtype))
+    before_kv, before_tag = kv.clone(), tag.clone()
+    planner.copy_slots(kv, tag, [(2, 0), (1, 1)])
+    assert torch.equal(kv[:, 0], before_kv[:, 2]) and torch.equal(
+        tag[:, 0], before_tag[:, 2]
+    )
+    assert torch.equal(kv[:, 1:], before_kv[:, 1:]) and torch.equal(
+        tag[:, 1:], before_tag[:, 1:]
+    )
+
+
+def test_kv_page_view_pages_a_layers_k_and_v_planes():
+    """Layer l's K is plane 2l and its V plane 2l + 1, paged slot-major."""
+    m = _ring_mod()
+    ring = _ring(window=10, k=3, page=4, kv_heads=2, head_dim=3, layers=2)
+    kv = m.WindowRingPlanner(ring).allocate(3, "cpu")["dspark_ring_kv"]
+    for plane in range(kv.shape[0]):
+        kv[plane].fill_(plane)
+    for layer in range(2):
+        k, v = ring.kv_page_view(kv, layer)
+        assert k.shape == (3 * ring.pages, ring.page_tokens, 2, 3) == v.shape
+        assert k.eq(2 * layer).all() and v.eq(2 * layer + 1).all()
+
+
+def test_a_row_always_reads_its_own_page():
+    """With the ring missing every key up to the anchor's own (avail past the
+    anchor's page start), each block row still starts its table at its own
+    page and reads its own key; nothing before avail's page."""
+    m = _ring_mod()
+    W, E, T, pages = 10, 4, 3, 6
+    anchor = 20  # page 5 holds 20..23
+    positions = torch.tensor([[anchor + 1 + i for i in range(T)]])
+    avail = torch.tensor([anchor + 1])
+    tables = torch.full((T, 3), -9, dtype=torch.int32)
+    lens = torch.zeros(T, dtype=torch.int32)
+    m.fill_ring_rows(torch.tensor([0]), positions, avail, 1, W, E, pages, tables, lens)
+    for i in range(T):
+        P = anchor + 1 + i
+        assert int(tables[i, 0]) == (P // E) % pages, i
+        assert 1 <= int(lens[i]) <= E and int(lens[i]) == P - (P // E) * E + 1, i
+
+
+def test_the_ring_is_whole_read_pages_at_any_block_size(monkeypatch):
+    """`dspark_window_ring` pages its ring at the draft's read page whatever the
+    scheduler's block: 16-token blocks would give `DraftWindow` 2128 rows."""
+    import atom.config
+
+    monkeypatch.setattr(
+        atom.config, "kv_cache_torch_dtype", lambda d: torch.float8_e4m3fn
+    )
+    config = _config()
+    config.kv_cache_block_size = 16
+    ring = _ring_mod().dspark_window_ring(config)
+    assert ring.ring_tokens == 2176 == ring.pages * ring.page_tokens
+    assert ring.page_tokens == 64
 
 
 # --------------------------------------------------------------------------
@@ -518,8 +594,7 @@ def test_ring_read_matches_the_window_mask(kv_dtype, T):
         kv_heads=hkv,
         head_dim=d,
         window=W,
-        ring_tokens=_ring_tokens(W, T, 64),
-        page_tokens=64,
+        draft_window=_window(W, T, 64),
         kv_dtype=torch.bfloat16,
     )
     R, E = ring.ring_tokens, ring.page_tokens
@@ -604,8 +679,7 @@ def test_the_cache_store_lands_each_row_at_its_ring_slot():
         kv_heads=2,
         head_dim=64,
         window=2048,
-        ring_tokens=_ring_tokens(2048, 4, 64),
-        page_tokens=64,
+        draft_window=_window(2048, 4, 64),
         kv_dtype=torch.bfloat16,
     )
     R, n_slots = ring.ring_tokens, 3
