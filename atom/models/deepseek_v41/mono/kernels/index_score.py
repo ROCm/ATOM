@@ -120,6 +120,27 @@ def scratch_pairs(tokens: int, bound_max: int, tok_par: bool = False) -> dict[st
     return out
 
 
+def list_flag_pairs(tokens: int, bound_max: int) -> dict[str, int]:
+    """A plain-list launch's (``plain_lists``) flags: one a list of every level
+    with a region (``scratch_pairs``' lists, a flag each)."""
+    return {
+        f"i{kind}{level}f": tokens * ip.region_slots(kind, level, bound_max)
+        for kind in ip.KINDS
+        if ip.region_kind(kind) == kind
+        for level in range(ip.region_levels(kind, bound_max))
+    }
+
+
+def plain_lists(c) -> bool:
+    """Does this launch hand its trees' lists off as plain words, then a flag a
+    list (``_put_list``, ``_await_lists``), rather than as tagged pairs? A
+    compressing layer kernel's (``layer.plain_lists``): a level's lists polled
+    once by their flags, half the bytes, no stale pair re-polled. Any other
+    launch's levels read their lists in one batch, where a publish's drain
+    would not pay."""
+    return bool(c.get("plain_lists"))
+
+
 def scratch_aliases(layout, bound_max: int) -> dict[str, tuple[int, int]]:
     """A prefiltering build's "bsel" regions: each level's at the candidate
     blocks' region of that level (``index_plan.region_kind``), named apart so
@@ -279,6 +300,41 @@ def stage_iscore(c, lead, span, span_max, ch0, width, max_chunks):
     publish(c["put"], c["isf"], row * max_chunks + ch0 + m, 1, who)
 
 
+def _put_list(region, w, bits, ident):
+    """A list's place: its (value bits, ident) as two plain words at word ``w``
+    of its level's region (device scope, untagged): the level above reads
+    them past the list's flag (``_publish_list``, ``_await_lists``)."""
+    st_dev(fx.Vector.from_elements([bits, ident], fx.Int32), region.base, region.at(w))
+
+
+@traced
+def _publish_list(c, flag, i):
+    """The CTA's list stores drained, then (thread 0) flag i of region ``flag``."""
+    publish(c["put"], c[flag], i, 1, c["tid"] == 0)
+
+
+@traced
+def _await_lists(c, t, j, n, per, kind, level, bound, k, seg, below):
+    """List j of ``level``'s inputs (``plain_lists``): the flags of the level
+    ``level - 1`` lists it merges (a lane each), the barrier, then this
+    thread's ``per`` places' (value bits, ident) as plain loads
+    (``_put_list``'s layout) -- the pairs the tagged poll returns."""
+    tid = c["tid"]
+    fan = ip.fan(k, seg)
+    count = ip.imin(ip.lists(bound, level - 1, k, seg) - j * fan, fan)
+    if tid < count:
+        c["poll"]([(c[f"i{kind}{level - 1}f"], t * below + j * fan + tid, 1)])
+    gpu.barrier()
+    region = c[f"i{kind}{level - 1}"]
+    got = []
+    for d in range_constexpr(per):
+        e = fx.min(tid * per + d, n - 1)
+        w = ((t * below + j * fan + e // k) * k + e % k) * 2
+        v = fx.Vector(ld_dev(region.base, region.at(w), 2))
+        got.append((fx.Int32(v[0]), fx.Int32(v[1])))
+    return got
+
+
 @traced
 def stage_ilist(
     c, t, j, share, kind, level, bound_max, max_chunks, seg, gathers_ok=True
@@ -328,25 +384,28 @@ def stage_ilist(
         else:
             below = ip.list_slots(kind, level - 1, bound_max, seg)
             base = tid * per
-            got = c["poll"](
-                [
-                    (
-                        c[f"i{kind}{level - 1}"],
+            if const_expr(plain_lists(c)):
+                got = _await_lists(c, t, j, n, per, kind, level, bound, k, seg, below)
+            else:
+                got = c["poll"](
+                    [
                         (
+                            c[f"i{kind}{level - 1}"],
                             (
-                                t * below
-                                + j * ip.fan(k, seg)
-                                + fx.min(base + d, n - 1) // k
+                                (
+                                    t * below
+                                    + j * ip.fan(k, seg)
+                                    + fx.min(base + d, n - 1) // k
+                                )
+                                * k
+                                + fx.min(base + d, n - 1) % k
                             )
-                            * k
-                            + fx.min(base + d, n - 1) % k
+                            * 2,
+                            2,
                         )
-                        * 2,
-                        2,
-                    )
-                    for d in range(per)
-                ]
-            )
+                        for d in range(per)
+                    ]
+                )
         src, stride = (
             (a["ilog"], a["lstride"]) if kind == "sel" else (a["ibmax"], a["bstride"])
         )
@@ -451,11 +510,17 @@ def _select_sel(
                         _put_place(c, t, place, bits, ident)
             if const_expr(listed is not None):
                 region, more = listed
+                w = ((t * slots + j) * k + place) * 2
                 if more:
-                    c["put_words"](
-                        region, ((t * slots + j) * k + place) * 2, [bits, ident]
-                    )
+                    if const_expr(plain_lists(c)):
+                        _put_list(region, w, bits, ident)
+                    else:
+                        c["put_words"](region, w, [bits, ident])
     gpu.barrier()
+    if const_expr(listed is not None and plain_lists(c)):
+        region, more = listed
+        if more:
+            _publish_list(c, f"{region.region}f", t * slots + j)
 
 
 @traced
@@ -500,10 +565,19 @@ def _select_blk(c, t, j, n, per, load, got, level, seg, slots, to_final, kind):
                 _st_out(c, ident, "icout", t * ip.TOPK_BLOCKS + place)
         else:
             bits = won.select(key_bits(u), fx.Float32(NEG).bitcast(fx.Int32))
-            c["put_words"](
-                c[f"i{kind}{level}"], ((t * slots + j) * k + place) * 2, [bits, ident]
-            )
+            w = ((t * slots + j) * k + place) * 2
+            if const_expr(plain_lists(c)):
+                _put_list(c[f"i{kind}{level}"], w, bits, ident)
+            else:
+                c["put_words"](c[f"i{kind}{level}"], w, [bits, ident])
     gpu.barrier()
+    if const_expr(plain_lists(c) and to_final is not True):
+        # a list below its token's last: its flag past its plain words (a
+        # traced ``to_final``: its else branch)
+        if to_final:
+            pass
+        else:
+            _publish_list(c, f"i{kind}{level}f", t * slots + j)
     return idents
 
 

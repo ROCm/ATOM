@@ -1,7 +1,7 @@
 //! Unified gRPC client wrapper for SGLang, vLLM and ATOM backends, plus the
 //! per-worker client lookup used by dispatch.
 
-use std::sync::Arc;
+use std::{future::Future, sync::Arc};
 
 use axum::response::Response;
 use mesh_grpc::{SglangSchedulerClient, VllmEngineClient};
@@ -66,6 +66,32 @@ impl GrpcClient {
 
     pub fn is_vllm(&self) -> bool {
         matches!(self, Self::Vllm(_))
+    }
+
+    /// The runtimes a gRPC worker without `--runtime` is probed as, in order.
+    pub const PROBE_ORDER: [&'static str; 3] = ["sglang", "vllm", "atom"];
+
+    /// `probe` on each of `PROBE_ORDER` in turn: the first answer, with its runtime.
+    pub async fn probe_runtimes<T, Fut>(
+        probe: impl Fn(&'static str) -> Fut,
+    ) -> Result<(T, &'static str), String>
+    where
+        Fut: Future<Output = Result<T, String>>,
+    {
+        let mut last = String::new();
+        for runtime in Self::PROBE_ORDER {
+            match probe(runtime).await {
+                Ok(answer) => return Ok((answer, runtime)),
+                Err(e) => last = e,
+            }
+        }
+        Err(format!("tried {}: {last}", Self::PROBE_ORDER.join(", ")))
+    }
+
+    /// Whether its health check passes only when it says healthy, as an HTTP worker's
+    /// /health must answer 2xx. SGLang's and vLLM's pass on any answer, as before ATOM's.
+    pub fn must_say_healthy(&self) -> bool {
+        matches!(self, Self::Atom(_))
     }
 
     pub async fn connect(
@@ -193,6 +219,23 @@ impl ModelInfo {
                         }
                     }
                     _ => {}
+                }
+            }
+        }
+        // ATOM names its own formats; the parsers atomesh reads them with.
+        if let ModelInfo::Atom(info) = self {
+            use crate::routers::grpc::engine::atom::{reasoning_parser, tool_call_parser};
+            let format = info.tool_call_format.as_deref();
+            let end_marker = info.reasoning_end_marker.as_deref();
+            // A worker naming no format parses no tool calls; one atomesh has no name for
+            // is left to the model-name mapping.
+            let tool = format.map_or(Some("passthrough"), tool_call_parser);
+            for (key, parser) in [
+                ("tool_call_parser", tool.map(str::to_string)),
+                ("reasoning_parser", end_marker.and_then(reasoning_parser)),
+            ] {
+                if let Some(parser) = parser {
+                    labels.insert(key.to_string(), parser);
                 }
             }
         }

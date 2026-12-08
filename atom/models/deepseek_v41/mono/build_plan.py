@@ -44,6 +44,7 @@ from atom.models.deepseek_v41.mono.kernels import draft_head as dh
 from atom.models.deepseek_v41.mono.kernels import engram as eg
 from atom.models.deepseek_v41.mono.kernels import layer as kl
 from atom.models.deepseek_v41.mono.kernels import layer_post as k2
+from atom.models.deepseek_v41.mono.kernels import layer_run as lr
 from atom.models.deepseek_v41.mono.kernels import mla_rowgroup_stage
 from atom.models.deepseek_v41.mono.kernels import moe as k2b
 from atom.models.deepseek_v41.mono.kernels.dims import UG_PART, Dims
@@ -441,8 +442,9 @@ class StepPlan:
     def kernels(self, s: int) -> tuple:
         """Every build an s-row step runs: each layer's K1 and K2 (the
         runner runs a layer as the two where its layer kernel does not serve
-        the step), the layer kernel builds (``fused_builds``), or with K2
-        split K2a and K2b; the column gathers, the compressor a ratio, and the
+        the step), the layer kernel builds (``fused_builds``) and the run
+        kernel over each where it runs one (``run_build``), or with K2 split
+        K2a and K2b; the column gathers, the compressor a ratio, and the
         launches beside the layers that serve the step."""
         return _memoized(StepPlan._kernels_at, self, s)
 
@@ -454,12 +456,14 @@ class StepPlan:
         else:
             keys += posts
             for post in dict.fromkeys(posts):
-                keys += self.fused_builds(s, post=post).values()
+                fused = self.fused_builds(s, post=post).values()
+                keys += fused
+                keys += [self.run_build(b) for b in fused]
         keys += self.col_gathers(s).values()
         keys += [self.compress_key(s, ratio) for ratio, _ in self.compress_eps]
         keys += [
-            self.lm_head_key(s), self.engram_key(s), self.draft_ctx_key(s),
-            self.draft_head_key(s),
+            self.lm_head_key(s), self.engram_key(s), self.engram_gate_key(s),
+            self.draft_ctx_key(s), self.draft_head_key(s),
         ]  # fmt: skip
         return tuple(key for key in dict.fromkeys(keys) if key is not None)
 
@@ -496,6 +500,34 @@ class StepPlan:
             return None
         split, n = rows
         return eg.EngramBuild(rows=n, tp=self.tp, eps=self.engram_eps, split=split)
+
+    def engram_hosts(self, s: int) -> bool:
+        """Whether an s-row step's Engram projections run in earlier layers'
+        launches (``kl.LayerBuild.engram_host``: layer 0's the first Engram
+        layer's, an Engram layer's the next one's), the Engram launch then its
+        gate alone (``engram_gate_key``): a sharded step's whose Engram launch
+        serves (``engram_rows``)."""
+        rows = None if self.engram_eps is None else self.engram_rows(s)
+        return rows is not None and rows[0]
+
+    def engram_gate_key(self, s: int) -> eg.EngramBuild | None:
+        """The Engram gate alone at s rows (``engram_key``'s, mode 2: on the
+        partials a host layer's launch left), None where no layer kernel build
+        of the step hosts a projection (``kl.engram_host_build``)."""
+        return _memoized(StepPlan._engram_gate_key_at, self, s)
+
+    def _engram_gate_key_at(self, s: int) -> eg.EngramBuild | None:
+        key = self.engram_key(s)
+        if key is None or not self.engram_hosts(s):
+            return None
+        builds = (
+            build
+            for post in dict.fromkeys(self.stage_post_keys(s))
+            for build in self.fused_builds(s, post=post).values()
+        )
+        if all(kl.engram_host_build(build) is None for build in builds):
+            return None
+        return replace(key, mode=2)
 
     def draft_ctx_key(self, s: int) -> dc.DraftCtxBuild | None:
         """The draft context write's build at s rows, its taps from TAPG where
@@ -577,12 +609,26 @@ class StepPlan:
         if self.attn_mla_rowgroup(s, post, compresses=ratio > 0):
             post = replace(post, attn_mla_rowgroup=True)
         if not ratio:
-            return kl.LayerBuild(pre=pre, post=post)
+            # layer 0 and an Engram layer (no fold, no index): an Engram
+            # projection's host (``engram_hosts``)
+            host = self.engram_hosts(s) and (
+                pre.embed_in or not (pre.fold or pre.feeds_index)
+            )
+            return kl.LayerBuild(pre=pre, post=post, engram_host=host)
         eps, k_eps = dict(self.compress_eps)[ratio]
         return kl.LayerBuild(
             pre=pre, post=post, compress_ratio=ratio, compress_eps=eps,
             compress_k_eps=k_eps,
         )  # fmt: skip
+
+    def run_build(self, build: kl.LayerBuild) -> lr.RunBuild | None:
+        """The run kernel over layer kernel build ``build`` (``layer_run``):
+        a run of the target's consecutive layers of that build in one launch,
+        where it is one the run kernel takes (``layer_run.runnable``); None
+        where the layer runs as its own launch."""
+        if self.draft or not lr.runnable(build):
+            return None
+        return lr.RunBuild(build)
 
     def fuses(self, s: int, shape: LayerShape, key) -> bool:
         """Whether a layer runs K1 and K2 as one launch (``kernels.layer``):
@@ -714,11 +760,18 @@ class StepPlan:
             0 if post_key.experts_mega else k2b.scratch_bytes(key_b),
             *(k2.scratch_bytes(post) for post in posts),
             # the layer kernel's hand-over flags past both, an indexing or
-            # compressing build's past a plain one's
+            # compressing build's past a plain one's; a run build's PND past
+            # its layer's
             *(
                 kl.scratch_bytes(b)
                 for post in posts
                 for b in self.fused_builds(s, False, post).values()
+            ),
+            *(
+                lr.run_scratch_bytes(r)
+                for post in posts
+                for b in self.fused_builds(s, False, post).values()
+                if (r := self.run_build(b)) is not None
             ),
         )
 

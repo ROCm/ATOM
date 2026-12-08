@@ -10,9 +10,10 @@ from contextlib import contextmanager
 from types import SimpleNamespace
 from unittest.mock import Mock
 
+import numpy as np
 import pytest
 import torch
-from aiter_stub import atom_without_aiter
+from aiter_stub import atom_under_stubs
 
 from atom.model_engine.kv_block import STATE_SLOT_CLASS
 from atom.model_engine.mixed_profile import _batch, mixed_profile_shapes
@@ -20,7 +21,7 @@ from atom.model_engine.mixed_profile import _batch, mixed_profile_shapes
 
 @pytest.fixture
 def runner_module():
-    with atom_without_aiter() as load:
+    with atom_under_stubs() as load:
         yield load("atom.model_engine.model_runner")
 
 
@@ -159,11 +160,14 @@ def test_long_context_work_is_bounded_without_reducing_query_shapes(
 
 @pytest.mark.parametrize("fail_unsplit", [False, True])
 @pytest.mark.parametrize("confidence", [False, True])
+@pytest.mark.parametrize("dp_attention,dp_size", [(False, 1), (False, 2), (True, 2)])
+@pytest.mark.parametrize("token_budget", [17, 64])
 def test_profile_budgets_reserved_peak_and_releases_scratch(
-    monkeypatch, fail_unsplit, confidence
+    monkeypatch, fail_unsplit, confidence, dp_attention, dp_size, token_budget
 ):
     from atom.model_engine import mixed_profile
     from atom.spec_decode.dspark_verify import VerifyScheduler
+    from atom.utils.forward_context import ForwardMode
 
     verify = VerifyScheduler.__new__(VerifyScheduler)
     verify._ell_map = {}
@@ -171,17 +175,31 @@ def test_profile_budgets_reserved_peak_and_releases_scratch(
 
     config = SimpleNamespace(
         max_num_seqs=4,
-        max_model_len=128,
-        speculative_config=None,
+        max_num_batched_tokens=token_budget * (1 if dp_attention else dp_size),
+        max_model_len=16384,
+        speculative_config=(
+            SimpleNamespace(use_dspark=lambda: True) if confidence else None
+        ),
+        enable_dp_attention=dp_attention,
+        parallel_config=SimpleNamespace(data_parallel_size=dp_size),
     )
     memory = {"allocated": 80, "reserved": 80, "peak": 85, "reserved_peak": 85}
     observed = []
+    decode_contexts = []
     pool_open = False
+    pool_pages = 0
+
+    def all_gather(outputs, local, group):
+        for output in outputs:
+            output.copy_(local)
+
+    monkeypatch.setattr(torch.distributed, "all_gather", all_gather)
 
     @contextmanager
     def temporary_pool(pages):
-        nonlocal pool_open
+        nonlocal pool_open, pool_pages
         pool_open = True
+        pool_pages = pages
         memory.update(allocated=100, reserved=100)
         try:
             yield
@@ -191,32 +209,69 @@ def test_profile_budgets_reserved_peak_and_releases_scratch(
 
     def forward(batch):
         assert runner.gpu_forward_metrics is None
+        assert max(page for table in batch.block_tables for page in table) < pool_pages
         observed.append(memory["reserved"])
+        pure_decode = not batch.has_prefill
+        if pure_decode:
+            # Exercise the real batch, including the full-K metadata that
+            # postprocess/drafting need. No profile-only forward argument.
+            assert not batch.is_mixed and not batch.is_dummy_run
+            width = 8 if confidence else 1
+            assert batch.num_spec_step == width - 1
+            assert batch.total_seqs_num_decode == (
+                2
+                if confidence and token_budget == 17 and (dp_attention or dp_size == 1)
+                else 4
+            )
+            assert batch.total_tokens_num == batch.total_seqs_num_decode * width
+            assert batch.total_tokens_num <= config.max_num_batched_tokens
+            if confidence:
+                assert batch.scheduled_spec_decode_tokens.shape == (
+                    batch.total_seqs_num_decode,
+                    width - 1,
+                )
+            else:
+                assert batch.scheduled_spec_decode_tokens is None
+            assert (batch.num_scheduled_tokens == width).all()
+            mode = ForwardMode.decide(
+                batch=batch,
+                dp_size=2,
+                dp_group=None,
+                enforce_eager=False,
+                step_needs_eager=False,
+                capture_sizes=np.asarray([0], dtype=np.int32),
+                is_block_drafter=confidence,
+                tbo_on=False,
+                local_tbo=(False, False, 0, 0),
+                max_seqlen_q=width,
+                running_tokens_per_dp_rank=np.zeros(2, dtype=np.int32),
+            )
+            assert mode.running_tokens_are_unified and not mode.is_prefill
+            assert mode.running_tokens == batch.total_tokens_num
+            assert not mode.use_cudagraph  # KV profiling precedes graph capture.
+            decode_contexts.append(max(batch.context_lens))
         if confidence:
             verify._ell_map = {42: 1}
             verify._ell_pending.append(object())
-        if fail_unsplit:
+        if fail_unsplit and (pure_decode or dp_size == 1):
             raise RuntimeError("unsplit forward failed")
-        allocated, reserved = 128, 140
+        allocated, reserved = (148, 170) if pure_decode else (128, 140)
         memory.update(peak=allocated, reserved_peak=reserved, reserved=reserved)
+        memory["non_torch"] = 13 if pure_decode else 7
 
     runner = SimpleNamespace(
         config=config,
         gpu_forward_metrics=object(),
         max_bs=4,
-        block_size=16,
-        warmup_max_tokens=lambda: 64,
+        block_size=1,
+        warmup_max_tokens=lambda: token_budget,
+        pool_plan=SimpleNamespace(entries_per_req={STATE_SLOT_CLASS: 2}),
         attn_metadata_builder=SimpleNamespace(temporary_profile_cache=temporary_pool),
         tokenID_processor=SimpleNamespace(clean=lambda: None),
         forward=forward,
     )
     if confidence:
         runner.drafter = SimpleNamespace(mtp_k=7, verify_scheduler=verify)
-    monkeypatch.setattr(
-        mixed_profile,
-        "_batch",
-        lambda *args, **kwargs: (SimpleNamespace(context_lens=[64, 64]), 1),
-    )
     cuda = mixed_profile.torch.cuda
     monkeypatch.setattr(cuda, "synchronize", lambda: None)
     monkeypatch.setattr(cuda, "reset_peak_memory_stats", lambda: None)
@@ -228,7 +283,9 @@ def test_profile_budgets_reserved_peak_and_releases_scratch(
     monkeypatch.setattr(cuda, "max_memory_allocated", lambda: memory["peak"])
     monkeypatch.setattr(cuda, "max_memory_reserved", lambda: memory["reserved_peak"])
     monkeypatch.setattr(
-        cuda, "mem_get_info", lambda: (1000 - memory["reserved"] - 7, 1000)
+        cuda,
+        "mem_get_info",
+        lambda: (1000 - memory["reserved"] - memory["non_torch"], 1000),
     )
 
     original_metrics = runner.gpu_forward_metrics
@@ -237,7 +294,14 @@ def test_profile_budgets_reserved_peak_and_releases_scratch(
             mixed_profile.profile_mixed_memory(runner)
     else:
         # Include the unsplit reserved peak, excluding the temporary pool.
-        assert mixed_profile.profile_mixed_memory(runner) == (80 + (140 - 100), 7)
+        reserved_peak = 170 if dp_size > 1 else 140
+        assert mixed_profile.profile_mixed_memory(runner) == (
+            80 + (reserved_peak - 100),
+            13 if dp_size > 1 else 7,
+        )
+        # Both context sweeps reach pure decode for ordinary DP and DPA alike.
+        max_context = 16377 if confidence else 16384
+        assert decode_contexts == ([8192, max_context] if dp_size > 1 else [])
     assert not pool_open
     assert runner.gpu_forward_metrics is original_metrics
     assert observed
@@ -247,7 +311,7 @@ def test_profile_budgets_reserved_peak_and_releases_scratch(
 
 @pytest.fixture(scope="module")
 def builder_cls():
-    with atom_without_aiter() as load:
+    with atom_under_stubs() as load:
         yield load(
             "atom.model_ops.attentions.deepseek_v4_attn"
         ).DeepseekV4AttentionMetadataBuilder
@@ -415,10 +479,16 @@ def test_binding_falls_back_only_for_unrecognized_draft_modules():
     assert draft_calls == [draft, shared]
 
 
+@pytest.mark.parametrize("keeps_request_state", [False, True])
 @pytest.mark.parametrize("paged_state", [False, True])
 @pytest.mark.parametrize("daemon_extra_gib", [0, 3])
 def test_mixed_profile_is_not_charged_to_graph_pools(
-    monkeypatch, caplog, paged_state, daemon_extra_gib, runner_module
+    monkeypatch,
+    caplog,
+    paged_state,
+    daemon_extra_gib,
+    keeps_request_state,
+    runner_module,
 ):
     import torch
 
@@ -470,6 +540,7 @@ def test_mixed_profile_is_not_charged_to_graph_pools(
         [state_pool(STATE_SLOT_CLASS, 512, entries_per_req=1)] if paged_state else []
     )
     runner.attn_metadata_builder = SimpleNamespace(
+        state_owner=None,
         state_transfer_slots=lambda: 0,
         state_transfer=lambda: (
             StateTransfer.copy("test-layout")
@@ -479,6 +550,7 @@ def test_mixed_profile_is_not_charged_to_graph_pools(
         checkpoint_image_bytes=lambda: 256,
         checkpoint_page_unit_bytes=lambda: gib,
         sub_pool_specs=runner._sub_pool_specs,
+        keeps_request_state=lambda: keeps_request_state,
     )
 
     def profile(runner):
@@ -502,5 +574,6 @@ def test_mixed_profile_is_not_charged_to_graph_pools(
         result = runner.get_num_blocks()
     # 180 GiB budget - 112 live - 2 non-torch - 1.6 graphs - 4 safety.
     assert result["num_kvcache_blocks"] == 60
+    assert result["keeps_request_state"] is keeps_request_state
     assert profile.call_count == 1
     assert sum("Memory budget:" in r.message for r in caplog.records) == 1

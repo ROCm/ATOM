@@ -2270,6 +2270,15 @@ class MoRIIOConnectorScheduler(KVConnectorSchedulerBase):
 
         return 0, False
 
+    def pd_receive_block_offset(self, seq, num_blocks, num_cached_blocks):
+        """A receive here writes every block from the first
+        (`_rejects_transfer_subset`), so none of the prefix `allocate` would
+        claim stays shared: the scheduler gives the receive private blocks."""
+        params = seq.kv_transfer_params or {}
+        if self.is_producer or not params.get("do_remote_prefill"):
+            return None
+        return 0
+
     def supplies_state(self, seq: Sequence) -> bool:
         """A receive's producer writes each state slot whole (`_register_state`)."""
         params = seq.kv_transfer_params or {}
