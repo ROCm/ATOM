@@ -4302,6 +4302,15 @@ class ModelRunner:
                     )
                 if target_token_ids.numel() and get_tp_group().world_size > 1:
                     target_token_ids = get_tp_group().broadcast(target_token_ids, src=0)
+            if bonus_token_ids is None and indexed_logits and top_ps is not None:
+                bonus_token_ids = self.sampler.sample_indexed_top_p(
+                    logits,
+                    bonus_logits_indices,
+                    temperatures,
+                    top_ks,
+                    top_ps,
+                    any_greedy,
+                )
             if bonus_token_ids is None:
                 if bonus_logits is None:
                     bonus_logits = torch.index_select(logits, 0, bonus_logits_indices)

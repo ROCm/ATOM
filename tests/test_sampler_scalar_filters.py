@@ -7,6 +7,38 @@ import torch
 sampler = pytest.importorskip("atom.model_ops.sampler", exc_type=ImportError)
 
 
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="GPU softmax required")
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float32])
+def test_indexed_bonus_probs_match_gathered_softmax(dtype):
+    torch.manual_seed(47)
+    logits = torch.randn(11, 129280, device="cuda", dtype=dtype)
+    rows = torch.tensor([5, 1, 8, 0, 4, 5], device="cuda")
+    temperatures = torch.tensor([0.5, 0.9, 1.2, 0.7, 1.0, 1e-10], device="cuda")
+    logits[5, :8192] = -torch.inf
+    logits[1].fill_(-torch.inf)
+    logits[8, 128000] = torch.nan
+    logits[0, 5] = torch.inf
+    expected = (logits.index_select(0, rows) / temperatures[:, None]).softmax(
+        dim=-1, dtype=torch.float32
+    )
+    got = sampler.indexed_temperature_softmax(logits, rows, temperatures)
+    torch.testing.assert_close(got, expected, rtol=3e-6, atol=2e-8, equal_nan=True)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="GPU sampler required")
+@pytest.mark.parametrize("top_k", [None, 32])
+def test_indexed_bonus_samples_each_selected_row(top_k):
+    device = "cuda"
+    logits = torch.full((7, 131), -torch.inf, device=device, dtype=torch.bfloat16)
+    logits[torch.arange(7), torch.arange(7) + 20] = 0.0
+    rows = torch.tensor([2, 5, 0, 4], device=device)
+    temperatures = torch.tensor([0.9, 0.7, 1e-10, 1.2], device=device)
+    got = sampler.Sampler().sample_indexed_top_p(
+        logits, rows, temperatures, top_k, 0.95, any_greedy=True
+    )
+    assert got.flatten().tolist() == [22, 25, 20, 24]
+
+
 @pytest.mark.parametrize("top_k,top_p", [(3, None), (None, 0.75), (3, 0.75)])
 def test_uniform_verification_filters_preserve_scalars(monkeypatch, top_k, top_p):
     def capture(self, logits, temperatures, top_ks, top_ps, **kwargs):

@@ -25,6 +25,7 @@ import triton
 import triton.language as tl
 
 from atom.model_ops.sampler import SAMPLER_EPS
+from atom.model_ops.spec_sampling.indexed_softmax import indexed_temperature_softmax
 from atom.model_ops.spec_sampling.ratio_target_p import (
     _RATIO_BLOCK_V,
     TargetPScratch,
@@ -915,6 +916,7 @@ def warmup_ratio_verify(
     q_base = ints([-1])
     cu_draft_tokens = ints([num_tokens])
     temperatures = torch.ones(1, dtype=torch.float32, device=device)
+    indexed_temperature_softmax(all_logits, bonus_indices, temperatures)
     output_token_ids = torch.empty(
         (1, num_spec_steps + 1), dtype=torch.int32, device=device
     )
