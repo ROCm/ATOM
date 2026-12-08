@@ -31,9 +31,11 @@ def _no_disk_cache(monkeypatch):
     monkeypatch.setenv("FLYDSL_RUNTIME_ENABLE_CACHE", "0")
 
 
-def test_prep_build_adds_only_its_tail():
-    base_key = k2.K2Build(tokens=1, nblocks=2)
-    key = k2.K2Build(tokens=1, nblocks=2, mla_prep=True, prep_nblocks=2)
+@pytest.mark.parametrize("w8", [False, True])
+def test_prep_build_adds_only_its_tail(w8):
+    """With o_proj / the shared experts bf16 or FP8 (``w8``)."""
+    base_key = k2.K2Build(tokens=1, nblocks=2, w8=w8)
+    key = k2.K2Build(tokens=1, nblocks=2, w8=w8, mla_prep=True, prep_nblocks=2)
     base = trace(k2.build(base_key), k2.abi_for(base_key))
     rec = trace(k2.build(key), k2.abi_for(key))
     assert not rec.unnamed

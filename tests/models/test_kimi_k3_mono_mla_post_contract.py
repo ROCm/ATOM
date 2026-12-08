@@ -33,9 +33,11 @@ def _accesses(rec, keep):
     return [(a.region, a.space, a.kind) for a in rec.accesses if keep(a.region)]
 
 
-def test_post_build_adds_only_its_exchange():
-    base_key = k2.K2Build(tokens=1, nblocks=2)
-    post_key = k2.K2Build(tokens=1, nblocks=2, mla_post=True)
+@pytest.mark.parametrize("w8", [False, True])
+def test_post_build_adds_only_its_exchange(w8):
+    """With o_proj / the shared experts bf16 or FP8 (``w8``)."""
+    base_key = k2.K2Build(tokens=1, nblocks=2, w8=w8)
+    post_key = k2.K2Build(tokens=1, nblocks=2, w8=w8, mla_post=True)
     base = trace(k2.build(base_key), k2.abi_for(base_key))
     post = trace(k2.build(post_key), k2.abi_for(post_key))
     assert not base.unnamed and not post.unnamed

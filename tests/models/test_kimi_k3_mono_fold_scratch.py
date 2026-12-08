@@ -36,10 +36,10 @@ def test_folds_stop_at_16_rows():
     assert post.MAX_ROWS == prep.MAX_ROWS == 16
 
 
-def server_k2_keys(rows: int) -> dict:
+def server_k2_keys(rows: int, w8: bool) -> dict:
     """``K3Plan.k2_keys`` at ``rows`` with every MLA layer's post
     and prep (the build-key fields that shape the code; the model's eps values
-    only change constants)."""
+    only change constants), o_proj / the shared experts bf16 or FP8 (``w8``)."""
     from atom.models.kimi_k3.mono.config import layer_block
     from atom.models.kimi_k3.mono.kernels import layer as k2
     from atom.models.kimi_k3.mono.kernels.stages import mla_prep as k2pr
@@ -51,13 +51,15 @@ def server_k2_keys(rows: int) -> dict:
         prep_blocks = layer_block(layer + 1)[0]
         if layer + 1 in MLA and rows <= 16 and k2pr.red_fits(rows, prep_blocks + 1):
             kw.update(mla_prep=True, prep_nblocks=prep_blocks)
-        keys[layer] = k2.K2Build(tokens=rows, nblocks=blocks + (write_idx >= 0), **kw)
+        nblocks = blocks + (write_idx >= 0)
+        keys[layer] = k2.K2Build(tokens=rows, nblocks=nblocks, w8=w8, **kw)
     return keys
 
 
 @pytest.mark.skipif(not WIDTHS, reason="opt-in: ATOM_MONO_FOLD_SCRATCH_WIDTHS")
+@pytest.mark.parametrize("w8", [False, True])
 @pytest.mark.parametrize("rows", WIDTHS)
-def test_the_servers_fold_builds_pass_the_scratch_guard(rows, caplog):
+def test_the_servers_fold_builds_pass_the_scratch_guard(rows, w8, caplog):
     pytest.importorskip("flydsl", reason="K2 builds need FlyDSL")
     pytest.importorskip("aiter", reason="the K3 mono runner imports aiter.dist")
     if not os.environ.get("ARCH"):
@@ -67,14 +69,14 @@ def test_the_servers_fold_builds_pass_the_scratch_guard(rows, caplog):
     from atom.mono.runtime import code_objects, kernels
     from atom.mono.runtime.step_kernels import StepKernels
 
-    keys = server_k2_keys(rows)
+    keys = server_k2_keys(rows, w8)
     steps = StepKernels(
         lambda step: keys.values(), None, "Kimi-K3 mono", code_objects.COMPILED_CODE
     )
     caplog.set_level("INFO", logger="atom")
     assert steps.prepare((rows, 1)), caplog.text
     folds = sorted(layer for layer, key in keys.items() if key.mla_post or key.mla_prep)
-    print(f"\n{rows} rows: folds on K2 of layers {folds}")
+    print(f"\n{rows} rows, w8={w8}: folds on K2 of layers {folds}")
     # every key the step named, as the gate read it (``kernels.launcher``
     # holds the launcher it compiled)
     for key in sorted(set(keys.values()), key=str):
