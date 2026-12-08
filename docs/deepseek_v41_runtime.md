@@ -140,9 +140,11 @@ with `enforce_eager=False` and `CompilationConfig(level=0, ...)`:
 
 The runner also records eligible native prefill token buckets. With decoder
 SWA bounded replay on, FP8 TP can record KV preparation for Flash layers
-0–19. MLA runs eagerly between the recorded segments for these layers. The decoder tail uses a request bucket. With bounded replay off,
-eligible TP FP8 and direct A8W4 can capture prefill MLA throughout the model.
-FP8 with DPA keeps attention preparation and MLA eager.
+0–19. MLA runs eagerly between those segments. With FP8 KV and DPA, both
+attention preparation and MLA run eagerly between prefill TokenGraph segments.
+The bounded decoder tail can replay separately in a recorded request bucket,
+including on eligible DPA steps. With bounded replay off, eligible TP FP8
+and direct A8W4 can capture prefill MLA throughout the model.
 See [DeepSeek V4.1 quantized prefill](compilation_cudagraph_guide.md#deepseek-v41-quantized-prefill).
 
 Under either mode a decode forward runs the width the step declares --

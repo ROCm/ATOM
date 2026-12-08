@@ -18,23 +18,24 @@ def backend_imports():
 
 
 @pytest.mark.parametrize(
-    "dtype,dpa,exclusion,capture,fusion",
+    "dtype,dpa,decoder_replay,exclusion,capture,fusion,bounded_end",
     [
-        ("fp8", True, None, False, True),
-        ("fp8", False, None, True, True),
-        ("fp4", True, None, True, True),
-        ("fp4", True, "enable_decoder_swa_bounded_replay", False, False),
-        ("fp8", False, "enable_decoder_swa_bounded_replay", False, False),
-        ("fp8", True, "enable_decoder_swa_bounded_replay", False, False),
-        ("fp4", True, "plugin_config", False, False),
-        ("fp4", True, "disagg_is_decode", False, False),
-        ("fp4", True, "enable_tbo", False, False),
-        ("fp8", False, "enforce_eager", False, False),
-        ("fp4", True, "enforce_eager", False, True),
+        ("fp8", True, False, None, False, True, 0),
+        ("fp8", False, False, None, True, True, 0),
+        ("fp4", True, False, None, True, True, 0),
+        ("fp4", True, True, None, False, False, 0),
+        ("fp8", False, True, None, False, False, 20),
+        ("fp8", True, True, None, False, False, 0),
+        ("fp4", True, False, "plugin_config", False, False, 0),
+        ("fp4", True, False, "disagg_is_decode", False, False, 0),
+        ("fp4", True, False, "enable_tbo", False, False, 0),
+        ("fp8", False, False, "enforce_eager", False, False, 0),
+        ("fp4", True, False, "enforce_eager", False, True, 0),
+        ("fp8", False, True, "enforce_eager", False, False, 0),
     ],
 )
 def test_native_prefill_attention_capture_policy(
-    monkeypatch, dtype, dpa, exclusion, capture, fusion
+    monkeypatch, dtype, dpa, decoder_replay, exclusion, capture, fusion, bounded_end
 ):
     import json
     from contextlib import nullcontext
@@ -68,6 +69,7 @@ def test_native_prefill_attention_capture_policy(
             plugin_config=None,
             disagg_is_decode=False,
             enable_dp_attention=dpa,
+            enable_decoder_swa_bounded_replay=decoder_replay,
             kv_cache_dtype=dtype,
             index_cache_dtype="fp8",
             index_cache_layout="fp8",
@@ -96,25 +98,21 @@ def test_native_prefill_attention_capture_policy(
     assert builder._prefill_attention_graph is capture
     assert builder._prefill_attention_conditional is (dpa and capture)
     assert builder._prefill_window_fusion is fusion
-    bounded = (
-        exclusion == "enable_decoder_swa_bounded_replay" and dtype == "fp8" and not dpa
-    )
-    assert builder._bounded_producer_end == (20 if bounded else 0)
-    if bounded:
+    assert builder._bounded_producer_end == bounded_end
+    assert builder._bounded_producer_buckets == ({16} if bounded_end else set())
+    if bounded_end:
         original = layer._prepare_attention
         for fail in (False, True):
-            with pytest.raises(RuntimeError) if fail else nullcontext():
-                with builder.token_graph_recording():
-                    assert layer._prepare_attention == layer._prepare_bounded_attention
-                    assert (
-                        layer._prepare_fused_rows == layer._prepare_fused_attention_rows
-                    )
-                    assert layer._attend_fused == layer._attend_fused_with_prefill
-                    assert (
-                        tail._prepare_fused_rows == tail._prepare_fused_attention_live
-                    )
-                    if fail:
-                        raise RuntimeError("recording failed")
+            with (
+                pytest.raises(RuntimeError) if fail else nullcontext(),
+                builder.token_graph_recording(),
+            ):
+                assert layer._prepare_attention == layer._prepare_bounded_attention
+                assert layer._prepare_fused_rows == layer._prepare_fused_attention_rows
+                assert layer._attend_fused == layer._attend_fused_with_prefill
+                assert tail._prepare_fused_rows == tail._prepare_fused_attention_live
+                if fail:
+                    raise RuntimeError("recording failed")
             assert layer._prepare_attention == original
             assert "_prepare_fused_rows" not in vars(layer)
             assert "_attend_fused" not in vars(layer)

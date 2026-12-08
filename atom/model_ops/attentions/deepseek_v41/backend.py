@@ -347,8 +347,6 @@ class DeepseekV41MetadataBuilder(CommonAttentionBuilder):
 
     step_planners = ()
     _decoder_replays = False
-    _bounded_producer_end = 0
-    _bounded_producer_buckets = frozenset()
     # The model's decode round (`use_decode_round`), None for a model without
     # one.
     decode_round: DecodeRound | None = None

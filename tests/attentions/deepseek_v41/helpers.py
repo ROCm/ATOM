@@ -14,6 +14,8 @@ def metadata_builder(cls):
     builder._prefill_attention_graph = False
     builder._prefill_attention_conditional = False
     builder._prefill_window_fusion = False
+    builder._bounded_producer_end = 0
+    builder._bounded_producer_buckets = frozenset()
     return builder
 
 

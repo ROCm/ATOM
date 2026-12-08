@@ -88,9 +88,10 @@ FP8 KV with DPA and TBO off, the prefill TokenGraph records the SWA history
 snapshot, RoPE/quantization and ring update for layers 0–19. MLA runs eagerly
 between the recorded segments for these layers. Capturing preparation requires
 an eligible token bucket and graph execution. Layer 20 is the last global KV
-source and starts the transition to the decoder tail. The tail follows its
-request-bucket recording when available. FP8 with DPA keeps attention
-preparation and MLA eager.
+source and starts the transition to the decoder tail. With FP8 KV and DPA,
+attention preparation and MLA run eagerly between prefill TokenGraph segments.
+The decoder tail can still replay as a separate request graph when the group
+is eligible and its request bucket was recorded.
 
 The TP4/EP4 serving measurements with decoder replay disabled used
 `--no-decoder-swa-bounded-replay --no-encoder-swa-bounded-replay
