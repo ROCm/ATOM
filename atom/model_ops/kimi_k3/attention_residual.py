@@ -628,13 +628,17 @@ def _group_kwargs(quant_group: int, scale_col_major: bool) -> dict:
     return {"quant_group": quant_group, "scale_col_major": scale_col_major}
 
 
-def _quant_scale_fake(prefix_sum: torch.Tensor, quant_group: int) -> torch.Tensor:
+def _quant_scale_fake(
+    prefix_sum: torch.Tensor,
+    quant_group: int,
+    group_dtype: torch.dtype = torch.float8_e8m0fnu,
+) -> torch.Tensor:
     tokens, hidden = prefix_sum.shape
     if quant_group:
         return torch.empty(
             (tokens, hidden // quant_group),
             device=prefix_sum.device,
-            dtype=torch.float8_e8m0fnu,
+            dtype=group_dtype,
         )
     return torch.empty((tokens, 1), device=prefix_sum.device, dtype=torch.float32)
 
@@ -777,7 +781,16 @@ def _apply_attn_res_close_op(
         close_block=True,
         **_group_kwargs(quant_group, scale_col_major),
     )
-    return result[0], result[1]
+    y, y_scale = result[0], result[1]
+    if quant_group:
+        # The per-1x128 scale leaves this op as its raw E8M0 bytes, which
+        # apply_attn_res views as E8M0: the op mutates the bank, so
+        # torch.compile wraps it in auto_functionalized_v2, and Inductor does
+        # not decompose one whose inputs or outputs hold an E8M0 tensor (its
+        # post-grad pass then fails with "auto_functionalized_v2 was not
+        # removed"). The ops above do not mutate and keep the E8M0 dtype.
+        y_scale = y_scale.view(torch.uint8)
+    return y, y_scale
 
 
 def _apply_attn_res_close_op_fake(
@@ -798,7 +811,8 @@ def _apply_attn_res_close_op_fake(
     if quant_dtype is None:
         scale = torch.empty((1,), device=prefix_sum.device, dtype=torch.float32)
     else:
-        scale = _quant_scale_fake(prefix_sum, quant_group)
+        # a per-1x128 scale as its E8M0 bytes (see _apply_attn_res_close_op)
+        scale = _quant_scale_fake(prefix_sum, quant_group, torch.uint8)
     return y, scale
 
 
@@ -864,7 +878,13 @@ def apply_attn_res(
             quant_group,
             scale_col_major,
         )
-        return (outputs[0] if quant_dtype is None else (outputs[0], outputs[1])), None
+        if quant_dtype is None:
+            return outputs[0], None
+        y_scale = outputs[1]
+        if quant_group:
+            # the op hands the E8M0 scale back as its bytes
+            y_scale = y_scale.view(torch.float8_e8m0fnu)
+        return (outputs[0], y_scale), None
     if quant_dtype is not None:
         if add_hidden is None:
             if add_hidden2 is not None:

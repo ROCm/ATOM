@@ -130,12 +130,125 @@ def test_fake_shapes(modules):
     y, s = ops._apply_attn_res_close_op_fake(
         prefix, bank, None, 1e-6, 2, None, None, 1e-6, None, fp8, 128, True
     )
-    assert (y.dtype, s.dtype, s.shape) == (fp8, torch.float8_e8m0fnu, (5, 8))
+    # the closing op writes the bank: its scale leaves as the E8M0 bytes
+    # (test_closing_op_survives_inductors_functionalization)
+    assert (y.dtype, s.dtype, s.shape) == (fp8, torch.uint8, (5, 8))
     # per-token and unquantized unchanged
     _, s = ops._apply_attn_res_quant_op_fake(prefix, bank, None, 1e-6, None, 1e-6, fp8)
     assert (s.dtype, s.shape) == (torch.float32, (5, 1))
     y, s = ops._apply_attn_res_close_op_fake(prefix, bank, None, 1e-6, 2)
     assert (y.dtype, s.shape) == (torch.bfloat16, (1,))
+
+
+def _close_on_cpu(
+    prefix_sum,
+    block_residual,
+    score_weight,
+    eps,
+    num_blocks,
+    add_hidden=None,
+    out_norm_weight=None,
+    out_eps=1e-6,
+    add_hidden2=None,
+    quant_dtype=None,
+    quant_group=0,
+    scale_col_major=False,
+):
+    """``kimi_k3_apply_attn_res_close`` with the per-1x128 fold on CPU
+    tensors, in torch: the mix, the prefix banked in the first free slot, the
+    normed row quantized; the scale as its E8M0 bytes, as the op returns it."""
+    tokens, _, hidden = block_residual.shape
+    prefix = prefix_sum.float()
+    for add in (add_hidden, add_hidden2):
+        if add is not None:
+            prefix = prefix + add.float()
+    candidates = torch.cat([block_residual[:, :num_blocks].float(), prefix[:, None]], 1)
+    scores = (candidates * score_weight).sum(-1) * torch.rsqrt(
+        candidates.pow(2).mean(-1) + eps
+    )
+    y = (scores.softmax(-1)[..., None] * candidates).sum(1)
+    y = y * torch.rsqrt(y.pow(2).mean(-1, keepdim=True) + out_eps)
+    y = (y * out_norm_weight.float()).to(prefix_sum.dtype).float()
+    block_residual[:, num_blocks].copy_(prefix.to(block_residual.dtype))
+    groups = y.view(tokens, hidden // quant_group, quant_group)
+    amax = groups.abs().amax(-1).clamp(min=2.0**-100)
+    code = torch.ceil(torch.log2(amax / 448.0)) + 127
+    q = (groups * torch.exp2(127 - code)[..., None]).clamp(-448, 448)
+    code = code.to(torch.uint8)
+    if scale_col_major:
+        code = code.t().contiguous().view(tokens, -1)
+    return q.to(quant_dtype).view(tokens, hidden), code
+
+
+@pytest.mark.parametrize("col_major", [True, False])
+def test_closing_op_survives_inductors_functionalization(modules, col_major):
+    """The closing op writes the bank, so torch.compile functionalizes it
+    (auto_functionalized_v2), and Inductor's post-grad pass turns that back
+    into the in-place call -- except one holding an E8M0 tensor, which it
+    leaves and then fails on ("auto_functionalized_v2 was not removed", every
+    rank's warmup with ATOM_KIMI_ATTN_RES_GROUP_QUANT=1). The op hands its
+    scale back as bytes, which apply_attn_res views as E8M0.
+
+    On the CPU: the traced closing site through that pass and run, the op's
+    kernel a torch stand-in, against the site run eagerly."""
+    post_grad = pytest.importorskip("torch._inductor.fx_passes.post_grad")
+    from torch._dynamo.backends.common import aot_autograd
+    from torch._inductor.virtualized import V
+
+    def decompose(gm, example_inputs):
+        with V.set_fake_mode(torch._guards.detect_fake_mode(example_inputs)):
+            post_grad.decompose_auto_functionalized(gm.graph)
+        gm.recompile()
+        return gm
+
+    apply_attn_res = sys.modules["atom.model_ops.kimi_k3"].apply_attn_res
+
+    def site(prefix, bank, add, score_weight, out_norm):
+        return apply_attn_res(
+            prefix,
+            bank,
+            score_weight,
+            1e-6,
+            add,
+            out_norm,
+            1e-5,
+            None,
+            torch.float8_e4m3fn,
+            2,
+            close_block=True,
+            quant_group=128,
+            scale_col_major=col_major,
+        )
+
+    gen = torch.Generator().manual_seed(20261208)
+    prefix, add = (torch.randn(4, 256, generator=gen).bfloat16() for _ in range(2))
+    bank = torch.randn(4, 3, 256, generator=gen).bfloat16()
+    score_weight = torch.randn(256, generator=gen) * 0.1
+    out_norm = (torch.rand(256, generator=gen) + 0.5).bfloat16()
+    bank_eager, bank_compiled = bank.clone(), bank.clone()
+    torch._dynamo.reset()
+    try:
+        with torch.library._scoped_library("aiter", "IMPL") as lib, torch.no_grad():
+            lib.impl("kimi_k3_apply_attn_res_close", _close_on_cpu, "CPU")
+            compiled = torch.compile(
+                site,
+                backend=aot_autograd(fw_compiler=decompose),
+                dynamic=True,
+                fullgraph=True,
+            )
+            (q, s), prefix_out = compiled(
+                prefix, bank_compiled, add, score_weight, out_norm
+            )
+            (want_q, want_s), _ = site(prefix, bank_eager, add, score_weight, out_norm)
+    finally:
+        torch._dynamo.reset()
+    assert prefix_out is None
+    assert s.dtype == want_s.dtype == torch.float8_e8m0fnu
+    assert s.shape == (4, 2)
+    assert torch.equal(q.view(torch.uint8), want_q.view(torch.uint8))
+    assert torch.equal(s.view(torch.uint8), want_s.view(torch.uint8))
+    assert torch.equal(bank_compiled, bank_eager)
+    assert not torch.equal(bank_compiled, bank)  # the block was banked
 
 
 @pytest.mark.parametrize("served", [True, False])
