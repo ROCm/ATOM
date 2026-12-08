@@ -4334,6 +4334,7 @@ class FusedMoE(torch.nn.Module):
                 bf16,
                 online_quant_type=online_quant_type,
                 online_quant_dtype=online_quant_dtype,
+                source_quant_dtype=source_quant_dtype,
             )
             del bf16
             return quantized, quant_scale
@@ -4553,6 +4554,7 @@ class FusedMoE(torch.nn.Module):
                 w,
                 online_quant_type=online_quant_type,
                 online_quant_dtype=online_quant_dtype,
+                source_quant_dtype=source_quant_dtype,
             )
 
         # Determine whether each weight needs all_gather to match offline quantization.
