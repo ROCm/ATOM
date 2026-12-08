@@ -1522,6 +1522,10 @@ def test_online_quant_method_class_follows_the_online_switch(
         params_dtype="source",
     )
     monkeypatch.setattr(moe_ops, "should_skip_online_quant", lambda *_: skip)
+    # Two-node `mega` selects MegaMoEInternode on gfx950.
+    monkeypatch.setattr(
+        importlib.import_module("atom.config"), "_runs_internode_mega", lambda: True
+    )
     monkeypatch.setattr(
         moe_ops,
         "get_current_atom_config",

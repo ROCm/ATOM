@@ -789,7 +789,6 @@ def eplb_mori_dp(monkeypatch, aiter_stand_ins):
         "get_current_atom_config",
         lambda: SimpleNamespace(
             parallel_config=SimpleNamespace(data_parallel_size=8),
-            moe_backend="standard",
             moe_ep_flatten_tp_across_dp=False,
             moe_all2all_backend="mori",
             enable_expert_parallel=True,

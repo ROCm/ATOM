@@ -18,18 +18,15 @@ are bound per call):
   smallest that fits the group-agreed row count;
 * prefill: the budgeted capacity; a larger step is split into chunks.
 
-Every rank must issue the same sequence of collective forwards, so the chunk
-count comes from the DP group's agreed maximum (``dp_metadata``), never from
-this rank's own row count; a rank with fewer rows runs pad chunks.
+Every rank must issue the same sequence of collective forwards, so the
+capacity and the chunk count come from the group-agreed row count
+(``_group_rows``), never from this rank's own row count; a rank with fewer
+rows runs empty chunks.
 
-Pad rows (ATOM routes them to ``-1``) and the rows past a rank's real count
-carry ``-1`` in every slot (weight 0). The op treats an out-of-range expert id
-as an invalid slot: no dispatch, no GEMM work, and k2 accumulates it as zero,
-so a ragged step costs each rank only its real rows.
+Pad rows, which ATOM routes to ``-1``, are invalid slots to the op: they are
+not dispatched.
 
-Weights: w1/w1 scale in the GEMM1 layout (``shuffle_weight`` (16,16) +
-``e8m0_shuffle``), w2/w2 scale in the a16w4 GEMM2 layout
-(``shuffle_weight_a16w4`` / ``shuffle_scale_a16w4``), built from the raw
+Weights: laid out by ``MegaMoEInternode.prepare_weights`` from the raw
 checkpoint layout (gate rows then up rows).
 """
 
@@ -250,11 +247,7 @@ def _group_rows() -> int:
     rows = _max_tokens_hint(fc, pcp_merge=False)
     if rows is not None:
         return rows
-    if fc.dp_metadata is not None:
-        return int(fc.dp_metadata.max_tokens_across_dp)
-    raise RuntimeError(
-        "internode MegaMoE needs dp_metadata to agree on the chunk count"
-    )
+    return int(fc.dp_metadata.max_tokens_across_dp)
 
 
 def _group_max_tokens(max_tokens: int) -> int:
@@ -284,15 +277,17 @@ _CAPACITY_LOGGED: set = set()
 
 
 def _log_capacity(group_rows: int, capacity: int) -> None:
-    """Log each (phase, rows, capacity) once on rank 0, as the single-node path."""
+    """Log each (phase, capacity) on rank 0 the first time a step uses it."""
     from atom.utils.forward_context import get_forward_context
 
     context = get_forward_context().context
     is_draft = bool(context is not None and context.is_draft)
-    key = (is_draft, group_rows, capacity)
-    if key in _CAPACITY_LOGGED or _rank_world()[0] != 0:
+    key = (is_draft, capacity)
+    if key in _CAPACITY_LOGGED:
         return
     _CAPACITY_LOGGED.add(key)
+    if _rank_world()[0] != 0:
+        return
     logger.info(
         "[MEGA-CAPACITY] phase=%s tokens=%d capacity=%d",
         "draft" if is_draft else "target",
@@ -313,7 +308,7 @@ class MegaInternodeFusedExperts:
         self._inter_dim = inter_dim
         max_tokens = _group_max_tokens(max_tokens)
         # The op takes a power-of-two capacity. Keep the minimum decode
-        # capacity; the larger ones are built only when a rank's budget can
+        # capacity; the larger ones are built only when the group-agreed budget can
         # reach them. EP keeps rows local and the runner caps graph token rows
         # at this same scheduler budget.
         rounded_tokens = 1 << (max_tokens - 1).bit_length()
@@ -341,7 +336,8 @@ class MegaInternodeFusedExperts:
     ) -> torch.Tensor:
         from aiter import ActivationType
 
-        assert x_scale is None, "internode MegaMoE takes bf16 rows"
+        if x_scale is not None:
+            raise NotImplementedError("internode MegaMoE takes bf16 rows")
         if apply_router_weight_on_input:
             raise NotImplementedError("internode MegaMoE: apply_router_weight_on_input")
         if activation == ActivationType.Situv2:

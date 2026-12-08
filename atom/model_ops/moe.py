@@ -2828,9 +2828,6 @@ class MegaMxfp4MoEMethod(Mxfp4MoEMethod):
         register_mega_layer(layer)
         super().create_weights(layer, *args, **kwargs)
 
-    # The prepared weights (`_build_weights`), expert-major for EPLB.
-    _weight_names = ("_mega_w1", "_mega_w1_scale", "_mega_w2", "_mega_w2_scale")
-
     def _build_weights(self, layer) -> None:
         from atom.model_ops.fused_moe.flydsl_mega_experts import build_mega_weights
 
@@ -2884,7 +2881,12 @@ class MegaMxfp4MoEMethod(Mxfp4MoEMethod):
         """Return expert-major views owned by EPLB."""
         views: list[torch.Tensor] = []
         local_num_experts = layer.local_num_experts
-        for name in self._weight_names:
+        for name in (
+            "_mega_w1",
+            "_mega_w1_scale",
+            "_mega_w2",
+            "_mega_w2_scale",
+        ):
             tensor = getattr(layer, name, None)
             if not isinstance(tensor, torch.Tensor):
                 raise TypeError(f"MegaMoE weight {name!r} was not prepared")
@@ -2910,7 +2912,6 @@ class MegaInternodeMxfp4MoEMethod(MegaMxfp4MoEMethod):
             dp_size=parallel.dp_size,
             ep_size=parallel.ep_size,
             local_ep_size=parallel.local_ep_size,
-            dp_logical_ratio=parallel.dp_logical_ratio,
         )
         # The inherited routing/layout/forward paths use this selector to keep
         # rows local. Refuse the DP-gather fallback before allocating weights.
@@ -2923,7 +2924,6 @@ class MegaInternodeMxfp4MoEMethod(MegaMxfp4MoEMethod):
         super().__init__(quant_config, moe)
         self.use_triton_ep = False
 
-    _weight_names = ("_mi_w1", "_mi_w1_scale", "_mi_w2", "_mi_w2_scale")
     # MegaMoEInternode takes no shared expert; the layer runs its own.
     routed_call_adds_shared_expert = False
 
@@ -4356,8 +4356,6 @@ class FusedMoE(torch.nn.Module):
         if is_internode_mega(config):
             if not isinstance(self.quant_method, MegaInternodeMxfp4MoEMethod):
                 raise TypeError("internode MegaMoE supports only MXFP4 routed experts")
-            if self.num_fused_shared_experts:
-                raise ValueError("internode MegaMoE requires separate shared experts")
             return
         if not isinstance(self.quant_method, MegaMxfp4MoEMethod):
             raise TypeError(

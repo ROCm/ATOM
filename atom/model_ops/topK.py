@@ -35,10 +35,6 @@ def is_rocm_aiter_fusion_shared_expert_enabled_for_quant_config(
     # layout (set by the vLLM plugin under DP+EP); disable it there.
     if dp_size > 1 and config.moe_ep_flatten_tp_across_dp:
         return False
-    # The internode kernel owns contiguous routed experts; shared experts
-    # retain their independent MLP and quantization.
-    if dp_size > 1 and is_internode_mega(config):
-        return False
     # Only the selected MoRI transport needs this switch. EP runs on it
     # whenever it exchanges tokens across DP ranks, with or without DP
     # attention (``FusedMoEParallelConfig.use_mori_kernels``). The TP fusion is
@@ -47,7 +43,8 @@ def is_rocm_aiter_fusion_shared_expert_enabled_for_quant_config(
     # On a layer EPLB places, the shared expert is an ordinary routed expert.
     # Otherwise it is a LOCAL_REPLICA, fused when the env asks and the
     # selected dispatch takes its rows; under EPLB, FusedMoE checks a layer
-    # EPLB does not place against the dispatch.
+    # EPLB does not place against the dispatch. Internode MegaMoE takes no
+    # shared expert: the layer keeps its own MLP.
     requested_all2all = getattr(config, "moe_all2all_backend", "auto")
     mori_selected = (
         requested_all2all in {"auto", "mori"}
@@ -61,6 +58,7 @@ def is_rocm_aiter_fusion_shared_expert_enabled_for_quant_config(
         and not config.eplb_enable
         and not (
             envs.ATOM_FUSE_SHARED_EXPERT
+            and not is_internode_mega(config)
             and _dispatch_accepts_local_replica_shared_expert()
         )
     ):

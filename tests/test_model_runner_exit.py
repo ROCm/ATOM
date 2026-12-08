@@ -2,28 +2,44 @@
 # Copyright (C) 2024-2026, Advanced Micro Devices, Inc. All rights reserved.
 # Copyright (c) 2024-2026 ATOM Project Contributors
 """ModelRunner.exit runs once (`still_running` is cleared first), so a MegaMoE
-close error must not cut the rest of the teardown short: it is raised only
-after the dist env, the CUDA graphs, the KV cache and the model are released."""
+close error must not cut the rest of the teardown short: every close is
+attempted, and the error is raised only after the dist env, the CUDA graphs,
+the KV cache and the model are released."""
 
+import sys
 from types import SimpleNamespace
 
 import pytest
-from conftest import require_gpu_stack
-
-require_gpu_stack("aiter", reason="needs the AITER GPU kernel library")
-
-from atom.model_engine import model_runner as mr
-from atom.model_ops.fused_moe import mega_cco
+from aiter_stub import atom_without_aiter
 
 
-def test_a_failed_megamoe_close_still_releases_everything(monkeypatch):
+@pytest.fixture(scope="module")
+def modules():
+    with atom_without_aiter() as load:
+        yield SimpleNamespace(
+            runner=load("atom.model_engine.model_runner"),
+            mega_cco=load("atom.model_ops.fused_moe.mega_cco"),
+        )
+
+
+@pytest.mark.parametrize("failing", ["sp_close", "close_mega_operators"])
+def test_a_failed_megamoe_close_still_releases_everything(
+    modules, monkeypatch, failing
+):
+    mr, mega_cco = modules.runner, modules.mega_cco
     calls = []
 
-    def close_mega_operators():
-        calls.append("close_mega_operators")
-        raise RuntimeError("close failed")
+    def close(name):
+        def run():
+            calls.append(name)
+            if name == failing:
+                raise RuntimeError("close failed")
 
-    monkeypatch.setattr(mega_cco, "close_mega_operators", close_mega_operators)
+        return run
+
+    # exit() imports close_mega_operators when it runs.
+    monkeypatch.setitem(sys.modules, mega_cco.__name__, mega_cco)
+    monkeypatch.setattr(mega_cco, "close_mega_operators", close("close_mega_operators"))
     monkeypatch.setattr(mr, "get_kvconnector", lambda: None)
     monkeypatch.setattr(mr, "destroy_dist_env", lambda: calls.append("destroy"))
     monkeypatch.setattr(mr.torch.cuda, "empty_cache", lambda: calls.append("empty"))
@@ -34,7 +50,7 @@ def test_a_failed_megamoe_close_still_releases_everything(monkeypatch):
         req_graph=object(),
         kv_cache=object(),
         model=object(),
-        sp_mega_moe=SimpleNamespace(close=lambda: calls.append("sp_close")),
+        sp_mega_moe=SimpleNamespace(close=close("sp_close")),
     )
 
     with pytest.raises(RuntimeError, match="close failed"):

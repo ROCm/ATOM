@@ -2281,8 +2281,17 @@ def _hf_architecture_factor(hf_config) -> tuple:
     return (_hf_config_fields(hf_config), _hf_config_fields(text_config))
 
 
+def _runs_internode_mega() -> bool:
+    """Internode MegaMoE is validated on gfx950 (MI355X) only; elsewhere `mega`
+    keeps the single-node method."""
+    from aiter.jit.utils.chip_info import get_gfx_runtime
+
+    return get_gfx_runtime() == "gfx950"
+
+
 def is_internode_mega(config: "Config") -> bool:
-    """Select the internode implementation of `mega` from the DP topology.
+    """Select the internode implementation of `mega` from the DP topology, on
+    gfx950.
 
     Not is_multinode_dp, which is also true of a worker's own rank > 0, and not
     under --fake-eplb, whose workers shrink data_parallel_size_local to the
@@ -2294,6 +2303,7 @@ def is_internode_mega(config: "Config") -> bool:
         and config.sequence_parallel_size == 1
         and pc.data_parallel_size_local < pc.data_parallel_size
         and not config.fake_eplb
+        and _runs_internode_mega()
     )
 
 
@@ -2306,7 +2316,6 @@ def validate_internode_mega_topology(
     local_ep_size: int,
     pp_size: int = 1,
     pcp_size: int = 1,
-    dp_logical_ratio: int = 1,
 ) -> None:
     """Validate requested and resolved topology against the same EP16 contract."""
     if (
@@ -2315,7 +2324,6 @@ def validate_internode_mega_topology(
         or dp_size != 16
         or ep_size != 16
         or local_ep_size != 8
-        or dp_logical_ratio != 1
     ):
         raise ValueError(
             "internode MegaMoE requires two-node EP16: TP/PP/PCP=1, "
@@ -2918,7 +2926,7 @@ class Config:
                 pp_size=self.pipeline_parallel_size,
                 pcp_size=self.prefill_context_parallel_size,
                 dp_size=self.parallel_config.data_parallel_size,
-                ep_size=self.dp_logical_size or self.parallel_config.data_parallel_size,
+                ep_size=self.parallel_config.data_parallel_size,
                 local_ep_size=self.parallel_config.data_parallel_size_local,
             )
             if not (self.enable_dp_attention or self.moe_ep_flatten_tp_across_dp):
@@ -2928,7 +2936,8 @@ class Config:
                 )
             if self.enable_tbo or self.enable_tbo_decode:
                 raise ValueError(
-                    "internode MegaMoE supports one in-flight forward per instance; disable TBO"
+                    "internode MegaMoE supports one in-flight forward per "
+                    "instance; disable TBO"
                 )
             if self.eplb_enable:
                 raise ValueError("internode MegaMoE does not support EPLB")
