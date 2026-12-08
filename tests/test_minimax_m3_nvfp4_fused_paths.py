@@ -472,6 +472,8 @@ def test_nvfp4_attention_fp8_output_is_bf16_then_quant(phase, rows, pad, monkeyp
     )
 
     torch.manual_seed(9)
+    # the paged decode's epilogue: its BF16 oracle stays on the paged decode too
+    monkeypatch.setenv("ATOM_M3_SPARSE_PREFILL_REUSE", "0")
     blocks, topk, maxb = 4096, 16, 48
     stage = torch.randn(blocks, 2, PAGE, 1, D, device=DEV).to(torch.bfloat16)
     kp = torch.zeros(blocks, 1, PAGE, D // 2, dtype=torch.uint8, device=DEV)
@@ -536,7 +538,8 @@ def test_nvfp4_attention_mxfp8_output_is_bf16_then_quantize_fp8(
     itself, not a re-split one. A padded bucket's extra rows are FP8 zeros with
     E8M0 1.0 scales. ``hkv`` 4: PP4 x TP1's 64 query heads over 4 KV heads a GPU,
     the (row, kv head) sequences writing the row-major ``[rows, 64 * D]``
-    activation. ``prefill-reuse``: with ATOM_M3_SPARSE_PREFILL_REUSE (v1);
+    activation. ``prefill-reuse``: with ATOM_M3_SPARSE_PREFILL_REUSE (its
+    default implementation and tile);
     ``prefill-reuse-v3mx``: its v3 with v3's own MXFP8 store (``mxfp8=1``;
     ``min_ctas=0`` keeps these small grids on v3, one kv head runs v2).
 

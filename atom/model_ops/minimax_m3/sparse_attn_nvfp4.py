@@ -192,6 +192,18 @@ def fused_reduce_split(seqs: int, device) -> tuple[int, int | None, int, int]:
     return 1, None, 4, 1
 
 
+# Tokens a reuse CTA takes when ATOM_M3_SPARSE_PREFILL_REUSE_TQ is 0: each
+# implementation's measured choice (v2 the M3.1 D recipe's, v3 aiter's
+# `M31_PREFILL_CALL`).
+PREFILL_REUSE_TILE_ROWS = {"v1": 4, "v2": 2, "v3": 8}
+
+
+def _prefill_reuse_tile_rows() -> int:
+    return envs.ATOM_M3_SPARSE_PREFILL_REUSE_TQ or PREFILL_REUSE_TILE_ROWS.get(
+        envs.ATOM_M3_SPARSE_PREFILL_REUSE_IMPL, 4
+    )
+
+
 @functools.cache
 def _prefill_reuse_impl():
     """The reuse kernel's implementation keywords (``ATOM_M3_SPARSE_PREFILL_REUSE_IMPL``
@@ -342,7 +354,7 @@ def _flydsl_attention(
                 ctx,
                 sm_scale,
                 kv_heads=num_kv_heads,
-                tile_rows=envs.ATOM_M3_SPARSE_PREFILL_REUSE_TQ,
+                tile_rows=_prefill_reuse_tile_rows(),
                 **mx_args,
                 **_prefill_reuse_impl(),
             )
