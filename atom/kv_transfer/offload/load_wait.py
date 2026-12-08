@@ -71,6 +71,11 @@ class LoadWaitState:
         self.dp_size = max(1, int(dp_size))
         self.tick_s = 0.0
         self._last_log = time.monotonic()
+        # Logged only with the no-HOL hold (`OffloadLoadWait.no_hol`).
+        self.log_no_hol = False
+        # No-HOL hold: smoothed start-to-landing time of a tier load, from the
+        # landings seen while holding (None until the first one).
+        self.load_lat_s = None
         self._reset()
 
     def budget_s(self, gain: int, cost: int, *, group_decoding: bool = False) -> float:
@@ -110,6 +115,12 @@ class LoadWaitState:
         self.wait_s = 0.0
         self.max_wait_s = 0.0
         self.budget_total_s = 0.0
+        # No-HOL hold: loads in flight not waited for because this tick could
+        # not admit them anyway, admittable ones not waited for because their
+        # expected landing is past the bound, holds it shortened or skipped.
+        self.nohol_not_admittable = 0
+        self.nohol_late = 0
+        self.nohol_spared = 0
 
     def note_wait(
         self, landed: int, timed_out: int, waited_s: float, budget_s: float
@@ -149,6 +160,16 @@ class LoadWaitState:
                 1e3 * self.budget_total_s / self.waits if self.waits else 0.0,
                 1e3 * self.tick_s,
             )
+            if self.log_no_hol:
+                logger.info(
+                    "%s: [LOAD-HOL] not_admittable=%d late=%d spared=%d "
+                    "lat_ewma=%.1fms",
+                    label,
+                    self.nohol_not_admittable,
+                    self.nohol_late,
+                    self.nohol_spared,
+                    1e3 * (self.load_lat_s or 0.0),
+                )
         self._last_log = now
         self._reset()
 
@@ -228,20 +249,28 @@ def load_wait_tradeoff(scheduler, loading: list) -> tuple[int, int]:
     delayer's fill signal; a wrong count costs at most the bounded wait or one
     step of latency, never correctness.
     """
+    gain, cost = load_wait_targets(scheduler, loading)
+    return len(gain), cost
+
+
+def load_wait_targets(scheduler, loading: list) -> tuple[list, int]:
+    """`load_wait_tradeoff` with its gain as the requests themselves: those of
+    `loading` still in flight that this tick could admit if their load landed
+    now, in `waiting` order."""
     targets = {id(seq) for seq in loading if scheduler._still_loading(seq)}
     cost = len(scheduler.running)
     slots = scheduler.max_num_seqs - len(scheduler.running)
     if not targets or slots <= 0:
-        return 0, cost
+        return [], cost
     budget = scheduler.max_num_batched_tokens
     ahead = scheduler._partial_prefill_remaining_tokens()
-    gain = 0
+    gain = []
     carried = 0  # admittable non-target waiters seen so far
     for seq in scheduler.waiting:
         if ahead >= budget or slots <= 0:
             break
         if id(seq) in targets:
-            gain += 1
+            gain.append(seq)
             slots -= 1
             cost += carried
             carried = 0
@@ -269,10 +298,20 @@ class OffloadLoadWait:
     `dp_group_decoding`) and keeps everything else here.
     """
 
-    def __init__(self, engine, dp_size: int, *, hold: bool) -> None:
+    def __init__(
+        self, engine, dp_size: int, *, hold: bool, no_hol: bool = False
+    ) -> None:
         self._engine = engine
         self.hold = hold
         self.state = LoadWaitState(dp_size)
+        # `ATOM_STORE_HOLD_NO_HOL` (with the hold on): the hold waits only for
+        # loads that this tick could admit and that are expected to land within
+        # its bound; see `_hold_no_hol`.
+        self.no_hol = bool(hold and no_hol)
+        self.state.log_no_hol = self.no_hol
+        # No-HOL hold: seq id -> (seq, when this hook started its load). Only
+        # requests still loading stay (pruned each step).
+        self._load_started: dict = {}
         # In this process a doorbell is rung by the doorbell channel's listener
         # when a worker rings (`progress_doorbell.serve`) and by a Store lease
         # renewal that finished or timed out (`AsyncStoreLookup.renew_async`).
@@ -301,13 +340,17 @@ class OffloadLoadWait:
         # held for like this step's own.
         started = own + [s for s in self._midforward if scheduler._still_loading(s)]
         self._midforward.clear()
+        if self.no_hol:
+            self._note_started(own, time.monotonic())
         held = False
         if started:
             if own:
                 self._ship_connector_meta()
                 state.steps += 1
                 state.loads += len(own)
-            if self.hold:
+            if self.no_hol:
+                held = self._hold_no_hol(started)
+            elif self.hold:
                 budget = state.budget_s(
                     *load_wait_tradeoff(scheduler, started),
                     group_decoding=getattr(engine, "dp_group_decoding", False),
@@ -381,8 +424,117 @@ class OffloadLoadWait:
                 engine.runner_mgr.send_side_kv(meta)
             self._midforward += started
             state.midforward += len(started)
+            if self.no_hol:
+                self._note_started(started, time.monotonic())
         state.passes += 1
         state.late += engine.runner_mgr.reply_arrived()
+
+    # -- no-HOL hold (ATOM_STORE_HOLD_NO_HOL) --------------------------------------
+
+    # A load older than this many smoothed load times is a straggler: its
+    # landing cannot be predicted, so the hold does not wait for it.
+    STRAGGLER_LATS = 2.0
+    # Weight of a new sample in the smoothed load time.
+    LAT_ALPHA = 0.1
+
+    def _note_started(self, seqs: list, now: float) -> None:
+        """Track the loads of `seqs` from `now`; drop requests no longer
+        loading (landed, failed, aborted or resolved)."""
+        tracked = self._load_started
+        still_loading = self._engine.scheduler._still_loading
+        lat = self.state.load_lat_s
+        for seq_id, (seq, t_start) in list(tracked.items()):
+            if not still_loading(seq):
+                del tracked[seq_id]
+                # Landed outside a hold: `now - t_start` bounds its load time
+                # from above, so it may only lower the estimate. Without it an
+                # estimate raised past the bound would stop every hold, and
+                # with it the only samples that could bring it back down.
+                if lat is not None and now - t_start < lat:
+                    self._note_lat(now - t_start)
+                    lat = self.state.load_lat_s
+        for seq in seqs:
+            tracked.setdefault(seq.id, (seq, now))
+
+    def _note_lat(self, sample_s: float) -> None:
+        state = self.state
+        if state.load_lat_s is None:
+            state.load_lat_s = sample_s
+        else:
+            state.load_lat_s += self.LAT_ALPHA * (sample_s - state.load_lat_s)
+
+    def _hold_no_hol(self, started: list) -> bool:
+        """The hold without head-of-line blocking; returns whether it held.
+
+        `schedule()` already walks past a request whose early load is in
+        flight (Phase 2 keeps its place and admits the ready requests behind
+        it), so within a step nothing in flight blocks the requests after it.
+        What still does is the hold: it waits until every started load landed
+        or its bound ran out, so one load that cannot make it -- one this tick
+        could not admit anyway (no slot or token budget left ahead of it), or a
+        straggler -- keeps every ready request of the rank, and through the
+        forward collective of the DP group, waiting until the bound.
+
+        Here the hold waits only for the loads it can gain from: the targets
+        `load_wait_targets` counts (admittable this tick) whose expected
+        landing -- start plus the smoothed load time, from landings seen while
+        holding -- falls within the bound. A target older than
+        `STRAGGLER_LATS` smoothed load times is not waited for. The bound is
+        the regular one (`LoadWaitState.budget_s`) for the targets kept. The
+        others are not held for and are admitted at the first step after they
+        land, ahead of other waiters (`_prioritize_ready_remote_kv_requests`),
+        exactly as a load that missed the regular bound.
+
+        Nothing here allocates, frees or reorders.
+        """
+        engine = self._engine
+        scheduler = engine.scheduler
+        state = self.state
+        tracked = self._load_started
+        now = time.monotonic()
+        for seq in started:  # started before tracking could see it
+            tracked.setdefault(seq.id, (seq, now))
+        inflight = [s for s in started if scheduler._still_loading(s)]
+        targets, cost = load_wait_targets(scheduler, inflight)
+        state.nohol_not_admittable += len(inflight) - len(targets)
+        group_decoding = getattr(engine, "dp_group_decoding", False)
+        budget = state.budget_s(len(targets), cost, group_decoding=group_decoding)
+        lat = state.load_lat_s
+        if budget > 0.0 and lat is not None:
+            deadline = now + budget
+            kept = []
+            for seq in targets:
+                t_start = tracked[seq.id][1]
+                age = now - t_start
+                if age <= self.STRAGGLER_LATS * lat and t_start + lat <= deadline:
+                    kept.append(seq)
+            state.nohol_late += len(targets) - len(kept)
+            if len(kept) < len(targets):
+                targets = kept
+                budget = state.budget_s(
+                    len(targets), cost, group_decoding=group_decoding
+                )
+        if len(targets) < len(inflight):
+            state.nohol_spared += 1
+        if budget <= 0.0 or not targets:
+            state.skipped += 1
+            return False
+        t0 = time.monotonic()
+        deadline = t0 + budget
+
+        def landed(seq, at):
+            entry = tracked.get(seq.id)
+            if entry is not None:
+                self._note_lat(at - entry[1])
+
+        pending = self._wait_for_loads(targets, deadline, on_land=landed)
+        end = time.monotonic()
+        for seq in targets:
+            if scheduler._still_loading(seq):
+                # Censored: it takes at least this long.
+                self._note_lat(end - tracked[seq.id][1])
+        state.note_wait(len(targets) - pending, pending, end - t0, budget)
+        return True
 
     # -- internals -------------------------------------------------------------
 
@@ -441,7 +593,7 @@ class OffloadLoadWait:
                 return
             event.wait(remaining)
 
-    def _wait_for_loads(self, loading, deadline: float) -> int:
+    def _wait_for_loads(self, loading, deadline: float, on_land=None) -> int:
         """Block until every request of `loading` stopped loading or `deadline`;
         returns how many still load. Woken by events only: the KV doorbell (a
         load job ended on a worker, or a lease renewal here finished or reached
@@ -452,9 +604,15 @@ class OffloadLoadWait:
         # When the last unread doorbell was taken: an answer requested after it
         # holds the completion that rang it. None: no unread doorbell.
         rung_at = None
+        watch = list(loading) if on_land is not None else []
         while True:
             pending = sum(1 for seq in loading if scheduler._still_loading(seq))
             now = time.monotonic()
+            if watch:
+                # `on_land(seq, now)`: when the hold saw each load stop.
+                for seq in [s for s in watch if not scheduler._still_loading(s)]:
+                    watch.remove(seq)
+                    on_land(seq, now)
             if not pending or now >= deadline:
                 return pending
             if rung_at is None:
@@ -502,6 +660,7 @@ def load_wait_hook(engine, config) -> OffloadLoadWait | None:
         engine,
         config.parallel_config.data_parallel_size,
         hold=envs.ATOM_OFFLOAD_LOAD_WAIT_HOLD,
+        no_hol=envs.ATOM_STORE_HOLD_NO_HOL,
     )
     if envs.ATOM_OFFLOAD_MIDFORWARD_LOAD:
         hook.start_loads_during_forwards(config)

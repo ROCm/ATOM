@@ -1762,6 +1762,12 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "ATOM_OFFLOAD_LOAD_WAIT_HOLD": lambda: _flag_env(
         "ATOM_OFFLOAD_LOAD_WAIT_HOLD", "1"
     ),
+    # Default off (prototype). With the hold on: hold only for the loads this
+    # tick could admit and that are expected to land within the bound (smoothed
+    # load time from landings seen while holding); the rest -- not admittable,
+    # late or stragglers -- no longer keep the step waiting
+    # (`OffloadLoadWait._hold_no_hol`).
+    "ATOM_STORE_HOLD_NO_HOL": lambda: _flag_env("ATOM_STORE_HOLD_NO_HOL"),
     # Default off. With ATOM_OFFLOAD_LOAD_EVENT_WAIT on a P/D producer, also
     # start tier loads while a forward runs: each tier lookup that answers
     # wakes the engine thread out of its wait for the forward, and the loads it
