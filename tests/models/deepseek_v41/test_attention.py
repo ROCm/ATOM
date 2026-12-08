@@ -730,12 +730,15 @@ def test_q_leaves_its_norm_in_the_format_its_readers_take(
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="inverse RoPE is Triton")
+@pytest.mark.parametrize("k_major_min_rows", [0, 5, 6])
 def test_bf16_wo_a_projects_like_a_grouped_einsum(
-    single_rank, small_config, monkeypatch
+    single_rank, small_config, monkeypatch, k_major_min_rows
 ):
     """`_project_out` where `wo_a` runs in BF16 (no group32 FP8 GEMM): inverse
     RoPE, then each group's heads through its `wo_a` rows, written through the
-    strided view into `wo_b`'s input; against the CPU rotation and an einsum."""
+    strided view into `wo_b`'s input; against the CPU rotation and an einsum.
+    The step's 5 rows take the weight's transposed view (threshold 0 or 6) or
+    its K-major copy (threshold 5)."""
     from atom.model_ops import linear
     from atom.models.deepseek_v41.attention import Attention
     from atom.models.deepseek_v41.config import build_attention_topology
@@ -760,6 +763,7 @@ def test_bf16_wo_a_projects_like_a_grouped_einsum(
 
     attention.wo_a.weight = torch.nn.Parameter(weight.cuda(), requires_grad=False)
     attention.wo_b = torch.nn.Identity()
+    attention._wo_a_k_major_min_rows = k_major_min_rows
     actual = attention._project_out(output.cuda(), rope.cuda(), positions.cuda())
     torch.testing.assert_close(
         actual.float().cpu(),
@@ -767,3 +771,36 @@ def test_bf16_wo_a_projects_like_a_grouped_einsum(
         rtol=2**-6,
         atol=2**-6 * expected.abs().max().item(),
     )
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="a CUDA weight")
+def test_bf16_wo_a_k_major_operand_from_the_threshold(single_rank, small_config):
+    """Below `_wo_a_k_major_min_rows` the bmm reads the weight's transposed
+    view itself; from it, a contiguous K-major copy of the same values, made
+    from the weight as it is at that step; 0 never copies."""
+    from atom.models.deepseek_v41.attention import Attention
+    from atom.models.deepseek_v41.config import build_attention_topology
+
+    small_config.o_groups = 2
+    attention = Attention(small_config, build_attention_topology(small_config)[1])
+    groups, o_rank = attention.groups, attention.o_rank
+    w = torch.randn(groups, o_rank, 64, device="cuda").bfloat16()
+    attention._wo_a_k_major_min_rows = 4096
+    view = attention._wo_a_bmm_weight(w, 4095)
+    assert view.data_ptr() == w.data_ptr()
+    assert view.stride() == w.transpose(1, 2).stride()
+    copy = attention._wo_a_bmm_weight(w, 4096)
+    props = torch.cuda.get_device_properties(w.device)
+    if (
+        getattr(props, "gcnArchName", "").split(":")[0] == "gfx942"
+        and props.multi_processor_count == 80
+    ):
+        assert copy.is_contiguous()
+        assert copy.data_ptr() != w.data_ptr()
+    else:
+        assert copy.data_ptr() == w.data_ptr()
+    assert torch.equal(copy, w.transpose(1, 2))
+    w.add_(1)
+    assert torch.equal(attention._wo_a_bmm_weight(w, 8192), w.transpose(1, 2))
+    attention._wo_a_k_major_min_rows = 0
+    assert attention._wo_a_bmm_weight(w, 8192).data_ptr() == w.data_ptr()

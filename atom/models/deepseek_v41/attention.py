@@ -39,6 +39,7 @@ from atom.model_ops.attentions.deepseek_v41.packed_attention import (
 from atom.model_ops.attentions.deepseek_v41.score_planner import score_layout
 from atom.model_ops.blockscale_kernels.quantization import AMAX_FLOOR_VALUE, FP8_DTYPE
 from atom.model_ops.deepseek_v41.compressor import Compressor
+from atom.model_ops.deepseek_v41.k_major import k_major_copy
 from atom.model_ops.deepseek_v41.paged_scoring import (
     quantize_query_fp4,
     score_topk_paged,
@@ -373,6 +374,7 @@ class Attention(nn.Module):
         # Set in `process_weights_after_loading`, once wo_a's shape is known.
         # Unsupported shapes stay on the unfused bf16 GEMM + quantize_fp8 path.
         self._fuse_woa_quant = False
+        self._wo_a_k_major_min_rows = envs.ATOM_DSV41_WO_A_K_MAJOR_MIN_ROWS
         self.compressor = (
             Compressor(
                 config.hidden_size, self.head_dim, spec.ratio, config.rms_norm_eps
@@ -457,6 +459,21 @@ class Attention(nn.Module):
             "mxfp8 epilogue" if self._fuse_woa_quant else "shape unsupported",
         )
 
+    def _wo_a_bmm_weight(self, w, rows):
+        """Use a fresh K-major operand for wide BF16 projections on MI308X."""
+        if (
+            self._wo_a_k_major_min_rows > 0
+            and rows >= self._wo_a_k_major_min_rows
+            and w.is_cuda
+        ):
+            props = torch.cuda.get_device_properties(w.device)
+            if (
+                getattr(props, "gcnArchName", "").split(":")[0] == "gfx942"
+                and props.multi_processor_count == 80
+            ):
+                return k_major_copy(w)
+        return w.transpose(1, 2)
+
     def _project_out(self, output, rope, positions):
         """Inverse RoPE fused into the MXFP8 group quant, then the grouped FP8
         `wo_a` GEMM and `wo_b`. Where `wo_a.runs_bf16` (no group32 FP8 GEMM),
@@ -478,7 +495,9 @@ class Attention(nn.Module):
             y = torch.empty(
                 rows, self.groups, self.o_rank, dtype=output.dtype, device=output.device
             )
-            torch.bmm(x.transpose(0, 1), w.transpose(1, 2), out=y.transpose(0, 1))
+            torch.bmm(
+                x.transpose(0, 1), self._wo_a_bmm_weight(w, rows), out=y.transpose(0, 1)
+            )
             return self.wo_b(y.view(*output.shape[:-2], -1))
         x_fp8, x_scale = inverse_rope_group_quant(
             output.reshape(rows, self.heads, self.head_dim),
