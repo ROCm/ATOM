@@ -18,6 +18,9 @@ from aiter import (
     gemm_a8w8_bpreshuffle,
     get_hip_quant,
 )
+from aiter import (
+    gemm_a8w8_bpreshuffle_splitk_deferred as aiter_gemm_a8w8_bpreshuffle_splitk_deferred,
+)
 
 # import torch.distributed as dist
 from aiter.dist.parallel_state import get_tp_group
@@ -55,13 +58,6 @@ from atom.quantization.quark.utils import (
 )
 from atom.utils import envs
 from atom.utils.decorators import mark_trace
-
-try:  # aiter with consumer-side split-K reduction (gfx1250 PTPC)
-    from aiter import (
-        gemm_a8w8_bpreshuffle_splitk_deferred as aiter_gemm_a8w8_bpreshuffle_splitk_deferred,
-    )
-except ImportError:
-    aiter_gemm_a8w8_bpreshuffle_splitk_deferred = None
 
 logger = logging.getLogger("atom")
 
@@ -680,14 +676,11 @@ def gemm_a8w8_per_token_fake(
 
 def splitk_consumer_reduce_supported() -> bool:
     """Whether a per-token FP8 bpreshuffle GEMM here may leave its split-K
-    reduction to its consumer (`LinearBase.splitk_consumer_max_m`): gfx1250 with
-    an aiter that has aiter.gemm_a8w8_bpreshuffle_splitk_deferred."""
+    reduction to its consumer (`LinearBase.splitk_consumer_max_m`): gfx1250
+    (aiter.gemm_a8w8_bpreshuffle_splitk_deferred)."""
     from aiter.jit.utils.chip_info import get_gfx_runtime
 
-    return (
-        aiter_gemm_a8w8_bpreshuffle_splitk_deferred is not None
-        and get_gfx_runtime() == "gfx1250"
-    )
+    return get_gfx_runtime() == "gfx1250"
 
 
 def gemm_a8w8_bpreshuffle_splitk_deferred_fake(
@@ -1860,11 +1853,7 @@ class LinearBase(nn.Module):
                         bias=self.bias,
                         dtype=otype,
                     )
-                elif (
-                    self.splitk_consumer_max_m > 0
-                    and self.bias is None
-                    and aiter_gemm_a8w8_bpreshuffle_splitk_deferred is not None
-                ):
+                elif self.splitk_consumer_max_m > 0 and self.bias is None:
                     y = gemm_a8w8_bpreshuffle_splitk_deferred_impl(
                         x,
                         self.weight,

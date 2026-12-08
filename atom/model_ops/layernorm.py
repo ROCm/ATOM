@@ -13,6 +13,11 @@ from aiter import (
     rmsnorm2d_fwd,
     rmsnorm2d_fwd_with_add,
 )
+from aiter.dist.communication_op import (
+    tensor_model_parallel_sp_allreduce_add_residual,
+    tensor_model_parallel_sp_fused_allreduce_rmsnorm,
+    tensor_model_parallel_sp_fused_allreduce_rmsnorm_mxfp8_quant,
+)
 from aiter.dist.parallel_state import get_tensor_model_parallel_world_size
 from aiter.jit.utils.chip_info import get_gfx_runtime
 from aiter.jit.utils.torch_guard import torch_compile_guard
@@ -35,22 +40,6 @@ from atom.model_ops.utils import atom_parameter
 from atom.quant_spec import LayerQuantConfig, should_skip_online_quant
 from atom.utils import envs
 from atom.utils.decorators import mark_trace
-
-try:  # aiter with the sequence-parallel residual ops (gfx1250 ar2s_rms_ex)
-    from aiter.dist.communication_op import (
-        tensor_model_parallel_sp_allreduce_add_residual,
-        tensor_model_parallel_sp_fused_allreduce_rmsnorm,
-        tensor_model_parallel_sp_fused_allreduce_rmsnorm_mxfp8_quant,
-    )
-except ImportError:
-    tensor_model_parallel_sp_fused_allreduce_rmsnorm = None
-    tensor_model_parallel_sp_fused_allreduce_rmsnorm_mxfp8_quant = None
-    tensor_model_parallel_sp_allreduce_add_residual = None
-
-
-def sp_allreduce_supported() -> bool:
-    """Whether this aiter has the sequence-parallel residual AR + RMSNorm ops."""
-    return tensor_model_parallel_sp_fused_allreduce_rmsnorm is not None
 
 
 def silu(input: Tensor, inplace: bool = False) -> Tensor:

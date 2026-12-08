@@ -18,6 +18,13 @@ from aiter.dist.parallel_state import (
     get_tensor_model_parallel_world_size,
     get_tp_group,
 )
+
+# the grouped MoE output epilogue (routed scale + shared add), and the routed
+# MoE tail deferred into the next all-reduce
+from aiter.ops.flydsl.grouped_moe_gfx1250 import (
+    moe_output_epilogue as _moe_output_epilogue,
+)
+from aiter.ops.flydsl.moe_deferred_tail import moe_defer_tail as _moe_defer_tail
 from aiter.ops.triton.gluon.pa_decode_gluon import pa_decode_gluon_supports_arch
 from aiter.rotary_embedding import get_rope
 from torch import nn
@@ -44,7 +51,6 @@ from atom.model_ops.layernorm import (
     fused_allreduce_gemma_rms_norm_quant,
     gemma_rms_norm_bf16_and_mxfp8,
     sp_allreduce_add_residual,
-    sp_allreduce_supported,
     sp_fused_allreduce_gemma_rms_norm,
     sp_fused_allreduce_gemma_rms_norm_mxfp8_quant,
 )
@@ -63,26 +69,15 @@ from atom.model_ops.minimax_m3.sparse_attn import (
     QkvChainCodes,
     qkv_chain_step,
 )
+from atom.model_ops.minimax_m3.sparse_attn_nvfp4 import (
+    reads_page_table as nvfp4_reads_page_table,
+)
 from atom.model_ops.module_dispatch_ops import (
     tp_mega_moe_forward_op,
     tp_mega_next_norm_mxfp8_op,
     tp_mega_next_norm_op,
 )
-from atom.model_ops.minimax_m3.sparse_attn_nvfp4 import (
-    reads_page_table as nvfp4_reads_page_table,
-)
 from atom.model_ops.moe import FusedMoE, Mxfp4MoEMethod, moe_after_router_hook
-
-try:  # aiter with the grouped MoE output epilogue (routed scale + shared add)
-    from aiter.ops.flydsl.grouped_moe_gfx1250 import (
-        moe_output_epilogue as _moe_output_epilogue,
-    )
-except ImportError:  # pragma: no cover - older aiter: the flag is a no-op
-    _moe_output_epilogue = None
-try:  # aiter with the routed MoE tail deferred into the next all-reduce
-    from aiter.ops.flydsl.moe_deferred_tail import moe_defer_tail as _moe_defer_tail
-except ImportError:  # pragma: no cover - older aiter: the flag is a no-op
-    _moe_defer_tail = None
 from atom.model_ops.swiglu_oai import (
     swiglu_oai_mxfp8_fusable,
     swiglu_oai_mxfp8_supported,
@@ -340,12 +335,8 @@ def _fused_qkv_chain_supported(attn: nn.Module) -> bool:
     no plugin bridge. The per-call conditions are rope_cache's."""
     if not envs.ATOM_M3_FUSED_QKV_CHAIN or attn.skip_index_topk:
         return False
-    try:
-        from aiter.ops.flydsl.mxfp8_qkv_rope_nvfp4_gfx1250 import (
-            mxfp8_qkv_chain_supported,
-        )
-    except ImportError:
-        return False
+    from aiter.ops.flydsl.mxfp8_qkv_rope_nvfp4_gfx1250 import mxfp8_qkv_chain_supported
+
     from atom.distributed.ulysses_sp import get_sp_world_size
     from atom.plugin.prepare import is_plugin_mode
 
@@ -376,20 +367,13 @@ def _fast_oproj_conditions(o_proj: nn.Module) -> dict:
     settled by its ``process_weights_after_loading`` (after the attention's own,
     parents run first), so this is asked at the first call, not at
     construction."""
-    try:
-        from aiter.ops.flydsl.mxfp8_decode_gemm_gfx1250 import (
-            mxfp8_decode_gemm_supported,
-        )
-    except ImportError:
-        mxfp8_decode_gemm_supported = None
+    from aiter.ops.flydsl.mxfp8_decode_gemm_gfx1250 import mxfp8_decode_gemm_supported
+
     weight = getattr(o_proj, "weight", None)
     scale = getattr(o_proj, "weight_scale", None)
     n, k = tuple(weight.shape) if weight is not None and weight.dim() == 2 else (0, 0)
     return {
-        "aiter mxfp8_decode_gemm": mxfp8_decode_gemm_supported is not None,
-        "gfx1250 and (N, K) served": mxfp8_decode_gemm_supported is not None
-        and n > 0
-        and mxfp8_decode_gemm_supported(1, n, k),
+        "gfx1250 and (N, K) served": n > 0 and mxfp8_decode_gemm_supported(1, n, k),
         "no bias": getattr(o_proj, "bias", None) is None,
         "native 1x32 scales": getattr(o_proj, "native_a8_group_rows", None) == 1,
         "E4M3 weight": weight is not None and weight.dtype == torch.float8_e4m3fn,
@@ -794,7 +778,6 @@ class MiniMaxM3MoE(nn.Module):
             _moe_output_epilogue
             if (
                 envs.ATOM_MINIMAX_M3_MOE_GLUE_FUSION
-                and _moe_output_epilogue is not None
                 and self.shared_experts is not None
                 and isinstance(self.experts.quant_method, Mxfp4MoEMethod)
             )
@@ -807,7 +790,6 @@ class MiniMaxM3MoE(nn.Module):
         self._tail_in_ar = bool(
             envs.ATOM_MINIMAX_M3_MOE_TAIL_IN_AR
             and self._glue_epilogue is not None
-            and _moe_defer_tail is not None
             and tp_size > 1
             and get_pp_group().world_size == 1
         )
@@ -1360,6 +1342,7 @@ class MiniMaxM3MoE(nn.Module):
         a launch hands every rank the routes."""
         from aiter import topk_gating
         from aiter.tuned_gemm import gemm_a16w16_rows_of
+
         from atom.utils.forward_context import pass_scheduled_tokens_gpu
 
         experts = self.experts
@@ -2575,7 +2558,6 @@ class MiniMaxM3Model(nn.Module):
         # and no TBO (its micro-batches would interleave the owner-row split).
         self.sp_ar = bool(
             envs.ATOM_M3_PREFILL_SP_AR
-            and sp_allreduce_supported()
             and get_tensor_model_parallel_world_size() > 1
             and get_pp_group().world_size == 1
             and not getattr(atom_config, "enable_tbo", False)

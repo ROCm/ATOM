@@ -17,7 +17,6 @@ from atom.model_ops.minimax_m3.index_topk import (
     _require_packable,
     flydsl_ops,
 )
-from atom.utils import envs
 from atom.model_ops.minimax_m3.nvfp4_kernels.nvfp4 import (
     NVFP4_SCALED_DOT,
     nvfp4_block_max,
@@ -25,6 +24,7 @@ from atom.model_ops.minimax_m3.nvfp4_kernels.nvfp4 import (
     nvfp4_scaled_dot,
     nvfp4_split_query,
 )
+from atom.utils import envs
 
 # A decode graph is captured for max_model_len, so a grid sized by the launch
 # width is mostly programs past every request. The grid is sized by the batch

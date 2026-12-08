@@ -484,6 +484,7 @@ def _flydsl_prepare_explicit_plan(
     plan_cache_owner=None,
     plan_segment: int = 0,
     plan_workgroup_budget: int | None = None,
+    m31: bool = False,
 ):
     """Return the explicit plan aiter #5809 requires.
 
@@ -498,9 +499,16 @@ def _flydsl_prepare_explicit_plan(
     ``plan_cache_owner``: the object that owns plan/scratch storage. Omit it
     for process-lifetime storage (required by captured decode graphs); sparse
     prefill passes its ephemeral metadata so variable row counts are released.
+    ``m31``: a plan of aiter's MiniMax-M3.1 paged decode module
+    (``pa_decode_m31``, which takes only its own plans) instead of ``pa_decode``'s.
     Plans are window-free: the gate rejects sliding windows.
     """
-    from aiter.ops.flydsl.pa_decode import plan_pa_decode
+    if m31:
+        from aiter.ops.flydsl.pa_decode_m31 import (
+            plan_pa_decode_m31 as plan_pa_decode,
+        )
+    else:
+        from aiter.ops.flydsl.pa_decode import plan_pa_decode
 
     device = q.device
     num_kv_heads = int(k_cache.shape[1])
@@ -536,6 +544,7 @@ def _flydsl_prepare_explicit_plan(
         device.index,
         plan_step_owner is not None,
         plan_segment,
+        m31,
     )
     plans = _FLYDSL_RUNTIME_PLANS
     if plan_cache_owner is not None:

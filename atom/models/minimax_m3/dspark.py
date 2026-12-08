@@ -59,11 +59,11 @@ import torch
 import triton
 import triton.language as tl
 from aiter import QuantType, dtypes
+from aiter.dist.communication_op import tensor_model_parallel_all_gather
 from aiter.dist.parallel_state import (
     get_tensor_model_parallel_world_size,
     get_tp_group,
 )
-from aiter.dist.communication_op import tensor_model_parallel_all_gather
 from aiter.rotary_embedding import get_rope
 from aiter.tuned_gemm import tgemm
 from torch import nn

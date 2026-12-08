@@ -30,18 +30,15 @@ the single largest cost of the earlier layouts).
 
 import functools
 
-import numpy as np
-import torch
-
 import flydsl.compiler as flyc
 import flydsl.expr as fx
-from flydsl._mlir import ir
-from flydsl.expr import const_expr, gpu, range_constexpr, rocdl
-from flydsl.expr import math as fmath
-from flydsl.expr.typing import T
-
+import numpy as np
+import torch
 from aiter.ops.flydsl.kernels.kernels_common import create_llvm_ptr
 from aiter.ops.flydsl.kernels.tensor_shim import _run_compiled, ptr_arg
+from flydsl._mlir import ir
+from flydsl.expr import const_expr, gpu, range_constexpr, rocdl
+from flydsl.expr.typing import T
 
 WAVE = 32
 WAVES = 4  # a workgroup; wave w owns key tiles 2w, 2w+1 of every block
@@ -118,7 +115,7 @@ def _lds_i32(base_u8, off, n):
     return p
 
 
-@functools.lru_cache(maxsize=None)
+@functools.cache
 def build(heads: int, ql: int, rank: int, world: int, ring: int):
     """Launcher for (index heads, query rows a request, CP rank / world);
     ``ring``: LDS slots (blocks in flight) a wave."""
@@ -131,7 +128,9 @@ def build(heads: int, ql: int, rank: int, world: int, ring: int):
     name = f"m3_cp_score_fp4_gfx1250_h{heads}_q{ql}_r{rank}w{world}_g{ring}"
     RING_BYTES = WAVES * RING * SLOT
     PART = MAX_BLOCKS * 32  # maxima [block][row], combined by LDS atomic max
-    assert nqt * 2 * 32 * QOP_LANE <= WAVES * SLOT  # B operands staged in the last slots
+    assert (
+        nqt * 2 * 32 * QOP_LANE <= WAVES * SLOT
+    )  # B operands staged in the last slots
     JH = 4 // (THREADS // (32 * nqt))  # K chunks a converting thread takes
 
     @fx.struct
@@ -179,7 +178,9 @@ def build(heads: int, ql: int, rank: int, world: int, ring: int):
         tcol = tu + t_qt * 16
         tlive = (tcol < rows) & t_on
         tcol = tlive.select(tcol, zero)
-        tbase = fx.Int64(b * ql + tcol // heads) * fx.Int64(i32_q_tok) + fx.Int64((tcol % heads) * i32_q_head)
+        tbase = fx.Int64(b * ql + tcol // heads) * fx.Int64(i32_q_tok) + fx.Int64(
+            (tcol % heads) * i32_q_head
+        )
         bt = fx.recast_iter(fx.Int32, arg_bt)
         last_col = i32_global - 1
 
@@ -193,7 +194,9 @@ def build(heads: int, ql: int, rank: int, world: int, ring: int):
 
         length = fx.Int32(fx.recast_iter(fx.Int32, arg_len)[b])
         request_blocks = (length + 127) // 128
-        request_blocks = (request_blocks < i32_global).select(request_blocks, i32_global)
+        request_blocks = (request_blocks < i32_global).select(
+            request_blocks, i32_global
+        )
         live_end = (request_blocks - rank + (world - 1)) // world
         live_end = (live_end < zero).select(zero, live_end)
         live_end = (live_end < i32_local).select(live_end, i32_local)
@@ -233,7 +236,11 @@ def build(heads: int, ql: int, rank: int, world: int, ring: int):
             q_u8 = ring_u8
 
             def q_off(p, lane_, k):
-                return (p * RING + (RING - 1)) * SLOT + lane_ * QOP_LANE + ((k ^ ((lane_ >> 2) & 3)) * 16)
+                return (
+                    (p * RING + (RING - 1)) * SLOT
+                    + lane_ * QOP_LANE
+                    + ((k ^ ((lane_ >> 2) & 3)) * 16)
+                )
 
             lds_base = fx.Int64(fx.ptrtoint(lds.ring_buf.ptr))
             ring_wave = lds_base + fx.Int64(wave * (RING * SLOT))
@@ -241,16 +248,33 @@ def build(heads: int, ql: int, rank: int, world: int, ring: int):
             ks_base = fx.Int64(fx.ptrtoint(arg_ks))
             # copy c of a quarter: lane's 16 B chunk 32 c + lane of the 2 KiB
             # (row (32 c + lane) // 4, 16 B piece lane % 4), pieces swizzled.
-            cp_src = [fx.Int64(wave * 2048 + c * 512 + lane * 16) for c in range_constexpr(4)]
-            cp_dst = [fx.Int64(_swz((c * 32 + lane) // 4, lane % 4)) for c in range_constexpr(4)]
+            cp_src = [
+                fx.Int64(wave * 2048 + c * 512 + lane * 16) for c in range_constexpr(4)
+            ]
+            cp_dst = [
+                fx.Int64(_swz((c * 32 + lane) // 4, lane % 4))
+                for c in range_constexpr(4)
+            ]
             sc_src = fx.Int64(wave * 256 + lane * 8)
             sc_dst = fx.Int64(SLOT_PAYLOAD + lane * 8)
 
             def page_of(j):
                 if const_expr(MAX_BLOCKS == 32):
-                    return fx.Int32(rocdl.readlane(T.i32, fx.as_ir_value(windows[0]), fx.as_ir_value(j)))
-                lo = fx.Int32(rocdl.readlane(T.i32, fx.as_ir_value(windows[0]), fx.as_ir_value(j % 32)))
-                hi = fx.Int32(rocdl.readlane(T.i32, fx.as_ir_value(windows[1]), fx.as_ir_value(j % 32)))
+                    return fx.Int32(
+                        rocdl.readlane(
+                            T.i32, fx.as_ir_value(windows[0]), fx.as_ir_value(j)
+                        )
+                    )
+                lo = fx.Int32(
+                    rocdl.readlane(
+                        T.i32, fx.as_ir_value(windows[0]), fx.as_ir_value(j % 32)
+                    )
+                )
+                hi = fx.Int32(
+                    rocdl.readlane(
+                        T.i32, fx.as_ir_value(windows[1]), fx.as_ir_value(j % 32)
+                    )
+                )
                 return (j < 32).select(lo, hi)
 
             def issue(j):
@@ -265,7 +289,9 @@ def build(heads: int, ql: int, rank: int, world: int, ring: int):
                         0,
                     )
                 rocdl.global_load_async_to_lds_b64(
-                    create_llvm_ptr(ks_base + page * fx.Int64(i32_ks_page) + sc_src, address_space=1),
+                    create_llvm_ptr(
+                        ks_base + page * fx.Int64(i32_ks_page) + sc_src, address_space=1
+                    ),
                     create_llvm_ptr(slot + sc_dst, address_space=3),
                     0,
                 )
@@ -285,7 +311,9 @@ def build(heads: int, ql: int, rank: int, world: int, ring: int):
                             [
                                 fx.minnumf(
                                     fx.maxnumf(
-                                        tlive.select(fx.Float32(vals[h * 8 + e]), fx.Float32(0.0)),
+                                        tlive.select(
+                                            fx.Float32(vals[h * 8 + e]), fx.Float32(0.0)
+                                        ),
                                         fx.Float32(-E4M3_MAX),
                                     ),
                                     fx.Float32(E4M3_MAX),
@@ -295,14 +323,21 @@ def build(heads: int, ql: int, rank: int, world: int, ring: int):
                             dtype=fx.Float32,
                         )
                         hi = _to_fp8x8(v8)
-                        lo = _to_fp8x8((v8 - _from_fp8x8(hi)) * fx.Vector.filled(8, 16.0, fx.Float32))
+                        lo = _to_fp8x8(
+                            (v8 - _from_fp8x8(hi))
+                            * fx.Vector.filled(8, 16.0, fx.Float32)
+                        )
                         hw += [hi[0], hi[1]]
                         lw += [lo[0], lo[1]]
                     for hl, words in ((0, hw), (1, lw)):
-                        fx.ptr_store(fx.Vector.from_elements(words, dtype=fx.Int32),
-                                     _lds_i32(q_u8, q_off(t_qt * 2 + hl, t_lane, jq), 4))
+                        fx.ptr_store(
+                            fx.Vector.from_elements(words, dtype=fx.Int32),
+                            _lds_i32(q_u8, q_off(t_qt * 2 + hl, t_lane, jq), 4),
+                        )
             # partial maxima start as NaN (the identity of maximumNumber)
-            nan = fx.Vector.from_elements([fx.Int32(0x7FC00000)], dtype=fx.Int32).bitcast(fx.Float32)[0]
+            nan = fx.Vector.from_elements(
+                [fx.Int32(0x7FC00000)], dtype=fx.Int32
+            ).bitcast(fx.Float32)[0]
             for k in range_constexpr(PART // THREADS):
                 fx.ptr_store(nan, part + (tid + k * THREADS))
             gpu.barrier()
@@ -315,9 +350,12 @@ def build(heads: int, ql: int, rank: int, world: int, ring: int):
                 for hl in range_constexpr(2):
                     words = []
                     for k in range_constexpr(4):
-                        v = fx.Vector(fx.ptr_load(
-                            _lds_i32(q_u8, q_off(qt * 2 + hl, lane, k), 4),
-                            result_type=fx.Vector.make_type(4, fx.Int32)))
+                        v = fx.Vector(
+                            fx.ptr_load(
+                                _lds_i32(q_u8, q_off(qt * 2 + hl, lane, k), 4),
+                                result_type=fx.Vector.make_type(4, fx.Int32),
+                            )
+                        )
                         words += [v[e] for e in range_constexpr(4)]
                     ops.append(fx.Vector.from_elements(words, dtype=fx.Int32))
                 q_hi.append(ops[0])
@@ -332,24 +370,40 @@ def build(heads: int, ql: int, rank: int, world: int, ring: int):
 
             zero8 = fx.Vector.filled(8, 0.0, fx.Float32)
             neg_inf = fx.Float32(float("-inf"))
-            a_off = [[_swz(tt * 16 + u, g + 2 * h) for h in range_constexpr(2)] for tt in range_constexpr(2)]
+            a_off = [
+                [_swz(tt * 16 + u, g + 2 * h) for h in range_constexpr(2)]
+                for tt in range_constexpr(2)
+            ]
 
             def partial_max(j, masked):
                 """[nqt] per-lane max over this wave's 32 keys of block j (both
                 lane halves hold every row of their tile after the cross-half
                 max)."""
                 slot = wave * (RING * SLOT) + (j % RING) * SLOT
-                sa = fx.Vector(fx.ptr_load(_lds_i32(ring_u8, slot + SLOT_PAYLOAD + lane * 8, 2),
-                                           result_type=fx.Vector.make_type(2, fx.Int32))).bitcast(fx.Int64)[0]
+                sa = fx.Vector(
+                    fx.ptr_load(
+                        _lds_i32(ring_u8, slot + SLOT_PAYLOAD + lane * 8, 2),
+                        result_type=fx.Vector.make_type(2, fx.Int32),
+                    )
+                ).bitcast(fx.Int64)[0]
                 key0 = (local_of(j) * world + rank) * PAGE + wave * 32
                 ms = [None] * nqt
                 for tt in range_constexpr(2):
-                    lo4 = fx.Vector(fx.ptr_load(_lds_i32(ring_u8, slot + a_off[tt][0], 4),
-                                                result_type=fx.Vector.make_type(4, fx.Int32)))
-                    hi4 = fx.Vector(fx.ptr_load(_lds_i32(ring_u8, slot + a_off[tt][1], 4),
-                                                result_type=fx.Vector.make_type(4, fx.Int32)))
+                    lo4 = fx.Vector(
+                        fx.ptr_load(
+                            _lds_i32(ring_u8, slot + a_off[tt][0], 4),
+                            result_type=fx.Vector.make_type(4, fx.Int32),
+                        )
+                    )
+                    hi4 = fx.Vector(
+                        fx.ptr_load(
+                            _lds_i32(ring_u8, slot + a_off[tt][1], 4),
+                            result_type=fx.Vector.make_type(4, fx.Int32),
+                        )
+                    )
                     a = fx.Vector.from_elements(
-                        [lo4[e] for e in range_constexpr(4)] + [hi4[e] for e in range_constexpr(4)],
+                        [lo4[e] for e in range_constexpr(4)]
+                        + [hi4[e] for e in range_constexpr(4)],
                         dtype=fx.Int32,
                     )
                     for qt in range_constexpr(nqt):
@@ -379,9 +433,12 @@ def build(heads: int, ql: int, rank: int, world: int, ring: int):
                 if const_expr(nqt == 2):
                     val = (g == 0).select(ms[0], ms[1])
                 from flydsl._mlir.dialects import llvm as _llvm
+
                 _llvm.atomicrmw(
                     _llvm.AtomicBinOp.fmax,
-                    create_llvm_ptr(part_base + fx.Int64((j * 32 + wr_row) * 4), address_space=3),
+                    create_llvm_ptr(
+                        part_base + fx.Int64((j * 32 + wr_row) * 4), address_space=3
+                    ),
                     fx.as_ir_value(val),
                     _llvm.AtomicOrdering.monotonic,
                     syncscope="workgroup",
@@ -411,7 +468,11 @@ def build(heads: int, ql: int, rank: int, world: int, ring: int):
                 row = idx // MAX_BLOCKS
                 if (jb < nblk) & (row < rows):
                     v = fx.Float32(fx.ptr_load(part + (jb * 32 + row))) * f32_scale
-                    dst = fx.add_offset(out_ptr, ((row % heads) * tokens + b * ql + row // heads) * i32_local + local_of(jb))
+                    dst = fx.add_offset(
+                        out_ptr,
+                        ((row % heads) * tokens + b * ql + row // heads) * i32_local
+                        + local_of(jb),
+                    )
                     fx.ptr_store(v, dst)
 
     @flyc.jit
@@ -468,7 +529,9 @@ CP_FLYDSL_WORKGROUPS = 1024
 CP_FLYDSL_RING = 4
 
 
-def programs_per_request(batch: int, local: int, workgroups: int = CP_FLYDSL_WORKGROUPS) -> int:
+def programs_per_request(
+    batch: int, local: int, workgroups: int = CP_FLYDSL_WORKGROUPS
+) -> int:
     """Workgroups a request: the batch's share of `workgroups`, and enough
     that a workgroup's chunk (ceil(local / P)) fits its 64-block window."""
     return max(1, workgroups // max(1, batch), -(-local // MAX_BLOCKS))

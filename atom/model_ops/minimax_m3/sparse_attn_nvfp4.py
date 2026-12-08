@@ -193,20 +193,6 @@ def fused_reduce_split(seqs: int, device) -> tuple[int, int | None, int, int]:
 
 
 @functools.cache
-def _prefill_reuse_kernel():
-    """aiter's K/V-reuse sparse prefill and its shape predicate
-    (``ATOM_M3_SPARSE_PREFILL_REUSE``), or None on an aiter without it."""
-    try:
-        from aiter.ops.flydsl.pa_sparse_prefill import (
-            pa_sparse_prefill_nvfp4,
-            pa_sparse_prefill_nvfp4_supported,
-        )
-    except ImportError:
-        return None
-    return pa_sparse_prefill_nvfp4, pa_sparse_prefill_nvfp4_supported
-
-
-@functools.cache
 def _prefill_reuse_impl():
     """The reuse kernel's implementation keywords (``ATOM_M3_SPARSE_PREFILL_REUSE_IMPL``
     and ``_OPTS``, the compile options of that implementation: aiter's ``v2=`` or
@@ -219,17 +205,6 @@ def _prefill_reuse_impl():
         k, v = item.split("=")
         opts[k.strip()] = int(v)
     return {"impl": impl, impl: opts}
-
-
-@functools.cache
-def _pa_takes_head_major() -> bool:
-    """Whether aiter's paged decode can dispatch (row, KV head) sequences
-    head-major (``pa_decode(head_rows=, head_kv=)``)."""
-    import inspect
-
-    from aiter.ops.flydsl.pa_decode import pa_decode
-
-    return "head_rows" in inspect.signature(pa_decode).parameters
 
 
 def _pa_placement(rows, num_kv_heads, rows_per_request, cluster_rows):
@@ -250,7 +225,6 @@ def _pa_placement(rows, num_kv_heads, rows_per_request, cluster_rows):
         and cluster_rows == 1
         and xcds > 1
         and seqs % xcds == 0
-        and _pa_takes_head_major()
     ):
         return {
             "xcd_rows": seqs // xcds,
@@ -281,6 +255,7 @@ def _flydsl_attention(
     with several kv heads the (row, kv head) sequences write the row-major
     values and scales through ``[rows * Hkv, group * D // 32]`` views."""
     from aiter.ops.flydsl.pa_decode import pa_decode
+    from aiter.ops.flydsl.pa_decode_m31 import pa_decode_m31
     from aiter.ops.triton.gluon.pa_decode_gluon import get_recommended_splits
 
     from atom.model_ops.base_attention import (
@@ -340,8 +315,12 @@ def _flydsl_attention(
         and envs.ATOM_M3_SPARSE_PREFILL_REUSE
         and rows >= envs.ATOM_M3_SPARSE_PREFILL_REUSE_MIN_ROWS
     ):
-        reuse = _prefill_reuse_kernel()
-        if reuse is not None and reuse[1](q_view, k_view, table):
+        from aiter.ops.flydsl.pa_sparse_prefill import (
+            pa_sparse_prefill_nvfp4,
+            pa_sparse_prefill_nvfp4_supported,
+        )
+
+        if pa_sparse_prefill_nvfp4_supported(q_view, k_view, table):
             # Prefill rows: a CTA walks the union of a tile of consecutive
             # tokens' pages once (aiter `pa_sparse_prefill_nvfp4`), instead of a
             # CTA a token gathering its own 16 pages.
@@ -352,7 +331,7 @@ def _flydsl_attention(
                     "output_scale": quant_args["output_scale"],
                     "quantized_pad_rows": quant_args["quantized_pad_rows"],
                 }
-            reuse[0](
+            pa_sparse_prefill_nvfp4(
                 out_view,
                 q_view,
                 k_view,
@@ -389,6 +368,9 @@ def _flydsl_attention(
     workgroup_budget = None
     page_groups = None
     cluster_rows = 1
+    # ATOM_M3_PA_FUSED_REDUCE: aiter's MiniMax-M3.1 paged decode module
+    # (page groups, plan-free cluster merges, head-major dispatch)
+    fused = False
     if (
         envs.ATOM_M3_PA_FUSED_REDUCE
         and not quantized_direct
@@ -400,6 +382,7 @@ def _flydsl_attention(
         partitions, workgroup_budget, page_groups, cluster_rows = fused_reduce_split(
             seqs, q.device
         )
+        fused = bool(page_groups)
     elif quantized_output is not None and output_scale.dtype == torch.float32:
         # The FP8 epilogue is in the one-task (direct) and cluster-of-8 output
         # modes; any other mode the plan picks quantizes after the BF16 output
@@ -421,11 +404,12 @@ def _flydsl_attention(
         plan_step_owner=plan_step_owner,
         plan_cache_owner=plan_cache_owner,
         plan_workgroup_budget=workgroup_budget,
+        m31=fused,
     )
     exp_sums, max_logits, partials = _flydsl_plan_scratch(
         plan, 1, group, head_dim, q.dtype, q.device, plan_cache_owner=plan_cache_owner
     )
-    pa_decode(
+    (pa_decode_m31 if fused else pa_decode)(
         out_view,
         q_view,
         k_view,
@@ -451,7 +435,7 @@ def _flydsl_attention(
                 **_pa_placement(rows, num_kv_heads, rows_per_request, cluster_rows),
                 "cluster_rows": cluster_rows,
             }
-            if page_groups
+            if fused
             else {}
         ),
     )

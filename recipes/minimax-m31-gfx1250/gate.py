@@ -37,7 +37,9 @@ def chat(content, **kwargs):
         **kwargs,
     }
     request = urllib.request.Request(
-        URL, data=json.dumps(body).encode(), headers={"Content-Type": "application/json"}
+        URL,
+        data=json.dumps(body).encode(),
+        headers={"Content-Type": "application/json"},
     )
     with urllib.request.urlopen(request, timeout=600) as response:
         return json.load(response)["choices"][0]["message"]
@@ -61,7 +63,10 @@ message = chat("What is the weather in Paris right now? Use the tool.", tools=TO
 calls = message.get("tool_calls") or []
 try:
     call = calls[0]["function"]
-    ok = call["name"] == "get_weather" and "paris" in json.loads(call["arguments"])["city"].lower()
+    ok = (
+        call["name"] == "get_weather"
+        and "paris" in json.loads(call["arguments"])["city"].lower()
+    )
 except (IndexError, KeyError, TypeError, ValueError):
     ok = False
 if not ok:

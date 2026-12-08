@@ -2167,6 +2167,8 @@ def resolve_draft_kv_dtype(
     if requested is not None:
         return requested
     return "bf16" if target_dtype in FP4_CACHE_DTYPES else target_dtype
+
+
 def m3_reuses_index_topk(text_config) -> bool:
     """Whether any MiniMax-M3 sparse layer reuses the previous layer's top-k:
     the model's own schedule (``models/minimax_m3/index_schedule``) over its
@@ -3578,10 +3580,7 @@ class Config:
                 is_plugin_mode(),
                 dp_attention=self.enable_dp_attention,
             )
-            if (
-                indexer_cp_off is None
-                and self.index_cache_dtype == M3_V4G_INDEX_DTYPE
-            ):
+            if indexer_cp_off is None and self.index_cache_dtype == M3_V4G_INDEX_DTYPE:
                 from aiter.jit.utils.chip_info import get_gfx
 
                 indexer_cp_off = indexer_cp_fp4_index_unsupported_reason(get_gfx())

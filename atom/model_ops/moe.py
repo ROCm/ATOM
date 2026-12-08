@@ -17,7 +17,25 @@ from aiter.dist.parallel_state import get_dp_group, get_pcp_group, get_tp_group
 from aiter.fused_moe import fused_moe
 from aiter.jit.utils.chip_info import get_gfx
 from aiter.jit.utils.torch_guard import torch_compile_guard
+
+# the gfx1250 fused router GEMM + top-k, and the router-written MX rows
+from aiter.ops.flydsl.grouped_moe_gfx1250 import (
+    moe_route_group_counts as _moe_route_group_counts,
+)
+from aiter.ops.flydsl.grouped_moe_gfx1250 import (
+    moe_router_quant_rows as _moe_router_quant_rows,
+)
+from aiter.ops.flydsl.grouped_moe_gfx1250 import (
+    router_quant_rows_buffers as _router_quant_rows_buffers,
+)
 from aiter.ops.flydsl.moe_common import GateMode
+from aiter.ops.flydsl.moe_front_gfx1250 import (
+    flydsl_moe_router_topk as _flydsl_moe_router_topk,
+)
+from aiter.ops.flydsl.moe_front_gfx1250 import (
+    router_group_counts_shape as _router_group_counts_shape,
+)
+from aiter.ops.flydsl.moe_front_gfx1250 import router_split_k as _router_split_k
 from aiter.ops.shuffle import (
     interleave_gate_up_rows,
     moe_shuffle_scale,
@@ -25,33 +43,6 @@ from aiter.ops.shuffle import (
 )
 from aiter.ops.topk import _FLYDSL_HERD_MAX_M, _FLYDSL_HERD_MIN_M, _FLYDSL_USE_HERD
 from aiter.tuned_gemm import tgemm
-
-try:  # aiter with the gfx1250 fused router GEMM + top-k
-    from aiter.ops.flydsl.grouped_moe_gfx1250 import (
-        moe_route_group_counts as _moe_route_group_counts,
-    )
-    from aiter.ops.flydsl.moe_front_gfx1250 import (
-        flydsl_moe_router_topk as _flydsl_moe_router_topk,
-    )
-    from aiter.ops.flydsl.moe_front_gfx1250 import (
-        router_group_counts_shape as _router_group_counts_shape,
-    )
-    from aiter.ops.flydsl.moe_front_gfx1250 import router_split_k as _router_split_k
-except ImportError:  # pragma: no cover - older aiter: the gate stays separate
-    _flydsl_moe_router_topk = None
-    _router_split_k = None
-    _moe_route_group_counts = None
-    _router_group_counts_shape = None
-try:  # aiter whose decode GEMM1 gathers the router's token-major MX rows
-    from aiter.ops.flydsl.grouped_moe_gfx1250 import (
-        moe_router_quant_rows as _moe_router_quant_rows,
-    )
-    from aiter.ops.flydsl.grouped_moe_gfx1250 import (
-        router_quant_rows_buffers as _router_quant_rows_buffers,
-    )
-except ImportError:  # pragma: no cover - older aiter: the A1 launch quantizes
-    _moe_router_quant_rows = None
-    _router_quant_rows_buffers = None
 from torch import nn
 from transformers import PretrainedConfig
 
@@ -5846,8 +5837,6 @@ class FusedMoE(torch.nn.Module):
         `forward_impl_graph`), so the fused router's top-k stands in for
         `select_experts` there. The SP mega MoE and the kernel's own shape gate
         (`router_split_k`) are asked per call."""
-        if _flydsl_moe_router_topk is None:
-            return False
         method = self.quant_method
         return (
             isinstance(method, Mxfp4MoEMethod)
@@ -5919,11 +5908,7 @@ class FusedMoE(torch.nn.Module):
         # experts run gathered or EP-dispatched rows (`forward_impl_graph`).
         local_experts = get_dp_group().world_size == 1
         quant_rows = None
-        if (
-            local_experts
-            and envs.ATOM_MINIMAX_M3_MOE_ROUTER_QUANT
-            and _router_quant_rows_buffers is not None
-        ):
+        if local_experts and envs.ATOM_MINIMAX_M3_MOE_ROUTER_QUANT:
             quant_rows = _router_quant_rows_buffers(
                 rows, k, hidden_states.device, topk=self.top_k
             )

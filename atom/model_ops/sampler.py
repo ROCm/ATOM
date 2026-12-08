@@ -96,6 +96,14 @@ class Sampler(nn.Module):
         # lossless sampling arms.
         self.keep_top_k_ties = False
         self._tie_k = None
+        # ATOM_SAMPLER_SPLIT_V: the largest row count the split-vocabulary
+        # sampler takes (-1 = off). Read once, at construction.
+        from atom.utils import envs
+
+        self._split_v_max_rows = (
+            envs.ATOM_SAMPLER_SPLIT_V_MAX_ROWS if envs.ATOM_SAMPLER_SPLIT_V else -1
+        )
+        self._split_v_max_reqs = envs.ATOM_SAMPLER_SPLIT_V_MAX_REQS
 
     def keep_ties(self, per_row_k: torch.Tensor) -> None:
         """Keep a tie group at the top-k cut whole, as every aiter path but
@@ -109,15 +117,6 @@ class Sampler(nn.Module):
         draw allocates."""
         self.keep_top_k_ties = True
         self._tie_k = per_row_k
-
-        # ATOM_SAMPLER_SPLIT_V: the largest row count the split-vocabulary
-        # sampler takes (-1 = off). Read once, at construction.
-        from atom.utils import envs
-
-        self._split_v_max_rows = (
-            envs.ATOM_SAMPLER_SPLIT_V_MAX_ROWS if envs.ATOM_SAMPLER_SPLIT_V else -1
-        )
-        self._split_v_max_reqs = envs.ATOM_SAMPLER_SPLIT_V_MAX_REQS
 
     def sample_verification_tokens(
         self,

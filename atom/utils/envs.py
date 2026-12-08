@@ -1046,9 +1046,7 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # the LM head, exchanging (max, id) per position instead of all-gathering the
     # [B * T, V] logits, where `_sharded_markov_sample` allows it. Same ids.
     # Default on; "0" keeps the all-gathered path.
-    "ATOM_DSPARK_SHARDED_MARKOV": lambda: _flag_env(
-        "ATOM_DSPARK_SHARDED_MARKOV", "1"
-    ),
+    "ATOM_DSPARK_SHARDED_MARKOV": lambda: _flag_env("ATOM_DSPARK_SHARDED_MARKOV", "1"),
     "ATOM_SAMPLER_SPLIT_V_MAX_ROWS": lambda: int(
         os.getenv("ATOM_SAMPLER_SPLIT_V_MAX_ROWS", "256")
     ),
@@ -2159,9 +2157,7 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # Seconds a KV aggregation may wait on a worker before the manager logs it
     # and dumps the missing workers' and its own thread stacks (once per
     # aggregation). Lower it to catch shorter pipeline stalls.
-    "ATOM_KV_AGG_STALL_S": lambda: _positive_float_env(
-        "ATOM_KV_AGG_STALL_S", "10"
-    ),
+    "ATOM_KV_AGG_STALL_S": lambda: _positive_float_env("ATOM_KV_AGG_STALL_S", "10"),
     # lmcache_mp sends tier lookups for the head of the waiting queue ahead of
     # admission; this is how many waiting requests per scheduling pass.
     "OFFLOAD_ASYNC_LOOKUP_DEPTH": lambda: _nonnegative_int_env(

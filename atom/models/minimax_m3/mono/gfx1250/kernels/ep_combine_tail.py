@@ -55,7 +55,9 @@ from flydsl.expr.typing import Vector as Vec
 from atom.mono.device.ops import traced
 
 BLOCK = 256  # lanes a workgroup
-MAX_BLOCKS = 512  # grid cap: every workgroup polls the barrier and takes one arrival atomic
+MAX_BLOCKS = (
+    512  # grid cap: every workgroup polls the barrier and takes one arrival atomic
+)
 #: gfx12 CPol SCOPE field (bits [4:3]) = system: the load is served coherently with the peers' writes.
 SCOPE_SYS = 3 << 3
 PACK = 16  # bytes a lane: 8 bf16
@@ -78,11 +80,23 @@ def _f2bf2(lo, hi):
 
 @traced  # its ``if`` over lane / workgroup ids must lower to scf.if as in a kernel body
 def _arrive_and_wait(
-    *, window, rs_flag, addr_count, n_blocks, my_lsa_rank, tid, bid, rank, npes, off_xdb, max_polls
+    *,
+    window,
+    rs_flag,
+    addr_count,
+    n_blocks,
+    my_lsa_rank,
+    tid,
+    bid,
+    rank,
+    npes,
+    off_xdb,
+    max_polls,
 ):
     """This call's phase (the last workgroup to arrive advances the phase word and re-arms the launch counter),
     then the cross-device barrier: workgroup 0 pushes the phase to every peer, every workgroup waits until each
-    peer's slot holds it. The sync kernel's protocol; both launches (plain and with the norm) run exactly this."""
+    peer's slot holds it. The sync kernel's protocol; both launches (plain and with the norm) run exactly this.
+    """
     phase = fx.Int64(buffer_load(rs_flag, 0, vec_width=1, dtype=T.i64))
     comm_ops.waitcnt_all()  # every lane's read of the phase has landed before the arrival below
     workgroup_barrier()
@@ -93,12 +107,16 @@ def _arrive_and_wait(
             comm_ops.store_i32_global_agent_release(addr_count, fx.Int32(0))
 
     # ---- the cross-device barrier (the sync kernel's protocol) ----
-    if bid == 0:  # noqa: SIM102 -- two nested scf.if, as the launch has always emitted them
+    if bid == 0:  # noqa: SIM102  # FlyDSL traces each `if` as its own scf.if
         if tid < npes:
-            xdb_remote = fx.Int64(window.lsa_ptr(tid, off_xdb)) + fx.Int64(rank) * fx.Int64(8)
+            xdb_remote = fx.Int64(window.lsa_ptr(tid, off_xdb)) + fx.Int64(
+                rank
+            ) * fx.Int64(8)
             comm_ops.store_i64_global_system(xdb_remote, phase)
     if tid < npes:
-        xdb_peer_slot = fx.Int64(window.lsa_ptr(my_lsa_rank, off_xdb)) + fx.Int64(tid) * fx.Int64(8)
+        xdb_peer_slot = fx.Int64(window.lsa_ptr(my_lsa_rank, off_xdb)) + fx.Int64(
+            tid
+        ) * fx.Int64(8)
         comm_ops.spin_until_ge_i64(xdb_peer_slot, phase, max_iters=max_polls)
     workgroup_barrier()
 
@@ -106,7 +124,10 @@ def _arrive_and_wait(
 def _pair_sum(vals):
     """Sum in a pair tree, in list order (traced: plain Python, outside the kernel body's control flow)."""
     while len(vals) > 1:
-        vals = [vals[i] + vals[i + 1] if i + 1 < len(vals) else vals[i] for i in range(0, len(vals), 2)]
+        vals = [
+            vals[i] + vals[i + 1] if i + 1 < len(vals) else vals[i]
+            for i in range(0, len(vals), 2)
+        ]
     return vals[0]
 
 
@@ -114,7 +135,9 @@ def _check_geometry(hidden, slot_stride, npes, max_tokens, topk):
     if hidden * 2 % PACK:
         raise ValueError(f"hidden {hidden} is not a multiple of {PACK // 2}")
     if slot_stride % PACK or slot_stride < hidden * 2:
-        raise ValueError(f"slot stride {slot_stride} B does not hold a {hidden}-wide bf16 row at 16 B alignment")
+        raise ValueError(
+            f"slot stride {slot_stride} B does not hold a {hidden}-wide bf16 row at 16 B alignment"
+        )
     if npes > WAVE:
         raise ValueError(f"{npes} peers > one wave of barrier lanes")
     comb_bytes = max_tokens * topk * slot_stride
@@ -163,7 +186,9 @@ def make_ep_combine_tail(
         bid = fx.Int32(fx.block_idx.x)
         window = cco.Window(arena)
         rs_flag = create_buffer_resource_from_addr(addr_flag, num_records_bytes=8)
-        rs_comb = create_buffer_resource_from_addr(addr_comb, num_records_bytes=comb_bytes)
+        rs_comb = create_buffer_resource_from_addr(
+            addr_comb, num_records_bytes=comb_bytes
+        )
         rs_out = create_buffer_resource_from_addr(addr_out, num_records_bytes=out_bytes)
         rs_add = create_buffer_resource_from_addr(addr_add, num_records_bytes=out_bytes)
 
@@ -183,8 +208,18 @@ def make_ep_combine_tail(
             acc_lo = [fx.Float32(0.0) for _ in range_constexpr(4)]
             acc_hi = [fx.Float32(0.0) for _ in range_constexpr(4)]
             for k in range_constexpr(topk):
-                off_w = (t * fx.Int32(topk) + fx.Int32(k)) * fx.Int32(slot_stride // 4) + p * fx.Int32(PACK // 4)
-                v = Vec(buffer_load(rs_comb, off_w, vec_width=4, dtype=T.i32, cache_modifier=SCOPE_SYS))
+                off_w = (t * fx.Int32(topk) + fx.Int32(k)) * fx.Int32(
+                    slot_stride // 4
+                ) + p * fx.Int32(PACK // 4)
+                v = Vec(
+                    buffer_load(
+                        rs_comb,
+                        off_w,
+                        vec_width=4,
+                        dtype=T.i32,
+                        cache_modifier=SCOPE_SYS,
+                    )
+                )
                 for c in range_constexpr(4):
                     w = fx.Int32(v[c])
                     acc_lo[c] = acc_lo[c] + _bf_lo(w)
@@ -218,7 +253,16 @@ def make_ep_combine_tail(
         stream=fx.Stream(None),  # noqa: B008
     ):
         ep_combine_tail(
-            arena, addr_flag, addr_count, addr_comb, addr_out, addr_add, n_tok, n_blocks, my_lsa_rank, f32_scale
+            arena,
+            addr_flag,
+            addr_count,
+            addr_comb,
+            addr_out,
+            addr_add,
+            n_tok,
+            n_blocks,
+            my_lsa_rank,
+            f32_scale,
         ).launch(
             grid=(n_blocks, 1, 1),
             block=[BLOCK, 1, 1],
@@ -261,7 +305,9 @@ def make_ep_combine_tail_norm(
 
     comb_bytes, out_bytes = _check_geometry(hidden, slot_stride, npes, max_tokens, topk)
     if hidden % 32:
-        raise ValueError(f"hidden {hidden} is not a multiple of the 32-wide MXFP8 group")
+        raise ValueError(
+            f"hidden {hidden} is not a multiple of the 32-wide MXFP8 group"
+        )
     packs_per_tok = hidden * 2 // PACK
     ppl = (packs_per_tok + BLOCK - 1) // BLOCK  # packs a lane
     full = packs_per_tok % BLOCK == 0
@@ -294,16 +340,24 @@ def make_ep_combine_tail_norm(
         bid = fx.Int32(fx.block_idx.x)
         lane = tid % fx.Int32(WAVE)
         wave = tid // fx.Int32(WAVE)
-        rs_comb = create_buffer_resource_from_addr(addr_comb, num_records_bytes=comb_bytes)
+        rs_comb = create_buffer_resource_from_addr(
+            addr_comb, num_records_bytes=comb_bytes
+        )
         rs_add = create_buffer_resource_from_addr(addr_add, num_records_bytes=out_bytes)
         rs_res = create_buffer_resource_from_addr(addr_res, num_records_bytes=out_bytes)
-        rs_res_out = create_buffer_resource_from_addr(addr_res_out, num_records_bytes=out_bytes)
+        rs_res_out = create_buffer_resource_from_addr(
+            addr_res_out, num_records_bytes=out_bytes
+        )
         rs_w = create_buffer_resource_from_addr(addr_w, num_records_bytes=hidden * 2)
         rs_q = create_buffer_resource_from_addr(addr_q, num_records_bytes=q_bytes)
         rs_qs = create_buffer_resource_from_addr(addr_qs, num_records_bytes=qs_bytes)
         base_ptr = fx.SharedAllocator(static=True).allocate(nwaves * 4)._ptr
         red = fx.recast_iter(
-            fx.PointerType.get(elem_ty=fx.Float32.ir_type, address_space=fx.AddressSpace.Shared, alignment=4),
+            fx.PointerType.get(
+                elem_ty=fx.Float32.ir_type,
+                address_space=fx.AddressSpace.Shared,
+                alignment=4,
+            ),
             base_ptr,
         )
 
@@ -317,9 +371,14 @@ def make_ep_combine_tail_norm(
 
         # the lane's packs of a row: p = tid + j * BLOCK; a 32-wide MXFP8 group is 4 consecutive lanes
         packs = [tid + fx.Int32(j * BLOCK) for j in range_constexpr(ppl)]
-        live = [None if const_expr(full) else (p < fx.Int32(packs_per_tok)) for p in packs]
+        live = [
+            None if const_expr(full) else (p < fx.Int32(packs_per_tok)) for p in packs
+        ]
         # the Gemma weight of the lane's columns, once
-        wt = [Vec(buffer_load(rs_w, p * fx.Int32(PACK // 4), vec_width=4, dtype=T.i32)) for p in packs]
+        wt = [
+            Vec(buffer_load(rs_w, p * fx.Int32(PACK // 4), vec_width=4, dtype=T.i32))
+            for p in packs
+        ]
 
         t = bid
         while t < n_tok:
@@ -330,8 +389,18 @@ def make_ep_combine_tail_norm(
                 acc_lo = [fx.Float32(0.0) for _ in range_constexpr(4)]
                 acc_hi = [fx.Float32(0.0) for _ in range_constexpr(4)]
                 for k in range_constexpr(topk):
-                    off_w = (t * fx.Int32(topk) + fx.Int32(k)) * fx.Int32(slot_stride // 4) + p * fx.Int32(PACK // 4)
-                    v = Vec(buffer_load(rs_comb, off_w, vec_width=4, dtype=T.i32, cache_modifier=SCOPE_SYS))
+                    off_w = (t * fx.Int32(topk) + fx.Int32(k)) * fx.Int32(
+                        slot_stride // 4
+                    ) + p * fx.Int32(PACK // 4)
+                    v = Vec(
+                        buffer_load(
+                            rs_comb,
+                            off_w,
+                            vec_width=4,
+                            dtype=T.i32,
+                            cache_modifier=SCOPE_SYS,
+                        )
+                    )
                     for c in range_constexpr(4):
                         w_ = fx.Int32(v[c])
                         acc_lo[c] = acc_lo[c] + _bf_lo(w_)
@@ -358,7 +427,9 @@ def make_ep_combine_tail_norm(
                 for i in range_constexpr(8):
                     sq = sq + sj[i] * sj[i]
                 s.append(sj)
-                buffer_store(Vec.from_elements(ro, fx.Int32).ir_value(), rs_res_out, off_o)
+                buffer_store(
+                    Vec.from_elements(ro, fx.Int32).ir_value(), rs_res_out, off_o
+                )
             for d_ in range_constexpr(5):
                 sq = sq + sq.shuffle_xor(fx.Int32(1 << d_), fx.Int32(WAVE))
             if lane == 0:
@@ -382,16 +453,26 @@ def make_ep_combine_tail_norm(
                 amax = _fmax(amax, amax.shuffle_xor(fx.Int32(1), fx.Int32(WAVE)))
                 amax = _fmax(amax, amax.shuffle_xor(fx.Int32(2), fx.Int32(WAVE)))
                 code, recip = _mx_code(amax)
-                q = Vec.from_elements([_fp8x4(yb[0:4], recip), _fp8x4(yb[4:8], recip)], fx.Int32)
+                q = Vec.from_elements(
+                    [_fp8x4(yb[0:4], recip), _fp8x4(yb[4:8], recip)], fx.Int32
+                )
                 q_off = t * fx.Int32(hidden) + p * fx.Int32(8)  # bytes
                 qs_off = t * fx.Int32(hidden // 32) + p // fx.Int32(4)
                 mask = (lane % fx.Int32(4)) == fx.Int32(0)
                 if const_expr(not full):
                     mask = mask & live[j]
-                    buffer_store(q.ir_value(), rs_q, q_off, mask=live[j], offset_is_bytes=True)
+                    buffer_store(
+                        q.ir_value(), rs_q, q_off, mask=live[j], offset_is_bytes=True
+                    )
                 else:
                     buffer_store(q.ir_value(), rs_q, q_off, offset_is_bytes=True)
-                buffer_store(code.to(fx.Int8).ir_value(), rs_qs, qs_off, mask=mask, offset_is_bytes=True)
+                buffer_store(
+                    code.to(fx.Int8).ir_value(),
+                    rs_qs,
+                    qs_off,
+                    mask=mask,
+                    offset_is_bytes=True,
+                )
             t = t + n_blocks
 
     @flyc.jit

@@ -66,8 +66,8 @@ from contextlib import nullcontext
 
 import torch
 
-from atom.kv_transfer.offload._offload_common import tier_cache_salt
 from atom.kv_transfer.offload import config as offcfg
+from atom.kv_transfer.offload._offload_common import tier_cache_salt
 from atom.kv_transfer.offload.metadata import (
     LMCacheReqMeta,
     PrehashedSave,
@@ -234,9 +234,12 @@ class PrehashedSaveSchedulerMixin:
             self._extend_prehash_chain(chain, tokens, n_chunks)
             self._perf_bump("prehash_us", int((time.perf_counter() - t0) * 1e6))
             self._perf_bump("prehash_chunks", n_chunks)
-        if not self._prehash_verified and n_chunks > 0:
-            if not self._verify_prehash_chain(tokens, chain, n_chunks):
-                return None
+        if (
+            not self._prehash_verified
+            and n_chunks > 0
+            and not self._verify_prehash_chain(tokens, chain, n_chunks)
+        ):
+            return None
         return chain
 
     def _extend_prehash_chain(self, chain: list[int], tokens, n_chunks: int) -> None:
@@ -434,7 +437,7 @@ class PrehashedSaveSchedulerMixin:
     def _detached_lookup_job(self, hashes: list[int], sid: str, ref) -> None:
         try:
             hit = self._lookup_rpc(hashes, sid)
-        except Exception:  # noqa: BLE001  # a lost answer only costs recency
+        except Exception:  # a lost answer only costs recency
             logger.warning("LMCache detached lookup %s failed", sid, exc_info=True)
             hit = None
         self._detached_answers.put((sid, ref, hit))
@@ -482,7 +485,7 @@ class PrehashedSaveSchedulerMixin:
         if saved % chunk == 0 and aligned % chunk == 0:
             try:
                 chain = self._prefix_chunk_hashes(seq, aligned // chunk)
-            except Exception:  # noqa: BLE001  # the token path still works
+            except Exception:  # the token path still works
                 logger.warning(
                     "LMCache prehashed save of %s fell back to tokens",
                     seq.id,
@@ -670,7 +673,7 @@ class PrehashedSaveWorkerMixin:
                 for memory_obj in memory_objs:
                     try:
                         memory_obj.ref_count_down()
-                    except Exception:  # noqa: BLE001  # best-effort cleanup
+                    except Exception:  # noqa: BLE001, S110  # best-effort cleanup
                         pass
                 raise
             storage_manager.batched_put(

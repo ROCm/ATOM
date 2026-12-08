@@ -77,20 +77,30 @@ def launch_ep_combine_tail(a) -> torch.Tensor | None:
         return _decline(f"addend shape {tuple(add.shape)} != ({n}, {hidden})")
     if int(a.world_size) > WAVE:
         return _decline(f"{a.world_size} peers > {WAVE}")
-    if hidden * 2 % PACK or int(a.slot_stride) % PACK or int(a.slot_stride) < hidden * 2:
+    if (
+        hidden * 2 % PACK
+        or int(a.slot_stride) % PACK
+        or int(a.slot_stride) < hidden * 2
+    ):
         return _decline(f"slot stride {a.slot_stride} / hidden {hidden}")
     if n > TAIL_MAX_TOKENS:
-        return _decline(f"more than {TAIL_MAX_TOKENS} tokens a rank (prefill / warm-up batches)")
+        return _decline(
+            f"more than {TAIL_MAX_TOKENS} tokens a rank (prefill / warm-up batches)"
+        )
     # the bound the kernel's buffer resources are sized to: the decode bound, or the arena if smaller
     bound = min(TAIL_MAX_TOKENS, int(a.max_tokens))
     # pointer guards: the host's view of every region the launch touches
     if not 0 <= n <= bound:
         raise ValueError(f"EP combine tail: {n} tokens outside [0, {bound}]")
     if int(a.comb_inp_nbytes) < bound * int(a.topk) * int(a.slot_stride):
-        raise ValueError("EP combine tail: comb_inp region smaller than bound * topk slots")
+        raise ValueError(
+            "EP combine tail: comb_inp region smaller than bound * topk slots"
+        )
     flag = a.phase_flag
     if flag.dtype != torch.int64 or flag.numel() != 1 or flag.device != add.device:
-        raise ValueError("EP combine tail: the phase word must be one int64 on the addend's device")
+        raise ValueError(
+            "EP combine tail: the phase word must be one int64 on the addend's device"
+        )
     if not int(a.arena) or not int(a.comb_inp):
         raise ValueError("EP combine tail: null arena / comb_inp")
 
@@ -186,7 +196,8 @@ _PENDING: dict[int, _Call] = {}
 @contextlib.contextmanager
 def defer_to_next_norm():
     """Record this scope's combine-tail calls for the next layer's input norm instead of launching them. The
-    caller guarantees that norm is the output's first reader (no hook, not the last layer)."""
+    caller guarantees that norm is the output's first reader (no hook, not the last layer).
+    """
     if _PENDING:
         raise RuntimeError(
             f"EP combine tail: {len(_PENDING)} deferred call(s) of an earlier MoE layer were never taken by "
@@ -213,7 +224,8 @@ def ep_tail_input_norm(
     """The next layer's input norm on a deferred combine output ``hidden``: one launch of the combine tail with
     ``residual_out = hidden + residual``, its Gemma RMSNorm (``weight``, ``eps``) and group-32 MXFP8. Returns
     (E4M3 [n, H], E8M0 [n, H / 32], residual_out bf16 [n, H]), or None when ``hidden`` is not deferred (the
-    caller's norm runs; a deferred one it cannot serve has then been written plainly)."""
+    caller's norm runs; a deferred one it cannot serve has then been written plainly).
+    """
     call = _PENDING.get(hidden.data_ptr())
     if call is None:
         if _PENDING:
@@ -233,7 +245,9 @@ def ep_tail_input_norm(
         or tuple(weight.shape) != (h,)
         or not weight.is_contiguous()
     ):
-        _decline("norm operands (residual / weight) of another shape or dtype: the plain tail runs")
+        _decline(
+            "norm operands (residual / weight) of another shape or dtype: the plain tail runs"
+        )
         materialize(hidden)
         return None
     del _PENDING[hidden.data_ptr()]
@@ -245,19 +259,25 @@ def ep_tail_input_norm(
     return q, qs, res_out
 
 
-def _norm_launch(call: _Call, residual, weight, eps, q, qs, res_out, *, barrier: bool = True) -> None:
+def _norm_launch(
+    call: _Call, residual, weight, eps, q, qs, res_out, *, barrier: bool = True
+) -> None:
     from .kernels.ep_combine_tail import MAX_BLOCKS, make_ep_combine_tail_norm
 
     key = call.key("norm", barrier)
     run = _RUNS.get(key)
     if run is None:
-        run = _RUNS[key] = make_ep_combine_tail_norm(**call.build_kwargs(), barrier=barrier)
+        run = _RUNS[key] = make_ep_combine_tail_norm(
+            **call.build_kwargs(), barrier=barrier
+        )
 
     import flydsl.expr as fx
     from aiter.ops.flydsl.kernels.tensor_shim import _run_compiled
 
     a, n = call.args, call.n
-    blocks = min(MAX_BLOCKS, max(1, n))  # a workgroup a row; one at 0 rows (the barrier still runs)
+    blocks = min(
+        MAX_BLOCKS, max(1, n)
+    )  # a workgroup a row; one at 0 rows (the barrier still runs)
     if a.before is not None:
         a.before()
     _run_compiled(

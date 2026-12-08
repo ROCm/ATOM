@@ -15,6 +15,7 @@ parked mid-prefill for a CPU load is counted again when it resumes, which inflat
 The LMCache share is the tokens loaded from the CPU tier during profiling (atom:lmcache_loaded_tokens) over those
 requests' prompt tokens.
 """
+
 from __future__ import annotations
 
 import json
@@ -22,8 +23,14 @@ import os
 import sys
 from pathlib import Path
 
-sys.path.insert(0, os.environ.get("ATOMESH_SCRIPTS", str(Path(__file__).resolve().parents[2] / ".github/scripts/atomesh")))
-import interactivity as infx  # noqa: E402
+sys.path.insert(
+    0,
+    os.environ.get(
+        "ATOMESH_SCRIPTS",
+        str(Path(__file__).resolve().parents[2] / ".github/scripts/atomesh"),
+    ),
+)
+import interactivity as infx
 
 TP = int(os.environ.get("TP", "4"))
 
@@ -35,14 +42,20 @@ def counter(metrics: dict, phase: str, name: str) -> float:
 
 def prefix_hit(d: Path, agg: dict) -> str:
     stat = lambda name: (agg.get(name) or {}).get("avg")
-    hit, cached, theo = stat("overall_usage_prompt_cache_read_pct"), stat("total_usage_prompt_cache_read_tokens"), stat("theoretical_prefix_cache_hit")
+    hit, cached, theo = (
+        stat("overall_usage_prompt_cache_read_pct"),
+        stat("total_usage_prompt_cache_read_tokens"),
+        stat("theoretical_prefix_cache_hit"),
+    )
     if not hit:
         return "n/a"
     parts = []
     f = d / "server_metrics_export.json"
     if f.exists() and cached:
         s = json.loads(f.read_text())
-        loaded = counter(s, "metrics", "atom:lmcache_loaded_tokens") - counter(s, "warmup_metrics", "atom:lmcache_loaded_tokens")
+        loaded = counter(s, "metrics", "atom:lmcache_loaded_tokens") - counter(
+            s, "warmup_metrics", "atom:lmcache_loaded_tokens"
+        )
         if loaded > 0:
             parts.append(f"LMCache {100 * loaded / (cached * 100 / hit):.1f}%")
     if theo is not None:
@@ -53,7 +66,14 @@ def prefix_hit(d: Path, agg: dict) -> str:
 def concurrency(agg: dict) -> int | None:
     cfg = agg.get("input_config") or {}
     c = (cfg.get("loadgen") or {}).get("concurrency") or cfg.get("concurrency")
-    return c or next((p.get("concurrency") for p in cfg.get("phases") or [] if p.get("kind") == "profiling"), None)
+    return c or next(
+        (
+            p.get("concurrency")
+            for p in cfg.get("phases") or []
+            if p.get("kind") == "profiling"
+        ),
+        None,
+    )
 
 
 for arg in sys.argv[1:]:

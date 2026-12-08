@@ -40,7 +40,9 @@ import torch
 logger = logging.getLogger("atom")
 
 _SRC = os.path.join(os.path.dirname(__file__), "kernels", "dspark_tail_gfx1250.hip")
-_SRC_WIDE = os.path.join(os.path.dirname(__file__), "kernels", "lm_head_wide_gfx1250.hip")
+_SRC_WIDE = os.path.join(
+    os.path.dirname(__file__), "kernels", "lm_head_wide_gfx1250.hip"
+)
 MT = 8
 KMAX = 6144
 KB = 128
@@ -69,7 +71,9 @@ _ncta: dict = {}
 def _opus_include() -> "str | None":
     import aiter
 
-    inc = os.path.join(os.path.dirname(os.path.dirname(aiter.__file__)), "csrc", "include")
+    inc = os.path.join(
+        os.path.dirname(os.path.dirname(aiter.__file__)), "csrc", "include"
+    )
     return inc if os.path.isfile(os.path.join(inc, "opus", "opus.hpp")) else None
 
 
@@ -87,11 +91,23 @@ def _build(src_path: str, cache_name: str, prefix: str, entry: str):
     with open(os.path.join(cache, ".lock"), "w") as lk:
         fcntl.flock(lk, fcntl.LOCK_EX)
         if not os.path.exists(so):
-            hipcc = os.path.join(os.environ.get("ROCM_PATH", "/opt/rocm"), "bin", "hipcc")
+            hipcc = os.path.join(
+                os.environ.get("ROCM_PATH", "/opt/rocm"), "bin", "hipcc"
+            )
             fd, tmp = tempfile.mkstemp(suffix=".so", dir=cache)
             os.close(fd)
-            cmd = [hipcc, "-O3", "--offload-arch=gfx1250", "-std=c++17", "-fPIC", "-shared", f"-I{inc}", src_path,
-                   "-o", tmp]
+            cmd = [
+                hipcc,
+                "-O3",
+                "--offload-arch=gfx1250",
+                "-std=c++17",
+                "-fPIC",
+                "-shared",
+                f"-I{inc}",
+                src_path,
+                "-o",
+                tmp,
+            ]
             r = subprocess.run(cmd, capture_output=True, text=True, check=False)
             if r.returncode:
                 os.unlink(tmp)
@@ -114,7 +130,9 @@ def _load():
         _lib = _build(_SRC, "dspark_tail", "tail", "tail_l_launch")
     except Exception as e:  # noqa: BLE001
         _lib_failed = True
-        logger.warning(f"LM head stream: launcher unavailable ({e}); the LM head keeps tgemm.mm")
+        logger.warning(
+            f"LM head stream: launcher unavailable ({e}); the LM head keeps tgemm.mm"
+        )
     return _lib
 
 
@@ -127,7 +145,9 @@ def _load_wide():
         _lib_wide = _build(_SRC_WIDE, "lm_head_wide", "wide", "lm_head_wide_launch")
     except Exception as e:  # noqa: BLE001
         _lib_wide_failed = True
-        logger.warning(f"LM head wide: launcher unavailable ({e}); the LM head keeps tgemm.mm")
+        logger.warning(
+            f"LM head wide: launcher unavailable ({e}); the LM head keeps tgemm.mm"
+        )
     return _lib_wide
 
 
@@ -184,7 +204,9 @@ def _cus(dev) -> "int | None":
     n = _ncta.get(dev.index)
     if n is None:
         p = torch.cuda.get_device_properties(dev)
-        n = _ncta[dev.index] = p.multi_processor_count if "gfx1250" in p.gcnArchName else 0
+        n = _ncta[dev.index] = (
+            p.multi_processor_count if "gfx1250" in p.gcnArchName else 0
+        )
     return n or None
 
 
@@ -202,12 +224,24 @@ def mm(x: torch.Tensor, w: torch.Tensor, bias=None) -> "torch.Tensor | None":
     m, k = x.shape
     n = w.shape[0]
     out = torch.empty(m, n, dtype=torch.bfloat16, device=x.device)
-    rc = _lib.tail_l_launch(x.data_ptr(), m, x.stride(0), w.data_ptr(), n, k, out.data_ptr(), out.stride(0), ncta,
-                            ctypes.c_void_p(torch.cuda.current_stream(x.device).cuda_stream))
+    rc = _lib.tail_l_launch(
+        x.data_ptr(),
+        m,
+        x.stride(0),
+        w.data_ptr(),
+        n,
+        k,
+        out.data_ptr(),
+        out.stride(0),
+        ncta,
+        ctypes.c_void_p(torch.cuda.current_stream(x.device).cuda_stream),
+    )
     if rc in (-1, -2):  # the shape check refused before any launch
         return None
     if rc != 0:
-        raise RuntimeError(f"LM head stream launch failed ({rc}) after its checks passed")
+        raise RuntimeError(
+            f"LM head stream launch failed ({rc}) after its checks passed"
+        )
     LMH_STATS["lmh_stream"] += 1
     return out
 
@@ -219,8 +253,18 @@ def _mm_wide(x: torch.Tensor, w: torch.Tensor) -> "torch.Tensor | None":
     m, k = x.shape
     n = w.shape[0]
     out = torch.empty(m, n, dtype=torch.bfloat16, device=x.device)
-    rc = _lib_wide.lm_head_wide_launch(x.data_ptr(), m, x.stride(0), w.data_ptr(), n, k, out.data_ptr(),
-                                       out.stride(0), ncta, ctypes.c_void_p(torch.cuda.current_stream(x.device).cuda_stream))
+    rc = _lib_wide.lm_head_wide_launch(
+        x.data_ptr(),
+        m,
+        x.stride(0),
+        w.data_ptr(),
+        n,
+        k,
+        out.data_ptr(),
+        out.stride(0),
+        ncta,
+        ctypes.c_void_p(torch.cuda.current_stream(x.device).cuda_stream),
+    )
     if rc == -1:  # the shape check refused before any launch
         return None
     if rc != 0:

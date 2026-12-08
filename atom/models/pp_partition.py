@@ -250,9 +250,11 @@ def minimax_m3_stage_kv_costs(config: Any) -> tuple[list[int], int] | None:
         "nvfp4" if kv_dtype == "fp8" and envs.ATOM_M3_SPARSE_KV_NVFP4 else kv_dtype
     )
     layers = [
-        heads * kv_bytes(head_dim, sparse_kv_dtype) + index_bytes
-        if i in sparse
-        else heads * kv_bytes(head_dim, kv_dtype)
+        (
+            heads * kv_bytes(head_dim, sparse_kv_dtype) + index_bytes
+            if i in sparse
+            else heads * kv_bytes(head_dim, kv_dtype)
+        )
         for i in range(int(text.num_hidden_layers))
     ]
     draft = 0

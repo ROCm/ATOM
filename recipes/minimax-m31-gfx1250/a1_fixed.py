@@ -10,7 +10,18 @@ Per phase (JSON list in --phases):
      tokens, streamed with max_tokens=pf_osl: TTFT and every chunk gap (the request's own bs1 decode right after its
      prefill, i.e. the AgentX C4 per-request pattern); then one more inside a profiler window when pf_profile.
 usage: python3 a1_fixed.py --phases '[...]' --summary out.json [--server-log log]"""
-import argparse, http.client, json, os, random, statistics, sys, threading, time, urllib.parse, urllib.request
+
+import argparse
+import http.client
+import itertools
+import json
+import os
+import random
+import statistics
+import threading
+import time
+import urllib.parse
+import urllib.request
 
 LO, HI, BLOCK = 1000, 150000, 128
 
@@ -39,24 +50,43 @@ def main():
 
     def post(path, body=None, timeout=3600):
         data = json.dumps(body).encode() if body is not None else b""
-        req = urllib.request.Request(a.url + path, data=data, method="POST", headers={"Content-Type": "application/json"})
+        req = urllib.request.Request(
+            a.url + path,
+            data=data,
+            method="POST",
+            headers={"Content-Type": "application/json"},
+        )
         with urllib.request.urlopen(req, timeout=timeout) as r:
             raw = r.read()
         return json.loads(raw) if raw.strip() else {}
 
     def payload(prompt, mt, stream):
-        return {"model": a.model, "prompt": prompt, "max_tokens": mt, "temperature": a.temperature, "ignore_eos": True,
-                "stream": stream}
+        return {
+            "model": a.model,
+            "prompt": prompt,
+            "max_tokens": mt,
+            "temperature": a.temperature,
+            "ignore_eos": True,
+            "stream": stream,
+        }
 
     def log_pos():
-        return os.path.getsize(a.server_log) if a.server_log and os.path.exists(a.server_log) else 0
+        return (
+            os.path.getsize(a.server_log)
+            if a.server_log and os.path.exists(a.server_log)
+            else 0
+        )
 
     def scheduled(since):
         if not a.server_log or not os.path.exists(a.server_log):
             return []
         with open(a.server_log, errors="replace") as f:
             f.seek(since)
-            return [ln.strip()[:200] for ln in f.read().splitlines() if "Scheduled prefill batch" in ln]
+            return [
+                ln.strip()[:200]
+                for ln in f.read().splitlines()
+                if "Scheduled prefill batch" in ln
+            ]
 
     class Stream(threading.Thread):
         def __init__(self, prompt, mt):
@@ -66,10 +96,16 @@ def main():
 
         def run(self):
             try:
-                conn = http.client.HTTPConnection(U.hostname, U.port or 80, timeout=3600)
+                conn = http.client.HTTPConnection(
+                    U.hostname, U.port or 80, timeout=3600
+                )
                 self.t0 = time.time()
-                conn.request("POST", "/v1/completions", json.dumps(payload(self.prompt, self.mt, True)),
-                             {"Content-Type": "application/json"})
+                conn.request(
+                    "POST",
+                    "/v1/completions",
+                    json.dumps(payload(self.prompt, self.mt, True)),
+                    {"Content-Type": "application/json"},
+                )
                 r = conn.getresponse()
                 self.ack = time.time()
                 if r.status != 200:
@@ -91,12 +127,17 @@ def main():
         gaps = []
         for s in streams:
             ts = [t for t in list(s.t) if lo <= t <= hi]
-            gaps += [y - x for x, y in zip(ts, ts[1:]) if y - x >= 0.0015]
+            gaps += [y - x for x, y in itertools.pairwise(ts) if y - x >= 0.0015]
         if not gaps:
             return None
         gaps.sort()
         q = lambda p: 1e3 * gaps[int(p * (len(gaps) - 1))]
-        return {"median_ms": 1e3 * statistics.median(gaps), "p10_ms": q(0.1), "p90_ms": q(0.9), "n": len(gaps)}
+        return {
+            "median_ms": 1e3 * statistics.median(gaps),
+            "p10_ms": q(0.1),
+            "p90_ms": q(0.9),
+            "n": len(gaps),
+        }
 
     def one_request(prompt, mt):
         s = Stream(prompt, mt)
@@ -105,9 +146,14 @@ def main():
         if s.err or not s.t:
             return {"err": s.err}
         g = [1e3 * (y - x) for x, y in zip(s.t, s.t[1:])]
-        return {"ttft_ms": 1e3 * (s.t[0] - s.t0), "ack_ms": 1e3 * (s.ack - s.t0), "gaps_ms": [round(x, 3) for x in g],
-                "decode_ms": 1e3 * (s.t[-1] - s.t[0]), "chunks": len(s.t),
-                "gap_median_ms": statistics.median(g) if g else None}
+        return {
+            "ttft_ms": 1e3 * (s.t[0] - s.t0),
+            "ack_ms": 1e3 * (s.ack - s.t0),
+            "gaps_ms": [round(x, 3) for x in g],
+            "decode_ms": 1e3 * (s.t[-1] - s.t[0]),
+            "chunks": len(s.t),
+            "gap_median_ms": statistics.median(g) if g else None,
+        }
 
     warm = ids(2048)
     post("/v1/completions", payload(warm, 16, False))
@@ -139,7 +185,8 @@ def main():
             if bad:
                 log(f"ABORT stream errors {bad[:2]}")
                 S["phases"][nm] = P
-                json.dump(S, open(a.summary, "w"), indent=1)
+                with open(a.summary, "w") as f:
+                    json.dump(S, f, indent=1)
                 os._exit(1)
             time.sleep(1.0)
             r0 = time.time()
@@ -155,9 +202,17 @@ def main():
                 alive = sum(s.is_alive() for s in streams)
                 post("/stop_profile", timeout=1800)
                 w3 = time.time()
-                P["window"] = {"start": w0, "started": w1, "stop": w2, "stopped": w3, "alive": alive,
-                               "step": step_stats(streams, w1, w2)}
-                log(f"  window step {P['window']['step']} alive {alive}/{len(streams)} stop took {w3 - w2:.1f} s")
+                P["window"] = {
+                    "start": w0,
+                    "started": w1,
+                    "stop": w2,
+                    "stopped": w3,
+                    "alive": alive,
+                    "step": step_stats(streams, w1, w2),
+                }
+                log(
+                    f"  window step {P['window']['step']} alive {alive}/{len(streams)} stop took {w3 - w2:.1f} s"
+                )
             for s in streams:
                 s.join(1800)
             P["decode_sched"] = scheduled(pos)[:4]
@@ -169,8 +224,10 @@ def main():
                 r = one_request(pre + ids(ph["pf_new"]), ph.get("pf_osl", 128))
                 r["sched"] = scheduled(pos)[:2]
                 reps.append(r)
-                log(f"  C4 request {len(pre)}+{ph['pf_new']}: ttft {r.get('ttft_ms', 0):.1f} ms, gap median "
-                    f"{r.get('gap_median_ms')} first gaps {r.get('gaps_ms', [])[:8]} last {r.get('gaps_ms', [])[-2:]}")
+                log(
+                    f"  C4 request {len(pre)}+{ph['pf_new']}: ttft {r.get('ttft_ms', 0):.1f} ms, gap median "
+                    f"{r.get('gap_median_ms')} first gaps {r.get('gaps_ms', [])[:8]} last {r.get('gaps_ms', [])[-2:]}"
+                )
                 time.sleep(0.5)
             P["pf_reps"] = reps
             if ph.get("pf_profile"):
@@ -184,9 +241,12 @@ def main():
                 r["stop_s"] = time.time() - t2
                 r["sched"] = scheduled(pos)[:2]
                 P["pf_window"] = r
-                log(f"  profiled C4 request: ttft {r.get('ttft_ms', 0):.1f} ms gaps {r.get('gaps_ms', [])[:10]}")
+                log(
+                    f"  profiled C4 request: ttft {r.get('ttft_ms', 0):.1f} ms gaps {r.get('gaps_ms', [])[:10]}"
+                )
         S["phases"][nm] = P
-        json.dump(S, open(a.summary, "w"), indent=1)
+        with open(a.summary, "w") as f:
+            json.dump(S, f, indent=1)
     log("DONE")
     os._exit(0)
 

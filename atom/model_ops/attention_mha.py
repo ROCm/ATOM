@@ -1,7 +1,6 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2024-2025, Advanced Micro Devices, Inc. All rights reserved.
 
-import inspect
 from functools import cache
 from typing import TYPE_CHECKING
 
@@ -37,28 +36,16 @@ from .attention_mla import MLAModules
 
 if TYPE_CHECKING:
     from atom.model_ops.minimax_m3.sparse_attn import QkvChainCodes
-try:  # aiter with consumer-side split-K reduction (gfx1250 PTPC)
-    from aiter import reduce_splitk_partials, splitk_partials
-except ImportError:
-    reduce_splitk_partials = splitk_partials = None
+from aiter import reduce_splitk_partials, splitk_partials
 
 
 def claim_qkv_splitk_partials(qkv: torch.Tensor | None) -> torch.Tensor | None:
     """The fp32 split-K partials a QKV GEMM left unreduced for its consumer
     (`LinearBase.splitk_consumer_max_m`), claimed; None when ``qkv`` holds its
     values. The caller reduces them itself or with ``reduce_splitk_partials``."""
-    if qkv is None or splitk_partials is None:
+    if qkv is None:
         return None
     return splitk_partials(qkv)
-
-
-@cache
-def aiter_qknorm_takes_dense_layers() -> bool:
-    """Whether aiter fused_qknorm_idxrqknorm inserts a layer without index heads
-    into a per-token FP8 cache (earlier versions assert index operands there),
-    with the gfx1250 kernel the Gemma routes of PagedAttentionImpl.rope_cache
-    were measured on. Both came in the version that takes ``qkv_partials``."""
-    return "qkv_partials" in inspect.signature(aiter.fused_qknorm_idxrqknorm).parameters
 
 
 def aiter_qknorm_takes_partials(qkv: torch.Tensor, partials: torch.Tensor) -> bool:
@@ -562,7 +549,6 @@ class PagedAttentionImpl(nn.Module):
             )
         return (
             get_gfx() == "gfx1250"
-            and aiter_qknorm_takes_dense_layers()
             and qkv.is_contiguous()
             and qkv.shape[-1]
             == (self.num_heads + 2 * self.num_kv_heads) * self.head_dim

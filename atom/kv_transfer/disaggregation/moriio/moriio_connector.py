@@ -139,6 +139,8 @@ def _select_sum(view: Any, ids: Any) -> Any:
         part = view.index_select(0, ids[g : g + group]).reshape(-1).view(torch.uint8)
         total += _weighted_sum(part, g * row_bytes)
     return total
+
+
 # PP producer, stage 0: released transfer ids remembered against a late repeat.
 # Ids are request ids, never reused, and a repeat comes within seconds.
 _RELEASED_TRANSFERS_KEPT = 65536
@@ -2053,7 +2055,8 @@ class MoRIIOConnector(KVConnectorBase):
                 "consumer: KV heads are cut between TP sizes only from TP1"
             )
         specs = [PageUnitSpec(*unit[:5]) for unit in units]
-        runs = [None if unit[5] is None else tuple(unit[5]) for unit in units]
+        # msgpack hands back lists; head runs compare as `(heads, widths)` tuples.
+        runs = [None if u[5] is None else (u[5][0], tuple(u[5][1])) for u in units]
         widths = [int(unit) for _, unit, _ in remote.page_regions]
         first, end = self._stage_layers
         targets = pair_units([spec for spec, _ in self._page_units], specs, first, end)
@@ -2200,27 +2203,23 @@ class MoRIIOConnector(KVConnectorBase):
 
     def _block_sums(self, block_ids: list[int]) -> list[int]:
         """One digest per block over all its PAGE regions (`_byte_digests`
-        per block, each region weighted apart so two never cancel; a sharded
-        region counts for the blocks it holds)."""
+        per block, each region weighted apart so two never cancel)."""
         import torch
 
         device = self._page_views[0].device
         ids = torch.as_tensor(block_ids, dtype=torch.int64, device=device)
         total = torch.zeros(len(block_ids), dtype=torch.int64, device=device)
-        for (rank, world), regions in self._page_shard_groups().items():
-            held = (ids % world == rank).nonzero().flatten()
-            if not held.numel():
-                continue
-            units = ids.index_select(0, held) // world
-            for i in regions:
-                rows = self._page_views[i].index_select(0, units)
-                rows = rows.reshape(len(units), -1).view(torch.uint8).to(torch.int64)
+        weights = None
+        for i, view in enumerate(self._page_views):
+            rows = view.index_select(0, ids).reshape(len(block_ids), -1)
+            rows = rows.view(torch.uint8).to(torch.int64)
+            if weights is None or weights.numel() < rows.shape[1]:
                 weights = (
                     torch.arange(rows.shape[1], dtype=torch.int64, device=device)
                     % 65521
                     + 1
                 )
-                total.index_add_(0, held, (rows * weights).sum(1) * (2 * i + 1))
+            total += (rows * weights[: rows.shape[1]]).sum(1) * (2 * i + 1)
         return [int(v) for v in total.tolist()]
 
     def _verify_held_landed(self, req_id: ReqId) -> None:

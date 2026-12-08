@@ -50,7 +50,6 @@ PREFILL_TOPK_NUM_WARPS = _prefill_policy.PREFILL_TOPK_NUM_WARPS
 
 from atom.model_ops.minimax_m3.geometry import SPARSE_BLOCK_SIZE
 from atom.model_ops.minimax_m3.mxfp4_pages import page_views
-from atom.model_ops.minimax_m3.nvfp4_pages import index_page_views as nvfp4_page_views
 from atom.model_ops.minimax_m3.nvfp4_kernels.nvfp4 import (
     NVFP4_SCALED_DOT,
     NVFP4_WHOLE_ROWS,
@@ -62,6 +61,7 @@ from atom.model_ops.minimax_m3.nvfp4_kernels.nvfp4 import (
     nvfp4_scaled_dot,
     nvfp4_split_query,
 )
+from atom.model_ops.minimax_m3.nvfp4_pages import index_page_views as nvfp4_page_views
 
 
 @functools.cache
@@ -143,8 +143,6 @@ def _check_fp4_index(payload: torch.Tensor, scale: torch.Tensor, head_dim: int):
             "FP4 index cache must be uint8 [pages, 128, 64] + [pages, 128, 8] "
             "with contiguous rows and 16 B aligned pages"
         )
-
-
 
 
 # Bounds on the decode score split, one per end of the batch range. MIN_BLOCKS
