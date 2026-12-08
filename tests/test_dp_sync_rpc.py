@@ -22,7 +22,7 @@ import torch
 from aiter_stub import stubbed_aiter
 
 with stubbed_aiter():
-    from atom.model_engine.engine_core import DPEngineCoreProc
+    from atom.model_engine.engine_core import DPEngineCoreProc, EngineCore
 from atom.model_engine.engine_utility import EngineUtilityHandler
 
 NONE = (0, 0, 0)  # the vote of a rank that holds no command (ready_id = 0)
@@ -55,13 +55,12 @@ class _Rank:
         engine.dp_group = object()
         engine._dp_slot = None
         engine._dp_expired_ids = deque(maxlen=64)
-        engine._in_hold_round = False
         engine._has_pending_utility = True
         engine.output_queue = queue.Queue()
         engine.scheduler = SimpleNamespace(has_running_decode=lambda: False)
         self.engine = engine
         self.ran = []
-        self.handler = EngineUtilityHandler(None, queue.Queue(), label="dp0")
+        self.handler = EngineUtilityHandler(None, engine.output_queue, label="dp0")
         self.handler._execute_utility_command = lambda cmd, args: self.ran.append(
             (cmd, args["request_id"])
         )
@@ -294,24 +293,21 @@ def test_every_rank_runs_each_command_in_the_same_round(monkeypatch):
 
 
 def test_hold_round_votes_not_ready_so_no_peer_starts_dp_sync_alone(monkeypatch):
-    """If rank 0 is inside `hold_round()` while rank 1 is in `busy_loop()`, rank 0
-    cannot execute `_dp_slot`; its vote must keep `command_due` False on every rank
-    so rank 1 never enters cross-DP collectives alone."""
+    """Calling the real `DPEngineCoreProc.hold_round()` while a peer is in `busy_loop()`
+    must vote `ready=False` (`ready_id=0`) so `command_due` stays False on every rank
+    and the peer never enters cross-DP collectives alone."""
     dp = _Group(2)
     monkeypatch.setattr(
         torch.distributed, "all_reduce", lambda t, op=None, group=None: dp.reduce(t)
     )
+    monkeypatch.setattr(EngineCore, "hold_round", lambda self: None)
     r0, r1 = _Rank(), _Rank()
     r0.receive(("recapture", _args(1)))
     r1.receive(("recapture", _args(1)))
     due = {}
 
     def run_hold():
-        r0.engine._in_hold_round = True
-        try:
-            due[0] = r0.engine._sync_dp_state(False, False, True)[3]
-        finally:
-            r0.engine._in_hold_round = False
+        r0.engine.hold_round()
 
     def run_loop():
         due[1] = r1.engine._sync_dp_state(False, False, False)[3]
@@ -322,15 +318,13 @@ def test_hold_round_votes_not_ready_so_no_peer_starts_dp_sync_alone(monkeypatch)
     t1.start()
     t0.join(10)
     t1.join(10)
-    assert due == {0: False, 1: False}
+    assert due == {1: False}
     assert r0.engine._dp_slot is not None and r1.engine._dp_slot is not None
 
 
-def test_dp_sync_rejects_rank_subset():
-    """`dp_sync=True` requires every DP engine to participate; passing `_ranks`
-    would strand the engines that did receive it until deadline."""
-    from types import SimpleNamespace
-
+def test_dp_sync_rejects_rank_subset_weight_updates_and_kv_changes():
+    """`dp_sync=True` requires every DP engine and refuses weight updates, KV-changing
+    commands, and `_ranks` subsets."""
     import pytest
 
     from atom.model_engine.engine_core_mgr import CoreManager
@@ -342,3 +336,47 @@ def test_dp_sync_rejects_rank_subset():
 
     with pytest.raises(ValueError, match="_ranks"):
         mgr.broadcast_utility_command_sync("recapture", dp_sync=True, _ranks=[0])
+    with pytest.raises(ValueError, match="weight update"):
+        mgr.broadcast_utility_command_sync("update_weights", dp_sync=True)
+    with pytest.raises(ValueError, match="KV-changing"):
+        mgr.broadcast_utility_command_sync("clear_kv_cache", dp_sync=True)
+    with pytest.raises(ValueError, match="KV-changing"):
+        mgr.broadcast_utility_command_sync(
+            "release_memory", tags=["kv_cache"], dp_sync=True
+        )
+
+
+def test_dp_sync_lock_wait_honors_caller_timeout():
+    """A second caller waiting on `_dp_sync_lock` fails with TimeoutError within its
+    own timeout instead of blocking indefinitely behind a stuck first caller."""
+    import pytest
+
+    from atom.model_engine.engine_core_mgr import CoreManager
+
+    mgr = CoreManager.__new__(CoreManager)
+    mgr.label = "mgr"
+    mgr._weight_sync_context = SimpleNamespace(active=False)
+    mgr._dp_sync_lock = threading.Lock()
+    mgr._dp_sync_lock.acquire()
+    try:
+        with pytest.raises(TimeoutError, match="previous dp_sync"):
+            mgr.broadcast_utility_command_sync("recapture", timeout=0.05, dp_sync=True)
+    finally:
+        mgr._dp_sync_lock.release()
+
+
+def test_held_dp_sync_command_runs_through_dispatch_command_guards():
+    """When `busy_loop` runs a held command via `dispatch_command`, per-command guards
+    such as `_sync_refusal` still apply (none are bypassed by the slot)."""
+    rank = _Rank()
+    rank.receive(("recapture", _args(1)))
+    _, cmd, args = rank.engine._dp_slot
+    rank.engine._dp_slot = None
+    rank.handler._sync_refusal = lambda c, a: "refused by guard"
+
+    rank.handler.dispatch_command(cmd, args, rank.engine)
+
+    assert rank.ran == []
+    ((reply),) = rank.replies()
+    assert reply["request_id"] == args["request_id"]
+    assert "refused by guard" in reply["error"]

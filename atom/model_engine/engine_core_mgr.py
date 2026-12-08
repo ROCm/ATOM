@@ -2309,11 +2309,20 @@ class CoreManager:
         self, cmd: str, *, _dispatch_token=None, _ranks=None, **kwargs
     ):
         self._refuse_unowned_weight_sync_cmd(cmd, _dispatch_token)
-        if kwargs.get("dp_sync") and not {"request_id", "deadline"} <= kwargs.keys():
-            raise ValueError(
-                f"{cmd!r} with dp_sync goes through broadcast_utility_command_sync "
-                "(it names the command and bounds it, one at a time)"
-            )
+        if kwargs.get("dp_sync"):
+            req_id = kwargs.get("request_id")
+            deadline = kwargs.get("deadline")
+            valid = isinstance(req_id, str) and isinstance(deadline, (int, float))
+            if valid:
+                try:
+                    int(req_id[:15], 16)
+                except ValueError:
+                    valid = False
+            if not valid:
+                raise ValueError(
+                    f"{cmd!r} with dp_sync goes through broadcast_utility_command_sync "
+                    "(it names the command and bounds it, one at a time)"
+                )
         payload = {"cmd": cmd, **kwargs}
         # Serialize once and reuse for all ranks (optimization: avoid repeated pickle.dumps)
         serialized_payload = pickle.dumps((EngineCoreRequestType.UTILITY, payload))
@@ -2430,21 +2439,43 @@ class CoreManager:
             )
         if self._drain_lock.locked() and cmd in DRAIN_EXCLUSIVE_UTILITY_CMDS:
             raise RuntimeError(f"{self.label}: cannot run {cmd!r}: a drain is active")
+        if kwargs.get("dp_sync"):
+            if cmd in WEIGHT_UPDATE_UTILITY_CMDS:
+                raise ValueError(
+                    f"{self.label}: dp_sync=True is not supported for weight update {cmd!r}"
+                )
+            if kv_change(cmd, kwargs) is not None:
+                raise ValueError(
+                    f"{self.label}: dp_sync=True is not supported for KV-changing {cmd!r}"
+                )
+            if kwargs.get("_ranks") is not None:
+                raise ValueError(
+                    f"{self.label}: dp_sync=True must run on every DP engine "
+                    f"(cannot combine with _ranks={kwargs['_ranks']!r})"
+                )
+            timeout = checked_timeout(timeout)
+            # The next dp_sync command waits for this one to end or time out,
+            # within its own timeout budget.
+            wait_start = time.monotonic()
+            if not self._dp_sync_lock.acquire(timeout=timeout):
+                raise TimeoutError(
+                    f"{self.label}: timed out waiting for previous dp_sync command"
+                )
+            try:
+                remaining = timeout - (time.monotonic() - wait_start)
+                if remaining <= 0:
+                    raise TimeoutError(
+                        f"{self.label}: timed out waiting for previous dp_sync command"
+                    )
+                return self._broadcast_and_wait(cmd, remaining, **kwargs)
+            finally:
+                self._dp_sync_lock.release()
         if cmd in WEIGHT_UPDATE_UTILITY_CMDS:
             self._refuse_what_an_engine_cannot_take(cmd, owns_sync)
             # Re-entrant, so the weight_sync_session() a bucket belongs to
             # takes it again rather than waiting on itself.
             with self._weight_sync_lock:
                 return self._sync_weight_update(cmd, timeout, owns_sync, kwargs)
-        if kwargs.get("dp_sync"):
-            if kwargs.get("_ranks") is not None:
-                raise ValueError(
-                    f"{self.label}: dp_sync=True must run on every DP engine "
-                    f"(cannot combine with _ranks={kwargs['_ranks']!r})"
-                )
-            # The next dp_sync command waits for this one to end or time out.
-            with self._dp_sync_lock:
-                return self._broadcast_and_wait(cmd, timeout, **kwargs)
         return self._broadcast_and_wait(cmd, timeout, **kwargs)
 
     @contextmanager

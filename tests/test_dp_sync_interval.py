@@ -87,7 +87,13 @@ def _loop_methods(scope):
     return _class_methods(
         scope,
         "DPEngineCoreProc",
-        {"busy_loop", "_validate_dp_sync_interval", "_sync_dp_state", "hold_round"},
+        {
+            "busy_loop",
+            "_validate_dp_sync_interval",
+            "_sync_dp_state",
+            "hold_round",
+            "hold_group_command",
+        },
     )
 
 
@@ -145,7 +151,6 @@ def _run(
             _dp_group_hidden_work=False,
             _dp_slot=None,
             _dp_expired_ids=deque(maxlen=64),
-            _in_hold_round=False,
             skew=skew.get(rank, 0.0),
             output_queue=queue.Queue(),  # where a failed dp_sync command answers
             _shutting_down=False,
@@ -263,7 +268,7 @@ def _run(
         engine.utility_handler = SimpleNamespace(
             process_queue=process_queue,
             push_metrics=lambda: None,
-            _execute_utility_command=lambda cmd, args, e=engine: e.events.append(
+            dispatch_command=lambda cmd, args, _eng, e=engine: e.events.append(
                 ("dp_call", e.tick, args["request_id"])
             ),
         )
@@ -588,11 +593,9 @@ def test_every_rank_runs_a_dp_sync_command_in_the_same_round(interval):
     assert request_id == _rid(1) and tick >= max(arrival.values())
     for e in engines:
         assert ("state", tick) in e.events, "a round that votes"
-        # before this round's step, not after it
+        # no step runs on the pre-command vote: the loop continues and re-votes next tick
         order = [kind for kind, t, *_ in e.events if t == tick]
-        assert order.index("dp_call") < min(
-            order.index(k) for k in ("forward", "dummy") if k in order
-        )
+        assert order == ["state", "dp_call"] and ("state", tick + 1) in e.events
 
 
 def test_commands_one_after_the_other_arrive_in_a_different_order_on_each_rank():
