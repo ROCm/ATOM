@@ -37,6 +37,11 @@ G, OR = D.GROUPS, D.O_RANK   # wo_a groups a rank, each OR out rows
 NWOA, KWOA = G * OR, 8 * HD   # (a group: 8 heads x HD)
 KQB = NWOA // 4   # wo_b's K a quarter wave (TP4: 512)
 NSB = KQB // 128   # its K128 steps (TP4: 4)
+# (D -> E4 regions) D's merge writes one 256-byte region per (row cluster, key segment, head pair): D wave w = qv 2 w, 2 w + 1,
+# the live waves w * 2 < H, so H // 2 regions a (cluster, segment) (TP8: 4, TP4: 8); E4's (group g, K quarter kq) reads head pair
+# g * 4 + kq (a wo_a group is 8 heads). Derived from H / G, never a literal (a TP4 build with 4 a segment overlapped the next segment's)
+NHP = H // 2
+assert NHP * 2 == H and KWOA == 4 * 2 * HD
 THREADS, CTAS = D.THREADS, D.CTAS
 REQ, ROWS, KEYS, CL, POOL, KP = D.MAX_REQ, D.ROWS_PER_REQ, 640, D.CL, 2048, 64
 KC = KEYS // CL
@@ -1297,10 +1302,10 @@ def _d_merge(c, cl, jj, rcv, rsv, mg=None):
     word = q8words(vals, inv_pow2(code))[0]
     cx_ = code.shuffle_xor(8, 32)   # (p5fix B3) lane 8's code (qv half 1) to lane 0: both codes ride in the tag word's payload
     if live_q:
-        reg_ = c["ypart"] + i64(((cl * CL + jj) * 4 + w) * 256)
+        reg_ = c["ypart"] + i64(((cl * CL + jj) * NHP + w) * 256)
         c["stx"](reg_ + i64(l * 4), word)
     if (l == 0) & (w * 2 < H):
-        hx.put(c["ypart"] + i64(((cl * CL + jj) * 4 + w) * 256 + 72), (code & 255) | ((cx_ & 255) << 8), c["dtag"])
+        hx.put(c["ypart"] + i64(((cl * CL + jj) * NHP + w) * 256 + 72), (code & 255) | ((cx_ & 255) << 8), c["dtag"])
 
 
 
@@ -1656,10 +1661,14 @@ def stage_E4(c):
               for s in range(8)]
         if fx.const_expr(c["NDF"] % CL != 0):
             raise ValueError("e4c: NDF % CL")
+        if fx.const_expr(G > 1):   # (D -> E4 regions) head pair g * 4 + kq of D's NHP a (cluster, segment)
+            hp_ = g * 4 + kq
+        else:
+            hp_ = kq
         adn_ = []
         for jc_ in range_constexpr(3):
             ic_ = fx.min(l + 32 * jc_, I32(95))
-            adn_.append(c["ypart"] + i64((((fx.min(ic_ // 16, I32(TR - 1)) * CL + ic_ % 16) * 4) + kq) * 256 + 72))
+            adn_.append(c["ypart"] + i64((((fx.min(ic_ // 16, I32(TR - 1)) * CL + ic_ % 16) * NHP) + hp_) * 256 + 72))
         pgn_ = [hx.peek(a_) for a_ in adn_]
         bdn_ = I32(0)
         for jc_ in range_constexpr(3):
@@ -1683,15 +1692,15 @@ def stage_E4(c):
         lr = fx.min(l % 16, I32(TR - 1))
         hh_n = (l // 16) * 16
 
-        pb_ = c["ypart"] + i64(((lr * CL) * 4 + kq) * 256 + hh_n)
-        ps_ = c["ypart"] + i64(((lr * CL) * 4 + kq) * 256 + 128)
+        pb_ = c["ypart"] + i64(((lr * CL) * NHP + hp_) * 256 + hh_n)
+        ps_ = c["ypart"] + i64(((lr * CL) * NHP + hp_) * 256 + 128)
 
         def _fa_n(s):
             hd_ = s // 4
             parts_ = []
             cds_ = []
             for c_ in range_constexpr(4):
-                parts_.append(hx.gload(pb_ + i64(((4 * (s % 4) + c_) * 4) * 256 + hd_ * 32), I32, 4))
+                parts_.append(hx.gload(pb_ + i64(((4 * (s % 4) + c_) * NHP) * 256 + hd_ * 32), I32, 4))
                 pass
             a_n = fx.Vector.from_elements([parts_[c_][e_] for c_ in range(4) for e_ in range(4)], I32)
             return a_n, hx.lload(lb_ + hd_ * 128 + lr * 16 + 4 * (s % 4), I32, align=4)
