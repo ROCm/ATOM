@@ -10,7 +10,9 @@ Weights (``quant_weight_atom``): ATOM's online 128x128 quantizer
 (``quantize_weight_to_fp8_128x128_blockscale``: fp32 block amax, ``amax / 448``
 clamped at the fp32 tiny, ``w / scale`` clamped to +-448, round-to-nearest-even)
 as one Triton kernel that stores the (16, 16)-shuffled layout ATOM's FusedMoE
-holds, so the trainer gets the bytes and scales ATOM loads and syncs.
+holds, so the trainer gets the bytes and scales ATOM loads and syncs. The 2-D dense linears
+use ``fp8_dense._quant_weights`` instead (ATOM's ``quantize_weight_to_fp8_128x128_blockscale``),
+which writes the same bytes; no weight goes through both.
 
 Experts (``batch_invariant_fp8_experts_core``): aiter per_1x128 ``fused_moe`` on
 expanded rows, then the fixed-order fp32 reduce of ``batch_invariant_experts``.

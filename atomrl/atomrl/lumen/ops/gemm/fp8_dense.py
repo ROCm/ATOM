@@ -15,10 +15,26 @@ kernel, which give the same bits at any M; ATOM rollout reads the same table
 (ATOM_FP8_BLOCKSCALE_WEIGHT_PRESHUFFLE=1,
 AITER_CONFIG_GEMM_A8W8_BLOCKSCALE_BPRESHUFFLE), so a training row equals the
 row rollout computed. WGrad is BF16.
+
+Weights: this module quantizes the 2-D dense linears (``_quant_weights``, ATOM's
+``quantize_weight_to_fp8_128x128_blockscale``); the 3-D MoE experts are quantized in
+``atomrl.moe.batch_invariant_fp8_experts.quant_weight_atom`` (ATOM's
+``quant_weight_online``), so no weight goes through both. The kernels round
+differently in form (this one rounds to the e4m3 grid in fp32 first, that one casts
+directly) and write the same bytes: ``test_dense_and_expert_fp8_weight_quantizers_agree``.
+
+Memory: each owner holds two FP8 copies of its weights until the next optimizer step,
+the forward weight ``q`` and its transpose ``t`` for DGrad, so about 2 bytes per
+parameter (Qwen3-8B: 6.9 B dense linear parameters, about 14 GB for the unsharded
+weights, estimated from the parameter count, not measured). The
+transpose is also referenced from the autograd node (``ctx.t``), so
+``saved_tensors_hooks`` offload does not move it, and it would not free memory if it
+did: the per-owner cache keeps the same tensors until the step.
 """
 
 from __future__ import annotations
 
+import functools
 import os
 from pathlib import Path
 
@@ -148,17 +164,34 @@ _TABLE_PATH = (
 )
 
 
+@functools.cache
+def _builtin_tables() -> bool:
+    """``ATOMRL_FP8_GEMM_TABLE=default``, read once per process.
+
+    Trainer and rollout must pick the same tables for the whole run, so a later change
+    to ``os.environ`` must not switch them. A test that sets the variable calls
+    :func:`reset_env_cache` afterwards.
+    """
+    return os.environ.get("ATOMRL_FP8_GEMM_TABLE", "tuned") == "default"
+
+
+def reset_env_cache() -> None:
+    """Forget the table switch read so far; the next call reads the environment again."""
+    _builtin_tables.cache_clear()
+
+
 def _bpreshuffle_config(m, n, k):
     """Kernel row of Lumen's table (Qwen3-8B and Qwen3-30B-A3B shapes), or None for aiter's choice.
 
     ``ATOMRL_FP8_GEMM_TABLE=default`` returns None on the trainer too, matching the rollout
     side, which then reads aiter's built-in tables.
 
-    Only that switch is read on every call. The table file is fixed, and each
-    (m, n, k) row is looked up once per process and kept in ``_BPRESHUFFLE``; a
-    test that needs a different table starts a new process or clears that dict.
+    The switch is read once per process (:func:`_builtin_tables`). The table file is
+    fixed, and each (m, n, k) row is looked up once per process and kept in
+    ``_BPRESHUFFLE``; a test that needs a different table starts a new process or
+    clears that dict.
     """
-    if os.environ.get("ATOMRL_FP8_GEMM_TABLE", "tuned") == "default":
+    if _builtin_tables():
         return None
     key = (m, n, k)
     if key not in _BPRESHUFFLE:

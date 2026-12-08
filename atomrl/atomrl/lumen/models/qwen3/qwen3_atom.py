@@ -524,6 +524,11 @@ def enable_atom_forward(model, *, fp8: bool = False):
     (blockscale bpreshuffle GEMMs, per_1x128 experts); the MoE gate and
     ``lm_head`` stay BF16 either way.
     """
+    from atomrl.engine.alignment import qlen1_kernels
+
+    logger.info(
+        "alignment constants (trainer): %s", qlen1_kernels.alignment_signature()
+    )
     backbone = model.model
     layers = backbone.layers
     if type(layers[0]).__name__ not in ("Qwen3DecoderLayer", "Qwen3MoeDecoderLayer"):

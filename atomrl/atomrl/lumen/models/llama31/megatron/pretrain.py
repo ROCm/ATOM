@@ -63,6 +63,10 @@ from atomrl.lumen.models.megatron import lumen_gpt_builder as _lumen_gpt_builder
 from atomrl.lumen.models.utils import safe_add_argument
 from atomrl.lumen.patches.builders import apply_args_patches
 
+# Parity debugging, read once at import. QWEN_PARITY_DUMP_DIR dumps each rank's first
+# QWEN_PARITY_DUMP_MAX batches (default 64) and stops there, so a long run cannot fill the disk.
+_PARITY_DUMP_DIR = os.environ.get("QWEN_PARITY_DUMP_DIR")
+_PARITY_DUMP_MAX = int(os.environ.get("QWEN_PARITY_DUMP_MAX", "64"))
 _PARITY_BATCH_INDEX = 0
 
 __all__ = [
@@ -196,14 +200,13 @@ def get_batch(data_iterator, vp_stage=None):
 
     tokens = data_b["input_ids"].contiguous()
     labels = data_b["labels"].contiguous()
-    dump_dir = os.environ.get("QWEN_PARITY_DUMP_DIR")
-    if dump_dir:
+    if _PARITY_DUMP_DIR and _PARITY_BATCH_INDEX < _PARITY_DUMP_MAX:
         rank = torch.distributed.get_rank() if torch.distributed.is_initialized() else 0
         dump_path = os.path.join(
-            dump_dir, f"megatron-batch{_PARITY_BATCH_INDEX}-rank{rank}.pt"
+            _PARITY_DUMP_DIR, f"megatron-batch{_PARITY_BATCH_INDEX}-rank{rank}.pt"
         )
         if not os.path.exists(dump_path):
-            os.makedirs(dump_dir, exist_ok=True)
+            os.makedirs(_PARITY_DUMP_DIR, exist_ok=True)
             torch.save(
                 {
                     "input_ids": tokens.detach().cpu(),

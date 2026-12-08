@@ -132,6 +132,32 @@ def test_scheduler_retired_ids_are_bounded_and_leave_a_rerun_request(monkeypatch
     assert not hasattr(sched.schedule([11])[0], "atomrl_retired")  # ... once
 
 
+def test_repeated_preemption_takes_one_entry_and_eviction_is_logged(
+    monkeypatch, caplog
+):
+    monkeypatch.setattr(decode_align, "_sched_retired", {})
+    monkeypatch.setattr(decode_align, "_RETIRE_MAX", 4)
+    monkeypatch.setattr(decode_align, "_warned_retire_evict", False)
+
+    for _ in range(100):  # one request preempted over and over
+        decode_align._stamp_retired(1)
+    assert list(decode_align._sched_retired) == [1]
+    for req in (2, 3, 4):
+        decode_align._stamp_retired(req)
+    assert len(decode_align._sched_retired) == 4  # full, nothing evicted yet
+    assert not caplog.records
+
+    with caplog.at_level(logging.WARNING, logger="atomrl.alignment.decode"):
+        decode_align._stamp_retired(5)  # a fifth distinct request evicts the oldest
+        decode_align._stamp_retired(6)
+    assert 1 not in decode_align._sched_retired and 5 in decode_align._sched_retired
+    full = [r for r in caplog.records if "retirement table is full" in r.getMessage()]
+    assert len(full) == 1  # logged once
+
+    decode_align.reset_state()
+    assert decode_align._warned_retire_evict is False
+
+
 def test_startup_dir_ships_sitecustomize_or_fails(monkeypatch):
     server = pytest.importorskip("atomrl.engine.inference.atom_ray_server")
     startup = server._alignment_startup_dir()
@@ -212,7 +238,10 @@ def test_stable_mm_keeps_an_opus_split_k_row(monkeypatch):
 
 
 def test_stable_mm_warns_and_runs_unpadded_without_a_usable_row(monkeypatch, caplog):
+    from atomrl.lumen.ops import aligned_bf16
+
     monkeypatch.delenv("ATOMRL_ALIGN_GEMM", raising=False)
+    aligned_bf16.reset_env_cache()
     monkeypatch.setattr(
         qwen3_atom, "get_GEMM_A16W16_config", lambda *args: {"splitK": 4}
     )
@@ -487,11 +516,14 @@ def test_fp8_dense_weight_quant_matches_atom_bit_for_bit(shape):
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="Triton GEMM needs a GPU")
 @pytest.mark.parametrize("n,k", [(6144, 4096), (4096, 12288), (1000, 4096)])
-def test_rowinv_mm_rows_do_not_depend_on_m(monkeypatch, n, k):
+def test_rowinv_mm_rows_do_not_depend_on_m(monkeypatch, request, n, k):
     """Decode (M <= 32) and packed training (M ~ 4096) rows match bit for bit."""
     from atomrl.lumen.ops import aligned_bf16
 
     monkeypatch.setenv("ATOMRL_ALIGN_GEMM", "rowinv")
+    aligned_bf16.reset_env_cache()
+    # monkeypatch undoes the variable after this test; the cached switch must follow.
+    request.addfinalizer(lambda: (monkeypatch.undo(), aligned_bf16.reset_env_cache()))
     torch.manual_seed(0)
     w = torch.randn(n, k, dtype=torch.bfloat16, device="cuda") * 0.02
     x = torch.randn(4096, k, dtype=torch.bfloat16, device="cuda")
@@ -999,3 +1031,38 @@ def test_rope_backward_takes_the_cache_with_or_without_singleton_dims():
     ):
         for got, want in zip(run(cos, sin), ref):
             assert torch.equal(got, want)
+
+
+def test_alignment_signature_reports_the_constants_both_sides_must_share(monkeypatch):
+    from atomrl.engine.alignment import qlen1_kernels
+    from atomrl.lumen.ops import aligned_bf16
+
+    monkeypatch.setenv("ATOMRL_ALIGN_GEMM", "rowinv")
+    monkeypatch.delenv("ATOMRL_ALIGN_QK_NORM", raising=False)
+    aligned_bf16.reset_env_cache()
+    try:
+        signature = qlen1_kernels.alignment_signature()
+    finally:
+        monkeypatch.undo()
+        aligned_bf16.reset_env_cache()
+    assert f"SPLIT_KEYS={qlen1_kernels.SPLIT_KEYS}" in signature
+    assert f"CAUSAL_CHUNK={qlen1_kernels.CAUSAL_CHUNK}" in signature
+    assert "ALIGN_GEMM=rowinv" in signature
+    assert "ALIGN_QK_NORM=0" in signature
+
+
+def test_consistency_env_is_read_once_until_reset(monkeypatch):
+    from atomrl.engine.training import packing
+
+    monkeypatch.setenv("ATOMRL_CONSISTENT", "1")
+    monkeypatch.setenv("ATOMRL_TRAIN_VOCAB_MASK", "151669")
+    packing.reset_env_cache()
+    try:
+        assert packing._consistency_env() == (True, 151669)
+        monkeypatch.setenv("ATOMRL_CONSISTENT", "0")
+        assert packing._consistency_env() == (True, 151669)  # not re-read
+        packing.reset_env_cache()
+        assert packing._consistency_env() == (False, 151669)
+    finally:
+        monkeypatch.undo()
+        packing.reset_env_cache()

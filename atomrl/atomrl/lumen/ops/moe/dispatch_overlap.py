@@ -128,8 +128,8 @@ def host_split_pair(
         recv_host = _pinned("recv", recv_flat)
         send_host.copy_(send_flat, non_blocking=True)
         recv_host.copy_(recv_flat, non_blocking=True)
-        send_flat.record_stream(stream)
-        recv_flat.record_stream(stream)
+    # The flattened copies are either the inputs, recorded above, or new tensors the
+    # allocator already assigns to ``stream``; neither needs another record_stream.
     event = stream.record_event()
     if not event.query():
         event.synchronize()

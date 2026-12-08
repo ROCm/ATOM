@@ -30,6 +30,7 @@ Quantization modes:
 
 import logging
 import os
+import weakref
 
 import torch
 import triton
@@ -74,7 +75,9 @@ def _build_routing_data_from_group_sizes(group_sizes, total_tokens):
     )
 
 
-# id(nn.Parameter) -> (version, fp8_dtype, block_size, shape, w_fp8, w_scales)
+# id(nn.Parameter) -> (weakref to it, version, fp8_dtype, block_size, shape, w_fp8, w_scales)
+# The weakref is what makes the id trustworthy: a new Parameter that gets a dead one's id
+# has a different (or dead) referent, so it can never be served the dead one's FP8 copy.
 _weight_fp8_cache = {}
 
 
@@ -82,7 +85,10 @@ def _quant_blockwise_2d(w, fp8_dtype, block_size=128):
     """Quantize a 3D weight tensor [E, K, N] with 2D block scales.
 
     Uses a batched GPU kernel and caches the result until the BF16 master
-    tensor's ``_version`` changes (optimizer in-place updates).
+    tensor's ``_version`` changes (optimizer in-place updates). An entry is
+    valid only for the very Parameter object it was built from (weak reference),
+    and is dropped when that Parameter is freed, so a recycled ``id`` or
+    ``data_ptr`` cannot return a dead Parameter's FP8 weights.
 
     Only ``nn.Parameter`` storage is cached. FSDP2 all-gather views are
     ephemeral tensors whose ``data_ptr`` is recycled; caching those leaks
@@ -99,15 +105,23 @@ def _quant_blockwise_2d(w, fp8_dtype, block_size=128):
     cached = _weight_fp8_cache.get(cache_key)
     if (
         cached is not None
-        and cached[0] == version
-        and cached[1] == fp8_dtype
-        and cached[2] == block_size
-        and cached[3] == shape
+        and cached[0]() is w
+        and cached[1] == version
+        and cached[2] == fp8_dtype
+        and cached[3] == block_size
+        and cached[4] == shape
     ):
-        return cached[4], cached[5]
+        return cached[5], cached[6]
 
     w_fp8, w_scales = quant_fp8_blockwise_weight_3d(w, fp8_dtype, block_size)
+
+    def _drop(ref, key=cache_key):
+        entry = _weight_fp8_cache.get(key)
+        if entry is not None and entry[0] is ref:
+            del _weight_fp8_cache[key]
+
     _weight_fp8_cache[cache_key] = (
+        weakref.ref(w, _drop),
         version,
         fp8_dtype,
         block_size,

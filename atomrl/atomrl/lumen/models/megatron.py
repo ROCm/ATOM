@@ -1212,6 +1212,8 @@ def _run_warmup_eval_pass(model, args):
 
 _val_loss_ema: float | None = None
 _early_stop_logged = False
+# Read once at import; a per-loss-call env lookup would let a mid-run change alter behavior.
+_PARITY_LOG_LOCAL_LOSS = os.environ.get("QWEN_PARITY_LOG_LOCAL_LOSS", "0") == "1"
 _parity_loss_index = 0
 
 
@@ -1227,7 +1229,7 @@ def loss_func(loss_mask: torch.Tensor, output_tensor: torch.Tensor, model=None):
     loss = torch.sum(losses * loss_mask)
     num_tokens = loss_mask.sum().clone().detach().to(torch.int)
     reporting = torch.cat([loss.clone().detach().view(1), num_tokens.view(1)])
-    if os.environ.get("QWEN_PARITY_LOG_LOCAL_LOSS", "0") == "1":
+    if _PARITY_LOG_LOCAL_LOSS:
         rank = torch.distributed.get_rank() if torch.distributed.is_initialized() else 0
         local_mean = loss.detach() / num_tokens.clamp_min(1)
         print(

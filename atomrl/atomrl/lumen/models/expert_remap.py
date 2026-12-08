@@ -283,7 +283,7 @@ def _as_list(value):
     return [value]
 
 
-def _probe_megatron(forward_step, model, iterators) -> None:
+def _probe_megatron(forward_step, model, iterators) -> int:
     from megatron.core.num_microbatches_calculator import get_num_microbatches
 
     chunks = _as_list(model)

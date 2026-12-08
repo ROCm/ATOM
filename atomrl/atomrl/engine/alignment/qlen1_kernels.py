@@ -169,6 +169,23 @@ if SPLIT_KEYS <= 0 or SPLIT_KEYS % CAUSAL_CHUNK:
         f"ATOMRL_ALIGN_SPLIT_KEYS={SPLIT_KEYS} must be a positive multiple of {CAUSAL_CHUNK}"
     )
 
+
+def alignment_signature() -> str:
+    """The numeric constants trainer and rollout must read alike, as one log line.
+
+    ``decode_align.install`` logs it in every rollout process and
+    ``enable_atom_forward`` in the trainer, so a launcher that set one of these
+    variables on one side only shows up as two different lines at startup.
+    """
+    from atomrl.lumen.ops import aligned_bf16
+
+    return (
+        f"SPLIT_KEYS={SPLIT_KEYS} CAUSAL_CHUNK={CAUSAL_CHUNK} "
+        f"ALIGN_GEMM={'rowinv' if aligned_bf16.enabled() else 'default'} "
+        f"ALIGN_QK_NORM={int(aligned_bf16.qk_norm_enabled())}"
+    )
+
+
 _merge_kernel = None
 # Compiled merge kernels by argument dtypes and 16-byte pointer alignment, the
 # properties Triton specializes on. Launching a compiled kernel skips about

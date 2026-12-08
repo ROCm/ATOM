@@ -64,6 +64,12 @@ _RETIRE_STAMPS = 256
 # _RETIRE_MAX / _RETIRE_STAMPS = 16 retirements per batch it is never reached.
 _RETIRE_MAX = 4096
 _sched_retired: dict[int, int] = {}
+# An id that is retired again (re-preempted) is moved to the newest end with a full
+# stamp count, because its slot has to be freed again. It still takes one entry, so
+# repeated preemption of one request cannot crowd others out; only more than
+# _RETIRE_MAX distinct requests retired inside one stamp window can evict an id, and
+# that is logged once, because the evicted request's slot may then not be freed.
+_warned_retire_evict = False
 _capacity = 8192
 
 # Each layer keeps its K/V history in one pool of fixed-size slots, so decode
@@ -88,9 +94,11 @@ def reset_state() -> None:
     while a CUDA graph captured against ``_static`` can still replay.
     """
     global _step, _capacity, _num_slots, _plan, _prefill_plan, _static
+    global _warned_retire_evict
     _step = None
     _retired.clear()
     _sched_retired.clear()
+    _warned_retire_evict = False
     _capacity = 8192
     _slot_of.clear()
     _slot_len.clear()
@@ -130,6 +138,11 @@ def install():
     if getattr(sys, "_atomrl_alignment_installed", False):
         return
     sys._atomrl_alignment_installed = True
+    logger.info(
+        "alignment constants (rollout, pid %d): %s",
+        os.getpid(),
+        qlen1_kernels.alignment_signature(),
+    )
     after_import("aiter.tuned_gemm", _patch_tuned_gemm)
     after_import("atom.models.qwen3", _patch_qwen3_attention)
     after_import("atom.models.qwen3_moe", _patch_qwen3_moe)
@@ -901,10 +914,23 @@ def _patch_runner_kv_plan(module):
 
 def _stamp_retired(req_id: int) -> None:
     """Name ``req_id`` on the next ``_RETIRE_STAMPS`` batches; keep at most ``_RETIRE_MAX`` ids."""
+    global _warned_retire_evict
     _sched_retired.pop(req_id, None)  # a re-retired id goes to the newest end
     _sched_retired[req_id] = _RETIRE_STAMPS
     while len(_sched_retired) > _RETIRE_MAX:
-        del _sched_retired[next(iter(_sched_retired))]
+        evicted = next(iter(_sched_retired))
+        left = _sched_retired.pop(evicted)
+        if not _warned_retire_evict:
+            _warned_retire_evict = True
+            logger.warning(
+                "retirement table is full (%d ids): dropped request %d with %d of %d "
+                "stamps left, so its pool slot may not be freed on every worker "
+                "(logged once)",
+                _RETIRE_MAX,
+                evicted,
+                left,
+                _RETIRE_STAMPS,
+            )
 
 
 def _patch_scheduler(module) -> None:
@@ -989,6 +1015,8 @@ def _rope_without_cache(impl, q, k, v, position, fwd_ctx):
     # ``use_shuffle = getattr(self, "_cache_format", "SHUFFLE") == "SHUFFLE"``):
     # it must say which layout this branch wrote, as ATOM's own rope-cache
     # branches do. The default there is SHUFFLE, wrong for the NHD case.
+    # ATOM's own branches set it on every call, so the non-static path rewrites it
+    # before any gather (a prefill step) reads it; it never outlives its step.
     impl._cache_format = "SHUFFLE" if asm_layout else "NHD"
     return q, k, v, layer.k_cache, layer.v_cache, layer.k_scale, layer.v_scale
 

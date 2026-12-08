@@ -34,6 +34,12 @@ from torch.utils.data import DataLoader, Dataset, DistributedSampler
 
 logger = logging.getLogger(__name__)
 
+# Parity debugging, read once at import. QWEN_PARITY_DUMP_DIR dumps the batches of the first
+# QWEN_PARITY_DUMP_MAX steps (default 64) and stops there, so a long run cannot fill the disk.
+_PARITY_DUMP_DIR = os.environ.get("QWEN_PARITY_DUMP_DIR")
+_PARITY_DUMP_MAX = int(os.environ.get("QWEN_PARITY_DUMP_MAX", "64"))
+_PARITY_LOG_LOCAL_LOSS = os.environ.get("QWEN_PARITY_LOG_LOCAL_LOSS", "0") == "1"
+
 QWEN3_30B_A3B_CONFIG = {
     "hidden_size": 2048,
     "intermediate_size": 6144,
@@ -386,7 +392,8 @@ class _SonicLocalExperts(nn.Module):
             local = experts[start:end]
             for expert in local:
                 if not all(
-                    hasattr(expert, name) for name in ("gate_proj", "up_proj", "down_proj")
+                    hasattr(expert, name)
+                    for name in ("gate_proj", "up_proj", "down_proj")
                 ):
                     raise TypeError(
                         "expert_backend=sonic requires packed HF expert weights "
@@ -1922,10 +1929,9 @@ class FSDPTrainer:
                 except StopIteration:
                     data_iterator = iter(self.train_loader)
                     batch = next(data_iterator)
-                dump_dir = os.environ.get("QWEN_PARITY_DUMP_DIR")
-                if dump_dir:
+                if _PARITY_DUMP_DIR and step <= _PARITY_DUMP_MAX:
                     dump_path = (
-                        Path(dump_dir)
+                        Path(_PARITY_DUMP_DIR)
                         / f"fsdp-batch{step - 1}-micro{micro_step}-rank{self.rank}.pt"
                     )
                     if not dump_path.exists():
@@ -1938,7 +1944,7 @@ class FSDPTrainer:
                             dump_path,
                         )
                 loss, lm_loss, aux_loss = self._loss_components(batch)
-                if os.environ.get("QWEN_PARITY_LOG_LOCAL_LOSS", "0") == "1":
+                if _PARITY_LOG_LOCAL_LOSS:
                     logger.warning(
                         "Qwen parity local loss: rank=%d step=%d micro=%d lm_loss=%.9f",
                         self.rank,

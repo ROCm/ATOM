@@ -18,6 +18,8 @@ Covers:
   - Invalid scaling_type error
 """
 
+import importlib
+
 import pytest
 import torch
 from atomrl.lumen.ops.gemm.grouped_gemm import grouped_gemm, grouped_gemm_wgrad
@@ -302,3 +304,59 @@ def test_grouped_gemm_invalid_scaling_type():
 
     with pytest.raises(ValueError, match="Unknown scaling_type"):
         grouped_gemm(lhs, rhs, group_sizes, scaling_type="invalid")
+
+
+class TestWeightFp8Cache:
+    """``_quant_blockwise_2d`` keeps an FP8 copy per Parameter object, not per ``id``."""
+
+    @pytest.fixture
+    def quant_calls(self, monkeypatch):
+        gg = importlib.import_module("atomrl.lumen.ops.gemm.grouped_gemm")
+        from atomrl.lumen.ops.quantize import ops
+
+        calls = []
+
+        def fake_quant(w, fp8_dtype, block_size):
+            calls.append(id(w))
+            return object(), object()
+
+        monkeypatch.setattr(ops, "quant_fp8_blockwise_weight_3d", fake_quant)
+        gg._weight_fp8_cache.clear()
+        yield calls
+        gg._weight_fp8_cache.clear()
+
+    def test_same_parameter_is_quantized_once_until_it_changes(self, quant_calls):
+        from atomrl.lumen.ops.gemm.grouped_gemm import _quant_blockwise_2d
+
+        p = torch.nn.Parameter(torch.zeros(1, 128, 128))
+        first = _quant_blockwise_2d(p, "fp8")
+        assert _quant_blockwise_2d(p, "fp8")[0] is first[0]
+        assert len(quant_calls) == 1
+        with torch.no_grad():
+            p.add_(1.0)  # an optimizer update bumps _version
+        assert _quant_blockwise_2d(p, "fp8")[0] is not first[0]
+        assert len(quant_calls) == 2
+
+    def test_entry_is_dropped_with_its_parameter(self, quant_calls):
+        import gc
+
+        gg = importlib.import_module("atomrl.lumen.ops.gemm.grouped_gemm")
+
+        p = torch.nn.Parameter(torch.zeros(1, 128, 128))
+        gg._quant_blockwise_2d(p, "fp8")
+        assert len(gg._weight_fp8_cache) == 1
+        del p
+        gc.collect()
+        assert gg._weight_fp8_cache == {}
+
+    def test_entry_of_another_parameter_is_never_served(self, quant_calls):
+        """A recycled id finds an entry whose referent is not this Parameter."""
+        gg = importlib.import_module("atomrl.lumen.ops.gemm.grouped_gemm")
+
+        dead = torch.nn.Parameter(torch.zeros(1, 128, 128))
+        gg._quant_blockwise_2d(dead, "fp8")
+        new = torch.nn.Parameter(torch.zeros(1, 128, 128))
+        # What id reuse would produce: the old entry under the new Parameter's id.
+        gg._weight_fp8_cache[id(new)] = gg._weight_fp8_cache[id(dead)]
+        assert gg._quant_blockwise_2d(new, "fp8") is not None
+        assert quant_calls == [id(dead), id(new)]

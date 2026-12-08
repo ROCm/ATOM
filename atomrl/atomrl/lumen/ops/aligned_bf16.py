@@ -28,12 +28,24 @@ import triton
 import triton.language as tl
 
 
+# Both switches are read from the environment once per process. Rollout and trainer must
+# agree on them for the whole run, so a later change to ``os.environ`` (a monitor, a
+# profiler, a stale shell) must not flip a kernel choice halfway. A test that sets the
+# variable calls :func:`reset_env_cache` afterwards.
+@functools.cache
 def enabled() -> bool:
     return os.environ.get("ATOMRL_ALIGN_GEMM", "") == "rowinv"
 
 
+@functools.cache
 def qk_norm_enabled() -> bool:
     return os.environ.get("ATOMRL_ALIGN_QK_NORM", "0") == "1"
+
+
+def reset_env_cache() -> None:
+    """Forget the switches read so far; the next call reads the environment again."""
+    enabled.cache_clear()
+    qk_norm_enabled.cache_clear()
 
 
 @triton.jit(do_not_specialize=["M"])

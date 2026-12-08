@@ -24,6 +24,7 @@ Usage in training step::
 
 from __future__ import annotations
 
+import functools
 import itertools
 import logging
 import os
@@ -223,6 +224,25 @@ def pack_sequences(
     )
 
 
+@functools.cache
+def _consistency_env() -> tuple[bool, int]:
+    """``(ATOMRL_CONSISTENT, ATOMRL_TRAIN_VOCAB_MASK)``, read once per process.
+
+    The trainer scores every micro-batch and runs every attention layer under one
+    setting for the whole run. A test that sets either variable calls
+    :func:`reset_env_cache` afterwards.
+    """
+    return (
+        os.environ.get("ATOMRL_CONSISTENT", "0") == "1",
+        int(os.environ.get("ATOMRL_TRAIN_VOCAB_MASK", "0") or 0),
+    )
+
+
+def reset_env_cache() -> None:
+    """Forget the settings read so far; the next call reads the environment again."""
+    _consistency_env.cache_clear()
+
+
 def packed_token_log_probs(
     logits: torch.Tensor,
     packed_ids: torch.Tensor,
@@ -262,8 +282,7 @@ def packed_token_log_probs(
     # rows on Qwen3-8B). The fused cross-entropy rounds about 1e-6 away from that
     # and keeps the tail in its denominator, so consistency runs take the
     # chunked float32 path with the same mask.
-    consistent = os.environ.get("ATOMRL_CONSISTENT", "0") == "1"
-    vocab_mask = int(os.environ.get("ATOMRL_TRAIN_VOCAB_MASK", "0") or 0)
+    consistent, vocab_mask = _consistency_env()
     if not consistent or vocab_mask >= logits.shape[-1]:
         vocab_mask = 0
 
@@ -447,6 +466,17 @@ class _RowwiseAttention(torch.autograd.Function):
     So the gradient is that of an equal function in exact arithmetic, not
     bit for bit the gradient of the values the forward returned.
 
+    How far that reaches, measured on Qwen3-8B BF16 (one packed sequence per
+    length, the whole parameter gradient, gfx950): against the same model on the
+    standard varlen forward and backward, the relative L2 difference is 2.1%
+    (cosine 0.99978) at 800 tokens and 4.6% (cosine 0.99894) at 3000 tokens, past
+    ``SPLIT_KEYS``. The standard path differs from an fp32 reference by 3.2% and
+    5.4% at those lengths, this one by 3.7% and 6.6%, so the extra error is
+    about the size of the rounding the standard path already carries. A second
+    run of the standard path is bit identical to the first at 800 tokens and
+    differs by 0.5% at 3000. The forward values, and so the logprobs, are
+    unaffected.
+
     Cost: the backward runs the ordinary varlen forward again to get the
     softmax statistics, so one attention layer does about two forwards and one
     backward. Measured on gfx950 (32 query heads, 8 KV heads, head dim 128,
@@ -615,7 +645,7 @@ def _varlen_attention_forward(
             )
             pieces.append(segment.squeeze(0).transpose(0, 1))
         attn_output = torch.cat(pieces, dim=0)
-    elif os.environ.get("ATOMRL_CONSISTENT", "0") == "1":
+    elif _consistency_env()[0]:
         if dropout != 0.0:
             raise ValueError("ATOMRL_CONSISTENT=1 needs attention dropout 0")
         attn_output = _RowwiseAttention.apply(

@@ -145,6 +145,23 @@ def test_fp8_expert_quant_matches_atom_online_quant(moe_weights):
 
 
 @gpu
+def test_dense_and_expert_fp8_weight_quantizers_agree():
+    """The two weight quantizers write the same bytes, so a weight that flowed through
+    either one (a fallback, a moved layer) would not change value."""
+    bf = pytest.importorskip("atomrl.moe.batch_invariant_fp8_experts")
+    fp8_dense = pytest.importorskip("atomrl.lumen.ops.gemm.fp8_dense")
+    torch.manual_seed(3)
+    # Magnitudes over five decades per row, so blocks reach the e4m3 subnormal range
+    # and values land close to rounding ties.
+    scale = 10 ** (torch.rand(512, 1, device="cuda") * 5 - 3)
+    w = (torch.randn(512, 512, device="cuda") * scale).to(torch.bfloat16)
+    q, s, _t, _t_s = fp8_dense._quant_weights([w])
+    q_e, s_e = bf.quant_weight_atom(w[None])
+    assert torch.equal(q.view(torch.uint8), q_e[0].view(torch.uint8))
+    assert torch.equal(s, s_e[0])
+
+
+@gpu
 def test_fp8_experts_rows_do_not_depend_on_batch(moe_weights):
     bf = pytest.importorskip("atomrl.moe.batch_invariant_fp8_experts")
     gate_up, down, gate, x = moe_weights
