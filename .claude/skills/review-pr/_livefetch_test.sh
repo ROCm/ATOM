@@ -13,7 +13,8 @@
 #     view` that fails leaves gh's own error text in that run's log, never an empty
 #     file; a cancelled or green run gets none, nor does a run that never started
 #     (action_required, awaiting a maintainer's approval, or startup_failure): it has no
-#     jobs, so gh has no log for it.
+#     jobs, so gh has no log for it;
+#   - it runs from a subdirectory of the repository, with a relative REVIEW_WORK.
 # Exit 0 when every case holds.
 set -uo pipefail
 S="$(cd "$1" && pwd)"; T=$(mktemp -d)
@@ -84,8 +85,10 @@ check() {  # <name> <got> <want>
   if [ "$2" != "$3" ]; then echo "  ❌ $1: got '$2', want '$3'"; fails=1; else echo "  ✅ $1"; fi
 }
 
-W="$T/work"; mkdir -p "$W"
-rc=0; (cd "$P" && PATH="$T/bin:$PATH" TMPDIR="$T/tmp" REVIEW_WORK="$W" bash "$S/fetch.sh" 'x/y#1') \
+# Run from a subdirectory of the repository, the scratch dir named relative to it:
+# fetch.sh moves to the top level itself.
+W="$T/work"; mkdir -p "$W" "$P/sub"
+rc=0; (cd "$P/sub" && PATH="$T/bin:$PATH" TMPDIR="$T/tmp" REVIEW_WORK=../../work bash "$S/fetch.sh" 'x/y#1') \
   > "$T/out" 2>&1 || rc=$?
 check "a PR over GitHub's 20000-line diff cap is fetched, and the fetch goes on" "$rc" "0"
 [ "$rc" -eq 0 ] || sed 's/^/    /' "$T/out"
@@ -105,6 +108,8 @@ check "an expired log holds gh's 410 error" "$(cat "$W/ci/failed-15.log" 2>/dev/
 check "a cancelled run has no log" "$([ -e "$W/ci/failed-16.log" ] && echo yes || echo no)" "no"
 check "a run awaiting approval has no log" "$([ -e "$W/ci/failed-17.log" ] && echo yes || echo no)" "no"
 check "a run that failed to start has no log" "$([ -e "$W/ci/failed-18.log" ] && echo yes || echo no)" "no"
+check "run from a subdirectory, the merge target is in the scratch dir" \
+  "$([ -f "$W/merge-target/a.txt" ] && echo yes || echo no)" "yes"
 git -C "$P" worktree remove --force "$W/merge-target" > /dev/null 2>&1
 
 rm -rf "$T"

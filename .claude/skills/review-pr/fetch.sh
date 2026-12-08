@@ -21,6 +21,10 @@ PROJECT_ROOT=$(git rev-parse --show-toplevel) || {
   echo "review-pr must run inside the repository that owns .claude/skills" >&2
   exit 1
 }
+# Run from anywhere inside the repository: the scratch dir made absolute first (a relative
+# REVIEW_WORK names the caller's directory), then everything below from the top level.
+WORK=$(cd "$WORK" && pwd)
+cd "$PROJECT_ROOT"
 SKILLS_ROOT="$PROJECT_ROOT/.claude/skills"
 
 PR=$1  # PR number from skill argument
@@ -111,7 +115,8 @@ print("\n".join(sorted({o for o in oids if o})))' "$WORK/pr_meta.json" "$WORK/re
 merge_base_diff
 python3 "$SKILLS_ROOT/review-pr/_scope.py" record "$WORK" "$PROJECT_ROOT"
 # The head's CI runs (ci/runs.json) and each failed run's failed-step log (ci/failed-<id>.log,
-# its last 200 kB), for K5, so the finders read them without gh (a seat holds no copy).
+# its last 200 kB), for K5, so the finders and each reader's seat (_panel.py seat) read them
+# without gh.
 # The failed runs are those of runs.json itself that ran and failed (failure, timed_out),
 # the steps --log-failed prints. An action_required run (awaiting a maintainer's approval)
 # and a startup_failure run never started: they have no jobs and GitHub no log for them.
