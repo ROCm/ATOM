@@ -1,4 +1,6 @@
 # SPDX-License-Identifier: MIT
+# Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026 ATOM Project Contributors
 """Admission gates, empty ranks and exact production owner accounting."""
 
 import json
@@ -8,6 +10,7 @@ from types import SimpleNamespace
 import numpy as np
 import pytest
 import torch
+from conftest import require_gpu_stack
 
 from atom.model_ops.attentions.pool_layout.v41_pool_geometry import V41PoolGeometry
 from atom.models.deepseek_v41.config import (
@@ -15,6 +18,8 @@ from atom.models.deepseek_v41.config import (
     validate_runtime_config,
     validate_tbo_parallelism,
 )
+from atom.models.deepseek_v41.mono.config import atom_refusal, config_refusal
+from atom.mono.runtime import deployment
 from tests.attentions.deepseek_v41.helpers import PagedRequest, begin_step
 
 
@@ -22,14 +27,139 @@ def _runtime_pieces():
     """The cache and the runtime model, which reach AITER through their ops.
 
     Everything else in this module is admission and geometry arithmetic, which
-    a CPU-only runner can and should still check -- so these two come in here
-    rather than at module scope.
+    a host without the GPU stack can and should still check -- so these two
+    come in here rather than at module scope.
     """
-    pytest.importorskip("aiter", reason="the paged cache and runtime reach AITER")
+    require_gpu_stack("aiter", reason="the paged cache and runtime reach AITER")
     from atom.model_ops.attentions.deepseek_v41.cache import PagedAttentionCache
     from atom.models.deepseek_v41.runtime import DeepseekV41RuntimeModel
 
     return PagedAttentionCache, DeepseekV41RuntimeModel
+
+
+@pytest.mark.parametrize("replay, expected", [(True, [19]), (False, [19, 20, 39])])
+def test_model_eplb_boundary_and_collection(replay, expected):
+    from aiter_stub import atom_without_aiter
+
+    # Exercise the real model and collector on CPU, with only external GPU
+    # kernel imports substituted, as the model-op CPU tests do.
+    with atom_without_aiter() as load:
+        model_cls = load("atom.models.deepseek_v41.runtime").DeepseekV41RuntimeModel
+        collect_ep_moe_layers = load("atom.model_ops.eplb").collect_ep_moe_layers
+        model = model_cls.__new__(model_cls)
+        torch.nn.Module.__init__(model)
+        model.replay, model.decoder_start = replay, 20
+        model.layers = torch.nn.ModuleList()
+        for layer_id in (19, 20, 39):
+            layer = torch.nn.Module()
+            layer.layer_id, layer.use_ep = layer_id, True
+            layer.w13_weight = torch.zeros(1)
+            layer.w2_weight = torch.zeros(1)
+            model.layers.append(layer)
+        assert model.eplb_layer_end == (20 if replay else None)
+        assert sorted(collect_ep_moe_layers(model)) == expected
+
+
+@pytest.mark.parametrize(
+    "requested, unsupported, expected",
+    [(True, False, 20), (False, False, None), (True, True, None)],
+)
+def test_runtime_decides_eplb_layout_before_allocating_layers(
+    monkeypatch, requested, unsupported, expected
+):
+    from aiter_stub import atom_without_aiter
+
+    with atom_without_aiter() as load:
+        runtime = load("atom.models.deepseek_v41.runtime")
+        captured = []
+
+        def construct_model(model, hf_config, **kwargs):
+            torch.nn.Module.__init__(model)
+            captured.append(kwargs["eplb_layer_end"])
+            model.layers = torch.nn.ModuleList()
+
+        monkeypatch.setattr(
+            runtime.DeepseekV41MultimodalModel, "__init__", construct_model
+        )
+        monkeypatch.setattr(
+            runtime.DeepseekV41RuntimeModel, "_build_replay_stages", lambda *args: None
+        )
+        monkeypatch.setattr(runtime, "_Backbone", lambda **kwargs: torch.nn.Identity())
+        hf = SimpleNamespace(
+            num_hidden_layers=40,
+            kv_source_layer_ids=[2, 8, 14, 20],
+            engram_layer_ids=[39] if unsupported else [1, 14],
+        )
+        config = SimpleNamespace(
+            hf_config=hf,
+            enable_decoder_swa_bounded_replay=requested,
+            max_model_len=8192,
+            online_quant_config=None,
+            compilation_config=SimpleNamespace(static_forward_context={}),
+        )
+        model = runtime.DeepseekV41RuntimeModel(config)
+        assert captured == [expected]
+        assert model.eplb_layer_end == expected
+
+
+def test_mono_eplb_refusal_is_cpu_tested(monkeypatch):
+    monkeypatch.setattr(deployment, "_gfx", lambda: "gfx950")
+    monkeypatch.setattr(deployment, "is_vllm", lambda: False)
+    monkeypatch.setattr(deployment, "is_sglang", lambda: False)
+    monkeypatch.setenv("ATOM_MONO_ENABLE", "1")
+    monkeypatch.setenv("ATOM_DSV41_SIDE_STREAMS", "0")
+    fixture = Path(__file__).parents[2] / "models/deepseek_v41/fixtures/config.json"
+    config = runtime_config(
+        hf_config=normalize_hf_config(json.loads(fixture.read_text())),
+        enable_expert_parallel=False,
+        is_multinode_tp=False,
+    )
+    assert config_refusal(config) is None
+    assert atom_refusal(config) is None
+    config.eplb_enable = True
+    config.eplb_config = SimpleNamespace(num_redundant_experts=0)
+    assert config_refusal(config) is None
+    assert atom_refusal(config) is None
+    # ATOM's MoE kernel's constraint alone: the shared premises still hold
+    for redundant in (1, 8):
+        config.eplb_config = SimpleNamespace(num_redundant_experts=redundant)
+        assert config_refusal(config) is None
+        assert atom_refusal(config) == "EPLB with redundant experts"
+    # EPLB on decode load: the mono MoE records no expert load, so neither
+    # mono path serves (the steps it served would commit empty load)
+    config.eplb_config = SimpleNamespace(num_redundant_experts=0)
+    monkeypatch.setenv("ATOM_EPLB_DECODE_STATS", "1")
+    assert "ATOM_EPLB_DECODE_STATS" in config_refusal(config)
+    config.eplb_enable = False
+    assert config_refusal(config) is None
+
+
+def test_mono_refuses_megamoe_only_under_weight_updates(monkeypatch):
+    """MegaMoE's routed experts are its own copies, which a rollout sync does
+    not rewrite: the layer-kernel path refuses them under a runner that takes
+    weight updates, by name, and serves them under any other."""
+    import atom.models.deepseek_v41.mono.config as mono_config
+
+    monkeypatch.setattr(deployment, "_gfx", lambda: "gfx950")
+    monkeypatch.setattr(deployment, "is_vllm", lambda: False)
+    monkeypatch.setattr(deployment, "is_sglang", lambda: False)
+    monkeypatch.setenv("ATOM_MONO_ENABLE", "1")
+    monkeypatch.setenv("ATOM_DSV41_SIDE_STREAMS", "0")
+    fixture = Path(__file__).parents[2] / "models/deepseek_v41/fixtures/config.json"
+    config = runtime_config(
+        hf_config=normalize_hf_config(json.loads(fixture.read_text())),
+        enable_expert_parallel=False,
+        is_multinode_tp=False,
+        moe_backend="mega",
+    )
+    monkeypatch.setattr(mono_config, "_takes_weight_updates", lambda c: False)
+    assert atom_refusal(config) is None
+    monkeypatch.setattr(mono_config, "_takes_weight_updates", lambda c: True)
+    assert atom_refusal(config) == (
+        "MegaMoE's routed expert copies under rollout weight updates"
+    )
+    config.moe_backend = "standard"
+    assert atom_refusal(config) is None
 
 
 def test_production_geometry_has_only_four_global_owners():
@@ -85,6 +215,7 @@ def runtime_config(**overrides):
         "plugin_config": None,
         "online_quant_config": None,
         "eplb_enable": False,
+        "moe_backend": "standard",
         "kv_cache_dtype": "bf16",
         "index_cache_dtype": "fp8",
         "kv_cache_block_size": 16,
@@ -94,6 +225,7 @@ def runtime_config(**overrides):
         "enable_encoder_swa_bounded_replay": False,
     }
     fields.update(overrides)
+    vars(fields["hf_config"]).setdefault("fp4ptpc", False)
     return SimpleNamespace(**fields)
 
 
@@ -111,7 +243,6 @@ def runtime_config(**overrides):
         {"kv_transfer_config": {"connector": "moriio"}},
         {"enable_rapidserve": True},
         {"online_quant_config": {}},
-        {"eplb_enable": True},
         {"kv_cache_dtype": "fp16"},
         {"index_cache_dtype": "bf16"},
         {"kv_cache_block_size": 3},
@@ -152,10 +283,25 @@ def test_mp_store_and_mooncake_are_the_kv_transfers_admitted():
         validate_runtime_config(
             runtime_config(kv_transfer_config={"kv_connector": "mooncake"})
         )
+    # The shared UMBP L1 pool, like the Store, moves PAGEs and replays state.
+    umbp_pool = {
+        "kv_connector": "umbp_pool",
+        "kv_connector_extra_config": {"address": "unix:///unused"},
+    }
+    validate_runtime_config(
+        runtime_config(
+            kv_transfer_config=umbp_pool,
+            enable_encoder_swa_bounded_replay=True,
+            kv_cache_block_size=256,
+        )
+    )
+    with pytest.raises(ValueError, match="shared UMBP L1 pool without encoder SWA"):
+        validate_runtime_config(runtime_config(kv_transfer_config=umbp_pool))
     for connector in ("lmcache_offload", "moriio"):
         with pytest.raises(
             ValueError,
-            match="KV transfer other than lmcache_mp, mooncake_store or mooncake",
+            match="KV transfer other than lmcache_mp, mooncake_store, mooncake or "
+            "umbp_pool",
         ):
             validate_runtime_config(
                 runtime_config(kv_transfer_config={"kv_connector": connector})
@@ -754,7 +900,7 @@ def test_the_attention_output_buffer_is_one_row_per_token_not_per_sequence():
     """
     import torch
 
-    pytest.importorskip("aiter", reason="the attention module reaches AITER")
+    require_gpu_stack("aiter", reason="the attention module reaches AITER")
     from atom.plugin.vllm.v41_core_overrides import _attn_out_buffer
 
     heads, head_dim = 16, 512
@@ -775,6 +921,27 @@ def test_the_attention_output_buffer_is_one_row_per_token_not_per_sequence():
         assert (
             out.shape[:-2].numel() == tokens
         ), f"{shape} gave {out.shape[:-2].numel()} rows, expected {tokens}"
+
+
+@pytest.mark.parametrize(
+    "override",
+    [
+        {"enable_expert_parallel": True},
+        {
+            "parallel_config": SimpleNamespace(data_parallel_size=2),
+            "enable_dp_attention": True,
+        },
+    ],
+)
+def test_fp4ptpc_runs_only_tensor_parallel(override):
+    fp4ptpc = {
+        "hf_config": SimpleNamespace(sliding_window=128, fp4ptpc=True),
+        "online_quant_config": {"layer_quant_config": {"*.ffn.experts*": "ptpc_fp8"}},
+        "enable_expert_parallel": False,
+    }
+    validate_runtime_config(runtime_config(**fp4ptpc))
+    with pytest.raises(ValueError, match="FP4PTPC with expert or data parallel"):
+        validate_runtime_config(runtime_config(**{**fp4ptpc, **override}))
 
 
 def test_pd_store_requires_bounded_replay_for_the_offload_leaf():

@@ -234,7 +234,9 @@ class _Dest:
             region_block_bytes=[PAGE_BYTES] * num_regions,
             region_indices=list(range(num_regions)),
             send=lambda addr, parts: self.sent.append((addr, parts)),
-            finish=lambda req, failed: self.finished.append((req, failed)),
+            finish=lambda req, failed, started_writes: self.finished.append(
+                (req, failed)
+            ),
             table_segments=segment_table_capacity(pool_slots * 64),
         )
         pool = self.recv.pool
@@ -702,7 +704,7 @@ def test_a_failed_report_does_not_stop_the_sweep():
         dest.recv.begin(req_id, 5, [1], {0: "stage0"})
         assert dest.recv.stage_acked(req_id, 0, 5, time.monotonic() - 1)
 
-    def finish(req_id, failed):
+    def finish(req_id, failed, started_writes):
         if req_id == "a":
             raise RuntimeError("notify socket gone")
         dest.finished.append((req_id, failed))
@@ -1260,6 +1262,7 @@ def test_landing_requests_complete_through_the_receiver():
     conn._pending_handoffs = {}
     conn._pending_recv_stages = {}
     conn._pending_recv_failed = set()
+    conn._pending_recv_started_writes = set()
     conn._pending_recv_nonce = {}
     conn._pending_recv_acks = {}
     conn._release_targets = {}
@@ -1353,6 +1356,8 @@ def _listen(monkeypatch, mc, listener, messages):
 def _consumer(mc, dest):
     conn = object.__new__(mc.MooncakeConnector)
     conn._landing = dest.recv
+    conn._completion_lock = threading.Lock()
+    conn._pending_handoffs = {}
     return conn
 
 
@@ -1517,6 +1522,35 @@ def test_unreadable_landing_fields_do_not_stop_the_write_listener(monkeypatch):
     assert sent.pop("_deadline") > time.monotonic()
     assert sent == request
     assert conn._landing_credits.acquire("d0", 1, 0) == 0
+
+
+def test_a_chunked_write_request_adopts_its_landing_partition_on_arrival(
+    monkeypatch,
+):
+    # A chunked PAGE transfer waits for P's admission before a send worker
+    # takes it, and no worker adopts a partition: the listener does, as the
+    # request arrives, as for any other request.
+    mc = _mooncake()
+    conn = object.__new__(mc.MooncakeConnector)
+    conn._side_channel_port = 1
+    conn._landing_credits = LandingCredits()
+    conn._dispatch_ready_chunked_requests = lambda: None
+    request = {
+        "request_id": "r",
+        "consumer_host": "d",
+        "consumer_rpc_port": 1,
+        "chunked_transfer": True,
+        "mla_landing": {"epoch": 7, "base": 0, "slot_bytes": 64, "slots": [3]},
+    }
+    _listen(
+        monkeypatch,
+        mc,
+        conn._write_listener,
+        [(mc.MSG_WRITE_REQUEST, msgpack.dumps(request))],
+    )
+    [(queued, _)] = conn._pending_chunked_requests
+    assert queued == request
+    assert conn._landing_credits.acquire("d:1", 7, 0) == 3
 
 
 # ---------------------------------------------------------------------------

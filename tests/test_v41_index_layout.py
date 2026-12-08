@@ -1,4 +1,6 @@
 # SPDX-License-Identifier: MIT
+# Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026 ATOM Project Contributors
 """CPU checks for V4.1 FP4 layout selection and cache compatibility."""
 
 import ast
@@ -12,6 +14,7 @@ from unittest.mock import Mock
 
 import pytest
 import torch
+from conftest import gpu_stack_import
 
 import atom.config as config_module
 from atom.config import CompilationConfig, Config
@@ -96,6 +99,10 @@ def test_startup_snapshots_runtime_layout_for_scheduler_and_worker(
     assert worker.index_cache_layout == expected
     assert offcfg.build_page_namespace(worker, cfg, 4) == scheduler_namespace
     assert worker.compute_hash() == compile_hash
+    # FP4PTPC traces other GEMMs than the native checkpoint.
+    worker.hf_config.fp4ptpc = True
+    assert worker.compute_hash() != compile_hash
+    worker.hf_config.fp4ptpc = False
     worker.index_cache_layout = "natural" if expected != "natural" else "mfma"
     assert offcfg.build_page_namespace(worker, cfg, 4) != scheduler_namespace
     assert worker.compute_hash() != compile_hash
@@ -298,11 +305,13 @@ def test_pd_checks_physical_layout_before_writing(
         _block_head_major_runs=(),
         _per_block_bytes_list=[r.unit_bytes for r in src],
         _MAX_RDMA_ENTRIES_PER_BATCH=4096,
+        _MAX_RDMA_CHUNK_BYTES=2 * 1024 * 1024 * 1024 - 64 * 1024,
         _rdma_write=writes,
     )
-    connector._block_plan = types.MethodType(
-        mooncake_page_writer["_block_plan"], connector
-    )
+    for name in ("_block_plan", "_rdma_chunk_units", "_block_runs"):
+        setattr(
+            connector, name, types.MethodType(mooncake_page_writer[name], connector)
+        )
     request = {
         "consumer_block_base_addrs": [r.base_addr for r in dst],
         "consumer_block_bpb": [r.unit_bytes for r in dst],
@@ -327,8 +336,8 @@ def test_pd_checks_physical_layout_before_writing(
 
 @pytest.mark.parametrize("fp4", [False, True])
 def test_reference_score_weight_contract(fp4):
-    pytest.importorskip("aiter")
-    from atom.models.deepseek_v41.mono.check import check_index_score
+    check_mod = gpu_stack_import("atom.models.deepseek_v41.mono.check")
+    check_index_score = check_mod.check_index_score
 
     original = torch.tensor([[0.125, -2.5, 0.0, 17.0]], dtype=torch.bfloat16)
     scale = 1.0 / 64

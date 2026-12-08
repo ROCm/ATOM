@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2024-2025, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2024-2025 ATOM Project Contributors
 
 import contextlib
 import copy
@@ -33,12 +34,11 @@ from packaging import version
 from packaging.version import Version
 from transformers import PretrainedConfig
 
+from atom.process_env import scoped_env
 from atom.utils.custom_register import direct_register_custom_op
 
 if TYPE_CHECKING:
     from atom.config import Config
-
-from unittest.mock import patch
 
 logger = logging.getLogger("atom")
 
@@ -105,7 +105,8 @@ def set_device_control_env_var(config: "Config", local_dp_rank: int):
 
     Making it set a real ``HIP_VISIBLE_DEVICES`` was tried and reverted. The
     mask renumbers devices in the child (``cuda:0`` becomes the first *visible*
-    GPU), but ``ModelRunner._setup_device_and_distributed`` independently
+    GPU), but ``ModelRunner._setup_device_and_distributed`` (by default
+    ``init_model_env`` in model_setup.py; the rollout runner overrides it)
     computes an ABSOLUTE index -- ``local_dp_rank * tp_size + rank`` -- and
     selects ``cuda:{that}``. The two offsets compound: with ``-dp 4 -tp 2``,
     DP rank 1 would get a mask of "2,3" (two visible devices) and then ask for
@@ -123,7 +124,7 @@ def set_device_control_env_var(config: "Config", local_dp_rank: int):
     logger.debug(
         "%s=%s for local DP rank %d (inert placeholder)", evar, value, local_dp_rank
     )
-    with patch.dict(os.environ, values=((evar, value),)):
+    with scoped_env(VLLM_DEVICE_CONTROL_ENV_VAR_PLACEHOLDER=value):
         yield
 
 
@@ -443,6 +444,14 @@ def get_zmq_base_path() -> str:
 def get_open_zmq_ipc_path() -> str:
     base_rpc_path = get_zmq_base_path()
     return f"ipc://{base_rpc_path}/{uuid4()}"
+
+
+def get_engine_inbound_addr(remote_host: str | None) -> str:
+    """A fresh address the engine binds for its workers to send to: IPC when
+    they all run on its node, TCP on `remote_host` when some run on another."""
+    if remote_host is None:
+        return get_open_zmq_ipc_path()
+    return get_tcp_uri(remote_host, get_open_port())
 
 
 def get_engine_client_zmq_addr(local_only: bool, host: str, port: int = 0) -> str:

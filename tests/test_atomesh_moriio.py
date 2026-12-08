@@ -176,6 +176,8 @@ class DeepSeekV3AttributionCellsTest(unittest.TestCase):
 LOW_LATENCY_DECODE_CELLS = {
     ("DeepSeek-V3", "1p1d_dpa8_ep8_ll_moriio"): (2, 1, True),
     ("DeepSeek-V3", "1p1d_dpa16_ep16_ll_moriio"): (4, 2, True),
+    ("DeepSeek-V4-Pro", "1p1d_dpa8_ep8_ll_moriio"): (2, 1, False),
+    ("DeepSeek-V4-Pro", "1p1d_dpa16_ep16_ll_moriio"): (4, 2, False),
     ("Kimi-K2.5-MXFP4", "1p1d_dpa8_ep8_ll_moriio"): (2, 1, False),
     ("Kimi-K2.5-MXFP4", "1p1d_dpa16_ep16_ll_moriio"): (4, 2, False),
     ("Kimi-K3-MXFP4", "1p1d_dpa16_ep16_ll_moriio"): (4, 2, False),
@@ -185,6 +187,9 @@ INTER_NODE_LL_GEOMETRY = {
     "MORI_EP_RDMA_BLOCK_NUM": "32",
     "MORI_EP_WARP_PER_BLOCK": "8",
 }
+# Leaves the warp count, host proxy and batched-token budget to the aiter,
+# launcher and engine defaults.
+DEFAULTED_LL_MODELS = {"DeepSeek-V4-Pro"}
 
 
 class LowLatencyDecodeCellsTest(unittest.TestCase):
@@ -232,12 +237,19 @@ class LowLatencyDecodeCellsTest(unittest.TestCase):
             if per_worker == 1:
                 for key in INTER_NODE_LL_GEOMETRY:
                     self.assertIsNone(env["decode"].get(key))
+                for role in ("prefill", "decode"):
+                    self.assertIsNone(env[role].get("MORI_ENABLE_HOST_PROXY"))
                 continue
+            defaulted = cell["model"] in DEFAULTED_LL_MODELS
+            expected = dict(INTER_NODE_LL_GEOMETRY)
+            if defaulted:
+                expected["MORI_EP_WARP_PER_BLOCK"] = None
             decode = {key: env["decode"].get(key) for key in INTER_NODE_LL_GEOMETRY}
-            self.assertEqual(decode, INTER_NODE_LL_GEOMETRY)
+            self.assertEqual(decode, expected)
             self.assertEqual(cell["server_args"]["gpu_memory_utilization"], 0.70)
             for role in ("prefill", "decode"):
-                self.assertEqual(env[role]["MORI_ENABLE_HOST_PROXY"], "1")
+                proxy = env[role].get("MORI_ENABLE_HOST_PROXY")
+                self.assertEqual(proxy, None if defaulted else "1")
                 self.assertEqual(env[role]["ATOM_DP_LM_HEAD_MODE"], "default")
 
     def test_only_fp8_moe_keeps_the_shared_expert_separate(self):
@@ -252,7 +264,11 @@ class LowLatencyDecodeCellsTest(unittest.TestCase):
             self.assertEqual(cell["env"]["common"]["MORI_SHMEM_HEAP_SIZE"], "16G")
             # MoRI sizes its EP buffers from this per-rank budget, and 32768
             # overflows the 16 GiB heap at EP16.
-            self.assertLessEqual(cell["server_args"]["max_num_batched_tokens"], 16384)
+            batched = cell["server_args"].get("max_num_batched_tokens")
+            if cell["model"] in DEFAULTED_LL_MODELS:
+                self.assertIsNone(batched)
+            else:
+                self.assertLessEqual(batched, 16384)
             self.assertTrue(cell["eval_only"])
             self.assertEqual(cell["accuracy"]["threshold"], 0.90)
 
@@ -318,10 +334,11 @@ class KimiK3MoriIOCellTest(unittest.TestCase):
         )
 
 
+SPUR_NIGHTLY = "10 16 * * *"
 SPUR_MORIIO = "10 4 * * *"
 # atomesh-benchmark.yaml's model root for the Spur lane.
 SPUR_MODEL_ROOT = "/data/junyyang/models"
-MORIIO_MODELS = ("DeepSeek-V3", "Kimi-K2.5-MXFP4", "Kimi-K3-MXFP4")
+MORIIO_MODELS = ("DeepSeek-V3", "DeepSeek-V4-Pro", "Kimi-K2.5-MXFP4", "Kimi-K3-MXFP4")
 
 
 def is_moriio(cell: dict) -> bool:
@@ -329,29 +346,31 @@ def is_moriio(cell: dict) -> bool:
 
 
 class MoriIOScheduleTest(unittest.TestCase):
-    """MoRI IO accuracy is the only scheduled run, on the Spur lane."""
+    """MoRI IO accuracy runs every night on the Spur lane, apart from the nightly."""
 
     @classmethod
     def setUpClass(cls):
         cls.workflow = load_workflow()
         cls.matrix_script = workflow_step(cls.workflow, "matrix")
-        cls.moriio_cells = cls.matrix()
+        cls.moriio_cells = cls.matrix(SPUR_MORIIO)
+        cls.nightly_cells = cls.matrix(SPUR_NIGHTLY)
 
     @classmethod
-    def lane(cls) -> dict[str, str]:
+    def lane(cls, schedule: str) -> dict[str, str]:
         return {
-            name: github_expressions(value, "schedule", SPUR_MORIIO)
+            name: github_expressions(value, "schedule", schedule)
             for name, value in cls.workflow["env"].items()
         }
 
     @classmethod
-    def matrix(cls) -> list[dict]:
-        """Run the workflow's matrix step as the MoRI IO schedule would."""
+    def matrix(cls, schedule: str) -> list[dict]:
+        """Run the workflow's matrix step as the given schedule would."""
         cells, _ = run_matrix_step(
             cls.matrix_script,
             dict(
-                cls.lane(),
+                cls.lane(schedule),
                 GITHUB_EVENT_NAME="schedule",
+                EVENT_SCHEDULE=schedule,
                 SUITE="nightly",
                 RUN_ALL_MODELS="true",
                 MODEL_NAMES="",
@@ -363,18 +382,23 @@ class MoriIOScheduleTest(unittest.TestCase):
         )
         return cells
 
-    def test_the_moriio_cron_is_the_only_schedule_and_runs_on_the_spur_lane(self):
+    def test_the_moriio_cron_runs_on_the_spur_lane_like_the_nightly(self):
         # PyYAML reads the workflow's `on:` key as True.
         self.assertEqual(
-            [entry["cron"] for entry in self.workflow[True]["schedule"]],
-            [SPUR_MORIIO],
+            {entry["cron"] for entry in self.workflow[True]["schedule"]},
+            {SPUR_NIGHTLY, SPUR_MORIIO},
         )
+        self.assertEqual(self.lane(SPUR_MORIIO), self.lane(SPUR_NIGHTLY))
         runner = "ATOMESH_SLURM_SUBMIT_RUNNER"
-        self.assertEqual(self.lane()[runner], "atomesh-cicd-mi350")
+        self.assertEqual(self.lane(SPUR_MORIIO)[runner], "atomesh-cicd-mi350")
 
-    def test_scheduled_runs_use_the_moriio_concurrency_group(self):
+    def test_the_moriio_cron_has_a_concurrency_group_of_its_own(self):
         group = self.workflow["concurrency"]["group"]
         prefix = "Atomesh Benchmark-refs/heads/main-"
+        self.assertEqual(
+            github_expressions(group, "schedule", SPUR_NIGHTLY),
+            prefix + "schedule-atomesh-cicd-mi350",
+        )
         self.assertEqual(
             github_expressions(group, "schedule", SPUR_MORIIO),
             prefix + "schedule-atomesh-cicd-mi350-moriio",
@@ -399,6 +423,10 @@ class MoriIOScheduleTest(unittest.TestCase):
             twin = expected[(cell["model"], cell["name"])]
             for key in ("suite", "service", "server_args", "env", "accuracy"):
                 self.assertEqual(cell[key], twin[key], (cell["name"], key))
+
+    def test_the_nightly_leaves_moriio_to_its_own_schedule(self):
+        self.assertTrue(self.nightly_cells)
+        self.assertFalse([cell["id"] for cell in self.nightly_cells if is_moriio(cell)])
 
     def test_deepseek_v3_finds_its_weights_on_the_spur_lane(self):
         dsv3 = [cell for cell in self.moriio_cells if cell["model"] == "DeepSeek-V3"]

@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2024-2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2024-2026 ATOM Project Contributors
 
 from __future__ import annotations
 
@@ -334,8 +335,8 @@ def test_parallel_strategy_collapses_fully_replicated_mla(monkeypatch):
 
 
 def test_auto_rank_collapse_is_off_for_a_draft_with_its_own_pool(monkeypatch):
-    """A DSpark draft whose backend owns a KV pool appends per-rank PAGE
-    regions, so a replicated MLA target no longer collapses."""
+    """A DSpark draft whose attention family is in `DRAFT_POOL_FAMILIES` appends
+    per-rank PAGE regions, so a replicated MLA target no longer collapses."""
     from atom.utils import selector
 
     owns_pool = {"value": True}
@@ -1726,6 +1727,7 @@ def test_worker_pre_submit_drops_are_immediately_terminal(
         _step_event(worker),
     )
 
+    _settle(worker)
     output = worker.get_finished()
 
     assert output.failed_loading == {load_operation}
@@ -2474,18 +2476,18 @@ def test_pages_are_read_only_through_the_derived_lists():
         transfer.block_tensor_views.append(transfer.block_tensor_views[0])
 
 
-def test_merge_pages_appends_a_draft_and_takes_the_gcd_replication():
+def test_merging_a_draft_appends_its_pages_and_takes_the_gcd_replication():
     target = KVTransferTensors(
         pages=[page_region(torch.zeros(2, 4, dtype=torch.uint8), semantic_role="t")],
         tp_replication_factor=8,
     )
-    target.merge_pages(KVTransferTensors(tp_replication_factor=1))
+    target.merge_pages_and_slot_regions(KVTransferTensors(tp_replication_factor=1))
     assert target.tp_replication_factor == 8  # nothing merged, nothing changes
     draft = KVTransferTensors(
         pages=[page_region(torch.zeros(2, 2, dtype=torch.uint8), semantic_role="d")],
         tp_replication_factor=1,
     )
-    target.merge_pages(draft)
+    target.merge_pages_and_slot_regions(draft)
     assert [r.semantic_role for r in target.block_regions] == ["t", "d"]
     assert len(target.block_tensor_views) == 2
     assert target.tp_replication_factor == 1
