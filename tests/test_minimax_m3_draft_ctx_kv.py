@@ -325,3 +325,89 @@ def test_ctx_rope_cache_one_launch(rows, fp8, heads):
         rot.sin_cache.squeeze(-2).squeeze(-2), shuffled, H, R, 1e-6, "fp8" if fp8 else "auto",
     )  # fmt: skip
     assert not bits(other[0]).any()
+
+
+@pytest.mark.parametrize("fp8", [False, True])
+def test_fused_ctx_rope_writes_the_per_layer_caches(fp8):
+    """`MiniMaxM3DSpark._fused_ctx_rope` (the layers-alike check, the stacked
+    k_norm weights, the cos/sin views and each layer's bound cache) writes
+    what each layer's own `_norm_rope_write` does, bit for bit; layers that
+    differ (a k_norm eps) take the per-layer writes."""
+    torch.manual_seed(fp8)
+    L, Hk, D, R, P16, MAXPOS, rows = 5, 2, 128, 64, 64, 8192, 64
+    dt = torch.float8_e4m3fn if fp8 else torch.bfloat16
+    X = 16 // torch.empty(0, dtype=dt).element_size()
+    kv = (torch.randn(rows, L * 2 * Hk * D, device="cuda") * 2).to(torch.bfloat16)
+    positions = torch.randint(0, MAXPOS, (rows,), device="cuda", dtype=torch.int64)
+    slots = torch.randperm(P16 * 16, device="cuda")[:rows].to(torch.int64)
+    slots[::7] = -1
+    inv = 1.0 / (10000 ** (torch.arange(0, R, 2, device="cuda").float() / R))
+    ang = torch.arange(MAXPOS, device="cuda").float()[:, None] * inv[None, :]
+    cos = ang.cos().to(torch.bfloat16)[:, None, None, :]
+    sin = ang.sin().to(torch.bfloat16)[:, None, None, :]
+
+    def pool():
+        k = torch.zeros(L, P16, Hk, D // X, 16, X, device="cuda", dtype=dt)
+        v = torch.zeros(L, P16, Hk, 16 // X, D, X, device="cuda", dtype=dt)
+        ks = torch.zeros(L, P16, Hk, 16, device="cuda") if fp8 else None
+        vs = torch.zeros(L, P16, Hk, 16, device="cuda") if fp8 else None
+        return k, v, ks, vs
+
+    def attns(p, k_eps=(1e-6,) * L):
+        out = []
+        for i in range(L):
+            a = SimpleNamespace(
+                num_kv_heads=Hk, head_dim=D, kv_size=Hk * D,
+                kv_cache_dtype="fp8" if fp8 else "auto",
+                q_norm=SimpleNamespace(
+                    weight=torch.ones(D, device="cuda", dtype=torch.bfloat16),
+                    variance_epsilon=1e-6,
+                ),
+                k_norm=SimpleNamespace(
+                    weight=(torch.randn(D, device="cuda") * 0.3).to(torch.bfloat16),
+                    variance_epsilon=k_eps[i],
+                ),
+                rotary_emb=SimpleNamespace(rotary_dim=R, cos_cache=cos, sin_cache=sin),
+            )  # fmt: skip
+            a.k_norm.weight = nn.Parameter(a.k_norm.weight, requires_grad=False)
+            a._bound_cache = lambda i=i: tuple(None if t is None else t[i] for t in p)
+            out.append(a)
+        return out
+
+    def model():
+        m = dspark.MiniMaxM3DSpark.__new__(dspark.MiniMaxM3DSpark)
+        nn.Module.__init__(m)
+        m._ctx_kw, m._ctx_rope_logged = None, False
+        return m
+
+    def per_layer(layers):
+        for i, a in enumerate(layers):
+            k = kv[:, 2 * i * a.kv_size : (2 * i + 1) * a.kv_size]
+            v = kv[:, (2 * i + 1) * a.kv_size : (2 * i + 2) * a.kv_size]
+            dspark.M3DSparkAttention._norm_rope_write(
+                a, k, k, v, 0, positions, slots, a._bound_cache()
+            )
+
+    def bits(t):
+        return t.view(torch.uint8) if t.element_size() == 1 else t
+
+    ref, got = pool(), pool()
+    ref_attns = attns(ref)
+    per_layer(ref_attns)
+    got_attns = attns(got)
+    for a, b in zip(got_attns, ref_attns):
+        a.k_norm.weight.data.copy_(b.k_norm.weight.data)
+    m = model()
+    assert m._fused_ctx_rope(kv, positions, slots, got_attns)
+    for a, b in zip(ref, got):
+        if a is not None:
+            assert torch.equal(bits(a), bits(b))
+
+    # a layer with another k_norm eps: declined, nothing written
+    other = pool()
+    m = model()
+    assert not m._fused_ctx_rope(
+        kv, positions, slots, attns(other, k_eps=(1e-6,) * (L - 1) + (1e-5,))
+    )
+    assert m._ctx_kw is False
+    assert not bits(other[0]).any()

@@ -956,7 +956,9 @@ class MiniMaxM3DSpark(DSparkDraftModel):
         self._bt16 = None
         # `_context_kv_weight`, built on first use (after the weights load)
         self._ctx_kv = None
-        # `_fused_ctx_rope`'s stacked k_norm weights (False: the layers differ)
+        # `_fused_ctx_rope`'s stacked k_norm weights (False: the layers differ),
+        # a copy taken on first use: like `_ctx_kv`, an in-place weight reload
+        # after it is not seen
         self._ctx_kw = None
         self._ctx_rope_logged = False
         # `build_block_metadata`'s buffers and launch widths: keyed by T (the
