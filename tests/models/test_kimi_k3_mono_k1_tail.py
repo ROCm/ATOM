@@ -86,12 +86,14 @@ def _resources(launcher):
     return r
 
 
+@pytest.mark.parametrize("w8", [False, True])
 @pytest.mark.parametrize("state16", [False, True])
 @pytest.mark.parametrize("rows", [5, 10, 20, 30])
-def test_compile_has_no_qk_hand_off(rows, state16, tmp_path, monkeypatch):
+def test_compile_has_no_qk_hand_off(rows, state16, w8, tmp_path, monkeypatch):
     """Chunk tasks (5, 10 rows) and head tasks over four and two parts (20,
     30; 20 with the weights two units ahead), ReplaySSM records issued with
-    the inputs (replay_cap 16): no QK region, no spill."""
+    the inputs (replay_cap 16), bf16 and FP8 (``w8``) weights: no QK region,
+    no spill."""
     assert not k1.head_tasks(10, 5) and k1.head_tasks(20, 5)
     assert k1.head_parts(20, 5) == 4 and k1.head_parts(30, 5) == 2
     monkeypatch.setenv("ARCH", "gfx950")
@@ -105,6 +107,7 @@ def test_compile_has_no_qk_hand_off(rows, state16, tmp_path, monkeypatch):
         state16=state16,
         replay_cap=16,
         replay_window=5,
+        w8=w8,
         **k1.gemv_staging(rows),
     )
     launcher = k1.build(key)
@@ -113,4 +116,6 @@ def test_compile_has_no_qk_hand_off(rows, state16, tmp_path, monkeypatch):
     assert "qk" not in {a.region for a in rec.accesses}
     r = _resources(launcher)
     assert r["scratch"] == r["vgpr_spill"] == 0, r
-    print({"rows": rows, "state16": state16, "vgpr": r["vgpr"], "lds": r["lds"]})
+    print(
+        {"rows": rows, "state16": state16, "w8": w8, "vgpr": r["vgpr"], "lds": r["lds"]}
+    )

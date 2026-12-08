@@ -74,13 +74,14 @@ def _resources(launcher):
     return r
 
 
+@pytest.mark.parametrize("w8", [False, True])
 @pytest.mark.parametrize("rows", [5, 10, 20, 60])
-def test_compile_takes_the_front(rows, tmp_path, monkeypatch):
+def test_compile_takes_the_front(rows, w8, tmp_path, monkeypatch):
     """ESTG only where ``moe.yield_pays``."""
     monkeypatch.setenv("ARCH", "gfx950")
     monkeypatch.setenv("FLYDSL_RUNTIME_CACHE_DIR", str(tmp_path))
     cuda_was_initialized = torch.cuda.is_initialized()
-    launcher = k2.build(k2.K2Build(tokens=rows, nblocks=4))
+    launcher = k2.build(k2.K2Build(tokens=rows, nblocks=4, w8=w8))
     rec = trace(launcher, k2.ABI)
     assert not rec.unnamed
     access = {(a.stage, a.region, a.space, a.kind) for a in rec.accesses}
@@ -96,4 +97,4 @@ def test_compile_takes_the_front(rows, tmp_path, monkeypatch):
     else:
         assert not {a for a in access if a[1] == "estg"}
     assert cuda_was_initialized or not torch.cuda.is_initialized()
-    print({"rows": rows, "vgpr": r["vgpr"], "lds": r["lds"]})
+    print({"rows": rows, "w8": w8, "vgpr": r["vgpr"], "lds": r["lds"]})

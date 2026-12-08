@@ -122,14 +122,15 @@ def _resources(launcher):
     return r
 
 
+@pytest.mark.parametrize("w8", [False, True])
 @pytest.mark.parametrize("rows", [5, 15, 20, 25, 55, 60])
-def test_compile_takes_the_hand_offs(rows, tmp_path, monkeypatch):
+def test_compile_takes_the_hand_offs(rows, w8, tmp_path, monkeypatch):
     monkeypatch.setenv("ARCH", "gfx950")
     monkeypatch.setenv("FLYDSL_RUNTIME_CACHE_DIR", str(tmp_path))
     # on a GPU runner an earlier test may have initialized CUDA; the build
     # itself must not
     cuda_was_initialized = torch.cuda.is_initialized()
-    launcher = k2.build(k2.K2Build(tokens=rows, nblocks=4))
+    launcher = k2.build(k2.K2Build(tokens=rows, nblocks=4, w8=w8))
     rec = trace(launcher, k2.ABI)
     assert not rec.unnamed
     access = {(a.stage, a.region, a.space, a.kind) for a in rec.accesses}
@@ -142,4 +143,4 @@ def test_compile_takes_the_hand_offs(rows, tmp_path, monkeypatch):
     assert ("k2.lnorm", "lsq", Space.PEER, "poll") in access
     assert not {a[1] for a in access} & {"rpart", "rlog", "lmsq"}
     assert cuda_was_initialized or not torch.cuda.is_initialized()
-    print({"rows": rows, "vgpr": r["vgpr"], "lds": r["lds"]})
+    print({"rows": rows, "w8": w8, "vgpr": r["vgpr"], "lds": r["lds"]})
