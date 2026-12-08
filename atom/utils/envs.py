@@ -792,6 +792,12 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # TP MegaMoE + ATOM_M3_SP_PREFILL: an SP step that is also a TBO step runs
     # SP prefill's own MoE path ("native") or MegaMoE, each launch exclusive.
     "ATOM_M3_SP_MEGA_MOE_TBO": lambda: os.getenv("ATOM_M3_SP_MEGA_MOE_TBO", "native"),
+    # MiniMax-M3: store the sparse (indexed) layers' K/V as NVFP4 (e2m1 + E4M3 per
+    # 16) in their own pool; dense layers, the draft and --kv_cache_dtype are
+    # unchanged.
+    "ATOM_M3_SPARSE_KV_NVFP4": lambda: (
+        os.getenv("ATOM_M3_SPARSE_KV_NVFP4", "0") == "1"
+    ),
     # Fused decode for measured model/deployment/step geometries. Unsupported
     # configurations and forwards keep the production path. 0 disables it.
     "ATOM_MONO_ENABLE": lambda: os.getenv("ATOM_MONO_ENABLE", "1") == "1",

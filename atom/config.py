@@ -2135,6 +2135,69 @@ def resolve_draft_kv_dtype(
     return "bf16" if target_dtype in FP4_CACHE_DTYPES else target_dtype
 
 
+def m3_reuses_index_topk(text_config) -> bool:
+    """Whether any MiniMax-M3 sparse layer reuses the previous layer's top-k:
+    the model's own schedule (``models/minimax_m3/index_schedule``) over its
+    sparse layers, ``index_skip_topk_offset`` and the pattern's bounds included."""
+    from atom.models.minimax_m3.index_schedule import reuses_index_topk
+
+    return reuses_index_topk(text_config)
+
+
+def m3_sparse_kv_nvfp4_unsupported_reason(
+    gfx: str,
+    tp_size: int,
+    num_heads: int,
+    num_kv_heads: int,
+    reuses_topk: bool,
+    plugin: bool = False,
+) -> str | None:
+    """Why MiniMax-M3's NVFP4 sparse KV (``ATOM_M3_SPARSE_KV_NVFP4``) cannot run
+    here, or None.
+
+    Pure for the same reason as ``indexer_cp_unsupported_reason``. The attention
+    decodes e2m1 with a gfx950-only instruction. It serves 16 q heads per kv
+    head on a rank (M3.1 at TP4: 16 / 1) and only layers that run their own
+    indexer: a layer reusing the previous top-k writes no NVFP4 K/V. The vLLM /
+    SGLang plugin bridges bind their own caches and do not know the layout, so a
+    plugin deployment would silently keep FP8.
+    """
+    if plugin:
+        return "ATOM_M3_SPARSE_KV_NVFP4 is not supported in plugin mode"
+    if gfx != "gfx950":
+        return f"ATOM_M3_SPARSE_KV_NVFP4 needs gfx950, not {gfx}"
+    q_per_kv = (num_heads // tp_size) // max(1, num_kv_heads // tp_size)
+    if q_per_kv != 16:
+        return (
+            "ATOM_M3_SPARSE_KV_NVFP4 needs 16 q heads per kv head on a rank, "
+            f"got {q_per_kv} at TP{tp_size}"
+        )
+    if reuses_topk:
+        return "ATOM_M3_SPARSE_KV_NVFP4 does not cover top-k-reusing layers"
+    return None
+
+
+def m3_nvfp4_stage_unsupported_reason(stage_pages: int, index_pages: int) -> str | None:
+    """Why NVFP4 sparse KV cannot run with this persistent (FP8 / BF16) index
+    pool, or None.
+
+    The NVFP4 K/V is written through a token-major staging buffer of
+    ``stage_pages`` 128-token pages, sized for the largest step a forward can
+    run (max_num_batched_tokens rows, which also bounds every captured decode
+    bucket). AITER's page-128 writer checks the index cache against the KV
+    pages it is given, and a captured bucket can run more rows than the pool
+    holds, so the pool must hold the largest step.
+    """
+    if index_pages >= stage_pages:
+        return None
+    return (
+        f"ATOM_M3_SPARSE_KV_NVFP4 with an FP8/BF16 index cache needs the KV pool "
+        f"to hold one full step: {index_pages} pages < {stage_pages} staging "
+        "pages. Lower --max-num-batched-tokens / --max-num-seqs, or give the KV "
+        "cache more memory."
+    )
+
+
 def indexer_cp_unsupported_reason(
     arches,
     tp_size: int,
@@ -3580,6 +3643,28 @@ class Config:
             from atom.models.minimax_m3.config import validate_runtime_config
 
             validate_runtime_config(self)
+
+        if _is_minimax_m3_config(self.hf_config) and envs.ATOM_M3_SPARSE_KV_NVFP4:
+            text_cfg = getattr(self.hf_config, "text_config", self.hf_config)
+            if self.kv_cache_dtype != "fp8":
+                # The NVFP4 sparse K/V pool replaces the FP8 sparse K/V; the
+                # --kv-cache-dtype fp4 / nvfp4 page formats are another layout.
+                raise ValueError(
+                    "ATOM_M3_SPARSE_KV_NVFP4 runs under --kv-cache-dtype fp8, "
+                    f"got {self.kv_cache_dtype}"
+                )
+            from aiter.jit.utils.chip_info import get_gfx
+
+            nvfp4_off = m3_sparse_kv_nvfp4_unsupported_reason(
+                get_gfx(),
+                self.tensor_parallel_size,
+                text_cfg.num_attention_heads,
+                text_cfg.num_key_value_heads,
+                m3_reuses_index_topk(text_cfg),
+                plugin=self.plugin_config is not None,
+            )
+            if nvfp4_off is not None:
+                raise ValueError(nvfp4_off)
 
         if self.hf_config.model_type == "deepseek_v41_text":
             # CSA2's index plane is paged by the same scorer GLM's is, so a
