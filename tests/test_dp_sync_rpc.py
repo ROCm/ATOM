@@ -15,6 +15,7 @@ such command at a time (``test_collective_rpc_dp.py``). The loop wiring is teste
 
 import queue
 import threading
+from collections import deque
 from types import SimpleNamespace
 
 import torch
@@ -53,7 +54,7 @@ class _Rank:
         engine._shutting_down = False
         engine.dp_group = object()
         engine._dp_slot = None
-        engine._dp_expired_id = 0
+        engine._dp_expired_ids = deque(maxlen=64)
         engine._in_hold_round = False
         engine._has_pending_utility = True
         engine.output_queue = queue.Queue()
@@ -127,8 +128,11 @@ def test_an_engine_without_a_dp_group_runs_a_dp_sync_command_at_once():
 
 def test_a_late_copy_of_a_command_the_group_expired_is_dropped():
     rank = _Rank()
-    rank.engine._dp_expired_id = _id(1)
+    rank.engine._dp_expired_ids.append(_id(1))
+    rank.engine._dp_expired_ids.append(_id(2))
 
+    # Even when a later command (#2) has also expired, an earlier late copy (#1)
+    # is still recognized and dropped.
     rank.receive(("recapture", _args(1)))
 
     assert rank.slot() is None and rank.ran == [] and rank.replies() == []
@@ -184,7 +188,7 @@ def test_a_command_expired_on_one_rank_is_failed_on_every_rank(monkeypatch):
         reply["request_id"] == _args(1)["request_id"]
         and "none of them ran it" in reply["error"]
     )
-    assert rank.engine._dp_expired_id == _id(1), "its late copy is dropped"
+    assert _id(1) in rank.engine._dp_expired_ids, "its late copy is dropped"
 
 
 def test_this_ranks_own_clock_only_proposes_the_expiry(monkeypatch):
@@ -209,7 +213,7 @@ def test_an_expiry_of_another_command_leaves_this_ranks_command_alone(monkeypatc
     _, due = _vote(rank, monkeypatch, peers=(_has(1, expired=True),))
 
     assert not due and rank.slot() == _id(2) and rank.replies() == []
-    assert rank.engine._dp_expired_id == _id(1)
+    assert _id(1) in rank.engine._dp_expired_ids
 
 
 def test_a_group_that_is_shutting_down_runs_nothing():

@@ -6,6 +6,7 @@ import pickle
 import queue
 import threading
 import time
+from collections import deque
 from contextlib import ExitStack
 
 import torch
@@ -1231,10 +1232,10 @@ class DPEngineCoreProc(EngineCore):
         # Reduced by `_sync_dp_state`: some rank of the group has a running decode.
         self.dp_group_decoding = False
         # The one `dp_sync` utility command this engine holds, as (id, cmd, args), until
-        # every rank of the group holds it (`_sync_dp_state` says when). `_dp_expired_id`:
-        # the last command the group found past its deadline (a late copy of it is dropped).
+        # every rank of the group holds it (`_sync_dp_state` says when). `_dp_expired_ids`:
+        # recent commands the group found past their deadlines (late copies are dropped).
         self._dp_slot: tuple[int, str, dict] | None = None
-        self._dp_expired_id = 0
+        self._dp_expired_ids: deque[int] = deque(maxlen=64)
         self._in_hold_round = False
 
     def _resolve_idle_when_blocked(self, config: Config) -> bool:
@@ -1559,7 +1560,8 @@ class DPEngineCoreProc(EngineCore):
             self.dp_group_decoding = decoding == 1
             due = False
             if expired:
-                self._dp_expired_id = expired
+                if expired not in self._dp_expired_ids:
+                    self._dp_expired_ids.append(expired)
                 if dp_id == expired:
                     self._dp_slot = None
                     error = TimeoutError(
