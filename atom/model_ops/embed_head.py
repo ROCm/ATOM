@@ -249,6 +249,21 @@ def dp_shards_vocab(tp_size: int, num_embeddings: int) -> bool:
     return world > 1 and num_embeddings % world == 0
 
 
+def _dp_head_all_gather(group, tensor: torch.Tensor, *, dim: int) -> torch.Tensor:
+    tensor = tensor.contiguous()
+    # Each stage sends the same padded shape on every rank. Select the
+    # transport before entering the collective, including on idle ranks.
+    use_custom = False
+    if envs.ATOM_USE_CUSTOM_ALL_GATHER:
+        communicator = getattr(group, "device_communicator", None)
+        if communicator is not None:
+            ca = communicator.ca_comm
+            use_custom = (
+                ca is not None and not ca.disabled and ca.should_custom_ag(tensor)
+            )
+    return group.all_gather(tensor, dim=dim, use_custom=use_custom)
+
+
 class ParallelLMHead(VocabParallelEmbedding):
     # the model's logits are this head of its final rows, so a decode verify
     # may take its argmax ids instead (``verify_head``); a head whose logits
@@ -451,12 +466,11 @@ class ParallelLMHead(VocabParallelEmbedding):
         ``[dp, *payload.shape]``, else None.
         """
         world, rank = dp_group.world_size, dp_group.rank_in_group
-        use_custom = envs.ATOM_USE_CUSTOM_ALL_GATHER
         rows, dim = x.shape
         payloads = None
         if payload is None:
             # [rows, dim] -> [dp * rows, dim] (rank-major concat).
-            gathered = dp_group.all_gather(x.contiguous(), dim=0, use_custom=use_custom)
+            gathered = _dp_head_all_gather(dp_group, x, dim=0)
             if pad:
                 gathered = torch.cat([gathered, gathered.new_zeros(pad, dim)])
         else:
@@ -465,7 +479,7 @@ class ParallelLMHead(VocabParallelEmbedding):
             send = x.new_zeros(rows + 1, dim)
             send[:rows].copy_(x)
             send[rows].view(torch.uint8)[:nbytes].copy_(payload_bytes)
-            sent = dp_group.all_gather(send, dim=0, use_custom=use_custom)
+            sent = _dp_head_all_gather(dp_group, send, dim=0)
             sent = sent.view(world, rows + 1, dim)
             payloads = (
                 sent[:, rows]
@@ -549,7 +563,6 @@ class ParallelLMHead(VocabParallelEmbedding):
         dp_size = dp_group.world_size
         dp_rank = dp_group.rank_in_group
         vshard = self.num_embeddings // dp_size
-        use_custom = envs.ATOM_USE_CUSTOM_ALL_GATHER
 
         local_rows = x.shape[0]
         forward_context = get_forward_context()
@@ -576,9 +589,9 @@ class ParallelLMHead(VocabParallelEmbedding):
         if mode == "argmax":
             # Reduce each shard to (max, global_id); exchange only [Σrows, 2].
             packed = lm_head_argmax_pack(logits_shard, dp_rank * vshard)
-            gathered_packed = dp_group.all_gather(
-                packed, dim=0, use_custom=use_custom
-            ).view(dp_size, dp_size * max_rows, 2)
+            gathered_packed = _dp_head_all_gather(dp_group, packed, dim=0).view(
+                dp_size, dp_size * max_rows, 2
+            )
             winner = gathered_packed[:, :, 0].argmax(dim=0)  # [Σrows] winning shard
             token = gathered_packed[:, :, 1].gather(0, winner.unsqueeze(0)).squeeze(0)
             return token[start : start + local_rows]  # keep own rows
@@ -602,9 +615,7 @@ class ParallelLMHead(VocabParallelEmbedding):
             )
 
         # "allgather": materialise the full vocab on every rank, keep own rows.
-        global_logits = dp_group.all_gather(
-            logits_shard, dim=1, use_custom=use_custom
-        )  # [Σrows, V]
+        global_logits = _dp_head_all_gather(dp_group, logits_shard, dim=1)  # [Σrows, V]
         return global_logits[start : start + local_rows].contiguous()
 
     # Draft greedy argmax reuses `_dp_sharded_logits(mode="argmax")`: a draft's

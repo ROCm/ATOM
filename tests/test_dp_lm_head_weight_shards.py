@@ -63,7 +63,10 @@ def test_dp_weight_storage_selection(
 
 
 @pytest.mark.parametrize("mode", ["allgather", "all2all"])
-@pytest.mark.parametrize("phase", ["decode", "ragged_decode", "prefill", "draft"])
+@pytest.mark.parametrize(
+    "phase",
+    ["decode", "ragged_decode", "prefill", "draft", "idle_decode", "idle_prefill"],
+)
 @pytest.mark.parametrize("rank", range(4))
 def test_dp_weight_shard_forward(head_module, monkeypatch, mode, phase, rank):
     eh = head_module
@@ -76,7 +79,9 @@ def test_dp_weight_shard_forward(head_module, monkeypatch, mode, phase, rank):
     weight = torch.arange(vocab * hidden, dtype=torch.float32).view(vocab, hidden)
     bias = torch.arange(vocab, dtype=torch.float32)
     # Each prefill request contributes its last row from two input rows.
-    prefill = phase == "prefill"
+    prefill = phase in ("prefill", "idle_prefill")
+    has_idle_rank = phase.startswith("idle_")
+    idle = has_idle_rank and rank == 0
     max_rows = max(len(x) for x in local_inputs) * (2 if prefill else 1)
     padded = [
         torch.nn.functional.pad(x, (0, 0, 0, max_rows - len(x))) for x in local_inputs
@@ -86,7 +91,9 @@ def test_dp_weight_shard_forward(head_module, monkeypatch, mode, phase, rank):
     monkeypatch.setattr(
         eh,
         "envs",
-        SimpleNamespace(ATOM_DP_LM_HEAD_MODE=mode, ATOM_USE_CUSTOM_ALL_GATHER=False),
+        SimpleNamespace(
+            ATOM_DP_LM_HEAD_MODE=mode, ATOM_USE_CUSTOM_ALL_GATHER=has_idle_rank
+        ),
     )
     monkeypatch.setattr(eh, "is_plugin_mode", lambda: False)
     monkeypatch.setattr(
@@ -107,8 +114,20 @@ def test_dp_weight_shard_forward(head_module, monkeypatch, mode, phase, rank):
     cols = slice(rank * shard_width, (rank + 1) * shard_width)
     own_logits = gathered_logits[rank * max_rows : (rank + 1) * max_rows]
     group = SimpleNamespace(world_size=world, rank_in_group=rank, device_group=object())
+    if phase == "idle_prefill":
+        # The hidden rows fit, but the wider vocab shard would exceed the
+        # custom all-gather's input limit. Every rank sees the same sizes.
+        group.device_communicator = SimpleNamespace(
+            ca_comm=SimpleNamespace(
+                disabled=False,
+                should_custom_ag=lambda tensor: tensor.shape[1] == hidden,
+            )
+        )
 
     def gather(tensor, dim, use_custom):
+        # In idle_decode the DP group has no custom communicator. AITER's
+        # custom path would assert before entering the collective.
+        assert use_custom == (phase == "idle_prefill" and dim == 0)
         if dim == 0:
             torch.testing.assert_close(tensor, padded[rank])
             return gathered_input
@@ -124,12 +143,17 @@ def test_dp_weight_shard_forward(head_module, monkeypatch, mode, phase, rank):
     group.all_gather = gather
     monkeypatch.setattr(eh, "get_dp_group", lambda: group)
     monkeypatch.setattr(torch.distributed, "all_to_all_single", all_to_all)
-    unified = phase in ("decode", "draft")
+    unified = phase in ("decode", "draft", "idle_decode")
+    scheduled_bs = 0 if idle else len(x)
+    input_rows = (
+        torch.stack((x - 100, x), dim=1).flatten(0, 1) if prefill and not idle else x
+    )
     context = SimpleNamespace(
         is_prefill=prefill,
         is_draft=phase == "draft",
-        scheduled_bs=len(x),
-        running_tokens=max_rows if unified else len(x) * (2 if prefill else 1),
+        is_dummy_run=False,
+        scheduled_bs=scheduled_bs,
+        running_tokens=max_rows if unified else len(input_rows),
         running_tokens_are_unified=unified,
     )
     monkeypatch.setattr(
@@ -139,7 +163,7 @@ def test_dp_weight_shard_forward(head_module, monkeypatch, mode, phase, rank):
             context=context,
             dp_metadata=SimpleNamespace(max_tokens_across_dp=max_rows),
             attn_metadata=SimpleNamespace(
-                is_mixed=False, cu_seqlens_q=torch.arange(len(x) + 1) * 2
+                is_mixed=False, cu_seqlens_q=torch.arange(scheduled_bs + 1) * 2
             ),
         ),
     )
@@ -154,5 +178,4 @@ def test_dp_weight_shard_forward(head_module, monkeypatch, mode, phase, rank):
     torch.testing.assert_close(lm_head.bias, bias[cols])
     with pytest.raises(RuntimeError, match="requires the DP logits exchange"):
         lm_head.local_logits(x)
-    input_rows = torch.stack((x - 100, x), dim=1).flatten(0, 1) if prefill else x
     torch.testing.assert_close(lm_head(input_rows), x @ weight.T + bias)
