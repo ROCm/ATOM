@@ -1302,9 +1302,29 @@ class DPEngineCoreProc(EngineCore):
         # a slot suffices: a command it still holds has been given up by its
         # caller. The id is the same on every engine.
         dp_id = int(args["request_id"][:15], 16) or 1
-        if dp_id not in self._dp_expired_ids:  # else a late copy: dropped
+        if dp_id in self._dp_expired_ids:
+            # A late copy of a command the group gave up: not held, and answered as the
+            # ranks that held it answered, so the caller hears from every engine that
+            # nothing ran instead of waiting for this one.
+            self._answer_dp_expired(cmd, args)
+        else:
             self._dp_slot = (dp_id, cmd, args)
         return True
+
+    def _answer_dp_expired(self, cmd: str, args: dict) -> None:
+        error = TimeoutError(
+            "the DP engines did not all have the dp_sync command by its "
+            "deadline; none of them ran it"
+        )
+        self.output_queue.put_nowait(
+            (
+                "UTILITY_RESPONSE",
+                {
+                    **EngineUtilityHandler._error_reply(cmd, error),
+                    "request_id": args["request_id"],
+                },
+            )
+        )
 
     def hold_round(self) -> None:
         # A peer reads its utility command only after the state sync it is
@@ -1585,19 +1605,7 @@ class DPEngineCoreProc(EngineCore):
                     self._dp_expired_ids.append(expired)
                 if dp_id == expired:
                     self._dp_slot = None
-                    error = TimeoutError(
-                        "the DP engines did not all have the dp_sync command by its "
-                        "deadline; none of them ran it"
-                    )
-                    self.output_queue.put_nowait(
-                        (
-                            "UTILITY_RESPONSE",
-                            {
-                                **EngineUtilityHandler._error_reply(slot[1], error),
-                                "request_id": slot[2]["request_id"],
-                            },
-                        )
-                    )
+                    self._answer_dp_expired(slot[1], slot[2])
             else:
                 due = head > 0 and head == -neg_head
             return unfinished == 1, shutdown == 1, held == 1, due

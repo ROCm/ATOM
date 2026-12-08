@@ -75,6 +75,7 @@ def _loop_methods(scope):
         "_sync_dp_state",
         "hold_round",
         "hold_group_command",
+        "_answer_dp_expired",
     }
     methods = [
         node
@@ -548,12 +549,13 @@ def test_a_command_the_group_finds_expired_runs_nowhere_and_a_late_copy_is_dropp
     for e in engines:
         assert _dp_runs(e) == [], f"rank {e.rank} ran it"
         assert e._dp_slot is None
-    for e in (engines[0], engines[1], engines[3]):
+    # Rank 2's late copy is not held; it answers as the others did, so the caller
+    # hears from every engine that nothing ran.
+    for e in engines:
         ((_, reply),) = list(e.output_queue.queue)
         assert (
             reply["request_id"] == _rid(1) and "none of them ran it" in reply["error"]
         )
-    assert engines[2].output_queue.empty(), "the late copy is dropped, not answered"
 
 
 def test_a_rank_without_the_command_keeps_the_others_waiting_not_running():
