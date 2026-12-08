@@ -39,12 +39,29 @@ keeps the placement from then on (see
 
 - Each MoE layer's router records the tokens routed to each physical slot
   (padding rows route to no slot and are not counted).
-- For `naive` and `biased`, the load window takes only pure-prefill passes.
-  Decode load does not move the placement. `swap` keeps its own counts (below).
-- The rebalance clock advances only on steps where some rank of the group
-  prefills, in lockstep on every rank. The first rebalance comes after a
-  quarter of `rebalance_interval`, and one whose window holds no load is
-  skipped. **A decode-only instance (the D of a P/D pair) never rebalances.**
+- By default, for `naive` and `biased`, the load window takes only
+  pure-prefill passes and decode load does not move the placement. `swap`
+  keeps its own counts (below).
+- By default the rebalance clock advances only on steps where some rank of
+  the group prefills, in lockstep on every rank. The first rebalance comes
+  after a quarter of `rebalance_interval`, and one whose window holds no load
+  is skipped. A decode-only instance (the D of a P/D pair) then never
+  rebalances.
+- **Decode load (`ATOM_EPLB_DECODE_STATS=1`)**: every forward in which the DP
+  group ran real tokens, decode included, commits each rank's load (an idle
+  rank its zero pass) and advances the clock, read off the step's existing DP
+  all_gather, so a decode-only instance rebalances too. Dummy forwards
+  (warm-up, chunk-size sweep) neither commit nor advance.
+  `ATOM_EPLB_DECODE_ARM_TOKENS` / `_FORWARDS` hold the clock until the group
+  has run that many real tokens or forwards, then drop the window and start,
+  keeping start-up and the load ramp out of the placement. It needs DP
+  attention with TP=1 per DP rank and EP over the same ranks, and an
+  all-to-all MoE backend (MoRI or `--all2all-backend rccl`); start-up refuses
+  other layouts. It turns DeepSeek-V4.1 mono decode off (its MoE records no
+  load); `ATOM_EPLB_DECODER_LAYERS=1` makes V4.1 with decoder bounded replay
+  place its decoder layers too. `swap` still plans only after new prefill
+  load, so it does not plan on a decode-only instance. See
+  [environment variables](environment_variables.md#eplb).
 - A rebalance computes the new placement on every rank alike from all-reduced
   counts, then migrates the moved experts' weights in place (fixed addresses,
   so captured graphs read the new placement) layer by layer between forwards.
@@ -66,9 +83,9 @@ Memory: redundant slots each hold one more expert's weights; `0` costs nothing.
 | One node, DP attention over EP, aggregated serving | `naive`, `{"num_redundant_experts":0,"rebalance_interval":512,"load_window_size":128}` | No extra memory; measured +2.5% in the V4.1-Flash case below. |
 | Same, stopping on its own | `swap`, `{"num_redundant_experts":0,"rebalance_interval":200}` | Converges early and freezes, no rebalance count to tune; +1.5% P90 interactivity over `naive` at the same interval in the V4.1-Flash case below. With interval 800 it did not converge within a 900 s run. |
 | Prefill instance of a P/D pair | same `naive` setting, plus `ATOM_EPLB_MAX_REBALANCES` (the case below used `1`) | Balances on early traffic, then keeps that placement and pays no further migrations. |
-| Decode instance of a P/D pair | off | It never rebalances, and placement had no effect on the decode MoE time in the case below. |
+| Decode instance of a P/D pair | `naive` with redundant experts (the case below: `num_redundant_experts` 8), `ATOM_EPLB_DECODE_STATS=1`, `ATOM_EPLB_MAX_REBALANCES=1` and an arm point | Learns once on serving decode load: +12.0% P90 interactivity and +3.7% throughput in the V4.1-Flash P/D case below. Re-placing without redundant slots had no effect on the D step there. |
 | Several nodes, or hot-expert replicas | `naive` or `biased` with `num_redundant_experts > 0` | Replicas spread or copy the hot experts; see the V4-Pro case below. |
-| Short or prefill-light runs | any policy with a small `rebalance_interval` (e.g. `200`) | The clock only counts prefill steps; a large interval is never reached. |
+| Short or prefill-light runs | any policy with a small `rebalance_interval` (e.g. `200`) | Without decode statistics the clock only counts prefill steps; a large interval is never reached. |
 
 ## Cases
 
@@ -135,5 +152,24 @@ The busiest rank's tiles set the time and the token split barely matters, but
 every rank already activates nearly all of its experts in a step, so moving
 experts can only trim the hot experts' extra tiles. In serving, re-placing
 experts to balance either the tokens or the active experts of each rank
-(experimental decode policies) left the kernel at 177 us a call (trace before and after) and the D step time within run-to-run
+(experimental decode policies, no redundant experts) left the kernel at 177 us
+a call (trace before and after) and the D step time within run-to-run
 noise.
+
+### DeepSeek-V4.1-Flash, decode instance with decode statistics
+
+MI355X, P/D at 2048 sessions (two DEP4 P, one DEP8 D, 16 GPUs, 3600 s), DSpark;
+EPLB on D only, `num_redundant_experts` 8, `ATOM_EPLB_DECODE_STATS=1`, one
+rebalance on serving load (#4178):
+
+| | off | D-side EPLB | Change |
+|---|---|---|---|
+| 1000 / P90 ITL | 83.7 | 93.7 | +12.0% |
+| Output tok/s per GPU | 644.3k | 667.9k | +3.7% |
+| TTFT mean / P90 | 1,753 / 2,822 ms | 1,792 / 2,877 ms | +2.2% / +1.9% |
+| D step at 120-129 rows a rank | 41.3 ms | 37.4 ms | -9% |
+
+Per-layer GPU load max/mean went from 1.6 to 1.0. GSM8K (200 questions, 5-shot,
+through the P/D router) was 0.945 off and 0.950 / 0.955 after the D rebalance.
+The eight redundant slots cost 1.8% of D's KV blocks. The D-side EPLB arm ran
+on ROCm/aiter#9148 (fused MegaMoE routes for redundant layouts), now in AITER main.
