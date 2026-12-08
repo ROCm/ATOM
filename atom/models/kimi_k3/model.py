@@ -492,6 +492,93 @@ class MergedBF16Linears(nn.Module):
         return y.split([linear.weight.shape[0] for linear in self.linears()], dim=-1)
 
 
+class MergedFP8BlockscaleLinears(nn.Module):
+    """One per-1x128 FP8 GEMM for linears that read the same quantized input,
+    over their preshuffled weights and E8M0 128x128 scales concatenated by rows;
+    returns each linear's (unpadded) output as a view.
+
+    As `MergedBF16Linears`: `linears` is looked up on use, the post-load hook
+    builds the merged weight and scale and points each linear's at its rows (so
+    memory is unchanged and the linears still serve callers that run them
+    alone), and the owner registers this after those linears. Rows are joined
+    at multiples of 128 (each linear's N is padded to 128 at load), so every
+    weight block keeps its own scale and each output column is the GEMM the
+    linear alone computes. If any linear is not such a GEMM by then,
+    `merged_weight` stays None and the owner runs them apart.
+    """
+
+    def __init__(self, linears: Callable[[], tuple[nn.Module, ...]], prefix: str):
+        super().__init__()
+        self.linears = linears
+        self.prefix = prefix
+        self.merged_weight: torch.Tensor | None = None
+        self.merged_scale: torch.Tensor | None = None
+        self.rows: list[int] = []
+        self.sizes: list[int] = []
+
+    def process_weights_after_loading(self) -> None:
+        linears = self.linears()
+        if (
+            self.merged_weight is not None
+            or not envs.ATOM_FP8_BLOCKSCALE_WEIGHT_PRESHUFFLE
+        ):
+            return
+        k = linears[0].weight.shape[1]
+        for linear in linears:
+            w, s = linear.weight, getattr(linear, "weight_scale", None)
+            if not (
+                linear.quant_type.value == QuantType.per_1x128.value
+                and linear.native_a8_group_rows is None
+                and linear.bias is None
+                and w.dtype == dtypes.fp8
+                and w.dim() == 2
+                and w.shape[1] == k
+                and w.shape[0] % 128 == 0
+                and s is not None
+                and s.dtype == dtypes.fp8_e8m0
+                and tuple(s.shape) == (w.shape[0] // 128, k // 128)
+            ):
+                return
+        weights = [linear.weight for linear in linears]
+        scales = [linear.weight_scale for linear in linears]
+        self.rows = [w.shape[0] for w in weights]
+        self.sizes = [
+            (
+                linear._output_size_before_padding
+                if getattr(linear, "is_output_padded", False)
+                else w.shape[0]
+            )
+            for linear, w in zip(linears, weights)
+        ]
+        self.merged_weight = torch.cat([w.data for w in weights])
+        self.merged_scale = torch.cat([s.data for s in scales])
+        for w, rows in zip(weights, self.merged_weight.split(self.rows)):
+            w.data = rows
+        scale_rows = [r // 128 for r in self.rows]
+        for s, rows in zip(scales, self.merged_scale.split(scale_rows)):
+            s.data = rows
+
+    def forward(
+        self, x: torch.Tensor, x_scale: torch.Tensor
+    ) -> tuple[torch.Tensor, ...]:
+        from atom.model_ops.linear import gemm_a8w8_blockscale_preshuffle_impl
+
+        y = gemm_a8w8_blockscale_preshuffle_impl(
+            x,
+            self.merged_weight,
+            x_scale,
+            self.merged_scale,
+            dtype=dtypes.bf16,
+            prefix=self.prefix,
+        )
+        return tuple(
+            out[..., :size] if size != rows else out
+            for out, rows, size in zip(
+                y.split(self.rows, dim=-1), self.rows, self.sizes
+            )
+        )
+
+
 class KimiSparseMoeBlock(nn.Module):
     def __init__(
         self,
@@ -1189,6 +1276,19 @@ class KimiFullAttention(nn.Module):
         self.o_proj_quant_type_value = (
             o_type.value if self.fuse_sigmoid_mul_quant else QuantType.No.value
         )
+        # ATOM_KIMI_MLA_GPROJ_MERGE: fused_qkv_a_proj and g_proj as one GEMM on
+        # their shared quantized input. Registered last, so its hook runs after
+        # the linears' (MergedFP8BlockscaleLinears).
+        self.qkv_a_g_proj = (
+            MergedFP8BlockscaleLinears(
+                lambda: (self.fused_qkv_a_proj, self.g_proj),
+                prefix=f"{prefix}.qkv_a_g_proj",
+            )
+            if envs.ATOM_KIMI_MLA_GPROJ_MERGE
+            and not has_indexer
+            and self.share_input_quant
+            else None
+        )
 
     def _gated_core(
         self,
@@ -1239,6 +1339,7 @@ class KimiFullAttention(nn.Module):
             )
 
         q_out = None
+        merged_gate = None
         if front is not None:
             if self.indexer is not None:
                 raise ValueError("a DSA layer's indexer reads its own projections")
@@ -1246,11 +1347,17 @@ class KimiFullAttention(nn.Module):
             if len(front) > 5:
                 q_out = front[5]
         else:
-            projected = torch.split(
-                self.fused_qkv_a_proj(proj_input, hidden_states_scale),
-                self.projection_split_sizes,
-                dim=-1,
-            )
+            if (
+                self.qkv_a_g_proj is not None
+                and self.qkv_a_g_proj.merged_weight is not None
+                and hidden_states_scale is not None
+                and proj_input.shape[0] <= envs.ATOM_KIMI_MLA_GPROJ_MERGE_MAX_TOKENS
+            ):
+                # One GEMM for q_a / kv_a and the gate (ATOM_KIMI_MLA_GPROJ_MERGE).
+                qkv_a, merged_gate = self.qkv_a_g_proj(proj_input, hidden_states_scale)
+            else:
+                qkv_a = self.fused_qkv_a_proj(proj_input, hidden_states_scale)
+            projected = torch.split(qkv_a, self.projection_split_sizes, dim=-1)
             q_c, kv_c, k_rope = projected[:3]
             q_shuffle = False
             q_scale_shuffle_padding = False
@@ -1303,7 +1410,11 @@ class KimiFullAttention(nn.Module):
         else:
             attn_out = self.attn.impl.forward_decode_q_out(q_out)
         if front is None:
-            gate = self.g_proj(proj_input, hidden_states_scale)
+            gate = (
+                merged_gate
+                if merged_gate is not None
+                else self.g_proj(proj_input, hidden_states_scale)
+            )
         # BF16 output gating uses the shared fused sigmoid/mul. When o_proj
         # runs FP8, the same helper also folds in its activation quantization.
         attn_out, attn_scale = fused_sigmoid_mul_maybe_quant(
