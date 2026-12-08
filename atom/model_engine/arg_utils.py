@@ -363,8 +363,9 @@ class EngineArgs:
             default="bf16",
             help="KV cache type. Default is 'bf16'. 'fp4' is MiniMax-M3.1's MXFP4 K/V "
             "or DeepSeek-V4.1's own FP4 KV; 'nvfp4' is MiniMax-M3.1's NVFP4 K/V "
-            "(needs --index-cache-dtype nvfp4); other models refuse them. M3's "
-            "conditions are in the configuration guide.",
+            "(needs --index-cache-dtype nvfp4) or DeepSeek-V3/R1's NVFP4 MLA "
+            "pages; other models refuse them. The conditions are in the "
+            "configuration guide.",
         )
         parser.add_argument(
             "--index-cache-dtype",
@@ -976,9 +977,13 @@ class EngineArgs:
                 "aggregation used by the EPLB balancedness gate.\n"
                 '  - "p2p_batch_chunk_size": int, P2P batch chunk size used '
                 "while migrating expert weights.\n"
-                '  - "placement_policy": "naive"|"biased", how to spend the '
-                "redundant budget: 'naive' (spread) or 'biased' (fully "
-                "replicate top-K hottest experts to all GPUs).\n"
+                '  - "placement_policy": "naive"|"biased"|"swap", how to '
+                "place experts: 'naive' (spread the redundant budget), "
+                "'biased' (fully replicate top-K hottest experts to all "
+                "GPUs) or 'swap' (no redundant experts, one node, "
+                "dp_size == ep_size; swaps experts across ranks on prefill and "
+                "decode load since the start, frozen for good once none "
+                "gains).\n"
                 "Example:\n"
                 """  '{"num_redundant_experts": 8, "placement_policy": """
                 """"biased"}'"""
