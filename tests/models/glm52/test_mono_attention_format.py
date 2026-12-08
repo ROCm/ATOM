@@ -3,8 +3,9 @@
 
 A PTPC deployment keeps its preshuffled FP8 projections; a BF16 checkpoint
 (``amd/GLM-5.2-MXFP4`` as shipped) hands the kernel its row-major BF16
-projections in place -- a packed copy would pin another ~100 MB a layer -- and
-anything else is refused before a kernel is built. CPU-only.
+projections in place -- a packed copy would pin another ~100 MB a layer; a
+128x128 block-FP8 checkpoint hands it its own codes, row-major, and its own
+block scales -- and anything else is refused before a kernel is built. CPU-only.
 """
 
 from types import SimpleNamespace
@@ -47,11 +48,15 @@ def _linear(kind, rows, cols):
         )
     weight = torch.empty(rows, cols, dtype=FP8)
     weight.is_shuffled = True
+    if kind == "per_1x128":
+        scale = torch.rand((rows + 127) // 128, cols // 128)
+    else:
+        scale = torch.ones(rows, 1)
     return SimpleNamespace(
         quant_type=SimpleNamespace(name=kind),
         params_dtype=FP8,
         weight=weight,
-        weight_scale=torch.ones(rows, 1),
+        weight_scale=scale,
     )
 
 
@@ -98,8 +103,24 @@ def test_mixed_attention_storage_is_refused():
         attention_format(_layer(kinds=("per_Token", "No", "No")))
 
 
-def test_block_fp8_attention_storage_is_refused():
-    with pytest.raises(MonoUnsupported, match="not PTPC FP8 or BF16"):
+def test_block128_fp8_projections_map_the_checkpoint_codes_and_scales():
+    layer = _layer(("per_1x128",) * 3, folded_indexer=False)
+    attn = layer.self_attn
+    assert attention_format(layer) is AttentionWeight.FP8_BLOCK128
+    tensors = projection_weights(attn, CFG, AttentionWeight.FP8_BLOCK128)
+    for key, (name, (rows, cols)) in zip(("qkv_a", "q_b", "o"), SHAPES.items()):
+        weight, scale = tensors[f"w_{key}"], tensors[f"s_{key}"]
+        assert weight.dtype == FP8 and weight.shape == (rows, cols)
+        assert weight.is_contiguous() and scale.is_contiguous()
+        assert torch.equal(
+            scale, getattr(attn, name).weight_scale[: (rows + 127) // 128]
+        )
+
+
+def test_unsupported_attention_storage_is_refused():
+    with pytest.raises(
+        MonoUnsupported, match="not PTPC FP8, 128x128 block FP8 or BF16"
+    ):
         attention_format(_layer(kinds=("per_1x32",) * 3))
 
 
