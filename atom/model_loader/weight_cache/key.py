@@ -83,8 +83,6 @@ _ENV_VARS = (
     "ATOM_USE_TRITON_MXFP4_BMM",
     # Whether each rank holds the whole vocabulary embedding.
     "ATOM_REPLICATE_VOCAB_EMBED",
-    # Whether a DP-attention LM head stores a vocabulary shard.
-    "ATOM_DP_LM_HEAD_MODE",
     # Whether loading builds an unsharded copy of each attention's output
     # projection, for a sequence-parallel prefill.
     "ATOM_M3_SP_PREFILL",
@@ -183,6 +181,12 @@ def compute_key(config, rank: int) -> dict:
     pc = config.parallel_config
     spec = config.speculative_config
     quant = config.quant_config
+    options = {k: _setting(config, k) for k in _CONFIG_FIELDS}
+    if getattr(hf, "model_type", None) == "deepseek_v41_text":
+        from atom.models.deepseek_v41.config import lm_head_stores_dp_vocab_shard
+
+        # Record the actual layout, which also depends on mono admission.
+        options["lm_head_dp_vocab_shard"] = str(lm_head_stores_dp_vocab_shard(config))
     return {
         "checkpoint": _checkpoint_digest(local_model_dir(config.model)),
         # The daemon holds this drafter's weights too.
@@ -210,7 +214,7 @@ def compute_key(config, rank: int) -> dict:
         },
         # Online quantization included.
         "quant": quant.compute_hash() if quant else None,
-        "options": {k: _setting(config, k) for k in _CONFIG_FIELDS},
+        "options": options,
         "env": {k: os.environ.get(k) for k in _ENV_VARS},
     }
 

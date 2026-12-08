@@ -14,6 +14,15 @@ def head_module():
         yield load("atom.model_ops.embed_head")
 
 
+def _config(model_type, dp_attention, tp, dp, vocab=24):
+    return SimpleNamespace(
+        enable_dp_attention=dp_attention,
+        hf_config=SimpleNamespace(model_type=model_type, vocab_size=vocab),
+        tp_world_size=tp,
+        parallel_config=SimpleNamespace(data_parallel_size=dp),
+    )
+
+
 @pytest.mark.parametrize(
     "mode,model_type,dp_attention,plugin,tp,dp,weight_rows",
     [
@@ -41,15 +50,13 @@ def test_dp_weight_storage_selection(
     weight_rows,
 ):
     eh = head_module
-    monkeypatch.setattr(eh, "envs", SimpleNamespace(ATOM_DP_LM_HEAD_MODE=mode))
+    monkeypatch.setenv("ATOM_DP_LM_HEAD_MODE", mode)
+    monkeypatch.setenv("ATOM_MONO_ENABLE", "0")
     monkeypatch.setattr(eh, "is_plugin_mode", lambda: plugin)
     monkeypatch.setattr(
         eh,
         "get_current_atom_config",
-        lambda: SimpleNamespace(
-            enable_dp_attention=dp_attention,
-            hf_config=SimpleNamespace(model_type=model_type),
-        ),
+        lambda: _config(model_type, dp_attention, tp, dp),
     )
     monkeypatch.setattr(
         eh, "get_tp_group", lambda: SimpleNamespace(world_size=tp, rank_in_group=0)
@@ -60,6 +67,37 @@ def test_dp_weight_storage_selection(
     head = eh.ParallelLMHead(24, 3)
     assert head.weight.shape == (weight_rows, 3)
     assert head.stores_dp_vocab_shard == (weight_rows == 6)
+
+
+@pytest.mark.parametrize("dp", [2, 8])
+@pytest.mark.parametrize("refusal", [None, "arch gfx1250"])
+def test_dp_head_keeps_full_weights_when_mono_is_eligible(
+    head_module, monkeypatch, dp, refusal
+):
+    from atom.models.deepseek_v41.mono import config as mono_config
+
+    eh = head_module
+    monkeypatch.delenv("ATOM_DP_LM_HEAD_MODE", raising=False)
+    monkeypatch.delenv("ATOM_MONO_ENABLE", raising=False)
+    monkeypatch.setattr(mono_config, "config_refusal", lambda config: refusal)
+    monkeypatch.setattr(eh, "is_plugin_mode", lambda: False)
+    monkeypatch.setattr(
+        eh, "get_current_atom_config", lambda: _config("deepseek_v41_text", True, 1, dp)
+    )
+    monkeypatch.setattr(
+        eh, "get_tp_group", lambda: SimpleNamespace(world_size=1, rank_in_group=0)
+    )
+    monkeypatch.setattr(
+        eh, "get_dp_group", lambda: SimpleNamespace(world_size=dp, rank_in_group=0)
+    )
+    head = eh.ParallelLMHead(24, 3)
+    assert head.stores_dp_vocab_shard == (refusal is not None)
+    assert head.weight.shape == (24 if refusal is None else 24 // dp, 3)
+
+    monkeypatch.setenv("ATOM_MONO_ENABLE", "0")
+    head = eh.ParallelLMHead(24, 3)
+    assert head.stores_dp_vocab_shard
+    assert head.weight.shape == (24 // dp, 3)
 
 
 @pytest.mark.parametrize("mode", ["allgather", "all2all"])
@@ -80,6 +118,8 @@ def test_dp_weight_storage_selection(
 def test_dp_weight_shard_forward(head_module, monkeypatch, mode, phase, rank):
     eh = head_module
     world, vocab, hidden = 4, 24, 3
+    monkeypatch.setenv("ATOM_DP_LM_HEAD_MODE", mode)
+    monkeypatch.setenv("ATOM_MONO_ENABLE", "0")
     shard_width = vocab // world
     local_inputs = [
         torch.arange(rows * hidden, dtype=torch.float32).view(rows, hidden) + rank
@@ -109,10 +149,7 @@ def test_dp_weight_shard_forward(head_module, monkeypatch, mode, phase, rank):
     monkeypatch.setattr(
         eh,
         "get_current_atom_config",
-        lambda: SimpleNamespace(
-            enable_dp_attention=True,
-            hf_config=SimpleNamespace(model_type="deepseek_v41_text"),
-        ),
+        lambda: _config("deepseek_v41_text", True, 1, world, vocab),
     )
     monkeypatch.setattr(
         eh, "get_tp_group", lambda: SimpleNamespace(world_size=1, rank_in_group=0)

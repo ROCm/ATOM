@@ -608,7 +608,8 @@ This means each GPU runs an independent attention computation (no TP AllReduce f
 
 Standalone DeepSeek-V4.1 with DP attention automatically loads only the
 local LM head vocabulary shard when `ATOM_DP_LM_HEAD_MODE` is `all2all`
-(the default) or `allgather` and the vocabulary divides evenly across DP.
+(the default) or `allgather`, the vocabulary divides evenly across DP, and
+the deployment does not pass the DP mono decode configuration checks.
 Set `ATOM_DP_LM_HEAD_MODE=default` for the replicated head. With DP16
 and BF16, the sharded head stores `[8080, 5120]` per rank (about 79 MiB)
 for a 129,280-token vocabulary.
@@ -622,10 +623,9 @@ scheduled decode tokens). `allgather` holds the full-vocabulary logits for
 those padded rows from every rank, while `all2all` only returns each rank's
 own rows.
 
-Physical DP head shards use the regular DeepSeek-V4.1 decode path and disable
-mono decode at startup, including otherwise eligible DP2 and DP8 deployments.
-Set `ATOM_DP_LM_HEAD_MODE=default` to use a replicated head and allow mono
-decode on eligible deployments.
+DP2 and DP8 deployments that pass the mono configuration checks retain a
+replicated head for mono decode. Set `ATOM_MONO_ENABLE=0` to select sharded
+storage with `all2all` or `allgather` on those deployments.
 
 ## Source files
 

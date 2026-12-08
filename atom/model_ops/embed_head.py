@@ -283,13 +283,9 @@ class ParallelLMHead(VocabParallelEmbedding):
         )
         vocab_group = None
         if use_dp_logits and envs.ATOM_DP_LM_HEAD_MODE in ("allgather", "all2all"):
-            config = get_current_atom_config()
-            # V4.1's native target and shared DSpark head can enter the DP
-            # exchange in every phase, as required with resident shards.
-            if (
-                config.enable_dp_attention
-                and config.hf_config.model_type == "deepseek_v41_text"
-            ):
+            from atom.models.deepseek_v41.config import lm_head_stores_dp_vocab_shard
+
+            if lm_head_stores_dp_vocab_shard(get_current_atom_config()):
                 vocab_group = get_dp_group()
         super().__init__(num_embeddings, embedding_dim, vocab_group=vocab_group)
         self.stores_dp_vocab_shard = vocab_group is not None
