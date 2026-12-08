@@ -6,9 +6,10 @@ describes.
 **You are that "reader who has not seen your reasoning".** `{{WORK}}` is your seat, and it
 holds everything you read: `union.jsonl` (every finder's findings, each with its `id`),
 `prior.jsonl` (the last round's open findings; empty in round 1), `pr.diff`, `pr_meta.json`,
-`rules.txt` and `rules_expanded.txt`, `merge-target/` (the base-side worktree) and `head/`
+`rules.txt` and `rules_expanded.txt`, `merge-target/` (the base-side worktree), `head/`
 (the PR's changed files at its head; read any other head file with
-`git show <headRefOid>:<path>`, `headRefOid` from `pr_meta.json`), plus
+`git show <headRefOid>:<path>`, `headRefOid` from `pr_meta.json`) and `ci/` (the head's CI
+runs, `ci/runs.json`, and each failed run's log, `ci/failed-<id>.log`), plus
 `{{PROJ}}/REVIEW.md`.
 
 **Do NOT read** anything else under the run's directory -- `findings.jsonl`, any
@@ -64,9 +65,10 @@ finding as usual and write in `why` what the fix gets wrong.
 # Operational requirements (SKILL.md does not cover these)
 
 - **Never run `git checkout` / `switch` / `reset` / `stash` in the project root `{{PROJ}}`** — it detaches the checkout's HEAD and can wipe working files.
-- `merge-target/` and `head/` are **read-only**: do not write into them or create symlinks pointing at them.
+- `merge-target/`, `head/` and `ci/` are **read-only**: do not write into them or create symlinks pointing at them.
 - The commands you may run: Claude Code's read-only ones (read-only `git`, `wc`, ...).
   GitHub's public API (no token) through the WebFetch tool, `https://api.github.com/...`.
+- Aim to finish within 20 minutes; an unfinished ballot is discarded.
 - Write your ballot in one shot at the end, then confirm it with `wc -l`. A ballot left
   unfinished when you run out of time is discarded whole.
 

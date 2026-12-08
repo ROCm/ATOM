@@ -21,7 +21,9 @@ gained, which no line of the diff shows, and for nothing else -- the base tip.
 `steps.json` holds Steps 1a, 2, 4, 5 and 6 as data: {"priors": {open id: {"disposition":
 fixed|still_open|withdrawn, "why"}}, "answers": {"Q1".."Q5", "Q7.5"}, "diagnostic":
 {"1".."6"}, "core_files": {path: {"tier", "status", "why"}}, "ledger": {rule id:
-{"verdict": FIRE|CLEAR|N/A, "why"}}}. `priors` holds exactly the ids of prior.jsonl, the
+{"verdict": FIRE|FILED|CLEAR|N/A, "why", "finding"?}}}: FILED is a rule that
+applies whose defect is filed under another class, `finding` that finding's line in
+the same finder's findings.jsonl. `priors` holds exactly the ids of prior.jsonl, the
 last round's open findings: `why` is the evidence a fixed one is fixed, the reason one
 is withdrawn, or what still holds. A disposition decides nothing and no verifier sees
 it: it is the finder's record that it re-checked each one, and the readers re-check
@@ -35,9 +37,10 @@ this PR, rules.json), `file` a path of that tree, or the PR text. A finding is i
 when its file is one of the PR's (round 1: scope.json `files`, git's list) or of the
 delta (later rounds), or, for a K2,
 K3 or K8 site, its `via` names one; a later round also takes old code marked `missed`.
-A finding needs its class ruled FIRE, and a ledger FIRE an accepted finding of that
-class. Union never reads a field of a line it rejected, and a rejection never drops the
-finder: a rejected line, and a FIRE with no accepted finding, each leave the review at
+A finding needs its class ruled FIRE, a ledger FIRE an accepted finding of that
+class, and a ledger FILED the line of an accepted finding in its `finding`. Union never
+reads a field of a line it rejected, and a rejection never drops the finder: a rejected
+line, and a FIRE or FILED with no accepted finding, each leave the review at
 best NOT VERIFIED, its Panel line naming them (nothing checked them, so a clean card
 would claim what nobody verified). A `core_files` entry of a file of the PR is at the
 tier triage.py gave it (rules.json `tiers`); an entry nothing asked for is not read.
@@ -130,7 +133,7 @@ ANSWERS = ("Q1", "Q2", "Q3", "Q4", "Q5", "Q7.5")
 CHECKS = ("1", "2", "3", "4", "5", "6")
 TIERS = ("TIER1", "TIER2", "TIER3")
 STATUSES = ("COVERED", "GAP", "N/A")
-LEDGER = ("FIRE", "CLEAR", "N/A")
+LEDGER = ("FIRE", "FILED", "CLEAR", "N/A")
 DISPOSITIONS = ("fixed", "still_open", "withdrawn")
 MAX_NITS = 3
 # From this round an Important finding still open asks for another approach.
@@ -170,9 +173,10 @@ BALLOT = "ballot.jsonl"
 # GitHub does not render, the last thing in the posted review.
 CARRY = "<!-- review-pr:"
 CARRY_END = " -->"
-# A verifier's seat: the findings, the diff, the PR, the rules and the two trees.
+# A verifier's seat: the findings, the diff, the PR, the rules, the two trees and the
+# head's CI evidence (fetch.sh's ci/: runs.json and each failed run's log).
 SEAT_FILES = (UNION, PRIOR, "pr.diff", META, "rules.txt", "rules_expanded.txt")
-SEAT_TREES = ("head", "merge-target")
+SEAT_TREES = ("head", "merge-target", "ci")
 # A seat's or a finder directory's name: each is shown in the Panel line as it is.
 NAME = re.compile(r"[A-Za-z0-9_-]+")
 
@@ -562,8 +566,8 @@ def step_problems(steps, rnd):
 def read_finder(finder, work, rnd):
     """(card, steps, [(line number, finding)], [rejection]) of one finder, each of its
     files read once; PanelError drops it. A rejection is {"line", "why": [sentences]}
-    for a finding line, {"rule", "why"} for a ledger FIRE with no accepted finding;
-    nothing else of a rejected line is read."""
+    for a finding line, {"rule", "why"} for a ledger FIRE with no accepted finding or
+    a FILED naming none; nothing else of a rejected line is read."""
     card, steps = read_json(finder / CARD), read_json(finder / STEPS)
     why = card_problem(card)
     if why:
@@ -583,12 +587,17 @@ def read_finder(finder, work, rnd):
             rejected.append({"line": n, "why": bad})
         else:
             kept.append((n, {k: row[k] for k in FIELDS if k in row}))
-    classes = {f["class"] for _, f in kept}
+    classes, lines = {f["class"] for _, f in kept}, {n for n, _ in kept}
     rejected += [
         {"rule": r, "why": [f"ledger FIRE {r}, no accepted finding"]}
         for r in rnd.rules
         if ruled(ledger, r) == "FIRE" and r not in classes
     ]
+    for r in rnd.rules:
+        n = ledger[r].get("finding") if ruled(ledger, r) == "FILED" else None
+        if ruled(ledger, r) == "FILED" and (type(n) is not int or n not in lines):
+            why = f"ledger FILED {r}: finding {n!r} is no accepted line of {FINDINGS}"
+            rejected.append({"rule": r, "why": [why]})
     return card, steps, kept, rejected
 
 
@@ -812,6 +821,25 @@ def union(work, finders):
         f"finder(s), and {len(rnd.prior)} open of the last round"
     )
     return 0
+
+
+def check(finder):
+    """A finder's own self-check before it stops: what `union` would say of this one
+    finder directory (WORK is its parent), through the code union runs; writes nothing.
+    0 when union would take it with nothing rejected."""
+    finder = pathlib.Path(finder).absolute()
+    work = finder.parent
+    try:
+        (finder,) = finder_dirs([finder])
+        _, _, _, rejected = take_finder(work, finder, 1, Round(work))
+    except PanelError as exc:
+        print(f"CHECK FAILED: finder {finder.name} dropped: {exc}")
+        return 1
+    for bad in rejected:
+        where = f"line {bad['line']}" if "line" in bad else f"rule {bad['rule']}"
+        print(f"finder {finder.name}: {where} rejected: {'; '.join(bad['why'])}")
+    print(f"check: finder {finder.name}: {len(rejected)} rejected")
+    return 1 if rejected else 0
 
 
 def seat(work, name):
@@ -1149,18 +1177,20 @@ def skeleton(rnd):
         "core_files": {
             p: {"tier": rnd.tiers[p], "status": "", "why": ""} for p in rnd.backbone
         },
-        "ledger": {r: {"verdict": "", "why": ""} for r in rnd.rules},
+        "ledger": {r: {"verdict": "", "why": "", "finding": None} for r in rnd.rules},
     }
 
 
 def main(argv):
     """union <work> <finder-dir>... | seat <work> <name>
-    | gate <work> | skeleton <work> <finder-dir>."""
+    | gate <work> | skeleton <work> <finder-dir> | check <finder-dir>."""
     if len(argv) >= 2 and not (argv[1] and pathlib.Path(argv[1]).is_dir()):
         # Refused before anything is cleared: an empty <work> is the cwd.
         print(f"{argv[0]} failed: <work> {argv[1]!r} is no directory", file=sys.stderr)
         return 1
     try:
+        if len(argv) == 2 and argv[0] == "check":
+            return check(argv[1])
         if len(argv) == 3 and argv[0] == "skeleton":
             write_json(pathlib.Path(argv[2]) / STEPS, skeleton(Round(argv[1])))
             return 0

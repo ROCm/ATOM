@@ -22,7 +22,8 @@ like in each part of ATOM, how a finding is written, and which paths to skip. Ru
 family K (`_rules_data.py`) turns each of its lines into a place to look; CLAUDE.md and `docs/` say how ATOM
 works.
 
-The scripts need Python 3.10 or later as `python3`.
+The scripts need Python 3.10 or later as `python3`. `fetch.sh` runs from anywhere inside
+the repository (it moves to the top level itself); the paths below are from the top level.
 
 ```bash
 WORK=$(mktemp -d "${TMPDIR:-/tmp}/review-pr-XXXXXX")
@@ -224,7 +225,7 @@ Check: is the changed method overridden in subclasses? If not, all variants are 
 For **Tier 1** files (model_runner, config, deepseek_v2):
 - [ ] List every function/method changed. Grep for callers: `git grep -n 'def <name>' atom/models/ atom/model_engine/`. If any caller not mentioned in the PR exists, flag it.
 - [ ] For `deepseek_v2.py`: run `git grep -n 'def <changed_method>' atom/models/` — does any subclass override it differently? If not overridden → all DSv2/V3/V3-0324/Kimi are affected.
-- [ ] Is there an integration test (full forward pass, not unit test alone) exercising this path after the change? If not, say so in a 📝 — the id is internal
+- [ ] Is there an integration test (full forward pass, not unit test alone) exercising this path after the change? If not, say so in a 📝 finding.
 - [ ] State explicitly: if this change is wrong, what breaks? (crash / silent wrong value / OOM / cudagraph break) and how would it be detected?
 
 For **Tier 2** files (every Tier 2 row of the table above: moe, scheduler, attention_mla, attentions/, linear, attention_mha, layernorm, deepseek_v4/, deepseek_v41/, v4_kernels/):
@@ -254,8 +255,11 @@ Six failure categories — work all six in order. Severity: 🔴 block / ⚠️ 
 ---
 
 **Adjudicate every rule in `$WORK/rules.txt` into `steps.json`'s `"ledger"`, one entry
-per rule id:** `"<RULE-ID>": {"verdict": "FIRE"|"CLEAR"|"N/A", "why": "<file:line or the
-condition you looked at>"}`.
+per rule id:** `"<RULE-ID>": {"verdict": "FIRE"|"FILED"|"CLEAR"|"N/A", "why": "<file:line
+or the condition you looked at>"}`. `FILED` is a rule that applies whose defect you filed
+under another class: add `"finding": <n>`, that finding's line number in your
+`findings.jsonl` (1 the first line); `union` takes it only when line `n` is a finding it
+accepted, and otherwise rejects it like a `FIRE` with no finding.
 
 `CLEAR` means you looked and it does not apply *to this diff*; it is a claim, and the
 reason is what makes it checkable ("ok", "fine" are not reasons). `union` takes the
@@ -352,7 +356,8 @@ their findings and numbers them in `$WORK/union.jsonl`, beside the
 last round's open findings (`"prior": true`, as that round carried them), which the
 readers decide alike: SURVIVED keeps one open, KILLED closes it. For each
 reader, `_panel.py seat "$WORK" reader-<k>` makes its own directory (the union, the
-diff, the PR, the rules, `prior.jsonl`, `merge-target/` and `head/`, nothing of yours;
+diff, the PR, the rules, `prior.jsonl`, `merge-target/`, `head/` and the CI evidence
+`ci/`, nothing of yours;
 `head/` holds the PR's changed files at its head, and any other head file is read with
 `git show <headRefOid>:<path>`); spawn the
 readers at once, each given only `prompts/refuter.md` as `render.sh refuter <its seat>`
@@ -380,6 +385,12 @@ in that tree, or null; null for PR text), `sev` (`red`,
 its impact), `action`, `refutation` (Step 7.6), and Step 1a's `missed` / `via`.
 Every text field is one line of at most 2000 characters. A refusal means a step did not
 happen: go back to it rather than reporting.
+
+**Before you stop, check your own directory:** `python3
+.claude/skills/review-pr/_panel.py check "$FINDER"` runs the checks `union` runs, on your
+directory alone, and writes nothing; fix what it names until it ends `0 rejected`. Never
+run `union`, `seat` or `gate` yourself: they are the run's, and each clears what the
+stages after it wrote.
 
 Once both finders have exited:
 
@@ -438,7 +449,7 @@ Review: [✅ LGTM — 0 Important, 0 Nit, nothing to fix | ⚠️ NEEDS WORK —
 
 Coverage: [rules.json's coverage verdict]
 Scope: [the scope gate's, with the round and the range it read]
-Validation: `[<the run you read> — <where: CI job and run id at this head, or the PR's posted numbers> | N/A — no runtime surface changed | NOT RUN — <reason>]`
+Validation: `[<the run you read> — <where: CI job and run id at this head> | author-reported, at <sha> — <the numbers and where the PR posts them> | N/A — no runtime surface changed | NOT RUN — <reason>]`
 Panel: <f> finder(s)[ (`no PR file list, so no file-scope or tier check`)][, <r> rejected, unchecked (<finder>:<line or rule>, ...)]; <v> of <s> verifier seat(s) voted (<seats>), <q> needed; <n> found, <p> posted, <k> killed, <h> held back[, folded, restated, below-Important and over-the-Nit-cap counts][; <o> open from the last round: ... still open, ... closed, ... undecided (kept open)]
 [Round <N>: an Important finding is still open after <N-1> rounds -- reconsider the approach rather than patch it again.]
 
@@ -454,16 +465,22 @@ A finding's id is `r<round>.<k>.<n>`: `<k>` the finder's place among `union`'s
 arguments, `<n>` the finding's line in that finder's `findings.jsonl`.
 
 **You run nothing: no build, no test, no benchmark.** The evidence is a run someone else
-made that you READ — a CI job at this head (K5), or the numbers the PR posts. Pick
-exactly one state, never blend them:
-- a run you read → `<the run> — <where>`: not a finding, not clearance either.
+made that you READ — a CI job at this head (K5) — or numbers the PR's author reports.
+Pick exactly one state, never blend them:
+- a run you read → `<the run> — <where>`: its log or job result is in front of you; not
+  a finding, not clearance either.
+- numbers the author reports from a run you did not see (the PR body, a comment) →
+  `author-reported, at <sha> — <the numbers, where they are posted>`, `<sha>` the commit
+  the author says they ran (`unstated` when they do not say): a claim, not a run you read,
+  and not `NOT RUN` either.
 - triage decided no runtime surface changed → `N/A — no runtime surface changed`; never
   `NOT RUN` here, there is no gap to report.
 - required but no run at this head exists → `NOT RUN — <reason>`, e.g. `NOT RUN — ships
   no test target`: a gap in the evidence, which an action may ask the author to fill
   with ONE run.
 - `N/A` and `NOT RUN` are different facts, never merge them into one word: `N/A` = nothing
-  to validate, `NOT RUN` = something should have been validated and wasn't.
+  to validate, `NOT RUN` = something should have been validated and wasn't. Nor is
+  `author-reported` a run you read: you saw the numbers, not the run.
 
 Each finding must have **three parts**, the first two in `problem`, the third in `action`:
 1. **Problem** — what exactly is wrong, at `file`/`line` of the head (or the PR-body sentence); never a guess from a name

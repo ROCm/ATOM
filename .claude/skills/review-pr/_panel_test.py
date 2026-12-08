@@ -377,6 +377,7 @@ def test_the_skeleton_holds_every_key_and_entry_union_asks_for(work, round_):
         set(), backbone=["a.py"], priors={"r1.1.1": "fixed"} if prior else {}
     )
     assert set(filled) == set(s) == keys
+    assert s["ledger"]["K1"] == {"verdict": "", "why": "", "finding": None}
     assert _panel.step_problems(filled, _panel.Round(work)) == []
 
 
@@ -447,6 +448,68 @@ def test_a_rejected_important_line_backs_its_fire_and_the_review_is_not_verified
     assert verdict(work)["verdict"] == "not_verified"
     assert "2 rejected, unchecked" in verdict(work)["review"]
     assert "2 rejected, unchecked (finder-1:1, finder-1:K3)" in panel_line(work)
+
+
+def filed(target):
+    """steps.json with K3 FIRE and K8 FILED under finding line `target`."""
+    s = steps({"K3"})
+    s["ledger"]["K8"] = {"verdict": "FILED", "why": "same defect", "finding": target}
+    return s
+
+
+def test_a_rule_filed_under_another_finding_needs_that_accepted_line(work):
+    """FILED: the rule applies, its defect filed under another class's finding, named
+    by its line in the same finder's findings.jsonl; that line must be accepted."""
+    rows = [finding("a.py", 1, "warn", "K3"), finding("a.py", 999, "warn", "K3")]
+    assert _panel.union(work, [finder(work, "finder-1", rows[:1], step=filed(1))]) == 0
+    assert json.loads((work / "panel.json").read_text())["rejected"] == {}
+    for k, target in enumerate((2, 5, "1", None), 2):
+        d = finder(work, f"finder-{k}", rows, step=filed(target))
+        assert _panel.union(work, [d]) == 0
+        rejected = json.loads((work / "panel.json").read_text())["rejected"]
+        why = (
+            f"ledger FILED K8: finding {target!r} is no accepted line of findings.jsonl"
+        )
+        assert {"rule": "K8", "why": [why]} in rejected[d.name]
+
+
+def tree_state(root):
+    return {
+        str(p): (p.stat().st_mtime_ns, p.read_bytes() if p.is_file() else None)
+        for p in sorted(root.rglob("*"))
+    }
+
+
+@pytest.mark.parametrize("broken", [False, True], ids=["rejects", "drops"])
+def test_check_reports_what_union_would_and_writes_nothing(work, broken, capsys):
+    """`check <finder-dir>`: a finder's self-check before it stops, the validation
+    union runs on that one finder, with nothing written or cleared."""
+    (work / "union.jsonl").write_text("{}\n", encoding="utf-8")
+    step = steps({"K3", "K4"})
+    if broken:
+        step["answers"].pop("Q1")
+    rows = [finding("a.py", 999, "red", "K3"), finding("a.py", 1, "warn", "K4")]
+    d = finder(work, "finder-1", rows, step=step)
+    before = tree_state(work.parent)
+    assert _panel.main(["check", str(d)]) == 1
+    said = capsys.readouterr().out
+    assert tree_state(work.parent) == before
+    assert _panel.union(work, [d]) == (1 if broken else 0)
+    if broken:
+        dropped = capsys.readouterr().out
+        assert "finder finder-1 dropped: steps.json: answers lacks Q1" in dropped
+        assert "finder finder-1 dropped: steps.json: answers lacks Q1" in said
+        return
+    rejected = json.loads((work / "panel.json").read_text())["rejected"]["finder-1"]
+    assert len(rejected) == 2 and "check: finder finder-1: 2 rejected" in said
+    for bad in rejected:
+        assert "; ".join(bad["why"]) in said
+
+
+def test_check_passes_a_finder_union_takes_whole(work, capsys):
+    d = finder(work, "finder-1", [finding("a.py", 1, "warn", "K3")])
+    assert _panel.main(["check", str(d)]) == 0
+    assert "check: finder finder-1: 0 rejected" in capsys.readouterr().out
 
 
 def test_a_fire_with_no_line_of_its_class_keeps_the_finder_and_is_unchecked(work):
@@ -1576,10 +1639,20 @@ def test_a_seat_holds_only_what_a_verifier_reads(work):
     for name in ("steps.json", "answers.txt"):
         (work / name).write_text("x\n", encoding="utf-8")
     (work / "head").mkdir()
+    (work / "ci").mkdir()
+    (work / "ci" / "runs.json").write_text("[]\n", encoding="utf-8")
     d = _panel.seat(work, "v1")
     held = sorted(p.name for p in d.iterdir())
-    assert held == ["head", "pr.diff", "pr_meta.json", "prior.jsonl", "union.jsonl"]
-    assert (d / "head").is_symlink()
+    assert held == [
+        "ci",
+        "head",
+        "pr.diff",
+        "pr_meta.json",
+        "prior.jsonl",
+        "union.jsonl",
+    ]
+    assert (d / "head").is_symlink() and (d / "ci").is_symlink()
+    assert (d / "ci" / "runs.json").read_text(encoding="utf-8") == "[]\n"
     with pytest.raises(_panel.PanelError):
         _panel.seat(work, "../escape")
 
