@@ -1351,6 +1351,7 @@ class ModelRunner:
         )
         logger.info(f"[{self.rank_name}] state checksum: {summary}")
         return summary
+
     def release_requests(self, constraint_ids, multimodal_ids, attention_ids):
         """Free what finished requests held on this worker, in the one call of
         `EngineCore._release_request_resources`: their token constraints,
