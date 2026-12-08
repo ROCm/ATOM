@@ -693,9 +693,9 @@ python3 -u -m atom.entrypoints.openai_server --model /models/Qwen3.6-35B-A3B-MXF
 
 **2026-12-07 去掉 `--block-size 128`**，用默认的 16，DP4 不变。main 上 block 128 有两个问题（[repro](455-CI/runs/20261205/qwen3.6-35b-a3b/repro.md)）：
 - 不开 unified attention 时输出乱码（GSM8K 约 0.01）：attention 的 page 是 16，调度器的 block 要换算成多个 page，这条路径对这个模型算错，TP1 也复现，还没修。
-- 开 `ATOM_USE_UNIFIED_ATTN=1` 时，空闲 DP rank 的 dummy step 以 0 个序列调用 unified attention，gfx1250 的 split rebalance reduce 读 `seqused_k[-1]`，GPU 访存越界。修复：[ROCm/ATOM#4275](https://github.com/ROCm/ATOM/pull/4275)（不调）和 [ROCm/aiter#9359](https://github.com/ROCm/aiter/pull/9359)（直接返回），都未合入；挂上 ATOM 的修复后 DP4 + block 128 + unified attention + bf16 KV 的 GSM8K 是 0.8696 / 0.9401。main 的 unified attention 读不了逐 token 缩放的 FP8 KV，所以这条路要用 bf16 KV。
+- 开 `ATOM_USE_UNIFIED_ATTN=1` 时，空闲 DP rank 的 dummy step 以 0 个序列调用 unified attention，gfx1250 的 split rebalance reduce 读 `seqused_k[-1]`，GPU 访存越界。修复：[ROCm/ATOM#4275](https://github.com/ROCm/ATOM/pull/4275)（空闲 rank 不调用，2026-12-08 合入）；[ROCm/aiter#9359](https://github.com/ROCm/aiter/pull/9359) 已关闭，修复统一放在调用方，同 [ROCm/ATOM#4025](https://github.com/ROCm/ATOM/pull/4025)。挂上 #4275 后 DP4 + block 128 + unified attention + bf16 KV 的 GSM8K 是 0.8696 / 0.9401。main 的 unified attention 读不了逐 token 缩放的 FP8 KV，所以这条路要用 bf16 KV。
 
-这条命令（默认 block，FP8 KV + aiter#9220）测过 GSM8K 0.8840 / 0.9431（2026-12-07，e15-07，Qwen3.6-35B-A3B-BF16-MXFP4 权重，`max_gen_toks=2048`）。上面两个 PR 合入后再看是否改回 block 128。
+这条命令（默认 block，FP8 KV + aiter#9220）测过 GSM8K 0.8840 / 0.9431（2026-12-07，e15-07，Qwen3.6-35B-A3B-BF16-MXFP4 权重，`max_gen_toks=2048`）。CI 镜像带上 #4275 后，再看是否改回 block 128 + `ATOM_USE_UNIFIED_ATTN=1`（这条路在 main 上只能用 bf16 KV）。
 
 DP4 启动偶尔卡在 warmup（2026-12-05 e15-06 一次，2026-12-07 e15-07 一次；e15-07 上另外 8 次冷启动都正常）：一个 rank 的主队列停在 NCCL 前的一个 AMD vendor 包上，其余 rank 在 collective 里等它。按 §3.7 处理：卡住时停掉重跑。
 

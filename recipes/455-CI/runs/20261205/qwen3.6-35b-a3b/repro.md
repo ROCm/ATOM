@@ -74,7 +74,7 @@ Dry run of the image's whole c64 chain (`official_point.sh 64` → `run_point.sh
 
 ### Three separate problems
 1. **`--block-size 128` without `ATOM_USE_UNIFIED_ATTN`: garbage.** The attention kernels then use 16-token pages, so each 128-token block is split into 8 pages; that path is wrong for this model. It reproduces at TP1, without MTP and without prefix caching. Cause not found. The original recipe does not take this path.
-2. **DP4 + `--block-size 128` + `ATOM_USE_UNIFIED_ATTN=1` (bf16 KV): GPU memory fault.** An idle DP rank's dummy step calls `unified_attention` with zero sequences; the gfx1250 split-rebalance reduce computes the sequence index as −1 and reads `seqused_k[-1]` (fault address `0xfffffffff000`, kernel `reduce_segments_split_rebalance_gluon`). Fixes: [ROCm/ATOM#4275](https://github.com/ROCm/ATOM/pull/4275) (skip the call on an idle rank) and [ROCm/aiter#9359](https://github.com/ROCm/aiter/pull/9359) (return early with no sequence), both open. With #4275: GSM8K 0.8696 / 0.9401.
+2. **DP4 + `--block-size 128` + `ATOM_USE_UNIFIED_ATTN=1` (bf16 KV): GPU memory fault.** An idle DP rank's dummy step calls `unified_attention` with zero sequences; the gfx1250 split-rebalance reduce computes the sequence index as −1 and reads `seqused_k[-1]` (fault address `0xfffffffff000`, kernel `reduce_segments_split_rebalance_gluon`). Fix: [ROCm/ATOM#4275](https://github.com/ROCm/ATOM/pull/4275) (skip the call on an idle rank; merged 2026-12-08). [ROCm/aiter#9359](https://github.com/ROCm/aiter/pull/9359) (return early with no sequence) was closed: the fix stays in the caller, as [ROCm/ATOM#4025](https://github.com/ROCm/ATOM/pull/4025) did for the LM head and the sampler. With #4275: GSM8K 0.8696 / 0.9401.
 3. **DP4 startup sometimes hangs in warmup** (2026-12-05 e15-06, 2026-12-07 e15-07). All ranks wait in `warmup_model` → `_wait_for_pending_copies` → `Event.synchronize`; three ranks run `ncclDevKernel_Generic_32`, the fourth has no active dispatch and its main queue stops at an AMD vendor-specific packet (header `0x1500`) before its NCCL launch. With ROCm/ATOM#3191's DP capture barrier ported, 8 cold starts on e15-07 did not hang, which does not show that it helps. Restart when it happens.
 
 ### GSM8K (`max_gen_toks=2048`, weights B, e15-07)
@@ -86,7 +86,7 @@ Dry run of the image's whole c64 chain (`official_point.sh 64` → `run_point.sh
 | DP4, `--block-size 128`, `ATOM_USE_UNIFIED_ATTN=1` + ROCm/ATOM#4275 | bf16 | 0.8696 / 0.9401 |
 
 ### Next
-- After ROCm/ATOM#4275 / ROCm/aiter#9359 merge, decide whether 455-CI goes to block 128 with `ATOM_USE_UNIFIED_ATTN=1` (bf16 KV on main) or stays at the default block with FP8 KV.
+- Once the CI image has ROCm/ATOM#4275 (merged 2026-12-08), decide whether 455-CI goes to block 128 with `ATOM_USE_UNIFIED_ATTN=1` (bf16 KV on main) or stays at the default block with FP8 KV.
 - Problem 1: compare a TP1 layer dump at block 16 and block 128.
 - Problem 3: if it recurs, take the same snapshot and report it to the ROCm runtime.
 - Tracked in [wuhuikx/LLM-Booster#909](https://github.com/wuhuikx/LLM-Booster/issues/909).
