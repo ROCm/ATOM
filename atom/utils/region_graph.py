@@ -42,7 +42,7 @@ from typing import Any, ClassVar
 import torch
 
 from atom.distributed.nccl_watchdog import drain_nccl_works
-from atom.utils import forward_context, weak_ref_tensor, weak_ref_tensors
+from atom.utils import envs, forward_context, weak_ref_tensor, weak_ref_tensors
 from atom.utils.graph_holders import register_graph_holder
 
 __all__ = [
@@ -54,6 +54,7 @@ __all__ = [
     "graph_pool",
     "join_stream",
     "prefill_token_graph_capture",
+    "prefill_token_graph_sizes",
     "token_graph",
 ]
 
@@ -445,6 +446,11 @@ def _retire_pool(pool) -> None:
     a fresh one. The holders still alive keep theirs."""
     if TokenGraph._pool == pool:
         TokenGraph._pool = None
+
+
+def prefill_token_graph_sizes(max_tokens: int) -> frozenset[int]:
+    """Configured prefill buckets that fit within the runner's warmup budget."""
+    return frozenset(n for n in envs.ATOM_TOKEN_GRAPH_SIZES if 0 < n <= max_tokens)
 
 
 class TokenGraph:

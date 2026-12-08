@@ -83,12 +83,18 @@ A split op (`mark_spliting_op`) is a compile boundary only; eager and conditiona
 
 #### DeepSeek-V4.1 quantized prefill
 
-DeepSeek-V4.1-Flash enables decoder SWA bounded replay by default. With that
-replay active, the native attention capture and fused prefill window commit
-described below are disabled. The measured TP4/EP4 Flash serving runs used
+DeepSeek-V4.1-Flash enables decoder SWA bounded replay by default. For native
+FP8 KV with DPA and TBO off, the prefill TokenGraph records the SWA history
+snapshot, RoPE/quantization and ring update for layers 0–19. MLA runs eagerly
+between the recorded segments for these layers. Capturing preparation requires
+an eligible token bucket and graph execution. Layer 20 is the last global KV
+source and starts the transition to the decoder tail. The tail follows its
+request-bucket recording when available. FP8 with DPA keeps attention
+preparation and MLA eager.
+
+The TP4/EP4 serving measurements with decoder replay disabled used
 `--no-decoder-swa-bounded-replay --no-encoder-swa-bounded-replay
 --no-enable_prefix_caching` and `ATOM_TOKEN_GRAPH_SIZES=256,2048`.
-Only the decoder replay setting gates these attention paths.
 
 With decoder bounded replay off, a native prefill with an eligible token bucket
 and TBO disabled can capture the SWA history snapshot, RoPE/quantization and

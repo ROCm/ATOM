@@ -5,7 +5,7 @@
 
 import logging
 from collections.abc import Callable
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass, replace
 from types import SimpleNamespace
 
@@ -41,6 +41,7 @@ from atom.model_ops.v4_kernels import make_compress_plans
 from atom.models.deepseek_v41.bounded_replay import (
     ReplayPlan,
     decoder_replay_unsupported,
+    late_layer_start,
     lay_out_tail,
     tail_spans,
     tail_width,
@@ -53,6 +54,7 @@ from atom.utils.forward_context import (
     Context,
     RoundService,
 )
+from atom.utils.region_graph import prefill_token_graph_sizes
 from atom.utils.tbo import NUM_TBO_UBATCHES
 
 from .a8w4_attention import configured_a8w4_attention
@@ -212,24 +214,35 @@ class DeepseekV41MetadataBuilder(CommonAttentionBuilder):
             model_runner.config.plugin_config is None
             and not model_runner.config.disagg_is_decode
             and not model_runner.config.enable_tbo
-            and not self._decoder_replays
-            and (fp8 or configured_a8w4_attention(model_runner.config, self.device))
-        )
-        # FP8 DPA fuses the producer at the live request width, outside capture.
-        self._prefill_attention_graph = (
-            native_prefill
-            and not (fp8 and dpa)
-            and not model_runner.enforce_eager
-            and any(
-                0 < tokens <= model_runner.warmup_max_tokens()
-                for tokens in envs.ATOM_TOKEN_GRAPH_SIZES
+            and (
+                fp8
+                or (
+                    not self._decoder_replays
+                    and configured_a8w4_attention(model_runner.config, self.device)
+                )
             )
         )
-        if self._prefill_attention_graph:
+        # FP8 DPA fuses the producer at the live request width, outside capture.
+        graph_buckets = (
+            prefill_token_graph_sizes(model_runner.warmup_max_tokens())
+            if native_prefill and not (fp8 and dpa) and not model_runner.enforce_eager
+            else frozenset()
+        )
+        self._bounded_producer_buckets = (
+            graph_buckets if self._decoder_replays and fp8 and not dpa else frozenset()
+        )
+        self._bounded_producer_end = (
+            late_layer_start(self.config) - 1 if self._bounded_producer_buckets else 0
+        )
+        native_prefill = native_prefill and not self._decoder_replays
+        self._prefill_attention_graph = (
+            native_prefill and not (fp8 and dpa) and bool(graph_buckets)
+        )
+        if self._prefill_attention_graph or self._bounded_producer_end:
             model_runner.forward_vars.update(
                 self._prefill_replay_buffers(self.max_bs, self.device)
             )
-            if fp8:
+            if fp8 and self._prefill_attention_graph:
                 from atom.models.deepseek_v41.attention import Attention
 
                 for layer in model_runner.model.modules():
@@ -334,6 +347,8 @@ class DeepseekV41MetadataBuilder(CommonAttentionBuilder):
 
     step_planners = ()
     _decoder_replays = False
+    _bounded_producer_end = 0
+    _bounded_producer_buckets = frozenset()
     # The model's decode round (`use_decode_round`), None for a model without
     # one.
     decode_round: DecodeRound | None = None
@@ -551,7 +566,8 @@ class DeepseekV41MetadataBuilder(CommonAttentionBuilder):
             max_tokens=self.max_num_batched_tokens,
             workspace=self.score_workspace,
             prefill_window_staging=self._prefill_window_staging,
-            fuse_norm_prefill=self._prefill_window_fusion,
+            fuse_norm_prefill=self._prefill_window_fusion
+            or bool(self._bounded_producer_end),
             allocate_backing=memory.allocate if memory.single_allocation else None,
         )
         self.copies = StateCopies(
@@ -787,7 +803,8 @@ class DeepseekV41MetadataBuilder(CommonAttentionBuilder):
                 max_tokens=running_tokens,
                 workspace=self.score_workspace,
                 prefill_window_staging=self._prefill_window_staging,
-                fuse_norm_prefill=self._prefill_window_fusion,
+                fuse_norm_prefill=self._prefill_window_fusion
+                or bool(self._bounded_producer_end),
             )
             if batch.is_dummy_run
             else self.cache
@@ -865,6 +882,13 @@ class DeepseekV41MetadataBuilder(CommonAttentionBuilder):
         # The step's one upload, after everything below is staged into it.
         group = self._step_group("step_metadata")
         prefill_graph = self._prefill_attention_graph and is_prefill and not tentative
+        bounded_end = (
+            self._bounded_producer_end
+            if is_prefill
+            and not tentative
+            and running_tokens in self._bounded_producer_buckets
+            else 0
+        )
         # One layout for every request composition in this token bucket.
         # Padding the request metadata fixes both the history/current boundary
         # and the scale-plane base; backing storage was reserved at the maximum.
@@ -872,7 +896,7 @@ class DeepseekV41MetadataBuilder(CommonAttentionBuilder):
         # The early query producer already staged this final prefix width.
         # Reusing that publication leaves its pinned source untouched here.
         attention_bs = self.query_metadata_bs(
-            running_bs, running_tokens, is_prefill=prefill_graph
+            running_bs, running_tokens, is_prefill=bool(prefill_graph or bounded_end)
         )
         # The target reads one slot per attention row. DSpark reads one per
         # padded request. Publish both views from the same fixed-address table.
@@ -940,10 +964,11 @@ class DeepseekV41MetadataBuilder(CommonAttentionBuilder):
                 self._stage_prefill_replay_layout(
                     floors, cached_until, attention_bs, publication_group=group
                 )
-                if prefill_graph
+                if prefill_graph or bounded_end
                 else None
             ),
         )
+        step.bounded_producer_end = bounded_end
         step.prefill_attention_graph = prefill_graph
         step.prefill_attention_conditional = self._prefill_attention_conditional
         step.prefill_window_fusion = (
@@ -1200,7 +1225,10 @@ class DeepseekV41MetadataBuilder(CommonAttentionBuilder):
         return resumes, floors, cached, histories
 
     def query_metadata_bs(self, running_bs, running_tokens, *, is_prefill=False):
-        if is_prefill and self._prefill_attention_graph:
+        if is_prefill and (
+            self._prefill_attention_graph
+            or running_tokens in self._bounded_producer_buckets
+        ):
             return min(self.max_bs, running_tokens)
         return running_bs
 
@@ -1699,6 +1727,22 @@ class DeepseekV41MetadataBuilder(CommonAttentionBuilder):
             for n in envs.ATOM_DECODER_GRAPH_SIZES
             if n <= self.max_bs and n * window <= self.max_num_batched_tokens
         )
+
+    @contextmanager
+    def token_graph_recording(self):
+        # Captured segments and eager callbacks retain their operands on replay.
+        # Live decode and the decoder's independently recorded tail can use the
+        # original dispatch as soon as all early token buckets are recorded.
+        with ExitStack() as restore:
+            if self._bounded_producer_end:
+                from atom.models.deepseek_v41.attention import Attention
+
+                for layer in self.model_runner.model.modules():
+                    if isinstance(layer, Attention) and (
+                        layer.spec.layer_id < self._bounded_producer_end
+                    ):
+                        layer.bind_fused_prefill_graph(restore=restore)
+            yield
 
     def build_for_token_graph_capture(self, tokens):
         """A prefill of ``tokens`` rows for recording that token-graph bucket:

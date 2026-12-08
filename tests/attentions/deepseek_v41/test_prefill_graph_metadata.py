@@ -24,6 +24,8 @@ def backend_imports():
         ("fp8", False, None, True, True),
         ("fp4", True, None, True, True),
         ("fp4", True, "enable_decoder_swa_bounded_replay", False, False),
+        ("fp8", False, "enable_decoder_swa_bounded_replay", False, False),
+        ("fp8", True, "enable_decoder_swa_bounded_replay", False, False),
         ("fp4", True, "plugin_config", False, False),
         ("fp4", True, "disagg_is_decode", False, False),
         ("fp4", True, "enable_tbo", False, False),
@@ -35,6 +37,7 @@ def test_native_prefill_attention_capture_policy(
     monkeypatch, dtype, dpa, exclusion, capture, fusion
 ):
     import json
+    from contextlib import nullcontext
     from pathlib import Path
 
     from atom.model_ops.attentions.backends import CommonAttentionBuilder
@@ -49,8 +52,12 @@ def test_native_prefill_attention_capture_policy(
     fixture = Path(__file__).parents[2] / "models/deepseek_v41/fixtures/config.json"
     layer = Attention.__new__(Attention)
     torch.nn.Module.__init__(layer)
+    layer.spec = SimpleNamespace(layer_id=19)
+    tail = Attention.__new__(Attention)
+    torch.nn.Module.__init__(tail)
+    tail.spec = SimpleNamespace(layer_id=20)
     runner = SimpleNamespace(
-        model=torch.nn.ModuleList([layer]),
+        model=torch.nn.ModuleList([layer, tail]),
         block_size=256,
         enforce_eager=False,
         warmup_max_tokens=lambda: 16,
@@ -89,6 +96,31 @@ def test_native_prefill_attention_capture_policy(
     assert builder._prefill_attention_graph is capture
     assert builder._prefill_attention_conditional is (dpa and capture)
     assert builder._prefill_window_fusion is fusion
+    bounded = (
+        exclusion == "enable_decoder_swa_bounded_replay" and dtype == "fp8" and not dpa
+    )
+    assert builder._bounded_producer_end == (20 if bounded else 0)
+    if bounded:
+        original = layer._prepare_attention
+        for fail in (False, True):
+            with pytest.raises(RuntimeError) if fail else nullcontext():
+                with builder.token_graph_recording():
+                    assert layer._prepare_attention == layer._prepare_bounded_attention
+                    assert (
+                        layer._prepare_fused_rows == layer._prepare_fused_attention_rows
+                    )
+                    assert layer._attend_fused == layer._attend_fused_with_prefill
+                    assert (
+                        tail._prepare_fused_rows == tail._prepare_fused_attention_live
+                    )
+                    if fail:
+                        raise RuntimeError("recording failed")
+            assert layer._prepare_attention == original
+            assert "_prepare_fused_rows" not in vars(layer)
+            assert "_attend_fused" not in vars(layer)
+        assert builder.query_metadata_bs(1, 16, is_prefill=True) == 2
+        assert builder.query_metadata_bs(1, 15, is_prefill=True) == 1
+        assert builder.query_metadata_bs(1, 16, is_prefill=False) == 1
     if dtype == "fp8" and capture:
         assert layer._prepare_fused_rows == layer._prepare_fused_attention_rows
         assert layer._attend_fused == layer._attend_fused_with_prefill
@@ -528,3 +560,65 @@ def test_prefill_replay_boundaries_publish_before_layers(monkeypatch, publicatio
         addresses = tuple(p.data_ptr() for p in actual)
         pointers = addresses if pointers is None else pointers
         assert addresses == pointers
+
+
+def test_bounded_producer_keeps_decoder_request_bucket():
+    from atom.model_ops.attentions.deepseek_v41.backend import (
+        DECODER_ROWS,
+        DeepseekV41MetadataBuilder,
+    )
+    from atom.model_ops.attentions.deepseek_v41.cache import PagedAttentionCache
+    from atom.model_ops.attentions.deepseek_v41.planes import prefill_window_views
+    from atom.model_ops.attentions.pool_layout.v41_pool_geometry import V41PoolGeometry
+    from tests.attentions.deepseek_v41.helpers import metadata_buffers, metadata_builder
+
+    geom = V41PoolGeometry(2, (), 32, 128, 512, 32, kv_dtype="fp8", layer_ratios=(0, 0))
+    builder = metadata_builder(DeepseekV41MetadataBuilder)
+    builder.geometry, builder.device, builder.block_size = geom, "cpu", 32
+    builder.max_bs, builder.max_num_batched_tokens = 8, 256
+    builder._decoder_replays = True
+    builder._bounded_producer_end = 20
+    builder._bounded_producer_buckets = frozenset({256})
+    buffers = metadata_buffers(8, 256, 16, "cpu", geom)
+    builder.model_runner = SimpleNamespace(forward_vars=buffers)
+    buffers.update(
+        builder._step_buffer_copies(DECODER_ROWS, builder._step_buffer_names())
+        | builder._decoder_layout_buffers()
+    )
+    builder.cache = PagedAttentionCache(
+        geom, 16, 8, "cpu", max_tokens=256, fuse_norm_prefill=True
+    )
+    pointers = None
+    for lengths in ((256,), (32,) * 8, (128, 128), (256,)):
+        n = len(lengths)
+        batch = SimpleNamespace(
+            is_dummy_run=False,
+            is_final_chunk=np.ones(n, dtype=np.bool_),
+            replaying={},
+            state_slots_committed=list(reversed(range(n))),
+            req_ids=tuple(range(n)),
+            num_scheduled_tokens=lengths,
+            context_lens=tuple(32 + x for x in lengths),
+            block_tables=(tuple(range(16)),) * n,
+            total_seqs_num=n,
+            total_tokens_num=256,
+        )
+        counts = builder.prepare_query_metadata(
+            np.array(lengths, dtype=np.int32), n, 256, is_prefill=True
+        )
+        for name, width in counts.items():
+            buffers[name].copy_to_gpu(width)
+        meta, _ = builder._prepare(batch, n, 256, is_prefill=True)
+        step = meta.step
+        assert step.bounded_producer_end == 20 and not step.prefill_attention_graph
+        assert step.cu_seqlens_q.numel() == 9 and step.swa_cached_until.numel() == 8
+        views, current = prefill_window_views(step, 512, 128)
+        now = tuple(
+            x.data_ptr() for x in (*views, *current, step.slots, step.swa_cached_until)
+        )
+        if pointers is not None:
+            assert pointers == now
+        pointers = now
+        tail = step.decoder.tail
+        assert tail.bounded_producer_end == 0 and not tail.prefill_attention_graph
+        assert tail.cu_seqlens_q.numel() == n + 1

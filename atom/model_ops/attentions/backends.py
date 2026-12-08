@@ -1757,6 +1757,10 @@ class CommonAttentionBuilder(PoolRowsMixin, AttentionMetadataBuilder[T], Generic
     # alone.
     supports_token_graph = False
 
+    def token_graph_recording(self):
+        """Scope any attention dispatch overrides to prefill token-graph recording."""
+        return nullcontext()
+
     def build_for_token_graph_capture(
         self, tokens: int
     ) -> tuple[AttentionMetaData, Context]:

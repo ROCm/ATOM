@@ -135,13 +135,15 @@ with `enforce_eager=False` and `CompilationConfig(level=0, ...)`:
 - `cudagraph_mode=CUDAGraphMode.FULL` captures the whole decode forward, one
   graph per `(batch size, query bucket)`, and a decode step is one replay of
   it. The scorer reads its bounds off the device, so there is nothing here for
-  a capture to freeze. Prefill stays eager -- the runner only ever captures
-  decode shapes.
-- `cudagraph_mode=CUDAGraphMode.TR_HYBRID` records the forward as token
-  graphs. Attention runs eagerly between segments except for eligible native
-  quantized prefill with decoder SWA bounded replay disabled. TP FP8 and
-  direct A8W4 can capture prefill MLA. FP8 with DPA keeps attention eager.
-  See [DeepSeek V4.1 quantized prefill](compilation_cudagraph_guide.md#deepseek-v41-quantized-prefill).
+  a capture to freeze.
+- `cudagraph_mode=CUDAGraphMode.TR_HYBRID` records the forward as token graphs.
+
+The runner also records eligible native prefill token buckets. With decoder
+SWA bounded replay on, FP8 TP can record KV preparation for Flash layers
+0–19. MLA runs eagerly between the recorded segments for these layers. The decoder tail uses a request bucket. With bounded replay off,
+eligible TP FP8 and direct A8W4 can capture prefill MLA throughout the model.
+FP8 with DPA keeps attention preparation and MLA eager.
+See [DeepSeek V4.1 quantized prefill](compilation_cudagraph_guide.md#deepseek-v41-quantized-prefill).
 
 Under either mode a decode forward runs the width the step declares --
 `running_bs` requests and `running_tokens` rows -- rather than the scheduled

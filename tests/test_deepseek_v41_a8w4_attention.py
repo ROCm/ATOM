@@ -288,7 +288,10 @@ def test_native_and_plugin_use_same_sources_and_commit_order(
     )
     csr = tuple(torch.zeros(3, dtype=torch.int32) for _ in range(4))
     step = SimpleNamespace(
-        decode=decode, requests=(object(),), prefill_attention_graph=False
+        decode=decode,
+        requests=(object(),),
+        prefill_attention_graph=False,
+        bounded_producer_end=0,
     )
     cache = SimpleNamespace(
         packed=True,
@@ -384,7 +387,12 @@ def test_bounded_queries_do_not_reuse_full_step_a8w4_indptrs():
     scope = functions(
         "atom/models/deepseek_v41/bounded_replay.py",
         ["indices"],
-        {"replace": replace},
+        {
+            "replace": replace,
+            "_gather_rows": lambda rows, *tables: tuple(
+                table.index_select(0, rows) for table in tables
+            ),
+        },
         class_name="QueryRows",
     )
     original = Step({0: object()}, {2: object()}, object())

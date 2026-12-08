@@ -4,6 +4,7 @@
 """Fused FP8 attention through ATOM's cache and output projections."""
 
 import os
+from contextlib import nullcontext
 from dataclasses import replace
 from types import SimpleNamespace
 
@@ -68,6 +69,7 @@ def fused_factory(single_rank):
         o_lora_rank=128,
         norm_eps=1e-6,
         fuse_norm_prefill=False,
+        require_fused=True,
         prefix_context=None,
         speculative_tokens=0,
     ):
@@ -90,7 +92,8 @@ def fused_factory(single_rank):
             0 if ratio else None,
         )
         model = Attention(config, spec).cuda().eval()
-        assert model.fused_attn
+        if require_fused:
+            assert model.fused_attn
         with torch.no_grad():
             model.q_norm.weight.fill_(1)
             model.kv_norm.weight.fill_(1)
@@ -173,6 +176,7 @@ def make_step(
     bounded=False,
     slot_order=None,
     cached_until=None,
+    metadata_bs=None,
 ):
     position = case.context if position is None else position
     offset = 0
@@ -206,7 +210,7 @@ def make_step(
         requests,
         is_prefill=prefill,
         tentative=tentative,
-        running_bs=case.cache.num_slots,
+        running_bs=case.cache.num_slots if metadata_bs is None else metadata_bs,
         running_tokens=width,
         buffers=buffers,
         state_slot_out=case.slot_ids,
@@ -621,29 +625,43 @@ def test_fused_forward_t32_small_heads(
         ("request", False),
         ("request", True),
         ("tp_prefill", False),
+        ("bounded_prefill", False),
+        ("bounded_prefill_unfused", False),
         ("dpa_prefill", False),
         ("dpa_prefill", True),
     ],
 )
 def test_fused_forward_graph_replay(fused_factory, monkeypatch, kind, idle):
-    capture_prefill = kind == "tp_prefill"
+    unfused = kind == "bounded_prefill_unfused"
+    bounded = kind == "bounded_prefill" or unfused
+    capture_prefill = kind == "tp_prefill" or bounded
+    capture_mla = kind == "tp_prefill"
     trace_prefill = capture_prefill or kind == "dpa_prefill"
-    case = fused_factory(64, slots=8, fuse_norm_prefill=trace_prefill)
-    if capture_prefill:
+    case = fused_factory(
+        8 if unfused else 64,
+        slots=8,
+        q_lora_rank=1280 if unfused else 256,
+        require_fused=not unfused,
+        fuse_norm_prefill=trace_prefill,
+    )
+    if kind == "tp_prefill":
         case.model.bind_fused_prefill_graph()
     model, cache, rope = case.model, case.cache, case.rope
-    assert model.fused_attn
     buffers = metadata_buffers(8, 8, cache.num_pages, "cuda", cache.geometry)
     lengths = () if idle else (3, 5)
     step, _ = make_step(case, lengths, buffers=buffers, running_tokens=8)
 
     builder = DeepseekV41MetadataBuilder.__new__(DeepseekV41MetadataBuilder)
-    builder.model_runner = SimpleNamespace(forward_vars=buffers)
+    builder.model_runner = SimpleNamespace(forward_vars=buffers, model=model)
+    builder._bounded_producer_end = model.spec.layer_id + 1 if bounded else 0
 
     def set_graph_layout(step):
-        step.prefill_attention_graph = capture_prefill and step.is_prefill
-        step.prefill_window_fusion = trace_prefill and step.is_prefill
-        if step.prefill_window_fusion:
+        step.prefill_attention_graph = kind == "tp_prefill" and step.is_prefill
+        step.prefill_window_fusion = trace_prefill and not bounded and step.is_prefill
+        step.bounded_producer_end = (
+            builder._bounded_producer_end if step.is_prefill else 0
+        )
+        if step.prefill_window_fusion or step.bounded_producer_end:
             step.swa_replay_start, step.swa_cached_until = (
                 builder._stage_prefill_replay_layout(
                     step.request_floors, step.request_cached_until, cache.num_slots
@@ -672,8 +690,12 @@ def test_fused_forward_graph_replay(fused_factory, monkeypatch, kind, idle):
         monkeypatch.setattr(module, name, tracked)
 
     if trace_prefill:
-        track(cache_module, "norm_rope_quant_window", 0)
-        track(attention, "fused_sparse_attn_v41_paged_2src", 1)
+        if unfused:
+            track(cache_module, "rope_quant_window", 0)
+            track(attention, "sparse_attn_v41_paged_2src", 1)
+        else:
+            track(cache_module, "norm_rope_quant_window", 0)
+            track(attention, "fused_sparse_attn_v41_paged_2src", 1)
     ctx = SimpleNamespace(
         in_hipgraph=False,
         main_stream=torch.cuda.current_stream(),
@@ -690,10 +712,12 @@ def test_fused_forward_graph_replay(fused_factory, monkeypatch, kind, idle):
         return model(hidden, None, cache, live, rope)
 
     hidden = torch.randn(1, 8, 256, device="cuda", dtype=torch.bfloat16)
+    assert model._use_fused_attention(hidden, cache, rope) == (not unfused)
     graph = ReqGraph() if kind == "request" else TokenGraph()
     stream = torch.cuda.Stream()
     stream.wait_stream(torch.cuda.current_stream())
-    with torch.cuda.stream(stream):
+    recording = builder.token_graph_recording() if bounded else nullcontext()
+    with torch.cuda.stream(stream), recording:
         ctx.main_stream = stream
         ctx.in_hipgraph = capture_prefill
         for _ in range(3):
@@ -705,7 +729,7 @@ def test_fused_forward_graph_replay(fused_factory, monkeypatch, kind, idle):
         graph.record(forward, (hidden,), {}, key="attention", phase="prefill")
         if trace_prefill:
             assert host_calls == (
-                [] if idle else [(0, capture_prefill), (1, capture_prefill)]
+                [] if idle else [(0, capture_prefill), (1, capture_mla)]
             )
         ctx.in_hipgraph = False
     torch.cuda.current_stream().wait_stream(stream)
@@ -718,7 +742,9 @@ def test_fused_forward_graph_replay(fused_factory, monkeypatch, kind, idle):
                 (True, (3, 5)),
                 (True, (4, 4)),
             ]
-            if kind != "tp_prefill":
+            if unfused:
+                phases += [(True, (1,) * 8), (True, (2, 4))]
+            if not capture_prefill:
                 phases += [(False, (1,) * 8), (True, ()), (True, (2, 6))]
         previous = None
         for i, (prefill, lengths) in enumerate(phases):
@@ -754,16 +780,21 @@ def test_fused_forward_graph_replay(fused_factory, monkeypatch, kind, idle):
             actual_cache = window_bytes(cache)
             if trace_prefill:
                 assert launches.tolist() == [int(bool(lengths))] * 2
-                assert host_calls == (
-                    [] if capture_prefill or not lengths else [(0, False), (1, False)]
-                )
+                expected_calls = []
+                if lengths and not capture_prefill:
+                    expected_calls.append((0, False))
+                if lengths and not capture_mla:
+                    expected_calls.append((1, False))
+                assert host_calls == expected_calls
             restore_windows(cache, case.initial)
             # Independent oracle: staged history and a deferred SWA write.
             step.prefill_attention_graph = False
+            step.bounded_producer_end = 0
             step.prefill_window_fusion = False
             expected = forward(fresh)
             if lengths:
-                assert_output(actual, expected)
+                valid_rows = sum(lengths)
+                assert_output(actual[:, :valid_rows], expected[:, :valid_rows])
                 if previous is not None:
                     assert not torch.equal(actual, previous)
                 previous = actual

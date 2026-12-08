@@ -702,7 +702,10 @@ class Attention(nn.Module):
         return qr, qr_scale.view(torch.float8_e8m0fnu)
 
     def _prepare_fused_attention_rows(self, q, kv, qr, qr_scale, cache, step, rope):
-        if not step.prefill_attention_graph:
+        if (
+            not step.prefill_attention_graph
+            and self.spec.layer_id >= step.bounded_producer_end
+        ):
             return self._prepare_fused_attention_live(
                 q, kv, qr, qr_scale, cache, step, rope
             )
@@ -740,33 +743,54 @@ class Attention(nn.Module):
     def _attend_fused_with_prefill(
         self, query, cache, step, queries, *, rope, fused, out, out_scale
     ):
-        if not step.prefill_attention_graph:
-            return self._attend(
-                query,
-                cache,
-                step,
-                queries,
-                rope=rope,
-                fused=fused,
-                out=out,
-                out_scale=out_scale,
+        prepared = None
+        if (
+            step.prefill_attention_graph
+            or self.spec.layer_id < step.bounded_producer_end
+        ):
+            source, _ = prefill_window_views(
+                step, cache.geometry.head_dim, cache.geometry.ring_slots
             )
-        source, _ = prefill_window_views(
-            step, cache.geometry.head_dim, cache.geometry.ring_slots
-        )
-        return self._attend_prefill_captured(
+            prepared = False, None, source, None
+        if step.prefill_attention_graph:
+            return self._attend_prefill_captured(
+                query, cache, step, prepared, rope=rope, out=out, out_scale=out_scale
+            )
+        return self._attend(
             query,
             cache,
             step,
-            (False, None, source, None),
+            queries,
+            prepared,
             rope=rope,
+            fused=fused,
             out=out,
             out_scale=out_scale,
         )
 
-    def bind_fused_prefill_graph(self):
-        self._prepare_fused_rows = self._prepare_fused_attention_rows
-        self._attend_fused = self._attend_fused_with_prefill
+    def _prepare_bounded_attention(self, query, kv_normed, cache, step, rope, queries):
+        if self.spec.layer_id < step.bounded_producer_end and queries is None:
+            return self._attention_inputs(
+                query, kv_normed, cache, step, rope, queries, a8w4=False
+            )
+        return Attention._prepare_attention(
+            self, query, kv_normed, cache, step, rope, queries
+        )
+
+    def bind_fused_prefill_graph(self, *, restore=None):
+        methods = {
+            "_prepare_fused_rows": self._prepare_fused_attention_rows,
+            "_attend_fused": self._attend_fused_with_prefill,
+        }
+        if restore is not None:
+            methods["_prepare_attention"] = self._prepare_bounded_attention
+        for name, method in methods.items():
+            if restore is not None:
+                if name in self.__dict__:
+                    restore.callback(setattr, self, name, self.__dict__[name])
+                else:
+                    restore.callback(delattr, self, name)
+            setattr(self, name, method)
 
     def _prepare_attention(self, query, kv_normed, cache, step, rope, queries):
         """Capture fixed-shape preparation; stage variable sources live.

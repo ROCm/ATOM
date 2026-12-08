@@ -45,8 +45,9 @@ PLUGIN = ROOT / "atom/plugin/vllm/v41_core_overrides.py"
 # Audited DPA conditional capture: plugin_config disables the native branch,
 # so the plugin retains its existing eager preparation/MLA and identical math.
 # Plugin dummy caches use the default deferred writeback: native fusion is off.
-CORE_PREPARE_DIGEST = "96394236d9300bbd"
-CORE_FORWARD_DIGEST = "514b5d060a5febfb"
+# Bounded replay records native preparation before the last KV source.
+CORE_PREPARE_DIGEST = "237c65d379380952"
+CORE_FORWARD_DIGEST = "f15d857643e35ca3"
 
 
 @pytest.fixture
@@ -380,6 +381,7 @@ def _core_forward() -> str:
             "_attend_fused_with_prefill",
             "_prepare_fused_attention_live",
             "_prepare_attention",
+            "_prepare_bounded_attention",
             "_prepare_attention_live",
             "_attention_inputs",
             "_attend",

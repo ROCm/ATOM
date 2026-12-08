@@ -72,7 +72,7 @@ def _deferred_norm_prefill_window(cache, layer, step, options):
 
 
 def _committing_norm_prefill_window(cache, layer, step, options):
-    if not step.prefill_window_fusion:
+    if not step.prefill_window_fusion and layer >= step.bounded_producer_end:
         return _deferred_norm_prefill_window(cache, layer, step, options)
     source, current = prefill_window_views(
         step, cache.geometry.head_dim, cache.geometry.ring_slots
@@ -1187,7 +1187,11 @@ class PagedAttentionCache:
         if (
             quantized_attn
             and window_fp8
-            and (step.prefill_attention_graph or step.prefill_window_fusion)
+            and (
+                step.prefill_attention_graph
+                or step.prefill_window_fusion
+                or layer < step.bounded_producer_end
+            )
         ):
             source, current = prefill_window_views(step, dim, self.geometry.ring_slots)
             assert step.swa_cached_until.numel() >= step.cu_seqlens_q.numel() - 1

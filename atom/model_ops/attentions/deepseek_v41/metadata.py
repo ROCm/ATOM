@@ -87,9 +87,10 @@ class BatchStep:
     # The serving cache binds the parent's; TBO gives each child its own.
     # Keep this across begin_forward: only its live views depend on the step.
     prefill_window_staging: torch.Tensor | None = None
-    # Native token-graph preparation publishes a fixed request capacity for
-    # each token bucket. Only ordinary prefill may capture its quantized
-    # attention; plugin, decode/verify, TBO and bounded replay leave this off.
+    # Bounded FP8 prefill records layers before the last KV source at token
+    # width. Its independently shaped decoder tail keeps this limit at zero.
+    bounded_producer_end: int = 0
+    # Ordinary quantized prefill can capture attention across the whole model.
     prefill_attention_graph: bool = False
     # DPA graphs can serve decoding peers. Only these attention regions switch
     # to their live branch; the surrounding projections/collectives still replay.
