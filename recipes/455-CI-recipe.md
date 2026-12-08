@@ -458,11 +458,7 @@ python3 -u -m atom.entrypoints.openai_server --model /models/DeepSeek-V4.1-Flash
 
 ### gsm8k
 
-按指南 §3.3，`MODEL_PATH=/models/DeepSeek-V4.1-Flash`，`PORT=8000`；前面加 `HF_HUB_OFFLINE=0`（镜像 ENV 里是 1）。
-
-#### InferenceX 口径（对照用，不进 CI 表）
-
-上面的 CI 口径是 completions 续写、3-shot、不套 chat template，V4.1 约 0.92，和官方 Base 模型 8-shot 的 93.0、ATOM CI 的基线 0.9224 是同一类数。SemiAnalysis InferenceX 上 V4.1-Flash 的 GSM8K（0.970-0.979）用的是 chat 接口加 chat template，两种数不能直接比。要和 InferenceX 对齐时，在同一个 server 上按它的写法跑（取自 [SemiAnalysisAI/InferenceX `7e5bf5b5a`](https://github.com/SemiAnalysisAI/InferenceX/blob/7e5bf5b5a26f021510ce2c0a824852c99e141402/inferencex-e2e/infx/bench/eval/lm_eval.py)，Apache-2.0）：
+**V4.1-Flash 的 GSM8K 按 InferenceX 的写法测（2026-12-08 起），不按指南 §3.3**：走 chat 接口加 chat template，和 SemiAnalysis InferenceX 上 V4.1-Flash 的 GSM8K 是同一个口径，数可以直接对比。命令取自 [SemiAnalysisAI/InferenceX `7e5bf5b5a`](https://github.com/SemiAnalysisAI/InferenceX/blob/7e5bf5b5a26f021510ce2c0a824852c99e141402/inferencex-e2e/infx/bench/eval/lm_eval.py)（Apache-2.0），在测试容器里跑：
 
 ```bash
 export OPENAI_API_KEY=EMPTY
@@ -478,16 +474,17 @@ PYTHONPATH=/tmp/infx/patch HF_HUB_OFFLINE=0 python3 -m lm_eval --model local-cha
   --gen_kwargs "max_tokens=16384,temperature=0" > "$ACC_DIR/lm_eval.log" 2>&1
 ```
 
-和 CI 口径不同的地方：
+和指南 §3.3（`local-completions`、3-shot、不套 chat template）不同的地方：
 - 走 `/v1/chat/completions`，由 server 套 chat template。ATOM 对 V4.1 默认开 thinking（reasoning effort 默认 high），这里不另设。
-- 它自己的 `gsm8k.yaml`：5-shot，每题要求最后一行写 `#### [number]`；打分前去掉逗号、`$` 和末尾的句号。
+- InferenceX 自己的 `gsm8k.yaml`：5-shot，每题要求最后一行写 `#### [number]`；打分前去掉逗号、`$` 和末尾的句号。任务名仍是 `gsm8k`，`exact_match,strict-match` / `exact_match,flexible-extract` 两个分数照常读。
 - `max_tokens` 是 min(上下文 − 4096, 16384)，V4.1 的上下文是 1048576，所以是 16384；temperature 0。
-- 它的 `sitecustomize.py` 在 `content` 为空时改读 `reasoning_content`。lm-eval 固定在 `b315ef3`（0.4.9.2）。
+- InferenceX 的 `sitecustomize.py` 在 `content` 为空时改读 `reasoning_content`。lm-eval 固定在 `b315ef3`（0.4.9.2）。
 - `num_concurrent` 在 InferenceX 里是那个点的并发，这里用 64。
+- 前面加 `HF_HUB_OFFLINE=0`（镜像 ENV 里是 1），装 lm-eval 和下载两个文件也要能连外网。
 
-2026-12-08，e15-06，`gfx1250-atom-ci455-20261205` 镜像，上面两个 server 原样（strict-match / flexible-extract）：
+**12-08 之前的 V4.1 GSM8K 都是指南 §3.3 的口径**（约 0.92，和官方 Base 模型 8-shot 的 93.0、ATOM CI 的基线 0.9224 是同一类数），和这里的数不能直接比，跨这个日期比较时要换算口径。同一镜像、同一 server 上两种口径的对照（2026-12-08，e15-06，`gfx1250-atom-ci455-20261205`，strict-match / flexible-extract）：
 
-| server | InferenceX 口径 | CI 口径（2026-12-05 CI） |
+| server | InferenceX 口径（现在用的） | 指南 §3.3 口径（2026-12-05 CI） |
 |---|---|---|
 | c4 TP4 | 0.9750 / 0.9742（1286 / 1319） | 0.9174 / 0.9189 |
 | c64 DEP4 | 0.9735 / 0.9727（1284 / 1319） | 0.9196 / 0.9196 |
