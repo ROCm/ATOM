@@ -61,12 +61,12 @@ from atom.model_engine.dp_routing.topology import (
 )
 from atom.model_engine.engine_core_protocol import EngineCoreRequestType
 from atom.model_engine.engine_utility import (
+    DRAIN_EXCLUSIVE_UTILITY_CMDS,
     FIRE_AND_FORGET_UTILITY_CMDS,
     PAUSE_GENERATION_CMD,
     RECEIVE_WEIGHTS_RDMA_CMD,
     RESUME_GENERATION_CMD,
     WEIGHT_UPDATE_UTILITY_CMDS,
-    WEIGHTS_STOPPED_CMD,
     completes_weight_sync,
     kv_change,
 )
@@ -338,6 +338,8 @@ class CoreManager:
     # `add_request` records the dispatched DP rank on each request
     # (`Sequence.pd_routed_dp_rank`), which ATOM_PD_EARLY_HANDOFF relies on.
     reports_dp_rank = True
+    # `drained()` is defined for single-stage serving, not the P/D pair.
+    supports_drain = True
 
     def _init_shared_state(
         self,
@@ -2418,40 +2420,15 @@ class CoreManager:
                 f"answers, so waiting on it could only time out. Send it with "
                 f"broadcast_utility_command instead."
             )
-        from_drained = kwargs.pop("_from_drained", False)
         if (
-            cmd == PAUSE_GENERATION_CMD
+            cmd in (PAUSE_GENERATION_CMD, RESUME_GENERATION_CMD)
             and kwargs.get("mode") == "drain"
-            and not from_drained
         ):
             raise ValueError(
-                f"{self.label}: pause_generation(mode='drain') is only used "
+                f"{self.label}: {cmd}(mode='drain') is only used "
                 f"through CoreManager.drained()"
             )
-        if (
-            cmd == RESUME_GENERATION_CMD
-            and kwargs.get("mode") == "drain"
-            and not from_drained
-        ):
-            raise ValueError(
-                f"{self.label}: resume_generation(mode='drain') is only used "
-                f"through CoreManager.drained()"
-            )
-        if (
-            not from_drained
-            and getattr(self, "_drain_lock", None) is not None
-            and self._drain_lock.locked()
-            and (
-                cmd in WEIGHT_UPDATE_UTILITY_CMDS
-                or cmd
-                in (
-                    PAUSE_GENERATION_CMD,
-                    WEIGHTS_STOPPED_CMD,
-                    "release_memory",
-                    "resume_memory",
-                )
-            )
-        ):
+        if self._drain_lock.locked() and cmd in DRAIN_EXCLUSIVE_UTILITY_CMDS:
             raise RuntimeError(f"{self.label}: cannot run {cmd!r}: a drain is active")
         if cmd in WEIGHT_UPDATE_UTILITY_CMDS:
             self._refuse_what_an_engine_cannot_take(cmd, owns_sync)
@@ -2478,7 +2455,7 @@ class CoreManager:
         deployment is P/D or pipeline parallel (not supported), or an engine is held (paused,
         weights offloaded, a weight sync); ``TimeoutError`` at *timeout* (admission reopened).
         """
-        if isinstance(self, DisaggCoreManager) or self.pp_size > 1 or self._pd:
+        if not self.supports_drain or self.pp_size > 1 or self._pd:
             raise RuntimeError(f"{self.label}: a drain needs neither P/D nor PP")
         if not self._drain_lock.acquire(blocking=False):
             raise RuntimeError(f"{self.label}: a drain is already active")
@@ -2493,17 +2470,15 @@ class CoreManager:
                 remaining = deadline - time.monotonic()
                 # ``mode="drain"`` is idempotent: sending it again asks whether they have
                 # drained. Floor the per-poll RPC timeout so a near-deadline poll does not
-                # masquerade as a transport hang ("no reply from DP rank").
-                try:
-                    replies = self.broadcast_utility_command_sync(
-                        PAUSE_GENERATION_CMD,
-                        max(remaining, 1.0),
-                        mode="drain",
-                        _from_drained=True,
-                    )
-                except Exception:
-                    unknown = True
-                    raise
+                # masquerade as a transport hang ("no reply from DP rank"). Mark `unknown`
+                # before sending so even KeyboardInterrupt mid-poll reopens every rank.
+                unknown = True
+                replies = self._broadcast_and_wait(
+                    PAUSE_GENERATION_CMD,
+                    max(remaining, 1.0),
+                    mode="drain",
+                )
+                unknown = False
                 total_engines = len(replies)
                 closed.update(i for i, r in enumerate(replies) if "refused" not in r)
                 refused = [r["refused"] for r in replies if "refused" in r]
@@ -2527,11 +2502,11 @@ class CoreManager:
                         or (total_engines is not None and len(closed) == total_engines)
                         else sorted(closed)
                     )
-                    self.broadcast_utility_command_sync(
+                    self._broadcast_and_wait(
                         RESUME_GENERATION_CMD,
+                        300.0,
                         mode="drain",
                         _ranks=ranks,
-                        _from_drained=True,
                     )
             finally:
                 self._drain_lock.release()
@@ -2852,6 +2827,7 @@ class DisaggCoreManager(CoreManager):
 
     # Its `add_request` fans out to both halves and records no DP rank.
     reports_dp_rank = False
+    supports_drain = False
 
     def _build_prefix_router(self, config) -> None:
         """The prefill/decode pair fans out requests; neither engine is a DP target."""

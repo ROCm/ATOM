@@ -1,8 +1,7 @@
 # Draining the engines: `pause_generation(mode="drain")` and `with core_mgr.drained(timeout): ...`
 
 `pause_generation` has the mode **`"drain"`**: the engine stops starting requests, the running ones finish, and the
-requests that arrive meanwhile are **held, not rejected** (they run after `resume_generation`). It is the "let the
-running requests finish" mode that was asked for in the first review round of the pause API. vLLM's
+requests that arrive meanwhile are **held, not rejected** (they run after `resume_generation(mode="drain")`). vLLM's
 `pause_generation(mode="wait")` does the same for the running requests but **rejects** new ones with
 `RetryableRequestError`; a drain holds them, so the mode has its own name. `mode="keep"` (the default) and
 `resume_generation()` behave exactly as before; nothing under `atom/rollout/` changes.
@@ -52,10 +51,12 @@ How C is detected, and what it leaves behind:
   to all of them.
 
 **Ownership and mutual exclusion are by construction.** There is no pause id and no owner check: the scope is the
-owner, a second `drained()` while one is active is refused (`RuntimeError`), and while a drain is active conflicting
-engine-wide control commands (`pause_generation(mode="keep")`, `weights_stopped`, `release_memory`, `resume_memory`,
-weight updates) are refused both by `CoreManager` and by the engine utility handler (`admission_closed`). Conversely,
-if any of those operations started first, `drained()` is refused on the first poll via `_is_engine_held()`.
+owner, a second `drained()` while one is active is refused (`RuntimeError`), and while a drain is active every command
+in `DRAIN_EXCLUSIVE_UTILITY_CMDS` (`pause_generation(mode="keep")`, `weights_stopped`, `release_memory`,
+`resume_memory`, `clear_kv_cache`, and `WEIGHT_UPDATE_UTILITY_CMDS`) is refused once at the engine's utility dispatch
+(`EngineUtilityHandler._drain_refusal`, covering both sync and async senders) and fail-fast at
+`CoreManager.broadcast_utility_command_sync` (`_drain_lock`). Conversely, if any of those operations started first,
+`drained()` is refused on the first poll via `_is_engine_held()`.
 
 - **Held requests are ordinary waiting requests.** The handler sets `scheduler.admission_closed`; while it is set a
   request that has produced no token stays in the scheduler's waiting queue, in order (`_held_back`), and Phase 2 steps

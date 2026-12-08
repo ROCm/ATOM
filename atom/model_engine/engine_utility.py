@@ -62,6 +62,19 @@ _CA_GRAPH_BUFFER_MISMATCH = "ranks recorded different numbers of CUDA graph buff
 # runners map its weights (weight_cache.session.serve_notices).
 WEIGHTS_STOPPED_CMD = "weights_stopped"
 WEIGHTS_IN_USE_CMD = "weights_in_use"
+# Commands refused while a drain is active (`scheduler.admission_closed` /
+# `CoreManager._drain_lock`). `pause_generation(mode="drain")` is exempted so
+# `CoreManager.drained()` can poll until every engine finishes.
+DRAIN_EXCLUSIVE_UTILITY_CMDS = frozenset(
+    {
+        PAUSE_GENERATION_CMD,
+        WEIGHTS_STOPPED_CMD,
+        "release_memory",
+        "resume_memory",
+        "clear_kv_cache",
+        *WEIGHT_UPDATE_UTILITY_CMDS,
+    }
+)
 
 
 def memory_tags(args) -> tuple[str, ...]:
@@ -327,8 +340,10 @@ class EngineUtilityHandler:
                         engine._dp_slot = (dp_id, cmd, args)
                     continue
                 change = kv_change(cmd, args)
-                refusal = self._sync_refusal(cmd, args) or self._prepare_engine(
-                    engine, cmd, change, args
+                refusal = (
+                    self._drain_refusal(cmd, args)
+                    or self._sync_refusal(cmd, args)
+                    or self._prepare_engine(engine, cmd, change, args)
                 )
                 if refusal is not None and not self._continues_weight_sync(cmd, args):
                     # Nothing of it has been written: the engine stays as it was.
@@ -470,6 +485,24 @@ class EngineUtilityHandler:
             and self._weight_sync_in_progress
             and args.get("sync_id") == self._sync_id
         )
+
+    def _drain_refusal(self, cmd: str, args: object) -> str | None:
+        """Refuse conflicting control commands while a drain holds admission closed.
+
+        Checked once at dispatch so sync and async senders share one gate.
+        """
+        if (
+            self.scheduler is not None
+            and self.scheduler.admission_closed
+            and cmd in DRAIN_EXCLUSIVE_UTILITY_CMDS
+            and not (
+                cmd == PAUSE_GENERATION_CMD
+                and isinstance(args, dict)
+                and args.get("mode") == "drain"
+            )
+        ):
+            return f"cannot run {cmd!r}: a drain is active"
+        return None
 
     def _sync_refusal(self, cmd: str, args) -> str | None:
         """Why the runners cannot take the sync *cmd* would start, if they
@@ -1009,13 +1042,6 @@ class EngineUtilityHandler:
 
     def _handle_release_memory(self, args: dict) -> dict:
         """Handle memory release command (sleep mode)."""
-        if self.engine.scheduler.admission_closed:
-            reply = self._error_reply(
-                "release_memory",
-                RuntimeError("cannot release_memory: a drain is active"),
-            )
-            self.output_queue.put_nowait(("UTILITY_RESPONSE", reply))
-            return reply
         tags = args.get("tags", ["weights", "kv_cache"])
         reply = self._utility_on_every_rank(
             "release_memory",
@@ -1191,8 +1217,6 @@ class EngineUtilityHandler:
                 return reply
             if mode != "keep":
                 raise ValueError(f"unsupported pause mode {mode!r}; 'keep' or 'drain'")
-            if self.engine.scheduler.admission_closed:
-                raise RuntimeError("cannot pause_generation: a drain is active")
             self.engine.pause_generation(
                 deadline=time.monotonic()
                 + _remaining_timeout(args, _KV_QUIESCE_TIMEOUT_S)
@@ -1244,13 +1268,6 @@ class EngineUtilityHandler:
         ``undo``: the runners undo what they did to the weights since their
         load (the answer's ``result``: what)."""
         deadline = time.monotonic() + _remaining_timeout(args, _KV_QUIESCE_TIMEOUT_S)
-        if self.engine.scheduler.admission_closed:
-            reply = self._error_reply(
-                WEIGHTS_STOPPED_CMD,
-                RuntimeError("cannot weights_stopped: a drain is active"),
-            )
-            self.output_queue.put_nowait(("UTILITY_RESPONSE", reply))
-            return reply
         why = (
             self.engine.weights_stop_refusal()
             if args.get("rewrite") or args.get("abort")

@@ -39,6 +39,7 @@ def _mgr(engine_count=2, tp=1, cls=CoreManager):
     mgr.label = "test-mgr"
     mgr.control_sockets = [_Socket() for _ in range(engine_count)]
     mgr._rpc_router = RpcResponseRouter()
+    mgr._drain_lock = threading.Lock()
     mgr._weight_sync_lock = threading.RLock()
     mgr._weight_sync_context = threading.local()
     mgr._weight_sync_dispatch_token = object()
