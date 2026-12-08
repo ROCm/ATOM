@@ -26,8 +26,13 @@ window time are distinct: `timing_s/step` excludes subsequent callbacks and GC.
 
 ## Output and missing data
 
-By default `report` writes `summary.json` and `report.md` in a sibling
-`<input-name>-insight-report` directory. `--format json,markdown` selects reporters.
+By default `report` writes into the attempt's own `report/` directory
+(`<run>/attempts/<n>/report/`): `summary.json`, `report.md`, `report.html`,
+`timeline.json` (Perfetto), `incidents.json`, and `kernels.csv` when kernel traces
+exist. Inside an attempt only that `report/` directory is written; `--out-dir`
+writes elsewhere. `--format json,markdown,html,perfetto` selects reporters (the
+default); `compare` defaults to `json,markdown,html` under the first run's
+`report/compare/`. `comparison` isn't a report analyzer; use `compare`.
 `--analyzers stage_timing,goodput` selects analysis with dependencies.
 `--rollout-capacity RATE` supplies sustainable response tokens/s **per replica** on
 a comparable workload. It is user-supplied calibration, not a measurement made by Insight.
@@ -114,7 +119,12 @@ The tool does not stop workers or infer remote process death from local PIDs.
 
 ## Timeline
 
-Open the generated Chrome trace JSON in Perfetto. Timestamps are microseconds
+Open the generated Chrome trace JSON in Perfetto. Tracks are grouped into
+processes by layer, top to bottom: RL steps and stages, weight sync and policy
+versions, rollout (groups and engine counters per replica), learner execution
+(stage annotations), and GPU (observed busy intervals, or raw kernels with
+`--kernels`). Non-finite metric values (NaN/Inf) appear as strings in event
+arguments. Timestamps are microseconds
 relative to the recorded controller origin; original integer nanoseconds are in
 metadata/arguments. Semantic records and deterministic lifecycle links are exported.
 Raw kernels require `--kernels A:B`; otherwise only analyzed busy intervals are used.

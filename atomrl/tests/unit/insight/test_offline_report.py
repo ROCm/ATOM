@@ -123,7 +123,7 @@ def synthetic_results():
         "weight_sync": AnalysisResult(
             "weight_sync",
             "partial",
-            {"details": {"terminal_names": ["completed", "failed"]}},
+            {"details": {"outcomes": {"completed": 1, "failed": 1, "unfinished": 0}}},
             reason="incomplete_inputs",
         ),
         "staleness": AnalysisResult(

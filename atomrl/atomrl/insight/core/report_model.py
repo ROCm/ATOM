@@ -72,14 +72,28 @@ def _header(dataset: Any, results: Mapping[str, Any]) -> dict[str, Any]:
         mode = "synchronous"
     else:
         mode = None
-    gpus: dict[str, set] = {}
-    hosts = set()
+    gpus: dict[str, set] = {"learner": set(), "rollout": set()}
+    hosts, host_names, replicas = set(), set(), set()
     for source in manifest.get("sources", {}).values():
         host = source.get("boot_id") or source.get("host")
+        role = str(source.get("role", ""))
+        # A fused learner group registers as "actor+ref"; match the way
+        # gpu_count does, by substring.
+        pool = (
+            "rollout" if "rollout" in role else "learner" if "actor" in role else None
+        )
         for gpu in source.get("gpus", ()):
             identity = gpu.get("uuid") or gpu.get("pci_bus_id") or gpu.get("index")
-            gpus.setdefault(source.get("role", "unknown"), set()).add((host, identity))
+            if pool:
+                gpus[pool].add((host, identity))
             hosts.add(host)
+            if source.get("host"):
+                host_names.add(str(source["host"]))
+        if pool == "rollout" and source.get("replica") is not None:
+            replicas.add(source.get("replica"))
+    engine_replicas = (
+        (health.get("collectors", {}) or {}).get("engine", {}) or {}
+    ).get("replicas")
     model_name = _config(manifest, "policy.model_name")
     provenance = manifest.get("provenance", {}) or {}
     versions = provenance.get("versions", {}) or manifest.get("versions", {}) or {}
@@ -115,10 +129,13 @@ def _header(dataset: Any, results: Mapping[str, Any]) -> dict[str, Any]:
             "weight_sync_backend": _config(manifest, "weight_sync.backend"),
         },
         "pools": {
-            "learner_gpus": len(gpus.get("actor", ())) or None,
-            "rollout_gpus": len(gpus.get("rollout", ())) or None,
-            "rollout_replicas": _config(manifest, "controller.ray.rollout.num_workers"),
+            "learner_gpus": len(gpus["learner"]) or None,
+            "rollout_gpus": len(gpus["rollout"]) or None,
+            # Replicas the run actually had: num_workers counts TP ranks
+            # (ATOM TP8 has 8 workers and 1 replica).
+            "rollout_replicas": len(replicas) or engine_replicas or None,
             "nodes": len(hosts) or _config(manifest, "cluster.num_nodes"),
+            "node_names": sorted(host_names) or None,
         },
         "provenance": {
             "atom": versions.get("atom"),
@@ -161,18 +178,17 @@ def _derived(analyses: Mapping[str, Any], metrics: Mapping[str, Any]) -> dict:
         if key.startswith("rl.rollout.state.") and _number(item.get("value"))
     }
     state_total = sum(states.values())
-    terminal = (
-        analyses.get("weight_sync", {}).get("details", {}).get("terminal_names", [])
-    )
+    outcomes = analyses.get("weight_sync", {}).get("details", {}).get("outcomes") or {}
     return {
         "stage_share": stage_share,
         "rollout_submission_share": {
             name: _ratio(seconds, state_total) for name, seconds in states.items()
         },
+        # Attempts by (sync_id, retry): failed, or started and never completed.
         "weight_sync": {
-            "syncs": len(terminal) if "weight_sync" in analyses else None,
+            "syncs": sum(outcomes.values()) if "weight_sync" in analyses else None,
             "failed": (
-                sum(1 for name in terminal if name != "completed")
+                outcomes.get("failed", 0) + outcomes.get("unfinished", 0)
                 if "weight_sync" in analyses
                 else None
             ),
@@ -186,7 +202,8 @@ def derive_incidents(model: Mapping[str, Any]) -> list[dict[str, Any]]:
     The rules are deliberately simple and only restate recorded facts:
     - ``record_loss``, ``missing_input``, ``unaligned_events`` and
       ``correlation`` come from the dataset's collection diagnostics.
-    - ``weight_sync_failed`` counts syncs whose last event isn't ``completed``.
+    - ``weight_sync_failed`` counts sync attempts (sync_id, retry) that never
+      completed: failed, or started and cut off (a killed run).
     - ``engine_reset`` comes from a rollout replica's counter resets.
     - ``unaligned_kernels`` counts trace records the clock model couldn't map.
     - ``analyzer_error`` is an analyzer that raised.

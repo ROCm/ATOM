@@ -328,7 +328,12 @@ def _header(refs: Refs) -> Section:
                     "; weight sync ",
                     refs.value(*h, "job", "weight_sync_backend"),
                 ]
-            ],
+            ]
+            + (
+                [["nodes: ", refs.value(*h, "pools", "node_names")]]
+                if refs.get(*h, "pools", "node_names")
+                else []
+            ),
         ),
         Block(
             "WINDOW",
@@ -621,6 +626,28 @@ def finding_line(refs: Refs, key: str) -> Line:
     if row.get("hint"):
         line += [": hint: ", refs.value(*base, "hint")]
     return line
+
+
+def finding_lines(refs: Refs, key: str) -> list[Line]:
+    """The same finding as ``finding_line``, one fact per line: what, how much, hint."""
+    base = ("analyses", "bottleneck", "details", key)
+    row = refs.get(*base)
+    if not isinstance(row, Mapping):
+        return [["insufficient evidence"]]
+    name_key = "stage" if row.get("stage") else "kind"
+    what: Line = [refs.value(*base, name_key)]
+    if row.get("kind") and row.get("stage") and row["kind"] != row["stage"]:
+        what += [" (", refs.value(*base, "kind"), ")"]
+    if "seconds_per_step" in row:
+        size: Line = [refs.value(*base, "seconds_per_step", unit="s"), " per step"]
+    else:
+        size = [refs.value(*base, "seconds", unit="s"), " in the window"]
+    if "share" in row:
+        size += [", ", refs.value(*base, "share", unit="ratio"), " of the step"]
+    lines = [what, size]
+    if row.get("hint"):
+        lines.append(["hint: ", refs.value(*base, "hint")])
+    return lines
 
 
 def _bottleneck(refs: Refs) -> Block:

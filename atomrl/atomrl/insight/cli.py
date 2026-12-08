@@ -22,7 +22,9 @@ from atomrl.insight.core.report_model import encode_json
 from atomrl.insight.core.status import inspect_status
 
 LOGGER = logging.getLogger(__name__)
-DEFAULT_FORMATS = "json,markdown,html"
+# The Perfetto timeline is part of a report: it's the view people open first.
+DEFAULT_FORMATS = "json,markdown,html,perfetto"
+COMPARE_FORMATS = "json,markdown,html"
 REPORT_SUBDIR = "report"
 
 
@@ -81,7 +83,11 @@ def parser() -> argparse.ArgumentParser:
         if name == "report":
             command.add_argument("--analyzers")
         command.add_argument("--rollout-capacity", type=float)
-        command.add_argument("--format", default=DEFAULT_FORMATS)
+        command.add_argument(
+            "--format",
+            # A comparison has no single timeline.
+            default=DEFAULT_FORMATS if name == "report" else COMPARE_FORMATS,
+        )
         command.add_argument("--metric")
         command.add_argument("--target", type=float)
         command.add_argument("--smoothing", type=int, default=1)
@@ -170,6 +176,11 @@ def run(args: argparse.Namespace) -> int:
             if args.command == "report" and args.analyzers
             else None
         )
+        if selected and "comparison" in selected:
+            # It compares runs (compare()); it has no single-run analyze().
+            raise ValueError(
+                "comparison isn't a report analyzer; use the compare command"
+            )
         results = run_analysis(datasets[0], registry, selected, options)
     # RFC layout: <attempt_dir>/report/ (compare: report/compare/ of the first run).
     out = args.out_dir or Path(datasets[0].attempt_dir) / REPORT_SUBDIR

@@ -7,6 +7,7 @@
 from __future__ import annotations
 
 import hashlib
+import math
 from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
@@ -24,6 +25,51 @@ def flow_id(run: str, attempt: Any, kind: str, identity: Any) -> str:
 
 
 MARKER_US = 1  # duration of the slice a point event is drawn as
+# rollout_state gauges drawn as counters; fully_async_rollout emits
+# groups_in_flight (groups_inflight is kept for older records).
+ROLLOUT_STATE_COUNTERS = (
+    "groups_in_flight",
+    "groups_inflight",
+    "groups_queued",
+    "tokens_queued",
+)
+UNALIGNED_PID_BASE = 100  # separate processes, after the grouped tracks
+# Tracks grouped into processes, top to bottom in Perfetto: RL semantics
+# first, down to the kernels (RFC timeline layers).
+PROCESS_GROUPS = (
+    (10, "1 RL steps and stages"),
+    (11, "2 weight sync"),
+    (12, "3 rollout"),
+    (13, "4 learner execution"),
+    (14, "5 GPU"),
+    (15, "6 other"),
+)
+
+
+def process_of(lane: str) -> int:
+    """The process a track is shown under."""
+    if lane.startswith("controller/") and ("sync" in lane or "versions" in lane):
+        return 11
+    if lane.startswith("controller/"):
+        return 10
+    if lane.startswith("rollout/"):
+        return 12
+    if lane.endswith("/annotations"):
+        return 13
+    if "/GPU" in lane or "device" in lane:
+        return 14
+    return 15
+
+
+def finite(value: Any) -> Any:
+    """Trace args as strict JSON: P1 keeps NaN/Inf metrics, so name them."""
+    if isinstance(value, float) and not math.isfinite(value):
+        return str(value)  # "nan", "inf", "-inf"
+    if isinstance(value, Mapping):
+        return {key: finite(item) for key, item in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [finite(item) for item in value]
+    return value
 
 
 class Perfetto:
@@ -47,7 +93,10 @@ class Perfetto:
             # A separate process is deliberately unrelated to controller time.
             key = (source, clock)
             if key not in unaligned_origins:
-                unaligned_origins[key] = (len(unaligned_origins) + 2, start)
+                unaligned_origins[key] = (
+                    len(unaligned_origins) + UNALIGNED_PID_BASE,
+                    start,
+                )
                 events.append(
                     {
                         "ph": "M",
@@ -236,7 +285,7 @@ class Perfetto:
                     else {
                         key: value
                         for key, value in event.attrs.items()
-                        if key in ("groups_inflight", "groups_queued", "tokens_queued")
+                        if key in ROLLOUT_STATE_COUNTERS
                     }
                 )
                 counters = {
@@ -485,6 +534,42 @@ class Perfetto:
                     event.start_ns,
                     event.end_ns,
                 )
+        # Every aligned track was drawn under pid 1; move each to its layer's
+        # process so Perfetto shows RL steps over rollout over learner over GPU.
+        lanes = {tid: lane for lane, tid in tracks.items()}
+        for item in events:
+            if item.get("pid") == 1 and item.get("tid") in lanes:
+                item["pid"] = process_of(lanes[item["tid"]])
+        used = {process_of(lane) for lane in tracks}
+        for pid, title in PROCESS_GROUPS:
+            if pid in used:
+                events.append(
+                    {
+                        "ph": "M",
+                        "name": "process_name",
+                        "pid": pid,
+                        "args": {"name": title},
+                    }
+                )
+                events.append(
+                    {
+                        "ph": "M",
+                        "name": "process_sort_index",
+                        "pid": pid,
+                        "args": {"sort_index": pid},
+                    }
+                )
+        for lane, tid in tracks.items():
+            events.append(
+                {
+                    "ph": "M",
+                    "name": "thread_sort_index",
+                    "pid": process_of(lane),
+                    "tid": tid,
+                    "args": {"sort_index": tid},
+                }
+            )
+        events = [finite(item) for item in events]
         write_text_atomic(
             out_dir / self.filename,
             encode_json(

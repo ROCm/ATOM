@@ -39,6 +39,8 @@ COUNT_FIELDS = frozenset(
         "tokens_queued",
         "groups_queued",
         "groups_inflight",
+        # The spelling fully_async_rollout emits.
+        "groups_in_flight",
     }
 )
 

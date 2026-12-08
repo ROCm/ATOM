@@ -33,30 +33,33 @@ from atomrl.insight.core.report_view import (
     Ref,
     Refs,
     build_view,
-    finding_line,
+    finding_lines,
     pointer,
 )
 
 STYLE = """
 :root{color-scheme:light;--ink:#182b38;--muted:#5c6b77;--border:#dae3e8;--teal:#087f8c;--bg:#f4f7f9}
-*{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--ink);font:15px/1.55 system-ui,sans-serif}
-a{color:var(--teal)}header{background:#142c3b;color:white;padding:30px 5vw}header small{color:#accbd7}
-h1{font-size:28px;letter-spacing:-.5px;margin:6px 0}h2{font-size:21px;margin-top:0;letter-spacing:.5px}h3{font-size:14px;letter-spacing:.6px;color:var(--muted);margin:18px 0 6px}
-.layout{display:grid;grid-template-columns:175px minmax(0,1120px);gap:28px;max-width:1390px;margin:28px auto;padding:0 24px}
+*{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--ink);font:18px/1.6 system-ui,sans-serif}
+a{color:var(--teal)}header{background:#142c3b;color:white;padding:30px 5vw}header small{color:#accbd7;font-size:15px}
+h1{font-size:34px;letter-spacing:-.5px;margin:6px 0}h2{font-size:26px;margin-top:0;letter-spacing:.5px}h3{font-size:17px;letter-spacing:.6px;color:var(--muted);margin:22px 0 8px}
+.layout{display:grid;grid-template-columns:200px minmax(0,1240px);gap:28px;max-width:1520px;margin:28px auto;padding:0 24px}
 nav{position:sticky;top:20px;align-self:start}nav a{display:block;text-decoration:none;margin:6px 0;padding:5px 10px}
 main{min-width:0;overflow-wrap:anywhere}.cards{display:grid;grid-template-columns:repeat(4,1fr);gap:14px;margin-bottom:24px}
-.card,section{background:white;border:1px solid var(--border);border-radius:10px;padding:22px;margin-bottom:22px}
-.card{margin:0}.card .value{font-size:21px;font-weight:650;margin-top:10px}.label,small,.muted{color:var(--muted)}
-.finding{border-left:3px solid var(--teal);padding-left:14px;margin-top:16px}
-ul.lines{margin:0;padding-left:18px}ul.lines li{margin:2px 0}
-table{width:100%;border-collapse:collapse;font-size:13px;margin-top:8px}td,th{text-align:left;border-bottom:1px solid var(--border);padding:8px;vertical-align:top}
-th{background:#f3f6f8}.scroll{overflow:auto;max-height:470px}
-pre{white-space:pre-wrap;font-size:12px;background:#f3f6f8;padding:14px;border-radius:6px}
+.card,section{background:white;border:1px solid var(--border);border-radius:10px;padding:24px;margin-bottom:22px}
+.card{margin:0}.card .value{font-size:28px;font-weight:650;margin-top:10px}.label,small,.muted{color:var(--muted)}
+.finding{border-left:4px solid var(--teal);padding-left:16px;margin-top:18px}.finding small{font-size:15px;letter-spacing:.6px}
+.finding .what{font-size:22px;font-weight:650}.finding.secondary{border-left-color:#93aab6}.finding.secondary .what{font-size:19px}
+.job{display:grid;grid-template-columns:max-content 1fr;gap:4px 18px;margin:0 0 8px}.job dt{color:var(--muted)}.job dd{margin:0;font-weight:600}
+.top{background:var(--teal);color:white;border-radius:4px;padding:1px 6px;font-size:13px}.top-entry{font-weight:650}
+ul.lines{margin:0;padding-left:20px}ul.lines li{margin:4px 0}
+table{width:100%;border-collapse:collapse;font-size:16px;margin-top:8px}td,th{text-align:left;border-bottom:1px solid var(--border);padding:9px;vertical-align:top}
+th{background:#f3f6f8}.scroll{overflow:auto;max-height:560px}
+pre{white-space:pre-wrap;font-size:15px;background:#f3f6f8;padding:14px;border-radius:6px}code{font-size:.92em}
 button,select{font:inherit;border:1px solid #b4c6cf;background:white;color:var(--ink);border-radius:5px;padding:4px 8px}
 th button{border:0;background:none;padding:0;font-weight:650;cursor:pointer}:focus-visible{outline:3px solid #1596ad;outline-offset:3px}
 .bar{display:flex;height:30px;border-radius:4px;overflow:hidden;background:#e9eef1}.segment{min-width:1px}
-.legend{display:flex;flex-wrap:wrap;gap:8px 18px;font-size:12px;margin-top:10px}.swatch{display:inline-block;width:9px;height:9px;margin-right:5px}
-.note{background:#f1f7f9;border-radius:6px;padding:10px 12px;font-size:13px}
+.bar{height:36px}.legend{display:flex;flex-wrap:wrap;gap:8px 20px;font-size:16px;margin-top:12px}.swatch{display:inline-block;width:12px;height:12px;margin-right:6px}
+.note{background:#f1f7f9;border-radius:6px;padding:12px 14px;font-size:16px}
 section{scroll-margin-top:20px}footer{padding:20px;text-align:center;color:var(--muted)}
 @media(max-width:900px){.layout{display:block}nav{position:static;display:flex;flex-wrap:wrap;gap:3px}.cards{grid-template-columns:repeat(2,1fr)}}
 @media(max-width:550px){.cards{grid-template-columns:1fr}header{padding:20px}.layout{padding:0 12px}.card,section{padding:16px}}
@@ -182,6 +185,47 @@ def block_html(block: Block) -> str:
     return "".join(out)
 
 
+def job_html(refs: Refs) -> str:
+    """Model, mode and where the run ran, one fact per line."""
+    h = ("header",)
+    rows = [
+        ("model", [refs.value(*h, "job", "model", missing="n/a (not recorded)")]),
+        (
+            "mode",
+            [
+                refs.value(*h, "job", "algorithm", missing="n/a"),
+                ", ",
+                refs.value(*h, "job", "mode", missing="n/a"),
+            ],
+        ),
+        (
+            "GPUs",
+            [
+                "learner ",
+                refs.value(*h, "pools", "learner_gpus"),
+                ", rollout ",
+                refs.value(*h, "pools", "rollout_gpus"),
+                " in ",
+                refs.value(*h, "pools", "rollout_replicas", unit="replicas"),
+            ],
+        ),
+        (
+            "nodes",
+            [refs.value(*h, "pools", "nodes")]
+            + (
+                [": ", refs.value(*h, "pools", "node_names")]
+                if refs.get(*h, "pools", "node_names")
+                else []
+            ),
+        ),
+    ]
+    return (
+        '<dl class="job">'
+        + "".join(f"<dt>{title}</dt><dd>{line_html(line)}</dd>" for title, line in rows)
+        + "</dl>"
+    )
+
+
 def overview_html(model: Mapping[str, Any]) -> str:
     """Headline cards, the stage bar, the primary finding and the coverage."""
     refs = Refs(model)
@@ -202,8 +246,13 @@ def overview_html(model: Mapping[str, Any]) -> str:
         segments.append(
             f'<div class="segment" style="width:{width:.4f}%;background:{color}" title="{escape(name)}"></div>'
         )
+        # The largest share is called out: it is what a reader looks for first.
+        opening = (
+            '<span class="top-entry"><b class="top">top-1</b> ' if i == 0 else "<span>"
+        )
         legend.append(
-            f'<span><i class="swatch" style="background:{color}"></i>{escape(name)} '
+            opening
+            + f'<i class="swatch" style="background:{color}"></i>{escape(name)} '
             + fragment(refs.value("derived", "stage_share", name, unit="ratio"))
             + "</span>"
         )
@@ -217,16 +266,27 @@ def overview_html(model: Mapping[str, Any]) -> str:
     )
     coverage = model["header"]["coverage"]
     kernels = "on" if coverage.get("kernel_traces") in ("ok", "partial") else "off"
+
+    def finding(key: str, title: str) -> str:
+        lines = finding_lines(refs, key)
+        return (
+            f'<div class="finding {key}"><small>{title}</small>'
+            f'<div class="what">{line_html(lines[0])}</div>'
+            + "".join(f"<div>{line_html(line)}</div>" for line in lines[1:])
+            + "</div>"
+        )
+
     return (
         f'<div class="cards">{cards}</div>'
         '<section id="overview"><h2>Overview</h2>'
-        "<h3>STEP TIME BY STAGE</h3>"
+        + job_html(refs)
+        + "<h3>STEP TIME BY STAGE</h3>"
         + bar
-        + '<div class="finding"><small>PRIMARY FINDING</small><div>'
-        + line_html(finding_line(refs, "primary"))
-        + '</div><div class="muted">'
-        + line_html(finding_line(refs, "secondary"))
-        + "</div></div>"
+        + finding("primary", "PRIMARY FINDING")
+        + finding("secondary", "SECONDARY")
+        + '<p class="note">timeline: open <code>timeline.json</code> (next to this '
+        "file) in ui.perfetto.dev for the per-step timeline with RL stages, rollout "
+        "state, learner annotations and, when traced, GPU kernels</p>"
         + '<p class="note">coverage: events '
         + fragment(refs.value("header", "coverage", "events_written"))
         + " written, "

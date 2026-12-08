@@ -52,8 +52,49 @@ class WeightSync:
                     **mapped,
                 }
             )
+        # Every attempt, by (sync_id, sync_retry) and its last event: a sync
+        # that started and never completed (a killed run) counts as unfinished.
+        attempts: dict[tuple, list] = {}
+        for event in sorted(data.selected("weight_sync"), key=lambda e: e.wall_time_ns):
+            key = (event.attrs.get("sync_id"), event.attrs.get("sync_retry"))
+            attempts.setdefault(key, []).append(event.name)
+        outcomes = {
+            "completed": 0,
+            "failed": 0,
+            "unfinished": 0,
+        }
+        attempt_rows = []
+        for (sync_id, retry), names in attempts.items():
+            last = names[-1]
+            outcome = (
+                "completed"
+                if "completed" in names
+                else "unfinished" if last == "started" else "failed"
+            )
+            outcomes[outcome] += 1
+            attempt_rows.append(
+                {"sync_id": sync_id, "retry": retry, "outcome": outcome, "last": last}
+            )
+        terminal_run = dataset.health.get("state") in (
+            "complete",
+            "completed",
+            "failed",
+            "interrupted",
+        )
         values = [r["duration_s"] for r in rows if number(r["duration_s"])]
         metrics = {
+            "rl.sync.attempts": metric(len(attempts), "syncs", "count", len(attempts)),
+            "rl.sync.failed": metric(
+                outcomes["failed"], "syncs", "count", len(attempts)
+            ),
+            "rl.sync.unfinished": metric(
+                outcomes["unfinished"],
+                "syncs",
+                "count",
+                len(attempts),
+                # In a live run the last sync may simply be in progress.
+                None if terminal_run else "attempt_not_terminal",
+            ),
             "rl.sync.duration": metric(
                 sum(values) / len(values) if values else None, "s", "mean", len(values)
             ),
@@ -84,8 +125,9 @@ class WeightSync:
         return result(
             "weight_sync",
             metrics,
-            tables={"weight_sync": rows},
+            tables={"weight_sync": rows, "weight_sync_attempts": attempt_rows},
             details={
+                "outcomes": outcomes,
                 "phase_overlap": "backend timers may overlap; do not sum as elapsed time",
                 "terminal_names": [
                     e.name for e in data.selected("weight_sync") if e.name != "started"
