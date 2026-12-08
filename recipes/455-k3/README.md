@@ -16,6 +16,8 @@ requests through the router like any client, or read `/metrics`, `/health`, logs
 | `pd_timeline_report.py` | after a run with `D_REQ_LOG` and `ATOM_MORIIO_TRANSFER_STATS=1` on P and D | Where a request's wait for its KV goes: P's per-stage push `queue_ms` / `wait_ms` / `write_ms`, D's per-receive `gate_ms` / `report_ms` / `pickup_ms`, and each request's `park_ms` / `kv_ms` / `ttft_ms` (LLM-Booster #883). |
 | `gpu_sustain.py` | once per boot, before any server starts, on idle GPUs (inside the container: it needs torch) | Each GPU's sustained BF16 GEMM throughput at the power cap, all GPUs at once. Put D on the trays with the fastest GPUs: D's DP ranks meet at every MoE exchange, so a slow GPU paces every decode step (12-06, c192: +3.9%). |
 | `replay_turns.py` | with `D_REQ_LOG`, on a quiet deployment | Tells length from content in DSpark's acceptance drop (LLM-Booster #878). `select` picks early turns, deep turns, and the same deep turns with the middle of their history dropped (short context, deep content) from a past run's `events.jsonl`. `run` replays them through the router. `report` joins D's request log by prompt and output tokens and prints the acceptance per category. |
+| `pins.sh` | once per image or code change | The ATOM / aiter / mori commits a container or image imports (the checkout Python finds, not the labels), local changes, and whether ATOM and aiter are on `k3-455-dev` and mori on `main` (GitHub compare; a bundle commit or a PR head is not). Needs `gh` on the host. |
+| `stream_order_check.py` | on a D trace already at hand, e.g. when D's decode slows down | Per MoE layer of D's decode steps: the router GEMM and the routed chain on the main stream, the shared experts on a side stream, and on eager steps the router launched first. Kernel names are regexes (`ROUTER_RX`, `TOPK_RX`, `SHARED_RX`, `ROUTED_RX`) for when an image renames one. `test_stream_order_check.py` is its test. |
 
 ```bash
 # checks through the router (DATA = mlperf_agentic_inference_dataset.jsonl)
@@ -31,6 +33,11 @@ python3 pd_sampler.py run.tsv --p-url http://<P0>:8000 --d-url http://<D0>:8000 
   --exporter p0=<P0> --exporter p1=<P1> --exporter d0=<D0> --exporter d1=<D1> &
 python3 pd_sampler_report.py run.tsv --from 10:16:00 --to 10:35:00 --every 6
 python3 p_log_report.py P0.log --from 10:16:00 --to 10:35:00
+
+# per image: the code it runs
+./pins.sh <container>                                  # exit 1: a commit is off its branch, or files are modified
+# on a D trace already at hand: D's stream order
+python3 stream_order_check.py <D trace dir>/*-r0_*.pt.trace.json.gz
 ```
 
 Do not poll D's `/debug/mtp_stats` during a measurement. It is a synchronous broadcast to every engine core, and it
