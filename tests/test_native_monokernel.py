@@ -835,9 +835,7 @@ def test_glm_block128_fp8_attention_mapping():
     # block is partial), 256 columns: two 128-column scale blocks.
     codes = torch.randn(272, 256).to(torch.float8_e4m3fn)
     scale = torch.rand(3, 2, dtype=torch.float32) + 0.5
-    weight = torch.nn.Parameter(
-        _preshuffle_linear_weight(codes), requires_grad=False
-    )
+    weight = torch.nn.Parameter(_preshuffle_linear_weight(codes), requires_grad=False)
     weight.is_shuffled = True
     linear = SimpleNamespace(
         weight=weight,
@@ -874,8 +872,6 @@ def test_glm_block128_fp8_attention_mapping():
             logical_rows=264,
             logical_cols=256,
         )
-
-
 
 
 def test_glm_default_page_size_accepted_and_segmented_refused(monkeypatch):
