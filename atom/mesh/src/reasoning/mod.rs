@@ -31,6 +31,15 @@ pub fn model_reasoning_parser(model: &str) -> Option<&'static str> {
     (model.contains("minimax-m3") || model.contains("minimax_m3")).then_some(MINIMAX_M3)
 }
 
+/// The opener a prompt read with `parser` may end on where its worker lists none:
+/// MiniMax-M3's thinking prompt ends on `<mm:think>`, and vLLM's `minimax_m3` then
+/// reads the reply as reasoning from its start.
+pub fn prompt_opener_of(parser: &str) -> Option<String> {
+    (parser == MINIMAX_M3)
+        .then(|| opener(MINIMAX_M3_END))
+        .flatten()
+}
+
 /// The name of the parser for a reasoning channel `<x>` opens and `end` (`</x>`)
 /// closes, as ATOM's dialects delimit it; None for a closer of another shape.
 pub fn marker_parser_name(end: &str) -> Option<String> {

@@ -4085,6 +4085,54 @@ mod f_atom_reasoning_opener {
         assert_eq!(streamed("still planning", Some("<think>")).await, expected);
     }
 
+    /// `model`'s chat prepared over gRPC to a vLLM worker (the router's own dialect),
+    /// its prompt rendered by `template`.
+    async fn prepared_for_vllm(model: &str, template: &str, stream: bool) -> ResponseContext {
+        use crate::routers::prepare::prepare_chat;
+        use crate::tokenizer::registry::TokenizerRegistry;
+
+        let template = serde_json::json!({ "chat_template": template });
+        let dir = test_mocks::tokenizer::byte_level_tokenizer_dir(&[], false, template);
+        let path = dir.path().join("tokenizer.json");
+        let tokenizer: Arc<dyn Tokenizer> =
+            Arc::new(HuggingFaceTokenizer::from_file(path.to_str().unwrap()).unwrap());
+        let registry = Arc::new(TokenizerRegistry::new());
+        let id = TokenizerRegistry::generate_id();
+        let loaded = registry.load(&id, model, "test", || async { Ok(tokenizer) });
+        loaded.await.unwrap();
+        let app = test_mocks::app_context::app_context_with_tokenizer_registry(registry);
+        crate::reasoning::register(app.reasoning_parser_factory.as_ref().unwrap());
+        let body = serde_json::json!({
+            "model": model, "messages": [{"role": "user", "content": "hi"}],
+            "stream": stream, "separate_reasoning": true,
+        });
+        let request: ChatCompletionRequest = serde_json::from_value(body).unwrap();
+        prepare_chat(Arc::new(request), None, Some(model.into()), &app)
+            .unwrap()
+            .1
+    }
+
+    /// A MiniMax-M3 thinking prompt ends on `<mm:think>`: prepared for a vLLM worker,
+    /// whose dialect lists no opener, the reply reads as reasoning up to `</mm:think>`,
+    /// with no parser configured. Another model's `<think>` prompt opens nothing.
+    #[tokio::test]
+    async fn a_minimax_m3_reply_to_a_thinking_prompt_splits_at_mm_think() {
+        let template = "]~b]ai\n<mm:think>\n";
+        let ctx = prepared_for_vllm("minimax-m3", template, false).await;
+        assert_eq!(ctx.prompt_opener.as_deref(), Some("<mm:think>"));
+        let reply = "plan it</mm:think>The answer";
+        let expected = ("plan it".to_string(), "The answer".to_string());
+        assert_eq!(unary_in(reply, ctx).await, expected);
+        let ctx = prepared_for_vllm("minimax-m3", template, true).await;
+        let (reasoning, content) = streamed_in(reply, ctx).await;
+        assert_eq!(
+            (reasoning.trim(), content.trim()),
+            ("plan it", "The answer")
+        );
+        let other = prepared_for_vllm("m", "hi<think>", false).await;
+        assert_eq!(other.prompt_opener, None);
+    }
+
     /// An ATOM reply keeps each half as written, unary as streamed, as ATOM's split does.
     #[tokio::test]
     async fn an_atom_reply_keeps_its_whitespace_unary_as_streamed() {
