@@ -8,8 +8,8 @@
 # before any request) and once as post_eval (after lm_eval): the host
 # fingerprint (which machine, virtualized or not, driver and firmware) and
 # every rank's state checksums (POST /debug/state_checksum, served because the
-# launch set ATOM_DIAG_DIR). post_eval also reports which ranks' param digests
-# moved since pre_eval. Reporting only; never fails the job.
+# launch set ATOM_DIAG_DIR). post_eval also reports, per rank, which tensors
+# present at pre_eval changed since. Reporting only; never fails the job.
 set -uo pipefail
 PORT=${1:-8000}
 OUT=${2:-accuracy_test_results/diag}
@@ -47,15 +47,13 @@ elif [ "$CODE" != "200" ]; then
   echo "state_checksum: request failed (HTTP $CODE) $(head -c 300 "$REPLY" 2>/dev/null)"
   exit 0
 fi
-python3 - "$REPLY" "$OUT/state_checksum_pre_eval.json" "$TAG" <<'PY'
+python3 - "$REPLY" "$OUT" "$TAG" <<'PY'
 import json, os, sys
 
-def digests(path):
-    out = {}
-    for r in json.load(open(path)):
-        v = r.get("value") or {}
-        out[r.get("rank_name") or f"tp{r['tp_rank']}"] = v.get("param_digest")
-    return out
+def rows(path):
+    with open(path) as f:
+        next(f, None)  # header
+        return {line.split("\t", 1)[0]: line for line in f}
 
 replies = json.load(open(sys.argv[1]))
 for r in replies:
@@ -64,13 +62,23 @@ for r in replies:
     print(f"state_checksum {name}: ok={r['ok']} tensors={v.get('tensors')} "
           f"param_digest={v.get('param_digest')} {v.get('seconds')}s {r.get('error') or ''}")
 
-pre_path, tag = sys.argv[2], sys.argv[3]
-if tag != "pre_eval" and os.path.exists(pre_path):
-    pre, now = digests(pre_path), digests(sys.argv[1])
-    moved = sorted(k for k in now if pre.get(k) != now[k])
-    if moved:
-        print(f"state_checksum: param digest moved since pre_eval on {', '.join(moved)}")
-    else:
-        print("state_checksum: param digests unchanged since pre_eval")
+# Compare per tensor, not the digest: some params only appear on the first
+# forward (lazily built views such as MLA's _qrep_local_proj), which moves
+# the digest without any weight changing.
+out_dir, tag = sys.argv[2], sys.argv[3]
+if tag != "pre_eval":
+    for r in replies:
+        name = r.get("rank_name") or f"tp{r['tp_rank']}"
+        pre_tsv = os.path.join(out_dir, f"checksum_pre_eval_{name}.tsv")
+        now_tsv = os.path.join(out_dir, f"checksum_{tag}_{name}.tsv")
+        if not (os.path.exists(pre_tsv) and os.path.exists(now_tsv)):
+            continue
+        pre, now = rows(pre_tsv), rows(now_tsv)
+        changed = sorted(k for k in now if k in pre and pre[k] != now[k])
+        added = sum(1 for k in now if k not in pre)
+        print(f"state_checksum {name}: since pre_eval {len(changed)} changed, "
+              f"{added} new (created after load)")
+        for k in changed[:20]:
+            print(f"::warning title=Tensor changed since pre_eval ({name})::{k}")
 PY
 exit 0
