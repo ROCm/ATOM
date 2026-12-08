@@ -303,9 +303,7 @@ def test_hold_round_votes_not_ready_so_no_peer_starts_dp_sync_alone(monkeypatch)
     due = {}
 
     def run_hold():
-        due[0] = r0.engine._sync_dp_state(
-            False, False, True, allow_dp_command=False
-        )[3]
+        due[0] = r0.engine._sync_dp_state(False, False, True, allow_dp_command=False)[3]
 
     def run_loop():
         due[1] = r1.engine._sync_dp_state(False, False, False)[3]
@@ -325,6 +323,8 @@ def test_dp_sync_rejects_rank_subset():
     would strand the engines that did receive it until deadline."""
     from types import SimpleNamespace
 
+    import pytest
+
     from atom.model_engine.engine_core_mgr import CoreManager
 
     mgr = CoreManager.__new__(CoreManager)
@@ -334,4 +334,3 @@ def test_dp_sync_rejects_rank_subset():
 
     with pytest.raises(ValueError, match="_ranks"):
         mgr.broadcast_utility_command_sync("recapture", dp_sync=True, _ranks=[0])
-
