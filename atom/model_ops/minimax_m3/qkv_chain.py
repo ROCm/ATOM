@@ -44,9 +44,9 @@ __all__ = [
     "chain_weight_scale",
     "layer_ok",
     "linear_ok",
-    "one_launch_rows",
     "qkv_chain_insert",
     "quant_activation",
+    "shuffled_rows",
     "takes_chain",
     "warm",
 ]
@@ -87,10 +87,15 @@ def linear_ok(linear) -> bool:
     )
 
 
-def one_launch_rows(m: int) -> bool:
-    """``m`` rows run aiter's one-launch tier, the one that also reads the
-    preshuffled activation (``activation_layout="shuffled"``)."""
-    return COOP_ROWS[0] <= m <= COOP_ROWS[1]
+def shuffled_rows(m: int) -> bool:
+    """aiter's choice of the chain's activation layout at ``m`` rows: whether
+    the AR should write it preshuffled (``shuffled_activation_preferred``; an
+    aiter without it: never)."""
+    try:
+        from aiter.ops.flydsl.kernels.qkv_chain import shuffled_activation_preferred
+    except ImportError:
+        return False
+    return shuffled_activation_preferred(m)
 
 
 def takes_chain(m: int) -> bool:

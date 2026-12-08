@@ -1052,7 +1052,7 @@ class MiniMaxM3SparseAttention(nn.Module):
         self._qkv_linear = self.qkv_proj.__call__
         # the input AR + RMSNorm can write the chain's activation preshuffled (aiter opt-in)
         self.qkv_chain_shuffled_input = fused_ar_mxfp8_shuffled_served()
-        self._chain_one_launch = qkv_chain.one_launch_rows
+        self._chain_shuffled_rows = qkv_chain.shuffled_rows
         self.qkv_chain = True
         self.project_qkv = self.qkv_front
 
@@ -1077,7 +1077,7 @@ class MiniMaxM3SparseAttention(nn.Module):
         return (
             self.qkv_chain
             and self.qkv_chain_shuffled_input
-            and self._chain_one_launch(m)
+            and self._chain_shuffled_rows(m)
             and not torch.compiler.is_compiling()
             # aiter serves the shuffled output in the AR launch only inside a graph
             # capture; an eager step would pay a separate relayout

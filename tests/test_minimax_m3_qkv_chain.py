@@ -691,7 +691,7 @@ def test_warm_runs_every_served_row_count_once_per_device(monkeypatch, m):
 def _shuffled_layer(m, monkeypatch, *, served=True, capturing=True, chain_rows=True):
     layer = _layer(m)
     layer.qkv_chain_shuffled_input = served
-    layer._chain_one_launch = lambda rows: 1 <= rows <= 64
+    layer._chain_shuffled_rows = lambda rows: 17 <= rows <= 64
     layer._takes_chain = lambda rows: chain_rows
     monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: capturing)
     return layer
@@ -702,9 +702,10 @@ def _shuffled_layer(m, monkeypatch, *, served=True, capturing=True, chain_rows=T
     [
         ({}, 64, True),
         ({}, 65, False),  # the split tier reads the row-major activation only
-        ({"served": False}, 8, False),  # aiter does not write it in the AR launch
-        ({"capturing": False}, 8, False),  # eager: a separate relayout, slower
-        ({"chain_rows": False}, 8, False),  # the step does not take the chain
+        ({}, 8, False),  # aiter keeps small row counts row-major (no gain)
+        ({"served": False}, 32, False),  # aiter does not write it in the AR launch
+        ({"capturing": False}, 32, False),  # eager: a separate relayout, slower
+        ({"chain_rows": False}, 32, False),  # the step does not take the chain
     ],
 )
 def test_takes_shuffled_input_only_on_a_captured_one_launch_chain_step(
@@ -719,10 +720,10 @@ def test_takes_shuffled_input_is_off_without_the_chain_or_while_compiling(
 ):
     layer = _shuffled_layer(m, monkeypatch)
     layer.qkv_chain = False
-    assert not layer.takes_shuffled_input(8)
+    assert not layer.takes_shuffled_input(32)
     layer.qkv_chain = True
     monkeypatch.setattr(torch.compiler, "is_compiling", lambda: True)
-    assert not layer.takes_shuffled_input(8)
+    assert not layer.takes_shuffled_input(32)
 
 
 def test_qkv_front_parks_a_shuffled_input_with_its_layout_and_true_rows(m):
