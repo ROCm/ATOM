@@ -186,7 +186,7 @@ class TestMinNewTokens:
         skip_first(d)
         assert call(d, pending_tokens=4095) is False
         assert call(d, pending_tokens=4096) is True
-        assert d._stat_fire_fill == 1
+        assert d._stat_fire_min_tokens == 1 and d._stat_fire_fill == 0
 
     def test_threshold_capped_at_step_budget(self):
         # pending is capped at the step's budget, so a larger threshold would
@@ -210,6 +210,27 @@ class TestMinNewTokens:
         assert call(d, pending_tokens=100) is False
         assert call(d, pending_tokens=100) is False
         assert call(d, pending_tokens=100) is True
+
+    def test_budget_stopped_rank_counts_as_full(self):
+        # The next request does not fit what is left of the step: the step
+        # cannot grow, so waiting for the threshold only delays it.
+        d = make_delayer(min_new_tokens=8192)
+        skip_first(d)
+        stopped = PrefillProbe(True, 5000, 1, True)
+        assert call(d, pending_tokens=5000, probe=lambda: stopped) is True
+        assert d._stat_fire_min_tokens == 1
+
+    def test_uncounted_work_still_releases_on_stall(self):
+        # Prefillable but nothing counted (e.g. slots kept for remote-KV
+        # loads): the stall release still applies.
+        d = make_delayer(min_new_tokens=4096, stall_ticks=3, ttft_max_ticks=1000)
+        skip_first(d)
+        fired = [call(d, pending_tokens=0) for _ in range(4)]
+        assert fired == [False, False, False, True]
+        assert d._stat_fire_stall == 1
+
+    def test_arms_the_initial_ramp(self):
+        assert make_delayer(min_new_tokens=4096, prefill_ramp=True).prefill_ramp
 
     def test_off_by_default(self):
         assert make_delayer().min_new_tokens == 0
@@ -1060,6 +1081,25 @@ def test_engine_core_passes_the_ramp_env_to_the_delayer(monkeypatch, raw, armed)
     assert delayers[0].prefill_ramp is armed
 
 
+def _engine_config(dp=1, pp=1, policy="interval"):
+    return SimpleNamespace(
+        enable_rapidserve=False,
+        parallel_config=SimpleNamespace(data_parallel_size=dp),
+        pipeline_parallel_size=pp,
+        max_num_batched_tokens=MAX_BATCHED,
+        prefill_admit_policy=policy,
+    )
+
+
+@pytest.mark.parametrize(
+    "raw, dp, wanted", [("4096", 1, True), ("0", 1, False), ("4096", 2, False)]
+)
+def test_min_new_tokens_alone_enables_the_local_delayer(monkeypatch, raw, dp, wanted):
+    monkeypatch.setenv("ATOM_PREFILL_DECODE_INTERVAL", "0")
+    monkeypatch.setenv("ATOM_PREFILL_DELAYER_MIN_NEW_TOKENS", raw)
+    assert EngineCore._local_prefill_delayer_wanted(_engine_config(dp=dp)) is wanted
+
+
 def test_engine_core_passes_min_new_tokens_to_the_delayer(monkeypatch):
     monkeypatch.setenv("ATOM_ENABLE_PREFILL_DELAYER", "1")
     monkeypatch.setenv("ATOM_PREFILL_DELAYER_MIN_NEW_TOKENS", "4096")
@@ -1069,15 +1109,20 @@ def test_engine_core_passes_min_new_tokens_to_the_delayer(monkeypatch):
             cost_balance=False, set_prefill_delayer=delayers.append
         )
     )
-    config = SimpleNamespace(
-        enable_rapidserve=False,
-        parallel_config=SimpleNamespace(data_parallel_size=1),
-        max_num_batched_tokens=MAX_BATCHED,
-        prefill_admit_policy="interval",
-    )
-    EngineCore._init_prefill_delayer(engine, config)
+    EngineCore._init_prefill_delayer(engine, _engine_config())
     assert delayers[0].min_new_tokens == 4096
-    assert delayers[0].is_local
+
+
+def test_negative_min_new_tokens_rejected_on_tp(monkeypatch):
+    monkeypatch.setenv("ATOM_ENABLE_PREFILL_DELAYER", "1")
+    monkeypatch.setenv("ATOM_PREFILL_DECODE_INTERVAL", "0")
+    monkeypatch.setenv("ATOM_PREFILL_DELAYER_MIN_NEW_TOKENS", "-1")
+    assert EngineCore._local_prefill_delayer_wanted(_engine_config())
+    engine = SimpleNamespace(
+        scheduler=SimpleNamespace(cost_balance=False, set_prefill_delayer=None)
+    )
+    with pytest.raises(ValueError):
+        EngineCore._init_prefill_delayer(engine, _engine_config())
 
 
 if __name__ == "__main__":

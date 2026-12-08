@@ -104,7 +104,8 @@ every rank computes the SAME FIRE/HOLD from the reduced values:
   G_prefill_budget = sum(prefill budgets on prefillable ranks)
   if min_new_tokens > 0:   # absolute threshold replaces the fill fraction
       if G_pending >= min(min_new_tokens, G_prefill_budget): FIRE
-      HOLD                   # no stall release below it
+      if stall >= stall_ticks and G_pending == 0: FIRE  # probe counts nothing
+      HOLD                   # otherwise no stall release below it
   fill = G_pending / G_prefill_budget if G_prefill_budget > 0 else 1.0
   if fill >= target_fill:                         FIRE
   if stall >= stall_ticks:                        FIRE
@@ -114,13 +115,19 @@ Minimum new tokens
 ------------------
 With ``min_new_tokens`` (``ATOM_PREFILL_DELAYER_MIN_NEW_TOKENS``) the goal is an
 absolute count: while decode runs, prefill is held until the group's pending
-new tokens (after prefix-cache hits) reach ``min_new_tokens``, capped at what
-one step can admit. It does not depend on the step's budget, so a prefill cap
-that shrinks the budget does not shrink the threshold. The stall release does
-not apply below it: under a closed loop few requests arrive, and the stall
-release would interrupt decode for each small arrival. The must-fire bounds
-still apply (no decode, KV, ``MAX_QUEUE_MS``, ``TTFT_MAX_TICKS``, the partial
-bound). Ignored by the adaptive admit policy.
+new tokens reach ``min_new_tokens``, capped at what one step can admit. On a
+local delayer the count is admission's probe (after prefix-cache hits); on
+DP>1 it is the waiting prompts' upper bound, as for ``target_fill``. It does
+not depend on the step's budget, so a prefill cap that shrinks the budget does
+not shrink the threshold. A rank whose probe stops because the budget cannot
+take its next request counts as full: its step cannot grow. The stall release
+does not apply below the threshold unless nothing is counted (pending 0, e.g.
+slots reserved for remote-KV loads): under a closed loop few requests arrive,
+and the stall release would interrupt decode for each small arrival. The
+must-fire bounds still apply (no decode, KV, ``MAX_QUEUE_MS``,
+``TTFT_MAX_TICKS``, the partial bound). It arms the initial ramp like a decode
+interval. Ignored by the adaptive admit policy. Releases count as
+``fire_min_tokens``.
 
 Initial ramp
 ------------
@@ -538,6 +545,7 @@ class PrefillDelayer:
         "_stat_fire_cost",
         "_stat_fire_fill",
         "_stat_fire_kv",
+        "_stat_fire_min_tokens",
         "_stat_fire_nodecode",
         "_stat_fire_partial",
         "_stat_fire_queue_ms",
@@ -658,7 +666,9 @@ class PrefillDelayer:
         # count), release at once ahead of the decode interval and adaptive rule.
         # Only those two ever hold prefill back, so only they arm it.
         self.prefill_ramp = bool(prefill_ramp) and (
-            prefill_decode_interval > 0 or admit_policy == "adaptive"
+            prefill_decode_interval > 0
+            or min_new_tokens > 0
+            or admit_policy == "adaptive"
         )
 
         # `_FIXED_SLOTS`-slot SUM-reduce buffer (gloo-safe). Encoding:
@@ -779,6 +789,7 @@ class PrefillDelayer:
         # target and the coalescer is mostly giving up rather than batching.
         self._stat_fire_cost = 0
         self._stat_fire_fill = 0
+        self._stat_fire_min_tokens = 0
         self._stat_fire_backlog = 0
         self._stat_fire_stall = 0
         self._stat_fire_ttft = 0
@@ -992,6 +1003,18 @@ class PrefillDelayer:
             and oldest_waiting_age_ms >= self.max_queue_ms
         )
 
+        if (
+            self.min_new_tokens
+            and prefillable
+            and running_decode_batch
+            and probe is not None
+            and self._decode_interval_remaining == 0
+            and pending_tokens < min(self.min_new_tokens, prefill_budget)
+            and probe().budget_stopped
+        ):
+            # The budget cannot take this rank's next request: its step is as
+            # full as it gets, so it counts toward the threshold as full.
+            pending_tokens = prefill_budget
         self._reduce_np[0] = 1 if prefillable else 0
         # A blocked rank counts toward alignment but can admit none of its
         # pending tokens, so they must not fill the forward.
@@ -1243,10 +1266,12 @@ class PrefillDelayer:
         budget = g_prefill_budget
         if self.min_new_tokens:
             # Absolute goal, capped at what one step can admit (pending is
-            # capped there). No stall release below it: see "Minimum new
-            # tokens"; the must-fire bounds above still apply.
+            # capped there). No stall release below it unless nothing is
+            # counted: see "Minimum new tokens".
             if g_pending >= min(self.min_new_tokens, budget):
-                return self._fire("fill", g_pending)
+                return self._fire("min_tokens", g_pending)
+            if stalled and g_pending == 0:
+                return self._fire("stall", g_pending)
             return self._hold(g_pending)
         fill = g_pending / budget if budget > 0 else 1.0
         if fill >= self.target_fill:
@@ -1328,7 +1353,7 @@ class PrefillDelayer:
             self._decode_tick_us = _ema(self._decode_tick_us, step_s * 1e6)
 
     def _fire(self, reason: str, g_pending: int) -> bool:
-        # reason ∈ {fill, stall, cost, ttft, kv, partial, nodecode, queue_ms,
+        # reason ∈ {fill, min_tokens, stall, cost, ttft, kv, partial, nodecode, queue_ms,
         # adaptive, backlog, ramp};
         # each maps to a dedicated _stat_fire_<reason> slot so the log shows
         # what released.
@@ -1544,6 +1569,7 @@ class PrefillDelayer:
             return
         total = (
             self._stat_fire_fill
+            + self._stat_fire_min_tokens
             + self._stat_fire_stall
             + self._stat_fire_cost
             + self._stat_fire_ttft
@@ -1563,6 +1589,7 @@ class PrefillDelayer:
             logger.info(
                 f"[PrefillDelayer stats] total={total} "
                 f"fire_fill={self._stat_fire_fill} "
+                f"fire_min_tokens={self._stat_fire_min_tokens} "
                 f"fire_stall={self._stat_fire_stall} "
                 f"fire_cost={self._stat_fire_cost} "
                 f"fire_ttft={self._stat_fire_ttft} "
