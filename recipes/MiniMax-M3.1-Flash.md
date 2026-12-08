@@ -15,6 +15,7 @@ disaggregated serving with TP4 decodes see
 MODEL=/models/MiniMax-M3.1-Flash-Quark-MXFP4   # includes dspark/
 HIP_VISIBLE_DEVICES=0,1,2,3 \
 AITER_LOG_LEVEL=WARNING AITER_FLY_AR_PULL_MXFP8=1 ATOM_TOKENIZE_CACHE_MB=2048 \
+ATOM_M3_SP_PREFILL=1 \
 HSA_ENABLE_IPC_MODE_LEGACY=1 \
 python3 -m atom.entrypoints.openai_server \
   --model $MODEL --trust-remote-code -tp 4 --server-port 8000 \
@@ -51,6 +52,13 @@ aiter's TP MegaMoE in a host-network container.
   (`ATOM_MONO_ENABLE=1`). Indexer-only context parallelism
   (`ATOM_M3_INDEXER_CP`) is off by default; leave it off, the o_proj hand-off
   is not taken with it.
+- **`ATOM_M3_SP_PREFILL=1`** (off by default) runs sequence-parallel prefill:
+  a prefill step of at least 4096 tokens (`ATOM_M3_SP_MIN_TOKENS`) keeps a
+  quarter of its tokens on each rank, and each layer's two TP all-reduces
+  become an all-to-all, a reduce-scatter and all-gathers. With
+  `--moe-backend mega` its MoE layers run MegaMoE's sequence-parallel mode.
+  It costs an unsharded `o_proj`, about 3.1 GB per rank, and needs native
+  MXFP8 attention and dense-MLP linears (no `--online_quant_config`).
 - **NVFP4 KV and index cache, FP8 draft KV.** `--kv_cache_dtype nvfp4` needs
   `--index-cache-dtype nvfp4`; `--spec-decode-kv-cache-dtype fp8` keeps the
   DSpark draft's KV in FP8. `--block-size 128` is required with DSpark.

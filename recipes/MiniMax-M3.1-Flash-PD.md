@@ -62,12 +62,10 @@ see [mesh/MiniMax-M3.md](mesh/MiniMax-M3.md); for single-instance M3.1 see
   opt-in through `AITER_FLY_AR_PULL_MXFP8=1`: the pull
   all-reduce + norm then writes QKV's MXFP8 input, and the draft folds
   its all-reduce into the next MXFP8 norm. The recipe sets it on D.
-- **D: `ATOM_M3_INDEXER_CP=1`** turns on indexer-only decode context
-  parallelism: each of the 4 ranks scores all index query heads over a quarter
-  of the blocks and the ranks exchange top-k candidates, instead of every rank
-  reading the whole replicated index-K cache. It needs TP4 and no DCP. With it
-  on, the decode skips the split4 scorer, the attention's fused top-16 select
-  and the o_proj MXFP8 hand-off, which serve only without indexer CP.
+- **D: no indexer CP.** Leave `ATOM_M3_INDEXER_CP` unset (off). With it on,
+  the decode skips the split4 scorer, the attention's fused top-16 select and
+  the o_proj MXFP8 hand-off; at C240 it measured 1.9% lower throughput and
+  0.2 ms more per decode step.
 - **Decode admission.** D's `pd_admission` (`max_pending_kv_fraction` 0.15,
   `num_reserved_decode_tokens` 512) defers a new receive while pending
   receives would hold more than 15% of a D rank's KV pool, and keeps 512
@@ -198,7 +196,7 @@ decode() {
   MC_NUM_QP_PER_EP=1 MC_DISABLE_HIP=1 MOONCAKE_DISABLE_HIP_DMABUF=1 \
   ATOM_HOST_IP=$1 \
   ATOM_PD_MINIMAX_LANDING=1 ATOM_TOKENIZE_CACHE_MB=2048 \
-  AITER_FLY_AR_PULL_MXFP8=1 ATOM_M3_INDEXER_CP=1 \
+  AITER_FLY_AR_PULL_MXFP8=1 \
   python3 -m atom.entrypoints.openai_server "${COMMON_ARGS[@]}" \
     --server-port 8020 -tp 4 --moe-backend mega \
     --max-num-seqs 256 --max-num-batched-tokens 16384 \
@@ -270,11 +268,11 @@ lm_eval --model local-chat-completions \
 ```
 
 Measured with the commands above on two MI355X nodes (image
-`rocm/atom-dev:nightly_202612070634`, ATOM `fce1aa5f3`), 1319 questions:
+`rocm/atom-dev:nightly_202612061623`, ATOM `fce1aa5f3`), 1319 questions:
 
 | flexible-extract | strict-match | DSpark acceptance D0 / D1 | Tokens per forward D0 / D1 |
 |---:|---:|---:|---:|
-| 0.9515 ± 0.0059 | 0.9128 ± 0.0078 | 52.95% / 53.05% | 4.71 / 4.71 |
+| 0.9484 ± 0.0061 | 0.9113 ± 0.0078 | 53.15% / 54.64% | 4.72 / 4.82 |
 
 ## Benchmark (AgentX)
 
