@@ -225,8 +225,10 @@ class PagedAttentionImpl(nn.Module):
         # dummy run will skip attention in cuda graph capture phase
         if fwd_ctx.context.is_dummy_run:
             if quantized_output is not None:
+                from atom.model_ops.base_attention import fill_unit_scale
+
                 quantized_output.zero_()
-                output_scale.fill_(1.0)
+                fill_unit_scale(output_scale)
                 return quantized_output
             o = torch.empty_like(q)
             return o

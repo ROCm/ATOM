@@ -55,6 +55,9 @@ from atom.model_ops.minimax_m3.sparse_attn import (
     QkvChainCodes,
     qkv_chain_step,
 )
+from atom.model_ops.minimax_m3.sparse_attn_nvfp4 import (
+    reads_page_table as nvfp4_reads_page_table,
+)
 from atom.model_ops.module_dispatch_ops import (
     tp_mega_moe_forward_op,
     tp_mega_next_norm_mxfp8_op,
@@ -697,6 +700,28 @@ def _enable_tbo() -> bool:
     return bool(getattr(get_current_atom_config(), "enable_tbo", False))
 
 
+def _sparse_pa_mxfp8_conditions(attn: nn.Module, o_proj: nn.Module) -> dict:
+    """What the sparse attention needs to write o_proj's MXFP8 input
+    (ATOM_MINIMAX_M3_PA_MXFP8_OUT): NVFP4 K/V, which gfx1250 attends through
+    aiter's paged decode, an o_proj that is a native group-32 A8 GEMM, whose
+    own input quant (``quantize_fp8``) the attention's epilogue replaces bit for
+    bit, and no Ulysses SP (its head gather takes the BF16 output).
+
+    All of it is known at construction, and has to be: torch.compile traces the
+    forward once, in the warmup run, before the KV cache is bound, and the
+    compiled graph keeps the branch it saw. The K/V format is the one the layer
+    declares (``SparseMHAPagedAttentionImpl.kv_format``, which sizes and binds
+    its pool), not ``impl.kv_nvfp4``, which is set only when the cache is bound."""
+    return {
+        "ATOM_MINIMAX_M3_PA_MXFP8_OUT": bool(envs.ATOM_MINIMAX_M3_PA_MXFP8_OUT),
+        "gfx1250 paged decode": nvfp4_reads_page_table(),
+        "NVFP4 K/V (declared)": getattr(attn.impl, "kv_format", "") == "nvfp4",
+        "native group-32 o_proj": getattr(o_proj, "native_a8_group_rows", None)
+        is not None,
+        "no Ulysses SP": getattr(attn, "sp_columns", None) is None,
+    }
+
+
 def _attn_qout_kernel_served() -> bool:
     """`attn_qout.kernel_served` (imported here: the module needs aiter)."""
     from atom.model_ops.minimax_m3 import attn_qout
@@ -800,6 +825,10 @@ class MiniMaxM3Attention(nn.Module):
 
 class MiniMaxM3SparseAttention(nn.Module):
     """Native ATOM MiniMax-M3 lightning-indexer sparse attention."""
+
+    # Set at construction (`_sparse_pa_mxfp8_conditions`); off for a layer built
+    # without __init__.
+    sparse_pa_mxfp8_out = False
 
     def __init__(
         self,
@@ -953,6 +982,17 @@ class MiniMaxM3SparseAttention(nn.Module):
             self.q_size + 2 * self.kv_size + self.index_q_size + self.idx_head_dim
         )
         self.qkv_front_name = prefix
+        # Opt-in: the NVFP4 sparse attention writes o_proj's MXFP8 input. Only
+        # gfx1250's NVFP4 attention (aiter's paged decode) has that output.
+        # Decided here, never in forward (see _sparse_pa_mxfp8_conditions).
+        mxfp8_conditions = _sparse_pa_mxfp8_conditions(self.attn, self.o_proj)
+        self.sparse_pa_mxfp8_out = all(mxfp8_conditions.values())
+        if envs.ATOM_MINIMAX_M3_PA_MXFP8_OUT and not self.sparse_pa_mxfp8_out:
+            logger.info(
+                "%s: ATOM_MINIMAX_M3_PA_MXFP8_OUT not taken (%s)",
+                prefix,
+                ", ".join(f"{k}={v}" for k, v in mxfp8_conditions.items()),
+            )
         # NVFP4 caches exist on gfx950 only (`config.py`), the arch the chain serves.
         self.qkv_chain_eligible = False
         if cache_config == "nvfp4":
@@ -1068,7 +1108,9 @@ class MiniMaxM3SparseAttention(nn.Module):
         return self.o_proj(attn_output)
 
     def attend(self, positions: torch.Tensor, qkv: torch.Tensor):
-        """The attention on the packed qkv projection, before o_proj."""
+        """The attention on the packed qkv projection, before o_proj: o_proj's
+        MXFP8 input as ``(codes, scales)`` where the gfx1250 NVFP4 attention
+        writes it (ATOM_MINIMAX_M3_PA_MXFP8_OUT), else the attention's output."""
         q, k, v, _, _ = qkv.split(
             [
                 self.q_size,
@@ -1079,6 +1121,8 @@ class MiniMaxM3SparseAttention(nn.Module):
             ],
             dim=-1,
         )
+        if self.sparse_pa_mxfp8_out:
+            return self.attn.forward_mxfp8(q, k, v, positions, qkv=qkv)
         return self.attn(q, k, v, positions, qkv=qkv)
 
     def _attn_qout(self) -> bool:

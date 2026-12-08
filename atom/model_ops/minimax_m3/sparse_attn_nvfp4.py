@@ -28,7 +28,8 @@ plan's partitions merge in the kernel or the reducer. The top-k selectors emit
 that table in the launch that selects (``pages_per_block`` =
 ``NVFP4_PAGES_PER_BLOCK``); ``nvfp4_page_table`` builds it for the selectors
 that do not. Like the FP8 path it can also write o_proj's per-token FP8 input
-(``quantized_output``), split the same way. aiter decides which shapes it serves.
+(``quantized_output``), split the same way, or o_proj's MXFP8 input
+(``ATOM_MINIMAX_M3_PA_MXFP8_OUT``). aiter decides which shapes it serves.
 """
 
 import functools
@@ -183,12 +184,18 @@ def _flydsl_attention(
     """aiter's FlyDSL paged decode over the NVFP4 cache, one length-1 sequence a
     (row, kv head), planned and scratch-cached like the FP8 sparse path's.
 
-    ``quantized_output`` / ``output_scale``: o_proj's per-token FP8 input and
-    descales, written by the attention's epilogue instead of the BF16 output
-    (one kv head a rank; rows past q's are a padded token bucket's, written
-    inert), split as ``sparse_attn.sparse_pa_per_row`` splits the FP8 path's:
-    prefill rows (``quantized_direct``) one task a row, decode rows a cluster
-    of eight. ``output``: a chunk's rows of the caller's BF16 output."""
+    ``quantized_output`` / ``output_scale``: o_proj's FP8 input, written by the
+    attention's epilogue instead of the BF16 output (rows past q's are a padded
+    token bucket's, written inert). FP32 ``[rows, 1]`` per-token descales (one
+    kv head a rank: a token's scale spans every head) are split as
+    ``sparse_attn.sparse_pa_per_row`` splits the FP8 path's: prefill rows
+    (``quantized_direct``) one task a row, decode rows a cluster of eight. E8M0
+    ``[rows, heads * D // 32]`` MXFP8 scales keep the BF16 output's split: aiter
+    writes them in every output mode, bit for bit the BF16 output quantized as
+    o_proj's ``quantize_fp8`` would. A group of 32 never spans two heads, so
+    with several kv heads the (row, kv head) sequences write the row-major
+    values and scales through ``[rows * Hkv, group * D // 32]`` views.
+    ``output``: a chunk's rows of the caller's BF16 output."""
     from aiter.ops.flydsl.pa_decode import pa_decode
     from aiter.ops.triton.gluon.pa_decode_gluon import get_recommended_splits
 
@@ -205,22 +212,31 @@ def _flydsl_attention(
     if output is None:  # else a chunk's rows of the caller's output
         output = torch.empty_like(q)
     quant_args = {}
+    mxfp8 = quantized_output is not None and output_scale.dtype != torch.float32
     if quantized_output is not None:
-        assert num_kv_heads == 1, "per-token o_proj quantization needs one kv head"
+        assert (
+            mxfp8 or num_kv_heads == 1
+        ), "per-token o_proj quantization needs one kv head"
         quantized_view = quantized_output.view(-1, group, head_dim)
-        pad_rows = quantized_view.shape[0] - seqs
-        assert pad_rows >= 0 and output_scale.shape[0] == quantized_view.shape[0]
+        quant_seqs = quantized_view.shape[0]
+        pad_rows = quant_seqs - seqs
+        assert pad_rows >= 0 and output_scale.shape[0] * num_kv_heads == quant_seqs
         quant_args = {
             "quantized_output": quantized_view,
-            "output_scale": output_scale,
+            # A sequence's slice of its row's scales (MXFP8).
+            "output_scale": (
+                output_scale.view(quant_seqs, -1) if mxfp8 else output_scale
+            ),
             # Nothing reads the BF16 output.
             "store_output": False,
             "quantized_pad_rows": pad_rows,
         }
     if seqs == 0:
         if quantized_output is not None:
+            from atom.model_ops.base_attention import fill_unit_scale
+
             quantized_output.zero_()
-            output_scale.fill_(1.0)
+            fill_unit_scale(output_scale)
         return output
     chunks = flydsl_row_chunks(rows, num_kv_heads)
     if len(chunks) > 1:
@@ -251,7 +267,7 @@ def _flydsl_attention(
     # The FP8 sparse path's split: a bounded top-k window per row.
     partitions = get_recommended_splits(seqs, 1)
     workgroup_budget = None
-    if quantized_output is not None:
+    if quantized_output is not None and not mxfp8:
         # The FP8 epilogue is in the one-task (direct) and cluster-of-8 output
         # modes; any other mode the plan picks quantizes after the BF16 output
         # inside aiter (`sparse_pa_per_row` explains the choice).
