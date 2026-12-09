@@ -252,7 +252,11 @@ def test_the_persistent_block_has_an_off_switch(monkeypatch, m, flag):
     called with ``persistent=None`` and keeps the per-position launches."""
     built = object()
     monkeypatch.setattr(
-        m.dspark, "envs", SimpleNamespace(ATOM_DSPARK_MARKOV_PERSISTENT=flag)
+        m.dspark,
+        "envs",
+        SimpleNamespace(
+            ATOM_DSPARK_MARKOV_PERSISTENT=flag, ATOM_DSPARK_LOCAL_MARKOV_BLOCK=False
+        ),
     )
     monkeypatch.setattr(m.dspark, "get_tp_group", lambda: object())
     monkeypatch.setattr(
@@ -263,3 +267,63 @@ def test_the_persistent_block_has_an_off_switch(monkeypatch, m, flag):
     monkeypatch.setattr(model, "_sharded_markov_sample", lambda: True)
     model._alloc_markov_block(T, "cpu")
     assert model._mk_persistent is (built if flag else None)
+
+
+@pytest.mark.parametrize("flag", [True, False])
+def test_the_local_block_words_follow_their_switch(monkeypatch, m, flag):
+    """``ATOM_DSPARK_LOCAL_MARKOV_BLOCK`` allocates the TP 1 block's words with
+    the block buffers (``[T, groups, rows]``, every word EMPTY), and ``=0``
+    allocates none, which keeps every block on the per-position path."""
+    monkeypatch.setattr(
+        m.dspark,
+        "envs",
+        SimpleNamespace(
+            ATOM_DSPARK_MARKOV_PERSISTENT=False, ATOM_DSPARK_LOCAL_MARKOV_BLOCK=flag
+        ),
+    )
+    model = _model(m, tp_size=1)
+    model.max_num_seqs = 4
+    model._alloc_markov_block(T, "cpu")
+    words = model._mk_packed_local
+    if not flag:
+        assert words is None
+        assert not model._local_markov_block(2, T)
+        return
+    assert words.shape == (T, m.ops.LOCAL_GROUPS, 4)
+    assert bool((words == m.ops.EMPTY).all())
+
+
+@pytest.mark.parametrize(
+    "change, bs, want",
+    [
+        ({}, 2, True),
+        ({}, 4, True),
+        ({}, 5, False),  # more rows than the words hold
+        ({"num_draft": T + 1}, 2, False),  # more positions than the words hold
+        ({"words": None}, 2, False),  # switch off: never asks the Markov head
+        ({"emit_confidence": True}, 2, False),  # the head reads each W1[prev] row
+        ({"tp_size": 4}, 2, False),  # the sharded op's
+        ({"fused": False}, 2, False),
+        ({"unsupported": "markov weights are float32"}, 2, False),
+        ({"no_head": True}, 2, False),
+    ],
+)
+def test_local_markov_block_truth_table(monkeypatch, m, change, bs, want):
+    change = dict(change)
+    num_draft = change.pop("num_draft", T)
+    unsupported = change.pop("unsupported", None)
+    no_head = change.pop("no_head", False)
+    words = change.pop("words", "alloc")
+    monkeypatch.setattr(
+        m.dspark, "markov_weights_unsupported", lambda w1, w2: unsupported
+    )
+    model = _model(m, **{"tp_size": 1, **change})
+    model._mk_packed_local = (
+        m.ops.markov_block_packed_local(T, 4, "cpu") if words == "alloc" else None
+    )
+    if no_head:
+        model.lm_head = None
+    if words is None:
+        # a head with nothing but the per-position sampler: not asked at all
+        model.markov_head = SimpleNamespace()
+    assert model._local_markov_block(bs, num_draft) is want

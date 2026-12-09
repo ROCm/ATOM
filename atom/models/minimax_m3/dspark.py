@@ -1164,14 +1164,16 @@ class MiniMaxM3DSpark(DSparkDraftModel):
         reads each position's ``W1[prev]`` row)."""
         head, markov = self.lm_head, self.markov_head
         packed = getattr(self, "_mk_packed_local", None)
+        # The words first: without them (ATOM_DSPARK_LOCAL_MARKOV_BLOCK=0, or a
+        # draft that never allocated them) nothing below is asked of the head.
         return (
-            head is not None
+            packed is not None
+            and head is not None
             and not self.emit_confidence
             and head.tp_size == 1
-            and markov.fused_sample
-            and packed is not None
             and num_draft <= packed.shape[0]
             and markov_block_local_fits(bs, packed)
+            and markov.fused_sample
             and markov_weights_unsupported(
                 markov.markov_w1.weight, markov.markov_w2.weight
             )
