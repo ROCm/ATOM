@@ -151,6 +151,10 @@ check "and unlocks the one whose directory is gone" \
 check "the run is marked as fetch.sh's" "$([ -f "$W2/review-pr.run" ] && echo yes || echo no)" "yes"
 check "and its fetch finished: artifacts.txt is there, no finder's file on it" \
   "$([ -f "$W2/artifacts.txt" ] && ! grep -q steps.json "$W2/artifacts.txt" && echo yes || echo no)" "yes"
+check "every file the fetch wrote is listed, the GraphQL pages of the reviews among them" \
+  "$(grep -c ' reviews_graphql.json' "$W2/artifacts.txt")" "1"
+check "and both finders' directories hold the skeleton" \
+  "$([ -s "$W2/finder-a/steps.json" ] && [ -s "$W2/finder-b/steps.json" ] && echo yes || echo no)" "yes"
 # A fetch cut short (here: GitHub refuses the reviews, after the run was marked and its
 # metadata written) leaves a run no later step takes, and fetch.sh says so on a retry.
 W3="$T/cut"; mkdir -p "$W3"
@@ -160,10 +164,10 @@ check "a fetch cut short fails" "$([ "$rc" -ne 0 ] && echo yes || echo no)" "yes
 check "and leaves a marked run with no artifacts.txt" \
   "$([ -f "$W3/review-pr.run" ] && [ -s "$W3/pr_meta.json" ] && [ ! -e "$W3/artifacts.txt" ] && echo yes || echo no)" "yes"
 mkdir -p "$W3/finder-a"; echo '{}' > "$W3/finder-a/steps.json"
-rc=0; python3 "$S/_panel.py" check "$W3" "$W3/finder-a" > "$T/out5" 2>&1 || rc=$?
+rc=0; python3 "$S/_panel.py" check "$W3" finder-a > "$T/out5" 2>&1 || rc=$?
 check "which check refuses as a fetch that did not finish" \
   "$rc $(grep -c 'fetch did not finish' "$T/out5")" "1 1"
-rc=0; bash "$S/render.sh" finder "$W3/finder-a" > "$T/out6" 2>&1 || rc=$?
+rc=0; bash "$S/render.sh" finder "$W3" finder-a > "$T/out6" 2>&1 || rc=$?
 check "and render.sh too, printing no prompt" \
   "$([ "$rc" -ne 0 ] && grep -q 'fetch did not finish' "$T/out6" && ! grep -q 'You are finder' "$T/out6" && echo yes || echo no)" "yes"
 rc=0; (cd "$P" && PATH="$T/bin:$PATH" TMPDIR="$T/tmp" REVIEW_WORK="$W3" \

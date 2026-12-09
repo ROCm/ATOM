@@ -868,7 +868,8 @@ def test_fetch_saves_reviews_jsonl_from_the_raw_pages(tmp_path):
 
 def test_inline_comments_are_every_one_whole_a_bots_said(tmp_path):
     """Every inline comment with a body is in comments.txt, whole: a bot's too (a
-    review bot's comment is what a finding restating it names), said to be a bot's."""
+    review bot's comment is what a finding restating it names), headed by the login
+    alone, which `raised_by` takes as it stands."""
     long = "x" * 400
     rows = [
         {"user": {"login": "me", "type": "User"}, "body": "mine", "path": "a.py"},
@@ -885,7 +886,7 @@ def test_inline_comments_are_every_one_whole_a_bots_said(tmp_path):
     assert _scope.inline_lines(rows) == [
         "[INLINE me] a.py:",
         "  mine",
-        "[INLINE copilot (bot)] a.py:",
+        "[INLINE copilot] a.py:",
         "  a",
         f"  {long}",
         "[INLINE maint] b.py:7",

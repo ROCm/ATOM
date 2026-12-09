@@ -30,9 +30,11 @@ REVIEW_WORK="$WORK" .claude/skills/review-pr/fetch.sh "$PR"   # writes into $WOR
 independent finders: two sessions, each handed the same `$WORK` and its own directory,
 `$WORK/finder-a` or `$WORK/finder-b`, writing only that one and never opening the other's.
 One finder is allowed. A finder starts at Step 1 and never runs Step 0: `fetch.sh` made
-both directories, each with its `steps.json` ready to fill (`_panel.py skeleton`), and
-refuses a `$WORK` it already filled. Each finder is given only `prompts/finder.md` as
-`render.sh finder "$WORK/finder-a"` (or `finder-b`) renders it. Below, `$FINDER` is your
+both directories (`_panel.FINDERS`, the one list), each with its `steps.json` ready to
+fill (`_panel.py skeleton`), and refuses a `$WORK` it already filled. Every command names
+a finder or a seat by its name, never a path. Each finder is given only
+`prompts/finder.md` as `render.sh finder "$WORK" finder-a` (or `finder-b`) renders it.
+Below, `$FINDER` is your
 own directory: the `card.json`, `steps.json` and `findings.jsonl` you write are
 `$FINDER`'s, and it holds nothing else (a helper or a note goes under `$TMPDIR`; `check`
 and `union` refuse a finder directory holding any other file). When both have
@@ -48,18 +50,19 @@ like in each part of ATOM, how a finding is written, and which paths to skip. Ru
 family K (`_rules_data.py`) turns each of its lines into a place to look; CLAUDE.md and `docs/` say how ATOM
 works.
 
-**The run's facts.** `fetch.sh` writes them into `$WORK` and, last, names every one it
-wrote in `artifacts.txt`: a run without it is a fetch that did not finish, which no step
+**The run's facts.** `fetch.sh` writes them into `$WORK` and, last, lists in
+`artifacts.txt` every file it finds it wrote (`_panel.facts_of`, from what is there,
+not a hand-kept list): a run without it is a fetch that did not finish, which no step
 takes (a reader's seat holds copies, its own `artifacts.txt` naming them). No finder's
 file is a fact. This list is the one description of what each holds:
 - `pr.diff`: git's diff from the merge base to the head; `pr_meta.json`: GitHub's title,
   body, reviews, comments, base and head (`headRefOid`).
 - `comments.txt`: every review, comment and inline comment already on the PR, each whole
-  and with its author's login, a bot's said to be one -- what a finding restating one
+  and headed by its author's login alone, a bot's like anyone's -- what a finding restating one
   names in `raised_by` (Step 7.6a). `review_comments.json`: the inline comments as
-  GitHub's REST API returned them; `reviews.jsonl`: the reviews from GitHub's GraphQL
-  pages, one row each as `_scope.py` maps them (`rows_from_graphql`), which the round
-  is counted from.
+  GitHub's REST API returned them; `reviews_graphql.json`: GitHub's GraphQL pages of the
+  reviews, as returned; `reviews.jsonl`: those reviews, one row each as `_scope.py` maps
+  them (`rows_from_graphql`), which the round is counted from.
 - `pr_issue.json`, only when GitHub links an issue as closed by the PR: the failure it
   reports, which Step 6's root-cause question holds the fix against.
 - `rules.txt`, `rules.json`, `rules_expanded.txt`: triage's rules for this diff (Step 2);
@@ -393,8 +396,12 @@ in that tree, or null; null for PR text), `sev` (`red`,
 `warn`, `nit`, `pre-existing`), `class` (a `rules.txt` id), `problem` (what is wrong and
 its impact), `action`, `refutation` (Step 7.6), Step 1a's `missed` / `via`, and
 `raised_by` when the finding restates a review or comment already on the PR
-(`comments.txt`): its author's login, which the card shows (never an @-mention). Every
-text field is one line of at most 2000 characters. Every object holds exactly its own
+(`comments.txt`): its author's login as its header there gives it (compared as GitHub
+compares logins, without regard to case), which the card shows and carries to the next
+round (never an @-mention). Every text field is one line of at most 2000 characters.
+The card's `what` is the first finder's; its Validation line is every finder's state,
+shown once when they agree and each finder's, named, when they differ, as is a backbone
+file's Step 4 status. Every object holds exactly its own
 keys -- `steps.json` the sections and entries the skeleton wrote, each entry its own
 fields, a ledger entry's `finding` only on FILED -- and a key nothing reads is refused,
 never dropped unseen. A refusal means a step did not happen: go back to it rather than
@@ -470,9 +477,9 @@ Examples of bad findings (too vague, missing action verb):
 - `⚠️ The benchmark may not include setup cost` — no "Author must" conclusion
 
 **Before you stop, check your own directory:** from the repository's top level (the
-script path is relative to it; `$WORK` and `$FINDER` are absolute), `python3
-.claude/skills/review-pr/_panel.py check "$WORK" "$FINDER"` runs the checks `union` runs,
-on your directory alone, and writes nothing; fix what it names until it ends `0 rejected`.
+script path is relative to it; `$WORK` is absolute), `python3
+.claude/skills/review-pr/_panel.py check "$WORK" <your finder's name>` runs the checks
+`union` runs, on your directory alone, and writes nothing; fix what it names until it ends `0 rejected`.
 `CHECK NOT RUN` names the run's facts, not your files: report it instead. Never
 run `union`, `seat` or `gate` yourself: they are the run's, and each clears what the
 stages after it wrote.
@@ -492,17 +499,21 @@ reader, `_panel.py seat "$WORK" reader-<k>` makes its own directory, whole or no
 (a copy of the union and of every fact the run fetched, its `artifacts.txt` naming them
 (Step 1, "The run's facts"); and `merge-target/` and `head/`, links to the run's own
 trees, shared by every seat, so no reader writes into them; nothing of yours); spawn the
-readers at once, each given only `prompts/refuter.md` as `render.sh refuter <its seat>`
-renders it, the reader named by its seat. Each writes `ballot.jsonl` in its seat, one `{"id",
-"vote": "SURVIVED"|"KILLED", "why"}` a finding, adding `"sev"` when it ranks the
-severity otherwise (`"sev_why"` with it, to rank it higher) and `"duplicate_of": "<id>"`
-when the finding repeats another one or an open finding in `prior.jsonl`. A ballot
-votes on every finding, each row holding those keys and no other: one with any line
-that is no vote, or that stops short of a finding, is no ballot. When every reader has
-exited, the gate reads the ballot of every seat under `$WORK/seats` once, voted or not.
-A majority of those seats decides: posted at the severity most of them gave, killed, or
-folded into the posted finding it duplicates; short of a majority it is held back,
-never posted, so with no reader nothing is posted.
+readers at once, each given only `prompts/refuter.md` as `render.sh refuter "$WORK"
+reader-<k>` renders it, the reader named by its seat. Each writes `ballot.jsonl` in its
+seat, one `{"id", "vote": "SURVIVED"|"KILLED", "why"}` a finding, adding `"sev"` when it
+ranks the severity otherwise (`"sev_why"` with it, to rank it higher), `"duplicate_of":
+"<id>"` when the finding repeats another one or an open finding in `prior.jsonl`, and
+`"action_note"` when the finding stands but its Action is wrong (the card shows it under
+the finding, by seat). A ballot votes on every finding, each row holding those keys and
+no other; a reader checks it before it stops (`_panel.py check-ballot "$WORK"
+reader-<k>`). When every reader has exited, the gate reads the ballot of every seat
+under `$WORK/seats` once: a seat with no ballot, or one with a line that is no vote or
+that stops short of a finding, stops the gate (BALLOT NOT TAKEN, naming each): run that
+reader again, never a card from the seats that remain. A majority of the seats decides:
+posted at the severity most of them gave, killed, or folded into the posted finding it
+duplicates; short of a majority it is held back, never posted, so with no reader
+nothing is posted.
 
 ---
 
@@ -513,13 +524,13 @@ Once both finders have exited:
 ```bash
 S=.claude/skills/review-pr
 # Before: each finder, in its own fresh session, given its prompt:
-$S/render.sh finder "$WORK/finder-a"   # and finder-b
-# Every finder directory, in order (one finder: just finder-a).
-python3 $S/_panel.py union "$WORK" "$WORK/finder-a" "$WORK/finder-b"
+$S/render.sh finder "$WORK" finder-a   # and finder-b
+# Every finder the run holds (one finder: name it, `union "$WORK" finder-a`).
+python3 $S/_panel.py union "$WORK"
 # Step 7.7: a seat per reader, then each reader, in its own fresh session:
 python3 $S/_panel.py seat "$WORK" reader-1   # prints the seat directory
-$S/render.sh refuter "$WORK/seats/reader-1"   # that reader's prompt, named by its seat
-# Every reader has exited:
+$S/render.sh refuter "$WORK" reader-1   # that reader's prompt, named by its seat
+# Every reader has exited (each ran `_panel.py check-ballot "$WORK" reader-<k>`):
 python3 $S/_panel.py gate "$WORK"   # every seat under $WORK/seats; green: card.md is it
 gh api repos/ROCm/ATOM/pulls/<N>/reviews -f event=COMMENT -F body=@"$WORK/card.md" \
   -f commit_id="$(jq -r .headRefOid "$WORK/pr_meta.json")"   # the head it read
@@ -537,15 +548,20 @@ leaves an earlier card, or a cut-short one, behind. A directory without the run'
 (`review-pr.run`, which `fetch.sh` writes first) is refused before anything in it is
 touched, whatever it holds: no step deletes in a directory that is not a run. A run
 without `artifacts.txt` is a fetch that did not finish, which every step but `fetch.sh`'s
-own skeleton refuses: fetch again into a new, empty directory. The gate
+own (`skeleton`, `artifacts`) refuses: fetch again into a new, empty directory. The gate
 makes the union again from the finder directories and refuses a `union.jsonl`,
 `panel.json` or seat copy that is not those bytes: change a finder's files after
 `union` and run `union` again. It decides each finding from the ballots of every
 seat, and only when every check passes writes `verdict.json` and
-`card.md` with the Scope line `fetch.sh` recorded: the seats voted, the scope is whole
+`card.md` with the Scope line `fetch.sh` recorded: every seat voted, the scope is whole
 (GitHub's file list, git's diff and your `pr.diff` agree at the head) and the whole
 card fits one review body (nothing is cut).
 Red, it writes neither: there is nothing to post.
+
+**When the review is done, the run is yours to delete:** `git worktree remove --force
+--force "$WORK/merge-target"`, then `$WORK` itself. No step removes a run's merge target
+(another session's run may still read it); a `$WORK` deleted with its merge target in it
+leaves a locked record, which the next fetch unlocks for git to prune.
 
 **Who is trusted.** Your Claude Code session; the gate checks types, places and the
 vote, not intent.
@@ -559,17 +575,19 @@ Review: [✅ LGTM — 0 Important, 0 Nit, nothing to fix | ⚠️ NEEDS WORK —
 
 Coverage: [rules.json's coverage verdict]
 Scope: [the scope gate's, with the round and the range it read]
-Validation: `[<run.what> — <run.where>[; author-reported, at <author.sha> — <author.numbers>, <author.where>] | author-reported, at <author.sha> — <author.numbers>, <author.where> | N/A — <none.why> | NOT RUN — <none.why>]`
-Panel: <f> finder(s)[ (`no PR file list, so no file-scope or backbone-entry check`)][, <r> rejected, unchecked (<finder>:<line or rule>, ...)]; <v> of <s> verifier seat(s) voted (<seats>), <q> needed[ (one reader: no severity was checked by a second)]; <n> found, <p> posted, <k> killed, <h> held back[, <d> folded into another][, <r> restated a finding still open][, <o> old code below Important][, <c> Nit(s) over the cap of 3 not shown[ (<j> folded into them)]][; <o> open from the last round: ... still open, ... closed, ... undecided (kept open)]
+Validation: `[<run.what> — <run.where>[; author-reported, at <author.sha> — <author.numbers>, <author.where>] | author-reported, at <author.sha> — <author.numbers>, <author.where> | N/A — <none.why> | NOT RUN — <none.why>]`[ (<finder>); `<another finder's line>` (<finder>), when their states differ]
+Panel: <f> finder(s)[ (`no PR file list, so no file-scope or backbone-entry check`)][, <r> rejected, unchecked (<finder>:<line or rule>, ...)]; <s> verifier seat(s) (<seats>), <q> needed[ (one reader: no severity was checked by a second)]; <n> found, <p> posted, <k> killed, <h> held back[, <d> folded into another][, <r> restated a finding still open][, <o> old code below Important][, <c> Nit(s) over the cap of 3 not shown (`<id>`, ...[; <j> folded into them])][; <o> open from the last round: ... still open, ... closed, ... undecided (kept open)]
+[Finders differ on Step 4 for `<path>`: <status> (<finder>), <status> (<finder>).]
 [Round <N>: an Important finding is still open after <N-1> rounds -- reconsider the approach rather than patch it again.]
 [Filed under `<id>`, which is not on this card (killed | held back | old code below Important | over the cap of 3 Nits): <rules> -- re-check that rule's concern on its own.]
 
 🔴 `file:line`[ (base tip)] `[problem]` `[action]`[ (old code, missed in an earlier round)][ (also raised by `<login>`)] [`r<round>.<k>.<n>`]
-  [↳ also `<id of a finding folded into it>`[ at `<its file:line>`, when not this one's]]
+  [↳ <seat> on the action: `<its action_note>`]
+  [↳ also `<id of a finding folded into it>`[ at `<its file:line>`, when not this one's][ (also raised by `<login>`)]]
 
 **Still open from an earlier round:**
-⚠️ `file:line` `[problem, as that round carried it]` [`<its id>`]
-  [↳ also `<id of a new finding restating it>`[ at `<its file:line>`]]
+⚠️ `file:line` `[problem, as that round carried it]`[ (also raised by `<login>`)] [`<its id>`]
+  [↳ also `<id of a new finding restating it>`[ at `<its file:line>`][ (also raised by `<login>`)]]
 
 **Closed this round:**
 🔴 `file:line` `[problem, as that round carried it]` [`<its id>`] — `[the closing reader's why]`

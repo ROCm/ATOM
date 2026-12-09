@@ -408,7 +408,7 @@ def own_cards(rows):
     submitted: nobody else sees it, so it is no card."""
     if not rows:
         return []
-    me = gh_login().casefold()
+    me = _panel.login_key(gh_login())
     out = []
     for review in rows:
         oid = review.get("commit_id")
@@ -420,7 +420,7 @@ def own_cards(rows):
         if unedited(review) and not (isinstance(body, str) and _panel.CARRY in body):
             continue
         who = login_of(review.get("user"))
-        if isinstance(who, str) and who.casefold() == me:
+        if isinstance(who, str) and _panel.login_key(who) == me:
             out.append(review)
     return out
 
@@ -670,9 +670,10 @@ def head_images(work, dest):
 
 def inline_lines(comments):
     """comments.txt's lines for the PR's inline comments (the REST API's rows): each one
-    with a body, a bot's among them (GitHub's `user.type` Bot, said), whole. What is
-    already said on the PR is what a finding restating it names (`raised_by`), so
-    none of it is left out or cut."""
+    with a body, a bot's among them, whole, headed by its author's login alone -- the
+    login a finding restating it names (`raised_by`), as the top-level reviews and
+    comments are headed. What is already said on the PR is none of it left out or
+    cut."""
     out = []
     for c in comments:
         user = c.get("user") or {}
@@ -680,8 +681,7 @@ def inline_lines(comments):
         if not body:
             continue
         line = c.get("line") or c.get("original_line") or ""
-        bot = " (bot)" if user.get("type") == "Bot" else ""
-        out.append(f"[INLINE {user.get('login', '')}{bot}] {c.get('path', '')}:{line}")
+        out.append(f"[INLINE {user.get('login', '')}] {c.get('path', '')}:{line}")
         out += [f"  {x}" for x in body.splitlines()]
     return out
 

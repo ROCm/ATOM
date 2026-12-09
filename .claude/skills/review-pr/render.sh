@@ -4,59 +4,64 @@
 # Copyright (c) 2026 ATOM Project Contributors
 #
 # Substitute the placeholders in prompts/<template>.md with this run's actual values, to stdout.
-#   render.sh finder  <WORK>/finder-<x>       (a finder, Steps 1-7.6a, in its directory)
-#   render.sh refuter <WORK>/seats/<reader>   (a Step 7.7 reader, in its seat)
-# The finder's or reader's name is its directory's, and the PR number is read from
-# {{WORK}}'s pr_meta.json (the run's, or the seat's copy): neither is typed by hand
-# (hand entry errs).
+#   render.sh finder  <WORK> <finder>   (a finder, Steps 1-7.6a: finder-a or finder-b)
+#   render.sh refuter <WORK> <seat>     (a Step 7.7 reader, in the seat `seat` made)
+# The run is named, and the finder or seat in it by name, never by a path: which
+# directory that is, is _panel.py's to say, by the rule every step uses (finder_dirs,
+# seat_dir). The PR number is read from the run's pr_meta.json: nothing is typed by
+# hand (hand entry errs).
 set -euo pipefail
-USAGE="usage: render.sh finder <WORK>/finder-<x> | render.sh refuter <WORK>/seats/<reader>"
+USAGE="usage: render.sh finder <WORK> <finder> | render.sh refuter <WORK> <seat>"
 T="${1:?$USAGE}"
 # `CDPATH=`: a relative name is the caller's directory, never one CDPATH finds.
-DIR="$(CDPATH='' cd -- "${2:?$USAGE}" && pwd -P)"
+RUN="$(CDPATH='' cd -- "${2:?$USAGE}" && pwd -P)"
+NAME="${3:?$USAGE}"
 HERE="$(CDPATH='' cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
-# Whether DIR is what the template is for is _panel.py's to say, by the one rule the
-# steps use (finder_run, seat_run): a reader's {{WORK}} is its seat, which holds every
-# fact it reads; a finder's is the run, and its {{FINDER}} the directory fetch.sh made.
 case "$T" in
   refuter|finder) ;;
   *) echo "$USAGE" >&2; exit 1 ;;
 esac
-WORK=$(python3 - "$HERE" "$T" "$DIR" <<'PY'
+# The directory the prompt is for: a finder's in the run, or a reader's seat.
+DIR=$(python3 - "$HERE" "$T" "$RUN" "$NAME" <<'PY'
 import sys
 sys.path.insert(0, sys.argv[1])
 import _panel
+step, run, name = sys.argv[2:5]
 try:
-    if sys.argv[2] == "finder":
-        print(_panel.finder_run(sys.argv[3]))
+    unfit = _panel.unfit_work(step, run)
+    if unfit:
+        raise _panel.PanelError(unfit)
+    if step == "finder":
+        (where,) = _panel.finder_dirs([name], run)
     else:
-        _panel.seat_run(sys.argv[3])
-        print(sys.argv[3])
+        where = _panel.seat_dir(run, name)
 except _panel.PanelError as exc:
-    sys.exit(f"{sys.argv[3]}: {exc}")
+    sys.exit(f"render.sh {step} {name}: {exc}")
+print(where)
 PY
 )
 TPL="$HERE/prompts/$T.md"
 [ -f "$TPL" ] || { echo "no such template: $TPL" >&2; exit 1; }
-[ -s "$WORK/pr_meta.json" ] || { echo "missing $WORK/pr_meta.json -- run fetch.sh first" >&2; exit 1; }
 
 # Substitution in python: no shell word-splitting of a value. {{SKILL}} is this skill's
 # own checkout, the code running; {{PROJ}} the repository under review, as fetch.sh
-# recorded it (scope.json `root`), wherever the skill itself lives.
-TPL="$TPL" WORK="$WORK" DIR="$DIR" HERE="$HERE" python3 <<'PY'
+# recorded it (scope.json `root`), wherever the skill itself lives. A reader's {{WORK}}
+# is its seat, which holds every fact it reads; a finder's is the run.
+TPL="$TPL" RUN="$RUN" DIR="$DIR" NAME="$NAME" T="$T" HERE="$HERE" python3 <<'PY'
 import json,os,re,sys
-W=os.environ['WORK']
-d=json.load(open(os.path.join(W,'pr_meta.json'),encoding='utf-8'))
-P=json.load(open(os.path.join(W,'scope.json'),encoding='utf-8')).get('root') or ''
+R=os.environ['RUN']
+d=json.load(open(os.path.join(R,'pr_meta.json'),encoding='utf-8'))
+P=json.load(open(os.path.join(R,'scope.json'),encoding='utf-8')).get('root') or ''
 if not P: sys.exit('no repository root in scope.json -- run fetch.sh first')
 vals={
  'PR':     str(d.get('number') or ''),
- 'WORK':   W,
+ 'RUN':    R,
+ 'WORK':   os.environ['DIR'] if os.environ['T'] == 'refuter' else R,
  'PROJ':   P,
  'SKILL':  os.environ['HERE'],
- # The finder's directory, or the reader's seat (SKILL.md Step 0, Step 7.7).
+ # The finder's directory, or the reader's seat, and its name (SKILL.md Step 0, 7.7).
  'FINDER': os.environ['DIR'],
- 'VOTER':  os.path.basename(os.environ['DIR']),
+ 'NAME':   os.environ['NAME'],
 }
 if not vals['PR']:    sys.exit('no PR number in pr_meta.json')
 t=open(os.environ['TPL'],encoding='utf-8').read()

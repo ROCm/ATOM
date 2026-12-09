@@ -162,8 +162,8 @@ pr_reviews() {  # reads WORK SKILLS_ROOT REPO PR
     > "$WORK/review_comments.json"
 }
 
-# The inline comments, appended to comments.txt; a bot's are left out: GitHub's user.type
-# Bot (_scope.inline_lines).
+# The inline comments, appended to comments.txt, every one whole, a bot's among them,
+# headed by its author's login (_scope.inline_lines).
 inline_comments() {  # reads WORK SKILLS_ROOT
   python3 "$SKILLS_ROOT/review-pr/_scope.py" inline "$WORK" >> "$WORK/comments.txt"
 }

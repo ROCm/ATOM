@@ -159,6 +159,9 @@ FINDINGS = "findings.jsonl"
 CARD = "card.json"
 STEPS = "steps.json"
 FINDER_FILES = (CARD, STEPS, FINDINGS)
+# The finders' directories, by name: the one list the skeleton makes them from and every
+# step names a finder by (SKILL.md Step 0: two, or one).
+FINDERS = ("finder-a", "finder-b")
 UNION = "union.jsonl"
 PANEL = "panel.json"
 TALLY = "panel_tally.json"
@@ -178,7 +181,7 @@ SEATS = "seats"
 GATE_OUT = (CARD_MD, VERDICT, TALLY)
 UNION_OUT = (*GATE_OUT, SEATS, PANEL, UNION)
 # The fields of a finding the hidden block carries to the next round.
-CARRIED = ("id", "file", "side", "line", "sev", "class", "problem")
+CARRIED = ("id", "file", "side", "line", "sev", "class", "problem", "raised_by")
 # A carried finding's problem, and the card line of one still open or closed, is cut to
 # this many characters: the open findings ride in every later review's body.
 CARRY_PROBLEM = 300
@@ -379,8 +382,9 @@ def short(value, limit):
 
 def carried_fields(finding):
     """The fields of a finding the hidden block carries, its problem cut to
-    CARRY_PROBLEM characters."""
-    keep = {k: finding.get(k) for k in CARRIED}
+    CARRY_PROBLEM characters; `raised_by` only where the finding has one (it rides in
+    every later review's body)."""
+    keep = {k: finding.get(k) for k in CARRIED if k != "raised_by" or k in finding}
     if isinstance(keep["problem"], str):
         keep["problem"] = short(keep["problem"], CARRY_PROBLEM)
     return keep
@@ -411,9 +415,9 @@ def commit_of(root, oid):
 
 
 def commenters(meta, inline):
-    """The logins of everyone who wrote on the PR: a review or a comment (pr_meta.json's
-    `author.login`) or an inline comment (review_comments.json's `user.login`), bots
-    among them; a finding's `raised_by` names one of them."""
+    """The logins of everyone who wrote on the PR, each by login_key: a review or a
+    comment (pr_meta.json's `author.login`) or an inline comment (review_comments.json's
+    `user.login`), bots among them; a finding's `raised_by` names one of them."""
     rows = [*(meta.get("reviews") or ()), *(meta.get("comments") or ())]
     logins = {(r.get("author") or {}).get("login") for r in rows if isinstance(r, dict)}
     if not isinstance(inline, list):
@@ -421,7 +425,14 @@ def commenters(meta, inline):
     logins |= {
         (c.get("user") or {}).get("login") for c in inline if isinstance(c, dict)
     }
-    return {x for x in logins if isinstance(x, str) and x}
+    return {login_key(x) for x in logins if isinstance(x, str) and x}
+
+
+def login_key(login):
+    """A GitHub login as GitHub compares logins, without regard to case: the one key
+    every login is compared by (a finding's `raised_by` here, a card's author in
+    _scope.own_cards)."""
+    return login.casefold()
 
 
 class Round:
@@ -576,7 +587,7 @@ def problems(finding, rnd):
     elif line is not None and not 1 <= line <= rnd.site(where, side):
         bad.append(f"line {line} is not a line of {where} at the {side}")
     raised_by = finding.get("raised_by")
-    if raised_by is not None and raised_by not in rnd.commenters:
+    if raised_by is not None and login_key(raised_by) not in rnd.commenters:
         bad.append(f"raised_by {raised_by!r} wrote no review or comment on the PR")
     if type(missed) is not bool:
         bad.append("missed is not true or false")
@@ -608,6 +619,12 @@ def card_problem(card, required):
 NO_EVIDENCE = ("N/A", "NOT RUN")
 # The commit an author names: a git object name, or `unstated` when they name none.
 SHA = re.compile(r"[0-9a-f]{7,40}")
+# The parts of a card's `validation`, each with exactly its fields, every one a line.
+VALIDATION_PARTS = {
+    "run": ("what", "where"),
+    "author": ("sha", "numbers", "where"),
+    "none": ("kind", "why"),
+}
 
 
 def validation_problem(v, required):
@@ -616,39 +633,34 @@ def validation_problem(v, required):
     this head, and the numbers the author reports at the commit they name -- or
     {"none": {"kind": "N/A" | "NOT RUN", "why"}}: N/A only where triage requires no
     runtime evidence, NOT RUN only where it does."""
-    if not isinstance(v, dict) or not v or set(v) - {"run", "author", "none"}:
+    if not isinstance(v, dict) or not v:
         return 'not an object of "run" and "author", or "none"'
+    keys = keys_problem(v, (), ("none",) if "none" in v else ("run", "author"))
+    if keys:
+        return keys + ' ("none" stands alone; else "run", "author" or both)'
+    for part, fields in VALIDATION_PARTS.items():
+        if part not in v:
+            continue
+        if not isinstance(v[part], dict):
+            return f'"{part}" is not an object'
+        keys = keys_problem(v[part], fields)
+        if keys:
+            return f'"{part}" {keys}'
+        bad = [k for k in fields if not text(v[part][k])]
+        if bad:
+            return f'"{part}" {bad[0]} is not one line'
     if "none" in v:
-        none = v["none"]
-        if len(v) != 1:
-            return '"none" stands alone: no run and no author\'s numbers beside it'
-        if not isinstance(none, dict) or none.get("kind") not in NO_EVIDENCE:
-            return f'"none" is not {{"kind": {" | ".join(NO_EVIDENCE)}, "why"}}'
-        if set(none) != {"kind", "why"} or not text(none["why"]):
-            return '"none" needs its "why", one line'
-        if (none["kind"] == "N/A") == required:
+        kind = v["none"]["kind"]
+        if kind not in NO_EVIDENCE:
+            return f'"none" kind {kind!r} is not {" or ".join(NO_EVIDENCE)}'
+        if (kind == "N/A") == required:
             return (
-                f"{none['kind']}, but triage says runtime evidence is "
+                f"{kind}, but triage says runtime evidence is "
                 f"{'required' if required else 'not required'} (validation.txt)"
             )
-        return ""
-    run, author = v.get("run"), v.get("author")
-    if "run" in v and not (
-        isinstance(run, dict)
-        and set(run) == {"what", "where"}
-        and all(map(text, run.values()))
-    ):
-        return '"run" is not {"what", "where"}, each one line'
-    if "author" in v and not (
-        isinstance(author, dict)
-        and set(author) == {"sha", "numbers", "where"}
-        and all(map(text, author.values()))
-    ):
-        return '"author" is not {"sha", "numbers", "where"}, each one line'
-    if "author" in v and not (
-        author["sha"] == "unstated" or SHA.fullmatch(author["sha"])
-    ):
-        return f'author\'s "sha" {author["sha"]!r} is no commit name nor "unstated"'
+    sha = v.get("author", {}).get("sha")
+    if sha is not None and not (sha == "unstated" or SHA.fullmatch(sha)):
+        return f'author\'s "sha" {sha!r} is no commit name nor "unstated"'
     return ""
 
 
@@ -779,10 +791,19 @@ def finding_line(finding):
     out += f" {code(finding['action'])}"
     if finding.get("missed"):
         out += " (old code, missed in an earlier round)"
-    if finding.get("raised_by"):
-        # A login in a code span: named, never an @-mention that notifies it.
-        out += f" (also raised by {code(finding['raised_by'])})"
-    return out + f" [{code(finding['id'])}]" + folded_lines(finding)
+    out += raised(finding) + f" [{code(finding['id'])}]"
+    # A reader's word on the Action (ballot `action_note`), under it, by seat.
+    for seat_name, note in finding.get("action_notes", ()):
+        out += f"\n  ↳ {seat_name} on the action: {code(note)}"
+    return out + folded_lines(finding)
+
+
+def raised(finding):
+    """` (also raised by <login>)` when the finding restates what that login already
+    said on the PR (`raised_by`): a login in a code span, never an @-mention that
+    notifies it. A carried one is as its block holds it, shown only when it is text."""
+    who = finding.get("raised_by")
+    return f" (also raised by {code(who)})" if text(who) else ""
 
 
 def anchor_of(finding):
@@ -800,6 +821,7 @@ def folded_lines(finding):
     return "".join(
         f"\n  ↳ also {code(f['id'])}"
         + (f" at {code(anchor_of(f))}" if anchor_of(f) != here else "")
+        + raised(f)
         for f in finding.get("folded", ())
     )
 
@@ -844,21 +866,33 @@ def coverage(facts):
     return f"Coverage: {facts['coverage']}" if facts.get("coverage") else None
 
 
-def verdict_of(rnd, card, findings, held, priors, notes, carry, rejected=()):
-    """The verdict as data: everything the card and the posted review show. `priors`
-    is (still open, [(closed, why)]) of the last round's open findings; `rejected` what
-    union rejected (unchecked)."""
+def validation_of(cards, panel):
+    """The card's Validation line: the finders' one state, in the first finder's words;
+    or, where their states differ (panel.json `differ`), each finder's line, named."""
+    differ = panel["differ"]["validation"]
+    if not differ:
+        return f"Validation: {code(validation_line(cards[0]['validation']))}"
+    said = [f"{code(line)} ({name})" for name, line in differ.items()]
+    return f"Validation: {'; '.join(said)}"
+
+
+def verdict_of(rnd, finders, findings, held, priors, notes, carry):
+    """The verdict as data: everything the card and the posted review show. `finders`
+    is (every finder's card, panel.json); `priors` (still open, [(closed, why)]) of the
+    last round's open findings. What union rejected leaves it unchecked (unchecked)."""
+    cards, panel = finders
     still, closed = priors
-    verdict, review = review_line(findings, held, still, rejected)
+    verdict, review = review_line(findings, held, still, unchecked(panel))
     return {
         "pr": rnd.meta.get("number"),
         "head": rnd.meta.get("headRefOid"),
         "verdict": verdict,
         "review": review,
-        "what": code(card["what"]),
+        # One sentence of what the PR does: the first finder's words (SKILL.md 7.6a).
+        "what": code(cards[0]["what"]),
         "coverage": coverage(rnd.facts),
         "scope": rnd.kept.get("line"),
-        "validation": f"Validation: {code(validation_line(card['validation']))}",
+        "validation": validation_of(cards, panel),
         "notes": list(notes),
         "findings": [dict(f, text=finding_line(f)) for f in findings],
         "still_open": [still_line(f) for f in still],
@@ -893,7 +927,8 @@ def still_line(prior):
     anchor = code(anchor_of(prior))
     sev = SEVERITY.get(prior.get("sev"), SEVERITY["warn"])
     problem = code(short(str(prior.get("problem")), CARRY_PROBLEM))
-    return f"{sev} {anchor} {problem} [{code(str(prior['id']))}]" + folded_lines(prior)
+    out = f"{sev} {anchor} {problem}{raised(prior)} [{code(str(prior['id']))}]"
+    return out + folded_lines(prior)
 
 
 STILL_OPEN = "**Still open from an earlier round:**"
@@ -954,67 +989,68 @@ def prior_item(prior):
     return dict(keep, sev=sev, missed=False, prior=True)
 
 
-def finder_dirs(finders, work):
-    """The finder directories as paths; PanelError unless there is one or more, each a
-    NAME and a directory directly in `work` (a finder is a run's: a directory elsewhere,
-    or a link out of the run, is none), no two the same directory or of the same name
-    (the Panel line names each)."""
-    dirs = [pathlib.Path(f) for f in finders]
-    names = [d.name for d in dirs]
-    if not dirs or not all(map(plain_name, names)):
-        raise PanelError(f"finder directory names {names!r} are not {NAME.pattern}")
-    run = pathlib.Path(work).resolve()
-    outside = [str(d) for d in dirs if d.resolve().parent != run]
-    if outside:
-        raise PanelError(f"finder directories {outside!r} are not directly in {work}")
-    where = {d.resolve() for d in dirs}
-    if len(set(names)) != len(names) or len(where) != len(dirs):
-        raise PanelError(f"a finder directory is named twice in {finders!r}")
+def finder_dirs(names, work):
+    """The run's directories of the finders `names`, in that order: one or more, each a
+    FINDERS name once, and a directory of the run itself, never a link. A finder is
+    named, never given as a path, so no other directory -- the head's tree, the merge
+    target, one outside the run -- can stand for one. PanelError otherwise."""
+    names = list(names)
+    bad = [n for n in names if n not in FINDERS]
+    if not names or bad:
+        raise PanelError(f"finder {bad or names!r} is not one of {', '.join(FINDERS)}")
+    if len(set(names)) != len(names):
+        raise PanelError(f"a finder is named twice in {names!r}")
+    dirs = [pathlib.Path(work) / n for n in names]
+    gone = [d.name for d in dirs if d.is_symlink() or not d.is_dir()]
+    if gone:
+        raise PanelError(f"no finder directory {', '.join(gone)} in the run")
     return dirs
 
 
-def finder_run(finder):
-    """The run a finder directory is fetch.sh's for (render.sh finder): its parent, a
-    run whose fetch finished, and the directory one the run made for a finder -- it
-    holds the steps.json the skeleton wrote there, which no other directory of a run
-    does. PanelError otherwise."""
-    finder = pathlib.Path(finder)
-    run = finder.resolve().parent
-    unfit = unfit_work("finder", run)
-    if unfit:
-        raise PanelError(unfit)
-    finder_dirs([finder], run)
-    steps = finder / STEPS
-    if not steps.is_file() or steps.is_symlink():
-        raise PanelError(f"{finder} holds no {STEPS}: fetch.sh made no finder there")
-    return run
+def seat_dir(work, name):
+    """The directory `seat` made for the seat `name` in the run: under SEATS, holding
+    the union and the list `seat` wrote into it. PanelError otherwise."""
+    if not plain_name(name):
+        raise PanelError(f"seat name {name!r} is not {NAME.pattern}")
+    d = pathlib.Path(work) / SEATS / name
+    for f in (d / UNION, d / ARTIFACTS):
+        if d.is_symlink() or not f.is_file() or f.is_symlink():
+            raise PanelError(f"no seat {name} in the run: `_panel.py seat` makes one")
+    return d
 
 
-def seat_run(seat_dir):
-    """The run a seat is `seat`'s for (render.sh refuter): a directory under the run's
-    SEATS, the run's fetch finished, holding the union and the list `seat` wrote into
-    it. PanelError otherwise."""
-    seat_dir = pathlib.Path(seat_dir)
-    run = seat_dir.resolve().parent.parent
-    if seat_dir.resolve().parent.name != SEATS or not plain_name(seat_dir.name):
-        raise PanelError(
-            f"not a seat: `_panel.py seat` makes one under <WORK>/{SEATS}/"
-        )
-    unfit = unfit_work("refuter", run)
-    if unfit:
-        raise PanelError(unfit)
-    for name in (UNION, ARTIFACTS):
-        f = seat_dir / name
-        if not f.is_file() or f.is_symlink():
-            raise PanelError(f"holds no {name}: `_panel.py seat` made no seat there")
-    return run
+def validation_state(v):
+    """What a checked `validation` says, apart from its words: a run read, the author's
+    numbers, both, or which state with no evidence."""
+    return tuple(sorted(v["none"]["kind"] if k == "none" else k for k in v))
+
+
+def differences(dirs, cards, steps_of, rnd):
+    """Where the finders' records of one fact disagree, by finder name: the state of the
+    Validation line ({name: its line}, when the states differ), and each backbone file's
+    Step 4 status ({path: {name: status}}, the paths they differ on). Each is a fact of
+    the run, not of one finder: the card shows every finder's when they differ, never
+    the first one's alone."""
+    names = [d.name for d in dirs]
+    states = {validation_state(c["validation"]) for c in cards}
+    validation = (
+        {n: validation_line(c["validation"]) for n, c in zip(names, cards)}
+        if len(states) > 1
+        else {}
+    )
+    core = {}
+    for path in rnd.backbone:
+        said = {n: s["core_files"][path]["status"] for n, s in zip(names, steps_of)}
+        if len(set(said.values())) > 1:
+            core[path] = said
+    return {"validation": validation, "core_files": core}
 
 
 def collect(work, dirs, rnd):
-    """(union rows, panel.json, the first finder's card) as `union` makes them from the
+    """(union rows, panel.json, every finder's card) as `union` makes them from the
     finder directories: the one computation `union` writes and `gate` checks what it
     reads against. PanelError naming every finder it drops."""
-    dropped, rejected, rows, cards, filed = [], {}, [], [], {}
+    dropped, rejected, rows, cards, steps_of, filed = [], {}, [], [], [], {}
     for k, finder in enumerate(dirs, 1):
         try:
             card, steps, found, bad = take_finder(work, finder, k, rnd)
@@ -1022,6 +1058,7 @@ def collect(work, dirs, rnd):
             dropped.append(f"finder {finder.name} dropped: {exc}")
             continue
         cards.append(card)
+        steps_of.append(steps)
         rows += found
         if bad:
             rejected[finder.name] = bad
@@ -1037,17 +1074,29 @@ def collect(work, dirs, rnd):
         raise PanelError("; ".join(dropped))
     rows += [prior_item(f) for f in rnd.prior.values()]
     distinct(rows, UNION)
-    panel = {"finders": list(map(str, dirs)), "rejected": rejected, "filed": filed}
-    return rows, panel, cards[0]
+    panel = {
+        "finders": [d.name for d in dirs],
+        "rejected": rejected,
+        "filed": filed,
+        "differ": differences(dirs, cards, steps_of, rnd),
+    }
+    return rows, panel, cards
 
 
-def union(work, finders):
-    """Every finder's findings, with ids: union.jsonl, and panel.json, the finder
-    directories and what union rejected; nothing when it drops a finder."""
+def present_finders(work):
+    """The FINDERS whose directory the run holds: `union`'s finders when none is named."""
+    return [n for n in FINDERS if (pathlib.Path(work) / n).is_dir()]
+
+
+def union(work, finders=None):
+    """Every finder's findings, with ids: union.jsonl, and panel.json, the finders (by
+    name: every one the run holds, or those named) and what union rejected; nothing
+    when it drops a finder."""
     work = pathlib.Path(work)
     clear(work, UNION_OUT)
     try:
-        dirs, rnd = finder_dirs(finders, work), Round(work)
+        names = present_finders(work) if finders is None else finders
+        dirs, rnd = finder_dirs(names, work), Round(work)
         rows, panel, _ = collect(work, dirs, rnd)
     except PanelError as exc:
         print(f"PANEL NOT RUN: {exc}")
@@ -1063,10 +1112,10 @@ def union(work, finders):
     return 0
 
 
-def check(work, finder):
-    """A finder's own self-check before it stops: what `union <work>` would say of this
-    one finder directory, through the code union runs; writes nothing. 0 when union
-    would take it with nothing rejected. The run's facts are read apart from the
+def check(work, name):
+    """A finder's own self-check before it stops: what `union <work>` would say of the
+    finder `name` (a FINDERS name), through the code union runs; writes nothing. 0 when
+    union would take it with nothing rejected. The run's facts are read apart from the
     finder's files: facts union cannot read are the run's to fix, not the finder's, and
     are said so."""
     work = pathlib.Path(work)
@@ -1075,18 +1124,32 @@ def check(work, finder):
     except PanelError as exc:
         print(f"CHECK NOT RUN: the run's facts in {work} (not this finder's): {exc}")
         return 1
-    finder = pathlib.Path(finder)
     try:
-        (finder,) = finder_dirs([finder], work)
+        (finder,) = finder_dirs([name], work)
         _, _, _, rejected = take_finder(work, finder, 1, rnd)
     except PanelError as exc:
-        print(f"CHECK FAILED: finder {finder.name} dropped: {exc}")
+        print(f"CHECK FAILED: finder {name} dropped: {exc}")
         return 1
     for bad in rejected:
         where = f"line {bad['line']}" if "line" in bad else f"rule {bad['rule']}"
-        print(f"finder {finder.name}: {where} rejected: {'; '.join(bad['why'])}")
-    print(f"check: finder {finder.name}: {len(rejected)} rejected")
+        print(f"finder {name}: {where} rejected: {'; '.join(bad['why'])}")
+    print(f"check: finder {name}: {len(rejected)} rejected")
     return 1 if rejected else 0
+
+
+def check_ballot(work, name):
+    """A reader's own self-check before it stops: what the gate would make of the
+    ballot in the seat `name`, through the code the gate runs; writes nothing. 0 when
+    the ballot votes on every finding of the seat's union, each row a vote."""
+    d = seat_dir(work, name)
+    ids = {r["id"] for _, r in jsonl(d / UNION) if isinstance(r, dict) and "id" in r}
+    votes, void = ballot(d / BALLOT, ids)
+    if ids and not votes and not void:
+        void = [f"{name}: no {BALLOT} voting on {len(ids)} finding(s)"]
+    for line in void:
+        print(f"ballot {line}")
+    print(f"check-ballot: seat {name}: {len(void)} problem(s)")
+    return 1 if void else 0
 
 
 def seat_facts(work):
@@ -1165,7 +1228,10 @@ def ballot(path, ids):
     return ({} if void else rows), void
 
 
-BALLOT_KEYS = (("id", "vote", "why"), ("sev", "sev_why", "duplicate_of"))
+BALLOT_KEYS = (
+    ("id", "vote", "why"),
+    ("sev", "sev_why", "duplicate_of", "action_note"),
+)
 
 
 def ballot_problem(row, ids):
@@ -1186,6 +1252,8 @@ def ballot_problem(row, ids):
         return f"sev {sev!r} is not a severity"
     if row.get("sev_why") is not None and not text(row["sev_why"]):
         return "sev_why is not one line of text"
+    if row.get("action_note") is not None and not text(row["action_note"]):
+        return "action_note is not one line of text"
     if dup is not None and (not isinstance(dup, str) or dup not in ids):
         return f"duplicate_of {dup!r} is not another finding"
     return ""
@@ -1316,8 +1384,9 @@ def cap_nits(posted):
     return kept, cut
 
 
-def panel_notes(panel, rnd, rows, voted, sat, quorum, cut, still):
-    """The card's Panel line, and the round-cap line when it applies."""
+def panel_notes(panel, rnd, rows, sat, quorum, cut, still):
+    """The card's Panel line, the finders' differing Step 4 statuses, and the round-cap
+    line when it applies. Every seat voted (the gate takes no card from fewer)."""
     said = collections.Counter(out for _, out, _ in rows)
     new = [f for f, _, _ in rows if not f.get("prior")]
     line = f"Panel: {len(panel['finders'])} finder(s)"
@@ -1328,9 +1397,10 @@ def panel_notes(panel, rnd, rows, voted, sat, quorum, cut, still):
     bad = unchecked(panel)
     # Finder names are NAME's (union checks them), lines numbers, rules ids.
     line += f", {len(bad)} rejected, unchecked ({', '.join(bad)})" if bad else ""
-    line += f"; {len(voted)} of {len(sat)} verifier seat(s) voted"
-    line += f" ({', '.join(voted) or 'none'}), {quorum} needed"
-    if len(voted) == 1:
+    line += (
+        f"; {len(sat)} verifier seat(s) ({', '.join(sat) or 'none'}), {quorum} needed"
+    )
+    if len(sat) == 1:
         line += " (one reader: no severity was checked by a second)"
     line += (
         f"; {len(new)} found, {said['posted']} posted, {said['killed']} killed, "
@@ -1347,14 +1417,18 @@ def panel_notes(panel, rnd, rows, voted, sat, quorum, cut, still):
     ):
         line += f", {said[outcome]} {words}" if said[outcome] else ""
     if cut:
-        line += f", {len(cut)} Nit(s) over the cap of {MAX_NITS} not shown"
-        line += f" ({hidden} folded into them)" if hidden else ""
+        ids = ", ".join(code(f["id"]) for f in cut)
+        line += f", {len(cut)} Nit(s) over the cap of {MAX_NITS} not shown ({ids}"
+        line += f"; {hidden} folded into them)" if hidden else ")"
     if len(rows) > len(new):
         line += (
             f"; {len(rows) - len(new)} open from the last round: {said['open']} still "
             f"open, {said['closed']} closed, {said['undecided']} undecided (kept open)"
         )
     notes = [line]
+    for path, said_by in panel["differ"]["core_files"].items():
+        each = ", ".join(f"{status} ({name})" for name, status in said_by.items())
+        notes.append(f"Finders differ on Step 4 for {code(path)}: {each}.")
     if rnd.number >= ROUND_CAP and any(f.get("sev") in IMPORTANT for f in still):
         notes.append(
             f"Round {rnd.number}: an Important finding is still open after "
@@ -1460,8 +1534,8 @@ def vote(work):
     except (ValueError, KeyError, TypeError) as exc:
         raise PanelError(f"{PANEL} names no finder directories: {exc}") from exc
     if not (isinstance(finders, list) and all(isinstance(f, str) for f in finders)):
-        raise PanelError(f"{PANEL}: finders is not a list of directories")
-    found, panel, card = collect(work, finder_dirs(finders, work), rnd)
+        raise PanelError(f"{PANEL}: finders is not a list of finder names")
+    found, panel, cards = collect(work, finder_dirs(finders, work), rnd)
     made = jsonl_bytes(found)
     sat = seats(work)
     if said != json_bytes(panel):
@@ -1474,6 +1548,13 @@ def vote(work):
     for name in sat:
         votes[name], bad = ballot(work / SEATS / name / BALLOT, ids)
         void += bad
+        if ids and not votes[name] and not bad:
+            void.append(f"{name}: no {BALLOT} voting on {len(ids)} finding(s)")
+    if void:
+        # A seat the run launched whose ballot is missing or void is the operator's to
+        # mend (that reader runs again, `check-ballot` first): no card is made from the
+        # seats that remain, whose verdict would stand in for a panel that never sat.
+        raise PanelError("BALLOT NOT TAKEN: " + "; ".join(void))
     quorum = len(sat) // 2 + 1
     rows, shown_as = decide(found, votes, quorum)
     # Every fold -- a duplicate into a posted finding, a repeat into one still open --
@@ -1482,28 +1563,36 @@ def vote(work):
     for f, _, _ in rows:
         if shown_as[f["id"]] != f["id"]:
             folded[shown_as[f["id"]]].append(
-                {"id": f["id"], "file": f["file"], "line": f.get("line")}
+                {k: f.get(k) for k in ("id", "file", "line", "raised_by")}
             )
+    # What each reader said of a finding's Action, by seat (ballot `action_note`).
+    on_action = {
+        fid: [
+            (name, votes[name][fid]["action_note"])
+            for name in sat
+            if votes[name][fid].get("action_note")
+        ]
+        for fid in ids
+    }
 
-    def with_folds(f):
-        return dict(f, folded=folded[f["id"]]) if folded[f["id"]] else f
+    def shown(f):
+        out = dict(f, folded=folded[f["id"]]) if folded[f["id"]] else dict(f)
+        if on_action.get(f["id"]):
+            out["action_notes"] = on_action[f["id"]]
+        return out
 
-    candidates = [with_folds(f) for f, out, _ in rows if out == "posted"]
+    candidates = [shown(f) for f, out, _ in rows if out == "posted"]
     posted, cut = cap_nits(candidates)
     held = [f for f, out, _ in rows if out == "held"]
     decided = [
         {"id": f["id"], "outcome": o, "shown_as": shown_as[f["id"]], "votes": c}
         for f, o, c in rows
     ]
-    write_json(
-        work / TALLY,
-        {"seats": list(sat), "quorum": quorum, "void": void, "decided": decided},
-    )
-    voted = [name for name in sat if votes.get(name)]
+    write_json(work / TALLY, {"seats": list(sat), "quorum": quorum, "decided": decided})
     still, closed = priors_after(rnd, rows)
-    still = by_severity(with_folds(f) for f in still)
+    still = by_severity(shown(f) for f in still)
     closed = by_severity(closed, of=lambda c: c[0])
-    notes = panel_notes(panel, rnd, rows, voted, sat, quorum, cut, still)
+    notes = panel_notes(panel, rnd, rows, sat, quorum, cut, still)
     notes += filed_off_card(panel, rows, shown_as, {f["id"] for f in posted + still})
     carry = {
         "v": 1,
@@ -1512,16 +1601,14 @@ def vote(work):
         "round": rnd.number,
         "open": [carried_fields(f) for f in posted + still],
     }
-    v = verdict_of(
-        rnd, card, posted, held, (still, closed), notes, carry, unchecked(panel)
-    )
+    v = verdict_of(rnd, (cards, panel), posted, held, (still, closed), notes, carry)
     body = render_card(v)
     if len(body) > BODY_CAP:
         raise PanelError(
             f"REVIEW BODY OVER BUDGET: card.md would be {len(body)} characters, over "
             f"{BODY_CAP} of a review body; nothing is cut"
         )
-    if found and not voted:
+    if found and not sat:
         # Nothing is posted either way; red says the vote never happened, so the run
         # reports it instead of publishing a card that verified nothing.
         raise PanelError(
@@ -1577,40 +1664,86 @@ def unfit_work(step, work):
     the cwd); every step but the skeleton fetch.sh itself writes mid-fetch reads the
     run's facts, so its fetch must have finished."""
     if not is_work(work):
-        return f"<work> {work!r} is not a run fetch.sh made (no {RUN_MARK} in it)"
-    if step != "skeleton" and not is_fetched(work):
+        return f"<work> {str(work)!r} is not a run fetch.sh made (no {RUN_MARK} in it)"
+    if step not in FETCH_STEPS and not is_fetched(work):
         return (
-            f"<work> {work!r} is a run whose fetch did not finish (no {ARTIFACTS}): "
-            "fetch again into a new, empty directory"
+            f"<work> {str(work)!r} is a run whose fetch did not finish (no "
+            f"{ARTIFACTS}): fetch again into a new, empty directory"
         )
     return ""
 
 
+# The steps fetch.sh itself runs before its fetch has finished: the finders' skeletons,
+# and last, the list of facts that marks it finished.
+FETCH_STEPS = ("skeleton", "artifacts")
+
+
+def make_finders(work):
+    """fetch.sh: every FINDERS directory, each with the skeleton's steps.json -- written
+    once, never over a finder's own (PanelError when one is there)."""
+    work = pathlib.Path(work)
+    body = skeleton(Round(work))
+    for name in FINDERS:
+        path = work / name / STEPS
+        if os.path.lexists(path):
+            raise PanelError(
+                f"{name}/{STEPS} exists: a finder's steps.json is written once"
+            )
+        path.parent.mkdir(exist_ok=True)
+        write_json(path, body)
+
+
+def facts_of(work):
+    """Every file fetch.sh wrote into the run, as ARTIFACTS lists them: each regular
+    file under `work`, by its path there, but the run's mark, the finders' and the
+    seats' directories and the two trees (a finder's file is no fact; the trees are
+    linked, never listed), and a write's `.part`. What fetch wrote is what is listed,
+    with no hand-kept list to fall behind it."""
+    work = pathlib.Path(work)
+    skip = {RUN_MARK, ARTIFACTS, SEATS, *FINDERS, *SEAT_TREES}
+    out = []
+    for path in sorted(work.rglob("*")):
+        rel = path.relative_to(work)
+        if rel.parts[0] in skip or any(p.startswith(".") for p in rel.parts):
+            continue
+        if path.is_file() and not path.is_symlink():
+            out.append(rel.as_posix())
+    return out
+
+
+def write_facts(work):
+    """fetch.sh's last act: ARTIFACTS, whole (write_whole), naming facts_of(work); a
+    run holding it is a fetch that finished (is_fetched)."""
+    listed = f"artifacts: {' '.join(facts_of(work))}\n"
+    write_whole(pathlib.Path(work) / ARTIFACTS, listed.encode("utf-8"))
+    return listed
+
+
 def main(argv):
-    """union <work> <finder-dir>... | seat <work> <name>
-    | gate <work> | skeleton <work> <finder-dir> | check <work> <finder-dir>."""
+    """skeleton <work> | artifacts <work> (fetch.sh's own)
+    | check <work> <finder> | union <work> [finder...] | seat <work> <seat>
+    | check-ballot <work> <seat> | gate <work>.
+    A finder is one of FINDERS by name, a seat by the name `seat` gave it."""
     unfit = unfit_work(argv[0], argv[1]) if len(argv) >= 2 else ""
     if unfit:
         print(f"{argv[0]} failed: {unfit}", file=sys.stderr)
         return 1
     try:
+        if len(argv) == 2 and argv[0] == "skeleton":
+            make_finders(argv[1])
+            return 0
+        if len(argv) == 2 and argv[0] == "artifacts":
+            print(write_facts(argv[1]), end="")
+            return 0
         if len(argv) == 3 and argv[0] == "check":
             return check(argv[1], argv[2])
-        if len(argv) == 3 and argv[0] == "skeleton":
-            finder_dirs([argv[2]], argv[1])
-            path = pathlib.Path(argv[2]) / STEPS
-            if path.exists() or path.is_symlink():
-                # fetch.sh writes it once; a finder's filled one is never remade.
-                raise PanelError(
-                    f"{path} exists: a finder's steps.json is written once"
-                )
-            write_json(path, skeleton(Round(argv[1])))
-            return 0
         if len(argv) >= 2 and argv[0] == "union":
-            return union(argv[1], argv[2:])
+            return union(argv[1], argv[2:] or None)
         if len(argv) == 3 and argv[0] == "seat":
             print(seat(argv[1], argv[2]))
             return 0
+        if len(argv) == 3 and argv[0] == "check-ballot":
+            return check_ballot(argv[1], argv[2])
         if len(argv) >= 2 and argv[0] == "gate":
             return gate(argv[1], argv[2:])
     except (PanelError, OSError) as exc:

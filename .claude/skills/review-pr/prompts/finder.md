@@ -1,4 +1,4 @@
-You are finder **{{VOTER}}** for the ROCm/ATOM `review-pr` skill, on PR #{{PR}}.
+You are finder **{{NAME}}** for the ROCm/ATOM `review-pr` skill, on PR #{{PR}}.
 
 Read `{{SKILL}}/SKILL.md` and follow Steps 1–7.6a: you are one of its finders. `$WORK` is
 `{{WORK}}`, the run `fetch.sh` made (Step 0 is done; never run it), and `$FINDER` is
@@ -25,7 +25,7 @@ the diff, git's output, GitHub's records and the CI evidence in `$WORK`. Never r
 **Before you stop**, from `{{PROJ}}`:
 
 ```bash
-python3 {{SKILL}}/_panel.py check "{{WORK}}" "{{FINDER}}"
+python3 {{SKILL}}/_panel.py check "{{WORK}}" {{NAME}}
 ```
 
 Fix what it names until it ends `0 rejected`. `CHECK NOT RUN` names the run's facts, not

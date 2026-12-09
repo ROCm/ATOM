@@ -265,26 +265,13 @@ else
   echo "MERGE TARGET: unavailable -- use git show $BASE_SHA:<path>" \
     | tee "$WORK/merge_target.txt"
 fi
-# Each finder's directory, with steps.json holding every key and entry union asks for,
-# empty (_panel.skeleton, which never remakes one; SKILL.md Step 0, two finders).
-for finder in finder-a finder-b; do
-  mkdir -p "$WORK/$finder"
-  python3 "$SKILLS_ROOT/review-pr/_panel.py" skeleton "$WORK" "$WORK/$finder"
-done
+# Every finder's directory (_panel.FINDERS), each with steps.json holding every key and
+# entry union asks for, empty (_panel.make_finders, which never remakes one).
+python3 "$SKILLS_ROOT/review-pr/_panel.py" skeleton "$WORK"
 
 echo
 echo "WORK=$WORK"
-# The run's facts, every file this fetch wrote and nothing else (a finder's steps.json is
-# the finder's to fill, no fact): naming a file that was not written sends the reviewer
-# looking for it. Written last and whole -- beside it, then renamed over it -- so a run
-# holding artifacts.txt is a fetch that finished (_panel.is_fetched).
-echo "artifacts: pr.diff pr_meta.json reviews.jsonl review_comments.json \
-comments.txt how_to_confirm.txt scope.json prior.jsonl base_head.txt rules.txt rules.json rules_expanded.txt \
-applies.txt applies.json symbols.txt merge_target.txt validation_requirement.json validation.txt\
-$([ -f "$WORK/ci/runs.json" ] && printf ' ci/runs.json')\
-$([ -f "$WORK/ci/check_runs.json" ] && printf ' ci/check_runs.json')\
-$(for f in "$WORK"/ci/failed-*.log; do [ -e "$f" ] && printf ' ci/%s' "${f##*/}"; done)\
-$([ -s "$WORK/range_diff.txt" ] && printf ' range_diff.txt')\
-$([ -s "$WORK/pr_issue.json" ] && printf ' pr_issue.json')" > "$WORK/.artifacts.txt.part"
-mv -f -- "$WORK/.artifacts.txt.part" "$WORK/artifacts.txt"
-cat -- "$WORK/artifacts.txt"
+# Last: artifacts.txt, the run's facts -- every file this fetch wrote, listed from what
+# is there, not by hand (_panel.facts_of) -- written whole, so a run holding it is a
+# fetch that finished (_panel.is_fetched).
+python3 "$SKILLS_ROOT/review-pr/_panel.py" artifacts "$WORK"

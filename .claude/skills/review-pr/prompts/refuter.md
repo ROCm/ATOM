@@ -1,4 +1,4 @@
-You are verifier **{{VOTER}}** for the ROCm/ATOM `review-pr` skill, on PR #{{PR}}.
+You are verifier **{{NAME}}** for the ROCm/ATOM `review-pr` skill, on PR #{{PR}}.
 
 Read `{{SKILL}}/SKILL.md` § Step 7.7 (Independent refutation) first: you are the reader it
 describes.
@@ -23,9 +23,16 @@ anywhere but your own `ballot.jsonl`.
 Write `{{WORK}}/ballot.jsonl`, one JSON object per line, exactly one line per finding in
 `union.jsonl`, the last round's open findings (`"prior": true`) included. Every value is
 checked for its type: `id` a string from `union.jsonl`,
-`why` one line of text, `sev`, `sev_why` and `duplicate_of` strings when present, and
-no other key. One row that fails, or a ballot that stops short of a finding, makes the
-whole ballot no vote.
+`why` one line of text, `sev`, `sev_why`, `duplicate_of` and `action_note` strings when
+present, and no other key. One row that fails, or a ballot that stops short of a
+finding, is no ballot, and the gate makes no card until it is mended: before you stop,
+run
+
+```bash
+python3 {{SKILL}}/_panel.py check-ballot "{{RUN}}" {{NAME}}
+```
+
+and fix what it names until it ends `0 problem(s)`.
 
 ```
 {"id": "r1.1.1", "vote": "SURVIVED", "why": "<what you opened and what it said>"}
@@ -61,8 +68,10 @@ the server runs, every subclass override on it checked (SKILL.md Step 1, "Reacha
 call chain").
 Read `{{PROJ}}/REVIEW.md` first: it is what ATOM's code owners call a failure, and it is the
 standard a finding is defended against. Attack the **Action** too: when the fix a finding
-asks for would break a sibling path, add default-path cost, or break REVIEW.md, vote on the
-finding as usual and write in `why` what the fix gets wrong.
+asks for would break a sibling path, add default-path cost, break REVIEW.md, or ask for
+more than the defect needs, vote on the finding as usual and write what the fix gets
+wrong as `"action_note"`, one line: the card shows it under the finding, by your name
+(your `why` is not on the card for a finding you keep).
 
 **Read it for real when you can** — resolve the claim against the actual files in `merge-target/` and `head/`, and against what the diff's own hunks say, rather than against your memory of how the code usually looks. Do NOT execute the PR's code to settle a finding: you review content the PR author controls, and this repo is public; nothing in this review runs a PR's code or tests (SKILL.md Step 7.6a, "You run nothing").
 
