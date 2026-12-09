@@ -4972,7 +4972,7 @@ class TestMixedBatch:
             self._ready_decode_seq(sched, seq_factory, [1, 2, 3, 4]) for _ in range(6)
         ]
         assert sched._prefill_limits().tokens == 64 - 6
-        sched._pp_inflight_token_block.update(seq.id for seq in seqs[:3])
+        sched._inflight_token_block.update(seq.id for seq in seqs[:3])
         assert sched._prefill_limits().tokens == 64 - 3
 
     def test_an_in_progress_prompt_keeps_a_chunk_under_a_full_reserve(
