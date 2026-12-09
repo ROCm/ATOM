@@ -81,7 +81,7 @@ pub(super) fn inject_prefill(body: &mut Value, transfer_id: &str) -> Result<(), 
 /// request's KV per transfer ID, so a request is one prompt (a string, a
 /// token-ID list, or a one-element list of either) and one completion. Prompt
 /// embeds are not served.
-pub(super) fn require_one_completion(body: &Value) -> Result<(), AdapterError> {
+pub(super) fn require_moriio_servable_request(body: &Value) -> Result<(), AdapterError> {
     if body.get("prompt_embeds").is_some_and(|v| !v.is_null()) {
         return Err(AdapterError::UnsupportedRequest(
             "vLLM MoRI-IO P/D does not serve prompt_embeds".into(),
@@ -194,7 +194,7 @@ mod tests {
             json!({"messages": [], "n": 1}),
             json!({"prompt": "x", "prompt_embeds": null}),
         ] {
-            assert!(require_one_completion(&body).is_ok(), "{body}");
+            assert!(require_moriio_servable_request(&body).is_ok(), "{body}");
         }
         for body in [
             json!({"prompt": ["a", "b"]}),
@@ -204,7 +204,7 @@ mod tests {
         ] {
             assert!(
                 matches!(
-                    require_one_completion(&body),
+                    require_moriio_servable_request(&body),
                     Err(AdapterError::UnsupportedRequest(_))
                 ),
                 "{body}"
@@ -220,7 +220,7 @@ mod tests {
             json!({"prompt": [], "prompt_embeds": ["AAAA"]}),
         ] {
             assert_eq!(
-                require_one_completion(&body),
+                require_moriio_servable_request(&body),
                 Err(AdapterError::UnsupportedRequest(
                     "vLLM MoRI-IO P/D does not serve prompt_embeds".into()
                 )),

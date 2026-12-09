@@ -8,7 +8,7 @@ use uuid::Uuid;
 use super::super::types::AdapterError;
 use super::{
     prefill_kv,
-    vllm::{inject_prefill, require_one_completion},
+    vllm::{inject_prefill, require_moriio_servable_request},
     BackendAdapter, PairCtx, PdFlow, PdProfile,
 };
 use crate::core::Worker;
@@ -104,7 +104,7 @@ impl BackendAdapter for VllmMoriioAdapter {
     }
 
     fn inject_prefill_fields(&self, body: &mut Value, ctx: &PairCtx) -> Result<(), AdapterError> {
-        require_one_completion(body)?;
+        require_moriio_servable_request(body)?;
         inject_prefill(body, &downcast(ctx)?.transfer_id)?;
         // inject_prefill forces the length-capped finish the producer needs to
         // return transferable blocks (FINISHED_LENGTH_CAPPED).

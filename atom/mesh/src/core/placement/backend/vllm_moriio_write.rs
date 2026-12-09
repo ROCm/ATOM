@@ -9,7 +9,7 @@ use uuid::Uuid;
 
 use super::super::types::AdapterError;
 use super::{
-    vllm::{inject_prefill, require_one_completion},
+    vllm::{inject_prefill, require_moriio_servable_request},
     BackendAdapter, PairCtx, PdFlow, PdProfile,
 };
 use crate::config::VllmMoriioPeer;
@@ -98,7 +98,7 @@ impl BackendAdapter for VllmMoriioWriteAdapter {
     }
 
     fn inject_prefill_fields(&self, body: &mut Value, ctx: &PairCtx) -> Result<(), AdapterError> {
-        require_one_completion(body)?;
+        require_moriio_servable_request(body)?;
         let ctx = pair(ctx)?;
         inject_prefill(body, &ctx.transfer_id)?;
         body["request_id"] = ctx.transfer_id.clone().into();
@@ -193,6 +193,32 @@ mod tests {
         adapter.inject_prefill_fields(&mut bare, &ctx).unwrap();
         assert_eq!(bare["min_tokens"], 1);
         assert_eq!(bare["ignore_eos"], true);
+    }
+
+    /// WRITE refuses what its connector cannot serve before the prefill leg goes
+    /// out: several completions, several prompts, or prompt embeds.
+    #[test]
+    fn write_refuses_requests_moriio_cannot_serve() {
+        let ctx: PairCtx = Box::new(WritePair {
+            transfer_id: "tx-test".into(),
+            prefill: peer("http://p:8000", "p", 6300, 1),
+            decode: peer("http://d:8000", "d", 6400, 1),
+        });
+        let adapter = VllmMoriioWriteAdapter::new(Vec::new());
+        for mut body in [
+            json!({"prompt": "x", "n": 2}),
+            json!({"prompt": "x", "best_of": 2}),
+            json!({"prompt": ["a", "b"]}),
+            json!({"prompt": "x", "prompt_embeds": "AAAA"}),
+        ] {
+            assert!(
+                matches!(
+                    adapter.inject_prefill_fields(&mut body, &ctx),
+                    Err(AdapterError::UnsupportedRequest(_))
+                ),
+                "{body}"
+            );
+        }
     }
 
     #[test]
