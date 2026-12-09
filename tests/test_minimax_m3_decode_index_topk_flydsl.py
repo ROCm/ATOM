@@ -217,7 +217,9 @@ def _fake_plan_records(monkeypatch, made):
         made.append((batch, blocks))
         return torch.empty(1, 132, dtype=torch.int32)
 
-    monkeypatch.setattr(sys.modules[AITER_OP], "index_topk_decode_score_plan", plan)
+    monkeypatch.setattr(
+        sys.modules[AITER_OP], "index_topk_decode_score_plan", plan, raising=False
+    )
 
 
 def test_shared_plan_first_layer_writes(monkeypatch):
