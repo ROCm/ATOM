@@ -19,8 +19,14 @@ keys from its own offset, so the node's builders take disjoint shares first
 (an entry under construction is waited for on its file lock). No collective:
 under DP attention the ranks reach the indexer's creation at different steps.
 
-A key the preloader does not hold (another plan, a failed build, no verdict)
-is built where the indexer is created, as without it.
+A key the preloader does not hold (another plan, a failed build, no verdict,
+a build past ``BUILD_TIMEOUT_S``) is built where the indexer is created, as
+without it.
+
+Needs aiter's FlyDSL AOT cache (``aiter.ops.flydsl.aot_cache``, aiter #8356)
+and its bound-launcher preload (``aot_launch``, aiter #8451), both in aiter
+since 2026-11-23: an aiter without them builds every key at the creation
+(``indexer_dispatch._start_preloader`` / ``_spawn_build`` log the miss).
 """
 
 from __future__ import annotations
@@ -30,6 +36,7 @@ import hashlib
 import logging
 import os
 import pickle
+import subprocess
 import threading
 import time
 from pathlib import Path
@@ -50,6 +57,12 @@ KINDS = ("indexer", "reindex", "full")
 BUILD_ORDER = ("indexer", "full", "reindex")
 # how long a child waits for another's gate verdict of an entry it found
 _VERDICT_WAIT_S = 120.0
+# a rank's build processes' budget, from the preloader's start: past it they
+# are killed, and the creating rank stops waiting for them (and for the load
+# after them, ``_LOAD_GRACE_S`` more): the keys they did not leave are built
+# where the indexer is created.
+BUILD_TIMEOUT_S = 1800.0
+_LOAD_GRACE_S = 300.0
 
 
 @dataclasses.dataclass(frozen=True)
@@ -157,12 +170,30 @@ def _cache():
         return _CACHE
 
 
+_SOURCES = None
+
+
+def _sources_digest() -> str:
+    """The contents of every ``atom/mono`` source (the cache's declared
+    sources, ``_cache``), hashed once a process: a verdict is kept under the
+    sources it was made from."""
+    global _SOURCES
+    with _CACHE_LOCK:
+        if _SOURCES is None:
+            mono = Path(__file__).resolve().parents[3] / "mono"
+            h = hashlib.sha256()
+            for p in sorted(mono.rglob("*.py")):
+                h.update(str(p.relative_to(mono)).encode())
+                h.update(p.read_bytes())
+            _SOURCES = h.hexdigest()
+        return _SOURCES
+
+
 def _verdict_path(key) -> Path:
     """Where ``key``'s gate verdict is kept: next to its entries, under the
     sources' digest as they are."""
-    cache = _cache()
     name = hashlib.sha256(repr(key).encode()).hexdigest()[:32]
-    return cache.directory() / "gate" / f"{name}-{cache._sources()[:16]}.pkl"
+    return _cache().directory() / "gate" / f"{name}-{_sources_digest()[:16]}.pkl"
 
 
 def launcher_for(key: build.IndexerBuild, device: int):
@@ -186,7 +217,6 @@ def _spawn_build(keys, device: int):
     ``COMPILE_ONLY``, on CPU placeholders), or raises where it cannot start.
     It exits 0 once every key has both, 3 where it would file them under
     another fingerprint."""
-    import subprocess
     import sys
     import tempfile
 
@@ -233,6 +263,16 @@ def _write_verdict(path: Path, verdict) -> None:
     os.replace(tmp, path)
 
 
+def _compiled_here(exe) -> bool:
+    """Whether ``exe`` (a FlyDSL ``JitFunction``) compiled in this process:
+    its ``_last_compiled`` (FlyDSL ``compiler/jit_function.py``). A FlyDSL
+    without it fails the key (built at the indexer's creation) rather than
+    leaving every key to the verdict wait."""
+    if not hasattr(exe, "_last_compiled"):
+        raise RuntimeError("FlyDSL JitFunction has no _last_compiled")
+    return exe._last_compiled is not None
+
+
 def _build_one(key, device, args) -> None:
     """``key``'s entry built (or found) and its verdict kept: by the child
     that compiled the entry, else waited for, else read here."""
@@ -250,7 +290,7 @@ def _build_one(key, device, args) -> None:
     _cache().launch((dataclasses.astuple(key), device), make, *args)
     # compiled here: the gate reads this compile's code objects; else the
     # entry was another builder's, whose verdict follows it
-    if made and getattr(made[-1], "_last_compiled", None) is not None:
+    if made and _compiled_here(made[-1]):
         _write_verdict(path, _gate(made[-1]))
         return
     deadline = time.monotonic() + _VERDICT_WAIT_S
@@ -317,6 +357,9 @@ class Preloader:
         self.verdicts = {}
         self._done = threading.Event()
         self._started = None
+        # past the wait's budget: every key is left to StepKernels from then
+        # on, whatever the thread still loads
+        self._late = False
 
     def start(self) -> Preloader:
         if not self.keys:
@@ -349,8 +392,20 @@ class Preloader:
                     children.append(_spawn_build(keys, self.device))
                 except Exception:
                     logger.exception("%s: no AOT build process", self.what)
+            deadline = self._started + BUILD_TIMEOUT_S
             for child in children:
-                code = child.wait()
+                try:
+                    code = child.wait(timeout=max(0.0, deadline - time.monotonic()))
+                except subprocess.TimeoutExpired:
+                    child.kill()
+                    child.wait()
+                    logger.warning(
+                        "%s: AOT build process killed after %.0f s; its keys "
+                        "are built where the indexer is created",
+                        self.what,
+                        BUILD_TIMEOUT_S,
+                    )
+                    continue
                 if code:
                     logger.warning("%s: AOT build process exited %d", self.what, code)
             args = (*build.ABI.zeros(), torch.cuda.current_stream(self.device))
@@ -374,8 +429,21 @@ class Preloader:
     def launchers(self, keys):
         """``keys``' launchers where this preloader holds every one past the
         gate (key -> launcher), False where the gate refused one, None where
-        it does not hold one (built by ``StepKernels`` instead)."""
-        self._done.wait()
+        it does not hold one (built by ``StepKernels`` instead), as for every
+        key once the build and load ran past their budget (``BUILD_TIMEOUT_S``
+        + ``_LOAD_GRACE_S`` from the start)."""
+        if not self._done.is_set():
+            left = self._started + BUILD_TIMEOUT_S + _LOAD_GRACE_S - time.monotonic()
+            if not self._done.wait(timeout=max(0.0, left)):
+                if not self._late:
+                    logger.warning(
+                        "%s: background build not done in %.0f s; building here",
+                        self.what,
+                        BUILD_TIMEOUT_S + _LOAD_GRACE_S,
+                    )
+                self._late = True
+        if self._late:
+            return None
         out = {}
         for key in keys:
             verdict = self.verdicts.get(key)

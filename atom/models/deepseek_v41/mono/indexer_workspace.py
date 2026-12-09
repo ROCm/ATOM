@@ -4,7 +4,11 @@
 
 Allocate at model installation, before warmup and KV sizing, so both PyTorch
 and uncached allocations are included in the measured non-KV footprint.
-The native-layer hook uses up to ``build.MAX_ROWS`` (384) rows.
+The native-layer hook uses up to ``build.MAX_ROWS`` (384) rows, a DP
+attention rank's indexer ``build.DP_MAX_ROWS`` (192): ``rows`` is the widest
+step the deployment's indexer takes. ``ilog`` (fp32, a row's every key) is the
+large one: ``rows`` x ``max_model_len`` x 4 bytes (~1.6 GB at 384 rows and a
+1M context, ~0.8 GB at 192), ``ibmax`` an eighth of it.
 """
 
 import torch
@@ -16,8 +20,9 @@ from atom.mono.runtime.uncached import uncached_bytes
 
 
 class IndexerWorkspace:
-    def __init__(self, model, max_model_len, tp_size):
-        rows = build.MAX_ROWS
+    def __init__(self, model, max_model_len, tp_size, rows=build.MAX_ROWS):
+        assert 0 < rows <= build.MAX_ROWS, rows
+        self.rows = rows
         width = ip.cdiv(max_model_len, ip.CHUNK) * ip.CHUNK
         world = tp.kernel_world(tp_size, rows, width)
         key = build.IndexerBuild(rows, width, world=world)

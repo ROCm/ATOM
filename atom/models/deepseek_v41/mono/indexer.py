@@ -239,6 +239,10 @@ class MonoIndexer:
             raise MonoUnsupported("V4.1 indexer RoPE must be on this rank's GPU")
         s = self.max_rows
         workspace = self.workspace
+        if getattr(workspace, "rows", build.MAX_ROWS) < s:
+            raise MonoUnsupported(
+                f"V4.1 indexer workspace holds {workspace.rows} rows, not {s}"
+            )
         self.scratch, self.local_scratch, self.full_scratch = (
             workspace.scratch,
             workspace.local_scratch,

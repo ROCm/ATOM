@@ -370,8 +370,11 @@ def _with_indexer(decoder: nn.Module, model: nn.Module, atom_config, world: int)
     before the KV cache is sized."""
     from atom.models.deepseek_v41.mono.indexer_dispatch import MonoIndexerModel
     from atom.models.deepseek_v41.mono.indexer_workspace import IndexerWorkspace
+    from atom.mono.dsa_indexer import build
 
-    workspace = IndexerWorkspace(model, atom_config.max_model_len, world)
+    # a DP attention rank's indexer takes up to DP_MAX_ROWS rows (``MonoIndexer``)
+    rows = build.DP_MAX_ROWS if atom_config.enable_dp_attention else build.MAX_ROWS
+    workspace = IndexerWorkspace(model, atom_config.max_model_len, world, rows)
     return MonoIndexerModel(decoder, model, atom_config, workspace=workspace)
 
 

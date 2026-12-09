@@ -295,8 +295,12 @@ def test_workspace_is_shared_at_install_before_any_decode(
         )
     )
     dispatch.install_mono_decode(raw, cfg, None, metadata_builder=builder)
-    # a DP attention rank's indexer is its own (world 1)
-    create.assert_called_once_with(raw, 163840, 1 if dp else tp)
+    # a DP attention rank's indexer is its own (world 1), DP_MAX_ROWS wide
+    from atom.mono.dsa_indexer.build import DP_MAX_ROWS, MAX_ROWS
+
+    create.assert_called_once_with(
+        raw, 163840, 1 if dp else tp, DP_MAX_ROWS if dp else MAX_ROWS
+    )
     assert layer.call_args.kwargs["standalone_indexer"] is True
     assert hook.call_args.kwargs["workspace"] is workspace
 
@@ -355,7 +359,9 @@ def test_dp_native_install_is_local_and_default_on(
     got = dispatch.install_mono_decode(raw, cfg, None, metadata_builder=None)
     if installed:
         assert got == "local indexer"
-        create.assert_called_once_with(raw, 163840, 1)
+        from atom.mono.dsa_indexer.build import DP_MAX_ROWS
+
+        create.assert_called_once_with(raw, 163840, 1, DP_MAX_ROWS)
         wrapped, actual_model, actual_config = hook.call_args.args
         assert isinstance(wrapped, fresh.NativeDecodeModel)
         assert actual_model is raw and actual_config is cfg
