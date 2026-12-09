@@ -56,14 +56,14 @@ impl std::str::FromStr for AtomPdRankMappingPolicy {
 /// What `least_load` compares first when it places a decode request.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub enum LeastLoadOrder {
-    /// Reserved KV tokens plus one request-equivalent per in-flight request: the
-    /// engine's `least_tokens`. With prompts far longer than the request-equivalent
+    /// The prompt tokens charged to a worker's decode plus one request-equivalent per
+    /// in-flight request: the engine's `least_tokens`. With prompts far longer than the request-equivalent
     /// this evens the tokens of the workers and leaves their request counts apart.
     #[default]
     #[serde(rename = "tokens")]
     Tokens,
-    /// In-flight requests first, reserved KV tokens among equal counts: the engine's
-    /// `least_requests`. The DP ranks of one engine step together, so the rank with
+    /// In-flight requests first, the prompt tokens charged to a worker's decode among
+    /// equal counts: the engine's `least_requests`. The DP ranks of one engine step together, so the rank with
     /// the most rows sets every rank's decode step.
     #[serde(rename = "requests")]
     Requests,
@@ -524,9 +524,9 @@ pub enum PolicyConfig {
         max_tree_size: usize,
     },
 
-    /// Lowest outstanding decode load at `url@rank`. By `order`: reserved KV tokens
-    /// plus one request-equivalent per in-flight request, or in-flight requests
-    /// first and reserved KV tokens among equal counts.
+    /// Lowest outstanding decode load at `url@rank`. By `order`: the prompt tokens
+    /// charged to its decode plus one request-equivalent per in-flight request, or
+    /// in-flight requests first and those tokens among equal counts.
     #[serde(rename = "least_load")]
     LeastLoad {
         /// Cost of one in-flight request, in tokens, under the `tokens` order. Same
@@ -582,6 +582,18 @@ impl PolicyConfig {
             PolicyConfig::PrefixHash { .. } => "prefix_hash",
             PolicyConfig::Agentic { .. } => "agentic",
             PolicyConfig::LeastLoad { .. } => "least_load",
+        }
+    }
+
+    /// The PD pools (`prefill`, `decode`, `encode`) this policy can place, and why
+    /// it cannot place the others.
+    pub fn pd_pools(&self) -> (&'static [&'static str], &'static str) {
+        match self {
+            // Decode has no prefill charge, so agentic would pin long sessions to it.
+            PolicyConfig::Agentic { .. } => (&["prefill", "encode"], "places prefill only"),
+            // Its cost is the decode charge, which no other pool carries.
+            PolicyConfig::LeastLoad { .. } => (&["decode"], "places PD decode only"),
+            _ => (&["prefill", "decode", "encode"], ""),
         }
     }
 }

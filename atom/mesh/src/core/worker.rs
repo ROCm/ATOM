@@ -196,12 +196,12 @@ pub trait Worker: Send + Sync + fmt::Debug {
         0
     }
 
-    /// Reserve one request and, when `tokens` is `Some`, that many KV tokens.
-    /// `None` counts the request as untokenized. Pair with [`Self::release_decode_load`].
-    fn charge_decode_load(&self, _tokens: Option<usize>) {}
+    /// Charge a decode request's prompt tokens; `None` counts it as untokenized.
+    /// Pair with [`Self::release_decode_tokens`] through a [`WorkerLoadGuard`].
+    fn charge_decode_tokens(&self, _tokens: Option<usize>) {}
 
-    /// Release one reservation taken by [`Self::charge_decode_load`].
-    fn release_decode_load(&self, _tokens: Option<usize>) {}
+    /// Release a charge taken by [`Self::charge_decode_tokens`].
+    fn release_decode_tokens(&self, _tokens: Option<usize>) {}
 
     /// Get the worker routing key load tracker
     fn worker_routing_key_load(&self) -> &WorkerRoutingKeyLoad;
@@ -741,8 +741,7 @@ impl Worker for BasicWorker {
         self.decode_untokenized_counter.load(Ordering::Relaxed)
     }
 
-    fn charge_decode_load(&self, tokens: Option<usize>) {
-        self.increment_load();
+    fn charge_decode_tokens(&self, tokens: Option<usize>) {
         match tokens {
             Some(tokens) => {
                 let previous = self.decode_kv_counter.fetch_add(tokens, Ordering::Relaxed);
@@ -755,8 +754,7 @@ impl Worker for BasicWorker {
         }
     }
 
-    fn release_decode_load(&self, tokens: Option<usize>) {
-        self.decrement_load();
+    fn release_decode_tokens(&self, tokens: Option<usize>) {
         match tokens {
             Some(tokens) => {
                 let previous = self
@@ -1036,12 +1034,12 @@ impl Worker for DPAwareWorker {
         self.base_worker.decode_untokenized()
     }
 
-    fn charge_decode_load(&self, tokens: Option<usize>) {
-        self.base_worker.charge_decode_load(tokens);
+    fn charge_decode_tokens(&self, tokens: Option<usize>) {
+        self.base_worker.charge_decode_tokens(tokens);
     }
 
-    fn release_decode_load(&self, tokens: Option<usize>) {
-        self.base_worker.release_decode_load(tokens);
+    fn release_decode_tokens(&self, tokens: Option<usize>) {
+        self.base_worker.release_decode_tokens(tokens);
     }
 
     fn worker_routing_key_load(&self) -> &WorkerRoutingKeyLoad {
@@ -1115,51 +1113,7 @@ impl Worker for DPAwareWorker {
     }
 }
 
-/// One in-flight request reserved at selection time.
-///
-/// Drop releases it unless [`Self::defuse`] transferred it to a [`WorkerLoadGuard`].
-pub struct LoadReservation {
-    worker: Arc<dyn Worker>,
-    tokens: Option<usize>,
-    armed: bool,
-}
-
-impl fmt::Debug for LoadReservation {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("LoadReservation")
-            .field("worker", &self.worker.url())
-            .field("tokens", &self.tokens)
-            .field("armed", &self.armed)
-            .finish()
-    }
-}
-
-impl LoadReservation {
-    pub fn charge(worker: Arc<dyn Worker>, tokens: Option<usize>) -> Self {
-        worker.charge_decode_load(tokens);
-        Self {
-            worker,
-            tokens,
-            armed: true,
-        }
-    }
-
-    /// Keep the charge and hand the worker to the caller. Drop becomes a no-op.
-    pub fn defuse(mut self) -> (Arc<dyn Worker>, Option<usize>) {
-        self.armed = false;
-        (self.worker.clone(), self.tokens)
-    }
-}
-
-impl Drop for LoadReservation {
-    fn drop(&mut self) {
-        if self.armed {
-            self.worker.release_decode_load(self.tokens);
-            self.armed = false;
-        }
-    }
-}
-
+#[derive(Clone, Copy)]
 enum DecodeCharge {
     None,
     Tokens(usize),
@@ -1176,7 +1130,6 @@ pub struct WorkerLoadGuard {
     worker: Arc<dyn Worker>,
     prefill_tokens: usize,
     decode_charge: DecodeCharge,
-    owns_load: bool,
 }
 
 impl WorkerLoadGuard {
@@ -1186,21 +1139,6 @@ impl WorkerLoadGuard {
             worker,
             prefill_tokens: 0,
             decode_charge: DecodeCharge::None,
-            owns_load: true,
-        }
-    }
-
-    /// Take over a reservation made at selection. Does not charge again.
-    pub fn adopt(reservation: LoadReservation) -> Self {
-        let (worker, tokens) = reservation.defuse();
-        Self {
-            worker,
-            prefill_tokens: 0,
-            decode_charge: match tokens {
-                Some(tokens) => DecodeCharge::Tokens(tokens),
-                None => DecodeCharge::Untokenized,
-            },
-            owns_load: false,
         }
     }
 
@@ -1215,11 +1153,31 @@ impl WorkerLoadGuard {
         self
     }
 
-    /// The same load and prefill charge on `worker` instead.
+    /// Also charge a decode request's prompt tokens to the worker until the guard
+    /// drops; `None` counts it as untokenized. Call once, on a new guard.
+    pub fn with_decode_tokens(mut self, tokens: Option<usize>) -> Self {
+        debug_assert!(
+            matches!(self.decode_charge, DecodeCharge::None),
+            "decode already charged"
+        );
+        self.worker.charge_decode_tokens(tokens);
+        self.decode_charge = match tokens {
+            Some(tokens) => DecodeCharge::Tokens(tokens),
+            None => DecodeCharge::Untokenized,
+        };
+        self
+    }
+
+    /// The same load, prefill and decode charge on `worker` instead.
     pub fn moved_to(self, worker: Arc<dyn Worker>) -> Self {
-        let tokens = self.prefill_tokens;
+        let (prefill, decode) = (self.prefill_tokens, self.decode_charge);
         drop(self);
-        Self::new(worker, None).with_prefill_tokens(tokens)
+        let guard = Self::new(worker, None).with_prefill_tokens(prefill);
+        match decode {
+            DecodeCharge::None => guard,
+            DecodeCharge::Tokens(tokens) => guard.with_decode_tokens(Some(tokens)),
+            DecodeCharge::Untokenized => guard.with_decode_tokens(None),
+        }
     }
 
     /// Release the prefill charge while the request keeps counting as load.
@@ -1236,14 +1194,10 @@ impl Drop for WorkerLoadGuard {
         self.release_prefill();
         match self.decode_charge {
             DecodeCharge::None => {}
-            DecodeCharge::Tokens(tokens) => self.worker.release_decode_load(Some(tokens)),
-            DecodeCharge::Untokenized => self.worker.release_decode_load(None),
+            DecodeCharge::Tokens(tokens) => self.worker.release_decode_tokens(Some(tokens)),
+            DecodeCharge::Untokenized => self.worker.release_decode_tokens(None),
         }
-        self.decode_charge = DecodeCharge::None;
-        if self.owns_load {
-            self.worker.decrement_load();
-            self.owns_load = false;
-        }
+        self.worker.decrement_load();
     }
 }
 
@@ -2163,13 +2117,17 @@ mod tests {
     }
 
     #[test]
-    fn adopt_keeps_the_selection_charge_and_drop_releases_it() {
+    fn decode_tokens_follow_the_guard() {
         let worker = decode_worker();
-        let reservation = LoadReservation::charge(worker.clone(), Some(8));
-        assert_eq!((worker.load(), worker.decode_kv_tokens()), (1, 8));
-        let guard = WorkerLoadGuard::adopt(reservation);
-        assert_eq!((worker.load(), worker.decode_kv_tokens()), (1, 8));
-        drop(guard);
-        assert_eq!((worker.load(), worker.decode_kv_tokens()), (0, 0));
+        let other = decode_worker();
+        let charged =
+            |w: &Arc<dyn Worker>| (w.load(), w.decode_kv_tokens(), w.decode_untokenized());
+        let guard = WorkerLoadGuard::new(worker.clone(), None).with_decode_tokens(Some(8));
+        let untokenized = WorkerLoadGuard::new(worker.clone(), None).with_decode_tokens(None);
+        assert_eq!(charged(&worker), (2, 8, 1));
+        let guard = guard.moved_to(other.clone());
+        assert_eq!((charged(&worker), charged(&other)), ((1, 0, 1), (1, 8, 0)));
+        drop((guard, untokenized));
+        assert_eq!((charged(&worker), charged(&other)), ((0, 0, 0), (0, 0, 0)));
     }
 }

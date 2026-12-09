@@ -282,10 +282,10 @@ pub struct CliArgs {
     #[arg(long, default_value_t = 0, help_heading = "Routing Policy")]
     pub dp_sticky_rebalance_slack: u64,
 
-    /// What least_load compares first: `tokens` (reserved KV tokens plus the
-    /// request-equivalent per in-flight request, the engine's least_tokens) or
-    /// `requests` (in-flight requests, then reserved KV tokens, the engine's
-    /// least_requests: the DP ranks of one decode engine step together)
+    /// What least_load compares first: `tokens` (the prompt tokens charged to a
+    /// worker's decode plus the request-equivalent per in-flight request, the
+    /// engine's least_tokens) or `requests` (in-flight requests, then those tokens,
+    /// the engine's least_requests: the DP ranks of one decode engine step together)
     #[arg(long, default_value_t = LeastLoadOrder::Tokens, help_heading = "Routing Policy")]
     pub least_load_order: LeastLoadOrder,
 

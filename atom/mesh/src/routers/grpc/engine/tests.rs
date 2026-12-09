@@ -863,7 +863,7 @@ mod e_engine_dispatch {
             prefill_policy: "rr",
             decode_policy: "rr",
             prefill_tokens: 0,
-            decode_load: None,
+            decode_tokens: None,
         };
         match Dispatcher::dispatch(
             &e,
@@ -918,7 +918,7 @@ mod e_engine_dispatch {
             prefill_policy: "rr",
             decode_policy: "rr",
             prefill_tokens: 0,
-            decode_load: None,
+            decode_tokens: None,
         };
         let _s = mock
             .dispatch(

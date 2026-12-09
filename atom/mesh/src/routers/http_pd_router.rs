@@ -736,7 +736,7 @@ impl PDRouter {
             prefill_policy,
             decode_policy,
             prefill_tokens,
-            decode_load,
+            decode_tokens,
         } = plan
         else {
             return Err(error::internal_error(
@@ -763,14 +763,11 @@ impl PDRouter {
                 policy,
             );
         }
-        let prefill_guard =
-            WorkerLoadGuard::new(prefill.clone(), headers).with_prefill_tokens(prefill_tokens);
-        let decode_guard = match decode_load {
-            Some(reservation) => WorkerLoadGuard::adopt(reservation),
-            None => WorkerLoadGuard::new(decode.clone(), headers),
-        };
         Ok(Arc::new(ReservedPair {
-            load: parking_lot::Mutex::new(Some([prefill_guard, decode_guard])),
+            load: parking_lot::Mutex::new(Some([
+                WorkerLoadGuard::new(prefill.clone(), headers).with_prefill_tokens(prefill_tokens),
+                WorkerLoadGuard::new(decode.clone(), headers).with_decode_tokens(decode_tokens),
+            ])),
             canceled: tokio::sync::watch::channel(false).0,
             prefill,
             decode,
@@ -3169,7 +3166,7 @@ mod tests {
                         prefill_policy: "round_robin",
                         decode_policy: "round_robin",
                         prefill_tokens: 0,
-                        decode_load: None,
+                        decode_tokens: None,
                     },
                     None,
                 )
@@ -3312,7 +3309,7 @@ mod tests {
                     prefill_policy: "round_robin",
                     decode_policy: "round_robin",
                     prefill_tokens: 0,
-                    decode_load: None,
+                    decode_tokens: None,
                 },
                 None,
             )
@@ -3339,11 +3336,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn reserve_pair_adopts_the_least_load_decode_reservation() {
+    async fn reserve_pair_charges_decode_the_prompt_under_any_policy() {
         let router = create_test_pd_router();
-        router
-            .policy_registry
-            .set_decode_policy(Arc::new(crate::policies::LeastLoadPolicy::default()));
         let prefill: Arc<dyn Worker> = Arc::new(
             BasicWorkerBuilder::new("http://prefill:8000")
                 .worker_type(WorkerType::Prefill {
@@ -3358,21 +3352,32 @@ mod tests {
         );
         router.worker_registry.register(prefill.clone());
         router.worker_registry.register(decode.clone());
-        let tokens = [1, 2, 3, 4];
-        let descriptor = crate::core::placement::test_support::make_descriptor(
+        let charged =
+            |w: &Arc<dyn Worker>| (w.load(), w.decode_kv_tokens(), w.decode_untokenized());
+        let prompt = [1, 2, 3, 4];
+        let with_tokens = crate::core::placement::test_support::make_descriptor(
             None,
             Some("test"),
-            Some(&tokens),
+            Some(&prompt),
             None,
         );
+        let without_tokens =
+            crate::core::placement::test_support::make_descriptor(None, Some("test"), None, None);
 
-        let plan = router.planner.plan(&descriptor).await.unwrap();
-        let charged = |worker: &Arc<dyn Worker>| (worker.load(), worker.decode_kv_tokens());
-        assert_eq!((charged(&prefill), charged(&decode)), ((0, 0), (1, 4)));
-        let pair = router.reserve_pair(plan, None).unwrap();
-        assert_eq!((charged(&prefill), charged(&decode)), ((1, 0), (1, 4)));
-        drop(pair);
-        assert_eq!((charged(&prefill), charged(&decode)), ((0, 0), (0, 0)));
+        let plan = router.planner.plan(&with_tokens).await.unwrap();
+        assert_eq!(charged(&decode), (0, 0, 0), "placement charges nothing");
+        let tokenized = router.reserve_pair(plan, None).unwrap();
+        let plan = router.planner.plan(&without_tokens).await.unwrap();
+        let untokenized = router.reserve_pair(plan, None).unwrap();
+        assert_eq!(
+            (charged(&prefill), charged(&decode)),
+            ((2, 0, 0), (2, 4, 1))
+        );
+        drop((tokenized, untokenized));
+        assert_eq!(
+            (charged(&prefill), charged(&decode)),
+            ((0, 0, 0), (0, 0, 0))
+        );
     }
 
     #[derive(Debug)]
@@ -3734,7 +3739,7 @@ mod tests {
                     prefill_policy: "round_robin",
                     decode_policy: "round_robin",
                     prefill_tokens: 5,
-                    decode_load: None,
+                    decode_tokens: None,
                 },
                 None,
             )
@@ -4411,7 +4416,7 @@ mod tests {
                     prefill_policy: "round_robin",
                     decode_policy: "round_robin",
                     prefill_tokens: 7,
-                    decode_load: None,
+                    decode_tokens: None,
                 },
                 None,
             )
@@ -4500,7 +4505,7 @@ mod tests {
                         prefill_policy: "dp_sticky",
                         decode_policy: "round_robin",
                         prefill_tokens: 0,
-                        decode_load: None,
+                        decode_tokens: None,
                     },
                     Some(&headers),
                 )
@@ -4622,7 +4627,7 @@ mod tests {
                         prefill_policy: "round_robin",
                         decode_policy: "dp_sticky",
                         prefill_tokens: 0,
-                        decode_load: None,
+                        decode_tokens: None,
                     },
                     Some(&headers),
                 )

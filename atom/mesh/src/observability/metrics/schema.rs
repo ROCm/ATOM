@@ -449,7 +449,7 @@ pub const METRIC_INVENTORY: &[MetricSpec] = &[
     MetricSpec {
         name: names::WORKER_DECODE_KV_TOKENS,
         kind: MetricKind::Gauge,
-        help: "Prompt tokens reserved on a worker (url@rank) from selection until its decode response finishes",
+        help: "Prompt tokens charged to a decode worker (url@rank) from placement until its decode response finishes, under every decode policy; only requests with a token count are charged",
         status: MetricStatus::Active,
     },
     MetricSpec {
@@ -515,7 +515,7 @@ pub const METRIC_INVENTORY: &[MetricSpec] = &[
     MetricSpec {
         name: names::ROUTE_SELECTED_WORKER_ACTIVE_REQUESTS,
         kind: MetricKind::Histogram,
-        help: "Router-tracked active requests on the selected worker, read at selection before the request is added (least_load has already added it), by pool, policy, branch",
+        help: "Router-tracked active requests on the selected worker, read at selection before the request is added, by pool, policy, branch",
         status: MetricStatus::Active,
     },
     MetricSpec {

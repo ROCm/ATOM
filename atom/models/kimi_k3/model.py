@@ -8,6 +8,9 @@ weights live under ``language_model.*`` in the checkpoint, so this module keeps
 the same object hierarchy and skips the vision tower/projector tensors.
 """
 
+import logging
+import weakref
+from functools import lru_cache
 from typing import ClassVar
 
 import torch
@@ -18,6 +21,7 @@ from aiter.dist.parallel_state import (
     get_tensor_model_parallel_rank,
     get_tensor_model_parallel_world_size,
 )
+from aiter.jit.utils.chip_info import get_cu_num, get_gfx_runtime
 from einops import rearrange
 from torch import nn
 
@@ -31,6 +35,7 @@ from atom.model_ops.fla_ops.fused_sigmoid_gating import (
     fused_sigmoid_gating_delta_rule_update,
 )
 from atom.model_ops.fla_ops.replayssm import (
+    replayssm_kda_fused_update,
     replayssm_sigmoid_gating_delta_rule,
 )
 from atom.model_ops.fla_ops.state_checkpoint import write_state_checkpoints
@@ -90,6 +95,29 @@ from atom.utils.tbo.ubatching import tbo_active
 # unmeasured and stay replicated.
 _MOE_ROW_SHARD_MIN_TOKENS = 4096
 _MOE_ROW_SHARD_TP_SIZE = 8
+
+
+@lru_cache(maxsize=32)
+def _log_fused_kda_route(tp_size, max_seqs, num_heads, capacity):
+    # After pool qualification; deduplicate the same geometry across layers.
+    log = logging.getLogger("atom")
+    if capacity:
+        log.info(
+            "Fused KDA one-wave guard: at most %d padded requests per step and "
+            "%d rows per verify window (tp=%d, local_heads=%d); other steps use "
+            "the split fallback.",
+            max_seqs,
+            capacity,
+            tp_size,
+            num_heads,
+        )
+    else:
+        log.info(
+            "Fused KDA off: f_b_proj or the ReplaySSM pool does not qualify "
+            "(tp=%d, local_heads=%d); decode and verify use the split path.",
+            tp_size,
+            num_heads,
+        )
 
 
 def _text_config(config):
@@ -1273,6 +1301,8 @@ class KimiKDAAttention(nn.Module):
         self.fuse_f_a_quant = (
             f_b_type == QuantType.per_Token and f_b_dtype == dtypes.fp8
         )
+        self._fused_kda_max_seqs = None
+        self._fused_kda_pool = None
 
     def get_streaming_deferred_modules(self) -> tuple[nn.Module, ...]:
         """Children that must remain unquantized until KDA fuses their weights."""
@@ -1337,6 +1367,73 @@ class KimiKDAAttention(nn.Module):
             dim=0,
         ).contiguous()
         self._in_proj_fused = True
+
+    def _init_fused_kda_decode(self) -> None:
+        """Cache device/model constants once after normal or cached-weight loading."""
+        supported = (
+            get_gfx_runtime() == "gfx950"
+            and self.head_dim == 128
+            and self.conv_kernel_size == 4
+            and self.activation == "silu"
+        )
+        # Static for the deployment, and final here: this runs on the first
+        # forward, after f_b_proj's online quantization.
+        plain_fb = (
+            self.f_b_proj.quant_type == QuantType.No and self.f_b_proj.bias is None
+        )
+        if supported and not plain_fb and self.tp_rank == 0:
+            _log_fused_kda_route(self.tp_size, 0, self.num_local_heads, 0)
+        # One program per sequence/head; admit only batches that fit one wave.
+        num_cus = get_cu_num() if supported and plain_fb else 0
+        self._fused_kda_max_seqs = num_cus // self.num_local_heads
+        self._fused_kda_pool = None
+
+    def _fused_kda_query_capacity(self, cache) -> int:
+        """Qualify fixed pool layouts once, refreshing when their tensors change."""
+        conv, state, records = cache.k_cache, cache.v_cache, cache.replay_buf_k
+        weight = self.f_b_proj.weight
+        previous = self._fused_kda_pool
+        if (
+            previous is not None
+            and previous[0]() is conv
+            and previous[1]() is state
+            and previous[2]() is records
+            and previous[3]() is weight
+        ):
+            return previous[4]
+        hd = self.head_dim
+        capacity = 0
+        if (
+            weight.dtype == torch.bfloat16
+            and weight.shape == (self.local_proj_size, hd)
+            and weight.is_contiguous()
+            and conv.dtype == torch.bfloat16
+            and state.shape[1:] == (self.num_local_heads, hd, hd)
+            and state.stride()[1:] == (hd * hd, hd, 1)
+        ):
+            window = (
+                conv.shape[2]
+                if conv.shape[1] == 3 * self.local_proj_size
+                else conv.shape[1]
+            )
+            capacity = min(8, window - 2, records.shape[2] // 2)
+        if self.tp_rank == 0:
+            _log_fused_kda_route(
+                self.tp_size,
+                self._fused_kda_max_seqs,
+                self.num_local_heads,
+                capacity,
+            )
+        # Parent post-load precedes f_b's online quantization. First use sees
+        # its final weight; weak references do not retain replaced allocations.
+        self._fused_kda_pool = (
+            weakref.ref(conv),
+            weakref.ref(state),
+            weakref.ref(records),
+            weakref.ref(weight),
+            capacity,
+        )
+        return capacity
 
     def _run_kda(
         self,
@@ -1463,7 +1560,27 @@ class KimiKDAAttention(nn.Module):
         # Otherwise the plain contiguous copy runs and f_b_proj quantizes (or
         # not) exactly as before.
         f_a_view = fused_in[..., 4 * lp + nlh : 4 * lp + nlh + hd]
-        if self.fuse_f_a_quant:
+        # One program serves each sequence/head; the one-wave guard is an
+        # admission policy, not a kernel legality constraint. Use the padded
+        # request bucket so replay never changes the selected path.
+        num_seqs = 0
+        if kda_metadata.num_prefills == 0 and getattr(kda_metadata, "replayssm", False):
+            if self._fused_kda_max_seqs is None:
+                self._init_fused_kda_decode()
+            if self._fused_kda_max_seqs > 0:
+                num_seqs = kda_metadata.num_decodes or kda_metadata.num_spec_decodes
+                if num_seqs > self._fused_kda_max_seqs:
+                    num_seqs = 0
+        fused = (
+            num_seqs > 0
+            and fused_in.dtype == torch.bfloat16
+            and 1
+            <= kda_metadata.replayssm_max_query_len
+            <= self._fused_kda_query_capacity(cache)
+        )
+        if fused:
+            gate = None
+        elif self.fuse_f_a_quant:
             from atom.model_ops.kimi_k3 import strided_per_token_quant
 
             f_a, f_a_scale = strided_per_token_quant(f_a_view, dtypes.fp8)
@@ -1476,7 +1593,8 @@ class KimiKDAAttention(nn.Module):
                 f_a_view.shape, dtype=f_a_view.dtype, device=f_a_view.device
             )
             gate = self.f_b_proj(f_a.copy_(f_a_view))
-        gate = rearrange(gate, "t (h d) -> 1 t h d", d=self.head_dim)
+        if gate is not None:
+            gate = rearrange(gate, "t (h d) -> 1 t h d", d=self.head_dim)
         # Prefill returns its own contiguous output. Allocate this buffer only
         # for decode/spec-decode, where the recurrence writes into it directly.
         if kda_metadata.num_prefills <= 0:
@@ -1566,6 +1684,43 @@ class KimiKDAAttention(nn.Module):
             )
             assert kda_out.is_contiguous(), "KDA output must be contiguous for o_norm"
             out = kda_out.squeeze(0)
+        elif fused:
+            if kda_metadata.num_decodes > 0:
+                cu, accepted = query_start_loc, None
+                conv_idx, conv_idx_in = state_indices, state_indices_in
+            else:
+                cu = kda_metadata.spec_query_start_loc
+                accepted = kda_metadata.num_accepted_tokens
+                # Only column zero is live under ReplaySSM, even for a fork.
+                conv_idx = kda_metadata.spec_state_indices_tensor[:, 0]
+                spec_in = kda_metadata.spec_state_indices_in_tensor
+                conv_idx_in = None if spec_in is None else spec_in[:, 0]
+            replayssm_kda_fused_update(
+                mixed_qkv,
+                f_a_view,
+                beta,
+                conv_state,
+                conv_weights,
+                self.f_b_proj.weight,
+                self.A_log,
+                self.dt_bias,
+                ckpt=ssm_state,
+                buf_k=cache.replay_buf_k,
+                buf_u=cache.replay_buf_u,
+                buf_g=cache.replay_buf_g,
+                write_pos=kda_metadata.write_pos,
+                slot_idx=kda_metadata.slot_idx[:num_seqs],
+                cu_seqlens=cu[: num_seqs + 1],
+                max_query_len=kda_metadata.replayssm_max_query_len,
+                conv_state_indices=conv_idx[:num_seqs],
+                conv_state_indices_in=(
+                    None if conv_idx_in is None else conv_idx_in[:num_seqs]
+                ),
+                num_accepted_tokens=accepted,
+                o=out,
+                lower_bound=self._kda_gate_lower_bound,
+                fork_slots=kda_metadata.replayssm_fork_slots,
+            )
         elif kda_metadata.num_decodes > 0:
             # Slice the per-token cache-slot indices once (used for both the
             # conv update and the fused recurrence below).
