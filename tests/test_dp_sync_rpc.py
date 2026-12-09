@@ -412,8 +412,13 @@ def test_a_lock_wait_that_used_up_the_timeout_sends_nothing(monkeypatch):
     mgr._dp_sync_lock = threading.Lock()
     sent = []
     mgr._broadcast_and_wait = lambda *a, **k: sent.append(a)
-    clock = iter([100.0, 105.0])  # before the wait for the lock, and after it
-    monkeypatch.setattr(engine_core_mgr.time, "monotonic", lambda: next(clock))
+    # 100 s before the wait for the lock, 105 s from then on: the wait took the 5 s.
+    # Not an iterator: `time.monotonic` is the process's, and whatever else reads it
+    # during the test must not run out of values.
+    before = [100.0]
+    monkeypatch.setattr(
+        engine_core_mgr.time, "monotonic", lambda: before.pop() if before else 105.0
+    )
 
     with pytest.raises(RuntimeError, match="no timeout budget left"):
         mgr.broadcast_utility_command_sync("recapture", timeout=5.0, dp_sync=True)
