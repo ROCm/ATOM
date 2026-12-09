@@ -6,9 +6,10 @@ use async_trait::async_trait;
 use axum::{http::HeaderMap, response::Response};
 use tracing::debug;
 
+use super::engine::{atom::pair::AtomPairs, GrpcEngine};
 use super::{
     completion_adapter::{
-        completion_to_generate, wrap_generate_response_as_completion,
+        completion_to_generate_for, wrap_generate_response_as_completion,
         wrap_streaming_generate_as_completion,
     },
     pipeline::Pipeline,
@@ -24,7 +25,11 @@ use crate::{
     protocols::{
         chat::ChatCompletionRequest, completion::CompletionRequest, generate::GenerateRequest,
     },
-    routers::{comm::error, RouterTrait},
+    routers::{
+        comm::error,
+        prepare::{self, capabilities::Capabilities},
+        RouterTrait, SentChatBody,
+    },
 };
 
 #[derive(Clone)]
@@ -45,7 +50,18 @@ impl GrpcPDRouter {
         }
 
         let worker_registry = ctx.worker_registry.clone();
-        let pipeline = Pipeline::new_pd(worker_registry.clone(), ctx.policy_registry.clone());
+        let mapping = ctx.router_config.atom_pd_rank_mapping_policy;
+        let pipeline = Pipeline::new_pd(
+            worker_registry.clone(),
+            ctx.policy_registry.clone(),
+            ctx.router_config.grpc_prefill_on_decode_rank(),
+        );
+        let pipeline = {
+            let pairs = AtomPairs::new(worker_registry.clone(), mapping);
+            let engine = GrpcEngine::with_atom_pairs(pairs);
+            let sessions = (ctx.router_config.atom_grpc_session).then(|| worker_registry.clone());
+            pipeline.with_engine(engine.with_atom_session(sessions))
+        };
 
         Ok(GrpcPDRouter {
             worker_registry,
@@ -111,11 +127,14 @@ impl GrpcPDRouter {
         .await
     }
 
+    /// Route a chat, its prompt rendered from its body as `sent` where the
+    /// caller has it (`prepare::sent_chat_body`).
     async fn route_chat_impl(
         &self,
         headers: Option<&HeaderMap>,
         body: &ChatCompletionRequest,
         model_id: Option<&str>,
+        sent: Option<SentChatBody>,
     ) -> Response {
         debug!(
             "Processing chat completion request for model: {} (PD mode)",
@@ -135,9 +154,10 @@ impl GrpcPDRouter {
                 let headers = headers_cloned.clone();
                 let model_id = model_id_cloned.clone();
                 let components = Arc::clone(&components);
+                let sent = sent.clone();
                 async move {
                     pipeline
-                        .execute_chat(request, headers, model_id, components)
+                        .execute_chat_with(request, headers, model_id, components, sent)
                         .await
                 }
             },
@@ -208,13 +228,31 @@ impl RouterTrait for GrpcPDRouter {
         self.route_generate_impl(headers, body, model_id).await
     }
 
+    fn sent_chat_body(
+        &self,
+        sent: &[u8],
+        model_id: Option<&str>,
+    ) -> Result<Option<SentChatBody>, Response> {
+        prepare::sent_chat_body(sent, model_id, &self.app_context)
+    }
+
+    async fn route_chat_as_sent(
+        &self,
+        headers: Option<&HeaderMap>,
+        body: &ChatCompletionRequest,
+        sent: Option<SentChatBody>,
+        model_id: Option<&str>,
+    ) -> Response {
+        self.route_chat_impl(headers, body, model_id, sent).await
+    }
+
     async fn route_chat(
         &self,
         headers: Option<&HeaderMap>,
         body: &ChatCompletionRequest,
         model_id: Option<&str>,
     ) -> Response {
-        self.route_chat_impl(headers, body, model_id).await
+        self.route_chat_impl(headers, body, model_id, None).await
     }
 
     async fn route_completion(
@@ -223,7 +261,8 @@ impl RouterTrait for GrpcPDRouter {
         body: &CompletionRequest,
         model_id: Option<&str>,
     ) -> Response {
-        let synthetic = match completion_to_generate(body) {
+        let caps = Capabilities::of(&self.app_context, model_id);
+        let synthetic = match completion_to_generate_for(body, &caps) {
             Ok(g) => g,
             Err(msg) => return error::bad_request("completion_unsupported_field", msg),
         };

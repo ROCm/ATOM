@@ -533,9 +533,12 @@ def tbo_on_comm(fn: Callable, *args, hold: bool = True):
     returns (a tensor, or a list / tuple of them) for the compute stream.
     Outside TBO, just `fn(*args)`.
 
-    `hold=False` skips the hold and keeps the reuse race it closes. The TP
-    all-reduce and DP gather / scatter use it: held there, V4-Pro TP / DP TBO
-    hits a GPU fault (HSA_STATUS_ERROR_OUT_OF_RESOURCES)."""
+    `hold=False` skips the hold. Holding the outputs of the TP all-reduce and
+    the DP gather / scatter, V4-Pro TP / DP TBO hits a GPU fault
+    (HSA_STATUS_ERROR_OUT_OF_RESOURCES). The DP gather / scatter keep the
+    reuse race the hold closes. The TP all-reduce's comm phase returns
+    nothing: it writes into memory allocated on the compute stream before the
+    phase, which closes the race without a hold."""
     if not tbo_active():
         return fn(*args)
     _tbo_yield_and_switch_from_compute_to_comm()
@@ -543,6 +546,21 @@ def tbo_on_comm(fn: Callable, *args, hold: bool = True):
     tbo_switch_to_compute_sync()
     if hold:
         _tbo_mark_used_on_compute(out)
+    return out
+
+
+def tbo_exclusive(fn: Callable, *args):
+    """`fn(*args)` with nothing else of this TBO step beside it, for a
+    persistent kernel that needs the whole GPU (MegaMoE); no yield inside."""
+    if not tbo_active():
+        return fn(*args)
+    ctx = _get_current_tbo_context()
+    compute, comm = ctx.compute_stream, ctx.comm_stream
+    if torch.cuda.current_stream() != compute:
+        raise RuntimeError("tbo_exclusive: called off the compute stream")
+    compute.wait_stream(comm)
+    out = fn(*args)
+    comm.wait_stream(compute)
     return out
 
 

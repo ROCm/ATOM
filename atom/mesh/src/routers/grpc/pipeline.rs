@@ -6,7 +6,7 @@ use axum::response::Response;
 use http::HeaderMap;
 use tracing::error;
 
-use super::engine::{Dispatcher, GrpcEngine};
+use super::engine::{DispatchContext, Dispatcher, GrpcEngine, PlanLoads};
 use crate::{
     app_context::AppContext,
     core::{
@@ -16,7 +16,7 @@ use crate::{
             traits::PdPlanner,
             types::{PlacementError, PlacementPlan, Protocol, RequestDescriptor},
         },
-        AttachedBody, WorkerLoadGuard, WorkerRegistry, UNKNOWN_MODEL_ID,
+        WorkerRegistry, UNKNOWN_MODEL_ID,
     },
     observability::metrics::{bool_to_static_str, metrics_labels, MeshMetrics},
     policies::PolicyRegistry,
@@ -29,9 +29,12 @@ use crate::{
             error, metrics_utils::error_type_from_status,
             placement_response::placement_err_to_response,
         },
-        prepare::{self, generation_payload::GenerationPayload, response_context::ResponseContext},
+        prepare::{
+            self, capabilities::Capabilities, generation_payload::GenerationPayload,
+            response_context::ResponseContext,
+        },
         render,
-        token_handle::engine_error::EngineError,
+        token_handle::token_handle::TokenHandle,
     },
 };
 
@@ -42,8 +45,9 @@ pub(crate) struct Pipeline {
     backend_label: &'static str,
 }
 
-#[cfg(test)]
 impl Pipeline {
+    // The token bridge's: unused in a build without it (the `python` feature).
+    #[cfg_attr(not(feature = "python"), allow(dead_code))]
     pub(crate) fn with_injected(
         planner: Arc<dyn PdPlanner>,
         engine: Arc<dyn Dispatcher>,
@@ -66,27 +70,46 @@ impl Pipeline {
             worker_registry,
             policy_registry,
             metrics_labels::BACKEND_REGULAR,
+            false,
         )
     }
 
+    /// With `prefill_on_decode_rank`, decode is planned first and its prefill on its DP
+    /// rank (`DefaultPlanner::with_prefill_on_decode_rank`), as `AtomPairs` maps it.
     pub fn new_pd(
         worker_registry: Arc<WorkerRegistry>,
         policy_registry: Arc<PolicyRegistry>,
+        prefill_on_decode_rank: bool,
     ) -> Self {
-        Self::with_label(worker_registry, policy_registry, metrics_labels::BACKEND_PD)
+        Self::with_label(
+            worker_registry,
+            policy_registry,
+            metrics_labels::BACKEND_PD,
+            prefill_on_decode_rank,
+        )
+    }
+
+    /// Dispatches through `engine`, which the router built from its config.
+    pub(crate) fn with_engine(self, engine: GrpcEngine) -> Self {
+        Self {
+            engine: Arc::new(engine),
+            ..self
+        }
     }
 
     fn with_label(
         worker_registry: Arc<WorkerRegistry>,
         policy_registry: Arc<PolicyRegistry>,
         backend_label: &'static str,
+        prefill_on_decode_rank: bool,
     ) -> Self {
-        let planner: Arc<dyn PdPlanner> = Arc::new(DefaultPlanner::new(
+        let planner = DefaultPlanner::new(
             Arc::new(WorkerRegistryAdapter::new(worker_registry)),
             Arc::new(PolicyRegistryAdapter::new(policy_registry)),
-        ));
+        )
+        .with_prefill_on_decode_rank(prefill_on_decode_rank);
         Self {
-            planner,
+            planner: Arc::new(planner),
             engine: Arc::new(GrpcEngine::new()),
             backend_label,
         }
@@ -99,6 +122,25 @@ impl Pipeline {
         model_id: Option<String>,
         components: Arc<AppContext>,
     ) -> Response {
+        self.execute_chat_with(req, headers, model_id, components, None)
+            .await
+    }
+
+    /// `execute_chat`, rendering the prompt with the chat's body as `sent`
+    /// where the caller has it (`prepare::prepare_chat_with`). A chat the model's
+    /// workers cannot take is refused (`Capabilities::refuse_chat`).
+    pub async fn execute_chat_with(
+        &self,
+        req: Arc<ChatCompletionRequest>,
+        headers: Option<HeaderMap>,
+        model_id: Option<String>,
+        components: Arc<AppContext>,
+        sent: Option<Arc<serde_json::Map<String, serde_json::Value>>>,
+    ) -> Response {
+        let caps = Capabilities::of(&components, model_id.as_deref());
+        if let Some(refused) = caps.refuse_chat(&req, sent.as_deref()) {
+            return refused;
+        }
         let start = Instant::now();
         let model = req.model.clone();
         let streaming = req.stream;
@@ -111,19 +153,19 @@ impl Pipeline {
             bool_to_static_str(streaming),
         );
 
-        let (mut payload, resp_ctx) =
-            match prepare::prepare_chat(req, headers, model_id, &components) {
-                Ok(t) => t,
-                Err(e) => return self.record_chat_err(&model, start, e),
-            };
-        let placement = match self.plan_for(&payload, &resp_ctx).await {
-            Ok(p) => p,
+        let (mut payload, resp_ctx) = match prepare::prepare_chat_with(
+            req,
+            headers,
+            model_id,
+            &components,
+            sent.as_deref(),
+        ) {
+            Ok(t) => t,
             Err(e) => return self.record_chat_err(&model, start, e),
         };
-        let guards = make_load_guards(&placement, resp_ctx.headers.as_ref());
-        let stream = match self.engine.dispatch(&placement, &mut payload).await {
-            Ok(s) => s,
-            Err(e) => return self.record_chat_err(&model, start, engine_err_to_response(e)),
+        let stream = match self.dispatch(&mut payload, &resp_ctx).await {
+            Ok(dispatched) => dispatched,
+            Err(e) => return self.record_chat_err(&model, start, e),
         };
 
         let is_stream = resp_ctx.original.is_streaming();
@@ -132,7 +174,6 @@ impl Pipeline {
         } else {
             render::chat_aggregator::process(stream, resp_ctx).await
         };
-        let response = AttachedBody::wrap_response(response, guards);
 
         MeshMetrics::record_router_duration(
             metrics_labels::ROUTER_GRPC,
@@ -145,6 +186,8 @@ impl Pipeline {
         response
     }
 
+    /// A `/generate` the model's workers cannot take is refused
+    /// (`Capabilities::refuse_generate`).
     pub async fn execute_generate(
         &self,
         req: Arc<GenerateRequest>,
@@ -152,6 +195,10 @@ impl Pipeline {
         model_id: Option<String>,
         components: Arc<AppContext>,
     ) -> Response {
+        let caps = Capabilities::of(&components, model_id.as_deref());
+        if let Some(refused) = caps.refuse_generate(&req) {
+            return refused;
+        }
         let start = Instant::now();
         let model_for_metric = model_id
             .clone()
@@ -171,20 +218,9 @@ impl Pipeline {
                 Ok(t) => t,
                 Err(e) => return self.record_generate_err(&model_for_metric, start, e),
             };
-        let placement = match self.plan_for(&payload, &resp_ctx).await {
-            Ok(p) => p,
+        let stream = match self.dispatch(&mut payload, &resp_ctx).await {
+            Ok(dispatched) => dispatched,
             Err(e) => return self.record_generate_err(&model_for_metric, start, e),
-        };
-        let guards = make_load_guards(&placement, resp_ctx.headers.as_ref());
-        let stream = match self.engine.dispatch(&placement, &mut payload).await {
-            Ok(s) => s,
-            Err(e) => {
-                return self.record_generate_err(
-                    &model_for_metric,
-                    start,
-                    engine_err_to_response(e),
-                )
-            }
         };
 
         let is_stream = resp_ctx.original.is_streaming();
@@ -193,7 +229,6 @@ impl Pipeline {
         } else {
             render::generate_aggregator::process(stream, resp_ctx).await
         };
-        let response = AttachedBody::wrap_response(response, guards);
 
         MeshMetrics::record_router_duration(
             metrics_labels::ROUTER_GRPC,
@@ -221,15 +256,23 @@ impl Pipeline {
         }
 
         let (mut payload, resp_ctx) = prepare::prepare_chat(req, headers, model_id, &components)?;
-        let placement = self.plan_for(&payload, &resp_ctx).await?;
-        let _guards = make_load_guards(&placement, resp_ctx.headers.as_ref());
-        let stream = self
-            .engine
-            .dispatch(&placement, &mut payload)
-            .await
-            .map_err(engine_err_to_response)?;
+        let stream = self.dispatch(&mut payload, &resp_ctx).await?;
 
         render::chat_aggregator::process_typed(stream, resp_ctx).await
+    }
+
+    /// Plan the request and dispatch it with the plan's loads, which its stream holds.
+    async fn dispatch(
+        &self,
+        payload: &mut GenerationPayload,
+        ctx: &ResponseContext,
+    ) -> Result<TokenHandle, Response> {
+        let placement = self.plan_for(payload, ctx).await?;
+        let loads = PlanLoads::reserve(&placement, ctx.headers.as_ref());
+        self.engine
+            .dispatch(&placement, loads, payload, DispatchContext::of(ctx))
+            .await
+            .map_err(Response::from)
     }
 
     async fn plan_for(
@@ -249,7 +292,9 @@ impl Pipeline {
             tokens,
             headers: resp_ctx.headers.as_ref(),
             stream: resp_ctx.original.is_streaming(),
-            carries_media: false,
+            // Image routing keys are HTTP chat only: this path routes on
+            // the text and tokens alone.
+            media_count: 0,
         };
         self.planner
             .plan(&descriptor)
@@ -282,20 +327,6 @@ impl Pipeline {
     }
 }
 
-fn make_load_guards(plan: &PlacementPlan, headers: Option<&HeaderMap>) -> Vec<WorkerLoadGuard> {
-    match plan {
-        PlacementPlan::Single { worker, .. } => {
-            vec![WorkerLoadGuard::new(worker.clone(), headers)]
-        }
-        PlacementPlan::Pair {
-            prefill, decode, ..
-        } => vec![
-            WorkerLoadGuard::new(prefill.clone(), headers),
-            WorkerLoadGuard::new(decode.clone(), headers),
-        ],
-    }
-}
-
 fn placement_err_to_response_log(err: PlacementError, model_id: Option<&str>) -> Response {
     error!(
         function = "Pipeline::plan_for",
@@ -304,30 +335,4 @@ fn placement_err_to_response_log(err: PlacementError, model_id: Option<&str>) ->
         "Placement planner returned error"
     );
     placement_err_to_response(err, model_id)
-}
-
-fn engine_err_to_response(err: EngineError) -> Response {
-    match err {
-        EngineError::Transport(s) => {
-            error::service_unavailable("engine_transport_error", format!("transport error: {}", s))
-        }
-        EngineError::Prefill(m) => {
-            error::internal_error("engine_prefill_error", format!("prefill error: {}", m))
-        }
-        EngineError::DecodeError(m) => {
-            error::internal_error("engine_decode_error", format!("decode error: {}", m))
-        }
-        EngineError::PrefillEarlyClose => error::internal_error(
-            "engine_prefill_early_close",
-            "prefill stream closed without Complete",
-        ),
-        EngineError::DecodeIncomplete => error::internal_error(
-            "engine_decode_incomplete",
-            "decode stream closed without Complete",
-        ),
-        EngineError::ConnectionAcquireFailed(r) => {
-            error::service_unavailable("engine_connection_failed", r)
-        }
-        EngineError::RequestBuildFailed(r) => error::bad_request("engine_request_build_failed", r),
-    }
 }
