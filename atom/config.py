@@ -2328,6 +2328,20 @@ def _m3_pull_mxfp8() -> bool:
     return _aiter_pull_mxfp8()
 
 
+def _check_connector_settings(kv_transfer_config: dict) -> None:
+    """Refuse at startup a setting the backend a connector resolves to refuses.
+
+    A backend that resolves by its settings (`umbp_pool` at share_ratio 0) takes
+    only its resolved mode's settings. An unnamed or unknown connector is not
+    judged here: the factory says so when it builds it.
+    """
+    try:
+        name = KVConnectorFactory.canonical_name(kv_transfer_config.get("kv_connector"))
+    except ValueError:
+        return
+    KVConnectorFactory.resolve_backend(name, kv_transfer_config)
+
+
 def _resolve_mono_poll_sleep_units(kv_copies: bool) -> int | None:
     """The Mono mailbox retry spacing a model runner of this deployment sets
     before it imports ``atom.mono.polling`` (which reads it once; only the
@@ -3175,6 +3189,8 @@ class Config:
             # Refuse a composite the engine cannot run now, not when a worker
             # builds it after the weights are loaded.
             validate_multi_config(self.kv_transfer_config)
+        elif isinstance(self.kv_transfer_config, dict):
+            _check_connector_settings(self.kv_transfer_config)
         self.dspark.validate_draft_window(self)
         # after the CLI's JSON string ("{}" when unset) is parsed: the string
         # itself is truthy

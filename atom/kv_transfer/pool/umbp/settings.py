@@ -11,15 +11,26 @@ Example::
                                "share_ratio": 0.5}}'
 
 `address`        gRPC address of the UMBP standalone server (required).
+                 Both modes read it.
 `namespace`      prefix of this engine's pool names; two engines on one
                  server need different ones. Default "atom".
 `group`          share group; pools exchange blocks only within one. Derived
                  from the model and KV format when empty.
 `fetch`          copy prefixes in from other ranks' pools. Default true.
 `share_ratio`    fraction of the paged blocks UMBP manages and shares, in
-                 (0, 1]. This process always allocates the pool; UMBP adopts
+                 [0, 1]. This process always allocates the pool; UMBP adopts
                  that fraction of its blocks and the rest stays private. 1
-                 (default): every block is UMBP's.
+                 (default): every block is UMBP's. 0: UMBP is handed no HBM,
+                 and the connector is the host-memory offload tier instead
+                 (`umbp_store`): a server-side cache of KV chunks that
+                 ranks on the node load from, with the settings
+                 `umbp_store.chunk_tokens`, `umbp_store.load_pool_mib`,
+                 `umbp_store.save_pool_mib`, `umbp_store.startup_timeout_ms`,
+                 `umbp_store.lookup_timeout_ms` and
+                 `umbp_store.save_abandon_timeout_s`. A mode refuses the
+                 other's settings: `namespace`, `group`, `fetch`, `placement`
+                 and `session_migrate_margin` are the pool's; the
+                 `umbp_store.` ones are the offload's.
 `placement`      below a share ratio of 1, where fresh content goes. "private"
                  (default): the private part first; content it is about to
                  lose moves into UMBP's part, where other ranks can load it.
@@ -43,6 +54,52 @@ from typing import Any
 
 from atom.kv_transfer.offload.config import connector_extras
 
+CONNECTOR = "umbp_pool"
+OFFLOAD_CONNECTOR = "umbp_store"
+_OFFLOAD_PREFIX = "umbp_store."
+# Settings that only the shared pool (share_ratio > 0) has a meaning for.
+_POOL_ONLY = ("namespace", "group", "fetch", "placement", "session_migrate_margin")
+
+
+def parse_share_ratio(extra: Mapping[str, Any]) -> float:
+    """``share_ratio`` in [0, 1]; 0 hands UMBP no HBM (the offload tier)."""
+    try:
+        ratio = float(extra.get("share_ratio", 1.0))
+    except (TypeError, ValueError):
+        raise ValueError(
+            f"umbp_pool share_ratio={extra.get('share_ratio')!r}: a share in [0, 1]"
+        ) from None
+    if not 0 <= ratio <= 1:
+        raise ValueError(f"umbp_pool share_ratio={ratio}: a share in [0, 1]")
+    return ratio
+
+
+def resolve_backend(kv_transfer_config: Mapping[str, Any] | None) -> str:
+    """The backend this ``umbp_pool`` config runs (`KVConnectorFactory`'s
+    ``resolve_backend`` hook): the host-memory offload tier at a share ratio of
+    0, else this pool. A mode refuses the other mode's settings."""
+    extra = connector_extras(kv_transfer_config)
+    ratio = parse_share_ratio(extra)
+    offload_keys = sorted(
+        key for key in extra if isinstance(key, str) and key.startswith(_OFFLOAD_PREFIX)
+    )
+    if ratio == 0:
+        pool_keys = [key for key in _POOL_ONLY if key in extra]
+        if pool_keys:
+            raise ValueError(
+                f"umbp_pool with share_ratio=0 is the host-memory offload; "
+                f"{', '.join(pool_keys)} belong to the shared pool "
+                "(share_ratio above 0)"
+            )
+        return OFFLOAD_CONNECTOR
+    if offload_keys:
+        raise ValueError(
+            f"umbp_pool with share_ratio={ratio} is the shared pool; "
+            f"{', '.join(offload_keys)} belong to the host-memory "
+            "offload (share_ratio=0)"
+        )
+    return CONNECTOR
+
 
 @dataclass(frozen=True)
 class UmbpPoolSettings:
@@ -65,9 +122,12 @@ class UmbpPoolSettings:
                 "the umbp_pool connector needs 'address', the gRPC address of the "
                 "UMBP standalone server (e.g. unix:///tmp/umbp-l1/server.sock)"
             )
-        ratio = float(extra.get("share_ratio", 1.0))
-        if not 0 < ratio <= 1:
-            raise ValueError(f"umbp_pool share_ratio={ratio}: a share in (0, 1]")
+        ratio = parse_share_ratio(extra)
+        if ratio == 0:
+            raise ValueError(
+                "umbp_pool share_ratio=0 is the host-memory offload, not the "
+                "shared pool"
+            )
         placement = str(extra.get("placement", "private") or "private").lower()
         if placement not in ("private", "shared", "write_through"):
             raise ValueError(

@@ -58,10 +58,14 @@ class TestSettings:
         with pytest.raises(ValueError, match="address"):
             UmbpPoolSettings.from_transfer_config({"kv_connector": "umbp_pool"})
 
-    @pytest.mark.parametrize("ratio", [0, -0.1, 1.5])
+    @pytest.mark.parametrize("ratio", [-0.1, 1.5, "x"])
     def test_the_share_ratio_is_a_share(self, ratio):
         with pytest.raises(ValueError, match="share_ratio"):
             UmbpPoolSettings.from_transfer_config(transfer(share_ratio=ratio))
+
+    def test_no_share_is_the_offload_not_the_pool(self):
+        with pytest.raises(ValueError, match="host-memory offload"):
+            UmbpPoolSettings.from_transfer_config(transfer(share_ratio=0))
 
     def test_fetch_accepts_text(self):
         assert not UmbpPoolSettings.from_transfer_config(transfer(fetch="false")).fetch
@@ -92,6 +96,13 @@ class TestRegistry:
             ],
         }
         assert KVConnectorFactory.pool_sharing(config_with(cfg))["loads"]
+
+    def test_no_share_provides_and_shares_no_pool(self):
+        config = config_with(transfer(share_ratio=0))
+        assert KVConnectorFactory.pool_sharing(config) is None
+        assert KVConnectorFactory.connector_name(config.kv_transfer_config) == (
+            "umbp_store"
+        )
 
     def test_other_connectors_share_no_pool(self):
         cfg = {"kv_connector": "mooncake", "kv_role": "kv_producer"}

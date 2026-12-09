@@ -156,6 +156,10 @@ class KVConnectorFactory:
     # routing may count on (`pool_sharing`).
     _shares_pool: ClassVar[dict[str, str]] = {}
     _classes_for: ClassVar[dict[str, tuple[str, str]]] = {}
+    # A backend that stands in for another registered backend under some
+    # configurations: "module:function" taking the leaf's `kv_transfer_config`,
+    # returning the canonical name of the backend to run (`resolve_backend`).
+    _resolvers: ClassVar[dict[str, str]] = {}
 
     @classmethod
     def register(
@@ -184,6 +188,7 @@ class KVConnectorFactory:
         shares_pool: str | None = None,
         worker_class_for: str | None = None,
         scheduler_class_for: str | None = None,
+        resolve_backend: str | None = None,
     ) -> None:
         """Register a KV connector backend.
 
@@ -230,6 +235,12 @@ class KVConnectorFactory:
             worker_class_for, scheduler_class_for: ``"module:function"``
                 returning the class to build for the engine config, for a
                 backend whose classes depend on the model; both or neither.
+            resolve_backend: ``"module:function"`` for a backend that runs as
+                another registered backend under some configurations. It takes
+                the leaf's ``kv_transfer_config`` and returns the canonical
+                name to run, this backend's own when it stays itself
+                (`resolve_backend`). Every flag, class and validator is then
+                read from the backend it resolves to.
         """
         cls._registry[name] = {
             "worker_module": worker_module,
@@ -276,6 +287,8 @@ class KVConnectorFactory:
             raise ValueError("worker_class_for and scheduler_class_for go together")
         if worker_class_for:
             cls._classes_for[name] = (worker_class_for, scheduler_class_for)
+        if resolve_backend:
+            cls._resolvers[name] = resolve_backend
 
     @classmethod
     def canonical_name(cls, value: object, *, path: str = "kv_transfer_config") -> str:
@@ -296,6 +309,38 @@ class KVConnectorFactory:
                 f"{path} has unknown KV connector {value!r}; available: {available}"
             )
         return canonical
+
+    @classmethod
+    def resolve_backend(cls, name: str, kv_transfer_config: Any) -> str:
+        """The backend that runs for canonical ``name`` under this leaf config.
+
+        ``name`` itself unless its registration declares ``resolve_backend``,
+        which names the backend to run instead from the config alone.
+        """
+        target = cls._resolvers.get(name)
+        if target is None:
+            return name
+        module, attr = target.split(":", 1)
+        resolved = getattr(importlib.import_module(module), attr)(kv_transfer_config)
+        if resolved not in cls._registry:
+            raise ValueError(f"KV connector {name!r} resolved to unknown {resolved!r}")
+        return resolved
+
+    @classmethod
+    def backend_name(
+        cls, kv_transfer_config: Any, *, path: str = "kv_transfer_config"
+    ) -> str:
+        """Canonical name of the backend a leaf's ``kv_transfer_config`` runs,
+        after `resolve_backend`; raises when it names none."""
+        name = cls.canonical_name(
+            (
+                kv_transfer_config.get("kv_connector")
+                if isinstance(kv_transfer_config, dict)
+                else None
+            ),
+            path=path,
+        )
+        return cls.resolve_backend(name, kv_transfer_config)
 
     @classmethod
     def pool_sharing(cls, config: Any) -> dict[str, Any] | None:
@@ -439,7 +484,10 @@ class KVConnectorFactory:
 
         if not kv_transfer_config:
             return None
-        return cls.canonical_name(kv_transfer_config.get("kv_connector", "moriio"))
+        return cls.resolve_backend(
+            cls.canonical_name(kv_transfer_config.get("kv_connector", "moriio")),
+            kv_transfer_config,
+        )
 
     @classmethod
     def leaf_connectors(cls, config: Any) -> list[tuple[str, Any]] | None:
@@ -496,9 +544,7 @@ class KVConnectorFactory:
                 "kv_transfer_config must be a dict or None, "
                 f"got {type(kv_transfer_config).__name__}"
             )
-        connector = cls.canonical_name(
-            kv_transfer_config.get("kv_connector"), path=path
-        )
+        connector = cls.backend_name(kv_transfer_config, path=path)
         return cls._requires_pd_staging.get(connector, True)
 
     @classmethod
@@ -685,8 +731,11 @@ class KVConnectorFactory:
             :class:`KVConnectorSchedulerBase` instance.
         """
         kv_cfg = getattr(config, "kv_transfer_config", {}) or {}
-        backend_name = cls.canonical_name(
-            kv_cfg.get("kv_connector", _DEFAULT_BACKEND), path="kv_transfer_config"
+        backend_name = cls.resolve_backend(
+            cls.canonical_name(
+                kv_cfg.get("kv_connector", _DEFAULT_BACKEND), path="kv_transfer_config"
+            ),
+            kv_cfg,
         )
 
         if role == "worker":

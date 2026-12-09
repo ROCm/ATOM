@@ -102,8 +102,8 @@ def validate_multi_config(kv_transfer_config: dict) -> list:
             )
         if sub["kv_connector"] == "multi":
             raise ValueError("multi connector cannot nest another 'multi'")
-        name = KVConnectorFactory.canonical_name(
-            sub["kv_connector"], path=f"kv_transfer_config.connectors[{i}]"
+        name = KVConnectorFactory.backend_name(
+            sub, path=f"kv_transfer_config.connectors[{i}]"
         )
         if KVConnectorFactory.is_offload_backend(name):
             offload_subs.append(name)
@@ -127,7 +127,7 @@ def validate_multi_config(kv_transfer_config: dict) -> list:
         sub["kv_connector"]
         for sub in subs
         if not KVConnectorFactory.is_offload_backend(
-            KVConnectorFactory.canonical_name(sub["kv_connector"])
+            KVConnectorFactory.backend_name(sub)
         )
         and sub.get("kv_role", "kv_producer") != "kv_producer"
     ]
@@ -148,7 +148,7 @@ def validate_multi_config(kv_transfer_config: dict) -> list:
         sub["kv_connector"]
         for sub in subs
         if not KVConnectorFactory.is_offload_backend(
-            KVConnectorFactory.canonical_name(sub["kv_connector"])
+            KVConnectorFactory.backend_name(sub)
         )
     ]
     if solo and transports:

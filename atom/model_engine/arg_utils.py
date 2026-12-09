@@ -128,13 +128,17 @@ def _is_offload_connector(cfg: object) -> bool:
 
     Resolved by name or alias, in any case, as the factory resolves it when it
     builds the connector; a name it does not know is not an offload tier here
-    (building it fails later, with the factory's error).
+    (building it fails later, with the factory's error). A config whose backend
+    resolves differently by setting (`umbp_pool` at `share_ratio` 0) is read
+    through that resolution, and its error, a setting the resolved backend
+    refuses, is raised here rather than taken for "no offload tier".
     """
     name = cfg.get("kv_connector") if isinstance(cfg, dict) else None
     try:
         canonical = KVConnectorFactory.canonical_name(name)
     except ValueError:
         return False
+    canonical = KVConnectorFactory.resolve_backend(canonical, cfg)
     return KVConnectorFactory.is_offload_backend(canonical)
 
 
