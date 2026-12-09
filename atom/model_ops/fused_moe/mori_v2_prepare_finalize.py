@@ -667,6 +667,10 @@ class MoriV2ModularKernel(mk.FusedMoEModularKernel):
     actually sent instead of the full arena.
     """
 
+    def accepts_local_shared(self) -> bool:
+        mega = self.prepare_finalize.mega
+        return mega is not None and _mega_kinds(mega)[1]
+
     def _recv_bound(self, arena_rows: int) -> int | None:
         """Recv-row bound for this step, or None when it does not shrink.
 
@@ -715,6 +719,7 @@ class MoriV2ModularKernel(mk.FusedMoEModularKernel):
         topk_ids: torch.Tensor,
         shared_add: torch.Tensor | None = None,
         shared_ready: torch.cuda.Event | None = None,
+        shared_experts=None,
         **kwargs,
     ) -> torch.Tensor:
         """``shared_add``, the shared expert's output handed down by
@@ -820,6 +825,14 @@ class MoriV2ModularKernel(mk.FusedMoEModularKernel):
         self._assert_recipe_matches(mega, kwargs)
 
         ids = topk_ids.to(torch.int32).contiguous()
+        shared_kwargs = (
+            {"shared_add": shared_add, "shared_ready": shared_ready}
+            if shared_experts is None
+            else {"shared_experts": shared_experts}
+        )
+        a2_scale = kwargs.get("a2_scale")
+        if a2_scale is not None:
+            shared_kwargs["a2_scale"] = a2_scale
         return mega(
             hidden_states.contiguous(),
             topk_weights.to(torch.float32).contiguous(),
@@ -831,13 +844,11 @@ class MoriV2ModularKernel(mk.FusedMoEModularKernel):
             bias1=kwargs.get("bias1"),
             bias2=kwargs.get("bias2"),
             a1_scale=kwargs.get("a1_scale"),
-            a2_scale=kwargs.get("a2_scale"),
             recv_token_bound=self._recv_bound(
                 self.prepare_finalize.num_dispatchers() * mega.max_tokens_per_rank,
             ),
             combine_wire=self.prepare_finalize.combine_wire_for_step(),
-            shared_add=shared_add,
-            shared_ready=shared_ready,
+            **shared_kwargs,
         )
 
     @staticmethod

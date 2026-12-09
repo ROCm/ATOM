@@ -514,6 +514,10 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # the gfx1250-capable path. Only takes effect when the mori all2all path is
     # active (dp_size>1 + expert-parallel + mori installed).
     "ATOM_MORI_V2": lambda: os.getenv("ATOM_MORI_V2", "0") == "1",
+    # DeepSeek V4.1 native MXFP8 shared experts in gfx1250 fused scatter.
+    "ATOM_MORI_V2_MXFP8_SHARED": lambda: (
+        os.getenv("ATOM_MORI_V2_MXFP8_SHARED", "0") == "1"
+    ),
     # --all2all-backend low-latency as vLLM runs it: mori's InterNodeV1LL, at
     # the launch geometry its handle was built with, when the EP group spans
     # nodes, and the IntraNode kernel within a node. Off keeps aiter's mapping,
