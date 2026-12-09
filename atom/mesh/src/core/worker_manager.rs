@@ -147,11 +147,29 @@ impl WorkerManager {
         }
     }
 
+    /// Every worker's load, `-1` for a worker without one. A `/metrics` body the parser
+    /// rejects is logged at debug level here: the load monitor, which reads on every
+    /// tick, is the one that warns of it.
     pub async fn get_all_worker_loads(
         worker_registry: &WorkerRegistry,
         client: &reqwest::Client,
         backend: BackendType,
     ) -> WorkerLoadsResult {
+        let (result, bodies) = Self::read_worker_loads(worker_registry, client, backend).await;
+        for (base, verdict) in bodies {
+            if let Err(reason) = verdict {
+                debug!(worker = %base, error = %reason, "Cannot parse the worker's load gauges");
+            }
+        }
+        result
+    }
+
+    /// [`Self::get_all_worker_loads`], with what each read said of an instance's body.
+    pub(crate) async fn read_worker_loads(
+        worker_registry: &WorkerRegistry,
+        client: &reqwest::Client,
+        backend: BackendType,
+    ) -> (WorkerLoadsResult, Vec<BodyVerdict>) {
         let workers = worker_registry.get_all();
         let total_workers = workers.len();
 
@@ -177,27 +195,84 @@ impl WorkerManager {
             let client = client.clone();
             async move {
                 let fetched = fetch_base_loads(&client, &base, &group, backend).await;
-                group
-                    .into_iter()
-                    .map(|worker| {
-                        let load = fetched.get(worker.url()).copied().unwrap_or(-1);
-                        worker_load_info(&worker, load)
-                    })
-                    .collect::<Vec<_>>()
+                (base, group, fetched)
             }
         }))
         .await;
-        for group in group_loads {
-            loads.extend(group);
+        let mut bodies = Vec::new();
+        for (base, group, fetched) in group_loads {
+            let fetched = match fetched {
+                Ok(fetched) => {
+                    if !fetched.is_empty() {
+                        bodies.push((base, Ok(())));
+                    }
+                    fetched
+                }
+                Err(reason) => {
+                    bodies.push((base, Err(reason)));
+                    HashMap::new()
+                }
+            };
+            for worker in group {
+                let load = fetched.get(worker.url()).copied().unwrap_or(-1);
+                loads.push(worker_load_info(&worker, load));
+            }
         }
 
         let successful = loads.iter().filter(|info| info.load >= 0).count();
         let failed = loads.iter().filter(|info| info.load < 0).count();
-        WorkerLoadsResult {
+        let result = WorkerLoadsResult {
             loads,
             total_workers,
             successful,
             failed,
+        };
+        (result, bodies)
+    }
+}
+
+/// What a read of an instance's loads said of its `/metrics` body, by the instance's
+/// base URL: `Ok` when a worker of it has a load, `Err` with the parser's reason when
+/// the parser rejects the metrics read of it. An instance with neither did not answer
+/// or exports no load.
+pub(crate) type BodyVerdict = (String, Result<(), String>);
+
+/// The instances whose `/metrics` the parser rejected at their last read. An engine
+/// exports what the parser rejects for as long as it runs: the rejection is told when
+/// it starts and when it ends, not on every tick it lasts.
+#[derive(Default)]
+struct RejectedBodies(HashSet<String>);
+
+impl RejectedBodies {
+    /// Notes whether the parser rejects `base`'s body now. `true` when that differs
+    /// from its read before, a first rejection included.
+    fn note(&mut self, base: &str, rejected: bool) -> bool {
+        if rejected {
+            self.0.insert(base.to_string())
+        } else {
+            self.0.remove(base)
+        }
+    }
+
+    /// Logs a tick's verdicts: a rejection as a warning when it starts, with the
+    /// worker and the parser's reason, and at debug level while it lasts.
+    fn log(&mut self, bodies: &[BodyVerdict]) {
+        for (base, verdict) in bodies {
+            let changed = self.note(base, verdict.is_err());
+            match verdict {
+                Err(reason) if changed => warn!(
+                    worker = %base,
+                    error = %reason,
+                    "Cannot parse the worker's load gauges: it has no sampled load, and power_of_two compares the router's own request counts for it. Logged at debug level while it lasts"
+                ),
+                Err(reason) => {
+                    debug!(worker = %base, error = %reason, "Cannot parse the worker's load gauges")
+                }
+                Ok(()) if changed => {
+                    info!(worker = %base, "The worker's load gauges are parsed again")
+                }
+                Ok(()) => {}
+            }
         }
     }
 }
@@ -216,53 +291,55 @@ fn worker_load_info(worker: &Arc<dyn Worker>, load: isize) -> WorkerLoadInfo {
 
 /// One request per instance. A failed fetch leaves every worker in the group
 /// out of the map, which [`WorkerManager::get_all_worker_loads`] reports as `-1`.
+/// `Err` is why the parser rejects the metrics read of the instance's `/metrics`:
+/// none of its workers has a load then either.
 async fn fetch_base_loads(
     client: &reqwest::Client,
     base: &str,
     group: &[Arc<dyn Worker>],
     backend: BackendType,
-) -> HashMap<String, isize> {
+) -> Result<HashMap<String, isize>, String> {
     let api_key = group.first().and_then(|worker| worker.api_key().clone());
     if backend == BackendType::Atom {
         let Some(body) = get_text(client, &format!("{base}/metrics"), api_key.as_deref()).await
         else {
-            return HashMap::new();
+            return Ok(HashMap::new());
         };
-        let ranks = parse_atom_rank_loads(&body);
-        return group
+        let ranks = parse_atom_rank_loads(&body)?;
+        return Ok(group
             .iter()
             .filter_map(|worker| {
                 let load = atom_load(&ranks, worker.dp_rank())?;
                 Some((worker.url().to_string(), load))
             })
-            .collect();
+            .collect());
     }
     if backend == BackendType::Vllm {
         let Some(body) = get_text(client, &format!("{base}/metrics"), api_key.as_deref()).await
         else {
-            return HashMap::new();
+            return Ok(HashMap::new());
         };
-        let engines = parse_vllm_engine_loads(&body);
-        return group
+        let engines = parse_vllm_engine_loads(&body)?;
+        return Ok(group
             .iter()
             .filter_map(|worker| {
                 let load = vllm_load(&engines, worker.dp_rank())?;
                 Some((worker.url().to_string(), load))
             })
-            .collect();
+            .collect());
     }
 
+    let mut loads = HashMap::new();
     let body = match get_text(client, &format!("{base}/get_load"), api_key.as_deref()).await {
         Some(body) => body,
-        None => return HashMap::new(),
+        None => return Ok(loads),
     };
     let Ok(json) = serde_json::from_str::<Value>(&body) else {
-        return HashMap::new();
+        return Ok(loads);
     };
     let Some(total) = sum_num_tokens(&json) else {
-        return HashMap::new();
+        return Ok(loads);
     };
-    let mut loads = HashMap::new();
     for worker in group {
         // An instance total is not a per-rank load. DP ranks stay absent so
         // power_of_two falls back to its local request count.
@@ -270,7 +347,7 @@ async fn fetch_base_loads(
             loads.insert(worker.url().to_string(), total);
         }
     }
-    loads
+    Ok(loads)
 }
 
 pub(crate) async fn get_text(
@@ -313,17 +390,16 @@ pub(crate) struct AtomRankLoads {
 /// ATOM's per-rank scheduler gauge, the one metric read of its `/metrics`.
 const ATOM_SCHEDULER_REQUESTS: &str = "atom:scheduler_requests";
 
-/// The requests each DP rank's scheduler holds. A body without the gauge gives no rank.
+/// The requests each DP rank's scheduler holds. A body without the gauge gives no rank;
+/// `Err` is why the parser rejects the gauge's lines.
 ///
 /// `atom:dp_inflight_requests` is not read: it is the engine's own bookkeeping for
 /// balancing its DP ranks. The engine charges it for each request it places on a rank,
 /// a router's explicit rank included, but only while that balancing tracks load: under
 /// `--dp-load-balance round_robin` every rank exports 0, as does a single engine.
-pub(crate) fn parse_atom_rank_loads(body: &str) -> AtomRankLoads {
+pub(crate) fn parse_atom_rank_loads(body: &str) -> Result<AtomRankLoads, String> {
+    let metrics = PrometheusText::parse(body, &[ATOM_SCHEDULER_REQUESTS])?;
     let mut loads = AtomRankLoads::default();
-    let Some(metrics) = PrometheusText::parse(body, &[ATOM_SCHEDULER_REQUESTS]) else {
-        return loads;
-    };
     for (labels, requests) in metrics.samples(ATOM_SCHEDULER_REQUESTS) {
         let Some(rank) = labels.get("dp_rank").and_then(|rank| rank.parse().ok()) else {
             continue;
@@ -338,7 +414,7 @@ pub(crate) fn parse_atom_rank_loads(body: &str) -> AtomRankLoads {
             loads.decode.insert(rank);
         }
     }
-    loads
+    Ok(loads)
 }
 
 /// The requests of DP rank `rank`, or of the instance for a worker without one. A rank
@@ -372,12 +448,13 @@ const VLLM_GAUGES: [&str; 3] = [
 ];
 
 /// Running, waiting and KV usage (a 0-1 fraction) per `engine` label. A gauge the
-/// body lacks for an engine stays `None`.
-pub(crate) fn parse_vllm_engine_loads(body: &str) -> HashMap<String, [Option<f64>; 3]> {
+/// body lacks for an engine stays `None`; `Err` is why the parser rejects the gauges'
+/// lines.
+pub(crate) fn parse_vllm_engine_loads(
+    body: &str,
+) -> Result<HashMap<String, [Option<f64>; 3]>, String> {
+    let metrics = PrometheusText::parse(body, &VLLM_GAUGES)?;
     let mut engines: HashMap<String, [Option<f64>; 3]> = HashMap::new();
-    let Some(metrics) = PrometheusText::parse(body, &VLLM_GAUGES) else {
-        return engines;
-    };
     for (index, name) in VLLM_GAUGES.into_iter().enumerate() {
         for (labels, value) in metrics.samples(name) {
             if let Some(engine) = labels.get("engine") {
@@ -385,7 +462,7 @@ pub(crate) fn parse_vllm_engine_loads(body: &str) -> HashMap<String, [Option<f64
             }
         }
     }
-    engines
+    Ok(engines)
 }
 
 /// `1000 * (running + waiting)` plus the KV per-mille as a tie-break, over engine
@@ -518,6 +595,7 @@ impl LoadMonitor {
         tx: watch::Sender<HashMap<String, isize>>,
     ) {
         let mut interval_timer = tokio::time::interval(interval);
+        let mut rejected = RejectedBodies::default();
 
         loop {
             interval_timer.tick().await;
@@ -529,8 +607,9 @@ impl LoadMonitor {
                 continue;
             }
 
-            let result =
-                WorkerManager::get_all_worker_loads(&worker_registry, &client, backend).await;
+            let (result, bodies) =
+                WorkerManager::read_worker_loads(&worker_registry, &client, backend).await;
+            rejected.log(&bodies);
             let loads = cacheable_loads(&result.loads);
 
             // An empty map is published too: loads from an earlier tick are stale, and
@@ -625,9 +704,15 @@ atom:requests_running 7.0
 atom:dp_inflight_requests{rank="0"} 7.0
 "#;
 
+    /// A sample of the gauge whose value is no number, which the parser rejects.
+    const NOT_A_NUMBER: &str = r#"# HELP atom:scheduler_requests Requests by scheduler state; waiting excludes KV waits.
+# TYPE atom:scheduler_requests gauge
+atom:scheduler_requests{dp_rank="0",engine_role="default",state="running"} many
+"#;
+
     #[test]
     fn atom_loads_come_from_the_scheduler_gauge_where_dp_inflight_is_zero() {
-        let ranks = parse_atom_rank_loads(DP2_ROUND_ROBIN);
+        let ranks = parse_atom_rank_loads(DP2_ROUND_ROBIN).unwrap();
         assert_eq!(ranks.ranks, HashMap::from([(0, 4.0), (1, 9.0)]));
         assert!(ranks.decode.is_empty());
         assert_eq!(atom_load(&ranks, Some(0)), Some(4));
@@ -650,7 +735,7 @@ atom:scheduler_requests{dp_rank="1",engine_role="default",state="running"} 4.0
 atom:scheduler_requests{dp_rank="1",engine_role="default",state="waiting"} 0.0
 atom:scheduler_requests{dp_rank="1",engine_role="default",state="waiting_kv"} 0.0
 "#;
-        let ranks = parse_atom_rank_loads(body);
+        let ranks = parse_atom_rank_loads(body).unwrap();
         assert_eq!(atom_load(&ranks, Some(0)), Some(9));
         assert_eq!(atom_load(&ranks, Some(1)), Some(4));
     }
@@ -669,7 +754,7 @@ atom:scheduler_requests{dp_rank="1",engine_role="decode",state="running"} 4.0
 atom:scheduler_requests{dp_rank="1",engine_role="decode",state="waiting"} 0.0
 atom:scheduler_requests{dp_rank="1",engine_role="decode",state="waiting_kv"} 3.0
 "#;
-        let ranks = parse_atom_rank_loads(body);
+        let ranks = parse_atom_rank_loads(body).unwrap();
         assert_eq!(ranks.decode, HashSet::from([1]));
         // A worker without a rank holds the instance's 7, not 10; a rank holds its own.
         assert_eq!(atom_load(&ranks, None), Some(7));
@@ -687,7 +772,7 @@ atom:scheduler_requests{dp_rank="1",engine_role="decode",state="waiting_kv"} 3.0
              # TYPE atom:scheduler_requests gauge\n"
         );
         for body in [NO_SCHEDULER_GAUGE, &no_sample, "", "Bad Gateway"] {
-            let ranks = parse_atom_rank_loads(body);
+            let ranks = parse_atom_rank_loads(body).unwrap();
             assert_eq!(atom_load(&ranks, None), None, "{body}");
             assert_eq!(atom_load(&ranks, Some(0)), None, "{body}");
         }
@@ -740,6 +825,54 @@ atom:scheduler_requests{dp_rank="1",engine_role="decode",state="waiting_kv"} 3.0
         assert_eq!((load(4), load(5)), (-1, -1));
         assert_eq!((result.successful, result.failed), (4, 2));
         assert_eq!(cacheable_loads(&result.loads).len(), 4);
+    }
+
+    #[tokio::test]
+    async fn a_rejected_body_is_told_by_instance_with_the_parsers_reason() {
+        let rejected = metrics_server(NOT_A_NUMBER).await;
+        let read = metrics_server(ONE_ENGINE).await;
+        let no_gauge = metrics_server(NO_SCHEDULER_GAUGE).await;
+        let workers: Vec<Arc<dyn Worker>> = vec![
+            Arc::new(DPAwareWorkerBuilder::new(&rejected, 0, 2).build()),
+            Arc::new(DPAwareWorkerBuilder::new(&rejected, 1, 2).build()),
+            Arc::new(BasicWorkerBuilder::new(&read).build()),
+            Arc::new(BasicWorkerBuilder::new(&no_gauge).build()),
+            Arc::new(BasicWorkerBuilder::new("http://127.0.0.1:1").build()),
+        ];
+        let registry = WorkerRegistry::new();
+        for worker in &workers {
+            registry.register(Arc::clone(worker));
+        }
+
+        let (result, mut bodies) =
+            WorkerManager::read_worker_loads(&registry, &reqwest::Client::new(), BackendType::Atom)
+                .await;
+        // One verdict for the rejected instance, not one for each of its ranks, and
+        // none for an instance without the gauge or for one that does not answer.
+        let reason = "expected number at column 76 of `atom_scheduler_requests{dp_rank=\"0\",engine_role=\"default\",state=\"running\"} many`";
+        let mut want = vec![(rejected, Err(reason.to_string())), (read, Ok(()))];
+        bodies.sort();
+        want.sort();
+        assert_eq!(bodies, want);
+        // Neither rank of the rejected instance has a load.
+        assert_eq!((result.successful, result.failed), (1, 4));
+    }
+
+    #[test]
+    fn a_rejection_is_news_when_it_starts_and_when_it_ends() {
+        let mut rejected = RejectedBodies::default();
+        let (a, b) = ("http://a:8000", "http://b:8000");
+        assert!(!rejected.note(a, false));
+        // Told once for each instance, not at the reads after.
+        assert!(rejected.note(a, true));
+        assert!(!rejected.note(a, true));
+        assert!(rejected.note(b, true));
+        assert!(!rejected.note(a, true));
+        // Parsed again, then rejected again.
+        assert!(rejected.note(a, false));
+        assert!(!rejected.note(a, false));
+        assert!(rejected.note(a, true));
+        assert!(!rejected.note(b, true));
     }
 
     #[test]

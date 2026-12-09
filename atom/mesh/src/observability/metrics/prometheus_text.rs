@@ -3,16 +3,9 @@
 //! samples of the metrics a caller names, by the name the engine writes, and their
 //! labels by name.
 
-use std::sync::atomic::{AtomicBool, Ordering};
-
 use openmetrics_parser::{
     prometheus::parse_prometheus, LabelSet, MetricsExposition, PrometheusType, PrometheusValue,
 };
-use tracing::{debug, warn};
-
-/// Set by the first body the parser rejects, which is logged as a warning; the ones
-/// after it, one each time a rejected engine is read again, are logged at debug level.
-static REJECTED_A_BODY: AtomicBool = AtomicBool::new(false);
 
 /// The metrics a caller reads of one `/metrics` body, parsed once.
 pub(crate) struct PrometheusText {
@@ -28,33 +21,22 @@ impl PrometheusText {
     /// here. vLLM has exported `vllm:request_queue_time_seconds`, a histogram, with a
     /// negative sum after requests ended in an error.
     ///
-    /// `None` when the parser rejects a line of these metrics: none of their samples
-    /// is read then. It takes what Prometheus client libraries write, which is less
-    /// than the text format allows: no blank inside a label block, for one. A body
-    /// without a line of these metrics, an error page for one, has no sample.
-    pub(crate) fn parse(body: &str, names: &[&str]) -> Option<Self> {
+    /// `Err` when the parser rejects a line of these metrics: none of their samples is
+    /// read then. The error is the parser's reason on one line, for the caller to tell
+    /// with the worker whose body it is. The parser takes what Prometheus client
+    /// libraries write, which is less than the text format allows: no blank inside a
+    /// label block, for one. A body without a line of these metrics, an error page for
+    /// one, has no sample.
+    pub(crate) fn parse(body: &str, names: &[&str]) -> Result<Self, String> {
         let text = parser_text(body, names);
         let names = names.iter().map(|name| parser_name(name)).collect();
         // The grammar takes no empty text.
-        if text.is_empty() {
-            let exposition = MetricsExposition::new();
-            return Some(Self { names, exposition });
-        }
-        match parse_prometheus(&text) {
-            Ok(exposition) => Some(Self { names, exposition }),
-            Err(e) => {
-                let error = one_line(&e.to_string());
-                if REJECTED_A_BODY.swap(true, Ordering::Relaxed) {
-                    debug!(%error, "Cannot parse the Prometheus text");
-                } else {
-                    warn!(
-                        %error,
-                        "Cannot parse an engine's Prometheus text: none of its samples is read. Further bodies like it are logged at debug level"
-                    );
-                }
-                None
-            }
-        }
+        let exposition = if text.is_empty() {
+            MetricsExposition::new()
+        } else {
+            parse_prometheus(&text).map_err(|e| one_line(&e.to_string()))?
+        };
+        Ok(Self { names, exposition })
     }
 
     /// The finite samples, in the body's order, of the gauge or untyped metric an engine
@@ -133,15 +115,27 @@ fn parser_name(name: &str) -> String {
     name.replace(':', "_")
 }
 
-/// A parser error on one line: a syntax error spans several, with its position on the
-/// first and what the grammar expected there on the last.
+/// A parser error on one line. A syntax error spans several: its position, the line at
+/// that position and, last, what the grammar expected there. The position counts the
+/// lines the parser was given, not the body's, so the line itself is told, with the
+/// column.
 fn one_line(error: &str) -> String {
-    let mut lines = error.lines().map(str::trim).filter(|line| !line.is_empty());
-    let first = lines.next().unwrap_or_default();
-    match lines.next_back() {
-        Some(last) => format!("{first} {last}"),
-        None => first.to_string(),
-    }
+    let lines: Vec<&str> = error
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .collect();
+    // ` --> 1:15`, `|`, `1 | <the line>`, `| ^---`, `|`, `= expected labelname`.
+    let syntax_error = || {
+        let [position, _, line, .., expected] = lines.as_slice() else {
+            return None;
+        };
+        let (_, column) = position.strip_prefix("--> ")?.rsplit_once(':')?;
+        let (_, line) = line.split_once(" | ")?;
+        let expected = expected.strip_prefix("= ")?;
+        Some(format!("{expected} at column {column} of `{line}`"))
+    };
+    syntax_error().unwrap_or_else(|| lines.join(" "))
 }
 
 #[cfg(test)]
@@ -408,18 +402,41 @@ vllm:num_requests_running{engine="0",model_name="m"} 4.0
             "# TYPE up untyped\nup 1\n",
         ] {
             let body = format!("# TYPE down gauge\ndown 0\n{up}");
-            assert!(PrometheusText::parse(&body, &["down"]).is_some(), "{body}");
+            assert!(PrometheusText::parse(&body, &["down"]).is_ok(), "{body}");
             assert!(
-                PrometheusText::parse(&body, &["up", "down"]).is_none(),
+                PrometheusText::parse(&body, &["up", "down"]).is_err(),
                 "{body}"
             );
         }
     }
 
     #[test]
-    fn a_syntax_error_is_logged_on_one_line() {
+    fn a_rejected_line_is_told_with_the_parsers_reason() {
+        let reason = |body: &str| PrometheusText::parse(body, &["up"]).err().unwrap();
+        // A syntax error names the line and the column, not a position in a text the
+        // parser alone was given: here the line is the body's third.
+        assert_eq!(
+            reason("# TYPE down gauge\ndown 0\nup{engine=\"0\", model_name=\"m\"} 1\n"),
+            "expected labelname at column 15 of `up{engine=\"0\", model_name=\"m\"} 1`"
+        );
+        assert_eq!(
+            reason("up{engine=\"0\"} 1\nup{engine=\"1\"} one\n"),
+            "expected number at column 16 of `up{engine=\"1\"} one`"
+        );
+        // Another error is one line as the parser words it.
+        assert_eq!(
+            reason("up{engine=\"0\"} 1\nup{engine=\"0\"} 2\n"),
+            "Found two metrics with the same labelset"
+        );
+    }
+
+    #[test]
+    fn a_syntax_error_is_told_on_one_line() {
         let syntax = " --> 1:15\n  |\n1 | up{engine=\"0\", model_name=\"m\"} 1\n  |               ^---\n  |\n  = expected labelname";
-        assert_eq!(one_line(syntax), "--> 1:15 = expected labelname");
+        assert_eq!(
+            one_line(syntax),
+            "expected labelname at column 15 of `up{engine=\"0\", model_name=\"m\"} 1`"
+        );
         let other = "Found two metrics with the same labelset";
         assert_eq!(one_line(other), other);
     }

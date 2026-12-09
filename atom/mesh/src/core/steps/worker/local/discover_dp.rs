@@ -111,7 +111,7 @@ async fn get_vllm_dp_size(url: &str, api_key: Option<&str>) -> Result<usize, Str
         .ok_or_else(|| format!("Failed to read {}", endpoint))?;
     let gauge = "vllm:engine_sleep_state";
     let metrics = PrometheusText::parse(&body, &[gauge])
-        .ok_or_else(|| format!("Cannot parse {} at {}", gauge, endpoint))?;
+        .map_err(|reason| format!("Cannot parse {} at {}: {}", gauge, endpoint, reason))?;
     let mut engines: Vec<String> = metrics
         .samples(gauge)
         .filter_map(|(labels, _)| labels.get("engine").map(str::to_string))

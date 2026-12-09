@@ -114,7 +114,7 @@ async fn loads_by_url(workers: &[Arc<dyn Worker>]) -> (WorkerLoadsResult, HashMa
 
 #[test]
 fn parse_reads_three_gauges_per_engine() {
-    let engines = parse_vllm_engine_loads(TWO_ENGINES);
+    let engines = parse_vllm_engine_loads(TWO_ENGINES).unwrap();
     assert_eq!(engines.len(), 2);
     assert_eq!(engines["0"], [Some(3.0), Some(1.0), Some(0.5)]);
     assert_eq!(engines["1"], [Some(2.0), Some(0.0), Some(0.25)]);
@@ -174,6 +174,22 @@ async fn dp_discovery_counts_engines_before_any_request() {
 async fn dp_discovery_counts_an_engine_that_has_served_no_request() {
     let partial = metrics_server(DP2_AFTER_ENGINE_0_SERVED).await;
     assert_eq!(get_dp_info(&partial, None, None).await.unwrap().dp_size, 2);
+}
+
+#[tokio::test]
+async fn dp_discovery_tells_why_the_parser_rejects_the_engines() {
+    // The same engine twice.
+    let twice = metrics_server(
+        "# TYPE vllm:engine_sleep_state gauge\n\
+         vllm:engine_sleep_state{engine=\"0\",model_name=\"m\",sleep_state=\"awake\"} 1.0\n\
+         vllm:engine_sleep_state{engine=\"0\",model_name=\"m\",sleep_state=\"awake\"} 1.0\n",
+    )
+    .await;
+    let err = get_dp_info(&twice, None, None).await.unwrap_err();
+    let reason = format!(
+        "Cannot parse vllm:engine_sleep_state at {twice}/metrics: Found two metrics with the same labelset"
+    );
+    assert!(err.ends_with(&reason), "{err}");
 }
 
 #[tokio::test]
