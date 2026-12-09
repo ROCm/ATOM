@@ -745,15 +745,15 @@ class DSparkDraftModel(nn.Module):
         under TP, where ``hidden`` splits evenly, each rank holds its share of
         the output columns and ``context_fc_out`` all-gathers them: no rank
         reads the whole weight. Else it is replicated."""
-        from aiter.dist.parallel_state import get_tp_group
+        from atom.model_ops import linear
 
-        from atom.model_ops.linear import ColumnParallelLinear, ReplicatedLinear
-
-        group = get_tp_group()
+        # The group `ColumnParallelLinear` itself splits over (linear's
+        # `get_tp_group`), so the split and its gather read one lookup.
+        group = linear.get_tp_group()
         split = group.world_size > 1 and hidden % group.world_size == 0
         self._fc_group = group if split else None
         self._fc_custom_ag = envs.ATOM_USE_CUSTOM_ALL_GATHER
-        cls = ColumnParallelLinear if split else ReplicatedLinear
+        cls = linear.ColumnParallelLinear if split else linear.ReplicatedLinear
         return cls(in_features, hidden, bias=False, quant_config=None, prefix="fc")
 
     def context_fc_out(self, taps: Sequence[torch.Tensor]) -> torch.Tensor:

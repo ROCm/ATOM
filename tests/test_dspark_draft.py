@@ -831,3 +831,23 @@ def test_m3_sleep_frees_the_pool_the_ctx_rope_plan_holds(monkeypatch):
     woken = _ctx_pool()
     assert draft._fused_ctx_rope(kv, pos, slots, attns(woken))
     assert draft._ctx_rope[0] is woken[0][0]
+
+
+@pytest.mark.parametrize("hidden, split", [(16, True), (18, False)])
+def test_build_context_fc_splits_over_linears_tp_group(monkeypatch, hidden, split):
+    """`build_context_fc` reads the TP group through `atom.model_ops.linear`,
+    the lookup `ColumnParallelLinear` splits over, so a stand-in group there
+    (the constructor fixtures' TP) drives both: column-parallel with a gather
+    group where ``hidden`` splits evenly, replicated and no gather else."""
+    from atom.models.dspark_draft import DSparkDraftModel
+
+    group = types.SimpleNamespace(rank_in_group=0, world_size=4)
+    with atom_without_aiter() as load:
+        linear = load("atom.model_ops.linear")
+        monkeypatch.setattr(linear, "get_tp_group", lambda: group)
+        draft = DSparkDraftModel()
+        fc = draft.build_context_fc(2 * hidden, hidden)
+        col = linear.ColumnParallelLinear
+    assert isinstance(fc, col) is split
+    assert draft._fc_group is (group if split else None)
+    assert fc.weight.shape[0] == (hidden // 4 if split else hidden)
