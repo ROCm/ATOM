@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+// Copyright (c) 2026 ATOM Project Contributors
 //! The store under the device pools of a share group, as the router counts it: an UMBP
 //! server with a DRAM store keeps what the group's pools held once they let go of it, and
 //! a rank of the group loads a prefix from there when no pool holds it. The server tells
