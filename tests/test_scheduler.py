@@ -437,7 +437,7 @@ class TestGroupPrefillTick:
         )
         sched.set_prefill_delayer(SimpleNamespace(is_local=local))
         decision = PrefillDecision(allow=True, prefillable_ranks=1)
-        assert sched._group_prefill_tick(decision) is (
+        assert sched._should_yield_decode_to_group_prefill(decision) is (
             recorded and not mixed and not local
         )
 

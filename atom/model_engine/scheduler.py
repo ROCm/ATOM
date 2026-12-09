@@ -1214,7 +1214,7 @@ class Scheduler:
         # on an estimated prefix, for the CoreManager (`_note_dp_reuse`).
         self.dp_reuse_reports: list[tuple] = []
 
-    def _group_prefill_tick(self, decision: PrefillDecision) -> bool:
+    def _should_yield_decode_to_group_prefill(self, decision: PrefillDecision) -> bool:
         """Whether a decode-only rank yields to a group prefill this tick.
 
         Separate phases yield for a peer's prefill graph. Mixed scheduling
@@ -2819,7 +2819,7 @@ class Scheduler:
         self._arrived_requests = 0
         delayer_allows = decision.allow
 
-        group_prefill_tick = self._group_prefill_tick(decision)
+        yield_decode = self._should_yield_decode_to_group_prefill(decision)
 
         if self.cost_balance and delayer_allows and self.prefill_delayer is not None:
             self._balance_prefill_step(prefill_cost)
@@ -3454,7 +3454,7 @@ class Scheduler:
                 total_tokens_num_prefill,
             )
 
-        if group_prefill_tick:
+        if yield_decode:
             return None
 
         # P/D demand was included before selecting these prefills, and admission
