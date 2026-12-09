@@ -588,8 +588,8 @@ def yield_pays(rows: int, w8: bool) -> bool:
     slabs or more: with one slab it has no x to hold back, and past one group
     the router's and latent's units hold its tasks back longer than its x
     costs them (bf16: -0.67 us/layer at S10, 0 at S5, +0.8 at S35 and S45).
-    On FP8 planes the yield costs: K2 2.6% slower with it at S15 (B3 at K4)
-    in each of 3 paired rounds, so FP8 keeps main's order."""
+    On FP8 planes it does not pay: K2 2.6% slower with it at S15 (B3 at K4),
+    1.9-3.6% in each of 3 paired rounds, so FP8 keeps main's order."""
     return not w8 and groups(rows) == 1 and len(gemv.slabs(HIDDEN, rows)) > 1
 
 
@@ -859,8 +859,9 @@ def load_route(c):
 
 # Past this width the latent lands after the route, so gathering it first
 # only delays the route table: S15 0.8% faster with it, S20 0.6% slower (bf16
-# planes). On FP8 planes it gains nothing at S15 (K2 within 0.05%, 3 paired
-# rounds of mixed sign), so FP8 keeps main's order (``latq_first``).
+# planes). On FP8 planes it shows no gain at S15 (K2 within 0.05% on average,
+# 3 paired rounds of mixed sign, +-3%), so FP8 keeps main's order
+# (``latq_first``).
 LATQ_FIRST_ROWS = 15
 # ``load_latq``'s passes a poll (five pairs each, ``POLL_MAX`` bounds the batch)
 LATQ_BATCH = 2
