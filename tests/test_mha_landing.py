@@ -16,9 +16,10 @@ import pytest
 import test_pd_chunked_transfer as protocol
 import torch
 from aiter_stub import stubbed_aiter
-from test_kv_transfer_plan import reference_gather_units
+from test_kv_transfer_plan import reference_gather_items, reference_gather_units
 from test_page_unit_layout import BLOCK, LAYERS, MTP, stage_layers, stage_pages
 
+from atom.kv_transfer.disaggregation.landing_scatter import DevicePointer
 from atom.kv_transfer.disaggregation.mooncake.landing import (
     LANDING_POOL_SLOTS,
     LANDING_SLOT_BYTES,
@@ -75,6 +76,29 @@ def host_gather(monkeypatch):
             gpu_gather if source.is_cuda else reference_gather_units
         )(source, *args),
     )
+
+
+@pytest.fixture
+def host_items(monkeypatch):
+    """The staged path's one `gather_items` launch a slot, on host tensors:
+    the rows read from host memory, and no item gathering on its own."""
+    launches = []
+
+    def base(c):
+        views = c._kv_source_views.values()
+        return DevicePointer(min(v.data_ptr() for v in views), torch.device("cpu"))
+
+    def run(*args):
+        launches.append(args[-1])
+        reference_gather_items(*args)
+
+    def per_item(*args):
+        raise AssertionError("an item launched its own gather")
+
+    monkeypatch.setattr(mc.MooncakeConnector, "_item_gather_base", base)
+    monkeypatch.setattr(mc, "gather_items", run)
+    monkeypatch.setattr(mc, "gather_units", per_item)
+    return launches
 
 
 def byte_view(buffers, address, size):
@@ -272,6 +296,23 @@ def test_full_transfer_matches_the_consumers_head(stage, rank, offer):
         assert [x["seq"] for x in h.ready] == list(range(len(h.ready)))
         h.recv.stage_done(21, h.pp_rank, 3, True, h.req["_landed_slots"])
         assert h.finished == [(21, False)]
+
+
+@pytest.mark.parametrize("stage", STAGES)
+@pytest.mark.parametrize("rank", range(4))
+@pytest.mark.parametrize("offer", [False, True])
+def test_one_gather_launch_a_slot_moves_the_same_bytes(stage, rank, offer, host_items):
+    """jgong5/ATOM#4584: a slot's items gather in one launch, not one each,
+    and land the same bytes, staged direct and landed alike."""
+    h = Harness(stage, rank, offer=offer)
+    # Slots two destination pages wide: several slots, most of several items.
+    slot = 2 * h.owned_page_bytes()
+    h.c._kv_staging = torch.empty((1, slot), dtype=torch.uint8)
+    assert h.send([3, 1, 2], [2, 0, 3])
+    h.check([3, 1, 2], [2, 0, 3])
+    assert len(host_items) == len(h.writes) > 1  # one launch a slot written
+    assert max(b.stop - b.first for b in host_items) > 1  # of several items
+    assert sum(b.stop - b.first for b in host_items) >= len(h.ours)
 
 
 @pytest.mark.parametrize("rank", range(4))
