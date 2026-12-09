@@ -2281,6 +2281,32 @@ class TestInitialRampFullChunk:
             assert self._report(sched, d)["full_chunk"] is False
 
 
+def test_delayer_gets_the_partial_count(seq_factory):
+    # waiting_requests counts every resumable partial; the delayer also gets
+    # how many of them there are (prefill_admit_policy adaptive's backlog
+    # flag subtracts them all), next to the has_partial flag
+    sched = Scheduler(
+        MockConfig(num_kvcache_blocks=100, max_model_len=128, max_num_seqs=4)
+    )
+    parts = [seq_factory(list(range(100 + 50 * i, 120 + 50 * i))) for i in range(2)]
+    for part in parts:
+        sched.add(part)
+    sched.schedule()
+    assert all(part in sched.running for part in parts)
+    for part in parts:
+        part.num_cached_tokens = 8
+        part.is_partial_prefill = True
+    sched._partial_prefill_count = 2
+    sched.add(seq_factory(list(range(10, 30))))
+    delayer = _RampDelayer()
+    sched.set_prefill_delayer(delayer)
+    sched.schedule()
+    report = delayer.reports[-1]
+    assert report["partial_requests"] == 2
+    assert report["waiting_requests"] == 3
+    assert report["has_partial"] is True
+
+
 class TestInitialRampWithTheDelayer:
     """The real delayer (DP 1, decode interval 2) and the real scheduler, with
     the engine's prefill report, from startup."""
@@ -4946,7 +4972,7 @@ class TestMixedBatch:
             self._ready_decode_seq(sched, seq_factory, [1, 2, 3, 4]) for _ in range(6)
         ]
         assert sched._prefill_limits().tokens == 64 - 6
-        sched._pp_inflight_token_block.update(seq.id for seq in seqs[:3])
+        sched._inflight_token_block.update(seq.id for seq in seqs[:3])
         assert sched._prefill_limits().tokens == 64 - 3
 
     def test_an_in_progress_prompt_keeps_a_chunk_under_a_full_reserve(

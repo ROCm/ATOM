@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026 ATOM Project Contributors
 """Kimi-K3's runner shares one peer buffer between K2 and the DSA indexer. A
 rank that finishes a layer's indexer runs MLA and then the next K2, whose AR
 pushes land on every peer from offset 0; a peer still polling its indexer's
@@ -7,9 +8,10 @@ last-pass hist must not have those pairs there. So the indexer's regions start
 past every K2 width's (``runner.ix_peer_offset``), at every width either runs."""
 
 import pytest
+from conftest import require_gpu_stack
 
-pytest.importorskip("flydsl", reason="the K3 kernels' layouts import FlyDSL")
-pytest.importorskip("aiter", reason="the K3 mono runner imports aiter.dist")
+require_gpu_stack("flydsl", reason="the K3 kernels' layouts import FlyDSL")
+require_gpu_stack("aiter", reason="the K3 mono runner imports aiter.dist")
 
 from atom.models.kimi_k3.mono.config import MAX_ROWS
 from atom.models.kimi_k3.mono.kernels import layer as k2

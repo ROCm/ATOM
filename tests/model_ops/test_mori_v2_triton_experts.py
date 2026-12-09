@@ -1,10 +1,12 @@
+# SPDX-License-Identifier: MIT
+# Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026 ATOM Project Contributors
 """The MoRI v2 MegaMoE glue, without a GPU or aiter: MegaMoE, aiter's recipe
 types, the cco communicators and triton_mega_moe are stand-ins, so what is
 checked is ATOM's side -- the Triton-experts branch, how layers share one
 MegaMoE, and the teardown order."""
 
 import enum
-import importlib.util
 import sys
 from dataclasses import dataclass
 from types import SimpleNamespace
@@ -12,10 +14,9 @@ from typing import ClassVar
 
 import pytest
 import torch
-from aiter_stub import stubbed_aiter
+from aiter_stub import importable, stubbed_aiter
 
-_NO_TRITON = importlib.util.find_spec("triton") is None
-_FAKE_TRITON = ("triton", "triton.language") if _NO_TRITON else ()
+_FAKE_TRITON = () if importable("triton") else ("triton", "triton.language")
 with stubbed_aiter("aiter.ops.flydsl.moe_common", "aiter.fused_moe", *_FAKE_TRITON):
     from atom.model_ops.fused_moe import mori_v2_prepare_finalize as mv2
 
@@ -334,6 +335,18 @@ def test_decode_step_reaches_triton_mega_moe(monkeypatch):
     assert call["n_local_experts"] == EPR
 
 
+def test_a_group_filling_the_arena_takes_no_bound(monkeypatch):
+    context = SimpleNamespace(
+        running_tokens_across_dp=[MAX_TOKENS] * WORLD,
+        running_tokens=MAX_TOKENS,
+        is_prefill=False,
+        running_tokens_are_unified=True,
+    )
+    (call,) = _forward(monkeypatch, _mega(), context)
+    # The group's rows reach the WORLD * MAX_TOKENS arena: no bound to pass.
+    assert call["recv_token_bound"] is None
+
+
 def test_no_context_keeps_the_full_arena(monkeypatch):
     (call,) = _forward(monkeypatch, _mega(), None)
     assert call["recv_token_bound"] is None and call["m_eff"] is None
@@ -407,3 +420,48 @@ def test_megamoe_is_handed_the_shared_output(monkeypatch):
     assert calls[0]["shared_add"] is None and calls[0]["shared_ready"] is None
     assert calls[1]["shared_add"] is shared and calls[1]["shared_ready"] is ready
     assert waited == []
+
+
+def _kernel_with_tile(recorded, max_tokens_per_rank=MAX_TOKENS):
+    mega = _mega()
+    mega.max_tokens_per_rank = max_tokens_per_rank
+    mega.m_tile = lambda recv_token_bound: recorded.append(recv_token_bound) or 64
+    prepare_finalize = SimpleNamespace(mega=mega, num_dispatchers=lambda: WORLD)
+    return mv2.MoriV2ModularKernel(prepare_finalize)
+
+
+def test_decode_m_tile_bounds_mega_m_tile_by_the_groups_total_decode_rows():
+    # rows_per_rank * dp_size, the same quantity forward()'s own recv_token_bound
+    # is (_recv_bound's sum(running_tokens_across_dp)), below the WORLD *
+    # MAX_TOKENS arena.
+    recorded = []
+    kernel = _kernel_with_tile(recorded)
+
+    tile = kernel.decode_m_tile(5, dp_size=4)
+
+    assert tile == 64
+    assert recorded == [20]
+
+
+def test_decode_m_tile_drops_the_bound_once_it_reaches_the_arena():
+    recorded = []
+    kernel = _kernel_with_tile(recorded)
+
+    tile = kernel.decode_m_tile(MAX_TOKENS, dp_size=WORLD)
+
+    assert tile == 64
+    assert recorded == [None]  # group rows == the arena: no bound
+
+
+def test_decode_m_tile_returns_none_before_a_transport_is_bound():
+    prepare_finalize = SimpleNamespace(mega=None, num_dispatchers=lambda: WORLD)
+    kernel = mv2.MoriV2ModularKernel(prepare_finalize)
+
+    assert kernel.decode_m_tile(10, dp_size=4) is None
+
+
+@pytest.mark.parametrize("rows_per_rank", [0, -5])
+def test_decode_m_tile_returns_none_for_non_positive_rows(rows_per_rank):
+    kernel = _kernel_with_tile([])
+
+    assert kernel.decode_m_tile(rows_per_rank, dp_size=4) is None

@@ -1,4 +1,6 @@
 # SPDX-License-Identifier: MIT
+# Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026 ATOM Project Contributors
 """Import ATOM modules without a GPU AITER build: `stubbed_aiter` for engine
 modules that bind a few `aiter.dist` names, `atom_under_stubs` /
 `atom_without_aiter` for model code that needs AITER's enums and Triton."""
@@ -13,7 +15,48 @@ from enum import Enum
 from types import SimpleNamespace
 from unittest.mock import MagicMock
 
+import pytest
 import torch
+
+
+def _gpu_stack_import_error() -> Exception | None:
+    """What importing aiter and triton raises here, or None."""
+    try:
+        importlib.import_module("aiter")
+        importlib.import_module("triton")
+    except Exception as e:  # noqa: BLE001 - any failure here means no stack
+        return e
+    return None
+
+
+def gpu_stack_missing() -> str | None:
+    """Why the aiter/triton GPU stack cannot run a kernel here, or None where
+    it can: aiter and triton import AND a GPU is visible.
+
+    `import aiter` alone does not answer it: an AITER build on a host with no
+    GPU (a compile-only host, `HIP_VISIBLE_DEVICES=`) still imports, its arch
+    probe deferred, and the submodule that binds a kernel then fails on the
+    missing device. It lives here, not in conftest, because this module is
+    also imported outside pytest (a test's subprocess imports
+    `tests.aiter_stub`), where there is no conftest to import from.
+    """
+    error = _gpu_stack_import_error()
+    if error is not None:
+        return f"needs the aiter/triton stack, absent here: {error}"
+    if not torch.cuda.is_available():
+        return "needs a GPU: aiter probes the arch of one"
+    return None
+
+
+def importable(name: str) -> bool:
+    """True if the package imports here, which `importlib.util.find_spec`
+    does not tell: a package can be found and still fail to import (a
+    package directory without its build)."""
+    try:
+        importlib.import_module(name)
+    except ImportError:
+        return False
+    return True
 
 
 @contextmanager
@@ -46,13 +89,50 @@ def stubbed_aiter(*extra: str):
     re-imported the module, got a different class, and raised
     ``PicklingError``.
 
-    A stand-in another test module left in ``sys.modules`` -- no file, no
-    ``__getattr__`` -- holds only what that module needed: ``test_pd_pp``
-    leaves ``aiter.dist.parallel_state`` with two functions, for connectors
-    that look them up at call time. It is kept, and for the duration also
-    serves every other name, as the stubs here do; a ``from ... import`` of
-    one it lacks raised ImportError at collection otherwise.
+    A stand-in a test put in ``sys.modules`` itself -- no file, no
+    ``__getattr__`` -- holds only what that test needed (an
+    ``aiter.dist.parallel_state`` with the two functions a connector looks
+    up at call time). It is kept, and for the duration also serves every
+    other name, as the stubs here do; a ``from ... import`` of one it lacks
+    raised ImportError otherwise.
+
+    AITER names `atom.quant_spec` resolves lazily and keeps are put back as
+    they were too (`_lazy_aiter_names_kept`).
     """
+    with _lazy_aiter_names_kept(), _aiter_modules_stubbed(extra):
+        yield
+
+
+@contextmanager
+def _lazy_aiter_names_kept():
+    """Put `atom.quant_spec`'s lazily resolved AITER names back as they were.
+
+    `_LazyAiterAttr` keeps what its first read resolved for the life of the
+    process, so a first read under a stand-in -- `QuantType.No` while a test's
+    fake `aiter` is installed -- would serve the stand-in's object to every
+    later test, and a test that needs the real one would pass or fail by
+    whichever file ran first in its process. The other way round as well: a
+    name resolved before against the real AITER is resolved again inside, so
+    the modules a test imports under the stub and `atom.quant_spec` hand out
+    the same `aiter` objects.
+    """
+    quant_spec = importlib.import_module("atom.quant_spec")
+    resolved = {
+        lazy: lazy._value
+        for lazy in vars(quant_spec).values()
+        if isinstance(lazy, quant_spec._LazyAiterAttr)
+    }
+    for lazy in resolved:
+        lazy._value = None
+    try:
+        yield
+    finally:
+        for lazy, value in resolved.items():
+            lazy._value = value
+
+
+@contextmanager
+def _aiter_modules_stubbed(extra: tuple[str, ...]):
     before = set(sys.modules)
     installed = []
     served = []
@@ -284,7 +364,8 @@ def stubbed_external_kernel_modules():
 @contextmanager
 def atom_under_stubs():
     """`importlib.import_module` against the stand-ins. ATOM modules first
-    imported here are dropped again afterwards, so no later test sees them."""
+    imported here are dropped again afterwards, and `atom.quant_spec`'s lazy
+    AITER names put back, so no later test sees them."""
     existing_atom_modules = {
         name: module
         for name, module in sys.modules.items()
@@ -293,7 +374,7 @@ def atom_under_stubs():
     # A package imported before keeps what it picks up meanwhile (a lazily
     # cached export, a submodule attribute) unless its namespace is put back.
     namespaces = {name: dict(vars(m)) for name, m in existing_atom_modules.items()}
-    with stubbed_external_kernel_modules():
+    with _lazy_aiter_names_kept(), stubbed_external_kernel_modules():
         try:
             yield importlib.import_module
         finally:
@@ -317,16 +398,23 @@ def atom_without_aiter():
     no GPU still imports, because its arch probe is deferred, and the
     submodule that binds a kernel then fails on the missing device. An ATOM
     module whose import chain reaches that submodule needs the stand-ins
-    there too. `gpu_stack_import` in tests/conftest.py draws the same line.
+    there too: the line `gpu_stack_missing` draws.
+
+    Such a host (AITER installed, no GPU) skips instead: ATOM modules
+    imported earlier in the process are bound to the real AITER's enums and
+    dtypes, and the stand-ins would hand the modules imported here another
+    AITER's, so a test would pass or fail by what its process imported
+    first. The CPU job, with no AITER at all, runs these under the stand-ins.
     """
-    try:
-        import aiter  # noqa: F401
-    except ImportError:
-        usable = False
-    else:
-        usable = torch.cuda.is_available()
-    if usable:
+    missing = gpu_stack_missing()
+    if missing is None:
         yield importlib.import_module
+    elif _gpu_stack_import_error() is None:
+        pytest.skip(
+            f"AITER is installed but cannot run here ({missing}); the CPU job "
+            "without AITER runs this under the stand-ins",
+            allow_module_level=True,
+        )
     else:
         with atom_under_stubs() as load:
             yield load

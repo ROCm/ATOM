@@ -22,6 +22,11 @@ the rows given, the sums local. "Own columns" below: the rank's, or all.
    output), the three sums ``engram_post_wkv`` reduces (r^2, k^2, (r w) k)
    over the own columns pushed to every rank (ENG), every rank's added in
    rank order, the gate, and r + gate v (bf16) into ``out``'s own columns.
+   The gate weight w is ``q_weight * k_weight`` (bf16 each, read in place),
+   multiplied in f32 here: the product of two bf16 values is exact in f32, the
+   same bits as ATOM's ``EngramOp.gate_weight`` (a derived copy, re-derived
+   after an in-place update: ``weight_refresh.refresh_model_copies``), with no
+   copy to keep in step.
 
 The sums run in another order than the original kernels'; every rounding
 point is the original's. The other columns of ``out`` are not written (the
@@ -42,13 +47,17 @@ from atom.models.deepseek_v41.mono.kernels.attn_pre import (
     gemv_fp8_mfmas,
     lds_row,
 )
-from atom.models.deepseek_v41.mono.kernels.dims import HC, HIDDEN, Dims
-from atom.models.deepseek_v41.mono.kernels.mailbox import Mailbox, preg
-from atom.models.deepseek_v41.mono.kernels.mx import AMAX_FLOOR
-from atom.models.deepseek_v41.mono.kernels.peer_layout import peer_offsets
-from atom.models.deepseek_v41.mono.kernels.red import acc_sum
+from atom.models.deepseek_v41.mono.kernels.dims import HC, HIDDEN
+from atom.models.deepseek_v41.mono.kernels.peer_layout import (
+    PeerKey,
+    WriterGroup,
+    peer_layout,
+    step_epoch,
+)
 from atom.models.deepseek_v41.mono.sources import SOURCES
-from atom.mono.device.mx import FP8_MAX, clamp_fp8, code_ceil, rcp_pow2
+from atom.mono.device.gemv import acc_sum
+from atom.mono.device.lane_max import lane_amax
+from atom.mono.device.mx import clamp_fp8, quantize_fp8_code
 from atom.mono.device.ops import (
     CM_DEV,
     bf2_f32,
@@ -62,12 +71,13 @@ from atom.mono.device.ops import (
     rsrc,
     traced,
 )
-from atom.mono.device.ranks import peer_bases
-from atom.mono.device.sync import publish
-from atom.mono.plan.build_key import key_tuple
+from atom.mono.device.ranks import group_view
+from atom.mono.device.sync import Mailbox, preg, publish
+from atom.mono.plan.build_key import key_tuple, parallel_tag
 from atom.mono.plan.execution import BLOCKS, THREADS, WAVES
 from atom.mono.plan.trace import enter_stage
 from atom.mono.runtime.abi import KernelAbi
+from atom.mono.runtime.kernels import builds
 
 _CURRENT_STREAM = fx.Stream(None)
 
@@ -78,8 +88,8 @@ PREFETCH = 3  # row groups' weights in flight a CTA past the one it multiplies
 
 ABI = KernelAbi(
     (
-        "res", "sub", "post", "comb", "emb", "w", "ws", "gate_w", "out", "parts",
-        "sym", "peers", "rank", "layer",
+        "res", "sub", "post", "comb", "emb", "w", "ws", "gate_q", "gate_k", "out",
+        "parts", "sym", "peers", "rank", "layer",
     )
 )  # fmt: skip
 
@@ -93,9 +103,18 @@ class EngramBuild:
     # the residual column-sharded (every rank its columns of every row, the
     # gate's sums exchanged); else every column of ``rows`` on this rank
     split: bool = True
+    # 0: both stages, the gate waiting on the projection's EPF flags; 1: the
+    # projection alone, no flag (``host_project``: in a host layer's launch);
+    # 2: the gate alone, on the PARTS an earlier launch left (the stream
+    # orders them)
+    mode: int = 0
+    # the CTAs the projection is placed on (a host layer's idle CTAs)
+    ctas: int = BLOCKS
 
     def __post_init__(self):
         assert HIDDEN % (self.ranks * RG) == 0
+        assert self.mode in (0, 1, 2)
+        assert self.parts <= self.ctas <= BLOCKS
         assert WIDTH % PART == 0 and PART // 128 == WAVES, "a K step a wave"
         assert self.rows * HC <= BLOCKS, "a (row, stream) a CTA"
         assert self.lds_words * 4 <= 160 * 1024
@@ -110,6 +129,11 @@ class EngramBuild:
     def ranks(self) -> int:
         """The ranks a row's columns are split over."""
         return self.tp if self.split else 1
+
+    @property
+    def peer(self) -> PeerKey:
+        """The step's peer layout (``peer_layout``; never DP attention's)."""
+        return PeerKey.of(self.step_rows, self.tp)
 
     @property
     def own(self) -> int:
@@ -131,7 +155,7 @@ class EngramBuild:
 
     @property
     def gctas(self) -> int:
-        return BLOCKS // self.parts * self.parts
+        return self.ctas // self.parts * self.parts
 
     @property
     def stride(self) -> int:
@@ -198,11 +222,9 @@ def quantize_part(c, part):
         )  # fmt: skip
         x = [bf2_f32(v[e // 2])[e % 2] for e in range(4)]
         amax = fx.max(fx.max(abs(x[0]), abs(x[1])), fx.max(abs(x[2]), abs(x[3])))
-        amax = butterfly(amax, (1, 2, 4), fx.max)
-        code = code_ceil(
-            fx.max(amax, fx.Float32(AMAX_FLOOR)) * fx.Float32(1.0 / FP8_MAX)
-        )
-        q = [clamp_fp8(e * rcp_pow2(code)) for e in x]
+        amax = lane_amax(amax, 8)
+        code, inv = quantize_fp8_code(amax)
+        q = [clamp_fp8(e * inv) for e in x]
         if live:
             fx.ptr_store(fp8_pack4(*q), c["lds"] + (t * p.x_row + w))
             if w % 8 == 0:
@@ -239,7 +261,8 @@ def project(c):
             g = j + i * p.stride
             if g < p.groups:
                 _group(c, part, g, q[i])
-        publish(c["mb"].put, c["epf"], t, 1, tid == 0)
+        if const_expr(p.mode == 0):
+            publish(c["mb"].put, c["epf"], t, 1, tid == 0)
 
 
 @traced
@@ -329,8 +352,11 @@ def gate(c, i):
         for h in range_constexpr(1, HC):
             v = fx.Float32(fmath.fma(rr[h], comb_b[h], v))
         rs.append(bf16_round(v))
-        ws.append(_ld_f32(a["gate_w"], b * HIDDEN + col))
-    await_project(c)
+        # the gate weight q k: exact in f32 (two bf16 significands)
+        gw = b * HIDDEN + col
+        ws.append(_ld_bf(a["gate_q"], gw) * _ld_bf(a["gate_k"], gw))
+    if const_expr(p.mode == 0):
+        await_project(c)
     ks, vs = [], []
     zero = fx.Float32(0.0)
     s1, s2, s3 = zero, zero, zero
@@ -386,9 +412,9 @@ def _exchanged(c, t, b, tot):
         dst, e = tid // 3, tid % 3
         at = ((t * HC + b) * p.ranks + c["rank"]) * 3 + e
         mine = (e == 0).select(tot[0], (e == 1).select(tot[1], tot[2]))
-        for r in range_constexpr(p.ranks):
+        for r, base in enumerate(c["eng_fan"]):
             if dst == r:
-                c["mb"].put(c["eng_fan"][r], at, mine)
+                c["mb"].put(base, at, mine)
     if wave == 0:
         k = fx.min(lane, fx.Int32(3 * p.ranks - 1))
         (got,) = c["mb"].poll([(c["eng"], (t * HC + b) * p.ranks * 3 + k, 1)])
@@ -411,10 +437,32 @@ def gates(c):
         gate(c, c["t"])
 
 
+def host_project(key: EngramBuild, t, tid, lds, rank, emb, w, ws, parts):
+    """The projection (module docstring, 1.) of ``key`` (mode 1) inside
+    another launch: its CTA ``t`` (< ``key.gctas``: the host's dense index of
+    this CTA), ``lds`` the host's (an Int32 pointer to ``key.lds_words``
+    words, free until the call returns): the projection launch's tasks,
+    quantization, MFMAs and PARTS layout, no EPF flag."""
+    assert key.mode == 1
+    c = {
+        "key": key, "tid": tid, "lane": tid % 64, "wave": tid // 64, "t": t,
+        "rank": rank, "lds": lds, "ldsf": fx.recast_iter(fx.Float32, lds),
+        "args": {"emb": emb, "w": w, "ws": ws, "parts": parts},
+    }  # fmt: skip
+    project(c)
+    gpu.barrier()
+
+
+@builds(EngramBuild, ABI)
 def build_engram(key: EngramBuild):
+    assert key.mode != 1, "the projection alone runs in a host layer's launch"
     keyed = key_tuple(key, SOURCES)
-    peer = peer_offsets(key.step_rows, Dims(key.tp))
-    name = kernel_symbol("v41_engram", s=key.rows, tp=key.tp, sp=int(key.split))
+    peer = peer_layout(key.peer)
+    attn_ranks = key.peer.ranks(WriterGroup.ATTN)
+    name = kernel_symbol(
+        "v41_engram", s=key.rows, sp=int(key.split), **parallel_tag(key.tp),
+        **({"m": key.mode} if key.mode else {}),
+    )  # fmt: skip
 
     @fx.struct
     class Smem:
@@ -423,40 +471,42 @@ def build_engram(key: EngramBuild):
     @flyc.kernel(name=name, known_block_size=[THREADS, 1, 1])
     def engram(
         res: Int64, sub: Int64, post: Int64, comb: Int64, emb: Int64, w: Int64,
-        ws: Int64, gate_w: Int64, out: Int64, parts: Int64, sym: Int64,
-        peers: Int64, rank: Int32, layer: Int32,
+        ws: Int64, gate_q: Int64, gate_k: Int64, out: Int64, parts: Int64,
+        sym: Int64, peers: Int64, rank: Int32, layer: Int32,
     ):  # fmt: skip
         tid = fx.thread_idx.x
         lds = fx.SharedAllocator().allocate(Smem).peek().words.ptr
-        bases = peer_bases(peers, key.tp)
+        bases, rank, _ = group_view(peers, sym, rank, attn_ranks)
         c = {
             "key": key, "tid": tid, "lane": tid % 64, "wave": tid // 64,
             "t": fx.block_idx.x, "rank": rank, "S": key.rows,
             "lds": lds, "ldsf": fx.recast_iter(fx.Float32, lds),
             "args": {
                 "res": res, "sub": sub, "post": post, "comb": comb, "emb": emb,
-                "w": w, "ws": ws, "gate_w": gate_w, "out": out, "parts": parts,
+                "w": w, "ws": ws, "gate_q": gate_q, "gate_k": gate_k, "out": out,
+                "parts": parts,
             },
-            "mb": Mailbox(layer),
-            "epf": preg(sym, peer["epf"], "epf"),
-            "eng": preg(sym, peer["eng"], "eng"),
-            "eng_fan": [preg(bases[r], peer["eng"], "eng") for r in range(key.ranks)],
+            "mb": Mailbox(layer, epoch=step_epoch(sym)),
+            "epf": preg(sym, peer, "epf"),
+            "eng": preg(sym, peer, "eng"),
+            "eng_fan": [preg(base, peer, "eng") for base in bases],
         }  # fmt: skip
-        project(c)
+        if const_expr(key.mode == 0):
+            project(c)
         gates(c)
         _ = keyed
 
     @launcher(name)
     def launch(
         res: Int64, sub: Int64, post: Int64, comb: Int64, emb: Int64, w: Int64,
-        ws: Int64, gate_w: Int64, out: Int64, parts: Int64, sym: Int64,
-        peers: Int64, rank: Int32, layer: Int32,
+        ws: Int64, gate_q: Int64, gate_k: Int64, out: Int64, parts: Int64,
+        sym: Int64, peers: Int64, rank: Int32, layer: Int32,
         stream: fx.Stream = _CURRENT_STREAM,
     ):  # fmt: skip
         _ = keyed
         engram(
-            res, sub, post, comb, emb, w, ws, gate_w, out, parts, sym, peers, rank,
-            layer,
+            res, sub, post, comb, emb, w, ws, gate_q, gate_k, out, parts, sym,
+            peers, rank, layer,
         ).launch(grid=(BLOCKS,), block=(THREADS,), stream=stream)  # fmt: skip
 
     ABI.check(engram, launch)

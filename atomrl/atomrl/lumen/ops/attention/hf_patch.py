@@ -18,6 +18,7 @@ _original_sdpa = None
 _active_mode = None
 _min_seq = 1024
 _stats = {"routed": 0, "stock": 0}
+_sdpa_calls = 0
 
 
 def _claim_mode(mode: str) -> bool:
@@ -51,6 +52,8 @@ def patch_sdpa() -> None:
         scale: float | None = None,
         **_kwargs,
     ) -> torch.Tensor:
+        global _sdpa_calls
+        _sdpa_calls += 1
         output = lumen_attention(
             query.transpose(1, 2),
             key.transpose(1, 2),
@@ -64,6 +67,11 @@ def patch_sdpa() -> None:
 
     F.scaled_dot_product_attention = _lumen_sdpa
     logger.info("Patched SDPA with the general Lumen/AITER attention route")
+
+
+def get_sdpa_patch_calls() -> int:
+    """Return the number of calls routed through the general Lumen patch."""
+    return _sdpa_calls
 
 
 def patch_hf_sdpa() -> None:
