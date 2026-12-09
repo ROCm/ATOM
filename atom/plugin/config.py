@@ -69,6 +69,7 @@ class PluginConfig:
     # sglang specific
     sglang_model_opt_config: Any = None
     sglang_load_config: Any = None
+    # --ple-offload-embedding as passed: None = not passed
     sglang_ple_offload_embedding: bool | None = None
     sglang_enable_torch_compile: bool = False
     sglang_disable_cuda_graph: bool = False

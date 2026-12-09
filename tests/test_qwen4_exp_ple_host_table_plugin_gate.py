@@ -24,11 +24,13 @@ def ple_layer():
         yield load("atom.model_ops.qwen4_exp.ple_layer")
 
 
-class _LoadFormat(Enum):
+class _LoadFormat(str, Enum):
     """Shaped like SGLang's `LoadFormat`: the string is the member's `.value`."""
 
     AUTO = "auto"
     DUMMY = "dummy"
+    SHARDED_STATE = "sharded_state"
+    REMOTE_INSTANCE = "remote_instance"
 
 
 @pytest.fixture
@@ -73,9 +75,31 @@ def test_a_plugin_without_a_load_config_keeps_the_table_in_hbm(gate):
     )
 
 
-@pytest.mark.parametrize("dummy", ["dummy", "DUMMY", _LoadFormat.DUMMY])
-def test_a_dummy_load_keeps_the_table_in_hbm_even_with_the_flag_on(gate, dummy):
-    assert gate(_plugin(dummy, True)) is False
+class _LoaderClass:
+    """A loader class as `load_format`, which SGLang builds the loader from."""
+
+
+@pytest.mark.parametrize(
+    "load_format",
+    [
+        "dummy",
+        "DUMMY",
+        _LoadFormat.DUMMY,
+        "sharded_state",
+        _LoadFormat.SHARDED_STATE,
+        "remote_instance",
+        _LoadFormat.REMOTE_INSTANCE,
+        "remote",
+        "gguf",
+        None,
+        "",
+        _LoaderClass,
+    ],
+)
+def test_a_load_that_may_skip_load_weights_keeps_the_table_in_hbm_with_the_flag_on(
+    gate, load_format
+):
+    assert gate(_plugin(load_format, True)) is False
 
 
 @pytest.mark.parametrize("offload", [None, False])
@@ -86,7 +110,10 @@ def test_a_real_load_keeps_the_table_in_hbm_unless_offload_is_asked(
     assert gate(_plugin(load_format, offload)) is False
 
 
-@pytest.mark.parametrize("load_format", ["auto", _LoadFormat.AUTO])
+@pytest.mark.parametrize(
+    "load_format",
+    ["auto", _LoadFormat.AUTO, "pt", "safetensors", "npcache", "fastsafetensors"],
+)
 def test_a_real_load_with_offload_on_puts_the_table_on_the_host(gate, load_format):
     assert gate(_plugin(load_format, True)) is True
 

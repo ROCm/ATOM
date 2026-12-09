@@ -198,6 +198,17 @@ class _Qwen4ExpFP8Embedding(_ShardsIntoWeight, nn.Module):
 # elsewhere the table stays in HBM.
 VALIDATED_ARCHS = ("gfx950", "gfx942")
 
+# SGLang load formats served by its DefaultModelLoader (model_loader/loader.py),
+# which hands the weights to model.load_weights.
+SGLANG_ATOM_LOAD_FORMATS = (
+    "auto",
+    "pt",
+    "safetensors",
+    "npcache",
+    "fastsafetensors",
+    "instanttensor",
+)
+
 
 def _host_table_available() -> bool:
     """Whether the n-gram table goes to page-locked host memory instead of
@@ -206,21 +217,23 @@ def _host_table_available() -> bool:
     if torch.version.hip is None or torch.empty(0).device.type != "cuda":
         return False
     if is_plugin_mode():
-        # A framework's own loader (e.g. SGLang --load-format dummy) runs no
-        # process_weights_after_loading, so shard_bases would stay zero. SGLang
-        # with a real checkpoint loads through ATOM's load_model, which does.
+        # Only SGLang's default loader calls model.load_weights, which reaches
+        # ATOM's load_model and its process_weights_after_loading (shard_bases).
+        # The dummy, sharded_state, remote and remote_instance loaders bypass
+        # it, so shard_bases would stay zero; any other format, or a loader
+        # class, keeps the table in HBM.
         plugin_config = getattr(get_current_atom_config(), "plugin_config", None)
         load_config = getattr(plugin_config, "sglang_load_config", None)
         load_format = getattr(load_config, "load_format", None)
         load_format = str(getattr(load_format, "value", load_format) or "").lower()
-        if load_config is None or not load_format or "dummy" in load_format:
+        if load_format not in SGLANG_ATOM_LOAD_FORMATS:
             logger.info(
                 "PLE n-gram table: in HBM (plugin mode, load format %s)",
                 load_format or "unknown",
             )
             return False
-        # Follow SGLang's --ple-offload-embedding, which resolves to off on ROCm
-        # unless the operator passes it.
+        # The raw --ple-offload-embedding: None when not passed (SGLang resolves
+        # that to off on ROCm), True only when the operator passes it.
         if not getattr(plugin_config, "sglang_ple_offload_embedding", None):
             logger.info(
                 "PLE n-gram table: in HBM (plugin mode, --ple-offload-embedding off)"
