@@ -867,6 +867,12 @@ def _load_hf_config(model: str, trust_remote_code: bool) -> PretrainedConfig:
         from atom.models.deepseek_v41.config import normalize_hf_config
 
         return normalize_hf_config(config_dict)
+    if model_type == "ergo":
+        # transformers has no ErgoConfig in this image: a plain config with the
+        # values its config class derives.
+        from atom.models.ergo_config import normalize_ergo_config
+
+        return normalize_ergo_config(config_dict)
 
     def _get_hf_token() -> str | None:
         token = os.getenv("HF_TOKEN")
