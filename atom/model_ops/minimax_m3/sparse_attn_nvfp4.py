@@ -180,16 +180,28 @@ def fused_reduce_split(seqs: int, device) -> tuple[int, int | None, int, int]:
     one CTA a row, whose four wave groups split its pages and merge in LDS.
     MI455X, C64 decode, CUDA graph, us/layer (fused vs the split path today):
     rows 32: 4.6 vs 5.1 (cluster8), 64: 5.1 vs 6.5 (cluster4, two wave groups),
-    80: 6.3 vs 8.5, 128: 6.9 vs 8.6, 192: 8.5 vs 13.0 (cluster4), 256: 9.6 vs
-    13.7 (one CTA a row)."""
+    80: 6.3 vs 8.5, 128: 6.9 vs 8.6, 192: 8.5 vs 13.0 (cluster4).
+
+    Past the resident bound, clusters of four rows (``cluster_rows``) while
+    those stay resident, then one CTA a row (a planned direct output: aiter's
+    plan-free one is wrong, see ``_flydsl_attention``). MI455X, DEP4 rank
+    decode (N requests x 8 rows x 4 KV heads, top-16), hipgraph of 16 layers,
+    us a launch, all against an FP32 reference at the MXFP8 output's floor:
+    256 sequences 9.2 (P 4 x 4 rows; one CTA a row, 4 wave groups: 11.8), 384:
+    14.2 (P 2 x 4 rows; 15.6), 1024: 28.0 (one CTA a row, one wave group; 4
+    groups: 46.5)."""
     cus = torch.cuda.get_device_properties(device).multi_processor_count
+    resident = cus * 15 // 16
     if seqs * 8 <= cus:
         return 8, 8 * seqs, 1, 1
     if seqs * 4 <= cus:
         return 4, 4 * seqs, 2, 1
-    if seqs <= cus * 15 // 16:
+    if seqs <= resident:
         return 4, 4 * seqs, 1, 1
-    return 1, None, 4, 1
+    if seqs <= 4 * resident:
+        partitions = 4 if seqs <= cus else 2
+        return partitions, partitions * seqs, 1, 4
+    return 1, None, 1, 1
 
 
 # Tokens a reuse CTA takes when ATOM_M3_SPARSE_PREFILL_REUSE_TQ is 0: each
@@ -442,8 +454,13 @@ def _flydsl_attention(
             {
                 "page_groups": page_groups,
                 # No plan lookups; rows that share most selected pages
-                # dispatch on one XCD (_pa_placement).
-                "plan_free": True,
+                # dispatch on one XCD (_pa_placement). Cluster merges only:
+                # aiter's plan-free one-partition (direct) NVFP4 output is
+                # wrong at the image's aiter (cb4a64f / 26bc427; every
+                # nonempty row, rel. L2 error ~0.94 against an FP32
+                # reference, BF16 and MXFP8 outputs alike), while the planned
+                # direct output is right -- one CTA a row takes the plan.
+                "plan_free": partitions > 1,
                 **_pa_placement(rows, num_kv_heads, rows_per_request, cluster_rows),
                 "cluster_rows": cluster_rows,
             }
