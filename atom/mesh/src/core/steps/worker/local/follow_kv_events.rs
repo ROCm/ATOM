@@ -88,7 +88,7 @@ impl StepExecutor<LocalWorkerWorkflowData> for FollowKvEventsStep {
             };
             match source {
                 Some((&rank, source)) => {
-                    let pool = worker.worker_type().as_metric_label();
+                    let pool = worker.worker_type().as_str();
                     monitor.attach(worker.url(), worker.model_id(), pool, rank, source.clone());
                     if let Some(storage) = &app_context.kv_storage {
                         if let Some(offload) = &source.offload {

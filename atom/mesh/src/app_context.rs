@@ -14,7 +14,7 @@ use reqwest::Client;
 use crate::{
     config::RouterConfig,
     core::{
-        model_rendering::{ModelRendering, ModelRenderings},
+        model_profile::{ModelProfile, ModelProfiles},
         prepare_pool::PrepareHandle,
         steps::WorkflowEngines,
         JobQueue, LoadMonitor, WorkerRegistry, WorkerService,
@@ -60,8 +60,8 @@ pub struct AppContext {
     /// The encoder ATOM renders a tokenizer's chats with, by registry id, for
     /// the checkpoints that have their own (`chat_render`).
     pub(crate) chat_controls: Arc<RwLock<HashMap<String, ChatControls>>>,
-    /// Each model's chat rendering, which registration admits and removal forgets.
-    pub(crate) model_renderings: Arc<ModelRenderings>,
+    /// Each model's profile, which registration admits and removal forgets.
+    pub(crate) model_profiles: Arc<ModelProfiles>,
     /// `router_config`'s tokenization byte limits.
     pub(crate) tokenize_limits: TokenizeLimits,
     pub reasoning_parser_factory: Option<ReasoningParserFactory>,
@@ -144,9 +144,9 @@ impl AppContext {
         Some((name, source))
     }
 
-    /// How `model`'s chats render, if its first worker advertised it.
-    pub(crate) fn model_rendering(&self, model: &str) -> Option<Arc<ModelRendering>> {
-        self.model_renderings.get(model)
+    /// `model`'s profile, if its first worker advertised one.
+    pub(crate) fn model_profile(&self, model: &str) -> Option<Arc<ModelProfile>> {
+        self.model_profiles.get(model)
     }
 
     /// Drops the tokenizer registered as `model`, with its thread copies and controls.
@@ -355,7 +355,7 @@ impl AppContextBuilder {
                 .tokenizer_registry
                 .ok_or(AppContextBuildError("tokenizer_registry"))?,
             chat_controls: Default::default(),
-            model_renderings: Default::default(),
+            model_profiles: Default::default(),
             tokenize_limits,
             reasoning_parser_factory: self.reasoning_parser_factory,
             tool_parser_factory: self.tool_parser_factory,

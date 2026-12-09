@@ -271,10 +271,24 @@ pub struct CliArgs {
     #[arg(long, default_value_t = 1.25, help_heading = "Routing Policy")]
     pub prefix_hash_load_factor: f64,
 
-    /// Tokens the agentic policy charges per in-flight request; keep it equal to
-    /// the engine's ATOM_DP_LB_REQ_EQUIV
-    #[arg(long, default_value_t = 512, help_heading = "Routing Policy")]
+    /// Tokens the agentic and dp_sticky (prefill) policies charge per in-flight
+    /// request; keep it equal to the engine's ATOM_DP_LB_REQ_EQUIV
+    #[arg(long, default_value_t = crate::policies::DEFAULT_REQUEST_TOKEN_EQUIVALENT, help_heading = "Routing Policy")]
     pub agentic_request_token_equivalent: u64,
+
+    /// dp_sticky in a prefill pool: move an established session that was not placed on
+    /// its parent's worker, at its next request, to the least-loaded worker when its
+    /// worker's prefill load (in-flight prompt tokens plus the request-equivalent per
+    /// in-flight request) exceeds the least load times this factor plus
+    /// --dp-sticky-rebalance-slack. The move costs the session's prefix cache. Must be
+    /// >= 1.0; unset never moves a session
+    #[arg(long, help_heading = "Routing Policy")]
+    pub dp_sticky_rebalance_factor: Option<f64>,
+
+    /// Prefill tokens a dp_sticky session's worker may carry above the least load times
+    /// --dp-sticky-rebalance-factor before the session moves
+    #[arg(long, default_value_t = 0, help_heading = "Routing Policy")]
+    pub dp_sticky_rebalance_slack: u64,
 
     /// Enable data parallelism aware scheduling
     #[arg(long, default_value_t = false, help_heading = "Routing Policy")]
@@ -351,6 +365,10 @@ pub struct CliArgs {
         help_heading = "PD Disaggregation"
     )]
     pub encode_policy: Option<String>,
+
+    /// Seconds to wait for an encode worker before prefill encodes the media itself
+    #[arg(long, default_value_t = 30, help_heading = "PD Disaggregation")]
+    pub encode_timeout_secs: u64,
 
     /// ATOM-only policy for mapping selected prefill DP ranks to decode DP ranks; idx2idx
     /// selects decode first and prefill among the workers on its rank
@@ -558,6 +576,11 @@ pub struct CliArgs {
     #[arg(long, value_enum, default_value_t = Backend::Sglang, alias = "runtime", help_heading = "Backend")]
     pub backend: Backend,
 
+    /// Send each request to an ATOM gRPC worker over one Session per instance,
+    /// rather than a Generate call per request; one sampling n > 1 keeps its call
+    #[arg(long, default_value_t = false, help_heading = "Backend")]
+    pub atom_grpc_session: bool,
+
     // ==================== Control Plane Authentication ====================
     /// API key for worker connections
     #[arg(long, help_heading = "Control Plane Authentication")]
@@ -608,7 +631,11 @@ impl CliArgs {
         match policy_str {
             "random" => PolicyConfig::Random,
             "round_robin" => PolicyConfig::RoundRobin,
-            "dp_sticky" => PolicyConfig::DpSticky,
+            "dp_sticky" => PolicyConfig::DpSticky {
+                request_token_equivalent: self.agentic_request_token_equivalent,
+                rebalance_factor: self.dp_sticky_rebalance_factor,
+                rebalance_slack: self.dp_sticky_rebalance_slack,
+            },
             "cache_aware" => PolicyConfig::CacheAware {
                 cache_threshold: self.cache_threshold,
                 balance_abs_threshold: self.balance_abs_threshold,
@@ -654,6 +681,7 @@ impl CliArgs {
         let encode = EncodeConfig {
             urls: self.encode.clone(),
             policy: self.encode_policy.as_ref().map(|p| self.parse_policy(p)),
+            timeout_secs: self.encode_timeout_secs,
         };
         let mode = if self.pd_disaggregation {
             RoutingMode::PrefillDecode {
@@ -778,6 +806,7 @@ impl CliArgs {
             .kv_storage_weight(self.kv_storage_weight)
             .retries(!self.disable_retries)
             .circuit_breaker(!self.disable_circuit_breaker)
+            .atom_grpc_session(self.atom_grpc_session)
             .build()
     }
 
@@ -913,6 +942,16 @@ mod tests {
     }
 
     #[test]
+    fn atom_grpc_session_reaches_the_router_config() {
+        let session = |args: &[&str]| {
+            let args = CliArgs::try_parse_from(args).unwrap();
+            args.to_router_config(Vec::new()).unwrap().atom_grpc_session
+        };
+        assert!(!session(&["atomesh"]));
+        assert!(session(&["atomesh", "--atom-grpc-session"]));
+    }
+
+    #[test]
     fn cli_kv_storage_options_map_to_router_config() {
         let args = CliArgs::try_parse_from([
             "atomesh",
@@ -1021,7 +1060,7 @@ mod tests {
         let args = CliArgs::default();
         assert!(matches!(
             args.parse_policy("dp_sticky"),
-            PolicyConfig::DpSticky
+            PolicyConfig::DpSticky { .. }
         ));
     }
 
@@ -1038,7 +1077,7 @@ mod tests {
         assert_eq!(args.policy, "dp_sticky");
         assert!(matches!(
             args.parse_policy(&args.policy),
-            PolicyConfig::DpSticky
+            PolicyConfig::DpSticky { .. }
         ));
     }
 
@@ -1064,11 +1103,11 @@ mod tests {
         assert_eq!(args.decode_policy.as_deref(), Some("dp_sticky"));
         assert!(matches!(
             args.parse_policy(args.prefill_policy.as_deref().unwrap()),
-            PolicyConfig::DpSticky
+            PolicyConfig::DpSticky { .. }
         ));
         assert!(matches!(
             args.parse_policy(args.decode_policy.as_deref().unwrap()),
-            PolicyConfig::DpSticky
+            PolicyConfig::DpSticky { .. }
         ));
     }
 
@@ -1089,6 +1128,8 @@ mod tests {
                 "http://encode2:8000",
                 "--encode-policy",
                 "round_robin",
+                "--encode-timeout-secs",
+                "7",
             ])
             .expect("--encode and --encode-policy should parse");
             match cli.command {
@@ -1106,6 +1147,7 @@ mod tests {
             vec!["http://encode1:8000", "http://encode2:8000"]
         );
         assert!(matches!(encode.policy, Some(PolicyConfig::RoundRobin)));
+        assert_eq!(encode.timeout_secs, 7);
         assert_eq!(config.mode.worker_count(), 4);
 
         // Only the HTTP PD router of the atom backend sends to encode workers.
@@ -1116,6 +1158,42 @@ mod tests {
             ..CliArgs::default()
         };
         assert!(regular.to_router_config(Vec::new()).is_err());
+    }
+
+    #[test]
+    fn dp_sticky_rebalances_only_when_asked() {
+        let parse = |flags: &str| {
+            let cli = Cli::try_parse_from(flags.split_whitespace()).unwrap();
+            cli.router_args.parse_policy("dp_sticky")
+        };
+        let PolicyConfig::DpSticky {
+            request_token_equivalent,
+            rebalance_factor,
+            rebalance_slack,
+        } = parse("atomesh --pd-disaggregation --prefill-policy dp_sticky")
+        else {
+            panic!("dp_sticky");
+        };
+        assert_eq!(
+            (request_token_equivalent, rebalance_factor, rebalance_slack),
+            (512, None, 0)
+        );
+        let PolicyConfig::DpSticky {
+            request_token_equivalent,
+            rebalance_factor,
+            rebalance_slack,
+        } = parse(
+            "atomesh --pd-disaggregation --prefill-policy dp_sticky \
+             --agentic-request-token-equivalent 256 --dp-sticky-rebalance-factor 2.5 \
+             --dp-sticky-rebalance-slack 65536",
+        )
+        else {
+            panic!("dp_sticky");
+        };
+        assert_eq!(
+            (request_token_equivalent, rebalance_factor, rebalance_slack),
+            (256, Some(2.5), 65536)
+        );
     }
 
     #[test]
@@ -1152,7 +1230,9 @@ impl Default for CliArgs {
             max_tree_size: 67_108_864,
             prefix_token_count: 256,
             prefix_hash_load_factor: 1.25,
-            agentic_request_token_equivalent: 512,
+            agentic_request_token_equivalent: crate::policies::DEFAULT_REQUEST_TOKEN_EQUIVALENT,
+            dp_sticky_rebalance_factor: None,
+            dp_sticky_rebalance_slack: 0,
             dp_aware: false,
             kv_events: false,
             mooncake_admin_port: 9003,
@@ -1165,6 +1245,7 @@ impl Default for CliArgs {
             decode_policy: None,
             encode: Vec::new(),
             encode_policy: None,
+            encode_timeout_secs: 30,
             atom_pd_rank_mapping_policy: "none".to_string(),
             atom_pd_concurrent: false,
             worker_startup_timeout_secs: 1800,
@@ -1211,6 +1292,7 @@ impl Default for CliArgs {
             reasoning_parser: None,
             tool_call_parser: None,
             backend: Backend::Sglang,
+            atom_grpc_session: false,
             api_key: None,
             tls_cert_path: None,
             tls_key_path: None,

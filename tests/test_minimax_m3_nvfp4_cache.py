@@ -162,7 +162,7 @@ def test_the_shared_refusals_hold_for_nvfp4():
 
 def test_nvfp4_kv_is_for_minimax_m3_only():
     _check_fp4_kv("nvfp4", is_m3=True, is_v41=False)
-    with pytest.raises(ValueError, match="MiniMax-M3 only"):
+    with pytest.raises(ValueError, match="nvfp4 is supported by MiniMax-M3"):
         _check_fp4_kv("nvfp4", is_m3=False, is_v41=True)
 
 
