@@ -2302,19 +2302,24 @@ class CoreManager:
                 f"finishes or aborts them"
             )
 
-    def broadcast_utility_command(
-        self, cmd: str, *, _dispatch_token=None, _ranks=None, **kwargs
-    ):
-        self._refuse_unowned_weight_sync_cmd(cmd, _dispatch_token)
+    def _refuse_unowned_drain_cmd(self, cmd: str, args: dict, dispatch_token) -> None:
+        """``mode="drain"`` closes and reopens admission: only `drained()`, whose round
+        trips carry the dispatch token, pairs the two."""
         if (
             cmd in (PAUSE_GENERATION_CMD, RESUME_GENERATION_CMD)
-            and kwargs.get("mode") == "drain"
-            and _dispatch_token is not self._weight_sync_dispatch_token
+            and args.get("mode") == "drain"
+            and dispatch_token is not self._weight_sync_dispatch_token
         ):
             raise ValueError(
                 f"{self.label}: {cmd}(mode='drain') is only used "
                 f"through CoreManager.drained()"
             )
+
+    def broadcast_utility_command(
+        self, cmd: str, *, _dispatch_token=None, _ranks=None, **kwargs
+    ):
+        self._refuse_unowned_weight_sync_cmd(cmd, _dispatch_token)
+        self._refuse_unowned_drain_cmd(cmd, kwargs, _dispatch_token)
         payload = {"cmd": cmd, **kwargs}
         # Serialize once and reuse for all ranks (optimization: avoid repeated pickle.dumps)
         serialized_payload = pickle.dumps((EngineCoreRequestType.UTILITY, payload))
@@ -2417,14 +2422,10 @@ class CoreManager:
                 f"answers, so waiting on it could only time out. Send it with "
                 f"broadcast_utility_command instead."
             )
-        if (
-            cmd in (PAUSE_GENERATION_CMD, RESUME_GENERATION_CMD)
-            and kwargs.get("mode") == "drain"
-        ):
-            raise ValueError(
-                f"{self.label}: {cmd}(mode='drain') is only used "
-                f"through CoreManager.drained()"
-            )
+        # No token: a caller of this method is not `drained()`.
+        self._refuse_unowned_drain_cmd(cmd, kwargs, None)
+        if "_ranks" in kwargs:
+            raise ValueError(f"{self.label}: {cmd!r} goes to every engine")
         if self._drain_lock.locked() and cmd in DRAIN_EXCLUSIVE_UTILITY_CMDS:
             raise RuntimeError(f"{self.label}: cannot run {cmd!r}: a drain is active")
         if cmd in WEIGHT_UPDATE_UTILITY_CMDS:
@@ -2439,9 +2440,12 @@ class CoreManager:
     def drained(self, timeout: float = 300.0):
         """Run the body with every engine drained: the running requests have finished and the
         ones that arrive meanwhile wait (held, not rejected) until the scope ends, on exit or
-        exception. Raises ``RuntimeError`` and changes nothing when a drain is active, the
-        deployment is P/D or pipeline parallel (not supported), or an engine is held (paused,
-        weights offloaded, a weight sync); ``TimeoutError`` at *timeout* (admission reopened).
+        exception. Raises ``RuntimeError`` when a drain is active, the deployment is P/D or
+        pipeline parallel (not supported), or an engine is held (paused, weights offloaded,
+        a weight sync), and ``TimeoutError`` at *timeout*: admission is open again on every
+        engine that had closed it. If the resume itself fails (an engine does not answer),
+        that is what is raised, and the engines it did not reach keep admission closed
+        until the next ``drained()`` scope ends.
         """
         if not self.supports_drain or self.pp_size > 1 or self._pd:
             raise RuntimeError(f"{self.label}: a drain needs neither P/D nor PP")
@@ -2490,12 +2494,20 @@ class CoreManager:
                         or (total_engines is not None and len(closed) == total_engines)
                         else sorted(closed)
                     )
-                    self._broadcast_and_wait(
-                        RESUME_GENERATION_CMD,
-                        300.0,
-                        mode="drain",
-                        _ranks=ranks,
-                    )
+                    try:
+                        self._broadcast_and_wait(
+                            RESUME_GENERATION_CMD,
+                            300.0,
+                            mode="drain",
+                            _ranks=ranks,
+                        )
+                    except BaseException:
+                        logger.error(
+                            f"{self.label}: the drain's resume failed on engines "
+                            f"{'(all)' if ranks is None else ranks}: admission may "
+                            f"still be closed there (a later drained() scope reopens it)"
+                        )
+                        raise
             finally:
                 self._drain_lock.release()
 
@@ -2569,7 +2581,8 @@ class CoreManager:
 
         That method has already refused what its caller may not send, and for
         an update has taken the session lock and named the update's sync. The
-        only other caller is the FINISH below, which runs under that lock.
+        other callers are the FINISH below, which runs under that lock, and
+        `drained()`, whose pause and resume name the engines (*_ranks*).
         """
         timeout = checked_timeout(timeout)
         request_id = uuid.uuid4().hex
