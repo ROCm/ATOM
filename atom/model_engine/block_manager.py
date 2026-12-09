@@ -438,6 +438,8 @@ class BlockManager:
                 readable_midstep=state_runtime.transfer.readable_midstep,
                 decode_keep=state_runtime.transfer.decode_keep,
             )
+            if envs.ATOM_SCHED_DROP_SUPERSEDED_CKPT:
+                self.paged_state_checkpoints.chain_of = self.full_prompt_chain
         # The rolling state class: per-request slots plus a content index over
         # the free ones. A checkpoint IS a free slot whose content is still
         # valid, so it holds no capacity of its own and never blocks admission.
@@ -970,19 +972,24 @@ class BlockManager:
         either way. Returns how many hashes are named.
         """
         rank_of: dict[int, int] = {}
-        hbs = self.hash_block_size
         for rank, seq in enumerate(waiting):
-            chain = self._prompt_hashes(seq)
-            n = full_prompt_blocks(seq, hbs)
-            if len(chain) < n:
-                h = chain[-1] if chain else seq.cache_seed
-                for i in range(len(chain), n):
-                    h = self._block_hash(seq, chain, i, h)
-            for h in chain:
+            for h in self.full_prompt_chain(seq):
                 if h not in rank_of:
                     rank_of[h] = rank
         self.kv.set_retention(rank_of)
         return len(rank_of)
+
+    def full_prompt_chain(self, seq: Sequence) -> list[int]:
+        """`seq`'s prompt-block hash chain over every full prompt block: the
+        chain admission walks (`_prompt_hashes`), completed where no walk has
+        reached yet. Hashed once per block either way."""
+        chain = self._prompt_hashes(seq)
+        n = full_prompt_blocks(seq, self.hash_block_size)
+        if len(chain) < n:
+            h = chain[-1] if chain else seq.cache_seed
+            for i in range(len(chain), n):
+                h = self._block_hash(seq, chain, i, h)
+        return chain
 
     def clear_waiting_retention(self) -> None:
         self.kv.set_retention(None)

@@ -1,0 +1,177 @@
+# SPDX-License-Identifier: MIT
+# Copyright (C) 2024-2026, Advanced Micro Devices, Inc. All rights reserved.
+
+"""`ATOM_SCHED_DROP_SUPERSEDED_CKPT`: a PAGE state checkpoint at an interior
+boundary of a prompt whose deeper checkpoint has landed is released.
+
+On a Kimi-K3.1 C48 agentic run one prompt-end image per past turn stayed
+resident until its boundary KV block was evicted: about 7.5K of 21.4K pool
+blocks were held by stale images."""
+
+from types import SimpleNamespace
+
+from atom.model_engine.block_manager import BlockManager
+from atom.model_engine.block_pool import BlockPool
+from atom.model_engine.page_unit_checkpoint import (
+    PagedStateCheckpointCoordinator,
+    PagedStateCheckpointSpec,
+)
+
+
+def coordinator(units=40):
+    c = PagedStateCheckpointCoordinator(
+        BlockPool(units),
+        PagedStateCheckpointSpec(10, 25, "layout-v1", image_bytes=25),
+        enabled=True,
+    )
+    return c
+
+
+def seq(slot=5):
+    return SimpleNamespace(
+        has_per_req_cache=True, state_slot=slot, state_slots=[slot], num_forwards=0
+    )
+
+
+def land(c, s, h):
+    c.checkpoint(s, 0, h)
+    (_op,), _ = c.take_checkpoint_ops()
+    c.complete_previous_batch()
+    assert c.store.contains(h)
+
+
+def test_off_keeps_every_image():
+    c = coordinator()
+    land(c, seq(), 11)
+    land(c, seq(), 13)
+    assert c.store.contains(11) and c.store.contains(13)
+    assert c.checkpoint_fates()["checkpoints_superseded"] == 0
+
+
+def test_a_deeper_image_on_the_same_chain_releases_the_interior_one():
+    c = coordinator()
+    chain = [10, 11, 12, 13, 14]
+    c.chain_of = lambda s: chain
+    free0 = c.store.pool.num_free
+    land(c, seq(), 11)  # turn 1's anchor at block 2
+    land(c, seq(), 13)  # turn 2's anchor at block 4: 11 is interior
+    assert not c.store.contains(11)
+    assert c.store.contains(13)
+    assert c.checkpoint_fates()["checkpoints_superseded"] == 1
+    assert c.store.pool.num_free == free0 - c.store.units_per_checkpoint
+
+
+def test_another_branch_keeps_its_image():
+    c = coordinator()
+    chains = {"a": [10, 11, 12, 13], "b": [10, 21, 22, 23]}
+    sa, sb = seq(5), seq(6)
+    c.chain_of = lambda s: chains["a" if s is sa else "b"]
+    land(c, sa, 11)
+    land(c, sb, 23)  # b's chain does not contain 11
+    assert c.store.contains(11) and c.store.contains(23)
+
+
+def test_a_pinned_image_is_unindexed_and_released_when_the_pin_drops():
+    """The previous turn's image is typically still pinned (its restore or its
+    offload store) when the next one lands: it must still go, just later."""
+    c = coordinator()
+    chain = [10, 11, 12, 13]
+    c.chain_of = lambda s: chain
+    land(c, seq(), 11)
+    free_one = c.store.pool.num_free
+    assert c.begin_restore(11, seq(7))  # pins it
+    c.checkpoint(seq(), 0, 13)
+    (_op,), _restores = c.take_checkpoint_ops()
+    c.complete_previous_batch()  # 13 READY (11 still pinned), then the restore pin drops
+    assert c.store.contains(13) and not c.store.contains(11)
+    fates = c.checkpoint_fates()
+    assert fates["checkpoints_superseded"] == 1
+    assert fates["checkpoints_superseded_deferred"] == 1
+    assert fates["supersede_landings"] == 1
+    # 11's units are back once its pin dropped: only 13's image is held
+    assert c.store.pool.num_free == free_one
+    assert all(r.prefix_hash != 11 for r in c.store.records.values())
+
+
+def test_the_midstep_scratch_path_supersedes_too():
+    c = coordinator()
+    chain = [10, 11, 12, 13]
+    c.chain_of = lambda s: chain
+    land(c, seq(), 11)
+    c._scratch = type("Scratch", (), {"release": lambda self, slot: None})()
+    c.publish_midstep([(3, 52, 13)], seq())
+    c._take_scratch_stores(4)
+    c.complete_previous_batch()
+    assert c.store.contains(13) and not c.store.contains(11)
+
+
+def test_an_image_released_before_it_lands_supersedes_nothing():
+    c = coordinator()
+    chain = [10, 11, 12, 13]
+    c.chain_of = lambda s: chain
+    land(c, seq(), 11)
+    c.checkpoint(seq(), 0, 13)
+    c.take_checkpoint_ops()
+    c.store.unindex(13)  # its boundary evicted while still COPYING
+    c.complete_previous_batch()
+    assert c.store.contains(11)
+    assert c.store._supersedes == {}
+
+
+def test_the_block_manager_wires_the_full_chain(monkeypatch, seq_factory):
+    from test_state_checkpoint import PAGED_COPY_RUNTIME, ckpt_config
+
+    monkeypatch.setenv("ATOM_SCHED_DROP_SUPERSEDED_CKPT", "1")
+    bm = BlockManager(ckpt_config(), state_runtime=PAGED_COPY_RUNTIME)
+    assert bm.paged_state_checkpoints is not None
+    s = seq_factory(list(range(1, 22)))  # 5 full blocks of 4
+    assert bm.paged_state_checkpoints.chain_of(s) == bm.full_prompt_chain(s)
+    assert len(bm.full_prompt_chain(s)) == 5
+    monkeypatch.setenv("ATOM_SCHED_DROP_SUPERSEDED_CKPT", "0")
+    off = BlockManager(ckpt_config(), state_runtime=PAGED_COPY_RUNTIME)
+    assert off.paged_state_checkpoints.chain_of is None
+
+
+def test_an_image_with_an_offload_store_in_flight_is_left_alone_until_it_settles():
+    """v3 (11-27, after the AFF6 daily's stuck save): a store dispatched against
+    an image must see that image READY, indexed and holding its units until the
+    store's report; only then is it superseded."""
+    c = coordinator()
+    chain = [10, 11, 12, 13]
+    c.chain_of = lambda s: chain
+    land(c, seq(), 11)
+    op, units = c.store.acquire_checkpoint_source(11)  # a native save leases it
+    land(c, seq(), 13)
+    rec = next(r for r in c.store.records.values() if r.prefix_hash == 11)
+    assert c.store.contains(11) and rec.unit_ids == units  # untouched
+    assert c.checkpoint_fates()["checkpoints_superseded"] == 0
+    c.store.release_offload_store_source(op)  # the gather drained
+    assert c.store.contains(11)  # still: the report has not landed
+    c.store.settle_offload_store(op)  # the report
+    assert not c.store.contains(11) and c.store.contains(13)
+    fates = c.checkpoint_fates()
+    assert fates["checkpoints_superseded"] == 1
+    assert fates["checkpoints_superseded_after_offload"] == 1
+    assert all(r.prefix_hash != 11 for r in c.store.records.values())
+
+
+def test_a_reclaimed_offload_pin_drops_the_pending_supersede():
+    c = coordinator()
+    chain = [10, 11, 12, 13]
+    c.chain_of = lambda s: chain
+    land(c, seq(), 11)
+    c.store._offload_sink = True
+    c.store._offload_ready.clear()
+    cid = c.store.lookup(11)
+    c.store._offload_ready.append(cid)
+    ((op, _units),) = c.store.take_offload_stores(4)
+    land(c, seq(), 13)
+    assert c.store.contains(11)
+    c.store._offload_pins[op].pinned_at -= 10_000
+    c.store.reclaim_stale_offload_pins(1.0)
+    assert cid not in c.store._supersede_after_offload
+    # the next landing on the chain supersedes it normally
+    c.checkpoint(seq(), 0, 12)
+    c.take_checkpoint_ops()
+    c.complete_previous_batch()
+    assert not c.store.contains(11)
