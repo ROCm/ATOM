@@ -75,9 +75,10 @@ def scoped_env(**values: str | None) -> Iterator[None]:
 
 
 def gpu_worker_env() -> dict[str, str]:
-    """What a model runner worker starts with, for ``scoped_env`` around its
-    spawn: values its interpreter reads as it starts -- AITER opens the GPU on
-    import, before the worker's own setup (``setup_model_runner_process``).
+    """What a GPU worker (a model runner, a diffusion rank) starts with, for
+    ``scoped_env`` around its spawn: values its interpreter reads as it
+    starts -- AITER opens the GPU on import, before the worker's own setup
+    (``setup_model_runner_process``, ``setup_diffusion_worker_process``).
 
     ``HSA_USERPTR_FOR_PAGED_MEM=0`` unless the launcher set it: ROCr's thunk
     then backs the host memory a GPU maps (``hipHostMalloc``: torch's pinned
