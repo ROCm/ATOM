@@ -17,9 +17,10 @@ use async_trait::async_trait;
 use futures::Stream;
 use http::HeaderMap;
 
-use crate::core::placement::PlacementPlan;
-use crate::core::{Worker, WorkerLoadGuard};
+use crate::core::placement::{PlacementPlan, PolicySource};
+use crate::core::{Worker, WorkerLoadGuard, WorkerType};
 use crate::observability::route_trace;
+use crate::policies::LoadBalancingPolicy;
 use crate::routers::grpc::engine::proto_stream_wrapper::{
     ProtoGenerateRequest, ProtoResponseVariant, ProtoStream,
 };
@@ -38,15 +39,57 @@ pub use pd_stream_merge::merge_pd_streams;
 pub(crate) struct DispatchContext<'a> {
     /// An ATOM worker's stop strings are encoded with it.
     pub tokenizer: &'a dyn Tokenizer,
-    /// An ATOM worker reads the DP session ids from them.
+    /// An ATOM worker reads the DP session ids from them, and a policy its session.
     pub headers: Option<&'a HeaderMap>,
+    /// The model the request was placed for.
+    pub model_id: Option<&'a str>,
+    /// The policies that placed the request, told of each dispatch (`sending`, `failed`);
+    /// none where the caller places by itself.
+    pub policies: Option<&'a dyn PolicySource>,
 }
 
 impl<'a> DispatchContext<'a> {
+    /// `ctx`'s request, with no policy to tell.
     pub(crate) fn of(ctx: &'a ResponseContext) -> Self {
         Self {
             tokenizer: ctx.tokenizer.as_ref(),
             headers: ctx.headers.as_ref(),
+            model_id: ctx.model_id.as_deref(),
+            policies: None,
+        }
+    }
+
+    /// The policy that places `worker`'s pool: a P/D pool's, else the model's.
+    fn policy_of(&self, worker: &Arc<dyn Worker>) -> Option<Arc<dyn LoadBalancingPolicy>> {
+        let policies = self.policies?;
+        Some(match worker.worker_type() {
+            WorkerType::Regular => policies.regular_policy(self.model_id),
+            WorkerType::Prefill { .. } => policies.prefill_policy(),
+            WorkerType::Decode => policies.decode_policy(),
+            WorkerType::Encode => policies.encode_policy(),
+        })
+    }
+
+    /// The request goes out to `worker`: the policy that placed it is told, and the
+    /// dispatch counted and, for a sampled request, logged, as the HTTP routers do
+    /// before they send. A request that is not sent is neither.
+    pub(crate) fn sending(&self, worker: &Arc<dyn Worker>) {
+        let pool = worker.worker_type().as_str();
+        if let Some(policy) = self.policy_of(worker) {
+            policy.on_dispatch(pool, self.headers, worker);
+        }
+        route_trace::record_dispatch(pool, worker);
+    }
+
+    /// `worker` failed the request with `error` before it answered: its policy is told,
+    /// which places the session again, as over HTTP. A failure is a server error or a
+    /// worker that could not be reached, not the request's own error.
+    pub(crate) fn failed(&self, worker: &Arc<dyn Worker>, error: &EngineError) {
+        if !error.is_server_failure() {
+            return;
+        }
+        if let Some(policy) = self.policy_of(worker) {
+            policy.on_dispatch_failed(self.headers, worker);
         }
     }
 }
@@ -379,13 +422,11 @@ impl GrpcEngine {
         role: ProtoErrorRole,
         ctx: DispatchContext<'_>,
     ) -> Result<TokenHandle, EngineError> {
+        // A worker with no client is not sent the request, and fails it.
         let mut client = get_grpc_client_from_worker(worker)
             .await
-            .map_err(|_| EngineError::ConnectionAcquireFailed(worker.url().to_string()))?;
-        // The request about to go to this worker: counted, and logged for a sampled
-        // request, as the HTTP routers do before they send. One refused before it is
-        // built, or whose worker has no client, is not sent and not counted.
-        let sending = || route_trace::record_dispatch(worker.worker_type().as_str(), worker);
+            .map_err(|_| EngineError::ConnectionAcquireFailed(worker.url().to_string()))
+            .inspect_err(|e| ctx.failed(worker, e))?;
 
         let proto_request = match &client {
             GrpcClient::Sglang(_) => {
@@ -395,16 +436,22 @@ impl GrpcEngine {
                 ProtoGenerateRequest::Vllm(Box::new(payload_to_proto::to_vllm_proto(payload)))
             }
             GrpcClient::Atom(atom_client) => {
+                // One refused before it is built is not sent.
                 let request = atom::request::generate_request(payload, worker.as_ref(), ctx)?;
                 let streamed = request.stream;
-                sending();
-                let responses = self.atom_calls.start(worker, atom_client, request).await?;
-                let stream = atom::stream::AtomStream::start(responses, streamed).await?;
+                ctx.sending(worker);
+                // ATOM's first answer is read before the dispatch returns: a failure up
+                // to it is the worker's, as a status is over HTTP.
+                let opened = match self.atom_calls.start(worker, atom_client, request).await {
+                    Ok(responses) => atom::stream::AtomStream::start(responses, streamed).await,
+                    Err(e) => Err(e),
+                };
+                let stream = opened.inspect_err(|e| ctx.failed(worker, e))?;
                 return Ok(TokenHandle::new(stream));
             }
         };
 
-        sending();
+        ctx.sending(worker);
         let stream = client
             .generate(proto_request)
             .await

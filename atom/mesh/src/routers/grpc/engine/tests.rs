@@ -789,6 +789,8 @@ mod e_engine_dispatch {
         DispatchContext {
             tokenizer: &*TOKENIZER,
             headers: None,
+            model_id: None,
+            policies: None,
         }
     }
 

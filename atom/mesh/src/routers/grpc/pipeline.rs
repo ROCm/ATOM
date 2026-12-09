@@ -13,7 +13,7 @@ use crate::{
         placement::{
             planner::DefaultPlanner,
             registry_adapters::{PolicyRegistryAdapter, WorkerRegistryAdapter},
-            traits::PdPlanner,
+            traits::{PdPlanner, PolicySource},
             types::{PlacementError, PlacementPlan, Protocol, RequestDescriptor},
         },
         WorkerRegistry, UNKNOWN_MODEL_ID,
@@ -46,6 +46,9 @@ pub(crate) struct Pipeline {
     planner: Arc<dyn PdPlanner>,
     engine: Arc<dyn Dispatcher>,
     backend_label: &'static str,
+    /// The policies its planner places with, which a dispatch tells of the request it
+    /// sends and of a worker that fails it; none with an injected planner.
+    policies: Option<Arc<dyn PolicySource>>,
 }
 
 impl Pipeline {
@@ -60,6 +63,7 @@ impl Pipeline {
             planner,
             engine,
             backend_label,
+            policies: None,
         }
     }
 }
@@ -106,15 +110,17 @@ impl Pipeline {
         backend_label: &'static str,
         prefill_on_decode_rank: bool,
     ) -> Self {
+        let policies: Arc<dyn PolicySource> = Arc::new(PolicyRegistryAdapter::new(policy_registry));
         let planner = DefaultPlanner::new(
             Arc::new(WorkerRegistryAdapter::new(worker_registry)),
-            Arc::new(PolicyRegistryAdapter::new(policy_registry)),
+            policies.clone(),
         )
         .with_prefill_on_decode_rank(prefill_on_decode_rank);
         Self {
             planner: Arc::new(planner),
             engine: Arc::new(GrpcEngine::new()),
             backend_label,
+            policies: Some(policies),
         }
     }
 
@@ -275,8 +281,12 @@ impl Pipeline {
         let attempt = async {
             let placement = self.plan_for(payload, ctx).await?;
             let loads = PlanLoads::reserve(&placement, ctx.headers.as_ref());
+            let dispatch = DispatchContext {
+                policies: self.policies.as_deref(),
+                ..DispatchContext::of(ctx)
+            };
             self.engine
-                .dispatch(&placement, loads, payload, DispatchContext::of(ctx))
+                .dispatch(&placement, loads, payload, dispatch)
                 .await
                 .map_err(Response::from)
         };

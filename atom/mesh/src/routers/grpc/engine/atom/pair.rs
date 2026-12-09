@@ -132,7 +132,12 @@ impl AtomPairs {
         request: DispatchContext<'_>,
         prefill_load: WorkerLoadGuard,
     ) -> Result<AtomStream, EngineError> {
-        let adapter = &self.adapter_for(prefill).await?;
+        let prefill_failed = |e: &EngineError| self.prefill_failed(prefill, decode, request, e);
+        // P's instance not answering for its info fails the request as P does.
+        let adapter = &self
+            .adapter_for(prefill)
+            .await
+            .inspect_err(prefill_failed)?;
         let ctx = adapter
             .prepare_pair(prefill.as_ref(), decode.as_ref())
             .map_err(internal)?;
@@ -151,23 +156,31 @@ impl AtomPairs {
         decode_request.kv_transfer_params_json = plan.decode_kv.as_ref().map(Value::to_string);
         let prefill_client = atom_client(prefill)
             .await
-            .ok_or_else(|| no_client(prefill))?;
-        let decode_client = atom_client(decode).await.ok_or_else(|| no_client(decode))?;
+            .ok_or_else(|| no_client(prefill))
+            .inspect_err(prefill_failed)?;
+        let decode_client = atom_client(decode)
+            .await
+            .ok_or_else(|| no_client(decode))
+            .inspect_err(|e| request.failed(decode, e))?;
+        let prefilling = async {
+            let complete = run_prefill(calls, prefill, &prefill_client, prefill_request, request);
+            complete.await.inspect_err(prefill_failed)
+        };
 
         if plan.decode_kv.is_some() {
             // D's stream is returned only after P completes; either failing drops,
             // and so cancels, the other's call.
             let (_, stream) = tokio::try_join!(
                 async {
-                    run_prefill(calls, prefill, &prefill_client, prefill_request).await?;
+                    prefilling.await?;
                     drop(prefill_load);
                     Ok::<_, EngineError>(())
                 },
-                open_decode(calls, decode, &decode_client, decode_request),
+                open_decode(calls, decode, &decode_client, decode_request, request),
             )?;
             return Ok(stream);
         }
-        let complete = run_prefill(calls, prefill, &prefill_client, prefill_request).await?;
+        let complete = prefilling.await?;
         // P has completed; D's stream must not keep P loaded.
         drop(prefill_load);
         let kv = complete
@@ -177,7 +190,26 @@ impl AtomPairs {
             .map_err(|e| bad_gateway(format!("Prefill kv_transfer_params parse error: {e}")))?;
         adapter.enrich_decode_kv(&mut kv, &ctx).map_err(internal)?;
         decode_request.kv_transfer_params_json = Some(kv.to_string());
-        open_decode(calls, decode, &decode_client, decode_request).await
+        open_decode(calls, decode, &decode_client, decode_request, request).await
+    }
+
+    /// `prefill` failed the request: its policy is told and, where idx2idx has it on
+    /// `decode`'s rank, the decode's as well, as over HTTP: a session's next attempt
+    /// would follow its decode back to that rank.
+    fn prefill_failed(
+        &self,
+        prefill: &Arc<dyn Worker>,
+        decode: &Arc<dyn Worker>,
+        ctx: DispatchContext<'_>,
+        error: &EngineError,
+    ) {
+        ctx.failed(prefill, error);
+        let follows_decode = self.mapping == AtomPdRankMappingPolicy::Idx2Idx
+            && prefill.dp_rank().is_some()
+            && prefill.dp_rank() == decode.dp_rank();
+        if follows_decode {
+            ctx.failed(decode, error);
+        }
     }
 }
 
@@ -236,10 +268,11 @@ async fn run_prefill(
     prefill: &Arc<dyn Worker>,
     client: &AtomClient,
     request: GenerateRequest,
+    ctx: DispatchContext<'_>,
 ) -> Result<GenerateComplete, EngineError> {
-    // P's request goes out, to the rank the mapping gave it: counted, and logged for a
-    // sampled request, as the HTTP P/D router does before it sends.
-    route_trace::record_dispatch(metrics_labels::WORKER_PREFILL, prefill);
+    // P's request goes out, to the rank the mapping gave it: its policy is told and the
+    // dispatch counted, as the HTTP P/D router does before it sends.
+    ctx.sending(prefill);
     let mut stream = calls
         .start(prefill, client, request)
         .await
@@ -272,19 +305,24 @@ async fn open_decode(
     decode: &Arc<dyn Worker>,
     client: &AtomClient,
     request: GenerateRequest,
+    ctx: DispatchContext<'_>,
 ) -> Result<AtomStream, EngineError> {
     let streamed = request.stream;
-    // D's request goes out: a decode never sent, its prefill having failed, is not counted.
-    route_trace::record_dispatch(metrics_labels::WORKER_DECODE, decode);
+    // D's request goes out: a decode never sent, its prefill having failed, is neither
+    // counted nor told to its policy.
+    ctx.sending(decode);
     let opened = match calls.start(decode, client, request).await {
         Ok(responses) => AtomStream::start(responses, streamed).await,
         Err(e) => Err(e),
     };
-    opened.map_err(|e| match e {
-        EngineError::Transport(s) => bad_gateway(format!("Decode server error: {s}")),
-        EngineError::DecodeIncomplete => bad_gateway("Decode stream ended unanswered".into()),
-        e => e,
-    })
+    // D's first answer is read here: a failure up to it is D's.
+    opened
+        .map_err(|e| match e {
+            EngineError::Transport(s) => bad_gateway(format!("Decode server error: {s}")),
+            EngineError::DecodeIncomplete => bad_gateway("Decode stream ended unanswered".into()),
+            e => e,
+        })
+        .inspect_err(|e| ctx.failed(decode, e))
 }
 
 fn no_client(worker: &Arc<dyn Worker>) -> EngineError {
