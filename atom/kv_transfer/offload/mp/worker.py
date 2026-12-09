@@ -842,9 +842,9 @@ class LMCacheMPConnector(KVConnectorBase):
         if torch.cuda.current_stream().query():
             budget = _HELD_IDLE_BATCH
         elif len(held) > _RETURNED_FUTURES_CAP:
-            # shortcut: a never-idle stream past the cap pays one destroy a
-            # step again; make events reusable in LMCache if that gets reached.
-            budget = 1
+            # A never-idle stream drops back to the cap: those destroys land on
+            # the step path again, but what is held stays bounded.
+            budget = len(held) - _RETURNED_FUTURES_CAP
         else:
             return
         for _ in range(len(held)):

@@ -677,10 +677,16 @@ def test_finished_futures_and_retired_fences_die_only_while_the_stream_is_idle(
     worker.get_finished()
     assert gone[0]() is None and not worker._held
 
-    # Past the cap a busy stream lets one go a step.
+    # Past the cap a busy stream drops back to the cap, however many arrive.
     stream.idle = False
     monkeypatch.setattr(mp_worker, "_RETURNED_FUTURES_CAP", 2)
-    worker._held.extend(_Held() for _ in range(4))
+    for _ in range(3):
+        worker._held.extend(_Held() for _ in range(4))
+        worker.get_finished()
+        assert len(worker._held) == 2
+    # An idle boundary drops at most _HELD_IDLE_BATCH.
+    worker._held.extend(_Held() for _ in range(3))
+    stream.idle = True
     worker.get_finished()
     assert len(worker._held) == 3
 
