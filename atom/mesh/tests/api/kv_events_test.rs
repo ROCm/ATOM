@@ -346,11 +346,28 @@ async fn a_declared_kv_event_source_is_followed_in_place_of_the_workers_report()
     for (key, value) in want.as_object().unwrap() {
         assert_eq!(&sources[0][key], value, "{key}");
     }
-    // The capture is rank 0's: its last byte, the batch's data_parallel_rank, made 1.
-    let mut payload = sample("cleared_then_stored_root").to_vec();
-    *payload.last_mut().unwrap() = 1;
-    publish(&mut publisher, 1, payload.into()).await;
+    // The captures are rank 0's: their last byte, the batch's data_parallel_rank, made 1.
+    let of_rank_1 = |name: &str| {
+        let mut payload = sample(name).to_vec();
+        *payload.last_mut().unwrap() = 1;
+        Bytes::from(payload)
+    };
+    // The stream is read as a vLLM publisher's, for the router is started for vLLM: its
+    // seq 0, which the subscription missed, held events, so a batch at seq 1 with no
+    // clear in it leaves the rank's cache known in part. Read as ATOM's, whose seq 0 is
+    // the startup clear, it would be known whole.
+    publish(&mut publisher, 1, of_rank_1("stored_child")).await;
     let sources = sources_once(&app, None, |sources| sources[0]["last_seq"] == 1).await;
+    assert_eq!(sources[0]["trust"], "partial", "{sources}");
+    // That batch's store is of a decode step, in blocks of another size than the 128
+    // tokens declared: it is dropped and counted, where a reported size would be the
+    // engine's own.
+    assert_eq!(sources[0]["dropped_events"]["block_size"], 1, "{sources}");
+    assert_eq!(sources[0]["stored_blocks"], 0, "{sources}");
+    // A clear, then a root store of 26 blocks: from the clear on the cache is known whole.
+    publish(&mut publisher, 2, of_rank_1("cleared_then_stored_root")).await;
+    let sources = sources_once(&app, None, |sources| sources[0]["last_seq"] == 2).await;
+    assert_eq!(sources[0]["trust"], "exact", "{sources}");
     assert_eq!(sources[0]["stored_blocks"], 26, "{sources}");
     ctx.shutdown().await;
     worker.stop().await;

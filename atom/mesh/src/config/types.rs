@@ -93,7 +93,8 @@ pub struct RouterConfig {
     pub worker_startup_timeout_secs: u64,
     pub worker_startup_check_interval_secs: u64,
     pub dp_aware: bool,
-    /// Follow the KV cache events each worker reports at `/kv_event_sources`.
+    /// Follow the KV cache events of each worker, where it reports publishing them at
+    /// `/kv_event_sources` or where `kv_event_sources` declares.
     #[serde(default)]
     pub kv_events: bool,
     /// With `kv_events`, where the DP ranks of workers that report no sources publish

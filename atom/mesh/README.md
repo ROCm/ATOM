@@ -421,15 +421,22 @@ atomesh launch --policy cache_aware --kv-events --worker-urls grpc://<host>:3100
 
 `worker` is the worker's URL as it is registered, without a DP rank; a wildcard host in
 an endpoint stands for the worker's. A worker a `--kv-event-source` names is not asked
-for its sources, an HTTP one neither: the declaration stands for its report. A gRPC
+for its sources, an HTTP one neither: the declaration stands for its report, and with
+the report goes what only it carries, the store an ATOM engine names in it. A gRPC
 worker with none declared is registered and not followed, and the log says so. A store
 the worker reads is declared as for an HTTP worker (`--kv-storage-source`, below), with
 the worker's `grpc://` URL among its `readers`.
 
+A declared `block_size` or `rank` that is not the engine's leaves the rank connected and
+indexing nothing. `/kv_events/sources` shows it: `stored_blocks` stays 0 while
+`dropped_events` counts `block_size` (for a hybrid model `group`, with `kv_cache_group`
+null), or `dropped_batches` counts the batches of another rank. The log warns at the
+first of either.
+
 Of a hybrid model, whose KV cache has several groups (DeepSeek-V4.1 on vLLM has six),
 the router follows the full-attention group: the first group a store names with a
 full-attention kind (`full_attention`, `mla_attention` or `sink_full_attention`) and
-blocks of the size the server reports. `/kv_events/sources` shows it as
+blocks of the size the server reports, or the one declared for it. `/kv_events/sources` shows it as
 `kv_cache_group`, and counts the other groups' events in `dropped_events` as `group`.
 Until a store has named it, `kv_cache_group` is null and group 0 is followed, as of a
 server that names no kinds. A rank that starts over, after a restart, a lost connection

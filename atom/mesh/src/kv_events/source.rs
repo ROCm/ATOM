@@ -28,7 +28,8 @@ pub struct KvEventSource {
     pub offload: Option<OffloadReport>,
     /// The stream's seq 0 holds events, as a vLLM publisher's first batch does; ATOM's is
     /// its publisher's startup `AllBlocksCleared`. From the backend the router is started
-    /// for (`--backend`): the engine does not report it.
+    /// for (`--backend`) and, of a declared source, also from the runtime the worker's
+    /// gRPC service was detected as: the engine does not report it.
     #[serde(skip)]
     pub first_batch_holds_events: bool,
 }
@@ -73,11 +74,18 @@ pub struct KvEventSourceConfig {
 
 impl KvEventSourceConfig {
     pub fn check(&self) -> Result<(), String> {
-        let host = Url::parse(&self.worker)
+        let url = Url::parse(&self.worker)
             .ok()
             .filter(|url| url.host_str().is_some_and(|host| !host.is_empty()));
-        if host.is_none() {
+        let Some(url) = url else {
             return Err("worker must be the worker's URL".into());
+        };
+        // The schemes a worker registers under: another one names no worker, and its
+        // declaration would be read and never used.
+        if !matches!(url.scheme(), "http" | "https" | "grpc") {
+            return Err(
+                "worker must be an http://, https:// or grpc:// URL, as a worker's is".into(),
+            );
         }
         if self.worker.contains('@') {
             return Err("worker must be the URL without a DP rank: `rank` names the rank".into());
@@ -505,10 +513,16 @@ mod tests {
             Some("ipc:///tmp/kv_replay")
         );
         type Edit = fn(&mut serde_json::Value);
-        let refused: [(&str, Edit); 9] = [
+        let refused: [(&str, Edit); 11] = [
             ("no worker", |body| body["worker"] = json!("")),
             ("a worker that is no URL", |body| {
                 body["worker"] = json!("10.1.2.3:9000")
+            }),
+            ("a scheme no worker registers under", |body| {
+                body["worker"] = json!("grpcs://10.1.2.3:9000")
+            }),
+            ("another such scheme", |body| {
+                body["worker"] = json!("tcp://10.1.2.3:9000")
             }),
             ("a DP rank in the URL", |body| {
                 body["worker"] = json!("http://10.1.2.3:8000@1")
