@@ -778,10 +778,10 @@ class MooncakeConnectorScheduler(KVConnectorSchedulerBase):
 
         if not self.is_producer:
             transfer_id = params.get("transfer_id")
-            if tracepoints.ON:
-                xfer_key = tracepoints.key(params.get("remote_host"), transfer_id)
-                tracepoints.note(tracepoints.D_RECV, xfer_key, seq.id)
             if transfer_id is not None:
+                if tracepoints.ON:
+                    xfer_key = tracepoints.key(params.get("remote_host"), transfer_id)
+                    tracepoints.note(tracepoints.D_RECV, xfer_key, seq.id)
                 self.transfer_id_to_request_id[transfer_id] = seq.id
                 self.request_id_to_transfer_id[seq.id] = transfer_id
 

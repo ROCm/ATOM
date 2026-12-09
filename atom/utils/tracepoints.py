@@ -23,7 +23,7 @@ which P's handoff params carry to D and D echoes in each write request.
 
 Kinds (readers store the number: never renumber one). a, b:
   REQ_ARRIVE     EngineCore (P head, D): seq.id, key(external request id)
-  REQ_ADMIT      EngineCore: seq.id, tokens it computes (blocks allocated)
+  REQ_ADMIT      EngineCore: seq.id, tokens it computes, on D receives (allocated)
   PP_BATCH       P head: batch seq, rows (metadata sent to every stage)
   PP_STAGE_RECV  P stage k: batch seq, k
   PP_STAGE_DONE  P stage k: batch seq (its forward RPC answered)
@@ -35,7 +35,8 @@ Kinds (readers store the number: never renumber one). a, b:
   D_LANDED       D: seq.id, own prefix hit tokens << 32 | prompt tokens
   D_FIRST        EngineCore: seq.id (first token; on the P head: the prefill's)
   PD_HANDOFF     P head: seq.id, xfer key (prefill done, handoff params built)
-  D_RECV         D: xfer key, seq.id (blocks allocated for the receive)
+  D_RECV         D: xfer key, seq.id (blocks allocated for the receive; again
+                 on a re-admission after preemption)
   PD_NOTIFY      reserved (no site in this tree)
 The batch seq is `ScheduledBatch.trace_seq`, which an armed PP head stamps on
 each batch with requests before its fan-out (from 1); 0 while the head is not

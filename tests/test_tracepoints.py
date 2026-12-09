@@ -189,12 +189,17 @@ def test_pd_handoff_key_is_what_decode_and_the_send_compute(monkeypatch, seq_fac
         d_seq.kv_transfer_params = dict(params)
         d_seq.block_table = new_block_table([7, 8])
         d.update_state_after_alloc(d_seq)
+        d.update_state_after_alloc(d_seq)  # re-admitted after preemption
+        plain = seq_factory([6, 7, 8])  # served on D without P/D params
+        plain.block_table = new_block_table([9])
+        d.update_state_after_alloc(plain)
     finally:
         mc.tracepoints.disarm()
 
     xfer_key = tp.key("10.0.0.1", p_seq.id)
     assert notes == [
         (tp.PD_HANDOFF, p_seq.id, xfer_key),
+        (tp.D_RECV, xfer_key, d_seq.id),
         (tp.D_RECV, xfer_key, d_seq.id),
     ]
     # P's send worker keys D's write request (which echoes transfer_id) alike.
