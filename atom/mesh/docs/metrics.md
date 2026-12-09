@@ -101,8 +101,8 @@ Defaults are the CLI defaults.
 | `random` | `random` | A random healthy candidate. | |
 | `round_robin` | `round_robin` | The next healthy candidate. | |
 | `power_of_two` | `single_worker` | The only healthy candidate. | |
-| | `token_load` | The lower of two random workers by the token load the load monitor last reported. | |
-| | `request_load` | The same by active requests, when either worker has no token load. | |
+| | `token_load` | The lower of two random workers by the load the load monitor last sampled from each: tokens for SGLang, requests for ATOM and vLLM. | |
+| | `request_load` | The same by active requests, when either worker has no sampled load. | |
 | `cache_aware` | `affinity` | The longest match a healthy candidate holds has a ratio above `--cache-threshold` (0.3): that candidate. | ratio |
 | | `relocate` | That ratio is at or below the threshold: the least-loaded worker, ties broken at random. Workers outside the candidates keep their matches in the tree. | ratio |
 | | `imbalanced` | The max minus min load exceeds `--balance-abs-threshold` (64) and the max exceeds `--balance-rel-threshold` (1.5) times the min: the least-loaded worker, without a tree lookup. | |
