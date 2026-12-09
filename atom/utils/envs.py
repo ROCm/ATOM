@@ -823,9 +823,10 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # The shared mono LM head bound as a drafted model's verify head
     # (atom.mono.lm_head.head.bind_verify_head) serves verify steps of at most
     # this many rows; wider ones take ATOM's picks. DeepSeek-V4.1's mono step
-    # head does not read it. 0: no cap.
-    "ATOM_MONO_LM_HEAD_MAX_ROWS": lambda: int(
-        os.getenv("ATOM_MONO_LM_HEAD_MAX_ROWS", "0")
+    # head does not read it. In rows (whole requests of k+1); a cap below
+    # k+1 binds no launch. 0: no cap.
+    "ATOM_MONO_ARGMAX_VERIFY_HEAD_MAX_ROWS": lambda: int(
+        os.getenv("ATOM_MONO_ARGMAX_VERIFY_HEAD_MAX_ROWS", "0")
     ),
     # Debug: run each mono layer next to the original one and log the difference
     # (atom/models/minimax_m3/mono/check.py; the gfx1250 V4.1 step: the launch

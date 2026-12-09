@@ -198,8 +198,16 @@ def bind_verify_head(fallback: ArgmaxVerifyHead, max_rows: int) -> VerifyHead:
     bound = []
     # A deployment where the launch loses to ATOM's picks past some width caps
     # its steps there; wider steps take `fallback`.
-    if envs.ATOM_MONO_LM_HEAD_MAX_ROWS > 0:
-        max_rows = min(max_rows, envs.ATOM_MONO_LM_HEAD_MAX_ROWS)
+    cap = envs.ATOM_MONO_ARGMAX_VERIFY_HEAD_MAX_ROWS
+    if cap > 0:
+        if cap < fallback.verifiers.rq:  # serves no step: whole requests only
+            logger.info(
+                "mono LM head not bound: cap %d rows is below one request (%d rows)",
+                cap,
+                fallback.verifiers.rq,
+            )
+            return fallback
+        max_rows = min(max_rows, cap)
 
     def bind() -> None:
         head = MonoLmHead.bind(
