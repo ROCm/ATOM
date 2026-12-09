@@ -324,6 +324,7 @@ def test_native_and_plugin_use_same_sources_and_commit_order(
         "packed_prefill": attend,
         "packed_decode": lambda *args: attend(*args, out=args[0]),
         "join_stream": lambda *args: events.append("join"),
+        "_log_asm_a8w4_declined": Mock(),
     }
     if plugin:
         scope = functions(
@@ -457,6 +458,9 @@ def test_native_and_plugin_use_same_sources_and_commit_order(
     index_call = queries.indices if bounded else cache.attention_indices
     assert index_call.call_args.kwargs == {"a8w4": a8w4}
     assert torch.all(result == 3)
+    # The plugin says so when it declines the "asm" contract native ATOM runs.
+    declined = scope["_log_asm_a8w4_declined"].call_count
+    assert declined == (1 if plugin and backend == "asm" else 0)
 
 
 def test_bounded_queries_do_not_reuse_full_step_a8w4_indptrs():
