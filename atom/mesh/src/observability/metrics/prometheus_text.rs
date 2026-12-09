@@ -2,10 +2,16 @@
 //! `openmetrics-parser`, with which [`super::engine_metrics`] merges such bodies: the
 //! samples of a metric by the name the engine writes, and their labels by name.
 
+use std::sync::atomic::{AtomicBool, Ordering};
+
 use openmetrics_parser::{
     prometheus::parse_prometheus, LabelSet, MetricsExposition, PrometheusType, PrometheusValue,
 };
-use tracing::debug;
+use tracing::{debug, warn};
+
+/// Set by the first body the parser rejects, which is logged as a warning; the ones
+/// after it, one each time a rejected engine is read again, are logged at debug level.
+static REJECTED_A_BODY: AtomicBool = AtomicBool::new(false);
 
 /// One `/metrics` body, parsed once.
 pub(crate) struct PrometheusText {
@@ -21,7 +27,15 @@ impl PrometheusText {
         match parse_prometheus(&parser_text(body)) {
             Ok(exposition) => Some(Self { exposition }),
             Err(e) => {
-                debug!(error = %one_line(&e.to_string()), "Cannot parse the Prometheus text");
+                let error = one_line(&e.to_string());
+                if REJECTED_A_BODY.swap(true, Ordering::Relaxed) {
+                    debug!(%error, "Cannot parse the Prometheus text");
+                } else {
+                    warn!(
+                        %error,
+                        "Cannot parse an engine's Prometheus text: none of its samples is read. Further bodies like it are logged at debug level"
+                    );
+                }
                 None
             }
         }
