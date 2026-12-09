@@ -346,12 +346,18 @@ def _set_up(model: nn.Module, state: SpState) -> None:
                 for m in chains
             ),
         )
+    # (SP-prefill MegaMoE steps run no chain, on TBO steps where exclusive:
+    # `plan_model`)
+    tbo_mega = state.mega is not None and _mega_tbo_exclusive()
     logger.info(
         "MiniMax-M3 sequence-parallel prefill (from %d tokens, TBO micro-batches "
         "from %d, up to %s): %s; FlyDSL MXFP4 MoE chain on %d of %d MoE layers",
-        # (SP-prefill MegaMoE steps run no chain: `plan_model`)
         SP_MIN_TOKENS if state.mega else max(SP_MIN_TOKENS, state.chain_min_tokens),
-        max(SP_MIN_UBATCH_TOKENS, state.chain_min_tokens),
+        (
+            SP_MIN_UBATCH_TOKENS
+            if tbo_mega
+            else max(SP_MIN_UBATCH_TOKENS, state.chain_min_tokens)
+        ),
         state.max_tokens,
         "on" if state.supported else "off (forward pre-hooks)",
         len(chains),
@@ -632,14 +638,20 @@ def _tp_mega(layer) -> bool:
     return layer.is_moe_layer and layer.block_sparse_moe.tp_mega
 
 
+def _mega_tbo_exclusive() -> bool:
+    """Whether a TBO step runs SP-prefill MegaMoE (``ATOM_M3_SP_MEGA_MOE_TBO``)."""
+    from atom.model_ops.fused_moe.sp_mega_moe import sp_mega_tbo_mode
+
+    return sp_mega_tbo_mode() == "exclusive"
+
+
 def _mega_step(state: "SpState") -> bool:
     """Whether this SP step runs SP-prefill MegaMoE (TBO steps: if exclusive)."""
     if state.mega is None:
         return False
-    from atom.model_ops.fused_moe.sp_mega_moe import sp_mega_tbo_mode
     from atom.utils.tbo.ubatching import tbo_active
 
-    return not tbo_active() or sp_mega_tbo_mode() == "exclusive"
+    return not tbo_active() or _mega_tbo_exclusive()
 
 
 def _ffn_out_phase(

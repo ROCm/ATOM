@@ -657,16 +657,22 @@ def test_sp_prefill_mega_steps_ignore_the_chains_lower_bound(
 ):
     """A step that runs SP-prefill MegaMoE runs no chain: it shards from
     SP_MIN_TOKENS, below the chain's 3072 tokens, and stays within MegaMoE's
-    rows. A TBO micro-batch on the chain (``native``) keeps the chain's bound."""
+    rows. A TBO micro-batch on the chain (``native``) keeps the chain's bound;
+    the setup log says so."""
     monkeypatch.setattr(sp, "SP_MIN_TOKENS", 1536)
     monkeypatch.setattr(sp, "SP_MIN_UBATCH_TOKENS", 1536)
     monkeypatch.setenv("ATOM_M3_SP_MEGA_MOE_TBO", tbo_mode)
     model = prefill_model(chain=True)
     moe = model.layers[1].block_sparse_moe
     moe.tp_mega, moe.tp_mega_backend = True, NS(sp=NS(max_rows=2048))
+    logged = []
+    monkeypatch.setattr(sp.logger, "info", lambda msg, *args: logged.append(args))
     run_as(None)
     assert sp.plan_model(model, 1535) is None
     assert sp.plan_model(model, 2048).num_tokens == 2048
+    # the setup log's bounds are the ones the steps take
+    exclusive = tbo_mode == "exclusive"
+    assert logged[-1][:2] == (1536, 1536 if exclusive else 3072)
     assert sp.plan_model(model, 8192).num_tokens == 8192
     assert sp.plan_model(model, 8193) is None
     for ctx in tbo_ring(2048, 2048):
