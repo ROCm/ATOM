@@ -79,9 +79,12 @@ def _initialize(pp, dcp, pp_rank=0, managed_environ=None):
         "sp_is_enabled": lambda: False,
         "reject_simulated_tp": lambda *args: None,
         "local_device_index": lambda config, rank: pp_rank * 4 + rank,
+        "worker_global_rank": _source_function(
+            "atom/config.py", "worker_global_rank", {}
+        ),
         "get_distributed_init_method": lambda *args: "recorded-rendezvous",
         "raise_timeout_if_dp_spans_nodes": lambda config: None,
-        "raise_timeout_if_tp_spans_nodes": lambda config: None,
+        "raise_timeout_if_model_spans_nodes": lambda config: None,
         "apply_simulated_tp": lambda config: None,
     }
     init = _source_function(
@@ -107,6 +110,7 @@ def _initialize(pp, dcp, pp_rank=0, managed_environ=None):
             _managed_distributed_store=managed_environ is not None,
         ),
         is_multinode_tp=False,
+        is_multinode_pp=False,
     )
     init(config, rank=0)
     return calls

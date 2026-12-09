@@ -69,6 +69,7 @@ _NON_PAGE_ROLES: frozenset[str] = frozenset(
         "replay_buf_k",
         "replay_buf_u",
         "replay_buf_g",
+        "replay_write_pos",
         # Layer-local flush scratch and cached ISA; neither is a PAGE image.
         "replay_flush_arrivals",
         "replay_flush_wait",

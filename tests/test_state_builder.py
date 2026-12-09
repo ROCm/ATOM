@@ -60,6 +60,7 @@ def _config(*, window_state=False):
         decode_context_parallel_size=1,
         max_num_seqs=4,
         hf_config=SimpleNamespace(model_type="minimax_m3"),
+        kv_transfer_config={},
     )
 
 
