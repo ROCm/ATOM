@@ -127,7 +127,9 @@ def test_the_arch_is_aiters_to_check(monkeypatch):
 
 def test_shapes_aiter_takes():
     reason = opus_mla.unusable_reason
-    assert reason(**USABLE, **{**SHAPE, "max_q_len": 10}) is None
+    assert reason(**USABLE, **{**SHAPE, "max_q_len": 8}) is None
+    # past the query lengths aiter measured (MEASURED_MAX_Q)
+    assert "aiter keeps mla_decode_fwd" in reason(**USABLE, **{**SHAPE, "max_q_len": 9})
     assert reason(**USABLE, **{**SHAPE, "num_heads": 16, "cp_world_size": 1}) is None
     assert reason(**USABLE, **{**SHAPE, "num_heads": 16, "max_q_len": 5}) is not None
 
