@@ -37,8 +37,9 @@ from atom.utils.forward_context import get_forward_context
 logger = logging.getLogger("atom")
 
 # The largest decode step (rows, pad rows included) routed to mono; the kernels
-# serve up to MAX_TOKENS, but on MI355X TP4 a 9..16-row step (DSpark k=7 B2) is
-# faster on the regular per-layer path.
+# serve up to MAX_TOKENS, but on MI355X TP4 at ctx 240K the regular per-layer
+# path was measured faster at 16 rows (DSpark k=7 B=2 and plain decode B=16);
+# k=3 verifies (DSpark k=3 at 12/16 rows, EAGLE3 k=3 at B=3-4) were not measured.
 MONO_MAX_ROWS = 8
 assert MONO_MAX_ROWS <= MAX_TOKENS
 
