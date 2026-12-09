@@ -397,8 +397,8 @@ class MergedBF16Linears(nn.Module):
 # At this many rows and above the front runs main's split projections. Timed
 # on TP8 gfx950 prefill: merged faster at 1.9K and 3.3K rows; the split row
 # tail (`row_sharded_moe`) faster at 8.9K (+0.55% TTFT merged); 3.3K-4095 not
-# timed. The bound acts wherever the row tail does not take the step: TP < 8,
-# and TP8 with TBO enabled (`row_shardable` is False under TBO).
+# timed. The bound acts on steps the row tail does not take: TP other than 8,
+# and TP8 under CUDA-graph capture. Under TBO the merged front never runs.
 _FRONT_MERGE_MAX_ROWS = _MOE_ROW_SHARD_MIN_TOKENS
 
 

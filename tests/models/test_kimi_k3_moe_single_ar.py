@@ -252,21 +252,26 @@ def test_input_views_reach_direct_mxfp4_unchanged(
     assert seen[0][0] is x
 
 
+@pytest.mark.parametrize("gathering", [False, True])
 def test_merged_front_view_reaches_production_mxfp4(
-    make_block, real_experts, modules, monkeypatch
+    make_block, real_experts, modules, monkeypatch, gathering
 ):
+    """The latent row view reaches the direct MXFP4 call as is; a layer that
+    reports `takes_views` False (here: SP MegaMoE attached) gets a copy."""
     block = make_block(tp=2, experts=8)
     block.load()
     block.moe.experts = real_experts
     seen = _direct_mxfp4(real_experts, modules, monkeypatch)
+    if gathering:
+        real_experts.sp_mega_moe = SimpleNamespace(runs=lambda rows: False)
     x = torch.ones(16, 16).bfloat16()
     actual = block.moe(x)
     latent = seen[0][0]
-    assert not latent.is_contiguous()
+    assert latent.is_contiguous() is gathering
     assert (
         latent.untyped_storage().data_ptr()
         == block.seen["gate_up"].untyped_storage().data_ptr()
-    )
+    ) is not gathering
     block.moe.front_proj.merged_weight = None
     torch.testing.assert_close(actual, block.moe(x), rtol=0, atol=0)
 
