@@ -195,7 +195,7 @@ def test_a_command_expired_on_one_rank_is_failed_on_every_rank(monkeypatch):
         reply["request_id"] == _args(1)["request_id"]
         and "none of them ran it" in reply["error"]
     )
-    assert _id(1) in rank.engine._dp_expired_ids, "its late copy is dropped"
+    assert _id(1) in rank.engine._dp_expired_ids, "its late copy is answered, not held"
 
 
 def test_this_ranks_own_clock_only_proposes_the_expiry(monkeypatch):
@@ -397,3 +397,27 @@ def test_held_dp_sync_command_runs_through_dispatch_command_guards():
     ((reply),) = rank.replies()
     assert reply["request_id"] == args["request_id"]
     assert "refused by guard" in reply["error"]
+
+
+def test_a_lock_wait_that_used_up_the_timeout_sends_nothing(monkeypatch):
+    """The lock is taken, but the wait for it spent the caller's timeout: a
+    `RuntimeError` (nothing was sent), not the `TimeoutError` of an engine that was sent
+    the command and did not answer."""
+    import pytest
+
+    from atom.model_engine import engine_core_mgr
+    from atom.model_engine.engine_core_mgr import CoreManager
+
+    mgr = CoreManager.__new__(CoreManager)
+    mgr.label = "mgr"
+    mgr._weight_sync_context = SimpleNamespace(active=False)
+    mgr._dp_sync_lock = threading.Lock()
+    sent = []
+    mgr._broadcast_and_wait = lambda *a, **k: sent.append(a)
+    clock = iter([100.0, 105.0])  # before the wait for the lock, and after it
+    monkeypatch.setattr(engine_core_mgr.time, "monotonic", lambda: next(clock))
+
+    with pytest.raises(RuntimeError, match="no timeout budget left"):
+        mgr.broadcast_utility_command_sync("recapture", timeout=5.0, dp_sync=True)
+
+    assert sent == [] and not mgr._dp_sync_lock.locked()

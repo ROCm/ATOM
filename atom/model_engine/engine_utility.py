@@ -301,7 +301,8 @@ class EngineUtilityHandler:
         self._committed_stream_versions: dict[str, int] = {}
 
     def process_queue(self, utility_queue, engine):
-        """Drain *utility_queue* and execute each command.
+        """Drain *utility_queue*: a command an engine takes for its group is held
+        (`hold_group_command`), every other one is dispatched (`dispatch_command`).
 
         ``engine._has_pending_utility`` is cleared before the drain, not after
         it: the input thread enqueues and then sets it, so a command landing
@@ -339,7 +340,6 @@ class EngineUtilityHandler:
         Used both for commands dequeued in `process_queue` and for held
         group-synchronized commands once every DP rank agrees to run them.
         """
-        self.engine = engine
         change = kv_change(cmd, args)
         refusal = (
             self._drain_refusal(cmd, args)
