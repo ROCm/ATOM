@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026 ATOM Project Contributors
 """Controlled, default-off rejection opt-out for SGLang HIP EAGLE.
 
 Supports the v0.5.22 source at baa9befa381511cd4d56f83980951e5a45fffc6d;
@@ -13,7 +14,6 @@ import hashlib
 import importlib
 import inspect
 import logging
-import os
 import sys
 from pathlib import Path
 
@@ -23,6 +23,7 @@ _AUTO = _MODULE + "._should_auto_enable_hip_rejection_sampling"
 _HANDLE = _MODULE + ".handle_speculative_decoding"
 _SOURCE_SHA256 = "8a9a3da01a9e800c99f7330cbb85135fb261e1e136b3c7a53a2b29522e71a3c5"
 _REGISTRY_SHA256 = "0144d8c3e5ee294322894f88b8ad3bd49edad15c124650e4e834d0366815dc7d"
+_OVERRIDES_SHA256 = "df96b411469e6177ae97372d5ae1ccb88ca0056403b505421d41bd2aa2652de5"
 _FLAGS = (
     "--speculative-use-rejection-sampling",
     "--speculative-use-block-verification",
@@ -76,17 +77,24 @@ def _check_source(module, expected_sha):
 
 
 def register_rejection_sampling_opt_out():
-    value = os.environ.get(_ENV, "0")
-    if value == "0":
+    from atom.utils import envs
+
+    try:
+        enabled = envs.ATOM_SGL_DISABLE_REJECTION_SAMPLING
+    except ValueError as exc:
+        raise SystemExit(str(exc)) from exc
+    if not enabled:
         return False
-    if value != "1":
-        raise SystemExit(f"{_ENV} must be 0 or 1, got {value!r}.")
 
     # Plugin registration and apply_hooks catch Exception and merely log it.
     # An explicitly requested but incompatible opt-out must abort startup.
     try:
         registry_module = importlib.import_module("sglang.srt.plugins.hook_registry")
         _check_source(registry_module, _REGISTRY_SHA256)
+        overrides = importlib.import_module("sglang.srt.arg_groups.overrides")
+        _check_source(overrides, _OVERRIDES_SHA256)
+        for name in ("resolved_view", "resolving_view"):
+            inspect.signature(getattr(overrides, name)).bind(object())
         registry = registry_module.HookRegistry
         around = registry_module.HookType.AROUND
         desired = ((_AUTO, _disable_auto_enable), (_HANDLE, _resolve_without_rejection))

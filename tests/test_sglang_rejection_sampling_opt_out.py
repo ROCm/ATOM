@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026 ATOM Project Contributors
 """CPU coverage of opt-in admission and resolver conflict handling.
 
 The temporary SGLang modules test the integration boundary without importing
@@ -7,14 +8,30 @@ SGLang's GPU stack. They do not claim model or sampling-distribution coverage.
 """
 
 import hashlib
+import importlib.metadata
 import importlib.util
+import os
 import sys
+from pathlib import Path
 from types import ModuleType, SimpleNamespace
 from typing import ClassVar
 
 import pytest
 
 from atom.plugin.sglang.patches import rejection_sampling_opt_out_patch as opt_out
+
+
+@pytest.fixture(autouse=True)
+def environment_module(monkeypatch):
+    # Execute the real central definitions without importing atom.utils' GPU stack.
+    path = Path(__file__).parents[1] / "atom/utils/envs.py"
+    spec = importlib.util.spec_from_file_location("opt_out_test_envs", path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    package = ModuleType("atom.utils")
+    package.envs = module
+    monkeypatch.setitem(sys.modules, "atom.utils", package)
+    return module
 
 
 @pytest.fixture
@@ -69,12 +86,24 @@ def upstream(monkeypatch, tmp_path):
     )
 
     overrides = ModuleType("sglang.srt.arg_groups.overrides")
+    overrides_path = tmp_path / "overrides.py"
+    overrides_path.write_text(
+        "# Overrides fixture, not upstream source.\n", encoding="utf-8"
+    )
+    overrides.__file__ = str(overrides_path)
     overrides.resolving_view = lambda args: getattr(args, "effective", args)
     overrides.resolved_view = lambda args: getattr(args, "effective", args)
     monkeypatch.setitem(sys.modules, overrides.__name__, overrides)
+    monkeypatch.setattr(
+        opt_out,
+        "_OVERRIDES_SHA256",
+        hashlib.sha256(overrides_path.read_bytes()).hexdigest(),
+    )
     monkeypatch.setenv(opt_out._ENV, "1")
     monkeypatch.setattr(sys, "argv", ["server"])
-    return SimpleNamespace(registry=Registry, speculative=speculative)
+    return SimpleNamespace(
+        registry=Registry, speculative=speculative, overrides=overrides
+    )
 
 
 def _args():
@@ -122,10 +151,35 @@ def test_registration_is_idempotent_and_preserves_originals(upstream):
         hook(original)
 
 
-@pytest.mark.parametrize("guard", ["_SOURCE_SHA256", "_REGISTRY_SHA256"])
+@pytest.mark.parametrize(
+    "guard", ["_SOURCE_SHA256", "_REGISTRY_SHA256", "_OVERRIDES_SHA256"]
+)
 def test_source_mismatch_aborts_before_registration(upstream, monkeypatch, guard):
     monkeypatch.setattr(opt_out, guard, "0" * 64)
     with pytest.raises(SystemExit, match="Unsupported frozen source"):
+        opt_out.register_rejection_sampling_opt_out()
+    assert upstream.registry._hooks == {}
+
+
+def test_missing_overrides_aborts_before_registration(upstream, monkeypatch):
+    monkeypatch.setitem(sys.modules, "sglang.srt.arg_groups.overrides", None)
+    with pytest.raises(SystemExit, match="Cannot install requested"):
+        opt_out.register_rejection_sampling_opt_out()
+    assert upstream.registry._hooks == {}
+
+
+@pytest.mark.parametrize("name", ["resolved_view", "resolving_view"])
+@pytest.mark.parametrize("failure", ["missing", "not_callable", "signature"])
+def test_incompatible_override_helper_aborts_before_registration(
+    upstream, monkeypatch, name, failure
+):
+    if failure == "missing":
+        monkeypatch.delattr(upstream.overrides, name)
+    elif failure == "not_callable":
+        monkeypatch.setattr(upstream.overrides, name, None)
+    else:
+        monkeypatch.setattr(upstream.overrides, name, lambda a, b: a)
+    with pytest.raises(SystemExit, match="Cannot install requested"):
         opt_out.register_rejection_sampling_opt_out()
     assert upstream.registry._hooks == {}
 
@@ -220,3 +274,64 @@ def test_explicit_cli_conflict_is_rejected(upstream, monkeypatch, flag, suffix):
 
     with pytest.raises(ValueError, match="conflicts with explicit"):
         opt_out._resolve_without_rejection(unexpected_resolve, _args())
+
+
+@pytest.mark.parametrize(
+    ("relative_path", "pin"),
+    [
+        ("srt/arg_groups/speculative_hook.py", "_SOURCE_SHA256"),
+        ("srt/plugins/hook_registry.py", "_REGISTRY_SHA256"),
+        ("srt/arg_groups/overrides.py", "_OVERRIDES_SHA256"),
+    ],
+)
+def test_supported_sglang_sources_match_pins(relative_path, pin):
+    """Audit actual source files without importing SGLang's GPU dependencies."""
+    explicit = os.environ.get("ATOM_TEST_SGLANG_SOURCE_ROOT")
+    if explicit:
+        root = Path(explicit)
+    else:
+        try:
+            distribution = importlib.metadata.distribution("sglang")
+        except importlib.metadata.PackageNotFoundError:
+            pytest.skip("SGLang source unavailable; set ATOM_TEST_SGLANG_SOURCE_ROOT")
+        if distribution.version != "0.5.22":
+            pytest.skip(
+                "Automatic source audit requires SGLang 0.5.22; set "
+                "ATOM_TEST_SGLANG_SOURCE_ROOT to audit a checkout explicitly"
+            )
+        root = Path(distribution.locate_file("sglang"))
+    path = root / relative_path
+    source = opt_out._check_source(
+        SimpleNamespace(__file__=str(path)), getattr(opt_out, pin)
+    )
+    compile(source, str(path), "exec", dont_inherit=True)
+
+
+def test_other_installed_sglang_versions_do_not_require_opt_out_pins(monkeypatch):
+    monkeypatch.delenv("ATOM_TEST_SGLANG_SOURCE_ROOT", raising=False)
+
+    def unexpected_path(name):
+        pytest.fail("An unsupported installed version reached the source audit")
+
+    monkeypatch.setattr(
+        importlib.metadata,
+        "distribution",
+        lambda name: SimpleNamespace(version="0.5.20", locate_file=unexpected_path),
+    )
+    with pytest.raises(pytest.skip.Exception, match="audit a checkout explicitly"):
+        test_supported_sglang_sources_match_pins(
+            "srt/arg_groups/speculative_hook.py", "_SOURCE_SHA256"
+        )
+
+
+def test_explicit_source_audit_rejects_changed_pin(monkeypatch, tmp_path):
+    path = tmp_path / "srt/arg_groups/speculative_hook.py"
+    path.parent.mkdir(parents=True)
+    path.write_text(
+        "# A different source must not pass the real pin.\n", encoding="utf-8"
+    )
+    monkeypatch.setenv("ATOM_TEST_SGLANG_SOURCE_ROOT", str(tmp_path))
+    with pytest.raises(RuntimeError, match="Unsupported frozen source"):
+        test_supported_sglang_sources_match_pins(
+            "srt/arg_groups/speculative_hook.py", "_SOURCE_SHA256"
+        )
