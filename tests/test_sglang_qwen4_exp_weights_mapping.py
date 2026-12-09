@@ -20,7 +20,7 @@ import pytest
 
 pytest.importorskip("sglang")
 
-from atom.plugin.sglang.models.qwen4_exp import (  # noqa: E402
+from atom.plugin.sglang.models.qwen4_exp import (
     Qwen4ExpForConditionalGeneration as Wrapper,
 )
 
@@ -40,9 +40,9 @@ def test_wrapper_exposes_native_weights_mapping():
 def test_stacked_expert_rewrites_reach_the_loader():
     mapping = getattr(Wrapper, "weights_mapping", {})
     for source, target in STACKED_EXPERT_REWRITES.items():
-        assert mapping.get(source) == target, (
-            f"{source} must rewrite onto {target}, got {mapping.get(source)!r}"
-        )
+        assert (
+            mapping.get(source) == target
+        ), f"{source} must rewrite onto {target}, got {mapping.get(source)!r}"
 
 
 def test_rewriter_renames_bf16_expert_tensors():
@@ -55,10 +55,8 @@ def test_rewriter_renames_bf16_expert_tensors():
     )
 
     cases = {
-        "model.language_model.layers.0.mlp.experts.gate_up_proj":
-            "model.layers.0.mlp.experts.w13_weight",
-        "model.language_model.layers.7.mlp.experts.down_proj":
-            "model.layers.7.mlp.experts.w2_weight",
+        "model.language_model.layers.0.mlp.experts.gate_up_proj": "model.layers.0.mlp.experts.w13_weight",
+        "model.language_model.layers.7.mlp.experts.down_proj": "model.layers.7.mlp.experts.w2_weight",
     }
     for checkpoint_name, expected in cases.items():
         assert rewriter.rewrite(checkpoint_name) == expected
