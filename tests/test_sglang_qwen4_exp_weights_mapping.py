@@ -18,7 +18,11 @@ No GPU needed: this is the attribute contract, not a forward pass.
 
 import pytest
 
+# The wrapper module imports sglang *and* aiter at module scope
+# (`from aiter.dist.parallel_state import ...`), so guarding only sglang
+# would still break collection on a CPU runner that has SGLang but no AITER.
 pytest.importorskip("sglang")
+pytest.importorskip("aiter")
 
 from atom.plugin.sglang.models.qwen4_exp import (
     Qwen4ExpForConditionalGeneration as Wrapper,
