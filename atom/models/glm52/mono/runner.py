@@ -72,6 +72,87 @@ def _is_full_indexer_layer(layer) -> bool:
     return attn.indexer is not None and not attn.skip_topk
 
 
+def _refresh_quantizes_q(attn) -> bool:
+    """Whether ``_refresh_indexer`` can hand the indexer an FP8 q latent the
+    way the attention's own forward does (``DeepseekV2MLAAttention.forward``):
+    the input norm quantizes for fused_qkv_a_proj in the same launch, and the
+    q_a norm quantizes for the indexer's wq_b in the same launch.
+
+    That needs both GEMMs on 128-group FP8 with fp32 scales read column-major
+    (the preshuffle GEMMs), the q_a norm + quant fusion the attention itself
+    runs (``fuse_qknorm_quant``), a projection that carries q / kv / pe only
+    (the fused helpers split those three; a folded indexer wk / weights_proj
+    stays on the unfused path), and the plain RMSNorm (the fused kernels do
+    not implement ATOM_USE_MODEL_SENSITIVE_RMSNORM). The Triton split-K
+    branch (ATOM_USE_TRITON_GEMM) keeps the unfused path: its fused reduce has
+    not been validated here.
+    """
+    from aiter import QuantType
+    from aiter.utility import dtypes
+
+    from atom.model_ops.linear import use_triton_gemm
+
+    def block_fp8(linear) -> bool:
+        return (
+            linear.quant_type.value == QuantType.per_1x128.value
+            and linear.params_dtype == dtypes.fp8
+            and not linear.blockscale_e8m0_scale
+            and not linear.is_output_padded
+        )
+
+    return (
+        attn.fuse_qknorm_quant
+        and attn.quant_dtype == dtypes.fp8
+        and len(attn.qkv_a_split) == 3
+        and block_fp8(attn.fused_qkv_a_proj)
+        and block_fp8(attn.indexer.wq_b)
+        and bool(envs.ATOM_FP8_BLOCKSCALE_WEIGHT_PRESHUFFLE)
+        and not envs.ATOM_USE_MODEL_SENSITIVE_RMSNORM
+        and not use_triton_gemm()
+    )
+
+
+def _refresh_q_fp8(layer, state: torch.Tensor):
+    """The indexer's inputs, quantized as the attention's own forward
+    quantizes them: ``(normalized, qr, qr_scale)``, ``normalized`` the bf16
+    input norm (wk / weights_proj run in BF16) and ``(qr, qr_scale)`` the q_a
+    norm in 128-group FP8, which wq_b consumes without quantizing again.
+
+    The input RMSNorm and its FP8 quant are one launch; the qkv_a GEMM takes
+    the FP8 input as is, and one launch normalizes and quantizes q_a
+    (``_fuse_rmsnorm_quant``), as the attention forward's CK branch does.
+    """
+    from atom.model_ops.layernorm import rms_norm_per_group_fp8_quant
+    from atom.models.deepseek_v2 import _fuse_rmsnorm_quant
+
+    attn = layer.self_attn
+    qkv_a = attn.fused_qkv_a_proj
+    x, x_scale, normalized = rms_norm_per_group_fp8_quant(
+        state,
+        None,
+        layer.input_layernorm.weight,
+        layer.input_layernorm.eps,
+        group_size=128,
+        transpose_scale=True,
+        emit_bf16=True,
+        gemma_norm=False,
+    )
+    q_c, _, _ = torch.split(qkv_a(x, x_scale), attn.qkv_a_split, dim=-1)
+    (qr, qr_scale), _, _, _ = _fuse_rmsnorm_quant(
+        q_c,
+        attn.q_a_layernorm.weight,
+        attn.q_a_layernorm.eps,
+        dtype_quant=attn.quant_dtype,
+        shuffle=False,
+        scale_shuffle_padding=False,
+        group_size=128,
+        quant_type=attn.qknorm_quant_type,
+        output_unquantized_inp1=False,
+        transpose_scale=True,
+    )
+    return normalized, qr, qr_scale
+
+
 class _GlmLayerOp:
     """The build for any layer mono owns on the external-indexer (base) path.
 
@@ -816,36 +897,44 @@ class Glm52MonoRunner:
     # must run BEFORE the launch that consumes its indices -- so the duplicate
     # is load-bearing, not an oversight. Removing it leaves the kernel selecting
     # over a stale index buffer, which is a different computation, not a faster
-    # one.
+    # one. Where the attention's own forward fuses its norms with their FP8
+    # quants (``_refresh_quantizes_q``), the duplicate runs those same fused
+    # launches and hands wq_b its quantized input.
     @staticmethod
     def _refresh_indexer(layer, state: torch.Tensor, positions: torch.Tensor) -> None:
-        from atom.model_ops.layernorm import rmsnorm2d_fwd_
-
         attn = layer.self_attn
         indexer = attn.indexer
         if indexer is None or attn.skip_topk:
             return
-        normalized = rmsnorm2d_fwd_(
-            state,
-            layer.input_layernorm.weight,
-            layer.input_layernorm.eps,
-            GLM5_CONFIG.hidden,
-        )
-        qkv = attn.fused_qkv_a_proj(normalized)
-        q_c, _, _, *index_kw = torch.split(qkv, attn.qkv_a_split, dim=-1)
-        qr = rmsnorm2d_fwd_(
-            q_c,
-            attn.q_a_layernorm.weight,
-            attn.q_a_layernorm.eps,
-            GLM5_CONFIG.q_lora,
-        )
+        if _refresh_quantizes_q(attn):
+            normalized, qr, qr_scale = _refresh_q_fp8(layer, state)
+            projected_k_weights = None
+        else:
+            from atom.model_ops.layernorm import rmsnorm2d_fwd_
+
+            normalized = rmsnorm2d_fwd_(
+                state,
+                layer.input_layernorm.weight,
+                layer.input_layernorm.eps,
+                GLM5_CONFIG.hidden,
+            )
+            qkv = attn.fused_qkv_a_proj(normalized)
+            q_c, _, _, *index_kw = torch.split(qkv, attn.qkv_a_split, dim=-1)
+            qr = rmsnorm2d_fwd_(
+                q_c,
+                attn.q_a_layernorm.weight,
+                attn.q_a_layernorm.eps,
+                GLM5_CONFIG.q_lora,
+            )
+            qr_scale = None
+            projected_k_weights = tuple(index_kw) or None
         indexer(
             normalized,
             qr,
-            None,
+            qr_scale,
             positions,
             attn.indexer_rope_emb,
-            projected_k_weights=tuple(index_kw) or None,
+            projected_k_weights=projected_k_weights,
         )
 
     def forward(
