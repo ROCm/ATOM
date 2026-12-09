@@ -11,10 +11,9 @@ which block a request gets and what is evicted). Both are the same at every
 share ratio: a ratio of 1 only leaves the private part empty. Every per-step
 transfer hook is a no-op.
 
-Enabled through `kv_transfer_config` (`settings.py`), on its own: DeepSeek-V4.1,
-the one model whose pool it can provide, refuses it under `multi`
-(`models/deepseek_v41/config.py`). `multi` forwards the pool hooks to the one
-sub-connector that provides a pool, for a model that composes them later.
+Enabled through `kv_transfer_config` (`settings.py`), on its own or under
+`multi`, which forwards pool hooks to the one sub-connector providing a pool.
+DeepSeek-V4.1 and MiniMax-M3 expose the PAGE layout this provider needs.
 """
 
 from __future__ import annotations
@@ -38,7 +37,10 @@ logger = logging.getLogger("atom")
 
 # The models whose attention backend lays its pool out for UMBP (PAGE regions
 # for `bind_layout`, whole-block copies for a split pool).
-_SUPPORTED_ARCHITECTURES = ("DeepseekV41ForCausalLM",)
+_SUPPORTED_ARCHITECTURES = (
+    "DeepseekV41ForCausalLM",
+    "MiniMaxM3SparseForConditionalGeneration",
+)
 
 
 def _settings(config: Any) -> UmbpPoolSettings:
@@ -62,6 +64,14 @@ def _check_supported(config: Any) -> None:
             "data-parallel attention (--enable-dp-attention), not tensor-"
             "parallel attention"
         )
+    if int(getattr(config, "pcp_group_size", 1) or 1) > 1:
+        raise ValueError("umbp_pool does not support prefill context parallel")
+    if int(getattr(config, "pipeline_parallel_size", 1) or 1) > 1:
+        settings = UmbpPoolSettings.from_transfer_config(config.kv_transfer_config)
+        if settings.transport != "fabric" or settings.share_ratio != 1.0:
+            raise ValueError("umbp_pool PP requires FABRIC and share_ratio=1")
+        if architectures != ["MiniMaxM3SparseForConditionalGeneration"]:
+            raise ValueError("umbp_pool PP currently supports MiniMax-M3 only")
 
 
 def pool_sharing(kv_transfer_config) -> dict[str, Any]:
@@ -91,11 +101,13 @@ class UmbpPoolConnector(KVConnectorBase):
     def kv_pool_memory(self, config: Any, rank: int) -> KVPoolMemory:
         from atom.kv_transfer.pool.umbp.pool import make_umbp_pool_memory
 
-        self.memory = make_umbp_pool_memory(config, self.settings, rank)
+        if self.memory is None:
+            self.memory = make_umbp_pool_memory(config, self.settings, rank)
         return self.memory
 
     def close(self) -> None:
         if self.memory is not None:
+            # An uncertain FABRIC detach must stop normal KV teardown.
             self.memory.close()
 
     def register_kv_caches(self, kv_caches, transfer_tensors=None, num_blocks=None):
@@ -128,9 +140,15 @@ class UmbpPoolConnectorScheduler(KVConnectorSchedulerBase):
         cache_policy: str = "lru",
         protected_ratio: float = 0.5,
         reserve_null_block: bool = False,
-    ) -> KVBlockPool:
+    ) -> KVBlockPool | None:
         from atom.kv_transfer.pool.umbp.pool import make_umbp_block_pool
 
+        # Only the PP head allocates block IDs. A downstream scheduler must
+        # not Open/reset the shared slot table; it never schedules requests.
+        if getattr(
+            getattr(self.config, "parallel_config", None), "pipeline_parallel_rank", 0
+        ):
+            return None
         # One pool for every share ratio: at 1 its private part is empty.
         self.pool = make_umbp_block_pool(
             config,

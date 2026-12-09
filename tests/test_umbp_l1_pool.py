@@ -422,6 +422,59 @@ class TestSameAnswersAsBlockPool:
         assert old in taken
         assert pool.lookup(11) == new
 
+    def test_republishing_an_older_held_copy_does_not_move_the_index_back(self, l1):
+        pool = make_pool(l1, "held-remap", 4)
+        old, new = pool.pop(), pool.pop()
+        pool.allocate(old)
+        pool.allocate(new)
+        pool.publish(old, 11, toks(11))
+        pool.flush()
+        pool.publish(new, 11, toks(11))
+        pool.flush()
+        # UMBP may still be reading old into DRAM after the new copy replaced
+        # its index entry. Rehashing unchanged old bytes must not republish
+        # that retired slot while it is pinned by the asynchronous reader.
+        version = pool.index_version
+        pool.publish(old, 11, toks(11))
+        assert pool.lookup(11) == new
+        assert pool.index_version == version
+        assert not pool._op_kinds
+        pool.free(old)
+        pool.free(new)
+        pool.flush()
+        assert pool.num_reusable_free == 1
+
+    def test_clear_allows_a_held_block_to_publish_the_same_hash_again(self, l1):
+        pool = make_pool(l1, "clear-held", 4)
+        block = pool.pop()
+        pool.allocate(block)
+        pool.publish(block, 11, toks(11))
+        pool.clear_index()
+        pool.publish(block, 11, toks(11))
+        pool.flush()
+        assert pool.lookup(11) == block
+
+    def test_retired_held_copy_stays_retired_after_canonical_copy_is_evicted(self, l1):
+        pool = make_pool(l1, "evicted-remap", 2, grant_batch=1)
+        old, new = pool.pop(), pool.pop()
+        pool.allocate(old)
+        pool.allocate(new)
+        pool.publish(old, 11, toks(11))
+        pool.publish(new, 11, toks(11))
+        pool.free(new)
+        pool.flush()
+        recycled = pool.pop()
+        assert recycled == new
+        pool.allocate(recycled)
+        assert pool.lookup(11) == -1
+        pool.publish(old, 11, toks(11))
+        assert pool.lookup(11) == -1
+        assert not pool._op_kinds
+        # A new allocation of the same slot can publish the same hash again.
+        pool.publish(recycled, 11, toks(11))
+        pool.flush()
+        assert pool.lookup(11) == recycled
+
 
 class TestGrants:
     def test_granted_blocks_still_count_as_free(self, l1):
@@ -673,6 +726,43 @@ class TestThroughBlockManager:
         for block_id in second.block_table[:5]:
             assert rank1.kv.is_used(block_id)
             assert rank1.kv.block(block_id).hash != -1
+
+    def test_asking_refreshes_what_this_rank_already_holds_of_the_prefix(
+        self, ranks, seq_factory, monkeypatch
+    ):
+        rank0, rank1 = ranks
+        if not rank1.kv.async_fetch:
+            pytest.skip("the pool copies in the foreground")
+        tokens = list(range(20))
+        # Rank 1 served an earlier, shorter turn; rank 0 the latest one.
+        early = seq_factory(tokens[:8])
+        rank1.allocate(early, 0)
+        rank1.hash_blocks(early, 8)
+        head = list(early.block_table[:2])
+        rank1.deallocate(early)
+        latest = seq_factory(tokens)
+        rank0.allocate(latest, 0)
+        rank0.hash_blocks(latest, len(tokens))
+        settle(rank0.kv)
+        settle(rank1.kv)
+
+        refreshed = []
+        claim_many = rank1.kv.claim_many
+        monkeypatch.setattr(
+            rank1.kv,
+            "claim_many",
+            lambda ids: (refreshed.append(list(ids)), claim_many(ids))[1],
+        )
+        nxt = seq_factory(tokens + [100, 101])
+        assert rank1.shared_prefix_pending(nxt)
+
+        # The two blocks already here were marked used before room was made for
+        # the three copied in, and are free again.
+        assert refreshed == [head]
+        assert not any(rank1.kv.is_used(block_id) for block_id in head)
+        land(rank1, nxt)
+        # The walk hits the head and goes on into what was copied behind it.
+        assert rank1.can_allocate(nxt) > len(head)
 
     def test_the_pool_is_asked_once_per_sequence(self, ranks, seq_factory):
         _, rank1 = ranks
