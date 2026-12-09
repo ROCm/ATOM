@@ -801,6 +801,46 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # TP MegaMoE + ATOM_M3_SP_PREFILL: an SP step that is also a TBO step runs
     # SP prefill's own MoE path ("native") or MegaMoE, each launch exclusive.
     "ATOM_M3_SP_MEGA_MOE_TBO": lambda: os.getenv("ATOM_M3_SP_MEGA_MOE_TBO", "native"),
+    # MiniMax-M3: store the sparse (indexed) layers' K/V as NVFP4 (e2m1 + E4M3 per
+    # 16) in their own pool; dense layers, the draft and --kv_cache_dtype are
+    # unchanged.
+    "ATOM_M3_SPARSE_KV_NVFP4": lambda: (
+        os.getenv("ATOM_M3_SPARSE_KV_NVFP4", "0") == "1"
+    ),
+    # MiniMax-M3 NVFP4 sparse layers on gfx1250 with a native MXFP8 o_proj: the
+    # paged attention writes o_proj's MXFP8 input (E4M3 + E8M0 per 32) instead
+    # of its BF16 output, which o_proj then quantized itself. Opt-in for A/B.
+    "ATOM_MINIMAX_M3_PA_MXFP8_OUT": lambda: _flag_env("ATOM_MINIMAX_M3_PA_MXFP8_OUT"),
+    # MiniMax-M3 NVFP4 sparse prefill (ATOM_M3_SPARSE_KV_NVFP4) on gfx1250:
+    # aiter's plan-free K/V-reuse kernel (`pa_sparse_prefill_nvfp4`: a CTA walks
+    # the union of the selected pages of a tile of consecutive tokens once)
+    # instead of the paged decode, whose planner refreshes a work plan per step
+    # for every prefill layer, for prefills of at least
+    # ATOM_M3_SPARSE_PREFILL_REUSE_MIN_ROWS tokens; BF16 or MXFP8 output. Same
+    # result to rounding. On by default; an aiter without the kernel keeps the
+    # paged decode (logged once). 0 keeps the paged decode for A/B.
+    "ATOM_M3_SPARSE_PREFILL_REUSE": lambda: _flag_env(
+        "ATOM_M3_SPARSE_PREFILL_REUSE", "1"
+    ),
+    "ATOM_M3_SPARSE_PREFILL_REUSE_MIN_ROWS": lambda: int(
+        os.getenv("ATOM_M3_SPARSE_PREFILL_REUSE_MIN_ROWS", "256")
+    ),
+    # The reuse kernel's implementation (v1, v2 or v3); empty (default): aiter's
+    # `M31_PREFILL_CALL`, MiniMax-M3.1's (v3, 8 tokens a tile; aiter runs v2 on
+    # small grids). ATOM_M3_SPARSE_PREFILL_REUSE_OPTS "key=int,..." passes that
+    # implementation's compile options (aiter's ``v2=`` / ``v3=``).
+    "ATOM_M3_SPARSE_PREFILL_REUSE_IMPL": lambda: os.getenv(
+        "ATOM_M3_SPARSE_PREFILL_REUSE_IMPL", ""
+    ).strip(),
+    # Tokens a reuse CTA takes; 0 (default): M31_PREFILL_CALL's with the
+    # default implementation, else the named implementation's own (v1 4, v2 2,
+    # v3 8: `sparse_attn_nvfp4.PREFILL_REUSE_TILE_ROWS`).
+    "ATOM_M3_SPARSE_PREFILL_REUSE_TQ": lambda: int(
+        os.getenv("ATOM_M3_SPARSE_PREFILL_REUSE_TQ", "0")
+    ),
+    "ATOM_M3_SPARSE_PREFILL_REUSE_OPTS": lambda: os.getenv(
+        "ATOM_M3_SPARSE_PREFILL_REUSE_OPTS", ""
+    ),
     # Fused decode for measured model/deployment/step geometries. Unsupported
     # configurations and forwards keep the production path. 0 disables it.
     "ATOM_MONO_ENABLE": lambda: os.getenv("ATOM_MONO_ENABLE", "1") == "1",

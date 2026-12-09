@@ -359,6 +359,24 @@ def _flydsl_plan_max_batch() -> int:
     return max(_FLYDSL_PLAN_MAX_BATCH, by_lds)
 
 
+def flydsl_row_chunks(rows: int, num_kv_heads: int) -> list[tuple[int, int]]:
+    """Balanced query-row ranges ``[start, end)`` whose (row, kv head)
+    sequences each fit one FlyDSL plan (``_flydsl_plan_max_batch``).
+
+    Sparse paged attention plans a sequence a (row, kv head); a TP1 prefill
+    keeps every KV head, so 32768 rows x 4 heads outgrow gfx1250's 81792. One
+    range -- the whole call -- whenever it fits.
+    """
+    if rows * num_kv_heads <= _FLYDSL_PLAN_MAX_BATCH:  # every plan's floor
+        return [(0, rows)]
+    per_chunk = _flydsl_plan_max_batch() // num_kv_heads
+    chunks = -(-rows // per_chunk)
+    if chunks <= 1:
+        return [(0, rows)]
+    step = -(-rows // chunks)
+    return [(start, min(start + step, rows)) for start in range(0, rows, step)]
+
+
 _FLYDSL_RUNTIME_PLANS: dict[tuple, object] = {}
 
 
@@ -1162,6 +1180,15 @@ def _attention(
 _attention_region = eager_region()(_attention)
 
 
+def fill_unit_scale(scale: torch.Tensor) -> None:
+    """Fill a quantized output's scales with 1.0: FP32 per-token descales, or
+    E8M0 MXFP8 scales (byte 127)."""
+    if scale.dtype == torch.float8_e8m0fnu:
+        scale.view(torch.uint8).fill_(127)
+    else:
+        scale.fill_(1.0)
+
+
 @mark_spliting_op(is_custom=True, gen_fake=attention_fp8_fake, mutates_args=["scale"])
 @eager_region()
 def unified_attention_fp8(
@@ -1175,7 +1202,9 @@ def unified_attention_fp8(
 ) -> torch.Tensor:
     """`unified_attention_with_output_base` for a layer whose impl writes its
     output as OCP FP8 plus per-token descales (`supports_output_quant`): the
-    output, and its descales into ``scale``."""
+    output, and its descales into ``scale``. An E8M0 ``scale`` ``[tokens, heads *
+    head_dim // 32]`` asks for o_proj's MXFP8 input instead
+    (`Attention.forward_mxfp8`)."""
     self = get_current_atom_config().compilation_config.static_forward_context[
         layer_name
     ]

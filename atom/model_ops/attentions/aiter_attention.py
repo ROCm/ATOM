@@ -450,8 +450,22 @@ class AiterAttentionMetadataBuilder(CommonAttentionBuilder):
             and hasattr(module, "use_mla")
             and not module.use_mla
         ):
+            # The format the sparse impl declared at construction
+            # (`SparseMHAPagedAttentionImpl.kv_format`: "nvfp4" is the NVFP4
+            # sparse K/V pool, `TokenNvfp4Layout`): the model's traced forward
+            # branches on that same declaration.
+            kv_format = (
+                getattr(module.impl, "kv_format", "")
+                if _is_indexed_sparse_attention(module)
+                else ""
+            )
             kinds.append(
-                KvGeometry(module.num_kv_heads, module.head_dim, module.impl.kv_layout)
+                KvGeometry(
+                    module.num_kv_heads,
+                    module.head_dim,
+                    module.impl.kv_layout,
+                    kv_format,
+                )
             )
         return tuple(kinds)
 
@@ -494,6 +508,7 @@ class AiterAttentionMetadataBuilder(CommonAttentionBuilder):
                 kv_dtype=kv_cache_torch_dtype(runner.config.kv_cache_dtype),
                 extra_fields=extra_fields,
                 layout=geometry.layout,
+                kv_format=geometry.kv_format,
             )
             extra_fields = ()
         return pools
@@ -567,6 +582,36 @@ class AiterAttentionMetadataBuilder(CommonAttentionBuilder):
         if spec is None:
             return ()
         return (EntryField("index", spec.rows, spec.field_shape, torch.uint8),)
+
+    def _quant_stage(
+        self, name: str, inner: tuple
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """A step's rows, in the model dtype the fused qk-norm/rope/cache writer
+        emits, before NVFP4 quantization. Shared by every sparse layer (each
+        quantizes its rows out before the next layer writes):
+        token-major page-128 ``[rows // 128, *inner]`` with the identity slot
+        mapping beside it. Sized for the largest step any forward can run:
+        ``max_num_batched_tokens`` rows. Prefill chunks and decode steps are
+        scheduled under it, warmup stays within it, and CUDA graph capture drops
+        decode buckets above ``max_schedulable_decode_bs`` (which charges every
+        sequence ``mtp_k + 1`` rows). One buffer per ``name`` (the K/V stage)."""
+        stages = getattr(self, "_quant_stages", None)
+        if stages is None:
+            stages = self._quant_stages = {}
+        if name not in stages:
+            config = self.model_runner.config
+            tokens = int(config.max_num_batched_tokens)
+            rows = -(-tokens // self.block_size) * self.block_size
+            device = torch.device("cuda", torch.cuda.current_device())
+            stages[name] = (
+                torch.zeros(
+                    (rows // self.block_size, *inner),
+                    dtype=config.torch_dtype,
+                    device=device,
+                ),
+                torch.arange(rows, dtype=torch.int64, device=device),
+            )
+        return stages[name]
 
     def release_kv_pools(self) -> None:
         for pool in self.kv_pools.values():
@@ -660,10 +705,28 @@ class AiterAttentionMetadataBuilder(CommonAttentionBuilder):
         row = self.pool_rows[geometry][module]
 
         k_cache, v_cache = pool.kv_views(row)
+        if pool.kv_format == "nvfp4":
+            # The NVFP4 pool: the fused qk-norm/rope/cache write lands the step's
+            # K/V in the model dtype in the K/V stage, and kv_nvfp4_store
+            # quantizes them into these planes.
+            module.k_scale, module.v_scale = pool.scale_views(row)
+            module.impl.kv_nvfp4 = True
+            module.impl.kv_stage, module.impl.kv_stage_slots = self._quant_stage(
+                "kv", (2, self.block_size, geometry.num_kv_heads, geometry.head_dim)
+            )
+            impl = module.impl
+            if impl.index_cache is not None:
+                from atom.config import m3_nvfp4_stage_unsupported_reason
+
+                reason = m3_nvfp4_stage_unsupported_reason(
+                    impl.kv_stage.shape[0], impl.index_cache.shape[0]
+                )
+                if reason is not None:
+                    raise ValueError(reason)
         # A layout with scale planes hands them over; an FP4 (MXFP4 / NVFP4) pool has
         # none, its pages carry their own (the sparse impl takes the (data, scale)
         # views of them, mxfp4_pages.page_views).
-        if pool.scale_fields:
+        elif pool.scale_fields:
             module.k_scale, module.v_scale = pool.scale_views(row)
 
         if config.kv_cache_dtype == "nvfp4" and _is_indexed_sparse_attention(module):
@@ -751,7 +814,9 @@ class AiterAttentionMetadataBuilder(CommonAttentionBuilder):
         pages = []
         for geometry, pool in self.kv_pools.items():
             # Each unit names its layer, so a PP stage's match the unsplit
-            # model's; M3's sparse layers view their cache in page-16 SHUFFLE.
+            # model's. M3's sparse layers view an FP8/BF16 cache in page-16
+            # SHUFFLE (`rope_cache`), and an NVFP4 one in the pool's own
+            # 128-token page (`sparse_attn_nvfp4`: "sparse block == cache page").
             modules = sorted(self.pool_rows[geometry], key=self.pool_rows[geometry].get)
             extra = {}
             if pool.extra_fields:
@@ -768,7 +833,7 @@ class AiterAttentionMetadataBuilder(CommonAttentionBuilder):
                 [
                     (
                         ASM_PAGE_SIZE
-                        if _is_indexed_sparse_attention(m)
+                        if _is_indexed_sparse_attention(m) and pool.kv_format != "nvfp4"
                         else pool.block_size
                     )
                     for m in modules
