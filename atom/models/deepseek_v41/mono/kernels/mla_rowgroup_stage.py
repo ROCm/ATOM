@@ -21,6 +21,7 @@ from flydsl.expr import gpu, range_constexpr
 from atom.models.deepseek_v41.mono import index_plan as ip
 from atom.models.deepseek_v41.mono.kernels import sparse_mla_rowgroup as rgk
 from atom.models.deepseek_v41.mono.kernels.attention import (
+    QK_SCALE_BITS,
     _new_rows,
     _q_load4,
     await_selection,
@@ -132,8 +133,7 @@ class StepRow:
         (loaded at device scope: written in this launch; masked where < 0),
         or its window row; ``KEY_DEAD`` and not live where not ``valid``."""
         a = self.a
-        topk = a["topk"]
-        at = self.t * topk + fx.min(ka, topk - 1)
+        at = self.t * ip.TOPK + fx.min(ka, ip.TOPK - 1)
         sel = fx.Int32(ld_dev(a["sel"], at))
         w = fx.max(ka - n_pre, 0)
         slot = self.first + w
@@ -224,7 +224,7 @@ def unit_source(c, key):
         cos=a["cos"],
         sin=a["sin"],
         out=rgk.PlainOut(out, osc, fx.Int32(s), heads, CM_DEV),
-        scale=fx.Int32(a["qk_scale"]).bitcast(fx.Float32),
+        scale=fx.Int32(QK_SCALE_BITS).bitcast(fx.Float32),
         part=c["mrp"].value if par else fx.Int64(0),
         pair=MailboxPair(c),
         on_done=done,

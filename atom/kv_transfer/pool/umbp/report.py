@@ -2,12 +2,12 @@
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
 # Copyright (c) 2026 ATOM Project Contributors
 
-"""The shared device pool as the Atomesh router reads it (`/kv_event_sources`).
+"""The shared device pool a rank reports in `/kv_event_sources`.
 
-From the report of each rank the router finds its share group: the ranks of one
-node whose pools are in one group of one UMBP server copy the prefix they miss
-from each other's pools before they compute it, so a rank is scored by what its
-group holds, not by its own blocks alone.
+The report carries the pool's backend, the UMBP server's address, the share
+group, and the rank's `share_ratio` and `fetch`. The ranks of one node whose
+pools are in one group of one UMBP server copy the prefix they miss from each
+other's pools before they compute it.
 """
 
 from __future__ import annotations

@@ -96,16 +96,16 @@ impl<D: WorkerRegistrationData + WorkflowData> StepExecutor<D> for RegisterWorke
     }
 }
 
-/// Registers one instance's `workers` once their model admits each one's rendering, under
-/// the renderings' lock: of two workers starting together, one sets it and the other is
+/// Registers one instance's `workers` once their model admits each one's profile, under
+/// the profiles' lock: of two workers starting together, one sets it and the other is
 /// compared.
 fn register_workers(
     app_context: &AppContext,
     workers: &[Arc<dyn Worker>],
 ) -> Result<Vec<WorkerId>, String> {
-    let mut renderings = app_context.model_renderings.lock();
+    let mut profiles = app_context.model_profiles.lock();
     for worker in workers {
-        renderings.admit(app_context, worker.as_ref())?;
+        profiles.admit(app_context, worker.as_ref())?;
     }
     let register = |worker: &Arc<dyn Worker>| {
         let worker_id = app_context.worker_registry.register(Arc::clone(worker));
