@@ -1814,6 +1814,14 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # it and submitted once that step's forward has finished, instead of at the
     # next step.
     "OFFLOAD_MP_SAVE_SAME_STEP": lambda: _flag_env("OFFLOAD_MP_SAVE_SAME_STEP"),
+    # lmcache_mp worker: take the destruction of interprocess events (which
+    # waits for the GPU) off the step path a save is submitted on. Producer
+    # fences are reused without the transfer thread too, and finished
+    # transfers' futures (the server's imported completion event, the fence)
+    # and replaced fences are dropped only while the GPU is idle.
+    "ATOM_OFFLOAD_ASYNC_PREFILL_SAVE": lambda: _flag_env(
+        "ATOM_OFFLOAD_ASYNC_PREFILL_SAVE"
+    ),
     # Admit a prefill without waiting for its external-tier lookup when the HBM
     # prefix leaves fewer than OFFLOAD_MIN_LOAD_TOKENS uncached, so no tier hit
     # could be loaded. The lookup is still sent to refresh the tier's LRU.

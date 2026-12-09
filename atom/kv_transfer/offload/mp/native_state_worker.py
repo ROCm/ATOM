@@ -304,6 +304,7 @@ class NativeStateLMCacheMPConnector(LMCacheMPConnector):
                 succeeded=result is True,
             )
         )
+        self._hold(pending.future)
         del self._native_saves[operation_id]
         _remember_operation_tombstone(
             operation_id,
@@ -325,6 +326,7 @@ class NativeStateLMCacheMPConnector(LMCacheMPConnector):
             else output.failed_loading
         )
         target.add(pending.request.load_operation)
+        self._hold(pending.future)
         del self._native_loads[operation_id]
         _remember_operation_tombstone(
             operation_id,

@@ -18,6 +18,7 @@ waits on its rounds.
 from __future__ import annotations
 
 import logging
+import sys
 import threading
 from collections import deque
 from collections.abc import Callable
@@ -71,6 +72,7 @@ from atom.kv_transfer.offload.mp.transfer import (
     _UnprovableSubmission,
 )
 from atom.kv_transfer.offload.mp.transfer_thread import (
+    _SOLE_OWNER_REFCOUNT,
     _ProducerFences,
     _TransferThread,
 )
@@ -91,6 +93,10 @@ _LAST_LOOK_WAIT_S = 0.001
 # once this many are held.
 _RETURNED_FUTURES_CAP = 8192
 _RETURNED_FUTURES_BATCH = 64
+# ATOM_OFFLOAD_ASYNC_PREFILL_SAVE: held objects dropped per step boundary while
+# the stream is idle. Each destroy costs ~2.3 ms of host time, so a request
+# arriving at an idle engine waits for at most this many.
+_HELD_IDLE_BATCH = 8
 
 
 def _takes_recorded_events(adapter: Any) -> bool:
@@ -113,6 +119,10 @@ class LMCacheMPConnector(KVConnectorBase):
     # load then names and no save may. Here the image stays in the PAGE units a
     # load fills, and the backend restores it from there.
     restores_into_slot = False
+    # ATOM_OFFLOAD_ASYNC_PREFILL_SAVE: finished transfers' futures and replaced
+    # fences, i.e. the interprocess events they hold, kept until `_drop_held`;
+    # None when off.
+    _held: deque[Any] | None = None
 
     def __init__(self, config: Any, *, transfers_off_step: bool = False) -> None:
         _validate_mp_config(config)
@@ -170,6 +180,8 @@ class LMCacheMPConnector(KVConnectorBase):
         # `get_finished`, which swaps it out.
         self._queued_requests: dict[str, int] = {}
         self._polled = KVConnectorOutput()
+        if envs.ATOM_OFFLOAD_ASYNC_PREFILL_SAVE:
+            self._held = deque()
 
     def register_kv_caches(
         self,
@@ -453,6 +465,9 @@ class LMCacheMPConnector(KVConnectorBase):
     def _start_transfer_thread(self, rank: int) -> None:
         off_step = self._transfers_off_step
         if not off_step and not envs.OFFLOAD_MP_TRANSFER_THREAD:
+            if self._held is not None and not _records_its_own_events(self._adapter):
+                # Reused fences inline too: no fresh interprocess event a step.
+                self._fences = _ProducerFences()
             return
         if _records_its_own_events(self._adapter):
             logger.warning(
@@ -798,7 +813,48 @@ class LMCacheMPConnector(KVConnectorBase):
         self._flush_after_forward()
         self._settle_transfer_thread()
         if self._fences is not None:
-            self._fences.release_retired()
+            retired = self._fences.release_retired()
+            if self._held is not None and retired:
+                self._held.extend(retired)
+        self._drop_held()
+
+    def _hold(self, future: Any) -> None:
+        """Keep a finished transfer's future, and the interprocess events it
+        holds, for `_drop_held` (ATOM_OFFLOAD_ASYNC_PREFILL_SAVE); otherwise
+        let it go now."""
+        if self._held is not None and future is not None:
+            self._held.append(future)
+
+    def _drop_held(self) -> None:
+        """Drop held futures and fences, only those nothing else holds.
+
+        Destroying an interprocess event waits for the process's GPU work. On
+        the step path -- LMCache prunes finished futures, and evicts exported
+        fences from its ring, inside the next submission, which runs before
+        the next forward is enqueued -- the GPU idles while that forward is
+        prepared. Held here, the last reference goes while the stream is idle,
+        `_HELD_IDLE_BATCH` a step boundary; one LMCache still holds stays for a
+        later boundary rather than be destroyed in its next submission.
+        """
+        held = self._held
+        if not held:
+            return
+        if torch.cuda.current_stream().query():
+            budget = _HELD_IDLE_BATCH
+        elif len(held) > _RETURNED_FUTURES_CAP:
+            # shortcut: a never-idle stream past the cap pays one destroy a
+            # step again; make events reusable in LMCache if that gets reached.
+            budget = 1
+        else:
+            return
+        for _ in range(len(held)):
+            item = held.popleft()
+            if sys.getrefcount(item) > _SOLE_OWNER_REFCOUNT:
+                held.append(item)
+                continue
+            budget -= 1
+            if budget == 0:
+                break
 
     def _poll_entries(
         self,
@@ -987,7 +1043,9 @@ class LMCacheMPConnector(KVConnectorBase):
                 list(self._pending_loads.items()),
                 output,
             )
-            self._settle_terminal_locked(terminal_saves, terminal_loads, output)
+            self._settle_terminal_locked(
+                terminal_saves, terminal_loads, output, self._hold
+            )
             self._take_immediate_locked(output)
         return output
 

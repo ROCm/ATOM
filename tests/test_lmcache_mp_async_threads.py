@@ -16,6 +16,7 @@ from test_lmcache_mp import (  # noqa: F401
     _install_salt_adapters,
     _SaltKey,
     _WorkerAdapter,
+    _WorkerFuture,
     fake_lmcache_modules,
 )
 from test_lmcache_mp_async_lookup import CHUNK, _Adapter, _Client
@@ -597,6 +598,91 @@ def test_threaded_save_failure_stops_the_engine_on_the_forward_thread():
             worker.get_finished()
     finally:
         worker.close()
+
+
+# ── ATOM_OFFLOAD_ASYNC_PREFILL_SAVE: no IPC event dies on the step path ──
+
+
+@pytest.mark.usefixtures("fake_lmcache_modules")
+@pytest.mark.parametrize("switch", [False, True])
+def test_an_inline_worker_reuses_its_fences_only_with_the_switch(monkeypatch, switch):
+    monkeypatch.setattr(mp_worker.envs, "OFFLOAD_MP_TRANSFER_THREAD", False)
+    monkeypatch.setattr(mp_worker.envs, "ATOM_OFFLOAD_ASYNC_PREFILL_SAVE", switch)
+    monkeypatch.setattr(transfer_thread.torch.cuda, "Event", _FakeEvent)
+    monkeypatch.setattr(transfer_thread.torch.cuda, "current_stream", lambda: None)
+    _FakeEvent.created = 0
+    worker = mp_worker.LMCacheMPConnector(_config())
+    worker._adapter = _WorkerAdapter()
+    worker._start_transfer_thread(0)
+    assert worker._transfer is None
+    if not switch:
+        assert worker._fences is None and worker._held is None
+        return
+    slots = len(worker._fences._events)
+    fences = [worker._producer_fence() for _ in range(slots + 1)]
+    assert _FakeEvent.created == slots
+    assert fences[slots] is fences[0]
+
+
+class _Held:
+    """Stands for a finished future or a replaced fence."""
+
+
+class _Stream:
+    idle = False
+
+    def query(self):
+        return self.idle
+
+
+@pytest.mark.usefixtures("fake_lmcache_modules")
+def test_finished_futures_and_retired_fences_die_only_while_the_stream_is_idle(
+    monkeypatch,
+):
+    import weakref
+
+    monkeypatch.setattr(mp_worker.envs, "ATOM_OFFLOAD_ASYNC_PREFILL_SAVE", True)
+    stream = _Stream()
+    monkeypatch.setattr(mp_worker.torch.cuda, "current_stream", lambda: stream)
+    monkeypatch.setattr(mp_worker, "_HELD_IDLE_BATCH", 2)
+    worker = mp_worker.LMCacheMPConnector(_config())
+    worker._adapter = _WorkerAdapter()
+    worker.chunk_size = 8
+    replaced = [_Held()]
+    worker._fences = SimpleNamespace(release_retired=lambda: replaced[:1])
+
+    # A save that lands is reported as before, and its future is kept.
+    future = _WorkerFuture()
+    worker._pending_saves["save:1"] = mp_worker._PendingSave(
+        completion="1", future=future, start=0, end=8
+    )
+    # A pre-submit drop (no future) settles too, and is not held.
+    worker._pending_saves["save:2"] = mp_worker._PendingSave(
+        completion="2", future=None, start=0, end=8
+    )
+    future.ready = True
+    assert worker.get_finished().finished_saving == {"1", "2"}
+    assert list(worker._held) == [replaced[0], future]
+    lmcache = [future]  # LMCache still holds it until its next submission
+    gone = [weakref.ref(future), weakref.ref(replaced[0])]
+    del future
+    replaced.clear()
+
+    worker.get_finished()  # busy stream: nothing dies
+    assert len(worker._held) == 2
+    stream.idle = True
+    worker.get_finished()  # idle: only what nothing else holds
+    assert gone[1]() is None and gone[0]() is not None
+    lmcache.clear()
+    worker.get_finished()
+    assert gone[0]() is None and not worker._held
+
+    # Past the cap a busy stream lets one go a step.
+    stream.idle = False
+    monkeypatch.setattr(mp_worker, "_RETURNED_FUTURES_CAP", 2)
+    worker._held.extend(_Held() for _ in range(4))
+    worker.get_finished()
+    assert len(worker._held) == 3
 
 
 # ── scheduler: emit a chunk's save in the step that computes it ─────────
