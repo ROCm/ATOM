@@ -55,7 +55,7 @@ pub fn create_test_app(
         policy_registry.clone(),
         client.clone(),
         router_config.backend,
-        router_config.worker_startup_check_interval_secs,
+        router_config.load_sample_interval_secs(),
     )));
 
     // Create empty OnceLock for worker job queue and workflow engines

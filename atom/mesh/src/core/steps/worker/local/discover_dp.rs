@@ -15,11 +15,10 @@ use super::{
 };
 use crate::{
     core::{
-        steps::workflow_data::LocalWorkerWorkflowData,
-        worker::RuntimeType,
-        worker_manager::{get_text, label_value, samples},
-        UNKNOWN_MODEL_ID,
+        steps::workflow_data::LocalWorkerWorkflowData, worker::RuntimeType,
+        worker_manager::get_text, UNKNOWN_MODEL_ID,
     },
+    observability::metrics::prometheus_text::PrometheusText,
     routers::grpc::engine::atom::{server_info_within, AtomClient},
 };
 
@@ -110,14 +109,17 @@ async fn get_vllm_dp_size(url: &str, api_key: Option<&str>) -> Result<usize, Str
     let body = get_text(&HTTP_CLIENT, &endpoint, api_key)
         .await
         .ok_or_else(|| format!("Failed to read {}", endpoint))?;
-    let mut engines: Vec<&str> = samples(&body, "vllm:engine_sleep_state")
-        .filter_map(|(labels, _)| label_value(labels, "engine"))
+    let metrics = PrometheusText::parse(&body)
+        .ok_or_else(|| format!("{} is not Prometheus text", endpoint))?;
+    let mut engines: Vec<String> = metrics
+        .samples("vllm:engine_sleep_state")
+        .filter_map(|(labels, _)| labels.get("engine").map(str::to_string))
         .collect();
     engines.sort_unstable();
     engines.dedup();
     let dp_size = engines.len();
     // Distinct labels covering 0..n are exactly 0..n.
-    if dp_size > 0 && (0..dp_size).all(|rank| engines.contains(&rank.to_string().as_str())) {
+    if dp_size > 0 && (0..dp_size).all(|rank| engines.contains(&rank.to_string())) {
         Ok(dp_size)
     } else {
         Err(format!(
