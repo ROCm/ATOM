@@ -20,11 +20,15 @@ def _observe(rank):
     from test_gpu_metrics import Event, complete_event, prefill_batch
 
     from atom.metrics.gpu import GPUForwardMetrics
+    from atom.metrics.pd_transfer import PDSendMetrics, SendTimer
     from atom.metrics.scheduler import SchedulerMetrics
 
-    scheduler = SchedulerMetrics(rank, "prefill", request_context_enabled=True)
+    scheduler = SchedulerMetrics(
+        rank, "prefill", request_context_enabled=True, admission=True
+    )
     for _ in range(5):
         scheduler.queue_time.observe(0.05 * (rank + 1))
+    scheduler.record_admission_stop("kv_blocks")
     with patch("atom.metrics.scheduler.time.perf_counter", return_value=0.0):
         for phase in ("prefill", "decode"):
             context_metrics = (
@@ -56,6 +60,10 @@ def _observe(rank):
             pass
         complete_event(gpu, milliseconds=8 * (rank + 1))
         gpu.poll()  # The last forward must be published without another forward.
+    send = SendTimer(0.0, clock=iter((0.01, 0.02, 0.05, 0.06)).__next__)
+    for _ in range(3):
+        send.mark()
+    PDSendMetrics(dp_rank=0, pp_rank=1, tp_rank=rank).record(send, ok=True)
 
 
 def _run_node():
@@ -111,6 +119,9 @@ def _run_node():
             first[("atom:request_queue_time_seconds_bucket", labels + (("le", "0.1"),))]
             == 6
         )
+        stops = "atom:prefill_admission_stops_total"
+        assert first[(stops, labels + (("reason", "kv_blocks"),))] == 1
+        assert first[(stops, labels + (("reason", "state_slots"),))] == 0
         for pp_rank in (0, 1):
             gpu_labels = (*labels, ("pp_rank", str(pp_rank)), ("tp_rank", str(rank)))
             for name in (
@@ -121,6 +132,23 @@ def _run_node():
                 assert first[(name + "_sum", gpu_labels)] == pytest.approx(
                     0.008 * (rank + 1)
                 )
+        # Each send worker's process exports its own rank's series.
+        send_labels = (
+            ("dp_rank", "0"),
+            ("outcome", "ok"),
+            ("phase", "total"),
+            ("pp_rank", "1"),
+            ("tp_rank", str(rank)),
+        )
+        assert first[("atom:pd_send_phase_seconds_count", send_labels)] == 1
+        assert first[("atom:pd_send_phase_seconds_sum", send_labels)] == pytest.approx(
+            0.06
+        )
+    assert not any(
+        name.startswith("atom:pd_send_phase_seconds")
+        and ("outcome", "failed") in labels
+        for name, labels in first
+    )
 
     server, thread = start_metrics_server("127.0.0.1", 0)
     try:

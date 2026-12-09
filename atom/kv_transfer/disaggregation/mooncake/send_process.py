@@ -383,6 +383,7 @@ def _connector_class():
             self.is_producer, self.is_consumer = True, False
             self._init_transfer_state()
             self.__dict__.update(state)
+            self._bind_send_phase_metrics()  # under the stage's ranks
             self._done, self._transfer = done, threading.local()
             self._ready = ReadyTable(mc.KV_CACHE_READY_EXPIRED_MAX)
             if sorted(views) != list(range(len(self._per_block_bytes_list))):

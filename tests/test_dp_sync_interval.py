@@ -93,6 +93,7 @@ def _run(
             rank=rank,
             tick=-1,
             events=[],
+            gates_closed=[],
             pending=[],
             _report_backlog=False,
             _idle_when_blocked=False,
@@ -203,6 +204,7 @@ def _run(
             block_manager=SimpleNamespace(
                 complete_previous_checkpoint_batch=lambda: None
             ),
+            close_admission_gates=lambda e=engine: e.gates_closed.append(e.tick),
             publish_kv_events=lambda: None,
             shutdown_kv_events=lambda e=engine: setattr(e, "cleaned", True),
             close_kv_connector=lambda: None,
@@ -266,6 +268,8 @@ def test_one_rank_hold_releases_and_rearms_on_a_sync_round(attribute):
         steps = [t for kind, t in engine.events if kind in ("forward", "dummy")]
         assert not any(8 <= t < 13 for t in steps)
         assert 13 in steps and 21 in syncs
+        # A held round runs no admission pass: every gate closes.
+        assert engine.gates_closed == list(range(8, 13))
 
 
 def _weights_command(cmd, args, runners, replies):

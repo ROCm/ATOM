@@ -38,7 +38,7 @@ from atom.config import Config
 from atom.kv_transfer.disaggregation import KVConnectorOutput, kv_config_has_producer
 from atom.kv_transfer.disaggregation.pd_admission import PdAdmissionController
 from atom.kv_transfer.disaggregation.types import produced_no_handoff
-from atom.metrics.scheduler import SchedulerMetrics
+from atom.metrics.scheduler import DEFERRED_FREE_LEGS, SchedulerMetrics
 from atom.model_engine.block_manager import (
     AdmissionProbe,
     BlockManager,
@@ -909,6 +909,13 @@ def _scheduled_replay_until(batch, i: int) -> int:
     return 0 if replay is None else replay.until
 
 
+def _note_if_waiting(reasons: dict[str, None], seq: Sequence, reason: str) -> None:
+    """Why admission set `seq` aside, if it still waits for admission (a parked
+    load was admitted already); the first reason noted stays first."""
+    if seq.status == SequenceStatus.WAITING:
+        reasons.setdefault(reason)
+
+
 class ScheduledBatchOutput:
     """Token-level results from a single forward pass.
 
@@ -990,6 +997,9 @@ class Scheduler:
 
     _ENGINE_LABEL = ""
     _METRICS_ROLE = ""
+    # Phase 2 of `_schedule` counts admission stops and gate seconds; a
+    # subclass with its own scheduling loop exports neither.
+    _ADMISSION_METRICS = True
     # A preempted sequence recomputes its prompt here, which a KV change relies
     # on to keep what was running (see `preempt_running`); an image decode leg
     # whose media its prefill kept cannot, and is finished instead.
@@ -1069,6 +1079,7 @@ class Scheduler:
             request_context_enabled=getattr(
                 config, "enable_request_context_metrics", False
             ),
+            admission=self._ADMISSION_METRICS,
         )
 
         # Admit-rejected seqs (those `_unschedulable_reason` flags). Drained
@@ -1715,6 +1726,13 @@ class Scheduler:
             room = int(math.sqrt(a * a + 2.0 * left) - a)
         room = max(room, self._balance_min_tokens - batched_tokens)
         return max(min(room, cap_room), 0)
+
+    def _budget_stop(self, batched_tokens: int, start: int, budget: int) -> str:
+        """Which budget left no room for a chunk from `start`: the DP cost
+        balance's when it binds below the token budget, else the tokens."""
+        if self._prefill_room(batched_tokens, start, budget) < budget - batched_tokens:
+            return "cost_limit"
+        return "token_budget"
 
     def _decode_candidates(self):
         """Running rows eligible for decode in this step, in scheduling order."""
@@ -2519,12 +2537,43 @@ class Scheduler:
             return
 
         self.deferred_free_blocks.pop(seq.id, None)
+        if not self.deferred_free_blocks:
+            # Close the held interval now: an idle engine may not sample again for long.
+            self._sample_deferred_legs(force=True)
         self.block_manager.deallocate(seq)
         if self.pd_admission is not None:
             self.pd_admission.release(seq)
         # After the free, not before: the connector may only forget the state
         # keyed on these blocks once nothing can read them again.
         self._connector_source_blocks_released(seq)
+
+    def deferred_free_by_leg(self) -> dict[str, int]:
+        """`deferred_free_blocks` by the connector leg holding each request;
+        one leg each, so the counts sum to the set's size."""
+        counts = dict.fromkeys(DEFERRED_FREE_LEGS, 0)
+        legs_of = getattr(self.kv_connector, "deferring_legs", None)
+        for seq in self.deferred_free_blocks.values():
+            if getattr(seq, "_awaiting_aborted_load_cleanup", False):
+                counts["load"] += 1
+                continue
+            legs = legs_of(seq) if callable(legs_of) else ()
+            send, save = "send" in legs, "save" in legs
+            if send and save:
+                counts["send_save"] += 1
+            elif send or save:
+                counts["send" if send else "save"] += 1
+            else:
+                counts["other"] += 1
+        return counts
+
+    def _sample_deferred_legs(self, force: bool = False) -> None:
+        # Doubles built without __init__ have no metrics.
+        metrics = getattr(self, "metrics", None)
+        if metrics is None or not (
+            self.deferred_free_blocks or metrics.charging_deferred_free
+        ):
+            return
+        metrics.sample_deferred_legs(self.deferred_free_by_leg, force=force)
 
     def _save_abandon_timeout_s(self) -> float:
         """Seconds a deferred save may sit before reclamation, or 0 to disable.
@@ -2806,6 +2855,7 @@ class Scheduler:
         as long as it fires, and nothing would fail — the log would just go
         quiet, which is indistinguishable from an idle engine.
         """
+        self._sample_deferred_legs()
         # Prefixes other pools copied in since the last pass become hits now,
         # before any walk of this one.
         self.block_manager.kv.poll_fetches()
@@ -3033,6 +3083,9 @@ class Scheduler:
         # Early-loading requests held in `prefix_waiters` (they keep their place
         # but bound nothing: they are not waiting on a lookup).
         early_waiting = 0
+        # Where admission stopped, and why waiters were set aside, in order.
+        stop_reason = None
+        set_aside_reasons: dict[str, None] = {}
         while (
             delayer_allows
             and (self.delay_factor <= 0 or self._passed_delay(time.time()))
@@ -3050,6 +3103,10 @@ class Scheduler:
                     head.id in self._early_load.entries and self._still_loading(head)
                 ):
                     if prefix_bypass_left == 0:
+                        stop_reason = next(
+                            (r for r in set_aside_reasons if r != "decode_not_ready"),
+                            "other",
+                        )
                         break
                     prefix_bypass_left -= 1
             seq = self.waiting.popleft()
@@ -3093,6 +3150,7 @@ class Scheduler:
 
             if len(self.running) >= self.max_num_seqs:
                 self.waiting.appendleft(seq)
+                stop_reason = "max_num_seqs"
                 break
 
             if seq.id in self._early_load.entries and self._still_loading(seq):
@@ -3107,6 +3165,7 @@ class Scheduler:
             # admitting it now would recompute what is about to land.
             if self.block_manager.shared_prefix_pending(seq):
                 prefix_waiters.append(seq)
+                _note_if_waiting(set_aside_reasons, seq, "inflight_prefix_wait")
                 continue
 
             admission_ready = getattr(self.kv_connector, "admission_ready", None)
@@ -3114,6 +3173,7 @@ class Scheduler:
                 # D may reserve a later request first. Unready P requests own no
                 # source blocks and must not block those that already have D space.
                 skipped_waiting_requests.append(seq)
+                _note_if_waiting(set_aside_reasons, seq, "decode_not_ready")
                 continue
 
             remote_ready_for_decode = self._resolve_waiting_remote_kv(
@@ -3140,6 +3200,7 @@ class Scheduler:
                 and self.kv_connector.lookup_pending(seq)
             ):
                 prefix_waiters.append(seq)
+                _note_if_waiting(set_aside_reasons, seq, "tier_lookup")
                 continue
             needs_remote_load = self._query_connector_prefill_match(
                 seq,
@@ -3221,6 +3282,9 @@ class Scheduler:
                     seq, start, chunk, seq.num_cached_tokens
                 ):
                     self.waiting.appendleft(seq)
+                    stop_reason = self._budget_stop(
+                        num_batched_tokens, start, prefill_budget
+                    )
                     break
                 self._resume_prefill(seq, start, hit=replayed)
                 chunk = self._finalize_prefill_chunk(seq, start, chunk)
@@ -3258,6 +3322,7 @@ class Scheduler:
                 and len(self.running) + self._num_parked_remote_kv >= self.max_num_seqs
             ):
                 self.waiting.appendleft(seq)
+                stop_reason = "load_parked_cap"
                 break
 
             # Probe cache hits FIRST so budget check sees the real
@@ -3268,6 +3333,10 @@ class Scheduler:
             num_cached_blocks = hbm_probe.num_cached_blocks
             if num_cached_blocks < 0:
                 self.waiting.appendleft(seq)
+                # `can_allocate` refuses the state slots first, then the pages.
+                stop_reason = (
+                    "state_slots" if self._lacks_state_slots(seq) else "kv_blocks"
+                )
                 break
             if (
                 needs_remote_load
@@ -3280,6 +3349,7 @@ class Scheduler:
                 # part of the hit takes private pages for it.
                 if not self._lower_hbm_hit_for_receive(seq, hbm_probe):
                     self.waiting.appendleft(seq)
+                    stop_reason = "kv_blocks"
                     break
                 num_cached_blocks = hbm_probe.num_cached_blocks
             if (
@@ -3291,6 +3361,7 @@ class Scheduler:
                 # remote load (`needs_remote_load` knew only the state-carrying
                 # hit), so it needs a parked slot too.
                 self.waiting.appendleft(seq)
+                stop_reason = "load_parked_cap"
                 break
 
             # Use num_tokens (not num_prompt_tokens) so preempted seqs re-forward
@@ -3315,6 +3386,7 @@ class Scheduler:
                 )
             ):
                 prefix_waiters.append(seq)
+                _note_if_waiting(set_aside_reasons, seq, "inflight_prefix_wait")
                 continue
             atomic_prefill = self._requires_atomic_prefill(seq)
             # The decode reserve leaves a 1/8 prefill floor when pages fit;
@@ -3341,6 +3413,9 @@ class Scheduler:
                 or self._waits_below_resume(seq, start, chunk, resume)
             ):
                 self.waiting.appendleft(seq)
+                stop_reason = self._budget_stop(
+                    num_batched_tokens, start, prefill_budget
+                )
                 break
             # Before the allocation commits the probe's joint boundary: a
             # request deferred here must leave nothing committed.
@@ -3351,6 +3426,7 @@ class Scheduler:
                 )
                 if not admitted:
                     self.waiting.appendleft(seq)
+                    stop_reason = "decode_reserve"
                     break
 
             allocated = self._allocate_admitted_prefill(
@@ -3363,6 +3439,7 @@ class Scheduler:
                 # `allocate_waiting` never passes `defer_unverified`, so it
                 # never holds.
                 prefix_waiters.append(seq)
+                _note_if_waiting(set_aside_reasons, seq, "tier_lookup")
                 continue
             if not allocated:
                 # A state-less joint boundary could not be privatised without
@@ -3370,6 +3447,7 @@ class Scheduler:
                 # Return the seq to waiting for a clean recompute once the pool
                 # has room, and stop admitting this pass.
                 self.waiting.appendleft(seq)
+                stop_reason = "kv_blocks"
                 break
 
             # Detached before the alloc notification, which reads the save
@@ -3385,6 +3463,7 @@ class Scheduler:
                 self._decline_lookup_detach(seq)
                 self.block_manager.deallocate(seq)
                 self.waiting.appendleft(seq)
+                stop_reason = "other"
                 break
 
             self._finish_prefill_admission(seq, pd_plan)
@@ -3406,6 +3485,7 @@ class Scheduler:
                     # blocks.
                     self._take_back_admission(seq)
                     self.waiting.appendleft(seq)
+                    stop_reason = "other"
                     break
                 self._park_for_remote_load(seq, skipped_waiting_requests)
                 self._inflight_prefix_wait.pop(seq.id, None)
@@ -3447,6 +3527,7 @@ class Scheduler:
                     if not disowned:
                         self._take_back_admission(seq)
                         self.waiting.appendleft(seq)
+                        stop_reason = "other"
                         break
                     seq.num_cached_tokens = 0
                     # Partial reset by design: the KV/claim spans are left
@@ -3505,6 +3586,9 @@ class Scheduler:
                 # A replayed hit that cannot pass its hit this step waits too.
                 self._take_back_admission(seq)
                 self.waiting.appendleft(seq)
+                stop_reason = self._budget_stop(
+                    num_batched_tokens, seq.num_cached_tokens, prefill_budget
+                )
                 break
 
             self._assert_positive_prefill_chunk(chunk, num_new_tokens, budget_remaining)
@@ -3523,6 +3607,11 @@ class Scheduler:
 
         # Admission is complete; decode spends the pages protected above.
         self.block_manager.reserved_decode_blocks = 0
+        if stop_reason is None and self.waiting:
+            stop_reason = self._loop_exit_reason(
+                delayer_allows, num_seqs_prefill, num_batched_tokens, prefill_budget
+            )
+        counted = self._count_admission_stop(stop_reason, set_aside_reasons)
         if skipped_waiting_requests:
             logger.debug(
                 "Re-adding %d skipped requests back to waiting queue.",
@@ -3533,6 +3622,8 @@ class Scheduler:
             # Keep deferred requests in arrival order while bounded lookahead
             # admits independent work without extending their deadlines.
             self.waiting.extendleft(reversed(prefix_waiters))
+        # After the re-adds, so a pass that set every waiter aside closes gates.
+        self._report_gates(self._waiting_head(), (counted, *set_aside_reasons))
 
         if self._num_parked_remote_kv > 0 and self._schedule_tick % 1000 == 0:
             logger.info(
@@ -3787,6 +3878,81 @@ class Scheduler:
         )
         self._consume_state_forks(scheduled_seqs)
         return (decode_batch, scheduled_seqs)
+
+    def _lacks_state_slots(self, seq: Sequence) -> bool:
+        """Whether `seq` needs per-request state slots the pool cannot give now."""
+        bm = self.block_manager
+        return seq.has_per_req_cache and not bm.state.has_free(bm.state_slots_per_req)
+
+    def _loop_exit_reason(
+        self,
+        delayer_allows: bool,
+        num_seqs_prefill: int,
+        num_batched_tokens: int,
+        prefill_budget: int,
+    ) -> str:
+        """The Phase 2 loop condition that ended admission with requests left,
+        checked in the loop's order (`_passed_delay` is not asked twice)."""
+        if not delayer_allows:
+            return "prefill_delay"
+        if num_seqs_prefill >= self.max_num_seqs:
+            return "max_num_seqs"
+        if num_batched_tokens >= prefill_budget:
+            # A zero budget is the decode reserve's (`_budget_for_decodes`).
+            return "token_budget" if prefill_budget > 0 else "decode_reserve"
+        if self._tick_cost >= self._tick_cost_limit:
+            return "cost_limit"
+        return "prefill_delay" if self.delay_factor > 0 else "other"
+
+    def _count_admission_stop(
+        self, stop_reason: str | None, set_aside_reasons: Iterable[str]
+    ) -> str | None:
+        """One stop for a pass that leaves a request waiting: where it stopped if
+        a request still waits behind that, else the first set-aside reason."""
+        if stop_reason is None or not any(
+            seq.status == SequenceStatus.WAITING for seq in self.waiting
+        ):
+            stop_reason = next(iter(set_aside_reasons), None)
+        if stop_reason is not None:
+            self.metrics.record_admission_stop(stop_reason)
+        return stop_reason
+
+    def count_pp_inflight_stop(self) -> None:
+        """A PP head pass skipped at the in-flight cap: a `pp_inflight` stop if a
+        request waits."""
+        head = self._waiting_head()
+        if head is not None:
+            self.metrics.record_admission_stop("pp_inflight")
+        self._report_gates(head, ("pp_inflight",))
+
+    def close_admission_gates(self) -> None:
+        """No pass runs from here (held, idle, or waiting ended outside a pass):
+        the time until the next one is charged to no gate."""
+        self.metrics.report_gates(())
+
+    def _waiting_head(self) -> Sequence | None:
+        """The first request in `waiting` still waiting for admission; a parked
+        load was admitted already."""
+        return next(
+            (seq for seq in self.waiting if seq.status == SequenceStatus.WAITING),
+            None,
+        )
+
+    def _report_gates(
+        self, head: Sequence | None, reasons: Iterable[str | None]
+    ) -> None:
+        """The admission gates closed now, none without a waiting `head`: the
+        state slots and seats on their own conditions, plus each of `reasons`."""
+        gates = []
+        if head is not None:
+            if self._lacks_state_slots(head):
+                gates.append("state_slots")
+            if len(self.running) >= self.max_num_seqs:
+                gates.append("max_num_seqs")
+            for reason in reasons:
+                if reason is not None and reason not in gates:
+                    gates.append(reason)
+        self.metrics.report_gates(gates)
 
     def _build_prefill_batch(
         self,
@@ -6846,6 +7012,8 @@ class Scheduler:
         * ``finished_sending``: releases the producer's send ownership; blocks
           remain deferred while the connector still has offload work.
         """
+        # Before the None return: an idle engine polls here with no pass.
+        self._sample_deferred_legs()
         if kv_connector_output is None:
             return
 
@@ -7166,6 +7334,10 @@ class PrefillScheduler:
         # No-op: the decode process owns the KV connector's scheduler side.
         pass
 
+    def close_admission_gates(self) -> None:
+        # No-op: its own loop counts no admission gates (`Scheduler`'s do).
+        pass
+
     def add(self, seq: Sequence):
         tracing.enqueue(seq)
         self.metrics.enqueue(seq)
@@ -7312,6 +7484,8 @@ class DecodeScheduler(Scheduler):
 
     _ENGINE_LABEL = "Decode "
     _METRICS_ROLE = "decode"
+    # Its `_schedule` only decodes: no Phase 2 admission to count.
+    _ADMISSION_METRICS = False
     # Its prompts are prefilled by the prefill engine: preempted, a request
     # would wait for a PrefillDone that is not coming again.
     can_recompute_prompts = False

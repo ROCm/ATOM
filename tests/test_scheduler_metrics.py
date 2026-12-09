@@ -106,6 +106,7 @@ def test_engine_push_loops_use_shared_interval(monkeypatch, kind, configured, in
             # Both loops park the window while the weights are offloaded,
             # which is the state this test drives them through.
             engine_stats=SimpleNamespace(note_idle=lambda _: None),
+            close_admission_gates=lambda: None,
         ),
         utility_handler=SimpleNamespace(
             process_queue=lambda *args: now.__setitem__(0, next(ticks)),
@@ -521,6 +522,7 @@ def test_pp_head_records_once_when_dispatching_a_real_forward(clock):
         schedule=lambda: next(proposals),
         take_rejected=list,
         mark_pp_inflight=lambda _: None,
+        count_pp_inflight_stop=lambda: None,
     )
     proc.runner_mgr = SimpleNamespace(
         call_func=lambda name, *a, **k: dispatched.append(name)
