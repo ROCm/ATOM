@@ -821,13 +821,24 @@ fn followed(ctx: &Arc<AppContext>) -> Vec<(String, u32, String, Option<String>)>
 
 #[tokio::test]
 async fn an_atom_grpc_worker_s_kv_events_are_followed_where_its_server_info_names_them() {
+    // With the Mooncake Store the rank offloads to, as ATOM reports one.
+    let store = json!({
+        "backend": "mooncake_store", "masters": ["127.0.0.1:26051"],
+        "namespace": "atomkv1-5f0e3c9a2b7d41e6a8c3f1d2", "chunk_tokens": 256, "world": 2,
+        "min_load_tokens": 8192, "chain_check": "368bbb8bdb74a66c980c2a9762fef7fa",
+    });
     let sources = json!({"0": {
         "endpoint": "tcp://*:5557", "topic": "kv", "block_size": 16,
-        "replay_endpoint": "tcp://0.0.0.0:5600",
+        "replay_endpoint": "tcp://0.0.0.0:5600", "offload": store,
     }});
     let url = serve_atom_with_sources("atom-kv", 1, &sources.to_string()).await;
     let ctx = kv_events_context();
     register(&ctx, json!({ "url": url })).await.unwrap();
+    let readers = || async {
+        let stores = ctx.kv_storage.as_ref().unwrap().status().await;
+        let readers = stores.into_iter().flat_map(|store| store.source.readers);
+        readers.collect::<Vec<_>>()
+    };
 
     // Its one rank's stream, a wildcard host read as the worker's own.
     let stream = (
@@ -837,9 +848,12 @@ async fn an_atom_grpc_worker_s_kv_events_are_followed_where_its_server_info_name
         Some("tcp://127.0.0.1:5600".to_string()),
     );
     assert_eq!(followed(&ctx), [stream]);
+    // And the store it reports is read for it.
+    assert_eq!(readers().await, std::slice::from_ref(&url));
 
     remove(&ctx, &url).await;
     assert!(followed(&ctx).is_empty());
+    assert!(readers().await.is_empty());
 }
 
 #[tokio::test]

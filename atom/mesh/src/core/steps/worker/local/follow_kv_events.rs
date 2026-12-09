@@ -13,15 +13,16 @@ use crate::{
     app_context::AppContext,
     core::{
         steps::workflow_data::{LocalWorkerWorkflowData, WorkerRemovalWorkflowData},
-        worker::RuntimeType,
         ConnectionMode, Worker,
     },
     kv_events::{source, KvEventSource},
-    routers::grpc::engine::{
-        atom::server_info_within,
-        worker_client_cache::{get_grpc_client_from_worker, GrpcClient},
-    },
+    routers::grpc::engine::atom::{pair::atom_client, server_info_within},
 };
+
+/// How long an ATOM gRPC worker's sources may take to read: `source::fetch`'s limit over
+/// HTTP. Inside the step's own timeout, so that a worker that does not answer is named
+/// in the step's warning and not cut off by the workflow.
+const GRPC_SOURCES_DEADLINE: Duration = Duration::from_secs(5);
 
 /// Follows every rank just registered, and predicts the prompts routed to every worker. A
 /// worker whose sources cannot be read still serves.
@@ -124,25 +125,22 @@ async fn read_sources(
             let api_key = worker.api_key().as_deref();
             Some(source::fetch(&app_context.client, worker.base_url(), api_key).await)
         }
-        ConnectionMode::Grpc { .. } if worker.metadata().runtime_type == RuntimeType::Atom => {
-            Some(atom_grpc_sources(worker).await)
-        }
+        ConnectionMode::Grpc { .. } if worker.is_atom() => Some(atom_grpc_sources(worker).await),
         ConnectionMode::Grpc { .. } => None,
     }
 }
 
 /// The `/kv_event_sources` body in an ATOM gRPC worker's GetServerInfo, asked over the
-/// worker's own client within its health timeout.
+/// worker's own client within its health timeout, and `GRPC_SOURCES_DEADLINE` at most.
 async fn atom_grpc_sources(
     worker: &Arc<dyn Worker>,
 ) -> Result<BTreeMap<u32, KvEventSource>, String> {
     let url = worker.base_url();
-    let deadline = Duration::from_secs(worker.metadata().health_config.timeout_secs);
+    let health = Duration::from_secs(worker.metadata().health_config.timeout_secs);
+    let deadline = health.min(GRPC_SOURCES_DEADLINE);
     let connect = async {
-        match get_grpc_client_from_worker(worker).await {
-            Ok(GrpcClient::Atom(client)) => Ok(client),
-            _ => Err(format!("Failed to connect to ATOM worker {url}")),
-        }
+        let client = atom_client(worker).await;
+        client.ok_or_else(|| "its gRPC client could not connect".to_string())
     };
     let info = server_info_within(connect, deadline)
         .await

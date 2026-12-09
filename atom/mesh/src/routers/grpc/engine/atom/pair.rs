@@ -194,7 +194,8 @@ fn base_url(worker: &Arc<dyn Worker>) -> String {
     worker.base_url().trim_end_matches('/').to_string()
 }
 
-async fn atom_client(worker: &Arc<dyn Worker>) -> Option<AtomClient> {
+/// `worker`'s own client to its ATOM instance, connected on first use.
+pub(crate) async fn atom_client(worker: &Arc<dyn Worker>) -> Option<AtomClient> {
     match get_grpc_client_from_worker(worker).await {
         Ok(GrpcClient::Atom(client)) => Some(client),
         _ => None,

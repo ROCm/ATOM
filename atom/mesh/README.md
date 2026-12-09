@@ -321,7 +321,9 @@ An ATOM instance started with `--grpc-port` serves its own gRPC service,
 `atom.grpc.v1.AtomEngine` (`atom/entrypoints/grpc/atom_grpc.proto`). atomesh detects it
 without a runtime flag (probing SGLang, then vLLM, then ATOM) and reads its model,
 tokenizer path, chat template, default template kwargs and reasoning markers from
-GetModelInfo; with `--dp-aware`, its DP size from GetServerInfo.
+GetModelInfo; with `--dp-aware`, its DP size from GetServerInfo; with `--kv-events`,
+where each of its ranks publishes KV events, also from GetServerInfo (an instance of
+several ranks is followed rank by rank when registered with `--dp-aware`, as over HTTP).
 
 ```bash
 python -m atom.entrypoints.openai_server --model <model> --server-port 8000 --grpc-port 31001
