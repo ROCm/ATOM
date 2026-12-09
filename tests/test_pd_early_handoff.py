@@ -1698,11 +1698,11 @@ def test_d_declares_what_it_can_receive_and_refuses_exactly_that(
     it accepts (from a P whose TP divides D's)."""
     from fastapi import HTTPException
 
-    from atom.model_engine.llm_engine import InputOutputProcessor
+    from atom.model_engine.per_request_state import STATE_MODEL_TYPES
 
     if "model_type" in shape and not accepts:
         # The shapes this test calls per-request-state models must be ones.
-        assert shape["model_type"] in InputOutputProcessor._per_req_cache_model_types()
+        assert shape["model_type"] in STATE_MODEL_TYPES
     cfg, _ = _config("kv_consumer", **shape)
     _engine(api, monkeypatch, cfg=cfg)
     info = asyncio.run(api.kv_transfer_info())

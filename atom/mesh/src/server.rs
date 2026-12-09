@@ -897,7 +897,7 @@ mod tests {
                 decode_policy: None,
                 encode: crate::config::EncodeConfig {
                     urls: vec!["http://encode:8000".to_string()],
-                    policy: None,
+                    ..Default::default()
                 },
             })
             .build_unchecked();

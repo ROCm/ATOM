@@ -36,7 +36,7 @@ from atom.models.deepseek_v41.mono.kernels import attn_pre as k1
 from atom.models.deepseek_v41.mono.kernels import draft_head as dh
 from atom.models.deepseek_v41.mono.runner import (
     V41MonoDecodeRunner,
-    deploy_ranks,
+    engine_deploy,
     experts_on_mega,
     refuse_mixed_moe,
 )
@@ -44,7 +44,6 @@ from atom.models.deepseek_v41.mono.step_meta import write_draft_step_meta
 from atom.models.deepseek_v41.mono.weights import bind_layer, refuse_unsorted_experts
 from atom.mono.runtime.aux_taps import AuxTaps
 from atom.mono.runtime.consensus import MonoUnsupported
-from atom.utils import envs
 from atom.utils.forward_context import get_forward_context
 
 logger = logging.getLogger("atom")
@@ -61,13 +60,15 @@ class DraftMonoRunner(V41MonoDecodeRunner):
     # (``_with_optional_keys``)
     optional_launches = V41MonoDecodeRunner.optional_launches + ("heads",)
     heads = None
+    audit_path = "V4.1 mono draft"
 
-    def __init__(self, draft, plan: build_plan.StepPlan) -> None:
+    def __init__(self, draft, plan: build_plan.StepPlan, derived=None) -> None:
         # the draft's plan (``draft_plan``): its attention over its window and
         # its block, no selection (``write_draft_step_meta``), no indexer; its
         # routing; the embedding gather known once bound (``_bind_agreed``)
         self.plan = plan
         self.width = plan.block_rows
+        self.derived = derived
         self._bind_agreed(lambda: self._bind_draft(draft))
 
     def _bind_draft(self, draft) -> None:
@@ -76,7 +77,8 @@ class DraftMonoRunner(V41MonoDecodeRunner):
         keys = draft.config.sliding_window + self.width
         if keys > aplan.window_slots(aplan.selection_slots(False)):
             raise MonoUnsupported(f"{keys} draft attention keys a row")
-        why = self.plan.tag_space_refusal()
+        specs = [block.attn.spec for block in draft.mtp]
+        why = self.plan.tag_space_refusal() or self._cache_refusal(specs, draft.mtp)
         if why is not None:
             raise MonoUnsupported(why)
         self.model = draft
@@ -126,7 +128,8 @@ class DraftMonoRunner(V41MonoDecodeRunner):
     def _head_refusal(self, draft, keys) -> str | None:
         """Why the loaded ``draft`` is not what the head builds ``keys`` are
         built for, None where it is: the vocab-sharded greedy head, this
-        rank's shard, the plain final RMSNorm, bf16 contiguous weights, and
+        rank's shard (its first id rank x vocab, as the kernel takes it), the
+        plain final RMSNorm, bf16 contiguous weights, and
         the bias-free bf16 confidence projection over [hidden + r]."""
         head, norm = draft.head, draft.mtp[-1].norm
         if head is None or not draft._sharded_markov_sample():
@@ -168,6 +171,11 @@ class DraftMonoRunner(V41MonoDecodeRunner):
         rows, hidden = self.plan.max_rows, w.shape[1]
         # each row's confidence (``DraftHeadBuild.confidence``)
         self.head_conf = torch.empty(rows, dtype=torch.float32, device=dev)
+        self.head_weights = {
+            "draft head weight": w, "draft head markov w1": w1,
+            "draft head markov w2": w2, "draft head norm": norm.weight,
+            "draft head confidence": cw,
+        }  # fmt: skip
         self.head_ids = torch.empty(rows, dtype=torch.int32, device=dev)
         self.head_embeds = torch.empty(
             rows, w1.shape[1], dtype=torch.bfloat16, device=dev
@@ -186,7 +194,7 @@ class DraftMonoRunner(V41MonoDecodeRunner):
             "comb": p(comb), "pre": p(pre), "norm_w": p(norm.weight),
             "hidden": p(self.head_hidden),
             "cw": p(cw), "conf": p(self.head_conf),
-            "first": head.vocab_start_idx, "tl": 0,
+            "tl": 0,
         }  # fmt: skip
 
     def _with_optional_keys(self, plan: build_plan.StepPlan) -> build_plan.StepPlan:
@@ -197,6 +205,13 @@ class DraftMonoRunner(V41MonoDecodeRunner):
             super()._with_optional_keys(plan),
             draft_head_keys=plan.draft_head_keys if self.heads is not None else (),
         )
+
+    def weight_pointers(self) -> dict[str, torch.Tensor]:
+        out = super().weight_pointers()
+        if self.heads is not None:
+            # the draft head's weights by name (``_bind_head``)
+            out.update(self.head_weights)
+        return out
 
     def head(self, anchor_ids):
         """After ``backbone``: the block's ids [B, width], each position's
@@ -307,7 +322,7 @@ class DraftMonoRunner(V41MonoDecodeRunner):
                     weights,
                     key,
                     k2_key,
-                    shape.compress_ratio,
+                    shape,
                     state,
                     cache,
                     None,
@@ -331,15 +346,6 @@ def draft_plan(draft, atom_config) -> build_plan.StepPlan:
     """The DSpark draft runner's plan (``build_plan.of_draft``) of the loaded
     ``draft``: the engine config's deployment and its routed experts' backend
     (``experts_on_mega``)."""
-    tp, dp = deploy_ranks()
     return build_plan.of_draft(
-        draft,
-        build_plan.Deploy(
-            tp=tp,
-            dp=dp,
-            ep_on=atom_config.enable_expert_parallel,
-            mega=experts_on_mega(draft.mtp),
-            kv_fp8=atom_config.kv_cache_dtype == "fp8",
-            debug=envs.ATOM_MONO_DEBUG,
-        ),
+        draft, engine_deploy(atom_config, experts_on_mega(draft.mtp))
     )
