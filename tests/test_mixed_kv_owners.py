@@ -381,7 +381,7 @@ def test_waiting_owner_protection_survives_pressure(protection, monkeypatch):
             sched.kv_connector, "should_defer_free", lambda s: s is restored
         )
     else:
-        sched._pp_inflight_token_block.add(restored.id)
+        sched._inflight_token_block.add(restored.id)
     sched.add(Sequence([44] * 16, block_size=16))
     original = list(restored.block_table)
     sched.schedule()

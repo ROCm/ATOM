@@ -159,6 +159,8 @@ def test_the_runner_copies_staged_state_before_the_connector_sees_it():
         attn_metadata_builder=types.SimpleNamespace(
             relocate_state_slots=lambda pairs: calls.append(("copy", pairs))
         ),
+        # Not a deferred producer: no final-chunk events, copies in order.
+        _final_chunk_ready=None,
     )
     stages = {9: (1, 4), 10: (2, 5)}
     meta = types.SimpleNamespace(state_stages=stages)
@@ -220,15 +222,20 @@ def test_the_state_spec_adds_the_transfer_slots():
     assert spec(stub).extra_entries == 8
 
 
-def runner_sizing():
-    """`ModelRunner.get_num_blocks`, parsed: the runner needs aiter to import."""
+def runner_method(name):
+    """A `ModelRunner` method, parsed: the runner needs aiter to import."""
     return next(
         node
         for cls in ast.parse(MODEL_RUNNER.read_text()).body
         if isinstance(cls, ast.ClassDef) and cls.name == "ModelRunner"
         for node in cls.body
-        if isinstance(node, ast.FunctionDef) and node.name == "get_num_blocks"
+        if isinstance(node, ast.FunctionDef) and node.name == name
     )
+
+
+def runner_sizing():
+    """`ModelRunner.get_num_blocks`, parsed."""
+    return runner_method("get_num_blocks")
 
 
 def test_the_runner_sizes_from_the_builder_and_warns_when_unsized():
@@ -279,18 +286,21 @@ def test_the_sized_count_reaches_the_engine_config():
 
 def test_the_runner_binds_relocation_once_sized():
     """With transfer slots, sizing swaps in the relocating dispatch, which the
-    worker's RPC then resolves by name; without them main's stays."""
+    worker's RPC then resolves by name; without them main's stays. Sizing
+    calls `_bind_state_transfer_slots`, which returns early without slots
+    (its behaviour per role: `test_pd_producer_defer_output.py`)."""
     sizing = runner_sizing()
-    guarded = [
-        node
-        for node in ast.walk(sizing)
-        if isinstance(node, ast.If)
-        and ast.unparse(node.test) == "config.state_transfer_slots"
-    ]
+    calls = {ast.unparse(n) for n in ast.walk(sizing) if isinstance(n, ast.Call)}
+    assert "self._bind_state_transfer_slots(config)" in calls
+    bind = runner_method("_bind_state_transfer_slots")
+    body = [stmt for stmt in bind.body if not isinstance(stmt, ast.Expr)]
+    guard = body[0]
+    assert isinstance(guard, ast.If)
+    assert ast.unparse(guard.test) == "not config.state_transfer_slots"
+    assert isinstance(guard.body[0], ast.Return)
     bound = {
         (ast.unparse(stmt.targets[0]), ast.unparse(stmt.value))
-        for node in guarded
-        for stmt in node.body
+        for stmt in body[1:]
         if isinstance(stmt, ast.Assign)
     }
     assert (

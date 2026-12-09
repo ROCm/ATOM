@@ -174,20 +174,13 @@ def _processor_for(*, kv_config: dict, family: Family) -> tokenIDProcessor:
 
 @pytest.mark.parametrize("pp_size", [1, 2])
 def test_the_scheduler_resolves_the_runners_deferral(pp_size):
-    """The scheduler has no runner: it reads the family off the config, and
-    must land where the runner does for a recurrent-state producer."""
+    """The scheduler has no runner, and must land where the runner does for a
+    recurrent-state producer: deferred unless under PP, like every role."""
     config = SimpleNamespace(
         pipeline_parallel_size=pp_size,
         kv_transfer_config={"kv_role": "kv_producer"},
-        hf_config=object(),
     )
-    with (
-        mock.patch("atom.model_engine.scheduler.get_hf_text_config"),
-        mock.patch(
-            "atom.model_engine.scheduler.attn_family", return_value=Family.KIMI_MLA
-        ),
-    ):
-        assert defers_output(config) is False
+    assert defers_output(config) is (pp_size == 1)
     config.kv_transfer_config = {}
     assert defers_output(config) is (pp_size == 1)
 
@@ -205,26 +198,25 @@ def test_a_consumer_keeps_deferred_output():
     assert processor.is_deferred_out is True
 
 
-@pytest.mark.parametrize(
-    ("family", "expected"),
-    [
-        (Family.KIMI_MLA, False),
-        (Family.QSA_GDN, False),
-        (Family.GDN, False),
-        (Family.V4, True),
-        (Family.MLA, True),
-        (Family.MHA, True),
-        (Family.CSA2, False),
-    ],
-)
-def test_only_recurrent_state_producers_give_up_deferred_output(family, expected):
-    """A paged write lands at T0's own position, so the consumer repeating it
-    changes nothing -- V4 and the other paged models stay on the path they
-    used before P/D handoff existed. CSA2 (DeepSeek-V4.1) hands off a STATE
-    slot whose cursor, compressor rings and Engram history advance per token,
-    so like the recurrent families its producer emits T0 from the prefill."""
+_FAMILIES = [
+    Family.KIMI_MLA,
+    Family.QSA_GDN,
+    Family.GDN,
+    Family.V4,
+    Family.MLA,
+    Family.MHA,
+    Family.CSA2,
+]
+
+
+@pytest.mark.parametrize("family", _FAMILIES)
+def test_every_producer_keeps_deferred_output(family):
+    """A producer with recurrent state defers too: the scheduler holds each
+    handoff request for its T0 instead of decoding it, so the consumer applies
+    T0 to the prompt-end state exactly once."""
     processor = _processor_for(kv_config={"kv_role": "kv_producer"}, family=family)
-    assert processor.is_deferred_out is expected
+    assert processor.is_deferred_out is True
+    assert processor.is_pd_producer is True
 
 
 @pytest.mark.parametrize(
