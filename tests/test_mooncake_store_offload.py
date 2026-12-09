@@ -5067,9 +5067,18 @@ class _FakeDone:
         self.stream.synchronize()
 
 
+def _without_other_load_flags(monkeypatch):
+    """The pipeline's tests run without the stack's other Store flags from the
+    environment: `ATOM_STORE_DEFER_UNPACK` is refused beside the pipeline, and
+    `ATOM_STORE_SIDE_STREAM_COPY` beside its mode 2."""
+    monkeypatch.delenv("ATOM_STORE_DEFER_UNPACK", raising=False)
+    monkeypatch.delenv("ATOM_STORE_SIDE_STREAM_COPY", raising=False)
+
+
 def _pipelined_in_place_worker(make_in_place_worker, monkeypatch, mode, load_slots=8):
     """An in-place worker with ``ATOM_STORE_LOAD_PIPELINE=mode`` and the
     events its queued unpacks record."""
+    _without_other_load_flags(monkeypatch)
     monkeypatch.setenv("ATOM_STORE_LOAD_PIPELINE", str(mode))
     worker, gpu, codec, stream = make_in_place_worker(
         save_slots=8, load_slots=load_slots
@@ -5222,6 +5231,7 @@ def test_load_looks_for_the_marker_per_get_unless_pipelined(
 
 @pytest.mark.parametrize("raw", ["3", "-1"])
 def test_load_pipeline_refuses_an_unknown_mode(cluster, monkeypatch, raw):
+    _without_other_load_flags(monkeypatch)
     monkeypatch.setenv("ATOM_STORE_LOAD_PIPELINE", raw)
     with pytest.raises(ValueError, match="ATOM_STORE_LOAD_PIPELINE needs 0, 1 or 2"):
         MooncakeStoreOffloadConnector(_config())
@@ -5233,18 +5243,21 @@ def test_load_pipeline_and_deferred_unpack_are_one_at_a_time(
 ):
     """Both leave a load's unpacks queued on the forward stream, each with its
     own slot bookkeeping: setting both is refused, either alone is taken."""
+    _without_other_load_flags(monkeypatch)
     monkeypatch.setenv("ATOM_STORE_LOAD_PIPELINE", mode)
     monkeypatch.setenv("ATOM_STORE_DEFER_UNPACK", "1")
     with pytest.raises(ValueError, match="cannot be set together"):
         MooncakeStoreOffloadConnector(_config())
     monkeypatch.setenv("ATOM_STORE_DEFER_UNPACK", "0")
     assert MooncakeStoreOffloadConnector(_config())._load_pipeline == int(mode)
+    _without_other_load_flags(monkeypatch)
     monkeypatch.setenv("ATOM_STORE_LOAD_PIPELINE", "0")
     monkeypatch.setenv("ATOM_STORE_DEFER_UNPACK", "1")
     assert MooncakeStoreOffloadConnector(_config())._defer_unpack
 
 
 def test_load_reported_at_enqueue_needs_the_forward_stream(cluster, monkeypatch):
+    _without_other_load_flags(monkeypatch)
     monkeypatch.setenv("ATOM_STORE_LOAD_PIPELINE", "2")
     monkeypatch.setattr(
         MooncakeStoreOffloadConnector, "STAGES_ON_FORWARD_STREAM", False
