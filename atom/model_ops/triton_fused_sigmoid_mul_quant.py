@@ -14,7 +14,11 @@ from aiter.jit.utils.torch_guard import torch_compile_guard
 from aiter.ops.triton.fusions.fused_sigmoid_mul import fused_sigmoid_mul
 from torch import Tensor
 
-from atom.model_ops.blockscale_kernels.quantization import fp8_e8m0_group_scale
+from atom.model_ops.blockscale_kernels.quantization import (
+    fp8_cast_saturates_inf,
+    fp8_e8m0_group_scale,
+    fp8_inf_as_nan,
+)
 
 fp8_dtype = aiter.dtypes.fp8
 
@@ -145,6 +149,7 @@ def _fused_sigmoid_mul_fp8_group_quant_tiled_kernel(
     FP8_MAX: tl.constexpr,
     FP8_MIN: tl.constexpr,
     E8M0_SCALE: tl.constexpr = False,
+    INF_AS_NAN: tl.constexpr = False,
 ):
     """Prefill-shaped twin of _fused_sigmoid_mul_fp8_group_quant_kernel.
 
@@ -176,10 +181,12 @@ def _fused_sigmoid_mul_fp8_group_quant_tiled_kernel(
         x = (attn * _sigmoid_exp2(gate)).to(attn_ptr.dtype.element_ty)
         x = x.to(tl.float32).reshape(BLOCK_M, NUM_QUANT_BLOCKS, QUANT_BLOCK_SIZE)
         scale_out, multiplier = fp8_e8m0_group_scale(tl.max(tl.abs(x), axis=-1))
-        # |x| * multiplier <= FP8_MAX for finite x; an Inf stays Inf and casts to
-        # NaN of its sign, as aiter's unclamped convert does.
+        # |x| * multiplier <= FP8_MAX for finite x; an Inf must become NaN, as in
+        # aiter: the cast does that unless INF_AS_NAN says it saturates instead
         x = x * multiplier.reshape(BLOCK_M, NUM_QUANT_BLOCKS, 1)
         x = x.reshape(BLOCK_M, BLOCK_N)
+        if INF_AS_NAN:
+            x = fp8_inf_as_nan(x)
     else:
         x = tl.sigmoid(gate) * attn
         x = x.reshape(BLOCK_M, NUM_QUANT_BLOCKS, QUANT_BLOCK_SIZE)
@@ -353,6 +360,7 @@ def fused_sigmoid_mul_fp8_quant_tiled(
         FP8_MAX=DTYPE_MAX,
         FP8_MIN=DTYPE_MIN,
         E8M0_SCALE=e8m0_scale,
+        INF_AS_NAN=e8m0_scale and fp8_cast_saturates_inf(),
         num_warps=num_warps,
     )
     if transpose_scale:

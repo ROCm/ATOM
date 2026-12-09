@@ -14,6 +14,7 @@ if not torch.cuda.is_available():
 
 from aiter import dtypes
 
+import atom.model_ops.triton_fused_sigmoid_mul_quant as fused_quant
 from atom.model_ops.linear import per_1x128_e8m0_quant
 from atom.model_ops.triton_fused_sigmoid_mul_quant import (
     sigmoid_mul,
@@ -76,10 +77,15 @@ def test_out_gate_e8m0_reads_row_strided_inputs():
     assert_same_bytes(sigmoid_mul_fp8_e8m0_group_quant(attn, gate, True), expected)
 
 
-def test_out_gate_e8m0_matches_an_inf_group():
+# forced: the path for an arch whose FP8 cast saturates an Inf (gfx950), run here too
+@pytest.mark.parametrize("forced", [False, True])
+def test_out_gate_e8m0_matches_an_inf_group(forced, monkeypatch):
+    if forced:
+        monkeypatch.setattr(fused_quant, "fp8_cast_saturates_inf", lambda: True)
     rows, n = 8, 1536
     attn = torch.randn(rows, n, dtype=torch.bfloat16, device="cuda")
     attn[3, 200] = float("inf")
+    attn[5, 700] = float("-inf")
     gate = torch.full_like(attn, 10.0)
 
     expected = per_1x128_e8m0_quant(sigmoid_mul(attn, gate), dtypes.fp8, True)
