@@ -78,7 +78,8 @@ pub(super) fn inject_prefill(body: &mut Value, transfer_id: &str) -> Result<(), 
 }
 
 /// Refuses a request for more than one prompt or completion: vLLM's MoRI-IO
-/// connector moves one request's KV per transfer ID.
+/// connector moves one request's KV per transfer ID. One prompt is a string, a
+/// token-ID list, or a one-element list of either.
 pub(super) fn require_one_completion(body: &Value) -> Result<(), AdapterError> {
     let several_completions = ["n", "best_of"].iter().any(|key| {
         body.get(key)
@@ -86,7 +87,7 @@ pub(super) fn require_one_completion(body: &Value) -> Result<(), AdapterError> {
     });
     let several_prompts = body["prompt"]
         .as_array()
-        .is_some_and(|items| items.iter().any(|item| item.as_u64().is_none()));
+        .is_some_and(|items| items.len() > 1 && items.iter().any(|item| item.as_u64().is_none()));
     if several_completions || several_prompts {
         return Err(AdapterError::UnsupportedRequest(
             "vLLM MoRI-IO P/D serves one prompt and one completion per request".into(),
@@ -170,5 +171,37 @@ impl BackendAdapter for VllmAdapter {
 
     fn correlation_id(&self, ctx: &PairCtx) -> Option<String> {
         downcast(ctx).ok().map(|c| c.transfer_id.clone())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn moriio_serves_one_prompt_in_any_form_and_refuses_several() {
+        for body in [
+            json!({"prompt": "x"}),
+            json!({"prompt": ["x"]}),
+            json!({"prompt": [1, 2, 3]}),
+            json!({"prompt": [[1, 2, 3]]}),
+            json!({"messages": [], "n": 1}),
+        ] {
+            assert!(require_one_completion(&body).is_ok(), "{body}");
+        }
+        for body in [
+            json!({"prompt": ["a", "b"]}),
+            json!({"prompt": [[1], [2]]}),
+            json!({"prompt": "x", "n": 2}),
+            json!({"messages": [], "best_of": 2}),
+        ] {
+            assert!(
+                matches!(
+                    require_one_completion(&body),
+                    Err(AdapterError::UnsupportedRequest(_))
+                ),
+                "{body}"
+            );
+        }
     }
 }
