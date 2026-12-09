@@ -29,6 +29,7 @@ use crate::core::placement::PlacementPlan;
 use crate::core::worker::{ConnectionMode, RuntimeType, Worker};
 use crate::core::{BasicWorkerBuilder, DPAwareWorkerBuilder};
 use crate::observability::metrics::metrics_labels;
+use crate::observability::route_trace;
 use crate::protocols::generate::GenerateRequest as GenerateBody;
 use crate::routers::grpc::engine::{
     worker_client_cache::GrpcClient, DispatchContext, GrpcEngine, PlanLoads,
@@ -443,6 +444,70 @@ async fn a_reply_past_4_mib_reaches_the_router() {
 }
 
 /// `complete`, answering sibling `index`.
+/// Asserts each of `lines` is a sample of `rendered`, a Prometheus rendering.
+fn assert_samples(rendered: &str, lines: &[String]) {
+    for line in lines {
+        assert!(
+            rendered.contains(line.as_str()),
+            "missing {line} in\n{rendered}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_dispatch_is_counted_and_the_cached_tokens_atom_reports_reconciled() {
+    let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+    let handle = recorder.handle();
+    let _recorder = metrics::set_default_local_recorder(&recorder);
+    // Two siblings complete for one prompt of 3 tokens, 2 of them cached.
+    let script = vec![sibling(&[11], 0), sibling(&[12], 1)];
+    let url = serve(FakeAtom::new(vec![script])).await;
+    let worker = atom_worker(&url);
+    let plan = single(worker.clone());
+
+    // The attempt, as the pipeline runs it: its selection expected half the prompt.
+    let (dispatched, _) = route_trace::estimated(async {
+        route_trace::record_estimate(metrics_labels::WORKER_REGULAR, Some(&worker), Some(0.5));
+        let loads = PlanLoads::reserve(&plan, None);
+        let engine = GrpcEngine::new();
+        engine
+            .dispatch(&plan, loads, &mut payload(false), context())
+            .await
+    })
+    .await;
+    // The answer is read once the attempt is over.
+    let chunks: Vec<_> = dispatched.unwrap().collect().await;
+    assert_eq!(chunks.len(), 2, "{chunks:?}");
+
+    let sample = |name: &str, labels: &str, value: u64| format!("{name}{{{labels}}} {value}");
+    let rank = format!(r#"pool="regular",worker="{url}",dp_rank="none""#);
+    let lines = [
+        sample("mesh_selected_dp_rank_total", &rank, 1),
+        // Once, though both siblings completed.
+        sample(
+            "mesh_route_cache_tokens_total",
+            r#"pool="regular",kind="prompt""#,
+            3,
+        ),
+        sample(
+            "mesh_route_cache_tokens_total",
+            r#"pool="regular",kind="cached""#,
+            2,
+        ),
+        sample(
+            "mesh_route_cache_estimate_tokens_total",
+            r#"pool="regular",kind="estimated""#,
+            2,
+        ),
+        sample(
+            "mesh_route_cache_estimate_tokens_total",
+            r#"pool="regular",kind="actual""#,
+            2,
+        ),
+    ];
+    assert_samples(&handle.render(), &lines);
+}
+
 fn sibling(output_ids: &[u32], index: u32) -> GenerateResponse {
     let mut response = complete(output_ids, "eos");
     if let Some(generate_response::Response::Complete(c)) = response.response.as_mut() {
@@ -898,6 +963,51 @@ mod pairs {
             "remote_dp_size": 1, "remote_tp_size": 2,
         });
         assert_eq!(kv(&decode), enriched);
+    }
+
+    #[tokio::test]
+    async fn a_pair_counts_both_legs_and_reconciles_what_prefill_reports_cached() {
+        let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+        let handle = recorder.handle();
+        let _recorder = metrics::set_default_local_recorder(&recorder);
+        // P reused 40 of its 100 prompt tokens; D reports another count of its own.
+        let mut p_done = prefill_done(json!({"remote_host": "10.0.0.1"}));
+        if let Some(generate_response::Response::Complete(complete)) = &mut p_done.response {
+            (complete.prompt_tokens, complete.cached_tokens) = (100, 40);
+        }
+        let (_, p_url) = instance(vec![vec![p_done]], false, prefill_info(2, None)).await;
+        let d_script = vec![vec![complete(&[21], "eos")]];
+        let (_, d_url) = instance(d_script, false, None).await;
+        let (pw, dw) = (worker(&p_url, PREFILL), worker(&d_url, WorkerType::Decode));
+        let response = finish(start(router(&[pw, dw]).await, false)).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        to_bytes(response.into_body(), usize::MAX).await.unwrap();
+
+        let sample = |name: &str, labels: &str, value: u64| format!("{name}{{{labels}}} {value}");
+        let rank =
+            |pool: &str, url: &str| format!(r#"pool="{pool}",worker="{url}",dp_rank="none""#);
+        let lines = [
+            sample("mesh_selected_dp_rank_total", &rank("prefill", &p_url), 1),
+            sample("mesh_selected_dp_rank_total", &rank("decode", &d_url), 1),
+            sample(
+                "mesh_route_cache_tokens_total",
+                r#"pool="prefill",kind="prompt""#,
+                100,
+            ),
+            sample(
+                "mesh_route_cache_tokens_total",
+                r#"pool="prefill",kind="cached""#,
+                40,
+            ),
+        ];
+        let rendered = handle.render();
+        assert_samples(&rendered, &lines);
+        // D's own count is not the prompt pool's, and round robin estimates nothing.
+        assert!(!rendered.contains(r#"pool="decode",kind="#), "{rendered}");
+        assert!(
+            !rendered.contains("mesh_route_cache_estimate_tokens_total"),
+            "{rendered}"
+        );
     }
 
     #[tokio::test]

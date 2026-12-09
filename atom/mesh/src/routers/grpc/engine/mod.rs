@@ -19,6 +19,7 @@ use http::HeaderMap;
 
 use crate::core::placement::PlacementPlan;
 use crate::core::{Worker, WorkerLoadGuard};
+use crate::observability::route_trace;
 use crate::routers::grpc::engine::proto_stream_wrapper::{
     ProtoGenerateRequest, ProtoResponseVariant, ProtoStream,
 };
@@ -183,6 +184,50 @@ impl TokenSource for HoldingLoads {
     }
 }
 
+/// The answer of the ATOM worker that computed the prompt: the cached tokens its
+/// Complete reports are recorded once against the hit ratio the routing expected of
+/// that worker, as the HTTP routers reconcile a response's usage.
+struct Reconciling {
+    handle: TokenHandle,
+    /// The pool that computed the prompt and the routing's estimate, until recorded.
+    pending: Option<(&'static str, Option<f64>)>,
+}
+
+impl Reconciling {
+    /// `handle`, recording what `worker` reports it reused of the prompt, where it does:
+    /// an ATOM worker reports it in every answer. Called while the attempt's estimate
+    /// can be read (`route_trace::estimate`).
+    fn of(worker: &Arc<dyn Worker>, handle: TokenHandle) -> TokenHandle {
+        if !worker.is_atom() {
+            return handle;
+        }
+        let pending = Some((worker.worker_type().as_str(), route_trace::estimate()));
+        TokenHandle::new(Self { handle, pending })
+    }
+}
+
+impl Stream for Reconciling {
+    type Item = Result<TokenChunk, EngineError>;
+
+    fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+        let item = Pin::new(&mut self.handle).poll_next(cx);
+        if let Poll::Ready(Some(Ok(TokenChunk::Complete { usage, meta, .. }))) = &item {
+            // Once: a request sampling n above 1 completes once a sibling, for one prompt.
+            if let Some((pool, estimate)) = self.pending.take() {
+                let (prompt, cached) = (usage.prompt_tokens.into(), meta.cached_tokens.into());
+                route_trace::reconcile(pool, estimate, prompt, cached);
+            }
+        }
+        item
+    }
+}
+
+impl TokenSource for Reconciling {
+    fn mark_completed(&mut self) {
+        self.handle.mark_completed();
+    }
+}
+
 #[async_trait]
 pub(crate) trait Dispatcher: Send + Sync {
     /// Runs `placement`, its `loads` reserved, releasing each as its part ends.
@@ -271,10 +316,10 @@ impl GrpcEngine {
         };
         let (prefill_load, loads) = loads.take_prefill();
         let handle = match placement {
-            PlacementPlan::Single { worker, .. } => {
-                self.dispatch_one(worker, payload, ProtoErrorRole::Worker, ctx)
-                    .await
-            }
+            PlacementPlan::Single { worker, .. } => self
+                .dispatch_one(worker, payload, ProtoErrorRole::Worker, ctx)
+                .await
+                .map(|handle| Reconciling::of(worker, handle)),
             PlacementPlan::Pair {
                 prefill, decode, ..
             } => {
@@ -337,6 +382,9 @@ impl GrpcEngine {
         let mut client = get_grpc_client_from_worker(worker)
             .await
             .map_err(|_| EngineError::ConnectionAcquireFailed(worker.url().to_string()))?;
+        // The request is sent to this worker: counted, and logged for a sampled request,
+        // as the HTTP routers do before they send.
+        route_trace::record_dispatch(worker.worker_type().as_str(), worker);
 
         let proto_request = match &client {
             GrpcClient::Sglang(_) => {

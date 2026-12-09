@@ -18,7 +18,10 @@ use crate::{
         },
         WorkerRegistry, UNKNOWN_MODEL_ID,
     },
-    observability::metrics::{bool_to_static_str, metrics_labels, MeshMetrics},
+    observability::{
+        metrics::{bool_to_static_str, metrics_labels, MeshMetrics},
+        route_trace,
+    },
     policies::PolicyRegistry,
     protocols::{
         chat::{ChatCompletionRequest, ChatCompletionResponse},
@@ -267,12 +270,17 @@ impl Pipeline {
         payload: &mut GenerationPayload,
         ctx: &ResponseContext,
     ) -> Result<TokenHandle, Response> {
-        let placement = self.plan_for(payload, ctx).await?;
-        let loads = PlanLoads::reserve(&placement, ctx.headers.as_ref());
-        self.engine
-            .dispatch(&placement, loads, payload, DispatchContext::of(ctx))
-            .await
-            .map_err(Response::from)
+        // The selection's cache estimate lives as long as the attempt: the dispatch reads
+        // it for the cached tokens the engine will report (`route_trace::estimate`).
+        let attempt = async {
+            let placement = self.plan_for(payload, ctx).await?;
+            let loads = PlanLoads::reserve(&placement, ctx.headers.as_ref());
+            self.engine
+                .dispatch(&placement, loads, payload, DispatchContext::of(ctx))
+                .await
+                .map_err(Response::from)
+        };
+        route_trace::estimated(attempt).await.0
     }
 
     async fn plan_for(
