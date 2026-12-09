@@ -1704,10 +1704,9 @@ def _count_owned_dcp_prefill_kernel(
     tokens per request), and the round-robin owner is derived from each
     candidate's position in its request, which `topk_indices` holds.
 
-    Each program loads its token's whole top-k row as one tile. Walking a
+    Each program loads its token's whole top-k row as one tile: walking a
     2048-wide row as 16 dependent 128-wide loads left a 16K-token prefill
-    waiting on load latency for most of the pass (339 us on MI355X; the
-    compaction below took 176 us the same way).
+    waiting on load latency for most of this pass and of the compaction below.
     """
     token_id = tl.program_id(0)
     # `-1` marks a CUDAGraph pad token (see token_layout/batch_ids.py): its row
@@ -1814,7 +1813,7 @@ _DCP_SCAN_BLOCK = 16384
 
 
 def triton_filter_and_convert_dcp_index_prefill(
-    dsa_kv_indptr: torch.Tensor,  # int32 [num_tokens + 1] GLOBAL counts
+    num_tokens: int,  # rows of sparse_kv_indptr: the step's query tokens
     batch_id_per_q_token: torch.Tensor,  # int32 [num_tokens]
     topk_indices: torch.Tensor,  # int32 [num_tokens, NUM_TOPK_TOKENS] in-request
     block_table: torch.Tensor,  # int32 [num_req, max_num_blocks_per_req] logical
@@ -1835,13 +1834,15 @@ def triton_filter_and_convert_dcp_index_prefill(
     in-place int32 cumsum, order-preserving compaction, and the same
     layer-scoped buffers are reused (they are sized ``max_num_batched_tokens``,
     which bounds the prefill token count too).
+
+    ``num_tokens`` is ``sparse_kv_indptr``'s row count, not
+    ``batch_id_per_q_token``'s: on a padded step the latter runs to
+    ``running_tokens`` (pad rows -1) past the rows ``topk_indices`` holds.
     """
     assert topk_indices.dtype == torch.int32
     assert topk_indices.shape[1] == NUM_TOPK_TOKENS
     assert 0 <= dcp_rank < dcp_world_size
     assert out is not None, "sparse_kv_indices_buffer (out) is required"
-
-    num_tokens = dsa_kv_indptr.shape[0] - 1
 
     batch_id_per_q_token_c = batch_id_per_q_token.contiguous()
     topk_indices_c = topk_indices.contiguous()
@@ -1853,7 +1854,7 @@ def triton_filter_and_convert_dcp_index_prefill(
 
     counts = owned_counts[:num_tokens]
     metadata_counts = out_kv_indptr[1 : num_tokens + 1]
-    row_block = triton.next_power_of_2(NUM_TOPK_TOKENS)
+    row_block = 1 << (NUM_TOPK_TOKENS - 1).bit_length()
     _count_owned_dcp_prefill_kernel[grid](
         batch_id_per_q_token_c,
         topk_indices_c,

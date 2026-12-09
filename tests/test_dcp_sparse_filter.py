@@ -137,7 +137,7 @@ def _run_prefill(case, interleave=1):
         out_buf.fill_(-7)
         counts_scratch.fill_(-1)
         triton_filter_and_convert_dcp_index_prefill(
-            g["kv_indptr"],
+            n,
             g["batch_id_per_q_token"],
             g["topk"],
             g["block_table"],
@@ -306,7 +306,7 @@ def test_prefill_filter_wide(num_tokens, num_topk, interleave):
         indptr = torch.full((num_tokens + 1,), -7, dtype=torch.int32, device=DEV)
         counts = torch.full((num_tokens,), -7, dtype=torch.int32, device=DEV)
         triton_filter_and_convert_dcp_index_prefill(
-            torch.zeros(num_tokens + 1, dtype=torch.int32, device=DEV),  # unread
+            num_tokens,
             g_bid,
             g_topk,
             g_bt,
