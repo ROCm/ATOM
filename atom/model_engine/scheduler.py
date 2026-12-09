@@ -5216,6 +5216,7 @@ class Scheduler:
 
         watermark = envs.ATOM_OFFLOAD_EARLY_LOAD_KV_WATERMARK
         max_frac = envs.ATOM_OFFLOAD_EARLY_LOAD_MAX_FRAC
+        state_reserve = envs.ATOM_OFFLOAD_EARLY_LOAD_STATE_RESERVE if bm is not None else 0
         chunk = int(self.kv_connector.chunk_size or 0)
         hbs = bm.hash_block_size
         parked = 0
@@ -5228,6 +5229,11 @@ class Scheduler:
                 # The last slot is the head's: Phase 2 parks the head there, so
                 # early loads behind it can never fill every slot first.
                 state.skip(seq.id, "seq_slots")
+                break
+            if state_reserve and self._early_load_state_short(seq, state_reserve):
+                # Leave the last `state_reserve` state slots to admission:
+                # a parked load holds its slot until it prefills.
+                state.skip(seq.id, "state_reserve")
                 break
             hbm_probe, probed_tier_kv, detachable = self._admission_probe(seq)
             if detachable:
@@ -5284,6 +5290,15 @@ class Scheduler:
         if parked:
             logger.debug("[EARLY-LOAD] parked %d tier load(s)", parked)
         return parked
+
+    def _early_load_state_short(self, seq: Sequence, reserve: int) -> bool:
+        """Whether parking `seq` for an early tier load would leave fewer than
+        `reserve` per-request state slots (`ATOM_OFFLOAD_EARLY_LOAD_STATE_RESERVE`)
+        for admission. A request without per-request state takes none."""
+        if not seq.has_per_req_cache:
+            return False
+        bm = self.block_manager
+        return not bm.state.has_free(bm.state_slots_per_req + reserve)
 
     def _prefetch_waiting_lookups(self) -> None:
         """Submit the async tier lookups of the head of `waiting`, once per

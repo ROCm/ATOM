@@ -976,3 +976,37 @@ def test_early_loads_in_flight_do_not_spend_the_lookup_bypass_budget(
     assert sched._can_admit_head_prefill()
     _, scheduled = sched.schedule()
     assert list(scheduled) == [ready.id]
+
+
+def test_state_reserve_leaves_the_last_state_slots_to_admission(monkeypatch, seq_factory):
+    # DFs: an early load never takes the last `reserve` state slots.
+    sched, _, (a,) = _make(monkeypatch, seq_factory)
+    free = {"n": 3}
+    state = SimpleNamespace(has_free=lambda count=1: free["n"] >= count)
+    monkeypatch.setattr(
+        sched, "block_manager", SimpleNamespace(state=state, state_slots_per_req=1)
+    )
+    a.has_per_req_cache = True
+    assert not sched._early_load_state_short(a, 2)
+    free["n"] = 2
+    assert sched._early_load_state_short(a, 2)
+    a.has_per_req_cache = False
+    assert not sched._early_load_state_short(a, 2)
+
+
+def test_a_short_state_reserve_parks_nothing(monkeypatch, seq_factory):
+    sched, _, (a, b) = _make(
+        monkeypatch, seq_factory, n=2, ATOM_OFFLOAD_EARLY_LOAD_STATE_RESERVE="4"
+    )
+    monkeypatch.setattr(sched, "_early_load_state_short", lambda seq, reserve: True)
+    sched.schedule()
+    assert a.status == b.status == SequenceStatus.WAITING
+    assert sched._early_load.skips["state_reserve"] == 1
+
+
+def test_no_state_reserve_by_default(monkeypatch, seq_factory):
+    sched, _, (a,) = _make(monkeypatch, seq_factory)
+    monkeypatch.setattr(sched, "_early_load_state_short", lambda seq, reserve: True)
+    sched.schedule()
+    assert a.status == SequenceStatus.WAITING_FOR_REMOTE_KVS
+    assert sched._early_load.skips["state_reserve"] == 0

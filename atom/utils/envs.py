@@ -1777,6 +1777,13 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # starts go to the workers beside the RPC stream
     # (`OffloadLoadWait._midforward_pass`).
     "ATOM_OFFLOAD_MIDFORWARD_LOAD": lambda: _flag_env("ATOM_OFFLOAD_MIDFORWARD_LOAD"),
+    # Per-request state slots (`BlockManager.state`) an early tier load never
+    # takes: a request parked for its load holds its slot until it prefills,
+    # so without a reserve parked loads can take every slot and leave the
+    # head of `waiting` nothing to admit into (`can_allocate` -1). 0: no reserve.
+    "ATOM_OFFLOAD_EARLY_LOAD_STATE_RESERVE": lambda: int(
+        os.getenv("ATOM_OFFLOAD_EARLY_LOAD_STATE_RESERVE", "0")
+    ),
     # Minimum external-tier hit worth loading, in tokens. None when unset: each
     # tier then uses its own default (`KVConnectorFactory.resolve_min_load_tokens`).
     "OFFLOAD_MIN_LOAD_TOKENS": lambda: _non_negative_or_none(
