@@ -829,7 +829,9 @@ def test_the_worker_stores_a_demotion_under_its_prompts_keys_behind_the_fence(
     engine.token_database = token_database()
     worker = worker_type.__new__(worker_type)
     worker._init_worker_common(
-        SimpleNamespace(kv_transfer_config={"kv_role": "offload"})
+        SimpleNamespace(
+            kv_transfer_config={"kv_role": "offload"}, kv_progress_doorbell_addr=None
+        )
     )
     worker.chunk_size, worker._engine, worker._rank = BLOCK, engine, 0
     worker._early_release = True  # as either worker runs
@@ -1935,7 +1937,10 @@ def test_under_pp_each_stage_stores_a_demotion_under_its_own_worker_id(
             )
             worker = M3OffloadConnector.__new__(M3OffloadConnector)
             worker._init_worker_common(
-                SimpleNamespace(kv_transfer_config={"kv_role": "offload"})
+                SimpleNamespace(
+                    kv_transfer_config={"kv_role": "offload"},
+                    kv_progress_doorbell_addr=None,
+                )
             )
             worker.chunk_size, worker._engine, worker._rank = BLOCK, engine, rank
             worker._early_release = True

@@ -29,6 +29,7 @@ from atom.kv_transfer.offload.hybrid.m3.connector import (
     M3OffloadConnector,
     M3OffloadScheduler,
 )
+from atom.kv_transfer.offload.lookup_client import as_lookup_client
 from atom.kv_transfer.offload.metadata import (
     LMCacheReqMeta,
     PrehashedSave,
@@ -105,9 +106,10 @@ def _scheduler(monkeypatch, *, enabled=True, hit=0):
         kv_cache_block_size=4,
         decode_context_parallel_size=1,
         tensor_parallel_size=4,
+        offload_min_load_tokens=offcfg.DEFAULT_MIN_LOAD_TOKENS,
     )
     scheduler = M3OffloadScheduler(config)
-    scheduler._lookup_client = _LookupClient(hit)
+    scheduler._lookup_client = as_lookup_client(_LookupClient(hit))
     scheduler._init_prehashed_save()
     return scheduler
 
@@ -269,7 +271,9 @@ def _engine(capacity=1 << 30, fail=False):
 def _worker(engine):
     worker = M3OffloadConnector.__new__(M3OffloadConnector)
     worker._init_worker_common(
-        SimpleNamespace(kv_transfer_config={"kv_role": "offload"})
+        SimpleNamespace(
+            kv_transfer_config={"kv_role": "offload"}, kv_progress_doorbell_addr=None
+        )
     )
     worker.chunk_size = CHUNK
     worker._engine = engine
