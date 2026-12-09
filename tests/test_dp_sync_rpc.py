@@ -411,6 +411,7 @@ def test_a_lock_wait_that_used_up_the_timeout_sends_nothing(monkeypatch):
     mgr = CoreManager.__new__(CoreManager)
     mgr.label = "mgr"
     mgr._weight_sync_context = SimpleNamespace(active=False)
+    mgr._drain_lock = threading.Lock()
     mgr._dp_sync_lock = threading.Lock()
     sent = []
     mgr._broadcast_and_wait = lambda *a, **k: sent.append(a)
