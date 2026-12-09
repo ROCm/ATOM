@@ -2241,8 +2241,23 @@ class Scheduler:
         )
 
     def has_running_decode(self) -> bool:
-        """Whether `running` holds anything besides partial prefills."""
-        return len(self.running) > self._partial_prefill_count
+        """Whether `running` holds anything a step would decode: not a partial
+        prefill, and not, under deferred output, a request held for its
+        in-flight tokens (`_inflight_token_block`). A held request is never a
+        decode candidate (`_decode_candidates`), so it gets no decode page
+        reservation and no ITL to protect; on a P/D producer every request
+        whose final chunk just ran is held for its T0 (`max_tokens` 1,
+        `_cap_handoff_output`). Counted as decodes they would keep the step
+        hooks' pre-schedule tier loads from starting, and every DP rank's
+        hooks from waiting for a load (`dp_group_decoding`), on almost every
+        step of a producer.
+        Under PP the set is the head's in-flight batch, which decodes again:
+        left counted. The same count as the prefill delayer's decode load.
+        """
+        n = len(self.running) - self._partial_prefill_count
+        if self.is_deferred_out:
+            n -= len(self._inflight_token_block)
+        return n > 0
 
     def has_forward_work(self) -> bool:
         """Whether a scheduling pass on this rank may produce a batch now.

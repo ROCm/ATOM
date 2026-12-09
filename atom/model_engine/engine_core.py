@@ -133,15 +133,29 @@ def publish_idle_state_work(scheduler) -> None:
     scheduler._publish_state_stores()
 
 
-def flush_owed_output(core) -> bool:
+def flush_owed_output(core, *, wait: bool | None = None) -> bool:
     """A step with nothing to forward while output is still owed
     (`Scheduler.owes_output`: a request held for its in-flight tokens): take
     the last step's deferred output from the runner and land it, so the held
     requests finish (or, on a P/D producer, hand off) now. Local RPC, no
-    collective; under DP the dummy that follows finds nothing owed. Whether
-    it flushed."""
+    collective; under DP the dummy that follows finds nothing owed.
+
+    `wait`: whether to wait for the last forward when its output has not
+    reached the host yet. By default not where a forward follows every step
+    that forwards nothing (`idle_step_runs_dummy`, the DP group's dummy):
+    waiting there would stall this rank's next launch, and with it every
+    peer at that dummy's collectives, for the rest of the last forward
+    (`ModelRunner.deferred_output_ready`). The dummy lands the output
+    itself, behind its own launch (`DPEngineCoreProc._execute_dummy_batch`).
+    Whether output was owed: landed now, or left to that dummy."""
     if not core.scheduler.owes_output():
         return False
+    if wait is None:
+        wait = not core.idle_step_runs_dummy
+    if not wait and not core.runner_mgr.call_func(
+        "deferred_output_ready", wait_out=True
+    ):
+        return True
     fwd_out = core.runner_mgr.call_func("flush_deferred_output", wait_out=True)
     core._postprocess((), fwd_out, None)
     return True
@@ -163,6 +177,10 @@ class EngineCore:
     # loop does not (the P/D and PP cores) gets none, nor the KV progress
     # doorbell only a hook consumes.
     runs_step_hooks = True
+    # Whether the busy loop runs a forward after every step that forwards
+    # nothing (DP: the group's dummy), which lands any output still owed
+    # (`flush_owed_output`).
+    idle_step_runs_dummy = False
     # The KV progress doorbell's channel this engine serves its workers
     # (`progress_doorbell.serve`), closed by `exit`; None: it serves none.
     kv_progress_doorbell: progress_doorbell.DoorbellChannel | None = None
@@ -601,7 +619,7 @@ class EngineCore:
         """
         scheduler = self.scheduler
         if scheduler.can_recompute_prompts:
-            flush_owed_output(self)
+            flush_owed_output(self, wait=True)
         if self.has_pending_kv_work():
             logger.info(
                 f"{self.label}: waiting up to "
@@ -1265,6 +1283,9 @@ class EngineCore:
 
 
 class DPEngineCoreProc(EngineCore):
+    # `busy_loop` pairs every step that forwards nothing with a dummy.
+    idle_step_runs_dummy = True
+
     def __init__(self, config: Config, input_address: str, output_address: str):
         # self.dp_group = config.parallel_config.dp_group
         self.dp_rank = config.parallel_config.data_parallel_rank

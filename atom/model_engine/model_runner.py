@@ -4601,6 +4601,15 @@ class ModelRunner:
             logprobs=logprobs_map,
         )
 
+    def deferred_output_ready(self) -> bool:
+        """Whether `flush_deferred_output` would return without waiting on
+        the GPU: nothing is owed, or the owed ids' device-to-host copy has
+        completed (its event, queried, not waited on)."""
+        processor = self.tokenID_processor
+        if not processor.owes_prev_output():
+            return True
+        return bool(processor.token_ids_cpu[0][1].query())
+
     @torch.inference_mode()
     def flush_deferred_output(self) -> ScheduledBatchOutput:
         """A step that forwards nothing: the previous step's deferred output,

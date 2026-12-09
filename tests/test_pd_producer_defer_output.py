@@ -1366,3 +1366,211 @@ def test_held_status_does_not_leak_into_running(seq_factory):
     sched = _sched()
     seq = _prefill(sched, seq_factory)
     assert seq.status == SequenceStatus.RUNNING
+
+
+# ── A held request is no running decode (load wait, pre-phase, DP vote) ─────
+
+
+def _held_and_waiting(seq_factory, decoding=False):
+    """A deferred producer with one handoff request held for its T0 (its
+    `max_tokens` capped to 1 on admission) and the next one waiting. With
+    `decoding`, also a request without handoff that decodes on (returned
+    in place of the waiting one)."""
+    sched = _producer_sched()
+    held = _prefill(
+        sched, seq_factory, max_tokens=8, kv_transfer_params={"do_remote_decode": True}
+    )
+    assert held.max_tokens == 1 and held.id in sched._inflight_token_block
+    assert held in sched.running and not held.is_partial_prefill
+    if decoding:
+        seq = _prefill(sched, seq_factory, max_tokens=4)
+        # Its first token lands (budget 4: it decodes on); `held` stays held.
+        sched.postprocess((), _out([(seq.id, (7,))]), batch=None)
+        assert seq.id not in sched._inflight_token_block
+        assert held.id in sched._inflight_token_block
+        return sched, held, seq
+    waiting = seq_factory(
+        list(range(30, 36)), sampling_params=SamplingParams(max_tokens=8)
+    )
+    waiting.kv_transfer_params = {"do_remote_decode": True}
+    sched.add(waiting)
+    return sched, held, waiting
+
+
+def test_a_held_request_is_no_running_decode(seq_factory):
+    sched, held, _ = _held_and_waiting(seq_factory)
+    assert sched.is_deferred_out and sched._partial_prefill_count == 0
+    assert not sched.has_running_decode()
+    # Not a decode candidate either: the same rule `_schedule()` applies.
+    assert held not in list(sched._decode_candidates())
+
+
+def test_a_held_request_does_not_stop_the_pre_phase(seq_factory):
+    """The pre-schedule tier-load pass runs with only holds running, and
+    reaches the early-load walk for the waiting request (lookup answered)."""
+    from atom.kv_transfer.offload import load_wait
+
+    sched, _, waiting = _held_and_waiting(seq_factory)
+    with (
+        mock.patch.object(sched, "_prefetch_waiting_lookups") as prefetch,
+        mock.patch.object(sched, "_early_load_tier_prefixes", return_value=[]) as early,
+    ):
+        assert load_wait.prestart_tier_loads(sched) == []
+    prefetch.assert_called_once_with()
+    early.assert_called_once_with()
+    assert waiting in sched.waiting
+
+
+def test_a_real_decode_next_to_a_hold_is_a_running_decode(seq_factory):
+    from atom.kv_transfer.offload import load_wait
+
+    sched, _, decoding = _held_and_waiting(seq_factory, decoding=True)
+    sched.add(
+        seq_factory(list(range(30, 36)), sampling_params=SamplingParams(max_tokens=8))
+    )
+    assert decoding in list(sched._decode_candidates())
+    assert sched.has_running_decode()
+    with mock.patch.object(sched, "_early_load_tier_prefixes") as early:
+        assert load_wait.prestart_tier_loads(sched) == []
+    early.assert_not_called()
+
+
+def test_a_partial_prefill_and_a_hold_are_no_running_decode(seq_factory):
+    sched, _, _ = _held_and_waiting(seq_factory)
+    sched.running.append(SimpleNamespace(is_partial_prefill=True, id=-1))
+    sched._partial_prefill_count += 1
+    assert not sched.has_running_decode()
+    sched.running.append(SimpleNamespace(is_partial_prefill=False, id=-2))
+    assert sched.has_running_decode()
+
+
+def test_under_pp_the_in_flight_batch_still_counts_as_decoding():
+    """PP marks the head's in-flight decodes in the same set; they decode
+    again once released, so they stay counted (no deferred output)."""
+    sched = object.__new__(Scheduler)
+    sched.is_deferred_out = False
+    sched.running = [SimpleNamespace(is_partial_prefill=False, id=1)]
+    sched._partial_prefill_count = 0
+    sched._inflight_token_block = {1}
+    assert sched.has_running_decode()
+
+
+def test_holds_only_leave_the_dp_group_not_decoding(
+    engine_mod, seq_factory, monkeypatch
+):
+    """`_sync_dp_state` sends this rank's `has_running_decode`: with only
+    holds running, the group is not decoding, so the load wait keeps its
+    budget (`LoadWaitState.budget_s`)."""
+    sched, _, _ = _held_and_waiting(seq_factory)
+    p = engine_mod.DPEngineCoreProc.__new__(engine_mod.DPEngineCoreProc)
+    p.label = "dp0"
+    p._shutting_down = False
+    p.dp_group = object()
+    p.scheduler = sched
+    sent = []
+
+    def all_reduce(tensor, op=None, group=None):
+        sent.append(tensor.tolist())
+
+    monkeypatch.setattr(torch.distributed, "all_reduce", all_reduce)
+    p._sync_dp_state(True, False, False)
+    assert sent[-1][4] == 0 and p.dp_group_decoding is False
+    # A real decode on this rank is sent as one.
+    p.scheduler, _, _ = _held_and_waiting(seq_factory, decoding=True)
+    p._sync_dp_state(True, False, False)
+    assert sent[-1][4] == 1 and p.dp_group_decoding is True
+
+
+# ── The idle flush does not wait on the GPU ahead of a DP dummy ─────────────
+
+
+def _flush_core(engine_mod, cls, ready, owed=True):
+    core = object.__new__(cls)
+    core.scheduler = SimpleNamespace(owes_output=lambda: owed)
+    calls = []
+    out = object()
+
+    def call_func(name, *args, **kwargs):
+        calls.append(name)
+        if name == "deferred_output_ready":
+            return ready
+        return out
+
+    core.runner_mgr = SimpleNamespace(call_func=call_func)
+    core._postprocess = mock.Mock()
+    return core, calls, out
+
+
+@pytest.mark.parametrize("ready", [False, True])
+def test_a_dp_idle_flush_takes_only_landed_output(engine_mod, ready):
+    core, calls, out = _flush_core(engine_mod, engine_mod.DPEngineCoreProc, ready)
+    assert engine_mod.flush_owed_output(core) is True
+    if ready:
+        assert calls == ["deferred_output_ready", "flush_deferred_output"]
+        core._postprocess.assert_called_once_with((), out, None)
+    else:
+        # Left owed: the dummy that follows lands it behind its own launch.
+        assert calls == ["deferred_output_ready"]
+        core._postprocess.assert_not_called()
+
+
+@pytest.mark.parametrize("ready", [False, True])
+def test_without_dp_and_when_asked_the_flush_waits(engine_mod, ready):
+    core, calls, _ = _flush_core(engine_mod, engine_mod.EngineCore, ready)
+    assert engine_mod.flush_owed_output(core) is True
+    assert calls == ["flush_deferred_output"]
+    core, calls, _ = _flush_core(engine_mod, engine_mod.DPEngineCoreProc, ready)
+    assert engine_mod.flush_owed_output(core, wait=True) is True
+    assert calls == ["flush_deferred_output"]
+
+
+def test_nothing_owed_asks_the_runner_nothing(engine_mod):
+    core, calls, _ = _flush_core(
+        engine_mod, engine_mod.DPEngineCoreProc, ready=False, owed=False
+    )
+    assert engine_mod.flush_owed_output(core) is False
+    assert calls == []
+
+
+def test_a_dp_step_with_only_holds_does_not_wait_before_its_dummy(engine_mod):
+    """The empty-batch site: owed output not yet on the host is left to the
+    dummy forward; the step neither flushes nor sleeps on KV progress."""
+    core = object.__new__(engine_mod.DPEngineCoreProc)
+    core.kv_transfer_enabled = True
+    core._wake_event = mock.Mock()
+    core.step_hooks = []
+    core.label = "dp0"
+    batch = SimpleNamespace(req_ids=[], connector_meta_output=None)
+    core.scheduler = SimpleNamespace(
+        schedule=lambda: (batch, {}),
+        take_rejected=list,
+        owes_output=lambda: True,
+        prefill_delayer=None,
+    )
+    calls = []
+    core.runner_mgr = SimpleNamespace(
+        call_func=lambda name, *a, **k: calls.append(name) or False
+    )
+    core._poll_kv_transfer_progress = lambda: False
+    core._wait_for_kv_progress = mock.Mock()
+    core._postprocess = mock.Mock()
+    assert core._process_engine_step_inner() is False
+    assert calls == ["deferred_output_ready"]
+    core._wait_for_kv_progress.assert_not_called()
+    core._postprocess.assert_not_called()
+
+
+def test_deferred_output_ready_queries_the_copy_event(runner_mod, processor):
+    runner = object.__new__(runner_mod.ModelRunner)
+    runner.tokenID_processor = processor
+    assert runner.deferred_output_ready() is True  # nothing owed
+    processor.prepare_sampled_ids(
+        _batch([10]), _FakeGpuTensor(torch.tensor([5], dtype=torch.int32)), mock.Mock()
+    )
+    event = processor.token_ids_cpu[0][1]
+    event.query = mock.Mock(return_value=False)
+    event.synchronize = mock.Mock(side_effect=AssertionError("waited"))
+    assert runner.deferred_output_ready() is False
+    event.query.return_value = True
+    assert runner.deferred_output_ready() is True
+    event.synchronize.assert_not_called()
