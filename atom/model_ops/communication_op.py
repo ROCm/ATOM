@@ -103,17 +103,24 @@ def tensor_model_parallel_fused_allreduce_rmsnorm_quant(
     emit_bf16: bool = False,
     transpose_scale: bool = False,
     gemma_norm: bool = False,
+    quant_dtype: torch.dtype | None = None,
 ):
     """aiter's fused TP all_reduce + residual add + RMSNorm + quant, ``(out,
     residual_out, scale)``, plus the bf16 normed activation if ``emit_bf16``.
-    ``transpose_scale`` lays a per-group scale out column-major. Routed like
-    ``tensor_model_parallel_fused_allreduce_rmsnorm`` for the FP8 quants a
-    split step runs unfused, ``"per_token"`` and ``"per_group"``; any other
-    ``quant_type`` keeps the fused kernel."""
+    ``transpose_scale`` lays a per-group scale out column-major.
+    ``quant_dtype`` is aiter's element type of the quant: ``None`` keeps what
+    ``quant_type`` alone means there (FP8, or FP4 for ``"per_1x32"``), and
+    ``torch.float8_e4m3fn`` with ``"per_1x32"`` is MXFP8; it is passed on only
+    when set, so an aiter without the argument still takes the other quants.
+    Routed like ``tensor_model_parallel_fused_allreduce_rmsnorm`` for the FP8
+    quants a split step runs unfused, ``"per_token"`` and ``"per_group"`` with
+    no ``quant_dtype``; anything else keeps the fused kernel."""
     from aiter.dist.parallel_state import get_tp_group
 
-    if quant_type in ("per_token", "per_group") and _tbo_aware_tp_reduce(
-        get_tp_group().world_size
+    if (
+        quant_dtype is None
+        and quant_type in ("per_token", "per_group")
+        and _tbo_aware_tp_reduce(get_tp_group().world_size)
     ):
         _register_tbo_ops()
         out, residual_out, scale, bf16 = (
@@ -136,6 +143,7 @@ def tensor_model_parallel_fused_allreduce_rmsnorm_quant(
         tensor_model_parallel_fused_allreduce_rmsnorm_quant as fused,
     )
 
+    dtype_kw = {} if quant_dtype is None else {"quant_dtype": quant_dtype}
     return fused(
         x,
         residual,
@@ -146,6 +154,7 @@ def tensor_model_parallel_fused_allreduce_rmsnorm_quant(
         emit_bf16=emit_bf16,
         transpose_scale=transpose_scale,
         gemma_norm=gemma_norm,
+        **dtype_kw,
     )
 
 

@@ -61,7 +61,7 @@ impl RouterFactory {
         let main = &ctx.router_config.policy;
         let mode = &ctx.router_config.mode;
         let policies = &ctx.policy_registry;
-        policies.set_prefill_policy(policies.create_policy(mode.get_prefill_policy(main)));
+        policies.set_prefill_policy(policies.create_prefill_policy(mode.get_prefill_policy(main)));
         policies.set_decode_policy(policies.create_policy(mode.get_decode_policy(main)));
         // Only the HTTP PD router sends to encode workers, those registered later
         // through the worker API included.
@@ -77,7 +77,7 @@ impl RouterFactory {
         policies.init_pd_cache_aware_policies(&ctx.worker_registry);
     }
 
-    /// Create a PD router with injected policy
+    /// Create a PD router once its pool policies are set and seeded
     pub async fn create_pd_router(ctx: &Arc<AppContext>) -> Result<Box<dyn RouterTrait>, String> {
         Self::install_pd_policies(ctx);
         let router = PDRouter::new(ctx).await?;
@@ -85,7 +85,7 @@ impl RouterFactory {
         Ok(Box::new(router))
     }
 
-    /// Create a gRPC router with injected policy
+    /// Create a gRPC router
     pub async fn create_grpc_router(ctx: &Arc<AppContext>) -> Result<Box<dyn RouterTrait>, String> {
         let router = GrpcRouter::new(ctx).await?;
 

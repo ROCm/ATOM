@@ -239,6 +239,13 @@ one that sends to them:
 Startup waits for encode workers like prefill and decode, and `/workers`
 counts them as `encode_count`.
 
+For an image chat request, prefill waits at most `--encode-timeout-secs`
+(default 30) for an encode worker, then encodes the media itself.
+
+Start each prefill ATOM server with `--accept-ec-transfer-params`. Without it,
+prefill drops the encode worker's `ec_transfer_params` and runs its own vision
+tower, so every request is encoded twice and E/P/D serves like PD.
+
 With `--backend atom`, `--atom-pd-concurrent` (default off) sends a relay-mode
 `/v1/chat/completions` request to decode while prefill runs, as a two-line body
 on `/v1/pd/late_kv/chat/completions`: the request, then prefill's
@@ -269,6 +276,30 @@ USE_ATOMESH_ENTRYPOINTS=1 python -m atom.entrypoints.openai_server mesh-only \
 
 Supported reasoning parsers: `deepseek-r1`, `qwen3`, `qwen3-thinking`, `kimi`, `glm45`, `glm47`, `step3`, `minimax`.  
 Supported tool parsers: `json`, `python`, `xml`.
+
+#### ATOM gRPC workers
+
+An ATOM instance started with `--grpc-port` serves its own gRPC service,
+`atom.grpc.v1.AtomEngine` (`atom/entrypoints/grpc/atom_grpc.proto`). atomesh detects it
+without a runtime flag (probing SGLang, then vLLM, then ATOM) and reads its model,
+tokenizer path, chat template, default template kwargs and reasoning markers from
+GetModelInfo; with `--dp-aware`, its DP size from GetServerInfo.
+
+```bash
+python -m atom.entrypoints.openai_server --model <model> --server-port 8000 --grpc-port 31001
+./target/release/atomesh launch --worker-urls grpc://worker1:31001
+```
+
+atomesh renders and tokenizes each chat and sends ATOM token ids, the stop strings as
+token ids and the chat's structured-output fields; ATOM P/D pairs keep ATOM's relay or
+chunked KV transfer. Image, video, audio and embedding input is refused for ATOM
+workers, as is `/v1/responses`. Each request is one Generate call; with
+`--atom-grpc-session`, the requests to an instance share one Session stream instead,
+one message per engine step; one sampling `n` above 1 keeps its Generate call, which ATOM
+serves and its Session refuses. Over a Session, atomesh also hashes each prompt's prefix
+block chain for an instance that asks for it: one started with
+`ATOM_GRPC_ROUTER_PREFIX_HASH=1`, which is off by default and for an instance whose gRPC
+port only atomesh can reach (see `docs/environment_variables.md`).
 
 ## Architecture
 

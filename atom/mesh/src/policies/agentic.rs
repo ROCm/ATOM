@@ -26,9 +26,6 @@ const DEVICE_ONLY: TierWeights = TierWeights {
     stored: 0.0,
 };
 
-/// Text bytes standing in for one token when a request's tokens are unknown.
-const TEXT_BYTES_PER_TOKEN: usize = 4;
-
 /// The agentic cost's weight:
 ///
 /// ```text
@@ -47,7 +44,7 @@ pub struct AgenticCost {
 impl Default for AgenticCost {
     fn default() -> Self {
         Self {
-            request_token_equivalent: 512,
+            request_token_equivalent: super::DEFAULT_REQUEST_TOKEN_EQUIVALENT,
         }
     }
 }
@@ -67,6 +64,18 @@ pub struct Candidate {
     pub inflight_requests: usize,
 }
 
+impl Candidate {
+    /// `worker`'s in-flight prefill tokens and requests, at `worker_index`.
+    pub fn of(worker_index: usize, worker: &dyn Worker, cached_tokens: Option<usize>) -> Self {
+        Self {
+            worker_index,
+            cached_tokens,
+            inflight_prefill_tokens: worker.prefill_tokens(),
+            inflight_requests: worker.load(),
+        }
+    }
+}
+
 /// A candidate's cost and the prefill charge to report on placement.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Selection {
@@ -78,15 +87,21 @@ pub struct Selection {
 }
 
 impl AgenticCost {
+    /// The cost's in-flight term: `inflight_prefill_tokens +
+    /// request_token_equivalent * inflight_requests`. `dp_sticky` places
+    /// prefill sessions by it too.
+    pub fn inflight_load(&self, candidate: &Candidate) -> u128 {
+        candidate.inflight_prefill_tokens as u128
+            + u128::from(self.request_token_equivalent) * candidate.inflight_requests as u128
+    }
+
     /// Score one candidate.
     pub fn score(&self, prompt_tokens: usize, candidate: &Candidate) -> Selection {
         let uncached_tokens = prompt_tokens.saturating_sub(candidate.cached_tokens.unwrap_or(0));
         Selection {
             worker_index: candidate.worker_index,
             uncached_tokens,
-            cost: candidate.inflight_prefill_tokens as u128
-                + uncached_tokens as u128
-                + u128::from(self.request_token_equivalent) * candidate.inflight_requests as u128,
+            cost: self.inflight_load(candidate) + uncached_tokens as u128,
         }
     }
 
@@ -216,7 +231,7 @@ impl Default for AgenticPolicy {
 
 /// Tokens estimated for the first `bytes` bytes of a request's text.
 fn estimated_tokens(bytes: usize) -> usize {
-    bytes.div_ceil(TEXT_BYTES_PER_TOKEN)
+    bytes.div_ceil(super::TEXT_BYTES_PER_TOKEN)
 }
 
 /// Each worker's hit in `tree`: the healthy candidate holding the longest text match
@@ -292,11 +307,12 @@ impl LoadBalancingPolicy for AgenticPolicy {
 
         let candidates: Vec<Candidate> = healthy
             .iter()
-            .map(|&idx| Candidate {
-                worker_index: idx,
-                cached_tokens: hits[idx].map(|cached| cached.min(prompt_tokens)),
-                inflight_prefill_tokens: workers[idx].prefill_tokens(),
-                inflight_requests: workers[idx].load(),
+            .map(|&idx| {
+                Candidate::of(
+                    idx,
+                    workers[idx].as_ref(),
+                    hits[idx].map(|cached| cached.min(prompt_tokens)),
+                )
             })
             .collect();
         let Some(selection) = self.cost.select_worker(prompt_tokens, &candidates) else {

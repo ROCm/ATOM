@@ -341,7 +341,7 @@ impl PrefixMatchProvider for KvEventMonitor {
             Some(_) => {}
         }
         let partition = subscribed.unwrap_or_else(|| {
-            let pool = worker.worker_type().as_metric_label();
+            let pool = worker.worker_type().as_str();
             self.partition(worker.model_id(), pool, PREDICTED_BLOCK_SIZE)
         });
         // Under the entry's lock, so that concurrent routings make one predictor, and a
@@ -426,7 +426,7 @@ fn predict(predictor: &Predictor, tokens: &[u32], worker: &dyn Worker) {
     if predictor.record(tokens) {
         return;
     }
-    let pool = worker.worker_type().as_metric_label();
+    let pool = worker.worker_type().as_str();
     metrics::counter!(
         names::KV_EVENTS_DROPPED_PREDICTIONS_TOTAL,
         "model" => worker.model_id().to_string(),

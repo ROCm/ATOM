@@ -55,6 +55,8 @@ from atom.mono.device.ops import (
     CM_NT,
     bf16_pair,
     bf16_round,
+    bf_hi,
+    bf_lo,
     butterfly,
     exp_f32,
     fp8_pack4,
@@ -89,6 +91,9 @@ FP4_PAGE = 64  # rows a 64-row group of the FP4_MFMA plane
 FP4_GROUP_BYTES = FP4_PAGE * ip.DIM // 2
 FP4_GROUP_SCALES = FP4_PAGE * ip.DIM // 32
 CP_SLICES = 8  # the most slices a compress plan row (``CompressBuild.parts``)
+# a hosted projection's (``project``'s ``hosts``) first span of units, on CTAs
+# 0 .. HOST_SPAN; the second on CTAs hosts .. hosts + HOST_SPAN
+HOST_SPAN = 64
 
 ABI = KernelAbi(
     (
@@ -238,6 +243,14 @@ def _f32x2(ptr, i):
     return [v[0], v[1]]
 
 
+def _bf16x2(ptr, i):
+    """bf16 elements i, i + 1 (i even) of the buffer at ``ptr`` as f32, one
+    word (bf16 -> f32 is exact): the model's own norm weights, read in place
+    like K1's ``qn_w`` / ``kvn_w``, so a weight reload reaches the kernel."""
+    w = fx.Int32(bo.buffer_load(rsrc(ptr), i // 2, vec_width=1, dtype=T.i32))
+    return [bf_lo(w), bf_hi(w)]
+
+
 def _rope_at(a, comp, rp):
     """cos, sin (bf16 tables, as f32) of RoPE pair ``rp`` at position ``comp``."""
     at = comp * (ROPE // 2) + rp
@@ -251,16 +264,29 @@ def _state_row(a, slot, pos, ring):
 
 
 @traced
-def project(c):
+def project(c, when=None):
     """CTA (row group, quarter) < ``proj_ctas``: its partial of every row
-    (module docstring, 1.), then its CPF flag."""
+    (module docstring, 1.), then its CPF flag. ``c["hosts"]`` (the layer
+    kernel's split projection, ``layer.split_projection``): unit u on CTA u
+    below HOST_SPAN, else on CTA hosts + u - HOST_SPAN. ``when``: this call's
+    CTAs (the split's two calls, ``attn_pre.run_attn_pre``)."""
     enter_stage("cp.project")
     p, t, tid = c["key"], c["t"], c["tid"]
     lane, wave = c["lane"], c["wave"]
     # read outside the traced region (a ``c`` method call in it makes the
     # context the region's state)
     x_wait, x_cm = c.get("x_wait"), c.get("x_cm", 0)
-    if t < p.proj_ctas:
+    hosts = c.get("hosts")
+    if const_expr(hosts is not None):
+        assert p.proj_ctas == 2 * HOST_SPAN
+        assert HOST_SPAN <= hosts <= BLOCKS - HOST_SPAN
+        run = (t < HOST_SPAN) | ((t >= hosts) & (t < hosts + HOST_SPAN))
+        t = (t < HOST_SPAN).select(t, t - (hosts - HOST_SPAN))
+    else:
+        run = t < p.proj_ctas
+    if const_expr(when is not None):
+        run = run & when
+    if run:
         g, q = t // p.quarters, t % p.quarters
         k0 = (q * WAVES + wave) * (p.wsteps * KSTEP) + 8 * (lane // 16)
         wrow = g * RG + lane % 16
@@ -386,7 +412,7 @@ def pool(c, i, h):
         ci = pos // p.ratio
         comp = ci * p.ratio
         block = _word(a["tables"], bid * a["table_stride"] + ci // a["per_page"])
-        nw = _f32x2(a["norm_w"], 2 * tt)
+        nw = _bf16x2(a["norm_w"], 2 * tt)
         cs, sn = _rope_at(a, comp, fx.max(tt - NOPE_PAIRS, fx.Int32(0)))
         rings = []
         for k in range_constexpr(p.ratio):
@@ -603,7 +629,7 @@ def _key_out(c, i, comp, flat):
         rsrc(a["keys"]),
         i * (ip.DIM // 2) + lane,
     )
-    w = _f32x2(a["k_norm_w"], 2 * lane)
+    w = _bf16x2(a["k_norm_w"], 2 * lane)
     ss = butterfly(k[0] * k[0] + k[1] * k[1], (1, 2, 4, 8, 16, 32))
     rstd = hw_rsq(ss * fx.Float32(1.0 / ip.DIM) + fx.Float32(p.k_eps))
     kn = [bf16_round((k[j] * rstd) * w[j]) for j in range(2)]

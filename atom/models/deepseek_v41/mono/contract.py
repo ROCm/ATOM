@@ -51,6 +51,7 @@ from atom.models.deepseek_v41.mono.kernels import draft_head as dh
 from atom.models.deepseek_v41.mono.kernels import engram as eg
 from atom.models.deepseek_v41.mono.kernels import layer as kl
 from atom.models.deepseek_v41.mono.kernels import layer_post as k2
+from atom.models.deepseek_v41.mono.kernels import layer_run as lr
 from atom.models.deepseek_v41.mono.kernels import mla_rowgroup_stage
 from atom.models.deepseek_v41.mono.kernels.dims import Dims
 from atom.models.deepseek_v41.mono.kernels.index_query import iq_in_place
@@ -121,7 +122,11 @@ def k1_regions(key: k1.AttnPreBuild) -> list[RegionDecl]:
 
 
 def indexer_regions(
-    bound_max: int, tok_par: bool, split: bool = False, prefilter: bool = False
+    bound_max: int,
+    tok_par: bool,
+    split: bool = False,
+    prefilter: bool = False,
+    plain: bool = False,
 ) -> list[RegionDecl]:
     """The indexer's: the scores, then per kind (sel, blk; ``prefilter``: bsel)
     a stage a tree level, each level but the last putting its lists for the
@@ -135,7 +140,8 @@ def indexer_regions(
     token-parallel launch a row's owner puts its flags on every rank, ICRDY too
     (also awaited by ``k2a.icwait``). ``split``: a split row's final list puts
     its answer's flag on every rank (IXRDY, awaited by ``k2a.imerge``), which
-    then puts IRDY."""
+    then puts IRDY. ``plain``: a level's lists plain words, a flag a list its
+    hand-off (``index_score.plain_lists``)."""
 
     def finals(kind):
         return tuple(
@@ -168,19 +174,28 @@ def indexer_regions(
         if kind == "bsel" and not prefilter:
             continue
         regions += [
-            RegionDecl(f"i{kind}{lv}", S, f"k2a.i{kind}{lv}")
+            RegionDecl(
+                f"i{kind}{lv}f" if plain else f"i{kind}{lv}", S, f"k2a.i{kind}{lv}"
+            )
             for lv in range(ip.region_levels(kind, bound_max))
         ]
     return regions
 
 
-def k2a_regions(key: k2a.AttnPostBuild, shard: bool = False) -> list[RegionDecl]:
+def k2a_regions(
+    key: k2a.AttnPostBuild, shard: bool = False, plain: bool = False
+) -> list[RegionDecl]:
     """K2a's: (a selecting layer) the indexer, then attn_score and irq (or
     ``attn_mla_rowgroup``'s units), wo_a, wo_b (pushing the all-reduce's partials),
-    slice, gate, norm; ``shard``: its seam column-sharded (``seam_regions``)."""
+    slice, gate, norm; ``shard``: its seam column-sharded (``seam_regions``);
+    ``plain``: ``indexer_regions``'."""
     regions = (
         indexer_regions(
-            key.index_bound_max, key.tok_par, key.index_split, key.index_prefilter
+            key.index_bound_max,
+            key.tok_par,
+            key.index_split,
+            key.index_prefilter,
+            plain,
         )
         if key.index_bound_max
         else []
@@ -261,13 +276,13 @@ def k2b_regions(key: MoeBuild) -> list[RegionDecl]:
     return [*front, *handoff, RegionDecl("ffn", P, "k2b.down")]
 
 
-def k2_regions(key: k2.LayerPostBuild) -> list[RegionDecl]:
+def k2_regions(key: k2.LayerPostBuild, plain: bool = False) -> list[RegionDecl]:
     """K2a's and K2b's in one launch, and K2b's wait for a token's normed row.
     ``experts_mega``: K2a and the gates alone, the MoE after the launch reading
-    ``normed`` past it (no row flag)."""
+    ``normed`` past it (no row flag). ``plain``: ``indexer_regions``'."""
     key_a, key_b = key.halves()
     if key.experts_mega:
-        return k2a_regions(key_a, key.shard)
+        return k2a_regions(key_a, key.shard, plain)
     if key.tok_par:
         # a token's flag here from its owner's norm or the row's gather;
         # the owner pushes its row to every other rank's XG
@@ -286,7 +301,7 @@ def k2_regions(key: k2.LayerPostBuild) -> list[RegionDecl]:
             RegionDecl("fgdone", S, "k2a.gate"),
             RegionDecl("cg", P, "k2b.reduce"),
         ]
-    return [*k2a_regions(key_a, key.shard), *k2b_regions(key_b), *gathered]
+    return [*k2a_regions(key_a, key.shard, plain), *k2b_regions(key_b), *gathered]
 
 
 def compress_regions() -> list[RegionDecl]:
@@ -341,7 +356,7 @@ def layer_regions(key: kl.LayerBuild, both: set[str]) -> list[RegionDecl]:
     pre = [d for d in k1_regions(key.pre) if not (in_place and d.name == "iq")]
     regions = [
         *own(pre, "k1"),
-        *own(k2_regions(key.post), "k2"),
+        *own(k2_regions(key.post, kl.plain_lists(key)), "k2"),
         RegionDecl("sdone", S, "k1.slice"),
         RegionDecl("gdone", S, "k1.gate"),
         # a token-parallel launch's other ranks' rows past K1's gather
@@ -384,11 +399,27 @@ def check_layer(key: kl.LayerBuild) -> None:
     check(record, layer_regions(key, both), require_epoch=True)
 
 
+def check_run(rkey: lr.RunBuild) -> None:
+    """Trace the run kernel for ``rkey`` (one iteration's body) and check its
+    hand-offs: its layer's, and PND (the reduce's columns, polled by the next
+    iteration's slices: a writer past its poller in the body, ``concurrent``)."""
+    key = rkey.layer
+    names1 = {d.name for d in k1_regions(key.pre)}
+    both = names1 & {d.name for d in k2_regions(key.post)}
+    record = layer_record(trace(lr.build_layer_run(rkey), lr.ABI), both)
+    regions = [
+        *layer_regions(key, both),
+        RegionDecl("pnd", S, "k2b.reduce", concurrent=True),
+    ]
+    check(record, regions, require_epoch=True)
+
+
 def engram_regions(key: eg.EngramBuild) -> list[RegionDecl]:
     """The Engram gate's (``kernels.engram``): the projection CTAs' flags the
-    gate stage polls (EPF), and (``split``: a rank's columns of every row)
-    the gate's every-rank exchange of its row sums (ENG)."""
-    regions = [RegionDecl("epf", P, "eng.project")]
+    gate stage polls (EPF; none where the gate runs alone, mode 2, on a host
+    layer's partials), and (``split``: a rank's columns of every row) the
+    gate's every-rank exchange of its row sums (ENG)."""
+    regions = [] if key.mode == 2 else [RegionDecl("epf", P, "eng.project")]
     if key.split:
         regions.append(RegionDecl("eng", P, "eng.gate", exchange=True))
     return regions
@@ -538,6 +569,7 @@ def width_jobs(plan: bp.StepPlan, s: int) -> list[tuple]:
         k1.AttnPreBuild: check_k1,
         k2.LayerPostBuild: check_k2,
         kl.LayerBuild: check_layer,
+        lr.RunBuild: check_run,
         eg.EngramBuild: check_engram,
     }
     jobs = [

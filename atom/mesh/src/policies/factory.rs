@@ -3,7 +3,7 @@
 use std::sync::Arc;
 
 use super::{
-    AgenticConfig, AgenticCost, AgenticPolicy, CacheAwareConfig, CacheAwarePolicy,
+    AgenticConfig, AgenticCost, AgenticPolicy, CacheAwareConfig, CacheAwarePolicy, DpStickyConfig,
     LoadBalancingPolicy, PowerOfTwoPolicy, PrefixHashConfig, PrefixHashPolicy, RandomPolicy,
     RoundRobinPolicy, SessionAffinityPolicy, TierWeights,
 };
@@ -13,6 +13,33 @@ use crate::config::PolicyConfig;
 pub struct PolicyFactory;
 
 impl PolicyFactory {
+    /// Create the policy of a PD prefill pool. As [`Self::create_from_config`],
+    /// except that `dp_sticky` asks for the routing text to size prompts that
+    /// come without tokens.
+    pub fn create_prefill_from_config(config: &PolicyConfig) -> Arc<dyn LoadBalancingPolicy> {
+        Self::create_prefill_from_config_with_tier_weights(config, TierWeights::default())
+    }
+
+    /// Create a PD prefill pool's policy for a router: as `create_prefill_from_config`,
+    /// a cache-aware one with the router's `tier_weights`
+    pub fn create_prefill_from_config_with_tier_weights(
+        config: &PolicyConfig,
+        tier_weights: TierWeights,
+    ) -> Arc<dyn LoadBalancingPolicy> {
+        match config {
+            PolicyConfig::DpSticky {
+                request_token_equivalent,
+                rebalance_factor,
+                rebalance_slack,
+            } => Arc::new(SessionAffinityPolicy::dp_sticky_prefill(DpStickyConfig {
+                request_token_equivalent: *request_token_equivalent,
+                rebalance_factor: *rebalance_factor,
+                rebalance_slack: *rebalance_slack,
+            })),
+            other => Self::create_from_config_with_tier_weights(other, tier_weights),
+        }
+    }
+
     /// Create a policy from configuration
     pub fn create_from_config(config: &PolicyConfig) -> Arc<dyn LoadBalancingPolicy> {
         Self::create_from_config_with_tier_weights(config, TierWeights::default())
@@ -27,7 +54,7 @@ impl PolicyFactory {
         match config {
             PolicyConfig::Random => Arc::new(RandomPolicy::new()),
             PolicyConfig::RoundRobin => Arc::new(RoundRobinPolicy::new()),
-            PolicyConfig::DpSticky => Arc::new(SessionAffinityPolicy::dp_sticky()),
+            PolicyConfig::DpSticky { .. } => Arc::new(SessionAffinityPolicy::dp_sticky()),
             PolicyConfig::PowerOfTwo { .. } => Arc::new(PowerOfTwoPolicy::new()),
             PolicyConfig::CacheAware {
                 cache_threshold,
@@ -103,6 +130,16 @@ impl PolicyFactory {
 mod tests {
     use super::*;
 
+    #[test]
+    fn only_a_prefill_dp_sticky_asks_for_request_text() {
+        let dp_sticky = PolicyConfig::dp_sticky();
+        assert!(PolicyFactory::create_prefill_from_config(&dp_sticky).needs_request_text());
+        assert!(!PolicyFactory::create_from_config(&dp_sticky).needs_request_text());
+        let prefill = PolicyFactory::create_prefill_from_config(&PolicyConfig::RoundRobin);
+        assert_eq!(prefill.name(), "round_robin");
+        assert!(!prefill.needs_request_text());
+    }
+
     #[tokio::test]
     async fn test_create_from_config() {
         let policy = PolicyFactory::create_from_config(&PolicyConfig::Random);
@@ -111,7 +148,7 @@ mod tests {
         let policy = PolicyFactory::create_from_config(&PolicyConfig::RoundRobin);
         assert_eq!(policy.name(), "round_robin");
 
-        let policy = PolicyFactory::create_from_config(&PolicyConfig::DpSticky);
+        let policy = PolicyFactory::create_from_config(&PolicyConfig::dp_sticky());
         assert_eq!(policy.name(), "dp_sticky");
 
         let policy = PolicyFactory::create_from_config(&PolicyConfig::PowerOfTwo {
@@ -174,7 +211,7 @@ mod tests {
         let configs = vec![
             ("random", PolicyConfig::Random),
             ("round_robin", PolicyConfig::RoundRobin),
-            ("dp_sticky", PolicyConfig::DpSticky),
+            ("dp_sticky", PolicyConfig::dp_sticky()),
             (
                 "power_of_two",
                 PolicyConfig::PowerOfTwo {
