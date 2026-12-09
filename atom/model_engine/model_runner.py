@@ -4682,16 +4682,18 @@ class ModelRunner:
             verify_scheduler.record_ell(batch.req_ids[first : batch.total_seqs_num])
         return self.tokenID_processor.prepare_draft_ids(batch, draft_token)
 
-    def start_capture_profiler(self):
+    def start_capture_profiler(self, enabled: bool = True):
         """Set up the per-bs CUDA graph capture profiler (profiles in place).
 
         Profiles the capture phase as graphs are captured and writes one trace
         per (batch size, q-bucket), per rank
         (``bs_<bs>_q_<max_q_len>_rank<rank>.json.gz``). Enabled on every rank
-        when a torch profiler dir is set and mark-trace is on.
+        when a torch profiler dir is set and mark-trace is on, for the capture at
+        start-up: a recapture (*enabled* False) records its graphs unprofiled, so it
+        is not slowed and leaves the start-up traces as they are.
         """
         self._capture_profile_enabled = (
-            self.profiler_dir is not None and self.mark_trace
+            enabled and self.profiler_dir is not None and self.mark_trace
         )
         if self._capture_profile_enabled:
             record_shapes = envs.ATOM_PROFILER_RECORD_SHAPES
@@ -4867,7 +4869,7 @@ class ModelRunner:
                 # Before the capture's `warmup_exchange` (a cross-rank all-to-all): a
                 # rank that could not drop its graphs has said so.
                 self.capture_vote()
-                self.capture_cudagraph()
+                self.capture_cudagraph(profile=False)
         except Exception as exc:
             if dropped:
                 logger.exception(
@@ -5013,7 +5015,7 @@ class ModelRunner:
         return False
 
     @torch.inference_mode()
-    def capture_cudagraph(self):
+    def capture_cudagraph(self, profile: bool = True):
         # M3 indexer-only CP puts an all-to-all in the captured decode path, and
         # NCCL sets up peer connections on a group's FIRST collective -- doing
         # that inside a capture hangs. warmup_model() does not cover it: its
@@ -5115,7 +5117,7 @@ class ModelRunner:
                 "split into microbatches runs eagerly."
             )
         # start capture profiler
-        self.start_capture_profiler()
+        self.start_capture_profiler(profile)
 
         @contextmanager
         def pause_gc():

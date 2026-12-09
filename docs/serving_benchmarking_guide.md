@@ -938,7 +938,8 @@ During CUDA-graph capture (server bring-up), ATOM can emit one trace file per
 captured batch size instead of a single combined blob. This makes each graph's
 capture cost easy to inspect in isolation and keeps individual trace files
 small. Capture-trace profiling is gated on `--mark-trace` (with
-`--torch-profiler-dir`/`ATOM_TORCH_PROFILER_DIR` set).
+`--torch-profiler-dir`/`ATOM_TORCH_PROFILER_DIR` set), and is for the capture at start-up: a
+`POST /recapture` records its graphs unprofiled and leaves these traces as they are.
 
 Each file covers one full iteration of the capture loop: the warmup forward
 followed by the graph capture itself. Both are needed — inside

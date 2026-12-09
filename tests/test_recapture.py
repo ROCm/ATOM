@@ -459,6 +459,7 @@ def _runner(
         fail=fail,
         not_ready=not_ready,
         captures=0,
+        profiled=[],
         released=0,
         groups_seen=[],
     )
@@ -476,7 +477,8 @@ def _runner(
         if runner.not_ready is not None:
             raise RuntimeError(runner.not_ready)
 
-    def capture():
+    def capture(profile=True):
+        runner.profiled.append(profile)
         runner.groups_seen.append(runner.capture_group)
         if runner.fail is not None:
             raise runner.fail
@@ -512,6 +514,21 @@ def test_the_ranks_vote_on_the_world_group_during_a_recapture_only(
     assert runner.groups_seen == [world.group], "the capture finds the group to vote on"
     assert runner.capture_group is None, "and the boot capture's path is back after it"
     assert world.agree == [True, True], "the preflight, then the vote after the drop"
+    assert runner.profiled == [False], "a recapture is not capture-profiled"
+
+
+def test_the_capture_profiler_is_for_the_capture_at_start_up(model_runner, tmp_path):
+    runner = SimpleNamespace(profiler_dir=str(tmp_path), mark_trace=True, label="r0")
+
+    model_runner.ModelRunner.start_capture_profiler(runner, False)
+
+    assert runner._capture_profile_enabled is False
+    with runner.capture_profiler as prof:
+        assert prof is None, "no trace is taken, none is overwritten"
+    assert not (tmp_path / "capture_traces").exists()
+
+    model_runner.ModelRunner.start_capture_profiler(runner)
+    assert runner._capture_profile_enabled is True
 
 
 def test_a_runner_started_eager_has_no_graphs_to_record(model_runner, monkeypatch):
@@ -629,7 +646,7 @@ def test_host_code_that_raises_between_two_votes_is_told_at_the_next_one(
     world = _World()
     runner = _runner(model_runner, monkeypatch, world=world)
 
-    def raises_in_host_code():  # between the vote before it and the capture's next
+    def raises_in_host_code(profile=True):  # between two of the capture's votes
         raise KeyError("sizes")
 
     runner.capture_cudagraph = raises_in_host_code
@@ -676,7 +693,7 @@ def test_a_peers_failure_raises_at_the_same_vote_and_is_not_told_again(
     world = _World()
     runner = _runner(model_runner, monkeypatch, world=world)
 
-    def a_peer_failed():
+    def a_peer_failed(profile=True):
         world.peers_ok = False
         runner.capture_vote()
 
@@ -737,7 +754,7 @@ def test_the_all_reduce_graph_buffers_are_released_after_the_graphs_and_before_t
         SimpleNamespace(release_cudagraphs=lambda r: log.append("release_cudagraphs")),
     )
     monkeypatch.setattr(torch.cuda, "empty_cache", lambda: log.append("empty_cache"))
-    runner.capture_cudagraph = lambda: log.append("capture")
+    runner.capture_cudagraph = lambda profile=True: log.append("capture")
 
     report = model_runner.ModelRunner.recapture_graphs(runner)
 
