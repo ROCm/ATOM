@@ -1,4 +1,6 @@
 # SPDX-License-Identifier: MIT
+# Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026 ATOM Project Contributors
 """The plugin's attention forward is a copy, and copies go stale.
 
 `atom.plugin.vllm.v41_core_overrides` carries its own `Attention.forward` --
@@ -40,7 +42,7 @@ PLUGIN = ROOT / "atom/plugin/vllm/v41_core_overrides.py"
 # sha256 of core's attention forward/preparation helpers, comments and blank
 # lines stripped. vLLM keeps preparation inside its existing attention break;
 # native TokenGraph's fixed/live placement does not change the copied math.
-CORE_PREPARE_DIGEST = "9aa3c02a741f9b0b"
+CORE_PREPARE_DIGEST = "be867dc7c7620cf8"
 CORE_FORWARD_DIGEST = "b7e35cf68ab9b62a"
 
 
@@ -584,11 +586,14 @@ def test_fp8_kv_attends_with_a_bf16_query_where_aiter_has_no_mxfp8_attention(
         # runner has no decode round, so its steps are never served by one.
         # The single-stream recording (`graph_records_single_stream`) needs no
         # port either: the plugin calls core's `start` / `join` themselves.
+        # Nor core's inline lookup on a decode step: measured on core's own
+        # FULL graphs, where the fork cost the graph's other side streams
+        # their overlap; the plugin keeps its fork (its breakable capture).
         (
             "atom/model_ops/engram/device/staging.py",
             "EngramStaging",
             ("start", "consume", "join"),
-            "d4d021d4c16388f1",
+            "0157dcda578a73f6",
         ),
     ],
 )

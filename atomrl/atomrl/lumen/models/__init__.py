@@ -31,4 +31,6 @@ def __getattr__(name: str):
         return importlib.import_module("atomrl.lumen.models.fsdp")
     if name == "megatron":
         return importlib.import_module("atomrl.lumen.models.megatron")
+    if name == "deepspeed":
+        return importlib.import_module("atomrl.lumen.models.deepspeed")
     raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
