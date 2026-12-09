@@ -391,8 +391,24 @@ class PageUnitCheckpointStore:
         before a cached prefix block is `_colder_victim`'s call. A
         different policy must not touch `_is_evictable`, which is the
         eligibility rule three callers share.
+
+        With the pool's queue-aware retention on (`BlockPool.retention`), a
+        checkpoint whose boundary hash a waiting request will resume from is
+        passed over while an unclaimed one is eligible, and among claimed ones
+        the request served last loses first. Never passes over every eligible
+        checkpoint, so `ensure_free_units` reaches the same answer.
         """
-        return next(self._evictable(protected), -1)
+        rank_of = self.pool.retention
+        if not rank_of:
+            return next(self._evictable(protected), -1)
+        victim, victim_rank = -1, -1
+        for checkpoint_id in self._evictable(protected):
+            rank = rank_of.get(self.records[checkpoint_id].prefix_hash)
+            if rank is None:
+                return checkpoint_id
+            if rank > victim_rank:
+                victim, victim_rank = checkpoint_id, rank
+        return victim
 
     def has_available_units(
         self, count: int, protected_hash: int | None = None

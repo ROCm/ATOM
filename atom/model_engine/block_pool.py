@@ -97,6 +97,18 @@ class BlockPool(KVBlockPool):
         self.stamp_release = False
         self._protected: OrderedDict[int, float] = OrderedDict()
         self._reused: set[int] = set()
+        # Queue-aware retention (`set_retention`, off while empty): content
+        # hash -> rank of the waiting request expected to claim it (0 = queue
+        # head). A free cached block under such a hash is set aside into
+        # `_retained[rank]` when the cached half reaches it, and is spent only
+        # once `_cached` and `_protected` hold nothing else: highest rank (the
+        # request served last) first, least recently freed first within a rank.
+        # Nothing is pinned -- a retained block is still free -- so fit checks
+        # and `num_free` do not change, only which content goes first. A bucket
+        # keeps each block's release time, as `_cached` does.
+        self._retain_rank: dict[int, int] = {}
+        self._retained: dict[int, OrderedDict[int, float]] = {}
+        self._retained_rank_of: dict[int, int] = {}
         # `max_blocks` is how far `extend` may go, and so how many Block
         # objects exist. It is the pool's share of a fixed plane rather than
         # its current size; a pool with a pinned boundary passes neither and
@@ -182,15 +194,19 @@ class BlockPool(KVBlockPool):
         vacant count, which is the number that actually has to reach zero
         before `blocks_evicted` can start moving.
         """
-        return len(self._cached) + len(self._protected)
+        return len(self._cached) + len(self._protected) + len(self._retained_rank_of)
 
     def next_reusable_release(self) -> float | None:
         """Release time of the cached block `_take_free` spends next, or None.
 
         Vacant blocks go before it, so this is what the first allocation past
         the vacant ones destroys. Stale entries are skipped, as `_take_free`
-        skips them.
+        skips them. With retention on, the claimed blocks in front are set
+        aside first, as `_take_free` would set them aside, and once only
+        claimed blocks are left it is the retained block spent first.
         """
+        if self._retain_rank:
+            self._set_aside_front()
         cached = self._cached
         if cached:  # the usual answer: the front entry is live
             block_id = next(iter(cached))
@@ -200,6 +216,8 @@ class BlockPool(KVBlockPool):
             for block_id, released in container.items():
                 if block_id in self._free and self.blocks[block_id].hash != -1:
                     return released
+        if self._retained:  # buckets are never empty and hold only live blocks
+            return next(iter(self._retained[max(self._retained)].values()))
         return None
 
     def eviction_stats(self) -> dict[str, int]:
@@ -292,6 +310,8 @@ class BlockPool(KVBlockPool):
         self._cached.clear()
         self._protected.clear()
         self._reused.clear()
+        self._retained.clear()
+        self._retained_rank_of.clear()
         self._vacant = sorted(self._free)
         heapify(self._vacant)
 
@@ -306,6 +326,8 @@ class BlockPool(KVBlockPool):
         block = self.blocks[block_id]
         self._protected.pop(block_id, None)
         self._reused.discard(block_id)
+        if self._retained_rank_of:
+            self._drop_retained(block_id)
         dropped = False
         if block.hash != -1 and self._hash_to_block_id.get(block.hash) == block_id:
             del self._hash_to_block_id[block.hash]
@@ -334,15 +356,103 @@ class BlockPool(KVBlockPool):
                 self._free.discard(block_id)
                 return block_id
         while self._cached:
-            block_id, _ = self._cached.popitem(last=False)
+            block_id, released = self._cached.popitem(last=False)
             if block_id in self._free and self.blocks[block_id].hash != -1:
+                if self._retain_rank and self._set_aside(block_id, released):
+                    continue
                 self._free.discard(block_id)
                 return block_id
         while self._protected:
-            block_id, _ = self._protected.popitem(last=False)
+            block_id, released = self._protected.popitem(last=False)
             if block_id in self._free and self.blocks[block_id].hash != -1:
+                if self._retain_rank and self._set_aside(block_id, released):
+                    continue
                 self._free.discard(block_id)
                 return block_id
+        return self._take_retained()
+
+    # ------------------------- queue-aware retention ----------------------- #
+    @property
+    def retention(self) -> dict[int, int]:
+        """Content hash -> waiting rank; empty when retention is off."""
+        return self._retain_rank
+
+    def set_retention(self, rank_of_hash: dict[int, int] | None) -> None:
+        """Replace the waiting queue's claim on cached content.
+
+        Blocks already set aside follow their hash's new rank; one whose hash
+        no claim names any more goes back to the *front* of the cached half
+        (its claimant left the queue without taking it, so it is the coldest
+        content there is). A free block newly named stays where it is and is
+        set aside when eviction reaches it, so a call costs the set-aside
+        blocks, not the pool.
+        """
+        self._retain_rank = rank_of_hash or {}
+        for block_id, rank in list(self._retained_rank_of.items()):
+            h = self.blocks[block_id].hash
+            new = self._retain_rank.get(h) if h != -1 else None
+            if new == rank:
+                continue
+            released = self._drop_retained(block_id)
+            if new is not None:
+                self._put_retained(block_id, new, released)
+            elif block_id in self._free and h != -1:
+                self._cached[block_id] = released
+                self._cached.move_to_end(block_id, last=False)
+
+    def _set_aside_front(self) -> None:
+        """Set aside the claimed blocks at the front of both cached halves, and
+        drop the stale entries there, up to the first unclaimed live block."""
+        for container in (self._cached, self._protected):
+            while container:
+                block_id, released = next(iter(container.items()))
+                live = block_id in self._free and self.blocks[block_id].hash != -1
+                if live and not self._set_aside(block_id, released):
+                    break
+                del container[block_id]
+
+    def _set_aside(self, block_id: int, released: float) -> bool:
+        """Move a free cached block the queue claims into its rank's bucket."""
+        rank = self._retain_rank.get(self.blocks[block_id].hash)
+        if rank is None:
+            return False
+        self._put_retained(block_id, rank, released)
+        return True
+
+    def _put_retained(self, block_id: int, rank: int, released: float) -> None:
+        bucket = self._retained.get(rank)
+        if bucket is None:
+            bucket = self._retained[rank] = OrderedDict()
+        bucket[block_id] = released
+        self._retained_rank_of[block_id] = rank
+
+    def _drop_retained(self, block_id: int) -> float:
+        """Take `block_id` out of its bucket; its release time (0.0 if none)."""
+        rank = self._retained_rank_of.pop(block_id, None)
+        if rank is None:
+            return 0.0
+        bucket = self._retained.get(rank)
+        released = 0.0
+        if bucket is not None:
+            released = bucket.pop(block_id, 0.0)
+            if not bucket:
+                del self._retained[rank]
+        return released
+
+    def _take_retained(self) -> int:
+        """The last resort: the block of the request served last."""
+        while self._retained:
+            rank = max(self._retained)
+            bucket = self._retained[rank]
+            while bucket:
+                block_id, _ = bucket.popitem(last=False)
+                self._retained_rank_of.pop(block_id, None)
+                if block_id in self._free and self.blocks[block_id].hash != -1:
+                    if not bucket:
+                        del self._retained[rank]
+                    self._free.discard(block_id)
+                    return block_id
+            del self._retained[rank]
         return -1
 
     def pop(self) -> int:
@@ -362,6 +472,8 @@ class BlockPool(KVBlockPool):
         self._free.discard(block_id)
         self._cached.pop(block_id, None)
         self._protected.pop(block_id, None)
+        if self._retained_rank_of:
+            self._drop_retained(block_id)
 
     def allocate(self, block_id: int) -> Block:
         """Take `block_id` for fresh content, evicting whatever it held."""
@@ -406,7 +518,10 @@ class BlockPool(KVBlockPool):
         self._free.add(block_id)
         if block.hash != -1:
             released = monotonic() if self.stamp_release else 0.0
-            if block_id in self._reused:
+            rank = self._retain_rank.get(block.hash) if self._retain_rank else None
+            if rank is not None:
+                self._put_retained(block_id, rank, released)
+            elif block_id in self._reused:
                 self._protected[block_id] = released
                 self._trim_protected()
             else:

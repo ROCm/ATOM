@@ -108,6 +108,17 @@ class KVBlockPool(ABC):
         blocks, as before."""
         return None
 
+    @property
+    def retention(self) -> dict[int, int]:
+        """Content hash -> rank of the waiting request that claims it
+        (`set_retention`); empty for a pool that orders no claims."""
+        return {}
+
+    def set_retention(self, rank_of_hash: dict[int, int] | None) -> None:
+        """Spend the content the waiting queue claims last
+        (`ATOM_SCHED_RETAIN_WAITING_PREFIX`). A pool that orders no claims
+        ignores them."""
+
     # ------------------------------- index --------------------------------- #
     @abstractmethod
     def lookup(self, h: int) -> int:
