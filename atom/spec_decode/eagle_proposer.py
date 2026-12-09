@@ -358,7 +358,7 @@ class EagleProposer(Drafter):
         """
         if not next_token_ids:
             return
-        if self.share_mtp_indices:
+        if getattr(self, "share_mtp_indices", False):
             # This pass writes the draft's index K cache and selects; whatever
             # a previous propose left behind, it must run the indexer.
             self.model.model.set_skip_topk(False)
