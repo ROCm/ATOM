@@ -114,9 +114,12 @@ def test_a_dp_sync_command_is_held_and_a_plain_one_runs_at_once():
     assert rank.slot() == _id(1)
 
 
-def test_an_engine_without_a_dp_group_runs_a_dp_sync_command_at_once():
+def test_an_engine_without_peers_runs_a_dp_sync_command_at_once():
+    # Not a DP engine: the base class's hook takes no command out of the queue.
     rank = _Rank()
-    rank.engine.dp_group = None
+    rank.engine.hold_group_command = lambda cmd, args: EngineCore.hold_group_command(
+        rank.engine, cmd, args
+    )
 
     rank.receive(("recapture", _args(1)))
 
@@ -328,9 +331,9 @@ def test_hold_round_votes_not_ready_so_no_peer_starts_dp_sync_alone(monkeypatch)
     assert r0.engine._dp_slot is not None and r1.engine._dp_slot is not None
 
 
-def test_dp_sync_rejects_rank_subset_weight_updates_and_kv_changes():
-    """`dp_sync=True` requires every DP engine and refuses weight updates, KV-changing
-    commands, and `_ranks` subsets."""
+def test_dp_sync_rejects_weight_updates_kv_changes_and_no_timeout():
+    """`dp_sync=True` refuses weight updates and KV-changing commands, and needs a
+    timeout to wait for the group within."""
     import pytest
 
     from atom.model_engine.engine_core_mgr import CoreManager
@@ -341,8 +344,8 @@ def test_dp_sync_rejects_rank_subset_weight_updates_and_kv_changes():
     mgr._drain_lock = threading.Lock()
     mgr._dp_sync_lock = threading.Lock()
 
-    with pytest.raises(ValueError, match="_ranks"):
-        mgr.broadcast_utility_command_sync("recapture", dp_sync=True, _ranks=[0])
+    with pytest.raises(ValueError, match="timeout above 0"):
+        mgr.broadcast_utility_command_sync("recapture", timeout=0, dp_sync=True)
     with pytest.raises(ValueError, match="weight update"):
         mgr.broadcast_utility_command_sync("update_weights", dp_sync=True)
     with pytest.raises(ValueError, match="KV-changing"):
