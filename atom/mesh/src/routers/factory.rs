@@ -8,9 +8,10 @@ use super::{
     http_router::Router,
     RouterTrait,
 };
+#[cfg(feature = "python")]
+use crate::routers::atom_bridge::AtomBridgeRouter;
 use crate::{
     app_context::AppContext, config::RoutingMode, core::ConnectionMode, policies::PolicyFactory,
-    routers::atom_bridge::AtomBridgeRouter,
 };
 
 /// Factory for creating router instances based on configuration
@@ -45,6 +46,7 @@ impl RouterFactory {
     }
 
     /// Create an ATOM standalone router
+    #[cfg(feature = "python")]
     pub async fn create_atom_standalone_router(
         ctx: &Arc<AppContext>,
     ) -> Result<Box<dyn RouterTrait>, String> {
@@ -55,13 +57,26 @@ impl RouterFactory {
         Ok(Box::new(AtomBridgeRouter::new(ctx, Arc::clone(runtime))?))
     }
 
+    /// ATOM standalone is served through the token bridge, which a build
+    /// without the `python` feature (the atomesh wheel's) does not have.
+    #[cfg(not(feature = "python"))]
+    pub async fn create_atom_standalone_router(
+        _ctx: &Arc<AppContext>,
+    ) -> Result<Box<dyn RouterTrait>, String> {
+        Err(
+            "ATOM standalone needs the Python token bridge, which this atomesh was built \
+             without (the `python` feature); start it from ATOM with USE_ATOMESH_ENTRYPOINTS=1"
+                .to_string(),
+        )
+    }
+
     /// Sets each PD pool's policy, falling back to the main policy, and seeds the
     /// cache-aware ones with the workers already registered
     fn install_pd_policies(ctx: &Arc<AppContext>) {
         let main = &ctx.router_config.policy;
         let mode = &ctx.router_config.mode;
         let policies = &ctx.policy_registry;
-        policies.set_prefill_policy(PolicyFactory::create_from_config(
+        policies.set_prefill_policy(PolicyFactory::create_prefill_from_config(
             mode.get_prefill_policy(main),
         ));
         policies.set_decode_policy(PolicyFactory::create_from_config(
@@ -83,7 +98,7 @@ impl RouterFactory {
         policies.init_pd_cache_aware_policies(&ctx.worker_registry);
     }
 
-    /// Create a PD router with injected policy
+    /// Create a PD router once its pool policies are set and seeded
     pub async fn create_pd_router(ctx: &Arc<AppContext>) -> Result<Box<dyn RouterTrait>, String> {
         Self::install_pd_policies(ctx);
         let router = PDRouter::new(ctx).await?;
@@ -91,7 +106,7 @@ impl RouterFactory {
         Ok(Box::new(router))
     }
 
-    /// Create a gRPC router with injected policy
+    /// Create a gRPC router
     pub async fn create_grpc_router(ctx: &Arc<AppContext>) -> Result<Box<dyn RouterTrait>, String> {
         let router = GrpcRouter::new(ctx).await?;
 

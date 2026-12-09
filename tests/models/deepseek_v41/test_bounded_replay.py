@@ -446,21 +446,22 @@ def test_a_row_step_sees_its_rows_image_mask():
     assert outer.indptrs == {} and outer.tiles == {}
 
 
-def test_aux_captures_land_back_at_their_forward_rows():
-    """A decoder layer's DSpark capture wrote the tail's rows at the buffer's
-    head; they move to the forward rows, an early layer's capture untouched."""
+def test_a_replay_refuses_taps_before_the_late_layers():
+    """A replay's taps hold the tail's rows, which only the late layers run
+    on: a tap on an encoder layer or the decoder's KV source is refused, a
+    model that does not replay takes any."""
     require_gpu_stack("aiter")
     from atom.models.deepseek_v41 import runtime
 
     model = runtime.DeepseekV41RuntimeModel.__new__(runtime.DeepseekV41RuntimeModel)
     torch.nn.Module.__init__(model)
-    rows = torch.tensor([3, 4, 9, 10, 11])
-    aux = [torch.full((16, 2), -1.0), torch.full((16, 2), -2.0)]
-    aux[1][:5] = rows[:, None].float()
-    model.late_aux_layers, model.aux_buffers = (1,), aux
-    model._move_aux_rows(rows)
-    torch.testing.assert_close(aux[1][rows], rows[:, None].float().expand(-1, 2))
-    assert torch.all(aux[0] == -1.0)
+    model.replay, model.late = True, SimpleNamespace(first=21)
+    model.check_aux_taps((37, 38, 39))
+    for taps in ((19, 38), (20, 38)):
+        with pytest.raises(ValueError, match="late layers >= 21"):
+            model.check_aux_taps(taps)
+    model.replay = False
+    model.check_aux_taps((19, 38))
 
 
 def test_hidden_state_export_refuses_a_replaying_model():
