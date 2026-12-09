@@ -1,10 +1,24 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
 # Copyright (c) 2026 ATOM Project Contributors
+import os
+
 import torch
 import triton
 import triton.language as tl
 from aiter import dtypes
+
+
+def _fp8_dtype() -> torch.dtype:
+    """aiter's FP8 for the GPU it found. In a process with none, aiter gives
+    ``uint8``; the FP8 is then the one of the arch ``GPU_ARCHS`` declares (its
+    last entry, as aiter's ``get_gfx`` reads it), else OCP E4M3."""
+    if dtypes.fp8.is_floating_point:
+        return dtypes.fp8
+    declared = os.environ.get("GPU_ARCHS", "").split(";")[-1].strip()
+    fp8 = dtypes.defaultDtypes.get(declared, {}).get("fp8")
+    return fp8 if fp8 is not None and fp8.is_floating_point else torch.float8_e4m3fn
+
 
 # The FP8 an activation is quantized to, and the three forms every writer and
 # reader of one of those rows needs. gfx942 is FNUZ and every other target is
@@ -12,7 +26,7 @@ from aiter import dtypes
 # and read under the other is garbage. Taking all three from one declaration is
 # what keeps a clamp, a cast and a bitcast from disagreeing. The two a kernel
 # reads are `tl.constexpr`: Triton refuses a plain global inside `@triton.jit`.
-FP8_DTYPE = dtypes.fp8
+FP8_DTYPE = _fp8_dtype()
 FP8_MAX = tl.constexpr(torch.finfo(FP8_DTYPE).max)
 FP8_TL_DTYPE = tl.constexpr(
     tl.float8e4b8 if FP8_DTYPE is torch.float8_e4m3fnuz else tl.float8e4nv
