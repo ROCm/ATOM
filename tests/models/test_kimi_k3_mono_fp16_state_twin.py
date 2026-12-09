@@ -192,17 +192,18 @@ def test_an_fp16_pool_is_the_fp32_build_rounded(
 
 @pytest.mark.parametrize(
     ("requests", "qlen"),
-    # cached up to 10 rows (one x slab), paired from 11
-    [(1, 1), (4, 1), (1, 8), (2, 5), (11, 1), (2, 8)],
-    ids=["s1", "s4", "s8", "s10", "s11", "s16"],
+    # every cached width is one x slab, 1 to 10 rows
+    [(1, 1), (4, 1), (1, 8), (2, 5)],
+    ids=["s1", "s4", "s8", "s10"],
 )
-def test_whole_line_weight_loads_change_no_bit(requests, qlen):
-    """``kda.w_line_at`` (cached at one slab, paired past it) loads the same
-    operands into the same MFMAs: everything K1 writes is bit-equal."""
+def test_cached_weight_loads_change_no_bit(requests, qlen):
+    """``kda.w_cached_at`` (the GEMV's weight loads without the nontemporal
+    hint) loads the same operands into the same MFMAs: everything K1 writes is
+    bit-equal."""
     case = _case(requests, qlen)
-    lines = k1.w_line_at(case.key.tokens)
-    assert lines
-    on = _launch(replace(case, key=replace(case.key, **lines)), state16=True)
+    cached = k1.w_cached_at(case.key.tokens, case.key.w8)
+    assert cached
+    on = _launch(replace(case, key=replace(case.key, **cached)), state16=True)
     off = _launch(case, state16=True)
     for name in [*case.written, "rstate"]:
         assert torch.equal(_bits(on[name]), _bits(off[name])), name
