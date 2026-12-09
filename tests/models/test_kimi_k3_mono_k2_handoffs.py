@@ -150,5 +150,9 @@ def test_compile_takes_the_hand_offs(rows, w8, tmp_path, monkeypatch):
     assert ("k2.lnorm", "lsq", Space.PEER, "put") in access
     assert ("k2.lnorm", "lsq", Space.PEER, "poll") in access
     assert not {a[1] for a in access} & {"rpart", "rlog", "lmsq"}
+    # the latent's codes polled before the route table only where
+    # ``moe.latq_first`` (bf16 planes, up to 15 rows)
+    ug = [a.region for a in rec.accesses if a.stage == "k2.ug" and a.kind == "poll"]
+    assert (ug.index("latsc") < ug.index("route")) == moe.latq_first(rows, w8)
     assert cuda_was_initialized or not torch.cuda.is_initialized()
     print({"rows": rows, "w8": w8, "vgpr": r["vgpr"], "lds": r["lds"]})
