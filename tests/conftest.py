@@ -229,6 +229,26 @@ def scheduler(mock_config):
     return Scheduler(mock_config)
 
 
+@pytest.fixture
+def aiter_shape(monkeypatch):
+    """The MLA decode tests' fake aiter get_mla_decode_shape_support
+    (``mla_decode_layers``). Imported on first use, so a session that builds
+    no MLA layer never loads attention_mla under the stand-ins."""
+    import mla_decode_layers
+
+    return mla_decode_layers.fake_shape_support(monkeypatch)
+
+
+@pytest.fixture
+def native(monkeypatch, aiter_shape):
+    """The configuration a 12-head MLA decode layer is built in
+    (``mla_decode_layers.native_config``); a test module's own ``native``
+    fixture takes precedence."""
+    import mla_decode_layers
+
+    return mla_decode_layers.native_config(monkeypatch)
+
+
 @pytest.fixture(autouse=True)
 def reset_sequence_counter():
     """Reset Sequence.counter before each test for predictable IDs."""

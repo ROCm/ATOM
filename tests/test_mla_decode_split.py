@@ -14,12 +14,7 @@ from types import SimpleNamespace
 
 import pytest
 import torch
-from test_mla_decode_min_heads import (  # noqa: F401
-    _layer,
-    aiter_shape,
-    attention_mla,
-    native,
-)
+from mla_decode_layers import _layer, attention_mla
 
 FP8 = torch.float8_e4m3fn
 ROWS, LORA, ROPE = 3, 512, 64
@@ -64,7 +59,7 @@ def _cache():
 
 @pytest.mark.parametrize("heads", [12, 8])
 def test_decode_q_out_writes_the_real_heads_of_the_kernel_width(
-    native, monkeypatch, heads  # noqa: F811
+    native, monkeypatch, heads
 ):
     layer = _layer(native, num_heads=heads)
     padded = heads < 12
@@ -101,9 +96,7 @@ def test_decode_q_out_writes_the_real_heads_of_the_kernel_width(
 
 
 @pytest.mark.parametrize("heads", [12, 8])
-def test_decode_latent_is_the_mla_decode_before_the_v_up(
-    native, monkeypatch, heads  # noqa: F811
-):
+def test_decode_latent_is_the_mla_decode_before_the_v_up(native, monkeypatch, heads):
     layer = _layer(native, num_heads=heads)
     width = layer.padded_num_heads if layer._fused_q_head_pad else heads
     q_out = torch.zeros(ROWS, width, LORA + ROPE, dtype=FP8)
@@ -129,7 +122,7 @@ def test_decode_latent_is_the_mla_decode_before_the_v_up(
     assert kwargs["cp_world_size"] == 1 and kwargs["g_kv_indptr"] is None
 
 
-def test_decode_is_decode_latent_then_the_v_up(native):  # noqa: F811
+def test_decode_is_decode_latent_then_the_v_up(native):
     layer = _layer(native)
     q_out, cache, meta = object(), object(), object()
     lat, lse, out = torch.zeros(ROWS, 12, LORA), torch.zeros(ROWS, 12), object()
@@ -153,7 +146,7 @@ def test_decode_is_decode_latent_then_the_v_up(native):  # noqa: F811
 
 
 @pytest.mark.parametrize("dcp", [1, 2])
-def test_forward_impl_decodes_from_decode_q_out(native, monkeypatch, dcp):  # noqa: F811
+def test_forward_impl_decodes_from_decode_q_out(native, monkeypatch, dcp):
     layer = _layer(native)
     cache, meta = _cache(), _metadata()
     monkeypatch.setattr(
