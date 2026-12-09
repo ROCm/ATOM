@@ -6,7 +6,7 @@
 //! to the router that names it.
 
 use async_trait::async_trait;
-use tracing::warn;
+use tracing::{info, warn};
 use wfaas::{StepExecutor, StepId, StepResult, WorkflowContext, WorkflowError, WorkflowResult};
 
 use crate::{
@@ -57,6 +57,14 @@ impl StepExecutor<LocalWorkerWorkflowData> for FollowKvEventsStep {
         let declared = &app_context.router_config.kv_event_sources;
         let declared = source::declared(declared, first.base_url(), vllm);
         let sources = if !declared.is_empty() {
+            if matches!(first.connection_mode(), ConnectionMode::Http) {
+                // With its report goes what only the report carries: the store an ATOM
+                // engine names in it, and the block size read from a vLLM engine.
+                info!(
+                    worker = first.base_url(),
+                    "KV event sources are declared for the worker: its own report is not read"
+                );
+            }
             declared
         } else if matches!(first.connection_mode(), ConnectionMode::Http) {
             let api_key = first.api_key().as_deref();

@@ -255,6 +255,54 @@ async fn a_vllm_worker_is_followed_at_its_kv_event_sources() {
     worker.stop().await;
 }
 
+/// A vLLM server with two DP ranks serves both ranks' sources. Registered without
+/// `--dp-aware` it is one worker, which follows one rank: the router warns to register
+/// it DP-aware and follows none of the two, not rank 0 alone.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_vllm_dp_server_registered_without_dp_aware_is_not_followed() {
+    let mut worker = MockWorker::new(MockWorkerConfig {
+        port: 0,
+        worker_type: WorkerType::Regular,
+        health_status: HealthStatus::Healthy,
+        response_delay_ms: 0,
+        fail_rate: 0.0,
+    });
+    let url = worker.start().await.unwrap();
+    // As vLLM's DP2 server answers: each rank's port is the configured one plus its rank.
+    let source = |port: u16| {
+        json!({"enable_kv_cache_events": true, "publisher": "zmq",
+            "endpoint": format!("tcp://*:{port}"), "replay_endpoint": null, "buffer_steps": 10000,
+            "hwm": 100000, "max_queue_size": 100000, "topic": "kv"})
+    };
+    worker
+        .set_kv_event_sources(json!({"0": source(18760), "1": source(18761)}))
+        .await;
+    worker
+        .set_metrics(
+            r#"vllm:cache_config_info{block_size="128",effective_attention_block_size="128",engine="0"} 1.0"#,
+        )
+        .await;
+    let mut config = TestRouterConfig::random(3995);
+    config.backend = BackendType::Vllm;
+    config.kv_events = true;
+    let ctx = AppTestContext::new_with_config(config, vec![]).await;
+    let app = ctx.create_app().await;
+
+    let (status, created) = call(&app, "POST", "/workers", Some(json!({"url": url}))).await;
+    assert!(status.is_success(), "{status}");
+    // The job's status goes once every step of the registration ran, this one included.
+    registered(&app, &created).await;
+    let uri = format!("/workers/{}", created["worker_id"].as_str().unwrap());
+    let (status, worker_info) = call(&app, "GET", &uri, None).await;
+    assert_eq!(status, StatusCode::OK, "{worker_info}");
+    assert_eq!(worker_info["url"], url, "{worker_info}");
+    assert!(worker_info["job_status"].is_null(), "{worker_info}");
+    let (status, sources) = call(&app, "GET", "/kv_events/sources", None).await;
+    assert_eq!((status, sources), (StatusCode::OK, json!([])));
+    ctx.shutdown().await;
+    worker.stop().await;
+}
+
 /// A source declared to the router (`--kv-event-source`) is followed in place of the
 /// worker's report: the worker is asked neither for its sources nor, a vLLM one, for its
 /// block size. So is a worker followed that could answer neither, as one reached over
@@ -298,11 +346,28 @@ async fn a_declared_kv_event_source_is_followed_in_place_of_the_workers_report()
     for (key, value) in want.as_object().unwrap() {
         assert_eq!(&sources[0][key], value, "{key}");
     }
-    // The capture is rank 0's: its last byte, the batch's data_parallel_rank, made 1.
-    let mut payload = sample("cleared_then_stored_root").to_vec();
-    *payload.last_mut().unwrap() = 1;
-    publish(&mut publisher, 1, payload.into()).await;
+    // The captures are rank 0's: their last byte, the batch's data_parallel_rank, made 1.
+    let of_rank_1 = |name: &str| {
+        let mut payload = sample(name).to_vec();
+        *payload.last_mut().unwrap() = 1;
+        Bytes::from(payload)
+    };
+    // The stream is read as a vLLM publisher's, for the router is started for vLLM: its
+    // seq 0, which the subscription missed, held events, so a batch at seq 1 with no
+    // clear in it leaves the rank's cache known in part. Read as ATOM's, whose seq 0 is
+    // the startup clear, it would be known whole.
+    publish(&mut publisher, 1, of_rank_1("stored_child")).await;
     let sources = sources_once(&app, None, |sources| sources[0]["last_seq"] == 1).await;
+    assert_eq!(sources[0]["trust"], "partial", "{sources}");
+    // That batch's store is of a decode step, in blocks of another size than the 128
+    // tokens declared: it is dropped and counted, where a reported size would be the
+    // engine's own.
+    assert_eq!(sources[0]["dropped_events"]["block_size"], 1, "{sources}");
+    assert_eq!(sources[0]["stored_blocks"], 0, "{sources}");
+    // A clear, then a root store of 26 blocks: from the clear on the cache is known whole.
+    publish(&mut publisher, 2, of_rank_1("cleared_then_stored_root")).await;
+    let sources = sources_once(&app, None, |sources| sources[0]["last_seq"] == 2).await;
+    assert_eq!(sources[0]["trust"], "exact", "{sources}");
     assert_eq!(sources[0]["stored_blocks"], 26, "{sources}");
     ctx.shutdown().await;
     worker.stop().await;
