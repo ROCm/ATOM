@@ -77,19 +77,23 @@ pub(super) fn inject_prefill(body: &mut Value, transfer_id: &str) -> Result<(), 
     Ok(())
 }
 
-/// Refuses a request for more than one prompt or completion: vLLM's MoRI-IO
-/// connector moves one request's KV per transfer ID. One prompt is a string, a
-/// token-ID list, or a one-element list of either; vLLM makes `prompt_embeds`
-/// separate inputs, so it is refused.
+/// Refuses a request vLLM's MoRI-IO P/D does not serve. The connector moves one
+/// request's KV per transfer ID, so a request is one prompt (a string, a
+/// token-ID list, or a one-element list of either) and one completion. Prompt
+/// embeds are not served.
 pub(super) fn require_one_completion(body: &Value) -> Result<(), AdapterError> {
+    if body.get("prompt_embeds").is_some_and(|v| !v.is_null()) {
+        return Err(AdapterError::UnsupportedRequest(
+            "vLLM MoRI-IO P/D does not serve prompt_embeds".into(),
+        ));
+    }
     let several_completions = ["n", "best_of"].iter().any(|key| {
         body.get(key)
             .is_some_and(|v| !v.is_null() && v.as_u64() != Some(1))
     });
     let several_prompts = body["prompt"]
         .as_array()
-        .is_some_and(|items| items.len() > 1 && items.iter().any(|item| item.as_u64().is_none()))
-        || body.get("prompt_embeds").is_some_and(|v| !v.is_null());
+        .is_some_and(|items| items.len() > 1 && items.iter().any(|item| item.as_u64().is_none()));
     if several_completions || several_prompts {
         return Err(AdapterError::UnsupportedRequest(
             "vLLM MoRI-IO P/D serves one prompt and one completion per request".into(),
@@ -197,14 +201,29 @@ mod tests {
             json!({"prompt": [[1], [2]]}),
             json!({"prompt": "x", "n": 2}),
             json!({"messages": [], "best_of": 2}),
-            json!({"prompt": "x", "prompt_embeds": "AAAA"}),
-            json!({"prompt_embeds": ["AAAA"]}),
         ] {
             assert!(
                 matches!(
                     require_one_completion(&body),
                     Err(AdapterError::UnsupportedRequest(_))
                 ),
+                "{body}"
+            );
+        }
+    }
+
+    #[test]
+    fn moriio_refuses_prompt_embeds_with_its_own_reason() {
+        for body in [
+            json!({"prompt": "x", "prompt_embeds": "AAAA"}),
+            json!({"prompt": [], "prompt_embeds": "AAAA"}),
+            json!({"prompt": [], "prompt_embeds": ["AAAA"]}),
+        ] {
+            assert_eq!(
+                require_one_completion(&body),
+                Err(AdapterError::UnsupportedRequest(
+                    "vLLM MoRI-IO P/D does not serve prompt_embeds".into()
+                )),
                 "{body}"
             );
         }
