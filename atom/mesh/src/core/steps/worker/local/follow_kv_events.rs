@@ -1,15 +1,19 @@
 //! With `--kv-events`, the KV event stream of each worker rank is followed from its
 //! registration to its removal, at the endpoint the worker reports for the rank at
-//! `/kv_event_sources` (ROCm/ATOM#3275; vLLM serves it too), and the rank reads meanwhile the store it
-//! reports offloading to, and every store declared to the router that names it.
+//! `/kv_event_sources` (ROCm/ATOM#3275; vLLM serves it too) or the one declared to the
+//! router for it (`--kv-event-source`), as for a gRPC worker, which serves no such route.
+//! The rank reads meanwhile the store it reports offloading to, and every store declared
+//! to the router that names it.
 
 use async_trait::async_trait;
 use tracing::warn;
 use wfaas::{StepExecutor, StepId, StepResult, WorkflowContext, WorkflowError, WorkflowResult};
 
 use crate::{
+    config::BackendType,
     core::{
         steps::workflow_data::{LocalWorkerWorkflowData, WorkerRemovalWorkflowData},
+        worker::RuntimeType,
         ConnectionMode,
     },
     kv_events::source,
@@ -41,23 +45,37 @@ impl StepExecutor<LocalWorkerWorkflowData> for FollowKvEventsStep {
         for worker in workers {
             monitor.register(worker.url());
         }
-        let Some(first) = workers
-            .first()
-            .filter(|worker| matches!(worker.connection_mode(), ConnectionMode::Http))
-        else {
+        let Some(first) = workers.first() else {
             return Ok(StepResult::Skip);
         };
-        let api_key = first.api_key().as_deref();
         let backend = app_context.router_config.backend;
-        let sources = source::fetch(&app_context.client, first.base_url(), api_key, backend)
-            .await
-            .map_err(|message| {
-                warn!(worker = first.base_url(), error = %message, "Cannot read KV event sources");
-                WorkflowError::StepFailed {
-                    step_id: StepId::new("follow_kv_events"),
-                    message,
-                }
-            })?;
+        // The sources declared for the worker stand for its own report: it is not asked.
+        // Its engine is the backend the router is started for, or the one its gRPC service
+        // was detected as.
+        let vllm =
+            backend == BackendType::Vllm || first.metadata().runtime_type == RuntimeType::Vllm;
+        let declared = &app_context.router_config.kv_event_sources;
+        let declared = source::declared(declared, first.base_url(), vllm);
+        let sources = if !declared.is_empty() {
+            declared
+        } else if matches!(first.connection_mode(), ConnectionMode::Http) {
+            let api_key = first.api_key().as_deref();
+            source::fetch(&app_context.client, first.base_url(), api_key, backend)
+                .await
+                .map_err(|message| {
+                    warn!(worker = first.base_url(), error = %message, "Cannot read KV event sources");
+                    WorkflowError::StepFailed {
+                        step_id: StepId::new("follow_kv_events"),
+                        message,
+                    }
+                })?
+        } else {
+            warn!(
+                worker = first.base_url(),
+                "A gRPC worker serves no /kv_event_sources: declare where its ranks publish their KV events with --kv-event-source"
+            );
+            return Ok(StepResult::Skip);
+        };
         // The answer is all the ranks read now: a store it leaves out is no longer theirs.
         if let Some(storage) = &app_context.kv_storage {
             for worker in workers {

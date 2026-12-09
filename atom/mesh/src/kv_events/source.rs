@@ -48,6 +48,104 @@ impl KvEventSource {
     }
 }
 
+/// A `--kv-event-source`: where one DP rank of a worker publishes its KV events, told to
+/// the router for a worker that serves no `/kv_event_sources`, as one reached over gRPC,
+/// whose engine starts no HTTP server. A worker with a declared source is not asked for
+/// its own.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct KvEventSourceConfig {
+    /// The worker's URL as it is registered, without a DP rank (`@<rank>`).
+    pub worker: String,
+    /// The DP rank that publishes there, as its batches name it: of a vLLM engine its
+    /// `--data-parallel-rank`.
+    #[serde(default)]
+    pub rank: u32,
+    /// The ZMQ PUB endpoint the rank binds; a wildcard host stands for the worker's own.
+    pub endpoint: String,
+    /// Tokens per hashed block, as a worker's own report or its `/metrics` would give it.
+    pub block_size: u32,
+    #[serde(default)]
+    pub topic: String,
+    /// The ZMQ ROUTER endpoint that replays recent batches, if the engine keeps them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub replay_endpoint: Option<String>,
+}
+
+impl KvEventSourceConfig {
+    pub fn check(&self) -> Result<(), String> {
+        let host = Url::parse(&self.worker)
+            .ok()
+            .filter(|url| url.host_str().is_some_and(|host| !host.is_empty()));
+        if host.is_none() {
+            return Err("worker must be the worker's URL".into());
+        }
+        if self.worker.contains('@') {
+            return Err("worker must be the URL without a DP rank: `rank` names the rank".into());
+        }
+        if self.block_size == 0 {
+            return Err("block_size must be the tokens of a hashed block, above 0".into());
+        }
+        let endpoints = [
+            ("endpoint", Some(self.endpoint.as_str())),
+            ("replay_endpoint", self.replay_endpoint.as_deref()),
+        ];
+        for (name, endpoint) in endpoints {
+            if endpoint.is_some_and(|endpoint| !is_zmq_endpoint(endpoint)) {
+                return Err(format!(
+                    "{name} must be a ZMQ endpoint: tcp://<host>:<port> or ipc://<path>"
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    /// Whether the source is declared for the worker at `base_url`.
+    fn names(&self, base_url: &str) -> bool {
+        self.worker.trim_end_matches('/') == base_url.trim_end_matches('/')
+    }
+
+    /// The worker and rank the source is declared for, as two declarations of one are told.
+    pub fn key(&self) -> (&str, u32) {
+        (self.worker.trim_end_matches('/'), self.rank)
+    }
+}
+
+/// Whether `endpoint` names a ZMQ transport the router follows and an address on it: a
+/// TCP port the router can dial, so not 0, which an engine binds to take any.
+fn is_zmq_endpoint(endpoint: &str) -> bool {
+    if let Some(path) = endpoint.strip_prefix("ipc://") {
+        return !path.is_empty();
+    }
+    let bound = endpoint.strip_prefix("tcp://");
+    bound
+        .and_then(|bound| bound.rsplit_once(':'))
+        .is_some_and(|(host, port)| !host.is_empty() && port.parse::<u16>().is_ok_and(|p| p > 0))
+}
+
+/// The sources declared for the worker at `base_url`, by rank, as `fetch` gives the ones
+/// a worker reports: none where none names the worker. `vllm`: the worker's engine is
+/// vLLM, whose publisher's first batch holds events.
+pub fn declared(
+    declared: &[KvEventSourceConfig],
+    base_url: &str,
+    vllm: bool,
+) -> BTreeMap<u32, KvEventSource> {
+    let source = |config: &KvEventSourceConfig| KvEventSource {
+        endpoint: config.endpoint.clone(),
+        topic: config.topic.clone(),
+        block_size: config.block_size,
+        replay_endpoint: config.replay_endpoint.clone(),
+        offload: None,
+        first_batch_holds_events: vllm,
+    };
+    declared
+        .iter()
+        .filter(|config| config.names(base_url))
+        .map(|config| (config.rank, source(config).resolve(base_url)))
+        .collect()
+}
+
 /// `endpoint` with a wildcard host replaced by `host`.
 fn reach(endpoint: String, host: &str) -> String {
     let bound = endpoint.strip_prefix("tcp://");
@@ -328,5 +426,114 @@ mod tests {
         let one = |rank: &str, block_size| json!({rank: {"endpoint": "tcp://*:1", "block_size": block_size}});
         assert!(sources(one("rank0", 16)).is_err());
         assert!(sources(one("0", 0)).is_err());
+    }
+
+    fn declare(worker: &str, rank: u32, endpoint: &str) -> KvEventSourceConfig {
+        KvEventSourceConfig {
+            worker: worker.into(),
+            rank,
+            endpoint: endpoint.into(),
+            block_size: 128,
+            topic: "kv".into(),
+            replay_endpoint: Some("tcp://*:5567".into()),
+        }
+    }
+
+    #[test]
+    fn a_workers_declared_sources_are_its_ranks_as_its_own_report_would_give_them() {
+        let configs = [
+            declare("grpc://10.1.2.3:9000", 1, "tcp://*:5558"),
+            declare("grpc://10.1.2.3:9001/", 0, "tcp://10.9.9.9:5557"),
+            declare("http://10.1.2.4:8000", 0, "tcp://*:5557"),
+            declare("http://10.1.2.4:8000", 1, "tcp://*:5558"),
+        ];
+        // A gRPC worker's only rank, under the rank its batches name, at the worker's host.
+        let found = declared(&configs, "grpc://10.1.2.3:9000", true);
+        let want = KvEventSource {
+            endpoint: "tcp://10.1.2.3:5558".into(),
+            topic: "kv".into(),
+            block_size: 128,
+            replay_endpoint: Some("tcp://10.1.2.3:5567".into()),
+            offload: None,
+            first_batch_holds_events: true,
+        };
+        assert_eq!(found, BTreeMap::from([(1, want)]));
+        // A host the declaration names stays; a trailing slash on either URL is no other worker.
+        let found = declared(&configs, "grpc://10.1.2.3:9001", false);
+        assert_eq!(found[&0].endpoint, "tcp://10.9.9.9:5557");
+        assert!(!found[&0].first_batch_holds_events);
+        // Each rank of a worker with several.
+        let found = declared(&configs, "http://10.1.2.4:8000/", true);
+        let endpoints: Vec<_> = (found.iter())
+            .map(|(rank, source)| (*rank, source.endpoint.as_str()))
+            .collect();
+        assert_eq!(
+            endpoints,
+            [(0, "tcp://10.1.2.4:5557"), (1, "tcp://10.1.2.4:5558")]
+        );
+        // A worker no declaration names is asked for its own.
+        assert!(declared(&configs, "grpc://10.1.2.3:9002", true).is_empty());
+        assert!(declared(&[], "grpc://10.1.2.3:9000", true).is_empty());
+    }
+
+    #[test]
+    fn a_declared_source_names_a_worker_a_block_size_and_endpoints_the_router_can_dial() {
+        let source =
+            |edit: &dyn Fn(&mut serde_json::Value)| -> Result<KvEventSourceConfig, String> {
+                let mut body = json!({"worker": "grpc://10.1.2.3:9000", "endpoint": "tcp://*:5557",
+                "block_size": 128});
+                edit(&mut body);
+                let source: KvEventSourceConfig =
+                    serde_json::from_value(body).map_err(|e| e.to_string())?;
+                source.check().map(|()| source)
+            };
+        // Rank 0, no topic and no replay unless given.
+        let plain = source(&|_| {}).unwrap();
+        assert_eq!((plain.rank, plain.topic.as_str()), (0, ""));
+        assert_eq!(plain.replay_endpoint, None);
+        assert_eq!(plain.key(), ("grpc://10.1.2.3:9000", 0));
+        let full = source(&|body| {
+            body["rank"] = json!(3);
+            body["topic"] = json!("kv");
+            body["replay_endpoint"] = json!("ipc:///tmp/kv_replay");
+            body["worker"] = json!("http://node-7:8000/");
+        })
+        .unwrap();
+        assert_eq!(full.key(), ("http://node-7:8000", 3));
+        assert_eq!(
+            full.replay_endpoint.as_deref(),
+            Some("ipc:///tmp/kv_replay")
+        );
+        type Edit = fn(&mut serde_json::Value);
+        let refused: [(&str, Edit); 9] = [
+            ("no worker", |body| body["worker"] = json!("")),
+            ("a worker that is no URL", |body| {
+                body["worker"] = json!("10.1.2.3:9000")
+            }),
+            ("a DP rank in the URL", |body| {
+                body["worker"] = json!("http://10.1.2.3:8000@1")
+            }),
+            ("blocks of no token", |body| body["block_size"] = json!(0)),
+            ("no transport", |body| body["endpoint"] = json!("*:5557")),
+            ("no port", |body| body["endpoint"] = json!("tcp://10.1.2.3")),
+            ("a port the engine picks", |body| {
+                body["endpoint"] = json!("tcp://*:0")
+            }),
+            ("a replay endpoint that is none", |body| {
+                body["replay_endpoint"] = json!("5567")
+            }),
+            ("a field it does not know", |body| {
+                body["dp_rank"] = json!(1)
+            }),
+        ];
+        for (what, edit) in refused {
+            assert!(source(&edit).is_err(), "{what}");
+        }
+        for missing in ["worker", "endpoint", "block_size"] {
+            let without = source(&|body| {
+                body.as_object_mut().unwrap().remove(missing);
+            });
+            assert!(without.is_err(), "{missing}");
+        }
     }
 }

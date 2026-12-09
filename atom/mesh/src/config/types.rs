@@ -5,6 +5,7 @@ use serde::{Deserialize, Serialize};
 use super::{ConfigError, ConfigResult};
 use crate::{
     core::{prepare_pool::PoolConfig, runtime::default_prepare_workers, ConnectionMode},
+    kv_events::KvEventSourceConfig,
     kv_storage::StorageSourceConfig,
 };
 
@@ -95,6 +96,10 @@ pub struct RouterConfig {
     /// Follow the KV cache events each worker reports at `/kv_event_sources`.
     #[serde(default)]
     pub kv_events: bool,
+    /// With `kv_events`, where the DP ranks of workers that report no sources publish
+    /// theirs, as a gRPC worker's, one entry a rank; a worker named here is not asked.
+    #[serde(default)]
+    pub kv_event_sources: Vec<KvEventSourceConfig>,
     /// The admin port of each master of the Mooncake Store a worker offloads to.
     #[serde(default = "default_mooncake_admin_port")]
     pub mooncake_admin_port: u16,
@@ -662,6 +667,7 @@ impl Default for RouterConfig {
             worker_startup_check_interval_secs: 30,
             dp_aware: false,
             kv_events: false,
+            kv_event_sources: Vec::new(),
             mooncake_admin_port: default_mooncake_admin_port(),
             kv_storage_deadline_ms: default_kv_storage_deadline_ms(),
             kv_storage_sources: Vec::new(),

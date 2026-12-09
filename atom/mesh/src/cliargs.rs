@@ -7,6 +7,7 @@ use crate::{
         RoutingMode, TokenizerCacheConfig,
     },
     core::ConnectionMode,
+    kv_events::KvEventSourceConfig,
     kv_storage::StorageSourceConfig,
     observability::metrics::PrometheusConfig,
     server::{ServerConfig, ServerTlsConfig},
@@ -100,6 +101,13 @@ pub fn filter_decode_args_from(raw_args: &[String]) -> Vec<String> {
     }
 
     filtered_args
+}
+
+/// A `--kv-event-source`: the source's JSON, checked.
+fn parse_event_source(value: &str) -> Result<KvEventSourceConfig, String> {
+    let source: KvEventSourceConfig = serde_json::from_str(value).map_err(|e| e.to_string())?;
+    source.check()?;
+    Ok(source)
 }
 
 /// A `--kv-storage-source`: the store's JSON, checked.
@@ -295,10 +303,22 @@ pub struct CliArgs {
     pub dp_aware: bool,
 
     /// Follow the KV cache events each worker reports at /kv_event_sources (ATOM, vLLM),
-    /// replaying missed batches from engines that keep them
-    /// (ATOM_KV_EVENTS_REPLAY_ENDPOINT); /kv_events/sources shows every subscription
+    /// or publishes where --kv-event-source says, replaying missed batches from engines
+    /// that keep them (ATOM_KV_EVENTS_REPLAY_ENDPOINT); /kv_events/sources shows every
+    /// subscription
     #[arg(long, default_value_t = false, help_heading = "Routing Policy")]
     pub kv_events: bool,
+
+    /// With --kv-events, where a DP rank of a worker publishes its KV events, as JSON;
+    /// repeat it for each rank. For a worker that serves no /kv_event_sources, as one
+    /// reached over gRPC (its engine starts no HTTP server):
+    /// {"worker":"grpc://<host>:<port>","rank":<the rank's number in its batches, 0 if
+    /// left out>,"endpoint":"tcp://*:<the port the rank binds>","block_size":<tokens per
+    /// hashed block>,"replay_endpoint":"tcp://*:<port>","topic":"<the publisher's>"}. A
+    /// wildcard host stands for the worker's. A worker named here is not asked for its
+    /// sources
+    #[arg(long = "kv-event-source", value_parser = parse_event_source, help_heading = "Routing Policy")]
+    pub kv_event_source: Vec<KvEventSourceConfig>,
 
     /// With --kv-events, the admin port (--metrics_port) of each master of the Mooncake
     /// Store a worker reports offloading to; /kv_storage/sources shows every store and its
@@ -801,6 +821,7 @@ impl CliArgs {
             .maybe_tool_call_parser(self.tool_call_parser.as_ref())
             .dp_aware(self.dp_aware)
             .kv_events(self.kv_events)
+            .kv_event_sources(self.kv_event_source.clone())
             .mooncake_admin_port(self.mooncake_admin_port)
             .kv_storage_deadline_ms(self.kv_storage_deadline_ms)
             .kv_storage_sources(self.kv_storage_source.clone())
@@ -1000,6 +1021,45 @@ mod tests {
             assert!(error.to_string().contains("kv_storage_sources"), "{error}");
         }
         assert!(CliArgs::default().kv_storage_source.is_empty());
+    }
+
+    #[test]
+    fn cli_kv_event_sources_map_to_router_config() {
+        let source = |port: u16, rank: u32| {
+            format!(
+                r#"{{"worker":"grpc://10.0.0.5:{port}","rank":{rank},"endpoint":"tcp://*:5557","block_size":128}}"#
+            )
+        };
+        let (first, second) = (source(31001, 0), source(31002, 1));
+        let flags = ["atomesh", "--kv-events", "--kv-event-source", &first];
+        let args = CliArgs::try_parse_from(flags.into_iter().chain(["--kv-event-source", &second]));
+        let config = args.unwrap().to_router_config(Vec::new()).unwrap();
+        let declared: Vec<(&str, u32)> = (config.kv_event_sources.iter())
+            .map(|source| (source.worker.as_str(), source.rank))
+            .collect();
+        assert_eq!(
+            declared,
+            [("grpc://10.0.0.5:31001", 0), ("grpc://10.0.0.5:31002", 1)]
+        );
+        // One the router could not follow is refused on the command line.
+        for bad in [
+            "{}".to_string(),
+            first.replace(r#""block_size":128"#, r#""block_size":0"#),
+            first.replace("tcp://*:5557", "*:5557"),
+            first.replace("grpc://10.0.0.5:31001", "grpc://10.0.0.5:31001@0"),
+            first.replace(r#""rank":0"#, r#""rank":0,"dp_rank":1"#),
+        ] {
+            let args = CliArgs::try_parse_from(["atomesh", "--kv-event-source", &bad]);
+            assert!(args.is_err(), "{bad}");
+        }
+        // Declared sources are followed with --kv-events, one for a rank of a worker.
+        let no_events = CliArgs::try_parse_from(["atomesh", "--kv-event-source", &first]);
+        let twice = flags.into_iter().chain(["--kv-event-source", &first]);
+        for refused in [no_events, CliArgs::try_parse_from(twice)] {
+            let error = refused.unwrap().to_router_config(Vec::new()).unwrap_err();
+            assert!(error.to_string().contains("kv_event_sources"), "{error}");
+        }
+        assert!(CliArgs::default().kv_event_source.is_empty());
     }
 
     #[test]
@@ -1236,6 +1296,7 @@ impl Default for CliArgs {
             dp_sticky_rebalance_slack: 0,
             dp_aware: false,
             kv_events: false,
+            kv_event_source: Vec::new(),
             mooncake_admin_port: 9003,
             kv_storage_deadline_ms: 3,
             kv_storage_source: Vec::new(),

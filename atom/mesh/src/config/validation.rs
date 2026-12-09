@@ -293,6 +293,27 @@ impl ConfigValidator {
             });
         }
 
+        let mut declared = std::collections::BTreeSet::new();
+        for source in &config.kv_event_sources {
+            let refused = |reason: String| ConfigError::InvalidValue {
+                field: "kv_event_sources".to_string(),
+                value: format!("{} rank {}", source.worker, source.rank),
+                reason,
+            };
+            source.check().map_err(refused)?;
+            if !declared.insert(source.key()) {
+                return Err(refused(
+                    "Two sources are declared for this rank of the worker".to_string(),
+                ));
+            }
+            if !config.kv_events {
+                return Err(refused(
+                    "A declared KV event source is followed with kv_events (--kv-events)"
+                        .to_string(),
+                ));
+            }
+        }
+
         let mut ids = std::collections::BTreeSet::new();
         for source in &config.kv_storage_sources {
             let refused = |reason: String| ConfigError::InvalidValue {

@@ -363,7 +363,7 @@ port only atomesh can reach (see `docs/environment_variables.md`).
 | `GET` / `PUT` / `DELETE` | `/workers/{id}` | Inspect, update, or remove worker |
 | `POST` | `/flush_cache` | Flush cache across HTTP workers |
 | `GET` | `/get_loads` | Sample current worker loads |
-| `GET` | `/kv_events/sources` | With `--kv-events`: each followed worker rank's KV event stream and what it carried. A worker not followed, as with the engine's KV events off (`ATOM_KV_EVENTS_ENABLE`) or sources that cannot be read, has no row, as if not registered; the log says why |
+| `GET` | `/kv_events/sources` | With `--kv-events`: each followed worker rank's KV event stream and what it carried. A worker not followed, as with the engine's KV events off (`ATOM_KV_EVENTS_ENABLE`), sources that cannot be read, or a gRPC worker with no `--kv-event-source`, has no row, as if not registered; the log says why |
 | `GET` | `/kv_storage/sources` | With `--kv-events`: each Mooncake Store the workers report offloading to and each store declared with `--kv-storage-source`, its readers, and each pool master's answer, asked meanwhile at `--mooncake-admin-port` or at the declared admin URL: tainted or not. Also whether the store's lookup breaker is open (`breaker_open`) and how long its last lookup took (`last_lookup_us`): `false` and `null` until a lookup, as at `--kv-storage-weight` 0. Of a declared store also `rule_check`: its key rule against the block hashes its readers' engines publish, and the store asked for the blocks they stored |
 
 ## Load balancing
@@ -397,6 +397,30 @@ vllm serve <model> --enable-prefix-caching --kv-events-config \
   '{"enable_kv_cache_events": true, "publisher": "zmq", "endpoint": "tcp://*:5557", "replay_endpoint": "tcp://*:5567", "topic": "kv"}'
 atomesh launch --backend vllm --policy cache_aware --kv-events --worker-urls http://<host>:8000
 ```
+
+A worker that cannot report its sources is followed where the router is told its ranks
+publish, with `--kv-event-source`, once per DP rank. That is a worker reached over gRPC:
+`vllm serve --grpc` starts no HTTP server, so the router can read neither
+`/kv_event_sources` nor the block size on `/metrics`. The engine publishes as it does
+behind HTTP. Give the router the port each rank binds (vLLM adds a rank's number to the
+port of its `--kv-events-config`), the rank as its batches name it (the engine's
+`--data-parallel-rank`; 0, the default, without DP) and the tokens of a hashed block
+(`--block-size`, times the DCP world size):
+
+```bash
+vllm serve <model> --grpc --port 31001 --enable-prefix-caching --block-size 128 --kv-events-config \
+  '{"enable_kv_cache_events": true, "publisher": "zmq", "endpoint": "tcp://*:5557", "replay_endpoint": "tcp://*:5567", "topic": "kv"}'
+atomesh launch --policy cache_aware --kv-events --worker-urls grpc://<host>:31001 --kv-event-source \
+  '{"worker": "grpc://<host>:31001", "rank": 0, "endpoint": "tcp://*:5557", "block_size": 128,
+    "replay_endpoint": "tcp://*:5567", "topic": "kv"}'
+```
+
+`worker` is the worker's URL as it is registered, without a DP rank; a wildcard host in
+an endpoint stands for the worker's. A worker a `--kv-event-source` names is not asked
+for its sources, an HTTP one neither: the declaration stands for its report. A gRPC
+worker with none declared is registered and not followed, and the log says so. A store
+the worker reads is declared as for an HTTP worker (`--kv-storage-source`, below), with
+the worker's `grpc://` URL among its `readers`.
 
 Of a hybrid model, whose KV cache has several groups (DeepSeek-V4.1 on vLLM has six),
 the router follows the full-attention group: the first group a store names with a
