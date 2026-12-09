@@ -491,6 +491,14 @@ pub enum PolicyConfig {
         /// `ATOM_DP_LB_REQ_EQUIV` (default: 512)
         #[serde(default = "default_request_token_equivalent")]
         request_token_equivalent: u64,
+        /// Tokens a worker whose engine would load part of the prompt from its store
+        /// is charged for the load, whatever its size (default: 0)
+        #[serde(default)]
+        store_load_cost: u64,
+        /// The most tokens one request is charged to its worker's prefill queue
+        /// (default: 0, all it computes)
+        #[serde(default)]
+        prefill_charge_cap: u64,
         /// Seconds between text tree evictions (default: 120)
         #[serde(default = "default_agentic_eviction_interval_secs")]
         eviction_interval_secs: u64,
@@ -1143,6 +1151,8 @@ mod tests {
             agentic,
             PolicyConfig::Agentic {
                 request_token_equivalent: 512,
+                store_load_cost: 0,
+                prefill_charge_cap: 0,
                 eviction_interval_secs: 120,
                 max_tree_size: 67108864,
             }

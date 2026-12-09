@@ -284,6 +284,19 @@ pub struct CliArgs {
     #[arg(long, default_value_t = crate::policies::DEFAULT_REQUEST_TOKEN_EQUIVALENT, help_heading = "Routing Policy")]
     pub agentic_request_token_equivalent: u64,
 
+    /// With --kv-storage-weight above 0, tokens agentic charges a worker whose engine
+    /// would load part of the prompt from the store it reads, once a request whatever
+    /// the load's size: a request leaves the worker whose device cache holds its prefix
+    /// only for a queue longer than a load. 0 charges none
+    #[arg(long, default_value_t = 0, help_heading = "Routing Policy")]
+    pub agentic_store_load_cost: u64,
+
+    /// The most tokens agentic charges one request to its worker's prefill queue: what
+    /// the engine gives a long prompt of one step (vLLM's --long-prefill-token-threshold).
+    /// 0 charges all the request computes
+    #[arg(long, default_value_t = 0, help_heading = "Routing Policy")]
+    pub agentic_prefill_charge_cap: u64,
+
     /// dp_sticky in a prefill pool: move an established session that was not placed on
     /// its parent's worker, at its next request, to the least-loaded worker when its
     /// worker's prefill load (in-flight prompt tokens plus the request-equivalent per
@@ -673,6 +686,8 @@ impl CliArgs {
             },
             "agentic" => PolicyConfig::Agentic {
                 request_token_equivalent: self.agentic_request_token_equivalent,
+                store_load_cost: self.agentic_store_load_cost,
+                prefill_charge_cap: self.agentic_prefill_charge_cap,
                 eviction_interval_secs: self.eviction_interval,
                 max_tree_size: self.max_tree_size,
             },
@@ -1265,6 +1280,25 @@ mod tests {
         let args = cli.expect("agentic is a prefill policy").router_args;
         let expected = PolicyConfig::Agentic {
             request_token_equivalent: 256,
+            store_load_cost: 0,
+            prefill_charge_cap: 0,
+            eviction_interval_secs: 120,
+            max_tree_size: 67108864,
+        };
+        let parsed = args.parse_policy(args.prefill_policy.as_deref().unwrap());
+        assert_eq!(format!("{parsed:?}"), format!("{expected:?}"));
+    }
+
+    #[test]
+    fn cli_accepts_agentic_with_a_load_cost_and_a_charge_cap() {
+        let flags = "atomesh --pd-disaggregation --prefill-policy agentic \
+                     --agentic-store-load-cost 65536 --agentic-prefill-charge-cap 8192";
+        let cli = Cli::try_parse_from(flags.split_whitespace());
+        let args = cli.expect("both are agentic's").router_args;
+        let expected = PolicyConfig::Agentic {
+            request_token_equivalent: 512,
+            store_load_cost: 65536,
+            prefill_charge_cap: 8192,
             eviction_interval_secs: 120,
             max_tree_size: 67108864,
         };
@@ -1292,6 +1326,8 @@ impl Default for CliArgs {
             prefix_token_count: 256,
             prefix_hash_load_factor: 1.25,
             agentic_request_token_equivalent: crate::policies::DEFAULT_REQUEST_TOKEN_EQUIVALENT,
+            agentic_store_load_cost: 0,
+            agentic_prefill_charge_cap: 0,
             dp_sticky_rebalance_factor: None,
             dp_sticky_rebalance_slack: 0,
             dp_aware: false,

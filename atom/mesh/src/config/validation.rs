@@ -139,9 +139,9 @@ impl ConfigValidator {
             }
             PolicyConfig::DpSticky { .. } => {}
             PolicyConfig::Agentic {
-                request_token_equivalent: _,
                 eviction_interval_secs,
                 max_tree_size,
+                ..
             } => {
                 if *eviction_interval_secs == 0 {
                     return Err(ConfigError::InvalidValue {
@@ -823,6 +823,8 @@ mod tests {
     fn test_validate_agentic_places_prefill_only() {
         let agentic = PolicyConfig::Agentic {
             request_token_equivalent: 512,
+            store_load_cost: 0,
+            prefill_charge_cap: 0,
             eviction_interval_secs: 60,
             max_tree_size: 1000,
         };

@@ -1,8 +1,9 @@
 //! `agentic`: places each request on the worker (`url@rank`) with the lowest
 //! prefill cost, weighing the prefix the worker's GPU KV cache holds, and what its
 //! engine will load from the store it reads at `--kv-storage-weight`, against the
-//! prefill queued on it. [`AgenticCost`] scores snapshots and owns no state;
-//! [`AgenticPolicy`] feeds it live hits and load and reports the prefill charge.
+//! prefill queued on it and, where one is set, the fixed cost of a load. [`AgenticCost`]
+//! scores snapshots and owns no state; [`AgenticPolicy`] feeds it live hits and load and
+//! reports the prefill charge.
 
 use std::sync::{Arc, OnceLock};
 
@@ -16,11 +17,12 @@ use super::{
 };
 use crate::{core::Worker, kv_index::PrefixMatchProvider};
 
-/// The agentic cost's weight:
+/// The agentic cost's weights:
 ///
 /// ```text
 /// cost = inflight_prefill_tokens + uncached_tokens
 ///      + request_token_equivalent * inflight_requests
+///      + store_load_cost      (a worker whose engine would load from its store)
 /// ```
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct AgenticCost {
@@ -29,12 +31,26 @@ pub struct AgenticCost {
     /// equal so the router and the engine rank a rank's load the same way.
     /// Default: 512.
     pub request_token_equivalent: u64,
+    /// What a load from the store costs its request, in tokens of prefill queue,
+    /// whatever the load's size: the engine fetches the blocks before it schedules
+    /// the request. A worker whose engine would load part of the prompt is charged
+    /// it once, so with a store every worker reads a request leaves the worker whose
+    /// device holds its prefix only for a queue longer than a load. Default: 0, a
+    /// load costs what `--kv-storage-weight` takes off its tokens and no more.
+    pub store_load_cost: u64,
+    /// The most tokens one request is charged to its worker's prefill queue. An
+    /// engine that prefills a long prompt in chunks gives it that many tokens of a
+    /// step and no more, so what it computes past them is not ahead of the requests
+    /// that follow. Default: 0, the request is charged all it computes.
+    pub prefill_charge_cap: u64,
 }
 
 impl Default for AgenticCost {
     fn default() -> Self {
         Self {
             request_token_equivalent: super::DEFAULT_REQUEST_TOKEN_EQUIVALENT,
+            store_load_cost: 0,
+            prefill_charge_cap: 0,
         }
     }
 }
@@ -53,16 +69,21 @@ pub struct Candidate {
     pub inflight_prefill_tokens: usize,
     /// Requests assigned to this worker that have not completed.
     pub inflight_requests: usize,
+    /// Whether the worker's engine would load some of `cached_tokens` from the store
+    /// it reads: it is then charged `store_load_cost`.
+    pub loads_from_store: bool,
 }
 
 impl Candidate {
-    /// `worker`'s in-flight prefill tokens and requests, at `worker_index`.
+    /// `worker`'s in-flight prefill tokens and requests, at `worker_index`, with
+    /// nothing to load from a store.
     pub fn of(worker_index: usize, worker: &dyn Worker, cached_tokens: Option<usize>) -> Self {
         Self {
             worker_index,
             cached_tokens,
             inflight_prefill_tokens: worker.prefill_tokens(),
             inflight_requests: worker.load(),
+            loads_from_store: false,
         }
     }
 }
@@ -89,10 +110,24 @@ impl AgenticCost {
     /// Score one candidate.
     pub fn score(&self, prompt_tokens: usize, candidate: &Candidate) -> Selection {
         let uncached_tokens = prompt_tokens.saturating_sub(candidate.cached_tokens.unwrap_or(0));
+        let load = if candidate.loads_from_store {
+            u128::from(self.store_load_cost)
+        } else {
+            0
+        };
         Selection {
             worker_index: candidate.worker_index,
             uncached_tokens,
-            cost: self.inflight_load(candidate) + uncached_tokens as u128,
+            cost: self.inflight_load(candidate) + uncached_tokens as u128 + load,
+        }
+    }
+
+    /// What a request that computes `tokens` is charged to its worker's prefill queue:
+    /// `tokens`, up to `prefill_charge_cap` where one is set.
+    pub fn charged(&self, tokens: usize) -> usize {
+        match usize::try_from(self.prefill_charge_cap) {
+            Ok(0) | Err(_) => tokens,
+            Ok(cap) => tokens.min(cap),
         }
     }
 
@@ -157,8 +192,10 @@ enum Hits {
 ///
 /// A request the KV event index can match takes its hits from the index: what each
 /// worker's device cache holds, and, where a store counts (`--kv-storage-weight`), what
-/// its engine will load from the store it reads, counted at that weight. The worker
-/// selected is charged what it computes, the prompt less both. Others (without tokens,
+/// its engine will load from the store it reads, counted at that weight, with the
+/// cost of a load (`--agentic-store-load-cost`) on a worker that would load. The worker
+/// selected is charged what it computes, the prompt less both, up to the cap on a
+/// request's charge (`--agentic-prefill-charge-cap`). Others (without tokens,
 /// with media, or with no candidate's events indexed) take their hits from a text tree
 /// of the requests this policy placed, which only credits the healthy candidate holding
 /// the longest text match.
@@ -320,10 +357,16 @@ impl LoadBalancingPolicy for AgenticPolicy {
             (None, None) => (Hits::Unmatched, vec![None; workers.len()]),
         };
 
+        // What a worker's device holds of the prompt by the index, and whether its engine
+        // would load more from its store: a load, whatever its size, is charged its cost.
+        let on_device = |idx: usize| device_hits.as_ref().and_then(|hits| hits[idx]);
+        let loads_from_store =
+            |idx: usize| on_device(idx).is_some_and(|device| loads(idx, device) > Some(0));
         let candidates: Vec<Candidate> = healthy
             .iter()
-            .map(|&idx| {
-                Candidate::of(
+            .map(|&idx| Candidate {
+                loads_from_store: loads_from_store(idx),
+                ..Candidate::of(
                     idx,
                     workers[idx].as_ref(),
                     hits[idx].map(|cached| cached.min(prompt_tokens)),
@@ -349,10 +392,10 @@ impl LoadBalancingPolicy for AgenticPolicy {
             .unwrap_or(0);
         let reused = prompt_tokens - selection.uncached_tokens;
         // The selected worker computes what neither its device cache holds nor its engine
-        // loads from its store, and its queue is charged that alone: a load waits on a
-        // store while the GPU serves others. Its engine reports both cached. A store that
-        // did not answer is taken to hold nothing, and the decision then carries no
-        // estimate: what the engine loads from it is not known.
+        // loads from its store, and its queue is charged that alone, up to the cap on a
+        // request's charge: a load waits on a store while the GPU serves others. Its engine
+        // reports both cached. A store that did not answer is taken to hold nothing, and
+        // the decision then carries no estimate: what the engine loads from it is not known.
         let held = (device_hits.as_ref()).and_then(|hits| hits[selection.worker_index]);
         let loaded = held.map(|device| loads(selection.worker_index, device));
         let cached = match (held, loaded) {
@@ -366,11 +409,19 @@ impl LoadBalancingPolicy for AgenticPolicy {
         let answered = loaded.is_none_or(|loaded| loaded.is_some());
         let estimate = ratio(cached).filter(|_| answered);
         let selected_known = hits[selection.worker_index].is_some();
+        // The selected worker loads from its store what another candidate's device holds:
+        // with a store's tokens counted in full the two are credited alike, and the other's
+        // queue outweighed the load as it outweighs the reuse where it is credited more.
+        let longest_on_device = healthy.iter().filter_map(|&idx| on_device(idx)).max();
+        let left_a_device_hit = loads_from_store(selection.worker_index)
+            && on_device(selection.worker_index) < longest_on_device;
         let (branch, estimated_hit_ratio) = match source {
             Hits::Index if longest == 0 => ("miss", estimate.filter(|_| selected_known)),
-            // Another candidate is credited more: its queue outweighed the reuse, whatever
-            // the selected one loads.
-            Hits::Index if reused != longest => ("relocate", estimate.filter(|_| selected_known)),
+            // Another candidate is credited more, or holds on its device what the selected
+            // one loads: its queue outweighed the reuse, whatever the selected one loads.
+            Hits::Index if reused != longest || left_a_device_hit => {
+                ("relocate", estimate.filter(|_| selected_known))
+            }
             Hits::Index => ("hit", estimate),
             Hits::Text if longest == 0 => ("text_miss", None),
             Hits::Text if reused == longest => ("text_hit", ratio(reused)),
@@ -383,7 +434,7 @@ impl LoadBalancingPolicy for AgenticPolicy {
                 .then(|| ratio(longest))
                 .flatten(),
             estimated_hit_ratio,
-            prefill_tokens: Some(prompt_tokens - cached),
+            prefill_tokens: Some(self.cost.charged(prompt_tokens - cached)),
         };
         (Some(selection.worker_index), decision)
     }
@@ -420,6 +471,7 @@ mod tests {
             cached_tokens: cached,
             inflight_prefill_tokens: queued,
             inflight_requests: requests,
+            loads_from_store: false,
         }
     }
 
@@ -457,6 +509,7 @@ mod tests {
 
         let requests_free = AgenticCost {
             request_token_equivalent: 0,
+            ..AgenticCost::default()
         };
         let selected = requests_free.select_worker(1_024, &workers).unwrap();
         assert_eq!((selected.worker_index, selected.cost), (0, 512));
@@ -518,6 +571,55 @@ mod tests {
         assert!(
             counts.iter().all(|&count| (800..1_200).contains(&count)),
             "{counts:?}"
+        );
+    }
+
+    /// A worker whose engine would load from its store pays `store_load_cost` once,
+    /// whatever it loads: of two workers credited alike, the one whose device holds the
+    /// prefix keeps the request until its queue is longer by a load.
+    #[test]
+    fn a_load_from_the_store_costs_its_worker_a_fixed_charge() {
+        let cost = AgenticCost {
+            store_load_cost: 40,
+            ..AgenticCost::default()
+        };
+        let loading = Candidate {
+            loads_from_store: true,
+            ..candidate(1, Some(100), 0, 0)
+        };
+        let picked = |candidates: &[Candidate]| {
+            let selection = cost.select_worker(100, candidates).expect("a candidate");
+            (selection.worker_index, selection.cost)
+        };
+        // 41 queued on the device hit against a load of 40.
+        assert_eq!(picked(&[candidate(0, Some(100), 41, 0), loading]), (1, 40));
+        // 39 queued against the same load: the device hit keeps it.
+        assert_eq!(picked(&[candidate(0, Some(100), 39, 0), loading]), (0, 39));
+        // Without the charge a load is free, as before, and the in-flight term that
+        // `dp_sticky` places by has none of it.
+        let free = AgenticCost::default();
+        assert_eq!(
+            (free.store_load_cost, free.score(100, &loading).cost),
+            (0, 0)
+        );
+        assert_eq!(cost.inflight_load(&loading), 0);
+    }
+
+    /// A request is charged what it computes up to the cap, where one is set.
+    #[test]
+    fn a_request_is_charged_no_more_than_the_cap() {
+        let capped = AgenticCost {
+            prefill_charge_cap: 8192,
+            ..AgenticCost::default()
+        };
+        assert_eq!(capped.charged(300_000), 8192);
+        assert_eq!(capped.charged(8192), 8192);
+        assert_eq!(capped.charged(100), 100);
+        assert_eq!(capped.charged(0), 0);
+        let uncapped = AgenticCost::default();
+        assert_eq!(
+            (uncapped.prefill_charge_cap, uncapped.charged(300_000)),
+            (0, 300_000)
         );
     }
 
@@ -602,7 +704,13 @@ mod tests {
     fn agentic(request_token_equivalent: u64, index: Option<&Arc<Index>>) -> AgenticPolicy {
         let cost = AgenticCost {
             request_token_equivalent,
+            ..AgenticCost::default()
         };
+        priced(cost, index)
+    }
+
+    /// `agentic` with `cost`, on `index`'s hits where there is one.
+    fn priced(cost: AgenticCost, index: Option<&Arc<Index>>) -> AgenticPolicy {
         let config = AgenticConfig {
             cost,
             eviction_interval_secs: 0,
@@ -700,10 +808,16 @@ mod tests {
         // once.
         let loads = (Some(1), "hit", Some(0.8), Some(20));
         assert_eq!(decided(0.5, true).await, (loads, 1));
-        // At 1 a load is as good as a device hit: both are credited 80, and either is a
-        // `hit` charged 20.
-        let ((_, branch, estimate, charged), _) = decided(1.0, true).await;
-        assert_eq!((branch, estimate, charged), ("hit", Some(0.8), Some(20)));
+        // At 1 a load is as good as a device hit: both are credited 80 and charged 20,
+        // and one is selected at random. b, whose device holds the more, is a `hit`; a
+        // loads what b's device holds, a `relocate`.
+        let ((selected, branch, estimate, charged), _) = decided(1.0, true).await;
+        let expected = if selected == Some(1) {
+            "hit"
+        } else {
+            "relocate"
+        };
+        assert_eq!((branch, estimate, charged), (expected, Some(0.8), Some(20)));
         // At 0, the default, no store is asked.
         let on_device = (Some(1), "hit", Some(0.6), Some(40));
         assert_eq!(decided(0.0, true).await, (on_device, 0));
@@ -736,6 +850,75 @@ mod tests {
         // Without the queue b is selected for what its device holds.
         let on_device = (Some(1), "hit", Some(0.6), Some(40));
         assert_eq!(decide(&policy, &workers, &info).await, on_device);
+    }
+
+    /// With a store's tokens counted in full every worker that reads it is credited
+    /// alike. The load's cost then decides: a request leaves the worker whose device
+    /// holds its prefix only for a queue longer than a load, and that is a `relocate`.
+    #[tokio::test]
+    async fn a_request_leaves_its_device_hit_only_for_a_queue_longer_than_a_load() {
+        let workers = workers();
+        let tokens: Vec<u32> = (0..100).collect();
+        let info = SelectWorkerInfo {
+            tokens: Some(&tokens),
+            ..Default::default()
+        };
+        // The store both read holds the prompt's first 80 tokens. a's device holds them
+        // too; b's holds none, and b would load the 80. Either computes 20.
+        let held = vec![(A, Some(80)), (B, Some(80))];
+        let index = stored(vec![(A, 80), (B, 0)], 1.0, held);
+        let cost = AgenticCost {
+            store_load_cost: 40,
+            ..AgenticCost::default()
+        };
+        let policy = priced(cost, Some(&index));
+        let stays = (Some(0), "hit", Some(0.8), Some(20));
+        assert_eq!(decide(&policy, &workers, &info).await, stays);
+        // 39 queued on a against b's load of 40: a keeps it.
+        workers[0].charge_prefill_tokens(39);
+        assert_eq!(decide(&policy, &workers, &info).await, stays);
+        workers[0].release_prefill_tokens(39);
+        // 41 queued: b costs less. Its engine loads the 80 and reports them cached.
+        workers[0].charge_prefill_tokens(41);
+        let leaves = (Some(1), "relocate", Some(0.8), Some(20));
+        assert_eq!(decide(&policy, &workers, &info).await, leaves);
+        // Without the cost a single queued token moves it, and it is a `relocate` too.
+        workers[0].release_prefill_tokens(40);
+        let free = priced(AgenticCost::default(), Some(&index));
+        assert_eq!(decide(&free, &workers, &info).await, leaves);
+        workers[0].release_prefill_tokens(1);
+        // A store that gives no answer is taken to hold nothing: no load, no cost.
+        let silent = stored(vec![(A, 0), (B, 0)], 1.0, vec![(A, None), (B, None)]);
+        let policy = priced(cost, Some(&silent));
+        let (_, branch, estimate, charged) = decide(&policy, &workers, &info).await;
+        assert_eq!((branch, estimate, charged), ("miss", None, Some(100)));
+    }
+
+    /// The worker selected is charged what it computes up to the cap: a long prompt
+    /// weighs on its worker's queue as much as the engine gives it of a step.
+    #[tokio::test]
+    async fn the_charge_of_a_long_prefill_is_capped() {
+        let workers = workers();
+        let tokens: Vec<u32> = (0..100).collect();
+        let info = SelectWorkerInfo {
+            tokens: Some(&tokens),
+            ..Default::default()
+        };
+        let index = index(vec![(A, 96), (B, 0)]);
+        let cost = AgenticCost {
+            prefill_charge_cap: 30,
+            ..AgenticCost::default()
+        };
+        let policy = priced(cost, Some(&index));
+        // a computes 4, under the cap.
+        let hit = (Some(0), "hit", Some(0.96), Some(4));
+        assert_eq!(decide(&policy, &workers, &info).await, hit);
+        // b computes the whole prompt and is charged 30 of it; the estimate is of what
+        // its engine will report, not of the charge.
+        workers[0].charge_prefill_tokens(97);
+        let relocate = (Some(1), "relocate", Some(0.0), Some(30));
+        assert_eq!(decide(&policy, &workers, &info).await, relocate);
+        workers[0].release_prefill_tokens(97);
     }
 
     /// A worker the index does not know is credited nothing, whatever the store it reads
