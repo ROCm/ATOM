@@ -480,8 +480,7 @@ def _body(
         # CTAs (which wrote prefix(M-1)'s slices) once FING is in
         enter_stage("k2.mlaprep")
         cp = pr.prep_context(c, key.prep_nblocks + 1, key.prep_eps, key.prep_out_eps)
-        if bid < NA:
-            pr.p0_seam(cp, bid)
+        pr.p0_on(cp, bid)
         # P1 past the lnorm CTAs, after their own work; P2 on P0's first 2 S
         # CTAs, after it (it waits on P1, P1 on P0)
         pr.p1_on(c, bid)

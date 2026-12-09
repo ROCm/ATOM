@@ -379,6 +379,13 @@ def p0_seam(cp, j):
     p0_mix_q(cp, j)
 
 
+@traced
+def p0_on(cp, bid):
+    """CTA ``bid``'s P0 slice: the first NA CTAs run one each."""
+    if bid < NA:
+        p0_seam(cp, bid)
+
+
 # ------------------------------------------------------- P1 q_a / kv_a GEMV
 @traced
 def p1_task(c, j):

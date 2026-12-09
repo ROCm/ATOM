@@ -170,8 +170,7 @@ def _build(s: int, build: str, neox: bool = True):
         # K2's tail (``layer._body`` after ``k2.final``), stage by stage
         if const_expr("p0" in stages):
             cp = pr.prep_context(c, NS, EPS, EPS)
-            if bid < NA:
-                pr.p0_seam(cp, bid)
+            pr.p0_on(cp, bid)
         if const_expr("p1" in stages):
             pr.p1_on(c, bid)
         if const_expr("p2" in stages):
