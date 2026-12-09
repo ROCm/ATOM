@@ -112,6 +112,7 @@ from atom.mono.device.ops import (
     fp8_pack4,
     fp8x8_bf16_pk,
     hw_rsq,
+    ld_f32,
     mfma_bf16,
     row_sum,
     rsrc,
@@ -391,7 +392,7 @@ def p1_task(c, j):
     g = lane // ROWS
     row0 = j * ROWS
     # the weights in flight across the wait for P0
-    gops = mp.w8_loads(lane, wave, a["w_qa"], row0, HIDDEN)
+    gops = gemv.loads(lane, wave, a["w_qa"], row0, HIDDEN, w8=True)
     if tid < NA:
         c["poll"]([(c["pxrdy"], tid, 1)])
     gpu.barrier()
@@ -418,7 +419,7 @@ def p1_task(c, j):
         for i in range_constexpr(g0, g1):
             kk = ((i - g0) * WAVES + wave) * gemv.KCH + g * 8
             for q in range_constexpr(4):
-                wa = mp.w8_operand(gops[i][q])
+                wa = gemv.operand(gops[i][q], w8=True)
                 for jt in range_constexpr(len(tiles)):
                     d = fx.Vector(
                         fx.ptr_load(
@@ -444,9 +445,7 @@ def p1_task(c, j):
             outs = []
             for e in range_constexpr(2):
                 r = 2 * rp + e
-                outs.append(
-                    (row_sum(red, r, tt) * xs) * mp.w8_scale(a["w_qa_s"], row0 + r)
-                )
+                outs.append((row_sum(red, r, tt) * xs) * ld_f32(a["w_qa_s"], row0 + r))
             bo.buffer_store(
                 bf16_pair(outs[0], outs[1]).bitcast(fx.Int32),
                 r_out,

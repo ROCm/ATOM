@@ -53,6 +53,7 @@ from atom.mono.device.ops import (
     fp8x8_bf16_pk,
     hw_rcp,
     hw_rsq,
+    ld_f32,
     mfma_bf16,
     pin_v,
     row_sum,
@@ -319,7 +320,7 @@ def p3_task(c, j):
     xl = c["prep_xl"]
     g = lane // ROWS
     row0 = j * ROWS
-    gops = mp.w8_loads(lane, wave, a["w_qb"], row0, QB_K)
+    gops = gemv.loads(lane, wave, a["w_qb"], row0, QB_K, w8=True)
     if tid < s:
         c["poll"]([(c["p2done"], tid, 1)])
     gpu.barrier()
@@ -334,7 +335,7 @@ def p3_task(c, j):
         live = ch < nch
         kk = fx.min(ch, nch - 1) * gemv.KCH + g * 8
         for q in range_constexpr(4):
-            wa = mp.w8_operand(gops[i][q])
+            wa = gemv.operand(gops[i][q], w8=True)
             for jt in range_constexpr(len(tiles)):
                 d = fx.Vector(
                     fx.ptr_load(
@@ -363,9 +364,7 @@ def p3_task(c, j):
             outs = []
             for e in range_constexpr(2):
                 r = 2 * rp + e
-                outs.append(
-                    (row_sum(red, r, tt) * qs) * mp.w8_scale(a["w_qb_s"], row0 + r)
-                )
+                outs.append((row_sum(red, r, tt) * qs) * ld_f32(a["w_qb_s"], row0 + r))
             bo.buffer_store(
                 bf16_pair(outs[0], outs[1]).bitcast(fx.Int32),
                 r_out,

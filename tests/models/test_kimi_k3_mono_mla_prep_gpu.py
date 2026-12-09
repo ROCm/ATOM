@@ -58,6 +58,7 @@ from atom.mono.device.ops import kernel_symbol, load_ptr64
 from atom.mono.device.sync import Mailbox, preg, sreg
 from atom.mono.plan.execution import BLOCKS, THREADS, WAVES
 from atom.mono.plan.layout import PeerLayout, Writers, pair_layout
+from atom.mono.weights.packing import pack_ptpc_fp8
 
 FP8 = torch.float8_e4m3fn
 NB = 4  # layer M's seam blocks (prep_nblocks): 5 sources with the prefix
@@ -262,8 +263,8 @@ def _inputs(s: int, seed: int = 0) -> dict:
     ang = torch.arange(MAXPOS, device="cuda").float()[:, None] * inv_freq[None]
     d["cosc"] = ang.cos().to(torch.bfloat16).contiguous()
     d["sinc"] = ang.sin().to(torch.bfloat16).contiguous()
-    d["w_qa"] = pl.shuffle16(d["w_qa_raw"].view(torch.uint8)).contiguous()
-    d["w_qb"] = pl.shuffle16(d["w_qb_raw"].view(torch.uint8)).contiguous()
+    d["w_qa"] = pack_ptpc_fp8(d["w_qa_raw"]).view(d["w_qa_raw"].shape)
+    d["w_qb"] = pack_ptpc_fp8(d["w_qb_raw"]).view(d["w_qb_raw"].shape)
     d["pref"] = nan(s, HIDDEN)
     d["fing"] = _fing(d["delta"])
     d["scratch"] = torch.zeros(scratch_bytes(s), dtype=torch.uint8, device="cuda")

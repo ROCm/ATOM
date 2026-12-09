@@ -63,7 +63,6 @@ from atom.models.kimi_k3.mono.kernels.stages.mla_post_plan import (
     V_CH,
     VH,
     XPAD,
-    w8_dword,
 )
 from atom.mono.device import gemv
 from atom.mono.device.ops import (
@@ -76,6 +75,7 @@ from atom.mono.device.ops import (
     butterfly,
     fp8_pack4,
     fp8x8_bf16_pk,
+    ld_f32,
     mfma_bf16,
     row_sum,
     rsrc,
@@ -131,47 +131,9 @@ def task_of(bid):
     return j
 
 
-# ---- FP8 weight operands: AITER's (16, 16) preshuffle of a [N, K] E4M3 plane,
-# read as the bf16 GEMV's operands (``gemv.chunk_ops``' layout, 8 fp8 a lane)
 def token_tiles(s):
     """``[(t0, n)]``: the 16-token tiles of ``s`` rows, one at s <= 16."""
     return [(t0, min(ROWS, s - t0)) for t0 in range(0, s, ROWS)]
-
-
-def w8_operand(op):
-    """A ``w8_loads`` operand (two dwords of E4M3) -> the bf16 operand."""
-    return fp8x8_bf16_pk([op[0], op[1]])
-
-
-def w8_scale(s_ptr, row):
-    """Weight row ``row``'s fp32 scale."""
-    return fx.Float32(bo.buffer_load(rsrc(s_ptr), row, vec_width=1, dtype=T.f32))
-
-
-def w8_loads(lane, wave, w, row0, k):
-    """``gemv.loads`` of the preshuffled E4M3 plane (``w8_dword``): this wave's
-    chunks of weight rows ``row0`` .. + 16, K = ``k``, two dwords an operand."""
-    per, n = gemv.chunks(k)
-    r_w = rsrc(w)
-    out = []
-    for i in range(per):
-        ch = fx.min(wave + WAVES * i, n - 1)
-        base = w8_dword(row0, lane, k, ch * KCH)
-        out.append(
-            [
-                fx.Vector(
-                    bo.buffer_load(
-                        r_w,
-                        base + 128 * q,
-                        vec_width=2,
-                        dtype=T.i32,
-                        cache_modifier=CM_NT,
-                    )
-                )
-                for q in range(4)
-            ]
-        )
-    return out
 
 
 def _f32(v):
@@ -206,7 +168,7 @@ def prequant_mfma(words, vops):
         ]
         d0 = fp8_pack4(qv[0], qv[1], qv[2], qv[3])
         d1 = fp8_pack4(qv[4], qv[5], qv[6], qv[7])
-        acc = mfma_bf16(w8_operand(vops[q]), fp8x8_bf16_pk([d0, d1]), acc)
+        acc = mfma_bf16(gemv.operand(vops[q], w8=True), fp8x8_bf16_pk([d0, d1]), acc)
     return acc, sc
 
 
@@ -223,7 +185,7 @@ def post_task(c, j):
     h = j // (VH // ROWS)
     vr0 = (j % (VH // ROWS)) * ROWS
     # ---- weights first: g_proj's 16 rows (7 chunks a wave), W_V's 16 rows
-    gops = w8_loads(lane, wave, a["w_g"], row0, HIDDEN)
+    gops = gemv.loads(lane, wave, a["w_g"], row0, HIDDEN, w8=True)
     vch = fx.min(wave, V_CH - 1)
     vrow = h * VH + vr0 + lane % ROWS
     vbase = (vrow * LORA + vch * gemv.KCH + g * 8) // 4
@@ -277,7 +239,7 @@ def post_task(c, j):
         for i in range_constexpr(g0, g1):
             kk = ((i - g0) * WAVES + wave) * gemv.KCH + g * 8
             for q in range_constexpr(4):
-                wa = w8_operand(gops[i][q])
+                wa = gemv.operand(gops[i][q], w8=True)
                 for jt in range_constexpr(len(tiles)):
                     d = fx.Vector(
                         fx.ptr_load(
@@ -334,7 +296,7 @@ def post_task(c, j):
             for e in range_constexpr(2):
                 r = 2 * rp + e
                 gsum = row_sum(red, r, tt)
-                gate = bf16_round((gsum * xs) * w8_scale(a["w_g_s"], row0 + r))
+                gate = bf16_round((gsum * xs) * ld_f32(a["w_g_s"], row0 + r))
                 # torch's bf16 sigmoid: opmath 1 / (1 + expf(-g)), rounded to bf16
                 sg = bf16_round(_f32(1.0) / (_f32(1.0) + fmath.exp(-gate)))
                 av = fx.ptr_load(xl + (tt * ROWS + r)).bitcast(fx.Float32)

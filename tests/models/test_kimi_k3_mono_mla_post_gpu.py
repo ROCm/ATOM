@@ -36,6 +36,7 @@ from atom.models.kimi_k3.mono.kernels.stages import mla_post_plan as pl
 from atom.mono.device.ops import kernel_symbol
 from atom.mono.device.sync import Mailbox, sreg
 from atom.mono.plan.execution import THREADS, WAVES
+from atom.mono.weights.packing import pack_ptpc_fp8
 
 FP8 = torch.float8_e4m3fn
 HEADS_PAD = 16  # the decode's head padding: the latent is a strided view
@@ -166,21 +167,10 @@ def _ulps(a, b):
     return (a - b).abs()
 
 
-def test_preshuffle_matches_aiter():
-    """``shuffle16`` (what ``w8_dword`` reads) is AITER's (16, 16) shuffle."""
-    from aiter.ops.shuffle import shuffle_weight
-
-    w = (torch.randn(64, 256, device="cuda") * 0.1).to(FP8)
-    ref = shuffle_weight(w, layout=(16, 16))
-    assert torch.equal(
-        pl.shuffle16(w.view(torch.uint8)), ref.view(torch.uint8).reshape(64, 256)
-    )
-
-
 def _run_stage(s, olat, w_v, w_v_s, x, xs, w_g, ws):
     """The stage alone on these inputs: its ``core``, after checking every task
     published its pair with this launch's tag."""
-    w_g_shuf = pl.shuffle16(w_g.view(torch.uint8)).contiguous()
+    w_g_shuf = pack_ptpc_fp8(w_g).view(w_g.shape)
     core = torch.full((s, pl.PROJ), float("nan"), device="cuda").to(torch.bfloat16)
     scratch = torch.zeros(pl.PT * 8, dtype=torch.uint8, device="cuda")
     p = torch.Tensor.data_ptr
@@ -217,7 +207,7 @@ def test_post_stage_ignores_nan_latent_columns(s):
 @pytest.mark.parametrize("s", [1, 4, 16])
 def test_post_stage_matches_the_production_tail(s):
     olat, w_v, w_v_s, x, xs, w_g, ws = _inputs(s)
-    w_g_shuf = pl.shuffle16(w_g.view(torch.uint8)).contiguous()
+    w_g_shuf = pack_ptpc_fp8(w_g).view(w_g.shape)
     core = torch.full((s, pl.PROJ), float("nan"), device="cuda").to(torch.bfloat16)
     scratch = torch.zeros(pl.PT * 8, dtype=torch.uint8, device="cuda")
     p = torch.Tensor.data_ptr
