@@ -851,3 +851,51 @@ def test_build_context_fc_splits_over_linears_tp_group(monkeypatch, hidden, spli
     assert isinstance(fc, col) is split
     assert draft._fc_group is (group if split else None)
     assert fc.weight.shape[0] == (hidden // 4 if split else hidden)
+
+
+def test_m3_context_write_feeds_the_gathered_fc_output(monkeypatch):
+    """`MiniMaxM3DSpark.write_context_kv` hands `_write_context_tail` the fc
+    output gathered over TP (`context_fc_out`), the whole ``[N, hidden]``,
+    not this rank's ``[N, hidden / tp]`` columns."""
+    import torch
+    from torch import nn
+
+    with atom_without_aiter() as load:
+        m3 = load("atom.models.minimax_m3.dspark")
+    monkeypatch.setattr(
+        m3,
+        "get_forward_context",
+        lambda: types.SimpleNamespace(
+            context=types.SimpleNamespace(is_dummy_run=False)
+        ),
+    )
+    torch.manual_seed(0)
+    tp, rank, rows, hidden = 2, 0, 3, 8
+    taps = [torch.randn(rows, hidden) for _ in "ab"]
+    full = nn.Linear(2 * hidden, hidden, bias=False)
+    shards = full.weight.detach().chunk(tp, dim=0)
+
+    class _Group:
+        world_size = tp
+        device_communicator = None
+
+        def all_gather(self, out, use_custom, dim):
+            x = torch.cat(taps, dim=-1)
+            return torch.cat([x @ w.t() for w in shards], dim=dim)
+
+    draft = m3.MiniMaxM3DSpark.__new__(m3.MiniMaxM3DSpark)
+    nn.Module.__init__(draft)
+    draft.fc = nn.Linear(2 * hidden, hidden // tp, bias=False)
+    draft.fc.weight.data = shards[rank].clone()
+    draft._fc_group, draft._fc_custom_ag = _Group(), False
+    attn = types.SimpleNamespace(kv=types.SimpleNamespace(bound=True))
+    draft.layers = [types.SimpleNamespace(self_attn=attn)]
+    monkeypatch.setattr(draft, "_context_kv_weight", lambda: "kv_weight")
+    seen = []
+    monkeypatch.setattr(
+        draft, "_write_context_tail", lambda full_, w, p, s: seen.append((full_, w))
+    )
+    draft.write_context_kv(taps, torch.arange(rows), torch.arange(rows))
+    ((got, w),) = seen
+    assert w == "kv_weight" and got.shape == (rows, hidden)
+    torch.testing.assert_close(got, full(torch.cat(taps, -1)))
