@@ -294,8 +294,8 @@ class MonoDraftModel(nn.Module):
             runner = self._mono.runner
             out = runner.backbone(input_ids, positions, scheduled)
             if self._dp_attention:
-                # DP uses the original head, which can run after graph replay.
-                # Return its two tensors at the backbone's graph boundary.
+                # The original DP head takes these two tensors as its input.
+                # The draft graph may capture that head or run it after replay.
                 return runner.normed_rows(out, requests)
             return out
         return self.model.block_backbone(input_ids, positions, num_draft)

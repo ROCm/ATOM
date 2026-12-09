@@ -379,21 +379,6 @@ def validate_speculative_config(config):
         )
 
 
-def lm_head_stores_dp_vocab_shard(config) -> bool:
-    """Choose the target and shared DSpark head layout before loading weights."""
-    from atom.utils import envs
-
-    hf = config.hf_config
-    if (
-        getattr(hf, "model_type", None) != "deepseek_v41_text"
-        or not config.enable_dp_attention
-        or envs.ATOM_DP_LM_HEAD_MODE not in ("allgather", "all2all")
-    ):
-        return False
-    dp = config.parallel_config.data_parallel_size
-    return config.tp_world_size == 1 and dp > 1 and hf.vocab_size % dp == 0
-
-
 def validate_runtime_config(config):
     """Gate unimplemented execution modes before weights or pools are loaded."""
     from atom.config import CUDAGraphMode

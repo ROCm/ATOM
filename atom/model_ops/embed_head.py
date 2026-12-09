@@ -282,11 +282,8 @@ class ParallelLMHead(VocabParallelEmbedding):
             get_tp_group().world_size, num_embeddings
         )
         vocab_group = None
-        if use_dp_logits and envs.ATOM_DP_LM_HEAD_MODE in ("allgather", "all2all"):
-            from atom.models.deepseek_v41.config import lm_head_stores_dp_vocab_shard
-
-            if lm_head_stores_dp_vocab_shard(get_current_atom_config()):
-                vocab_group = get_dp_group()
+        if use_dp_logits and get_current_atom_config().lm_head_dp_vocab_shard:
+            vocab_group = get_dp_group()
         super().__init__(num_embeddings, embedding_dim, vocab_group=vocab_group)
         self.stores_dp_vocab_shard = vocab_group is not None
         if bias:

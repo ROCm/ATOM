@@ -2534,6 +2534,8 @@ class Config:
     dp_logical_size: int = 0
     master_addr: str = "127.0.0.1"
     enable_dp_attention: bool = False
+    # Resolved by layout_engines after TP workers become DP ranks.
+    lm_head_dp_vocab_shard: bool = field(default=False, init=False)
     # DP request-routing strategy used by CoreManager to pick an engine rank:
     # "round_robin" | "least_requests" (default) | "least_tokens" |
     # "prefix_spread". Only has an effect when more than one DP engine rank is
@@ -2655,6 +2657,21 @@ class Config:
     @property
     def pcp_group_size(self) -> int:
         return pcp_group_size_of(self)
+
+    def resolve_lm_head_layout(self) -> None:
+        """Set the weight layout before either the serving or cache workers load it."""
+        dp_size = self.parallel_config.data_parallel_size
+        # The native V4.1 head and its shared DSpark head enter the DP
+        # exchange in every phase, including idle and prefill steps.
+        self.lm_head_dp_vocab_shard = (
+            self.plugin_config is None
+            and self.hf_config.model_type == "deepseek_v41_text"
+            and self.enable_dp_attention
+            and self.tp_world_size == 1
+            and dp_size > 1
+            and self.hf_config.vocab_size % dp_size == 0
+            and envs.ATOM_DP_LM_HEAD_MODE in ("all2all", "allgather")
+        )
 
     def _tp_node_slice(self) -> tuple[int | None, int]:
         """`(tensor_parallel_size_local, tensor_parallel_rank)` for this node.

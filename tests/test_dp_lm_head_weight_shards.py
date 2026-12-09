@@ -7,6 +7,8 @@ import pytest
 import torch
 from aiter_stub import atom_without_aiter
 
+from atom.config import Config
+
 
 @pytest.fixture(scope="module")
 def head_module():
@@ -48,13 +50,15 @@ def test_draft_head_graph_admission(
         )
 
 
-def _config(model_type, dp_attention, tp, dp, vocab=24):
-    return SimpleNamespace(
-        enable_dp_attention=dp_attention,
-        hf_config=SimpleNamespace(model_type=model_type, vocab_size=vocab),
-        tp_world_size=tp,
-        parallel_config=SimpleNamespace(data_parallel_size=dp),
-    )
+def _config(model_type, dp_attention, tp, dp, plugin=False):
+    config = Config.__new__(Config)
+    config.enable_dp_attention = dp_attention
+    config.hf_config = SimpleNamespace(model_type=model_type, vocab_size=24)
+    config.tensor_parallel_size = tp
+    config.parallel_config = SimpleNamespace(data_parallel_size=dp)
+    config.plugin_config = object() if plugin else None
+    config.resolve_lm_head_layout()
+    return config
 
 
 @pytest.mark.parametrize(
@@ -86,11 +90,8 @@ def test_dp_weight_storage_selection(
     eh = head_module
     monkeypatch.setenv("ATOM_DP_LM_HEAD_MODE", mode)
     monkeypatch.setattr(eh, "is_plugin_mode", lambda: plugin)
-    monkeypatch.setattr(
-        eh,
-        "get_current_atom_config",
-        lambda: _config(model_type, dp_attention, tp, dp),
-    )
+    config = _config(model_type, dp_attention, tp, dp, plugin)
+    monkeypatch.setattr(eh, "get_current_atom_config", lambda: config)
     monkeypatch.setattr(
         eh, "get_tp_group", lambda: SimpleNamespace(world_size=tp, rank_in_group=0)
     )
@@ -111,9 +112,8 @@ def test_dp_head_storage_is_independent_of_mono(
     monkeypatch.delenv("ATOM_DP_LM_HEAD_MODE", raising=False)
     monkeypatch.setenv("ATOM_MONO_ENABLE", mono_enabled)
     monkeypatch.setattr(eh, "is_plugin_mode", lambda: False)
-    monkeypatch.setattr(
-        eh, "get_current_atom_config", lambda: _config("deepseek_v41_text", True, 1, dp)
-    )
+    config = _config("deepseek_v41_text", True, 1, dp)
+    monkeypatch.setattr(eh, "get_current_atom_config", lambda: config)
     monkeypatch.setattr(
         eh, "get_tp_group", lambda: SimpleNamespace(world_size=1, rank_in_group=0)
     )
@@ -173,7 +173,7 @@ def test_dp_weight_shard_forward(head_module, monkeypatch, mode, phase, rank):
     monkeypatch.setattr(
         eh,
         "get_current_atom_config",
-        lambda: _config("deepseek_v41_text", True, 1, world, vocab),
+        lambda: SimpleNamespace(lm_head_dp_vocab_shard=True),
     )
     monkeypatch.setattr(
         eh, "get_tp_group", lambda: SimpleNamespace(world_size=1, rank_in_group=0)

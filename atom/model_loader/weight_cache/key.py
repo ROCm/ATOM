@@ -44,6 +44,7 @@ _CONFIG_FIELDS = (
     "dcp_config.indexer_dcp_only",
     # Whether loading keeps a DCP-wide copy of the MLA value projection.
     "dcp_config.enable_project_before_merge",
+    "lm_head_dp_vocab_shard",
     # How many expert slots a rank holds, and whether its servers move them.
     "eplb_enable",
     "eplb_config.num_redundant_experts",
@@ -182,11 +183,6 @@ def compute_key(config, rank: int) -> dict:
     spec = config.speculative_config
     quant = config.quant_config
     options = {k: _setting(config, k) for k in _CONFIG_FIELDS}
-    if getattr(hf, "model_type", None) == "deepseek_v41_text":
-        from atom.models.deepseek_v41.config import lm_head_stores_dp_vocab_shard
-
-        # Record the actual layout so replicated and sharded weights cannot mix.
-        options["lm_head_dp_vocab_shard"] = str(lm_head_stores_dp_vocab_shard(config))
     return {
         "checkpoint": _checkpoint_digest(local_model_dir(config.model)),
         # The daemon holds this drafter's weights too.

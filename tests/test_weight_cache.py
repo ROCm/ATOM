@@ -174,22 +174,16 @@ def test_the_key_holds_the_listed_settings_only(tmp_path, monkeypatch):
 def test_the_key_distinguishes_replicated_and_sharded_dp_head_storage(
     tmp_path, monkeypatch
 ):
-    monkeypatch.setenv("ATOM_DP_LM_HEAD_MODE", "default")
-    monkeypatch.setenv("ATOM_MONO_ENABLE", "1")
-    config = _key_config(
-        tmp_path,
-        hf_config=SimpleNamespace(model_type="deepseek_v41_text", vocab_size=129280),
-        parallel_config=SimpleNamespace(data_parallel_size=2, data_parallel_rank=0),
-        enable_dp_attention=True,
-    )
+    config = _key_config(tmp_path, lm_head_dp_vocab_shard=False)
     replicated = key.compute_key(config, 0)
 
-    monkeypatch.setenv("ATOM_DP_LM_HEAD_MODE", "all2all")
+    config.lm_head_dp_vocab_shard = True
     sharded = key.compute_key(config, 0)
     assert key._diff_key(replicated, sharded) == [
         "options.lm_head_dp_vocab_shard: daemon=False client=True"
     ]
-    monkeypatch.setenv("ATOM_MONO_ENABLE", "0")
+    # The key follows the resolved layout, not process-local runtime settings.
+    monkeypatch.setenv("ATOM_DP_LM_HEAD_MODE", "default")
     assert key.compute_key(config, 0) == sharded
 
 
@@ -1952,7 +1946,7 @@ def test_a_daemon_rank_gives_its_holder_what_it_loaded(monkeypatch):
     assert (conn, label) == ("conn", "TP0")
 
 
-def test_dp_attention_gives_every_tp_rank_an_engine_config_of_its_own():
+def test_dp_attention_gives_every_tp_rank_an_engine_config_of_its_own(monkeypatch):
     # What a daemon lays its ranks out with (run_daemon), as CoreManager does.
     engine_config = engine_core_mgr.engine_config
     layout_engines = engine_core_mgr.layout_engines
@@ -1965,19 +1959,22 @@ def test_dp_attention_gives_every_tp_rank_an_engine_config_of_its_own():
         pipeline_parallel_rank=0,
         is_multinode_dp=False,
     )
-    config = SimpleNamespace(
-        parallel_config=pc,
-        tensor_parallel_size=2,
-        enable_dp_attention=True,
-        pipeline_parallel_size=1,
-        fake_eplb=False,
+    config = Config.__new__(Config)
+    config.parallel_config = pc
+    config.tensor_parallel_size = 2
+    config.enable_dp_attention = True
+    config.hf_config = SimpleNamespace(
+        model_type="deepseek_v41_text", vocab_size=129280
     )
+    monkeypatch.setenv("ATOM_DP_LM_HEAD_MODE", "all2all")
     # DP attention: every TP rank is a DP rank of its own.
     assert layout_engines(config) == [(0, 0), (1, 1), (2, 2), (3, 3)]
     assert (pc.data_parallel_size, config.tensor_parallel_size) == (4, 1)
     # All on this node, which is what the cache reads as one it serves.
     assert pc.data_parallel_size_local == pc.data_parallel_size
-    rank3 = engine_config(config, 3, 3).parallel_config
+    worker = engine_config(config, 3, 3)
+    assert worker.lm_head_dp_vocab_shard
+    rank3 = worker.parallel_config
     assert (rank3.data_parallel_rank, rank3.data_parallel_rank_local) == (3, 3)
     assert pc.data_parallel_rank == 0  # a copy
 

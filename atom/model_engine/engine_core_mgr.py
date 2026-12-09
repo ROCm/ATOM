@@ -282,6 +282,7 @@ def layout_engines(config: Config) -> list[tuple[int, int]]:
     if multinode:
         pc.data_parallel_rank *= config.tensor_parallel_size
     config.tensor_parallel_size = 1
+    config.resolve_lm_head_layout()
     return rank_assignments[:count]
 
 
