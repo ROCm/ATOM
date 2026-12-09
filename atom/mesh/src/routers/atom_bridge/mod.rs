@@ -30,6 +30,7 @@ use self::{events::EventRegistry, py_bridge::BridgeDispatcher};
 use crate::{
     app_context::AppContext,
     core::{
+        model_profile::ModelProfile,
         placement::{
             traits::PdPlanner,
             types::{PlacementError, PlacementPlan, RequestDescriptor},
@@ -44,13 +45,14 @@ use crate::{
         generate::GenerateRequest,
     },
     routers::{
+        atom_worker::{session_ids, unserved},
         comm::error::{self, IngressError},
         grpc::{
             completion_adapter::{
                 completion_to_generate, wrap_generate_response_as_completion,
                 wrap_streaming_generate_as_completion,
             },
-            pipeline::{AtomOutput, Pipeline},
+            pipeline::Pipeline,
         },
         ingress::InferenceEnvelope,
         prepare::inference::ParsedInference,
@@ -67,8 +69,10 @@ pub struct AtomBridgeRuntime {
     pub served_model_name: String,
     /// `--default-chat-template-kwargs`: under every chat request's own.
     pub(crate) default_chat_template_kwargs: Map<String, Value>,
-    /// The model's chat template is Python's to render (`TokenBridge.renders_chat`).
-    pub(crate) renders_chat: bool,
+    /// The bridge checks a chat's tool calls against the grammar the OpenAI
+    /// server would hold them to (`TokenBridge.checks_tool_call_grammar`),
+    /// and so takes the chat's body.
+    pub(crate) checks_tool_call_grammar: bool,
     /// Every id that ends the model's output (`TokenBridge.end_token_ids`).
     pub(crate) end_token_ids: Vec<u32>,
 }
@@ -84,7 +88,9 @@ impl AtomBridgeRuntime {
         let sink = bridge.getattr("sink")?;
         let sink: PyRef<'_, py_bridge::StepSink> = sink.extract()?;
         let registry = Arc::clone(&sink.registry);
-        let renders_chat = bridge.getattr("renders_chat")?.extract::<bool>()?;
+        let checks_tool_call_grammar = bridge
+            .getattr("checks_tool_call_grammar")?
+            .extract::<bool>()?;
         let end_token_ids = bridge.getattr("end_token_ids")?.extract::<Vec<u32>>()?;
         let default_chat_template_kwargs = match default_chat_template_kwargs {
             None | Some("") => Map::new(),
@@ -99,7 +105,7 @@ impl AtomBridgeRuntime {
             registry,
             served_model_name,
             default_chat_template_kwargs,
-            renders_chat,
+            checks_tool_call_grammar,
             end_token_ids,
         })
     }
@@ -129,32 +135,14 @@ pub(crate) struct RequestExtras {
     /// checks.
     pub dp_session_id: Option<String>,
     pub dp_parent_session_id: Option<String>,
-    /// The encoding `TokenBridge.render_chat` kept for this prompt, which
-    /// `submit` hands to preprocessing so the prompt is hashed once.
-    pub prompt_handle: Option<u64>,
-    /// A chat's body as the client sent it, where Python renders the prompt:
-    /// the typed request drops fields its template reads (a system message's
-    /// `tools`, a tool message's `name`) and normalizes others (`tool_choice`).
+    /// A chat's body as the client sent it, for a model that renders with an
+    /// encoder of its own (`chat_render`): the typed request drops fields the
+    /// encoder reads (`thinking`, a system message's `tools`, a tool message's
+    /// `name`) and normalizes others (`tool_choice`).
     pub chat_body: Option<Arc<Map<String, Value>>>,
-}
-
-/// The session headers, in the OpenAI server's order of preference.
-const SESSION_HEADERS: [&str; 3] = ["x-dynamo-session-id", "x-session-id", "x-correlation-id"];
-const PARENT_SESSION_HEADER: &str = "x-dynamo-parent-session-id";
-
-/// A request's DP session and parent session ids from its headers.
-fn session_ids(headers: &HeaderMap) -> (Option<String>, Option<String>) {
-    let header = |name: &str| {
-        headers
-            .get(name)
-            .and_then(|v| v.to_str().ok())
-            .filter(|v| !v.is_empty())
-            .map(str::to_string)
-    };
-    (
-        SESSION_HEADERS.iter().find_map(|name| header(name)),
-        header(PARENT_SESSION_HEADER),
-    )
+    /// The chat's body as JSON, for `TokenBridge.submit` to check its tool
+    /// calls against the grammar (`checks_tool_call_grammar`).
+    pub chat_json: Option<String>,
 }
 
 impl RequestExtras {
@@ -237,6 +225,7 @@ impl PdPlanner for LocalPlanner {
         Ok(PlacementPlan::Single {
             worker: Arc::clone(&self.worker),
             policy_name: "atom_local",
+            prefill_tokens: 0,
         })
     }
 }
@@ -257,6 +246,10 @@ impl AtomBridgeRouter {
                 .model_id(runtime.served_model_name.clone())
                 .build(),
         );
+        // The served model's profile, which no worker registers: read as ATOM's servers read it.
+        let profile = ModelProfile::bridge(ctx, runtime.end_token_ids.clone());
+        ctx.model_profiles
+            .insert(&runtime.served_model_name, profile);
         let pipeline = Pipeline::with_injected(
             Arc::new(LocalPlanner { worker }),
             Arc::new(BridgeDispatcher::new(
@@ -264,8 +257,7 @@ impl AtomBridgeRouter {
                 Arc::clone(&runtime.registry),
             )),
             metrics_labels::BACKEND_REGULAR,
-        )
-        .reading_output_as_atom(AtomOutput::new(runtime.end_token_ids.clone()));
+        );
         Ok(Self {
             runtime,
             pipeline,
@@ -277,6 +269,19 @@ impl AtomBridgeRouter {
     /// the client sent.
     fn model_id(&self) -> Option<String> {
         Some(self.runtime.served_model_name.clone())
+    }
+
+    /// The served model renders its chats with an encoder of its own, which
+    /// reads them as sent (`chat_render`).
+    fn renders_with_encoder(&self) -> bool {
+        self.app_context
+            .chat_controls_of(&self.runtime.served_model_name)
+            .is_some()
+    }
+
+    /// A chat's body as sent is read: by an encoder, or by `submit`'s tool-call check.
+    fn keeps_chat_body(&self) -> bool {
+        self.renders_with_encoder() || self.runtime.checks_tool_call_grammar
     }
 
     async fn call_bridge(&self, method: &'static str) -> PyResult<bool> {
@@ -356,7 +361,7 @@ impl RouterTrait for AtomBridgeRouter {
         request: InferenceEnvelope,
         _app: &Arc<AppContext>,
     ) -> Response {
-        let extras = match RequestExtras::read(&request, self.runtime.renders_chat) {
+        let extras = match RequestExtras::read(&request, self.keeps_chat_body()) {
             Ok(extras) => extras,
             Err(response) => return response,
         };
@@ -452,34 +457,24 @@ impl RouterTrait for AtomBridgeRouter {
         // reads it; "required" holds the output to the tool-call channel
         // instead, where the format has one.
         let mut extras = RequestExtras::current();
-        // ATOM renders the prompt from the request as the client sent it,
-        // tool_choice included (Kimi-K3's template reads it).
-        // A chat reaching here without its body (not through `route_inference`)
-        // is rendered from the typed request.
+        // The chat as the client sent it, tool_choice included (K3's template
+        // reads it), before the rewrite below. A chat reaching here without
+        // its body (not through `route_inference`) is read from the typed one.
         let chat_body = extras.chat_body.take().or_else(|| {
-            if !self.runtime.renders_chat {
+            if !self.keeps_chat_body() {
                 return None;
             }
             let typed = serde_json::to_value(&body).ok()?;
             typed.as_object().cloned().map(Arc::new)
         });
-        let rendered = if let Some(chat_body) = chat_body {
-            match py_bridge::render_chat(
-                &self.runtime.bridge,
-                &chat_body,
-                body.chat_template_kwargs.as_ref(),
-            )
-            .await
-            {
-                Ok((rendered, handle)) => {
-                    extras.prompt_handle = handle;
-                    Some(rendered)
-                }
-                Err(response) => return response,
-            }
-        } else {
-            None
-        };
+        // Every chat goes to `submit`'s check, whose `request_tools` also reads
+        // the tools a message declares (K3's dynamic tools).
+        if self.runtime.checks_tool_call_grammar {
+            extras.chat_json = chat_body
+                .as_deref()
+                .map(|chat| Value::Object(chat.clone()).to_string());
+        }
+        let sent = chat_body.filter(|_| self.renders_with_encoder());
         extras.tool_choice_required = matches!(
             body.tool_choice,
             Some(ToolChoice::Value(ToolChoiceValue::Required))
@@ -499,7 +494,7 @@ impl RouterTrait for AtomBridgeRouter {
             headers.cloned(),
             self.model_id(),
             Arc::clone(&self.app_context),
-            rendered,
+            sent,
         );
         REQUEST_EXTRAS.scope(extras, pipeline).await
     }
@@ -555,6 +550,7 @@ impl RouterTrait for AtomBridgeRouter {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::routers::prepare::generation_payload::GenerationPayload;
 
     fn headers(pairs: &[(&'static str, &'static str)]) -> HeaderMap {
         let mut map = HeaderMap::new();
@@ -565,7 +561,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_python_rendered_chat_keeps_the_fields_its_typed_body_drops() {
+    async fn an_encoder_rendered_chat_keeps_the_fields_its_typed_body_drops() {
         let pool = crate::core::prepare_pool::PreparePoolRuntime::new(
             crate::config::RouterConfig::default()
                 .resolved_prepare_pool()
@@ -621,6 +617,34 @@ mod tests {
         ] {
             let json = format!(r#"{{"text": "hi", {field}}}"#);
             assert!(requests_pd_bootstrap(&body(&json)), "{field}");
+        }
+    }
+
+    /// Each condition alone is refused, by `unserved` and so by the bridge.
+    #[test]
+    fn what_an_atom_worker_cannot_serve_is_refused() {
+        let payload = || {
+            let body = serde_json::from_value(json!({"input_ids": [7, 8, 9]})).unwrap();
+            crate::routers::prepare::build_generate_payload("r".into(), &body, None, vec![7])
+        };
+        assert_eq!(unserved(&payload()), None);
+        let refused: [fn(&mut GenerationPayload); 7] = [
+            |p| p.logprob.return_logprob = true,
+            |p| p.logprob.logprob_start_len = 0,
+            |p| p.logprob.top_logprobs_num = 2,
+            |p| p.logprob.token_ids_logprob = vec![42],
+            |p| p.stop.stop_token_ids = Some(vec![42]),
+            |p| p.tool_constraints = Some(("json_schema".into(), "{}".into())),
+            |p| p.return_hidden_states = true,
+        ];
+        for (condition, refuse) in refused.into_iter().enumerate() {
+            let mut request = payload();
+            refuse(&mut request);
+            let reason = unserved(&request);
+            assert!(reason.is_some(), "condition {condition}");
+            let bridge =
+                py_bridge::BridgeRequest::from_payload(&request, &RequestExtras::default());
+            assert_eq!(bridge.err().as_deref(), reason, "condition {condition}");
         }
     }
 

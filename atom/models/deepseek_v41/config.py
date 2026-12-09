@@ -1,4 +1,6 @@
 # SPDX-License-Identifier: MIT
+# Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026 ATOM Project Contributors
 """HF normalization and immutable CSA2 topology, without GPU dependencies."""
 
 from copy import deepcopy
@@ -225,11 +227,17 @@ class DeepseekV41TextConfig(PretrainedConfig):
             )
 
     def validate_request(
-        self, *, num_draft_tokens, multimodal_data, enable_dp_attention=False
+        self,
+        *,
+        num_draft_tokens,
+        multimodal_data,
+        media_on_prefill_instance=False,
+        enable_dp_attention=False,
     ):
         if enable_dp_attention and multimodal_data:
             raise ValueError("DeepSeek-V4.1 DP attention supports text requests only")
-        if num_draft_tokens and multimodal_data:
+        # A decode leg whose prefill kept the image drafts over image KV too.
+        if num_draft_tokens and (multimodal_data or media_on_prefill_instance):
             raise ValueError(
                 "DeepSeek-V4.1 DSpark currently supports text requests only"
             )
@@ -483,9 +491,8 @@ def validate_runtime_config(config):
                 or config.parallel_config.data_parallel_size != 1
             ),
         ),
-        ("EPLB", config.eplb_enable),
         (
-            # The plane the paged scorer reads: FP8, or FP4 in the row-group
+            # The plane the paged scorer reads: FP8, or FP4 in the mqa_rowgroup
             # scorer's page-8 layout (`index_plane`). The main pool stays
             # independent of it and takes bf16, fp8 or fp4 either way.
             "an index plane other than fp8 or fp4",

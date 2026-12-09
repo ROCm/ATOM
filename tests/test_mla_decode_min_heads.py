@@ -43,6 +43,7 @@ class _AiterShapeSupport:
         return SimpleNamespace(native=self.native, supported=self.supported)
 
 
+# aiter_shape, native, _layer and _set are reused by test_mla_page_size_guard.py.
 @pytest.fixture
 def aiter_shape(monkeypatch):
     fake = _AiterShapeSupport()
@@ -266,6 +267,19 @@ def test_fewer_heads_keep_sixteen(native, monkeypatch):
 
     assert layer.padded_num_heads == 16
     assert _builder_width(native, monkeypatch, num_heads=8) == 16
+
+
+def test_layer_checks_its_template_geometry_on_first_use(native, monkeypatch):
+    layer = _layer(native)
+    assert layer._template_geometry_checked is False
+    monkeypatch.setattr(attention_mla, "patch_work_kv_ranges", lambda *a: None)
+    q, kv = torch.empty(4, 16, 8), torch.empty(8, 1, 1, 8)
+    md = SimpleNamespace(
+        sparse_dcp_decode_plan=(4, 16, q.dtype, kv.dtype, None),
+        **{name: torch.empty(1) for name in attention_mla.PERSISTENT_WORK_BUFFERS},
+    )
+    layer._sparse_dcp_decode_work_buffers(md, q, kv, None, None, None, "")
+    assert layer._template_geometry_checked is True
 
 
 def test_explicit_floor_wins(native):

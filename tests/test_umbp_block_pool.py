@@ -14,6 +14,10 @@ from atom.kv_transfer.pool.umbp.pool import (
     split_point,
 )
 from atom.kv_transfer.pool.umbp.settings import UmbpPoolSettings
+from atom.model_engine.page_unit_checkpoint import (
+    PagedStateCheckpointSpec,
+    PageUnitCheckpointStore,
+)
 
 # The L1 service fixture, the Python model and then the real one.
 l1 = umbp_tests.l1
@@ -290,3 +294,20 @@ def test_a_short_umbp_grant_drops_the_write_through_copy(l1):
     assert pool.take_block_copies() == ()
     assert pool.demotions_dropped == 1 and pool.blocks_written_through == 0
     assert pool.lookup(11) == block_id  # still served from the private part
+
+
+def test_page_checkpoints_keep_the_old_order_without_release_times(l1):
+    """No release times here, so past the vacant blocks cached ones still go first."""
+    pool = make_split(l1, "a", 8, 2)
+    store = PageUnitCheckpointStore(
+        pool, PagedStateCheckpointSpec(10, 25, "layout-v1", image_bytes=25)
+    )
+    fill(pool, 11)
+    assert store.begin_store(101, src_slot=0) is not None
+    store.complete_inflight()
+    for _ in range(4):  # the private vacant blocks; the 2 UMBP-managed ones stay
+        pool.allocate(pool.pop())
+    assert pool.num_free - pool.num_reusable_free == 2
+
+    assert store.ensure_free_units(3)  # 2 vacant < 3 <= 3 free: the LRU check runs
+    assert store.evictions == 0 and store.contains(101)

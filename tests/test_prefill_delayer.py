@@ -8,15 +8,21 @@ sum (dp_size=1), and inject extra ranks explicitly where alignment matters.
 No GPU / real distributed group needed.
 """
 
+from types import SimpleNamespace
 from unittest import mock
 
 import pytest
+from aiter_stub import stubbed_aiter
 
 from atom.model_engine.prefill_delayer import (
     _FIXED_SLOTS,
     PrefillDelayer,
+    PrefillProbe,
     _Gate,
 )
+
+with stubbed_aiter():
+    from atom.model_engine.engine_core import EngineCore
 
 MAX_BATCHED = 16384
 # reduce-buffer slot of the requests that arrived since the previous tick
@@ -25,6 +31,11 @@ ARRIVED = 8
 BLOCKED = 9
 # reduce-buffer slot of the ranks without prefill that cannot align in time
 UNREACHABLE = 10
+# Mixed-step execution and the prefillable ranks' actual token budget.
+PREFILL_ONLY = 11
+PREFILL_BUDGET = 12
+# reduce-buffer slot of the ranks whose free seq slots fill a prefill chunk
+FULL_CHUNK = 13
 
 
 def _noop_all_reduce(tensor, op=None, group=None):
@@ -36,11 +47,14 @@ def _add_rank(slots):
     """all_reduce mock that adds one more rank's contribution to the buffer.
 
     `slots` maps buffer index → that sibling rank's value (indices per
-    PrefillDelayer._reduce_buf: 0=prefillable, 1=pending, 2=running_decode).
+    PrefillDelayer._reduce_buf: 0=prefillable, 1=pending, 2=running_decode,
+    PREFILL_BUDGET=prefill_budget -- a prefillable rank reports the one it can
+    admit, defaulting to the full batch budget like should_allow_prefill).
     """
 
     def f(tensor, op=None, group=None):
-        for i, v in slots.items():
+        contribution = {PREFILL_BUDGET: slots.get(0, 0) * MAX_BATCHED, **slots}
+        for i, v in contribution.items():
             tensor[i] += v
         return tensor
 
@@ -79,9 +93,16 @@ def call(
     kv_usage=0.5,
     has_partial=False,
     oldest_waiting_age_ms=0.0,
+    prefill_budget=MAX_BATCHED,
     reduce=_noop_all_reduce,
+    full_chunk=False,
     **kw,
 ):
+    # The ramp reads admission's probe: a fresh request filling the budget, or none.
+    found = PrefillProbe(True, MAX_BATCHED if full_chunk else 0, int(full_chunk), False)
+    kw.setdefault("free_slots", 1)
+    kw.setdefault("probe", lambda: found)
+    kw.setdefault("read_kv_usage", lambda: kv_usage)
     with mock.patch("torch.distributed.all_reduce", reduce):
         return d.should_allow_prefill(
             prefillable=prefillable,
@@ -90,6 +111,7 @@ def call(
             kv_usage=kv_usage,
             has_partial=has_partial,
             oldest_waiting_age_ms=oldest_waiting_age_ms,
+            prefill_budget=prefill_budget,
             **kw,
         ).allow
 
@@ -97,6 +119,29 @@ def call(
 def skip_first(d):
     # The first call always fires (seed initial decode batch); tests want steady.
     assert call(d, pending_tokens=0) is True
+
+
+def test_nonprefillable_rank_does_not_dilute_peer_fill_budget():
+    d = make_delayer(dp_size=2)
+    skip_first(d)
+    # The peer can admit 100 tokens and already has 80 pending. This rank
+    # cannot admit anything; its nominal 16K budget must not turn FIRE to HOLD.
+    seen = []
+
+    def reduce(tensor, **kwargs):
+        seen.append(int(tensor[PREFILL_BUDGET]))
+        return _add_rank({0: 1, 1: 80, 2: 1, PREFILL_BUDGET: 100})(tensor)
+
+    assert call(
+        d,
+        prefillable=False,
+        pending_tokens=0,
+        running_decode_batch=1,
+        waiting_requests=1,
+        prefill_budget=MAX_BATCHED,
+        reduce=reduce,
+    )
+    assert seen == [0]
 
 
 class TestSkipFirst:
@@ -269,7 +314,7 @@ class TestAlignmentGate:
         # dp_size=2, sibling prefillable + full → aligned, aggregate fill high.
         d = make_delayer(dp_size=2, ttft_max_ticks=1000)
         skip_first(d)
-        aligned = _add_rank({0: 1, 1: MAX_BATCHED, 2: 64})
+        aligned = _add_rank({0: 1, 1: MAX_BATCHED, 2: 64, PREFILL_BUDGET: MAX_BATCHED})
         assert call(d, pending_tokens=MAX_BATCHED, reduce=aligned) is True
         assert d._stat_fire_fill == 1
 
@@ -557,7 +602,7 @@ class TestCostGate:
         clock = _Clock()
         d = make_gated(clock=clock)
         skip_first(d)
-        sibling = _add_rank({0: 1, 1: MAX_BATCHED, 2: 1})
+        sibling = _add_rank({0: 1, 1: MAX_BATCHED, 2: 1, PREFILL_BUDGET: MAX_BATCHED})
         for _ in range(3):
             clock.now += 0.010
             call(d, prefillable=False, running_decode_batch=1, reduce=sibling)
@@ -570,7 +615,7 @@ class TestCostGate:
         clock = _Clock()
         d = make_gated(clock=clock)
         skip_first(d)
-        sibling = _add_rank({0: 1, 1: MAX_BATCHED, 2: 1})
+        sibling = _add_rank({0: 1, 1: MAX_BATCHED, 2: 1, PREFILL_BUDGET: MAX_BATCHED})
         # decode steps of 10 ms (no prefill ran)
         for _ in range(3):
             clock.now += 0.010
@@ -593,6 +638,59 @@ class TestCostGate:
         call(d, prefillable=False, running_decode_batch=1, reduce=sibling)
         assert d._prefill_ps_per_cost == pytest.approx(0.020e12 / 2e8)
         assert d._decode_tick_us == pytest.approx(10_000)
+
+    def test_times_a_mixed_step_as_a_prefill_step(self):
+        """A mixed step arms no decode protection but is still the prefill step
+        the fired cost bought: timed per cost unit, not as a decode tick."""
+        clock = _Clock()
+        d = make_gated(clock=clock)
+        skip_first(d)
+        sibling = _add_rank({0: 1, 1: MAX_BATCHED, 2: 1, PREFILL_BUDGET: MAX_BATCHED})
+        for _ in range(3):
+            clock.now += 0.010
+            call(d, prefillable=False, running_decode_batch=1, reduce=sibling)
+        clock.now += 0.010
+        call(
+            d,
+            pending_tokens=MAX_BATCHED,
+            running_decode_batch=1,
+            prefill_cost=2e8,
+            reduce=sibling,
+        )
+        d.notify_prefill_executed(decoded=True)
+        clock.now += 0.020
+        call(d, prefillable=False, running_decode_batch=1, reduce=sibling)
+        assert d._prefill_ps_per_cost == pytest.approx(0.020e12 / 2e8)
+        assert d._decode_tick_us == pytest.approx(10_000)
+
+
+def test_mixed_execution_preserves_adaptive_tokens_without_protecting_decode():
+    d = make_delayer()
+    d.notify_prefill_executed(123, decoded=True)
+    assert d._adapt_last_tokens == 123
+    assert d._prefill_executed_since_last_decision
+    assert not d._prefill_only_since_last_decision
+    d.notify_prefill_executed(7, decoded=False)
+    assert d._adapt_last_tokens == 130
+    assert d._prefill_only_since_last_decision
+
+
+class TestFillAgainstThePrefillBudget:
+    def test_fill_is_measured_against_what_a_step_can_admit(self):
+        """Under mixed batching a step admits at most `prefill_budget` (the
+        batch budget less the decode reserve). Pending that reaches it is a
+        full step; measuring it against the whole batch budget would hold for
+        tokens no step could take, until the stall or TTFT bound."""
+        d = make_delayer(target_fill=0.9, stall_ticks=1000, ttft_max_ticks=1000)
+        skip_first(d)
+        budget = int(MAX_BATCHED * 0.8)
+        assert call(d, pending_tokens=budget, prefill_budget=budget) is True
+        assert d._stat_fire_fill == 1
+
+    def test_without_a_budget_the_batch_budget_is_the_target(self):
+        d = make_delayer(target_fill=0.9, stall_ticks=1000, ttft_max_ticks=1000)
+        skip_first(d)
+        assert call(d, pending_tokens=int(MAX_BATCHED * 0.8)) is False
 
 
 class TestParamClamps:
@@ -635,6 +733,23 @@ class TestPrefillDecodeInterval:
         # The next pass reaches the normal decision and fires on KV pressure.
         assert call(d, pending_tokens=MAX_BATCHED, kv_usage=1.0) is True
 
+    def test_a_mixed_step_does_not_arm_the_interval(self):
+        """A mixed step decoded beside its prefill: it starves no decode, so
+        holding the next prefills would only turn mixed back into alternation."""
+        d = make_delayer(prefill_decode_interval=3, kv_high_watermark=0.1)
+        assert call(d, pending_tokens=MAX_BATCHED, kv_usage=1.0) is True
+        d.notify_prefill_executed(decoded=True)
+        assert not d.protects_decode(running_decode_batch=1)
+        assert call(d, pending_tokens=MAX_BATCHED, kv_usage=1.0) is True
+        assert d._stat_hold_decode_interval == 0
+
+    def test_a_prefill_only_step_still_arms_it(self):
+        d = make_delayer(prefill_decode_interval=3, kv_high_watermark=0.1)
+        assert call(d, pending_tokens=MAX_BATCHED, kv_usage=1.0) is True
+        d.notify_prefill_executed(decoded=False)
+        assert d.protects_decode(running_decode_batch=1)
+        assert call(d, pending_tokens=MAX_BATCHED, kv_usage=1.0) is False
+
     def test_countdown_advances_when_no_prefill_is_waiting(self):
         d = make_delayer(prefill_decode_interval=2)
         assert call(d, pending_tokens=MAX_BATCHED) is True
@@ -642,6 +757,85 @@ class TestPrefillDecodeInterval:
         assert call(d, prefillable=False, pending_tokens=0) is True
         assert call(d, prefillable=False, pending_tokens=0) is True
         assert d._decode_interval_remaining == 0
+
+    def test_ramp_skips_interval_once_while_chunks_fill(self):
+        d = make_delayer(prefill_decode_interval=3, prefill_ramp=True)
+        full = {"pending_tokens": MAX_BATCHED, "full_chunk": True}
+        assert call(d, running_decode_batch=10, **full) is True
+        d.notify_prefill_executed()
+        # target_fill of a chunk fits the free slots: back-to-back prefill, no
+        # protection.
+        assert call(d, running_decode_batch=50, **full) is True
+        assert d._stat_fire_ramp == 1
+        # The interval it armed protects decode; the ramp still decides first.
+        assert d.ramp_active and d.protects_decode(50)
+        d.notify_prefill_executed()
+        # The free slots no longer fill a chunk: the ramp ends, the interval holds.
+        for _ in range(3):
+            assert call(d, pending_tokens=MAX_BATCHED, running_decode_batch=90) is False
+        assert d._stat_hold_decode_interval == 3 and not d.ramp_active
+        assert call(d, pending_tokens=MAX_BATCHED, running_decode_batch=90) is True
+        d.notify_prefill_executed()
+        # Steady state: a full chunk again does not reopen the ramp.
+        assert call(d, running_decode_batch=50, **full) is False
+        assert d._stat_fire_ramp == 1
+        assert d.protects_decode(50)
+
+    def test_ramp_off_keeps_interval(self):
+        d = make_delayer(prefill_decode_interval=3)
+        assert call(d, pending_tokens=MAX_BATCHED, full_chunk=True) is True
+        d.notify_prefill_executed()
+        assert call(d, pending_tokens=MAX_BATCHED, full_chunk=True) is False
+        assert d._stat_fire_ramp == 0 and not d.ramp_active
+
+    def test_ramp_ends_on_kv_high_and_rearms_without_decode(self):
+        d = make_delayer(prefill_decode_interval=3, prefill_ramp=True)
+        full = {"pending_tokens": MAX_BATCHED, "full_chunk": True}
+        assert call(d, running_decode_batch=10, **full) is True
+        d.notify_prefill_executed()
+        # KV runs high before the batch fills: the ramp ends, the interval holds.
+        assert call(d, running_decode_batch=50, kv_usage=0.95, **full) is False
+        assert d._stat_fire_ramp == 0
+        # A group with no decode re-arms the ramp for the next burst: the
+        # no-decode bound releases this tick, the ramp the next ones.
+        assert call(d, running_decode_batch=0, **full) is True
+        assert d._stat_fire_ramp == 0 and d.ramp_active
+        d.notify_prefill_executed()
+        assert call(d, running_decode_batch=50, **full) is True
+        assert d._stat_fire_ramp == 1
+
+    @pytest.mark.parametrize(
+        "kw, armed",
+        [
+            ({}, False),
+            ({"prefill_decode_interval": 3}, True),
+            ({"admit_policy": "adaptive"}, True),
+        ],
+    )
+    def test_ramp_arms_only_with_an_interval_or_adaptive(self, kw, armed):
+        # Interval 0 with the interval policy holds nothing back: no ramp, and
+        # its reduce slot stays 0.
+        d = make_delayer(prefill_ramp=True, **kw)
+        assert d.prefill_ramp is armed and d.ramp_active is armed
+        skip_first(d)
+        call(d, pending_tokens=MAX_BATCHED, running_decode_batch=5, full_chunk=True)
+        assert d._reduce_buf[FULL_CHUNK] == int(armed)
+        if not armed:  # the ramp block does not run: its state stays put
+            assert d._ramp_done is False
+
+    def test_ramp_needs_every_rank_full(self):
+        d = make_delayer(dp_size=2, prefill_decode_interval=3, prefill_ramp=True)
+        sib_full = _add_rank({0: 1, 1: MAX_BATCHED, 2: 50, FULL_CHUNK: 1})
+        sib_short = _add_rank({0: 1, 1: MAX_BATCHED, 2: 50})
+        full = {"pending_tokens": MAX_BATCHED, "full_chunk": True}
+        assert call(d, running_decode_batch=50, reduce=sib_full, **full) is True
+        d.notify_prefill_executed()
+        assert call(d, running_decode_batch=50, reduce=sib_full, **full) is True
+        assert d._stat_fire_ramp == 1
+        d.notify_prefill_executed()
+        # The sibling can no longer fill a chunk: the ramp ends for the group.
+        assert call(d, running_decode_batch=50, reduce=sib_short, **full) is False
+        assert not d.ramp_active
 
     def test_no_decode_does_not_block_prefill_progress(self):
         d = make_delayer(prefill_decode_interval=10)
@@ -689,9 +883,25 @@ class TestPrefillDecodeInterval:
     def test_execution_on_peer_arms_all_ranks(self):
         d = make_delayer(dp_size=2, prefill_decode_interval=1)
         skip_first(d)
-        peer_prefill_ran = _add_rank({7: 1})
-        assert call(d, pending_tokens=1000, reduce=peer_prefill_ran) is False
+        # slot 7: a prefill ran; PREFILL_ONLY: it decoded nothing.
+        peer_prefill_only = _add_rank({7: 1, PREFILL_ONLY: 1})
+        assert call(d, pending_tokens=1000, reduce=peer_prefill_only) is False
         assert d._stat_hold_decode_interval == 1
+
+    def test_a_mixed_step_on_peer_arms_nothing(self):
+        d = make_delayer(dp_size=2, prefill_decode_interval=1)
+        skip_first(d)
+        peer_mixed = _add_rank({7: 1})
+        call(d, pending_tokens=1000, reduce=peer_mixed)
+        assert d._stat_hold_decode_interval == 0
+
+    def test_arrival_on_peer_does_not_arm_interval(self):
+        d = make_delayer(dp_size=2, prefill_decode_interval=3)
+        skip_first(d)
+        arriving = _add_rank({0: 1, 1: MAX_BATCHED, 2: 64, ARRIVED: 1})
+        assert call(d, pending_tokens=MAX_BATCHED, reduce=arriving) is True
+        assert d._decode_interval_remaining == 0
+        assert d._stat_hold_decode_interval == 0
 
 
 class TestStatsDistinct:
@@ -729,6 +939,73 @@ def test_host_writes_and_collective_share_storage_across_ticks(exchange_costs):
             assert snapshots[-1][_FIXED_SLOTS] == cost
             assert d.rank_prefill_costs == [float(cost + 7)]
     assert [row[0] for row in snapshots] == [1, 1]
+
+
+@pytest.mark.parametrize(
+    "kw", [{"prefill_decode_interval": 0}, {"prefill_ramp": False}, {"ended": True}]
+)
+def test_the_probe_runs_only_while_the_ramp_is_active(kw):
+    """Unarmed (interval 0, or the flag off) or ended: the delayer never calls
+    the scheduler's probe."""
+    ended = kw.pop("ended", False)
+    d = make_delayer(**{"prefill_decode_interval": 3, "prefill_ramp": True, **kw})
+    skip_first(d)
+    if ended:
+        d._ramp_done = True
+
+    def probe():
+        raise AssertionError("probed")
+
+    call(d, pending_tokens=MAX_BATCHED, running_decode_batch=5, probe=probe)
+    assert d._reduce_buf[FULL_CHUNK] == 0
+
+
+@pytest.mark.parametrize("active", [True, False])
+def test_the_active_ramp_reads_kv_inside_the_protection_window(active):
+    """The scheduler passes 0.0 for KV inside the protection window, as on main;
+    an active ramp reads the real usage there and ends on high KV."""
+    d = make_delayer(prefill_decode_interval=3, prefill_ramp=True)
+    skip_first(d)
+    d._ramp_done = not active
+    d.notify_prefill_executed()
+    reads = []
+
+    def read_kv_usage():
+        reads.append(1)
+        return 0.95
+
+    assert d.protects_decode(5)
+    call(
+        d,
+        pending_tokens=MAX_BATCHED,
+        running_decode_batch=5,
+        kv_usage=0.0,
+        full_chunk=True,
+        read_kv_usage=read_kv_usage,
+    )
+    assert reads == ([1] if active else [])
+    assert not d.ramp_active
+
+
+@pytest.mark.parametrize("raw, armed", [("1", True), ("0", False)])
+def test_engine_core_passes_the_ramp_env_to_the_delayer(monkeypatch, raw, armed):
+    monkeypatch.setenv("ATOM_ENABLE_PREFILL_DELAYER", "1")
+    monkeypatch.setenv("ATOM_PREFILL_DECODE_INTERVAL", "4")
+    monkeypatch.setenv("ATOM_PREFILL_INITIAL_RAMP", raw)
+    delayers = []
+    engine = SimpleNamespace(
+        scheduler=SimpleNamespace(
+            cost_balance=False, set_prefill_delayer=delayers.append
+        )
+    )
+    config = SimpleNamespace(
+        enable_rapidserve=False,
+        parallel_config=SimpleNamespace(data_parallel_size=1),
+        max_num_batched_tokens=MAX_BATCHED,
+        prefill_admit_policy="interval",
+    )
+    EngineCore._init_prefill_delayer(engine, config)
+    assert delayers[0].prefill_ramp is armed
 
 
 if __name__ == "__main__":
