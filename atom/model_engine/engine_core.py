@@ -667,7 +667,7 @@ class EngineCore:
         """End every request that waits as ``reason``; how many. Answered
         from here: a held engine runs no step to hand them out."""
         ended = self.scheduler.abort_waiting(reason)
-        self.scheduler.close_admission_gates()
+        self.scheduler.stop_charging_admission_gates()
         rejected = self.scheduler.take_rejected()
         if rejected:
             self._release_request_resources(rejected)
@@ -693,7 +693,7 @@ class EngineCore:
                     # An RL rollout parks the weights for minutes. No forward
                     # can run meanwhile, so the window must not be charged.
                     self.scheduler.engine_stats.note_idle(now)
-                    self.scheduler.close_admission_gates()
+                    self.scheduler.stop_charging_admission_gates()
                     self._report_held_kv_work()
                     time.sleep(HELD_POLL_S)
                     continue
@@ -711,7 +711,7 @@ class EngineCore:
                         yield_gil()
                 else:
                     self.scheduler.engine_stats.note_idle(now)
-                    self.scheduler.close_admission_gates()
+                    self.scheduler.stop_charging_admission_gates()
                     self._advance_pool_before_idle()
                     if self.has_pending_kv_work():
                         self._advance_idle_kv_transfer()
@@ -1619,7 +1619,7 @@ class DPEngineCoreProc(EngineCore):
                 if global_held:
                     # Already engine-wide, which is what `note_idle` wants.
                     self.scheduler.engine_stats.note_idle(now)
-                    self.scheduler.close_admission_gates()
+                    self.scheduler.stop_charging_admission_gates()
                     self._report_held_kv_work()
                     time.sleep(0.01)
                     continue

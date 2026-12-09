@@ -138,10 +138,10 @@ def test_every_reason_is_exported_from_zero_by_the_admitting_owner_only():
 )
 def test_only_the_base_scheduler_counts_admission(scheduler_cls, counts):
     """The disaggregated schedulers run their own loops; an engine loop still
-    closes their gates."""
+    stops charging their gates."""
     scheduler = scheduler_cls(MockConfig())
     assert bool(scheduler.metrics._admission_stops) == counts
-    scheduler.close_admission_gates()
+    scheduler.stop_charging_admission_gates()
 
 
 def test_the_interval_between_reports_goes_whole_to_each_earlier_key():
@@ -201,7 +201,7 @@ def test_a_spent_token_budget_stops_admission(clock):
     sched.schedule()
     assert _stops(registry) == {"token_budget": 1}
     clock[0] += 2.0
-    sched.close_admission_gates()
+    sched.stop_charging_admission_gates()
     assert _gates(registry) == {"token_budget": 2.0}
 
 
@@ -214,7 +214,7 @@ def test_seats_stop_admission_and_close_their_gate(clock):
     sched.schedule()
     assert _stops(registry) == {"max_num_seqs": 1}
     clock[0] += 1.0
-    sched.close_admission_gates()
+    sched.stop_charging_admission_gates()
     assert _gates(registry) == {"max_num_seqs": 1.0}
 
 
@@ -247,7 +247,7 @@ def test_a_full_state_pool_stops_admission_for_state_slots(clock):
     sched.schedule()
     assert _stops(registry) == {"state_slots": 1}
     clock[0] += 1.0
-    sched.close_admission_gates()
+    sched.stop_charging_admission_gates()
     assert _gates(registry) == {"state_slots": 1.0}
 
 
@@ -369,7 +369,7 @@ def test_a_spent_bypass_names_a_prefix_waiters_reason(clock, monkeypatch):
     assert blocked in sched.waiting
     assert _stops(registry) == {"inflight_prefix_wait": 1}
     clock[0] += 1.0
-    sched.close_admission_gates()
+    sched.stop_charging_admission_gates()
     assert _gates(registry) == {"inflight_prefix_wait": 1.0, "decode_not_ready": 1.0}
 
 
@@ -386,7 +386,7 @@ def test_a_stop_with_a_waiter_behind_it_wins_over_a_set_aside(clock, monkeypatch
     sched.schedule()
     assert _stops(registry) == {"kv_blocks": 1}  # one stop per pass
     clock[0] += 1.0
-    sched.close_admission_gates()
+    sched.stop_charging_admission_gates()
     assert _gates(registry) == {"kv_blocks": 1.0, "inflight_prefix_wait": 1.0}
 
 
@@ -500,5 +500,5 @@ def test_a_full_pp_pipeline_counts_pp_inflight_only_while_a_request_waits(clock)
     proc._pp_head_step()
     assert _stops(registry) == {"pp_inflight": 2}
     clock[0] += 0.5
-    sched.close_admission_gates()
+    sched.stop_charging_admission_gates()
     assert _gates(registry) == {"pp_inflight": 1.0}

@@ -11,6 +11,7 @@ from aiter_stub import stubbed_aiter
 
 with stubbed_aiter():
     from atom.model_engine.pp_engine_core import PPEngineCoreProc
+from atom.metrics.pp_stage import PPLoopMetrics
 
 PENDING = "PP_OUTPUT_PENDING"
 
@@ -27,6 +28,7 @@ def _batch(rid, output=True, ack=False):
 def _run(batches):
     """Drive the last stage's loop over ``batches``; the events it produced."""
     proc = PPEngineCoreProc.__new__(PPEngineCoreProc)
+    proc.pp_loop_metrics = PPLoopMetrics(1)
     proc.is_last = True
     proc.pp_last_async_out = True
     proc.kv_transfer_enabled = False

@@ -14,6 +14,7 @@ from prometheus_client.utils import floatToGoString
 
 from atom.entrypoints.openai.metrics_setup import create_metrics_exporter
 from atom.kv_transfer.disaggregation.types import KVConnectorOutput
+from atom.metrics.pp_stage import PPLoopMetrics
 from atom.metrics.scheduler import SchedulerMetrics
 from atom.model_engine.engine_utility import EngineUtilityHandler
 from atom.model_engine.scheduler import DecodeScheduler, PrefillScheduler, Scheduler
@@ -96,6 +97,7 @@ def test_engine_push_loops_use_shared_interval(monkeypatch, kind, configured, in
             True,
         ),
         _validate_dp_sync_interval=lambda interval: interval,
+        pp_loop_metrics=PPLoopMetrics(1),
         runner_mgr=SimpleNamespace(call_func=lambda *args, **kwargs: None),
         scheduler=SimpleNamespace(
             heartbeat_throughput=lambda _: None,
@@ -106,7 +108,7 @@ def test_engine_push_loops_use_shared_interval(monkeypatch, kind, configured, in
             # Both loops park the window while the weights are offloaded,
             # which is the state this test drives them through.
             engine_stats=SimpleNamespace(note_idle=lambda _: None),
-            close_admission_gates=lambda: None,
+            stop_charging_admission_gates=lambda: None,
         ),
         utility_handler=SimpleNamespace(
             process_queue=lambda *args: now.__setitem__(0, next(ticks)),

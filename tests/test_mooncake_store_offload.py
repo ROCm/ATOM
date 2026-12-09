@@ -93,6 +93,7 @@ from atom.kv_transfer.offload.mooncake_store.scheduler import (
 from atom.kv_transfer.offload.mooncake_store.worker import (
     MooncakeStoreOffloadConnector,
 )
+from atom.metrics.pp_stage import PPLoopMetrics
 from atom.model_engine.arg_utils import (
     compose_kv_offload_config,
     kv_offload_connector_config,
@@ -4012,6 +4013,7 @@ def test_under_pp_each_stage_fences_a_save_after_the_forwards_it_reads(
         pull_and_process_input_queue=lambda: not queued,  # stop once drained
         _is_engine_held=lambda: False,
         _poll_and_send_kv_status=lambda: None,
+        pp_loop_metrics=PPLoopMetrics(1),
     )
     PPEngineCoreProc._downstream_busy_loop(stage)
 

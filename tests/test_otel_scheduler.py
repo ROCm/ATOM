@@ -12,6 +12,7 @@ import pytest
 from conftest import MockConfig
 from test_otel_tracing import clock, execute, spans  # noqa: F401
 
+from atom.metrics.pp_stage import PPLoopMetrics
 from atom.model_engine.engine_core_mgr import CoreManager, DisaggCoreManager
 from atom.model_engine.scheduler import ScheduledBatchOutput, Scheduler
 from atom.model_engine.sequence import Sequence
@@ -210,6 +211,7 @@ def test_engine_teardown_always_flushes_traces(monkeypatch, engine_kind, failure
     )
     core.runner_mgr = SimpleNamespace(call_func=lambda *a, **k: None)
     core.is_head = engine_kind == "pp_head"
+    core.pp_loop_metrics = PPLoopMetrics(1)
     core.kv_transfer_enabled = False
     core._is_rl_weights_offloaded = core._weight_sync_fenced = False
     core._generation_paused = False

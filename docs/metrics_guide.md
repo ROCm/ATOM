@@ -192,10 +192,10 @@ and `max_num_seqs` are each judged on their own condition, plus the counted
 stop and every set-aside reason. The time to the next report goes to every gate
 closed now, so shares can sum past 1 and are pass-granular (an interval
 includes the work between two passes, such as a forward). A held or idle
-engine, and one that ends its waiting requests outside a pass, closes every
-gate, so that time is charged to none. Seconds are summed in the scheduler and
-written at most once a second, and at once when every gate opens: up to 1 s
-can be unflushed at a scrape.
+engine, and one that ends its waiting requests outside a pass, charges no gate
+for that time. Seconds are summed in the scheduler and written at most once a
+second, and at once when no gate is charged: up to 1 s can be unflushed at a
+scrape.
 
 Only the base `Scheduler` exports these series, every reason from zero. The
 disaggregated `PrefillScheduler` and `DecodeScheduler` run their own loops and
