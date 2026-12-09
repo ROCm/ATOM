@@ -154,6 +154,13 @@ def _worker(rank, world, init, fail_at, out):
 
 
 def _run(fail_at):
+    # The workers enter `atom_without_aiter`, whose skip their `os._exit(0)`
+    # would swallow, so the same skip is taken here, before spawning.
+    from tests.aiter_stub import atom_without_aiter_skip_reason
+
+    reason = atom_without_aiter_skip_reason()
+    if reason is not None:
+        pytest.skip(reason)
     with tempfile.TemporaryDirectory() as d:
         out = mp.Manager().dict()
         context = mp.start_processes(
