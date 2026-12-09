@@ -74,7 +74,9 @@ def _verify_uniform_kernel(u_ptr, state_ptr, seed_lo, seed_hi, NW: gl.constexpr)
     gl.store(u_ptr + r + offs * 0, u, mask=offs == 0)
 
 
-def rs_verify_recordable(rs, logits, metadata, temperatures, top_k, top_ps, gluon_seed, scal):
+def rs_verify_recordable(
+    rs, logits, metadata, temperatures, top_k, top_ps, gluon_seed, scal, presence_step=None
+):
     """`SpecRejectionSampling.verify` with nothing taken from the host per call:
     with ``gluon_seed`` (the eager call's Gluon select seed), the select's
     uniforms come from `_verify_uniform_kernel` at the counter ``scal[0]``."""
@@ -94,6 +96,13 @@ def rs_verify_recordable(rs, logits, metadata, temperatures, top_k, top_ps, gluo
     kb_p = _kb(top_k)
     dbg = torch.empty(n_v + bs, 3 * kb_p + 2, dtype=torch.int32, device=dev)
     rows = dict(verify_rows=tli, bonus_rows=bli, cu_num_draft_tokens=cu)
+    pres = {}
+    if presence_step is not None:
+        p = presence_step.sampler_presence(logits) if gluon_seed is not None else None
+        if p is None:
+            presence_step.apply(logits)
+        else:
+            pres = {"presence": p}
     if gluon_seed is not None:
         n = n_v + bli.numel()
         u_sel = torch.empty(n, dtype=torch.float32, device=dev)
@@ -115,6 +124,7 @@ def rs_verify_recordable(rs, logits, metadata, temperatures, top_k, top_ps, gluo
             uniform=u_sel,
             debug=dbg,
             **rows,
+            **pres,
         )
     else:
         tokens = tts.topk_topp_sample(

@@ -4225,6 +4225,9 @@ class ModelRunner:
             0 if step is None else step.slots.data_ptr(),
             0 if step is None else step.row_pos.data_ptr(),
             0 if step is None else step.input_ids.data_ptr(),
+            0 if step is None else step.row_seq.data_ptr(),
+            0 if step is None else step.seq_start.data_ptr(),
+            0 if step is None else step.penalties.data_ptr(),
             0 if stage is None else stage["positions"].data_ptr(),
             0 if stage is None else stage["hidden_states"].data_ptr(),
             0 if stage is None else stage["staged"]["input_ids"].data_ptr(),
@@ -4257,10 +4260,19 @@ class ModelRunner:
             snap = self._post_graph_snapshot(logits, step, stage, draft_presence, ids)
 
         def body():
-            if step is not None:
+            use_ps = step is not None and _PRESENCE_IN_SAMPLER and seed is not None
+            if step is not None and not use_ps:
                 step.apply(logits)
             target, bonus = pvg.rs_verify_recordable(
-                rs, logits, metadata, temperatures, top_k, top_ps, seed, pg.scal
+                rs,
+                logits,
+                metadata,
+                temperatures,
+                top_k,
+                top_ps,
+                seed,
+                pg.scal,
+                presence_step=step if use_ps else None,
             )
             return verify_epilogue(
                 target,
@@ -4368,10 +4380,15 @@ class ModelRunner:
         torch.cuda.set_rng_state(rng)
         if seed is not None:
             sampler_mod._PHILOX_CALLS[0] -= 1
+        use_ps = step is not None and _PRESENCE_IN_SAMPLER and seed is not None
         if step is not None:
             step._anchors_marked = False
-            step.apply(logits)
-        target, bonus = rs.verify(logits, metadata, temperatures, top_k, top_ps)
+            if not use_ps:
+                step.apply(logits)
+        target, bonus = rs.verify(
+            logits, metadata, temperatures, top_k, top_ps,
+            presence_step=step if use_ps else None,
+        )
         ref_outs = verify_epilogue(
             target,
             bonus.reshape(-1),
