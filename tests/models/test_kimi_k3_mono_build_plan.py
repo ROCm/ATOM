@@ -110,3 +110,14 @@ def test_the_plan_takes_its_key_derivation_once_a_step():
     assert plan.k1_keys(4, 1) is plan.k1_keys(4, 1)
     with pytest.raises(TypeError):
         plan.k1_keys(4, 1)[1] = None
+
+
+@pytest.mark.parametrize("w8", [False, True])
+def test_bf16_one_slab_steps_take_cached_k1_weight_loads(w8):
+    """``kda.w_cached_at`` is wired in: a bf16 in_proj's K1 builds at one x
+    slab (1-10 rows) load without the nontemporal hint; FP8 planes and wider
+    steps never do."""
+    plan = _plan(w8=(w8, False))
+    for rows, qlen in [(1, 1), (8, 8), (10, 5), (16, 8), (32, 8)]:
+        want = not w8 and rows <= 10
+        assert {k.w_cached for k in plan.k1_keys(rows, qlen).values()} == {want}

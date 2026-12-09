@@ -3,7 +3,7 @@
 # Copyright (c) 2026 ATOM Project Contributors
 """K1's one-slab, one-group bf16 GEMV weight loads without the nontemporal
 hint (``kda.w_cached_at``: ``KdaPreBuild.w_cached``). Every width that takes
-them compiles without scratch, which the build gate requires (a refused build
+them passes the build gate, no scratch (a refused build
 would send the step to the original path). Compile-only (no GPU);
 bit-equality is in ``test_kimi_k3_mono_fp16_state_twin``."""
 
@@ -15,8 +15,7 @@ pytest.importorskip("flydsl")
 pytest.importorskip("aiter")
 
 from atom.models.kimi_k3.mono.kernels.attention import kda as k1
-from atom.mono.runtime.code_objects import launcher_resources
-from atom.mono.runtime.compile import compile_kernels
+from atom.mono.runtime.code_objects import launcher_refusal
 
 CACHED = [s for s in range(1, k1.TG + 1) if len(k1.slab_plan(s)) == 1]
 
@@ -46,9 +45,9 @@ def test_other_builds_refuse_them(rows, w8):
 @pytest.mark.parametrize(
     ("rows", "qlen"),
     [(r, 1) for r in CACHED]
-    + [(r, q) for q in (4, 5, 8) for r in (q, 2 * q) if r in CACHED],
+    + [(r, q) for q in range(2, 11) for r in (q, 2 * q) if r in CACHED],
 )
-def test_cached_widths_compile_without_scratch(
+def test_cached_widths_pass_the_build_gate(
     rows, qlen, state16, replay_cap, tmp_path, monkeypatch
 ):
     monkeypatch.setenv("ARCH", "gfx950")
@@ -66,7 +65,5 @@ def test_cached_widths_compile_without_scratch(
         **k1.w_cached_at(rows, w8=False),
     )
     assert key.w_cached
-    launcher = k1.build(key)
-    compile_kernels([(launcher, k1.ABI)])
-    (r,) = launcher_resources(launcher)
-    assert r["scratch"] == r["vgpr_spill"] == 0, (rows, qlen, r)
+    # compiled and held to the build gate, as the runner's builds are
+    assert launcher_refusal(k1.build(key), k1.ABI) is None, (rows, qlen)

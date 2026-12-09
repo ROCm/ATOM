@@ -814,10 +814,10 @@ def gemv_staging(s: int) -> dict:
 
 
 def w_cached_at(s: int, w8: bool) -> dict:
-    """``KdaPreBuild.w_cached`` for an s-row step: a bf16 build of one token
-    group that stages x in one slab (S <= 10). There, K1 is 3.7 us a layer
-    faster and the whole C1 step about 0.1 ms (8x MI355X). An FP8 plane's
-    load already takes whole lines, and cached at 16 rows was slower."""
+    """``KdaPreBuild.w_cached`` for an s-row step: a bf16 in_proj (no FP8
+    online quant) of one token group whose x stages in one slab (S <= 10).
+    Not an FP8 plane (``w8``), whose loads take whole lines already, nor two
+    slabs: bf16 cached at 16 rows was slower."""
     one_slab = groups(s) == 1 and len(slab_plan(s)) == 1
     return {"w_cached": True} if one_slab and not w8 else {}
 
