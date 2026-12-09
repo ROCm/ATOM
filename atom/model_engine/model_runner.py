@@ -1403,16 +1403,21 @@ class ModelRunner:
         `EngineCore._release_request_resources`: their token constraints,
         their vision embeddings, the attention builder's per-request state and
         their final-chunk events (`_final_chunk_ready`). The events are
-        dropped at the next forward, not here: a handed-off request's state
-        copy is relocated just before it (`_relocate_behind_final_chunks`)."""
+        dropped at the next forward with requests, not here: a handed-off
+        request's state copy is relocated just before it
+        (`_relocate_behind_final_chunks`). Only requests with an event are
+        queued (not, e.g., one rejected at admission)."""
         if constraint_ids:
             self.release_constraints(constraint_ids)
         if multimodal_ids:
             self.release_multimodal_requests(multimodal_ids)
         if attention_ids:
             self.attn_metadata_builder.release_requests(attention_ids)
-            if self._final_chunk_ready is not None:
-                self._final_chunk_released.extend(attention_ids)
+            ready = self._final_chunk_ready
+            if ready:
+                self._final_chunk_released.extend(
+                    req_id for req_id in attention_ids if req_id in ready
+                )
 
     def exit(self):
         if not self.still_running:
@@ -4416,9 +4421,11 @@ class ModelRunner:
         """Publish completed chunk snapshots and the legacy final-ready event."""
         # Before the early return: decodes write the pool too.
         self._kv_pool_memory().writes_issued()
-        if self._final_chunk_released:
+        if self._final_chunk_released and batch.total_seqs_num > 0:
             # Released before this forward, so any copy they staged was
-            # relocated ahead of it (`process_kvconnector_output`).
+            # relocated ahead of it (`process_kvconnector_output`). Not on a
+            # DP dummy (no requests): it can run between the idle flush that
+            # finished a request and the step that relocates its copy.
             ready = self._final_chunk_ready
             for req_id in self._final_chunk_released:
                 ready.pop(req_id, None)

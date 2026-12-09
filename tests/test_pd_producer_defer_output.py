@@ -33,6 +33,7 @@ from atom.model_engine.prefill_delayer import PrefillDecision
 from atom.model_engine.scheduler import (
     DecodeScheduler,
     ProducerHoldWatch,
+    ScheduledBatch,
     ScheduledBatchOutput,
     Scheduler,
     defers_output,
@@ -1018,9 +1019,50 @@ def test_a_released_requests_event_survives_until_its_copy(runner_mod, monkeypat
     side.wait_event.assert_called_once_with(handed_off)
     side.wait_stream.assert_not_called()
     # The next forward drops what was released before it (9 never staged).
-    decode = SimpleNamespace(total_seqs_num_prefill=0)
+    decode = SimpleNamespace(total_seqs_num=1, total_seqs_num_prefill=0)
     runner._record_kv_cache_ready(decode)
     assert runner._final_chunk_ready == {} and runner._final_chunk_released == []
+
+
+def test_a_dp_dummy_keeps_a_released_requests_event(runner_mod, monkeypatch):
+    """Under DP an idle flush can finish a held request (release) and a dummy
+    forward follows before the step that relocates its copy: the dummy has
+    no requests and keeps the event, so the copy still waits on its final
+    chunk only. The next forward with requests drops it."""
+    final = object()
+    runner, connector, _main, side, _calls = _relocating_runner(
+        runner_mod, monkeypatch, {7: final}
+    )
+    runner.release_requests([], [], [7])
+    # As `dummy_execution` builds it.
+    dummy = ScheduledBatch(seqs={}, num_scheduled_tokens=[], total_tokens_num=0)
+    runner._record_kv_cache_ready(dummy)
+    assert runner._final_chunk_ready == {7: final}
+    assert runner._final_chunk_released == [7]
+    runner._relocate_behind_final_chunks(connector, {7: (3, 60)})
+    side.wait_event.assert_called_once_with(final)
+    side.wait_stream.assert_not_called()
+    runner._record_kv_cache_ready(
+        SimpleNamespace(total_seqs_num=1, total_seqs_num_prefill=0)
+    )
+    assert runner._final_chunk_released == []
+
+
+def test_only_requests_with_an_event_are_queued_for_release(runner_mod, monkeypatch):
+    """A request without a final-chunk event (rejected at admission, aborted
+    before its final chunk) has nothing to drop: it is not queued, so a run
+    of such releases with no forward between them cannot grow the queue."""
+    final = object()
+    runner, *_ = _relocating_runner(runner_mod, monkeypatch, {7: final})
+    for rejected in range(100, 110):
+        runner.release_requests([], [], [rejected])
+    assert runner._final_chunk_released == []
+    runner.release_requests([], [], [11, 7])
+    assert runner._final_chunk_released == [7]
+    runner._final_chunk_ready.clear()
+    runner._final_chunk_released.clear()
+    runner.release_requests([], [], [7])
+    assert runner._final_chunk_released == []
 
 
 def test_a_runner_without_the_map_only_releases_the_builder(runner_mod):
