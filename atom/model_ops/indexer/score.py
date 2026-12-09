@@ -247,7 +247,15 @@ def _score_paged(
             )
         if on_band is not None:
             on_band(scores, span)
-        if offsets is None and sampled and sampled_select.takes(scores, topk):
+        if (
+            offsets is None
+            and sampled
+            and sampled_select.takes(
+                scores,
+                topk,
+                None if rows.band_widths is None else rows.band_widths[index],
+            )
+        ):
             sampled_select.stable_sampled_topk(
                 scores, rows.row_ends[items], out[span], topk
             )

@@ -3338,13 +3338,22 @@ class AiterMLAMetadataBuilder(CommonAttentionBuilder):
             )
             return
         # A prefill is eager, so its plane is as wide as its longest row.
-        attn_metadata.index_rows = self._prefill_fp4_rows(
+        index_rows = self._prefill_fp4_rows(
             ends,
             staged.width,
             attn_metadata,
             cu_seqlens_q,
             attn_metadata.max_seqlen_q,
             split,
+        )
+        # Each band's own longest row, off the host bounds just uploaded: the
+        # top-k keeps a band of short rows in a wide plane on the one-block
+        # kernel (`sampled_select.takes`).
+        host = var[f"{prefix}index_row_ends"].np[:rows]
+        attn_metadata.index_rows = index_rows._replace(
+            band_widths=tuple(
+                int(host[first:end].max(initial=0)) for first, end in index_rows.bands
+            )
         )
 
     def _prefill_fp4_rows(

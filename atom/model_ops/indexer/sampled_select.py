@@ -27,7 +27,8 @@ except ImportError:  # an aiter without the sampled kernels
 # from 320 rows over 64K columns up, the stable sampled select took 0.52-0.84x
 # of the one-block kernel's time; at 256 rows it was 0.92-1.04x up to 96K
 # columns. Narrower bands were not measured. The sampled plan follows the
-# pitch, not where rows end.
+# pitch, not where rows end: a band whose rows all ended within 4K of a
+# 96K-128K plane took 1.7-2.0x, so the width test reads the band's longest row.
 MIN_ROWS = 320
 MIN_WIDTH = 65536
 
@@ -46,15 +47,16 @@ def _supports(rows: int, pitch: int, k: int, device: int) -> bool:
     return bool(topk_sampled_supports(rows, pitch, k, device))
 
 
-def takes(scores: torch.Tensor, k: int) -> bool:
-    """Whether `stable_sampled_topk` serves this band: tall and wide, a shape
-    the sampled kernels take, and eager (DSA prefill indexing runs eager; the
-    sampled path was not validated under graph capture)."""
+def takes(scores: torch.Tensor, k: int, longest: int | None = None) -> bool:
+    """Whether `stable_sampled_topk` serves this band: tall, its longest row
+    (`longest`; the plane's width when not known) wide, a shape the sampled
+    kernels take, and eager (DSA prefill indexing runs eager; the sampled path
+    was not validated under graph capture)."""
     rows, width = scores.shape
     return (
         _STABLE
         and rows >= MIN_ROWS
-        and width >= MIN_WIDTH
+        and (width if longest is None else longest) >= MIN_WIDTH
         and not torch.cuda.is_current_stream_capturing()
         and _supports(rows, scores.stride(0), k, scores.get_device())
     )
