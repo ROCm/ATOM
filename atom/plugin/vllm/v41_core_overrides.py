@@ -19,6 +19,7 @@ region must write through a caller-owned buffer because a fresh tensor changes
 address on every replay.
 """
 
+import functools
 import logging
 from contextlib import contextmanager, nullcontext
 from functools import wraps
@@ -541,6 +542,16 @@ def _attn_out_buffer(self, hidden):
     )
 
 
+@functools.cache
+def _log_asm_a8w4_declined():
+    """Once per process: native ATOM would run "asm" A8W4 on this cache."""
+    logger.warning(
+        "DeepSeek-V4.1 vLLM plugin: AITER serves A8W4 attention here only "
+        "through its fused Q/O ASM contract, which this copy does not carry; "
+        "the NVFP4 KV cache attends through the BF16 packed kernels instead."
+    )
+
+
 def _attend_block(
     self,
     attn_out,
@@ -605,10 +616,13 @@ def _attend_block(
     # BF16 rows into `attn_out`. Core's "asm" contract writes MXFP8 O into
     # planes its forward allocates outside the eager region; this copy does not
     # carry those planes across the break, so a packed cache served only by
-    # "asm" attends through the BF16 packed kernels here.
+    # "asm" attends through the BF16 packed kernels here (logged once).
     a8w4, query_fp8 = False, None
     if not fused:
-        a8w4 = self._use_a8w4_attention(query, cache) == "opus"
+        backend = self._use_a8w4_attention(query, cache)
+        if backend == "asm":
+            _log_asm_a8w4_declined()
+        a8w4 = backend == "opus"
         query_fp8 = cache.query_fp8(query, a8w4=a8w4)
         if queries is None:
             kv, window_kv = cache.rope_quant_window(

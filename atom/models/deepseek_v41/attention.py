@@ -736,7 +736,9 @@ class Attention(nn.Module):
             and (cache.kv_fp8 or (cache.packed and envs.ATOM_DSV41_A8W4_ATTN != "off"))
         ):
             # FP4 auto eligibility can change with live query dimensions.
-            # Query inside the live region, never in the captured caller too.
+            # Query inside the live region for the inputs. `forward` asks once
+            # more in the captured caller, only to allocate "asm" A8W4's output
+            # planes outside the eager region; `_attend` asserts they agree.
             self._prepare_attention_live(query, kv_normed, cache, step, rope, queries)
             return None
         a8w4 = self._use_a8w4_attention(query, cache)
@@ -815,6 +817,15 @@ class Attention(nn.Module):
         if prepared is None:
             prepared = step.attention_inputs
         a8w4, query_fp8, kv, window_kv = prepared
+        # `forward` chose `a8w4_out` from the captured caller's query; a live
+        # preparation chose the backend from the live one. AITER's "asm"
+        # eligibility depends on the row count, so check that they agree:
+        # an "asm" tuple without the planes, or the planes beside a rotated
+        # query, would attend wrongly.
+        assert (a8w4_out is not None) == (a8w4 and query_fp8 is None), (
+            "A8W4 output planes and the prepared attention inputs disagree "
+            "on the fused Q/O ASM backend"
+        )
         step.attention_inputs = None
         prefix, prefix_indptr, second, second_indptr = (
             cache.attention_indices(self.spec, step, a8w4=a8w4)
