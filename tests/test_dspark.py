@@ -9,6 +9,7 @@ numerics, and SpeculativeConfig DSpark detection/routing.
 
 import importlib
 import inspect
+import sys
 import types
 from contextlib import nullcontext
 
@@ -2363,7 +2364,16 @@ def _non_mla_draft(monkeypatch, module, cls_name, *, dcp, max_model_len, block_s
     mod = importlib.import_module(module)
     group = types.SimpleNamespace(rank_in_group=0, world_size=_DRAFT_TP)
     monkeypatch.setattr(linear, "get_tp_group", lambda: group)
-    for owner in (layernorm, mod):
+    # Every ATOM module that bound aiter's TP world size by name: the drafts
+    # build their MLP from another model's module (MiniMax-M3's, Qwen3's), and
+    # against a real aiter with no TP group initialized that name asserts.
+    owners = [layernorm, mod] + [
+        m
+        for name, m in list(sys.modules.items())
+        if name.startswith("atom.")
+        and hasattr(m, "get_tensor_model_parallel_world_size")
+    ]
+    for owner in owners:
         monkeypatch.setattr(
             owner,
             "get_tensor_model_parallel_world_size",

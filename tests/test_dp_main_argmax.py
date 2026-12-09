@@ -161,6 +161,11 @@ def test_forward_takes_the_modes_exchange(monkeypatch, mode, ctx, dp_meta, expec
     monkeypatch.setattr(
         eh, "tgemm", types.SimpleNamespace(mm=lambda *a, **k: replicated)
     )
+    # the replicated head asks the TDM-streamed head first (`local_logits`);
+    # it serves none of this toy head's shapes, so tgemm answers
+    monkeypatch.setattr(
+        eh, "lm_head_stream", types.SimpleNamespace(mm=lambda *a, **k: None)
+    )
     head = eh.ParallelLMHead.__new__(eh.ParallelLMHead)
     torch.nn.Module.__init__(head)
     head.tp_size, head.num_embeddings = 1, DP * VSHARD
