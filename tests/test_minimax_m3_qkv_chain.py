@@ -788,6 +788,57 @@ def test_warm_with_the_shuffled_input_also_builds_each_padded_shuffled_kernel(
     ]
 
 
+def test_warm_with_the_shuffled_input_builds_the_split_tier_shuffled_kernels(
+    monkeypatch, m
+):
+    """aiter#9444's split tier serves 129-512 rows on the shuffled activation
+    only (row-major stays at 1-128): warm builds a shuffled call for every
+    16-row padded count from 144 to 512 (256 included), with codes padded to
+    16 rows and scales to 32, and no row-major call above 128 rows."""
+    qc = m.qkv_chain
+    calls = []
+    monkeypatch.setattr(qc, "COOP_ROWS", (1, 64))
+    monkeypatch.setattr(qc, "SPLIT_ROWS", (65, 512))
+    monkeypatch.setattr(qc, "K", 64)
+    monkeypatch.setattr(
+        qc,
+        "chain_supported",
+        lambda r, shuffle=False: (
+            1 <= r <= 64 or 129 <= r <= 512 if shuffle else 1 <= r <= 128
+        ),
+    )
+    monkeypatch.setattr(qc, "shuffled_rows", lambda r: 17 <= r <= 64 or 129 <= r <= 512)
+    monkeypatch.setattr(
+        qc,
+        "quant_activation",
+        lambda x: (torch.zeros(x.shape[0], 64), torch.zeros(x.shape[0], 2)),
+    )
+    monkeypatch.setattr(
+        qc,
+        "qkv_chain_insert",
+        lambda *a, **k: calls.append(
+            (
+                a[4],
+                "shuffled" if k.get("shuffle") else "row",
+                a[0].shape[0],
+                a[1].shape[0],
+            )
+        ),
+    )
+    monkeypatch.setattr(torch.cuda, "synchronize", lambda *a: None)
+    monkeypatch.setattr(qc, "_warmed", set())
+    qc.warm(torch.zeros(2, 2), None, shuffled=True)
+    assert [c[0] for c in calls if c[1] == "row"] == list(range(1, 129))
+    shuffled = [c for c in calls if c[1] == "shuffled"]
+    assert [c[0] for c in shuffled] == [32, 48, 64] + list(range(144, 513, 16))
+    assert (256, "shuffled", 256, 256) in shuffled
+    assert (272, "shuffled", 272, 288) in shuffled
+    # a capture at 256 rows records the eager forward, which then takes the chain
+    monkeypatch.setattr(qc, "qkv_chain_step", lambda: True)
+    assert qc.capture_rows(256) and qc.takes_chain(256, "shuffled")
+    assert not qc.takes_chain(256)
+
+
 # ---- the preshuffled activation from the input AR (`takes_shuffled_input`) ----
 
 
