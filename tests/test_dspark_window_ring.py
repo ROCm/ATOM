@@ -440,12 +440,12 @@ def test_the_planner_stages_ring_slots_and_a_midstep_plan():
     batch = types.SimpleNamespace(state_rows=[0, 1], state_slots_committed=[3, 1])
     with pytest.raises(RuntimeError, match="no staged write plan"):
         planner.plan_checkpoints([(0, 5, 12, False, 3)])
-    planner.stage(batch, positions, np.array([30, 4]), ctx, rows)
+    planner.stage(batch, positions, np.array([30, 4]), ctx, rows, 38, 6)
     assert ctx[:10].tolist() == [-1] * 10
     assert ctx[10:30].tolist() == [3 * R + p % R for p in range(10, 30)]
     assert ctx[30:34].tolist() == [R + p % R for p in range(50, 54)]
-    assert ctx[34:].tolist() == [99] * 6  # the builder pads to its width
-    assert rows.tolist() == [3, 1, 77, 77, 77, 77, 77, 77]
+    assert ctx[34:].tolist() == [-1] * 4 + [99] * 2  # padded out to `rows`
+    assert rows.tolist() == [3, 1, -1, -1, -1, -1, 77, 77]  # and to `width`
     # An interior image at 12 of request 0 into slot 5.
     planner.plan_checkpoints([(0, 5, 12, False, 3)])
     plan = planner.take()
@@ -510,6 +510,127 @@ def test_the_kimi_builders_entry_views_follow_its_checkpoint_planes():
     assert [(v.data_ptr(), v.shape) for v in views] == [
         (w.data_ptr(), w.shape) for w in want
     ]
+
+
+def test_a_staged_step_writes_the_ring_through_the_kv_builder(monkeypatch):
+    """One step on the host, end to end: the Kimi builder stages it
+    (`_stage_draft_ctx_slots`, then a midstep image through
+    `_checkpoint_targets`), and `DraftRingKvBuilder.write_context` copies the
+    image's runtime ring first, then writes each row's ring slot and tags it
+    with its position; a decode step then writes through the uploaded slots,
+    its pad row's tag landing in the dump."""
+    from aiter_stub import atom_without_aiter
+
+    m = _ring_mod()
+    ring = _ring(window=10, k=3, page=4)
+    R = ring.ring_tokens
+    planner = m.WindowRingPlanner(ring)
+    t = planner.allocate(6, "cpu")
+    kv, tag, store = (
+        t["dspark_ring_kv"],
+        t["dspark_ring_tag"],
+        t["dspark_ring_tag_store"],
+    )
+    kv[:, 3], tag[:, 3] = -7.0, -7  # request 0's ring before this step
+    with atom_without_aiter() as load:
+        K3 = load("atom.model_ops.attentions.kimi_mla_gdn_attn")
+        draft_kv = load("atom.spec_decode.draft_kv")
+
+    def upload(n, dtype):  # a CpuGpuBuffer whose device half is its upload
+        a = np.full(n, 99, dtype=dtype)
+        return types.SimpleNamespace(np=a, gpu=torch.from_numpy(a))
+
+    ctx, row_slots = upload(40, np.int64), upload(8, np.int32)
+    counts = []
+    group = types.SimpleNamespace(set_count=lambda buf, n: counts.append((id(buf), n)))
+    b = object.__new__(K3.KimiAiterMLAGDNMetadataBuilder)
+    b.window_ring, b.ring_planner, b.device = ring, planner, "cpu"
+    runner = types.SimpleNamespace(attn_metadata_builder=b, **t)
+    b.model_runner = runner
+
+    def stage(positions, batch, rows, running_bs):
+        runner.forward_vars = {
+            "draft_ctx_slots": ctx,
+            "draft_window_ring_rows": row_slots,
+            "positions": types.SimpleNamespace(np=positions),
+        }
+        counts.clear()
+        b._stage_draft_ctx_slots(
+            batch, np.asarray(batch.num_scheduled_tokens), rows, group, running_bs
+        )
+
+    writes = []
+    flat = kv.view(2, -1)  # one layer, one head, head_dim 1: the store's slot index
+
+    def write_context_kv(taps, positions, slots):
+        writes.append((positions.tolist(), slots.tolist()))
+        keep = slots >= 0
+        flat[:, slots[keep]] = positions[keep].to(flat.dtype)
+
+    model = types.SimpleNamespace(write_context_kv=write_context_kv)
+    kvb = object.__new__(draft_kv.DraftRingKvBuilder)
+    kvb.model_runner = runner
+    monkeypatch.setattr(torch.Tensor, "pin_memory", lambda self, *a, **k: self)
+
+    def write(positions, scheduled_bs):
+        n = len(positions)
+        taps = [torch.zeros(n, 1)]
+        fc = types.SimpleNamespace(
+            context=types.SimpleNamespace(scheduled_bs=scheduled_bs)
+        )
+        kvb.write_context(model, taps, torch.from_numpy(positions), None, fc, n)
+
+    # Request 0: a 30-token prefill chunk from 0 in slot 3, keeping an interior
+    # image at 12 in slot 5; request 1: 4 verify rows at 50 in slot 1.
+    positions = np.concatenate([np.arange(0, 30), np.arange(50, 54)])
+    batch = types.SimpleNamespace(
+        is_dummy_run=False,
+        state_rows=[0, 1],
+        state_slots_committed=[3, 1],
+        state_save_all=[True, False],
+        num_scheduled_tokens=[30, 4],
+    )
+    stage(positions, batch, 38, 4)
+    assert ctx.np[34:].tolist() == [-1] * 4 + [99] * 2
+    assert row_slots.np.tolist() == [3, 1, -1, -1, 99, 99, 99, 99]
+    assert counts == [(id(ctx), 38), (id(row_slots), 4)]
+    b._midstep_targets = lambda batch, grid: [(0, 5, 12, False, 3)]
+    b._checkpoint_targets(batch)
+    write(positions, 2)
+    live = list(range(10, 30)) + list(range(50, 54))
+    image = list(range(12))
+    assert writes == [
+        (
+            live + image,
+            [3 * R + p % R for p in range(10, 30)]
+            + [R + p % R for p in range(50, 54)]
+            + [5 * R + p for p in image],
+        )
+    ]
+    for slot, pos in ((3, range(10, 30)), (1, range(50, 54)), (5, image)):
+        for p in pos:
+            assert kv[0, slot, p % R].item() == p and tag[0, slot, p % R].item() == p
+    # The image's other rows are its runtime ring's, copied before the write.
+    assert kv[:, 5, 12:].eq(-7).all() and tag[:, 5, 12:].eq(-7).all()
+    assert store[-1].item() == -1
+    with pytest.raises(RuntimeError, match="no staged write plan"):
+        write(positions, 2)
+
+    # A decode step: 3 rows at 54 in slot 1, one pad row; no gather.
+    batch = types.SimpleNamespace(
+        is_dummy_run=False,
+        state_rows=[0],
+        state_slots_committed=[1],
+        num_scheduled_tokens=[3],
+    )
+    stage(np.array([54, 55, 56, 0]), batch, 4, 2)
+    assert row_slots.np[:2].tolist() == [1, -1]
+    assert counts == [(id(ctx), 4), (id(row_slots), 2)]
+    writes.clear()
+    write(np.array([54, 55, 56, 0]), 1)
+    assert writes == [([54, 55, 56, 0], [R + p % R for p in (54, 55, 56)] + [-1])]
+    assert [tag[0, 1, p % R].item() for p in (54, 55, 56)] == [54, 55, 56]
+    assert store[-1].item() == 0  # the pad row's tag went to the dump
 
 
 def test_copy_slots_moves_a_slots_ring_and_tags_only():

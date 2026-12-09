@@ -204,17 +204,16 @@ def test_swa_draft_taps_the_running_prefix_and_loads_the_released_names():
 
 
 def test_the_swa_draft_sizes_its_ring_from_the_engine_config(monkeypatch):
-    """The proposer builds the draft from a copy of the engine config whose
-    `hf_config` is the draft's own (`_build_draft_model`); the ring is the
-    target's (a KDA state slot), so the draft must not read the target type
-    off that copy. At 625f94626 it did: every rank refused at startup with
-    "the DSpark window ring was sized for ... None"."""
+    """Built by the proposer (`_build_draft_model`) from its copy of the engine
+    config, whose `hf_config` is the draft's own, the draft still gets the
+    target's ring: sized from the engine config, whose target is Kimi."""
     import types
 
     import torch
     from aiter_stub import atom_without_aiter
 
     import atom.config
+    from atom.config import CompilationConfig
 
     # aiter's fp8 dtype, without aiter.
     monkeypatch.setattr(
@@ -226,27 +225,41 @@ def test_the_swa_draft_sizes_its_ring_from_the_engine_config(monkeypatch):
         draft_model_hf_config=draft_hf,
         num_speculative_tokens=5,
         draft_kv_dtype="fp8",
+        use_dspark_with_draft=lambda: True,
     )
     engine = types.SimpleNamespace(
         speculative_config=spec,
         tensor_parallel_size=8,
-        hf_config=types.SimpleNamespace(model_type="kimi_linear"),
+        hf_config=types.SimpleNamespace(model_type="kimi_linear", num_hidden_layers=3),
         kv_cache_block_size=64,
+        kv_cache_dtype="fp8",
+        compilation_config=CompilationConfig(),
         dspark=types.SimpleNamespace(draft_window_state=False),
         max_num_seqs=4,
     )
-    draft_copy = types.SimpleNamespace(**vars(engine))
-    draft_copy.hf_config = draft_hf  # what `_build_draft_model` hands the draft
     monkeypatch.setattr(atom.config, "_current_atom_config", engine)
+    draft = types.SimpleNamespace(
+        layers=[None] * 5, config=types.SimpleNamespace(sliding_window=2048)
+    )
+    attn = types.SimpleNamespace(num_kv_heads=2, head_dim=64)
+    built = {}
     with atom_without_aiter() as load:
         m = load("atom.models.kimi_k3_dspark_gqa")
-        monkeypatch.setattr(
-            m, "DSparkGQAWindowBlockAttention", lambda *a, **kw: ("read", kw)
-        )
-        draft = types.SimpleNamespace(
-            layers=[None] * 5, config=types.SimpleNamespace(sliding_window=2048)
-        )
-        attn = types.SimpleNamespace(num_kv_heads=2, head_dim=64)
-        _, kw = m.KimiK3DSparkGQASWA._build_block_attn(draft, draft_copy, attn)
+        proposer = load("atom.spec_decode.dspark_proposer")
+        from atom.spec_decode import draft_kv
+
+        monkeypatch.setattr(m, "DSparkGQAWindowBlockAttention", lambda *a, **kw: kw)
+        monkeypatch.setattr(draft_kv, "draft_kv_builder", lambda *a: None)
+
+        def build(config, layer_offset):
+            built["hf"] = config.hf_config
+            built["kw"] = m.KimiK3DSparkGQASWA._build_block_attn(draft, config, attn)
+            return draft
+
+        p = proposer.DSparkProposer.__new__(proposer.DSparkProposer)
+        p.speculative_config, p.config, p.runner = spec, engine, types.SimpleNamespace()
+        assert p._build_draft_model(build) is draft
+    assert built["hf"] is draft_hf
+    kw = built["kw"]
     assert draft.window_ring.ring_tokens == 2176
     assert (kw["window"], kw["page_tokens"], kw["block_rows"]) == (2048, 64, 5)

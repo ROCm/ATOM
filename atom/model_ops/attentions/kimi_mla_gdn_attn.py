@@ -136,14 +136,11 @@ class _KimiMLAGDNCommon(PageUnitGeometryMixin, GDNStateMixin):
         step's write plan."""
         var = self.model_runner.forward_vars
         buf, row_buf = var["draft_ctx_slots"], var["draft_window_ring_rows"]
-        reqs, n = len(seqlens_q), int(seqlens_q.sum())
-        buf.np[n:rows] = -1
+        width = max(running_bs, len(seqlens_q))
         self.ring_planner.stage(
-            batch, var["positions"].np, seqlens_q, buf.np, row_buf.np
+            batch, var["positions"].np, seqlens_q, buf.np, row_buf.np, rows, width
         )
         group.set_count(buf, rows)
-        width = max(running_bs, reqs)
-        row_buf.np[reqs:width] = -1
         group.set_count(row_buf, width)
 
     def spec_honours_state_fork(self) -> bool:
@@ -964,7 +961,7 @@ class _KimiMLAGDNCommon(PageUnitGeometryMixin, GDNStateMixin):
         buf = var.get("draft_ctx_slots")
         if buf is None or batch.is_dummy_run:
             return
-        if "draft_window_ring_rows" in var:
+        if self.ring_planner is not None:
             self._stage_ring_slots(batch, seqlens_q, rows, running_bs, group)
             return
         n = int(seqlens_q.sum())

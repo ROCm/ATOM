@@ -278,17 +278,23 @@ class WindowRingPlanner:
         if dsts:
             torch._foreach_copy_(dsts, srcs)
 
-    def stage(self, batch, positions, seqlens_q, ctx_slots, row_slots) -> None:
+    def stage(
+        self, batch, positions, seqlens_q, ctx_slots, row_slots, rows, width
+    ) -> None:
         """A forward's writes: each scheduled token's ring slot (or -1) into
-        ``ctx_slots``, each batch row's state slot into ``row_slots``, and the
-        plan `take` hands the draft's context write."""
+        ``ctx_slots``, -1 out to ``rows``; each batch row's state slot into
+        ``row_slots``, -1 out to ``width``; and the plan `take` hands the
+        draft's context write. A stale pad would write or read another
+        request's ring."""
         reqs = len(seqlens_q)
         slots = DraftWindow.request_slots(batch, reqs)
         n = int(np.asarray(seqlens_q).sum())
         written = ring_ctx_slots(
             positions[:n], seqlens_q, slots, self.ring.draft_window, ctx_slots
         )
+        ctx_slots[n:rows] = -1
         row_slots[:reqs] = slots
+        row_slots[reqs:width] = -1
         cu = np.concatenate(([0], np.cumsum(seqlens_q, dtype=np.int64)))
         # Each row's first position, which a midstep offset counts from.
         starts = positions[np.minimum(cu[:-1], max(n - 1, 0))].astype(np.int64)
