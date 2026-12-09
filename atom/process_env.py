@@ -44,6 +44,9 @@ logger = logging.getLogger("atom")
 DIFFUSION_ATTENTION_BACKEND_ENV = "ATOM_DIFFUSION_ATTN_BACKEND"
 # prometheus_client's multiprocess storage, read when it is imported.
 _METRICS_DIR_ENV = "PROMETHEUS_MULTIPROC_DIR"
+# How ROCr's thunk backs host memory a GPU maps, read once, as a process opens
+# the GPU (``gpu_worker_env``).
+_HOST_MEMORY_ENV = "HSA_USERPTR_FOR_PAGED_MEM"
 
 
 def _apply(values: Mapping[str, str | None]) -> None:
@@ -69,6 +72,26 @@ def scoped_env(**values: str | None) -> Iterator[None]:
         yield
     finally:
         _apply(before)
+
+
+def gpu_worker_env() -> dict[str, str]:
+    """What a model runner worker starts with, for ``scoped_env`` around its
+    spawn: values its interpreter reads as it starts -- AITER opens the GPU on
+    import, before the worker's own setup (``setup_model_runner_process``).
+
+    ``HSA_USERPTR_FOR_PAGED_MEM=0`` unless the launcher set it: ROCr's thunk
+    then backs the host memory a GPU maps (``hipHostMalloc``: torch's pinned
+    tensors, HIP's staging buffers, ROCr's kernel arguments) with GTT buffers
+    the driver owns rather than the process's own pages (userptr). The kernel
+    migrates those pages whenever it compacts memory or collapses huge pages,
+    and every migration evicts all of the process's GPU queues until KFD has
+    re-validated the range: decode steps stall for 0.1-0.4 s at a time while
+    compaction runs (seconds where a large table lives there: Engram's,
+    ``atom/model_ops/engram/host_memory.py``). Nothing migrates GTT pages.
+    The thunk allocates them on one GPU, not on the NUMA node of the GPU that
+    reads them, and they count against TTM's limit (half the RAM); a launcher
+    that wants userptr memory sets the variable itself."""
+    return {_HOST_MEMORY_ENV: os.environ.get(_HOST_MEMORY_ENV, "0")}
 
 
 def setup_api_server_metrics() -> None:

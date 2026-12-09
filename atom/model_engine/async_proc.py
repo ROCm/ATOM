@@ -46,7 +46,11 @@ from atom.model_engine.collective_rpc import (
     checked_timeout,
     is_plain_rpc_value,
 )
-from atom.process_env import setup_model_runner_process
+from atom.process_env import (
+    gpu_worker_env,
+    scoped_env,
+    setup_model_runner_process,
+)
 from atom.utils import (
     envs,
     get_engine_inbound_addr,
@@ -563,7 +567,8 @@ class AsyncIOProcManager:
                     "side_kv_addr": side_kv_addrs[i],
                 },
             )
-            process.start()
+            with scoped_env(**gpu_worker_env()):
+                process.start()
             self.procs.append(process)
 
         self.zmq_ctx = zmq.Context(io_threads=2)
