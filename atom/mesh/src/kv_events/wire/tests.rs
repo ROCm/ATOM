@@ -169,6 +169,19 @@ fn only_the_device_tier_of_the_full_attention_group_is_followed() {
             hashes: vec![EngineHash(u64::MAX)]
         }]
     );
+    // Of the `CPU` tier, a removed block alone is followed: one an engine found gone from
+    // the store under its share group's pools. Another group's, or another tier's, is not.
+    let missed = r#"[1.0, [{"type": "BlockRemoved", "block_hashes": [7, 8], "medium": "CPU"},
+        {"type": "BlockRemoved", "block_hashes": [7], "medium": "CPU", "group_idx": 1},
+        {"type": "BlockRemoved", "block_hashes": [7], "medium": "DISK"}]]"#;
+    let missed = decode_json(missed, 4).unwrap();
+    assert_eq!(render(&missed), "rank -: missed 2; drop group; drop tier");
+    assert_eq!(
+        missed.events,
+        vec![KvEvent::Missed {
+            hashes: vec![EngineHash(7), EngineHash(8)]
+        }]
+    );
     let cleared =
         r#"[1.0, [{"type": "AllBlocksCleared", "medium": "CPU"}, {"type": "AllBlocksCleared"}]]"#;
     assert_eq!(
