@@ -3271,9 +3271,22 @@ class AiterMLAMetadataBuilder(CommonAttentionBuilder):
             self.index_logits_workspace.capacity,
             self.dcp_rank,
             self.dcp_world_size,
+            dense=self._dense_prefill_scored(pcp_split),
         )
         group.set_counts({name: len(row_ends)})
         return passes
+
+    def _dense_prefill_scored(self, pcp_split: bool) -> bool:
+        """Whether this FP8 prefill's passes are planned for dense HIP scoring
+        (`ATOM_DSA_PREFILL_DENSE_HIP`): only with every row on this rank (no
+        DCP, no PCP split) and an indexer shape the HIP kernel serves. The
+        score side still falls back per pass (stable top-k)."""
+        if not envs.ATOM_DSA_PREFILL_DENSE_HIP or pcp_split or self.dcp_world_size != 1:
+            return False
+        from atom.model_ops.indexer import score
+
+        head_dim = getattr(self.model_runner.config.hf_config, "index_head_dim", None)
+        return score.dense_hip_supported(self.index_n_heads, head_dim)
 
     def _dcp_shard_lengths(self, attn_metadata, bs, prefix):
         """Each request's committed keys (`g_cu`, `g_lens`) and its shard,

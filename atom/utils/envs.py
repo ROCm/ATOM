@@ -728,6 +728,31 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "ATOM_SPARSE_INDEXER_LOGITS_BUDGET_MB": lambda: int(
         os.getenv("ATOM_SPARSE_INDEXER_LOGITS_BUDGET_MB", "2048")
     ),
+    # FP8 DSA prefill indexer (the packed concat passes): score each request's
+    # rows into a dense [rows, keys] view of the logits plane with aiter's HIP
+    # gfx950 `fp8_mqa_logits` (32 heads x 128) and take the top-k with
+    # `top_k_per_row_prefill_sampled` on wide rows. Only where every rank
+    # scores every row (no DCP, no PCP split), non-stable top-k, and the HIP
+    # kernel serves the shape; anything else keeps the packed path. Off: the
+    # packed path everywhere, as before.
+    "ATOM_DSA_PREFILL_DENSE_HIP": lambda: _flag_env("ATOM_DSA_PREFILL_DENSE_HIP", "0"),
+    # Under ATOM_DSA_PREFILL_DENSE_HIP: a request with fewer keys than this is
+    # scored by the Triton/Gluon kernel into the dense view instead (the HIP
+    # kernel loses on small shapes), with the per-row prefill top-k.
+    "ATOM_DSA_PREFILL_DENSE_HIP_MIN_KEYS": lambda: int(
+        os.getenv("ATOM_DSA_PREFILL_DENSE_HIP_MIN_KEYS", "16384")
+    ),
+    # Debug, under ATOM_DSA_PREFILL_DENSE_HIP: rescore every dense step on the
+    # packed path too and log the share of its selection the dense one kept.
+    "ATOM_DSA_PREFILL_DENSE_HIP_CHECK": lambda: _flag_env(
+        "ATOM_DSA_PREFILL_DENSE_HIP_CHECK", "0"
+    ),
+    # Under ATOM_DSA_PREFILL_DENSE_HIP: the row width from which the top-k is
+    # aiter's sampled selector (one read of the row) rather than the per-row
+    # prefill top-k; aiter measured it ahead from 131072 columns at k=2048.
+    "ATOM_DSA_PREFILL_SAMPLED_MIN_KEYS": lambda: int(
+        os.getenv("ATOM_DSA_PREFILL_SAMPLED_MIN_KEYS", "131072")
+    ),
     # DeepSeek-V4 prefill indexer under plain TP: each TP rank scores and
     # top-ks only every TP-th query row (each against the full key set) and the
     # [rows, topk] results are all-gathered back over TP. The indexer is

@@ -44,6 +44,19 @@ def band_offsets(visible, capacity, out):
     return tuple(bands)
 
 
+def dense_band_rows(rows, keys, capacity):
+    """Rows of a `keys`-wide dense band within a `capacity`-element plane:
+    in whole 32-row tiles of the HIP kernel where more than one fits."""
+    band = capacity // keys
+    if band <= 0:
+        raise ValueError(
+            f"a {keys}-key request does not fit the {capacity}-element logits plane"
+        )
+    if band >= 32:
+        band = band // 32 * 32
+    return min(rows, band)
+
+
 class ConcatKeyWorkspace:
     """FP8 prefill keys gathered end to end (`ConcatKeys`) and, under DCP, the
     rank shards they come from. Never grows: a larger step goes in passes."""
@@ -121,7 +134,10 @@ def dcp_gather_index(ranges, g_cu, cu_pad, world, interleave):
 class ConcatPass(NamedTuple):
     """Requests `[first, end)` gathered together: keys `[key_base, +keys)` of the
     step's run; rows from `row_base`, `stride` a slot of `world`, this rank's
-    `[lo, hi)` in `bands`. `dcp`: the pass's key gather under DCP."""
+    `[lo, hi)` in `bands`. `dcp`: the pass's key gather under DCP.
+    `requests`: planned for dense scoring (ATOM_DSA_PREFILL_DENSE_HIP), each
+    request's `(row_lo, row_hi, key_lo, key_hi)` -- its rows in the step, its
+    keys within the pass's gathered keys; empty, the packed bands only."""
 
     first: int
     end: int
@@ -135,14 +151,28 @@ class ConcatPass(NamedTuple):
     hi: int
     bands: tuple[tuple[int, int], ...]
     dcp: DcpGather | None = None
+    requests: tuple[tuple[int, int, int, int], ...] = ()
 
 
 def concat_passes(
-    row_cu, key_cu, row_ends, offsets, key_capacity, plane_capacity, rank=0, world=1
+    row_cu,
+    key_cu,
+    row_ends,
+    offsets,
+    key_capacity,
+    plane_capacity,
+    rank=0,
+    world=1,
+    dense=False,
 ):
     """Consecutive requests whose keys (`key_cu`) fit `key_capacity`, their rows
     (`row_cu`) split over the `world` ranks; this rank's packed into bands of
-    `plane_capacity`, offsets into `offsets`. Every DCP rank plans alike."""
+    `plane_capacity`, offsets into `offsets`. Every DCP rank plans alike.
+    `dense` (one rank only) also lists each pass's requests
+    (`ConcatPass.requests`) for dense scoring; the packed plan is made either
+    way, the fallback."""
+    if dense and world != 1:
+        raise ValueError("dense indexer passes need every row on one rank")
     passes, first, requests = [], 0, len(key_cu) - 1
     while first < requests:
         end = first + 1
@@ -159,9 +189,32 @@ def concat_passes(
         lo, hi = lo + row_base, hi + row_base
         cuts = band_offsets(row_ends[lo:hi], plane_capacity, offsets[lo:hi])
         bands = tuple((a + lo, b + lo) for a, b in cuts)
+        members = ()
+        if dense:
+            members = tuple(
+                (
+                    int(row_cu[r]),
+                    int(row_cu[r + 1]),
+                    int(key_cu[r]) - key_base,
+                    int(key_cu[r + 1]) - key_base,
+                )
+                for r in range(first, end)
+                if row_cu[r + 1] > row_cu[r]
+            )
         passes.append(
             ConcatPass(
-                first, end, key_base, keys, row_base, stride, rank, world, lo, hi, bands
+                first,
+                end,
+                key_base,
+                keys,
+                row_base,
+                stride,
+                rank,
+                world,
+                lo,
+                hi,
+                bands,
+                requests=members,
             )
         )
         first = end
