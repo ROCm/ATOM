@@ -288,16 +288,16 @@ def _fire_paired_tap(block: nn.Module, positions: torch.Tensor, residual) -> Non
 
     Only to the layer's output hooks marked ``takes_summed_output`` (a DSpark
     tap, `install_aux_taps`; TorchSpec's hidden-state export), which read
-    ``(sum, None)`` (`sp_prefill.GatheredLayerOutput`). On the layer's own
+    ``(sum, None)`` (`sp_prefill.GatheredLayerOutput`); a marked hook takes
+    ``(module, inputs, output)``. On the layer's own
     output such a hook kept nothing (`MiniMaxM3DecoderLayer.aux_hidden_state`
     is None) or a value this call overwrites. Every other hook (the debug
     dump) runs once, on the layer's own output."""
     layer = block.tp_small_layers[0]
     hooks = [
         hook
-        for hook_id, hook in layer._forward_hooks.items()
+        for hook in layer._forward_hooks.values()
         if getattr(hook, "takes_summed_output", False)
-        and hook_id not in layer._forward_hooks_with_kwargs
     ]
     if hooks:
         out = sp_prefill.GatheredLayerOutput((residual, None))

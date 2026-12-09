@@ -23,6 +23,9 @@ def mods():
             m3=load("atom.models.minimax_m3.model"),
             ln=load("atom.model_ops.layernorm"),
             check=load("atom.models.minimax_m3.mono.check"),
+            drafter=load("atom.spec_decode.drafter"),
+            proposer=load("atom.spec_decode.dspark_proposer"),
+            runner=load("atom.rollout.model_runner_ext"),
         )
 
 
@@ -940,3 +943,80 @@ def test_a_rank_without_chain_weights_still_votes_for_its_paired_block(
     moe.tp_small_layers = None
     moe.post_load()
     assert asked == [True]
+
+
+# -- the real producers of a summed-output hook ---------------------------------
+
+
+def _paired_last_layer(m3, world):
+    """Layer 1 (TP MegaMoE) paired with the final norm, its forward a stand-in
+    returning a TP-partial ``(hidden, residual)``."""
+    world.backend["name"] = "mega"
+    layer = _layer(m3, _config([False, True]), 1)
+    layer.forward = lambda positions, hidden, residual: (hidden, residual)
+    block = layer.block_sparse_moe
+    block.tp_small_layers = (layer, None, _Norm())
+    return layer, block
+
+
+def test_install_aux_taps_serves_a_dspark_tap_the_paired_norms_residual(
+    mods, world, monkeypatch
+):
+    """A DSpark tap armed by `install_aux_taps` (the drafter's buffer write,
+    DSpark's extractor) on a paired TP MegaMoE layer: the layer's own call
+    writes nothing, the paired norm's residual out fills the buffer rows."""
+    m3, drafter = mods.m3, mods.drafter
+    layer, block = _paired_last_layer(m3, world)
+    ctx = SimpleNamespace(
+        is_draft=False, ubatch_token_offset=0, ubatch_token_order=None
+    )
+    monkeypatch.setattr(
+        drafter, "get_forward_context", lambda: SimpleNamespace(context=ctx)
+    )
+    spec = drafter.AuxCaptureSpec(
+        layer_ids=(1,),
+        hidden_size=8,
+        extract=mods.proposer.DSparkProposer._extract_layer_hidden,
+    )
+    owner = SimpleNamespace(_aux_buffers=[torch.zeros(6, 8)])
+    target = SimpleNamespace(layers=[nn.Identity(), layer])
+    drafter.install_aux_taps(
+        target, spec, (1,), lambda i, e: drafter.Drafter._make_aux_hook(owner, 0, e)
+    )
+    x = torch.ones(5, 8)
+    layer(None, x, x)  # the layer's own call: TP-partial, nothing recorded
+    torch.testing.assert_close(owner._aux_buffers[0], torch.zeros(6, 8))
+    residual = torch.arange(40.0).view(5, 8)
+    m3._fire_paired_tap(block, None, residual)
+    torch.testing.assert_close(owner._aux_buffers[0][:5], residual)
+
+
+def test_torchspecs_hook_reads_the_paired_norms_residual(mods, world):
+    """TorchSpec's hidden-state export (`_register_hidden_state_hooks`) on a
+    paired TP MegaMoE layer keeps the paired norm's residual out, not the
+    layer's own TP-partial sum."""
+    m3, runner_class = mods.m3, mods.runner.RLHFModelRunner
+    layer, block = _paired_last_layer(m3, world)
+    runner = SimpleNamespace(
+        label="rollout",
+        model=SimpleNamespace(
+            forward=lambda input_ids, positions: None,
+            language_model=SimpleNamespace(
+                model=SimpleNamespace(layers=[nn.Identity(), layer])
+            ),
+        ),
+        _aux_layer_ids={1},
+        _hook_capture_enabled=True,
+        _hook_captured_hidden_states={},
+    )
+    for name in (
+        "_model_forward_accepts_capture_arg",
+        "_find_decoder_layers_for_capture",
+    ):
+        setattr(runner, name, getattr(runner_class, name).__get__(runner))
+    assert runner_class._register_hidden_state_hooks(runner)
+    x = torch.ones(5, 8)
+    layer(None, x, x)
+    residual = torch.arange(40.0).view(5, 8)
+    m3._fire_paired_tap(block, None, residual)
+    torch.testing.assert_close(runner._hook_captured_hidden_states[1], residual)
