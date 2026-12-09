@@ -296,7 +296,8 @@ def sparse_attn_v41_paged_2src_gather(
 
 
 def _in_kernel(query, kv_indices_prefix, kv_indices_extend):
-    # The decode path reads a row count on the host, which capture forbids.
+    # The gather path (decoding the rows into scratch) reads a row count on
+    # the host, which capture forbids.
     if torch.cuda.is_current_stream_capturing():
         return True
     tokens, heads, _ = query.shape
@@ -323,8 +324,7 @@ def sparse_attn_v41_paged_2src_bf16(
     same MXFP8 `(data, scale)` CSA and SWA planes.
 
     Launches V4 would split (decode, short chunks) and graph capture take the
-    in-register kernel. A full-width prefill decodes its rows once instead,
-    about 5x faster than the in-register kernel at 8192 tokens on MI308X."""
+    in-register kernel. A full-width prefill decodes its rows once instead."""
     attend = (
         sparse_attn_v41_paged_2src_fp8kv
         if _in_kernel(query, kv_indices_prefix, kv_indices_extend)
