@@ -1042,11 +1042,24 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # layer's `qkv_proj` (a row view of the same weight), not the query that the
     # context write drops. Default off for A/B.
     "ATOM_DSPARK_CTX_KV_ONLY": lambda: _flag_env("ATOM_DSPARK_CTX_KV_ONLY"),
+    # MiniMax-M3.1 DSpark draft context K/V (one GEMM for every layer): every
+    # layer's k_norm + RoPE + cache write in one launch (`LayersKvNormRopeCache`)
+    # instead of one a layer. Same bytes. Default on; "0" keeps a launch a layer.
+    "ATOM_DSPARK_CTX_KV_ONE_LAUNCH": lambda: _flag_env(
+        "ATOM_DSPARK_CTX_KV_ONE_LAUNCH", "1"
+    ),
     # MiniMax-M3.1 DSpark draft: sample the block off each rank's vocab shard of
     # the LM head, exchanging (max, id) per position instead of all-gathering the
     # [B * T, V] logits, where `_sharded_markov_sample` allows it. Same ids.
     # Default on; "0" keeps the all-gathered path.
     "ATOM_DSPARK_SHARDED_MARKOV": lambda: _flag_env("ATOM_DSPARK_SHARDED_MARKOV", "1"),
+    # MiniMax-M3.1 DSpark draft at TP 1 (DP attention): the greedy block over
+    # the whole vocab with each position's tiles folding their bests by
+    # atomic_max (`dspark_markov_block_argmax_local`): T + 1 launches for the
+    # 2T of the per-position op. Same ids. Default on; "0" keeps the per-position op.
+    "ATOM_DSPARK_LOCAL_MARKOV_BLOCK": lambda: _flag_env(
+        "ATOM_DSPARK_LOCAL_MARKOV_BLOCK", "1"
+    ),
     "ATOM_SAMPLER_SPLIT_V_MAX_ROWS": lambda: int(
         os.getenv("ATOM_SAMPLER_SPLIT_V_MAX_ROWS", "256")
     ),

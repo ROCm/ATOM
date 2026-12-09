@@ -794,3 +794,196 @@ def dspark_markov_block_argmax_tp(
             tp_group,
             use_custom=use_custom,
         )
+
+
+# ---- the whole block over the whole vocab (TP 1) ----------------------------
+
+# Counter groups of `dspark_markov_block_argmax_local`: V tile t folds into word
+# t % LOCAL_GROUPS of its row, which cuts the same-address atomics a word takes
+# (1563 V tiles of 128 at V 200064) by that much.
+LOCAL_GROUPS = 8
+
+
+def markov_block_packed_local(num_draft: int, max_rows: int, device) -> torch.Tensor:
+    """The persistent ``[num_draft, LOCAL_GROUPS, min(max_rows,
+    MARKOV_ATOMIC_MAX_ROWS)]`` int64 words `dspark_markov_block_argmax_local`
+    folds each position's best into. Allocate it once, ahead of graph capture;
+    every block leaves it at ``EMPTY``."""
+    return torch.full(
+        (num_draft, LOCAL_GROUPS, min(max_rows, MARKOV_ATOMIC_MAX_ROWS)),
+        EMPTY,
+        dtype=torch.int64,
+        device=device,
+    )
+
+
+@triton.jit
+def _local_best_id(packed_ptr, k, offs_row, row_mask, maxb, S: tl.constexpr):
+    """The id of position k's best: the largest of its S packed words a row."""
+    best = tl.full(offs_row.shape, EMPTY_K, tl.int64)
+    for s in tl.static_range(S):
+        best = tl.maximum(
+            best,
+            tl.load(
+                packed_ptr + (k * S + s) * maxb + offs_row, mask=row_mask, other=EMPTY_K
+            ),
+        )
+    return unpack_id(best)
+
+
+@triton.jit
+def _reset_local(packed_ptr, k, offs_row, row_mask, maxb, S: tl.constexpr):
+    """Position k's words back to ``EMPTY`` (for the next block)."""
+    for s in tl.static_range(S):
+        tl.store(
+            packed_ptr + (k * S + s) * maxb + offs_row,
+            tl.full(offs_row.shape, EMPTY_K, tl.int64),
+            mask=row_mask,
+        )
+
+
+@triton.jit
+def _markov_step_local(
+    base_ptr,  # this position's base logits [B, V], rows strided
+    anchor_ptr,  # FIRST: [B] the anchors
+    packed_ptr,  # [T, S, maxb] int64, EMPTY between blocks
+    out_ptr,  # [B, T] ids (strides given)
+    w1_ptr,
+    w2_ptr,
+    k,  # this position
+    num_rows,
+    vocab_size,
+    rank,
+    maxb,
+    stride_base_row,
+    stride_anchor,
+    stride_out_row,
+    stride_out_pos,
+    stride_w1_vocab,
+    stride_w2_vocab,
+    FIRST: tl.constexpr,
+    S: tl.constexpr,
+    BLOCK_ROW: tl.constexpr,
+    BLOCK_V: tl.constexpr,
+    BLOCK_K: tl.constexpr,
+):
+    """Block position k over the whole vocab in one launch: the previous
+    position's winner from its packed words (tile 0 also writes it into its
+    column and resets position k - 2's words, which the previous launch read),
+    the bias GEMV of `markov_logits_tile_of`, and each tile's (max, lowest id)
+    folded into its row's word ``tile % S`` by ``atomic_max`` in place of stage
+    2: `_markov_step_atomic` on one rank, whose words a kernel boundary orders."""
+    tile = tl.program_id(0)
+    offs_row = tl.program_id(1) * BLOCK_ROW + tl.arange(0, BLOCK_ROW)
+    offs_v = tile * BLOCK_V + tl.arange(0, BLOCK_V)
+    row_mask = offs_row < num_rows
+    v_mask = offs_v < vocab_size
+    if FIRST:
+        prev = tl.load(anchor_ptr + offs_row * stride_anchor, mask=row_mask, other=0)
+    else:
+        prev = _local_best_id(packed_ptr, k - 1, offs_row, row_mask, maxb, S)
+        if tile == 0:
+            tl.store(
+                out_ptr + offs_row * stride_out_row + (k - 1) * stride_out_pos,
+                prev,
+                mask=row_mask,
+            )
+            if k >= 2:
+                _reset_local(packed_ptr, k - 2, offs_row, row_mask, maxb, S)
+    vals = markov_logits_tile_of(
+        prev, base_ptr, w1_ptr, w2_ptr, base_ptr, tile, offs_row, offs_v, row_mask,
+        v_mask, rank, stride_base_row, stride_w1_vocab, 0, stride_w2_vocab, 0,
+        BLOCK_ROW, BLOCK_V, BLOCK_K, False,
+    )  # fmt: skip
+    tile_max, tile_idx = argmax_lowest_id(
+        vals, offs_v[None, :], v_mask[None, :], 2147483647
+    )
+    hit = tile_idx != 2147483647
+    tl.atomic_max(
+        packed_ptr + (k * S + tile % S) * maxb + offs_row,
+        pack_max_id(tile_max, tile_idx),
+        mask=row_mask & hit,
+        sem="relaxed",
+    )
+
+
+@triton.jit
+def _markov_last_local(
+    packed_ptr,
+    out_ptr,
+    T,
+    num_rows,
+    maxb,
+    stride_out_row,
+    stride_out_pos,
+    S: tl.constexpr,
+    BLOCK_ROW: tl.constexpr,
+):
+    """The last position's winner into its column; its words and the one
+    before's back to ``EMPTY``."""
+    offs_row = tl.program_id(0) * BLOCK_ROW + tl.arange(0, BLOCK_ROW)
+    row_mask = offs_row < num_rows
+    best_id = _local_best_id(packed_ptr, T - 1, offs_row, row_mask, maxb, S)
+    tl.store(
+        out_ptr + offs_row * stride_out_row + (T - 1) * stride_out_pos,
+        best_id,
+        mask=row_mask,
+    )
+    _reset_local(packed_ptr, T - 1, offs_row, row_mask, maxb, S)
+    if T >= 2:
+        _reset_local(packed_ptr, T - 2, offs_row, row_mask, maxb, S)
+
+
+def markov_block_local_fits(num_rows: int, packed: torch.Tensor | None) -> bool:
+    """Whether `dspark_markov_block_argmax_local` takes a ``num_rows`` block."""
+    return packed is not None and 0 < num_rows <= packed.shape[2]
+
+
+def dspark_markov_block_argmax_local(
+    base_logits: torch.Tensor,
+    anchor_ids: torch.Tensor,
+    markov_w1: torch.Tensor,
+    markov_w2: torch.Tensor,
+    out: torch.Tensor,
+    packed: torch.Tensor,
+) -> None:
+    """The greedy Markov block over the whole vocab (TP 1): ``out[:, k]`` is
+    `dspark_markov_argmax` of position ``k`` chained from ``anchor_ids`` (the
+    same ids: the same GEMV values, and the packed words' order is
+    `argmax_of_tiles`' -- largest value, lowest id), in T + 1 launches instead
+    of 2T: each position's tiles fold their bests by ``atomic_max``
+    (`_markov_step_local`) and the next launch reads them.
+
+    Args:
+        base_logits: [B, T, V] the block's base logits (vocab contiguous).
+        anchor_ids:  [B] the token each row's block starts from.
+        markov_w1, markov_w2: the [V, r] tables (`markov_weights_unsupported`
+                     is None for them).
+        out:         [B, T] int32 or int64, where the ids land.
+        packed:      `markov_block_packed_local(T, max_rows)`, kept across
+                     blocks (``markov_block_local_fits``).
+
+    No ``W1[prev]`` rows come back (the confidence head's input), as with the
+    sharded block.
+    """
+    num_rows, num_draft, vocab_size = base_logits.shape
+    assert markov_block_local_fits(num_rows, packed) and num_draft <= packed.shape[0]
+    assert packed.shape[1] == LOCAL_GROUPS and base_logits.stride(2) == 1
+    rank = markov_w2.shape[1]
+    maxb = packed.shape[2]
+    geometry = markov_launch_geometry(num_rows, vocab_size)
+    for k in range(num_draft):
+        base_k = base_logits[:, k]
+        _markov_step_local[(geometry.v_tiles, geometry.row_tiles)](
+            base_k, anchor_ids, packed, out, markov_w1, markov_w2, k, num_rows,
+            vocab_size, rank, maxb, base_k.stride(0), anchor_ids.stride(0),
+            out.stride(0), out.stride(1), markov_w1.stride(0), markov_w2.stride(0),
+            FIRST=k == 0, S=LOCAL_GROUPS, BLOCK_ROW=geometry.block_row,
+            BLOCK_V=BLOCK_V, BLOCK_K=BLOCK_K, num_warps=geometry.num_warps,
+            num_stages=2,
+        )  # fmt: skip
+    block_row = min(1024, triton.next_power_of_2(num_rows))
+    _markov_last_local[(triton.cdiv(num_rows, block_row),)](
+        packed, out, num_draft, num_rows, maxb, out.stride(0), out.stride(1),
+        S=LOCAL_GROUPS, BLOCK_ROW=block_row, num_warps=1,
+    )  # fmt: skip

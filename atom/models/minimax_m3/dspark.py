@@ -72,8 +72,11 @@ from atom.config import QuantizationConfig
 from atom.distributed.ulysses_sp import sp_is_enabled
 from atom.model_ops.blockscale import native_quant_linear
 from atom.model_ops.dspark_markov_argmax import (
+    dspark_markov_block_argmax_local,
     dspark_markov_block_argmax_tp,
+    markov_block_local_fits,
     markov_block_packed,
+    markov_block_packed_local,
     markov_weights_unsupported,
 )
 from atom.model_ops.dspark_markov_persistent import MarkovPersistent
@@ -95,6 +98,7 @@ from atom.model_ops.minimax_m3.sparse_attn import (
     to_page16_shuffle,
 )
 from atom.model_ops.triton_fused_qkv_norm_rope_cache import (
+    LayersKvNormRopeCache,
     triton_fused_norm_rope_cache,
 )
 from atom.models.dspark_draft import (
@@ -748,6 +752,8 @@ class MiniMaxM3DSpark(DSparkDraftModel):
         # The sharded Markov block's per-position packed bests, allocated with
         # the block rows (`markov_block_packed`)
         self._mk_packed = None
+        # the TP 1 block's (`dspark_markov_block_argmax_local`), allocated with it
+        self._mk_packed_local = None
         # the whole block in one launch (`_alloc_markov_block`, which keeps
         # one per block length), or None
         self._mk_persistent = None
@@ -782,6 +788,46 @@ class MiniMaxM3DSpark(DSparkDraftModel):
                     fused = concat_row_shards(views)
             self._ctx_kv = fused or ()
         return self._ctx_kv or None
+
+    def _context_kv_write(self):
+        """The context layers' K/V write in one launch
+        (`LayersKvNormRopeCache`): built once the caches are bound, eagerly
+        (its tables are device tensors), or None where the layers do not fit
+        it or ``ATOM_DSPARK_CTX_KV_ONE_LAUNCH`` is off. Each layer's cache
+        offset is taken at the build: the pool does not move after binding."""
+        if not envs.ATOM_DSPARK_CTX_KV_ONE_LAUNCH:
+            return None
+        built = self.__dict__.get("_ctx_kv_write")
+        if built is None:
+            if torch.cuda.is_current_stream_capturing():
+                return None
+            attns = [layer.self_attn for layer in self.context_layers]
+            a0 = attns[0]
+            caches = [a._bound_cache() for a in attns]
+            if any(c is None for c in caches):
+                return None  # not bound yet: built on a later call
+            # the per-layer write's eps is its q_norm's (`triton_fused_norm_rope_cache`)
+            fits = all(
+                a.kv_cache_dtype == a0.kv_cache_dtype
+                and a.num_kv_heads == a0.num_kv_heads
+                and a.head_dim == a0.head_dim
+                and a.q_norm.variance_epsilon == a.k_norm.variance_epsilon
+                for a in attns
+            )
+            built = (
+                LayersKvNormRopeCache.of(
+                    [a.k_norm for a in attns],
+                    [a.rotary_emb for a in attns],
+                    caches,
+                    a0.num_kv_heads,
+                    a0.head_dim,
+                    a0.kv_cache_dtype,
+                )
+                if fits
+                else None
+            ) or ()
+            self.__dict__["_ctx_kv_write"] = built
+        return built or None
 
     def write_context_kv(
         self, taps, positions, slot_mapping=None, pcp_num_tokens=None
@@ -820,6 +866,12 @@ class MiniMaxM3DSpark(DSparkDraftModel):
             weight_group_rows=group_rows,
             weight_preshuffled=weight.is_shuffled,
         )
+        layers_write = self._context_kv_write()
+        if layers_write is not None:
+            # every layer's k_norm + RoPE + cache write in one launch, the
+            # bytes of the per-layer calls below
+            layers_write.write(kv, positions, slot_mapping)
+            return
         for i, layer in enumerate(self.context_layers):
             attn = layer.self_attn
             k = kv[:, (2 * i) * attn.kv_size : (2 * i + 1) * attn.kv_size]
@@ -873,6 +925,11 @@ class MiniMaxM3DSpark(DSparkDraftModel):
 
     def _alloc_markov_block(self, num_draft: int, device) -> None:
         self._mk_packed = markov_block_packed(num_draft, self.max_num_seqs, device)
+        self._mk_packed_local = (
+            markov_block_packed_local(num_draft, self.max_num_seqs, device)
+            if envs.ATOM_DSPARK_LOCAL_MARKOV_BLOCK
+            else None
+        )
         # Collective (the slot buffers' IPC exchange): every rank allocates the
         # block buffers at the same point, eagerly. Built once per block length
         # and kept: a captured graph holds its buffers.
@@ -1100,11 +1157,43 @@ class MiniMaxM3DSpark(DSparkDraftModel):
         )
         return out_ids, None
 
+    def _local_markov_block(self, bs: int, num_draft: int) -> bool:
+        """Whether the greedy block over this rank's whole vocab (TP 1) takes
+        `dspark_markov_block_argmax_local`: T + 1 launches for the 2T of the
+        per-position op, the same ids. Not with the confidence head on (it
+        reads each position's ``W1[prev]`` row)."""
+        head, markov = self.lm_head, self.markov_head
+        packed = getattr(self, "_mk_packed_local", None)
+        return (
+            head is not None
+            and not self.emit_confidence
+            and head.tp_size == 1
+            and markov.fused_sample
+            and packed is not None
+            and num_draft <= packed.shape[0]
+            and markov_block_local_fits(bs, packed)
+            and markov_weights_unsupported(
+                markov.markov_w1.weight, markov.markov_w2.weight
+            )
+            is None
+        )
+
     def head_and_sample(self, hidden, anchor_ids, num_draft):
         if self._sharded_markov_sample():
             return self._head_and_sample_sharded(hidden, anchor_ids, num_draft)
         bs = anchor_ids.shape[0]
         base_logits = self.lm_head(hidden).view(bs, num_draft, -1)
+        if self._local_markov_block(bs, num_draft):
+            out_ids = anchor_ids.new_empty(bs, num_draft)
+            dspark_markov_block_argmax_local(
+                base_logits,
+                anchor_ids,
+                self.markov_head.markov_w1.weight,
+                self.markov_head.markov_w2.weight,
+                out_ids,
+                self._mk_packed_local,
+            )
+            return out_ids, None
         out_ids = anchor_ids.new_empty(bs, num_draft + 1)
         out_ids[:, 0] = anchor_ids
         markov_embeds = []
