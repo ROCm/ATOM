@@ -92,6 +92,7 @@ from atom.model_engine.sequence import (
 )
 from atom.model_engine.state_offload import state_tier_capability
 from atom.model_engine.state_runtime import StateRuntime
+from atom.model_engine.swa_window_pool import SWA_POOL_CLASS
 from atom.model_engine.token_constraints import (
     TokenConstraints,
     apply_required_channel,
@@ -2132,14 +2133,24 @@ class ModelRunner:
         draft's (`AttentionMetadataBuilder.state_owner`)."""
         return self.attn_metadata_builder.state_owner or self.attn_metadata_builder
 
-    def _state_pool_names(self) -> list[str]:
-        """The per-request STATE classes the attached builders declare.
+    def _state_pool_names(self, *, with_window_pool: bool = False) -> list[str]:
+        """The STATE classes the attached builders declare.
 
         Named rather than counted because both callers want to say which: one
         refuses a model whose `model_type` is missing from the per-req-cache
         set, the other refuses P/D for it.
+
+        The SWA window pool is sized as a STATE class but is not a per-request
+        slot (requests own no entry of it, `SwaWindowManager` hands pages out),
+        so the per-request check leaves it out. The P/D decode side must not:
+        its pool arrives as a handle and never ran sizing, so a window pool has
+        no pages there (`with_window_pool=True`).
         """
-        return [s.name for s in self._sub_pool_specs() if s.pool is Pool.STATE]
+        return [
+            s.name
+            for s in self._sub_pool_specs()
+            if s.pool is Pool.STATE and (with_window_pool or s.name != SWA_POOL_CLASS)
+        ]
 
     def _estimate_cudagraph_overhead(self):
         """Estimate GPU memory consumed by CUDA graph capture.
@@ -2659,6 +2670,12 @@ class ModelRunner:
             "state_transfer_slots": config.state_transfer_slots,
             "state_runtime": state_runtime.to_wire(),
             "keeps_request_state": self._keeps_request_state(),
+            # The window the SWA pool's pages cover, for the scheduler's manager.
+            "swa_window_tokens": (
+                self.attn_metadata_builder.swa_window_tokens()
+                if plan.entries.get(SWA_POOL_CLASS)
+                else 0
+            ),
         }
 
     def _bind_state_transfer_slots(self, config) -> None:
@@ -5942,10 +5959,10 @@ class RapidServeModelRunner(ModelRunner):
         attributes it publishes do not exist. Refused up front rather than met
         as an `AttributeError` on whichever layer binds first.
         """
-        stateful = self._state_pool_names()
+        stateful = self._state_pool_names(with_window_pool=True)
         if stateful:
             raise NotImplementedError(
-                f"per-request state {stateful} has no entry count on the decode "
+                f"state pools {stateful} have no entry count on the decode "
                 "side of a P/D pair: only the paged pool arrives with the "
                 "handle, and this side never ran sizing. Run this model "
                 "without disaggregation."

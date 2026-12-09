@@ -13,6 +13,13 @@ import triton.language as tl
 from atom.config import _is_minimax_m3_config, kv_cache_torch_dtype
 from atom.distributed.ulysses_sp import local_num_kv_heads
 from atom.model_engine.scheduler import ScheduledBatch
+from atom.model_engine.swa_window_pool import (
+    MIN_SWA_PAGES,
+    SWA_POOL_CLASS,
+    connector_window_geometry,
+    swa_pool_plan,
+    swa_pool_refusal,
+)
 from atom.model_ops.attention_mha import PagedAttentionImpl, use_pa_decode_bf16_asm
 from atom.model_ops.minimax_m3.index_buffers import allocate_index_scorers
 from atom.model_ops.minimax_m3.sparse_attn import (
@@ -34,11 +41,11 @@ from .backends import (
     AttentionBackend,
     CommonAttentionBuilder,
 )
-from .mha_kv_pool import MhaKvPool
+from .mha_kv_pool import MhaKvPool, SwaShuffleLayout
 from .pool_layout.entry_arena import EntryField, carve
 from .pool_layout.layer_major_page_unit_geometry import layer_major_page_unit_bytes
 from .pool_layout.pool_rows import KvGeometry
-from .pool_layout.sub_pool_spec import SubPoolSpec, page_pool
+from .pool_layout.sub_pool_spec import SubPoolSpec, page_pool, state_pool
 from .token_layout.batch_ids import build_cu_seqlens
 from .token_layout.decode import (
     decode_positions,
@@ -69,6 +76,10 @@ def cdiv(a, b):
     return (a + b - 1) // b
 
 
+# Cells (slots or table entries) one program of `_swa_expand_kernel` maps.
+_SWA_EXPAND_BLOCK = 1024
+
+
 class _IndexCacheSpec(NamedTuple):
     """MiniMax-M3's indexer key cache on `rows` of this stage's layers: what one
     entry's field holds, and the view the impl reads it through."""
@@ -82,6 +93,12 @@ class _IndexCacheSpec(NamedTuple):
 # The indexer keys' row space: a second numbering over the same modules, not a
 # pool of its own.
 INDEX_ROWS = "index"
+
+
+def _is_swa_geometry(geometry) -> bool:
+    """Whether a KV row space is the sliding layers' window pool
+    (`SwaShuffleLayout`)."""
+    return bool(getattr(geometry.layout, "swa_pool", False))
 
 
 def _is_indexed_sparse_attention(module) -> bool:
@@ -145,6 +162,48 @@ def _mtp_prepare_decode_metadata_kernel(
         ).to(tl.int64)
         slot = tl.where(scheduled, phys_block * block_size + within_block, -1)
         tl.store(slot_mapping_ptr + seq, slot, mask=mask)
+
+
+@triton.jit
+def _swa_expand_kernel(
+    swa_map_ptr,
+    slots_ptr,
+    slots_out_ptr,
+    tables_ptr,
+    tables_out_ptr,
+    num_slots,
+    num_cells,
+    cols,
+    tables_stride,
+    tables_out_stride,
+    block_size: tl.constexpr,
+    BLOCK: tl.constexpr,
+):
+    """A step's slot mapping and block tables through `swa_map`, in one launch.
+
+    The first programs map slots (`-1`, a token that writes nowhere, stays
+    `-1`), the rest map the cells of the table, row by row.
+    """
+    pid = tl.program_id(0)
+    slot_programs = tl.cdiv(num_slots, BLOCK)
+    if pid < slot_programs:
+        offs = pid * BLOCK + tl.arange(0, BLOCK)
+        mask = offs < num_slots
+        slot = tl.load(slots_ptr + offs, mask=mask, other=-1)
+        block = tl.maximum(slot, 0) // block_size
+        page = tl.load(swa_map_ptr + block, mask=mask & (slot >= 0), other=0)
+        mapped = page.to(tl.int64) * block_size + (slot - block * block_size)
+        tl.store(slots_out_ptr + offs, tl.where(slot >= 0, mapped, slot), mask=mask)
+    else:
+        cell = (pid - slot_programs) * BLOCK + tl.arange(0, BLOCK)
+        in_table = cell < num_cells
+        row = cell // cols
+        col = cell - row * cols
+        entry = tl.load(tables_ptr + row * tables_stride + col, mask=in_table, other=0)
+        swa_page = tl.load(swa_map_ptr + entry, mask=in_table, other=0)
+        tl.store(
+            tables_out_ptr + row * tables_out_stride + col, swa_page, mask=in_table
+        )
 
 
 class AiterBackend(AttentionBackend):
@@ -211,6 +270,16 @@ class AiterAttentionMetadataBuilder(CommonAttentionBuilder):
     # another the day the two stop agreeing.
     BACKEND: ClassVar[type[AiterBackend]] = AiterBackend
     BLOCK_TABLE_EXTENDER: ClassVar[list[list[int]]] = [[]]
+    # SWA window pool (model_engine/swa_window_pool.py): `(window tokens, why
+    # not)`, settled on first use because it reads the built layers. The
+    # runner's per-block map to window pages and the sliding layers' own slot
+    # mapping and block tables, persistent like every metadata buffer a decode
+    # graph reads; all None without the pool. On the class so a builder made by
+    # `object.__new__` for its geometry alone still answers.
+    _swa_decision: tuple[int, str | None] | None = None
+    _swa_map: torch.Tensor | None = None
+    _swa_block_tables: torch.Tensor | None = None
+    _swa_slots: torch.Tensor | None = None
     # EagleProposer fuses the per-draft-step position bump into
     # prepare_mtp_decode's kernel when this is set (block-paged MHA draft).
     fuse_mtp_decode_position_update = True
@@ -417,9 +486,128 @@ class AiterAttentionMetadataBuilder(CommonAttentionBuilder):
         )
         return work
 
+    def _swa_pool_decision(self) -> tuple[int, str | None]:
+        """`(window, None)` when the SWA window pool is on for this engine, else
+        `(0, why not)`; settled once, logged once on rank 0.
+
+        The pool keeps only the window of the sliding layers' KV, which is
+        right when every sliding layer reads the same window through the stock
+        `PagedAttentionImpl` and nothing else reads or moves their pages: a
+        layer with its own impl, a sliding layer in a draft, or a KV connector
+        other than the Mooncake Store offload (`window_pool_refusal`) has no way
+        to follow the pages to the window pool, so the engine keeps one pool
+        for them. The answer is logged only for a model that has sliding
+        layers.
+        """
+        if self._swa_decision is None:
+            window, layers, reason = self._plan_swa_pool()
+            self._swa_decision = (window, reason)
+            if layers and getattr(self.model_runner, "rank", 0) == 0:
+                if reason is None:
+                    logger.info(
+                        "SWA window pool on: %d sliding-window layers keep a "
+                        "%d-token window%s",
+                        layers,
+                        window,
+                        (
+                            ", together with the Mooncake Store offload"
+                            if self.model_runner.config.kv_transfer_config
+                            else ""
+                        ),
+                    )
+                else:
+                    logger.info("SWA window pool off: %s", reason)
+        return self._swa_decision
+
+    def _plan_swa_pool(self) -> tuple[int, int, str | None]:
+        """`(window, sliding layers, refusal)`."""
+        runner = self.model_runner
+        windows: set[int] = set()
+        sliding = full = 0
+        refusal = None
+        for model in self._pooled_models():
+            for module in model.modules():
+                if not (
+                    hasattr(module, "base_attention")
+                    and hasattr(module, "use_mla")
+                    and not module.use_mla
+                ):
+                    continue
+                window = getattr(module.impl, "sliding_window", -1)
+                if window is None or window <= 0:
+                    full += 1
+                    continue
+                sliding += 1
+                windows.add(int(window))
+                if type(module.impl) is not PagedAttentionImpl:
+                    refusal = refusal or (
+                        f"{type(module.impl).__name__} lays out its own KV"
+                    )
+                elif model is not runner.model:
+                    refusal = refusal or "a sliding-window layer in the draft model"
+        if not sliding:
+            return 0, 0, "no sliding-window layers"
+        refusal = (
+            refusal
+            or (
+                f"{type(self).__name__} is not the dense builder"
+                if type(self) is not AiterAttentionMetadataBuilder
+                else None
+            )
+            or swa_pool_refusal(runner.config)
+            or (
+                "the scheduler block is not the kernel's block"
+                if self.block_ratio != 1
+                else None
+            )
+            or ("MiniMax-M3 sparse attention" if self._has_sparse_attention else None)
+            or (
+                f"the sliding layers read {len(windows)} different windows"
+                if len(windows) != 1
+                else None
+            )
+            or ("no full-attention layers" if not full else None)
+        )
+        window = next(iter(windows))
+        if refusal is None and window >= runner.config.max_model_len:
+            refusal = "the window covers the whole context"
+        return (0 if refusal else window), sliding, refusal
+
+    def swa_window_tokens(self) -> int:
+        return self._swa_pool_decision()[0]
+
     def sub_pool_specs(self) -> list[SubPoolSpec]:
-        """One paged KV pool, priced by the declaration it is built from."""
-        return [page_pool(self._paged_entry_bytes())]
+        """The paged KV pool, priced by the declaration it is built from; with
+        the window pool, the sliding layers' pool beside it, a fixed-size STATE
+        class (the window pages of the running requests plus a few retained
+        tails) rather than part of the per-block price."""
+        specs = [page_pool(self._paged_entry_bytes())]
+        window_pools = [
+            pool
+            for geometry, pool in self._declare_kv_pools().items()
+            if _is_swa_geometry(geometry)
+        ]
+        if window_pools:
+            config = self.model_runner.config
+            block_size = self.model_runner.block_size
+            tail_slack, hold_slots = connector_window_geometry(config, block_size)
+            per_req, extra = swa_pool_plan(
+                config.max_num_seqs,
+                config.max_num_batched_tokens,
+                self.swa_window_tokens(),
+                block_size,
+                tail_slack=tail_slack,
+                hold_slots=hold_slots,
+            )
+            specs.append(
+                state_pool(
+                    SWA_POOL_CLASS,
+                    sum(pool.entry_bytes for pool in window_pools),
+                    entries_per_req=per_req,
+                    extra_entries=extra,
+                )
+            )
+        return specs
 
     def paged_pool_bytes(self, blocks: int) -> int:
         """The same declaration, times the blocks the budget bought."""
@@ -427,12 +615,20 @@ class AiterAttentionMetadataBuilder(CommonAttentionBuilder):
 
     def _paged_entry_bytes(self) -> int:
         """What one scheduler block costs, over every pool this model needs."""
-        return sum(pool.entry_bytes for pool in self._declare_kv_pools().values())
+        return sum(
+            pool.entry_bytes
+            for geometry, pool in self._declare_kv_pools().items()
+            if not _is_swa_geometry(geometry)
+        )
 
     def checkpoint_page_unit_bytes(self) -> int:
         """Bytes one block publishes, its fields without their alignment: the
         unit a draft's per-request state stores its checkpoints in."""
-        return layer_major_page_unit_bytes(self._declare_kv_pools().values())
+        return layer_major_page_unit_bytes(
+            pool
+            for geometry, pool in self._declare_kv_pools().items()
+            if not _is_swa_geometry(geometry)
+        )
 
     def _module_kinds(self, module) -> tuple:
         """A KV row keyed by the module's own geometry, and an indexer row.
@@ -450,9 +646,16 @@ class AiterAttentionMetadataBuilder(CommonAttentionBuilder):
             and hasattr(module, "use_mla")
             and not module.use_mla
         ):
-            kinds.append(
-                KvGeometry(module.num_kv_heads, module.head_dim, module.impl.kv_layout)
-            )
+            layout = module.impl.kv_layout
+            if getattr(module.impl, "sliding_window", -1) > 0 and (
+                self.swa_window_tokens()
+            ):
+                # A sliding layer of the window pool: the same pages, its own
+                # pool (`SwaShuffleLayout`).
+                layout = SwaShuffleLayout(
+                    kv_cache_torch_dtype(self.model_runner.config.kv_cache_dtype)
+                )
+            kinds.append(KvGeometry(module.num_kv_heads, module.head_dim, layout))
         return tuple(kinds)
 
     def _declare_kv_pools(self) -> dict[KvGeometry, MhaKvPool]:
@@ -580,11 +783,71 @@ class AiterAttentionMetadataBuilder(CommonAttentionBuilder):
         was.
         """
         self.kv_pools = self._declare_kv_pools()
-        pools = list(self.kv_pools.values())
+        # The window pool's pools are not per scheduler block: they are
+        # allocated at their own count in `allocate_per_req_cache`.
+        pools = [
+            pool
+            for geometry, pool in self.kv_pools.items()
+            if not _is_swa_geometry(geometry)
+        ]
         regions = carve(buf, [pool.pool_bytes(blocks) for pool in pools])
         for pool, region in zip(pools, regions):
             pool.allocate(blocks, self.model_runner.device, buf=region)
         self.num_blocks = blocks * self.block_ratio
+        if self.swa_window_tokens():
+            self._allocate_swa_tables(blocks)
+
+    def _allocate_swa_tables(self, blocks: int) -> None:
+        """The runner's block -> window-page map and the buffers the sliding
+        layers' tables are built into. `swa_map[block]` is a page of the window
+        pool, 0 (the scratch page the pool never hands out) until the block is
+        in a window; an entry of a block outside every window is stale on
+        purpose, because the attention kernels never read a page outside the
+        window of their query."""
+        i32 = {"dtype": torch.int32, "device": self.device}
+        self._swa_map = torch.zeros(blocks, **i32)
+        # Allocated once: a decode graph captured against them replays them.
+        if self._swa_block_tables is None:
+            self._swa_block_tables = torch.zeros(
+                self.max_bs, self.block_table_cols, **i32
+            )
+            self._swa_slots = torch.zeros(
+                self.max_num_batched_tokens, dtype=torch.int64, device=self.device
+            )
+
+    def allocate_per_req_cache(self, entries: dict[str, int]) -> dict[str, object]:
+        """The window pool's pages, at the count sizing gave the STATE class."""
+        window_pools = [
+            pool
+            for geometry, pool in self.kv_pools.items()
+            if _is_swa_geometry(geometry)
+        ]
+        if window_pools:
+            pages = int(entries.get(SWA_POOL_CLASS, 0))
+            if pages < MIN_SWA_PAGES:
+                raise ValueError(f"the SWA window pool was sized at {pages} pages")
+            for pool in window_pools:
+                # Zeroed, not empty: a page's first use must not hold bytes a
+                # masked key of a window tile could read as NaN.
+                pool.allocate(
+                    pages,
+                    self.device,
+                    buf=torch.zeros(
+                        pool.pool_bytes(pages), dtype=torch.uint8, device=self.device
+                    ),
+                )
+            logger.info(
+                "SWA window pool: %d pages x %d B = %.2f GiB per rank, %d layers",
+                pages,
+                sum(pool.entry_bytes for pool in window_pools),
+                pages * sum(pool.entry_bytes for pool in window_pools) / (1 << 30),
+                sum(
+                    len(self.pool_rows[geometry])
+                    for geometry in self.kv_pools
+                    if _is_swa_geometry(geometry)
+                ),
+            )
+        return super().allocate_per_req_cache(entries)
 
     def allocate_kv_cache_tensors(self, *, blocks: int, buf) -> dict:
         """Allocate this model's MHA pools inside the runner's paged region.
@@ -658,6 +921,9 @@ class AiterAttentionMetadataBuilder(CommonAttentionBuilder):
         # module declared.
         pool = self.kv_pools[geometry]
         row = self.pool_rows[geometry][module]
+        # A sliding layer of the window pool writes and reads through the
+        # window tables (`PagedAttentionImpl._slot_mapping`).
+        module.impl.swa_pool = _is_swa_geometry(geometry)
 
         k_cache, v_cache = pool.kv_views(row)
         # A layout with scale planes hands them over; an FP4 (MXFP4 / NVFP4) pool has
@@ -686,6 +952,7 @@ class AiterAttentionMetadataBuilder(CommonAttentionBuilder):
             v_cache=v_cache,
             k_scale=module.k_scale,
             v_scale=module.v_scale,
+            window_pool=_is_swa_geometry(geometry),
         )
 
     def _n_valid_column_per_row_buffer(self, prefix: str = "") -> torch.Tensor:
@@ -750,6 +1017,11 @@ class AiterAttentionMetadataBuilder(CommonAttentionBuilder):
         index_rows = self.pool_rows.get(INDEX_ROWS, {})
         pages = []
         for geometry, pool in self.kv_pools.items():
+            if getattr(pool.layout, "swa_pool", False):
+                # Not addressable by scheduler block id: the Mooncake Store
+                # offload moves the window pool through a codec of its own
+                # (`window_pool` of the layers' `KVCacheTensor`).
+                continue
             # Each unit names its layer, so a PP stage's match the unsplit
             # model's; M3's sparse layers view their cache in page-16 SHUFFLE.
             modules = sorted(self.pool_rows[geometry], key=self.pool_rows[geometry].get)
@@ -987,6 +1259,90 @@ class AiterAttentionMetadataBuilder(CommonAttentionBuilder):
             return running_bs
         return super()._prefill_block_table_rows(batch, running_bs, has_cached)
 
+    def finish_prefill(self, batch, attn_metadata, running_bs, running_tokens):
+        # The window map first: the sliding layers' tables are derived from it.
+        self._swa_apply_assign(batch)
+        super().finish_prefill(batch, attn_metadata, running_bs, running_tokens)
+        self._swa_expand(attn_metadata)
+
+    def _swa_apply_assign(self, batch) -> None:
+        """Scatter this step's `(block id, window page)` pairs into `swa_map`.
+
+        On the compute stream, after the previous step's kernels and before
+        this step's tables are derived: a page a block gave up in this step's
+        assignment was last read by a step that is already ahead on the stream.
+        """
+        assign = getattr(batch, "swa_assign", None)
+        if self._swa_map is None or assign is None:
+            return
+        ids, pages = assign
+        both = torch.from_numpy(np.concatenate([ids, pages]))
+        if self.device.type == "cuda":
+            both = both.pin_memory()
+        both = both.to(self.device, non_blocking=True)
+        n = ids.shape[0]
+        self._swa_map[both[:n].long()] = both[n:]
+
+    def _swa_expand(self, attn_metadata) -> None:
+        """The sliding layers' view of this step: its slot mapping and block
+        tables through `swa_map`, into the persistent buffers a decode graph
+        reads.
+
+        An entry of a block outside the window of the step's queries is stale,
+        which is safe: the table still names a page that exists, and the
+        kernels never read one outside the window of their query -- or, where
+        one is read and masked (a prefix gather), it holds another block's
+        finite KV, never a NaN. The tables are built only to the columns the
+        step's longest context reaches.
+        """
+        smap = self._swa_map
+        if smap is None:
+            return
+        block_size = self.model_runner.block_size
+        slots, tables = attn_metadata.slot_mapping, attn_metadata.block_tables
+        num_slots = 0 if slots is None else slots.numel()
+        rows = cols = 0
+        if tables is not None:
+            rows = tables.shape[0]
+            cols = min(
+                tables.shape[1], cdiv(int(attn_metadata.max_seqlen_k), block_size) + 1
+            )
+        slots_out = None if slots is None else self._swa_slots[:num_slots]
+        tables_out = None if tables is None else self._swa_block_tables[:rows]
+        if smap.is_cuda:
+            programs = cdiv(num_slots, _SWA_EXPAND_BLOCK) + cdiv(
+                rows * cols, _SWA_EXPAND_BLOCK
+            )
+            if programs:
+                _swa_expand_kernel[(programs,)](
+                    smap,
+                    slots if slots is not None else smap,
+                    slots_out if slots is not None else smap,
+                    tables if tables is not None else smap,
+                    tables_out if tables is not None else smap,
+                    num_slots,
+                    rows * cols,
+                    max(cols, 1),
+                    tables.stride(0) if tables is not None else 0,
+                    tables_out.stride(0) if tables is not None else 0,
+                    block_size,
+                    BLOCK=_SWA_EXPAND_BLOCK,
+                )
+        else:
+            # The same arithmetic, in torch: the host tests of the tables run it.
+            if slots is not None:
+                window_slots = (
+                    smap[slots.clamp_min(0) // block_size].long() * block_size
+                    + slots % block_size
+                )
+                slots_out.copy_(torch.where(slots >= 0, window_slots, slots))
+            if tables is not None:
+                tables_out[:, :cols].copy_(smap[tables[:, :cols].long()])
+        if slots is not None:
+            attn_metadata.slot_mapping_swa = slots_out
+        if tables is not None:
+            attn_metadata.block_tables_swa = tables_out
+
     def _finish_prefill_batch(self, batch, attn_metadata, prefix=""):
         super()._finish_prefill_batch(batch, attn_metadata, prefix)
         if self._has_sparse_attention:
@@ -1127,6 +1483,8 @@ class AiterAttentionMetadataBuilder(CommonAttentionBuilder):
         super().finish_decode(
             batch, attn_metadata, running_bs, running_tokens, max_seqlen_q
         )
+        self._swa_apply_assign(batch)
+        self._swa_expand(attn_metadata)
         max_seqlen_k = attn_metadata.max_seqlen_k
         if self.block_size in (256, 1024):
             for name, value in self.set_aiter_persistent_worker_buffers(
@@ -1287,6 +1645,10 @@ class AiterAttentionMetadataBuilder(CommonAttentionBuilder):
             max_seqlen_k=max_seqlen_k,
             **ctx_pa_ps,
         )
+        if self._swa_map is not None:
+            # The buffers every replay's `_swa_expand` rewrites in place.
+            attn_metadata.slot_mapping_swa = self._swa_slots[:scheduled_tokens]
+            attn_metadata.block_tables_swa = self._swa_block_tables[:bs]
         if self._has_sparse_attention:
             seq_lens = attn_metadata.context_lens
             # Both plain decode (q==1) and eagle3 spec-verify (q==num_spec+1) use

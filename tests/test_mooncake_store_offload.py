@@ -873,6 +873,32 @@ def test_namespace_fingerprints_the_layout(monkeypatch):
     ]
 
 
+def test_namespace_follows_the_swa_window_pool(monkeypatch):
+    """A server that runs the SWA window pool stores other bytes in a chunk (the full-attention layers' only): the namespace must differ from a
+    server without it, on both halves of the connector, or the two would read and evict each other's groups.
+    """
+    from atom.kv_transfer.offload import config as offcfg
+    from atom.kv_transfer.offload.mooncake_store.swa_window import (
+        MooncakeStoreWindowConnector,
+    )
+    from atom.model_engine.swa_window_pool import SWA_POOL_CLASS
+
+    monkeypatch.setattr(offcfg, "select_offload_layout", lambda config: "dense")
+    plain = _config()
+    pooled = _config(pool_entries={SWA_POOL_CLASS: 64})
+    assert keys.store_namespace(pooled, CHUNK) != keys.store_namespace(plain, CHUNK)
+    # a size-0 or absent pool entry is no pool
+    assert keys.store_namespace(
+        _config(pool_entries={}), CHUNK
+    ) == keys.store_namespace(plain, CHUNK)
+    # the worker's namespace is the same function of the same config
+    worker = object.__new__(MooncakeStoreWindowConnector)
+    worker._config, worker.chunk_size = pooled, CHUNK
+    assert worker._store_namespace() == keys.store_namespace(pooled, CHUNK)
+    worker._config = plain
+    assert worker._store_namespace() == keys.store_namespace(plain, CHUNK)
+
+
 def test_namespace_fingerprints_the_formats_the_gpu_stores(aiter_arch):
     mi355 = keys.store_namespace(_config(), CHUNK)
     assert keys.kv_storage_formats(_config()) == {

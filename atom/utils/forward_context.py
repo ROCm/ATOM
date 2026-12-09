@@ -666,6 +666,16 @@ class AttentionMetaData:
     slot_mapping: torch.Tensor | None = None
     context_lens: torch.Tensor | None = None
     block_tables: torch.Tensor | None = None
+    # SWA window pool: `slot_mapping` and `block_tables` as the sliding layers
+    # see them, through the runner's block -> window-page map (the attention
+    # builder fills them; None without the pool).
+    # Same rule as `token_block_tables` below: a producer that rewrites `block_tables` for a layer that reads these two must rewrite them too,
+    # or they keep the right length and the wrong rows. None does today. The window pool is on only through the dense builder
+    # (`AiterAttentionMetadataBuilder`) and only when every sliding layer is a target-model layer (a sliding layer in the draft refuses it),
+    # so the draft proposers' rewrites (`eagle_proposer`, `dspark_proposer`) are for layers that never read these fields, and `aiter_mla`
+    # and the other builders belong to models the pool is never on for.
+    slot_mapping_swa: torch.Tensor | None = None
+    block_tables_swa: torch.Tensor | None = None
     dropout_p: float = 0.0
     # True for standard causal attention; False only for DSpark's bidirectional
     # draft block. The MLA asm decode kernel selects a different .co by this flag.
