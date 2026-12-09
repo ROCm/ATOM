@@ -358,6 +358,10 @@ class EagleProposer(Drafter):
         """
         if not next_token_ids:
             return
+        if self.share_mtp_indices:
+            # This pass writes the draft's index K cache and selects; whatever
+            # a previous propose left behind, it must run the indexer.
+            self.model.model.set_skip_topk(False)
         forward_context = get_forward_context()
         context = forward_context.context
         scheduled_bs = context.scheduled_bs
@@ -451,6 +455,10 @@ class EagleProposer(Drafter):
             super()._warmup_draft_graphs(build_pristine_context, end_trace)
         finally:
             restore()
+            if self.share_mtp_indices:
+                # Only the recorded steps 1+ skip; every later draft forward
+                # (step 0, compute_draft_kv) runs the indexer.
+                self.model.model.set_skip_topk(False)
 
     def _step_warmup_inputs(self, running_bs, **staged):
         """Put the warmup context into the shape a mid-step sees.
@@ -468,7 +476,10 @@ class EagleProposer(Drafter):
         Python branch inside the draft's attention, and `propose` turns it on
         only after step 0. Warming without it records the branch that recomputes
         the index, which a replay then repeats every step -- the sharing this
-        flavor logs as enabled would be dead, silently.
+        flavor logs as enabled would be dead, silently. Under torch.compile the
+        compiled code fixed that branch when it was traced (with the skip off),
+        so a draft model that shares indices runs its eager forward while the
+        skip is on (`DeepSeekMTP.runs_eager`), and the capture records that.
         """
         fc = get_forward_context()
         # Where each synthetic sequence actually is. Warming at position 0 would
@@ -925,6 +936,11 @@ class EagleProposer(Drafter):
 
                     input_ids = next_input_ids
                     hidden_states = sample_hidden_states
+
+        if self.share_mtp_indices:
+            # The skip covers steps 1+ only: compute_draft_kv's draft pass must
+            # still write the index K cache and select.
+            self.model.model.set_skip_topk(False)
 
         # self.runner.debug(f"final {draft_token_ids=}")
         # [scheduled_bs, mtp_k], contiguous: every consumer indexes by sequence.

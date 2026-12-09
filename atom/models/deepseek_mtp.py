@@ -319,6 +319,7 @@ class DeepSeekMultiTokenPredictor(nn.Module):
         ``skip=True`` (reuse step 0's ``sparse_kv_indices_buffer``).
         Matches vLLM ``DeepSeekMultiTokenPredictor.set_skip_topk``.
         """
+        toggled = False
         for layer in self.layers.values():
             mtp_block = getattr(layer, "mtp_block", None)
             if mtp_block is None:
@@ -328,6 +329,11 @@ class DeepSeekMultiTokenPredictor(nn.Module):
                 continue
             if getattr(self_attn, "indexer", None) is not None:
                 self_attn.skip_topk = skip
+                toggled = True
+        # Read by `DeepSeekMTP.runs_eager`: the compiled forward fixed the
+        # `skip_topk` branch when Dynamo traced it, and the custom dispatcher
+        # replays it without guards.
+        self.topk_skipped = skip and toggled
 
 
 @support_torch_compile
@@ -453,6 +459,14 @@ class DeepSeekMTP(nn.Module):
 
     def set_skip_topk(self, skip: bool) -> None:
         self.model.set_skip_topk(skip)
+
+    def runs_eager(self, *args, **kwargs) -> bool:
+        """`support_torch_compile`: a draft step that reuses step 0's index
+        selection runs the eager forward. The compiled code was traced with
+        `skip_topk` False and the custom dispatcher replays it without Dynamo's
+        guards, so it would recompute the index, and a draft graph captured
+        from it would record that."""
+        return getattr(self.model, "topk_skipped", False)
 
     def get_expert_mapping(self) -> list[tuple[str, str, int, str]]:
         # Params for weights, fp8 weight scales, fp8 activation scales
