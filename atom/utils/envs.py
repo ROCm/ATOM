@@ -1339,6 +1339,11 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # shared_add_by_caller. Not bitwise the side-stream MLP (other GEMM
     # kernels). Read at construction. Opt-in.
     "ATOM_M3_MEGA_FUSED_SHARED": lambda: _flag_env("ATOM_M3_MEGA_FUSED_SHARED"),
+    # The one-launch EP combine tail (plain or with the next input norm): its
+    # cross-device barrier pushes the phase to the peers before the arrival
+    # fetch-add, which moves off the polling wave (kernels/ep_combine_tail.py,
+    # `early_push`). Same protocol and bytes. Read per launch build. Opt-in.
+    "ATOM_M3_EP_TAIL_EARLY_PUSH": lambda: _flag_env("ATOM_M3_EP_TAIL_EARLY_PUSH"),
     # DSpark block sampling: replace the Markov head's
     #   bias = W1[x] @ W2.float().t() ; argmax(base_logits + bias)
     # with one fused Triton kernel (atom/model_ops/dspark_markov_argmax.py).

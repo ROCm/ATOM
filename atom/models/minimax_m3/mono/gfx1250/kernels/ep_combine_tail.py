@@ -35,6 +35,12 @@ This launch does all four, with the same bytes:
 The barrier's protocol (phase words, monotonic ``>=``, peer slot mapping) is the sync kernel's own, so calls of
 this launch and of the four-launch path can interleave on the same words.
 
+``early_push`` (ATOM_M3_EP_TAIL_EARLY_PUSH) reorders the barrier, not its protocol: workgroup 0 pushes the phase to
+the peers as soon as its phase read has landed, and the arrival fetch-add moves to wave 1, whose return the poll in
+wave 0 no longer waits for. The push signals what the kernel boundary already guarantees (this rank's GEMM2 scatter
+is done), so it needs no more ordering than before. The last rank to finish its GEMM2 is the one every peer polls
+for: its push no longer waits on a workgroup barrier and an agent atomic round trip.
+
 Every buffer resource carries the allocation's size, so an out-of-range lane reads 0 and its store is dropped.
 """
 
@@ -144,27 +150,40 @@ def _arrive_and_wait(
     npes,
     off_xdb,
     max_polls,
+    early_push=False,
 ):
     """This call's phase (the last workgroup to arrive advances the phase word and re-arms the launch counter),
     then the cross-device barrier: workgroup 0 pushes the phase to every peer, every workgroup waits until each
     peer's slot holds it. The sync kernel's protocol; both launches (plain and with the norm) run exactly this.
+    ``early_push``: the same steps, the push first and the arrival in wave 1 (see the module docstring).
     """
     phase = fx.Int64(buffer_load(rs_flag, 0, vec_width=1, dtype=T.i64))
     comm_ops.waitcnt_all()  # every lane's read of the phase has landed before the arrival below
+    if const_expr(early_push):
+        # The push needs only the phase: no barrier, no arrival before it.
+        if bid == 0:  # noqa: SIM102  # FlyDSL traces each `if` as its own scf.if
+            if tid < npes:
+                xdb_remote = fx.Int64(window.lsa_ptr(tid, off_xdb)) + fx.Int64(
+                    rank
+                ) * fx.Int64(8)
+                comm_ops.store_i64_global_system(xdb_remote, phase)
     workgroup_barrier()
-    if tid == 0:
+    # The arrival: tid 0 (wave 0) as before, or with early_push lane 0 of wave 1, so the poll in wave 0 below
+    # never waits for its return (the wait counters are per wave).
+    if tid == (WAVE if early_push else 0):
         old = fx.Int32(comm_ops.atomic_add_agent(addr_count, fx.Int32(1)))
         if old == n_blocks - fx.Int32(1):
             buffer_store(phase + arith.constant(1, type=T.i64), rs_flag, 0)
             comm_ops.store_i32_global_agent_release(addr_count, fx.Int32(0))
 
     # ---- the cross-device barrier (the sync kernel's protocol) ----
-    if bid == 0:  # noqa: SIM102  # FlyDSL traces each `if` as its own scf.if
-        if tid < npes:
-            xdb_remote = fx.Int64(window.lsa_ptr(tid, off_xdb)) + fx.Int64(
-                rank
-            ) * fx.Int64(8)
-            comm_ops.store_i64_global_system(xdb_remote, phase)
+    if const_expr(not early_push):
+        if bid == 0:  # noqa: SIM102  # FlyDSL traces each `if` as its own scf.if
+            if tid < npes:
+                xdb_remote = fx.Int64(window.lsa_ptr(tid, off_xdb)) + fx.Int64(
+                    rank
+                ) * fx.Int64(8)
+                comm_ops.store_i64_global_system(xdb_remote, phase)
     if tid < npes:
         xdb_peer_slot = fx.Int64(window.lsa_ptr(my_lsa_rank, off_xdb)) + fx.Int64(
             tid
@@ -210,6 +229,7 @@ def make_ep_combine_tail(
     max_tokens: int,
     has_scale: bool,
     max_polls: int,
+    early_push: bool = False,
 ):
     """Build the launch for one MegaMoE geometry; returns a ``flyc.jit`` ``run``.
 
@@ -220,6 +240,7 @@ def make_ep_combine_tail(
     comb_bytes, out_bytes = _check_geometry(hidden, slot_stride, npes, max_tokens, topk)
     packs_per_tok = hidden * 2 // PACK
     kname = f"ep_combine_tail_r{rank}n{npes}_k{topk}_h{hidden}_s{slot_stride}{'_sc' if has_scale else ''}"
+    kname += "_ep" if early_push else ""
 
     @flyc.kernel(name=kname, known_block_size=[BLOCK, 1, 1])
     def ep_combine_tail(
@@ -246,7 +267,7 @@ def make_ep_combine_tail(
 
         _arrive_and_wait(
             window=window, rs_flag=rs_flag, addr_count=addr_count, n_blocks=n_blocks, my_lsa_rank=my_lsa_rank,
-            tid=tid, bid=bid, rank=rank, npes=npes, off_xdb=off_xdb, max_polls=max_polls,
+            tid=tid, bid=bid, rank=rank, npes=npes, off_xdb=off_xdb, max_polls=max_polls, early_push=early_push,
         )  # fmt: skip
 
         # ---- reduce + routed scale + shared add, 16 bytes a lane, grid-strided ----
@@ -336,6 +357,7 @@ def make_ep_combine_tail_norm(
     has_scale: bool,
     max_polls: int,
     barrier: bool = True,
+    early_push: bool = False,
 ):
     """The combine tail with the next decoder layer's input norm in the same launch: after the barrier, a
     workgroup takes whole token rows (grid-strided) and, a lane 16 bytes of the row at a time,
@@ -366,6 +388,7 @@ def make_ep_combine_tail_norm(
     qs_bytes = max_tokens * (hidden // 32)
     sc_tag = "_sc" if has_scale else ""
     bar_tag = "" if barrier else "_nobar"
+    bar_tag += "_ep" if (barrier and early_push) else ""
     kname = f"ep_combine_tail_norm_r{rank}n{npes}_k{topk}_h{hidden}_s{slot_stride}{sc_tag}{bar_tag}"
 
     @flyc.kernel(name=kname, known_block_size=[BLOCK, 1, 1])
@@ -416,7 +439,7 @@ def make_ep_combine_tail_norm(
             _arrive_and_wait(
                 window=cco.Window(arena), rs_flag=rs_flag, addr_count=addr_count, n_blocks=n_blocks,
                 my_lsa_rank=my_lsa_rank, tid=tid, bid=bid, rank=rank, npes=npes, off_xdb=off_xdb,
-                max_polls=max_polls,
+                max_polls=max_polls, early_push=early_push,
             )  # fmt: skip
 
         # the lane's packs of a row: p = tid + j * BLOCK; a 32-wide MXFP8 group is 4 consecutive lanes

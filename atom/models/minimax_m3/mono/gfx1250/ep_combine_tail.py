@@ -48,6 +48,13 @@ _COUNTERS: dict = {}
 _logged: set = set()
 
 
+def _early_push() -> bool:
+    """ATOM_M3_EP_TAIL_EARLY_PUSH: the barrier pushes before its arrival (kernels/ep_combine_tail.py)."""
+    from atom.utils import envs
+
+    return bool(envs.ATOM_M3_EP_TAIL_EARLY_PUSH)
+
+
 def _counter(device: torch.device) -> torch.Tensor:
     """The launch's arrival counter (one int32 a device; the last workgroup re-arms it to 0)."""
     c = _COUNTERS.get(device)
@@ -127,6 +134,7 @@ class _Call:
     def key(self, *extra) -> tuple:
         a = self.args
         return (
+            _early_push(),
             a.addend.device.index,
             int(a.rank),
             int(a.world_size),
@@ -150,6 +158,7 @@ class _Call:
             "max_tokens": self.bound,
             "has_scale": self.scale != 1.0,
             "max_polls": _MAX_POLLS,
+            "early_push": _early_push(),
         }
 
 
