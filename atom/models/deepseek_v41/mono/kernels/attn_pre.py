@@ -427,9 +427,9 @@ class AttnPreBuild:
         assert self.tap_plane < 0 or (
             self.aux and self.shard and self.tap_plane < TAP_PLANES
         ), "taps are pushed by a sharded tap layer, into TAPG's planes"
-        assert not self.shard or seam_shardable(self.tp), (
-            f"TP{self.tp}: a rank's slices are not whole gate blocks"
-        )
+        assert not self.shard or seam_shardable(
+            self.tp
+        ), f"TP{self.tp}: a rank's slices are not whole gate blocks"
 
 
 # ``timeline`` stamps: kernel start, then the end of each stage's task loop
