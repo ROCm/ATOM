@@ -262,6 +262,43 @@ class TestMinNewTokens:
     def test_arms_the_initial_ramp(self):
         assert make_delayer(min_new_tokens=4096, prefill_ramp=True).prefill_ramp
 
+    def test_dp_alignment_stall_holds_below_threshold(self):
+        # DP=2, an idle peer that cannot align in time: the alignment gate's
+        # stall exit would release 500 tokens; the threshold holds them until
+        # a must-fire bound (TTFT here).
+        d = make_delayer(
+            dp_size=2, min_new_tokens=4096, stall_ticks=2, ttft_max_ticks=20
+        )
+        reduce = _add_rank({10: 1})  # peer: unreachable, no prefill
+        skip_first(d)
+        fired = [call(d, pending_tokens=500, reduce=reduce) for _ in range(25)]
+        assert d._stat_fire_stall == 0
+        assert d._stat_fire_ttft == 1 and fired.index(True) >= 19
+
+    def test_dp_alignment_stall_still_releases_uncounted_work(self):
+        d = make_delayer(dp_size=2, min_new_tokens=4096, stall_ticks=2)
+        reduce = _add_rank({10: 1})
+        skip_first(d)
+        fired = [call(d, pending_tokens=0, reduce=reduce) for _ in range(4)]
+        assert True in fired and d._stat_fire_stall == 1
+
+    def test_dp_rank_without_local_decode_reports_a_full_step(self):
+        # DP=2: this rank decodes nothing but its peer does; its counted
+        # request took its last free slot, so its step cannot grow.
+        d = make_delayer(dp_size=2, min_new_tokens=4096)
+        reduce = _add_rank({0: 1, 1: 100, 2: 8})  # peer: prefillable, decoding
+        skip_first(d)
+        found = PrefillProbe(True, 100, 1, False)
+        assert call(
+            d,
+            pending_tokens=100,
+            running_decode_batch=0,
+            free_slots=1,
+            probe=lambda: found,
+            reduce=reduce,
+        )
+        assert d._stat_fire_min_tokens == 1
+
     def test_off_by_default(self):
         assert make_delayer().min_new_tokens == 0
 

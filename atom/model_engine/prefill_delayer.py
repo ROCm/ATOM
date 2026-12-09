@@ -124,7 +124,8 @@ take its next request, or whose counted requests fill every free seq slot,
 counts as full: its step cannot grow. The stall release
 does not apply below the threshold unless nothing is counted (pending 0, e.g.
 slots reserved for remote-KV loads): under a closed loop few requests arrive,
-and the stall release would interrupt decode for each small arrival. The
+and the stall release would interrupt decode for each small arrival. On DP>1
+the same holds for the alignment gate's stall and cost exits. The
 must-fire bounds still apply (no decode, KV, ``MAX_QUEUE_MS``,
 ``TTFT_MAX_TICKS``, the partial bound). It arms the initial ramp like a decode
 interval. Ignored by the adaptive admit policy. Releases count as
@@ -133,7 +134,8 @@ interval. Ignored by the adaptive admit policy. Releases count as
 Initial ramp
 ------------
 With ``prefill_ramp`` (``ATOM_PREFILL_INITIAL_RAMP``) and a positive decode
-interval or the adaptive policy, the only rules that hold prefill back, the ramp
+interval, a positive ``min_new_tokens`` or the adaptive policy, the only rules
+that hold prefill back, the ramp
 starts armed and fires on every decision while every rank reports
 a full chunk and KV is below the high watermark: the same as a decode interval
 of 0 (and no adaptive wait) until the seq slots or the KV fill. A full chunk
@@ -665,7 +667,8 @@ class PrefillDelayer:
         # request into a free seq slot and fills target_fill of a prefill chunk
         # (or the batch budget cannot take the next request; partials alone never
         # count), release at once ahead of the decode interval and adaptive rule.
-        # Only those two ever hold prefill back, so only they arm it.
+        # Only these (and MIN_NEW_TOKENS) ever hold prefill back, so only they
+        # arm it.
         self.prefill_ramp = bool(prefill_ramp) and (
             prefill_decode_interval > 0
             or min_new_tokens > 0
@@ -873,6 +876,13 @@ class PrefillDelayer:
             found.budget_stopped or found.tokens >= self.target_fill * prefill_budget
         )
 
+    def _below_min_new_tokens(self, g_pending: int, budget: int) -> bool:
+        """MIN_NEW_TOKENS holds: some pending is counted, but less than the
+        threshold (capped at what one step can admit)."""
+        return bool(self.min_new_tokens) and 0 < g_pending < min(
+            self.min_new_tokens, budget
+        )
+
     @staticmethod
     def _step_cannot_grow(found: PrefillProbe, free_slots: int) -> bool:
         """MIN_NEW_TOKENS: the probe counted work but no more can join this
@@ -1015,7 +1025,9 @@ class PrefillDelayer:
         if (
             self.min_new_tokens
             and prefillable
-            and running_decode_batch
+            # a local delayer with no decode fires anyway; on DP>1 a peer's
+            # decode can still hold this rank (as in `_ramp_full_chunk`)
+            and not (self.is_local and not running_decode_batch)
             and probe is not None
             # no probe while the decode interval holds anyway
             and self._decode_interval_remaining == 0
@@ -1265,10 +1277,18 @@ class PrefillDelayer:
         # idle rank does once released.
         if n_prefillable + n_blocked < self.dp_size:
             if n_unreachable > 0:
-                if stalled:
+                # MIN_NEW_TOKENS also holds these exits below its threshold
+                # while anything is counted; the must-fire bounds above still
+                # release.
+                below = self._below_min_new_tokens(g_pending, g_prefill_budget)
+                if stalled and not below:
                     return self._fire("stall", g_pending)
-                if self._cost_gate and self._alignment_wait_paid(
-                    _Gate(*reduced[self._gate_at :]), g_running_dec
+                if (
+                    self._cost_gate
+                    and self._alignment_wait_paid(
+                        _Gate(*reduced[self._gate_at :]), g_running_dec
+                    )
+                    and not below
                 ):
                     return self._fire("cost", g_pending)
             return self._hold(g_pending)
