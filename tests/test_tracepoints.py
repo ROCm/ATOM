@@ -27,6 +27,7 @@ from atom.utils import tracepoints as tp
 
 with stubbed_aiter():
     from atom.kv_transfer.disaggregation.mooncake import mooncake_connector as mc
+    from atom.kv_transfer.disaggregation.mooncake import send_process
     from atom.model_engine.pp_engine_core import PPEngineCoreProc
 
 
@@ -156,11 +157,12 @@ def test_scheduler_notes_arrive_admit_first_token_and_landing(seq_factory):
         scheduler_mod.tracepoints.disarm()
 
 
-def _connector_scheduler(monkeypatch, is_producer):
+def _connector_scheduler(monkeypatch, is_producer, handshake_port=7000):
     monkeypatch.setattr(mc, "get_ip", lambda: "10.0.0.1")
     monkeypatch.setattr(mc, "get_open_port", lambda: 6400)
+    role = "kv_producer" if is_producer else "kv_consumer"
     config = SimpleNamespace(
-        kv_transfer_config={"kv_role": "kv_producer" if is_producer else "kv_consumer"},
+        kv_transfer_config={"kv_role": role, "handshake_port": handshake_port},
         tensor_parallel_size=1,
         pipeline_parallel_size=1,
         parallel_config=SimpleNamespace(data_parallel_size=1, data_parallel_rank=0),
@@ -193,25 +195,37 @@ def test_pd_handoff_key_is_what_decode_and_the_send_compute(monkeypatch, seq_fac
         plain = seq_factory([6, 7, 8])  # served on D without P/D params
         plain.block_table = new_block_table([9])
         d.update_state_after_alloc(plain)
+        # A second producer on the same host: its own handshake port, same seq.id.
+        p2 = _connector_scheduler(monkeypatch, is_producer=True, handshake_port=7100)
+        p2_seq = seq_factory([1, 2, 3, 4, 5], id=p_seq.id)
+        p2_seq.kv_transfer_params = {"do_remote_decode": True}
+        p2_seq.block_table = new_block_table([3, 4])
+        p2_seq.prefill_completed = True
+        p2_seq.append_token(42)
+        p2.request_finished(p2_seq)
     finally:
         mc.tracepoints.disarm()
 
-    xfer_key = tp.key("10.0.0.1", p_seq.id)
+    xfer_key = tp.key("10.0.0.1", 7000, p_seq.id)
     assert notes == [
         (tp.PD_HANDOFF, p_seq.id, xfer_key),
         (tp.D_RECV, xfer_key, d_seq.id),
         (tp.D_RECV, xfer_key, d_seq.id),
+        (tp.PD_HANDOFF, p_seq.id, tp.key("10.0.0.1", 7100, p_seq.id)),
     ]
-    # P's send worker keys D's write request (which echoes transfer_id) alike.
+    assert notes[-1][2] != xfer_key
+    # P's send worker keys D's write request (which echoes transfer_id) alike,
+    # and a send process gets every attribute the key reads.
     sender = mc.MooncakeConnector.__new__(mc.MooncakeConnector)
-    sender.local_ip = "10.0.0.1"
+    sender.local_ip, sender.base_handshake_port = "10.0.0.1", 7000
     assert sender._xfer_key({"transfer_id": params["transfer_id"]}) == xfer_key
+    assert {"local_ip", "base_handshake_port"} <= set(send_process.STATE_KEYS)
 
 
 @pytest.mark.parametrize("ok", [True, False])
 def test_pd_send_notes_exec_then_done(ok):
     c = mc.MooncakeConnector.__new__(mc.MooncakeConnector)
-    c.local_ip = "10.0.0.1"
+    c.local_ip, c.base_handshake_port = "10.0.0.1", 7000
     c.tp_size = c.dcp_size = 1
     c.pp_size, c.pp_rank = 2, 1
     c._send_transfer = mc._SendTransfer()
@@ -226,6 +240,7 @@ def test_pd_send_notes_exec_then_done(ok):
         "transfer_id": 11,
         "consumer_host": "10.0.0.2",
         "consumer_rpc_port": 1,
+        "consumer_tp_rank": 3,
         "dst_block_ids": [5, 6],
     }
     if ok:  # without the head's source pages a PP stage fails the send
@@ -236,13 +251,13 @@ def test_pd_send_notes_exec_then_done(ok):
         c._execute_transfer(request)
     finally:
         mc.tracepoints.disarm()
-    key = tp.key("10.0.0.1", 11)
-    assert notes == [(tp.PD_EXEC, key, 2), (tp.PD_DONE, key, ok)]
+    key = tp.key("10.0.0.1", 7000, 11)
+    assert notes == [(tp.PD_EXEC, key, 3 << 32 | 2), (tp.PD_DONE, key, 3 << 32 | ok)]
 
 
 def test_pd_write_listener_notes_each_write_request(monkeypatch, notes):
     c = mc.MooncakeConnector.__new__(mc.MooncakeConnector)
-    c.local_ip = "10.0.0.1"
+    c.local_ip, c.base_handshake_port = "10.0.0.1", 7000
     c._side_channel_port = 1
     c._listener_bound, c._listener_error = threading.Event(), None
     c._completed_prefills_lock = threading.Lock()
@@ -250,8 +265,9 @@ def test_pd_write_listener_notes_each_write_request(monkeypatch, notes):
     c._dispatch_ready_chunked_requests = lambda: None
     c._send_executor = SimpleNamespace(submit=lambda fn, request: None)
     request = {"request_id": "r", "consumer_host": "d", "consumer_rpc_port": 1}
-    messages = [
-        {**request, "transfer_id": 11, "dst_block_ids": [5, 6]},
+    messages = [  # two consumer TP ranks write transfer 11
+        {**request, "transfer_id": 11, "dst_block_ids": [5, 6], "consumer_tp_rank": 0},
+        {**request, "transfer_id": 11, "dst_block_ids": [5, 6], "consumer_tp_rank": 1},
         {**request, "transfer_id": 12, "dst_block_ids": [7], "chunked_transfer": True},
     ]
 
@@ -271,8 +287,9 @@ def test_pd_write_listener_notes_each_write_request(monkeypatch, notes):
     with pytest.raises(Stop):
         c._write_listener()
     assert notes == [
-        (tp.PD_SUBMIT, tp.key("10.0.0.1", 11), 2),
-        (tp.PD_SUBMIT, tp.key("10.0.0.1", 12), 1),  # chunked: noted on arrival
+        (tp.PD_SUBMIT, tp.key("10.0.0.1", 7000, 11), 2),
+        (tp.PD_SUBMIT, tp.key("10.0.0.1", 7000, 11), 1 << 32 | 2),
+        (tp.PD_SUBMIT, tp.key("10.0.0.1", 7000, 12), 1),  # chunked: noted on arrival
     ]
 
 
@@ -309,6 +326,23 @@ def test_pp_head_numbers_batches_and_stages_note_them():
         (tp.PP_STAGE_RECV, 0, 2),
         (tp.PP_STAGE_RECV, 1, 2),
     ]
+
+
+def test_pp_head_notes_a_batch_before_its_first_send():
+    events = []
+
+    class Sock:
+        def send(self, payload, copy):
+            events.append("send")
+
+    head = pp_transport.PPStageTransport.__new__(pp_transport.PPStageTransport)
+    head._meta_send = [Sock(), Sock()]
+    tp.arm(lambda kind, a, b: events.append((kind, a, b)))
+    try:
+        head.send_metadata(make_batch())
+    finally:
+        tp.disarm()
+    assert events == [(tp.PP_BATCH, 1, 5), "send", "send"]
 
 
 def test_pp_stage_notes_each_forward_it_runs(notes):

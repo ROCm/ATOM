@@ -18,20 +18,24 @@ per batch, never per block or token, never in compiled or captured-graph code.
 Ids. `seq.id` is unique within one server launch only, so a note passes it as
 is and a reader qualifies it by the noting process life (`INSTANCE`: host, pid,
 start ticks). An id that crosses processes or nodes is a `key`: a P->D transfer
-is key(producer IP, transfer_id), transfer_id being the producer's seq.id,
-which P's handoff params carry to D and D echoes in each write request.
+is key(producer IP, producer handshake port, transfer_id), transfer_id being the
+producer's seq.id, which P's handoff params carry to D and D echoes in each
+write request (the port tells apart producers sharing a host).
 
 Kinds (readers store the number: never renumber one). a, b:
   REQ_ARRIVE     EngineCore (P head, D): seq.id, key(external request id)
   REQ_ADMIT      EngineCore: seq.id, tokens it computes, on D receives (allocated)
-  PP_BATCH       P head: batch seq, rows (metadata sent to every stage)
+  PP_BATCH       P head: batch seq, rows (before the metadata goes to the stages)
   PP_STAGE_RECV  P stage k: batch seq, k
   PP_STAGE_DONE  P stage k: batch seq (its forward RPC answered)
   RPC_ENQ        reserved (no site in this tree)
   RPC_DEQ        reserved (no site in this tree)
-  PD_SUBMIT      P stage / pd-send: xfer key, blocks (write request received)
-  PD_EXEC        P stage / pd-send: xfer key, blocks (a send worker took it)
-  PD_DONE        P stage / pd-send: xfer key, ok (written, write-done sent)
+  PD_SUBMIT      P stage / pd-send: xfer key, ctp << 32 | blocks (write request
+                 received; ctp: the consumer TP rank that sent it)
+  PD_EXEC        P stage / pd-send: xfer key, ctp << 32 | blocks (a send worker
+                 took it)
+  PD_DONE        P stage / pd-send: xfer key, ctp << 32 | ok (written, write-done
+                 sent)
   D_LANDED       D: seq.id, own prefix hit tokens << 32 | prompt tokens
   D_FIRST        EngineCore: seq.id (first token; on the P head: the prefill's)
   PD_HANDOFF     P head: seq.id, xfer key (prefill done, handoff params built)
