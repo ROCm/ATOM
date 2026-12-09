@@ -307,10 +307,11 @@ def test_route_rows_run_aiters_per_slot_stage2_where_it_offers_it(stage2_api, pe
         assert kw["out"].data_ptr() == routes.data_ptr()
 
 
-def test_an_aiter_without_per_slot_inputs_is_asked_once(stage2_api):
+def test_an_aiter_without_per_slot_inputs_is_asked_once(stage2_api, caplog):
     """Where aiter's supports_stage2_overrides cannot take prepared inputs (an
     aiter before ROCm/aiter#9320), the first call learns it and runs its
-    prepared stage 2 summed; later calls skip the prepare and take `apply`."""
+    prepared stage 2 summed and says so once; later calls skip the prepare and
+    take `apply`."""
     api = stage2_api
     api.per_slot = None
     m, h = 3, 5
@@ -344,13 +345,26 @@ def test_an_aiter_without_per_slot_inputs_is_asked_once(stage2_api):
         expert_map=None,
         apply_router_weight_on_input=False,
     )
-    for _ in range(2):
-        routes = torch.zeros(m, 4, h)
-        used = api.moe.Mxfp4MoEMethod.apply_route_rows(
-            method, layer, torch.zeros(m, h), None, None, None, None, None, routes, True
-        )
-        assert used is False
+    with caplog.at_level(logging.WARNING, logger="atom"):
+        for _ in range(2):
+            routes = torch.zeros(m, 4, h)
+            used = api.moe.Mxfp4MoEMethod.apply_route_rows(
+                method,
+                layer,
+                torch.zeros(m, h),
+                None,
+                None,
+                None,
+                None,
+                None,
+                routes,
+                True,
+            )
+            assert used is False
     assert len(api.prepared) == 1 and len(api.runs) == 1
+    assert [r.message.startswith("MoE route rows off") for r in caplog.records] == [
+        True
+    ]
     ((out,),) = [seen]
     assert out.data_ptr() == routes.data_ptr() and out.shape == (m, h)
 

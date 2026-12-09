@@ -2333,12 +2333,18 @@ class Mxfp4MoEMethod(FusedMoEMethodBase):
         )
         try:
             per_slot = supports_stage2_overrides(inputs)
-        except AttributeError:
+        except AttributeError as e:
             # An aiter before ROCm/aiter#9320 asks this of a MOEMetadata only:
             # no per-slot stage 2 there. Later calls skip the prepare and take
             # `apply` above; this one runs its prepared stage 2 summed.
             _AITER_STAGE2_INPUTS[0] = False
             per_slot = False
+            logger.warning(
+                "MoE route rows off for this process: aiter's "
+                "supports_stage2_overrides takes no prepared stage-2 inputs "
+                "(ROCm/aiter#9320) (%s); MoE layers hand on their summed output",
+                e,
+            )
         if per_slot:
             fused_moe_run_stage2(inputs, out=routes, per_slot=True)
             return True
