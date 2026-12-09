@@ -28,6 +28,7 @@ Bernard-Liu
 binding7012
 Boss2002n
 brunomazzottiamd
+carlushuang
 coderfeli
 damien-lejeune
 demonsan
@@ -40,6 +41,7 @@ GwilliamHu
 gyohuangxin
 HaonanWang98
 haoyangli0109
+huizzhan
 i-chaochen
 IvanShan177
 jamesETsmith
@@ -64,6 +66,7 @@ MeiFei-May
 mengfei-jiang
 MengqingCao
 MHYangAMD
+minmengdie
 mjkvaak-amd
 mohbasit
 msaffari-amd
@@ -89,6 +92,7 @@ venkat1361
 vgokhale
 vpietila-amd
 wanzhenchn
+wenchenvincent
 whx-sjtu
 wuhuikx
 XiaobingSuper
