@@ -2539,7 +2539,7 @@ class Scheduler:
         self.deferred_free_blocks.pop(seq.id, None)
         if not self.deferred_free_blocks:
             # Close the held interval now: an idle engine may not sample again for long.
-            self._sample_deferred_legs(force=True)
+            self.sample_deferred_legs(force=True)
         self.block_manager.deallocate(seq)
         if self.pd_admission is not None:
             self.pd_admission.release(seq)
@@ -2566,7 +2566,9 @@ class Scheduler:
                 counts["other"] += 1
         return counts
 
-    def _sample_deferred_legs(self, force: bool = False) -> None:
+    def sample_deferred_legs(self, force: bool = False) -> None:
+        """Charge the held requests' legs up to now and sample them again
+        (`SchedulerMetrics.sample_deferred_legs`)."""
         # Doubles built without __init__ have no metrics.
         metrics = getattr(self, "metrics", None)
         if metrics is None or not (
@@ -2855,7 +2857,7 @@ class Scheduler:
         as long as it fires, and nothing would fail — the log would just go
         quiet, which is indistinguishable from an idle engine.
         """
-        self._sample_deferred_legs()
+        self.sample_deferred_legs()
         # Prefixes other pools copied in since the last pass become hits now,
         # before any walk of this one.
         self.block_manager.kv.poll_fetches()
@@ -3925,7 +3927,7 @@ class Scheduler:
             self.metrics.record_admission_stop("pp_inflight")
         self._report_gates(head, ("pp_inflight",))
 
-    def close_admission_gates(self) -> None:
+    def stop_charging_admission_gates(self) -> None:
         """No pass runs from here (held, idle, or waiting ended outside a pass):
         the time until the next one is charged to no gate."""
         self.metrics.report_gates(())
@@ -7013,7 +7015,7 @@ class Scheduler:
           remain deferred while the connector still has offload work.
         """
         # Before the None return: an idle engine polls here with no pass.
-        self._sample_deferred_legs()
+        self.sample_deferred_legs()
         if kv_connector_output is None:
             return
 
@@ -7334,7 +7336,7 @@ class PrefillScheduler:
         # No-op: the decode process owns the KV connector's scheduler side.
         pass
 
-    def close_admission_gates(self) -> None:
+    def stop_charging_admission_gates(self) -> None:
         # No-op: its own loop counts no admission gates (`Scheduler`'s do).
         pass
 

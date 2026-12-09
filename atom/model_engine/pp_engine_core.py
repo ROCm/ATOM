@@ -39,16 +39,6 @@ logger = logging.getLogger("atom")
 _PP_IDLE_POLL_MS = 1
 
 
-class _NoLaps:
-    """`PPLoopMetrics` for a loop that is not timed."""
-
-    def start(self) -> None:
-        pass
-
-    def lap(self, part: str) -> None:
-        pass
-
-
 def pp_max_inflight(pp_size: int, ipc_boundary: bool = False) -> int:
     """ATOM_PP_MAX_INFLIGHT, else the stage count, or twice it over the IPC
     stage boundary (`pp_ipc`), whose transfers overlap compute."""
@@ -136,7 +126,7 @@ class PPEngineCoreProc(EngineCore):
                 if shutdown:
                     break
                 if self._is_engine_held():
-                    self.scheduler.close_admission_gates()
+                    self.scheduler.stop_charging_admission_gates()
                     self._report_held_kv_work()
                     time.sleep(HELD_POLL_S)
                     continue
@@ -438,9 +428,7 @@ class PPEngineCoreProc(EngineCore):
             return
 
         # A held head runs no `schedule()`: sample the deferred-free legs here too.
-        sample = getattr(self.scheduler, "_sample_deferred_legs", None)
-        if callable(sample):
-            sample()
+        self.scheduler.sample_deferred_legs()
 
         # Reclaim any offload save whose completion report never came (worker
         # crash, dropped completion, LMCache force-unpin). This override fully
@@ -538,8 +526,7 @@ class PPEngineCoreProc(EngineCore):
         if async_last:
             self.runner_mgr.call_func("set_pp_async_out", wait_out=True)
         unreported: deque = deque()
-        # Built without `__init__` in tests, hence `getattr`.
-        laps = getattr(self, "pp_loop_metrics", None) or _NoLaps()
+        laps = self.pp_loop_metrics
         laps.start()
         try:
             while True:

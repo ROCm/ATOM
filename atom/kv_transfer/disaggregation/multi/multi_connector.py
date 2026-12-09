@@ -913,12 +913,7 @@ class MultiConnectorScheduler(KVConnectorSchedulerBase):
 
     def deferring_legs(self, seq: Any) -> tuple[str, ...]:
         """Every sub's legs still holding `seq`'s blocks, in sub order."""
-        legs: list[str] = []
-        for connector in self._connectors:
-            legs_of = getattr(connector, "deferring_legs", None)
-            if callable(legs_of):
-                legs.extend(legs_of(seq))
-        return tuple(legs)
+        return tuple(leg for c in self._connectors for leg in c.deferring_legs(seq))
 
     def protected_block_ids(self, seq: Any):
         """Union exact protections only when every deferring sub can narrow."""

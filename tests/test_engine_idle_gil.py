@@ -35,7 +35,7 @@ def _idle_engine(passes):
             heartbeat_throughput=lambda _: None,
             is_finished=lambda: True,  # nothing to schedule: every pass is idle
             engine_stats=SimpleNamespace(note_idle=lambda _: None),
-            close_admission_gates=lambda: None,
+            stop_charging_admission_gates=lambda: None,
             publish_kv_events=lambda: None,
             shutdown_kv_events=lambda: None,
             close_kv_connector=lambda: None,

@@ -112,19 +112,19 @@ def test_held_counts_are_charged_until_the_next_sample_at_most_twice_a_second(
     hold(scheduler, "send")
     sent = hold(scheduler, "send")
     hold(scheduler, "save")
-    scheduler._sample_deferred_legs()
+    scheduler.sample_deferred_legs()
     clock[0] += 4
     scheduler.kv_connector.legs[sent.id] = ()  # no longer deferring, not popped
-    scheduler._sample_deferred_legs()
+    scheduler.sample_deferred_legs()
     assert held_seconds(registry, "send") == 8
     assert held_seconds(registry, "save") == 4
     assert held_seconds(registry, "other") == 0
     clock[0] += 0.25
-    scheduler._sample_deferred_legs()
+    scheduler.sample_deferred_legs()
     assert held_seconds(registry, "send") == 8
     assert held_seconds(registry, "other") == 0
     clock[0] += 0.25
-    scheduler._sample_deferred_legs()
+    scheduler.sample_deferred_legs()
     assert held_seconds(registry, "send") == pytest.approx(8.5)
     assert held_seconds(registry, "other") == pytest.approx(0.5)
 
@@ -144,7 +144,7 @@ def test_the_schedule_and_kv_update_sites_sample(clock):
 def test_an_idle_gap_after_the_last_release_is_not_charged(clock):
     scheduler, registry = scheduler_with_legs()
     seq = hold(scheduler, "send")
-    scheduler._sample_deferred_legs()
+    scheduler.sample_deferred_legs()
     clock[0] += 2
     release(scheduler, seq)
     assert held_seconds(registry, "send") == 2
@@ -157,12 +157,12 @@ def test_an_idle_gap_after_the_last_release_is_not_charged(clock):
 def test_a_short_hold_right_after_the_set_drained_is_charged(clock):
     scheduler, registry = scheduler_with_legs()
     first = hold(scheduler, "save")
-    scheduler._sample_deferred_legs()
+    scheduler.sample_deferred_legs()
     clock[0] += 1
     release(scheduler, first)
     clock[0] += 0.1
     seq = hold(scheduler, "send")
-    scheduler._sample_deferred_legs()
+    scheduler.sample_deferred_legs()
     clock[0] += 0.2
     release(scheduler, seq)
     assert held_seconds(registry, "save") == 1
@@ -172,8 +172,8 @@ def test_a_short_hold_right_after_the_set_drained_is_charged(clock):
 def test_nothing_held_and_nothing_charging_skips_the_classification():
     scheduler, _ = scheduler_with_legs()
     scheduler.deferred_free_by_leg = Mock(side_effect=AssertionError("classified"))
-    scheduler._sample_deferred_legs()
-    scheduler._sample_deferred_legs(force=True)
+    scheduler.sample_deferred_legs()
+    scheduler.sample_deferred_legs(force=True)
     scheduler.schedule()
     scheduler._update_from_kv_xfer_finished(None)
 
@@ -186,11 +186,11 @@ def test_the_pp_head_kv_poll_samples():
 
     proc = PPEngineCoreProc.__new__(PPEngineCoreProc)
     proc.kv_transfer_enabled = True
-    proc.scheduler = SimpleNamespace(_sample_deferred_legs=Mock())
+    proc.scheduler = SimpleNamespace(sample_deferred_legs=Mock())
     proc.runner_mgr = SimpleNamespace(call_func_with_aggregation=lambda _: None)
     proc.pp_transport = SimpleNamespace(recv_kv_status=lambda timeout_ms: [])
     proc._poll_kv_transfer_progress()
-    proc.scheduler._sample_deferred_legs.assert_called_once_with()
+    proc.scheduler.sample_deferred_legs.assert_called_once_with()
 
 
 class FlagConnector(KVConnectorSchedulerBase):

@@ -2194,7 +2194,9 @@ def test_source_safe_still_waits_for_other_multi_connector_owner(
     )
     # Model LMCache's independent source ownership after prefill has finished.
     owner = SimpleNamespace(
-        should_defer_free=lambda _: True, process_pd_completions=lambda output: output
+        should_defer_free=lambda _: True,
+        deferring_legs=lambda _: (),
+        process_pd_completions=lambda output: output,
     )
     multi = MultiConnectorScheduler.__new__(MultiConnectorScheduler)
     multi._connectors = [connector, owner]
