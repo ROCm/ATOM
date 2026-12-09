@@ -260,6 +260,7 @@ class MoE(V4MoE):
         before_shared_add=None,
         stage2_stream: torch.cuda.Stream | None = None,
         shared_ready: torch.cuda.Event | None = None,
+        *,
         shared_experts=None,
     ) -> tuple[torch.Tensor, bool]:
         routed, is_complete = self.experts.forward_maybe_comm_fused(
