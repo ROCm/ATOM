@@ -1384,8 +1384,13 @@ class PagedStateCheckpointCoordinator:
         if self.chain_of is None:
             return
         chain = self.chain_of(seq)
-        if h in chain:
-            self.store.note_supersedes(h, frozenset(chain[: chain.index(h)]), anchor)
+        if h not in chain:
+            return
+        cut = chain.index(h)
+        own = self.anchor_of(seq) if self.anchor_of is not None else -1
+        if own in chain:  # a rung past its own anchor must not release that anchor
+            cut = min(cut, chain.index(own))
+        self.store.note_supersedes(h, frozenset(chain[:cut]), anchor)
 
     def _take_scratch_stores(self, budget: int) -> None:
         """Begin queued scratch stores, at most `budget` of them."""

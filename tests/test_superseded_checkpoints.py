@@ -95,6 +95,18 @@ def test_rungs_and_decode_images_release_no_anchor_and_rungs_stay():
     assert c.checkpoint_fates()["checkpoints_superseded"] == 0
 
 
+def test_a_rung_past_its_own_anchor_keeps_that_anchor():
+    """A ladder rung in the tail the next turn re-renders lands after the
+    request's own anchor: the anchor is what that next turn resumes from."""
+    c = coordinator()
+    chain = [10, 11, 12, 13]
+    c.chain_of = lambda s: chain
+    s = seq()
+    land(c, s, 11)  # its prompt-end anchor
+    land(c, s, 13)  # a rung of the same request past it
+    assert c.store.contains(11) and c.store.contains(13)
+
+
 def test_a_scratch_published_anchor_is_released_too():
     c = coordinator()
     chain = [10, 11, 12, 13]

@@ -428,12 +428,14 @@ class NativeStateLMCacheMPConnectorScheduler(LMCacheMPConnectorScheduler):
         switch on, a chunk-aligned boundary in (saved, computed] whose image is
         READY or already being stored counts as a pending save: the request's
         save stays open, the store lands a batch later and the ordinary save
-        loop emits it (a late save reacquires the prefix by hash). An image
-        still only filed does not count: teardown drops it (`forget_pending`)
-        and an idle engine would never drain it. Under deferred output (every
-        aggregated server) the finish is processed a step after the last
-        prefill forward, by when that forward's store has begun. Pure: reads
-        only.
+        loop emits it (a late save reacquires the prefix by hash). Under
+        deferred output (every aggregated server) the finish is processed a
+        step after the last prefill forward, and that step's drain begins the
+        store, when it forwards anything. An image not begun yet does not
+        count: only a non-empty batch drains it, so after a lone request (or
+        the last of a burst) waiting on it would hold the request until some
+        unrelated step ran. Such a request saves nothing, as with the switch
+        off. Pure: reads only.
         """
         if super()._has_pending_save(seq):
             return True

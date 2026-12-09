@@ -103,7 +103,7 @@ _HOLD_SCAN_S = 1.0
 # Each `[PD-PRODUCER-DEFER]` warning repeats at most this often.
 _PD_DEFER_WARN_INTERVAL_S = 60.0
 # How many requests from the head of `waiting` the queue-aware eviction
-# (`ATOM_SCHED_RETAIN_WAITING_PREFIX`) names.
+# (`ATOM_SCHED_RETAIN_WAITING_PREFIX`) names: past a C64 point's whole queue.
 _RETAIN_WAITING_DEPTH = 64
 
 
@@ -2941,8 +2941,8 @@ class Scheduler:
         if self._retain_waiting:
             self._refresh_waiting_retention()
         if self._save_pending_ckpt and self.deferred_free_blocks:
-            # A deferral waiting on a filed checkpoint has no completion report
-            # to wake it if the checkpoint is dropped instead: ask again.
+            # A deferral waiting on a checkpoint store has no completion report
+            # to wake it if the store is dropped before it lands: ask again.
             for seq in list(self.deferred_free_blocks.values()):
                 self._maybe_release_deferred(seq)
         # Start tier loads for waiting requests whose lookup answered, on this
