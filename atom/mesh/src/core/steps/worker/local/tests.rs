@@ -707,7 +707,7 @@ async fn a_vllm_pair_s_prefill_load_ends_at_p_s_complete() {
         prefill_policy: "rr",
         decode_policy: "rr",
         prefill_tokens: 7,
-        decode_load: None,
+        decode_tokens: None,
     };
     let body: GenerateBody = serde_json::from_value(json!({ "input_ids": [7, 8, 9] })).unwrap();
     let mut payload = build_generate_payload("r".into(), &body, None, vec![7, 8, 9]);

@@ -267,8 +267,8 @@ impl Pipeline {
         payload: &mut GenerationPayload,
         ctx: &ResponseContext,
     ) -> Result<TokenHandle, Response> {
-        let mut placement = self.plan_for(payload, ctx).await?;
-        let loads = PlanLoads::adopt(&mut placement, ctx.headers.as_ref());
+        let placement = self.plan_for(payload, ctx).await?;
+        let loads = PlanLoads::reserve(&placement, ctx.headers.as_ref());
         self.engine
             .dispatch(&placement, loads, payload, DispatchContext::of(ctx))
             .await

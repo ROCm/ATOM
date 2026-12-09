@@ -60,9 +60,6 @@ pub struct RouteDecision {
     /// Prompt tokens the selected worker still has to prefill, for policies that
     /// estimate its cache reuse. `None` charges the whole prompt.
     pub prefill_tokens: Option<usize>,
-    /// Id of a load reservation `least_load` already charged. The placement
-    /// layer takes it so a dropped plan releases the charge.
-    pub reservation_id: Option<u64>,
 }
 
 impl RouteDecision {
@@ -72,7 +69,6 @@ impl RouteDecision {
             match_ratio: None,
             estimated_hit_ratio: None,
             prefill_tokens: None,
-            reservation_id: None,
         }
     }
 }
@@ -179,11 +175,6 @@ pub trait LoadBalancingPolicy: Send + Sync + Debug {
 
     /// Get as Any for downcasting
     fn as_any(&self) -> &dyn std::any::Any;
-
-    /// Take a load reservation recorded by [`RouteDecision::reservation_id`].
-    fn take_load_reservation(&self, _id: u64) -> Option<crate::core::LoadReservation> {
-        None
-    }
 }
 
 /// Configuration for cache-aware policy

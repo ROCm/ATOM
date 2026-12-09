@@ -485,8 +485,8 @@ pub enum PolicyConfig {
         max_tree_size: usize,
     },
 
-    /// Lowest outstanding decode cost at `url@rank`: reserved KV tokens plus
-    /// one request-equivalent per in-flight request.
+    /// Lowest outstanding decode cost at `url@rank`: prompt tokens charged to its
+    /// decode plus one request-equivalent per in-flight request.
     #[serde(rename = "least_load")]
     LeastLoad {
         /// Cost of one in-flight request, in tokens. Same default as `agentic`
@@ -539,6 +539,18 @@ impl PolicyConfig {
             PolicyConfig::PrefixHash { .. } => "prefix_hash",
             PolicyConfig::Agentic { .. } => "agentic",
             PolicyConfig::LeastLoad { .. } => "least_load",
+        }
+    }
+
+    /// The PD pools (`prefill`, `decode`, `encode`) this policy can place, and why
+    /// it cannot place the others.
+    pub fn pd_pools(&self) -> (&'static [&'static str], &'static str) {
+        match self {
+            // Decode has no prefill charge, so agentic would pin long sessions to it.
+            PolicyConfig::Agentic { .. } => (&["prefill", "encode"], "places prefill only"),
+            // Its cost is the decode charge, which no other pool carries.
+            PolicyConfig::LeastLoad { .. } => (&["decode"], "places PD decode only"),
+            _ => (&["prefill", "decode", "encode"], ""),
         }
     }
 }

@@ -91,8 +91,8 @@ impl PolicyFactory {
             "cache_aware" | "cacheaware" => Some(Arc::new(CacheAwarePolicy::new())),
             "prefix_hash" | "prefixhash" => Some(Arc::new(PrefixHashPolicy::with_defaults())),
             "agentic" => Some(Arc::new(AgenticPolicy::default())),
-            // No least_load: a worker's policy label places through plan_single, which never
-            // reserves decode load, so least_load would rank in-flight requests only.
+            // No least_load: a worker's policy label places through plan_single, which
+            // carries no decode charge, so least_load would rank in-flight requests only.
             _ => None,
         }
     }

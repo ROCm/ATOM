@@ -188,7 +188,7 @@ impl DefaultPlanner {
 
         Ok(PlacementPlan::Pair {
             prefill_tokens: prefill_tokens(&prefill, req),
-            decode_load: decode.load_reservation,
+            decode_tokens: req.tokens.map(<[u32]>::len),
             prefill: prefill.worker,
             decode: decode.worker,
             prefill_policy: prefill_policy.name(),

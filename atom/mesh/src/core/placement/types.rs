@@ -3,7 +3,7 @@ use std::sync::Arc;
 use http::HeaderMap;
 use thiserror::Error;
 
-use crate::core::{LoadReservation, Worker};
+use crate::core::Worker;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Protocol {
@@ -44,8 +44,9 @@ pub enum PlacementPlan {
         decode_policy: &'static str,
         /// Prompt tokens charged to `prefill` until its prefill finishes.
         prefill_tokens: usize,
-        /// Reservation `least_load` took on the decode worker, if it selected it.
-        decode_load: Option<LoadReservation>,
+        /// Prompt tokens charged to `decode` until its response finishes; `None`
+        /// when the request has no token count.
+        decode_tokens: Option<usize>,
     },
 }
 

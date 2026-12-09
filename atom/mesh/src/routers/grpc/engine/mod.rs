@@ -18,7 +18,7 @@ use futures::Stream;
 use http::HeaderMap;
 
 use crate::core::placement::PlacementPlan;
-use crate::core::{LoadReservation, Worker, WorkerLoadGuard};
+use crate::core::{Worker, WorkerLoadGuard};
 use crate::routers::grpc::engine::proto_stream_wrapper::{
     ProtoGenerateRequest, ProtoResponseVariant, ProtoStream,
 };
@@ -63,42 +63,22 @@ pub(crate) enum PlanLoads {
 
 impl PlanLoads {
     pub(crate) fn reserve(plan: &PlacementPlan, headers: Option<&HeaderMap>) -> Self {
-        Self::reserve_with(plan, None, headers)
-    }
-
-    /// As `reserve`, adopting the decode reservation `least_load` took at selection
-    /// instead of charging decode again.
-    pub(crate) fn adopt(plan: &mut PlacementPlan, headers: Option<&HeaderMap>) -> Self {
-        let decode_load = match plan {
-            PlacementPlan::Pair { decode_load, .. } => decode_load.take(),
-            PlacementPlan::Single { .. } => None,
-        };
-        Self::reserve_with(plan, decode_load, headers)
-    }
-
-    fn reserve_with(
-        plan: &PlacementPlan,
-        decode_load: Option<LoadReservation>,
-        headers: Option<&HeaderMap>,
-    ) -> Self {
-        let load = |worker: &Arc<dyn Worker>, taken: Option<LoadReservation>| match taken {
-            Some(reservation) => WorkerLoadGuard::adopt(reservation),
-            None => WorkerLoadGuard::new(worker.clone(), headers),
-        };
+        let load = |worker: &Arc<dyn Worker>| WorkerLoadGuard::new(worker.clone(), headers);
         match plan {
             PlacementPlan::Single {
                 worker,
                 prefill_tokens,
                 ..
-            } => Self::Single(load(worker, None).with_prefill_tokens(*prefill_tokens)),
+            } => Self::Single(load(worker).with_prefill_tokens(*prefill_tokens)),
             PlacementPlan::Pair {
                 prefill,
                 decode,
                 prefill_tokens,
+                decode_tokens,
                 ..
             } => Self::Pair {
-                prefill: load(prefill, None).with_prefill_tokens(*prefill_tokens),
-                decode: load(decode, decode_load),
+                prefill: load(prefill).with_prefill_tokens(*prefill_tokens),
+                decode: load(decode).with_decode_tokens(*decode_tokens),
             },
         }
     }

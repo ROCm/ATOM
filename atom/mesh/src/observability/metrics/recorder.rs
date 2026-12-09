@@ -471,7 +471,7 @@ impl MeshMetrics {
     }
 
     /// Record the router-tracked active requests on the selected worker, read
-    /// before the request is added (`least_load` has already added it).
+    /// before the request is added.
     pub fn record_route_selected_worker_active_requests(
         pool: &'static str,
         policy: &'static str,
@@ -555,7 +555,7 @@ impl MeshMetrics {
         .set(count as f64);
     }
 
-    /// Set KV tokens reserved on a worker until its decode response finishes.
+    /// Set prompt tokens charged to a worker's decode until its response finishes.
     pub fn set_worker_decode_kv_tokens(worker: &str, tokens: usize) {
         let worker_interned = intern_string(worker);
         gauge!(
