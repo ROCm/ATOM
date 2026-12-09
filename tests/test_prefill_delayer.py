@@ -299,6 +299,21 @@ class TestMinNewTokens:
         )
         assert d._stat_fire_min_tokens == 1
 
+    def test_one_probe_per_tick_with_the_ramp(self):
+        # DP=2, ramp armed and MIN_NEW_TOKENS below threshold: both read the
+        # probe this tick, which runs once.
+        d = make_delayer(dp_size=2, min_new_tokens=4096, prefill_ramp=True)
+        reduce = _add_rank({0: 1, 1: 100, 2: 8, 13: 0})
+        skip_first(d)
+        calls = []
+
+        def probe():
+            calls.append(1)
+            return PrefillProbe(True, 100, 1, False)
+
+        call(d, pending_tokens=100, free_slots=4, probe=probe, reduce=reduce)
+        assert len(calls) == 1
+
     def test_off_by_default(self):
         assert make_delayer().min_new_tokens == 0
 

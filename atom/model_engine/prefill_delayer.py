@@ -170,6 +170,7 @@ DP-state barrier drives shutdown.
 
 from __future__ import annotations
 
+import functools
 import logging
 import os
 import time
@@ -988,6 +989,9 @@ class PrefillDelayer:
                 floor when decode pages fit, or zero under page pressure.
                 Required even when this rank has no prefillable work.
         """
+        if probe is not None:
+            # MIN_NEW_TOKENS and the ramp may both read it this tick: probe once
+            probe = functools.cache(probe)
         if (
             self.prefill_ramp
             and self.ramp_active
