@@ -643,12 +643,17 @@ def _multi_layer_kv_norm_rope_cache_kernel(
 
 def _uniform_layer_step(tensors) -> int | None:
     """The element distance between consecutive tensors of one dtype and one
-    stride set, if it is the same for all of them (and they are all set);
-    else None."""
+    stride set, views of one storage, if it is the same for all of them (and
+    they are all set); else None. One storage: the plan keeps only the first
+    tensor, so another layer's own allocation could be freed under it (and
+    any two allocations are one uniform distance apart)."""
     if any(t is None for t in tensors):
         return None
     t0 = tensors[0]
     if any(t.dtype != t0.dtype or t.stride() != t0.stride() for t in tensors):
+        return None
+    base = t0.untyped_storage().data_ptr()
+    if any(t.untyped_storage().data_ptr() != base for t in tensors):
         return None
     if len(tensors) == 1:
         return 0

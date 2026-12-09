@@ -712,6 +712,11 @@ def test_multi_layer_kv_write_refuses_uneven_or_missing_views():
     assert got.caches[4] == pool[0][0].numel()  # layer step of k, in elements
     assert plan([pool[0], pool[2], pool[1]]) is None  # out of order
     assert plan([pool[0], pool[1], _ctx_pool()[2]]) is None  # another tensor
+    # two layers, each its own allocation: one distance apart, but no pool
+    kw2 = kw[:2]
+    two = [_ctx_pool(L=1)[0], _ctx_pool(L=1)[0]]
+    assert mod.multi_layer_kv_write(two, kw2, cs, cs, 16, 1e-6, "fp8") is None
+    assert mod.multi_layer_kv_write(pool[:2], kw2, cs, cs, 16, 1e-6, "fp8")
     no_scales = [(k, v, None, None) for k, v, _, _ in pool]
     assert plan(no_scales) is None
     assert plan(no_scales, "auto") is not None  # a bf16 cache has no scales
