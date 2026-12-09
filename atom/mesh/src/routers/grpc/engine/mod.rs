@@ -452,6 +452,9 @@ impl GrpcEngine {
         };
 
         ctx.sending(worker);
+        // Of this request no failure is told to the policy: a call that does not open is
+        // answered as a request that could not be built, and what fails later arrives
+        // in the stream.
         let stream = client
             .generate(proto_request)
             .await

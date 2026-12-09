@@ -125,9 +125,11 @@ pub trait LoadBalancingPolicy: Send + Sync + Debug {
     /// Called when a request sent to `worker` fails with a server error or
     /// never gets a response. Client errors are not failures. The HTTP and PD
     /// routers and the ext_proc ingress report it. The gRPC routers report a
-    /// worker they cannot reach and an ATOM worker's failure up to its first
-    /// answer, which a dispatch reads; a vLLM or SGLang worker's failure
-    /// arrives in its stream and is not reported.
+    /// worker no connection can be made to and an ATOM worker's failure up to
+    /// its first answer, which a dispatch reads. They report no failure of a
+    /// request sent to a vLLM or SGLang worker: a call that does not open is
+    /// answered as a request that could not be built (a 400), and a later
+    /// failure arrives in the stream.
     /// `worker` is the worker the request was sent to, after DP rank mapping.
     /// Under ATOM PD idx2idx rank mapping, a failed prefill is also reported to
     /// the decode policy for the decode worker, although the decode was never
