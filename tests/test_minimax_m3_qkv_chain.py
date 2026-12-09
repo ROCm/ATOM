@@ -103,6 +103,21 @@ def test_takes_chain_per_step_flag_token_graph_and_rows(
     assert asked == ([77] if md_chain and tr_graph is None else [])
 
 
+def test_takes_chain_asks_aiter_for_the_layout_only_when_shuffled(monkeypatch, m):
+    """The split tier's 129-512 rows pay only on the shuffled activation: aiter's
+    `chain_supported` is asked with the layout when it is shuffled (and as before
+    otherwise, so an aiter without the argument still serves row steps)."""
+    qc = m.qkv_chain
+    asked = []
+    monkeypatch.setattr(qc, "qkv_chain_step", lambda: True)
+    monkeypatch.setattr(
+        qc, "chain_supported", lambda r, **kw: asked.append((r, kw)) or True
+    )
+    qc.takes_chain(300)
+    qc.takes_chain(300, "shuffled")
+    assert asked == [(300, {}), (300, {"shuffle": True})]
+
+
 def test_the_step_flag_defaults_off_and_decode_metadata_carries_it(monkeypatch, m):
     sa = m.sparse_attn
     md = sa.MiniMaxM3SparseMetadata(
@@ -417,6 +432,39 @@ def test_the_model_binds_the_row_window_only_with_an_enabled_chain_layer(
     assert model._qkv_chain_rows is (m.qkv_chain.chain_supported if want else None)
 
 
+def test_a_shuffled_input_layer_binds_the_capture_rows_with_the_split_tier(m):
+    """A layer whose input is written preshuffled makes a capture of the split
+    tier's shuffled-only rows (129-512) run the eager forward too."""
+    model = _m3_model(m, rows="stale")
+    model.start_layer, model.end_layer = 0, 1
+    attn = SimpleNamespace(qkv_chain=True, qkv_chain_shuffled_input=True)
+    model.layers = [SimpleNamespace(self_attn=attn)]
+    m.model.MiniMaxM3Model.post_load(model)
+    assert model._qkv_chain_rows is m.qkv_chain.capture_rows
+
+
+@pytest.mark.parametrize(
+    "rows, shuffled_ok, want",
+    [(64, False, True), (128, False, True), (256, True, True), (256, False, False)],
+)
+def test_capture_rows_takes_the_split_tier_only_shuffled(
+    monkeypatch, m, rows, shuffled_ok, want
+):
+    qc = m.qkv_chain
+    monkeypatch.setattr(
+        qc, "chain_supported", lambda r, shuffle=False: r <= 128 or shuffle
+    )
+    monkeypatch.setattr(qc, "shuffled_rows", lambda r: shuffled_ok)
+    assert qc.capture_rows(rows) is want
+
+
+def test_serves_falls_back_for_an_aiter_without_the_shuffle_argument(monkeypatch, m):
+    qc = m.qkv_chain
+    monkeypatch.setattr(qc, "chain_supported", lambda r: True)
+    monkeypatch.setattr(qc, "COOP_ROWS", (1, 64))
+    assert qc._serves(32, "shuffled") and not qc._serves(256, "shuffled")
+
+
 @pytest.mark.parametrize(
     "rows_fn, in_hipgraph, flag, rows_ok, want",
     [
@@ -710,7 +758,7 @@ def test_warm_with_the_shuffled_input_also_builds_each_padded_shuffled_kernel(
     monkeypatch.setattr(qc, "COOP_ROWS", (1, 64))
     monkeypatch.setattr(qc, "SPLIT_ROWS", (65, 128))
     monkeypatch.setattr(qc, "K", 64)
-    monkeypatch.setattr(qc, "chain_supported", lambda r: 1 <= r <= 128)
+    monkeypatch.setattr(qc, "chain_supported", lambda r, shuffle=False: 1 <= r <= 128)
     monkeypatch.setattr(qc, "shuffled_rows", lambda r: 17 <= r <= 64)
     monkeypatch.setattr(
         qc,
@@ -740,6 +788,57 @@ def test_warm_with_the_shuffled_input_also_builds_each_padded_shuffled_kernel(
     ]
 
 
+def test_warm_with_the_shuffled_input_builds_the_split_tier_shuffled_kernels(
+    monkeypatch, m
+):
+    """aiter#9444's split tier serves 129-512 rows on the shuffled activation
+    only (row-major stays at 1-128): warm builds a shuffled call for every
+    16-row padded count from 144 to 512 (256 included), with codes padded to
+    16 rows and scales to 32, and no row-major call above 128 rows."""
+    qc = m.qkv_chain
+    calls = []
+    monkeypatch.setattr(qc, "COOP_ROWS", (1, 64))
+    monkeypatch.setattr(qc, "SPLIT_ROWS", (65, 512))
+    monkeypatch.setattr(qc, "K", 64)
+    monkeypatch.setattr(
+        qc,
+        "chain_supported",
+        lambda r, shuffle=False: (
+            1 <= r <= 64 or 129 <= r <= 512 if shuffle else 1 <= r <= 128
+        ),
+    )
+    monkeypatch.setattr(qc, "shuffled_rows", lambda r: 17 <= r <= 64 or 129 <= r <= 512)
+    monkeypatch.setattr(
+        qc,
+        "quant_activation",
+        lambda x: (torch.zeros(x.shape[0], 64), torch.zeros(x.shape[0], 2)),
+    )
+    monkeypatch.setattr(
+        qc,
+        "qkv_chain_insert",
+        lambda *a, **k: calls.append(
+            (
+                a[4],
+                "shuffled" if k.get("shuffle") else "row",
+                a[0].shape[0],
+                a[1].shape[0],
+            )
+        ),
+    )
+    monkeypatch.setattr(torch.cuda, "synchronize", lambda *a: None)
+    monkeypatch.setattr(qc, "_warmed", set())
+    qc.warm(torch.zeros(2, 2), None, shuffled=True)
+    assert [c[0] for c in calls if c[1] == "row"] == list(range(1, 129))
+    shuffled = [c for c in calls if c[1] == "shuffled"]
+    assert [c[0] for c in shuffled] == [32, 48, 64] + list(range(144, 513, 16))
+    assert (256, "shuffled", 256, 256) in shuffled
+    assert (272, "shuffled", 272, 288) in shuffled
+    # a capture at 256 rows records the eager forward, which then takes the chain
+    monkeypatch.setattr(qc, "qkv_chain_step", lambda: True)
+    assert qc.capture_rows(256) and qc.takes_chain(256, "shuffled")
+    assert not qc.takes_chain(256)
+
+
 # ---- the preshuffled activation from the input AR (`takes_shuffled_input`) ----
 
 
@@ -747,7 +846,7 @@ def _shuffled_layer(m, monkeypatch, *, served=True, capturing=True, chain_rows=T
     layer = _layer(m)
     layer.qkv_chain_shuffled_input = served
     layer._chain_shuffled_rows = lambda rows: 17 <= rows <= 64
-    layer._takes_chain = lambda rows: chain_rows
+    layer._takes_chain = lambda rows, layout="row": chain_rows
     monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: capturing)
     return layer
 
@@ -897,13 +996,15 @@ def test_the_decoder_layer_asks_its_input_ar_for_the_shuffled_activation(
 
 @pytest.mark.parametrize(
     "takes, small, want",
-    [(True, True, True), (True, False, False), (False, True, False)],
+    [(True, True, True), (True, False, True), (False, True, False)],
 )
 def test_the_paired_tp_mega_norm_asks_for_the_shuffled_activation(
     monkeypatch, m, takes, small, want
 ):
     """After a TP MegaMoE block (`prev_tp_small_block`): the shuffled norm op
-    only on a step whose rows this norm all-reduces (`tp_small_rows`)."""
+    wherever the chain takes the shuffled input, the step all-reduced here
+    (`tp_small_rows`, the AR writes it) or not (a MegaMoE step: the norm's
+    own launch does)."""
     layer = object.__new__(m.model.MiniMaxM3DecoderLayer)
     torch.nn.Module.__init__(layer)
     got, called = {}, []

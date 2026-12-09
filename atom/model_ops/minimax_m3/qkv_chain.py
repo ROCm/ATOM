@@ -42,6 +42,7 @@ from aiter.ops.shuffle import shuffle_scale_a16w4
 from atom.model_ops.minimax_m3.sparse_attn import qkv_chain_step
 
 __all__ = [
+    "capture_rows",
     "chain_supported",
     "chain_weight_scale",
     "layer_ok",
@@ -119,10 +120,30 @@ def fused_ar_mxfp8_shuffled_served() -> bool:
     return "mxfp8_shuffled" in GROUP_QUANTS
 
 
-def takes_chain(m: int) -> bool:
+def _serves(m: int, layout: str) -> bool:
+    """aiter's chain serves ``m`` rows of this activation layout (the layout asked only when shuffled: the 129-512
+    row tiles pay only on the shuffled activation; an aiter without the argument: its one-launch rows only).
+    """
+    if layout == "row":
+        return chain_supported(m)
+    try:
+        return chain_supported(m, shuffle=True)
+    except TypeError:
+        return COOP_ROWS[0] <= m <= COOP_ROWS[1]
+
+
+def capture_rows(m: int) -> bool:
+    """A graph capture of an ``m``-row decode step records the eager forward for the chain: aiter serves ``m``
+    row-major rows, or ``m`` shuffled rows where it asks for the shuffled activation (`shuffled_rows`).
+    """
+    return _serves(m, "row") or (shuffled_rows(m) and _serves(m, "shuffled"))
+
+
+def takes_chain(m: int, layout: str = "row") -> bool:
     """This forward's ``m``-row qkv front takes the chain: the step allows it (`qkv_chain_step`, read first, so a
-    step that does not costs one flag read) and aiter serves ``m`` rows."""
-    return qkv_chain_step() and chain_supported(m)
+    step that does not costs one flag read) and aiter serves ``m`` rows of the ``layout`` activation.
+    """
+    return qkv_chain_step() and _serves(m, layout)
 
 
 def quant_activation(x2: torch.Tensor):
@@ -170,7 +191,7 @@ def warm(
         runs += [
             (m, "shuffled")
             for m in range(16, SPLIT_ROWS[1] + 1, 16)
-            if chain_supported(m)
+            if _serves(m, "shuffled")
             and any(shuffled_rows(r) for r in range(m - 15, m + 1))
         ]
     for m, layout in runs:
