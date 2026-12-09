@@ -5,8 +5,9 @@
 table's values and, when quantized, its block scales) and returns them as
 page-locked tensors -- copied into `hipHostMalloc` memory of exactly their
 size. Whole tables every DP-attention rank of the node holds are copied once
-into memory those ranks share (`_shared_copy`), page-locked in one call
-(`_PageRuns`).
+a node (`_shared_copy`): into one `hipHostMalloc` buffer the node's first
+rank fills and the others attach through ROCr IPC, else into memfd segments
+those ranks share, page-locked in one call (`_PageRuns`).
 
 A kernel reads a shard from one device address (`shard_device_address`), so
 a shard is always one allocation or one registration: HIP maps each
@@ -206,7 +207,11 @@ def shard_device_address(shard: torch.Tensor) -> int:
     """The device's address of a page-locked shard tensor (`pin_rows`), for
     a kernel that dereferences it from a table of addresses: its storage
     starts at its page-locked region's base. Raises where the shard is not
-    within one registration, which no single device address reaches."""
+    within one registration, which no single device address reaches. A
+    device tensor (a table another rank shares, `_shared_ipc`) is its own
+    address."""
+    if shard.is_cuda:
+        return shard.data_ptr()
     lo = shard.data_ptr()
     hi = lo + shard.numel() * shard.element_size()
     run = _PAGE_RUNS.containing(lo)
@@ -323,15 +328,27 @@ def _device_lock():
     return _device_lock_for(torch.cuda.current_device())
 
 
-@functools.cache
-def _device_lock_for(device: int):
-    # The ROCr HIP already runs on, never a second copy by name: one not
-    # initialized lists no agents (a wheel bundling its own ROCr)
+def _loaded_rocr():
+    """The ROCr HIP already runs on, or None: never a second copy by name,
+    which, not initialized, lists no agents (a wheel bundling its own ROCr)."""
     mapped = _mapped_libraries("libhsa-runtime64.so")
     try:
-        hsa = ctypes.CDLL(mapped[0]) if mapped else None
+        return ctypes.CDLL(mapped[0]) if mapped else None
     except OSError:
-        hsa = None
+        return None
+
+
+def _this_gpu_agent(hsa):
+    """ROCr's agent of this process's GPU, or None."""
+    props = torch.cuda.get_device_properties(torch.cuda.current_device())
+    return _hsa_gpu_agent(
+        hsa, props.pci_domain_id, props.pci_bus_id, props.pci_device_id
+    )
+
+
+@functools.cache
+def _device_lock_for(device: int):
+    hsa = _loaded_rocr()
     if hsa is None:
         logger.info("engram: no ROCr loaded; registering through HIP")
         return None
@@ -748,9 +765,9 @@ class SharedTablesError(RuntimeError):
 class NodeShare:
     """The ranks that hold the same whole tables (DP attention: one-GPU TP
     groups), on one node or several: `group` their gloo group, `rank` this
-    rank's place in it. Each node's ranks page-lock one copy of a table, each
-    rank filling its own segment of it (`_shared_copy`); a failure on any rank
-    is raised on every one (`SharedTablesError`)."""
+    rank's place in it. Each node's ranks hold one copy of a table
+    (`_shared_copy`); a failure on any rank to hold it is raised on every one
+    (`SharedTablesError`)."""
 
     group: object
     rank: int
@@ -930,17 +947,154 @@ def _one_domain_a_node(domains: list) -> None:
         )
 
 
+# ROCr's IPC handle of a block (hsa_ext_amd.h, hsa_amd_ipc_memory_t)
+class _HsaIpcHandle(ctypes.Structure):
+    _fields_ = [("handle", ctypes.c_uint32 * 8)]
+
+
+def _ipc_export(ptr: int, nbytes: int) -> bytes | None:
+    """ROCr's IPC handle of the `hipHostMalloc` block at `ptr`, as bytes for
+    the node's other ranks; None where ROCr refuses: a block of the
+    process's own pages (userptr) -- a runner started without
+    `process_env.gpu_worker_env` -- which only a GTT buffer is not."""
+    hsa = _loaded_rocr()
+    if hsa is None:
+        return None
+    create = hsa.hsa_amd_ipc_memory_create
+    create.argtypes = [
+        ctypes.c_void_p,
+        ctypes.c_size_t,
+        ctypes.POINTER(_HsaIpcHandle),
+    ]
+    handle = _HsaIpcHandle()
+    if create(ptr, nbytes, ctypes.byref(handle)) != 0:
+        return None
+    return bytes(handle)
+
+
+def _ipc_attach(handle: bytes, nbytes: int) -> int | None:
+    """The device address, for this process's GPU alone, of the block
+    another rank exported (`_ipc_export`); None if refused."""
+    hsa = _loaded_rocr()
+    agent = None if hsa is None else _this_gpu_agent(hsa)
+    if agent is None:
+        return None
+    attach = hsa.hsa_amd_ipc_memory_attach
+    attach.argtypes = [
+        ctypes.POINTER(_HsaIpcHandle),
+        ctypes.c_size_t,
+        ctypes.c_uint32,
+        ctypes.POINTER(_HsaAgent),
+        ctypes.POINTER(ctypes.c_void_p),
+    ]
+    out = ctypes.c_void_p()
+    shared = _HsaIpcHandle.from_buffer_copy(handle)
+    agents = (_HsaAgent * 1)(agent)
+    if attach(ctypes.byref(shared), nbytes, 1, agents, ctypes.byref(out)) != 0:
+        return None
+    return out.value or None
+
+
+def _ipc_detach(ptr: int) -> None:
+    """Undo `_ipc_attach`, once the kernels launched on the block finished."""
+    if torch.cuda.is_initialized():
+        torch.cuda.synchronize()
+    detach = _loaded_rocr().hsa_amd_ipc_memory_detach
+    detach.argtypes = [ctypes.c_void_p]
+    status = detach(ptr)
+    if status != 0:
+        logger.warning("engram: detaching the shared tables failed (%#x)", status)
+
+
+class _DeviceBlock:
+    """`nbytes` bytes at device address `lease.ptr + offset`, for
+    `torch.as_tensor` (`__cuda_array_interface__`): the tensor holds this
+    object, and so `lease`, until its storage goes."""
+
+    def __init__(self, lease: _Lease, offset: int, nbytes: int):
+        self.lease = lease
+        self.__cuda_array_interface__ = {
+            "shape": (nbytes,),
+            "typestr": "|u1",
+            "data": (lease.ptr + offset, False),
+            "strides": None,
+            "version": 3,
+        }
+
+
+def _device_bytes(lease: _Lease, offset: int, nbytes: int) -> torch.Tensor:
+    device = torch.device("cuda", torch.cuda.current_device())
+    return torch.as_tensor(_DeviceBlock(lease, offset, nbytes), device=device)
+
+
+def _not_shared(why: str) -> None:
+    logger.warning(
+        "engram: the node's DP tables are not shared through ROCr IPC (%s): "
+        "memfd segments instead, whose pages memory compaction migrates "
+        "(decode stalls while it runs)",
+        why,
+    )
+
+
+def _shared_ipc(share: NodeShare, sources, offsets, total, owner, owners):
+    """`_shared_copy` in one buffer a node, or None, on every rank alike,
+    where it cannot be: its first rank (`owner`; `owners` every node's)
+    allocates it -- `hipHostMalloc`, a GTT buffer under
+    `process_env.gpu_worker_env`, whose pages nothing migrates -- and
+    exports it through ROCr; the node's other ranks attach it on their own
+    GPU and hold the tables as device tensors (the kernels read them by
+    address alone), while the owner fills it. None where a node's first
+    rank exports nothing, or a rank cannot fill or attach the buffer."""
+    allocator = ptr = handle = None
+    if share.rank == owner:
+        allocator = _host_allocator()
+        ptr = None if allocator is None else allocator.alloc(total)
+        if ptr is not None:
+            handle = _attempt(
+                "exporting the shared tables", lambda: _ipc_export(ptr, total)
+            )
+    handles = share.all_gather(handle)
+    if any(handles[r] is None for r in owners):
+        if ptr is not None:
+            allocator.free(ptr)
+        _not_shared("a node's first rank exported none")
+        return None
+    if share.rank == owner:
+        lease, view = _Lease(ptr, total, allocator.free), _owning_bytes
+        ok = _attempt(
+            "filling the shared tables",
+            lambda: _fill_segment(sources, offsets, ptr, 0, total),
+        )
+    else:
+        dev = _attempt(
+            "attaching the shared tables", lambda: _ipc_attach(handles[owner], total)
+        )
+        lease = None if dev is None else _Lease(dev, total, _ipc_detach)
+        view, ok = _device_bytes, dev is not None
+    if not share.agree(bool(ok)):
+        if lease is not None:
+            lease.release()
+        _not_shared("a rank could not fill or attach it")
+        return None
+    logger.info(
+        "engram: the node's DP tables shared through ROCr IPC, %.2f GiB", total / 2**30
+    )
+    return tuple(
+        view(lease, off, src.numel() * src.element_size())
+        .view(src.dtype)
+        .view(src.shape)
+        for src, off in zip(sources, offsets, strict=True)
+    )
+
+
 def _shared_copy(share: NodeShare, sources):
     """`sources` copied once a node (a `_proc_domain`'s ranks of `share`),
-    each at a page boundary of one layout cut into a segment a rank of the
-    node: each rank fills its own memfd, and maps
-    every rank's back to back into one contiguous range, which it page-locks
-    in one call (one device range). A memfd a rank: the ranks' copies
-    into one memfd fault its pages in against each other. Every step is
-    collective, and a failure on any rank is raised on every rank
-    (`SharedTablesError`): each local step votes at the next agreement
-    (`_attempt`), and what this rank holds is released on any way out until
-    a lease owns it."""
+    each at a page boundary of one layout: in one buffer the node's first
+    rank fills and the others attach through ROCr where every node's can
+    be shared (`_shared_ipc`), else in memfd segments (`_stitched_copy`).
+    Every step is collective: a buffer that cannot be shared sends every rank
+    to the memfd segments, and a failure there on any rank is raised on every
+    rank (`SharedTablesError`)."""
     offsets, total = [], 0
     for src in sources:
         offsets.append(total)
@@ -950,6 +1104,22 @@ def _shared_copy(share: NodeShare, sources):
     domains = share.all_gather(_proc_domain())
     _one_domain_a_node(domains)
     members = [r for r, d in enumerate(domains) if d == domains[share.rank]]
+    owners = sorted({domains.index(d) for d in domains})
+    shared = _shared_ipc(share, sources, offsets, total, members[0], owners)
+    if shared is not None:
+        return shared
+    return _stitched_copy(share, sources, offsets, total, members)
+
+
+def _stitched_copy(share: NodeShare, sources, offsets, total, members):
+    """`_shared_copy` in memfd segments, one a rank of the node (`members`):
+    each rank fills its own memfd, and maps every rank's back to back into
+    one contiguous range, which it page-locks in one call (one device
+    range). A memfd a rank: the ranks' copies into one memfd fault its pages
+    in against each other. Each local step votes at the next agreement
+    (`_attempt`), and what this rank holds is released on any way out until
+    a lease owns it. The pages are the processes' own: memory compaction
+    migrates them, and KFD evicts the GPU's queues at each move."""
     bounds = _segment_bounds(total, len(members))
     local = members.index(share.rank)
     lo, hi = bounds[local], bounds[local + 1]
