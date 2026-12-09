@@ -689,11 +689,12 @@ def test_fused_forward_graph_replay(fused_factory, monkeypatch, kind, idle):
 
 
 @torch.inference_mode()
-def test_h64_tail_plan_decode_replay(fused_factory, monkeypatch):
+@pytest.mark.parametrize("tokens", [264, 288])
+def test_h64_tail_plan_decode_replay(fused_factory, monkeypatch, tokens):
     from atom.model_ops.attentions.deepseek_v41 import fp8_attention
 
-    tokens = 264
-    case = fused_factory(max_tokens=tokens, slots=44, speculative_tokens=5)
+    slots = tokens // 6
+    case = fused_factory(max_tokens=tokens, slots=slots, speculative_tokens=5)
     cache, model = case.cache, case.model
     # Cross the 32-bit byte-offset boundary without populating unused pool rows.
     compact = cache.main_view(0)
@@ -702,7 +703,7 @@ def test_h64_tail_plan_decode_replay(fused_factory, monkeypatch):
     )
     for wide, old in zip(cache.main_view(0), compact):
         wide[: old.shape[0]].copy_(old)
-    step, _ = make_step(case, (6,) * 44, prefill=False, tentative=True)
+    step, _ = make_step(case, (6,) * slots, prefill=False, tentative=True)
     query = torch.randn(1, tokens, 64, 512, device="cuda", dtype=torch.bfloat16)
     values, scales = model._fused_output_buffers(tokens, query.device)
     positions = step.positions.clone()
@@ -744,11 +745,12 @@ def test_h64_tail_plan_decode_replay(fused_factory, monkeypatch):
             assert step.tail_plans is None
     assert not torch.equal(expected[0][-6:], expected[1][-6:])
 
+    missing = object()
     received = []
     fused = fp8_attention.fused_norm_rope_attn_rope_cast
 
     def record_plan(*args, **kwargs):
-        received.append(kwargs.get("tail_plan"))
+        received.append(kwargs.get("tail_plan", missing))
         return fused(*args, **kwargs)
 
     monkeypatch.setattr(fp8_attention, "fused_norm_rope_attn_rope_cast", record_plan)
@@ -756,8 +758,11 @@ def test_h64_tail_plan_decode_replay(fused_factory, monkeypatch):
     graph = torch.cuda.CUDAGraph()
     with torch.cuda.graph(graph):
         forward()
-        if not hasattr(fp8_attention.FusedAttentionTailPlan, "is_supported"):
+        if tokens == 288 or not hasattr(
+            fp8_attention.FusedAttentionTailPlan, "is_supported"
+        ):
             assert step.tail_plans is None
+            assert received[-1] is missing
         else:
             plan = step.tail_plans[model.spec.ratio]
             attend()
