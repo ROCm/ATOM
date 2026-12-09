@@ -380,6 +380,7 @@ def project(
     resident: bool = False,
     valid=None,
     weight_cache_policy: int = _WEIGHT_CACHE_POLICY,
+    slab_cols: int = SLAB,
 ):
     """``x[rows, k] @ w[task_rows[i]:+16, k]^T`` for each task, as v8 f32 WMMA
     accumulators ``[task][16-token tile]``. ``w`` has ``w_rows`` rows of ``k``
@@ -430,11 +431,20 @@ def project(
     and the accumulators, so one build serves every row count up to it.
     ``weight_cache_policy`` (rolled, not late): the weight copies' cache
     policy (by default they stream past the caches; a caller that rereads its
-    weights keeps them)."""
+    weights keeps them).
 
-    if k % SLAB:
-        raise ValueError(f"TDM GEMV needs K divisible by {SLAB}, got {k}")
-    slabs = k // SLAB
+    ``slab_cols`` (rolled BF16, one slab a step): K columns a slab, SLAB or
+    half of it. A half slab halves every slab's LDS, tokens and weights alike, so a
+    many-row GEMV keeps twice the weight slabs in flight in the same LDS (each
+    wave's share of a slab is then one WMMA K step)."""
+
+    if slab_cols not in (SLAB, SLAB // 2):
+        raise ValueError(
+            f"TDM GEMV slabs are {SLAB} or {SLAB // 2} columns, not {slab_cols}"
+        )
+    if k % slab_cols:
+        raise ValueError(f"TDM GEMV needs K divisible by {slab_cols}, got {k}")
+    slabs = k // slab_cols
     fp8 = w_scale is not None
     if fp8 and slabs > GFX1250.wave_size:
         raise ValueError(f"FP8 TDM GEMV holds one slab's scales a lane, K={k}")
@@ -447,6 +457,10 @@ def project(
             "TDM GEMV: valid / weight_cache_policy need the rolled, not late, path"
         )
     group = 2 if paired else 1
+    if slab_cols != SLAB and (not rolled or late or paired or fp8):
+        raise ValueError(
+            "a half-slab TDM GEMV is the rolled BF16 loop, one slab a step"
+        )
     if late:
         if not (rolled and prologue is None and slabs % group == 0):
             raise ValueError(
@@ -513,6 +527,7 @@ def project(
             early_scales,
             valid,
             weight_cache_policy,
+            slab_cols,
         )
     tiles = (rows + ROWS - 1) // ROWS
     token_words = rows * ROW_STRIDE // 2
@@ -780,15 +795,16 @@ def _rolled_roles(role, s, slabs, tasks, depth, issue_tokens, issue_weight, grou
             _rolled_weight_step((role + s) & 1, s, slabs, depth, issue_weight)
 
 
-def _rolled_last_tile(accs, pend, tasks, tiles):
+def _rolled_last_tile(accs, pend, tasks, tiles, wave_steps=WAVE_STEPS):
     """The last token tile's WMMAs of the slab whose operands ``pend`` holds:
-    each task's weights a step, then the tile's activations."""
+    each task's weights a step, then the tile's activations (``wave_steps``
+    WMMA K steps each)."""
     accs = list(accs)
     for tk in range(tasks):
         acc = accs[tk * tiles + tiles - 1]
-        for st in range(WAVE_STEPS):
+        for st in range(wave_steps):
             acc = mma_bf16(
-                pend[tk * WAVE_STEPS + st], pend[tasks * WAVE_STEPS + st], acc, GFX1250
+                pend[tk * wave_steps + st], pend[tasks * wave_steps + st], acc, GFX1250
             )
         accs[tk * tiles + tiles - 1] = acc
     return accs
@@ -814,21 +830,26 @@ def _project_rolled(
     early_scales=None,
     valid=None,
     weight_cache_policy: int = _WEIGHT_CACHE_POLICY,
+    slab_cols: int = SLAB,
 ):
     """``project`` (wide) with its slab loop a runtime loop, ``group`` slabs
-    a step. Wave 0 copies
+    a step, ``slab_cols`` K columns a slab. Wave 0 copies
     every token slab and waves ``1 + 2 t`` and ``2 + 2 t`` task ``t``'s
     weight slabs of even and odd slabs, so each wave's copies in flight, and
     its waits, repeat every two slabs. A slab's last token tile multiplies
     behind the next slab's operand loads, its operands held in registers, so
     the WMMAs still overlap a barrier as in the unrolled schedule."""
-    slabs = k // SLAB
+    slabs = k // slab_cols
     fp8 = w_scale is not None
     tasks = len(task_rows)
     tiles = (rows + ROWS - 1) // ROWS
-    x_words, _ = tdm_lds_words(rows, tasks, fp8, group=group)
-    token_words = rows * ROW_STRIDE // 2
-    task_words = tdm_task_words(fp8)
+    x_words, _ = tdm_lds_words(rows, tasks, fp8, group=group, slab=slab_cols)
+    row_stride = slab_cols + ROW_STRIDE - SLAB
+    token_words = rows * row_stride // 2
+    task_words = tdm_task_words(fp8, slab_cols)
+    # A wave's columns of a slab, and their WMMA K steps.
+    wave_columns = slab_cols // WAVES
+    wave_steps = wave_columns // K_PER_MMA
     stages = depth + group
     scales = lds + x_words + stages * tasks * task_words
     tdm_timeline.stamp(tdm_timeline.GEMV_START)
@@ -860,7 +881,7 @@ def _project_rolled(
 
     def issue_tokens(slab):
         load_rows(
-            x + fx.Int64(slab) * fx.Int64(SLAB * 2),
+            x + fx.Int64(slab) * fx.Int64(slab_cols * 2),
             x_stride,
             lds + (slab % (2 * group)) * token_words,
             rows if valid is None else valid,
@@ -868,6 +889,8 @@ def _project_rolled(
             _CLUSTER_MASK,
             cache_policy=x_cache_policy,
             whole=True,
+            width=slab_cols,
+            slab=slab_cols,
         )
 
     def issue_weight(slab):
@@ -892,7 +915,7 @@ def _project_rolled(
             load_rows(
                 w
                 + fx.Int64(task_row) * fx.Int64(k * 2)
-                + fx.Int64(slab) * fx.Int64(SLAB * 2),
+                + fx.Int64(slab) * fx.Int64(slab_cols * 2),
                 k,
                 destination,
                 fx.Int32(w_rows) - task_row,
@@ -900,6 +923,8 @@ def _project_rolled(
                 cache_policy=weight_cache_policy,
                 whole=True,
                 uniform=True,
+                width=slab_cols,
+                slab=slab_cols,
             )
 
     def first_tokens():
@@ -927,7 +952,7 @@ def _project_rolled(
     # Zeros before slab 0: their WMMAs leave the accumulators +0.
     pend = [
         fx.Vector.filled(OPERAND_ELEMENTS, 0.0, fx.BFloat16)
-        for _ in range((tasks + 1) * WAVE_STEPS)
+        for _ in range((tasks + 1) * wave_steps)
     ]
 
     def operands(slab):
@@ -949,6 +974,8 @@ def _project_rolled(
                     lane % ROWS,
                     wave,
                     lane,
+                    row_stride,
+                    wave_columns,
                 )
             )
             for tk in range(tasks)
@@ -960,6 +987,8 @@ def _project_rolled(
                 tl * ROWS + fx.min(lane % ROWS, min(ROWS, rows - tl * ROWS) - 1),
                 wave,
                 lane,
+                row_stride,
+                wave_columns,
             )
             for tl in range(tiles)
         ]
@@ -969,7 +998,7 @@ def _project_rolled(
         for tl in range_constexpr(count):
             for tk in range_constexpr(tasks):
                 acc = accs[tk * tiles + tl]
-                for st in range_constexpr(WAVE_STEPS):
+                for st in range_constexpr(wave_steps):
                     acc = mma_bf16(weights[tk][st], activations[tl][st], acc, GFX1250)
                 accs[tk * tiles + tl] = acc
         return accs
@@ -990,14 +1019,14 @@ def _project_rolled(
         tdm_timeline.slab(s, tdm_timeline.B)
         # the step's operand loads ahead of the last step's held WMMAs
         loaded = [operands(s * group + g) for g in range(group)]
-        updated = _rolled_last_tile(accs, pend, tasks, tiles)
+        updated = _rolled_last_tile(accs, pend, tasks, tiles, wave_steps)
         for g in range_constexpr(group):
             slab_weights, activations = loaded[g]
             updated = multiply(
                 updated, slab_weights, activations, tiles - (g == group - 1)
             )
         pend = [
-            slab_weights[tk][st] for tk in range(tasks) for st in range(WAVE_STEPS)
+            slab_weights[tk][st] for tk in range(tasks) for st in range(wave_steps)
         ] + list(activations[tiles - 1])
         accs = updated
     if const_expr(slabs % group):
@@ -1011,15 +1040,15 @@ def _project_rolled(
         tdm_timeline.slab(fx.Int32(s), tdm_timeline.B)
         slab_weights, activations = operands(slabs - 1)
         accs = multiply(
-            _rolled_last_tile(accs, pend, tasks, tiles),
+            _rolled_last_tile(accs, pend, tasks, tiles, wave_steps),
             slab_weights,
             activations,
             tiles - 1,
         )
         pend = [
-            slab_weights[tk][st] for tk in range(tasks) for st in range(WAVE_STEPS)
+            slab_weights[tk][st] for tk in range(tasks) for st in range(wave_steps)
         ] + list(activations[tiles - 1])
-    accs = _rolled_last_tile(accs, pend, tasks, tiles)
+    accs = _rolled_last_tile(accs, pend, tasks, tiles, wave_steps)
     tdm_timeline.slab(fx.Int32(slabs - 1), tdm_timeline.C)
     tdm_timeline.stamp(tdm_timeline.PROJECT_DONE)
     return [[accs[tk * tiles + tl] for tl in range(tiles)] for tk in range(tasks)]
