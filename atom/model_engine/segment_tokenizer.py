@@ -29,8 +29,10 @@ Locking: one lock guards the LRU, the prefix index and the counters; hashing,
 splitting, encoding, comparing and assembling ids all run outside it.
 """
 
+import array
 import hashlib
 import logging
+import os
 import sys
 import threading
 import time
@@ -48,10 +50,10 @@ logger = logging.getLogger("atom")
 _VERIFY_FIRST = 4
 # Prompts shorter than this (characters) are encoded whole: splitting, hashing
 # and joining cost more than they save there.
-_MIN_CACHED_CHARS = 100_000
+_MIN_CACHED_CHARS = int(os.environ.get("ATOM_SEGTOK_MIN_CHARS", "100000"))
 # Leading characters that bucket a conversation's stored prompt: long enough
 # to take in its first messages; a full comparison settles each candidate.
-_PREFIX_KEY_CHARS = 16_384
+_PREFIX_KEY_CHARS = int(os.environ.get("ATOM_SEGTOK_PREFIX_KEY_CHARS", "16384"))
 # Stored prompts per bucket. Agentic conversations share a long system prompt
 # and tool list, so a bucket holds every concurrent conversation of a
 # deployment. A lookup compares the prompt with every entry in its bucket, so
@@ -163,7 +165,7 @@ class SegmentTokenizer:
     def encode(self, prompt: str) -> list[int]:
         return self._checked_encode(prompt)
 
-    def encode_with_prefix(self, prompt, block_size, seed=-1):
+    def encode_with_prefix(self, prompt, block_size, seed=-1, as_array: bool = False):
         """Encode, and extend the prompt block-hash chain kept with the same
         stored prefix.
 
@@ -174,11 +176,13 @@ class SegmentTokenizer:
         if not self._prefix_ok:
             # No stored prefix is ever found or kept, so the chain would be
             # rebuilt in full every request: let the caller hash as before.
-            return PrefixEncoding(self._checked_encode(prompt), None)
-        return self._checked_encode(prompt, (block_size, seed))
+            return PrefixEncoding(self._checked_encode(prompt, as_array=as_array), None)
+        return self._checked_encode(prompt, (block_size, seed), as_array=as_array)
 
-    def _checked_encode(self, prompt, hash_spec=None):
+    def _checked_encode(self, prompt, hash_spec=None, as_array: bool = False):
         def plain(ids):
+            if as_array and not isinstance(ids, array.array):
+                ids = array.array("i", ids)
             return ids if hash_spec is None else PrefixEncoding(ids, None)
 
         if not self.enabled or len(prompt) < _MIN_CACHED_CHARS:
@@ -188,15 +192,16 @@ class SegmentTokenizer:
         with self._lock:
             verify = self._verified < _VERIFY_FIRST
         result = (
-            self._encode_cached(prompt)
+            self._encode_cached(prompt, as_array=as_array)
             if hash_spec is None
-            else self._encode_cached(prompt, hash_spec)
+            else self._encode_cached(prompt, hash_spec, as_array=as_array)
         )
         ids = result if hash_spec is None else result.token_ids
         if verify:
             ref = self._tokenizer.encode(prompt)
+            ids_cmp = ids.tolist() if isinstance(ids, array.array) else ids
             with self._lock:
-                if ids != ref:
+                if ids_cmp != ref:
                     if self.enabled:
                         logger.warning(
                             "segment tokenizer: result differs from the plain "
@@ -218,7 +223,7 @@ class SegmentTokenizer:
 
     # -- the two levels ----------------------------------------------------
 
-    def _encode_cached(self, prompt: str, hash_spec=None):
+    def _encode_cached(self, prompt: str, hash_spec=None, as_array: bool = False):
         t0 = time.perf_counter()
         split = self._split
         base, k = self._find_prefix(prompt)
@@ -280,7 +285,11 @@ class SegmentTokenizer:
             n_ids += len(ids)
         chunks.append(split.tail)
         body = np.concatenate(chunks)
-        out = body.tolist()
+        if as_array:
+            out = array.array("i")
+            out.frombytes(np.ascontiguousarray(body, dtype=np.int32).tobytes())
+        else:
+            out = body.tolist()
 
         block_hashes = None
         if hash_spec is not None:

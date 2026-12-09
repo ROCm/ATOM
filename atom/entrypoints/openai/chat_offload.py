@@ -34,6 +34,13 @@ import array
 import asyncio
 import json
 import logging
+import os
+
+_FAST_OFFLOAD = os.environ.get("ATOM_CHAT_OFFLOAD_FAST", "0") == "1"
+try:
+    import orjson as _orjson
+except ImportError:
+    _orjson = None
 from collections.abc import Callable
 from typing import Any, NamedTuple
 
@@ -95,6 +102,7 @@ def prepare_chat(
     custom_encoder: Any,
     settings: ChatPrepareSettings,
     encode: Callable[[str], Any] | None = None,
+    encode_with_prefix: Callable[..., Any] | None = None,
 ) -> PreparedChat | None:
     """What `/v1/chat/completions` does with ``body`` before the engine request.
 
@@ -102,8 +110,15 @@ def prepare_chat(
     None for a request the handler must see itself: one it would reject (the
     error response is the handler's), multimodal, pre-tokenized, or n > 1.
     """
+    block_hashes = None
+    block_size = settings.prefix_hash_block_size
     try:
-        request = ChatCompletionRequest.model_validate(json.loads(body))
+        parsed = (
+            _orjson.loads(body)
+            if (_FAST_OFFLOAD and _orjson is not None)
+            else json.loads(body)
+        )
+        request = ChatCompletionRequest.model_validate(parsed)
         if request.n is not None and request.n != 1:
             return None
         request.tools = normalize_chat_tools(request.tools)
@@ -127,12 +142,21 @@ def prepare_chat(
         )
         # `encode`: the worker's `SegmentTokenizer.encode` (the same ids as
         # `tokenizer.encode`, reusing the session's earlier turns), if any.
-        prompt_ids = array.array("i", (encode or tokenizer.encode)(prompt))
+        if _FAST_OFFLOAD and encode_with_prefix is not None and block_size > 0:
+            pe = encode_with_prefix(
+                prompt, block_size, TEXT_PROMPT_CACHE_SEED, as_array=True
+            )
+            prompt_ids = (
+                pe.token_ids
+                if isinstance(pe.token_ids, array.array)
+                else array.array("i", pe.token_ids)
+            )
+            block_hashes = pe.block_hashes
+        else:
+            prompt_ids = array.array("i", (encode or tokenizer.encode)(prompt))
     except Exception:  # noqa: BLE001  # the in-process path answers it
         return None
-    block_hashes = None
-    block_size = settings.prefix_hash_block_size
-    if block_size > 0:
+    if block_size > 0 and block_hashes is None:
         num_tokens = len(prompt_ids)
         packed = array.array(
             "Q",
@@ -203,6 +227,9 @@ def prepare_chat_in_worker(body: bytes) -> PreparedChat | None:
         custom_encoder,
         settings,
         encode=seg.encode if seg is not None else None,
+        encode_with_prefix=(
+            seg.encode_with_prefix if (_FAST_OFFLOAD and seg is not None) else None
+        ),
     )
 
 
