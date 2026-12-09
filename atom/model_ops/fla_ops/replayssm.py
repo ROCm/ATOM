@@ -2411,9 +2411,11 @@ def replayssm_kda_fused_update(
     slot is negative is skipped whole. Returns the ``[T, HV, K]`` output,
     written into ``o`` when given.
 
-    ``lean`` runs the same arithmetic in at most 256 VGPRs (``LEAN``), so
-    two programs fit a CU and up to twice the CU count finish in one round.
-    Outputs and buffers are bit-identical either way.
+    ``lean`` runs the same arithmetic in at most 256 VGPRs (``LEAN``) while the
+    record cache is at most T_MAX + 32 (the default 16 is), so two programs
+    fit a CU and up to twice the CU count finish in one round; a longer cache
+    spills to scratch (still correct, slower). Outputs and buffers are
+    bit-identical either way.
     """
     T_tot = mixed_qkv.shape[0]
     _, HV, V, K = ckpt.shape
