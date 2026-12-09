@@ -10,8 +10,8 @@ top-level transfer config when it has none -- under keys prefixed
 sides agree on the chunk size and on the server they address. No environment
 variable is read.
 
-Also what the server holds: the layouts this connector moves (dense and M3
-complete PAGEs; ``UMBP_LAYOUTS``) and the key namespace, the store-agnostic one
+Also what the server holds: the layouts this connector moves (dense, M3
+complete PAGEs and V4.1 replay PAGEs; ``UMBP_LAYOUTS``) and the key namespace, the store-agnostic one
 of :mod:`atom.kv_transfer.offload.kv_store.keys` under UMBP's own prefix, so
 no key of this connector is ever a Mooncake Store key.
 """
@@ -35,8 +35,11 @@ _MIB = 1 << 20
 NAMESPACE_PREFIX = "atomumbp1-"
 
 UMBP_LAYOUTS = StoreLayouts(
-    ("dense", "m3"),
-    refusal="the UMBP offload moves only the dense KV layout or M3 PAGE layout",
+    ("dense", "m3", "dsv41"),
+    refusal=(
+        "the UMBP offload moves only the dense KV layout, M3 PAGE layout or "
+        "V4.1's replay PAGEs"
+    ),
 )
 
 
@@ -113,14 +116,22 @@ def parse_umbp_store_config(
             )
         values[name] = value
 
-    address = values.get("address")
+    # `umbp_pool` with share_ratio=0 names the server by its plain `address`,
+    # as in the pool mode; naming it both ways is a conflict, not a choice.
+    if "address" in values and "address" in extra:
+        raise ValueError(
+            f"the UMBP offload got both {KEY_PREFIX}address and address; "
+            "set one of them"
+        )
+    address_key = f"{KEY_PREFIX}address" if "address" in values else "address"
+    address = values.get("address", extra.get("address"))
     if address is None:
         raise ValueError(
-            f"the UMBP offload needs {KEY_PREFIX}address: the standalone "
-            "server's address, e.g. unix:///tmp/umbp/server.sock"
+            f"the UMBP offload needs {KEY_PREFIX}address (or address): the "
+            "standalone server's address, e.g. unix:///tmp/umbp/server.sock"
         )
     return UMBPStoreOffloadConfig(
-        address=offcfg._strict_text(f"{KEY_PREFIX}address", address),
+        address=offcfg._strict_text(address_key, address),
         startup_timeout_ms=offcfg._strict_integer(
             f"{KEY_PREFIX}startup_timeout_ms",
             values.get("startup_timeout_ms", 10000),
@@ -146,10 +157,13 @@ def parse_umbp_store_config(
 
 
 def check_engine_compatibility(cfg: UMBPStoreOffloadConfig, config: Any) -> None:
-    """Accept dense and M3 PAGE bytes; refuse stateful layouts, DCP and a TP
-    group over several nodes.
+    """Accept dense, M3 PAGE and V4.1 replay PAGE bytes; refuse stateful
+    layouts, DCP and a TP group over several nodes.
 
-    M3 uses complete PAGE regions, including its NSA index cache. Stateful
+    M3 uses complete PAGE regions, including its NSA index cache. V4.1's PAGE
+    regions are stored the same way and its request state is rebuilt by replay;
+    that V4.1 here needs bounded replay is the model's own runtime gate
+    (`deepseek_v41.config.validate_runtime_config`). Other stateful
     layouts require a separate state tier, while a DCP rank's pages cover a
     virtual block that the chunk keys do not name. One server serves one
     node: with TP over several nodes each node's ranks would put to their own
@@ -157,7 +171,7 @@ def check_engine_compatibility(cfg: UMBPStoreOffloadConfig, config: Any) -> None
     every lookup would miss.
 
     Raises:
-        ValueError: The model uses neither dense nor M3 PAGE layout, DCP > 1,
+        ValueError: The model is not dense, M3 or V4.1, DCP > 1,
             TP spans nodes, or the chunk is not a whole number of KV blocks.
     """
     UMBP_LAYOUTS.require(offcfg.select_offload_layout(config))

@@ -81,7 +81,7 @@ class TransferSlotPool(_store_pool.TransferSlotPool):
 
 
 class UMBPStoreOffloadConnector(KVStoreOffloadConnector):
-    """Dense or M3 PAGE offload worker backed by a UMBP standalone server."""
+    """Dense, M3 PAGE or V4.1 replay PAGE offload worker backed by a UMBP standalone server."""
 
     LABEL = "UMBP offload"
     POOL_CLASS = TransferSlotPool
@@ -107,8 +107,8 @@ class UMBPStoreOffloadConnector(KVStoreOffloadConnector):
     def _build_codec(
         self, kv_caches: Any, transfer_tensors: Any, num_blocks: int | None
     ) -> Any:
-        # The dense codec reads kv_caches; the M3 codec the PAGE region map,
-        # which is where the NSA index cache is published.
+        # The dense codec reads kv_caches; the M3 and V4.1 codecs the PAGE
+        # region map, which is where M3's NSA index cache is published.
         return UMBP_LAYOUTS.build_codec(
             self._config,
             kv_caches,

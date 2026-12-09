@@ -9,19 +9,23 @@ This page is the model-independent how-to. Model walkthroughs:
 
 - [MiniMax-M3-UMBP.md](MiniMax-M3-UMBP.md): MiniMax-M3, aggregated TP4
 
-PD is not supported: a `multi` connector with a P/D connector beside
-`umbp_store` is refused at startup.
+PD is not supported: a `multi` connector with a P/D connector beside the
+offload tier (`umbp_pool` at `share_ratio` 0, or `umbp_store`) is refused at
+startup.
 
 Design notes are in
 [`atom/kv_transfer/offload/README.md`](../atom/kv_transfer/offload/README.md#mori-umbp-offload-umbp_store).
 
-`umbp_store` is not `umbp_pool`. `umbp_store` is a KV offload tier: each
-worker puts and gets chunks of its own KV through `mori.umbp.UMBPClient`,
-and the HBM KV pool stays ATOM's. `umbp_pool` (`atom/kv_transfer/pool/umbp/`)
-hands the paged KV pool itself to UMBP (`mori_umbp_l1.L1Client` adopts it), so
-DP ranks share cached prefixes in HBM; see the KV pool backend section of
-`docs/environment_variables.md`. Use `umbp_store` to extend the prefix cache
-into host memory, `umbp_pool` to share HBM prefixes across DP ranks.
+One connector covers both UMBP uses, chosen by `share_ratio` of `umbp_pool`
+(`atom/kv_transfer/pool/umbp/`). At `share_ratio` 0 no HBM is handed to UMBP and
+the connector is this KV offload tier: each worker puts and gets chunks of its
+own KV through `mori.umbp.UMBPClient`, and the HBM KV pool stays ATOM's. Above 0
+(default 1) UMBP adopts that share of the paged KV pool itself
+(`mori_umbp_l1.L1Client`), so DP ranks share cached prefixes in HBM; see the KV
+pool backend section of `docs/environment_variables.md`. `umbp_store` is the
+same offload tier under its own name and `umbp_store.*` settings, and keeps
+working. Use `share_ratio` 0 to extend the prefix cache into host memory, a
+share above 0 to share HBM prefixes across DP ranks.
 
 ## How it works
 
@@ -51,8 +55,11 @@ ATOM server (TP N)
 - Objects are immutable. Putting a key that exists is a no-op that keeps the
   old bytes, which is why keys carry the content hash.
 
-Supported layouts: dense KV and MiniMax-M3/M3.1 PAGE (K, V, scales and the NSA
-index cache). Stateful layouts and DCP > 1 are refused at startup.
+Supported layouts: dense KV, MiniMax-M3/M3.1 PAGE (K, V, scales and the NSA
+index cache) and DeepSeek-V4.1 replay PAGEs (PAGE bytes only; the request state
+a hit does not carry is rebuilt by replay, so V4.1 needs encoder SWA bounded
+replay, which is on by default). Other stateful layouts and DCP > 1 are refused
+at startup.
 
 Copies between the KV cache and the staging pool are staged on the forward's
 stream, as `mooncake_store`'s are; no side copy stream waits on the device for
@@ -158,12 +165,21 @@ starts from an empty pool.
 ## 3. Point ATOM at it
 
 ```bash
-  --kv-transfer-config '{"kv_connector":"umbp_store","kv_role":"offload",
-    "kv_connector_extra_config":{"umbp_store.address":"unix:///tmp/umbp/server.sock"}}'
+  --kv-transfer-config '{"kv_connector":"umbp_pool","kv_role":"offload",
+    "kv_connector_extra_config":{"address":"unix:///tmp/umbp/server.sock",
+    "share_ratio":0}}'
 ```
 
+`share_ratio` 0 selects the offload tier. The tier's own settings keep the
+`umbp_store.` prefix (table below); `address` is the one setting both modes
+share, and `umbp_store.address` is read too (both set is refused). `namespace`, `group`, `fetch`,
+`placement` and `session_migrate_margin` belong to the shared pool and are
+refused at `share_ratio` 0; the `umbp_store.*` keys are refused above 0.
+`"kv_connector":"umbp_store"` selects the same tier without `share_ratio`.
+
 Offload only, on an aggregated instance: a `multi` connector with a P/D
-connector beside `umbp_store` is refused at startup.
+connector beside the offload tier is refused at startup, and so is a second
+offload tier in the `multi`.
 
 Keep the HBM prefix cache on (`--enable-prefix-caching`); UMBP sits behind it.
 No `PYTHONHASHSEED` is needed: the object keys are blake2b chain hashes of the
@@ -171,7 +187,7 @@ prompt's tokens, and the HBM prefix cache hashes with xxhash.
 
 | Key | Default | Meaning |
 |-----|:-------:|---------|
-| `umbp_store.address` | required | The server's address, e.g. `unix:///tmp/umbp/server.sock`. |
+| `umbp_store.address` | required | The server's address, e.g. `unix:///tmp/umbp/server.sock`. Plain `address` is read too. |
 | `umbp_store.startup_timeout_ms` | 10000 | How long a client waits for the server when it connects, and how long a worker's startup probe asks again while the server answers its put with False. |
 | `umbp_store.lookup_timeout_ms` | 1000 | Deadline of one lookup RPC. Past it every key counts as absent, the request prefills, and the scheduler stops asking the server for a while (at least 10 s). Must be > 0: lookups run on the scheduler thread. |
 | `umbp_store.chunk_tokens` | 256 | Tokens per object; a multiple of the KV block size. Also the routing granularity. |

@@ -514,16 +514,18 @@ What a server's Sessions did with each is in `GetServerInfo`'s
 No variables. The paged KV pool is the engine's own unless a KV connector
 provides it (`KVConnectorBase.kv_pool_memory`,
 `KVConnectorSchedulerBase.make_block_pool`). The `umbp_pool` connector hands it to
-a MORI-UMBP standalone server so DP ranks share cached prefixes (not to be
-confused with `umbp_store`, a KV offload tier that puts and gets KV chunks to a
-UMBP server and leaves the pool ATOM's); it is set up
+a MORI-UMBP standalone server so DP ranks share cached prefixes. At
+`share_ratio` 0 it hands UMBP no HBM and is the KV offload tier instead
+(`umbp_store`: it puts and gets KV chunks to a UMBP server and leaves the pool
+ATOM's; it serves dense, MiniMax-M3 and DeepSeek-V4.1 models, see
+`recipes/UMBP-KV-Offload.md`); it is set up
 through `--kv-transfer-config` like any connector, e.g.
 `{"kv_connector": "umbp_pool", "kv_connector_extra_config": {"address":
 "unix:///tmp/umbp-l1/server.sock", "share_ratio": 0.5}}`. Below a share ratio
-of 1, `placement` (`private`, `shared` or `write_through`) says where fresh
+of 1 (and above 0), `placement` (`private`, `shared` or `write_through`) says where fresh
 content goes and what moves between the private part and UMBP's. Its settings
-are documented in `atom/kv_transfer/pool/umbp/settings.py`. It serves
-DeepSeek-V4.1 under data-parallel attention (one runner per engine rank) and
+are documented in `atom/kv_transfer/pool/umbp/settings.py`. In pool
+mode it serves DeepSeek-V4.1 under data-parallel attention (one runner per engine rank) and
 needs a MORI build whose UMBP L1 client copies into held slots (`Fetch` with
 `dst_slots`); startup refuses other models and tensor-parallel attention.
 

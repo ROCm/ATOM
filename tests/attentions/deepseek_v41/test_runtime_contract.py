@@ -297,11 +297,61 @@ def test_mp_store_and_mooncake_are_the_kv_transfers_admitted():
     )
     with pytest.raises(ValueError, match="shared UMBP L1 pool without encoder SWA"):
         validate_runtime_config(runtime_config(kv_transfer_config=umbp_pool))
+    # The UMBP offload tier stores PAGEs like the Store: `umbp_store`, or
+    # `umbp_pool` with share_ratio=0, which the factory resolves to it.
+    umbp_offload = {
+        "kv_connector": "umbp_pool",
+        "kv_role": "offload",
+        "kv_connector_extra_config": {
+            "address": "unix:///unused",
+            "share_ratio": 0,
+        },
+    }
+    for transfer in (
+        umbp_offload,
+        {
+            "kv_connector": "umbp_store",
+            "kv_role": "offload",
+            "kv_connector_extra_config": {"umbp_store.address": "unix:///unused"},
+        },
+    ):
+        validate_runtime_config(
+            runtime_config(
+                kv_transfer_config=transfer,
+                enable_encoder_swa_bounded_replay=True,
+                kv_cache_block_size=256,
+            )
+        )
+        with pytest.raises(ValueError, match="UMBP offload .*bounded replay"):
+            validate_runtime_config(runtime_config(kv_transfer_config=transfer))
+    # The resolved backend decides: the same pool config with a share is the
+    # pool, so its refusal is the pool's and the offload's is not raised.
+    shared = {
+        "kv_connector": "umbp_pool",
+        "kv_connector_extra_config": {"address": "unix:///unused", "share_ratio": 0.5},
+    }
+    with pytest.raises(ValueError, match="shared UMBP L1 pool without encoder SWA"):
+        validate_runtime_config(runtime_config(kv_transfer_config=shared))
+    # An offload tier beside Mooncake P/D is not admitted for V4.1.
+    with pytest.raises(ValueError, match="KV transfer other than"):
+        validate_runtime_config(
+            runtime_config(
+                kv_transfer_config={
+                    "kv_connector": "multi",
+                    "connectors": [
+                        {"kv_connector": "mooncake", "kv_role": "kv_producer"},
+                        {**umbp_offload},
+                    ],
+                },
+                enable_encoder_swa_bounded_replay=True,
+                kv_cache_block_size=256,
+            )
+        )
     for connector in ("lmcache_offload", "moriio"):
         with pytest.raises(
             ValueError,
-            match="KV transfer other than lmcache_mp, mooncake_store, mooncake or "
-            "umbp_pool",
+            match="KV transfer other than lmcache_mp, mooncake_store, mooncake, "
+            "umbp_store or umbp_pool",
         ):
             validate_runtime_config(
                 runtime_config(kv_transfer_config={"kv_connector": connector})

@@ -139,7 +139,7 @@ Four rules carry the module:
 | `mooncake_store/client.py` | Pure zero-copy `MooncakeDistributedStore` client, result codes, per-call counters. |
 | `mooncake_store/pool.py` | `TransferSlotPool` named for the Mooncake Store. |
 | `mooncake_store/taint.py` | The Store's taint marker, placed after a put Mooncake gave up on, which every client of the Store checks before it loads. |
-| `umbp_store/config.py` | The `umbp_store.*` settings, the layouts UMBP moves (dense, M3 PAGE), the `atomumbp1-` key namespace, and the startup refusals. |
+| `umbp_store/config.py` | The `umbp_store.*` settings, the layouts UMBP moves (dense, M3 PAGE, V4.1 replay PAGE), the `atomumbp1-` key namespace, and the startup refusals. |
 | `umbp_store/client.py` | `mori.umbp.UMBPClient` against one standalone server: bool-per-key answers, one deregister for every region, per-call counters. |
 | `umbp_store/taint.py` | Which servers this process no longer loads from, after a put that raised (UMBP has no pinned object for a shared mark). |
 | `umbp_store/scheduler.py`, `umbp_store/worker.py` | `umbp_store` scheduler (lookups against the one server, which hold nothing) and worker (a call settles by its answer, the process-local mark, a startup probe that cannot remove its object). |
@@ -856,22 +856,31 @@ chunk hash chain keys, the HBM transfer slot pool, the windowed put/get loop
   that raised is kept in-process.
 - Keys use the `atomumbp1-` namespace prefix, so they never collide with
   Mooncake Store objects.
-- Dense and M3 PAGE layouts only; V4.1's replay PAGEs and other stateful
-  layouts are refused at startup.
+- Dense, M3 PAGE and V4.1 replay PAGE layouts; other stateful layouts are
+  refused at startup. V4.1's request state is rebuilt by replay, as on
+  `mooncake_store`, so it needs encoder SWA bounded replay
+  (`validate_runtime_config`); no state tier is kept.
 
-Select it with
+Select it with `{"kv_connector": "umbp_pool", "kv_role": "offload",
+"kv_connector_extra_config": {"address": "unix:///tmp/umbp/server.sock",
+"share_ratio": 0}}` (the factory resolves `umbp_pool` at `share_ratio` 0 to this
+backend, through the `resolve_backend` hook of its registration; every flag and
+class below is then `umbp_store`'s), or with
 `{"kv_connector": "umbp_store", "kv_role": "offload", "kv_connector_extra_config": {"umbp_store.address": "unix:///tmp/umbp/server.sock"}}`.
 Offload only: `validate_multi_config` refuses it beside a P/D connector.
 `ATOM_STORE_SAVE_BATCH_CHUNKS` switches its saves to the save pipeline as it
 does `mooncake_store`'s.
 
-`umbp_store` is not `umbp_pool`. `umbp_store` is a KV offload tier: each
-worker puts and gets chunks of its own KV through `mori.umbp.UMBPClient`,
-and the HBM KV pool stays ATOM's. `umbp_pool` (`atom/kv_transfer/pool/umbp/`)
-hands the paged KV pool itself to UMBP (`mori_umbp_l1.L1Client` adopts it), so
-DP ranks share cached prefixes in HBM; see the KV pool backend section of
-`docs/environment_variables.md`. Use `umbp_store` to extend the prefix cache
-into host memory, `umbp_pool` to share HBM prefixes across DP ranks.
+One connector covers both UMBP uses, chosen by `share_ratio` of `umbp_pool`
+(`atom/kv_transfer/pool/umbp/`). At `share_ratio` 0 no HBM is handed to UMBP and
+the connector is this KV offload tier: each worker puts and gets chunks of its
+own KV through `mori.umbp.UMBPClient`, and the HBM KV pool stays ATOM's. Above 0
+(default 1) UMBP adopts that share of the paged KV pool itself
+(`mori_umbp_l1.L1Client`), so DP ranks share cached prefixes in HBM; see the KV
+pool backend section of `docs/environment_variables.md`. `umbp_store` is the
+same offload tier under its own name and `umbp_store.*` settings, and keeps
+working. Use `share_ratio` 0 to extend the prefix cache into host memory, a
+share above 0 to share HBM prefixes across DP ranks.
 How to install, start and check UMBP, with the settings table, is in
 [`recipes/UMBP-KV-Offload.md`](../../../recipes/UMBP-KV-Offload.md); the
 MiniMax-M3 aggregated TP4 walkthrough is

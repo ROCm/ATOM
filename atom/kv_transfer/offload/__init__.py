@@ -27,9 +27,9 @@ Defines four backends registered by the shared KV connector factory:
   that runs outside ATOM: start ``umbp_standalone_server`` and select
   ``{"kv_connector":"umbp_store","kv_role":"offload",
   "kv_connector_extra_config":{"umbp_store.address":"unix:///..."}}``. Built,
-  like ``mooncake_store``, on the store-agnostic ``kv_store`` layer; dense
-  and MiniMax-M3/M3.1 PAGE layouts, stateful layouts and DCP greater than 1
-  refused; aggregated instances only (no P/D connector beside it), and
+  like ``mooncake_store``, on the store-agnostic ``kv_store`` layer; dense,
+  MiniMax-M3/M3.1 PAGE and V4.1 replay PAGE layouts; other stateful layouts
+  and DCP greater than 1 refused; aggregated instances only (no P/D connector beside it), and
   shared-prefix DP routing on one node only.
 """
 
@@ -137,8 +137,8 @@ def register_backends(factory) -> None:
         # `multi` (`validate_multi_config`).
         allows_pd_beside=False,
         chunk_tokens="atom.kv_transfer.offload.umbp_store.config:store_chunk_tokens",
-        # Dense ignores the region map, the M3 PAGE layout reads it (its NSA
-        # index cache included). Other layouts are refused at startup; see
+        # Dense ignores the region map; the M3 and V4.1 PAGE layouts read it
+        # (M3's NSA index cache included). Other layouts are refused at startup; see
         # `check_engine_compatibility`.
         reads_block_regions=offload_layout_reads_block_regions,
         # Dense and PAGE codecs preserve all planes.
