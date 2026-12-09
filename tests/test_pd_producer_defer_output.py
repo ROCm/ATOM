@@ -490,6 +490,25 @@ def test_held_requests_are_not_decode_load_for_the_delayer(seq_factory, protects
     assert list(batch.req_ids) == [fresh.id] and batch.total_seqs_num_prefill == 1
 
 
+def test_a_pp_inflight_mark_is_still_decode_load_for_the_delayer(seq_factory):
+    """Undeferred (PP), `mark_pp_inflight` fills the same set while the
+    pipeline is filled, but those requests are decoded once their token
+    lands: the delayer still counts them as decode load."""
+    sched = Scheduler(_config(pipeline_parallel_size=2))
+    assert not sched.is_deferred_out
+    seq = seq_factory(list(range(10, 16)), sampling_params=SamplingParams(max_tokens=4))
+    sched.add(seq)
+    batch, seqs = sched.schedule()
+    sched.mark_pp_inflight(batch)
+    sched.postprocess(list(seqs.values()), _out([(seq.id, (40,))], False), batch=batch)
+    assert list(sched.running) == [seq] and sched._inflight_token_block == {seq.id}
+    delayer = _LocalDelayer(protects=True)
+    sched.set_prefill_delayer(delayer)
+    sched.add(seq_factory(list(range(60, 66))))
+    sched.schedule()
+    assert delayer.loads and set(delayer.loads) == {1}
+
+
 def test_a_decode_beside_a_hold_is_still_decode_load(seq_factory):
     sched = _sched()
     _prefill(sched, seq_factory)  # held
