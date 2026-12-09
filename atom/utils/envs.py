@@ -415,6 +415,22 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "ATOM_DP_SESSION_AFFINITY": lambda: (
         os.getenv("ATOM_DP_SESSION_AFFINITY", "0").lower() in {"1", "true", "yes", "on"}
     ),
+    # With ATOM_DP_SESSION_AFFINITY: place a new session by the context its
+    # candidate ranks hold -- the full prompt of each in-flight request, held
+    # until the request finishes -- plus ATOM_DP_SESSION_KV_REQ_EQUIV per
+    # in-flight request, instead of by queued prefill. On a disaggregated
+    # decode instance a request's prefill is done when it arrives, so the
+    # default score is in effect the request count, blind to attention work: a
+    # rank that collects long sessions makes every DP rank wait for its
+    # attention at each MoE layer. Existing sessions stay on their owner.
+    "ATOM_DP_SESSION_KV_PLACEMENT": lambda: (
+        os.getenv("ATOM_DP_SESSION_KV_PLACEMENT", "0").lower()
+        in {"1", "true", "yes", "on"}
+    ),
+    # The context tokens one in-flight request weighs in that score.
+    "ATOM_DP_SESSION_KV_REQ_EQUIV": lambda: _nonnegative_int_env(
+        "ATOM_DP_SESSION_KV_REQ_EQUIV", 16384
+    ),
     # DP engine loop: a rank votes "unfinished" only when a scheduling pass
     # could produce a batch (`Scheduler.has_forward_work`). Finished requests
     # awaiting their KV send (`deferred_free_blocks`), tier loads and lookups

@@ -371,6 +371,9 @@ class CoreManager:
     _backlog = None
     # No session moves unless a pool-sharing connector sets a margin.
     _session_migrate_margin = None
+    # New sessions placed by queued prefill and request count, not by the
+    # context each rank holds, unless ATOM_DP_SESSION_KV_PLACEMENT is set.
+    _dp_session_kv_placement = False
     _bp_offline_batch = False
     _bp_dispatch_paused = False
     _input_send_lock = Lock()
@@ -475,6 +478,10 @@ class CoreManager:
         # is built after env/args are finalized), not a runtime-tunable knob.
         self._dp_lb_req_equiv = envs.ATOM_DP_LB_REQ_EQUIV
         self._dp_session_affinity_enabled = envs.ATOM_DP_SESSION_AFFINITY
+        # ATOM_DP_SESSION_KV_PLACEMENT: a new session goes to the rank holding
+        # the least in-flight context (plus a per-request equivalent).
+        self._dp_session_kv_placement = envs.ATOM_DP_SESSION_KV_PLACEMENT
+        self._dp_session_kv_req_equiv = envs.ATOM_DP_SESSION_KV_REQ_EQUIV
         # Session id -> rank whose local prefix cache owns the session. Owners
         # are immutable for the lifetime of the process: moving one turn to a
         # light rank discards the dominant optimization in agentic workloads,
@@ -536,6 +543,12 @@ class CoreManager:
         # seq_id -> (dp_rank, req_cost, tok_cost) so release subtracts exactly
         # what dispatch added, and only for ranks that were actually charged.
         self._seq_load = {}
+        # Under ATOM_DP_SESSION_KV_PLACEMENT: the full prompt of each rank's
+        # in-flight requests, held until they finish (not released at prefill
+        # completion, as _rank_tokens is): the context whose attention every
+        # step pays. seq_id -> (dp_rank, tokens).
+        self._rank_context = [0] * self.global_engine_count
+        self._seq_context: dict = {}
         self._lb_lock = Lock()
         # --- Backpressure (lazy) DP dispatch --------------------------------
         # ATOM_DP_DISPATCH_DEPTH > 0 holds load-balanced seqs in _bp_pending and
@@ -1793,15 +1806,23 @@ class CoreManager:
         Existing sessions never call this function: locality wins once an
         owner has cache state.  Before that first placement there is no cache
         to preserve, so use estimated outstanding prefill debt plus the
-        configured token-equivalent decode pressure.  Rendezvous hashing is
-        only the deterministic tie-breaker; it must not override real load.
+        configured token-equivalent decode pressure -- or, under
+        ATOM_DP_SESSION_KV_PLACEMENT, the context of the rank's in-flight
+        requests plus ATOM_DP_SESSION_KV_REQ_EQUIV per request.  Rendezvous
+        hashing is only the deterministic tie-breaker; it must not override
+        real load.
         """
         session_key = str(session_id).encode("utf-8")
         best_rank = 0
         best_load = None
         best_hash = -1
         for rank in range(self._routable_engine_count):
-            load = self._rank_load(rank)
+            load = (
+                self._rank_context[rank]
+                + self._dp_session_kv_req_equiv * self._rank_reqs[rank]
+                if self._dp_session_kv_placement
+                else self._rank_load(rank)
+            )
             tie_hash = int.from_bytes(
                 hashlib.blake2b(
                     session_key + rank.to_bytes(4, "little"), digest_size=8
@@ -1931,6 +1952,8 @@ class CoreManager:
                 "queued_prefill_tokens_per_rank": list(self._rank_tokens),
                 "session_count_per_rank": sessions_per_rank,
             }
+            if self._dp_session_kv_placement:
+                snapshot["inflight_context_tokens_per_rank"] = list(self._rank_context)
             if self._prefix_router is not None:
                 snapshot["prefix_index"] = self._prefix_router.index_counters()
             if PREFIX_OWNER in self._dp_route_counters:
@@ -1950,6 +1973,9 @@ class CoreManager:
         self._rank_reqs[dp_rank] += req_cost
         self._rank_tokens[dp_rank] += tok_cost
         self._seq_load[seq.id] = (dp_rank, req_cost, tok_cost)
+        if self._dp_session_kv_placement:
+            self._rank_context[dp_rank] += prompt_tokens
+            self._seq_context[seq.id] = (dp_rank, prompt_tokens)
 
     def _deliver_terminal_output(self, seq) -> bool:
         """Give an online client the terminal output for a seq that never streamed.
@@ -2015,6 +2041,10 @@ class CoreManager:
         """``_release_load`` for a caller that already holds ``_lb_lock``."""
         if self._backlog is not None:
             self._backlog.release(seq_id)
+        if self._dp_session_kv_placement:
+            context = self._seq_context.pop(seq_id, None)
+            if context is not None:
+                self._rank_context[context[0]] -= context[1]
         entry = self._seq_load.pop(seq_id, None)
         if entry is None:
             return
@@ -2108,6 +2138,9 @@ class CoreManager:
             self._rank_reqs[:] = [0] * self._routable_engine_count
             self._rank_tokens[:] = [0] * self._routable_engine_count
             self._seq_load.clear()
+            if self._dp_session_kv_placement:
+                self._rank_context[:] = [0] * self._routable_engine_count
+                self._seq_context.clear()
             self._get_dp_policy().reset()
             # Clear dormant session bookkeeping too, including after a policy
             # replacement; the public reset applies to all routing state.

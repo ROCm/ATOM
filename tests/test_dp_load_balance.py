@@ -49,6 +49,8 @@ def _make_mgr(
     strategy="least_tokens",
     req_equiv=512,
     session_affinity=False,
+    kv_placement=False,
+    kv_req_equiv=16384,
 ):
     """Build a bare CoreManager with just the routing state initialized."""
     mgr = CoreManager.__new__(CoreManager)
@@ -57,6 +59,10 @@ def _make_mgr(
     mgr._dp_lb_strategy = strategy
     mgr._dp_lb_req_equiv = req_equiv
     mgr._dp_session_affinity_enabled = session_affinity
+    mgr._dp_session_kv_placement = kv_placement
+    mgr._dp_session_kv_req_equiv = kv_req_equiv
+    mgr._rank_context = [0] * n_ranks
+    mgr._seq_context = {}
     mgr._dp_session_owners = {}
     mgr._dp_session_prompt_tokens = {}
     mgr._dp_route_counters = {
@@ -2645,3 +2651,92 @@ def test_without_a_shared_pool_a_crowded_session_stays():
     )
     assert _route(mgr, [_FakeSeq("s-1", dp_session_id="s")]) == [owner]
     assert mgr._dp_route_counters["affinity_spill_total"] == 0
+
+
+# ── ATOM_DP_SESSION_KV_PLACEMENT ──────────────────────────────────────────────
+
+
+def _decode_instance(mgr, seqs):
+    """Route seqs as a PD decode instance sees them: each request's prefill is
+    done on arrival (its KV came from the prefill instance), so its queued
+    prompt tokens are released at once."""
+    ranks = _route(mgr, seqs)
+    for seq in seqs:
+        mgr._mark_seq_prefill_complete(seq.id)
+    return ranks
+
+
+def _long_and_short_sessions(mgr):
+    """One 100k-token session on one rank, two 5k-token ones on the other."""
+    long_rank = _decode_instance(mgr, [_FakeSeq("long", 100_000, dp_session_id="L")])[0]
+    other = 1 - long_rank
+    mgr._dp_session_owners.update({"s1": other, "s2": other})
+    _decode_instance(
+        mgr,
+        [
+            _FakeSeq("short-1", 5_000, dp_session_id="s1"),
+            _FakeSeq("short-2", 5_000, dp_session_id="s2"),
+        ],
+    )
+    return long_rank, other
+
+
+def test_request_count_placement_sends_new_session_to_the_long_context_rank():
+    # Without KV placement a decode instance scores ranks by request count
+    # alone: the rank holding one 100k session looks lighter than the rank
+    # holding two 5k ones.
+    mgr = _make_mgr(2, session_affinity=True)
+    long_rank, _ = _long_and_short_sessions(mgr)
+    assert _route(mgr, [_FakeSeq("new", 2_000, dp_session_id="N")]) == [long_rank]
+
+
+def test_kv_placement_sends_new_session_to_the_rank_holding_less_context():
+    mgr = _make_mgr(2, session_affinity=True, kv_placement=True, kv_req_equiv=16384)
+    _, other = _long_and_short_sessions(mgr)
+    # long rank: 100_000 + 16_384; other: 10_000 + 2 * 16_384 = 42_768
+    assert _route(mgr, [_FakeSeq("new", 2_000, dp_session_id="N")]) == [other]
+    assert mgr._dp_route_counters["affinity_new_total"] == 2
+
+
+def test_kv_placement_weighs_request_count_too():
+    # Equal context: the rank with fewer requests wins on the per-request term.
+    mgr = _make_mgr(2, session_affinity=True, kv_placement=True, kv_req_equiv=16384)
+    mgr._dp_session_owners.update({"a": 0, "b": 1, "c": 1})
+    _decode_instance(
+        mgr,
+        [
+            _FakeSeq("a1", 20_000, dp_session_id="a"),
+            _FakeSeq("b1", 10_000, dp_session_id="b"),
+            _FakeSeq("c1", 10_000, dp_session_id="c"),
+        ],
+    )
+    assert _route(mgr, [_FakeSeq("new", 1, dp_session_id="N")]) == [0]
+
+
+def test_kv_placement_holds_context_until_the_request_finishes():
+    mgr = _make_mgr(2, session_affinity=True, kv_placement=True)
+    rank = _decode_instance(mgr, [_FakeSeq("r", 50_000, dp_session_id="s")])[0]
+    stats = mgr.get_dp_router_statistics()
+    assert stats["queued_prefill_tokens_per_rank"][rank] == 0
+    assert stats["inflight_context_tokens_per_rank"][rank] == 50_000
+    mgr._release_seq("r")
+    mgr._release_seq("r")  # idempotent
+    assert mgr._rank_context == [0, 0] and mgr._seq_context == {}
+
+
+def test_kv_placement_keeps_existing_sessions_on_their_owner():
+    mgr = _make_mgr(2, session_affinity=True, kv_placement=True)
+    mgr._dp_session_owners["s"] = 0
+    mgr._rank_context = [10_000_000, 0]
+    assert _route(mgr, [_FakeSeq("turn", 1_000, dp_session_id="s")]) == [0]
+
+
+def test_kv_placement_state_resets_and_is_absent_when_off():
+    mgr = _make_mgr(2, session_affinity=True, kv_placement=True)
+    _decode_instance(mgr, [_FakeSeq("r", 30_000, dp_session_id="s")])
+    mgr.reset_dp_router()
+    assert mgr._rank_context == [0, 0] and mgr._seq_context == {}
+    off = _make_mgr(2, session_affinity=True)
+    _decode_instance(off, [_FakeSeq("r", 30_000, dp_session_id="s")])
+    assert "inflight_context_tokens_per_rank" not in off.get_dp_router_statistics()
+    assert off._rank_context == [0, 0]
