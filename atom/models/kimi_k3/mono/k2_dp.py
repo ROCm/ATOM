@@ -49,7 +49,7 @@ EXPERTS = 896
 # The kernels' (``kernels.stages.k2_dp_gfx1250``, which needs FlyDSL): the
 # widest step their buffers take and the group rows they build for.
 MAX_ROWS = 512
-GROUP_ROWS_CHOICES = (64, 80, 96, 112)
+GROUP_ROWS_CHOICES = (64, 80, 96, 112, 128)
 
 # The K2-DP build (its group rows) that serves each step width, else None for
 # production: (widest step, the front's, the up's). Steps past the last entry
@@ -58,15 +58,16 @@ GROUP_ROWS_CHOICES = (64, 80, 96, 112)
 # against production's tgemm.mm on aiter's K3 tables (speed-ups over it):
 # 81-112 rows (c192 at k=4: ~16-22 requests x 5 verify rows) were measured on the
 # 12-03 image (gfx1250-atom-k3-20261203), same tool: a 96-row group (two weight
-# slabs ahead) and a 112-row group (one) read the weights once where the 64-row
-# build read them twice (front 17.2-17.7 us, up past production's 10.2-10.3 us).
+# slabs ahead) and a 112-row group read the weights once where the 64-row build
+# read them twice (front 17.2-17.7 us, up past production's 10.2-10.3 us). The
+# 112- and 128-row groups stream half-width slabs, four ahead (12-09).
 WIDTH_POLICY = (
     (32, 64, None),  # front 1.23-1.60x; up: production's small-M kernels win
     (64, 64, 64),  # front 1.59-1.92x, up 1.19-1.42x
     (80, 80, 80),  # front 1.70-1.74x, up 1.30-1.32x
     (96, 96, 96),  # front 1.60-1.61x (12.2 us at 96), up 1.22-1.28x (8.4 us)
-    (112, 112, 112),  # front 1.29-1.31x (15.8 us at 112), up 1.07x (9.6 us)
-    (128, 64, None),  # front 1.04-1.15x; up: production's M = 128 kernel wins
+    (112, 112, 112),  # front 1.36-1.38x (13.9 us at 112), up 1.09-1.10x (9.4 us)
+    (128, 128, None),  # front 1.26-1.29x (15.3 us at 128); up 10.2 us ~ production
     (160, 80, 80),  # front 1.29-1.35x, up 1.08-1.10x
 )
 

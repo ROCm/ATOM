@@ -165,10 +165,10 @@ def test_width_policy():
     assert plan(1) == plan(32) == (64, None)
     assert plan(33) == plan(64) == (64, 64)
     assert plan(65) == plan(80) == (80, 80)
-    # c192 at k=4: one 96- or 112-row group reads the weights once
+    # c192 at k=4: one 96-, 112- or 128-row group reads the weights once
     assert plan(81) == plan(96) == (96, 96)
     assert plan(97) == plan(112) == (112, 112)
-    assert plan(113) == plan(128) == (64, None)
+    assert plan(113) == plan(128) == (128, None)
     # two 80-row groups
     assert plan(129) == plan(144) == plan(160) == (80, 80)
     assert plan(161) == plan(512) == (None, None)
