@@ -8,7 +8,9 @@ the prefill delayer decides (jgong5/ATOM#4477).
 The first decode of a receive runs no prefill, so it must not wait for a tick
 the delayer fires: under DP that tick comes only once the group's prefill
 fills or stalls (`ATOM_PREFILL_DELAYER_STALL_TICKS`). Prefill admission stays
-behind the delayer, and the delayer is still asked once a tick on every rank.
+behind the delayer, the delayer is still asked once a tick on every rank, and
+its decisions stay those it makes without the early promotion: until it next
+fires, it sees the receive still parked, where admission would resolve it.
 
 CPU only: a real `Scheduler` with a P/D consumer connector double, and either a
 scripted delayer or a real two-rank `PrefillDelayer` whose peer is injected
@@ -160,12 +162,15 @@ def test_receive_reported_on_a_held_tick_runs_in_the_next_decode_batch(mixed):
     assert receive.type == SequenceType.DECODE
     assert batch.remote_kv_seq_blocks == {receive.id: list(receive.block_table)}
     _assert_first_decode(sched, receive)
-    # The delayer was told what this rank runs: a receive is never prefill
-    # work, and once promoted it is decode.
-    held, promoted = delayer.calls
-    assert not held["prefillable"] and not promoted["prefillable"]
-    assert held["running_decode_batch"] == 1
-    assert promoted["running_decode_batch"] == 2
+    # A receive is never prefill work. Without mixed scheduling the delayer
+    # still sees it parked, as admission has not run; mixed scheduling
+    # promotes it before the delayer either way.
+    in_flight, landed = delayer.calls
+    assert not in_flight["prefillable"] and not landed["prefillable"]
+    assert in_flight["running_decode_batch"] == 1
+    assert in_flight["waiting_requests"] == 1
+    assert landed["running_decode_batch"] == (2 if mixed else 1)
+    assert landed["waiting_requests"] == (0 if mixed else 1)
 
 
 def test_prefill_admission_still_waits_for_the_delayer():
@@ -195,6 +200,60 @@ def test_prefill_admission_still_waits_for_the_delayer():
     assert batch.total_seqs_num_prefill == 1
     assert batch.total_seqs_num_decode == 0
     assert list(sched.running)[:2] == [older, receive]
+
+
+def test_the_delayer_sees_the_receive_parked_until_admission_runs():
+    """Held ticks report the decoding receive as parked waiting work, as
+    without the early promotion: a blocked rank with no completion estimate.
+    The FIRE's admission pass ends that; the next tick reports a decode."""
+    delayer = _Delayer(allow=False)
+    sched = _consumer(delayer=delayer)
+    _decoding(sched)
+    receive = _parked_receive(sched)
+    _report(sched, receive)
+    for _ in range(3):
+        batch, scheduled = sched.schedule()
+        assert receive.id in scheduled
+        _step(sched, batch, scheduled)
+    for call in delayer.calls:
+        assert call["running_decode_batch"] == 1
+        assert call["waiting_requests"] == 1
+        assert call["free_slots"] == 7
+        assert call["next_completion_steps"] is None
+
+    delayer.allow = True
+    batch, scheduled = sched.schedule()
+    assert receive.id in scheduled
+    assert delayer.calls[-1]["waiting_requests"] == 1
+    _step(sched, batch, scheduled)
+    delayer.allow = False
+    sched.schedule()
+
+    after = delayer.calls[-1]
+    assert after["running_decode_batch"] == 2
+    assert after["waiting_requests"] == 0
+    assert after["next_completion_steps"] is not None
+
+
+def test_early_receives_keep_their_places_in_the_head_probe():
+    """Parked receives wait at the head of `waiting`, each taking one of the
+    four entries `_can_admit_head_prefill` reads: a request behind four of
+    them is not reported prefillable, promoted early or not."""
+    delayer = _Delayer(allow=False)
+    sched = _consumer(delayer=delayer)
+    receives = [_parked_receive(sched, token=20 + i) for i in range(4)]
+    fresh = Sequence(list(range(100, 120)), block_size=16)
+    sched.add(fresh)
+    for receive in receives:
+        _report(sched, receive)
+
+    _, scheduled = sched.schedule()
+
+    assert list(scheduled) == [receive.id for receive in receives]
+    call = delayer.calls[-1]
+    assert not call["prefillable"]
+    assert call["waiting_requests"] == 5
+    assert call["running_decode_batch"] == 0
 
 
 def test_group_prefill_tick_still_keeps_the_peers_company():
@@ -291,50 +350,71 @@ class _Recorder:
         return decision
 
 
-def test_real_delayer_holding_for_a_peer_does_not_hold_the_receive(monkeypatch):
-    """Two DP ranks: the peer has a short prefill and decodes, this rank only
-    decodes. The group holds until the stall bound, as in the measured cell
-    (`ATOM_PREFILL_DELAYER_STALL_TICKS` 10); the receive reported meanwhile
-    decodes on the next tick, and the FIRE comes on the tick it did before."""
-    stall_ticks = 10
-    delayer = PrefillDelayer(
-        dp_size=2,
-        cpu_group=SimpleNamespace(),
-        max_num_batched_tokens=64,
-        target_fill=0.9,
-        ttft_max_ticks=200,
-        stall_ticks=stall_ticks,
-    )
-    # prefillable, pending tokens, running decodes, prefill budget
-    peer = {0: 1, 1: 8, 2: 4, 12: 64}
+def _two_ranks(monkeypatch, peer, other_decode_tokens=None, reported_at=3):
+    """This rank's scheduler and the decisions of a real two-rank delayer,
+    the peer's share of the all_reduce injected (slots: prefillable, pending
+    tokens, running decodes, prefill budget). The stall bound is the measured
+    cell's `ATOM_PREFILL_DELAYER_STALL_TICKS`, 10."""
     assert max(peer) < _FIXED_SLOTS
     monkeypatch.setattr(torch.distributed, "all_reduce", _peer(peer))
-    recorder = _Recorder(delayer)
-    decisions = recorder.decisions
+    recorder = _Recorder(
+        PrefillDelayer(
+            dp_size=2,
+            cpu_group=SimpleNamespace(),
+            max_num_batched_tokens=64,
+            target_fill=0.9,
+            ttft_max_ticks=200,
+            stall_ticks=10,
+        )
+    )
     sched = _consumer(delayer=recorder)
-    older = _decoding(sched)
+    if other_decode_tokens is not None:
+        _decoding(sched, max_tokens=other_decode_tokens + 1)  # one generated
     receive = _parked_receive(sched)
 
-    reported_at = 3
-    decoded_at = None
-    for tick in range(4 * stall_ticks):
-        if tick == reported_at:
+    def tick(n):
+        if n == reported_at:
             _report(sched, receive)
-        batch, scheduled = sched.schedule()
-        if receive.id in scheduled and decoded_at is None:
-            decoded_at = tick
-        _step(sched, batch, scheduled)
-        if tick > 0 and decisions[-1]:
-            break
-    else:
-        pytest.fail("the delayer never fired")
+        out = sched.schedule()
+        batch, scheduled = out if out is not None else (None, {})
+        if out is not None:
+            _step(sched, batch, scheduled)
+        return receive.id in scheduled
 
-    assert older.id in scheduled
-    assert decoded_at == reported_at
-    assert not any(decisions[1:-1])  # held between the warmup and stall FIREs
-    fired_at = len(decisions) - 1
-    # The first decision after the warmup FIRE sees the peer's prefill appear
-    # and restarts the stall count; the group fires `stall_ticks` ticks later,
-    # as it does with the receive still parked (blocked) on this rank.
-    assert fired_at == stall_ticks + 1
-    assert decoded_at < fired_at
+    return recorder.decisions, tick
+
+
+@pytest.mark.parametrize("other_decode_tokens", [1000, 30, 120])
+def test_real_delayer_fires_when_it_would_while_the_receive_decodes(
+    monkeypatch, other_decode_tokens
+):
+    """The peer has a short prefill and decodes; this rank decodes one request
+    with `other_decode_tokens` left. The receive reported before tick 3
+    decodes on tick 3, and the group's prefill still fires on tick 11, the
+    stall bound counted from the first held tick, as it does when admission
+    resolves the receive (red with the delayer counting it as decode: a
+    decode ending within the TTFT bound made this rank one to wait for)."""
+    decisions, tick = _two_ranks(
+        monkeypatch, {0: 1, 1: 8, 2: 4, 12: 64}, other_decode_tokens
+    )
+    first_decode = None
+    for n in range(40):
+        if tick(n) and first_decode is None:
+            first_decode = n
+        if n > 0 and decisions[-1]:
+            break
+    assert first_decode == 3
+    assert decisions == [True] + [False] * 10 + [True]
+
+
+def test_real_delayer_keeps_its_no_decode_release(monkeypatch):
+    """No decode anywhere and a peer with prefill: the delayer fires every
+    tick. The receive promoted early must not end that on its tick, so the
+    group's prefill runs then, as when admission resolves the receive; from
+    the next tick it is decode and the group holds."""
+    decisions, tick = _two_ranks(monkeypatch, {0: 1, 1: 8, 2: 0, 12: 64})
+    decoded = [n for n in range(16) if tick(n)]
+    assert decoded[:3] == [3, 4, 5]
+    # FIREs on ticks 0-3, tick 3's included; held from tick 4, when the
+    # receive's decode counts, to the stall bound.
+    assert decisions == [True] * 4 + [False] * 10 + [True, False]
