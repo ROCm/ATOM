@@ -183,9 +183,12 @@ const STREAM_WINDOW: u32 = 16 * 1024 * 1024;
 /// A connection's. h2 ends a connection (GOAWAY too_many_data_frames) once the DATA
 /// frames smaller than 256 bytes that it holds unread, which a token chunk is, would
 /// cost more than half this window at 256 bytes each: a million such frames here, all
-/// streams together. An adaptive window is not used: it starts both windows at 65,535
-/// bytes whatever is set, which leaves room for some 128 unread chunks on the whole
-/// connection.
+/// streams together. That is sized for a whole instance's token streams left unread for
+/// seconds, not for a few frames: 1024 streams of up to 250 chunks a second each are
+/// 256,000 frames a second, which this window holds for about 4 s (128 MiB would for
+/// 1 s). It bounds what the router may buffer from one instance and allocates nothing.
+/// An adaptive window is not used: it starts both windows at 65,535 bytes whatever is
+/// set, which leaves room for some 128 unread chunks on the whole connection.
 const CONNECTION_WINDOW: u32 = 512 * 1024 * 1024;
 
 impl AtomClient {

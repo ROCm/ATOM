@@ -442,7 +442,6 @@ async fn a_reply_past_4_mib_reaches_the_router() {
     assert_eq!(info.chat_template.map(|t| t.len()), Some(5 << 20));
 }
 
-/// `complete`, answering sibling `index`.
 /// A token stream nobody reads for a moment: h2 charges each unread DATA frame smaller
 /// than 256 bytes, which a token chunk is, against a budget of half the connection's
 /// window, and past it ends the connection for every request on it (GOAWAY
@@ -491,6 +490,7 @@ async fn token_chunks_left_unread_for_a_moment_do_not_end_the_connection() {
     assert_eq!(ids, (0..CHUNKS).collect::<Vec<u32>>());
 }
 
+/// `complete`, answering sibling `index`.
 fn sibling(output_ids: &[u32], index: u32) -> GenerateResponse {
     let mut response = complete(output_ids, "eos");
     if let Some(generate_response::Response::Complete(c)) = response.response.as_mut() {
