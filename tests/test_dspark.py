@@ -2511,8 +2511,15 @@ def _paged_proposer(
             kv_cache_dtype="bf16",
             decode_context_parallel_size=dcp,
             kv_cache_block_size=block_size,
-            # `draft_kv_builder` sizes the pool at the dtype `Config` settles.
-            speculative_config=types.SimpleNamespace(draft_kv_dtype="bf16"),
+            # `draft_kv_builder` sizes the pool at the dtype `Config` settles,
+            # and asks `draft_window` whether the draft keeps a window as
+            # per-request state: not here, it keeps its pages.
+            speculative_config=types.SimpleNamespace(
+                draft_kv_dtype="bf16",
+                draft_model_hf_config=draft_hf,
+                num_speculative_tokens=p.mtp_k,
+            ),
+            dspark=types.SimpleNamespace(draft_window_state=False),
         ),
         drafter=p,
         forward_vars={

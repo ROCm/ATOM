@@ -181,7 +181,15 @@ def test_fc_tp_matches_replicated(mods, rank, monkeypatch, tp, dtype, rows):
         monkeypatch.setattr(mods.m3, "tensor_model_parallel_all_gather", all_gather)
         got = model.project_context((aux,))
         assert got.shape == expected.shape
-        assert torch.equal(got, expected), f"rank {r}: differs from replicated"
+        if dtype == torch.float32:
+            # A CPU BLAS may pick its fp32 kernel (and K order) by N: the
+            # narrower shard need not round alike (12-09, the GPU host's torch
+            # at 7 rows). A wrong shard or gather order is off by O(1).
+            torch.testing.assert_close(
+                got, expected, rtol=1.3e-6, atol=1e-5, msg=f"rank {r}"
+            )
+        else:
+            assert torch.equal(got, expected), f"rank {r}: differs from replicated"
 
 
 def _attention(mods, weights, kv_transfer_config=None):

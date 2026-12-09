@@ -124,6 +124,10 @@ def _model(projs, writes):
         layers.append(layer)
     model.layers = nn.ModuleList(layers)
     model.fc = nn.Identity()
+    model.fc_column_parallel = False  # a replicated fc (ATOM_DSPARK_FC_TP off)
+    # the per-layer writes, recorded above: the layers' one-launch write
+    # (ATOM_DSPARK_CTX_KV_ONE_LAUNCH) needs bound caches, opd_ctxkv.py's check
+    model.__dict__["_ctx_kv_write"] = ()
     model.hidden_norm = GemmaRMSNorm(H, eps=1e-6).cuda()
     model.hidden_norm.weight.data = (torch.randn(H, device="cuda") * 0.3).to(
         torch.bfloat16
