@@ -303,3 +303,176 @@ def test_the_consumer_names_itself_in_its_metadata_request():
     (parts,), _ = sock.send_multipart.call_args
     assert parts[0] == mc.MSG_GET_META
     assert msgpack.loads(parts[1]) == CONSUMER
+
+
+# --- A consumer's startup contact with the producers its config names --------
+
+
+def test_the_config_names_every_producer_rank_that_writes_to_this_rank():
+    one = [{"host": "p", "handshake_port": 26301, "tp_size": 8}]
+    assert mc.preconnect_addresses(one, tp_rank=3, tp_size=8) == ["tcp://p:26304"]
+    # Every DP rank and stage of a producer; a smaller producer TP wraps.
+    wide = [
+        {"host": "p", "handshake_port": 100, "tp_size": 4, "dp_size": 2, "pp_size": 2}
+    ]
+    assert mc.preconnect_addresses(wide, tp_rank=6, tp_size=8) == [
+        "tcp://p:102",  # pp0 dp0 tp2
+        "tcp://p:106",  # pp0 dp1 tp2
+        "tcp://p:110",  # pp1 dp0 tp2
+        "tcp://p:114",  # pp1 dp1 tp2
+    ]
+    # Defaults: the handshake port and this consumer's TP.
+    assert mc.preconnect_addresses([{"host": "q"}], tp_rank=1, tp_size=2) == [
+        f"tcp://q:{mc.DEFAULT_HANDSHAKE_PORT + 1}"
+    ]
+    assert mc.preconnect_addresses(None, 0, 1) == []
+    for bad in ({"host": "p"}, [{"port": 1}]):
+        with pytest.raises(TypeError):
+            mc.preconnect_addresses(bad, 0, 1)
+    with pytest.raises(ValueError):
+        mc.preconnect_addresses([{"host": "p", "tp_size": 0}], 0, 1)
+
+
+class Producers:
+    """Scripted producer listeners: `answers[addr]` how many attempts go
+    unanswered before it replies (None: never)."""
+
+    def __init__(self, answers):
+        self.answers = dict(answers)
+        self.attempts = {addr: 0 for addr in answers}
+        self.frames = []
+
+    def socket(self, kind):
+        producers = self
+        state = {}
+
+        class Sock:
+            def setsockopt(self, *a):
+                pass
+
+            def connect(self, addr):
+                state["addr"] = addr
+
+            def send_multipart(self, parts):
+                producers.frames.append((state["addr"], parts))
+
+            def poll(self, timeout_ms):
+                addr = state["addr"]
+                producers.attempts[addr] += 1
+                silent = producers.answers[addr]
+                return silent is not None and producers.attempts[addr] > silent
+
+            def recv_multipart(self):
+                return [b"", b"meta"]
+
+            def close(self):
+                pass
+
+        return Sock()
+
+
+def make_consumer(addrs, producers, slots=False, meta=None):
+    c = mc.MooncakeConnector.__new__(mc.MooncakeConnector)
+    c.is_producer = False
+    c.local_ip, c.rpc_port, c.ib_device = "10.0.0.2", 42000, "rdma3"
+    c._has_slot_regions = slots
+    c._write_closed = False
+    c._verified_producers = set()
+    c._preconnect_addrs = list(addrs)
+    c.zmq_context = producers
+    answer = meta if meta is not None else SimpleNamespace()
+    c._decoder = SimpleNamespace(decode=lambda raw: answer)
+    c._checked = []
+    c._check_producer = lambda addr, m: c._checked.append(addr)
+    return c
+
+
+def test_a_consumer_contacts_every_configured_producer_rank_once(monkeypatch):
+    monkeypatch.setattr(mc.time, "sleep", lambda s: pytest.fail("no pause needed"))
+    producers = Producers({"tcp://p:1": 0, "tcp://p:2": 0})
+    c = make_consumer(["tcp://p:1", "tcp://p:2"], producers, slots=True)
+    c._preconnect_producers()
+    assert [addr for addr, _ in producers.frames] == ["tcp://p:1", "tcp://p:2"]
+    for _, parts in producers.frames:
+        assert parts[0] == mc.MSG_GET_META and msgpack.loads(parts[1]) == CONSUMER
+    # Checked as the first write request would, so that one asks nothing.
+    assert c._checked == ["tcp://p:1", "tcp://p:2"]
+    assert c._verified_producers == {"tcp://p:1", "tcp://p:2"}
+
+
+def test_a_producer_not_up_yet_is_asked_again_with_backoff(monkeypatch):
+    pauses = []
+    monkeypatch.setattr(mc.time, "sleep", pauses.append)
+    producers = Producers({"tcp://p:1": 0, "tcp://p:2": 3})
+    c = make_consumer(["tcp://p:1", "tcp://p:2"], producers)
+    c._preconnect_producers()
+    assert producers.attempts == {"tcp://p:1": 1, "tcp://p:2": 4}
+    assert pauses == [1.0, 2.0, 4.0]
+
+
+def test_a_producer_that_never_answers_is_left_to_its_first_request(monkeypatch):
+    now = [0.0]
+    monkeypatch.setattr(mc.time, "monotonic", lambda: now[0])
+
+    def pause(s):
+        now[0] += s
+
+    monkeypatch.setattr(mc.time, "sleep", pause)
+    producers = Producers({"tcp://p:1": None})
+    c = make_consumer(["tcp://p:1"], producers)
+    c._preconnect_producers()  # returns quietly
+    assert now[0] <= mc.PD_PRECONNECT_GIVE_UP_S
+    assert producers.attempts["tcp://p:1"] > 1
+    assert c._verified_producers == set()
+
+
+def test_a_refusing_producer_is_left_to_the_write_path(monkeypatch):
+    monkeypatch.setattr(mc.time, "sleep", lambda s: None)
+    producers = Producers({"tcp://p:1": 0})
+    c = make_consumer(["tcp://p:1"], producers, slots=True)
+
+    def refuse(addr, meta):
+        raise RuntimeError("state slots differ")
+
+    c._check_producer = refuse
+    c._preconnect_producers()  # logged, not raised
+    assert c._verified_producers == set()
+
+
+def test_startup_contact_runs_on_its_own_thread(monkeypatch):
+    started = []
+
+    class Thread:
+        def __init__(self, target, daemon, name):
+            started.append((target, daemon, name))
+
+        def start(self):
+            pass
+
+    monkeypatch.setattr(mc.threading, "Thread", Thread)
+    c = make_consumer(["tcp://p:1"], Producers({"tcp://p:1": None}))
+    c._start_preconnect()
+    assert started == [(c._preconnect_producers, True, "mooncake-preconnect")]
+    # Without the key a consumer starts nothing; its producers warm it at
+    # first contact (above).
+    started.clear()
+    make_consumer([], Producers({}))._start_preconnect()
+    assert started == []
+
+
+def test_a_startup_contact_warms_the_producer_before_any_request(monkeypatch):
+    """The consumer's contact, fed to the producer's real listener, warms the
+    endpoint once; the first write request later warms nothing more."""
+    monkeypatch.setattr(mc.time, "sleep", lambda s: None)
+    producers = Producers({"tcp://p:1": 0})
+    make_consumer(["tcp://p:1"], producers)._preconnect_producers()
+    ((_, parts),) = producers.frames
+
+    p = make_producer()
+    listen(p, [[b"decode", *parts]], monkeypatch)
+    assert [(kind, fn) for kind, fn, _ in p.handed] == [("warm", p._warm_endpoint)]
+    run_warms(p)
+    assert [c[0] for c in p.transfer_engine.calls] == ["open", "read"]
+
+    listen(p, [write(write_request())], monkeypatch)
+    assert [(kind, fn) for kind, fn, _ in p.handed] == [("send", p._execute_transfer)]
