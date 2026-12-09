@@ -1,22 +1,24 @@
 //! Data-parallel worker routing with session affinity.
 //!
 //! `dp_sticky` is the session table in [`super::session_affinity`] around
-//! [`LeastSessionsPolicy`]. Requests carrying `X-Session-ID` are pinned to the
-//! worker picked for the session's first request: the healthy worker holding
-//! the fewest live sessions (load breaks ties). Requests without a session ID
+//! [`LeastSessionsPolicy`]. Requests with a session key (the first non-empty
+//! header of `--session-id-headers`, `x-session-id` when that list is empty)
+//! are pinned to the worker picked for the session's first request: the
+//! healthy worker holding the fewest session bindings, idle ones included until
+//! the sweeper drops them (load breaks ties). Requests without a session key
 //! use minimum-load balancing. A stale mapping is replaced when its worker is
 //! no longer healthy or a candidate (another DP rank under idx2idx), the
 //! session has been idle for too long, or a request of the session failed with
 //! a server error or got no response. A new session whose
 //! `X-Dynamo-Parent-Session-ID` names a session bound to a usable candidate
 //! goes to that parent's worker (`inherit`), so an agent's subagents reuse its
-//! prefix cache, while that worker is within the live-session bound described
+//! prefix cache, while that worker is within the binding-count bound described
 //! in [`super::session_affinity`].
 //!
-//! In a PD prefill pool (`PolicyFactory::create_in` with the prefill scope) the
-//! session table wraps [`LeastPrefillLoadPolicy`] instead: a new session goes
-//! to the healthy worker with the least prefill load, then the fewest live
-//! sessions. A worker's prefill load is the prompt tokens charged to it whose
+//! In a PD prefill pool (`PolicyFactory::create_from_config` with the prefill
+//! scope) the session table wraps [`LeastPrefillLoadPolicy`] instead: a new
+//! session goes to the healthy worker with the least prefill load, then the
+//! fewest session bindings. A worker's prefill load is the prompt tokens charged to it whose
 //! prefill has not finished ([`Worker::prefill_tokens`]) plus
 //! `request_token_equivalent` per request it is prefilling ([`Worker::load`]).
 //! Sessions differ hugely in size, so the count of sessions a worker holds says
@@ -103,6 +105,7 @@ pub(crate) fn prompt_tokens(info: &SelectWorkerInfo<'_>) -> Option<usize> {
 
 impl SessionAffinityPolicy {
     /// `dp_sticky` with the default settings.
+    #[cfg(test)]
     pub(crate) fn dp_sticky() -> Self {
         Self::dp_sticky_scoped(
             SessionAffinityConfig::default(),
@@ -110,10 +113,10 @@ impl SessionAffinityPolicy {
         )
     }
 
-    /// `dp_sticky`: sessions placed by fewest live sessions, and a placement
+    /// `dp_sticky`: sessions placed by fewest session bindings, and a placement
     /// reported as `new`, `rebind` or `expired`. A new session whose parent
     /// session is bound to a usable candidate goes to the parent's worker
-    /// (`inherit`) while that worker is within the live-session bound (see the
+    /// (`inherit`) while that worker is within the binding-count bound (see the
     /// `session_affinity` module docs).
     pub(crate) fn dp_sticky_scoped(
         config: SessionAffinityConfig,
@@ -123,6 +126,7 @@ impl SessionAffinityPolicy {
     }
 
     /// [`Self::dp_sticky_prefill_with`] with the default session settings.
+    #[cfg(test)]
     pub(crate) fn dp_sticky_prefill(config: DpStickyConfig) -> Self {
         Self::dp_sticky_prefill_with(SessionAffinityConfig::default(), config)
     }
@@ -154,7 +158,7 @@ impl SessionAffinityPolicy {
 }
 
 /// `dp_sticky`'s placement in a prefill pool: the healthy worker with the least
-/// prefill load, then the fewest live sessions (the session table passes the
+/// prefill load, then the fewest session bindings (the session table passes the
 /// counts when it places a session). A request without a session key goes to
 /// the least prefill load and is reported as `no_session`. Either way the
 /// decision charges the request's prompt.
@@ -205,7 +209,7 @@ impl LoadBalancingPolicy for LeastPrefillLoadPolicy {
     }
 }
 
-/// `dp_sticky`'s placement: the healthy worker with the fewest live sessions,
+/// `dp_sticky`'s placement: the healthy worker with the fewest session bindings,
 /// then the lowest load. Without session counts, which the session table
 /// passes only when it places a session, the lowest load: a request without a
 /// session key, reported as `no_session`. A placement's branch is the session
@@ -1141,7 +1145,7 @@ mod tests {
 
         new_session("parent", 0).await;
         // Unrelated sessions keep rank 1 level with rank 0, so the subagents stay
-        // within the live-session bound of their parent's rank.
+        // within the binding-count bound of their parent's rank.
         new_session("other-1", 1).await;
         // Least sessions would pick either rank; the subagent follows its parent to rank 0.
         assert_eq!(
@@ -1259,7 +1263,7 @@ mod tests {
             route_with(&policy, &ranks, &headers("other")).await,
             (Some(0), "new")
         );
-        // Expired: reassigned by session count (rank 1 holds fewer live sessions), not to the parent.
+        // Expired: reassigned by session count (rank 1 holds fewer session bindings), not to the parent.
         expire(&policy, "session");
         assert_eq!(
             route_with(&policy, &ranks, &child_headers("session", "parent")).await,
@@ -1320,7 +1324,7 @@ mod tests {
             route_with(&policy, &ranks, &headers("other")).await,
             (Some(1), "new")
         );
-        // The parent's rank is within the live-session bound (it holds none once
+        // The parent's rank is within the binding-count bound (it holds none once
         // the parent expires), so only the expiry check keeps the child from
         // inheriting: it is placed as new, on the rank with the fewest sessions.
         expire(&policy, "parent");

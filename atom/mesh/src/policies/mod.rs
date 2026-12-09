@@ -230,7 +230,8 @@ pub struct SelectWorkerInfo<'a> {
     pub tokens: Option<&'a [u32]>,
     /// HTTP headers for header-based routing policies
     pub headers: Option<&'a http::HeaderMap>,
-    /// Live sessions bound to each of the candidate workers, in their order.
+    /// Session bindings each of the candidate workers holds, in their order; an
+    /// idle binding counts until the sweeper drops it.
     /// Set by the session layer when it places a session.
     pub session_counts: Option<&'a [usize]>,
     /// Pre-computed hash ring for O(log n) consistent hashing

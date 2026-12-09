@@ -314,8 +314,9 @@ pub struct CliArgs {
     #[arg(long, default_value_t = DEFAULT_SESSION_AFFINITY_TTL_SECS, help_heading = "Routing Policy")]
     pub session_affinity_ttl_secs: u64,
 
-    /// Most bindings each session table holds. Past it, the least recently used
-    /// tenth of the table is dropped.
+    /// Most bindings each session table keeps. A background sweep, every 30 s
+    /// or the TTL if shorter, drops idle bindings and, past it, the least
+    /// recently used tenth of the table; between sweeps the table can exceed it.
     #[arg(
         long,
         default_value_t = DEFAULT_SESSION_AFFINITY_MAX_ENTRIES,

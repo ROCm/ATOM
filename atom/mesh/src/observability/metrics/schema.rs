@@ -492,13 +492,13 @@ pub const METRIC_INVENTORY: &[MetricSpec] = &[
     MetricSpec {
         name: names::SESSION_AFFINITY_ENTRIES,
         kind: MetricKind::Gauge,
-        help: "Bindings held by each session table, by scope, after the last sweep or eviction",
+        help: "Bindings held by the session tables of a scope, summed over the tables, as of each table's last sweep",
         status: MetricStatus::Active,
     },
     MetricSpec {
         name: names::SESSION_AFFINITY_EVICTED_TOTAL,
         kind: MetricKind::Counter,
-        help: "Session bindings dropped because a session table reached --session-affinity-max-entries, by scope",
+        help: "Session bindings a sweep dropped because a session table was over --session-affinity-max-entries, by scope",
         status: MetricStatus::Active,
     },
     MetricSpec {

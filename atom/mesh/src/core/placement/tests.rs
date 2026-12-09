@@ -2933,7 +2933,7 @@ mod i_route_metrics {
         let descriptor = make_descriptor(Some("m"), Some("hello"), Some(&tokens), None);
 
         for name in POLICIES {
-            let policy = PolicyFactory::create_by_name(name).unwrap();
+            let policy = PolicyFactory::create_by_name(name, &Default::default()).unwrap();
             apply_policy(&candidates, policy.as_ref(), &descriptor, None)
                 .await
                 .unwrap();
@@ -2968,7 +2968,7 @@ mod i_route_metrics {
         let descriptor = make_descriptor(Some("m"), Some("hello"), Some(&tokens), None);
 
         for name in POLICIES {
-            let policy = PolicyFactory::create_by_name(name).unwrap();
+            let policy = PolicyFactory::create_by_name(name, &Default::default()).unwrap();
             let err = apply_policy(&candidates, policy.as_ref(), &descriptor, None)
                 .await
                 .unwrap_err();

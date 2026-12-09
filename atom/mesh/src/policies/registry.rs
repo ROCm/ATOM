@@ -70,7 +70,7 @@ impl PolicyRegistry {
         default_policy_config: PolicyConfig,
         session_affinity: SessionAffinityConfig,
     ) -> Self {
-        let default_policy = PolicyFactory::create_in(
+        let default_policy = PolicyFactory::create_from_config(
             &default_policy_config,
             &session_affinity,
             SessionAffinityScope::Regular,
@@ -228,16 +228,14 @@ impl PolicyRegistry {
 
     /// Create a policy from a type string (delegates to PolicyFactory)
     fn create_policy_from_type(&self, policy_type: &str) -> Arc<dyn LoadBalancingPolicy> {
-        PolicyFactory::create_by_name_with(policy_type, &self.session_affinity).unwrap_or_else(
-            || {
-                warn!("Unknown policy type '{}', using default", policy_type);
-                Arc::clone(&self.default_policy)
-            },
-        )
+        PolicyFactory::create_by_name(policy_type, &self.session_affinity).unwrap_or_else(|| {
+            warn!("Unknown policy type '{}', using default", policy_type);
+            Arc::clone(&self.default_policy)
+        })
     }
 
     pub fn create_prefill_policy(&self, config: &PolicyConfig) -> Arc<dyn LoadBalancingPolicy> {
-        PolicyFactory::create_in(
+        PolicyFactory::create_from_config(
             config,
             &self.session_affinity,
             SessionAffinityScope::Prefill,
@@ -245,7 +243,19 @@ impl PolicyRegistry {
     }
 
     pub fn create_decode_policy(&self, config: &PolicyConfig) -> Arc<dyn LoadBalancingPolicy> {
-        PolicyFactory::create_in(config, &self.session_affinity, SessionAffinityScope::Decode)
+        PolicyFactory::create_from_config(
+            config,
+            &self.session_affinity,
+            SessionAffinityScope::Decode,
+        )
+    }
+
+    pub fn create_encode_policy(&self, config: &PolicyConfig) -> Arc<dyn LoadBalancingPolicy> {
+        PolicyFactory::create_from_config(
+            config,
+            &self.session_affinity,
+            SessionAffinityScope::Encode,
+        )
     }
 
     /// Get current model->policy mappings (for debugging/monitoring)

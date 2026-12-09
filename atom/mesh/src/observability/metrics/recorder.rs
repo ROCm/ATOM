@@ -437,12 +437,12 @@ impl MeshMetrics {
         gauge!(names::MANUAL_POLICY_CACHE_ENTRIES).set(count as f64);
     }
 
-    /// Set the number of bindings a session table holds.
-    pub fn set_session_affinity_entries(scope: &'static str, entries: usize) {
-        gauge!(names::SESSION_AFFINITY_ENTRIES, "scope" => scope).set(entries as f64);
+    /// Add a session table's change in bindings to its scope's total.
+    pub fn add_session_affinity_entries(scope: &'static str, delta: f64) {
+        gauge!(names::SESSION_AFFINITY_ENTRIES, "scope" => scope).increment(delta);
     }
 
-    /// Record bindings dropped because a session table was full.
+    /// Record bindings a sweep dropped because a session table was full.
     pub fn record_session_affinity_evictions(scope: &'static str, evicted: usize) {
         counter!(names::SESSION_AFFINITY_EVICTED_TOTAL, "scope" => scope).increment(evicted as u64);
     }

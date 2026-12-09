@@ -9,7 +9,7 @@ use super::{
     RouterTrait,
 };
 use crate::{
-    app_context::AppContext, config::RoutingMode, core::ConnectionMode, policies::PolicyFactory,
+    app_context::AppContext, config::RoutingMode, core::ConnectionMode,
     routers::atom_bridge::AtomBridgeRouter,
 };
 
@@ -66,9 +66,7 @@ impl RouterFactory {
         // Only the HTTP PD router sends to encode workers, those registered later
         // through the worker API included.
         if matches!(ctx.router_config.connection_mode, ConnectionMode::Http) {
-            policies.set_encode_policy(PolicyFactory::create_from_config(
-                mode.get_encode_policy(main),
-            ));
+            policies.set_encode_policy(policies.create_encode_policy(mode.get_encode_policy(main)));
         }
 
         // Workers are registered before the router is built, but the P/D policy
@@ -102,5 +100,87 @@ impl RouterFactory {
         let router = GrpcPDRouter::new(ctx).await?;
 
         Ok(Box::new(router))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        config::{PolicyConfig, RouterConfig, SessionAffinityConfig},
+        core::{prepare_pool::PreparePoolRuntime, BasicWorkerBuilder, Worker},
+        policies::{LoadBalancingPolicy, SelectWorkerInfo, SessionAffinityPolicy},
+    };
+
+    /// The scope a pool's `dp_sticky` table reports, and the branch of a first
+    /// request keyed only on `x-custom-session`.
+    async fn table_of(policy: Arc<dyn LoadBalancingPolicy>) -> (&'static str, &'static str) {
+        let scope = policy
+            .as_any()
+            .downcast_ref::<SessionAffinityPolicy>()
+            .expect("dp_sticky")
+            .scope_label();
+        let workers: Vec<Arc<dyn Worker>> =
+            vec![Arc::new(BasicWorkerBuilder::new("http://w1:8000").build())];
+        let mut headers = http::HeaderMap::new();
+        headers.insert("x-custom-session", "session-1".parse().unwrap());
+        let info = SelectWorkerInfo {
+            headers: Some(&headers),
+            ..Default::default()
+        };
+        let (_, decision) = policy.select_with_decision(&workers, &info).await;
+        (scope, decision.branch)
+    }
+
+    #[tokio::test]
+    async fn every_pool_gets_the_configured_session_table() {
+        let pool =
+            PreparePoolRuntime::new(RouterConfig::default().resolved_prepare_pool().unwrap())
+                .unwrap();
+        // gRPC turns the session headers off: dp_sticky keys on x-session-id only.
+        for (connection_mode, branch) in [
+            (ConnectionMode::Http, "new"),
+            (ConnectionMode::Grpc { port: None }, "no_session"),
+        ] {
+            let grpc = matches!(connection_mode, ConnectionMode::Grpc { .. });
+            let config = RouterConfig {
+                policy: PolicyConfig::dp_sticky(),
+                mode: RoutingMode::PrefillDecode {
+                    prefill_urls: vec![],
+                    decode_urls: vec![],
+                    prefill_policy: None,
+                    decode_policy: None,
+                    encode: Default::default(),
+                },
+                connection_mode,
+                session_affinity: SessionAffinityConfig {
+                    session_id_headers: vec!["x-custom-session".to_string()],
+                    ..SessionAffinityConfig::default()
+                },
+                ..Default::default()
+            };
+            let ctx = Arc::new(
+                AppContext::from_config(config, 5, pool.handle())
+                    .await
+                    .unwrap(),
+            );
+            RouterFactory::install_pd_policies(&ctx);
+            let policies = &ctx.policy_registry;
+            let mut pools = vec![
+                ("regular", policies.get_default_policy()),
+                (
+                    "regular",
+                    policies.on_worker_added("hinted", Some("dp_sticky")),
+                ),
+                ("prefill", policies.get_prefill_policy()),
+                ("decode", policies.get_decode_policy()),
+            ];
+            if !grpc {
+                pools.push(("encode", policies.get_encode_policy()));
+            }
+            for (scope, policy) in pools {
+                assert_eq!(table_of(policy).await, (scope, branch), "grpc={grpc}");
+            }
+        }
     }
 }
