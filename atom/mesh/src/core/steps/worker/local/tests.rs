@@ -895,3 +895,16 @@ async fn an_atom_grpc_worker_whose_kv_event_sources_do_not_read_still_registers(
     assert!(ctx.worker_registry.get_by_url(&url).is_some());
     assert!(followed(&ctx).is_empty());
 }
+
+#[tokio::test]
+async fn a_vllm_grpc_worker_registers_and_is_not_followed() {
+    // vLLM's gRPC service reports no KV event sources to the router.
+    let service = vllm::vllm_engine_server::VllmEngineServer::new(FakeVllm::default());
+    let url = serve(Server::builder().add_service(service)).await;
+    let ctx = kv_events_context();
+    register(&ctx, json!({ "url": url })).await.unwrap();
+
+    let worker = ctx.worker_registry.get_by_url(&url).unwrap();
+    assert_eq!(worker.metadata().runtime_type, RuntimeType::Vllm);
+    assert!(followed(&ctx).is_empty());
+}
