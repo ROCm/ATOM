@@ -398,6 +398,10 @@ vllm serve <model> --enable-prefix-caching --kv-events-config \
 atomesh launch --backend vllm --policy cache_aware --kv-events --worker-urls http://<host>:8000
 ```
 
+A server with several DP ranks (vLLM `--data-parallel-size`) needs `--dp-aware` on the
+router, which follows each rank as `url@rank` at its own source: without it the router
+warns to register the worker DP-aware and follows none of its ranks.
+
 A worker that cannot report its sources is followed where the router is told its ranks
 publish, with `--kv-event-source`, once per DP rank. That is a worker reached over gRPC:
 `vllm serve --grpc` starts no HTTP server, so the router can read neither

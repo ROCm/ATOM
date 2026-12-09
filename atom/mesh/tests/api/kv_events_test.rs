@@ -255,6 +255,54 @@ async fn a_vllm_worker_is_followed_at_its_kv_event_sources() {
     worker.stop().await;
 }
 
+/// A vLLM server with two DP ranks serves both ranks' sources. Registered without
+/// `--dp-aware` it is one worker, which follows one rank: the router warns to register
+/// it DP-aware and follows none of the two, not rank 0 alone.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_vllm_dp_server_registered_without_dp_aware_is_not_followed() {
+    let mut worker = MockWorker::new(MockWorkerConfig {
+        port: 0,
+        worker_type: WorkerType::Regular,
+        health_status: HealthStatus::Healthy,
+        response_delay_ms: 0,
+        fail_rate: 0.0,
+    });
+    let url = worker.start().await.unwrap();
+    // As vLLM's DP2 server answers: each rank's port is the configured one plus its rank.
+    let source = |port: u16| {
+        json!({"enable_kv_cache_events": true, "publisher": "zmq",
+            "endpoint": format!("tcp://*:{port}"), "replay_endpoint": null, "buffer_steps": 10000,
+            "hwm": 100000, "max_queue_size": 100000, "topic": "kv"})
+    };
+    worker
+        .set_kv_event_sources(json!({"0": source(18760), "1": source(18761)}))
+        .await;
+    worker
+        .set_metrics(
+            r#"vllm:cache_config_info{block_size="128",effective_attention_block_size="128",engine="0"} 1.0"#,
+        )
+        .await;
+    let mut config = TestRouterConfig::random(3995);
+    config.backend = BackendType::Vllm;
+    config.kv_events = true;
+    let ctx = AppTestContext::new_with_config(config, vec![]).await;
+    let app = ctx.create_app().await;
+
+    let (status, created) = call(&app, "POST", "/workers", Some(json!({"url": url}))).await;
+    assert!(status.is_success(), "{status}");
+    // The job's status goes once every step of the registration ran, this one included.
+    registered(&app, &created).await;
+    let uri = format!("/workers/{}", created["worker_id"].as_str().unwrap());
+    let (status, worker_info) = call(&app, "GET", &uri, None).await;
+    assert_eq!(status, StatusCode::OK, "{worker_info}");
+    assert_eq!(worker_info["url"], url, "{worker_info}");
+    assert!(worker_info["job_status"].is_null(), "{worker_info}");
+    let (status, sources) = call(&app, "GET", "/kv_events/sources", None).await;
+    assert_eq!((status, sources), (StatusCode::OK, json!([])));
+    ctx.shutdown().await;
+    worker.stop().await;
+}
+
 /// A source declared to the router (`--kv-event-source`) is followed in place of the
 /// worker's report: the worker is asked neither for its sources nor, a vLLM one, for its
 /// block size. So is a worker followed that could answer neither, as one reached over
