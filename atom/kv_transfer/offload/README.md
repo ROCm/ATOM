@@ -125,12 +125,12 @@ Four rules carry the module:
 | `kv_store/client.py` | The store client protocol every KV-store backend implements (register/unregister/exists/put/get/close/stats), and `CallRefused`. |
 | `kv_store/keys.py` | Layout namespace (with each backend's own prefix), the prompt's 16-byte chunk hash chain, and object key spelling. |
 | `kv_store/layouts.py` | The layouts a KV store moves (dense, M3 PAGE, V4.1 replay PAGE, Kimi-K3's dense KV beside its state images) and the codec for each; a backend names the subset it moves. |
-| `kv_store/pool.py` | `TransferSlotPool`: the registered save/load slots in HBM, with quarantine. |
+| `kv_store/pool.py` | `TransferSlotPool`: the registered save/load slots (HBM; pinned host memory for the TCP subclass), with quarantine. |
 | `kv_store/save_pipeline.py` | Opt-in save pipeline (`ATOM_STORE_SAVE_BATCH_CHUNKS`, default 0): one sender thread per worker makes a save's lookups and puts, so the save thread packs the next batch while the previous one is put. |
 | `kv_store/scheduler.py`, `kv_store/worker.py` | The scheduler (digest-carrying requests, paced save retries, lookup helpers) and worker (windowed put/get through the pool, completion protocol) every KV-store backend extends. |
 | `mooncake_store/config.py` | The `mooncake_store.*` settings (per-NIC Store pools included), the startup refusals (layouts other than dense, M3 PAGE, V4.1 PAGE and Kimi-K3, DCP > 1, odd chunks), and the worker and scheduler classes for a layout (`store_worker_class`, `store_scheduler_class`). |
 | `mooncake_store/layouts.py` | Which layouts this connector moves (dense, M3 PAGE, V4.1 replay PAGE, Kimi-K3's dense KV). |
-| `mooncake_store/state_tier.py` | The per-request state tier on the Store: `StoreStateCodec` (checkpoint images over HBM lanes, GPUDirect), `StoreImageProbe` (image keys asked in the KV lookup), and the K3 tier's scheduler and worker over the Store's connector. |
+| `mooncake_store/state_tier.py` | The per-request state tier on the Store: `StoreStateCodec` (checkpoint images over two HBM lanes per codec: GPUDirect over RDMA; with `protocol=tcp` the lanes stay in HBM too), `StoreImageProbe` (image keys asked in the KV lookup), and the K3 tier's scheduler and worker over the Store's connector. |
 | `mooncake_store/keys.py` | The `atomkv1-` namespace prefix, Mooncake groups, and the taint marker key. |
 | `mooncake_store/nic.py` | One PCI-local RDMA device per worker. |
 | `mooncake_store/client.py` | Pure zero-copy `MooncakeDistributedStore` client, result codes, per-call counters. |
@@ -457,6 +457,11 @@ save: KV blocks --pack (Triton), in place--> run of slots of the worker's regist
 load: owners --batch_get_into--> run of slots of the registered pool --unpack (Triton), in place--> KV blocks
 ```
 
+That is the `protocol=rdma` path, whose pool is in HBM. With `protocol=tcp` the
+pool is page-locked host memory, nothing is packed in place, and every window
+goes through the staging buffer: pack, then a fenced copy into each slot (and
+the reverse).
+
 A window whose slots are one run of the HBM pool is one chunk-major buffer, and
 the dense codec packs or unpacks it in place with one kernel and one stream
 sync. The DSV4/M3 PAGE codec also restores (load only) a run of padded slots in
@@ -469,11 +474,13 @@ reverse).
 - One Store object is one (PP/TP rank, 256-token chunk): the dense codec's
   opaque bytes of that rank's layers, 16 blocks in one contiguous range
   (2.99-3.21 MB per stage on GLM-5.2 cpp4).
-- The pool is one HBM allocation per worker, registered with the Store client
+- The pool is one allocation per worker, registered with the Store client
   once and cut into chunk slots: a `save` region (default 256 MiB) and a `load`
-  region (default 1 GiB). The NIC reads and writes HBM directly (GPUDirect,
-  measured 45-49 GB/s per NIC into HBM); slots hold bytes only while a
-  transfer is in flight -- nothing is cached on the worker.
+  region (default 1 GiB). Over RDMA it is in HBM, which the NIC reads and
+  writes directly (GPUDirect, measured 45-49 GB/s per NIC into HBM); over TCP
+  it is page-locked host memory and each region is capped at 512 MiB (see
+  the settings below). Slots hold bytes only while a transfer is in flight --
+  nothing is cached on the worker.
 - Transfers move in windows of `usable region slots / max(threads, 4)`
   chunks -- at most a quarter of a region, so a transfer whose slots are
   quarantined (below) leaves the rest working. A save packs a window (highest chunks
@@ -760,8 +767,8 @@ settings. The same keys work in `kv_connector_extra_config` of
 | `mooncake_store.protocol` | `rdma` | Worker transfer protocol (`rdma` or `tcp`). Lookups always use tcp. |
 | `mooncake_store.local_hostname` | `ATOM_HOST_IP` / route IP | This host's reachable address for the Store clients. |
 | `mooncake_store.chunk_tokens` | 256 | Tokens per Store object; a multiple of the KV block size. |
-| `mooncake_store.load_pool_mib` | 1024 | Load region per worker, MiB. |
-| `mooncake_store.save_pool_mib` | 256 | Save region per worker, MiB. |
+| `mooncake_store.load_pool_mib` | 1024 | Upper bound of the load region per worker, MiB. With `protocol=tcp` the region is at most 512 MiB (8 windows of 64 MiB), or one chunk if that is larger. |
+| `mooncake_store.save_pool_mib` | 256 | Upper bound of the save region per worker, MiB; capped like the load region with `protocol=tcp`. |
 | `mooncake_store.save_abandon_timeout_s` | 300 | Seconds before the engine reclaims an unreported save's source; must be > 0. |
 | `max_pending_saves` | unbounded | Optional cap on saves in flight across requests (one per request at most either way). |
 
@@ -812,8 +819,18 @@ this worker config.
 - **Leases and timeouts.** A read lease lasts 10 s (`--default_kv_lease_ttl`);
   a get that completes later returns `LEASE_EXPIRED` and fails its load. Every
   transfer batch waits at most 60 s, hard-coded in Mooncake.
-- **HBM.** The pool (1.25 GiB per worker by default, plus 2 MiB to align it)
-  is allocated after the KV cache, and so are the staging buffers scattered
+- **Pinned host pool (`protocol=tcp`).** Socket I/O needs host addresses, so a
+  TCP worker's pool is registered, page-locked host memory
+  (`PinnedTCPTransferSlotPool`), each region bounded to 8 windows of 64 MiB,
+  and every pack and unpack goes through the block GPU connector's staging
+  buffer and a fenced copy. Nothing of the pool is held back from the KV
+  budget. RDMA workers keep the HBM pool below. The Kimi-K3 state tier's two
+  image lanes (`StoreStateCodec`) are still HBM tensors on TCP and are not part
+  of `kv_budget_reserve_bytes`; they were not before the host pool either. Each
+  codec holds two checkpoint images (`kimi_k3 offload: state tier up, entry=`
+  logs one image's size).
+- **HBM.** The RDMA pool (1.25 GiB per worker by default, plus 2 MiB to align
+  it) is allocated after the KV cache, and so are the staging buffers scattered
   windows go through: one per save and load thread, each at most
   `OFFLOAD_GPU_STAGING_MAX_BYTES` (48 MiB unset; a chunk larger than that
   refuses to start). The model runner holds both back from the KV budget

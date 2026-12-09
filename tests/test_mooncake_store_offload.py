@@ -4562,7 +4562,13 @@ def test_the_kv_budget_holds_back_the_transfer_pool_it_allocates(
     # staging buffer for each of the one save and one load thread.
     reserve = KVConnectorFactory.kv_budget_reserve_bytes(config)
     pool_bytes = (3 + 5) * (1 << 20) + (2 << 20)
-    assert reserve == pool_bytes + 2 * (48 << 20)
+    # TCP keeps its slots in pinned host memory: only the staging buffers come
+    # out of the KV budget. RDMA slots live in HBM and are held back as well.
+    assert reserve == 2 * (48 << 20)
+    rdma = _config(extra=_extra(save_pool_mib=3, load_pool_mib=5, protocol="rdma"))
+    assert KVConnectorFactory.kv_budget_reserve_bytes(rdma) == (
+        pool_bytes + 2 * (48 << 20)
+    )
     # Beside a P/D connector that reserves nothing, under `multi`, as
     # ATOM_KV_OFFLOAD composes it.
     multi = copy.copy(config)
@@ -4586,7 +4592,7 @@ def test_the_kv_budget_holds_back_the_transfer_pool_it_allocates(
     worker = MooncakeStoreOffloadConnector(config)
     try:
         worker.register_kv_caches(_kv_caches(), num_blocks=8)
-        # What registration allocates is what was held back for the pool.
+        # The pinned host pool is allocated outside the KV budget.
         assert worker._pool._backing.numel() == pool_bytes
     finally:
         worker.close()
@@ -4604,7 +4610,6 @@ def test_the_kv_budget_holds_back_a_staging_buffer_per_copy_thread(
     monkeypatch.setenv("OFFLOAD_GPU_STAGING_CHUNKS", "1000000")
     monkeypatch.delenv("OFFLOAD_GPU_STAGING_MAX_BYTES", raising=False)
     config = _registering_config()
-    pool_bytes = 2 * (1 << 20) + (2 << 20)
 
     def registered_buffer_bytes() -> int:
         worker = MooncakeStoreOffloadConnector(config)
@@ -4616,12 +4621,12 @@ def test_the_kv_budget_holds_back_a_staging_buffer_per_copy_thread(
             worker.close()
 
     reserve = KVConnectorFactory.kv_budget_reserve_bytes(config)
-    assert reserve == pool_bytes + 5 * (48 << 20)
+    assert reserve == 5 * (48 << 20)
     assert registered_buffer_bytes() == 48 << 20
     # A bound set in the environment is the one held back. 128-byte chunks.
     monkeypatch.setenv("OFFLOAD_GPU_STAGING_MAX_BYTES", "1000")
     reserve = KVConnectorFactory.kv_budget_reserve_bytes(config)
-    assert reserve == pool_bytes + 5 * 1000
+    assert reserve == 5 * 1000
     assert registered_buffer_bytes() == 7 * 128
     # One that cannot hold a chunk refuses to start.
     monkeypatch.setenv("OFFLOAD_GPU_STAGING_MAX_BYTES", "100")

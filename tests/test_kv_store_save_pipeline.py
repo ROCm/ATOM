@@ -11,6 +11,7 @@ from types import SimpleNamespace
 
 import pytest
 import test_mooncake_store_offload as offload
+import torch
 
 from atom.kv_transfer.offload.chunked_scheduler import (
     DENSE_PAGE_SOURCE_QUIESCENT_CHANNEL,
@@ -501,7 +502,13 @@ def test_copy_failure_drains_native_before_the_terminal(
             raise raised
         return copy(*args, **kwargs)
 
+    # A pool whose slots are host memory still fences the GPU its copies ran on.
+    worker._pool.device = torch.device("cpu")
+    worker._pool.copy_device = torch.device("cuda:0")
+    fenced = []
+
     def fence(device):
+        fenced.append(device)
         if fence_fails:
             raise RuntimeError("copy fence failed")
 
@@ -542,6 +549,7 @@ def test_copy_failure_drains_native_before_the_terminal(
         assert offload._store(later.save_operation) in _channels(worker)
         return
     assert not thread.is_alive() and not errors
+    assert fenced and set(fenced) == {worker._pool.copy_device}
     after = before | _channels(worker)
     stores = [c for c in after if c.channel == DENSE_PAGE_STORE_CHANNEL]
     assert stores == [offload._store(req.save_operation, False)]

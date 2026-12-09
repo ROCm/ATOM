@@ -11,9 +11,8 @@ chunk moves through:
   --``batch_put_from``--> the Store owners;
 * load: owners --``batch_get_into``--> a pool slot --copy, unpack--> KV blocks.
 
-The pool is in the worker GPU's HBM: the NIC reads and writes GPU memory
-directly, and no byte passes through host memory. This module adds the
-Mooncake Store's own part:
+RDMA uses GPU-resident slots. TCP uses registered pinned host slots and the
+block GPU connector's fenced staging copies. This module adds:
 
 * one PCI-local RDMA device per worker, and the Mooncake settings that would
   undo it (``_require_rdma_environment``);
@@ -64,7 +63,11 @@ from atom.kv_transfer.offload.mooncake_store.keys import (
 )
 from atom.kv_transfer.offload.mooncake_store.layouts import build_mooncake_codec
 from atom.kv_transfer.offload.mooncake_store.nic import requester_rdma_device
-from atom.kv_transfer.offload.mooncake_store.pool import Slot, TransferSlotPool
+from atom.kv_transfer.offload.mooncake_store.pool import (
+    PinnedTCPTransferSlotPool,
+    Slot,
+    TransferSlotPool,
+)
 from atom.kv_transfer.offload.mooncake_store.scheduler import (
     require_monotonic_clock_id,
 )
@@ -107,6 +110,10 @@ class MooncakeStoreOffloadConnector(KVStoreOffloadConnector):
 
     LABEL = "Mooncake Store offload"
     POOL_CLASS = TransferSlotPool
+
+    @classmethod
+    def _pool_class_for(cls, cfg: Any) -> type[TransferSlotPool]:
+        return PinnedTCPTransferSlotPool if cfg.protocol == "tcp" else cls.POOL_CLASS
 
     def __init__(self, config: Any) -> None:
         super().__init__(config)
@@ -223,7 +230,7 @@ class MooncakeStoreOffloadConnector(KVStoreOffloadConnector):
                 )
             )
             target.tensor.zero_()
-            _synchronize(pool.device)
+            _synchronize(pool.copy_device)
             put_rc = self._probe_transfer(
                 pool,
                 leased,
@@ -258,7 +265,7 @@ class MooncakeStoreOffloadConnector(KVStoreOffloadConnector):
                         "Mooncake Store startup probe: get returned "
                         f"{store_client.describe(get_rc)} for a {nbytes}-byte chunk"
                     )
-                _synchronize(pool.device)
+                _synchronize(pool.copy_device)
                 if not torch.equal(source.tensor, target.tensor):
                     raise RuntimeError(
                         "Mooncake Store startup probe: the chunk read back differs "
