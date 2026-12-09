@@ -891,6 +891,9 @@ def _any_greedy(batch: ScheduledBatch, all_greedy: bool) -> bool:
 
 
 class ModelRunner:
+    # Set after loading a model whose LM head owns a DP vocabulary shard.
+    lm_head_shards_dp_weights: bool = False
+
     # The verify head (`_bind_verify_head`), None where the logits are the
     # head output; whether this step deferred the previous verify's status
     # past the target's launch (`prepare_model`).
