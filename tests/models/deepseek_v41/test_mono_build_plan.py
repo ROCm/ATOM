@@ -77,8 +77,16 @@ def real_attention(single_rank, unallocated_moe, monkeypatch):
 
 def test_target_plan_from_config_is_the_models(flash_config, real_attention):
     model, _ = real_attention
-    with torch.device("meta"):
-        target = model.DeepseekV41ForCausalLM(flash_config, max_length=32)
+    # built in serving's dtype (``ModelRunner`` sets the config's torch_dtype
+    # before it builds the model): the compressor's norms are bf16, read in
+    # place by its launch (``compress_launch.compress_norms``)
+    dtype = torch.get_default_dtype()
+    torch.set_default_dtype(torch.bfloat16)
+    try:
+        with torch.device("meta"):
+            target = model.DeepseekV41ForCausalLM(flash_config, max_length=32)
+    finally:
+        torch.set_default_dtype(dtype)
     for deploy in TARGET_DEPLOYS:
         from_config = bp.of_target_config(flash_config, deploy)
         assert from_config == bp.of_target(target, deploy), deploy
@@ -149,7 +157,7 @@ def test_the_draft_last_stage_collapses_out_where_listed(flash_config, deploy):
         assert posts[:-1] == (base,) * (len(posts) - 1)
         assert posts[-1] == replace(base, collapse_out=out)
         last = plan.fused_builds(s, post=posts[-1])
-        assert all(b.post.collapse_out == out for b in last.values())
+        assert all(b.post.collapse_out == out for b in last)
         if out:
             assert len(last) == 1
         assert plan.scratch_need(s) <= plan.scratch_bytes
@@ -205,16 +213,16 @@ def test_the_target_never_collapses_out(flash_config, deploy):
 @pytest.mark.parametrize("tp", [2, 8])
 def test_the_target_shards_below_its_tp_threshold(flash_config, tp):
     """A target step's seams fold a rank's columns below the TP size's
-    ``UNSHARDED_FROM`` (TP2: the rows ``slice_x8`` serves), at every width
-    at a TP size without one but a token-parallel one; K1 and K2 alike.
-    TP2's switch lies between the measured 12 and 18 rows: with DSpark 5 a
-    target step is 6 rows a request, so 13..17 are never served."""
+    ``UNSHARDED_FROM`` (TP2: 13 rows), at every width at a TP size without
+    one but a token-parallel one; K1 and K2 alike. TP2's switch lies
+    between the measured 12 and 18 rows: with DSpark 5 a target step is 6
+    rows a request, so 13..17 are never served."""
     plan = bp.of_target_config(
         flash_config, bp.Deploy(tp=tp, kv_fp8=True, max_model_len=65536)
     )
     limit = bp.UNSHARDED_FROM.get(tp, plan.max_rows + 1)
     if tp == 2:
-        assert limit == k1.SLICE_X8_MAX_TOKENS + 1
+        assert plan.shard(12) and not plan.shard(18)
     for s in range(1, plan.max_rows + 1):
         want = s < limit and not plan.tok_par(s)
         assert plan.shard(s) == want, s
@@ -245,17 +253,27 @@ def test_placed_plan_keys_every_width(flash_config, deploy):
         assert len(keys) == len(plan.layers)
         post = plan.post_key(s)
         assert post.tokens == s and post.diag_off == plan.diag_off
-        for (key, ratio), build in plan.fused_builds(s).items():
-            assert build.pre == key and build.compress_ratio == ratio
+        builds = plan.fused_builds(s)
+        assert len(builds) == len(set(builds))
+        for shape, key in zip(plan.layers, keys):
+            if plan.fuses(s, shape, key) and plan.stage_post_keys(s) == (post,) * len(
+                keys
+            ):
+                build = plan.layer_build(s, key, shape)
+                assert build in builds
+                assert build.pre == key and build.compress_ratio == shape.compress_ratio
 
 
 @pytest.mark.parametrize("deploy", TARGET_DEPLOYS + DRAFT_DEPLOYS)
 def test_a_steps_kernels_are_every_build_its_forward_launches(flash_config, deploy):
-    """``StepPlan.kernels``: each layer's K1 and K2 (or K2a and K2b split), the
-    layer kernel builds over each K2 and the run kernel over each that runs
-    one, the column gathers, the compressor a ratio and the launches beside
-    the layers that serve the step (the Engram gate alone where a host layer
-    projects) -- each once, none None."""
+    """``StepPlan.kernels``: a fusing layer's layer kernel build, or the run
+    kernel over it where it runs one; a layer that does not fuse, or fuses
+    with a compressor in its launch (a step the compressor is not built for
+    runs it apart), its K1 and K2 (K2a and K2b split); the column gathers,
+    the compressor a ratio and the launches beside the layers that serve the
+    step (the Engram gate alone where a host layer projects) -- each once,
+    none None, and no build the step never launches: a fused layer's K1 or
+    K2 alone, a run layer's layer kernel build."""
     draft = deploy in DRAFT_DEPLOYS
     of = bp.of_draft_config if draft else bp.of_target_config
     plan = of(flash_config, deploy).with_scratch_placed()
@@ -263,23 +281,47 @@ def test_a_steps_kernels_are_every_build_its_forward_launches(flash_config, depl
     for s in range(block, plan.max_rows + 1, block):
         keys = plan.kernels(s)
         assert None not in keys and len(keys) == len(set(keys))
-        want = {*plan.layer_keys(s), *plan.col_gathers(s).values()}
+        want = {*plan.col_gathers(s).values()}
         want |= {plan.compress_key(s, ratio) for ratio, _ in plan.compress_eps}
         side = (
             plan.lm_head_key(s), plan.engram_key(s), plan.engram_gate_key(s),
             plan.draft_ctx_key(s), plan.draft_head_key(s),
         )  # fmt: skip
         want |= {key for key in side if key is not None}
-        if plan.split_k2:
-            want |= set(plan.post_key(s).halves())
-        else:
-            want |= set(plan.stage_post_keys(s))
-            for post in set(plan.stage_post_keys(s)):
-                fused = set(plan.fused_builds(s, post=post).values())
-                want |= fused
-                want |= {plan.run_build(b) for b in fused} - {None}
+        for shape, key, post in zip(
+            plan.layers, plan.layer_keys(s), plan.stage_post_keys(s)
+        ):
+            fused = None
+            if plan.layer_serves(s) and plan.fuses(s, shape, key):
+                fused = plan.layer_build(s, key, shape, post=post)
+                assert fused in plan.fused_builds(s, post=post)
+            if fused is not None:
+                want.add(plan.run_build(fused) or fused)
+            if fused is None or shape.compress_ratio:
+                want |= {
+                    key,
+                    *(plan.post_key(s).halves() if plan.split_k2 else (post,)),
+                }
         assert set(keys) == want, s
         assert plan.kernels(s) is keys
+
+
+@pytest.mark.parametrize("deploy", TARGET_DEPLOYS + DRAFT_DEPLOYS)
+def test_a_fused_layers_k1_alone_is_no_build(flash_config, deploy):
+    """A K1 build is a step's build only where a layer may run it alone: a
+    layer of that K1 that does not fuse, or fuses with a compressor."""
+    draft = deploy in DRAFT_DEPLOYS
+    of = bp.of_draft_config if draft else bp.of_target_config
+    plan = of(flash_config, deploy).with_scratch_placed()
+    block = plan.block_rows or 1
+    for s in range(block, plan.max_rows + 1, block):
+        apart = {
+            key
+            for shape, key in zip(plan.layers, plan.layer_keys(s))
+            if not plan.fuses(s, shape, key) or shape.compress_ratio
+        }
+        k1s = {k for k in plan.kernels(s) if isinstance(k, k1.AttnPreBuild)}
+        assert k1s == apart, s
 
 
 def test_the_launches_beside_the_layers_come_from_the_config(flash_config):

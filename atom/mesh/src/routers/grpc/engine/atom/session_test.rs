@@ -1445,7 +1445,7 @@ mod routed {
             .router_config
             .atom_grpc_session = true;
         for worker in workers {
-            context.worker_registry.register(Arc::clone(worker));
+            test_mocks::app_context::register_worker(&context, Arc::clone(worker));
         }
         context
     }
@@ -1529,7 +1529,7 @@ mod routed {
         // request releases the old instance's Session, whose call ends.
         context.worker_registry.remove_by_url(old.url());
         let new = worker(&new_url, WorkerType::Regular);
-        context.worker_registry.register(Arc::clone(&new));
+        test_mocks::app_context::register_worker(&context, Arc::clone(&new));
         tokio::time::sleep(SWEEP + Duration::from_millis(100)).await;
         let request = chat(&router);
         let mut new_call = accept(&mut new_calls, PROTOCOL_VERSION).await;
@@ -1565,14 +1565,15 @@ mod routed {
     }
 
     #[tokio::test]
-    async fn a_chat_runs_over_the_session() {
+    async fn a_chat_runs_over_the_session_after_atom_prepares_its_structured_output() {
         let (url, fake, mut calls) = serve("{}").await;
         let context = test_mocks::app_context_with_hf_tokenizer("m");
         let context = over_sessions(context, &[&worker(&url, WorkerType::Regular)]);
         let router = GrpcRouter::new(&context).await.unwrap();
+        let format = json!({"type": "json_schema", "json_schema": {"name": "a", "schema": {}}});
         let chat = json!({
             "model": "m", "messages": [{"role": "user", "content": "hi"}],
-            "max_completion_tokens": 8,
+            "max_completion_tokens": 8, "response_format": format,
         });
         let chat: ChatCompletionRequest = serde_json::from_value(chat).unwrap();
         let mut headers = http::HeaderMap::new();
@@ -1585,8 +1586,17 @@ mod routed {
 
         let mut call = accept(&mut calls, PROTOCOL_VERSION).await;
         let (spec, _, _) = one_request(&mut call).await;
-        // The chat carries no StructuredOutput, so ATOM is asked to prepare none.
-        assert!(fake.asked.lock().is_empty());
+        // ATOM was asked first, with the chat's fields and the request's own.
+        let asked = fake.asked.lock().clone();
+        let [asked] = &asked[..] else {
+            panic!("{asked:?}")
+        };
+        let carried = asked.structured_output.as_ref().unwrap();
+        let carried_format = carried.response_format_json.as_deref().unwrap();
+        assert_eq!(
+            serde_json::from_str::<Json>(carried_format).unwrap(),
+            format
+        );
         let id = spec.external_request_id.as_deref().unwrap();
         assert!(id.starts_with("chatcmpl-"), "{id}");
         assert_eq!(max_tokens(&spec), Some(8));
@@ -1596,6 +1606,16 @@ mod routed {
             spec.dp_parent_session_id.as_deref(),
         );
         assert_eq!(ids, (Some("turns"), Some("root")));
+        // The RequestSpec's sampling is the request's, with the fields ATOM derived.
+        let derived = derived();
+        let expected = pb::SamplingParams {
+            required_channel: derived.required_channel,
+            json_schema: derived.json_schema,
+            structured_tool_format: derived.structured_tool_format,
+            structured_reasoning_end: derived.structured_reasoning_end,
+            ..asked.sampling.clone().unwrap()
+        };
+        assert_eq!(spec.sampling, Some(expected));
 
         let ended = done(vec![(completion(spec.seq_id, "eos"), vec![11])]);
         call.outbound.send(ended).unwrap();
