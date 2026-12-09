@@ -346,7 +346,8 @@ def test_a_later_head_is_a_delta_round_with_its_range_diff(pr):
 
 def test_only_this_skills_own_reviews_are_rounds(pr):
     """Not the author, not another account carrying a block, not a review without a
-    block, not this head, and one head once."""
+    block; the newest of this skill's cards decides. A newest card at this head never
+    reaches the round: the run stops on it (card_at_head)."""
     root, work = pr
     meta = json.loads((work / "pr_meta.json").read_text(encoding="utf-8"))
     b, c, d = "b" * 40, "c" * 40, "d" * 40
@@ -356,11 +357,12 @@ def test_only_this_skills_own_reviews_are_rounds(pr):
         posted(c, ["r1.1.8"], user="other", at="2026-12-01T02:00:00Z"),
         posted(d, ["r1.1.1"], at="2026-12-01T03:00:00Z"),
         posted(d, ["r1.1.1"], at="2026-12-01T04:00:00Z"),
-        posted(meta["headRefOid"], ["r2.1.1"], at="2026-12-01T05:00:00Z"),
     ]
     info = _scope.round_of(meta, rows, root)
     assert info["round"] == 2 and info["old_head"] == d
     assert _scope.prior_open(meta, rows) == [{"id": "r1.1.1"}]
+    at_head = posted(meta["headRefOid"], ["r2.1.1"], at="2026-12-01T05:00:00Z")
+    assert _scope.card_at_head(meta, [*rows, at_head])[0] is at_head
 
 
 def test_a_maintainers_review_with_a_forged_block_is_not_a_round(pr):
@@ -483,14 +485,12 @@ def test_a_review_edited_after_it_was_submitted_carries_no_block(pr, edit, strip
     assert "was edited, so it carries no valid review-pr block" in line
 
 
-@pytest.mark.parametrize("state", ["PENDING", "DISMISSED"])
-def test_a_pending_or_dismissed_review_is_no_round(pr, state):
-    """A PENDING review is not submitted, so nobody else sees it, and a DISMISSED one a
-    maintainer declared void: even holding a block, neither counts as a round nor
-    resets one."""
+def test_a_pending_review_is_no_round(pr):
+    """A PENDING review is not submitted, so nobody else sees it: even holding a
+    block, it neither counts as a round nor resets one."""
     root, work = pr
     pending = dict(posted("c" * 40, ["r1.1.9"], at="2026-12-02T00:00:00Z", rnd=2))
-    pending["state"] = state
+    pending["state"] = "PENDING"
     post(work, posted("b" * 40, ["r1.1.1"]), pending)
     line, _ = scope(root, work)
     assert "round 2" in line and "carries no" not in line
@@ -551,44 +551,53 @@ def test_the_round_is_the_carried_blocks_plus_one_even_at_a_head_seen_before(pr)
     assert _scope.prior_open(meta, rows) == [{"id": "r2.1.1"}]
 
 
-def test_a_second_run_at_the_head_of_the_newest_card_is_refused(pr):
-    """The newest card is at the PR's head and its block carries that round's open
-    findings: a second run would count the round again with none of them carried, so
-    record stops (4) and writes no scope.json. A card at the head that is not the newest
-    (the PR came back to it) is a new round."""
+@pytest.mark.parametrize(
+    "ids, says",
+    [(["r1.1.1"], "and drop the 1 open finding(s) it carries"), ([], "again; review")],
+    ids=["open-findings", "lgtm"],
+)
+def test_a_second_run_at_the_head_of_the_newest_card_is_refused(pr, capsys, ids, says):
+    """The newest card is at the PR's head with a valid block: a second card would count
+    its round again, and drop the open findings it carries when it carries any, so
+    record stops (4), writes no scope.json and says which. A card at the head that is not
+    the newest (the PR came back to it) is a new round."""
     root, work = pr
     meta = json.loads((work / "pr_meta.json").read_text(encoding="utf-8"))
     head = meta["headRefOid"]
-    post(work, posted(head, ["r1.1.1"]))
+    post(work, posted(head, ids))
     assert _scope.record(work, root) == 4
     assert not (work / _scope.RECORD).exists()
+    assert says in capsys.readouterr().err
     post(
         work,
         posted(head, ["r1.1.1"]),
         posted("c" * 40, ["r2.1.1"], at="2026-12-02T00:00:00Z", rnd=2),
     )
-    assert _scope.carrying_card_at_head(meta, _scope.reviews(work)) is None
+    assert _scope.card_at_head(meta, _scope.reviews(work)) is None
 
 
 @pytest.mark.parametrize(
     "change",
-    [
-        FORGED_EDIT[0],
-        {"body": "LGTM", **FORGED_EDIT[0]},
-        {"state": "DISMISSED"},
-    ],
-    ids=["edited-card", "edited-approval", "dismissed-card"],
+    [FORGED_EDIT[0], {"body": "LGTM", **FORGED_EDIT[0]}],
+    ids=["edited-card", "edited-approval"],
 )
-def test_a_review_at_the_head_that_carries_nothing_does_not_refuse(pr, change):
-    """Only a card whose block carries open findings is protected: an edited card (its
-    block void), an edited plain approval, or a dismissed card at the head carries none
-    a second run could drop, so the run goes on as a full round."""
+def test_an_edited_review_at_the_head_resets_the_round_like_any(pr, change):
+    """An edited review is no valid block wherever it is: newest at the PR's head, after
+    an older card at another head, it resets the round -- a full round carrying none
+    of the older card's findings -- and refuses nothing."""
     root, work = pr
     meta = json.loads((work / "pr_meta.json").read_text(encoding="utf-8"))
-    post(work, dict(posted(meta["headRefOid"], ["r1.1.1"]), **change))
-    assert _scope.carrying_card_at_head(meta, _scope.reviews(work)) is None
-    line, _ = scope(root, work)
-    assert "round 1" in line or "carries no" in line
+    older = posted("b" * 40, ["r1.1.9"])
+    newest = dict(
+        posted(meta["headRefOid"], ["r2.1.1"], at="2026-12-02T00:00:00Z", rnd=2),
+        **change,
+    )
+    rows = [older, newest]
+    assert _scope.card_at_head(meta, rows) is None
+    info = _scope.round_of(meta, rows, root)
+    assert "reset" in info and _scope.prior_open(meta, rows) == []
+    post(work, *rows)
+    assert _scope.record(work, root) == 0
 
 
 @pytest.mark.parametrize("rnd", [0, -1, True, "2", None])
@@ -857,19 +866,28 @@ def test_fetch_saves_reviews_jsonl_from_the_raw_pages(tmp_path):
     assert _scope.main(["reviews", str(tmp_path)]) == 3
 
 
-def test_inline_comments_leave_out_githubs_bots(tmp_path):
-    """GitHub's Bot accounts' inline comments are left out; a human's are kept, the
-    reviewer's own included."""
+def test_inline_comments_are_every_one_whole_a_bots_said(tmp_path):
+    """Every inline comment with a body is in comments.txt, whole: a bot's too (a
+    review bot's comment is what a finding restating it names), said to be a bot's."""
+    long = "x" * 400
     rows = [
         {"user": {"login": "me", "type": "User"}, "body": "mine", "path": "a.py"},
-        {"user": {"login": "copilot", "type": "Bot"}, "body": "bot", "path": "a.py"},
+        {
+            "user": {"login": "copilot", "type": "Bot"},
+            "body": f"a\n{long}",
+            "path": "a.py",
+        },
         {"user": {"login": "maint", "type": "User"}, "body": "fix", "path": "b.py"},
+        {"user": {"login": "maint", "type": "User"}, "body": " ", "path": "b.py"},
     ]
     rows[2]["line"] = 7
     (tmp_path / "review_comments.json").write_text(json.dumps(rows), encoding="utf-8")
     assert _scope.inline_lines(rows) == [
         "[INLINE me] a.py:",
         "  mine",
+        "[INLINE copilot (bot)] a.py:",
+        "  a",
+        f"  {long}",
         "[INLINE maint] b.py:7",
         "  fix",
     ]

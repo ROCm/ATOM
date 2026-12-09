@@ -104,6 +104,7 @@ def scoped_trees(top, base_tree, head_tree):
     head = commit(root, head_tree, "head")
     meta = {"number": 7, "title": "t", "baseRefOid": base, "headRefOid": head}
     (work / "pr_meta.json").write_text(json.dumps(meta), encoding="utf-8")
+    (work / "review_comments.json").write_text("[]", encoding="utf-8")
     # pr.diff as fetch.sh writes it: its merge_base_diff.
     env = dict(
         GIT, WORK=str(work), PROJECT_ROOT=str(root), SKILLS_ROOT=str(SKILL.parent)

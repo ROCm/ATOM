@@ -46,8 +46,11 @@ reads a field of a line it rejected, and a rejection never drops the finder: a r
 line, and a FIRE or FILED with no accepted finding, each leave the review at
 best NOT VERIFIED, its Panel line naming them (nothing checked them, so a clean card
 would claim what nobody verified). `core_files` holds an entry for each backbone file
-(TIER1 or TIER2 in rules.json `tiers`, triage.py's alone: no finder restates a tier);
-an entry nothing asked for is not read.
+(TIER1 or TIER2 in rules.json `tiers`, triage.py's alone: no finder restates a tier).
+Every object a model writes holds exactly its keys (keys_problem): steps.json the
+sections and entries the skeleton wrote, a ledger entry's `finding` only on FILED, a
+finding line, a ballot row and card.json their own fields; a key nothing reads is
+refused, never dropped unseen.
 Nothing here parses text: the files are read with json.loads and git answers which
 files exist; the hidden block of a posted review is the text after its one fixed
 marker.
@@ -55,12 +58,16 @@ marker.
 What the agents wrote is read through read_bytes: never through a link, only a regular
 file, at most MAX_FILE bytes. The run's facts (scope.json, rules.json, pr_meta.json,
 prior.jsonl, written by fetch.sh before any review step), union.jsonl and the seats are
-this module's and fetch.sh's; a reader writes only its own seat.
+this module's and fetch.sh's; a reader writes only its own seat. A run is a directory
+holding fetch.sh's RUN_MARK, and one whose fetch finished holds ARTIFACTS, which fetch.sh
+writes last (is_fetched): every step but the skeleton refuses any other.
 
 Each stage owns its outputs and deletes them, and every later stage's, on entry, before
 any check, the last stage's first: `gate` card.md, verdict.json and panel_tally.json,
-`union` those, the seats, panel.json and union.jsonl. So a stage that refuses or
-crashes leaves nothing of an earlier run for the next stage to read.
+`union` those, the seats, panel.json and union.jsonl. Each file it writes is written
+whole or not at all (write_whole), a seat made whole and renamed into place. So a stage
+that refuses or crashes leaves nothing of an earlier run, nor a file cut short, for the
+next stage to read.
 
 `union` takes one or more finder directories, each named once, and reads each once:
 one whose card.json or steps.json is unreadable or incomplete is dropped, and then
@@ -75,8 +82,9 @@ place on the command line; nothing is merged here. Each open finding of the last
 joins the union too, as it was carried (`"prior": true`). Nothing of a finder's
 reasoning (`refutation`, steps.json) is in the union. `seat` makes a verifier's own
 directory with only what a verifier reads. Each verifier writes `ballot.jsonl`, one
-{"id", "vote": SURVIVED|KILLED, "why", "sev"?, "duplicate_of"?} a finding; a ballot
-with any line that is no vote, or that cannot be read, is no ballot at all.
+{"id", "vote": SURVIVED|KILLED, "why", "sev"?, "sev_why"?, "duplicate_of"?} a finding;
+a ballot with any line that is no vote, that stops short of a finding, or that cannot
+be read, is no ballot at all.
 
 `gate <work>` takes every seat under WORK/seats (union wipes them), reads every file it
 decides from once, in one invocation, and decides from those bytes; any error ends in
@@ -89,8 +97,10 @@ the severity it was carried with; closed on a majority KILLED, the card naming i
 the first closing vote's `why`; short of a majority, undecided and kept open. A new
 finding that would be posted but restates one still open is a repeat: that one is
 carried, not posted again, at the highest of its own severity and the repeats'. Ids
-are unique: `union` and `gate` refuse a union in which two findings share one. The
-card lists the open ones apart from the new findings,
+are unique: `union` and `gate` refuse a union in which two findings share one. A
+finding is shown where decide places it (shown_as): itself, or under the finding it
+folded into; each list on the card is most severe first, and the Nit cap cuts a Nit
+with what folded into it. The card lists the open ones apart from the new findings,
 counted in the Review line by their severity, and the hidden block holds them for the
 next round. Only when every check passes (the union union makes now, a seat voted
 where there is a finding, the scope is whole, the whole card within BODY_CAP, nothing
@@ -114,8 +124,9 @@ SEVERITY = {"red": "🔴", "warn": "⚠️", "nit": "📝", "pre-existing": "�
 RANK = ("pre-existing", "nit", "warn", "red")
 IMPORTANT = ("red", "warn")
 # A finding's text fields, each required, and the optional ones: what the readers see.
+# `raised_by` is the login of a review or comment already on the PR the finding restates.
 TEXT = ("file", "sev", "class", "problem", "action")
-OPTIONAL_TEXT = ("via",)
+OPTIONAL_TEXT = ("via", "raised_by")
 SIDES = ("head", "base")
 FIELDS = (*TEXT, *OPTIONAL_TEXT, "side", "line", "missed")
 # The finder's own reasoning (Step 7.6), required of a finding line and never in the
@@ -138,6 +149,8 @@ CHECKS = ("1", "2", "3", "4", "5", "6")
 TIERS = ("TIER1", "TIER2", "TIER3")
 STATUSES = ("COVERED", "GAP", "N/A")
 LEDGER = ("FIRE", "FILED", "CLEAR", "N/A")
+# steps.json's sections, each as the skeleton writes it.
+STEP_SECTIONS = ("priors", "answers", "diagnostic", "core_files", "ledger")
 DISPOSITIONS = ("fixed", "still_open", "withdrawn")
 MAX_NITS = 3
 # From this round an Important finding still open asks for another approach.
@@ -156,6 +169,8 @@ SCOPE = "scope.json"
 RULES = "rules.json"
 META = "pr_meta.json"
 REQUIREMENT = "validation_requirement.json"
+# The PR's inline comments, as GitHub's REST API returned them (fetch.sh pr_reviews).
+INLINE = "review_comments.json"
 SEATS = "seats"
 # What each stage writes, the last stage's first; a stage deletes its own and every
 # later stage's on entry, in this order, so what is left after a failed delete is
@@ -181,7 +196,9 @@ CARRY = "<!-- review-pr:"
 CARRY_END = " -->"
 # A verifier's seat: union.jsonl, a copy of every fact fetch.sh wrote (its own list,
 # ARTIFACTS: the CI evidence a K5 finding quotes included -- copied, never linked, so no
-# seat can change what another reads), and the two trees -- never a finder's steps.json.
+# seat can change what another reads), and the two trees -- never a finder's file.
+# fetch.sh writes ARTIFACTS last, whole: a run holding it is a fetch that finished
+# (is_fetched).
 ARTIFACTS = "artifacts.txt"
 # A run's mark: fetch.sh writes it into the directory it takes, before anything else and
 # never on ARTIFACTS, so no seat holds one (is_work).
@@ -270,9 +287,22 @@ def jsonl_bytes(rows):
     return "".join(json.dumps(r, ensure_ascii=True) + "\n" for r in rows).encode()
 
 
+def write_whole(path, data):
+    """`data` (bytes) at `path`, whole or not at all: written beside it under a name no
+    step reads, then renamed over it, so a write cut short (a kill, a full disk) never
+    leaves a file the next step takes for finished."""
+    path = pathlib.Path(path)
+    part = path.with_name(f".{path.name}.part-{os.getpid()}")
+    try:
+        part.write_bytes(data)
+        os.replace(part, path)
+    finally:
+        part.unlink(missing_ok=True)
+
+
 def write_jsonl(path, rows):
     """`rows` written as jsonl_bytes."""
-    pathlib.Path(path).write_bytes(jsonl_bytes(rows))
+    write_whole(path, jsonl_bytes(rows))
 
 
 def json_bytes(data):
@@ -285,7 +315,7 @@ def json_bytes(data):
 
 def write_json(path, data):
     """`data` written as json_bytes."""
-    pathlib.Path(path).write_bytes(json_bytes(data))
+    write_whole(path, json_bytes(data))
 
 
 def text(value):
@@ -298,6 +328,17 @@ def text(value):
         and len(value) <= MAX_FIELD
         and value.splitlines() == [value]
     )
+
+
+def keys_problem(obj, required, optional=()):
+    """Why the object `obj` does not hold exactly its keys, or '': every one of
+    `required`, any of `optional`, and nothing else. A key a model misspelled or added is
+    refused where it is read, never dropped unseen."""
+    lacks = [k for k in required if k not in obj]
+    extra = sorted(k for k in obj if k not in (*required, *optional))
+    if lacks:
+        return f"lacks {', '.join(lacks)}"
+    return f"holds {', '.join(map(repr, extra))}, which nothing reads" if extra else ""
 
 
 def plain_name(name):
@@ -369,6 +410,20 @@ def commit_of(root, oid):
     return oid
 
 
+def commenters(meta, inline):
+    """The logins of everyone who wrote on the PR: a review or a comment (pr_meta.json's
+    `author.login`) or an inline comment (review_comments.json's `user.login`), bots
+    among them; a finding's `raised_by` names one of them."""
+    rows = [*(meta.get("reviews") or ()), *(meta.get("comments") or ())]
+    logins = {(r.get("author") or {}).get("login") for r in rows if isinstance(r, dict)}
+    if not isinstance(inline, list):
+        raise PanelError(f"{INLINE} is not a list of comments")
+    logins |= {
+        (c.get("user") or {}).get("login") for c in inline if isinstance(c, dict)
+    }
+    return {x for x in logins if isinstance(x, str) and x}
+
+
 class Round:
     """What a finding is checked against, each file read once: this round (scope.json,
     from _scope.py: the round, the delta, the Scope line), the rules and each PR file's
@@ -428,6 +483,7 @@ class Round:
             )
         self.files = None if files is None else list(files)
         self.backbone = [p for p, t in (self.tiers or {}).items() if t != "TIER3"]
+        self.commenters = commenters(self.meta, read_json(work / INLINE))
         # Whether triage requires runtime evidence (validation.txt says why): the one
         # fact that tells the Validation line's N/A from its NOT RUN.
         requirement = read_json(work / REQUIREMENT)
@@ -489,6 +545,9 @@ def out_of_scope(finding, rnd):
 
 def problems(finding, rnd):
     """What is wrong with one finding object, as sentences."""
+    keys = keys_problem(finding, (), (*FIELDS, REFUTATION))
+    if keys:
+        return [keys]
     bad = [f"{k} is not one line of text" for k in TEXT if not text(finding.get(k))]
     bad += [
         f"{k} is not one line of text"
@@ -516,6 +575,9 @@ def problems(finding, rnd):
         bad.append(f"{where} is not a file at the {side}")
     elif line is not None and not 1 <= line <= rnd.site(where, side):
         bad.append(f"line {line} is not a line of {where} at the {side}")
+    raised_by = finding.get("raised_by")
+    if raised_by is not None and raised_by not in rnd.commenters:
+        bad.append(f"raised_by {raised_by!r} wrote no review or comment on the PR")
     if type(missed) is not bool:
         bad.append("missed is not true or false")
     elif missed and (sev not in IMPORTANT or rnd.number < 2):
@@ -534,11 +596,14 @@ def card_problem(card, required):
     evidence (Round.required)."""
     if not isinstance(card, dict) or not text(card.get("what")):
         return f"{CARD} needs `what`, one line"
+    why = keys_problem(card, ("what", "validation"))
+    if why:
+        return f"{CARD} {why}"
     why = validation_problem(card.get("validation"), required)
     return f"{CARD} `validation`: {why}" if why else ""
 
 
-# The Validation line's states with no evidence (SKILL.md Step 8): N/A, nothing to
+# The Validation line's states with no evidence (SKILL.md Step 7.6a): N/A, nothing to
 # validate; NOT RUN, evidence the PR needs and nobody ran.
 NO_EVIDENCE = ("N/A", "NOT RUN")
 # The commit an author names: a git object name, or `unstated` when they name none.
@@ -601,27 +666,41 @@ def validation_line(v):
     return "; ".join(parts)
 
 
-def entries(steps, key, names, shape):
-    """Problems of one section of steps.json: an object holding every one of `names`,
-    each value of `shape` (a text, or an object of enum fields and a `why`); an entry
-    not in `names` is not read."""
+def entries(steps, key, names, shape, optional=None):
+    """Problems of one section of steps.json: an object holding exactly `names`, each
+    value of `shape` -- a text, or an object of its enum fields, a `why`, the keys
+    `optional(value)` allows, and nothing else."""
     section = steps.get(key)
     if not isinstance(section, dict):
         return [f"{key} is not an object"]
     bad = [f"{key} lacks {n}" for n in names if n not in section]
+    bad += [
+        f"{key} holds {n!r}, which it was not asked for"
+        for n in section
+        if n not in names
+    ]
     for name in names:
         if name not in section:
             continue
         value = section[name]
         if shape is None:
-            ok = text(value)
-        else:
-            ok = isinstance(value, dict) and text(value.get("why"))
-            ok = ok and all(value.get(k) in allowed for k, allowed in shape.items())
-        if not ok:
-            bad.append(
-                f"{key}[{name!r}] is not {'one line' if shape is None else shape}"
-            )
+            if not text(value):
+                bad.append(f"{key}[{name!r}] is not one line")
+            continue
+        if not isinstance(value, dict):
+            bad.append(f"{key}[{name!r}] is not an object")
+            continue
+        why = [k for k, allowed in shape.items() if value.get(k) not in allowed]
+        if why:
+            bad.append(f"{key}[{name!r}] {why[0]} is not one of {shape[why[0]]}")
+            continue
+        if not text(value.get("why")):
+            bad.append(f"{key}[{name!r}] why is not one line")
+            continue
+        extra = optional(value) if optional else ()
+        keys = keys_problem(value, ("why", *shape), extra)
+        if keys:
+            bad.append(f"{key}[{name!r}] {keys}")
     return bad
 
 
@@ -629,14 +708,23 @@ def step_problems(steps, rnd):
     """What steps.json leaves undone: a prior open finding without its disposition, an
     answer, a check, a backbone file or a derived rule without its entry. A backbone
     file's tier is triage.py's alone (rules.json `tiers`); its entry holds what the
-    finder found, not the tier again."""
+    finder found, not the tier again. It holds exactly the sections and entries the
+    skeleton wrote, each entry its own keys: only a FILED verdict names a `finding`."""
     if not isinstance(steps, dict):
         return [f"{STEPS} is not an object"]
-    bad = entries(steps, "priors", list(rnd.prior), {"disposition": DISPOSITIONS})
+    sections = keys_problem(steps, STEP_SECTIONS)
+    bad = [f"{STEPS} {sections}"] if sections else []
+    bad += entries(steps, "priors", list(rnd.prior), {"disposition": DISPOSITIONS})
     bad += entries(steps, "answers", ANSWERS, None)
     bad += entries(steps, "diagnostic", CHECKS, None)
     bad += entries(steps, "core_files", rnd.backbone, {"status": STATUSES})
-    return bad + entries(steps, "ledger", rnd.rules, {"verdict": LEDGER})
+    return bad + entries(
+        steps,
+        "ledger",
+        rnd.rules,
+        {"verdict": LEDGER},
+        lambda v: ("finding",) if v["verdict"] == "FILED" else (),
+    )
 
 
 def read_finder(finder, work, rnd):
@@ -691,6 +779,9 @@ def finding_line(finding):
     out += f" {code(finding['action'])}"
     if finding.get("missed"):
         out += " (old code, missed in an earlier round)"
+    if finding.get("raised_by"):
+        # A login in a code span: named, never an @-mention that notifies it.
+        out += f" (also raised by {code(finding['raised_by'])})"
     return out + f" [{code(finding['id'])}]" + folded_lines(finding)
 
 
@@ -882,6 +973,43 @@ def finder_dirs(finders, work):
     return dirs
 
 
+def finder_run(finder):
+    """The run a finder directory is fetch.sh's for (render.sh finder): its parent, a
+    run whose fetch finished, and the directory one the run made for a finder -- it
+    holds the steps.json the skeleton wrote there, which no other directory of a run
+    does. PanelError otherwise."""
+    finder = pathlib.Path(finder)
+    run = finder.resolve().parent
+    unfit = unfit_work("finder", run)
+    if unfit:
+        raise PanelError(unfit)
+    finder_dirs([finder], run)
+    steps = finder / STEPS
+    if not steps.is_file() or steps.is_symlink():
+        raise PanelError(f"{finder} holds no {STEPS}: fetch.sh made no finder there")
+    return run
+
+
+def seat_run(seat_dir):
+    """The run a seat is `seat`'s for (render.sh refuter): a directory under the run's
+    SEATS, the run's fetch finished, holding the union and the list `seat` wrote into
+    it. PanelError otherwise."""
+    seat_dir = pathlib.Path(seat_dir)
+    run = seat_dir.resolve().parent.parent
+    if seat_dir.resolve().parent.name != SEATS or not plain_name(seat_dir.name):
+        raise PanelError(
+            f"not a seat: `_panel.py seat` makes one under <WORK>/{SEATS}/"
+        )
+    unfit = unfit_work("refuter", run)
+    if unfit:
+        raise PanelError(unfit)
+    for name in (UNION, ARTIFACTS):
+        f = seat_dir / name
+        if not f.is_file() or f.is_symlink():
+            raise PanelError(f"holds no {name}: `_panel.py seat` made no seat there")
+    return run
+
+
 def collect(work, dirs, rnd):
     """(union rows, panel.json, the first finder's card) as `union` makes them from the
     finder directories: the one computation `union` writes and `gate` checks what it
@@ -963,43 +1091,55 @@ def check(work, finder):
 
 def seat_facts(work):
     """What a verifier reads besides union.jsonl: every file fetch.sh lists as written
-    (ARTIFACTS, the one list of the run's facts), less a finder's steps.json -- the facts
-    every finding cites, never a finder's reasoning. A fact fetch adds is in every seat
-    without a second list here to keep in step."""
+    (ARTIFACTS, the one list of the run's facts; no finder's file is on it) -- the facts
+    every finding cites. A fact fetch adds is in every seat without a second list here
+    to keep in step."""
     names = read_bytes(work / ARTIFACTS).decode("utf-8").split()
     facts = []
     for name in names[1:] if names[:1] == ["artifacts:"] else names:
         p = pathlib.PurePosixPath(name)
-        if p.is_absolute() or ".." in p.parts or p.name == STEPS:
-            continue
+        if p.is_absolute() or ".." in p.parts:
+            raise PanelError(f"{ARTIFACTS} names {name!r}, no path in the run")
         facts.append(p)
     return facts
 
 
 def seat(work, name):
     """A verifier's own directory under WORK/seats, with only what it reads, and its own
-    ARTIFACTS naming exactly the facts copied into it."""
+    ARTIFACTS naming exactly the facts copied into it. It is made whole beside the
+    seats and renamed into place, so a seat cut short is never one the gate counts."""
     work = pathlib.Path(work)
     if not plain_name(name):
         raise PanelError(f"seat name {name!r} is not {NAME.pattern}")
     d = work / SEATS / name
-    d.mkdir(parents=True, exist_ok=False)
-    copied = []
-    for f in [pathlib.PurePosixPath(UNION)] + seat_facts(work):
-        if (work / f).is_file() and not (work / f).is_symlink():
-            (d / f).parent.mkdir(parents=True, exist_ok=True)
-            (d / f).write_bytes((work / f).read_bytes())
-            copied.append(str(f))
-    (d / ARTIFACTS).write_text(f"artifacts: {' '.join(copied[1:])}\n", encoding="utf-8")
-    for t in SEAT_TREES:
-        if (work / t).is_dir():
-            (d / t).symlink_to((work / t).resolve(), target_is_directory=True)
+    if os.path.lexists(d):
+        raise PanelError(f"{d} exists: a seat is made once")
+    part = work / f".{SEATS}-{name}.part-{os.getpid()}"
+    try:
+        part.mkdir()
+        copied = []
+        for f in [pathlib.PurePosixPath(UNION)] + seat_facts(work):
+            if (work / f).is_file() and not (work / f).is_symlink():
+                (part / f).parent.mkdir(parents=True, exist_ok=True)
+                (part / f).write_bytes((work / f).read_bytes())
+                copied.append(str(f))
+        listed = f"artifacts: {' '.join(copied[1:])}\n"
+        (part / ARTIFACTS).write_text(listed, encoding="utf-8")
+        for t in SEAT_TREES:
+            if (work / t).is_dir():
+                (part / t).symlink_to((work / t).resolve(), target_is_directory=True)
+        d.parent.mkdir(exist_ok=True)
+        part.rename(d)
+    finally:
+        if os.path.lexists(part):
+            shutil.rmtree(part)
     return d
 
 
 def ballot(path, ids):
     """({finding id: row}, [void lines]) of one seat. A ballot with any void line (a
-    malformed row, a finding voted on twice) or that cannot be read is no ballot at
+    malformed row, a finding voted on twice, a finding not voted on) or that cannot be
+    read is no ballot at
     all: the seat did not vote (prompts/refuter.md)."""
     seat_name = path.parent.name
     if not os.path.lexists(path):
@@ -1017,13 +1157,24 @@ def ballot(path, ids):
         count[row["id"]] += 1
         rows[row["id"]] = row
     void += [f"{seat_name}: {f} voted {n} times" for f, n in count.items() if n > 1]
+    missing = sorted(set(ids) - set(count))
+    if lines and missing and not void:
+        # A ballot votes on every finding (prompts/refuter.md): one that stops short was
+        # cut off, and its votes are not the reader's whole verdict.
+        void.append(f"{seat_name}: no vote on {', '.join(missing)}")
     return ({} if void else rows), void
+
+
+BALLOT_KEYS = (("id", "vote", "why"), ("sev", "sev_why", "duplicate_of"))
 
 
 def ballot_problem(row, ids):
     """Why one ballot row is no vote, or ''; every value's type is checked first."""
-    if row is None:
+    if not isinstance(row, dict):
         return "not a JSON object"
+    why = keys_problem(row, *BALLOT_KEYS)
+    if why:
+        return why
     fid, sev, dup = row.get("id"), row.get("sev"), row.get("duplicate_of")
     if not isinstance(fid, str) or fid not in ids:
         return f"id {fid!r} is not in {UNION}"
@@ -1084,7 +1235,8 @@ def own_outcome(f, cast, quorum):
 
 
 def decide(found, votes, quorum):
-    """([(finding, outcome, cast)], {id: the id it stands as}) of the new findings and
+    """([(finding, outcome, cast)], {id: the id the card shows it as}) of the new
+    findings and
     the open ones of the last round (`prior`). A new one is posted | killed | held |
     duplicate | repeat | dropped: a finding folds only where its own votes post it, and
     only into a posted finding (a duplicate) or an open finding of the last round still
@@ -1109,45 +1261,62 @@ def decide(found, votes, quorum):
         for f in found
         if own[f["id"]][0] == "posted" or (f.get("prior") and own[f["id"]][0] == "held")
     }
-    stands = {f["id"]: canonical(f["id"], dups, up) for f in found}
-    # The severities of the new findings that survived, by the finding each stands as.
+    # The finding each would fold into, were its own votes to post it (itself if none):
+    # a candidate, not where it lands -- that is shown_as, below.
+    into = {f["id"]: canonical(f["id"], dups, up) for f in found}
+    # The severities of the new findings that survived, by the finding each folds into.
     group = collections.defaultdict(list)
     for f in found:
         if own[f["id"]][0] == "posted" and not f.get("prior"):
-            group[stands[f["id"]]].append(own[f["id"]][1])
+            group[into[f["id"]]].append(own[f["id"]][1])
     final = {}
     for f in found:
         outcome, sev = own[f["id"]]
         if f.get("prior"):
             outcome, sev = PRIOR_OUTCOME[outcome], f["sev"]
-        if stands[f["id"]] == f["id"] and outcome in ("posted", *STANDING):
+        if into[f["id"]] == f["id"] and outcome in ("posted", *STANDING):
             sev = max([sev, *group[f["id"]]], key=RANK.index)
         if outcome == "posted" and f["missed"] and sev not in IMPORTANT:
             outcome = "dropped"
         final[f["id"]] = (outcome, sev)
-    out = []
+    out, shown_as = [], {}
     for f in found:
         outcome, sev = final[f["id"]]
-        top = final.get(stands[f["id"]], ("",))[0]
+        top = final.get(into[f["id"]], ("",))[0]
         if outcome == "posted" and top in STANDING:
             outcome = "repeat"
-        elif outcome == "posted" and stands[f["id"]] != f["id"] and top == "posted":
+        elif outcome == "posted" and into[f["id"]] != f["id"] and top == "posted":
             outcome = "duplicate"
         out.append((dict(f, sev=sev), outcome, cast[f["id"]]))
-    return out, stands
+        # Where the card shows it: under the finding it folded into, or as itself.
+        folded = outcome in ("duplicate", "repeat")
+        shown_as[f["id"]] = into[f["id"]] if folded else f["id"]
+    return out, shown_as
+
+
+def by_severity(findings, of=lambda f: f):
+    """`findings` most severe first, each severity in the order given (stable); `of`
+    the finding of an item. A carried finding's severity is as its block holds it, and
+    one that is none ranks as still_line shows it, a warn."""
+
+    def rank(item):
+        sev = of(item).get("sev")
+        return -RANK.index(sev if sev in RANK else "warn")
+
+    return sorted(findings, key=rank)
 
 
 def cap_nits(posted):
-    """The posted findings with at most MAX_NITS Nits, and how many were cut."""
-    kept, nits = [], 0
-    for finding in posted:
-        nits += finding["sev"] == "nit"
-        if finding["sev"] != "nit" or nits <= MAX_NITS:
-            kept.append(finding)
-    return kept, max(0, nits - MAX_NITS)
+    """(the posted findings with at most MAX_NITS Nits, the Nits cut), most severe
+    first; a cut finding takes what folded into it off the card with it."""
+    kept, cut = [], []
+    for finding in by_severity(posted):
+        nits = sum(f["sev"] == "nit" for f in kept)
+        (cut if finding["sev"] == "nit" and nits >= MAX_NITS else kept).append(finding)
+    return kept, cut
 
 
-def panel_notes(panel, rnd, rows, voted, sat, quorum, capped, still):
+def panel_notes(panel, rnd, rows, voted, sat, quorum, cut, still):
     """The card's Panel line, and the round-cap line when it applies."""
     said = collections.Counter(out for _, out, _ in rows)
     new = [f for f, _, _ in rows if not f.get("prior")]
@@ -1167,13 +1336,19 @@ def panel_notes(panel, rnd, rows, voted, sat, quorum, capped, still):
         f"; {len(new)} found, {said['posted']} posted, {said['killed']} killed, "
         f"{said['held']} held back"
     )
+    # A duplicate is counted where the card shows it: under a finding on the card, or
+    # cut with the Nit it folded into.
+    hidden = sum(len(f.get("folded", ())) for f in cut)
+    said["duplicate"] -= hidden
     for outcome, words in (
         ("duplicate", "folded into another"),
         ("repeat", "restated a finding still open"),
         ("dropped", "old code below Important"),
     ):
         line += f", {said[outcome]} {words}" if said[outcome] else ""
-    line += f", {capped} Nit(s) over the cap of {MAX_NITS} not shown" if capped else ""
+    if cut:
+        line += f", {len(cut)} Nit(s) over the cap of {MAX_NITS} not shown"
+        line += f" ({hidden} folded into them)" if hidden else ""
     if len(rows) > len(new):
         line += (
             f"; {len(rows) - len(new)} open from the last round: {said['open']} still "
@@ -1199,16 +1374,16 @@ OFF_CARD = {
 }
 
 
-def filed_off_card(panel, rows, stands, shown):
+def filed_off_card(panel, rows, shown_as, shown):
     """A card line for each finding a rule was ruled FILED under (panel.json `filed`)
     that the card does not show -- killed, held back, dropped, or cut by the Nit cap:
     that rule's concern would otherwise leave the card unsaid. A finding is on the card
-    as the finding it stands as (`stands`: itself, or the one it folds into), so one
+    as decide's `shown_as` places it: itself, or the finding it folded into, so one
     folded into a finding that is off the card is off it too, for that one's reason."""
     outcome = {f["id"]: out for f, out, _ in rows}
     lines = []
     for fid, rules in sorted(panel.get("filed", {}).items()):
-        host = stands.get(fid, fid)
+        host = shown_as.get(fid, fid)
         out = outcome.get(host)
         if out in OFF_CARD and host not in shown:
             lines.append(
@@ -1300,13 +1475,13 @@ def vote(work):
         votes[name], bad = ballot(work / SEATS / name / BALLOT, ids)
         void += bad
     quorum = len(sat) // 2 + 1
-    rows, stands = decide(found, votes, quorum)
+    rows, shown_as = decide(found, votes, quorum)
     # Every fold -- a duplicate into a posted finding, a repeat into one still open --
     # names the folded one and its place under the finding it folds into (folded_lines).
     folded = collections.defaultdict(list)
-    for f, out, _ in rows:
-        if out in ("duplicate", "repeat"):
-            folded[stands[f["id"]]].append(
+    for f, _, _ in rows:
+        if shown_as[f["id"]] != f["id"]:
+            folded[shown_as[f["id"]]].append(
                 {"id": f["id"], "file": f["file"], "line": f.get("line")}
             )
 
@@ -1314,10 +1489,10 @@ def vote(work):
         return dict(f, folded=folded[f["id"]]) if folded[f["id"]] else f
 
     candidates = [with_folds(f) for f, out, _ in rows if out == "posted"]
-    posted, capped = cap_nits(candidates)
+    posted, cut = cap_nits(candidates)
     held = [f for f, out, _ in rows if out == "held"]
     decided = [
-        {"id": f["id"], "outcome": o, "stands": stands[f["id"]], "votes": c}
+        {"id": f["id"], "outcome": o, "shown_as": shown_as[f["id"]], "votes": c}
         for f, o, c in rows
     ]
     write_json(
@@ -1326,9 +1501,10 @@ def vote(work):
     )
     voted = [name for name in sat if votes.get(name)]
     still, closed = priors_after(rnd, rows)
-    still = [with_folds(f) for f in still]
-    notes = panel_notes(panel, rnd, rows, voted, sat, quorum, capped, still)
-    notes += filed_off_card(panel, rows, stands, {f["id"] for f in posted + still})
+    still = by_severity(with_folds(f) for f in still)
+    closed = by_severity(closed, of=lambda c: c[0])
+    notes = panel_notes(panel, rnd, rows, voted, sat, quorum, cut, still)
+    notes += filed_off_card(panel, rows, shown_as, {f["id"] for f in posted + still})
     carry = {
         "v": 1,
         "pr": rnd.meta.get("number"),
@@ -1354,7 +1530,7 @@ def vote(work):
     if rnd.kept.get("whole") is not True:
         raise PanelError(f"SCOPE NOT WHOLE: {v['scope']}")
     # card.md first: a write that fails ends in not_run, which deletes both.
-    (work / CARD_MD).write_text(body, encoding="utf-8")
+    write_whole(work / CARD_MD, body.encode("utf-8"))
     write_json(work / VERDICT, v)
     print(f"PANEL: {v['review']}; {notes[0]}")
     return 0
@@ -1372,7 +1548,7 @@ def skeleton(rnd):
         "answers": dict.fromkeys(ANSWERS, ""),
         "diagnostic": dict.fromkeys(CHECKS, ""),
         "core_files": {p: {"status": "", "why": ""} for p in rnd.backbone},
-        "ledger": {r: {"verdict": "", "why": "", "finding": None} for r in rnd.rules},
+        "ledger": {r: {"verdict": "", "why": ""} for r in rnd.rules},
     }
 
 
@@ -1387,17 +1563,35 @@ def is_work(path):
     return mark.is_file() and not mark.is_symlink()
 
 
+def is_fetched(path):
+    """Whether `path` is a run whose fetch finished: fetch.sh's last act is writing
+    ARTIFACTS, whole (write_whole's rename), so a fetch cut short -- a kill, a network
+    error, a closed pipe -- leaves a run without it, whatever else it wrote."""
+    listed = pathlib.Path(path) / ARTIFACTS if path else None
+    return is_work(path) and listed.is_file() and not listed.is_symlink()
+
+
+def unfit_work(step, work):
+    """Why `step` refuses `work` before it clears or writes anything there, or ''. Every
+    step deletes or writes in <work>, so it must be a run fetch.sh made (an empty name is
+    the cwd); every step but the skeleton fetch.sh itself writes mid-fetch reads the
+    run's facts, so its fetch must have finished."""
+    if not is_work(work):
+        return f"<work> {work!r} is not a run fetch.sh made (no {RUN_MARK} in it)"
+    if step != "skeleton" and not is_fetched(work):
+        return (
+            f"<work> {work!r} is a run whose fetch did not finish (no {ARTIFACTS}): "
+            "fetch again into a new, empty directory"
+        )
+    return ""
+
+
 def main(argv):
     """union <work> <finder-dir>... | seat <work> <name>
     | gate <work> | skeleton <work> <finder-dir> | check <work> <finder-dir>."""
-    if len(argv) >= 2 and not is_work(argv[1]):
-        # Refused before anything is cleared or written: every subcommand deletes or
-        # writes in <work>, so it must be a run fetch.sh made (an empty one is the cwd).
-        print(
-            f"{argv[0]} failed: <work> {argv[1]!r} is not a run fetch.sh made "
-            f"(no {RUN_MARK} in it)",
-            file=sys.stderr,
-        )
+    unfit = unfit_work(argv[0], argv[1]) if len(argv) >= 2 else ""
+    if unfit:
+        print(f"{argv[0]} failed: {unfit}", file=sys.stderr)
         return 1
     try:
         if len(argv) == 3 and argv[0] == "check":

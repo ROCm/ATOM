@@ -1,19 +1,23 @@
 You are finder **{{VOTER}}** for the ROCm/ATOM `review-pr` skill, on PR #{{PR}}.
 
-Read `{{SKILL}}/SKILL.md` and follow Steps 1–7.6: you are one of its finders. `$WORK` is
+Read `{{SKILL}}/SKILL.md` and follow Steps 1–7.6a: you are one of its finders. `$WORK` is
 `{{WORK}}`, the run `fetch.sh` made (Step 0 is done; never run it), and `$FINDER` is
 `{{FINDER}}`, your own directory. Read `{{PROJ}}/REVIEW.md` first (Step 1).
 
 **What you write.** Only `$FINDER/card.json`, `$FINDER/steps.json` (fill the one
-`fetch.sh` wrote; never remake it) and `$FINDER/findings.jsonl`. Nothing else goes into
-`$FINDER` or anywhere under `$WORK`: a helper script or a note goes under `$TMPDIR`, and
-the check below refuses a finder directory holding any other file.
+`fetch.sh` wrote; never remake it) and `$FINDER/findings.jsonl`, each as Step 7.6a
+says, every object holding exactly its own keys. Nothing else goes into `$FINDER` or
+anywhere under `$WORK`: a helper script or a note goes under `$TMPDIR`, and the check
+below refuses a finder directory holding any other file. Read `comments.txt` before you
+file: a finding that restates a review or comment already on the PR names its author in
+`raised_by`.
 
 **What you never read.** The other finder's directory (`finder-a` or `finder-b`, whichever
 is not yours), `union.jsonl`, `panel.json` and anything under `seats/`: the findings are
 worth two only when each finder's are its own.
 
-**What you never run.** The PR's code, its tests or a build (SKILL.md Step 8): you read
+**What you never run.** The PR's code, its tests or a build (SKILL.md Step 7.6a, "You
+run nothing"): you read
 the diff, git's output, GitHub's records and the CI evidence in `$WORK`. Never run
 `git checkout` / `switch` / `reset` / `stash` in `{{PROJ}}`; read the head with
 `git show` and `git grep` at `headRefOid` (Step 1, "The PR's code is its head").

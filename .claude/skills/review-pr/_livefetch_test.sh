@@ -52,6 +52,8 @@ case "\$1 \$2" in
       "baseRefOid": "$BASE", "headRefOid": "$HEAD", "state": "OPEN", "mergedAt": null,
       "mergeCommit": null}' ;;
   "api graphql")
+    # CUT: GitHub refuses the reviews, cutting a fetch short after it marked its run.
+    [ -z "\${CUT:-}" ] || exit 1
     case "\$3" in
       --paginate) echo '[{"data":{"repository":{"pullRequest":{"reviews":{"pageInfo":{"hasNextPage":false,"endCursor":null},"nodes":[]}}}}}]' ;;
       *) exit 1 ;;
@@ -126,8 +128,8 @@ rc=0; (cd "$P" && PATH="$T/bin:$PATH" TMPDIR="$T/tmp" REVIEW_WORK="$W" bash "$S/
   > "$T/out2" 2>&1 || rc=$?
 check "a second fetch into a fetched run is refused" "$rc" "1"
 check "and leaves a finder's steps.json as it was" "$(cat "$W/finder-a/steps.json")" "filled"
-# A day-old review's merge target is removed by the next fetch, found by its lock and not
-# by its path: this run's WORK is outside TMPDIR, where no path pattern would look.
+# A day-old review's merge target is a run someone may still read (another session's, in
+# a shared repository): the next fetch leaves it.
 touch -d '2 days ago' "$W/merge-target"
 # Its REVIEW_WORK is a bare relative name, and CDPATH names a directory holding one alike:
 # the run is the caller's directory, never the one CDPATH would find.
@@ -141,12 +143,34 @@ rc=0; (cd "$P" && PATH="$T/bin:$PATH" TMPDIR="$T/tmp" CDPATH="$T/decoy" REVIEW_W
 check "a later fetch runs" "$rc" "0"
 check "into the caller's relative REVIEW_WORK, with CDPATH set" \
   "$([ -s "$W2/pr.diff" ] && [ -z "$(ls -A "$T/decoy/w2rel")" ] && echo yes || echo no)" "yes"
-check "and removes the day-old review's merge target" \
-  "$([ -e "$W/merge-target" ] && echo kept || echo removed)" "removed"
-check "and keeps its own" "$(git -C "$P" worktree list --porcelain | grep -c '^locked review-pr$')" "1"
+check "and leaves the day-old review's merge target, still locked" \
+  "$([ -e "$W/merge-target/a.txt" ] && echo kept || echo removed)" "kept"
+check "beside its own" "$(git -C "$P" worktree list --porcelain | grep -c '^locked review-pr$')" "2"
 check "and unlocks the one whose directory is gone" \
   "$(git -C "$P" worktree list --porcelain | grep -A3 "^worktree $T/gone\$" | grep -c '^locked')" "0"
 check "the run is marked as fetch.sh's" "$([ -f "$W2/review-pr.run" ] && echo yes || echo no)" "yes"
+check "and its fetch finished: artifacts.txt is there, no finder's file on it" \
+  "$([ -f "$W2/artifacts.txt" ] && ! grep -q steps.json "$W2/artifacts.txt" && echo yes || echo no)" "yes"
+# A fetch cut short (here: GitHub refuses the reviews, after the run was marked and its
+# metadata written) leaves a run no later step takes, and fetch.sh says so on a retry.
+W3="$T/cut"; mkdir -p "$W3"
+rc=0; (cd "$P" && PATH="$T/bin:$PATH" TMPDIR="$T/tmp" REVIEW_WORK="$W3" CUT=1 \
+  bash "$S/fetch.sh" 'x/y#1') > "$T/out4" 2>&1 || rc=$?
+check "a fetch cut short fails" "$([ "$rc" -ne 0 ] && echo yes || echo no)" "yes"
+check "and leaves a marked run with no artifacts.txt" \
+  "$([ -f "$W3/review-pr.run" ] && [ -s "$W3/pr_meta.json" ] && [ ! -e "$W3/artifacts.txt" ] && echo yes || echo no)" "yes"
+mkdir -p "$W3/finder-a"; echo '{}' > "$W3/finder-a/steps.json"
+rc=0; python3 "$S/_panel.py" check "$W3" "$W3/finder-a" > "$T/out5" 2>&1 || rc=$?
+check "which check refuses as a fetch that did not finish" \
+  "$rc $(grep -c 'fetch did not finish' "$T/out5")" "1 1"
+rc=0; bash "$S/render.sh" finder "$W3/finder-a" > "$T/out6" 2>&1 || rc=$?
+check "and render.sh too, printing no prompt" \
+  "$([ "$rc" -ne 0 ] && grep -q 'fetch did not finish' "$T/out6" && ! grep -q 'You are finder' "$T/out6" && echo yes || echo no)" "yes"
+rc=0; (cd "$P" && PATH="$T/bin:$PATH" TMPDIR="$T/tmp" REVIEW_WORK="$W3" \
+  bash "$S/fetch.sh" 'x/y#1') > "$T/out7" 2>&1 || rc=$?
+check "a retry into it is refused, naming the fetch that did not finish" \
+  "$rc $(grep -c 'a fetch that did not finish' "$T/out7")" "1 1"
+git -C "$P" worktree remove --force --force "$W/merge-target" > /dev/null 2>&1
 git -C "$P" worktree remove --force --force "$W2/merge-target" > /dev/null 2>&1
 
 rm -rf "$T"

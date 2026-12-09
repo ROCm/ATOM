@@ -75,8 +75,8 @@ Snapshot of the most-changed backbone files (2025–2026; recount with
 | 2 | `models/deepseek_v4.py` | wrong sparse MLA, SWA layout break |
 
 When a Tier 1 file changes:
-- List every changed function and grep its callers at the head (`git grep -n
-  '<name>(' <headRefOid> -- atom/`). A caller the PR does not mention is a finding to
+- List every changed function and grep its callers at the head, the whole tree (`git
+  grep -n '<name>(' <headRefOid>`). A caller the PR does not mention is a finding to
   trace.
 - For `deepseek_v2.py`: is the changed method overridden in a subclass? If not,
   every DSv2/V3/V3-0324/Kimi is affected even when the PR says "Kimi-only".
@@ -153,7 +153,7 @@ merged.)
 
 ### C — Hardcoded arch / dtype
 
-Pre-existing hardcodes are reported too, at `sev` `pre-existing` (SKILL.md Step 8);
+Pre-existing hardcodes are reported too, at `sev` `pre-existing` (SKILL.md Step 7.6a);
 "already on an unchanged line" decides how it is filed, not whether it is
 reported.
 

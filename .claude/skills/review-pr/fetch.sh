@@ -22,15 +22,22 @@ if [ -n "${REVIEW_WORK:-}" ]; then
   # stops the run rather than reading as empty.
   entries=$(ls -A -- "$WORK") || exit 1
   [ -z "$entries" ] || {
-    echo "REVIEW_WORK=$WORK is not empty: a run already fetched, or a fetch that failed" \
-      "part way -- make a new directory for a new run (SKILL.md Step 0)" >&2
+    # A fetch's last act is artifacts.txt (below): a run without it was cut short.
+    if [ -f "$WORK/review-pr.run" ] && [ ! -f "$WORK/artifacts.txt" ]; then
+      why="a fetch that did not finish (no artifacts.txt): nothing in it can be used"
+    else
+      why="a run already fetched, or a directory that is not a run"
+    fi
+    echo "REVIEW_WORK=$WORK is not empty: $why -- make a new, empty directory for a" \
+      "new run (SKILL.md Step 0)" >&2
     exit 1
   }
 else
   WORK=$(mktemp -d "${TMPDIR:-/tmp}/review-pr-XXXXXX")
 fi
 # This directory is a run's from here on (_panel.RUN_MARK, which _panel.py's every
-# subcommand requires and no seat copies), before anything else is written into it.
+# subcommand requires and no seat copies), before anything else is written into it. That
+# the fetch finished is artifacts.txt's to say, written last (below).
 : > "$WORK/review-pr.run"
 # The repository reviewed is the one this is run in; the skill's code is this script's
 # own checkout (a skill linked or installed elsewhere runs its own helpers, never the
@@ -96,17 +103,18 @@ fi
 linked_issue > "$WORK/pr_issue.json" 2>/dev/null || true
 [ -s "$WORK/pr_issue.json" ] || rm -f "$WORK/pr_issue.json"
 
-# Prior reviewer comments (top-level), and below the inline ones: comments.txt, which
-# the finders read (and each reader's seat holds a copy of, as of every fact).
+# Every review and comment already on the PR, each whole (top-level here, the inline ones
+# below): comments.txt, which the finders read (and each reader's seat holds a copy of, as
+# of every fact). A finding restating one names its author (`raised_by`), so none is cut.
 python3 -c "
 import json,sys
 d = json.load(sys.stdin)
-for r in d.get('reviews',[]):
-    b = (r.get('body','') or '').strip()
-    if b: print(f'[REVIEW {r[\"author\"][\"login\"]}] {b[:200]}')
-for c in d.get('comments',[]):
-    b = (c.get('body','') or '').strip()
-    if b: print(f'[COMMENT {c[\"author\"][\"login\"]}] {b[:200]}')
+for kind, rows in (('REVIEW', d.get('reviews') or []), ('COMMENT', d.get('comments') or [])):
+    for r in rows:
+        b = (r.get('body') or '').strip()
+        if b:
+            print(f'[{kind} {(r.get(\"author\") or {}).get(\"login\", \"\")}]')
+            print('\n'.join('  ' + x for x in b.splitlines()))
 " < "$WORK/pr_meta.json" > "$WORK/comments.txt"
 
 # The PR head's objects, for head_images and triage.py, which read the head's blobs.
@@ -226,9 +234,11 @@ applies_check | tee "$WORK/applies.txt"
 # adds resolved in the merged tree (triage_artifacts).
 triage_artifacts
 
-# Day-old merge-target worktrees are finished reviews; drop them. Each was added locked
-# with the reason `review-pr` (below), so git's own record names them, wherever their
-# WORK was and however its path was spelled; no other worktree carries that lock.
+# A review's merge target whose directory is gone (its WORK deleted) leaves a locked
+# record git never prunes: unlock it, and git's own prune expires it. Each was added
+# locked with the reason `review-pr` (below), so git's record names them, wherever their
+# WORK was. A merge target still on disk is a run someone may still read -- this
+# repository's other sessions' among them -- and is theirs to delete, never this fetch's.
 git -C "$PROJECT_ROOT" worktree list --porcelain -z 2>/dev/null \
   | python3 -c '
 import sys
@@ -239,12 +249,9 @@ for rec in sys.stdin.buffer.read().split(b"\0\0"):
         sys.stdout.buffer.write(lines[0][len(b"worktree "):] + b"\0")
 ' \
   | while IFS= read -r -d '' w; do
-      # `if`, not an `&&` chain: a newer worktree must not end the loop non-zero (errexit).
-      # One whose directory is gone is unlocked, so git's own prune expires its record.
+      # `if`, not an `&&` chain: a worktree still there must not end the loop non-zero.
       if [ ! -d "$w" ]; then
         git -C "$PROJECT_ROOT" worktree unlock "$w" >/dev/null 2>&1 || true
-      elif [ -z "$(find "$w" -maxdepth 0 -mtime -1 2>/dev/null)" ]; then
-        git -C "$PROJECT_ROOT" worktree remove --force --force "$w" >/dev/null 2>&1 || true
       fi
     done || true
 # The tree that decides a finding's premise about base code, at BASE_SHA.
@@ -267,12 +274,17 @@ done
 
 echo
 echo "WORK=$WORK"
-# Naming a file that was not written sends the reviewer looking for it.
+# The run's facts, every file this fetch wrote and nothing else (a finder's steps.json is
+# the finder's to fill, no fact): naming a file that was not written sends the reviewer
+# looking for it. Written last and whole -- beside it, then renamed over it -- so a run
+# holding artifacts.txt is a fetch that finished (_panel.is_fetched).
 echo "artifacts: pr.diff pr_meta.json reviews.jsonl review_comments.json \
 comments.txt how_to_confirm.txt scope.json prior.jsonl base_head.txt rules.txt rules.json rules_expanded.txt \
-applies.txt applies.json symbols.txt merge_target.txt validation_requirement.json validation.txt finder-a/steps.json finder-b/steps.json\
+applies.txt applies.json symbols.txt merge_target.txt validation_requirement.json validation.txt\
 $([ -f "$WORK/ci/runs.json" ] && printf ' ci/runs.json')\
 $([ -f "$WORK/ci/check_runs.json" ] && printf ' ci/check_runs.json')\
 $(for f in "$WORK"/ci/failed-*.log; do [ -e "$f" ] && printf ' ci/%s' "${f##*/}"; done)\
 $([ -s "$WORK/range_diff.txt" ] && printf ' range_diff.txt')\
-$([ -s "$WORK/pr_issue.json" ] && printf ' pr_issue.json')" | tee "$WORK/artifacts.txt"
+$([ -s "$WORK/pr_issue.json" ] && printf ' pr_issue.json')" > "$WORK/.artifacts.txt.part"
+mv -f -- "$WORK/.artifacts.txt.part" "$WORK/artifacts.txt"
+cat -- "$WORK/artifacts.txt"

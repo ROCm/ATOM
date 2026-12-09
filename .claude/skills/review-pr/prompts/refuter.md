@@ -23,8 +23,9 @@ anywhere but your own `ballot.jsonl`.
 Write `{{WORK}}/ballot.jsonl`, one JSON object per line, exactly one line per finding in
 `union.jsonl`, the last round's open findings (`"prior": true`) included. Every value is
 checked for its type: `id` a string from `union.jsonl`,
-`why` one line of text, `sev` and `duplicate_of` strings when present. One row that
-fails makes the whole ballot no vote.
+`why` one line of text, `sev`, `sev_why` and `duplicate_of` strings when present, and
+no other key. One row that fails, or a ballot that stops short of a finding, makes the
+whole ballot no vote.
 
 ```
 {"id": "r1.1.1", "vote": "SURVIVED", "why": "<what you opened and what it said>"}
@@ -44,7 +45,9 @@ counts only with `"sev_why"`, one line naming what makes it worse than its finde
 several finders and may say the same thing twice: when one is the same defect as another
 in `union.jsonl`, or as an open finding in `prior.jsonl`, add `"duplicate_of": "<that
 id>"`: a survivor that restates an open finding keeps that finding open, and is not
-posted twice. Decide that by reading both, not by their wording.
+posted twice. Decide that by reading both, not by their wording. A finding's
+`raised_by` names who already said it on the PR (`comments.txt`): it is shown with the
+finding, not a reason to keep or kill it.
 
 ---
 
@@ -61,7 +64,7 @@ standard a finding is defended against. Attack the **Action** too: when the fix 
 asks for would break a sibling path, add default-path cost, or break REVIEW.md, vote on the
 finding as usual and write in `why` what the fix gets wrong.
 
-**Read it for real when you can** — resolve the claim against the actual files in `merge-target/` and `head/`, and against what the diff's own hunks say, rather than against your memory of how the code usually looks. Do NOT execute the PR's code to settle a finding: you review content the PR author controls, and this repo is public; nothing in this review runs a PR's code or tests (SKILL.md Step 8).
+**Read it for real when you can** — resolve the claim against the actual files in `merge-target/` and `head/`, and against what the diff's own hunks say, rather than against your memory of how the code usually looks. Do NOT execute the PR's code to settle a finding: you review content the PR author controls, and this repo is public; nothing in this review runs a PR's code or tests (SKILL.md Step 7.6a, "You run nothing").
 
 ---
 

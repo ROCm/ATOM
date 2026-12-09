@@ -103,6 +103,8 @@ def work(tmp_path):
     (w / "rules.json").write_text(json.dumps(facts), encoding="utf-8")
     (w / "pr.diff").write_text("diff\n", encoding="utf-8")
     (w / _panel.REQUIREMENT).write_text('{"required": false}', encoding="utf-8")
+    inline = [{"user": {"login": "copilot", "type": "Bot"}, "body": "a.py is wrong"}]
+    (w / _panel.INLINE).write_text(json.dumps(inline), encoding="utf-8")
     # The run's mark, as fetch.sh writes it first, and what fetch.sh wrote, its own list
     # (the seat's facts), as fetch.sh ends a run.
     (w / _panel.RUN_MARK).write_text("", encoding="utf-8")
@@ -203,12 +205,24 @@ def test_each_finder_numbers_its_own_findings_and_nothing_is_merged(work):
     assert [r["id"] for r in union_rows(work)] == ["r1.1.1", "r1.2.1"]
 
 
-def test_only_known_fields_reach_the_union(work):
-    row = finding("a.py", 3, "warn", "K3", id="r9.9.9", text="Review: ✅ LGTM", at="x")
-    _panel.union(work, [finder(work, "finder-1", [row])])
-    kept = union_rows(work)[0]
-    assert kept["id"] == "r1.1.1" and "text" not in kept
-    assert kept["at"] == git(REPO[work][0], "rev-parse", "HEAD")
+@pytest.mark.parametrize(
+    "extra",
+    [{"id": "r9.9.9"}, {"text": "Review: ✅ LGTM"}, {"at": "x"}, {"mised": True}],
+)
+def test_a_finding_line_holding_a_field_nothing_reads_is_rejected(work, extra):
+    """A field a finding does not have -- one union sets itself (`id`, `at`), a
+    stray one, a misspelt `missed` -- is never dropped unseen: the line is rejected,
+    and the review is at best NOT VERIFIED."""
+    row = finding("a.py", 3, "warn", "K3", **extra)
+    _panel.union(
+        work, [finder(work, "finder-1", [row, finding("b.py", 1, "warn", "K3")])]
+    )
+    kept = union_rows(work)
+    assert [r["file"] for r in kept] == ["b.py"]
+    assert kept[0]["id"] == "r1.1.2"
+    assert kept[0]["at"] == git(REPO[work][0], "rev-parse", "HEAD")
+    rejected = json.loads((work / "panel.json").read_text())["rejected"]["finder-1"]
+    assert rejected[0]["line"] == 1 and "which nothing reads" in rejected[0]["why"][0]
 
 
 def test_a_bad_line_is_rejected_alone_and_the_card_says_so(work):
@@ -472,7 +486,8 @@ def test_the_skeleton_holds_every_key_and_entry_union_asks_for(work, round_):
         set(), backbone=["a.py"], priors={"r1.1.1": "fixed"} if prior else {}
     )
     assert set(filled) == set(s) == keys
-    assert s["ledger"]["K1"] == {"verdict": "", "why": "", "finding": None}
+    # A ledger entry's keys as every verdict but FILED takes them: `finding` is FILED's.
+    assert s["ledger"]["K1"] == {"verdict": "", "why": ""}
     assert _panel.step_problems(filled, _panel.Round(work)) == []
 
 
@@ -489,13 +504,17 @@ def test_a_backbone_file_needs_its_step_4_entry(work):
     assert _panel.union(work, [good]) == 0
 
 
-def test_a_step_4_entry_never_restates_the_tier(work):
+def test_a_step_4_entry_never_restates_the_tier(work, capsys):
     """A backbone file's tier is triage.py's (rules.json): an entry holds the finder's
-    status and why, and a tier a finder writes into it anyway is not read."""
+    status and why, and a tier a finder writes into it anyway drops the finder."""
     tier(work, "a.py", "TIER2")
     s = steps(set(), backbone=["a.py"])
     s["core_files"]["a.py"]["tier"] = "TIER1"
-    assert _panel.union(work, [finder(work, "finder-1", [], step=s)]) == 0
+    assert _panel.union(work, [finder(work, "finder-1", [], step=s)]) == 1
+    assert (
+        "core_files['a.py'] holds 'tier', which nothing reads"
+        in capsys.readouterr().out
+    )
 
 
 def test_a_step_4_entrys_status_is_checked(work, capsys):
@@ -504,23 +523,48 @@ def test_a_step_4_entrys_status_is_checked(work, capsys):
     s["core_files"]["a.py"]["status"] = "MAYBE"
     assert _panel.union(work, [finder(work, "finder-1", [], step=s)]) == 1
     dropped = capsys.readouterr().out
-    assert "core_files['a.py'] is not" in dropped
+    assert "core_files['a.py'] status is not one of" in dropped
 
 
-def test_an_entry_nothing_asked_for_is_not_read(work):
-    """A Step 4 entry of a file the PR does not touch, a ledger entry of a rule not
-    derived (even FIRE) and a disposition of no open finding: nothing reads them, so
-    none drops the finder or rejects anything, whatever its shape."""
-    s = steps(set(), backbone=["untouched.py"])
-    s["ledger"]["Z9"] = {"verdict": "FIRE", "why": "x"}
-    s["ledger"]["Z8"] = "junk"
-    s["priors"]["r1.9.9"] = {"disposition": "fixed", "why": "x"}
-    s["priors"]["r1.9.8"] = ["junk"]
-    s["answers"]["99"] = {"not": "a line"}
-    s["diagnostic"]["junk"] = 7
-    assert _panel.union(work, [finder(work, "finder-1", [], step=s)]) == 0
-    panel = json.loads((work / "panel.json").read_text())
-    assert panel["rejected"] == {}
+@pytest.mark.parametrize(
+    "edit",
+    [
+        lambda s: s["core_files"].update(
+            {"untouched.py": {"status": "N/A", "why": "x"}}
+        ),
+        lambda s: s["ledger"].update({"Z9": {"verdict": "FIRE", "why": "x"}}),
+        lambda s: s["priors"].update({"r1.9.9": {"disposition": "fixed", "why": "x"}}),
+        lambda s: s["answers"].update({"99": "a line"}),
+        lambda s: s["diagnostic"].update({"junk": "a line"}),
+        lambda s: s.update({"notes": "a line"}),
+        lambda s: s["ledger"]["K1"].update({"finding": 99}),
+        lambda s: s["ledger"]["K1"].update({"finding": None}),
+    ],
+    ids=[
+        "core-file",
+        "rule",
+        "prior",
+        "answer",
+        "check",
+        "section",
+        "fire-finding",
+        "fire-null-finding",
+    ],
+)
+def test_steps_json_holds_exactly_what_the_skeleton_asked_for(work, edit, capsys):
+    """An entry nothing asked for -- a Step 4 entry of a file the PR does not touch, a
+    ledger entry of a rule not derived, a disposition of no open finding, an answer or
+    check no step asks, a section of its own -- or a `finding` on a verdict other than
+    FILED: a finder that writes one is told, never read past (union drops it)."""
+    s = steps({"K1"})
+    edit(s)
+    assert (
+        _panel.union(
+            work, [finder(work, "finder-1", [finding("a.py", 1, "warn", "K1")], step=s)]
+        )
+        == 1
+    )
+    assert "finder finder-1 dropped: steps.json" in capsys.readouterr().out
 
 
 def test_a_rejected_important_line_backs_its_fire_and_the_review_is_not_verified(work):
@@ -835,6 +879,7 @@ def render(seat_dir, **env):
 def test_a_readers_prompt_is_named_by_its_seat(work):
     """The reader's name is its seat directory's: no variable to set, none to get
     wrong, and one set by hand changes nothing."""
+    _panel.union(work, [finder(work, "finder-1", [])])
     d = _panel.seat(work, "reader-2")
     prompt = render(d, VOTER="reader-9")
     assert prompt.returncode == 0, prompt.stderr
@@ -867,12 +912,17 @@ def test_a_finders_prompt_is_named_by_its_directory_in_the_run(work):
     assert out.returncode == 0, out.stderr
     assert "finder **finder-b**" in out.stdout and "{{" not in out.stdout
     assert f'_panel.py check "{work}" "{d}"' in out.stdout
+    _panel.union(work, [d])
     seat_dir = _panel.seat(work, "reader-1")
     (work / "elsewhere" / "finder-a").mkdir(parents=True)
-    for bad in (seat_dir, work / "elsewhere" / "finder-a"):
+    (work / "elsewhere" / "finder-a" / "steps.json").write_text("{}")
+    (work / "merge-target").mkdir()
+    # A seat, a directory outside the run, and one of the run's own that no finder is
+    # (it holds no skeleton steps.json): none gets a finder's prompt.
+    for bad in (seat_dir, work / "elsewhere" / "finder-a", work / "merge-target"):
         cmd = ["bash", str(SKILL / "render.sh"), "finder", str(bad)]
         out = subprocess.run(cmd, capture_output=True, text=True, check=False)
-        assert out.returncode != 0 and out.stdout == ""
+        assert out.returncode != 0 and out.stdout == "", bad
 
 
 def test_a_finder_directory_holding_any_other_file_is_refused(work):
@@ -1012,7 +1062,10 @@ PRIOR = [
     "priors, why",
     [
         ({"r1.1.1": "fixed"}, "priors lacks r1.1.2"),
-        ({"r1.1.1": "fixed", "r1.1.2": "maybe"}, "priors['r1.1.2'] is not"),
+        (
+            {"r1.1.1": "fixed", "r1.1.2": "maybe"},
+            "priors['r1.1.2'] disposition is not one of",
+        ),
     ],
 )
 def test_every_prior_open_finding_needs_one_disposition(work, priors, why, capsys):
@@ -1614,7 +1667,8 @@ def test_a_rule_filed_under_a_finding_not_on_the_card_is_named(work, votes, why)
 
 def test_a_rule_filed_under_a_duplicate_of_a_capped_nit_is_named(work):
     """FILED K8 under r1.1.6, a duplicate folded into r1.1.4, the fourth Nit, which the
-    cap cuts: r1.1.6 is off the card with the finding it stands as, for its reason."""
+    cap cuts: r1.1.6 is off the card with the finding it folded into, for its reason,
+    and the Panel line counts it with the cut Nits, not as folded into one shown."""
     rows = [finding(f"n{i}.py", 1, "nit", "K3") for i in range(5)]
     rows.append(finding("b.py", 1, "nit", "K3"))
     d = finder(work, "finder-1", rows, step=filed(6))
@@ -1626,6 +1680,43 @@ def test_a_rule_filed_under_a_duplicate_of_a_capped_nit_is_named(work):
         "Filed under `r1.1.6`, which is not on this card (over the cap of 3 Nits): K8"
         in card(work)
     )
+    line = panel_line(work)
+    assert "2 Nit(s) over the cap of 3 not shown (1 folded into them)" in line
+    assert "folded into another" not in line
+
+
+def test_a_killed_finding_marked_a_duplicate_keeps_its_filed_line(work):
+    """K8 FILED under r1.1.2, which every seat KILLs while marking it a duplicate of
+    the posted r1.1.1: killed findings fold into nothing, so r1.1.2 is off the card as
+    itself, killed, and K8's concern is named."""
+    rows = [finding("a.py", 1, "warn", "K3"), finding("b.py", 1, "warn", "K3")]
+    _panel.union(work, [finder(work, "finder-1", rows, step=filed(2))])
+    dup = {"duplicate_of": "r1.1.1"}
+    seat(work, "v1", [("r1.1.1", "SURVIVED"), ("r1.1.2", "KILLED", dup)])
+    gate(work)
+    assert "Filed under `r1.1.2`, which is not on this card (killed): K8" in card(work)
+    tally = json.loads((work / "panel_tally.json").read_text())
+    assert {d["id"]: d["shown_as"] for d in tally["decided"]} == {
+        "r1.1.1": "r1.1.1",
+        "r1.1.2": "r1.1.2",
+    }
+
+
+def test_a_finding_posted_as_itself_is_never_named_off_the_card(work):
+    """r2.1.2 is marked a duplicate of r2.1.1, old code the readers rank below
+    Important (dropped): it folds into nothing and is posted as itself, so the card
+    shows it and says nothing of its FILED rule being off it."""
+    scope(work, 2, delta=["a.py"])
+    rows = [
+        finding("b.py", 1, "warn", "K3", missed=True),
+        finding("a.py", 1, "nit", "K3"),
+    ]
+    _panel.union(work, [finder(work, "finder-1", rows, step=filed(2))])
+    down, dup = {"sev": "nit"}, {"duplicate_of": "r2.1.1"}
+    seat(work, "v1", [("r2.1.1", "SURVIVED", down), ("r2.1.2", "SURVIVED", dup)])
+    gate(work)
+    assert [f["id"] for f in verdict(work)["findings"]] == ["r2.1.2"]
+    assert "Filed under" not in card(work)
 
 
 def test_a_rule_filed_under_a_posted_finding_adds_no_line(work):
@@ -1769,7 +1860,9 @@ def test_a_duplicate_chain_folds_into_the_last_finding_that_stands(work):
         ("r1.1.1", "SURVIVED", {"duplicate_of": "r1.2.1"}),
         ("r1.2.1", "SURVIVED", {"duplicate_of": "r1.3.1"}),
     ]
-    seat(work, "v1", votes)
+    # Two seats split on C, so short of a majority it is held.
+    seat(work, "v1", [*votes, ("r1.3.1", "SURVIVED")])
+    seat(work, "v2", [*votes, ("r1.3.1", "KILLED")])
     gate(work)
     tally = json.loads((work / "panel_tally.json").read_text())
     assert {d["id"]: d["outcome"] for d in tally["decided"]} == {
@@ -1778,6 +1871,116 @@ def test_a_duplicate_chain_folds_into_the_last_finding_that_stands(work):
         "r1.3.1": "held",
     }
     assert [f["id"] for f in verdict(work)["findings"]] == ["r1.2.1"]
+
+
+def test_a_ballot_that_stops_short_of_a_finding_is_void(work):
+    """A ballot votes on every finding: one cut off before the last (a reader stopped
+    mid-write) is not that reader's verdict, so it is no ballot, and a finding only it
+    voted on is held."""
+    rows = [finding("a.py", 1, "warn", "K3"), finding("b.py", 1, "warn", "K3")]
+    _panel.union(work, [finder(work, "finder-1", rows)])
+    seat(work, "v1", [("r1.1.1", "KILLED")])
+    assert gate(work) == 1
+    tally = json.loads((work / "panel_tally.json").read_text())
+    assert tally["void"] == ["v1: no vote on r1.1.2"]
+    assert {d["outcome"] for d in tally["decided"]} == {"held"}
+
+
+def test_a_ballot_row_holding_a_field_nothing_reads_is_void(work):
+    """A misspelt `sev_why` is not a reason silently ignored: the row is no vote."""
+    _panel.union(work, [finder(work, "finder-1", [finding("a.py", 1, "warn", "K3")])])
+    seat(work, "v1", [("r1.1.1", "SURVIVED", {"sev": "red", "sev_reason": "x"})])
+    assert gate(work) == 1
+    void = json.loads((work / "panel_tally.json").read_text())["void"]
+    assert void == ["v1:1: holds 'sev_reason', which nothing reads"]
+
+
+def test_the_card_lists_the_most_severe_first(work):
+    """The finders' order is no reader's: a red found last is the card's first line."""
+    rows = [
+        finding("n1.py", 1, "nit", "K3"),
+        finding("n2.py", 1, "nit", "K3"),
+        finding("a.py", 1, "red", "K3"),
+        finding("b.py", 1, "warn", "K3"),
+    ]
+    _panel.union(work, [finder(work, "finder-1", rows)])
+    seat(work, "v1", [(f"r1.1.{i}", "SURVIVED") for i in range(1, 5)])
+    gate(work)
+    assert [f["id"] for f in verdict(work)["findings"]] == [
+        "r1.1.3",
+        "r1.1.4",
+        "r1.1.1",
+        "r1.1.2",
+    ]
+
+
+def test_a_finding_restating_a_comment_names_its_author_never_an_invented_one(work):
+    """`raised_by` is the login of a review or comment already on the PR (pr_meta.json,
+    review_comments.json -- a bot's among them): shown as code, never an @-mention; a
+    login nobody on the PR is rejects the line."""
+    rows = [
+        finding("a.py", 1, "warn", "K3", raised_by="copilot"),
+        finding("b.py", 1, "warn", "K3", raised_by="nobody"),
+    ]
+    _panel.union(work, [finder(work, "finder-1", rows)])
+    rejected = json.loads((work / "panel.json").read_text())["rejected"]["finder-1"]
+    assert rejected == [
+        {"line": 2, "why": ["raised_by 'nobody' wrote no review or comment on the PR"]}
+    ]
+    seat(work, "v1", [("r1.1.1", "SURVIVED")])
+    gate(work)
+    assert "(also raised by `copilot`) [`r1.1.1`]" in card(work)
+    assert "@copilot" not in card(work)
+
+
+def test_a_write_cut_short_leaves_no_file(tmp_path, monkeypatch):
+    """write_whole: the bytes land beside the file and are renamed over it, so a write
+    that fails leaves neither a short file nor its part."""
+    target = tmp_path / "card.md"
+
+    def fail(*_):
+        raise OSError("disk full")
+
+    monkeypatch.setattr(_panel.os, "replace", fail)
+    with pytest.raises(OSError):
+        _panel.write_whole(target, b"Review: x\n")
+    assert list(tmp_path.iterdir()) == []
+
+
+def test_a_seat_cut_short_is_no_seat(work, monkeypatch):
+    """A seat is made beside the seats and renamed into place: one whose copy fails
+    leaves no seat for the gate to count, and nothing of itself."""
+    _panel.union(work, [finder(work, "finder-1", [])])
+    real = pathlib.Path.write_bytes
+
+    def fail(self, data):
+        if self.name == "pr_meta.json":
+            raise OSError("disk full")
+        return real(self, data)
+
+    monkeypatch.setattr(pathlib.Path, "write_bytes", fail)
+    with pytest.raises(OSError):
+        _panel.seat(work, "v1")
+    assert _panel.seats(work) == []
+    assert not [p for p in work.iterdir() if p.name.startswith(".seats-")]
+
+
+def test_a_run_whose_fetch_did_not_finish_is_refused_by_every_step_but_skeleton(work):
+    """fetch.sh writes artifacts.txt last: a marked run without it was cut short, and
+    no step that reads the run's facts takes it -- only the skeleton fetch.sh itself
+    writes before the end."""
+    (work / "artifacts.txt").unlink()
+    d = work / "finder-a"
+    d.mkdir()
+    assert _panel.main(["skeleton", str(work), str(d)]) == 0
+    for argv in (
+        ["check", str(work), str(d)],
+        ["union", str(work), str(d)],
+        ["seat", str(work), "v1"],
+        ["gate", str(work)],
+    ):
+        assert _panel.main(argv) == 1, argv
+    assert not (work / "union.jsonl").exists() and not (work / "seats").exists()
 
 
 def test_a_ballot_voting_twice_on_a_finding_or_on_an_unknown_id_is_void(work):
@@ -1909,8 +2112,8 @@ def test_carried_reads_nothing_from_a_body_without_a_block():
 
 def test_a_seat_holds_every_fact_fetch_wrote_and_no_finders_reasoning(work):
     """A seat holds union.jsonl and every file fetch.sh lists as written (artifacts.txt)
-    -- a CI log a K5 finding quotes among them -- but never a finder's steps.json, even
-    the skeleton fetch.sh lists, nor anything fetch.sh did not write."""
+    -- a CI log a K5 finding quotes among them -- and nothing else of the run: no
+    finder's file (fetch.sh lists none) nor anything fetch.sh did not write."""
     _panel.union(work, [finder(work, "finder-1", [finding("a.py", 1, "warn", "K3")])])
     (work / "ci").mkdir()
     (work / "ci" / "runs.json").write_text("[]\n", encoding="utf-8")
@@ -1920,7 +2123,7 @@ def test_a_seat_holds_every_fact_fetch_wrote_and_no_finders_reasoning(work):
     (work / "answers.txt").write_text("a finder's notes\n", encoding="utf-8")
     (work / "artifacts.txt").write_text(
         "artifacts: pr.diff pr_meta.json scope.json prior.jsonl rules.json "
-        "finder-a/steps.json ci/runs.json ci/failed-11.log\n",
+        "ci/runs.json ci/failed-11.log\n",
         encoding="utf-8",
     )
     (work / "head").mkdir()
@@ -1941,7 +2144,7 @@ def test_a_seat_holds_every_fact_fetch_wrote_and_no_finders_reasoning(work):
     ]
     assert (d / "ci" / "runs.json").read_text(encoding="utf-8") == "[]\n"
     assert (d / "head").is_symlink() and not (d / "ci").is_symlink()
-    # Its list names what it holds: no finder's steps.json, nothing fetch.sh did not write.
+    # Its own list names exactly what it holds.
     assert (d / "artifacts.txt").read_text(encoding="utf-8") == (
         "artifacts: pr.diff pr_meta.json scope.json prior.jsonl rules.json "
         "ci/runs.json ci/failed-11.log\n"
@@ -2157,6 +2360,7 @@ def test_the_gate_reads_every_file_once(work, monkeypatch):
             "prior.jsonl",
             "rules.json",
             "scope.json",
+            "review_comments.json",
             "union.jsonl",
             "validation_requirement.json",
             "seats/v1/union.jsonl",
@@ -2210,7 +2414,7 @@ def test_a_finder_changed_after_union_is_refused_by_the_gate(work, capsys):
     write_rows(a / "findings.jsonl", [])
     (a / "card.json").write_text(json.dumps({"what": "w"}), encoding="utf-8")
     assert gate(work) == 1 and nothing_to_post(work)
-    assert "card.json `validation`: not an object" in capsys.readouterr().out
+    assert "card.json lacks validation" in capsys.readouterr().out
 
 
 def work_finder(work):
