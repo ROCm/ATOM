@@ -310,6 +310,9 @@ pub(crate) struct AtomRankLoads {
     decode: HashSet<usize>,
 }
 
+/// ATOM's per-rank scheduler gauge, the one metric read of its `/metrics`.
+const ATOM_SCHEDULER_REQUESTS: &str = "atom:scheduler_requests";
+
 /// The requests each DP rank's scheduler holds. A body without the gauge gives no rank.
 ///
 /// `atom:dp_inflight_requests` is not read: it is the engine's own bookkeeping for
@@ -318,10 +321,10 @@ pub(crate) struct AtomRankLoads {
 /// `--dp-load-balance round_robin` every rank exports 0, as does a single engine.
 pub(crate) fn parse_atom_rank_loads(body: &str) -> AtomRankLoads {
     let mut loads = AtomRankLoads::default();
-    let Some(metrics) = PrometheusText::parse(body) else {
+    let Some(metrics) = PrometheusText::parse(body, &[ATOM_SCHEDULER_REQUESTS]) else {
         return loads;
     };
-    for (labels, requests) in metrics.samples("atom:scheduler_requests") {
+    for (labels, requests) in metrics.samples(ATOM_SCHEDULER_REQUESTS) {
         let Some(rank) = labels.get("dp_rank").and_then(|rank| rank.parse().ok()) else {
             continue;
         };
@@ -360,7 +363,8 @@ fn atom_load(loads: &AtomRankLoads, rank: Option<usize>) -> Option<isize> {
     Some(requests as isize)
 }
 
-/// vLLM's per-engine gauges, in the order [`parse_vllm_engine_loads`] stores them.
+/// vLLM's per-engine gauges, the metrics read of its `/metrics` for a load, in the
+/// order [`parse_vllm_engine_loads`] stores them.
 const VLLM_GAUGES: [&str; 3] = [
     "vllm:num_requests_running",
     "vllm:num_requests_waiting",
@@ -371,7 +375,7 @@ const VLLM_GAUGES: [&str; 3] = [
 /// body lacks for an engine stays `None`.
 pub(crate) fn parse_vllm_engine_loads(body: &str) -> HashMap<String, [Option<f64>; 3]> {
     let mut engines: HashMap<String, [Option<f64>; 3]> = HashMap::new();
-    let Some(metrics) = PrometheusText::parse(body) else {
+    let Some(metrics) = PrometheusText::parse(body, &VLLM_GAUGES) else {
         return engines;
     };
     for (index, name) in VLLM_GAUGES.into_iter().enumerate() {

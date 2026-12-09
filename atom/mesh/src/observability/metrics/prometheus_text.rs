@@ -1,6 +1,7 @@
 //! An engine's `/metrics` body (Prometheus text), read with the crate's parser,
 //! `openmetrics-parser`, with which [`super::engine_metrics`] merges such bodies: the
-//! samples of a metric by the name the engine writes, and their labels by name.
+//! samples of the metrics a caller names, by the name the engine writes, and their
+//! labels by name.
 
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -13,19 +14,34 @@ use tracing::{debug, warn};
 /// after it, one each time a rejected engine is read again, are logged at debug level.
 static REJECTED_A_BODY: AtomicBool = AtomicBool::new(false);
 
-/// One `/metrics` body, parsed once.
+/// The metrics a caller reads of one `/metrics` body, parsed once.
 pub(crate) struct PrometheusText {
+    /// The metrics the body was read for, as the parser names them.
+    names: Vec<String>,
     exposition: MetricsExposition<PrometheusType, PrometheusValue>,
 }
 
 impl PrometheusText {
-    /// `None` for a body the parser rejects: none of its samples is read then. The
-    /// parser takes what Prometheus client libraries write, each family under its
-    /// `# HELP` and `# TYPE` lines and no blank inside a label block, which is less
-    /// than the text format allows.
-    pub(crate) fn parse(body: &str) -> Option<Self> {
-        match parse_prometheus(&parser_text(body)) {
-            Ok(exposition) => Some(Self { exposition }),
+    /// The metrics `names` of `body`. The parser is given their `# TYPE` and sample
+    /// lines alone: it checks every family it is given and rejects the whole text for
+    /// one it refuses, and an engine may export such a family beside the ones read
+    /// here. vLLM has exported `vllm:request_queue_time_seconds`, a histogram, with a
+    /// negative sum after requests ended in an error.
+    ///
+    /// `None` when the parser rejects a line of these metrics: none of their samples
+    /// is read then. It takes what Prometheus client libraries write, which is less
+    /// than the text format allows: no blank inside a label block, for one. A body
+    /// without a line of these metrics, an error page for one, has no sample.
+    pub(crate) fn parse(body: &str, names: &[&str]) -> Option<Self> {
+        let text = parser_text(body, names);
+        let names = names.iter().map(|name| parser_name(name)).collect();
+        // The grammar takes no empty text.
+        if text.is_empty() {
+            let exposition = MetricsExposition::new();
+            return Some(Self { names, exposition });
+        }
+        match parse_prometheus(&text) {
+            Ok(exposition) => Some(Self { names, exposition }),
             Err(e) => {
                 let error = one_line(&e.to_string());
                 if REJECTED_A_BODY.swap(true, Ordering::Relaxed) {
@@ -42,12 +58,15 @@ impl PrometheusText {
     }
 
     /// The finite samples, in the body's order, of the gauge or untyped metric an engine
-    /// writes as `name` (`vllm:num_requests_running`), each with its labels.
+    /// writes as `name` (`vllm:num_requests_running`), each with its labels. `name` is
+    /// one of the names the body was read for.
     pub(crate) fn samples<'a>(
         &'a self,
         name: &str,
     ) -> impl Iterator<Item = (Labels<'a>, f64)> + 'a {
-        let family = self.exposition.families.get(&parser_name(name));
+        let name = parser_name(name);
+        debug_assert!(self.names.contains(&name), "{name} was not asked for");
+        let family = self.exposition.families.get(&name);
         family
             .into_iter()
             .flat_map(|family| family.iter_samples())
@@ -74,27 +93,35 @@ impl Labels<'_> {
     }
 }
 
-/// `body` as the parser takes it. Its grammar has no colon in a metric name, and ATOM
-/// and vLLM write `atom:...` and `vllm:...`: each colon of a name becomes `_`, and a
-/// label value keeps its own. A `# HELP` line loses its text, which nothing here reads
-/// and which the grammar rejects with a `"` in it.
-fn parser_text(body: &str) -> String {
-    let mut text = String::with_capacity(body.len() + 1);
+/// The `# TYPE` and sample lines of the metrics `names` in `body`, as the parser takes
+/// them. Its grammar has no colon in a metric name, and ATOM and vLLM write `atom:...`
+/// and `vllm:...`: each colon of a name becomes `_`, and a label value keeps its own.
+/// A blank line stands between the lines of two metrics: the parser reads samples as
+/// one family up to a blank line or a `# TYPE` line, and the lines that stood between
+/// the two in the body are not given to it.
+fn parser_text(body: &str, names: &[&str]) -> String {
+    let mut text = String::new();
+    let mut family = "";
     for line in body.lines().map(str::trim) {
-        if let Some(rest) = line.strip_prefix("# HELP ") {
-            let name = rest.split(char::is_whitespace).next().unwrap_or_default();
-            text.extend(["# HELP ", &parser_name(name), " "]);
-        } else if let Some(rest) = line.strip_prefix("# TYPE ") {
-            let (name, kind) = rest.split_once(char::is_whitespace).unwrap_or((rest, ""));
-            text.extend(["# TYPE ", &parser_name(name), " ", kind.trim_start()]);
-        } else if line.starts_with('#') || line.is_empty() {
-            text.push_str(line);
-        } else {
-            let name_end = line
-                .find(|c: char| c == '{' || c.is_whitespace())
-                .unwrap_or(line.len());
-            text.push_str(&parser_name(&line[..name_end]));
-            text.push_str(&line[name_end..]);
+        let descriptor = line.strip_prefix("# TYPE ");
+        if descriptor.is_none() && line.starts_with('#') {
+            continue;
+        }
+        let sample = descriptor.unwrap_or(line);
+        let name_end = sample
+            .find(|c: char| c == '{' || c.is_whitespace())
+            .unwrap_or(sample.len());
+        let (name, rest) = sample.split_at(name_end);
+        if !names.contains(&name) {
+            continue;
+        }
+        if !family.is_empty() && family != name {
+            text.push('\n');
+        }
+        family = name;
+        match descriptor {
+            Some(_) => text.extend(["# TYPE ", &parser_name(name), " ", rest.trim_start()]),
+            None => text.extend([&parser_name(name), rest]),
         }
         text.push('\n');
     }
@@ -156,6 +183,19 @@ atom:time_to_first_token_seconds_count{streaming="true"} 5.0
 atom:time_to_first_token_seconds_sum{streaming="true"} 7.5
 "#;
 
+    /// As vLLM wrote a histogram after requests ended in an error, trimmed, and a gauge
+    /// after it.
+    const NEGATIVE_SUM: &str = r#"# HELP vllm:request_queue_time_seconds Histogram of time spent in WAITING phase for request.
+# TYPE vllm:request_queue_time_seconds histogram
+vllm:request_queue_time_seconds_sum{engine="0",model_name="m"} -54196558.86587797
+vllm:request_queue_time_seconds_bucket{engine="0",le="0.3",model_name="m"} 28.0
+vllm:request_queue_time_seconds_bucket{engine="0",le="+Inf",model_name="m"} 6783.0
+vllm:request_queue_time_seconds_count{engine="0",model_name="m"} 6783.0
+# HELP vllm:num_requests_running Number of requests in model execution batches.
+# TYPE vllm:num_requests_running gauge
+vllm:num_requests_running{engine="0",model_name="m"} 4.0
+"#;
+
     /// The samples of `name`, each as the value of its `label` and its own.
     fn read(text: &PrometheusText, name: &str, label: &str) -> Vec<(String, f64)> {
         text.samples(name)
@@ -165,7 +205,13 @@ atom:time_to_first_token_seconds_sum{streaming="true"} 7.5
 
     #[test]
     fn samples_are_read_by_the_name_the_engine_writes() {
-        let text = PrometheusText::parse(ATOM).unwrap();
+        let names = [
+            "atom:scheduler_requests",
+            "atom:requests_running",
+            "atom:pd_admission_pending_requests",
+            "atom:requests_waiting",
+        ];
+        let text = PrometheusText::parse(ATOM, &names).unwrap();
         let running: Vec<f64> = text
             .samples("atom:scheduler_requests")
             .filter(|(labels, _)| labels.get("state") == Some("running"))
@@ -186,12 +232,31 @@ atom:time_to_first_token_seconds_sum{streaming="true"} 7.5
     }
 
     #[test]
+    fn the_parser_is_given_the_lines_of_the_named_metrics_alone() {
+        // Their `# TYPE` and sample lines, and a blank line between two metrics.
+        let names = ["atom:requests_running", "atom:dp_inflight_requests"];
+        assert_eq!(
+            parser_text(ATOM, &names),
+            "# TYPE atom_requests_running gauge\n\
+             atom_requests_running 9.0\n\
+             \n\
+             # TYPE atom_dp_inflight_requests gauge\n\
+             atom_dp_inflight_requests{rank=\"0\"} 0.0\n\
+             atom_dp_inflight_requests{rank=\"1\"} 0.0\n"
+        );
+        // Not those of a metric whose name starts with a named one, or the reverse.
+        let names = ["atom:scheduler", "atom:scheduler_requests_total"];
+        assert_eq!(parser_text(ATOM, &names), "");
+    }
+
+    #[test]
     fn a_metric_is_not_read_as_another_whose_name_starts_with_its_own() {
-        let text = PrometheusText::parse(ATOM).unwrap();
+        let names = ["atom:scheduler", "atom:scheduler_requests_total"];
+        let text = PrometheusText::parse(ATOM, &names).unwrap();
         assert_eq!(text.samples("atom:scheduler").count(), 0);
         assert_eq!(text.samples("atom:scheduler_requests_total").count(), 0);
         let body = "# TYPE x gauge\nx 1\n# TYPE x_total gauge\nx_total 2\n";
-        let text = PrometheusText::parse(body).unwrap();
+        let text = PrometheusText::parse(body, &["x", "x_total", "x_tot"]).unwrap();
         assert_eq!(read(&text, "x", "-"), [("-".to_string(), 1.0)]);
         assert_eq!(read(&text, "x_total", "-"), [("-".to_string(), 2.0)]);
         assert_eq!(text.samples("x_tot").count(), 0);
@@ -199,12 +264,17 @@ atom:time_to_first_token_seconds_sum{streaming="true"} 7.5
 
     #[test]
     fn only_finite_gauge_and_untyped_samples_are_read() {
-        let text = PrometheusText::parse(ATOM).unwrap();
-        // A counter; a histogram, by its name or by a series of it.
+        // A counter; a histogram, by its name.
+        let histogram = "atom:time_to_first_token_seconds";
+        let names = ["atom:dp_route_load_balanced_total", histogram];
+        let text = PrometheusText::parse(ATOM, &names).unwrap();
         assert_eq!(text.samples("atom:dp_route_load_balanced_total").count(), 0);
-        assert_eq!(text.samples("atom:time_to_first_token_seconds").count(), 0);
+        assert_eq!(text.samples(histogram).count(), 0);
+        // A series of the histogram, by its own name, is a sample without a `# TYPE`
+        // line of that name: an untyped one.
         let count = "atom:time_to_first_token_seconds_count";
-        assert_eq!(text.samples(count).count(), 0);
+        let text = PrometheusText::parse(ATOM, &[count]).unwrap();
+        assert_eq!(read(&text, count, "streaming"), [("true".to_string(), 5.0)]);
 
         // The second metric has no `# TYPE`, and its sample a timestamp.
         let body = "# TYPE vllm:kv_cache_usage_perc gauge\n\
@@ -213,7 +283,8 @@ atom:time_to_first_token_seconds_sum{streaming="true"} 7.5
                     vllm:kv_cache_usage_perc{engine=\"2\"} 0.25\n\
                     \n\
                     vllm:num_requests_running{engine=\"3\"} 4 1700000000000\n";
-        let text = PrometheusText::parse(body).unwrap();
+        let names = ["vllm:kv_cache_usage_perc", "vllm:num_requests_running"];
+        let text = PrometheusText::parse(body, &names).unwrap();
         let usage = read(&text, "vllm:kv_cache_usage_perc", "engine");
         assert_eq!(usage, [("2".to_string(), 0.25)]);
         let running = read(&text, "vllm:num_requests_running", "engine");
@@ -222,7 +293,8 @@ atom:time_to_first_token_seconds_sum{streaming="true"} 7.5
 
     #[test]
     fn a_label_is_found_by_its_whole_name_and_its_value_keeps_its_colons() {
-        let text = PrometheusText::parse(ATOM).unwrap();
+        let names = ["atom:scheduler_requests", "atom:dp_inflight_requests"];
+        let text = PrometheusText::parse(ATOM, &names).unwrap();
         let (labels, _) = text.samples("atom:scheduler_requests").nth(3).unwrap();
         assert_eq!(labels.get("dp_rank"), Some("1"));
         assert_eq!(labels.get("rank"), None);
@@ -237,7 +309,7 @@ atom:time_to_first_token_seconds_sum{streaming="true"} 7.5
             r#"model_name="org/model:v1",hash_block_size="16",engine="0",block_size="128""#,
         ] {
             let body = format!("vllm:cache_config_info{{{labels}}} 1.0");
-            let text = PrometheusText::parse(&body).unwrap();
+            let text = PrometheusText::parse(&body, &["vllm:cache_config_info"]).unwrap();
             let (labels, value) = text.samples("vllm:cache_config_info").next().unwrap();
             assert_eq!(labels.get("block_size"), Some("128"));
             assert_eq!(labels.get("hash_block_size"), Some("16"));
@@ -256,7 +328,7 @@ atom:time_to_first_token_seconds_sum{streaming="true"} 7.5
                     \x20 vllm:num_requests_running{engine=\"0\"} 3.0 \r\n\
                     # scraped by nobody\r\n\
                     vllm:num_requests_running{engine=\"1\"} 2.0";
-        let text = PrometheusText::parse(body).unwrap();
+        let text = PrometheusText::parse(body, &["vllm:num_requests_running"]).unwrap();
         assert_eq!(
             read(&text, "vllm:num_requests_running", "engine"),
             [("0".to_string(), 3.0), ("1".to_string(), 2.0)]
@@ -264,21 +336,83 @@ atom:time_to_first_token_seconds_sum{streaming="true"} 7.5
     }
 
     #[test]
-    fn a_body_the_parser_rejects_has_no_samples() {
+    fn a_histogram_with_a_negative_sum_does_not_cost_the_gauge_beside_it() {
+        // The parser refuses the histogram, and with it the whole body.
+        assert!(parse_prometheus(&NEGATIVE_SUM.replace(':', "_")).is_err());
+        let running = "vllm:num_requests_running";
+        let text = PrometheusText::parse(NEGATIVE_SUM, &[running]).unwrap();
+        assert_eq!(read(&text, running, "engine"), [("0".to_string(), 4.0)]);
+    }
+
+    #[test]
+    fn a_line_of_another_metric_cannot_void_the_body() {
+        let up = "# TYPE up gauge\nup{engine=\"0\"} 1\n";
+        for other in [
+            // What costs the parser a whole text: a value that is no number, a blank
+            // inside a label block, the same sample twice, a type or a name its grammar
+            // does not take.
+            "down{engine=\"1\"} one\n",
+            "down{engine=\"0\", model_name=\"m\"} 1\n",
+            "down{engine=\"0\"} 1\ndown{engine=\"0\"} 2\n",
+            "# TYPE down untyped\ndown 1\n",
+            "Down 1\n",
+            // In a metric whose name starts with the one read.
+            "up_by_reason{engine=\"1\"} one\n",
+        ] {
+            for body in [format!("{other}{up}"), format!("{up}{other}")] {
+                assert!(parse_prometheus(&body).is_err(), "{body}");
+                let text = PrometheusText::parse(&body, &["up"]).unwrap();
+                let samples = read(&text, "up", "engine");
+                assert_eq!(samples, [("0".to_string(), 1.0)], "{body}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_metric_without_a_type_line_is_read_after_the_samples_of_another() {
+        // The parser reads `down` as a sample of `up`'s family and rejects the text:
+        // it is given each metric's lines as a family of their own.
         for body in [
-            "",
-            "Internal Server Error",
-            r#"{"detail":"Not Found"}"#,
-            // One line the parser does not take costs the whole body: a value that is
-            // no number, a blank inside a label block, the same sample twice.
-            "up{engine=\"0\"} 1\nup{engine=\"1\"} one\n",
-            "up{engine=\"0\", model_name=\"m\"} 1\n",
-            "up{engine=\"0\"} 1\nup{engine=\"0\"} 2\n",
-            // So do samples of two metrics under one `# TYPE` line, or under none.
             "# TYPE up gauge\nup{engine=\"0\"} 1\ndown{engine=\"0\"} 0\n",
             "up{engine=\"0\"} 1\ndown{engine=\"0\"} 0\n",
         ] {
-            assert!(PrometheusText::parse(body).is_none(), "{body}");
+            assert!(parse_prometheus(body).is_err(), "{body}");
+            let text = PrometheusText::parse(body, &["up", "down"]).unwrap();
+            assert_eq!(read(&text, "up", "engine"), [("0".to_string(), 1.0)]);
+            assert_eq!(read(&text, "down", "engine"), [("0".to_string(), 0.0)]);
+        }
+    }
+
+    #[test]
+    fn a_body_without_the_named_metrics_has_no_samples() {
+        // An engine that does not export them, an error page: no body the parser rejects.
+        for body in [
+            "# TYPE down gauge\ndown 1\n",
+            "",
+            "Internal Server Error",
+            r#"{"detail":"Not Found"}"#,
+        ] {
+            let text = PrometheusText::parse(body, &["up"]).unwrap();
+            assert_eq!(text.samples("up").count(), 0, "{body}");
+        }
+    }
+
+    #[test]
+    fn a_line_of_a_named_metric_the_parser_rejects_costs_every_named_metric() {
+        for up in [
+            // A value that is no number, a blank inside a label block, the same sample
+            // twice, a type the grammar does not know.
+            "up{engine=\"0\"} 1\nup{engine=\"1\"} one\n",
+            "up{engine=\"0\", model_name=\"m\"} 1\n",
+            "up{engine=\"0\"} 1\nup{engine=\"0\"} 2\n",
+            "# TYPE up untyped\nup 1\n",
+        ] {
+            let body = format!("# TYPE down gauge\ndown 0\n{up}");
+            assert!(PrometheusText::parse(&body, &["down"]).is_some(), "{body}");
+            assert!(
+                PrometheusText::parse(&body, &["up", "down"]).is_none(),
+                "{body}"
+            );
         }
     }
 

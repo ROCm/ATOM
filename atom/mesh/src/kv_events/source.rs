@@ -94,8 +94,9 @@ async fn vllm_block_size(
 /// `effective_attention_block_size` tokens (`block_size` times the DCP world size), and
 /// `block_size` stands in only where that is `None`.
 fn block_size_of(metrics: &str) -> Option<u32> {
-    PrometheusText::parse(metrics)?
-        .samples("vllm:cache_config_info")
+    let info = "vllm:cache_config_info";
+    PrometheusText::parse(metrics, &[info])?
+        .samples(info)
         .find_map(|(labels, _)| {
             let label = |name| labels.get(name).filter(|&v| v != "None");
             let size = label("effective_attention_block_size").or_else(|| label("block_size"));
@@ -204,6 +205,13 @@ mod tests {
         }
         let other = r#"vllm:cache_config_info_total{block_size="16"} 1.0"#;
         assert_eq!(block_size_of(other), None);
+        // A histogram with a negative sum, which the parser refuses, beside it.
+        let histogram = "# TYPE vllm:request_queue_time_seconds histogram\n\
+                         vllm:request_queue_time_seconds_sum{engine=\"0\"} -5.5\n\
+                         vllm:request_queue_time_seconds_bucket{engine=\"0\",le=\"+Inf\"} 2.0\n\
+                         vllm:request_queue_time_seconds_count{engine=\"0\"} 2.0\n";
+        let body = format!("{histogram}{}\n", info(r#"block_size="128",engine="0""#));
+        assert_eq!(block_size_of(&body), Some(128));
     }
 
     /// A worker serving `sources` at `/kv_event_sources` and `metrics`, if any, at `/metrics`.
