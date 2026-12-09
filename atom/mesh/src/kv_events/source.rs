@@ -29,7 +29,8 @@ pub struct KvEventSource {
 
 /// The device pool of a rank whose engine shares it, as ATOM reports its `umbp_pool`
 /// connector: the ranks whose pools are in one group of one UMBP server copy the prefix
-/// they miss from each other's pools before they compute it.
+/// they miss from each other's pools, then from the store the server keeps under them, if
+/// any, before they compute it.
 #[derive(Debug, Clone, Default, PartialEq, Deserialize, Serialize)]
 pub struct KvPoolReport {
     pub backend: String,
@@ -44,6 +45,10 @@ pub struct KvPoolReport {
     /// Whether the rank copies in what the other pools of its group hold.
     #[serde(default = "always")]
     pub fetch: bool,
+    /// The store the UMBP server keeps under the pools, `dram` or none: what the pools
+    /// held once they let go of it.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub store: String,
 }
 
 fn whole() -> f64 {
@@ -77,6 +82,12 @@ impl KvEventSource {
     /// Whether the rank copies in what the other pools of its share group hold.
     pub(crate) fn fetches(&self) -> bool {
         (self.kv_pool.as_ref()).is_some_and(|pool| pool.fetch)
+    }
+
+    /// Whether the rank's UMBP server keeps what the pools of its share group held in a
+    /// store under them, which the ranks of the group load from.
+    pub(crate) fn backed(&self) -> bool {
+        (self.kv_pool.as_ref()).is_some_and(|pool| pool.store == "dram")
     }
 
     /// The source as a router reaches it for the worker at `worker_url`.
@@ -295,17 +306,21 @@ mod tests {
         };
         let reported = pool_of(json!({"backend": "umbp_pool",
             "address": "unix:///tmp/umbp-l1/server.sock", "group": "atom-5f0e3c9a2b7d41e6",
-            "share_ratio": 0.5, "fetch": false}));
+            "share_ratio": 0.5, "fetch": false, "store": "dram"}));
         let pool = KvPoolReport {
             backend: "umbp_pool".into(),
             address: "unix:///tmp/umbp-l1/server.sock".into(),
             group: "atom-5f0e3c9a2b7d41e6".into(),
             share_ratio: 0.5,
             fetch: false,
+            store: "dram".into(),
         };
         assert_eq!(reported, Some(pool));
         let defaults = pool_of(json!({"backend": "umbp_pool"})).unwrap();
         assert_eq!((defaults.share_ratio, defaults.fetch), (1.0, true));
+        // A server without a store under its pools reports none, and the router shows none.
+        assert_eq!(defaults.store, "");
+        assert!(!serde_json::to_string(&defaults).unwrap().contains("store"));
         assert_eq!(
             (defaults.address.as_str(), defaults.group.as_str()),
             ("", "")

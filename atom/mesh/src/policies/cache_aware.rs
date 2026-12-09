@@ -58,18 +58,20 @@
     Maximum characters each worker may hold in a tree. Above it, that worker's
     LRU leaves are evicted during the next eviction cycle.
 
-    6. tier_weights: (two floats, 0.0 to 1.0)
+    6. tier_weights: (three floats, 0.0 to 1.0)
     With --kv-events, what a token a worker's engine takes from a tier below its
     device cache counts for in the match rate held against cache_threshold:
-    --kv-share-weight and --kv-storage-weight. At 0 a tier is not asked.
+    --kv-share-weight, --kv-dram-weight and --kv-storage-weight. At 0 a tier is
+    not asked.
 
     With --kv-events, a request the router can tokenize goes to the worker whose
     device cache, as its KV events show, holds the largest share of its tokens,
     if that share is above cache_threshold. A worker's share also counts the
     tokens its engine will copy in from the device pools of its share group
-    (ATOM's umbp_pool), at --kv-share-weight each, and with --kv-storage-weight
-    above 0, those it will load from the Mooncake Store it reads, at that weight
-    each. The tree places all other requests:
+    (ATOM's umbp_pool), at --kv-share-weight each, those it will load from the
+    DRAM store under those pools, at --kv-dram-weight each, and with
+    --kv-storage-weight above 0, those it will load from the Mooncake Store it
+    reads, at that weight each. The tree places all other requests:
     those at or below the threshold, those with media, those under imbalanced
     load, and those whose candidates have no indexed events.
 */
@@ -343,9 +345,11 @@ impl CacheAwarePolicy {
 
     /// The tree's affinity branch, with the match rate of the KV tiers: the share of the
     /// request's tokens a worker's device cache holds, each token its engine will then copy
-    /// in from its share group counted at `--kv-share-weight`, and each it will load from
+    /// in from its share group counted at `--kv-share-weight`, each it will load from the
+    /// store under the group's pools at `--kv-dram-weight`, and each it will load from
     /// its store at `--kv-storage-weight`, the config's `tier_weights`; the highest first,
-    /// then the lower load. `kv_shared` where the worker counts copies. None leaves the
+    /// then the lower load. `kv_shared` where the worker counts copies, `kv_dram` where it
+    /// counts what that store holds. None leaves the
     /// request to the tree: it has no tokens or has media, or no candidate's match rate is
     /// above `cache_threshold`.
     async fn select_by_kv_events(
@@ -387,15 +391,10 @@ impl CacheAwarePolicy {
         let estimate = hit
             .cached()
             .map(|cached| f64::from(cached) / tokens.len() as f64);
-        let branch = if hit.shared > 0 {
-            "kv_shared"
-        } else {
-            "kv_affinity"
-        };
         let decision = RouteDecision {
             match_ratio: Some(match_rate),
             estimated_hit_ratio: estimate,
-            ..RouteDecision::branch(branch)
+            ..RouteDecision::branch(hit.branch())
         };
         Some((Some(idx), decision))
     }
@@ -824,6 +823,7 @@ mod tests {
         TieredHit {
             device,
             shared: 0,
+            dram: 0,
             stored: Some(0),
         }
     }
@@ -1125,6 +1125,57 @@ mod tests {
         }
     }
 
+    /// Each worker's device hit, and what the store under the pools of its share group adds.
+    #[derive(Debug)]
+    struct Backed(Vec<(u32, u32)>);
+
+    impl PrefixMatchProvider for Backed {
+        fn tiered_hits(
+            &self,
+            _: &[u32],
+            _: &[Arc<dyn Worker>],
+            _: &TierWeights,
+        ) -> Vec<Option<TieredHit>> {
+            let hit = |&(device, dram): &(u32, u32)| TieredHit {
+                dram,
+                ..device_hit(device)
+            };
+            self.0.iter().map(hit).map(Some).collect()
+        }
+    }
+
+    #[tokio::test]
+    async fn the_kv_match_rate_weighs_what_the_engine_loads_from_the_store_under_its_pools() {
+        let workers = two_workers();
+        let tokens: Vec<u32> = (0..100).collect();
+        let info = SelectWorkerInfo {
+            tokens: Some(&tokens),
+            ..Default::default()
+        };
+        // w1's device cache holds 60 of the 100 tokens; w2's 20, and the store 60 more.
+        for (weight, want) in [
+            // w2's 20 + 0.8 * 60 beats w1's 60, and its engine reports the loads cached.
+            (0.8, (1, "kv_dram", 0.68, Some(0.8))),
+            (0.5, (0, "kv_affinity", 0.6, Some(0.6))),
+        ] {
+            let weights = TierWeights {
+                dram: weight,
+                ..Default::default()
+            };
+            let policy = weighing(weights, &workers);
+            policy.set_kv_tiers(index(Backed(vec![(60, 0), (20, 60)])));
+            let (selected, decision) = policy.select_with_decision(&workers, &info).await;
+            let (match_rate, estimate) = (decision.match_ratio, decision.estimated_hit_ratio);
+            let got = (
+                selected.unwrap(),
+                decision.branch,
+                match_rate.unwrap(),
+                estimate,
+            );
+            assert_eq!(got, want);
+        }
+    }
+
     /// A worker's tiers add up in one match rate, and its store adds to what its device
     /// cache will hold once the copies are in: of the 90 tokens the store holds, w2's
     /// engine, with 20 on its device and 40 to copy in, loads the 30 past those, unless
@@ -1139,6 +1190,7 @@ mod tests {
         };
         let weights = TierWeights {
             shared: 0.9,
+            dram: 0.0,
             stored: 0.5,
         };
         for (min_load_tokens, want) in [

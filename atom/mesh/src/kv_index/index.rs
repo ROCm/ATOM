@@ -2,7 +2,7 @@
 //! events with.
 
 use std::{
-    collections::HashMap,
+    collections::{HashMap, VecDeque},
     sync::atomic::{AtomicBool, AtomicU64, Ordering},
     time::Instant,
 };
@@ -57,6 +57,16 @@ impl Op {
         let (Op::Store(hash) | Op::Remove(hash)) = self;
         shard_of(hash)
     }
+}
+
+/// What a holder's event tells the store under its share group's pools, by the engine's
+/// hash: a block the holder stored, which the store keeps once the pools let go of it, a
+/// block the holder's engine found gone from it, or the group cleared.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Backed {
+    Stored(EngineHash, PrefixHash),
+    Missed(EngineHash),
+    Cleared,
 }
 
 /// Linear-probing table of lane masks, grown at 3/4 full and shrunk at 1/4. A key's
@@ -281,6 +291,26 @@ impl PrefixIndex {
             !open.is_empty()
         });
         depth
+    }
+
+    /// The blocks of `prefix` each of `runs` holds in a row from its start, in their order:
+    /// a run is a holder and the block it starts at. One walk, from the earliest start,
+    /// which stops when no run is left.
+    pub(super) fn find_runs(&self, prefix: &[PrefixHash], runs: &[(HolderId, u32)]) -> Vec<u32> {
+        let mut len = vec![0; runs.len()];
+        let first = runs.iter().map(|run| run.1).min().unwrap_or(0) as usize;
+        let mut open: Vec<usize> = (0..runs.len()).collect();
+        self.walk(prefix.get(first..).unwrap_or_default(), |i, held| {
+            let at = i + first as u32;
+            open.retain(|&run| {
+                let (holder, start) = runs[run];
+                let holds = at < start || held & lane(holder) != 0;
+                len[run] += u32::from(holds && at >= start);
+                holds
+            });
+            !open.is_empty()
+        });
+        len
     }
 
     /// Walks `prefix` from its first block: `step` takes each block's position and the
@@ -512,11 +542,25 @@ impl HolderTable {
         self.prefixes.len()
     }
 
-    /// Translates one event of the holder into `ops`. A block that cannot be placed drops
-    /// itself and the rest of the event; the blocks before it stay.
+    /// `translate` for a holder with no store under the pools of its share group.
+    #[cfg(test)]
     pub(super) fn apply(&mut self, event: &KvEvent, ops: &mut Vec<Op>) -> Result<(), DropReason> {
+        self.translate(event, ops, &mut Vec::new())
+    }
+
+    /// Translates one event of the holder into `ops`. A block that cannot be placed drops
+    /// itself and the rest of the event; the blocks before it stay. `backed` takes what
+    /// the event tells the store under the pools of the holder's share group: the blocks
+    /// placed, those missed, and a clear. A block the holder removes stays in that store.
+    pub(super) fn translate(
+        &mut self,
+        event: &KvEvent,
+        ops: &mut Vec<Op>,
+        backed: &mut Vec<Backed>,
+    ) -> Result<(), DropReason> {
         match event {
-            KvEvent::Stored { parent, blocks } => return self.store(*parent, blocks, ops),
+            KvEvent::Stored { parent, blocks } => return self.store(*parent, blocks, ops, backed),
+            KvEvent::Missed { hashes } => backed.extend(hashes.iter().copied().map(Backed::Missed)),
             KvEvent::Removed { hashes } => {
                 ops.extend(
                     hashes
@@ -528,7 +572,10 @@ impl HolderTable {
                     self.prefixes.shrink_to_fit();
                 }
             }
-            KvEvent::Cleared => self.clear(ops),
+            KvEvent::Cleared => {
+                self.clear(ops);
+                backed.push(Backed::Cleared);
+            }
         }
         Ok(())
     }
@@ -540,6 +587,7 @@ impl HolderTable {
         parent: Option<EngineHash>,
         blocks: &[StoredBlock],
         ops: &mut Vec<Op>,
+        backed: &mut Vec<Backed>,
     ) -> Result<(), DropReason> {
         let mut prev = match parent {
             None => None,
@@ -561,6 +609,7 @@ impl HolderTable {
                     prefix
                 }
             };
+            backed.push(Backed::Stored(block.hash, prefix));
             prev = Some(prefix);
         }
         Ok(())
@@ -572,6 +621,93 @@ impl HolderTable {
             std::mem::take(&mut self.prefixes)
                 .into_values()
                 .map(Op::Remove),
+        );
+    }
+}
+
+/// Blocks the store under one share group's pools is counted to hold, as many as one
+/// holder may index.
+const MAX_BACKED_BLOCKS: usize = MAX_HOLDER_BLOCKS;
+
+/// The prefix hash of each engine hash the store under one share group's pools is counted
+/// to hold, with the order they came in. The store tells nobody what it drops, so past
+/// `max_blocks` the oldest leave here, as the coldest leave there.
+#[derive(Debug)]
+pub(super) struct BackedTable {
+    prefixes: HashMap<EngineHash, (PrefixHash, u64)>,
+    /// Each block's hash and stamp as it came in; an entry whose stamp is no longer the
+    /// block's is of a block since missed or cleared.
+    order: VecDeque<(EngineHash, u64)>,
+    stamp: u64,
+    pub(super) max_blocks: usize,
+}
+
+impl Default for BackedTable {
+    fn default() -> Self {
+        Self {
+            prefixes: HashMap::new(),
+            order: VecDeque::new(),
+            stamp: 0,
+            max_blocks: MAX_BACKED_BLOCKS,
+        }
+    }
+}
+
+impl BackedTable {
+    pub(super) fn len(&self) -> usize {
+        self.prefixes.len()
+    }
+
+    /// Translates and drains what the group's holders told the store into `ops`.
+    pub(super) fn apply(&mut self, backed: &mut Vec<Backed>, ops: &mut Vec<Op>) {
+        for change in backed.drain(..) {
+            match change {
+                Backed::Stored(hash, prefix) => {
+                    if self.prefixes.contains_key(&hash) {
+                        continue;
+                    }
+                    self.stamp += 1;
+                    self.prefixes.insert(hash, (prefix, self.stamp));
+                    self.order.push_back((hash, self.stamp));
+                    ops.push(Op::Store(prefix));
+                    while self.prefixes.len() > self.max_blocks {
+                        self.drop_oldest(ops);
+                    }
+                }
+                Backed::Missed(hash) => {
+                    if let Some((prefix, _)) = self.prefixes.remove(&hash) {
+                        ops.push(Op::Remove(prefix));
+                    }
+                }
+                Backed::Cleared => self.clear(ops),
+            }
+        }
+        // Entries of blocks since missed are skipped when they come up, and swept here
+        // once they outnumber the blocks.
+        if self.order.len() > 2 * self.prefixes.len() + 1024 {
+            let prefixes = &self.prefixes;
+            (self.order).retain(|(hash, stamp)| prefixes.get(hash).is_some_and(|b| b.1 == *stamp));
+        }
+    }
+
+    fn drop_oldest(&mut self, ops: &mut Vec<Op>) {
+        while let Some((hash, stamp)) = self.order.pop_front() {
+            if let Some(&(prefix, at)) = self.prefixes.get(&hash) {
+                if at == stamp {
+                    self.prefixes.remove(&hash);
+                    ops.push(Op::Remove(prefix));
+                    return;
+                }
+            }
+        }
+    }
+
+    pub(super) fn clear(&mut self, ops: &mut Vec<Op>) {
+        self.order.clear();
+        ops.extend(
+            std::mem::take(&mut self.prefixes)
+                .into_values()
+                .map(|(prefix, _)| Op::Remove(prefix)),
         );
     }
 }

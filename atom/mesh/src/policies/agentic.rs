@@ -19,13 +19,6 @@ use crate::{
     kv_tiers::{TierWeights, TieredHit},
 };
 
-/// The policy counts what a worker's device cache holds by its own KV events: the tiers
-/// below it count for nothing, so the index leaves them out of its walk.
-const DEVICE_ONLY: TierWeights = TierWeights {
-    shared: 0.0,
-    stored: 0.0,
-};
-
 /// The agentic cost's weight:
 ///
 /// ```text
@@ -285,7 +278,7 @@ impl LoadBalancingPolicy for AgenticPolicy {
         let index_hits = matchable
             .zip(provider)
             .map(|(tokens, provider)| {
-                let hits = provider.tiered_hits(tokens, workers, &DEVICE_ONLY);
+                let hits = provider.tiered_hits(tokens, workers, &TierWeights::DEVICE_ONLY);
                 let device = |hit: Option<TieredHit>| hit.map(|hit| hit.device);
                 hits.into_iter().map(device).collect::<Vec<Option<u32>>>()
             })
@@ -511,6 +504,7 @@ mod tests {
             let on_device = |&(_, device): &(&str, u32)| TieredHit {
                 device,
                 shared: 0,
+                dram: 0,
                 stored: Some(0),
             };
             workers.iter().map(|w| hit(w).map(on_device)).collect()

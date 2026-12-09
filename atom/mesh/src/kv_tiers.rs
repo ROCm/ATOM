@@ -1,5 +1,6 @@
 //! The tiers a worker's engine takes a prompt's KV from, with `--kv-events`, nearest
-//! first: its device cache, the device pools of its share group, and the store it reads.
+//! first: its device cache, the device pools of its share group, the store under those
+//! pools, and the store it reads.
 //! What the router knows of a prompt at one worker is one `TieredHit`, what a token of
 //! each tier counts for is one `TierWeights`, in the policy's config, and
 //! `effective_cached` is the one score of the two that the policies route by. Another
@@ -14,16 +15,39 @@ pub(crate) struct TieredHit {
     pub device: u32,
     /// The tokens its engine will copy in from the device pools of its share group.
     pub shared: u32,
+    /// The tokens its engine will load from the store under the pools of its share group.
+    pub dram: u32,
     /// The tokens its engine will load from the store it reads; None when that store was
     /// asked and did not answer.
     pub stored: Option<u32>,
 }
 
 impl TieredHit {
+    /// `device` tokens in the worker's device cache, and none known below it.
+    pub(crate) const fn on_device_alone(device: u32) -> Self {
+        Self {
+            device,
+            shared: 0,
+            dram: 0,
+            stored: Some(0),
+        }
+    }
+
     /// What the worker's device cache will hold once its engine has copied in what its
-    /// share group holds: what the store it reads adds to.
+    /// share group holds and loaded what the store under the group's pools holds: what
+    /// the store it reads adds to.
     pub(crate) fn on_device(&self) -> u32 {
-        self.device + self.shared
+        self.device + self.shared + self.dram
+    }
+
+    /// The name `cache_aware` gives a decision it takes by the hit: by the lowest of the
+    /// tiers of the worker's share group it has tokens of, `kv_affinity` with none.
+    pub(crate) fn branch(&self) -> &'static str {
+        match (self.shared, self.dram) {
+            (_, 1..) => "kv_dram",
+            (1.., 0) => "kv_shared",
+            (0, 0) => "kv_affinity",
+        }
     }
 
     /// What the worker's engine will report cached, every tier's tokens; None when the
@@ -40,16 +64,25 @@ pub struct TierWeights {
     /// A token the engine will copy in from the device pools of its share group:
     /// `--kv-share-weight`.
     pub shared: f64,
+    /// A token the engine will load from the store under the pools of its share group:
+    /// `--kv-dram-weight`.
+    pub dram: f64,
     /// A token the engine will load from the store it reads: `--kv-storage-weight`.
     pub stored: f64,
 }
 
+impl TierWeights {
+    /// The device cache alone: no tier below it counts, and none is asked.
+    pub(crate) const DEVICE_ONLY: Self = Self {
+        shared: 0.0,
+        dram: 0.0,
+        stored: 0.0,
+    };
+}
+
 impl Default for TierWeights {
     fn default() -> Self {
-        Self {
-            shared: 0.0,
-            stored: 0.0,
-        }
+        Self::DEVICE_ONLY
     }
 }
 
@@ -59,6 +92,7 @@ impl Default for TierWeights {
 pub(crate) fn effective_cached(hit: &TieredHit, weights: &TierWeights) -> f64 {
     f64::from(hit.device)
         + weights.shared * f64::from(hit.shared)
+        + weights.dram * f64::from(hit.dram)
         + weights.stored * f64::from(hit.stored.unwrap_or(0))
 }
 
@@ -96,6 +130,8 @@ mod tests {
             (1, 4, Some(11)),
         ];
         // The defaults of the two flags, then others, 1 included.
+        // What the store under the share group's pools adds, on top of each.
+        let drams = [(0, 0.0), (0, 0.7), (32, 0.0), (32, 0.7), (7, 1.0)];
         let weights = [
             (0.0, 0.0),
             (0.9, 0.0),
@@ -105,40 +141,68 @@ mod tests {
             (1.0, 1.0),
             (0.1, 0.7),
         ];
-        assert_eq!(
-            TierWeights::default(),
-            TierWeights {
-                shared: weights[0].0,
-                stored: weights[0].1
-            }
-        );
+        assert_eq!(TierWeights::default(), TierWeights::DEVICE_ONLY);
         for (shared, stored) in weights {
-            let tier_weights = TierWeights { shared, stored };
+            let tier_weights = TierWeights {
+                shared,
+                stored,
+                ..TierWeights::DEVICE_ONLY
+            };
             for (device, held, cached) in hits {
                 let hit = TieredHit {
-                    device,
                     shared: held - device,
                     stored: cached.map(|cached| cached - held),
+                    ..TieredHit::on_device_alone(device)
                 };
                 assert_eq!((hit.on_device(), hit.cached()), (held, cached));
                 // The same bits, not only the same within a rounding.
                 let want = hand_written((device, held, cached), (shared, stored));
                 let got = effective_cached(&hit, &tier_weights);
                 assert_eq!(got.to_bits(), want.to_bits(), "{hit:?} at {tier_weights:?}");
+                // The store under the pools: its tokens are on the device before the
+                // store the worker reads adds its own, and count at their own weight.
+                for (dram, weight) in drams {
+                    let hit = TieredHit { dram, ..hit };
+                    let weights = TierWeights {
+                        dram: weight,
+                        ..tier_weights
+                    };
+                    assert_eq!(hit.on_device(), held + dram);
+                    assert_eq!(hit.cached(), cached.map(|cached| cached + dram));
+                    let got = effective_cached(&hit, &weights);
+                    let want = want + weight * f64::from(dram);
+                    assert!((got - want).abs() < 1e-9, "{hit:?}: {got} for {want}");
+                }
             }
         }
-        // 20 on the device, 60 copied in at 0.9 each, and 16 loaded at nothing.
+        // 20 on the device, 60 copied in at 0.9 each, 10 from the store under the pools
+        // at 0.5 each, and 16 loaded at nothing.
         let hit = TieredHit {
-            device: 20,
             shared: 60,
+            dram: 10,
             stored: Some(16),
+            ..TieredHit::on_device_alone(20)
         };
         let weights = TierWeights {
             shared: 0.9,
+            dram: 0.5,
             stored: 0.0,
         };
-        assert_eq!(effective_cached(&hit, &weights), 74.0);
-        // By default neither lower tier counts.
+        assert_eq!(effective_cached(&hit, &weights), 79.0);
+        // By default no lower tier counts.
         assert_eq!(effective_cached(&hit, &TierWeights::default()), 20.0);
+        // A decision is named by the lowest tier of the share group it counts.
+        let named = |shared, dram| {
+            let hit = TieredHit {
+                shared,
+                dram,
+                ..hit
+            };
+            hit.branch()
+        };
+        assert_eq!(
+            [named(0, 0), named(60, 0), named(60, 10), named(0, 10)],
+            ["kv_affinity", "kv_shared", "kv_dram", "kv_dram"]
+        );
     }
 }

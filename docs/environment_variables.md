@@ -639,17 +639,33 @@ digest of the first chunk of tokens `0..chunk_tokens`, by which a router checks
 that it computes the same keys. A server whose ranks keep their blocks in a
 shared UMBP L1 pool (`umbp_pool`) also reports `kv_pool`, the same for every
 rank: `backend`, the UMBP server's `address`, the share `group` as the pools
-derive it when the setting is empty, `share_ratio` and `fetch`. Ranks on one
+derive it when the setting is empty, `share_ratio` and `fetch`, and `store`
+when the connector's `store` setting names the backing store the UMBP server
+keeps under its pools (`dram`, for a server run with `UMBP_L1_DRAM_STORE=1`).
+Ranks on one
 node that report one `address` and `group` are a share group. A rank with
 `fetch` on copies the prefix it misses from the other pools of its group
 before it computes it. A rank with `fetch` off copies nothing in, but its pool
 still publishes its blocks, and the other ranks of its group copy from it. A
 rank with a `share_ratio` below 1 keeps some blocks private, and its events do
-not say which.
+not say which. With a `store`, a rank with `fetch` on also loads from it what
+no pool of its group holds any more, and when its probe finds a block in
+neither, it publishes a `BlockRemoved` for that block with `medium` `CPU`: the
+store evicts on its own and reports to nobody outside its server.
 An ATOMesh router counts for a rank with `fetch` on what its group holds, and
 at `--kv-share-weight` above 0 scores it by that. It counts the blocks of a
 rank with `fetch` off for the other ranks of its group, and none of the blocks
 of a rank with a `share_ratio` below 1.
+At `--kv-dram-weight` above 0 it also counts, for a rank with `fetch` on and a
+`store`, the blocks that store holds past those: every block a rank of the
+group stored (on prefill and decode workers alike, a `share_ratio` below 1
+excepted), until a rank reports it removed from `CPU`, a rank of the group
+clears, or 4,194,304 newer blocks of the group came after it. The store is
+counted to keep what the pools evict, so the server must write it there: at
+publish (`UMBP_L1_DRAM_WRITE=publish`) or at eviction
+(`UMBP_L1_DRAM_WRITE_AT_EVICTION`, on by default). Between a store's own
+eviction of a block and the first probe that misses it, the router counts the
+block as held.
 The report carries no identity of the UMBP server itself, so a router takes one
 server a node and `address`: engines on one node that reach different servers
 at the same `address` (separate containers on the host network, each with its

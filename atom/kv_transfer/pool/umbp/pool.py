@@ -228,6 +228,10 @@ class UmbpL1Pool(KVBlockPool):
         # owner -> (future, block ids, hashes, tokens_of, start, generation) of a copy
         # into held blocks (`fetch_async`).
         self._fetches: dict = {}
+        # With a backing store under the pools (`store` setting): the first
+        # hash of each probe that neither the group nor the store could supply.
+        self.reports_misses = False
+        self._fetch_misses: list[int] = []
         self._executor = None
         # Bumped by `clear_index`: a copy started before a clear (a weight
         # update, a cache reset) must not be indexed after it.
@@ -542,6 +546,8 @@ class UmbpL1Pool(KVBlockPool):
             return False
         keys = [_key(h) for h in hashes]
         *_, available = self._client.fetch(self.pool_id, keys, probe_only=True)
+        if self.reports_misses and available < len(hashes):
+            self._fetch_misses.append(hashes[available])
         room = self.num_free - len(self._stash) - len(self._granted)
         n = min(available, room)
         if n <= 0:
@@ -570,6 +576,10 @@ class UmbpL1Pool(KVBlockPool):
     def fetch_pending(self, owner: Hashable) -> bool:
         self._check_fetch_state()
         return owner in self._fetches
+
+    def take_fetch_misses(self) -> list[int]:
+        misses, self._fetch_misses = self._fetch_misses, []
+        return misses
 
     def _check_fetch_state(self) -> None:
         if self._fetch_error is not None:
@@ -887,6 +897,7 @@ def make_umbp_l1_pool(
         transport=settings.transport,
     )
     pool.shares_content = settings.fetch
+    pool.reports_misses = settings.store == "dram"
     return pool
 
 
@@ -1282,6 +1293,9 @@ class UmbpBlockPool(KVBlockPool):
 
     def fetch_pending(self, owner: Hashable) -> bool:
         return self.umbp.fetch_pending(owner)
+
+    def take_fetch_misses(self) -> list[int]:
+        return self.umbp.take_fetch_misses()
 
     def poll_fetches(self) -> list[tuple[Hashable, list[int]]]:
         return self.umbp.poll_fetches()

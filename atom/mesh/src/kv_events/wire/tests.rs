@@ -30,6 +30,7 @@ fn render(batch: &DecodedBatch) -> String {
             format!("stored {}{child}", blocks.len())
         }
         KvEvent::Removed { hashes } => format!("removed {}", hashes.len()),
+        KvEvent::Missed { hashes } => format!("missed {}", hashes.len()),
         KvEvent::Cleared => "cleared".into(),
     });
     let dropped = batch
@@ -59,7 +60,9 @@ fn decoded_keys(batch: &DecodedBatch) -> Keys {
                 .flat_map(|block| block.tokens.iter().map(|&token| token.into()))
                 .collect(),
         ),
-        KvEvent::Removed { hashes } => (hashes.iter().map(|hash| hash.0).collect(), None, vec![]),
+        KvEvent::Removed { hashes } | KvEvent::Missed { hashes } => {
+            (hashes.iter().map(|hash| hash.0).collect(), None, vec![])
+        }
         KvEvent::Cleared => Default::default(),
     };
     batch.events.iter().map(keys).collect()

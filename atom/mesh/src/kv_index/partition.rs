@@ -22,8 +22,9 @@ use tokio::{
 use tracing::warn;
 
 use super::{
+    backing::Backing,
     hash,
-    index::{find_matches, HolderTable, Op, PrefixIndex},
+    index::{find_matches, Backed, HolderTable, Op, PrefixIndex},
     HolderId, PrefixHash,
 };
 use crate::kv_events::{model::KvEvent, SourceStatus};
@@ -57,6 +58,16 @@ pub(crate) struct Partition {
     queued_tokens: AtomicUsize,
 }
 
+/// The store under the pools of a rank's share group, and whether the rank's blocks reach
+/// it: those of a rank that keeps some of its blocks private are not counted there, as
+/// its events do not say which they are. What its engine misses in the store counts
+/// either way.
+#[derive(Clone)]
+pub(crate) struct Feed {
+    pub store: Arc<Backing>,
+    pub stores: bool,
+}
+
 enum Write {
     /// A rank's admitted batch; `reset` clears what the rank held first.
     Batch {
@@ -64,6 +75,7 @@ enum Write {
         reset: bool,
         events: Vec<KvEvent>,
         status: Arc<Mutex<SourceStatus>>,
+        store: Option<Feed>,
     },
     /// The rank is no longer followed: its blocks leave the index and its lane is free.
     Release(HolderId),
@@ -113,6 +125,7 @@ impl Partition {
             id,
             partition: self.clone(),
             status,
+            store: None,
         })
     }
 
@@ -146,9 +159,16 @@ pub(crate) struct Holder {
     id: HolderId,
     partition: Arc<Partition>,
     status: Arc<Mutex<SourceStatus>>,
+    store: Option<Feed>,
 }
 
 impl Holder {
+    /// The holder, its batches also told to the store under its share group's pools.
+    pub(crate) fn backed_by(mut self, store: Feed) -> Self {
+        self.store = Some(store);
+        self
+    }
+
     pub(crate) fn lane(&self) -> (Arc<Partition>, HolderId) {
         (self.partition.clone(), self.id)
     }
@@ -160,6 +180,7 @@ impl Holder {
             reset,
             events,
             status: self.status.clone(),
+            store: self.store.clone(),
         };
         // The writer runs as long as the partition does.
         let _ = self.partition.writes.send(batch).await;
@@ -258,6 +279,7 @@ async fn write(
     let mut predicted: HashMap<HolderId, HashMap<PrefixHash, Instant>> = HashMap::new();
     let mut sweeps = tokio::time::interval(ttl / 8);
     let mut ops = Vec::new();
+    let mut backed = Vec::new();
     loop {
         let write = tokio::select! {
             biased;
@@ -289,18 +311,26 @@ async fn write(
                 reset,
                 events,
                 status,
+                store,
             } => {
                 let table = tables.entry(holder).or_default();
+                // A holder cleared for the batches the router lost has lost no block.
                 if reset {
                     table.clear(&mut ops);
                 }
                 let dropped: Vec<_> = events
                     .iter()
-                    .filter_map(|event| table.apply(event, &mut ops).err())
+                    .filter_map(|event| table.translate(event, &mut ops, &mut backed).err())
                     .collect();
                 partition.index.apply(holder, &mut ops);
+                let in_store = store.map(|Feed { store, stores }| {
+                    backed.retain(|change| stores || !matches!(change, Backed::Stored(..)));
+                    store.apply(&mut backed) as u64
+                });
+                backed.clear();
                 let mut status = status.lock();
                 status.indexed_blocks = Some(table.len() as u64);
+                status.store_blocks = in_store;
                 for reason in dropped {
                     *status.dropped_events.entry(reason).or_default() += 1;
                 }
@@ -380,33 +410,20 @@ pub(crate) fn match_lanes(
 }
 
 /// The leading tokens of `tokens` the ranks of each share group hold between them, in the
-/// order of `groups`, each the lanes of a group's ranks in one partition: a block counts
-/// while any of them holds it. One hashing and one walk per partition.
-///
-/// A group's lanes must all be lanes in the events of one partition, that of its first:
-/// their ids are read in that partition's index, where the id of another partition's lane
-/// is some other holder's. A caller whose share group has ranks in several partitions
-/// passes one group per partition, as `KvEventMonitor::shared_tokens` does. Debug builds
-/// assert that a group has one partition.
-pub(crate) fn match_groups(tokens: &[u32], groups: &[Vec<Lane>]) -> Vec<u32> {
-    debug_assert!(
-        (groups.iter()).all(|lanes| lanes.iter().all(|(p, _)| Arc::ptr_eq(p, &lanes[0].0))),
-        "a group's lanes are in one partition"
-    );
+/// order of `groups`, each a partition and the lanes of a group's ranks in its events, by
+/// bit: a block counts while any of them holds it. One hashing and one walk per partition.
+/// A share group with ranks in several partitions is one group per partition.
+pub(crate) fn match_groups(tokens: &[u32], groups: &[(Arc<Partition>, u64)]) -> Vec<u32> {
     let mut hits = vec![0; groups.len()];
     let mut walked: Vec<&Arc<Partition>> = Vec::new();
-    for (partition, _) in groups.iter().filter_map(|lanes| lanes.first()) {
+    for (partition, _) in groups {
         if walked.iter().any(|walked| Arc::ptr_eq(walked, partition)) {
             continue;
         }
         walked.push(partition);
         let (at, masks): (Vec<usize>, Vec<u64>) = (groups.iter().enumerate())
-            .filter(|(_, lanes)| {
-                lanes
-                    .first()
-                    .is_some_and(|(p, _)| Arc::ptr_eq(p, partition))
-            })
-            .map(|(g, lanes)| (g, lanes.iter().fold(0, |mask, (_, id)| mask | 1 << id.0)))
+            .filter(|(_, (p, _))| Arc::ptr_eq(p, partition))
+            .map(|(g, (_, lanes))| (g, *lanes))
             .unzip();
         let prefix = reusable_prefix(tokens, partition.block_size);
         for (g, blocks) in at
@@ -421,7 +438,7 @@ pub(crate) fn match_groups(tokens: &[u32], groups: &[Vec<Lane>]) -> Vec<u32> {
 
 /// The prefix hashes of the blocks of `tokens` an engine may report cached: it computes the
 /// block of the prompt's last token, so it never reports that block as cached.
-fn reusable_prefix(tokens: &[u32], block_size: u32) -> Vec<PrefixHash> {
+pub(super) fn reusable_prefix(tokens: &[u32], block_size: u32) -> Vec<PrefixHash> {
     hash::prefix_hashes(&tokens[..tokens.len().saturating_sub(1)], block_size)
 }
 

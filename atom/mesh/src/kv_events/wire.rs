@@ -1,8 +1,9 @@
 //! ATOM's KV event payloads (ROCm/ATOM#3275), encoded as vLLM encodes its own: a batch
 //! is the msgpack array `[ts, events, data_parallel_rank]`, each event a map tagged by
 //! `type`, and fields not read here are ignored. Only the device tier of the
-//! full-attention group 0 is followed. Any other event shape, such as the arrays ATOM
-//! sent before #3275, is dropped as `Decode`.
+//! full-attention group 0 is followed, and of the `CPU` tier the blocks removed: those an
+//! engine found gone from the store under its share group's pools. Any other event shape,
+//! such as the arrays ATOM sent before #3275, is dropped as `Decode`.
 
 use rmpv::Value;
 
@@ -65,10 +66,15 @@ fn decode_event(event: &Value, block_size: u32) -> Result<KvEvent, DropReason> {
     match fields.get("type").and_then(Value::as_str) {
         Some("BlockStored") => stored(&fields, block_size),
         Some("BlockRemoved") => {
-            on_device(&fields)?;
+            let in_store = fields.get("medium").and_then(Value::as_str) == Some("CPU");
+            if !in_store {
+                on_device(&fields)?;
+            }
             full_attention(&fields)?;
-            Ok(KvEvent::Removed {
-                hashes: hashes(&fields)?,
+            let hashes = hashes(&fields)?;
+            Ok(match in_store {
+                true => KvEvent::Missed { hashes },
+                false => KvEvent::Removed { hashes },
             })
         }
         Some("AllBlocksCleared") => on_device(&fields).map(|()| KvEvent::Cleared),

@@ -316,6 +316,13 @@ pub struct CliArgs {
     #[arg(long, default_value_t = 0.0, value_parser = parse_fraction, help_heading = "Routing Policy")]
     pub kv_share_weight: f64,
 
+    /// With --kv-events, what a token a worker's engine will load from the store under the
+    /// device pools of its share group (the DRAM store of ATOM's umbp_pool server) counts
+    /// for in cache_aware's match rate (0 to 1), against one its own device cache holds;
+    /// 0, the default, ignores those stores
+    #[arg(long, default_value_t = 0.0, value_parser = parse_fraction, help_heading = "Routing Policy")]
+    pub kv_dram_weight: f64,
+
     // ==================== PD Disaggregation ====================
     /// Enable PD (Prefill-Decode) disaggregated mode
     #[arg(long, default_value_t = false, help_heading = "PD Disaggregation")]
@@ -791,6 +798,7 @@ impl CliArgs {
             .kv_storage_deadline_ms(self.kv_storage_deadline_ms)
             .kv_storage_weight(self.kv_storage_weight)
             .kv_share_weight(self.kv_share_weight)
+            .kv_dram_weight(self.kv_dram_weight)
             .retries(!self.disable_retries)
             .circuit_breaker(!self.disable_circuit_breaker)
             .atom_grpc_session(self.atom_grpc_session)
@@ -941,7 +949,8 @@ mod tests {
             policies::{CacheAwarePolicy, LoadBalancingPolicy, TierWeights},
         };
 
-        let flags = "atomesh --kv-events --kv-share-weight 0.5 --kv-storage-weight 0.25";
+        let flags = "atomesh --kv-events --kv-share-weight 0.5 --kv-dram-weight 0.75 \
+                     --kv-storage-weight 0.25";
         let args = CliArgs::try_parse_from(flags.split_whitespace()).unwrap();
         let config = args.to_router_config(Vec::new()).unwrap();
         let runtime = PreparePoolRuntime::new(config.resolved_prepare_pool().unwrap()).unwrap();
@@ -958,6 +967,7 @@ mod tests {
             let cache_aware = policy.as_any().downcast_ref::<CacheAwarePolicy>().unwrap();
             let want = TierWeights {
                 shared: 0.5,
+                dram: 0.75,
                 stored: 0.25,
             };
             assert_eq!(cache_aware.tier_weights(), want);
@@ -971,7 +981,7 @@ mod tests {
 
         let parsed = CliArgs::try_parse_from(["atomesh"]).unwrap();
         let mut saved = serde_json::to_value(RouterConfig::default()).unwrap();
-        for weight in ["kv_share_weight", "kv_storage_weight"] {
+        for weight in ["kv_share_weight", "kv_dram_weight", "kv_storage_weight"] {
             assert!(saved.as_object_mut().unwrap().remove(weight).is_some());
         }
         for config in [
@@ -1247,6 +1257,7 @@ impl Default for CliArgs {
             kv_storage_deadline_ms: 3,
             kv_storage_weight: 0.0,
             kv_share_weight: 0.0,
+            kv_dram_weight: 0.0,
             pd_disaggregation: false,
             decode: Vec::new(),
             prefill_policy: None,

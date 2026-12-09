@@ -408,6 +408,11 @@ impl RouterConfigBuilder {
         self
     }
 
+    pub fn kv_dram_weight(mut self, weight: f64) -> Self {
+        self.config.kv_dram_weight = weight;
+        self
+    }
+
     /// Inverse of disable_retries field
     pub fn retries(mut self, enable: bool) -> Self {
         self.config.disable_retries = !enable;

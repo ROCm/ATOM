@@ -17,6 +17,15 @@ Example::
                  from the model and KV format when empty. Fabric requires an
                  explicit model/revision group and appends a KV-format digest.
 `fetch`          copy prefixes in from other ranks' pools. Default true.
+`store`          the backing store the UMBP server keeps under its L1 pools:
+                 "dram" when it runs with `UMBP_L1_DRAM_STORE=1` and writes
+                 what the pools hold to it (`UMBP_L1_DRAM_WRITE=publish`, or
+                 the write at eviction, on by default). The server's setting,
+                 repeated here because the engine cannot read it: the rank
+                 then reports the store in `/kv_event_sources`, and reports a
+                 block its group and the store could not supply as removed
+                 from the `CPU` medium, so that a router can count what the
+                 store still holds. Empty (default): no store.
 `share_ratio`    fraction of the paged blocks UMBP manages and shares, in
                  (0, 1]. This process always allocates the pool; UMBP adopts
                  that fraction of its blocks and the rest stays private. 1
@@ -56,6 +65,7 @@ class UmbpPoolSettings:
     namespace: str = "atom"
     group: str = ""
     fetch: bool = True
+    store: str = ""
     share_ratio: float = 1.0
     placement: str = "private"
     session_migrate_margin: float | None = None
@@ -90,6 +100,11 @@ class UmbpPoolSettings:
         fetch = extra.get("fetch", True)
         if isinstance(fetch, str):
             fetch = fetch.strip().lower() not in ("0", "false", "no", "off")
+        store = str(extra.get("store", "") or "").strip().lower()
+        if store == "none":
+            store = ""
+        if store not in ("", "dram"):
+            raise ValueError(f"umbp_pool store={store!r}: 'dram' or empty")
         transport = str(extra.get("transport", "ipc")).strip().lower()
         if transport not in ("ipc", "fabric"):
             raise ValueError("umbp_pool transport must be 'ipc' or 'fabric'")
@@ -105,6 +120,7 @@ class UmbpPoolSettings:
             namespace=str(extra.get("namespace", "atom") or "atom"),
             group=group,
             fetch=bool(fetch),
+            store=store,
             share_ratio=ratio,
             placement=placement,
             session_migrate_margin=margin,

@@ -7,6 +7,7 @@
 //! index concurrently (`index`). Keys chain hashes of the blocks' tokens (`hash`), so the
 //! engines' own block hashes are only translated, never compared.
 
+mod backing;
 mod hash;
 mod index;
 mod partition;
@@ -15,7 +16,8 @@ mod tests;
 
 use std::{fmt::Debug, sync::Arc};
 
-pub(crate) use partition::{match_groups, match_lanes, Holder, Lane, Partition, Predictor};
+pub(crate) use backing::{match_backed, Backing, BackingIndex};
+pub(crate) use partition::{match_groups, match_lanes, Feed, Holder, Lane, Partition, Predictor};
 
 use crate::{
     core::Worker,
@@ -29,6 +31,13 @@ struct PrefixHash(u64);
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(crate) struct HolderId(u8);
 
+impl HolderId {
+    /// The lane's bit in the masks of its index.
+    pub(crate) fn bit(self) -> u64 {
+        1 << self.0
+    }
+}
+
 /// What policies read of the index.
 pub(crate) trait PrefixMatchProvider: Send + Sync + Debug {
     /// What the index knows of the leading tokens of `tokens` at each worker, in the order
@@ -38,7 +47,9 @@ pub(crate) trait PrefixMatchProvider: Send + Sync + Debug {
     /// those prompts alone when it has none indexed. `shared` is what its engine will then
     /// copy in from the pools of the other ranks of its share group: 0 where none can,
     /// and where `weights` counts the tier for nothing, as the groups are then left out
-    /// of the walk. `stored` is not the index's to tell, and `Some(0)`. The walk
+    /// of the walk. `dram` is what its engine will then load from the store under the
+    /// pools of its share group, counted and left out alike. `stored` is not the index's
+    /// to tell, and `Some(0)`. The walk
     /// read-locks the shards of the partitions it reads.
     fn tiered_hits(
         &self,
