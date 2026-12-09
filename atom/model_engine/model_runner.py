@@ -5480,7 +5480,11 @@ class ModelRunner:
         return time.time() - start_time, self.capture_sizes, _pool_bytes
 
     def warmup_kv_cache(self) -> bool:
-        """Prime runtime allocations after KV binding; False is a completed no-op."""
+        """Prime allocator cache after KV binding; False is a completed no-op.
+
+        Rollout recapture repeats this pass: sleep may release both serving KV
+        and its free allocator cache, so the earlier priming cannot be reused.
+        """
         return warmup_mixed_cache(self)
 
     def _record_prefill_graphs(self, *, keep_eager_cache: bool = False) -> None:

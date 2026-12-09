@@ -239,9 +239,14 @@ def profile_mixed_memory(runner) -> tuple[int, int]:
     # A single DP request still needs its long-context decode workspace probed,
     # even though no mixed batch can run and no serving cache will be primed.
     long_phase = "priming_cache" if _can_prime_mixed_cache(runner) else "context_probes"
+    prime_shapes = _prime_shapes(runner)
+    # Prefill paged-index metadata grows with context and remains live during
+    # the decode segment. Probe that combination at intermediate splits too.
+    long_probes = [shape for shape in shapes if shape[0] and shape not in prime_shapes]
     sequences = [
         ("workspace_probes", False, shapes),
-        (long_phase, True, _prime_shapes(runner)),
+        ("workspace_probes", True, long_probes),
+        (long_phase, True, prime_shapes),
     ]
     # The pure-decode bound can exceed the DP-divided prefill warmup budget.
     # Size private writes from the actual probes, including full-width drafts.
@@ -367,7 +372,7 @@ def warmup_mixed_cache(runner) -> bool:
     # request counts as well as token counts determine private write pages.
     needed = max(_batch(runner, *shape, long_context=True)[1] for shape in shapes)
     available = pages
-    if torch.distributed.is_initialized():
+    if torch.distributed.is_initialized() and torch.distributed.get_world_size() > 1:
         capacity = torch.tensor([pages], dtype=torch.int64, device=runner.device)
         torch.distributed.all_reduce(capacity, op=torch.distributed.ReduceOp.MIN)
         available = int(capacity.item())

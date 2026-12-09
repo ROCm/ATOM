@@ -69,8 +69,9 @@ def test_impossible_mixed_shape_is_not_profiled():
 
 @pytest.mark.parametrize("fail_forward", [False, True])
 @pytest.mark.parametrize("speculative", [False, True])
+@pytest.mark.parametrize("world_size", [None, 1, 2])
 def test_pre_capture_warmup_keeps_cache_and_cleans_real_kv(
-    monkeypatch, fail_forward, speculative
+    monkeypatch, fail_forward, speculative, world_size
 ):
     from atom.model_engine import mixed_profile
 
@@ -80,7 +81,12 @@ def test_pre_capture_warmup_keeps_cache_and_cleans_real_kv(
     verify = SimpleNamespace(ell_by_req={})
     memory = {"allocated": 100, "reserved": 120}
     cuda = mixed_profile.torch.cuda
-    monkeypatch.setattr(torch.distributed, "is_initialized", lambda: False)
+    monkeypatch.setattr(
+        torch.distributed, "is_initialized", lambda: world_size is not None
+    )
+    monkeypatch.setattr(torch.distributed, "get_world_size", lambda: world_size)
+    collective = Mock()
+    monkeypatch.setattr(torch.distributed, "all_reduce", collective)
     monkeypatch.setattr(cuda, "synchronize", lambda: None)
     monkeypatch.setattr(cuda, "reset_peak_memory_stats", lambda: None)
     monkeypatch.setattr(
@@ -104,6 +110,7 @@ def test_pre_capture_warmup_keeps_cache_and_cleans_real_kv(
         pool.zero_()
 
     runner = SimpleNamespace(
+        device="cpu",
         config=SimpleNamespace(
             enable_mixed_prefill_decode=True,
             enable_dp_attention=True,
@@ -163,6 +170,7 @@ def test_pre_capture_warmup_keeps_cache_and_cleans_real_kv(
     assert runner._dynamic_chunking._calibrator is original_calibrator
     assert verify.ell_by_req == {}
     assert events[-2:] == ["clean", "reset"]
+    assert collective.call_count == (1 if world_size == 2 else 0)
 
 
 @pytest.mark.parametrize("enabled,max_seqs", [(False, 512), (True, 1)])
@@ -210,6 +218,7 @@ def test_cache_priming_pool_limit_is_agreed_before_forward(
     )
     monkeypatch.setattr(mixed_profile, "_batch", lambda *a, **kw: (None, 200))
     monkeypatch.setattr(torch.distributed, "is_initialized", lambda: True)
+    monkeypatch.setattr(torch.distributed, "get_world_size", lambda: 8)
 
     def agree(tensor, *, op):
         assert tensor.item() == local_pages
@@ -249,7 +258,13 @@ def test_budget_and_serving_prime_the_same_sequence(
         cleaned = False
         events.append((batch.shape, batch.long_context))
         memory.update(
-            peak=memory["allocated"] + (30 if batch.long_context else 20),
+            peak=memory["allocated"]
+            + (
+                105
+                if batch.long_context
+                and batch.shape not in mixed_profile._prime_shapes(runner)
+                else 30 if batch.long_context else 20
+            ),
             reserved=memory["allocated"] + 60,
         )
 
@@ -313,9 +328,17 @@ def test_budget_and_serving_prime_the_same_sequence(
 
     should_prime = enabled and max_seqs > 1
     assert mixed_profile.profile_mixed_memory(runner) == (
-        160 if should_prime else 130,
+        205 if max_seqs > 1 else 130,
         0,
     )
+    # Context-sized prefill metadata must also overlap the intermediate decode
+    # workspace. A short-only sweep would miss the 105-byte live peak above.
+    intermediate = mixed_profile_intermediate_shapes(
+        64, max_seqs, width, 16384 - width + 1
+    )
+    for shape in intermediate:
+        assert (shape, False) in events
+        assert (shape, True) in events
     # The final allocation history follows the last cold boundary and ends
     # before profiling releases its scratch pool/cache. Ignore workspace probes.
     boundaries = [i for i, event in enumerate(events) if event == "empty"]
@@ -342,8 +365,6 @@ def test_budget_and_serving_prime_the_same_sequence(
 def test_capture_retains_eager_cache_only_in_startup_scope(
     monkeypatch, enabled, fail_forward
 ):
-    from contextlib import contextmanager
-
     from atom.utils import region_graph
 
     events = []
@@ -1141,8 +1162,9 @@ def test_profile_budgets_live_and_retained_cache_and_releases_scratch(
         assert {(0, n, q) for _, n, q in intermediate if n} <= set(shapes)
         prime_shapes = mixed_profile._prime_shapes(runner)
         assert shapes[-len(prime_shapes) :] == prime_shapes
-        probes = shapes[: -len(prime_shapes)]
-        assert len(probes) == len(set(probes))
+        short_probes = mixed_profile._profile_shapes(runner)
+        long_probes = [s for s in short_probes if s[0] and s not in prime_shapes]
+        assert shapes[: -len(prime_shapes)] == short_probes + long_probes
         assert observed[-len(prime_shapes)] == 100
     assert not pool_open
     assert runner.gpu_forward_metrics is original_metrics
