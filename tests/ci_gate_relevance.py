@@ -27,6 +27,7 @@ from __future__ import annotations
 import functools
 import re
 import subprocess
+import tempfile
 from pathlib import Path
 
 import tomllib
@@ -39,6 +40,9 @@ _WORD = re.compile(r"[A-Za-z0-9_.][A-Za-z0-9_./-]*")
 _ACTION_FILES = ("action.yml", "action.yaml")
 # Files the run executes, whose own references are part of the run.
 _EXECUTED_SUFFIXES = (".sh", ".py", "dockerfile", "Dockerfile")
+# What a copy of the tree with no .git may carry at its root in place of it:
+# the tree's `git ls-files -z`.
+TRACKED_FILES_LIST = ".git-ls-files"
 
 
 def _pyproject() -> dict:
@@ -67,15 +71,38 @@ def _is_area(relative: Path) -> bool:
     return len(parts) <= 1 or (len(parts) == 2 and parts[0] == ".github")
 
 
+def _git(*args: str) -> str:
+    return subprocess.run(
+        ["git", *args], check=True, capture_output=True, text=True
+    ).stdout
+
+
 @functools.cache
 def tracked_files() -> frozenset[str]:
-    """The repository's files: what git tracks."""
-    listed = subprocess.run(
-        ["git", "-C", str(REPO), "ls-files", "-z"],
-        check=True,
-        capture_output=True,
-        text=True,
-    ).stdout
+    """The repository's files: what git tracks. In a copy of the tree with no
+    .git (a `git archive` export), the list the copy carries
+    (TRACKED_FILES_LIST), else every file in it that the tree's ignore rules
+    keep, as git lists them against an empty repository."""
+    if (REPO / ".git").exists():
+        listed = _git("-C", str(REPO), "ls-files", "-z")
+    elif (REPO / TRACKED_FILES_LIST).is_file():
+        listed = (REPO / TRACKED_FILES_LIST).read_text(encoding="utf-8")
+    else:
+        with tempfile.TemporaryDirectory() as empty:
+            _git("init", "-q", empty)
+            listed = _git(
+                f"--git-dir={empty}/.git",
+                f"--work-tree={REPO}",
+                "-C",
+                str(REPO),
+                # A user's global ignores are not the tree's.
+                "-c",
+                "core.excludesFile=",
+                "ls-files",
+                "-z",
+                "--others",
+                "--exclude-standard",
+            )
     return frozenset(name for name in listed.split("\0") if name)
 
 
