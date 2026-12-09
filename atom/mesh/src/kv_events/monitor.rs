@@ -208,7 +208,9 @@ pub struct SourceStatus {
     pub dropped_batches: u64,
     /// The rank's blocks in the router's index; null when its partition had no lane left.
     pub indexed_blocks: Option<u64>,
-    /// Blocks the rank's engine found gone from the store under its share group's pools.
+    /// Blocks the rank's engine asked its share group for and got from no pool of it nor
+    /// from the store under them, as its stream carried them: those the store dropped, and
+    /// those no rank ever stored, as the first new block of a prompt.
     pub missed_blocks: u64,
     /// The blocks the router counts in that store, as of the rank's last batch; null
     /// without one.
@@ -649,8 +651,16 @@ impl Rank {
             &batch,
             reset,
         );
+        // Seq 0 is the publisher's startup clear: the engine started, so its device cache is
+        // empty, while the store under the pools of its share group is its server's and
+        // keeps what the group wrote. The holder is cleared as for lost batches, which tells
+        // that store nothing; a clear later in the stream is the rank's own, and does.
+        let (reset, mut events) = (reset || seq == 0, batch.events);
+        if seq == 0 {
+            events.retain(|event| *event != KvEvent::Cleared);
+        }
         if let Some(holder) = &self.holder {
-            holder.write(reset, batch.events).await;
+            holder.write(reset, events).await;
         }
         None
     }
@@ -918,6 +928,21 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
         panic!("timed out at {:?}", status(monitor));
+    }
+
+    /// Waits until the stream of `worker`, one of several followed, is as `done` says.
+    async fn followed(
+        monitor: &KvEventMonitor,
+        worker: &str,
+        done: impl Fn(&SourceStatus) -> bool,
+    ) {
+        for _ in 0..500 {
+            if done(&monitor.subscriptions.get(worker).unwrap().status.lock()) {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        panic!("timed out following {worker}");
     }
 
     /// Waits for the writer, which applies a batch after the batch is counted, to leave the
@@ -1633,6 +1658,132 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
         assert_eq!(counted(), 0);
+    }
+
+    /// An engine's start empties its own device cache and tells the store under the pools
+    /// of its share group nothing, as the server keeps what the group's ranks wrote: its
+    /// stream's seq 0, the startup clear, live or replayed to a router that joined late. A
+    /// clear later in the stream is the rank's own, and starts the group's store over.
+    #[tokio::test]
+    async fn an_engines_start_keeps_the_store_under_its_share_group() {
+        const OTHER: &str = "http://127.0.0.1:8000@0";
+        let (endpoint, replay_endpoint) = (free_endpoint(), free_endpoint());
+        let mut router = RouterSocket::new();
+        router.bind(&replay_endpoint).await.unwrap();
+        let mut publisher = bind(&endpoint).await;
+        let monitor = KvEventMonitor::start().unwrap();
+        let pool = KvPoolReport {
+            backend: "umbp_pool".into(),
+            address: "unix:///a".into(),
+            group: "atom-5f0e3c9a2b7d41e6".into(),
+            transport: "ipc".into(),
+            share_ratio: 1.0,
+            fetch: true,
+            store: "dram".into(),
+        };
+        // The other rank of the group never binds, so only the test writes its lane.
+        let other = KvEventSource {
+            endpoint: "tcp://127.0.0.1:1".into(),
+            topic: "kv".into(),
+            block_size: 4,
+            kv_pool: Some(pool.clone()),
+            ..Default::default()
+        };
+        monitor.attach(OTHER, "model", "regular", 0, other);
+        let source = KvEventSource {
+            endpoint,
+            topic: "kv".into(),
+            block_size: 4,
+            replay_endpoint: Some(replay_endpoint),
+            kv_pool: Some(pool),
+            ..Default::default()
+        };
+        monitor.attach(WORKER, "model", "regular", 1, source);
+        let prompt: Vec<u32> = (1..=13).collect();
+        let workers: Vec<Arc<dyn Worker>> = [OTHER, WORKER]
+            .map(|url| Arc::new(BasicWorkerBuilder::new(url).build()) as Arc<dyn Worker>)
+            .to_vec();
+        // Each rank's (device, dram), and the blocks counted in the store, once the writers
+        // have applied the batches.
+        let state = || {
+            let weights = TierWeights {
+                dram: 0.5,
+                ..Default::default()
+            };
+            let hits = monitor.tiered_hits(&prompt, &workers, &weights);
+            let tiers = |hit: Option<TieredHit>| hit.map(|hit| (hit.device, hit.dram)).unwrap();
+            let followed = monitor.subscriptions.get(WORKER).unwrap();
+            let counted = followed.status.lock().store_blocks;
+            (tiers(hits[0]), tiers(hits[1]), counted)
+        };
+        let settled = |want: ((u32, u32), (u32, u32), Option<u64>)| {
+            let state = &state;
+            async move {
+                for _ in 0..500 {
+                    if state() == want {
+                        return;
+                    }
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+                assert_eq!(state(), want);
+            }
+        };
+        let batches = || {
+            monitor
+                .subscriptions
+                .get(WORKER)
+                .unwrap()
+                .status
+                .lock()
+                .batches
+        };
+        // The other rank stores the prompt's three blocks: they are in the group's store.
+        let stored = KvEvent::Stored {
+            parent: None,
+            blocks: (0..3)
+                .map(|b| StoredBlock {
+                    hash: EngineHash(11 + b as u64),
+                    tokens: prompt[b * 4..(b + 1) * 4].into(),
+                })
+                .collect(),
+        };
+        let other = monitor.subscriptions.get(OTHER).unwrap().holder.clone();
+        let other = other.unwrap();
+        other.write(false, vec![stored.clone()]).await;
+
+        // The engine's start, live: the store keeps the three blocks, which the rank loads.
+        for _ in 0..500 {
+            publish(&mut publisher, "kv", 0, CLEAR, 1).await;
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            if batches() > 0 {
+                break;
+            }
+        }
+        // Lets a clear still in flight arrive.
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        settled(((12, 0), (0, 12), Some(3))).await;
+        let first = r#"[{"type": "BlockStored", "block_hashes": [11], "token_ids": [1, 2, 3, 4], "block_size": 4, "medium": "GPU"}]"#;
+        publish(&mut publisher, "kv", 1, first, 1).await;
+        settled(((12, 0), (4, 8), Some(3))).await;
+        publish(&mut publisher, "kv", 2, "[]", 1).await;
+        publish(&mut publisher, "kv", 3, "[]", 1).await;
+        followed(&monitor, WORKER, |s| s.last_seq == Some(3)).await;
+
+        // The engine restarts, and its new stream reaches the router at seq 2: the start is
+        // replayed from seq 0, and the store still keeps the three blocks.
+        let (start, again) = (payload(CLEAR, 1), payload(first, 1));
+        let live = payload("[]", 1);
+        send(&mut publisher, "kv", 2, live.clone()).await;
+        replay(&mut router, 0, &[(0, start), (1, again), (2, live)]).await;
+        followed(&monitor, WORKER, |s| {
+            s.replays == 1 && s.last_seq == Some(2)
+        })
+        .await;
+        settled(((12, 0), (4, 8), Some(3))).await;
+
+        // A clear later in the stream is the rank's own: the group's store starts over.
+        publish(&mut publisher, "kv", 3, CLEAR, 1).await;
+        settled(((12, 0), (0, 0), Some(0))).await;
     }
 
     /// A worker is predicted from its registration to its detach: in the partition of its

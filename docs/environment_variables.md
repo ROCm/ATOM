@@ -662,7 +662,9 @@ At `--kv-dram-weight` above 0 it also counts, for a rank with `fetch` on and a
 `store`, the blocks that store holds past those: every block a rank of the
 group stored (on prefill and decode workers alike, a `share_ratio` below 1
 excepted), until a rank reports it removed from `CPU`, a rank of the group
-clears, or 4,194,304 newer blocks of the group came after it. The store is
+clears its pool (an `AllBlocksCleared` after its stream's first batch: the
+first is its engine's start, which clears nothing in the server's store), or
+4,194,304 newer blocks of the group came after it. The store is
 counted to keep what the pools evict, so the server must write it there: at
 publish (`UMBP_L1_DRAM_WRITE=publish`) or at eviction
 (`UMBP_L1_DRAM_WRITE_AT_EVICTION`, on by default). Between a store's own

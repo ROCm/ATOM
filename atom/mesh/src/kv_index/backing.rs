@@ -6,7 +6,9 @@
 //! a rank of the group loads a prefix from there when no pool holds it. The server tells
 //! nobody outside what the store holds, so the router counts in it every block a rank of
 //! the group stored, until an engine reports it gone (a `BlockRemoved` on the `CPU`
-//! medium), the group clears, or more came after it than the table keeps.
+//! medium), a rank of the group clears its pool, or more came after it than the table
+//! keeps. An engine's start, the startup clear of its stream, is no clear of the store:
+//! the monitor applies it to the rank's own lane alone.
 //!
 //! The stores of one model and block size are lanes of one index, apart from the ranks':
 //! a group's ranks may be in several partitions, as prefill and decode workers on one
