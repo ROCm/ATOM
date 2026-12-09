@@ -19,7 +19,11 @@ ROWS = [1, 7, 8, 16, 40, 63, 64, 65, 120, 128, 152, 160, 177, 200, 256, 511, 512
 BF16 = torch.bfloat16
 
 
-@pytest.fixture(scope="module", params=[64, 80], ids=["groups64", "groups80"])
+@pytest.fixture(
+    scope="module",
+    params=[64, 80, 96, 112],
+    ids=["groups64", "groups80", "groups96", "groups112"],
+)
 def kernels(request):
     chip_info = pytest.importorskip("aiter.jit.utils.chip_info")
     if chip_info.get_gfx() != "gfx1250":
@@ -131,7 +135,9 @@ def policy_kernels():
         return K2DpKernels()
 
 
-@pytest.mark.parametrize("rows", [1, 32, 33, 64, 65, 80, 81, 128, 129, 144, 160, 161])
+@pytest.mark.parametrize(
+    "rows", [1, 32, 33, 64, 65, 80, 81, 96, 97, 112, 113, 128, 129, 144, 160, 161]
+)
 def test_policy_builds_serve_their_widths(policy_kernels, rows):
     from atom.models.kimi_k3.mono.k2_dp import width_plan
 
