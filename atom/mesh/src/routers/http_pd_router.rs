@@ -31,6 +31,7 @@ use crate::{
             backend::{
                 atom::{
                     self, offers_early_handoff, AtomAdapter, AtomChunkedReceive, AtomPrefillInfo,
+                    EC_TRANSFER_PARAMS,
                 },
                 sglang::SglangAdapter,
                 vllm::{VllmAdapter, VllmPrefillInfo},
@@ -71,6 +72,8 @@ pub struct PDRouter {
     pub adapter: Arc<dyn BackendAdapter>,
     /// Set when backend == Atom. enrich_decode_kv is ATOM-specific and not on the trait.
     atom_adapter: Option<Arc<AtomAdapter>>,
+    /// How long P waits on E before encoding the media itself.
+    encode_timeout: Duration,
     /// `--atom-pd-concurrent` (ATOM backend only): relay-mode chat requests open
     /// the D leg at the same time as the P leg and send P's KV metadata as a
     /// late line.
@@ -169,10 +172,7 @@ struct WorkerOutcome {
 
 impl WorkerOutcome {
     fn record_error(&self, worker: &dyn Worker) {
-        let kind = match worker.worker_type() {
-            crate::core::WorkerType::Prefill { .. } => metrics_labels::WORKER_PREFILL,
-            _ => metrics_labels::WORKER_DECODE,
-        };
+        let kind = worker.worker_type().as_str();
         let error = self
             .status
             .filter(|s| s.is_client_error() || s.is_server_error())
@@ -721,6 +721,7 @@ impl PDRouter {
             adapter,
             atom_pd_concurrent: ctx.router_config.atom_pd_concurrent_dispatch(),
             atom_adapter,
+            encode_timeout: ctx.router_config.mode.encode_timeout(),
         })
     }
 
@@ -1039,7 +1040,7 @@ impl PDRouter {
     async fn dispatch_pd(
         &self,
         headers: Option<&HeaderMap>,
-        request: Value,
+        mut request: Value,
         context: PDRequestContext<'_>,
         planner: &dyn PdPlanner,
     ) -> Response {
@@ -1051,6 +1052,8 @@ impl PDRouter {
             context.route,
             context.is_stream,
         );
+        self.attach_encode_output(headers, &mut request, &context, planner)
+            .await;
         let attempts = RetryExecutor::execute_response_with_retry(
             &self.retry_config,
             |_attempt| {
@@ -1087,6 +1090,125 @@ impl PDRouter {
         observation
             .reconcile(metrics_labels::WORKER_PREFILL, estimate)
             .wrap_response(response)
+    }
+
+    /// Runs E for a request the backend sends to an encode worker (an ATOM
+    /// chat with media) and hands E's output to the body P receives. With no
+    /// available encode worker, or when E fails or times out, P gets the body
+    /// as it came and encodes the media itself.
+    async fn attach_encode_output(
+        &self,
+        headers: Option<&HeaderMap>,
+        body: &mut Value,
+        context: &PDRequestContext<'_>,
+        planner: &dyn PdPlanner,
+    ) {
+        let Some(encode_body) =
+            self.adapter
+                .encode_request(body, context.route, context.media_count)
+        else {
+            return;
+        };
+        let descriptor = RequestDescriptor {
+            model_id: context.model_id,
+            protocol: Some(Protocol::Http),
+            text: context.request_text,
+            tokens: context.tokens,
+            headers: context.headers.as_deref(),
+            stream: false,
+            media_count: context.media_count,
+        };
+        let encode = match planner.plan_encode(&descriptor).await {
+            Ok(Some(plan)) => plan,
+            // No encode worker in this deployment: P encodes, as in plain PD.
+            Ok(None) => return,
+            Err(error) => {
+                debug!(%error, "no encode worker selected; prefill encodes the media");
+                MeshMetrics::record_encode_fallback(metrics_labels::ENCODE_FALLBACK_NO_WORKER);
+                return;
+            }
+        };
+        MeshMetrics::record_worker_selection(
+            metrics_labels::WORKER_ENCODE,
+            metrics_labels::CONNECTION_HTTP,
+            encode.worker.model_id(),
+            encode.policy_name,
+        );
+        let encode = encode.worker;
+        let attached = self
+            .run_encode(headers, encode.clone(), encode_body, context.route)
+            .await
+            .and_then(|params| {
+                self.adapter
+                    .inject_encode_output(body, params)
+                    .map_err(|error| (metrics_labels::ENCODE_FALLBACK_ERROR, error.to_string()))
+            });
+        if let Err((reason, error)) = attached {
+            warn!(
+                encode_url = encode.url(),
+                reason,
+                %error,
+                "encode failed; prefill encodes the media"
+            );
+            MeshMetrics::record_encode_fallback(reason);
+        }
+    }
+
+    /// Sends `encode_body` to `encode` and returns its `ec_transfer_params`,
+    /// or why it has none as a fallback reason and an error.
+    async fn run_encode(
+        &self,
+        headers: Option<&HeaderMap>,
+        encode: Arc<dyn Worker>,
+        encode_body: Value,
+        route: &str,
+    ) -> Result<Value, (&'static str, String)> {
+        let _load = WorkerLoadGuard::new(encode.clone(), headers);
+        let post = self
+            .build_worker_post_with_headers(
+                &self.client,
+                encode.as_ref(),
+                route,
+                encode_body,
+                headers,
+                false,
+            )
+            .await
+            .map_err(|response| {
+                (
+                    metrics_labels::ENCODE_FALLBACK_ERROR,
+                    format!("request not built: status {}", response.status()),
+                )
+            })?;
+        let failed = |error: reqwest::Error| {
+            let reason = if error.is_timeout() {
+                metrics_labels::ENCODE_FALLBACK_TIMEOUT
+            } else {
+                metrics_labels::ENCODE_FALLBACK_ERROR
+            };
+            (reason, error.to_string())
+        };
+        let response = self
+            .send_worker(post.timeout(self.encode_timeout), encode, headers)
+            .await
+            .map_err(failed)?;
+        let status = response.status();
+        if !status.is_success() {
+            let text = response.text().await.unwrap_or_default();
+            return Err((
+                metrics_labels::ENCODE_FALLBACK_ERROR,
+                format!("status {status}: {text}"),
+            ));
+        }
+        let mut answer = response.json::<Value>().await.map_err(failed)?;
+        answer
+            .get_mut(EC_TRANSFER_PARAMS)
+            .filter(|params| params.is_object())
+            .map(Value::take)
+            .ok_or((
+                metrics_labels::ENCODE_FALLBACK_NO_PARAMS,
+                format!("response has no {EC_TRANSFER_PARAMS} object"),
+            ))
     }
 
     async fn plan_pd_pair(
@@ -2550,16 +2672,8 @@ impl PDRouter {
         worker: &Arc<dyn Worker>,
         headers: Option<&HeaderMap>,
     ) -> Arc<dyn crate::policies::LoadBalancingPolicy> {
-        let (pool, policy) = match worker.worker_type() {
-            crate::core::WorkerType::Prefill { .. } => (
-                metrics_labels::WORKER_PREFILL,
-                self.policy_registry.get_prefill_policy(),
-            ),
-            _ => (
-                metrics_labels::WORKER_DECODE,
-                self.policy_registry.get_decode_policy(),
-            ),
-        };
+        let policy = self.policy_registry.policy_for(worker.worker_type());
+        let pool = worker.worker_type().as_str();
         // Only a request that is actually sent moves the session.
         policy.on_dispatch(pool, headers, worker);
         crate::observability::route_trace::record_dispatch(pool, worker);
@@ -4163,6 +4277,7 @@ mod tests {
             policies,
             adapter,
             atom_adapter: None,
+            encode_timeout: Duration::from_secs(1),
             atom_pd_concurrent: false,
         }
     }
