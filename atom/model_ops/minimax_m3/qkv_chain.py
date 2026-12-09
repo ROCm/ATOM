@@ -23,6 +23,8 @@ Techniques and the kernel's numerics (bitwise the unfused split-3 chain) are amd
 ``mxfp8_qkv_norm_rope_nvfp4_insert``, ported into aiter (ROCm/aiter#8607).
 """
 
+import functools
+
 import torch
 from aiter import dtypes
 from aiter.ops.flydsl.kernels.qkv_chain import (
@@ -97,6 +99,25 @@ def shuffled_rows(m: int) -> bool:
     except ImportError:
         return False
     return shuffled_activation_preferred(m)
+
+
+@functools.cache
+def fused_ar_mxfp8_shuffled_served() -> bool:
+    """Whether the input AR + RMSNorm (`fused_ar_mxfp8_served`) also writes the
+    chain's MXFP8 activation in the preshuffled GEMM operand layout in the same
+    launch (``fused_allreduce_gemma_rms_norm_quant(..., shuffle=True)``; aiter
+    builds it wherever it builds the MXFP8 output). Elsewhere a shuffled call
+    still runs, as the row-major output and then a relayout, so the chain asks
+    for it only where this holds."""
+    from atom.model_ops.layernorm import fused_ar_mxfp8_served
+
+    if not fused_ar_mxfp8_served():
+        return False
+    try:
+        from aiter.dist.ar_rms_quant import GROUP_QUANTS
+    except ImportError:
+        return False
+    return "mxfp8_shuffled" in GROUP_QUANTS
 
 
 def _serves(m: int, layout: str) -> bool:

@@ -40,7 +40,6 @@ from atom.model_ops.layernorm import (
     fused_allreduce_gemma_rms_norm_mxfp8_served,
     fused_allreduce_gemma_rms_norm_mxfp8_supported,
     fused_allreduce_gemma_rms_norm_quant,
-    fused_ar_mxfp8_shuffled_served,
 )
 from atom.model_ops.linear import (
     MergedColumnParallelLinear,
@@ -672,6 +671,8 @@ class MiniMaxM3MoE(nn.Module):
         -> (codes, scales, residual); ``shuffle``: as the preshuffled GEMM
         operand (the AR writes it on a step this block left TP-partial, the
         norm's own launch on a MegaMoE step)."""
+        if shuffle and not mxfp8:
+            raise ValueError("tp_mega_next_norm: shuffle=True needs mxfp8=True")
         norm = self.tp_small_layers[1].input_layernorm
         reduced = not self.tp_small_rows(hidden_states.shape[0])
         if mxfp8:
@@ -1043,7 +1044,7 @@ class MiniMaxM3SparseAttention(nn.Module):
             self.qkv_proj.weight_scale.data
         )
         # the input AR + RMSNorm can write the chain's activation preshuffled (aiter opt-in)
-        self.qkv_chain_shuffled_input = fused_ar_mxfp8_shuffled_served()
+        self.qkv_chain_shuffled_input = qkv_chain.fused_ar_mxfp8_shuffled_served()
         qkv_chain.warm(
             weight, self.qkv_chain_scale, shuffled=self.qkv_chain_shuffled_input
         )
