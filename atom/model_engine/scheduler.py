@@ -2236,8 +2236,14 @@ class Scheduler:
         )
 
     def has_running_decode(self) -> bool:
-        """Whether `running` holds anything besides partial prefills."""
-        return len(self.running) > self._partial_prefill_count
+        """Whether `running` holds anything a step would decode: not a partial
+        prefill, and not, under deferred output, a request held for its
+        in-flight tokens (`_inflight_token_block`), which is never a decode
+        candidate (DFa)."""
+        n = len(self.running) - self._partial_prefill_count
+        if self.is_deferred_out:
+            n -= len(self._inflight_token_block)
+        return n > 0
 
     def has_forward_work(self) -> bool:
         """Whether a scheduling pass on this rank may produce a batch now.
