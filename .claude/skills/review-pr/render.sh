@@ -28,7 +28,9 @@ sys.path.insert(0, sys.argv[1])
 import _panel
 step, run, name = sys.argv[2:5]
 try:
-    unfit = _panel.unfit_work(step, run)
+    # A prompt is rendered at the stage of the step its agent runs before stopping:
+    # a finder's `check`, a reader's `check-ballot` (_panel.STEP_STAGES).
+    unfit = _panel.unfit_work("check" if step == "finder" else "check-ballot", run)
     if unfit:
         raise _panel.PanelError(unfit)
     if step == "finder":

@@ -12,7 +12,10 @@ below refuses a finder directory holding any other file. Read `comments.txt` bef
 file: a finding that restates a review or comment already on the PR cites it in
 `raised_by` by the id its header there gives (`id=...`). Cite what the run holds, never
 retype it: a Validation run names the CI jobs you read by their id in
-`ci/check_runs.json`, and the card renders them.
+`ci/check_runs.json`, and the card renders them. Earlier reviews, comments, approvals and
+the PR body are leads, never evidence (Step 1): a check you could not finish is ruled
+`UNCHECKED`, with what is left, never `CLEAR` on someone's word -- and the run stops on
+it until it is finished.
 
 **What you never read.** The other finder's directory (`finder-a` or `finder-b`, whichever
 is not yours), `union.jsonl`, `panel.json` and anything under `seats/`: the findings are

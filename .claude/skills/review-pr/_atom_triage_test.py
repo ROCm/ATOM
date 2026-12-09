@@ -384,10 +384,11 @@ def test_rules_json_carries_the_facts(tmp_path):
     tiers = {"b.py": "TIER3", "a.py": "TIER1"}
     fams = ["review-md", "generic-code"]
     _atom_triage.write_facts(
-        str(out), "1 files", ("Quick", "x"), ["K2", "K1"], fams, tiers
+        str(out), (True, "1 files"), ("Quick", "x"), ["K2", "K1"], fams, tiers
     )
     assert json.loads(out.read_text()) == {
         "coverage": "1 files",
+        "one_pass": True,
         "depth": "Quick",
         "depth_why": "x",
         "rules": ["K1", "K2"],
@@ -396,7 +397,8 @@ def test_rules_json_carries_the_facts(tmp_path):
     }
     _atom_triage.write_facts(str(out), None, None, ["K1"], [])
     assert json.loads(out.read_text())["tiers"] is None, "files unknown, not none"
-    _atom_triage.write_facts("", "x", "y", [], [])  # no path: nothing written
+    assert json.loads(out.read_text())["one_pass"] is None, "coverage underivable"
+    _atom_triage.write_facts("", (True, "x"), "y", [], [])  # no path: nothing written
 
 
 # A name with a space, and one git quotes in a diff's header (non-ASCII): both are lost
@@ -435,6 +437,7 @@ def test_triage_gives_every_file_of_the_pr_its_tier(tmp_path):
     }
     assert set(facts["tiers"]) == set(paths + ODD)
     assert facts["coverage"].startswith("5 files / 5 non-test added lines")
+    assert facts["one_pass"] is True
 
 
 def test_a_finding_on_an_oddly_named_file_is_in_the_prs_scope(tmp_path):

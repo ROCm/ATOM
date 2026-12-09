@@ -321,16 +321,19 @@ def depth(files, facts):
 
 def write_facts(path, coverage, depth, rules, families, tiers=None):
     """rules.json, the facts _panel.py checks a finder against and fetch.sh's expand
-    reads: the Coverage verdict, the depth (level, why; None when underivable), the rule
-    ids derived for this diff (a finding's `class` and the ledger's keys), the families
-    that derived them, and each file of the diff with its tier, TIER1 or TIER2 for a
-    backbone file (each needs a Step 4 entry at that tier), TIER3 otherwise; None when
-    the diff's files could not be read."""
+    reads: the Coverage verdict (`coverage`: (one pass covers it, its words), triage.py
+    coverage_of; None when underivable), the depth (level, why; None when underivable),
+    the rule ids derived for this diff (a finding's `class` and the ledger's keys), the
+    families that derived them, and each file of the diff with its tier, TIER1 or TIER2
+    for a backbone file (each needs a Step 4 entry at that tier), TIER3 otherwise; None
+    when the diff's files could not be read."""
     if not path:
         return
     level, why = depth or (None, None)
+    one_pass, words = coverage or (None, None)
     data = {
-        "coverage": coverage,
+        "coverage": words,
+        "one_pass": one_pass,
         "depth": level,
         "depth_why": why,
         "rules": sorted(rules),

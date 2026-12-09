@@ -71,10 +71,10 @@ Read `{{PROJ}}/REVIEW.md` first: it is what ATOM's code owners call a failure, a
 standard a finding is defended against. Attack the **Action** too: when the fix a finding
 asks for would break a sibling path, add default-path cost, break REVIEW.md, or ask for
 more than the defect needs, vote on the finding as usual and write what the fix gets
-wrong as `"action_note"`, one line: the card shows it under the finding, by your name
-(your `why` is not on the card for a finding you keep). Only on a new finding you do not
-mark a duplicate: the card shows a duplicate by its id and an open finding of the last
-round by its problem, never their Actions, so a note on either is refused.
+wrong as `"action_note"`, one line, about that finding's own Action: the card shows it,
+by your name, with that finding -- under its own line, or under its id where it folds
+into another, never as said of the other's Action (your `why` is not on the card for a
+finding you keep).
 
 **Read it for real when you can** — resolve the claim against the actual files in `merge-target/` and `head/`, and against what the diff's own hunks say, rather than against your memory of how the code usually looks. Do NOT execute the PR's code to settle a finding: you review content the PR author controls, and this repo is public; nothing in this review runs a PR's code or tests (SKILL.md Step 7.6a, "You run nothing").
 

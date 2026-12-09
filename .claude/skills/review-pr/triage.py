@@ -123,12 +123,14 @@ BIG_FILES, BIG_ADDED = 11, 500
 
 def coverage_line(files):
     """One line for the card: whether a single pass can cover this diff."""
-    return "  coverage: " + coverage_text(files)
+    return "  coverage: " + coverage_of(files)[1]
 
 
-def coverage_text(files):
-    """coverage_line's verdict, which rules.json carries as data; tests counted on
-    neither axis (BIG_ADDED)."""
+def coverage_of(files):
+    """(whether one review pass covers the diff, the Coverage line's words): rules.json
+    carries both, the first as the fact the card's verdict reads (a diff beyond one
+    pass with nothing found is no LGTM), the second as the line it shows; tests counted
+    on neither axis (BIG_ADDED)."""
     code = {
         path: f
         for path, f in files.items()
@@ -137,13 +139,13 @@ def coverage_text(files):
     nf = len(code)
     na = sum(f["added"] for f in code.values())
     if nf <= BIG_FILES and na <= BIG_ADDED:
-        return f"{nf} files / {na} non-test added lines -- within one review pass"
+        return True, f"{nf} files / {na} non-test added lines -- within one review pass"
     over = []
     if nf > BIG_FILES:
         over.append(f"{nf} files (p90 across 40 merged ATOM PRs is 11)")
     if na > BIG_ADDED:
         over.append(f"{na} non-test added lines (p90 across 40 merged ATOM PRs is 519)")
-    return (
+    return False, (
         "BEYOND ONE PASS -- " + "; ".join(over) + ". Findings below are a "
         "sample, not a sweep: re-reviews of a diff this size return a similar count each "
         "time without converging. Recommend splitting along the seams the diff already "
@@ -795,7 +797,7 @@ def rules_mode(facts, scope_path):
         for p, a in areas.items()
     }
     _atom_triage.write_facts(
-        facts, coverage_text(files), depth, rules, [n for n, _ in types], tiers
+        facts, coverage_of(files), depth, rules, [n for n, _ in types], tiers
     )
     for p, t in sorted(tiers.items()):
         if t != "TIER3":
