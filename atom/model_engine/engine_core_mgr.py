@@ -2425,16 +2425,13 @@ class CoreManager:
                 raise ValueError(
                     f"{self.label}: dp_sync=True is not supported for KV-changing {cmd!r}"
                 )
-            if kwargs.get("_ranks") is not None:
-                raise ValueError(
-                    f"{self.label}: dp_sync=True must run on every DP engine "
-                    f"(cannot combine with _ranks={kwargs['_ranks']!r})"
-                )
             timeout = checked_timeout(timeout)
-            # The next dp_sync command waits for this one to end or time out,
-            # within its own timeout budget. Raise RuntimeError (not TimeoutError)
-            # when the lock wait itself expires before anything is sent, so callers
-            # can distinguish lock contention from an unanswered engine RPC.
+            if timeout <= 0:
+                raise ValueError(f"{self.label}: dp_sync needs a timeout above 0")
+            # The next dp_sync command waits for this one to end or time out, within
+            # its own timeout. A wait that uses it up raises RuntimeError, before
+            # anything is sent: only an engine that was sent the command and did not
+            # answer is a TimeoutError.
             wait_start = time.monotonic()
             acquire_timeout = min(max(timeout, 0.0), TIMEOUT_MAX)
             if not self._dp_sync_lock.acquire(timeout=acquire_timeout):

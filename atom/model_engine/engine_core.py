@@ -555,10 +555,9 @@ class EngineCore:
         time.sleep(HELD_POLL_S)
 
     def hold_group_command(self, cmd: str, args: object) -> bool:
-        """Hold a group-synchronized utility command until every peer holds it.
-
-        Returns True when this engine takes ownership of *cmd* for later paired
-        execution; single-engine cores run every command immediately.
+        """Whether this engine takes *cmd* out of the queue itself, to run it together
+        with its peers (or to answer that they gave it up). An engine without peers
+        takes none: every command runs when it is dequeued.
         """
         return False
 
@@ -1239,7 +1238,8 @@ class DPEngineCoreProc(EngineCore):
         self.dp_group_decoding = False
         # The one `dp_sync` utility command this engine holds, as (id, cmd, args), until
         # every rank of the group holds it (`_sync_dp_state` says when). `_dp_expired_ids`:
-        # recent commands the group found past their deadlines (late copies are dropped).
+        # recent commands the group found past their deadlines (a late copy of one is
+        # answered with that, not held).
         self._dp_slot: tuple[int, str, dict] | None = None
         self._dp_expired_ids: deque[int] = deque(maxlen=64)
 
@@ -1295,8 +1295,6 @@ class DPEngineCoreProc(EngineCore):
     def hold_group_command(self, cmd: str, args: object) -> bool:
         if not (isinstance(args, dict) and args.get("dp_sync")):
             return False
-        if self.dp_group is None:
-            return False
         # Held until every rank of the DP group holds it, then run by all in
         # the same round (`_sync_dp_state`). One at a time (`CoreManager`), so
         # a slot suffices: a command it still holds has been given up by its
@@ -1312,6 +1310,8 @@ class DPEngineCoreProc(EngineCore):
         return True
 
     def _answer_dp_expired(self, cmd: str, args: dict) -> None:
+        # Straight to the output queue, with the command's own id: this may run inside
+        # `hold_round`, while the handler of another command is answering.
         error = TimeoutError(
             "the DP engines did not all have the dp_sync command by its "
             "deadline; none of them ran it"
