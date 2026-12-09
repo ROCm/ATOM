@@ -420,6 +420,7 @@ def _sparse_attn_v4_paged_2src_csa_split_kernel(
     BLOCK_H: tl.constexpr,
     BLOCK_D: tl.constexpr,
     BLOCK_K: tl.constexpr,
+    CHECK_NEG_ONE_SENTINEL: tl.constexpr,
 ):
     # Split-KV form of the CSA kernel for few-token steps: each program takes
     # one of NUM_SPLITS chunks of a token's keys (prefix then extend).
@@ -461,6 +462,8 @@ def _sparse_attn_v4_paged_2src_csa_split_kernel(
         k_pos = k_start + k_offs
         valid = k_pos < p_hi
         slot = tl.load(kv_indices_prefix_ptr + p_start + k_pos, mask=valid, other=0)
+        if CHECK_NEG_ONE_SENTINEL:
+            valid = valid & (slot >= 0)
         kv = tl.load(
             unified_kv_ptr
             + row_offset(slot, pkv_stride_n)[:, None]
@@ -486,6 +489,8 @@ def _sparse_attn_v4_paged_2src_csa_split_kernel(
         k_pos = e_k_start + k_offs
         valid = k_pos < e_hi
         slot = tl.load(kv_indices_extend_ptr + e_start + k_pos, mask=valid, other=0)
+        if CHECK_NEG_ONE_SENTINEL:
+            valid = valid & (slot >= 0)
         kv = tl.load(
             kv_ptr + slot[:, None] * ekv_stride_n + d_offs[None, :] * ekv_stride_d,
             mask=valid[:, None],
@@ -589,6 +594,25 @@ def _csa_num_splits(tokens: int, head_blocks: int, avg_keys: float) -> int:
     return next((s for s in _SPLIT_COUNTS if s <= min(want, cap)), 1)
 
 
+# Split-KV for few-token window-only steps (no prefix: V4.1's SWA layers and
+# their 128-row window): a key tile or more per split, at most two split
+# programs per five CUs. Unsplit, one program walks a row's whole window; past
+# that budget the partials and the combine cost more than the split saves
+# (80-CU MI308X).
+_WINDOW_SPLIT_COUNTS = (8, 5, 3, 2)
+
+
+def _window_num_splits(tokens: int, head_blocks: int, avg_keys: float) -> int:
+    programs = tokens * head_blocks
+    if not programs:
+        return 1
+    cap = int(avg_keys // _SPLIT_BLOCK_K)
+    budget = 2 * _cu_count() // 5
+    return next(
+        (s for s in _WINDOW_SPLIT_COUNTS if s <= cap and programs * s <= budget), 1
+    )
+
+
 def _sparse_attn_v4_paged_2src_triton(
     q: torch.Tensor,
     unified_kv: torch.Tensor,
@@ -651,15 +675,18 @@ def _sparse_attn_v4_paged_2src_triton(
     # Only long-prefix CSA with D=512 uses the CSA fast kernel. Other prefix
     # shapes, including HCA and non-512 V4 variants, use the generic kernel.
     use_csa_fast_kernel = has_prefix and avg_prefix_len > 16 and D == 512 and full_d
-    num_splits = (
-        _csa_num_splits(
-            T,
-            triton.cdiv(H, block_h),
-            avg_prefix_len + kv_indices_extend.numel() / max(T, 1),
+    # A window-only step (no prefix: V4.1's SWA layers) of few tokens splits
+    # its keys as a CSA step does; otherwise one program walks the window.
+    split_window = not has_prefix and D == 512 and full_d
+    avg_extend_len = kv_indices_extend.numel() / max(T, 1)
+    if use_csa_fast_kernel:
+        num_splits = _csa_num_splits(
+            T, triton.cdiv(H, block_h), avg_prefix_len + avg_extend_len
         )
-        if use_csa_fast_kernel
-        else 1
-    )
+    elif split_window:
+        num_splits = _window_num_splits(T, triton.cdiv(H, block_h), avg_extend_len)
+    else:
+        num_splits = 1
     if num_splits > 1:
         head_blocks = triton.cdiv(H, block_h)
         part_acc = torch.empty(
@@ -691,6 +718,8 @@ def _sparse_attn_v4_paged_2src_triton(
             BLOCK_H=block_h,
             BLOCK_D=block_d,
             BLOCK_K=_SPLIT_BLOCK_K,
+            # The generic kernel's sentinel policy where it would have run.
+            CHECK_NEG_ONE_SENTINEL=split_window and check_neg_one_sentinel,
             num_warps=num_warps,
             num_stages=num_stages,
         )

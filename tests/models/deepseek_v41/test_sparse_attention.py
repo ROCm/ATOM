@@ -179,3 +179,60 @@ def test_csa_split_kv_matches_the_unsplit_kernel(monkeypatch, count):
     torch.testing.assert_close(split, whole, rtol=1 / 64, atol=2**-10)
     # A step with no tokens has no programs to split.
     assert real(0, 1, 640.0) == 1
+
+
+@pytest.mark.parametrize("length", [1, 6])
+def test_window_split_kv_matches_the_unsplit_kernel(monkeypatch, length):
+    """A few-token window-only step (no prefix: V4.1's SWA layers) splits each
+    row's window over programs, skips the window's unwritten (-1) slots as the
+    unsplit kernel does, and the combine gives the unsplit kernel's output."""
+    from atom.model_ops.v4_kernels import paged_2src
+
+    torch.manual_seed(11)
+    heads, dim, window, pool = 16, 512, 128, 4096
+    q = torch.randn(length, heads, dim, device="cuda", dtype=torch.bfloat16)
+    kv = torch.randn(pool, dim, device="cuda", dtype=torch.bfloat16)
+    sink = torch.randn(heads, device="cuda", dtype=torch.float32)
+    extend = torch.stack(
+        [torch.randperm(pool, device="cuda")[:window] for _ in range(length)]
+    ).to(torch.int32)
+    # A window that is not full yet.
+    extend[0, -40:] = -1
+    no_prefix = torch.empty(0, device="cuda", dtype=torch.int32)
+    ptr = torch.arange(length + 1, device="cuda", dtype=torch.int32)
+    args = (
+        q,
+        kv,
+        no_prefix,
+        ptr * 0,
+        kv,
+        extend.flatten(),
+        ptr * window,
+        sink,
+        dim**-0.5,
+    )
+
+    monkeypatch.setattr(paged_2src, "_cu_count", lambda: 80)
+    chosen = []
+    real = paged_2src._window_num_splits
+    monkeypatch.setattr(
+        paged_2src,
+        "_window_num_splits",
+        lambda *a: chosen.append(real(*a)) or chosen[-1],
+    )
+    split = paged_2src._sparse_attn_v4_paged_2src_triton(*args)
+    assert chosen and chosen[-1] > 1
+    monkeypatch.setattr(paged_2src, "_window_num_splits", lambda *a: 1)
+    whole = paged_2src._sparse_attn_v4_paged_2src_triton(*args)
+    torch.testing.assert_close(split, whole, rtol=1 / 64, atol=2**-10)
+    # 80 CUs, one head block, a 128-row window: fewer splits as the step
+    # widens, none past the program budget or for a step with no tokens.
+    assert [real(t, 1, 128.0) for t in (0, 1, 4, 6, 8, 16, 24)] == [
+        1,
+        8,
+        8,
+        5,
+        3,
+        2,
+        1,
+    ]
