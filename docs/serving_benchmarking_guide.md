@@ -107,7 +107,7 @@ disagree refuse, 409).
 
 Two outcomes cannot be recovered in process, and the report says `restart_required: true`:
 
-- `wedged` (`/health` 503, `atom:engine_wedged_engines`): a rank or a peer did not answer within
+- `wedged` (`/health` 503): a rank or a peer did not answer within
   `capture_timeout`, stuck in a collective its peer left (a failure inside a forward between its
   collectives, or inside a collective kernel: only the watchdog sees it). The drain scope is not
   left, so the hold stays (the engines cannot exit it cleanly while a rank is stuck); every later

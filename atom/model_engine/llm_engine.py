@@ -771,7 +771,6 @@ class LLMEngine:
             "kv_blocks_total": kv_total,
             "kv_blocks_indexed": summed("kv_blocks_indexed"),
             "graphs_degraded_engines": sum(f in ("failed", "blocked") for f in faults),
-            "wedged_engines": faults.count("wedged"),
             "kv_cache_usage_ratio": kv_used / kv_total if kv_total else 0.0,
             "scheduler_metrics": [
                 {

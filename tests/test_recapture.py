@@ -1232,7 +1232,7 @@ def test_an_engine_that_serves_eagerly_is_tried_again():
 # -- what the front end shows ----------------------------------------------------------
 
 
-def test_the_metrics_count_the_engines_that_serve_eagerly_and_the_wedged_ones_apart():
+def test_the_metrics_count_the_engines_that_serve_eagerly_and_not_the_wedged_ones():
     from atom.entrypoints.openai.metrics_setup import create_metrics_exporter
 
     snapshots = {}
@@ -1247,17 +1247,14 @@ def test_the_metrics_count_the_engines_that_serve_eagerly_and_the_wedged_ones_ap
 
     stats = engine.get_metrics_statistics()
 
-    assert (stats["graphs_degraded_engines"], stats["wedged_engines"]) == (2, 1)
+    assert stats["graphs_degraded_engines"] == 2, "the failed and the blocked one"
     exporter, _, _ = create_metrics_exporter()
     exporter.update(stats)
-    text = exporter.render().decode()
-    assert "atom:cudagraph_degraded_engines 2.0" in text
-    assert "atom:engine_wedged_engines 1.0" in text
+    assert "atom:cudagraph_degraded_engines 2.0" in exporter.render().decode()
 
     # The hold was kept: every engine is held, none serves, whatever each one pushed.
     engine._wedged_scope = object()
-    stats = engine.get_metrics_statistics()
-    assert (stats["graphs_degraded_engines"], stats["wedged_engines"]) == (0, 2)
+    assert engine.get_metrics_statistics()["graphs_degraded_engines"] == 0
 
 
 # -- the runner's preflight and its capture steps --------------------------------------

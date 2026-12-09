@@ -120,11 +120,6 @@ class _AtomMetricsCollector:
                 snapshot.get("kv_blocks_indexed", 0),
             ),
             (
-                "atom:engine_wedged_engines",
-                "Engines wedged by a recapture that never ended (restart required).",
-                snapshot.get("wedged_engines", 0),
-            ),
-            (
                 "atom:cudagraph_degraded_engines",
                 "Engines serving eagerly because recording their CUDA graphs failed.",
                 snapshot.get("graphs_degraded_engines", 0),
