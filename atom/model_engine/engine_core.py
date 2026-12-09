@@ -73,6 +73,8 @@ class EngineCore:
     def __init__(self, config: Config, input_address: str, output_address: str):
         self.label = "Engine Core"
         self.input_queue = queue.Queue[Sequence]()
+        self._idle_wake_enabled = os.environ.get("ATOM_ENGINE_IDLE_WAKE", "0") == "1"
+        self._wake_event = threading.Event()
         self.output_queue = queue.Queue[list[Sequence]]()
         # Sequences whose first stream output went out (ATOM_REQ_TIMELINE only).
         self._timeline_streamed: set[int] = set()
@@ -447,6 +449,10 @@ class EngineCore:
                     self._process_engine_step()
                 elif self.has_pending_kv_work():
                     self._advance_idle_kv_transfer()
+                elif self._idle_wake_enabled:
+                    self._wake_event.clear()
+                    if self.input_queue.empty() and self.utility_queue.empty():
+                        self._wake_event.wait(timeout=0.05)
         finally:
             try:
                 # Teardown runs even on exceptions so the sender thread/socket
@@ -902,14 +908,17 @@ class EngineCore:
                             f"{self.label}: input get {request_type} {req_ids}"
                         )
                         self.input_queue.put_nowait(reqs)
+                        self._wake_event.set()
                     elif request_type == EngineCoreRequestType.UTILITY:
                         cmd = reqs.get("cmd") if isinstance(reqs, dict) else None
                         logger.debug(f"{self.label}: input get UTILITY command: {cmd}")
                         self.utility_queue.put_nowait((cmd, reqs))
                         self._has_pending_utility = True
+                        self._wake_event.set()
                     elif request_type == EngineCoreRequestType.SHUTDOWN:
                         logger.debug(f"{self.label}: input get {request_type}")
                         self.input_queue.put_nowait([get_exit_sequence()])
+                        self._wake_event.set()
                         alive = False
                         reason = request_type
             logger.debug(f"{self.label}: input thread exit due to {reason}")
