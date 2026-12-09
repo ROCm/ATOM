@@ -1,7 +1,7 @@
 # MiniMax-M3 — TP4 with a Mori UMBP CPU tier
 
 MiniMax-M3 (MXFP4) on one node, TP4 + EAGLE3, with the KV offload tier served
-by a Mori UMBP standalone server through `umbp_store`. It starts from the
+by a Mori UMBP standalone server through `umbp_pool` with `share_ratio` 0. It starts from the
 [MiniMax-M3-Agentic-InferenceX.md](MiniMax-M3-Agentic-InferenceX.md)
 configuration, with the LMCache CPU tier replaced by UMBP; the other
 differences from that recipe's command are listed under step 2. Read that
@@ -13,7 +13,7 @@ Below that, run without offload.
 
 For the UMBP side (requirements, server settings, checks, limitations) see
 [UMBP-KV-Offload.md](UMBP-KV-Offload.md). PD with UMBP is not supported (a
-P/D connector beside `umbp_store` is refused at startup).
+P/D connector beside the UMBP offload is refused at startup).
 
 ```bash
 MODEL=/shared_nfs/huggingface_models/amd/MiniMax-M3-MXFP4
@@ -103,13 +103,13 @@ env \
     --enable-prefix-caching \
     --method eagle3 --draft-model "$DRAFT" --num-speculative-tokens 3 \
     --spec-decode-acceptance-length 2.78 \
-    --kv-transfer-config '{"kv_connector":"umbp_store","kv_role":"offload","kv_connector_extra_config":{"umbp_store.address":"unix:///tmp/umbp/server.sock"}}' \
+    --kv-transfer-config '{"kv_connector":"umbp_pool","kv_role":"offload","kv_connector_extra_config":{"address":"unix:///tmp/umbp/server.sock","share_ratio":0}}' \
   > server_c${CONC}.log 2>&1 &
 ```
 
 What differs from the InferenceX recipe's command with its LMCache tier:
 
-- the offload tier: `--kv-transfer-config` names `umbp_store` and the server
+- the offload tier: `--kv-transfer-config` names `umbp_pool` with `share_ratio` 0 and the server
   address, and the UMBP server from step 1 must be running. No `LMCACHE_*`
   variables and no `PYTHONHASHSEED=0`: the UMBP keys are blake2b chain hashes
   and the HBM prefix cache hashes with xxhash, so no hash depends on Python's
@@ -141,7 +141,7 @@ Wait for the server, and check it is using the GPUs:
 ```bash
 until curl -sf localhost:8890/health >/dev/null; do sleep 10; done
 rocm-smi --showmemuse        # GPUs 0,1,4,5 well above 0%
-grep -m4 "umbp_store\|UMBP" server_c${CONC}.log
+grep -m4 "UMBP" server_c${CONC}.log
 ```
 
 ## 3. Benchmark

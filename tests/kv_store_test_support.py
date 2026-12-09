@@ -3,8 +3,9 @@
 # Copyright (c) 2026 ATOM Project Contributors
 
 """Fakes and builders the KV-store offload tests share (``mooncake_store``,
-``umbp_store``): the block GPU connector, AITER's dtype table, the engine
-config, prompts, save and load requests and their completions.
+``umbp_pool`` with ``share_ratio=0``): the block GPU connector, AITER's dtype
+table, the engine config, prompts, save and load requests and their
+completions.
 
 Each backend's test module keeps its own store fakes and settings; the
 geometry here (blocks, chunks, slots) is the same for both.

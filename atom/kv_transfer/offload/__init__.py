@@ -23,14 +23,16 @@ Defines four backends registered by the shared KV connector factory:
   rebuilt by replay), and Kimi-K3's KV with its KDA state images
   (``mooncake_store.state_tier``). Other stateful layouts and DCP greater
   than 1 stay refused.
-* ``umbp_store`` -- put and get KV chunks to a Mori UMBP standalone server
+* ``umbp_offload`` -- put and get KV chunks to a Mori UMBP standalone server
   that runs outside ATOM: start ``umbp_standalone_server`` and select
-  ``{"kv_connector":"umbp_store","kv_role":"offload",
-  "kv_connector_extra_config":{"umbp_store.address":"unix:///..."}}``. Built,
+  ``{"kv_connector":"umbp_pool","kv_role":"offload",
+  "kv_connector_extra_config":{"share_ratio":0,"address":"unix:///..."}}``.
+  ``umbp_pool`` resolves to this backend at ``share_ratio`` 0; the backend
+  has no name of its own in a config (``internal_to``). Built,
   like ``mooncake_store``, on the store-agnostic ``kv_store`` layer; dense,
   MiniMax-M3/M3.1 PAGE and V4.1 replay PAGE layouts; other stateful layouts
-  and DCP greater than 1 refused; aggregated instances only (no P/D connector beside it), and
-  shared-prefix DP routing on one node only.
+  and DCP greater than 1 refused; aggregated instances only (no P/D connector
+  beside it), and shared-prefix DP routing on one node only.
 """
 
 
@@ -119,7 +121,9 @@ def register_backends(factory) -> None:
     )
 
     factory.register(
-        "umbp_store",
+        "umbp_offload",
+        # What `umbp_pool` runs as at share_ratio=0; no configuration names it.
+        internal_to="umbp_pool",
         worker_module="atom.kv_transfer.offload.umbp_store.worker",
         worker_class="UMBPStoreOffloadConnector",
         scheduler_module="atom.kv_transfer.offload.umbp_store.scheduler",

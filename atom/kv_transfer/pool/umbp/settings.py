@@ -21,16 +21,14 @@ Example::
                  [0, 1]. This process always allocates the pool; UMBP adopts
                  that fraction of its blocks and the rest stays private. 1
                  (default): every block is UMBP's. 0: UMBP is handed no HBM,
-                 and the connector is the host-memory offload tier instead
-                 (`umbp_store`): a server-side cache of KV chunks that
-                 ranks on the node load from, with the settings
-                 `umbp_store.chunk_tokens`, `umbp_store.load_pool_mib`,
-                 `umbp_store.save_pool_mib`, `umbp_store.startup_timeout_ms`,
-                 `umbp_store.lookup_timeout_ms` and
-                 `umbp_store.save_abandon_timeout_s`. A mode refuses the
-                 other's settings: `namespace`, `group`, `fetch`, `placement`
-                 and `session_migrate_margin` are the pool's; the
-                 `umbp_store.` ones are the offload's.
+                 and the connector is the host-memory offload tier instead:
+                 a server-side cache of KV chunks that ranks on the node load
+                 from, with the settings `chunk_tokens`, `load_pool_mib`,
+                 `save_pool_mib`, `startup_timeout_ms`, `lookup_timeout_ms`
+                 and `save_abandon_timeout_s`. A mode refuses the other's
+                 settings: `namespace`, `group`, `fetch`, `placement` and
+                 `session_migrate_margin` are the pool's; the ones above are
+                 the offload's.
 `placement`      below a share ratio of 1, where fresh content goes. "private"
                  (default): the private part first; content it is about to
                  lose moves into UMBP's part, where other ranks can load it.
@@ -55,10 +53,21 @@ from typing import Any
 from atom.kv_transfer.offload.config import connector_extras
 
 CONNECTOR = "umbp_pool"
-OFFLOAD_CONNECTOR = "umbp_store"
-_OFFLOAD_PREFIX = "umbp_store."
+# The backend share_ratio=0 runs as (registered with `internal_to`).
+OFFLOAD_CONNECTOR = "umbp_offload"
 # Settings that only the shared pool (share_ratio > 0) has a meaning for.
 _POOL_ONLY = ("namespace", "group", "fetch", "placement", "session_migrate_margin")
+# The offload's own settings (`atom.kv_transfer.offload.umbp_store.config`);
+# `address` is both modes'. Listed here so that importing this module does not
+# pull in the offload package.
+_OFFLOAD_ONLY = (
+    "startup_timeout_ms",
+    "lookup_timeout_ms",
+    "chunk_tokens",
+    "load_pool_mib",
+    "save_pool_mib",
+    "save_abandon_timeout_s",
+)
 
 
 def parse_share_ratio(extra: Mapping[str, Any]) -> float:
@@ -80,9 +89,13 @@ def resolve_backend(kv_transfer_config: Mapping[str, Any] | None) -> str:
     0, else this pool. A mode refuses the other mode's settings."""
     extra = connector_extras(kv_transfer_config)
     ratio = parse_share_ratio(extra)
-    offload_keys = sorted(
-        key for key in extra if isinstance(key, str) and key.startswith(_OFFLOAD_PREFIX)
-    )
+    prefixed = [key for key in extra if str(key).startswith("umbp_store.")]
+    if prefixed:
+        raise ValueError(
+            f"{', '.join(prefixed)}: umbp_pool takes plain keys; "
+            "the host-memory offload is share_ratio=0"
+        )
+    offload_keys = [key for key in _OFFLOAD_ONLY if key in extra]
     if ratio == 0:
         pool_keys = [key for key in _POOL_ONLY if key in extra]
         if pool_keys:

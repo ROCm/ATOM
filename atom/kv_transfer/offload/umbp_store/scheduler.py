@@ -59,7 +59,7 @@ class _ServerLookup(StoreLookupBase):
 
     UMBP answers a failed RPC as every key absent, so a lookup cannot tell a
     server that did not answer from one that holds nothing: that costs a miss,
-    never a wrong hit. Each call waits at most ``umbp_store.lookup_timeout_ms``
+    never a wrong hit. Each call waits at most ``lookup_timeout_ms``
     and then answers every key absent too. A lookup answers None, which the
     scheduler retries later, when it got no answer it can use: the call
     raised, it took the whole deadline, or the server is not asked for a
@@ -127,7 +127,7 @@ class _ServerLookup(StoreLookupBase):
             # Past the deadline Mori answers every key absent: not an answer.
             self._warn(
                 "the UMBP server at %s took %.0f ms to answer a lookup of %d "
-                "keys (umbp_store.lookup_timeout_ms=%d); it is not asked for %.0fs",
+                "keys (lookup_timeout_ms=%d); it is not asked for %.0fs",
                 self._cfg.address,
                 waited_ms,
                 len(keys),

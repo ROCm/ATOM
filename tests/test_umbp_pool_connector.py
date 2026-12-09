@@ -101,7 +101,7 @@ class TestRegistry:
         config = config_with(transfer(share_ratio=0))
         assert KVConnectorFactory.pool_sharing(config) is None
         assert KVConnectorFactory.connector_name(config.kv_transfer_config) == (
-            "umbp_store"
+            "umbp_offload"
         )
 
     def test_other_connectors_share_no_pool(self):
@@ -220,3 +220,17 @@ class TestShareCacheRouting:
     def test_without_fetching_there_is_nothing_to_route_on(self):
         with pytest.raises(ValueError, match="shares and loads from"):
             self.build(transfer(fetch=False))
+
+
+@pytest.mark.parametrize("ratio", [0, 0.5])
+def test_umbp_store_prefixed_keys_are_refused(ratio):
+    cfg = {
+        "kv_connector": "umbp_pool",
+        "kv_connector_extra_config": {
+            "address": "unix:///tmp/s.sock",
+            "share_ratio": ratio,
+            "umbp_store.chunk_tokens": 512,
+        },
+    }
+    with pytest.raises(ValueError, match="plain keys"):
+        KVConnectorFactory.backend_name(cfg)

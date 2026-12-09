@@ -432,11 +432,11 @@ def validate_runtime_config(config):
             # P/D with CPU offload composes one Mooncake leg and one offload tier.
             # A shared UMBP L1 pool (`umbp_pool`) moves PAGEs and replays STATE,
             # like the Store; it provides the pool, so it stands alone. The UMBP
-            # offload tier (`umbp_store`, which `umbp_pool` at share_ratio 0
+            # offload tier (`umbp_offload`, which `umbp_pool` at share_ratio 0
             # resolves to) stores PAGEs like the Store and likewise stands alone.
             (
                 "KV transfer other than lmcache_mp, mooncake_store, mooncake, "
-                "umbp_store or umbp_pool (multi: mooncake plus one offload tier)"
+                "umbp_pool (multi: mooncake plus one offload tier)"
             ),
             names is None
             or any(
@@ -445,7 +445,7 @@ def validate_runtime_config(config):
                     "lmcache_mp",
                     "mooncake",
                     "mooncake_store",
-                    "umbp_store",
+                    "umbp_offload",
                     "umbp_pool",
                 )
                 for name in names
@@ -481,10 +481,10 @@ def validate_runtime_config(config):
             # The UMBP offload tier stores PAGEs like the Store, so the same
             # holds; `names` already names the tier a share_ratio of 0 resolves to.
             (
-                "the UMBP offload (umbp_store, or umbp_pool with share_ratio=0) "
+                "the UMBP offload (umbp_pool with share_ratio=0) "
                 "without encoder SWA bounded replay"
             ),
-            "umbp_store" in (names or ())
+            "umbp_offload" in (names or ())
             and not config.enable_encoder_swa_bounded_replay,
         ),
         (

@@ -2,7 +2,8 @@
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
 # Copyright (c) 2026 ATOM Project Contributors
 
-"""The UMBP offload connector (``umbp_store``), on CPU.
+"""The UMBP host-memory offload (``umbp_pool`` with ``share_ratio=0``), on
+CPU.
 
 What is UMBP's own: its settings, the client's bool-per-key answers, settling
 a call by its answer, the process-local taint mark, no remove or groups, and
@@ -23,6 +24,7 @@ from __future__ import annotations
 import ctypes
 import json
 import logging
+import os
 import sys
 import time
 import types
@@ -237,18 +239,18 @@ def one_rank(monkeypatch):
 
 
 def _extra(**overrides):
-    extra = {"umbp_store.address": ADDRESS, "umbp_store.chunk_tokens": CHUNK}
+    extra = {"address": ADDRESS, "share_ratio": 0, "chunk_tokens": CHUNK}
     for name, value in overrides.items():
         if value is None:
-            extra.pop(f"umbp_store.{name}", None)
+            extra.pop(name, None)
         else:
-            extra[f"umbp_store.{name}"] = value
+            extra[name] = value
     return extra
 
 
 def _config(role="offload", *, pp=1, tp=1, layers=4, extra=None, **fields):
     return engine_config(
-        "umbp_store",
+        "umbp_pool",
         _extra() if extra is None else extra,
         role,
         pp=pp,
@@ -312,18 +314,10 @@ def test_config_defaults():
 @pytest.mark.parametrize(
     ("extra", "match"),
     [
-        ({}, "needs umbp_store.address"),
-        # A bad plain `address` is named as such, not as `umbp_store.address`.
+        ({}, "needs 'address'"),
         ({"address": " "}, r"address must be a non-empty string"),
-        # Both spellings of the server's address are a conflict, not a choice.
-        (
-            {"address": ADDRESS, "umbp_store.address": OTHER_ADDRESS},
-            "both umbp_store.address and address",
-        ),
-        # No Mooncake setting is read, nor a Mooncake-only one accepted.
-        ({"mooncake_store.master": "x:1"}, "needs umbp_store.address"),
-        ({**_extra(), "umbp_store.master": "x:1"}, "unknown UMBP offload setting"),
-        ({**_extra(), "umbp_store.protocol": "rdma"}, "unknown UMBP offload setting"),
+        # No Mooncake setting is read.
+        ({"mooncake_store.master": "x:1"}, "needs 'address'"),
         (_extra(chunk_tokens=0), "chunk_tokens"),
         (_extra(startup_timeout_ms="5"), "startup_timeout_ms"),
         # 0 is Mori's "wait for ever", which would stop the scheduler thread.
@@ -337,16 +331,11 @@ def test_config_refuses_bad_settings(extra, match):
         parse_umbp_store_config({"kv_connector_extra_config": extra})
 
 
-def test_config_reads_the_plain_address_of_the_pool_mode():
+def test_config_takes_the_one_address_of_the_pool_mode():
     cfg = parse_umbp_store_config({"kv_connector_extra_config": {"address": ADDRESS}})
     assert cfg.address == ADDRESS
-    with pytest.raises(ValueError, match="^address must be") as bad:
+    with pytest.raises(ValueError, match="^address must be"):
         parse_umbp_store_config({"kv_connector_extra_config": {"address": " "}})
-    assert "umbp_store" not in str(bad.value)
-    with pytest.raises(ValueError, match="^umbp_store.address must be"):
-        parse_umbp_store_config(
-            {"kv_connector_extra_config": {"umbp_store.address": " "}}
-        )
 
 
 def test_config_ignores_mooncake_settings():
@@ -383,9 +372,20 @@ def test_engine_compatibility_takes_m3_and_v41_and_refuses_the_rest():
         )
 
 
+def test_the_offload_backend_has_no_name_of_its_own(server):
+    assert KVConnectorFactory.is_offload_backend("umbp_offload")
+    # A name no configuration may use points at the one that resolves to it.
+    for spelling in ("umbp_offload", " UMBP_Offload "):
+        with pytest.raises(ValueError, match="name 'umbp_pool'"):
+            KVConnectorFactory.canonical_name(spelling)
+    with pytest.raises(ValueError, match="unknown KV connector") as unknown:
+        KVConnectorFactory.canonical_name("umbp_store")
+    assert "umbp_offload" not in str(unknown.value)
+    with pytest.raises(ValueError, match="name 'umbp_pool'"):
+        engine_config("umbp_offload", {"address": ADDRESS})
+
+
 def test_registered_as_an_offload_backend_with_both_halves(server):
-    assert KVConnectorFactory.canonical_name("umbp_store") == "umbp_store"
-    assert KVConnectorFactory.is_offload_backend("umbp_store")
     scheduler = KVConnectorFactory.create_connector(_config(), role="scheduler")
     worker = KVConnectorFactory.create_connector(_config(), role="worker")
     try:
@@ -402,8 +402,7 @@ def _pool_config(role="offload", *, extra=None, **fields):
     """The same engine, configured as `umbp_pool` with share_ratio=0."""
     return engine_config(
         "umbp_pool",
-        {"address": ADDRESS, "share_ratio": 0, "umbp_store.chunk_tokens": CHUNK}
-        | (extra or {}),
+        {"address": ADDRESS, "share_ratio": 0, "chunk_tokens": CHUNK} | (extra or {}),
         role,
         **fields,
     )
@@ -411,7 +410,9 @@ def _pool_config(role="offload", *, extra=None, **fields):
 
 def test_umbp_pool_with_no_share_is_the_offload_tier(server):
     config = _pool_config()
-    assert KVConnectorFactory.connector_name(config.kv_transfer_config) == "umbp_store"
+    assert (
+        KVConnectorFactory.connector_name(config.kv_transfer_config) == "umbp_offload"
+    )
     assert KVConnectorFactory.pool_sharing(config) is None
     assert config.offload_min_load_tokens == 512
     scheduler = KVConnectorFactory.create_connector(config, role="scheduler")
@@ -439,10 +440,10 @@ def test_umbp_pool_with_a_share_stays_the_pool():
     [
         ({"share_ratio": 0, "placement": "shared"}, "belong to the shared pool"),
         ({"share_ratio": 0, "fetch": False}, "belong to the shared pool"),
-        (
-            {"share_ratio": 0.5, "umbp_store.chunk_tokens": 256},
-            "belong to the host-memory offload",
-        ),
+        ({"share_ratio": 0, "namespace": "x"}, "belong to the shared pool"),
+        ({"share_ratio": 0.5, "chunk_tokens": 256}, "belong to the host-memory"),
+        ({"share_ratio": 0.5, "load_pool_mib": 8}, "belong to the host-memory"),
+        ({"chunk_tokens": 256}, "belong to the host-memory"),
         ({"share_ratio": -0.1}, "share_ratio"),
         ({"share_ratio": 1.5}, "share_ratio"),
         ({"share_ratio": "x"}, "share_ratio"),
@@ -490,7 +491,9 @@ def test_umbp_pool_with_no_share_serves_v41():
             architectures=["DeepseekV41ForCausalLM"],
         ),
     )
-    assert KVConnectorFactory.connector_name(config.kv_transfer_config) == "umbp_store"
+    assert KVConnectorFactory.connector_name(config.kv_transfer_config) == (
+        "umbp_offload"
+    )
     check_engine_compatibility(
         parse_umbp_store_config(config.kv_transfer_config), config
     )
@@ -531,10 +534,9 @@ def test_umbp_pool_with_no_share_is_not_limited_by_the_pool():
         )
 
 
-def test_umbp_pool_with_no_share_refuses_both_address_spellings():
-    config = _pool_config(extra={"umbp_store.address": OTHER_ADDRESS})
-    with pytest.raises(ValueError, match="both umbp_store.address and address"):
-        parse_umbp_store_config(config.kv_transfer_config)
+def test_umbp_pool_takes_no_prefixed_offload_name_as_a_connector():
+    with pytest.raises(ValueError, match="unknown KV connector"):
+        engine_config("umbp_store", {"address": ADDRESS})
 
 
 def test_the_offload_check_reads_the_resolved_backend():
@@ -602,7 +604,8 @@ def _launcher_offload_connector(config):
     body = script[script.index("kv_transfer_offload_connector() {") :]
     body = body[: body.index("\n}\n") + 3]
     result = subprocess.run(
-        [bash, "-c", f'{body}\nkv_transfer_offload_connector "$1"', "_", config],
+        [bash, "-c", f'{body}\nkv_transfer_offload_connector "$CONFIG"'],
+        env={**os.environ, "CONFIG": config},
         capture_output=True,
         text=True,
         check=False,
@@ -631,14 +634,17 @@ def test_the_launcher_names_umbp_pool_without_a_share_as_an_offload_tier(extra, 
 def test_keeps_no_draft_window_state():
     """No state tier: a draft window kept as per-request state stays refused
     with it (`draft_window_refusal`)."""
-    assert "umbp_store" not in KVConnectorFactory.draft_window_state_connectors()
+    assert "umbp_offload" not in KVConnectorFactory.draft_window_state_connectors()
     assert not KVConnectorFactory.topology_keeps_draft_window_state(_config())
 
 
 def test_m3_reads_the_page_regions_and_dense_does_not():
     def topology(model_type):
         return SimpleNamespace(
-            kv_transfer_config={"kv_connector": "umbp_store"},
+            kv_transfer_config={
+                "kv_connector": "umbp_pool",
+                "kv_connector_extra_config": {"address": ADDRESS, "share_ratio": 0},
+            },
             hf_config=SimpleNamespace(model_type=model_type, architectures=[]),
         )
 
@@ -654,17 +660,22 @@ def test_multi_refuses_a_pd_producer_beside_umbp_offload(producer):
         validate_multi_config,
     )
 
-    def multi(offload):
+    def multi(offload, **extra):
         return {
             "kv_connector": "multi",
             "connectors": [
                 {"kv_connector": producer, "kv_role": "kv_producer"},
-                {"kv_connector": offload, "kv_role": "offload"},
+                {"kv_connector": offload, "kv_role": "offload", **extra},
             ],
         }
 
-    with pytest.raises(ValueError, match="umbp_store beside a P/D connector"):
-        validate_multi_config(multi("umbp_store"))
+    with pytest.raises(ValueError, match="umbp_pool beside a P/D connector"):
+        validate_multi_config(
+            multi(
+                "umbp_pool",
+                kv_connector_extra_config={"address": ADDRESS, "share_ratio": 0},
+            )
+        )
     # The Mooncake Store offload keeps running beside a producer.
     assert len(validate_multi_config(multi("mooncake_store"))) == 2
 
@@ -1544,3 +1555,39 @@ def test_registration_stages_on_the_forward_stream(server):
         assert worker._in_place_stream() == "forward-stream"
     finally:
         worker.close()
+
+
+def _umbp_entry(share_ratio, name="umbp_pool"):
+    return {
+        "kv_connector": name,
+        "kv_connector_extra_config": {"share_ratio": share_ratio},
+    }
+
+
+@pytest.mark.parametrize(
+    ("config", "named"),
+    [
+        # A share_ratio of another entry is not this pool's.
+        (
+            {
+                "kv_connector": "multi",
+                "connectors": [_umbp_entry(1), _umbp_entry(0, "mooncake")],
+            },
+            "",
+        ),
+        (
+            {
+                "kv_connector": "multi",
+                "connectors": [{"kv_connector": "mooncake"}, _umbp_entry(0)],
+            },
+            "umbp_pool",
+        ),
+        ({"kv_connector": "umbp_pool", "share_ratio": 0}, "umbp_pool"),
+        ({"share_ratio": 0, "kv_connector": "umbp_pool"}, "umbp_pool"),
+        ({"kv_connector": "umbp_pool", "share_ratio": 0.5}, ""),
+        # The offload has no name of its own.
+        ({"kv_connector": "umbp_offload", "share_ratio": 0}, ""),
+    ],
+)
+def test_the_launcher_reads_umbp_pool_within_its_own_entry(config, named):
+    assert _launcher_offload_connector(json.dumps(config)) == named

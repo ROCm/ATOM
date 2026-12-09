@@ -160,6 +160,9 @@ class KVConnectorFactory:
     # configurations: "module:function" taking the leaf's `kv_transfer_config`,
     # returning the canonical name of the backend to run (`resolve_backend`).
     _resolvers: ClassVar[dict[str, str]] = {}
+    # Backends no configuration names: canonical name -> the backend that
+    # resolves to it (`internal_to`).
+    _internal: ClassVar[dict[str, str]] = {}
 
     @classmethod
     def register(
@@ -189,6 +192,7 @@ class KVConnectorFactory:
         worker_class_for: str | None = None,
         scheduler_class_for: str | None = None,
         resolve_backend: str | None = None,
+        internal_to: str | None = None,
     ) -> None:
         """Register a KV connector backend.
 
@@ -241,6 +245,9 @@ class KVConnectorFactory:
                 name to run, this backend's own when it stays itself
                 (`resolve_backend`). Every flag, class and validator is then
                 read from the backend it resolves to.
+            internal_to: Name of the backend that resolves to this one, for a
+                backend a configuration never names: it has no alias, so
+                `canonical_name` refuses it and points at that backend.
         """
         cls._registry[name] = {
             "worker_module": worker_module,
@@ -249,7 +256,10 @@ class KVConnectorFactory:
             "scheduler_class": scheduler_class,
         }
         canonical = name.casefold()
-        cls._aliases[canonical] = name
+        if internal_to:
+            cls._internal[canonical] = internal_to
+        else:
+            cls._aliases[canonical] = name
         for alias in aliases:
             normalized = alias.strip().casefold()
             if not normalized:
@@ -304,7 +314,16 @@ class KVConnectorFactory:
         normalized = value.strip().casefold()
         canonical = cls._aliases.get(normalized)
         if canonical is None:
-            available = sorted(cls._registry)
+            owner = cls._internal.get(normalized)
+            if owner is not None:
+                raise ValueError(
+                    f"{path} names {value!r}, which is not a KV connector of "
+                    f"its own: it is what {owner!r} runs as under some "
+                    f"settings; name {owner!r}"
+                )
+            available = sorted(
+                name for name in cls._registry if name.casefold() not in cls._internal
+            )
             raise ValueError(
                 f"{path} has unknown KV connector {value!r}; available: {available}"
             )
@@ -562,7 +581,7 @@ class KVConnectorFactory:
         new backend declares it where it is written rather than by editing a
         table here, and the default refuses. A backend whose answer depends on
         the model registers a predicate of the config instead of a bool.
-        `lmcache_offload`, `mooncake_store` and `umbp_store` do: only the dense
+        `lmcache_offload`, `mooncake_store` and `umbp_offload` do: only the dense
         codec ignores the regions, and the PAGE layouts (hybrid, m3, kimi_k3,
         V4.1) source their bytes from them. `multi` is whatever it wraps: each
         entry of `connectors` is a full transfer config, and

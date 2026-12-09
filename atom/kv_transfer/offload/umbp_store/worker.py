@@ -55,7 +55,6 @@ from atom.kv_transfer.offload.metadata import LMCacheReqMeta
 from atom.kv_transfer.offload.umbp_store import taint
 from atom.kv_transfer.offload.umbp_store.client import UMBPStoreClient
 from atom.kv_transfer.offload.umbp_store.config import (
-    KEY_PREFIX,
     UMBP_LAYOUTS,
     check_engine_compatibility,
     parse_umbp_store_config,
@@ -77,11 +76,11 @@ class TransferSlotPool(_store_pool.TransferSlotPool):
     """
 
     LABEL = "UMBP offload"
-    SETTING_PREFIX = "umbp_store."
 
 
 class UMBPStoreOffloadConnector(KVStoreOffloadConnector):
-    """Dense, M3 PAGE or V4.1 replay PAGE offload worker backed by a UMBP standalone server."""
+    """Dense, M3 PAGE or V4.1 replay PAGE offload worker backed by a UMBP
+    standalone server."""
 
     LABEL = "UMBP offload"
     POOL_CLASS = TransferSlotPool
@@ -151,7 +150,7 @@ class UMBPStoreOffloadConnector(KVStoreOffloadConnector):
 
         An unregistered pool or an unreachable server otherwise shows up only
         as every lookup missing. A put answered False is asked again until
-        ``umbp_store.startup_timeout_ms`` has passed: a server still
+        ``startup_timeout_ms`` has passed: a server still
         registering its memory answers False to early puts. A slot whose call
         raised stays quarantined when startup gives up. UMBP cannot remove by
         key, so the probe's object stays on the server until it is evicted:
@@ -190,7 +189,7 @@ class UMBPStoreOffloadConnector(KVStoreOffloadConnector):
                 raise RuntimeError(
                     f"UMBP startup probe: the server at {client.address} did not "
                     f"store a {nbytes}-byte chunk within "
-                    f"{KEY_PREFIX}startup_timeout_ms="
+                    "startup_timeout_ms="
                     f"{self._store_cfg.startup_timeout_ms} (full, still "
                     "starting, or the pool is not registered?)"
                 )

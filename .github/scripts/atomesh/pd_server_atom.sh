@@ -1343,19 +1343,23 @@ mooncake_owner_devices_csv() {
 # offload=True, in any case, outer whitespace ignored); fails when it names
 # none. A test keeps this list equal to the factory's. umbp_pool is the one
 # name that is an offload tier by its settings: at share_ratio 0 the factory
-# resolves it to umbp_store.
+# resolves it to the host-memory offload. Its share_ratio counts only inside
+# the same connector object (no brace between the two), so another entry of a
+# multi config cannot supply it.
 kv_transfer_offload_connector() {
   local config="${1,,}" name
   config="${config//[[:space:]]/}"
   for name in lmcache_offload lmcacheoffloadconnector lmcacheconnectorv1 \
-    lmcache_mp lmcachempconnector mooncake_store umbp_store; do
+    lmcache_mp lmcachempconnector mooncake_store; do
     if [[ "${config}" == *"\"kv_connector\":\"${name}\""* ]]; then
       printf '%s' "${name}"
       return 0
     fi
   done
-  local no_share='"share_ratio":"?0(\.0*)?"?[,}]'
-  if [[ "${config}" == *'"kv_connector":"umbp_pool"'* && "${config}" =~ ${no_share} ]]; then
+  local zero='"share_ratio":"?0(\.0*)?"?'
+  local after='"kv_connector":"umbp_pool"[^{}]*(\{[^{}]*)?'"${zero}"'[,}]'
+  local before="${zero}"'([,}]|,[^{}]*\})[^{}]*"kv_connector":"umbp_pool"'
+  if [[ "${config}" =~ ${after} || "${config}" =~ ${before} ]]; then
     printf 'umbp_pool'
     return 0
   fi

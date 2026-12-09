@@ -2,18 +2,18 @@
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
 # Copyright (c) 2026 ATOM Project Contributors
 
-"""Settings of the UMBP offload connector (``umbp_store``).
+"""Settings of the UMBP host-memory offload (``umbp_pool`` with share_ratio=0).
 
 They come from the connector's ``kv_connector_extra_config`` -- the
-top-level transfer config when it has none -- under keys prefixed
-``umbp_store.``. The scheduler and every worker parse the same dict, so both
-sides agree on the chunk size and on the server they address. No environment
-variable is read.
+top-level transfer config when it has none -- under plain keys. The scheduler
+and every worker parse the same dict, so both sides agree on the chunk size and
+on the server they address. No environment variable is read.
 
 Also what the server holds: the layouts this connector moves (dense, M3
-complete PAGEs and V4.1 replay PAGEs; ``UMBP_LAYOUTS``) and the key namespace, the store-agnostic one
-of :mod:`atom.kv_transfer.offload.kv_store.keys` under UMBP's own prefix, so
-no key of this connector is ever a Mooncake Store key.
+complete PAGEs and V4.1 replay PAGEs; ``UMBP_LAYOUTS``) and the key
+namespace, the store-agnostic one of
+:mod:`atom.kv_transfer.offload.kv_store.keys` under UMBP's own prefix, so no
+key of this connector is ever a Mooncake Store key.
 """
 
 from __future__ import annotations
@@ -29,7 +29,6 @@ from atom.kv_transfer.offload.kv_store.layouts import (
     check_store_engine,
 )
 
-KEY_PREFIX = "umbp_store."
 _MIB = 1 << 20
 # UMBP's own: no key of this connector is ever a Mooncake Store key.
 NAMESPACE_PREFIX = "atomumbp1-"
@@ -55,7 +54,7 @@ def store_namespace(config: Any, chunk_tokens: int) -> str:
 
 @dataclass(frozen=True)
 class UMBPStoreOffloadConfig:
-    """Parsed ``umbp_store.*`` settings."""
+    """Parsed offload settings."""
 
     # The standalone server's gRPC address, e.g. ``unix:///tmp/umbp/server.sock``.
     # Started outside ATOM; every worker and the scheduler connect to it.
@@ -81,77 +80,55 @@ class UMBPStoreOffloadConfig:
         return self.save_pool_mib * _MIB
 
 
-# The known setting names, after KEY_PREFIX.
-_FIELDS = tuple(field.name for field in fields(UMBPStoreOffloadConfig))
+# The offload's setting names: the fields above (`umbp_pool` refuses the
+# pool's own settings beside them).
+SETTINGS = tuple(field.name for field in fields(UMBPStoreOffloadConfig))
 
 
 def store_chunk_tokens(kv_transfer_config: Mapping[str, Any] | None) -> int:
     """The transfer granularity shared by routing and the UMBP connector."""
     return offcfg.connector_integer(
-        offcfg.connector_extras(kv_transfer_config), f"{KEY_PREFIX}chunk_tokens", 256
+        offcfg.connector_extras(kv_transfer_config), "chunk_tokens", 256
     )
 
 
 def parse_umbp_store_config(
     kv_transfer_config: Mapping[str, Any] | None,
 ) -> UMBPStoreOffloadConfig:
-    """Parse and validate the ``umbp_store.*`` keys of a transfer config.
+    """Parse and validate the offload settings of a transfer config.
 
-    Keys outside that prefix belong to other parts of ATOM and are ignored.
+    Keys that are not the offload's belong to other parts of ATOM (``kind``,
+    ``max_pending_saves``, ``share_ratio``) and are ignored here;
+    ``umbp_pool``'s ``resolve_backend`` has already refused the shared pool's.
 
     Raises:
-        ValueError: An unknown ``umbp_store.*`` key, a value of the wrong type
-            or out of range, or no server address.
+        ValueError: A value of the wrong type or out of range, or no server
+            address.
     """
     extra = offcfg.connector_extras(kv_transfer_config)
-    values: dict[str, Any] = {}
-    for key, value in extra.items():
-        if not (isinstance(key, str) and key.startswith(KEY_PREFIX)):
-            continue
-        name = key[len(KEY_PREFIX) :]
-        if name not in _FIELDS:
-            raise ValueError(
-                f"unknown UMBP offload setting {key!r}; known: "
-                f"{', '.join(KEY_PREFIX + field for field in _FIELDS)}"
-            )
-        values[name] = value
-
-    # `umbp_pool` with share_ratio=0 names the server by its plain `address`,
-    # as in the pool mode; naming it both ways is a conflict, not a choice.
-    if "address" in values and "address" in extra:
-        raise ValueError(
-            f"the UMBP offload got both {KEY_PREFIX}address and address; "
-            "set one of them"
-        )
-    address_key = f"{KEY_PREFIX}address" if "address" in values else "address"
-    address = values.get("address", extra.get("address"))
+    address = extra.get("address")
     if address is None:
         raise ValueError(
-            f"the UMBP offload needs {KEY_PREFIX}address (or address): the "
-            "standalone server's address, e.g. unix:///tmp/umbp/server.sock"
+            "the UMBP offload (umbp_pool with share_ratio=0) needs 'address': "
+            "the standalone server's address, e.g. unix:///tmp/umbp/server.sock"
         )
     return UMBPStoreOffloadConfig(
-        address=offcfg._strict_text(address_key, address),
+        address=offcfg._strict_text("address", address),
         startup_timeout_ms=offcfg._strict_integer(
-            f"{KEY_PREFIX}startup_timeout_ms",
-            values.get("startup_timeout_ms", 10000),
-            minimum=1,
+            "startup_timeout_ms", extra.get("startup_timeout_ms", 10000), minimum=1
         ),
         lookup_timeout_ms=offcfg._strict_integer(
-            f"{KEY_PREFIX}lookup_timeout_ms",
-            values.get("lookup_timeout_ms", 1000),
-            minimum=1,
+            "lookup_timeout_ms", extra.get("lookup_timeout_ms", 1000), minimum=1
         ),
-        chunk_tokens=offcfg.connector_integer(extra, f"{KEY_PREFIX}chunk_tokens", 256),
+        chunk_tokens=offcfg.connector_integer(extra, "chunk_tokens", 256),
         load_pool_mib=offcfg._strict_integer(
-            f"{KEY_PREFIX}load_pool_mib", values.get("load_pool_mib", 1024), minimum=1
+            "load_pool_mib", extra.get("load_pool_mib", 1024), minimum=1
         ),
         save_pool_mib=offcfg._strict_integer(
-            f"{KEY_PREFIX}save_pool_mib", values.get("save_pool_mib", 256), minimum=1
+            "save_pool_mib", extra.get("save_pool_mib", 256), minimum=1
         ),
         save_abandon_timeout_s=offcfg._positive_seconds(
-            f"{KEY_PREFIX}save_abandon_timeout_s",
-            values.get("save_abandon_timeout_s", 300.0),
+            "save_abandon_timeout_s", extra.get("save_abandon_timeout_s", 300.0)
         ),
     )
 
@@ -185,12 +162,12 @@ def check_engine_compatibility(cfg: UMBPStoreOffloadConfig, config: Any) -> None
         config,
         cfg.chunk_tokens,
         offload="the UMBP offload",
-        chunk_setting=f"{KEY_PREFIX}chunk_tokens",
+        chunk_setting="chunk_tokens",
     )
 
 
 __all__ = [
-    "KEY_PREFIX",
+    "SETTINGS",
     "UMBP_LAYOUTS",
     "UMBPStoreOffloadConfig",
     "check_engine_compatibility",
