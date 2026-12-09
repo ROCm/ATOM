@@ -13,6 +13,7 @@ without a GPU.
 
 from __future__ import annotations
 
+import importlib
 from types import SimpleNamespace
 
 import pytest
@@ -20,8 +21,11 @@ import torch
 
 pytest.importorskip("aiter", reason="the sparse attention imports aiter")
 
-import aiter.ops.flydsl.pa_decode as flydsl_pa
-from aiter.ops.triton.gluon import pa_decode_gluon
+# The modules, not the package attributes: aiter.ops.flydsl re-exports
+# `pa_decode` (the function) under the module's name, and _flydsl_attention
+# imports from the modules.
+flydsl_pa = importlib.import_module("aiter.ops.flydsl.pa_decode")
+pa_decode_gluon = importlib.import_module("aiter.ops.triton.gluon.pa_decode_gluon")
 
 from atom.model_ops import base_attention as ba
 from atom.model_ops.minimax_m3 import sparse_attn_nvfp4
