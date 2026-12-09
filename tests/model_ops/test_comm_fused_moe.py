@@ -829,11 +829,66 @@ def test_dsv4_single_stream_hands_the_shared_output_to_the_combine(
 
     assert result is combined
     moe.routed_expert_forward.assert_called_once_with(
-        hidden_states, shared_partial=shared, shared_ready=ready
+        hidden_states, shared_partial=shared, shared_ready=ready, router_logits=None
     )
     ready.record.assert_called_once_with()
     moe.combine_outputs.assert_called_once_with(
         routed, None, prefix="model.layers.3.mlp.combine_outputs"
+    )
+
+
+def _new_v41_moe(monkeypatch):
+    # Imported inside `atom_modules`' stub window, which drops it again.
+    v41 = importlib.import_module("atom.models.deepseek_v41.moe")
+    monkeypatch.setattr(v41, "v41_record_tbo_expert_output", MagicMock())
+    moe = v41.MoE.__new__(v41.MoE)
+    torch.nn.Module.__init__(moe)
+    moe.prefix = "model.layers.3.mlp"
+    return moe
+
+
+@pytest.mark.parametrize("model", ["v4", "v41"])
+@pytest.mark.parametrize("passed", [True, False])
+def test_routed_expert_forward_uses_the_router_logits_it_is_given(
+    monkeypatch, atom_modules, model, passed
+):
+    """Logits issued by the caller reach the experts as they are; the router
+    GEMM runs only when none are passed."""
+    if model == "v4":
+        moe = _new_v4_moe(atom_modules)
+    else:
+        moe = _new_v41_moe(monkeypatch)
+    hidden_states = torch.randn(4, 8)
+    shared = torch.randn_like(hidden_states)
+    ready = MagicMock(name="shared_ready")
+    passed_logits = torch.randn(4, 16)
+    own_logits = torch.randn(4, 16)
+    moe.router_logits = MagicMock(return_value=own_logits)
+    routed = torch.randn_like(hidden_states)
+    moe.experts = MagicMock()
+    moe.experts.forward_maybe_comm_fused.return_value = (routed, False)
+
+    output, is_complete = type(moe).routed_expert_forward(
+        moe,
+        hidden_states,
+        shared_partial=shared,
+        shared_ready=ready,
+        router_logits=passed_logits if passed else None,
+    )
+
+    assert output is routed and is_complete is False
+    if passed:
+        moe.router_logits.assert_not_called()
+    else:
+        moe.router_logits.assert_called_once_with(hidden_states)
+    moe.experts.forward_maybe_comm_fused.assert_called_once_with(
+        hidden_states,
+        passed_logits if passed else own_logits,
+        shared,
+        before_stage2_for_rows=None,
+        before_shared_add=None,
+        stage2_stream=None,
+        shared_ready=ready,
     )
 
 

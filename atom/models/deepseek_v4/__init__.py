@@ -3376,9 +3376,11 @@ class MoE(nn.Module):
         result here is an error. ``router_logits``: see
         `routed_expert_forward`.
         """
-        kwargs = {} if router_logits is None else {"router_logits": router_logits}
         routed, is_complete = self.routed_expert_forward(
-            x, shared_partial=shared, shared_ready=shared_ready, **kwargs
+            x,
+            shared_partial=shared,
+            shared_ready=shared_ready,
+            router_logits=router_logits,
         )
         if is_complete:
             raise RuntimeError("a comm-fused step reached the shared-in-combine path")
