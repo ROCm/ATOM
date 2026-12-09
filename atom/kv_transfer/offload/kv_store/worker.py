@@ -42,8 +42,9 @@ Completion protocol, per worker and operation:
 * A put that leaves its slot quarantined may also still write store memory
   the store has since given to another key: from then on the worker loads
   nothing from the store, and marks it as the backend can
-  (``_distrust_store``). Before every get, and after a load's last one, it
-  asks whether it still may (``_load_refusal``).
+  (``_distrust_store``). Before every get (before a load's first one with
+  ``ATOM_STORE_LOAD_PIPELINE``), and after a load's last one, it asks whether
+  it still may (``_load_refusal``).
 
 :class:`KVStoreOffloadConnector` is that loop. A backend subclasses it with
 its client, its settings, its startup probe, how it reads its client's
@@ -424,6 +425,24 @@ class KVStoreOffloadConnector(DenseOffloadConnector):
                 "(OFFLOAD_COPY_WORKERS=1)"
             )
         self._sender = Sender(self) if self._save_batch_chunks else None
+        self._load_pipeline = envs.ATOM_STORE_LOAD_PIPELINE
+        if self._load_pipeline not in (0, 1, 2):
+            raise ValueError("ATOM_STORE_LOAD_PIPELINE needs 0, 1 or 2")
+        if self._load_pipeline == 2 and not self.STAGES_ON_FORWARD_STREAM:
+            # A load reported at enqueue is ordered before its readers only
+            # when the unpack runs on the stream they run on.
+            raise ValueError(
+                "ATOM_STORE_LOAD_PIPELINE=2 needs copies on the forward stream"
+            )
+        if self._load_pipeline and self._defer_unpack:
+            # Two ways to leave a load's unpacks queued on the forward stream,
+            # each with its own slot bookkeeping: one at a time.
+            raise ValueError(
+                "ATOM_STORE_LOAD_PIPELINE and ATOM_STORE_DEFER_UNPACK cannot be "
+                "set together"
+            )
+        # Every load thread's queued unpacks, for `close` to settle.
+        self._all_pending_unpacks: list[deque] = []
         if self._sender is not None:  # the serial path keeps `_do_save_req` as is
             self._do_save_req = self._do_save_pipelined
         timeout = self._store_cfg.save_abandon_timeout_s
@@ -612,6 +631,9 @@ class KVStoreOffloadConnector(DenseOffloadConnector):
             gpu_connector.close()
         pool, self._pool = self._pool, None
         if pool is not None:
+            # The executors are joined: no load thread touches these any more.
+            for pending in self._all_pending_unpacks:
+                self._settle_unpacks(pool, 0, pending)
             pool.close()
         client, self._client = self._client, None
         if client is not None and client_idle:
@@ -628,11 +650,21 @@ class KVStoreOffloadConnector(DenseOffloadConnector):
     # deferred unpack enqueues (`_unpack_deferred`).
     _model_stream: Any = None
     _defer_unpack = False
+    _load_pipeline = 0
 
     def set_forward_stream(self, stream: Any) -> None:
         if stream is None:
             return
         if self.STAGES_ON_FORWARD_STREAM:
+            if (
+                self._load_pipeline == 2
+                and self._forward_stream is not None
+                and stream != self._forward_stream
+            ):
+                raise RuntimeError(
+                    "ATOM_STORE_LOAD_PIPELINE=2 needs one forward stream: a load "
+                    "reported at enqueue is ordered before its readers by that stream"
+                )
             self._forward_stream = stream
         previous = self._model_stream
         if not self._defer_unpack or previous is None or stream == previous:
@@ -718,6 +750,15 @@ class KVStoreOffloadConnector(DenseOffloadConnector):
         # saves into padded slots still stage. The fused kernel exists only on
         # the GPU.
         self._in_place = self._codec.has_fused_chunk_major_staging
+        if self._load_pipeline and self._queued_unpack_limit(pool) == 0:
+            logger.warning(
+                "%s: ATOM_STORE_LOAD_PIPELINE=%d with %d load threads: a "
+                "thread's share of the load region holds one window, so its "
+                "windows still wait for each other's unpack",
+                self.LABEL,
+                self._load_pipeline,
+                self.load_workers,
+            )
         self._next_stats_log_at = time.monotonic() + _STATS_LOG_INTERVAL_S
         logger.info(
             "%s worker rank=%d world=%d: namespace=%s %s "
@@ -1184,14 +1225,19 @@ class KVStoreOffloadConnector(DenseOffloadConnector):
         )
         failure = detail = None
         windows_run = loaded_chunks = in_place_windows = 0
-        get_ms = unpack_ms = 0.0
+        get_ms = unpack_ms = settle_ms = 0.0
         for window in windows:
             # Checked before every get: a save thread may give up a put
             # while this load runs, and the store may be marked meanwhile.
-            refusal = self._load_refusal(client)
-            if refusal is not None:
-                failure, detail = "store_distrusted", refusal
-                break
+            # Pipelined, before the first get only: the look after the last
+            # get still fails a load such a mark could reach; a look before
+            # every get only stopped it sooner.
+            if not self._load_pipeline or window.start == first:
+                refusal = self._load_refusal(client)
+                if refusal is not None:
+                    failure, detail = "store_distrusted", refusal
+                    break
+            settle_ms += self._settle_unpacks(pool, self._queued_unpack_limit(pool))
             try:
                 if self._defer_unpack:
                     # Never parked on the pool while deferred windows hold
@@ -1232,6 +1278,8 @@ class KVStoreOffloadConnector(DenseOffloadConnector):
                     chunk_stride_bytes = pool.slot_stride
             t_unpack0 = time.perf_counter()
             deferred = False
+            # `ATOM_STORE_LOAD_PIPELINE`: the queued unpack's (event, owner).
+            ticket = None
             try:
                 if (
                     run is not None
@@ -1260,12 +1308,13 @@ class KVStoreOffloadConnector(DenseOffloadConnector):
                             self._window_blocks(window, req.block_ids)
                         )
                     if run is not None:
-                        self._copy_in_place(
+                        ticket = self._copy_in_place(
                             run,
                             window,
                             req.block_ids,
                             pack=False,
                             chunk_stride_bytes=chunk_stride_bytes,
+                            fence=not self._load_pipeline,
                         )
                         in_place_windows += 1
                     else:
@@ -1278,14 +1327,29 @@ class KVStoreOffloadConnector(DenseOffloadConnector):
                             block_ids=req.block_ids,
                         )
             except BaseException:
+                self._settle_unpacks(pool, 0)
                 self._release_once_device_idle(pool, slots)
                 raise
             unpack_ms += (time.perf_counter() - t_unpack0) * 1000
-            # Both fenced paths synchronized before returning: the slots are
-            # idle. A deferred window's slots wait for its event instead.
-            if not deferred:
+            if deferred:
+                # A deferred window's slots wait for its event
+                # (`_reap_deferred`).
+                pass
+            elif ticket is None:
+                # Both fenced paths synchronized before returning: the slots
+                # are idle.
                 pool.release(slots)
+            else:
+                # Queued on the forward's stream; the slots return once it ran.
+                self._pending_unpacks().append((slots, *ticket))
             loaded_chunks += len(window)
+        if self._load_pipeline == 1 or failure is not None:
+            # Reported once the device ran every unpack. With 2 the load is
+            # reported at enqueue: every reader of its blocks (the request's
+            # prefill, a save, the P/D gather behind its ready event) is
+            # ordered after the unpacks on the forward's stream, and only
+            # the slots wait, until the next load or `close` settles them.
+            settle_ms += self._settle_unpacks(pool, 0)
         if failure is None:
             # And once after the last get: a mark placed while a get ran is
             # one the look before it missed, and that get may have read what
@@ -1310,7 +1374,7 @@ class KVStoreOffloadConnector(DenseOffloadConnector):
                 "[OFFLOAD-LOAD-PROF] rank=%s req=%s hbm=%d lmc=%d retrieved=%d "
                 "status=%s chunks=%d windows=%d in_place_windows=%d total_bytes=%d "
                 "get_ms=%.2f unpack_ms=%.2f retrieve_ms=%.2f total_ms=%.2f "
-                "effective_gbps=%.2f",
+                "effective_gbps=%.2f settle_ms=%.2f",
                 self._rank,
                 req.req_id,
                 hbm,
@@ -1326,6 +1390,7 @@ class KVStoreOffloadConnector(DenseOffloadConnector):
                 retrieve_ms,
                 (time.perf_counter() - t_total0) * 1000,
                 total_bytes / retrieve_ms / 1e6 if retrieve_ms > 0 else 0.0,
+                settle_ms,
             )
         if self._profile_enabled() or self._defer_unpack:
             self._unpack_stats.maybe_log(
@@ -1369,12 +1434,16 @@ class KVStoreOffloadConnector(DenseOffloadConnector):
         pack: bool,
         producer_event: Any = None,
         chunk_stride_bytes: int | None = None,
-    ) -> None:
+        fence: bool = True,
+    ) -> Any:
         """Pack ``window``'s KV blocks into ``run``, or unpack it into them.
         With ``chunk_stride_bytes``, ``run`` holds padded Store slots and is
         unpacked in place; each slot's padding is skipped, not read.
 
-        Returns once the copy is done. A pack is ordered after
+        Returns once the copy is done (None). Without ``fence`` it returns as
+        soon as the copy is queued, with ``(event, owner)``: the event marks
+        its end on the stream, and ``owner`` (the uploaded block ids) must be
+        kept until the event has completed. A pack is ordered after
         ``producer_event`` like the staged pack, so the kernels that produced
         the KV finish first.
         """
@@ -1408,7 +1477,9 @@ class KVStoreOffloadConnector(DenseOffloadConnector):
         timing = None
         if stats is not None:
             t1 = time.perf_counter()
-            if _timeable(stream) and stats.want_gpu_timing():
+            # Fenced copies only: reading the timing waits for the kernel,
+            # which `ATOM_STORE_LOAD_PIPELINE` must not.
+            if fence and _timeable(stream) and stats.want_gpu_timing():
                 timing = (
                     torch.cuda.Event(enable_timing=True),
                     torch.cuda.Event(enable_timing=True),
@@ -1434,7 +1505,11 @@ class KVStoreOffloadConnector(DenseOffloadConnector):
         if timing is not None:
             timing[1].record(stream)
         t2 = time.perf_counter() if stats is not None else 0.0
-        atom_lmcache_staging.fence_submitted_work(stream)
+        ticket = None
+        if fence:
+            atom_lmcache_staging.fence_submitted_work(stream)
+        else:
+            ticket = self._record_done(stream), owner
         if stats is not None:
             t3 = time.perf_counter()
             stats.note(
@@ -1447,6 +1522,60 @@ class KVStoreOffloadConnector(DenseOffloadConnector):
             if timing is not None:
                 timing[1].synchronize()
                 stats.note_gpu(timing[0].elapsed_time(timing[1]))
+        return ticket
+
+    @staticmethod
+    def _record_done(stream: Any) -> Any:
+        """An event at the current end of ``stream``."""
+        done = torch.cuda.Event(blocking=False)
+        done.record(stream)
+        return done
+
+    def _queued_unpack_limit(self, pool: TransferSlotPool) -> int:
+        """Unpacks one load thread may leave queued while it gets its next
+        window: the windows of its share of the load region's usable slots,
+        less the one it acquires. The threads then never wait on slots they
+        hold themselves or on each other's; 0 when not pipelined."""
+        if not self._load_pipeline:
+            return 0
+        window = pool.window("load", self.load_workers)
+        share = pool.usable("load") // self.load_workers
+        return max(0, share // window - 1)
+
+    def _pending_unpacks(self) -> deque:
+        """This load thread's queued unpacks: ``(slots, event, owner)``, oldest first."""
+        pending = getattr(self._in_place_tls, "pending", None)
+        if pending is None:
+            pending = self._in_place_tls.pending = deque()
+            with self._stats_lock:
+                self._all_pending_unpacks.append(pending)
+        return pending
+
+    def _settle_unpacks(
+        self, pool: TransferSlotPool, keep: int, pending: deque | None = None
+    ) -> float:
+        """Return the slots of every queued unpack the device has run, and wait
+        for the oldest ones until at most ``keep`` are left. Milliseconds waited.
+
+        An event that cannot be waited on leaves its slots quarantined.
+        """
+        pending = self._pending_unpacks() if pending is None else pending
+        waited = 0.0
+        while pending:
+            slots, done, _owner = pending[0]
+            if len(pending) <= keep and not done.query():
+                break
+            t0 = time.perf_counter()
+            try:
+                done.synchronize()
+            except Exception:  # the slots stay out of use
+                logger.exception("%s: a queued unpack did not fence", self.LABEL)
+                pool.quarantine(slots, reason="a queued unpack did not fence")
+            else:
+                pool.release(slots)
+            waited += (time.perf_counter() - t0) * 1000
+            pending.popleft()
+        return waited
 
     # -- the deferred unpack (`ATOM_STORE_DEFER_UNPACK`) ----------------------
     def _unpack_deferred(
