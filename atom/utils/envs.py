@@ -1781,6 +1781,9 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # takes: a request parked for its load holds its slot until it prefills,
     # so without a reserve parked loads can take every slot and leave the
     # head of `waiting` nothing to admit into (`can_allocate` -1). 0: no reserve.
+    # Experimental: Store packs/unpacks on side streams instead of the
+    # forward's stream (`KVStoreOffloadConnector.STAGES_ON_FORWARD_STREAM`).
+    "ATOM_STORE_SIDE_STREAM_COPY": lambda: _flag_env("ATOM_STORE_SIDE_STREAM_COPY"),
     "ATOM_OFFLOAD_EARLY_LOAD_STATE_RESERVE": lambda: int(
         os.getenv("ATOM_OFFLOAD_EARLY_LOAD_STATE_RESERVE", "0")
     ),

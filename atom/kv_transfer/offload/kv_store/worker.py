@@ -54,6 +54,7 @@ answers (``_put_chunks`` / ``_settle_put``, ``_get_chunks`` /
 from __future__ import annotations
 
 import logging
+import os
 import threading
 import time
 from collections import Counter
@@ -198,7 +199,11 @@ class KVStoreOffloadConnector(DenseOffloadConnector):
     # needs every CU co-resident (a persistent kernel) can then wait for CUs
     # those kernels hold while they wait for it: the engine hangs. A backend
     # turns this off only where it has shown not to.
-    STAGES_ON_FORWARD_STREAM = True
+    # `ATOM_STORE_SIDE_STREAM_COPY=1` (experimental, defer-chain DFss): stage
+    # on per-thread side streams, so a load's unpack does not queue behind
+    # the forwards already on the forward's stream (always one in flight on
+    # a deferred-output producer). The hang risk above stands.
+    STAGES_ON_FORWARD_STREAM = os.environ.get("ATOM_STORE_SIDE_STREAM_COPY", "0") != "1"
 
     def __init__(self, config: Any) -> None:
         super().__init__(config)
