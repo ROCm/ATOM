@@ -109,10 +109,11 @@ async fn get_vllm_dp_size(url: &str, api_key: Option<&str>) -> Result<usize, Str
     let body = get_text(&HTTP_CLIENT, &endpoint, api_key)
         .await
         .ok_or_else(|| format!("Failed to read {}", endpoint))?;
-    let metrics = PrometheusText::parse(&body)
-        .ok_or_else(|| format!("{} is not Prometheus text", endpoint))?;
+    let gauge = "vllm:engine_sleep_state";
+    let metrics = PrometheusText::parse(&body, &[gauge])
+        .map_err(|reason| format!("Cannot parse {} at {}: {}", gauge, endpoint, reason))?;
     let mut engines: Vec<String> = metrics
-        .samples("vllm:engine_sleep_state")
+        .samples(gauge)
         .filter_map(|(labels, _)| labels.get("engine").map(str::to_string))
         .collect();
     engines.sort_unstable();
@@ -123,8 +124,8 @@ async fn get_vllm_dp_size(url: &str, api_key: Option<&str>) -> Result<usize, Str
         Ok(dp_size)
     } else {
         Err(format!(
-            "vllm:engine_sleep_state engines {:?} at {} are not 0..n",
-            engines, endpoint
+            "{} engines {:?} at {} are not 0..n",
+            gauge, engines, endpoint
         ))
     }
 }
