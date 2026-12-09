@@ -338,9 +338,10 @@ def _loaded_rocr():
         return None
 
 
-def _this_gpu_agent(hsa):
-    """ROCr's agent of this process's GPU, or None."""
-    props = torch.cuda.get_device_properties(torch.cuda.current_device())
+def _gpu_agent(hsa, device: int):
+    """ROCr's agent of CUDA device `device` (found by its PCI address), or
+    None."""
+    props = torch.cuda.get_device_properties(device)
     return _hsa_gpu_agent(
         hsa, props.pci_domain_id, props.pci_bus_id, props.pci_device_id
     )
@@ -352,10 +353,7 @@ def _device_lock_for(device: int):
     if hsa is None:
         logger.info("engram: no ROCr loaded; registering through HIP")
         return None
-    props = torch.cuda.get_device_properties(device)
-    agent = _hsa_gpu_agent(
-        hsa, props.pci_domain_id, props.pci_bus_id, props.pci_device_id
-    )
+    agent = _gpu_agent(hsa, device)
     if agent is None:
         logger.info(
             "engram: no ROCr agent for device %d; registering through HIP", device
@@ -699,13 +697,19 @@ def pin_rows(
     sources: list[torch.Tensor],
     share: "NodeShare | None" = None,
 ) -> tuple[torch.Tensor, ...] | None:
-    """`sources` (contiguous row ranges) copied into page-locked tensors of
-    the same dtype and shape, owning their memory; all-or-nothing. Each is
-    one HIP allocation, so one device range (`shard_device_address`).
+    """`sources` (contiguous row ranges) copied into tensors of the same
+    dtype and shape that the GPU reads in place, owning their memory;
+    all-or-nothing. Each is within one device range (`shard_device_address`).
+
+    Without `share`: each is page-locked host memory, one HIP allocation.
 
     `share`: these are whole tables every rank of `share` holds alike (DP
-    attention), one copy of them on the node (`_shared_copy`); any failure
-    there raises `SharedTablesError` on every rank of `share`.
+    attention), one copy of them on the node (`_shared_copy`). Shared through
+    ROCr IPC, the node's first rank gets views into the one buffer it fills
+    and the node's other ranks device tensors over the buffer they attach;
+    where it cannot be shared, every rank gets views into the node's memfd
+    segments, page-locked as one range, and a failure there raises
+    `SharedTablesError` on every rank of `share`.
 
     Otherwise None, with everything taken released, on any failure -- no HIP
     runtime to allocate with, no memory, no thread to copy on -- so the group
@@ -976,7 +980,7 @@ def _ipc_attach(handle: bytes, nbytes: int) -> int | None:
     """The device address, for this process's GPU alone, of the block
     another rank exported (`_ipc_export`); None if refused."""
     hsa = _loaded_rocr()
-    agent = None if hsa is None else _this_gpu_agent(hsa)
+    agent = None if hsa is None else _gpu_agent(hsa, torch.cuda.current_device())
     if agent is None:
         return None
     attach = hsa.hsa_amd_ipc_memory_attach
