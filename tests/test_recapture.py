@@ -436,6 +436,7 @@ def _runner(
     ``world`` it is the only rank: nobody to vote with."""
     monkeypatch.setattr(torch.cuda, "synchronize", lambda *a, **k: None)
     monkeypatch.setattr(torch.cuda, "empty_cache", lambda: None)
+    monkeypatch.setattr(model_runner, "reset_forward_context", lambda: None)
     group = None if world is None else world.group
     monkeypatch.setattr(
         model_runner,
@@ -452,6 +453,9 @@ def _runner(
         capture_failure=None,
         capture_group=None,
         req_graph=_Buckets(1, 2),
+        # what a failed capture is cleaned up with
+        capture_sizes=[1],
+        attn_metadata_builder=SimpleNamespace(reset_cache_after_capture=lambda: None),
         fail=fail,
         not_ready=not_ready,
         captures=0,
@@ -481,9 +485,9 @@ def _runner(
 
     runner._check_can_recapture = check
     runner.capture_cudagraph = capture
-    runner._capture_vote_or_raise = types.MethodType(
-        model_runner.ModelRunner._capture_vote_or_raise, runner
-    )
+    for name in ("capture_vote", "capture_failure_told"):
+        method = getattr(model_runner.ModelRunner, name)
+        setattr(runner, name, types.MethodType(method, runner))
     return runner
 
 
@@ -666,36 +670,48 @@ def test_a_rank_that_cannot_drop_its_graphs_says_so_before_the_capture(
     assert runner.captures == 0, "no capture (its `warmup_exchange` first) ran"
 
 
-def test_a_votes_verdict_is_not_voted_again(model_runner, monkeypatch):
-    # This rank's failure, kept for the vote: the vote raises it, and it is not told twice.
-    world = _World()
-    runner = _runner(model_runner, monkeypatch, world=world)
-
-    def fails_then_votes():
-        runner.capture_failure = KeyError("later")
-        runner._capture_vote_or_raise()
-
-    runner.capture_cudagraph = fails_then_votes
-
-    report = model_runner.ModelRunner.recapture_graphs(runner)
-
-    assert report["status"] == "failed" and "later" in report["error"]
-    assert world.agree == [True, True, False]
-
-    # A peer's failure: this rank raises at the same vote, and votes no more.
+def test_a_peers_failure_raises_at_the_same_vote_and_is_not_told_again(
+    model_runner, monkeypatch
+):
     world = _World()
     runner = _runner(model_runner, monkeypatch, world=world)
 
     def a_peer_failed():
         world.peers_ok = False
-        runner._capture_vote_or_raise()
+        runner.capture_vote()
 
     runner.capture_cudagraph = a_peer_failed
 
     report = model_runner.ModelRunner.recapture_graphs(runner)
 
     assert report["status"] == "failed" and "a peer rank failed" in report["error"]
-    assert world.agree == [True, True, True]
+    assert world.agree == [True, True, True], "yes at each vote, and none after it"
+
+
+def test_a_failed_capture_leaves_the_runner_as_a_capture_that_ended_would(
+    model_runner, monkeypatch
+):
+    # Every rank left the capture at the same vote: what the capture does on its way
+    # out, it did not do.
+    log = []
+    runner = _runner(model_runner, monkeypatch, fail=RuntimeError("capture faulted"))
+    runner.capture_sizes = [4, 2, 1]  # a capture sorts them largest first
+    runner.sp_mega_moe = SimpleNamespace(
+        after_warmup=lambda stage: log.append("after_warmup")
+    )
+    runner.attn_metadata_builder = SimpleNamespace(
+        reset_cache_after_capture=lambda: log.append("reset_cache")
+    )
+    monkeypatch.setattr(
+        model_runner, "reset_forward_context", lambda: log.append("reset_context")
+    )
+
+    report = model_runner.ModelRunner.recapture_graphs(runner)
+
+    assert report["status"] == "failed" and runner.graphs_failed
+    # The ranks' collective first, then this rank's own.
+    assert log == ["after_warmup", "reset_context", "reset_cache"]
+    assert runner.capture_sizes == [1, 2, 4] and runner.req_graph is None
 
 
 def _aiter_parallel_state(monkeypatch, log, *, release=True):
@@ -770,26 +786,37 @@ def test_an_aiter_without_release_graph_buffers_keeps_what_it_always_did(
     assert report["ca_recoverable"] is False, "a mismatch there stays blocked"
 
 
-def test_a_rank_keeps_its_exception_for_the_vote_only_while_a_recapture_votes(
-    model_runner,
+def test_a_failure_is_told_before_it_leaves_the_block_and_only_in_a_recapture(
+    model_runner, monkeypatch
 ):
-    runner = SimpleNamespace(capture_group=object(), capture_failure=None)
-    note = model_runner.ModelRunner.note_capture_failure
-    boom = RuntimeError("boom")
+    told = model_runner.ModelRunner.capture_failure_told
 
-    try:
-        raise boom
-    except RuntimeError as exc:
-        note(runner, exc)
-    assert runner.capture_failure is boom, "kept, to be told at the next vote"
+    def no_vote(*a, **k):
+        raise AssertionError("the boot capture runs no collective")
 
-    runner.capture_group = None  # the boot capture
-    with pytest.raises(RuntimeError, match="boom") as raised:
+    monkeypatch.setattr(model_runner, "group_agree", no_vote)
+    boot = SimpleNamespace(capture_group=None, capture_failure=None)
+    with pytest.raises(KeyError, match="x"), told(boot):
+        raise KeyError("x")
+    assert boot.capture_failure is None, "it propagates as it always did"
+
+    world = _World()
+    monkeypatch.setattr(model_runner, "group_agree", world.group_agree)
+    runner = SimpleNamespace(capture_group=world.group, capture_failure=None)
+    left = []
+    with pytest.raises(KeyError, match="x"):
         try:
-            raise boom
-        except RuntimeError as exc:
-            note(runner, exc)
-    assert raised.value is boom, "the exception propagates as it always did"
+            with told(runner):
+                raise KeyError("x")
+        finally:
+            left.append(list(world.agree))
+    assert left == [[False]], "its no is cast before the block is left"
+    assert isinstance(runner.capture_failure, KeyError)
+
+    # Through two blocks (the capture's, then `recapture_graphs`'): told once.
+    with pytest.raises(KeyError, match="y"), told(runner), told(runner):
+        raise KeyError("y")
+    assert world.agree == [False, False]
 
 
 def _prefill_runner(model_runner, monkeypatch, *, group, fail_build=None, agree=None):
@@ -817,8 +844,8 @@ def _prefill_runner(model_runner, monkeypatch, *, group, fail_build=None, agree=
 
     runner._build_capture = build
     runner._run_capture_prefill = lambda a, c, mode: runner.ran.append(mode)
-    runner.note_capture_failure = types.MethodType(
-        model_runner.ModelRunner.note_capture_failure, runner
+    runner.capture_vote = types.MethodType(
+        model_runner.ModelRunner.capture_vote, runner
     )
     return runner
 
@@ -836,16 +863,34 @@ def test_the_boot_capture_votes_nowhere_and_raises_what_it_always_raised(
 
     with pytest.raises(KeyError, match="x"):
         model_runner.ModelRunner._record_prefill_req_graphs(runner)
-    assert runner.ran == [] and runner.capture_failure is None
+    assert runner.ran == []
 
     runner = _prefill_runner(model_runner, monkeypatch, group=None, agree=no_vote)
     model_runner.ModelRunner._record_prefill_req_graphs(runner)
     assert runner.ran == [None, "record_req"], "the same steps, in the same order"
 
 
-def test_a_recapture_stops_every_rank_at_the_vote_before_a_warmup(
+def test_a_recapture_votes_before_every_pass_that_runs_collectives(
     model_runner, monkeypatch
 ):
+    world = _World()
+    runner = _prefill_runner(
+        model_runner, monkeypatch, group=world.group, agree=world.group_agree
+    )
+
+    model_runner.ModelRunner._record_prefill_req_graphs(runner)
+
+    assert runner.ran == [None, "record_req"] and world.agree == [True, True]
+
+    world = _World(peers_ok=False)  # a peer failed: every rank stops at this vote
+    runner = _prefill_runner(
+        model_runner, monkeypatch, group=world.group, agree=world.group_agree
+    )
+    with pytest.raises(RuntimeError, match="a peer rank failed"):
+        model_runner.ModelRunner._record_prefill_req_graphs(runner)
+    assert runner.ran == [], "no pass ran" and world.agree == [True]
+
+    # A step that cannot be built raises before the vote (the capture's block tells it).
     world = _World()
     runner = _prefill_runner(
         model_runner,
@@ -854,133 +899,55 @@ def test_a_recapture_stops_every_rank_at_the_vote_before_a_warmup(
         agree=world.group_agree,
         fail_build=KeyError("x"),
     )
+    with pytest.raises(KeyError, match="x"):
+        model_runner.ModelRunner._record_prefill_req_graphs(runner)
+    assert runner.ran == [] and world.agree == []
 
-    model_runner.ModelRunner._record_prefill_req_graphs(runner)  # not raised
-
-    assert runner.ran == [] and isinstance(runner.capture_failure, KeyError)
-    assert world.agree == [False], "told to the others at the vote before the warmup"
-
-    world = _World(peers_ok=False)  # the failure is a peer's
-    runner = _prefill_runner(
-        model_runner, monkeypatch, group=world.group, agree=world.group_agree
-    )
-
-    model_runner.ModelRunner._record_prefill_req_graphs(runner)
-
-    assert runner.ran == [], "this rank stops with its peers, nothing run"
-    assert world.agree == [True] and runner.capture_failure is None
-
-
-def test_a_recapture_votes_before_the_record_pass_of_prefill_req_and_tr_graphs(
-    model_runner, monkeypatch
-):
-    # Failure in `_build_capture` on the second pass ("record_req") must vote before
-    # `_run_capture_prefill` so peers do not enter collectives alone, and must return
-    # instead of continuing to a second bucket.
+    # The token graphs: the same, a vote before each of a bucket's two passes.
     world = _World()
+    monkeypatch.setattr(
+        model_runner, "envs", SimpleNamespace(ATOM_TOKEN_GRAPH_SIZES=(64, 32))
+    )
     runner = _prefill_runner(
         model_runner, monkeypatch, group=world.group, agree=world.group_agree
     )
-    runner.attn_metadata_builder.prefill_req_graph_sizes = [4, 2]
-    calls = 0
+    runner.warmup_max_tokens = lambda: 128
+    runner.attn_metadata_builder.build_for_token_graph_capture = object()
 
-    def fail_on_record(builder, *args):
-        nonlocal calls
-        calls += 1
-        if calls == 2:
-            raise RuntimeError("build failed on record_req")
-        return None, SimpleNamespace(scheduled_tokens=3)
+    model_runner.ModelRunner._record_tr_graphs(runner)
 
-    runner._build_capture = fail_on_record
-    model_runner.ModelRunner._record_prefill_req_graphs(runner)
-
-    assert runner.ran == [None], "warmup ran, record_req did not, bucket 2 did not"
-    assert world.agree == [True, False]
-    assert isinstance(runner.capture_failure, RuntimeError)
-
-    # Same contract for `_record_tr_graphs` on mode == "record".
-    world_tr = _World()
-    monkeypatch.setattr(
-        model_runner,
-        "envs",
-        SimpleNamespace(ATOM_TOKEN_GRAPH_SIZES=(64, 32)),
-    )
-    tr_runner = _prefill_runner(
-        model_runner, monkeypatch, group=world_tr.group, agree=world_tr.group_agree
-    )
-    tr_runner.warmup_max_tokens = lambda: 128
-    tr_runner.attn_metadata_builder.build_for_token_graph_capture = object()
-    tr_calls = 0
-
-    def fail_tr_record(builder, *args):
-        nonlocal tr_calls
-        tr_calls += 1
-        if tr_calls == 2:
-            raise RuntimeError("build failed on record")
-        return None, SimpleNamespace(scheduled_tokens=64)
-
-    tr_runner._build_capture = fail_tr_record
-    model_runner.ModelRunner._record_tr_graphs(tr_runner)
-
-    assert tr_runner.ran == [None]
-    assert world_tr.agree == [True, False]
-    assert isinstance(tr_runner.capture_failure, RuntimeError)
+    assert runner.ran == [None, "record"] * 2 and world.agree == [True] * 4
 
 
-def test_capture_cudagraph_clears_sp_mega_moe_warmup_before_raising_on_failure(
-    model_runner,
-):
-    """AST check: `sp_mega_moe.begin_warmup()` runs after the pre-capture vote and
-    `sp_mega_moe.after_warmup(...)` runs before the final verdict raise so a failed
-    recapture cannot leave `sp_mega_moe.warming = True` during degraded eager serving.
-    """
-    import ast
-    from pathlib import Path
-
-    src = (
-        Path(__file__).resolve().parents[1] / "atom/model_engine/model_runner.py"
-    ).read_text(encoding="utf-8")
-    tree = ast.parse(src)
-    cls = next(
-        n for n in tree.body if isinstance(n, ast.ClassDef) and n.name == "ModelRunner"
-    )
-    fn = next(
-        n
-        for n in cls.body
-        if isinstance(n, ast.FunctionDef) and n.name == "capture_cudagraph"
-    )
-    lines = {
-        ast.unparse(node): node.lineno
-        for node in ast.walk(fn)
-        if isinstance(node, ast.Call)
-    }
-    begin_line = lines["sp_mega_moe.begin_warmup()"]
-    after_line = lines["sp_mega_moe.after_warmup('CUDA-graph capture warmups')"]
-    votes = sorted(
-        node.lineno
-        for node in ast.walk(fn)
-        if isinstance(node, ast.Call)
-        and ast.unparse(node) == "self._capture_vote_or_raise()"
-    )
-    # The two votes that raise: before `graph_capture()`, and the final verdict.
-    pre_capture_vote, final_verdict = votes
-    assert pre_capture_vote < begin_line < after_line < final_verdict
-
-
-def _drafter(model_runner, group):
+def _drafter(model_runner, drafter, monkeypatch, group):
+    monkeypatch.setattr(torch.cuda, "synchronize", lambda *a, **k: None)
+    monkeypatch.setattr(drafter, "set_forward_context", lambda **kw: None)
+    monkeypatch.setattr(drafter, "get_forward_context", lambda: None)
     runner = SimpleNamespace(
-        rank=1, capture_sizes=[1], capture_group=group, capture_failure=None
+        rank=1,
+        capture_sizes=[1],
+        capture_group=group,
+        capture_failure=None,
+        running_tokens_per_dp_rank=SimpleNamespace(fill=lambda n: None),
+        forward_vars={"batch_info": SimpleNamespace(gpu=[0, 0, 0])},
     )
-    runner.note_capture_failure = types.MethodType(
-        model_runner.ModelRunner.note_capture_failure, runner
+    runner.capture_vote = types.MethodType(
+        model_runner.ModelRunner.capture_vote, runner
     )
     warmed = []
-    pass_ = SimpleNamespace(warmup=warmed.append)
-    return SimpleNamespace(runner=runner, draft_graphs=[pass_]), warmed
+    pass_ = SimpleNamespace(warmup=warmed.append, will_capture=False, name="d._p")
+    it = SimpleNamespace(
+        runner=runner,
+        draft_graphs=[pass_],
+        config=None,
+        draft_tokens_per_seq=1,
+        _publish_draft_shape=lambda *a, **k: None,
+    )
+    return it, warmed
 
 
-def _no_context(bs):
-    raise KeyError("no context")
+def _context(bs):
+    return None, SimpleNamespace()
 
 
 def test_the_draft_warmup_votes_only_during_a_recapture(model_runner, monkeypatch):
@@ -991,20 +958,23 @@ def test_the_draft_warmup_votes_only_during_a_recapture(model_runner, monkeypatc
     def no_vote(*a, **k):
         raise AssertionError("the boot capture runs no collective")
 
-    monkeypatch.setattr(drafter, "group_agree", no_vote)
-    boot, warmed = _drafter(model_runner, None)
-    with pytest.raises(KeyError, match="no context"):
-        drafter.Drafter._warmup_draft_graphs(boot, _no_context, None)
-    assert warmed == [] and boot.runner.capture_failure is None
+    monkeypatch.setattr(model_runner, "group_agree", no_vote)
+    boot, warmed = _drafter(model_runner, drafter, monkeypatch, None)
+    drafter.Drafter._warmup_draft_graphs(boot, _context, None)
+    assert warmed == [1]
 
     world = _World()
-    monkeypatch.setattr(drafter, "group_agree", world.group_agree)
-    recapture, warmed = _drafter(model_runner, world.group)
-    drafter.Drafter._warmup_draft_graphs(recapture, _no_context, None)  # not raised
-    assert warmed == [] and isinstance(recapture.runner.capture_failure, KeyError)
-    assert world.agree == [
-        False
-    ], "told to the others before the warmup runs collectives"
+    monkeypatch.setattr(model_runner, "group_agree", world.group_agree)
+    recapture, warmed = _drafter(model_runner, drafter, monkeypatch, world.group)
+    drafter.Drafter._warmup_draft_graphs(recapture, _context, None)
+    assert warmed == [1] and world.agree == [True], "before the pass's collectives"
+
+    world = _World(peers_ok=False)
+    monkeypatch.setattr(model_runner, "group_agree", world.group_agree)
+    recapture, warmed = _drafter(model_runner, drafter, monkeypatch, world.group)
+    with pytest.raises(RuntimeError, match="a peer rank failed"):
+        drafter.Drafter._warmup_draft_graphs(recapture, _context, None)
+    assert warmed == [], "a peer failed: no rank warms the pass"
 
 
 # -- the KV the held requests own -------------------------------------------------------
