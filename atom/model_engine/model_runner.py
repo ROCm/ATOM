@@ -4560,13 +4560,23 @@ class ModelRunner:
                 draft_token_ids=None,
             )
 
+        lm_head_output = self.run_lm_head(batch, hidden_states, all_greedy)
+        # rccl DP sync, again: the head runs after the forward, and under a
+        # DP-sharded head it holds this step's DP collectives (the hidden
+        # all-gather, the all_to_all). The next step's metadata gather runs on
+        # a communicator of its own, so only this event orders it behind them;
+        # left at the forward's, the two can be in flight on every rank at
+        # once, in either order on a GPU, and each waits on the other (12-09:
+        # all four DEP4 ranks timed out in the head's ALLTOALL_BASE and the
+        # next step's _ALLGATHER_BASE, both enqueued).
+        mark_dp_sync_point()
         fwd_output = self.postprocess(
             batch,
             temperatures,
             top_ks,
             top_ps,
             all_greedy,
-            self.run_lm_head(batch, hidden_states, all_greedy),
+            lm_head_output,
             hidden_states,
             needs_independent_noise=needs_independent_noise,
         )
