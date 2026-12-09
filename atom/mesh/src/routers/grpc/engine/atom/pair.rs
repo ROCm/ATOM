@@ -9,7 +9,7 @@ use std::sync::{Arc, RwLock};
 use std::task::{Context, Poll};
 use std::time::Duration;
 
-use futures::{Stream, StreamExt};
+use futures::{Future, Stream, StreamExt};
 use http::StatusCode;
 use serde_json::Value;
 use tracing::error;
@@ -165,9 +165,31 @@ impl AtomPairs {
             )?;
             return Ok(stream);
         }
-        let complete = run_prefill(calls, prefill, &prefill_client, prefill_request).await?;
-        // P has completed; D's stream must not keep P loaded.
-        drop(prefill_load);
+        // D's API process prepares the decode leg's structured output while P prefills:
+        // over the Session that is a round trip of its own, which the decode's submit
+        // would otherwise wait for after P's answer, on the way to the first token. P's
+        // answer decides when the pair goes on: a prefill that fails ends the pair at
+        // once, with its error, whatever the preparation is doing; one that completes
+        // waits for the preparation, as the decode's submit did before.
+        let (complete, prepared) = {
+            let prefilling = run_prefill(calls, prefill, &prefill_client, prefill_request);
+            let preparing = calls.prepare(&decode_client, &mut decode_request, true);
+            tokio::pin!(prefilling, preparing);
+            let mut prepared = None;
+            let complete = loop {
+                tokio::select! {
+                    complete = &mut prefilling => break complete?,
+                    done = &mut preparing, if prepared.is_none() => prepared = Some(done),
+                }
+            };
+            // P has completed; D's stream must not keep P loaded.
+            drop(prefill_load);
+            let prepared = match prepared {
+                Some(prepared) => prepared,
+                None => preparing.await,
+            };
+            (complete, prepared.map_err(decode_error)?)
+        };
         let kv = complete
             .kv_transfer_params_json
             .ok_or_else(|| bad_gateway("Prefill response missing kv_transfer_params".into()))?;
@@ -175,7 +197,9 @@ impl AtomPairs {
             .map_err(|e| bad_gateway(format!("Prefill kv_transfer_params parse error: {e}")))?;
         adapter.enrich_decode_kv(&mut kv, &ctx).map_err(internal)?;
         decode_request.kv_transfer_params_json = Some(kv.to_string());
-        open_decode(calls, decode, &decode_client, decode_request).await
+        let streamed = decode_request.stream;
+        let starting = calls.start_prepared(decode, &decode_client, decode_request, prepared);
+        open_stream(starting, streamed).await
     }
 }
 
@@ -262,15 +286,27 @@ async fn open_decode(
     request: GenerateRequest,
 ) -> Result<AtomStream, EngineError> {
     let streamed = request.stream;
-    let opened = match calls.start(decode, client, request).await {
+    open_stream(calls.start(decode, client, request), streamed).await
+}
+
+/// D's stream from `starting`, its call's start.
+async fn open_stream(
+    starting: impl Future<Output = Result<super::Responses, EngineError>>,
+    streamed: bool,
+) -> Result<AtomStream, EngineError> {
+    let opened = match starting.await {
         Ok(responses) => AtomStream::start(responses, streamed).await,
         Err(e) => Err(e),
     };
-    opened.map_err(|e| match e {
+    opened.map_err(decode_error)
+}
+
+fn decode_error(e: EngineError) -> EngineError {
+    match e {
         EngineError::Transport(s) => bad_gateway(format!("Decode server error: {s}")),
         EngineError::DecodeIncomplete => bad_gateway("Decode stream ended unanswered".into()),
         e => e,
-    })
+    }
 }
 
 fn no_client(worker: &Arc<dyn Worker>) -> EngineError {

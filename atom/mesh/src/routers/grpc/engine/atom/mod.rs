@@ -49,50 +49,99 @@ impl AtomCalls {
         &self,
         worker: &Arc<dyn Worker>,
         client: &AtomClient,
-        request: GenerateRequest,
+        mut request: GenerateRequest,
     ) -> Result<Responses, EngineError> {
-        // The Session serves one sequence a request; Generate serves `n` above 1.
+        let prepared = self.prepare(client, &mut request, false).await?;
+        self.start_prepared(worker, client, request, prepared).await
+    }
+
+    /// The Sessions `request` goes over, or None when it goes as a Generate call: the
+    /// Session serves one sequence a request; Generate serves `n` above 1.
+    fn sessions_for(&self, request: &GenerateRequest) -> Option<&Arc<AtomSessions>> {
         let siblings = request
             .sampling
             .as_ref()
             .and_then(|s| s.n)
             .is_some_and(|n| n > 1);
         match self {
-            Self::Generate => {
-                let call = client.generate(request).await;
-                Ok(Box::pin(call.map_err(EngineError::Transport)?))
-            }
-            Self::Session(_) if siblings => {
-                let call = client.generate(request).await;
-                Ok(Box::pin(call.map_err(EngineError::Transport)?))
-            }
-            Self::Session(sessions) => {
-                let (request, sampling) = prepare_structured_output(client, request).await?;
+            Self::Session(sessions) if !siblings => Some(sessions),
+            _ => None,
+        }
+    }
+
+    /// What `start_prepared` sends `request` with. Over the Session that is its
+    /// engine_v1 sampling, for which ATOM's API process is asked once when the request
+    /// has a StructuredOutput (taken from it here). A Generate call carries its
+    /// StructuredOutput itself: None, and the request is left as it is.
+    /// `awaits_handoff`: a decode leg prepared before its prefill has answered, whose
+    /// kv_transfer_params are still to come; ATOM prepares it as the P/D leg it is.
+    pub(crate) async fn prepare(
+        &self,
+        client: &AtomClient,
+        request: &mut GenerateRequest,
+        awaits_handoff: bool,
+    ) -> Result<Option<SamplingParams>, EngineError> {
+        if self.sessions_for(request).is_none() {
+            return Ok(None);
+        }
+        prepare_structured_output(client, request, awaits_handoff)
+            .await
+            .map(Some)
+    }
+
+    /// `start`, with what `prepare` returned for `request`.
+    pub(crate) async fn start_prepared(
+        &self,
+        worker: &Arc<dyn Worker>,
+        client: &AtomClient,
+        request: GenerateRequest,
+        prepared: Option<SamplingParams>,
+    ) -> Result<Responses, EngineError> {
+        match (self.sessions_for(&request), prepared) {
+            (Some(sessions), Some(sampling)) => {
                 let stream = request.stream;
                 let (spec, prompt) = request::request_spec(request, sampling)?;
                 let submitted = sessions.submit(worker, spec, prompt, stream).await?;
                 Ok(Box::pin(submitted))
             }
+            // Not prepared: the request still carries its StructuredOutput, which a
+            // Generate call sends as it is.
+            _ => {
+                let call = client.generate(request).await;
+                Ok(Box::pin(call.map_err(EngineError::Transport)?))
+            }
         }
     }
 }
 
-/// `request`, its StructuredOutput taken, and the engine_v1 sampling the Session sends
-/// for it: its own fields and those ATOM's PrepareStructuredOutput derives from that
+/// The kv_transfer_params a decode leg is prepared with before its prefill has answered.
+/// ATOM derives the structured fields from whether the request is a P/D leg, which this
+/// says; the checks it makes on the params' content (a chunked receive's topology,
+/// cache_seed, mrope_position_delta) find nothing here and run on the real params when
+/// the Session admits the submit.
+const HANDOFF_TO_COME: &str = r#"{"do_remote_prefill":true,"do_remote_decode":false}"#;
+
+/// The engine_v1 sampling the Session sends for `request`, whose StructuredOutput this
+/// takes: its own fields and those ATOM's PrepareStructuredOutput derives from that
 /// StructuredOutput, when it has one.
 async fn prepare_structured_output(
     client: &AtomClient,
-    mut request: GenerateRequest,
-) -> Result<(GenerateRequest, SamplingParams), EngineError> {
+    request: &mut GenerateRequest,
+    awaits_handoff: bool,
+) -> Result<SamplingParams, EngineError> {
     let mut sampling = request::engine_sampling(request.sampling.as_ref());
     let Some(structured_output) = request.structured_output.take() else {
-        return Ok((request, sampling));
+        return Ok(sampling);
+    };
+    let kv_transfer_params_json = match &request.kv_transfer_params_json {
+        None if awaits_handoff => Some(HANDOFF_TO_COME.to_string()),
+        kv => kv.clone(),
     };
     let asked = PrepareStructuredOutputRequest {
         structured_output: Some(structured_output),
         sampling: Some(sampling.clone()),
         stop_token_sequences: request.stop_token_sequences.clone(),
-        kv_transfer_params_json: request.kv_transfer_params_json.clone(),
+        kv_transfer_params_json,
     };
     let answer = client.prepare_structured_output(asked).await;
     let derived = match answer.map_err(EngineError::Transport)?.response {
@@ -109,7 +158,7 @@ async fn prepare_structured_output(
     sampling.json_schema = derived.json_schema;
     sampling.structured_tool_format = derived.structured_tool_format;
     sampling.structured_reasoning_end = derived.structured_reasoning_end;
-    Ok((request, sampling))
+    Ok(sampling)
 }
 
 /// Why GetServerInfo gave no answer.
