@@ -34,6 +34,8 @@ from typing import Any
 
 import zmq
 
+from atom.utils import tracepoints
+
 logger = logging.getLogger("atom")
 
 
@@ -55,6 +57,8 @@ class PPStageTransport:
             PULL socket; each sender connects a PUSH socket. Empty = disabled.
         ctx: optional shared zmq.Context (one is created if omitted).
     """
+
+    _trace_seq = 0  # head: the last `ScheduledBatch.trace_seq` stamped
 
     def __init__(
         self,
@@ -109,9 +113,15 @@ class PPStageTransport:
     # ---- head side ----------------------------------------------------------
     def send_metadata(self, batch: Any) -> None:
         """Head: broadcast the scheduled batch to every downstream stage."""
+        traced = tracepoints.ON and batch.req_ids
+        if traced:
+            self._trace_seq += 1
+            batch.trace_seq = self._trace_seq
         payload = pickle.dumps(batch)
         for sock in self._meta_send:
             sock.send(payload, copy=False)
+        if traced:
+            tracepoints.note(tracepoints.PP_BATCH, batch.trace_seq, len(batch.req_ids))
 
     def recv_completion(self, timeout_ms: int | None = None) -> Any:
         """Head: block for the last stage's ``(req_ids, output)`` completion.
@@ -143,7 +153,10 @@ class PPStageTransport:
         """Downstream: block for the head's scheduled batch."""
         if timeout_ms is not None and not self._meta_recv.poll(timeout_ms):
             return None
-        return pickle.loads(self._meta_recv.recv())
+        batch = pickle.loads(self._meta_recv.recv())
+        if tracepoints.ON and batch.req_ids:
+            tracepoints.note(tracepoints.PP_STAGE_RECV, batch.trace_seq, self.pp_rank)
+        return batch
 
     def send_kv_status(self, output: Any) -> None:
         """Downstream: send KV offload completion status to the head."""
