@@ -2491,6 +2491,43 @@ def test_merge_pages_appends_a_draft_and_takes_the_gcd_replication():
     assert target.tp_replication_factor == 1
 
 
+def test_merge_pages_on_a_pp_stage_places_the_draft_after_the_peers_targets():
+    """A PP stage's target regions carry their places in a whole-model peer.
+    A draft with a pool of its own is whole on its stage, and the peer lists its
+    regions after its own target's, so the merged regions land there; unplaced,
+    the two lists would differ in length and the connector would refuse them."""
+
+    def pages(*roles):
+        return [
+            page_region(torch.zeros(2, 4, dtype=torch.uint8), semantic_role=r)
+            for r in roles
+        ]
+
+    stage = KVTransferTensors(pages=pages("t88", "t92"))
+    stage.block_region_consumer_indices = [21, 23]
+    stage.peer_block_region_count = 24
+    stage.merge_pages(KVTransferTensors(pages=pages("d0", "d1", "d2")))
+    assert stage.block_region_consumer_indices == [21, 23, 24, 25, 26]
+    assert [r.semantic_role for r in stage.block_regions] == [
+        "t88",
+        "t92",
+        "d0",
+        "d1",
+        "d2",
+    ]
+
+    # Without the peer's target count there is nowhere to place them.
+    unplaced = KVTransferTensors(pages=pages("t88"))
+    unplaced.block_region_consumer_indices = [21]
+    with pytest.raises(ValueError, match="peer_block_region_count"):
+        unplaced.merge_pages(KVTransferTensors(pages=pages("d0")))
+
+    # A PP=1 end names no places, and the merge only appends.
+    whole = KVTransferTensors(pages=pages("t0"))
+    whole.merge_pages(KVTransferTensors(pages=pages("d0")))
+    assert whole.block_region_consumer_indices is None
+
+
 # -- incremental token shipping (`token_shipping.py`) ------------------------
 
 

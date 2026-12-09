@@ -62,13 +62,37 @@ class DraftKvPoolSpec:
     `kv_scale` is the one per-tensor scale K and V are stored at, which
     `DraftKvBuilder` places at bind. Only 1.0 is accepted: the pool has no
     scale planes and nothing loads a scale into it.
+
+    `shuffled` stores the pool in the SHUFFLE order instead (`kv_views`, block
+    by block), the one gfx1250's 3D Gluon read takes. Only at DCP 1, where an
+    entry is one block. Both orders move the same bytes, so the order is in the
+    transfer regions' role (`transfer_role`): a P/D pair whose ends disagree
+    fails its first transfer, where MoRIIO pairs the two ends' regions, rather
+    than read each other's pages in the wrong order.
     """
 
     kv_scale: float = 1.0
+    shuffled: bool = False
 
     def pool_kwargs(self, dcp: int) -> dict:
         """What `make_kv_pool` takes beyond the geometry."""
-        return {"blocks_per_entry": dcp, "flash_layout": True}
+        if self.shuffled and dcp != 1:
+            raise ValueError(
+                f"a SHUFFLE draft pool is block-granular, but at DCP {dcp} an "
+                f"entry spans {dcp} blocks, which only the FLASH order reads"
+            )
+        return {
+            "blocks_per_entry": dcp,
+            "flash_layout": not self.shuffled,
+            # stored at `kv_scale` in either order: no per-token planes
+            "per_tensor_scale": True,
+        }
+
+    @property
+    def transfer_role(self) -> str:
+        """The role prefix of the pool's P/D transfer regions, which a pair's
+        two ends compare region by region."""
+        return "draft.shuffle" if self.shuffled else "draft"
 
     def block_size(self, config) -> int:
         """The block the pool is built at, the scheduler's. The target's
@@ -133,12 +157,13 @@ def draft_kv_builder(model_runner, draft_hf, model):
     backend = get_attn_backend(family)
 
     if spec is None:
-        spec_kwargs, block_size, kv_scale = {}, None, None
+        spec_kwargs, block_size, kv_scale, role = {}, None, None, "draft"
     else:
         dcp = model_runner.config.decode_context_parallel_size
         spec_kwargs = spec.pool_kwargs(dcp)
         block_size = spec.block_size(model_runner.config)
         kv_scale = spec.kv_scale
+        role = spec.transfer_role
     make_pool = partial(
         backend.make_kv_pool,
         draft_hf,
@@ -153,7 +178,11 @@ def draft_kv_builder(model_runner, draft_hf, model):
     # say, and this runs from the proposer's `__init__` -- `build_drafter`
     # still running, `runner.drafter` not yet set, nothing to walk.
     return DraftKvBuilder(
-        model_runner, make_pool, block_size=block_size, kv_scale=kv_scale
+        model_runner,
+        make_pool,
+        block_size=block_size,
+        kv_scale=kv_scale,
+        transfer_role=role,
     )
 
 
@@ -177,7 +206,13 @@ class DraftKvBuilder(PoolRowsMixin):
     `kv_scale` is the per-tensor scale the draft's `kv_pool_spec` declares;
     None, for a draft that declares no spec, binds the pool's own fp8 scale
     planes instead.
+
+    `transfer_role` prefixes the roles of the pool's P/D transfer regions
+    (`DraftKvPoolSpec.transfer_role`).
     """
+
+    # A draft without a spec's; `__init__` takes the declared one.
+    _transfer_role = "draft"
 
     def __init__(
         self,
@@ -185,11 +220,13 @@ class DraftKvBuilder(PoolRowsMixin):
         make_pool,
         block_size: int | None = None,
         kv_scale: float | None = None,
+        transfer_role: str = "draft",
     ):
         self.model_runner = model_runner
         self._make_pool = make_pool
         self._block_size = block_size
         self._kv_scale = kv_scale
+        self._transfer_role = transfer_role
         # The declared scale, shared by every layer: a one-element fp32 tensor
         # because both `reshape_and_cache_flash` and `unified_attention` take
         # it as a device pointer. Built at the first bind, never in a forward.
@@ -352,7 +389,7 @@ class DraftKvBuilder(PoolRowsMixin):
             # own: its rows sit in the same block ids.
             pages=pool.transfer_pages(
                 "draft",
-                "draft",
+                self._transfer_role,
                 [m.layer_num for m in modules],
                 # Each binding declares the page it reads its cache in.
                 [

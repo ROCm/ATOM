@@ -587,15 +587,24 @@ def _k3_target_stub(hidden=16, n_layers=16, block_size=4, enabled=True):
 def _gqa_spec(target, layer_ids, hidden=16):
     """Resolve `KimiK3DSparkGQA`'s capture spec without building the draft.
 
-    Called unbound on purpose: the method reads nothing off `self` (its inputs
-    are the tap ids, the target's hidden size, and the target's layers), and
-    constructing the real draft would want a loaded checkpoint, a TP group and
-    a GPU.
+    A classmethod: its inputs are the tap ids, the target's hidden size, and
+    the target's layers, and a PP stage without the draft builds it from the
+    class too. Constructing the real draft would want a loaded checkpoint, a TP
+    group and a GPU.
     """
     mod = gpu_stack_import("atom.models.kimi_k3_dspark_gqa")
-    return mod.KimiK3DSparkGQA.target_aux_capture_spec(
-        None, layer_ids, hidden, target.layers
-    )
+    return mod.KimiK3DSparkGQA.target_aux_capture_spec(layer_ids, hidden, target.layers)
+
+
+def _pp_stage(target, start, end):
+    """``target`` as the PP stage that runs layers ``[start, end)``: every other
+    layer is a ``PPMissingLayer``, as `make_layers` builds it."""
+    missing = gpu_stack_import("atom.models.utils").PPMissingLayer
+    layers = [
+        layer if start <= i < end else missing()
+        for i, layer in enumerate(target.layers)
+    ]
+    return types.SimpleNamespace(layers=layers)
 
 
 def test_gqa_draft_owns_a_capture_spec_that_feeds_the_aggregate(monkeypatch):
@@ -681,6 +690,75 @@ def test_gqa_draft_aggregate_folds_the_score_weight_when_armed():
     res.process_weights_after_loading = lambda: setattr(res, "score_weight", folded)
     _gqa_spec(target, (6, 11), hidden=16)
     assert res.score_weight is folded
+
+
+def test_gqa_draft_spec_on_a_pp_stage_arms_only_its_own_taps(monkeypatch):
+    """Under PP each stage builds the contract from the class over its layers:
+    a tap another stage runs is skipped (it arrives relayed), and a resident one
+    still forms the aggregate from its successor on the same stage."""
+    torch = pytest.importorskip("torch")
+    hidden = 16
+    target = _k3_target_stub(hidden=hidden, n_layers=16)
+    # Stage [4, 9) runs tap 6 and its scorer 7; tap 11 belongs to a later stage.
+    stage = _pp_stage(target, 4, 9)
+    spec = _gqa_spec(stage, (6, 11), hidden=hidden)
+    assert spec.layer_ids == (6, 11)  # the relay's columns are unchanged
+
+    calls = _fake_attn_res_kernel(monkeypatch, [])
+    rows = 3
+    bank = torch.randn(rows, 6, hidden)
+    out = spec.extract(
+        (torch.randn(rows, hidden), torch.randn(rows, hidden), None, bank),
+        stage.layers[6],
+    )
+    assert len(calls) == 1 and out is calls[0]["result"]
+    assert (
+        calls[0]["score_weight"]
+        is target.layers[7].self_attention_attn_res.score_weight
+    )
+
+    # The last stage runs no tap: nothing to arm, nothing to validate.
+    assert _gqa_spec(_pp_stage(target, 12, 16), (6, 11), hidden=hidden).layer_ids == (
+        6,
+        11,
+    )
+
+
+def test_gqa_draft_spec_refuses_a_tap_whose_scorer_runs_on_another_stage():
+    """The mixture reads the next layer's attn-residual weights, so a stage
+    boundary between a tap and its successor cannot form the feature."""
+    pytest.importorskip("torch")
+    target = _k3_target_stub(n_layers=16)
+    with pytest.raises(NotImplementedError, match="scoring layer 7"):
+        _gqa_spec(_pp_stage(target, 4, 7), (6,))
+
+
+def test_draft_aux_capture_spec_builds_a_class_contract_under_pp():
+    """A drafterless PP stage resolves the draft's own contract from its class;
+    an instance-method contract cannot be built there and is refused, as before,
+    while a single stage still calls it through the draft."""
+    pytest.importorskip("torch")
+    drafter = gpu_stack_import("atom.spec_decode.drafter")
+    gqa = gpu_stack_import("atom.models.kimi_k3_dspark_gqa").KimiK3DSparkGQA
+    target = _k3_target_stub(hidden=16, n_layers=16)
+    default = drafter.AuxCaptureSpec((6, 11), 16, lambda out, block: None)
+
+    spec = drafter.draft_aux_capture_spec(default, gqa, _pp_stage(target, 4, 9), 8)
+    assert spec.layer_ids == (6, 11) and spec.extract is not default.extract
+
+    class InstanceContract:
+        def target_aux_capture_spec(self, layer_ids, hidden_size, _layers):
+            return drafter.AuxCaptureSpec(layer_ids, hidden_size, lambda o, b: o)
+
+    with pytest.raises(NotImplementedError, match="instance method"):
+        drafter.draft_aux_capture_spec(default, InstanceContract, target, 8)
+    one_stage = drafter.draft_aux_capture_spec(default, InstanceContract(), target, 1)
+    assert one_stage.layer_ids == (6, 11)
+
+    class NoContract:
+        pass
+
+    assert drafter.draft_aux_capture_spec(default, NoContract, target, 8) is default
 
 
 def test_gqa_draft_refuses_a_tap_that_cannot_form_the_aggregate():
@@ -925,6 +1003,21 @@ def _fold_mod():
     return gpu_stack_import("atom.model_ops.attentions.dspark_block_attn")
 
 
+def _skip_a_split_flash_read_on_gfx1250():
+    """The FLASH read does not run on gfx1250 (seen on MI455X, aiter
+    e5ea5d2af), so the draft reads SHUFFLE there (`gqa_pool_shuffled`):
+    - a read long enough to split goes to aiter's Gluon reduce
+      (`_reduce_segments_kernel_gfx1250`), whose TDM block takes the query-head
+      count and needs a power of two; a folded block's (HKV x T x G: 56 here,
+      448 on the c192 draft) is not ("Shape element 0 must be a power of 2");
+    - at a 1024-token page the bf16 Triton 3D kernel needs 574 KB of LDS
+      against 320 KB (OutOfResources)."""
+    from aiter.jit.utils.chip_info import get_gfx
+
+    if get_gfx() == "gfx1250":
+        pytest.skip("gfx1250: aiter's FLASH read does not compile here")
+
+
 @pytest.mark.parametrize("bs,T,hkv,g", [(1, 7, 2, 4), (3, 7, 2, 4), (2, 4, 1, 8)])
 def test_block_fold_puts_every_row_on_its_own_kv_head(bs, T, hkv, g):
     """`unified_attention` reads head `j` against KV head `j // (T * G)`.
@@ -1020,6 +1113,7 @@ def test_unified_block_read_matches_the_bidirectional_reference(kv_dtype, far_en
         pytest.skip("needs a GPU")
     pytest.importorskip("aiter")
     dba = _fold_mod()
+    _skip_a_split_flash_read_on_gfx1250()
 
     torch.manual_seed(0)
     dev = torch.device("cuda")
@@ -1055,9 +1149,7 @@ def test_unified_block_read_matches_the_bidirectional_reference(kv_dtype, far_en
         dev,
         max_bs=8,
         max_model_len=W * E,
-        num_heads=hq,
         num_kv_heads=hkv,
-        block_rows=T,
         head_size=d,
         block_size=E,
         kv_dtype=k_pool.dtype,
@@ -1094,21 +1186,18 @@ def test_gqa_draft_is_refused_on_a_non_k3_target():
 
 def test_fp8_q_cast_asks_aiters_gluon_gate_with_the_reads_arguments(monkeypatch):
     """The cast follows aiter's own gate, asked once when the read is built,
-    with every field the deployment fixes: q in the pool's dtype, the folded
-    query's heads (8 heads x 7 rows over 2 KV heads), the pool's head and
-    entry sizes, the read's scale and key bound, the device's CUs, no softcap,
-    all-decode. Only the fields no deployment fixes are left unset."""
+    with what the gate reads: q in the pool's dtype, the pool's head and entry
+    sizes. Everything else keeps the gate's defaults, which are the read's: no
+    softcap, alibi or qq_bias, and an unshuffled cache."""
     torch = pytest.importorskip("torch")
     dba = _fold_mod()
-    ua = dba.ua
     seen = []
 
-    def gate(params):
-        seen.append(params)
-        return params.head_size == 64
+    def gate(**kwargs):
+        seen.append(kwargs)
+        return kwargs["head_size"] == 64
 
-    monkeypatch.setattr(ua, "_gfx950_gluon_supported", gate)
-    monkeypatch.setattr(dba, "get_num_sms", lambda: 256)
+    monkeypatch.setattr(dba.ua, "gfx950_gluon_supported", gate)
     fp8 = torch.float8_e4m3fn
 
     def build(head_size, kv_dtype):
@@ -1116,9 +1205,7 @@ def test_fp8_q_cast_asks_aiters_gluon_gate_with_the_reads_arguments(monkeypatch)
             "cpu",
             max_bs=2,
             max_model_len=4096,
-            num_heads=8,
             num_kv_heads=2,
-            block_rows=7,
             head_size=head_size,
             block_size=1024,
             kv_dtype=kv_dtype,
@@ -1126,25 +1213,14 @@ def test_fp8_q_cast_asks_aiters_gluon_gate_with_the_reads_arguments(monkeypatch)
         )
 
     assert build(64, fp8).casts_q
-    (p,) = seen
-    assert (p.head_size, p.head_size_v, p.block_size) == (64, 64, 1024)
-    assert p.q_dtype == p.kv_cache_dtype == fp8
-    assert (p.num_query_heads, p.num_kv_heads, p.num_queries_per_kv) == (56, 2, 28)
-    assert (p.softmax_scale, p.max_seqlen_k, p.num_sms) == (0.125, 4096, 256)
-    assert p.softcap == 0 and p.causal and p.sliding_window == 0
-    assert p.max_seqlen_q == 1 and p.all_decode
-    assert not (p.shuffled_kv_cache or p.use_alibi_slopes or p.use_qq_bias)
-    unset = {f for f in ua._UAParams._fields if getattr(p, f) is None}
-    optional = set(ua._UAParams._field_defaults)
-    assert unset - optional == set(dba._UNFIXED_FIELDS)
+    assert seen == [
+        {"q_dtype": fp8, "kv_cache_dtype": fp8, "head_size": 64, "block_size": 1024}
+    ]
 
     assert not build(96, fp8).casts_q
     # A bf16 pool takes q as it is, without asking.
     assert not build(64, torch.bfloat16).casts_q
     assert len(seen) == 2
-
-    monkeypatch.delattr(ua, "_gfx950_gluon_supported")
-    assert not build(64, fp8).casts_q
 
 
 def test_the_block_read_refuses_a_pool_it_was_not_built_for():
@@ -1157,9 +1233,7 @@ def test_the_block_read_refuses_a_pool_it_was_not_built_for():
         "cpu",
         max_bs=2,
         max_model_len=4096,
-        num_heads=8,
         num_kv_heads=2,
-        block_rows=7,
         head_size=64,
         block_size=256,
         kv_dtype=torch.bfloat16,
@@ -1193,9 +1267,7 @@ def test_fp8_q_cast_saturates_instead_of_producing_nan():
         dev,
         max_bs=4,
         max_model_len=E,
-        num_heads=hkv * g,
         num_kv_heads=hkv,
-        block_rows=T,
         head_size=d,
         block_size=E,
         kv_dtype=dtypes.fp8,
@@ -1237,3 +1309,389 @@ def test_block_writes_and_reads_stay_inside_the_allocated_blocks():
     draft.prepare_paged_block(None, None, pos, slots, ctx, [1, 2], 2, vblock)
     assert slots.tolist() == [[10, 11, -1], [20, 21, 22], [-1, -1, -1]]
     assert ctx.tolist() == [vblock, 8, 1 + T]
+
+
+# --------------------------------------------------------------------------- #
+# The SHUFFLE pool (ATOM_DSPARK_GQA_SHUFFLED_KV)
+# --------------------------------------------------------------------------- #
+
+
+def _block_read(dba, kv_dtype, shuffled=False, fp8_q=False, device="cpu"):
+    """The c192 draft's read at a toy head count: 2 KV heads, d 64, 128-token
+    entries (DCP 1)."""
+    return dba.DSparkGQABlockAttention(
+        device,
+        max_bs=4,
+        max_model_len=4096,
+        num_kv_heads=2,
+        head_size=64,
+        block_size=128,
+        kv_dtype=kv_dtype,
+        softmax_scale=0.125,
+        shuffled=shuffled,
+        fp8_q=fp8_q,
+    )
+
+
+def test_a_shuffled_block_read_takes_the_pools_kv_views():
+    """Built `shuffled`, the read checks the views a SHUFFLE pool binds
+    (`kv_views`: K [n, h, D/x, E, x], V [n, h, E/x, D, x]) and refuses FLASH
+    ones, whose bytes it would misread."""
+    torch = pytest.importorskip("torch")
+    dba = _fold_mod()
+    from atom.model_ops.attentions.mha_kv_pool import MhaKvPool
+
+    fp8 = torch.float8_e4m3fn
+    read = _block_read(dba, fp8, shuffled=True)
+    pool = MhaKvPool(
+        layers=1,
+        block_size=128,
+        num_kv_heads=2,
+        head_dim=64,
+        kv_dtype=fp8,
+        per_tensor_scale=True,
+    )
+    pool.allocate(2, "cpu")
+    k, v = pool.kv_views(0)
+    assert read.cache_shapes() == {"K": tuple(k.shape[1:]), "V": tuple(v.shape[1:])}
+    read.check_cache(k, v)
+    flash = torch.empty(2, 128, 2, 64, dtype=fp8)
+    with pytest.raises(ValueError, match="DSpark block read was built for"):
+        read.check_cache(flash, flash)
+    with pytest.raises(ValueError, match="DSpark block read was built for"):
+        _block_read(dba, fp8).check_cache(k, v)
+
+
+def test_a_shuffled_read_asks_the_gate_for_its_layout_and_fp8_q_casts(monkeypatch):
+    """aiter's gfx950 gate is asked about the cache the read is built for, its
+    SHUFFLE pack included. `fp8_q` casts q over an fp8 pool without asking,
+    and over a bf16 pool there is nothing to cast to."""
+    torch = pytest.importorskip("torch")
+    dba = _fold_mod()
+    seen = []
+
+    def gate(**kwargs):
+        seen.append(kwargs)
+        return False
+
+    monkeypatch.setattr(dba.ua, "gfx950_gluon_supported", gate)
+    fp8 = torch.float8_e4m3fn
+
+    assert not _block_read(dba, fp8, shuffled=True).casts_q
+    assert seen == [
+        {
+            "q_dtype": fp8,
+            "kv_cache_dtype": fp8,
+            "head_size": 64,
+            "block_size": 128,
+            "shuffled_kv_cache": True,
+            "k_width": 16,
+        }
+    ]
+    assert _block_read(dba, fp8, shuffled=True, fp8_q=True).casts_q
+    assert _block_read(dba, fp8, fp8_q=True).casts_q
+    assert not _block_read(dba, torch.bfloat16, fp8_q=True).casts_q
+    assert len(seen) == 1
+
+
+def _bare_gqa_attention(m, num_kv_heads, head_dim, scale):
+    """A `KimiK3DSparkGQAAttention` carrying only what `_write_kv` reads."""
+    from torch import nn
+
+    attn = m.KimiK3DSparkGQAAttention.__new__(m.KimiK3DSparkGQAAttention)
+    nn.Module.__init__(attn)
+    attn.num_kv_heads, attn.head_dim = num_kv_heads, head_dim
+    attn.kv = types.SimpleNamespace(k_scale=scale, v_scale=scale)
+    return attn
+
+
+@pytest.mark.parametrize("shuffled", [False, True])
+def test_the_draft_writes_in_the_order_its_pool_binds(monkeypatch, shuffled):
+    """`_write_kv` keys on the bound view: a 5-D one is SHUFFLE, written by
+    `reshape_and_cache(asm_layout=True)`; a 4-D one FLASH. Either way at the
+    pool's one scale, and saturated into fp8 first."""
+    torch = pytest.importorskip("torch")
+    m = gpu_stack_import("atom.models.kimi_k3_dspark_gqa")
+    calls = []
+    monkeypatch.setattr(
+        m.aiter, "reshape_and_cache", lambda *a, **kw: calls.append(("asm", a, kw))
+    )
+    monkeypatch.setattr(
+        m.aiter,
+        "reshape_and_cache_flash",
+        lambda *a, **kw: calls.append(("flash", a, kw)),
+    )
+    fp8 = torch.float8_e4m3fn
+    one = torch.ones(1)
+    attn = _bare_gqa_attention(m, 2, 64, one)
+    shape = (2, 2, 64 // 16, 128, 16) if shuffled else (2, 128, 2, 64)
+    cache = torch.empty(shape, dtype=fp8)
+    k = torch.full((3, 2 * 64), 1e4)  # past fp8_e4m3's 448
+    attn._write_kv(k, k.clone(), torch.arange(3), cache, cache)
+
+    ((kind, args, kw),) = calls
+    assert kind == ("asm" if shuffled else "flash")
+    assert kw == ({"asm_layout": True} if shuffled else {})
+    assert args[0].shape == (3, 2, 64) and args[2] is cache
+    assert args[5] == "fp8" and args[6] is one and args[7] is one
+    assert args[0].abs().max() <= torch.finfo(fp8).max
+
+
+@pytest.mark.parametrize("read", ["shuffle", "flash"])
+@pytest.mark.parametrize("fp8_q", [False, True])
+def test_a_shuffled_pool_holds_the_flash_bytes_and_reads_the_same_block(fp8_q, read):
+    """One block's keys written through `_write_kv` into a FLASH and a SHUFFLE
+    pool at the c192 geometry (128-token entries, DCP 1) are the same bytes,
+    permuted: `reshape_and_cache(asm_layout=True)` writes exactly `kv_views`'
+    order. And the folded read over `read`'s pool is the block attention: over
+    SHUFFLE, gfx1250 takes its 3D Gluon kernel."""
+    torch = pytest.importorskip("torch")
+    if not torch.cuda.is_available():
+        pytest.skip("needs a GPU")
+    m = gpu_stack_import("atom.models.kimi_k3_dspark_gqa")
+    dba = _fold_mod()
+    from aiter import dtypes
+
+    from atom.model_ops.attentions.mha_kv_pool import MhaKvPool
+
+    torch.manual_seed(0)
+    dev = torch.device("cuda")
+    fp8 = dtypes.fp8
+    bs, T, hkv, g, d, E, W = 3, 7, 2, 4, 64, 128, 4
+    entries = bs * W + 4
+    one = torch.ones(1, dtype=torch.float32, device=dev)
+    views = {}
+    for shuffled in (False, True):
+        pool = MhaKvPool(
+            layers=1,
+            block_size=E,
+            num_kv_heads=hkv,
+            head_dim=d,
+            kv_dtype=fp8,
+            flash_layout=not shuffled,
+            per_tensor_scale=True,
+        )
+        pool.allocate(entries, dev)
+        views[shuffled] = pool.kv_views(0) if shuffled else pool.fa_views(0)
+        for cache in views[shuffled]:
+            cache.view(torch.uint8).zero_()
+
+    kv_lens = torch.tensor([3 * E + 5, E - 1, 2 * E], dtype=torch.int32, device=dev)
+    block_tables = (1 + torch.randperm(bs * W)).view(bs, W).to(dev, torch.int32)
+    slots = []
+    for b in range(bs):
+        pos = torch.arange(int(kv_lens[b]), device=dev)
+        slots.append(block_tables[b, pos // E].long() * E + pos % E)
+    slots = torch.cat(slots)
+    k = torch.randn(slots.numel(), hkv * d, device=dev, dtype=torch.bfloat16)
+    v = torch.randn_like(k)
+    attn = _bare_gqa_attention(m, hkv, d, one)
+    for k_cache, v_cache in views.values():
+        attn._write_kv(k, v, slots, k_cache, v_cache)
+
+    (kf, vf), (ks, vs) = views[False], views[True]
+    x = 16  # fp8 elements a 16 B tile
+    k_perm = kf.view(entries, E, hkv, d // x, x).permute(0, 2, 3, 1, 4)
+    v_perm = vf.view(entries, E // x, x, hkv, d).permute(0, 3, 1, 4, 2)
+    assert torch.equal(ks.view(torch.uint8), k_perm.contiguous().view(torch.uint8))
+    assert torch.equal(vs.view(torch.uint8), v_perm.contiguous().view(torch.uint8))
+
+    if read == "flash":
+        _skip_a_split_flash_read_on_gfx1250()
+    shuffled = read == "shuffle"
+    k_cache, v_cache = views[shuffled]
+    q = torch.randn(bs * T, hkv * g, d, device=dev, dtype=torch.bfloat16)
+    block_read = dba.DSparkGQABlockAttention(
+        dev,
+        max_bs=8,
+        max_model_len=W * E,
+        num_kv_heads=hkv,
+        head_size=d,
+        block_size=E,
+        kv_dtype=fp8,
+        softmax_scale=d**-0.5,
+        shuffled=shuffled,
+        fp8_q=fp8_q,
+    )
+    # the q the read takes, against the FLASH copy of the keys
+    q_ref = q.to(fp8).to(q.dtype) if block_read.casts_q else q
+    ref = _reference_block_attn(q_ref, kf, vf, block_tables, kv_lens, d**-0.5, hkv)
+    out = block_read(q.clone(), k_cache, v_cache, block_tables, kv_lens, one, one)
+    torch.testing.assert_close(out.float(), ref, atol=6e-2, rtol=5e-2)
+
+
+@pytest.mark.parametrize(
+    "raw,gfx,dcp,shuffled",
+    [
+        ("auto", "gfx1250", 1, True),
+        ("auto", "gfx1250", 2, False),
+        ("auto", "gfx950", 1, False),
+        ("1", "gfx950", 1, True),
+        ("0", "gfx1250", 1, False),
+        ("", "gfx1250", 1, False),
+    ],
+)
+def test_the_pool_is_shuffle_on_gfx1250_unless_forced(
+    monkeypatch, raw, gfx, dcp, shuffled
+):
+    """`auto` stores the pool SHUFFLE on gfx1250 at DCP 1, the order its Gluon
+    read takes (the FLASH read's split goes to a reduce that cannot compile the
+    folded block's 448 query rows); FLASH elsewhere. A set value is a flag, and
+    an empty one is off, as `_flag_env` reads it."""
+    m = gpu_stack_import("atom.models.kimi_k3_dspark_gqa")
+    monkeypatch.setenv("ATOM_DSPARK_GQA_SHUFFLED_KV", raw)
+    monkeypatch.setattr(m, "get_gfx", lambda: gfx)
+    config = types.SimpleNamespace(decode_context_parallel_size=dcp)
+    assert m.gqa_pool_shuffled(config) is shuffled
+
+
+def test_the_context_keys_rope_takes_aiters_triton_kernel_as_sbhd(monkeypatch):
+    """Under aiter's Triton RoPE a lone tensor reaches its ``[s, b, h, d]``
+    kernel as ``[N, 1, heads, dim]`` with positions ``[N, 1]``; every other
+    backend takes the module call as before."""
+    import torch
+    from torch import nn
+
+    mod = gpu_stack_import("atom.models.kimi_k3_dspark_gqa")
+    attn = mod.KimiK3DSparkGQAAttention.__new__(mod.KimiK3DSparkGQAAttention)
+    nn.Module.__init__(attn)
+    attn.num_kv_heads, attn.head_dim = 2, 4
+    module_calls, kernel_calls = [], []
+
+    class Rope:
+        is_neox_style = True
+        cos_cache = torch.ones(16, 1, 1, 2)
+        sin_cache = torch.zeros(16, 1, 1, 2)
+
+        def __call__(self, positions, k):
+            module_calls.append(tuple(k.shape))
+            return k + 1
+
+    def kernel(x, cos, sin, positions, rotate_style, **flags):
+        kernel_calls.append(
+            (tuple(x.shape), tuple(cos.shape), tuple(positions.shape), rotate_style)
+            + (flags,)
+        )
+        x.mul_(2)
+
+    attn.rotary_emb = Rope()
+    monkeypatch.setattr(mod, "_triton_rope_sbhd", lambda: kernel)
+    positions, k = torch.arange(3), torch.ones(3, 8)
+
+    monkeypatch.setattr(
+        mod.aiter_rope, "AITER_ROPE_TRITON_BACKEND", False, raising=False
+    )
+    assert torch.equal(attn._rope_k(positions, k), torch.full((3, 8), 2.0))
+    assert module_calls == [(3, 8)] and not kernel_calls
+
+    monkeypatch.setattr(
+        mod.aiter_rope, "AITER_ROPE_TRITON_BACKEND", True, raising=False
+    )
+    out = attn._rope_k(positions, k)
+    flags = {"reuse_freqs_front_part": True, "nope_first": False}
+    assert kernel_calls == [((3, 1, 2, 4), (16, 1, 1, 2), (3, 1), 0, flags)]
+    assert out.shape == (3, 8) and torch.equal(out, torch.full((3, 8), 2.0))
+
+
+def _rms(x, w):
+    """RMSNorm as the draft's norms compute it (eps 0)."""
+    return x * x.square().mean(-1, keepdim=True).rsqrt() * w
+
+
+def test_kv_magnitude_bounds_hold_and_the_worst_row_reaches_them():
+    """`kv_magnitude_bounds` over normed rows: no input exceeds it, and a row
+    along ``W[j] * w`` of the worst output reaches the v bounds."""
+    torch = pytest.importorskip("torch")
+    m = gpu_stack_import("atom.models.kimi_k3_dspark_gqa")
+    g = torch.Generator().manual_seed(0)
+    hidden, kvh, hd, n = 64, 2, 8, 4096
+    w_v = torch.randn(kvh * hd, hidden, generator=g)
+    w_k = torch.randn(kvh * hd, hidden, generator=g)
+    k_norm_w = torch.rand(hd, generator=g) * 3
+    block_w = torch.rand(hidden, generator=g) * 2
+    ctx_w = torch.rand(hidden, generator=g) * 2
+    theta = torch.rand(100, hd // 2, generator=g) * 6.3
+    mscale = 1.3
+    cos, sin = theta.cos() * mscale, theta.sin() * mscale
+    k_b, v_block, v_ctx = m.kv_magnitude_bounds(w_v, k_norm_w, block_w, ctx_w, cos, sin)
+
+    x = torch.randn(n, hidden, generator=g) * torch.rand(n, 1, generator=g) * 50
+    assert (_rms(x, block_w) @ w_v.T).abs().max() <= v_block * 1.0001
+    assert (_rms(x, ctx_w) @ w_v.T).abs().max() <= v_ctx * 1.0001
+    # k: per-head norm, then a NeoX rope at any cached position.
+    k = _rms((_rms(x, block_w) @ w_k.T).view(n, kvh, hd), k_norm_w)
+    pos = torch.randint(0, 100, (n,), generator=g)
+    c, s = cos[pos][:, None, :], sin[pos][:, None, :]
+    a, b = k[..., : hd // 2], k[..., hd // 2 :]
+    roped = torch.cat([a * c - b * s, b * c + a * s], dim=-1)
+    assert roped.abs().max() <= k_b * 1.0001
+    assert k_b == pytest.approx(hd**0.5 * k_norm_w.max().item() * mscale, rel=1e-5)
+
+    # The worst v row is reached by a normed row along W[j] * w.
+    for w, bound in ((block_w, v_block), (ctx_w, v_ctx)):
+        u = w_v * w
+        j = u.norm(dim=1).argmax()
+        x = u[j] / u[j].square().mean().sqrt()  # rms 1: the norm returns it as is
+        assert (_rms(x[None], w) @ w_v.T).abs().max() == pytest.approx(bound, rel=1e-4)
+
+
+def _bounded_gqa_attention(m, torch, kvh=2, hd=8, hidden=64, v_scale=1.0, k_w=1.0):
+    """A bare attention holding what `bound_fp8_writes` reads."""
+    attn = _bare_gqa_attention(m, kvh, hd, torch.ones(1))
+    q_size = kv_size = kvh * hd
+    attn.q_size, attn.kv_size = q_size, kv_size
+    weight = torch.full((q_size + 2 * kv_size, hidden), 0.01)
+    weight[q_size + kv_size :] *= v_scale
+    attn.qkv_proj = types.SimpleNamespace(weight=weight)
+    attn.k_norm = types.SimpleNamespace(weight=torch.full((hd,), k_w))
+    attn.rotary_emb = types.SimpleNamespace(
+        cos_cache=torch.ones(4, 1, 1, hd // 2), sin_cache=torch.zeros(4, 1, 1, hd // 2)
+    )
+    return attn
+
+
+def test_bound_fp8_writes_sets_each_flag_from_the_weights():
+    torch = pytest.importorskip("torch")
+    m = gpu_stack_import("atom.models.kimi_k3_dspark_gqa")
+    ones, fmax = torch.ones(64), 448.0
+    attn = _bounded_gqa_attention(m, torch)
+    _, v_block, v_ctx = attn.bound_fp8_writes(ones, 2 * ones, fmax)
+    assert (attn.k_fits_fp8, attn.v_fits_fp8_block, attn.v_fits_fp8_ctx) == (True,) * 3
+    assert v_ctx == pytest.approx(2 * v_block)
+    # v rows past fp8's range on the context write only (its norm weighs 2x).
+    attn = _bounded_gqa_attention(m, torch, v_scale=fmax / (2 * v_block) * 1.5)
+    attn.bound_fp8_writes(ones, 2 * ones, fmax)
+    assert (attn.k_fits_fp8, attn.v_fits_fp8_block, attn.v_fits_fp8_ctx) == (
+        True,
+        True,
+        False,
+    )
+    # A k norm weight past fmax / sqrt(head_dim).
+    attn = _bounded_gqa_attention(m, torch, k_w=fmax / 8**0.5)
+    attn.bound_fp8_writes(ones, ones, fmax)
+    assert not attn.k_fits_fp8 and attn.v_fits_fp8_block
+
+
+@pytest.mark.parametrize("k_fits,v_fits", [(True, True), (True, False), (False, True)])
+def test_the_draft_saturates_only_what_its_bounds_do_not_cover(
+    monkeypatch, k_fits, v_fits
+):
+    """A write the weights bound (`bound_fp8_writes`) skips its saturation; the
+    other is still saturated. Bounds are trusted: an out-of-range value they
+    claim cannot happen goes to the cast as is."""
+    torch = pytest.importorskip("torch")
+    m = gpu_stack_import("atom.models.kimi_k3_dspark_gqa")
+    calls = []
+    monkeypatch.setattr(
+        m.aiter, "reshape_and_cache_flash", lambda *a, **kw: calls.append(a)
+    )
+    fp8 = torch.float8_e4m3fn
+    attn = _bare_gqa_attention(m, 2, 64, torch.ones(1))
+    attn.k_fits_fp8 = k_fits
+    cache = torch.empty((2, 128, 2, 64), dtype=fp8)
+    big = torch.full((3, 2 * 64), 1e4)
+    attn._write_kv(big, big.clone(), torch.arange(3), cache, cache, v_fits)
+    ((args),) = calls
+    fmax = torch.finfo(fp8).max
+    assert (args[0].abs().max() <= fmax) != k_fits
+    assert (args[1].abs().max() <= fmax) != v_fits
