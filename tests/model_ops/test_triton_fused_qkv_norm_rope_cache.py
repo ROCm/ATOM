@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026 ATOM Project Contributors
 """`triton_fused_norm_rope_cache` (the GemmaRMSNorm + neox RoPE + SHUFFLE
 KV-cache write of the MHA layers that call it: Qwen3-Next, Qwen3.5 with
 M-RoPE, MiniMax-M3's dense layers) against a plain torch reference written
