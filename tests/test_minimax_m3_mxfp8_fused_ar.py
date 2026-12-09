@@ -135,12 +135,15 @@ def test_the_helper_asks_the_fused_op_for_its_quant(
         ("per_1x32", torch.float8_e4m3fn, True),
     ],
 )
+@pytest.mark.parametrize("shuffle", [False, True])
 def test_the_tp_wrapper_hands_quant_dtype_to_aiter(
-    mods, monkeypatch, quant_type, quant_dtype, tbo
+    mods, monkeypatch, quant_type, quant_dtype, tbo, shuffle
 ):
     """atom's ``tensor_model_parallel_fused_allreduce_rmsnorm_quant`` passes
     ``quant_dtype`` on to aiter's op (without it ``"per_1x32"`` is aiter's
-    MXFP4), and leaves it out when unset, as before."""
+    MXFP4), and leaves it out when unset, as before; likewise ``shuffle``,
+    which needs the MXFP8 ``quant_dtype`` (a per-token quant has no shuffled
+    output: refused, not dropped)."""
     comm = mods.communication_op
     calls = []
 
@@ -165,9 +168,16 @@ def test_the_tp_wrapper_hands_quant_dtype_to_aiter(
     saved = {name: sys.modules.get(name) for name in fakes}
     sys.modules.update(fakes)
     try:
+        if shuffle and quant_dtype is None:
+            with pytest.raises(ValueError, match="shuffle"):
+                comm.tensor_model_parallel_fused_allreduce_rmsnorm_quant(
+                    x, residual, "w", 1e-6, quant_type=quant_type,
+                    quant_dtype=quant_dtype, shuffle=True,
+                )  # fmt: skip
+            return
         out = comm.tensor_model_parallel_fused_allreduce_rmsnorm_quant(
             x, residual, "w", 1e-6, quant_type=quant_type, gemma_norm=True,
-            quant_dtype=quant_dtype,
+            quant_dtype=quant_dtype, shuffle=shuffle,
         )  # fmt: skip
     finally:
         for name, module in saved.items():
@@ -184,6 +194,10 @@ def test_the_tp_wrapper_hands_quant_dtype_to_aiter(
         assert "quant_dtype" not in kwargs
     else:
         assert kwargs["quant_dtype"] is quant_dtype
+    if shuffle:
+        assert kwargs["shuffle"] is True
+    else:
+        assert "shuffle" not in kwargs
 
 
 def test_tp1_mxfp8_norms_then_quantizes_to_mxfp8(mods, monkeypatch):
@@ -478,3 +492,27 @@ def test_tbo_keeps_both_norms_bf16(model, monkeypatch):
     )
     layer = model.MiniMaxM3DecoderLayer(config, prefix="model.layers.0")
     assert (layer.input_ar_mxfp8, layer.post_attention_ar_mxfp8) == (False, False)
+
+
+def test_the_helper_passes_shuffle_to_the_tp_wrapper_and_on_to_aiter(mods, monkeypatch):
+    """``shuffle=True`` reaches the TP wrapper (autospec: a keyword it does not
+    take fails here) and aiter's op, and is never sent when not asked."""
+    ln, co = mods.layernorm, mods.communication_op
+    monkeypatch.setattr(ln, "get_tensor_model_parallel_world_size", lambda: 4)
+    fused = create_autospec(
+        co.tensor_model_parallel_fused_allreduce_rmsnorm_quant,
+        side_effect=lambda *a, **kw: _fake_fused_quant(**kw),
+    )
+    monkeypatch.setattr(
+        ln, "tensor_model_parallel_fused_allreduce_rmsnorm_quant", fused
+    )
+    norm = _norm()
+    x = torch.randn(ROWS, HIDDEN)
+    ln.fused_allreduce_gemma_rms_norm_quant(x, x, norm, *MXFP8, shuffle=True)
+    assert fused.call_args.kwargs["shuffle"] is True
+    ln.fused_allreduce_gemma_rms_norm_quant(x, x, norm, *MXFP8)
+    assert "shuffle" not in fused.call_args.kwargs
+    with pytest.raises(ValueError, match="shuffle"):
+        ln.fused_allreduce_gemma_rms_norm_quant(
+            x, x, norm, *MXFP8, shuffle=True, reduced=True
+        )

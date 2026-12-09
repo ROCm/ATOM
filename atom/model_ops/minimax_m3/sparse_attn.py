@@ -130,10 +130,14 @@ class QkvChainCodes(NamedTuple):
     """What a sparse layer's qkv front hands its attention impl when it takes the
     QKV chain: the quantized activation and the qkv weight the chain's GEMM reads."""
 
-    codes: torch.Tensor  # [m, K] e4m3, row-major
-    scales: torch.Tensor  # [m, K / 32] e8m0
+    codes: torch.Tensor  # [m, K] e4m3, row-major (``layout``)
+    scales: torch.Tensor  # [m, K / 32] e8m0 (``layout``)
     weight: torch.Tensor  # the (16, 16)-preshuffled qkv weight
     weight_scale: torch.Tensor  # its scale in the chain's layout (`chain_weight_scale`)
+    # "row", or "shuffled": codes / scales as the preshuffled GEMM operand (rows padded
+    # to 16 / 32), what the shuffled MXFP8 AR + RMSNorm writes (aiter's
+    # ``qkv_chain_insert(..., shuffle=True)``)
+    layout: str = "row"
 
 
 def make_sparse_prefill_metadata(

@@ -1642,10 +1642,12 @@ class SparseMHAPagedAttentionImpl(PagedAttentionImpl):
         from atom.models.minimax_m3.model import _minimax_m3_cos_sin_cache
 
         num_tokens = q.shape[0]
-        if codes.codes.shape[0] != num_tokens:
+        # a shuffled operand carries its padding rows: the 16-row padded count
+        code_rows = num_tokens if codes.layout == "row" else -(-num_tokens // 16) * 16
+        if codes.codes.shape[0] != code_rows:
             raise RuntimeError(
-                f"qkv chain: parked codes for {codes.codes.shape[0]} rows, "
-                f"attention has {num_tokens}"
+                f"qkv chain: parked {codes.layout} codes for "
+                f"{codes.codes.shape[0]} rows, attention needs {code_rows}"
             )
         layer = fwd_ctx.kv_cache_data[f"layer_{self.layer_num}"]
         k_cache = layer.k_cache
@@ -1689,6 +1691,8 @@ class SparseMHAPagedAttentionImpl(PagedAttentionImpl):
             num_kv_heads=self.num_kv_heads,
             num_index_heads=self.num_idx_heads,
             eps=self.q_norm.variance_epsilon,
+            # only when shuffled: an aiter without the argument serves the row layout
+            **({"shuffle": True} if codes.layout == "shuffled" else {}),
         )
         self._stash_index_q(index_q, num_tokens, torch.float8_e4m3fn, q.device)
         q = q_out.view(-1, self.num_heads, self.head_dim)

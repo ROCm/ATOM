@@ -23,6 +23,8 @@ Techniques and the kernel's numerics (bitwise the unfused split-3 chain) are amd
 ``mxfp8_qkv_norm_rope_nvfp4_insert``, ported into aiter (ROCm/aiter#8607).
 """
 
+import functools
+
 import torch
 from aiter import dtypes
 from aiter.ops.flydsl.kernels.qkv_chain import (
@@ -46,6 +48,7 @@ __all__ = [
     "linear_ok",
     "qkv_chain_insert",
     "quant_activation",
+    "shuffled_rows",
     "takes_chain",
     "warm",
 ]
@@ -86,6 +89,36 @@ def linear_ok(linear) -> bool:
     )
 
 
+def shuffled_rows(m: int) -> bool:
+    """aiter's choice of the chain's activation layout at ``m`` rows: whether
+    the AR should write it preshuffled (``shuffled_activation_preferred``; an
+    aiter without it: never)."""
+    try:
+        from aiter.ops.flydsl.kernels.qkv_chain import shuffled_activation_preferred
+    except ImportError:
+        return False
+    return shuffled_activation_preferred(m)
+
+
+@functools.cache
+def fused_ar_mxfp8_shuffled_served() -> bool:
+    """Whether the input AR + RMSNorm (`fused_ar_mxfp8_served`) also writes the
+    chain's MXFP8 activation in the preshuffled GEMM operand layout in the same
+    launch (``fused_allreduce_gemma_rms_norm_quant(..., shuffle=True)``; aiter
+    builds it wherever it builds the MXFP8 output). Elsewhere a shuffled call
+    still runs, as the row-major output and then a relayout, so the chain asks
+    for it only where this holds."""
+    from atom.model_ops.layernorm import fused_ar_mxfp8_served
+
+    if not fused_ar_mxfp8_served():
+        return False
+    try:
+        from aiter.dist.ar_rms_quant import GROUP_QUANTS
+    except ImportError:
+        return False
+    return "mxfp8_shuffled" in GROUP_QUANTS
+
+
 def takes_chain(m: int) -> bool:
     """This forward's ``m``-row qkv front takes the chain: the step allows it (`qkv_chain_step`, read first, so a
     step that does not costs one flag read) and aiter serves ``m`` rows."""
@@ -112,9 +145,14 @@ def chain_weight_scale(weight_scale: torch.Tensor) -> torch.Tensor:
 _warmed: set[torch.device] = set()
 
 
-def warm(weight: torch.Tensor, chain_scale: torch.Tensor) -> None:
+def warm(
+    weight: torch.Tensor, chain_scale: torch.Tensor, shuffled: bool = False
+) -> None:
     """Eager calls at load, once per device: compile every row count ``qkv_chain_insert`` serves, so no kernel is
-    built mid-serving or inside a graph capture. Every slot is -1: no page is written.
+    built mid-serving or inside a graph capture. Every slot is -1: no page is written. ``shuffled``: the input AR
+    writes the activation preshuffled (`fused_ar_mxfp8_shuffled_served`), so also compile the shuffled-activation
+    kernel of every 16-row padded count ``shuffled_rows`` takes (aiter builds one per padded count and layout; the
+    eager warm-up step never takes that layout, only a graph capture does).
     """
     dev = weight.device
     if dev in _warmed:
@@ -124,12 +162,28 @@ def warm(weight: torch.Tensor, chain_scale: torch.Tensor) -> None:
     kv = torch.zeros((1, 2, 128, 72), dtype=torch.uint8, device=dev)
     idx = torch.zeros((1, 128, 72), dtype=torch.uint8, device=dev)
     one = torch.ones(1, dtype=torch.float32, device=dev)
-    for m in range(COOP_ROWS[0], SPLIT_ROWS[1] + 1):
-        if not chain_supported(m):
-            continue
-        codes, scales = quant_activation(
-            torch.zeros((m, K), dtype=torch.bfloat16, device=dev)
-        )
+    runs = [
+        (m, "row") for m in range(COOP_ROWS[0], SPLIT_ROWS[1] + 1) if chain_supported(m)
+    ]
+    if shuffled:
+        # one call per padded count: aiter keys the kernel on ceil16(m)
+        runs += [
+            (m, "shuffled")
+            for m in range(16, SPLIT_ROWS[1] + 1, 16)
+            if chain_supported(m)
+            and any(shuffled_rows(r) for r in range(m - 15, m + 1))
+        ]
+    for m, layout in runs:
+        if layout == "row":
+            codes, scales = quant_activation(
+                torch.zeros((m, K), dtype=torch.bfloat16, device=dev)
+            )
+        else:
+            # zeros: the same bytes in either layout; codes padded to 16 rows, scales to 32
+            codes, scales = quant_activation(
+                torch.zeros((-(-m // 32) * 32, K), dtype=torch.bfloat16, device=dev)
+            )
+            codes = codes[:m]
         pos = torch.zeros(m, dtype=torch.int64, device=dev)
         skip = torch.full((m,), -1, dtype=torch.int64, device=dev)
         q = torch.empty((m, 2048), dtype=torch.bfloat16, device=dev)
@@ -158,6 +212,7 @@ def warm(weight: torch.Tensor, chain_scale: torch.Tensor) -> None:
             num_kv_heads=1,
             num_index_heads=1,
             eps=1e-6,
+            **({"shuffle": True} if layout == "shuffled" else {}),
         )
     torch.cuda.synchronize(dev)
     _warmed.add(dev)
