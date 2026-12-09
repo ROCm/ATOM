@@ -143,6 +143,8 @@ from atom.model_ops.verify_head import (
     LmHeadOutput,
     VerifyHead,
     argmax_lm_head,
+    dp_greedy_verify,
+    dp_sharded_lm_head,
 )
 from atom.model_ops.verify_ids import IdVerifiers
 from atom.models.registry import mono_decode_installers
@@ -3868,7 +3870,17 @@ class ModelRunner:
         (`verify_head`) where it has one, else, for a drafted model whose
         logits are its LM head of the final rows, the picks on that head: the
         mono launch where every TP rank serves it (`atom.mono.lm_head`), ATOM's
-        Triton picks (`ArgmaxVerifyHead`) on the steps it does not."""
+        Triton picks (`ArgmaxVerifyHead`) on the steps it does not.
+
+        Also the all2all DP-sharded head whose every row's greedy pick an
+        all-greedy verify takes instead of its logits (`_dp_picks_head`,
+        ``ATOM_DP_LM_HEAD_PICKS``)."""
+        self._dp_picks_head = (
+            dp_sharded_lm_head(self.model)
+            if envs.ATOM_DP_LM_HEAD_PICKS
+            and getattr(self, "rejection_sampler", None) is not None
+            else None
+        )
         self.verify_head = getattr(self.model, "verify_head", None)
         if self.verify_head is not None:
             return
@@ -4058,6 +4070,13 @@ class ModelRunner:
             verified = head.sample_token_ids(hidden_states)
             if verified is not None:
                 return LmHeadOutput(verified, None)
+        picks = getattr(self, "_dp_picks_head", None)
+        if picks is not None and dp_greedy_verify(
+            batch, get_forward_context().spec_decode_metadata, all_greedy
+        ):
+            row_ids = picks.dp_greedy_row_ids(hidden_states)
+            if row_ids is not None:
+                return LmHeadOutput(None, None, row_ids)
         return LmHeadOutput(None, self.compute_logits(hidden_states))
 
     @_profile_runner_stage
@@ -4075,7 +4094,7 @@ class ModelRunner:
     ) -> ScheduledBatchOutput:
         spec_decode_metadata = get_forward_context().spec_decode_metadata
         bs = batch.total_seqs_num
-        verified, logits = lm_head_output
+        verified, logits, row_ids = lm_head_output
         any_greedy = _any_greedy(batch, all_greedy)
         # Keep probability payloads available on every participating rank.
         need_logprobs = batch.any_logprobs
@@ -4132,6 +4151,18 @@ class ModelRunner:
             # (output_token_ids [bs, k + 1], spec status [3, bs]).
             sampled_tokens, spec_status = self._served.verify_outputs(bs)
             num_bonus_tokens, num_reject_tokens, anchors = spec_status
+            next_token_locs = num_bonus_tokens
+            spec_counts = spec_status[:2]
+        elif row_ids is not None:
+            # An all-greedy verify off every row's greedy pick (`run_lm_head`,
+            # `dp_greedy_verify`): the rejection sampler's verify of the branch
+            # below on the ids it would take off the gathered rows.
+            sampled_tokens, spec_status = self.rejection_sampler.forward_row_ids(
+                spec_decode_metadata, row_ids
+            )
+            num_bonus_tokens, num_reject_tokens, anchors = spec_status
+            if batch.is_mixed:
+                self._settle_mixed_verdict(batch, num_reject_tokens, anchors)
             next_token_locs = num_bonus_tokens
             spec_counts = spec_status[:2]
         else:

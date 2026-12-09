@@ -33,10 +33,31 @@ class LmHeadOutput(NamedTuple):
     """A step's LM head output (``ModelRunner.run_lm_head``): a verify head's
     ids and spec status where they stand for the step, else the logits (or
     fp32 greedy ids on a decode the DP-sharded head serves under
-    `ATOM_DP_LM_HEAD_MODE=argmax`); neither on a step the model ran whole."""
+    `ATOM_DP_LM_HEAD_MODE=argmax`), or on an all-greedy verify the all2all
+    DP-sharded head serves, every row's greedy id (``row_ids``, int32: the
+    rejection sampler's picks, `dp_greedy_verify`); none on a step the model
+    ran whole."""
 
     verified: VerifyOutput | None
     logits: torch.Tensor | None  # or argmax mode's fp32 greedy ids [rows]
+    row_ids: torch.Tensor | None = None
+
+
+def dp_greedy_verify(batch, spec, all_greedy: bool) -> bool:
+    """Whether a verify step reads nothing of its logits but each row's
+    greedy pick, through the rejection sampler's exact-match or synthetic
+    verify: every request greedy (``all_greedy``, the step's), no logprobs,
+    structured output or required channel, no relaxed acceptance or context
+    parallelism. A rank's own answer: the all2all head's collectives are the
+    same either way (`ParallelLMHead.dp_greedy_row_ids`)."""
+    return bool(
+        spec is not None
+        and all_greedy
+        and not batch.any_logprobs
+        and not has_constraints(batch)
+        and RELAXED_TOP_N <= 1
+        and get_pcp_world_size() == 1
+    )
 
 
 class VerifyHead:
@@ -141,6 +162,24 @@ def argmax_lm_head(model) -> ParallelLMHead | None:
     if get_pcp_world_size() > 1:
         return None
     return head
+
+
+def dp_sharded_lm_head(model) -> ParallelLMHead | None:
+    """``model``'s LM head (its own, or the language model's it wraps) where
+    its logits are that head of its final rows (``logits_are_head``) and it
+    shards the vocab over a pure-DP group (``dp_shards_vocab``), else None:
+    the head whose all2all decode `dp_greedy_verify` steps pick on
+    (`ParallelLMHead.dp_greedy_row_ids`)."""
+    while not hasattr(model, "lm_head") and hasattr(model, "language_model"):
+        model = model.language_model
+    head = getattr(model, "lm_head", None)
+    if (
+        isinstance(head, ParallelLMHead)
+        and head.logits_are_head
+        and head.dp_shards_vocab
+    ):
+        return head
+    return None
 
 
 class ArgmaxVerifyHead(ShardedPicks, VerifyHead):

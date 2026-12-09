@@ -203,6 +203,32 @@ class RejectionSampler(nn.Module):
             self._synthetic_step += 1
         return output_token_ids
 
+    def forward_row_ids(
+        self, metadata: SpecDecodeMetadata, row_ids: torch.Tensor
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """``forward`` of an all-greedy exact-match (or synthetic) verify from
+        the greedy id of every logits row (``row_ids`` [rows] int32): a
+        target's argmax and a request's bonus are its row's id, read through
+        ``target_logits_indices`` / ``bonus_logits_indices`` -- the ids
+        ``forward`` takes off the gathered rows, without the logits."""
+        assert RELAXED_TOP_N <= 1
+        output_token_ids = rejection_sample(
+            metadata.input_ids,
+            metadata.target_logits_indices,
+            metadata.num_spec_steps,
+            metadata.cu_num_draft_tokens,
+            None,
+            None,
+            None,
+            metadata.bonus_logits_indices,
+            synthetic_acceptance_rates=self.synthetic_acceptance_rates,
+            synthetic_step=self._synthetic_step,
+            row_ids=row_ids,
+        )
+        if self.synthetic_acceptance_rates is not None:
+            self._synthetic_step += 1
+        return output_token_ids
+
 
 def rejection_sample(
     # the step's input ids; draft r is input_ids[target_logits_indices[r] + 1]
@@ -229,19 +255,32 @@ def rejection_sample(
     # Per-step seed for the (rank-consistent) synthetic RNG; ignored otherwise.
     synthetic_step: int = 0,
     target_token_ids: torch.Tensor | None = None,
+    # [rows] int32: the greedy id of every logits row, in place of
+    # target_logits and bonus_token_ids (None then): exact match or synthetic
+    # only (`RejectionSampler.forward_row_ids`)
+    row_ids: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     assert input_ids.ndim == 1 and target_logits_indices.ndim == 1
     assert cu_num_draft_tokens.ndim == 1
-    assert target_logits.ndim == 2
 
     batch_size = len(cu_num_draft_tokens)
     num_tokens = target_logits_indices.shape[0]
-    vocab_size = target_logits.shape[-1]
-    device = target_logits.device
     assert input_ids.is_contiguous() and target_logits_indices.is_contiguous()
-    assert target_logits.is_contiguous()
-    assert bonus_token_ids.is_contiguous()
-    assert target_logits.shape == (num_tokens, vocab_size)
+    if row_ids is not None:
+        assert ratio is None and target_token_ids is None and RELAXED_TOP_N <= 1
+        assert row_ids.dtype == torch.int32 and row_ids.is_contiguous()
+        assert bonus_logits_indices.is_contiguous()
+        device = row_ids.device
+        # the kernels read a row's id where they read the gathered argmax
+        target_logits = None
+        target_argmax = bonus_token_ids = row_ids
+    else:
+        assert target_logits.ndim == 2
+        vocab_size = target_logits.shape[-1]
+        device = target_logits.device
+        assert target_logits.is_contiguous()
+        assert bonus_token_ids.is_contiguous()
+        assert target_logits.shape == (num_tokens, vocab_size)
     if target_token_ids is not None:
         if target_token_ids.shape != target_logits_indices.shape:
             raise ValueError("Sampled target IDs must cover every verification row")
@@ -276,8 +315,9 @@ def rejection_sample(
         # target argmax as the correction token and stop (same output layout /
         # num_bonus_tokens semantics as the greedy path).
         cond_rates = _get_synthetic_cond_rates(synthetic_acceptance_rates, device)
-        _, target_argmax = topk_select(target_logits, 1, tie="low")
-        target_argmax = target_argmax.view(-1)
+        if row_ids is None:
+            _, target_argmax = topk_select(target_logits, 1, tie="low")
+            target_argmax = target_argmax.view(-1)
         # Rank-consistent uniforms: a dedicated device generator re-seeded from the
         # step counter draws the same Philox stream on every TP rank / GPU, so the
         # accept/reject pattern — and hence num_bonus_tokens — matches the
@@ -307,6 +347,7 @@ def rejection_sample(
             uniform,
             cond_rates,
             num_spec_steps,
+            ROW_IDS=row_ids is not None,
             num_warps=1,
         )
     elif ratio is not None:
@@ -334,11 +375,11 @@ def rejection_sample(
         # take the target argmax and must match it exactly. The prefix kernel
         # needs only token IDs. `topk_select`, not `.argmax`: the tie rule
         # above is what keeps the accept/reject pattern equal across TP ranks.
-        if target_token_ids is None:
+        if target_token_ids is not None:
+            target_argmax = target_token_ids
+        elif row_ids is None:
             _, target_argmax = topk_select(target_logits, 1, tie="low")
             target_argmax = target_argmax.view(-1)
-        else:
-            target_argmax = target_token_ids
         rejection_greedy_sample_kernel[(batch_size,)](
             output_token_ids,
             verdict,
@@ -349,6 +390,7 @@ def rejection_sample(
             bonus_token_ids,
             bonus_logits_indices,
             num_spec_steps,
+            ROW_IDS=row_ids is not None,
             num_warps=1,
         )
     else:
@@ -391,6 +433,24 @@ def rejection_sample(
     return output_token_ids, verdict
 
 
+@triton.jit
+def _target_argmax_id(target_argmax_ptr, target_logits_indices_ptr, r, ROW_IDS):
+    """Target r's argmax: its own entry, or (``ROW_IDS``) its logits row's id."""
+    if ROW_IDS:
+        return tl.load(target_argmax_ptr + tl.load(target_logits_indices_ptr + r))
+    return tl.load(target_argmax_ptr + r)
+
+
+@triton.jit
+def _bonus_ids_ptr(bonus_token_ids_ptr, bonus_logits_indices_ptr, req_idx, ROW_IDS):
+    """Where ``_finish_request`` (reading at ``+ req_idx``) finds request
+    req_idx's bonus: its entry, or (``ROW_IDS``) its bonus row's id."""
+    if ROW_IDS:
+        brow = tl.load(bonus_logits_indices_ptr + req_idx)
+        return bonus_token_ids_ptr + brow - req_idx
+    return bonus_token_ids_ptr
+
+
 @triton.jit(do_not_specialize=["num_spec_steps"])
 # TODO use the same sampler as main model
 def rejection_greedy_sample_kernel(
@@ -399,10 +459,11 @@ def rejection_greedy_sample_kernel(
     cu_num_draft_tokens_ptr,  # [batch_size]
     input_ids_ptr,  # the step's input ids
     target_logits_indices_ptr,  # [num_tokens]
-    target_argmax_ptr,  # [num_tokens]
-    bonus_token_ids_ptr,  # [batch_size]
+    target_argmax_ptr,  # [num_tokens], or (ROW_IDS) every logits row's id
+    bonus_token_ids_ptr,  # [batch_size], or (ROW_IDS) every logits row's id
     bonus_logits_indices_ptr,  # [batch_size]
     num_spec_steps,
+    ROW_IDS: tl.constexpr = False,
 ):
     req_idx = tl.program_id(0)
 
@@ -423,7 +484,9 @@ def rejection_greedy_sample_kernel(
             draft_token_id = _draft_token(
                 input_ids_ptr, target_logits_indices_ptr, start_idx + pos
             )
-            target_argmax_id = tl.load(target_argmax_ptr + start_idx + pos)
+            target_argmax_id = _target_argmax_id(
+                target_argmax_ptr, target_logits_indices_ptr, start_idx + pos, ROW_IDS
+            )
             target_argmax_id = tl.cast(target_argmax_id, tl.int32)
             if draft_token_id != target_argmax_id:
                 # rejected = False
@@ -437,7 +500,7 @@ def rejection_greedy_sample_kernel(
     _finish_request(
         output_token_ids_ptr,
         verdict_ptr,
-        bonus_token_ids_ptr,
+        _bonus_ids_ptr(bonus_token_ids_ptr, bonus_logits_indices_ptr, req_idx, ROW_IDS),
         bonus_logits_indices_ptr,
         req_idx,
         num_draft_tokens,
@@ -454,12 +517,13 @@ def rejection_synthetic_sample_kernel(
     cu_num_draft_tokens_ptr,  # [batch_size]
     input_ids_ptr,  # the step's input ids
     target_logits_indices_ptr,  # [num_tokens]
-    target_argmax_ptr,  # [num_tokens]
-    bonus_token_ids_ptr,  # [batch_size]
+    target_argmax_ptr,  # [num_tokens], or (ROW_IDS) every logits row's id
+    bonus_token_ids_ptr,  # [batch_size], or (ROW_IDS) every logits row's id
     bonus_logits_indices_ptr,  # [batch_size]
     uniform_ptr,  # [num_tokens] — per-position U(0, 1) samples
     cond_rates_ptr,  # [num_spec_steps] — P(accept pos | accepted through pos-1)
     num_spec_steps,
+    ROW_IDS: tl.constexpr = False,
 ):
     req_idx = tl.program_id(0)
 
@@ -487,7 +551,10 @@ def rejection_synthetic_sample_kernel(
                 output_id = tl.cast(output_id, tl.int32)
             else:
                 # Reject: emit the target correction token and stop accepting.
-                output_id = tl.load(target_argmax_ptr + start_idx + pos)
+                output_id = _target_argmax_id(
+                    target_argmax_ptr, target_logits_indices_ptr, start_idx + pos,
+                    ROW_IDS,
+                )  # fmt: skip
                 output_id = tl.cast(output_id, tl.int32)
                 rejected = True
             num_bonus_token += 1
@@ -499,7 +566,7 @@ def rejection_synthetic_sample_kernel(
     _finish_request(
         output_token_ids_ptr,
         verdict_ptr,
-        bonus_token_ids_ptr,
+        _bonus_ids_ptr(bonus_token_ids_ptr, bonus_logits_indices_ptr, req_idx, ROW_IDS),
         bonus_logits_indices_ptr,
         req_idx,
         num_draft_tokens,

@@ -55,8 +55,15 @@ MEASURED_SHAPES = frozenset({(50016, 6144)})
 # 70-80, -102..-108 at 84-96, -80..-85 at 98-112); at M 113..192 the wave-group kernel (12-03, 30 rounds) is
 # -50..-53 us against tgemm.mm at 119-128 (8 tiles), -312..-320 at 133-144 (9), -283..-285 at 152-160 (10) and
 # -235..-238 at 168-192 (11-12): past 128 rows tgemm.mm's config takes two 128-row M tiles, ~600 us at every M.
-WIDE_SHAPES = frozenset({(200064, 6144)})
-WIDE_ROWS = (1, 192)
+#
+# (25008, 6144) is the DEP8 vocab shard of the all2all DP-sharded head (`ParallelLMHead._vocab_shard_logits`, 8 x the
+# padded rows, 64 at one request a rank): bit-identical to tgemm.mm (which has no tuned row for it on gfx1250) at
+# M = 64..768, faster at 64-256 (12-09, MI455X, graphs of 10, 5 interleaved rounds: 36.2 / 46.7 / 79.6 vs 43.3 / 61.0
+# / 100.7 us at M 64 / 128 / 192), slower at 320; served at those rows only (a TP8 head's shard has the same shape,
+# unmeasured below 64 rows). The DEP4 shard (50016, 6144) stays on tgemm.mm (its tuned opus config: 44.0 vs 54.2 us
+# at M 64).
+WIDE_SHAPES = {(200064, 6144): (1, 192), (25008, 6144): (64, 192)}
+WIDE_ROWS = (1, 192)  # the kernel's (lm_head_wide_launch's MMAX)
 # A/B switch (read at call time; a module attribute, not an env flag): False keeps tgemm.mm.
 _STREAM = True
 # Calls served, counted per call (a graph recording counts its captures).
@@ -171,10 +178,11 @@ def _common(x: torch.Tensor, w: torch.Tensor, bias) -> bool:
 
 
 def _wide(x: torch.Tensor, w: torch.Tensor, bias) -> bool:
+    rows = WIDE_SHAPES.get(tuple(w.shape))
     return (
-        x.dim() == 2
-        and WIDE_ROWS[0] <= x.shape[0] <= WIDE_ROWS[1]
-        and tuple(w.shape) in WIDE_SHAPES
+        rows is not None
+        and x.dim() == 2
+        and max(rows[0], WIDE_ROWS[0]) <= x.shape[0] <= min(rows[1], WIDE_ROWS[1])
         and _common(x, w, bias)
     )
 

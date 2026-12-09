@@ -1613,6 +1613,14 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "ATOM_DP_LM_HEAD_MODE": lambda: os.getenv(
         "ATOM_DP_LM_HEAD_MODE", "all2all"
     ).lower(),
+    # Under "all2all", an all-greedy verify (no logprobs, structured output,
+    # required channel or relaxed acceptance) takes each row's greedy pick off
+    # the all_to_all's receive (`dp_head_picks`) instead of the [rows, V]
+    # logits: no permute copy, row gathers or topk launches; the same ids and
+    # collectives. 0 keeps the logits.
+    "ATOM_DP_LM_HEAD_PICKS": lambda: (
+        os.getenv("ATOM_DP_LM_HEAD_PICKS", "1").lower() in ("1", "true")
+    ),
     # Pure-DP draft greedy argmax: shard the draft lm_head vocab across the DP
     # group so each rank reads [H, V/dp] instead of the full [H, V], exchanging
     # only the packed [N, 2]. Active only for a unified (rectangular) pure-DP

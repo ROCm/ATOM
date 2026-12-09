@@ -13,7 +13,7 @@ from aiter.tuned_gemm import tgemm
 from torch import nn
 
 from atom.distributed.ulysses_sp import sp_gather_rows, sp_is_enabled
-from atom.model_ops import lm_head_stream
+from atom.model_ops import dp_head_picks, lm_head_stream
 from atom.model_ops.lm_head_argmax import lm_head_argmax_pack, lm_head_draw_pack
 from atom.model_ops.utils import atom_parameter
 from atom.plugin import is_plugin_mode
@@ -402,7 +402,14 @@ class ParallelLMHead(VocabParallelEmbedding):
         vshard = self.num_embeddings // world
         vocab = slice(rank * vshard, (rank + 1) * vshard)
         bias = None if self.bias is None else self.bias[vocab]
-        return tgemm.mm(x, self.weight[vocab], bias)
+        weight = self.weight[vocab]
+        if bias is None:
+            # the TDM-streamed head where it serves this slice (`lm_head_stream`):
+            # tgemm.mm's bytes
+            logits = lm_head_stream.mm(x, weight)
+            if logits is not None:
+                return logits
+        return tgemm.mm(x, weight, bias)
 
     @staticmethod
     def payload_fits_row(x: torch.Tensor, payload: torch.Tensor) -> bool:
@@ -513,7 +520,34 @@ class ParallelLMHead(VocabParallelEmbedding):
             return False
         return get_forward_context().dp_metadata is not None
 
-    def _dp_sharded_logits(self, x: torch.Tensor, mode: str) -> torch.Tensor:
+    @staticmethod
+    def _a2a_exchange(logits_shard: torch.Tensor, dp_group) -> torch.Tensor:
+        """The all2all mode's exchange: every rank's rows of this rank's vocab
+        shard out, this rank's rows of every shard in (source major)."""
+        logits_shard = logits_shard.contiguous()
+        recv = torch.empty_like(logits_shard)
+        torch.distributed.all_to_all_single(
+            recv.view(-1), logits_shard.view(-1), group=dp_group.device_group
+        )
+        return recv
+
+    def dp_greedy_row_ids(self, x: torch.Tensor) -> torch.Tensor | None:
+        """``topk_select(self(x), 1, tie="low")`` ids, int32 ``[rows]``, of a
+        decode the all2all DP-sharded head serves; None on any other step (the
+        caller takes ``self(x)``). The same collectives as ``self(x)``, so a
+        rank may take either on its own: only what is read after the
+        all_to_all differs (`dp_head_picks`)."""
+        if (
+            is_plugin_mode()
+            or envs.ATOM_DP_LM_HEAD_MODE != "all2all"
+            or not self._can_use_dp_sharded_head(get_forward_context().context)
+        ):
+            return None
+        return self._dp_sharded_logits(x, "all2all", row_ids=True)
+
+    def _dp_sharded_logits(
+        self, x: torch.Tensor, mode: str, row_ids: bool = False
+    ) -> torch.Tensor:
         """This rank's own rows out of a DP-vocab-sharded lm_head.
 
         Shared front half: pad x to the DP-agreed ``running_tokens``, all-gather
@@ -525,7 +559,9 @@ class ParallelLMHead(VocabParallelEmbedding):
           ids, still packed as fp32 (drafting, or the decode head under
           ``ATOM_DP_LM_HEAD_MODE=argmax``; the caller narrows into its own).
         - ``"all2all"`` / ``"allgather"``: exchange full-vocab logits ->
-          ``[local_rows, vocab]`` (the decode head).
+          ``[local_rows, vocab]`` (the decode head); ``"all2all"`` with
+          ``row_ids``: each row's greedy pick instead, int32 ``[local_rows]``
+          (`dp_greedy_row_ids`).
         """
         dp_group = get_dp_group()
         dp_size = dp_group.world_size
@@ -561,11 +597,10 @@ class ParallelLMHead(VocabParallelEmbedding):
         if mode == "all2all":
             # Send each destination rank only the rows it owns; receive this
             # rank's rows on every peer's vocab shard.
-            logits_shard = logits_shard.contiguous()
-            recv = torch.empty_like(logits_shard)
-            torch.distributed.all_to_all_single(
-                recv.view(-1), logits_shard.view(-1), group=dp_group.device_group
-            )
+            recv = self._a2a_exchange(logits_shard, dp_group)
+            if row_ids:
+                # each row's greedy pick off the receive itself (`dp_head_picks`)
+                return dp_head_picks.row_ids(recv, dp_size, max_rows, local_rows)
             # recv is source-major [dp_size, max_rows, vshard]; the sampler wants
             # the vocab shards along dim 1. That (dp <-> rows) swap is
             # non-contiguous, so the reshape copies -- slice to the real rows
