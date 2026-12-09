@@ -49,10 +49,11 @@ def _scratch(rows, w8, nblocks, write_idx, state16, replay_cap, tmp_path, monkey
     return r["scratch"], r["vgpr_spill"]
 
 
-# the recurrent-state pool (fp16 or not) and ReplaySSM (off, or the served cap)
-# are independent deployment settings
+# the recurrent-state pool (fp16 or not) and ReplaySSM are independent
+# deployment settings; ReplaySSM off, at its default cap
+# (ATOM_REPLAYSSM_CACHE_LEN 16) and at 24 (the cap sizes K1's record staging)
 POOL = pytest.mark.parametrize("state16", [False, True])
-REPLAY = pytest.mark.parametrize("replay_cap", [0, 24])
+REPLAY = pytest.mark.parametrize("replay_cap", [0, 16, 24])
 
 
 @REPLAY

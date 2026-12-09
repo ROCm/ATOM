@@ -30,7 +30,11 @@ LEAN = {30: LEAN_STAGING[(25, 5, False)], 40: LEAN_STAGING[(45, 5, False)]}
 def test_lean_staging_writes_what_the_default_writes(rows, replay):
     requests = rows // 5
     if replay:
-        h_rec = tuple(4 * (r % 4) - (r == 0) for r in range(requests))
+        # the odd requests flush (h_rec + 2 * window > cap 24: 15 .. 19 records),
+        # the even ones replay without one (-1: none committed, 0 or 8)
+        h_rec = tuple(
+            15 + r // 2 if r % 2 else 4 * (r % 4) - (r == 0) for r in range(requests)
+        )
         flush = tuple(r % 2 == 1 for r in range(requests))
         case = _case(requests, 5, 24, h_rec, flush)
     else:
@@ -45,6 +49,9 @@ def test_lean_staging_writes_what_the_default_writes(rows, replay):
         assert not k1.lds_refusal(key)
         runs[name] = _launch(replace(case, key=key), state16=True)
     assert runs["default"]["core"].any(), "K1 wrote no core rows"
+    # the states K1 stored: every slot plain; under ReplaySSM a flushed checkpoint
+    moved = (runs["default"]["rstate"] != case.pool).flatten(1).any(1)
+    assert set(moved.nonzero().flatten().tolist()) == case.changed
     for name in [*case.written, "rstate"]:
         assert torch.equal(
             _bits(runs["lean"][name]), _bits(runs["default"][name])
