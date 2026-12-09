@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+// Copyright (c) 2026 ATOM Project Contributors
 //! The tiers a worker's engine takes a prompt's KV from, with `--kv-events`, nearest
 //! first: its device cache, the device pools of its share group, and the store it reads.
 //! What the router knows of a prompt at one worker is one `TieredHit`, what a token of
