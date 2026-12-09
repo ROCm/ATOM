@@ -193,7 +193,8 @@ def profile_mixed_memory(runner) -> tuple[int, int]:
         torch.cuda.empty_cache()
         fixed = torch.cuda.memory_allocated()
         metrics = runner.gpu_forward_metrics
-        runner.gpu_forward_metrics = None
+        stage_metrics = getattr(runner, "pp_stage_metrics", None)
+        runner.gpu_forward_metrics = runner.pp_stage_metrics = None
         try:
             for long_context in (False, True):
                 for prefill, n_decode, q in shapes:
@@ -235,6 +236,7 @@ def profile_mixed_memory(runner) -> tuple[int, int]:
                     del batch
         finally:
             runner.gpu_forward_metrics = metrics
+            runner.pp_stage_metrics = stage_metrics
             # Profiling uses synthetic request IDs. Drain their copies before
             # dropping the confidence generations the first real decode reads.
             torch.cuda.synchronize()

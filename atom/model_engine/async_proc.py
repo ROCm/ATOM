@@ -35,6 +35,7 @@ from aiter.dist.shm_broadcast import MessageQueue
 
 from atom.config import fly_ar_pull_default, local_device_index, quick_reduce_int4
 from atom.kv_transfer.disaggregation import KVConnectorOutput, KVOutputAggregator
+from atom.metrics.gc_pause import install_gc_pause_metrics
 from atom.model_engine.block_table_codec import (
     FORWARD_RPC,
     BlockTableDeltaDecoder,
@@ -51,6 +52,7 @@ from atom.model_engine.collective_rpc import (
 )
 from atom.process_env import setup_model_runner_process
 from atom.utils import (
+    engine_process_name,
     envs,
     get_engine_inbound_addr,
     get_mp_context,
@@ -183,6 +185,7 @@ class AsyncIOProc:
         # happens later, via the EngineCore's `freeze_gc_heap` RPC.
         tune_gc()
         maybe_attach_gc_debug_callback(name)
+        install_gc_pause_metrics(f"{engine_process_name(args[0])}/{name}")
 
         # NUMA-local CPU/memory pinning (see atom.utils.numa_utils): the node
         # of the GPU ModelRunner picks (`local_device_index`), gated by
