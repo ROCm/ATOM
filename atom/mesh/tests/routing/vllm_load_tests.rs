@@ -17,17 +17,23 @@ async fn metrics_server(body: &'static str) -> String {
 }
 
 /// Engine 0: 3 running, 1 waiting, KV 0.5. Engine 1: 2 running, 0 waiting, KV 0.25.
+/// Each metric stands under its `# TYPE` line, as in what vLLM serves.
 const TWO_ENGINES: &str = r#"
 # HELP vllm:num_requests_running Number of requests in model execution batches.
 # TYPE vllm:num_requests_running gauge
 vllm:num_requests_running{engine="0",model_name="m"} 3.0
 vllm:num_requests_running{engine="1",model_name="m"} 2.0
+# TYPE vllm:num_requests_waiting gauge
 vllm:num_requests_waiting{engine="0",model_name="m"} 1.0
 vllm:num_requests_waiting{engine="1",model_name="m"} 0.0
+# TYPE vllm:num_requests_waiting_by_reason gauge
 vllm:num_requests_waiting_by_reason{engine="0",model_name="m",reason="capacity"} 7.0
+# TYPE vllm:kv_cache_usage_perc gauge
 vllm:kv_cache_usage_perc{engine="0",model_name="m"} 0.5
 vllm:kv_cache_usage_perc{engine="1",model_name="m"} 0.25
+# TYPE vllm:prompt_tokens_total counter
 vllm:prompt_tokens_total{engine="0",model_name="m"} 1234.0
+# TYPE vllm:engine_sleep_state gauge
 vllm:engine_sleep_state{engine="0",model_name="m",sleep_state="awake"} 1.0
 vllm:engine_sleep_state{engine="1",model_name="m",sleep_state="awake"} 1.0
 "#;
@@ -36,23 +42,33 @@ vllm:engine_sleep_state{engine="1",model_name="m",sleep_state="awake"} 1.0
 /// as served on MI355X by vLLM 0.32: the load gauges have no sample yet, while
 /// `vllm:engine_sleep_state` lists every engine.
 const DP2_BEFORE_ANY_REQUEST: &str = r#"
+# HELP vllm:num_requests_running Multiprocess metric
 # TYPE vllm:num_requests_running gauge
+# HELP vllm:num_requests_waiting Multiprocess metric
 # TYPE vllm:num_requests_waiting gauge
+# HELP vllm:kv_cache_usage_perc Multiprocess metric
 # TYPE vllm:kv_cache_usage_perc gauge
+# HELP vllm:engine_sleep_state Multiprocess metric
 # TYPE vllm:engine_sleep_state gauge
 vllm:engine_sleep_state{engine="0",model_name="m",sleep_state="awake"} 1.0
 vllm:engine_sleep_state{engine="1",model_name="m",sleep_state="awake"} 1.0
 vllm:engine_sleep_state{engine="0",model_name="m",sleep_state="discard_all"} 0.0
 vllm:engine_sleep_state{engine="1",model_name="m",sleep_state="discard_all"} 0.0
+# HELP vllm:prompt_tokens_total Multiprocess metric
+# TYPE vllm:prompt_tokens_total counter
 vllm:prompt_tokens_total{engine="0",model_name="m"} 0.0
 vllm:prompt_tokens_total{engine="1",model_name="m"} 0.0
 "#;
 
 /// The same server after one request reached engine 0 only: only engine 0 has gauges.
 const DP2_AFTER_ENGINE_0_SERVED: &str = r#"
+# TYPE vllm:num_requests_running gauge
 vllm:num_requests_running{engine="0",model_name="m"} 0.0
+# TYPE vllm:num_requests_waiting gauge
 vllm:num_requests_waiting{engine="0",model_name="m"} 0.0
+# TYPE vllm:kv_cache_usage_perc gauge
 vllm:kv_cache_usage_perc{engine="0",model_name="m"} 0.0
+# TYPE vllm:engine_sleep_state gauge
 vllm:engine_sleep_state{engine="0",model_name="m",sleep_state="awake"} 1.0
 vllm:engine_sleep_state{engine="1",model_name="m",sleep_state="awake"} 1.0
 "#;
@@ -86,8 +102,11 @@ async fn engine_split_gives_each_rank_its_engine_and_a_rankless_worker_every_eng
     let dp = metrics_server(TWO_ENGINES).await;
     // A full cache caps the KV tie-break at 999.
     let single = metrics_server(
-        "vllm:num_requests_running{engine=\"0\",model_name=\"m\"} 0.0\n\
+        "# TYPE vllm:num_requests_running gauge\n\
+         vllm:num_requests_running{engine=\"0\",model_name=\"m\"} 0.0\n\
+         # TYPE vllm:num_requests_waiting gauge\n\
          vllm:num_requests_waiting{engine=\"0\",model_name=\"m\"} 2.0\n\
+         # TYPE vllm:kv_cache_usage_perc gauge\n\
          vllm:kv_cache_usage_perc{engine=\"0\",model_name=\"m\"} 1.0\n",
     )
     .await;
@@ -138,7 +157,9 @@ async fn dp_discovery_counts_an_engine_that_has_served_no_request() {
 async fn failed_read_drops_the_stale_value_and_falls_back_to_request_counts() {
     let up = metrics_server(TWO_ENGINES).await;
     let no_kv = metrics_server(
-        "vllm:num_requests_running{engine=\"0\",model_name=\"m\"} 0.0\n\
+        "# TYPE vllm:num_requests_running gauge\n\
+         vllm:num_requests_running{engine=\"0\",model_name=\"m\"} 0.0\n\
+         # TYPE vllm:num_requests_waiting gauge\n\
          vllm:num_requests_waiting{engine=\"0\",model_name=\"m\"} 0.0\n",
     )
     .await;
