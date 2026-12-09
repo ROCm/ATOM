@@ -482,6 +482,11 @@ class LLMEngine:
                 # state pool is -- opposite fixes, so it cannot be folded in.
                 "checkpoints_orphaned",
                 "checkpoints_demoted",
+                # ATOM_SCHED_DROP_SUPERSEDED_CKPT; absent (0) without PAGE images.
+                "checkpoints_superseded",
+                "checkpoints_superseded_deferred",
+                "checkpoints_superseded_after_offload",
+                "supersede_landings",
                 "demands_recorded",
                 "demands_declined_no_room",
                 "demands_dropped_at_grid_hit",
@@ -607,6 +612,10 @@ class LLMEngine:
             "checkpoints_evicted",
             "checkpoints_orphaned",
             "checkpoints_demoted",
+            "checkpoints_superseded",
+            "checkpoints_superseded_deferred",
+            "checkpoints_superseded_after_offload",
+            "supersede_landings",
             "demands_recorded",
             "demands_declined_no_room",
             "demands_dropped_at_grid_hit",

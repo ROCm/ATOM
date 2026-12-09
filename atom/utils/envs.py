@@ -311,15 +311,15 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "ATOM_SCHED_ANCHOR_TIER_CHUNK": lambda: _flag_env(
         "ATOM_SCHED_ANCHOR_TIER_CHUNK", "0"
     ),
-    # LMCache MP native-state saves for a request that finishes before its
-    # prompt-end checkpoint is READY (every max_tokens=1 warm-up request): keep
-    # its blocks until the filed checkpoint lands, then save it. Off by default.
+    # LMCache MP native-state saves for a request that finishes while its
+    # prompt-end image is still being stored (every max_tokens=1 warm-up
+    # request): keep the save open until the image lands. Off by default.
     "ATOM_SCHED_SAVE_PENDING_CKPT": lambda: _flag_env(
         "ATOM_SCHED_SAVE_PENDING_CKPT", "0"
     ),
-    # Release a PAGE state checkpoint once a deeper one on the same prompt
-    # chain is READY (the stale prompt-end anchors of earlier turns), instead of
-    # keeping it until its boundary block is evicted. Off by default.
+    # Release an earlier turn's PAGE prompt-end anchor once a deeper image on
+    # the same prompt chain is READY, instead of keeping it until the LRU
+    # reaches it. Rungs and decode images are kept. Off by default.
     "ATOM_SCHED_DROP_SUPERSEDED_CKPT": lambda: _flag_env(
         "ATOM_SCHED_DROP_SUPERSEDED_CKPT", "0"
     ),

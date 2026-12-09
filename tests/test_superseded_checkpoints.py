@@ -24,6 +24,7 @@ def coordinator(units=40):
         PagedStateCheckpointSpec(10, 25, "layout-v1", image_bytes=25),
         enabled=True,
     )
+    c.anchor_of = lambda s: getattr(s, "anchor_hash", -1)
     return c
 
 
@@ -34,6 +35,9 @@ def seq(slot=5):
 
 
 def land(c, s, h):
+    """Store `h` for `s`, its prompt-end anchor unless `s` names another."""
+    if not hasattr(s, "anchor_hash"):
+        s.anchor_hash = h
     c.checkpoint(s, 0, h)
     (_op,), _ = c.take_checkpoint_ops()
     c.complete_previous_batch()
@@ -69,6 +73,42 @@ def test_another_branch_keeps_its_image():
     land(c, sa, 11)
     land(c, sb, 23)  # b's chain does not contain 11
     assert c.store.contains(11) and c.store.contains(23)
+
+
+def test_rungs_and_decode_images_release_no_anchor_and_rungs_stay():
+    """Only earlier prompt-end anchors go: a rung (demand, ladder) at a shared
+    header serves every session forking there, and a decode image past the
+    prompt supersedes nothing (the next turn may fall back to the anchor)."""
+    c = coordinator()
+    chain = [10, 11, 12, 13]
+    c.chain_of = lambda s: chain
+    rung = seq()
+    rung.anchor_hash = 13  # this request's anchor is elsewhere
+    land(c, rung, 11)
+    land(c, seq(), 13)
+    assert c.store.contains(11)  # a rung is kept
+    land(c, seq(), 12)  # an anchor under 13's chain ...
+    decode = seq()
+    decode.anchor_hash = 12
+    land(c, decode, 99)  # ... and a decode image of the same request
+    assert c.store.contains(12) and c.store.contains(99)
+    assert c.checkpoint_fates()["checkpoints_superseded"] == 0
+
+
+def test_a_scratch_published_anchor_is_released_too():
+    c = coordinator()
+    chain = [10, 11, 12, 13]
+    c.chain_of = lambda s: chain
+    c._scratch = type("Scratch", (), {"release": lambda self, slot: None})()
+    first = seq()
+    first.midstep_anchor_pos = 8  # this forward's anchor position
+    c.publish_midstep([(3, 8, 11)], first)  # the anchor, written mid-forward
+    c._take_scratch_stores(4)
+    (_op,), _ = c.take_checkpoint_ops()  # carries the scratch store
+    c.complete_previous_batch()
+    assert c.store.contains(11)
+    land(c, seq(), 13)
+    assert not c.store.contains(11)
 
 
 def test_a_pinned_image_is_unindexed_and_released_when_the_pin_drops():
@@ -127,6 +167,9 @@ def test_the_block_manager_wires_the_full_chain(monkeypatch, seq_factory):
     s = seq_factory(list(range(1, 22)))  # 5 full blocks of 4
     assert bm.paged_state_checkpoints.chain_of(s) == bm.full_prompt_chain(s)
     assert len(bm.full_prompt_chain(s)) == 5
+    assert bm.paged_state_checkpoints.anchor_of(s) == -1  # no anchor placed
+    s.checkpoint_end_pos = 12
+    assert bm.prompt_anchor_hash(s) == bm.full_prompt_chain(s)[2]
     monkeypatch.setenv("ATOM_SCHED_DROP_SUPERSEDED_CKPT", "0")
     off = BlockManager(ckpt_config(), state_runtime=PAGED_COPY_RUNTIME)
     assert off.paged_state_checkpoints.chain_of is None

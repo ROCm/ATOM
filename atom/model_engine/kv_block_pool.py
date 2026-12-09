@@ -114,6 +114,11 @@ class KVBlockPool(ABC):
         (`set_retention`); empty for a pool that orders no claims."""
         return {}
 
+    def next_reusable_rank(self) -> int | None:
+        """Rank of the claim on the block `next_reusable_release` describes,
+        None when it is unclaimed."""
+        return None
+
     def set_retention(self, rank_of_hash: dict[int, int] | None) -> None:
         """Spend the content the waiting queue claims last
         (`ATOM_SCHED_RETAIN_WAITING_PREFIX`). A pool that orders no claims

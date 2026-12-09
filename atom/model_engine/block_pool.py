@@ -400,6 +400,16 @@ class BlockPool(KVBlockPool):
                 self._cached[block_id] = released
                 self._cached.move_to_end(block_id, last=False)
 
+    def next_reusable_rank(self) -> int | None:
+        """Waiting rank of the block `next_reusable_release` describes: None
+        when that block is unclaimed or there is none."""
+        if not self._retain_rank:
+            return None
+        self._set_aside_front()
+        if self._cached or self._protected or not self._retained:
+            return None
+        return max(self._retained)
+
     def _set_aside_front(self) -> None:
         """Set aside the claimed blocks at the front of both cached halves, and
         drop the stale entries there, up to the first unclaimed live block."""

@@ -1278,6 +1278,13 @@ class Scheduler:
                     "chunk (ATOM_SCHED_ANCHOR_TIER_CHUNK)",
                     tier_chunk,
                 )
+            else:
+                logger.warning(
+                    "ATOM_SCHED_ANCHOR_TIER_CHUNK: the connector reports no tier "
+                    "chunk coarser than the hash block (%d tokens); anchors stay "
+                    "where they are",
+                    tier_chunk,
+                )
 
         from atom.distributed.kv_events import (
             EventPublisher as _EventPublisher,

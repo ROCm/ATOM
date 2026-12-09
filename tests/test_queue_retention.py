@@ -15,6 +15,7 @@ import random
 
 import pytest
 from conftest import MockConfig
+from test_state_checkpoint import TestPromptEndAnchorTemplateMargin as _GridBase
 
 from atom.model_engine.block_manager import BlockManager
 from atom.model_engine.block_pool import BlockPool
@@ -239,6 +240,48 @@ class TestCheckpointVictim:
         assert store.ensure_free_units(6)
         assert pool.num_free >= 6
 
+    @pytest.fixture
+    def clocked(self, monkeypatch):
+        """A store over 4 units (3 a checkpoint) on a hand-set clock."""
+        from atom.model_engine import block_pool, page_unit_checkpoint
+
+        clock = [1.0]
+        monkeypatch.setattr(block_pool, "monotonic", lambda: clock[0])
+        monkeypatch.setattr(page_unit_checkpoint, "monotonic", lambda: clock[0])
+        pool, store = make_store(num_units=4)
+        return clock, pool, store
+
+    def test_a_claimed_checkpoint_outlives_an_unclaimed_newer_block(self, clocked):
+        """Across kinds (#3700's single LRU) the claim comes before the time."""
+        clock, pool, store = clocked
+        ready(store, 777)  # last used at t=1
+        clock[0] = 2.0
+        cached_block(pool, 50)  # unclaimed, released at t=2
+        pool.set_retention({777: 0})
+        assert store.ensure_free_units(1)
+        assert store.contains(777)
+        assert pool.block(pool.pop()).hash == 50
+
+    def test_a_claimed_block_outlives_an_unclaimed_newer_checkpoint(self, clocked):
+        clock, pool, store = clocked
+        block = cached_block(pool, 50)  # released at t=1
+        clock[0] = 2.0
+        ready(store, 888)  # unclaimed, last used at t=2
+        pool.set_retention({50: 0})
+        assert store.ensure_free_units(1)
+        assert not store.contains(888)
+        assert pool.pop() != block
+
+    def test_between_claims_the_later_request_loses_first(self, clocked):
+        clock, pool, store = clocked
+        ready(store, 777)  # t=1, claimed by the head
+        clock[0] = 2.0
+        block = cached_block(pool, 50)  # t=2, claimed by the request behind it
+        pool.set_retention({777: 0, 50: 1})
+        assert store.ensure_free_units(1)
+        assert store.contains(777)
+        assert pool.pop() == block
+
 
 def prefix_bm(num_blocks=8):
     return BlockManager(
@@ -428,3 +471,25 @@ def test_the_scheduler_reads_the_chunk_behind_the_offload_shell(monkeypatch):
         monkeypatch.setenv("ATOM_SCHED_ANCHOR_TIER_CHUNK", "1")
         on = Scheduler(MockConfig(enable_prefix_caching=True, kv_cache_block_size=4))
         assert on.block_manager._anchor_chunk_tokens == 8, cls.__name__
+
+
+class TestTierChunkFloorsTheDemandToo(_GridBase):
+    """Main's grid contract (two forwards a turn, no demand cut above a
+    floored anchor) with the floor from `ATOM_SCHED_ANCHOR_TIER_CHUNK`
+    instead of the joint load."""
+
+    def _grid_bm(self, interval=-1):
+        self._monkeypatch.setenv("ATOM_STATE_CHECKPOINT_DEMAND", "1")
+        bm = self._bm(interval=interval)
+        assert bm._joint_chunk_tokens == 0
+        assert bm.align_anchor_to_tier_chunk(self.CHUNK)
+        return bm
+
+
+for _name in [n for n in vars(_GridBase) if n.startswith("test_")]:
+    if _name not in (
+        "test_the_next_turn_cuts_no_demand_above_the_floored_anchor",
+        "test_a_conversation_takes_two_forwards_a_turn",
+        "test_the_next_turn_resumes_under_one_chunk_below_the_prompt_end",
+    ):
+        setattr(TestTierChunkFloorsTheDemandToo, _name, None)

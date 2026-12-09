@@ -440,6 +440,7 @@ class BlockManager:
             )
             if envs.ATOM_SCHED_DROP_SUPERSEDED_CKPT:
                 self.paged_state_checkpoints.chain_of = self.full_prompt_chain
+                self.paged_state_checkpoints.anchor_of = self.prompt_anchor_hash
         # The rolling state class: per-request slots plus a content index over
         # the free ones. A checkpoint IS a free slot whose content is still
         # valid, so it holds no capacity of its own and never blocks admission.
@@ -990,6 +991,12 @@ class BlockManager:
             for i in range(len(chain), n):
                 h = self._block_hash(seq, chain, i, h)
         return chain
+
+    def prompt_anchor_hash(self, seq: Sequence) -> int:
+        """The hash `seq`'s prompt-end anchor is filed under, -1 without one."""
+        n = seq.checkpoint_end_pos // self.hash_block_size
+        chain = self.full_prompt_chain(seq)
+        return chain[n - 1] if 0 < n <= len(chain) else -1
 
     def clear_waiting_retention(self) -> None:
         self.kv.set_retention(None)
@@ -3042,9 +3049,9 @@ class BlockManager:
         # hit included (`scheduler._cut_floor` lets it land there).
         if seq.replays_hit:
             demand = 0
-        # Onto the LMCache chunk grid when the joint load serves this tier, as
-        # the prompt-end anchor is (`_record_checkpoint_end`), and for the same
-        # missing chunk. A demand sits where prompts fork, so the chunk covering
+        # Onto the LMCache chunk grid when the joint load serves this tier (or
+        # the anchor floor, `ATOM_SCHED_ANCHOR_TIER_CHUNK`), as the prompt-end
+        # anchor is (`_record_checkpoint_end`), and for the same missing chunk. A demand sits where prompts fork, so the chunk covering
         # it also holds tokens past the fork, and LMCache keys a chunk by all of
         # its tokens: the next fork's lookup stops at the chunk floor. Once the
         # prefix leaves HBM, `_joint_kv_boundary` takes rungs only up to that
@@ -3068,7 +3075,7 @@ class BlockManager:
         # for as long as the prefix stays in HBM, where one more cut would
         # have let them resume at S. A hit at 0 is no floored anchor (one under
         # a chunk never is), so a short shared header keeps its rung.
-        chunk = self._joint_chunk_tokens
+        chunk = self._joint_chunk_tokens or self._anchor_chunk_tokens
         hit_tokens = hit * self.hash_block_size
         if (
             demand

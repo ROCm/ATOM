@@ -324,9 +324,11 @@ class PageUnitCheckpointStore:
         self.offload_nominations_dropped = 0
         # `ATOM_SCHED_DROP_SUPERSEDED_CKPT`: checkpoint id -> the prompt-chain
         # hashes in front of its boundary, filed when its store begins. Once it
-        # is READY, every other READY unpinned checkpoint under one of those
-        # hashes is released (`_release_superseded`).
+        # is READY, every other READY prompt-end anchor under one of those
+        # hashes is released (`_release_superseded`). `_anchors` holds the ids
+        # filed as a request's prompt-end anchor; rungs and forks are kept.
         self._supersedes: dict[int, frozenset[int]] = {}
+        self._anchors: set[int] = set()
         self.superseded = 0
         # Of those, pinned (restore or offload in flight) when superseded:
         # unindexed at once, units back when the pin drops (as `unindex`).
@@ -499,6 +501,22 @@ class PageUnitCheckpointStore:
         released = self.pool.next_reusable_release()
         if released is None or not self._lru:
             return -1
+        rank_of = self.pool.retention
+        if rank_of:
+            # Queue-aware retention: unclaimed content goes before claimed
+            # content of either kind, a later claim before an earlier one,
+            # and only equal claims are weighed by time.
+            block = self.pool.next_reusable_rank()
+            if block is None and next(iter(self._lru.values())) >= released:
+                return -1  # no image is older than an unclaimed block
+            block = -1 if block is None else block
+            victim = self._next_victim()
+            if victim < 0:
+                return -1
+            image = rank_of.get(self.records[victim].prefix_hash, -1)
+            if image != block:
+                return victim if (image < 0 or image > block >= 0) else -1
+            return victim if self._lru[victim] < released else -1
         if next(iter(self._lru.values())) >= released:
             return -1
         victim = self._next_victim()
@@ -1086,20 +1104,29 @@ class PageUnitCheckpointStore:
         self._release_record(checkpoint_id)
         self.evictions += 1
 
-    def note_supersedes(self, prefix_hash: int, hashes: frozenset[int]) -> None:
+    def note_supersedes(
+        self, prefix_hash: int, hashes: frozenset[int], anchor: bool
+    ) -> None:
         """File the interior prompt-chain hashes a store being made at
-        `prefix_hash` supersedes; acted on once that store is READY."""
+        `prefix_hash` supersedes, acted on once that store is READY, and
+        whether the image is a prompt-end anchor (the only kind released)."""
         checkpoint_id = self._pending_by_hash.get(prefix_hash, -1)
-        if checkpoint_id >= 0 and hashes:
+        if checkpoint_id < 0:
+            return
+        if anchor:
+            self._anchors.add(checkpoint_id)
+        if hashes:
             self._supersedes[checkpoint_id] = hashes
 
     def _release_superseded(self, hashes: frozenset[int], keep: int) -> None:
-        """Release READY unpinned checkpoints filed under `hashes`.
+        """Release READY prompt-end anchors filed under `hashes`.
 
-        Each such image sits at an interior boundary of a prompt whose own,
-        deeper image just landed: a resume along that prompt takes the deeper
-        one (`resumable_hit` scans right to left), so the interior image only
-        serves a request that diverges exactly there. Meanwhile it holds a whole
+        Each such image is an earlier turn's anchor at an interior boundary of
+        a prompt whose own, deeper image just landed: a resume along that
+        prompt takes the deeper one (`resumable_hit` scans right to left), so
+        the old anchor serves only a request that diverges between the two.
+        Rungs (demand, ladder) are kept: one at a shared header serves every
+        session that forks there. Meanwhile an old anchor holds a whole
         image of units until the LRU reaches it (`_colder_victim`), and every
         past turn leaves one, so stale images crowd out the prefixes the next
         turns need. `demote` reaches the same image only once its successor is
@@ -1114,7 +1141,11 @@ class PageUnitCheckpointStore:
         hit = False
         offloading = {pin.checkpoint_id for pin in self._offload_pins.values()}
         for prefix_hash, checkpoint_id in list(self.hash_to_checkpoint.items()):
-            if checkpoint_id == keep or prefix_hash not in hashes:
+            if (
+                checkpoint_id == keep
+                or prefix_hash not in hashes
+                or checkpoint_id not in self._anchors
+            ):
                 continue
             record = self.records[checkpoint_id]
             if record.state != READY:
@@ -1158,6 +1189,7 @@ class PageUnitCheckpointStore:
 
     def _release_record(self, checkpoint_id: int) -> None:
         self._supersedes.pop(checkpoint_id, None)
+        self._anchors.discard(checkpoint_id)
         self._supersede_after_offload.discard(checkpoint_id)
         record = self.records.pop(checkpoint_id)
         self._note_change(record.prefix_hash)
@@ -1216,8 +1248,11 @@ class PagedStateCheckpointCoordinator:
     ) -> None:
         self.enabled = enabled
         # `ATOM_SCHED_DROP_SUPERSEDED_CKPT`: seq -> its full prompt-block hash
-        # chain (`BlockManager.full_prompt_chain`); None = keep every image.
+        # chain (`BlockManager.full_prompt_chain`), and seq -> the hash its
+        # prompt-end anchor is filed under (`BlockManager.prompt_anchor_hash`);
+        # None = keep every image.
         self.chain_of = None
+        self.anchor_of = None
         self.readable_midstep = bool(readable_midstep)
         self.decode_keep = decode_keep
         # The state pool scratch slots are borrowed from, and how many stores
@@ -1227,7 +1262,7 @@ class PagedStateCheckpointCoordinator:
         self._scratch = None
         self._max_ops_per_batch = 0
         # Published `(hash, scratch slot)` not yet begun, oldest first.
-        self._scratch_queued: list[tuple] = []  # (hash, slot, seq or None)
+        self._scratch_queued: list[tuple] = []  # (hash, slot, seq or None, anchor)
         # Scratch slots whose store rides the batch built last pass.
         self._scratch_issued: list[int] = []
         # The CPU tier beneath this one, or None. Not a member of
@@ -1330,8 +1365,9 @@ class PagedStateCheckpointCoordinator:
         `take_checkpoint_ops` and READY one batch after that, the same two
         steps `checkpoint`'s boundaries take.
         """
-        for slot, _pos, h in reservations:
-            self._scratch_queued.append((h, slot, seq))
+        for slot, pos, h in reservations:
+            anchor = seq is not None and pos == getattr(seq, "midstep_anchor_pos", 0)
+            self._scratch_queued.append((h, slot, seq, anchor))
             if seq is not None:
                 self._stored_by.setdefault(id(seq), []).append(h)
 
@@ -1340,22 +1376,21 @@ class PagedStateCheckpointCoordinator:
         for slot, _pos, _h in reservations:
             self._scratch.release(slot)
 
-    def _note_supersedes(self, seq, h: int) -> None:
+    def _note_supersedes(self, seq, h: int, anchor: bool) -> None:
         """`ATOM_SCHED_DROP_SUPERSEDED_CKPT`: file the prompt-chain hashes in
-        front of `h` with the store just begun at `h` (`note_supersedes`)."""
+        front of `h` with the store just begun at `h` (`note_supersedes`). A
+        decode image (past the prompt) supersedes nothing: the next turn may
+        re-render the response and fall back to the prompt-end anchor."""
         if self.chain_of is None:
             return
         chain = self.chain_of(seq)
-        try:
-            interior = chain[: chain.index(h)]
-        except ValueError:  # past the prompt (a decode image)
-            interior = chain
-        self.store.note_supersedes(h, frozenset(interior))
+        if h in chain:
+            self.store.note_supersedes(h, frozenset(chain[: chain.index(h)]), anchor)
 
     def _take_scratch_stores(self, budget: int) -> None:
         """Begin queued scratch stores, at most `budget` of them."""
         queued, self._scratch_queued = self._scratch_queued, []
-        for i, (h, slot, seq) in enumerate(queued):
+        for i, (h, slot, seq, anchor) in enumerate(queued):
             if budget <= 0:
                 self._scratch_queued = queued[i:]
                 return
@@ -1374,7 +1409,7 @@ class PagedStateCheckpointCoordinator:
             self.checkpoints_kept += 1
             budget -= 1
             if seq is not None:
-                self._note_supersedes(seq, h)
+                self._note_supersedes(seq, h, anchor)
 
     def resumable_hit(
         self,
@@ -1554,7 +1589,9 @@ class PagedStateCheckpointCoordinator:
             if op is None:
                 self.checkpoints_dropped += 1
                 continue
-            self._note_supersedes(seq, h)
+            self._note_supersedes(
+                seq, h, self.anchor_of is not None and self.anchor_of(seq) == h
+            )
             if build:
                 scratch = self._scratch.pop()
                 self._scratch_issued.append(scratch)
@@ -1643,17 +1680,6 @@ class PagedStateCheckpointCoordinator:
 
     def release_suspended_restore(self, restore: SuspendedCheckpointRestore) -> None:
         self.store.release_suspended_restore(restore)
-
-    def contains_or_pending(self, h: int) -> bool:
-        """Whether an image for `h` is READY, being stored, or filed to be
-        stored by the next drains (`checkpoint` / `checkpoint_when_scheduled`).
-        A filed one can still be dropped (`take_checkpoint_ops`); callers that
-        wait on it must ask again rather than assume it lands."""
-        if self.store.contains_or_pending(h):
-            return True
-        return any(
-            key[1] == h for filed in (self._pending, self._staged) for key in filed
-        )
 
     def contains(self, h: int) -> bool:
         """Whether HBM holds a READY image for `h` right now.

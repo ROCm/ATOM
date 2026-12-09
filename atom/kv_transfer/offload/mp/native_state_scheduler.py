@@ -418,20 +418,22 @@ class NativeStateLMCacheMPConnectorScheduler(LMCacheMPConnectorScheduler):
 
     def _has_pending_save(self, seq: Any) -> bool:
         """Base answer, plus (`ATOM_SCHED_SAVE_PENDING_CKPT`) a finished request
-        whose save boundary is still on its way.
+        whose save boundary is still landing.
 
-        A request that ends in the step its prompt-end checkpoint is filed --
-        every `max_tokens=1` warm-up request -- reaches `request_finished` before
-        that checkpoint is READY (it is stored by the next drain and READY a
-        batch later). `_save_frontier` accepts only a READY image, so the base
-        answer is "nothing to save", the tracker is dropped and the prefix never
-        reaches the tier. With the switch on, a chunk-aligned boundary in
-        (saved, computed] whose checkpoint is READY, being stored or filed counts
-        as a pending save: `should_defer_free` keeps the request's blocks and
-        state slot, the drain stores the image, and the ordinary save loop emits
-        it. A filed image that is dropped instead turns this False on the next
-        ask (`Scheduler` re-asks deferred requests while the switch is on).
-        Pure: reads only.
+        A request that ends right after the step that files its prompt-end
+        checkpoint (every `max_tokens=1` warm-up request) reaches
+        `request_finished` before that image is READY. `_save_frontier`
+        accepts only a READY image, so the base answer is "nothing to save",
+        the tracker is dropped and the prefix never reaches the tier. With the
+        switch on, a chunk-aligned boundary in (saved, computed] whose image is
+        READY or already being stored counts as a pending save: the request's
+        save stays open, the store lands a batch later and the ordinary save
+        loop emits it (a late save reacquires the prefix by hash). An image
+        still only filed does not count: teardown drops it (`forget_pending`)
+        and an idle engine would never drain it. Under deferred output (every
+        aggregated server) the finish is processed a step after the last
+        prefill forward, by when that forward's store has begun. Pure: reads
+        only.
         """
         if super()._has_pending_save(seq):
             return True
@@ -455,12 +457,11 @@ class NativeStateLMCacheMPConnectorScheduler(LMCacheMPConnectorScheduler):
         )
         floor = self._save_floor(max(int(entry[1]), exhausted))
         frontier = self._chunk_floor(self._save_computed_tokens(seq))
-        for boundary in range(frontier, floor, -self.chunk_size):
-            if self._checkpoints.contains_or_pending(
-                self._boundary_hash(seq, boundary)
-            ):
-                return True
-        return False
+        store = self._checkpoints.store
+        return any(
+            store.contains_or_pending(self._boundary_hash(seq, boundary))
+            for boundary in range(frontier, floor, -self.chunk_size)
+        )
 
     def _save_floor(self, lower: int) -> int:
         """Exclusive lower bound for boundaries worth storing (never 0)."""
