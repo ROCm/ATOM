@@ -65,6 +65,11 @@ class KVBlockPool(ABC):
     #: a sequence back while `fetch_pending`), rather than `fetch` in line.
     async_fetch: bool = False
 
+    #: Whether `free(..., demote=True)` files a block to be evicted before
+    #: other cached blocks (`ATOM_PREFIX_DEMOTE_DECODE`). A pool without it
+    #: ignores `demote`, and `BlockManager` turns the flag off with a warning.
+    demotes_on_free: bool = False
+
     # ------------------------------- counts -------------------------------- #
     @property
     @abstractmethod
@@ -156,8 +161,10 @@ class KVBlockPool(ABC):
         """`claim` each of `block_ids`, in order."""
 
     @abstractmethod
-    def free(self, block_id: int) -> None:
-        """Drop one share of `block_id`."""
+    def free(self, block_id: int, demote: bool = False) -> None:
+        """Drop one share of `block_id`. `demote`: at zero shares, evict it
+        before other cached blocks; only a pool with `demotes_on_free` acts on
+        it."""
 
     # ------------------------------ raw units ------------------------------ #
     @abstractmethod

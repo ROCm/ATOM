@@ -2,7 +2,7 @@
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
 # Copyright (c) 2026 ATOM Project Contributors
 
-from atom.model_engine.prefill_duty import PrefillDuty
+from atom.model_engine.prefill_policy import PrefillDuty
 
 
 def _run(duty, steps, state=None):

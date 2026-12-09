@@ -83,6 +83,8 @@ class BlockPool(KVBlockPool):
     re-hits only if the client sends that exact output back.
     """
 
+    demotes_on_free = True
+
     def __init__(
         self,
         num_blocks: int,

@@ -12,7 +12,7 @@ from unittest import mock
 
 from conftest import MockConfig
 
-from atom.model_engine.prefill_itl_risk import ItlRiskHold
+from atom.model_engine.prefill_policy import ItlRiskHold
 from atom.model_engine.scheduler import Scheduler
 from atom.model_engine.sequence import SequenceStatus, SequenceType
 from atom.sampling_params import SamplingParams
@@ -101,13 +101,21 @@ def test_hold_is_bounded_and_resets():
     assert g.hold(10.0, True)
     assert g.hold(10.2, True)
     assert not g.hold(10.3, True)  # bound (0.3 s) reached: one tick released
-    assert g.releases == 1
     assert g.hold(10.4, True)
     assert not g.hold(10.5, False)
     assert g.hold(20.0, True)
 
 
+# The stall model has no default (it is a deployment's own prefill timing);
+# these tests use one MiniMax-M3.1 TP4 MI355X fit.
+_STALL_MODEL = {
+    "ATOM_SCHED_ITL_RISK_PF_FIXED_MS": 31.6,
+    "ATOM_SCHED_ITL_RISK_PF_MS_PER_KTOK": 18.65,
+}
+
+
 def _sched(**env):
+    env = {**_STALL_MODEL, **env}
     with mock.patch.dict("os.environ", {k: str(v) for k, v in env.items()}):
         return Scheduler(
             MockConfig(
@@ -191,7 +199,6 @@ def test_zero_max_hold_never_holds():
     g = ItlRiskHold(5.0, 0.0, 31.6, 18.65)
     assert not g.hold(10.0, True)
     assert not g.hold(10.1, True)
-    assert g.holds == 0
 
 
 def test_due_excludes_speculative_placeholders():

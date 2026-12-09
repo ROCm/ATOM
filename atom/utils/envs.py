@@ -194,6 +194,13 @@ def _finite_float_env(name: str, default: float, *, allow_zero: bool) -> float:
     return value
 
 
+def _unset_or_nonneg_float_env(name: str) -> float | None:
+    """None when unset or empty; a set value must be a finite float >= 0."""
+    if os.getenv(name, "") == "":
+        return None
+    return _finite_float_env(name, 0.0, allow_zero=True)
+
+
 def _nonneg_int_env(name: str, default: int = 0) -> int:
     """Unset or empty reads as ``default`` (0: off); a set value must be an
     integer >= 0."""
@@ -1533,7 +1540,7 @@ environment_variables: dict[str, Callable[[], Any]] = {
         "ATOM_SCHED_DECODE_PREFILL_CAP"
     ),
     # Max share of recent step time spent in prefill while decodes run
-    # (atom/model_engine/prefill_duty.py). 1.0 (default) or 0: off. Off under
+    # (atom/model_engine/prefill_policy.py). 1.0 (default) or 0: off. Off under
     # pipeline parallelism.
     "ATOM_SCHED_PREFILL_DUTY": lambda: _finite_float_env(
         "ATOM_SCHED_PREFILL_DUTY", 1.0, allow_zero=True
@@ -1549,7 +1556,7 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "ATOM_SCHED_PREFILL_MAX_WAIT_S": lambda: _finite_float_env(
         "ATOM_SCHED_PREFILL_MAX_WAIT_S", 0.0, allow_zero=True
     ),
-    # finish-aware prefill hold (prefill_finish_hold.py).
+    # finish-aware prefill hold (prefill_policy.py).
     # Hold prefill while a running decode with max_tokens <= _MAX_TOKENS has
     # at most _LEFT tokens to go, for at most _MAX_MS per hold. 0: off.
     # Reads max_tokens as the output length (fixed-length, ignore-EOS traffic);
@@ -1563,23 +1570,25 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "ATOM_SCHED_FINISH_HOLD_MAX_TOKENS": lambda: _nonneg_int_env(
         "ATOM_SCHED_FINISH_HOLD_MAX_TOKENS", 400
     ),
-    # ITL-risk prefill hold (prefill_itl_risk.py). Hold
+    # ITL-risk prefill hold (prefill_policy.py). Hold
     # prefill while its stall would push a running request's ITL from at or
     # below _MS (ms per token) to above it, for at most _MAX_MS per hold. The
     # stall is estimated as _PF_FIXED_MS + _PF_MS_PER_KTOK per 1K pending
-    # prefill tokens. 0: off. Off under pipeline parallelism. Like the finish
-    # hold, reads max_tokens as the output length (EOS-enabled requests too).
+    # prefill tokens: the deployment's own prefill timing (model and GPU), so
+    # both have no default and the hold stays off until both are set. 0: off.
+    # Off under pipeline parallelism. Like the finish hold, reads max_tokens as
+    # the output length (EOS-enabled requests too).
     "ATOM_SCHED_ITL_RISK_MS": lambda: _finite_float_env(
         "ATOM_SCHED_ITL_RISK_MS", 0.0, allow_zero=True
     ),
     "ATOM_SCHED_ITL_RISK_MAX_MS": lambda: _finite_float_env(
         "ATOM_SCHED_ITL_RISK_MAX_MS", 300.0, allow_zero=True
     ),
-    "ATOM_SCHED_ITL_RISK_PF_FIXED_MS": lambda: _finite_float_env(
-        "ATOM_SCHED_ITL_RISK_PF_FIXED_MS", 31.6, allow_zero=True
+    "ATOM_SCHED_ITL_RISK_PF_FIXED_MS": lambda: _unset_or_nonneg_float_env(
+        "ATOM_SCHED_ITL_RISK_PF_FIXED_MS"
     ),
-    "ATOM_SCHED_ITL_RISK_PF_MS_PER_KTOK": lambda: _finite_float_env(
-        "ATOM_SCHED_ITL_RISK_PF_MS_PER_KTOK", 18.65, allow_zero=True
+    "ATOM_SCHED_ITL_RISK_PF_MS_PER_KTOK": lambda: _unset_or_nonneg_float_env(
+        "ATOM_SCHED_ITL_RISK_PF_MS_PER_KTOK"
     ),
     # Initial ramp, armed only with a positive ATOM_PREFILL_DECODE_INTERVAL or the
     # adaptive admit policy (off by default, "1" enables): while admission's

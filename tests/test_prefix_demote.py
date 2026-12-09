@@ -250,14 +250,18 @@ def test_demotion_boundary_uses_hash_block_size(seq_factory):
     assert calls == [(table[2], True), (table[1], True), (table[0], False)]
 
 
-def test_pool_without_demote_argument_disables_the_policy(monkeypatch):
-    # Connector pools (UMBP) implement free(block_id) only; the policy must be
-    # switched off at init, not raise TypeError when a request finishes.
+def test_pool_that_does_not_demote_disables_the_policy(monkeypatch):
+    # Connector pools (UMBP) accept `demote` and ignore it
+    # (`demotes_on_free` is off); the policy is switched off at init, so the
+    # flag does not claim an eviction order the pool does not keep.
+    from atom.kv_transfer.pool.umbp.pool import UmbpBlockPool, UmbpL1Pool
     from atom.model_engine import block_manager as bmod
 
+    assert not UmbpBlockPool.demotes_on_free and not UmbpL1Pool.demotes_on_free
+    assert BlockPool.demotes_on_free
+
     class NoDemotePool(BlockPool):
-        def free(self, block_id):
-            super().free(block_id)
+        demotes_on_free = False
 
     monkeypatch.setenv("ATOM_PREFIX_DEMOTE_DECODE", "1")
     monkeypatch.setattr(

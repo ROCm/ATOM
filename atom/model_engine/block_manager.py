@@ -2,7 +2,6 @@
 # Copyright (C) 2024-2026, Advanced Micro Devices, Inc. All rights reserved.
 
 import array
-import inspect
 import logging
 from collections import deque
 from collections.abc import Callable
@@ -318,13 +317,9 @@ class BlockManager:
         # holding its last prompt token's successor on) go to the evict-first
         # end of the free list. Off: one LRU for all hashed blocks.
         self.demote_generated: bool = envs.ATOM_PREFIX_DEMOTE_DECODE
-        if (
-            self.demote_generated
-            and "demote" not in inspect.signature(self.kv.free).parameters
-        ):
+        if self.demote_generated and not self.kv.demotes_on_free:
             logger.warning(
-                "ATOM_PREFIX_DEMOTE_DECODE ignored: %s.free() has no `demote` "
-                "argument",
+                "ATOM_PREFIX_DEMOTE_DECODE ignored: %s does not demote on free",
                 type(self.kv).__name__,
             )
             self.demote_generated = False

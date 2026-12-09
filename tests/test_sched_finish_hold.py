@@ -3,14 +3,14 @@
 # Copyright (c) 2026 ATOM Project Contributors
 
 # Flag ATOM_SCHED_FINISH_HOLD_LEFT: hold prefill while a short running
-# request is about to reach max_tokens (atom/model_engine/prefill_finish_hold.py).
+# request is about to reach max_tokens (atom/model_engine/prefill_policy.py).
 from collections import deque
 from types import SimpleNamespace
 from unittest import mock
 
 from conftest import MockConfig
 
-from atom.model_engine.prefill_finish_hold import FinishHold
+from atom.model_engine.prefill_policy import FinishHold
 from atom.model_engine.scheduler import Scheduler
 from atom.model_engine.sequence import SequenceStatus, SequenceType
 from atom.sampling_params import SamplingParams
@@ -46,7 +46,6 @@ def test_hold_is_bounded_and_resets():
     assert fh.hold(10.4, True)
     # Bound reached: one tick released, then a new hold may start.
     assert not fh.hold(10.5, True)
-    assert fh.releases == 1
     assert fh.hold(10.6, True)
     # Not due: released at once and the hold clock restarts.
     assert not fh.hold(10.7, False)
@@ -127,7 +126,6 @@ def test_zero_max_hold_never_holds():
     fh = FinishHold(tokens_left=64, max_hold_s=0.0, max_tokens_cap=400)
     assert not fh.hold(10.0, True)
     assert not fh.hold(10.1, True)
-    assert fh.holds == 0
 
 
 def test_due_excludes_speculative_placeholders():

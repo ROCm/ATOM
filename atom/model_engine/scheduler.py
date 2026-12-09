@@ -28,7 +28,7 @@ import struct
 import threading
 import time
 from collections import Counter, deque
-from collections.abc import Iterable
+from collections.abc import Iterable, Iterator
 from typing import TYPE_CHECKING, NamedTuple
 
 import numpy as np
@@ -55,9 +55,7 @@ from atom.model_engine.engine_stats import EngineStats
 from atom.model_engine.mixed_budget import decode_seats, prefill_floor
 from atom.model_engine.multimodal_runtime import prefill_media_payload
 from atom.model_engine.prefill_delayer import PrefillDecision, PrefillProbe
-from atom.model_engine.prefill_duty import PrefillDuty
-from atom.model_engine.prefill_finish_hold import FinishHold
-from atom.model_engine.prefill_itl_risk import ItlRiskHold
+from atom.model_engine.prefill_policy import FinishHold, ItlRiskHold, PrefillDuty
 from atom.model_engine.request import RequestOutput
 from atom.model_engine.sequence import (
     Replay,
@@ -906,113 +904,6 @@ class Scheduler:
         self.max_num_seqs = config.max_num_seqs
         self.max_num_batched_tokens = config.max_num_batched_tokens
         self._unreserved_prefill_limits = PrefillLimits(self.max_num_batched_tokens)
-        # The configured budget while `schedule()` runs one tick under a lower
-        # cap (None otherwise): what static admissibility is judged against.
-        self._uncapped_max_num_batched_tokens: int | None = None
-        # Prefill token budget of a step taken while decodes are running: every
-        # running decode stalls for the whole prefill step, so a smaller cap
-        # bounds each stall. 0 keeps `max_num_batched_tokens`. Never below one
-        # full decode batch, which the same budget sizes.
-        cap = envs.ATOM_SCHED_DECODE_PREFILL_CAP
-        if cap > 0:
-            spec_k = (
-                config.speculative_config.num_speculative_tokens
-                if config.speculative_config is not None
-                else 0
-            )
-            cap = max(cap, (spec_k + 1) * self.max_num_seqs)
-        idle_cap = envs.ATOM_SCHED_IDLE_PREFILL_CAP
-        if (cap > 0 or idle_cap > 0) and not config.enable_chunked_prefill:
-            # A prompt longer than the capped budget could never be admitted
-            # (it cannot be split), so the caps only make sense with chunking.
-            logger.warning(
-                "ATOM_SCHED_DECODE_PREFILL_CAP / ATOM_SCHED_IDLE_PREFILL_CAP "
-                "ignored: chunked prefill is disabled"
-            )
-            cap = idle_cap = 0
-        self._decode_prefill_cap = min(cap, self.max_num_batched_tokens)
-        # the same budget for a step taken while NO decode
-        # runs (warm-up storms, idle engine). Bounds the largest prefill step,
-        # and with it the activation peak the caching allocator keeps, without
-        # touching what `max_num_batched_tokens` sizes elsewhere (the profiling
-        # forward, the delayer's fill target, chunk geometry). 0 = off.
-        self._idle_prefill_cap = (
-            min(idle_cap, self.max_num_batched_tokens) if idle_cap > 0 else 0
-        )
-        duty = envs.ATOM_SCHED_PREFILL_DUTY
-        self._prefill_duty = (
-            PrefillDuty(
-                duty,
-                envs.ATOM_SCHED_PREFILL_DUTY_TAU_S,
-                envs.ATOM_SCHED_PREFILL_MAX_HOLD_S,
-                envs.ATOM_SCHED_PREFILL_MAX_WAIT_S,
-            )
-            if 0.0 < duty < 1.0
-            else None
-        )
-        # Opt-in: hold prefill while a short running request is about to
-        # finish (prefill_finish_hold.py). Off (None) by default.
-        fh_left = envs.ATOM_SCHED_FINISH_HOLD_LEFT
-        self._finish_hold = (
-            FinishHold(
-                fh_left,
-                envs.ATOM_SCHED_FINISH_HOLD_MAX_MS / 1000.0,
-                envs.ATOM_SCHED_FINISH_HOLD_MAX_TOKENS,
-            )
-            if fh_left > 0
-            else None
-        )
-        # Opt-in: hold prefill while its stall would push a running request
-        # across the target per-request ITL (prefill_itl_risk.py). Off (None)
-        # by default.
-        risk_ms = envs.ATOM_SCHED_ITL_RISK_MS
-        self._itl_risk = (
-            ItlRiskHold(
-                risk_ms,
-                envs.ATOM_SCHED_ITL_RISK_MAX_MS / 1000.0,
-                envs.ATOM_SCHED_ITL_RISK_PF_FIXED_MS,
-                envs.ATOM_SCHED_ITL_RISK_PF_MS_PER_KTOK,
-            )
-            if risk_ms > 0
-            else None
-        )
-        if getattr(config, "pipeline_parallel_size", 1) > 1 and (
-            self._prefill_duty is not None or self._itl_risk is not None
-        ):
-            # Their step timing is the interval between two `schedule()` calls,
-            # one step behind (deferred output). The PP head schedules several
-            # micro-batches before any completes, so those intervals are not
-            # step times.
-            logger.warning(
-                "ATOM_SCHED_PREFILL_DUTY / ATOM_SCHED_ITL_RISK_MS ignored under "
-                "pipeline parallelism (pipeline_parallel_size=%d)",
-                config.pipeline_parallel_size,
-            )
-            self._prefill_duty = None
-            self._itl_risk = None
-        mixed_ignored = [
-            name
-            for name, on in (
-                ("ATOM_SCHED_DECODE_PREFILL_CAP", self._decode_prefill_cap),
-                ("ATOM_SCHED_IDLE_PREFILL_CAP", self._idle_prefill_cap),
-                ("ATOM_SCHED_PREFILL_DUTY", self._prefill_duty is not None),
-                ("ATOM_SCHED_FINISH_HOLD_LEFT", self._finish_hold is not None),
-                ("ATOM_SCHED_ITL_RISK_MS", self._itl_risk is not None),
-            )
-            if on
-        ]
-        if mixed_ignored and getattr(config, "enable_mixed_prefill_decode", False):
-            # They assume a step is either prefill or decode. A mixed step
-            # (DeepSeek-V4) schedules decodes inside the prefill budget, so a
-            # cap would leave tail decodes waiting behind the prefill, and the
-            # holds would count every mixed step as a prefill stall.
-            logger.warning(
-                "%s ignored: mixed prefill+decode steps "
-                "(enable_mixed_prefill_decode) are on",
-                " / ".join(mixed_ignored),
-            )
-            self._decode_prefill_cap = self._idle_prefill_cap = 0
-            self._prefill_duty = self._finish_hold = self._itl_risk = None
         # DP prefill cost balancing, on whenever DP attention runs more than
         # one rank: every rank estimates the cost of its chunk at the whole
         # batch budget; the ranks then aim at one cost target, a costlier rank
@@ -1110,6 +1001,7 @@ class Scheduler:
         self.mtp_k: int = (
             config.speculative_config.num_speculative_tokens if self.use_spec else 0
         )  # type: ignore
+        self._init_prefill_policies(config)
         # Successor-token metadata belongs to the drafter, not to whether this
         # engine verifies drafts. A P/D producer keeps the drafter loaded and
         # still writes its context KV, but `use_spec` stays off so it never
@@ -1914,50 +1806,7 @@ class Scheduler:
         """
         if self._partial_prefill_count > 0:
             return True
-        if not self.waiting:
-            return False
-        # Same reach as Phase 2: it walks past heads whose tier lookup is in
-        # flight (`prefix_waiters`), up to `prefix_bypass_left` of them, and
-        # admits what follows. Stopping at the first four entries instead
-        # reported "not prefillable" while Phase 2 could admit a later
-        # request, which then ran alone after a vacuous FIRE.
-        examined = 0
-        lookup_skips = self._prefix_bypass_limit()
-        for seq in self.waiting:
-            if examined >= 4:
-                break
-            if self._unschedulable_reason(seq) is not None:
-                examined += 1
-                continue
-            if seq.status == SequenceStatus.WAITING_FOR_REMOTE_KVS:
-                # A finished load was resolved at the start of the tick and is
-                # WAITING again, below.
-                if seq.id in self._early_load.entries:
-                    # Phase 2 walks past an early load in flight without
-                    # counting it (`early_waiting`), so neither does this probe.
-                    continue
-                examined += 1
-                continue
-            if seq.status == SequenceStatus.ABORTED:
-                examined += 1
-                continue
-            if self.block_manager.shared_prefix_pending(seq):
-                # Phase 2 parks it among the prefix waiters until its prefix
-                # lands from another rank's pool. Asking starts that copy, as
-                # a walk below would, so the probe reports what Phase 2 does.
-                lookup_skips -= 1
-                if lookup_skips < 0:
-                    break
-                continue
-            if self._head_waits_on_tier_lookup(seq):
-                # Phase 2 skips it until its lookup answers (`prefix_waiters`),
-                # so reporting it prefillable would make the delayer count a
-                # rank that then runs a dummy prefill.
-                lookup_skips -= 1
-                if lookup_skips < 0:
-                    break
-                continue
-            examined += 1
+        for seq in self._phase2_heads():
             num_new_tokens = seq.num_tokens - seq.num_cached_tokens
             if (
                 not self.enable_chunked_prefill
@@ -1974,6 +1823,63 @@ class Scheduler:
             # walk is memoised across ticks.
             return self.block_manager.can_allocate_memoized(seq) >= 0
         return False
+
+    def _phase2_heads(self) -> Iterator[Sequence]:
+        """The waiters Phase 2 would try to admit this tick, in queue order:
+        the one walk behind the prefillable-work probe
+        (`_can_admit_head_prefill`) and the prefill cap's floors
+        (`_first_admissible_waiter`).
+
+        Same reach as Phase 2: it walks past heads whose tier lookup is in
+        flight or whose prefix is still being copied in (`prefix_waiters`), up
+        to `_prefix_bypass_limit()` of them, and past an early load in flight
+        for free; what follows is a candidate. Stopping at the first four
+        entries instead reported "not prefillable" while Phase 2 could admit a
+        later request, which then ran alone after a vacuous FIRE. Rejected,
+        aborted and parked-for-remote-KV waiters, and the candidates yielded,
+        count toward a limit of four examined entries. The P/D admission gate
+        (`admission_ready`) is not asked: on a connector it registers the
+        chunked admission, which a probe must not start."""
+        if not self.waiting:
+            return
+        examined = 0
+        lookup_skips = self._prefix_bypass_limit()
+        for seq in self.waiting:
+            if examined >= 4:
+                return
+            if self._unschedulable_reason(seq) is not None:
+                examined += 1
+                continue
+            if seq.status == SequenceStatus.WAITING_FOR_REMOTE_KVS:
+                # A finished load was resolved at the start of the tick and is
+                # WAITING again.
+                if seq.id in self._early_load.entries:
+                    # Phase 2 walks past an early load in flight without
+                    # counting it (`early_waiting`), so neither does this walk.
+                    continue
+                examined += 1
+                continue
+            if seq.status == SequenceStatus.ABORTED:
+                examined += 1
+                continue
+            if self.block_manager.shared_prefix_pending(seq):
+                # Phase 2 parks it among the prefix waiters until its prefix
+                # lands from another rank's pool. Asking starts that copy, as
+                # a walk below would, so the probe reports what Phase 2 does.
+                lookup_skips -= 1
+                if lookup_skips < 0:
+                    return
+                continue
+            if self._head_waits_on_tier_lookup(seq):
+                # Phase 2 skips it until its lookup answers (`prefix_waiters`),
+                # so reporting it prefillable would make the delayer count a
+                # rank that then runs a dummy prefill.
+                lookup_skips -= 1
+                if lookup_skips < 0:
+                    return
+                continue
+            examined += 1
+            yield seq
 
     def _prefix_bypass_limit(self) -> int:
         """How many heads whose tier lookup is in flight Phase 2 walks past; the
@@ -2169,6 +2075,121 @@ class Scheduler:
         if oldest_arrive is None:
             return 0.0
         return max(0.0, (time.time() - oldest_arrive) * 1000.0)
+
+    def _init_prefill_policies(self, config) -> None:
+        """The opt-in prefill caps and holds (`ATOM_SCHED_*`), all off by
+        default. After `mtp_k`, which sizes the decode cap's floor."""
+        # Prefill token budget of a step taken while decodes are running: every
+        # running decode stalls for the whole prefill step, so a smaller cap
+        # bounds each stall. 0 keeps `max_num_batched_tokens`. Never below one
+        # full decode batch, which the same budget sizes.
+        cap = envs.ATOM_SCHED_DECODE_PREFILL_CAP
+        if cap > 0:
+            cap = max(cap, (self.mtp_k + 1) * self.max_num_seqs)
+        idle_cap = envs.ATOM_SCHED_IDLE_PREFILL_CAP
+        if (cap > 0 or idle_cap > 0) and not config.enable_chunked_prefill:
+            # A prompt longer than the capped budget could never be admitted
+            # (it cannot be split), so the caps only make sense with chunking.
+            logger.warning(
+                "ATOM_SCHED_DECODE_PREFILL_CAP / ATOM_SCHED_IDLE_PREFILL_CAP "
+                "ignored: chunked prefill is disabled"
+            )
+            cap = idle_cap = 0
+        self._decode_prefill_cap = min(cap, self.max_num_batched_tokens)
+        # the same budget for a step taken while NO decode
+        # runs (warm-up storms, idle engine). Bounds the largest prefill step,
+        # and with it the activation peak the caching allocator keeps, without
+        # touching what `max_num_batched_tokens` sizes elsewhere (the profiling
+        # forward, the delayer's fill target, chunk geometry). 0 = off.
+        self._idle_prefill_cap = (
+            min(idle_cap, self.max_num_batched_tokens) if idle_cap > 0 else 0
+        )
+        duty = envs.ATOM_SCHED_PREFILL_DUTY
+        self._prefill_duty = (
+            PrefillDuty(
+                duty,
+                envs.ATOM_SCHED_PREFILL_DUTY_TAU_S,
+                envs.ATOM_SCHED_PREFILL_MAX_HOLD_S,
+                envs.ATOM_SCHED_PREFILL_MAX_WAIT_S,
+            )
+            if 0.0 < duty < 1.0
+            else None
+        )
+        # Opt-in: hold prefill while a short running request is about to
+        # finish (prefill_policy.py). Off (None) by default.
+        fh_left = envs.ATOM_SCHED_FINISH_HOLD_LEFT
+        self._finish_hold = (
+            FinishHold(
+                fh_left,
+                envs.ATOM_SCHED_FINISH_HOLD_MAX_MS / 1000.0,
+                envs.ATOM_SCHED_FINISH_HOLD_MAX_TOKENS,
+            )
+            if fh_left > 0
+            else None
+        )
+        # Opt-in: hold prefill while its stall would push a running request
+        # across the target per-request ITL (prefill_policy.py). Off (None)
+        # by default.
+        risk_ms = envs.ATOM_SCHED_ITL_RISK_MS
+        pf_fixed_ms = envs.ATOM_SCHED_ITL_RISK_PF_FIXED_MS
+        pf_ms_per_ktok = envs.ATOM_SCHED_ITL_RISK_PF_MS_PER_KTOK
+        if risk_ms > 0 and (pf_fixed_ms is None or pf_ms_per_ktok is None):
+            # The stall model is the deployment's own prefill timing (model
+            # and GPU); no default fits every model, so it must be measured.
+            logger.warning(
+                "ATOM_SCHED_ITL_RISK_MS ignored: set both "
+                "ATOM_SCHED_ITL_RISK_PF_FIXED_MS and "
+                "ATOM_SCHED_ITL_RISK_PF_MS_PER_KTOK (this model's prefill step "
+                "time: fixed ms + ms per 1K tokens)"
+            )
+            risk_ms = 0
+        self._itl_risk = (
+            ItlRiskHold(
+                risk_ms,
+                envs.ATOM_SCHED_ITL_RISK_MAX_MS / 1000.0,
+                pf_fixed_ms,
+                pf_ms_per_ktok,
+            )
+            if risk_ms > 0
+            else None
+        )
+        if config.pipeline_parallel_size > 1 and (
+            self._prefill_duty is not None or self._itl_risk is not None
+        ):
+            # Their step timing is the interval between two `schedule()` calls,
+            # one step behind (deferred output). The PP head schedules several
+            # micro-batches before any completes, so those intervals are not
+            # step times.
+            logger.warning(
+                "ATOM_SCHED_PREFILL_DUTY / ATOM_SCHED_ITL_RISK_MS ignored under "
+                "pipeline parallelism (pipeline_parallel_size=%d)",
+                config.pipeline_parallel_size,
+            )
+            self._prefill_duty = None
+            self._itl_risk = None
+        mixed_ignored = [
+            name
+            for name, on in (
+                ("ATOM_SCHED_DECODE_PREFILL_CAP", self._decode_prefill_cap),
+                ("ATOM_SCHED_IDLE_PREFILL_CAP", self._idle_prefill_cap),
+                ("ATOM_SCHED_PREFILL_DUTY", self._prefill_duty is not None),
+                ("ATOM_SCHED_FINISH_HOLD_LEFT", self._finish_hold is not None),
+                ("ATOM_SCHED_ITL_RISK_MS", self._itl_risk is not None),
+            )
+            if on
+        ]
+        if mixed_ignored and config.enable_mixed_prefill_decode:
+            # They assume a step is either prefill or decode. A mixed step
+            # (DeepSeek-V4) schedules decodes inside the prefill budget, so a
+            # cap would leave tail decodes waiting behind the prefill, and the
+            # holds would count every mixed step as a prefill stall.
+            logger.warning(
+                "%s ignored: mixed prefill+decode steps "
+                "(enable_mixed_prefill_decode) are on",
+                " / ".join(mixed_ignored),
+            )
+            self._decode_prefill_cap = self._idle_prefill_cap = 0
+            self._prefill_duty = self._finish_hold = self._itl_risk = None
 
     def _oldest_pending_prefill_s(self) -> float:
         """Seconds since the oldest request still owed prefill (waiting, or
@@ -2679,11 +2700,9 @@ class Scheduler:
             )
         # Only processors with explicit spans and request leases can chunk.
         is_multimodal = self._requires_atomic_prefill(seq)
-        # Static capacity is the configured budget, not this tick's cap
-        # (`schedule()` lowers `max_num_batched_tokens` for one tick): a prompt
-        # above the cap only waits for a tick with room, it is not rejected.
-        budget = self._uncapped_max_num_batched_tokens or self.max_num_batched_tokens
-        if (not self.enable_chunked_prefill or is_multimodal) and num_tokens > budget:
+        if (
+            not self.enable_chunked_prefill or is_multimodal
+        ) and num_tokens > self.max_num_batched_tokens:
             remedy = (
                 "Increase --max-num-batched-tokens or shorten the prompt "
                 "(multimodal prompts without embedding spans are never chunked)."
@@ -2693,7 +2712,7 @@ class Scheduler:
             )
             return (
                 f"input tokens={num_tokens} > max_num_batched_tokens="
-                f"{budget}. {remedy}"
+                f"{self.max_num_batched_tokens}. {remedy}"
             )
         bm = self.block_manager
         total_blocks = bm.kv.num_usable_blocks
@@ -2770,48 +2789,27 @@ class Scheduler:
         return out
 
     def _first_admissible_waiter(self) -> Sequence | None:
-        """The first waiter Phase 2 would try to admit this tick, for the cap's
-        floors; None when it would admit none. Walks `waiting` as the
-        prefillable-work probe above does: past rejected and aborted waiters
-        and any remote / tier / early load in flight, and past waiters whose
-        prefix is still being copied in or whose tier lookup is in flight
-        (`prefix_waiters`), at most `_prefix_bypass_limit()` of those. A floor
-        sized for a waiter Phase 2 walks past would hold back the one behind
-        it until that waiter resolves. The P/D admission gate
-        (`admission_ready`) is not asked: on a connector it registers the
-        chunked admission, which a probe must not start."""
-        lookup_skips = self._prefix_bypass_limit()
-        for seq in self.waiting:
-            if seq.status == SequenceStatus.ABORTED:
-                continue
-            if self._unschedulable_reason(seq) is not None:
-                continue
-            if seq.status == SequenceStatus.WAITING_FOR_REMOTE_KVS:
-                if self._still_loading(seq):
-                    continue
-                return seq
-            if self.block_manager.shared_prefix_pending(seq) or (
-                self._head_waits_on_tier_lookup(seq)
-            ):
-                lookup_skips -= 1
-                if lookup_skips < 0:
-                    return None
-                continue
-            return seq
-        return None
+        """The first waiter Phase 2 would try to admit this tick
+        (`_phase2_heads`), for the cap's floors; None when it would admit
+        none. A floor sized for a waiter Phase 2 walks past would hold back
+        the one behind it until that waiter resolves."""
+        return next(self._phase2_heads(), None)
 
-    def _capped_prefill_budget(self, full: int) -> int:
-        """This tick's prefill token budget under ATOM_SCHED_DECODE_PREFILL_CAP /
-        ATOM_SCHED_IDLE_PREFILL_CAP, or 0 when no cap applies (the default:
-        `schedule()` then leaves the budget untouched). Never below what the
-        head of the queue needs to make progress, so a cap only delays a
-        prefill, it never stalls one."""
+    def _capped_prefill_limits(self) -> PrefillLimits:
+        """This tick's prefill limits without mixed steps: the configured
+        budget, or under ATOM_SCHED_DECODE_PREFILL_CAP /
+        ATOM_SCHED_IDLE_PREFILL_CAP a lower `tokens`. Only the prefill budget
+        drops: `max_num_batched_tokens`, and with it chunk geometry, the
+        chunk-latency calibration and static admissibility, stays as
+        configured. Never below what the head of the queue needs to make
+        progress, so a cap only delays a prefill, it never stalls one."""
         if len(self.running) > self._partial_prefill_count:
             cap = self._decode_prefill_cap
         else:
             cap = self._idle_prefill_cap
         if not cap:
-            return 0
+            return self._unreserved_prefill_limits
+        full = self.max_num_batched_tokens
         bm = self.block_manager
         hbs = bm.hash_block_size
         head = self._first_admissible_waiter()
@@ -2851,7 +2849,7 @@ class Scheduler:
                 resume = start = 0
             if start < resume and not head.replays_hit:
                 cap = max(cap, min(resume - start + hbs, full))
-        return cap
+        return PrefillLimits(cap)
 
     def schedule(self) -> tuple[ScheduledBatch, dict[int, Sequence]] | None:
         """Run a scheduling pass and close the throughput window.
@@ -2876,19 +2874,9 @@ class Scheduler:
                 self._prefill_duty.idle(time.perf_counter())
             if self._itl_risk is not None:
                 self._itl_risk.idle()
-        full = self.max_num_batched_tokens
-        unreserved = self._unreserved_prefill_limits
-        cap = self._capped_prefill_budget(full)
         try:
-            if cap:
-                self.max_num_batched_tokens = cap
-                self._uncapped_max_num_batched_tokens = full
-                self._unreserved_prefill_limits = PrefillLimits(cap)
             result = self._schedule()
         finally:
-            self.max_num_batched_tokens = full
-            self._uncapped_max_num_batched_tokens = None
-            self._unreserved_prefill_limits = unreserved
             self.block_manager.reserved_decode_blocks = 0
         if self._prefill_duty is not None or self._itl_risk is not None:
             kind = None
@@ -2940,7 +2928,7 @@ class Scheduler:
                 or self.finished_recving_kv_req_ids
                 or self.failed_recving_kv_req_ids
             )
-            else self._unreserved_prefill_limits
+            else self._capped_prefill_limits()
         )
         if self.enable_mixed_prefill_decode:
             self.block_manager.reserved_decode_blocks = limits.reserved_decode_blocks
@@ -3105,7 +3093,7 @@ class Scheduler:
                     time.time(),
                     self.running,
                     min(
-                        self.max_num_batched_tokens,
+                        limits.tokens,
                         self._waiting_new_token_count()
                         + self._partial_prefill_remaining_tokens(),
                     ),

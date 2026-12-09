@@ -3,7 +3,7 @@
 # Copyright (c) 2026 ATOM Project Contributors
 
 # Prefill policy while decodes run: ATOM_SCHED_DECODE_PREFILL_CAP and
-# ATOM_SCHED_PREFILL_DUTY (atom/model_engine/scheduler.py, prefill_duty.py).
+# ATOM_SCHED_PREFILL_DUTY (atom/model_engine/scheduler.py, prefill_policy.py).
 from collections import deque
 from unittest import mock
 
@@ -12,8 +12,16 @@ from conftest import MockConfig
 from atom.model_engine.scheduler import Scheduler
 from atom.model_engine.sequence import SequenceStatus, SequenceType
 
+# The ITL-risk stall model has no default; tests that turn the hold on give
+# it one (an empty value unsets it again).
+_STALL_MODEL = {
+    "ATOM_SCHED_ITL_RISK_PF_FIXED_MS": "31.6",
+    "ATOM_SCHED_ITL_RISK_PF_MS_PER_KTOK": "18.65",
+}
+
 
 def _sched(**env):
+    env = {**_STALL_MODEL, **env}
     with mock.patch.dict("os.environ", {k: str(v) for k, v in env.items()}):
         return Scheduler(
             MockConfig(
@@ -46,7 +54,7 @@ def test_cap_applies_only_while_decoding(seq_factory):
     sched.add(seq_factory(list(range(400))))
     batch, _ = sched.schedule()
     assert batch.total_tokens_num_prefill == 128
-    # The budget is restored after the tick.
+    # The cap rides in the tick's prefill limits; the budget is never lowered.
     assert sched.max_num_batched_tokens == 512
 
 
@@ -165,16 +173,27 @@ def test_caps_are_ignored_without_chunked_prefill(seq_factory):
     assert not sched._rejected
 
 
-def test_capped_tick_judges_capacity_against_the_configured_budget(seq_factory):
+def test_cap_rides_in_prefill_limits_not_the_configured_budget(seq_factory):
+    # Inside a capped tick only `PrefillLimits.tokens` drops: chunk geometry,
+    # calibration and static admissibility keep reading the configured budget.
     sched = _sched(ATOM_SCHED_DECODE_PREFILL_CAP=128)
-    seq = seq_factory(list(range(400)))
+    sched.running = deque([_decoding(seq_factory, [1, 2, 3, 4])])
+    sched.add(seq_factory(list(range(400))))
+    seen = []
+    capped = sched._capped_prefill_limits
+
+    def spy():
+        limits = capped()
+        seen.append((limits.tokens, sched.max_num_batched_tokens))
+        return limits
+
+    with mock.patch.object(sched, "_capped_prefill_limits", side_effect=spy):
+        batch, _ = sched.schedule()
+    assert seen == [(128, 512)]
+    assert batch.total_tokens_num_prefill == 128
+    atomic = seq_factory(list(range(400)))
     sched.enable_chunked_prefill = False  # atomic prompt (as multimodal is)
-    assert sched._unschedulable_reason(seq) is None  # 400 <= 512
-    sched.max_num_batched_tokens = 128
-    sched._uncapped_max_num_batched_tokens = 512  # inside a capped tick
-    assert sched._unschedulable_reason(seq) is None
-    sched._uncapped_max_num_batched_tokens = None  # same budget, a real limit
-    assert "max_num_batched_tokens=128" in sched._unschedulable_reason(seq)
+    assert sched._unschedulable_reason(atomic) is None  # 400 <= 512
 
 
 def test_nonpositive_duty_time_constant_is_rejected_at_startup():
@@ -279,30 +298,38 @@ def test_capped_stateful_prefill_budget_covers_the_replay(seq_factory):
     seq.is_partial_prefill = True
     sched.running = deque([seq])
     sched._partial_prefill_count = 1
-    seen = []
-    with (
-        mock.patch.object(sched.block_manager, "replay_start", return_value=0),
-        mock.patch.object(
-            sched,
-            "_schedule",
-            side_effect=lambda: seen.append(sched.max_num_batched_tokens),
-        ),
-    ):
-        sched.schedule()
+    with mock.patch.object(sched.block_manager, "replay_start", return_value=0):
+        seen = _budget_seen(sched)
     assert seen == [128 + sched.block_manager.hash_block_size]
     assert sched.max_num_batched_tokens == 512
 
 
 def _budget_seen(sched):
-    """The `max_num_batched_tokens` one `schedule()` hands to `_schedule()`."""
+    """The prefill token budget (`PrefillLimits.tokens`) one `schedule()`
+    hands to `_schedule()`'s admission."""
     seen = []
-    with mock.patch.object(
-        sched,
-        "_schedule",
-        side_effect=lambda: seen.append(sched.max_num_batched_tokens),
+    capped = sched._capped_prefill_limits
+
+    def spy():
+        limits = capped()
+        seen.append(limits.tokens)
+        return limits
+
+    with (
+        mock.patch.object(sched, "_capped_prefill_limits", side_effect=spy),
+        mock.patch.object(
+            sched, "_prioritize_ready_remote_kv_requests", side_effect=_StopTick
+        ),
     ):
-        sched.schedule()
+        try:
+            sched.schedule()
+        except _StopTick:
+            pass
     return seen
+
+
+class _StopTick(Exception):
+    """Ends a tick right after its prefill limits are chosen."""
 
 
 def test_replay_floor_skips_partials_that_do_not_replay(seq_factory):
@@ -394,7 +421,6 @@ def test_all_flags_unset_leaves_schedule_untouched(seq_factory):
     # Default-off guarantee: no cap, no hold object, no probe walk, and
     # `_schedule()` sees the configured budget and the same limits object.
     sched = _sched()
-    assert sched._capped_prefill_budget(sched.max_num_batched_tokens) == 0
     assert sched._prefill_duty is None
     assert sched._finish_hold is None and sched._itl_risk is None
     assert not sched.block_manager.demote_generated
@@ -403,6 +429,10 @@ def test_all_flags_unset_leaves_schedule_untouched(seq_factory):
     seq.has_per_req_cache = True
     sched.add(seq)
     seen = []
+    with mock.patch.object(
+        sched.block_manager, "can_allocate_memoized", side_effect=AssertionError
+    ):
+        assert sched._capped_prefill_limits() is limits
     with (
         mock.patch.object(
             sched.block_manager, "can_allocate_memoized", side_effect=AssertionError
@@ -422,7 +452,11 @@ def test_all_flags_unset_leaves_schedule_untouched(seq_factory):
 def test_timing_holds_are_off_under_pipeline_parallelism(caplog):
     import logging
 
-    env = {"ATOM_SCHED_PREFILL_DUTY": "0.5", "ATOM_SCHED_ITL_RISK_MS": "5"}
+    env = {
+        **_STALL_MODEL,
+        "ATOM_SCHED_PREFILL_DUTY": "0.5",
+        "ATOM_SCHED_ITL_RISK_MS": "5",
+    }
     cfg = MockConfig(
         max_num_seqs=4,
         max_num_batched_tokens=512,
@@ -462,7 +496,7 @@ def test_a_head_parked_for_remote_kv_is_not_probed(seq_factory):
     seq.status = SequenceStatus.WAITING_FOR_REMOTE_KVS
     seq.replays_hit = seq.replay_kv_load = True
     with mock.patch.object(bm, "can_allocate_memoized") as probe:
-        assert sched._capped_prefill_budget(512) == 16
+        assert sched._capped_prefill_limits().tokens == 16
     probe.assert_not_called()
     assert seq.replays_hit and seq.replay_kv_load
 
@@ -474,6 +508,7 @@ def test_caps_and_holds_are_off_with_mixed_prefill_decode(caplog):
     import logging
 
     env = {
+        **_STALL_MODEL,
         "ATOM_SCHED_DECODE_PREFILL_CAP": "512",
         "ATOM_SCHED_IDLE_PREFILL_CAP": "256",
         "ATOM_SCHED_PREFILL_DUTY": "0.5",
@@ -510,11 +545,11 @@ def test_floors_skip_a_head_phase2_walks_past(seq_factory):
         sched, "_head_waits_on_tier_lookup", side_effect=lambda s: s is parked
     ):
         assert sched._first_admissible_waiter() is atomic
-        assert sched._capped_prefill_budget(512) == 400
+        assert sched._capped_prefill_limits().tokens == 400
     # Without the parked head in front, the same waiter gets the same floor.
     with mock.patch.object(sched, "_head_waits_on_tier_lookup", return_value=False):
         assert sched._first_admissible_waiter() is parked
-        assert sched._capped_prefill_budget(512) == 256
+        assert sched._capped_prefill_limits().tokens == 256
 
 
 def test_floors_skip_a_parked_load_and_stop_at_the_bypass_limit(seq_factory):
@@ -526,7 +561,7 @@ def test_floors_skip_a_parked_load_and_stop_at_the_bypass_limit(seq_factory):
     sched.add(nxt)
     loading.status = SequenceStatus.WAITING_FOR_REMOTE_KVS
     assert sched._first_admissible_waiter() is nxt
-    assert sched._capped_prefill_budget(512) == 64
+    assert sched._capped_prefill_limits().tokens == 64
     # Phase 2 walks past at most `_prefix_bypass_limit()` lookup waiters.
     sched = _sched(ATOM_SCHED_IDLE_PREFILL_CAP=64)
     parked = [seq_factory(list(range(8))) for _ in range(sched._prefix_bypass_limit())]
@@ -558,3 +593,35 @@ def test_finish_hold_knobs_read_through_the_validated_helper(monkeypatch):
     monkeypatch.setenv("ATOM_SCHED_FINISH_HOLD_LEFT", "x")
     with pytest.raises(ValueError, match="ATOM_SCHED_FINISH_HOLD_LEFT"):
         _ = envs.ATOM_SCHED_FINISH_HOLD_LEFT
+
+
+def test_floor_walk_stops_after_four_examined_waiters(seq_factory):
+    # One walk (`_phase2_heads`) serves the prefillable probe and the floors,
+    # so the floors stop where the probe does: four examined entries.
+    sched = _sched(ATOM_SCHED_IDLE_PREFILL_CAP=64)
+    gone = [seq_factory(list(range(8))) for _ in range(4)]
+    for seq in gone:
+        sched.add(seq)
+        seq.status = SequenceStatus.ABORTED
+    sched.add(seq_factory(list(range(8))))
+    assert sched._first_admissible_waiter() is None
+    assert not sched._can_admit_head_prefill()
+
+
+def test_itl_risk_needs_its_stall_model_set(caplog):
+    # No default stall model: the constants are one model's prefill timing.
+    import logging
+
+    with caplog.at_level(logging.WARNING):
+        sched = _sched(
+            ATOM_SCHED_ITL_RISK_MS=5.0, ATOM_SCHED_ITL_RISK_PF_MS_PER_KTOK=""
+        )
+    assert sched._itl_risk is None
+    assert "ATOM_SCHED_ITL_RISK_PF_FIXED_MS" in caplog.text
+    sched = _sched(
+        ATOM_SCHED_ITL_RISK_MS=5.0,
+        ATOM_SCHED_ITL_RISK_PF_FIXED_MS=30,
+        ATOM_SCHED_ITL_RISK_PF_MS_PER_KTOK=20,
+    )
+    assert sched._itl_risk is not None
+    assert abs(sched._itl_risk.stall_s(1000) - 0.05) < 1e-12

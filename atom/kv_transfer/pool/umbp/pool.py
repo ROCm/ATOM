@@ -387,7 +387,8 @@ class UmbpL1Pool(KVBlockPool):
         for block_id in block_ids:
             self.claim(block_id)
 
-    def free(self, block_id: int) -> None:
+    def free(self, block_id: int, demote: bool = False) -> None:
+        # `demote` is ignored: `demotes_on_free` is off for this pool.
         block = self.blocks[block_id]
         block.ref_count -= 1
         if block.ref_count:
@@ -1114,7 +1115,8 @@ class UmbpBlockPool(KVBlockPool):
         for block_id in block_ids:
             self.claim(block_id)
 
-    def free(self, block_id: int) -> None:
+    def free(self, block_id: int, demote: bool = False) -> None:
+        # `demote` is ignored: `demotes_on_free` is off for this pool.
         if self._is_umbp(block_id):
             self.umbp.free(block_id - self.offset)
         else:
