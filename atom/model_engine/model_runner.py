@@ -84,6 +84,7 @@ from atom.model_engine.scheduler import (
     ScheduledBatch,
     ScheduledBatchOutput,
     defers_output,
+    is_deferred_pd_producer,
 )
 from atom.model_engine.sequence import (
     Sequence,
@@ -2558,18 +2559,7 @@ class ModelRunner:
         warn_unsized_state_transfer_slots(
             config.kv_transfer_config, config.state_transfer_slots
         )
-        if config.state_transfer_slots:
-            # Main's dispatch otherwise; the RPC resolves the method by name.
-            self.process_kvconnector_output = (
-                self._process_kvconnector_output_relocating
-            )
-            processor = self.tokenID_processor
-            if processor.is_pd_producer and processor.is_deferred_out:
-                # Each final chunk's forward, by request, for its state copy
-                # (`_relocate_behind_final_chunks`); per-request state, so the
-                # engine sends finished requests (`keeps_request_state`).
-                self._final_chunk_ready = {}
-                self._final_chunk_released = []
+        self._bind_state_transfer_slots(config)
         state_runtime = self._state_runtime_for_plan(plan)
         self.state_runtime = state_runtime
         checkpoint_spec = state_runtime.checkpoint_spec
@@ -2663,11 +2653,31 @@ class ModelRunner:
             "pool_entries_per_req": dict(plan.entries_per_req),
             "state_transfer_slots": config.state_transfer_slots,
             "state_runtime": state_runtime.to_wire(),
-            "keeps_request_state": (
-                self.attn_metadata_builder.keeps_request_state()
-                or self._final_chunk_ready is not None
-            ),
+            "keeps_request_state": self._keeps_request_state(),
         }
+
+    def _bind_state_transfer_slots(self, config) -> None:
+        """With state transfer slots, each step's staged state copies run
+        before its KV dispatch (`_process_kvconnector_output_relocating`). A
+        deferred producer also records each final chunk's forward, by request,
+        so the copy waits for only that (`_relocate_behind_final_chunks`)."""
+        if not config.state_transfer_slots:
+            return
+        # Main's dispatch otherwise; the RPC resolves the method by name.
+        self.process_kvconnector_output = self._process_kvconnector_output_relocating
+        if is_deferred_pd_producer(config):
+            self._final_chunk_ready = {}
+            self._final_chunk_released = []
+
+    def _keeps_request_state(self) -> bool:
+        """Whether the engine must name finished requests to this runner
+        (`release_requests`): its builder keeps per-request state, or a
+        deferred producer keeps their final-chunk events (`_final_chunk_ready`,
+        which would otherwise grow for the life of the server)."""
+        return (
+            self.attn_metadata_builder.keeps_request_state()
+            or self._final_chunk_ready is not None
+        )
 
     def _carve_paged_pool(self, blocks: int, buf=None):
         """One allocation for every paged pool, and each builder's region of it.

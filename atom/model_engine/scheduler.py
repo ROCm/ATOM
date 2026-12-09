@@ -119,6 +119,15 @@ def defers_output(config) -> bool:
     return getattr(config, "pipeline_parallel_size", 1) <= 1
 
 
+def is_deferred_pd_producer(config) -> bool:
+    """A P/D producer under deferred output (`defers_output`). The scheduler
+    caps its handoff requests and watches their holds (`Scheduler.__init__`),
+    and the runner orders each state copy behind its own final chunk
+    (`ModelRunner._final_chunk_ready`); both read it from here."""
+    kv_config = getattr(config, "kv_transfer_config", {}) or {}
+    return kv_config_has_producer(kv_config) and defers_output(config)
+
+
 class ProducerHoldWatch:
     """Observes a deferred P/D producer's in-flight holds; bound once at
     `Scheduler` init (`_producer_watch`, None on every other engine).
@@ -1116,7 +1125,7 @@ class Scheduler:
         )
         self.block_manager.draft_lookahead = self.draft_lookahead
         self.is_deferred_out = defers_output(config)
-        if is_pd_producer and self.is_deferred_out:
+        if is_deferred_pd_producer(config):
             # A P/D producer hands each request off after its first token
             # (`add` caps `max_tokens` at 1), so the in-flight hold keeps every
             # handoff request from a decode on P. Its watchdog and counters
@@ -2861,9 +2870,11 @@ class Scheduler:
         if self.prefill_delayer is not None:
             # pending = fresh waiting new-tokens + resumable partials' remaining,
             # capped at this tick's prefill budget: the accumulation signal.
-            running_decode_batch = max(
-                0, len(self.running) - self._partial_prefill_count
-            )
+            running_decode_batch = len(self.running) - self._partial_prefill_count
+            if self.is_deferred_out:
+                # A held request (`_inflight_token_block`) is never decoded.
+                running_decode_batch -= len(self._inflight_token_block)
+            running_decode_batch = max(0, running_decode_batch)
             protects_decode = self.prefill_delayer.protects_decode(running_decode_batch)
             found = None
             if protects_decode or (
