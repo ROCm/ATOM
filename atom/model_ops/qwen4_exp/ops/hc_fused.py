@@ -25,14 +25,7 @@ outputs and the scaled SiLU input/output are rounded to BF16 before use.
 import torch
 import triton
 import triton.language as tl
-
-try:
-    from aiter.ops.triton.utils.fast_launch import fast_launch
-except ImportError:  # aiter before ROCm/aiter#8061: Triton's own dispatch
-
-    def fast_launch(kernel, **_):
-        return kernel
-
+from aiter.ops.triton.utils.fast_launch import fast_launch
 
 # Batches from which the multi-row combine+norm kernel is used (prefill).
 COMBINE_NORM_ROWS_MIN_M = 256

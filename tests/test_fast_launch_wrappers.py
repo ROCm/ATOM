@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026 ATOM Project Contributors
 """The Qwen3.8-Flash-Next wrappers that launch through aiter's `fast_launch`:
 each wrapper on the GPU against the same launches through plain
 `kernel[grid]`. The key itself is tested against Triton's in aiter
