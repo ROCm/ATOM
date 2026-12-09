@@ -238,6 +238,7 @@ def stage2_api(monkeypatch):
             )
         return api.per_slot
 
+    monkeypatch.setattr(moe, "_AITER_STAGE2_INPUTS", [True])
     for name, fn in {
         "fused_moe_prepare_stage2": lambda x, *a, **kw: api.prepared.append(
             {"hidden_states": x, **kw}
@@ -304,6 +305,54 @@ def test_route_rows_run_aiters_per_slot_stage2_where_it_offers_it(stage2_api, pe
     else:
         assert kw.keys() == {"out"} and kw["out"].shape == (m, h)
         assert kw["out"].data_ptr() == routes.data_ptr()
+
+
+def test_an_aiter_without_per_slot_inputs_is_asked_once(stage2_api):
+    """Where aiter's supports_stage2_overrides cannot take prepared inputs (an
+    aiter before ROCm/aiter#9320), the first call learns it and runs its
+    prepared stage 2 summed; later calls skip the prepare and take `apply`."""
+    api = stage2_api
+    api.per_slot = None
+    m, h = 3, 5
+    seen = []
+
+    def apply(layer, x, *args, output=None, **kwargs):
+        seen.append(output)
+        return output
+
+    method = SimpleNamespace(
+        quant_type=None,
+        is_guinterleave=False,
+        fused_experts=None,
+        use_triton=False,
+        fp8_activations=False,
+        apply=apply,
+        fused_moe_extra_args=lambda layer, activation: {},
+    )
+    layer = SimpleNamespace(
+        w13_weight=None,
+        w2_weight=None,
+        w13_weight_scale=None,
+        w2_weight_scale=None,
+        w13_input_scale=None,
+        w2_input_scale=None,
+        w13_bias=None,
+        w2_bias=None,
+        expert_mask=None,
+        activation=None,
+        global_num_experts=4,
+        expert_map=None,
+        apply_router_weight_on_input=False,
+    )
+    for _ in range(2):
+        routes = torch.zeros(m, 4, h)
+        used = api.moe.Mxfp4MoEMethod.apply_route_rows(
+            method, layer, torch.zeros(m, h), None, None, None, None, None, routes, True
+        )
+        assert used is False
+    assert len(api.prepared) == 1 and len(api.runs) == 1
+    ((out,),) = [seen]
+    assert out.data_ptr() == routes.data_ptr() and out.shape == (m, h)
 
 
 @pytest.mark.parametrize("own_tensor", [False, True])
