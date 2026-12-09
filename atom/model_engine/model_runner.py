@@ -961,6 +961,9 @@ class ModelRunner:
     _final_chunk_ready: "dict[int, torch.cuda.Event] | None" = None
     _final_chunk_released: "list[int] | tuple[()]" = ()
     _relocate_stream: "torch.cuda.Stream | None" = None
+    # ATOM_MORIIO_DIAG_POST_READY and ATOM_DRAFT_SLOT_CHECK, set in __init__.
+    _diag_post_ready: ClassVar[bool] = False
+    _draft_slot_check: Any = None
 
     def __init__(self, rank: int, config: Config):
         # This process was spawned: it loads the extensions (ATOM_EXTENSIONS) itself.
@@ -1058,6 +1061,17 @@ class ModelRunner:
         self.num_spec_tokens = (
             self.config.speculative_config.num_speculative_tokens if use_spec else 0
         )
+        self._diag_post_ready = envs.ATOM_MORIIO_DIAG_POST_READY
+        if use_spec and envs.ATOM_DRAFT_SLOT_CHECK:
+            from atom.spec_decode.slot_check import DraftSlotCheck
+
+            def describe(blocks: list[int]) -> str:
+                describe_blocks = getattr(get_kvconnector(), "describe_blocks", None)
+                return describe_blocks(blocks) if callable(describe_blocks) else "-"
+
+            self._draft_slot_check = DraftSlotCheck(
+                self.block_size, self.device, describe
+            )
 
         self._pp_pending_send: list = []
         # PP boundary over HIP IPC (`pp_ipc`), its ends built on first use.
@@ -2792,10 +2806,16 @@ class ModelRunner:
         builders = [self.attn_metadata_builder]
         if self.state_builder is not self.attn_metadata_builder:
             builders.append(self.state_builder)
-        for builder in builders:
-            per_req_state = builder.allocate_per_req_cache(self.pool_plan.entries)
-            for name, value in per_req_state.items():
-                setattr(self, name, value)
+        state_pool = (
+            KVConnectorFactory.per_request_state_pool(self.config)
+            if self.config.kv_transfer_config
+            else None
+        )
+        with state_pool if state_pool is not None else nullcontext():
+            for builder in builders:
+                per_req_state = builder.allocate_per_req_cache(self.pool_plan.entries)
+                for name, value in per_req_state.items():
+                    setattr(self, name, value)
         # The pools are reachable through `self` only now, which is the
         # earliest the builder can touch its own addresses — and the last
         # moment before a request could. Only the owner warms its state copies.
@@ -4478,6 +4498,12 @@ class ModelRunner:
         # race the dummy's still-pending H2D copies.
         self._advance_forward_vars()
         self._gate_staging_reuse()
+        if self._diag_post_ready:
+            note = getattr(get_kvconnector(), "note_forward", None)
+            if callable(note):
+                note(batch, self.block_size, self.num_spec_tokens)
+        if self._draft_slot_check is not None:
+            self._draft_slot_check.begin_forward(batch)
         (
             input_ids,
             temperatures,

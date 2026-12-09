@@ -2232,6 +2232,9 @@ class GDNAttentionMetadataBuilder(GDNStateMixin, AiterAttentionMetadataBuilder):
                 replay_buf_g=(
                     runner.replayssm_buf_g[gdn_idx] if self.replayssm else None
                 ),
+                replay_write_pos=(
+                    runner.replayssm_write_pos if self.replayssm else None
+                ),
                 replay_flush_arrivals=(
                     runner.replayssm_flush_arrivals[gdn_idx] if self.replayssm else None
                 ),

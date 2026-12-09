@@ -717,6 +717,28 @@ class LandingReceiver:
             self._finish(req_id, *outcome)
         return True
 
+    def cancel(self, req_id: str, nonce: int) -> bool:
+        """Reject further READYs and finish after queued scatters drain.
+
+        This gates only landing copies. The connector must separately enforce
+        its direct-write deadline/hold and retain any directly written state.
+        The callback here means queued scatter has drained; it does not prove
+        a separate transport or state write has completed.
+        """
+        outcome = None
+        with self._lock:
+            request = self._requests.get(req_id)
+            if request is None or request.nonce != nonce:
+                return False
+            if not request.expired:
+                request.expired = True
+                request.expired_at = time.monotonic()
+                self._fail_locked(request)
+            outcome = self._settle_locked(req_id, request)
+        if outcome is not None:
+            self._finish(req_id, *outcome)
+        return True
+
     # -- sweep (main thread) ----------------------------------------------------
 
     def sweep(self) -> None:

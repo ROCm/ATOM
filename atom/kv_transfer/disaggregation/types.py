@@ -454,6 +454,10 @@ class KVTransferTensors:
     # Per slot region, whether every TP rank holds the same unit (ReplaySSM's
     # cursor), so a peer at any TP size takes it whole instead of a shard.
     slot_region_tp_replicated: list[bool] | None = None
+    # Whole-consumer PAGE span of this contributor, including any draft rows
+    # it already owns. An explicit PP map describes only local rows, so its
+    # length cannot provide the offset for a later contributor's draft pool.
+    block_region_consumer_count: int | None = None
     # Scheduler blocks the PAGE regions are addressed in. `init=False` because
     # a backend cannot answer it: `req.block_ids` is the scheduler's id space,
     # and a backend counts in its own page -- a different unit even where it is
@@ -500,6 +504,32 @@ class KVTransferTensors:
             self.slot_region_tp_replicated = other.slot_region_tp_replicated
         if not other.pages:
             return
+        if self.block_region_consumer_indices is not None:
+            offset = self.block_region_consumer_count
+            if offset is None:
+                raise ValueError("an explicit PAGE map needs its whole-consumer span")
+            added = other.block_region_consumer_indices
+            span = other.block_region_consumer_count
+            if added is None:
+                added = list(range(len(other.pages)))
+                span = len(other.pages) if span is None else span
+            elif span is None:
+                raise ValueError("a mapped draft PAGE contributor needs its full span")
+            if len(self.block_region_consumer_indices) != len(self.pages) or len(
+                added
+            ) != len(other.pages):
+                raise ValueError("PAGE maps must cover their contributor's regions")
+            if any(
+                not 0 <= i < offset for i in self.block_region_consumer_indices
+            ) or any(not 0 <= i < span for i in added):
+                raise ValueError(
+                    "PAGE map indices must stay inside their contributor's span"
+                )
+            self.block_region_consumer_indices = [
+                *self.block_region_consumer_indices,
+                *(offset + i for i in added),
+            ]
+            self.block_region_consumer_count = offset + span
         self.pages.extend(other.pages)
         self.tp_replication_factor = math.gcd(
             self.tp_replication_factor, other.tp_replication_factor
@@ -614,7 +644,13 @@ class ReqMeta:
     remote_dp_size: int
     remote_dp_rank: int = 0
     remote_pp_size: int = 1
+    # The node of each producer stage when its pipeline spans nodes; empty
+    # when every stage listens on `remote_host`.
+    remote_pp_hosts: list[str] = field(default_factory=list)
     remote_tp_size: int = 0
+    # The producer's DCP size (its `dcp_size` field); 0 when it did not say,
+    # which MoRIIO reads as this side's own.
+    remote_dcp_size: int = 0
     transfer_id: TransferId = 0
     local_slot_index: int = -1
     # Producer's final committed state slot. This is distinct from
@@ -720,7 +756,9 @@ class ConnectorMetadata:
             remote_dp_size=int(kv_transfer_params.get("remote_dp_size") or 1),
             remote_dp_rank=int(kv_transfer_params.get("remote_dp_rank") or 0),
             remote_pp_size=kv_transfer_params.get("remote_pp_size", 1),
+            remote_pp_hosts=list(kv_transfer_params.get("remote_pp_hosts") or ()),
             remote_tp_size=kv_transfer_params.get("remote_tp_size", 0),
+            remote_dcp_size=int(kv_transfer_params.get("dcp_size") or 0),
             tp_size=(
                 kv_transfer_params.get("tp_size")
                 if "tp_size" in kv_transfer_params

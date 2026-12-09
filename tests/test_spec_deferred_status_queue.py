@@ -19,7 +19,11 @@ def load_runner():
         yield
 
 
-from atom.model_engine.scheduler import ScheduledBatch, defers_output
+from atom.model_engine.scheduler import (
+    ScheduledBatch,
+    defers_output,
+    is_deferred_pd_producer,
+)
 from atom.spec_decode.status import SpecStatusQueue
 from atom.utils.selector import Family
 
@@ -183,6 +187,21 @@ def test_the_scheduler_resolves_the_runners_deferral(pp_size):
     assert defers_output(config) is (pp_size == 1)
     config.kv_transfer_config = {}
     assert defers_output(config) is (pp_size == 1)
+
+
+def test_a_producer_can_turn_deferred_output_off(monkeypatch):
+    """ATOM_PD_PRODUCER_DEFER_OUTPUT=0 keeps a producer undeferred, as under
+    PP, so nothing holds its handoff requests; a consumer still defers."""
+    config = SimpleNamespace(
+        pipeline_parallel_size=1,
+        kv_transfer_config={"kv_role": "kv_producer"},
+    )
+    assert defers_output(config) is True
+    monkeypatch.setenv("ATOM_PD_PRODUCER_DEFER_OUTPUT", "0")
+    assert defers_output(config) is False
+    assert is_deferred_pd_producer(config) is False
+    config.kv_transfer_config = {"kv_role": "kv_consumer"}
+    assert defers_output(config) is True
 
 
 def test_a_consumer_keeps_deferred_output():

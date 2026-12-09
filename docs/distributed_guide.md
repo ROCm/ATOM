@@ -729,6 +729,7 @@ indefinitely for an identity handshake that never arrives.
   engine-index space folds PP stages into DP ranks and the two mappings are not
   reconciled across nodes.
 - PP + DP is separately unsupported (single-node assertion, pre-existing).
+  One pipeline without DP may span nodes: see section 11.
 
 ## 9. Wide expert parallelism (multi-node EP)
 
@@ -822,3 +823,72 @@ the whole group.
   node), and so are barrier RPCs (the TP barrier is a local multiprocessing one).
 - The custom all-reduce is node-local, so collectives between nodes go through
   RCCL. On gfx950 also set `ATOM_USE_CUSTOM_ALL_GATHER=0`.
+
+## 11. Multi-node pipeline parallelism
+
+One pipeline (one serving instance) may run its stages on several nodes. Each
+node runs a contiguous, equal slice of the stages, and every stage's TP group
+stays on its node. The node of stage 0 is the coordinator: the API server, the
+CoreManager router, the model-runner TCPStore and every engine socket live
+there, as on a multi-node DP coordinator. The other nodes run only their stages'
+EngineCores. Multi-node PP is read off `--pipeline-parallel-size-local` below
+`-pp`; without the new flags every path is the single-node one.
+
+| Flag | Meaning |
+|---|---|
+| `--pipeline-parallel-size-local` | Stages on this node |
+| `--pipeline-parallel-rank` | First stage this node runs (0 on the coordinator) |
+| `--pipeline-parallel-node-ips` | Every node's IPv4 address in stage order, the same on every node |
+| `--data-parallel-master-ip` / `-master-port` / `-base-port` | The coordinator's address, the base of the derived socket ports, the TCPStore port |
+
+PP8 x TP1 on two 4-GPU nodes (node 1 runs the same command with
+`--pipeline-parallel-rank 4`):
+
+```bash
+python -m atom.entrypoints.openai_server --model <model> -tp 1 -pp 8 --enforce-eager \
+  --pipeline-parallel-size-local 4 --pipeline-parallel-rank 0 \
+  --pipeline-parallel-node-ips 10.0.0.1,10.0.0.2 \
+  --data-parallel-master-ip 10.0.0.1 --data-parallel-master-port 29500 --data-parallel-base-port 29501
+```
+
+Worker `r` of stage `s` has global rank `s * tp + r` and runs on its node's GPU
+`(s mod pipeline_parallel_size_local) * tp + r`. The stage channels take fixed
+TCP ports after the engine sockets (`InternodePPChannelPlan` in
+`engine_core_mgr.py`; PP8 uses master port + 100 .. + 133). The groups wait
+`ATOM_MULTINODE_TP_TIMEOUT_S` for the store and at least
+`ATOM_MULTINODE_PG_TIMEOUT_S` in gloo / NCCL, so a slow node's weight load does
+not time them out.
+
+Restrictions: DP, DP-attention, PCP, RapidServe and `--fake-eplb` are refused, as
+are a KV offload tier (its lookups and saves assume every stage runs on the
+head's host) and the Mooncake P/D connector (its producer advertises one host for
+all stages). Use the same environment on every node, and set
+`GLOO_SOCKET_IFNAME` / `NCCL_SOCKET_IFNAME` where the default interface is not
+the one the nodes share.
+
+
+### MoriIO P/D with token-interleaved DCP
+
+For an MLA or K3 hybrid P/D deployment, MoriIO FABRIC WRITE can move a
+non-DCP PP prefill into a DCP decode with `dcp_config.interleave_size=1`.
+For example, P can use PP8 x TP1 while D uses TP8 + DCP8 and DSpark. Set
+`moriio_backend` to `fabric` and `moriio_mode` to `write` on both endpoints;
+keep `ATOM_PD_MLA_STAGING` and `ATOM_PD_MLA_LANDING` enabled (their defaults).
+Every producer stage must run a build advertising token-layout support before
+D sends any token-layout write requests. An older producer is rejected during
+that preflight rather than being asked to interpret token rows as whole blocks.
+
+Each P stage gathers this D rank's token rows into a bounded registered pool.
+D scatters them into its local pages and reports completion after all stage
+reports and queued scatters finish. K3's conv/ReplaySSM state and shared cursor
+continue through the existing SLOT writes and the same completion barrier.
+The final P stage's draft MLA regions use their explicit whole-model region
+mapping. A prefix hit is measured in D-local pages; only the suffix rows move.
+`ATOM_MORIIO_VERIFY=1` compares transferred token rows separately from untouched
+D tail padding and checks the state slices and retained prefix.
+
+The KV memory budget reserves 32 MiB of staging on each producer and 256 MiB
+plus scatter tables on each token-landing consumer. Whole-block interleave
+continues through its existing path. Failed native writes retain their local
+staging slots until connector teardown; repeated transport failures can reduce
+usable staging capacity and should end the affected validation run.

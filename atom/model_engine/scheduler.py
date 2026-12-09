@@ -114,9 +114,14 @@ def defers_output(config) -> bool:
     the first sampled token, and its scheduler never decodes a request to
     surface that token (its `max_tokens` is 1, so the in-flight hold keeps
     it; `Scheduler._inflight_token_block`), so the state is advanced once, on
-    the consumer.
+    the consumer. `ATOM_PD_PRODUCER_DEFER_OUTPUT=0` keeps a producer
+    undeferred instead, as under PP.
     """
-    return getattr(config, "pipeline_parallel_size", 1) <= 1
+    if getattr(config, "pipeline_parallel_size", 1) > 1:
+        return False
+    if not kv_config_has_producer(getattr(config, "kv_transfer_config", {}) or {}):
+        return True
+    return envs.ATOM_PD_PRODUCER_DEFER_OUTPUT
 
 
 def is_deferred_pd_producer(config) -> bool:

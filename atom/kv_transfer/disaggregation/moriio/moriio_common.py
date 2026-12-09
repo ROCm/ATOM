@@ -14,7 +14,6 @@ from __future__ import annotations
 import logging
 import threading
 from enum import Enum
-from typing import Optional
 
 import msgspec
 
@@ -59,7 +58,7 @@ class MoRIIOAgentMetadata(
 
     engine_id: str
     agent_metadata: bytes
-    kv_caches_base_addr: Optional[list[int]] = None
+    kv_caches_base_addr: list[int] | None = None
     num_blocks: int = 0
     block_len: int = 0
     attn_backend_name: str = "aiter"
@@ -71,6 +70,19 @@ class MoRIIOAgentMetadata(
     # Region-mode layout (JSON list of [name, kind, unit_bytes, total_bytes,
     # reverse_indexed, chunk_bytes]), or None for per-layer registration.
     region_layout: str | None = None
+    # PAGE layout (``moriio_backend`` ``fabric``): the packed descriptor of the
+    # one buffer holding every PAGE region (``region_layout`` lists them), and
+    # each region's offset in that buffer.
+    page_desc: bytes | None = None
+    page_offsets: list[int] | None = None
+    # Versioned token relayout is negotiated on every PP stage before WRITE_REQ.
+    # A separate MR receives packed rows; page_desc still describes final KV.
+    token_layout_version: int = 0
+    dcp_size: int = 1
+    landing_desc: bytes | None = None
+    landing_epoch: int = 0
+    landing_slot_bytes: int = 0
+    landing_pool_slots: int = 0
 
 
 # ---------------------------------------------------------------------------
@@ -120,7 +132,7 @@ class _RoleManager:
     instead of accessing this class directly.
     """
 
-    _instance: Optional[_RoleManager] = None
+    _instance: _RoleManager | None = None
     _lock = threading.Lock()
 
     def __init__(self) -> None:
@@ -171,6 +183,11 @@ class MoRIIOConstants:
     # blocks it allocated, and the producer reports back once it has.
     WRITE_REQ = b"write_req"
     WRITE_DONE = b"write_done"
+    # A PP producer's stages index one block table, which stage 0's scheduler
+    # owns: a consumer rank that has every stage's WRITE_DONE for a request
+    # tells stage 0, which frees the request's blocks once every consumer rank
+    # reading it has.
+    RELEASE = b"release"
     OVER = b"OVER"
     COMPLETION_PREFIX = "cmpl"
 
