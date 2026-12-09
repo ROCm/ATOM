@@ -98,6 +98,46 @@ docker run --rm --device /dev/kfd --device /dev/dri --group-add video \
 import aiter.ops.triton.moe.sonicmoe; print(\"sonicmoe import ok\")"'
 ```
 
+### Release image
+
+The same four runs also finished 20 steps on 2026-12-09 in
+`rocm/atom-dev:atomrl-dapo-gfx950-rocm7.2.4-261125` (image ID `4ede265ad0f1`):
+ROCm 7.2.4, PyTorch 2.10.0, Transformer Engine 2.15.0.dev0, apex 1.10.0,
+FlyDSL 0.5.0, AITER `c813348ad` at `/app/aiter-test`. That AITER is the pin, so
+`AITER_ROOT` stays empty and the FlyDSL 0.5.5 overlay is not used. Megatron BF16
+still needs `FLYDSL_ROOT` (the kernels checkout above).
+
+Two things in this image are not usable as they stand:
+
+- Its entrypoint puts the baked checkout (`/opt/atomrl/ATOM/atomrl`, an older
+  tree) ahead of the mounted one. `run_docker.sh` puts `/workspace/atomrl`
+  first again after the entrypoint. Without that, the run fails with
+  `No module named 'atomrl.lumen.models.qwen3_30b_a3b'`.
+- Its pip `megatron` (`megatron-core` 0.18.2) has no
+  `get_batch_on_this_cp_rank` and no `tools/checkpoint/convert.py`. Set
+  `MEGATRON_ROOT` to a ROCm Megatron-LM tree. The runs used the tree baked into
+  the default image, commit `a1b00d4259e9`, copied out and mounted at
+  `/workspace/Megatron-LM`. The checkpoint loaded was the one converted earlier
+  in the default image. It was not converted again here.
+
+```bash
+export IMAGE_NAME=rocm/atom-dev:atomrl-dapo-gfx950-rocm7.2.4-261125
+export AITER_ROOT=
+export MEGATRON_ROOT=/path/to/Megatron-LM   # a1b00d4259e9, with megatron/training/utils.py
+export FLYDSL_ROOT=/path/to/FlyDSL          # 498f2f2
+```
+
+Step-1 losses agree with the table under
+[Mainline AITER status](#mainline-aiter-status). The Megatron rows match to
+five or six digits. The FSDP rows differ by about 0.0004. Step 20:
+
+| Run | Step 1 lm loss / grad norm | Step 20 lm loss / grad norm |
+|---|---|---|
+| Megatron BF16 | 2.594373 / 6.609 | 2.387918 / 0.566 |
+| Megatron FP8 | 2.594309 / 6.491 | 2.389980 / 0.554 |
+| FSDP BF16 | 2.561890 / 6.725 | 2.384827 / 0.420 |
+| FSDP FP8 | 2.562012 / 6.518 | 2.412476 / 0.559 |
+
 ### Other images
 
 - `atomrl:lumen-latest` (built from `atomrl/docker/Dockerfile.lumen`) has no

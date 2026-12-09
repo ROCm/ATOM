@@ -19,6 +19,10 @@ HOST_ASSET_ROOT=${HOST_ASSET_ROOT:-/dev/shm/qwen3-30b-a3b}
 # must be set: see "Reproduction setup" in README.md.
 AITER_ROOT=${AITER_ROOT:-}
 FLYDSL_ROOT=${FLYDSL_ROOT:-/home/leiwu/FlyDSL}
+# ROCm Megatron-LM source. The release image's pip megatron has no
+# get_batch_on_this_cp_rank, so set this when that image is IMAGE_NAME.
+# Mounted at /workspace/Megatron-LM, which is already on PYTHONPATH.
+MEGATRON_ROOT=${MEGATRON_ROOT:-}
 
 if [ ! -f "${ATOMRL_ROOT}/atomrl/lumen/__init__.py" ]; then
     echo "ERROR: atomrl package not found under ${ATOMRL_ROOT}" >&2
@@ -34,6 +38,15 @@ if [ -n "${AITER_ROOT}" ]; then
         exit 2
     fi
     AITER_ARGS+=(--volume "${AITER_ROOT}:/workspace/Lumen/third_party/aiter")
+fi
+
+MEGATRON_ARGS=()
+if [ -n "${MEGATRON_ROOT}" ]; then
+    if [ ! -f "${MEGATRON_ROOT}/megatron/training/utils.py" ]; then
+        echo "ERROR: MEGATRON_ROOT=${MEGATRON_ROOT} has no megatron/training/utils.py" >&2
+        exit 2
+    fi
+    MEGATRON_ARGS+=(--volume "${MEGATRON_ROOT}:/workspace/Megatron-LM")
 fi
 
 NCCL_ENV_ARGS=()
@@ -64,6 +77,7 @@ fi
 docker run --rm --init \
     "${NCCL_ENV_ARGS[@]}" \
     "${AITER_ARGS[@]}" \
+    "${MEGATRON_ARGS[@]}" \
     "${FLYDSL_ARGS[@]}" \
     --device=/dev/kfd \
     --device=/dev/dri \
@@ -156,4 +170,4 @@ docker run --rm --init \
     --env TE_HIPBLASLT_TUNING_RUN_COUNT="${TE_HIPBLASLT_TUNING_RUN_COUNT:-}" \
     --env TE_HIPBLASLT_TUNING_ALGO_COUNT="${TE_HIPBLASLT_TUNING_ALGO_COUNT:-}" \
     "${IMAGE_NAME}" \
-    bash -lc "${COMMAND}"
+    bash -lc "export PYTHONPATH=/workspace/atomrl:\${PYTHONPATH}; ${COMMAND}"

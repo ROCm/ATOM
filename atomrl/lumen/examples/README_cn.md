@@ -150,7 +150,7 @@ Qwen3-30B-A3B（128 experts，top-8），8×MI350X，TP=PP=CP=1，EP=8。Seq 409
 
 这些步时是用旧的 `lumen/moe` AITER 分支（`79c1a41`）测的。现在代码要求主线 AITER；kernel benchmark 里主线在 BF16 上慢 6–9%，FP8 上慢约 23%。这四个运行已在 2026-12-09 用主线 AITER 重跑，都跑完了 20 step，第 1 step loss 与上表一致到约 1e-4（步时不可比，重跑用的是另一台机器）。见 [Mainline AITER status](qwen3-30b-a3b/README.md#mainline-aiter-status)。
 
-这四个运行要用 `zhangdanyangamd/lumen:qwen3-30b-a3b-350x-pretrain260829-multistream` 镜像（带 Transformer Engine 和 Megatron-LM core_r0.17），再把主线 AITER 和 FlyDSL >= 0.5.0 挂到它上面；`atomrl:lumen-latest` 跑不了。具体步骤见 [qwen3-30b-a3b, What the runs use](qwen3-30b-a3b/README.md#what-the-runs-use)。
+这四个运行要用 `zhangdanyangamd/lumen:qwen3-30b-a3b-350x-pretrain260829-multistream` 镜像（带 Transformer Engine 和 Megatron-LM core_r0.17），再把主线 AITER 和 FlyDSL >= 0.5.0 挂到它上面；`atomrl:lumen-latest` 跑不了。它们也在 `rocm/atom-dev:atomrl-dapo-gfx950-rocm7.2.4-261125` 里跑完了：这个镜像自带固定的 AITER 和 FlyDSL 0.5.0，但要设 `MEGATRON_ROOT`。具体步骤见 [qwen3-30b-a3b, What the runs use](qwen3-30b-a3b/README.md#what-the-runs-use)。
 
 Megatron 运行需要转换好的 checkpoint：`/nobackup/checkpoints/Qwen3-30B-A3B-tp1-pp1-ep8`。BF16 的 Megatron 运行还需要 FlyDSL checkout（`FLYDSL_ROOT`）。下载和转换步骤见 [qwen3-30b-a3b §1](qwen3-30b-a3b/README.md#1-assets)。
 
