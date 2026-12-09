@@ -4,16 +4,25 @@
 The transport and model forward are faked; the loop, interval check, state
 reduction and sync gate are the repository's code. This covers control-flow
 agreement without importing the GPU engine or replacing the loop with a model.
+So are the rounds of an engine held for a utility command whose runners work
+with the other engines' (`EngineUtilityHandler._together_on_every_rank`).
 """
 
 import ast
+import queue
 import threading
 from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
 
+from atom.model_engine.collective_rpc import RpcResult
 from atom.model_engine.dp_sync_gate import MAX_DP_SYNC_INTERVAL, DPSyncGate
+from atom.model_engine.engine_utility import (
+    WEIGHTS_IN_USE_CMD,
+    WEIGHTS_STOPPED_CMD,
+    EngineUtilityHandler,
+)
 
 SOURCE = Path(__file__).resolve().parents[1] / "atom/model_engine/engine_core.py"
 
@@ -38,12 +47,14 @@ class _Tensor:
 
 
 class _Group:
-    def __init__(self, size):
+    def __init__(self, size, same_round=True):
         self.barrier = threading.Barrier(size, timeout=5)
         self.values = [None] * size
+        # False: an engine's held rounds pair with any round of its peers.
+        self.same_round = same_round
 
     def exchange(self, rank, kind, tick, values):
-        self.values[rank] = (kind, tick, list(values))
+        self.values[rank] = (kind, self.same_round and tick, list(values))
         self.barrier.wait()
         entries = list(self.values)
         self.barrier.wait()
@@ -57,7 +68,7 @@ def _loop_methods(scope):
         for node in ast.parse(SOURCE.read_text(encoding="utf-8")).body
         if isinstance(node, ast.ClassDef) and node.name == "DPEngineCoreProc"
     )
-    names = {"busy_loop", "_validate_dp_sync_interval", "_sync_dp_state"}
+    names = {"busy_loop", "_validate_dp_sync_interval", "_sync_dp_state", "hold_round"}
     methods = [
         node
         for node in cls.body
@@ -69,9 +80,12 @@ def _loop_methods(scope):
     return {name: scope[name] for name in names}
 
 
-def _run(intervals, work, commands=None, shutdown_at=32, startup_error=None):
-    """A command enters on its specified round and is consumed on a sync round."""
-    group = _Group(len(intervals))
+def _run(
+    intervals, work, commands=None, shutdown_at=32, startup_error=None, same_round=True
+):
+    """A command enters on its specified round and is consumed on a sync round:
+    an (attribute, value) to set, or what runs on the engine."""
+    group = _Group(len(intervals), same_round)
     engines, failures = [], []
     commands = commands or {}
     for rank, interval in enumerate(intervals):
@@ -126,6 +140,10 @@ def _run(intervals, work, commands=None, shutdown_at=32, startup_error=None):
                 info=lambda *a: None, warning=lambda *a: None, exception=lambda *a: None
             ),
             "tracing": SimpleNamespace(shutdown=lambda: None),
+            # `EngineCore.hold_round` is a sleep: an event here.
+            "super": lambda e=engine: SimpleNamespace(
+                hold_round=lambda: e.events.append(("held", e.tick))
+            ),
         }
         for name, method in _loop_methods(scope).items():
             setattr(engine, name, method.__get__(engine))
@@ -136,8 +154,11 @@ def _run(intervals, work, commands=None, shutdown_at=32, startup_error=None):
             return e.tick >= shutdown_at
 
         def process_queue(_queue, _engine, e=engine):
-            for attr, value in e.pending:
-                setattr(e, attr, value)
+            for command in e.pending:
+                if callable(command):
+                    command(e)
+                else:
+                    setattr(e, *command)
                 e.events.append(("utility", e.tick + 1))
             e.pending.clear()
 
@@ -166,6 +187,7 @@ def _run(intervals, work, commands=None, shutdown_at=32, startup_error=None):
         engine.scheduler = SimpleNamespace(
             heartbeat_throughput=lambda now, e=engine: setattr(e, "tick", e.tick + 1),
             is_finished=lambda e=engine: not work(e.rank, e.tick),
+            has_running_decode=lambda: False,
             engine_stats=SimpleNamespace(
                 note_busy=lambda now: None,
                 note_idle=lambda now: None,
@@ -244,6 +266,96 @@ def test_one_rank_hold_releases_and_rearms_on_a_sync_round(attribute):
         steps = [t for kind, t in engine.events if kind in ("forward", "dummy")]
         assert not any(8 <= t < 13 for t in steps)
         assert 13 in steps and 21 in syncs
+
+
+def _weights_command(cmd, args, runners, replies):
+    """`cmd` as its real handler runs it on an engine of the loop. What the
+    runners of every engine do together is one exchange of `runners`."""
+    working = []  # the threads of that exchange
+
+    def run(engine):
+        def utility_rpc(method, payload, timeout):
+            if method != "await_forwards":
+                working.append(threading.current_thread())
+                runners.exchange(engine.rank, method, 0, [1])
+            return [RpcResult(payload.request_id, 0)]
+
+        handler = EngineUtilityHandler(
+            SimpleNamespace(utility_rpc=utility_rpc), queue.Queue(), label=engine.label
+        )
+        handler.engine = engine
+        engine.pause_generation = lambda deadline: setattr(
+            engine, "_generation_paused", True
+        )
+        engine.resume_generation = lambda: setattr(engine, "_generation_paused", False)
+        replies.append(handler._execute_utility_command(cmd, args))
+        # Its peer holds rounds until its own thread has ended, however long
+        # that takes, and each is a round of this engine's: with the thread
+        # gone first, at most one, so the rounds the test names stay in order.
+        for thread in working:
+            thread.join()
+
+    return run
+
+
+def _step_runs(engine):
+    """How many paired steps ran between the state syncs after the last command."""
+    last = max(i for i, (kind, _) in enumerate(engine.events) if kind == "utility")
+    runs = [0]
+    for kind, _ in engine.events[last + 1 :]:
+        if kind == "state":
+            runs.append(0)
+        elif kind in ("forward", "dummy"):
+            runs[-1] += 1
+    return [n for n in runs if n]
+
+
+@pytest.mark.parametrize("interval", [1, 2, 8])
+@pytest.mark.parametrize(
+    "cmd, args",
+    [
+        (WEIGHTS_STOPPED_CMD, {"undo": True}),
+        (WEIGHTS_IN_USE_CMD, {"changed": True}),
+    ],
+)
+def test_one_engine_starts_what_the_runners_do_together_a_round_later(
+    interval, cmd, args
+):
+    # A weight cache daemon's restore (the runners undo what they did to the
+    # weights) and the resume after its load (they start again from them).
+    # The engine that reads the command first holds rounds, whose state syncs
+    # are what let its peer get to the command a round later.
+    runners, replies = _Group(2), []
+    together = _weights_command(cmd, args, runners, replies)
+    at = -(-5 // interval) * interval  # the first sync round after round 4
+    if cmd == WEIGHTS_STOPPED_CMD:
+        commands = {(0, 4): together, (1, at): together}
+        commands.update({(r, 20): ("_generation_paused", False) for r in (0, 1)})
+    else:
+        commands = {(r, 4): ("_generation_paused", True) for r in (0, 1)}
+        at += 4  # held from that sync round on, so every round syncs
+        commands.update({(0, at - 1): together, (1, at): together})
+
+    engines, failures = _run(
+        [interval] * 2,
+        lambda r, t: r == 0 and t < 40,
+        commands,
+        shutdown_at=60,
+        same_round=False,
+    )
+
+    assert not failures
+    # No collective waited for a peer that never came.
+    assert not any(e._shutting_down for e in engines)
+    assert len(replies) == 2 and not any("error" in reply for reply in replies)
+    first, later = engines
+    assert ("held", at - 1) in first.events
+    seen = later.events.index
+    assert seen(("state", at)) < seen(("utility", at + 1))
+    # Resumed, both skip the same rounds' syncs again.
+    runs = _step_runs(first)
+    assert runs == _step_runs(later)
+    assert len(runs) >= 2 and set(runs) == {interval}
 
 
 @pytest.mark.parametrize("intervals", [[1, 8], [2, 8, 16, 2]])

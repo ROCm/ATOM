@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2024-2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2024-2026 ATOM Project Contributors
 
 """The public connector name selects and delegates to one layout family."""
 
@@ -58,6 +59,7 @@ def _config(*, compress_ratios=None, layout=None):
                 head_dim=8,
             ),
             kv_transfer_config=kv_transfer_config,
+            kv_progress_doorbell_addr=None,
         )
     )
 

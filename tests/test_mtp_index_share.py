@@ -1,3 +1,6 @@
+# SPDX-License-Identifier: MIT
+# Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026 ATOM Project Contributors
 """Unit tests for MTP draft index_share_for_mtp_iteration helpers.
 
 Avoid importing ``atom.models.deepseek_mtp`` here: that module pulls in
@@ -14,6 +17,9 @@ from typing import Any
 
 import pytest
 import torch
+from conftest import require_gpu_stack
+
+require_gpu_stack(reason="the MLA builder and the drafter import AITER")
 
 try:
     from atom.model_ops.attentions import aiter_mla

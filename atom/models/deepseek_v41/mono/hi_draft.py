@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import logging
 from dataclasses import dataclass
+from functools import partial
 
 import torch
 import triton
@@ -26,6 +27,14 @@ CTX_LAUNCH = 42  # the DSpark context write's launch id (40: the head, 41: the E
 
 
 # ---- shared with the runner (``hi_runner``)
+
+
+def block_sources(block) -> tuple:
+    """The parameters a block's packing reads (a target layer's or a draft stage's): every one but the routed
+    experts' (read in place, never packed)."""
+    return tuple(
+        p for n, p in block.named_parameters() if not n.startswith("ffn.experts.")
+    )
 
 
 class _Arena:
@@ -106,13 +115,23 @@ class HiDraft:
         pb = max(k.program.peer_bytes for k in self.ctx_programs.values())
         self.cx_peers = PeerGroup(pb, self._cpu_group) if self.tp > 1 and pb else None
         self.cx_bufs = _buffers(self.ctx_programs, self.arena, dev, self.step)
-        self.cx_w = D.pack(
-            hw.ctx_tensors(draft, D.STAGES), self.tp, self.rank, "shard", device=dev
-        )
+        self.cx_w = self._pack_ctx(draft)
         self._packed.append(self.cx_w)
         self.cx_geo = torch.zeros(D.STAGES, D.GEO, dtype=torch.int32, device=dev)
         self.cx_geo_key, self.cx_captured = None, False
         return sum(t.numel() * t.element_size() for t in self.cx_w.values())
+
+    def _pack_ctx(self, draft) -> dict:
+        """``CTX``'s weights (the hi runtime's ``draft.pack`` of the draft's tensors), as packed at install and
+        again by its rebuild."""
+        D = self.D
+        return D.pack(
+            hw.ctx_tensors(draft, D.STAGES),
+            self.tp,
+            self.rank,
+            "shard",
+            device=self.dev,
+        )
 
     def bind_draft(self, drafter) -> None:
         """The DSpark proposer (``install_mono_decode``): the draft's context layers (their window rings; their count
@@ -254,7 +273,7 @@ class HiDraft:
         from .hi.runtime.peer import PeerGroup
         from .hi.v41 import head as H
 
-        D, W = self.D, self.dr_width
+        W = self.dr_width
         self.dr_peers = PeerGroup(
             max(k.program.peer_bytes for k in self.dr_kerns.values()), self._cpu_group
         )
@@ -290,22 +309,24 @@ class HiDraft:
             {n: p.describe() for n, p in self.dr_plans.items()},
         )
         self.dr_w, nbytes, plain = [], 0, 0
-        inter = model.config.moe_intermediate_size
+        self._dr_inter = model.config.moe_intermediate_size
         for s in range(3):
             block = draft.mtp[s]
-            w, raw = hw.block_tensors(block, f"mtp.{s}.")
-            moe = hw.expert_packs(block.ffn.experts, inter, self.tp)
-            packed = D.pack_stage(
-                s, w, raw, self.tp, self.rank, device=dev, local=True, moe=moe
-            )
-            del w, raw, moe
+            packed = self._pack_stage(draft, s)
             plain += hw.alias_plain(block, packed)
+            self._register_packed(
+                f"hi draft stage {s}",
+                packed,
+                block_sources(block),
+                partial(self._pack_stage, draft, s),
+            )
             self.dr_w.append(packed)
             nbytes += sum(
                 t.numel() * t.element_size()
                 for t in packed.values()
                 if not getattr(t, "_atom_alias", False)
             )
+        nbytes -= self._ctx_reads_stage_wkv(draft)
         log_once(
             logging.INFO,
             "V4.1 mono hi: the draft stages' weights packed from ATOM's draft tensors; their routed experts' "
@@ -323,9 +344,54 @@ class HiDraft:
             "norm.g": norm.bfloat16().contiguous().to(dev),
             "mk.w": head_w,
         }
+        # (the verify head's packed head.w where it is one: registered with it, ``hi_runner._head_tables``)
+        self._register_packed(
+            "hi draft head", self.dr_head_w, (model.norm.weight, model.head.weight, draft.mtp[2].norm.weight),
+            lambda: {"norm.g": draft.mtp[2].norm.weight.detach().bfloat16().contiguous().to(dev),
+                     "mk.w": H.pack(model.norm.weight.detach(), model.head.weight.detach(), device=dev)["head.w"]},
+        )  # fmt: skip
         self.dr_tables = {}
         self._packed.extend(self.dr_w)
         return nbytes
+
+    def _pack_stage(self, draft, s: int) -> dict:
+        """Draft stage s's weight args (``draft.pack_stage`` of ATOM's draft tensors, ``hi_weights``), as packed at
+        install and again by its rebuild."""
+        block = draft.mtp[s]
+        w, raw = hw.block_tensors(block, f"mtp.{s}.")
+        moe = hw.expert_packs(block.ffn.experts, self._dr_inter, self.tp)
+        return self.D.pack_stage(
+            s, w, raw, self.tp, self.rank, device=self.dev, local=True, moe=moe
+        )
+
+    def _ctx_reads_stage_wkv(self, draft) -> int:
+        """``CTX``'s stage ``wkv`` args pointed at the stages' own packs (the same packing of the same rows: the same
+        bytes, checked), the duplicates dropped; then what is left of ``CTX``'s pack registered (``main_proj``: a
+        derived weight of the draft's ``main_proj``). -> the bytes no longer held."""
+        freed = 0
+        for s in range(self.D.STAGES):
+            for suffix in ("w", "ws"):
+                key, own = f"cx_wkv{s}.{suffix}", self.dr_w[s][f"wkv.{suffix}"]
+                ctx = self.cx_w.get(key)
+                if (
+                    ctx is not None
+                    and ctx.shape == own.shape
+                    and ctx.dtype == own.dtype
+                    and torch.equal(ctx, own)
+                ):
+                    self.cx_w[key] = own
+                    freed += ctx.numel() * ctx.element_size()
+        # (its sources: every tensor ``ctx_tensors`` reads, the stages' wqkv_a for a wkv pack not shared above)
+        sources = [
+            *draft.mtp[0].main_proj.parameters(),
+            *draft.mtp[0].main_norm.parameters(),
+        ]
+        for a in draft.context_layers:
+            sources += [*a.wqkv_a.parameters(), *a.kv_norm.parameters()]
+        self._register_packed(
+            "hi draft ctx", self.cx_w, sources, partial(self._pack_ctx, draft)
+        )
+        return freed
 
     def _draft_tables(self, cache, anchor_ids, slots, mk_ids, plan=None):
         """The four launches' pointer tables for this pool, these staged buffers and this request's ids row (built

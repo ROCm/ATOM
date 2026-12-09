@@ -312,6 +312,7 @@ async fn preparation_test_router(
             decode_urls: vec![],
             prefill_policy: None,
             decode_policy: None,
+            encode: Default::default(),
         };
     }
     let app = Arc::new(
@@ -503,6 +504,72 @@ async fn idx2idx_planners_select_prefill_on_the_decode_rank() {
 }
 
 #[tokio::test]
+async fn pd_candidates_exclude_encode_workers() {
+    let (_pool, app, _router) =
+        preparation_test_router(true, crate::config::PolicyConfig::RoundRobin).await;
+    for (port, worker_type) in [
+        (
+            1,
+            WorkerType::Prefill {
+                bootstrap_port: None,
+            },
+        ),
+        (2, WorkerType::Decode),
+        (3, WorkerType::Encode),
+    ] {
+        app.worker_registry.register(Arc::new(
+            BasicWorkerBuilder::new(format!("http://127.0.0.1:{port}"))
+                .model_id("m")
+                .worker_type(worker_type)
+                .build(),
+        ));
+    }
+    let body = json!({"model":"m","messages":[{"role":"user","content":"test"}]});
+    let request = InferenceEnvelope::parse(
+        "/v1/chat/completions".parse().unwrap(),
+        json_headers(),
+        Bytes::from(serde_json::to_vec(&body).unwrap()),
+        &app,
+    )
+    .await
+    .unwrap();
+    let candidates = IngressRouting::new(&app)
+        .candidates(&request.metadata, false)
+        .unwrap();
+    let mut types: Vec<_> = candidates
+        .iter()
+        .map(|w| w.worker_type().as_str())
+        .collect();
+    types.sort();
+    assert_eq!(types, ["decode", "prefill"]);
+}
+
+#[tokio::test]
+async fn pd_body_drops_a_client_ec_transfer_params() {
+    let (_pool, app, _router) =
+        preparation_test_router(true, crate::config::PolicyConfig::RoundRobin).await;
+    let body = json!({
+        "model": "m",
+        "messages": [{"role": "user", "content": "test"}],
+        "ec_transfer_params": {"remote_addr": "client-chosen"},
+    });
+    let request = InferenceEnvelope::parse(
+        "/v1/chat/completions".parse().unwrap(),
+        json_headers(),
+        Bytes::from(serde_json::to_vec(&body).unwrap()),
+        &app,
+    )
+    .await
+    .unwrap();
+    let (_, _, forwarding) = request.into_pd_parts().unwrap();
+    assert!(
+        forwarding.get("ec_transfer_params").is_none(),
+        "{forwarding}"
+    );
+    assert_eq!(forwarding["messages"], body["messages"]);
+}
+
+#[tokio::test]
 async fn regular_cached_tokens_are_reconciled_against_the_estimate() {
     let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
     let handle = recorder.handle();
@@ -553,6 +620,76 @@ async fn regular_cached_tokens_are_reconciled_against_the_estimate() {
         assert!(rendered.contains(line), "missing {line} in\n{rendered}");
     }
     server.abort();
+}
+
+/// Routes one request of `session-1` and returns its status.
+async fn session_request(
+    app: &Arc<AppContext>,
+    router: &Arc<dyn crate::routers::RouterTrait>,
+) -> http::StatusCode {
+    let mut headers = json_headers();
+    headers.insert("x-session-id", http::HeaderValue::from_static("session-1"));
+    let request = InferenceEnvelope::parse(
+        "/v1/completions".parse().unwrap(),
+        headers,
+        Bytes::from_static(br#"{"model":"m","prompt":"test"}"#),
+        app,
+    )
+    .await
+    .unwrap();
+    router.route_inference(request, app).await.status()
+}
+
+#[tokio::test]
+async fn a_regular_server_or_transport_error_releases_the_session_binding() {
+    async fn engine(status: http::StatusCode) -> String {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let engine = Router::new().fallback(move || async move {
+            (
+                status,
+                [(http::header::CONTENT_TYPE, "application/json")],
+                "{}",
+            )
+        });
+        tokio::spawn(async move { axum::serve(listener, engine).await.unwrap() });
+        url
+    }
+    // Bound but never listening: connects are refused, and the port stays
+    // taken for the whole test, so no engine below can be handed it.
+    let closed_socket = tokio::net::TcpSocket::new_v4().unwrap();
+    closed_socket.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+    let closed = format!("http://{}", closed_socket.local_addr().unwrap());
+    for (bound, next) in [
+        (
+            engine(http::StatusCode::BAD_REQUEST).await,
+            http::StatusCode::BAD_REQUEST,
+        ),
+        (
+            engine(http::StatusCode::SERVICE_UNAVAILABLE).await,
+            http::StatusCode::OK,
+        ),
+        (closed, http::StatusCode::OK),
+    ] {
+        let (_pool, app, router) =
+            preparation_test_router(false, crate::config::PolicyConfig::dp_sticky()).await;
+        let register = |url: &str| {
+            app.worker_registry
+                .register(Arc::new(BasicWorkerBuilder::new(url).model_id("m").build()));
+            app.policy_registry.on_worker_added("m", None);
+        };
+        register(&bound);
+        let first = session_request(&app, &router).await;
+        assert_ne!(first, http::StatusCode::OK);
+        register(&engine(http::StatusCode::OK).await);
+        // A 5xx or a lost connection placed the session again, on the new
+        // worker; a 4xx kept it on the worker that answered.
+        assert_eq!(
+            session_request(&app, &router).await,
+            next,
+            "{bound}: {first}"
+        );
+    }
 }
 
 #[tokio::test]
@@ -941,6 +1078,7 @@ async fn blocked_encode_keeps_tokio_responsive(pd: bool) {
             decode_urls: vec![],
             prefill_policy: None,
             decode_policy: None,
+            encode: Default::default(),
         };
     }
     let context = Arc::new(
@@ -1457,6 +1595,7 @@ async fn tokens_cache_aware_wants_carry_the_special_tokens_in_any_pair() {
                 decode_urls: vec![],
                 prefill_policy: None,
                 decode_policy: None,
+                encode: Default::default(),
             },
             kv_events,
             ..Default::default()
@@ -1971,6 +2110,7 @@ async fn ingress_prepares_routing_only_for_http_routers() {
         decode_urls: vec![],
         prefill_policy: None,
         decode_policy: None,
+        encode: Default::default(),
     };
     let grpc = ConnectionMode::Grpc { port: None };
     // The production AppState routes through RouterManager, so the decision

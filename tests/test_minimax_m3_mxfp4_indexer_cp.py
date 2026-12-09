@@ -1,4 +1,6 @@
 # SPDX-License-Identifier: MIT
+# Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026 ATOM Project Contributors
 """Indexer-only CP over MiniMax-M3's MXFP4 index cache.
 
 Each CP rank scores every index head over its 1/P of the blocks with aiter's MXFP4
@@ -17,11 +19,12 @@ import types
 
 import pytest
 import torch
+from conftest import require_gpu_stack
 
 from atom.model_ops.minimax_m3.mxfp4_pages import PAGE_BYTES
 from atom.model_ops.sparse_indexer_chunk import LogitsWorkspace
 
-aiter = pytest.importorskip("aiter")
+aiter = require_gpu_stack("aiter")
 gfx950 = pytest.mark.skipif(
     not torch.cuda.is_available()
     or "gfx950" not in torch.cuda.get_device_properties(0).gcnArchName

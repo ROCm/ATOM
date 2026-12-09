@@ -1,0 +1,80 @@
+# SPDX-License-Identifier: MIT
+# Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026 ATOM Project Contributors
+"""Kernel arguments read where a stage starts, by the stage's own table.
+
+LLVM lowers a kernel's arguments as loads at its entry, merged into wide
+runs: an argument then lives from there to its last use, whichever stage
+that is in, and a persistent kernel's arguments (more dwords than it has
+SGPRs) are held or spilled across every stage before. A
+stage that reads its arguments itself, at its start, holds them only
+through itself: each read is a load of its own, issued where the stage
+traces it (volatile: LLVM neither merges, moves nor rematerializes it), and
+nothing is held for it before it.
+
+A context's ``arg_fields`` is where its arguments lie in the segment
+(``arg_fields``); ``stage_args(c, table)`` is a stage's start: the names in
+``table`` read afresh into its context's ``args``. A context without them (a
+kernel whose arguments stay its parameters) keeps its arguments as they are.
+"""
+
+import flydsl.expr as fx
+from flydsl._mlir import ir
+from flydsl._mlir.dialects import llvm
+from flydsl.expr.typing import T
+
+
+def kernarg_segment():
+    """The kernarg segment's address: the segment register the kernel's own
+    arguments are lowered off (``s[0:1]``), no copy of it held."""
+    seg = llvm.call_intrinsic(
+        ir.Type.parse("!llvm.ptr<4>"), "llvm.amdgcn.kernarg.segment.ptr", [], [], []
+    )
+    return fx.Int64(llvm.ptrtoint(T.i64, seg))
+
+
+def kernarg_load(segment, offset: int, wide: bool):
+    """The kernel argument at byte ``offset`` of the kernarg segment
+    (``segment``: ``kernarg_segment``'s), an Int64 if ``wide`` else an Int32,
+    loaded where it is traced: volatile, so LLVM neither sinks it to the
+    value's first use (its latency then on that use) nor hoists it to the
+    kernel's entry (held from there)."""
+    addr = llvm.inttoptr(
+        ir.Type.parse("!llvm.ptr<4>"), (segment + fx.Int64(offset)).ir_value()
+    )
+    if wide:
+        return fx.Int64(llvm.load(T.i64, addr, alignment=8, volatile_=True))
+    return fx.Int32(llvm.load(T.i32, addr, alignment=4, volatile_=True))
+
+
+def arg_fields(fields, params, args) -> dict:
+    """A context's ``args`` -> their (offset, wide) in the kernel's segment
+    (``fields``: ``abi.kernarg_fields``'s): those that are a kernel parameter
+    (``params``, by name) as the context was given it. A value made from one
+    (a view, a sum) is not one: it keeps the value it was given."""
+    names = {id(value): name for name, value in params.items() if name in fields}
+    return {n: fields[names[id(a)]] for n, a in args.items() if id(a) in names}
+
+
+def stage_args(c, table) -> None:
+    """A stage's start: ``table``'s arguments read here into ``c["args"]``
+    (``c["arg_fields"]``), the others kept, off one segment copy. One the
+    build fixes (a Python int in ``c["args"]``) has nothing to read: a table
+    names a stage's arguments whichever a build fixes; nor has one made from
+    a parameter (no field, ``arg_fields``), which keeps its value. A view of some rows
+    (``c["own_rows"]``: an argument -> its bytes a row, from row
+    ``c["own_lo"]`` on) moves those it reads as it moved its own."""
+    fields = c.get("arg_fields")
+    if fields is None:
+        return
+    segment = kernarg_segment()
+    loaded = {
+        n: kernarg_load(segment, *fields[n])
+        for n in table
+        if not isinstance(c["args"][n], int) and n in fields
+    }
+    rows = c.get("own_rows", {})
+    args = dict(c["args"])
+    for n, value in loaded.items():
+        args[n] = value + c["own_lo"] * rows[n] if n in rows else value
+    c["args"] = args

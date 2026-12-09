@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2024-2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2024-2026 ATOM Project Contributors
 
 """
 ATOM OpenAI-compatible API Server.
@@ -13,15 +14,17 @@ Usage:
 """
 
 if __name__ == "__main__":
-    from atom.metrics.prometheus import initialize_metrics
+    from atom.process_env import setup_api_server_metrics
 
-    initialize_metrics()
+    setup_api_server_metrics()
 
 import asyncio
 import contextlib
+import contextvars
 import json
 import logging
 import os
+import sys
 import time
 import uuid
 from asyncio import AbstractEventLoop
@@ -29,6 +32,7 @@ from collections.abc import AsyncGenerator, Awaitable, Callable
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import asynccontextmanager
 from dataclasses import replace
+from functools import partial
 from typing import Any
 
 import uvicorn
@@ -47,20 +51,27 @@ from transformers import AutoProcessor, AutoTokenizer
 from atom import SamplingParams
 from atom.entrypoints.chat_utils import has_multimodal_content, parse_chat_messages
 from atom.kv_transfer.disaggregation.chunked_prefill import chunked_topology_supported
+from atom.kv_transfer.disaggregation.mooncake.early_answer import (
+    EarlyAnswerListener,
+    early_answer_address,
+)
 from atom.kv_transfer.disaggregation.mooncake.endpoint import (
     DEFAULT_HANDSHAKE_PORT,
     producer_endpoint,
 )
 from atom.model_engine.arg_utils import EngineArgs
-from atom.model_engine.llm_engine import InputOutputProcessor, load_tokenizer
+from atom.model_engine.llm_engine import load_tokenizer
+from atom.model_engine.per_request_state import STATE_MODEL_TYPES
 from atom.model_engine.request import RequestOutput
 from atom.model_engine.segment_tokenizer import PrefixEncoding
 from atom.model_engine.sequence import leaves_media_on_prefill, new_token_ids
+from atom.model_loader.weight_cache import session as weight_session
 from atom.multimodal.processing import prepare_multimodal_inputs
 from atom.multimodal.registry import get_native_multimodal_processor
 from atom.observability.tracing import TraceMiddleware, set_request_id
 from atom.observability.tracing import initialize as initialize_tracing
 from atom.observability.tracing import shutdown as shutdown_tracing
+from atom.process_env import scoped_env
 from atom.sampling_params import RequiredChannel
 from atom.structured_output import is_structured
 from atom.structured_output.validation import (
@@ -112,8 +123,10 @@ from .protocol import (
     CompletionRequest,
     ModelCard,
     ModelList,
+    ServerAborted,
     check_media_handoff,
     ended_by_stop,
+    raise_for_server_abort,
     validate_max_tokens,
 )
 from .reasoning import (
@@ -189,6 +202,7 @@ from .streaming_dispatch import (
     FrameWait,
     StreamBatchDispatcher,
     StreamOutputCollector,
+    call_soon_unless_closed,
     enable_delta_reuse,
     oldest_waiting_since,
 )
@@ -275,6 +289,8 @@ _frontend_stats = None
 # response that read differently depending on `stream` is the asymmetry the
 # reasoning and tool-call readers were unified to remove.
 synthetic_token_text: str | None = None
+# With --grpc-port: stops the gRPC server, ending its calls; lifespan runs it.
+_stop_grpc_server: Callable[[], None] | None = None
 
 
 def delivered_text(token_ids) -> str:
@@ -409,9 +425,10 @@ def anthropic_drop_reasoning(request: Any) -> bool:
 
 
 # The engine's `leave_reason` in Anthropic's vocabulary. The scheduler emits
-# exactly seven shapes; the three here line up by name, `stop_<token_id>` is
-# handled below, and `aborted` / `unschedulable: ...` / "" have no counterpart
-# in Anthropic's vocabulary and keep the default.
+# exactly eight shapes; the three here line up by name, `stop_<token_id>` is
+# handled below, `aborted` / `unschedulable: ...` / "" have no counterpart
+# in Anthropic's vocabulary and keep the default, and `server_abort: ...` (a
+# request the server ended itself) is answered as an error before this.
 _ANTHROPIC_STOP_REASON = {
     "eos": "end_turn",
     "max_tokens": "max_tokens",
@@ -680,6 +697,41 @@ def _coerce_n(requested_n: int | None, temperature: float | None) -> int:
     return n
 
 
+def request_sampling_params(
+    request: ChatCompletionRequest | CompletionRequest, **chat_fields
+) -> SamplingParams:
+    """The SamplingParams the completions and chat routes admit `request` with: its
+    sampling fields, with the request model's defaults, and its effective n.
+    `chat_fields` are the ones only the chat route sets."""
+    return _build_sampling_params(
+        temperature=request.temperature,
+        # 0 (only /beta/completions takes it) is answered without the engine.
+        max_tokens=max(request.get_max_tokens(), 1),
+        max_tokens_is_default=not any(
+            name in request.model_fields_set and getattr(request, name) is not None
+            for name in ("max_tokens", "max_completion_tokens")
+        ),
+        stop_strings=request.stop,
+        ignore_eos=request.ignore_eos,
+        top_k=request.top_k,
+        top_p=request.top_p,
+        n=_coerce_n(request.n, request.temperature),
+        **chat_fields,
+    )
+
+
+def chat_required_channel(tool_choice, tools: list, template_kwargs: dict):
+    """A chat's tool_choice checked against its thinking, where the deployment's
+    encoder refuses forced tools while thinking, and the tool-call channel a
+    required choice holds the reply to."""
+    compatibility = api_compatibility_for(custom_message_encoder)
+    if not compatibility.chat_forced_tools_with_thinking:
+        compatibility.validate_chat_tool_choice(
+            tool_choice, thinking_enabled=_effective_thinking_enabled(template_kwargs)
+        )
+    return channel_for_request(required_tool_channel, tool_choice, tools)
+
+
 class ContextLengthError(ValueError):
     """A request that does not fit the context: a 400, which an endpoint may
     word in its own API's terms from the counts."""
@@ -912,26 +964,342 @@ def _send_stream_chunk_tagged(
     )
 
 
+async def _preprocess_off_loop(do_preprocess):
+    """`do_preprocess()` on the default executor. A cancel cannot stop it, so the
+    seqs it goes on to make are dropped once made."""
+    preprocessing = asyncio.get_running_loop().run_in_executor(None, do_preprocess)
+    try:
+        return await asyncio.shield(preprocessing)
+    except asyncio.CancelledError:
+        preprocessing.add_done_callback(_drop_preprocessed)
+        raise
+
+
+def _drop_preprocessed(preprocessing: asyncio.Future) -> None:
+    if preprocessing.cancelled() or preprocessing.exception() is not None:
+        return
+    made = preprocessing.result()
+    for seq in made if isinstance(made, list) else (made,):
+        _seq_id_to_request_id.pop(seq.id, None)
+        engine.io_processor.requests.pop(seq.id, None)
+
+
+def _abort_submitted(seqs) -> None:
+    """Ends `seqs` after a failed or cancelled submission, which may have
+    dispatched some of them (one rank's send succeeding before another's fails)."""
+    for seq in seqs:
+        try:  # the submission's own error is the one to raise
+            engine.core_mgr.abort_request(seq.id)
+        except Exception:
+            logger.debug("abort_request failed on teardown", exc_info=True)
+        engine.io_processor.requests.pop(seq.id, None)
+        _seq_id_to_request_id.pop(seq.id, None)
+
+
 async def _submit_engine_requests(seqs):
     if not any(is_structured(seq) for seq in seqs):
-        engine.core_mgr.add_request(seqs)
+        try:
+            engine.core_mgr.add_request(seqs)
+        except BaseException:
+            _abort_submitted(seqs)
+            raise
         return
     # Admission RPCs must not block the API event loop. If the client cancels,
     # settle the in-flight submission before aborting so it cannot enqueue later.
-    submission = asyncio.create_task(
-        asyncio.to_thread(engine.core_mgr.add_request, seqs)
-    )
+    # A Future, as to_thread runs it: asyncio.run's teardown cancels only Tasks.
+    submit = partial(contextvars.copy_context().run, engine.core_mgr.add_request)
+    submission = asyncio.get_running_loop().run_in_executor(None, submit, seqs)
     try:
         await asyncio.shield(submission)
     except BaseException:
         try:
+            while not submission.done():  # a repeated cancel (shutdown) waits too
+                with contextlib.suppress(asyncio.CancelledError):
+                    await asyncio.wait((submission,))
             await submission
         finally:
-            for seq in seqs:
-                engine.core_mgr.abort_request(seq.id)
-                engine.io_processor.requests.pop(seq.id, None)
-                _seq_id_to_request_id.pop(seq.id, None)
+            _abort_submitted(seqs)
         raise
+
+
+class _TokenTiming:
+    """A seq's ttft, tpot and latency as the HTTP usage reports them, from when the
+    engine delivered each of its outputs."""
+
+    def __init__(self, started_at: float):
+        self.started_at = started_at
+        self.first_token_at: float | None = None
+        self.last_token_at: float | None = None
+        self.num_tokens = 0
+
+    def add(self, num_tokens: int, delivered_at: float) -> bool:
+        """Counts `num_tokens` delivered at `delivered_at`; True for the first ones."""
+        if not num_tokens:
+            return False
+        first = self.first_token_at is None
+        if first:
+            self.first_token_at = delivered_at
+        self.last_token_at = delivered_at
+        self.num_tokens += num_tokens
+        return first
+
+    def usage(self, finished_at: float) -> dict[str, float]:
+        ttft = tpot = 0.0
+        if self.first_token_at is not None:
+            ttft = self.first_token_at - self.started_at
+            if self.num_tokens > 1:
+                tokens_after_first = self.num_tokens - 1
+                tpot = (self.last_token_at - self.first_token_at) / tokens_after_first
+        return {"ttft": ttft, "tpot": tpot, "latency": finished_at - self.started_at}
+
+
+# ---------------------------------------------------------------------------
+# P/D early handoff, negotiated per request.
+# ---------------------------------------------------------------------------
+# P offers it in /kv_transfer_info (`early_handoff`), D declares what it can
+# receive (`chunked_receive`), and the router asks P for it per request
+# (`kv_transfer_params.early_handoff`) only for a compatible pair. P then
+# answers when its scheduler first schedules the request's prefill (the
+# Mooncake scheduler connector says when, over `early_answer`): an NDJSON body
+# whose line 1 is the usual prefill response with chunked-transfer metadata
+# and whose line 2 is written when the prefill ends, so the router holds P's
+# load for the whole prefill and sees a P failure after the early answer.
+EARLY_HANDOFF_HEADER = "x-atom-pd-early-handoff"
+EARLY_HANDOFF_DONE_KEY = "atom_pd_prefill_done"
+# Wire version of `early_handoff` / `chunked_receive`.
+EARLY_HANDOFF_VERSION = 1
+_early_handoff_endpoint_cache: list[dict[str, Any] | None] = []
+_early_answer_listener: list[EarlyAnswerListener] = []
+# The token-queue item `_early_answers` posts when P schedules the request.
+_EARLY_SCHEDULED = "pd_early_scheduled"
+
+
+def _mooncake_connector(cfg, role: str) -> dict[str, Any] | None:
+    """This server's Mooncake connector config of `role`, or None."""
+    from atom.kv_transfer.disaggregation.pd_producer import iter_connector_configs
+
+    for sub, _ in iter_connector_configs(cfg.kv_transfer_config or {}):
+        if (
+            sub.get("kv_connector") == "mooncake"
+            and sub.get("kv_role", "kv_producer") == role
+        ):
+            return sub
+    return None
+
+
+def _mooncake_producer_endpoint(cfg, sub: dict[str, Any]) -> dict[str, Any]:
+    from atom.utils.network import get_ip
+
+    return producer_endpoint(
+        host=get_ip(),
+        handshake_port=sub.get("handshake_port", DEFAULT_HANDSHAKE_PORT),
+        pp_size=cfg.pipeline_parallel_size,
+        block_size=cfg.kv_cache_block_size,
+        dcp_size=cfg.decode_context_parallel_size,
+    )
+
+
+def _early_handoff_endpoint() -> dict[str, Any] | None:
+    """This P's chunked-transfer endpoint when it can answer early, else None:
+    flag off, no Mooncake producer, multi-node DP, or a core manager that does
+    not learn the DP rank at dispatch (front-end workers, DisaggCoreManager)."""
+    if _early_handoff_endpoint_cache:
+        return _early_handoff_endpoint_cache[0]
+    endpoint = None
+    cfg = engine.config
+    if (
+        envs.ATOM_PD_EARLY_HANDOFF
+        and engine.core_mgr.reports_dp_rank
+        and not cfg.parallel_config.is_multinode_dp
+    ):
+        sub = _mooncake_connector(cfg, "kv_producer")
+        if sub is not None:
+            endpoint = _mooncake_producer_endpoint(cfg, sub)
+            endpoint["tp_size"] = cfg.tensor_parallel_size
+    _early_handoff_endpoint_cache.append(endpoint)
+    return endpoint
+
+
+def _early_answers() -> EarlyAnswerListener:
+    """Where P's scheduler connectors say an early request was scheduled;
+    bound on first use (an early request implies `_early_handoff_endpoint`)."""
+    if not _early_answer_listener:
+        sub = _mooncake_connector(engine.config, "kv_producer")
+        _early_answer_listener.append(
+            EarlyAnswerListener(
+                early_answer_address(sub.get("handshake_port", DEFAULT_HANDSHAKE_PORT))
+            )
+        )
+    return _early_answer_listener[0]
+
+
+def chunked_receive_capability(cfg) -> dict[str, Any]:
+    """What this server declares it can receive as a chunked-transfer D.
+
+    `accepts` covers the constraints that depend on D alone; the router adds
+    the one that depends on the pair (D TP a multiple of P TP). Only the DCP
+    clause is shared with the receive's own refusal
+    (`_per_request_state_under_dcp`, in `_validate_chunked_receive`); the PP
+    rule is checked there in `chunked_topology_supported`'s form and the TP
+    rule is restated in the router (`atom.rs`), so those are kept alike by
+    hand.
+    """
+    reason = None
+    if _mooncake_connector(cfg, "kv_consumer") is None:
+        reason = "no Mooncake consumer connector"
+    elif cfg.pipeline_parallel_size != 1:
+        reason = "chunked P/D requires D PP=1"
+    elif _per_request_state_under_dcp(cfg):
+        reason = "chunked P/D does not send per-request state to a DCP decode"
+    return {
+        "version": EARLY_HANDOFF_VERSION,
+        "accepts": reason is None,
+        "tp_size": cfg.tensor_parallel_size,
+        "pp_size": cfg.pipeline_parallel_size,
+        "dcp_size": cfg.decode_context_parallel_size,
+        "reason": reason,
+    }
+
+
+def _per_request_state_under_dcp(cfg) -> bool:
+    # Not checkable at startup on P: P learns D's DCP only from a request.
+    return (
+        cfg.decode_context_parallel_size > 1
+        and cfg.hf_config.model_type in STATE_MODEL_TYPES
+    )
+
+
+def _early_handoff_params(
+    kv_transfer_params: dict[str, Any] | None,
+) -> dict[str, Any] | None:
+    """The chunked copy of a prefill leg whose router asked for early handoff,
+    or None to answer after the prefill as before."""
+    if (
+        not kv_transfer_params
+        or not kv_transfer_params.get("early_handoff")
+        or not kv_transfer_params.get("do_remote_decode")
+        or kv_transfer_params.get("do_remote_prefill")
+        or kv_transfer_params.get("chunked_transfer")
+        or _early_handoff_endpoint() is None
+    ):
+        return None
+    params = {k: v for k, v in kv_transfer_params.items() if k != "early_handoff"}
+    params.update(
+        chunked_transfer=True,
+        transfer_id=f"early-{uuid.uuid4().hex}",
+        # Lets the connector allocate before D's write request when P's pool
+        # provably keeps room (`_may_allocate_before_d`).
+        pd_early_handoff=True,
+    )
+    return params
+
+
+def _early_handoff_answer(transfer_id: str, dp_rank: int) -> dict[str, Any]:
+    """What the router relays to D: P's endpoint, the transfer and the DP rank
+    (`dp_rank`, renamed to `remote_dp_rank` by the relay). No first token: D
+    takes it, and the drafts, from the transfer's final handoff."""
+    return {
+        **_early_handoff_endpoint(),
+        "do_remote_prefill": True,
+        "do_remote_decode": False,
+        "chunked_transfer": True,
+        "transfer_id": transfer_id,
+        "dp_rank": dp_rank,
+    }
+
+
+def _prefill_succeeded(finish_reason: str | None) -> bool:
+    """Whether a finished prefill leg handed its KV off (see
+    `produced_no_handoff`, whose leave reason the engine reports)."""
+    reason = finish_reason or ""
+    return bool(reason) and not (
+        reason == "aborted"
+        or reason.startswith("unschedulable")
+        or reason.endswith("_error")
+    )
+
+
+async def _wait_until_scheduled(seq, token_queue: asyncio.Queue, transfer_id) -> None:
+    """Hold the early answer until P's scheduler schedules the request's
+    prefill (`_early_answers` posts `_EARLY_SCHEDULED`). A request that ends
+    first and handed its KV off was scheduled, its notice still on the way:
+    answer it, and line 2 follows at once. One that ends otherwise was never
+    prefilled: fail it like a prefill error. The router leaving aborts it."""
+    ended = False
+    try:
+        while True:
+            item = await token_queue.get()
+            if item.get(_EARLY_SCHEDULED):
+                return
+            if item.get("finished", False):
+                ended = True
+                reason = item.get("finish_reason")
+                if _prefill_succeeded(reason):
+                    token_queue.put_nowait(item)  # line 2's
+                    return
+                raise RuntimeError(
+                    "P/D early handoff: prefill ended before it was scheduled "
+                    f"({reason})"
+                )
+    except BaseException:
+        if not ended:
+            with contextlib.suppress(Exception):
+                engine.core_mgr.abort_request(seq.id)
+        engine.io_processor.requests.pop(seq.id, None)
+        raise
+    finally:
+        _early_answers().forget(transfer_id)
+
+
+class _EarlyPrefill:
+    """A prefill whose HTTP answer left when P scheduled it, until the engine
+    ends it."""
+
+    def __init__(self, seq, token_queue: asyncio.Queue):
+        self.seq = seq
+        self.task = asyncio.create_task(self._drain(token_queue))
+
+    async def _drain(self, token_queue: asyncio.Queue) -> dict[str, Any]:
+        try:
+            while True:
+                item = await token_queue.get()
+                if item.get("finished", False):
+                    reason = item.get("finish_reason")
+                    return {"ok": _prefill_succeeded(reason), "finish_reason": reason}
+        finally:
+            engine.io_processor.requests.pop(self.seq.id, None)
+
+    def abort(self) -> None:
+        """The router gave up on this request: stop computing it."""
+        if not self.task.done():
+            with contextlib.suppress(Exception):
+                engine.core_mgr.abort_request(self.seq.id)
+            self.task.cancel()
+
+
+def _nonstream_response(body: dict[str, Any], final_output: dict[str, Any]):
+    """The JSON answer, or for an early-handoff prefill the two-line NDJSON
+    answer (line 1 now, line 2 when the prefill ends)."""
+    early = final_output.get("_early_prefill")
+    if early is None:
+        return JSONResponse(content=body)
+
+    async def lines():
+        try:
+            yield json.dumps(body, separators=(",", ":")) + "\n"
+            done = await asyncio.shield(early.task)
+            yield json.dumps({EARLY_HANDOFF_DONE_KEY: done}) + "\n"
+        except BaseException:
+            # The router disconnected (D failed, or its client left), or the
+            # drain failed: nobody will read this prefill.
+            early.abort()
+            raise
+
+    return StreamingResponse(
+        lines(),
+        media_type="application/x-ndjson",
+        headers={EARLY_HANDOFF_HEADER: "1"},
+    )
 
 
 async def generate_async(
@@ -943,14 +1311,15 @@ async def generate_async(
     dp_session_id: str | None = None,
     dp_parent_session_id: str | None = None,
     return_token_ids: bool = False,
+    stop_token_sequences: list[list[int]] | None = None,
+    decode: bool = True,
 ) -> AsyncGenerator[dict[str, Any], None]:
-    """Generate non-streaming output, optionally echoing local prompt token IDs."""
+    """Generate non-streaming output, optionally echoing local prompt token IDs.
+    `decode=False` leaves its text empty: a caller answering token ids."""
     token_queue: asyncio.Queue = asyncio.Queue()
     loop = asyncio.get_running_loop()
 
-    started_at = time.time()
-    first_token_at: float | None = None
-    last_token_at: float | None = None
+    timing = _TokenTiming(time.time())
     # An array, not a list: this grows for the whole life of the request,
     # and one boxed PyInt per token is what the collector then walks on
     # every pass. It stays an array all the way out -- the dict below is
@@ -973,7 +1342,8 @@ async def generate_async(
         if _ct:
             num_cached_tokens_seen = _ct
         now = time.time()
-        loop.call_soon_threadsafe(
+        call_soon_unless_closed(
+            loop,
             token_queue.put_nowait,
             {
                 "token_ids": request_output.output_tokens,
@@ -993,26 +1363,83 @@ async def generate_async(
             data_parallel_rank=data_parallel_rank,
             dp_session_id=dp_session_id,
             dp_parent_session_id=dp_parent_session_id,
+            stop_token_sequences=stop_token_sequences,
         )
 
-    seq = await loop.run_in_executor(None, do_preprocess)
+    early_params = _early_handoff_params(kv_transfer_params)
+    if early_params is not None:
+        kv_transfer_params = early_params
+
+    seq = await _preprocess_off_loop(do_preprocess)
     try:
         _validate_sequence_context_length(seq, sampling_params)
     except Exception:
         engine.io_processor.requests.pop(seq.id, None)
         raise
-    await _submit_engine_requests([seq])
+    if early_params is None:
+        await _submit_engine_requests([seq])
+    else:
+        transfer_id = early_params["transfer_id"]
+        # Before the submit: P may schedule the request at once.
+        _early_answers().expect(
+            transfer_id,
+            lambda: loop.call_soon_threadsafe(
+                token_queue.put_nowait, {_EARLY_SCHEDULED: True}
+            ),
+        )
+        try:
+            await _submit_engine_requests([seq])
+        except BaseException:
+            _early_answers().forget(transfer_id)
+            raise
+
+    if early_params is not None:
+        dp_rank = seq.pd_routed_dp_rank
+        if dp_rank is None:
+            # Admission happened somewhere that does not report the rank, so
+            # no D could find this source. Fail closed instead of stranding P.
+            _early_answers().forget(transfer_id)
+            with contextlib.suppress(Exception):
+                engine.core_mgr.abort_request(seq.id)
+            engine.io_processor.requests.pop(seq.id, None)
+            raise RuntimeError("P/D early handoff: DP rank unknown at dispatch")
+        await _wait_until_scheduled(seq, token_queue, transfer_id)
+        response = {
+            "text": "",
+            "token_ids": new_token_ids(),
+            "logprobs": [] if sampling_params.logprobs else None,
+            "finish_reason": "length",
+            "num_tokens_input": seq.num_prompt_tokens,
+            "num_tokens_output": 0,
+            "ttft": 0.0,
+            "tpot": 0.0,
+            "latency": time.time() - timing.started_at,
+            "num_cached_tokens": 0,
+            "kv_transfer_output_meta_info": _early_handoff_answer(
+                early_params["transfer_id"], int(dp_rank)
+            ),
+            # Read by `_nonstream_response`; no response builder copies it.
+            "_early_prefill": _EarlyPrefill(seq, token_queue),
+        }
+        if return_token_ids:
+            response["prompt_token_ids"] = list(seq.prompt_token_ids)
+        logger.debug(
+            "PD early handoff: request %s transfer %s answered at DP rank %d",
+            request_id,
+            early_params["transfer_id"],
+            dp_rank,
+        )
+        yield response
+        return
 
     _finished_ok = False
     try:
         while True:
             item = await token_queue.get()
             token_ids = item.get("token_ids") or []
+            if timing.add(len(token_ids), item["ts"]):
+                record_nonstream_first_token()
             if token_ids:
-                if first_token_at is None:
-                    first_token_at = item.get("ts", time.time())
-                    record_nonstream_first_token()
-                last_token_at = item.get("ts", time.time())
                 all_token_ids.extend(token_ids)
                 if all_logprobs is not None:
                     all_logprobs.extend(item.get("logprobs") or [])
@@ -1035,7 +1462,9 @@ async def generate_async(
                     engine.core_mgr.abort_request(seq.id)
             engine.io_processor.requests.pop(seq.id, None)
 
-    text = "" if sampling_params.logprobs else delivered_text(all_token_ids)
+    raise_for_server_abort(finish_reason)
+    decoded = decode and not sampling_params.logprobs
+    text = delivered_text(all_token_ids) if decoded else ""
     num_tokens_input = (
         seq.num_prompt_tokens
         if seq is not None
@@ -1045,17 +1474,6 @@ async def generate_async(
             else tokenizer.encode(prompt_or_tokens)
         )
     )
-    num_tokens_output = len(all_token_ids)
-    finished_at = time.time()
-    latency = finished_at - started_at
-    ttft = (first_token_at - started_at) if first_token_at is not None else 0.0
-    tpot = (
-        (last_token_at - first_token_at) / (num_tokens_output - 1)
-        if first_token_at is not None
-        and last_token_at is not None
-        and num_tokens_output > 1
-        else 0.0
-    )
 
     response = {
         "text": text,
@@ -1063,10 +1481,8 @@ async def generate_async(
         "logprobs": all_logprobs,
         "finish_reason": finish_reason,
         "num_tokens_input": num_tokens_input,
-        "num_tokens_output": num_tokens_output,
-        "ttft": ttft,
-        "tpot": tpot,
-        "latency": latency,
+        "num_tokens_output": len(all_token_ids),
+        **timing.usage(time.time()),
         "num_cached_tokens": num_cached_tokens_seen,
     }
     if kv_transfer_output_meta_info is not None:
@@ -1092,9 +1508,7 @@ async def generate_async_multimodal(
     token_queue: asyncio.Queue = asyncio.Queue()
     loop = asyncio.get_running_loop()
 
-    started_at = time.time()
-    first_token_at: float | None = None
-    last_token_at: float | None = None
+    timing = _TokenTiming(time.time())
     all_token_ids = new_token_ids()
     finish_reason: str | None = None
     seq = None
@@ -1104,7 +1518,8 @@ async def generate_async_multimodal(
         nonlocal kv_transfer_output_meta_info
         kv_transfer_output_meta_info = request_output.kv_transfer_params_output
         now = time.time()
-        loop.call_soon_threadsafe(
+        call_soon_unless_closed(
+            loop,
             token_queue.put_nowait,
             {
                 "token_ids": request_output.output_tokens,
@@ -1126,7 +1541,7 @@ async def generate_async_multimodal(
             dp_parent_session_id=dp_parent_session_id,
         )
 
-    seq = await loop.run_in_executor(None, do_preprocess)
+    seq = await _preprocess_off_loop(do_preprocess)
     try:
         _validate_sequence_context_length(seq, sampling_params)
     except Exception:
@@ -1139,12 +1554,9 @@ async def generate_async_multimodal(
         while True:
             item = await token_queue.get()
             token_ids_out = item.get("token_ids") or []
-            if token_ids_out:
-                if first_token_at is None:
-                    first_token_at = item.get("ts", time.time())
-                    record_nonstream_first_token()
-                last_token_at = item.get("ts", time.time())
-                all_token_ids.extend(token_ids_out)
+            if timing.add(len(token_ids_out), item["ts"]):
+                record_nonstream_first_token()
+            all_token_ids.extend(token_ids_out)
             if item.get("finished", False):
                 finish_reason = item.get("finish_reason")
                 _finished_ok = True
@@ -1157,29 +1569,16 @@ async def generate_async_multimodal(
                     engine.core_mgr.abort_request(seq.id)
             engine.io_processor.requests.pop(seq.id, None)
 
-    text = delivered_text(all_token_ids)
-    num_tokens_output = len(all_token_ids)
-    finished_at = time.time()
-    ttft = (first_token_at - started_at) if first_token_at is not None else 0.0
-    tpot = (
-        (last_token_at - first_token_at) / (num_tokens_output - 1)
-        if first_token_at is not None
-        and last_token_at is not None
-        and num_tokens_output > 1
-        else 0.0
-    )
-
+    raise_for_server_abort(finish_reason)
     response = {
-        "text": text,
+        "text": delivered_text(all_token_ids),
         "token_ids": all_token_ids,
         "finish_reason": finish_reason,
         "num_tokens_input": (
             seq.num_prompt_tokens if seq is not None else len(token_ids)
         ),
-        "num_tokens_output": num_tokens_output,
-        "ttft": ttft,
-        "tpot": tpot,
-        "latency": finished_at - started_at,
+        "num_tokens_output": len(all_token_ids),
+        **timing.usage(time.time()),
     }
     if kv_transfer_output_meta_info is not None:
         # Decode has no media: it seeds its prefix cache and positions with these.
@@ -1203,6 +1602,8 @@ async def generate_async_fanout(
     dp_session_id: str | None = None,
     dp_parent_session_id: str | None = None,
     return_token_ids: bool = False,
+    stop_token_sequences: list[list[int]] | None = None,
+    decode: bool = True,
 ) -> list[dict[str, Any]]:
     """Non-streaming n>1 path: fan out N siblings and await all of them.
 
@@ -1222,15 +1623,15 @@ async def generate_async_fanout(
     started_at = time.time()
     per_tokens = [new_token_ids() for _ in range(n)]
     per_logprobs = [[] for _ in range(n)] if sampling_params.logprobs else None
-    per_first_token_at: list[float | None] = [None] * n
-    per_last_token_at: list[float | None] = [None] * n
+    per_timing = [_TokenTiming(started_at) for _ in range(n)]
     per_finish_reason: list[str | None] = [None] * n
     finished = [False] * n
 
     def make_callback(idx: int):
         def _cb(request_output: RequestOutput) -> None:
             now = time.time()
-            loop.call_soon_threadsafe(
+            call_soon_unless_closed(
+                loop,
                 shared_queue.put_nowait,
                 (
                     idx,
@@ -1259,9 +1660,10 @@ async def generate_async_fanout(
             data_parallel_rank=data_parallel_rank,
             dp_session_id=dp_session_id,
             dp_parent_session_id=dp_parent_session_id,
+            stop_token_sequences=stop_token_sequences,
         )
 
-    seqs = await loop.run_in_executor(None, do_preprocess)
+    seqs = await _preprocess_off_loop(do_preprocess)
     try:
         for seq in seqs:
             _validate_sequence_context_length(seq, sampling_params)
@@ -1279,15 +1681,16 @@ async def generate_async_fanout(
             if finished[idx]:
                 continue
             tokens = item.get("token_ids") or []
+            if per_timing[idx].add(len(tokens), item["ts"]):
+                record_nonstream_first_token()
             if tokens:
-                if per_first_token_at[idx] is None:
-                    per_first_token_at[idx] = item.get("ts", time.time())
-                    record_nonstream_first_token()
-                per_last_token_at[idx] = item.get("ts", time.time())
                 per_tokens[idx].extend(tokens)
                 if per_logprobs is not None:
                     per_logprobs[idx].extend(item.get("logprobs") or [])
             if item.get("finished", False):
+                # One the server ended: the others are not waited for (one
+                # the engine had not taken in yet goes on), but aborted below.
+                raise_for_server_abort(item.get("finish_reason"))
                 per_finish_reason[idx] = item.get("finish_reason")
                 finished[idx] = True
         _all_finished = True
@@ -1302,34 +1705,18 @@ async def generate_async_fanout(
             engine.io_processor.requests.pop(_seq.id, None)
 
     finished_at = time.time()
+    decoded = decode and not sampling_params.logprobs
     outputs: list[dict[str, Any]] = []
     for i in range(n):
-        num_tokens_output = len(per_tokens[i])
-        ttft = (
-            per_first_token_at[i] - started_at
-            if per_first_token_at[i] is not None
-            else 0.0
-        )
-        tpot = (
-            (per_last_token_at[i] - per_first_token_at[i]) / (num_tokens_output - 1)
-            if per_first_token_at[i] is not None
-            and per_last_token_at[i] is not None
-            and num_tokens_output > 1
-            else 0.0
-        )
         outputs.append(
             {
-                "text": (
-                    "" if sampling_params.logprobs else delivered_text(per_tokens[i])
-                ),
+                "text": delivered_text(per_tokens[i]) if decoded else "",
                 "token_ids": per_tokens[i],
                 "logprobs": per_logprobs[i] if per_logprobs is not None else None,
                 "finish_reason": per_finish_reason[i],
                 "num_tokens_input": num_tokens_input,
-                "num_tokens_output": num_tokens_output,
-                "ttft": ttft,
-                "tpot": tpot,
-                "latency": finished_at - started_at,
+                "num_tokens_output": len(per_tokens[i]),
+                **per_timing[i].usage(finished_at),
             }
         )
     if return_token_ids and seqs:
@@ -1385,13 +1772,9 @@ def _validate_chunked_receive(params: dict[str, Any] | None) -> None:
             status_code=400,
             detail="Chunked P/D requires D PP=1 and D TP a multiple of positive P TP",
         )
-    # Not checkable at startup: chunked transfer is P's setting, and P learns
-    # D's DCP only from a request.
-    if (
-        cfg.decode_context_parallel_size > 1
-        and cfg.hf_config.model_type
-        in InputOutputProcessor._per_req_cache_model_types()
-    ):
+    # D declares this clause in /kv_transfer_info through the same predicate
+    # (`chunked_receive_capability`), so a negotiating router never sends it.
+    if _per_request_state_under_dcp(cfg):
         raise HTTPException(
             status_code=400,
             detail="Chunked P/D does not send per-request state to a DCP decode",
@@ -1541,13 +1924,15 @@ async def setup_streaming_request(
     data_parallel_rank: int | None = None,
     dp_session_id: str | None = None,
     dp_parent_session_id: str | None = None,
+    stop_token_sequences: list[list[int]] | None = None,
+    decode: bool = True,
 ) -> tuple[int, StreamOutputCollector, int]:
     """Set up a streaming request with the engine.
 
     Returns ``(seq_id, stream_collector, num_prompt_tokens)``.
     ``num_prompt_tokens`` is the engine-computed prompt length so the stream
     response generator does not have to re-tokenize the prompt on the event
-    loop.
+    loop. ``decode=False`` leaves the chunks without text: token ids only.
     """
     stream_collector = StreamOutputCollector(request_id)
     stream_loop = asyncio.get_running_loop()
@@ -1558,15 +1943,13 @@ async def setup_streaming_request(
     # drops the callback on the stream's last chunk -- no registry, no cleanup.
     assert _stream_batch_dispatcher is not None
     detokenizer = _stream_batch_dispatcher.new_state(
-        decode=not sampling_params.logprobs
+        decode=decode and not sampling_params.logprobs
     )
 
     def stream_callback(request_output: RequestOutput) -> None:
         _send_stream_chunk_direct(
             request_output, request_id, stream_collector, stream_loop, detokenizer
         )
-
-    executor_loop = asyncio.get_event_loop()
 
     def do_preprocess():
         seq = engine.io_processor.preprocess(
@@ -1578,35 +1961,34 @@ async def setup_streaming_request(
             data_parallel_rank=data_parallel_rank,
             dp_session_id=dp_session_id,
             dp_parent_session_id=dp_parent_session_id,
+            stop_token_sequences=stop_token_sequences,
         )
         _seq_id_to_request_id[seq.id] = request_id
         return seq
 
     seq = None
     try:
-        seq = await executor_loop.run_in_executor(None, do_preprocess)
+        seq = await _preprocess_off_loop(do_preprocess)
         _validate_sequence_context_length(seq, sampling_params)
-    except Exception:
-        _stream_loops.pop(request_id, None)
-        _request_start_times.pop(request_id, None)
+        # debug, not info: this runs once per request, on the event loop, and
+        # logging takes a lock the engine's output threads are also contending
+        # for. A loop-stall watchdog at concurrency 8192 caught 26 stalls over a
+        # run and 9 of them were sitting on this line, up to 3.3 s each -- long
+        # enough that the server accepts no new request at all and the GPUs run
+        # dry waiting for work. Anything per-request logged from here has to
+        # stay off info. %-style, not an f-string: the arguments are formatted
+        # only if the record is emitted, and this runs once per request with
+        # debug off.
+        logger.debug("API: Created request_id=%s, seq_id=%s", request_id, seq.id)
+        await _submit_engine_requests([seq])
+    except BaseException:  # a cancel too: no stream reader will clean up
+        cleanup_request(request_id)
         if seq is not None:
             _seq_id_to_request_id.pop(seq.id, None)
             engine.io_processor.requests.pop(seq.id, None)
         raise
-    seq_id = seq.id
 
-    # debug, not info: this runs once per request, on the event loop, and
-    # logging takes a lock the engine's output threads are also contending for.
-    # A loop-stall watchdog at concurrency 8192 caught 26 stalls over a run and
-    # 9 of them were sitting on this line, up to 3.3 s each -- long enough that
-    # the server accepts no new request at all and the GPUs run dry waiting for
-    # work. Anything per-request logged from here has to stay off info.
-    # %-style, not an f-string: the arguments are formatted only if the
-    # record is emitted, and this runs once per request with debug off.
-    logger.debug("API: Created request_id=%s, seq_id=%s", request_id, seq_id)
-    await _submit_engine_requests([seq])
-
-    return seq_id, stream_collector, seq.num_prompt_tokens
+    return seq.id, stream_collector, seq.num_prompt_tokens
 
 
 def cleanup_stream(seq_id: int, aborted: bool = False) -> None:
@@ -1790,8 +2172,6 @@ async def setup_streaming_request_fanout(
 
     stream_callbacks = [make_callback(i) for i in range(n)]
 
-    executor_loop = asyncio.get_event_loop()
-
     def do_preprocess():
         seqs = engine.io_processor.preprocess_fanout(
             prompt_or_tokens,
@@ -1810,24 +2190,25 @@ async def setup_streaming_request_fanout(
 
     seqs = []
     try:
-        seqs = await executor_loop.run_in_executor(None, do_preprocess)
+        seqs = await _preprocess_off_loop(do_preprocess)
         for seq in seqs:
             _validate_sequence_context_length(seq, sampling_params)
-    except Exception:
-        _stream_loops.pop(request_id, None)
-        _request_start_times.pop(request_id, None)
+        # debug for the same reason as its single-sequence counterpart:
+        # per-request logging on the event loop stalls it under load.
+        logger.debug(
+            "API: Created fan-out request_id=%s, n=%s, seq_ids=%s",
+            request_id,
+            n,
+            [seq.id for seq in seqs],
+        )
+        await _submit_engine_requests(seqs)
+    except BaseException:  # a cancel too: no stream reader will clean up
+        cleanup_request(request_id)
         for seq in seqs:
             _seq_id_to_request_id.pop(seq.id, None)
             engine.io_processor.requests.pop(seq.id, None)
         raise
-    seq_ids = [seq.id for seq in seqs]
-    # debug for the same reason as its single-sequence counterpart: per-request
-    # logging on the event loop stalls it under load.
-    logger.debug(
-        f"API: Created fan-out request_id={request_id}, n={n}, seq_ids={seq_ids}"
-    )
-    await _submit_engine_requests(seqs)
-    return seq_ids, shared_collector, seqs[0].num_prompt_tokens
+    return [seq.id for seq in seqs], shared_collector, seqs[0].num_prompt_tokens
 
 
 # ============================================================================
@@ -1917,10 +2298,14 @@ async def lifespan(app: FastAPI):
         await _metrics_exporter.wait_for_render()
         logger.info("Server shutting down, releasing resources...")
         try:
-            if engine is not None:
-                engine.close()
-            if encoder is not None:
-                encoder.close()
+            try:  # gRPC first: its calls end, seqs aborted, while the engine runs
+                if _stop_grpc_server is not None:
+                    await asyncio.to_thread(_stop_grpc_server)
+            finally:
+                if engine is not None:
+                    engine.close()
+                if encoder is not None:
+                    encoder.close()
         finally:
             try:
                 # After the engine: its output threads flush into the hub.
@@ -2162,6 +2547,7 @@ async def _configure_structured_output(
     strict_schemas=None,
     kv_transfer=None,
     multimodal=False,
+    custom_stops=False,
 ):
     if schema is None and not strict_schemas:
         return
@@ -2181,6 +2567,7 @@ async def _configure_structured_output(
             relaxed_mtp=envs.ATOM_ENABLE_RELAXED_MTP,
             synthetic=synthetic_token_text is not None,
             strict_schemas=strict_schemas,
+            custom_stops=custom_stops,
         )
     except ValueError as exc:
         if schema is not None:
@@ -2188,6 +2575,50 @@ async def _configure_structured_output(
         # Only strict tools asked for the grammar, and the refusals are
         # worded for JSON Schema output: name what the client did ask for.
         raise ValueError(f"strict function tools: {exc}") from exc
+
+
+async def configure_chat_structured_output(
+    sampling_params,
+    schema,
+    channel,
+    *,
+    tools,
+    all_tools,
+    tool_choice,
+    strict_schemas=None,
+    kv_transfer=None,
+    multimodal=False,
+    custom_stops=False,
+):
+    """A chat's grammar: its response format or strict tools, else its tool calls
+    held to `all_tools`, the top-level tools and those its messages declare.
+    `custom_stops`: stops given as ids, which `sampling_params` does not carry."""
+    await _configure_structured_output(
+        sampling_params,
+        schema,
+        channel,
+        tools=tools,
+        tool_choice=tool_choice,
+        strict_schemas=strict_schemas,
+        kv_transfer=kv_transfer,
+        multimodal=multimodal,
+        custom_stops=custom_stops,
+    )
+    if schema is None and not strict_schemas and tool_call_parser_cls is not None:
+        await configure_tool_call_grammar(
+            engine,
+            _get_engine_config(),
+            sampling_params,
+            channel,
+            parser_cls=tool_call_parser_cls,
+            tools=all_tools,
+            tool_choice=tool_choice,
+            kv_transfer=kv_transfer,
+            multimodal=multimodal,
+            relaxed_mtp=envs.ATOM_ENABLE_RELAXED_MTP,
+            synthetic=synthetic_token_text is not None,
+            custom_stops=custom_stops,
+        )
 
 
 @app.post("/v1/chat/completions")
@@ -2350,32 +2781,18 @@ async def _chat_completions(
             rules=rules,
         )
         compatibility = api_compatibility_for(custom_message_encoder)
-        if not compatibility.chat_forced_tools_with_thinking:
-            compatibility.validate_chat_tool_choice(
-                request.tool_choice,
-                thinking_enabled=_effective_thinking_enabled(merged_kwargs),
-            )
+        required_channel = chat_required_channel(
+            request.tool_choice, request_tools(request), merged_kwargs
+        )
 
-        effective_n = _coerce_n(request.n, request.temperature)
         _validate_return_token_ids(request.return_token_ids, request.stream)
-        sampling_params = _build_sampling_params(
-            temperature=request.temperature,
-            max_tokens=request.get_max_tokens(),
-            max_tokens_is_default=not any(
-                name in request.model_fields_set and getattr(request, name) is not None
-                for name in ("max_tokens", "max_completion_tokens")
-            ),
-            stop_strings=request.stop,
-            ignore_eos=request.ignore_eos,
-            top_k=request.top_k,
-            top_p=request.top_p,
-            n=effective_n,
+        sampling_params = request_sampling_params(
+            request,
             logprobs=bool(request.logprobs),
             top_logprobs=request.top_logprobs or 0,
-            required_channel=channel_for_request(
-                required_tool_channel, request.tool_choice, request_tools(request)
-            ),
+            required_channel=required_channel,
         )
+        effective_n = sampling_params.n
 
         if request.logprobs:
             sampling_params.validate_logprob_options(
@@ -2510,30 +2927,17 @@ async def _chat_completions(
                 prompt_or_tokens, assistant_prefix, _reasoning
             )
 
-        await _configure_structured_output(
+        await configure_chat_structured_output(
             sampling_params,
             schema,
             _reasoning,
             tools=request.tools,
+            all_tools=request_tools(request),
             tool_choice=request.tool_choice,
             strict_schemas=strict_schemas,
             kv_transfer=request.kv_transfer_params,
             multimodal=_has_multimodal_content(messages),
         )
-        if schema is None and not strict_schemas and tool_call_parser_cls is not None:
-            await configure_tool_call_grammar(
-                engine,
-                _get_engine_config(),
-                sampling_params,
-                _reasoning,
-                parser_cls=tool_call_parser_cls,
-                tools=request_tools(request),
-                tool_choice=request.tool_choice,
-                kv_transfer=request.kv_transfer_params,
-                multimodal=_has_multimodal_content(messages),
-                relaxed_mtp=envs.ATOM_ENABLE_RELAXED_MTP,
-                synthetic=synthetic_token_text is not None,
-            )
 
         _reasoning = structured_response_channel(
             _reasoning, schema, bool(strict_schemas)
@@ -2591,6 +2995,7 @@ async def _chat_completions(
             )
 
         # Non-streaming
+        final_output: dict[str, Any] = {}
         if is_multimodal and effective_n > 1:
             outputs = await _race_disconnect(
                 generate_async_fanout(
@@ -2716,7 +3121,7 @@ async def _chat_completions(
                 )
         _log_request_model("response", request_id, resp)
         # Bypass FastAPI's recursive conversion of the token ID list.
-        return JSONResponse(content=resp.model_dump(mode="json"))
+        return _nonstream_response(resp.model_dump(mode="json"), final_output)
 
     except _ClientDisconnected:
         # Client hung up; seq already aborted + popped. Nothing to return.
@@ -2729,6 +3134,8 @@ async def _chat_completions(
     except ValueError as e:
         logger.error(f"Validation error in {route}: {e}")
         raise HTTPException(status_code=400, detail=str(e))
+    except ServerAborted:
+        raise  # 503 and why, as it is
     except Exception as e:
         logger.exception("Error in %s", route)
         raise HTTPException(status_code=500, detail=str(e)) from e
@@ -2903,26 +3310,14 @@ async def _completions(
     _validate_kv_transfer_params(request.kv_transfer_params)
 
     try:
-        effective_n = _coerce_n(request.n, request.temperature)
         _validate_return_token_ids(request.return_token_ids, request.stream)
         if beta:
             _check_beta_completion(request)
+        # 0 (only /beta takes it) is answered without the engine, below; the
+        # other parameters are checked all the same.
         max_tokens = request.get_max_tokens()
-        sampling_params = _build_sampling_params(
-            temperature=request.temperature,
-            # 0 (only /beta takes it) is answered without the engine, below;
-            # the other parameters are checked all the same.
-            max_tokens=max(max_tokens, 1),
-            max_tokens_is_default=not any(
-                name in request.model_fields_set and getattr(request, name) is not None
-                for name in ("max_tokens", "max_completion_tokens")
-            ),
-            stop_strings=request.stop,
-            ignore_eos=request.ignore_eos,
-            top_k=request.top_k,
-            top_p=request.top_p,
-            n=effective_n,
-        )
+        sampling_params = request_sampling_params(request)
+        effective_n = sampling_params.n
         echo, include_usage, usage_on_finish = "", False, False
         if beta:
             include_usage = bool((request.stream_options or {}).get("include_usage"))
@@ -3011,6 +3406,7 @@ async def _completions(
             )
 
         # Non-streaming
+        final_output: dict[str, Any] = {}
         if max_tokens == 0:
             output = await _zero_token_output(request, prompt_or_tokens)
             resp = (
@@ -3061,7 +3457,7 @@ async def _completions(
                 request_id, model_name, final_output, echo=echo
             )
         _log_request_model("response", request_id, resp)
-        return JSONResponse(content=resp.model_dump(mode="json"))
+        return _nonstream_response(resp.model_dump(mode="json"), final_output)
 
     except _ClientDisconnected:
         # Client hung up; seq already aborted + popped. Nothing to return.
@@ -3074,6 +3470,8 @@ async def _completions(
     except ValueError as e:
         logger.error(f"Validation error in {route}: {e}")
         raise HTTPException(status_code=400, detail=str(e))
+    except ServerAborted:
+        raise  # 503 and why, as it is
     except Exception as e:
         logger.exception("Error in %s", route)
         raise HTTPException(status_code=500, detail=str(e)) from e
@@ -3361,7 +3759,10 @@ async def anthropic_messages(request: AnthropicMessagesRequest, raw_request: Req
                     # time the generator runs, so a raise from the collector,
                     # the reasoning filter or a tool parser cut the response
                     # mid-frame with an open block and no terminator.
-                    logger.exception("Error streaming anthropic response")
+                    if isinstance(exc, ServerAborted):
+                        aborted = False  # the engine ended it: nothing to abort
+                    else:
+                        logger.exception("Error streaming anthropic response")
                     for _frame in stream_failure_frames(
                         exc,
                         blocks,
@@ -3467,9 +3868,11 @@ async def anthropic_messages(request: AnthropicMessagesRequest, raw_request: Req
             },
         )
     except Exception as e:
-        logger.exception("Error in anthropic_messages")
+        ended = isinstance(e, ServerAborted)  # by the server: 503, as its stream
+        if not ended:
+            logger.exception("Error in anthropic_messages")
         return JSONResponse(
-            status_code=500,
+            status_code=e.status_code if ended else 500,
             content={
                 "type": "error",
                 "error": {"type": "api_error", "message": str(e)},
@@ -3752,7 +4155,10 @@ async def responses_create(raw_request: Request):
                                 yield _frame
                             break
                 except Exception as exc:
-                    logger.exception("Error streaming responses")
+                    if isinstance(exc, ServerAborted):
+                        aborted = False  # the engine ended it: nothing to abort
+                    else:
+                        logger.exception("Error streaming responses")
                     for _frame in responses_stream_failure_frames(
                         exc, emitter, opened=opened
                     ):
@@ -3816,6 +4222,8 @@ async def responses_create(raw_request: Request):
         return JSONResponse(status_code=499, content={"detail": "client disconnected"})
     except ValueError as exc:
         return await value_error_handler(raw_request, exc)
+    except ServerAborted as exc:
+        return await openai_http_error_handler(raw_request, exc)
     except Exception as e:
         logger.exception("Error in responses_create")
         return JSONResponse(
@@ -3845,16 +4253,25 @@ async def list_models():
     ).model_dump(exclude_none=True)
 
 
+def health_problem() -> str | None:
+    """/health's 503 detail, or None while it answers 200; HealthCheck reads it too."""
+    if encoder is not None:
+        return None
+    if engine is None or not engine.core_mgr.is_healthy():
+        return "Engine workers unavailable"
+    if (lost := weight_session.lost()) is not None:
+        return lost
+    dead = _frontend_hub.dead_workers() if _frontend_hub is not None else []
+    if dead:
+        return f"Front-end workers {dead} exited"
+    return None
+
+
 @_engine_route("/health")
 async def health():
     """Report readiness of all engine workers, not just the HTTP process."""
-    if encoder is not None:
-        return {"status": "ok"}
-    if engine is None or not engine.core_mgr.is_healthy():
-        raise HTTPException(status_code=503, detail="Engine workers unavailable")
-    dead = _frontend_hub.dead_workers() if _frontend_hub is not None else []
-    if dead:
-        raise HTTPException(status_code=503, detail=f"Front-end workers {dead} exited")
+    if (problem := health_problem()) is not None:
+        raise HTTPException(status_code=503, detail=problem)
     return {"status": "ok"}
 
 
@@ -3945,6 +4362,12 @@ def _resolve_kv_transfer_role(kv_cfg: dict) -> tuple[str | None, int]:
 
 @_engine_route("/kv_transfer_info")
 async def kv_transfer_info():
+    return kv_transfer_info_body()
+
+
+def kv_transfer_info_body() -> dict:
+    """/kv_transfer_info's body, which gRPC's GetServerInfo carries without
+    `early_handoff` (`EARLY_HANDOFF`: not served over gRPC)."""
     cfg = engine.config
     kv_cfg = cfg.kv_transfer_config or {}
     kv_role, handshake_port = _resolve_kv_transfer_role(kv_cfg)
@@ -3954,23 +4377,16 @@ async def kv_transfer_info():
         "kv_role": kv_role,
         "handshake_port": handshake_port,
     }
-    from atom.kv_transfer.disaggregation.pd_producer import iter_connector_configs
-    from atom.utils.network import get_ip
-
-    for sub, _ in iter_connector_configs(kv_cfg):
-        if (
-            sub.get("kv_connector") == "mooncake"
-            and sub.get("kv_role", "kv_producer") == "kv_producer"
-            and sub.get("enable_chunked_transfer", False)
-        ):
-            info["chunked_transfer"] = producer_endpoint(
-                host=get_ip(),
-                handshake_port=sub.get("handshake_port", DEFAULT_HANDSHAKE_PORT),
-                pp_size=cfg.pipeline_parallel_size,
-                block_size=cfg.kv_cache_block_size,
-                dcp_size=cfg.decode_context_parallel_size,
-            )
-            break
+    producer = _mooncake_connector(cfg, "kv_producer")
+    if producer is not None and producer.get("enable_chunked_transfer", False):
+        # Router-chunked mode: the router dispatches P and D concurrently.
+        info["chunked_transfer"] = _mooncake_producer_endpoint(cfg, producer)
+    elif _early_handoff_endpoint() is not None:
+        # Router-chunked mode takes precedence; otherwise the router may ask
+        # this P for early handoff per request, for a D that can receive it.
+        info["early_handoff"] = {"version": EARLY_HANDOFF_VERSION}
+    if kv_role == "kv_consumer":
+        info["chunked_receive"] = chunked_receive_capability(cfg)
     return info
 
 
@@ -3989,6 +4405,11 @@ async def server_info():
     per-DP-rank worker set and enable cache-aware routing to the rank that
     holds a request's prefix.
     """
+    return server_info_body()
+
+
+def server_info_body() -> dict:
+    """/server_info's body, which gRPC's GetServerInfo also carries."""
     cfg = engine.config
     return {
         "model_id": model_name,
@@ -3996,6 +4417,79 @@ async def server_info():
         "tp_size": cfg.tensor_parallel_size,
         "dp_size": cfg.parallel_config.data_parallel_size,
     }
+
+
+def _model_weight_reply(why: list[str], done: str, said: dict):
+    """``said``: what the daemon answered (`session.change_weights`). 400:
+    refused, the weights are as they were. 409: another stop, load or restore
+    is under way. 503: the daemon could not be asked. 500: not done after it began,
+    and its ``stopped`` / ``server_not_resumed`` say which servers serve
+    nothing until a load (a daemon that went meanwhile aside: `_change`)."""
+    if not why:
+        return {"success": True, "message": done}
+    reply = {"success": False, "message": "\n".join(why)}
+    if "stopped" in said:
+        reply.update(weight_session.server_state(said))
+    status = 400
+    for code, kind in ((500, "failed"), (409, "busy"), (503, "unreachable")):
+        if said.get(kind):
+            status = code
+            break
+    return JSONResponse(reply, status_code=status)
+
+
+@_engine_route("/model_weight/load", methods=["POST"])
+async def model_weight_load(raw_request: Request):
+    """Write the checkpoint at ``model_path`` (another one of this model) into
+    the weights this server has from its weight cache daemon, for every server
+    that has them. Answers once they serve it."""
+    try:
+        body = await raw_request.json()
+    except ValueError:
+        body = None
+    model = body.get("model_path") if isinstance(body, dict) else None
+    if not isinstance(model, str) or not model:
+        return _model_weight_reply(['body must be {"model_path": checkpoint}'], "", {})
+    said: dict = {}
+    why = await asyncio.to_thread(weight_session.change_weights, "load", model, said)
+    return _model_weight_reply(why, f"The weights are now {model}'s.", said)
+
+
+@_engine_route("/model_weight/stop", methods=["POST"])
+async def model_weight_stop():
+    """The servers that have this server's weight cache daemon's weights run
+    nothing on them until a load or a restore."""
+    said: dict = {}
+    why = await asyncio.to_thread(weight_session.change_weights, "stop", None, said)
+    done = "The weights are stopped until a load or a restore."
+    return _model_weight_reply(why, done, said)
+
+
+@_engine_route("/model_weight/restore", methods=["POST"])
+async def model_weight_restore():
+    """The weights this server has from its weight cache daemon as their load
+    left them: the servers undo what they did to them, and what then still
+    differs is written again from the checkpoint. Says what was done."""
+    said: dict = {}
+    why = await asyncio.to_thread(weight_session.change_weights, "restore", None, said)
+    done = "The weights are as their load left them."
+    reply = _model_weight_reply(why, done, said)
+    if why:
+        return reply
+    did = ("undone", "storages_differed", "bytes_rewritten")
+    return {**reply, **{k: said.get(k) for k in did}}
+
+
+@_engine_route("/model_weight/status")
+async def model_weight_status():
+    """The checkpoint this server's weight cache daemon holds."""
+    status = await asyncio.to_thread(weight_session.weights_status)
+    if status is None:
+        detail = "No weight cache daemon holds this server's weights."
+        raise HTTPException(status_code=404, detail=detail)
+    if "error" in status:  # its daemon has gone
+        return JSONResponse(status, status_code=503)
+    return status
 
 
 @_engine_route("/start_profile", methods=["POST"])
@@ -4066,7 +4560,7 @@ async def set_offload_lookups(raw_request: Request):
 
 def main():
     """Main entry point for the server."""
-    global engine, encoder
+    global engine, encoder, _stop_grpc_server
 
     parser = FlexibleArgumentParser(description="ATOM OpenAI API Server")
     EngineArgs.add_cli_args(parser)
@@ -4139,6 +4633,16 @@ def main():
         ),
     )
     parser.add_argument(
+        "--grpc-port",
+        type=int,
+        default=None,
+        help=(
+            "Also serve ATOM's gRPC service, atom.grpc.v1.AtomEngine (token ids "
+            "in, token ids out), on this port, from the process that owns the "
+            "engine. Needs --api-server-count 1."
+        ),
+    )
+    parser.add_argument(
         "--accept-ec-transfer-params",
         action="store_true",
         help=(
@@ -4158,23 +4662,28 @@ def main():
     args = parser.parse_args()
     if args.api_server_count < 1:
         parser.error("--api-server-count must be at least 1")
+    if args.grpc_port is not None and args.api_server_count > 1:
+        parser.error("--grpc-port needs --api-server-count 1")
     if envs.ATOM_PRELOAD == "daemon":
         # A weight cache daemon serves weights, not requests.
         from atom.model_loader.weight_cache.daemon import run_daemon
 
         run_daemon(EngineArgs.from_cli_args(args))
         return
-    if envs.ATOM_PRELOAD == "server":
-        from atom.model_loader.weight_cache.preload import record_launch
-
-        record_launch()  # the runners start a daemon with it
 
     _setup_frontend(args)
+    if args.grpc_port is not None:
+        from atom.entrypoints.grpc.server import startup_refusal
+
+        if (refusal := startup_refusal(tokenizer)) is not None:
+            parser.error(refusal)
 
     engine_args = EngineArgs.from_cli_args(args)
     if engine_args.encoder_only:
         if args.api_server_count > 1:
             parser.error("--encoder-only serves from one process")
+        if args.grpc_port is not None:
+            parser.error("--encoder-only serves no gRPC (--grpc-port)")
         logger.info(f"Initializing the vision encoder of {args.model}...")
         _setup_reasoning_and_tools(args)
         encoder = engine_args.create_encoder()
@@ -4212,6 +4721,14 @@ def main():
     engine.core_mgr._flush_stream_batch_fn = flush_stream_batch
     if args.api_server_count > 1:
         _start_frontend_workers(args)
+    if args.grpc_port is not None:
+        from atom.entrypoints.grpc.server import start_grpc_server
+
+        try:  # the module main() runs in: `__main__` under `python -m` on this file
+            _stop_grpc_server = start_grpc_server(sys.modules[__name__], args)
+        except Exception:
+            engine.close()  # its processes would keep the failed launch alive
+            raise
     _serve(args)
 
 
@@ -4403,14 +4920,8 @@ def _frontend_allocator_env():
         )
         yield None
         return
-    os.environ["LD_PRELOAD"] = f"{lib}:{old}" if old else lib
-    try:
+    with scoped_env(LD_PRELOAD=f"{lib}:{old}" if old else lib):
         yield lib
-    finally:
-        if old is None:
-            os.environ.pop("LD_PRELOAD", None)
-        else:
-            os.environ["LD_PRELOAD"] = old
 
 
 def _start_frontend_workers(args) -> None:
@@ -4430,8 +4941,8 @@ def _start_frontend_workers(args) -> None:
     hub.start()
     _frontend_hub = hub
     _metrics_exporter.attach_frontend_board(hub.stats)
-    engine.core_mgr._flush_stream_batch_fn = _flush_local_and_hub(
-        engine.core_mgr._flush_stream_batch_fn, hub
+    engine.core_mgr._flush_stream_batch_fn = chain_flush(
+        engine.core_mgr._flush_stream_batch_fn, hub.flush
     )
     ctx = multiprocessing.get_context("spawn")
     processes = []
@@ -4466,17 +4977,17 @@ def _start_frontend_workers(args) -> None:
     )
 
 
-def _flush_local_and_hub(local_flush, hub):
-    """The engine output thread's per-step flush with a hub: this process's
-    own streams, then each worker's batch. The hub's flush runs even if the
-    local one fails, or every worker's clients would stall."""
+def chain_flush(first, then):
+    """The engine output thread's per-step flush run as `first`, then `then`:
+    with a hub, this process's own streams, then each worker's batch. `then`
+    runs even if `first` fails, or the streams it serves would stall."""
 
     def flush():
         try:
-            if local_flush is not None:
-                local_flush()
+            if first is not None:
+                first()
         finally:
-            hub.flush()
+            then()
 
     return flush
 
