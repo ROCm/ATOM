@@ -14,6 +14,8 @@ from __future__ import annotations
 
 import ast
 import os
+import threading
+import time
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -134,18 +136,28 @@ class ConnectorSourceTest(unittest.TestCase):
 
     def test_every_port_offset_call_passes_a_size(self):
         tree = ast.parse(self.source)
-        calls = [
-            node
-            for node in ast.walk(tree)
-            if isinstance(node, ast.Call)
-            and isinstance(node.func, ast.Name)
-            and node.func.id == "get_port_offset"
-        ]
-        # Side channel, read notify, early-failure notify, handshake, write
-        # request, write report.
-        self.assertEqual(len(calls), 6)
+
+        def calls_to(name):
+            return [
+                node
+                for node in ast.walk(tree)
+                if isinstance(node, ast.Call)
+                and isinstance(node.func, ast.Name)
+                and node.func.id == name
+            ]
+
+        # Read notify, handshake, write report.
+        calls = calls_to("get_port_offset")
+        self.assertEqual(len(calls), 3)
         for call in calls:
             self.assertEqual(len(call.args), 3, ast.unparse(call))
+        # Side channel, and a producer rank's address (write requests and the
+        # early-failure notify or release), which also place a PP stage: the TP
+        # size strides the DP ranks, and the stage count strides the stages.
+        staged = calls_to("side_channel_port_offset")
+        self.assertEqual(len(staged), 2)
+        for call in staged:
+            self.assertGreaterEqual(len(call.args), 5, ast.unparse(call))
 
     def test_a_short_remote_list_is_caught_before_the_pairing(self):
         body = self.segment("_read_blocks")
@@ -235,13 +247,15 @@ class ConnectorSourceTest(unittest.TestCase):
             self.assertIn("with self._done_sending_lock:", self.segment(name), name)
 
     def test_unimplemented_transfer_subsets_are_not_ignored(self):
-        body = self.segment("_rejects_transfer_subset")
-        self.assertIn("num_computed_blocks", body)
-        self.assertIn("src_block_skip_factor", body)
-        for path in ("_issue_read_for_req", "_request_write"):
-            caller = self.segment(path)
-            self.assertIn("self._rejects_transfer_subset(", caller, path)
-            self.assertIn("_fail_before_transfer", caller, path)
+        read = self.segment("_issue_read_for_req")
+        self.assertIn("self._rejects_transfer_subset(", read)
+        self.assertIn("_fail_before_transfer", read)
+        write = self.segment("_request_write")
+        self.assertIn("self._block_pairs(", write)
+        self.assertIn("_fail_before_transfer", write)
+        pairing = self.segment("_block_pairs")
+        self.assertIn("src_block_skip_factor", pairing)
+        self.assertIn("remote[kept:]", pairing)
 
     def test_a_rejected_request_does_not_take_down_the_rank(self):
         body = self.segment("_issue_read_for_req")
@@ -319,6 +333,46 @@ def import_connector(name: str = "MoRIIOConnector"):
     except Exception:  # noqa: BLE001
         return None
     return getattr(moriio_connector, name)
+
+
+class RemoteLookupTest(unittest.TestCase):
+    """The consumer's remote-KV lookup, as the scheduler drives it."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.scheduler = import_connector("MoRIIOConnectorScheduler")
+        if cls.scheduler is None:
+            raise unittest.SkipTest("moriio_connector needs aiter, torch and a GPU")
+
+    def make(self):
+        import types
+
+        conn = object.__new__(self.scheduler)
+        conn.is_producer = False
+        conn.request_id_to_transfer_id = {}
+        conn.transfer_id_to_request_id = {}
+        conn._reqs_need_recv = {}
+        seq = types.SimpleNamespace(
+            id=5,
+            prompt_token_ids=[1, 2, 3],
+            kv_transfer_params={"do_remote_prefill": True, "transfer_id": 7},
+            block_table=[0, 1],
+            state_slot=3,
+        )
+        return conn, seq
+
+    def test_a_request_held_back_is_still_loaded_remotely_next_pass(self):
+        conn, seq = self.make()
+        # The pass that asks first can put the request back (running set full)
+        self.assertEqual(conn.get_num_new_matched_tokens(seq), (3, True))
+        self.assertEqual(conn.get_num_new_matched_tokens(seq), (3, True))
+
+    def test_the_lookup_says_no_once_the_receive_is_queued(self):
+        conn, seq = self.make()
+        conn.get_num_new_matched_tokens(seq)
+        conn.update_state_after_alloc(seq)
+        self.assertIn(5, conn._reqs_need_recv)
+        self.assertEqual(conn.get_num_new_matched_tokens(seq), (0, False))
 
 
 class ConnectorBehaviourTest(unittest.TestCase):
@@ -461,7 +515,7 @@ class ConnectorBehaviourTest(unittest.TestCase):
             lock=threading.Lock(),
             send_notify=lambda transfer_id, host, port: notified.append(transfer_id),
         )
-        conn.tp_rank = 0
+        conn.tp_rank, conn.tp_size = 0, 8
         meta = types.SimpleNamespace(
             num_computed_blocks=0,
             src_block_skip_factor=1,
@@ -554,6 +608,38 @@ class ConnectorBehaviourTest(unittest.TestCase):
             conn._verify_state_landed("req")
         self.assertIn("the producer sent no state digest", logs.output[0])
 
+    def test_tensors_no_producer_stage_digested_are_reported_apart(self):
+        """A PP producer's stages merge into one digest; a tensor none of them
+        digested is reported as such, and the rest are still compared."""
+        conn, _ = self.make_connector()
+        conv, _ssm = self.add_state(conn)
+        conn._verify_state_before["req"] = (1, conn._state_digest(1))
+        conv[1] = 0.25
+        conn._write_state_digests["req"] = {"kda.k": conn._state_digest(1)["kda.k"]}
+
+        with self.assertLogs("atom", "INFO") as logs:
+            conn._verify_state_landed("req")
+        self.assertIn(
+            "the producer sent no digest for 1 of 2 state tensors (first kda.v)",
+            logs.output[0],
+        )
+        self.assertIn(
+            "the 1 state tensors the producer digested all match it", logs.output[1]
+        )
+
+
+class FakeEvent:
+    """Stands in for torch.cuda.Event; ``done`` is flipped by the test."""
+
+    def __init__(self, *args, **kwargs):
+        self.done = False
+
+    def record(self, stream=None):
+        pass
+
+    def query(self):
+        return self.done
+
 
 class FakeStatus:
     """Stands in for mori's TransferStatus; ``state`` is flipped by the test."""
@@ -631,6 +717,8 @@ class WritePathTest(unittest.TestCase):
             for name in names
         }
         conn._write_requests = queue.Queue()
+        conn._write_wakeup = threading.Event()
+        conn._write_service_stop = threading.Event()
         conn._pending_writes = []
         conn._write_handshakes = {}
         conn._sending_writes = {}
@@ -657,6 +745,16 @@ class WritePathTest(unittest.TestCase):
         conn._done_sending_lock = threading.Lock()
         conn._write_ids = {}
         conn._finished_writes = collections.deque()
+        # The prefill of the transfer push_request asks for has finished.
+        prefilled = FakeEvent()
+        prefilled.done = True
+        conn._kv_ready_events = {9: prefilled}
+        conn._kv_ready_batches = collections.deque()
+        conn._kv_ready_expired = {}
+        conn._kv_ready_lock = threading.Lock()
+        conn._diag_post_ready = False
+        conn._post_ready_forwards = {}
+        conn._gated_writes = collections.deque()
         conn._state_tensors = {}
         conn._num_state_slots = 0
         conn._built_state_sessions = {}
@@ -666,6 +764,20 @@ class WritePathTest(unittest.TestCase):
         conn._has_transfer_slots = False
         conn._staged_sources = {}
         conn._config = types.SimpleNamespace(state_transfer_slots=0)
+        # One stage, no DCP, pairing PAGE regions by position.
+        conn.pp_rank = 0
+        conn.pp_size = 1
+        conn.dcp_size = 1
+        conn.dcp_rank = 0
+        conn.dcp_interleave = 1
+        conn._pushes_done = {}
+        conn._release_ranks = {}
+        conn._released_transfers = collections.OrderedDict()
+        conn._write_reports_expected = {}
+        conn._write_report_counts = {}
+        conn._stage_digests = {}
+        conn._page_consumer_indices = None
+        conn._state_tp_split = {}
 
         conn.sent = []
         conn.writes = []
@@ -730,9 +842,9 @@ class WritePathTest(unittest.TestCase):
         conn.remote_moriio_metadata = {
             "engine": types.SimpleNamespace(num_state_slots=slots)
         }
-        conn._get_or_build_state_sessions = lambda engine_id: [
-            ("S-k", conv),
-            ("S-v", ssm),
+        conn._get_or_build_state_sessions = lambda engine_id, parts=1: [
+            ("kda.k", "S-k", conv),
+            ("kda.v", "S-v", ssm),
         ]
         return conn
 
@@ -770,6 +882,7 @@ class WritePathTest(unittest.TestCase):
         conn.side_channel_port = 7401
         advertised = []
         conn._handshake_listener = lambda metadata, *_rest: advertised.append(metadata)
+        conn._start_write_service = lambda: None
         conn.register_kv_caches(kv_caches)
         conn._handshake_listener_thread.join(timeout=5)
         return advertised[0]
@@ -844,6 +957,31 @@ class WritePathTest(unittest.TestCase):
         self.assertAlmostEqual(request["deadline"], time.time() + 600, delta=60)
         self.assertEqual(conn._awaiting_write["d1"][0], request["deadline"])
 
+    def test_a_producer_over_two_hosts_is_reached_on_its_ranks_host(self):
+        import types
+
+        # A TP8 producer over two hosts (4 ranks each) reports only its first
+        # host; rank 5 asks, and later notifies, rank 5 on the second.
+        conn = self.make(producer=False)
+        conn.tp_rank = 5
+        conn._remote_tp_hosts = {"10.0.0.1": ["10.0.0.1", "10.0.0.9"]}
+        conn.request_id_to_transfer_id = {"d1": 77}
+        meta = self.recv_meta([4, 5], [10, 11, 12])
+        conn._request_write("d1", meta)
+        ((_frames, host, port),) = conn.sent
+        self.assertEqual((host, port), ("10.0.0.9", 7306))
+        conn._notify_producer("d1", meta)
+        self.assertEqual(conn.notified, [(77, "10.0.0.9", 7306)])
+        # Rank 3 is on the first host; a producer the map does not name keeps
+        # its remote_host; hosts that do not split the TP group are refused.
+        conn.tp_rank = 3
+        self.assertEqual(conn._producer_host(meta), "10.0.0.1")
+        other = types.SimpleNamespace(remote_host="10.0.0.3", tp_size=8)
+        self.assertEqual(conn._producer_host(other), "10.0.0.3")
+        conn._remote_tp_hosts = {"10.0.0.1": ["a", "b", "c"]}
+        with self.assertRaises(ValueError):
+            conn._producer_host(meta)
+
     def test_the_consumer_refuses_a_short_source_without_asking(self):
         conn = self.make(producer=False)
         conn._request_write("d1", self.recv_meta([4, 5, 6], [10, 11]))
@@ -887,6 +1025,333 @@ class WritePathTest(unittest.TestCase):
             ),
         )
 
+    def page_batch_conn(self):
+        """A producer with two PAGE regions: 16 B and 4 B units, 8 blocks each,
+        at pool offsets 0 and 1000; the peer's sit at 64 and 5000."""
+        import sys
+
+        region = sys.modules[self.connector.__module__]._Region
+        conn = self.make(producer=True)
+        conn._page_regions = [
+            region("page.0.k", "page", 0, 128, 16, False, 128),
+            region("page.1.k_scale", "page", 0, 32, 4, False, 32),
+        ]
+        conn._page_offsets = [0, 1000]
+        return conn, list(conn._page_regions), [64, 5000]
+
+    def test_a_fabric_batch_never_writes_a_block_twice(self):
+        conn, remote, offsets = self.page_batch_conn()
+        l_offs, r_offs, sizes = conn._page_batch(
+            [2, 3, 7], [3, 4, 0], remote, offsets, into_remote=True
+        )
+        # Blocks 2 and 3 are contiguous on both ends and merge.
+        self.assertEqual(l_offs, [32, 112, 1008, 1028])
+        self.assertEqual(r_offs, [112, 64, 5012, 5000])
+        self.assertEqual(sizes, [32, 16, 8, 4])
+        with self.assertRaisesRegex(ValueError, r"remote blocks \[4\] appear more"):
+            conn._page_batch([2, 3, 7], [4, 5, 4], remote, offsets, into_remote=True)
+        # A read writes the local blocks; a source read twice is allowed.
+        conn._page_batch([2, 3, 7], [4, 5, 4], remote, offsets, into_remote=False)
+        with self.assertRaisesRegex(ValueError, r"local blocks \[2\] appear more"):
+            conn._page_batch([2, 3, 2], [4, 5, 6], remote, offsets, into_remote=False)
+
+    def test_a_fabric_batch_refuses_a_block_outside_the_pool(self):
+        conn, remote, offsets = self.page_batch_conn()
+        with self.assertRaisesRegex(ValueError, "page.0.k: unit 8 is out of range"):
+            conn._page_batch([2], [8], remote, offsets, into_remote=True)
+        with self.assertRaisesRegex(ValueError, "unit -1 is out of range"):
+            conn._page_batch([-1], [2], remote, offsets, into_remote=False)
+
+    def wait_for(self, predicate, timeout=5.0):
+        deadline = time.monotonic() + timeout
+        while not predicate():
+            if time.monotonic() > deadline:
+                self.fail("timed out")
+            time.sleep(0.001)
+
+    def test_the_write_service_pushes_and_reports_without_an_engine_step(self):
+        conn = self.make(producer=True)
+        statuses = [FakeStatus()]
+        conn._write_target_ready = lambda request: True
+        conn._write_blocks = lambda request, engine_id: statuses
+        conn._start_write_service()
+        try:
+            conn._write_requests.put(self.push_request())
+            conn._write_wakeup.set()
+            self.wait_for(lambda: (9, 0, 1) in conn._sending_writes)
+            self.assertEqual(conn.sent, [])
+            statuses[0].state = "ok"
+            self.wait_for(lambda: conn.sent)
+            self.assertEqual(conn.done_sending, {9})
+            self.assertEqual(conn.sent[0][0][0], self.constants.WRITE_DONE)
+        finally:
+            conn._write_service_stop.set()
+            conn._write_wakeup.set()
+            conn._write_service_thread.join(timeout=5)
+        self.assertFalse(conn._write_service_thread.is_alive())
+
+    def test_a_push_waits_for_its_prefill_to_finish_on_the_gpu(self):
+        conn = self.make(producer=True)
+        statuses = [FakeStatus()]
+        conn._write_target_ready = lambda request: True
+        conn._write_blocks = lambda request, engine_id: statuses
+        event = FakeEvent()
+        conn._kv_ready_events[9] = event
+        conn._write_requests.put(self.push_request())
+
+        conn._service_write_requests()
+        self.assertEqual(conn._sending_writes, {})
+        self.assertEqual(len(conn._pending_writes), 1)
+
+        event.done = True
+        conn._service_write_requests()
+        self.assertIn((9, 0, 1), conn._sending_writes)
+        # Another consumer rank may still ask for this transfer.
+        self.assertIs(conn._kv_ready_events[9], event)
+
+    def test_a_push_waits_until_its_prefill_records_a_forward(self):
+        # The head rank returned the token, this rank's forward is not done.
+        conn = self.make(producer=True)
+        conn._kv_ready_events = {}
+        conn._write_target_ready = lambda request: True
+        conn._write_blocks = lambda request, engine_id: [FakeStatus()]
+        conn._write_requests.put(self.push_request())
+        conn._service_write_requests()
+        self.assertEqual(conn._sending_writes, {})
+        self.assertEqual(len(conn._pending_writes), 1)
+
+        with (
+            mock.patch("torch.cuda.Event", FakeEvent),
+            mock.patch("torch.cuda.current_stream", lambda: None),
+        ):
+            conn.record_kv_cache_ready([9])
+        conn._kv_ready_events[9].done = True
+        conn._service_write_requests()
+        self.assertIn((9, 0, 1), conn._sending_writes)
+
+    def test_a_push_whose_prefill_never_reports_fails_after_the_write_timeout(self):
+        conn = self.make(producer=True)
+        conn._kv_ready_events = {}
+        conn._write_target_ready = lambda request: True
+        conn._write_blocks = lambda request, engine_id: self.fail("pushed")
+        finished = []
+        conn._finish_write = lambda request, ok: finished.append(ok)
+        conn._pending_writes = [(self.push_request(), time.monotonic() - 601.0)]
+        with self.assertLogs("atom", "ERROR") as logs:
+            conn._service_write_requests()
+        self.assertEqual(finished, [False])
+        self.assertIn("no finished forward", logs.output[0])
+
+    def test_old_ready_events_expire_but_their_prefills_stay_finished(self):
+        conn = self.make(producer=True)
+        stale, kept = FakeEvent(), FakeEvent()
+        conn._kv_ready_events = {1: stale, 2: kept}
+        conn._kv_ready_batches.append((time.monotonic() - 1e6, stale, [1, 2]))
+        with (
+            mock.patch("torch.cuda.Event", FakeEvent),
+            mock.patch("torch.cuda.current_stream", lambda: None),
+        ):
+            conn.record_kv_cache_ready([2, 3])
+        self.assertNotIn(1, conn._kv_ready_events)
+        self.assertTrue(conn._source_ready(1))
+        # Re-recorded since, so the stale batch must not drop it.
+        self.assertIs(conn._kv_ready_events[2], conn._kv_ready_events[3])
+        self.assertNotIn(2, conn._kv_ready_expired)
+        self.assertFalse(conn._source_ready(2))
+
+    def post_ready_batch(self):
+        import types
+
+        # Transfer 9 decodes 4 tokens ending at position 6 with k = 3, so the
+        # draft writes through position 8: block indices 1..4 of a 3-block
+        # table. Transfer 3 has recorded no KV-ready event.
+        return types.SimpleNamespace(
+            req_ids=[3, 9],
+            num_scheduled_tokens=[5, 4],
+            context_lens=[5, 7],
+            num_rejected=[0, 1],
+            block_tables=[[1, 2, 3], [4, 5, 6]],
+            total_seqs_num_prefill=1,
+            is_dummy_run=False,
+        )
+
+    def test_the_diagnostic_logs_a_forward_after_the_kv_ready_event(self):
+        conn = self.make(producer=True)
+        conn._diag_post_ready = True
+        started = time.monotonic()
+        conn._write_ids = {(9, 0, 1): None}
+        conn._sending_writes = {
+            (9, 0, 1): (
+                [],
+                {
+                    "transfer_id": 9,
+                    "src_block_ids": [4, 5],
+                    "_page_stats": (started, 16, 2, 2),
+                },
+            )
+        }
+        with self.assertLogs("atom", "WARNING") as logs:
+            conn.note_forward(self.post_ready_batch(), 2, 3)
+        self.assertEqual(len(logs.output), 1)
+        line = logs.output[0]
+        self.assertIn("transfer 9: forward after its KV-ready event", line)
+        self.assertIn("positions 3..6, draft through 8, num_rejected 1", line)
+        self.assertIn("writes blocks [5, 6]", line)
+        self.assertIn("push in flight for", line)
+        self.assertIn("its 2 source blocks include [5]", line)
+        self.assertEqual(list(conn._post_ready_forwards), [9])
+
+    def test_the_diagnostic_is_silent_when_off(self):
+        conn = self.make(producer=True)
+        with self.assertNoLogs("atom", "WARNING"):
+            conn.note_forward(self.post_ready_batch(), 2, 3)
+        self.assertEqual(conn._post_ready_forwards, {})
+
+    def test_blocks_are_described_by_the_transfer_holding_them(self):
+        import types
+
+        producer = self.make(producer=True)
+        producer._sending_writes = {
+            (9, 0, 1): ([], {"transfer_id": 9, "src_block_ids": [4, 5]})
+        }
+        producer._pending_writes = [({"transfer_id": 3, "src_block_ids": [7]}, 0.0)]
+        self.assertEqual(
+            producer.describe_blocks([5, 7, 8]),
+            "source of transfer 9 (pushing): [5]; source of transfer 3 (queued): [7]",
+        )
+        self.assertEqual(
+            producer.describe_blocks([1]), "no transfer in flight holds them"
+        )
+        consumer = self.make(producer=False)
+        consumer._awaiting_write = {
+            "d1": (0.0, types.SimpleNamespace(local_block_ids=[2, 6]))
+        }
+        self.assertEqual(consumer.describe_blocks([6]), "target of req d1's push: [6]")
+
+    def fabric(self, conn, *, blocks: int = 8):
+        """Two current-main PAGE regions with views for verification tests."""
+        conn.use_fabric = True
+        region = self.connector_module._Region
+        conn._page_regions = [
+            region(f"page.{i}.{role}", "page", 0, blocks * unit, unit, False, 1024)
+            for i, (unit, role) in enumerate(((16, "k"), (4, "k_scale")))
+        ]
+        conn._page_offsets = [0, 1000]
+        conn._page_views = [
+            self.torch.zeros((blocks, 1, unit), dtype=self.torch.uint8)
+            for unit in (16, 4)
+        ]
+        conn._verify_page_dst = {}
+        conn._verify_page_kept = {}
+        conn._write_page_digests = {}
+        return conn
+
+    def stage_reports(self, consumer, req_id, *, stale=None, unplaced=None):
+        """Two PP stages, each holding one of `consumer`'s PAGE regions (its
+        blocks 10 and 11), push them into the consumer's blocks 6 and 7 and
+        report their digests; `stale` lands one byte wrong in that region,
+        and the stage `unplaced` sends no region index."""
+        for s, view in enumerate(consumer._page_views):
+            stage = object.__new__(self.connector)
+            stage._page_views = [
+                self.torch.randint(0, 256, (16, *view.shape[1:]), dtype=view.dtype)
+            ]
+            stage._page_consumer_indices = [s]
+            view[[6, 7]] = stage._page_views[0][[10, 11]]
+            if s == stale:
+                view[7, 0, 0] ^= 1
+            digest = stage._page_digests([10, 11])
+            if s == unplaced:
+                digest[3] = None
+            consumer._record_write_report(
+                req_id, True, {f"kda{s}.k": 100 + s}, digest, stage=s
+            )
+        consumer._verify_page_dst[req_id] = [6, 7]
+
+    def test_a_pp_receive_is_verified_region_by_region(self):
+        conn = self.fabric(self.make(producer=False), blocks=16)
+        conn._verify_kv = True
+        conn._write_reports_expected = {"d1": 2, "d2": 2, "d3": 2}
+        self.stage_reports(conn, "d1")
+        # Merged once both stages reported: state by name, PAGE by region.
+        self.assertEqual(conn._write_reports, {"d1": True})
+        self.assertEqual(
+            conn._write_state_digests["d1"], {"kda0.k": 100, "kda1.k": 101}
+        )
+        self.assertEqual(sorted(conn._write_page_digests["d1"]["regions"]), [0, 1])
+        self.assertEqual(conn._stage_digests, {})
+        with self.assertLogs("atom", "INFO") as logs:
+            conn._verify_page_landed("d1")
+        self.assertIn(
+            "all 2 PAGE regions of 2 blocks match the producer's 2 stages",
+            logs.output[0],
+        )
+
+        self.stage_reports(conn, "d2", stale=1)
+        with self.assertLogs("atom", "ERROR") as logs:
+            conn._verify_page_landed("d2")
+        self.assertIn(
+            "1 of the 2 PAGE regions the 2 producer stages digested differ",
+            logs.output[0],
+        )
+        self.assertIn("regions [1]", logs.output[0])
+        self.assertIn("roles ['page.1.k_scale']", logs.output[0])
+
+        self.stage_reports(conn, "d3", unplaced=0)
+        with self.assertLogs("atom", "ERROR") as logs:
+            conn._verify_page_landed("d3")
+        self.assertIn(
+            "no producer stage digested 1 of this rank's 2 PAGE regions (first [0])",
+            logs.output[0],
+        )
+        self.assertEqual(conn._write_page_digests, {})
+
+    def test_a_single_producers_digests_are_kept_as_sent(self):
+        conn = self.fabric(self.make(producer=False))
+        conn._verify_kv = True
+        conn._record_write_report("d1", True, {"kda.k": 5}, [1, 1, [1], None])
+        self.assertEqual(conn._write_state_digests, {"d1": {"kda.k": 5}})
+        self.assertEqual(conn._write_page_digests, {"d1": [1, 1, [1], None]})
+        self.assertEqual(conn._stage_digests, {})
+
+    def test_a_changed_source_reports_the_forwards_after_the_kv_ready_event(self):
+        conn = self.make(producer=True)
+        started = time.monotonic()
+        request = {"transfer_id": 9, "_page_stats": (started, 16, 2, 2)}
+        self.assertEqual(conn._post_ready_summary(request), "")
+        conn._diag_post_ready = True
+        self.assertIn("no forward ran it", conn._post_ready_summary(request))
+        conn._post_ready_forwards[9] = [started + 0.002]
+        self.assertIn(
+            "1 forward(s) ran it after its KV-ready event on this rank, at +2.00 ms",
+            conn._post_ready_summary(request),
+        )
+
+    def test_the_consumer_asks_for_a_push_once_earlier_forwards_finished(self):
+        conn = self.make(producer=False)
+        asked = []
+        conn._request_write = lambda req_id, meta: asked.append(req_id)
+        first, second = FakeEvent(), FakeEvent()
+        conn._gated_writes.append((first, [("d1", None), ("d2", None)]))
+        conn._gated_writes.append((second, [("d3", None)]))
+
+        conn._request_gated_writes()
+        self.assertEqual(asked, [])
+        second.done = True
+        conn._request_gated_writes()
+        # In order: a later step's requests wait behind an earlier step's.
+        self.assertEqual(asked, [])
+        first.done = True
+        conn._request_gated_writes()
+        self.assertEqual(asked, ["d1", "d2", "d3"])
+        self.assertFalse(conn._gated_writes)
+
+    def test_get_finished_leaves_pushes_to_the_write_service(self):
+        conn = self.make(producer=True)
+        conn._write_service_thread = threading.current_thread()
+        conn._service_write_requests = lambda: self.fail("served from the step")
+        conn.get_finished()
+
     def test_the_producer_refuses_a_short_source(self):
         conn = self.make(producer=True)
         conn._get_or_build_sessions = lambda engine_id: ([], None)
@@ -903,7 +1368,7 @@ class WritePathTest(unittest.TestCase):
         conn._write_requests.put(self.push_request())
 
         conn._service_write_requests()
-        self.assertIn(9, conn._sending_writes)
+        self.assertIn((9, 0, 1), conn._sending_writes)
         self.assertEqual(conn.done_sending, set())
         self.assertEqual(conn.sent, [])
 
@@ -915,7 +1380,8 @@ class WritePathTest(unittest.TestCase):
         ((frames, host, port),) = conn.sent
         self.assertEqual(frames[0], self.constants.WRITE_DONE)
         self.assertEqual(
-            self.msgpack.loads(frames[1]), {"decode_req_id": "d1", "ok": True}
+            self.msgpack.loads(frames[1]),
+            {"decode_req_id": "d1", "ok": True, "pp_rank": 0},
         )
         # Back to rank 1 of the consumer, the rank that asked.
         self.assertEqual((host, port), ("10.0.0.2", 7401))
@@ -985,7 +1451,7 @@ class WritePathTest(unittest.TestCase):
 
         self.assertIsNone(conn._write_target_ready(request))
         self.assertIsNone(conn._write_target_ready(request))
-        self.assertEqual(submitted, [("10.0.0.2", 7400, 8, "10.0.0.2:7400_dp0", 0)])
+        self.assertEqual(submitted, [("10.0.0.2", 7400, 8, "10.0.0.2:7400_dp0", 0, 1)])
 
         future.set_result({"agent"})
         self.assertTrue(conn._write_target_ready(request))
@@ -1035,6 +1501,289 @@ class WritePathTest(unittest.TestCase):
         self.assertEqual(conn._write_reports, {})
         # late's WRITE_REQ may never have arrived, so the producer is told.
         self.assertEqual(len(conn.notified), 1)
+
+    def test_a_pp_consumer_asks_every_producer_stage(self):
+        """A PP8 x TP1 producer is one connector per stage: rank 1 of a TP8
+        consumer asks each stage on its node, at the stage's port (stage s of
+        TP1 listens s above the base), naming its own TP rank."""
+        conn = self.make(producer=False)
+        hosts = ["10.0.0.1"] * 4 + ["10.0.0.9"] * 4
+        meta = self.recv_meta([4, 5], [10, 11, 12])
+        meta.tp_size, meta.remote_pp_size, meta.remote_pp_hosts = 1, 8, hosts
+        conn._request_write("d1", meta)
+
+        self.assertEqual(
+            [(host, port) for _, host, port in conn.sent],
+            [(hosts[stage], 7301 + stage) for stage in range(8)],
+        )
+        requests = [self.msgpack.loads(frames[1]) for frames, _, _ in conn.sent]
+        self.assertEqual({r["decode_tp_rank"] for r in requests}, {1})
+        self.assertEqual(requests[0]["dst_block_ids"], [4, 5])
+        self.assertEqual(conn._write_reports_expected, {"d1": 8})
+        self.assertIn("d1", conn._awaiting_write)
+
+    def test_a_receive_from_every_stage_completes_once_all_report(self):
+        conn = self.make(producer=False)
+        conn._write_reports_expected = {"d1": 3, "d2": 2}
+        conn._record_write_report("d1", True, stage=0)
+        conn._record_write_report("d1", True, stage=2)
+        conn._record_write_report("d2", True, stage=1)
+        conn._record_write_report("d2", False, stage=0)
+        # d2 failed in one stage, so the whole receive fails.
+        self.assertEqual(conn._write_reports, {"d2": False})
+        # A stage reporting twice is counted once: stage 1 is still writing.
+        with self.assertLogs("atom", "WARNING"):
+            conn._record_write_report("d1", True, stage=2)
+        self.assertEqual(conn._write_reports, {"d2": False})
+        conn._record_write_report("d1", True, stage=1)
+        self.assertEqual(conn._write_reports, {"d2": False, "d1": True})
+        self.assertEqual(conn._write_reports_expected, {})
+        self.assertEqual(conn._write_report_counts, {})
+
+    def test_a_pp_consumer_releases_every_stage_once_all_have_reported(
+        self,
+    ):
+        """Rank 1 of a TP8 consumer reading a PP8 x TP1 producer tells stage 0
+        (the first host, base port) once all eight stages reported, whether the
+        receive succeeded or not; stage 0 waits for all 8 ranks."""
+        conn = self.make(producer=False)
+        conn.request_id_to_transfer_id = {"d1": 77, "d2": 78}
+        hosts = ["10.0.0.1"] * 4 + ["10.0.0.9"] * 4
+        metas = {}
+        for req_id, local in (("d1", [4, 5]), ("d2", [6])):
+            meta = self.recv_meta(local, [10, 11, 12])
+            meta.tp_size, meta.remote_pp_size, meta.remote_pp_hosts = 1, 8, hosts
+            conn._request_write(req_id, meta)
+            metas[req_id] = meta
+        conn.sent.clear()
+        for stage in range(8):
+            conn._record_write_report("d1", True, stage=stage)
+            conn._record_write_report("d2", stage != 5, stage=stage)
+        done, failed = set(), set()
+        with self.assertLogs("atom", "WARNING"):
+            conn._collect_write_reports(done, failed)
+        self.assertEqual(done, {"d1"})
+        self.assertIn("d2", conn._held_failures)
+        self.assertEqual(
+            [(frames[0], host, port) for frames, host, port in conn.sent],
+            [(self.constants.RELEASE, hosts[stage], 7301 + stage) for stage in range(8)]
+            * 2,
+        )
+        releases = [self.msgpack.loads(frames[1]) for frames, _, _ in conn.sent]
+        self.assertEqual(
+            releases,
+            [
+                {"transfer_id": transfer_id, "consumers": 8, "decode_tp_rank": 1}
+                for transfer_id in (77, 78)
+                for _stage in range(8)
+            ],
+        )
+        self.assertEqual(conn.notified, [])
+
+    def test_a_pp_consumer_that_cannot_ask_one_stage_waits_for_the_others(self):
+        conn = self.make(producer=False)
+        meta = self.recv_meta([4, 5], [10, 11, 12])
+        meta.tp_size, meta.remote_pp_size, meta.remote_pp_hosts = 1, 4, ["10.0.0.1"] * 4
+
+        def send(frames, host, port):
+            if port == 7301:
+                raise OSError("unreachable")
+            conn.sent.append((frames, host, port))
+
+        conn.moriio_wrapper.send_message = send
+        with self.assertLogs("atom", "ERROR"):
+            conn._request_write("d1", meta)
+        self.assertEqual([port for _, _, port in conn.sent], [7302, 7303, 7304])
+        self.assertIn("d1", conn._awaiting_write)
+        for stage in (1, 2, 3):
+            conn._record_write_report("d1", True, stage=stage)
+        # Stage 0 was never asked, so the receive fails once the rest report.
+        self.assertEqual(conn._write_reports, {"d1": False})
+
+    def test_a_pp_consumer_past_its_deadline_releases_every_stage(self):
+        conn = self.make(producer=False)
+        conn.request_id_to_transfer_id = {"d1": 77}
+        meta = self.recv_meta([4, 5], [10, 11, 12])
+        meta.tp_size, meta.remote_pp_size, meta.remote_pp_hosts = (
+            1,
+            8,
+            ["h0"] + ["h1"] * 7,
+        )
+        conn._awaiting_write = {"d1": (0.0, meta)}
+        done, failed = set(), set()
+        with self.assertLogs("atom", "ERROR"):
+            conn._collect_write_reports(done, failed)
+        self.assertEqual(failed, {"d1"})
+        self.assertEqual(
+            [(frames[0], host, port) for frames, host, port in conn.sent],
+            [
+                (self.constants.RELEASE, meta.remote_pp_hosts[stage], 7301 + stage)
+                for stage in range(8)
+            ],
+        )
+        self.assertEqual(conn.notified, [])
+
+    def test_a_read_mode_consumer_refuses_a_pp_producer(self):
+        conn = self.make(producer=False)
+        conn.transfer_mode = "read"
+        conn.request_id_to_transfer_id = {"d1": 77}
+        meta = self.recv_meta([4, 5], [10, 11, 12])
+        meta.tp_size, meta.remote_pp_size, meta.remote_pp_hosts = 1, 2, []
+        metadata = self.types.SimpleNamespace(
+            reqs_to_recv={"d1": meta}, request_id_to_transfer_id={"d1": 77}
+        )
+        with self.assertLogs("atom", "ERROR"):
+            conn.start_load_kv(metadata)
+        self.assertEqual(conn._failed_before_read, {"d1"})
+        ((frames, host, port),) = conn.sent
+        self.assertEqual(
+            (frames[0], host, port), (self.constants.RELEASE, "10.0.0.1", 7301)
+        )
+
+    def test_a_pp_stage_0_frees_a_transfer_once_every_consumer_rank_released_it(self):
+        """Stage 0's own pushes to all 8 ranks do not free the shared blocks;
+        the 8 ranks' releases do, each rank counted once, and only once."""
+        conn = self.make(producer=True)
+        conn.tp_rank, conn.tp_size = 0, 1
+        conn.pp_rank, conn.pp_size = 0, 8
+        conn._write_target_ready = lambda request: True
+        conn._write_blocks = lambda request, engine_id: [FakeStatus("ok")]
+        for rank in range(8):
+            conn._write_requests.put(self.push_request(decode_tp_rank=rank))
+        conn._service_write_requests()
+        self.assertEqual(conn.done_sending, set())
+        self.assertEqual(conn._pushes_done, {})
+        reports = [self.msgpack.loads(frames[1]) for frames, _, _ in conn.sent]
+        self.assertEqual({r["pp_rank"] for r in reports}, {0})
+        for rank in range(7):
+            conn._record_release(9, 8, rank)
+        conn._record_release(9, 8, 3)
+        self.assertEqual(conn.done_sending, set())
+        conn._record_release(9, 8, 7)
+        self.assertEqual(conn.done_sending, {9})
+        self.assertEqual(conn._release_ranks, {})
+        conn.done_sending.clear()
+        conn._record_release(9, 8, 7)
+        self.assertEqual(conn.done_sending, set())
+
+    def test_a_later_pp_stage_never_frees_the_shared_blocks(self):
+        conn = self.make(producer=True)
+        conn.tp_rank, conn.tp_size = 0, 1
+        conn.pp_rank, conn.pp_size = 5, 8
+        conn._staged_sources = {9: (3, None)}
+        conn._write_target_ready = lambda request: True
+        conn._write_blocks = lambda request, engine_id: [FakeStatus("ok")]
+        for rank in range(8):
+            conn._write_requests.put(self.push_request(decode_tp_rank=rank))
+        conn._service_write_requests()
+        self.assertEqual(conn.done_sending, set())
+        # Its staged state slot is no longer read once every rank has its push.
+        self.assertEqual(conn._staged_sources, {})
+        reports = [self.msgpack.loads(frames[1]) for frames, _, _ in conn.sent]
+        self.assertEqual({r["pp_rank"] for r in reports}, {5})
+
+    def test_a_dcp_consumer_takes_whole_blocks_from_a_producer_without_dcp(self):
+        """Producer block j is rank j % 8's local block j // 8 when the
+        consumer interleaves whole blocks over DCP 8."""
+        conn = self.make(producer=False)
+        conn.dcp_size, conn.dcp_rank = 8, 3
+        conn.dcp_interleave = conn.kv_cache_block_size
+        meta = self.recv_meta([40, 41, 42], [])
+        meta.remote_dcp_size = 1
+        src, dst = conn._block_pairs("d1", meta, list(range(100, 120)), [40, 41, 42], 0)
+        self.assertEqual((src, dst), ([103, 111, 119], [40, 41, 42]))
+        # Past the producer's last block this rank's share of a virtual block is
+        # empty, and its block is left alone.
+        src, dst = conn._block_pairs("d1", meta, list(range(100, 110)), [40, 41], 0)
+        self.assertEqual((src, dst), ([103], [40]))
+        # A reused prefix of one virtual block skips the producer's first eight.
+        src, dst = conn._block_pairs("d1", meta, list(range(100, 120)), [40, 41, 42], 1)
+        self.assertEqual((src, dst), ([111, 119], [41, 42]))
+        # At equal DCP the blocks pair block for block past the reused ones.
+        meta.remote_dcp_size = 8
+        self.assertEqual(
+            conn._block_pairs("d1", meta, [7, 8, 9], [1, 2], 1), ([8, 9], [2])
+        )
+
+    def test_a_token_interleaved_consumer_is_refused_a_producer_without_dcp(self):
+        conn = self.make(producer=False)
+        conn.dcp_size, conn.dcp_rank, conn.dcp_interleave = 8, 3, 1
+        meta = self.recv_meta([40], list(range(100, 108)))
+        meta.remote_dcp_size = 1
+        with self.assertRaises(ValueError):
+            conn._block_pairs("d1", meta, list(range(100, 108)), [40], 0)
+        # And the receive fails before asking anyone.
+        conn._request_write("d1", meta)
+        self.assertEqual(conn.sent, [])
+        self.assertIn("d1", conn._failed_before_read)
+
+    def test_a_tp1_stage_frees_its_source_after_every_consumer_rank(self):
+        """One TP1 stage serves all 8 ranks of a TP8 consumer from the same
+        source blocks; they go with the last push, and each rank hears back on
+        its own port."""
+        conn = self.make(producer=True)
+        conn.tp_rank, conn.tp_size = 0, 1
+        conn._write_target_ready = lambda request: True
+        conn._write_blocks = lambda request, engine_id: [FakeStatus("ok")]
+        for rank in range(7):
+            conn._write_requests.put(self.push_request(decode_tp_rank=rank))
+        conn._service_write_requests()
+        self.assertEqual(conn.done_sending, set())
+        self.assertEqual(
+            sorted(port for _, _, port in conn.sent), [7400 + r for r in range(7)]
+        )
+        conn._write_requests.put(self.push_request(decode_tp_rank=7))
+        conn._service_write_requests()
+        self.assertEqual(conn.done_sending, {9})
+        self.assertEqual(conn._pushes_done, {})
+        self.assertEqual(len(conn._write_ids), 8)
+
+    def test_a_consumer_at_eight_times_the_tp_takes_its_share_of_every_run(self):
+        """Rank 5 of 8 takes the sixth eighth of each run of a slot: six conv
+        runs of 8 bytes and one SSM run of 128."""
+        conn = self.make(producer=True)
+        conn.tp_rank, conn.tp_size = 0, 1
+        self.make_stateful(conn, conv=48, ssm=128)
+        conn._state_tp_split = {"kda.k": (8,) * 6, "kda.v": (128,)}
+        writes = conn._state_writes(
+            self.push_request(decode_tp_rank=5, src_slot_index=2, dst_slot_index=3),
+            "engine",
+        )
+        conv, ssm = writes
+        self.assertEqual(conv[0], "S-k")
+        self.assertEqual(conv[1], [1] * 6)
+        self.assertEqual(conv[2], [2 * 48 + run * 8 + 5 for run in range(6)])
+        self.assertEqual(conv[3], [3 * 6 + run for run in range(6)])
+        self.assertEqual(ssm[1:], ([16], [2 * 128 + 5 * 16], [3 * 16]))
+
+    def test_a_pp_stage_writes_its_regions_into_the_consumers_layers(self):
+        import json
+        import types
+
+        conn = self.make(producer=True)
+        conn._page_desc = b"ours"
+        region = self.connector_module._Region
+        peers = [
+            region(f"page.{i}.mla", "page", 0, 128, 8, False, 128) for i in range(4)
+        ]
+        conn._page_regions = [peers[1], peers[3]]
+        conn._page_consumer_indices = [1, 3]
+        conn.remote_moriio_metadata = {
+            "engine": types.SimpleNamespace(
+                page_desc=b"theirs",
+                region_layout=json.dumps([r.layout() for r in peers]),
+                page_offsets=[0, 50, 90, 130],
+            )
+        }
+        conn.moriio_wrapper.build_session = lambda ours, theirs: "S"
+        conn.moriio_wrapper.get_unpack_memory_metadata = lambda desc: desc
+        with mock.patch.object(
+            self.connector_module, "desc_fabric_info", lambda desc: (True, 1)
+        ):
+            session, regions, offsets = conn._get_or_build_page_session("engine")
+        self.assertEqual(session, "S")
+        self.assertEqual([r.name for r in regions], ["page.1.mla", "page.3.mla"])
+        self.assertEqual(offsets, [50, 130])
 
     def test_a_failed_push_is_reported_only_once_no_write_is_in_flight(self):
         conn = self.make(producer=True)
@@ -1222,8 +1971,8 @@ class WritePathTest(unittest.TestCase):
         self.assertEqual(
             reports,
             [
-                {"decode_req_id": "d1", "ok": True},
-                {"decode_req_id": "d3", "ok": False},
+                {"decode_req_id": "d1", "ok": True, "pp_rank": 0},
+                {"decode_req_id": "d3", "ok": False, "pp_rank": 0},
             ],
         )
 
@@ -1351,13 +2100,19 @@ class WritePathTest(unittest.TestCase):
         with self.assertRaises(NotImplementedError):
             self.register(conn, self.hybrid_caches())
 
-    def test_replayssm_buffers_are_refused(self):
+    def test_replayssm_records_require_the_shared_cursor(self):
         conn = self.make(producer=True)
         state = self.hybrid_caches()["layer_0"]
-        state.replay_buf_k = self.torch.zeros(1)
-        with self.assertRaises(NotImplementedError):
-            conn._register_state("layer_0", state)
-        self.assertEqual(conn._state_tensors, {})
+        slots = state.k_cache.shape[0]
+        state.replay_buf_k = self.torch.zeros((slots, 1))
+        conn._register_state("layer_0", state)
+        with self.assertRaisesRegex(ValueError, "without the record cursor"):
+            conn._check_replay_cursor()
+        state.replay_write_pos = self.torch.zeros(slots, dtype=self.torch.int32)
+        conn._register_state("layer_0", state)
+        conn._check_replay_cursor()
+        self.assertIn("layer_0.replay_k", conn._state_tensors)
+        self.assertIn(self.connector_module.REPLAY_CURSOR, conn._state_tensors)
 
     def test_a_state_slot_that_is_not_one_run_is_refused(self):
         conn = self.make(producer=True)
@@ -1494,7 +2249,10 @@ class WritePathTest(unittest.TestCase):
         sessions = conn._get_or_build_state_sessions("engine")
         self.assertEqual(
             sessions,
-            [((b"k-ours", b"k-theirs"), 24), ((b"v-ours", b"v-theirs"), 128)],
+            [
+                ("kda.k", (b"k-ours", b"k-theirs"), 24),
+                ("kda.v", (b"v-ours", b"v-theirs"), 128),
+            ],
         )
         # Built once per consumer.
         conn.moriio_wrapper.build_session = None
@@ -1542,6 +2300,9 @@ class SchedulerSlotTest(unittest.TestCase):
         sched.base_handshake_port = 7300
         sched.tp_size = 8
         sched.dp_rank = 0
+        sched.dcp_size = 1
+        sched.pp_size = 1
+        sched.pp_stage_hosts = []
         sched._reqs_need_recv = {}
         sched._awaiting_send = set()
         sched.request_id_to_transfer_id = {}
@@ -1733,7 +2494,18 @@ class RegionPlanTest(unittest.TestCase):
 
         import numpy
 
-        from atom.kv_transfer.disaggregation.types import KVTransferRegion
+        types_path = ROOT / "atom/kv_transfer/disaggregation/types.py"
+        types_tree = ast.parse(types_path.read_text())
+        region = next(
+            n
+            for n in types_tree.body
+            if isinstance(n, ast.ClassDef) and n.name == "KVTransferRegion"
+        )
+        region_scope = {"dataclass": dataclasses.dataclass}
+        exec(  # noqa: S102
+            compile(ast.Module([region], []), str(types_path), "exec"), region_scope
+        )
+        KVTransferRegion = region_scope["KVTransferRegion"]
 
         tree = ast.parse(CONNECTOR.read_text())
         classes = {n.name: n for n in tree.body if isinstance(n, ast.ClassDef)}

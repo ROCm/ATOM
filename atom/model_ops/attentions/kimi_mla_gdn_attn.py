@@ -169,8 +169,11 @@ class _KimiMLAGDNCommon(PageUnitGeometryMixin, GDNStateMixin):
         config = self.model_runner.config
         model_type = config.hf_config.model_type
 
-        # Mooncake moves the slot regions published below; MoRIIO registers the
-        # same pools itself, from the `per_request_state` tensors in kv_caches.
+        # Mooncake moves the slot regions published below. MoRIIO registers the
+        # same pools itself, from the `per_request_state` tensors in kv_caches,
+        # and reads the rest: where a PP stage's MLA rows sit in a whole-model
+        # peer (`block_region_consumer_indices`) and how each slot region splits
+        # over a peer at a larger TP (`slot_region_tp_segments`).
         if connector not in ("mooncake", "moriio"):
             raise NotImplementedError(
                 f"{model_type} disaggregated serving requires the mooncake or "
@@ -179,19 +182,6 @@ class _KimiMLAGDNCommon(PageUnitGeometryMixin, GDNStateMixin):
                 "other connector would move the full-attention layers and "
                 "silently drop the state of the KDA layers."
             )
-
-        if connector == "moriio":
-            # MoRIIO reads none of the placement the Mooncake path below
-            # publishes for a PP stage's MLA rows and KDA slots.
-            if config.pipeline_parallel_size > 1:
-                raise NotImplementedError(
-                    f"{model_type} disaggregated serving over moriio does not "
-                    "support pipeline parallelism (pipeline_parallel_size="
-                    f"{config.pipeline_parallel_size}). Use the mooncake "
-                    "connector, or run the P and D instances with PP=1."
-                )
-            tensors.slot_regions, tensors.num_slots = self.state_slot_regions()
-            return tensors
 
         if config.pipeline_parallel_size > 1 and self.model_runner.has_mla_indexer:
             # A PP stage places its MLA rows and KDA slots by layer; a sparse
@@ -237,6 +227,14 @@ class _KimiMLAGDNCommon(PageUnitGeometryMixin, GDNStateMixin):
                 len(tensors.block_regions), len(tensors.slot_regions)
             )
             tensors.block_region_consumer_indices = mla
+            # A separate drafter pool is merged later by ModelRunner. Its first
+            # region follows the whole consumer's target pool, not this stage's
+            # local rows. Existing shared-pool draft rows already follow the
+            # full-attention layers and extend that span here.
+            tensors.block_region_consumer_count = max(
+                len(set(self.model_runner.full_attention_layers)),
+                max(mla, default=-1) + 1,
+            )
             tensors.slot_region_consumer_indices = slots
         return tensors
 
@@ -704,6 +702,9 @@ class _KimiMLAGDNCommon(PageUnitGeometryMixin, GDNStateMixin):
                 replay_buf_k=(runner.replayssm_buf_k[row] if self.replayssm else None),
                 replay_buf_u=(runner.replayssm_buf_u[row] if self.replayssm else None),
                 replay_buf_g=(runner.replayssm_buf_g[row] if self.replayssm else None),
+                replay_write_pos=(
+                    runner.replayssm_write_pos if self.replayssm else None
+                ),
                 replay_flush_arrivals=(
                     runner.replayssm_flush_arrivals[row] if self.replayssm else None
                 ),

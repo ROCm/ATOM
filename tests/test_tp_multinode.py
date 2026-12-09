@@ -134,6 +134,8 @@ def test_the_engine_serves_its_store_to_other_nodes_for_cross_node_tp(
         enable_dp_attention=False,
         tensor_parallel_size=8,
         is_multinode_tp=multinode_tp,
+        is_multinode_pp=False,
+        pp_size_local=1,
     )
     manager = CoreManager.__new__(CoreManager)
     manager.label = "test"
@@ -195,6 +197,7 @@ def test_a_rank_store_client_waits_as_long_as_tp_setup(
     monkeypatch.setattr(dist, "TCPStore", lambda *a, **k: clients.append((a, k)))
     config = SimpleNamespace(
         is_multinode_tp=spans_nodes,
+        is_multinode_pp=False,
         parallel_config=SimpleNamespace(
             data_parallel_master_ip="10.0.0.1", data_parallel_base_port=29600
         ),
@@ -210,14 +213,16 @@ def test_a_rank_store_client_waits_as_long_as_tp_setup(
 def test_a_tp_group_across_nodes_raises_the_group_timeout(monkeypatch, spans_nodes):
     from torch.distributed import distributed_c10d
 
-    from atom.utils.distributed.utils import raise_timeout_if_tp_spans_nodes
+    from atom.utils.distributed.utils import raise_timeout_if_model_spans_nodes
 
     monkeypatch.setenv("ATOM_MULTINODE_PG_TIMEOUT_S", "3600")
     monkeypatch.setattr(distributed_c10d, "default_pg_timeout", timedelta(minutes=30))
     monkeypatch.setattr(
         distributed_c10d, "default_pg_nccl_timeout", timedelta(minutes=10)
     )
-    raise_timeout_if_tp_spans_nodes(SimpleNamespace(is_multinode_tp=spans_nodes))
+    raise_timeout_if_model_spans_nodes(
+        SimpleNamespace(is_multinode_tp=spans_nodes, is_multinode_pp=False)
+    )
     # What the default group and aiter's groups, created without one, get.
     gloo = distributed_c10d._get_default_timeout(dist.Backend.GLOO)
     nccl = distributed_c10d._get_default_timeout(dist.Backend.NCCL)
@@ -338,6 +343,7 @@ def engine_store():
 
 def _remote_ranks(config, monkeypatch, ps1="1"):
     monkeypatch.setenv("AITER_MLA_DECODE_PS1_FLYDSL", ps1)
+    monkeypatch.delenv("ATOM_PD_PRODUCER_DEFER_OUTPUT", raising=False)
     return tp_multinode.RemoteRanks(
         config,
         {"proc_num": 8, "local_proc_num": 4, "args": (None,), "handle": None},
@@ -345,15 +351,16 @@ def _remote_ranks(config, monkeypatch, ps1="1"):
 
 
 @pytest.mark.parametrize(
-    "start, ps1, claimed, error",
+    "start, ps1, defer, claimed, error",
     [
-        (4, "0", False, "AITER_MLA_DECODE_PS1_FLYDSL must match"),
-        (2, "1", False, "not remote ranks"),
-        (4, "1", True, "TP rank 4 already runs on another node"),
+        (4, "0", None, False, "AITER_MLA_DECODE_PS1_FLYDSL must match"),
+        (4, "1", "0", False, "ATOM_PD_PRODUCER_DEFER_OUTPUT must match"),
+        (2, "1", None, False, "not remote ranks"),
+        (4, "1", None, True, "TP rank 4 already runs on another node"),
     ],
 )
 def test_a_worker_node_refuses_a_slice_or_env_the_engine_does_not_expect(
-    monkeypatch, engine_store, start, ps1, claimed, error
+    monkeypatch, engine_store, start, ps1, defer, claimed, error
 ):
     from aiter_stub import stubbed_aiter
 
@@ -365,6 +372,8 @@ def test_a_worker_node_refuses_a_slice_or_env_the_engine_does_not_expect(
         claims = tp_multinode._store("127.0.0.1", pc.data_parallel_base_port, 5)
         claims.add(tp_multinode._engine_key(remote.engine_id, "rank/4"), 1)
     monkeypatch.setenv("AITER_MLA_DECODE_PS1_FLYDSL", ps1)
+    if defer is not None:
+        monkeypatch.setenv("ATOM_PD_PRODUCER_DEFER_OUTPUT", defer)
     monkeypatch.setattr(atom.config, "get_hf_config", lambda *a, **k: None)
     args = EngineArgs(
         tensor_parallel_size=8,
@@ -516,6 +525,7 @@ def test_a_worker_nodes_ranks_use_its_own_gpus_from_zero(start, rank, device):
             data_parallel_rank_local=0, pipeline_parallel_rank=0
         ),
         pipeline_parallel_size=1,
+        pp_size_local=1,
         tp_world_size=8,
         pcp_group_size=1,
         tp_rank_start=start,
