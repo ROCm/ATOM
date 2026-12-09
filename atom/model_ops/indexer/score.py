@@ -247,6 +247,7 @@ def _score_paged(
                 scores.stride(1),
                 k=topk,
                 stable=stable,
+                max_row_len=rows.width,
             )
         elif band_topk is None or not band_topk(
             scores, span, out[span], offsets, rows.row_ends[span]
