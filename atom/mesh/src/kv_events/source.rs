@@ -64,17 +64,23 @@ fn always() -> bool {
 }
 
 impl KvEventSource {
-    /// The share group of the rank: its node, UMBP server and group. A rank that does not
-    /// copy in what its group shares (`fetch` off) is in one too: its pool still publishes
-    /// its blocks, and the other ranks of the group copy from it.
+    /// The share group of the rank: its node, UMBP server and group, or with the `fabric`
+    /// transport its group alone, which spans the trays whose servers peer. A rank that
+    /// does not copy in what its group shares (`fetch` off) is in one too: its pool still
+    /// publishes its blocks, and the other ranks of the group copy from it.
     pub(crate) fn share_group(&self) -> Option<String> {
         let pool = self.kv_pool.as_ref()?;
-        let shares = pool.backend == "umbp_pool" && !pool.group.is_empty();
+        if pool.backend != "umbp_pool" || pool.group.is_empty() {
+            return None;
+        }
+        if pool.transport == "fabric" {
+            return Some(format!("fabric|{}", pool.group));
+        }
         // A rank publishes on its own node, an IPC endpoint on the router's.
         let node = (self.endpoint.strip_prefix("tcp://"))
             .and_then(|bound| bound.rsplit_once(':'))
             .map_or("", |(host, _)| host);
-        shares.then(|| format!("{node}|{}|{}", pool.address, pool.group))
+        Some(format!("{node}|{}|{}", pool.address, pool.group))
     }
 
     /// Whether the rank keeps some of its blocks private. Its events do not say which of
@@ -244,6 +250,7 @@ mod tests {
         };
         let group =
             |endpoint: &str, worker: &str, pool| source(endpoint, worker, pool).share_group();
+        let group_of = |worker: &str, pool| group("tcp://*:5557", worker, pool);
         let pool = json!({"backend": "umbp_pool", "address": "unix:///tmp/umbp-l1/server.sock",
             "group": "atom-5f0e3c9a2b7d41e6"});
         let here = group("tcp://*:5557", "http://10.1.2.3:8000", pool.clone());
@@ -271,6 +278,22 @@ mod tests {
         for (field, value) in [("backend", json!("lmcache")), ("group", json!(""))] {
             assert_eq!(altered(field, value), None, "{field}");
         }
+        // A FABRIC group spans the trays whose servers peer: one group on whichever node
+        // and at whichever address, and another than an `ipc` pool's of the same name.
+        let tray = |worker: &str, address: &str, group: &str| {
+            let pool = json!({"backend": "umbp_pool", "address": address, "group": group,
+                "transport": "fabric"});
+            group_of(worker, pool)
+        };
+        let group_a = tray("http://10.0.0.10:8000", "10.0.0.10:29620", "v41:atom-5f0e");
+        assert_eq!(group_a.as_deref(), Some("fabric|v41:atom-5f0e"));
+        let group_b = tray("http://10.0.0.11:8000", "10.0.0.11:29620", "v41:atom-5f0e");
+        assert_eq!(group_b, group_a);
+        let other = tray("http://10.0.0.11:8000", "10.0.0.11:29620", "v42:atom-5f0e");
+        assert_ne!(other, group_a);
+        let local = json!({"backend": "umbp_pool", "address": "10.0.0.10:29620",
+            "group": "v41:atom-5f0e"});
+        assert_ne!(group_of("http://10.0.0.10:8000", local), group_a);
         let part = |ratio| {
             let pool = json!({"backend": "umbp_pool", "group": "g", "share_ratio": ratio});
             source("tcp://*:5557", "http://10.1.2.3:8000", pool).shares_part()

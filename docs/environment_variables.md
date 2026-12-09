@@ -657,7 +657,9 @@ The report carries no identity of the UMBP server itself, so a router takes one
 server a node and `address`: engines on one node that reach different servers
 at the same `address` (separate containers on the host network, each with its
 own server at the same socket path) must set different `group`s, or the router
-reads them as one share group.
+reads them as one share group. With `fabric` it takes the ranks that report one
+`group` as one share group, on whichever trays: fabrics that do not peer must
+use different `group`s.
 
 | Variable | Type | Default | Description |
 |----------|------|---------|-------------|

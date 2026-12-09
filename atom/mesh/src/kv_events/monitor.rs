@@ -1166,6 +1166,7 @@ mod tests {
                 backend: "umbp_pool".into(),
                 address: address.into(),
                 group: "atom-5f0e3c9a2b7d41e6".into(),
+                transport: "ipc".into(),
                 share_ratio: 1.0,
                 fetch: true,
             })
@@ -1251,6 +1252,7 @@ mod tests {
                 backend: "umbp_pool".into(),
                 address: "unix:///a".into(),
                 group: "atom-5f0e3c9a2b7d41e6".into(),
+                transport: "ipc".into(),
                 share_ratio,
                 fetch,
             })
