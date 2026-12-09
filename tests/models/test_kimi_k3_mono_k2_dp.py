@@ -143,11 +143,13 @@ def test_steps_served():
     assert not layer.serves(torch.zeros(160, k2_dp.LATENT, dtype=torch.bfloat16))
     normed = torch.zeros(160, k2_dp.LATENT, dtype=torch.bfloat16)
     assert layer.serves_up(normed)
-    assert not layer.serves_up(normed[:100])  # production's M = 128 kernel wins
+    assert layer.serves_up(normed[:100])  # one 112-row group
+    assert not layer.serves_up(normed[:120])  # production's M = 128 kernel wins
     assert not layer.serves_up((normed, normed[:, :1]))  # a quant-folding norm's pair
     assert not layer.serves_up(rows)
     assert layer.serves_up_rows(160) and layer.serves_up_rows(64)
-    assert not layer.serves_up_rows(0) and not layer.serves_up_rows(100)
+    assert not layer.serves_up_rows(0) and not layer.serves_up_rows(120)
+    assert layer.serves_up_rows(100)
     assert not layer.serves_up_rows(1)
     assert not layer.serves_up_rows(161)
 
@@ -163,8 +165,11 @@ def test_width_policy():
     assert plan(1) == plan(32) == (64, None)
     assert plan(33) == plan(64) == (64, 64)
     assert plan(65) == plan(80) == (80, 80)
-    assert plan(81) == plan(128) == (64, None)
-    # c192's widths: two 80-row groups
+    # c192 at k=4: one 96- or 112-row group reads the weights once
+    assert plan(81) == plan(96) == (96, 96)
+    assert plan(97) == plan(112) == (112, 112)
+    assert plan(113) == plan(128) == (64, None)
+    # two 80-row groups
     assert plan(129) == plan(144) == plan(160) == (80, 80)
     assert plan(161) == plan(512) == (None, None)
     # a forced build serves every step the buffers take
