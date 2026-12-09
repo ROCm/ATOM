@@ -407,7 +407,12 @@ def test_megamoe_is_handed_the_shared_output(monkeypatch):
     )
     kernel = mv2.MoriV2ModularKernel(prepare_finalize)
     shared, ready = torch.ones(TOKENS, 8), object()
-    for kwargs in ({}, {"shared_add": shared, "shared_ready": ready}):
+    local = object()
+    for kwargs in (
+        {},
+        {"shared_add": shared, "shared_ready": ready},
+        {"shared_experts": local},
+    ):
         kernel.forward(
             torch.zeros(TOKENS, 8),
             torch.zeros(EPR, 8, 8),
@@ -416,9 +421,11 @@ def test_megamoe_is_handed_the_shared_output(monkeypatch):
             torch.zeros(TOKENS, TOPK, dtype=torch.int32),
             **kwargs,
         )
-    # Always passed: MegaMoE adds it in its combine and waits on the event.
+    # The legacy pair and the local SharedExperts object are exclusive.
     assert calls[0]["shared_add"] is None and calls[0]["shared_ready"] is None
     assert calls[1]["shared_add"] is shared and calls[1]["shared_ready"] is ready
+    assert calls[2]["shared_experts"] is local
+    assert "shared_add" not in calls[2] and "shared_ready" not in calls[2]
     assert waited == []
 
 

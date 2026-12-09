@@ -830,9 +830,6 @@ class MoriV2ModularKernel(mk.FusedMoEModularKernel):
             if shared_experts is None
             else {"shared_experts": shared_experts}
         )
-        a2_scale = kwargs.get("a2_scale")
-        if a2_scale is not None:
-            shared_kwargs["a2_scale"] = a2_scale
         return mega(
             hidden_states.contiguous(),
             topk_weights.to(torch.float32).contiguous(),
@@ -844,6 +841,7 @@ class MoriV2ModularKernel(mk.FusedMoEModularKernel):
             bias1=kwargs.get("bias1"),
             bias2=kwargs.get("bias2"),
             a1_scale=kwargs.get("a1_scale"),
+            a2_scale=kwargs.get("a2_scale"),
             recv_token_bound=self._recv_bound(
                 self.prepare_finalize.num_dispatchers() * mega.max_tokens_per_rank,
             ),

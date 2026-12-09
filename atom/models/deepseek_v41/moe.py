@@ -111,6 +111,7 @@ class MoE(V4MoE):
             envs.ATOM_MORI_V2_MXFP8_SHARED
             and envs.ATOM_MORI_V2
             and envs.ATOM_MEGA_STAGE2_FUSED
+            and self.experts.moe_parallel_config.use_mori_kernels
             and layer_id < args.n_layers
             and args.swiglu_limit > 0
             and self._has_local_shared_layout()
@@ -146,6 +147,8 @@ class MoE(V4MoE):
                 linear.native_a8_group_rows == 32
                 and not linear.runs_bf16
                 and linear.weight.dtype == torch.float8_e4m3fn
+                and linear.weight_scale is not None
+                and linear.weight_scale.dtype in (torch.uint8, torch.float8_e8m0fnu)
                 and linear.weight_scale.shape[0] * 32 == linear.weight.shape[0]
                 and linear.weight_scale.shape[1] * 32 == linear.weight.shape[1]
                 for linear in (gate, down)
