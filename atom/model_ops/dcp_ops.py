@@ -1713,9 +1713,10 @@ def _count_owned_dcp_prefill_kernel(
     # owns nothing. `valid_req` must gate the SAME way in pass 2 below, or the
     # counts this pass writes stop describing what that pass writes.
     req_id = tl.load(batch_id_per_q_token + token_id)
-    valid_req = req_id >= 0
     col_id = tl.arange(0, ROW_BLOCK)
     col_valid = col_id < NUM_TOPK_TOKENS
+    # Block-shaped, so it combines with the column mask under the interpreter.
+    valid_req = (tl.zeros_like(col_id) + req_id) >= 0
     indice = tl.load(
         topk_indices + token_id * ti_stride0 + col_id * ti_stride1,
         mask=col_valid,
@@ -1757,7 +1758,6 @@ def _compact_filter_dcp_prefill_kernel(
     token_id = tl.program_id(0)
     # Pad-token guard, in lockstep with pass 1 (see the note there).
     req_id = tl.load(batch_id_per_q_token + token_id)
-    valid_req = req_id >= 0
     out_kv_start = tl.load(out_kv_indptr + token_id)
     # Full-width row; `indice >= 0` is the only validity guard. Must stay in
     # lockstep with pass 1 -- if the two disagree on which candidates are
@@ -1765,6 +1765,7 @@ def _compact_filter_dcp_prefill_kernel(
     # go out of sync and rows overwrite each other.
     col_id = tl.arange(0, ROW_BLOCK)
     col_valid = col_id < NUM_TOPK_TOKENS
+    valid_req = (tl.zeros_like(col_id) + req_id) >= 0
     indice = tl.load(
         topk_indices + token_id * ti_stride0 + col_id * ti_stride1,
         mask=col_valid,
