@@ -438,14 +438,6 @@ def test_work_plan_preserves_transport_granularity(
         for n in builder.body
         if isinstance(n, ast.FunctionDef) and n.name == "_sparse_prefill_work_plan"
     )
-    aiter_plan, host_indptr, q_plan = (
-        next(n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name == name)
-        for name in (
-            "_aiter_sparse_prefill_plan",
-            "_host_sparse_kv_indptr",
-            "_sparse_prefill_q_plan",
-        )
-    )
     counts, plans = [], []
 
     def power(value):
@@ -484,17 +476,12 @@ def test_work_plan_preserves_transport_granularity(
     }
     exec(  # noqa: S102 - execute the production initializer field and plan builder
         compile(
-            ast.Module(
-                body=init_granularity + [aiter_plan, host_indptr, q_plan, plan],
-                type_ignores=[],
-            ),
+            ast.Module(body=init_granularity + [plan], type_ignores=[]),
             str(path),
             "exec",
         ),
         ns,
     )
-    # No host sparse_kv_indptr in forward_vars: the "q" plan keeps aiter's
-    # planner (test_sparse_mla_row_plan covers the whole-row plan).
     initialized = list(counts)
     metadata = SimpleNamespace(sparse_cu_seqlens_q=None, sparse_kv_indptr=None)
     for _ in range(2):

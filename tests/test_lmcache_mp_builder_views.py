@@ -237,11 +237,6 @@ def mla_builder_cls():
             SparsePrefillHeadGroups=noop,
             sparse_prefill_kv_granularity=noop,
         ),
-        "atom.model_ops.sparse_mla_work_plan": _module(
-            "atom.model_ops.sparse_mla_work_plan",
-            plan_whole_rows=noop,
-            whole_row_plan_rows_per_cu=noop,
-        ),
         "atom.model_ops.attentions.selection_pack": _module(
             "atom.model_ops.attentions.selection_pack", pack_row_selections=noop
         ),
