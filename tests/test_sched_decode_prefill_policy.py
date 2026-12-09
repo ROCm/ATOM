@@ -214,9 +214,12 @@ def test_negative_caps_are_rejected_at_startup():
             _sched(**{name: "x"})
 
 
-def test_decode_cap_is_floored_at_one_full_decode_batch():
-    # (spec_k + 1) * max_num_seqs = 4 here: a smaller cap would starve decode.
-    assert _sched(ATOM_SCHED_DECODE_PREFILL_CAP=1)._decode_prefill_cap == 4
+def test_decode_cap_is_not_raised_to_a_decode_batch():
+    # The cap lowers only `PrefillLimits.tokens`; the decode batch keeps
+    # `max_num_batched_tokens`, so a cap below (k+1) * max_num_seqs stands.
+    sched = _sched(ATOM_SCHED_DECODE_PREFILL_CAP=1)
+    assert sched._decode_prefill_cap == 1
+    assert sched.max_num_batched_tokens == 512
 
 
 def test_atomic_prompt_above_the_cap_is_admitted(seq_factory):
@@ -311,16 +314,10 @@ def _budget_seen(sched):
     capped = sched._capped_prefill_limits
 
     def spy():
-        limits = capped()
-        seen.append(limits.tokens)
-        return limits
+        seen.append(capped().tokens)
+        raise _StopTick
 
-    with (
-        mock.patch.object(sched, "_capped_prefill_limits", side_effect=spy),
-        mock.patch.object(
-            sched, "_prioritize_ready_remote_kv_requests", side_effect=_StopTick
-        ),
-    ):
+    with mock.patch.object(sched, "_capped_prefill_limits", side_effect=spy):
         try:
             sched.schedule()
         except _StopTick:

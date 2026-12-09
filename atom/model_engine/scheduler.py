@@ -2078,14 +2078,13 @@ class Scheduler:
 
     def _init_prefill_policies(self, config) -> None:
         """The opt-in prefill caps and holds (`ATOM_SCHED_*`), all off by
-        default. After `mtp_k`, which sizes the decode cap's floor."""
+        default."""
         # Prefill token budget of a step taken while decodes are running: every
         # running decode stalls for the whole prefill step, so a smaller cap
-        # bounds each stall. 0 keeps `max_num_batched_tokens`. Never below one
-        # full decode batch, which the same budget sizes.
+        # bounds each stall. 0 keeps `max_num_batched_tokens`. It lowers only
+        # the prefill limits (`PrefillLimits.tokens`), so the decode batch,
+        # which `max_num_batched_tokens` sizes, needs no floor here.
         cap = envs.ATOM_SCHED_DECODE_PREFILL_CAP
-        if cap > 0:
-            cap = max(cap, (self.mtp_k + 1) * self.max_num_seqs)
         idle_cap = envs.ATOM_SCHED_IDLE_PREFILL_CAP
         if (cap > 0 or idle_cap > 0) and not config.enable_chunked_prefill:
             # A prompt longer than the capped budget could never be admitted
@@ -2928,7 +2927,7 @@ class Scheduler:
                 or self.finished_recving_kv_req_ids
                 or self.failed_recving_kv_req_ids
             )
-            else self._capped_prefill_limits()
+            else self._unreserved_prefill_limits
         )
         if self.enable_mixed_prefill_decode:
             self.block_manager.reserved_decode_blocks = limits.reserved_decode_blocks
@@ -2937,6 +2936,10 @@ class Scheduler:
         # Reclaim aborted heads even when decode protection vetoes Phase 2.
         while self.waiting and self.waiting[0].status == SequenceStatus.ABORTED:
             self._finish_rejected_waiting(self.waiting.popleft())
+        if not self.enable_mixed_prefill_decode:
+            # After the ready loads are resolved and aborted heads reclaimed,
+            # so the cap's floors see the queue Phase 2 walks.
+            limits = self._capped_prefill_limits()
         if self.enable_mixed_prefill_decode:
             limits = self._promote_mixed_remote_decodes(limits)
             self.block_manager.reserved_decode_blocks = limits.reserved_decode_blocks
