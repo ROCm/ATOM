@@ -6114,3 +6114,8 @@ class RapidServeModelRunner(ModelRunner):
         self._record_kv_cache_ready(batch)
         reset_forward_context()
         return sampled_cpu
+
+
+from atom.model_engine.diag_steplog import install as _dg_install  # noqa: E402
+
+_dg_install(ModelRunner)

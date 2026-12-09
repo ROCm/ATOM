@@ -2074,3 +2074,9 @@ class DecodeEngineCore(EngineCore):
             self._disagg_ctx.destroy(linger=0)
         except Exception:
             logger.debug("disagg context destroy failed", exc_info=True)
+
+
+# c2048-p-opt-1208 diagnostic engine phase log (inactive unless ATOM_DIAG_STEPLOG is set)
+from atom.model_engine.diag_englog import install_engine as _dge_install  # noqa: E402
+
+_dge_install(EngineCore, DPEngineCoreProc)
