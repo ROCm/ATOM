@@ -780,7 +780,11 @@ class MooncakeConnectorScheduler(KVConnectorSchedulerBase):
             transfer_id = params.get("transfer_id")
             if transfer_id is not None:
                 if tracepoints.ON:
-                    xfer_key = tracepoints.key(params.get("remote_host"), transfer_id)
+                    xfer_key = tracepoints.key(
+                        params.get("remote_host"),
+                        params.get("remote_handshake_port"),
+                        transfer_id,
+                    )
                     tracepoints.note(tracepoints.D_RECV, xfer_key, seq.id)
                 self.transfer_id_to_request_id[transfer_id] = seq.id
                 self.request_id_to_transfer_id[seq.id] = transfer_id
@@ -943,7 +947,7 @@ class MooncakeConnectorScheduler(KVConnectorSchedulerBase):
             "prefix_cache_hit_tokens": getattr(seq, "prefix_cache_hit_tokens", 0),
         }
         if tracepoints.ON and self.is_producer:
-            xfer_key = tracepoints.key(self.host_ip, seq.id)
+            xfer_key = tracepoints.key(self.host_ip, self.base_handshake_port, seq.id)
             tracepoints.note(tracepoints.PD_HANDOFF, seq.id, xfer_key)
         logger.debug(
             "[PD-STATE-SLOT] producer-finished transfer_id=%s final_src_slot=%d",
@@ -3008,9 +3012,9 @@ class MooncakeConnector(KVConnectorBase):
                     elif msg_type == MSG_WRITE_REQUEST:
                         request_data = msgpack.loads(parts[2])
                         if tracepoints.ON:
-                            tracepoints.note(
+                            self._write_note(
                                 tracepoints.PD_SUBMIT,
-                                self._xfer_key(request_data),
+                                request_data,
                                 len(request_data.get("dst_block_ids") or ()),
                             )
                         if not request_data.get("chunked_transfer"):
@@ -3142,9 +3146,9 @@ class MooncakeConnector(KVConnectorBase):
         self._send_transfer.posted = False
         notified = False
         if tracepoints.ON:
-            tracepoints.note(
+            self._write_note(
                 tracepoints.PD_EXEC,
-                self._xfer_key(request_data),
+                request_data,
                 len(request_data.get("dst_block_ids") or ()),
             )
         try:
@@ -3380,12 +3384,19 @@ class MooncakeConnector(KVConnectorBase):
         finally:
             self._send_transfer.posted = True
             if tracepoints.ON:
-                xfer_key = self._xfer_key(request_data)
-                tracepoints.note(tracepoints.PD_DONE, xfer_key, notified)
+                self._write_note(tracepoints.PD_DONE, request_data, notified)
 
     def _xfer_key(self, request_data: dict) -> int:
         """The tracepoint key of a write request's P->D transfer."""
-        return tracepoints.key(self.local_ip, request_data.get("transfer_id"))
+        return tracepoints.key(
+            self.local_ip, self.base_handshake_port, request_data.get("transfer_id")
+        )
+
+    def _write_note(self, kind: int, request_data: dict, value: int) -> None:
+        """A write request's note: its xfer key, consumer TP rank << 32 | value
+        (the consumer TP ranks writing one transfer each send their own)."""
+        rank = request_data.get("consumer_tp_rank") or 0
+        tracepoints.note(kind, self._xfer_key(request_data), rank << 32 | int(value))
 
     def _acquire_chunked_reader(
         self, state: ChunkedPrefill, request_data: dict

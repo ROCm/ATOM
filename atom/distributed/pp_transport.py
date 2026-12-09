@@ -118,10 +118,10 @@ class PPStageTransport:
             self._trace_seq += 1
             batch.trace_seq = self._trace_seq
         payload = pickle.dumps(batch)
+        if traced:  # before the first send, so no stage's receive precedes it
+            tracepoints.note(tracepoints.PP_BATCH, batch.trace_seq, len(batch.req_ids))
         for sock in self._meta_send:
             sock.send(payload, copy=False)
-        if traced:
-            tracepoints.note(tracepoints.PP_BATCH, batch.trace_seq, len(batch.req_ids))
 
     def recv_completion(self, timeout_ms: int | None = None) -> Any:
         """Head: block for the last stage's ``(req_ids, output)`` completion.
