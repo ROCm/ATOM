@@ -53,7 +53,6 @@ Checkpoint layout (``<draft>/dspark``, MXFP8 [1, 32] linears, BF16 rest):
 The draft ships no embedding or LM head; both are the target's.
 """
 
-import itertools
 import logging
 from typing import TYPE_CHECKING, ClassVar
 
@@ -83,12 +82,7 @@ from atom.model_ops.layernorm import (
     GemmaRMSNorm,
     fused_allreduce_gemma_rms_norm_mxfp8_served,
 )
-from atom.model_ops.linear import (
-    ColumnParallelLinear,
-    QKVParallelLinear,
-    ReplicatedLinear,
-    RowParallelLinear,
-)
+from atom.model_ops.linear import QKVParallelLinear, RowParallelLinear
 from atom.model_ops.minimax_m3.sparse_attn import (
     ASM_PAGE_SIZE,
     PAGES_PER_SPARSE_BLOCK,
@@ -96,7 +90,9 @@ from atom.model_ops.minimax_m3.sparse_attn import (
     to_page16_shuffle,
 )
 from atom.model_ops.triton_fused_qkv_norm_rope_cache import (
+    multi_layer_kv_write,
     triton_fused_norm_rope_cache,
+    triton_multi_layer_kv_norm_rope_cache,
 )
 from atom.models.dspark_draft import (
     AllocationCap,
@@ -332,236 +328,6 @@ def _block_embed_kernel(
         other=0.0,
     )
     tl.store(out_ptr + r.to(tl.int64) * D + cols, emb, mask=cols < D)
-
-
-@triton.jit
-def _ctx_rope_cache_kernel(
-    kv_ptr,  # [N, L * 2 * H * D]: per layer, its K heads then its V heads
-    kv_stride_row,
-    kw_ptr,  # [L, D] each layer's k_norm weight
-    cos_ptr,
-    sin_ptr,
-    cs_stride_pos,
-    pos_ptr,
-    slot_ptr,
-    k_cache_ptr,  # layer 0's page-16 SHUFFLE views; layer l is `l * *_layer` elements on
-    v_cache_ptr,
-    k_scale_ptr,
-    v_scale_ptr,
-    k_layer,
-    v_layer,
-    ks_layer,
-    vs_layer,
-    kc_sb,
-    kc_sh,
-    kc_sdx,
-    kc_sslot,
-    kc_sx,
-    vc_sb,
-    vc_sh,
-    vc_ssc,
-    vc_sd,
-    vc_sx,
-    ks_sb,
-    ks_sh,
-    vs_sb,
-    vs_sh,
-    H: tl.constexpr,
-    eps: tl.constexpr,
-    BLOCK_SIZE: tl.constexpr,
-    X_SIZE: tl.constexpr,
-    BLOCK_D: tl.constexpr,
-    ROTARY_DIM: tl.constexpr,
-    ROTARY_DIM_HALF: tl.constexpr,
-    IS_FP8: tl.constexpr,
-    FP8_AMAX: tl.constexpr,
-):
-    """`_fused_qkv_norm_rope_cache_kernel`'s K/V path (no query heads, no
-    M-RoPE) for every context layer in one launch, the same arithmetic in the
-    same order; the k_out it would also write is dropped."""
-    token_id = tl.program_id(0) // H
-    kv_h = tl.program_id(0) % H
-    layer = tl.program_id(1)
-    d_offs = tl.arange(0, BLOCK_D)
-    kw_row = kw_ptr + layer * BLOCK_D
-
-    k_in = (
-        kv_ptr
-        + token_id.to(tl.int64) * kv_stride_row
-        + (2 * layer * H + kv_h) * BLOCK_D
-    )
-    k = tl.load(k_in + d_offs).to(tl.float32)
-    k_variance = tl.sum(k * k, axis=0) / BLOCK_D
-    k_normed = k * tl.math.rsqrt(k_variance + eps)
-    kw = tl.load(kw_row + d_offs).to(tl.float32)
-    k_normed = k_normed * (1.0 + kw)
-
-    rot_mask = d_offs < ROTARY_DIM
-    first_half_mask = d_offs < ROTARY_DIM_HALF
-    d_cos_idx = tl.where(
-        first_half_mask,
-        d_offs,
-        tl.where(d_offs < ROTARY_DIM, d_offs - ROTARY_DIM_HALF, tl.zeros_like(d_offs)),
-    )
-    pos = tl.load(pos_ptr + token_id)
-    cos_base = pos * cs_stride_pos
-    cos_vals = tl.load(cos_ptr + cos_base + d_cos_idx, mask=rot_mask, other=1.0).to(
-        tl.float32
-    )
-    sin_vals = tl.load(sin_ptr + cos_base + d_cos_idx, mask=rot_mask, other=0.0).to(
-        tl.float32
-    )
-    gather_idx = tl.where(
-        first_half_mask,
-        d_offs + ROTARY_DIM_HALF,
-        tl.where(d_offs < ROTARY_DIM, d_offs - ROTARY_DIM_HALF, d_offs),
-    )
-    k_gathered_raw = tl.load(k_in + gather_idx).to(tl.float32)
-    kw_gathered = tl.load(kw_row + gather_idx).to(tl.float32)
-    k_gathered_normed = (
-        k_gathered_raw * tl.math.rsqrt(k_variance + eps) * (1.0 + kw_gathered)
-    )
-    k_rot = tl.where(first_half_mask, -k_gathered_normed, k_gathered_normed)
-    k_rot = tl.where(rot_mask, k_rot, 0.0)
-    k_roped = k_normed * cos_vals + k_rot * sin_vals
-
-    v_in = (
-        kv_ptr
-        + token_id.to(tl.int64) * kv_stride_row
-        + ((2 * layer + 1) * H + kv_h) * BLOCK_D
-    )
-    v = tl.load(v_in + d_offs)
-
-    slot = tl.load(slot_ptr + token_id).to(tl.int64)
-    if slot >= 0:
-        block_idx = slot // BLOCK_SIZE
-        slot_in_block = slot % BLOCK_SIZE
-        lyr = layer.to(tl.int64)
-        if IS_FP8:
-            k_abs_max = tl.max(tl.abs(k_roped), axis=0)
-            k_scale = k_abs_max / FP8_AMAX
-            k_scale = tl.where(k_scale == 0.0, 1.0, k_scale)
-            k_quant = (k_roped / k_scale).to(k_cache_ptr.dtype.element_ty)
-            tl.store(
-                k_scale_ptr
-                + lyr * ks_layer
-                + block_idx * ks_sb
-                + kv_h * ks_sh
-                + slot_in_block,
-                k_scale,
-            )
-        else:
-            k_quant = k_roped.to(k_cache_ptr.dtype.element_ty)
-        k_quant_2d = tl.reshape(k_quant, (BLOCK_D // X_SIZE, X_SIZE))
-        dx_offs = tl.arange(0, BLOCK_D // X_SIZE).to(tl.int64)
-        x_offs = tl.arange(0, X_SIZE).to(tl.int64)
-        tl.store(
-            k_cache_ptr
-            + lyr * k_layer
-            + block_idx * kc_sb
-            + kv_h * kc_sh
-            + dx_offs[:, None] * kc_sdx
-            + slot_in_block * kc_sslot
-            + x_offs[None, :] * kc_sx,
-            k_quant_2d,
-        )
-        if IS_FP8:
-            v_f32 = v.to(tl.float32)
-            v_abs_max = tl.max(tl.abs(v_f32), axis=0)
-            v_scale = v_abs_max / FP8_AMAX
-            v_scale = tl.where(v_scale == 0.0, 1.0, v_scale)
-            v_quant = (v_f32 / v_scale).to(v_cache_ptr.dtype.element_ty)
-            tl.store(
-                v_scale_ptr
-                + lyr * vs_layer
-                + block_idx * vs_sb
-                + kv_h * vs_sh
-                + slot_in_block,
-                v_scale,
-            )
-        else:
-            v_quant = v.to(v_cache_ptr.dtype.element_ty)
-        slot_chunk = slot_in_block // X_SIZE
-        x_off = slot_in_block % X_SIZE
-        tl.store(
-            v_cache_ptr
-            + lyr * v_layer
-            + block_idx * vc_sb
-            + kv_h * vc_sh
-            + slot_chunk * vc_ssc
-            + d_offs.to(tl.int64) * vc_sd
-            + x_off * vc_sx,
-            v_quant,
-        )
-
-
-def _uniform_layer_step(tensors):
-    """The element distance between consecutive tensors of one dtype and one
-    stride set, if it is the same for all of them (and they are all set);
-    else None."""
-    if any(t is None for t in tensors):
-        return None
-    t0 = tensors[0]
-    if any(t.dtype != t0.dtype or t.stride() != t0.stride() for t in tensors):
-        return None
-    if len(tensors) == 1:
-        return 0
-    size = t0.element_size()
-    deltas = {t.data_ptr() - p.data_ptr() for p, t in itertools.pairwise(tensors)}
-    if len(deltas) != 1:
-        return None
-    (delta,) = deltas
-    return delta // size if delta % size == 0 else None
-
-
-def ctx_rope_cache_write(
-    kv,
-    positions,
-    slot_mapping,
-    kw,
-    cos,
-    sin,
-    caches,
-    num_kv_heads,
-    rotary_dim,
-    eps,
-    kv_cache_dtype,
-) -> bool:
-    """Every context layer's K norm + RoPE and K/V cache write in one launch
-    (`_ctx_rope_cache_kernel`). ``kv``: ``[N, L * 2 * H * D]`` from the one
-    K/V GEMM; ``kw``: ``[L, D]`` the layers' k_norm weights; ``caches``: each
-    layer's ``(k, v, k_scale, v_scale)`` page-16 SHUFFLE views. False (nothing
-    launched) unless the layers' views sit at one uniform distance apart."""
-    k0, v0, ks0, vs0 = caches[0]
-    fp8 = kv_cache_dtype == "fp8"
-    steps = [
-        _uniform_layer_step([c[0] for c in caches]),
-        _uniform_layer_step([c[1] for c in caches]),
-    ]
-    if fp8:
-        steps += [
-            _uniform_layer_step([c[2] for c in caches]),
-            _uniform_layer_step([c[3] for c in caches]),
-        ]
-    else:
-        steps += [0, 0]
-    if None in steps:
-        return False
-    H, D = num_kv_heads, kw.shape[1]
-    ks0 = ks0 if fp8 else kv
-    vs0 = vs0 if fp8 else kv
-    _ctx_rope_cache_kernel[(kv.shape[0] * H, len(caches))](
-        kv, kv.stride(0), kw, cos, sin, cos.stride(0), positions, slot_mapping,
-        k0, v0, ks0, vs0, *steps, *k0.stride(), *v0.stride(),
-        ks0.stride(0) if fp8 and ks0.dim() >= 1 else 0,
-        ks0.stride(1) if fp8 and ks0.dim() >= 2 else 0,
-        vs0.stride(0) if fp8 and vs0.dim() >= 1 else 0,
-        vs0.stride(1) if fp8 and vs0.dim() >= 2 else 0,
-        H=H, eps=eps, BLOCK_SIZE=k0.shape[3], X_SIZE=k0.shape[4], BLOCK_D=D,
-        ROTARY_DIM=rotary_dim, ROTARY_DIM_HALF=rotary_dim // 2, IS_FP8=fp8,
-        FP8_AMAX=float(torch.finfo(k0.dtype).max),
-    )  # fmt: skip
-    return True
 
 
 class M3DSparkAttention(nn.Module):
@@ -861,8 +627,6 @@ class MiniMaxM3DSpark(DSparkDraftModel):
     # Per-row MHA decode; its tables are built in `build_block_metadata` (with
     # a sliding window) or `prepare_paged_block`.
     block_attention_is_mla = False
-    # TP ranks the `fc` columns are split over (`__init__`); 1: replicated.
-    _fc_tp = 1
 
     weights_mapping: ClassVar[dict[str, str]] = {
         "language_model.model.dspark.": "",
@@ -896,20 +660,11 @@ class MiniMaxM3DSpark(DSparkDraftModel):
         self.hidden_size = config.hidden_size
         self.vocab_size = int(config.vocab_size)
 
-        # The aux hidden states arrive replicated and the checkpoint keeps this
-        # projection BF16 (an ignored layer). Its 5 x hidden input makes it the
-        # draft's largest weight, so under TP each rank holds and computes its
-        # share of the output columns and `_fc_out` gathers them.
-        self._fc_tp = get_tensor_model_parallel_world_size()
-        if self.hidden_size % self._fc_tp:
-            self._fc_tp = 1
-        fc_cls = ColumnParallelLinear if self._fc_tp > 1 else ReplicatedLinear
-        self.fc = fc_cls(
-            self.hidden_size * len(config.dspark_target_layer_ids),
-            self.hidden_size,
-            bias=False,
-            quant_config=None,
-            prefix="fc",
+        # The checkpoint keeps this projection BF16 (an ignored layer). Its
+        # 5 x hidden input makes it the draft's largest weight, so under TP
+        # each rank holds its output columns (`build_context_fc`).
+        self.fc = self.build_context_fc(
+            self.hidden_size * len(config.dspark_target_layer_ids), self.hidden_size
         )
         self.hidden_norm = GemmaRMSNorm(self.hidden_size, eps=config.rms_norm_eps)
         self.layers = nn.ModuleList(
@@ -956,11 +711,11 @@ class MiniMaxM3DSpark(DSparkDraftModel):
         self._bt16 = None
         # `_context_kv_weight`, built on first use (after the weights load)
         self._ctx_kv = None
-        # `_fused_ctx_rope`'s stacked k_norm weights (False: the layers differ),
-        # a copy taken on first use: like `_ctx_kv`, an in-place weight reload
+        # `_fused_ctx_rope`'s (layer 0's k_cache, one-launch write or None),
+        # built on the first eager call after the pool binds. It holds a copy
+        # of the k_norm weights: like `_ctx_kv`, an in-place weight reload
         # after it is not seen
-        self._ctx_kw = None
-        self._ctx_rope_logged = False
+        self._ctx_rope = None
         # `build_block_metadata`'s buffers and launch widths: keyed by T (the
         # window is fixed), allocated on its first call.
         self._meta_key = None
@@ -1004,28 +759,6 @@ class MiniMaxM3DSpark(DSparkDraftModel):
             self._ctx_kv = fused or ()
         return self._ctx_kv or None
 
-    def _fc_out(self, taps) -> torch.Tensor:
-        """``fc(concat(taps))`` ``[N, hidden]``: under TP each rank computes its
-        columns of the projection and the ranks all-gather them along the last
-        dim (aiter's custom all-gather where it takes the size, NCCL past it)."""
-        out = linear_out(self.fc(self.concat_taps(taps)))
-        if self._fc_tp == 1:
-            return out
-        group = get_tp_group()
-        dc = group.device_communicator
-        ca = dc.ca_comm if dc is not None else None
-        use_custom = (
-            envs.ATOM_USE_CUSTOM_ALL_GATHER
-            and ca is not None
-            and not ca.disabled
-            and ca.should_custom_ag(out)
-        )
-        return group.all_gather(out, use_custom=use_custom, dim=-1)
-
-    def project_context(self, taps) -> torch.Tensor:
-        """``hidden_norm(fc(concat(taps)))`` (see ``_fc_out``)."""
-        return self.hidden_norm(self._fc_out(taps))
-
     def write_context_kv(
         self, taps, positions, slot_mapping=None, pcp_num_tokens=None
     ) -> None:
@@ -1048,7 +781,9 @@ class MiniMaxM3DSpark(DSparkDraftModel):
             return super().write_context_kv(
                 taps, positions, slot_mapping, pcp_num_tokens
             )
-        self._write_context_tail(self._fc_out(taps), kv_weight, positions, slot_mapping)
+        self._write_context_tail(
+            self.context_fc_out(taps), kv_weight, positions, slot_mapping
+        )
 
     def _write_context_tail(self, full, kv_weight, positions, slot_mapping) -> None:
         """Past the fc: the normed context quantized once, one K/V GEMM for
@@ -1075,55 +810,52 @@ class MiniMaxM3DSpark(DSparkDraftModel):
             )
 
     def _fused_ctx_rope(self, kv, positions, slot_mapping, attns) -> bool:
-        """`ctx_rope_cache_write` where every context layer has the same RoPE,
-        norm eps and head layout (they are built alike), with their k_norm
-        weights stacked once, eagerly; False where the per-layer writes serve."""
-        if self._ctx_kw is None:
+        """`triton_multi_layer_kv_norm_rope_cache` where every context layer
+        has the same RoPE, norm eps and head layout (they are built alike) and
+        their caches are one pool's, evenly spaced; False where the per-layer
+        writes serve. The launch is decided once per bound pool."""
+        key = attns[0].kv.k_cache
+        if self._ctx_rope is None or self._ctx_rope[0] is not key:
             if torch.cuda.is_current_stream_capturing():
-                # stacked only eagerly: a recording would put it in its private pool
+                # built only eagerly: a recording would put it in its private pool
                 return False
-            a0, r0 = attns[0], attns[0].rotary_emb
-            alike = all(
-                a.num_kv_heads == a0.num_kv_heads
-                and a.head_dim == a0.head_dim
-                and a.kv_cache_dtype == a0.kv_cache_dtype
-                and a.q_norm.variance_epsilon == a0.q_norm.variance_epsilon
-                and a.k_norm.variance_epsilon == a0.q_norm.variance_epsilon
-                and a.rotary_emb.rotary_dim == r0.rotary_dim
-                and torch.equal(a.rotary_emb.cos_cache, r0.cos_cache)
-                and torch.equal(a.rotary_emb.sin_cache, r0.sin_cache)
-                for a in attns
-            )
-            self._ctx_kw = (
-                torch.stack([a.k_norm.weight.data for a in attns]) if alike else False
-            )
-        if self._ctx_kw is False:
+            self._ctx_rope = (key, self._build_ctx_rope(attns))
+        plan = self._ctx_rope[1]
+        if plan is None:
             return False
-        a0, rot = attns[0], attns[0].rotary_emb
-        fused = ctx_rope_cache_write(
-            kv,
-            positions,
-            slot_mapping,
-            self._ctx_kw,
-            rot.cos_cache.squeeze(-2).squeeze(-2),
-            rot.sin_cache.squeeze(-2).squeeze(-2),
-            [a._bound_cache() for a in attns],
-            a0.num_kv_heads,
-            rot.rotary_dim,
-            a0.q_norm.variance_epsilon,
-            a0.kv_cache_dtype,
+        triton_multi_layer_kv_norm_rope_cache(kv, positions, slot_mapping, plan)
+        return True
+
+    @staticmethod
+    def _build_ctx_rope(attns):
+        a0, r0 = attns[0], attns[0].rotary_emb
+        # both writers normalise K with the q_norm eps
+        alike = all(
+            a.num_kv_heads == a0.num_kv_heads
+            and a.head_dim == a0.head_dim
+            and a.kv_cache_dtype == a0.kv_cache_dtype
+            and a.q_norm.variance_epsilon == a0.q_norm.variance_epsilon
+            and a.rotary_emb.rotary_dim == r0.rotary_dim
+            and torch.equal(a.rotary_emb.cos_cache, r0.cos_cache)
+            and torch.equal(a.rotary_emb.sin_cache, r0.sin_cache)
+            for a in attns
         )
-        if not self._ctx_rope_logged:
-            self._ctx_rope_logged = True
-            logger.info(
-                "MiniMax-M3 DSpark context K/V cache write: %s",
-                (
-                    "one launch for all layers"
-                    if fused
-                    else "per layer (caches not evenly spaced)"
-                ),
+        plan = None
+        if alike:
+            plan = multi_layer_kv_write(
+                [a._bound_cache() for a in attns],
+                torch.stack([a.k_norm.weight.data for a in attns]),
+                r0.cos_cache.squeeze(-2).squeeze(-2),
+                r0.sin_cache.squeeze(-2).squeeze(-2),
+                r0.rotary_dim,
+                a0.q_norm.variance_epsilon,
+                a0.kv_cache_dtype,
             )
-        return fused
+        logger.info(
+            "MiniMax-M3 DSpark context K/V cache write: %s",
+            "one launch for all layers" if plan else "per layer",
+        )
+        return plan
 
     # ---- drafting entry points (called by the proposer) --------------------
 

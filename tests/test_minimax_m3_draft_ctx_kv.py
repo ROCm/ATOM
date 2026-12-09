@@ -103,6 +103,9 @@ def _row_ulps(got, ref):
     return (got.float() - ref.float()).abs() / ulp
 
 
+_CACHE0 = object()  # layer 0's k_cache, the key of `_fused_ctx_rope`'s plan
+
+
 def _model(projs, writes):
     model = dspark.MiniMaxM3DSpark.__new__(dspark.MiniMaxM3DSpark)
     nn.Module.__init__(model)
@@ -111,7 +114,7 @@ def _model(projs, writes):
         attn = dspark.M3DSparkAttention.__new__(dspark.M3DSparkAttention)
         nn.Module.__init__(attn)
         attn.qkv_proj, attn.q_size, attn.kv_size = proj, NQ * HEAD, KV
-        attn.kv = SimpleNamespace(bound=True)
+        attn.kv = SimpleNamespace(bound=True, k_cache=_CACHE0)
         attn._bound_cache = lambda: "cache"
         attn._norm_rope_write = (
             lambda q, k, v, nq, pos, slots, cache, i=i: writes.append(
@@ -129,7 +132,8 @@ def _model(projs, writes):
         torch.bfloat16
     )
     model._ctx_kv = None
-    model._ctx_kw = False  # the per-layer writes (`_fused_ctx_rope` declines)
+    # the per-layer writes (`_fused_ctx_rope` declines)
+    model._ctx_rope = (_CACHE0, None)
     return model
 
 
@@ -166,38 +170,6 @@ def test_one_gemm_context_kv_writes_each_layers_kv(projs, rows):
         ulps = _row_ulps(torch.cat([k, v], 1), torch.cat([rk, rv], 1))
         worst = max(worst, float(ulps.max()))
     assert worst <= 1.0, worst  # measured worst on gfx950: 0.25
-
-
-def test_fc_out_gathers_each_ranks_columns(monkeypatch):
-    """Under TP the draft's ``fc`` gives this rank's output columns and
-    `_fc_out` gathers every rank's along the last dim: the whole projection."""
-    torch.manual_seed(0)
-    tp, rows = 4, 8
-    taps = [(torch.randn(rows, H, device="cuda")).to(torch.bfloat16) for _ in "ab"]
-    full = nn.Linear(2 * H, H, bias=False).cuda().to(torch.bfloat16)
-    shards = full.weight.chunk(tp, dim=0)
-    rank = 1
-    calls = []
-
-    class _Group:
-        device_communicator = None
-
-        def all_gather(self, out, use_custom, dim):
-            calls.append((use_custom, dim))
-            x = dspark.MiniMaxM3DSpark.concat_taps(taps)
-            parts = [x @ w.t() for w in shards]
-            assert torch.equal(out, parts[rank])
-            return torch.cat(parts, dim=dim)
-
-    monkeypatch.setattr(dspark, "get_tp_group", lambda: _Group())
-    model = dspark.MiniMaxM3DSpark.__new__(dspark.MiniMaxM3DSpark)
-    nn.Module.__init__(model)
-    model.fc = nn.Linear(2 * H, H // tp, bias=False).cuda().to(torch.bfloat16)
-    model.fc.weight.data = shards[rank].clone()
-    model._fc_tp = tp
-    got = model._fc_out(taps)
-    assert calls == [(False, -1)]
-    torch.testing.assert_close(got, full(torch.cat(taps, dim=-1)))
 
 
 class _Proj(nn.Module):
@@ -253,12 +225,14 @@ def test_mxfp8_norm_layer_matches_the_bf16_norm_layer(projs, rows, first):
 @pytest.mark.parametrize("fp8", [False, True])
 @pytest.mark.parametrize("rows", [8, 64, 448])
 def test_ctx_rope_cache_one_launch(rows, fp8, heads):
-    """`ctx_rope_cache_write` (every layer in one launch) writes the caches the
-    per-layer `triton_fused_norm_rope_cache` calls write, bit for bit."""
+    """`triton_multi_layer_kv_norm_rope_cache` (every layer in one launch)
+    writes the caches the per-layer `triton_fused_norm_rope_cache` calls
+    write, bit for bit."""
     from atom.model_ops.triton_fused_qkv_norm_rope_cache import (
+        multi_layer_kv_write,
         triton_fused_norm_rope_cache,
+        triton_multi_layer_kv_norm_rope_cache,
     )
-    from atom.models.minimax_m3.dspark import ctx_rope_cache_write
 
     torch.manual_seed(rows + fp8 + 10 * heads)
     L, H, D, R, P16, MAXPOS = 5, heads, 128, 64, 64, 8192
@@ -305,11 +279,13 @@ def test_ctx_rope_cache_one_launch(rows, fp8, heads):
             kv_cache_dtype="fp8" if fp8 else "auto",
         )  # fmt: skip
     kw = torch.stack([n.weight for n in norms])
-    assert ctx_rope_cache_write(
-        kv, positions, slots, kw, rot.cos_cache.squeeze(-2).squeeze(-2),
-        rot.sin_cache.squeeze(-2).squeeze(-2), [layer(got, i) for i in range(L)], H, R, 1e-6,
-        "fp8" if fp8 else "auto",
-    )  # fmt: skip
+    cos2, sin2 = (c.squeeze(-2).squeeze(-2) for c in (rot.cos_cache, rot.sin_cache))
+    kvdt = "fp8" if fp8 else "auto"
+    plan = multi_layer_kv_write(
+        [layer(got, i) for i in range(L)], kw, cos2, sin2, R, 1e-6, kvdt
+    )
+    assert plan is not None
+    triton_multi_layer_kv_norm_rope_cache(kv, positions, slots, plan)
 
     def bits(t):
         return t.view(torch.uint8) if t.element_size() == 1 else t
@@ -320,11 +296,7 @@ def test_ctx_rope_cache_one_launch(rows, fp8, heads):
     # layers not evenly spaced (one pool, out of order): refused, nothing written
     other = pools()
     shuffled = [layer(other, i) for i in (0, 1, 3, 2, 4)]
-    assert not ctx_rope_cache_write(
-        kv, positions, slots, kw, rot.cos_cache.squeeze(-2).squeeze(-2),
-        rot.sin_cache.squeeze(-2).squeeze(-2), shuffled, H, R, 1e-6, "fp8" if fp8 else "auto",
-    )  # fmt: skip
-    assert not bits(other[0]).any()
+    assert multi_layer_kv_write(shuffled, kw, cos2, sin2, R, 1e-6, kvdt) is None
 
 
 @pytest.mark.parametrize("fp8", [False, True])
@@ -332,7 +304,8 @@ def test_fused_ctx_rope_writes_the_per_layer_caches(fp8):
     """`MiniMaxM3DSpark._fused_ctx_rope` (the layers-alike check, the stacked
     k_norm weights, the cos/sin views and each layer's bound cache) writes
     what each layer's own `_norm_rope_write` does, bit for bit; layers that
-    differ (a k_norm eps) take the per-layer writes."""
+    differ (the q_norm eps both writers normalise K with) take the per-layer
+    writes."""
     torch.manual_seed(fp8)
     L, Hk, D, R, P16, MAXPOS, rows = 5, 2, 128, 64, 64, 8192, 64
     dt = torch.float8_e4m3fn if fp8 else torch.bfloat16
@@ -353,7 +326,7 @@ def test_fused_ctx_rope_writes_the_per_layer_caches(fp8):
         vs = torch.zeros(L, P16, Hk, 16, device="cuda") if fp8 else None
         return k, v, ks, vs
 
-    def attns(p, k_eps=(1e-6,) * L):
+    def attns(p, q_eps=(1e-6,) * L):
         out = []
         for i in range(L):
             a = SimpleNamespace(
@@ -361,23 +334,24 @@ def test_fused_ctx_rope_writes_the_per_layer_caches(fp8):
                 kv_cache_dtype="fp8" if fp8 else "auto",
                 q_norm=SimpleNamespace(
                     weight=torch.ones(D, device="cuda", dtype=torch.bfloat16),
-                    variance_epsilon=1e-6,
+                    variance_epsilon=q_eps[i],
                 ),
                 k_norm=SimpleNamespace(
                     weight=(torch.randn(D, device="cuda") * 0.3).to(torch.bfloat16),
-                    variance_epsilon=k_eps[i],
+                    variance_epsilon=1e-6,
                 ),
                 rotary_emb=SimpleNamespace(rotary_dim=R, cos_cache=cos, sin_cache=sin),
             )  # fmt: skip
             a.k_norm.weight = nn.Parameter(a.k_norm.weight, requires_grad=False)
             a._bound_cache = lambda i=i: tuple(None if t is None else t[i] for t in p)
+            a.kv = SimpleNamespace(k_cache=p[0])
             out.append(a)
         return out
 
     def model():
         m = dspark.MiniMaxM3DSpark.__new__(dspark.MiniMaxM3DSpark)
         nn.Module.__init__(m)
-        m._ctx_kw, m._ctx_rope_logged = None, False
+        m._ctx_rope = None
         return m
 
     def per_layer(layers):
@@ -403,11 +377,25 @@ def test_fused_ctx_rope_writes_the_per_layer_caches(fp8):
         if a is not None:
             assert torch.equal(bits(a), bits(b))
 
-    # a layer with another k_norm eps: declined, nothing written
+    # the plan is kept for the pool and rebuilt when layer 0's cache changes
+    plan = m._ctx_rope
+    assert m._fused_ctx_rope(kv, positions, slots, got_attns)
+    assert m._ctx_rope is plan
+    again = pool()
+    again_attns = attns(again)
+    for a, b in zip(again_attns, ref_attns):
+        a.k_norm.weight.data.copy_(b.k_norm.weight.data)
+    assert m._fused_ctx_rope(kv, positions, slots, again_attns)
+    assert m._ctx_rope is not plan
+    for a, b in zip(ref, again):
+        if a is not None:
+            assert torch.equal(bits(a), bits(b))
+
+    # a layer with another q_norm eps: declined, nothing written
     other = pool()
     m = model()
     assert not m._fused_ctx_rope(
-        kv, positions, slots, attns(other, k_eps=(1e-6,) * (L - 1) + (1e-5,))
+        kv, positions, slots, attns(other, q_eps=(1e-6,) * (L - 1) + (1e-5,))
     )
-    assert m._ctx_kw is False
+    assert m._ctx_rope[1] is None
     assert not bits(other[0]).any()

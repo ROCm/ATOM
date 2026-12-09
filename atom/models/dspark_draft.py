@@ -735,6 +735,40 @@ class DSparkDraftModel(nn.Module):
         projection that wants it; no copy when they arrive already joined."""
         return taps[0] if len(taps) == 1 else torch.cat(tuple(taps), dim=-1)
 
+    #: The TP group ``fc``'s output columns are split over
+    #: (``build_context_fc``); None: ``fc`` is replicated.
+    _fc_group = None
+
+    def build_context_fc(self, in_features: int, hidden: int) -> nn.Module:
+        """The context projection ``fc`` [in_features -> hidden], BF16 (the
+        drafts keep it an ignored layer). The aux taps arrive replicated, so
+        under TP, where ``hidden`` splits evenly, each rank holds its share of
+        the output columns and ``context_fc_out`` all-gathers them: no rank
+        reads the whole weight. Else it is replicated."""
+        from aiter.dist.parallel_state import get_tp_group
+
+        from atom.model_ops.linear import ColumnParallelLinear, ReplicatedLinear
+
+        group = get_tp_group()
+        split = group.world_size > 1 and hidden % group.world_size == 0
+        self._fc_group = group if split else None
+        self._fc_custom_ag = envs.ATOM_USE_CUSTOM_ALL_GATHER
+        cls = ColumnParallelLinear if split else ReplicatedLinear
+        return cls(in_features, hidden, bias=False, quant_config=None, prefix="fc")
+
+    def context_fc_out(self, taps: Sequence[torch.Tensor]) -> torch.Tensor:
+        """``fc(concat(taps))`` [N, hidden]: with ``fc``'s columns split over
+        TP, every rank's gathered along the last dim (aiter's custom
+        all-gather where it takes the size, NCCL past it)."""
+        out = linear_out(self.fc(self.concat_taps(taps)))
+        group = self._fc_group
+        if group is None:
+            return out
+        dc = group.device_communicator
+        ca = dc.ca_comm if dc is not None else None
+        use_custom = self._fc_custom_ag and ca is not None and ca.should_custom_ag(out)
+        return group.all_gather(out, use_custom=use_custom, dim=-1)
+
     def project_context(self, taps: Sequence[torch.Tensor]) -> torch.Tensor:
         """Fuse the target aux taps into one [N, hidden] context tensor,
         shared by every layer: ``hidden_norm(fc(concat(taps)))``.
@@ -742,7 +776,7 @@ class DSparkDraftModel(nn.Module):
         A target layer id is that layer's output, the residual stream before
         any final norm, which is what the standalone drafts are trained on.
         """
-        return self.hidden_norm(linear_out(self.fc(self.concat_taps(taps))))
+        return self.hidden_norm(self.context_fc_out(taps))
 
     @property
     def context_layers(self):
