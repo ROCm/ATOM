@@ -30,6 +30,7 @@ use self::{events::EventRegistry, py_bridge::BridgeDispatcher};
 use crate::{
     app_context::AppContext,
     core::{
+        model_profile::ModelProfile,
         placement::{
             traits::PdPlanner,
             types::{PlacementError, PlacementPlan, RequestDescriptor},
@@ -44,13 +45,14 @@ use crate::{
         generate::GenerateRequest,
     },
     routers::{
+        atom_worker::{session_ids, unserved},
         comm::error::{self, IngressError},
         grpc::{
             completion_adapter::{
                 completion_to_generate, wrap_generate_response_as_completion,
                 wrap_streaming_generate_as_completion,
             },
-            pipeline::{AtomOutput, Pipeline},
+            pipeline::Pipeline,
         },
         ingress::InferenceEnvelope,
         prepare::inference::ParsedInference,
@@ -141,25 +143,6 @@ pub(crate) struct RequestExtras {
     /// The chat's body as JSON, for `TokenBridge.submit` to check its tool
     /// calls against the grammar (`checks_tool_call_grammar`).
     pub chat_json: Option<String>,
-}
-
-/// The session headers, in the OpenAI server's order of preference.
-const SESSION_HEADERS: [&str; 3] = ["x-dynamo-session-id", "x-session-id", "x-correlation-id"];
-const PARENT_SESSION_HEADER: &str = "x-dynamo-parent-session-id";
-
-/// A request's DP session and parent session ids from its headers.
-fn session_ids(headers: &HeaderMap) -> (Option<String>, Option<String>) {
-    let header = |name: &str| {
-        headers
-            .get(name)
-            .and_then(|v| v.to_str().ok())
-            .filter(|v| !v.is_empty())
-            .map(str::to_string)
-    };
-    (
-        SESSION_HEADERS.iter().find_map(|name| header(name)),
-        header(PARENT_SESSION_HEADER),
-    )
 }
 
 impl RequestExtras {
@@ -263,6 +246,10 @@ impl AtomBridgeRouter {
                 .model_id(runtime.served_model_name.clone())
                 .build(),
         );
+        // The served model's profile, which no worker registers: read as ATOM's servers read it.
+        let profile = ModelProfile::bridge(ctx, runtime.end_token_ids.clone());
+        ctx.model_profiles
+            .insert(&runtime.served_model_name, profile);
         let pipeline = Pipeline::with_injected(
             Arc::new(LocalPlanner { worker }),
             Arc::new(BridgeDispatcher::new(
@@ -270,8 +257,7 @@ impl AtomBridgeRouter {
                 Arc::clone(&runtime.registry),
             )),
             metrics_labels::BACKEND_REGULAR,
-        )
-        .reading_output_as_atom(AtomOutput::new(runtime.end_token_ids.clone()));
+        );
         Ok(Self {
             runtime,
             pipeline,
@@ -564,6 +550,7 @@ impl RouterTrait for AtomBridgeRouter {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::routers::prepare::generation_payload::GenerationPayload;
 
     fn headers(pairs: &[(&'static str, &'static str)]) -> HeaderMap {
         let mut map = HeaderMap::new();
@@ -630,6 +617,34 @@ mod tests {
         ] {
             let json = format!(r#"{{"text": "hi", {field}}}"#);
             assert!(requests_pd_bootstrap(&body(&json)), "{field}");
+        }
+    }
+
+    /// Each condition alone is refused, by `unserved` and so by the bridge.
+    #[test]
+    fn what_an_atom_worker_cannot_serve_is_refused() {
+        let payload = || {
+            let body = serde_json::from_value(json!({"input_ids": [7, 8, 9]})).unwrap();
+            crate::routers::prepare::build_generate_payload("r".into(), &body, None, vec![7])
+        };
+        assert_eq!(unserved(&payload()), None);
+        let refused: [fn(&mut GenerationPayload); 7] = [
+            |p| p.logprob.return_logprob = true,
+            |p| p.logprob.logprob_start_len = 0,
+            |p| p.logprob.top_logprobs_num = 2,
+            |p| p.logprob.token_ids_logprob = vec![42],
+            |p| p.stop.stop_token_ids = Some(vec![42]),
+            |p| p.tool_constraints = Some(("json_schema".into(), "{}".into())),
+            |p| p.return_hidden_states = true,
+        ];
+        for (condition, refuse) in refused.into_iter().enumerate() {
+            let mut request = payload();
+            refuse(&mut request);
+            let reason = unserved(&request);
+            assert!(reason.is_some(), "condition {condition}");
+            let bridge =
+                py_bridge::BridgeRequest::from_payload(&request, &RequestExtras::default());
+            assert_eq!(bridge.err().as_deref(), reason, "condition {condition}");
         }
     }
 

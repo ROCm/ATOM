@@ -16,7 +16,7 @@ use super::{
     wire::{self, pb, Inbound, PROTOCOL_VERSION},
 };
 
-fn inbound(frames: Vec<Vec<u8>>) -> Result<Inbound, String> {
+fn inbound(frames: Vec<Vec<u8>>) -> Result<Inbound<zmq::Message>, String> {
     Inbound::decode(frames.into_iter().map(zmq::Message::from).collect())
 }
 
@@ -135,7 +135,7 @@ fn core_spec(dir: &TempDir, pid: u32) -> CoreSpec {
 fn fake_core(
     spec: CoreSpec,
     first: pb::envelope::Body,
-) -> thread::JoinHandle<Option<[Inbound; 2]>> {
+) -> thread::JoinHandle<Option<[Inbound<zmq::Message>; 2]>> {
     thread::spawn(move || {
         let ctx = zmq::Context::new();
         let dealer = |address: &str| {
