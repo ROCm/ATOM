@@ -471,7 +471,7 @@ impl MeshMetrics {
     }
 
     /// Record the router-tracked active requests on the selected worker, read
-    /// before the request is added.
+    /// before the request is added (`least_load` has already added it).
     pub fn record_route_selected_worker_active_requests(
         pool: &'static str,
         policy: &'static str,
