@@ -2255,6 +2255,15 @@ class SparseMHAPagedAttentionImpl(PagedAttentionImpl):
         metadata._nvfp4_row_map = (self.layer_num, key, rows)
         return rows
 
+    def _decode_score_plan(self, decode_md):
+        """This layer's handle on the forward's shared FlyDSL decode-scorer
+        plan (``ATOM_M3_DECODE_INDEX_SHARED_PLAN``), None when off."""
+        if not envs.ATOM_M3_DECODE_INDEX_SHARED_PLAN:
+            return None
+        from atom.model_ops.minimax_m3.index_topk import DecodeScorePlan
+
+        return DecodeScorePlan(decode_md, self.layer_num)
+
     def _topk_cache_state(self, sparse_metadata):
         if self.index_topk_cache_state is None:
             return None
@@ -2877,6 +2886,7 @@ class SparseMHAPagedAttentionImpl(PagedAttentionImpl):
                     n_valid_column_per_row=sparse_metadata.n_valid_column_per_row,
                     index_scorer=self._index_scorer(sparse_metadata),
                     index_kv_scale=self.index_scale,
+                    score_plan=self._decode_score_plan(decode_md),
                     **self._select_kwargs(),
                 )
             if not fused_select:

@@ -212,6 +212,67 @@ def test_aiter_runs_the_whole_indexer(monkeypatch, serves, emit):
         assert not akw
 
 
+def _fake_plan_records(monkeypatch, made):
+    def plan(batch, blocks, device):
+        made.append((batch, blocks))
+        return torch.empty(1, 132, dtype=torch.int32)
+
+    monkeypatch.setattr(sys.modules[AITER_OP], "index_topk_decode_score_plan", plan)
+
+
+def test_shared_plan_first_layer_writes(monkeypatch):
+    """A forward's first claiming layer writes the records, the later ones read
+    them; a layer number at or below the writer's (a new forward on the same
+    metadata), other length or table tensors and another width write their
+    own."""
+    _fake_aiter(monkeypatch)
+    made = []
+    _fake_plan_records(monkeypatch, made)
+    _, _, _, bt, seq = _inputs()
+    holder = types.SimpleNamespace()
+    claims = [
+        m.DecodeScorePlan(holder, layer).claim(seq, bt, 8) for layer in (0, 1, 7)
+    ]
+    assert [write for _, write in claims] == [True, False, False]
+    assert claims[0][0] is claims[1][0] is claims[2][0]
+    again = m.DecodeScorePlan(holder, 0).claim(seq, bt, 8)
+    assert again[1] and again[0] is not claims[0][0]
+    assert m.DecodeScorePlan(holder, 5).claim(seq.clone(), bt, 8)[1]
+    assert m.DecodeScorePlan(holder, 6).claim(seq, bt.clone(), 8)[1]
+    assert m.DecodeScorePlan(holder, 7).claim(seq, bt, 7)[1]
+    assert m.DecodeScorePlan(holder, 8).claim(seq[:2], bt[:2], 7)[1]
+    assert not m.DecodeScorePlan(holder, 9).claim(seq[:2], bt[:2], 7)[1]
+    assert made == [(3, 8), (3, 8), (3, 8), (3, 8), (3, 7), (2, 7)]
+
+
+def test_shared_plan_needs_an_aiter_with_it(monkeypatch):
+    _fake_aiter(monkeypatch)  # the op, not the records
+    _, _, _, bt, seq = _inputs()
+    holder = types.SimpleNamespace()
+    assert m.DecodeScorePlan(holder, 0).claim(seq, bt, 8) == (None, False)
+
+
+def test_shared_plan_reaches_aiter(monkeypatch):
+    """Three layers of a forward: aiter's call takes the records, written by the
+    first layer only; no plan, no keyword."""
+    monkeypatch.setenv(FLAG, "1")
+    calls = _fake_aiter(monkeypatch)
+    made = []
+    _fake_plan_records(monkeypatch, made)
+    monkeypatch.setattr(m, "get_gfx_runtime", lambda: "gfx1250")
+    q, payload, scale, bt, seq = _inputs()
+    holder = types.SimpleNamespace()
+    for layer in range(3):
+        m.minimax_m3_index_topk_decode(
+            q, payload, bt, seq, 8 * PAGE, TOPK, 1, 2, 4, D**-0.5, max_query_len=8,
+            index_kv_scale=scale, score_plan=m.DecodeScorePlan(holder, layer),
+        )  # fmt: skip
+    assert made == [(3, 8)]
+    records = holder._m3_index_score_plan[2]
+    assert [kw["score_plan_write"] for _, kw in calls.ran] == [True, False, False]
+    assert all(kw["score_plan"] is records for _, kw in calls.ran)
+
+
 # ---------------------------------------------------------------------------
 # Kernels. Needs a gfx1250 GPU, triton and an aiter with the op.
 # ---------------------------------------------------------------------------
@@ -291,3 +352,47 @@ def test_flydsl_indexer_replays_from_a_graph(monkeypatch):
         ref = _decode(monkeypatch, "0", *args, **dict(kw))
         for name, x, y in zip(("topk_idx", "sparse_bt", "sparse_ctx"), ref, replayed):
             assert torch.equal(x, y), name
+
+
+@gfx1250
+def test_shared_plan_layers_select_what_each_layer_selects(monkeypatch):
+    """Three layers -- their own queries and index caches, the step's lengths
+    and block table -- through the shared scorer plan, eagerly and replayed
+    from a graph with other lengths, against each layer on its own."""
+    bs, bound, ql, heads = 8, 300000, 8, 4
+    lens = [150000] * bs
+    caches = [_cache(lens, -(-bound // PAGE), seed, "rand") for seed in range(3)]
+    bt, seq = caches[0][2], caches[0][3]
+    qs = [
+        torch.randn(bs * ql, heads, D, device=DEV).to(torch.bfloat16) for _ in caches
+    ]
+    kw = EMITS["page128"]
+
+    def step(holder):
+        outs = []
+        for layer, ((payload, scale, _, _), q) in enumerate(zip(caches, qs)):
+            plan = None if holder is None else m.DecodeScorePlan(holder, layer)
+            args = (q, payload, scale, bt, seq, bound, ql, heads)
+            outs.append(_decode(monkeypatch, "1", *args, score_plan=plan, **dict(kw)))
+        return outs
+
+    def same(ref, got):
+        torch.cuda.synchronize()
+        for layer, (a, b) in enumerate(zip(ref, got)):
+            for name, x, y in zip(("topk_idx", "sparse_bt", "sparse_ctx"), a, b):
+                assert torch.equal(x, y), f"layer {layer} {name}"
+
+    holder = types.SimpleNamespace()
+    same(step(None), step(holder))
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        got = step(holder)
+    ragged = [1, 129, 70000, 149000, 4096, 5, 130000, 999]
+    for lens in (ragged, [88000] * bs, [0] * (bs - 1) + [150000], [150000] * bs):
+        seq.copy_(torch.tensor(lens, dtype=torch.int32))
+        for q in qs:
+            q.normal_()
+        graph.replay()
+        torch.cuda.synchronize()
+        replayed = [[t.clone() for t in layer] for layer in got]
+        same(step(None), replayed)

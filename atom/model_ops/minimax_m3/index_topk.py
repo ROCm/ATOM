@@ -2513,6 +2513,55 @@ def _flydsl_decode_index_topk(
     return index_topk_decode_nvfp4, score
 
 
+class DecodeScorePlan:
+    """A forward's shared FlyDSL decode-scorer plan
+    (``ATOM_M3_DECODE_INDEX_SHARED_PLAN``): every layer of a decode step scores
+    the same lengths and block table, so the first layer that runs aiter's
+    scorer records its plan (each scorer workgroup's request, blocks and
+    block-table window) and the later layers read it -- one dependent load
+    round trip less a layer, the same score bits.
+
+    ``holder`` is the forward's decode metadata; ``layer_num`` the calling
+    layer. As with the NVFP4 row map (``_row_map``), a layer number at or
+    below the writer's means a new forward (or a graph capture after a warmup
+    on the same metadata): that layer writes again, and so does a call on
+    other length or block-table tensors. A graph replays the writer before
+    its readers, so the records are always the step's own."""
+
+    __slots__ = ("holder", "layer_num")
+
+    def __init__(self, holder, layer_num: int):
+        self.holder, self.layer_num = holder, layer_num
+
+    def claim(self, seq_lens: torch.Tensor, block_table: torch.Tensor, blocks: int):
+        """``(records, write)`` for this layer's scorer of ``blocks`` blocks
+        over these lengths and block table, or ``(None, False)`` with an aiter
+        that has no shared plan."""
+        try:
+            from aiter.ops.flydsl.index_score_decode import (
+                index_topk_decode_score_plan,
+            )
+        except ImportError:
+            return None, False
+        key = (
+            seq_lens.data_ptr(),
+            seq_lens.shape[0],
+            block_table.data_ptr(),
+            tuple(block_table.shape),
+            block_table.stride(0),
+            blocks,
+            seq_lens.device,
+        )
+        entry = getattr(self.holder, "_m3_index_score_plan", None)
+        if entry is not None and entry[0] < self.layer_num and entry[1] == key:
+            return entry[2], False
+        records = index_topk_decode_score_plan(
+            seq_lens.shape[0], blocks, seq_lens.device
+        )
+        self.holder._m3_index_score_plan = (self.layer_num, key, records)
+        return records, True
+
+
 @torch.no_grad()
 def minimax_m3_index_topk(
     idx_q: torch.Tensor,  # [total_q, num_idx_heads, head_dim]
@@ -3117,13 +3166,16 @@ def minimax_m3_index_topk_decode(
     pages_per_block: int = PAGES_PER_SPARSE_BLOCK,
     index_scorer=None,
     index_kv_scale: torch.Tensor | None = None,
+    score_plan: DecodeScorePlan | None = None,
 ):
     """Decode index block-score + top-k, both split-K (cudagraph-safe).
 
     ``index_scorer`` (here with the step's work map), ``index_kv_scale`` and
     ``pages_per_block`` as in :func:`minimax_m3_index_topk`. The FP4 scorers take an e4m3 query (the NVFP4 one
     widens it to bf16); the record's ``max_block`` must not move between graph replays
-    (the map's rows are its grid).
+    (the map's rows are its grid). ``score_plan`` (a :class:`DecodeScorePlan`)
+    shares aiter's FlyDSL scorer plan between the forward's layers; the other
+    paths ignore it.
 
     Returns topk_idx [num_kv_heads, total_q, topk] (0-indexed block ids, -1 pad).
     For spec-decode (``max_query_len = num_spec+1``) each of the ``max_query_len``
@@ -3200,6 +3252,14 @@ def minimax_m3_index_topk_decode(
                 "pages_per_block": pages_per_block,
                 "block_page_stride": block_page_stride,
             }
+        plan_kw = {}
+        if score_plan is not None:
+            # aiter's blocks: what the plane and a table row both hold
+            records, write = score_plan.claim(
+                seq_lens, block_table, min(score.shape[2], block_table.shape[1])
+            )
+            if records is not None:
+                plan_kw = {"score_plan": records, "score_plan_write": write}
         run(
             idx_q,
             index_kv_cache,
@@ -3213,6 +3273,7 @@ def minimax_m3_index_topk_decode(
             init_blocks,
             local_blocks,
             **emit_kw,
+            **plan_kw,
         )
         return (topk_idx, *emit_out) if emit_out else topk_idx
 

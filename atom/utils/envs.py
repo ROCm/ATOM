@@ -1214,6 +1214,15 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "ATOM_M3_DECODE_INDEX_TOPK_FLYDSL": lambda: _flag_env(
         "ATOM_M3_DECODE_INDEX_TOPK_FLYDSL", "1"
     ),
+    # With it: a decode forward's first layer that runs that FlyDSL scorer
+    # records the scorer's plan (each workgroup's request, blocks and
+    # block-table window) and the later layers read it instead of the lengths
+    # and the block table (`index_topk.DecodeScorePlan`): one dependent load
+    # round trip less a layer, the same score bits. Needs an aiter with
+    # `index_topk_decode_score_plan` (else ignored).
+    "ATOM_M3_DECODE_INDEX_SHARED_PLAN": lambda: _flag_env(
+        "ATOM_M3_DECODE_INDEX_SHARED_PLAN", "0"
+    ),
     # Debug: save rank 0's fresh MiniMax-M3 prefill top-k selections of the
     # first ATOM_M3_DUMP_PREFILL_TOPK_CHUNKS prefill forwards whose longest
     # cached prefix is at least ATOM_M3_DUMP_PREFILL_TOPK_MIN_PREFIX tokens to
