@@ -284,7 +284,7 @@ class tokenIDProcessor:
         # The scheduler never speculates for a P/D producer, though the runner
         # keeps its drafter loaded: every decode it runs is q=1.
         self.is_pd_producer = _kv_config_has_producer(kv_cfg)
-        self.is_deferred_out = defers_output(runner.config)
+        self.is_deferred_out = defers_output(runner.config, runner.attn_family)
 
         self.runner = runner
         device = runner.device
@@ -2670,7 +2670,7 @@ class ModelRunner:
             return
         # Main's dispatch otherwise; the RPC resolves the method by name.
         self.process_kvconnector_output = self._process_kvconnector_output_relocating
-        if is_deferred_pd_producer(config):
+        if is_deferred_pd_producer(config, getattr(self, "attn_family", None)):
             self._final_chunk_ready = {}
             self._final_chunk_released = []
 

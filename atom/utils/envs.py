@@ -267,6 +267,15 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # so the router keeps P's load guard for the whole prefill. Default 1; 0 =
     # never offer (legacy relay for every pair).
     "ATOM_PD_EARLY_HANDOFF": lambda: _flag_env("ATOM_PD_EARLY_HANDOFF", "1"),
+    # P/D producer (`kv_producer`, PP=1) whose attention keeps recurrent state
+    # (Kimi-K3, GDN hybrids, DeepSeek-V4.1 CSA2): 1 = defer output like every
+    # other role, holding each handoff request's T0 in flight instead of
+    # decoding it (`defers_output`, `Scheduler._inflight_token_block`).
+    # Default 0 = such a producer runs undeferred. Paged producers always
+    # defer; PP never does.
+    "ATOM_PD_PRODUCER_DEFER_OUTPUT": lambda: _flag_env(
+        "ATOM_PD_PRODUCER_DEFER_OUTPUT", "0"
+    ),
     # MoRIIO P/D, decode side: "read" (the decode pulls) or "write" (the
     # prefill pushes). Unset = kv_transfer_config's moriio_mode, else read.
     "ATOM_MORIIO_MODE": lambda: os.getenv("ATOM_MORIIO_MODE", ""),
