@@ -703,9 +703,17 @@ impl RouterConfig {
         config
     }
 
-    /// Interval for `power_of_two`'s load sample. Uses the smallest configured
-    /// `load_check_interval_secs`. Without that policy, the startup check
-    /// interval remains, and the monitor does not fetch.
+    /// The interval, in seconds, at which the load monitor samples the workers' loads
+    /// for `power_of_two`: the smallest `load_check_interval_secs` among the
+    /// `power_of_two` policies of the configuration (the main policy and, in P/D mode,
+    /// the prefill and decode policies).
+    ///
+    /// With none of them it is the worker startup check interval, not "never". The
+    /// monitor ticks at this interval whatever the policies, and fetches on every tick
+    /// at which the policy registry holds a `power_of_two` policy. A worker's `policy`
+    /// label creates one at runtime, for its model, when the model's first worker
+    /// registers (`PolicyRegistry::on_worker_added`): the loads are then sampled at
+    /// this fallback.
     pub fn load_sample_interval_secs(&self) -> u64 {
         let mut intervals = Vec::new();
         let mut push = |policy: &PolicyConfig| {
@@ -1397,6 +1405,43 @@ mod tests {
 
         assert_eq!(deserialized.host, "::1");
         assert_eq!(deserialized.port, 8888);
+    }
+
+    #[test]
+    fn load_sample_interval_is_the_smallest_power_of_two_interval_else_the_startup_check() {
+        let power_of_two = |load_check_interval_secs| PolicyConfig::PowerOfTwo {
+            load_check_interval_secs,
+        };
+        let regular = || RoutingMode::Regular {
+            worker_urls: vec![],
+        };
+        let pd = |prefill_policy, decode_policy| RoutingMode::PrefillDecode {
+            prefill_urls: vec![("http://prefill1".to_string(), None)],
+            decode_urls: vec!["http://decode1".to_string()],
+            prefill_policy,
+            decode_policy,
+            encode: Default::default(),
+        };
+        // The startup check interval, 7 s, is none of the policies'.
+        let interval = |mode, policy| {
+            let config = RouterConfig {
+                worker_startup_check_interval_secs: 7,
+                ..RouterConfig::new(mode, policy)
+            };
+            config.load_sample_interval_secs()
+        };
+
+        assert_eq!(interval(regular(), power_of_two(5)), 5);
+        // P/D: the smallest of the prefill, decode and main policies'.
+        let pools = pd(Some(power_of_two(30)), Some(power_of_two(10)));
+        assert_eq!(interval(pools, PolicyConfig::Random), 10);
+        let pools = pd(Some(power_of_two(30)), None);
+        assert_eq!(interval(pools, power_of_two(20)), 20);
+        let pools = pd(None, Some(power_of_two(30)));
+        assert_eq!(interval(pools, PolicyConfig::RoundRobin), 30);
+        // No power_of_two: the startup check interval.
+        assert_eq!(interval(regular(), PolicyConfig::RoundRobin), 7);
+        assert_eq!(interval(pd(None, None), PolicyConfig::Random), 7);
     }
 
     #[test]
