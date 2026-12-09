@@ -5,9 +5,11 @@
 """The shared device pool a rank reports in `/kv_event_sources`.
 
 The report carries the pool's backend, the UMBP server's address, the share
-group, and the rank's `share_ratio` and `fetch`. The ranks of one node whose
-pools are in one group of one UMBP server copy the prefix they miss from each
-other's pools before they compute it.
+group, the `transport`, and the rank's `share_ratio` and `fetch`. With the
+`ipc` transport, the ranks of one node whose pools are in one group of one
+UMBP server copy the prefix they miss from each other's pools before they
+compute it. With `fabric`, the group spans the trays whose L1 services peer:
+their ranks report one group and each tray its own address.
 """
 
 from __future__ import annotations
@@ -39,6 +41,7 @@ def _umbp_pool_report(config: Any) -> dict[str, Any]:
         # As each rank's pool derives it when the setting is empty: engines
         # started alike on one server report one group.
         "group": share_group_for(config, settings),
+        "transport": settings.transport,
         "share_ratio": settings.share_ratio,
         "fetch": settings.fetch,
     }
