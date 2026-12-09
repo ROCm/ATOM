@@ -248,6 +248,7 @@ def test_the_vote_is_none_unless_the_exchange_is_bound(monkeypatch, runner_modul
     runner._verifies_drafts = verifies
     monkeypatch.setattr(runner_module, "dp_greedy_vote", lambda b, v, g: ("vote", v, g))
     batch = types.SimpleNamespace(
+        has_prefill=False,
         total_seqs_num_prefill=0,
         is_mixed=False,
         temperatures=np.zeros(2, dtype=np.float32),
@@ -258,6 +259,10 @@ def test_the_vote_is_none_unless_the_exchange_is_bound(monkeypatch, runner_modul
     assert runner._dp_picks_vote(batch) == ("vote", True, False)
     runner.h2d_groups = {}
     assert runner._dp_picks_vote(batch) == ("vote", False, False)
+    # any prefill (a mixed step's included) is a no, before anything else
+    runner.h2d_groups = {"spec_decode": object()}
+    batch.has_prefill, batch.is_mixed, batch.total_seqs_num_prefill = True, True, 1
+    assert runner._dp_picks_vote(batch) is False
 
 
 def test_the_vote_is_the_verify_predicate_on_the_prepared_step(monkeypatch, mods):

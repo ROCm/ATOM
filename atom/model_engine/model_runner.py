@@ -4152,9 +4152,16 @@ class ModelRunner:
         on what `prepare_model` decides after the sync (whether the step scores
         drafts, as `_verify_spans` answers it, and whether every request is
         greedy, as `prepare_sample` reads it). None where the exchange is off,
-        the same on every rank: then no rank sends the field."""
+        the same on every rank: then no rank sends the field.
+
+        A rank with any prefill votes no: the DP-sharded head serves no such
+        step (`running_tokens_are_unified` is False on every rank once one
+        prefills), so the AND is False on exactly the steps no rank could take
+        the exchange on, and a mixed step never reaches it on any rank."""
         if not getattr(self, "_dp_picks_exchange", False):
             return None
+        if batch.has_prefill:
+            return False
         verifies = self.h2d_groups.get(
             "spec_decode"
         ) is not None and self._verifies_drafts(

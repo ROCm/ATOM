@@ -19,8 +19,9 @@ Two checks, CPU only:
   * simulated DP ranks with different batches (greedy / sampled decode, an
     idle rank's dummy, mixed prefill + decode, prefill) issue the same LM-head
     collectives on every step, in the same order, and record the DP sync
-    point right after the last of them, with and without the picks of
-    ATOM_DP_LM_HEAD_PICKS.
+    point right after the last of them: without the picks of
+    ATOM_DP_LM_HEAD_PICKS, with them, and with the exchange of
+    ATOM_DP_LM_HEAD_PICKS_EXCHANGE voted the way `sync_dp_metadata` reduces it.
 
 What the points buy on simulated GPUs (the collective order every rank meets,
 no deadlock): `test_dp_sync_order_simulation.py`.
@@ -77,6 +78,11 @@ def _forward_runner(runner_module, events, *, middle_chunk, drafter=None):
     r._record_kv_cache_ready = lambda batch: None
     if drafter is not None:
         r.drafter = drafter
+        # a runner that forks the context write calls through this seam
+        r._compute_draft_kv = lambda d, hidden, b: d.compute_draft_kv(
+            None, hidden, None
+        )
+        r._join_draft_kv = lambda: None
     return r
 
 
@@ -179,7 +185,9 @@ def _head(eh, group, log):
     return head
 
 
-def _rank_step(mods, monkeypatch, rank, batch_kind, *, step_prefill, picks_on):
+def _rank_step(
+    mods, monkeypatch, rank, batch_kind, *, step_prefill, picks_on, exchange, agreed
+):
     """Run one rank's `run_lm_head` for its batch; return the collectives it
     issued (`("all_gather" | "all_to_all", shape)`) and the DP sync points it
     recorded (`("sync point", None)`), in order."""
@@ -230,34 +238,63 @@ def _rank_step(mods, monkeypatch, rank, batch_kind, *, step_prefill, picks_on):
     monkeypatch.setattr(
         picks, "row_ids", lambda recv, dp, mr, r: torch.zeros(r, dtype=torch.int32)
     )
+    monkeypatch.setattr(
+        picks, "shard_best", lambda lg, off: torch.zeros(lg.shape[0], 2)
+    )
+    monkeypatch.setattr(
+        picks,
+        "source_winner",
+        lambda g, dp, total, start, r: torch.zeros(r, dtype=torch.int32),
+    )
     batch = types.SimpleNamespace(any_logprobs=False)
-    # `dp_greedy_verify` on this batch kind: a verify (spec) and every request
-    # greedy (no logprobs, constraints, relaxed acceptance or PCP here)
-    monkeypatch.setattr(rm, "dp_greedy_verify", lambda b, s, g: s is not None and g)
+    monkeypatch.setattr(
+        rm,
+        "dp_greedy_verify",
+        lambda b, s, g: mods.verify_head.dp_greedy_vote(b, s is not None, g),
+    )
+    monkeypatch.setattr(mods.verify_head, "has_constraints", lambda b: False)
+    monkeypatch.setattr(mods.verify_head, "get_pcp_world_size", lambda: 1)
     runner = object.__new__(rm.ModelRunner)
     runner._served = None
     runner.verify_head = None
-    runner.step_dp_sync = None
     head = _head(eh, group, log)
     runner._dp_picks_head = head if picks_on else None
+    runner.step_dp_sync = types.SimpleNamespace(
+        greedy_verify_across_dp=agreed if exchange else None
+    )
     runner.compute_logits = head
     runner.run_lm_head(batch, torch.zeros(rows, HIDDEN), greedy)
     return log
 
 
-@pytest.mark.parametrize("picks_on", [False, True])
+def _vote(kind):
+    """`ModelRunner._dp_picks_vote` for a batch kind (any prefill: no)."""
+    _, prefill, decode, greedy = kind
+    return (not prefill) and decode and greedy
+
+
+@pytest.mark.parametrize("mode", ["logits", "picks", "exchange"])
 @pytest.mark.parametrize("step", range(len(STEPS)))
 def test_ranks_with_different_batches_issue_the_same_head_collectives(
-    monkeypatch, mods, step, picks_on
+    monkeypatch, mods, step, mode
 ):
+    exchange = mode == "exchange"
     kinds = STEPS[step]
     step_prefill = any(k[1] for k in kinds)
+    agreed = all(_vote(k) for k in kinds)  # sync_dp_metadata's AND
     logs = []
     for rank, kind in enumerate(kinds):
         with monkeypatch.context() as m:
             logs.append(
                 _rank_step(
-                    mods, m, rank, kind, step_prefill=step_prefill, picks_on=picks_on
+                    mods,
+                    m,
+                    rank,
+                    kind,
+                    step_prefill=step_prefill,
+                    picks_on=mode != "logits",
+                    exchange=exchange,
+                    agreed=agreed,
                 )
             )
     names = [k[0] for k in kinds]
@@ -266,6 +303,8 @@ def test_ranks_with_different_batches_issue_the_same_head_collectives(
     # next step's gather follows them all, and nothing else of the head
     if step_prefill:
         assert logs[0] == [], "no rank shards the head on a step one prefills"
+    elif exchange and agreed:
+        assert [op for op, _ in logs[0]] == ["all_gather", "all_gather", "sync point"]
     else:
         assert [op for op, _ in logs[0]] == ["all_gather", "all_to_all", "sync point"]
 
