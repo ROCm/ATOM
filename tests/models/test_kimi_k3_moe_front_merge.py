@@ -341,6 +341,18 @@ def test_latent_view_reaches_only_view_taking_experts(make_block, takes_views):
     torch.testing.assert_close(expected, block.moe(x), rtol=0, atol=0)
 
 
+def test_experts_are_asked_about_views_once(make_block):
+    """The first merged step decides whether the latent view goes to the
+    experts; later steps reuse that answer instead of asking again."""
+    block = make_block(tp=2)
+    block.load()
+    x = torch.randint(-2, 3, (4, 16)).bfloat16()
+    block.moe(x)
+    del block.moe.experts.takes_views
+    block.moe(x)
+    assert not block.seen["routed_input"].is_contiguous()
+
+
 @pytest.mark.parametrize("rows", [4095, 4096])
 def test_front_merge_stops_at_the_row_bound(make_block, modules, rows):
     """The merged GEMM runs below `_FRONT_MERGE_MAX_ROWS` only; at the bound

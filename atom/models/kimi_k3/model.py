@@ -577,6 +577,9 @@ class KimiSparseMoeBlock(nn.Module):
             if self.use_latent_moe and self.shared_experts is not None
             else None
         )
+        # Whether `experts` takes the merged front's latent view. Read on the
+        # first merged step: the runner attaches SP MegaMoE after loading.
+        self._experts_take_views: bool | None = None
 
         # Dual-stream gate: overlap the shared-expert GEMMs (on alt_stream) with
         # the routed-expert path (on the main stream). Only meaningful when a
@@ -743,7 +746,9 @@ class KimiSparseMoeBlock(nn.Module):
         """The merged front's outputs; the latent row view goes to the experts
         as is only when the experts layer takes views."""
         gate_up, router_logits, routed_input = self.front_proj(hidden_states)
-        if not self.experts.takes_views:
+        if self._experts_take_views is None:
+            self._experts_take_views = self.experts.takes_views
+        if not self._experts_take_views:
             routed_input = routed_input.contiguous()
         return gate_up, router_logits, routed_input
 
