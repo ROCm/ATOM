@@ -420,8 +420,7 @@ def mxfp4_default_backends(monkeypatch):
 
 @pytest.fixture
 def projection(monkeypatch):
-    """`MLAAttention._q_proj_and_k_up_proj` and `forward_impl` (with its
-    `_rope_and_cache_plain`), the production
+    """`MLAAttention._q_proj_and_k_up_proj` and `forward_impl`, the production
     bodies, on a small layer with the GEMMs stubbed: ``(layer, namespace,
     seen)``. Shared by the K-up and NVFP4 MLA tests; its imports are local so
     that loading this conftest does not import `atom.model_ops.mla_fused`."""
@@ -449,7 +448,7 @@ def projection(monkeypatch):
     cls = next(
         n for n in tree.body if isinstance(n, ast.ClassDef) and n.name == "MLAAttention"
     )
-    method_names = {"_q_proj_and_k_up_proj", "forward_impl", "_rope_and_cache_plain"}
+    method_names = {"_q_proj_and_k_up_proj", "forward_impl"}
     methods = [
         n for n in cls.body if isinstance(n, ast.FunctionDef) and n.name in method_names
     ]
@@ -520,7 +519,6 @@ def projection(monkeypatch):
     layer.kv_shuffled = envs.ATOM_MLA_KV_SHUFFLED
     layer._decode_q_writer = writers["select_decode_q_writer"](layer)
     layer.use_seg_mla = layer._fused_q_head_pad = False
-    layer._nope_q_prestored = False
     layer.dcp_world_size, layer.padded_num_heads = 1, 4
     layer.is_sparse_mla = False
     layer._k_scale, layer._q_scale = torch.tensor(0.5), torch.tensor(2.0)
