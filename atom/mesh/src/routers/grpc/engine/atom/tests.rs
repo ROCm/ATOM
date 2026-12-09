@@ -445,7 +445,8 @@ async fn a_reply_past_4_mib_reaches_the_router() {
 /// A token stream nobody reads for a moment: h2 charges each unread DATA frame smaller
 /// than 256 bytes, which a token chunk is, against a budget of half the connection's
 /// window, and past it ends the connection for every request on it (GOAWAY
-/// too_many_data_frames). The client's window leaves room for them.
+/// too_many_data_frames). The client's window leaves room for them: with the 65,535
+/// bytes of an adaptive window the read below ends in that GOAWAY.
 #[tokio::test]
 async fn token_chunks_left_unread_for_a_moment_do_not_end_the_connection() {
     const CHUNKS: u32 = 600;
@@ -464,20 +465,23 @@ async fn token_chunks_left_unread_for_a_moment_do_not_end_the_connection() {
                 None => tokio::task::yield_now().await,
             }
         };
+        // Until the call is gone: a connection that ended closes its reply channel.
         for id in 0..CHUNKS {
-            call.send(Ok(chunk(&[id]))).await.unwrap();
+            if call.send(Ok(chunk(&[id]))).await.is_err() {
+                return;
+            }
         }
-        call.send(Ok(complete(&[], "eos"))).await.unwrap();
+        let _ = call.send(Ok(complete(&[], "eos"))).await;
     });
     let loads = PlanLoads::reserve(&plan, None);
     let (engine, mut request) = (GrpcEngine::new(), payload(true));
     let dispatched = engine.dispatch(&plan, loads, &mut request, context());
     let handle = dispatched.await.unwrap();
-    // Nobody reads while the chunks arrive.
-    tokio::time::sleep(Duration::from_millis(500)).await;
+    // Nobody reads until every chunk is sent and has had time to arrive.
+    sending.await.unwrap();
+    tokio::time::sleep(Duration::from_millis(100)).await;
 
     let read: Vec<_> = handle.collect().await;
-    sending.await.unwrap();
     let failed = read.iter().find_map(|item| item.as_ref().err());
     assert!(failed.is_none(), "{failed:?}");
     let ids: Vec<u32> = read

@@ -180,15 +180,21 @@ pub struct AtomClient {
 /// A stream's HTTP/2 receive window: the Session carries every request of an instance
 /// on one stream, in messages of any size.
 const STREAM_WINDOW: u32 = 16 * 1024 * 1024;
-/// A connection's. h2 ends a connection (GOAWAY too_many_data_frames) once the DATA
-/// frames smaller than 256 bytes that it holds unread, which a token chunk is, would
-/// cost more than half this window at 256 bytes each: a million such frames here, all
-/// streams together. That is sized for a whole instance's token streams left unread for
-/// seconds, not for a few frames: 1024 streams of up to 250 chunks a second each are
-/// 256,000 frames a second, which this window holds for about 4 s (128 MiB would for
-/// 1 s). It bounds what the router may buffer from one instance and allocates nothing.
-/// An adaptive window is not used: it starts both windows at 65,535 bytes whatever is
-/// set, which leaves room for some 128 unread chunks on the whole connection.
+/// A connection's. h2 (0.4.21; its budget follows this window from 0.4.19) ends a
+/// connection with GOAWAY too_many_data_frames once DATA frames under 256 bytes, which a
+/// token chunk is, have spent a budget of half this window, each the bytes it is short
+/// of 256: a frame held unread, until it is read; a frame that arrives on a stream the
+/// router has already reset (a cancelled request, a health check that timed out), for
+/// good. A frame of 256 bytes or more gives its excess back. That is about a million
+/// small frames here, against some 128 at the 65,535 bytes an adaptive window starts
+/// both windows at whatever is set, which is why none is used.
+///
+/// The size is for a whole instance's token streams left unread for seconds, and for
+/// what cancelled requests leave behind over a connection's life: 1024 streams of up to
+/// 250 chunks a second each are 256,000 frames a second, which this window holds for
+/// about 4 s (128 MiB would for 1 s). It is a bound for each connection and allocates
+/// nothing: this much payload unread at most, or about half of it in h2's bookkeeping
+/// where the frames are small.
 const CONNECTION_WINDOW: u32 = 512 * 1024 * 1024;
 
 impl AtomClient {
