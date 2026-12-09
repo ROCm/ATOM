@@ -4780,21 +4780,11 @@ class ModelRunner:
 
     def _check_can_recapture(self) -> None:
         """Raise why this rank cannot record its graphs again, before anything is dropped:
-        the device answers, the model, the buffers a capture stages and the attention
-        builder are there, there are sizes to capture, and the last capture's pool fits in
-        what is free once the old one is returned (with a quarter to spare)."""
+        the device answers, and the last capture's pool fits in what is free once the old
+        one is returned (with a quarter to spare). An engine that drained has just served
+        requests: its model, buffers and builder are there."""
         free = torch.cuda.mem_get_info()[0]  # raises when the device does not answer
         needed = self._graph_pool_bytes * 5 // 4
-        if self.model is None:
-            raise RuntimeError("no model")
-        if self.attn_metadata_builder is None:
-            raise RuntimeError("no attention metadata builder")
-        if not all(
-            name in self.forward_vars for name in ("input_ids", "positions", "outputs")
-        ):
-            raise RuntimeError("the buffers a capture stages are not allocated")
-        if not self.config.capture_sizes:
-            raise RuntimeError("there are no CUDA graph sizes to capture")
         if free + self._graph_pool_bytes < needed:
             raise RuntimeError(
                 f"{free / (1 << 30):.2f} GiB free, and the last graph pool took "
@@ -5508,11 +5498,11 @@ class ModelRunner:
             context.scheduled_tokens_gpu = batch_info.gpu[1:2]
             self.h2d_owner.finish()
         except BaseException:
-            # Nothing was served from this step: abandon the window and keep the owner
-            # usable, so a capture that fails leaves the runner able to serve eagerly
-            # and to capture again (`fail` would need the owner rebuilt).
+            # Nothing was served from this step: seal what it staged (the next `begin`
+            # waits for its copies), so a capture that fails leaves the owner usable for
+            # eager steps and a later capture. `fail` would need the owner rebuilt.
             try:
-                self.h2d_owner.abort()
+                self.h2d_owner.finish()
             except Exception:  # noqa: BLE001 - the owner is then failed, as it was
                 self.h2d_owner.fail()
             raise

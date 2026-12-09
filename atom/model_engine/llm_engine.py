@@ -355,16 +355,16 @@ class LLMEngine:
             scope.enter_context(self.core_mgr.drained(timeout))
             drained = time.perf_counter()
             # Every DP engine runs it in the same round of its loop: the capture runs the
-            # model's collectives. Each engine answers within its own watchdog
-            # (`capture_timeout`); twice that leaves room for the round all engines hold
-            # the command in and for the reply. A reply that is an error (a refusal)
-            # raises, and so does a wait for an earlier `dp_sync` command (nothing sent).
+            # model's collectives. `capture_timeout` is the command's timeout: each engine
+            # gives its ranks what is left of it (a little less than this wait,
+            # `engine_budget`), so a stuck rank is answered for, not waited out. A reply
+            # that is an error (a refusal) raises, and so does a wait for an earlier
+            # `dp_sync` command (nothing sent).
             try:
                 replies = self.core_mgr.broadcast_utility_command_sync(
                     RECAPTURE_CMD,
-                    timeout=2 * capture_timeout,
+                    timeout=capture_timeout,
                     dp_sync=True,
-                    capture_timeout=capture_timeout,
                 )
                 engines = [
                     {"engine": i, **reply["result"]} for i, reply in enumerate(replies)

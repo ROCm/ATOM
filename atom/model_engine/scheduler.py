@@ -5339,8 +5339,7 @@ class Scheduler:
         it is admitted; return how many. A drain holds the requests whose tier load
         landed (`_held_back`), and a capture that rewrites the pool would resume them
         against it. Raises, releasing none, while one's blocks are in use: a load into
-        them in flight, a KV connector holding the sequence, or its token in flight
-        through the pipeline."""
+        them in flight, or a KV connector holding the sequence."""
         # A load that landed since the last pass is settled here, as at the top of a tick.
         self._prioritize_ready_remote_kv_requests()
         owners = [seq for seq in self.waiting if seq.block_table]
@@ -5350,8 +5349,6 @@ class Scheduler:
                 in_use.append(f"{seq.id} (a load in flight)")
             elif not self._is_preemptable(seq):
                 in_use.append(f"{seq.id} (a connector holds it)")
-            elif seq.id in self._pp_inflight_token_block:
-                in_use.append(f"{seq.id} (its token is in the pipeline)")
         if in_use:
             raise RuntimeError(
                 f"cannot release the KV of {len(in_use)} waiting request(s) whose blocks "
@@ -5359,9 +5356,7 @@ class Scheduler:
             )
         for seq in owners:
             self.waiting.remove(seq)
-            reclaimed = self.preempt(
-                seq
-            )  # frees its blocks; it recomputes when admitted
+            reclaimed = self.preempt(seq)  # frees its blocks; it recomputes
             assert reclaimed, "the selected waiting KV owner became pinned"
             self._uncount_inflight_load(seq)
             self._early_load.note_gone(seq.id)

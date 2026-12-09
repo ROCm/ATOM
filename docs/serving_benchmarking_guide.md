@@ -77,7 +77,8 @@ moved:
 
 Body (all optional): `{"timeout": 300, "capture_timeout": 120}`, seconds in `(0, 3600]`:
 `timeout` bounds the drain, `capture_timeout` the capture itself: the watchdog of an engine
-waiting for its ranks (a rank stuck in a collective, or in a vote a stuck peer never reached).
+waiting for its ranks (a rank stuck in a collective, or in a vote a stuck peer never reached);
+the engines call it a little before `capture_timeout` is over, so that their answer arrives in time.
 It cannot tell a slow capture from a stuck one, and its verdict (`wedged`, below) is final: give
 it well more than the capture at start-up took (the `cudagraph capture ... cost` line of the log). One
 call at a time: a second one while the first runs is a 409.

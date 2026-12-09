@@ -50,9 +50,9 @@ PAUSE_GENERATION_CMD = "pause_generation"
 RESUME_GENERATION_CMD = "resume_generation"
 # Record the CUDA graphs again, in place, in one command.
 RECAPTURE_CMD = "recapture"
-# How long a rank may take to capture before the engine calls it stuck (a collective
-# whose peer failed never ends, nor a vote a stuck rank never reaches); the request's
-# ``capture_timeout`` overrides it.
+# How long a recapture's command may take before a rank that has not answered is called
+# stuck (a collective whose peer failed never ends, nor a vote a stuck rank never
+# reaches); `LLMEngine.recapture`'s ``capture_timeout`` overrides it.
 DEFAULT_CAPTURE_TIMEOUT_S = 120.0
 # What aiter's custom all-reduce raises when the ranks' captures registered unequal numbers
 # of graph buffers (a failed capture leaves its partial set; it is registered by position,
@@ -1091,9 +1091,9 @@ class EngineUtilityHandler:
         a restart recovers it (``restart_required``). A rank that cannot capture, or an
         engine that needs a restart already, refuses before anything is dropped.
         """
-        capture_timeout = checked_timeout(
-            args.get("capture_timeout", DEFAULT_CAPTURE_TIMEOUT_S)
-        )
+        # The command's own budget, as for every other command: its sender waits a
+        # little longer (`engine_budget`), so the answer below reaches it.
+        capture_timeout = _remaining_timeout(args, DEFAULT_CAPTURE_TIMEOUT_S)
         # What keeps this engine from capturing is told to its ranks, not answered here:
         # every rank of every engine takes part in the vote that refuses, or its peers wait.
         blocked = None
@@ -1119,12 +1119,18 @@ class EngineUtilityHandler:
                 RpcResult(payload.request_id, 0, error=repr(exc), unanswered=True)
             ]
         # A rank that gave no answer is stuck, or gone: wedged, whatever it was doing. One
-        # that answered with an error failed.
+        # that answered with an error failed; one the call was never sent to (no time
+        # left for it) changed nothing.
         values = [r.value for r in replies if r.ok]
         statuses = (
             {v["status"] for v in values}
             | {"wedged" for r in replies if r.unanswered}
-            | {"failed" for r in replies if not r.ok and not r.unanswered}
+            | {"refused" for r in replies if r.refused_before_writing}
+            | {
+                "failed"
+                for r in replies
+                if not (r.ok or r.unanswered or r.refused_before_writing)
+            }
         )
         status = next(s for s in ("wedged", "refused", "failed", "ok") if s in statuses)
         error = (

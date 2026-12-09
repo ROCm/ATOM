@@ -151,16 +151,40 @@ def test_an_engine_whose_ranks_all_recorded_their_graphs_reports_the_slowest():
     }
 
 
-def test_the_capture_has_one_timeout_that_is_the_watchdog():
+def test_the_ranks_watchdog_is_what_is_left_of_the_commands_timeout():
+    # As for every command: what its sender gave the engine (`timeout`, `deadline`).
     runners = _Runners(_rank(), _rank())
 
-    _recapture(_engine(_idle()), runners, capture_timeout=45)
+    _recapture(_engine(_idle()), runners, timeout=45)
 
     assert runners.timeouts["recapture_graphs"] == 45
-    # Without one in the request, the default.
+    # Without one in the command, the default.
     runners = _Runners(_rank(), _rank())
     _recapture(_engine(_idle()), runners)
     assert runners.timeouts["recapture_graphs"] == DEFAULT_CAPTURE_TIMEOUT_S
+
+
+def test_ranks_the_call_was_never_sent_to_changed_nothing():
+    # No time left for the call (`refused_before_writing`): not a failed capture.
+    class _NeverSent:
+        def utility_rpc(self, method, payload, timeout):
+            return [
+                RpcResult(
+                    payload.request_id,
+                    rank,
+                    error="no time left to send it",
+                    refused_before_writing=True,
+                )
+                for rank in range(2)
+            ]
+
+    engine = _engine(_idle())
+    dropped = []
+    engine.scheduler.block_manager.clear_cache = lambda: dropped.append(1)
+
+    reply = _recapture(engine, _NeverSent())
+
+    assert "no time left" in reply["error"] and dropped == [], "the index is kept"
 
 
 def test_the_prefix_index_is_dropped_after_a_capture_and_not_after_a_refusal(
@@ -231,7 +255,7 @@ def test_a_rank_that_does_not_answer_in_time_wedges_the_engine_and_says_so_at_on
     out = queue.Queue()
     handler = _handler(_engine(_idle()), _Runners(_rank(), _rank(), stuck={1}), out)
 
-    result = handler._handle_recapture({"capture_timeout": 5})["result"]
+    result = handler._handle_recapture({"timeout": 5})["result"]
 
     assert result["status"] == "wedged" and result["restart_required"] is True
     assert "timed out" in result["error"]
@@ -1122,9 +1146,9 @@ def test_recapture_drains_runs_the_command_in_one_dp_round_and_lifts_its_hold():
 
     assert mgr.log == [
         ("drain", 30),
-        (RECAPTURE_CMD, 100, {"dp_sync": True, "capture_timeout": 50}),
+        (RECAPTURE_CMD, 50, {"dp_sync": True}),
         ("reopen",),
-    ], "the command may take twice the capture's watchdog: the rest is derived"
+    ], "the capture's timeout is the command's: the engines derive theirs from it"
     assert report["recaptured"] is True and report["restart_required"] is False
     assert [e["engine"] for e in report["engines"]] == [0, 1]
     assert report["phases"]["capture_s"] == 3.5
@@ -1252,41 +1276,23 @@ def test_a_rank_says_why_it_cannot_capture_before_anything_is_dropped(
 ):
     gib = 1 << 30
 
-    def runner(**changed):
-        ready = {
-            "_graph_pool_bytes": 4 * gib,
-            "model": object(),
-            "attn_metadata_builder": object(),
-            "forward_vars": {"input_ids": 0, "positions": 0, "outputs": 0},
-            "config": SimpleNamespace(capture_sizes=[1, 2]),
-        }
-        return SimpleNamespace(**{**ready, **changed})
-
+    runner = SimpleNamespace(_graph_pool_bytes=4 * gib)
     check = model_runner.ModelRunner._check_can_recapture
     # The old pool (4) goes back first: 2 free + 4 covers the 5 a new one may take.
     monkeypatch.setattr(torch.cuda, "mem_get_info", lambda: (2 * gib, 100 * gib))
-    check(runner())
-    for changed, why in (
-        ({"model": None}, "no model"),
-        ({"attn_metadata_builder": None}, "no attention metadata builder"),
-        ({"forward_vars": {"input_ids": 0}}, "buffers a capture stages"),
-        ({"config": SimpleNamespace(capture_sizes=[])}, "no CUDA graph sizes"),
-    ):
-        with pytest.raises(RuntimeError, match=why):
-            check(runner(**changed))
+    check(runner)
     monkeypatch.setattr(torch.cuda, "mem_get_info", lambda: (gib // 2, 100 * gib))
     with pytest.raises(RuntimeError, match="0.50 GiB free"):
-        check(runner())
+        check(runner)
 
 
-def test_a_capture_step_that_cannot_be_built_abandons_its_window_and_keeps_the_owner(
+def test_a_capture_step_that_cannot_be_built_is_sealed_and_keeps_the_owner(
     model_runner,
 ):
     log = []
     owner = SimpleNamespace(
         begin=lambda: log.append("begin"),
         finish=lambda: log.append("finish"),
-        abort=lambda: log.append("abort"),
         fail=lambda: log.append("fail"),
     )
     runner = SimpleNamespace(h2d_owner=owner)
@@ -1296,17 +1302,17 @@ def test_a_capture_step_that_cannot_be_built_abandons_its_window_and_keeps_the_o
 
     with pytest.raises(KeyError, match="no step"):
         model_runner.ModelRunner._build_capture(runner, build)
-    assert log == ["begin", "abort"], "the owner stays usable for the next step"
+    assert log == ["begin", "finish"], "the owner stays usable for the next step"
 
-    def abort_fails():
-        log.append("abort")
-        raise RuntimeError("its copies did not finish")
+    def finish_fails():
+        log.append("finish")
+        raise RuntimeError("its copies could not be covered")
 
-    owner.abort = abort_fails
+    owner.finish = finish_fails
     log.clear()
     with pytest.raises(KeyError, match="no step"):
         model_runner.ModelRunner._build_capture(runner, build)
-    assert log == ["begin", "abort", "fail"], "then it is failed, as on main"
+    assert log == ["begin", "finish", "fail"], "then it is failed, as on main"
 
 
 def test_the_capture_block_tells_a_failure_before_graph_capture_is_left():
