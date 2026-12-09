@@ -536,7 +536,7 @@ def test_a_dp_sync_command_runs_in_a_round_the_group_holds():
         ), "nothing forwards while held"
 
 
-def test_a_command_the_group_finds_expired_runs_nowhere_and_a_late_copy_is_dropped():
+def test_a_command_the_group_finds_expired_runs_nowhere_and_a_late_copy_is_answered():
     # Rank 0's clock is 5 s ahead, so only it sees the deadline (1002) pass: the group
     # decides, the others do not run it either; rank 2's copy arrives after that.
     commands = {(r, 1): _dp_call(1, deadline=1002.0) for r in (0, 1, 3)}
