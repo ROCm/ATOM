@@ -34,6 +34,7 @@ import flydsl.expr as fx
 from flydsl.expr import const_expr, range_constexpr
 from flydsl.expr.typing import Int32, Int64
 
+from atom.models.kimi_k3.mono.config import KERNEL_TP
 from atom.models.kimi_k3.mono.kernels.attention import back as k2a
 from atom.models.kimi_k3.mono.kernels.attention.kda import (
     _SOURCES,
@@ -53,7 +54,7 @@ from atom.mono.device.ops import kernel_symbol, traced
 from atom.mono.device.ranks import peer_bases
 from atom.mono.device.stamps import stamp, stamp_begin, stamp_flush
 from atom.mono.device.sync import Mailbox, preg, sreg
-from atom.mono.plan.build_key import key_tuple, symbol_params
+from atom.mono.plan.build_key import key_tuple, parallel_tag, symbol_params
 from atom.mono.plan.execution import BLOCKS, THREADS, WAVES
 from atom.mono.plan.layout import PeerLayout, Writers, byte_layout
 from atom.mono.plan.trace import enter_stage
@@ -100,6 +101,9 @@ class K2Build:
     reduce: bool = field(default=True, metadata={"sym": "r"})
     diag: bool = field(default=False, metadata={"sym": "g"})
     timeline: bool = field(default=False, metadata={"sym": "t"})
+    # o_proj, shared_gate_up and shared_down are ``ptpc_fp8`` planes
+    # (``preshuffle``) with a per-row fp32 scale (``gemv`` ``w8``), else bf16
+    w8: bool = field(default=False, metadata={"sym": "q"})
 
 
 ABI = KernelAbi(
@@ -136,6 +140,12 @@ ABI = KernelAbi(
         "reset",
         "diag",
         "tl",
+        # o_proj / the shared experts' FP8 row scales (``w8``; 0 and unread
+        # without). Last: an argument ahead of others moves their kernarg
+        # offsets, and with them every bf16 build's schedule
+        "w_o_s",
+        "w_sgu_s",
+        "w_sd_s",
     )
 )
 
@@ -189,8 +199,9 @@ def stage_oproj(c, gi):
     once (one memory latency, not two), then the MFMAs, a token group's core
     rows at a time. A CTA with one task loads its own slab again for the
     round it skips (cache hits), not task 447's on 64 CTAs at once."""
-    # K2's bf16 GEMV weights (here, the MoE's early / shared down / up) a load
-    # two slabs of 8 rows (``gemv.chunk_ops`` paired)
+    # ``paired``, as K2's other GEMVs (the MoE's early, shared down and up): each
+    # bf16 load takes two slabs of 8 rows, whole 128 B lines (``gemv.chunk_ops``).
+    # An FP8 (``w8``) load is already one 512 B piece a wave, so it ignores ``paired``
     ops = [
         k2a.o_loads(c, k2a.o_task_or(gi, gi + BLOCKS * j), paired=True)
         for j in range(O_ROUNDS)
@@ -292,7 +303,7 @@ def build(key: K2Build):
         tls: fx.Array[fx.Int64, TL_POINTS, 16]
 
     keyed = key_tuple(key, _SOURCES)
-    name = kernel_symbol("k3_mono_k2", **symbol_params(key))
+    name = kernel_symbol("k3_mono_k2", **symbol_params(key), **parallel_tag(KERNEL_TP))
 
     @flyc.kernel(name=name, known_block_size=[THREADS, 1, 1])
     def k2(
@@ -326,6 +337,9 @@ def build(key: K2Build):
         reset: Int32,
         diag: Int64,
         tl: Int64,
+        w_o_s: Int64,
+        w_sgu_s: Int64,
+        w_sd_s: Int64,
     ):
         _ = keyed
         tid = fx.thread_idx.x
@@ -361,6 +375,7 @@ def build(key: K2Build):
             "delta": True,
             "reset": reset,
             "debug": False,
+            "w8": key.w8,
             "eps": key.eps,
             "out_eps": key.out_eps,
             "ln_eps": key.ln_eps,
@@ -410,6 +425,9 @@ def build(key: K2Build):
                 "w_ld": w_ld,
                 "w_sgu": w_sgu,
                 "w_sd": w_sd,
+                "w_o_s": w_o_s,
+                "w_sgu_s": w_sgu_s,
+                "w_sd_s": w_sd_s,
                 "w13": w13,
                 "w13s": w13s,
                 "w2": w2,
@@ -544,6 +562,9 @@ def build(key: K2Build):
         reset: Int32,
         diag: Int64,
         tl: Int64,
+        w_o_s: Int64,
+        w_sgu_s: Int64,
+        w_sd_s: Int64,
         stream: fx.Stream = _STREAM,
     ):
         _ = keyed
@@ -578,6 +599,9 @@ def build(key: K2Build):
             reset,
             diag,
             tl,
+            w_o_s,
+            w_sgu_s,
+            w_sd_s,
         ).launch(grid=(BLOCKS,), block=(THREADS,), stream=stream)
 
     ABI.check(k2, launch)

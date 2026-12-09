@@ -34,7 +34,10 @@ compressor (``normed_out``).
 Every elementwise step follows the original seam's rounding (aiter's
 ``mhc_fused_post_pre_delayed_rmsnorm``, then ATOM's ``quantize_fp8``); the mix
 projection and the sums of squares, split-K reductions, differ only in their
-split and order.
+split and order. One step is deferred: where the normed row feeds wqkv_a
+alone (``AttnPreBuild.norm_rstd``), x is quantized without the row's rstd,
+which q_norm and kv_norm take out of both latents as they normalize them --
+the same at every width, so a token's x8 does not depend on its step.
 """
 
 import functools
@@ -94,6 +97,7 @@ from atom.models.deepseek_v41.mono.kernels.token_par import (
 )
 from atom.models.deepseek_v41.mono.sources import SOURCES
 from atom.mono.device.gemv import acc_sum, acc_word
+from atom.mono.device.kernargs import stage_args
 from atom.mono.device.lane_max import lane_amax
 from atom.mono.device.mx import (
     AMAX_FLOOR,
@@ -148,7 +152,7 @@ from atom.mono.device.ring_gemv import (
 from atom.mono.device.stamps import stamp, stamp_begin, stamp_flush
 from atom.mono.device.sync import POLL_MAX, Mailbox, Quad, preg, publish, shift
 from atom.mono.plan.arith import sel
-from atom.mono.plan.build_key import key_tuple
+from atom.mono.plan.build_key import key_tuple, parallel_tag
 from atom.mono.plan.execution import BLOCKS, THREADS, WAVES, first_task, round_unit
 from atom.mono.plan.layout import pair_layout
 from atom.mono.plan.trace import enter_stage, note
@@ -197,11 +201,12 @@ WQKV0 = NORM0 + 8
 # q's 96 on the CTAs no slice holds, kv's 16 on slice CTAs 0 .. 15 (their
 # weights out only past the slice; kv_norm's path is not wq_b's)
 SLICE_X8_GB0 = 16
-# a ``slice_x8`` build's rows at most: past 12 (a 16-row tile) wqkv_a's poll of
-# every row's quads at once (``load_slice_x8``, 20 a thread) takes the K1's 256
-# VGPRs and spills to 28 B of scratch, which the widths refuse (18 and 24 rows
-# then took the original path); a wider step keeps the seam norm
-SLICE_X8_MAX_TOKENS = 12
+# the rows one poll of ``load_slice_x8`` takes at most: a 16-row tile's quads
+# at once (32 a thread) do not fit K1's VGPRs, so a wider tile polls its rows
+# this many at a time
+SLICE_X8_POLL_ROWS = 12
+# a ``slice_x8`` build's rows at most; a wider step keeps the seam norm
+SLICE_X8_MAX_TOKENS = 18
 QKV0 = (WQKV0 + WQKV_TASKS) % BLOCKS
 # kv_norm's tokens on CTAs of their own, apart from q_norm's: in the
 # layer kernel before wq_b's (from ``WQB_LAYER0``, or past the units:
@@ -375,16 +380,24 @@ class AttnPreBuild:
     embed_in: bool = False
 
     @property
+    def norm_rstd(self) -> bool:
+        """The seam's norm multiplies the row's rstd: only where its normed
+        row feeds the indexer and the compressor, whose projections no norm
+        follows. Elsewhere it feeds wqkv_a alone, whose q and kv latents
+        q_norm and kv_norm normalize, taking the row's scale out: x is
+        bf16(bf16(LIN) w), and no slice pushes the squares (LSSQ)."""
+        return self.feeds_index
+
+    @property
     def slice_x8(self) -> bool:
         """An ordinary sharded layer (it folds, feeds no indexer, takes no
-        embedding): seam A's slices hand wqkv_a its x themselves, as TK's QKV
-        takes it -- bf16(bf16(LIN) w) without the attention rstd (q_norm and
-        kv_norm cancel the row's scale), MXFP8 over a slice's 32 columns, each
-        word to its destination rank's X8G with its code in its tag
-        (``slice_direct_pair``, ``load_slice_x8``). No norm stage, no LIN /
-        LSSQ pushes, no X8 flag: wqkv_a waits on the words themselves.
-        At most ``SLICE_X8_MAX_TOKENS`` rows: ``load_slice_x8`` polls every
-        row's quads at once."""
+        embedding): seam A's slices hand wqkv_a its x themselves -- the
+        norm's x without the rstd (``norm_rstd``), MXFP8 over a slice's 32
+        columns, each word to its destination rank's X8G with its code in
+        its tag (``slice_direct_pair``, ``load_slice_x8``). No norm stage, no
+        LIN pushes, no X8 flag: wqkv_a waits on the words themselves.
+        At most ``SLICE_X8_MAX_TOKENS`` rows, ``load_slice_x8`` polling them
+        ``SLICE_X8_POLL_ROWS`` at a time."""
         return (
             self.shard
             and self.fold
@@ -424,6 +437,12 @@ K1_OWN = (
 
 
 TL_POINTS = 1 + len(TL_STAGES)
+
+# the arguments of the stages the layer kernel runs inside K2a, read at their
+# start (``kernargs.stage_args``): the late wq_b's, and ``stage_gate``'s --
+# seam A's gates and K2a's FFN gates alike
+WQB_LATE_ARGS = ("wqb", "wqb_s", "cos", "sin", "pos")
+GATE_ARGS = ("hc_scale", "hc_base", "post_out", "comb_out", "pre_out")
 
 
 ABI = KernelAbi(
@@ -612,11 +631,12 @@ def slice_input(c, task, idx):
                 acc = acc + ld_f32(a["pre_in"], t * HC + h) * rb
             outs.append(acc)
         put_out(c, "put_bf", "lin", t * HIDDEN + c0 + cc, outs)
-        # the squares of the bf16 values put, summed over the token's 16 lanes
-        ys = [bf16_round(v) for v in outs]
-        sq = butterfly(ys[0] * ys[0] + ys[1] * ys[1], (1, 2, 4, 8))
-        if idx % (COLS // 2) == 0:
-            put_out(c, "put", "lssq", t * SLICES + task, sq)
+        if const_expr(c["norm_rstd"]):
+            # the squares of the bf16 values put, summed over the token's 16 lanes
+            ys = [bf16_round(v) for v in outs]
+            sq = butterfly(ys[0] * ys[0] + ys[1] * ys[1], (1, 2, 4, 8))
+            if idx % (COLS // 2) == 0:
+                put_out(c, "put", "lssq", t * SLICES + task, sq)
         if const_expr(c["aux"]):
             # the drafter's tap: torch mean over the bf16 streams (sum in order, / 4)
             taps = []
@@ -667,24 +687,41 @@ def from_lane(v, k: int):
     return v
 
 
+def _ld_hand(ptr, i, dtype, cm):
+    """Element ``i`` of a hand-off buffer: ``ld_i32`` / ``ld_f32``'s load at
+    cache policy ``cm`` (``hand_cm``: CM_DEV in a launch that rereads its own
+    hand-offs -- a CU's resident line of the previous iteration is never
+    returned; 0, the default policy, elsewhere)."""
+    if cm:
+        return bo.buffer_load(rsrc(ptr), i, vec_width=1, dtype=dtype, cache_modifier=cm)
+    return bo.buffer_load(rsrc(ptr), i, vec_width=1, dtype=dtype)
+
+
 def slice_direct_loads(c, c0, q):
     """Thread q's inputs: lane group q / split's (row, columns c0 + 2 ..),
     every stream's residual pair (a word); its own streams' comb columns,
     post and pre gates."""
     a = c["args"]
+    # the launch's own hand-off rows reread by the same CU (run kernel):
+    # device scope (``hand_cm``); else the default policy
+    hcm = a.get("hand_cm", 0)
     split = slice_split(c["S"])
     g = q % split
     p = q // split
     t = p // (COLS // 2)
     col = c0 + 2 * (p % (COLS // 2))
-    res = [ld_i32(a["res_in"], ((t * HC + h) * HIDDEN + col) // 2) for h in range(HC)]
+    res = [
+        fx.Int32(_ld_hand(a["res_in"], ((t * HC + h) * HIDDEN + col) // 2, T.i32, hcm))
+        for h in range(HC)
+    ]  # fmt: skip
     own = range(HC // split)
     o = [g * (HC // split) + j for j in own]
     cm = [
-        [ld_f32(a["comb_in"], (t * HC + h) * HC + o[j]) for h in range(HC)] for j in own
-    ]
-    post = [ld_f32(a["post_in"], t * HC + o[j]) for j in own]
-    pre = [ld_f32(a["pre_in"], t * HC + o[j]) for j in own]
+        [fx.Float32(_ld_hand(a["comb_in"], (t * HC + h) * HC + o[j], T.f32, hcm)) for h in range(HC)]
+        for j in own
+    ]  # fmt: skip
+    post = [fx.Float32(_ld_hand(a["post_in"], t * HC + o[j], T.f32, hcm)) for j in own]
+    pre = [fx.Float32(_ld_hand(a["pre_in"], t * HC + o[j], T.f32, hcm)) for j in own]
     return res, cm, post, pre
 
 
@@ -702,6 +739,10 @@ def slice_direct_pair(c, task, q, got, wn0=None):
     # read here, not in the region below: a method call on ``c`` there would
     # make the rewriter carry ``c`` as the if's state
     slice_x8 = c.get("slice_x8", False)
+    norm_rstd = c["norm_rstd"]
+    # (run kernel) a row's two pend values: past the run's first iteration
+    # its previous iteration's MoE output (``layer_run.pend_of``)
+    pend_of = c.get("pend_of")
     split = slice_split(s)
     own = HC // split
     c0 = task * COLS
@@ -714,6 +755,8 @@ def slice_direct_pair(c, task, q, got, wn0=None):
         res, cm, post, pre = got
         r = [[bf_lo(w), bf_hi(w)] for w in res]
         pend = [pend_value(c, t, col + d, cc + d) for d in range(2)]
+        if const_expr(pend_of is not None):
+            pend = pend_of(t, col, pend)
         new = []
         for j in range_constexpr(own):
             o = g * own + j
@@ -739,9 +782,10 @@ def slice_direct_pair(c, task, q, got, wn0=None):
                 acc = acc + from_lane(pre[h % own] * new[h % own][d], h // own)
             outs.append(acc)
         ys = [bf16_round(v) for v in outs]
-        sq = butterfly(
-            ys[0] * ys[0] + ys[1] * ys[1], tuple(split * k for k in (1, 2, 4, 8))
-        )
+        if const_expr(norm_rstd):
+            sq = butterfly(
+                ys[0] * ys[0] + ys[1] * ys[1], tuple(split * k for k in (1, 2, 4, 8))
+            )
         taps = []
         if const_expr(c["aux"]):
             for d in range_constexpr(2):
@@ -788,7 +832,7 @@ def slice_direct_pair(c, task, q, got, wn0=None):
                 bo.buffer_store(
                     taps[d].to(fx.BFloat16), rsrc(a["aux"]), t * HIDDEN + col + d
                 )
-        if const_expr(not slice_x8):  # noqa: SIM102
+        if const_expr(norm_rstd):  # noqa: SIM102
             if q % (COLS // 2 * split) == 0:
                 put_out(c, "put", "lssq", t * SLICES + task, sq)
 
@@ -1220,7 +1264,8 @@ def lin_rstd(lane, got):
 
 @traced
 def stage_norm(c, t):
-    """The seam's RMSNorm (rstd ``lin_rstd``, bf16((x rstd) w); 256
+    """The seam's RMSNorm (rstd ``lin_rstd``, bf16((x rstd) w); bf16(x w)
+    where the rstd is deferred, ``AttnPreBuild.norm_rstd``; 256
     threads, 3 chunks of 8 at 8 t + 2048 c), then ATOM's quantize_fp8 of the bf16
     row (amax floored at AMAX_FLOOR, the ceil code, x / scale) -> x8 words and codes;
     the FFN seam (``ffn``, whose x8 K2b quantizes itself) stores the bf16 row as
@@ -1239,9 +1284,10 @@ def stage_norm(c, t):
     bases = [t * HIDDEN + fx.min(cols[ch], HIDDEN - 8) for ch in range(3)]
     # a chunk's 8 columns: 4 bf16-pair words, two 16-byte polls (two quads: the
     # base a multiple of 8); with the LSSQ partials one poll batch (``POLL_MAX``)
+    norm_rstd = c["norm_rstd"]
     words = c["poll"](
         [(c["lin"], Quad(bases[ch] // 4 + k), 2) for ch in range(3) for k in range(2)]
-        + lssq_specs(c["lssq"], t, lane)
+        + (lssq_specs(c["lssq"], t, lane) if norm_rstd else [])
     )
     xs = []
     for ch in range_constexpr(3):
@@ -1249,11 +1295,15 @@ def stage_norm(c, t):
         for w in words[2 * ch] + words[2 * ch + 1]:
             v += [bf_lo(w), bf_hi(w)]
         xs.append([(cols[ch] < HIDDEN).select(x, fx.Float32(0.0)) for x in v])
-    r = lin_rstd(lane, words[6:])
+    if const_expr(norm_rstd):
+        r = lin_rstd(lane, words[6:])
     rows = []
     for ch in range_constexpr(3):
         col = fx.min(cols[ch], HIDDEN - 8)
-        ys = [bf16_round((xs[ch][j] * r) * wts[ch][j]) for j in range(8)]
+        if const_expr(norm_rstd):
+            ys = [bf16_round((xs[ch][j] * r) * wts[ch][j]) for j in range(8)]
+        else:
+            ys = [bf16_round(xs[ch][j] * wts[ch][j]) for j in range(8)]
         amax = fx.Float32(0.0)
         for y in ys:
             amax = fx.max(amax, abs(y))
@@ -1711,27 +1761,35 @@ def load_slice_x8(c, t0, n, rows):
     """A ``slice_x8`` build's x8: tokens t0 .. t0 + n's words from this rank's
     X8G (every rank's slices put them, ``slice_direct_pair``) into LDS ``xl``,
     and each 32 columns' code from its words' tags into ``xsl``: one poll of
-    every thread's quads (one batch at 6 rows), no flag and no second round
-    trip for the codes."""
+    every thread's quads of up to ``SLICE_X8_POLL_ROWS`` rows (one batch at 6
+    rows), no flag and no second round trip for the codes; a wider tile's
+    rows a poll of that many at a time."""
+    for r0 in range_constexpr(0, rows, SLICE_X8_POLL_ROWS):
+        _poll_slice_rows(c, t0, n, r0, min(SLICE_X8_POLL_ROWS, rows - r0))
+    gpu.barrier()
+
+
+def _poll_slice_rows(c, t0, n, r0, rows):
+    """``load_slice_x8``'s rows r0 .. r0 + rows: one poll of their quads,
+    then their words and codes into LDS."""
     tid, groups = c["tid"], HIDDEN // 32
     nq = rows * X8_WORDS // 2
     qs = [tid + THREADS * i for i in range(-(-nq // THREADS))]
     specs = []
     for e in qs:
         e = fx.min(e, nq - 1)
-        r, w = e // (X8_WORDS // 2), e % (X8_WORDS // 2) * 2
+        r, w = r0 + e // (X8_WORDS // 2), e % (X8_WORDS // 2) * 2
         tok = fx.min(plus(t0, fx.min(r, n - 1)), c["S"] - 1)
         specs.append((c["x8g"], Quad((tok * X8_WORDS + w) // 2), 2))
     got = c["poll_coded"](specs)
     for i, e in enumerate(qs):
-        r, w = e // (X8_WORDS // 2), e % (X8_WORDS // 2) * 2
+        r, w = r0 + e // (X8_WORDS // 2), e % (X8_WORDS // 2) * 2
         vals, code = got[i]
         _store_if(e < nq, fx.Vector.from_elements(vals, fx.Int32),
                   c["xl"] + (r * lds_row(X8_WORDS) + w))  # fmt: skip
         # a group's 8 words: its first quad's thread lands the code
         _store_if((e < nq) & (e % 4 == 0), code,
                   c["xsl"] + (r * lds_row(groups) + w // 8))  # fmt: skip
-    gpu.barrier()
 
 
 def load_q_latent(c, t0=0, n=None):
@@ -2542,7 +2600,6 @@ def kv_norm_token(c, co, t):
         publish(c["put"], c["krdy"], step_token(co, t), 1, c["tid"] == 0)
 
 
-@traced
 def wqb_ring_groups(cta0: int) -> int:
     """Row groups a wave runs (``RingGeometry.groups``) of the ring placed on
     CTAs ``cta0`` .. (``run_wqb_ring``): its tasks, a wave each on every CTA
@@ -2649,6 +2706,7 @@ def run_wqb_late(c, key, bid):
     scorer's before them), its weights issued here: the ring there where wq_b
     is one (``wqb_ring``, ``wqb_ring_groups`` a wave; its index query and
     head weights already run)."""
+    stage_args(c, WQB_LATE_ARGS)
     dims = c["d"]
     enter_stage("k1.wq_b")
     wqb_ctas = BLOCKS - WQB_LAYER0
@@ -2728,6 +2786,9 @@ def run_seam_a_gates(c, co, bid, own_n, base=GATE0):
     (GDONE) in the layer kernel: only seam F reads them. K1 alone: a CTA's
     tokens a wave each (``gate_tokens``), so the gates keep to the CTAs
     before wqkv_a's units."""
+    # the gates' own reads, on the context they run on (``co``: a
+    # token-parallel build's own rows)
+    stage_args(co, GATE_ARGS)
     enter_stage("k1.gate")
     if const_expr(c["fused"]):
         for t in range(first_task(bid, base), own_n, BLOCKS):
@@ -2778,14 +2839,16 @@ def _index_quant(c, key, bid, tasks):
 @traced
 def run_attn_pre(
     c, co, key, tls, tl0, nbl, gates=True, after_norm=None, q_apart=False,
-    wqb0=WQB_LAYER0,
+    wqb0=WQB_LAYER0, proj_split=False,
 ):  # fmt: skip
     """K1's stages, in order, on context ``c`` (``co``: the own-rows view of a
     token-parallel build, else ``c``); ``timeline`` stamps from point ``tl0`` +
     1, ``nbl`` an indexer layer's normed-row LDS (``stage_iw``). ``gates``:
     seam A's gates after wqkv_a (else the caller runs ``run_seam_a_gates``
     later). ``after_norm``: the layer kernel's work on the normed rows (its
-    compressor's projection), after the norm's stages, before wqkv_a.
+    compressor's projection), after the norm's stages, before wqkv_a;
+    ``proj_split`` (one token tile): on the CTAs without a wqkv_a task there,
+    on the others past their wqkv_a task (``layer.split_projection``).
     ``q_apart``: the q path apart from that projection (``APART_*``).
     ``wqb0``: the layer kernel's wq_b first CTA (its plain layer's,
     ``mla_rowgroup_stage.wqb_place``)."""
@@ -2849,17 +2912,23 @@ def run_attn_pre(
     ):
         stage_norm(co, t)
     stamp(timeline, tls, tid, tl0 + 2)
-    if const_expr(after_norm is not None):
+    assert not proj_split or (after_norm is not None and len(own_tiles) == 1)
+    wqkv0 = GATE0 if slice_x8 else WQKV0
+    if const_expr(proj_split):
+        after_norm(round_unit(bid, wqkv0, WQKV_TASKS) >= WQKV_TASKS)
+    elif const_expr(after_norm is not None):
         after_norm()
     enter_stage("k1.wqkv_a")
     # a CTA's wqkv task (at most one): its weights in flight before the
     # normed row's wait
     if const_expr(len(own_tiles) == 1):
-        wqkv_task = round_unit(bid, GATE0 if slice_x8 else WQKV0, WQKV_TASKS)
+        wqkv_task = round_unit(bid, wqkv0, WQKV_TASKS)
         if wqkv_task < WQKV_TASKS:
             wqkv_ops = gemv_fp8_loads(co, a["wqkv"], a["wqkv_s"], HIDDEN, wqkv_task)
             load_seam_x8(co, 0, own_rows_lds)
             stage_wqkv(co, wqkv_task, wqkv_ops, 0, own_n)
+        if const_expr(proj_split):
+            after_norm(wqkv_task < WQKV_TASKS)
     elif const_expr(q_apart):
         # a task a CTA, its tiles in series on its weights: q's, then kv's
         for task, first in ((round_unit(bid, APART_Q0, Q_TASKS), 0),
@@ -2870,6 +2939,15 @@ def run_attn_pre(
                 for t0, n in own_tiles:
                     load_seam_x8(co, t0, n)
                     stage_wqkv(co, first + task, ops, t0, n)
+    elif const_expr(slice_x8):
+        # a slice_x8 seam's x is ready as the slices end: a task a CTA from
+        # GATE0 (off the slice CTAs, as one tile's), its tiles in series
+        wqkv_task = round_unit(bid, wqkv0, WQKV_TASKS)
+        if wqkv_task < WQKV_TASKS:
+            wqkv_ops = gemv_fp8_loads(co, a["wqkv"], a["wqkv_s"], HIDDEN, wqkv_task)
+            for t0, n in own_tiles:
+                load_seam_x8(co, t0, n)
+                stage_wqkv(co, wqkv_task, wqkv_ops, t0, n)
     elif const_expr(wqkv_fits_apart(own_n)):
         ntiles = len(own_tiles)
         # q's CTAs before q_norm's, kv's past kv_norm's
@@ -3110,6 +3188,7 @@ def attn_pre_context(
         "fan": {}, "shard_f": False, "dst": None,  # outputs put locally (``put_out``)
         "args": args,
         "fold": key.fold, "index": key.feeds_index, "aux": key.aux, "ffn": False,
+        "norm_rstd": key.norm_rstd,
         "normed_out": key.normed_out,
         "normed_gather": key.normed_out and key.tok_par,
         "tap_plane": key.tap_plane, "embed_in": key.embed_in,
@@ -3174,11 +3253,17 @@ def shard_seam(c, peer, bases, sym, gate):
     c["pmixg_fan"] = [preg(b, peer, gate) for b in bases]
 
 
-def attn_pre_args(*values) -> dict:
-    """K1's kernel arguments by name (``ABI`` order, less the shared tail)."""
+def attn_pre_args(key: AttnPreBuild, *values) -> dict:
+    """K1's kernel arguments by name (``ABI`` order, less the shared tail);
+    an FP8 pool's ``ring_off`` the build's 0: its ring a plane of its own
+    from its first row (``V41PoolGeometry.window``), a BF16 pool's the
+    launch's."""
     names = ABI.names[: ABI.names.index("scratch")]
     assert len(values) == len(names)
-    return dict(zip(names, values))
+    out = dict(zip(names, values))
+    if key.kv_fp8:
+        out["ring_off"] = 0
+    return out
 
 
 @builds(AttnPreBuild, ABI)
@@ -3215,6 +3300,7 @@ def build_attn_pre(key: AttnPreBuild):
         sh=int(key.shard),
         e=int(key.embed_in),
         **marks,
+        **parallel_tag(key.tp),
     )
 
     @flyc.kernel(name=name, known_block_size=[THREADS, 1, 1])
@@ -3237,6 +3323,7 @@ def build_attn_pre(key: AttnPreBuild):
         smem = alloc.allocate(Smem)
         lds = {name: getattr(smem, name).peek() for name in members}
         args = attn_pre_args(
+            key,
             res_in, pend, post_in, comb_in, pre_in, hc_fn, hc_scale, hc_base, attn_w,
             wqkv, wqkv_s, qn_w, kvn_w, wqb, wqb_s, cos, sin, pos, ring, ring_scale,
             ring_rows, ring_off, res_out, post_out, comb_out, pre_out, q_out,
