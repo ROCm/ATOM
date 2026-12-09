@@ -713,9 +713,9 @@ class KimiSparseMoeBlock(nn.Module):
         self, hidden_states: torch.Tensor
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         """The merged front's outputs; the latent row view goes to the experts
-        as is only when their method hands it straight to AITER."""
+        as is only when the experts layer takes views."""
         gate_up, router_logits, routed_input = self.front_proj(hidden_states)
-        if not self.experts.quant_method.takes_views:
+        if not self.experts.takes_views:
             routed_input = routed_input.contiguous()
         return gate_up, router_logits, routed_input
 

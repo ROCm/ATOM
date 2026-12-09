@@ -538,8 +538,8 @@ def _select_logical(
 
 class FusedMoEMethodBase(QuantizeMethodBase):
     apply_takes_out = False
-    # Whether apply() hands a strided `x` straight to AITER's fused_moe, so a
-    # caller holding a row view may pass it without a copy.
+    # Whether apply() hands a strided `x` straight to AITER's fused_moe; see
+    # `FusedMoE.takes_views` for the layer as a whole.
     takes_views = False
 
     # Set by a method that fixes OCP E4M3 bytes up to E4M3FNUZ after loading.
@@ -4939,6 +4939,18 @@ class FusedMoE(torch.nn.Module):
             and get_current_atom_config().enable_dp_attention
         )
 
+    @property
+    def takes_views(self) -> bool:
+        """Whether a caller may pass a strided row view: the method hands it to
+        AITER as is, and no DP/PCP gather or SP MegaMoE reads it first (those
+        read `numel()` contiguous elements from `data_ptr()`)."""
+        return (
+            self.quant_method.takes_views
+            and self.sp_mega_moe is None
+            and not self.gathers_dp_rows
+            and not self.moe_parallel_config.pcp_merge
+        )
+
     def _load_per_tensor_weight_scale(
         self,
         shard_id: str,
@@ -5973,8 +5985,6 @@ class FusedMoE(torch.nn.Module):
         # SP marks its dummy and captured passes split too.
         split = merge and context.pcp_split and (pcp or sp_is_enabled())
         if split:
-            # The gather sends numel() contiguous elements from data_ptr().
-            hidden_states = hidden_states.contiguous()
             rows = pack_routed_rows(
                 self.quant_method.routed_rows_wire,
                 hidden_states,
@@ -6067,8 +6077,6 @@ class FusedMoE(torch.nn.Module):
             ctx = get_forward_context()
             dp_group = get_dp_group()
             dp_eager_mode = not ctx.context.running_tokens_are_unified
-            # The gather sends numel() contiguous elements from data_ptr().
-            hidden_states = hidden_states.contiguous()
             rows = pack_routed_rows(
                 self.quant_method.routed_rows_wire,
                 hidden_states,
@@ -6146,9 +6154,7 @@ class FusedMoE(torch.nn.Module):
         if self.sp_mega_moe is not None and self.sp_mega_moe.runs(
             hidden_states.shape[0]
         ):
-            return self.sp_mega_moe.forward(
-                self, hidden_states.contiguous(), router_logits
-            )
+            return self.sp_mega_moe.forward(self, hidden_states, router_logits)
 
         if get_dp_group().world_size > 1:
             return self.forward_impl_graph(

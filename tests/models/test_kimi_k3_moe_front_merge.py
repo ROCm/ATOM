@@ -31,7 +31,7 @@ class _Kernel(nn.Module):
     def __init__(self, *args, **kwargs):
         super().__init__()
         self.fn = lambda x: x
-        self.quant_method = SimpleNamespace(takes_views=True)
+        self.takes_views = True
 
     def forward(self, *args, **kwargs):
         return self.fn(*args, **kwargs)
@@ -328,11 +328,11 @@ def test_row_sharded_moe_keeps_the_split_front(make_block):
 
 @pytest.mark.parametrize("takes_views", [True, False])
 def test_latent_view_reaches_only_view_taking_experts(make_block, takes_views):
-    """The merged front hands the experts its latent row view only when their
-    method takes views; any other method gets dense rows."""
+    """The merged front hands the experts its latent row view only when the
+    experts layer takes views; any other layer gets dense rows."""
     block = make_block(tp=2)
     block.load()
-    block.moe.experts.quant_method.takes_views = takes_views
+    block.moe.experts.takes_views = takes_views
     x = torch.randint(-2, 3, (4, 16)).bfloat16()
     expected = block.moe(x)
     latent = block.seen["routed_input"]

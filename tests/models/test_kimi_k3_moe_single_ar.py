@@ -271,50 +271,24 @@ def test_merged_front_view_reaches_production_mxfp4(
     torch.testing.assert_close(actual, block.moe(x), rtol=0, atol=0)
 
 
-class _Gathered(Exception):
-    pass
-
-
-@pytest.mark.parametrize("gather", ["dp", "pcp"])
-def test_gathers_pack_contiguous_rows(real_experts, modules, monkeypatch, gather):
-    """A DP/PCP gather sends `numel()` contiguous elements from `data_ptr()`,
-    so the rows it packs are dense even when the caller passed a view."""
-    moe = modules.moe
+@pytest.mark.parametrize("case", ["direct", "triton", "dp", "pcp", "sp"])
+def test_only_a_direct_non_gathering_layer_takes_views(
+    real_experts, modules, monkeypatch, case
+):
+    """A DP/PCP gather or SP MegaMoE reads `numel()` contiguous elements from
+    `data_ptr()`, so a layer that runs one reports `takes_views` False, as does
+    a method that does not; the caller then copies."""
     _direct_mxfp4(real_experts, modules, monkeypatch)
-    real_experts.quant_method.routed_rows_wire = None
-    packed = []
-
-    def pack(wire, hidden_states, *rest):
-        packed.append(hidden_states)
-        raise _Gathered
-
-    monkeypatch.setattr(moe, "pack_routed_rows", pack)
-    if gather == "dp":
-        monkeypatch.setattr(moe, "get_dp_group", lambda: SimpleNamespace(world_size=2))
+    if case == "triton":
+        real_experts.quant_method.use_triton = True
+    elif case == "dp":
         real_experts.moe_parallel_config.dp_size = 2
-        moe.get_forward_context().context.running_tokens_are_unified = True
-        moe.get_current_atom_config().enable_dp_attention = True
-    else:
+        modules.moe.get_current_atom_config().enable_dp_attention = True
+    elif case == "pcp":
         real_experts.moe_parallel_config.pcp_merge = True
-        moe.get_forward_context().context.pcp_split = True
-        monkeypatch.setattr(moe, "get_pcp_group", lambda: SimpleNamespace(world_size=2))
-    x = torch.arange(3 * 24).reshape(3, 24).bfloat16()[:, 8:16]
-    with pytest.raises(_Gathered):
-        real_experts.forward_impl(x, torch.ones(3, 2).bfloat16())
-    assert packed[0].is_contiguous()
-    torch.testing.assert_close(packed[0], x, rtol=0, atol=0)
-
-
-def test_sp_mega_moe_gets_contiguous_rows(real_experts, modules, monkeypatch):
-    _direct_mxfp4(real_experts, modules, monkeypatch)
-    seen = []
-    real_experts.sp_mega_moe = SimpleNamespace(
-        runs=lambda rows: True,
-        forward=lambda layer, x, logits: seen.append(x) or x,
-    )
-    x = torch.ones(3, 24).bfloat16()[:, 8:16]
-    real_experts.forward_impl(x, torch.ones(3, 2).bfloat16())
-    assert seen[0].is_contiguous()
+    elif case == "sp":
+        real_experts.sp_mega_moe = SimpleNamespace()
+    assert real_experts.takes_views is (case == "direct")
 
 
 def test_split_pass_does_not_take_the_destination(real_experts, modules, monkeypatch):
