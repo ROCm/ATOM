@@ -9,6 +9,7 @@ the utility handler; the manager half (close, poll, reopen on exit / exception /
 manager whose engines answer from a script.
 """
 
+import pickle
 import queue
 import threading
 from types import SimpleNamespace
@@ -572,30 +573,68 @@ def test_a_partly_refused_drain_reopens_only_the_engines_that_took_it():
     assert mgr.sent[-1] == (RESUME_GENERATION_CMD, [1])
 
 
-def test_the_manager_sends_a_utility_command_to_the_engines_it_names():
-    """``_broadcast_and_wait`` honours ``_ranks`` (the resume of a drain goes to the engines that took it only)."""
+def _wired(engine_count=3):
+    """A manager whose real `_broadcast_and_wait` and `broadcast_utility_command` run: only
+    the control socket is faked, and every engine answers at once that it drained."""
     mgr = CoreManager.__new__(CoreManager)
     mgr.label = "mgr"
-    mgr.control_sockets = [0, 1, 2]
+    mgr.control_sockets = [0] * engine_count
     mgr._rpc_router = RpcResponseRouter()
-    mgr._drain_lock = threading.Lock()
-    mgr._weight_sync_dispatch_token = None
+    mgr._drain_lock, mgr.pp_size, mgr._pd = threading.Lock(), 1, False
+    mgr._weight_sync_dispatch_token = object()
     mgr._weight_sync_context = SimpleNamespace(active=False)
-    sent = []
+    mgr.sent = []
 
-    def send(cmd, *, _ranks=None, request_id=None, **kwargs):
-        sent.append(list(_ranks))
-        for rank in _ranks:
-            mgr._rpc_router.route(request_id, (rank, {"cmd": cmd}))
+    def send_control(rank, payload, copy=False):
+        _, body = pickle.loads(payload)
+        mgr.sent.append((body["cmd"], body.get("mode"), rank))
+        reply = {"cmd": body["cmd"], "drained": True}
+        mgr._rpc_router.route(body["request_id"], (rank, reply))
 
-    mgr.broadcast_utility_command = send
+    mgr._send_control = send_control
+    return mgr
 
-    assert (
-        len(mgr.broadcast_utility_command_sync(RESUME_GENERATION_CMD, _ranks=[0, 2]))
-        == 2
-    )
+
+def test_the_drain_sends_its_pause_and_resume_through_the_real_broadcast():
+    """`drained()` is the one sender `mode="drain"` is not refused for (the dispatch
+    token of its round trips), and its commands reach every engine."""
+    mgr = _wired()
+
+    with mgr.drained(5.0):
+        assert mgr.sent == [(PAUSE_GENERATION_CMD, "drain", r) for r in range(3)]
+
+    assert mgr.sent[3:] == [(RESUME_GENERATION_CMD, "drain", r) for r in range(3)]
+    assert not mgr._drain_lock.locked()
+
+
+def test_only_the_drain_names_the_engines_a_command_goes_to():
+    """``_broadcast_and_wait`` honours ``_ranks`` (the resume of a drain goes to the engines
+    that took it only); the public entry sends to every engine."""
+    mgr = _wired()
+
+    assert len(mgr._broadcast_and_wait(RESUME_GENERATION_CMD, 5.0, _ranks=[0, 2])) == 2
+    assert [rank for _, _, rank in mgr.sent] == [0, 2]
     assert len(mgr.broadcast_utility_command_sync(RESUME_GENERATION_CMD)) == 3
-    assert sent == [[0, 2], [0, 1, 2]]
+    with pytest.raises(ValueError, match="every engine"):
+        mgr.broadcast_utility_command_sync(RESUME_GENERATION_CMD, _ranks=[0])
+
+
+def test_a_resume_that_fails_is_what_is_raised_and_the_lock_is_released():
+    sent = []
+    mgr = _manager(sent, polls=[[True, True]])
+    answer = mgr._broadcast_and_wait
+
+    def no_resume(cmd, timeout=300.0, _ranks=None, **kwargs):
+        if cmd == RESUME_GENERATION_CMD:
+            raise TimeoutError("no reply from DP rank 1")
+        return answer(cmd, timeout, _ranks=_ranks, **kwargs)
+
+    mgr._broadcast_and_wait = no_resume
+
+    with pytest.raises(TimeoutError, match="no reply from DP rank 1"), mgr.drained(5.0):
+        sent.append("body")
+
+    assert "body" in sent and not mgr._drain_lock.locked(), "the next drain can start"
 
 
 def test_a_group_with_an_idle_engine_drains_when_the_busy_one_finishes():

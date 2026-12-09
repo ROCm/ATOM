@@ -47,7 +47,7 @@ How C is detected, and what it leaves behind:
   accepted are sent nothing.
 - **A failure of the drain's own change** is undone: a timeout after every engine accepted reopens admission on all of
   them (also not paused, so it only undoes the drain) and raises `TimeoutError`; so does an exception in the body (the
-  scope's exit always resumes). If the first send itself fails, so that which engines closed is unknown, the resume goes
+  scope's exit always resumes). If a poll itself fails, so that which engines closed is unknown, the resume goes
   to all of them.
 
 **Ownership and mutual exclusion are by construction.** There is no pause id and no owner check: the scope is the
@@ -62,9 +62,12 @@ in `DRAIN_EXCLUSIVE_UTILITY_CMDS` (`pause_generation(mode="keep")`, `weights_sto
   request that has produced no token stays in the scheduler's waiting queue, in order (`_held_back`), and Phase 2 steps
   over it with the existing `prefix_waiters` bookkeeping. `is_finished()` / `has_forward_work()` do not count it as
   work. Running requests, a chunked prefill under way and a preempted request that has produced tokens are scheduled as
-  before, so they finish; an aborted request is reclaimed as always. Aborts, shutdown, metrics and the DP load
-  accounting see a held request as a waiting one. Under data parallelism the engines keep stepping together (an engine
-  with nothing to run takes dummy forwards while a peer still finishes), so no group-wide state is needed.
+  before, so they finish; an aborted request is reclaimed as always. Aborts, metrics and the DP load
+  accounting see a held request as a waiting one; a shutdown does not wait for it. Under data parallelism the engines
+  keep stepping together (an engine with nothing to run takes dummy forwards while a peer still finishes), so no
+  group-wide state is needed. For the same reason "drained" means that no request runs, not that the runners are
+  silent: a held request that is aborted while the body runs is reclaimed by a pass, which under data parallelism
+  is a dummy forward on every engine.
 - **KV connector (P/D, offload).** A request whose remote-KV receive or tier load is already in flight finishes and
   settles; a waiting request that has not started is held by `_held_back`: neither the admission pass, early-load
   prefetch (`_early_load_candidate`), mixed-decode promotion nor remote-KV page-pressure preemption starts it until the
