@@ -26,11 +26,14 @@ except ImportError:  # an aiter without the sampled kernels
 # The smallest band it takes (MI355X, k=2048, causal rows, aiter 479bba3b0):
 # from 320 rows over 64K columns up, the stable sampled select took 0.52-0.84x
 # of the one-block kernel's time; at 256 rows it was 0.92-1.04x up to 96K
-# columns. Narrower bands were not measured. The sampled plan follows the
-# pitch, not where rows end: a band whose rows all ended within 4K of a
-# 96K-128K plane took 1.7-2.0x, so the width test reads the band's longest row.
+# columns. Narrower bands were not measured. Its time has a floor set by the
+# pitch, so a band must also be full: its row ends summed over rows x width.
+# Over 64K-128K planes and 320-2048 rows, bands at most 0.12 full took
+# 0.79-1.46x (rows all in the first 4K columns: up to 2.0x); from 0.23 full,
+# 0.52-1.11x, the top end on a 64K plane with half the rows short.
 MIN_ROWS = 320
 MIN_WIDTH = 65536
+MIN_FILL = 0.2
 
 # The stable emit needs aiter's `stable` sampled mode; an aiter without it
 # keeps the one-block kernel.
@@ -47,16 +50,17 @@ def _supports(rows: int, pitch: int, k: int, device: int) -> bool:
     return bool(topk_sampled_supports(rows, pitch, k, device))
 
 
-def takes(scores: torch.Tensor, k: int, longest: int | None = None) -> bool:
-    """Whether `stable_sampled_topk` serves this band: tall, its longest row
-    (`longest`; the plane's width when not known) wide, a shape the sampled
-    kernels take, and eager (DSA prefill indexing runs eager; the sampled path
-    was not validated under graph capture)."""
+def takes(scores: torch.Tensor, k: int, fill: float | None = None) -> bool:
+    """Whether `stable_sampled_topk` serves this band: tall, wide, full
+    (`fill`, when known), a shape the sampled kernels take, and eager (DSA
+    prefill indexing runs eager; the sampled path was not validated under
+    graph capture)."""
     rows, width = scores.shape
     return (
         _STABLE
         and rows >= MIN_ROWS
-        and (width if longest is None else longest) >= MIN_WIDTH
+        and width >= MIN_WIDTH
+        and (fill is None or fill >= MIN_FILL)
         and not torch.cuda.is_current_stream_capturing()
         and _supports(rows, scores.stride(0), k, scores.get_device())
     )

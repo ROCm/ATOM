@@ -253,7 +253,7 @@ def _score_paged(
             and sampled_select.takes(
                 scores,
                 topk,
-                None if rows.band_widths is None else rows.band_widths[index],
+                None if rows.band_fills is None else rows.band_fills[index],
             )
         ):
             sampled_select.stable_sampled_topk(

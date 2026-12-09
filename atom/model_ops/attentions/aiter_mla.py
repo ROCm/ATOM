@@ -3346,13 +3346,15 @@ class AiterMLAMetadataBuilder(CommonAttentionBuilder):
             attn_metadata.max_seqlen_q,
             split,
         )
-        # Each band's own longest row, off the host bounds just uploaded: the
-        # top-k keeps a band of short rows in a wide plane on the one-block
-        # kernel (`sampled_select.takes`).
+        # How full each band is, off the host bounds just uploaded: the top-k
+        # keeps a band of short rows in a wide plane on the one-block kernel
+        # (`sampled_select.takes`).
         host = var[f"{prefix}index_row_ends"].np[:rows]
         attn_metadata.index_rows = index_rows._replace(
-            band_widths=tuple(
-                int(host[first:end].max(initial=0)) for first, end in index_rows.bands
+            band_fills=tuple(
+                int(host[first:end].sum(dtype=np.int64))
+                / ((end - first) * staged.width)
+                for first, end in index_rows.bands
             )
         )
 

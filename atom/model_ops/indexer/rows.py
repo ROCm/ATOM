@@ -128,8 +128,8 @@ class IndexRows(NamedTuple):
     total -- or, packed, the longest row -- and `passes` how they are gathered
     and scored in the key workspace (`ConcatPass`), each with its own bands.
     `split`: the bands are this rank's rows alone (`RowSplit`).
-    `band_widths`: each band's longest row, where the builder knows it on the
-    host (a prefill); None, `width`.
+    `band_fills`: each band's row ends summed over its rows x `width`, where
+    the builder knows them on the host (a prefill); None, not known.
     `workspace`: the plane the bands were cut to (`LogitsWorkspace`, or one
     that also packs); None, a plane allocated as the rows are scored."""
 
@@ -144,7 +144,7 @@ class IndexRows(NamedTuple):
     next_n: int = 1
     workspace: LogitsWorkspace | None = None
     passes: tuple[ConcatPass, ...] | None = None
-    band_widths: tuple[int, ...] | None = None
+    band_fills: tuple[float, ...] | None = None
 
     @property
     def out_rows(self) -> int:
