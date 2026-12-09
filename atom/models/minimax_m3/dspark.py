@@ -809,6 +809,12 @@ class MiniMaxM3DSpark(DSparkDraftModel):
                 k, k, v, 0, positions, slot_mapping, attn._bound_cache()
             )
 
+    def release_kv_pool_refs(self) -> None:
+        """Drop the one-launch plan: it holds views of the KV pool, which a
+        sleep must free (`MemoryManagerMixin._release_kv_cache`). The first
+        context write after wake rebuilds it on the new pool."""
+        self._ctx_rope = None
+
     def _fused_ctx_rope(self, kv, positions, slot_mapping, attns) -> bool:
         """`triton_multi_layer_kv_norm_rope_cache` where every context layer
         has the same RoPE, norm eps and head layout (they are built alike) and

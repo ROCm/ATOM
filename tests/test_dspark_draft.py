@@ -762,3 +762,67 @@ def test_m3_fused_ctx_rope_launches_once_planned_or_declines(monkeypatch):
     differ = attns(_ctx_pool(), (1e-6, 1e-6, 1e-5))
     assert not m._fused_ctx_rope(kv, pos, slots, differ)
     assert m._ctx_rope[1] is None and len(launches) == 2
+
+
+def test_m3_sleep_frees_the_pool_the_ctx_rope_plan_holds(monkeypatch):
+    """A sleep (`MemoryManagerMixin._release_kv_cache`) drops the M3 draft's
+    one-launch plan, which holds views of the KV pool: else the old pool stays
+    allocated through sleep and wake allocates a second one. The first context
+    write after wake plans on the new pool."""
+    import gc
+    import weakref
+
+    import torch
+
+    from atom.rollout import memory_manager
+
+    with atom_without_aiter() as load:
+        m3 = load("atom.models.minimax_m3.dspark")
+    monkeypatch.setattr(
+        m3, "triton_multi_layer_kv_norm_rope_cache", lambda *a, **k: None
+    )
+    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: False)
+    monkeypatch.setattr(memory_manager, "set_kv_cache_data", lambda _value: None)
+    monkeypatch.setattr(torch.cuda, "empty_cache", lambda: None)
+    cos = torch.zeros(64, 1, 1, 8)
+
+    def attns(pool):
+        return [
+            types.SimpleNamespace(
+                num_kv_heads=2, head_dim=32, kv_cache_dtype="fp8",
+                q_norm=types.SimpleNamespace(variance_epsilon=1e-6),
+                k_norm=types.SimpleNamespace(weight=torch.zeros(32)),
+                rotary_emb=types.SimpleNamespace(rotary_dim=16, cos_cache=cos, sin_cache=cos),
+                kv=types.SimpleNamespace(k_cache=pool[0][0]),
+                _bound_cache=lambda c=c: c,
+            )
+            for c in pool
+        ]  # fmt: skip
+
+    draft = m3.MiniMaxM3DSpark.__new__(m3.MiniMaxM3DSpark)
+    torch.nn.Module.__init__(draft)
+    draft._ctx_rope = None
+    kv, pos, slots = torch.zeros(4, 3 * 2 * 2 * 32), torch.zeros(4), torch.zeros(4)
+    pool = _ctx_pool()
+    alive = weakref.ref(pool[0][0]._base)
+    assert draft._fused_ctx_rope(kv, pos, slots, attns(pool))
+    del pool
+    gc.collect()
+    assert alive() is not None  # the plan holds the pool while awake
+
+    runner = types.SimpleNamespace(
+        kv_cache=torch.empty(1),
+        config=types.SimpleNamespace(num_kvcache_blocks=7),
+        model=torch.nn.Sequential(),
+        drafter=types.SimpleNamespace(model=draft),
+        label="test",
+    )
+    runner._get_models_with_kv = lambda: [runner.model, runner.drafter.model]
+    memory_manager.MemoryManagerMixin._release_kv_cache(runner)
+    gc.collect()
+    assert alive() is None  # sleep freed it
+    assert draft._ctx_rope is None
+
+    woken = _ctx_pool()
+    assert draft._fused_ctx_rope(kv, pos, slots, attns(woken))
+    assert draft._ctx_rope[0] is woken[0][0]
