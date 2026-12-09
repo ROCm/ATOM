@@ -1081,6 +1081,11 @@ class Scheduler:
         self._schedule_tick: int = 0
 
         self._num_parked_remote_kv: int = 0
+        # Receives promoted to their first decode ahead of admission
+        # (`_promote_ready_remote_decodes`) since admission last ran. Until it
+        # runs again the delayer is told what it would see with them still
+        # parked in `waiting` (`_early_first_decode_counts`).
+        self._early_first_decodes: list[Sequence] = []
 
         # Under PP the head keeps several batches in flight, so schedule() must
         # advance chunked-prefill progress itself rather than defer it to
@@ -1397,11 +1402,15 @@ class Scheduler:
                 if pending >= budget:
                     break
         prefillable = pending > 0
-        if pending >= budget or len(self.running) >= self.max_num_seqs:
+        # Receives promoted ahead of admission count as still parked
+        # (`_early_first_decode_counts`).
+        early_decoding, early = self._early_first_decode_counts()
+        num_running = len(self.running) - early_decoding
+        if pending >= budget or num_running >= self.max_num_seqs:
             return prefillable, min(pending, budget), 0, False
         # A chunk counts the rows its forward computes, not the reused prefix.
-        slots = self.max_num_seqs - len(self.running)
-        parked = self._num_parked_remote_kv
+        slots = self.max_num_seqs - num_running
+        parked = self._num_parked_remote_kv + early
         for seq in self._waiting_prefills():
             tier_waiter = self._tier_waiter_resume(seq)
             offload_resume = tier_waiter is not None
@@ -1626,13 +1635,33 @@ class Scheduler:
         Promotion executes no prefill, but its decode reserve reduces the prefill
         budget. A receive without a running slot remains a possible KV victim.
         """
-        if self._connector_flag("is_offload") or not self.finished_recving_kv_req_ids:
-            return limits
-        ready = {str(req_id) for req_id in self.finished_recving_kv_req_ids}
         count = limits.num_decodes
         blocks = limits.reserved_decode_blocks
         seats = self._mixed_decode_seats()
         width = self.mtp_k + 1
+        for seq in self._promote_ready_remote_decodes():
+            if count < seats:
+                blocks += self.block_manager.append_blocks_needed(
+                    seq, width, self.draft_lookahead
+                )
+            count += 1
+        return PrefillLimits(limits.tokens, blocks, count)
+
+    def _promote_ready_remote_decodes(self) -> list[Sequence]:
+        """Move each P/D receive whose KV landed to its first decode, if it has
+        a running slot; return the promoted requests in queue order.
+
+        Called once a tick, before the prefill delayer, with or without mixed
+        scheduling: a first decode runs no prefill, so it does not wait for a
+        tick the delayer fires. Promotion runs no collective, and the delayer
+        is still asked once a tick on every rank. A promoted request leaves
+        `waiting` and its report is consumed, so neither admission nor
+        `_preempt_waiting_kv_owner` resolves it again.
+        """
+        if self._connector_flag("is_offload") or not self.finished_recving_kv_req_ids:
+            return []
+        ready = {str(req_id) for req_id in self.finished_recving_kv_req_ids}
+        promoted = []
         for _ in range(len(self.waiting)):
             seq = self.waiting.popleft()
             if (
@@ -1649,14 +1678,29 @@ class Scheduler:
             remote_ready = self._resolve_waiting_remote_kv(seq, self.waiting)
             if remote_ready:
                 self._schedule_first_decode_after_remote_kv(seq)
-                if count < seats:
-                    blocks += self.block_manager.append_blocks_needed(
-                        seq, width, self.draft_lookahead
-                    )
-                count += 1
+                promoted.append(seq)
             elif remote_ready is False:
                 self.waiting.append(seq)
-        return PrefillLimits(limits.tokens, blocks, count)
+        return promoted
+
+    def _early_first_decode_counts(self) -> tuple[int, int]:
+        """``(decoding, total)`` of `_early_first_decodes`: how many still run as
+        decodes, and how many admission has yet to resolve.
+
+        Without mixed scheduling, the delayer's inputs count these requests as
+        parked at the head of `waiting` (`_prioritize_ready_remote_kv_requests`)
+        until admission (Phase 2, on a tick the delayer fires) runs, which is
+        where a landed receive would otherwise be resolved. Its decisions, the
+        same on every rank, are then those it makes without the early
+        promotion. One that page pressure preempted back to `waiting` since
+        counts as the prefill it now is.
+        """
+        early = self._early_first_decodes
+        if not early:
+            return 0, 0
+        early[:] = [seq for seq in early if seq.status != SequenceStatus.WAITING]
+        decoding = sum(seq.status == SequenceStatus.RUNNING for seq in early)
+        return decoding, len(early)
 
     def _estimate_prefill_chunk_cost(self, limits: PrefillLimits) -> float:
         """Cost of the chunk this rank would prefill with its prefill budget
@@ -1812,7 +1856,9 @@ class Scheduler:
         # admits what follows. Stopping at the first four entries instead
         # reported "not prefillable" while Phase 2 could admit a later
         # request, which then ran alone after a vacuous FIRE.
-        examined = 0
+        # Receives promoted ahead of admission stand at the head, where it would
+        # still find them parked (`_early_first_decode_counts`).
+        examined = self._early_first_decode_counts()[1]
         lookup_skips = self._prefix_bypass_limit()
         for seq in self.waiting:
             if examined >= 4:
@@ -2717,6 +2763,13 @@ class Scheduler:
                     limits.num_decodes, limits.reserved_decode_blocks
                 )
             )
+        else:
+            # Without mixed scheduling too: a landed P/D receive joins this
+            # tick's decode even when the delayer holds Phase 2. Until Phase 2
+            # next runs the delayer sees it still parked
+            # (`_early_first_decode_counts`), so promoting it early changes
+            # none of the delayer's decisions.
+            self._early_first_decodes += self._promote_ready_remote_decodes()
         if self.enable_dynamic_chunking:
             self._record_prefill_supply()
         # Start tier loads for waiting requests whose lookup answered, on this
@@ -2736,9 +2789,9 @@ class Scheduler:
         if self.prefill_delayer is not None:
             # pending = fresh waiting new-tokens + resumable partials' remaining,
             # capped at this tick's prefill budget: the accumulation signal.
-            running_decode_batch = max(
-                0, len(self.running) - self._partial_prefill_count
-            )
+            early_decoding, early = self._early_first_decode_counts()
+            num_running = len(self.running) - early_decoding
+            running_decode_batch = max(0, num_running - self._partial_prefill_count)
             protects_decode = self.prefill_delayer.protects_decode(running_decode_batch)
             found = None
             if protects_decode or (
@@ -2772,8 +2825,9 @@ class Scheduler:
                 if self.cost_balance and prefillable
                 else 0.0
             )
-            waiting_requests = len(self.waiting) + self._partial_prefill_count
-            free_slots = max(0, self.max_num_seqs - len(self.running))
+            num_waiting = len(self.waiting) + early
+            waiting_requests = num_waiting + self._partial_prefill_count
+            free_slots = max(0, self.max_num_seqs - num_running)
             decision = self.prefill_delayer.should_allow_prefill(
                 prefillable=prefillable,
                 pending_tokens=pending_tokens,
@@ -2801,7 +2855,7 @@ class Scheduler:
                 # prefill_admit_policy adaptive: what a FIRE could add to the
                 # decode batch -- partials plus waiting heads up to free slots
                 admittable_requests=self._partial_prefill_count
-                + min(len(self.waiting), free_slots),
+                + min(num_waiting, free_slots),
                 # the partials in waiting_requests: the backlog flag counts
                 # only the fresh requests beyond them
                 partial_requests=self._partial_prefill_count,
@@ -2826,6 +2880,9 @@ class Scheduler:
 
         # Rejections may still need an empty batch to dispatch connector cleanup.
         if not self.running and not self.waiting and not self._rejected:
+            if delayer_allows:
+                # A FIRE resolves the early first decodes (Phase 2 below).
+                self._early_first_decodes.clear()
             return None
 
         # Prefill and its probes share the tick's token and KV reservation.
@@ -2878,11 +2935,17 @@ class Scheduler:
         while (
             delayer_allows
             and (self.delay_factor <= 0 or self._passed_delay(time.time()))
-            and self.waiting
+            and (self.waiting or self._early_first_decodes)
             and num_seqs_prefill < self.max_num_seqs
             and num_batched_tokens < prefill_budget
             and self._tick_cost < self._tick_cost_limit
         ):
+            if self._early_first_decodes:
+                # Admission meets the early first decodes first, at the head of
+                # the queue the delayer saw: from here on it counts them as the
+                # decodes they are.
+                self._early_first_decodes.clear()
+                continue
             if len(prefix_waiters) > early_waiting:
                 # A lookup waiter is parked, so each further head spends the
                 # bypass budget -- except an early load in flight, which is
@@ -3747,7 +3810,10 @@ class Scheduler:
         With an offload tier every receive is resolved once, at the top of the
         tick (`_prioritize_ready_remote_kv_requests`): one still waiting here is in
         flight and is requeued, never taken down the P/D first-decode path
-        (which would skip its suffix prefill).
+        (which would skip its suffix prefill). Without one, a finished receive
+        with a running slot was promoted at the top of the tick
+        (`_promote_ready_remote_decodes`), so admission sees it here only when
+        it found none.
 
         Returns:
           - ``None`` when the request is still blocked and has been requeued.
@@ -6421,8 +6487,8 @@ class Scheduler:
         position, and nothing is re-sorted on those ticks. The other ways a
         blocker gets ahead of a resume are `preempt` and parking
         (`_park_ready_offload_partial_prefills`), which both queue behind them.
-        A P/D-only receive is only reordered here; admission resolves it before
-        its first decode.
+        A P/D-only receive is only reordered here;
+        `_promote_ready_remote_decodes` resolves it into its first decode next.
         """
         if not self.waiting:
             return
@@ -6774,12 +6840,19 @@ class Scheduler:
         if self.prev_prompt:
             self.last_prompt_latency = now - self.prev_time
         self.prev_time, self.prev_prompt = now, False
-        # Delay scheduling prompts to let waiting queue fill up
-        if self.delay_factor > 0 and self.waiting:
-            earliest_arrival_time = min([seq.arrive_time for seq in self.waiting])
+        # Delay scheduling prompts to let waiting queue fill up. Receives
+        # promoted ahead of admission still count as waiting there
+        # (`_early_first_decode_counts`).
+        early_decoding, _ = self._early_first_decode_counts()
+        early = self._early_first_decodes
+        if self.delay_factor > 0 and (self.waiting or early):
+            earliest_arrival_time = min(
+                [seq.arrive_time for seq in self.waiting]
+                + [seq.arrive_time for seq in early]
+            )
             passed_delay = (now - earliest_arrival_time) > (
                 self.delay_factor * self.last_prompt_latency
-            ) or not self.running
+            ) or len(self.running) == early_decoding
         else:
             passed_delay = True
         return passed_delay
