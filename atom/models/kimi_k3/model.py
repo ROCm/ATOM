@@ -394,12 +394,12 @@ class MergedBF16Linears(nn.Module):
         return y.split([linear.weight.shape[0] for linear in self.linears()], dim=-1)
 
 
-# At this many rows and above the front runs split. On TP8 these steps take
-# `row_sharded_moe`, which never merges: there the merged GEMM measured slower
-# (8.9K-token prefill +0.55% TTFT, gfx950). This bound itself acts only where
-# the row tail does not apply, mainly TP < 8; that case was not timed, and the
-# bound keeps it on the same split front as TP8.
-_FRONT_MERGE_MAX_ROWS = 4096
+# At this many rows and above the front runs main's split projections. Timed
+# on TP8 gfx950 prefill: merged faster at 1.9K and 3.3K rows; the split row
+# tail (`row_sharded_moe`) faster at 8.9K (+0.55% TTFT merged); 3.3K-4095 not
+# timed. The bound acts wherever the row tail does not take the step: TP < 8,
+# and TP8 with TBO enabled (`row_shardable` is False under TBO).
+_FRONT_MERGE_MAX_ROWS = _MOE_ROW_SHARD_MIN_TOKENS
 
 
 def _front_merged(moe: nn.Module, hidden_states: torch.Tensor) -> bool:
