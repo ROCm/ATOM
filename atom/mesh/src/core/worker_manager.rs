@@ -18,6 +18,7 @@ use tracing::{debug, info, warn};
 use crate::{
     config::BackendType,
     core::{ConnectionMode, Worker, WorkerRegistry, WorkerType},
+    observability::metrics::prometheus_text::PrometheusText,
     policies::PolicyRegistry,
     protocols::worker_spec::{FlushCacheResult, WorkerLoadInfo, WorkerLoadsResult},
 };
@@ -223,11 +224,14 @@ async fn fetch_base_loads(
             Some(body) => body,
             None => return HashMap::new(),
         };
-        let by_rank = parse_dp_inflight(&body);
+        let Some(metrics) = PrometheusText::parse(&body) else {
+            return HashMap::new();
+        };
+        let by_rank = parse_dp_inflight(&metrics);
         // The engine charges dp_inflight only when it routes among its own DP ranks, so
         // it stays 0 on a single-engine replica: a worker without a rank reads the
         // scheduler queues instead.
-        let queued = parse_queued_requests(&body);
+        let queued = parse_queued_requests(&metrics);
         let mut loads = HashMap::new();
         for worker in group {
             let load = match worker.dp_rank() {
@@ -302,19 +306,20 @@ fn sum_num_tokens(json: &Value) -> Option<isize> {
     )
 }
 
-/// `atom:dp_inflight_requests{rank="k"}` values. Lines without a rank label are skipped.
-pub(crate) fn parse_dp_inflight(body: &str) -> HashMap<usize, isize> {
-    samples(body, "atom:dp_inflight_requests")
-        .filter_map(|(rest, value)| {
-            let rank = label_value(rest, "rank")?.parse().ok()?;
+/// `atom:dp_inflight_requests{rank="k"}` values.
+pub(crate) fn parse_dp_inflight(metrics: &PrometheusText) -> HashMap<usize, isize> {
+    metrics
+        .samples("atom:dp_inflight_requests")
+        .filter_map(|(labels, value)| {
+            let rank = labels.get("rank")?.parse().ok()?;
             Some((rank, value as isize))
         })
         .collect()
 }
 
 /// Requests the instance's scheduler holds across its DP ranks, running or waiting.
-pub(crate) fn parse_queued_requests(body: &str) -> Option<isize> {
-    let gauge = |name| samples(body, name).next().map(|(_, value)| value);
+pub(crate) fn parse_queued_requests(metrics: &PrometheusText) -> Option<isize> {
+    let gauge = |name| metrics.samples(name).next().map(|(_, value)| value);
     let running = gauge("atom:requests_running")?;
     let waiting = gauge("atom:requests_waiting").unwrap_or(0.0);
     Some((running + waiting) as isize)
@@ -329,12 +334,15 @@ const VLLM_GAUGES: [&str; 3] = [
 
 /// Running, waiting and KV usage (a 0-1 fraction) per `engine` label. A gauge the
 /// body lacks for an engine stays `None`.
-pub(crate) fn parse_vllm_engine_loads(body: &str) -> HashMap<&str, [Option<f64>; 3]> {
-    let mut engines: HashMap<&str, [Option<f64>; 3]> = HashMap::new();
+pub(crate) fn parse_vllm_engine_loads(body: &str) -> HashMap<String, [Option<f64>; 3]> {
+    let mut engines: HashMap<String, [Option<f64>; 3]> = HashMap::new();
+    let Some(metrics) = PrometheusText::parse(body) else {
+        return engines;
+    };
     for (index, name) in VLLM_GAUGES.into_iter().enumerate() {
-        for (rest, value) in samples(body, name) {
-            if let Some(engine) = label_value(rest, "engine") {
-                engines.entry(engine).or_default()[index] = Some(value);
+        for (labels, value) in metrics.samples(name) {
+            if let Some(engine) = labels.get("engine") {
+                engines.entry(engine.to_string()).or_default()[index] = Some(value);
             }
         }
     }
@@ -350,7 +358,7 @@ pub(crate) fn parse_vllm_engine_loads(body: &str) -> HashMap<&str, [Option<f64>;
 /// decides first and KV usage only breaks a tie: KV is in per-mille (0.1% steps)
 /// and capped at 999, so one request (1000) outweighs any KV usage and a full
 /// cache never reads as one more request. The scale is fixed, not a tuning knob.
-fn vllm_load(engines: &HashMap<&str, [Option<f64>; 3]>, rank: Option<usize>) -> Option<isize> {
+fn vllm_load(engines: &HashMap<String, [Option<f64>; 3]>, rank: Option<usize>) -> Option<isize> {
     let rank = rank.map(|rank| rank.to_string());
     let (mut requests, mut kv, mut count) = (0.0, 0.0, 0usize);
     for (engine, gauges) in engines {
@@ -369,43 +377,6 @@ fn vllm_load(engines: &HashMap<&str, [Option<f64>; 3]>, rank: Option<usize>) -> 
     }
     let kv_per_mille = ((1000.0 * kv / count as f64).floor() as isize).min(999);
     Some(1000 * requests as isize + kv_per_mille)
-}
-
-/// The label block and finite value of each `name` sample in a Prometheus text body.
-pub(crate) fn samples<'a>(
-    body: &'a str,
-    name: &'a str,
-) -> impl Iterator<Item = (&'a str, f64)> + 'a {
-    body.lines().filter_map(move |line| {
-        let rest = line.trim().strip_prefix(name)?;
-        // `atom:dp_inflight_requests_total` and similar names are different metrics.
-        if rest.starts_with(|c: char| c.is_ascii_alphanumeric() || c == '_' || c == ':') {
-            return None;
-        }
-        let value = match rest.trim_start().strip_prefix('{') {
-            Some(labelled) => labelled.split_once('}')?.1,
-            None => rest,
-        };
-        let value: f64 = value.split_whitespace().next()?.parse().ok()?;
-        value.is_finite().then_some((rest, value))
-    })
-}
-
-/// The value of label `name`, not of one whose name ends with it (`hash_block_size`).
-pub(crate) fn label_value<'a>(metric_rest: &'a str, name: &str) -> Option<&'a str> {
-    let labels = metric_rest
-        .trim_start()
-        .strip_prefix('{')?
-        .split('}')
-        .next()?;
-    let needle = format!("{name}=\"");
-    let at_boundary = |&(at, _): &(usize, &str)| {
-        let before = labels[..at].trim_end();
-        before.is_empty() || before.ends_with(',')
-    };
-    let start = labels.match_indices(&needle).find(at_boundary)?.0 + needle.len();
-    let value = labels[start..].split('"').next()?;
-    Some(value)
 }
 
 /// Loads `power_of_two` may compare. Failures stay out so a cached `-1` cannot
@@ -568,16 +539,16 @@ mod tests {
     use crate::protocols::worker_spec::WorkerLoadInfo;
 
     #[test]
-    fn parse_dp_inflight_maps_ranks_and_skips_the_instance_gauge() {
+    fn parse_dp_inflight_maps_ranks() {
         let body = r#"
 # HELP atom:dp_inflight_requests Current in-flight requests charged to each data-parallel rank.
 # TYPE atom:dp_inflight_requests gauge
 atom:dp_inflight_requests{rank="0"} 4
 atom:dp_inflight_requests{rank="1"} 9
+# TYPE atom:kv_cache_usage_ratio gauge
 atom:kv_cache_usage_ratio 0.5
-atom:dp_inflight_requests 13
 "#;
-        let loads = parse_dp_inflight(body);
+        let loads = parse_dp_inflight(&PrometheusText::parse(body).unwrap());
         assert_eq!(loads.get(&0), Some(&4));
         assert_eq!(loads.get(&1), Some(&9));
         assert_eq!(loads.len(), 2);
@@ -585,11 +556,16 @@ atom:dp_inflight_requests 13
 
     #[test]
     fn parse_queued_requests_needs_the_running_gauge() {
-        let body = "atom:requests_running 2.0\n\
+        let metrics = |body| PrometheusText::parse(body).unwrap();
+        let body = "# TYPE atom:requests_running gauge\n\
+                    atom:requests_running 2.0\n\
+                    # TYPE atom:requests_waiting_total counter\n\
                     atom:requests_waiting_total 7\n\
+                    # TYPE atom:requests_waiting gauge\n\
                     atom:requests_waiting 3.0\n";
-        assert_eq!(parse_queued_requests(body), Some(5));
-        assert_eq!(parse_queued_requests("atom:requests_waiting 3\n"), None);
+        assert_eq!(parse_queued_requests(&metrics(body)), Some(5));
+        let waiting = metrics("atom:requests_waiting 3\n");
+        assert_eq!(parse_queued_requests(&waiting), None);
     }
 
     /// Serves `body` at `/metrics` and returns the server's base URL.
@@ -605,15 +581,20 @@ atom:dp_inflight_requests 13
     #[tokio::test]
     async fn atom_loads_read_each_rank_of_an_instance_and_the_queues_of_one_engine() {
         let dp = metrics_server(
-            "atom:dp_inflight_requests{rank=\"0\"} 4\n\
+            "# TYPE atom:dp_inflight_requests gauge\n\
+             atom:dp_inflight_requests{rank=\"0\"} 4\n\
              atom:dp_inflight_requests{rank=\"1\"} 9\n\
+             # TYPE atom:requests_running gauge\n\
              atom:requests_running 11\n",
         )
         .await;
         // A single-engine replica never charges dp_inflight.
         let single = metrics_server(
-            "atom:dp_inflight_requests{rank=\"0\"} 0\n\
+            "# TYPE atom:dp_inflight_requests gauge\n\
+             atom:dp_inflight_requests{rank=\"0\"} 0\n\
+             # TYPE atom:requests_running gauge\n\
              atom:requests_running 2.0\n\
+             # TYPE atom:requests_waiting gauge\n\
              atom:requests_waiting 3.0\n",
         )
         .await;

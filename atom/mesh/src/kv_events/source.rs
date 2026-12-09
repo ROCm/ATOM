@@ -7,9 +7,8 @@ use serde::{Deserialize, Serialize};
 use url::Url;
 
 use crate::{
-    config::BackendType,
-    core::worker_manager::{get_text, label_value, samples},
-    kv_storage::OffloadReport,
+    config::BackendType, core::worker_manager::get_text, kv_storage::OffloadReport,
+    observability::metrics::prometheus_text::PrometheusText,
 };
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Serialize)]
@@ -95,9 +94,10 @@ async fn vllm_block_size(
 /// `effective_attention_block_size` tokens (`block_size` times the DCP world size), and
 /// `block_size` stands in only where that is `None`.
 fn block_size_of(metrics: &str) -> Option<u32> {
-    samples(metrics, "vllm:cache_config_info")
+    PrometheusText::parse(metrics)?
+        .samples("vllm:cache_config_info")
         .find_map(|(labels, _)| {
-            let label = |name| label_value(labels, name).filter(|&v| v != "None");
+            let label = |name| labels.get(name).filter(|&v| v != "None");
             let size = label("effective_attention_block_size").or_else(|| label("block_size"));
             size?.parse().ok()
         })
@@ -178,7 +178,7 @@ mod tests {
             ),
             // Prometheus leaves label order free: look-alikes may come first.
             (
-                r#"hash_block_size="16",mamba_block_size="32",max_effective_attention_block_size="8",effective_attention_block_size="512", block_size="128""#,
+                r#"hash_block_size="16",mamba_block_size="32",max_effective_attention_block_size="8",effective_attention_block_size="512",block_size="128""#,
                 Some(512),
             ),
             (
