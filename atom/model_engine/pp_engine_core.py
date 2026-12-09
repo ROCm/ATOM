@@ -29,7 +29,7 @@ from atom.model_engine.engine_core import (
 )
 from atom.model_engine.scheduler import ScheduledBatch
 from atom.observability import tracing
-from atom.utils import envs
+from atom.utils import envs, tracepoints
 
 logger = logging.getLogger("atom")
 
@@ -555,6 +555,8 @@ class PPEngineCoreProc(EngineCore):
                     continue
 
                 fwd_out = self.runner_mgr.call_func("forward", batch, wait_out=True)
+                if tracepoints.ON:
+                    tracepoints.note(tracepoints.PP_STAGE_DONE, batch.trace_seq)
 
                 if self.kv_transfer_enabled:
                     self._poll_and_send_kv_status()

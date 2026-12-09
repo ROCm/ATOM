@@ -1,0 +1,366 @@
+# SPDX-License-Identifier: MIT
+# Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026 ATOM Project Contributors
+"""Engine tracepoints (`atom.utils.tracepoints`): the module, and the notes the
+scheduler, the P/D connector and the PP transport emit once armed. CPU only."""
+
+import os
+import tempfile
+import threading
+import warnings
+from contextlib import nullcontext
+from types import SimpleNamespace
+from unittest.mock import MagicMock
+
+import msgpack
+import pytest
+import zmq
+from aiter_stub import stubbed_aiter
+from conftest import MockConfig
+from test_mixed_decode_view import make_batch
+
+from atom.distributed import pp_transport
+from atom.model_engine import scheduler as scheduler_mod
+from atom.model_engine.scheduler import ScheduledBatch, ScheduledBatchOutput, Scheduler
+from atom.model_engine.sequence import new_block_table
+from atom.utils import tracepoints as tp
+
+with stubbed_aiter():
+    from atom.kv_transfer.disaggregation.mooncake import mooncake_connector as mc
+    from atom.kv_transfer.disaggregation.mooncake import send_process
+    from atom.model_engine.pp_engine_core import PPEngineCoreProc
+
+
+@pytest.fixture
+def notes():
+    """Arms the module for one test; the notes it received, in order."""
+    got = []
+    tp.arm(lambda kind, a, b: got.append((kind, a, b)))
+    yield got
+    tp.disarm()
+
+
+def test_unarmed_note_is_a_no_op_and_sites_skip_it(monkeypatch, seq_factory):
+    assert tp.ON is False
+    tp.note(tp.REQ_ARRIVE, 1, 2)  # no sink: dropped, never raised
+    called = []
+    monkeypatch.setattr(tp, "note", lambda *args: called.append(args))
+    sched = Scheduler(MockConfig())
+    sched.extend([seq_factory([1, 2, 3, 4])])
+    sched.schedule()
+    assert called == []
+
+
+def test_armed_sink_receives_kind_a_b(notes):
+    tp.note(tp.PD_SUBMIT, 7, 3)
+    tp.note(tp.D_FIRST, 9)
+    tp.note(tp.PD_DONE, None, True)
+    assert notes == [(tp.PD_SUBMIT, 7, 3), (tp.D_FIRST, 9, 0), (tp.PD_DONE, 0, 1)]
+
+
+def test_a_raising_sink_never_reaches_the_site():
+    def refuse(kind, a, b):
+        raise OverflowError("not an int64")
+
+    tp.arm(refuse)
+    try:
+        tp.note(tp.REQ_ADMIT, 1 << 70, 0)
+    finally:
+        tp.disarm()
+
+
+def test_kinds_and_names_are_the_wire_numbers():
+    assert [tp.NAMES[k] for k in range(1, 16)] == [
+        "req.arrive", "req.admit", "pp.batch", "pp.stage_recv", "pp.stage_done",
+        "rpc.enq", "rpc.deq", "pd.submit", "pd.exec", "pd.done", "d.landed",
+        "d.first", "pd.handoff", "d.recv", "pd.notify",
+    ]  # fmt: skip
+    assert (tp.REQ_ARRIVE, tp.PD_DONE, tp.PD_NOTIFY) == (1, 10, 15)
+
+
+def test_key_is_stable_and_signed_64_bit():
+    # Fixed across processes and runs (no hash()): a reader recomputes it.
+    assert tp.key("10.0.0.1", 42) == -1407479663945658693
+    assert tp.key(7) == tp.key("7")
+    assert tp.key("a", "b") != tp.key("ab")
+    assert all(-(1 << 63) <= tp.key(i) < 1 << 63 for i in range(1000))
+
+    class Unprintable:
+        def __str__(self):
+            raise ValueError
+
+    assert tp.key(Unprintable()) == 0
+
+
+def test_disarm_stops_notes(notes):
+    tp.note(tp.D_FIRST, 1)
+    tp.disarm()
+    tp.note(tp.D_FIRST, 2)
+    assert tp.ON is False
+    assert notes == [(tp.D_FIRST, 1, 0)]
+
+
+def test_a_forked_child_starts_disarmed_with_its_own_instance(notes):
+    read, write = os.pipe()
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", DeprecationWarning)  # fork with threads
+        pid = os.fork()
+    if pid == 0:
+        os.close(read)
+        tp.note(tp.D_FIRST, 3)  # the parent's sink must not see it
+        os.write(write, f"{int(tp.ON)} {tp.INSTANCE}".encode())
+        os._exit(0)
+    os.close(write)
+    with os.fdopen(read) as fh:
+        on, instance = fh.read().split()
+    os.waitpid(pid, 0)
+    assert on == "0"
+    assert int(instance) != tp.INSTANCE
+    assert tp.ON is True and notes == []
+
+
+# --- sites ---------------------------------------------------------------
+
+
+def test_scheduler_notes_arrive_admit_first_token_and_landing(seq_factory):
+    notes = []
+    scheduler_mod.tracepoints.arm(lambda kind, a, b: notes.append((kind, a, b)))
+    try:
+        sched = Scheduler(MockConfig(num_kvcache_blocks=16, kv_cache_block_size=4))
+        seq = seq_factory([1, 2, 3, 4, 5, 6], request_id="req-a")
+        sched.extend([seq])
+        batch, _ = sched.schedule()
+        sched.postprocess(
+            list(sched.running),
+            ScheduledBatchOutput(
+                req_ids=[seq.id],
+                token_ids=[(42,)],
+                num_rejected=None,
+                num_bonus=None,
+                draft_token_ids=None,
+            ),
+            batch=batch,
+        )
+        assert notes == [
+            (tp.REQ_ARRIVE, seq.id, tp.key("req-a")),
+            (tp.REQ_ADMIT, seq.id, 6),
+            (tp.D_FIRST, seq.id, 0),
+        ]
+
+        # D: the KV landed over a 4-token prefix hit of its own.
+        landed = seq_factory(list(range(10)))
+        landed.num_cached_tokens = 4
+        notes.clear()
+        sched._schedule_first_decode_after_remote_kv(landed)
+        assert notes == [(tp.D_LANDED, landed.id, 4 << 32 | 10)]
+    finally:
+        scheduler_mod.tracepoints.disarm()
+
+
+def _connector_scheduler(monkeypatch, is_producer, handshake_port=7000):
+    monkeypatch.setattr(mc, "get_ip", lambda: "10.0.0.1")
+    monkeypatch.setattr(mc, "get_open_port", lambda: 6400)
+    role = "kv_producer" if is_producer else "kv_consumer"
+    config = SimpleNamespace(
+        kv_transfer_config={"kv_role": role, "handshake_port": handshake_port},
+        tensor_parallel_size=1,
+        pipeline_parallel_size=1,
+        parallel_config=SimpleNamespace(data_parallel_size=1, data_parallel_rank=0),
+        kv_cache_block_size=4,
+        decode_context_parallel_size=1,
+        num_kvcache_blocks=100,
+    )
+    return mc.MooncakeConnectorScheduler(config)
+
+
+def test_pd_handoff_key_is_what_decode_and_the_send_compute(monkeypatch, seq_factory):
+    p = _connector_scheduler(monkeypatch, is_producer=True)
+    d = _connector_scheduler(monkeypatch, is_producer=False)
+    notes = []
+    mc.tracepoints.arm(lambda kind, a, b: notes.append((kind, a, b)))
+    try:
+        p_seq = seq_factory([1, 2, 3, 4, 5])
+        p_seq.kv_transfer_params = {"do_remote_decode": True}
+        p_seq.block_table = new_block_table([3, 4])
+        p_seq.prefill_completed = True
+        p_seq.append_token(42)
+        p.request_finished(p_seq)
+        params = p_seq.kv_transfer_params_output
+
+        d_seq = seq_factory([1, 2, 3, 4, 5])
+        d_seq.kv_transfer_params = dict(params)
+        d_seq.block_table = new_block_table([7, 8])
+        d.update_state_after_alloc(d_seq)
+        d.update_state_after_alloc(d_seq)  # re-admitted after preemption
+        plain = seq_factory([6, 7, 8])  # served on D without P/D params
+        plain.block_table = new_block_table([9])
+        d.update_state_after_alloc(plain)
+        # A second producer on the same host: its own handshake port, same seq.id.
+        p2 = _connector_scheduler(monkeypatch, is_producer=True, handshake_port=7100)
+        p2_seq = seq_factory([1, 2, 3, 4, 5], id=p_seq.id)
+        p2_seq.kv_transfer_params = {"do_remote_decode": True}
+        p2_seq.block_table = new_block_table([3, 4])
+        p2_seq.prefill_completed = True
+        p2_seq.append_token(42)
+        p2.request_finished(p2_seq)
+    finally:
+        mc.tracepoints.disarm()
+
+    xfer_key = tp.key("10.0.0.1", 7000, p_seq.id)
+    assert notes == [
+        (tp.PD_HANDOFF, p_seq.id, xfer_key),
+        (tp.D_RECV, xfer_key, d_seq.id),
+        (tp.D_RECV, xfer_key, d_seq.id),
+        (tp.PD_HANDOFF, p_seq.id, tp.key("10.0.0.1", 7100, p_seq.id)),
+    ]
+    assert notes[-1][2] != xfer_key
+    # P's send worker keys D's write request (which echoes transfer_id) alike,
+    # and a send process gets every attribute the key reads.
+    sender = mc.MooncakeConnector.__new__(mc.MooncakeConnector)
+    sender.local_ip, sender.base_handshake_port = "10.0.0.1", 7000
+    assert sender._xfer_key({"transfer_id": params["transfer_id"]}) == xfer_key
+    assert {"local_ip", "base_handshake_port"} <= set(send_process.STATE_KEYS)
+
+
+@pytest.mark.parametrize("ok", [True, False])
+def test_pd_send_notes_exec_then_done(ok):
+    c = mc.MooncakeConnector.__new__(mc.MooncakeConnector)
+    c.local_ip, c.base_handshake_port = "10.0.0.1", 7000
+    c.tp_size = c.dcp_size = 1
+    c.pp_size, c.pp_rank = 2, 1
+    c._send_transfer = mc._SendTransfer()
+    c._rail_pool = None
+    c.transfer_engine = SimpleNamespace()
+    c._transfer_refcount, c._transfer_refcount_lock = {}, threading.Lock()
+    c._get_kv_cache_ready_event = lambda transfer_id: None
+    c._execute_block_transfer = lambda *args, **kwargs: True
+    c._drop_completed_prefill = lambda transfer_id: None
+    request = {
+        "request_id": "r",
+        "transfer_id": 11,
+        "consumer_host": "10.0.0.2",
+        "consumer_rpc_port": 1,
+        "consumer_tp_rank": 3,
+        "dst_block_ids": [5, 6],
+    }
+    if ok:  # without the head's source pages a PP stage fails the send
+        request["src_block_ids"] = [1, 2]
+    notes = []
+    mc.tracepoints.arm(lambda kind, a, b: notes.append((kind, a, b)))
+    try:
+        c._execute_transfer(request)
+    finally:
+        mc.tracepoints.disarm()
+    key = tp.key("10.0.0.1", 7000, 11)
+    assert notes == [(tp.PD_EXEC, key, 3 << 32 | 2), (tp.PD_DONE, key, 3 << 32 | ok)]
+
+
+def test_pd_write_listener_notes_each_write_request(monkeypatch, notes):
+    c = mc.MooncakeConnector.__new__(mc.MooncakeConnector)
+    c.local_ip, c.base_handshake_port = "10.0.0.1", 7000
+    c._side_channel_port = 1
+    c._listener_bound, c._listener_error = threading.Event(), None
+    c._completed_prefills_lock = threading.Lock()
+    c._pending_chunked_requests = []
+    c._dispatch_ready_chunked_requests = lambda: None
+    c._send_executor = SimpleNamespace(submit=lambda fn, request: None)
+    request = {"request_id": "r", "consumer_host": "d", "consumer_rpc_port": 1}
+    messages = [  # two consumer TP ranks write transfer 11
+        {**request, "transfer_id": 11, "dst_block_ids": [5, 6], "consumer_tp_rank": 0},
+        {**request, "transfer_id": 11, "dst_block_ids": [5, 6], "consumer_tp_rank": 1},
+        {**request, "transfer_id": 12, "dst_block_ids": [7], "chunked_transfer": True},
+    ]
+
+    class Stop(Exception):
+        pass
+
+    class Socket:
+        def poll(self, timeout):
+            if not messages:
+                raise Stop
+            return zmq.POLLIN
+
+        def recv_multipart(self):
+            return [b"d", mc.MSG_WRITE_REQUEST, msgpack.dumps(messages.pop(0))]
+
+    monkeypatch.setattr(mc, "zmq_socket_ctx", lambda *a, **k: nullcontext(Socket()))
+    with pytest.raises(Stop):
+        c._write_listener()
+    assert notes == [
+        (tp.PD_SUBMIT, tp.key("10.0.0.1", 7000, 11), 2),
+        (tp.PD_SUBMIT, tp.key("10.0.0.1", 7000, 11), 1 << 32 | 2),
+        (tp.PD_SUBMIT, tp.key("10.0.0.1", 7000, 12), 1),  # chunked: noted on arrival
+    ]
+
+
+def test_pp_head_numbers_batches_and_stages_note_them():
+    ctx = zmq.Context()
+    notes = []
+    with tempfile.TemporaryDirectory() as tmp:
+        meta = [f"ipc://{os.path.join(tmp, f'meta{s}')}" for s in range(3)]
+        token = f"ipc://{os.path.join(tmp, 'token')}"
+        transports = [
+            pp_transport.PPStageTransport(s, 3, meta, token, ctx=ctx) for s in (1, 2, 0)
+        ]
+        *stages, head = transports
+        try:
+            head.send_metadata(make_batch())  # unarmed: not numbered
+            tp.arm(lambda kind, a, b: notes.append((kind, a, b)))
+            head.send_metadata(ScheduledBatch({}, [], 0))  # connector metadata only
+            mixed = make_batch()
+            head.send_metadata(mixed)
+            got = [[s.recv_metadata(timeout_ms=2000) for _ in range(3)] for s in stages]
+        finally:
+            tp.disarm()
+            for t in transports:
+                t.close()
+            ctx.term()
+    for batches in got:
+        assert [b.trace_seq for b in batches] == [0, 0, 1]
+        assert batches[2].slice_rows(0, 2).trace_seq == 1  # a shared field
+    assert mixed.slice_rows(2, 5).trace_seq == 1
+    assert notes == [
+        (tp.PP_BATCH, 1, 5),
+        (tp.PP_STAGE_RECV, 0, 1),  # the batch sent before the head was armed
+        (tp.PP_STAGE_RECV, 1, 1),
+        (tp.PP_STAGE_RECV, 0, 2),
+        (tp.PP_STAGE_RECV, 1, 2),
+    ]
+
+
+def test_pp_head_notes_a_batch_before_its_first_send():
+    events = []
+
+    class Sock:
+        def send(self, payload, copy):
+            events.append("send")
+
+    head = pp_transport.PPStageTransport.__new__(pp_transport.PPStageTransport)
+    head._meta_send = [Sock(), Sock()]
+    tp.arm(lambda kind, a, b: events.append((kind, a, b)))
+    try:
+        head.send_metadata(make_batch())
+    finally:
+        tp.disarm()
+    assert events == [(tp.PP_BATCH, 1, 5), "send", "send"]
+
+
+def test_pp_stage_notes_each_forward_it_runs(notes):
+    stage = PPEngineCoreProc.__new__(PPEngineCoreProc)
+    stage.is_last = False
+    stage.kv_transfer_enabled = False
+    stage.scheduler = MagicMock(kv_connector=None)
+    stage.utility_handler = MagicMock()
+    stage.utility_queue = None
+    stage._is_engine_held = lambda: False
+    batch = make_batch()
+    batch.trace_seq = 7
+    feed = [ScheduledBatch({}, [], 0), batch]  # the first runs no forward
+    polls = iter(range(3))
+    stage.pull_and_process_input_queue = lambda: next(polls) >= 2
+    stage.pp_transport = SimpleNamespace(
+        recv_metadata=lambda timeout_ms: feed.pop(0) if feed else None
+    )
+    stage.runner_mgr = SimpleNamespace(call_func=lambda *args, **kwargs: None)
+    stage._downstream_busy_loop()
+    assert notes == [(tp.PP_STAGE_DONE, 7, 0)]

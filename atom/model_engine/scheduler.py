@@ -73,7 +73,7 @@ from atom.model_engine.state_runtime import (
 from atom.observability import tracing
 from atom.sampling_params import RequiredChannel
 from atom.structured_output import StructuredRequest, is_structured
-from atom.utils import envs
+from atom.utils import envs, tracepoints
 
 if TYPE_CHECKING:
     from atom.model_engine.prefill_delayer import PrefillDelayer
@@ -320,6 +320,8 @@ class ScheduledBatch:
     # (`Scheduler._inflight_token_block`, deferred): a step of pure middle
     # chunks then hands back the previous step's output.
     flush_prev: bool = False
+    # The PP head's number for the batch while tracepoints are armed, else 0.
+    trace_seq = 0
 
     def __init__(
         self,
@@ -717,6 +719,7 @@ class ScheduledBatch:
             "num_spec_step",
             "cu_stream_fraction",
             "flush_prev",
+            "trace_seq",
         )
     )
     _SEGMENT_FIELDS = frozenset(
@@ -2316,6 +2319,12 @@ class Scheduler:
         for seq in seqs:
             if self.caps_handoff_output:
                 self._cap_handoff_output(seq)
+            if tracepoints.ON:
+                tracepoints.note(
+                    tracepoints.REQ_ARRIVE,
+                    seq.id,
+                    tracepoints.key(seq.external_request_id),
+                )
             self.metrics.enqueue(seq)
             self._warn_if_unschedulable(seq)
             self._register_connector_admission(seq)
@@ -4350,6 +4359,9 @@ class Scheduler:
 
     def _schedule_first_decode_after_remote_kv(self, seq: Sequence) -> None:
         """P/D path: a remote prefill completed, so schedule first decode."""
+        if tracepoints.ON:  # b: this decode's own prefix hit << 32 | prompt tokens
+            hit = seq.num_cached_tokens << 32 | seq.num_prompt_tokens
+            tracepoints.note(tracepoints.D_LANDED, seq.id, hit)
         # num_cached_tokens still describes this consumer's pre-existing prefix.
         # Received suffix blocks and the producer's inherited API hit are not
         # local hits. Record before appending the producer's first output token.
@@ -4820,6 +4832,9 @@ class Scheduler:
         """After `_allocate_admitted_prefill`: record the prefix hit, commit the
         P/D admission plan (if any) and tell the connector about the
         allocation."""
+        if tracepoints.ON:
+            computed = seq.num_tokens - seq.num_cached_tokens
+            tracepoints.note(tracepoints.REQ_ADMIT, seq.id, computed)
         # The hit the request kept, not the one `can_allocate` offered:
         # `allocate` may disown the boundary, and the probe's block count is the
         # pre-disown count. `seq.num_cached_tokens` also gets the unit right
@@ -6281,6 +6296,8 @@ class Scheduler:
             if num_tokens - seq.num_prompt_tokens >= 1 and seq.first_token_time == 0.0:
                 seq.first_token_time = time.time()
                 tracing.first_token(seq)
+                if tracepoints.ON:
+                    tracepoints.note(tracepoints.D_FIRST, seq.id)
 
             # Counted here, not from `len(token_ids)` above: `new_tokens` is
             # what reaches RequestOutput, and it differs from the forward's
