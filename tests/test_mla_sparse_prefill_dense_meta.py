@@ -8,18 +8,21 @@ from types import SimpleNamespace
 import numpy as np
 import pytest
 import torch
-
-try:
-    from atom.model_ops.attention_mla import MLAAttention
-    from atom.model_ops.attentions import aiter_mla, backends
-    from atom.model_ops.attentions.aiter_mla import AiterMLAMetadataBuilder
-except ImportError as _e:  # pragma: no cover - environment, not the code
-    from import_guard import skip_if_dependency_missing
-
-    skip_if_dependency_missing(_e, "the MLA builder imports AITER")
+from aiter_stub import atom_without_aiter
 
 
-def _mla(sparse: bool) -> MLAAttention:
+@pytest.fixture(scope="module", autouse=True)
+def _modules():
+    """The builder's modules: AITER's stand-ins on the CPU job, so CI runs this."""
+    global MLAAttention, aiter_mla, backends
+    with atom_without_aiter() as load:
+        MLAAttention = load("atom.model_ops.attention_mla").MLAAttention
+        aiter_mla = load("atom.model_ops.attentions.aiter_mla")
+        backends = load("atom.model_ops.attentions.backends")
+        yield
+
+
+def _mla(sparse: bool):
     impl = MLAAttention.__new__(MLAAttention)
     torch.nn.Module.__init__(impl)
     impl.is_sparse_mla = sparse
@@ -30,8 +33,10 @@ def _model(*sparse: bool) -> torch.nn.Module:
     return torch.nn.ModuleList([_mla(s) for s in sparse])
 
 
-def _builder(runner, dcp_world_size=8, kv_shuffled=True) -> AiterMLAMetadataBuilder:
-    builder = AiterMLAMetadataBuilder.__new__(AiterMLAMetadataBuilder)
+def _builder(runner, dcp_world_size=8, kv_shuffled=True):
+    builder = aiter_mla.AiterMLAMetadataBuilder.__new__(
+        aiter_mla.AiterMLAMetadataBuilder
+    )
     builder.model_runner = runner
     builder.dcp_world_size = dcp_world_size
     builder.kv_shuffled = kv_shuffled
@@ -104,45 +109,32 @@ def test_a_dense_cached_prefill_still_builds_it(monkeypatch, dcp_world_size):
 
 
 @pytest.mark.parametrize(
-    "runner",
+    "make",
     [
-        pytest.param(_runner(_model(True, False)), id="dense target layer"),
+        pytest.param(lambda: _runner(_model(True, False)), id="dense target layer"),
         pytest.param(
-            _runner(
+            lambda: _runner(
                 _model(True),
                 drafter=SimpleNamespace(is_block_drafter=False, model=_model(False)),
                 speculative=True,
             ),
             id="dense drafter run as a prefill",
         ),
-        pytest.param(_runner(torch.nn.Linear(2, 2)), id="no MLA layer"),
-        pytest.param(SimpleNamespace(forward_vars={}), id="no model"),
+        pytest.param(lambda: _runner(torch.nn.Linear(2, 2)), id="no MLA layer"),
+        pytest.param(lambda: SimpleNamespace(forward_vars={}), id="no model"),
     ],
 )
-def test_a_dense_layer_keeps_it_on_a_sparse_step(monkeypatch, runner):
+def test_a_dense_layer_keeps_it_on_a_sparse_step(monkeypatch, make):
+    runner = make()
     runner.forward_vars = {"block_tables": SimpleNamespace(gpu=torch.zeros(4, 4))}
     built, _ = _finish(monkeypatch, _builder(runner), run_sparse=True)
     assert built == ["dcp", "csr"]
 
 
-def test_the_answer_waits_for_the_drafter(monkeypatch):
-    """Before a configured drafter is attached its layers are unknown, so
-    nothing is cached; once it is, the answer is kept."""
-    monkeypatch.setattr(aiter_mla, "_builds_drafter", lambda: True)
-    runner = _runner(_model(True), speculative=True)
-    builder = _builder(runner)
-    assert builder._has_dense_prefill_layer() is False
-    runner.drafter = SimpleNamespace(is_block_drafter=False, model=_model(False))
-    assert builder._has_dense_prefill_layer() is True
-    runner.drafter = _dspark()
-    assert builder._has_dense_prefill_layer() is True
-
-
-def test_a_rank_without_a_drafter_caches_at_once(monkeypatch):
-    """A pipeline rank that never builds the configured drafter keeps its
-    first answer instead of rescanning the model every step."""
-    monkeypatch.setattr(aiter_mla, "_builds_drafter", lambda: False)
-    runner = _runner(_model(True), speculative=True)
+def test_the_first_answer_is_kept():
+    """The runner attaches its drafter before it builds the metadata builder,
+    so the first scan sees every layer and is not repeated each step."""
+    runner = _runner(_model(True), drafter=_dspark(), speculative=True)
     builder = _builder(runner)
     assert builder._has_dense_prefill_layer() is False
     runner.model = _model(False)

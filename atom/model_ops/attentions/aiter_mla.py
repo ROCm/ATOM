@@ -389,14 +389,6 @@ class AiterMLABackend(AttentionBackend):
         return MLAAttention
 
 
-def _builds_drafter() -> bool:
-    """Whether this rank gets a drafter when one is configured: the model
-    runner builds it on the last pipeline rank only."""
-    from aiter.dist.parallel_state import get_pp_group
-
-    return get_pp_group().is_last_rank
-
-
 class AiterMLAMetadataBuilder(CommonAttentionBuilder):
     # EagleProposer folds the per-draft-step position/context bump into
     # prepare_mtp_decode's fused kernel when this is set (matches the MHA
@@ -2329,8 +2321,8 @@ class AiterMLAMetadataBuilder(CommonAttentionBuilder):
         the target's, or a drafter's that runs as a prefill. A block drafter
         (DSpark) runs its pass as a decode (`context.is_prefill = False`).
 
-        No MLA layer found answers yes. Not cached until the drafter, if the
-        config has one and this rank builds it, is attached."""
+        No MLA layer found answers yes. The runner attaches its drafter before
+        it builds this builder, so the first answer is kept."""
         known = getattr(self, "_dense_prefill_layer", None)
         if known is not None:
             return known
@@ -2346,15 +2338,10 @@ class AiterMLAMetadataBuilder(CommonAttentionBuilder):
             for module in model.modules()
             if isinstance(module, MLAAttention)
         ]
-        dense = not impls or any(not impl.is_sparse_mla for impl in impls)
-        config = getattr(runner, "config", None)
-        if (
-            drafter is not None
-            or getattr(config, "speculative_config", None) is None
-            or not _builds_drafter()
-        ):
-            self._dense_prefill_layer = dense
-        return dense
+        self._dense_prefill_layer = not impls or any(
+            not impl.is_sparse_mla for impl in impls
+        )
+        return self._dense_prefill_layer
 
     def _attach_selection(
         self,
