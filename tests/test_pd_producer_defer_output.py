@@ -1337,3 +1337,21 @@ def test_held_status_does_not_leak_into_running(seq_factory):
     sched = _sched()
     seq = _prefill(sched, seq_factory)
     assert seq.status == SequenceStatus.RUNNING
+
+
+def test_wait_deferred_output_waits_only_when_owed(runner_mod):
+    # DFw (`ATOM_PD_DEFER_SYNC_SCHEDULE`): waits for the copy, takes nothing.
+    from types import SimpleNamespace
+
+    synced = []
+    event = SimpleNamespace(synchronize=lambda: synced.append(1))
+    owed = {"v": False}
+    proc = SimpleNamespace(
+        owes_prev_output=lambda: owed["v"], token_ids_cpu=[(None, event, None)]
+    )
+    runner = SimpleNamespace(tokenID_processor=proc)
+    wait = runner_mod.ModelRunner.wait_deferred_output
+    assert wait(runner) is False and not synced
+    owed["v"] = True
+    assert wait(runner) is True and synced == [1]
+    assert proc.token_ids_cpu

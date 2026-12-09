@@ -775,7 +775,7 @@ class EngineCore:
         if self.kv_transfer_enabled:
             self._wake_event.clear()
         if (
-            self.scheduler._producer_watch is not None
+            getattr(self.scheduler, "_producer_watch", None) is not None
             and envs.ATOM_PD_DEFER_SYNC_SCHEDULE
         ):
             # A deferred P/D producer schedules when the forward in flight has
