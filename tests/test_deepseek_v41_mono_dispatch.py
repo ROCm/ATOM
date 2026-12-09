@@ -375,7 +375,7 @@ class _Draft(torch.nn.Module):
 
 
 # the draft's plan: blocks of 5 rows, its widest step 8 of them
-_DRAFT_PLAN = SimpleNamespace(max_rows=40, block_rows=5)
+_DRAFT_PLAN = SimpleNamespace(max_rows=40, block_rows=5, dp=1)
 
 
 @pytest.mark.parametrize("draft_dtype", ["auto", "fp8"])
@@ -414,7 +414,26 @@ def test_the_draft_keeps_its_own_backbone_without_the_pass_row_count(monkeypatch
     )
     ids = torch.zeros(2, dtype=torch.int64)
     assert model.block_backbone(ids, ids, None) == "original"
-    assert not model._served
+
+
+def test_the_dp_mono_draft_returns_tensors_for_a_deferred_head(monkeypatch):
+    monkeypatch.setattr(dispatch, "pass_scheduled_tokens_gpu", lambda rows: rows)
+    draft = _Draft()
+    plan = SimpleNamespace(max_rows=40, block_rows=5, dp=2)
+    model = dispatch.MonoDraftModel(draft, plan)
+    ids = torch.zeros(2, dtype=torch.int32)
+    rows = (torch.empty(10, 3), torch.empty(2, 5, 3))
+    runner = SimpleNamespace(
+        backbone=Mock(return_value=object()), normed_rows=Mock(return_value=rows)
+    )
+    model._mono = SimpleNamespace(runner=runner, ready=lambda rows: True)
+    draft.head_and_sample = Mock(return_value=ids)
+
+    out = model.block_backbone(ids, ids, 5)
+    assert out is rows
+    runner.normed_rows.assert_called_once_with(runner.backbone.return_value, 2)
+    assert model.head_and_sample(out, ids, 5) is ids
+    draft.head_and_sample.assert_called_once_with(out, ids, 5, greedy=False)
 
 
 @pytest.mark.parametrize("draft_dtype", ["auto", "fp8"])

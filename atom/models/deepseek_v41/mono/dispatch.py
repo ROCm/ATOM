@@ -28,6 +28,7 @@ import logging
 import torch
 from torch import nn
 
+from atom.model_ops.deepseek_v41.mhc import SinglePassHCState
 from atom.model_ops.verify_head import VerifyHead
 from atom.models.deepseek_v41.mono import hi_gate
 from atom.models.deepseek_v41.mono.config import atom_refusal, config_refusal
@@ -239,12 +240,10 @@ class MonoDraftModel(nn.Module):
         # the deployment's derived weights, the target's and the draft's paths'
         self.mono_derived = derived
         self._max_requests = plan.max_rows // plan.block_rows
+        self._dp_attention = plan.dp > 1
         self._mono = LazyRunner(
             lambda: DraftMonoRunner(draft, plan, derived), "V4.1 mono draft"
         )
-        # the last block's backbone ran on the mono kernels: its head may too
-        # (a pass's head follows its backbone, recorded or not)
-        self._served = False
         # the target's mono context write (``MonoDecodeModel.write_context``),
         # set at install; None: the draft's own
         self.context_writer = None
@@ -291,9 +290,14 @@ class MonoDraftModel(nn.Module):
         # the pass's count of its scheduled rows, which the draft's step meta
         # reads; none where the rows are not the pass's whole own
         scheduled = pass_scheduled_tokens_gpu(rows) if fits else None
-        self._served = scheduled is not None and self._mono.ready(rows)
-        if self._served:
-            return self._mono.runner.backbone(input_ids, positions, scheduled)
+        if scheduled is not None and self._mono.ready(rows):
+            runner = self._mono.runner
+            out = runner.backbone(input_ids, positions, scheduled)
+            if self._dp_attention:
+                # DP uses the original head, which can run after graph replay.
+                # Return its two tensors at the backbone's graph boundary.
+                return runner.normed_rows(out, requests)
+            return out
         return self.model.block_backbone(input_ids, positions, num_draft)
 
     def head_and_sample(self, out, anchor_ids, num_draft, *, greedy=False):
@@ -303,7 +307,7 @@ class MonoDraftModel(nn.Module):
         confidence head it does not compute, on its collapsed and ``W1``
         rows); else, and where the block samples (``draft_sampling`` without
         ``greedy``), the model's own."""
-        if self._served:
+        if isinstance(out, SinglePassHCState):
             runner = self._mono.runner
             samples = self.model.draft_sampling is not None and not greedy
             got = None if samples else runner.head(anchor_ids)

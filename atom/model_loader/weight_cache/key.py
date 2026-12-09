@@ -185,7 +185,7 @@ def compute_key(config, rank: int) -> dict:
     if getattr(hf, "model_type", None) == "deepseek_v41_text":
         from atom.models.deepseek_v41.config import lm_head_stores_dp_vocab_shard
 
-        # Record the actual layout, which also depends on mono admission.
+        # Record the actual layout so replicated and sharded weights cannot mix.
         options["lm_head_dp_vocab_shard"] = str(lm_head_stores_dp_vocab_shard(config))
     return {
         "checkpoint": _checkpoint_digest(local_model_dir(config.model)),

@@ -391,16 +391,7 @@ def lm_head_stores_dp_vocab_shard(config) -> bool:
     ):
         return False
     dp = config.parallel_config.data_parallel_size
-    if config.tp_world_size != 1 or dp <= 1 or hf.vocab_size % dp:
-        return False
-    if not envs.ATOM_MONO_ENABLE:
-        return True
-
-    from atom.models.deepseek_v41.mono.config import SUPPORTED_DPA, config_refusal
-
-    # Preserve mono's local full-vocab head where its DP decode can be
-    # installed. This decision has to precede allocation and checkpoint I/O.
-    return dp not in SUPPORTED_DPA or config_refusal(config) is not None
+    return config.tp_world_size == 1 and dp > 1 and hf.vocab_size % dp == 0
 
 
 def validate_runtime_config(config):

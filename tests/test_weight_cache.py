@@ -171,12 +171,11 @@ def test_the_key_holds_the_listed_settings_only(tmp_path, monkeypatch):
     assert diffs == ["env.ATOM_MOE_GU_ITLV: daemon=None client=1"]
 
 
-def test_the_key_distinguishes_mono_and_sharded_dp_head_storage(tmp_path, monkeypatch):
-    from atom.models.deepseek_v41.mono import config as mono_config
-
-    monkeypatch.setenv("ATOM_DP_LM_HEAD_MODE", "all2all")
+def test_the_key_distinguishes_replicated_and_sharded_dp_head_storage(
+    tmp_path, monkeypatch
+):
+    monkeypatch.setenv("ATOM_DP_LM_HEAD_MODE", "default")
     monkeypatch.setenv("ATOM_MONO_ENABLE", "1")
-    monkeypatch.setattr(mono_config, "config_refusal", lambda config: None)
     config = _key_config(
         tmp_path,
         hf_config=SimpleNamespace(model_type="deepseek_v41_text", vocab_size=129280),
@@ -185,11 +184,13 @@ def test_the_key_distinguishes_mono_and_sharded_dp_head_storage(tmp_path, monkey
     )
     replicated = key.compute_key(config, 0)
 
-    monkeypatch.setenv("ATOM_MONO_ENABLE", "0")
+    monkeypatch.setenv("ATOM_DP_LM_HEAD_MODE", "all2all")
     sharded = key.compute_key(config, 0)
     assert key._diff_key(replicated, sharded) == [
         "options.lm_head_dp_vocab_shard: daemon=False client=True"
     ]
+    monkeypatch.setenv("ATOM_MONO_ENABLE", "0")
+    assert key.compute_key(config, 0) == sharded
 
 
 def test_a_setting_of_a_sub_config_is_in_the_key(tmp_path, monkeypatch):

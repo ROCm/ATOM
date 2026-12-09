@@ -869,8 +869,7 @@ def test_a_sync_of_the_draft_rebuilds_through_the_v41_draft_wrapper(dispatch_mod
         {"w.p": packed},
         lambda: packed.copy_(draft.block.w.detach().t() * 2),
     )
-    # the draft's plan: only its request count is read at construction
-    plan = SimpleNamespace(max_rows=6, block_rows=6)
+    plan = SimpleNamespace(max_rows=6, block_rows=6, dp=1)
     wrapper = dispatch_module.MonoDraftModel(draft, plan, derived)
     updater = _updater(wrapper)
     assert updater._sync_target_model() is draft

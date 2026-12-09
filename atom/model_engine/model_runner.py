@@ -1117,19 +1117,12 @@ class ModelRunner:
         self._refuse_unrelayed_pp_taps(drafter)
         installer = mono_decode_installers.get(hf_config.architectures[0])
         if installer is not None:
-            if self.lm_head_shards_dp_weights:
-                logger.info(
-                    "Mono decode off: the DP-sharded LM head requires a logits "
-                    "exchange. ATOM_DP_LM_HEAD_MODE=default keeps a replicated "
-                    "head for eligible mono decode deployments."
-                )
-            else:
-                self.model = resolve_obj_by_qualname(installer)(
-                    self.model,
-                    config,
-                    drafter,
-                    metadata_builder=self.attn_metadata_builder,
-                )
+            self.model = resolve_obj_by_qualname(installer)(
+                self.model,
+                config,
+                drafter,
+                metadata_builder=self.attn_metadata_builder,
+            )
         self._bind_verify_head()
         self._init_dp_argmax_head()
         # A model that can run a whole decode step itself (sampling and

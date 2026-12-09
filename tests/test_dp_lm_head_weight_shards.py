@@ -51,7 +51,6 @@ def test_dp_weight_storage_selection(
 ):
     eh = head_module
     monkeypatch.setenv("ATOM_DP_LM_HEAD_MODE", mode)
-    monkeypatch.setenv("ATOM_MONO_ENABLE", "0")
     monkeypatch.setattr(eh, "is_plugin_mode", lambda: plugin)
     monkeypatch.setattr(
         eh,
@@ -70,16 +69,13 @@ def test_dp_weight_storage_selection(
 
 
 @pytest.mark.parametrize("dp", [2, 8])
-@pytest.mark.parametrize("refusal", [None, "arch gfx1250"])
-def test_dp_head_keeps_full_weights_when_mono_is_eligible(
-    head_module, monkeypatch, dp, refusal
+@pytest.mark.parametrize("mono_enabled", ["0", "1"])
+def test_dp_head_storage_is_independent_of_mono(
+    head_module, monkeypatch, dp, mono_enabled
 ):
-    from atom.models.deepseek_v41.mono import config as mono_config
-
     eh = head_module
     monkeypatch.delenv("ATOM_DP_LM_HEAD_MODE", raising=False)
-    monkeypatch.delenv("ATOM_MONO_ENABLE", raising=False)
-    monkeypatch.setattr(mono_config, "config_refusal", lambda config: refusal)
+    monkeypatch.setenv("ATOM_MONO_ENABLE", mono_enabled)
     monkeypatch.setattr(eh, "is_plugin_mode", lambda: False)
     monkeypatch.setattr(
         eh, "get_current_atom_config", lambda: _config("deepseek_v41_text", True, 1, dp)
@@ -90,11 +86,6 @@ def test_dp_head_keeps_full_weights_when_mono_is_eligible(
     monkeypatch.setattr(
         eh, "get_dp_group", lambda: SimpleNamespace(world_size=dp, rank_in_group=0)
     )
-    head = eh.ParallelLMHead(24, 3)
-    assert head.stores_dp_vocab_shard == (refusal is not None)
-    assert head.weight.shape == (24 if refusal is None else 24 // dp, 3)
-
-    monkeypatch.setenv("ATOM_MONO_ENABLE", "0")
     head = eh.ParallelLMHead(24, 3)
     assert head.stores_dp_vocab_shard
     assert head.weight.shape == (24 // dp, 3)
@@ -119,7 +110,6 @@ def test_dp_weight_shard_forward(head_module, monkeypatch, mode, phase, rank):
     eh = head_module
     world, vocab, hidden = 4, 24, 3
     monkeypatch.setenv("ATOM_DP_LM_HEAD_MODE", mode)
-    monkeypatch.setenv("ATOM_MONO_ENABLE", "0")
     shard_width = vocab // world
     local_inputs = [
         torch.arange(rows * hidden, dtype=torch.float32).view(rows, hidden) + rank
