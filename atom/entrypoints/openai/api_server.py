@@ -1324,7 +1324,9 @@ def _nonstream_response(body: dict[str, Any], final_output: dict[str, Any]):
             early.abort()
             raise
 
-    return StreamingResponse(
+    # Closed however it ends: a router that leaves while a line waits in
+    # `send` aborts the prefill at once, not when the collector finalizes it.
+    return _ClosingStreamingResponse(
         lines(),
         media_type="application/x-ndjson",
         headers={EARLY_HANDOFF_HEADER: "1"},

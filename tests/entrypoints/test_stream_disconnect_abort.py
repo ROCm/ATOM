@@ -18,7 +18,6 @@ from __future__ import annotations
 
 import asyncio
 import gc
-import inspect
 import json
 import pathlib
 import re
@@ -113,11 +112,13 @@ async def _until_backed_up(engine, still: int = 20) -> None:
     raise AssertionError("the stream never backed up")
 
 
-async def _disconnect_mid_send(engine, path: str, body: dict) -> None:
-    """POST a stream, stop reading it, then hang up.
+async def _disconnect_mid_send(
+    engine, path: str, body: dict, stall_at: int = 2
+) -> tuple[list[int], list[bytes]]:
+    """POST a stream, stop reading it, then hang up: -> (statuses, frames).
 
-    The client stops reading at the second frame, as a socket whose buffer is
-    full does: the frames behind it back up through each middleware's
+    The client stops reading at frame ``stall_at``, as a socket whose buffer
+    is full does: a stream's frames behind it back up through each middleware's
     zero-buffer stream until the response task waits in ``send``. Then the
     client disconnects, and the request has to be aborted by the time the
     cancelled response returns.
@@ -140,7 +141,7 @@ async def _disconnect_mid_send(engine, path: str, body: dict) -> None:
             statuses.append(message["status"])
         elif message.get("body") and not hung_up.is_set():
             frames.append(message["body"])
-            if len(frames) == 2:
+            if len(frames) == stall_at:
                 stalled.set()
                 await hung_up.wait()
 
@@ -171,6 +172,7 @@ async def _disconnect_mid_send(engine, path: str, body: dict) -> None:
     await _until_backed_up(engine)
     hung_up.set()
     await response
+    return statuses, frames
 
 
 @pytest.mark.parametrize("route", list(ROUTES))
@@ -188,6 +190,88 @@ def test_a_stream_cancelled_mid_send_aborts_before_the_cancel_returns(
     aborted, live = asyncio.run(scenario())
     assert aborted == [SEQ_ID]
     assert live == {}
+
+
+EARLY_ROUTES = {route: ROUTES[route] for route in ("chat", "completions")}
+
+
+@pytest.fixture
+def early_prefill(engine, monkeypatch):
+    """A P/D prefill answered early: line 1 of its NDJSON answer at once, line
+    2 when the prefill ends, which here it never does."""
+
+    async def generate_async(*_args, **_kwargs):
+        engine.io_processor.requests[SEQ_ID] = object()
+        yield {
+            "text": "",
+            "token_ids": [],
+            "logprobs": None,
+            "finish_reason": "length",
+            "num_tokens_input": 2,
+            "num_tokens_output": 0,
+            "ttft": 0.0,
+            "tpot": 0.0,
+            "latency": 0.0,
+            "num_cached_tokens": 0,
+            "kv_transfer_output_meta_info": {"transfer_id": "early-1", "dp_rank": 0},
+            "_early_prefill": api_server._EarlyPrefill(
+                SimpleNamespace(id=SEQ_ID), asyncio.Queue()
+            ),
+        }
+
+    monkeypatch.setattr(api_server, "generate_async", generate_async)
+
+
+@pytest.mark.parametrize("route", list(EARLY_ROUTES))
+def test_an_early_answer_the_router_leaves_aborts_its_prefill_through_the_app(
+    engine, early_prefill, no_collector, route
+):
+    """The router leaves while line 1 is on its way. Through the app's
+    middleware the line is taken at once and the cancel lands in the answer's
+    wait for the prefill, whose `except` aborts it."""
+    path, body = EARLY_ROUTES[route]
+
+    async def scenario():
+        statuses, frames = await _disconnect_mid_send(engine, path, body, stall_at=1)
+        return statuses, frames, list(engine.aborted)
+
+    statuses, frames, aborted = asyncio.run(scenario())
+    assert statuses == [200]
+    line_1 = json.loads(frames[0])
+    assert line_1["kv_transfer_params"]["transfer_id"] == "early-1"
+    assert aborted == [SEQ_ID]
+
+
+def test_an_early_answer_cancelled_in_its_own_send_aborts_its_prefill(
+    engine, no_collector
+):
+    """The answer's own `send` waits, as uvicorn's does under flow control,
+    and the router leaves: the answer stays at line 1's `yield`, and P stops
+    the prefill by the time the cancelled answer returns, not when the
+    collector finalizes it."""
+    hung_up = asyncio.Event()
+    lines = []
+
+    async def receive():
+        await hung_up.wait()
+        return {"type": "http.disconnect"}
+
+    async def send(message):
+        if message.get("body"):
+            lines.append(message["body"])
+            hung_up.set()
+            await asyncio.Event().wait()
+
+    async def scenario():
+        engine.io_processor.requests[SEQ_ID] = object()
+        early = api_server._EarlyPrefill(SimpleNamespace(id=SEQ_ID), asyncio.Queue())
+        answer = api_server._nonstream_response({"id": "x"}, {"_early_prefill": early})
+        scope = {"type": "http", "asgi": {"version": "3.0", "spec_version": "2.3"}}
+        await answer(scope, receive, send)
+        return list(engine.aborted)
+
+    assert asyncio.run(scenario()) == [SEQ_ID]
+    assert lines == [b'{"id":"x"}\n']
 
 
 def test_closing_the_client_stream_at_its_yield_closes_what_it_wraps(no_collector):
@@ -215,10 +299,5 @@ def test_every_streaming_response_closes_its_body():
     """A streaming route added with a plain `StreamingResponse` would bring
     the leak back for its requests."""
     src = pathlib.Path(api_server.__file__).read_text(encoding="utf-8")
-    # Not a client stream: P's two-line answer to the P/D router, which
-    # test_stream_silence_watchdog's count leaves out too.
-    p_to_router = inspect.getsource(api_server._nonstream_response)
-    assert p_to_router.count("StreamingResponse(") == 1
-    src = src.replace(p_to_router, "")
     responses = re.findall(r"(?<!class )\b(\w*StreamingResponse)\(", src)
     assert responses and set(responses) == {"_ClosingStreamingResponse"}
