@@ -339,7 +339,7 @@ fn a_dp_worker_sends_its_rank_and_an_absent_max_tokens_stays_absent() {
     assert!(request.stream);
 }
 
-/// What the bridge refuses (`atom_bridge::unserved`) fails before the call too.
+/// What the bridge refuses (`atom_worker::unserved`) fails before the call too.
 #[tokio::test]
 async fn what_atom_cannot_serve_fails_before_the_call() {
     let fake = FakeAtom::new(vec![vec![complete(&[4], "eos")]]);

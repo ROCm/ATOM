@@ -23,10 +23,10 @@ step only in ``index_plan`` (DESIGN_v3 4.9); the CPU test there checks it.
             values (level 0, after its chunks' flags) or of the lists it merges
             (level l > 0, from ISEL<l-1> / IBLK<l-1>), in index order. A list
             that is its token's last -> global (``isel``, lifted to real rows on
-            a REINDEX layer; ``icout``) and, for the selection, the ready flag
+            a REINDEX layer; ``icand``) and, for the selection, the ready flag
             (IRDY) the attention waits on; else -> ISEL<l> / IBLK<l>. A
             candidate producer ranks its blocks first: a row with TOPK_BLOCKS
-            of them or more then has its candidates in ``icout`` (ICRDY), and
+            of them or more then has its candidates in ``icand`` (ICRDY), and
             its selection ranks their scores alone, read by block in place
             order, lifted as a REINDEX row's
             (``index_plan.selects_within_candidates``)
@@ -54,6 +54,7 @@ from atom.models.deepseek_v41.mono.kernels.index_score_fp4 import (
     step_prefilters,
 )
 from atom.models.deepseek_v41.mono.step_meta import KMETA
+from atom.mono.device.kernargs import stage_args
 from atom.mono.device.lane_max import lane_max
 from atom.mono.device.ops import (
     CM_SYS,
@@ -332,7 +333,7 @@ def stage_ilist(
                     _select_within_blocks(c, t, idents, raw)
         # a selection's flag for the attention (a split row's answer's for
         # every rank's merge instead; a prefiltering row's from its blocks'
-        # final list); the candidate blocks' (``icout``) for this row's
+        # final list); the candidate blocks' (``icand``) for this row's
         # selection within them and, in a token-parallel launch, every rank's
         # ``await_candidates``
         if final:
@@ -349,7 +350,12 @@ def _gathers(c, kind, raw):
         return False
     if const_expr(kind == "bsel"):
         return ip.prefilters(raw)
-    return (c["args"]["iprod"] != 0) & ip.selects_within_candidates(raw)
+    prod = c["args"]["iprod"] != 0
+    if const_expr(isinstance(prod, bool)):
+        # the layer kernel's kind (``layer.index_constants``): no row of
+        # another kind's build gathers, none of its code traced
+        return prod and ip.selects_within_candidates(raw)
+    return prod & ip.selects_within_candidates(raw)
 
 
 @traced
@@ -414,7 +420,7 @@ def _select_blk(c, t, j, n, per, load, got, level, seg, slots, to_final, kind):
     """A block list: the top-k (the kind's: a candidate producer's 2048, a
     prefilter's 512) of its ``n`` block maxima (``select.radix_select``, as
     ``_select_sel``), a place a thread out to the level's region, or a
-    producer's final list to ``icout`` (its candidate table row; a
+    producer's final list to ``icand`` (its candidate table row; a
     prefilter's final list is its own row's alone). A merge's
     blocks go by place through ``keys`` (its inputs' own); level 0's are its
     segment's. -> this thread's places' blocks (-1 past the list), in place
@@ -448,7 +454,7 @@ def _select_blk(c, t, j, n, per, load, got, level, seg, slots, to_final, kind):
             # a producer's final list is the REINDEX layers' candidate table;
             # a prefiltering row's blocks are only its own (``idents``)
             if const_expr(kind == "blk"):
-                _st_out(c, ident, "icout", t * ip.TOPK_BLOCKS + place)
+                _st_out(c, ident, "icand", t * ip.TOPK_BLOCKS + place)
         else:
             bits = won.select(key_bits(u), fx.Float32(NEG).bitcast(fx.Int32))
             w = ((t * slots + j) * k + place) * 2
@@ -472,13 +478,13 @@ def _candidate_column(c, t, col, gathers):
     """The ``ilog`` column of token t's column ``col`` as its selection ranks
     it: on a row ranking its candidates' columns (``gathers``,
     ``index_plan.candidate_bound``) place col // 8's block's row col % 8,
-    the place's block from ``icout`` (this launch's: read at device scope),
+    the place's block from ``icand`` (this launch's: read at device scope),
     lifted back the same way by ``_selected_rows``; else ``col`` itself. A
     quad never crosses a block (``col`` a multiple of 4)."""
     out = col
     if gathers:
         off = ip.candidate_offset(t, col)
-        block = fx.Int32(ld_dev(c["args"]["icout"], off))
+        block = fx.Int32(ld_dev(c["args"]["icand"], off))
         out = block * TILE + col % TILE
     return out
 
@@ -523,7 +529,7 @@ def _select_within_blocks(c, t, idents, bound):
 
 
 def _icrdy(c):
-    """This rank's ICRDY: token t's candidate blocks out (``icout``), what its
+    """This rank's ICRDY: token t's candidate blocks out (``icand``), what its
     selection within them reads (``_candidate_column``); in a token-parallel
     launch the peer region every row's owner puts on every rank."""
     if const_expr(c["tok_par"]):
@@ -600,7 +606,10 @@ def _selected_rows(c, t, ident, lift=False, blocks=None):
     page = fx.Int32(
         bo.buffer_load(rsrc(a["table"]), toff + live // rpp, vec_width=1, dtype=T.i32)
     )
-    return row, page * a["page_rows"] + a["main_off"] + live % rpp
+    # an FP8 pool's planes: a PAGE the owner's rows alone, from row 0
+    # (``V41PoolGeometry.main_offset``)
+    page_rows, main_off = (rpp, 0) if c["kv_fp8"] else (a["page_rows"], a["main_off"])
+    return row, page * page_rows + main_off + live % rpp
 
 
 def _st_out(c, v, name, i):
@@ -684,6 +693,15 @@ def _own_rows(c, s):
     return 0, s
 
 
+# the kernel arguments the selection's trees read (``stage_ilist`` and the
+# selects, rows and outputs past it; ``run_indexer``'s choice of trees), read
+# past the scores (``kernargs.stage_args``)
+TREE_ARGS = (
+    "ilift", "iprod", "ibound", "iplan", "ilog", "lstride", "ibmax", "bstride",
+    "icand", "isel", "irow", "ixsel", "kmeta", "table", "rows_per_page",
+    "page_rows", "main_off",
+)  # fmt: skip
+
 # a candidate producer's selection tasks' first CTA when they take every column:
 # past its blk tree's first-level lists (6 rows x 7 segments at 400K columns)
 PROD_SEL0 = 48
@@ -698,15 +716,19 @@ def run_indexer(c, s, bid, bound_max):
     """Every indexer stage of a selecting layer, the tasks of each laid out from
     the step's bounds (``index_plan``): only live tasks. The bounds were written
     before this launch: plain loads."""
-    a = c["args"]
     max_chunks = ip.chunks(bound_max)
     t0, n = _own_rows(c, s)
-    # the FP4 scorer reads its rows' bounds itself: the trees' are loaded past
-    # it, none held through its walk
+    # the FP4 scorer reads its arguments itself (``SCORE4_ARGS``): the
+    # trees' are read past it, none held through its walk
     if const_expr(c["index_fp4"]):
         run_scores4(c, t0, n, bid, max_chunks)
     else:
         run_scores(c, t0, n, bid, _bounds(c, t0, n), max_chunks)
+    # the trees' arguments read here, on a view of ``c``: none held past the
+    # indexer
+    c = c | {}
+    stage_args(c, TREE_ARGS)
+    a = c["args"]
     # a candidate producer's blocks first: its long rows' selection ranks
     # only their rows (``index_plan.selects_within_candidates``), a CTA's
     # tasks in this order
