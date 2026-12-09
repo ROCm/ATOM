@@ -2309,14 +2309,6 @@ class CoreManager:
         """``mode="drain"`` closes and reopens admission: only `drained()`, whose round
         trips carry the dispatch token, pairs the two."""
         if (
-            kwargs.get("dp_sync")
-            and _dispatch_token is not self._weight_sync_dispatch_token
-        ):
-            raise ValueError(
-                f"{cmd!r} with dp_sync goes through broadcast_utility_command_sync "
-                "(it names the command and bounds it, one at a time)"
-            )
-        if (
             cmd in (PAUSE_GENERATION_CMD, RESUME_GENERATION_CMD)
             and args.get("mode") == "drain"
             and dispatch_token is not self._weight_sync_dispatch_token
@@ -2330,6 +2322,14 @@ class CoreManager:
         self, cmd: str, *, _dispatch_token=None, _ranks=None, **kwargs
     ):
         self._refuse_unowned_weight_sync_cmd(cmd, _dispatch_token)
+        if (
+            kwargs.get("dp_sync")
+            and _dispatch_token is not self._weight_sync_dispatch_token
+        ):
+            raise ValueError(
+                f"{cmd!r} with dp_sync goes through broadcast_utility_command_sync "
+                "(it names the command and bounds it, one at a time)"
+            )
         self._refuse_unowned_drain_cmd(cmd, kwargs, _dispatch_token)
         payload = {"cmd": cmd, **kwargs}
         # Serialize once and reuse for all ranks (optimization: avoid repeated pickle.dumps)
