@@ -116,6 +116,7 @@ def test_plain_cache_write_takes_the_decided_op(
     if op == "nope":
         stand_in, q_pe, k_c, k_pe, cache, slot_mapping, k_scale = args
         assert kwargs == {"q_out": q_out, "q_nope_prestored": True}
+        assert slot_mapping is slots
         assert k_c.shape == (TOKENS, 1, L) and k_pe.shape == (TOKENS, 1, R)
         # One row a token, the layout aiter's Triton op indexes by slot.
         assert cache.shape == (32, 1, L + R)
