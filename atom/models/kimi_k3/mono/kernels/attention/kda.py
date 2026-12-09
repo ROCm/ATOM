@@ -838,7 +838,7 @@ def gemv_staging(s: int) -> dict:
 
 
 # ``gemv_staging``'s w_ahead: S20-shaped steps (B4 at K4) measured K1 -6.8%
-# (T0, same sums)
+# on bf16 planes (T0, same sums) and -3.2% on FP8 planes (3 of 3 paired rounds)
 W_AHEAD_ROWS = TG + 4
 
 

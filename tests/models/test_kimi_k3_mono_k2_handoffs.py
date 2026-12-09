@@ -3,9 +3,10 @@
 # Copyright (c) 2026 ATOM Project Contributors
 """K2's hand-offs between its stages (``layer``'s notes above
 ``peer_layout``): the latent gathered before the route is waited for up to
-``moe.LATQ_FIRST_ROWS`` rows, every pass's pairs in one poll, the router's K parts
-added by the route (RLOGP), lnorm's sums of squares from the owner (LSQ). Each
-keeps every sum and its order; only the round trips between them change."""
+``moe.LATQ_FIRST_ROWS`` rows on bf16 planes, every pass's pairs in one poll,
+the router's K parts added by the route (RLOGP), lnorm's sums of squares from
+the owner (LSQ). Each keeps every sum and its order; only the round trips
+between them change."""
 
 from dataclasses import fields
 
@@ -68,6 +69,13 @@ def test_route_parts_reads_every_part_the_router_writes(s):
     ]
     assert sorted(wrote) == sorted(read) == list(range(len(read)))
     assert len(read) == moe.peer_pairs(s)["rlogp"]
+
+
+@pytest.mark.parametrize("s", [1, 10, 15, 16, 20])
+def test_the_latent_first_on_bf16_planes_up_to_15_rows(s):
+    assert moe.latq_first(s, False) == (s <= 15)
+    # gains nothing on FP8 planes: main's order there
+    assert not moe.latq_first(s, True)
 
 
 @pytest.mark.parametrize("s", range(1, MAX_ROWS + 1))

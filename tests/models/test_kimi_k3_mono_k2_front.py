@@ -32,10 +32,12 @@ def test_the_front_is_not_build_fields():
 
 @pytest.mark.parametrize("rows", [1, 4, 5, 9, 10, 15, 16, 17, 20, 35, 60, 64])
 def test_the_yield_pays_within_one_group_of_two_slabs(rows):
-    assert moe.yield_pays(rows) == (10 <= rows <= 16)
-    assert moe.yield_pays(rows) == (
+    assert moe.yield_pays(rows, False) == (10 <= rows <= 16)
+    assert moe.yield_pays(rows, False) == (
         groups(rows) == 1 and len(gemv.slabs(moe.HIDDEN, rows)) > 1
     )
+    # measured to cost on FP8 planes: main's order there
+    assert not moe.yield_pays(rows, True)
 
 
 @pytest.mark.parametrize("s", range(1, MAX_ROWS + 1))
@@ -77,7 +79,7 @@ def _resources(launcher):
 @pytest.mark.parametrize("w8", [False, True])
 @pytest.mark.parametrize("rows", [5, 10, 20, 60])
 def test_compile_takes_the_front(rows, w8, tmp_path, monkeypatch):
-    """ESTG only where ``moe.yield_pays``."""
+    """ESTG only where ``moe.yield_pays`` (bf16 planes)."""
     monkeypatch.setenv("ARCH", "gfx950")
     monkeypatch.setenv("FLYDSL_RUNTIME_CACHE_DIR", str(tmp_path))
     cuda_was_initialized = torch.cuda.is_initialized()
@@ -92,7 +94,7 @@ def test_compile_takes_the_front(rows, w8, tmp_path, monkeypatch):
         ("k2.early", "estg", Space.SCRATCH, "put"),
         ("k2.early", "estg", Space.SCRATCH, "poll"),
     }
-    if moe.yield_pays(rows):
+    if moe.yield_pays(rows, w8):
         assert estg <= access
     else:
         assert not {a for a in access if a[1] == "estg"}

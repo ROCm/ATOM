@@ -158,15 +158,18 @@ ABI = KernelAbi(
 #   (``k2b.route_logits``): no part-to-part hop
 # - lnorm's sums of squares from the owner beside LATG (LSQ): no hop between
 #   a rank's lnorm tasks
-# - up to ``k2b.LATQ_FIRST_ROWS`` rows the latent gathered before the route is
-#   waited for (``k2b.load_latq``; the route's bitmaps past the latent's LDS,
-#   ``k2b.mask_lds``)
+# - where ``k2b.latq_first`` (bf16 planes, up to ``k2b.LATQ_FIRST_ROWS`` rows)
+#   the latent gathered before the route is waited for (``k2b.load_latq``; the
+#   route's bitmaps past the latent's LDS, ``k2b.mask_lds``)
 # - two of the latent's gather passes a poll (``k2b.LATQ_BATCH``)
-# - where ``k2b.yield_pays``, the shared gate/up stages x once this rank's
-#   router and latent tasks multiplied theirs (ESTG, ``k2b.early_compute``)
-# Measured against K2 without them (8 ranks, K4, C12-weighted): -1.29% K2 for
-# the first four, -0.31% more for the last two together with x staged ahead
-# (since replaced by main's LDS-DMA staging).
+# - where ``k2b.yield_pays`` (bf16 planes), the shared gate/up stages x once
+#   this rank's router and latent tasks multiplied theirs (ESTG,
+#   ``k2b.early_compute``)
+# Measured against K2 without them (8 ranks, K4, C12-weighted, bf16 planes):
+# -1.29% K2 for the first four, -0.31% more for the last two together with x
+# staged ahead (since replaced by main's LDS-DMA staging). The latent first
+# and the yield did not pay on FP8 planes at S15 (``k2b.latq_first``,
+# ``k2b.yield_pays``), so FP8 builds keep main's order there.
 
 
 def peer_layout(s) -> PeerLayout:
@@ -297,7 +300,7 @@ def build(key: K2Build):
     plain_lay = plain_layout(key)
     play = peer_layout(s)
     RouteLds = k2b.route_lds(s)
-    latq_first = s <= k2b.LATQ_FIRST_ROWS
+    latq_first = k2b.latq_first(s, key.w8)
 
     @fx.struct
     class EarlyLds:

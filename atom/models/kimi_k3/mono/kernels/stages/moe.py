@@ -534,7 +534,7 @@ def early_compute(c, kind, i, q, ops):
         scales = gemv.pair_scales(c["args"]["w_sgu_s"], i * ROWS, tid)
     if tid < c["xflags"]:
         c["poll"]([(c["xrdy"], tid, 1)])
-    if const_expr(kind == 2 and yield_pays(s)):
+    if const_expr(kind == 2 and yield_pays(s, c["w8"])):
         wait_estg(c)
     gpu.barrier()
     if const_expr(groups(s) > 1):
@@ -576,19 +576,21 @@ def early_staged(c, kind, i, q):
     """Where ``yield_pays``: router / latent task (i, q) is past its MFMAs
     (every wave: behind a barrier), so it reads no more x -> its ESTG flag,
     which the shared gate/up's tasks wait for before staging theirs."""
-    if const_expr(kind != 2 and yield_pays(c["S"])):
+    if const_expr(kind != 2 and yield_pays(c["S"], c["w8"])):
         first, parts = {0: (0, R_PARTS), 1: (R_TASKS, L_PARTS)}[kind]
         if c["tid"] == 0:
             c["put"](c["estg"], first + i * parts + q, 1)
 
 
-def yield_pays(rows: int) -> bool:
-    """The shared gate/up's x staged after the router's and latent's only
-    within one token group whose x it stages in two slabs or more: with one
-    slab it has no x to hold back, and past one group the router's and
-    latent's units hold its tasks back longer than its x costs them
-    (measured: -0.67 us/layer at S10, 0 at S5, +0.8 at S35 and S45)."""
-    return groups(rows) == 1 and len(gemv.slabs(HIDDEN, rows)) > 1
+def yield_pays(rows: int, w8: bool) -> bool:
+    """The shared gate/up's x staged after the router's and latent's only on
+    bf16 planes (``w8`` off), within one token group whose x it stages in two
+    slabs or more: with one slab it has no x to hold back, and past one group
+    the router's and latent's units hold its tasks back longer than its x
+    costs them (bf16: -0.67 us/layer at S10, 0 at S5, +0.8 at S35 and S45).
+    On FP8 planes the yield costs: K2 2.6% slower with it at S15 (B3 at K4)
+    in each of 3 paired rounds, so FP8 keeps main's order."""
+    return not w8 and groups(rows) == 1 and len(gemv.slabs(HIDDEN, rows)) > 1
 
 
 @traced
@@ -856,10 +858,18 @@ def load_route(c):
 
 
 # Past this width the latent lands after the route, so gathering it first
-# only delays the route table: S15 0.8% faster with it, S20 0.6% slower.
+# only delays the route table: S15 0.8% faster with it, S20 0.6% slower (bf16
+# planes). On FP8 planes it gains nothing at S15 (K2 within 0.05%, 3 paired
+# rounds of mixed sign), so FP8 keeps main's order (``latq_first``).
 LATQ_FIRST_ROWS = 15
 # ``load_latq``'s passes a poll (five pairs each, ``POLL_MAX`` bounds the batch)
 LATQ_BATCH = 2
+
+
+def latq_first(s: int, w8: bool) -> bool:
+    """The latent gathered before the route (``load_latq``): up to
+    ``LATQ_FIRST_ROWS`` rows on bf16 planes (``w8`` off)."""
+    return not w8 and s <= LATQ_FIRST_ROWS
 
 
 def latq_passes(s):
@@ -876,13 +886,13 @@ def load_latq(c):
 
     ``LATQ_BATCH`` passes' pairs a poll: a round trip a batch, not a pass.
 
-    Up to ``LATQ_FIRST_ROWS`` rows it comes here before the route, most CTAs
+    Where ``latq_first`` it comes here before the route, most CTAs
     long before the latent lands: the last row's codes alone are waited for
     first (its token group is quantized last, ``early_compute``), one a thread
     of two waves -- 112 pairs a CTA spinning, not the first pass's 2560."""
     s, tid = c["S"], c["tid"]
     nblk = s * (LAT // 32)
-    if const_expr(s <= LATQ_FIRST_ROWS):
+    if const_expr(latq_first(s, c["w8"])):
         if tid < LAT // 32:
             c["poll"]([(c["peer"]["latsc_own"], (s - 1) * (LAT // 32) + tid, 1)])
         gpu.barrier()
