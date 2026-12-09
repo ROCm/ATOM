@@ -700,6 +700,35 @@ def test_the_producer_wiring_arms_only_on_a_producer(seq_factory, role, admit):
     assert (seq.id in _scheduled_ids(sched.schedule())) is not producer
 
 
+def test_default_an_undeferred_recurrent_producer_still_caps_handoff(
+    monkeypatch, seq_factory
+):
+    """Flag unset, a recurrent-state producer (DeepSeek-V4.1 CSA2) runs
+    undeferred but still caps a handoff request at `max_tokens` 1: it
+    finishes on T0 and is never decoded on P, so the handed-off state is not
+    advanced past T0. No hold, so no watchdog."""
+    monkeypatch.delenv("ATOM_PD_PRODUCER_DEFER_OUTPUT")
+    with (
+        mock.patch.object(sched_mod, "get_hf_text_config"),
+        mock.patch.object(sched_mod, "attn_family", return_value=Family.CSA2),
+    ):
+        sched = _producer_sched()
+    assert not sched.is_deferred_out
+    assert sched.caps_handoff_output and sched._producer_watch is None
+    seq = seq_factory(list(range(10, 16)), sampling_params=SamplingParams(max_tokens=8))
+    seq.kv_transfer_params = {"do_remote_decode": True}
+    sched.add(seq)
+    assert seq.max_tokens == 1
+    batch, seqs = sched.schedule()
+    assert batch.total_seqs_num_prefill == 1 and seq.id in seqs
+    finished = sched.postprocess(
+        list(seqs.values()), _out([(seq.id, (42,))], deferred=False), batch=batch
+    )
+    assert finished == [seq] and list(seq.output_tokens) == [42]
+    assert not sched._inflight_token_block
+    assert seq.id not in _scheduled_ids(sched.schedule())
+
+
 def test_a_producer_under_pp_is_left_as_it_was(seq_factory):
     sched = _producer_sched(pipeline_parallel_size=2)
     assert not sched.caps_handoff_output and sched._producer_watch is None

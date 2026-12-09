@@ -136,8 +136,7 @@ def defers_output(config, family=None) -> bool:
 
 def is_deferred_pd_producer(config, family=None) -> bool:
     """A P/D producer under deferred output (`defers_output`). The scheduler
-    caps its handoff requests and watches their holds (`Scheduler.__init__`),
-    and the runner orders each state copy behind its own final chunk
+    watches its handoff requests' holds (`Scheduler.__init__`), and the runner orders each state copy behind its own final chunk
     (`ModelRunner._final_chunk_ready`); both read it from here."""
     kv_config = getattr(config, "kv_transfer_config", {}) or {}
     return kv_config_has_producer(kv_config) and defers_output(config, family)
@@ -996,8 +995,9 @@ class Scheduler:
     # whose media its prefill kept cannot, and is finished instead.
     can_recompute_prompts = True
     pd_admission: PdAdmissionController | None = None
-    # A deferred P/D producer's: `max_tokens` capped at 1 for each handoff
-    # request (`_cap_handoff_output`), and the in-flight holds' watchdog.
+    # A PP=1 P/D producer's, deferred or not: `max_tokens` capped at 1 for
+    # each handoff request (`_cap_handoff_output`). A deferred one's: the
+    # in-flight holds' watchdog.
     caps_handoff_output: bool = False
     _producer_watch: ProducerHoldWatch | None = None
     # Deferred output: hold a seq whose in-flight tokens reach its budget
@@ -1141,12 +1141,17 @@ class Scheduler:
         )
         self.block_manager.draft_lookahead = self.draft_lookahead
         self.is_deferred_out = defers_output(config)
-        if is_deferred_pd_producer(config):
-            # A P/D producer hands each request off after its first token
-            # (`add` caps `max_tokens` at 1), so the in-flight hold keeps every
-            # handoff request from a decode on P. Its watchdog and counters
-            # are bound here, once; the class defaults leave both off.
+        # A P/D producer hands each request off after its first token (`add`
+        # caps `max_tokens` at 1), deferred or not: undeferred (a recurrent
+        # state producer by default) the request finishes on T0, and a decode
+        # on P would advance the state it hands off past T0. PP is left as it
+        # was.
+        if is_pd_producer and pp_size <= 1:
             self.caps_handoff_output = True
+        if is_deferred_pd_producer(config):
+            # Deferred, the in-flight hold keeps every handoff request from a
+            # decode on P. Its watchdog and counters are bound here, once; the
+            # class default leaves it off.
             self._producer_watch = ProducerHoldWatch()
         if self.use_spec and pp_size > 1:
             logger.info(
@@ -2344,8 +2349,9 @@ class Scheduler:
         consumer generates the rest. ATOMesh already sends `max_tokens` 1 on
         the prefill leg (`AtomPairPlan::PREFILL_MAX_TOKENS`), as does the
         in-process P/D pair; any other front end gets it here, at
-        admission, so the in-flight hold always keeps T0 from a decode on P
-        (which would advance the handed-off state past it)."""
+        admission, so T0 is never followed by a decode on P (which would
+        advance the handed-off state past it): deferred, the in-flight hold
+        keeps it; undeferred, the request finishes on T0."""
         if seq.max_tokens > 1 and (seq.kv_transfer_params or {}).get(
             "do_remote_decode"
         ):
