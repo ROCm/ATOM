@@ -42,6 +42,7 @@ def block(monkeypatch):
     for name in ("FusedMoE", "RMSNorm"):
         monkeypatch.setattr(kimi, name, _Stub)
     monkeypatch.setattr(kimi, "get_tensor_model_parallel_world_size", lambda: 1)
+    monkeypatch.setattr(kimi, "get_gfx", lambda: "gfx1250")
     atom_config = SimpleNamespace(
         enable_tbo=False,
         compilation_config=SimpleNamespace(static_forward_context={}),
@@ -145,13 +146,12 @@ def test_layout_a_linear_settles_on_load_keeps_three_gemms(block):
     assert torch.equal(shared, want_shared)
 
 
-def test_padded_shared_gate_up_merges_gate_and_down(block, monkeypatch):
+def test_padded_shared_gate_up_merges_gate_and_down(block):
     """When the shared gate_up is no plain GEMM (an FP8 shared expert in K3 on
     gfx1250), the router gate and the latent down-projection still run as one."""
     moe = block.moe
     want_routed, want_shared, want_seen, want_gemms = _run(block)
 
-    monkeypatch.setattr(kimi, "get_gfx", lambda: "gfx1250")
     moe.shared_experts.gate_up_proj.output_row_alignment = 32  # 16 rows pad to 32
     _post_load(moe)
     merged = moe.gate_down_proj.merged_weight
