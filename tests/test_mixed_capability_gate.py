@@ -243,9 +243,10 @@ def test_mixed_refuses_rapidserve_before_model_loading():
 
 
 @pytest.mark.parametrize("tbo,tbo_decode", [(True, False), (False, True), (True, True)])
-def test_validator_allows_mixed_with_either_tbo_mode(tbo, tbo_decode):
+def test_validator_allows_only_prefill_tbo_with_mixed(tbo, tbo_decode):
     cfg = _FakeConfig(tbo=tbo, tbo_decode=tbo_decode)
-    cfg._validate_mixed_prefill_decode()
+    with pytest.raises(ValueError, match="decode TBO") if tbo_decode else nullcontext():
+        cfg._validate_mixed_prefill_decode()
     cfg.enable_mixed_prefill_decode = False
     cfg._validate_mixed_prefill_decode()
 
