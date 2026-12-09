@@ -75,15 +75,11 @@ Startup logs `mori_pull weight sync ready in ...` with the transports in use
 
 The transfer reads its switches from the environment. They are forwarded to the vLLM
 actors (variables starting `MORI_PULL_` or `ATOMRL_MORI_PULL_`), so set them before
-launching the job. The defaults are what the results below used, except where noted.
+launching the job. The results below used the defaults.
 
 | Variable | Default | Effect |
 | --- | --- | --- |
-| `MORI_PULL_SPREAD_BUFFER` | `0` | Without strided reads, read small-row tensors whole into a buffer and spread them with a local copy, instead of one read per row |
-| `MORI_PULL_NODE_PACK` | `0` | Pack strided mirror regions after they land; off, the second stage reads them in place |
 | `MORI_PULL_RELAY` | `auto` | XGMI relay between replicas; `auto` turns it on when HIP is 7.15 or newer |
-| `MORI_PULL_NIC_MATCH` | `visible` | Match NICs to GPUs over the process's visible GPUs, or over every GPU of the node (`node`; the results below used `node`) |
-| `MORI_PULL_XGMI_WINDOW` | `0` | XGMI rounds in flight when `window` is unset |
 | `MORI_PULL_RDMA_QPS` | `4` | Queue pairs per transfer |
 | `MORI_PULL_RDMA_CHUNK_MB` | `16` | Chunk size of RDMA reads (`0` disables chunking) |
 | `MORI_PULL_RDMA_BATCH_MB` | `256` | Size of one network batch |
@@ -103,8 +99,7 @@ bnxt). `transfer_s` is the slowest rank's pull:
 | TP1 (8 replicas) | 0.215 s |
 
 To re-create them, use atomrl `sudhu/atomrl-weight-sync` ([sudhu2k/ATOM](https://github.com/sudhu2k/ATOM))
-and MORI `sudhu/mori-pull`, set `MORI_PULL_NODE_PACK=0` and `MORI_PULL_NIC_MATCH=node`, and
-start from `examples/DAPO/configs/dapo_qwen3moe_a3b_ray_megatron_smoke.yaml` with the
+and MORI `sudhu/mori-pull`, and start from `examples/DAPO/configs/dapo_qwen3moe_a3b_ray_megatron_smoke.yaml` with the
 `weight_sync` block above and the layouts you want.
 
 ```{note}
