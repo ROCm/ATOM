@@ -1784,6 +1784,9 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # Experimental: Store packs/unpacks on side streams instead of the
     # forward's stream (`KVStoreOffloadConnector.STAGES_ON_FORWARD_STREAM`).
     "ATOM_STORE_SIDE_STREAM_COPY": lambda: _flag_env("ATOM_STORE_SIDE_STREAM_COPY"),
+    # Experimental: a deferred P/D producer waits for the forward in flight
+    # before each schedule() (`EngineCore._process_engine_step_inner`).
+    "ATOM_PD_DEFER_SYNC_SCHEDULE": lambda: _flag_env("ATOM_PD_DEFER_SYNC_SCHEDULE"),
     "ATOM_OFFLOAD_EARLY_LOAD_STATE_RESERVE": lambda: int(
         os.getenv("ATOM_OFFLOAD_EARLY_LOAD_STATE_RESERVE", "0")
     ),
