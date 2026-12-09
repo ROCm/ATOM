@@ -39,6 +39,10 @@ from aiter.ops.triton.fusions.fused_bf16_bmm_cat_quant_pad_mla import (
     fused_bf16_bmm_cat_quant_pad_mla,
 )
 from aiter.ops.triton.fusions.fused_kv_cache import (
+    fused_qk_cat_and_cache_mla,
+    q_nope_prestored_supported,
+)
+from aiter.ops.triton.fusions.fused_kv_cache import (
     fused_qk_rope_cat_and_cache_mla as triton_fused_qk_rope_cat_and_cache_mla,
 )
 from aiter.ops.triton.gather_kv_b_proj import gather_kv_b_proj
@@ -92,7 +96,6 @@ from atom.model_ops.triton_fused_qkv_quant import (
     fused_qkv_per_tensor_quant,
 )
 from atom.model_ops.triton_mla_prefill_k_cat import cat_prefill_k, kernel_arch
-from atom.model_ops.triton_mla_q_tail_cache import mla_q_tail_and_cache
 from atom.model_ops.utils import (
     dynamic_per_batched_tensor_quant,
     get_and_maybe_dequant_weights,
@@ -235,8 +238,8 @@ fused_bf16_bmm_cat_quant_pad_mla = mark_trace(
     prefix="k_up_proj_q_pack",
     torch_compile=False,
 )
-mla_q_tail_and_cache = mark_trace(
-    mla_q_tail_and_cache, prefix="rope_and_kv_cache", torch_compile=False
+fused_qk_cat_and_cache_mla = mark_trace(
+    fused_qk_cat_and_cache_mla, prefix="rope_and_kv_cache", torch_compile=False
 )
 mla_decode_fwd = mark_trace(mla_decode_fwd, prefix="mla_decode", torch_compile=False)
 
@@ -256,6 +259,16 @@ triton_fused_qk_rope_cat_and_cache_mla = mark_trace(
 # torch.set_printoptions(threshold=10_000)
 
 logger = logging.getLogger("atom")
+
+
+def _nope_q_prestored_supported() -> bool:
+    """Whether aiter's NoPE rope+cache op takes ``q_nope_prestored`` (writes
+    only q_out's rope half and the KV cache) on this device."""
+    try:
+        return q_nope_prestored_supported(rope=False)
+    except TypeError:  # an aiter build from before the NoPE mode
+        return False
+
 
 _MLA_MIN_HEADS = 16  # MLA decode query-head floor; see mla_dense_min_query_heads
 # The one verify width at which ATOM decodes Kimi-K3's 12 heads a rank unpadded
@@ -905,8 +918,12 @@ class MLAAttention(nn.Module):
         self.one_scale = torch.tensor(1.0, dtype=torch.float32)
         self._k_scale = self.one_scale
         self._q_scale = self.one_scale
-        # The rope is the identity, so the absorb path's rope op is two casts.
-        self._q_tail_cache = isinstance(self.rotary_emb, NoPositionalRotaryEmbedding)
+        # Under an identity rope the absorb path takes aiter's NoPE op, which
+        # leaves q_out's nope half to the absorb (q_nope_prestored).
+        self._nope_q_prestored = (
+            isinstance(self.rotary_emb, NoPositionalRotaryEmbedding)
+            and _nope_q_prestored_supported()
+        )
         # A device copy for write_context_kv_latent's fused store, which reads
         # the scale from a Triton pointer. The scales above are host tensors --
         # the aiter store kernels take them as host scalars -- and a host
@@ -3720,6 +3737,72 @@ class MLAAttention(nn.Module):
         # The single pass returns its rows with the heads flattened.
         return output.view(-1, self.num_heads, self.v_head_dim)
 
+    def _rope_and_cache_plain(
+        self,
+        q_nope,
+        q_rope,
+        k_nope,
+        k_rope,
+        kv_cache,
+        q_out_write,
+        write_slot_mapping,
+        positions,
+        absorb_into_q_out,
+    ):
+        """forward_impl's q rope + KV-cache write on a plain (not shuffled,
+        not seg) cache. With ``absorb_into_q_out`` the caller's absorb writes
+        q_out's nope half afterwards."""
+        # DCP: q_out is head all-gathered, so every rank must compute Q RoPE
+        # for all tokens (incl. slot=-1 non-owned). Non-DCP keeps the default
+        # (early-return on padded tokens).
+        if absorb_into_q_out and self._nope_q_prestored:
+            # Unscaled q cast: forward_impl's q scale is one_scale.
+            fused_qk_cat_and_cache_mla(
+                q_rope.new_empty(self.kv_lora_rank).expand(*q_rope.shape[:2], -1),
+                q_rope,
+                k_nope.view(-1, 1, self.kv_lora_rank),
+                k_rope.view(-1, 1, self.qk_rope_head_dim),
+                kv_cache.view(-1, 1, self.kv_lora_rank + self.qk_rope_head_dim),
+                write_slot_mapping,
+                self._k_scale_device,
+                q_out=q_out_write,
+                q_nope_prestored=True,
+            )
+        else:
+            fused_qk_rope_concat_and_cache_mla(
+                # Absorbing into q_out, this op is wanted only for the rope
+                # half and the KV write: a one-row stand-in keeps it off
+                # q_nope, and the caller's absorb overwrites the nope half it
+                # stores. shortcut: that nope store is one wasted FP8
+                # q_out[..., :L] write; drop it once the absorb kernel also
+                # writes the rope half, or aiter's q_nope_prestored writer
+                # runs off gfx1250 with rope (the NoPE case takes aiter's
+                # NoPE op above, which skips it).
+                (
+                    q_rope.new_empty(self.kv_lora_rank).expand(*q_rope.shape[:2], -1)
+                    if absorb_into_q_out
+                    else q_nope
+                ),
+                q_rope,
+                k_nope,
+                k_rope,
+                kv_cache.view(
+                    kv_cache.shape[0],
+                    -1,
+                    self.kv_lora_rank + self.qk_rope_head_dim,
+                ),
+                q_out_write,
+                write_slot_mapping,
+                self._k_scale,
+                self._q_scale,
+                positions,
+                self.rotary_emb.cos_cache,
+                self.rotary_emb.sin_cache,
+                is_neox=self.rotary_emb.is_neox_style,
+                is_nope_first=True,
+                compute_all_q_rope=self.dcp_world_size > 1,
+            )
+
     def forward_impl(
         self,
         q: torch.Tensor,
@@ -3947,62 +4030,17 @@ class MLAAttention(nn.Module):
                         is_neox=self.rotary_emb.is_neox_style,
                     )
                 else:
-                    # DCP: q_out is head all-gathered, so every rank must compute
-                    # Q RoPE for all tokens (incl. slot=-1 non-owned). Non-DCP
-                    # keeps the default (early-return on padded tokens).
-                    if absorb_into_q_out and self._q_tail_cache:
-                        mla_q_tail_and_cache(
-                            q_rope,
-                            k_nope,
-                            k_rope,
-                            kv_cache.view(
-                                kv_cache.shape[0],
-                                -1,
-                                self.kv_lora_rank + self.qk_rope_head_dim,
-                            ),
-                            q_out_write,
-                            write_slot_mapping,
-                            self._k_scale,
-                            self._q_scale,
-                        )
-                    else:
-                        fused_qk_rope_concat_and_cache_mla(
-                            # Absorbing into q_out, this op is wanted only for
-                            # the rope half and the KV write: a one-row
-                            # stand-in keeps it off q_nope, and the absorb
-                            # below overwrites the nope half it stores.
-                            # shortcut: that nope store is one wasted FP8
-                            # q_out[..., :L] write; drop it once the absorb
-                            # kernel also writes the rope half, or aiter's
-                            # q_nope_prestored writer runs off gfx1250. An
-                            # identity rotary takes mla_q_tail_and_cache above,
-                            # which drops it.
-                            (
-                                q_rope.new_empty(self.kv_lora_rank).expand(
-                                    *q_rope.shape[:2], -1
-                                )
-                                if absorb_into_q_out
-                                else q_nope
-                            ),
-                            q_rope,
-                            k_nope,
-                            k_rope,
-                            kv_cache.view(
-                                kv_cache.shape[0],
-                                -1,
-                                self.kv_lora_rank + self.qk_rope_head_dim,
-                            ),
-                            q_out_write,
-                            write_slot_mapping,
-                            self._k_scale,
-                            self._q_scale,
-                            positions,
-                            self.rotary_emb.cos_cache,
-                            self.rotary_emb.sin_cache,
-                            is_neox=self.rotary_emb.is_neox_style,
-                            is_nope_first=True,
-                            compute_all_q_rope=self.dcp_world_size > 1,
-                        )
+                    self._rope_and_cache_plain(
+                        q_nope,
+                        q_rope,
+                        k_nope,
+                        k_rope,
+                        kv_cache,
+                        q_out_write,
+                        write_slot_mapping,
+                        positions,
+                        absorb_into_q_out,
+                    )
                     if absorb_into_q_out:
                         fused_bf16_bmm_cat_quant_pad_mla(
                             q_nope.transpose(0, 1),
