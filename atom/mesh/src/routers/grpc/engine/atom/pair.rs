@@ -167,35 +167,39 @@ impl AtomPairs {
         }
         // D's API process prepares the decode leg's structured output while P prefills:
         // over the Session that is a round trip of its own, which the decode's submit
-        // would otherwise wait for after P's answer, on the way to the first token. P's
-        // answer decides when the pair goes on: a prefill that fails ends the pair at
-        // once, with its error, whatever the preparation is doing; one that completes
-        // waits for the preparation, as the decode's submit did before.
-        let (complete, prepared) = {
+        // would otherwise wait for after P's answer, on the way to the first token.
+        // Either failing ends the pair at once and drops, and so cancels, the other, as
+        // in the chunked pair above; where both have ended, P's answer is read first.
+        let (kv, prepared) = {
             let prefilling = run_prefill(calls, prefill, &prefill_client, prefill_request);
             let preparing = calls.prepare(&decode_client, &mut decode_request, true);
             tokio::pin!(prefilling, preparing);
             let mut prepared = None;
             let complete = loop {
                 tokio::select! {
+                    biased;
                     complete = &mut prefilling => break complete?,
-                    done = &mut preparing, if prepared.is_none() => prepared = Some(done),
+                    done = &mut preparing, if prepared.is_none() => {
+                        prepared = Some(done.map_err(decode_error)?);
+                    }
                 }
             };
             // P has completed; D's stream must not keep P loaded.
             drop(prefill_load);
+            // P's answer is read before the preparation is waited for: a prefill that
+            // handed nothing off ends the pair now, as it did before.
+            let kv = complete
+                .kv_transfer_params_json
+                .ok_or_else(|| bad_gateway("Prefill response missing kv_transfer_params".into()))?;
+            let mut kv: Value = serde_json::from_str(&kv)
+                .map_err(|e| bad_gateway(format!("Prefill kv_transfer_params parse error: {e}")))?;
+            adapter.enrich_decode_kv(&mut kv, &ctx).map_err(internal)?;
             let prepared = match prepared {
                 Some(prepared) => prepared,
-                None => preparing.await,
+                None => preparing.await.map_err(decode_error)?,
             };
-            (complete, prepared.map_err(decode_error)?)
+            (kv, prepared)
         };
-        let kv = complete
-            .kv_transfer_params_json
-            .ok_or_else(|| bad_gateway("Prefill response missing kv_transfer_params".into()))?;
-        let mut kv: Value = serde_json::from_str(&kv)
-            .map_err(|e| bad_gateway(format!("Prefill kv_transfer_params parse error: {e}")))?;
-        adapter.enrich_decode_kv(&mut kv, &ctx).map_err(internal)?;
         decode_request.kv_transfer_params_json = Some(kv.to_string());
         let streamed = decode_request.stream;
         let starting = calls.start_prepared(decode, &decode_client, decode_request, prepared);

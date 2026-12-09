@@ -2554,3 +2554,46 @@ def test_prepare_refuses_what_the_chat_route_refuses_with_a_400(chat, fields, me
     error = _prepare(chat(engine), structured, **fields).error
     assert error.http_status == 400 and message in error.message
     assert engine.grammars == []
+
+
+# What atomesh prepares a relay's decode leg with while its prefill still runs
+# (`HANDOFF_TO_COME`, atom/mesh/src/routers/grpc/engine/atom/mod.rs), and what that
+# leg carries once the prefill has handed off.
+HANDOFF_TO_COME = '{"do_remote_prefill":true,"do_remote_decode":false}'
+HANDED_OFF = json.dumps(
+    {
+        "do_remote_prefill": True,
+        "do_remote_decode": False,
+        "remote_engine_id": "p",
+        "remote_host": "10.0.0.1",
+        "remote_port": 6301,
+        "remote_block_ids": [3, 4],
+        "remote_dp_size": 2,
+        "remote_tp_size": 2,
+        "remote_dp_rank": 1,
+    }
+)
+
+
+@pytest.mark.parametrize(
+    "structured, refusal",
+    [
+        (pb.StructuredOutput(), None),
+        (pb.StructuredOutput(prompt_opens_reasoning=True), None),
+        (pb.StructuredOutput(response_format_json=RESPONSE_FORMAT), "without P/D"),
+    ],
+)
+def test_prepare_answers_a_decode_leg_alike_before_and_after_its_handoff(
+    chat, structured, refusal
+):
+    """The answer depends on whether the request is a P/D leg, not on what its
+    kv_transfer_params say: a leg prepared before its handoff stays prepared."""
+    before, after = (
+        _prepare(chat(FakeEngine()), structured, kv_transfer_params_json=params)
+        for params in (HANDOFF_TO_COME, HANDED_OFF)
+    )
+    assert before == after
+    if refusal is None:
+        assert before.WhichOneof("response") == "sampling"
+    else:
+        assert before.error.http_status == 400 and refusal in before.error.message

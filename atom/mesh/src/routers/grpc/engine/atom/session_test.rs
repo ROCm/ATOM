@@ -1702,9 +1702,49 @@ mod routed {
         let (spec, prompt, kv) = one_request(&mut call).await;
         assert_eq!(fake.asked.lock().len(), 1);
         assert_eq!((prompt, kv), (vec![1, 2], json!({"transfer_id": "t"})));
-        let (sampling, derived) = (spec.sampling.unwrap(), derived());
-        assert_eq!(sampling.json_schema, derived.json_schema);
-        assert_eq!(sampling.required_channel, derived.required_channel);
+        assert_eq!(spec.sampling, Some(prepared_sampling(asked)));
+    }
+
+    #[tokio::test]
+    async fn a_request_is_started_only_with_what_was_prepared_for_it_over_its_calls() {
+        use crate::routers::grpc::engine::atom::AtomCalls;
+
+        let (url, _, _calls) = serve("{}").await;
+        let decode = worker(&url, WorkerType::Decode);
+        let client = AtomClient::connect(&url).await.unwrap();
+        let request = || GenerateRequest {
+            request_id: "r".into(),
+            prompt_token_ids: vec![1, 2],
+            ..Default::default()
+        };
+        // Prepared for the Session, its StructuredOutput taken: not a Generate call's.
+        let generate = AtomCalls::Generate;
+        let prepared = Some(pb::SamplingParams::default());
+        let started = generate.start_prepared(&decode, &client, request(), prepared);
+        assert!(matches!(
+            started.await,
+            Err(EngineError::RequestBuildFailed(_))
+        ));
+        // Not prepared: the Session has no sampling to send it with.
+        let session = AtomCalls::Session(Arc::new(AtomSessions::default()));
+        let started = session.start_prepared(&decode, &client, request(), None);
+        assert!(matches!(
+            started.await,
+            Err(EngineError::RequestBuildFailed(_))
+        ));
+    }
+
+    /// The sampling a Session submit carries for a request ATOM was `asked` to
+    /// prepare: the request's own, with the fields the fake derives.
+    fn prepared_sampling(asked: &PrepareStructuredOutputRequest) -> pb::SamplingParams {
+        let derived = derived();
+        pb::SamplingParams {
+            required_channel: derived.required_channel,
+            json_schema: derived.json_schema,
+            structured_tool_format: derived.structured_tool_format,
+            structured_reasoning_end: derived.structured_reasoning_end,
+            ..asked.sampling.clone().unwrap()
+        }
     }
 
     /// A chat with a response_format for `m` through a pair of `workers` over the
@@ -1735,11 +1775,34 @@ mod routed {
             .expect("the preparation was not asked");
     }
 
-    #[tokio::test]
-    async fn a_pairs_decode_is_prepared_while_prefill_runs_and_its_refusal_ends_the_pair() {
+    /// Waits until `worker` carries no load.
+    async fn unloaded(worker: &Arc<dyn Worker>) {
+        let idle = async {
+            while worker.load() > 0 {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        };
+        timeout(HANG, idle).await.expect("the worker stayed loaded");
+    }
+
+    /// P's Completion of `spec`, handing off `params`.
+    fn handed_off(spec: &pb::RequestSpec, params: &Json) -> Result<Frames, Status> {
+        let p_done = pb::Completion {
+            kv_transfer_params_output: Some(value(params).unwrap()),
+            ..completion(spec.seq_id, "max_tokens")
+        };
+        done(vec![(p_done, vec![5])])
+    }
+
+    /// A chat through a pair's relay over the Session, to its end. `held`: D's API
+    /// process answers the preparation only after P has completed.
+    async fn relayed_chat(held: bool) {
         let (p_url, _, mut p_calls) = serve(r#"{"tp_size": 2, "kv_role": "kv_producer"}"#).await;
         let (d_url, d_fake, mut d_calls) = serve("{}").await;
-        *d_fake.refusal.lock() = Some("no grammar on a P/D leg".into());
+        let hold = Arc::new(tokio::sync::Notify::new());
+        if held {
+            *d_fake.hold.lock() = Some(hold.clone());
+        }
         let (pw, dw) = (worker(&p_url, PREFILL), worker(&d_url, WorkerType::Decode));
         let request = structured_chat(&[&pw, &dw]).await;
 
@@ -1755,15 +1818,100 @@ mod routed {
         assert_eq!((pw.load(), dw.load()), (1, 1));
 
         let params = json!({"remote_host": "10.0.0.1"});
-        let p_done = pb::Completion {
-            kv_transfer_params_output: Some(value(&params).unwrap()),
-            ..completion(p_spec.seq_id, "max_tokens")
+        p_call.outbound.send(handed_off(&p_spec, &params)).unwrap();
+        if held {
+            // P's load ends at its Completion; D's submit waits for the preparation.
+            unloaded(&pw).await;
+            assert!(d_calls.try_recv().is_err());
+            hold.notify_one();
+        }
+        // D is submitted with what was prepared and P's params, and is not asked again.
+        let mut d_call = accept(&mut d_calls, PROTOCOL_VERSION).await;
+        let (d_spec, _, d_kv) = one_request(&mut d_call).await;
+        assert_eq!((pw.load(), dw.load()), (0, 1));
+        let enriched = json!({
+            "remote_host": "10.0.0.1", "remote_dp_size": 1, "remote_tp_size": 2,
+        });
+        assert_eq!(d_kv, enriched);
+        let asked = d_fake.asked.lock().clone();
+        let [asked] = &asked[..] else {
+            panic!("{asked:?}")
         };
-        p_call.outbound.send(done(vec![(p_done, vec![5])])).unwrap();
-        // The refusal is the pair's answer, with ATOM's status; D was sent no request.
+        assert_eq!(d_spec.sampling, Some(prepared_sampling(asked)));
+
+        let d_done = done(vec![(completion(d_spec.seq_id, "eos"), vec![21])]);
+        d_call.outbound.send(d_done).unwrap();
+        let (status, body) = respond(request).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!((pw.load(), dw.load()), (0, 0));
+    }
+
+    #[tokio::test]
+    async fn a_pairs_decode_is_prepared_while_prefill_runs_and_starts_with_what_was_prepared() {
+        relayed_chat(false).await;
+    }
+
+    #[tokio::test]
+    async fn a_pairs_decode_waits_for_a_preparation_that_answers_after_prefill() {
+        relayed_chat(true).await;
+    }
+
+    #[tokio::test]
+    async fn a_refused_preparation_ends_the_pair_while_prefill_runs_and_hangs_up_on_it() {
+        let (p_url, _, mut p_calls) = serve(r#"{"tp_size": 2, "kv_role": "kv_producer"}"#).await;
+        let (d_url, d_fake, mut d_calls) = serve("{}").await;
+        // D's API process refuses the preparation, once P has the request.
+        let hold = Arc::new(tokio::sync::Notify::new());
+        *d_fake.hold.lock() = Some(hold.clone());
+        *d_fake.refusal.lock() = Some("no grammar on a P/D leg".into());
+        let (pw, dw) = (worker(&p_url, PREFILL), worker(&d_url, WorkerType::Decode));
+        let request = structured_chat(&[&pw, &dw]).await;
+
+        let mut p_call = accept(&mut p_calls, PROTOCOL_VERSION).await;
+        let (p_spec, _, _) = one_request(&mut p_call).await;
+        asked(&d_fake, 1).await;
+        assert_eq!((pw.load(), dw.load()), (1, 1));
+        hold.notify_one();
+
+        // The refusal is the pair's answer, with ATOM's status, while P still prefills:
+        // P's request is aborted and D was sent none.
         let (status, body) = respond(request).await;
         assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
         assert!(body.contains("no grammar on a P/D leg"), "{body}");
+        let message = next(&mut p_call).await;
+        assert!(
+            matches!(&message.body, Body::Abort(abort) if abort.seq_ids == [p_spec.seq_id]),
+            "{:?}",
+            message.body
+        );
+        assert!(d_calls.try_recv().is_err());
+        assert_eq!((pw.load(), dw.load()), (0, 0));
+    }
+
+    #[tokio::test]
+    async fn a_prefill_that_hands_nothing_off_ends_the_pair_without_waiting_for_decodes_preparation(
+    ) {
+        use crate::config::types::RetryConfig;
+
+        let (p_url, _, mut p_calls) = serve(r#"{"tp_size": 2, "kv_role": "kv_producer"}"#).await;
+        let (d_url, d_fake, mut d_calls) = serve("{}").await;
+        // D's API process never answers a preparation.
+        *d_fake.hold.lock() = Some(Arc::new(tokio::sync::Notify::new()));
+        let (pw, dw) = (worker(&p_url, PREFILL), worker(&d_url, WorkerType::Decode));
+        let request = structured_chat(&[&pw, &dw]).await;
+
+        // P completes without kv_transfer_params: the HTTP router's 502, which the
+        // router retries. Every attempt ends at P's answer, its preparation unanswered.
+        let mut p_call = accept(&mut p_calls, PROTOCOL_VERSION).await;
+        for attempt in 1..=RetryConfig::default().max_retries as usize {
+            let (p_spec, _, _) = one_request(&mut p_call).await;
+            asked(&d_fake, attempt).await;
+            let p_done = done(vec![(completion(p_spec.seq_id, "max_tokens"), vec![5])]);
+            p_call.outbound.send(p_done).unwrap();
+        }
+        let (status, body) = respond(request).await;
+        assert_eq!(status, StatusCode::BAD_GATEWAY, "{body}");
+        assert!(body.contains("missing kv_transfer_params"), "{body}");
         assert!(d_calls.try_recv().is_err());
         assert_eq!((pw.load(), dw.load()), (0, 0));
     }

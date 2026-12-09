@@ -89,7 +89,8 @@ impl AtomCalls {
             .map(Some)
     }
 
-    /// `start`, with what `prepare` returned for `request`.
+    /// `start`, with what `prepare` returned for `request` over these calls; anything
+    /// else is refused.
     pub(crate) async fn start_prepared(
         &self,
         worker: &Arc<dyn Worker>,
@@ -106,10 +107,17 @@ impl AtomCalls {
             }
             // Not prepared: the request still carries its StructuredOutput, which a
             // Generate call sends as it is.
-            _ => {
+            (None, None) => {
                 let call = client.generate(request).await;
                 Ok(Box::pin(call.map_err(EngineError::Transport)?))
             }
+            // Not what `prepare` returned for this request over these calls. One
+            // prepared for the Session has had its StructuredOutput taken, which a
+            // Generate call would send it without; one not prepared has no sampling
+            // for the Session to send.
+            (Some(_), None) | (None, Some(_)) => Err(EngineError::RequestBuildFailed(
+                "the request was not prepared for the call it starts over".into(),
+            )),
         }
     }
 }
@@ -117,8 +125,8 @@ impl AtomCalls {
 /// The kv_transfer_params a decode leg is prepared with before its prefill has answered.
 /// ATOM derives the structured fields from whether the request is a P/D leg, which this
 /// says; the checks it makes on the params' content (a chunked receive's topology,
-/// cache_seed, mrope_position_delta) find nothing here and run on the real params when
-/// the Session admits the submit.
+/// cache_seed, mrope_position_delta, early_handoff) find nothing here and run on the
+/// real params when the Session admits the submit.
 const HANDOFF_TO_COME: &str = r#"{"do_remote_prefill":true,"do_remote_decode":false}"#;
 
 /// The engine_v1 sampling the Session sends for `request`, whose StructuredOutput this
