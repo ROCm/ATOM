@@ -17,7 +17,14 @@ from types import SimpleNamespace
 import pytest
 from aiter_stub import stubbed_aiter
 from conftest import MockConfig
-from test_mixed_kv_owners import decode, partial, receive, scheduler
+from test_mixed_kv_owners import (
+    _finish_step,
+    decode,
+    partial,
+    receive,
+    resume,
+    scheduler,
+)
 
 with stubbed_aiter():
     from atom.model_engine.engine_core import EngineCore
@@ -890,3 +897,67 @@ def test_near_deadline_poll_floors_rpc_timeout_and_reports_drain_timeout():
         pytest.fail("must not enter body")
 
     assert timeouts and all(t >= 1.0 for t in timeouts)
+
+
+# ── the poll through the engine's dispatch, and page pressure on a held owner ──────────────────────────────────────
+
+
+def test_the_drain_polls_a_busy_engine_again_through_its_dispatch_until_it_has_drained():
+    """The manager asks again by sending ``pause_generation(mode="drain")`` again: with
+    admission already closed, the engine's dispatch still lets that one command in."""
+    sched, _ = _running(1)
+    engine = _engine(sched)
+    handler, out = _handler(engine)
+
+    def poll(n):
+        pending = queue.Queue()
+        pending.put_nowait(
+            (PAUSE_GENERATION_CMD, {"mode": "drain", "request_id": f"poll-{n}"})
+        )
+        engine._has_pending_utility = True
+        handler.process_queue(pending, engine)
+        kind, reply = out.get_nowait()
+        assert kind == "UTILITY_RESPONSE" and out.empty()
+        return reply
+
+    first = poll(1)
+    assert first["drained"] is False and sched.admission_closed
+
+    second = poll(2)
+    assert "error" not in second, "the repeat of the drain's own command is not refused"
+    assert second["drained"] is False
+
+    sched.running.clear()  # the running request finishes
+    assert poll(3)["drained"] is True
+
+
+def test_a_held_settled_owner_is_reclaimed_under_page_pressure_and_starts_after_the_drain():
+    """Offload, a full pool: the running decode the drain waits for needs a page. The
+    held waiter whose tier load has landed gives its pages back (it is not started), so
+    the decode is not the victim; it starts once the drain ends."""
+    sched = scheduler(pages=5, offload=True)
+    older = decode(sched)
+    first = resume(sched, length=32, cached=16)
+    second = resume(sched, length=32, cached=16)
+    first_pages = list(first.block_table)
+    engine = _engine(sched)
+    _close(engine)
+    assert sched._held_back(first) and sched._held_back(second)
+
+    batch, _ = sched.schedule()
+
+    assert batch.req_ids == [older.id] and older in sched.running, "not the victim"
+    assert second in sched.waiting and not second.block_table, "reclaimed, not started"
+    assert first in sched.waiting and list(first.block_table) == first_pages
+    assert sched.total_preemptions == 1
+
+    sched.running.remove(older)  # the request the drain waited for finishes
+    sched.block_manager.deallocate(older)
+    assert _resume(engine, mode="drain") == {"cmd": RESUME_GENERATION_CMD}
+    for _ in range(8):
+        batch, scheduled = sched.schedule()
+        if second.id in scheduled:
+            break
+        _finish_step(sched, batch, scheduled, 1)
+    else:
+        pytest.fail("the reclaimed request never started after the drain")
