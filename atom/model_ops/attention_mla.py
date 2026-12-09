@@ -3746,25 +3746,6 @@ class MLAAttention(nn.Module):
         # The single pass returns its rows with the heads flattened.
         return output.view(-1, self.num_heads, self.v_head_dim)
 
-    def _prepare_decode_q(
-        self, q, q_scale, k_nope, k_rope, positions, kv_cache, attn_metadata, use_qrep
-    ):
-        """The decode q writer's `DecodeQ` for this step; None without a writer
-        or when it declines."""
-        if self._decode_q_writer is None:
-            return None
-        return self._decode_q_writer.prepare(
-            self,
-            q=q,
-            q_scale=q_scale,
-            k_nope=k_nope,
-            k_rope=k_rope,
-            positions=positions,
-            kv_cache=kv_cache,
-            attn_metadata=attn_metadata,
-            use_qrep=use_qrep,
-        )
-
     def decode_q_out(
         self,
         q: torch.Tensor,
@@ -3780,9 +3761,19 @@ class MLAAttention(nn.Module):
         its scale: q_proj and the K-up absorb, then the q RoPE into `q_out`,
         with this step's KV-cache rows written from `k_nope` / un-roped
         `k_rope` (the FP8 cache; `kv_format` None)."""
-        pre = self._prepare_decode_q(
-            q, q_scale, k_nope, k_rope, positions, kv_cache, attn_metadata, use_qrep
-        )
+        pre = None
+        if self._decode_q_writer is not None:
+            pre = self._decode_q_writer.prepare(
+                self,
+                q=q,
+                q_scale=q_scale,
+                k_nope=k_nope,
+                k_rope=k_rope,
+                positions=positions,
+                kv_cache=kv_cache,
+                attn_metadata=attn_metadata,
+                use_qrep=use_qrep,
+            )
         if pre is None:
             q_nope, q_rope = self._q_proj_and_k_up_proj(
                 q, x_scale=q_scale, group=use_qrep
@@ -4050,33 +4041,17 @@ class MLAAttention(nn.Module):
                     attn_metadata,
                     q_prepadded=self._fused_q_head_pad,
                 )
-            q_out_prestored = None
             absorb_into_q_out = (
                 use_qrep
                 and context.is_prefill
                 and self._absorb_into_q_out(kv_cache, attn_metadata.dtype_q)
             )
+            # Sparse prefill: no decode q writer, which needs shuffled KV, and
+            # sparse MLA refuses shuffled KV.
             if absorb_into_q_out:
                 q_nope, q_rope = self._q_proj_and_k_up_proj(
                     q, x_scale=q_scale, group=use_qrep, k_up_proj=False
                 )
-            elif (
-                pre := self._prepare_decode_q(
-                    q,
-                    q_scale,
-                    k_nope,
-                    k_rope,
-                    positions,
-                    kv_cache,
-                    attn_metadata,
-                    use_qrep,
-                )
-            ) is not None:
-                if pre.rope_cache_done:
-                    # The writer also wrote the RoPE slice and the KV cache:
-                    # only the decode attention is left.
-                    return self._forward_decode(pre.q_out, kv_cache, attn_metadata)
-                q_nope, q_rope, q_out_prestored = pre.q_nope, pre.q_rope, pre.q_out
             else:
                 q_nope, q_rope = self._q_proj_and_k_up_proj(
                     q, x_scale=q_scale, group=use_qrep
@@ -4119,7 +4094,6 @@ class MLAAttention(nn.Module):
                 attn_metadata,
                 use_qrep,
                 write_slot_mapping,
-                q_out_prestored=q_out_prestored,
                 absorb_into_q_out=absorb_into_q_out,
             )
             if pcp and kv_cache.numel() > 0:

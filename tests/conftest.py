@@ -472,7 +472,6 @@ def projection(monkeypatch):
         "_q_proj_and_k_up_proj",
         "forward_impl",
         "decode_q_out",
-        "_prepare_decode_q",
         "_write_q_out",
     }
     methods = [
