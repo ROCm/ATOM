@@ -114,7 +114,14 @@ def _mxfp8_2src_kernel(
         slot = tl.load(kv_indices_prefix_ptr + p_start + k_pos, mask=in_range, other=-1)
         valid = in_range & (slot >= 0)
         kv = _read_plane(
-            pool_data, pool_scale, tl.where(valid, slot, 0), d_offs, valid, D, False
+            pool_data,
+            pool_scale,
+            tl.where(valid, slot, 0),
+            d_offs,
+            valid,
+            D,
+            False,
+            WORDS=True,
         )
         m_i, l_i, acc = _attend_rows(q, kv, valid, h_mask, m_i, l_i, acc, qk_scale)
 
@@ -126,7 +133,14 @@ def _mxfp8_2src_kernel(
         slot = tl.load(kv_indices_extend_ptr + e_start + k_pos, mask=in_range, other=-1)
         valid = in_range & (slot >= 0)
         kv = _read_plane(
-            kv_data, kv_scale, tl.where(valid, slot, 0), d_offs, valid, D, False
+            kv_data,
+            kv_scale,
+            tl.where(valid, slot, 0),
+            d_offs,
+            valid,
+            D,
+            False,
+            WORDS=True,
         )
         m_i, l_i, acc = _attend_rows(q, kv, valid, h_mask, m_i, l_i, acc, qk_scale)
 

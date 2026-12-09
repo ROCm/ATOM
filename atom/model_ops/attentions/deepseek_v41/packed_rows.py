@@ -40,7 +40,19 @@ def _fp8_byte(words, k: tl.constexpr, step):
 
 
 @triton.jit
-def _read_plane(values, scales, rows, dims, valid, D: tl.constexpr, FP4: tl.constexpr):
+def _read_plane(
+    values,
+    scales,
+    rows,
+    dims,
+    valid,
+    D: tl.constexpr,
+    FP4: tl.constexpr,
+    WORDS: tl.constexpr = False,
+):
+    """`rows` of one plane, decoded to BF16 over `dims`. `WORDS` (MXFP8 only)
+    reads whole rows in 32-bit words; its callers pass every `dims` of the
+    row, and every other caller gets the byte-wise read."""
     rows = rows.to(tl.int64)
     if FP4:
         raw = tl.load(
@@ -56,11 +68,9 @@ def _read_plane(values, scales, rows, dims, valid, D: tl.constexpr, FP4: tl.cons
         )
         scale = code.to(tl.float8e4nv, bitcast=True).to(tl.float32)
         result = (value * scale).to(tl.bfloat16)
-    else:
-        # A whole MXFP8 row (`dims` is all D). Byte-wide loads compile to one
-        # load per value on gfx942, and made the in-register attention 5.4x
-        # slower at 8192 tokens on MI308X; 32-bit words keep the loads
-        # vectorized, and the joins restore the element order exactly.
+    elif WORDS:
+        # Ignores `dims`: it must be the whole row.
+        tl.static_assert(dims.shape[0] == D)
         W: tl.constexpr = D // 4
         G: tl.constexpr = D // 32
         R: tl.constexpr = valid.shape[0]
@@ -80,6 +90,17 @@ def _read_plane(values, scales, rows, dims, valid, D: tl.constexpr, FP4: tl.cons
         even = tl.join(_fp8_byte(words, 0, step), _fp8_byte(words, 2, step))
         odd = tl.join(_fp8_byte(words, 1, step), _fp8_byte(words, 3, step))
         result = tl.reshape(tl.join(even, odd), (R, D))
+    else:
+        raw = tl.load(
+            values + rows[:, None] * D + dims[None, :], valid[:, None], other=0
+        )
+        value = raw.to(FP8_TL_DTYPE, bitcast=True).to(tl.float32)
+        code = tl.load(
+            scales + rows[:, None] * (D // 32) + dims[None, :] // 32,
+            valid[:, None],
+            other=127,
+        )
+        result = (value * _e8m0(code)).to(tl.bfloat16)
     return result
 
 
@@ -207,7 +228,8 @@ def _gather_prefix(
     valid = (i < count) & (i < CAPACITY)
     row = tl.load(addresses + start + i, valid, other=0)
     if not TAGGED:
-        value = _read_plane(pool, main_scale, row, dims, valid, D, False)
+        # untagged rows are `decode_rows`'s, the BF16-query path's
+        value = _read_plane(pool, main_scale, row, dims, valid, D, False, WORDS=True)
     elif PLANAR:
         fp8 = (row & 1) != 0
         main = _read_plane(pool, main_scale, row >> 1, dims, valid & ~fp8, D, True)
