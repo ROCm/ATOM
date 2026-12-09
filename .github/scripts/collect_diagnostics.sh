@@ -57,11 +57,32 @@ PY
 fi
 
 # Where did weights change: post_load (as loaded, before any kernel ran) ->
-# pre_eval (after warmup and cudagraph capture) -> post_eval (after lm_eval).
+# post_warmup -> post_capture (each rank writes these itself) -> pre_eval ->
+# post_eval (after lm_eval). Each rank also checks after every captured batch
+# size and leaves changes_<point>_<rank>.json where something changed.
 DIFF=.github/scripts/diff_state_checksums.py
 case "$TAG" in
-  pre_eval)  python3 "$DIFF" --dir "$OUT" --from post_load --to pre_eval ;;
+  pre_eval)  python3 "$DIFF" --dir "$OUT" --from post_load --to post_warmup
+             python3 "$DIFF" --dir "$OUT" --from post_warmup --to post_capture
+             python3 "$DIFF" --dir "$OUT" --from post_load --to pre_eval ;;
   post_eval) python3 "$DIFF" --dir "$OUT" --from pre_eval --to post_eval
              python3 "$DIFF" --dir "$OUT" --from post_load --to post_eval ;;
 esac
+for f in "$OUT"/changes_*.json; do
+  [ -e "$f" ] || continue
+  # Startup points' reports at pre_eval, post_eval's own at post_eval.
+  case "$(basename "$f")" in
+    changes_post_eval_*) [ "$TAG" = post_eval ] || continue ;;
+    *) [ "$TAG" = pre_eval ] || continue ;;
+  esac
+  python3 - "$f" <<'PY'
+import json, os, sys
+path = sys.argv[1]
+for e in json.load(open(path)):
+    spans = ", ".join(f"{r[2]}-{r[3]}" for r in e["ranges"][:4])
+    print(f"::error title=Weights overwritten ({os.path.basename(path)[8:-5]})::"
+          f"{e['name']} {e['dtype']} nonfinite={e['nonfinite']} "
+          f"{len(e['ranges'])} range(s) {spans}")
+PY
+done
 exit 0

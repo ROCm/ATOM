@@ -22,9 +22,19 @@ import sys
 
 
 def rows(path):
+    """name -> columns; the content ones (kind..weighted_sum) first, then
+    nonfinite and ptr where the file has them (a device address differs
+    between runs, so only the first six are compared)."""
     with open(path) as f:
         next(f, None)  # header
-        return {line.split("\t", 1)[0]: line.rstrip("\n") for line in f}
+        return {
+            fields[0]: fields[1:]
+            for fields in (line.rstrip("\n").split("\t") for line in f)
+        }
+
+
+def nonfinite(row):
+    return int(row[6]) if len(row) > 6 and row[6].isdigit() else 0
 
 
 def rank_files(directory, tag):
@@ -59,16 +69,20 @@ def main():
     total = 0
     for rank in ranks:
         a, b = rows(before[rank]), rows(after[rank])
-        changed = sorted(k for k in b if k in a and a[k] != b[k])
+        changed = sorted(k for k in b if k in a and a[k][:6] != b[k][:6])
         only_after = sum(1 for k in b if k not in a)
         only_before = sum(1 for k in a if k not in b)
+        bad = sorted(k for k in b if nonfinite(b[k]) > nonfinite(a.get(k, b[k])))
         total += len(changed)
         print(
             f"state_checksum diff ({what}) {rank}: {len(changed)} changed, "
-            f"{only_after} only after, {only_before} only before"
+            f"{only_after} only after, {only_before} only before, "
+            f"{len(bad)} with new NaN/Inf"
         )
         for k in changed[: args.max_names]:
             print(f"::warning title=Tensor differs ({what}, {rank})::{k}")
+        for k in bad[: args.max_names]:
+            print(f"::warning title=NaN/Inf ({what}, {rank})::{k}: {b[k][6]}")
     print(f"state_checksum diff ({what}): {total} changed tensors in total")
     return 0
 

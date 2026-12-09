@@ -1130,16 +1130,12 @@ class ModelRunner:
             self.attn_metadata_builder.build_mixed_prefill_banks()
         self.forward_done_event = torch.cuda.Event()
         initialize_eplb_runtime(self)
-        if envs.ATOM_DIAG_DIR:
-            # Weights as loaded and processed, before warmup or cudagraph
-            # capture run any kernel; pre_eval (after capture) and post_eval
-            # (after the eval) are diffed against this. Written by every rank
-            # itself, so pipeline stages are covered too.
-            try:
-                self.state_checksum("post_load")
-            except (OSError, RuntimeError) as e:  # never block startup
-                logger.warning(f"[{self.rank_name}] post_load checksum failed: {e}")
+        # Weights as loaded and processed, before warmup or cudagraph capture
+        # run any kernel: the reference every later point is compared with.
+        # Written by every rank itself, so pipeline stages are covered too.
+        self._diag_point("post_load")
         self._maybe_warmup()
+        self._diag_point("post_warmup")
 
         # Restore the implicit CPU default. An explicit "cpu" leaves a
         # DeviceContext intercepting every torch call during serving, including
@@ -1344,27 +1340,47 @@ class ModelRunner:
     def release_multimodal_requests(self, request_ids):
         self.vision_embeddings.release(request_ids)
 
-    def state_checksum(self, tag: str) -> dict:
+    def state_checksum(self, tag: str, write: bool = True) -> dict:
         """Checksum this rank's model and drafter state into ATOM_DIAG_DIR
-        (POST /debug/state_checksum); runs between steps, reads only."""
-        from atom.utils.debug_helper.state_checksum import write_state_checksum
+        (POST /debug/state_checksum, and the startup points); runs between
+        steps, reads only. The first call is the reference later ones are
+        compared with (`StateWatch`)."""
+        from atom.utils.debug_helper.state_checksum import StateWatch
 
         if not envs.ATOM_DIAG_DIR:
             raise RuntimeError("ATOM_DIAG_DIR is not set")
-        # Pipeline stages repeat the same TP ranks: name the stage too, as the
-        # profiler dir does, or stage 1 overwrites stage 0's file.
-        name = self.rank_name
-        if self.config.pipeline_parallel_size > 1:
-            name = f"pp{self.config.parallel_config.pipeline_parallel_rank}_{name}"
-        summary = write_state_checksum(
-            getattr(self, "model", None),
-            getattr(self, "drafter", None),
-            name,
-            tag,
-            envs.ATOM_DIAG_DIR,
-        )
-        logger.info(f"[{name}] state checksum: {summary}")
+        watch = getattr(self, "_state_watch", None)
+        if watch is None:
+            # Pipeline stages repeat the same TP ranks: name the stage too, as
+            # the profiler dir does, or stage 1 overwrites stage 0's file.
+            name = self.rank_name
+            if self.config.pipeline_parallel_size > 1:
+                pp_rank = self.config.parallel_config.pipeline_parallel_rank
+                name = f"pp{pp_rank}_{name}"
+            watch = self._state_watch = StateWatch(
+                getattr(self, "model", None),
+                getattr(self, "drafter", None),
+                name,
+                envs.ATOM_DIAG_DIR,
+            )
+        summary = watch.snapshot(tag, write)
+        if write or summary["changed"]:
+            log = logger.warning if summary["changed"] else logger.info
+            log(f"[{watch.rank_name}] state checksum: {summary}")
         return summary
+
+    def _diag_point(self, tag: str, write: bool = True) -> None:
+        """A startup checkpoint of `state_checksum`, when ATOM_DIAG_DIR is
+        set; never blocks startup."""
+        if not envs.ATOM_DIAG_DIR:
+            return
+        try:
+            self.state_checksum(tag, write)
+        except (OSError, RuntimeError) as e:
+            logger.warning(f"[{self.rank_name}] {tag} checksum failed: {e}")
+        # Hand the reduction's temporaries back, so the KV budget and the
+        # capture pool see the memory a run without diagnostics would.
+        torch.cuda.empty_cache()
 
     def release_requests(self, constraint_ids, multimodal_ids, attention_ids):
         """Free what finished requests held on this worker, in the one call of
@@ -5166,6 +5182,8 @@ class ModelRunner:
                     if prof is not None:
                         prof.step()
                         self._capture_trace_tag = None
+                    # Which capture wrote into the weights, if one did.
+                    self._diag_point(f"capture_bs{bs}_q{max_q_len}", write=False)
             # Inside the `with`: graph_capture() arms the custom all-reduce for
             # capture and pause_gc() keeps the collector from aborting one. The
             # drafter gets the capture builder already bound to this backend's
@@ -5187,7 +5205,9 @@ class ModelRunner:
                     ),
                     end_draft_trace if prof is not None else None,
                 )
+                self._diag_point("capture_draft", write=False)
             self._record_prefill_graphs()
+            self._diag_point("capture_prefill", write=False)
         self.capture_sizes.sort()
         self.capture_sizes_np = np.asarray(self.capture_sizes, dtype=np.int32)
 
@@ -5213,6 +5233,7 @@ class ModelRunner:
         # The captures and the calibration ran the model for real; take back
         # what they wrote into the cache before the first request is admitted.
         self.attn_metadata_builder.reset_cache_after_capture()
+        self._diag_point("post_capture")
 
         if self.config.dcp_config.comm_backend == "mailbox":
             from atom.model_ops.dcp_ops import check_dcp_mailbox_launches

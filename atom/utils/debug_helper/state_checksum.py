@@ -13,6 +13,7 @@ at where the state went wrong. Read-only: nothing is written to the tensors.
 from __future__ import annotations
 
 import hashlib
+import json
 import os
 import time
 
@@ -22,6 +23,10 @@ from torch import nn
 # int32 words per reduction chunk: bounds the temporary to 128 MiB.
 CHUNK = 32 * 1024 * 1024
 _PATTERN_MOD = 251
+BLOCK_BYTES = 1 << 20
+DUMP_BUDGET = 256 << 20
+_FLOATS = (torch.float16, torch.bfloat16, torch.float32)
+HEADER = "name\tkind\tdtype\tshape\tbytes\tsum\tweighted_sum\tnonfinite\tptr\n"
 
 
 def _module_tensors(prefix: str, module: nn.Module):
@@ -75,6 +80,77 @@ def tensor_checksum(tensor: torch.Tensor) -> tuple[int, int]:
     return int(s1.item()), int(s2.item())
 
 
+def nonfinite_count(tensor: torch.Tensor) -> int | None:
+    """NaN and Inf elements of a float16/bfloat16/float32 tensor; None for
+    other dtypes, whose bytes (packed fp4/fp8, ints) have no such values."""
+    if tensor.dtype not in _FLOATS:
+        return None
+    flat = tensor.reshape(-1)
+    n = torch.zeros((), dtype=torch.int64, device=flat.device)
+    for start in range(0, flat.numel(), CHUNK):
+        n += (~torch.isfinite(flat[start : start + CHUNK])).sum()
+    return int(n.item())
+
+
+def block_sums(tensor: torch.Tensor) -> torch.Tensor:
+    """int64 sum of each BLOCK_BYTES block of the tensor's bytes (the last
+    block short), on the tensor's device: where in it bytes changed."""
+    flat = tensor.reshape(-1).view(torch.uint8)
+    nbytes = flat.numel()
+    full = nbytes // BLOCK_BYTES
+    out = torch.empty(-(-nbytes // BLOCK_BYTES), dtype=torch.int64, device=flat.device)
+    words = flat[: full * BLOCK_BYTES].view(torch.int32).view(full, BLOCK_BYTES // 4)
+    step = max(1, CHUNK // (BLOCK_BYTES // 4))
+    for start in range(0, full, step):
+        end = min(start + step, full)
+        out[start:end] = words[start:end].sum(dim=1, dtype=torch.int64)
+    if full < out.numel():
+        out[full] = flat[full * BLOCK_BYTES :].to(torch.int64).sum()
+    return out
+
+
+def changed_ranges(before: torch.Tensor, after: torch.Tensor, nbytes: int):
+    """[start, end) byte offsets of the runs of blocks whose sums differ."""
+    ranges = []
+    for i in (before != after).nonzero().flatten().tolist():
+        lo, hi = i * BLOCK_BYTES, min((i + 1) * BLOCK_BYTES, nbytes)
+        if ranges and ranges[-1][1] == lo:
+            ranges[-1][1] = hi
+        else:
+            ranges.append([lo, hi])
+    return ranges
+
+
+def _row(kind: str, tensor: torch.Tensor, full: bool) -> tuple:
+    """(kind, dtype, shape, bytes, sum, weighted_sum, nonfinite, ptr); the
+    sums are "-" for a non-contiguous tensor, nonfinite "-" unless *full*."""
+    shape = "x".join(map(str, tensor.shape))
+    nbytes = tensor.numel() * tensor.element_size()
+    ptr = f"{tensor.data_ptr():#x}"
+    if not tensor.is_contiguous():
+        return (kind, str(tensor.dtype), shape, nbytes, "-", "-", "-", ptr)
+    s1, s2 = tensor_checksum(tensor)
+    bad = nonfinite_count(tensor) if full else None
+    bad = "-" if bad is None else bad
+    return (kind, str(tensor.dtype), shape, nbytes, s1, s2, bad, ptr)
+
+
+def _write_rows(path: str, rows: dict) -> tuple[int, str]:
+    """Write the TSV; return (summed tensors, digest over the parameters)."""
+    digest = hashlib.sha256()
+    summed = 0
+    with open(path, "w", encoding="utf-8") as f:
+        f.write(HEADER)
+        for name, row in rows.items():
+            f.write(name + "\t" + "\t".join(map(str, row)) + "\n")
+            if row[4] == "-":
+                continue
+            summed += 1
+            if row[0] == "param":
+                digest.update(f"{name}:{row[4]}:{row[5]};".encode())
+    return summed, digest.hexdigest()[:16]
+
+
 def write_state_checksum(
     model: nn.Module | None, drafter, rank_name: str, tag: str, out_dir: str
 ) -> dict:
@@ -86,26 +162,119 @@ def write_state_checksum(
     start = time.perf_counter()
     os.makedirs(out_dir, exist_ok=True)
     path = os.path.join(out_dir, f"checksum_{tag}_{rank_name}.tsv")
-    digest = hashlib.sha256()
-    rows = 0
-    with open(path, "w", encoding="utf-8") as f:
-        f.write("name\tkind\tdtype\tshape\tbytes\tsum\tweighted_sum\n")
-        for name, kind, tensor in runner_tensors(model, drafter):
-            shape = "x".join(map(str, tensor.shape))
-            nbytes = tensor.numel() * tensor.element_size()
-            if not tensor.is_contiguous():
-                f.write(f"{name}\t{kind}\t{tensor.dtype}\t{shape}\t{nbytes}\t-\t-\n")
-                continue
-            s1, s2 = tensor_checksum(tensor)
-            f.write(f"{name}\t{kind}\t{tensor.dtype}\t{shape}\t{nbytes}\t{s1}\t{s2}\n")
-            if kind == "param":
-                digest.update(f"{name}:{s1}:{s2};".encode())
-            rows += 1
+    rows = {n: _row(k, t, True) for n, k, t in runner_tensors(model, drafter)}
+    summed, digest = _write_rows(path, rows)
     return {
         "rank_name": rank_name,
         "tag": tag,
-        "tensors": rows,
-        "param_digest": digest.hexdigest()[:16],
+        "tensors": summed,
+        "param_digest": digest,
         "seconds": round(time.perf_counter() - start, 2),
         "path": path,
     }
+
+
+class StateWatch:
+    """Checksums a runner's state at successive points: the first is the
+    reference. A point that finds tensors changed since the point before
+    writes, besides its TSV, ``changes_<tag>_<rank>.json`` (for each such
+    tensor the BLOCK_BYTES runs that differ from the reference, as offsets
+    and device addresses), ``dump_<tag>_<rank>.pt`` (those bytes as they are
+    now, DUMP_BUDGET per rank in all) and ``memmap_<tag>_<rank>.json`` (the
+    caching allocator's segments and blocks), so what wrote them can be told
+    from what lies next to them. Reads the tensors only."""
+
+    def __init__(self, model, drafter, rank_name: str, out_dir: str):
+        self.model, self.drafter = model, drafter
+        self.rank_name, self.out_dir = rank_name, out_dir
+        self.prev: dict | None = None
+        self.ref_blocks: dict[str, torch.Tensor] = {}
+        self.dump_left = DUMP_BUDGET
+        os.makedirs(out_dir, exist_ok=True)
+
+    def snapshot(self, tag: str, write: bool = True) -> dict:
+        """Checksum every tensor at *tag*. With ``write=False`` (a point
+        passed many times, e.g. per captured batch size) the TSV is written
+        only if something changed, and NaN/Inf are not counted."""
+        start = time.perf_counter()
+        live = {n: (k, t) for n, k, t in runner_tensors(self.model, self.drafter)}
+        rows = {n: _row(k, t, write) for n, (k, t) in live.items()}
+        changed = []
+        if self.prev is None:
+            for name, (_, t) in live.items():
+                if t.is_contiguous():
+                    self.ref_blocks[name] = block_sums(t)
+        else:
+            changed = [
+                n
+                for n, r in rows.items()
+                if n in self.prev and r[4:6] != self.prev[n][4:6]
+            ]
+        self.prev = rows
+        path = None
+        summed, digest = len(rows), None
+        if write or changed:
+            path = os.path.join(self.out_dir, f"checksum_{tag}_{self.rank_name}.tsv")
+            summed, digest = _write_rows(path, rows)
+        if changed:
+            self._report(tag, changed, live, rows)
+        return {
+            "rank_name": self.rank_name,
+            "tag": tag,
+            "tensors": summed,
+            "param_digest": digest,
+            "changed": len(changed),
+            "seconds": round(time.perf_counter() - start, 2),
+            "path": path,
+        }
+
+    def _report(self, tag: str, changed: list, live: dict, rows: dict):
+        stem = f"{tag}_{self.rank_name}"
+        entries, dump = [], {}
+        for name in changed:
+            kind, t = live[name]
+            row = rows[name]
+            nbytes = row[3]
+            entry = {
+                "name": name,
+                "kind": kind,
+                "dtype": row[1],
+                "shape": row[2],
+                "bytes": nbytes,
+                "ptr": row[7],
+                "nonfinite": nonfinite_count(t),
+                "ranges": [],
+            }
+            ref = self.ref_blocks.get(name)
+            if ref is not None and ref.numel() == -(-nbytes // BLOCK_BYTES):
+                base = t.data_ptr()
+                raw = t.reshape(-1).view(torch.uint8)
+                for lo, hi in changed_ranges(ref, block_sums(t), nbytes):
+                    span = [lo, hi, f"{base + lo:#x}", f"{base + hi:#x}"]
+                    entry["ranges"].append(span)
+                    take = min(hi - lo, self.dump_left)
+                    if take > 0:
+                        chunk = raw[lo : lo + take].cpu()
+                        dump.setdefault(name, []).append((lo, chunk))
+                        self.dump_left -= take
+            entries.append(entry)
+        with open(os.path.join(self.out_dir, f"changes_{stem}.json"), "w") as f:
+            json.dump(entries, f, indent=1)
+        if dump:
+            torch.save(dump, os.path.join(self.out_dir, f"dump_{stem}.pt"))
+        if torch.cuda.is_available():
+            segments = [
+                {
+                    "device": s["device"],
+                    "address": f"{s['address']:#x}",
+                    "total_size": s["total_size"],
+                    "segment_type": s.get("segment_type"),
+                    "blocks": [
+                        [f"{b['address']:#x}", b["size"], b["state"]]
+                        for b in s.get("blocks", [])
+                    ],
+                }
+                for s in torch.cuda.memory_snapshot()
+            ]
+            with open(os.path.join(self.out_dir, f"memmap_{stem}.json"), "w") as f:
+                json.dump(segments, f)

@@ -3,6 +3,8 @@
 # Copyright (c) 2026 ATOM Project Contributors
 """CPU tests for atom.utils.debug_helper.state_checksum."""
 
+import json
+
 import torch
 from torch import nn
 
@@ -105,3 +107,44 @@ def test_non_contiguous_is_listed_not_summed(tmp_path):
     with open(out["path"], encoding="utf-8") as f:
         row = f.read().splitlines()[1].split("\t")
     assert row[0] == "model.t" and row[5] == "-" and out["tensors"] == 0
+
+
+def test_nonfinite_counted_for_floats_only():
+    t = torch.zeros(10)
+    t[2], t[7] = float("nan"), float("inf")
+    assert sc.nonfinite_count(t) == 2
+    assert sc.nonfinite_count(torch.zeros(4, dtype=torch.uint8)) is None
+
+
+def test_block_sums_locate_changed_bytes(monkeypatch):
+    monkeypatch.setattr(sc, "BLOCK_BYTES", 16)
+    t = torch.arange(30, dtype=torch.int32)  # 120 bytes: 7 blocks + 8
+    ref = sc.block_sums(t)
+    assert ref.numel() == 8
+    u = t.clone()
+    u[5] = -1  # block 1
+    u[9:13] = 0  # blocks 2, 3
+    u[29] = 7  # short last block
+    assert sc.changed_ranges(ref, sc.block_sums(u), 120) == [[16, 64], [112, 120]]
+
+
+def test_watch_reports_only_what_changed_since_the_last_point(tmp_path, monkeypatch):
+    monkeypatch.setattr(sc, "BLOCK_BYTES", 16)
+    model = _model(0)
+    watch = sc.StateWatch(model, None, "rank_0", str(tmp_path))
+    assert watch.snapshot("post_load")["changed"] == 0
+    quiet = watch.snapshot("capture_bs1_q1", write=False)
+    assert quiet["changed"] == 0 and quiet["path"] is None
+    with torch.no_grad():
+        model.proj.weight[3, 4:8] = float("nan")  # bytes 112..128
+    hit = watch.snapshot("capture_bs2_q1", write=False)
+    assert hit["changed"] == 1 and hit["path"]
+    with open(tmp_path / "changes_capture_bs2_q1_rank_0.json") as f:
+        (entry,) = json.load(f)
+    assert entry["name"] == "model.proj.weight" and entry["nonfinite"] == 4
+    assert [r[:2] for r in entry["ranges"]] == [[112, 128]]
+    dump = torch.load(tmp_path / "dump_capture_bs2_q1_rank_0.pt")
+    offset, raw = dump["model.proj.weight"][0]
+    assert offset == 112 and torch.isnan(raw.view(torch.float32)).all()
+    # Unchanged since the point before: nothing new reported.
+    assert watch.snapshot("post_capture")["changed"] == 0
