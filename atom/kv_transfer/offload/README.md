@@ -640,8 +640,9 @@ reverse).
   in the others). The worker retries a mark the Store does not take, with
   backoff up to 30 s, logging each failure as an error, while its own loads
   stay off. Every worker looks for the mark at startup, right before every
-  get and again after a load's last get (a mark placed while a get ran fails
-  that load), never trusting an earlier look, and every scheduler lookup asks
+  get (with `ATOM_STORE_LOAD_PIPELINE` 1 or 2, before a load's first get
+  only) and again after a load's last get (a mark placed while a get ran
+  fails that load), never trusting an earlier look, and every scheduler lookup asks
   for it with the chunks; a process that has seen it loads nothing from that
   Store for the rest of its life, and a look that gets no answer refuses that
   load or lookup. What no look can catch is a late write that lands, and is
@@ -732,6 +733,14 @@ settings. The same keys work in `kv_connector_extra_config` of
 path, except that `ATOM_STORE_SAVE_BATCH_CHUNKS` 1-64 needs
 `OFFLOAD_COPY_WORKERS=1`. `ATOM_STORE_ASYNC_RENEW=1` (default off) moves the
 pre-load lease renewal off the scheduler thread; see the lease paragraph above.
+`ATOM_STORE_LOAD_PIPELINE` (default 0, serial windows) pipelines a load's
+in-place windows: `1` starts the next get while the unpacks it queued on the
+forward stream run, and waits once before it reports the load; `2` reports it
+once the last unpack is queued (forward-stream backends only, one forward
+stream). A load thread keeps at most its share of the load region queued, so
+with 3 or more load threads, or under 2 usable slots per thread, it queues
+none and mode `1` changes nothing; the worker warns at registration. See
+`docs/environment_variables.md` for the profile fields.
 
 ```bash
 # Store: one master, owners on NICs no prefill worker uses (here NUMA1's).
