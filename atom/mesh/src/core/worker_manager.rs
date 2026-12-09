@@ -388,7 +388,7 @@ fn vllm_load(engines: &HashMap<String, [Option<f64>; 3]>, rank: Option<usize>) -
 }
 
 /// Loads `power_of_two` may compare. Failures stay out so a cached `-1` cannot
-/// look like a real token count.
+/// look like a real load.
 pub(crate) fn cacheable_loads(loads: &[WorkerLoadInfo]) -> HashMap<String, isize> {
     loads
         .iter()
