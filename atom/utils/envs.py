@@ -311,6 +311,12 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "ATOM_SCHED_ANCHOR_TIER_CHUNK": lambda: _flag_env(
         "ATOM_SCHED_ANCHOR_TIER_CHUNK", "0"
     ),
+    # LMCache MP native-state saves for a request that finishes before its
+    # prompt-end checkpoint is READY (every max_tokens=1 warm-up request): keep
+    # its blocks until the filed checkpoint lands, then save it. Off by default.
+    "ATOM_SCHED_SAVE_PENDING_CKPT": lambda: _flag_env(
+        "ATOM_SCHED_SAVE_PENDING_CKPT", "0"
+    ),
     # DeepSeek-V4 bounded replay: when the compressed history hits further than
     # the nearest state checkpoint by more than the window's receptive field,
     # keep the whole hit and recompute only that field (W + (L-1)(W-1) tokens)

@@ -1532,6 +1532,17 @@ class PagedStateCheckpointCoordinator:
     def release_suspended_restore(self, restore: SuspendedCheckpointRestore) -> None:
         self.store.release_suspended_restore(restore)
 
+    def contains_or_pending(self, h: int) -> bool:
+        """Whether an image for `h` is READY, being stored, or filed to be
+        stored by the next drains (`checkpoint` / `checkpoint_when_scheduled`).
+        A filed one can still be dropped (`take_checkpoint_ops`); callers that
+        wait on it must ask again rather than assume it lands."""
+        if self.store.contains_or_pending(h):
+            return True
+        return any(
+            key[1] == h for filed in (self._pending, self._staged) for key in filed
+        )
+
     def contains(self, h: int) -> bool:
         """Whether HBM holds a READY image for `h` right now.
 

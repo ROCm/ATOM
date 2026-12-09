@@ -1389,3 +1389,64 @@ def test_the_shell_forwards_a_taken_back_admission_to_the_scheduler(monkeypatch)
     )
     connector.cancel_preadmission("seq")
     assert taken_back == ["seq"]
+
+
+@pytest.mark.parametrize("switch", ["0", "1"])
+def test_a_request_finishing_before_its_checkpoint_is_ready_still_saves(
+    monkeypatch, switch
+):
+    """`ATOM_SCHED_SAVE_PENDING_CKPT`: a max_tokens=1 request ends in the step
+    that files its prompt-end checkpoint. Off, the save is dropped at
+    `request_finished` (the image is not READY yet); on, the blocks stay until
+    the drain stores the image and the ordinary save loop emits it."""
+    monkeypatch.setenv("ATOM_SCHED_SAVE_PENDING_CKPT", switch)
+    scheduler, checkpoints, _ = make_scheduler(monkeypatch)
+    seq = sequence()
+    h = scheduler._boundary_hash(seq, 16)
+    checkpoints.checkpoint(seq, 0, h)  # filed, not stored yet
+    scheduler.update_state_after_alloc(seq)
+    seq.leave_reason = "stop"
+    scheduler.request_finished(seq)
+    assert scheduler.should_defer_free(seq) is (switch == "1")
+
+    stores, _ = checkpoints.take_checkpoint_ops()  # the next drain stores it
+    assert len(stores) == 1
+    checkpoints.complete_previous_batch()  # READY a batch later
+    assert checkpoints.contains(h)
+    requests = scheduler.build_connector_meta().requests
+    if switch == "0":
+        assert requests == []
+        return
+    [request] = requests
+    assert request.native_state.prefix_hash == h
+    assert request.native_state.boundary_tokens == 16
+    assert scheduler.should_defer_free(seq) is True  # in flight
+    terminal(scheduler, request.save_operation)
+    assert scheduler.should_defer_free(seq) is False
+
+
+def test_a_dropped_pending_checkpoint_stops_the_wait(monkeypatch):
+    monkeypatch.setenv("ATOM_SCHED_SAVE_PENDING_CKPT", "1")
+    scheduler, checkpoints, _ = make_scheduler(monkeypatch)
+    seq = sequence()
+    checkpoints.checkpoint(seq, 0, scheduler._boundary_hash(seq, 16))
+    scheduler.update_state_after_alloc(seq)
+    seq.leave_reason = "stop"
+    assert scheduler.should_defer_free(seq) is True
+    checkpoints.forget_pending(seq)
+    assert scheduler.should_defer_free(seq) is False
+
+
+def test_an_unaligned_or_aborted_pending_checkpoint_is_not_waited_for(monkeypatch):
+    monkeypatch.setenv("ATOM_SCHED_SAVE_PENDING_CKPT", "1")
+    scheduler, checkpoints, _ = make_scheduler(monkeypatch)
+    seq = sequence()
+    checkpoints.checkpoint(seq, 0, scheduler._boundary_hash(seq, 12))  # off the 8-grid
+    scheduler.update_state_after_alloc(seq)
+    seq.leave_reason = "stop"
+    assert scheduler.should_defer_free(seq) is False
+    other = sequence(2, token_offset=100)
+    checkpoints.checkpoint(other, 0, scheduler._boundary_hash(other, 16))
+    scheduler.update_state_after_alloc(other)
+    other.leave_reason = "aborted"
+    assert scheduler.should_defer_free(other) is False
