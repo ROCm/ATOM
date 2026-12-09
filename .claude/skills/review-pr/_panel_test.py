@@ -72,6 +72,43 @@ def steps(classes, backbone=(), priors=None):
     }
 
 
+# An inline comment already on the PR, by its GitHub id, as review_comments.json holds it.
+INLINE_ROWS = [
+    {
+        "id": 501,
+        "user": {"login": "copilot", "type": "Bot"},
+        "body": "a.py is wrong",
+        "html_url": "https://github.com/x/y/pull/7#discussion_r501",
+    }
+]
+
+
+def check_runs(head):
+    """ci/check_runs.json at `head`, GitHub's pages as fetch.sh keeps them: job 11 ran
+    and passed, job 12 was skipped, job 13 ran at another head."""
+    runs = [
+        (11, head, "success", "unit (shard-1)"),
+        (12, head, "skipped", "gpu"),
+        (13, "f" * 40, "failure", "unit (shard-2)"),
+    ]
+    return [
+        {
+            "total_count": len(runs),
+            "check_runs": [
+                {
+                    "id": i,
+                    "name": name,
+                    "head_sha": sha,
+                    "status": "completed",
+                    "conclusion": conclusion,
+                    "details_url": f"https://github.com/x/y/actions/runs/1/job/{i}",
+                }
+                for i, sha, conclusion, name in runs
+            ],
+        }
+    ]
+
+
 @pytest.fixture
 def work(tmp_path):
     repo, w = tmp_path / "repo", tmp_path / "work"
@@ -96,15 +133,23 @@ def work(tmp_path):
     git(repo, "add", "-A")
     git(repo, "commit", "-q", "-m", "head")
     head = git(repo, "rev-parse", "HEAD")
-    meta = {"number": 7, "title": "fix: x", "headRefOid": head, "baseRefOid": base}
+    meta = {
+        "number": 7,
+        "title": "fix: x",
+        "headRefOid": head,
+        "baseRefOid": base,
+        "reviews": [{"id": "PRR_1", "author": {"login": "valarLip"}, "body": "x"}],
+        "comments": [],
+    }
     (w / "pr_meta.json").write_text(json.dumps(meta), encoding="utf-8")
     tiers = {f: "TIER3" for f in [*FILES, "main_only.py"]}
     facts = {"coverage": "1 files / 9 added lines", "rules": RULES, "tiers": tiers}
     (w / "rules.json").write_text(json.dumps(facts), encoding="utf-8")
     (w / "pr.diff").write_text("diff\n", encoding="utf-8")
     (w / _panel.REQUIREMENT).write_text('{"required": false}', encoding="utf-8")
-    inline = [{"user": {"login": "copilot", "type": "Bot"}, "body": "a.py is wrong"}]
-    (w / _panel.INLINE).write_text(json.dumps(inline), encoding="utf-8")
+    (w / _panel.INLINE).write_text(json.dumps(INLINE_ROWS), encoding="utf-8")
+    (w / "ci").mkdir()
+    (w / _panel.CHECK_RUNS).write_text(json.dumps(check_runs(head)), encoding="utf-8")
     # The run's mark, as fetch.sh writes it first, and what fetch.sh wrote, its own list
     # (the seat's facts), as fetch.sh ends a run.
     (w / _panel.RUN_MARK).write_text("", encoding="utf-8")
@@ -367,8 +412,18 @@ def test_a_newline_in_the_card_drops_the_finder_and_the_gate_refuses(
     assert not (work / "verdict.json").exists()
 
 
-RUN = {"what": "unit tests passed", "where": "ATOM Test run 11, job unit (shard-1)"}
-AUTHOR = {"sha": "abc1234", "numbers": "GSM8K 0.95", "where": "the PR body"}
+# A run read: job 11 of check_runs, and how the card renders it from the run's facts.
+RUN = {"what": "unit tests passed", "jobs": [11]}
+RUN_LINE = (
+    "unit tests passed — unit (shard-1): success "
+    "(https://github.com/x/y/actions/runs/1/job/11)"
+)
+AUTHOR = {"sha": "unstated", "numbers": "GSM8K 0.95", "where": "the PR body"}
+
+
+def head7(work):
+    """The fixture's head, abbreviated as an author names a commit."""
+    return json.loads((work / "pr_meta.json").read_text())["headRefOid"][:7]
 
 
 @pytest.mark.parametrize(
@@ -386,10 +441,20 @@ AUTHOR = {"sha": "abc1234", "numbers": "GSM8K 0.95", "where": "the PR body"}
         {"run": {"what": "unit tests passed"}},
         {"author": dict(AUTHOR, sha="unstated (an earlier revision, per the body)")},
         {"author": dict(AUTHOR, sha="HEAD")},
-        {"author": {"sha": "abc1234", "numbers": "x"}},
+        {"author": {"sha": "unstated", "numbers": "x"}},
         # Triage requires no runtime evidence here: nothing was missed.
         {"none": {"kind": "NOT RUN", "why": "ships no test target"}},
+        # A run names the jobs it read by id: a job the run holds, that ran, here.
+        {"run": {"what": "unit passed", "where": "run 9"}},
+        {"run": {"what": "unit passed", "jobs": []}},
+        {"run": {"what": "unit passed", "jobs": ["11"]}},
+        {"run": {"what": "unit passed", "jobs": [999]}},
+        {"run": {"what": "gpu passed", "jobs": [12]}},
+        {"run": {"what": "unit passed", "jobs": [13]}},
+        # A commit the author names is one git holds.
+        {"author": dict(AUTHOR, sha="deadbeefdeadbeef")},
     ],
+    ids=lambda v: str(v)[:40],
 )
 def test_validation_is_the_facts_of_one_state(work, validation):
     """The review runs nothing, so there is no tier to claim: `validation` is a run
@@ -403,23 +468,32 @@ def test_validation_is_the_facts_of_one_state(work, validation):
     "validation, line",
     [
         (
-            {"run": RUN, "author": AUTHOR},
-            (
-                "unit tests passed — ATOM Test run 11, job unit (shard-1); "
-                "author-reported, at abc1234 — GSM8K 0.95, the PR body"
-            ),
+            {"run": RUN, "author": dict(AUTHOR, sha="<head>")},
+            f"{RUN_LINE}; author-reported, at <head> — GSM8K 0.95, the PR body",
         ),
         (
-            {"author": dict(AUTHOR, sha="unstated")},
+            {"author": AUTHOR},
             "author-reported, at unstated — GSM8K 0.95, the PR body",
         ),
-        ({"run": RUN}, "unit tests passed — ATOM Test run 11, job unit (shard-1)"),
+        ({"run": RUN}, RUN_LINE),
         (CARD["validation"], "N/A — no runtime surface changed"),
     ],
 )
 def test_the_validation_line_is_rendered_the_run_first(work, validation, line):
+    """A run read is rendered from the run's facts -- each job's name, conclusion and
+    link from ci/check_runs.json, by the id the finder named -- then the author's
+    numbers at the commit they name."""
+    sha = head7(work)
+    if "author" in validation:
+        validation = dict(
+            validation,
+            author=dict(
+                validation["author"],
+                sha=validation["author"]["sha"].replace("<head>", sha),
+            ),
+        )
     one(work, finding("a.py", 1, "warn", "K3"), card=dict(CARD, validation=validation))
-    assert f"Validation: `{line}`" in card(work)
+    assert f"Validation: `{line.replace('<head>', sha)}`" in card(work)
 
 
 @pytest.mark.parametrize("required, kind", [(True, "N/A"), (False, "NOT RUN")])
@@ -465,6 +539,7 @@ def test_the_skeleton_holds_every_key_and_entry_union_asks_for(work, round_):
     prior = [{"id": "r1.1.1"}] if round_ == 2 else []
     scope(work, round_, prior=prior)
     tier(work, "a.py", "TIER1")
+    fetching(work)
     assert _panel.main(["skeleton", str(work)]) == 0
     # Every finder's directory, the one list (FINDERS), each the same skeleton.
     made = [json.loads((work / n / "steps.json").read_text()) for n in _panel.FINDERS]
@@ -868,13 +943,46 @@ def test_a_gate_over_broken_facts_leaves_no_earlier_card(work, tmp_path, fact, b
 def test_skeleton_never_remakes_a_finders_steps(work):
     """fetch.sh writes each finder's steps.json once; a second skeleton -- a second
     fetch into the same run, a finder re-running Step 0 -- is refused and leaves the
-    filled one as it was."""
+    filled one as it was -- while the fetch runs, and after it, when fetch.sh's own
+    steps are over."""
     d = work / "finder-a"
+    fetching(work)
     assert _panel.main(["skeleton", str(work)]) == 0
     filled = json.dumps(steps(set()))
     (d / "steps.json").write_text(filled, encoding="utf-8")
     assert _panel.main(["skeleton", str(work)]) == 1
     assert (d / "steps.json").read_text(encoding="utf-8") == filled
+    assert _panel.main(["artifacts", str(work)]) == 0
+    assert _panel.main(["skeleton", str(work)]) == 1
+    assert (d / "steps.json").read_text(encoding="utf-8") == filled
+
+
+def fetching(work):
+    """The run as fetch.sh holds it before its last step: no artifacts.txt yet."""
+    (work / "artifacts.txt").unlink()
+
+
+@pytest.mark.parametrize("step", ["artifacts", "skeleton"])
+def test_fetchs_own_steps_are_over_once_it_has_finished(work, step, capsys):
+    """dk's round 56: `artifacts` run again on a run with a card listed that card as a
+    fact, for a later seat to copy. Each step runs at the stages it is for
+    (STEP_STAGES); fetch.sh's own only while it fetches."""
+    union(work, [finder(work, "finder-a", [])])
+    seat(work, "v1", [])
+    assert gate(work) == 0
+    before = (work / "artifacts.txt").read_bytes()
+    assert _panel.main([step, str(work)]) == 1
+    assert "fetch.sh's own steps are over" in capsys.readouterr().err
+    assert (work / "artifacts.txt").read_bytes() == before
+
+
+@pytest.mark.parametrize("step", ["seat", "check-ballot"])
+def test_a_seat_waits_for_a_union(work, step, capsys):
+    """A seat, and a reader's check of its ballot, are for a union to vote on: before
+    one exists they are refused, and no seat is made."""
+    assert _panel.main([step, str(work), "v1"]) == 1
+    assert "no union yet" in capsys.readouterr().err
+    assert not (work / "seats").exists()
 
 
 def render(template, work, name, **env):
@@ -1963,52 +2071,59 @@ def test_the_card_lists_the_most_severe_first(work):
     ]
 
 
-def test_a_finding_restating_a_comment_names_its_author_never_an_invented_one(work):
-    """`raised_by` is the login of a review or comment already on the PR (pr_meta.json,
-    review_comments.json -- a bot's among them): shown as code, never an @-mention; a
-    login nobody on the PR is rejects the line."""
+COPILOT = "`copilot` `https://github.com/x/y/pull/7#discussion_r501`"
+
+
+def test_a_finding_restating_a_comment_names_that_comment_never_an_invented_one(work):
+    """`raised_by` is the id of a review or comment already on the PR (pr_meta.json,
+    review_comments.json -- a bot's among them, as comments.txt heads each): the card
+    shows its author and link as the run holds them, every value a code span, never an
+    @-mention; an id no comment has rejects the line."""
     rows = [
-        finding("a.py", 1, "warn", "K3", raised_by="copilot"),
-        finding("b.py", 1, "warn", "K3", raised_by="nobody"),
+        finding("a.py", 1, "warn", "K3", raised_by="501"),
+        finding("b.py", 1, "warn", "K3", raised_by="copilot"),
     ]
     union(work, [finder(work, "finder-a", rows)])
     rejected = json.loads((work / "panel.json").read_text())["rejected"]["finder-a"]
-    assert rejected == [
-        {"line": 2, "why": ["raised_by 'nobody' wrote no review or comment on the PR"]}
-    ]
+    why = "raised_by 'copilot' is the id of no review or comment on the PR"
+    assert rejected == [{"line": 2, "why": [why]}]
     seat(work, "v1", [("r1.1.1", "SURVIVED")])
     gate(work)
-    assert "(also raised by `copilot`) [`r1.1.1`]" in card(work)
+    assert f"(also raised by {COPILOT}) [`r1.1.1`]" in card(work)
     assert "@copilot" not in card(work)
 
 
-def test_raised_by_is_a_login_as_github_compares_it_and_rides_with_the_finding(work):
-    """`raised_by` matches a login of the PR however it is cased (GitHub's comparison,
-    login_key, the one _scope.py counts cards by), is shown as the finder wrote it,
-    under a fold too, and is carried to the next round."""
-    a = finder(
-        work, "finder-a", [finding("a.py", 1, "warn", "K3", raised_by="Copilot")]
-    )
-    b = finder(
-        work, "finder-b", [finding("a.py", 2, "warn", "K3", raised_by="COPILOT")]
-    )
+def test_a_group_carries_every_comment_its_findings_restate(work):
+    """A finding and what folds into it are one defect: the comments any of them
+    restates are said once, on the line of the finding the card shows, and carried
+    with it to the next round -- never left on a fold, never lost there."""
+    a = finder(work, "finder-a", [finding("a.py", 1, "warn", "K3", raised_by="501")])
+    b = finder(work, "finder-b", [finding("a.py", 2, "warn", "K3", raised_by="PRR_1")])
     assert union(work, [a, b]) == 0
-    assert json.loads((work / "panel.json").read_text())["rejected"] == {}
     dup = {"duplicate_of": "r1.1.1"}
     seat(work, "v1", [("r1.1.1", "SURVIVED"), ("r1.2.1", "SURVIVED", dup)])
     gate(work)
     text = card(work)
-    assert "(also raised by `Copilot`) [`r1.1.1`]" in text
-    assert "↳ also `r1.2.1` at `a.py:2` (also raised by `COPILOT`)" in text
-    assert _panel.carried(text)["open"][0]["raised_by"] == "Copilot"
+    assert f"(also raised by {COPILOT}, `valarLip`) [`r1.1.1`]" in text
+    assert "↳ also `r1.2.1` at `a.py:2`\n" in text + "\n"
+    assert _panel.carried(text)["open"][0]["raised"] == [
+        {"login": "copilot", "url": "https://github.com/x/y/pull/7#discussion_r501"},
+        {"login": "valarLip", "url": None},
+    ]
 
 
-def test_a_carried_raised_by_shows_on_the_still_open_line(work):
-    scope(work, 2, prior=[dict(PRIOR[0], raised_by="valarLip")])
-    no_findings(work, {"r1.1.1": "still_open"})
-    seat(work, "v1", [("r1.1.1", "SURVIVED")])
+def test_a_carried_comment_shows_on_the_still_open_line_with_a_repeats(work):
+    """An open finding of the last round keeps the comments its block carried, and a
+    new finding that restates it adds the comment it restates."""
+    prior = dict(PRIOR[0], raised=[{"login": "valarLip", "url": None}])
+    scope(work, 2, prior=[prior])
+    rows = [finding("a.py", 1, "warn", "K3", raised_by="501")]
+    step = steps({"K3"}, priors={"r1.1.1": "still_open"})
+    union(work, [finder(work, "finder-a", rows, step=step)])
+    dup = {"duplicate_of": "r1.1.1"}
+    seat(work, "v1", [("r1.1.1", "SURVIVED"), ("r2.1.1", "SURVIVED", dup)])
     gate(work)
-    assert "(also raised by `valarLip`) [`r1.1.1`]" in card(work)
+    assert f"(also raised by `valarLip`, {COPILOT}) [`r1.1.1`]" in card(work)
 
 
 def test_finders_who_differ_on_a_fact_are_each_shown(work):
@@ -2018,7 +2133,7 @@ def test_finders_who_differ_on_a_fact_are_each_shown(work):
     tier(work, "a.py", "TIER1")
     gap = steps(set(), backbone=["a.py"])
     gap["core_files"]["a.py"]["status"] = "GAP"
-    other = dict(CARD, validation={"run": {"what": "unit passed", "where": "run 9"}})
+    other = dict(CARD, validation={"run": RUN})
     a = finder(work, "finder-a", [], step=steps(set(), backbone=["a.py"]))
     b = finder(work, "finder-b", [], step=gap, card=other)
     assert union(work, [a, b]) == 0
@@ -2027,7 +2142,7 @@ def test_finders_who_differ_on_a_fact_are_each_shown(work):
     text = card(work)
     assert (
         "Validation: `N/A — no runtime surface changed` (finder-a); "
-        "`unit passed — run 9` (finder-b)"
+        f"`{RUN_LINE}` (finder-b)"
     ) in text
     assert (
         "Finders differ on Step 4 for `a.py`: COVERED (finder-a), GAP (finder-b)."
@@ -2035,30 +2150,80 @@ def test_finders_who_differ_on_a_fact_are_each_shown(work):
     )
 
 
-def test_finders_who_agree_on_a_state_show_one_validation_line(work):
-    other = dict(CARD, validation={"none": {"kind": "N/A", "why": "other words"}})
+def test_finders_in_one_state_who_read_different_evidence_are_each_shown(work):
+    """dk's round 56: two finders who both read a run, one a pass and one a regression,
+    are no one state to show in the first finder's words -- the regression is shown
+    beside it, each named."""
+    passed = dict(CARD, validation={"run": RUN})
+    worse = dict(CARD, validation={"run": dict(RUN, what="gsm8k 0.20 REGRESSION")})
+    a = finder(work, "finder-a", [], card=passed)
+    b = finder(work, "finder-b", [], card=worse)
+    assert union(work, [a, b]) == 0
+    seat(work, "v1", [])
+    gate(work)
+    text = card(work)
+    assert f"`{RUN_LINE}` (finder-a)" in text and "REGRESSION" in text
+
+
+def test_finders_who_say_one_thing_show_one_validation_line(work):
     a = finder(work, "finder-a", [])
-    b = finder(work, "finder-b", [], card=other)
+    b = finder(work, "finder-b", [])
     assert union(work, [a, b]) == 0
     seat(work, "v1", [])
     gate(work)
     assert "Validation: `N/A — no runtime surface changed`\n" in card(work)
-    assert "other words" not in card(work)
 
 
 @pytest.mark.parametrize(
     "v, why",
     [
         ({"none": {"kind": "N/A", "why": "x", "extra": 1}}, "\"none\" holds 'extra'"),
-        ({"run": {"what": "x"}}, '"run" lacks where'),
+        ({"run": {"what": "x"}}, '"run" lacks jobs'),
         ({"none": {"kind": "N/A", "why": "x"}, "run": RUN}, "holds 'run'"),
-        ({"author": dict(AUTHOR, sha="HEAD")}, "'HEAD' is no commit name"),
+        ({"author": dict(AUTHOR, sha="HEAD")}, "'HEAD' names no commit the run holds"),
+        ({"run": {"what": "x", "jobs": [999]}}, "job 999 is no job that finished"),
+        ({"run": {"what": "x", "jobs": [12]}}, "job 12 was skipped"),
+        ({"run": {"what": "x", "jobs": [13]}}, "job 13 is no job that finished"),
     ],
 )
-def test_validation_names_what_is_wrong_with_it(v, why):
-    """validation_problem holds each part to its exact fields (keys_problem), so the
-    reason given is the one that is so."""
-    assert why in _panel.validation_problem(v, False)
+def test_validation_names_what_is_wrong_with_it(work, v, why):
+    """validation_problem holds each part to its exact fields (keys_problem) and each
+    reference to a fact the run holds, so the reason given is the one that is so."""
+    assert why in _panel.validation_problem(v, _panel.Round(work))
+
+
+def test_a_word_on_an_action_the_card_does_not_show_is_refused(work, capsys):
+    """dk's round 56: an `action_note` on a duplicate (shown by its id alone) or on an
+    open finding of the last round (shown by its problem alone) reached no card. A key
+    no line shows is refused where it is read, as every key nothing reads is; so is a
+    finding named a duplicate of itself."""
+    scope(work, 2, prior=PRIOR[:1])
+    rows = [finding("a.py", 1, "warn", "K3"), finding("b.py", 1, "warn", "K3")]
+    step = steps({"K3"}, priors={"r1.1.1": "still_open"})
+    union(work, [finder(work, "finder-a", rows, step=step)])
+    note = {"action_note": "asks for too much"}
+    seat(
+        work,
+        "v1",
+        [
+            ("r1.1.1", "SURVIVED", note),
+            ("r2.1.1", "SURVIVED"),
+            ("r2.1.2", "SURVIVED", dict(note, duplicate_of="r2.1.1")),
+        ],
+    )
+    seat(
+        work,
+        "v2",
+        [
+            ("r1.1.1", "SURVIVED"),
+            ("r2.1.1", "SURVIVED", {"duplicate_of": "r2.1.1"}),
+            ("r2.1.2", "SURVIVED"),
+        ],
+    )
+    out = ballot_not_taken(work, capsys)
+    assert "v1:1: action_note on an open finding of the last round" in out
+    assert "v1:3: action_note on a duplicate" in out
+    assert "v2:2: duplicate_of 'r2.1.1' is the finding itself" in out
 
 
 def test_a_readers_word_on_the_action_is_shown_under_the_finding(work):
@@ -2080,7 +2245,7 @@ def test_the_facts_listed_are_every_file_fetch_wrote(work):
     reviews_graphql.json, which a hand list once left out) is listed; the run's mark,
     the finders' and seats' directories, the trees and a `.part` are not."""
     (work / "reviews_graphql.json").write_text("[]")
-    (work / "ci").mkdir()
+    (work / "ci").mkdir(exist_ok=True)
     (work / "ci" / "check_runs.json").write_text("[]")
     (work / ".artifacts.txt.part-1").write_text("x")
     for d in ("finder-a", "head", "merge-target", "seats/v1"):
@@ -2284,7 +2449,7 @@ def test_a_seat_holds_every_fact_fetch_wrote_and_no_finders_reasoning(work):
     -- a CI log a K5 finding quotes among them -- and nothing else of the run: no
     finder's file (fetch.sh lists none) nor anything fetch.sh did not write."""
     union(work, [finder(work, "finder-a", [finding("a.py", 1, "warn", "K3")])])
-    (work / "ci").mkdir()
+    (work / "ci").mkdir(exist_ok=True)
     (work / "ci" / "runs.json").write_text("[]\n", encoding="utf-8")
     (work / "ci" / "failed-11.log").write_text("build  step  boom\n", encoding="utf-8")
     (work / "answers.txt").write_text("a finder's notes\n", encoding="utf-8")
@@ -2517,6 +2682,7 @@ def test_the_gate_reads_every_file_once(work, monkeypatch):
     rel = sorted(str(pathlib.Path(r).relative_to(work)) for r in reads)
     assert rel == sorted(
         [
+            "ci/check_runs.json",
             "finder-a/card.json",
             "finder-a/findings.jsonl",
             "finder-a/steps.json",
@@ -2668,7 +2834,10 @@ def test_the_by_hand_chain_from_two_finders_to_the_card(tmp_path):
     work = scoped_pr.scoped(tmp_path, {"atom/a.py": "b = 1\n"})
     rule = json.loads((work / "rules.json").read_text())["rules"][0]
     filed = finding("atom/a.py", 1, "warn", rule)
+    # fetch.sh's last two steps, in its order: the skeleton, then the list of facts.
+    fetching(work)
     assert panel_cli("skeleton", work).returncode == 0
+    assert panel_cli("artifacts", work).returncode == 0
     for name, rows in (("finder-a", [filed]), ("finder-b", [])):
         d = work / name
         assert render("finder", work, name).returncode == 0

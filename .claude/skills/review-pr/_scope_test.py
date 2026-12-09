@@ -866,30 +866,46 @@ def test_fetch_saves_reviews_jsonl_from_the_raw_pages(tmp_path):
     assert _scope.main(["reviews", str(tmp_path)]) == 3
 
 
-def test_inline_comments_are_every_one_whole_a_bots_said(tmp_path):
+def test_inline_comments_are_every_one_whole_by_author_and_id(tmp_path):
     """Every inline comment with a body is in comments.txt, whole: a bot's too (a
-    review bot's comment is what a finding restating it names), headed by the login
-    alone, which `raised_by` takes as it stands."""
+    review bot's comment is what a finding restating it names), headed by its author
+    and its GitHub id, the id `raised_by` cites."""
     long = "x" * 400
     rows = [
-        {"user": {"login": "me", "type": "User"}, "body": "mine", "path": "a.py"},
         {
+            "id": 1,
+            "user": {"login": "me", "type": "User"},
+            "body": "mine",
+            "path": "a.py",
+        },
+        {
+            "id": 2,
             "user": {"login": "copilot", "type": "Bot"},
             "body": f"a\n{long}",
             "path": "a.py",
         },
-        {"user": {"login": "maint", "type": "User"}, "body": "fix", "path": "b.py"},
-        {"user": {"login": "maint", "type": "User"}, "body": " ", "path": "b.py"},
+        {
+            "id": 3,
+            "user": {"login": "maint", "type": "User"},
+            "body": "fix",
+            "path": "b.py",
+        },
+        {
+            "id": 4,
+            "user": {"login": "maint", "type": "User"},
+            "body": " ",
+            "path": "b.py",
+        },
     ]
     rows[2]["line"] = 7
     (tmp_path / "review_comments.json").write_text(json.dumps(rows), encoding="utf-8")
     assert _scope.inline_lines(rows) == [
-        "[INLINE me] a.py:",
+        "[INLINE me id=1] a.py:",
         "  mine",
-        "[INLINE copilot] a.py:",
+        "[INLINE copilot id=2] a.py:",
         "  a",
         f"  {long}",
-        "[INLINE maint] b.py:7",
+        "[INLINE maint id=3] b.py:7",
         "  fix",
     ]
     assert _scope.main(["inline", str(tmp_path)]) == 0

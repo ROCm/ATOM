@@ -9,8 +9,10 @@ Read `{{SKILL}}/SKILL.md` and follow Steps 1–7.6a: you are one of its finders.
 says, every object holding exactly its own keys. Nothing else goes into `$FINDER` or
 anywhere under `$WORK`: a helper script or a note goes under `$TMPDIR`, and the check
 below refuses a finder directory holding any other file. Read `comments.txt` before you
-file: a finding that restates a review or comment already on the PR names its author in
-`raised_by`.
+file: a finding that restates a review or comment already on the PR cites it in
+`raised_by` by the id its header there gives (`id=...`). Cite what the run holds, never
+retype it: a Validation run names the CI jobs you read by their id in
+`ci/check_runs.json`, and the card renders them.
 
 **What you never read.** The other finder's directory (`finder-a` or `finder-b`, whichever
 is not yours), `union.jsonl`, `panel.json` and anything under `seats/`: the findings are
@@ -22,7 +24,7 @@ the diff, git's output, GitHub's records and the CI evidence in `$WORK`. Never r
 `git checkout` / `switch` / `reset` / `stash` in `{{PROJ}}`; read the head with
 `git show` and `git grep` at `headRefOid` (Step 1, "The PR's code is its head").
 
-**Before you stop**, from `{{PROJ}}`:
+**Before you stop**, from any directory:
 
 ```bash
 python3 {{SKILL}}/_panel.py check "{{WORK}}" {{NAME}}

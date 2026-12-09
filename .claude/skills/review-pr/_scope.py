@@ -670,9 +670,9 @@ def head_images(work, dest):
 
 def inline_lines(comments):
     """comments.txt's lines for the PR's inline comments (the REST API's rows): each one
-    with a body, a bot's among them, whole, headed by its author's login alone -- the
-    login a finding restating it names (`raised_by`), as the top-level reviews and
-    comments are headed. What is already said on the PR is none of it left out or
+    with a body, a bot's among them, whole, headed by its author's login and its GitHub
+    id -- the id a finding restating it names (`raised_by`), as the top-level reviews
+    and comments are headed. What is already said on the PR is none of it left out or
     cut."""
     out = []
     for c in comments:
@@ -681,7 +681,8 @@ def inline_lines(comments):
         if not body:
             continue
         line = c.get("line") or c.get("original_line") or ""
-        out.append(f"[INLINE {user.get('login', '')}] {c.get('path', '')}:{line}")
+        who = f"{user.get('login', '')} id={c.get('id', '')}"
+        out.append(f"[INLINE {who}] {c.get('path', '')}:{line}")
         out += [f"  {x}" for x in body.splitlines()]
     return out
 

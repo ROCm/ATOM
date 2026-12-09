@@ -104,8 +104,9 @@ linked_issue > "$WORK/pr_issue.json" 2>/dev/null || true
 [ -s "$WORK/pr_issue.json" ] || rm -f "$WORK/pr_issue.json"
 
 # Every review and comment already on the PR, each whole (top-level here, the inline ones
-# below): comments.txt, which the finders read (and each reader's seat holds a copy of, as
-# of every fact). A finding restating one names its author (`raised_by`), so none is cut.
+# below), headed by its author and its GitHub id: comments.txt, which the finders read
+# (and each reader's seat holds a copy of, as of every fact). A finding restating one
+# names it by that id (`raised_by`), so none is cut.
 python3 -c "
 import json,sys
 d = json.load(sys.stdin)
@@ -113,7 +114,7 @@ for kind, rows in (('REVIEW', d.get('reviews') or []), ('COMMENT', d.get('commen
     for r in rows:
         b = (r.get('body') or '').strip()
         if b:
-            print(f'[{kind} {(r.get(\"author\") or {}).get(\"login\", \"\")}]')
+            print(f'[{kind} {(r.get(\"author\") or {}).get(\"login\", \"\")} id={r.get(\"id\", \"\")}]')
             print('\n'.join('  ' + x for x in b.splitlines()))
 " < "$WORK/pr_meta.json" > "$WORK/comments.txt"
 

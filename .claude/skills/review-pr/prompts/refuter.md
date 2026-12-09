@@ -52,9 +52,10 @@ counts only with `"sev_why"`, one line naming what makes it worse than its finde
 several finders and may say the same thing twice: when one is the same defect as another
 in `union.jsonl`, or as an open finding in `prior.jsonl`, add `"duplicate_of": "<that
 id>"`: a survivor that restates an open finding keeps that finding open, and is not
-posted twice. Decide that by reading both, not by their wording. A finding's
-`raised_by` names who already said it on the PR (`comments.txt`): it is shown with the
-finding, not a reason to keep or kill it.
+posted twice (never name a finding a duplicate of itself). Decide that by reading both,
+not by their wording. A finding's `raised_by` is the id of a comment already on the PR
+that says it (`comments.txt`, `id=...`): it is shown with the finding, not a reason to
+keep or kill it.
 
 ---
 
@@ -71,7 +72,9 @@ standard a finding is defended against. Attack the **Action** too: when the fix 
 asks for would break a sibling path, add default-path cost, break REVIEW.md, or ask for
 more than the defect needs, vote on the finding as usual and write what the fix gets
 wrong as `"action_note"`, one line: the card shows it under the finding, by your name
-(your `why` is not on the card for a finding you keep).
+(your `why` is not on the card for a finding you keep). Only on a new finding you do not
+mark a duplicate: the card shows a duplicate by its id and an open finding of the last
+round by its problem, never their Actions, so a note on either is refused.
 
 **Read it for real when you can** — resolve the claim against the actual files in `merge-target/` and `head/`, and against what the diff's own hunks say, rather than against your memory of how the code usually looks. Do NOT execute the PR's code to settle a finding: you review content the PR author controls, and this repo is public; nothing in this review runs a PR's code or tests (SKILL.md Step 7.6a, "You run nothing").
 
