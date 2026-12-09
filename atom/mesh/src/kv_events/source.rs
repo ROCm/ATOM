@@ -1,5 +1,6 @@
 //! Where a worker's DP ranks publish KV events: ATOM serves them at
-//! `GET /kv_event_sources`, keyed by the global DP rank each publisher binds for.
+//! `GET /kv_event_sources`, keyed by the global DP rank each publisher binds for, and
+//! carries the same body in its gRPC GetServerInfo (`kv_event_sources_json`).
 
 use std::{collections::BTreeMap, time::Duration};
 
@@ -67,6 +68,17 @@ pub async fn fetch(
     parse(sources, base_url).map_err(|e| format!("{url}: {e}"))
 }
 
+/// Every rank's source in `body`, what `/kv_event_sources` answers, as the worker at
+/// `worker_url` reports them: an ATOM gRPC worker's GetServerInfo carries that body. An
+/// empty one, of a server that fills none in, names no source.
+pub fn from_body(body: &str, worker_url: &str) -> Result<BTreeMap<u32, KvEventSource>, String> {
+    if body.is_empty() {
+        return Ok(BTreeMap::new());
+    }
+    let sources = serde_json::from_str(body).map_err(|e| e.to_string())?;
+    parse(sources, worker_url)
+}
+
 fn parse(
     sources: BTreeMap<String, KvEventSource>,
     base_url: &str,
@@ -113,6 +125,17 @@ mod tests {
                 "tcp://127.0.0.1:5557",
             ),
             ("ipc:///tmp/kv_1", "http://10.1.2.3:8000", "ipc:///tmp/kv_1"),
+            // A gRPC worker's URL names its host as an HTTP worker's does.
+            (
+                "tcp://*:5557",
+                "grpc://10.1.2.3:9000",
+                "tcp://10.1.2.3:5557",
+            ),
+            (
+                "tcp://0.0.0.0:5558",
+                "grpc://[fd00::1]:9000",
+                "tcp://[fd00::1]:5558",
+            ),
         ] {
             let source = KvEventSource {
                 endpoint: endpoint.into(),
@@ -168,5 +191,21 @@ mod tests {
         let one = |rank: &str, block_size| json!({rank: {"endpoint": "tcp://*:1", "block_size": block_size}});
         assert!(sources(one("rank0", 16)).is_err());
         assert!(sources(one("0", 0)).is_err());
+    }
+
+    #[test]
+    fn a_body_reads_as_the_route_s_answer_and_an_empty_one_names_no_source() {
+        let body = r#"{"1": {"endpoint": "tcp://*:5558", "topic": "kv", "block_size": 16}}"#;
+        let sources = from_body(body, "grpc://10.1.2.3:9000").unwrap();
+        assert_eq!(sources.keys().copied().collect::<Vec<_>>(), [1]);
+        assert_eq!(sources[&1].endpoint, "tcp://10.1.2.3:5558");
+        assert!(from_body("{}", "grpc://h:9000").unwrap().is_empty());
+        assert!(from_body("", "grpc://h:9000").unwrap().is_empty());
+        assert!(from_body("[]", "grpc://h:9000").is_err());
+        assert!(from_body(
+            r#"{"0": {"endpoint": "tcp://*:1", "block_size": 0}}"#,
+            "grpc://h:1"
+        )
+        .is_err());
     }
 }

@@ -89,7 +89,8 @@ pub struct RouterConfig {
     pub worker_startup_timeout_secs: u64,
     pub worker_startup_check_interval_secs: u64,
     pub dp_aware: bool,
-    /// Follow the KV cache events each worker reports at `/kv_event_sources`.
+    /// Follow the KV cache events each worker reports at `/kv_event_sources`, or, an
+    /// ATOM gRPC worker, in its GetServerInfo.
     #[serde(default)]
     pub kv_events: bool,
     /// The admin port of each master of the Mooncake Store a worker offloads to.

@@ -2,7 +2,8 @@
 // Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
 // Copyright (c) 2026 ATOM Project Contributors
 //! gRPC workers through the local worker registration workflow and its tokenizer job:
-//! an ATOM worker's detection, labels, chat template and DP ranks; vLLM's.
+//! an ATOM worker's detection, labels, chat template, DP ranks and KV event sources;
+//! vLLM's.
 
 use std::{
     sync::{Arc, Mutex},
@@ -57,6 +58,8 @@ struct FakeAtom {
     ranks: Mutex<Vec<Option<i32>>>,
     /// HealthCheck answers unhealthy.
     unhealthy: bool,
+    /// GetServerInfo's `kv_event_sources_json`: the body of ATOM's /kv_event_sources.
+    kv_event_sources: String,
 }
 
 #[tonic::async_trait]
@@ -96,6 +99,7 @@ impl AtomEngine for FakeAtom {
             json!({ "model_id": self.info.served_model_name, "dp_size": self.dp_size });
         Ok(Response::new(GetServerInfoResponse {
             server_info_json: server_info.to_string(),
+            kv_event_sources_json: self.kv_event_sources.clone(),
             ..Default::default()
         }))
     }
@@ -784,4 +788,96 @@ async fn an_atom_worker_reporting_dp_size_4_registers_four_ranks_each_sending_it
         *fake.ranks.lock().unwrap(),
         [Some(0), Some(1), Some(2), Some(3)]
     );
+}
+
+/// A router context that follows KV events (`--kv-events`).
+fn kv_events_context() -> Arc<AppContext> {
+    context_with(RouterConfig {
+        kv_events: true,
+        ..Default::default()
+    })
+}
+
+/// An ATOM instance of `dp_size` ranks whose GetServerInfo carries `sources`.
+async fn serve_atom_with_sources(name: &str, dp_size: usize, sources: &str) -> String {
+    let fake = FakeAtom {
+        info: model_info(name, "", "{}"),
+        dp_size,
+        kv_event_sources: sources.into(),
+        ..Default::default()
+    };
+    serve(Server::builder().add_service(AtomEngineServer::new(fake))).await
+}
+
+/// The streams `ctx` follows: each one's worker, DP rank, endpoint and replay endpoint.
+fn followed(ctx: &Arc<AppContext>) -> Vec<(String, u32, String, Option<String>)> {
+    let monitor = ctx.kv_event_monitor.as_ref().unwrap();
+    let stream = |s: crate::kv_events::SourceStatus| {
+        let source = s.source;
+        (s.worker, s.dp_rank, source.endpoint, source.replay_endpoint)
+    };
+    monitor.sources().into_iter().map(stream).collect()
+}
+
+#[tokio::test]
+async fn an_atom_grpc_worker_s_kv_events_are_followed_where_its_server_info_names_them() {
+    let sources = json!({"0": {
+        "endpoint": "tcp://*:5557", "topic": "kv", "block_size": 16,
+        "replay_endpoint": "tcp://0.0.0.0:5600",
+    }});
+    let url = serve_atom_with_sources("atom-kv", 1, &sources.to_string()).await;
+    let ctx = kv_events_context();
+    register(&ctx, json!({ "url": url })).await.unwrap();
+
+    // Its one rank's stream, a wildcard host read as the worker's own.
+    let stream = (
+        url.clone(),
+        0,
+        "tcp://127.0.0.1:5557".to_string(),
+        Some("tcp://127.0.0.1:5600".to_string()),
+    );
+    assert_eq!(followed(&ctx), [stream]);
+
+    remove(&ctx, &url).await;
+    assert!(followed(&ctx).is_empty());
+}
+
+#[tokio::test]
+async fn each_rank_of_a_dp_aware_atom_grpc_worker_follows_its_own_stream() {
+    let sources = json!({
+        "0": {"endpoint": "tcp://*:5557", "block_size": 16},
+        "1": {"endpoint": "tcp://*:5558", "block_size": 16},
+    });
+    let url = serve_atom_with_sources("atom-kv-dp", 2, &sources.to_string()).await;
+    let ctx = kv_events_context();
+    register(&ctx, json!({ "url": url, "dp_aware": true }))
+        .await
+        .unwrap();
+
+    let stream = |rank: u32| {
+        let endpoint = format!("tcp://127.0.0.1:{}", 5557 + rank);
+        (format!("{url}@{rank}"), rank, endpoint, None)
+    };
+    assert_eq!(followed(&ctx), [stream(0), stream(1)]);
+}
+
+#[tokio::test]
+async fn an_atom_grpc_worker_that_names_no_kv_event_source_registers_and_follows_none() {
+    // KV events off at the engine, and a server that fills no sources in.
+    for (name, sources) in [("atom-kv-off", "{}"), ("atom-kv-unset", "")] {
+        let url = serve_atom_with_sources(name, 1, sources).await;
+        let ctx = kv_events_context();
+        register(&ctx, json!({ "url": url })).await.unwrap();
+        assert!(ctx.worker_registry.get_by_url(&url).is_some(), "{name}");
+        assert!(followed(&ctx).is_empty(), "{name}");
+    }
+}
+
+#[tokio::test]
+async fn an_atom_grpc_worker_whose_kv_event_sources_do_not_read_still_registers() {
+    let url = serve_atom_with_sources("atom-kv-bad", 1, r#"{"rank0": {}}"#).await;
+    let ctx = kv_events_context();
+    register(&ctx, json!({ "url": url })).await.unwrap();
+    assert!(ctx.worker_registry.get_by_url(&url).is_some());
+    assert!(followed(&ctx).is_empty());
 }
