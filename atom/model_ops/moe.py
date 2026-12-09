@@ -2278,23 +2278,22 @@ class Mxfp4MoEMethod(FusedMoEMethodBase):
             or self.fp8_activations
             or layer.apply_router_weight_on_input
         ):
-            # shortcut: a copy of the sum, 4-14 us (0.5-1.7% of the MoE) at
-            # 256-2048 rows on gfx950; writing into ``reduced`` needs `apply` to
-            # pass an output buffer on to aiter's fused_moe (its ``output=``): do
-            # that if it grows.
-            reduced.copy_(
-                self.apply(
-                    layer,
-                    x,
-                    topk_weights,
-                    topk_ids,
-                    global_num_experts=layer.global_num_experts,
-                    expert_map=layer.expert_map,
-                    activation=layer.activation,
-                    apply_router_weight_on_input=layer.apply_router_weight_on_input,
-                    scheduled_tokens_gpu=scheduled_tokens_gpu,
-                )
+            # aiter's fused_moe writes the sum into ``reduced`` (its ``output=``);
+            # the other expert paths of `apply` return their own, copied here.
+            out = self.apply(
+                layer,
+                x,
+                topk_weights,
+                topk_ids,
+                global_num_experts=layer.global_num_experts,
+                expert_map=layer.expert_map,
+                activation=layer.activation,
+                apply_router_weight_on_input=layer.apply_router_weight_on_input,
+                scheduled_tokens_gpu=scheduled_tokens_gpu,
+                output=reduced,
             )
+            if out.data_ptr() != reduced.data_ptr():
+                reduced.copy_(out)
             return False
         # Only here: the fallback above runs on any aiter.
         from aiter.fused_moe import (
@@ -2325,7 +2324,13 @@ class Mxfp4MoEMethod(FusedMoEMethodBase):
             bias2=layer.w2_bias,
             **self.fused_moe_extra_args(layer, layer.activation),
         )
-        if supports_stage2_overrides(inputs):
+        try:
+            per_slot = supports_stage2_overrides(inputs)
+        except AttributeError:
+            # An aiter before ROCm/aiter#9320 asks this of a MOEMetadata only:
+            # no per-slot stage 2 there, so the summed output.
+            per_slot = False
+        if per_slot:
             fused_moe_run_stage2(inputs, out=routes, per_slot=True)
             return True
         fused_moe_run_stage2(inputs, out=reduced)
@@ -2347,6 +2352,9 @@ class Mxfp4MoEMethod(FusedMoEMethodBase):
         scheduled_tokens_gpu: torch.Tensor | None = None,
         shared_add: torch.Tensor | None = None,
         shared_ready: torch.cuda.Event | None = None,
+        # Written by aiter's fused_moe (its ``output=``); the other expert
+        # paths return their own tensor.
+        output: torch.Tensor | None = None,
     ) -> torch.Tensor:
         # ATOM_USE_TRITON_MOE_DECODE splits the two kernels by phase: the weights
         # sit in the FlyDSL layout, so prefill falls through to the FlyDSL tail
@@ -2682,6 +2690,7 @@ class Mxfp4MoEMethod(FusedMoEMethodBase):
                 bias1=layer.w13_bias,
                 bias2=layer.w2_bias,
                 num_local_tokens=scheduled_tokens_gpu,
+                **({} if output is None else {"output": output}),
                 **moe_extra_args,
             )
         # Only the mori v2 modular kernel takes a shared output

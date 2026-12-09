@@ -225,25 +225,35 @@ def test_the_moe_route_mode_reaches_the_next_norm(padded_m, monkeypatch, m, ran_
 @pytest.fixture
 def stage2_api(monkeypatch):
     """atom.model_ops.moe with aiter's public two-stage MoE API stubbed: the
-    stage 2 records how it ran; ``api.per_slot`` is what aiter offers."""
+    stage 2 records how it ran; ``api.per_slot`` is what aiter offers, None an
+    aiter before ROCm/aiter#9320 (its check reads a MOEMetadata's fields)."""
     moe = gpu_stack_import("atom.model_ops.moe")
     fused_moe = sys.modules["aiter.fused_moe"]
     api = SimpleNamespace(moe=moe, per_slot=True, prepared=[], runs=[])
+
+    def supports(inputs):
+        if api.per_slot is None:
+            raise AttributeError(
+                "'MoeStage2Inputs' object has no attribute 'run_1stage'"
+            )
+        return api.per_slot
+
     for name, fn in {
         "fused_moe_prepare_stage2": lambda x, *a, **kw: api.prepared.append(
             {"hidden_states": x, **kw}
         )
         or "inputs",
-        "supports_stage2_overrides": lambda inputs: api.per_slot,
+        "supports_stage2_overrides": supports,
         "fused_moe_run_stage2": lambda inputs, **kw: api.runs.append((inputs, kw)),
     }.items():
         monkeypatch.setattr(fused_moe, name, fn)
     return api
 
 
-@pytest.mark.parametrize("per_slot", [True, False])
+@pytest.mark.parametrize("per_slot", [True, False, None])
 def test_route_rows_run_aiters_per_slot_stage2_where_it_offers_it(stage2_api, per_slot):
-    """With `apply`'s method-specific arguments: a Situv2 layer's betas too."""
+    """With `apply`'s method-specific arguments: a Situv2 layer's betas too. An
+    aiter without per-slot inputs (None) gets the summed stage 2, no error."""
     from aiter import ActivationType
     from aiter.ops.flydsl.moe_common import GateMode
 
@@ -280,7 +290,7 @@ def test_route_rows_run_aiters_per_slot_stage2_where_it_offers_it(stage2_api, pe
     used = api.moe.Mxfp4MoEMethod.apply_route_rows(
         method, layer, x, None, None, None, None, None, routes, True
     )
-    assert used is per_slot
+    assert used is bool(per_slot)
     ((prepared,),) = [api.prepared]
     assert (prepared["gate_mode"], prepared["swiglu_limit"]) == (
         GateMode.SEPARATED.value,
@@ -294,6 +304,41 @@ def test_route_rows_run_aiters_per_slot_stage2_where_it_offers_it(stage2_api, pe
     else:
         assert kw.keys() == {"out"} and kw["out"].shape == (m, h)
         assert kw["out"].data_ptr() == routes.data_ptr()
+
+
+@pytest.mark.parametrize("own_tensor", [False, True])
+def test_summed_routes_take_aiters_output_without_a_copy(stage2_api, own_tensor):
+    """Outside a route bucket the summed output goes to `apply` as its
+    ``output``: aiter's fused_moe writes it in place, so nothing is copied; an
+    expert path that returns its own tensor is copied into it."""
+    m, h = 3, 5
+    x, routes = torch.zeros(m, h), torch.zeros(m, 4, h)
+    seen = {}
+
+    def apply(layer, x, *args, output=None, **kwargs):
+        seen["output"] = output
+        if own_tensor:
+            return torch.full((m, h), 2.0)
+        return output.fill_(1.0)
+
+    method = SimpleNamespace(
+        fused_experts=None, use_triton=False, fp8_activations=False, apply=apply
+    )
+    layer = SimpleNamespace(
+        global_num_experts=4,
+        expert_map=None,
+        activation=None,
+        apply_router_weight_on_input=False,
+    )
+    used = stage2_api.moe.Mxfp4MoEMethod.apply_route_rows(
+        method, layer, x, None, None, None, None, None, routes, False
+    )
+    assert used is False and not stage2_api.prepared
+    assert seen["output"].data_ptr() == routes.data_ptr()
+    assert seen["output"].shape == (m, h)
+    want = 2.0 if own_tensor else 1.0
+    assert (routes.view(-1)[: m * h] == want).all()
+    assert not routes.view(-1)[m * h :].any()
 
 
 @pytest.mark.parametrize("interleave", [False, True])
