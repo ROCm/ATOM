@@ -29,18 +29,20 @@ def _scratch(rows, w8, nblocks, write_idx, pool, tmp_path, monkeypatch):
     state16, replay_cap = pool
     monkeypatch.setenv("ARCH", "gfx950")
     monkeypatch.setenv("FLYDSL_RUNTIME_CACHE_DIR", str(tmp_path))
+    qlen = 5  # K4
     key = k1.KdaPreBuild(
         tokens=rows,
-        qlen=5,
+        qlen=qlen,
         nblocks=nblocks,
         write_idx=write_idx,
         delta=True,
-        state_len=k1.CONV_W - 1 + 7,
+        # the conv window of a pool sized for qlen - 1 draft tokens, as production
+        state_len=k1.CONV_W - 1 + qlen - 1,
         state16=state16,
         w8=w8,
         replay_cap=replay_cap,
-        replay_window=5 if replay_cap else 0,
-        **gemv_staging(rows, 5, w8),
+        replay_window=qlen if replay_cap else 0,
+        **gemv_staging(rows, qlen, w8),
     )
     launcher = k1.build(key)
     compile_kernels([(launcher, k1.ABI)])
