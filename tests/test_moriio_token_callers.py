@@ -147,6 +147,7 @@ def test_token_write_preserves_kda_statuses_and_validates_them_before_any_post()
     )
     request = {"token_layout_version": 1}
     assert c._write_blocks(request, "decode") == ["token-status", "state-status"]
+    assert request["_state_writes_started"] is True
     c.moriio_wrapper.write_remote_data_status.assert_called_once_with(
         [8], [16], [32], "state-session"
     )

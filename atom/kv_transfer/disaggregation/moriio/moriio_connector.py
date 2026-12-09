@@ -2827,6 +2827,7 @@ class MoRIIOConnector(KVConnectorBase):
             statuses = token.write(request, engine_id)
             try:
                 for session, sizes, local_offsets, remote_offsets in state_writes:
+                    request["_state_writes_started"] = True
                     statuses.append(
                         self.moriio_wrapper.write_remote_data_status(
                             sizes, local_offsets, remote_offsets, session

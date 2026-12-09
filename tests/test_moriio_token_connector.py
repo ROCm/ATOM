@@ -12,6 +12,7 @@ from types import SimpleNamespace
 from unittest.mock import Mock
 
 import msgpack
+import pytest
 import torch
 
 from atom.kv_transfer.disaggregation.mooncake.landing import (
@@ -256,6 +257,22 @@ def test_cancelled_preflight_future_finishes_failure_once():
     connector._fail_before_transfer.assert_called_once_with("r", meta)
     connector._request_write.assert_not_called()
     assert not token._waiting and not token._peers and not token._approved
+
+
+def test_failed_receiver_begin_leaves_no_unfinishable_active_request():
+    p = pipeline()
+    p.receiver.begin = Mock(side_effect=RuntimeError("compute event could not record"))
+    with pytest.raises(RuntimeError, match="compute event"):
+        p.decode.begin("new-r", [4, 1, 3], [5, 2], {0: "producer:4100"})
+    assert "new-r" not in p.decode._active
+
+
+def test_full_prefix_state_only_write_is_reported_as_started():
+    p = pipeline()
+    p.request["_state_writes_started"] = True
+    report = done_report(p)
+    assert report["landed_slots"] == []
+    assert report["started_writes"] is True
 
 
 def test_uncertain_credit_delivery_cannot_release_a_new_lease():

@@ -249,13 +249,14 @@ class TokenLanding:
             c.kv_cache_block_size,
             source_dcp_size=1,
         )
-        self._active[req_id] = {
+        active = {
             "nonce": nonce,
             "plan": plan,
             "stages": tuple(stage_addresses),
             "reports": {},
         }
         self.receiver.begin(req_id, nonce, dst, stage_addresses)
+        self._active[req_id] = active
         return fields, offers
 
     def write(self, request, engine_id):
@@ -345,7 +346,8 @@ class TokenLanding:
             token_layout_version=TOKEN_LAYOUT_VERSION,
             write_nonce=request["write_nonce"],
             landed_slots=[] if status is None else status.landed_slots,
-            started_writes=False if status is None else status.started_writes,
+            started_writes=bool(request.get("_state_writes_started"))
+            or (False if status is None else status.started_writes),
         )
         if report["ok"] and "token_page_digest" in request:
             report["token_page_digest"] = request["token_page_digest"]
