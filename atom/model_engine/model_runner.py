@@ -145,6 +145,7 @@ from atom.model_ops.verify_head import (
     VerifyHead,
     argmax_lm_head,
     dp_greedy_verify,
+    dp_greedy_vote,
     dp_sharded_lm_head,
     greedy_row_ids,
 )
@@ -3355,10 +3356,12 @@ class ModelRunner:
             graph_shapes=self._producer_graph_shapes(),
             tbo_decode=self.config.enable_tbo_decode,
             tbo_decode_graphs=self.tbo_decode_graphs,
+            greedy_verify=self._dp_picks_vote(batch),
         )
         forward_mode = self._cut_ubatches(forward_mode, batch)
         # The step's DP sync, identical on every rank, for readers after the
-        # forward (the EPLB forward monitor: its prefill OR and token row).
+        # forward (the EPLB forward monitor: its prefill OR and token row; the
+        # LM head: whether every rank takes the picks exchange).
         self.step_dp_sync = forward_mode.sync
         token_group = self.h2d_groups["token_inputs"]
         spec_decode_indices = None
@@ -3907,6 +3910,19 @@ class ModelRunner:
             and getattr(self, "rejection_sampler", None) is not None
             else None
         )
+        # The picks exchange on steps every DP rank verifies all greedy
+        # (`_dp_picks_vote`): config only, so every rank sends the vote or none.
+        self._dp_picks_exchange = bool(
+            self._dp_picks_head is not None
+            and envs.ATOM_DP_LM_HEAD_PICKS_EXCHANGE
+            and envs.ATOM_DP_LM_HEAD_MODE == "all2all"
+            and self.config.parallel_config.data_parallel_size > 1
+        )
+        if self._dp_picks_exchange:
+            logger.info(
+                "DP LM head: picks exchange on steps every DP rank verifies all "
+                "greedy (ATOM_DP_LM_HEAD_PICKS_EXCHANGE)"
+            )
         self.verify_head = getattr(self.model, "verify_head", None)
         if self.verify_head is not None:
             return
@@ -4097,12 +4113,24 @@ class ModelRunner:
             if verified is not None:
                 return LmHeadOutput(verified, None)
         picks = getattr(self, "_dp_picks_head", None)
-        if picks is not None and dp_greedy_verify(
-            batch, get_forward_context().spec_decode_metadata, all_greedy
-        ):
-            row_ids = picks.dp_greedy_row_ids(hidden_states)
-            if row_ids is not None:
-                return LmHeadOutput(None, None, row_ids)
+        if picks is not None:
+            greedy = dp_greedy_verify(
+                batch, get_forward_context().spec_decode_metadata, all_greedy
+            )
+            # Every rank voted for the picks exchange (`_dp_picks_vote`): each
+            # is here, with the same predicate's answer.
+            agreed = getattr(self.step_dp_sync, "greedy_verify_across_dp", None)
+            if agreed or greedy:
+                row_ids = picks.dp_greedy_row_ids(hidden_states, exchange=bool(agreed))
+                if agreed and not greedy:
+                    # after the collective, so the peers are not left in it
+                    raise RuntimeError(
+                        "DP LM head picks exchange: this rank voted for it but "
+                        "its verify reads the logits (dp_greedy_vote and "
+                        "dp_greedy_verify disagree)"
+                    )
+                if row_ids is not None:
+                    return LmHeadOutput(None, None, row_ids)
         logits = self.compute_logits(hidden_states)
         if (
             envs.ATOM_GREEDY_VERIFY_ROW_IDS
@@ -4117,6 +4145,23 @@ class ModelRunner:
             # greedy bonus sampler take off the gathered rows, no gathers.
             return LmHeadOutput(None, None, greedy_row_ids(logits))
         return LmHeadOutput(None, logits)
+
+    def _dp_picks_vote(self, batch: ScheduledBatch) -> bool | None:
+        """This rank's vote in the step's DP sync for the DP-sharded LM head's
+        picks exchange (`ATOM_DP_LM_HEAD_PICKS_EXCHANGE`): `dp_greedy_verify`
+        on what `prepare_model` decides after the sync (whether the step scores
+        drafts, as `_verify_spans` answers it, and whether every request is
+        greedy, as `prepare_sample` reads it). None where the exchange is off,
+        the same on every rank: then no rank sends the field."""
+        if not getattr(self, "_dp_picks_exchange", False):
+            return None
+        verifies = self.h2d_groups.get(
+            "spec_decode"
+        ) is not None and self._verifies_drafts(
+            batch,
+            is_prefill=batch.total_seqs_num_prefill > 0 and not batch.is_mixed,
+        )
+        return dp_greedy_vote(batch, verifies, bool((batch.temperatures == 0).all()))
 
     @_profile_runner_stage
     def postprocess(

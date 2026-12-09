@@ -230,3 +230,61 @@ def test_final_requests_are_max_reduced_from_their_own_row(monkeypatch):
     assert [max(row) for row in r.ub_tokens_across_dp] == [4, 7]
     alone = _sync(monkeypatch, peers=[], **_base(final_requests=3))
     assert alone.max_final_requests_across_dp == 3
+
+
+def test_the_greedy_verify_vote_is_the_last_row_and_and_reduced(monkeypatch):
+    """ATOM_DP_LM_HEAD_PICKS_EXCHANGE's vote rides after every other block, in
+    each width (TBO on / off, DSpark on / off), and is AND-reduced: one peer
+    voting no turns the exchange off for the group."""
+    for tbo_on in (False, True):
+        for dspark in (None, 3):
+            last = (9 if tbo_on else 5) + (1 if dspark else 0)
+            kw = _base(tbo_on=tbo_on, max_seqlen_q=dspark, greedy_verify=True)
+            agree = _sync(monkeypatch, peers=[_with(last, 1)], **kw)
+            assert agree.greedy_verify_across_dp is True, (tbo_on, dspark)
+            veto = _sync(monkeypatch, peers=[_with(last, 0)], **kw)
+            assert veto.greedy_verify_across_dp is False, (tbo_on, dspark)
+            if dspark:
+                # the DSpark row is not read as the vote, nor the vote as it
+                assert agree.max_seqlen_q_across_dp == 3
+            no = _sync(
+                monkeypatch,
+                peers=[_with(last, 1)],
+                **_base(tbo_on=tbo_on, max_seqlen_q=dspark, greedy_verify=False),
+            )
+            assert no.greedy_verify_across_dp is False, (tbo_on, dspark)
+
+
+def test_the_greedy_verify_row_is_not_sent_when_the_exchange_is_off(monkeypatch):
+    """Without a vote (None) the wire keeps its old width and the result says
+    None, so a deployment without the exchange sends exactly what it did."""
+    widths = []
+
+    def fake_all_gather(out_list, local, group=None):
+        widths.append(local.numel())
+        for out in out_list:
+            out.copy_(local)
+
+    monkeypatch.setattr(torch.distributed, "all_gather", fake_all_gather)
+    for vote in (None, True):
+        r = sync_dp_metadata(
+            dp_group=_FakeGroup([]),
+            dp_size=2,
+            running_tokens_per_dp_rank=np.zeros(2, dtype=np.int32),
+            **_base(greedy_verify=vote),
+        )
+        assert (r.greedy_verify_across_dp is None) == (vote is None)
+    assert widths == [5, 6]
+
+
+def test_an_idle_rank_vetoes_the_greedy_verify_exchange(monkeypatch):
+    """An idle peer's row is its own 0 -- it verifies nothing -- and is not
+    patched from the group's the way its prefill flag is."""
+
+    def idle_peer(local):
+        peer = local.clone()
+        peer[0] = peer[1] = peer[5] = 0
+        return peer
+
+    r = _sync(monkeypatch, peers=[idle_peer], **_base(greedy_verify=True))
+    assert r.greedy_verify_across_dp is False

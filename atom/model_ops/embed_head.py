@@ -542,19 +542,28 @@ class ParallelLMHead(VocabParallelEmbedding):
         )
         return recv
 
-    def dp_greedy_row_ids(self, x: torch.Tensor) -> torch.Tensor | None:
+    def dp_greedy_row_ids(
+        self, x: torch.Tensor, exchange: bool = False
+    ) -> torch.Tensor | None:
         """``topk_select(self(x), 1, tie="low")`` ids, int32 ``[rows]``, of a
         decode the all2all DP-sharded head serves; None on any other step (the
         caller takes ``self(x)``). The same collectives as ``self(x)``, so a
         rank may take either on its own: only what is read after the
-        all_to_all differs (`dp_head_picks`)."""
+        all_to_all differs (`dp_head_picks`).
+
+        ``exchange``: the step's DP sync found every rank voting for the picks
+        exchange (`ATOM_DP_LM_HEAD_PICKS_EXCHANGE`), so every rank is here and
+        the group all-gathers each shard's per-row picks in place of the
+        logits all_to_all; the same ids."""
         if (
             is_plugin_mode()
             or envs.ATOM_DP_LM_HEAD_MODE != "all2all"
             or not self._can_use_dp_sharded_head(get_forward_context().context)
         ):
             return None
-        return self._dp_sharded_logits(x, "all2all", row_ids=True)
+        return self._dp_sharded_logits(
+            x, "picks" if exchange else "all2all", row_ids=True
+        )
 
     def _dp_sharded_logits(
         self, x: torch.Tensor, mode: str, row_ids: bool = False
@@ -573,6 +582,11 @@ class ParallelLMHead(VocabParallelEmbedding):
           ``[local_rows, vocab]`` (the decode head); ``"all2all"`` with
           ``row_ids``: each row's greedy pick instead, int32 ``[local_rows]``
           (`dp_greedy_row_ids`).
+        - ``"picks"``: reduce the shard to each row's ``(value, global id)``
+          (`dp_head_picks.shard_best`), all-gather those ``[dp x Σrows, 2]``
+          and pick each own row over the shards -> int32 ``[local_rows]``, the
+          ids ``"all2all"`` with ``row_ids`` gives; only on a step whose every
+          rank voted for it (`dp_greedy_row_ids`).
 
         Every mode records the DP sync point right after its last collective
         (`mark_dp_sync_point`): the next step's DP metadata gather, on a
@@ -600,6 +614,17 @@ class ParallelLMHead(VocabParallelEmbedding):
         # [dp_size * max_rows, V/dp]
         logits_shard, _ = self._dp_gathered_shard_logits(x, dp_group)
         start = dp_rank * max_rows
+
+        if mode == "picks":
+            # Each row's pick over this shard; exchange only [Σrows, 2] a rank.
+            packed = dp_head_picks.shard_best(
+                logits_shard.contiguous(), dp_rank * vshard
+            )
+            gathered = dp_group.all_gather(packed, dim=0, use_custom=use_custom)
+            mark_dp_sync_point()
+            return dp_head_picks.source_winner(
+                gathered.contiguous(), dp_size, dp_size * max_rows, start, local_rows
+            )
 
         if mode == "argmax":
             # Reduce each shard to (max, global_id); exchange only [Σrows, 2].

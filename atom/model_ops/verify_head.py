@@ -50,8 +50,16 @@ def dp_greedy_verify(batch, spec, all_greedy: bool) -> bool:
     structured output or required channel, no relaxed acceptance or context
     parallelism. A rank's own answer: the all2all head's collectives are the
     same either way (`ParallelLMHead.dp_greedy_row_ids`)."""
+    return dp_greedy_vote(batch, spec is not None, all_greedy)
+
+
+def dp_greedy_vote(batch, verifies: bool, all_greedy: bool) -> bool:
+    """`dp_greedy_verify` before the step's speculative layout exists:
+    ``verifies``, whether the step scores drafts, stands for its ``spec``. A
+    rank's vote in the step's DP sync (`ATOM_DP_LM_HEAD_PICKS_EXCHANGE`); the
+    same predicate, so a rank voting True takes the picks on its verify."""
     return bool(
-        spec is not None
+        verifies
         and all_greedy
         and not batch.any_logprobs
         and not has_constraints(batch)

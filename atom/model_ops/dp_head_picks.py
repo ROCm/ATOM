@@ -16,6 +16,15 @@ pick off the received buffer itself in two launches: the pick of every
 The picks are ``topk_select(logits, 1, tie="low")``'s: the largest value and
 the lowest id among equal ones (the tile argmax of `tile_argmax`); a row
 holding NaN picks its first NaN, as ``topk_select`` and ``torch.argmax`` do.
+
+On a step every DP rank verifies all greedy (``ATOM_DP_LM_HEAD_PICKS_EXCHANGE``)
+the reduction moves in front of the exchange: `shard_best` reduces this
+rank's shard ``[dp * max_rows, V / dp]`` to each row's ``(value, global id)``,
+the group all-gathers those, and `source_winner` picks each own row's id over
+the shards in id order. The same ids as `row_ids`: the tiles of a row are the
+same tiles in the same id order, now reduced per shard first, and the rule
+(first NaN, else the largest value at its lowest id) is the same at every
+level, so grouping the tiles by shard changes no pick.
 """
 
 import torch
@@ -80,6 +89,103 @@ def _a2a_row_winner_kernel(
     )
     winner = tl.where(nan_id != _SENTINEL, nan_id, winner)
     tl.store(out_ptr + row, tl.where(winner == _SENTINEL, 0, winner))
+
+
+@triton.jit
+def _pick_of(vals, idxs, mask):
+    """``(value, id)`` of one row's candidates in id order: the first NaN's,
+    else the largest value's at its lowest id (`_a2a_row_winner_kernel`'s rule;
+    a row with no hit answers id 0)."""
+    nan_t = vals != vals  # noqa: PLR0124 -- NaN test in Triton
+    nan_id = tl.min(tl.where(mask & nan_t, idxs, _SENTINEL), axis=0)
+    best, winner = argmax_lowest_id(
+        tl.where(nan_t, float("-inf"), vals), idxs, mask & ~nan_t, _SENTINEL
+    )
+    has_nan = nan_id != _SENTINEL
+    best = tl.where(has_nan, float("nan"), best)
+    winner = tl.where(has_nan, nan_id, winner)
+    return best, tl.where(winner == _SENTINEL, 0, winner)
+
+
+@triton.jit
+def _shard_row_best_kernel(
+    part_val_ptr,  # [num_tiles, rows] f32 (`_a2a_tile_argmax_kernel`, one source)
+    part_idx_ptr,  # [num_tiles, rows] int32: ids within the shard
+    packed_ptr,  # [rows, 2] f32 out: the row's value (NaN kept), its global id
+    rows,
+    num_tiles,
+    vocab_offset,
+    BLOCK_TILE: tl.constexpr,
+):
+    row = tl.program_id(0)
+    offs = tl.arange(0, BLOCK_TILE)
+    mask = offs < num_tiles
+    vals = tl.load(part_val_ptr + offs * rows + row, mask=mask, other=float("-inf"))
+    idxs = tl.load(part_idx_ptr + offs * rows + row, mask=mask, other=_SENTINEL)
+    best, winner = _pick_of(vals, idxs, mask)
+    tl.store(packed_ptr + row * 2, best)
+    # ids below 2^24 are exact in f32 (the head's vocab is 200064)
+    tl.store(packed_ptr + row * 2 + 1, (winner + vocab_offset).to(tl.float32))
+
+
+@triton.jit
+def _source_winner_kernel(
+    gathered_ptr,  # [dp, total_rows, 2] f32: every shard's `_shard_row_best_kernel`
+    out_ptr,  # [rows] int32
+    total_rows,
+    start,  # this rank's first row in the gathered rows
+    num_src,
+    BLOCK_SRC: tl.constexpr,
+):
+    row = tl.program_id(0)
+    src = tl.arange(0, BLOCK_SRC)
+    mask = src < num_src
+    base = gathered_ptr + (src * total_rows + start + row).to(tl.int64) * 2
+    vals = tl.load(base, mask=mask, other=float("-inf"))
+    idxs = tl.load(base + 1, mask=mask, other=0.0).to(tl.int32)
+    _, winner = _pick_of(vals, idxs, mask)
+    tl.store(out_ptr + row, winner)
+
+
+def shard_best(logits: torch.Tensor, vocab_offset: int) -> torch.Tensor:
+    """Each row's ``(value, global id)`` over this rank's vocab shard, f32
+    ``[rows, 2]``, from ``logits`` ``[rows, V / dp]`` (contiguous) whose
+    column 0 is vocab id ``vocab_offset``: the `row_ids` rule over the shard."""
+    rows, vshard = logits.shape
+    assert logits.is_contiguous()
+    chunks = triton.cdiv(vshard, BLOCK)
+    part_val = torch.empty(chunks, rows, dtype=torch.float32, device=logits.device)
+    part_idx = torch.empty(chunks, rows, dtype=torch.int32, device=logits.device)
+    packed = torch.empty(rows, 2, dtype=torch.float32, device=logits.device)
+    if rows == 0:
+        return packed
+    # one source of `rows` rows: the tiles' ids are the shard's own
+    _a2a_tile_argmax_kernel[(rows, chunks)](
+        logits, part_val, part_idx, rows, rows, vshard,
+        CHUNKS=chunks, BLOCK=BLOCK, num_warps=8,
+    )  # fmt: skip
+    _shard_row_best_kernel[(rows,)](
+        part_val, part_idx, packed, rows, chunks, vocab_offset,
+        BLOCK_TILE=triton.next_power_of_2(chunks), num_warps=1,
+    )  # fmt: skip
+    return packed
+
+
+def source_winner(
+    gathered: torch.Tensor, dp: int, total_rows: int, start: int, rows: int
+) -> torch.Tensor:
+    """int32 ``[rows]``: rows ``start ..`` of ``gathered`` (``[dp * total_rows,
+    2]``, rank-major, every shard's `shard_best`) picked over the shards in
+    vocab order."""
+    assert gathered.is_contiguous() and gathered.numel() == dp * total_rows * 2
+    out = torch.empty(rows, dtype=torch.int32, device=gathered.device)
+    if rows == 0:
+        return out
+    _source_winner_kernel[(rows,)](
+        gathered, out, total_rows, start, dp,
+        BLOCK_SRC=triton.next_power_of_2(dp), num_warps=1,
+    )  # fmt: skip
+    return out
 
 
 def row_ids(recv: torch.Tensor, dp: int, max_rows: int, rows: int) -> torch.Tensor:

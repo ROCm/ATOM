@@ -96,6 +96,11 @@ class DPSyncResult:
     # (`DP_VOTE_FLAGS`), each MAX over the group, when every rank's step
     # carried them; else None.
     vote_across_dp: tuple[int, ...] | None = None
+    # DP-AND of every rank's "this step reads nothing of the LM head's logits
+    # but each row's greedy pick" -- only set when ``greedy_verify`` was passed
+    # in (`ATOM_DP_LM_HEAD_PICKS_EXCHANGE`): the DP-sharded head then exchanges
+    # each row's per-shard picks instead of its logits, on every rank alike.
+    greedy_verify_across_dp: bool | None = None
 
     @property
     def any_rank_has_prefill(self) -> bool:
@@ -356,6 +361,7 @@ def sync_dp_metadata(
     local_ub_tokens: tuple[int, int] = (0, 0),
     max_seqlen_q: int | None = None,
     vote: tuple[int, ...] | None = None,
+    greedy_verify: bool | None = None,
 ) -> DPSyncResult:
     """Single packed DP all_gather over all per-rank scalars a decode/prefill
     step needs synchronized: DP token padding, the prefill fan-out, whether the
@@ -382,6 +388,8 @@ def sync_dp_metadata(
       row k+0 : max_seqlen_q           -> max_seqlen_q_across_dp (MAX)  [DSpark only]
       row v+0 : has_vote (0/1)         -> MIN: every rank's step carried a vote
       row v+1.. : `DP_VOTE_FLAGS`      -> vote_across_dp (MAX each)  [piggyback only]
+      last    : greedy_verify (0/1)    -> greedy_verify_across_dp (AND)
+                                          [ATOM_DP_LM_HEAD_PICKS_EXCHANGE only]
 
     ``vote``: the engine's state-vote flags for this step
     (ATOM_DP_STATE_VOTE_PIGGYBACK, `dp_vote_piggyback_on`). With the piggyback
@@ -389,6 +397,11 @@ def sync_dp_metadata(
     own (warmup, a runner-internal forward) as has_vote 0, so the payload is
     the same width on every rank; the result is also left for
     `take_last_dp_vote`.
+
+    ``greedy_verify``: whether this rank's step reads nothing of the LM head's
+    logits but each row's greedy pick (`dp_greedy_verify`). Global-config
+    gated like ``max_seqlen_q``: every rank appends the field or none does. It
+    rides past the vote rows, so both widths stay the same on every rank.
 
     ``final_requests``: the requests whose prompt this rank's prefill
     finishes, for a model whose prefill runs some layers on those requests'
@@ -422,7 +435,9 @@ def sync_dp_metadata(
     dspark_on = max_seqlen_q is not None
     vote_on = dp_vote_piggyback_on()
     vote_at = tbo_fields + (1 if dspark_on else 0)
-    n_fields = vote_at + (1 + len(DP_VOTE_FLAGS) if vote_on else 0)
+    vote_end = vote_at + (1 + len(DP_VOTE_FLAGS) if vote_on else 0)
+    picks_on = greedy_verify is not None
+    n_fields = vote_end + (1 if picks_on else 0)
     local = torch.zeros(n_fields, dtype=torch.int32, device="cpu")
     local[0] = scheduled_tokens
     local[1] = scheduled_bs
@@ -443,9 +458,11 @@ def sync_dp_metadata(
                 f"got {len(vote)}"
             )
         local[vote_at] = 1
-        local[vote_at + 1 : n_fields] = torch.tensor(
+        local[vote_at + 1 : vote_end] = torch.tensor(
             [1 if flag else 0 for flag in vote], dtype=torch.int32
         )
+    if picks_on:
+        local[n_fields - 1] = 1 if greedy_verify else 0
 
     # A group of one is its own row, with nothing to exchange.
     gathered = [local]
@@ -502,9 +519,12 @@ def sync_dp_metadata(
         # same None on every rank, so their engines fail alike.
         if int(sync[vote_at].min()) == 1:
             vote_across_dp = tuple(
-                int(row.max()) for row in sync[vote_at + 1 : n_fields]
+                int(row.max()) for row in sync[vote_at + 1 : vote_end]
             )
         _LAST_DP_VOTE[0] = vote_across_dp
+    # Read off the exchanged rows only: an idle rank's row is its own 0 (it
+    # verifies nothing), never patched from the group's like row 2.
+    greedy_verify_across_dp = bool(sync[n_fields - 1].all()) if picks_on else None
 
     return DPSyncResult(
         scheduled_tokens_per_dp_rank=scheduled_tokens_per_dp_rank,
@@ -516,6 +536,7 @@ def sync_dp_metadata(
         max_seqlen_q_across_dp=max_seqlen_q_across_dp,
         max_final_requests_across_dp=int(sync[4].max()),
         vote_across_dp=vote_across_dp,
+        greedy_verify_across_dp=greedy_verify_across_dp,
     )
 
 

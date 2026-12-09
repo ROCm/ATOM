@@ -1770,6 +1770,15 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "ATOM_GREEDY_VERIFY_ROW_IDS": lambda: (
         os.getenv("ATOM_GREEDY_VERIFY_ROW_IDS", "0").lower() in ("1", "true")
     ),
+    # With ATOM_DP_LM_HEAD_PICKS, on a step whose every DP rank verifies all
+    # greedy (a DP-AND voted in the step's DP sync, one more int a rank), each
+    # rank reduces its vocab shard to each row's (max, id) and the group
+    # all-gathers those [dp x rows, 2] instead of all_to_all-ing the [rows, V/dp]
+    # logits; the same ids. Every other step keeps the logits exchange, on every
+    # rank alike. 0 (default): the field is not sent and nothing changes.
+    "ATOM_DP_LM_HEAD_PICKS_EXCHANGE": lambda: (
+        os.getenv("ATOM_DP_LM_HEAD_PICKS_EXCHANGE", "0").lower() in ("1", "true")
+    ),
     # Pure-DP draft greedy argmax: shard the draft lm_head vocab across the DP
     # group so each rank reads [H, V/dp] instead of the full [H, V], exchanging
     # only the packed [N, 2]. Active only for a unified (rectangular) pure-DP

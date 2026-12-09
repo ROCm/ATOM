@@ -224,8 +224,13 @@ class ForwardMode:
         graph_shapes: Container[tuple[int, int]] | None = None,
         tbo_decode: bool = False,
         tbo_decode_graphs: bool = False,
+        greedy_verify: bool | None = None,
     ) -> "ForwardMode":
         """Run the step's DP collective and settle its shape from the result.
+
+        ``greedy_verify``: this rank's vote for the DP-sharded LM head's picks
+        exchange (`sync_dp_metadata`); None where that exchange is off, so no
+        rank sends the field.
 
         ``tbo_decode``: a decode every rank runs splits into TBO micro-batches
         where its bucket does (`decode_bucket_splits`); it casts no vote.
@@ -268,6 +273,7 @@ class ForwardMode:
             # The engine's state vote (ATOM_DP_STATE_VOTE_PIGGYBACK), on the
             # batch its engine core sent; None on a runner-internal forward.
             vote=getattr(batch, "dp_vote", None),
+            greedy_verify=greedy_verify,
         )
         # The group's query length, taken BEFORE the rows are read off it: a
         # rank still on its local q settles on a different `running_tokens`
