@@ -1196,8 +1196,7 @@ def fused_allreduce_gemma_rms_norm_quant(
     shuffle: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """MiniMax-M3 helper for AR + Gemma RMSNorm + quant: (values, scales,
-    residual). ``shuffle`` (MXFP8 through the TP all-reduce only, see
-    `fused_ar_mxfp8_shuffled_served`): the values and scales in the
+    residual). ``shuffle`` (MXFP8 through the TP all-reduce only): the values and scales in the
     preshuffled GEMM operand layout (rows padded to 16 / 32) instead.
     ``(quant_type, quant_dtype)`` as aiter's fused op takes them:
     ``"per_token"`` FP8 (the default, one scale a row), or ``"per_1x32"`` with
@@ -1295,23 +1294,6 @@ def fused_ar_mxfp8_served() -> bool:
         and get_tensor_model_parallel_world_size() == 4
         and _aiter_pull_mxfp8()
     )
-
-
-@functools.cache
-def fused_ar_mxfp8_shuffled_served() -> bool:
-    """Whether `fused_ar_mxfp8_served`'s pull AR + RMSNorm also writes the
-    MXFP8 output in the preshuffled GEMM operand layout in the same launch
-    (``fused_allreduce_gemma_rms_norm_quant(..., shuffle=True)``; aiter builds
-    it wherever it builds the MXFP8 output). Elsewhere a shuffled
-    call still runs, as the row-major output and then a relayout, so callers
-    ask for it only where this holds."""
-    if not fused_ar_mxfp8_served():
-        return False
-    try:
-        from aiter.dist.ar_rms_quant import GROUP_QUANTS
-    except ImportError:
-        return False
-    return "mxfp8_shuffled" in GROUP_QUANTS
 
 
 def fused_allreduce_gemma_rms_norm_mxfp8_served(linear: nn.Module) -> bool:

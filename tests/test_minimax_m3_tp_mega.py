@@ -803,3 +803,19 @@ def test_tp_mega_next_norm_hands_shuffle_to_the_helper(monkeypatch, m3, shuffle)
     assert seen == (
         {"shuffle": True, "reduced": False} if shuffle else {"reduced": False}
     )
+
+
+def test_tp_mega_next_norm_rejects_shuffle_without_mxfp8(monkeypatch, m3):
+    """``shuffle`` names a layout of the MXFP8 output: asking for it on the
+    BF16 norm raises instead of returning the BF16 pair."""
+    moe = object.__new__(m3.MiniMaxM3MoE)
+    nn.Module.__init__(moe)
+    moe.tp_small_layers = (None, SimpleNamespace(input_layernorm="norm"))
+    moe.tp_small_rows = lambda rows: True
+    called = []
+    monkeypatch.setattr(
+        m3, "fused_allreduce_gemma_rms_norm", lambda *a, **k: called.append(1)
+    )
+    with pytest.raises(ValueError, match="shuffle=True needs mxfp8=True"):
+        moe.tp_mega_next_norm(torch.zeros(2, 4), torch.zeros(2, 4), shuffle=True)
+    assert called == []

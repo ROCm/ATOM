@@ -944,3 +944,34 @@ def test_the_paired_tp_mega_norm_asks_for_the_shuffled_activation(
     layer.forward(torch.zeros(2), torch.zeros(2, 4), torch.zeros(2, 4))
     assert called == ([("direct", True, True)] if want else [("op", "L0.moe")])
     assert got.get("hidden_states_layout", "row") == ("shuffled" if want else "row")
+
+
+@pytest.mark.parametrize(
+    "served, quants, want",
+    [
+        (False, {"mxfp8": 0, "mxfp8_shuffled": 1}, False),  # no MXFP8 AR here
+        (True, {"mxfp8": 0}, False),  # an aiter without the shuffled output
+        (True, None, False),  # an aiter without ar_rms_quant
+        (True, {"mxfp8": 0, "mxfp8_shuffled": 1}, True),
+    ],
+)
+def test_the_ar_writes_the_shuffled_activation_only_where_aiter_builds_it(
+    monkeypatch, m, served, quants, want
+):
+    """`fused_ar_mxfp8_shuffled_served`: the MXFP8 input AR is served here and
+    aiter's AR + RMSNorm quant table has the shuffled MXFP8 output."""
+    import sys
+
+    probe = m.qkv_chain.fused_ar_mxfp8_shuffled_served
+    layernorm = sys.modules["atom.model_ops.layernorm"]
+    monkeypatch.setattr(layernorm, "fused_ar_mxfp8_served", lambda: served)
+    monkeypatch.setitem(
+        sys.modules,
+        "aiter.dist.ar_rms_quant",
+        None if quants is None else SimpleNamespace(GROUP_QUANTS=quants),
+    )
+    probe.cache_clear()
+    try:
+        assert probe() is want
+    finally:
+        probe.cache_clear()
