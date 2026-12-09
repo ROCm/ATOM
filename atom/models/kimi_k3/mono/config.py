@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026 ATOM Project Contributors
 """The deployments Kimi-K3 mono serves, and why any other is refused.
 
 Every width a kernel loops over, places tasks by or lays a region out with is a
@@ -135,6 +136,8 @@ class Dims:
 # kernels' task placement at TP8 (12 heads a rank, 384 / 768 intermediate, 896
 # latent-up rows); another size compiles different kernels, which do not exist.
 SUPPORTED_TP = (8,)
+# the one size they are built for: their task placement's and symbols' TP
+KERNEL_TP = SUPPORTED_TP[0]
 # Rows a step serves at most. A token's bf16 x row is staged in a CTA's LDS, so
 # the row count is bounded by LDS, not by anything the model asks for: the whole
 # 7168-wide row at 16 rows wants 229,632 B against gfx950's 163,840. The GEMV
@@ -163,11 +166,8 @@ SUPPORTED_TP = (8,)
 # the added loops have one constexpr iteration and ``tid``'s known range folds
 # the second guard away, so the compiler deletes it.
 #
-# Measured at 16 rows (bs=2 x MTP7): target forward 23.393 -> 20.248 ms vs stock
-# production, 318.0 -> 365.0 output tok/s. The win *shrinks* with width --
-# -25.7% at 8 rows against a matched baseline, -17.4% at 16 -- because K1's GEMV
-# issues the same MFMAs at both widths while the staging does not. Past 16 rows
-# (below) the numbers are in the run-k3-mono skill, measured width by width.
+# The gain over the production path shrinks with width: K1's GEMV issues the
+# same MFMAs at every width while the staging it saves does not.
 #
 # Paired GSM8K at 16 rows showed no regression (recipes/Kimi-K3.md), but K2's
 # latent MoE still carries an unsettled MXFP4 activation-quant precision cost
