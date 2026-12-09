@@ -4,7 +4,7 @@
 import numpy as np
 
 from atom.model_engine.sequence import BlockTable
-from atom.utils.h2d import RowPlan
+from atom.utils.h2d import PublicationError, RowPlan
 
 
 def _int32_row(row):
@@ -219,10 +219,13 @@ class BlockTableState:
 # A table whose pinned buffer is at most this many bytes (or whose rows are not
 # whole 16-byte words) is a plain `BlockTableState`: the whole-prefix copy,
 # unchanged. A larger buffer gets a `TrackedBlockTableState`, which runs that
-# same code while it is not tracked. Plans can pay from about 1 MiB; this bound
-# is where they pay clearly. With columns = max_model_len / page size, a
-# long-context model's decode table passes it at a modest batch (128K context,
-# 16-token pages: above 128 rows).
+# same code while it is not tracked. The bound is a chosen hysteresis constant,
+# not a measured break-even point: it keeps the row bookkeeping off the tables
+# whose whole-prefix copy is already small, and together with
+# `SMALL_STAGES_TO_LEAVE` it keeps a table whose count moves around it from
+# entering and leaving the tracking every step. With columns = max_model_len /
+# page size, a long-context model's decode table passes it at a modest batch
+# (128K context, 16-token pages: above 128 rows).
 WHOLE_PREFIX_BYTES = 4 << 20
 # A step whose `prepare` changed more than this fraction of the published rows
 # is busy: a tracked table goes up whole on it (the rows stay recorded), an
@@ -420,7 +423,11 @@ class TrackedBlockTableState(BlockTableState):
         its group's publish (the upload reads the host when it runs; only then
         does the destination end byte-identical to the whole-prefix copy), and
         a stage's group must publish before any other stage or publish of this
-        table.
+        table. A whole-prefix stage that breaks the first rule still uploads
+        the host as it stands at publish time and only skips its record; a
+        planned stage cannot (its rows and width were fixed at stage time), so
+        its publish raises `PublicationError` instead of leaving stale page ids
+        on the destination.
         """
         if count <= self.plain_rows and self.gpu_tracked is None:
             if self.counting:
@@ -480,11 +487,23 @@ class TrackedBlockTableState(BlockTableState):
 
             def published():
                 self.planned_group = None
-                if self.revision != key[0] or self.stages != stage:
-                    # The host table was prepared again, or staged or published
-                    # again, after this stage: the rows stay unknown
-                    # (`_sending`) and are sent again. `prepare` already
-                    # widened their destination bound to the host bytes.
+                if self.stages != stage:
+                    # Staged or published again after this stage, which
+                    # superseded it: the rows stay unknown (`_sending`) and are
+                    # sent again.
+                    return
+                if self.revision != key[0]:
+                    if plan is not None:
+                        # The plan's rows and width were fixed at stage time:
+                        # rows changed since are missing or cut short on the
+                        # destination, which no later step would notice.
+                        raise PublicationError(
+                            "block table prepared again between a planned "
+                            "stage and its group's publish"
+                        )
+                    # A whole-prefix upload read the host at publish time: the
+                    # rows stay unknown (`_sending`) and are sent again.
+                    # `prepare` already widened their destination bound.
                     return
                 self._published_rows(gpu, count, bounds)
                 self.published = (gpu, key)

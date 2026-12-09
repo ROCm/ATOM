@@ -19,7 +19,7 @@ import torch
 from atom.model_engine.sequence import new_block_table
 from atom.utils import CpuGpuBuffer
 from atom.utils.block_tables import block_table_state
-from atom.utils.h2d import PublicationOwner, RowPlan, gather_rows
+from atom.utils.h2d import PublicationError, PublicationOwner, RowPlan, gather_rows
 from tests.block_table_churn import decode_churn, ids
 
 
@@ -129,16 +129,24 @@ def test_churn_matches_the_host_after_every_successful_publish(
         state.prepare(running, pad_to=count)
         dirty = state._dirty(count)[0]
         state.stage(count, group)
-        # Prepared again before the publish: that upload may leave rows it did
-        # not plan stale; they must not be recorded as held, so the check
-        # below holds again from the next publish on.
+        # Prepared again before the publish: a whole upload reads the new host
+        # bytes, a planned one would leave rows it did not plan stale and
+        # raises instead. Either way they must not be recorded as held, so
+        # the check below holds again from the next publish on.
         raced = pyrng.random() < 0.05
+        wrote = False
         if raced:
             t = pyrng.choice(running)
             if len(t) < columns:
                 t.append(int(rng.integers(0, 1 << 20)))
+            revision = state.revision
             state.prepare(running, pad_to=count)
+            wrote = state.revision != revision
         mode = pyrng.choices(["ok", "fail", "half"], [0.9, 0.05, 0.05])[0]
+        if wrote and group.plan is not None and mode == "ok":
+            with pytest.raises(PublicationError, match="prepared again"):
+                group.publish(mode, rng)
+            continue
         if group.publish(mode, rng) and not raced:
             np.testing.assert_array_equal(
                 device[:count], table.np[:count], err_msg=f"{seed}/{step}"
@@ -148,13 +156,15 @@ def test_churn_matches_the_host_after_every_successful_publish(
 
 
 @pytest.mark.parametrize("outcome", ["ok", "fail", "half"])
-def test_a_prepare_between_stage_and_publish_is_not_recorded_as_received(outcome):
-    """The upload reads the host at publish time. A row prepared after the plan
-    was built and not in it must not be marked as held, and the next publish
-    sends it. A planned row that grows in between lands on the device past
-    its stage-time bound, whether the publish succeeds, fails or is cut short;
-    when that row later holds a shorter request at a smaller count, the plan
-    must still clear those pages."""
+def test_a_prepare_between_a_planned_stage_and_its_publish_raises(outcome):
+    """A plan fixes its rows and width at stage time. A prepare that writes the
+    host before the group publishes would leave rows the plan does not cover
+    stale on the device, so the publish raises instead of recording them as
+    held, and the next publish sends them. A planned row that grows in
+    between lands on the device past its stage-time bound, whether the
+    publish raises, fails or is cut short; when that row later holds a
+    shorter request at a smaller count, the plan must still clear those
+    pages."""
     table, device, group, state = _setup(8, 64)
     rows = [new_block_table([1, 2, 3]), new_block_table([4, 5])]
     state.prepare(rows, pad_to=4).stage(4, group)
@@ -164,7 +174,8 @@ def test_a_prepare_between_stage_and_publish_is_not_recorded_as_received(outcome
     assert group.plan.rows.tolist() == [0]
     rows[1][0] = 77  # a second prepare before the publish
     state.prepare(rows, pad_to=4)
-    assert group.publish()
+    with pytest.raises(PublicationError, match="prepared again"):
+        group.publish()
     assert device[1, 0] == 4  # the plan did not cover row 1
     state.prepare(rows, pad_to=4).stage(4, group)
     assert group.count == 4 and 1 in group.plan.rows.tolist()
@@ -185,13 +196,35 @@ def test_a_prepare_between_stage_and_publish_is_not_recorded_as_received(outcome
     if outcome == "half":  # the cut-short upload landed row 0 only
         device[0, :24] = table.np[0, :24]
         group.publish("fail")
+    elif outcome == "ok":
+        with pytest.raises(PublicationError, match="prepared again"):
+            group.publish()
     else:
-        assert group.publish(outcome) == (outcome == "ok")
+        assert not group.publish("fail")
     if outcome != "fail":
         assert device[0, :11].tolist() == list(range(1, 12))
     state.prepare([new_block_table([500])], pad_to=1).stage(1, group)
     assert group.publish()
     np.testing.assert_array_equal(device[:1], table.np[:1])
+
+
+def test_a_prepare_between_a_whole_stage_and_its_publish_records_nothing():
+    """A whole-prefix stage reads the host when its group publishes, so a
+    prepare in between does not raise: the device equals the host, and the
+    rows are not recorded as held, so the next stage sends them again."""
+    table, device, group, state = _setup(8, 64)
+    rows = [new_block_table([1, 2]), new_block_table([4, 5])]
+    state.prepare(rows, pad_to=2).stage(2, group)  # enters: the whole prefix
+    assert group.plan is None and state.gpu_tracked is table.gpu
+    rows[1].append(6)
+    state.prepare(rows, pad_to=2)
+    assert group.publish()
+    np.testing.assert_array_equal(device[:2], table.np[:2])
+    assert (state.gpu_writes[:2] < 0).all()
+    state.prepare(rows, pad_to=2).stage(2, group)
+    assert group.count == 2 and group.plan.rows.tolist() == [0, 1]
+    assert group.publish()
+    np.testing.assert_array_equal(device[:2], table.np[:2])
 
 
 @pytest.mark.parametrize("second", ["narrower", "nothing", "direct"])
