@@ -19,6 +19,13 @@ NoPE = attention_mla.NoPositionalRotaryEmbedding
 Rope = NoPE.__mro__[1]
 
 
+@pytest.fixture(autouse=True)
+def _no_arch_probe(monkeypatch):
+    # `native` points current_device at the CPU; on a GPU host MLAAttention's
+    # gfx1250 probe would ask that "device" for its arch.
+    monkeypatch.setattr(attention_mla, "kernel_arch", lambda: False)
+
+
 def _with_nope_mode(rope=True):
     return not rope  # an aiter with the NoPE mode, on an arch that runs it
 
