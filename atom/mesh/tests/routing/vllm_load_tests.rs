@@ -73,6 +73,29 @@ vllm:engine_sleep_state{engine="0",model_name="m",sleep_state="awake"} 1.0
 vllm:engine_sleep_state{engine="1",model_name="m",sleep_state="awake"} 1.0
 "#;
 
+/// A decode server after requests ended in an error, as vLLM wrote it, trimmed to
+/// engine 0: the queue time histogram has a negative sum, which the parser refuses.
+/// The engine holds 2 running and 1 waiting requests, KV 0.25.
+const NEGATIVE_QUEUE_TIME_SUM: &str = r#"
+# HELP vllm:request_queue_time_seconds Histogram of time spent in WAITING phase for request.
+# TYPE vllm:request_queue_time_seconds histogram
+vllm:request_queue_time_seconds_sum{engine="0",model_name="m"} -54196558.86587797
+vllm:request_queue_time_seconds_bucket{engine="0",le="0.3",model_name="m"} 28.0
+vllm:request_queue_time_seconds_bucket{engine="0",le="+Inf",model_name="m"} 6783.0
+vllm:request_queue_time_seconds_count{engine="0",model_name="m"} 6783.0
+# HELP vllm:num_requests_running Number of requests in model execution batches.
+# TYPE vllm:num_requests_running gauge
+vllm:num_requests_running{engine="0",model_name="m"} 2.0
+# HELP vllm:num_requests_waiting Number of requests waiting to be processed.
+# TYPE vllm:num_requests_waiting gauge
+vllm:num_requests_waiting{engine="0",model_name="m"} 1.0
+# TYPE vllm:engine_sleep_state gauge
+vllm:engine_sleep_state{engine="0",model_name="m",sleep_state="awake"} 1.0
+# HELP vllm:kv_cache_usage_perc KV-cache usage. 1 means 100 percent usage.
+# TYPE vllm:kv_cache_usage_perc gauge
+vllm:kv_cache_usage_perc{engine="0",model_name="m"} 0.25
+"#;
+
 async fn loads_by_url(workers: &[Arc<dyn Worker>]) -> (WorkerLoadsResult, HashMap<String, isize>) {
     let registry = WorkerRegistry::new();
     for worker in workers {
@@ -91,7 +114,7 @@ async fn loads_by_url(workers: &[Arc<dyn Worker>]) -> (WorkerLoadsResult, HashMa
 
 #[test]
 fn parse_reads_three_gauges_per_engine() {
-    let engines = parse_vllm_engine_loads(TWO_ENGINES);
+    let engines = parse_vllm_engine_loads(TWO_ENGINES).unwrap();
     assert_eq!(engines.len(), 2);
     assert_eq!(engines["0"], [Some(3.0), Some(1.0), Some(0.5)]);
     assert_eq!(engines["1"], [Some(2.0), Some(0.0), Some(0.25)]);
@@ -151,6 +174,32 @@ async fn dp_discovery_counts_engines_before_any_request() {
 async fn dp_discovery_counts_an_engine_that_has_served_no_request() {
     let partial = metrics_server(DP2_AFTER_ENGINE_0_SERVED).await;
     assert_eq!(get_dp_info(&partial, None, None).await.unwrap().dp_size, 2);
+}
+
+#[tokio::test]
+async fn dp_discovery_tells_why_the_parser_rejects_the_engines() {
+    // The same engine twice.
+    let twice = metrics_server(
+        "# TYPE vllm:engine_sleep_state gauge\n\
+         vllm:engine_sleep_state{engine=\"0\",model_name=\"m\",sleep_state=\"awake\"} 1.0\n\
+         vllm:engine_sleep_state{engine=\"0\",model_name=\"m\",sleep_state=\"awake\"} 1.0\n",
+    )
+    .await;
+    let err = get_dp_info(&twice, None, None).await.unwrap_err();
+    let reason = format!(
+        "Cannot parse vllm:engine_sleep_state at {twice}/metrics: Found two metrics with the same labelset"
+    );
+    assert!(err.ends_with(&reason), "{err}");
+}
+
+#[tokio::test]
+async fn a_histogram_with_a_negative_sum_costs_neither_the_load_nor_the_dp_size() {
+    let server = metrics_server(NEGATIVE_QUEUE_TIME_SUM).await;
+    let worker: Arc<dyn Worker> = Arc::new(DPAwareWorkerBuilder::new(&server, 0, 1).build());
+    let (result, loads) = loads_by_url(std::slice::from_ref(&worker)).await;
+    assert_eq!(loads[worker.url()], 3250);
+    assert_eq!((result.successful, result.failed), (1, 0));
+    assert_eq!(get_dp_info(&server, None, None).await.unwrap().dp_size, 1);
 }
 
 #[tokio::test]

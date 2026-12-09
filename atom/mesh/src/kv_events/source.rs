@@ -95,21 +95,26 @@ async fn vllm_block_size(
     let metrics = get_text(client, &url, api_key)
         .await
         .ok_or_else(|| format!("{url}: unreadable"))?;
-    block_size_of(&metrics).ok_or_else(|| format!("{url}: no vllm:cache_config_info block size"))
+    block_size_of(&metrics)
+        .map_err(|reason| format!("{url}: cannot parse vllm:cache_config_info: {reason}"))?
+        .ok_or_else(|| format!("{url}: no vllm:cache_config_info block size"))
 }
 
 /// The tokens per block of `vllm:cache_config_info`, at least 1: a `BlockStored` holds
 /// `effective_attention_block_size` tokens (`block_size` times the DCP world size), and
-/// `block_size` stands in only where that is `None`.
-fn block_size_of(metrics: &str) -> Option<u32> {
-    PrometheusText::parse(metrics)?
-        .samples("vllm:cache_config_info")
+/// `block_size` stands in only where that is `None`. `Err` is why the parser rejects
+/// the metric's lines.
+fn block_size_of(metrics: &str) -> Result<Option<u32>, String> {
+    let info = "vllm:cache_config_info";
+    let size = PrometheusText::parse(metrics, &[info])?
+        .samples(info)
         .find_map(|(labels, _)| {
             let label = |name| labels.get(name).filter(|&v| v != "None");
             let size = label("effective_attention_block_size").or_else(|| label("block_size"));
             size?.parse().ok()
         })
-        .filter(|&size| size > 0)
+        .filter(|&size| size > 0);
+    Ok(size)
 }
 
 fn parse(
@@ -208,10 +213,17 @@ mod tests {
             ),
             (r#"block_size="0""#, None),
         ] {
-            assert_eq!(block_size_of(&info(labels)), want, "{labels}");
+            assert_eq!(block_size_of(&info(labels)), Ok(want), "{labels}");
         }
         let other = r#"vllm:cache_config_info_total{block_size="16"} 1.0"#;
-        assert_eq!(block_size_of(other), None);
+        assert_eq!(block_size_of(other), Ok(None));
+        // A histogram with a negative sum, which the parser refuses, beside it.
+        let histogram = "# TYPE vllm:request_queue_time_seconds histogram\n\
+                         vllm:request_queue_time_seconds_sum{engine=\"0\"} -5.5\n\
+                         vllm:request_queue_time_seconds_bucket{engine=\"0\",le=\"+Inf\"} 2.0\n\
+                         vllm:request_queue_time_seconds_count{engine=\"0\"} 2.0\n";
+        let body = format!("{histogram}{}\n", info(r#"block_size="128",engine="0""#));
+        assert_eq!(block_size_of(&body), Ok(Some(128)));
     }
 
     /// A worker serving `sources` at `/kv_event_sources` and `metrics`, if any, at `/metrics`.
@@ -283,6 +295,22 @@ mod tests {
         let off = serve(json!({}), None).await;
         let off = fetch(&client, &off, None, BackendType::Vllm).await.unwrap();
         assert!(off.is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_block_size_the_parser_rejects_is_told_with_the_worker_and_the_reason() {
+        let sources = json!({"0": {"endpoint": "tcp://*:5557", "topic": "kv"}});
+        // A blank inside the label block, which the parser does not take.
+        let metrics = r#"vllm:cache_config_info{block_size="64", engine="0"} 1.0"#;
+        let base_url = serve(sources, Some(metrics)).await;
+        let error = fetch(&reqwest::Client::new(), &base_url, None, BackendType::Vllm)
+            .await
+            .unwrap_err();
+        let reason = "expected labelname at column 40 of `vllm_cache_config_info{block_size=\"64\", engine=\"0\"} 1.0`";
+        assert_eq!(
+            error,
+            format!("{base_url}/metrics: cannot parse vllm:cache_config_info: {reason}")
+        );
     }
 
     #[test]
