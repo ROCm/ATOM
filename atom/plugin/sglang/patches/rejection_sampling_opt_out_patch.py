@@ -5,7 +5,7 @@
 
 Supports the v0.5.22 source at baa9befa381511cd4d56f83980951e5a45fffc6d;
 the source and live-function checks below reject other implementations.
-Set ATOM_SGL_DISABLE_REJECTION_SAMPLING=1 before starting the server; a restart
+Set ATOM_SGLANG_DISABLE_REJECTION_SAMPLING=1 before starting the server; a restart
 is required. This can select greedy verification and changes temperature/top-p
 sampling semantics. SGLang source stays unchanged.
 """
@@ -17,7 +17,7 @@ import logging
 import sys
 from pathlib import Path
 
-_ENV = "ATOM_SGL_DISABLE_REJECTION_SAMPLING"
+_ENV = "ATOM_SGLANG_DISABLE_REJECTION_SAMPLING"
 _MODULE = "sglang.srt.arg_groups.speculative_hook"
 _AUTO = _MODULE + "._should_auto_enable_hip_rejection_sampling"
 _HANDLE = _MODULE + ".handle_speculative_decoding"
@@ -80,7 +80,7 @@ def register_rejection_sampling_opt_out():
     from atom.utils import envs
 
     try:
-        enabled = envs.ATOM_SGL_DISABLE_REJECTION_SAMPLING
+        enabled = envs.ATOM_SGLANG_DISABLE_REJECTION_SAMPLING
     except ValueError as exc:
         raise SystemExit(str(exc)) from exc
     if not enabled:

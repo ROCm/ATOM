@@ -406,8 +406,8 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # Explicitly accept HIP greedy verification instead of rejection sampling.
     # Strict 0/1: a typo must not silently change the sampling distribution.
     # Restart required; the plugin also checks its supported SGLang contract.
-    "ATOM_SGL_DISABLE_REJECTION_SAMPLING": lambda: _strict_flag_env(
-        "ATOM_SGL_DISABLE_REJECTION_SAMPLING"
+    "ATOM_SGLANG_DISABLE_REJECTION_SAMPLING": lambda: _strict_flag_env(
+        "ATOM_SGLANG_DISABLE_REJECTION_SAMPLING"
     ),
     # Keep SGLang's tc_piecewise/Inductor compilation path for prefill, but
     # bypass its per-bucket CUDA Graph capture, static-buffer staging, and token

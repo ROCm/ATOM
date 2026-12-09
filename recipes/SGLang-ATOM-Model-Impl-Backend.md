@@ -54,12 +54,12 @@ python3 -m sglang.launch_server \
 
 ### Opting out of HIP EAGLE rejection sampling
 
-`ATOM_SGL_DISABLE_REJECTION_SAMPLING` defaults to `0`, preserving SGLang's
+`ATOM_SGLANG_DISABLE_REJECTION_SAMPLING` defaults to `0`, preserving SGLang's
 normal behavior. To disable automatic HIP rejection sampling through the ATOM
 plugin, set it to `1` before starting the server and restart any running server:
 
 ```bash
-export ATOM_SGL_DISABLE_REJECTION_SAMPLING=1
+export ATOM_SGLANG_DISABLE_REJECTION_SAMPLING=1
 ```
 
 This controlled opt-out supports the SGLang v0.5.22 source at
