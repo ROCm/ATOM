@@ -117,22 +117,24 @@ impl AtomPairs {
     }
 
     /// Reads `decode`'s instance's `chunked_receive`, once for all its ranks. Never
-    /// fails: a decode that cannot be read, or says nothing usable, keeps the relay.
+    /// fails: a decode that says nothing usable keeps the relay, and one that cannot be
+    /// read keeps it for this pair and is read again by the next.
     async fn read_decode(&self, decode: &Arc<dyn Worker>) {
         let (url, base) = (decode.url().to_string(), base_url(decode));
         let read = self.decodes_read.read().unwrap().contains(&base);
         let receive = if read {
             self.info.read().unwrap().decode_receive.get(&base).cloned()
         } else {
-            let receive = match kv_transfer_info(decode).await {
-                Ok(data) => AtomChunkedReceive::from_kv_transfer_info(&data),
+            match kv_transfer_info(decode).await {
+                Ok(data) => {
+                    self.decodes_read.write().unwrap().insert(base.clone());
+                    AtomChunkedReceive::from_kv_transfer_info(&data)
+                }
                 Err(e) => {
-                    warn!(decode = url, error = %e, "Cannot read the decode's chunked_receive; it keeps the relay");
+                    warn!(decode = url, error = %e, "Cannot read the decode's chunked_receive; this pair keeps the relay");
                     None
                 }
-            };
-            self.decodes_read.write().unwrap().insert(base.clone());
-            receive
+            }
         };
         let Some(receive) = receive else {
             return;

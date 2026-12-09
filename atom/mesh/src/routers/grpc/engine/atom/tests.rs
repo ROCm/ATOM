@@ -53,6 +53,8 @@ struct FakeAtom {
     kv_transfer_info: Option<String>,
     /// GetServerInfo never answers.
     stall_server_info: bool,
+    /// How many more GetServerInfo calls fail.
+    failing_server_info: Mutex<usize>,
     chat_template: Option<String>,
 }
 
@@ -112,6 +114,13 @@ impl AtomEngine for FakeAtom {
     ) -> Result<Response<GetServerInfoResponse>, Status> {
         if self.stall_server_info {
             std::future::pending::<()>().await;
+        }
+        {
+            let mut failing = self.failing_server_info.lock().unwrap();
+            if *failing > 0 {
+                *failing -= 1;
+                return Err(Status::unavailable("not yet"));
+            }
         }
         Ok(Response::new(GetServerInfoResponse {
             protocol_version: 1,
@@ -1050,6 +1059,42 @@ mod pairs {
         timeout(HANG, released)
             .await
             .expect("a worker stayed loaded");
+    }
+
+    #[tokio::test]
+    async fn a_decode_whose_info_could_not_be_read_is_read_again_by_the_next_pair() {
+        // P's first call is a relay's; its second answers an early handoff, then ends.
+        let answer = json!({"chunked_transfer": true, "transfer_id": "early-1", "dp_rank": 0});
+        let p_script = vec![
+            vec![prefill_done(json!({"remote_host": "10.0.0.1"}))],
+            vec![handoff(answer), prefill_done(json!({}))],
+        ];
+        let (p, p_url) = instance(p_script, false, early_prefill_info()).await;
+        let d_script = vec![vec![complete(&[21], "eos")], vec![complete(&[22], "eos")]];
+        let (d, d_url) = instance(d_script, false, decode_info(true)).await;
+        let (pw, dw) = (worker(&p_url, PREFILL), worker(&d_url, WorkerType::Decode));
+        let router = Arc::new(router(&[pw, dw]).await);
+        *d.failing_server_info.lock().unwrap() = 1;
+        let generate = |router: Arc<GrpcPDRouter>| {
+            tokio::spawn(async move {
+                let body = generate_body(false, json!({"max_new_tokens": 8}));
+                router.route_generate(None, &body, Some("m")).await
+            })
+        };
+
+        // D could not be read: this pair keeps the relay, and completes.
+        let response = finish(generate(router.clone())).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(*d.failing_server_info.lock().unwrap(), 0);
+        assert_eq!(kv(&first(&p)).get("early_handoff"), None);
+        // The next pair reads D again: its prefill is asked for an early handoff, and
+        // D is sent the handoff it answers.
+        let response = finish(generate(router)).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let asked = p.requests.lock().unwrap()[1].clone();
+        assert_eq!(kv(&asked)["early_handoff"], json!(true));
+        let relayed = d.requests.lock().unwrap()[1].clone();
+        assert_eq!(kv(&relayed)["transfer_id"], json!("early-1"));
     }
 
     #[tokio::test]
