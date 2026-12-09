@@ -349,6 +349,19 @@ def test_sglang_config_dp_attention_disabled(monkeypatch):
     assert cfg.plugin_config.sglang_enable_dp_attention is False
 
 
+@pytest.mark.parametrize("flag", [True, False])
+def test_sglang_config_passes_ple_offload_embedding_through(monkeypatch, flag):
+    """--ple-offload-embedding reaches plugin_config unchanged."""
+    cfg = _run_sglang_config_test(monkeypatch, {"ple_offload_embedding": flag})
+    assert cfg.plugin_config.sglang_ple_offload_embedding is flag
+
+
+def test_sglang_config_ple_offload_embedding_unknown_to_server_args(monkeypatch):
+    """A SGLang without the flag leaves it unset, which keeps the table in HBM."""
+    cfg = _run_sglang_config_test(monkeypatch)
+    assert cfg.plugin_config.sglang_ple_offload_embedding is None
+
+
 def test_sglang_config_derives_data_parallel_rank(monkeypatch):
     """dp_size > 1 should derive ATOM's data_parallel_rank from TP-local rank."""
     cfg = _run_sglang_config_test(
