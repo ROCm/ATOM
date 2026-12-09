@@ -70,6 +70,7 @@ from atom.mono.device.ops import (
 from atom.mono.dsa_indexer.score_fp4 import (
     DEPTH,
     FLT_MAX,
+    M32_SPLIT,
     M_TILES,
     NEG,
     PAGE,
@@ -80,10 +81,16 @@ from atom.mono.dsa_indexer.score_fp4 import (
     REINDEX_TASK_CHUNKS,
     ROW_WAVES,
     ROW_WORDS,
+    _epi32,
+    _keys_kc3,
+    _kvs_kc3,
     _lds_barrier,
+    _mf32,
+    _rows32,
     _swap_add,
     _vop,
 )
+from atom.mono.dsa_indexer.score_fp4 import _block_maxima as _block_maxima32
 from atom.mono.plan.arith import sel
 from atom.mono.plan.execution import BLOCKS, THREADS, WAVES
 from atom.mono.plan.trace import enter_stage
@@ -264,6 +271,8 @@ def _page(c, trow, st):
     """This lane's page of step st: block ``_page_block``'s, off table row
     ``trow``, whose entries name 2 ** ishift pages each (a request's PAGE
     table; a REINDEX token's candidates, ishift 0)."""
+    if const_expr(_m32(c)):
+        return _page32(c, trow, st)
     a, l = _stage_args(c), _lane_lg(c["tid"])[0]
     shift = a["ishift"]
     blk = fx.min(
@@ -280,6 +289,8 @@ def _keys(c, page, nt, tiles=None):
     one wave) -- not a REINDEX row's candidate pages, its request's other
     rows' too. ``page``: this lane's (``_page``); ``tiles``: its tiles'
     pages if swizzled ahead (``_tile_pages``)."""
+    if const_expr(_m32(c)):
+        return _keys32(c, page, nt)
     a = _stage_args(c)
     l, g = _lane_lg(c["tid"])
     if const_expr(c["index_mfma"]):
@@ -621,6 +632,118 @@ def _block_maxima(c, lead, rows, totals, key, st):
             )  # fmt: skip
 
 
+# ---- the walk on 32x32x64 MFMAs, the standalone indexer's
+# (``dsa_indexer.score_fp4``: its rows, key loads, MFMAs, epilogue and block
+# maxima): a row's step is 2 n-tiles of 32 keys x 2 k-tiles of 64 dims, all 32
+# heads in one MFMA, key L of a step in lane L after the n-tiles' sum. Here
+# its pages, its logits' stores and the walk's loop (``key_walk.walk``'s).
+
+
+def _m32(c):
+    """The FP4 scorer on 32x32x64 MFMAs: on the FP4_MFMA plane without the
+    prefilter (its block keys read the 16x16 walk's lanes)."""
+    return c["index_mfma"] and not c["index_prefilter"]
+
+
+def _page32(c, trow, st):
+    """``_page`` with lane b (b < 8) holding block b of step st (the
+    standalone keys' ``lane_gather``)."""
+    a = _stage_args(c)
+    shift = a["ishift"]
+    blk = fx.min(st * (ip.STEP // PAGE) + (c["tid"] & 7), (a["itab_len"] << shift) - 1)
+    entry = ld_i32(a["itab"], trow * a["itab_stride"] + (blk >> shift))
+    return (entry << shift) | (blk & ((fx.Int32(1) << shift) - 1))
+
+
+def _keys32(c, pv, nt):
+    """A step's keys as 32x32x64 B operands and their scale dword
+    (``_keys_kc3``, ``_kvs_kc3``)."""
+    got = _keys_kc3(c, pv, nt)
+    return got[:4], _kvs_kc3(got[4:6], got[6])
+
+
+@traced
+def _step32(c, lead, logits, rows, kv, kvs, st, after_mfmas):
+    """Step st of every row on 32x32x64 MFMAs: items (row, n-tile) row-major,
+    item k's two MFMAs around item k - 1's epilogue; a row done, its n-tiles'
+    sums meet in one permlane32 swap (key L in lane L) and are stored."""
+    a, lane = _stage_args(c), c["lane"]
+    zero = fx.Vector.filled(16, 0.0, fx.Float32)
+    n_items = 2 * len(rows)
+    key = st * ip.STEP + lane
+    totals = [None] * len(rows)
+    parts = [[None, None] for _ in range(len(rows))]
+    rocdl.s_setprio(1)
+    prev = _mf32(rows, 0, 1, kv, kvs, _mf32(rows, 0, 0, kv, kvs, zero))
+    rocdl.s_setprio(0)
+    rocdl.sched_barrier(0)
+    after_mfmas()
+    rocdl.sched_barrier(0)
+    for it in range_constexpr(1, n_items + 1):
+        last = it == n_items
+        rocdl.sched_barrier(0)
+        if const_expr(not last):
+            first = _mf32(rows, it, 0, kv, kvs, zero)
+        rocdl.sched_barrier(0)
+        pr, pj = (it - 1) // 2, (it - 1) % 2
+        p = _epi32(rows, pr, prev, None, 0, M32_SPLIT)
+        rocdl.sched_barrier(0)
+        cur = None
+        if const_expr(not last):
+            cur = _mf32(rows, it, 1, kv, kvs, first)
+        rocdl.sched_barrier(0)
+        parts[pr][pj] = _epi32(rows, pr, prev, p, M32_SPLIT, 16)
+        if const_expr(pj == 1):
+            totals[pr] = _swap_add(32, parts[pr][0], parts[pr][1])
+            _put_logits(c, logits, pr, key, totals[pr])
+        prev = cur
+    if a["iprod"] != 0:
+        _block_maxima32(c, lead, rows, totals, key, st)
+
+
+M32_BUFFER = 5  # a step's carried words: 4 key vectors, their scale dword
+
+
+@traced
+def _walk32(c, lead, span, trow, count, step_of, init, rows_n):
+    """``_walk`` on 32x32x64 MFMAs (``key_walk.walk``'s loop, DEPTH steps of
+    keys in flight, ``_keys32`` buffers)."""
+    rows = _rows32(c, rows_n, bounds_at=BOUNDS_AT)
+    logits = _logit_windows(c, lead, span, rows)
+    depth, buffer = DEPTH, M32_BUFFER
+    # (names bound out here must not be rebound in the loop body, or the
+    # rewriter carries them as loop state)
+    trips = count // depth
+    for j, state in range(0, fx.Int64(trips), 1, init=init):
+        k0 = fx.Int32(j) * depth
+        pages_in = [state[depth * buffer + i] for i in range(depth)]
+        bufs, pages = [], []
+        for i in range_constexpr(depth):
+            k = k0 + i
+
+            def refill(i=i, k=k, pages_in=pages_in, bufs=bufs, pages=pages):
+                page = (k + depth < count).select(pages_in[i], fx.Int32(0))
+                kv, kvs = _keys32(c, page, rows_n > 1)
+                bufs.append(kv + [kvs])
+                pages.append(_page32(c, trow, step_of(k + 2 * depth)))
+
+            mine = [state[i * buffer + e] for e in range(buffer)]
+            _step32(c, lead, logits, rows, mine[:4], mine[4], step_of(k), refill)
+        out = []
+        for b in bufs:
+            out += b
+        carried = yield out + pages
+
+    tail = count - trips * depth
+    for i in range_constexpr(depth - 1):
+        if fx.Int32(i) < tail:
+            mine = [carried[i * buffer + e] for e in range(buffer)]
+            _step32(
+                c, lead, logits, rows, mine[:4], mine[4], step_of(trips * depth + i),
+                lambda: None,
+            )  # fmt: skip
+
+
 @traced
 def _walk(c, lead, span, trow, count, step_of, init, rows_n, keys):
     """This wave's ``count`` steps ``step_of(k)`` of the piece's first
@@ -628,6 +751,9 @@ def _walk(c, lead, span, trow, count, step_of, init, rows_n, keys):
     flight: DEPTH buffers, each refilled with the keys DEPTH steps on right
     after its step's MFMAs; pages a trip further ahead. ``keys``:
     ``stage_iscore4``'s."""
+    if const_expr(_m32(c)):
+        _walk32(c, lead, span, trow, count, step_of, init, rows_n)
+        return
     rows = _rows(c, rows_n)
     logits = _logit_windows(c, lead, span, rows)
     blocks = None if keys is None else _block_mode(c, rows, keys)

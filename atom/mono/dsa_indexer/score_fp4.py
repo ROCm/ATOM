@@ -499,11 +499,13 @@ def _kvs_kc3(words, halves):
     return kvs
 
 
-def _rows32(c, rows):
+def _rows32(c, rows, bounds_at=BOUNDS_AT):
     """``_rows`` for 32x32 MFMAs, lane (g, i): k-tile kt's query operand (head
     i, D block kt x 2 + g), its scale dword (byte kt), and the row's weight
     register -- lane 16 k + s holds half the weight of head (s // 4) x 8 +
-    (k // 2) x 4 + s % 4, the C row of slot s of its lane group (OPUS's)."""
+    (k // 2) x 4 + s % 4, the C row of slot s of its lane group (OPUS's).
+    ``bounds_at``: the rows' bounds' LDS word (a fused indexer's pieces are
+    of its own WALK_ROWS)."""
     lane, lds = c["lane"], c["sel_lds"]["keys"]
     i, g = lane % 32, lane // 32
     s = lane % 16
@@ -512,7 +514,7 @@ def _rows32(c, rows):
     out = []
     for r in range_constexpr(rows):
         row = lds + r * ROW_WORDS
-        bound = fx.Int32(fx.ptr_load(lds + (BOUNDS_AT + r)))
+        bound = fx.Int32(fx.ptr_load(lds + (bounds_at + r)))
         q = [
             fx.Vector(fx.ptr_load(row + (i * 16 + (kt * 2 + g) * 4), result_type=v4))
             for kt in range(2)
