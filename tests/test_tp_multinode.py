@@ -343,6 +343,7 @@ def engine_store():
 
 def _remote_ranks(config, monkeypatch, ps1="1"):
     monkeypatch.setenv("AITER_MLA_DECODE_PS1_FLYDSL", ps1)
+    monkeypatch.delenv("ATOM_PD_PRODUCER_DEFER_OUTPUT", raising=False)
     return tp_multinode.RemoteRanks(
         config,
         {"proc_num": 8, "local_proc_num": 4, "args": (None,), "handle": None},
@@ -350,15 +351,16 @@ def _remote_ranks(config, monkeypatch, ps1="1"):
 
 
 @pytest.mark.parametrize(
-    "start, ps1, claimed, error",
+    "start, ps1, defer, claimed, error",
     [
-        (4, "0", False, "AITER_MLA_DECODE_PS1_FLYDSL must match"),
-        (2, "1", False, "not remote ranks"),
-        (4, "1", True, "TP rank 4 already runs on another node"),
+        (4, "0", None, False, "AITER_MLA_DECODE_PS1_FLYDSL must match"),
+        (4, "1", "0", False, "ATOM_PD_PRODUCER_DEFER_OUTPUT must match"),
+        (2, "1", None, False, "not remote ranks"),
+        (4, "1", None, True, "TP rank 4 already runs on another node"),
     ],
 )
 def test_a_worker_node_refuses_a_slice_or_env_the_engine_does_not_expect(
-    monkeypatch, engine_store, start, ps1, claimed, error
+    monkeypatch, engine_store, start, ps1, defer, claimed, error
 ):
     from aiter_stub import stubbed_aiter
 
@@ -370,6 +372,8 @@ def test_a_worker_node_refuses_a_slice_or_env_the_engine_does_not_expect(
         claims = tp_multinode._store("127.0.0.1", pc.data_parallel_base_port, 5)
         claims.add(tp_multinode._engine_key(remote.engine_id, "rank/4"), 1)
     monkeypatch.setenv("AITER_MLA_DECODE_PS1_FLYDSL", ps1)
+    if defer is not None:
+        monkeypatch.setenv("ATOM_PD_PRODUCER_DEFER_OUTPUT", defer)
     monkeypatch.setattr(atom.config, "get_hf_config", lambda *a, **k: None)
     args = EngineArgs(
         tensor_parallel_size=8,

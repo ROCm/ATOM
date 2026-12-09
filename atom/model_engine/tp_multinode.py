@@ -29,7 +29,7 @@ logger = logging.getLogger("atom")
 
 BOOTSTRAP_KEY = "atom/tp_multinode/bootstrap"
 # Env vars that change what a rank computes, so every node must set them alike.
-MATCHED_ENV = ("AITER_MLA_DECODE_PS1_FLYDSL",)
+MATCHED_ENV = ("AITER_MLA_DECODE_PS1_FLYDSL", "ATOM_PD_PRODUCER_DEFER_OUTPUT")
 _READY = b"READY"
 # What an XPUB socket in verbose mode receives when a subscriber joins.
 _SUBSCRIBED = b"\x01"
