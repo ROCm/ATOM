@@ -15,19 +15,19 @@ def head_module():
 
 
 @pytest.mark.parametrize(
-    "sharded,dp,local_dp,rank,mode,arch,captured",
+    "sharded,dp,local_dp,rank,mode,captured",
     [
-        (False, 8, 4, 4, "allgather", "gfx1250", True),
-        (True, 2, 2, 0, "all2all", "gfx950", True),
-        (True, 2, 2, 1, "all2all", "gfx950", True),
-        (True, 2, 1, 1, "all2all", "gfx950", False),
-        (True, 8, 8, 0, "all2all", "gfx950", False),
-        (True, 2, 2, 0, "allgather", "gfx950", False),
-        (True, 2, 2, 0, "all2all", "gfx1250", False),
+        (False, 8, 4, 4, "allgather", True),
+        (True, 2, 2, 0, "all2all", True),
+        (True, 2, 2, 1, "all2all", True),
+        (True, 4, 4, 3, "allgather", True),
+        (True, 8, 8, 0, "all2all", True),
+        (True, 2, 1, 1, "all2all", False),
+        (True, 16, 4, 0, "allgather", False),
     ],
 )
 def test_draft_head_graph_admission(
-    monkeypatch, sharded, dp, local_dp, rank, mode, arch, captured
+    monkeypatch, sharded, dp, local_dp, rank, mode, captured
 ):
     with atom_without_aiter() as load:
         proposer_module = load("atom.spec_decode.dspark_proposer")
@@ -43,7 +43,6 @@ def test_draft_head_graph_admission(
         proposer.runner = SimpleNamespace(lm_head_shards_dp_weights=sharded)
         proposer.model = SimpleNamespace(supports_block_graph=True)
         monkeypatch.setenv("ATOM_DP_LM_HEAD_MODE", mode)
-        monkeypatch.setattr(proposer_module, "get_gfx_runtime", lambda: arch)
         assert (
             proposer._declare_block(proposer._block_head).capture_epilogue is captured
         )

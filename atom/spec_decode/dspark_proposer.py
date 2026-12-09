@@ -3,7 +3,6 @@ import logging
 import torch
 import triton
 import triton.language as tl
-from aiter.jit.utils.chip_info import get_gfx_runtime
 from torch import nn
 from torch.profiler import record_function
 
@@ -198,13 +197,10 @@ class DSparkProposer(Drafter):
         capture_epilogue = not getattr(self.runner, "lm_head_shards_dp_weights", False)
         if not capture_epilogue:
             parallel = self.config.parallel_config
-            # Use the same decision on every rank, including idle ranks.
-            # The engine config's rank is per worker; its local size describes
-            # the node's slice of the global group.
+            # Keep cross-node head collectives outside the draft graph.
+            # Local and global sizes agree on every rank of a single-node group.
             capture_epilogue = (
-                parallel.data_parallel_size == parallel.data_parallel_size_local == 2
-                and envs.ATOM_DP_LM_HEAD_MODE == "all2all"
-                and get_gfx_runtime() == "gfx950"
+                parallel.data_parallel_size == parallel.data_parallel_size_local
             )
         return DraftGraph(
             forward=self._block_backbone,
