@@ -25,8 +25,7 @@ from atom.mono.runtime.compile import compile_kernels
 BLOCKS = [(b, -1) for b in range(1, 9)] + [(b, b) for b in range(1, 8)]
 
 
-def _scratch(rows, w8, nblocks, write_idx, pool, tmp_path, monkeypatch):
-    state16, replay_cap = pool
+def _scratch(rows, w8, nblocks, write_idx, state16, replay_cap, tmp_path, monkeypatch):
     monkeypatch.setenv("ARCH", "gfx950")
     monkeypatch.setenv("FLYDSL_RUNTIME_CACHE_DIR", str(tmp_path))
     qlen = 5  # K4
@@ -50,25 +49,31 @@ def _scratch(rows, w8, nblocks, write_idx, pool, tmp_path, monkeypatch):
     return r["scratch"], r["vgpr_spill"]
 
 
-# (fp16 state pool, ReplaySSM cap): the served config, and the default one
-POOLS = [(True, 24), (False, 0)]
+# the recurrent-state pool (fp16 or not) and ReplaySSM (off, or the served cap)
+# are independent deployment settings
+POOL = pytest.mark.parametrize("state16", [False, True])
+REPLAY = pytest.mark.parametrize("replay_cap", [0, 24])
 
 
-@pytest.mark.parametrize("pool", POOLS)
+@REPLAY
+@POOL
 @pytest.mark.parametrize("blocks", [(8, -1), (7, 7)])
 @pytest.mark.parametrize("w8", [False, True])
 @pytest.mark.parametrize("rows", range(5, 61, 5))
 def test_k4_widths_compile_without_scratch(
-    rows, w8, blocks, pool, tmp_path, monkeypatch
+    rows, w8, blocks, state16, replay_cap, tmp_path, monkeypatch
 ):
-    assert _scratch(rows, w8, *blocks, pool, tmp_path, monkeypatch) == (0, 0)
+    scratch = _scratch(rows, w8, *blocks, state16, replay_cap, tmp_path, monkeypatch)
+    assert scratch == (0, 0)
 
 
-@pytest.mark.parametrize("pool", POOLS)
+@REPLAY
+@POOL
 @pytest.mark.parametrize("blocks", BLOCKS)
 @pytest.mark.parametrize("rows", sorted({r for r, _, _ in LEAN_STAGING}))
 def test_lean_shapes_compile_without_scratch_at_every_block_count(
-    rows, blocks, pool, tmp_path, monkeypatch
+    rows, blocks, state16, replay_cap, tmp_path, monkeypatch
 ):
     assert (rows, 5, False) in LEAN_STAGING
-    assert _scratch(rows, False, *blocks, pool, tmp_path, monkeypatch) == (0, 0)
+    scratch = _scratch(rows, False, *blocks, state16, replay_cap, tmp_path, monkeypatch)
+    assert scratch == (0, 0)
