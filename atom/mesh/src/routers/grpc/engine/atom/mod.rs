@@ -177,8 +177,20 @@ pub struct AtomClient {
     client: AtomEngineClient<Channel>,
 }
 
+/// A stream's HTTP/2 receive window: the Session carries every request of an instance
+/// on one stream, in messages of any size.
+const STREAM_WINDOW: u32 = 16 * 1024 * 1024;
+/// A connection's. h2 ends a connection (GOAWAY too_many_data_frames) once the DATA
+/// frames smaller than 256 bytes that it holds unread, which a token chunk is, would
+/// cost more than half this window at 256 bytes each: a million such frames here, all
+/// streams together. An adaptive window is not used: it starts both windows at 65,535
+/// bytes whatever is set, which leaves room for some 128 unread chunks on the whole
+/// connection.
+const CONNECTION_WINDOW: u32 = 512 * 1024 * 1024;
+
 impl AtomClient {
-    /// Connects as the SGLang and vLLM clients do; `grpc://` is read as `http://`.
+    /// Connects with keepalive and fixed flow-control windows; `grpc://` is read as
+    /// `http://`.
     pub async fn connect(url: &str) -> Result<Self, Box<dyn std::error::Error + Send + Sync>> {
         let endpoint = match url.strip_prefix("grpc://") {
             Some(addr) => format!("http://{addr}"),
@@ -190,9 +202,8 @@ impl AtomClient {
             .keep_alive_while_idle(true)
             .tcp_keepalive(Some(Duration::from_secs(60)))
             .tcp_nodelay(true)
-            .http2_adaptive_window(true)
-            .initial_stream_window_size(Some(16 * 1024 * 1024))
-            .initial_connection_window_size(Some(32 * 1024 * 1024))
+            .initial_stream_window_size(Some(STREAM_WINDOW))
+            .initial_connection_window_size(Some(CONNECTION_WINDOW))
             .connect()
             .await?;
         // ATOM's server sends messages of any size (grpc's default send limit).
