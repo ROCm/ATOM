@@ -6,12 +6,14 @@
 # Per tray (local if it is this host, else ssh): boot time, amdgpu loads this boot (journalctl -k, one load = the
 # per-GPU "initializing kernel modesetting" lines within 60 s of each other), module parameters, UALink vPOD.
 # FAIL if a tray has no load or more than one load this boot, if the boot times spread over BOOT_SPREAD_S or the
-# load times over LOAD_SPREAD_S (defaults are placeholders until the batch window is agreed), if the vPODs differ, or
-# if the trays differ in driver mode (mtype_local/noretry/gpu_recovery/halt_if_hws_hang) or in the GPU voltage offset
-# of this boot's perf-setup report (/opt/amd-apps/perf_*report*.log newer than the boot; "none" = no report).
+# load times over LOAD_SPREAD_S (60 min: on 12-02 e15-06+07 ran with loads 31 min apart, on 12-04 e15-07+09 both died
+# with loads 1,011 min apart; the boot limit is still a placeholder), if the vPODs differ, or
+# if the trays differ in driver mode (mtype_local/noretry/gpu_recovery/halt_if_hws_hang). NOTE if they differ in the
+# GPU voltage offset of this boot's perf-setup report (/opt/amd-apps/perf_*report*.log newer than the boot; "native"
+# = SKIPPED or no report): compare only runs at one voltage.
 set -uo pipefail
 BOOT_SPREAD_S=${BOOT_SPREAD_S:-1800}
-LOAD_SPREAD_S=${LOAD_SPREAD_S:-300}
+LOAD_SPREAD_S=${LOAD_SPREAD_S:-3600}
 probe='b=$(date -d "$(uptime -s)" +%s)
 if sudo -n journalctl -k -b -n 1 > /dev/null 2>&1; then
   l=$(sudo -n journalctl -k -b -o short-unix --no-pager 2> /dev/null | grep "amdgpu .*initializing kernel modesetting" | cut -d" " -f1 | cut -d. -f1 |
@@ -22,7 +24,8 @@ fi
 v=$(cat /sys/bus/pci/devices/*/ualink/vpod_id 2> /dev/null | sort -u | paste -sd/)
 m=$(for x in mtype_local noretry gpu_recovery halt_if_hws_hang; do cat /sys/module/amdgpu/parameters/$x 2> /dev/null || echo -; done | paste -sd/)
 o=$(for r in $(ls -tr /opt/amd-apps/perf_*report*.log 2> /dev/null); do [ "$(stat -c %Y "$r")" -gt "$b" ] && sed -n "s/^ *Voltage offset: *\([^ ]*\).*/\1/p" "$r"; done | tail -1)
-echo "BB $(hostname -s) $b ${l:-none} $m ${v:-none} ${o:-none}"'
+case "$o" in "" | SKIPPED) o=native ;; esac
+echo "BB $(hostname -s) $b ${l:-none} $m ${v:-none} $o"'
 rows=""
 for t in "$@"; do
   if [ "$t" = "$(hostname)" ] || [ "$t" = "$(hostname -s)" ]; then r=$(bash -c "$probe")
@@ -52,7 +55,9 @@ if [ "$sl" -le "$LOAD_SPREAD_S" ]; then echo "  OK   amdgpu loads within $((sl /
 if [ "$vp" = 1 ]; then echo "  OK   one UALink vPOD"; else echo "  FAIL $vp different UALink vPODs"; bad=1; fi
 for c in 5:"driver mode" 7:"voltage offset"; do
   k=$(awk -v c="${c%%:*}" 'NF && $3 != "-" {print $c}' <<< "$rows" | sort -u)
-  if [ "$(wc -l <<< "$k")" = 1 ]; then echo "  OK   one ${c#*:} ($k)"; else echo "  FAIL ${c#*:} differs: $(paste -sd' ' <<< "$k")"; bad=1; fi
+  if [ "$(wc -l <<< "$k")" = 1 ]; then echo "  OK   one ${c#*:} ($k)"
+  elif [ "${c%%:*}" = 7 ]; then echo "  NOTE voltage offset differs: $(paste -sd' ' <<< "$k"): compare only runs at one voltage"
+  else echo "  FAIL ${c#*:} differs: $(paste -sd' ' <<< "$k")"; bad=1; fi
 done
 [ $bad = 0 ] && echo "BOOT BATCH PASS" || echo "BOOT BATCH FAIL"
 exit $bad
