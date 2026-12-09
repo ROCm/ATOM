@@ -8,9 +8,12 @@ from __future__ import annotations
 from collections.abc import Sequence
 from dataclasses import dataclass
 
+import numpy as np
 import torch
 import triton
 import triton.language as tl
+
+from atom.utils import upload_numpy
 
 _BLOCK_BYTES = 1024
 # 1024 bytes over two wavefronts is 8 bytes per lane. The tile used to be
@@ -400,10 +403,15 @@ def prepare_chunk_major_groups(
         ), (job_span, pos_span, num_tiles) in zip(group_slices, tile_spans)
     ]
 
-    metadata = torch.tensor(values, dtype=torch.int64).to(
-        device=device, non_blocking=False
-    )
-    tile_table = tile_table.to(device=device, non_blocking=False)
+    # Both uploads only enqueue, on the current stream. A pageable
+    # ``.to(device, non_blocking=False)`` returns once the stream has run
+    # everything queued before it, so a copy thread working on the forward's
+    # stream waited for the whole forward step in flight, once per window.
+    # The kernels must therefore launch on the stream that prepared them:
+    # ``DenseKVByteCodec.prepare_block_id_groups`` prepares under an explicit
+    # stream and ``_validate_prepared_owner`` rejects a launch on any other.
+    metadata = upload_numpy(np.asarray(values, dtype=np.int64), device)
+    tile_table = upload_numpy(tile_table.numpy(), device)
     return PreparedChunkMajorGroups(
         device=device,
         metadata=metadata,
@@ -492,6 +500,10 @@ def _prepared_launch_meta(
     group_index: int,
     device_buf: torch.Tensor,
 ) -> tuple[torch.Tensor, ...] | None:
+    # The uploads behind ``prepared`` were enqueued on its preparation stream,
+    # so the launch must run on that stream. The stream is not recorded here:
+    # ``DenseKVByteCodec._validate_prepared_owner`` holds it and rejects any
+    # other stream before this function is reached.
     if not isinstance(prepared, PreparedChunkMajorGroups):
         raise TypeError("invalid prepared chunk-major metadata")
     if not device_buf.is_cuda:
