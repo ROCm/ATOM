@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: MIT
+// Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+// Copyright (c) 2026 ATOM Project Contributors
 //! Where the policies read the tiers a worker's engine takes a prompt's KV from, with
 //! `--kv-events`: the KV event index, for its device cache and its share group, and the
 //! stores the workers read, which a policy asks itself for what its engine will load.

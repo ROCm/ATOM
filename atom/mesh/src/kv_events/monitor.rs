@@ -134,11 +134,11 @@ impl Drop for Member {
 struct Subscription {
     status: Arc<Mutex<SourceStatus>>,
     partition: Arc<Partition>,
-    /// The rank's lane, when its partition had one left. The task holds it too, and the
-    /// lane is freed once both let go of it.
     /// The rank's place in the share group of its device pool, if it is in one. Dropped
     /// before the holder, so that the group lets go of the lane before it is free.
     member: Option<Member>,
+    /// The rank's lane, when its partition had one left. The task holds it too, and the
+    /// lane is freed once both let go of it.
     holder: Option<Arc<Holder>>,
     task: JoinHandle<()>,
 }
@@ -256,9 +256,8 @@ impl KvEventMonitor {
         let shares_all = !source.shares_part();
         let holder = partition.hold(status.clone());
         let member = source.share_group().map(|share| {
-            let store = (source.backed())
-                .then(|| self.store(model_id, source.block_size, &share))
-                .flatten();
+            let store = (source.store_group())
+                .and_then(|server| self.store(model_id, source.block_size, &server));
             let key = (model_id.to_string(), pool, source.block_size);
             let group = self.groups.entry((key, share)).or_default().clone();
             let lane = (holder.as_ref().filter(|_| shares_all)).map_or(0, |h| h.lane().1.bit());
@@ -315,11 +314,11 @@ impl KvEventMonitor {
         self.subscriptions.remove(worker);
     }
 
-    /// The store under the pools of share group `share` of a model's ranks, with the
-    /// other groups' on the index of the model and block size; None, warned of, once all
-    /// its 64 lanes are taken.
-    fn store(&self, model_id: &str, block_size: u32, share: &str) -> Option<Arc<Backing>> {
-        let key = (model_id.to_string(), block_size, share.to_string());
+    /// The store under the pools of a share group of a model's ranks on one UMBP server,
+    /// `group` (`KvEventSource::store_group`), with the other groups' on the index of the
+    /// model and block size; None, warned of, once all its 64 lanes are taken.
+    fn store(&self, model_id: &str, block_size: u32, group: &str) -> Option<Arc<Backing>> {
+        let key = (model_id.to_string(), block_size, group.to_string());
         // Under the entry's lock, so that ranks attached at once make one store.
         let mut entry = self.stores.entry(key).or_default();
         if let Some(store) = entry.upgrade() {
@@ -334,7 +333,7 @@ impl KvEventMonitor {
             Some(store) => *entry = Arc::downgrade(store),
             None => warn!(
                 model_id,
-                share, "Not counting the store under a share group's pools: 64 are counted"
+                group, "Not counting the store under a share group's pools: 64 are counted"
             ),
         }
         store
@@ -1256,6 +1255,7 @@ mod tests {
                 backend: "umbp_pool".into(),
                 address: address.into(),
                 group: "atom-5f0e3c9a2b7d41e6".into(),
+                transport: "ipc".into(),
                 share_ratio: 1.0,
                 fetch: true,
                 store: String::new(),
@@ -1343,6 +1343,7 @@ mod tests {
                 backend: "umbp_pool".into(),
                 address: "unix:///a".into(),
                 group: "atom-5f0e3c9a2b7d41e6".into(),
+                transport: "ipc".into(),
                 share_ratio,
                 fetch,
                 store: String::new(),
@@ -1426,6 +1427,7 @@ mod tests {
                 backend: "umbp_pool".into(),
                 address: format!("unix:///{}", if store.is_empty() { "b" } else { "a" }),
                 group: "atom-5f0e3c9a2b7d41e6".into(),
+                transport: "ipc".into(),
                 share_ratio,
                 fetch,
                 store: store.into(),

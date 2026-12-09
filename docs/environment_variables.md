@@ -639,11 +639,13 @@ digest of the first chunk of tokens `0..chunk_tokens`, by which a router checks
 that it computes the same keys. A server whose ranks keep their blocks in a
 shared UMBP L1 pool (`umbp_pool`) also reports `kv_pool`, the same for every
 rank: `backend`, the UMBP server's `address`, the share `group` as the pools
-derive it when the setting is empty, `share_ratio` and `fetch`, and `store`
-when the connector's `store` setting names the backing store the UMBP server
-keeps under its pools (`dram`, for a server run with `UMBP_L1_DRAM_STORE=1`).
-Ranks on one
-node that report one `address` and `group` are a share group. A rank with
+derive it (the setting itself with `ipc` when it is set), the `transport`,
+`share_ratio` and `fetch`, and `store` when the connector's `store` setting
+names the backing store the UMBP server keeps under its pools (`dram`, for a
+server run with `UMBP_L1_DRAM_STORE=1`). With `transport` `ipc`, ranks on one
+node that report one `address` and `group` are a share group. With `fabric`,
+a share group spans the trays whose L1 services peer: its ranks report one
+`group`, and each tray its own `address`. A rank with
 `fetch` on copies the prefix it misses from the other pools of its group
 before it computes it. A rank with `fetch` off copies nothing in, but its pool
 still publishes its blocks, and the other ranks of its group copy from it. A
@@ -665,12 +667,15 @@ counted to keep what the pools evict, so the server must write it there: at
 publish (`UMBP_L1_DRAM_WRITE=publish`) or at eviction
 (`UMBP_L1_DRAM_WRITE_AT_EVICTION`, on by default). Between a store's own
 eviction of a block and the first probe that misses it, the router counts the
-block as held.
+block as held. A store is its server's: under a `fabric` group, each tray's
+store is counted for the ranks of that tray alone.
 The report carries no identity of the UMBP server itself, so a router takes one
 server a node and `address`: engines on one node that reach different servers
 at the same `address` (separate containers on the host network, each with its
 own server at the same socket path) must set different `group`s, or the router
-reads them as one share group.
+reads them as one share group. With `fabric` it takes the ranks that report one
+`group` as one share group, on whichever trays: fabrics that do not peer must
+use different `group`s.
 
 | Variable | Type | Default | Description |
 |----------|------|---------|-------------|

@@ -1135,6 +1135,7 @@ def test_kv_event_sources_reports_the_pool_as_its_connector_shares_it(monkeypatc
             "backend": "umbp_pool",
             "address": address,
             "group": share_group_for(config, settings),
+            "transport": "ipc",
             "share_ratio": 0.5,
             "fetch": True,
         }

@@ -28,9 +28,10 @@ pub struct KvEventSource {
 }
 
 /// The device pool of a rank whose engine shares it, as ATOM reports its `umbp_pool`
-/// connector: the ranks whose pools are in one group of one UMBP server copy the prefix
-/// they miss from each other's pools, then from the store the server keeps under them, if
-/// any, before they compute it.
+/// connector: the ranks whose pools are in one group copy the prefix they miss from each
+/// other's pools, then from the store their UMBP server keeps under them, if any, before
+/// they compute it. With the `ipc` transport a group is of one UMBP server; with `fabric`
+/// it spans the trays whose servers peer.
 #[derive(Debug, Clone, Default, PartialEq, Deserialize, Serialize)]
 pub struct KvPoolReport {
     pub backend: String,
@@ -39,6 +40,10 @@ pub struct KvPoolReport {
     pub address: String,
     #[serde(default)]
     pub group: String,
+    /// How the pools of the group reach each other: `ipc` on one node, or `fabric` across
+    /// trays, each with its own `address`.
+    #[serde(default = "ipc")]
+    pub transport: String,
     /// The share of the rank's blocks in the shared pool; the rest stay private.
     #[serde(default = "whole")]
     pub share_ratio: f64,
@@ -51,6 +56,10 @@ pub struct KvPoolReport {
     pub store: String,
 }
 
+fn ipc() -> String {
+    "ipc".into()
+}
+
 fn whole() -> f64 {
     1.0
 }
@@ -60,17 +69,38 @@ fn always() -> bool {
 }
 
 impl KvEventSource {
-    /// The share group of the rank: its node, UMBP server and group. A rank that does not
-    /// copy in what its group shares (`fetch` off) is in one too: its pool still publishes
-    /// its blocks, and the other ranks of the group copy from it.
+    /// The share group of the rank: its node, UMBP server and group, or with the `fabric`
+    /// transport its group alone, which spans the trays whose servers peer. A rank that
+    /// does not copy in what its group shares (`fetch` off) is in one too: its pool still
+    /// publishes its blocks, and the other ranks of the group copy from it.
     pub(crate) fn share_group(&self) -> Option<String> {
-        let pool = self.kv_pool.as_ref()?;
-        let shares = pool.backend == "umbp_pool" && !pool.group.is_empty();
+        let pool = self.shared_pool()?;
+        if pool.transport == "fabric" {
+            return Some(format!("fabric|{}", pool.group));
+        }
+        Some(self.server_group(pool))
+    }
+
+    /// The store under the pools of the rank's share group, if its UMBP server keeps one:
+    /// by the rank's node, server and group, also where the group spans trays (`fabric`),
+    /// as each tray's server keeps its own store.
+    pub(crate) fn store_group(&self) -> Option<String> {
+        let pool = self.shared_pool().filter(|pool| pool.store == "dram")?;
+        Some(self.server_group(pool))
+    }
+
+    /// The rank's pool, if it is in a share group.
+    fn shared_pool(&self) -> Option<&KvPoolReport> {
+        (self.kv_pool.as_ref()).filter(|pool| pool.backend == "umbp_pool" && !pool.group.is_empty())
+    }
+
+    /// The group of `pool` on the rank's node and UMBP server.
+    fn server_group(&self, pool: &KvPoolReport) -> String {
         // A rank publishes on its own node, an IPC endpoint on the router's.
         let node = (self.endpoint.strip_prefix("tcp://"))
             .and_then(|bound| bound.rsplit_once(':'))
             .map_or("", |(host, _)| host);
-        shares.then(|| format!("{node}|{}|{}", pool.address, pool.group))
+        format!("{node}|{}|{}", pool.address, pool.group)
     }
 
     /// Whether the rank keeps some of its blocks private. Its events do not say which of
@@ -82,12 +112,6 @@ impl KvEventSource {
     /// Whether the rank copies in what the other pools of its share group hold.
     pub(crate) fn fetches(&self) -> bool {
         (self.kv_pool.as_ref()).is_some_and(|pool| pool.fetch)
-    }
-
-    /// Whether the rank's UMBP server keeps what the pools of its share group held in a
-    /// store under them, which the ranks of the group load from.
-    pub(crate) fn backed(&self) -> bool {
-        (self.kv_pool.as_ref()).is_some_and(|pool| pool.store == "dram")
     }
 
     /// The source as a router reaches it for the worker at `worker_url`.
@@ -246,6 +270,7 @@ mod tests {
         };
         let group =
             |endpoint: &str, worker: &str, pool| source(endpoint, worker, pool).share_group();
+        let group_of = |worker: &str, pool| group("tcp://*:5557", worker, pool);
         let pool = json!({"backend": "umbp_pool", "address": "unix:///tmp/umbp-l1/server.sock",
             "group": "atom-5f0e3c9a2b7d41e6"});
         let here = group("tcp://*:5557", "http://10.1.2.3:8000", pool.clone());
@@ -273,6 +298,43 @@ mod tests {
         for (field, value) in [("backend", json!("lmcache")), ("group", json!(""))] {
             assert_eq!(altered(field, value), None, "{field}");
         }
+        // A FABRIC group spans the trays whose servers peer: one group on whichever node
+        // and at whichever address, and another than an `ipc` pool's of the same name.
+        let tray = |worker: &str, address: &str, group: &str| {
+            let pool = json!({"backend": "umbp_pool", "address": address, "group": group,
+                "transport": "fabric"});
+            group_of(worker, pool)
+        };
+        let group_a = tray("http://10.0.0.10:8000", "10.0.0.10:29620", "v41:atom-5f0e");
+        assert_eq!(group_a.as_deref(), Some("fabric|v41:atom-5f0e"));
+        let group_b = tray("http://10.0.0.11:8000", "10.0.0.11:29620", "v41:atom-5f0e");
+        assert_eq!(group_b, group_a);
+        let other = tray("http://10.0.0.11:8000", "10.0.0.11:29620", "v42:atom-5f0e");
+        assert_ne!(other, group_a);
+        let local = json!({"backend": "umbp_pool", "address": "10.0.0.10:29620",
+            "group": "v41:atom-5f0e"});
+        assert_ne!(group_of("http://10.0.0.10:8000", local), group_a);
+        // The store under the pools is its server's: the share group of an `ipc` pool, and
+        // each tray's own under a FABRIC group. A pool that reports none has none.
+        let store = |worker: &str, address: &str, transport: &str, store: &str| {
+            let pool = json!({"backend": "umbp_pool", "address": address, "group": "g",
+                "transport": transport, "store": store});
+            let source = source("tcp://*:5557", worker, pool);
+            (source.store_group(), source.share_group())
+        };
+        let (kept, shared) = store("http://10.0.0.10:8000", "unix:///a", "ipc", "dram");
+        assert_eq!(kept.as_deref(), Some("10.0.0.10|unix:///a|g"));
+        assert_eq!(kept, shared);
+        let none = store("http://10.0.0.10:8000", "unix:///a", "ipc", "");
+        assert_eq!(none, (None, shared));
+        let tray_a = store("http://10.0.0.10:8000", "10.0.0.10:29620", "fabric", "dram");
+        let tray_b = store("http://10.0.0.11:8000", "10.0.0.11:29620", "fabric", "dram");
+        assert_eq!(tray_a.1, tray_b.1);
+        assert_ne!(tray_a.0, tray_b.0);
+        assert_eq!(tray_a.0.as_deref(), Some("10.0.0.10|10.0.0.10:29620|g"));
+        let unshared = json!({"backend": "lmcache", "group": "g", "store": "dram"});
+        let unshared = source("tcp://*:5557", "http://10.0.0.10:8000", unshared);
+        assert_eq!(unshared.store_group(), None);
         let part = |ratio| {
             let pool = json!({"backend": "umbp_pool", "group": "g", "share_ratio": ratio});
             source("tcp://*:5557", "http://10.1.2.3:8000", pool).shares_part()
@@ -311,12 +373,18 @@ mod tests {
             backend: "umbp_pool".into(),
             address: "unix:///tmp/umbp-l1/server.sock".into(),
             group: "atom-5f0e3c9a2b7d41e6".into(),
+            transport: "ipc".into(),
             share_ratio: 0.5,
             fetch: false,
             store: "dram".into(),
         };
         assert_eq!(reported, Some(pool));
+        let fabric = pool_of(json!({"backend": "umbp_pool", "address": "10.0.0.10:29620",
+            "group": "v41:atom-5f0e3c9a2b7d41e6", "transport": "fabric"}));
+        assert_eq!(fabric.unwrap().transport, "fabric");
+        // A report from before the transport was in it is of an `ipc` pool.
         let defaults = pool_of(json!({"backend": "umbp_pool"})).unwrap();
+        assert_eq!(defaults.transport, "ipc");
         assert_eq!((defaults.share_ratio, defaults.fetch), (1.0, true));
         // A server without a store under its pools reports none, and the router shows none.
         assert_eq!(defaults.store, "");

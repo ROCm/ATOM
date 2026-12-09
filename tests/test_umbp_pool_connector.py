@@ -101,8 +101,8 @@ class TestRegistry:
 
 class TestRouterReport:
     """What `/kv_event_sources` tells a router of the pool a rank's blocks live
-    in: the ranks of one node that report one address and group, with `fetch`
-    on, are one share group to it (`report.kv_pool_report`)."""
+    in: its backend, address, share group and transport, and the rank's
+    `share_ratio` and `fetch` (`report.kv_pool_report`)."""
 
     @staticmethod
     def keyed(kv_transfer_config, **facts):
@@ -125,6 +125,7 @@ class TestRouterReport:
             "backend": "umbp_pool",
             "address": ADDRESS,
             "group": "g",
+            "transport": "ipc",
             "share_ratio": 0.5,
             "fetch": False,
         }
@@ -155,6 +156,23 @@ class TestRouterReport:
         assert kv_pool_report(peer)["group"] == report["group"]
         other = self.keyed(transfer(), kv_cache_dtype="bf16")
         assert kv_pool_report(other)["group"] != report["group"]
+
+    def test_a_fabric_group_is_reported_alike_by_every_tray(self):
+        """Trays whose L1 services peer report one group, derived from the
+        setting and the KV format, each with its own address and node."""
+        trays = [
+            self.keyed(
+                transfer(
+                    address=address, transport="fabric", node_id=node, group="v41"
+                ),
+                index_cache_layout="split",
+            )
+            for address, node in (("10.0.0.10:29620", "a"), ("10.0.0.11:29620", "b"))
+        ]
+        a, b = (kv_pool_report(tray) for tray in trays)
+        assert (a["transport"], b["transport"]) == ("fabric", "fabric")
+        assert a["group"] == b["group"] and a["group"].startswith("v41:atom-")
+        assert (a["address"], b["address"]) == ("10.0.0.10:29620", "10.0.0.11:29620")
 
     def test_found_inside_multi(self):
         cfg = {
