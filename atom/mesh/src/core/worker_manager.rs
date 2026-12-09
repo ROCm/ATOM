@@ -502,6 +502,12 @@ fn vllm_load(engines: &HashMap<String, [Option<f64>; 3]>, rank: Option<usize>) -
     Some(1000 * requests as isize + kv_per_mille)
 }
 
+/// Whether `now` differs from `*last`, which it then becomes. The monitor says that no
+/// worker gives a load when that starts and when it ends, not on every tick it lasts.
+fn changed(last: &mut bool, now: bool) -> bool {
+    std::mem::replace(last, now) != now
+}
+
 /// Loads `power_of_two` may compare. Failures stay out so a cached `-1` cannot
 /// look like a real load.
 pub(crate) fn cacheable_loads(loads: &[WorkerLoadInfo]) -> HashMap<String, isize> {
@@ -603,6 +609,8 @@ impl LoadMonitor {
     ) {
         let mut interval_timer = tokio::time::interval(interval);
         let mut rejected = RejectedBodies::default();
+        // Whether the last fetch gave no load.
+        let mut no_loads = false;
 
         loop {
             interval_timer.tick().await;
@@ -620,10 +628,21 @@ impl LoadMonitor {
             let loads = cacheable_loads(&result.loads);
 
             // An empty map is published too: loads from an earlier tick are stale, and
-            // power_of_two falls back to its local request count without them.
-            if loads.is_empty() {
-                warn!("No loads fetched from workers");
+            // power_of_two falls back to its local request count without them. A fleet
+            // without a sampled load has none on any tick: gRPC workers, which are not
+            // read, or engines without the gauge.
+            let news = changed(&mut no_loads, loads.is_empty());
+            if no_loads {
+                if news {
+                    warn!(
+                        workers = result.total_workers,
+                        "No loads fetched from workers: power_of_two compares the router's own request counts. Logged once, until a worker gives a load"
+                    );
+                }
             } else {
+                if news {
+                    info!("Loads are fetched from workers again");
+                }
                 debug!(
                     "Fetched loads from {} workers, updating {} PowerOfTwo policies",
                     loads.len(),
@@ -888,6 +907,18 @@ atom:scheduler_requests{dp_rank="1",engine_role="default",state="waiting_kv"} 0.
         assert!(!rejected.note(a, false));
         assert!(rejected.note(a, true));
         assert!(!rejected.note(b, true));
+    }
+
+    #[test]
+    fn no_loads_is_told_when_it_starts_and_when_it_ends_not_on_every_tick() {
+        // Three ticks without a load, two with loads, one without again.
+        let mut no_loads = false;
+        let told: Vec<bool> = [true, true, true, false, false, true]
+            .into_iter()
+            .map(|now| changed(&mut no_loads, now))
+            .collect();
+        assert_eq!(told, [true, false, false, true, false, true]);
+        assert!(no_loads);
     }
 
     #[test]
