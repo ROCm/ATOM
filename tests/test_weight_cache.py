@@ -147,6 +147,7 @@ def _key_config(tmp_path, **settings):
             "sequence_parallel_size": 1,
             "enable_dp_attention": False,
             "enable_expert_parallel": False,
+            "lm_head_dp_vocab_shard": False,
             **{sub: SimpleNamespace(**names) for sub, names in subs.items()},
             **settings,
         }
@@ -176,11 +177,12 @@ def test_the_key_distinguishes_replicated_and_sharded_dp_head_storage(
 ):
     config = _key_config(tmp_path, lm_head_dp_vocab_shard=False)
     replicated = key.compute_key(config, 0)
+    assert "lm_head_dp_vocab_shard" not in replicated["options"]
 
     config.lm_head_dp_vocab_shard = True
     sharded = key.compute_key(config, 0)
     assert key._diff_key(replicated, sharded) == [
-        "options.lm_head_dp_vocab_shard: daemon=False client=True"
+        "options.lm_head_dp_vocab_shard: daemon=<missing> client=True"
     ]
     # The key follows the resolved layout, not process-local runtime settings.
     monkeypatch.setenv("ATOM_DP_LM_HEAD_MODE", "default")
