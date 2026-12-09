@@ -148,6 +148,29 @@ pub(crate) async fn server_info_within(
         .map_err(|_| ServerInfoError::TimedOut(deadline))?
 }
 
+/// atomesh's tool-call parser for ATOM's tool-call format (its parser's NAME); None
+/// leaves the model-name mapping to choose, as for GLM's two dialects, one ATOM parser.
+pub(crate) fn tool_call_parser(format: &str) -> Option<&'static str> {
+    Some(match format {
+        "dsml" => "dsml",
+        "dsml_v41" => "dsml_v41",
+        "kimi" => "kimik2",
+        "kimi_k3" => "kimi_k3",
+        "minimax" => "minimax",
+        "qwen" => "qwen_xml", // ATOM's qwen is the XML syntax
+        _ => return None,
+    })
+}
+
+/// atomesh's reasoning parser for the marker that ends ATOM's reasoning channel: kimi_k3
+/// for Kimi-K3's channel, else one read from the marker itself, `</think>` included.
+pub(crate) fn reasoning_parser(end_marker: &str) -> Option<String> {
+    match end_marker {
+        "<|close|>think<|sep|>" => Some("kimi_k3".to_string()),
+        _ => crate::reasoning::marker_parser_name(end_marker),
+    }
+}
+
 /// One ATOM instance's `AtomEngine` service.
 #[derive(Clone)]
 pub struct AtomClient {

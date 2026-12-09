@@ -515,7 +515,7 @@ pub const METRIC_INVENTORY: &[MetricSpec] = &[
     MetricSpec {
         name: names::ROUTE_SELECTED_WORKER_ACTIVE_REQUESTS,
         kind: MetricKind::Histogram,
-        help: "Router-tracked active requests on the selected worker, read at selection before the request is added, by pool, policy, branch",
+        help: "Router-tracked active requests on the selected worker, read at selection before the request is added (least_load has already added it), by pool, policy, branch",
         status: MetricStatus::Active,
     },
     MetricSpec {
