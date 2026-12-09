@@ -2,7 +2,11 @@
 //!
 //! Provides worker lifecycle operations and fan-out request utilities.
 
-use std::{collections::HashMap, sync::Arc, time::Duration};
+use std::{
+    collections::{HashMap, HashSet},
+    sync::Arc,
+    time::Duration,
+};
 
 use futures::{
     future,
@@ -295,40 +299,63 @@ fn sum_num_tokens(json: &Value) -> Option<isize> {
     )
 }
 
-/// The requests each DP rank's scheduler holds, by `dp_rank`, from ATOM's
-/// `atom:scheduler_requests{dp_rank, engine_role, state}`. A body without the gauge
-/// gives no rank.
+/// What the DP ranks' schedulers of one ATOM instance hold, from its
+/// `atom:scheduler_requests{dp_rank, engine_role, state}`.
+#[derive(Debug, Default, PartialEq)]
+pub(crate) struct AtomRankLoads {
+    /// The requests of each rank, by `dp_rank`, every state summed.
+    ranks: HashMap<usize, f64>,
+    /// The ranks whose `engine_role` is `decode`: those of an instance that prefills and
+    /// decodes on ranks of its own.
+    decode: HashSet<usize>,
+}
+
+/// The requests each DP rank's scheduler holds. A body without the gauge gives no rank.
 ///
 /// `atom:dp_inflight_requests` is not read: it is the engine's own bookkeeping for
 /// balancing its DP ranks. The engine charges it for each request it places on a rank,
 /// a router's explicit rank included, but only while that balancing tracks load: under
 /// `--dp-load-balance round_robin` every rank exports 0, as does a single engine.
-pub(crate) fn parse_atom_rank_loads(body: &str) -> HashMap<usize, f64> {
-    let mut ranks: HashMap<usize, f64> = HashMap::new();
+pub(crate) fn parse_atom_rank_loads(body: &str) -> AtomRankLoads {
+    let mut loads = AtomRankLoads::default();
     let Some(metrics) = PrometheusText::parse(body) else {
-        return ranks;
+        return loads;
     };
     for (labels, requests) in metrics.samples("atom:scheduler_requests") {
         let Some(rank) = labels.get("dp_rank").and_then(|rank| rank.parse().ok()) else {
             continue;
         };
-        // Summed over every state the gauge exports, `waiting_kv` too, and over every
-        // `engine_role`. The engine takes the requests parked for remote KV out of
-        // `waiting` and exports them as `waiting_kv`
-        // (atom/model_engine/engine_utility.py). One parked on a decode rank for its KV
-        // is that rank's to run: left out, a burst would pile onto one decode rank.
-        *ranks.entry(rank).or_default() += requests;
+        // Summed over every state the gauge exports, `waiting_kv` too. The engine takes
+        // the requests parked for remote KV out of `waiting` and exports them as
+        // `waiting_kv` (atom/model_engine/engine_utility.py). One parked on a decode
+        // rank for its KV is that rank's to run: left out, a burst would pile onto one
+        // decode rank.
+        *loads.ranks.entry(rank).or_default() += requests;
+        if labels.get("engine_role") == Some("decode") {
+            loads.decode.insert(rank);
+        }
     }
-    ranks
+    loads
 }
 
-/// The requests of DP rank `rank`, or of every rank for a worker without one. A rank
+/// The requests of DP rank `rank`, or of the instance for a worker without one. A rank
 /// the gauge has no sample of, or no rank at all, gives no load.
-fn atom_load(ranks: &HashMap<usize, f64>, rank: Option<usize>) -> Option<isize> {
+///
+/// The instance's requests are its decode ranks' where it has any, else every rank's.
+/// An instance that prefills and decodes on ranks of its own holds a request twice
+/// while it is prefilled: running on a prefill rank and parked for its KV on a decode
+/// rank. Its decode ranks hold every request from admission to its end, so they alone
+/// count it once, as the engine's own aggregate reads them
+/// (`LLMEngine`'s metrics snapshot in atom/model_engine/llm_engine.py).
+fn atom_load(loads: &AtomRankLoads, rank: Option<usize>) -> Option<isize> {
     let requests = match rank {
-        Some(rank) => *ranks.get(&rank)?,
-        None if ranks.is_empty() => return None,
-        None => ranks.values().sum(),
+        Some(rank) => *loads.ranks.get(&rank)?,
+        None if loads.ranks.is_empty() => return None,
+        None => {
+            let counted = |rank: &usize| loads.decode.is_empty() || loads.decode.contains(rank);
+            let of_counted = loads.ranks.iter().filter(|(rank, _)| counted(rank));
+            of_counted.map(|(_, requests)| requests).sum()
+        }
     };
     Some(requests as isize)
 }
@@ -597,7 +624,8 @@ atom:dp_inflight_requests{rank="0"} 7.0
     #[test]
     fn atom_loads_come_from_the_scheduler_gauge_where_dp_inflight_is_zero() {
         let ranks = parse_atom_rank_loads(DP2_ROUND_ROBIN);
-        assert_eq!(ranks, HashMap::from([(0, 4.0), (1, 9.0)]));
+        assert_eq!(ranks.ranks, HashMap::from([(0, 4.0), (1, 9.0)]));
+        assert!(ranks.decode.is_empty());
         assert_eq!(atom_load(&ranks, Some(0)), Some(4));
         assert_eq!(atom_load(&ranks, Some(1)), Some(9));
         // A worker without a rank reads every rank; a rank the engine lacks reads none.
@@ -621,6 +649,28 @@ atom:scheduler_requests{dp_rank="1",engine_role="default",state="waiting_kv"} 0.
         let ranks = parse_atom_rank_loads(body);
         assert_eq!(atom_load(&ranks, Some(0)), Some(9));
         assert_eq!(atom_load(&ranks, Some(1)), Some(4));
+    }
+
+    #[test]
+    fn an_instance_with_decode_ranks_counts_a_request_once() {
+        // One instance prefills on rank 0 and decodes on rank 1. Of its 7 requests, 3 are
+        // being prefilled: running on rank 0 and parked for their KV on rank 1, where
+        // the other 4 run.
+        let body = r#"# HELP atom:scheduler_requests Requests by scheduler state; waiting excludes KV waits.
+# TYPE atom:scheduler_requests gauge
+atom:scheduler_requests{dp_rank="0",engine_role="prefill",state="running"} 3.0
+atom:scheduler_requests{dp_rank="0",engine_role="prefill",state="waiting"} 0.0
+atom:scheduler_requests{dp_rank="0",engine_role="prefill",state="waiting_kv"} 0.0
+atom:scheduler_requests{dp_rank="1",engine_role="decode",state="running"} 4.0
+atom:scheduler_requests{dp_rank="1",engine_role="decode",state="waiting"} 0.0
+atom:scheduler_requests{dp_rank="1",engine_role="decode",state="waiting_kv"} 3.0
+"#;
+        let ranks = parse_atom_rank_loads(body);
+        assert_eq!(ranks.decode, HashSet::from([1]));
+        // A worker without a rank holds the instance's 7, not 10; a rank holds its own.
+        assert_eq!(atom_load(&ranks, None), Some(7));
+        assert_eq!(atom_load(&ranks, Some(0)), Some(3));
+        assert_eq!(atom_load(&ranks, Some(1)), Some(7));
     }
 
     #[test]
