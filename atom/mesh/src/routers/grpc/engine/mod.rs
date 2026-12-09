@@ -382,9 +382,10 @@ impl GrpcEngine {
         let mut client = get_grpc_client_from_worker(worker)
             .await
             .map_err(|_| EngineError::ConnectionAcquireFailed(worker.url().to_string()))?;
-        // The request is sent to this worker: counted, and logged for a sampled request,
-        // as the HTTP routers do before they send.
-        route_trace::record_dispatch(worker.worker_type().as_str(), worker);
+        // The request about to go to this worker: counted, and logged for a sampled
+        // request, as the HTTP routers do before they send. One refused before it is
+        // built, or whose worker has no client, is not sent and not counted.
+        let sending = || route_trace::record_dispatch(worker.worker_type().as_str(), worker);
 
         let proto_request = match &client {
             GrpcClient::Sglang(_) => {
@@ -396,12 +397,14 @@ impl GrpcEngine {
             GrpcClient::Atom(atom_client) => {
                 let request = atom::request::generate_request(payload, worker.as_ref(), ctx)?;
                 let streamed = request.stream;
+                sending();
                 let responses = self.atom_calls.start(worker, atom_client, request).await?;
                 let stream = atom::stream::AtomStream::start(responses, streamed).await?;
                 return Ok(TokenHandle::new(stream));
             }
         };
 
+        sending();
         let stream = client
             .generate(proto_request)
             .await

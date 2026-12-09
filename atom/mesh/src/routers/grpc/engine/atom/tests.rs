@@ -25,6 +25,8 @@ use crate::atom_engine::grpc::{
     HealthCheckResponse, PrepareStructuredOutputRequest, PrepareStructuredOutputResponse, Sampling,
 };
 use crate::atom_engine::wire::pb::TokenIds;
+use crate::core::placement::traits::PdPlanner;
+use crate::core::placement::types::{PlacementError, RequestDescriptor};
 use crate::core::placement::PlacementPlan;
 use crate::core::worker::{ConnectionMode, RuntimeType, Worker};
 use crate::core::{BasicWorkerBuilder, DPAwareWorkerBuilder};
@@ -343,6 +345,9 @@ fn a_dp_worker_sends_its_rank_and_an_absent_max_tokens_stays_absent() {
 /// What the bridge refuses (`atom_worker::unserved`) fails before the call too.
 #[tokio::test]
 async fn what_atom_cannot_serve_fails_before_the_call() {
+    let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+    let handle = recorder.handle();
+    let _recorder = metrics::set_default_local_recorder(&recorder);
     let fake = FakeAtom::new(vec![vec![complete(&[4], "eos")]]);
     let url = serve(fake.clone()).await;
     let mut request = payload(false);
@@ -358,6 +363,12 @@ async fn what_atom_cannot_serve_fails_before_the_call() {
         .await;
     assert!(matches!(result, Err(EngineError::RequestBuildFailed(_))));
     assert!(fake.requests.lock().unwrap().is_empty());
+    // Not sent, so not counted as a dispatch.
+    let rendered = handle.render();
+    assert!(
+        !rendered.contains("mesh_selected_dp_rank_total"),
+        "{rendered}"
+    );
 }
 
 #[tokio::test]
@@ -443,7 +454,6 @@ async fn a_reply_past_4_mib_reaches_the_router() {
     assert_eq!(info.chat_template.map(|t| t.len()), Some(5 << 20));
 }
 
-/// `complete`, answering sibling `index`.
 /// Asserts each of `lines` is a sample of `rendered`, a Prometheus rendering.
 fn assert_samples(rendered: &str, lines: &[String]) {
     for line in lines {
@@ -508,6 +518,59 @@ async fn a_dispatch_is_counted_and_the_cached_tokens_atom_reports_reconciled() {
     assert_samples(&handle.render(), &lines);
 }
 
+/// Plans every request on one worker, expecting half its prompt cached there, as a
+/// policy's selection records it.
+struct EstimatingPlanner(Arc<dyn Worker>);
+
+#[async_trait::async_trait]
+impl PdPlanner for EstimatingPlanner {
+    async fn plan(&self, _: &RequestDescriptor<'_>) -> Result<PlacementPlan, PlacementError> {
+        let pool = metrics_labels::WORKER_REGULAR;
+        route_trace::record_estimate(pool, Some(&self.0), Some(0.5));
+        Ok(single(self.0.clone()))
+    }
+}
+
+#[tokio::test]
+async fn the_pipeline_keeps_a_selection_s_estimate_for_the_count_atom_reports() {
+    let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+    let handle = recorder.handle();
+    let _recorder = metrics::set_default_local_recorder(&recorder);
+    // The answer reports 2 of its 3 prompt tokens cached.
+    let url = serve(FakeAtom::new(vec![vec![complete(&[11], "eos")]])).await;
+    let planner = Arc::new(EstimatingPlanner(atom_worker(&url)));
+    let engine = Arc::new(GrpcEngine::new());
+    let pipeline = test_mocks::pipeline_with(planner, engine, metrics_labels::BACKEND_REGULAR);
+    let context =
+        test_mocks::app_context_with_tokenizer_registry(test_mocks::tokenizer_registry_with("m"));
+    let body = generate_body(false, serde_json::json!({"max_new_tokens": 8}));
+    let response = pipeline
+        .execute_generate(body, None, Some("m".to_string()), context)
+        .await;
+    assert_eq!(response.status(), StatusCode::OK);
+
+    let sample = |name: &str, labels: &str, value: u64| format!("{name}{{{labels}}} {value}");
+    let lines = [
+        sample(
+            "mesh_route_cache_tokens_total",
+            r#"pool="regular",kind="cached""#,
+            2,
+        ),
+        sample(
+            "mesh_route_cache_estimate_tokens_total",
+            r#"pool="regular",kind="estimated""#,
+            2,
+        ),
+        sample(
+            "mesh_route_cache_estimate_tokens_total",
+            r#"pool="regular",kind="actual""#,
+            2,
+        ),
+    ];
+    assert_samples(&handle.render(), &lines);
+}
+
+/// `complete`, answering sibling `index`.
 fn sibling(output_ids: &[u32], index: u32) -> GenerateResponse {
     let mut response = complete(output_ids, "eos");
     if let Some(generate_response::Response::Complete(c)) = response.response.as_mut() {
@@ -786,7 +849,7 @@ mod pairs {
     use super::*;
     use crate::config::types::{AtomPdRankMappingPolicy, RetryConfig};
     use crate::core::{HealthConfig, WorkerRegistry, WorkerType};
-    use crate::policies::RoundRobinPolicy;
+    use crate::policies::{LoadBalancingPolicy, RoundRobinPolicy, RouteDecision, SelectWorkerInfo};
     use crate::routers::grpc::engine::atom::pair::AtomPairs;
     use crate::routers::grpc::pd_router::GrpcPDRouter;
     use crate::routers::RouterTrait;
@@ -856,6 +919,40 @@ mod pairs {
 
     /// The gRPC P/D router over `workers`, picking P round robin.
     async fn router(workers: &[Arc<dyn Worker>]) -> GrpcPDRouter {
+        router_placing_prefill_by(Arc::new(RoundRobinPolicy::new()), workers).await
+    }
+
+    /// Picks the first candidate, expecting half the prompt cached there.
+    #[derive(Debug)]
+    struct EstimatingPolicy;
+
+    #[async_trait::async_trait]
+    impl LoadBalancingPolicy for EstimatingPolicy {
+        async fn select_with_decision(
+            &self,
+            _: &[Arc<dyn Worker>],
+            _: &SelectWorkerInfo<'_>,
+        ) -> (Option<usize>, RouteDecision) {
+            let decision = RouteDecision {
+                estimated_hit_ratio: Some(0.5),
+                ..RouteDecision::branch("affinity")
+            };
+            (Some(0), decision)
+        }
+
+        fn name(&self) -> &'static str {
+            "estimating-test"
+        }
+
+        fn as_any(&self) -> &dyn std::any::Any {
+            self
+        }
+    }
+
+    async fn router_placing_prefill_by(
+        prefill_policy: Arc<dyn LoadBalancingPolicy>,
+        workers: &[Arc<dyn Worker>],
+    ) -> GrpcPDRouter {
         let context = test_mocks::app_context::app_context_with_router_config(Default::default());
         let id = TokenizerRegistry::generate_id();
         let tokenizer = || async { Ok(test_mocks::tokenizer()) };
@@ -864,8 +961,7 @@ mod pairs {
         for worker in workers {
             context.worker_registry.register(worker.clone());
         }
-        let round_robin = Arc::new(RoundRobinPolicy::new());
-        context.policy_registry.set_prefill_policy(round_robin);
+        context.policy_registry.set_prefill_policy(prefill_policy);
         GrpcPDRouter::new(&context).await.unwrap()
     }
 
@@ -1011,6 +1107,37 @@ mod pairs {
     }
 
     #[tokio::test]
+    async fn a_pair_s_estimate_reaches_what_prefill_reports_through_the_pipeline() {
+        let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+        let handle = recorder.handle();
+        let _recorder = metrics::set_default_local_recorder(&recorder);
+        let mut p_done = prefill_done(json!({"remote_host": "10.0.0.1"}));
+        if let Some(generate_response::Response::Complete(complete)) = &mut p_done.response {
+            (complete.prompt_tokens, complete.cached_tokens) = (100, 40);
+        }
+        let (_, p_url) = instance(vec![vec![p_done]], false, prefill_info(2, None)).await;
+        let d_script = vec![vec![complete(&[21], "eos")]];
+        let (_, d_url) = instance(d_script, false, None).await;
+        let workers = [worker(&p_url, PREFILL), worker(&d_url, WorkerType::Decode)];
+        // The prefill policy expects half the prompt cached where it places it.
+        let router = router_placing_prefill_by(Arc::new(EstimatingPolicy), &workers).await;
+        let response = finish(start(router, false)).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        to_bytes(response.into_body(), usize::MAX).await.unwrap();
+
+        let sample = |kind: &str, value: u64| {
+            let name = "mesh_route_cache_estimate_tokens_total";
+            format!(r#"{name}{{pool="prefill",kind="{kind}"}} {value}"#)
+        };
+        let lines = [
+            sample("prompt", 100),
+            sample("estimated", 50),
+            sample("actual", 40),
+        ];
+        assert_samples(&handle.render(), &lines);
+    }
+
+    #[tokio::test]
     async fn chunked_sends_both_at_once_and_answers_once_prefill_completes() {
         let (p, p_url) = instance(vec![vec![]], true, prefill_info(4, Some(template()))).await;
         let d_script = vec![vec![complete(&[21, 22], "stop_22")]];
@@ -1059,6 +1186,9 @@ mod pairs {
 
     #[tokio::test]
     async fn a_relay_prefill_failure_sends_no_decode_and_ends_as_over_http() {
+        let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+        let handle = recorder.handle();
+        let _recorder = metrics::set_default_local_recorder(&recorder);
         // Every call ends before P's Complete: the HTTP router's 502, after every retry.
         let (p, p_url) = instance(Vec::new(), false, prefill_info(2, None)).await;
         let (d, d_url) = instance(Vec::new(), false, None).await;
@@ -1071,6 +1201,15 @@ mod pairs {
         );
         assert_eq!(sent, (RetryConfig::default().max_retries as usize, 0));
         assert_eq!((pw.load(), dw.load()), (0, 0));
+        // Dispatches count what was sent: each prefill attempt, and no decode.
+        let rendered = handle.render();
+        let prefills = format!(
+            r#"mesh_selected_dp_rank_total{{pool="prefill",worker="{p_url}",dp_rank="none"}} {}"#,
+            sent.0
+        );
+        assert!(rendered.contains(&prefills), "{rendered}");
+        let decodes = r#"mesh_selected_dp_rank_total{pool="decode""#;
+        assert!(!rendered.contains(decodes), "{rendered}");
     }
 
     #[tokio::test]

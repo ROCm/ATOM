@@ -106,10 +106,6 @@ impl AtomPairs {
         if prefill.url() != planned.url() {
             prefill_load = prefill_load.moved_to(prefill.clone());
         }
-        // Both legs go out, P to the rank the mapping gave it: counted, and logged for a
-        // sampled request, as the HTTP P/D router does before it sends.
-        route_trace::record_dispatch(metrics_labels::WORKER_PREFILL, &prefill);
-        route_trace::record_dispatch(metrics_labels::WORKER_DECODE, decode);
         RequestPDSentEvent {
             prefill_url: prefill.url(),
             decode_url: decode.url(),
@@ -241,6 +237,9 @@ async fn run_prefill(
     client: &AtomClient,
     request: GenerateRequest,
 ) -> Result<GenerateComplete, EngineError> {
+    // P's request goes out, to the rank the mapping gave it: counted, and logged for a
+    // sampled request, as the HTTP P/D router does before it sends.
+    route_trace::record_dispatch(metrics_labels::WORKER_PREFILL, prefill);
     let mut stream = calls
         .start(prefill, client, request)
         .await
@@ -275,6 +274,8 @@ async fn open_decode(
     request: GenerateRequest,
 ) -> Result<AtomStream, EngineError> {
     let streamed = request.stream;
+    // D's request goes out: a decode never sent, its prefill having failed, is not counted.
+    route_trace::record_dispatch(metrics_labels::WORKER_DECODE, decode);
     let opened = match calls.start(decode, client, request).await {
         Ok(responses) => AtomStream::start(responses, streamed).await,
         Err(e) => Err(e),

@@ -259,10 +259,14 @@ decode, but its cached count is prefill's: in a Kimi-K3 1P1D run, every one of
 cache hit rate stayed at 0 ([#3142](https://github.com/ROCm/ATOM/pull/3142)).
 
 Over gRPC the count comes with the engine's answer, and only ATOM workers are
-recorded: a regular worker's when its answer completes (once, also for a request
-sampling `n` above 1), and an ATOM pair's from the prefill's own answer
-(`cached_tokens` of its Complete) when the prefill completes, so once for each
-attempt whose prefill completes.
+recorded: a regular worker's when its answer completes (one sample for the
+prompt, also for a request sampling `n` above 1), and an ATOM pair's from the
+prefill's own answer (`cached_tokens` of its Complete) when the prefill
+completes. Either is recorded as the engine answers, not after the last
+attempt: a request retried after its answer or its prefill completed adds a
+sample for each such attempt; a pair whose prefill completed is recorded also
+when its decode then fails; and a streamed answer is recorded whether or not
+the client asked for usage.
 
 `kind="estimated"` is the router's guess at selection time:
 round(estimated hit ratio x prompt tokens). `cache_aware` estimates its prefix
