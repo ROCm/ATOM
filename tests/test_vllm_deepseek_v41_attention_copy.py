@@ -520,6 +520,7 @@ def test_fp8_kv_attends_with_a_bf16_query_where_aiter_has_no_mxfp8_attention(
     indices = tuple(torch.zeros(tokens + 1, dtype=torch.int32) for _ in range(4))
     cache = SimpleNamespace(
         kv_fp8=True,
+        mxfp8_query=None,
         packed=False,
         current_step=step,
         attention_indices=Mock(return_value=indices),

@@ -545,9 +545,9 @@ class TestPrepareConfig:
         }
 
     def test_fp8_kv_is_refused_where_aiter_has_no_backend(self, prepared, monkeypatch):
-        # MI308X: the FP8 pool would build, then the first decode-graph capture
-        # forward fails in `mla_sparse_prefill_v41`, as natively.
-        monkeypatch.setattr(bridge, "fp8_kv_attention_backend", lambda config: None)
+        # gfx942: natively the FP8 pool attends with a BF16 query there; this
+        # frontend has not been run that way, so it refuses.
+        monkeypatch.setattr(bridge, "fp8_kv_attention_served", lambda config: False)
         monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
         monkeypatch.setattr(
             torch.cuda,
@@ -556,13 +556,14 @@ class TestPrepareConfig:
         )
         with pytest.raises(
             ValueError,
-            match=r"backend, which this device \(gfx942\) lacks; launch with "
+            match=r"MXFP8 sparse attention, which this device \(gfx942\) lacks; "
+            r".*not been run through this frontend\. Launch with "
             r"--kv-cache-dtype bfloat16$",
         ):
             prepared(kv_cache_dtype="fp8")
 
     def test_fp8_kv_passes_where_aiter_has_a_backend(self, prepared, monkeypatch):
-        monkeypatch.setattr(bridge, "fp8_kv_attention_backend", lambda config: "opus")
+        monkeypatch.setattr(bridge, "fp8_kv_attention_served", lambda config: True)
         assert prepared(kv_cache_dtype="fp8").kv_cache_dtype == "fp8"
 
     def test_bf16_kv_is_never_probed(self, prepared, monkeypatch):
@@ -570,15 +571,13 @@ class TestPrepareConfig:
         def probe(config):
             raise AssertionError("BF16 KV probed AITER's FP8 attention")
 
-        monkeypatch.setattr(bridge, "fp8_kv_attention_backend", probe)
+        monkeypatch.setattr(bridge, "fp8_kv_attention_served", probe)
         prepared(kv_cache_dtype="bf16")
 
     def test_the_probe_asks_for_the_fp8_pools_attention_call(self, monkeypatch):
         # The probe must describe the call the FP8 pool's attention makes
         # (`sparse_attn_v41_paged_2src` over `PagedAttentionCache.query_fp8`
         # and MXFP8 planes), dtype for dtype, on one TP4 rank's heads.
-        import types
-
         fp8_attention = pytest.importorskip(
             "atom.model_ops.attentions.deepseek_v41.fp8_attention"
         )
@@ -593,8 +592,16 @@ class TestPrepareConfig:
             "mla_sparse_prefill_v41",
             lambda *args, **kwargs: attended.update(args=args),
         )
+        # AITER answers for the device it finds; this test asks about the call
+        # of a cache where it serves the MXFP8 attention, so say that it does.
+        monkeypatch.setattr(
+            sys.modules[PagedAttentionCache.__module__],
+            "native_fp8_attention",
+            lambda query: True,
+        )
         query = PagedAttentionCache.query_fp8(
-            SimpleNamespace(kv_fp8=True), torch.zeros(1, heads, dim)
+            SimpleNamespace(kv_fp8=True, mxfp8_query=None),
+            torch.zeros(1, heads, dim),
         )
 
         def plane(rows):
@@ -610,16 +617,20 @@ class TestPrepareConfig:
         q, q_scale, csa, csa_scale, _, _, swa, swa_scale = attended["args"][:8]
 
         probed = []
-        aiter_module = types.ModuleType("aiter.ops.mla_sparse_prefill")
-        aiter_module.get_mla_sparse_prefill_v41_backend = (
-            lambda *args, **kwargs: probed.append((args, kwargs)) or "opus"
+        monkeypatch.setattr(
+            fp8_attention,
+            "get_mla_sparse_prefill_v41_backend",
+            lambda *args, **kwargs: probed.append((args, kwargs)) or "opus",
         )
-        monkeypatch.setitem(sys.modules, aiter_module.__name__, aiter_module)
+        fp8_attention.native_fp8_attention_on.cache_clear()
         config = SimpleNamespace(
             tensor_parallel_size=4,
             hf_config=SimpleNamespace(num_attention_heads=4 * heads, head_dim=dim),
         )
-        assert bridge.fp8_kv_attention_backend(config) == "opus"
+        try:
+            assert bridge.fp8_kv_attention_served(config) is True
+        finally:
+            fp8_attention.native_fp8_attention_on.cache_clear()
         (device, shape), kwargs = probed[0]
         assert (device, shape) == (torch.device("cuda"), (1, heads, dim))
         assert kwargs == {
