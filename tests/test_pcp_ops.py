@@ -512,6 +512,22 @@ def test_needs_id_sync_is_one_predicate_for_both_groups():
     assert mr._needs_id_sync(True, True, ids_agree=True) is False
 
 
+def test_greedy_ids_agree_on_plain_greedy_steps_only(monkeypatch):
+    """An all-greedy step that sampled its logits holds the same ids on every
+    TP rank; a sampled or speculative step, or one under PCP / SP, does not."""
+    mr = _import_or_skip_dep("atom.model_engine.model_runner")
+    monkeypatch.setattr(mr, "pcp_is_enabled", lambda: False)
+    monkeypatch.setattr(mr, "sp_is_enabled", lambda: False)
+    # prepare_sample's numpy verdict over the batch's temperatures
+    assert mr._greedy_ids_agree(np.bool_(True), None) is True
+    assert mr._greedy_ids_agree(np.bool_(False), None) is False
+    assert mr._greedy_ids_agree(True, SimpleNamespace()) is False
+    for pcp, sp in ((True, False), (False, True)):
+        monkeypatch.setattr(mr, "pcp_is_enabled", lambda v=pcp: v)
+        monkeypatch.setattr(mr, "sp_is_enabled", lambda v=sp: v)
+        assert mr._greedy_ids_agree(True, None) is False
+
+
 def test_settle_target_pcp_split_snapshots_pcp_split(monkeypatch):
     """Both forwards call it bare right after run_model (so it must not have
     picked up `forward`'s decorators) to keep the target's `pcp_split`."""

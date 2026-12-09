@@ -250,6 +250,19 @@ def _needs_id_sync(
     return not ids_agree and (is_deferred_out or has_drafter)
 
 
+def _greedy_ids_agree(all_greedy: bool, spec_decode_metadata) -> bool:
+    """Whether an all-greedy step that sampled its logits already has the same
+    ids on every TP rank: each rank holds the logits bit for bit (the head
+    all-gathers its vocab shards) and the sampler takes their argmax with a
+    fixed tie rule. Not under PCP / SP, whose ranks' logits can differ by a
+    near-tie ULP."""
+    return (
+        bool(all_greedy)
+        and spec_decode_metadata is None
+        and not (pcp_is_enabled() or sp_is_enabled())
+    )
+
+
 class TokenLocations(NamedTuple):
     """How each request in this decode batch gets its anchor token.
 
@@ -4246,9 +4259,11 @@ class ModelRunner:
         # step's ids are identical on every TP rank (and the broadcast would
         # wait for the work it queued after them), and so are a verify head's
         # that says so (``VerifyHead.ids_agree``: picked over every rank's
-        # vocab shard alike).
-        tp_ids_agree = self._served is not None or (
-            verified is not None and self.verify_head.ids_agree
+        # vocab shard alike) and an all-greedy step's (`_greedy_ids_agree`).
+        tp_ids_agree = (
+            self._served is not None
+            or (verified is not None and self.verify_head.ids_agree)
+            or _greedy_ids_agree(all_greedy, spec_decode_metadata)
         )
         if get_tp_group().world_size > 1 and _needs_id_sync(
             self.tokenID_processor.is_deferred_out,
