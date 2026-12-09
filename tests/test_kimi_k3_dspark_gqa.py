@@ -750,6 +750,7 @@ def _builder_stub(entry_tokens, tables, positions, rows=64):
             ),
         ),
         token_axis_scratch=np.empty(rows, dtype=np.int64),
+        ring_planner=None,
     )
 
 
