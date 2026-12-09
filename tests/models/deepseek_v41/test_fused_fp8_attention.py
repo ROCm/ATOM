@@ -756,7 +756,7 @@ def test_h64_tail_plan_decode_replay(fused_factory, monkeypatch):
     graph = torch.cuda.CUDAGraph()
     with torch.cuda.graph(graph):
         forward()
-        if fp8_attention.FusedAttentionTailPlan is None:
+        if not hasattr(fp8_attention.FusedAttentionTailPlan, "is_supported"):
             assert step.tail_plans is None
         else:
             plan = step.tail_plans[model.spec.ratio]

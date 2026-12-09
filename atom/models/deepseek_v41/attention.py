@@ -801,17 +801,6 @@ class Attention(nn.Module):
             attend = packed_prefill if cache.packed else sparse_attn_v4_paged_2src
             attending = flat_query
         if step.decode:
-            if fused and queries is None and self.heads == 64:
-                kwargs["tail_plan"] = decode_tail_plan(
-                    step,
-                    self.spec.ratio,
-                    flat_query,
-                    pool,
-                    prefix,
-                    prefix_indptr,
-                    second,
-                    second_indptr,
-                )
             cache.write_window(self.spec.layer_id, window_kv, step)
             if cache.packed and not a8w4:
                 output = packed_decode(
@@ -825,12 +814,25 @@ class Attention(nn.Module):
             else:
                 # The window, this step's rows included, is read through the
                 # ring: the second source, beside the selection in the pool.
+                ring = cache.ring_view(self.spec.layer_id)
+                if fused and queries is None and self.heads == 64:
+                    kwargs["tail_plan"] = decode_tail_plan(
+                        step,
+                        self.spec.ratio,
+                        flat_query,
+                        pool,
+                        ring,
+                        prefix,
+                        prefix_indptr,
+                        second,
+                        second_indptr,
+                    )
                 output = attend(
                     attending,
                     pool,
                     prefix,
                     prefix_indptr,
-                    cache.ring_view(self.spec.layer_id),
+                    ring,
                     second,
                     second_indptr,
                     self.attn_sink,

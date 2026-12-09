@@ -24,16 +24,11 @@ except ImportError:  # AITER builds predating ROCm/aiter#9115.
     FusedAttentionTailPlan = None
 
 
-def decode_tail_plan(step, ratio, query, pool, prefix, pptr, extend, eptr):
+def decode_tail_plan(step, ratio, query, pool, ring, prefix, pptr, extend, eptr):
     """Share a plan across layers reading this step's CSR pair for the same ratio."""
-    tokens = query.shape[0]
-    if (
-        FusedAttentionTailPlan is None
-        or not 144 <= tokens <= 768
-        or pool[0].shape[0] <= 0xFFFFFFFF // 512
-        or prefix.numel() != tokens * 512
-        or extend.numel() != tokens * 128
-    ):
+    # Older AITER wheels may expose the plan class without its eligibility API.
+    supports = getattr(FusedAttentionTailPlan, "is_supported", None)
+    if supports is None or not supports(query, pool, ring, prefix, extend):
         return None
     if step.tail_plans is None:
         step.tail_plans = {}
