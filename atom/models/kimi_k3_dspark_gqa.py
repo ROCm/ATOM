@@ -54,6 +54,7 @@ from aiter.rotary_embedding import get_rope
 from aiter.tuned_gemm import tgemm
 from torch import nn
 
+from atom.config import get_current_atom_config
 from atom.model_loader.weight_names import WeightsMapper
 from atom.model_ops.attentions.dspark_block_attn import (
     DSparkGQABlockAttention,
@@ -560,7 +561,11 @@ class KimiK3DSparkGQASWA(KimiK3DSparkGQA):
     target_aux_capture_spec = None
 
     def _build_block_attn(self, atom_config, attn):
-        ring = self.window_ring = dspark_window_ring(atom_config)
+        # The proposer builds this draft from a copy of the engine config whose
+        # hf_config is the draft's own (`_build_draft_model`); the ring is the
+        # target's (`dspark_window_ring` asks for a Kimi target), so it is
+        # sized from the engine's config, as the target's builder sizes it.
+        ring = self.window_ring = dspark_window_ring(get_current_atom_config())
         window = int(self.config.sliding_window)
         built = (len(self.layers), attn.num_kv_heads, attn.head_dim, window)
         wanted = (

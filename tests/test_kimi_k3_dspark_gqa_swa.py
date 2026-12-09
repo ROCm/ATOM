@@ -201,3 +201,52 @@ def test_swa_draft_taps_the_running_prefix_and_loads_the_released_names():
     for name in ("fc.weight", "hidden_norm.weight", "markov_head.markov_w2.weight"):
         assert rewriter.rewrite(name) == name
     assert rewriter.rewrite("confidence_head.proj.bias") is None
+
+
+def test_the_swa_draft_sizes_its_ring_from_the_engine_config(monkeypatch):
+    """The proposer builds the draft from a copy of the engine config whose
+    `hf_config` is the draft's own (`_build_draft_model`); the ring is the
+    target's (a KDA state slot), so the draft must not read the target type
+    off that copy. At 625f94626 it did: every rank refused at startup with
+    "the DSpark window ring was sized for ... None"."""
+    import types
+
+    import torch
+    from aiter_stub import atom_without_aiter
+
+    import atom.config
+
+    # aiter's fp8 dtype, without aiter.
+    monkeypatch.setattr(
+        atom.config, "kv_cache_torch_dtype", lambda d: torch.float8_e4m3fn
+    )
+    draft_hf = _flat()
+    spec = types.SimpleNamespace(
+        method="dspark",
+        draft_model_hf_config=draft_hf,
+        num_speculative_tokens=5,
+        draft_kv_dtype="fp8",
+    )
+    engine = types.SimpleNamespace(
+        speculative_config=spec,
+        tensor_parallel_size=8,
+        hf_config=types.SimpleNamespace(model_type="kimi_linear"),
+        kv_cache_block_size=64,
+        dspark=types.SimpleNamespace(draft_window_state=False),
+        max_num_seqs=4,
+    )
+    draft_copy = types.SimpleNamespace(**vars(engine))
+    draft_copy.hf_config = draft_hf  # what `_build_draft_model` hands the draft
+    monkeypatch.setattr(atom.config, "_current_atom_config", engine)
+    with atom_without_aiter() as load:
+        m = load("atom.models.kimi_k3_dspark_gqa")
+        monkeypatch.setattr(
+            m, "DSparkGQAWindowBlockAttention", lambda *a, **kw: ("read", kw)
+        )
+        draft = types.SimpleNamespace(
+            layers=[None] * 5, config=types.SimpleNamespace(sliding_window=2048)
+        )
+        attn = types.SimpleNamespace(num_kv_heads=2, head_dim=64)
+        _, kw = m.KimiK3DSparkGQASWA._build_block_attn(draft, draft_copy, attn)
+    assert draft.window_ring.ring_tokens == 2176
+    assert (kw["window"], kw["page_tokens"], kw["block_rows"]) == (2048, 64, 5)
