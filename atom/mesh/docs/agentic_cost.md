@@ -27,7 +27,9 @@ once a request whatever the load's size: the engine fetches the blocks before
 it schedules the request. With a store every worker reads and a weight of 1,
 all of them are credited alike and a queued token is enough to move a request
 off the worker whose device holds its prefix; with a load cost it moves only
-for a queue longer than a load. 0, the default, charges none.
+for a queue longer than a load. That holds for a worker whose device holds all
+the store does of the prefix. One whose device holds less loads the rest and is
+charged the load like any other. 0, the default, charges none.
 
 | Input | Source |
 | --- | --- |
@@ -63,7 +65,7 @@ and the decision carries no estimate.
 
 | Branch | Meaning |
 | --- | --- |
-| `hit`, `relocate`, `miss` | By the index: the selected worker is credited the most, its store's tokens counted at their weight; another worker is credited more, or holds on its device what the selected one loads from its store, but its queue outweighs the reuse, whatever the selected one loads; no candidate holds anything that counts. |
+| `hit`, `relocate`, `miss` | By the index: no other worker costs less by its cache alone, which is what it would compute, its store's tokens counted at their weight, plus the cost of a load; another worker costs less by its cache alone, or holds on its device what the selected one loads from its store, but its queue outweighs that, whatever the selected one loads; no candidate holds anything that counts. |
 | `text_hit`, `text_relocate`, `text_miss` | The same, by the text tree. |
 | `unmatched` | Neither tokens nor text. |
 

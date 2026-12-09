@@ -286,8 +286,8 @@ pub struct CliArgs {
 
     /// With --kv-storage-weight above 0, tokens agentic charges a worker whose engine
     /// would load part of the prompt from the store it reads, once a request whatever
-    /// the load's size: a request leaves the worker whose device cache holds its prefix
-    /// only for a queue longer than a load. 0 charges none
+    /// the load's size: a request leaves a worker whose device cache holds all the store
+    /// does of its prefix only for a queue longer than a load. 0 charges none
     #[arg(long, default_value_t = 0, help_heading = "Routing Policy")]
     pub agentic_store_load_cost: u64,
 
