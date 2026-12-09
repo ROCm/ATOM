@@ -17,8 +17,12 @@ key, and p_f's normalizer is the mass at or above it. Both agree with the
 descent to fp32 rounding (`sampling_filter`'s contract): the sums run in
 another order.
 
-Two launches replace the descent's two weighing passes, its last count and
-its cut, which each read the whole row:
+Two launches run ahead of the descent and resolve the rows they can. They
+are added to the descent's launches, not swapped for them: `descend_floor`
+still issues its two weighing passes, its last count and its cut on every
+top-p batch, and those programs exit early on a resolved row
+(`_left_to_descend`) instead of reading it. A row the shortlist does not
+resolve pays for both.
 
 - `_ratio_shortlist_kernel`, one (row, stats tile): a tile whose max (the
   stats pass's, `ratio_target_p`) is below the bar holds none and is not read;
