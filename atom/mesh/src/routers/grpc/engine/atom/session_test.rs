@@ -1739,4 +1739,48 @@ mod routed {
         );
         assert_eq!((pw.load(), dw.load()), (0, 0));
     }
+
+    /// An engine that dies shows over the Session as its Session ending: the session of
+    /// a request that waited on it is placed again, as when a call of its own fails.
+    #[tokio::test]
+    async fn a_session_leaves_the_worker_whose_session_ends_before_it_answers() {
+        let (ended_url, _, mut ended_calls) = serve("{}").await;
+        let (serving_url, _, mut serving_calls) = serve("{}").await;
+        let ended = worker(&ended_url, WorkerType::Regular);
+        let serving = worker(&serving_url, WorkerType::Regular);
+        // A new session goes to the worker with the least load: the first.
+        serving.increment_load();
+        let registry = test_mocks::tokenizer_registry_with("m");
+        let context = test_mocks::app_context_with_tokenizer_registry(registry);
+        let context = over_sessions(context, &[&ended, &serving]);
+        let policy = context
+            .policy_registry
+            .on_worker_added("m", Some("dp_sticky"));
+        assert_eq!(policy.name(), "dp_sticky");
+        let router = GrpcRouter::new(&context).await.unwrap();
+        let request = tokio::spawn(async move {
+            let mut headers = http::HeaderMap::new();
+            headers.insert("x-session-id", "s".parse().unwrap());
+            let body = json!({
+                "rid": "atom-req", "input_ids": [7, 8, 9], "stream": false,
+                "sampling_params": {"max_new_tokens": 8},
+            });
+            let body = serde_json::from_value(body).unwrap();
+            router
+                .route_generate(Some(&headers), &body, Some("m"))
+                .await
+        });
+
+        // The first worker's Session takes the request and ends before answering it.
+        let mut call = accept(&mut ended_calls, PROTOCOL_VERSION).await;
+        one_request(&mut call).await;
+        drop(call);
+        // The retry runs on the other worker.
+        let mut call = accept(&mut serving_calls, PROTOCOL_VERSION).await;
+        let (spec, _, _) = one_request(&mut call).await;
+        let answer = done(vec![(completion(spec.seq_id, "eos"), vec![21])]);
+        call.outbound.send(answer).unwrap();
+        let (status, body) = respond(request).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+    }
 }

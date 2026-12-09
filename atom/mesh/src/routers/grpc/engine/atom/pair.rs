@@ -133,7 +133,8 @@ impl AtomPairs {
         prefill_load: WorkerLoadGuard,
     ) -> Result<AtomStream, EngineError> {
         let prefill_failed = |e: &EngineError| self.prefill_failed(prefill, decode, request, e);
-        // P's instance not answering for its info fails the request as P does.
+        // P's instance not answering for its info, or with one that does not read, fails
+        // the request as P does.
         let adapter = &self
             .adapter_for(prefill)
             .await

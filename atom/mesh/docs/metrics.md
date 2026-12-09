@@ -191,12 +191,15 @@ to a worker (URL and DP rank) in router memory:
   idx2idx`, a failed prefill also releases the decode pin, although the decode
   was never sent. HTTP, PD and ext_proc routing report failures. gRPC routing
   reports a worker no connection can be made to and an ATOM worker's failure up
-  to its first answer. It reports no failure of a request sent to a vLLM or
-  SGLang worker: a call that does not open is answered 400, as a request that
-  could not be built, and a later failure arrives in the stream. For HTTP and PD
-  routing a body that breaks after a successful status is not a failure, nor for
-  gRPC a stream that breaks after its first answer; ext_proc also reports an
-  upstream reset or timeout after the response started;
+  to its first answer. With `--atom-grpc-session` an instance's Session that
+  ends fails every request open on it, and each it had not answered yet
+  releases its session's pin: an engine that dies shows that way. gRPC routing
+  reports no failure of a request sent to a vLLM or SGLang worker: a call that
+  does not open is answered 400, as a request that could not be built, and a
+  later failure arrives in the stream. For HTTP and PD routing a body that
+  breaks after a successful status is not a failure, nor for gRPC a stream that
+  breaks after its first answer; ext_proc also reports an upstream reset or
+  timeout after the response started;
 - `expired`: the session was idle for more than 120 minutes and is reassigned,
   still away from the workers it failed on since its last hit;
 - `rebalance`: only with `--dp-sticky-rebalance-factor` F, in a prefill pool:
