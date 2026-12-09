@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: MIT
-# Copyright (C) 2024-2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
 # Copyright (c) 2026 ATOM Project Contributors
 
 """With TBO on, a mixed batch takes the mixed split -- or refuses through `can_split`.
@@ -30,7 +30,7 @@ def _min_tokens(monkeypatch):
 
 
 class _Config:
-    def __init__(self, enable_tbo=True, enable_tbo_decode=True):
+    def __init__(self, enable_tbo=True, enable_tbo_decode=False):
         self.enable_tbo = enable_tbo
         self.enable_tbo_decode = enable_tbo_decode
 
