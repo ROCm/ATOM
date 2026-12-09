@@ -143,4 +143,6 @@ def register_backends(factory) -> None:
         reads_block_regions=offload_layout_reads_block_regions,
         # Dense and PAGE codecs preserve all planes.
         copies_whole_block_regions=True,
+        # No state tier, so no `keeps_draft_window_state`: a draft window kept
+        # as per-request state (`draft_window_refusal`) is refused with it.
     )

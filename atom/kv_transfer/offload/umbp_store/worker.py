@@ -21,8 +21,10 @@ to and from it through HIP IPC before it answers each call. What is UMBP's own:
   quarantined, and the pool's memory then outlives the worker (``pool.close``).
 * A put that raised may also leave the server copying from a slot into an
   object; this worker then loads nothing more from the server and marks it in
-  this process (``_distrust_store``, :mod:`.taint`). The mark is this
-  process's only: other worker processes and other engines are not told.
+  this process (``_distrust_store``, :mod:`.taint`). Other worker processes
+  and other engines are not told. The engine's scheduler is, through the
+  trust report each worker adds to every load terminal
+  (``_with_trust_reports``), and then stops reporting hits from the server.
 * No groups: each rank's object of a chunk is put, and evicted, on its own.
 * UMBP has no remove by key: the startup probe's object stays on the server
   until it is evicted.
@@ -37,6 +39,10 @@ from typing import Any
 
 import torch
 
+from atom.kv_transfer.disaggregation.types import (
+    ConnectorCompletion,
+    KVConnectorOutput,
+)
 from atom.kv_transfer.offload.kv_store import pool as _store_pool
 from atom.kv_transfer.offload.kv_store.client import CallRefused
 from atom.kv_transfer.offload.kv_store.keys import probe_key
@@ -72,6 +78,21 @@ class TransferSlotPool(_store_pool.TransferSlotPool):
 
     LABEL = "UMBP offload"
     SETTING_PREFIX = "umbp_store."
+
+
+class _TrustReportingPusher:
+    """The PP load-terminal pusher, adding the trust reports to each output
+    it pushes (`UMBPStoreOffloadConnector._with_trust_reports`)."""
+
+    def __init__(self, pusher: Any, add_reports: Any) -> None:
+        self._pusher = pusher
+        self._add_reports = add_reports
+
+    def try_send(self, output: KVConnectorOutput) -> bool:
+        return self._pusher.try_send(self._add_reports(output))
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._pusher, name)
 
 
 class UMBPStoreOffloadConnector(KVStoreOffloadConnector):
@@ -294,6 +315,42 @@ class UMBPStoreOffloadConnector(KVStoreOffloadConnector):
             "(UMBP gives no reason: evicted, or a failed RPC)"
         )
 
+    # -- trust reports -------------------------------------------------------
+    def get_finished(self) -> KVConnectorOutput:
+        return self._with_trust_reports(super().get_finished())
+
+    def _open_load_terminal_pusher(self) -> Any:
+        pusher = super()._open_load_terminal_pusher()
+        if pusher is None:
+            return None
+        return _TrustReportingPusher(pusher, self._with_trust_reports)
+
+    def _with_trust_reports(self, output: KVConnectorOutput) -> KVConnectorOutput:
+        """Add, for every load terminal in ``output``, whether this worker
+        still loads from its server (:data:`.taint.TRUST_CHANNEL`).
+
+        Every rank of every stage reports each load's terminal, through this
+        poll or the PP pusher, so each report reaches the same TP/PP quorum
+        as the terminal it rides with, and fails there if any rank no longer
+        trusts the server. The scheduler then marks the server in its own
+        process (`UMBPStoreOffloadScheduler.connector_completion`).
+        """
+        loads = output.finished_loading | output.failed_loading
+        if loads:
+            trusted = (
+                self._store_distrusted is None
+                and taint.reason(self._store_cfg.address) is None
+            )
+            output.connector_completions.update(
+                ConnectorCompletion(
+                    channel=taint.TRUST_CHANNEL,
+                    operation_id=operation,
+                    succeeded=trusted,
+                )
+                for operation in loads
+            )
+        return output
+
     # -- distrust ------------------------------------------------------------
     def _distrust_store(self, why: str) -> None:
         """Load nothing more from the server, and mark it in this process.
@@ -302,11 +359,12 @@ class UMBPStoreOffloadConnector(KVStoreOffloadConnector):
         quarantined slot into an object, and whether that copy can land in an
         object the server has since given to another key is not something
         UMBP documents. This worker stops loading, for good, and marks the
-        server in this process (:mod:`.taint`). The mark is this process's
-        only: other worker processes and other engines on the server go on
-        loading from it, and a restarted engine does too. A load needs every
-        rank's chunks, so every load of this engine fails and its request
-        prefills. Saves go on.
+        server in this process (:mod:`.taint`). Other worker processes and
+        other engines on the server go on loading from it, and a restarted
+        engine does too. A load needs every rank's chunks, so every load of
+        this engine fails and its request prefills; the first one to report
+        carries this worker's distrust to the scheduler, which stops reporting
+        hits from the server (`_with_trust_reports`). Saves go on.
         """
         address = self._store_cfg.address
         taint.mark(address, why)
@@ -314,9 +372,10 @@ class UMBPStoreOffloadConnector(KVStoreOffloadConnector):
             logger.error(
                 "UMBP offload: %s, and the server at %s may still be copying it "
                 "into an object. This worker loads nothing more from that "
-                "server and marks it in this process only; other processes and "
-                "engines are not told. Every load of this engine prefills "
-                "instead; restart the server, then the engine, to load again",
+                "server and marks it in this process; other engines are not "
+                "told. Every load of this engine prefills instead, and its "
+                "scheduler stops reporting hits once a load reports the mark; "
+                "restart the server, then the engine, to load again",
                 why,
                 address,
             )

@@ -9,8 +9,17 @@ every client of the Store sees. UMBP has no pinned or metadata-only object,
 so the mark here is **this process's only**: a worker that marks a server
 stops loading from it, and so does anything else in the same process that
 asks (another worker built in it, a scheduler sharing it). Other worker
-processes, the scheduler process and other engines on the server are not
-told, and nothing survives a restart of this process.
+processes and other engines on the server are not told, and nothing
+survives a restart of this process.
+
+The engine's scheduler, in a process of its own, learns it through the load
+terminals: with each one a worker reports on `TRUST_CHANNEL` whether it still
+loads from its server, and the TP/PP aggregation fails the report if any
+rank does not. The scheduler then marks the server in its own process, and
+its lookups hold nothing from it
+(`UMBPStoreOffloadScheduler.connector_completion`). After a mark, only the
+hits this engine looked up before the first such report arrived still go to
+a load, which fails, and the request prefills.
 
 A worker marks its server when a put raised: such a call promises nothing
 about the copy the server may still be making from the worker's buffer, and
@@ -22,6 +31,9 @@ engine, to load from it again.
 from __future__ import annotations
 
 import threading
+
+# The connector-completion channel of the workers' per-load trust reports.
+TRUST_CHANNEL = "umbp_store.server_trust"
 
 _lock = threading.Lock()
 # Server address -> why this process does not load from it.
@@ -43,4 +55,4 @@ def reason(address: str) -> str | None:
         return _TAINTED.get(address)
 
 
-__all__ = ["mark", "reason"]
+__all__ = ["TRUST_CHANNEL", "mark", "reason"]

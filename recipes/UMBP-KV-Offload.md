@@ -253,6 +253,12 @@ These are open with the Mori team; the connector works around each of them:
   registers one staging region per worker and deregisters it only at close.
 - **Server restarts lose the pool.** There is no reconnect; restart ATOM with
   the server.
+- **No marker object.** A put that raised may leave the server copying into
+  an object, so the worker that saw it loads nothing more from that server.
+  The engine's next load reports this to its scheduler, which then reports
+  no hit from the server; only hits looked up before that report go to a
+  load, which fails, and the request prefills. Other engines on the server
+  are not told. Restart the server, then the engines, to load from it again.
 - **No deadline on put and get.** Lookups are bounded by
   `umbp_store.lookup_timeout_ms`, but Mori has no deadline for
   `batch_put_from_ptr` / `batch_get_into_ptr`: a server that stops answering

@@ -9,7 +9,8 @@ store-agnostic :class:`KVStoreOffloadScheduler`'s. This module answers the one
 question it asks a transport, how much of a prompt the server holds. Unlike a
 Mooncake Store: one server instead of pools, no read leases (a UMBP lookup
 holds nothing, so nothing is renewed before a load; the base dispatches it as
-it is), and no cross-client taint marker (see :mod:`.taint`).
+it is), and no cross-client taint marker (see :mod:`.taint`): a worker's mark
+reaches this scheduler with the load terminals instead (`connector_completion`).
 """
 
 from __future__ import annotations
@@ -18,6 +19,7 @@ import logging
 import time
 from typing import Any
 
+from atom.kv_transfer.disaggregation.types import ConnectorCompletion
 from atom.kv_transfer.offload import config as offcfg
 from atom.kv_transfer.offload._offload_common import validated_kv_role
 from atom.kv_transfer.offload.kv_store import scheduler as _store_scheduler
@@ -65,8 +67,9 @@ class _ServerLookup(StoreLookupBase):
     lookup raised or was slow.
 
     A server this process has marked (:mod:`.taint`) holds nothing for the
-    lookups. The mark is this process's only; the workers, which place it,
-    refuse their own loads either way.
+    lookups. The workers, which mark it in their own processes, refuse their
+    own loads either way; this process marks it once a load terminal reports
+    that a worker did (`UMBPStoreOffloadScheduler.connector_completion`).
 
     The client is opened on the first lookup, not at construction: every PP
     stage builds a scheduler, and only the head ever schedules. A lookup
@@ -207,6 +210,30 @@ class UMBPStoreOffloadScheduler(KVStoreOffloadScheduler):
             ),
             endpoint=f"server={cfg.address}",
         )
+        self._address = cfg.address
+
+    def connector_completion(self, completion: ConnectorCompletion) -> bool | None:
+        """Take a load's trust report (:data:`.taint.TRUST_CHANNEL`), else the
+        base's channels.
+
+        A failed report means a worker of this engine loads nothing more from
+        the server (a put raised there): mark it in this process too, so the
+        lookups report no hit from it and no later request waits on a load
+        that rank would refuse. A handled report is not a save terminal.
+        """
+        if completion.channel != taint.TRUST_CHANNEL:
+            return super().connector_completion(completion)
+        if not completion.succeeded and taint.mark(
+            self._address, "a worker of this engine loads nothing more from it"
+        ):
+            logger.error(
+                "UMBP offload: a worker of this engine loads nothing more from the "
+                "server at %s (a put raised there); this engine's lookups report "
+                "no hit from it from now on. Restart the server, then the engine, "
+                "to load from it again",
+                self._address,
+            )
+        return None
 
 
 __all__ = ["UMBPStoreOffloadScheduler", "require_monotonic_clock_id"]

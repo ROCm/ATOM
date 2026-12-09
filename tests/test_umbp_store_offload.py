@@ -53,7 +53,9 @@ from kv_store_test_support import source_safe as _safe
 from kv_store_test_support import stored as _store
 
 from atom.config import ParallelConfig
+from atom.kv_transfer.disaggregation.aggregator import KVOutputAggregator
 from atom.kv_transfer.disaggregation.factory import KVConnectorFactory
+from atom.kv_transfer.disaggregation.types import ConnectorCompletion, KVConnectorOutput
 from atom.kv_transfer.offload.kv_store import keys
 from atom.kv_transfer.offload.kv_store import pool as pool_mod
 from atom.kv_transfer.offload.metadata import LoadSpec
@@ -369,6 +371,13 @@ def test_registered_as_an_offload_backend_with_both_halves(server):
         assert server.clients == []  # nobody connects before it has to
     finally:
         worker.close()
+
+
+def test_keeps_no_draft_window_state():
+    """No state tier: a draft window kept as per-request state stays refused
+    with it (`draft_window_refusal`)."""
+    assert "umbp_store" not in KVConnectorFactory.draft_window_state_connectors()
+    assert not KVConnectorFactory.topology_keeps_draft_window_state(_config())
 
 
 def test_m3_reads_the_page_regions_and_dense_does_not():
@@ -837,7 +846,7 @@ def test_a_put_that_raises_marks_the_server_in_this_process_only(
     server.raise_on = None
     worker.get_finished()
     assert worker._pool.quarantined("save") == 2
-    assert "marks it in this process only" in caplog.text
+    assert "marks it in this process" in caplog.text
     assert taint.reason(ADDRESS) is not None
     # Nothing was put on the server to mark it.
     assert set(server.at()) == {_key(stored.chunk_hashes, i) for i in range(2)}
@@ -848,13 +857,127 @@ def test_a_put_that_raises_marks_the_server_in_this_process_only(
     # Another worker of this process sees the process's mark, and stops too.
     same_process._do_load_req(load)
     assert same_process.get_finished().failed_loading == {load.load_operation}
-    # One of another server does not; nor would another process (not told).
+    # One of another server does not; nor would another worker process.
     elsewhere._do_load_req(load)
     assert elsewhere.get_finished().finished_loading == {load.load_operation}
     # Saves go on.
     later = _save_req(52, 16, offset=200)
     worker._do_save_req(later)
     assert _store(later.save_operation) in worker.get_finished().connector_completions
+
+
+def _trust(operation, trusted):
+    return ConnectorCompletion(
+        channel=taint.TRUST_CHANNEL, operation_id=operation, succeeded=trusted
+    )
+
+
+def test_a_workers_mark_reaches_the_scheduler_with_a_load_terminal(
+    server, make_worker, monkeypatch, caplog
+):
+    """The workers and the scheduler run in separate processes. Each load
+    terminal carries the worker's trust report; one rank's distrust fails the
+    TP quorum, and the scheduler then marks the server in its own process, so
+    later lookups hold nothing and no request waits on a doomed load."""
+    worker, _ = make_worker(save_slots=8)
+    stored = _save_req(60, 16)
+    worker._do_save_req(stored)
+    worker.get_finished()
+    scheduler = UMBPStoreOffloadScheduler(_config())
+    namespace = store_namespace(_config(), CHUNK)
+    for index in range(2):
+        server.at()[_key(_hashes(16), index, namespace=namespace)] = b""
+    lookup = scheduler._lookup_client
+    assert lookup.lookup(_seq(0, 16)) == 2 * CHUNK
+
+    def to_scheduler(worker_output, peer_output):
+        aggregated = KVOutputAggregator(world_size=2).aggregate(
+            [worker_output, peer_output]
+        )
+        # The scheduler's process holds none of the worker process's marks.
+        marks = dict(taint._TAINTED)
+        monkeypatch.setattr(taint, "_TAINTED", scheduler_marks)
+        try:
+            out = scheduler.process_completions(aggregated)
+        finally:
+            monkeypatch.setattr(taint, "_TAINTED", marks)
+        assert out.connector_completions == set()
+
+    scheduler_marks = {}
+    # A trusted load: the report succeeds, and the scheduler keeps its hits.
+    first = _load_req(60, hbm=0, lmc=16, block_ids=[8, 9, 10, 11])
+    worker._do_load_req(first)
+    reported = worker.get_finished()
+    assert reported.finished_loading == {first.load_operation}
+    assert reported.connector_completions == {_trust(first.load_operation, True)}
+    with caplog.at_level(logging.WARNING, logger="atom"):
+        to_scheduler(
+            reported,
+            KVConnectorOutput(
+                finished_loading={first.load_operation},
+                connector_completions={_trust(first.load_operation, True)},
+            ),
+        )
+    assert "unhandled offload completion channel" not in caplog.text
+    assert scheduler_marks == {}
+
+    # A put raises in the worker's process: its next load is refused there.
+    server.raise_on = "put"
+    worker._do_save_req(_save_req(61, 16, offset=100))
+    server.raise_on = None
+    worker.get_finished()
+    second = _load_req(60, hbm=0, lmc=16, block_ids=[8, 9, 10, 11])
+    worker._do_load_req(second)
+    reported = worker.get_finished()
+    assert reported.failed_loading == {second.load_operation}
+    assert reported.connector_completions == {_trust(second.load_operation, False)}
+    # The other TP rank did not mark the server and loaded its chunks.
+    with caplog.at_level(logging.ERROR, logger="atom"):
+        to_scheduler(
+            reported,
+            KVConnectorOutput(
+                finished_loading={second.load_operation},
+                connector_completions={_trust(second.load_operation, True)},
+            ),
+        )
+    assert "report no hit from it" in caplog.text
+    assert ADDRESS in scheduler_marks
+    monkeypatch.setattr(taint, "_TAINTED", scheduler_marks)
+    assert lookup.lookup(_seq(0, 16)) == 0
+
+
+def test_the_pp_pusher_carries_the_trust_report(server, make_worker, monkeypatch):
+    """Under PP a stage pushes its load terminals to the head instead of
+    keeping them for the poll; the trust report rides in the same push."""
+    from atom.kv_transfer.offload.kv_store import worker as store_worker_mod
+
+    pushed = []
+
+    class FakePusher:
+        def __init__(self, pp_rank, address):
+            self.pp_rank = pp_rank
+
+        def try_send(self, output):
+            pushed.append(output)
+            return True
+
+        def close(self):
+            pass
+
+    monkeypatch.setattr(store_worker_mod, "stages_push_load_terminals", lambda c: True)
+    monkeypatch.setattr(store_worker_mod, "PPKVStatusPusher", FakePusher)
+    worker, _ = make_worker(save_slots=8)
+    worker._load_terminal_pusher = worker._open_load_terminal_pusher()
+    assert worker._load_terminal_pusher.pp_rank == 0
+    worker._do_save_req(_save_req(70, 16))
+    worker.get_finished()
+    taint.mark(ADDRESS, "a put raised")
+    load = _load_req(70, hbm=0, lmc=16, block_ids=[8, 9, 10, 11])
+    worker._do_load_req(load)
+    [output] = pushed
+    assert output.failed_loading == {load.load_operation}
+    assert output.connector_completions == {_trust(load.load_operation, False)}
+    assert worker.get_finished().connector_completions == set()
 
 
 # --- startup and close -------------------------------------------------------
