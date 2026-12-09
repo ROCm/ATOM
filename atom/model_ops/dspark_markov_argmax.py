@@ -636,8 +636,9 @@ def _markov_step_atomic(
     BLOCK_K: tl.constexpr,
 ):
     """One block position in one launch: the previous position's cross-rank
-    winner (tile 0 also writes it into the previous column and resets this
-    rank's previous packed best), the bias GEMV of `markov_logits_tile_of`,
+    winner (tile 0 also writes it into the previous column and, with more
+    than one rank, resets this rank's previous packed best; one rank's words
+    are reset by `_markov_last_atomic`), the bias GEMV of `markov_logits_tile_of`,
     and each tile's (max, lowest id) folded into the row's packed best by
     ``atomic_max`` in place of stage 2. The same values and tie rule, so the
     same ids."""
