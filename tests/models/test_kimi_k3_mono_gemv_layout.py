@@ -153,3 +153,24 @@ def test_unknown_architecture_has_no_inferred_backend():
     )
     with pytest.raises(ValueError, match="no Kimi GEMV layout"):
         layout.layout_for(future)
+
+
+def test_tdm_half_slabs_halve_every_slab_of_lds():
+    # 512-column slabs (the default) keep their LDS; half slabs (256 columns,
+    # each row padded the same 8 BF16) halve tokens and weights alike, which is
+    # how K2-DP's 112- and 128-row groups keep four weight slabs ahead.
+    assert layout.tdm_task_words() == layout.ROWS * (512 + layout.LDS_PAD) // 2
+    assert layout.tdm_task_words(slab=256) == layout.ROWS * (256 + layout.LDS_PAD) // 2
+    assert layout.tdm_lds_words(96, 2, depth=2) == (2 * 96 * 260, 3 * 2 * 4160)
+    assert layout.tdm_lds_words(96, 2, depth=2, slab=512) == layout.tdm_lds_words(
+        96, 2, depth=2
+    )
+    assert layout.tdm_lds_words(128, 2, depth=4, slab=256) == (
+        2 * 128 * 132,
+        5 * 2 * 2112,
+    )
+    budget = 320 * 1024 // 4
+    assert sum(layout.tdm_lds_words(112, 2, depth=1)) <= budget
+    assert sum(layout.tdm_lds_words(112, 2, depth=2)) > budget
+    assert sum(layout.tdm_lds_words(128, 2, depth=1)) > budget
+    assert sum(layout.tdm_lds_words(128, 2, depth=4, slab=256)) <= budget

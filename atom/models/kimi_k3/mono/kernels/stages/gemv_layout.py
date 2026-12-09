@@ -54,11 +54,11 @@ TDM_FP8_SCALE_WORDS = 256
 TDM_CLUSTER = 4
 
 
-def tdm_task_words(fp8: bool = False) -> int:
-    """i32 LDS words of one weight task's slab: padded BF16 rows, or the FP8
-    preshuffled slab as one unpadded block."""
+def tdm_task_words(fp8: bool = False, slab: int = TDM_SLAB) -> int:
+    """i32 LDS words of one weight task's ``slab``-column slab: padded BF16
+    rows, or the FP8 preshuffled slab as one unpadded block."""
 
-    return ROWS * TDM_SLAB // 4 if fp8 else ROWS * TDM_ROW_STRIDE // 2
+    return ROWS * slab // 4 if fp8 else ROWS * (slab + LDS_PAD) // 2
 
 
 def tdm_lds_words(
@@ -68,13 +68,15 @@ def tdm_lds_words(
     depth: int = TDM_DEPTH,
     group: int = 1,
     token_steps: int = 2,
+    slab: int = TDM_SLAB,
 ) -> tuple[int, int]:
     """``(token, weight)`` i32 LDS words of the TDM GEMV for one CTA, walking
-    K ``group`` slabs a step, the tokens of ``token_steps`` steps resident."""
+    K ``group`` slabs of ``slab`` columns a step, the tokens of
+    ``token_steps`` steps resident."""
 
     return (
-        token_steps * group * rows * TDM_ROW_STRIDE // 2,
-        (depth + group) * tasks * tdm_task_words(fp8)
+        token_steps * group * rows * (slab + LDS_PAD) // 2,
+        (depth + group) * tasks * tdm_task_words(fp8, slab)
         + (TDM_FP8_SCALE_WORDS if fp8 else 0),
     )
 

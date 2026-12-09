@@ -21,8 +21,8 @@ BF16 = torch.bfloat16
 
 @pytest.fixture(
     scope="module",
-    params=[64, 80, 96, 112],
-    ids=["groups64", "groups80", "groups96", "groups112"],
+    params=[64, 80, 96, 112, 128],
+    ids=["groups64", "groups80", "groups96", "groups112", "groups128"],
 )
 def kernels(request):
     chip_info = pytest.importorskip("aiter.jit.utils.chip_info")
