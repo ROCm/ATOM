@@ -33,7 +33,6 @@ from atom.mono.runtime.code_objects import COMPILED_CODE
 from atom.mono.runtime.consensus import MonoUnsupported, bind_agreed
 from atom.mono.runtime.lifecycle import owned_peer_buffer
 from atom.mono.runtime.step_kernels import StepKernels
-from atom.utils import envs
 from atom.utils.forward_context import get_forward_context
 
 logger = logging.getLogger("atom")
@@ -196,10 +195,10 @@ def bind_verify_head(fallback: ArgmaxVerifyHead, max_rows: int) -> VerifyHead:
     lm_head: ParallelLMHead = fallback.lm_head
     tp = get_tp_group()
     bound = []
-    # A deployment where the launch loses to ATOM's picks past some width caps
-    # its steps there; wider steps take `fallback`.
-    cap = envs.ATOM_MONO_ARGMAX_VERIFY_HEAD_MAX_ROWS
-    if cap > 0:
+    # A model whose launch loses to ATOM's picks past some width caps it on its
+    # head (`ParallelLMHead.mono_verify_max_rows`); wider steps take `fallback`.
+    cap = lm_head.mono_verify_max_rows
+    if cap is not None:
         if cap < fallback.verifiers.rq:  # serves no step: whole requests only
             logger.info(
                 "mono LM head not bound: cap %d rows is below one request (%d rows)",

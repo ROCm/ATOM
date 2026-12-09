@@ -1,9 +1,9 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
 # Copyright (c) 2026 ATOM Project Contributors
-"""``ATOM_MONO_ARGMAX_VERIFY_HEAD_MAX_ROWS`` caps the rows the shared mono LM
-head is bound for (``bind_verify_head``), so wider verify steps take ATOM's picks;
-``0`` keeps the runner's own width; a cap below one request (``rq`` rows)
+"""A head's ``mono_verify_max_rows`` caps the rows the shared mono LM head is
+bound for (``bind_verify_head``), so wider verify steps take ATOM's picks;
+``None`` keeps the runner's own width; a cap below one request (``rq`` rows)
 binds nothing."""
 
 from types import SimpleNamespace
@@ -32,13 +32,13 @@ def bound_rows(monkeypatch):
     monkeypatch.setattr(head.MonoLmHead, "bind", staticmethod(bind))
     monkeypatch.setattr(head, "MonoArgmaxVerifyHead", lambda h, fb, g: h)
     fallback = SimpleNamespace(
-        lm_head=SimpleNamespace(weight=None, bias=None),
+        lm_head=SimpleNamespace(weight=None, bias=None, mono_verify_max_rows=None),
         verifiers=SimpleNamespace(rq=8),
         input_ids=None,
     )
 
-    def ask(cap: int, runner_rows: int) -> int | None:
-        monkeypatch.setattr(head.envs, "ATOM_MONO_ARGMAX_VERIFY_HEAD_MAX_ROWS", cap)
+    def ask(cap: int | None, runner_rows: int) -> int | None:
+        fallback.lm_head.mono_verify_max_rows = cap
         seen.clear()
         got = head.bind_verify_head(fallback, runner_rows)
         if got is fallback:
@@ -51,7 +51,7 @@ def bound_rows(monkeypatch):
 
 
 def test_no_cap_keeps_the_runner_width(bound_rows):
-    assert bound_rows(cap=0, runner_rows=128) == 128
+    assert bound_rows(cap=None, runner_rows=128) == 128
 
 
 def test_the_cap_narrows_the_bound_width(bound_rows):

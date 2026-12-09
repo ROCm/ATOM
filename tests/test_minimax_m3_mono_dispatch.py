@@ -176,10 +176,16 @@ def _step(n, pos_dtype=torch.int64):
     return torch.zeros(n, dtype=torch.long), torch.zeros(n, dtype=pos_dtype)
 
 
-@pytest.mark.parametrize("n", [1, 2, 3, 4, 5, 12, 16])
-def test_decode_steps_of_up_to_max_tokens_are_taken(monkeypatch, n):
+@pytest.mark.parametrize("n", [1, 2, 3, 4, 5, 8])
+def test_decode_steps_of_up_to_mono_max_rows_are_taken(monkeypatch, n):
     md = _forward_context(_decode_md(rows=16))
     assert _mono(monkeypatch, md).supports(*_step(n), None, None)
+
+
+@pytest.mark.parametrize("n", [9, 12, 16])
+def test_decode_steps_past_mono_max_rows_take_the_regular_path(monkeypatch, n):
+    md = _forward_context(_decode_md(rows=16))
+    assert not _mono(monkeypatch, md).supports(*_step(n), None, None)
 
 
 def test_a_kernel_no_rank_could_build_is_declined_at_every_width(monkeypatch):
@@ -278,7 +284,7 @@ def test_ragged_dspark_is_refused(native, mode):
     assert dispatch._config_refusal(cfg) == "DSpark confidence schedule / ragged"
 
 
-@pytest.mark.parametrize("q, reqs", [(2, 1), (2, 2), (3, 1), (4, 1), (8, 1), (8, 2)])
+@pytest.mark.parametrize("q, reqs", [(2, 1), (2, 2), (3, 1), (4, 1), (4, 2), (8, 1)])
 def test_speculative_verify_steps_are_taken(monkeypatch, q, reqs):
     slots = torch.zeros(q * reqs, dtype=torch.int64)
     md = _forward_context(_decode_md(rows=reqs, slots=slots, max_query_len=q))

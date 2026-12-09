@@ -1635,6 +1635,9 @@ class MiniMaxM3SparseForCausalLM(nn.Module):
                 org_num_embeddings=config.vocab_size,
                 prefix=maybe_prefix(prefix, "lm_head"),
             )
+            # MI355X TP4 DSpark k=7: past one request (8 rows) the mono LM head
+            # launch is slower than ATOM's picks (64 rows: 136.7 vs ~118.5 us)
+            self.lm_head.mono_verify_max_rows = 8
         else:
             self.lm_head = PPMissingLayer()
 
@@ -1682,7 +1685,7 @@ class MiniMaxM3SparseForCausalLM(nn.Module):
         **_: object,
     ) -> torch.Tensor | IntermediateTensors:
         # Outside the compiled MiniMaxM3Model on purpose: a supported decode step of
-        # up to MAX_TOKENS tokens runs the mono kernels, everything else the
+        # up to MONO_MAX_ROWS tokens runs the mono kernels, everything else the
         # original model.
         if self._mono.supports(
             input_ids, positions, intermediate_tensors, inputs_embeds

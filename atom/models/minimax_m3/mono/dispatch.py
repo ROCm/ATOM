@@ -3,7 +3,7 @@
 """Which MiniMax-M3 forwards take the mono path.
 
 The configuration is checked once; a step is then routed to mono only when it is
-a decode of 1..MAX_TOKENS tokens (a cudagraph's pad rows counted; a speculative
+a decode of 1..MONO_MAX_ROWS tokens (a cudagraph's pad rows counted; a speculative
 verify's q tokens of a request count as q).
 The attention linears may be the checkpoint's native MXFP8 1x32 (no online quantization) or the ptpc-FP8
 requantization: ``weights.SparseMoeLayer`` decides per model, the runner builds the matching K1 / K4
@@ -35,6 +35,12 @@ from atom.utils import envs
 from atom.utils.forward_context import get_forward_context
 
 logger = logging.getLogger("atom")
+
+# The largest decode step (rows, pad rows included) routed to mono; the kernels
+# serve up to MAX_TOKENS, but on MI355X TP4 a 9..16-row step (DSpark k=7 B2) is
+# faster on the regular per-layer path.
+MONO_MAX_ROWS = 8
+assert MONO_MAX_ROWS <= MAX_TOKENS
 
 
 def _uses_dspark(atom_config) -> bool:
@@ -125,7 +131,7 @@ class MonoDecode:
         n = input_ids.numel()  # a cudagraph's pad rows included
         if intermediate_tensors is not None or inputs_embeds is not None:
             return False
-        if not 1 <= n <= MAX_TOKENS:
+        if not 1 <= n <= MONO_MAX_ROWS:
             return False
         # the kernels read every token's position and slot as an int64's low word
         if positions.dtype != torch.int64:
