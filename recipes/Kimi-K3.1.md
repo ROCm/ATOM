@@ -161,6 +161,7 @@ python -m atom.entrypoints.openai_server \
   |---|---:|---:|---:|---:|---|
   | C1 | 1 | 7 | 0 | - | |
   | C12 | 7 | 5 | 32 | - | |
+  | C32 | 20 | 5 | 32 | 24 | |
   | C48 | 42 | 5 | 24 | 16 | |
   | C64 | 50 | 4 | 12 | 10 | `--gpu-memory-utilization 0.93` |
 - KV offload: LMCache MP server with a 1600 GB L1 (`--chunk-size 1024`,
