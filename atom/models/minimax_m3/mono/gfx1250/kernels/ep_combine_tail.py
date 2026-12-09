@@ -170,7 +170,7 @@ def _arrive_and_wait(
     workgroup_barrier()
     # The arrival: tid 0 (wave 0) as before, or with early_push lane 0 of wave 1, so the poll in wave 0 below
     # never waits for its return (the wait counters are per wave).
-    if tid == (WAVE if early_push else 0):
+    if tid == int(bool(early_push)) * WAVE:  # no IfExp: the AST rewriter would trace it
         old = fx.Int32(comm_ops.atomic_add_agent(addr_count, fx.Int32(1)))
         if old == n_blocks - fx.Int32(1):
             buffer_store(phase + arith.constant(1, type=T.i64), rs_flag, 0)
