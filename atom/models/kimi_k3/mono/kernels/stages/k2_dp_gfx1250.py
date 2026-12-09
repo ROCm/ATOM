@@ -53,10 +53,13 @@ ROWS = 16
 # Token rows one TDM pipeline holds: four M16 tiles by default, the widest
 # ``gemv_tdm.project`` is measured for. 80 (five) still fits its LDS with both
 # token slabs and every weight stage, and walks a 160-row step in two groups,
-# reading the weights twice rather than three times. The host builds the sizes
-# its width policy uses (``mono.k2_dp.WIDTH_POLICY``).
+# reading the weights twice rather than three times. 96 (six) fits once the
+# pipeline keeps two weight slabs ahead instead of three, 112 (seven) with one
+# (``_depth``): steps of c192's ~16-22 requests x a k=4 verify then read the
+# weights once. The host builds the sizes its width policy uses
+# (``mono.k2_dp.WIDTH_POLICY``).
 GROUP_ROWS = 64
-GROUP_ROWS_CHOICES = (64, 80)
+GROUP_ROWS_CHOICES = (64, 80, 96, 112)
 # The widest step the buffers are sized for (a DP rank's rows: running requests
 # times the verify width). Wider steps take the production GEMMs.
 MAX_ROWS = 512
@@ -92,14 +95,31 @@ class DpProjectionKernel:
     launch_count: int = 1
 
 
+def _depth(group_rows: int) -> int:
+    """The weight slabs a group's TDM pipeline keeps in flight ahead of the one
+    it multiplies: ``gemv_tdm``'s default where the group's two token slabs and
+    every weight stage fit a CTA's LDS, else 2 (a 96-row group: 2 x 96 token
+    rows and 3 slabs of both tasks), else 1 (a 112-row group). Fewer slabs in
+    flight stream the weights slower (a 96-row step: 12.2 us at depth 2, 15.3 at
+    depth 1), but still beat reading them twice."""
+
+    for depth in (gemv_tdm.DEPTH, 2, 1):
+        words = sum(tdm_lds_words(group_rows, TASKS, depth=depth))
+        if 4 * words <= GFX1250.max_workgroup_lds_bytes:
+            return depth
+    raise ValueError(f"K2-DP group rows {group_rows}: no TDM depth fits the LDS")
+
+
 def _overlay_lds(group_rows: int):
     """The CTA's LDS: the GEMV's, with both tasks' accumulators of every tile
     of a group overlaying it (the two do not fit side by side): they are written
     once every wave is past its last read of it."""
 
+    words = sum(tdm_lds_words(group_rows, TASKS, depth=_depth(group_rows)))
+
     @fx.struct
     class GemvLds:
-        gemv: fx.Array[fx.Int32, sum(tdm_lds_words(group_rows, TASKS)), 16]
+        gemv: fx.Array[fx.Int32, words, 16]
 
     @fx.struct
     class RedLds:
@@ -151,6 +171,7 @@ def _project_groups(
             [row0, row0 + ROWS],
             lane,
             wave,
+            depth=_depth(group_rows),
             valid=valid,
             weight_cache_policy=_KEEP_WEIGHTS,
         )
