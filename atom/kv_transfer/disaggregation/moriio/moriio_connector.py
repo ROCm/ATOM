@@ -2206,8 +2206,10 @@ class MoRIIOConnectorMetadata(ConnectorMetadata):
 
     def __init__(self) -> None:
         super().__init__()
-        # Transfer id -> (live slot, transfer slot), copied by the runner this step.
-        self.state_stages: dict[TransferId, tuple[int, int]] = {}
+        # seq.id -> (live slot, transfer slot), copied by the runner this step.
+        # Keyed by seq.id (`stage_state_for_send`), the same id as
+        # `batch.req_ids` and the runner's `_final_chunk_ready`.
+        self.state_stages: dict[int, tuple[int, int]] = {}
 
 
 class MoRIIOConnectorScheduler(KVConnectorSchedulerBase):
@@ -2245,7 +2247,8 @@ class MoRIIOConnectorScheduler(KVConnectorSchedulerBase):
         # the claim is taken in `request_finished` rather than at alloc.
         self._awaiting_send: set[str] = set()
         # Producer: state copies into transfer slots, until the next metadata.
-        self._state_stages: dict[TransferId, tuple[int, int]] = {}
+        # Keyed by seq.id, not a transfer id (`stage_state_for_send`).
+        self._state_stages: dict[int, tuple[int, int]] = {}
         self._has_transfer_slots = config.state_transfer_slots > 0
         if self._has_transfer_slots:
             self.build_connector_meta = self._build_staging_connector_meta
@@ -2269,6 +2272,15 @@ class MoRIIOConnectorScheduler(KVConnectorSchedulerBase):
             return len(seq.prompt_token_ids), True
 
         return 0, False
+
+    def pd_receive_block_offset(self, seq, num_blocks, num_cached_blocks):
+        """A receive here writes every block from the first
+        (`_rejects_transfer_subset`), so none of the prefix `allocate` would
+        claim stays shared: the scheduler gives the receive private blocks."""
+        params = seq.kv_transfer_params or {}
+        if self.is_producer or not params.get("do_remote_prefill"):
+            return None
+        return 0
 
     def supplies_state(self, seq: Sequence) -> bool:
         """A receive's producer writes each state slot whole (`_register_state`)."""

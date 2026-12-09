@@ -305,11 +305,13 @@ def test_pd_checks_physical_layout_before_writing(
         _block_head_major_runs=(),
         _per_block_bytes_list=[r.unit_bytes for r in src],
         _MAX_RDMA_ENTRIES_PER_BATCH=4096,
+        _MAX_RDMA_CHUNK_BYTES=2 * 1024 * 1024 * 1024 - 64 * 1024,
         _rdma_write=writes,
     )
-    connector._block_plan = types.MethodType(
-        mooncake_page_writer["_block_plan"], connector
-    )
+    for name in ("_block_plan", "_rdma_chunk_units", "_block_runs"):
+        setattr(
+            connector, name, types.MethodType(mooncake_page_writer[name], connector)
+        )
     request = {
         "consumer_block_base_addrs": [r.base_addr for r in dst],
         "consumer_block_bpb": [r.unit_bytes for r in dst],

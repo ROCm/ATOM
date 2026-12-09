@@ -1124,6 +1124,17 @@ class ChunkedOffloadSchedulerBase(OffloadSchedulerMixin, KVConnectorSchedulerBas
         self._perf_maybe_log()
         return meta
 
+    def build_load_meta(self) -> LMCacheOffloadMetadata:
+        """`build_connector_meta` without the saves, for workers that are
+        inside a forward (`load_wait.OffloadLoadWait`). A save's source fence
+        is recorded on the forward stream, behind the forward that computed
+        its tokens, so saves leave with a step's own metadata only."""
+        do_save, self._do_save = self._do_save, False
+        try:
+            return self.build_connector_meta()
+        finally:
+            self._do_save = do_save
+
     def should_defer_free(self, seq) -> bool:
         if self._has_active_load(seq):
             return True

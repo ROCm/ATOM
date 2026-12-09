@@ -89,6 +89,7 @@ from atom.models.deepseek_v41.mono.kernels.peer_layout import (
     step_epoch,
 )
 from atom.models.deepseek_v41.mono.sources import SOURCES
+from atom.mono.device.kernargs import arg_fields
 from atom.mono.device.ops import (
     CM_DEV,
     bf16_words,
@@ -102,11 +103,11 @@ from atom.mono.device.ops import (
 from atom.mono.device.ranks import group_view
 from atom.mono.device.stamps import stamp, stamp_begin, stamp_flush
 from atom.mono.device.sync import Mailbox, preg, publish
-from atom.mono.plan.build_key import key_tuple
+from atom.mono.plan.build_key import key_tuple, parallel_tag
 from atom.mono.plan.execution import BLOCKS, THREADS
 from atom.mono.plan.layout import pair_layout
 from atom.mono.plan.shard import own_count
-from atom.mono.runtime.abi import KernelAbi
+from atom.mono.runtime.abi import KernelAbi, kernarg_fields, python_signature
 from atom.mono.runtime.kernels import builds
 
 _CURRENT_STREAM = fx.Stream(None)
@@ -168,6 +169,8 @@ class LayerPostBuild:
     # the next pre, pushed to every rank's CG plane 0 at the draft head's tag
     # (``DraftHeadBuild.layer_pushes``)
     collapse_out: bool = False
+    # a layer's window ring slots (``AttnPostBuild.ring_slots``)
+    ring_slots: int = 128
 
     def __post_init__(self):
         assert not (
@@ -223,6 +226,7 @@ class LayerPostBuild:
             attn_sel=self.attn_sel,
             block_rows=self.block_rows,
             attn_mla_rowgroup=self.attn_mla_rowgroup,
+            ring_slots=self.ring_slots,
         )
         moe_diag = self.diag_off - moe_base(key_a) if self.diag_off >= 0 else -1
         key_b = MoeBuild(
@@ -510,10 +514,6 @@ def build_layer_post(key: LayerPostBuild):
     Halves = lds_union("K2Lds", members | {"moe": moe_smem(sm, rs)})
     # the symbol's marks of the options a build may leave off
     marks = {}
-    if key.ep > 1:
-        marks["ep"] = key.ep
-    if key.moe_tp > 1:
-        marks["mtp"] = key.moe_tp
     if key.experts_mega:
         marks["mg"] = 1
     if key.attn_mla_rowgroup:
@@ -529,7 +529,7 @@ def build_layer_post(key: LayerPostBuild):
         "v41_layer_post", s=s, e=rs.experts, k=rs.topk, tl=int(timeline),
         ix=int(key.index_bound_max > 0), i4=int(key.index_fp4),
         im=int(key.index_mfma), tpar=int(key.tok_par), sh=int(key.shard),
-        **marks,
+        **marks, **parallel_tag(key.tp, key.ep, key.moe_tp),
     )  # fmt: skip
 
     @flyc.kernel(name=name, known_block_size=[THREADS, 1, 1])
@@ -537,14 +537,12 @@ def build_layer_post(key: LayerPostBuild):
         iact: Int32, iq: Int64, iw: Int64, plane: Int64, iqs: Int64,
         pscale: Int64, iplan: Int64, itab: Int64,
         itab_stride: Int32, itab_len: Int32, ibatch: Int64, ishift: Int32,
-        ibound: Int64, ilog: Int64,
-        lstride: Int32, isel: Int64, icand: Int64, ilift: Int32, iprod: Int32,
-        ibmax: Int64, bstride: Int32, icout: Int64, irow: Int64, ixsel: Int64,
+        ibound: Int64, ilog: Int64, isel: Int64, icand: Int64, ilift: Int32,
+        iprod: Int32, ibmax: Int64, irow: Int64, ixsel: Int64,
         sbound: Int64,
-        q: Int64, pool: Int64, pool_scale: Int64, window: Int64, window_scale: Int64, sel: Int64, topk: Int32, kmeta: Int64, table: Int64,
+        q: Int64, pool: Int64, pool_scale: Int64, window: Int64, window_scale: Int64, sel: Int64, kmeta: Int64, table: Int64,
         rows_per_page: Int32, page_rows: Int32, main_off: Int32, ring_off: Int32,
-        ring_slots: Int32, sink: Int64,
-        qk_scale: Int32, pos: Int64, cos: Int64, sin: Int64, woa: Int64, woa_s: Int64,
+        sink: Int64, pos: Int64, cos: Int64, sin: Int64, woa: Int64, woa_s: Int64,
         wob: Int64, wob_s: Int64, res_in: Int64, post_in: Int64, comb_in: Int64,
         pre_in: Int64, hc_fn: Int64, hc_scale: Int64, hc_base: Int64, ffn_w: Int64,
         res_out: Int64, post_out: Int64, comb_out: Int64, pre_out: Int64,
@@ -555,6 +553,9 @@ def build_layer_post(key: LayerPostBuild):
         scratch: Int64, numa_word: Int64, sym: Int64, peers: Int64, rank: Int32,
         layer: Int32, tl: Int64,
     ):  # fmt: skip
+        # the arguments by name (``arg_fields``), before any other local
+        got = locals()
+        params = {n: got[n] for n in ABI.names}
         tid = fx.thread_idx.x
         bid = fx.block_idx.x
         alloc = fx.SharedAllocator()
@@ -565,11 +566,12 @@ def build_layer_post(key: LayerPostBuild):
         (bases_a, rank_a, _), (bases, rank, _) = group_views(key, peers, sym, rank)
         normed_a = attention_normed(key, rank, normed)
         args_a = attn_post_args(
+            key_a,
             iact, iq, iw, plane, iqs, pscale, iplan, itab, itab_stride, itab_len,
-            ibatch, ishift, ibound, ilog, lstride,
-            isel, icand, ilift, iprod, ibmax, bstride, icout, irow, ixsel, sbound,
-            q, pool, pool_scale, window, window_scale, sel, topk, kmeta, table, rows_per_page, page_rows, main_off,
-            ring_off, ring_slots, sink, qk_scale, pos, cos, sin, woa, woa_s, wob,
+            ibatch, ishift, ibound, ilog,
+            isel, icand, ilift, iprod, ibmax, irow, ixsel, sbound,
+            q, pool, pool_scale, window, window_scale, sel, kmeta, table, rows_per_page, page_rows, main_off,
+            ring_off, sink, pos, cos, sin, woa, woa_s, wob,
             wob_s, res_in, post_in, comb_in, pre_in, hc_fn, hc_scale, hc_base, ffn_w,
             res_out, post_out, comb_out, pre_out, normed_a,
         )  # fmt: skip
@@ -585,6 +587,11 @@ def build_layer_post(key: LayerPostBuild):
             args_a, rank_a, sym,
         )  # fmt: skip
         ca["normed_cm"] = CM_DEV
+        # K2a's stages read their arguments at their start (``stage_args``),
+        # as in the layer kernel
+        ca["arg_fields"] = arg_fields(
+            kernarg_fields(python_signature(layer_post)), params, args_a
+        )
         cb = moe_context(
             sm, rs, lds_b,
             mailbox(
@@ -627,14 +634,12 @@ def build_layer_post(key: LayerPostBuild):
         iact: Int32, iq: Int64, iw: Int64, plane: Int64, iqs: Int64,
         pscale: Int64, iplan: Int64, itab: Int64,
         itab_stride: Int32, itab_len: Int32, ibatch: Int64, ishift: Int32,
-        ibound: Int64, ilog: Int64,
-        lstride: Int32, isel: Int64, icand: Int64, ilift: Int32, iprod: Int32,
-        ibmax: Int64, bstride: Int32, icout: Int64, irow: Int64, ixsel: Int64,
+        ibound: Int64, ilog: Int64, isel: Int64, icand: Int64, ilift: Int32,
+        iprod: Int32, ibmax: Int64, irow: Int64, ixsel: Int64,
         sbound: Int64,
-        q: Int64, pool: Int64, pool_scale: Int64, window: Int64, window_scale: Int64, sel: Int64, topk: Int32, kmeta: Int64, table: Int64,
+        q: Int64, pool: Int64, pool_scale: Int64, window: Int64, window_scale: Int64, sel: Int64, kmeta: Int64, table: Int64,
         rows_per_page: Int32, page_rows: Int32, main_off: Int32, ring_off: Int32,
-        ring_slots: Int32, sink: Int64,
-        qk_scale: Int32, pos: Int64, cos: Int64, sin: Int64, woa: Int64, woa_s: Int64,
+        sink: Int64, pos: Int64, cos: Int64, sin: Int64, woa: Int64, woa_s: Int64,
         wob: Int64, wob_s: Int64, res_in: Int64, post_in: Int64, comb_in: Int64,
         pre_in: Int64, hc_fn: Int64, hc_scale: Int64, hc_base: Int64, ffn_w: Int64,
         res_out: Int64, post_out: Int64, comb_out: Int64, pre_out: Int64,
@@ -648,10 +653,10 @@ def build_layer_post(key: LayerPostBuild):
         _ = keyed
         layer_post(
             iact, iq, iw, plane, iqs, pscale, iplan, itab, itab_stride, itab_len,
-            ibatch, ishift, ibound, ilog, lstride,
-            isel, icand, ilift, iprod, ibmax, bstride, icout, irow, ixsel, sbound,
-            q, pool, pool_scale, window, window_scale, sel, topk, kmeta, table, rows_per_page, page_rows, main_off,
-            ring_off, ring_slots, sink, qk_scale, pos, cos, sin, woa, woa_s, wob,
+            ibatch, ishift, ibound, ilog,
+            isel, icand, ilift, iprod, ibmax, irow, ixsel, sbound,
+            q, pool, pool_scale, window, window_scale, sel, kmeta, table, rows_per_page, page_rows, main_off,
+            ring_off, sink, pos, cos, sin, woa, woa_s, wob,
             wob_s, res_in, post_in, comb_in, pre_in, hc_fn, hc_scale, hc_base, ffn_w,
             res_out, post_out, comb_out, pre_out, normed,
             gate_w, bias, w13, w13_s, w2, w2_s, sgu, sgu_s, sw2, sw2_s, out, queue_words,

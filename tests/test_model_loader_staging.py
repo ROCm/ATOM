@@ -32,10 +32,13 @@ import safetensors.torch
 import torch
 from torch import nn
 
+from atom.model_loader import weight_iterator
 from atom.model_loader.expert_staging import ExpertStagingPool, _cpu_zeroable
 from atom.model_loader.loading_core import load_weights_into_model
 from atom.model_loader.weight_iterator import (
     _shard_tensor_names,
+    indexed_weights_iterator,
+    read_ahead,
     safetensors_weights_iterator,
 )
 from atom.model_ops.fused_moe.expert_layout import (
@@ -820,6 +823,70 @@ class RealSafetensorsIteratorTest(unittest.TestCase):
             # None means "cannot tell" -- the caller must not skip the shard on
             # the strength of a failed probe.
             self.assertIsNone(_shard_tensor_names(truncated))
+
+    def test_a_load_in_passes_reads_the_shards_names_once(self):
+        with tempfile.TemporaryDirectory() as root:
+            self._write_shards(root)
+            patch = lambda name: unittest.mock.patch.object(
+                weight_iterator, name, wraps=getattr(weight_iterator, name)
+            )
+            with patch("_shard_tensor_names") as names, patch("_iter_shards") as read:
+                weights = indexed_weights_iterator(root)
+                for prefix, count in (("mtp.", 1), ("model.", 4), ("mtp.", 1)):
+                    wants = lambda n, p=prefix: n.startswith(p)
+                    got = list(weights(root, True, wants))
+                    self.assertEqual(len(got), count)
+            self.assertEqual(names.call_count, 2)  # each shard's, once
+            # A pass opens only the shard that holds what it reads.
+            opened = [
+                [os.path.basename(f) for f in call.args[0]]
+                for call in read.call_args_list
+            ]
+            mtp = "model-00002-of-00002.safetensors"
+            model = "model-00001-of-00002.safetensors"
+            self.assertEqual(opened, [[mtp], [model], [mtp]])
+
+    def test_a_checkpoint_without_weights_has_no_iterator_for_passes(self):
+        with (
+            tempfile.TemporaryDirectory() as root,
+            self.assertRaisesRegex(RuntimeError, "no weights"),
+        ):
+            indexed_weights_iterator(root)
+
+    def test_read_ahead_reads_this_ranks_files_before_it_returns(self):
+        with tempfile.TemporaryDirectory() as root:
+            self._write_shards(root)
+            read: list[tuple] = []
+            real = weight_iterator._read_whole_file
+
+            def whole_file(path, block):
+                stopped = weight_iterator._prefetch_stop.is_set()
+                # Not what an earlier load's prefetcher, still running, reads.
+                if os.path.dirname(path) == root:
+                    read.append((os.path.basename(path), stopped))
+                real(path, block)
+
+            patch = unittest.mock.patch
+            # As a load that finished in this process leaves the prefetcher.
+            weight_iterator._prefetch_stop.set()
+            with (
+                patch.object(weight_iterator, "_read_whole_file", whole_file),
+                patch.object(weight_iterator, "_node_local_rank", lambda: (1, 2)),
+            ):
+                with patch.dict(os.environ, {"ATOM_LOADER_PREFETCH": "false"}):
+                    read_ahead(root)
+                self.assertEqual(read, [])
+                with patch.dict(os.environ, {"ATOM_LOADER_PREFETCH": "true"}):
+                    read_ahead(root)
+                    # Read, not given up on, by the time it returned.
+                    mine = [("model-00002-of-00002.safetensors", False)]
+                    self.assertEqual(read, mine)
+                    # A rank with no file of its own has none to wait for.
+                    none = patch.object(weight_iterator, "_node_local_rank")
+                    with none as rank:
+                        rank.return_value = (2, 3)
+                        read_ahead(root)
+            self.assertEqual(read, mine)
 
 
 if __name__ == "__main__":

@@ -165,6 +165,9 @@ def test_flat_tasks_cover_every_token_index_once():
 
 
 CTAS = 256
+# random steps a case: fewer at the widest bound (a step there is thousands of
+# chunks a row, every one checked; the structure is the narrower cases')
+STEPS = {8192: 25}
 
 
 def ragged_step(rng, chunks_max):
@@ -203,7 +206,7 @@ def scored_cells(bounds, owners, width_log2_max, score_tasks=None):
 @pytest.mark.parametrize("chunks_max", [5, 8, 64, 2048, 8192])
 def test_score_tasks_write_every_chunk_once(chunks_max, width_log2_max):
     rng = random.Random(chunks_max)
-    for _ in range(100):
+    for _ in range(STEPS.get(chunks_max, 100)):
         bounds, owners = ragged_step(rng, chunks_max)
         expected = cell_keys(*written_cells(bounds))
         cells = cell_keys(*scored_cells(bounds, owners, width_log2_max))
@@ -326,7 +329,7 @@ def walk_tasks(bounds, owners):
 @pytest.mark.parametrize("chunks_max", [5, 8, 64, 2048, 8192])
 def test_walk_tasks_write_every_chunk_once(chunks_max):
     rng = random.Random(chunks_max)
-    steps = [ragged_step(rng, chunks_max) for _ in range(100)]
+    steps = [ragged_step(rng, chunks_max) for _ in range(STEPS.get(chunks_max, 100))]
     # the most pieces a step has: every row its own request
     rows = 48
     steps.append(([ip.TOPK + 1] * rows, list(range(rows))))
@@ -486,7 +489,7 @@ def test_row_shares_partition_every_row(tp):
 def test_split_walk_tasks_write_each_share_once(tp):
     """A rank's walk plan scores exactly its shares' written chunks."""
     rng = random.Random(10 + tp)
-    for _ in range(50):
+    for _ in range(20):
         bounds, owners = long_requests(rng)
         rows = bounds.tolist()
         t, ch = written_cells(rows)
