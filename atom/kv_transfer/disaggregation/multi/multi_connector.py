@@ -490,6 +490,11 @@ class MultiConnectorScheduler(KVConnectorSchedulerBase):
         for connector in self._connectors:
             connector.close()
 
+    def save_pressure(self) -> dict[str, int] | None:
+        """The offload sub's pinned-block counters (the KV occupancy log)."""
+        callback = getattr(self._prefetch_tier(), "save_pressure", None)
+        return callback() if callable(callback) else None
+
     def cancel_preadmission(self, seq: Any) -> None:
         """Take back an early admission, including each tier's held state."""
         self._load_winner.pop(seq.id, None)

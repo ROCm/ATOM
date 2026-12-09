@@ -439,6 +439,15 @@ class LMCacheOffloadConnectorScheduler(KVConnectorSchedulerBase):
         """
         return getattr(self._impl, "max_pending_saves", None)
 
+    def save_pressure(self) -> dict[str, int] | None:
+        """Pinned-block and save-budget counters for the KV occupancy log.
+
+        None when the selected impl keeps no save budget, so the log says
+        "unknown" rather than printing zeros.
+        """
+        callback = getattr(self._impl, "save_pressure", None)
+        return callback() if callable(callback) else None
+
     def get_statistics(self) -> dict[str, int]:
         return self._impl.get_statistics()
 
