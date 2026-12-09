@@ -1096,12 +1096,13 @@ def test_gqa_draft_is_refused_on_a_non_k3_target():
 def test_fp8_q_cast_asks_aiters_gluon_gate_with_the_reads_arguments(monkeypatch):
     """The cast follows aiter's public gate, asked once when the read is built,
     with what the read fixes: q in the pool's dtype, the pool's head and entry
-    sizes, an unshuffled pool, no softcap, ALiBi slopes or qq bias. The
-    signature is aiter's own, so a renamed or dropped argument raises."""
+    sizes, an unshuffled pool, one query row per sequence, no softcap, ALiBi
+    slopes or qq bias. The signature is aiter's own, so a renamed or dropped
+    argument raises."""
     torch = pytest.importorskip("torch")
     dba = _fold_mod()
     ua = dba.ua
-    real = inspect.signature(ua.gfx950_gluon_supported)
+    real = inspect.signature(ua.unified_attention_gluon_supported)
     seen = []
 
     def gate(**kwargs):
@@ -1109,7 +1110,7 @@ def test_fp8_q_cast_asks_aiters_gluon_gate_with_the_reads_arguments(monkeypatch)
         seen.append(kwargs)
         return kwargs["head_size"] == 64
 
-    monkeypatch.setattr(ua, "gfx950_gluon_supported", gate)
+    monkeypatch.setattr(ua, "unified_attention_gluon_supported", gate)
     fp8 = torch.float8_e4m3fn
 
     def build(head_size, kv_dtype):
@@ -1136,6 +1137,7 @@ def test_fp8_q_cast_asks_aiters_gluon_gate_with_the_reads_arguments(monkeypatch)
         "softcap": 0.0,
         "use_alibi_slopes": False,
         "use_qq_bias": False,
+        "all_decode": True,
     }
 
     assert not build(96, fp8).casts_q
@@ -1143,7 +1145,7 @@ def test_fp8_q_cast_asks_aiters_gluon_gate_with_the_reads_arguments(monkeypatch)
     assert not build(64, torch.bfloat16).casts_q
     assert len(seen) == 2
 
-    monkeypatch.delattr(ua, "gfx950_gluon_supported")
+    monkeypatch.delattr(ua, "unified_attention_gluon_supported")
     assert not build(64, fp8).casts_q
 
 

@@ -1,28 +1,28 @@
 // SPDX-License-Identifier: MIT
 // Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
 // Copyright (c) 2026 ATOM Project Contributors
-//! ATOM's Generate stream as `TokenChunk`s. A GenerateError keeps the HTTP
-//! status ATOM's HTTP routes answer the same request with.
+//! ATOM's Generate stream, or a Session request's stream of the same messages, as
+//! `TokenChunk`s. A GenerateError keeps the HTTP status ATOM's HTTP routes answer.
 
 use std::pin::Pin;
 use std::task::{ready, Context, Poll};
 
 use futures::{Stream, StreamExt};
 use http::StatusCode;
-use tonic::Streaming;
+use tonic::Status;
 
-use super::AtomClient;
+use super::Responses;
 use crate::atom_engine::grpc::{
-    generate_response::Response, GenerateComplete, GenerateError, GenerateRequest, GenerateResponse,
+    generate_response::Response, GenerateComplete, GenerateError, GenerateResponse,
 };
-use crate::routers::atom_bridge::events::finish_reason;
+use crate::routers::atom_worker::finish_reason;
 use crate::routers::token_handle::engine_error::EngineError;
 use crate::routers::token_handle::token_chunk::{SeqTiming, TokenChunk, Usage, WorkerMeta};
 use crate::routers::token_handle::token_handle::TokenSource;
 
-pub(crate) struct AtomStream {
-    inner: Streaming<GenerateResponse>,
-    /// The first message, read by `open`.
+pub(crate) struct AtomStream<S = Responses> {
+    inner: S,
+    /// The first message, read by `start`.
     first: Option<TokenChunk>,
     /// Streamed, its Complete ends the stream; unstreamed, ATOM sends each sibling's
     /// Complete in index order, then ends the call.
@@ -31,18 +31,10 @@ pub(crate) struct AtomStream {
     finished: bool,
 }
 
-impl AtomStream {
-    /// Starts the call and reads its first message, so a request ATOM refuses
-    /// fails here, before a response has begun.
-    pub(crate) async fn open(
-        client: &AtomClient,
-        request: GenerateRequest,
-    ) -> Result<Self, EngineError> {
-        let streamed = request.stream;
-        let inner = client
-            .generate(request)
-            .await
-            .map_err(EngineError::Transport)?;
+impl<S: Stream<Item = Result<GenerateResponse, Status>> + Unpin> AtomStream<S> {
+    /// Reads `inner`'s first message, so a request ATOM refuses fails here,
+    /// before a response has begun.
+    pub(crate) async fn start(inner: S, streamed: bool) -> Result<Self, EngineError> {
         let mut stream = Self {
             inner,
             first: None,
@@ -56,7 +48,7 @@ impl AtomStream {
     }
 }
 
-impl Stream for AtomStream {
+impl<S: Stream<Item = Result<GenerateResponse, Status>> + Unpin> Stream for AtomStream<S> {
     type Item = Result<TokenChunk, EngineError>;
 
     fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
@@ -97,9 +89,11 @@ impl Stream for AtomStream {
     }
 }
 
-impl TokenSource for AtomStream {
-    /// Nothing to suppress: a cancelled call is ATOM's abort, and a finished
-    /// call has nothing left to cancel.
+impl<S: Stream<Item = Result<GenerateResponse, Status>> + Send + Unpin> TokenSource
+    for AtomStream<S>
+{
+    /// Nothing to suppress: a cancelled call or a dropped Session request is
+    /// ATOM's abort, and a finished one has nothing left to cancel.
     fn mark_completed(&mut self) {}
 }
 
