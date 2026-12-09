@@ -23,6 +23,7 @@ The table tests are plain Triton: without a GPU they run on the CPU under
 others need a gfx1250 GPU.
 """
 
+import importlib
 import os
 
 import pytest
@@ -277,8 +278,10 @@ def test_cp_merge_emits_the_page_table(q_rows, page_table_ref):
         )
     keys = torch.cat(keys)
     idx, table, ctx = merge_candidate_keys(
-        keys, bt, seq, topk, 1, 2, q_rows, pages_per_block=NVFP4_PAGES_PER_BLOCK
-    )
+        keys, bt, seq, topk, 1, 2, q_rows,
+        pages_per_block=NVFP4_PAGES_PER_BLOCK,
+        block_page_stride=NVFP4_PAGES_PER_BLOCK,
+    )  # fmt: skip
     idx16, _, _ = merge_candidate_keys(keys, bt, seq, topk, 1, 2, q_rows)
     assert torch.equal(idx, idx16)
     row_req, row_seq = decode_rows(seq, rows, q_rows)
@@ -300,7 +303,6 @@ def test_nvfp4_attention_fp8_output_is_bf16_then_quant(phase, rows, pad, monkeyp
     of get_recommended_splits), and a different split merges the softmax in another
     order, so that output differs from it by BF16 rounding. It is checked against it
     with a tolerance only."""
-    import aiter.ops.flydsl.pa_decode as flydsl_pa
     from aiter import dtypes
     from aiter.ops.quant import dynamic_per_token_scaled_quant
 
@@ -335,6 +337,10 @@ def test_nvfp4_attention_fp8_output_is_bf16_then_quant(phase, rows, pad, monkeyp
     args = (q, kp, ks, vp, vs, idx, bt, row_req, row_seq, D**-0.5)
     bf16_only = nvfp4_sparse_attention(*args, page_table=table)
 
+    # The module, not the package attribute: aiter.ops.flydsl re-exports the
+    # function under the module's name, and _flydsl_attention imports it from
+    # the module (`from aiter.ops.flydsl.pa_decode import pa_decode`).
+    flydsl_pa = importlib.import_module("aiter.ops.flydsl.pa_decode")
     pa_decode = flydsl_pa.pa_decode
 
     def keep_bf16(*a, **kw):

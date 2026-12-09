@@ -14,6 +14,7 @@ stand-ins.
   per-token FP8 output and shapes the kernel does not serve.
 """
 
+import importlib
 import logging
 import sys
 from types import SimpleNamespace
@@ -155,10 +156,12 @@ def _reuse_module(supported=True, m31_call=M31_PREFILL_CALL):
 def _call(nvfp4, monkeypatch, *, rows=8, kv_heads=1, direct=True, out=None):
     """``_flydsl_attention`` over stand-ins; returns the paged decode's launches."""
     decode_calls = []
-    import aiter.ops.flydsl.pa_decode as pa
-    from aiter.ops.triton.gluon import pa_decode_gluon
-
     from atom.model_ops import base_attention as base
+
+    # The modules _flydsl_attention imports from (aiter.ops.flydsl re-exports
+    # the function `pa_decode` under the module's name).
+    pa = importlib.import_module("aiter.ops.flydsl.pa_decode")
+    pa_decode_gluon = importlib.import_module("aiter.ops.triton.gluon.pa_decode_gluon")
 
     monkeypatch.setattr(pa, "pa_decode", lambda *a, **kw: decode_calls.append(kw))
     monkeypatch.setattr(pa_decode_gluon, "get_recommended_splits", lambda *a, **k: 3)
