@@ -111,11 +111,16 @@ _DEVICE_SYNC_CALLS = [0]
 _DP_SYNC_CONFIG: tuple[str, int] | None = None
 # rccl: the gather's own communicator over the DP ranks, so it need not order
 # behind the forward's DP collectives (the LM-head all_to_all), and the event
-# `mark_dp_sync_point` records once a step's target forward (its MoE layers and
-# LM head) is enqueued. The next step's gather waits for that event, not for
-# the whole stream: the drafter and sampling tail overlap the host's wait.
-# Waiting for the forward still keeps the gather from contending with a
-# persistent MoE kernel that needs every CU.
+# `mark_dp_sync_point` records once a step's target forward (its MoE layers) and
+# then its LM head (run after the forward, `ModelRunner.run_lm_head`: the
+# DP-sharded head's all-gather and all_to_all) are enqueued; the runner records
+# it after each, the last one standing. The next step's gather waits for that
+# event, not for the whole stream: the drafter and sampling tail overlap the
+# host's wait. Waiting for the forward still keeps the gather from contending
+# with a persistent MoE kernel that needs every CU; waiting for the head keeps
+# its all_to_all and the gather, two communicators' kernels, from being in
+# flight together, which deadlocks the group when GPUs run them in different
+# orders.
 _DP_SYNC_GROUP = [None]
 _DP_SYNC_POINT: list = [None]
 
