@@ -28,8 +28,9 @@ pub struct KvEventSource {
 }
 
 /// The device pool of a rank whose engine shares it, as ATOM reports its `umbp_pool`
-/// connector: the ranks whose pools are in one group of one UMBP server copy the prefix
-/// they miss from each other's pools before they compute it.
+/// connector: the ranks whose pools are in one group copy the prefix they miss from each
+/// other's pools before they compute it. With the `ipc` transport a group is of one UMBP
+/// server; with `fabric` it spans the trays whose servers peer.
 #[derive(Debug, Clone, Default, PartialEq, Deserialize, Serialize)]
 pub struct KvPoolReport {
     pub backend: String,
@@ -38,12 +39,20 @@ pub struct KvPoolReport {
     pub address: String,
     #[serde(default)]
     pub group: String,
+    /// How the pools of the group reach each other: `ipc` on one node, or `fabric` across
+    /// trays, each with its own `address`.
+    #[serde(default = "ipc")]
+    pub transport: String,
     /// The share of the rank's blocks in the shared pool; the rest stay private.
     #[serde(default = "whole")]
     pub share_ratio: f64,
     /// Whether the rank copies in what the other pools of its group hold.
     #[serde(default = "always")]
     pub fetch: bool,
+}
+
+fn ipc() -> String {
+    "ipc".into()
 }
 
 fn whole() -> f64 {
@@ -220,11 +229,17 @@ mod tests {
             backend: "umbp_pool".into(),
             address: "unix:///tmp/umbp-l1/server.sock".into(),
             group: "atom-5f0e3c9a2b7d41e6".into(),
+            transport: "ipc".into(),
             share_ratio: 0.5,
             fetch: false,
         };
         assert_eq!(reported, Some(pool));
+        let fabric = pool_of(json!({"backend": "umbp_pool", "address": "10.0.0.10:29620",
+            "group": "v41:atom-5f0e3c9a2b7d41e6", "transport": "fabric"}));
+        assert_eq!(fabric.unwrap().transport, "fabric");
+        // A report from before the transport was in it is of an `ipc` pool.
         let defaults = pool_of(json!({"backend": "umbp_pool"})).unwrap();
+        assert_eq!(defaults.transport, "ipc");
         assert_eq!((defaults.share_ratio, defaults.fetch), (1.0, true));
         assert_eq!(
             (defaults.address.as_str(), defaults.group.as_str()),
