@@ -79,7 +79,8 @@ pub(super) fn inject_prefill(body: &mut Value, transfer_id: &str) -> Result<(), 
 
 /// Refuses a request for more than one prompt or completion: vLLM's MoRI-IO
 /// connector moves one request's KV per transfer ID. One prompt is a string, a
-/// token-ID list, or a one-element list of either.
+/// token-ID list, or a one-element list of either; vLLM makes `prompt_embeds`
+/// separate inputs, so it is refused.
 pub(super) fn require_one_completion(body: &Value) -> Result<(), AdapterError> {
     let several_completions = ["n", "best_of"].iter().any(|key| {
         body.get(key)
@@ -87,7 +88,8 @@ pub(super) fn require_one_completion(body: &Value) -> Result<(), AdapterError> {
     });
     let several_prompts = body["prompt"]
         .as_array()
-        .is_some_and(|items| items.len() > 1 && items.iter().any(|item| item.as_u64().is_none()));
+        .is_some_and(|items| items.len() > 1 && items.iter().any(|item| item.as_u64().is_none()))
+        || body.get("prompt_embeds").is_some_and(|v| !v.is_null());
     if several_completions || several_prompts {
         return Err(AdapterError::UnsupportedRequest(
             "vLLM MoRI-IO P/D serves one prompt and one completion per request".into(),
@@ -186,6 +188,7 @@ mod tests {
             json!({"prompt": [1, 2, 3]}),
             json!({"prompt": [[1, 2, 3]]}),
             json!({"messages": [], "n": 1}),
+            json!({"prompt": "x", "prompt_embeds": null}),
         ] {
             assert!(require_one_completion(&body).is_ok(), "{body}");
         }
@@ -194,6 +197,8 @@ mod tests {
             json!({"prompt": [[1], [2]]}),
             json!({"prompt": "x", "n": 2}),
             json!({"messages": [], "best_of": 2}),
+            json!({"prompt": "x", "prompt_embeds": "AAAA"}),
+            json!({"prompt_embeds": ["AAAA"]}),
         ] {
             assert!(
                 matches!(

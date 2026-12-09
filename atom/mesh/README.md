@@ -269,7 +269,8 @@ ownership, and the matching transfer ID. Unknown metadata fields are preserved.
 Missing or invalid metadata fails before decode with `502`
 (`prefill_missing_kv_transfer_params` or `invalid_kv_transfer_params`), with no
 local-prefill fallback. Each request must contain one prompt and request one
-completion; other requests get `400 unsupported_request` in READ and WRITE.
+completion, without `prompt_embeds`; other requests get `400 unsupported_request`
+in READ and WRITE.
 The router assigns both worker request IDs (body and `X-Request-ID`) from its
 transfer ID; session-affinity headers still follow the incoming request.
 
