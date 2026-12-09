@@ -615,12 +615,13 @@ for a 129,280-token vocabulary.
 
 Target logits and the DSpark draft head gather hidden rows, project through
 the local weight shard, and return full-vocabulary logits for the requesting
-rank's rows. The draft backbone can still use a graph, and its head exchange
-and sampler run after replay. On prefill and mixed steps, the exchange pads to
-the DP maximum of the selected head rows (one per prefill request plus all
-scheduled decode tokens). `allgather` holds the full-vocabulary logits for
-those padded rows from every rank, while `all2all` only returns each rank's
-own rows.
+rank's rows. On single-node gfx950 DP2 with `all2all`, the DSpark draft graph
+includes the head exchange and sampler. In other sharded deployments those
+operations run after the draft backbone's graph replay. On prefill and mixed
+steps, the exchange pads to the DP maximum of the selected head rows (one
+per prefill request plus all scheduled decode tokens). `allgather` holds the
+full-vocabulary logits for those padded rows from every rank, while `all2all`
+only returns each rank's own rows.
 
 DP2 and DP8 deployments that pass the mono configuration checks can use
 mono for the target decoder and DSpark draft backbone with sharded head

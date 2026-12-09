@@ -14,6 +14,41 @@ def head_module():
         yield load("atom.model_ops.embed_head")
 
 
+@pytest.mark.parametrize(
+    "sharded,dp,local_dp,rank,mode,arch,captured",
+    [
+        (False, 8, 4, 4, "allgather", "gfx1250", True),
+        (True, 2, 2, 0, "all2all", "gfx950", True),
+        (True, 2, 2, 1, "all2all", "gfx950", True),
+        (True, 2, 1, 1, "all2all", "gfx950", False),
+        (True, 8, 8, 0, "all2all", "gfx950", False),
+        (True, 2, 2, 0, "allgather", "gfx950", False),
+        (True, 2, 2, 0, "all2all", "gfx1250", False),
+    ],
+)
+def test_draft_head_graph_admission(
+    monkeypatch, sharded, dp, local_dp, rank, mode, arch, captured
+):
+    with atom_without_aiter() as load:
+        proposer_module = load("atom.spec_decode.dspark_proposer")
+        parallel = load("atom.config").ParallelConfig(
+            data_parallel_size=dp, data_parallel_size_local=local_dp
+        )
+        # CoreManager sets the worker's rank after resolving the node's slice.
+        parallel.data_parallel_rank = rank
+        proposer = proposer_module.DSparkProposer.__new__(
+            proposer_module.DSparkProposer
+        )
+        proposer.config = SimpleNamespace(parallel_config=parallel)
+        proposer.runner = SimpleNamespace(lm_head_shards_dp_weights=sharded)
+        proposer.model = SimpleNamespace(supports_block_graph=True)
+        monkeypatch.setenv("ATOM_DP_LM_HEAD_MODE", mode)
+        monkeypatch.setattr(proposer_module, "get_gfx_runtime", lambda: arch)
+        assert (
+            proposer._declare_block(proposer._block_head).capture_epilogue is captured
+        )
+
+
 def _config(model_type, dp_attention, tp, dp, vocab=24):
     return SimpleNamespace(
         enable_dp_attention=dp_attention,
