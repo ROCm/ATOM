@@ -2531,6 +2531,32 @@ mod tests {
     }
 
     #[test]
+    fn test_detaching_a_split_node_leaves_an_empty_child_of_its_old_parent() {
+        let tree = Tree::new();
+        tree.insert("hello", "tenant1");
+        let node = Arc::clone(tree.root.children.get(&'h').unwrap().value());
+        let parent = node.parent.read().unwrap().clone().unwrap();
+        // As above, but the root's child under 'l' is empty too, as a node another removal
+        // has emptied and is about to take out itself: only its identity tells it from the
+        // split node.
+        tree.insert("help", "tenant2");
+        tree.insert("lamp", "tenant3");
+        let other = Arc::clone(tree.root.children.get(&'l').unwrap().value());
+        other.forget("tenant3");
+        node.forget("tenant1");
+
+        Tree::detach_emptied(&node, &parent);
+
+        assert!(
+            tree.root
+                .children
+                .get(&'l')
+                .is_some_and(|entry| Arc::ptr_eq(entry.value(), &other)),
+            "another child of the old parent was removed"
+        );
+    }
+
+    #[test]
     fn test_detaching_leaves_a_node_an_insert_took_again() {
         let tree = Tree::new();
         tree.insert("hello", "tenant1");
