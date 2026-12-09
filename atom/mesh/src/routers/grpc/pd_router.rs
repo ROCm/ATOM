@@ -9,7 +9,7 @@ use tracing::debug;
 use super::engine::{atom::pair::AtomPairs, GrpcEngine};
 use super::{
     completion_adapter::{
-        completion_to_generate, wrap_generate_response_as_completion,
+        completion_to_generate_for, wrap_generate_response_as_completion,
         wrap_streaming_generate_as_completion,
     },
     pipeline::Pipeline,
@@ -25,7 +25,11 @@ use crate::{
     protocols::{
         chat::ChatCompletionRequest, completion::CompletionRequest, generate::GenerateRequest,
     },
-    routers::{comm::error, prepare, RouterTrait, SentChatBody},
+    routers::{
+        comm::error,
+        prepare::{self, capabilities::Capabilities},
+        RouterTrait, SentChatBody,
+    },
 };
 
 #[derive(Clone)]
@@ -257,7 +261,8 @@ impl RouterTrait for GrpcPDRouter {
         body: &CompletionRequest,
         model_id: Option<&str>,
     ) -> Response {
-        let synthetic = match completion_to_generate(body) {
+        let caps = Capabilities::of(&self.app_context, model_id);
+        let synthetic = match completion_to_generate_for(body, &caps) {
             Ok(g) => g,
             Err(msg) => return error::bad_request("completion_unsupported_field", msg),
         };
