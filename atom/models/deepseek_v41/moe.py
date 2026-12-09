@@ -186,7 +186,10 @@ class MoE(V4MoE):
                 down.weight,
                 down.weight_scale,
             )
-        routed, _ = self.routed_expert_forward(x, shared_experts=shared_experts)
+        routed, _ = self.experts.forward_maybe_comm_fused(
+            x, self.router_logits(x), None, shared_experts=shared_experts
+        )
+        v41_record_tbo_expert_output(routed)
         return self.combine_outputs(
             routed, None, prefix=f"{self.prefix}.combine_outputs"
         )
@@ -260,8 +263,6 @@ class MoE(V4MoE):
         before_shared_add=None,
         stage2_stream: torch.cuda.Stream | None = None,
         shared_ready: torch.cuda.Event | None = None,
-        *,
-        shared_experts=None,
     ) -> tuple[torch.Tensor, bool]:
         routed, is_complete = self.experts.forward_maybe_comm_fused(
             x,
@@ -271,7 +272,6 @@ class MoE(V4MoE):
             before_shared_add=before_shared_add,
             stage2_stream=stage2_stream,
             shared_ready=shared_ready,
-            shared_experts=shared_experts,
         )
         # create_comm_fused_moe_backend excludes TBO (and DP > 1), so TBO
         # returns the fallback routed output before shared combine/mHC.
