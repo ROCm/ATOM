@@ -6,7 +6,6 @@
 
 import pytest
 import torch
-
 from atomrl.lumen.ops.moe.flydsl_grouped import (
     build_pre_routed_metadata,
     flydsl_grouped_dgrad,
@@ -80,9 +79,7 @@ def test_flydsl_grouped_dgrad_and_wgrad_match_torch():
     tokens = int(counts.sum())
     hidden, intermediate = 128, 128
     a = torch.randn(tokens, hidden, dtype=torch.bfloat16, device=device)
-    weight = torch.randn(
-        3, intermediate, hidden, dtype=torch.bfloat16, device=device
-    )
+    weight = torch.randn(3, intermediate, hidden, dtype=torch.bfloat16, device=device)
     out = torch.empty(tokens, intermediate, dtype=torch.bfloat16, device=device)
     flydsl_grouped_dgrad(a, weight, cu, out)
 
@@ -183,20 +180,18 @@ def test_flydsl_pre_routed_matches_torch(monkeypatch):
     hidden, intermediate = 128, 128
     counts = torch.tensor([17, 0, 15], dtype=torch.int32, device=device)
     tokens = int(counts.sum())
-    x = torch.randn(tokens, hidden, dtype=torch.bfloat16, device=device, requires_grad=True)
+    x = torch.randn(
+        tokens, hidden, dtype=torch.bfloat16, device=device, requires_grad=True
+    )
     scores = torch.rand(tokens, dtype=torch.float32, device=device, requires_grad=True)
     w1 = (
-        torch.randn(
-            3, hidden, 2 * intermediate, dtype=torch.float32, device=device
-        )
-        / hidden ** 0.5
+        torch.randn(3, hidden, 2 * intermediate, dtype=torch.float32, device=device)
+        / hidden**0.5
     ).to(torch.bfloat16)
     w1.requires_grad_(True)
     w2 = (
-        torch.randn(
-            3, intermediate, hidden, dtype=torch.float32, device=device
-        )
-        / intermediate ** 0.5
+        torch.randn(3, intermediate, hidden, dtype=torch.float32, device=device)
+        / intermediate**0.5
     ).to(torch.bfloat16)
     w2.requires_grad_(True)
     actual = flydsl_pre_routed(x, counts, scores, w1, w2)
@@ -223,6 +218,10 @@ def test_flydsl_pre_routed_matches_torch(monkeypatch):
     reference.backward(grad)
     torch.testing.assert_close(actual.float(), reference.float(), rtol=3e-2, atol=5e-2)
     torch.testing.assert_close(x.grad.float(), ref_x.grad.float(), rtol=3e-2, atol=5e-2)
-    torch.testing.assert_close(w1.grad.float(), ref_w1.grad.float(), rtol=5e-2, atol=8e-2)
-    torch.testing.assert_close(w2.grad.float(), ref_w2.grad.float(), rtol=5e-2, atol=8e-2)
+    torch.testing.assert_close(
+        w1.grad.float(), ref_w1.grad.float(), rtol=5e-2, atol=8e-2
+    )
+    torch.testing.assert_close(
+        w2.grad.float(), ref_w2.grad.float(), rtol=5e-2, atol=8e-2
+    )
     torch.testing.assert_close(scores.grad, ref_s.grad, rtol=3e-2, atol=5e-2)

@@ -10,7 +10,7 @@ import torch
 gemm_module = pytest.importorskip("aiter.ops.triton.gemm.basic.gemm_a8w8_blockscale")
 errors = pytest.importorskip("triton.compiler.errors")
 
-from atomrl.lumen.ops.quantize import linear as qlinear  # noqa: E402
+from atomrl.lumen.ops.quantize import linear as qlinear
 
 
 class _GluonCompileFailure(errors.CompilationError):
@@ -58,7 +58,9 @@ def test_gluon_compile_failure_falls_back_to_triton(blockscale, caplog):
         out = qlinear._gemm_blockscale_triton(*_args())
     assert calls == ["gluon", "triton"]
     assert torch.equal(out, torch.full((2, 2), 7.0))
-    assert any("Gluon blockscale GEMM failed to compile" in r.message for r in caplog.records)
+    assert any(
+        "Gluon blockscale GEMM failed to compile" in r.message for r in caplog.records
+    )
 
 
 def test_gluon_runtime_error_is_not_swallowed(blockscale):

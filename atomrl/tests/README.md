@@ -19,20 +19,36 @@ anything.
 
 ## Environment
 
-Run tests in a ROCm gfx950 image with 8 MI350X GPUs visible, from the ATOM
+Run tests in a ROCm gfx950 image with 8 MI350X or MI355X GPUs visible, from the ATOM
 repository root.
 
-- **Image.** Use the release image recorded in `release/versions.env`:
-  `rocm/atom-dev:atomrl-dapo-gfx950-rocm7.2.3-261119`. It has Transformer
-  Engine 2.15, which the Megatron tests in `unit/engine/` need. Without TE,
-  `megatron_lm/.../gpt_layer_specs.py` sets `HAVE_TE=False` and tests fail
-  with `NameError: TENorm`.
-  `tests/lumen/` is the exception: the release image has no `torchao` and an
-  older Megatron (no `get_batch_on_this_cp_rank`), so the full `tests/lumen`
-  tree cannot be collected there. Run it on the examples image built as in
-  `lumen/examples/README.md` (tag `atomrl:lumen-latest` below). The SonicMoE,
-  grouped-GEMM and dispatch-overlap files listed under "Running" do work on
-  the release image.
+- **Image.** Use a release image: the one the 2026-12-09 run used is
+  `rocm/atom-dev:atomrl-dapo-gfx950-rocm7.2.4-261125` (image ID `4ede265ad0f1`;
+  ROCm 7.2.4, torch 2.10.0, AITER `c813348ad` = the pin in `release/versions.env`,
+  Transformer Engine 2.15.0.dev0, `megatron-core` 0.18.2, FlyDSL 0.5.0, apex
+  1.10.0, vLLM 0.31.1.dev0). It has Transformer Engine, which the Megatron
+  tests in `unit/engine/` need. Without TE, `megatron_lm/.../gpt_layer_specs.py`
+  sets `HAVE_TE=False` and tests fail with `NameError: TENorm`. The
+  `rocm7.2.3-261119` image named in `release/versions.env` has the older AITER
+  `2037a77` and was not rerun on this tree.
+  Two tests need the examples image instead (`atomrl:lumen-latest`, built as in
+  `lumen/examples/README.md`; the 2026-12-09 run used image ID `15ce2240f09e`,
+  AITER `e62e1a7e3`, no TE):
+  - The full `tests/lumen/` tree: the release image has no `torchao` and no
+    ROCm Megatron-LM source (`megatron.training`,
+    `get_batch_on_this_cp_rank`), so it cannot be collected there. In the
+    examples image add `/workspace/megatron_lm` to `PYTHONPATH`, e.g.
+    `PYTHONPATH=/workspace/ATOM/atomrl:/workspace/ATOM:/workspace/megatron_lm`;
+    without it collection fails with `No module named 'megatron.training'`.
+  - `integration/test_single_gpu_grpo.py`: the repo's ATOM sampler needs
+    `spec_verify_pick` from AITER, which the release image's AITER does not
+    have. There the engine core dies while loading the model and the test hangs
+    waiting for it. It needs network access (it downloads about 38 GB of
+    `nvidia/OpenMathInstruct-2`), a writable Hugging Face cache (`HF_HOME`; a
+    read-only mount fails), and takes about 18 minutes.
+
+  The SonicMoE, grouped-GEMM and dispatch-overlap files listed under
+  "Running" work on the release image.
 - **Import path.** The image also ships its own copy of `atom` and `atomrl`
   under `/opt/atomrl`. Put the checkout first on `PYTHONPATH`, otherwise
   tests import the stale copy:
@@ -49,21 +65,23 @@ repository root.
   checkout where the examples have not been used, or move the caches out.
 - **AITER.** SonicMoE kernels are resolved by
   `atomrl/lumen/ops/moe/sonic_aiter.py`: mainline `aiter.ops.triton.moe.sonicmoe`
-  first, the older `lumen/moe` branch layout (`aiter.ops.triton.sonicmoe`)
-  second. Both the release image (AITER `2037a77`) and the examples image
-  (AITER `e161aee`) have the mainline module, so no overlay is needed. Mainline
-  needs FlyDSL >= 0.5.0 to import. When neither layout is importable, the
-  SonicMoE tests that call the kernels skip.
+  only; the older `lumen/moe` branch layout is no longer supported. Both
+  images above (AITER `c813348ad` and `e62e1a7e3`) have the mainline module, so
+  no overlay is needed. Mainline needs FlyDSL >= 0.5.0 to import (0.5.0 in the
+  release image, 0.5.5 in the examples image). An AITER without the module
+  fails the SonicMoE tests with `ImportError`.
 - **JIT cache.** The first attention test in a fresh container compiles
   AITER `mha_fwd_*` modules with hipcc, which takes many minutes. Mount a
   persistent cache and point AITER at it so later containers reuse it:
   `-v /path/to/aiter-jit:/host_jit -e AITER_JIT_DIR=/host_jit`. Seed it from
-  the image's prebuilt modules (the examples image ships about 150 `.so`
-  files, but no `mha_fwd_*`). Do not let several processes build the same
-  module at once.
+  the image's prebuilt modules (copy `<aiter package dir>/jit/.` into it when
+  it is empty; the examples image ships about 150 `.so` files, but no
+  `mha_fwd_*`). Use a separate cache directory per image. Do not let several
+  processes build the same module at once.
 - **Blockscale backend.** On gfx950 the blockscale GEMM defaults to the Gluon
-  kernel. If the Gluon kernel cannot compile a shape (AITER `e161aee` fails a
-  `static_assert` for the `comm_overlap` test shape), `gemm_blockscale` logs a
+  kernel. If the Gluon kernel cannot compile a shape (an older examples-image
+  AITER, `e161aee`, failed a `static_assert` for the `comm_overlap` test
+  shape), `gemm_blockscale` logs a
   warning once and uses the Triton kernel. `LUMEN_BLOCKSCALE_BACKEND=triton`
   skips the Gluon attempt.
 
@@ -163,7 +181,17 @@ root cause is not known.
 | `lumen/ops/test_sdma.py::TestSdmaVsNcclGolden::test_allreduce_vs_nccl[1048576]` | SDMA spawn timed out after 120 s (once, in the full `tests/lumen` run) | not reproduced: passes alone, in the whole-file run, and after replaying the preceding multi-process files in one session. Root cause not found. On timeout the helper now dumps each worker's stack to stderr before killing them |
 | `tests/lumen` collection on the release image | `No module named 'torchao'`, `get_batch_on_this_cp_rank` missing | the release image lacks them; run `tests/lumen` on the examples image |
 
-Results on the current tree (`tests/lumen`):
+Results on the current tree (2026-12-09, 8×MI355X, `Qwen3-8B` snapshot as
+`MODEL_PATH`, JIT cache seeded as above):
+
+- Release image `rocm/atom-dev:atomrl-dapo-gfx950-rocm7.2.4-261125`,
+  `tests/unit tests/integration` with the GRPO test deselected: 1177 passed,
+  10 skipped (about 4 minutes).
+- `atomrl:lumen-latest`, `integration/test_single_gpu_grpo.py` alone: 1 passed
+  (about 18 minutes).
+- `atomrl:lumen-latest`, full `tests/lumen`: 1789 passed, 38 skipped (48:29).
+
+Earlier results on the previous tree (`tests/lumen`):
 
 - `atomrl:lumen-latest`, full `tests/lumen` before the last fixes: 1769 passed,
   3 failed, 38 skipped (48:28). The two `TestApplyLora` failures were offline
@@ -176,8 +204,6 @@ Results on the current tree (`tests/lumen`):
 - `rocm/atom-dev:atomrl-dapo-gfx950-rocm7.2.3-261119` (release image, no
   overlay), SonicMoE-related files: 84 passed, 5 skipped. The skips are the
   FlyDSL grouped-kernel tests, because FlyDSL is not importable there.
-
-The `tests/lumen` full run has not been repeated since the last fixes.
 
 ## Not covered here
 

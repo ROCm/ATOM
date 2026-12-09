@@ -8,8 +8,6 @@ from argparse import Namespace
 
 import pytest
 import torch
-import torch.nn as nn
-
 from atomrl.lumen.config import LumenConfig
 from atomrl.lumen.ops.moe.dispatch_layout import (
     _BLOCK,
@@ -18,6 +16,7 @@ from atomrl.lumen.ops.moe.dispatch_layout import (
     weighted_token_reduce,
 )
 from atomrl.lumen.ops.moe.dispatch_overlap import begin_count_exchange
+from torch import nn
 
 
 def test_variable_chunk_layout_round_trip_preserves_gradients():
@@ -150,9 +149,13 @@ def test_weighted_token_reduce_backward_matches_split_kernels():
     torch.manual_seed(3)
     tokens, topk, hidden = 32, 8, 2048
     slots = tokens * topk
-    returned = torch.randn(slots, hidden, device="cuda", dtype=torch.bfloat16, requires_grad=True)
+    returned = torch.randn(
+        slots, hidden, device="cuda", dtype=torch.bfloat16, requires_grad=True
+    )
     rows = torch.randperm(slots, device="cuda", dtype=torch.int32).view(tokens, topk)
-    weights = torch.rand(tokens, topk, device="cuda", dtype=torch.float32, requires_grad=True)
+    weights = torch.rand(
+        tokens, topk, device="cuda", dtype=torch.float32, requires_grad=True
+    )
     grad_out = torch.randn(tokens, hidden, device="cuda", dtype=torch.bfloat16)
 
     out = weighted_token_reduce(returned, rows, weights)
@@ -161,7 +164,9 @@ def test_weighted_token_reduce_backward_matches_split_kernels():
     token = torch.arange(slots, device="cuda") // topk
     grad = grad_out[token]
     expected_src = torch.empty_like(returned)
-    expected_src[rows.view(-1)] = (grad.float() * weights.detach().view(-1)[:, None]).bfloat16()
+    expected_src[rows.view(-1)] = (
+        grad.float() * weights.detach().view(-1)[:, None]
+    ).bfloat16()
     import triton
 
     _, bwd_src, bwd_weight, _ = _token_reduce_kernels()
@@ -190,15 +195,24 @@ def test_weighted_token_reduce_backward_matches_split_kernels():
         _BLOCK,
     )
 
-    torch.testing.assert_close(out, _reference_reduce(returned.detach(), rows, weights.detach()))
+    torch.testing.assert_close(
+        out, _reference_reduce(returned.detach(), rows, weights.detach())
+    )
     torch.testing.assert_close(returned.grad, expected_src, rtol=0, atol=0)
     torch.testing.assert_close(returned.grad, split_src, rtol=0, atol=0)
-    torch.testing.assert_close(weights.grad, split_weight.view_as(weights), rtol=0, atol=0)
+    torch.testing.assert_close(
+        weights.grad, split_weight.view_as(weights), rtol=0, atol=0
+    )
 
 
 def _reference_reduce(returned, rows, weights):
     unsorted = returned[rows.view(-1)].view(*weights.shape, returned.shape[-1])
-    acc = torch.zeros(weights.shape[0], returned.shape[-1], dtype=torch.float32, device=returned.device)
+    acc = torch.zeros(
+        weights.shape[0],
+        returned.shape[-1],
+        dtype=torch.float32,
+        device=returned.device,
+    )
     for slot in range(weights.shape[1]):
         acc += unsorted[:, slot].float() * weights[:, slot].float().unsqueeze(-1)
     return acc.bfloat16()

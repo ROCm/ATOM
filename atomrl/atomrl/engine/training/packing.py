@@ -59,16 +59,6 @@ def _warn_if_many_fp32_packed_segments(segment_count: int) -> None:
         )
 
 
-# Flash-Attention's Triton cross-entropy, the same kernel verl reaches through
-# `logprobs_from_logits`. It fuses log_softmax + gather and supports an in-place
-# backward, so per-token log-probs cost no extra vocab-sized allocation.
-try:
-    from flash_attn.ops.triton.cross_entropy import (
-        cross_entropy_loss as _FUSED_CROSS_ENTROPY,
-    )
-except ImportError:  # fall back to chunked log_softmax + gather
-    _FUSED_CROSS_ENTROPY = None
-
 # ---------------------------------------------------------------------------
 # Packing context (module-global, survives gradient checkpointing recompute)
 # ---------------------------------------------------------------------------
@@ -248,6 +238,7 @@ def packed_token_log_probs(
     packed_ids: torch.Tensor,
     cu_seqlens: torch.Tensor,
     temperature: float = 1.0,
+    consume_logits: bool = False,
 ) -> torch.Tensor:
     """Compute per-token log-probs from packed (flat) logits.
 
@@ -262,6 +253,10 @@ def packed_token_log_probs(
             verl's ``logits.div_(temperature)`` in ``_forward_micro_batch`` (so the
             training log-probs reflect the sampling distribution). Must be applied
             consistently to old/train/ref log-probs or the importance ratio drifts.
+        consume_logits: allow the fused CUDA kernel to overwrite ``logits`` (it
+            stores the gradient in the input buffer during the forward). Pass
+            ``True`` only when nothing reads ``logits`` afterwards, e.g. no entropy
+            is computed from it. ``False`` costs one vocab-sized copy.
 
     Returns:
         Flat ``(total_real_tokens - B,)`` float32 tensor of shifted log-probs.
@@ -286,21 +281,36 @@ def packed_token_log_probs(
     if not consistent or vocab_mask >= logits.shape[-1]:
         vocab_mask = 0
 
-    if _FUSED_CROSS_ENTROPY is not None and logits.is_cuda and not consistent:
-        # Fused path: one Triton kernel over the full (total_tokens, V) buffer,
-        # with the backward writing dlogits in place. Never materializes a
-        # log_softmax tensor, and the boundary rows are dropped *after* the
-        # kernel so no second vocab-sized copy is made either. Their gradient is
-        # zero because the selection below routes no upstream grad to them.
+    if logits.is_cuda and not consistent:
+        # Fused path: AITER's Triton cross-entropy over the full (total_tokens, V)
+        # buffer, the same kernel Lumen's vocab-parallel loss uses. The forward
+        # computes the loss and writes dlogits into its input in place, so the
+        # input is a private tensor unless the caller allows it to be consumed.
+        # No log_softmax tensor is materialized, and the boundary rows are
+        # dropped *after* the kernel so no second vocab-sized copy is made
+        # either. Their gradient is zero because the selection below routes no
+        # upstream grad to them.
+        from atomrl.lumen.ops.cross_entropy import parallel_cross_entropy
+
+        if temperature != 1.0:
+            # In the logits' dtype, like verl's ``logits.div_(temperature)`` and
+            # the chunked path below; already a private copy.
+            kernel_input = logits / temperature
+        elif consume_logits:
+            kernel_input = logits
+        else:
+            kernel_input = logits.clone()
         targets = torch.empty_like(packed_ids)
         targets[:-1] = packed_ids[1:]
         targets[-1] = 0  # position is dropped by not_last
-        losses, _ = _FUSED_CROSS_ENTROPY(
-            logits if logits.is_contiguous() else logits.contiguous(),
-            targets,
-            logit_scale=(1.0 / temperature) if temperature != 1.0 else 1.0,
-            inplace_backward=True,
-        )
+        losses = parallel_cross_entropy(
+            kernel_input.unsqueeze(0),  # (1, total_tokens, V)
+            targets.unsqueeze(0),
+            0.0,  # label_smoothing
+            False,  # reduce_loss: per-token losses
+            None,  # dist_process_group
+            -100,  # ignore_idx
+        ).squeeze(0)
         return (-losses)[not_last].float()  # (total - B,)
 
     # Fallback: chunked log_softmax + gather. Needs the shifted copies.
@@ -648,6 +658,10 @@ def _varlen_attention_forward(
     elif _consistency_env()[0]:
         if dropout != 0.0:
             raise ValueError("ATOMRL_CONSISTENT=1 needs attention dropout 0")
+        # Intentional approximation: the forward values are decode's, but the
+        # backward differentiates the standard causal varlen call, an equal
+        # function with different rounding, not the exact gradient of the forward
+        # (see the _RowwiseAttention docstring for the measured gap).
         attn_output = _RowwiseAttention.apply(
             q, k, v, cu_seqlens, max_seqlen, softmax_scale
         )

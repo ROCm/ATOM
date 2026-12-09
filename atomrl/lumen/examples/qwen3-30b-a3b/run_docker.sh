@@ -13,8 +13,10 @@ COMMAND=${COMMAND:-"bash run_qwen3_30b_a3b_megatron.sh"}
 HOST_ASSET_ROOT=${HOST_ASSET_ROOT:-/dev/shm/qwen3-30b-a3b}
 # AITER checkout mounted over the image's AITER tree. Use mainline ROCm/aiter
 # (it provides aiter.ops.triton.moe.sonicmoe and needs FlyDSL >= 0.5.0 in the
-# image). The older lumen/moe branch layout (79c1a41) is still accepted as a
-# fallback. Empty keeps the AITER tree baked into the image.
+# image). The older lumen/moe branch layout (79c1a41) is no longer supported.
+# Empty keeps the AITER tree baked into the image. The default image's AITER
+# is too old (no `_compute_scale_and_quant`, FlyDSL 0.3.2), so with it AITER_ROOT
+# must be set: see "Reproduction setup" in README.md.
 AITER_ROOT=${AITER_ROOT:-}
 FLYDSL_ROOT=${FLYDSL_ROOT:-/home/leiwu/FlyDSL}
 
@@ -25,10 +27,8 @@ fi
 
 AITER_ARGS=()
 if [ -n "${AITER_ROOT}" ]; then
-    # Mainline: aiter/ops/triton/moe/sonicmoe.py. lumen/moe branch:
-    # aiter/ops/triton/_triton_kernels/moe/sonicmoe/.
-    if [ ! -f "${AITER_ROOT}/aiter/ops/triton/moe/sonicmoe.py" ] \
-        && [ ! -d "${AITER_ROOT}/aiter/ops/triton/_triton_kernels/moe/sonicmoe" ]; then
+    # Mainline: aiter/ops/triton/moe/sonicmoe.py.
+    if [ ! -f "${AITER_ROOT}/aiter/ops/triton/moe/sonicmoe.py" ]; then
         echo "ERROR: AITER_ROOT=${AITER_ROOT} has no SonicMoE kernels" \
             "(expected aiter/ops/triton/moe/sonicmoe.py)" >&2
         exit 2

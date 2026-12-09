@@ -138,11 +138,8 @@ def _quant_blockwise_2d(w, fp8_dtype, block_size=128):
 
 
 def _gmm_module():
-    try:
-        from aiter.ops.triton.gemm.grouped import gmm as module
-    except ImportError:
-        # AITER builds before the gemm/ package split.
-        from aiter.ops.triton import gmm as module
+    from aiter.ops.triton.gemm.grouped import gmm as module
+
     return module
 
 

@@ -508,7 +508,6 @@ class _SonicLocalExperts(nn.Module):
             sonic_aiter.activation_type().SWIGLU,
             False,
             False,
-            scores_are_one=True,
         )
         return output
 

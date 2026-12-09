@@ -422,15 +422,9 @@ class AttentionTritonBlockwise2DFunction(torch.autograd.Function):
         if softmax_scale is None:
             softmax_scale = q.shape[-1] ** (-0.5)
 
-        fp8_dt = None
-        try:
-            from atomrl.lumen.core.float8 import float8_e4m3
+        from atomrl.lumen.core.float8 import float8_e4m3
 
-            fp8_dt = float8_e4m3
-        except ImportError:
-            from atomrl.lumen.quantize.config import _get_float8_e4m3
-
-            fp8_dt = _get_float8_e4m3()
+        fp8_dt = float8_e4m3
 
         if scale_manager is not None and isinstance(
             scale_manager, Blockwise2DScaleManager

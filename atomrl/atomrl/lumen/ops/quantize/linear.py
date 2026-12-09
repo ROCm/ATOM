@@ -1040,9 +1040,7 @@ def _gemm_blockscale_triton(a_fp8, w_fp8, scale_a, scale_w):
         try:
             # The Gluon kernel assumes the weight's native row-major layout; the
             # column-major copy below is only for the Triton kernel's N-axis bug.
-            return gemm_a8w8_blockscale(
-                a_fp8, w_fp8, scale_a, scale_w, backend=backend
-            )
+            return gemm_a8w8_blockscale(a_fp8, w_fp8, scale_a, scale_w, backend=backend)
         except CompilationError as exc:
             # Some AITER builds bake Gluon layouts for BLOCK_K=128 and fail to
             # compile the config picked for other shapes. Runtime errors are

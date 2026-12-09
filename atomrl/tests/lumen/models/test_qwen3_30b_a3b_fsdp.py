@@ -12,10 +12,8 @@ from pathlib import Path
 
 import pytest
 import torch
-import torch.nn as nn
 import torch.nn.functional as F
-
-from atomrl.lumen.ops.moe import sonic_aiter
+from torch import nn
 
 MODULE_PATH = (
     Path(__file__).resolve().parents[3]
@@ -34,10 +32,6 @@ EPShardedMoeBlock = MODULE.EPShardedMoeBlock
 SonicLocalExperts = MODULE._SonicLocalExperts
 create_parallel_groups = MODULE.create_parallel_groups
 parallel_rank_layout = MODULE._parallel_rank_layout
-
-
-def _sonic_blockwise_fp8_supported() -> bool:
-    return sonic_aiter.grouped_gemm_supports_scales()
 
 
 class _FakeGate(nn.Module):
@@ -219,8 +213,6 @@ def test_sonic_multistream_ep1_matches_huggingface_layout(
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires a ROCm GPU")
 def test_sonic_triton_forward_and_gradients(monkeypatch):
-    if not sonic_aiter.is_available():
-        pytest.skip("requires AITER SonicMoE")
     monkeypatch.setenv("SONIC_MOE_GEMM_BACKEND", "triton")
     torch.manual_seed(17)
     device = torch.device("cuda")
@@ -248,12 +240,8 @@ def test_sonic_triton_forward_and_gradients(monkeypatch):
     reference_output = torch.empty_like(reference_hidden)
     for expert_id in range(4):
         positions = torch.where(expert_ids == expert_id)[0]
-        gate = F.linear(
-            reference_hidden[positions], reference_w1[expert_id, :, 0::2].T
-        )
-        up = F.linear(
-            reference_hidden[positions], reference_w1[expert_id, :, 1::2].T
-        )
+        gate = F.linear(reference_hidden[positions], reference_w1[expert_id, :, 0::2].T)
+        up = F.linear(reference_hidden[positions], reference_w1[expert_id, :, 1::2].T)
         result = F.linear(F.silu(gate) * up, reference_w2[expert_id].T)
         reference_output[positions] = result * reference_weights[positions, None]
     sonic_output = sonic.forward_all(hidden, expert_ids, weights)
@@ -263,17 +251,15 @@ def test_sonic_triton_forward_and_gradients(monkeypatch):
     sonic_output.backward(output_gradient)
     reference_output.backward(output_gradient)
     torch.testing.assert_close(hidden.grad, reference_hidden.grad, rtol=0.08, atol=0.03)
-    torch.testing.assert_close(weights.grad, reference_weights.grad, rtol=0.08, atol=0.03)
+    torch.testing.assert_close(
+        weights.grad, reference_weights.grad, rtol=0.08, atol=0.03
+    )
     torch.testing.assert_close(sonic.w1.grad, reference_w1.grad, rtol=0.08, atol=0.03)
     torch.testing.assert_close(sonic.w2.grad, reference_w2.grad, rtol=0.08, atol=0.03)
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires a ROCm GPU")
 def test_sonic_fp8_forward_and_gradients():
-    if not sonic_aiter.is_available():
-        pytest.skip("requires AITER SonicMoE")
-    if not _sonic_blockwise_fp8_supported():
-        pytest.skip("AITER Sonic grouped GEMM has no in-kernel blockwise FP8 scales")
     from atomrl.lumen.quantize.config import _get_float8_e4m3
 
     torch.manual_seed(17)
@@ -287,7 +273,9 @@ def test_sonic_fp8_forward_and_gradients():
         torch.randn(4, 128, 64, device=device, dtype=dtype) * 0.02
     )
     sonic = SonicLocalExperts(experts, 0, 4)
-    sonic.enable_fp8(scaling_type="blockwise2d", fp8_dtype=_get_float8_e4m3(), block_size=128)
+    sonic.enable_fp8(
+        scaling_type="blockwise2d", fp8_dtype=_get_float8_e4m3(), block_size=128
+    )
 
     hidden = torch.randn(19, 128, device=device, dtype=dtype, requires_grad=True)
     expert_ids = torch.tensor(
@@ -327,10 +315,6 @@ def test_sonic_fp8_forward_and_gradients():
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires a ROCm GPU")
 def test_sonic_fp8_zero_expert_counts():
-    if not sonic_aiter.is_available():
-        pytest.skip("requires AITER SonicMoE")
-    if not _sonic_blockwise_fp8_supported():
-        pytest.skip("AITER Sonic grouped GEMM has no in-kernel blockwise FP8 scales")
     from atomrl.lumen.quantize.config import _get_float8_e4m3
 
     torch.manual_seed(3)
@@ -344,7 +328,9 @@ def test_sonic_fp8_zero_expert_counts():
         torch.randn(4, 128, 64, device=device, dtype=dtype) * 0.02
     )
     sonic = SonicLocalExperts(experts, 0, 4)
-    sonic.enable_fp8(scaling_type="blockwise2d", fp8_dtype=_get_float8_e4m3(), block_size=128)
+    sonic.enable_fp8(
+        scaling_type="blockwise2d", fp8_dtype=_get_float8_e4m3(), block_size=128
+    )
 
     hidden = torch.randn(16, 128, device=device, dtype=dtype, requires_grad=True)
     expert_ids = torch.zeros(16, device=device, dtype=torch.int64)

@@ -177,12 +177,123 @@ and 9.561 s. Measured on this tree, the step-1 loss matches the runbook to six
 digits. Step-time noise is about 50–100 ms.
 
 These step times were measured with the older `lumen/moe` AITER branch
-(`79c1a41`). The code now uses mainline AITER when it is available. In a
-kernel benchmark mainline is 6–9% slower for BF16 and about 23% slower for FP8,
-and the four runs have not been remeasured on it. See
+(`79c1a41`). The code now requires mainline AITER. In a
+kernel benchmark mainline is 6–9% slower for BF16 and about 23% slower for FP8.
+The four runs were repeated on mainline AITER on 2026-12-09: all finish 20
+steps and the step-1 losses agree with the table to about 1e-4 (step times are
+not comparable, the repeat ran on another machine). See
 [Mainline AITER status](qwen3-30b-a3b/README.md#mainline-aiter-status).
 
 The Megatron runs need the converted checkpoint at
 `/nobackup/checkpoints/Qwen3-30B-A3B-tp1-pp1-ep8`. The BF16 Megatron run also
 needs the FlyDSL checkout (`FLYDSL_ROOT`). The asset download and conversion
 steps are in [qwen3-30b-a3b §1](qwen3-30b-a3b/README.md#1-assets).
+
+These four runs need the `zhangdanyangamd/lumen:qwen3-30b-a3b-350x-pretrain260829-multistream`
+image (Transformer Engine, Megatron-LM core_r0.17) with a mainline AITER and
+FlyDSL >= 0.5.0 mounted over it. `atomrl:lumen-latest` does not work for them.
+The exact setup is in
+[qwen3-30b-a3b, What the runs use](qwen3-30b-a3b/README.md#what-the-runs-use).
+
+---
+
+## Reproduction environment for rows 1–13
+
+All 13 rows above ran to step 20 with exit code 0 on 2026-12-09, one at a time on
+one 8×MI355X (gfx950) node, in `atomrl:lumen-latest` built from
+`atomrl/docker/Dockerfile.lumen` (default `AITER_REF=main`, so the AITER commit
+moves; this build, image ID `15ce2240f09e`, is from 2026-12-07):
+
+| Piece | Version |
+|---|---|
+| AITER | `e62e1a7e3` (`/app/aiter-test`) |
+| ROCm / PyTorch | 7.2.4 / 2.10.0+rocm7.2.4 |
+| Megatron-LM | ROCm Megatron-LM `8dd45f5` at `/workspace/megatron_lm` (a source tree, not pip-installed) |
+| FlyDSL | 0.5.5 |
+| Others | `transformers` 5.16.1, `peft` 0.21.2, `accelerate` 1.15.0, `torchao` 0.18.0, `ray` 2.61.0, apex 1.10.0; no Transformer Engine |
+
+The launchers run `docker run` themselves, so run them on the host with
+`IMAGE=atomrl:lumen-latest`, from `atomrl/lumen`. Every Megatron row used
+`MBS=1 GBS=8 SEQ_LEN=2048 TRAIN_STEPS=20` (rows 3, 7 and 10 get the first three
+as defaults from `run_fp8_blockwise_pretrain.sh`) and `RESULTS_DIR` / `LOG_DIR` /
+`HOST_RESULTS` pointed outside the checkout, so the run leaves no `results/`
+directories in the repository. Rows 1–3, 5–10 and 12 need no assets: the
+launchers fetch the tokenizer (network access to Hugging Face) and generate
+mock data. Rows 4, 11 and 13 need the assets below.
+
+| Row | Extra assets | Command as run |
+|---|---|---|
+| 4 | `HOST_MODEL` = `NousResearch/Llama-2-7b-hf` (config, tokenizer, safetensors); `HOST_DATA` = a directory with `train.npy` and `validation.npy` | `IMAGE=atomrl:lumen-latest HOST_MODEL=... HOST_DATA=... MODE=fp8_blockwise SEQ_LEN=2048 TRAIN_STEPS=20 bash examples/llama2/run_fsdp_lora_7b.sh` |
+| 11 | `HOST_MODEL` = `Qwen/Qwen3-8B`; `HOST_DATA` = a directory with `train.jsonl` and `validation.jsonl` (alpaca schema) | `IMAGE=atomrl:lumen-latest HOST_MODEL=... HOST_DATA=... TRAIN_FILE=train.jsonl VAL_FILE=validation.jsonl MAX_STEPS=20 EVAL_INTERVAL=20 bash examples/qwen3/run_qwen3_fsdp.sh` |
+| 13 | `MODEL_PATH` = `Qwen/Qwen3-8B`; `TRAIN_DATA_PATH` = the same `train.jsonl` | the launcher runs `torchrun` on the host it is started on, so start it inside the image, see below |
+
+Row 13 as run (the repository mounted at `/workspace/ATOM`, assets at `/assets`):
+
+```bash
+docker run --rm --init --device /dev/kfd --device /dev/dri \
+  --group-add video --group-add render --ipc=host --network=host \
+  --security-opt=seccomp=unconfined --cap-add=SYS_PTRACE --shm-size 16G \
+  -v "$PWD/../..":/workspace/ATOM -v /path/to/assets:/assets -v /path/to/results:/results \
+  -e PYTHONPATH=/workspace/ATOM/atomrl:/workspace/megatron_lm \
+  -e RESULTS_DIR=/results -e MODEL_PATH=/assets/Qwen3-8B \
+  -e TRAIN_DATA_PATH=/assets/alpaca/train.jsonl -e TRAIN_STEPS=20 -e WARMUP_STEPS=2 \
+  --entrypoint bash atomrl:lumen-latest \
+  -c 'cd /workspace/ATOM/atomrl/lumen && bash examples/qwen3/run_qwen3_fsdp_mxfp4_sft.sh'
+```
+
+The data for rows 4, 11 and 13 was built from `tatsu-lab/alpaca` as below.
+`llama2/scripts/convert_dataset.py` writes jsonl, not the `train.npy` that the
+Llama2 7B launcher reads, and `qwen3/scripts/download_dataset.py` only writes the
+splits the dataset has (alpaca has `train` only), so these two steps are manual:
+
+```python
+import json, random
+from datasets import load_dataset
+rows = [dict(instruction=r["instruction"], input=r["input"], output=r["output"])
+        for r in load_dataset("tatsu-lab/alpaca", split="train")]
+random.Random(1234).shuffle(rows)
+for name, part in (("train", rows[:-1000]), ("validation", rows[-1000:])):
+    with open(f"alpaca/{name}.jsonl", "w") as f:
+        for r in part:
+            f.write(json.dumps(r, ensure_ascii=False) + "\n")   # rows 11 and 13
+
+# Row 4: the Llama2 tokenizer, packed into rows of 2049 tokens (SEQ_LEN + 1).
+import numpy as np
+from transformers import AutoTokenizer
+tok = AutoTokenizer.from_pretrained("/path/to/Llama-2-7b-hf")
+def pack(path, n_rows, L=2049):
+    buf, out = [], []
+    for line in open(path):
+        r = json.loads(line)
+        buf += tok(r["instruction"] + "\n" + r["input"] + "\n" + r["output"])["input_ids"]
+        buf.append(tok.eos_token_id)
+        while len(buf) >= L:
+            out.append(buf[:L]); buf = buf[L:]
+        if len(out) >= n_rows:
+            break
+    return np.array(out[:n_rows], dtype=np.int64)
+np.save("llama2_npy/train.npy", pack("alpaca/train.jsonl", 2000))
+np.save("llama2_npy/validation.npy", pack("alpaca/validation.jsonl", 128))  # 43 rows came out
+```
+
+The step times were measured on a different machine and are not compared. The
+step-20 losses of this run (Megatron rows, `lm loss` and validation loss) are:
+
+| Row | Step 20 lm loss | Val loss | Row | Step 20 lm loss | Val loss |
+|---|---:|---:|---|---:|---:|
+| 1 | 2.554 | 2.534 | 7 | 6.830 | 6.762 |
+| 2 | 2.991 | 2.963 | 8 | 2.708 | 2.675 |
+| 3 | 3.051 | 3.008 | 9 | 2.711 | 2.692 |
+| 5 | 6.549 | 6.502 | 10 | 2.427 | 2.422 |
+| 6 | 6.228 | 6.197 | 12 | 2.821 | 2.789 |
+
+The FSDP LoRA rows finished 20 steps with exit code 0: row 4 printed its
+`RESULT` line (no loss value), row 11 ended at train loss 1.574 and val loss
+0.980, and row 13 at train loss 1.788 (no validation line in its log).
+
+Some of these differ from the table above, and that is run-to-run noise, not a
+code change: the Megatron rows train on random mock data and their step-20 loss
+is not reproducible. Row 3 gave 3.05 and then 2.65 on this code, and rows 2 and
+3 on the previous commit (`207f2231`) in the same image gave 2.87 and 2.93. The
+step-1 loss was identical in every run (row 2 11.210, row 3 11.600). Use step 1
+and a finished run as the check, not the step-20 loss.

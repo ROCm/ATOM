@@ -18,21 +18,14 @@ import triton
 import triton.language as tl
 from aiter.ops.quant import per_tensor_quant_triton
 from aiter.ops.triton._triton_kernels.quant.quant_fp8_blockwise import (
+    _compute_scale_and_quant as compute_scale_and_quant,
+)
+from aiter.ops.triton._triton_kernels.quant.quant_fp8_blockwise import (
     quant_fp8_blockwise_for_weight_kernel,
     quant_fp8_blockwise_kernel,
     quant_fp8_blockwise_segment_m_kernel,
     requant_fp8_row_to_col_kernel,
 )
-
-try:
-    from aiter.ops.triton._triton_kernels.quant.quant_fp8_blockwise import (
-        compute_scale_and_quant,
-    )
-except ImportError:
-    # Newer AITER keeps the same Triton helper under a private name.
-    from aiter.ops.triton._triton_kernels.quant.quant_fp8_blockwise import (
-        _compute_scale_and_quant as compute_scale_and_quant,
-    )
 from aiter.ops.triton._triton_kernels.quant.quant_mxfp8 import (
     _convert_from_mxfp8_kernel,
     _convert_to_mxfp8_kernel,
@@ -40,13 +33,6 @@ from aiter.ops.triton._triton_kernels.quant.quant_mxfp8 import (
 from torch.library import triton_op, wrap_triton
 
 logger = logging.getLogger(__name__)
-
-# AITER builds differ in how ``quant_fp8_blockwise_kernel`` is spelled. Newer
-# ones take the column-output pointers plus a DUAL flag (11 arguments); older
-# ones take 8 and ship a separate ``..._for_act_grad_kernel`` for the fused
-# row/column quantization.
-_BLOCKWISE_KERNEL_HAS_DUAL = "DUAL" in quant_fp8_blockwise_kernel.arg_names
-_HAVE_REQUANT_ROW_TO_COL = True
 
 
 @functools.cache
@@ -129,34 +115,22 @@ def quant_fp8_blockwise_impl(
     x_scales = torch.empty(scales_shape, dtype=torch.float32, device=x.device)
 
     grid = (triton.cdiv(M, block_size), triton.cdiv(N, block_size))
-    if _BLOCKWISE_KERNEL_HAS_DUAL:
-        wrap_triton(quant_fp8_blockwise_kernel)[grid](
-            x,
-            x_fp8,
-            x_scales,
-            # The column outputs are only written when DUAL, which is a
-            # constexpr: Triton drops those stores, so reusing the primary
-            # buffers is free.
-            x_fp8,
-            x_scales,
-            M,
-            N,
-            block_size,
-            torch.finfo(dtype).max,
-            axis,
-            False,  # DUAL
-        )
-    else:
-        wrap_triton(quant_fp8_blockwise_kernel)[grid](
-            x,
-            x_fp8,
-            x_scales,
-            M,
-            N,
-            block_size,
-            torch.finfo(dtype).max,
-            axis,
-        )
+    wrap_triton(quant_fp8_blockwise_kernel)[grid](
+        x,
+        x_fp8,
+        x_scales,
+        # The column outputs are only written when DUAL, which is a
+        # constexpr: Triton drops those stores, so reusing the primary
+        # buffers is free.
+        x_fp8,
+        x_scales,
+        M,
+        N,
+        block_size,
+        torch.finfo(dtype).max,
+        axis,
+        False,  # DUAL
+    )
     return x_fp8, x_scales
 
 
@@ -267,38 +241,21 @@ def quant_fp8_blockwise_dual_axis_impl(
     )
 
     grid = (triton.cdiv(M, block_size), triton.cdiv(N, block_size))
-    if _BLOCKWISE_KERNEL_HAS_DUAL:
-        # One kernel serves both: AXIS=1 is the row-wise (1xB) copy, DUAL adds
-        # the col-wise (Bx1) copy from the same loaded tile.
-        wrap_triton(quant_fp8_blockwise_kernel)[grid](
-            x,
-            x_fp8_row,
-            x_scales_row,
-            x_fp8_col,
-            x_scales_col,
-            M,
-            N,
-            block_size,
-            torch.finfo(dtype).max,
-            1,  # AXIS
-            True,  # DUAL
-        )
-    else:
-        from aiter.ops.triton._triton_kernels.quant.quant_fp8_blockwise import (
-            quant_fp8_blockwise_for_act_grad_kernel,
-        )
-
-        wrap_triton(quant_fp8_blockwise_for_act_grad_kernel)[grid](
-            x,
-            x_fp8_row,
-            x_scales_row,
-            x_fp8_col,
-            x_scales_col,
-            M,
-            N,
-            block_size,
-            torch.finfo(dtype).max,
-        )
+    # One kernel serves both: AXIS=1 is the row-wise (1xB) copy, DUAL adds
+    # the col-wise (Bx1) copy from the same loaded tile.
+    wrap_triton(quant_fp8_blockwise_kernel)[grid](
+        x,
+        x_fp8_row,
+        x_scales_row,
+        x_fp8_col,
+        x_scales_col,
+        M,
+        N,
+        block_size,
+        torch.finfo(dtype).max,
+        1,  # AXIS
+        True,  # DUAL
+    )
     return x_fp8_row, x_scales_row, x_fp8_col, x_scales_col
 
 
@@ -322,71 +279,57 @@ def quant_fp8_blockwise_dual_axis_impl_meta(
     )
 
 
-if _HAVE_REQUANT_ROW_TO_COL:
+@triton_op("lumen::requant_fp8_row_to_col", mutates_args=())
+def requant_fp8_row_to_col(
+    x_fp8: torch.Tensor,
+    x_scales: torch.Tensor,
+    dtype: torch.dtype,
+    block_size: int = 128,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Re-quantize FP8 (row-wise 1×block) → FP8 (col-wise block×1) without BF16 roundtrip.
 
-    @triton_op("lumen::requant_fp8_row_to_col", mutates_args=())
-    def requant_fp8_row_to_col(
-        x_fp8: torch.Tensor,
-        x_scales: torch.Tensor,
-        dtype: torch.dtype,
-        block_size: int = 128,
-    ) -> tuple[torch.Tensor, torch.Tensor]:
-        """Re-quantize FP8 (row-wise 1×block) → FP8 (col-wise block×1) without BF16 roundtrip.
-
-        ``x_fp8`` is (M, K) FP8 with row-wise 1×block_size scales ``x_scales`` (M, K//block_size).
-        Returns ``(y_fp8, y_scales)`` where ``y_fp8`` is (M, K) FP8 and ``y_scales`` is
-        (M//block_size, K) float32 col-wise dequant scales.  Used in the blockwise/blockwise2d
-        WGrad backward to avoid a BF16 intermediate activation copy.
-        """
-        assert (
-            x_fp8.is_contiguous() and x_fp8.dim() == 2
-        ), "x_fp8 must be 2D and contiguous"
-        M, K = x_fp8.shape
-        y_fp8 = torch.empty((M, K), dtype=dtype, device=x_fp8.device)
-        y_scales = torch.empty(
-            (triton.cdiv(M, block_size), K), dtype=torch.float32, device=x_fp8.device
-        )
-        grid = (triton.cdiv(M, block_size), triton.cdiv(K, block_size))
-        wrap_triton(requant_fp8_row_to_col_kernel)[grid](
-            x_fp8,
-            x_scales,
-            y_fp8,
-            y_scales,
-            M,
-            K,
-            block_size,
-            torch.finfo(dtype).max,
-        )
-        return y_fp8, y_scales
-
-else:
-
-    def requant_fp8_row_to_col(x_fp8, x_scales, dtype, block_size=128):  # type: ignore[misc]
-        raise RuntimeError(
-            "requant_fp8_row_to_col_kernel not available in this aiter build; "
-            "install the pinned official ROCm/aiter checkout from /opt/aiter"
-        )
+    ``x_fp8`` is (M, K) FP8 with row-wise 1×block_size scales ``x_scales`` (M, K//block_size).
+    Returns ``(y_fp8, y_scales)`` where ``y_fp8`` is (M, K) FP8 and ``y_scales`` is
+    (M//block_size, K) float32 col-wise dequant scales.  Used in the blockwise/blockwise2d
+    WGrad backward to avoid a BF16 intermediate activation copy.
+    """
+    assert x_fp8.is_contiguous() and x_fp8.dim() == 2, "x_fp8 must be 2D and contiguous"
+    M, K = x_fp8.shape
+    y_fp8 = torch.empty((M, K), dtype=dtype, device=x_fp8.device)
+    y_scales = torch.empty(
+        (triton.cdiv(M, block_size), K), dtype=torch.float32, device=x_fp8.device
+    )
+    grid = (triton.cdiv(M, block_size), triton.cdiv(K, block_size))
+    wrap_triton(requant_fp8_row_to_col_kernel)[grid](
+        x_fp8,
+        x_scales,
+        y_fp8,
+        y_scales,
+        M,
+        K,
+        block_size,
+        torch.finfo(dtype).max,
+    )
+    return y_fp8, y_scales
 
 
-if _HAVE_REQUANT_ROW_TO_COL:
-
-    @requant_fp8_row_to_col.register_fake
-    def requant_fp8_row_to_col_meta(
-        x_fp8: torch.Tensor,
-        x_scales: torch.Tensor,
-        dtype: torch.dtype,
-        block_size: int = 128,
-    ) -> tuple[torch.Tensor, torch.Tensor]:
-        assert x_fp8.dim() == 2, "x_fp8 must be 2D"
-        M, K = x_fp8.shape
-        return (
-            torch.empty((M, K), dtype=dtype, device=x_fp8.device),
-            torch.empty(
-                (triton.cdiv(M, block_size), K),
-                dtype=torch.float32,
-                device=x_fp8.device,
-            ),
-        )
+@requant_fp8_row_to_col.register_fake
+def requant_fp8_row_to_col_meta(
+    x_fp8: torch.Tensor,
+    x_scales: torch.Tensor,
+    dtype: torch.dtype,
+    block_size: int = 128,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    assert x_fp8.dim() == 2, "x_fp8 must be 2D"
+    M, K = x_fp8.shape
+    return (
+        torch.empty((M, K), dtype=dtype, device=x_fp8.device),
+        torch.empty(
+            (triton.cdiv(M, block_size), K),
+            dtype=torch.float32,
+            device=x_fp8.device,
+        ),
+    )
 
 
 def quant_fp8_blockwise_segment_m_impl(

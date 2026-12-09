@@ -8,6 +8,7 @@ import sys
 import types
 from types import SimpleNamespace
 
+import pytest
 import torch
 import torch.nn.functional as F
 from atomrl.engine.training.packing import (
@@ -170,6 +171,66 @@ class TestPackedTokenLogProbs:
                 atol=1e-6,
                 msg=f"Sequence {i} log_probs mismatch",
             )
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="fused path needs a GPU")
+class TestFusedPackedTokenLogProbs:
+    """The CUDA path (AITER fused cross-entropy) against a float32 log_softmax."""
+
+    @staticmethod
+    def _inputs(dtype, seq_lens=(70, 33, 129), V=1000):
+        torch.manual_seed(7)
+        total = sum(seq_lens)
+        logits = (torch.randn(total, V, device="cuda") * 3).to(dtype)
+        ids = torch.randint(0, V, (total,), device="cuda")
+        cu = torch.tensor(
+            [0, *torch.tensor(seq_lens).cumsum(0).tolist()],
+            dtype=torch.int32,
+            device="cuda",
+        )
+        return logits, ids, cu
+
+    @staticmethod
+    def _reference(logits, ids, cu, temperature):
+        total = logits.shape[0]
+        not_last = torch.ones(total, dtype=torch.bool, device=logits.device)
+        not_last[cu[1:].long() - 1] = False
+        not_first = torch.ones_like(not_last)
+        not_first[cu[:-1].long()] = False
+        # verl divides in the logits' own dtype (``logits.div_(temperature)``).
+        z = (logits / temperature).float()
+        lp = F.log_softmax(z, dim=-1)
+        return lp[not_last].gather(-1, ids[not_first].unsqueeze(-1)).squeeze(-1)
+
+    @pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
+    @pytest.mark.parametrize("temperature", [1.0, 0.7])
+    def test_forward_matches_reference(self, dtype, temperature):
+        logits, ids, cu = self._inputs(dtype)
+        ref = self._reference(logits, ids, cu, temperature)
+        got = packed_token_log_probs(logits, ids, cu, temperature=temperature)
+        torch.testing.assert_close(got, ref, rtol=1e-4, atol=1e-4)
+
+    @pytest.mark.parametrize("temperature", [1.0, 0.7])
+    def test_backward_matches_reference(self, temperature):
+        logits, ids, cu = self._inputs(torch.float32)
+        weights = torch.randn(logits.shape[0] - (cu.numel() - 1), device="cuda")
+
+        ref_in = logits.clone().requires_grad_(True)
+        (self._reference(ref_in, ids, cu, temperature) * weights).sum().backward()
+
+        got_in = logits.clone().requires_grad_(True)
+        lp = packed_token_log_probs(
+            got_in, ids, cu, temperature=temperature, consume_logits=True
+        )
+        (lp * weights).sum().backward()
+        torch.testing.assert_close(got_in.grad, ref_in.grad, rtol=1e-3, atol=1e-5)
+
+    @pytest.mark.parametrize("temperature", [1.0, 0.7])
+    def test_logits_survive_unless_consumed(self, temperature):
+        logits, ids, cu = self._inputs(torch.bfloat16)
+        before = logits.clone()
+        packed_token_log_probs(logits, ids, cu, temperature=temperature)
+        assert torch.equal(logits, before)
 
 
 class TestUnpackLogProbs:

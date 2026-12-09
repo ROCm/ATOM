@@ -41,29 +41,89 @@ step (the MoE all-to-all stops overlapping with expert compute).
 
 ## What the runs use
 
+The four runs below were reproduced end to end on 2026-12-09, 20 steps each, on
+one 8×MI355X (gfx950) node with this stack:
+
 | Piece | Version |
 |---|---|
-| AITER | Mainline [`ROCm/aiter`](https://github.com/ROCm/aiter), module `aiter.ops.triton.moe.sonicmoe` (SonicMoE grouped GEMM with FP8 scales). Needs FlyDSL >= 0.5.0 to import. |
-| Image | A ROCm 7.2 image with Megatron-LM core_r0.17, Transformer Engine and FlyDSL >= 0.5.0. `zhangdanyangamd/lumen:qwen3-30b-a3b-350x-pretrain260829-multistream` (TE `v2.10_rocm`) has FlyDSL 0.3.2, which mainline AITER rejects, so it only runs through the branch fallback below. |
-| FlyDSL | [`jayzlee147/FlyDSL`](https://github.com/jayzlee147/FlyDSL) branch `sonic-moe-gfx950`, commit `498f2f2` (Megatron BF16 expert GEMM only) |
+| Image | `zhangdanyangamd/lumen:qwen3-30b-a3b-350x-pretrain260829-multistream` (image ID `sha256:d6f91f8ba5ee967055dc8d1eba45b457afcacd9b251a2253c09d02d1560a757d`): ROCm 7.2.0, PyTorch 2.9.1, Megatron-LM core_r0.17.0rc0 (`/workspace/Megatron-LM`), Transformer Engine 2.10.0, apex 1.9.0, Triton 3.7.0. This is the default `IMAGE_NAME` in `run_docker.sh`. Its own AITER and its FlyDSL 0.3.2 are too old for this code; both are replaced as described in [Reproduction setup](#reproduction-setup). |
+| AITER | Mainline [`ROCm/aiter`](https://github.com/ROCm/aiter) at `c813348adc360f077c9bd040ee8de68bb7ade0f7` (the pin in `release/versions.env`), mounted through `AITER_ROOT`. Module `aiter.ops.triton.moe.sonicmoe` (SonicMoE grouped GEMM with FP8 scales). |
+| FlyDSL Python package | `flydsl` >= 0.5.0, which mainline AITER needs to import `sonicmoe`; the image's 0.3.2 is rejected with `ImportError: Unsupported flydsl version`. The runs used 0.5.5. 0.5.0 (the version AITER's `requirements.txt` pins) was checked to import `sonicmoe` in this image but was not run end to end. |
+| FlyDSL kernels | [`jayzlee147/FlyDSL`](https://github.com/jayzlee147/FlyDSL) branch `sonic-moe-gfx950`, commit `498f2f2`, which provides `kernels/moe/sonic.py` for the Megatron BF16 expert GEMM. It is mounted from `FLYDSL_ROOT` only when `SONIC_MOE_GEMM_BACKEND=flydsl`. Only its `kernels/` are used; the `flydsl` Python package comes from the row above (the checkout itself is version 0.3.1). |
 | Lumen | `atomrl.lumen` from this checkout |
 
 `run_docker.sh` mounts this checkout's `atomrl` directory at
 `/workspace/atomrl` and puts it first on `PYTHONPATH`, so the image's own
-Lumen tree is not imported. `AITER_ROOT` is mounted over the image's AITER
-tree (a mainline checkout, or a `lumen/moe` branch checkout); leave it empty to
-use the AITER baked into the image. FlyDSL is mounted from `FLYDSL_ROOT` only
-when `SONIC_MOE_GEMM_BACKEND=flydsl`. Set `IMAGE_NAME` to change the image.
+Lumen tree is not imported. `AITER_ROOT` is mounted at
+`/workspace/Lumen/third_party/aiter`, which is on `PYTHONPATH` ahead of the
+image's AITER. With the default image it is required, because the image's AITER
+has no `_compute_scale_and_quant` and no mainline SonicMoE. Set `IMAGE_NAME` to
+change the image.
+
+### Reproduction setup
+
+Everything below is on the host, outside the repository. These are the steps
+that produced the verified runs.
+
+```bash
+# 1. Mainline AITER at the pinned commit. The directory must be writable: AITER
+#    builds its JIT modules (module_aiter_core, module_fmha_v3_bwd,
+#    module_fmha_fwd_bf16_opus) into aiter/jit on first use, so the first run
+#    is slower and later runs reuse them. The composable_kernel submodule was
+#    not initialised; these runs did not need it.
+git clone https://github.com/ROCm/aiter.git aiter-mainline
+git -C aiter-mainline checkout c813348adc360f077c9bd040ee8de68bb7ade0f7
+
+# 2. The flydsl package, next to AITER. It lands in the same directory, which
+#    is on PYTHONPATH in the container. The image runs Python 3.12, so pip must
+#    pick the cp312 wheel.
+python3 -m pip install --no-deps --target aiter-mainline flydsl==0.5.5
+
+# 3. FlyDSL kernels (Megatron BF16 only).
+git clone https://github.com/jayzlee147/FlyDSL.git
+git -C FlyDSL checkout 498f2f2
+
+export AITER_ROOT=$PWD/aiter-mainline FLYDSL_ROOT=$PWD/FlyDSL
+```
+
+Check the setup before a long run. This must print the FlyDSL version and
+`sonicmoe import ok`:
+
+```bash
+docker run --rm --device /dev/kfd --device /dev/dri --group-add video \
+  -v "$AITER_ROOT":/workspace/Lumen/third_party/aiter --entrypoint bash \
+  zhangdanyangamd/lumen:qwen3-30b-a3b-350x-pretrain260829-multistream -c '
+    export PYTHONPATH=/workspace/Lumen/third_party/aiter
+    python -c "import flydsl, importlib.metadata as m; print(\"flydsl\", m.version(\"flydsl\"));
+import aiter.ops.triton.moe.sonicmoe; print(\"sonicmoe import ok\")"'
+```
+
+### Other images
+
+- `atomrl:lumen-latest` (built from `atomrl/docker/Dockerfile.lumen`) has no
+  Transformer Engine (`import transformer_engine` fails), which the converter
+  (`--saver-transformer-impl transformer_engine`) and the Megatron runs need.
+  Its FSDP runs do start but failed here, both BF16 and FP8, with
+  `TypeError: new_empty(): argument 'size' failed to unpack the object ... Overflow when unpacking long long`
+  on most ranks (and `RuntimeError: Split sizes doesn't match total dim 0 size`
+  on one rank of the BF16 run), in `_exchange_tensor` under
+  `_probe_expert_counts` (the global expert layout dispatch, so the split sizes
+  it receives are wrong). The BF16 run fails the same way at commit `4a778ebe`,
+  before the review fixes, and neither error appears in the image above. The
+  cause is not found. Use the image above.
+- The older `lumen/moe` AITER branch is not supported any more (see below).
 
 ### Mainline AITER status
 
-`atomrl.lumen.ops.moe.sonic_aiter` calls `aiter.ops.triton.moe.sonicmoe` when
-it imports, and falls back to the older `lumen/moe` branch layout
-(`aiter.ops.triton.sonicmoe`, [`WuLei-AMD/aiter`](https://github.com/WuLei-AMD/aiter)
-commit `79c1a41`). Mainline has no `scores_are_one` and no `accumulate` on
-`grouped_gemm`; the shim covers both. The two layouts differ in this way,
-measured on one GPU with a grouped expert MLP forward and backward (16 experts,
-hidden 2048, intermediate 768, 8192 routed tokens):
+`atomrl.lumen.ops.moe.sonic_aiter` calls `aiter.ops.triton.moe.sonicmoe` and
+has no fallback: an AITER without that module fails with `ImportError`. Mainline
+has no `scores_are_one` and no `accumulate` on `grouped_gemm`; callers pass a
+tensor of ones for the router scores and the shim adds the product into `out`.
+The older `lumen/moe` branch layout (`aiter.ops.triton.sonicmoe`,
+[`WuLei-AMD/aiter`](https://github.com/WuLei-AMD/aiter) commit `79c1a41`) is no
+longer supported. The two layouts differ in this way, measured on one GPU with a
+grouped expert MLP forward and backward (16 experts, hidden 2048, intermediate
+768, 8192 routed tokens):
 
 - Forward outputs are bit-identical. Gradients differ in under 0.03% of the
   elements, and the largest difference in each tensor is at most one bf16 ulp of
@@ -71,8 +131,20 @@ hidden 2048, intermediate 768, 8192 routed tokens):
 - Mainline is 6-9% slower for BF16 and about 23% slower for FP8, because the
   branch's fused kernels are not on mainline.
 
-The step times and losses in this README were measured on the `lumen/moe`
-branch. The four end-to-end runs below have not been remeasured on mainline.
+The step times in this README were measured on the `lumen/moe` branch. The four
+runs below were repeated on mainline AITER on 2026-12-09 (stack above). All four
+finish 20 steps. Step-1 losses agree with the tables above to about 1e-4
+(the two BF16 runs to six digits):
+
+| Run | Step 1 lm loss / grad norm | Step 20 lm loss / grad norm |
+|---|---|---|
+| Megatron BF16 | 2.594373 / 6.609 | 2.387909 / 0.567 |
+| Megatron FP8 | 2.594287 / 6.492 | 2.390051 / 0.553 |
+| FSDP BF16 | 2.561523 / 6.727 | 2.384460 / 0.419 |
+| FSDP FP8 | 2.562256 / 6.507 | 2.412537 / 0.557 |
+
+Step times from the mainline repeat are not listed: it ran on a different
+machine, so they are not comparable with the tables above.
 
 `run_docker.sh` forwards only the environment variables it lists. Anything
 else the Python job must see goes inside `COMMAND`.
@@ -91,8 +163,8 @@ mounted at `/nobackup`:
 ```bash
 cd atomrl/lumen/examples/qwen3-30b-a3b
 export HOST_ASSET_ROOT=/dev/shm/qwen3-30b-a3b
-export AITER_ROOT=/path/to/aiter        # mainline ROCm/aiter; empty = image's AITER
-export FLYDSL_ROOT=/path/to/FlyDSL      # sonic-moe-gfx950 @ 498f2f2
+export AITER_ROOT=/path/to/aiter-mainline  # required with the default image; see "Reproduction setup"
+export FLYDSL_ROOT=/path/to/FlyDSL         # sonic-moe-gfx950 @ 498f2f2
 
 COMMAND='python3 scripts/download_model.py --output_dir /nobackup/model/Qwen3-30B-A3B
 python3 scripts/download_fineweb_sample.py \
@@ -105,6 +177,22 @@ The converter writes TE-layout keys (the input norm lives in
 `linear_qkv.layer_norm_weight`). The Megatron run loads them into the local
 spec through the `legacy_input_norm_ckpt` patch. See
 [checkpoint/README.md](checkpoint/README.md).
+
+What the 2026-12-09 reproduction did for the assets, so the steps above are not
+all equally tested:
+
+- Model: copied from an existing Hugging Face cache (`Qwen/Qwen3-30B-A3B`, 16
+  safetensors shards, 57 GB). `scripts/download_model.py` was not run.
+- Data: `scripts/download_fineweb_sample.py` was run and wrote 26,624 documents
+  (84 MB).
+- Checkpoint: `COMMAND='bash checkpoint/convert_hf_to_megatron.sh' bash run_docker.sh`
+  in the image above, with `HOST_ASSET_ROOT` on a persistent disk. It finished
+  with exit code 0 in about 2 minutes. `/dev/shm` is not needed; any host
+  directory works, but it must hold the model, the data and the converted
+  checkpoint.
+- The four runs used the commands in §2–§5 as written, with `IMAGE_NAME` unset
+  (the default image) and `AITER_ROOT` / `FLYDSL_ROOT` exported as in
+  [Reproduction setup](#reproduction-setup).
 
 ## 2. Megatron BF16
 

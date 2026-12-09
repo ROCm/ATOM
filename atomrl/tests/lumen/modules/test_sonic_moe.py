@@ -6,12 +6,11 @@ from types import SimpleNamespace
 
 import pytest
 import torch
-import torch.nn as nn
 import torch.nn.functional as F
-
 from atomrl.lumen.config import LumenConfig
 from atomrl.lumen.modules.sonic_moe import SonicMoEExperts
 from atomrl.lumen.ops.moe import sonic_aiter
+from torch import nn
 
 
 class _Linear(nn.Module):
@@ -100,19 +99,13 @@ def test_sonic_loads_sequential_expert_checkpoint_keys():
     torch.testing.assert_close(
         sonic.w1,
         torch.stack(
-            [
-                expert.linear_fc1.weight
-                for expert in checkpoint_experts.local_experts
-            ]
+            [expert.linear_fc1.weight for expert in checkpoint_experts.local_experts]
         ).transpose(1, 2),
     )
     torch.testing.assert_close(
         sonic.w2,
         torch.stack(
-            [
-                expert.linear_fc2.weight
-                for expert in checkpoint_experts.local_experts
-            ]
+            [expert.linear_fc2.weight for expert in checkpoint_experts.local_experts]
         ).transpose(1, 2),
     )
 
@@ -159,22 +152,18 @@ def test_sonic_sharded_state_dict_uses_sequential_checkpoint_layout():
 
     assert len(w1_shards) == 2 * sonic.num_local_experts
     assert len(w2_shards) == sonic.num_local_experts
-    assert {
-        shard.key for shard in w1_shards
-    } == {"layers.0.experts.experts.linear_fc1.weight"}
-    assert {
-        shard.key for shard in w2_shards
-    } == {"layers.0.experts.experts.linear_fc2.weight"}
+    assert {shard.key for shard in w1_shards} == {
+        "layers.0.experts.experts.linear_fc1.weight"
+    }
+    assert {shard.key for shard in w2_shards} == {
+        "layers.0.experts.experts.linear_fc2.weight"
+    }
     torch.testing.assert_close(
-        sharded["layers.0.experts.w1"].merge_fn(
-            [shard.data for shard in w1_shards]
-        ),
+        sharded["layers.0.experts.w1"].merge_fn([shard.data for shard in w1_shards]),
         sonic.w1,
     )
     torch.testing.assert_close(
-        sharded["layers.0.experts.w2"].merge_fn(
-            [shard.data for shard in w2_shards]
-        ),
+        sharded["layers.0.experts.w2"].merge_fn([shard.data for shard in w2_shards]),
         sonic.w2,
     )
 
@@ -188,7 +177,9 @@ def test_sonic_rejects_legacy_python_blas_backend(monkeypatch):
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires a GPU")
 def test_flydsl_sonic_pre_routed_matches_torch(monkeypatch):
     try:
-        from atomrl.lumen.ops.moe.flydsl_grouped import install_flydsl_grouped_gemm_backend
+        from atomrl.lumen.ops.moe.flydsl_grouped import (
+            install_flydsl_grouped_gemm_backend,
+        )
 
         install_flydsl_grouped_gemm_backend()
     except ImportError:
@@ -231,9 +222,7 @@ def test_flydsl_sonic_pre_routed_matches_torch(monkeypatch):
         device="cuda",
         requires_grad=True,
     )
-    scores = torch.rand(
-        tokens, dtype=torch.float32, device="cuda", requires_grad=True
-    )
+    scores = torch.rand(tokens, dtype=torch.float32, device="cuda", requires_grad=True)
 
     actual, extra = sonic(hidden_states, counts, scores)
     assert extra is None
@@ -244,12 +233,8 @@ def test_flydsl_sonic_pre_routed_matches_torch(monkeypatch):
     ref_scores = scores.detach().clone().requires_grad_(True)
     ref_w1 = sonic.w1.detach().clone().requires_grad_(True)
     ref_w2 = sonic.w2.detach().clone().requires_grad_(True)
-    ref_w1_kn = (
-        ref_w1.transpose(1, 2) if sonic.native_weight_layout else ref_w1
-    )
-    ref_w2_kn = (
-        ref_w2.transpose(1, 2) if sonic.native_weight_layout else ref_w2
-    )
+    ref_w1_kn = ref_w1.transpose(1, 2) if sonic.native_weight_layout else ref_w1
+    ref_w2_kn = ref_w2.transpose(1, 2) if sonic.native_weight_layout else ref_w2
     outputs = []
     offset = 0
     for expert, count in enumerate(counts.tolist()):
@@ -293,8 +278,6 @@ def test_flydsl_sonic_pre_routed_matches_torch(monkeypatch):
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires a GPU")
 def test_sonic_pre_routed_matches_general_routing():
-    if not sonic_aiter.is_available():
-        pytest.skip("requires AITER SonicMoE")
     SonicMoEActivationType = sonic_aiter.activation_type()
     moe_general_routing_inputs = sonic_aiter.moe_general_routing_inputs
     moe_pre_routed_inputs = sonic_aiter.moe_pre_routed_inputs
@@ -312,7 +295,9 @@ def test_sonic_pre_routed_matches_general_routing():
         num_tokens, hidden_size, dtype=torch.bfloat16, device=device, requires_grad=True
     )
     x_pre_routed = x_general.detach().clone().requires_grad_(True)
-    scores_general = torch.rand(num_tokens, dtype=torch.float32, device=device, requires_grad=True)
+    scores_general = torch.rand(
+        num_tokens, dtype=torch.float32, device=device, requires_grad=True
+    )
     scores_pre_routed = scores_general.detach().clone().requires_grad_(True)
 
     w1_general_storage = torch.randn(
@@ -387,8 +372,6 @@ def test_sonic_pre_routed_matches_general_routing():
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires a GPU")
 def test_sonic_pre_routed_matches_torch_reference():
-    if not sonic_aiter.is_available():
-        pytest.skip("requires AITER SonicMoE")
     SonicMoEActivationType = sonic_aiter.activation_type()
     moe_pre_routed_inputs = sonic_aiter.moe_pre_routed_inputs
 
@@ -452,8 +435,7 @@ def test_sonic_pre_routed_matches_torch_reference():
         expert_output = activated @ w2_reference[expert]
         outputs.append(
             (
-                expert_output
-                * scores_reference[offset : offset + count].unsqueeze(-1)
+                expert_output * scores_reference[offset : offset + count].unsqueeze(-1)
             ).to(expert_output.dtype)
         )
         offset += count
@@ -488,8 +470,6 @@ def test_lumen_config_enable_allows_blockwise2d_with_sonic():
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires a GPU")
 def test_sonic_fp8_blockwise2d_empty_expert_and_backward():
-    if not sonic_aiter.grouped_gemm_supports_scales():
-        pytest.skip("requires AITER SonicMoE grouped GEMM with blockwise scales")
     hidden, intermediate = 128, 128
 
     class _WideLinear(nn.Module):

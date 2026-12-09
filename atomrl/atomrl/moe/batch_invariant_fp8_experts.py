@@ -141,6 +141,10 @@ def pin_fp8_moe_dispatch() -> None:
     # type), as for aiter's own lru_cache on get_2stage_cfgs, so a hit returns
     # what a fresh call would. The table rows are back in place before a call
     # returns; a hit needs none removed, and pinned() holds the lock either way.
+    # Because of the cache, the pop-and-restore window opens only on the first
+    # call for each key. Every later lookup is a cache hit that never touches
+    # the shared dict, so the window is one-shot per key, and the lock above is
+    # what keeps even that first call invisible to other threads.
     @functools.cache
     def no_splitk(token, args, kwargs):
         held = {}

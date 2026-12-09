@@ -3376,6 +3376,7 @@ class RLTrainer:
                         packed.input_ids.squeeze(0),
                         packed.cu_seqlens,
                         temperature=_etemp,
+                        consume_logits=True,  # nothing reads the logits afterwards
                     )
                     token_lp = unpack_log_probs(
                         flat_lp,
