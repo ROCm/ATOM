@@ -79,7 +79,6 @@ launching the job. The results below used the defaults.
 
 | Variable | Default | Effect |
 | --- | --- | --- |
-| `MORI_PULL_RELAY` | `auto` | XGMI relay between replicas; `auto` turns it on when HIP is 7.15 or newer |
 | `MORI_PULL_RDMA_QPS` | `4` | Queue pairs per transfer |
 | `MORI_PULL_RDMA_CHUNK_MB` | `16` | Chunk size of RDMA reads (`0` disables chunking) |
 | `MORI_PULL_RDMA_BATCH_MB` | `256` | Size of one network batch |
