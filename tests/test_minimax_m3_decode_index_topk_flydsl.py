@@ -355,11 +355,13 @@ def test_flydsl_indexer_replays_from_a_graph(monkeypatch):
 
 
 @gfx1250
-def test_shared_plan_layers_select_what_each_layer_selects(monkeypatch):
+@pytest.mark.parametrize("bs", [8, 16])
+def test_shared_plan_layers_select_what_each_layer_selects(monkeypatch, bs):
     """Three layers -- their own queries and index caches, the step's lengths
     and block table -- through the shared scorer plan, eagerly and replayed
-    from a graph with other lengths, against each layer on its own."""
-    bs, bound, ql, heads = 8, 300000, 8, 4
+    from a graph with other lengths, against each layer on its own; 8 and 16
+    requests (64 / 128 rows, a TP1 rank's decode and mixed steps)."""
+    bound, ql, heads = 300000, 8, 4
     lens = [150000] * bs
     caches = [_cache(lens, -(-bound // PAGE), seed, "rand") for seed in range(3)]
     bt, seq = caches[0][2], caches[0][3]
@@ -387,7 +389,7 @@ def test_shared_plan_layers_select_what_each_layer_selects(monkeypatch):
     graph = torch.cuda.CUDAGraph()
     with torch.cuda.graph(graph):
         got = step(holder)
-    ragged = [1, 129, 70000, 149000, 4096, 5, 130000, 999]
+    ragged = [1, 129, 70000, 149000, 4096, 5, 130000, 999] * (bs // 8)
     for lens in (ragged, [88000] * bs, [0] * (bs - 1) + [150000], [150000] * bs):
         seq.copy_(torch.tensor(lens, dtype=torch.int32))
         for q in qs:
