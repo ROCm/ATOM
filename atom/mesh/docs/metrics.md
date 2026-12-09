@@ -65,7 +65,7 @@ skipped after a failed prefill adds none.
 | --- | --- | --- | --- |
 | `mesh_route_branch_total` | Counter, decisions | `pool`, `policy`, `branch` (see [Branches](#branches)) | Every selection, including one in a pool without candidates. |
 | `mesh_route_prefix_match_ratio` | Histogram, ratio 0 to 1 | `pool`, `policy` | `cache_aware` branches `affinity` and `relocate`; every `agentic` branch except `unmatched`. |
-| `mesh_route_selected_worker_active_requests` | Histogram, active requests | `pool`, `policy`, `branch` | Every selection that picks a worker, before the router adds the request (see [below](#selected-workers-active-requests)). |
+| `mesh_route_selected_worker_active_requests` | Histogram, active requests | `pool`, `policy`, `branch` | Every selection that picks a worker, before the router adds the request; `least_load` has already added it (see [below](#selected-workers-active-requests)). |
 | `mesh_session_worker_change_total` | Counter, requests | `pool`, `reason`: `rebind`, `expired`, `rebalance`, `rank_mapping` | A `dp_sticky` session request is sent to a different worker (URL and DP rank) than the session's previous request (see [below](#worker-changes)). |
 | `mesh_selected_dp_rank_total` | Counter, dispatches | `pool`, `worker` (base URL), `dp_rank` (rank or `none`) | HTTP routers send a request, after DP rank mapping (see [below](#dp-ranks)). |
 | `mesh_route_cache_tokens_total` | Counter, tokens | `pool` (`regular` or `prefill`), `kind`: `prompt`, `cached` | HTTP routers; the response reported cached tokens. Any policy (see [below](#router-estimate-and-engine-reported-cached-tokens)). |
@@ -120,6 +120,7 @@ Defaults are the CLI defaults.
 | | `text_relocate` | The same, but another worker holds the longest text match. | ratio |
 | | `text_miss` | The same; nothing in the text tree matches. | ratio |
 | | `unmatched` | Neither tokens nor text: the lowest cost by load. | |
+| `least_load` | `least_load` | PD decode only. The lowest reserved prompt tokens plus `--agentic-request-token-equivalent` (512) per in-flight request. If this request has no token count, or a healthy candidate holds one that has none, the fewest in-flight requests instead. The request is reserved on the worker before the sample is read. | |
 
 ## Reading the values
 
@@ -140,8 +141,9 @@ mass near 0 comes from first turns and unrelated prompts.
 `mesh_route_selected_worker_active_requests` samples the requests this router
 has in flight on the selected worker (`Worker::load()`). It is read when the
 policy returns, before the router adds the request, so a worker with nothing
-else in flight reads 0. Other routers and the engine's own queue are not
-included. Every selection that picks a worker records one sample under its
+else in flight reads 0. `least_load` reserves the request inside the selection,
+so under it the same worker reads 1. Other routers and the engine's own queue
+are not included. Every selection that picks a worker records one sample under its
 branch, so the `_count` of a branch equals its `mesh_route_branch_total`;
 `no_healthy_workers` and `no_tokens` select no worker and record none. Compare
 values within a branch: high values on `relocate` mean cache misses land on busy

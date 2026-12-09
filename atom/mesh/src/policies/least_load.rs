@@ -97,8 +97,9 @@ impl LoadBalancingPolicy for LeastLoadPolicy {
             return (None, RouteDecision::branch(super::NO_HEALTHY_WORKERS));
         };
 
-        let tokens = if compare_tokens { prompt } else { None };
-        let hold = LoadReservation::charge(workers[idx].clone(), tokens);
+        // Charge the prompt even when this choice compared in-flight counts, so the
+        // fallback ends once the untokenized requests themselves finish.
+        let hold = LoadReservation::charge(workers[idx].clone(), prompt);
         let id = state.next_id;
         state.next_id = state.next_id.wrapping_add(1);
         state.holds.insert(id, hold);
@@ -240,10 +241,29 @@ mod tests {
         let hold = policy
             .take_load_reservation(decision.reservation_id.unwrap())
             .unwrap();
-        // The new request is also untokenized, because the pool already was.
-        assert_eq!(workers[1].decode_untokenized(), 1);
-        drop(hold);
+        // The new request still reserves its prompt, so it does not extend the fallback.
         assert_eq!(workers[1].decode_untokenized(), 0);
+        assert_eq!(workers[1].decode_kv_tokens(), 100_004);
+        drop(hold);
+        assert_eq!(workers[1].decode_kv_tokens(), 100_000);
+    }
+
+    #[tokio::test]
+    async fn tokens_charged_during_the_fallback_count_after_it() {
+        let policy = LeastLoadPolicy::default();
+        let workers = vec![worker("http://d0")];
+        let untokenized = LoadReservation::charge(workers[0].clone(), None);
+        let prompt = [0u32; 1_000];
+        let mut holds = Vec::new();
+        for _ in 0..8 {
+            let (_, decision) = policy
+                .select_with_decision(&workers, &info_with(&prompt))
+                .await;
+            holds.push(policy.take_load_reservation(decision.reservation_id.unwrap()));
+        }
+        drop(untokenized);
+        assert_eq!(workers[0].decode_untokenized(), 0);
+        assert_eq!(workers[0].decode_kv_tokens(), 8_000);
     }
 
     #[tokio::test]
