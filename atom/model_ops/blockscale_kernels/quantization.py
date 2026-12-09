@@ -39,6 +39,18 @@ def pow2_reciprocal(code):
 
 
 @triton.jit
+def fp8_e8m0_group_scale(amax):
+    """(E8M0 byte, quant multiplier) for a group amax, as aiter's
+    ``per_1x128_e8m0_quant``: RoundUp of ``max(amax, AMAX_FLOOR) / FP8_MAX``,
+    capped at 254 like ``mxfp8_cap_scale`` (2**127; an Inf group). Byte 254
+    multiplies by the subnormal 2**-127, not `pow2_reciprocal`'s 0."""
+    code = tl.minimum(
+        ceil_pow2_code(tl.maximum(amax, AMAX_FLOOR) * (1.0 / FP8_MAX)), 254
+    )
+    return code.to(tl.uint8), tl.where(code < 254, pow2_reciprocal(code), 2.0**-127)
+
+
+@triton.jit
 def fp8_groups(x):
     """``x`` [groups, 32] f32 as E4M3 with an E8M0 scale a group: (values,
     biased exponent codes, scales)."""

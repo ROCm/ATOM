@@ -11,11 +11,10 @@ import triton
 import triton.language as tl
 from aiter import QuantType
 from aiter.jit.utils.torch_guard import torch_compile_guard
-from aiter.ops.triton._triton_kernels.common.activation import _sigmoid
 from aiter.ops.triton.fusions.fused_sigmoid_mul import fused_sigmoid_mul
 from torch import Tensor
 
-from atom.model_ops.triton_e8m0_quant import fp8_e8m0_group_scale
+from atom.model_ops.blockscale_kernels.quantization import fp8_e8m0_group_scale
 
 fp8_dtype = aiter.dtypes.fp8
 
@@ -122,6 +121,13 @@ def _fused_sigmoid_mul_fp8_group_quant_kernel(
 
 
 @triton.jit
+def _sigmoid_exp2(x):
+    # The sigmoid of aiter's fused_sigmoid_mul (exp2 form), which sigmoid_mul
+    # runs; the E8M0 out-gate test pins the bytes against it.
+    return 1.0 / (1.0 + tl.exp2(-(x * 1.44269504089)))
+
+
+@triton.jit
 def _fused_sigmoid_mul_fp8_group_quant_tiled_kernel(
     attn_ptr,
     gate_ptr,
@@ -144,12 +150,12 @@ def _fused_sigmoid_mul_fp8_group_quant_tiled_kernel(
 
     One program per BLOCK_M x BLOCK_N tile instead of per (row, 128-column
     group), so a 16k-row prefill launches thousands of programs rather than
-    hundreds of thousands. Same arithmetic in the same order, so the FP8 values
-    and scales match the per-group kernel bit for bit. Rows are contiguous
-    (column stride 1); BLOCK_N divides N.
+    hundreds of thousands. With FP32 scales, the same arithmetic in the same
+    order, so the FP8 values and scales match the per-group kernel bit for bit.
+    Rows are contiguous (column stride 1); BLOCK_N divides N.
 
     E8M0_SCALE: E8M0 scales, bit-identical to
-    ``per_1x128_e8m0_quant(sigmoid_mul(...))``.
+    ``per_1x128_e8m0_quant(sigmoid_mul(...))`` instead.
     """
     pid_m = tl.program_id(0)
     pid_n = tl.program_id(1)
@@ -167,11 +173,9 @@ def _fused_sigmoid_mul_fp8_group_quant_tiled_kernel(
         gate_ptr + rows * stride_gate_m + cols[None, :], mask=row_mask, other=0.0
     ).to(tl.float32)
     if E8M0_SCALE:
-        x = (attn * _sigmoid(gate)).to(attn_ptr.dtype.element_ty).to(tl.float32)
-        x = x.reshape(BLOCK_M, NUM_QUANT_BLOCKS, QUANT_BLOCK_SIZE)
-        scale_out, multiplier = fp8_e8m0_group_scale(
-            tl.max(tl.abs(x), axis=-1), FP8_MAX
-        )
+        x = (attn * _sigmoid_exp2(gate)).to(attn_ptr.dtype.element_ty)
+        x = x.to(tl.float32).reshape(BLOCK_M, NUM_QUANT_BLOCKS, QUANT_BLOCK_SIZE)
+        scale_out, multiplier = fp8_e8m0_group_scale(tl.max(tl.abs(x), axis=-1))
         # |x| * multiplier <= FP8_MAX for finite x; an Inf stays Inf and casts to
         # NaN of its sign, as aiter's unclamped convert does.
         x = x * multiplier.reshape(BLOCK_M, NUM_QUANT_BLOCKS, 1)
