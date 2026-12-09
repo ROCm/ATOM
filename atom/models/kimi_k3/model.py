@@ -9,6 +9,7 @@ the same object hierarchy and skips the vision tower/projector tensors.
 """
 
 import logging
+import math
 import weakref
 from functools import lru_cache
 from typing import ClassVar
@@ -98,14 +99,18 @@ _MOE_ROW_SHARD_TP_SIZE = 8
 
 
 @lru_cache(maxsize=32)
-def _log_fused_kda_route(tp_size, max_seqs, num_heads, capacity):
+def _log_fused_kda_route(
+    tp_size, max_seqs, num_heads, capacity, one_wave=0, lean_min=0
+):
     # After pool qualification; deduplicate the same geometry across layers.
     log = logging.getLogger("atom")
     if capacity:
         log.info(
-            "Fused KDA wave guard: at most %d padded requests per step and "
-            "%d rows per verify window (tp=%d, local_heads=%d); other steps use "
-            "the split fallback.",
+            "Fused KDA wave guard: up to %d padded requests per step, then from "
+            "%d to %d (lean launch), and %d rows per verify window (tp=%d, "
+            "local_heads=%d); other steps use the split fallback.",
+            one_wave,
+            lean_min,
             max_seqs,
             capacity,
             tp_size,
@@ -1147,11 +1152,16 @@ def _kda_recurrence(
 
 class KimiKDAAttention(nn.Module):
     # Fused KDA decode/verify takes up to two waves of programs (one per padded
-    # request x local head) before the split path. Kimi-K3.1 on MI355X at TP8,
-    # K5 (6 rows a request), fused / split per call: 22 requests 0.949, 26
-    # 0.892, 30 0.895, 36 0.868, 42 0.864; 43 (a third wave) 1.018. Past one
-    # wave the kernel launches lean (two programs a CU), another -25% at 24-40.
+    # request x local head) before the split path; past one wave it launches
+    # lean (two programs a CU). 43 requests at TP8 (a third wave) lost to the
+    # split path (fused / split 1.018 per call, MI355X, K5).
     fused_kda_waves = 2
+    # ... but the second wave pays only from this many programs a CU: on
+    # MI355X at TP8 (K5, 128K, 3 paired rounds) the decode step was slower
+    # fused-lean than split at 24 and 28 requests (1.13, 1.31 a CU), even at
+    # 32 (1.5), and faster at 36 and 40 (1.69, 1.88). Between one wave and
+    # this (22-35 requests at TP8), steps keep the split path.
+    fused_kda_lean_from = 1.65
 
     @property
     def mamba_type(self) -> str:
@@ -1393,6 +1403,10 @@ class KimiKDAAttention(nn.Module):
         # One program per sequence/head; admit batches that fit `fused_kda_waves` waves.
         num_cus = get_cu_num() if supported and plain_fb else 0
         self._fused_kda_cus = num_cus
+        # Padded requests from which a second wave takes the fused kernel.
+        self._fused_kda_lean_min_seqs = math.ceil(
+            self.fused_kda_lean_from * num_cus / self.num_local_heads
+        )
         self._fused_kda_max_seqs = (
             self.fused_kda_waves * num_cus // self.num_local_heads
         )
@@ -1433,6 +1447,8 @@ class KimiKDAAttention(nn.Module):
                 self._fused_kda_max_seqs,
                 self.num_local_heads,
                 capacity,
+                self._fused_kda_cus // self.num_local_heads,
+                self._fused_kda_lean_min_seqs,
             )
         # Parent post-load precedes f_b's online quantization. First use sees
         # its final weight; weak references do not retain replaced allocations.
@@ -1579,7 +1595,10 @@ class KimiKDAAttention(nn.Module):
                 self._init_fused_kda_decode()
             if self._fused_kda_max_seqs > 0:
                 num_seqs = kda_metadata.num_decodes or kda_metadata.num_spec_decodes
-                if num_seqs > self._fused_kda_max_seqs:
+                past_one_wave = num_seqs * nlh > self._fused_kda_cus
+                if num_seqs > self._fused_kda_max_seqs or (
+                    past_one_wave and num_seqs < self._fused_kda_lean_min_seqs
+                ):
                     num_seqs = 0
         fused = (
             num_seqs > 0

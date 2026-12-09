@@ -349,8 +349,7 @@ def test_unsupported_steps_execute_existing_path(modules, monkeypatch, reason):
     "cus,lean",
     [
         (6, False),  # 6 programs: one round of one a CU
-        (5, True),  # a second round: two programs a CU
-        (3, True),  # exactly two waves
+        (3, True),  # two programs a CU: past the second wave's floor, lean
     ],
 )
 def test_fused_launch_is_lean_past_one_program_a_cu(modules, monkeypatch, cus, lean):
@@ -363,10 +362,22 @@ def test_fused_launch_is_lean_past_one_program_a_cu(modules, monkeypatch, cus, l
     assert kw.get("waves_per_eu") == (2 if lean else None)
 
 
+@pytest.mark.parametrize("cus", [5, 4])  # 1.2 and 1.5 programs a CU
+def test_a_second_wave_below_the_lean_floor_keeps_the_split_path(
+    modules, monkeypatch, cus
+):
+    c = layer_case(modules, monkeypatch, verify=True)
+    # 6 programs: past one wave, below fused_kda_lean_from
+    monkeypatch.setattr(modules.kimi, "get_cu_num", lambda: cus)
+    c.attn._init_fused_kda_decode()
+    c.attn._forward_impl(c.hidden)
+    assert not c.calls.fused and len(c.calls.split) == 1
+
+
 def test_glm_keeps_the_one_wave_guard(modules, monkeypatch):
     c = layer_case(modules, monkeypatch, verify=True, glm=True)
-    # 6 programs > 5 CUs: a second wave, which GLM does not take.
-    monkeypatch.setattr(modules.kimi, "get_cu_num", lambda: 5)
+    # 6 programs on 3 CUs: a second wave Kimi takes lean (2 a CU), GLM not.
+    monkeypatch.setattr(modules.kimi, "get_cu_num", lambda: 3)
     c.attn._init_fused_kda_decode()
     c.attn._forward_impl(c.hidden)
     assert not c.calls.fused and len(c.calls.split) == 1
@@ -407,9 +418,9 @@ def test_route_is_logged_once_after_pool_qualification(
         expected = {
             "fused": [
                 (
-                    "Fused KDA wave guard: at most 6 padded requests per step and "
-                    "8 rows per verify window (tp=2, local_heads=2); other steps use "
-                    "the split fallback."
+                    "Fused KDA wave guard: up to 3 padded requests per step, then "
+                    "from 5 to 6 (lean launch), and 8 rows per verify window (tp=2, "
+                    "local_heads=2); other steps use the split fallback."
                 )
             ],
             "wave": [],
@@ -516,3 +527,15 @@ def test_prefill_and_empty_steps_keep_existing_behavior(modules, monkeypatch, pr
     out = c.attn._forward_impl(c.hidden)
     assert not c.calls.fused and len(c.calls.conv) == int(prefill)
     torch.testing.assert_close(out, torch.full_like(out, 3 if prefill else 0))
+
+
+def test_tp8_on_mi355x_admits_36_to_42_requests_to_the_second_wave(
+    modules, monkeypatch
+):
+    c = layer_case(modules, monkeypatch, verify=True)
+    c.attn.num_local_heads = 12  # 96 KDA heads / TP8
+    monkeypatch.setattr(modules.kimi, "get_cu_num", lambda: 256)
+    c.attn._init_fused_kda_decode()
+    # one wave up to 21; 22-35 split; 36-42 lean
+    assert c.attn._fused_kda_max_seqs == 42
+    assert c.attn._fused_kda_lean_min_seqs == 36
