@@ -280,19 +280,29 @@ def _tp_small_norm_ok(layer: nn.Module) -> bool:
 
 
 def _fire_paired_tap(block: nn.Module, positions: torch.Tensor, residual) -> None:
-    """The output hooks (a DSpark tap) of the layer of TP MegaMoE ``block``,
-    run by the norm paired with it (`MiniMaxM3MoE.tp_small_layers`) on that
-    norm's residual out: the layer's all-reduced output plus its residual, on
-    a decode-size step as on a MegaMoE one, so the tap neither all-reduces nor
+    """The post-layer residual stream of the layer of TP MegaMoE ``block``,
+    delivered by the norm paired with it (`MiniMaxM3MoE.tp_small_layers`) from
+    that norm's residual out: the layer's all-reduced output plus its residual,
+    on a decode-size step as on a MegaMoE one, so a tap neither all-reduces nor
     adds, and needs no MegaMoE step.
 
-    Every output hook of the layer runs twice per step: on the layer's own
-    output (TP-partial on a decode-size step) and here. A hook that keeps the
-    last value per layer (DSpark, TorchSpec export) gets the right one; one
-    that keeps the first or counts calls (the debug dump) does not."""
+    Only to the layer's output hooks marked ``takes_summed_output`` (a DSpark
+    tap, `install_aux_taps`; TorchSpec's hidden-state export), which read
+    ``(sum, None)`` (`sp_prefill.GatheredLayerOutput`). On the layer's own
+    output such a hook kept nothing (`MiniMaxM3DecoderLayer.aux_hidden_state`
+    is None) or a value this call overwrites. Every other hook (the debug
+    dump) runs once, on the layer's own output."""
     layer = block.tp_small_layers[0]
-    if layer._forward_hooks:
-        sp_prefill.fire_output_hooks(layer, positions, residual)
+    hooks = [
+        hook
+        for hook_id, hook in layer._forward_hooks.items()
+        if getattr(hook, "takes_summed_output", False)
+        and hook_id not in layer._forward_hooks_with_kwargs
+    ]
+    if hooks:
+        out = sp_prefill.GatheredLayerOutput((residual, None))
+        for hook in hooks:
+            hook(layer, (positions,), out)
 
 
 def _minimax_m3_cos_sin_cache(
@@ -602,7 +612,12 @@ class MiniMaxM3MoE(nn.Module):
         micro-batches would share the chain's buffers). A pure function of the
         step, so `tp_mega_forward` and `tp_mega_next_norm` agree without any
         state. (A DSpark tap on this layer reads the next norm's residual,
-        all-reduced either way: `MiniMaxM3DecoderLayer.aux_hidden_state`.)"""
+        all-reduced either way: `MiniMaxM3DecoderLayer.aux_hidden_state`.)
+
+        Unsupported: a forward pre-hook on the paired next layer, which would
+        read this block's TP-partial output on a step taken here. No M3
+        producer registers one: M3's DSpark taps layer outputs (only
+        DeepSeek-V4.1's taps layer inputs)."""
         if self.tp_small is None:
             return False
         return _mega_moe_tp().small_ok(rows) and not ubatching.tbo_active()

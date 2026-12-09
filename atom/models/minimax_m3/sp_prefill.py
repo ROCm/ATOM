@@ -685,7 +685,7 @@ def _ffn_out_phase(
     return codes, scales, residual, full
 
 
-def fire_output_hooks(layer: nn.Module, positions, full: torch.Tensor) -> None:
+def _fire_output_hooks(layer: nn.Module, positions, full: torch.Tensor) -> None:
     out = GatheredLayerOutput((full, None))
     for hook in list(layer._forward_hooks.values()):
         hook(layer, (positions,), out)
@@ -725,7 +725,7 @@ def forward(model, positions: torch.Tensor, hidden_states: torch.Tensor, sp: Seq
         if full is not None:
             full = full[:t]
             if tap:
-                fire_output_hooks(layer, positions, full)
+                _fire_output_hooks(layer, positions, full)
             if eagle:
                 aux_hidden_states.append(full)
     hidden = codes[:t]

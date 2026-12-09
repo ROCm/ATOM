@@ -510,7 +510,9 @@ def test_a_decode_size_step_stays_on_the_kernel_where_partial_is_unsafe(
 @pytest.mark.parametrize("hook", ["tap", "next pre-hook"])
 def test_a_hooked_layer_still_runs_the_small_chain(m3, world, monkeypatch, hook):
     """Only the row count picks the path: a DSpark tap on the block's layer
-    (served by the next norm) or a pre-hook on the next layer does not."""
+    (served by the next norm) or a pre-hook on the next layer does not. (Such
+    a pre-hook reads the TP-partial output and is unsupported:
+    `MiniMaxM3MoE.tp_small_rows`.)"""
     from atom.utils import forward_context
 
     monkeypatch.setattr(forward_context, "pass_scheduled_tokens_gpu", lambda n: n)
@@ -611,8 +613,9 @@ def test_a_paired_layer_runs_its_input_norm_through_the_block_op(
     world.backend["name"] = "mega"
     layer = _layer(m3, _config([False, True, True]), 2)
     prev = nn.Identity()
-    taps = []
-    prev.register_forward_hook(lambda module, inputs, out: taps.append(out))
+    taps, other = [], []
+    prev.register_forward_hook(_summed_hook(taps))
+    prev.register_forward_hook(lambda module, inputs, out: other.append(out))
     layer.prev_tp_small_block = (
         SimpleNamespace(layer_name="model.layers.1.moe", tp_small_layers=(prev,)),
     )
@@ -620,7 +623,7 @@ def test_a_paired_layer_runs_its_input_norm_through_the_block_op(
 
     def op(hidden, residual, layer_name):
         seen.append(layer_name)
-        return hidden + residual, hidden + residual
+        return hidden + residual, (hidden + residual) * 7  # (normed, residual out)
 
     monkeypatch.setattr(m3, "tp_mega_next_norm_op", op)
     x = torch.ones(5, 8)
@@ -629,7 +632,19 @@ def test_a_paired_layer_runs_its_input_norm_through_the_block_op(
     assert world.log == ["fused_allreduce_rmsnorm"]  # the post-attention norm
     # the previous layer's tap: this norm's residual out, nothing left to add
     assert len(taps) == 1 and taps[0][1] is None
-    torch.testing.assert_close(taps[0][0], x)
+    torch.testing.assert_close(taps[0][0], x * 7)
+    assert other == []  # an unmarked hook only runs on the layer's own call
+
+
+def _summed_hook(taps):
+    """A forward hook marked as reading a layer's summed output (as
+    `install_aux_taps` marks a DSpark tap)."""
+
+    def hook(module, inputs, out):
+        taps.append(out)
+
+    hook.takes_summed_output = True
+    return hook
 
 
 def test_the_final_norm_reduces_a_paired_last_block_and_serves_its_tap(
@@ -675,12 +690,13 @@ def test_the_final_norm_reduces_a_paired_last_block_and_serves_its_tap(
     block = model.layers[1].block_sparse_moe
     assert model.norm_tp_small_block == (block,)
     block.layer_name = "model.layers.1.moe"
-    taps, seen = [], []
-    model.layers[1].register_forward_hook(lambda module, inputs, out: taps.append(out))
+    taps, seen, calls = [], [], []
+    model.layers[1].register_forward_hook(_summed_hook(taps))
+    model.layers[1].register_forward_hook(lambda *args: calls.append(1))
 
     def op(hidden, residual, layer_name):
         seen.append(layer_name)
-        return hidden + residual, hidden + residual
+        return hidden + residual, (hidden + residual) * 7  # (normed, residual out)
 
     monkeypatch.setattr(m3, "tp_mega_next_norm_op", op)
     x = torch.ones(3, 8)
@@ -689,9 +705,28 @@ def test_the_final_norm_reduces_a_paired_last_block_and_serves_its_tap(
     )
     torch.testing.assert_close(out, x * 2)
     assert seen == ["model.layers.1.moe"] and world.log == []
-    # the hook ran on the layer's own call (raw output) and on the final norm's
+    # the marked hook ran on the layer's own call (raw output) and on the final
+    # norm's residual out; an unmarked one (the debug dump) once per step
     assert len(taps) == 2 and taps[1][1] is None
-    torch.testing.assert_close(taps[1][0], x * 2)
+    torch.testing.assert_close(taps[1][0], x * 14)
+    assert calls == [1]
+
+
+def test_a_block_paired_with_the_final_norm_reduces_only_a_partial_step(
+    m3, world, monkeypatch
+):
+    """`tp_mega_next_norm` of the last block (no next layer): the final norm,
+    with the all-reduce fused in only after the small chain."""
+    moe = _small_moe(m3, world, monkeypatch, [])
+    final = _Norm()
+    moe.tp_small_layers = (moe.tp_small_layers[0], None, final)
+    for rows, small in [(64, True), (256, False)]:
+        world.log.clear()
+        hidden, residual = torch.ones(rows, 8), torch.ones(rows, 8)
+        out, res = moe.tp_mega_next_norm(hidden, residual)
+        torch.testing.assert_close(out, hidden + residual)
+        torch.testing.assert_close(res, hidden + residual)
+        assert world.log == (["fused_allreduce_rmsnorm"] if small else [])
 
 
 @pytest.mark.parametrize(
