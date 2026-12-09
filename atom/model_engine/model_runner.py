@@ -5197,8 +5197,10 @@ class ModelRunner:
         with (
             pause_gc(),
             graph_capture(),
+            # Right inside `graph_capture()`: what raises from here on (the profiler
+            # starting or writing its traces included) is told before that is left.
+            self.capture_failure_told(),
             self.capture_profiler as prof,
-            self.capture_failure_told(),  # before the block is left, not after
         ):
             for max_q_len in q_buckets:
                 capture_range = (
@@ -5358,6 +5360,8 @@ class ModelRunner:
 
         if self.config.dcp_config.comm_backend == "mailbox":
             from atom.model_ops.dcp_ops import check_dcp_mailbox_launches
+
+            self.capture_vote()  # the check is a collective
 
             check_dcp_mailbox_launches()
 

@@ -1290,3 +1290,26 @@ def test_a_capture_step_that_cannot_be_built_abandons_its_window_and_keeps_the_o
     with pytest.raises(KeyError, match="no step"):
         model_runner.ModelRunner._build_capture(runner, build)
     assert log == ["begin", "abort", "fail"], "then it is failed, as on main"
+
+
+def test_the_capture_block_tells_a_failure_before_graph_capture_is_left():
+    """Where the capture's `with` puts `capture_failure_told()`: inside `graph_capture()`
+    (whose exit is a collective every rank must reach together) and outside the
+    profiler, so that a profiler that fails to start or to write a trace is told too."""
+    import ast
+    from pathlib import Path
+
+    src = Path(__file__).resolve().parents[1] / "atom/model_engine/model_runner.py"
+    cls = next(
+        n
+        for n in ast.parse(src.read_text(encoding="utf-8")).body
+        if isinstance(n, ast.ClassDef) and n.name == "ModelRunner"
+    )
+    fn = next(n for n in cls.body if getattr(n, "name", "") == "capture_cudagraph")
+    block = next(n for n in ast.walk(fn) if isinstance(n, ast.With))
+    assert [ast.unparse(item.context_expr) for item in block.items] == [
+        "pause_gc()",
+        "graph_capture()",
+        "self.capture_failure_told()",
+        "self.capture_profiler",
+    ]
