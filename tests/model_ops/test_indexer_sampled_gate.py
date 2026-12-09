@@ -34,6 +34,8 @@ def gate(monkeypatch):
 def test_takes_reads_the_band_fill(gate):
     plane = torch.empty(1).expand(512, 131072)
     assert not sampled_select.takes(plane, 2048, fill=2048 / 131072)
+    assert not sampled_select.takes(plane, 2048, fill=0.15)
+    assert sampled_select.takes(plane, 2048, fill=0.25)
     assert sampled_select.takes(plane, 2048, fill=1.0)
     assert sampled_select.takes(plane, 2048)  # unknown: the plane alone
     assert not sampled_select.takes(torch.empty(1).expand(512, 32768), 2048, fill=1.0)
@@ -116,16 +118,29 @@ def test_short_band_keeps_the_one_block_kernel_long_band_takes_sampled(
     assert one_block == [] and len(sampled) == 2
 
 
+def test_index_rows_carries_band_fills():
+    """The field the builder writes and `_score_paged` reads (rows.py imports
+    aiter, so read off its source)."""
+    rows_py = ROOT / "atom/model_ops/indexer/rows.py"
+    cls = next(
+        n
+        for n in ast.parse(rows_py.read_text()).body
+        if getattr(n, "name", None) == "IndexRows"
+    )
+    fields = [n.target.id for n in cls.body if isinstance(n, ast.AnnAssign)]
+    assert "band_fills" in fields
+
+
 def test_builder_records_each_band_fill_off_the_host_bounds():
     """Under a DCP split (rank 1 of 2) the bands index the step's rows; each
     band's fill is its own rows' host bounds over rows x the plane width."""
     host = np.array([5, 9, 2, 7, 100, 128, 64, 1, 3, 30], dtype=np.int32)
     calls = []
-    rows_t = namedtuple("Rows", "bands band_fills", defaults=(None,))
+    rows_t = namedtuple("Rows", "width bands band_fills", defaults=(None,))
 
     def fp4_rows(ends, width, attn_metadata, cu_seqlens_q, max_q, split):
         calls.append((ends.tolist(), width, split))
-        return rows_t(bands=((5, 8), (8, 10)))
+        return rows_t(width, ((5, 8), (8, 10)))
 
     finish = _production(
         AITER_MLA,

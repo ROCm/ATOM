@@ -30,7 +30,8 @@ except ImportError:  # an aiter without the sampled kernels
 # pitch, so a band must also be full: its row ends summed over rows x width.
 # Over 64K-128K planes and 320-2048 rows, bands at most 0.12 full took
 # 0.79-1.46x (rows all in the first 4K columns: up to 2.0x); from 0.23 full,
-# 0.52-1.11x, the top end on a 64K plane with half the rows short.
+# 0.52-1.11x, the top end on a 64K plane of 320-512 rows, a quarter to three
+# quarters of them short.
 MIN_ROWS = 320
 MIN_WIDTH = 65536
 MIN_FILL = 0.2

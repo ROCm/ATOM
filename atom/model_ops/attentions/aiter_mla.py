@@ -3353,7 +3353,7 @@ class AiterMLAMetadataBuilder(CommonAttentionBuilder):
         attn_metadata.index_rows = index_rows._replace(
             band_fills=tuple(
                 int(host[first:end].sum(dtype=np.int64))
-                / ((end - first) * staged.width)
+                / ((end - first) * index_rows.width)
                 for first, end in index_rows.bands
             )
         )
