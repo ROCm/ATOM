@@ -262,12 +262,12 @@ def make_case(
     "rows,context,ratio,layout,candidate,reindex,qlen",
     [
         (1, 8192, 2, "mfma", False, False, 1),
-        (8, 8192, 1, "preshuffle", True, False, 1),
+        (8, 8192, 1, "mfma", True, False, 1),
         (24, 8192, 1, "mfma", False, True, 1),
         (40, 163840, 2, "mfma", False, False, 1),
-        (16, 163840, 1, "preshuffle", False, True, 1),
+        (16, 163840, 1, "mfma", False, True, 1),
         (13, 8192, 2, "mfma", False, False, 6),
-        (40, 163840, 1, "preshuffle", True, False, 6),
+        (40, 163840, 1, "mfma", True, False, 6),
         (64, 8192, 2, "mfma", False, False, 1),
         (6, 8192, 1, "mfma", False, True, 6),
         (48, 163840, 2, "mfma", False, False, 6),
@@ -365,13 +365,22 @@ def test_standalone_mono_matches_native_and_graph(
 
 
 @pytest.mark.parametrize(
-    "ratio,layout,candidate", [(2, "mfma", False), (1, "preshuffle", True)]
+    "ratio,layout,candidate", [(2, "mfma", False), (1, "mfma", True)]
 )
 def test_mono_indexer_mixed_selection_depths(ratio, layout, candidate):
     """Small and large requests share dispatch while retaining separate trees."""
     test_standalone_mono_matches_native_and_graph(
         17, 163840, ratio, layout, candidate, False, 1, mixed=True
     )
+
+
+def test_preshuffle_index_layout_is_refused():
+    """The FP4 score walk reads the MFMA layout only: a preshuffle index cache
+    is refused at bind, and the native indexer serves it."""
+    from atom.mono.runtime.consensus import MonoUnsupported
+
+    with pytest.raises(MonoUnsupported, match="index layout"):
+        make_case(8, 8192, 1, "preshuffle", candidate=True)
 
 
 @pytest.mark.parametrize("rows,context,ratio", [(1, 1024, 1), (8, 2048, 2)])

@@ -471,7 +471,7 @@ def write_step_meta(
     """``ring_rel`` [S] int32: each token's window row before the layer's ring
     start, -1 for a pad row. ``key_meta`` [S, KMETA] int32: its first window
     position, window count (0 for a pad), block table offset and slot row base.
-    ``walk_plans``: ratio -> [BLOCKS, 4] int32, the FP4 score stage's FULL-layer
+    ``walk_plans``: ratio -> [3 * BLOCKS, 4] int32, the FP4 score stage's FULL-layer
     tasks over this step's rows (``index_plan.fill_walk_plan``); none on the
     FP8 plane. ``walk_rows``: (first row, rows) the plans cover."""
     n = ring_rel.shape[0]

@@ -39,7 +39,11 @@ def test_parallel_plan_and_reset_replay(rows, pattern):
     window = SimpleNamespace(slot_rows=8192, ring_slots=4096)
     ring = torch.empty(rows, device="cuda", dtype=torch.int32)
     meta = torch.empty(rows, 4, device="cuda", dtype=torch.int32)
-    plans = {r: torch.empty(256, 4, device="cuda", dtype=torch.int32) for r in (1, 2)}
+    # a ratio's plan: BLOCKS task rows, then the walk's two more sections
+    # (``indexer.py`` allocates 3 * BLOCKS rows; the kernel writes all three)
+    plans = {
+        r: torch.empty(3 * 256, 4, device="cuda", dtype=torch.int32) for r in (1, 2)
+    }
     backing = torch.full((131,), 71, device="cuda", dtype=torch.int32)
     resets = (backing[3:74], backing[83:126])
 
@@ -84,7 +88,7 @@ def test_parallel_plan_and_reset_replay(rows, pattern):
             )
             ref[ref[:, 1] > 0, 0] += lo
             torch.testing.assert_close(
-                plan.cpu(), torch.from_numpy(ref), rtol=0, atol=0
+                plan[:256].cpu(), torch.from_numpy(ref), rtol=0, atol=0
             )
         assert all(torch.count_nonzero(t).item() == 0 for t in resets)
         untouched = torch.cat((backing[:3], backing[74:83], backing[126:]))

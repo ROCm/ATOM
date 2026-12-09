@@ -226,8 +226,13 @@ class MonoIndexer:
                 for t in (rope.cos_cache, rope.sin_cache)
             ):
                 raise MonoUnsupported("V4.1 indexer RoPE table")
-        if self.layout not in ("mfma", "preshuffle"):
-            raise MonoUnsupported(f"V4.1 index layout {self.layout}")
+        # the FP4 score walk reads the MFMA layout's 16-byte key chunks
+        # (``score_fp4._walk``); a preshuffle index cache stays native
+        if self.layout != FP4_MFMA:
+            raise MonoUnsupported(
+                f"standalone V4.1 indexer reads the {FP4_MFMA} index layout, "
+                f"not {self.layout}"
+            )
         dev = torch.device("cuda", torch.cuda.current_device())
         if any(t.device != dev for values in self.weights.values() for t in values):
             raise MonoUnsupported("V4.1 index weights must be on this rank's GPU")
