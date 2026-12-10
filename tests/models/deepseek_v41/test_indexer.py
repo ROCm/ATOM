@@ -1006,6 +1006,119 @@ def test_prefill_tp_score_bands(
     assert all(left[1] == right[0] for left, right in zip(plan.bands, plan.bands[1:]))
 
 
+def test_score_topk_paged_gathers_four_prefill_partitions(
+    prefill_indexer_modules, monkeypatch
+):
+    from types import SimpleNamespace
+
+    from atom.model_ops.indexer import score as shared
+
+    scoring, _ = prefill_indexer_modules
+    rows, live, width, k = 2048, 1952, 50048, 512
+    query = torch.arange(rows).view(rows, 1, 1)
+    weights = torch.ones(rows, 1)
+    units = IndexUnits(torch.empty(1, 8, 132, dtype=torch.uint8))
+    tiles = torch.zeros(1, width // 8, dtype=torch.int32).expand(rows, -1)
+    visible = torch.full((rows,), k + 1, dtype=torch.int32)
+    visible[live:] = 0
+    keys = torch.arange(k + 1)
+    scored_rows, gathers = [], []
+
+    # Only 513 keys are live. Give each query a different ranking and run the
+    # GPU kernels' part on CPU, leaving the scorer's band and slot slicing intact.
+    def logits(q, cache, weights, scores, ends, table, width, **kwargs):
+        row_ids = q[:, 0, 0, 0]
+        scored_rows.append(row_ids)
+        scores[:, : len(keys)] = -(keys - (row_ids % len(keys))[:, None]).abs()
+
+    def select(scores, group, ends, out, *strides, k, stable):
+        assert stable
+        order = scores[:, : len(keys)].argsort(dim=1, descending=True, stable=True)
+        indices = order[:, :k].sort(dim=1).values
+        out.copy_(torch.where(ends[:, None] > 0, indices, -1))
+
+    # Run the ranks in order. Once all four have contributed their actual
+    # local slot, complete the in-place CPU gather into every rank's output.
+    def all_gather(out, slot, *, group):
+        assert group == "tp"
+        gathers.append((out, slot.clone()))
+        if len(gathers) == 4:
+            joined = torch.cat([part for _, part in gathers])
+            for target, _ in gathers:
+                target.copy_(joined)
+
+    monkeypatch.setenv("ATOM_SPARSE_INDEXER_LOGITS_BUDGET_MB", "2")
+    monkeypatch.setattr(scoring, "quantize_query_rows", lambda q: (q, weights))
+    monkeypatch.setattr(scoring, "fold_query_scale", lambda w, s, factor: w)
+    monkeypatch.setattr(shared, "_fp8_paged_mqa_logits", logits)
+    monkeypatch.setattr(shared, "top_k_per_row_decode", select)
+    monkeypatch.setattr(
+        shared, "get_tp_group", lambda: SimpleNamespace(device_group="tp")
+    )
+    monkeypatch.setattr(torch.distributed, "all_gather_into_tensor", all_gather)
+
+    args = (query, weights, units, tiles, visible)
+    reference, _ = scoring.score_topk_paged(*args, topk=k, weights_scale=1)
+    assert not gathers
+    assert torch.equal(reference[0], keys[:k])
+    assert (reference[live:] == -1).all()
+    results = []
+    for rank, local_rows in enumerate(query.flatten().chunk(4)):
+        scored_rows.clear()
+        selected, _ = scoring.score_topk_paged(
+            *args, topk=k, weights_scale=1, prefill_tp_rank=rank
+        )
+        assert torch.equal(torch.cat(scored_rows), local_rows)
+        results.append(selected)
+    assert len(gathers) == 4
+    for selected in results:
+        torch.testing.assert_close(selected, reference, rtol=0, atol=0)
+
+
+@pytest.mark.parametrize(
+    "rank,prefill,tentative,batch_size,expected_rank",
+    [
+        (0, True, False, 1, 0),
+        (3, True, False, 1, 3),
+        (None, True, False, 1, None),
+        (3, False, False, 1, None),
+        (3, True, True, 1, None),
+        (3, True, False, 2, None),
+    ],
+    ids=["rank-zero", "rank-three", "disabled", "decode", "tentative", "batched"],
+)
+def test_indexer_score_forwards_rank_only_for_single_prefill(
+    prefill_indexer_modules,
+    monkeypatch,
+    rank,
+    prefill,
+    tentative,
+    batch_size,
+    expected_rank,
+):
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+
+    _, attention = prefill_indexer_modules
+    scorer = Mock(return_value=(None, None))
+    monkeypatch.setattr(attention, "score_topk_paged", scorer)
+    indexer = SimpleNamespace(
+        prefill_tp_rank=rank,
+        topk=512,
+        weights_scale=1.0,
+        _plane=lambda cache, step: (None, None, None),
+        _bounds=lambda cache, step: {},
+        _publish=Mock(),
+    )
+    cache = SimpleNamespace(geometry=SimpleNamespace(index_fp4=False), workspace=None)
+    step = SimpleNamespace(
+        is_prefill=prefill, tentative=tentative, scheduled_bs=batch_size
+    )
+    attention.Indexer.score(indexer, None, None, cache, step)
+    scorer.assert_called_once()
+    assert scorer.call_args.kwargs.get("prefill_tp_rank") == expected_rank
+
+
 @pytest.mark.parametrize(
     "mode",
     [
