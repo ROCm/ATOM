@@ -263,6 +263,30 @@ def _greedy_ids_agree(all_greedy: bool, spec_decode_metadata) -> bool:
     )
 
 
+def _tp_ids_need_broadcast(
+    *,
+    world_size: int,
+    is_deferred_out: bool,
+    has_drafter: bool,
+    served: bool,
+    verify_ids_agree: bool,
+    all_greedy: bool,
+    spec_decode_metadata,
+) -> bool:
+    """Whether postprocess broadcasts rank 0's sampled ids over the TP group:
+    the ids feed the next forward (`_needs_id_sync`) and the ranks do not
+    already hold the same ids. They do on an overridden step (``served``: its
+    broadcast would also wait for the work it queued after them), on a verify
+    head's step that says so (``VerifyHead.ids_agree``: picked over every
+    rank's vocab shard alike) and on an all-greedy step (`_greedy_ids_agree`)."""
+    ids_agree = (
+        served
+        or verify_ids_agree
+        or _greedy_ids_agree(all_greedy, spec_decode_metadata)
+    )
+    return world_size > 1 and _needs_id_sync(is_deferred_out, has_drafter, ids_agree)
+
+
 class TokenLocations(NamedTuple):
     """How each request in this decode batch gets its anchor token.
 
@@ -4255,20 +4279,15 @@ class ModelRunner:
             )
 
         # Drafter input must agree across TP ranks. Ids only: the spec status
-        # is deterministic on TP ranks' bit-identical inputs. An overridden
-        # step's ids are identical on every TP rank (and the broadcast would
-        # wait for the work it queued after them), and so are a verify head's
-        # that says so (``VerifyHead.ids_agree``: picked over every rank's
-        # vocab shard alike) and an all-greedy step's (`_greedy_ids_agree`).
-        tp_ids_agree = (
-            self._served is not None
-            or (verified is not None and self.verify_head.ids_agree)
-            or _greedy_ids_agree(all_greedy, spec_decode_metadata)
-        )
-        if get_tp_group().world_size > 1 and _needs_id_sync(
-            self.tokenID_processor.is_deferred_out,
-            hasattr(self, "drafter"),
-            tp_ids_agree,
+        # is deterministic on TP ranks' bit-identical inputs.
+        if _tp_ids_need_broadcast(
+            world_size=get_tp_group().world_size,
+            is_deferred_out=self.tokenID_processor.is_deferred_out,
+            has_drafter=hasattr(self, "drafter"),
+            served=self._served is not None,
+            verify_ids_agree=verified is not None and self.verify_head.ids_agree,
+            all_greedy=all_greedy,
+            spec_decode_metadata=spec_decode_metadata,
         ):
             sampled_tokens = get_tp_group().broadcast(sampled_tokens, src=0)
 
