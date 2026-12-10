@@ -594,14 +594,9 @@ def _attend_block(
     q_lora, kv_pre = self.project_qkv(
         hidden if hidden_fp8 is None else hidden_fp8, hidden_scale
     )
-    if fused:
+    if fused or norm_a8w4:
         # The norm/window write precedes the scorer's fork; it writes the ring,
         # while the compressor and scorer use their arena and index planes.
-        qr, qr_scale, kv, window_kv = cache.norm_rope_quant_window(
-            self.spec.layer_id, self.qk_norm, q_lora, kv_pre, rope, step
-        )
-    elif norm_a8w4:
-        # The same fold for A8W4: the ASM attention rotates Q itself.
         qr, qr_scale, kv, window_kv = cache.norm_rope_quant_window(
             self.spec.layer_id, self.qk_norm, q_lora, kv_pre, rope, step
         )

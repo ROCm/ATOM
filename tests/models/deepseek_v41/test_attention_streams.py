@@ -247,11 +247,12 @@ def test_forward_orders_window_and_side_stream_joins(
     instance.heads, instance.head_dim, instance.groups = 8, 4, 1
     instance.spec = SimpleNamespace(layer_id=0)
     instance._prepare_attention = lambda *a: None
-    instance._prepare_fused_attention = lambda *a: (
+    instance._prepare_fused_attention = lambda *a, **k: (
         log.append("norm/window"),
         (None, None),
     )[1]
     instance._use_fused_attention = lambda *a: fused
+    instance._use_norm_rope_a8w4 = lambda *a: False
     instance._fused_output_buffers = MethodType(
         Attention._fused_output_buffers, instance
     )
@@ -259,6 +260,7 @@ def test_forward_orders_window_and_side_stream_joins(
     instance._project_out = lambda *a: None
     instance._project_quantized_out = lambda *a: None
     cache = SimpleNamespace(
+        packed=False,
         norm_rope_quant_window=lambda *a: (
             log.append("norm/window"),
             (None, None, None, None),

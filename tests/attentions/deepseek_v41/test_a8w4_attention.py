@@ -46,6 +46,20 @@ def nvfp4(planes):
     return values * scale.view(torch.float8_e4m3fn).float().repeat_interleave(16, -1)
 
 
+def make_qk_norm(q_dim):
+    from atom.model_ops.layernorm import DualRMSNormMXFP8, RMSNorm
+    from atom.models.deepseek_v41.layers import native_quant_config
+
+    q_norm = RMSNorm(
+        q_dim, 1e-6, fused_quant=True, quant_config=native_quant_config()
+    ).cuda()
+    kv_norm = RMSNorm(512, 1e-6).cuda()
+    with torch.no_grad():
+        q_norm.weight.uniform_(0.5, 1.5)
+        kv_norm.weight.uniform_(0.5, 1.5)
+    return DualRMSNormMXFP8(q_norm, kv_norm, "layers.0.qk_norm")
+
+
 def make_case(
     heads, decode, ratio=2, *, cache_dtype="fp4", legacy_only=True, tokens_per_request=2
 ):
@@ -211,8 +225,9 @@ def test_a8w4_matches_dequantized_attention(heads, decode, ratio, splits):
     [(False, 2), (True, 1), (True, 6)],
     ids=["prefill", "decode", "verify"],
 )
+@pytest.mark.parametrize("norm_rope", [False, True], ids=["split-kv", "fused-kv"])
 def test_fused_a8w4_attention_matches_dequantized_attention(
-    monkeypatch, decode, tokens_per_request
+    single_rank, monkeypatch, decode, tokens_per_request, norm_rope
 ):
     from atom.models.deepseek_v41.attention import Attention
 
@@ -225,6 +240,10 @@ def test_fused_a8w4_attention_matches_dequantized_attention(
     oracle = make_case(
         64, decode, legacy_only=False, tokens_per_request=tokens_per_request
     )
+    q_lora = torch.randn(
+        *case.query.shape[:-2], 1280, dtype=torch.bfloat16, device=case.query.device
+    )
+    qk_norm = make_qk_norm(q_lora.shape[-1])
 
     owner = SimpleNamespace(
         spec=case.spec,
@@ -237,20 +256,28 @@ def test_fused_a8w4_attention_matches_dequantized_attention(
         index_stream=None,
         compress_stream=None,
         _fork_compress=lambda *args: False,
-        project_qkv=lambda q, kv: (q, kv),
+        project_qkv=lambda q, kv: (q_lora, kv),
         _use_fused_attention=lambda *args: False,
-        _use_norm_rope_a8w4=lambda *args: False,
-        qk_norm=lambda q, kv: (q, None, kv),
+        _norm_rope_a8w4=norm_rope,
+        qk_norm=qk_norm,
         _fork_select=lambda *args, **kwargs: None,
-        wq_b=lambda q, **kwargs: q.flatten(-2),
+        wq_b=lambda *args, **kwargs: case.query.flatten(-2),
         _project_quantized_out=lambda values, scales, *_: dequantize_rows(
             values, scales
         )
         .flatten(1)
         .unflatten(-1, (64, 512)),
     )
-    for name in ("_attend", "_attend_fused_a8w4", "_fused_output_buffers"):
+    for name in (
+        "_attend",
+        "_attend_fused_a8w4",
+        "_fused_output_buffers",
+        "_prepare_fused_attention",
+        "_prepare_fused_attention_live",
+        "_use_norm_rope_a8w4",
+    ):
         setattr(owner, name, getattr(Attention, name).__get__(owner))
+    assert owner._use_norm_rope_a8w4(q_lora, case.cache, case.rope) is norm_rope
 
     def forward():
         case.step.begin_forward()
@@ -265,8 +292,9 @@ def test_fused_a8w4_attention_matches_dequantized_attention(
         step.selected[0] = oracle.selected
         q8 = cache.query_fp8(case.query, a8w4=True)
         cache.rotate_query(case.query.clone(), oracle.rope, step.positions, q8)
+        _, _, kv_normed = qk_norm(q_lora, case.kv)
         source, _ = cache.rope_quant_window(
-            0, None, case.kv, oracle.rope, step, a8w4=True
+            0, None, kv_normed, oracle.rope, step, a8w4=True
         )
         if decode:
             source = cache.ring_view(0)
@@ -523,6 +551,7 @@ def test_native_token_graph_replays_different_request_counts(
         index_stream=None,
         compress_stream=None,
         _use_fused_attention=lambda *a: False,
+        _use_norm_rope_a8w4=lambda *a: False,
         _fork_compress=lambda *a, **k: False,
         project_qkv=lambda q, kv: (q, kv),
         qk_norm=lambda q, kv: (q, None, kv),

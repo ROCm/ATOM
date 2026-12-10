@@ -4,20 +4,16 @@ from conftest import require_gpu_stack
 
 require_gpu_stack("aiter", reason="V4.1 fused A8W4 normalization and RoPE need AITER")
 
-from atom.model_ops.layernorm import DualRMSNormMXFP8, RMSNorm
-from atom.models.deepseek_v41.layers import native_quant_config
-from tests.attentions.deepseek_v41.test_a8w4_attention import make_case, mxfp8
-
-
-def _norm(q_dim):
-    q_norm = RMSNorm(
-        q_dim, 1e-6, fused_quant=True, quant_config=native_quant_config()
-    ).cuda()
-    kv_norm = RMSNorm(512, 1e-6).cuda()
-    with torch.no_grad():
-        q_norm.weight.uniform_(0.5, 1.5)
-        kv_norm.weight.uniform_(0.5, 1.5)
-    return DualRMSNormMXFP8(q_norm, kv_norm, "layers.0.qk_norm")
+from atom.model_ops.deepseek_v41.rope_window import (
+    norm_rope_quant_window,
+    rope_quant_window,
+)
+from atom.model_ops.deepseek_v41.rotary import RotaryEmbedding
+from tests.attentions.deepseek_v41.test_a8w4_attention import (
+    make_case,
+    make_qk_norm,
+    mxfp8,
+)
 
 
 def _ring(cache):
@@ -42,9 +38,9 @@ def test_norm_rope_quant_window_matches_split_path(
     )
     assert old.cache.packed and old.cache.window_fp8
     rows = old.kv.shape[1]
-    q = torch.randn(rows, 1024, device="cuda", dtype=torch.bfloat16)
+    q = torch.randn(rows, 1280, device="cuda", dtype=torch.bfloat16)
     kv = torch.randn(rows, 512, device="cuda", dtype=torch.bfloat16) * 3
-    qk_norm = _norm(1024)
+    qk_norm = make_qk_norm(q.shape[-1])
 
     old.step.begin_forward()
     qr, qr_scale, kv_normed = qk_norm(q, kv)
@@ -76,3 +72,52 @@ def test_norm_rope_quant_window_matches_split_path(
         torch.testing.assert_close(
             mxfp8(new_pair), mxfp8(old_pair), rtol=0.07, atol=0.07
         )
+
+
+@torch.inference_mode()
+@pytest.mark.parametrize("rows", [4095, 4096, 8191, 8192])
+def test_gfx1250_norm_rope_quant_window_launch_transitions(single_rank, rows):
+    from aiter.jit.utils.chip_info import get_gfx_runtime
+
+    if get_gfx_runtime() != "gfx1250":
+        pytest.skip("This regression exercises the gfx1250 launch transitions")
+    torch.manual_seed(0)
+    q = torch.randn(rows, 1280, device="cuda", dtype=torch.bfloat16)
+    kv = torch.randn(rows, 512, device="cuda", dtype=torch.bfloat16)
+    qk_norm = make_qk_norm(q.shape[-1])
+    rope = RotaryEmbedding(64, rows, base=10000).cuda()
+    positions = torch.arange(rows, dtype=torch.int32, device="cuda")
+    rope_args = (rope.cos_cache, rope.sin_cache, positions)
+    values = torch.empty_like(kv, dtype=torch.float8_e4m3fn)
+    scales = torch.empty((rows, 16), device="cuda", dtype=torch.float8_e8m0fnu)
+    expected_values, expected_scales = torch.empty_like(values), torch.empty_like(
+        scales
+    )
+    qr, qr_scale, kv_normed = qk_norm(q, kv)
+    rope_quant_window(
+        kv[:, None, :][:, :0],
+        kv_normed,
+        *rope_args,
+        rope_dim=64,
+        values=expected_values,
+        scales=expected_scales,
+    )
+    actual_q = norm_rope_quant_window(
+        q,
+        kv,
+        qk_norm.q_norm,
+        qk_norm.k_norm,
+        *rope_args,
+        rope_dim=64,
+        values=values,
+        scales=scales,
+    )
+    torch.testing.assert_close(
+        mxfp8(actual_q), mxfp8((qr, qr_scale)), rtol=0.07, atol=0.07
+    )
+    torch.testing.assert_close(
+        mxfp8((values, scales)),
+        mxfp8((expected_values, expected_scales)),
+        rtol=0.07,
+        atol=0.07,
+    )

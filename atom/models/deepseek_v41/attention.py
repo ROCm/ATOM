@@ -4,7 +4,6 @@
 """CSA2 model projections; cache storage and sparse kernels have separate owners."""
 
 import logging
-import os
 
 import torch
 from aiter import QuantType
@@ -371,7 +370,7 @@ class Attention(nn.Module):
             self.groups * 8 == self.heads
             and isinstance(self.qk_norm, DualRMSNormMXFP8)
             and not self.wo_a.runs_bf16
-            and os.environ.get("ATOM_DSV41_A8W4_NORM_ROPE", "1") == "1"
+            and envs.ATOM_DSV41_A8W4_NORM_ROPE
         )
         self.wo_b = RowParallelLinear(
             config.o_groups * self.o_rank,
@@ -709,32 +708,13 @@ class Attention(nn.Module):
         qr_scale = torch.empty(
             (*q.shape[:-1], q.shape[-1] // 32), dtype=torch.uint8, device=q.device
         )
-        prepare = (
-            self._prepare_norm_rope_a8w4_live
-            if a8w4
-            else self._prepare_fused_attention_live
-        )
-        prepare(q, kv, qr, qr_scale, cache, step, rope)
+        self._prepare_fused_attention_live(q, kv, qr, qr_scale, cache, step, rope, a8w4)
         return qr, qr_scale.view(torch.float8_e8m0fnu)
 
     @eager_region(live=_live_step)
-    def _prepare_norm_rope_a8w4_live(self, q, kv, qr, qr_scale, cache, step, rope):
-        if not step.requests:
-            self._zero_mxfp8(qr, qr_scale)
-            return
-        _, _, source, window = cache.norm_rope_quant_window(
-            self.spec.layer_id,
-            self.qk_norm,
-            q,
-            kv,
-            rope,
-            step,
-            q_out=(qr, qr_scale.view(torch.float8_e8m0fnu)),
-        )
-        step.attention_inputs = True, None, source, window
-
-    @eager_region(live=_live_step)
-    def _prepare_fused_attention_live(self, q, kv, qr, qr_scale, cache, step, rope):
+    def _prepare_fused_attention_live(
+        self, q, kv, qr, qr_scale, cache, step, rope, a8w4
+    ):
         if not step.requests:
             self._zero_mxfp8(qr, qr_scale)
             return
@@ -748,7 +728,7 @@ class Attention(nn.Module):
             step,
             q_out=(qr, qr_scale.view(torch.float8_e8m0fnu)),
         )
-        step.attention_inputs = False, None, source, window
+        step.attention_inputs = a8w4, None, source, window
 
     def _prepare_attention(self, query, kv_normed, cache, step, rope, queries):
         """Capture fixed-shape preparation; stage variable sources live.
