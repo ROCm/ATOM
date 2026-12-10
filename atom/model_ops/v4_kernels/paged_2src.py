@@ -906,6 +906,8 @@ def sparse_attn_v4_paged_2src(
         slice. Can alias q when it is no longer needed (bf16 path only).
       split_config:      optional Triton CSA policy taking q and the prefix/extend
         index capacities. Return (splits, warps) or None for generic dispatch.
+        The warp count applies to the CSA attention kernel, including the
+        unsplit launch when splits is 1. The split combine has its own warp count.
       unified_kv_rope:   [total_pages, rd] bf16 RoPE prefix pool — presence
         selects the native fp8 2buff path.
       q_packed / q_rope: fp8 2buff Q ([T, H, 512] fp8 / [T, H, 64] bf16).
