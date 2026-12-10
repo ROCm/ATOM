@@ -105,6 +105,16 @@ export SGLANG_DSPARK_USE_GREEDY_DRAFT=1  # native ATOM's draft and verify rule, 
 --speculative-algorithm DSPARK --speculative-dspark-block-size 5 --speculative-num-draft-tokens 6
 ```
 
+On MI308X with the draft attention from [#4104](https://github.com/ROCm/ATOM/pull/4104), replace the three batch limits
+in the launch above when enabling DSpark:
+
+```bash
+--max-running-requests 16 --cuda-graph-max-bs-decode 16 --cuda-graph-bs-decode 1 2 4 8 16
+```
+
+Larger draft batches select a tile that exceeds the device's 64 KiB of LDS. [#4314](https://github.com/ROCm/ATOM/pull/4314)
+tracks the device-aware tile selection.
+
 Decode CUDA graphs cover the target's verify and the draft's block (`--cuda-graph-backend-decode full`, as above);
 with DSpark the plugin also refuses `--disable-cuda-graph-padding`, and warns when the decode buckets stop below
 `--max-running-requests` (larger rounds run eagerly). Decoder SWA bounded replay stays on, as natively. The radix cache
@@ -218,9 +228,9 @@ values listed SGLang's default delay -> `--min-free-slots-delay 1`):
 With short outputs the delay packs about 3.3 new requests into each prefill step instead of 1.4, and fewer prefill
 steps interrupt decoding, so throughput is about 10% higher. With long outputs and requests of equal length it costs
 TTFT instead: the last requests of a full wave wait until running ones finish, and at 64 concurrent the batch stops at
-62 running. The 64-concurrent row used a local fix for the MI308X draft-attention tile that ATOM main does not have
-yet; without it, DSpark on MI308X fails above 16 running requests. DSpark acceptance is the same with and without the
-delay (GSM8K, 16 concurrent: 49.28% and 49.34%).
+62 running. The 64-concurrent row used a local draft-attention tile fix on MI308X. For the batch limits on stock
+[#4104](https://github.com/ROCm/ATOM/pull/4104), see [DSpark speculative decoding](#dspark-speculative-decoding).
+DSpark acceptance is the same with and without the delay (GSM8K, 16 concurrent: 49.28% and 49.34%).
 
 One SGLang limit applies either way: when the prefill step that fills the last free slots also finishes a chunked
 prompt, SGLang counts that prompt's slot twice and admits one request fewer, and the last queued request then waits
