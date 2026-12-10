@@ -187,10 +187,10 @@ def _dequantize_nvfp4_torch(
 
 
 @triton.jit
-def _nvfp4_dequant_kernel(  # type: ignore[no-untyped-def]
+def _fp4_dequant_kernel(  # type: ignore[no-untyped-def]
     w_ptr,  # uint8 [rows, packed_cols], two E2M1 values per byte
-    s_ptr,  # E4M3 [rows, packed_cols // PACKED_GROUP] block scales
-    g_ptr,  # fp32 global scale, one value or one per row
+    s_ptr,  # E4M3 NVFP4 scales, or raw E8M0 bytes for MXFP4
+    g_ptr,  # NVFP4 global scale (scalar or one per row), None for MXFP4
     lut_ptr,  # fp32 [16] E2M1 decode table
     y_ptr,  # out [rows, packed_cols * 2]
     rows,
@@ -231,6 +231,10 @@ def _nvfp4_dequant_kernel(  # type: ignore[no-untyped-def]
     ).to(tl.int32)
     low = packed & 0xF
     high = (packed >> 4) & 0xF
+    # The MXFP4 reference maps both zero nibbles to positive zero.
+    if g_ptr is None:
+        low = tl.where(low == 8, 0, low)
+        high = tl.where(high == 8, 0, high)
     if HIGH_NIBBLE_FIRST:
         first, second = high, low
     else:
@@ -246,14 +250,17 @@ def _nvfp4_dequant_kernel(  # type: ignore[no-untyped-def]
         s_ptr + row_offs[:, None] * s_row_stride + scale_offs[None, :],
         mask=row_mask[:, None] & (scale_offs[None, :] < scale_cols),
         other=0.0,
-    ).to(tl.float32)
-    # NVFP4 is a two-level format: the E4M3 block scale is always paired with
-    # an FP32 global scale, so this multiply is unconditional.
-    if GLOBAL_SCALE_PER_ROW:
+    )
+    if g_ptr is None:
+        # E8M0 byte 0 is 2**-127 and 255 encodes NaN.
+        code = scale.to(tl.int32)
+        bits = tl.where(code == 0, 0x00400000, code << 23)
+        scale = tl.where(code == 255, 0x7FC00000, bits).to(tl.float32, bitcast=True)
+    elif GLOBAL_SCALE_PER_ROW:
         global_scale = tl.load(g_ptr + row_offs, mask=row_mask, other=0.0)
-        scale = scale * global_scale[:, None]
+        scale = scale.to(tl.float32) * global_scale[:, None]
     else:
-        scale = scale * tl.load(g_ptr)
+        scale = scale.to(tl.float32) * tl.load(g_ptr)
     scale = tl.reshape(
         tl.broadcast_to(
             scale[:, :, None], (BLOCK_ROWS, BLOCK_SCALE_COLS, PACKED_GROUP)
@@ -387,13 +394,34 @@ def dequantize_nvfp4(
             weight, weight_scale, weight_scale_2, out_dtype, high_nibble_first
         )
 
-    rows, packed_cols, logical_cols = _check_nvfp4_inputs(weight, weight_scale)
+    rows, _, _ = _check_nvfp4_inputs(weight, weight_scale)
     # Validate before the empty-tensor shortcut, so a bad global scale is
     # reported on every shape rather than only on the ones that launch.
     global_scale, global_scale_per_row = _nvfp4_global_scale_per_row(
         weight_scale_2, rows, weight.device
     )
-    out = torch.empty(rows, logical_cols, dtype=out_dtype, device=weight.device)
+    return _dequantize_fp4_gpu(
+        weight,
+        weight_scale,
+        global_scale,
+        _NVFP4_PACKED_GROUP,
+        out_dtype,
+        global_scale_per_row,
+        high_nibble_first,
+    )
+
+
+def _dequantize_fp4_gpu(
+    weight,
+    weight_scale,
+    global_scale,
+    packed_group,
+    out_dtype,
+    global_scale_per_row=False,
+    high_nibble_first=False,
+):
+    rows, packed_cols = weight.shape
+    out = torch.empty(rows, 2 * packed_cols, dtype=out_dtype, device=weight.device)
     if out.numel() == 0:
         return out
 
@@ -403,15 +431,13 @@ def dequantize_nvfp4(
     if weight_scale.stride(1) != 1:
         weight_scale = weight_scale.contiguous()
 
-    block_packed_cols = min(
-        128, max(_NVFP4_PACKED_GROUP, triton.next_power_of_2(packed_cols))
-    )
+    block_packed_cols = min(128, max(packed_group, triton.next_power_of_2(packed_cols)))
     block_rows = min(8, triton.next_power_of_2(rows))
     grid = (
         triton.cdiv(rows, block_rows),
         triton.cdiv(packed_cols, block_packed_cols),
     )
-    _nvfp4_dequant_kernel[grid](
+    _fp4_dequant_kernel[grid](
         weight,
         weight_scale,
         global_scale,
@@ -424,10 +450,10 @@ def dequantize_nvfp4(
         out.stride(0),
         GLOBAL_SCALE_PER_ROW=global_scale_per_row,
         HIGH_NIBBLE_FIRST=high_nibble_first,
-        PACKED_GROUP=_NVFP4_PACKED_GROUP,
+        PACKED_GROUP=packed_group,
         BLOCK_ROWS=block_rows,
         BLOCK_PACKED_COLS=block_packed_cols,
-        BLOCK_SCALE_COLS=block_packed_cols // _NVFP4_PACKED_GROUP,
+        BLOCK_SCALE_COLS=block_packed_cols // packed_group,
         num_warps=4,
     )
     return out
@@ -588,11 +614,21 @@ def dequant_weight_online(
     ):
         from atom.model_ops.quant_v4 import dequant_fp4_e2m1
 
-        return dequant_fp4_e2m1(
-            weight.view(torch.int8),
-            weight_scale.view(torch.float8_e8m0fnu),
-            out_dtype=torch.get_default_dtype(),
-        )
+        packed = weight.view(torch.int8)
+        scales = weight_scale.view(torch.float8_e8m0fnu)
+        dtype = torch.get_default_dtype()
+        if (
+            packed.is_cuda
+            and packed.ndim == 2
+            and packed.shape[1] % 16 == 0
+            and scales.device == packed.device
+            and scales.shape == (packed.shape[0], packed.shape[1] // 16)
+            and dtype in (torch.bfloat16, torch.float16, torch.float32)
+        ):
+            return _dequantize_fp4_gpu(
+                packed.view(torch.uint8), scales.view(torch.uint8), None, 16, dtype
+            )
+        return dequant_fp4_e2m1(packed, scales, out_dtype=dtype)
 
     # Every other source must be 8-bit FP8.
     if source_quant_dtype is not None and source_quant_dtype not in _FP8_SOURCE_DTYPES:

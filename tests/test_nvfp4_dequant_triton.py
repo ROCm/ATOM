@@ -207,3 +207,31 @@ def test_rejects_the_same_bad_inputs_on_both_devices(device):
     # NVFP4 without a global scale is not NVFP4; neither path may guess one.
     with pytest.raises(ValueError, match="two-level format"):
         dequantize_nvfp4(weight, scale, None)
+
+
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16, torch.float32])
+def test_online_mxfp4_all_nibbles_and_block_scales(dtype, monkeypatch):
+    from aiter import QuantType
+    from atom.model_ops.quant_v4 import dequant_fp4_e2m1
+    from atom.quantization.quark.utils import dequant_weight_online
+
+    # All 256 E8M0 scale codes occur with all 256 possible packed bytes.
+    # Vary scale inside each row, including in the final partial launch tile.
+    packed = torch.arange(272, device="cuda").to(torch.uint8).repeat(256, 1)
+    exponents = (
+        torch.arange(256, device="cuda")[:, None]
+        + torch.arange(17, device="cuda")[None, :]
+    ).to(torch.uint8)
+    scales = exponents.view(torch.float8_e8m0fnu)
+    reference = dequant_fp4_e2m1(packed.view(torch.int8), scales, out_dtype=dtype)
+    monkeypatch.setattr(torch, "get_default_dtype", lambda: dtype)
+    got = dequant_weight_online(
+        packed.view(torch.float4_e2m1fn_x2),
+        scales,
+        QuantType.per_1x32,
+        torch.float4_e2m1fn_x2,
+    )
+    assert got.dtype == dtype and got.shape == reference.shape
+    nan = reference.isnan()
+    assert torch.equal(got.isnan(), nan)
+    assert torch.equal(_bits(got)[~nan], _bits(reference)[~nan])
