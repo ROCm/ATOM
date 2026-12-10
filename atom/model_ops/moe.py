@@ -4158,8 +4158,8 @@ class FusedMoE(torch.nn.Module):
             self.params_dtype,
         )
         self._load_device = torch.empty(0).device if self._stream_online_quant else None
-        # Whether `_online_quant` gathered w2 across TP ranks before quantizing
-        # it; None until it runs, and for a checkpoint quantized offline.
+        # Whether online quantization used TP-wide w2 scales (via a gather
+        # or a row-max reduction). Offline checkpoints leave this unset.
         self._online_quant_gathered_w2: bool | None = None
         self.quant_method.create_weights(layer=self, **self.moe_quant_params)
         self.shared_expert_staging = (
@@ -5553,10 +5553,12 @@ class FusedMoE(torch.nn.Module):
         )
 
     def _w2_scales_span_tp(self) -> bool:
-        """Whether w2's scales cover rows that span every TP rank's columns:
-        the load gathered w2 before quantizing it (`_online_quant` records
-        that), or, for a checkpoint quantized offline, the whole weight was
-        quantized at once."""
+        """Whether each w2 scale covers columns owned by multiple TP ranks.
+
+        Online quantization records this for both a full-row gather and a
+        reduction of local row maxima. Offline checkpoints use the scale
+        granularity of the full weight.
+        """
         if self._online_quant_gathered_w2 is not None:
             return self._online_quant_gathered_w2
         return self._online_quant_gathers_w2(
@@ -5577,10 +5579,9 @@ class FusedMoE(torch.nn.Module):
             return None
         return (
             f"its per-channel FP8 w2 is scaled over whole rows across the "
-            f"TP{self.tp_size} ranks (the load gathered w2, or the checkpoint "
-            f"was quantized whole), which a sync cannot reproduce: a fused or "
-            f"ATOM-named w2 carries this rank's columns only, and which form a "
-            f"sender uses is not known before the first write. Load with "
+            f"TP{self.tp_size} ranks. A fused or ATOM-named w2 carries only this "
+            f"rank's columns, so a sync cannot reproduce the whole-row scales. "
+            f"The sender's format is unknown before the first write. Load with "
             f"ATOM_ONLINE_QUANT_STREAMING=1, which scales each rank's columns "
             f"on their own, or run TP1"
         )
