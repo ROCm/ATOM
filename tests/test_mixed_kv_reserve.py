@@ -474,7 +474,7 @@ def test_capture_priming_does_not_replay_released_decode_buckets(
         total_tokens_num_prefill=0,
         total_tokens_num_decode=4,
         has_prefill=False,
-        final_prefill_requests=lambda: 0,
+        decoder_output_requests=lambda: 4,
     )
 
     class Primed(Exception):
