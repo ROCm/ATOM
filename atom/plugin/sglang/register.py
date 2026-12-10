@@ -255,6 +255,9 @@ def _keep_atom_full_attn_for_native_qwen4_exp() -> None:
 def _scope_sglang_compile_cache() -> None:
     """Isolate SGLang's Inductor cache per extension set and compile-cache factors
     without modifying SGLang's source. No-op when no extension is loaded."""
+    # Guard before `compile_cache_key()`, which freezes `_keyed` in this process.
+    if not extensions.loaded_extensions():
+        return
     if (ext_key := extensions.compile_cache_key()) is None:
         return
     tag = (
