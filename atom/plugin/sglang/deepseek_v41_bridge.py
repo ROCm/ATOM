@@ -688,12 +688,14 @@ def _make_builder_cls():
                 finally:
                     self._sglang_decoder_replays = True
 
-        def _publish_decoder(self, step, rows, cache, running_bs):
+        def _publish_decoder(self, step, rows, cache, running_bs, *, num_prefills=None):
             if not self._sglang_decoder_replays:
                 # `step.decoder` stays None, so the runtime model's
                 # `replayable` is False and every row runs every layer.
                 return None
-            return super()._publish_decoder(step, rows, cache, running_bs)
+            return super()._publish_decoder(
+                step, rows, cache, running_bs, num_prefills=num_prefills
+            )
 
         def build_for_sglang_capture(self, bs, *, input_ids, slots):
             """Native ``build_for_cudagraph_capture(bs, max_q_len=width)`` for a
