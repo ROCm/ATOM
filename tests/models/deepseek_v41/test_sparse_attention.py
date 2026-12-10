@@ -76,6 +76,120 @@ def test_v4_bf16_counts_sink_once_for_swa_and_global(small_config, length):
     torch.testing.assert_close(output, expected, rtol=0, atol=0)
 
 
+@pytest.mark.parametrize(
+    "tokens,prefix_count,extend_count",
+    [
+        (96, 512, 128),
+        (191, 512, 128),
+        (192, 512, 128),
+        (1100, 512, 128),
+        (1100, 100, 40),
+    ],
+)
+def test_csa_unsplit_tile_on_gfx942_80cu_matches_the_generic_tile(
+    monkeypatch, tokens, prefix_count, extend_count
+):
+    """Check the MI308X tile at small verify and large prefill widths."""
+    from unittest.mock import MagicMock, Mock
+
+    from atom.model_ops.attentions.deepseek_v41.packed_attention import (
+        bf16_paged_attention,
+    )
+    from atom.model_ops.v4_kernels import paged_2src
+
+    torch.manual_seed(13)
+    heads, dim = 16, 512
+    q = torch.randn(tokens, heads, dim, device="cuda", dtype=torch.bfloat16)
+    pool = torch.randn(1 << 16, dim, device="cuda", dtype=torch.bfloat16)
+    kv = torch.randn(tokens, dim, device="cuda", dtype=torch.bfloat16)
+    sink = torch.randn(heads, device="cuda", dtype=torch.float32)
+    prefix = torch.randint(
+        0, pool.shape[0], (tokens * prefix_count,), device="cuda", dtype=torch.int32
+    )
+    extend = torch.randint(
+        0, tokens, (tokens * extend_count,), device="cuda", dtype=torch.int32
+    )
+    ptr = torch.arange(tokens + 1, device="cuda", dtype=torch.int32)
+    args = (
+        q,
+        pool,
+        prefix,
+        ptr * prefix_count,
+        kv,
+        extend,
+        ptr * extend_count,
+        sink,
+        dim**-0.5,
+    )
+
+    monkeypatch.setattr(paged_2src, "_cu_count", lambda: 80)
+    monkeypatch.setattr(paged_2src, "get_gfx_runtime", lambda: "gfx942")
+    assert paged_2src._csa_num_splits(tokens, 1, prefix_count + extend_count) == 1
+    monkeypatch.setattr(paged_2src, "get_gfx", lambda: "gfx942")
+    monkeypatch.setattr(paged_2src.envs, "ATOM_FORCE_ATTN_TRITON", True)
+    kernel = paged_2src._sparse_attn_v4_paged_2src_csa_kernel
+    launch = Mock(wraps=kernel[(tokens, 1)])
+    spy = MagicMock()
+    spy.__getitem__.return_value = launch
+    monkeypatch.setattr(paged_2src, "_sparse_attn_v4_paged_2src_csa_kernel", spy)
+    mi308x = bf16_paged_attention(*args)
+    generic = sparse_attn_v4_paged_2src(*args)
+    knobs = ("BLOCK_K", "PREFIX_BLOCK_K", "num_warps", "waves_per_eu")
+    assert [tuple(call.kwargs[k] for k in knobs) for call in launch.call_args_list] == [
+        (16, 16, 2, 0) if tokens >= 192 else (32, 32, 4, 2),
+        (32, 32, 4, 2),
+    ]
+    torch.testing.assert_close(mi308x, generic, rtol=1 / 64, atol=2**-10)
+
+
+def test_csa_unsplit_warps_on_gfx942_80cu_keep_the_four_warp_output(monkeypatch):
+    """MI308X's unsplit CSA kernel runs its 16-key tile on two warps; the tile,
+    and so every reduction's order, is the four-warp kernel's: on MI308X the
+    output is bit for bit the same, elsewhere it is within BF16 rounding."""
+    from aiter.jit.utils.chip_info import get_gfx_runtime
+
+    from atom.model_ops.v4_kernels import paged_2src
+
+    torch.manual_seed(17)
+    tokens, heads, dim, prefix_count, extend_count = 1100, 16, 512, 512, 128
+    q = torch.randn(tokens, heads, dim, device="cuda", dtype=torch.bfloat16)
+    pool = torch.randn(1 << 16, dim, device="cuda", dtype=torch.bfloat16)
+    kv = torch.randn(tokens, dim, device="cuda", dtype=torch.bfloat16)
+    sink = torch.randn(heads, device="cuda", dtype=torch.float32)
+    prefix = torch.randint(
+        0, pool.shape[0], (tokens * prefix_count,), device="cuda", dtype=torch.int32
+    )
+    extend = torch.randint(
+        0, tokens, (tokens * extend_count,), device="cuda", dtype=torch.int32
+    )
+    ptr = torch.arange(tokens + 1, device="cuda", dtype=torch.int32)
+    args = (
+        q,
+        pool,
+        prefix,
+        ptr * prefix_count,
+        kv,
+        extend,
+        ptr * extend_count,
+        sink,
+        dim**-0.5,
+    )
+
+    monkeypatch.setattr(paged_2src, "_cu_count", lambda: 80)
+    monkeypatch.setattr(paged_2src, "get_gfx_runtime", lambda: "gfx942")
+    assert paged_2src._GFX942_80CU_CSA_NUM_WARPS == 2
+    two = paged_2src._sparse_attn_v4_paged_2src_triton(
+        *args, use_mi308x_unsplit_tile=True
+    )
+    monkeypatch.setattr(paged_2src, "_GFX942_80CU_CSA_NUM_WARPS", 4)
+    four = paged_2src._sparse_attn_v4_paged_2src_triton(
+        *args, use_mi308x_unsplit_tile=True
+    )
+    if get_gfx_runtime() == "gfx942":
+        assert torch.equal(two, four)
+    torch.testing.assert_close(two, four, rtol=1 / 64, atol=2**-10)
+
+
 @pytest.mark.parametrize("length", [1, 3])
 @pytest.mark.parametrize("count", [192, 640])
 def test_v4_bf16_sparse_attention_matches_independent_oracle(length, count):
