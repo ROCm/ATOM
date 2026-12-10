@@ -192,7 +192,6 @@ def main():
         tensor_parallel_size=size,
         enable_expert_parallel=True,
         enable_mixed_prefill_decode=args.mixed,
-        enable_decoder_swa_bounded_replay=not args.mixed,
         enforce_eager=not args.graph,
         compilation_config=CompilationConfig(
             level=0,
