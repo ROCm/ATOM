@@ -2671,10 +2671,12 @@ class MoRIIOConnector(KVConnectorBase):
 
         Called by the worker each step via ``async_proc_aggregation``.
         """
-        if self.is_producer and self._write_thread is None:
-            # Inline fallback when no write thread is running (e.g. unit tests
-            # that construct the connector without calling register_kv_caches).
-            self._service_write_requests()
+        if self.is_producer:
+            if self._write_thread is None:
+                # Inline fallback when no write thread is running (e.g. unit
+                # tests that construct the connector without calling
+                # register_kv_caches).
+                self._service_write_requests()
         else:
             self._issue_ready_reads()
         done_recving, failed_reads = self._pop_done_transfers()
