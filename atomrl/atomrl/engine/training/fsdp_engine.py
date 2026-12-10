@@ -442,17 +442,19 @@ class FSDP2Engine(BaseEngine):
         logits = logits.squeeze(0)  # (total_tokens, V)
         S = int(micro_batch.get("_padded_seq_len", micro_batch["input_ids"].shape[1]))
         temperature = float(micro_batch.get("temperature", 1.0) or 1.0)
+        meta = micro_batch.get("meta", {}) if isinstance(micro_batch, dict) else {}
 
         flat_lp = packed_token_log_probs(
             logits,
             packed.input_ids.squeeze(0),
             packed.cu_seqlens,
             temperature=temperature,
+            # The entropy below reads the same logits.
+            consume_logits=not meta.get("calculate_entropy", False),
         )
         log_probs = unpack_log_probs(flat_lp, packed.cu_seqlens, packed.seq_lens, S)
         result: dict[str, torch.Tensor] = {"log_probs": log_probs}
 
-        meta = micro_batch.get("meta", {}) if isinstance(micro_batch, dict) else {}
         if meta.get("calculate_entropy", False):
             flat_ent = packed_token_entropy(
                 logits.detach(),

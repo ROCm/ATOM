@@ -27,6 +27,8 @@ _rollout_registered = False
 _replica_registered = False
 _fsdp_engines_registered = False
 _megatron_engine_registered = False
+# update_weights writes a shard to disk and drops it once it reaches this size, so
+# peak host memory is about one shard plus the largest single tensor, not the model.
 _WEIGHT_SHARD_MAX_BYTES = 1 << 30
 _packed_forward_warning_emitted = False
 

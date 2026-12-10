@@ -151,12 +151,12 @@ Then: register → `--list` or unit test → update this catalog.
 | Phase | Count | Module(s) |
 |-------|------:|-----------|
 | **SOURCE** | 21 | `source/dsv4.py` (12), `source/rocm.py` (2), `source/llama.py` (3), `source/llama_lora.py` (4) |
-| **IMPORT** | 16 | `runtime/megatron_import.py` (15), `runtime/moe_fused_router.py` (1) |
+| **IMPORT** | 20 | `runtime/megatron_import.py` (19), `runtime/moe_fused_router.py` (1) |
 | **ARGS** | 3 | `builders/megatron_args.py`, `builders/dsv4.py`, `builders/llama.py` |
 | **CONFIG_BUILD** | 4 | `builders/dsv4.py`, `builders/llama.py` |
-| **MODEL_BUILD** | 8 | `builders/dsv4.py`, `builders/megatron_model.py` |
+| **MODEL_BUILD** | 11 | `builders/dsv4.py`, `builders/megatron_model.py` |
 | **TRAINING** | 4 | `training/megatron_hooks.py` |
-| **Total** | **56** | |
+| **Total** | **63** | |
 
 IMPORT patches: **14 default-on**, **2 opt-in** (`split_along_dim`, `cross_entropy`).
 
@@ -324,11 +324,15 @@ Applied by: `install_all()` on `import atomrl.lumen.models.megatron`
 | `fused_swiglu_triton` | fusion, fp8, megatron | yes | `LUMEN_FUSED_SWIGLU=1` | AITER Triton fused SwiGLU |
 | `mlp_fp8_store` | fp8, mlp, megatron | yes | `LUMEN_MLP_FP8_STORE=1` | Store MLP SwiGLU intermediates in FP8 |
 | `mlp_recompute` | recompute, mlp, megatron | yes | — | MLP-only recompute for non-recomputed layers (`LUMEN_MLP_RECOMPUTE=1` checked at forward time, not import time) |
-| `fused_rope` | fusion, rope, megatron | yes | — | Apex fused RoPE in `rope_utils` |
+| `fused_rope` | fusion, rope, megatron | yes | — | Apex fused RoPE in `rope_utils`; apex picks the AITER or native kernel from `USE_ROCM_AITER_ROPE_BACKEND` at its first import |
 | `eval_recompute` | recompute, eval, megatron | yes | `LUMEN_EVAL_RECOMPUTE=1` | Keep activation checkpointing during `model.eval()` |
 | `post_eval_cache_clear` | eval, memory, megatron | yes | `LUMEN_POST_EVAL_CACHE_CLEAR=1` | `empty_cache` / gc after Megatron `evaluate()` |
 | `fused_residual_norm` | fusion, norm, megatron | yes | `LUMEN_FUSED_RESIDUAL_NORM=1` | Deferred BDA + fused residual + RMSNorm |
 | `optimizer_patches` | optimizer, megatron | yes | — | `DistributedOptimizer` batched `_foreach_copy_` |
+| `moe_async_split_metadata` | moe, comm, megatron | yes | `LUMEN_MOE_ASYNC_SPLITS=1` | Side-stream pinned D2H of EP all-to-all split sizes |
+| `moe_device_alltoall` | moe, comm, megatron | yes | `LUMEN_MOE_DEVICE_A2A=1` | EP all-to-all reads split sizes without a blocking D2H |
+| `router_bwd_bf16` | moe, router, megatron | yes | `LUMEN_ROUTER_BWD_BF16=1` | fp32 MoE router backward GEMMs on bf16 inputs |
+| `expert_remap` | moe, megatron | yes | `LUMEN_EXPERT_REMAP=1` | Pack MoE expert placement from the first batch before training |
 | `split_along_dim` | te, attention, megatron | **no** | — | Lumen `SplitAlongDim` shim for TE attention (disabled in `install_all`) |
 | `cross_entropy` | core, fusion, lumen, megatron | **no** | — | Lumen Triton parallel cross-entropy for `--lumen-cross-entropy` |
 
@@ -392,10 +396,13 @@ apply_training_patches(
 | Name | Phase | Tags | Trigger | Description |
 |------|-------|------|---------|-------------|
 | `core_attention_spec` | MODEL_BUILD | megatron, lumen, builder, spec | `lumen_gpt_builder` (local spec) | Inject `LumenDotProductAttention` into layer spec |
-| `norms_in_spec` | MODEL_BUILD | megatron, lumen, builder, spec | `lumen_gpt_builder` (local spec) | Inject Lumen norm factories into layer spec |
+| `norms_in_spec` | MODEL_BUILD | megatron, lumen, builder, spec | `lumen_gpt_builder` (local spec) | Inject Lumen norm factories into layer spec; the Q/K norms are left to `qk_rmsnorm` when `LUMEN_QK_RMSNORM=1` |
 | `mla_attention_spec` | MODEL_BUILD | megatron, lumen, builder, spec, mla | `lumen_gpt_builder_with_spec` | Inject `LumenDotProductAttentionMLA` when `--multi-latent-attention` |
 | `model_norms` | MODEL_BUILD | megatron, lumen, builder, model | `lumen_gpt_builder` | Replace built norms when `--lumen-rmsnorm` / `--lumen-norm` |
 | `fused_swiglu_mlp` | MODEL_BUILD | megatron, lumen, builder, model, mlp | `lumen_gpt_builder_with_spec` | AITER fused SwiGLU when `--lumen-fused-mlp` |
+| `qk_rmsnorm` | MODEL_BUILD | megatron, lumen, builder, model | `lumen_gpt_builder`, `lumen_gpt_builder_with_spec` | `LUMEN_QK_RMSNORM=1`: Lumen Triton RMSNorm on the Q norm; K keeps Megatron's module |
+| `legacy_input_norm_ckpt` | MODEL_BUILD | megatron, lumen, builder, model, checkpoint | `lumen_gpt_builder` (local spec) | Load fused TE `linear_qkv.layer_norm_weight` keys into `input_layernorm.weight` |
+| `parity_dump` | MODEL_BUILD | megatron, lumen, builder, model, debug | `lumen_gpt_builder` (local spec) | Dump layer-0 activations on rank 0 when `QWEN_PARITY_DUMP_DIR` is set |
 | `lora_layernorm_linear` | MODEL_BUILD | lora, lumen, megatron, model | `apply_lora` | LoRA forward fix for `LumenLayerNormLinear` base layers |
 
 ### DSV4 builder (`lumen/patches/builders/dsv4.py`)

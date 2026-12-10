@@ -14,6 +14,8 @@ import torch
 
 logger = logging.getLogger(__name__)
 
+_ATTN_BWD_ATOMIC_FP32 = _os.environ.get("LUMEN_ATTN_BWD_ATOMIC_FP32", "1") == "1"
+
 from aiter.ops.mha import flash_attn_func
 
 from atomrl.lumen.core.grad_quant import quantize_grad_tensor
@@ -420,15 +422,9 @@ class AttentionTritonBlockwise2DFunction(torch.autograd.Function):
         if softmax_scale is None:
             softmax_scale = q.shape[-1] ** (-0.5)
 
-        fp8_dt = None
-        try:
-            from atomrl.lumen.core.float8 import float8_e4m3
+        from atomrl.lumen.core.float8 import float8_e4m3
 
-            fp8_dt = float8_e4m3
-        except ImportError:
-            from atomrl.lumen.quantize.config import _get_float8_e4m3
-
-            fp8_dt = _get_float8_e4m3()
+        fp8_dt = float8_e4m3
 
         if scale_manager is not None and isinstance(
             scale_manager, Blockwise2DScaleManager
@@ -798,12 +794,78 @@ class AttentionCsrcSeqMajorOutFunction(torch.autograd.Function):
         return dq, dk, dv, None, None, None, None, None
 
 
+class AttentionOpusFunction(torch.autograd.Function):
+    """OPUS gfx950 BF16 forward paired with AITER CK/ASM backward."""
+
+    @staticmethod
+    def forward(
+        ctx,
+        q,
+        k,
+        v,
+        softmax_scale,
+        causal,
+        deterministic,
+        grad_quant_type,
+        seq_major_out,
+    ):
+        from atomrl.lumen.kernels.attention.attention_impl import (
+            attention_opus_forward_impl,
+        )
+
+        out, softmax_lse = attention_opus_forward_impl(
+            q, k, v, softmax_scale, causal, seq_major_out
+        )
+        rng_state = torch.zeros((2,), dtype=torch.int64, device=q.device)
+        ctx.save_for_backward(q, k, v, out, softmax_lse, rng_state)
+        ctx.softmax_scale = softmax_scale
+        ctx.causal = causal
+        ctx.deterministic = deterministic
+        ctx.grad_quant_type = grad_quant_type
+        return out
+
+    @staticmethod
+    def backward(ctx, dout, *args):
+        from aiter.ops.mha import _flash_attn_backward
+
+        q, k, v, out, softmax_lse, rng_state = ctx.saved_tensors
+        dq, dk, dv = torch.empty_like(q), torch.empty_like(k), torch.empty_like(v)
+        _flash_attn_backward(
+            dout,
+            q,
+            k,
+            v,
+            out,
+            softmax_lse,
+            dq,
+            dk,
+            dv,
+            None,
+            0.0,
+            ctx.softmax_scale,
+            ctx.causal,
+            -1,
+            -1,
+            None,
+            None,
+            ctx.deterministic,
+            rng_state,
+            is_v3_atomic_fp32=_ATTN_BWD_ATOMIC_FP32,
+        )
+        gqt = ctx.grad_quant_type
+        dq = quantize_grad_tensor(dq, gqt)
+        dk = quantize_grad_tensor(dk, gqt)
+        dv = quantize_grad_tensor(dv, gqt)
+        return dq, dk, dv, None, None, None, None, None
+
+
 _mark_allow_in_graph(
     AttentionTritonFunction,
     AttentionTritonMXFP8Function,
     AttentionTritonBlockwise2DFunction,
     AttentionCsrcFP8BwdFunction,
     AttentionCsrcSeqMajorOutFunction,
+    AttentionOpusFunction,
 )
 
 
@@ -853,6 +915,43 @@ def attention(
 
     # AITER is a required runtime dependency of the release image.
     if backend_type == "auto":
+        backend_type = "aiter_csrc"
+
+    if backend_type == "aiter_opus":
+        from atomrl.lumen.kernels.attention.attention_impl import opus_available
+
+        opus_ok = (
+            cp_param_bundle is None
+            and not return_lse
+            and not return_attn_probs
+            and opus_available(
+                q,
+                k,
+                v,
+                dropout_p=dropout_p,
+                window_size_left=int(window_size[0]),
+                window_size_right=int(window_size[1]),
+                bias=bias,
+                alibi_slopes=alibi_slopes,
+            )
+        )
+        if opus_ok:
+            return AttentionOpusFunction.apply(
+                q,
+                k,
+                v,
+                softmax_scale,
+                causal,
+                deterministic,
+                grad_quant_type,
+                seq_major_out,
+            )
+        logger.info(
+            "attention: opus backend not eligible (q=%s, k=%s, dtype=%s); using csrc",
+            tuple(q.shape),
+            tuple(k.shape),
+            q.dtype,
+        )
         backend_type = "aiter_csrc"
 
     # Context-parallelism path

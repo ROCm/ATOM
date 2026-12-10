@@ -4,6 +4,8 @@
 
 """Lumen backend spec provider for DSV4 transformer blocks (MoE/MLP, no TE)."""
 
+from functools import partial
+
 from megatron.core.transformer.mlp import MLPSubmodules
 from megatron.core.transformer.moe.experts import SequentialMLP, TEGroupedMLP
 
@@ -13,7 +15,7 @@ from atomrl.lumen.models.dsv4.megatron.layers import (
     LumenRowParallelGroupedLinear,
     LumenRowParallelLinear,
 )
-from atomrl.lumen.models.spec_provider import LumenSpecProvider
+from atomrl.lumen.models.spec_provider import GroupedMLPSubmodules, LumenSpecProvider
 
 
 class LumenDSV4SpecProvider(LumenSpecProvider):
@@ -29,14 +31,34 @@ class LumenDSV4SpecProvider(LumenSpecProvider):
         self,
         moe_use_grouped_gemm: bool = False,
         moe_use_legacy_grouped_gemm: bool = False,
-    ) -> tuple[type, MLPSubmodules | None]:
-        if moe_use_grouped_gemm and not moe_use_legacy_grouped_gemm:
-            return TEGroupedMLP, MLPSubmodules(
-                linear_fc1=LumenColumnParallelGroupedLinear,
-                linear_fc2=LumenRowParallelGroupedLinear,
+        **kwargs,
+    ):
+        if GroupedMLPSubmodules is None:
+            if moe_use_grouped_gemm and not moe_use_legacy_grouped_gemm:
+                return TEGroupedMLP, MLPSubmodules(
+                    linear_fc1=LumenColumnParallelGroupedLinear,
+                    linear_fc2=LumenRowParallelGroupedLinear,
+                )
+            return SequentialMLP, MLPSubmodules(
+                linear_fc1=self.column_parallel_linear(),
+                linear_fc2=self.row_parallel_linear(),
             )
 
-        return SequentialMLP, MLPSubmodules(
-            linear_fc1=self.column_parallel_linear(),
-            linear_fc2=self.row_parallel_linear(),
+        act = self.activation_func()
+        if moe_use_grouped_gemm:
+            return partial(
+                TEGroupedMLP,
+                submodules=GroupedMLPSubmodules(
+                    linear_fc1=LumenColumnParallelGroupedLinear,
+                    linear_fc2=LumenRowParallelGroupedLinear,
+                    activation_func=act,
+                ),
+            )
+        return partial(
+            SequentialMLP,
+            submodules=MLPSubmodules(
+                linear_fc1=self.column_parallel_linear(),
+                linear_fc2=self.row_parallel_linear(),
+                activation_func=act,
+            ),
         )

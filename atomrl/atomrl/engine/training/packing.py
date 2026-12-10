@@ -24,8 +24,10 @@ Usage in training step::
 
 from __future__ import annotations
 
+import functools
 import itertools
 import logging
+import os
 from typing import NamedTuple
 
 import torch
@@ -56,16 +58,6 @@ def _warn_if_many_fp32_packed_segments(segment_count: int) -> None:
             segment_count,
         )
 
-
-# Flash-Attention's Triton cross-entropy, the same kernel verl reaches through
-# `logprobs_from_logits`. It fuses log_softmax + gather and supports an in-place
-# backward, so per-token log-probs cost no extra vocab-sized allocation.
-try:
-    from flash_attn.ops.triton.cross_entropy import (
-        cross_entropy_loss as _FUSED_CROSS_ENTROPY,
-    )
-except ImportError:  # fall back to chunked log_softmax + gather
-    _FUSED_CROSS_ENTROPY = None
 
 # ---------------------------------------------------------------------------
 # Packing context (module-global, survives gradient checkpointing recompute)
@@ -222,11 +214,31 @@ def pack_sequences(
     )
 
 
+@functools.cache
+def _consistency_env() -> tuple[bool, int]:
+    """``(ATOMRL_CONSISTENT, ATOMRL_TRAIN_VOCAB_MASK)``, read once per process.
+
+    The trainer scores every micro-batch and runs every attention layer under one
+    setting for the whole run. A test that sets either variable calls
+    :func:`reset_env_cache` afterwards.
+    """
+    return (
+        os.environ.get("ATOMRL_CONSISTENT", "0") == "1",
+        int(os.environ.get("ATOMRL_TRAIN_VOCAB_MASK", "0") or 0),
+    )
+
+
+def reset_env_cache() -> None:
+    """Forget the settings read so far; the next call reads the environment again."""
+    _consistency_env.cache_clear()
+
+
 def packed_token_log_probs(
     logits: torch.Tensor,
     packed_ids: torch.Tensor,
     cu_seqlens: torch.Tensor,
     temperature: float = 1.0,
+    consume_logits: bool = False,
 ) -> torch.Tensor:
     """Compute per-token log-probs from packed (flat) logits.
 
@@ -234,13 +246,21 @@ def packed_token_log_probs(
 
     Args:
         logits: ``(total_padded, V)`` model output (may include TP-alignment
-            padding beyond ``cu_seqlens[-1]``).
+            padding beyond ``cu_seqlens[-1]``). ``V`` must be the full vocabulary
+            on this rank: the fused path calls the cross-entropy with no process
+            group, so a vocab-parallel shard would be normalized over its own
+            slice and give wrong log-probs without an error. The Megatron engine
+            builds its model with ``parallel_output=False`` for this reason.
         packed_ids: ``(total_padded,)`` packed token IDs.
         cu_seqlens: ``(B+1,)`` cumulative sequence lengths.
         temperature: logits are divided by this before ``log_softmax``, matching
             verl's ``logits.div_(temperature)`` in ``_forward_micro_batch`` (so the
             training log-probs reflect the sampling distribution). Must be applied
             consistently to old/train/ref log-probs or the importance ratio drifts.
+        consume_logits: allow the fused CUDA kernel to overwrite ``logits`` (it
+            stores the gradient in the input buffer during the forward). Pass
+            ``True`` only when nothing reads ``logits`` afterwards, e.g. no entropy
+            is computed from it. ``False`` costs one vocab-sized copy.
 
     Returns:
         Flat ``(total_real_tokens - B,)`` float32 tensor of shifted log-probs.
@@ -256,21 +276,45 @@ def packed_token_log_probs(
     not_last = torch.ones(total_tokens, dtype=torch.bool, device=device)
     not_last[cu_seqlens[1:].long() - 1] = False
 
-    if _FUSED_CROSS_ENTROPY is not None and logits.is_cuda:
-        # Fused path: one Triton kernel over the full (total_tokens, V) buffer,
-        # with the backward writing dlogits in place. Never materializes a
-        # log_softmax tensor, and the boundary rows are dropped *after* the
-        # kernel so no second vocab-sized copy is made either. Their gradient is
-        # zero because the selection below routes no upstream grad to them.
+    # ATOM rollout records torch.log_softmax(logits.float()) after blanking the
+    # padded lm_head tail (logits[..., true_vocab_size:] = -inf; 151669 of 151936
+    # rows on Qwen3-8B). The fused cross-entropy rounds about 1e-6 away from that
+    # and keeps the tail in its denominator, so consistency runs take the
+    # chunked float32 path with the same mask.
+    consistent, vocab_mask = _consistency_env()
+    if not consistent or vocab_mask >= logits.shape[-1]:
+        vocab_mask = 0
+
+    if logits.is_cuda and not consistent:
+        # Fused path: AITER's Triton cross-entropy over the full (total_tokens, V)
+        # buffer, the same kernel Lumen's vocab-parallel loss uses. The forward
+        # computes the loss and writes dlogits into its input in place, so the
+        # input is a private tensor unless the caller allows it to be consumed.
+        # No log_softmax tensor is materialized, and the boundary rows are
+        # dropped *after* the kernel so no second vocab-sized copy is made
+        # either. Their gradient is zero because the selection below routes no
+        # upstream grad to them.
+        from atomrl.lumen.ops.cross_entropy import parallel_cross_entropy
+
+        if temperature != 1.0:
+            # In the logits' dtype, like verl's ``logits.div_(temperature)`` and
+            # the chunked path below; already a private copy.
+            kernel_input = logits / temperature
+        elif consume_logits:
+            kernel_input = logits
+        else:
+            kernel_input = logits.clone()
         targets = torch.empty_like(packed_ids)
         targets[:-1] = packed_ids[1:]
         targets[-1] = 0  # position is dropped by not_last
-        losses, _ = _FUSED_CROSS_ENTROPY(
-            logits if logits.is_contiguous() else logits.contiguous(),
-            targets,
-            logit_scale=(1.0 / temperature) if temperature != 1.0 else 1.0,
-            inplace_backward=True,
-        )
+        losses = parallel_cross_entropy(
+            kernel_input.unsqueeze(0),  # (1, total_tokens, V)
+            targets.unsqueeze(0),
+            0.0,  # label_smoothing
+            False,  # reduce_loss: per-token losses
+            None,  # dist_process_group
+            -100,  # ignore_idx
+        ).squeeze(0)
         return (-losses)[not_last].float()  # (total - B,)
 
     # Fallback: chunked log_softmax + gather. Needs the shifted copies.
@@ -284,8 +328,12 @@ def packed_token_log_probs(
     for start in range(0, shifted_logits.shape[0], chunk_size):
         end = min(start + chunk_size, shifted_logits.shape[0])
         z = shifted_logits[start:end]
+        if consistent:
+            z = z.float()
         if temperature != 1.0:
             z = z / temperature
+        if vocab_mask:
+            z[..., vocab_mask:] = float("-inf")
         row_lp = F.log_softmax(z, dim=-1)
         lp_parts.append(row_lp.gather(-1, shifted_targets[start:end]).squeeze(-1))
     return torch.cat(lp_parts, dim=0).float()  # (total - B,)
@@ -387,6 +435,124 @@ def unpack_log_probs(
 # ---------------------------------------------------------------------------
 
 _original_attn_fn = None  # saved reference to the previous sdpa function
+
+_chunk_meta_cache: tuple | None = None
+_warned_split_backward = False
+
+
+def _chunk_meta(cu_seqlens: torch.Tensor, total: int):
+    """Chunked causal index tensors for ``cu_seqlens``, shared by all layers of a forward.
+
+    The key is the tensor object and its ``_version``, not its values.
+    ``PackingContext`` hands every layer of a forward the same ``cu_seqlens``,
+    so layers after the first hit and a new forward builds the meta once (one
+    ``tolist`` sync). An in-place write bumps ``_version`` and rebuilds, with
+    no device compare; comparing the values would sync every layer.
+    """
+    from atomrl.engine.alignment.qlen1_kernels import causal_chunk_meta
+
+    global _chunk_meta_cache
+    cached = _chunk_meta_cache
+    version = cu_seqlens._version
+    if (
+        cached is not None
+        and cached[0] is cu_seqlens
+        and cached[1] == total
+        and cached[3] == version
+    ):
+        return cached[2]
+    bounds = cu_seqlens.tolist()
+    meta = causal_chunk_meta(bounds, bounds, total, cu_seqlens.device)
+    # Holding the tensor keeps its id unique while it is the cache key.
+    _chunk_meta_cache = (cu_seqlens, total, meta, version)
+    return meta
+
+
+class _RowwiseAttention(torch.autograd.Function):
+    """Packed causal attention with ATOM decode's q_len=1 arithmetic per row.
+
+    The forward is ``chunked_causal_attention``, the values ATOM decode computes
+    for each token over its own KV prefix. Overlapping key ranges of its chunks
+    rule out the varlen backward on that launch, so the backward differentiates
+    the ordinary causal varlen call on the same Q, K and V. Both compute the
+    same causal softmax attention; they round differently, and rows past
+    ``SPLIT_KEYS`` keys add the forward's split-KV merge to that difference.
+    So the gradient is that of an equal function in exact arithmetic, not
+    bit for bit the gradient of the values the forward returned.
+
+    How far that reaches, measured on Qwen3-8B BF16 (one packed sequence per
+    length, the whole parameter gradient, gfx950): against the same model on the
+    standard varlen forward and backward, the relative L2 difference is 2.1%
+    (cosine 0.99978) at 800 tokens and 4.6% (cosine 0.99894) at 3000 tokens, past
+    ``SPLIT_KEYS``. The standard path differs from an fp32 reference by 3.2% and
+    5.4% at those lengths, this one by 3.7% and 6.6%, so the extra error is
+    about the size of the rounding the standard path already carries. A second
+    run of the standard path is bit identical to the first at 800 tokens and
+    differs by 0.5% at 3000. The forward values, and so the logprobs, are
+    unaffected.
+
+    Cost: the backward runs the ordinary varlen forward again to get the
+    softmax statistics, so one attention layer does about two forwards and one
+    backward. Measured on gfx950 (32 query heads, 8 KV heads, head dim 128,
+    forward plus backward against plain ``flash_attn_varlen_func``): 1.1x for
+    8 x 512 tokens, 1.7x for 4 x 4096, 1.9x for 2 x 8192. It applies only with
+    ``ATOMRL_CONSISTENT=1``.
+    """
+
+    @staticmethod
+    def forward(ctx, q, k, v, cu_seqlens, max_seqlen, softmax_scale):
+        from atomrl.engine.alignment.qlen1_kernels import (
+            SPLIT_KEYS,
+            chunked_causal_attention,
+        )
+
+        global _warned_split_backward
+        if not _warned_split_backward and int(max_seqlen) > SPLIT_KEYS:
+            _warned_split_backward = True
+            logger.warning(
+                "ATOMRL_CONSISTENT=1 attention: a sequence of %d tokens exceeds "
+                "SPLIT_KEYS=%d. The forward merges split-KV blocks as ATOM decode "
+                "does; the backward differentiates standard causal varlen "
+                "attention, the same function with different rounding (logged once)",
+                int(max_seqlen),
+                SPLIT_KEYS,
+            )
+        meta = _chunk_meta(cu_seqlens, q.shape[0])
+        out = chunked_causal_attention(q, k, v, meta, softmax_scale)
+        ctx.save_for_backward(q, k, v, cu_seqlens)
+        ctx.max_seqlen = max_seqlen
+        ctx.softmax_scale = softmax_scale
+        return out
+
+    @staticmethod
+    def backward(ctx, grad_out):
+        from aiter.ops.mha import flash_attn_varlen_func
+
+        # Not a derivative of chunked_causal_attention: the gradient of the same
+        # attention through the standard kernel (see the class docstring).
+        q, k, v, cu_seqlens = ctx.saved_tensors
+        with torch.enable_grad():
+            q_ = q.detach().requires_grad_()
+            k_ = k.detach().requires_grad_()
+            v_ = v.detach().requires_grad_()
+            result = flash_attn_varlen_func(
+                q_,
+                k_,
+                v_,
+                cu_seqlens_q=cu_seqlens,
+                cu_seqlens_k=cu_seqlens,
+                max_seqlen_q=ctx.max_seqlen,
+                max_seqlen_k=ctx.max_seqlen,
+                dropout_p=0.0,
+                softmax_scale=ctx.softmax_scale,
+                causal=True,
+                # aiter's FlashAttnVarlenFunc asserts return_lse whenever it
+                # records a graph for backward, and saves the lse for it.
+                return_lse=True,
+            )
+            out = result[0] if isinstance(result, tuple) else result
+            torch.autograd.backward(out, grad_out)
+        return q_.grad, k_.grad, v_.grad, None, None, None
 
 
 def _varlen_attention_forward(
@@ -493,6 +659,16 @@ def _varlen_attention_forward(
             )
             pieces.append(segment.squeeze(0).transpose(0, 1))
         attn_output = torch.cat(pieces, dim=0)
+    elif _consistency_env()[0]:
+        if dropout != 0.0:
+            raise ValueError("ATOMRL_CONSISTENT=1 needs attention dropout 0")
+        # Intentional approximation: the forward values are decode's, but the
+        # backward differentiates the standard causal varlen call, an equal
+        # function with different rounding, not the exact gradient of the forward
+        # (see the _RowwiseAttention docstring for the measured gap).
+        attn_output = _RowwiseAttention.apply(
+            q, k, v, cu_seqlens, max_seqlen, softmax_scale
+        )
     else:
         from aiter.ops.mha import flash_attn_varlen_func
 
@@ -510,7 +686,6 @@ def _varlen_attention_forward(
             return_lse=needs_grad,
         )
         attn_output = result[0] if isinstance(result, tuple) else result
-
     # Reshape back to (B, S, H_q, D) for HF
     attn_output = attn_output.view(B_dim, S_dim, H_q, D).contiguous()
     return attn_output, None

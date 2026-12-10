@@ -14,11 +14,14 @@ Registered under :class:`~atomrl.lumen.patches.PatchPhase`.IMPORT. Loaded via
 ``atomrl.lumen.models.megatron_patches`` re-export shim).
 """
 
+import logging
 import math
 import os
 
 import torch
 from torch.autograd.function import once_differentiable
+
+logger = logging.getLogger(__name__)
 
 _FUSED_SWIGLU_QUANT = os.environ.get("LUMEN_FUSED_SWIGLU_QUANT", "0") == "1"
 
@@ -558,11 +561,13 @@ _FUSED_ROPE_INSTALLED = False
 def install_fused_rope():
     """Register apex fused RoPE into Megatron's rope_utils.
 
-    Enables ``apply_rope_fusion=True`` without TransformerEngine.  The apex
-    kernel delegates to AITER on ROCm (MI300X), matching TE's fused path.
+    Enables ``apply_rope_fusion=True`` without TransformerEngine. Apex picks
+    its backend when ``apex`` is first imported: the AITER kernel by default,
+    or its native kernel with ``USE_ROCM_AITER_ROPE_BACKEND=0``. The two round
+    differently, and Megatron's fused layer norm imports apex before this
+    patch runs, so the variable has to be set before launch.
 
-    Megatron passes ``interleaved=`` kwarg that apex doesn't accept, so we
-    wrap to strip unsupported keywords.
+    Megatron passes ``interleaved=``, which apex does not implement.
     """
     global _FUSED_ROPE_INSTALLED
     if _FUSED_ROPE_INSTALLED:
@@ -573,7 +578,17 @@ def install_fused_rope():
         )
         from megatron.core.models.common.embeddings import rope_utils
 
-        def _compat_fused_rope(t, freqs, **kwargs):
+        def _compat_fused_rope(t, freqs, interleaved=False, **kwargs):
+            if interleaved:
+                raise RuntimeError(
+                    "apex fused RoPE does not implement rotary_interleaved"
+                )
+            if "transpose_output_memory" in kwargs:
+                return _apex_rope(
+                    t,
+                    freqs,
+                    transpose_output_memory=kwargs["transpose_output_memory"],
+                )
             return _apex_rope(t, freqs)
 
         rope_utils.fused_apply_rotary_pos_emb = _compat_fused_rope
@@ -1273,6 +1288,279 @@ def install_cross_entropy(**_kwargs) -> None:
     print_rank_0("> Patched cross-entropy with Lumen Triton kernel")
 
 
+# ── MoE split-size D2H: overlap count all-gather with permute1 ───────────────
+
+
+def _moe_split_sizes_on_host(value):
+    """Materialize A2A split sizes after the D2H event has been synchronized."""
+    if value is None:
+        return None
+    if isinstance(value, list):
+        return value
+    if torch.is_tensor(value):
+        if value.is_cuda:
+            value = value.cpu()
+        return [int(item) for item in value.tolist()]
+    return [int(item) for item in value]
+
+
+def _moe_pinned_d2h(cached, tensor):
+    """Queue a D2H into pinned memory. Pageable ``.to(cpu)`` would sync immediately."""
+    if tensor is None or not torch.is_tensor(tensor) or not tensor.is_cuda:
+        return cached, tensor
+    if cached is None or cached.shape != tensor.shape or cached.dtype != tensor.dtype:
+        cached = torch.empty(tensor.shape, dtype=tensor.dtype, pin_memory=True)
+    cached.copy_(tensor, non_blocking=True)
+    tensor.record_stream(torch.cuda.current_stream())
+    return cached, cached
+
+
+def _device_a2a_enabled() -> bool:
+    return os.environ.get("LUMEN_MOE_DEVICE_A2A", "0") == "1"
+
+
+def install_moe_async_split_metadata():
+    """Hide EP split metadata behind permute1; keep expert counts on GPU.
+
+    Megatron all-gathers ``tokens_per_expert`` on the default stream, then
+    D2Hs split sizes before permute1. ``maybe_move_tensor_to_cpu`` writes
+    pageable memory, so that D2H syncs the host immediately and the
+    following permute never overlaps it.
+
+    With ``LUMEN_MOE_DEVICE_A2A=1`` the data all-to-all reads split sizes on
+    device, so this patch only publishes a pinned row count and the launch
+    point uses ``wait_event`` instead of ``hipEventSynchronize``. Otherwise
+    the host-list path still synchronizes at the A2A launch.
+
+    Gated by ``LUMEN_MOE_ASYNC_SPLITS=1``. Megatron releases without the
+    side-stream D2H dispatcher are left untouched.
+    """
+    from megatron.core.transformer.moe.token_dispatcher import (
+        MoEAlltoAllTokenDispatcher,
+    )
+
+    if getattr(MoEAlltoAllTokenDispatcher, "_lumen_async_splits_patched", False):
+        return
+    if not hasattr(MoEAlltoAllTokenDispatcher, "_maybe_dtoh_and_synchronize"):
+        logger.warning(
+            "LUMEN_MOE_ASYNC_SPLITS=1 needs MoEAlltoAllTokenDispatcher."
+            "_maybe_dtoh_and_synchronize, which this Megatron lacks; skipped"
+        )
+        return
+    try:
+        from megatron.core.transformer.enums import CudaGraphScope
+    except ImportError:
+        CudaGraphScope = None
+
+    _orig_preprocess = MoEAlltoAllTokenDispatcher.preprocess
+    _orig_dtoh = MoEAlltoAllTokenDispatcher._maybe_dtoh_and_synchronize
+
+    def _async_splits_supported(dispatcher) -> bool:
+        config = dispatcher.config
+        if dispatcher.drop_and_pad:
+            return False
+        if dispatcher.ep_size <= 1 and dispatcher.tp_size <= 1:
+            return False
+        if config.moe_expert_capacity_factor is not None:
+            return False
+        if getattr(config, "moe_router_padding_for_quantization", False):
+            return False
+        if getattr(config, "cuda_graph_impl", "none") != "none":
+            scope = getattr(config, "cuda_graph_scope", None)
+            if CudaGraphScope is None or not scope:
+                return False
+            if CudaGraphScope.moe_preprocess in scope:
+                return False
+        return True
+
+    def _patched_preprocess(self, routing_map):
+        if not _async_splits_supported(self):
+            return _orig_preprocess(self, routing_map)
+
+        ready = torch.cuda.current_stream().record_event()
+        self.cuda_dtoh_stream.wait_event(ready)
+        with torch.cuda.stream(self.cuda_dtoh_stream):
+            tokens_per_expert = _orig_preprocess(self, routing_map)
+            if (
+                _device_a2a_enabled()
+                and torch.is_tensor(self.output_splits)
+                and self.output_splits.is_cuda
+            ):
+                # Full split vectors, not just the sum. The GPU tensors stay
+                # in place; RCCL reads a host snapshot once this D2H finishes.
+                self._lumen_pinned_input, pinned_in = _moe_pinned_d2h(
+                    getattr(self, "_lumen_pinned_input", None), self.input_splits
+                )
+                self._lumen_pinned_output, pinned_out = _moe_pinned_d2h(
+                    getattr(self, "_lumen_pinned_output", None), self.output_splits
+                )
+                self.d2h_event = self.cuda_dtoh_stream.record_event()
+                for gpu_tensor, pinned in (
+                    (self.input_splits, pinned_in),
+                    (self.output_splits, pinned_out),
+                ):
+                    if torch.is_tensor(gpu_tensor):
+                        gpu_tensor._lumen_pinned_splits = pinned
+                        gpu_tensor._lumen_rows_event = self.d2h_event
+            else:
+                self._lumen_pinned_input, self.input_splits = _moe_pinned_d2h(
+                    getattr(self, "_lumen_pinned_input", None), self.input_splits
+                )
+                self._lumen_pinned_output, self.output_splits = _moe_pinned_d2h(
+                    getattr(self, "_lumen_pinned_output", None), self.output_splits
+                )
+                self._lumen_pinned_output_tp, self.output_splits_tp = _moe_pinned_d2h(
+                    getattr(self, "_lumen_pinned_output_tp", None),
+                    self.output_splits_tp,
+                )
+            self.d2h_event = self.cuda_dtoh_stream.record_event()
+        self._lumen_async_splits = True
+        return tokens_per_expert
+
+    def _patched_dtoh(self, point, tokens_per_expert=None):
+        if not getattr(self, "_lumen_async_splits", False):
+            return _orig_dtoh(self, point, tokens_per_expert)
+        if point == self.cuda_sync_point:
+            event = getattr(self, "d2h_event", None)
+            if _device_a2a_enabled():
+                # Order the data all-to-all after the count exchange without
+                # blocking the host. Split tensors stay on device.
+                if event is not None:
+                    torch.cuda.current_stream().wait_event(event)
+            else:
+                if event is not None:
+                    event.synchronize()
+                self.input_splits = _moe_split_sizes_on_host(self.input_splits)
+                self.output_splits = _moe_split_sizes_on_host(self.output_splits)
+                self.output_splits_tp = _moe_split_sizes_on_host(self.output_splits_tp)
+        return tokens_per_expert
+
+    MoEAlltoAllTokenDispatcher.preprocess = _patched_preprocess
+    MoEAlltoAllTokenDispatcher._maybe_dtoh_and_synchronize = _patched_dtoh
+    MoEAlltoAllTokenDispatcher._lumen_async_splits_patched = True
+
+
+def _host_split_list(value):
+    """Host split list. Synchronize only if the side-stream D2H is not done."""
+    if value is None or isinstance(value, list):
+        return value
+    pinned = getattr(value, "_lumen_pinned_splits", None)
+    event = getattr(value, "_lumen_rows_event", None)
+    if pinned is not None and event is not None:
+        if not event.query():
+            event.synchronize()
+        return [int(item) for item in pinned.tolist()]
+    return _moe_split_sizes_on_host(value)
+
+
+def install_moe_device_alltoall():
+    """Give RCCL host split lists without waiting when the D2H already finished.
+
+    The payload stays on RCCL. Gated by ``LUMEN_MOE_DEVICE_A2A=1``; without it
+    the original path synchronizes the split D2H at every launch.
+    """
+    from megatron.core.tensor_parallel import mappings
+
+    if getattr(mappings._AllToAll, "_lumen_device_a2a", False):
+        return
+
+    _orig_forward = mappings._AllToAll.forward
+
+    def _device_forward(ctx, group, input, output_split_sizes, input_split_sizes):
+        device_splits = (
+            torch.is_tensor(output_split_sizes)
+            and torch.is_tensor(input_split_sizes)
+            and output_split_sizes.is_cuda
+            and input_split_sizes.is_cuda
+        )
+        if not device_splits:
+            return _orig_forward(
+                ctx, group, input, output_split_sizes, input_split_sizes
+            )
+        return _orig_forward(
+            ctx,
+            group,
+            input,
+            _host_split_list(output_split_sizes),
+            _host_split_list(input_split_sizes),
+        )
+
+    mappings._AllToAll.forward = staticmethod(_device_forward)
+    mappings._AllToAll._lumen_device_a2a = True
+
+
+# ── Router backward GEMM in bf16 ────────────────────────────────────────────
+
+
+def install_router_bwd_bf16():
+    """Run the fp32 router's backward GEMMs on bf16 inputs.
+
+    Forward logits stay fp32. Megatron otherwise casts the full activation to
+    fp32 before the input and weight gradients. The returned gradients are
+    cast back to the parameter dtype either way.
+
+    Gated by ``LUMEN_ROUTER_BWD_BF16=1``. Needs Megatron's
+    ``RouterGatingLinearFunction`` and TE's ``general_gemm``.
+    """
+    from megatron.core.transformer.moe import moe_utils
+
+    cls = getattr(moe_utils, "RouterGatingLinearFunction", None)
+    te_general_gemm = getattr(moe_utils, "te_general_gemm", None)
+    if cls is None or te_general_gemm is None:
+        logger.warning(
+            "LUMEN_ROUTER_BWD_BF16=1 needs RouterGatingLinearFunction and "
+            "te_general_gemm in megatron moe_utils; skipped"
+        )
+        return
+    if getattr(cls, "_lumen_bwd_bf16", False):
+        return
+    orig_backward = cls.backward
+
+    def backward(ctx, grad_output):
+        if ctx.router_dtype != torch.float32:
+            return orig_backward(ctx, grad_output)
+        inp, weight, bias = ctx.saved_tensors
+        inp_shape = inp.shape
+        grad_shape = grad_output.shape
+        inp = inp.view(-1, inp_shape[-1])
+        grad_output = grad_output.view(-1, grad_shape[-1])
+        grad_bf16 = (
+            grad_output
+            if grad_output.dtype == torch.bfloat16
+            else grad_output.to(torch.bfloat16)
+        )
+        weight_bf16 = (
+            weight if weight.dtype == torch.bfloat16 else weight.to(torch.bfloat16)
+        )
+        inp_bf16 = inp if inp.dtype == torch.bfloat16 else inp.to(torch.bfloat16)
+        grad_input = te_general_gemm(
+            weight_bf16, grad_bf16, torch.float32, layout="NN", grad=True
+        )[0]
+        grad_weight = te_general_gemm(
+            inp_bf16, grad_bf16, torch.float32, layout="NT", grad=True
+        )[0]
+        grad_bias = (
+            grad_output.sum(dim=0).to(ctx.weight_dtype) if bias is not None else None
+        )
+        return (
+            grad_input.to(ctx.input_dtype).view(inp_shape),
+            grad_weight.to(ctx.weight_dtype),
+            grad_bias,
+            None,
+        )
+
+    cls.backward = staticmethod(backward)
+    cls._lumen_bwd_bf16 = True
+    logger.info("Lumen router backward GEMM: bf16 inputs, fp32 accumulate")
+
+
+def install_expert_remap():
+    """Counted expert placement for Megatron EP (``LUMEN_EXPERT_REMAP=1``)."""
+    from atomrl.lumen.models.expert_remap import install_megatron_expert_remap
+
+    install_megatron_expert_remap()
+
+
 # ── Patch registry (Phase 1) ────────────────────────────────────────────────
 
 from atomrl.lumen.patches.registry import PatchPhase, register_patch
@@ -1377,6 +1665,38 @@ register_patch(
     description="DistributedOptimizer batched _foreach_copy_",
     tags=frozenset({"optimizer", "megatron"}),
 )(install_optimizer_patches)
+
+register_patch(
+    "moe_async_split_metadata",
+    PatchPhase.IMPORT,
+    description="Side-stream pinned D2H of EP all-to-all split sizes",
+    enabled=_env_flag("LUMEN_MOE_ASYNC_SPLITS"),
+    tags=frozenset({"moe", "comm", "megatron"}),
+)(install_moe_async_split_metadata)
+
+register_patch(
+    "moe_device_alltoall",
+    PatchPhase.IMPORT,
+    description="EP all-to-all reads split sizes without a blocking D2H",
+    enabled=_env_flag("LUMEN_MOE_DEVICE_A2A"),
+    tags=frozenset({"moe", "comm", "megatron"}),
+)(install_moe_device_alltoall)
+
+register_patch(
+    "router_bwd_bf16",
+    PatchPhase.IMPORT,
+    description="fp32 MoE router backward GEMMs on bf16 inputs",
+    enabled=_env_flag("LUMEN_ROUTER_BWD_BF16"),
+    tags=frozenset({"moe", "router", "megatron"}),
+)(install_router_bwd_bf16)
+
+register_patch(
+    "expert_remap",
+    PatchPhase.IMPORT,
+    description="Counted MoE expert placement before Megatron training",
+    enabled=_env_flag("LUMEN_EXPERT_REMAP"),
+    tags=frozenset({"moe", "megatron"}),
+)(install_expert_remap)
 
 register_patch(
     "split_along_dim",
