@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796899295231,
+  "lastUpdate": 1796905508850,
   "repoUrl": "https://github.com/ROCm/ATOM",
   "entries": {
     "Benchmark": [
@@ -6652,6 +6652,48 @@ window.BENCHMARK_DATA = {
             "value": 0.8969,
             "unit": "score",
             "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/48511272631 | Threshold: 0.87 | Baseline: 0.9 | BaselineModel: openai/gpt-oss-120b | BaselineNote: No public GSM8K baseline available | Docker: rocm/atom-dev:nightly_202612100316 | GPU: AMD Radeon Graphics | VRAM: 288GB | ROCm: 7.2.4 | strict-match: 0.1433 | fewshot: 3 | Model: /models/openai/gpt-oss-120b"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "56632993+whx-sjtu@users.noreply.github.com",
+            "name": "Hexiang Wang",
+            "username": "whx-sjtu"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": false,
+          "id": "fd1f1455581c19e201b4179c86cca2b835d75d76",
+          "message": "feat(mesh): add native vLLM MoRI READ and WRITE routing (#3593)\n\nAdd native vLLM MoRI-IO P/D routing to the ATOMesh HTTP router, selected with `--backend vllm --vllm-kv-connector moriio-read` or `moriio-write`. The default connector, Mooncake, is unchanged.\n\n**Adapters decide how a pair runs.** Each P/D adapter gives the router a `PdProfile`: its flow, and whether it owns the request ID the workers see. A relaying adapter also supplies `decode_kv_from_prefill`, which turns P's answer into D's `kv_transfer_params`. The router reads only the profile:\n- SGLang uses dual dispatch.\n- vLLM Mooncake and MoRI-IO WRITE push from a background P.\n- ATOM and MoRI-IO READ use the serial relay.\n\nThe connector setting is read once, in `PDRouter::new`, to choose the adapter.\n\n**MoRI-IO READ** runs P for one length-capped token. The serial relay then sends D the original request with P's `kv_transfer_params`, once the adapter has checked them against [vLLM 4fab5a0's READ metadata](https://github.com/vllm-project/vllm/blob/4fab5a07475822c6eaa971dceb2e2220d0446808/vllm/distributed/kv_transfer/kv_connector/v1/moriio/moriio_connector.py). The check requires the matching transfer ID, P's engine, host and ports, grouped block IDs, TP metadata and DP=1 rank ownership; unknown fields pass through. Missing or unusable metadata fails before D is sent anything (`502 prefill_missing_kv_transfer_params` or `502 invalid_kv_transfer_params`), with no local-prefill fallback.\n\n**MoRI-IO WRITE** takes static peer metadata (`--vllm-moriio-peers`) and gives each leg its peer up front, so P and D start together. Decode may be a node-local DP pool; vLLM's scheduler reports the rank it picked to the producer.\n\n**Both MoRI-IO modes:**\n- The router sets the worker request ID (body `request_id` and `X-Request-ID`) to its transfer ID.\n- A caller's `data_parallel_rank` is dropped on both legs.\n- Decode keeps the client's generation, tool and streaming fields.\n- The router never fabricates transfer ACKs. Block allocation, transfer completion and KV release stay with vLLM.\n\n**Errors:**\n- A request for more than one prompt or completion, or one with `prompt_embeds`, gets `400 unsupported_request`.\n- A pair the deployment cannot serve, such as a WRITE worker missing from the peers, gets `500 unsupported_topology`.\n\n**Configuration** accepts MoRI-IO only when all of these hold:\n- native vLLM HTTP P/D;\n- static prefill and decode URLs;\n- no Mooncake bootstrap ports;\n- no DP-aware workers.\n\nFor WRITE, the peers must cover every worker, prefill DP must be 1 and TP sizes must be equal. READ's DP=1 is not a configuration check: it is enforced per request, on the metadata P returns.\n\nThe vLLM prefill leg's length-capped finish (`min_tokens` 1, `ignore_eos`, no `stop` or `stop_token_ids`) now comes from one place, `inject_prefill`, for Mooncake and both MoRI-IO modes. vLLM's connectors hand over a prefill's KV only when it finishes length-capped.\n\n🤖 Generated with [Claude Code](https://claude.com/claude-code)",
+          "timestamp": "2026-12-10T17:12:30+08:00",
+          "tree_id": "2db2597e7d9f326c2740e552a9c6d94de480cbdc",
+          "url": "https://github.com/ROCm/ATOM/commit/fd1f1455581c19e201b4179c86cca2b835d75d76"
+        },
+        "date": 1796905507787,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "ATOMesh::DeepSeek-R1-0528 accuracy (GSM8K)",
+            "value": 0.9454,
+            "unit": "score",
+            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/48512182294 | Threshold: 0.94 | Baseline: 0.9553 | BaselineModel: deepseek-ai/DeepSeek-R1-0528 | BaselineNote: CI measured FP8 baseline (GSM8K 3-shot flexible-extract) | Docker: rocm/atom-dev:nightly_202612100316 | GPU: AMD Radeon Graphics | VRAM: 288GB | ROCm: 7.2.4 | strict-match: 0.9424 | fewshot: 3 | Model: /models/deepseek-ai/DeepSeek-R1-0528"
+          },
+          {
+            "name": "ATOMesh::gpt-oss-120b accuracy (GSM8K)",
+            "value": 0.8931,
+            "unit": "score",
+            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/48512182294 | Threshold: 0.87 | Baseline: 0.9 | BaselineModel: openai/gpt-oss-120b | BaselineNote: No public GSM8K baseline available | Docker: rocm/atom-dev:nightly_202612100316 | GPU: AMD Radeon Graphics | VRAM: 288GB | ROCm: 7.2.4 | strict-match: 0.1478 | fewshot: 3 | Model: /models/openai/gpt-oss-120b"
+          },
+          {
+            "name": "ATOMesh::gpt-oss-120b-1p1d accuracy (GSM8K)",
+            "value": 0.909,
+            "unit": "score",
+            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/48512182294 | Threshold: 0.87 | Baseline: 0.9 | BaselineModel: openai/gpt-oss-120b | BaselineNote: No public GSM8K baseline available | Docker: rocm/atom-dev:nightly_202612100316 | GPU: AMD Radeon Graphics | VRAM: 288GB | ROCm: 7.2.4 | strict-match: 0.1827 | fewshot: 3 | Model: /models/openai/gpt-oss-120b"
           }
         ]
       }
