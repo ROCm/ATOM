@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026 ATOM Project Contributors
 
 """The prefilled top-k buffers of fused shared experts, one per routing layout,
 on the GPU-less CI (through `tests/aiter_stub.py`, the buffers on the CPU).
@@ -10,6 +11,7 @@ routes top-6 of 384 experts, its DSpark draft top-3 of 128. With one buffer for
 the process, the draft's (built second) replaced the target's, and the
 target's routing then read the draft's columns and shared-expert id."""
 
+import sys
 from types import SimpleNamespace
 
 import pytest
@@ -72,6 +74,40 @@ def test_a_later_layout_leaves_the_earlier_its_buffer(topK):
     assert ids.shape == (5, 4) and (ids[:, 3] == 128).all()
     # A reader without a layout keeps the buffer built last.
     assert topK.topk_meta_data()[1].shape == (8, 4)
+
+
+@pytest.mark.parametrize("scoring", [None, "sigmoid"])
+def test_topk_softmax_routes_each_layout_into_its_own_buffer(
+    topK, monkeypatch, scoring
+):
+    """The layout comes from the gating width, so a target and a draft in one
+    process each get their own columns and shared-expert id."""
+    written = []
+
+    def topk_softmax(topk_weights, topk_ids, *args):
+        written.append(topk_ids)
+        topk_ids.copy_(torch.arange(topk_ids.shape[1], dtype=torch.int32))
+
+    monkeypatch.setattr(sys.modules["aiter"], "topk_softmax", topk_softmax)
+    monkeypatch.setattr(topK, "triton_topk_softmax_rows", lambda *args: None)
+    build(topK, TARGET)
+    build(topK, DRAFT)
+    scored = 0 if scoring is None else 1
+    for layout in (TARGET, DRAFT):
+        n_routed, top_k = layout["n_routed_experts"], layout["top_k"]
+        gating = torch.randn(5, n_routed + scored)
+        weights, ids = topK.rocm_aiter_topk_softmax_impl(
+            gating,
+            top_k,
+            True,
+            num_fused_shared_experts=1,
+            fused_shared_experts_scoring_func=scoring,
+        )
+        assert ids.shape == (5, top_k + 1) and (ids[:, top_k] == n_routed).all()
+        assert weights.shape == ids.shape
+        assert (ids[:, :top_k] == torch.arange(top_k)).all()
+        assert written[-1].shape == (5, top_k)
+        assert written[-1].data_ptr() == ids.data_ptr()
 
 
 def test_a_layout_not_built_is_refused_where_several_are(topK):
