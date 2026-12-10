@@ -1668,6 +1668,8 @@ def daemon_launch(cache_dir, monkeypatch):
 
         def start(self):
             self.exitcode = launch.exits.get(self.name)
+            # HIP's pageable-copy threshold as the rank process would start.
+            self.pinned_min_xfer = os.environ.get("GPU_PINNED_MIN_XFER_SIZE")
 
         def is_alive(self):
             return self.exitcode is None
@@ -1742,6 +1744,15 @@ def test_a_daemon_runs_a_process_for_every_rank_of_every_engine(daemon_launch):
     stopped = -signal.SIGTERM
     assert [p.exitcode for p in daemon_launch.procs] == [stopped, 0, stopped, stopped]
     assert daemon_launch.server.stopping and daemon_launch.closed
+
+
+def test_a_daemons_ranks_start_with_staged_pageable_copies(daemon_launch, monkeypatch):
+    monkeypatch.delenv("GPU_PINNED_MIN_XFER_SIZE", raising=False)
+    daemon_launch.exits = {"WeightCache1": 0}
+    daemon_launch.run()
+    never = str(4 * 1024 * 1024)
+    assert [p.pinned_min_xfer for p in daemon_launch.procs] == [never] * 4
+    assert "GPU_PINNED_MIN_XFER_SIZE" not in os.environ
 
 
 def test_a_daemon_whose_rank_fails_exits_with_an_error(daemon_launch):
