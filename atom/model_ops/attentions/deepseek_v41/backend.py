@@ -1749,15 +1749,15 @@ class DeepseekV41MetadataBuilder(CommonAttentionBuilder):
             lengths = (tokens,)
         return self._build_for_prefill_capture(lengths, finishing=True)
 
-    def build_for_req_graph_capture(self, running_bs, finishing):
+    def build_for_req_graph_capture(self, running_bs):
         """A prefill of ``running_bs`` requests of one window each, for
-        recording that request bucket of the decoder (`DecoderGraph`): with
-        every request ``finishing`` its prompt, or none, the tail a DP rank
-        runs to join its peers' decoder."""
+        recording that request bucket of the decoder (`DecoderGraph`). Every
+        request contributes its full window at capture; replay publishes the
+        live tail rows, including an empty tail on an idle rank."""
         if running_bs * self.geometry.window_size > self.max_num_batched_tokens:
             raise ValueError("CSA2 request-graph shape exceeds the token buffer")
         return self._build_for_prefill_capture(
-            (self.geometry.window_size,) * running_bs, finishing=finishing
+            (self.geometry.window_size,) * running_bs, finishing=True
         )
 
     def _build_for_prefill_capture(self, lengths, finishing):

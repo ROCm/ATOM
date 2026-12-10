@@ -4,10 +4,10 @@
 `bounded_replay` lays a tail out for the step's ``running_bs`` requests, at
 addresses every step of that request bucket shares, so the decoder -- layer
 20's attention and FFN, layers 21-38, layer 39 -- records once per bucket as a
-`ReqGraph` and replays with no Python. A rank finishing no prompt replays its
-bucket's idle recording, which joins its peers' collectives. Gathering the
-tail's rows in and scattering layer 39's out stay outside the graph, and so
-does any step a recording cannot serve (`DecoderGraph._replays`).
+`ReqGraph` and replays with no Python. All ranks replay the same recording.
+An empty tail publishes zero row counts and joins its peers' collectives.
+Gathering the tail's rows in and scattering layer 39's out stay outside the
+graph, and so does any step a recording cannot serve (`DecoderGraph._replays`).
 """
 
 import contextlib
@@ -55,7 +55,9 @@ class DecoderGraph:
         Recorded under the runner's request-bucket pass ("record_req"),
         replayed where a recording serves the step, run directly otherwise."""
         requests = plan.last.numel()
-        key = (requests, bool(plan.tail.requests))
+        # Captured collectives can read their peers' recorded addresses. A
+        # rank with no tail must launch the same recording with zero live rows.
+        key = requests
         # A fused-quant `normed` (BF16 rows, their FP8 and e8m0 scales) travels
         # as three tensors, the scales as bytes: a gather moves bytes.
         fused = isinstance(normed, tuple)

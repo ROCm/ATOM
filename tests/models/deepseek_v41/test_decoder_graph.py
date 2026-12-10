@@ -79,15 +79,15 @@ def _run(
 
 def test_the_request_bucket_pass_records_each_bucket_under_its_key(monkeypatch):
     out, log, _ = _run(monkeypatch, mode="record_req")
-    assert out == "decoded" and log == [("record", (2, True))]
-    # a tail of padding records apart: its attention sees no request
-    _, log, _ = _run(monkeypatch, mode="record_req", requests=())
-    assert log == [("record", (2, False))]
+    assert out == "decoded" and log == [("record", 2)]
 
 
-def test_a_recorded_bucket_replays_and_releases_the_outer_step(monkeypatch):
-    out, log, step = _run(monkeypatch, recorded={(2, True)})
-    assert out == "replayed" and log == [("replay", (2, True))]
+@pytest.mark.parametrize("requests", [_FINISHING, ()], ids=["active", "idle"])
+def test_all_ranks_replay_the_same_recording_and_release_the_outer_step(
+    monkeypatch, requests
+):
+    out, log, step = _run(monkeypatch, recorded={2}, requests=requests)
+    assert out == "replayed" and log == [("replay", 2)]
     # what `rows_of` does on its way out, which a replay skips
     assert step.indptrs == {} and step.tiles == {}
 
@@ -96,11 +96,11 @@ def test_a_recorded_bucket_replays_and_releases_the_outer_step(monkeypatch):
     "kw",
     [
         {},  # no recording for this bucket
-        {"recorded": {(2, False)}},  # only the idle one
+        {"recorded": {4}},  # another request count
         # the DP group refuses graphs this step (an image prefill on any rank,
         # a decoding peer): every rank runs it, not this one alone
-        {"recorded": {(2, True)}, "group_replays": False},
-        {"recorded": {(2, True)}, "mode": "record"},  # a token-bucket pass
+        {"recorded": {2}, "group_replays": False},
+        {"recorded": {2}, "mode": "record"},  # a token-bucket pass
     ],
 )
 def test_a_step_no_recording_serves_runs_directly(monkeypatch, kw):

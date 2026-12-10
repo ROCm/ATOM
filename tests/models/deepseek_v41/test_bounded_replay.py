@@ -347,6 +347,56 @@ def test_carried_selections_come_from_layers_that_do_not_run_on_the_rows():
     torch.testing.assert_close(plan.tail.candidates[14], step.candidates[14][kept])
 
 
+@cuda
+@pytest.mark.parametrize("dtype", ["bf16", "fp8", "fp4"])
+def test_a_recorded_decoder_window_writer_preserves_an_idle_ranks_cache(dtype):
+    from atom.model_ops.attentions.deepseek_v41.cache import PagedAttentionCache
+    from atom.model_ops.attentions.pool_layout.v41_pool_geometry import V41PoolGeometry
+    from atom.model_ops.blockscale import quantize_fp8
+    from atom.utils.region_graph import ReqGraph
+    from tests.attentions.deepseek_v41.helpers import decoder_publisher
+
+    geo = V41PoolGeometry(
+        2,
+        ((0, 1),),
+        32,
+        8,
+        512,
+        128,
+        kv_dtype=dtype,
+        index_fp4=True,
+        index_block_rows=8,
+    )
+    cache = PagedAttentionCache(geo, 16, 2, "cuda")
+    publish = decoder_publisher(cache, 2, 16, 2, "cuda")
+    active = _forward_step(cache, [8, 8], [0, 0], [True, True], publish).decoder
+    values = torch.ones(1, 16, geo.head_dim, device="cuda", dtype=torch.bfloat16)
+    payload = quantize_fp8(values[0]) if cache.window_fp8 else values
+    graph = ReqGraph()
+
+    def write():
+        cache.write_window(1, payload, active.tail)
+
+    stream = torch.cuda.Stream()
+    stream.wait_stream(torch.cuda.current_stream())
+    with torch.cuda.stream(stream):
+        write()
+        graph.record(write, key=2)
+    torch.cuda.current_stream().wait_stream(stream)
+    for buf in cache.allocations:
+        buf.fill_(90)
+    graph.replay(key=2)
+    assert (cache.window_view(1).view(torch.uint8) != 90).any().item()
+
+    empty = _forward_step(cache, [3], [8], [False], publish).decoder
+    assert empty.filled == 0 and not empty.tail.requests
+    for buf in cache.allocations:
+        buf.fill_(165)
+    graph.replay(key=2)
+    for buf in cache.allocations:
+        assert (buf == 165).all().item()
+
+
 # ── the tail's layout on the host ─────────────────────────────────────────
 
 
