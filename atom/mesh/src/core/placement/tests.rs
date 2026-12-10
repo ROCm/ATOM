@@ -1743,6 +1743,39 @@ mod e_adapter {
         }
     }
 
+    /// The Mooncake prefill body, key order included (serde_json preserve_order),
+    /// is exactly what #4240 produced: the shared `inject_prefill` applies the
+    /// same edits in the same order.
+    #[test]
+    fn vllm_prefill_leg_bytes_are_pinned() {
+        let (adapter, ctx) = vllm_pair_for("http://p:8000", 0);
+        let mut prefill = json!({
+            "messages": [{"role": "user", "content": "hi"}],
+            "max_tokens": 64,
+            "max_completion_tokens": 64,
+            "stream": true,
+            "stream_options": {"include_usage": true},
+            "stop": ["\n"],
+            "stop_token_ids": [7],
+            "ignore_eos": false,
+            "min_tokens": 0,
+            "temperature": 0.5,
+        });
+        adapter.inject_prefill_fields(&mut prefill, &ctx).unwrap();
+        let transfer_id = prefill["kv_transfer_params"]["transfer_id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        let expected = format!(
+            "{{\"messages\":[{{\"role\":\"user\",\"content\":\"hi\"}}],\"max_tokens\":1,\
+             \"max_completion_tokens\":1,\"stream\":false,\
+             \"kv_transfer_params\":{{\"do_remote_decode\":true,\"do_remote_prefill\":false,\
+             \"transfer_id\":\"{transfer_id}\"}},\
+             \"temperature\":0.5,\"min_tokens\":1,\"ignore_eos\":true}}"
+        );
+        assert_eq!(serde_json::to_string(&prefill).unwrap(), expected);
+    }
+
     /// A client body without stop settings gets the same prefill fields, and the
     /// batch path (one request per vLLM Mooncake prefill) matches it.
     #[test]
