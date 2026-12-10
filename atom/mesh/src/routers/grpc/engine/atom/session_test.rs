@@ -1792,20 +1792,30 @@ mod routed {
         }
     }
 
-    /// A chat with a response_format for `m` through a pair of `workers` over the
-    /// Session, under way: both legs carry a StructuredOutput.
-    async fn structured_chat(workers: &[&Arc<dyn Worker>]) -> JoinHandle<HttpResponse> {
+    /// A router over the Session for a pair of `workers`.
+    async fn pair_router(workers: &[&Arc<dyn Worker>]) -> Arc<GrpcPDRouter> {
         let context = test_mocks::app_context_with_hf_tokenizer("m");
-        let router = GrpcPDRouter::new(&over_sessions(context, workers))
-            .await
-            .unwrap();
+        let router = GrpcPDRouter::new(&over_sessions(context, workers)).await;
+        Arc::new(router.unwrap())
+    }
+
+    /// A chat with a response_format for `m` through `router`, under way: both legs
+    /// carry a StructuredOutput.
+    fn structured_chat_through(router: &Arc<GrpcPDRouter>) -> JoinHandle<HttpResponse> {
         let format = json!({"type": "json_schema", "json_schema": {"name": "a", "schema": {}}});
         let chat = json!({
             "model": "m", "messages": [{"role": "user", "content": "hi"}],
             "max_completion_tokens": 8, "response_format": format,
         });
         let chat: ChatCompletionRequest = serde_json::from_value(chat).unwrap();
+        let router = router.clone();
         tokio::spawn(async move { router.route_chat(None, &chat, Some("m")).await })
+    }
+
+    /// That chat through a pair of `workers` over the Session. The router, and with it
+    /// the Sessions, lives as long as the request.
+    async fn structured_chat(workers: &[&Arc<dyn Worker>]) -> JoinHandle<HttpResponse> {
+        structured_chat_through(&pair_router(workers).await)
     }
 
     /// Waits until `fake` has been asked to prepare `n` requests.
@@ -1910,7 +1920,10 @@ mod routed {
         *d_fake.hold.lock() = Some(hold.clone());
         *d_fake.refusal.lock() = Some("no grammar on a P/D leg".into());
         let (pw, dw) = (worker(&p_url, PREFILL), worker(&d_url, WorkerType::Decode));
-        let request = structured_chat(&[&pw, &dw]).await;
+        // The router outlives the request: P's Session is read after the answer, and a
+        // router dropped with its request closes the Session with the abort still unsent.
+        let router = pair_router(&[&pw, &dw]).await;
+        let request = structured_chat_through(&router);
 
         let mut p_call = accept(&mut p_calls, PROTOCOL_VERSION).await;
         let (p_spec, _, _) = one_request(&mut p_call).await;
