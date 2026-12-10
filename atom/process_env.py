@@ -92,17 +92,22 @@ def pageable_copy_env() -> dict[str, str]:
     staging buffer (a CPU memcpy into ``hipHostMalloc`` memory, 1 MiB at a
     time, then the GPU copy). At ROCm 7.2's default (1 MiB) a larger copy
     registers the caller's pages with the driver instead and the GPU reads
-    them in place. A loader's pages are a safetensors file's mapping, so that
-    is the page cache, registered one tensor at a time from 16 threads a rank
-    while the kernel reclaims it to fit a checkpoint larger than RAM. Each
-    registration is a userptr range KFD has to validate and, whenever the
-    kernel touches it, evict the process's queues for: vLLM measured its load
-    at 232 s with and 108 s without (vllm-project/vllm#56343). It is also the
-    one copy path on which ATOM's CI has found a weight wrong on the GPU right
-    after load with the file intact (a few NaN in one bf16 tensor on one
-    rank, #4274's checksums; never in a tensor that goes through
-    ``ExpertStagingPool``'s pinned buffers): nothing reads a page the kernel
-    may be replacing once HIP copies it on the CPU first. Torch's pinned
+    them in place. A loader's pages are a safetensors file's mapping, private
+    and writable, registered one tensor at a time from 16 threads a rank. KFD
+    faults a writable mapping's pages for write as it pins them, which breaks
+    copy-on-write: every page is copied out of the page cache into anonymous
+    memory during the pin (ROCm/rocm-systems#15545), about doubling the host
+    memory of the weights copied that way while the kernel reclaims the page
+    cache to fit a checkpoint larger than RAM. Each registration is also a
+    userptr range KFD evicts the process's queues for whenever the kernel
+    touches it: vLLM measured its load at 232 s with and 108 s without
+    (vllm-project/vllm#56343). It is the one copy path on which ATOM's CI has
+    found a weight wrong on the GPU right after load with the file intact (a
+    few NaN in one bf16 tensor on one rank, #4274's checksums; never in a
+    tensor that goes through ``ExpertStagingPool``'s pinned buffers); what on
+    it loses the bytes is not known. A workaround, to revisit once ROCm pins
+    the source of a host-to-device copy read-only (rocm-systems#15545 and its
+    KFD change), where the pinned path is the faster one. Torch's pinned
     tensors are ``hipHostMalloc`` memory and are copied in place either way."""
     return {
         _PINNED_MIN_XFER_ENV: os.environ.get(
