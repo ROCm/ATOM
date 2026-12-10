@@ -114,7 +114,7 @@ def test_matches_a_torch_reference(fp8, mode, nq, nkv, D, R, T):
     ks = torch.zeros(P, nkv, BS, device=dev) if fp8 else None
     vs = torch.zeros(P, nkv, BS, device=dev) if fp8 else None
     slots = torch.randperm(P * BS, device=dev)[:T].to(torch.int64)
-    slots[::5] = -1
+    slots[2::5] = -1  # T=1 keeps its one live row; longer batches get pads
 
     q_out, k_out = triton_fused_norm_rope_cache(
         q, k, v, positions, qn, kn, rot, nq, nkv, D, kc, vc, ks, vs, slots,
@@ -162,4 +162,6 @@ def test_matches_a_torch_reference(fp8, mode, nq, nkv, D, R, T):
     written[sl] = True
     unwritten = (~written).nonzero().squeeze(1)
     ub, uo = unwritten // BS, unwritten % BS
-    assert not kc.view(torch.uint8 if fp8 else torch.int16)[ub, :, :, uo].any()
+    bits = torch.uint8 if fp8 else torch.int16
+    assert not kc.view(bits)[ub, :, :, uo].any()
+    assert not vc.view(bits)[ub, :, uo // X, :, uo % X].any()
