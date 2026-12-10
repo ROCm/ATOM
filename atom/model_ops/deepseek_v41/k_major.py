@@ -10,7 +10,9 @@ import torch
 import triton
 import triton.language as tl
 
+# Launch used for the measured MI308X TP4 BF16 output projection.
 _TILE = 64
+_NUM_WARPS = 4
 
 
 @triton.jit
@@ -29,8 +31,11 @@ def k_major_copy(w: torch.Tensor) -> torch.Tensor:
     if not (w.is_cuda and w.dim() == 3 and w.is_contiguous()):
         return w.transpose(1, 2).contiguous()
     batch, n, k = w.shape
+    # Within a batch the tiled kernel uses signed 32-bit element offsets.
+    if n * k >= 1 << 31:
+        return w.transpose(1, 2).contiguous()
     out = torch.empty(batch, k, n, dtype=w.dtype, device=w.device)
     if out.numel():
         grid = (batch, triton.cdiv(n, _TILE), triton.cdiv(k, _TILE))
-        _k_major_copy_kernel[grid](w, out, n, k, TILE=_TILE, num_warps=4)
+        _k_major_copy_kernel[grid](w, out, n, k, TILE=_TILE, num_warps=_NUM_WARPS)
     return out
