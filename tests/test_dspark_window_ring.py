@@ -15,6 +15,7 @@ request's. The read itself (aiter `unified_attention` over the ring's pages)
 and the cache store need a GPU.
 """
 
+import sys
 import types
 
 import numpy as np
@@ -512,7 +513,8 @@ def test_the_kimi_builders_entry_views_follow_its_checkpoint_planes():
     ]
 
 
-def test_a_staged_step_writes_the_ring_through_the_kv_builder(monkeypatch):
+@pytest.mark.parametrize("split", [False, True], ids=["heads", "kda-split"])
+def test_a_staged_step_writes_the_ring_through_the_kv_builder(split, monkeypatch):
     """One step on the host, end to end: the Kimi builder stages it
     (`_stage_draft_ctx_slots`, then a midstep image through
     `_checkpoint_targets`), and `DraftRingKvBuilder.write_context` copies the
@@ -535,6 +537,9 @@ def test_a_staged_step_writes_the_ring_through_the_kv_builder(monkeypatch):
     with atom_without_aiter() as load:
         K3 = load("atom.model_ops.attentions.kimi_mla_gdn_attn")
         draft_kv = load("atom.spec_decode.draft_kv")
+        kda_split = load("atom.model_ops.kimi_k3.kda_ckpt_split")
+    # The KDA checkpoint split (its own path) leaves the ring's images alone.
+    monkeypatch.setitem(sys.modules, "atom.model_ops.kimi_k3.kda_ckpt_split", kda_split)
 
     def upload(n, dtype):  # a CpuGpuBuffer whose device half is its upload
         a = np.full(n, 99, dtype=dtype)
@@ -545,6 +550,7 @@ def test_a_staged_step_writes_the_ring_through_the_kv_builder(monkeypatch):
     group = types.SimpleNamespace(set_count=lambda buf, n: counts.append((id(buf), n)))
     b = object.__new__(K3.KimiAiterMLAGDNMetadataBuilder)
     b.window_ring, b.ring_planner, b.device = ring, planner, "cpu"
+    b._kda_off_main = split
     runner = types.SimpleNamespace(attn_metadata_builder=b, **t)
     b.model_runner = runner
 
@@ -589,13 +595,15 @@ def test_a_staged_step_writes_the_ring_through_the_kv_builder(monkeypatch):
         state_slots_committed=[3, 1],
         state_save_all=[True, False],
         num_scheduled_tokens=[30, 4],
+        num_cached_tokens=[0, 50],
+        state_fork_srcs=[-1, -1],
     )
     stage(positions, batch, 38, 4)
     assert ctx.np[34:].tolist() == [-1] * 4 + [99] * 2
     assert row_slots.np.tolist() == [3, 1, -1, -1, 99, 99, 99, 99]
     assert counts == [(id(ctx), 38), (id(row_slots), 4)]
     b._midstep_targets = lambda batch, grid: [(0, 5, 12, False, 3)]
-    b._checkpoint_targets(batch)
+    assert ("kda_split" in b._checkpoint_targets(batch)) == split
     write(positions, 2)
     live = list(range(10, 30)) + list(range(50, 54))
     image = list(range(12))
