@@ -15,7 +15,9 @@ use crate::core::placement::backend::vllm::{
     fetch_vllm_prefill_info, inject_prefill, PrefillTransport, VllmAdapter,
 };
 use crate::core::placement::PlacementPlan;
-use crate::core::{BasicWorkerBuilder, ConnectionMode, RuntimeType, Worker, WorkerType};
+use crate::core::{
+    BasicWorkerBuilder, ConnectionMode, DPAwareWorkerBuilder, RuntimeType, Worker, WorkerType,
+};
 use crate::protocols::common::StringOrArray;
 use crate::routers::grpc::engine::payload_to_proto::to_vllm_prefill_leg;
 use crate::routers::grpc::engine::vllm_engine::proto::{
@@ -743,6 +745,37 @@ async fn multi_rank_prefill_behind_one_grpc_endpoint_is_refused() {
         .await
         .unwrap();
     assert_eq!(info.engine_ids[pw.url()].len(), 4);
+}
+
+/// A DP-aware prefill (`grpc://host:port@rank`) is told to decode by its host,
+/// not by the rank a URL parser reads as the host after `@`.
+#[tokio::test]
+async fn dp_aware_prefill_bootstrap_is_on_the_worker_host() {
+    let p = spawn_mock(Behavior::Hang).await;
+    let bport = spawn_bootstrap(&[(0, "eng-dp0"), (1, "eng-dp1")]).await;
+    let pw: Arc<dyn Worker> = Arc::new(
+        DPAwareWorkerBuilder::new_with_type(
+            &p.url,
+            1,
+            2,
+            WorkerType::Prefill {
+                bootstrap_port: Some(bport),
+            },
+        )
+        .connection_mode(ConnectionMode::Grpc { port: None })
+        .runtime_type(RuntimeType::Vllm)
+        .build(),
+    );
+    assert!(pw.url().ends_with("@1"));
+    let info = fetch_vllm_prefill_info(
+        std::slice::from_ref(&pw),
+        &reqwest::Client::new(),
+        PrefillTransport::Grpc,
+    )
+    .await
+    .unwrap();
+    let host = url::Url::parse(&p.url).unwrap().host_str().unwrap().to_string();
+    assert_eq!(info.bootstrap_addrs[pw.url()], format!("http://{host}:{bport}"));
 }
 
 #[tokio::test]

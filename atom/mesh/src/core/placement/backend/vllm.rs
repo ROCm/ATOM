@@ -105,7 +105,9 @@ pub async fn fetch_vllm_prefill_info(
 
     for worker in prefill_workers {
         let worker_url = worker.url().to_string();
-        let parsed = url::Url::parse(&worker_url)
+        // A DP-aware worker's URL ends in `@rank`, which a URL parser reads as
+        // userinfo and the rank as the host.
+        let parsed = url::Url::parse(worker.base_url())
             .map_err(|e| format!("Invalid prefill URL {}: {}", worker_url, e))?;
         let host = parsed
             .host_str()
