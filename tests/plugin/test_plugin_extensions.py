@@ -222,7 +222,10 @@ def test_apply_v41_eager_break_installs_on_extension_swapped_attention(monkeypat
     """When an extension swaps DeepSeek-V4.1's `Attention` class in vLLM plugin mode,
     `apply_v41_eager_break(True, attention_cls=SwappedAttn)` marks and patches the
     swapped class idempotently."""
-    from atom.plugin.vllm import v41_core_overrides as overrides
+    from aiter_stub import stubbed_aiter
+
+    with stubbed_aiter():
+        from atom.plugin.vllm import v41_core_overrides as overrides
 
     fake_breakable = types.ModuleType("vllm.compilation.breakable_cudagraph")
     fake_breakable.eager_break_during_capture = lambda fn: (lambda *a, **k: fn(*a, **k))
