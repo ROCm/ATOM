@@ -46,6 +46,8 @@ pub(crate) struct Pipeline {
 }
 
 impl Pipeline {
+    // The token bridge's: unused in a build without it (the `python` feature).
+    #[cfg_attr(not(feature = "python"), allow(dead_code))]
     pub(crate) fn with_injected(
         planner: Arc<dyn PdPlanner>,
         engine: Arc<dyn Dispatcher>,
