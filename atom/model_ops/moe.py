@@ -533,6 +533,8 @@ def _select_logical(
         num_fused_shared_experts=num_fused_shared_experts,
         fused_shared_experts_scoring_func=layer.shared_expert_scoring_func,
         routed_scaling_factor=layer.routed_scaling_factor,
+        # Fold the routed scale whenever the shared expert is fused, by dispatch too.
+        fold_routed_scale=layer.num_fused_shared_experts > 0,
     )
 
 
@@ -5784,6 +5786,7 @@ class FusedMoE(torch.nn.Module):
         num_fused_shared_experts: int = 0,
         fused_shared_experts_scoring_func: str | None = None,
         routed_scaling_factor: float = 1.0,
+        fold_routed_scale: bool = False,
     ):
 
         # custom_routing_function takes precedence (e.g. DeepSeek-V4 hash routing
@@ -5852,11 +5855,14 @@ class FusedMoE(torch.nn.Module):
                         device=router_logits.device,
                     )
 
-                # MiniMax-M3 applies the routed scale outside MoE when shared
-                # experts are not fused; DeepSeek-V4 folds it into routing.
+                # MiniMax-M3 applies the routed scale outside MoE unless its
+                # shared experts are fused (here or by the all2all dispatch);
+                # DeepSeek-V4 folds it into routing.
                 route_scale = (
                     routed_scaling_factor
-                    if fuse_shared or scoring_func == "sqrtsoftplus"
+                    if fuse_shared
+                    or fold_routed_scale
+                    or scoring_func == "sqrtsoftplus"
                     else 1.0
                 )
                 topk_gating(
