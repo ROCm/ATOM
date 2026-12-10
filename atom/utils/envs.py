@@ -1312,7 +1312,8 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "ATOM_DP_SYNC_INTERVAL": _dp_sync_interval_env,
     # Pure-DP LM head strategy (only active when the model TP group is size 1 and
     # the DP group is size > 1, i.e. pure DP attention on decode; every other
-    # case — TP>1, DP off, prefill, ragged/draft rows — falls back to the
+    # case — TP>1, DP off, prefill, ragged/draft rows, or a unified decode above
+    # ATOM_DP_LM_HEAD_MAX_TOKENS under "all2all"/"allgather" — falls back to the
     # replicated path via `_can_use_dp_sharded_head`, except that "argmax" fails
     # at startup without pure DP):
     #   "all2all"   -> shard vocab across the DP group + gather hidden, then a

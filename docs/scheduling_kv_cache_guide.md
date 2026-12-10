@@ -956,7 +956,9 @@ full draft width in both cases. With multiple DP ranks, both sweeps also run a
 DP-unified pure decode batch on every rank. This covers the DP-sharded LM head and its
 collective buffers when the head's own eligibility checks pass: native mode,
 head TP size 1, a sharded `ATOM_DP_LM_HEAD_MODE`, and a vocabulary divisible
-by a DP group larger than one. Enabling DPA alone does not select that head.
+by a DP group larger than one; under `all2all` / `allgather`, a decode above
+`ATOM_DP_LM_HEAD_MAX_TOKENS` (default 64) tokens per rank runs the replicated
+head instead. Enabling DPA alone does not select that head.
 The decode request count is bounded by both the sequence limit and the per-engine
 `max_num_batched_tokens` divided by the full verification width (K+1 with DSpark,
 1 without speculation). Each phase retains allocator cache across its own sampled shapes.

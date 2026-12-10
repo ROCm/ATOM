@@ -174,7 +174,8 @@ def _prime_shapes(runner):
     if runner.config.parallel_config.data_parallel_size > 1:
         # Cover DP-unified pure decode at its maximum schedulable row count,
         # charging each request its complete scheduled draft span. This also
-        # profiles the DP-sharded head when its own eligibility checks pass.
+        # profiles the DP-sharded head when its own eligibility checks pass
+        # (ATOM_DP_LM_HEAD_MAX_TOKENS included: above it, the replicated head).
         decode_bs = max_schedulable_decode_bs(
             runner.config.max_num_seqs, runner.config.max_num_batched_tokens, width
         )
