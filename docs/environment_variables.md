@@ -139,6 +139,12 @@ cannot affect a server that does not use the feature.
 |----------|------|---------|-------------|
 | **ATOM_DYNAMIC_CHUNKING_SMOOTH_FACTOR** | float | 0.75 | Blend from the initial chunk (`0`) to the equal-latency chunk (`1`). Must be in `[0, 1]` when dynamic chunking is enabled. |
 
+## Long-prefill clamp
+
+| Variable | Type | Default | Description |
+|----------|------|---------|-------------|
+| **ATOM_LONG_PREFILL_LIFT_WHEN_ALONE** | bool | false | With `--long-prefill-token-threshold` set and chunked prefill on: in a scheduler tick where a rank has at most one prefill (one running partial prefill or one admittable waiting request), that prefill is not clamped to the threshold and may use the whole prefill budget. With two or more prefills on the rank the clamp applies as before. Decided per rank and per tick, before the DP prefill cost estimate. |
+
 ## Model loading
 
 | Variable | Type | Default | Description |
