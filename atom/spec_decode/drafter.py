@@ -238,6 +238,9 @@ def install_aux_taps(
 
             module.register_forward_pre_hook(pre_hook)
         else:
+            # Also reads ``(hidden + residual, None)``: a model may hand the
+            # layer's summed output to a hook marked so a second time.
+            hook.takes_summed_output = True
             module.register_forward_hook(hook)
 
 

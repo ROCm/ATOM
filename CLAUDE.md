@@ -87,6 +87,7 @@ Key entry points:
 - Ops: `atom/model_ops/` — AITER kernel wrappers (linear, attention, fused_moe)
 - Structured output: `atom/structured_output/` — request validation, schema compilation, grammar state and asynchronous token/mask transfers
 - Config: `atom/config.py` (Config, KVCacheConfig, CompilationConfig)
+- Extensions: `atom/extensions.py` — out-of-tree packages loaded through the entry point group `atom.extensions` (`ATOM_EXTENSIONS`); they call ATOM's own public functions, no framework in ATOM; `docs/extensions.md`
 - Env vars: `atom/utils/envs.py` (all `ATOM_*` variable definitions)
 - Pipeline parallel: `atom/model_engine/pp_engine_core.py` (head / downstream stage
   loops) over `atom/distributed/pp_transport.py`; dynamic chunked PP prefill in
@@ -150,8 +151,11 @@ Key entry points:
   page table / combine / logit sink its `WalkModel` (`key_walk`; V4.1's FP4
   scorer), the lane / wave max reductions every model shares (`lane_max`),
   a kernel's code read into L2 at entry (`code_warm`), raw LDS / global
-  pointer loads and stores beside `ops`' buffer loads (`pointers`) and wave / math
-  primitives), a model's
+  pointer loads and stores beside `ops`' buffer loads (`pointers`), a stage's
+  kernel arguments read at its start off the kernarg segment, by the stage's own
+  table, none held from the kernel's entry for it (`kernargs`: `arg_fields`,
+  `stage_args`; the offsets `runtime.abi.kernarg_fields`; V4.1's layer kernel's
+  `*_ARGS` tables) and wave / math primitives), a model's
   kernels in `atom/models/<model>/mono/kernels/` and every build key a
   deployment runs in its `build_plan.py` (MiniMax-M3, `M3Plan`; DeepSeek-V4.1 and
   Kimi-K3, both wrapped after load through
@@ -294,6 +298,7 @@ Key entry points:
 | Compilation & CUDAGraph | `docs/compilation_cudagraph_guide.md` |
 | Model support | `docs/model_support_guide.md` |
 | Structured output | `docs/structured_output_capabilities.md` |
+| Extensions | `docs/extensions.md` |
 | Model ops (AITER kernels) | `docs/model_ops_guide.md` |
 | Scheduling & KV cache | `docs/scheduling_kv_cache_guide.md` |
 | Serving & benchmarking | `docs/serving_benchmarking_guide.md` |
@@ -302,6 +307,7 @@ Key entry points:
 | Dynamic chunked pipeline parallel | `docs/dynamic_chunking_guide.md` |
 | Metrics & observability | `docs/metrics_guide.md` |
 | Weight cache (`ATOM_PRELOAD`, `/model_weight/*`) | `docs/weight_cache.md` |
+| ATOMesh multimodal images and E/P/D (design) | `docs/atomesh_multimodal_epd.md` |
 | CI/PR workflow | `/ci-pr-guide` |
 | Performance benchmark | `/benchmark-guide` |
 | Debugging | `/debug-guide` |

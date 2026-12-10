@@ -2322,6 +2322,7 @@ class CoreManager:
         self, cmd: str, *, _dispatch_token=None, _ranks=None, **kwargs
     ):
         self._refuse_unowned_weight_sync_cmd(cmd, _dispatch_token)
+        self._refuse_unowned_drain_cmd(cmd, kwargs, _dispatch_token)
         if (
             kwargs.get("dp_sync")
             and _dispatch_token is not self._weight_sync_dispatch_token

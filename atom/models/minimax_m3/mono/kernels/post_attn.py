@@ -135,7 +135,7 @@ from atom.mono.device.ops import CM_DEV, kernel_symbol, launcher, load_ptr64
 from atom.mono.device.stamps import stamp as stamp_point
 from atom.mono.device.stamps import stamp_begin, stamp_flush
 from atom.mono.device.sync import Mailbox, preg, shift, sreg
-from atom.mono.plan.build_key import key_tuple, symbol_params
+from atom.mono.plan.build_key import key_tuple, parallel_tag, symbol_params
 from atom.mono.plan.execution import BLOCKS, THREADS, WAVES, first_task
 from atom.mono.plan.trace import enter_stage
 from atom.mono.runtime.abi import KernelAbi
@@ -163,7 +163,7 @@ class K4Build:
     """Every parameter of a K4 build (``atom.mono.plan.build_key``: all of them
     reach the JIT cache key); the ``sym`` ones name the kernel symbol."""
 
-    npes: int = field(metadata={"sym": "tp"})
+    npes: int  # the symbol's parallel tag (``parallel_tag``)
     tokens: int = field(metadata={"sym": "s"})
     init_blocks: int = field(metadata={"sym": "ib"})
     local_blocks: int = field(metadata={"sym": "lb"})
@@ -272,6 +272,7 @@ def build_post_attn_kernel(key: K4Build):
     kernel_name = kernel_symbol(
         "minimax_m3_mono_layer" if fuse_k1 else "minimax_m3_post_attn",
         **symbol_params(key),
+        **parallel_tag(key.npes),
     )
 
     # the kernel body rebuilds IndexHeads from ints: an object in a closure is not

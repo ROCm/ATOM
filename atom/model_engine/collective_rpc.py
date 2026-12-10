@@ -50,6 +50,9 @@ COLLECTIVE_RPC_METHODS = frozenset(
         # carries is the receive_weights_rdma utility command.
         INIT_RDMA_WEIGHT_GROUP_CMD,
         DESTROY_RDMA_WEIGHT_GROUP_CMD,
+        # Read-only checksums of the loaded state (POST /debug/state_checksum);
+        # no collectives, refused unless ATOM_DIAG_DIR is set.
+        "state_checksum",
     }
 )
 

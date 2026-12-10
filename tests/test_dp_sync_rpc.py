@@ -369,6 +369,7 @@ def test_dp_sync_lock_wait_honors_caller_timeout():
     mgr._weight_sync_context = SimpleNamespace(active=False)
     mgr._drain_lock = threading.Lock()
     mgr._weight_sync_dispatch_token = object()
+    mgr._drain_lock = threading.Lock()
     mgr._dp_sync_lock = threading.Lock()
     with pytest.raises(ValueError, match="broadcast_utility_command_sync"):
         mgr.broadcast_utility_command(
