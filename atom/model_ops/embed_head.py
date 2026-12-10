@@ -248,10 +248,6 @@ class ParallelLMHead(VocabParallelEmbedding):
     # may take its argmax ids instead (``verify_head``); a head whose logits
     # are not (more than this projection) says False
     logits_are_head = True
-    # the widest verify step (rows) the shared mono LM head launch serves on
-    # this head (``atom.mono.lm_head.head.bind_verify_head``); wider steps take
-    # ATOM's picks. None: every step the runner schedules
-    mono_verify_max_rows: int | None = None
 
     def __init__(
         self,

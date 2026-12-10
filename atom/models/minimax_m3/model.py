@@ -1635,11 +1635,6 @@ class MiniMaxM3SparseForCausalLM(nn.Module):
                 org_num_embeddings=config.vocab_size,
                 prefix=maybe_prefix(prefix, "lm_head"),
             )
-            # MI355X TP4 DSpark k=7 (LM head per step, mono launch vs ATOM's
-            # picks): 16 rows 108 vs ~138 us, 32 rows 118 vs ~147 us, 64 rows
-            # 136 vs ~117 us; the crossover lies between 32 and 64 rows (40-56
-            # not measured), so the launch serves up to 4 requests (32 rows)
-            self.lm_head.mono_verify_max_rows = 32
         else:
             self.lm_head = PPMissingLayer()
 

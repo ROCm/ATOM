@@ -28,7 +28,7 @@ from atom.model_ops.embed_head import ParallelLMHead
 from atom.model_ops.verify_head import ArgmaxVerifyHead, ShardedPicks, VerifyHead
 from atom.model_ops.verify_ids import IdVerifiers, VerifyOutput
 from atom.mono.lm_head import kernel as lk
-from atom.mono.lm_head.serves import deployment_refusal
+from atom.mono.lm_head.serves import deployment_refusal, measured_max_rows
 from atom.mono.runtime.code_objects import COMPILED_CODE
 from atom.mono.runtime.consensus import MonoUnsupported, bind_agreed
 from atom.mono.runtime.lifecycle import owned_peer_buffer
@@ -195,15 +195,16 @@ def bind_verify_head(fallback: ArgmaxVerifyHead, max_rows: int) -> VerifyHead:
     lm_head: ParallelLMHead = fallback.lm_head
     tp = get_tp_group()
     bound = []
-    # A model whose launch loses to ATOM's picks past some width caps it on its
-    # head (`ParallelLMHead.mono_verify_max_rows`); wider steps take `fallback`.
-    cap = lm_head.mono_verify_max_rows
+    # Past the measured crossover of this shard's shape the launch loses to
+    # ATOM's picks (`serves.measured_max_rows`); wider steps take `fallback`.
+    rq = fallback.verifiers.rq
+    cap = measured_max_rows(tp.world_size, *lm_head.weight.shape, rq)
     if cap is not None:
-        if cap < fallback.verifiers.rq:  # serves no step: whole requests only
+        if cap < rq:  # serves no step: whole requests only
             logger.info(
                 "mono LM head not bound: cap %d rows is below one request (%d rows)",
                 cap,
-                fallback.verifiers.rq,
+                rq,
             )
             return fallback
         max_rows = min(max_rows, cap)
