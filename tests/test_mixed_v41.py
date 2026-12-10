@@ -5,6 +5,7 @@
 """Native CSA2 mixed extends, including publication of two independent query layouts."""
 
 from contextlib import nullcontext
+from dataclasses import replace
 from types import SimpleNamespace
 
 import numpy as np
@@ -138,14 +139,15 @@ def test_mixed_extend_preserves_two_layouts_and_commits_each_request(
 def test_private_profile_state_and_release(builder, monkeypatch, fail):
     monkeypatch.setattr(torch.cuda, "synchronize", lambda: None)
     try:
-        with builder.temporary_profile_cache(5) as seed:
+        with builder.temporary_profile_cache(5):
             assert builder.cache.num_pages == 5
-            seed(
+            builder.seed_mixed_profile_state(
                 SimpleNamespace(
                     state_slots_committed=[3, 1],
                     context_lens=[1024, 16],
                     num_scheduled_tokens=np.array([3, 1], dtype=np.int32),
-                )
+                ),
+                5,
             )
             assert builder.cache.cursor[:, 0].tolist() == [0, 15, 0, 1021]
             if fail:
@@ -153,6 +155,52 @@ def test_private_profile_state_and_release(builder, monkeypatch, fail):
     except RuntimeError as exc:
         assert fail and str(exc) == "failed probe"
     assert builder.cache is None
+
+
+@pytest.mark.parametrize("dtype", ["bf16", "fp8", "fp4"])
+def test_serving_prime_restores_only_synthetic_pages_and_slots(builder, dtype):
+    from atom.model_ops.attentions.deepseek_v41.metadata import RequestSpan
+
+    builder.geometry = replace(builder.geometry, kv_dtype=dtype)
+    cache = builder.cache = builder._allocate_cache(6, 4)
+    pages = [t for _, t in cache.page_regions] + [
+        t for planes in cache.index_planes.values() for t in planes
+    ]
+    slots = [t for _, t in cache.state_regions]
+    regions = [(t, 3) for t in pages] + [(t, 2) for t in slots]
+    expected = [(t.data_ptr(), t[:used].clone()) for t, used in regions]
+    # Simulate writes incurred on the bound cache. No other pages or slots
+    # belong to this prime; their sentinels must survive the cleanup.
+    for t, _ in regions:
+        t.fill_(17)
+    builder.seed_mixed_profile_state(
+        SimpleNamespace(
+            state_slots_committed=[0, 1],
+            context_lens=[48, 19],
+            num_scheduled_tokens=np.array([16, 1], np.int32),
+        ),
+        3,
+    )
+    assert cache.cursor[:2, 0].tolist() == [32, 18]
+    cache.current_step = cache._probe_claim = cache._prepared_requests = object()
+    overlap = SimpleNamespace(step=cache.current_step)
+    builder.engram = SimpleNamespace(host=SimpleNamespace(overlap=overlap))
+    builder.reset_cache_after_capture()
+    assert builder.cache is cache and overlap.step is None
+    assert cache.current_step is cache._probe_claim is cache._prepared_requests is None
+    for (t, used), (address, before) in zip(regions, expected):
+        assert t.data_ptr() == address
+        assert torch.equal(t[:used], before)
+        assert (t[used:] == 17).all()
+    # The next graph capture without mixed priming has no scratch extent.
+    pages[0][0].fill_(35)
+    builder.reset_cache_after_capture()
+    assert (pages[0][0] == 35).all()
+    first = cache.begin_step(
+        [RequestSpan(901, 0, 0, 1, 0)], block_tables=[[0]], is_prefill=True
+    )
+    cache.prepare_state(first)
+    assert cache.cursor[0].tolist() == [0] + [-1] * builder.geometry.history_size
 
 
 @pytest.mark.parametrize("fail", [False, True])

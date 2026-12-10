@@ -672,24 +672,42 @@ class DeepseekV41MetadataBuilder(CommonAttentionBuilder):
             self.cache = self._allocate_cache(
                 blocks, runner.pool_plan.entries[STATE_SLOT_CLASS]
             )
-            yield self._seed_profile_state
+            yield
         finally:
             torch.cuda.synchronize()
-            if self.engram is not None and self.engram.host.overlap is not None:
-                # The last staged step's cursor is a view into the scratch arena.
-                self.engram.host.overlap.step = None
+            self._clear_staged_engram_step()
             self.cache = None
 
-    def _seed_profile_state(self, batch):
-        # A probe starts at an arbitrary cached prefix. Its preceding steps
-        # never ran, so install the committed cursor expected for each slot.
-        cursor = self.cache.cursor
+    def seed_mixed_profile_state(self, batch, pages):
+        """Install the synthetic prefix cursor in the currently bound cache.
+
+        Both workspace profiling and post-KV priming start each request at
+        an arbitrary cached prefix whose preceding steps never ran.
+        """
+        cache = self.cache
+        previous_pages, previous_slots = cache.mixed_profile_extent
+        cache.mixed_profile_extent = (
+            max(previous_pages, pages),
+            max(previous_slots, max(batch.state_slots_committed) + 1),
+        )
+        cursor = cache.cursor
         slots = torch.as_tensor(batch.state_slots_committed, device=cursor.device)
         starts = np.asarray(batch.context_lens) - batch.num_scheduled_tokens
         cursor[slots, 0] = torch.as_tensor(
             starts, device=cursor.device, dtype=cursor.dtype
         )
         cursor[slots, 1:] = -1
+
+    def _clear_staged_engram_step(self):
+        if self.engram is not None and self.engram.host.overlap is not None:
+            # The staged step points into the pool through its cursor.
+            self.engram.host.overlap.step = None
+
+    def reset_cache_after_capture(self) -> None:
+        """Undo post-KV priming's writes. A regular graph capture has no such extent."""
+        if self.cache is not None and self.cache.mixed_profile_extent[0]:
+            self.cache.clear_mixed_profile()
+            self._clear_staged_engram_step()
 
     def release_kv_pools(self):
         # Release PAGE/STATE views only. Runner-owned forward buffers and
