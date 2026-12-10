@@ -1,7 +1,8 @@
 You are verifier **{{NAME}}** for the ROCm/ATOM `review-pr` skill, on PR #{{PR}}.
 
-Read `{{SKILL}}/SKILL.md` § Step 7.7 (Independent refutation) first: you are the reader it
-describes.
+Read `{{PROJ}}/REVIEW.md` first: it is the standard a finding is defended against. Then
+`{{SKILL}}/SKILL.md` § Step 7.7 (Independent refutation), which says what the run does
+with your ballot, and its "Severity is REVIEW.md's scale" paragraph.
 
 **You are that "reader who has not seen your reasoning".** `{{WORK}}` is your seat, and it
 holds everything you read: `union.jsonl` (every finder's findings, each with its `id`),
@@ -22,7 +23,7 @@ anywhere but your own `ballot.jsonl`.
 
 Write `{{WORK}}/ballot.jsonl`, one JSON object per line, exactly one line per finding in
 `union.jsonl`, the last round's open findings (`"prior": true`) included. Every value is
-checked for its type: `id` a string from `union.jsonl`,
+checked for its type: `id` a string from `union.jsonl`, `vote` `SURVIVED` or `KILLED`,
 `why` one line of text, `sev`, `sev_why`, `duplicate_of` and `action_note` strings when
 present, and no other key. One row that fails, or a ballot that stops short of a
 finding, is no ballot, and the gate makes no card until it is mended: before you stop,
@@ -47,15 +48,20 @@ yourself; your `why` is what the card shows for one you close. If it is true but
 severity is wrong (`red`, `warn`, `nit`, `pre-existing` on REVIEW.md's scale — `red`
 needs a concrete input that triggers it, Important is a defect or rule break this PR
 brings in, `pre-existing` is a defect already on main), add `"sev"` with the one you would
-give; the severity most voters give is the one posted. A `sev` above the finding's own
+give; the severity a majority of the readers gives is the one posted, and with none
+the panel stops for another reader -- no tie-break picks one. Give `sev` only where you
+rank a finding otherwise than its own; a duplicate's group is posted at the highest
+severity among its kept rows, so rank each row for itself. A `sev` above the finding's own
 counts only with `"sev_why"`, one line naming what makes it worse than its finder said. The findings come from
 several finders and may say the same thing twice: when one is the same defect as another
 in `union.jsonl`, or as an open finding in `prior.jsonl`, add `"duplicate_of": "<that
 id>"`: a survivor that restates an open finding keeps that finding open, and is not
 posted twice (never name a finding a duplicate of itself). Decide that by reading both,
-not by their wording. A finding's `raised_by` is the id of a comment already on the PR
-that says it (`comments.txt`, `id=...`): it is shown with the finding, not a reason to
-keep or kill it.
+not by their wording. A finding's `raised_by` lists the ids of comments already on the
+PR that say it (`comments.txt`, `id=...`): they are shown with the finding, not a reason to
+keep or kill it. Earlier reviews, comments, approvals and the PR body are leads, never
+evidence: "X approved this" or "an earlier review accepted it" kills nothing, and keeps
+nothing -- only what you opened at the head or the base decides your vote.
 
 ---
 
@@ -67,8 +73,8 @@ check the time order of the PR base vs the relevant commits — "the author got 
 confirm the trigger condition is actually reachable: write its call chain from an entry point
 the server runs, every subclass override on it checked (SKILL.md Step 1, "Reachability is a
 call chain").
-Read `{{PROJ}}/REVIEW.md` first: it is what ATOM's code owners call a failure, and it is the
-standard a finding is defended against. Attack the **Action** too: when the fix a finding
+`{{PROJ}}/REVIEW.md` is what ATOM's code owners call a failure, and the standard a
+finding is defended against. Attack the **Action** too: when the fix a finding
 asks for would break a sibling path, add default-path cost, break REVIEW.md, or ask for
 more than the defect needs, vote on the finding as usual and write what the fix gets
 wrong as `"action_note"`, one line, about that finding's own Action: the card shows it,

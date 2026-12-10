@@ -149,7 +149,8 @@ def coverage_of(files):
         "BEYOND ONE PASS -- " + "; ".join(over) + ". Findings below are a "
         "sample, not a sweep: re-reviews of a diff this size return a similar count each "
         "time without converging. Recommend splitting along the seams the diff already "
-        "has -- a reader cannot tell a complete review from a partial one by reading it."
+        "has -- a reader cannot tell a complete review from a partial one by reading it. "
+        "The findings below are to fix either way; the split is advice."
     )
 
 

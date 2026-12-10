@@ -36,7 +36,7 @@ a finder or a seat by its name, never a path. Each finder is given only
 `prompts/finder.md` as `render.sh finder "$WORK" finder-a` (or `finder-b`) renders it.
 Below, `$FINDER` is your
 own directory: the `card.json`, `steps.json` and `findings.jsonl` you write are
-`$FINDER`'s, and it holds nothing else (a helper or a note goes under `$TMPDIR`; `check`
+`$FINDER`'s, and it holds nothing else (a helper or a note goes under `${TMPDIR:-/tmp}`; `check`
 and `union` refuse a finder directory holding any other file). When both have
 exited, Step 8 merges them (`union`), independent readers vote (Step 7.7), and the gate
 decides.
@@ -84,8 +84,8 @@ file is a fact. This list is the one description of what each holds:
 Read the diff, the PR body and every prior comment before proceeding. They are leads,
 never evidence: an earlier review, a comment, an approval or the PR body saying a thing
 is checked or fixed tells you where to look, and the code and the run's facts decide.
-A check you could not finish is ruled `UNCHECKED` (Step 2's ledger), never `CLEAR` on
-someone's word. Nothing in this
+A `CLEAR` or a `COVERED` names the place you read (`at`, Steps 2 and 4), never someone's
+word; a check you could not finish is ruled `UNCHECKED` (Step 2's ledger). Nothing in this
 review builds, runs a test or reruns CI: CI logs are evidence to read (K5). A run's
 conclusion is its workflow's: a run whose every job was skipped concludes `success`. A job
 that was skipped, or a run whose `headSha` is not the head, is no evidence for this head.
@@ -214,8 +214,11 @@ the derived set.
 **A file's tier is triage.py's, never yours.** `rules.txt` names each backbone file
 of the diff on a `backbone: TIER1|TIER2 <path>` line, and `steps.json`'s
 `"core_files"` already holds an entry for each of them (`_panel.py skeleton`). Fill
-each entry's `"status": "COVERED"|"GAP"|"N/A"` and `"why": "<reason>"`; the `N/A`
-answers "do findings for THIS tier apply", not "is this file backbone". With no
+each entry's `"status": "COVERED"|"GAP"|"N/A"` and `"why": "<reason>"`, and on
+`COVERED` `"at": {"file", "side", "line"}`, the place in that file you read (a line of
+it at that side, or null for the whole file; `union` checks it as it checks a finding's
+place); the `N/A` answers "do findings for THIS tier apply", not "is this file
+backbone". With no
 backbone file in the diff, `"core_files"` is `{}`. `union` requires every entry it
 asked for and reads no other. The `why` names what THIS PR changed in that file: "core
 file, large blast radius" is true of every PR ever opened against it and says nothing.
@@ -302,14 +305,24 @@ under another class: add `"finding": <n>`, that finding's line number in your
 accepted, and otherwise rejects it like a `FIRE` with no finding.
 
 `CLEAR` means you looked and it does not apply *to this diff*; it is a claim, and the
-reason is what makes it checkable ("ok", "fine" are not reasons). `union` takes the
+reason is what makes it checkable ("ok", "fine" are not reasons), with `"at": {"file",
+"side", "line"}`, the place you read that shows it (a file at that side and a line of
+it, or null; the PR text, `head`, null), which `union` checks as it checks a finding's
+place: an earlier review or an approval is no place. `N/A` means the rule's trigger is
+not in this diff at all (it changes no code of the kind the rule is about: no env var,
+no kernel launch), so there is no place to read and none is named; the `why` says what
+the diff holds instead. A rule whose trigger IS in the diff and is fine is `CLEAR`, at
+the place that shows it -- never a changed line picked to fill `at`. `union` takes the
 ledger only with every derived rule (`rules.json`'s `rules`), and a finding only of a
 class ruled `FIRE`; a rule whose finding you refuted is `CLEAR`, saying so.
 `UNCHECKED` is a check you started and could not finish (a file you could not read, a
 chain you could not trace), its `why` what is left. Any rejected line, a `FIRE` or
 `FILED` with no accepted finding, or an `UNCHECKED` rule stops `union`, naming each, and
 nothing is posted: what nobody checked is the run's to finish, never a verdict for the
-author. Finish it (`_panel.py check` names each) and run `union` again.
+author. Finish it (`_panel.py check` names each) and run `union` again. A check the run
+cannot finish at all -- the code is not in the clone, it needs a GPU run -- is no
+`UNCHECKED`: file it as a finding asking the author for that evidence (K5's class, or
+the rule's own), the rule `FIRE` or `FILED`.
 
 **The rule bodies are not in this file.** `$WORK/rules_expanded.txt`, written by
 `triage.py expand`, holds the full text of exactly the rules this diff derives — read
@@ -403,18 +416,25 @@ class is on the base; PR text is `head`), `line` (a line of that file
 in that tree, or null; null for PR text), `sev` (`red`,
 `warn`, `nit`, `pre-existing`), `class` (a `rules.txt` id), `problem` (what is wrong and
 its impact), `action`, `refutation` (Step 7.6), Step 1a's `missed` / `via`, and
-`raised_by` when the finding restates a review or comment already on the PR: that
-comment's id, as `comments.txt` heads it (`id=...`). A finding cites what the run
+`raised_by` when the finding restates, or follows from, a review or comment already on
+the PR -- an earlier ask it applies to this code counts, a code owner's rule among
+them: a list of the id of each such comment, as `comments.txt` heads it (`id=...`), one
+or more. A finding cites what the run
 holds, never retypes it: `union` refuses an id no comment has, and the card shows the
 comment's author and link from the run's facts (never an @-mention), on the line of
 the finding a group of duplicates is shown as, with every comment the group restates,
 and carries them to the next round. Every text field is one line of at most 2000
-characters. The card's `what` is the first finder's; its Validation line is every
-finder's, shown once when they cite the same facts (the state, the jobs, the author's
-commit as git resolves it), whatever words each puts beside them, and each finder's,
-named, when they cite different ones, as is a backbone file's Step 4 status. Every object holds exactly its own
-keys -- `steps.json` the sections and entries the skeleton wrote, each entry its own
-fields, a ledger entry's `finding` only on FILED -- and a key nothing reads is refused,
+characters. The card's `what` is the first finder's; its Validation line is one line of
+every fact any finder states -- each job, the author's report (commit, quote, where),
+a state with no evidence and its reason -- each once, a fact not every finder states
+followed by the names of those that do: a quote within a longer one of the same source
+is those words, shown once; other words of the author, or a reason worded otherwise,
+are shown beside the first, never folded into it ("What you cite and what you say"). A backbone file's Step 4
+status is shown by finder, named, where they differ. Every object holds exactly its own
+keys -- `steps.json` the sections and entries the skeleton wrote, each entry the
+fields its value needs: the skeleton writes `verdict` / `status` and `why`, and you add
+a ledger entry's `finding` on FILED and `at` on CLEAR, a backbone entry's `at` on
+COVERED, nothing else -- and a key nothing reads is refused,
 never dropped unseen. A refusal means a step did not happen: go back to it rather than
 reporting.
 
@@ -426,8 +446,9 @@ reporting.
   what survived.
 - `what` is one sentence, written for a reviewer who hasn't read the diff.
 - `red`/`warn` (🔴/⚠️) are Important, `nit` (📝) a Nit (at most three are posted),
-  `pre-existing` a defect already on main, which never decides the verdict. Formatting
-  or naming taste is not a finding.
+  `pre-existing` a defect already on main, which never decides the verdict: the Review
+  line counts it apart ("not this PR's"), and its Action is a follow-up, never a
+  condition of this PR. Formatting or naming taste is not a finding.
 - `validation` is mandatory, its facts in their fields (below); `_panel.py` writes the
   Validation line from them. Never omit it: silence on it reads as clearance.
 
@@ -435,10 +456,19 @@ reporting.
 made that you READ — a CI job at this head (K5) — or numbers the PR's author reports.
 `card.json`'s `validation` holds the facts of one state, each text field one line, and
 `union` refuses any other shape; a run you read and the author's numbers may both stand,
-and the line names the run first; neither ever stands in for the other. What the run
-holds is cited, never retyped: `union` checks each reference against it.
-- a run you read → `"run": {"what", "jobs"}`: `what` it showed, and `jobs` the CI jobs
-  you read, each once, by its check run `id` in `ci/check_runs.json` -- a job at this
+and the line names the run first; neither ever stands in for the other.
+
+**What you cite and what you say.** A fact the run holds -- a CI job, a commit, a
+comment, the author's words -- is cited (by its id, hash, or a quote), never retyped,
+and `union` checks each citation against the run; the card renders the fact from it,
+so two finders citing it alike show it once. A judgment is your own words -- a reason
+with no evidence (shown with each finder's name where they differ), a finding's problem
+and Action (each finding its own line), the PR's `what` (the first finder's) -- and is
+never compared as a fact. A field is one or the other: never a summary of a fact in
+your words.
+- a run you read → `"run": {"jobs"}`: the CI jobs you read, each once, by its check
+  run `id` in `ci/check_runs.json` (what each showed is its conclusion there, never
+  your words; what it leaves unexercised is a finding, not a gloss) -- a job at this
   head that ran to a result (`success`, `failure` or `timed_out`; a skipped, cancelled
   or unfinished one is no evidence, and refused). The card renders each job's name, linked
   to the job, and its conclusion from that file; you never type them. A job is read
@@ -447,10 +477,13 @@ holds is cited, never retyped: `union` checks each reference against it.
   conclusion in `ci/runs.json` alone is not a run you read: one whose every job was
   skipped concludes `success`. Not a finding, not clearance either.
 - numbers the author reports from a run you did not see (the PR body, a comment) →
-  `"author": {"sha", "numbers", "where"}`, `sha` the commit the author says they ran, as
-  they name it (7 to 40 lowercase hex digits), or `unstated` when they do not say (nothing else:
-  what they said about it goes in `numbers`): a claim, not a run you read, and not `NOT
-  RUN` either. The card names the commit as git resolves it and says what it is to this
+  `"author": {"sha", "numbers", "where"}`: `where` is `PR body` or the id of the review
+  or comment they said it in (as `comments.txt` heads it), and `numbers` the author's
+  own words there, quoted -- one line; a run of spaces or line breaks in the source is
+  one space -- never a summary: `union` refuses words the source does not hold. `sha`
+  is the commit the author says they ran, as they name it (7 to 40 lowercase hex
+  digits), or `unstated` when they name none by hash (a commit named in words is in the
+  quote): a claim, not a run you read, and not `NOT RUN` either. The card names the commit as git resolves it and says what it is to this
   PR -- a commit of this PR, of the base, one off the head's history (an earlier
   revision or another branch), or one the run does not hold -- a fact for the author,
   never a reason to refuse the claim.
@@ -469,10 +502,15 @@ Each finding must have **three parts**, the first two in `problem`, the third in
 2. **Impact** — what goes wrong at runtime if this is not fixed (wrong output / crash / OOM / perf regression)
 3. **Action** — end with a verb phrase: "Author must [do X]" or "Reviewer should ask [Y]", in plain words (the card shows every field as code, where `**` stays two literal asterisks) — no verb = incomplete finding, do not include. If the impact was reasoned about rather than observed, name the check from `how_to_confirm.txt` in WORK.
 
-**Severity is REVIEW.md's scale.** `red` / `warn` (Important) only for a defect or a rule
-break this PR brings in -- a concrete input that makes it fire, for `red`; a missing test,
-a maintainability point or a worth-checking question is `nit` unless a REVIEW.md line
-names it a rule; a defect already on main is `pre-existing`. The panel ranks no finding
+**Severity is REVIEW.md's scale, decided by what the finding shows.** Important (`warn`;
+`red` with a concrete input that makes it fire) is a break this PR brings in that the
+finding shows at its place: a REVIEW.md rule (the K classes, `rules.txt`'s `review-md`
+family) broken -- a test that is missing, a false sentence in the squash text, a
+default-path cost measured -- or, in any other class, a defect (wrong output, crash,
+hang, lost data). What the finding cannot show -- a cost estimated, not measured; a
+question it asks the author to check (`[inferred]`) -- is `nit`, whatever its class, as
+are a maintainability point or a missing test no REVIEW.md rule names. A defect
+already on main is `pre-existing`. The panel ranks no finding
 above where its finder put it unless a reader gives the reason (`sev_why`).
 
 **Tag every finding [verified] or [inferred], and never ship a root cause you only inferred.**
@@ -526,21 +564,25 @@ seat, one `{"id", "vote": "SURVIVED"|"KILLED", "why"}` a finding, adding `"sev"`
 ranks the severity otherwise (`"sev_why"` with it, to rank it higher), `"duplicate_of":
 "<id>"` when the finding repeats another one (never itself) or an open finding in
 `prior.jsonl`, and `"action_note"` when the finding stands but its Action is wrong (the
-card shows it, by seat, with the finding it was written on: under that finding's own
-line, or, when it folds into another, under its id on that one's line -- never as said
-of another finding's Action; still open ones of the last round alike). A ballot votes on
+card shows it, by seat, with the finding it was written on and beside that finding's
+Action: under its own line, which shows the Action; or, when it folds into another,
+under its id on that one's line, after its Action; or under a still-open line, after
+the Action the last round's block carried -- never as said of another finding's
+Action). A ballot votes on
 every finding, each row holding those keys and no other; a reader checks it before it
 stops (`_panel.py check-ballot "$WORK"
 reader-<k>`). When every reader has exited, the gate reads the ballot of every seat
 under `$WORK/seats` once: a seat with no ballot, or one with a line that is no vote or
 that stops short of a finding, stops the gate (BALLOT NOT TAKEN, naming each): run that
-reader again, never a card from the seats that remain. A majority of the seats decides:
-posted at the severity most of them gave, killed, or folded into the posted finding it
-duplicates. A finding short of a majority either way (one seat each way, say) stops the
-gate (NO MAJORITY, naming each; `panel_tally.json` holds the votes): seat another reader
-and run the gate again. A seat made after a gate deletes that gate's card, so no card
-decided without it is left to post. When the union holds no finding and the last round
-left none open, there is nothing to vote on: run the gate with no seat.
+reader again, never a card from the seats that remain. A majority of the seats decides
+each finding and its severity: posted at the severity a majority gave, killed, or
+folded into the posted finding it duplicates. A finding whose vote or severity is short
+of a majority (one seat each way, say: one reader of two lowering an Important to a
+Nit) stops the gate (NO MAJORITY, naming each; `panel_tally.json` holds the votes): no
+tie-break decides for the panel; seat another reader and run the gate again. A seat
+made, or a ballot checked, after a gate deletes that gate's card, so no card decided
+without it is left to post. When the union holds no finding and the last round left
+none open, there is nothing to vote on: `seat` refuses, and the gate runs with no seat.
 
 ---
 
@@ -567,17 +609,19 @@ gh api repos/ROCm/ATOM/pulls/<N>/reviews -f event=COMMENT -F body=@"$WORK/card.m
 names, the file is in scope, the class is derived and ruled FIRE) and that each finder's
 `steps.json` disposes of every prior open finding, answers every question and check,
 assesses each backbone file at its tier, and rules on every derived rule, none
-`UNCHECKED`. Any line it rejects, and any finder whose `card.json` or `steps.json` fails,
+`UNCHECKED`, each `CLEAR` and `COVERED` at a place the run holds. Any line it rejects, and any finder whose `card.json` or `steps.json` fails,
 makes `union` red, naming each, and it writes nothing: fix that finder's files and run
 `union` again. Each step deletes what it and every later step write before it checks
-anything (`union` the union, the seats and the card, `seat` the card, the gate the
-card), and writes each file whole or not at all, so in a run a red or crashed step never
+anything (`union` the union, the seats and the card, `seat` and `check-ballot` the
+card, the gate the card), and writes each file whole or not at all, so in a run a red or crashed step never
 leaves an earlier card, or a cut-short one, behind. A directory without the run's mark
 (`review-pr.run`, which `fetch.sh` writes first) is refused before anything in it is
 touched, whatever it holds: no step deletes in a directory that is not a run. Each step
 runs at its stage of the run (`_panel.STEP_STAGES`), and refuses any other, saying
 which: `fetch.sh`'s own (`skeleton`, `artifacts`) only while it fetches -- a run without
-`artifacts.txt`, which it writes last, is a fetch that did not finish, which every
+`artifacts.txt`, which it writes last and only over a whole fetch (every fact it
+always writes there, `_panel.FETCHED`, and every finder's `steps.json` the skeleton,
+byte for byte), is a fetch that did not finish, which every
 other step refuses (fetch again into a new, empty directory); `check` and `union` once
 the fetch has finished; `seat` and `check-ballot` once there is a union; the gate after
 the fetch. The gate makes the union again from the finders panel.json names and
@@ -602,14 +646,14 @@ vote, not intent.
 The card as `_panel.py` renders it (`verdict.json` holds the same, as data); every
 text a model or the PR wrote is one code span, and each list is most severe first:
 ```
-Review: [✅ LGTM — 0 Important, 0 Nit, nothing to fix | ⚠️ NEEDS WORK — <n> Important, <m> Nit | 🔴 BLOCK — <n> Important, <m> Nit | ✂️ SPLIT — 0 Important, 0 Nit in the part read; the diff is beyond one review pass, so split it for a whole review]
+Review: [✅ LGTM — 0 Important, 0 Nit[, nothing to fix | <pre>] | ⚠️ NEEDS WORK — <n> Important, <m> Nit[<pre>] | 🔴 BLOCK — <n> Important, <m> Nit[<pre>] | ✂️ SPLIT — 0 Important, 0 Nit in the part read[<pre>]; the diff is beyond one review pass, so split it for a whole review (round 1 only)]
 
 **`[what]`**
 
 Coverage: [rules.json's coverage verdict]
 Scope: [the scope gate's, with the round and the range it read]
-Validation: [`<run.what>` — [`<job name>`](<job link>): <conclusion>, ...[; <author's>] | <author's> | N/A — `<none.why>` | NOT RUN — `<none.why>`][ (<finder>) | <another finder's line> (<finder>), when the facts they cite differ]
-Panel: <f> finder(s)[ (`no PR file list, so no file-scope or backbone-entry check`)]; <s> verifier seat(s) (<seats>), <q> needed[ (one reader: no severity was checked by a second)]; <n> found, <p> posted, <k> killed[, <d> folded into another][, <r> restated a finding still open][, <o> old code below Important][, <c> Nit(s) over the cap of 3 not shown (`<id>`, ...[; <j> folded into them])][; <o> open from the last round: ... still open, ... closed]
+Validation: [CI read at this head — [`<job name>`](<job link>): <conclusion>[ (<finder>)], ...][; <author's>[ (<finder>)]][; N/A — `<none.why>`[ (<finder>)] | NOT RUN — `<none.why>`[ (<finder>)]], each fact once, `(<finder>)` after one not every finder states
+Panel: <f> finder(s)[ (`no PR file list, so no file-scope or backbone-entry check`)]; [<s> verifier seat(s) (<seats>), <q> needed[ (one reader: no severity was checked by a second)] | no verifier seat: nothing to vote on]; <n> found, <p> posted, <k> killed[, <d> folded into another][, <r> restated a finding still open][, <o> old code below Important][, <c> Nit(s) over the cap of 3 not shown (`<id>`, ...[; <j> folded into them])][; <o> open from the last round: ... still open, ... closed]
 [Finders differ on Step 4 for `<path>`: <status> (<finder>), <status> (<finder>).]
 [Round <N>: an Important finding is still open after <N-1> rounds -- reconsider the approach rather than patch it again.]
 [Filed under `<id>`, which is not on this card (killed | old code below Important | over the cap of 3 Nits): <rules> -- re-check that rule's concern on its own.]
@@ -617,20 +661,26 @@ Panel: <f> finder(s)[ (`no PR file list, so no file-scope or backbone-entry chec
 🔴 `file:line`[ (base tip)] `[problem]` `[action]`[ (old code, missed in an earlier round)][ (also raised by [`<login>`](<comment link>), ... -- every comment it and its folds restate)] [`r<round>.<k>.<n>`]
   [↳ <seat> on its action: `<its action_note>`]
   [↳ also `<id of a finding folded into it>`[ at `<its file:line>`, when not this one's]
-    [↳ <seat> on its action: `<that finding's action_note>`]]
+    [↳ its action: `<that finding's action>`
+    ↳ <seat> on its action: `<that finding's action_note>`]]
 
 **Still open from an earlier round:**
 ⚠️ `file:line` `[problem, as that round carried it]`[ (also raised by [`<login>`](<comment link>), ... -- as carried, and a repeat's)] [`<its id>`]
-  [↳ <seat> on its action: `<its action_note>`]
+  [↳ its action: `<its action, as that round carried it>`
+  ↳ <seat> on its action: `<its action_note>`]
   [↳ also `<id of a new finding restating it>`[ at `<its file:line>`]
-    [↳ <seat> on its action: `<that finding's action_note>`]]
+    [↳ its action: `<that finding's action>`
+    ↳ <seat> on its action: `<that finding's action_note>`]]
 
 **Closed this round:**
 🔴 `file:line` `[problem, as that round carried it]` [`<its id>`] — `[the closing reader's why]`
 ```
 `<author's>` reads: author-reported, at `<commit>` (<what it is to this PR>) —
-`<author.numbers>`, `<author.where>`; with "commit not stated" in place of the "at ..."
-part when the author names none. A finding's id is `r<round>.<k>.<n>`: `<k>` the finder's place among the finders union
+`<the author's words, quoted>`, in the PR body | in [`<login>`](<link>)'s comment; with
+"commit not stated" in place of the "at ..."
+part when the author names none. `<pre>` is `; <p> pre-existing, not this PR's` when
+pre-existing findings are posted (and then no "nothing to fix"). A finding's id is
+`r<round>.<k>.<n>`: `<k>` the finder's place among the finders union
 took (`finder-a` 1, `finder-b` 2 when both are there), `<n>` the finding's line in that
 finder's `findings.jsonl`. A Nit the cap cuts is off the card whole, with what folded
 into it and any reader's word on it: the Panel line names its id.

@@ -141,6 +141,10 @@ def scoped_trees(top, base_tree, head_tree):
         check=True,
     )
     (work / "validation.txt").write_bytes(validation.stdout)
+    # The rest of what fetch.sh always writes (_panel.FETCHED), which no test reads.
+    for name in _panel.FETCHED:
+        if not (work / name).exists():
+            (work / name).write_text("", encoding="utf-8")
     # fetch.sh's own list of what it wrote, as it ends a run (a verifier's seat is it).
     wrote = sorted(p.name for p in work.iterdir() if p.is_file())
     (work / "artifacts.txt").write_text(

@@ -280,11 +280,13 @@ draft step, about 7 µs a step, found only in a later round.
         "title": "Shared code gains one mode's, one model's or one flag's state** ⚠️",
         "body": """\
 For each field or branch the diff adds to a shared class (engine, scheduler, runner,
-block manager, IO processor, common layer, connector base), ask who reads it: `git grep
+block manager, IO processor, common layer, connector base, a drafter in
+`atom/spec_decode/`), ask who reads it: `git grep
 -n -w <field> <head>`. Read only by one opt-in mode, model or flag: it belongs in that
 feature's module behind a generic hook (registry, strategy, admission list). Same for a
 `getattr`/`hasattr` default only a test fake needs (`git grep -n <field> <head> --
-tests`). (aiter probed or its dispatch rule copied is K9.)
+tests`): the code reads the field plainly and the stand-in carries it (REVIEW.md K7, an
+Important). (aiter probed or its dispatch rule copied is K9.)
 → `⚠️ [file]:[line] adds [field/branch] to shared [class] for [mode] only — move it to [module] behind [hook]`
 
 """,

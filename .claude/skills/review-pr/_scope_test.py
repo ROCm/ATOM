@@ -790,6 +790,8 @@ def test_rows_from_graphql_maps_every_page():
         "body": "LGTM\n\nci green.",
         "last_edited_at": None,
         "editor": None,
+        # Pages fetched before the query asked for a review's link hold none.
+        "url": None,
     }
     assert rows[2]["state"] == "APPROVED" and all(map(_scope.unedited, rows))
 
@@ -826,6 +828,25 @@ def test_rows_from_graphql_keeps_edits_and_deleted_authors():
     assert (rows[0]["editor"], rows[1]["editor"]) == ("maint", None)
     assert not _scope.unedited(rows[0]) and not _scope.unedited(rows[1])
     assert rows[2]["user"] is None and _scope.unedited(rows[2])
+
+
+def test_a_reviews_link_and_text_come_from_its_one_record():
+    """GraphQL's pages are the reviews' one record: a review's link is kept in its row,
+    and comments.txt heads each review by the id that row holds -- the id `raised_by`
+    names and the card links -- beside the top-level comments, whole."""
+    url = "https://github.com/x/y/pull/7#pullrequestreview-9"
+    rows = _scope.rows_from_graphql(
+        json.dumps([page([dict(node(1, "me"), url=url)], False)])
+    )
+    assert rows[0]["url"] == url
+    comment = {"id": "IC_1", "author": {"login": "you"}, "body": "a\nb"}
+    assert _scope.top_level_lines(rows, [comment, {"id": "IC_2", "body": " "}]) == [
+        "[REVIEW me id=PRR_1]",
+        "  b",
+        "[COMMENT you id=IC_1]",
+        "  a",
+        "  b",
+    ]
 
 
 def test_rows_from_graphql_refuses_a_cut_or_foreign_output():

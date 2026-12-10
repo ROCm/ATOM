@@ -7,15 +7,20 @@ Read `{{SKILL}}/SKILL.md` and follow Steps 1–7.6a: you are one of its finders.
 **What you write.** Only `$FINDER/card.json`, `$FINDER/steps.json` (fill the one
 `fetch.sh` wrote; never remake it) and `$FINDER/findings.jsonl`, each as Step 7.6a
 says, every object holding exactly its own keys. Nothing else goes into `$FINDER` or
-anywhere under `$WORK`: a helper script or a note goes under `$TMPDIR`, and the check
+anywhere under `$WORK`: a helper script or a note goes under `${TMPDIR:-/tmp}`, and the check
 below refuses a finder directory holding any other file. Read `comments.txt` before you
-file: a finding that restates a review or comment already on the PR cites it in
-`raised_by` by the id its header there gives (`id=...`). Cite what the run holds, never
-retype it: a Validation run names the CI jobs you read by their id in
-`ci/check_runs.json`, and the card renders them. Earlier reviews, comments, approvals and
-the PR body are leads, never evidence (Step 1): a check you could not finish is ruled
-`UNCHECKED`, with what is left, never `CLEAR` on someone's word -- and the run stops on
-it until it is finished.
+file: a finding that restates, or follows from, a review or comment already on the PR
+-- an earlier ask it applies to this code among them -- cites it in `raised_by`, a list
+of the id each such comment's header there gives (`id=...`), every one it restates. Cite what the run holds, never retype it: a
+Validation run names the CI jobs you read by their id in `ci/check_runs.json`, the
+author's numbers are their own words quoted from where they said them (`PR body` or a
+comment's id), and the card renders both. Earlier reviews, comments, approvals and the PR body are leads,
+never evidence (Step 1), in a ruling and in a finding's reasoning alike: a `CLEAR` or a
+`COVERED` names the place you read (`at`), and a rule whose trigger is not in the diff
+at all is `N/A`, with no place; a check you could not finish is ruled
+`UNCHECKED`, with what is left, and the run stops on it until it is finished; one the
+run cannot finish (the code is not in the clone, it needs a GPU run) is a finding
+asking the author for that evidence.
 
 **What you never read.** The other finder's directory (`finder-a` or `finder-b`, whichever
 is not yours), `union.jsonl`, `panel.json` and anything under `seats/`: the findings are

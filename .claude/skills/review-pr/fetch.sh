@@ -69,9 +69,10 @@ esac
 # origin is a fork resolves `origin refs/pull/N/head` against the fork's pull refs.
 REPO_URL="https://github.com/$REPO"
 
-# Full metadata
+# Full metadata. The reviews are not here: GraphQL's pages are their one record
+# (pr_reviews, reviews.jsonl), with the link `gh pr view` does not give.
 gh pr view "$PR" --repo "$REPO" \
-  --json title,body,number,labels,files,author,reviews,comments,baseRefName,baseRefOid,headRefOid,state,mergedAt,mergeCommit \
+  --json title,body,number,labels,files,author,comments,baseRefName,baseRefOid,headRefOid,state,mergedAt,mergeCommit \
   > "$WORK/pr_meta.json"
 
 # The reviews (reviews.jsonl) and the inline comments (review_comments.json): pr_reviews.
@@ -106,17 +107,9 @@ linked_issue > "$WORK/pr_issue.json" 2>/dev/null || true
 # Every review and comment already on the PR, each whole (top-level here, the inline ones
 # below), headed by its author and its GitHub id: comments.txt, which the finders read
 # (and each reader's seat holds a copy of, as of every fact). A finding restating one
-# names it by that id (`raised_by`), so none is cut.
-python3 -c "
-import json,sys
-d = json.load(sys.stdin)
-for kind, rows in (('REVIEW', d.get('reviews') or []), ('COMMENT', d.get('comments') or [])):
-    for r in rows:
-        b = (r.get('body') or '').strip()
-        if b:
-            print(f'[{kind} {(r.get(\"author\") or {}).get(\"login\", \"\")} id={r.get(\"id\", \"\")}]')
-            print('\n'.join('  ' + x for x in b.splitlines()))
-" < "$WORK/pr_meta.json" > "$WORK/comments.txt"
+# names it by that id (`raised_by`), so none is cut. The reviews are reviews.jsonl's
+# (_scope.top_level_lines), the record the round is counted from and the card links.
+python3 "$SKILLS_ROOT/review-pr/_scope.py" comments "$WORK" > "$WORK/comments.txt"
 
 # The PR head's objects, for head_images and triage.py, which read the head's blobs.
 git -C "$PROJECT_ROOT" fetch -q "$REPO_URL" "refs/pull/$PR/head" 2>/dev/null || \

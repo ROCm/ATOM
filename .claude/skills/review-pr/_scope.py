@@ -63,7 +63,7 @@ sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
 import _panel
 
 RECORD = "scope.json"
-REVIEWS = "reviews.jsonl"
+REVIEWS = _panel.REVIEWS
 REVIEWS_RAW = "reviews_graphql.json"
 RANGE_DIFF = "range_diff.txt"
 # The git attribute a repository's .gitattributes sets to `data` on its files whose
@@ -323,7 +323,8 @@ def rows_from_graphql(raw):
     text: one JSON array of every page's response). Every page must hold the PR's
     reviews connection, and the last must say there is no next page; else ScopeError.
     A review's author and editor are their logins (None for none), its commit its oid;
-    lastEditedAt and editor are kept as GraphQL says them (`unedited`).
+    lastEditedAt and editor are kept as GraphQL says them (`unedited`); its `url`, the
+    link a card gives the review a finding restates, where GraphQL gives one.
     """
     try:
         slurped = json.loads(raw)
@@ -342,6 +343,7 @@ def rows_from_graphql(raw):
                 "body": node["body"],
                 "last_edited_at": node["lastEditedAt"],
                 "editor": _login(node["editor"]),
+                "url": node.get("url"),
             }
             for page in pages
             for node in page["nodes"]
@@ -668,6 +670,38 @@ def head_images(work, dest):
     return 0
 
 
+def top_level_lines(reviews_rows, comments):
+    """comments.txt's lines for the PR's reviews (reviews.jsonl, GraphQL's: the one
+    record of them, which the round is counted from and the card links them by) and its
+    top-level comments (pr_meta.json's): each with a body, whole, headed by its kind,
+    its author's login and its GitHub id, the id a finding restating it names
+    (`raised_by`)."""
+    said = [("REVIEW", r.get("user"), r.get("node_id"), r) for r in reviews_rows]
+    said += [
+        ("COMMENT", (c.get("author") or {}).get("login"), c.get("id"), c)
+        for c in comments
+        if isinstance(c, dict)
+    ]
+    out = []
+    for kind, login, rid, row in said:
+        body = (row.get("body") or "").strip()
+        if body:
+            out.append(f"[{kind} {login or ''} id={rid or ''}]")
+            out += [f"  {x}" for x in body.splitlines()]
+    return out
+
+
+def print_top_level(work):
+    """fetch.sh: top_level_lines of reviews.jsonl and pr_meta.json's comments, printed."""
+    try:
+        meta = json.loads((pathlib.Path(work) / "pr_meta.json").read_text("utf-8"))
+    except (OSError, ValueError) as exc:
+        raise ScopeError(f"pr_meta.json unreadable: {exc}") from exc
+    for line in top_level_lines(reviews(work), meta.get("comments") or []):
+        print(line)
+    return 0
+
+
 def inline_lines(comments):
     """comments.txt's lines for the PR's inline comments (the REST API's rows): each one
     with a body, a bot's among them, whole, headed by its author's login and its GitHub
@@ -715,17 +749,18 @@ def meta_git(name, work, root):
 
 
 def main(argv):
-    """reviews <work> | record <work> <root> | head-images <work> <dest> | inline <work>
-    | attr-source <work> <root> | pr-diff <work> <root>."""
+    """reviews <work> | record <work> <root> | head-images <work> <dest> | comments <work>
+    | inline <work> | attr-source <work> <root> | pr-diff <work> <root>."""
     _panel.git_stdio()
     if len(argv) == 3 and argv[0] in ("attr-source", "pr-diff"):
         return meta_git(*argv)
-    if len(argv) == 2 and argv[0] == "inline":
-        try:
-            return print_inline(argv[1])
-        except ScopeError as exc:
-            print(f"inline comments: {exc}", file=sys.stderr)
-            return 3
+    for step, run in (("comments", print_top_level), ("inline", print_inline)):
+        if len(argv) == 2 and argv[0] == step:
+            try:
+                return run(argv[1])
+            except ScopeError as exc:
+                print(f"{step}: {exc}", file=sys.stderr)
+                return 3
     if len(argv) == 2 and argv[0] == "reviews":
         try:
             return save_reviews(argv[1])

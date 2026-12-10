@@ -5,8 +5,8 @@
 
 A finder (one agent following SKILL.md, or the interactive reviewer) writes three JSON
 files. `card.json` is {"what": "...", "validation": {...}}: the facts of the Validation
-line, which the panel renders (validation_problem, validation_line): a run read (a CI job
-at this head) and the author's report of one (the PR's numbers, at the commit they
+line, which the panel renders (validation_problem, validation_line): the CI jobs read
+at this head, and the author's report of a run (the PR's numbers, at the commit they
 name), or why there is none; nothing here runs one. `findings.jsonl` is one object a
 finding:
 
@@ -42,15 +42,17 @@ K3 or K8 site, its `via` names one; a later round also takes old code of the PR'
 marked `missed` (outside the delta, never outside the PR).
 A finding needs its class ruled FIRE, a ledger FIRE an accepted finding of that
 class, and a ledger FILED the line of an accepted finding in its `finding`; a ledger
-UNCHECKED is a check the finder did not finish. Union never reads a field of a line it
-rejected, and stops on any rejection -- a rejected line, a FIRE or FILED with no
-accepted finding, an UNCHECKED rule -- naming each, writing nothing: what nobody
-checked is the operator's to finish, never a verdict on the card. `core_files` holds an entry for each backbone file
-(TIER1 or TIER2 in rules.json `tiers`, triage.py's alone: no finder restates a tier).
-Every object a model writes holds exactly its keys (keys_problem): steps.json the
-sections and entries the skeleton wrote, a ledger entry's `finding` only on FILED, a
-finding line, a ballot row and card.json their own fields; a key nothing reads is
-refused, never dropped unseen.
+CLEAR, and a backbone file's COVERED, the place it read (`at`, held to the rule a
+finding's place is: place_problem); a ledger UNCHECKED is a check the finder did not
+finish. Union never reads a field of a line it rejected, and stops on any rejection --
+a rejected line, a FIRE or FILED with no accepted finding, an UNCHECKED rule -- naming
+each, writing nothing: what nobody checked is the operator's to finish, never a
+verdict on the card. `core_files` holds an entry for each backbone file (TIER1 or
+TIER2 in rules.json `tiers`, triage.py's alone: no finder restates a tier). Every
+object a model writes holds exactly its keys (keys_problem): steps.json the sections
+and entries the skeleton wrote, a ledger entry's `finding` only on FILED and `at` only
+on CLEAR, a finding line, a ballot row and card.json their own fields; a key nothing
+reads is refused, never dropped unseen.
 Nothing here parses text: the files are read with json.loads and git answers which
 files exist; the hidden block of a posted review is the text after its one fixed
 marker.
@@ -65,9 +67,10 @@ before writes last: ARTIFACTS once the fetch has finished, the union and panel.j
 (skeleton, artifacts) only while it fetches, the others only after.
 
 A finder cites what the run holds, never retypes it: a Validation run the CI jobs it
-read by check run id (ci/check_runs.json), the author's commit as git names it, a
-finding's `raised_by` the id of a comment already on the PR. union checks each
-reference against the run's facts; the card renders the fact.
+read by check run id (ci/check_runs.json), the author's commit as git names it and
+their numbers as a quote of where they said them, a finding's `raised_by` the ids of
+the comments already on the PR it restates. union checks each reference against the
+run's facts; the card renders the fact.
 
 Each stage owns its outputs and deletes them, and every later stage's, on entry, before
 any check, the last stage's first: `gate` card.md, verdict.json and panel_tally.json,
@@ -95,10 +98,12 @@ be read, is no ballot at all, and the gate takes no card without it.
 
 `gate <work>` takes every seat under WORK/seats (union wipes them), reads every file it
 decides from once, in one invocation, and decides from those bytes; any error ends in
-not_run. A finding is posted on a majority of the seats
-SURVIVED, at the severity most of them gave; killed on a majority KILLED; otherwise
-undecided, and the gate stops (NO MAJORITY: seat another reader). A finding a majority
-marks `duplicate_of` another folds into it only when that one is posted; the group takes the highest of its survivors' severities. An open finding
+not_run. A finding is posted on a majority of the seats SURVIVED, at the severity a
+majority of the seats gave; killed on a majority KILLED; otherwise -- the vote or its
+severity short of a majority -- undecided, and the gate stops (NO MAJORITY: seat
+another reader). A finding a majority marks `duplicate_of` another folds into it only
+when that one is posted; the group takes the highest of its survivors' severities. An
+open finding
 of the last round is decided by the same vote: still open on a majority SURVIVED, at
 the severity it was carried with; closed on a majority KILLED, the card naming it with
 the first closing vote's `why`; short of a majority, undecided, as a new one. A new
@@ -111,10 +116,11 @@ of them restates, each reader's word on its Action); each list on the card is mo
 severe first, and the Nit cap cuts a Nit whole, with what folded into it. The card
 lists the open ones apart from the new findings, counted in the Review line by their
 severity, and the hidden block holds them for the next round. The verdict is one the
-author can act on: lgtm, needs_work or block by the findings, or split when there are
-none but the diff is beyond one review pass (rules.json `one_pass`). Only when every check
-passes (the union union makes now, every seat voted, the scope is whole, the whole
-card within BODY_CAP, nothing cut) does it render card.md, every model field a code span (code), and write
+author can act on: lgtm, needs_work or block by the findings, a pre-existing one
+counted apart; or split when there are none in round 1 of a diff beyond one review
+pass (rules.json `one_pass`). Only when every check passes (the union union makes now,
+every seat voted, the scope is whole, the whole card within BODY_CAP, nothing cut)
+does it render card.md, every model field a code span (code), and write
 verdict.json, with the Scope line scope.json recorded; a refusal, or a write that
 fails, leaves neither.
 """
@@ -130,15 +136,16 @@ import subprocess
 import sys
 
 SEVERITY = {"red": "🔴", "warn": "⚠️", "nit": "📝", "pre-existing": "📝 Pre-existing:"}
-# Least to most severe: a tie between severities goes to the lower one.
+# Least to most severe.
 RANK = ("pre-existing", "nit", "warn", "red")
 IMPORTANT = ("red", "warn")
 # A finding's text fields, each required, and the optional ones: what the readers see.
-# `raised_by` is the id of a review or comment already on the PR the finding restates.
+# `raised_by` lists the ids of the reviews and comments already on the PR the finding
+# restates (raised_problem).
 TEXT = ("file", "sev", "class", "problem", "action")
-OPTIONAL_TEXT = ("via", "raised_by")
+OPTIONAL_TEXT = ("via",)
 SIDES = ("head", "base")
-FIELDS = (*TEXT, *OPTIONAL_TEXT, "side", "line", "missed")
+FIELDS = (*TEXT, *OPTIONAL_TEXT, "raised_by", "side", "line", "missed")
 # The finder's own reasoning (Step 7.6), required of a finding line and never in the
 # union: a reader votes without it.
 REFUTATION = "refutation"
@@ -186,6 +193,8 @@ META = "pr_meta.json"
 REQUIREMENT = "validation_requirement.json"
 # The PR's inline comments, as GitHub's REST API returned them (fetch.sh pr_reviews).
 INLINE = "review_comments.json"
+# The PR's reviews, one row each, as _scope.rows_from_graphql maps GraphQL's pages.
+REVIEWS = "reviews.jsonl"
 # The CI jobs at the head, GitHub's check-runs pages as returned (fetch.sh), when fetched.
 CHECK_RUNS = "ci/check_runs.json"
 SEATS = "seats"
@@ -195,7 +204,7 @@ SEATS = "seats"
 GATE_OUT = (CARD_MD, VERDICT, TALLY)
 UNION_OUT = (*GATE_OUT, SEATS, PANEL, UNION)
 # The fields of a finding the hidden block carries to the next round.
-CARRIED = ("id", "file", "side", "line", "sev", "class", "problem", "raised")
+CARRIED = ("id", "file", "side", "line", "sev", "class", "problem", "action", "raised")
 # A carried finding's problem, and the card line of one still open or closed, is cut to
 # this many characters: the open findings ride in every later review's body.
 CARRY_PROBLEM = 300
@@ -395,12 +404,14 @@ def short(value, limit):
 
 
 def carried_fields(finding):
-    """The fields of a finding the hidden block carries, its problem cut to
-    CARRY_PROBLEM characters; `raised` (annotate) only where it names a comment (it
-    rides in every later review's body)."""
+    """The fields of a finding the hidden block carries, its problem and Action cut to
+    CARRY_PROBLEM characters (the Action is what a reader's note on it, later, is read
+    beside: notes_lines); `raised` (annotate) only where it names a comment (it rides
+    in every later review's body)."""
     keep = {k: finding.get(k) for k in CARRIED if k != "raised" or finding.get(k)}
-    if isinstance(keep["problem"], str):
-        keep["problem"] = short(keep["problem"], CARRY_PROBLEM)
+    for k in ("problem", "action"):
+        if isinstance(keep[k], str):
+            keep[k] = short(keep[k], CARRY_PROBLEM)
     return keep
 
 
@@ -428,25 +439,33 @@ def commit_of(root, oid):
     return oid
 
 
-def comments_of(meta, inline):
+def comments_of(reviews, meta, inline):
     """Every review and comment already on the PR, by its GitHub id (as comments.txt
-    heads it): {id: {"login", "url"}} -- a review or a comment of pr_meta.json (`id`,
-    `author.login`, `url` where GitHub gives one), an inline comment of
-    review_comments.json (`id`, `user.login`, `html_url`), bots' among them. A finding's
-    `raised_by` names one of these ids; the card shows its author and link from here."""
+    heads it): {id: {"login", "url", "body"}} -- a review of reviews.jsonl (`node_id`,
+    `user`, `url`: GraphQL's, the one record of the reviews), a comment of
+    pr_meta.json (`id`, `author.login`, `url`), an inline comment of
+    review_comments.json (`id`, `user.login`, `html_url`), bots' among them. A
+    finding's `raised_by` names one of these ids, the card showing its author and link
+    from here; an author's numbers quote one's `body` (Round.said)."""
     out = {}
-    rows = [*(meta.get("reviews") or ()), *(meta.get("comments") or ())]
-    for r in rows:
+    for r in reviews:
+        if isinstance(r, dict) and r.get("node_id") is not None:
+            out[str(r["node_id"])] = (r.get("user"), r.get("url"), r.get("body"))
+    for r in meta.get("comments") or ():
         if isinstance(r, dict) and r.get("id") is not None:
             login = (r.get("author") or {}).get("login")
-            out[str(r["id"])] = {"login": login, "url": r.get("url")}
+            out[str(r["id"])] = (login, r.get("url"), r.get("body"))
     if not isinstance(inline, list):
         raise PanelError(f"{INLINE} is not a list of comments")
     for c in inline:
         if isinstance(c, dict) and c.get("id") is not None:
             login = (c.get("user") or {}).get("login")
-            out[str(c["id"])] = {"login": login, "url": c.get("html_url")}
-    return {k: v for k, v in out.items() if text(v["login"])}
+            out[str(c["id"])] = (login, c.get("html_url"), c.get("body"))
+    return {
+        k: {"login": login, "url": url, "body": body if isinstance(body, str) else ""}
+        for k, (login, url, body) in out.items()
+        if text(login)
+    }
 
 
 def jobs_at(pages, head):
@@ -544,9 +563,12 @@ class Round:
             raise PanelError(f"{META}: number is not a number")
         # Whether one review pass covers the diff (triage.py coverage_of): None when
         # triage could not derive it.
-        self.one_pass = self.facts.get("one_pass")
-        if self.one_pass not in (True, False, None):
+        one_pass = self.facts.get("one_pass")
+        if one_pass not in (True, False, None):
             raise PanelError(f"{RULES}: one_pass is not true, false or null")
+        # A split is asked for once, by the first review of a diff beyond one pass:
+        # later rounds hold the author to what that review found, never to a new ask.
+        self.asks_split = one_pass is False and self.number == 1
         # The PR's files are scope.json's, git's list (_scope.py); None when git could
         # not name them, and then the file-scope and backbone-entry checks cannot run.
         # triage.py tiers exactly those paths, or none when its derivation failed.
@@ -566,7 +588,18 @@ class Round:
         self.files = None if files is None else list(files)
         self.backbone = [p for p, t in (self.tiers or {}).items() if t != "TIER3"]
         # What a finding or a Validation line references by id, as the run holds it.
-        self.comments = comments_of(self.meta, read_json(work / INLINE))
+        reviews = [r for _, r in jsonl(work / REVIEWS)]
+        said = comments_of(reviews, self.meta, read_json(work / INLINE))
+        # A comment as a finding cites it (`raised_by`) and the card shows it: its
+        # author and link, never its text, which rides in no block.
+        self.comments = {
+            k: {"login": c["login"], "url": c["url"]} for k, c in said.items()
+        }
+        # What the author said where, by the name a Validation's `where` gives it: the
+        # PR body, or a review or comment by its id; an author's numbers quote one.
+        body = self.meta.get("body")
+        self.said = {k: c["body"] for k, c in said.items()}
+        self.said["PR body"] = body if isinstance(body, str) else ""
         runs = work / CHECK_RUNS
         pages = read_json(runs) if os.path.lexists(runs) else []
         self.jobs = jobs_at(pages, self.trees["head"])
@@ -629,6 +662,43 @@ def out_of_scope(finding, rnd):
     return []
 
 
+def place_problem(where, side, line, rnd):
+    """Why `where` (a path, or the PR text), `side` and `line` are no place the run
+    holds, as a list: a file at that side's tree and a line of it (or null), or the PR
+    text, the head's, with no line. A finding's place and a ruling's `at` are checked
+    by this one rule."""
+    if not isinstance(side, str) or side not in SIDES:
+        return ["side is not head or base"]
+    if line is not None and type(line) is not int:
+        return ["line is not a number or null"]
+    if where in PR_TEXT:
+        bad = ["the PR text has no line"] if line is not None else []
+        return bad + (["the PR text is the head's"] if side != "head" else [])
+    if rnd.site(where, side) is None:
+        return [f"{where} is not a file at the {side}"]
+    if line is not None and not 1 <= line <= rnd.site(where, side):
+        return [f"line {line} is not a line of {where} at the {side}"]
+    return []
+
+
+def raised_problem(raised_by, rnd):
+    """Why a finding's `raised_by` is no list of the comments it restates, as a list:
+    distinct ids of reviews or comments on the PR (comments.txt `id=...`) -- a finding
+    may restate several, and cites each; none (an empty list, or no key) when it
+    restates none."""
+    if raised_by is None:
+        return []
+    if not (isinstance(raised_by, list) and all(map(text, raised_by))):
+        return ["raised_by is not a list of comment ids"]
+    if len(set(raised_by)) != len(raised_by):
+        return ["raised_by names a comment twice"]
+    return [
+        f"raised_by {r!r} is the id of no review or comment on the PR"
+        for r in raised_by
+        if r not in rnd.comments
+    ]
+
+
 def problems(finding, rnd):
     """What is wrong with one finding object, as sentences."""
     keys = keys_problem(finding, (), (*FIELDS, REFUTATION))
@@ -648,24 +718,11 @@ def problems(finding, rnd):
         bad.append(f"sev {sev!r} is not one of {', '.join(SEVERITY)}")
     if finding["class"] not in rnd.rules:
         bad.append(f"class {finding['class']!r} is not a rule derived for this PR")
-    if not isinstance(side, str) or side not in SIDES:
-        bad.append("side is not head or base")
-    elif side == "base" and finding["class"] != BASE_SIDE:
+    if side == "base" and finding["class"] != BASE_SIDE:
         bad.append(f"only a {BASE_SIDE} caller is on the base tip")
-    elif line is not None and type(line) is not int:
-        bad.append("line is not a number or null")
-    elif where in PR_TEXT:
-        bad += ["the PR text has no line"] if line is not None else []
-        bad += ["the PR text is the head's"] if side != "head" else []
-    elif rnd.site(where, side) is None:
-        bad.append(f"{where} is not a file at the {side}")
-    elif line is not None and not 1 <= line <= rnd.site(where, side):
-        bad.append(f"line {line} is not a line of {where} at the {side}")
-    raised_by = finding.get("raised_by")
-    if raised_by is not None and raised_by not in rnd.comments:
-        bad.append(
-            f"raised_by {raised_by!r} is the id of no review or comment on the PR"
-        )
+    else:
+        bad += place_problem(where, side, line, rnd)
+    bad += raised_problem(finding.get("raised_by"), rnd)
     if type(missed) is not bool:
         bad.append("missed is not true or false")
     elif missed and (sev not in IMPORTANT or rnd.number < 2):
@@ -698,17 +755,18 @@ SHA = re.compile(r"[0-9a-f]{7,40}")
 # The parts of a card's `validation`, each with exactly its fields, every one a line but
 # a run's `jobs`: the CI jobs it read, by GitHub's check run id (ci/check_runs.json).
 VALIDATION_PARTS = {
-    "run": ("what", "jobs"),
+    "run": ("jobs",),
     "author": ("sha", "numbers", "where"),
     "none": ("kind", "why"),
 }
 
 
 def validation_problem(v, rnd):
-    """Why a card's `validation` is no Validation line, or ''. It is {"run": {"what",
-    "jobs"}, "author": {"sha", "numbers", "where"}} with one or both -- the CI jobs read
-    at this head, each by its check run id, and the numbers the author reports at the
-    commit they name -- or {"none": {"kind": "N/A" | "NOT RUN", "why"}}: N/A only where
+    """Why a card's `validation` is no Validation line, or ''. It is {"run": {"jobs"},
+    "author": {"sha", "numbers", "where"}} with one or both -- the CI jobs read at this
+    head, each by its check run id (what each showed is its conclusion, the run's fact,
+    never a finder's words), and the numbers the author reports at the commit they
+    name -- or {"none": {"kind": "N/A" | "NOT RUN", "why"}}: N/A only where
     triage requires no runtime evidence, NOT RUN only where it does. Every reference is
     to a fact the run holds: a job at this head that ran (rnd.jobs), a commit git has.
     """
@@ -751,10 +809,29 @@ def validation_problem(v, rnd):
                 f"{kind}, but triage says runtime evidence is "
                 f"{'required' if rnd.required else 'not required'} (validation.txt)"
             )
-    sha = v.get("author", {}).get("sha")
-    if sha is not None and sha != "unstated" and not SHA.fullmatch(sha):
-        return f'author\'s "sha" {sha!r} is no commit name nor "unstated"'
+    if "author" not in v:
+        return ""
+    a = v["author"]
+    if a["sha"] != "unstated" and not SHA.fullmatch(a["sha"]):
+        return f'author\'s "sha" {a["sha"]!r} is no commit name nor "unstated"'
+    said = rnd.said.get(a["where"])
+    if said is None:
+        return (
+            f'author\'s "where" {a["where"]!r} is neither "PR body" nor the id of a '
+            "review or comment on the PR (comments.txt `id=...`)"
+        )
+    if one_spaced(a["numbers"]) not in one_spaced(said):
+        return (
+            f'author\'s "numbers" is not the author\'s words: quote them as {a["where"]} '
+            "says them (any run of spaces or line breaks as one space)"
+        )
     return ""
+
+
+def one_spaced(words):
+    """`words` with every run of whitespace one space: a quote of a body over several
+    lines is one line of the same words."""
+    return " ".join(words.split())
 
 
 # The conclusions of a job that ran to a result: what a run read is evidence of.
@@ -771,24 +848,49 @@ def commit_status(rnd, sha):
     full = resolve_commit(rnd.root, sha)
     if full is None:
         return sha, "a commit the run does not hold"
+    # The base first: its tip need not be merged into the head, and is still the base.
+    if is_ancestor(rnd.root, full, rnd.trees["base"]):
+        return full[:12], "a commit of the base, not of this PR"
     if not is_ancestor(rnd.root, full, rnd.trees["head"]):
         return (
             full[:12],
             "not on the head's history: an earlier revision or another branch",
         )
-    if is_ancestor(rnd.root, full, rnd.trees["base"]):
-        return full[:12], "a commit of the base, not of this PR"
     return full[:12], "a commit of this PR"
 
 
 def validation_facts(v, rnd):
-    """What a checked `validation` cites, apart from its words: its state, the set of
-    jobs it read, the commit the author named as git resolves it. Two finders citing
-    the same facts are one Validation line, whatever words each put beside them."""
-    state = tuple(sorted(v["none"]["kind"] if k == "none" else k for k in v))
-    jobs = tuple(sorted(v.get("run", {}).get("jobs", ())))
-    sha = v.get("author", {}).get("sha")
-    return state, jobs, commit_status(rnd, sha) if sha else None
+    """{fact: its card text} of a checked `validation`, one entry a fact it states. The
+    facts are cited, never retyped: each CI job it read (by id; name linked and
+    conclusion as the run holds it, Round.jobs) and the author's report (the commit as
+    git resolves it and what it is to this PR, the author's own words where they said
+    them: validation_problem holds the quote to its source). Two finders quoting the
+    same words are one fact; a state with no evidence carries the finder's own reason,
+    a judgment, shown as each finder words it."""
+    facts = {}
+    for j in v.get("run", {}).get("jobs", ()):
+        job = rnd.jobs[j]
+        facts[("job", j)] = f"{link(job['name'], job['url'])}: {job['conclusion']}"
+    if "author" in v:
+        a = v["author"]
+        name, what = commit_status(rnd, a["sha"])
+        at = f"at {code(name)} ({what})" if what else "commit not stated"
+        quote = one_spaced(a["numbers"])
+        said = f"author-reported, {at} — {code(quote)}, {said_where(a['where'], rnd)}"
+        facts[("author", name, what, quote, a["where"])] = said
+    if "none" in v:
+        kind, why = v["none"]["kind"], v["none"]["why"]
+        facts[("none", kind, why)] = f"{kind} — {code(why)}"
+    return facts
+
+
+def said_where(where, rnd):
+    """Where the author said their numbers, as the card names it: the PR body, or the
+    review or comment by its author, linked (link)."""
+    if where == "PR body":
+        return "in the PR body"
+    ref = rnd.comments[where]
+    return f"in {link(ref['login'], ref['url'])}'s comment"
 
 
 def link(label, url):
@@ -807,35 +909,57 @@ def link(label, url):
 GITHUB_URL = re.compile(r"https://github\.com/[A-Za-z0-9._~/#?=&%-]+")
 
 
-def validation_line(v, rnd):
-    """The card's Validation line from a checked `validation`, every model text a code
-    span: the run read first -- what it showed, then each job it read as the run holds
-    it (Round.jobs: name linked, conclusion), in id order -- then the author's numbers at
-    the commit they name, as git names it and what it is to this PR, or the state with
-    no evidence."""
-    if "none" in v:
-        return f"{v['none']['kind']} — {code(v['none']['why'])}"
+def fold_quotes(said, order):
+    """Fold, in `said` ({fact: (card text, finder names)}), an author's quote that lies
+    within a longer quote of the same source, at the same commit, into that longer one:
+    a quote is the author's words, so one within another is the same words cut at
+    other edges, one fact, stated by both finders (named in `order`). Quotes that only
+    overlap, or come from other sources, stay apart."""
+    quotes = sorted((f for f in said if f[0] == "author"), key=lambda f: len(f[3]))
+    for f in quotes:
+        hosts = [
+            g
+            for g in quotes
+            if g != f and g in said and g[1:3] + g[4:] == f[1:3] + f[4:]
+            if f[3] in g[3]
+        ]
+        if hosts:
+            shown, names = said[hosts[0]]
+            merged = set(names) | set(said.pop(f)[1])
+            said[hosts[0]] = (shown, [n for n in order if n in merged])
+
+
+def validation_line(finders, rnd):
+    """The card's Validation line from every finder's checked `validation` ([(name,
+    validation)]): each fact any of them states, once (validation_facts), every model
+    text a code span -- the CI jobs read at this head in id order, then the author's
+    reports and the states with no evidence as the finders give them -- and after a
+    fact not every finder states, the names of those that do. One line however the
+    finders differ: a fact no finder states twice, and none that only one states lost.
+    """
+    said = {}
+    for name, v in finders:
+        for fact, shown in validation_facts(v, rnd).items():
+            said.setdefault(fact, (shown, []))[1].append(name)
+    fold_quotes(said, [name for name, _ in finders])
+
+    def by(names):
+        return f" ({', '.join(names)})" if len(names) < len(finders) else ""
+
+    jobs = sorted((f for f in said if f[0] == "job"), key=lambda f: f[1])
     parts = []
-    if "run" in v:
-        read = [rnd.jobs[j] for j in sorted(v["run"]["jobs"])]
-        said = ", ".join(
-            f"{link(j['name'], j['url'])}: {j['conclusion']}" for j in read
-        )
-        parts.append(f"{code(v['run']['what'])} — {said}")
-    if "author" in v:
-        a = v["author"]
-        name, what = commit_status(rnd, a["sha"])
-        at = f"at {code(name)} ({what})" if what else "commit not stated"
-        parts.append(
-            f"author-reported, {at} — {code(a['numbers'])}, {code(a['where'])}"
-        )
+    if jobs:
+        read = ", ".join(said[f][0] + by(said[f][1]) for f in jobs)
+        parts.append(f"CI read at this head — {read}")
+    parts += [s + by(names) for f, (s, names) in said.items() if f[0] != "job"]
     return "; ".join(parts)
 
 
-def entries(steps, key, names, shape, optional=None):
+def entries(steps, key, names, shape, keys_of=None):
     """Problems of one section of steps.json: an object holding exactly `names`, each
     value of `shape` -- a text, or an object of its enum fields, a `why`, the keys
-    `optional(value)` allows, and nothing else."""
+    `keys_of(value)` says it needs and may hold ((required, optional)), and nothing
+    else."""
     section = steps.get(key)
     if not isinstance(section, dict):
         return [f"{key} is not an object"]
@@ -863,10 +987,46 @@ def entries(steps, key, names, shape, optional=None):
         if not text(value.get("why")):
             bad.append(f"{key}[{name!r}] why is not one line")
             continue
-        extra = optional(value) if optional else ()
-        keys = keys_problem(value, ("why", *shape), extra)
+        needs, may = keys_of(value) if keys_of else ((), ())
+        keys = keys_problem(value, ("why", *shape, *needs), may)
         if keys:
             bad.append(f"{key}[{name!r}] {keys}")
+    return bad
+
+
+# What a ruling that looked and found nothing points at: the place it read (`at`), so a
+# CLEAR or a COVERED is a claim about code anyone can open, never about what someone
+# else said (an earlier review, an approval: leads, never evidence; SKILL.md Step 1).
+AT = ("file", "side", "line")
+
+
+def at_problems(steps, rnd):
+    """Each ledger CLEAR's and each backbone COVERED's `at`: {file, side, line}, a place
+    the run holds (place_problem, the rule a finding's place is held to); a COVERED's in
+    the file it rules on."""
+    rulings = [
+        (f"ledger[{r!r}]", v, None)
+        for r, v in (steps.get("ledger") or {}).items()
+        if isinstance(v, dict) and v.get("verdict") == "CLEAR"
+    ] + [
+        (f"core_files[{p!r}]", v, p)
+        for p, v in (steps.get("core_files") or {}).items()
+        if isinstance(v, dict) and v.get("status") == "COVERED"
+    ]
+    bad = []
+    for name, value, path in rulings:
+        at = value.get("at")
+        if not isinstance(at, dict) or keys_problem(at, AT):
+            bad.append(f"{name} at is not {{{', '.join(AT)}}}, the place it read")
+            continue
+        if not isinstance(at["file"], str):
+            bad.append(f"{name} at file is not a path")
+            continue
+        if path is not None and at["file"] != path:
+            bad.append(f"{name} at is not in {path}, the file it rules on")
+            continue
+        where = place_problem(at["file"], at["side"], at["line"], rnd)
+        bad += [f"{name} at: {w}" for w in where]
     return bad
 
 
@@ -875,7 +1035,9 @@ def step_problems(steps, rnd):
     answer, a check, a backbone file or a derived rule without its entry. A backbone
     file's tier is triage.py's alone (rules.json `tiers`); its entry holds what the
     finder found, not the tier again. It holds exactly the sections and entries the
-    skeleton wrote, each entry its own keys: only a FILED verdict names a `finding`."""
+    skeleton wrote, each entry its own keys: only a FILED verdict names a `finding`,
+    and a CLEAR verdict or a COVERED file names the place it read (`at`: at_problems).
+    """
     if not isinstance(steps, dict):
         return [f"{STEPS} is not an object"]
     sections = keys_problem(steps, STEP_SECTIONS)
@@ -883,14 +1045,23 @@ def step_problems(steps, rnd):
     bad += entries(steps, "priors", list(rnd.prior), {"disposition": DISPOSITIONS})
     bad += entries(steps, "answers", ANSWERS, None)
     bad += entries(steps, "diagnostic", CHECKS, None)
-    bad += entries(steps, "core_files", rnd.backbone, {"status": STATUSES})
-    return bad + entries(
+    bad += entries(
+        steps,
+        "core_files",
+        rnd.backbone,
+        {"status": STATUSES},
+        lambda v: (("at",), ()) if v["status"] == "COVERED" else ((), ()),
+    )
+    bad += entries(
         steps,
         "ledger",
         rnd.rules,
         {"verdict": LEDGER},
-        lambda v: ("finding",) if v["verdict"] == "FILED" else (),
+        lambda v: {"FILED": ((), ("finding",)), "CLEAR": (("at",), ())}.get(
+            v["verdict"], ((), ())
+        ),
     )
+    return bad + at_problems(steps, rnd)
 
 
 def read_finder(finder, work, rnd):
@@ -981,13 +1152,13 @@ def folded_lines(finding):
     """Under a finding, each finding folded into it (a duplicate of it, or a repeat of
     an open one) by its id: the readers judged it the same defect, so all it can add is
     another place, named when it differs from this finding's, and what a reader said
-    of its own Action, under its id (notes_lines): a note is about the Action of the
-    finding it was written on, never the one it folds into."""
+    of its own Action, under its id, with that Action (notes_lines): a note is about the
+    Action of the finding it was written on, never the one it folds into."""
     here = anchor_of(finding)
     return "".join(
         f"\n  ↳ also {code(f['id'])}"
         + (f" at {code(anchor_of(f))}" if anchor_of(f) != here else "")
-        + notes_lines(f, indent="    ")
+        + notes_lines(f, indent="    ", action_shown=False)
         for f in finding.get("folded", ())
     )
 
@@ -1007,16 +1178,17 @@ def annotate(finding, folds, comments, notes):
         [r for r in carried if isinstance(r, dict)] if isinstance(carried, list) else []
     )
     for f in (finding, *folds):
-        cited = f.get("raised_by")
-        ref = comments.get(cited) if isinstance(cited, str) else None
-        if ref and ref not in refs:
-            refs.append(ref)
+        for cited in f.get("raised_by") or ():
+            ref = comments.get(cited)
+            if ref and ref not in refs:
+                refs.append(ref)
     out = {k: v for k, v in finding.items() if k != "raised_by"}
     out["folded"] = [
         {
             "id": f.get("id"),
             "file": f.get("file"),
             "line": f.get("line"),
+            "action": f.get("action"),
             "action_notes": notes.get(f.get("id"), []),
         }
         for f in folds
@@ -1026,29 +1198,34 @@ def annotate(finding, folds, comments, notes):
     return out
 
 
-def review_line(posted, still, one_pass):
+def review_line(posted, still, asks_split):
     """(verdict code, the card's Review line) from what is posted and still open from
     an earlier round, the count of both by severity (the Panel line says how many are
-    still open): a verdict the PR's author can act on, every one. Whatever the review
-    itself left undone -- a finder's line union could not take, a check not finished, a
-    finding no majority decided -- stops union or the gate before any card; nothing
-    found on a diff beyond one review pass (`one_pass` False) is no LGTM but a word to
-    split it, the one thing the author can do."""
-    imp = sum(1 for f in posted + still if f.get("sev") in IMPORTANT)
-    nit = sum(1 for f in posted + still if f.get("sev") == "nit")
+    still open), a pre-existing one counted apart -- the card shows it, and it is not
+    this PR's to fix: a verdict the PR's author can act on, every one. Whatever the
+    review itself left undone -- a finder's line union could not take, a check not
+    finished, a finding no majority decided -- stops union or the gate before any card.
+    Nothing found where the review asks for a split (`asks_split`: Round.asks_split)
+    is no LGTM but a word to split, the one thing the author can do."""
+    rows = posted + still
+    imp = sum(1 for f in rows if f.get("sev") in IMPORTANT)
+    nit = sum(1 for f in rows if f.get("sev") == "nit")
+    pre = sum(1 for f in rows if f.get("sev") == "pre-existing")
     count = f"{imp} Important, {nit} Nit"
-    if any(f.get("sev") == "red" for f in posted + still):
-        verdict, line = "block", f"🔴 BLOCK — {count}"
+    apart = f"; {pre} pre-existing, not this PR's" if pre else ""
+    if any(f.get("sev") == "red" for f in rows):
+        verdict, line = "block", f"🔴 BLOCK — {count}{apart}"
     elif imp or nit:
-        verdict, line = "needs_work", f"⚠️ NEEDS WORK — {count}"
-    elif one_pass is False:
+        verdict, line = "needs_work", f"⚠️ NEEDS WORK — {count}{apart}"
+    elif asks_split:
         verdict = "split"
         line = (
-            "✂️ SPLIT — 0 Important, 0 Nit in the part read; the diff is beyond one "
+            f"✂️ SPLIT — {count} in the part read{apart}; the diff is beyond one "
             "review pass, so split it for a whole review"
         )
     else:
-        verdict, line = "lgtm", "✅ LGTM — 0 Important, 0 Nit, nothing to fix"
+        verdict = "lgtm"
+        line = f"✅ LGTM — {count}{apart or ', nothing to fix'}"
     return verdict, f"Review: {line}"
 
 
@@ -1058,15 +1235,9 @@ def coverage(facts):
 
 
 def validation_of(cards, panel, rnd):
-    """The card's Validation line: the first finder's, where every finder cites the
-    same facts; or, where what they cite differs (panel.json `differ` names them), each
-    finder's line, named."""
-    names = panel["differ"]["validation"]
-    if not names:
-        return f"Validation: {validation_line(cards[0]['validation'], rnd)}"
-    by_name = dict(zip(panel["finders"], cards))
-    said = [f"{validation_line(by_name[n]['validation'], rnd)} ({n})" for n in names]
-    return f"Validation: {' | '.join(said)}"
+    """The card's Validation line, of every finder's `validation` (validation_line)."""
+    finders = [(n, c["validation"]) for n, c in zip(panel["finders"], cards)]
+    return f"Validation: {validation_line(finders, rnd)}"
 
 
 def verdict_of(rnd, finders, findings, priors, notes, carry):
@@ -1075,7 +1246,7 @@ def verdict_of(rnd, finders, findings, priors, notes, carry):
     last round's open findings."""
     cards, panel = finders
     still, closed = priors
-    verdict, review = review_line(findings, still, rnd.one_pass)
+    verdict, review = review_line(findings, still, rnd.asks_split)
     return {
         "pr": rnd.meta.get("number"),
         "head": rnd.meta.get("headRefOid"),
@@ -1121,16 +1292,24 @@ def still_line(prior):
     sev = SEVERITY.get(prior.get("sev"), SEVERITY["warn"])
     problem = code(short(str(prior.get("problem")), CARRY_PROBLEM))
     out = f"{sev} {anchor} {problem}{raised(prior)} [{code(str(prior['id']))}]"
-    return out + notes_lines(prior) + folded_lines(prior)
+    return out + notes_lines(prior, action_shown=False) + folded_lines(prior)
 
 
-def notes_lines(finding, indent="  "):
+def notes_lines(finding, indent="  ", action_shown=True):
     """Each reader's word on `finding`'s own Action (annotate), by seat, one level under
     the line that names it (`indent`): its card line, or its id under the finding it
-    folded into."""
-    return "".join(
+    folded into. A note is read beside the Action it is about: where that line does
+    not show the Action (`action_shown` False: a fold's id, a still-open line), the
+    Action is shown first, as the finding or its block holds it, cut to CARRY_PROBLEM.
+    """
+    notes = finding.get("action_notes", ())
+    action = finding.get("action")
+    out = ""
+    if notes and not action_shown and isinstance(action, str):
+        out = f"\n{indent}↳ its action: {code(short(action, CARRY_PROBLEM))}"
+    return out + "".join(
         f"\n{indent}↳ {seat_name} on its action: {code(note)}"
-        for seat_name, note in finding.get("action_notes", ())
+        for seat_name, note in notes
     )
 
 
@@ -1222,22 +1401,19 @@ def seat_dir(work, name):
     return d
 
 
-def differences(dirs, cards, steps_of, rnd):
-    """Where the finders' records of one fact disagree, by finder name: the Validation
-    line (every finder's name, when what they cite differs -- the state, the jobs read,
-    the commit the author named: validation_facts), and each backbone file's Step 4
-    status ({path: {name: status}}, the paths they differ on). Each is a fact of the
-    run, not of one finder: the card shows every finder's when they differ, never the
-    first one's alone; words beside the same facts are no difference."""
+def differences(dirs, steps_of, rnd):
+    """Where the finders' records of one fact disagree, by finder name: each backbone
+    file's Step 4 status ({path: {name: status}}, the paths they differ on). It is a
+    fact of the run, not of one finder: the card shows every finder's when they differ,
+    never the first one's alone. (The Validation line names a finder beside each fact
+    not every finder states: validation_line.)"""
     names = [d.name for d in dirs]
-    facts = {validation_facts(c["validation"], rnd) for c in cards}
-    validation = names if len(facts) > 1 else []
     core = {}
     for path in rnd.backbone:
         said = {n: s["core_files"][path]["status"] for n, s in zip(names, steps_of)}
         if len(set(said.values())) > 1:
             core[path] = said
-    return {"validation": validation, "core_files": core}
+    return {"core_files": core}
 
 
 def collect(work, dirs, rnd):
@@ -1275,7 +1451,7 @@ def collect(work, dirs, rnd):
     panel = {
         "finders": [d.name for d in dirs],
         "filed": filed,
-        "differ": differences(dirs, cards, steps_of, rnd),
+        "differ": differences(dirs, steps_of, rnd),
     }
     return rows, panel, cards
 
@@ -1305,11 +1481,13 @@ def union(work, finders=None):
         f"finder(s), and {len(rnd.prior)} open of the last round"
     )
     if not rows:
-        # Nothing to vote on: no reader is needed (SKILL.md Step 7.7).
-        print(
-            "union: no finding and none open of the last round -- run the gate, no seat"
-        )
+        print(f"union: {NOTHING_TO_VOTE}")
     return 0
+
+
+# A union with no finding and none open of the last round: no reader is needed, and
+# seat takes none (SKILL.md Step 7.7).
+NOTHING_TO_VOTE = "no finding and none open of the last round -- run the gate, no seat"
 
 
 def check(work, name):
@@ -1339,9 +1517,12 @@ def check(work, name):
 
 def check_ballot(work, name):
     """A reader's own self-check before it stops: what the gate would make of the
-    ballot in the seat `name`, through the code the gate runs; writes nothing. 0 when
-    the ballot votes on every finding of the seat's union, each row a vote."""
+    ballot in the seat `name`, through the code the gate runs. 0 when the ballot votes
+    on every finding of the seat's union, each row a vote. A ballot is checked before
+    the gate, so it deletes the gate's outputs first, as seat does: a ballot written
+    after a card never leaves that card to post. It writes nothing."""
     d = seat_dir(work, name)
+    clear(pathlib.Path(work), GATE_OUT)
     ids = {r["id"]: r for _, r in jsonl(d / UNION) if isinstance(r, dict) and "id" in r}
     votes, void = ballot(d / BALLOT, ids)
     if ids and not votes and not void:
@@ -1372,11 +1553,14 @@ def seat(work, name):
     ARTIFACTS naming exactly the facts copied into it. It is made whole beside the
     seats and renamed into place, so a seat cut short is never one the gate counts. A
     seat comes before the gate: it deletes the gate's outputs first, as union deletes
-    every later stage's, so no card decided without this seat is left to post."""
+    every later stage's, so no card decided without this seat is left to post. A
+    union with no finding and none open has nothing to vote on, and takes no seat."""
     work = pathlib.Path(work)
     clear(work, GATE_OUT)
     if not plain_name(name):
         raise PanelError(f"seat name {name!r} is not {NAME.pattern}")
+    if not jsonl(work / UNION):
+        raise PanelError(NOTHING_TO_VOTE)
     d = work / SEATS / name
     if os.path.lexists(d):
         raise PanelError(f"{d} exists: a seat is made once")
@@ -1474,20 +1658,18 @@ def majority(values, quorum):
     return top[0][0] if top and top[0][1] >= quorum else None
 
 
-def severity_of(finding, alive):
-    """The severity most SURVIVED votes gave (a vote without one keeps the finder's);
-    a tie goes to the lower severity. A vote raising it over the finder's counts only
-    with its reason (`sev_why`): a severity no one argued up stays where it was found.
-    """
+def severity_of(finding, alive, quorum):
+    """The severity a majority of the seats gave among the SURVIVED votes (a vote
+    without one keeps the finder's), else None: a severity is decided like the vote,
+    never by a tie-break. A vote raising it over the finder's counts only with its
+    reason (`sev_why`): a severity no one argued up stays where it was found."""
 
     def given(b):
         sev = b.get("sev") or finding["sev"]
         raised = RANK.index(sev) > RANK.index(finding["sev"])
         return finding["sev"] if raised and not b.get("sev_why") else sev
 
-    count = collections.Counter(given(b) for b in alive)
-    best = max(count.values())
-    return min((s for s, n in count.items() if n == best), key=RANK.index)
+    return majority([given(b) for b in alive], quorum)
 
 
 def canonical(fid, dups, up):
@@ -1502,10 +1684,15 @@ def canonical(fid, dups, up):
 
 
 def own_outcome(f, cast, quorum):
-    """(outcome, severity) of one finding from its own votes alone."""
+    """(outcome, severity) of one finding from its own votes alone: a new one posted
+    only when a majority keeps it and a majority gives its severity; an open one of
+    the last round keeps the severity it was carried with (decide)."""
     alive = [b for b in cast if b["vote"] == "SURVIVED"]
-    if len(alive) >= quorum:
-        return "posted", severity_of(f, alive)
+    if len(alive) >= quorum and f.get("prior"):
+        return "posted", f["sev"]
+    sev = severity_of(f, alive, quorum) if len(alive) >= quorum else None
+    if sev:
+        return "posted", sev
     if len(cast) - len(alive) >= quorum:
         return "killed", f["sev"]
     return "undecided", f["sev"]
@@ -1599,9 +1786,10 @@ def panel_notes(panel, rnd, rows, sat, quorum, cut, still):
         line += (
             f" ({code('no PR file list, so no file-scope or backbone-entry check')})"
         )
-    line += (
-        f"; {len(sat)} verifier seat(s) ({', '.join(sat) or 'none'}), {quorum} needed"
-    )
+    if sat:
+        line += f"; {len(sat)} verifier seat(s) ({', '.join(sat)}), {quorum} needed"
+    else:
+        line += "; no verifier seat: nothing to vote on"
     if len(sat) == 1:
         line += " (one reader: no severity was checked by a second)"
     line += f"; {len(new)} found, {said['posted']} posted, {said['killed']} killed"
@@ -1788,7 +1976,8 @@ def vote(work):
         # No majority is the panel's to settle (one more reader), never the author's
         # to read as a verdict: no card until every finding is decided.
         raise PanelError(
-            f"NO MAJORITY on {', '.join(split)} ({len(sat)} seat(s), {quorum} needed): "
+            f"NO MAJORITY on {', '.join(split)}, its vote or its severity "
+            f"({len(sat)} seat(s), {quorum} needed): "
             "seat another reader and run the gate again (panel_tally.json has the votes)"
         )
     candidates = [shown(f) for f, out, _ in rows if out == "posted"]
@@ -1949,16 +2138,52 @@ def facts_of(work):
     return out
 
 
+# Every fact fetch.sh writes into every run, whatever the PR (SKILL.md Step 1, "The
+# run's facts"): what the steps and the agents read. Those it writes only for some PRs
+# -- ci/ (when GitHub lists the head's jobs), pr_issue.json, range_diff.txt -- are not
+# here; facts_of lists whatever there is.
+FETCHED = (
+    META,
+    REVIEWS,
+    INLINE,
+    "comments.txt",
+    "pr.diff",
+    SCOPE,
+    PRIOR,
+    "base_head.txt",
+    "merge_target.txt",
+    "applies.txt",
+    "applies.json",
+    RULES,
+    "rules.txt",
+    "rules_expanded.txt",
+    "symbols.txt",
+    "validation.txt",
+    REQUIREMENT,
+    "how_to_confirm.txt",
+)
+
+
 def write_facts(work):
     """fetch.sh's last act: ARTIFACTS, whole (write_whole), naming facts_of(work); a
     run holding it is a fetch that finished (is_fetched). It marks a fetch finished
-    only when what it fetched is whole: the run's facts read as every step reads them
-    (Round) and every finder's skeleton is there -- never on its caller's word."""
-    Round(work)
+    only when what it fetched is whole -- never on its caller's word: every fact fetch
+    always writes is there (FETCHED), the run's facts read as every step reads them
+    (Round), and every finder's steps.json is the skeleton, byte for byte, as the
+    skeleton step writes it of these facts."""
+    work = pathlib.Path(work)
+    for name in FETCHED:
+        path = work / name
+        if not path.is_file() or path.is_symlink():
+            raise PanelError(f"{name} is missing: the fetch did not finish")
+    body = json_bytes(skeleton(Round(work)))
     for name in FINDERS:
-        steps = pathlib.Path(work) / name / STEPS
-        if not steps.is_file() or steps.is_symlink():
-            raise PanelError(f"{name}/{STEPS} is missing: the fetch did not finish")
+        steps = work / name / STEPS
+        if not steps.is_file() or steps.is_symlink() or read_bytes(steps) != body:
+            raise PanelError(
+                f"{name}/{STEPS} is not the skeleton fetch.sh writes: "
+                "the fetch did not finish"
+            )
     listed = f"artifacts: {' '.join(facts_of(work))}\n"
     write_whole(pathlib.Path(work) / ARTIFACTS, listed.encode("utf-8"))
     return listed

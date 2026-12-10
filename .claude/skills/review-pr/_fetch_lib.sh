@@ -154,7 +154,7 @@ pr_reviews() {  # reads WORK SKILLS_ROOT REPO PR
         reviews(first: 100, after: $endCursor) {
           pageInfo { hasNextPage endCursor }
           nodes { id author { login } commit { oid } submittedAt state body
-                  lastEditedAt editor { login } } } } } }' \
+                  lastEditedAt editor { login } url } } } } }' \
     > "$WORK/reviews_graphql.json"
   python3 "$SKILLS_ROOT/review-pr/_scope.py" reviews "$WORK"
   gh api --paginate "repos/$REPO/pulls/$PR/comments" --jq '.[]' \

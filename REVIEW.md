@@ -9,10 +9,12 @@ names its item).
 ## What failure looks like here
 
 - **Shared engine code** (`atom/model_engine/`, `atom/config.py`, common layers in
-  `atom/model_ops/`, connector bases in `atom/kv_transfer/`): it grows a field or branch
-  that exists for one mode, model or flag. The feature keeps its state in its own module
-  and plugs in through a generic hook. A red flag: the PR adds its new field to unrelated
-  test stand-ins. (K7)
+  `atom/model_ops/`, connector bases in `atom/kv_transfer/`, the speculative decoding
+  drafters in `atom/spec_decode/`): it grows a field or branch that exists for one mode,
+  model or flag, or a `getattr` / `hasattr` default that only a test stand-in needs. The
+  feature keeps its state in its own module and plugs in through a generic hook, and a
+  test stand-in carries the fields the code reads. A red flag: the PR adds its new field
+  to unrelated test stand-ins. (K7)
 - **Model ops and models**: it takes the wrong path. A gate sends some arch, dtype or
   topology to the wrong kernel, or ATOM probes aiter (`hasattr`, `getattr`, `inspect`,
   `try: import`) or copies aiter's dispatch rule instead of calling aiter. (K9)
