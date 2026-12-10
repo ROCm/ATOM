@@ -237,8 +237,13 @@ def _gather_prefix(
         value = tl.where(fp8[:, None], swa, main)
     else:
         value = load_mixed_rows(pool, row, dims, valid, D)
+    # int64 output rows only for `decode_rows`; the tagged form stores as main
+    if TAGGED:
+        out_rows = i
+    else:
+        out_rows = i.to(tl.int64)
     tl.store(
-        out + i.to(tl.int64)[:, None] * D + dims[None, :],
+        out + out_rows[:, None] * D + dims[None, :],
         value,
         i[:, None] < CAPACITY,
     )

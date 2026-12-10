@@ -168,9 +168,10 @@ def _sparse_attn_2buf_triton_kernel(
 # bit of the output). MI355X, 64 heads, 133 + 5 keys, in a CUDA graph: 8 waves
 # take 15.8 / 16.0 / 16.3 / 29.0 us at 25 / 40 / 50 / 65 rows, 4 waves
 # 13.9 / 14.0 / 14.4 / 18.1 us. From `_WIDE_ROWS` rows on, a program takes 64
-# heads (one program a row for the 64-head draft): fewer programs re-read each
-# key tile, which is the faster launch there. The wider head tile changes the
-# accumulation order of the score and value products, not what is summed.
+# heads (one program a row for the 64-head draft) where that tile fits in LDS
+# (`_head_tile`), else it keeps 16: fewer programs re-read each key tile, which
+# is the faster launch there. The wider head tile changes the accumulation
+# order of the score and value products, not what is summed.
 _NARROW = (16, 4)  # (heads a program, waves)
 _WIDE = (64, 4)
 _WIDE_ROWS = 100
@@ -190,8 +191,8 @@ def _head_tile(rows, block_d, block_k, elem_bytes, lds_bytes):
     """(heads a program, waves) for `rows` query rows.
 
     `tl.dot` stages its operands, the program's query block and one key tile,
-    in LDS. Where the 64-head block and a key tile do not fit (64 KiB on
-    gfx942 at D 512), the launch keeps the 16-head tile at any row count."""
+    in LDS. Where the 64-head block and a key tile do not fit, the launch
+    keeps the 16-head tile at any row count."""
     wide_operands = (_WIDE[0] + block_k) * block_d * elem_bytes
     if rows >= _WIDE_ROWS and wide_operands < lds_bytes:
         return _WIDE
