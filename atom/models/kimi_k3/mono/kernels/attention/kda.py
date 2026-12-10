@@ -44,7 +44,7 @@ from aiter.ops.flydsl.kernels import buffer_ops as bo
 from flydsl.expr import const_expr, gpu, range_constexpr
 from flydsl.expr.typing import Int32, Int64, T
 
-from atom.models.kimi_k3.mono.config import TOKEN_GROUP, group_rows, groups
+from atom.models.kimi_k3.mono.config import KERNEL_TP, TOKEN_GROUP, group_rows, groups
 from atom.models.kimi_k3.mono.kda_plan import fb_w8_dword, fb_w8_offset
 from atom.models.kimi_k3.mono.kernels import token_groups
 from atom.models.kimi_k3.mono.sources import SOURCES
@@ -72,7 +72,7 @@ from atom.mono.device.ops import (
 from atom.mono.device.stamps import stamp, stamp_begin, stamp_flush
 from atom.mono.device.sync import Mailbox, publish, sreg
 from atom.mono.plan.arith import pick
-from atom.mono.plan.build_key import key_tuple, symbol_params
+from atom.mono.plan.build_key import key_tuple, parallel_tag, symbol_params
 from atom.mono.plan.execution import BLOCKS, THREADS, WAVES, first_task
 from atom.mono.plan.layout import PAIR_BYTES, pair_layout
 from atom.mono.plan.trace import enter_stage
@@ -441,8 +441,9 @@ def stage_slice(c, task):
 @traced
 def slice_compute(c, task, ld):
     """Columns 128 task ..: every token's sources into LDS ``vals`` (4 columns a
-    thread), the prefix (+ delta) rounded to bf16 and stored back, per-(token,
-    source) partial sum of squares and qk dot -> PART. ``ld``: ``slice_loads``."""
+    thread), the prefix (+ delta) rounded to bf16 and stored back (or to
+    ``args["prefix_out"]`` when given), per-(token, source) partial sum of
+    squares and qk dot -> PART. ``ld``: ``slice_loads``."""
     s, ns, nb, tid, lane = c["S"], c["NS"], c["NB"], c["tid"], c["lane"]
     a = c["args"]
     c0 = task * COLS
@@ -480,8 +481,12 @@ def slice_compute(c, task, ld):
                 restart = c["reset"] != 0
                 pre = [restart.select(dl[j], pre[j]) for j in range(4)]
             if live & is_pre:
+                # ``prefix_out`` (K2's MLA prep seam, ``stages.mla_prep``): the
+                # next layer's prefix into its own buffer, this one's kept
                 bo.buffer_store(
-                    bf4_words(pre), rsrc(a["prefix"]), (t * HIDDEN + col) // 2
+                    bf4_words(pre),
+                    rsrc(a.get("prefix_out", a["prefix"])),
+                    (t * HIDDEN + col) // 2,
                 )
         # the block-write layer's attention seam: the updated prefix is block
         # write_idx. The compile-time gate stays outside the traced condition:
@@ -1739,7 +1744,9 @@ def build(key: KdaPreBuild):
         tls: fx.Array[fx.Int64, TL_POINTS, 16]
 
     keyed = key_tuple(key, _SOURCES)
-    name = kernel_symbol("k3_mono_kda_pre", **symbol_params(key))
+    name = kernel_symbol(
+        "k3_mono_kda_pre", **symbol_params(key), **parallel_tag(KERNEL_TP)
+    )
 
     @flyc.kernel(name=name, known_block_size=[THREADS, 1, 1])
     def kda_pre(

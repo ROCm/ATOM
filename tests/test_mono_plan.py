@@ -211,3 +211,17 @@ def test_gemv_indexes_through_w8_lane_dwords():
     # what the test above checks is what gemv's FP8 loads call
     gemv = pytest.importorskip("atom.mono.device.gemv", exc_type=ImportError)
     assert gemv.w8_lane_dwords is preshuffle.w8_lane_dwords
+
+
+@pytest.mark.parametrize(
+    "ranks, tag",
+    [
+        ((1,), {}),
+        ((8,), {"tp": 8}),
+        ((1, 8), {"dep": 8}),
+        ((8, 8), {"tep": 8}),
+        ((1, 1, 8), {"dtp": 8}),
+    ],
+)
+def test_parallel_tag_names_every_deployment_apart(ranks, tag):
+    assert build_key.parallel_tag(*ranks) == tag

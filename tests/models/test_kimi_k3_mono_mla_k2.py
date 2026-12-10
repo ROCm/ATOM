@@ -179,7 +179,8 @@ def _ffn_only_runner(runner_module, calls, core):
     runner.inner = SimpleNamespace(layers={3: _k2_layer(calls, core)})
     runner._k1 = runner._fallback = lambda *a, **k: pytest.fail("not this layer's path")
 
-    def k2(launchers, step, plan, core_in, prefix, blocks):
+    def k2(launchers, step, plan, core_in, prefix, blocks, post=None):
+        assert post is None, "no MLA post fold on this layer"
         calls["k2"] = (launchers, plan, core_in, prefix, blocks)
         return "k2 out"
 
