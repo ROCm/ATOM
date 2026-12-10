@@ -810,12 +810,12 @@ def test_glm_refresh_indexer_quantizes_q_where_the_attention_does():
 
         assert runner._refresh_quantizes_q(layer())
         for off in (
-            dict(indexer=False),
-            dict(skip_topk=True),
-            dict(quantized_q=False),
-            dict(quant_dtype=torch.bfloat16),
-            dict(transpose_scale=False),
-            dict(e8m0=True),
+            {"indexer": False},
+            {"skip_topk": True},
+            {"quantized_q": False},
+            {"quant_dtype": torch.bfloat16},
+            {"transpose_scale": False},
+            {"e8m0": True},
         ):
             assert not runner._refresh_quantizes_q(layer(**off)), off
         mp.setattr(runner, "use_triton_gemm", lambda: True)

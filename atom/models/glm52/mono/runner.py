@@ -906,9 +906,7 @@ class Glm52MonoRunner:
         if indexer is None or attn.skip_topk:
             return
         if quantize_q:
-            normalized, qr, qr_scale, projected_k_weights = _refresh_q_fp8(
-                layer, state
-            )
+            normalized, qr, qr_scale, projected_k_weights = _refresh_q_fp8(layer, state)
         else:
             from atom.model_ops.layernorm import rmsnorm2d_fwd_
 
