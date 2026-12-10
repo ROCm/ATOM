@@ -365,17 +365,24 @@ impl CacheAwarePolicy {
         let tiers = self.kv_tiers.get()?;
         let weights = &self.config.tier_weights;
         let hits = tiers.tiered_hits(tokens, workers, weights).await;
-        let score = |idx: usize| {
-            let hit = hits[idx]?;
-            Some((idx, hit, effective_cached(&hit, weights)))
-        };
-        let (idx, hit, score) = healthy_indices
+        let scored: Vec<(usize, f64)> = healthy_indices
             .iter()
-            .filter_map(|&idx| score(idx))
-            .max_by(|&(a, _, x), &(b, _, y)| {
-                let lower_load = || workers[b].load().cmp(&workers[a].load());
-                x.total_cmp(&y).then_with(lower_load)
-            })?;
+            .filter_map(|&idx| Some((idx, effective_cached(&hits[idx]?, weights))))
+            .collect();
+        let score = scored
+            .iter()
+            .map(|&(_, score)| score)
+            .max_by(f64::total_cmp)?;
+        // The workers that would have the most of the prompt cached share its requests by
+        // load, and at equal load at random: the ranks of one share group score alike at a
+        // share weight of 1, and a maximum over the workers hands every tie to the last.
+        let best: Vec<usize> = scored
+            .iter()
+            .filter(|&&(_, cached)| cached.total_cmp(&score).is_eq())
+            .map(|&(idx, _)| idx)
+            .collect();
+        let idx = least_loaded(workers, &best)?;
+        let hit = hits[idx]?;
         let match_rate = score / tokens.len() as f64;
         // Below it, the tree, which learns every placement, may know where the prompt went.
         if match_rate <= f64::from(self.config.cache_threshold) {
@@ -1006,6 +1013,44 @@ mod tests {
             decide(&held(), &workers, &info).await,
             (2, "imbalanced", None)
         );
+    }
+
+    #[tokio::test]
+    async fn kv_candidates_equal_in_match_and_load_share_the_requests() {
+        let urls = ["http://w1:8000", "http://w2:8000", "http://w3:8000"];
+        let workers: Vec<Arc<dyn Worker>> = urls
+            .into_iter()
+            .map(|url| Arc::new(BasicWorkerBuilder::new(url).build()) as Arc<dyn Worker>)
+            .collect();
+        let policy = CacheAwarePolicy::with_config(CacheAwareConfig {
+            cache_threshold: 0.5,
+            eviction_interval_secs: 0,
+            ..Default::default()
+        });
+        policy.init_workers(&workers);
+        // As the ranks of one share group at a share weight of 1: each would have as much
+        // of the prompt cached, whichever of them holds it.
+        policy.set_kv_tiers(index(Hits(urls.map(|url| (url, 80)).to_vec())));
+        let tokens: Vec<u32> = (0..100).collect();
+        let info = SelectWorkerInfo {
+            request_text: Some("hello world"),
+            tokens: Some(&tokens),
+            ..Default::default()
+        };
+        let mut placed = [0usize; 3];
+        for _ in 0..300 {
+            let (idx, branch, match_ratio) = decide(&policy, &workers, &info).await;
+            assert_eq!((branch, match_ratio), ("kv_affinity", Some(0.8)));
+            placed[idx] += 1;
+        }
+        // 300 draws among three leave one out with a chance of 3 * (2/3)^300.
+        assert!(placed.iter().all(|&count| count > 0), "{placed:?}");
+        // The lower load still decides before the draw.
+        workers[0].increment_load();
+        workers[2].increment_load();
+        for _ in 0..20 {
+            assert_eq!(decide(&policy, &workers, &info).await.0, 1);
+        }
     }
 
     const URLS: [&str; 2] = ["http://w1:8000", "http://w2:8000"];

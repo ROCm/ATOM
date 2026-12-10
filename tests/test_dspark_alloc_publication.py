@@ -200,6 +200,8 @@ def test_a_draft_window_ring_table_reaches_the_fused_kernel(m):
     runner, p, _, _ = _setup(m)
     ring = torch.full((MAX_BS, 4), 7, dtype=torch.int32)
     runner.forward_vars["draft_block_tables"] = ring
+    # What `_bind_kv_writers` binds for a `DraftWindowStateBuilder`.
+    p._block_tables = p._window_state_block_tables
     seen = []
     p.model.build_block_metadata = lambda md, tables, *a, **kw: seen.append(tables)
     md = SimpleNamespace()

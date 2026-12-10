@@ -39,6 +39,8 @@ BUILD = {
 }
 DECODE = {
     "_forward_decode",
+    "decode",
+    "decode_latent",
     "_sparse_dcp_decode_work_buffers",
     "_rebuild_sparse_dcp_persistent_metadata",
 }
