@@ -142,7 +142,7 @@ How to read these tables:
   on the image above with aiter `2037a77`. They have **not** been re-measured on the final commit.
   Qwen3-30B-A3B runs: 2026-11-29 and 11-30. Qwen3-8B runs: 2026-11-27 to 11-29.
 - The one run on the final code is the 20-step 8B BF16 check in the Qwen3-8B section below (2026-12-08).
-  The server, software versions and source revision of every run are in [Measured environment](#measured-environment).
+  The server and software versions of every run are in [Measured environment](#measured-environment).
 
 ### Qwen3-30B-A3B, 100 steps
 
@@ -187,8 +187,8 @@ throughput ratio is only indicative.
 | FP8 | 8x16 | same day | 1.98e-2 | 366.2 / 405.4 | 54.74 / 48.37 |
 | FP8 | 8x32 | same day | 1.95e-2 | 655.6 / 732.3 | 66.79 / 57.36 |
 
-- Verified on the final code (2026-12-08, `repro_consistency.sh --model 8b --precision bf16 --shape p1g8 --steps 20`,
-  the runtime code of `d92cfc935`, both arms through `run_dapo.sh`): the consistent arm has all five mismatch
+- Verified on 2026-12-08 (`repro_consistency.sh --model 8b --precision bf16 --shape p1g8 --steps 20`,
+  the branch as it stood that day, both arms through `run_dapo.sh`): the consistent arm has all five mismatch
   metrics exactly 0 on all 20 steps; the baseline is non-zero on all 20 (`abs_diff` mean 1.67e-2). Timing excludes the
   first step, which took 233 s in the consistent arm (CUDA graph capture) against 54 s in the baseline. Over the other 19 steps:
   rollout 71.5 vs 74.8 tok/GPU/s (baseline / consistent, +4.6%), step 17.2 vs 16.0 s (-7%). This is one 20-step
@@ -241,13 +241,15 @@ All runs used one server and one container image.
 | AITER | `2037a77` (`amd-aiter` 0.1.30.dev252) |
 
 The versions are those inside the image, read with `importlib.metadata` and `torch.version.hip`.
+AtomRL and Lumen are one tree here (`atomrl/lumen`). This branch is rebased as review
+comments land, which rewrites its commits, so a hash written here would not survive
+the merge. The runs are identified by the date they ran and by what the branch
+contained then.
 
-Source revision. AtomRL and Lumen are one tree here (`atomrl/lumen`), so one commit covers both.
-
-| Runs | Revision |
+| Runs | Code that ran |
 |---|---|
-| 20-step Qwen3-8B BF16 check, 2026-12-08 | runtime code of `d92cfc935` (`port the Qwen3-30B-A3B optimizations from Lumen dev/moe`). It was `4a778ebe4` before the branch was rebased; the commit time and content are the same. |
-| 100-step Qwen3-8B and Qwen3-30B-A3B runs, 2026-11-27 to 11-30 | An earlier revision of this branch, before it was squashed. The commit was not recorded and those revisions are not kept, so it cannot be named. |
+| 20-step Qwen3-8B BF16 check, 2026-12-08 | This branch as it stood on 2026-12-08: the Qwen3-8B and Qwen3-30B-A3B consistency work plus the review fixes made up to that day. The AITER import pinning, the fused cross-entropy log-prob path and the 30B release-image launch changes came after that run. |
+| 100-step Qwen3-8B and Qwen3-30B-A3B runs, 2026-11-27 to 11-30 | An earlier revision of this branch, from before it was squashed. That revision was not recorded. |
 
 ## Limits
 
