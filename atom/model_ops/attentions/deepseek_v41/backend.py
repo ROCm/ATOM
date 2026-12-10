@@ -931,11 +931,9 @@ class DeepseekV41MetadataBuilder(CommonAttentionBuilder):
         # A serving prefill, an idle rank's included; not a warmup's, which
         # computes every row.
         if self._decoder_replays and is_prefill and cache is self.cache:
-            num_prefills = (
-                batch.total_seqs_num_prefill
-                if getattr(batch, "is_mixed", False)
-                else len(spans)
-            )
+            # A native scheduled batch supplies the prefill/decode boundary.
+            # Plugin prefills and synthetic capture batches contain only prefills.
+            num_prefills = getattr(batch, "total_seqs_num_prefill", len(spans))
             step.decoder = self._publish_decoder(
                 step, rows, cache, running_bs, num_prefills=num_prefills
             )
