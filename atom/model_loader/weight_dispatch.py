@@ -22,6 +22,8 @@ picks the mapping used for every tensor after it.
 
 import logging
 from collections.abc import Callable, Mapping, Sequence
+from functools import lru_cache
+from os.path import commonprefix
 from typing import Any
 
 import torch
@@ -82,7 +84,15 @@ class WeightDispatcher:
         self.default_weight_loader = default_weight_loader
         self.packed_modules_mapping = packed_modules_mapping
         self.expert_index = expert_index
-        self.expert_weight_prefixes = expert_weight_prefixes
+        # Expert keys repeat across layers. Only text from the first common
+        # prefix onward can contain a mapping, even for substring-based aliases.
+        self._expert_anchor = commonprefix(expert_weight_prefixes)
+
+        @lru_cache(maxsize=4096)
+        def match_expert(suffix: str) -> str | None:
+            return next((key for key in expert_weight_prefixes if key in suffix), None)
+
+        self._match_expert = match_expert
         self.has_expert_mapping = has_expert_mapping
         self.detect_fused_expert_fn = detect_fused_expert_fn
         self.get_fused_expert_mapping_fn = get_fused_expert_mapping_fn
@@ -225,38 +235,38 @@ class WeightDispatcher:
         substituted in place, and the merged/generic fallbacks below work on
         the substituted name.
         """
-        for wm_name in self.expert_weight_prefixes:
-            if wm_name not in name:
-                continue
-            pm_name, expert_id, shard_id = self.expert_index[wm_name]
-            name = name.replace(wm_name, pm_name)
-            if name.endswith((".bias", "_bias")) and name not in self.params_dict:
-                return True, name
-            if "mtp" in name and not self.spec_decode:
-                return True, name
-            param = self.params_dict.get(name)
-            if param is None:
-                # Parameter absent from model (e.g. weight scales for an
-                # unquantized drafter MTP block); skip silently.
-                return True, name
-            batching_excluded = (
-                self.batching_excluded is not None and self.batching_excluded(param)
-            )
-            if (
-                self.batching_enabled
-                and not batching_excluded
-                and self.staging_pool.is_batchable(param, name)
-            ):
-                self.submit(
-                    self.staging_pool.stage, param, name, shard_id, expert_id, tensor
-                )
-            else:
-                self.submit(
-                    param.weight_loader, param, tensor, name, shard_id, expert_id
-                )
-            self._record(name)
+        start = name.find(self._expert_anchor)
+        if start < 0:
+            return False, name
+        wm_name = self._match_expert(name[start:])
+        if wm_name is None:
+            return False, name
+        pm_name, expert_id, shard_id = self.expert_index[wm_name]
+        name = name.replace(wm_name, pm_name)
+        if name.endswith((".bias", "_bias")) and name not in self.params_dict:
             return True, name
-        return False, name
+        if "mtp" in name and not self.spec_decode:
+            return True, name
+        param = self.params_dict.get(name)
+        if param is None:
+            # Parameter absent from model (e.g. weight scales for an
+            # unquantized drafter MTP block); skip silently.
+            return True, name
+        batching_excluded = (
+            self.batching_excluded is not None and self.batching_excluded(param)
+        )
+        if (
+            self.batching_enabled
+            and not batching_excluded
+            and self.staging_pool.is_batchable(param, name)
+        ):
+            self.submit(
+                self.staging_pool.stage, param, name, shard_id, expert_id, tensor
+            )
+        else:
+            self.submit(param.weight_loader, param, tensor, name, shard_id, expert_id)
+        self._record(name)
+        return True, name
 
     def _dispatch_merged_or_generic(
         self, orig_ckpt_name: str, name: str, tensor: torch.Tensor
