@@ -216,6 +216,14 @@ class _AtomMetricsCollector:
                 dp_router.get("explicit_total", 0),
             ),
             (
+                "atom:dp_route_explicit_overridden",
+                (
+                    "Number of requests whose explicit data-parallel rank was "
+                    "past ATOM_DP_HINT_LOAD_SLACK and was placed by load instead."
+                ),
+                dp_router.get("explicit_overridden_total", 0),
+            ),
+            (
                 "atom:dp_route_load_balanced",
                 (
                     "Number of sessionless requests placed by round_robin, "

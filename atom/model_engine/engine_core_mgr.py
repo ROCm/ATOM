@@ -333,6 +333,8 @@ class CoreManager:
     _session_migrate_margin = None
     # P/D decode only (`dp_balance.for_engine`).
     _dp_balance = None
+    # Explicit ranks always bind unless ATOM_DP_HINT_LOAD_SLACK sets a slack.
+    _dp_hint_load_slack = None
     _bp_offline_batch = False
     _bp_dispatch_paused = False
     _input_send_lock = Lock()
@@ -437,6 +439,10 @@ class CoreManager:
         # is built after env/args are finalized), not a runtime-tunable knob.
         self._dp_lb_req_equiv = envs.ATOM_DP_LB_REQ_EQUIV
         self._dp_session_affinity_enabled = envs.ATOM_DP_SESSION_AFFINITY
+        # In-flight requests an explicit rank may carry above the least loaded
+        # rank and still bind; None: explicit ranks always bind
+        # (`_bounded_hint_locked`).
+        self._dp_hint_load_slack = envs.ATOM_DP_HINT_LOAD_SLACK
         # Session id -> rank whose local prefix cache owns the session. On an
         # engine that prefills locally owners never change: moving a turn to a
         # light rank would recompute the accumulated conversation prefix. On a
@@ -461,6 +467,8 @@ class CoreManager:
             "affinity_moved_total": 0,
             "affinity_parent_ignored_total": 0,
             "explicit_total": 0,
+            # ATOM_DP_HINT_LOAD_SLACK: explicit ranks past the slack, placed here.
+            "explicit_overridden_total": 0,
             "load_balanced_total": 0,
         }
         # Prefix routing, `prefix_spread` (`dp_routing/prefix_spread.py`: keeps
@@ -1885,10 +1893,34 @@ class CoreManager:
     def _record_ignored_parent(self) -> None:
         self._dp_route_counters["affinity_parent_ignored_total"] += 1
 
+    def _bounded_hint_locked(self, hint: int | None) -> int | None:
+        """``hint``, or None when ATOM_DP_HINT_LOAD_SLACK overrides it.
+
+        Under DP attention the ranks step in lockstep, so the busiest rank sets
+        every rank's step. A DP-aware router picks a P/D decode's rank when it
+        plans the pair, before the prefill, from its own in-flight counts; the
+        decode sees the request after the prefill, with exact counts. With the
+        slack set, the router's pick binds only while its rank has at most that
+        many more in-flight requests than the least loaded rank; past it the
+        request is placed by the engine's own policy, as one without a hint.
+        Caller holds ``_lb_lock``.
+        """
+        slack = self._dp_hint_load_slack
+        if hint is None or slack is None:
+            return hint
+        reqs = self._rank_reqs
+        if reqs[hint] <= min(reqs[: self._routable_engine_count]) + slack:
+            return hint
+        self._dp_route_counters["explicit_overridden_total"] = (
+            self._dp_route_counters.get("explicit_overridden_total", 0) + 1
+        )
+        return None
+
     def _select_dp_rank_for_seq_locked(
         self, seq: Sequence, explicit_rank: int | None
     ) -> Route:
         """Place a request and return its accounting from the selected policy."""
+        explicit_rank = self._bounded_hint_locked(explicit_rank)
         route = self._get_dp_policy().select(seq, explicit_rank)
         if PREFIX_MOVED_TOKENS in self._dp_route_counters:
             self._dp_route_counters[PREFIX_MOVED_TOKENS] += route.moved_tokens

@@ -438,6 +438,16 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "ATOM_DP_SESSION_AFFINITY": lambda: (
         os.getenv("ATOM_DP_SESSION_AFFINITY", "0").lower() in {"1", "true", "yes", "on"}
     ),
+    # A request's explicit `data_parallel_rank` (a DP-aware router's pick) on a
+    # DP engine: unset, it binds; N >= 0, it binds only while that rank has at
+    # most N more in-flight requests than the least loaded rank, else the
+    # engine places the request by its own policy
+    # (`CoreManager._bounded_hint_locked`). For a P/D decode behind
+    # `atomesh --dp-aware`, which picks the rank before the prefill; the decode
+    # sees the request after it, with exact per-rank counts.
+    "ATOM_DP_HINT_LOAD_SLACK": lambda: _optional_int_env(
+        "ATOM_DP_HINT_LOAD_SLACK", min_value=0
+    ),
     # DP engine loop: a rank votes "unfinished" only when a scheduling pass
     # could produce a batch (`Scheduler.has_forward_work`). Finished requests
     # awaiting their KV send (`deferred_free_blocks`), tier loads and lookups

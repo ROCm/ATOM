@@ -2645,3 +2645,52 @@ def test_without_a_shared_pool_a_crowded_session_stays():
     )
     assert _route(mgr, [_FakeSeq("s-1", dp_session_id="s")]) == [owner]
     assert mgr._dp_route_counters["affinity_spill_total"] == 0
+
+
+# ── ATOM_DP_HINT_LOAD_SLACK: a DP-aware router's rank, bounded by load ──────
+
+
+def test_an_explicit_rank_binds_without_a_hint_slack():
+    mgr = _make_mgr(4, strategy="least_requests")
+    mgr._rank_reqs = [5, 0, 0, 0]
+    assert _route(mgr, [_FakeSeq(1, data_parallel_rank=0)]) == [0]
+    assert mgr._dp_route_counters["explicit_total"] == 1
+    assert mgr._dp_route_counters.get("explicit_overridden_total", 0) == 0
+
+
+@pytest.mark.parametrize("slack, expected", [(0, 1), (1, 1), (2, 0)])
+def test_an_explicit_rank_binds_only_within_the_hint_slack(slack, expected):
+    # The hinted rank 0 runs two more requests than the least loaded rank 1.
+    mgr = _make_mgr(4, strategy="least_requests")
+    mgr._dp_hint_load_slack = slack
+    mgr._rank_reqs = [2, 0, 1, 1]
+    assert _route(mgr, [_FakeSeq(1, data_parallel_rank=0)]) == [expected]
+    overridden = expected != 0
+    counters = mgr._dp_route_counters
+    assert counters.get("explicit_overridden_total", 0) == int(overridden)
+    assert counters["explicit_total"] == int(not overridden)
+    assert counters["load_balanced_total"] == int(overridden)
+    # The request is charged where it runs.
+    assert mgr._rank_reqs[expected] == [2, 0, 1, 1][expected] + 1
+
+
+def test_a_zero_hint_slack_keeps_a_rank_tied_with_the_least_loaded():
+    mgr = _make_mgr(4, strategy="least_requests")
+    mgr._dp_hint_load_slack = 0
+    mgr._rank_reqs = [1, 1, 1, 1]
+    assert _route(mgr, [_FakeSeq(1, data_parallel_rank=2)]) == [2]
+    # Each later hint to rank 2 now finds it one above the rest and spreads.
+    seqs = [_FakeSeq(i, data_parallel_rank=2) for i in range(2, 5)]
+    assert sorted(_route(mgr, seqs)) == [0, 1, 3]
+    assert mgr._rank_reqs == [2, 2, 2, 2]
+
+
+def test_an_overridden_hint_is_placed_by_the_session_policy():
+    # With session affinity on, a request whose hint is past the slack is placed as
+    # a hintless one: a new session goes to the lightest rank and owns it.
+    mgr = _make_mgr(3, session_affinity=True)
+    mgr._dp_hint_load_slack = 1
+    mgr._rank_reqs = [4, 3, 0]
+    seq = _FakeSeq("s-0", data_parallel_rank=0, dp_session_id="s")
+    assert _route(mgr, [seq]) == [2]
+    assert mgr._dp_session_owners["s"] == 2

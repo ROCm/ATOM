@@ -231,6 +231,7 @@ Summed across DP ranks by `LLMEngine.get_metrics_statistics()`.
 | `atom:dp_prefix_index_evicted_tokens` | Counter, tokens | `prefix_spread` and `share_cache` (one shared index). Prompt tokens of history shed by the budget, by `kind` (`tail_trim` or `leaf_evict`). Divide by the hash block size for blocks. |
 | `atom:dp_prefix_index_tokens` | Gauge, tokens | `prefix_spread` and `share_cache` (one shared index). Tokens currently indexed (unique intervals). The budget is `PrefixSpreadRouter.CAP` tokens; eviction only runs when this exceeds it. |
 | `atom:dp_requests_routed` | Counter, requests | Cumulative requests per rank. Label: `rank`. |
+| `atom:dp_route_explicit_overridden` | Counter | Requests whose explicit rank (`atomesh --dp-aware`) had more than `ATOM_DP_HINT_LOAD_SLACK` in-flight requests above the least loaded rank, so the engine placed them by its own policy (they count in `atom:dp_route_load_balanced` or the session counters, not in `atom:dp_route_explicit`). Always 0 with the slack unset. |
 | `atom:dp_inflight_requests` | Gauge, requests | In-flight requests charged to each rank. Label: `rank`. |
 | `atom:dp_queued_prefill_tokens` | Gauge, tokens | Estimated uncached prefill-token debt per rank; sticky follow-up turns charge only positive prompt growth. Label: `rank`. |
 | `atom:dp_sessions` | Gauge, sessions | Sticky sessions owned by each rank. Label: `rank`. |
