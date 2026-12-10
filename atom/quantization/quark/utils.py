@@ -115,6 +115,7 @@ _E8M0_DTYPE = getattr(torch, "float8_e8m0fnu", None)
 _NVFP4_BLOCK_SIZE = 16
 # Two E2M1 values share one uint8, so a 16-value block is 8 packed bytes wide.
 _NVFP4_PACKED_GROUP = _NVFP4_BLOCK_SIZE // 2
+_MXFP4_PACKED_GROUP = 16  # 32 E2M1 values per E8M0 scale.
 _FP4_E2M1_LUT = torch.tensor(
     [
         0.0,
@@ -622,13 +623,18 @@ def dequant_weight_online(
         if (
             packed.is_cuda
             and packed.ndim == 2
-            and packed.shape[1] % 16 == 0
+            and packed.shape[1] % _MXFP4_PACKED_GROUP == 0
             and scales.device == packed.device
-            and scales.shape == (packed.shape[0], packed.shape[1] // 16)
+            and scales.shape
+            == (packed.shape[0], packed.shape[1] // _MXFP4_PACKED_GROUP)
             and dtype in (torch.bfloat16, torch.float16, torch.float32)
         ):
             return _dequantize_fp4_gpu(
-                packed.view(torch.uint8), scales.view(torch.uint8), None, 16, dtype
+                packed.view(torch.uint8),
+                scales.view(torch.uint8),
+                None,
+                _MXFP4_PACKED_GROUP,
+                dtype,
             )
         return dequant_fp4_e2m1(packed, scales, out_dtype=dtype)
 
