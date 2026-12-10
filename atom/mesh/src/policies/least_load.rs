@@ -14,9 +14,11 @@
 //!   step together, so the rank with the most rows sets every rank's decode step.
 //!
 //! The PD routers charge both on the decode load guard they build right after
-//! placement, under every decode policy, so a request still in prefill or waiting on
-//! its KV transfer already counts. Generated tokens are not counted: ATOM reports
-//! `usage` only on a stream's last frame. The policy itself holds no state.
+//! placement, whatever the decode policy, for every request the router tokenized;
+//! this policy uses tokens, so under it that is each request the router can tokenize.
+//! A request still in prefill or waiting on its KV transfer counts. Generated tokens
+//! are not counted: ATOM reports `usage` only on a stream's last frame. The policy
+//! itself holds no state.
 
 use std::sync::Arc;
 
