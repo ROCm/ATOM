@@ -225,16 +225,22 @@ values listed SGLang's default delay -> `--min-free-slots-delay 1`):
 | 4096-token prompts, 2048 output tokens, 16 concurrent, `--max-running-requests 16` | 2.7 -> 1.3 s | 15.2 -> 3.4 s | 1415 -> 1336 (within the spread between sessions) | 15 -> 16 |
 | Same prompts, 64 concurrent, `--max-running-requests 64` | 6.2 -> 4.6 s | 47.1 -> 13.9 s | 2241 -> 2280 | 62 -> 64 |
 
-With short outputs the delay packs about 3.3 new requests into each prefill step instead of 1.4, and fewer prefill
-steps interrupt decoding, so throughput is about 10% higher. With long outputs and requests of equal length it costs
-TTFT instead: the last requests of a full wave wait until running ones finish, and at 64 concurrent the batch stops at
-62 running. The 64-concurrent row used a local draft-attention tile fix on MI308X. For the batch limits on stock
+On the short-output GSM8K workload, the default delay admitted about 3.3 new requests per prefill step versus 1.4
+with the delay disabled. Throughput rose from 680 to 754 output tokens/s, while mean TTFT rose from 202 to 333 ms.
+With equal-length long outputs the last requests of a full wave also waited for running requests to finish. At 64
+concurrent requests the default delay admitted at most 62 and raised p99 TTFT from 13.9 to 47.1 s. The 64-concurrent row used a local draft-attention tile fix on MI308X. For the batch limits on stock
 [#4104](https://github.com/ROCm/ATOM/pull/4104), see [DSpark speculative decoding](#dspark-speculative-decoding).
 DSpark acceptance is the same with and without the delay (GSM8K, 16 concurrent: 49.28% and 49.34%).
 
-One SGLang limit applies either way: when the prefill step that fills the last free slots also finishes a chunked
-prompt, SGLang counts that prompt's slot twice and admits one request fewer, and the last queued request then waits
-until a running request finishes.
+With either delay setting, a resumed chunk can leave one request waiting when the request pool is nearly full.
+The chunk already owns a pool slot, and SGLang adds it to the prefill step's runnable list. When free pool slots
+limit admission, the scheduler compares the length of that list, including the resumed chunk, with the remaining
+free slots before admitting the next queued request. See the [chunked-request append][sgl-chunk-append],
+[slot budget][sgl-slot-budget] and [admission check][sgl-admission] in the tested SGLang revision.
+
+[sgl-chunk-append]: https://github.com/sgl-project/sglang/blob/baa9befa381511cd4d56f83980951e5a45fffc6d/python/sglang/srt/managers/schedule_policy.py#L1155-L1157
+[sgl-slot-budget]: https://github.com/sgl-project/sglang/blob/baa9befa381511cd4d56f83980951e5a45fffc6d/python/sglang/srt/managers/scheduler.py#L3913-L3920
+[sgl-admission]: https://github.com/sgl-project/sglang/blob/baa9befa381511cd4d56f83980951e5a45fffc6d/python/sglang/srt/managers/scheduler.py#L4094-L4104
 
 ## Environment variables
 
