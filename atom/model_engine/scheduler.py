@@ -2099,7 +2099,8 @@ class Scheduler:
         # runs (warm-up storms, idle engine). Bounds the largest prefill step,
         # and with it the activation peak the caching allocator keeps, without
         # touching what `max_num_batched_tokens` sizes elsewhere (the profiling
-        # forward, the delayer's fill target, chunk geometry). 0 = off.
+        # forward, chunk geometry). The delayer's fill follows the cap: it is
+        # measured against this tick's `PrefillLimits.tokens`. 0 = off.
         self._idle_prefill_cap = (
             min(idle_cap, self.max_num_batched_tokens) if idle_cap > 0 else 0
         )
