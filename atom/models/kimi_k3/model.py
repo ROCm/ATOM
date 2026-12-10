@@ -383,6 +383,10 @@ class MergedBF16Linears(nn.Module):
     its children's, so a sibling registered last sees their settled layouts.
     If any of them is not a plain BF16 GEMM by then, `merged_weight` stays None
     and the owner runs them apart.
+    Limitation: `merged_weight` is a plain tensor with no
+    `release_weight_memory`/`resume_weight_memory`, so a level-2 rollout sleep
+    keeps it on the GPU. In-place weight reload is refused for Kimi (MLA), so
+    it never goes stale.
     """
 
     def __init__(self, linears: Callable[[], tuple[nn.Module, ...]]):
