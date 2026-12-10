@@ -66,7 +66,7 @@ def test_exchange_scores_local_rows_then_gathers_and_filters_on_its_stream(fp4):
     rows = Rows(Split(2, False), 8)
     metadata = SimpleNamespace(
         index_rows=rows,
-        sparse_kv_indptr=None,
+        sparse_kv_indptr=torch.zeros(9, dtype=torch.int32),
         batch_id_per_q_token=None,
         block_tables=None,
         dcp_sparse_kv_indptr=None,
@@ -185,7 +185,7 @@ def test_only_eligible_prefill_dispatches_the_exchange(
         max_seqlen_q=1,
         cu_seqlens_q=None,
         kv_indptr=None,
-        sparse_kv_indptr=None,
+        sparse_kv_indptr=torch.zeros(2, dtype=torch.int32),
         kv_indices=None,
         sparse_kv_indices=None,
         batch_id_per_q_token=None,

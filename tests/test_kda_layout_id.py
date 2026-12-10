@@ -47,6 +47,7 @@ def builder(
     block_size=4,
     dcp=1,
     kv_transfer_config=None,
+    window_ring=None,
 ):
     """`kpool` is the model's (GLM-5.3 pools indexer keys); `kpool_tail` says
     whether this PP stage holds indexer layers, and with them the tail plane."""
@@ -75,6 +76,7 @@ def builder(
         _kpool_size=lambda: kpool,
         _kpool_tail_plane_shape=lambda: tail,
         _checkpoint_plane_shapes=lambda: [(1, layers)] * 2 + [tail] * bool(tail),
+        window_ring=window_ring,
     )
     for name in (
         "_uses_paged_checkpoints",
@@ -133,6 +135,20 @@ class TestEverythingThatMovesAByteMovesTheId:
 
     def test_the_conv_shape(self):
         assert layout_of() != layout_of(shape_k=(3, 4096))
+
+    def test_the_draft_window_ring(self):
+        """The released DSpark draft's ring planes ride the KDA image: their
+        presence and geometry are part of the id (`DSparkWindowRing.layout`)."""
+        from atom.spec_decode.draft_window import DraftWindow
+        from atom.spec_decode.dspark_window_ring import DSparkWindowRing
+
+        def ring(window):
+            w = DraftWindow(window=window, read_page=64, lookahead=10, block_size=64)
+            return DSparkWindowRing(5, 2, 64, w, torch.float8_e4m3fn)
+
+        with_ring = layout_of(window_ring=ring(2048))
+        assert ":dspark-ring=" in with_ring and with_ring != layout_of()
+        assert with_ring != layout_of(window_ring=ring(4096))
 
     def test_the_ssm_shape(self):
         assert layout_of() != layout_of(shape_v=(12, 128, 64))
