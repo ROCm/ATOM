@@ -667,7 +667,7 @@ class TestPrefillEngine:
         )
         (line,) = fetch_lines(caplog)
         assert "ms until indexed), same pass, " in line
-        assert line.endswith(" ms to ask")
+        assert line.endswith(" ms for the blocks)") and " ms to ask (" in line
 
     def test_switched_off_the_copy_is_indexed_by_the_next_pass(
         self, engine, seq_factory, monkeypatch
