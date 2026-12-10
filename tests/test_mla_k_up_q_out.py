@@ -11,12 +11,7 @@ from types import SimpleNamespace
 
 import pytest
 import torch
-from test_mla_decode_min_heads import (
-    _layer,
-    aiter_shape,  # noqa: F401
-    attention_mla,
-    native,  # noqa: F401
-)
+from mla_decode_layers import _layer, attention_mla
 
 
 @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float8_e4m3fn])
@@ -161,7 +156,7 @@ def test_registered_absorb_flags_defaults_and_overrides(projection, monkeypatch)
     assert select(layer) is None  # no BF16 absorb: W_K keeps its scale
 
 
-def test_init_binds_the_selected_writer(native, monkeypatch):  # noqa: F811
+def test_init_binds_the_selected_writer(native, monkeypatch):
     writer = object()
     monkeypatch.setattr(attention_mla, "select_decode_q_writer", lambda layer: writer)
     assert _layer(native)._decode_q_writer is writer
@@ -233,7 +228,7 @@ def test_a_writer_that_wrote_rope_and_cache_goes_to_the_decode_tail(projection):
     x = torch.zeros(tokens, 18, dtype=torch.bfloat16)
     k_nope, k_rope = torch.zeros(tokens, 8), torch.zeros(tokens, 1, 2)
     positions, q_scale = torch.arange(tokens), torch.ones(tokens, 1)
-    layer._forward_decode = lambda *args: args
+    layer._forward_decode = lambda *args, **kwargs: args
     result = layer.forward_impl(x, k_nope, k_rope, positions, q_scale)
     assert len(result) == 3
     assert result[0] is q_out and result[1] is cache and result[2] is metadata
