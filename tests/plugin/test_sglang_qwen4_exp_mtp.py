@@ -351,6 +351,92 @@ def test_fp8_qsa_kv_is_scoped_to_mi308x(monkeypatch, arch, cu):
             _require_mi308x_fp8_kv()
 
 
+def test_fp8_qsa_pool_cpu_copy_round_trip(monkeypatch):
+    from aiter.jit.utils.chip_info import get_cu_num, get_gfx_runtime
+    from sglang.srt.mem_cache import memory_pool
+
+    from atom.plugin.sglang import qwen4_exp_fp8_kv
+    from atom.plugin.sglang.models.qwen4_exp import Qwen4ExpForConditionalGeneration
+
+    configurator = pytest.importorskip(
+        "sglang.srt.mem_cache.kv_cache_configurator", exc_type=ImportError
+    ).KVCacheConfigurator
+    if not hasattr(configurator, "_hybrid_full_attention_pool_class"):
+        pytest.skip("SGLang lacks the hybrid full-attention pool hook")
+    pool_configurator = pytest.importorskip(
+        "sglang.srt.model_executor.pool_configurator", exc_type=ImportError
+    )
+
+    if not torch.cuda.is_available() or (
+        get_gfx_runtime() != "gfx942" or get_cu_num() != 80
+    ):
+        pytest.skip("FP8 QSA KV requires MI308X")
+
+    # The installer swaps these hooks process-wide. Save them for teardown.
+    monkeypatch.setattr(
+        configurator,
+        "_hybrid_full_attention_pool_class",
+        configurator._hybrid_full_attention_pool_class,
+    )
+    monkeypatch.setattr(
+        pool_configurator,
+        "create_memory_pool_configurator",
+        pool_configurator.create_memory_pool_configurator,
+    )
+    qwen4_exp_fp8_kv.install_qwen4_exp_fp8_kv_pool_patch()
+
+    config = object.__new__(configurator)
+    config.model = object.__new__(Qwen4ExpForConditionalGeneration)
+    config.use_mla_backend = False
+    config.kv_cache_dtype = FP8_DTYPE
+    config.kv_cache_dtype_str = "fp8_e4m3"
+    config.post_capture_kv_active = False
+    pool_class = config._hybrid_full_attention_pool_class(
+        mha_pool_class=memory_pool.MHATokenToKVPool,
+        mla_pool_class=None,
+        dsa_pool_class=None,
+    )
+    device = "cuda"
+    pool = pool_class(
+        size=192,
+        page_size=64,
+        dtype=FP8_DTYPE,
+        head_num=2,
+        head_dim=8,
+        layer_num=2,
+        device=device,
+        enable_memory_saver=False,
+        enable_alt_stream=False,
+        kv_cache_layout="nhd",
+    )
+    pool.cpu_offloading_chunk_size = 2
+    source = torch.tensor([64, 67, 129], device=device)
+    destination = torch.tensor([131, 65, 133], device=device)
+    planes = pool.k_buffer + pool.v_buffer + pool.k_scale_buffer + pool.v_scale_buffer
+    originals = []
+    for index, plane in enumerate(planes):
+        values = torch.arange(source.numel() * plane[0].numel(), dtype=torch.float32)
+        values = values.reshape(source.numel(), *plane.shape[1:])
+        if plane.dtype == torch.float32:
+            values = values / 8 + index + 0.25
+        else:
+            values = values + 32 * index + 1
+        values = values.to(plane.dtype)
+        plane[source] = values.to(device)
+        originals.append(values)
+
+    saved = pool.get_cpu_copy(source)
+    for k_scale, v_scale in saved[1]:
+        assert k_scale.device.type == v_scale.device.type == "cpu"
+    for plane in planes:
+        plane[source] = 0
+    pool.load_cpu_copy(saved, destination)
+
+    for plane, expected in zip(planes, originals, strict=True):
+        torch.testing.assert_close(plane[destination].cpu(), expected, atol=0, rtol=0)
+        assert torch.count_nonzero(plane[source]).item() == 0
+
+
 def test_target_qsa_missing_layer_does_not_fall_back_to_zero():
     layer = _QsaLayer(layer_num=48)
     model = SimpleNamespace(
