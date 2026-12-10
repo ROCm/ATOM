@@ -419,7 +419,8 @@ class DeepseekV41RuntimeModel(DeepseekV41MultimodalModel):
         layer, rope = self.layers[self.decoder_start], self._rope(self.decoder_start)
         normed, *seam = layer.prepare_attention(state, None, None)
         del state
-        # A fused-quant `normed` carries its BF16 rows first.
+        # The replay boundary is the last KV source. Its compressor needs
+        # BF16, so even a grouped seam output carries real BF16 rows here.
         hidden = normed[0] if isinstance(normed, tuple) else normed
         layer.attn._compress_batch(hidden, cache, step, rope)
         full = hidden.new_zeros(running_tokens, self.config.hidden_size)

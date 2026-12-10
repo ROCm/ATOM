@@ -56,8 +56,8 @@ class DecoderGraph:
         replayed where a recording serves the step, run directly otherwise."""
         requests = plan.last.numel()
         key = (requests, bool(plan.tail.requests))
-        # A fused-quant `normed` (BF16 rows, their FP8 and e8m0 scales) travels
-        # as three tensors, the scales as bytes: a gather moves bytes.
+        # The KV-source compressor rules out the per-token seam here. A tuple
+        # holds BF16, groupwise FP8 and E8M0 scales gathered as bytes.
         fused = isinstance(normed, tuple)
         fields = (
             (normed[0], normed[1], normed[2].view(torch.uint8)) if fused else (normed,)

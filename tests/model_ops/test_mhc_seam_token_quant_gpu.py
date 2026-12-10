@@ -180,3 +180,39 @@ def test_token_quant_compiled_seam_feeds_attention():
     assert hidden.shape == quant.shape and hidden.dtype == torch.bfloat16
     assert used_scale is scale and block.attn.call_args.kwargs["hidden_fp8"] is quant
     assert (used_cache, used_step, used_rope) == (cache, step, rope)
+
+
+@pytest.mark.parametrize(
+    ("compressor", "indexer", "expected"),
+    [
+        (False, False, True),
+        (True, False, False),
+        (False, True, False),
+        (True, True, False),
+    ],
+)
+def test_attention_token_quant_preserves_bf16_for_auxiliary_readers(
+    monkeypatch, compressor, indexer, expected
+):
+    from atom.models.deepseek_v41 import model
+
+    block = SimpleNamespace(
+        hc_attn_fn=torch.zeros(1),
+        hc_ffn_fn=torch.zeros(1),
+        hc_mult=HC,
+        attn_norm=SimpleNamespace(weight=torch.ones(H)),
+        attn=SimpleNamespace(
+            compressor=object() if compressor else None,
+            indexer=object() if indexer else None,
+            wqkv_a=SimpleNamespace(
+                native_a8_group_rows=None,
+                runs_bf16=False,
+                quant_type=QuantType.per_Token,
+                params_dtype=dtypes.fp8,
+            ),
+        ),
+    )
+    monkeypatch.setattr(model, "pack_mhc_fn", lambda _: None)
+    monkeypatch.setattr(model, "token_quant_supported", lambda hc, width: True)
+    model.Block.process_weights_after_loading(block)
+    assert block.hc_token_quant is expected
