@@ -25,6 +25,7 @@ from atom.model_ops.attentions.deepseek_v4_attn import (
     DeepseekV4AttentionMetadataBuilder,
 )
 from atom.model_ops.attentions.pool_layout.sub_pool_spec import page_pool, state_pool
+from atom.model_ops.attentions.token_layout.batch_ids import build_query_layout
 from atom.model_ops.deepseek_v41.score_workspace import ScoreWorkspace
 from atom.model_ops.engram.device.hashing import (
     EngramBatch,
@@ -143,7 +144,7 @@ class DeepseekV41MetadataBuilder(CommonAttentionBuilder):
 
         groups = super().h2d_group_members()
         groups["step_metadata"] = members(
-            ("v4_plans", "v4_state", "v41_step"), ("block_tables",)
+            ("v4_plans", "v4_state", "v41_step", "mixed_v41_step"), ("block_tables",)
         )
         if self.model_runner.config.enable_tbo:
             for i in range(NUM_TBO_UBATCHES):
@@ -168,6 +169,14 @@ class DeepseekV41MetadataBuilder(CommonAttentionBuilder):
         )
         # The V4.1 step producer fills it together with per-ratio visibility.
         model_runner.forward_vars["positions"].publication_group = "v41_step"
+        if getattr(model_runner.config, "enable_mixed_prefill_decode", False):
+            # Token assembly uses the common prefix for decode rows only.
+            # The extend attention reads both request kinds in the same step.
+            model_runner.forward_vars.update(
+                self._step_buffer_copies(
+                    "mixed_", ("cu_seqlens_q", "batch_id_per_q_token")
+                )
+            )
         self.config = model_runner.config.hf_config
         speculative = model_runner.config.speculative_config
         num_drafts = 0 if speculative is None else speculative.num_speculative_tokens
@@ -445,13 +454,15 @@ class DeepseekV41MetadataBuilder(CommonAttentionBuilder):
     def step_needs_eager(self, batch):
         """True when the step's rows cannot all be packed at once: a captured
         graph scores one band, so such a step runs eagerly, in bands. Also for
-        a prefill carrying images, which no token graph runs: image rows route
-        on their mask.
+        a native mixed extend, or a prefill carrying images: neither has a
+        captured forward.
 
         A row sees at most its request's context; shared prefixes, counted
         once in the pool, are why the pool-sized buffer can fall short.
         """
-        if batch.total_tokens_num_prefill > 0 and batch.multimodal_data:
+        if getattr(batch, "is_mixed", False) or (
+            batch.total_tokens_num_prefill > 0 and batch.multimodal_data
+        ):
             return True
         return not self.score_workspace.fits(
             batch.num_scheduled_tokens, batch.context_lens
@@ -478,20 +489,27 @@ class DeepseekV41MetadataBuilder(CommonAttentionBuilder):
         # KV connector provides has to be taken from. ATOM's own pool keeps
         # the cache's allocations as they are.
         memory = self.model_runner._kv_pool_memory()
-        self.cache = PagedAttentionCache(
-            self.geometry,
+        self.cache = self._allocate_cache(
             self.num_blocks,
             entries[STATE_SLOT_CLASS],
-            self.device,
-            max_tokens=self.max_num_batched_tokens,
-            workspace=self.score_workspace,
-            prefill_window_staging=self._prefill_window_staging,
             allocate_backing=memory.allocate if memory.single_allocation else None,
         )
         self.copies = StateCopies(
             self.cache, self.model_runner.state_runtime.checkpoint_spec, self.max_bs
         )
         return {}
+
+    def _allocate_cache(self, blocks, slots, *, allocate_backing=None):
+        return PagedAttentionCache(
+            self.geometry,
+            blocks,
+            slots,
+            self.device,
+            max_tokens=self.max_num_batched_tokens,
+            workspace=self.score_workspace,
+            prefill_window_staging=self._prefill_window_staging,
+            allocate_backing=allocate_backing,
+        )
 
     def owned_pool_layout(self):
         """`(arena, PAGE regions)` of the pool this builder allocated itself.
@@ -642,6 +660,55 @@ class DeepseekV41MetadataBuilder(CommonAttentionBuilder):
     def warmup_per_req_cache(self):
         self.copies.warmup()
 
+    @contextmanager
+    def temporary_profile_cache(self, blocks: int):
+        """Private PAGE/STATE for the real mixed sweep before serving KV is sized."""
+        runner = self.model_runner
+        if self.cache is not None:
+            raise RuntimeError("Mixed profiling must precede serving KV allocation")
+        # No connector owns this scratch allocation. Probes read and write it
+        # through exactly the same cache API as a serving forward.
+        try:
+            self.cache = self._allocate_cache(
+                blocks, runner.pool_plan.entries[STATE_SLOT_CLASS]
+            )
+            yield
+        finally:
+            torch.cuda.synchronize()
+            self._clear_staged_engram_step()
+            self.cache = None
+
+    def seed_mixed_profile_state(self, batch, pages):
+        """Install the synthetic prefix cursor in the currently bound cache.
+
+        Both workspace profiling and post-KV priming start each request at
+        an arbitrary cached prefix whose preceding steps never ran.
+        """
+        cache = self.cache
+        previous_pages, previous_slots = cache.mixed_profile_extent
+        cache.mixed_profile_extent = (
+            max(previous_pages, pages),
+            max(previous_slots, max(batch.state_slots_committed) + 1),
+        )
+        cursor = cache.cursor
+        slots = torch.as_tensor(batch.state_slots_committed, device=cursor.device)
+        starts = np.asarray(batch.context_lens) - batch.num_scheduled_tokens
+        cursor[slots, 0] = torch.as_tensor(
+            starts, device=cursor.device, dtype=cursor.dtype
+        )
+        cursor[slots, 1:] = -1
+
+    def _clear_staged_engram_step(self):
+        if self.engram is not None and self.engram.host.overlap is not None:
+            # The staged step points into the pool through its cursor.
+            self.engram.host.overlap.step = None
+
+    def reset_cache_after_capture(self) -> None:
+        """Undo post-KV priming's writes. A regular graph capture has no such extent."""
+        if self.cache is not None and self.cache.mixed_profile_extent[0]:
+            self.cache.clear_mixed_profile()
+            self._clear_staged_engram_step()
+
     def release_kv_pools(self):
         # Release PAGE/STATE views only. Runner-owned forward buffers and
         # ubatch indptrs are persistent, already counted in the KV budget.
@@ -667,6 +734,7 @@ class DeepseekV41MetadataBuilder(CommonAttentionBuilder):
         engram_live=True,
         ubatch_slices=None,
         final_heads=None,
+        buffers=None,
     ):
         """``engram_live`` False: Engram's forward kernels run on no token (a
         capture: they record on serving's buffers, touching none).
@@ -741,6 +809,7 @@ class DeepseekV41MetadataBuilder(CommonAttentionBuilder):
             replay_layout=(resumes, floors, cached_until, histories),
             ubatch_slices=ubatch_slices,
             final_heads=final_heads,
+            buffers=buffers,
         )
 
     def _step_group(self, name):
@@ -767,6 +836,7 @@ class DeepseekV41MetadataBuilder(CommonAttentionBuilder):
         replay_layout=(None, None, None, None),
         ubatch_slices=None,
         final_heads=None,
+        buffers=None,
     ):
         """``replay_layout``: ``_replay_layout``'s (resumes, floors,
         cached_until, histories) for a resumed prefill, else all None.
@@ -841,7 +911,7 @@ class DeepseekV41MetadataBuilder(CommonAttentionBuilder):
             block_tables=rows,
             tentative=verifying,
             is_prefill=is_prefill,
-            buffers=self.model_runner.forward_vars,
+            buffers=self.model_runner.forward_vars if buffers is None else buffers,
             running_bs=running_bs,
             running_tokens=running_tokens,
             max_q_len=max_q_len,
@@ -879,7 +949,12 @@ class DeepseekV41MetadataBuilder(CommonAttentionBuilder):
         # A serving prefill, an idle rank's included; not a warmup's, which
         # computes every row.
         if self._decoder_replays and is_prefill and cache is self.cache:
-            step.decoder = self._publish_decoder(step, rows, cache, running_bs)
+            # A native scheduled batch supplies the prefill/decode boundary.
+            # Plugin prefills and synthetic capture batches contain only prefills.
+            num_prefills = getattr(batch, "total_seqs_num_prefill", len(spans))
+            step.decoder = self._publish_decoder(
+                step, rows, cache, running_bs, num_prefills=num_prefills
+            )
         metadata = self._assemble_metadata(
             cache,
             step,
@@ -959,16 +1034,17 @@ class DeepseekV41MetadataBuilder(CommonAttentionBuilder):
         step.requests = tuple(spans)
         return True
 
-    def _publish_decoder(self, step, rows, cache, running_bs):
-        """The `ReplayPlan` of the rows a replaying prefill's decoder runs on:
-        each finishing request's last window rows (`tail_spans`), its window
-        starting there, laid out for ``running_bs`` requests (`lay_out_tail`)
+    def _publish_decoder(self, step, rows, cache, running_bs, *, num_prefills=None):
+        """The `ReplayPlan` of finishing prefill tails and appended decode
+        rows (`tail_spans`), laid out for ``running_bs`` requests (`lay_out_tail`)
         as a step of their own in the `DECODER_ROWS` buffers -- one set of
         addresses per request bucket, so its recording (`DecoderGraph`) reads
         what every replay publishes. No compress plan: the forward's
         compression ran over every row."""
         window = self.geometry.window_size
-        picks = tail_spans(step, window)
+        if num_prefills is None:
+            num_prefills = len(step.requests)
+        picks = tail_spans(step, window, num_prefills)
         width = tail_width(running_bs, window, self.max_num_batched_tokens)
         layout = lay_out_tail(picks, running_bs, width)
         lengths = np.asarray([n for _, n, _ in picks], dtype=np.int32)
@@ -987,7 +1063,13 @@ class DeepseekV41MetadataBuilder(CommonAttentionBuilder):
             )
 
         slots = stage("state_slot_out", [span.slot for span in spans], running_bs)
-        floors = stage("replay_start", [span.position for span in spans], running_bs)
+        # A finishing prefill rebuilds its decoder ring from the tail. An
+        # appended decode continues the ring the previous forward committed.
+        window_starts = np.asarray(
+            [span.end - n if i < num_prefills else 0 for span, n, i in picks],
+            dtype=np.int32,
+        )
+        floors = stage("replay_start", window_starts, running_bs)
         plan = {
             name: stage(name, getattr(layout, name))
             for name in ("rows", "query_ids", "last", "query_ptrs", "last_rows")
@@ -1013,7 +1095,7 @@ class DeepseekV41MetadataBuilder(CommonAttentionBuilder):
         )
         if group is not None:
             group.publish()
-        tail.request_floors = tail.request_positions.astype(np.int32)
+        tail.request_floors = window_starts
         tail.request_cached_until = np.zeros(len(spans), np.int32)
         # This tail runs prefill attention, but bypasses cache.begin_step().
         # Bind the same reserved source before eager execution or graph capture.
@@ -1130,6 +1212,54 @@ class DeepseekV41MetadataBuilder(CommonAttentionBuilder):
             is_prefill=True,
             ubatch_slices=ubatch_slices,
         )
+
+    def prepare_mixed(self, batch, running_bs, running_tokens, ubatch_slices=None):
+        """A decode anchor is a one-token extend of its own committed prefix."""
+        if self.geometry.speculative_tokens or (
+            batch.total_tokens_num_decode != batch.total_seqs_num_decode
+        ):
+            raise ValueError("CSA2 mixed batches require ordinary one-token decode")
+        # Token assembly has already published the decode-local layout.
+        # Stage the full extend in this forward slot's step metadata group.
+        buffers = self.model_runner.forward_vars
+        group = self._step_group("step_metadata")
+        cu = buffers["mixed_cu_seqlens_q"]
+        ids = buffers["mixed_batch_id_per_q_token"]
+        if group is not None:
+            group.check_writable()
+        else:
+            cu.acquire_write()
+            ids.acquire_write()
+        build_query_layout(
+            np.asarray(batch.num_scheduled_tokens, np.int32),
+            running_bs,
+            running_tokens,
+            cu_seqlens_q=cu.np,
+            batch_ids=ids.np,
+        )
+        if group is not None:
+            group.set_counts(
+                {
+                    "mixed_cu_seqlens_q": running_bs + 1,
+                    "mixed_batch_id_per_q_token": running_tokens,
+                }
+            )
+        else:
+            cu.copy_to_gpu(running_bs + 1)
+            ids.copy_to_gpu(running_tokens)
+        metadata, positions = self._prepare(
+            batch,
+            running_bs,
+            running_tokens,
+            is_prefill=True,
+            buffers={**buffers, "cu_seqlens_q": cu, "batch_id_per_q_token": ids},
+        )
+        metadata.is_mixed = True
+        metadata.batch_id_per_q_token = metadata.step.batch_ids
+        metadata.sampled_token_indices = (
+            metadata.cu_seqlens_q[1 : batch.total_seqs_num + 1] - 1
+        )
+        return metadata, positions
 
     # Every launch outside the model's eager regions is sized by the token
     # count alone, so a prefill may pad to a recorded token-graph bucket.
@@ -1619,15 +1749,15 @@ class DeepseekV41MetadataBuilder(CommonAttentionBuilder):
             lengths = (tokens,)
         return self._build_for_prefill_capture(lengths, finishing=True)
 
-    def build_for_req_graph_capture(self, running_bs, finishing):
+    def build_for_req_graph_capture(self, running_bs):
         """A prefill of ``running_bs`` requests of one window each, for
-        recording that request bucket of the decoder (`DecoderGraph`): with
-        every request ``finishing`` its prompt, or none, the tail a DP rank
-        runs to join its peers' decoder."""
+        recording that request bucket of the decoder (`DecoderGraph`). Every
+        request contributes its full window at capture; replay publishes the
+        live tail rows, including an empty tail on an idle rank."""
         if running_bs * self.geometry.window_size > self.max_num_batched_tokens:
             raise ValueError("CSA2 request-graph shape exceeds the token buffer")
         return self._build_for_prefill_capture(
-            (self.geometry.window_size,) * running_bs, finishing=finishing
+            (self.geometry.window_size,) * running_bs, finishing=True
         )
 
     def _build_for_prefill_capture(self, lengths, finishing):

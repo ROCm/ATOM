@@ -5549,22 +5549,18 @@ class ModelRunner:
     def _record_prefill_req_graphs(self) -> None:
         """Record the layers a prefill's model runs per request bucket
         (`prefill_req_graph_sizes`), on the builder's synthetic prompt of that
-        many requests: finishing their prompts, and under DP also finishing
-        none -- a rank joining its peers' work. One warmup forward, then one
-        recording forward ("record_req"), every rank at once."""
+        many finishing requests. One warmup forward, then one recording
+        forward ("record_req"), every rank at once. Empty tails use the same
+        recording with zero live rows so all peers join the same collectives."""
         builder = self.attn_metadata_builder
         sizes = sorted(builder.prefill_req_graph_sizes, reverse=True)
-        dp = self.config.parallel_config.data_parallel_size
-        variants = (True, False) if dp > 1 else (True,)
         for running_bs in sizes:
-            for finishing in variants:
-                for mode in (None, "record_req"):
-                    attn_metadata, context = self._build_capture(
-                        builder.build_for_req_graph_capture, running_bs, finishing
-                    )
-                    # Every rank records the same synthetic step.
-                    self.running_tokens_per_dp_rank.fill(context.scheduled_tokens)
-                    self._run_capture_prefill(attn_metadata, context, mode)
+            for mode in (None, "record_req"):
+                attn_metadata, context = self._build_capture(
+                    builder.build_for_req_graph_capture, running_bs
+                )
+                self.running_tokens_per_dp_rank.fill(context.scheduled_tokens)
+                self._run_capture_prefill(attn_metadata, context, mode)
             torch.cuda.synchronize()
         if sizes and self.rank == 0:
             logger.info("Prefill request graphs recorded for running_bs %s", sizes)

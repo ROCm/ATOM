@@ -259,13 +259,16 @@ class ReplayPlan:
         )
 
 
-def tail_spans(step: BatchStep, window: int):
-    """``step``'s tail, as ``(span, rows, index)``: each finishing request's
-    last ``window`` rows, ``index`` its request's in ``step``."""
+def tail_spans(step: BatchStep, window: int, num_prefills: int | None = None):
+    """Parent spans and indices for the decoder's real rows. Finishing
+    prefills supply their last window and ordinary decodes their one new row.
+    Only prefill final-chunk flags describe the end of a prompt."""
+    if num_prefills is None:
+        num_prefills = len(step.requests)
     return [
         (span, min(span.length, window), i)
         for i, span in enumerate(step.requests)
-        if step.request_finals[i]
+        if span.length and (i >= num_prefills or step.request_finals[i])
     ]
 
 

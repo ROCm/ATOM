@@ -425,6 +425,36 @@ class TestScheduleTicksTheWindow:
 class TestGroupPrefillTick:
     """When a peer prefills, the scheduling mode determines who yields decode."""
 
+    @pytest.mark.parametrize(
+        "finals, dummy, expected",
+        [
+            ([False, False], False, 1),
+            ([True, False], False, 2),
+            (None, False, 2),
+            ([True, False], True, 0),
+        ],
+    )
+    def test_mixed_decoder_outputs_include_decode_anchors(
+        self, seq_factory, finals, dummy, expected
+    ):
+        prompt = seq_factory([1, 2, 3, 4])
+        decode = seq_factory([5, 6])
+        decode.append_token(7)
+        decode.type = SequenceType.DECODE
+        batch = ScheduledBatch(
+            seqs={prompt.id: prompt, decode.id: decode},
+            num_scheduled_tokens=[2, 1],
+            total_tokens_num=3,
+            total_tokens_num_prefill=2,
+            total_tokens_num_decode=1,
+            total_seqs_num=2,
+            total_seqs_num_prefill=1,
+            total_seqs_num_decode=1,
+            is_final_chunk=finals,
+            is_dummy_run=dummy,
+        )
+        assert batch.decoder_output_requests() == expected
+
     @pytest.mark.parametrize("recorded", [False, True])
     @pytest.mark.parametrize("mixed", [False, True])
     @pytest.mark.parametrize("local", [False, True])

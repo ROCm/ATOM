@@ -258,7 +258,7 @@ class ForwardMode:
             tbo_on=tbo_on,
             running_tokens_per_dp_rank=running_tokens_per_dp_rank,
             needs_eager=step_needs_eager,
-            final_requests=batch.final_prefill_requests(),
+            final_requests=batch.decoder_output_requests(),
             local_meets_min_tokens=meets_min,
             local_can_split=can_split,
             local_ub_tokens=(ub0, ub1),
