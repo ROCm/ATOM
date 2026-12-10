@@ -331,9 +331,14 @@ def o_stage_words(samples: int, heads: int, attention_ptpc: bool) -> int:
 
 
 def sparse_keys_per_task(samples: int, heads: int = WAVES) -> int:
-    """Use narrower sparse tiles when samples or attention heads fill LDS."""
+    """Use narrower sparse tiles when samples or attention heads fill LDS.
 
-    return 32 if heads > 2 * WAVES or (heads == WAVES and samples > 4) else 64
+    One head group a wave (TP8) keeps 64-key tiles up to 8 samples: the two
+    requests of a k3 verify step then split the selection into half as many
+    tasks, which measured faster than 32-key tiles at 8 samples on MI355X.
+    """
+
+    return 32 if heads > 2 * WAVES or (heads == WAVES and samples > 8) else 64
 
 
 def sample_wave_batches(samples: int) -> int:

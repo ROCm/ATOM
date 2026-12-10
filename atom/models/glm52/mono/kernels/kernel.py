@@ -271,7 +271,7 @@ def build_glm5_monokernel(
     dn_shared_hoist: bool = True,
     split_head_merge: bool = True,
     ug_prefetch: int = 1,
-    qkv_sample_tile: int = 6,
+    qkv_sample_tile: int = 8,
 ):
     """Return the ``@flyc.jit`` launcher for one rank's whole layer.
 
