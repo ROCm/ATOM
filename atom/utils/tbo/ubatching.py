@@ -90,7 +90,7 @@ class DPSyncResult:
     # the graph-shape sync no longer needs its own separate all_reduce (halves
     # the per-step DP round-trips).
     max_seqlen_q_across_dp: int | None = None
-    # DP-MAX of the requests whose prompt a rank's prefill finishes this step.
+    # DP-MAX of the finishing prompts and decode requests on a rank.
     max_final_requests_across_dp: int = 0
 
     @property
@@ -138,10 +138,9 @@ def sync_dp_metadata(
       row 8 : ub1_tokens               -> ub_tokens_across_dp[1]  [TBO prefill only]
       row k+0 : max_seqlen_q           -> max_seqlen_q_across_dp (MAX)  [DSpark only]
 
-    ``final_requests``: the requests whose prompt this rank's prefill
-    finishes, for a model whose prefill runs some layers on those requests'
-    rows alone and sizes their collectives from the group's
-    (`deepseek_v41.bounded_replay`).
+    ``final_requests``: the finishing prompts and decode requests on this
+    rank. A mixed step must run the bounded decoder for its decode rows
+    even when no prompt finishes anywhere in the group.
 
     Rows 0 and 1 are the same batch in ATOM's two units; both ride this one
     collective because agreeing on only one of them still leaves two shapes.
