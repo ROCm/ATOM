@@ -18,6 +18,7 @@ ROOT = Path(__file__).resolve().parents[1]
 with atom_under_stubs() as load:
     gate_quant = load("atom.model_ops.triton_fused_sigmoid_mul_quant")
     quantization = load("atom.model_ops.blockscale_kernels.quantization")
+    activations = load("atom.model_ops.kimi_k3.activations")
 
 
 def _method(cls_name, name):
@@ -143,3 +144,72 @@ def test_out_gate_launch_passes_inf_as_nan(monkeypatch, e8m0_scale, saturates):
     )
     (launch,) = kernel.launches
     assert launch["INF_AS_NAN"] == (e8m0_scale and saturates)
+
+
+@pytest.mark.parametrize("preshuffle", ["1", "0"])
+@pytest.mark.parametrize("e8m0_scale", [True, False])
+def test_situ_quant_follows_the_e8m0_switch(monkeypatch, e8m0_scale, preshuffle):
+    # down_proj reads a column-major scale on the preshuffled GEMM, as linear.py
+    monkeypatch.setenv("ATOM_FP8_BLOCKSCALE_WEIGHT_PRESHUFFLE", preshuffle)
+    calls = []
+    monkeypatch.setattr(
+        activations,
+        "situ_and_mul_fp8_e8m0_quant",
+        lambda x, beta, linear_beta, transpose: calls.append(("e8m0", transpose)),
+    )
+    monkeypatch.setattr(
+        activations,
+        "situ_and_mul_quant",
+        lambda x, beta, linear_beta: calls.append(("per_token", None)),
+    )
+    activations.situ_and_mul_maybe_quant(
+        torch.zeros(4, 256), 4.0, 25.0, quant=True, e8m0_scale=e8m0_scale
+    )
+    expected = ("e8m0", preshuffle == "1") if e8m0_scale else ("per_token", None)
+    assert calls == [expected]
+
+
+def test_mlp_activation_gets_the_down_proj_e8m0_switch():
+    init = _method("KimiMLP", "__init__")
+    (act,) = _calls(init, "SituAndMul")
+    switch = _keyword(act, "e8m0_scale")
+    assert isinstance(switch, ast.Name)
+    assert any(
+        isinstance(n, ast.Assign)
+        and any(isinstance(t, ast.Name) and t.id == switch.id for t in n.targets)
+        and _calls(n.value, "_is_e8m0_blockscale")
+        for n in ast.walk(init)
+    )
+    # an E8M0 down_proj fuses with or without linear_beta
+    sets = {
+        t.attr: n.value
+        for n in ast.walk(_method("SituAndMul", "__init__"))
+        if isinstance(n, ast.Assign)
+        for t in n.targets
+        if isinstance(t, ast.Attribute)
+    }
+    names = {n.id for n in ast.walk(sets["fused_quant"]) if isinstance(n, ast.Name)}
+    assert "e8m0_scale" in names
+    assert isinstance(sets["e8m0_scale"], ast.Name)
+    assert sets["e8m0_scale"].id == "e8m0_scale"
+    (call,) = _calls(_method("SituAndMul", "forward"), "situ_and_mul_maybe_quant")
+    assert _is_self_attr(_keyword(call, "e8m0_scale"), "e8m0_scale")
+    assert _is_self_attr(_keyword(call, "quant"), "fused_quant")
+
+
+@pytest.mark.parametrize("saturates", [True, False])
+def test_situ_launch_passes_inf_as_nan(monkeypatch, saturates):
+    kernel = _LaunchRecorder()
+    monkeypatch.setattr(activations, "_situ_and_mul_e8m0_kernel", kernel)
+    monkeypatch.setattr(activations, "fp8_cast_saturates_inf", lambda: saturates)
+    monkeypatch.setattr(
+        activations,
+        "triton",
+        types.SimpleNamespace(
+            cdiv=lambda a, b: -(-a // b),
+            next_power_of_2=lambda n: 1 << (n - 1).bit_length(),
+        ),
+    )
+    activations.situ_and_mul_fp8_e8m0_quant(torch.zeros(4, 512), 4.0, 25.0, True)
+    (launch,) = kernel.launches
+    assert launch["INF_AS_NAN"] is saturates
