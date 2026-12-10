@@ -32,6 +32,7 @@ from atom.config import (
     get_current_atom_config,
 )
 from atom.distributed.comm_utils import gather_rows
+from atom.distributed.group_agreement import group_agree
 from atom.distributed.pcp_utils import (
     pcp_all_reduce,
     pcp_reduce_scatter,
@@ -145,11 +146,7 @@ def _all_tp_ranks_mi308x(tp_group) -> bool:
             and props.multi_processor_count == 80
         )
         # Choose the collective once for the lifetime of this TP group.
-        vote = torch.tensor(int(supported), device="cpu", dtype=torch.int32)
-        torch.distributed.all_reduce(
-            vote, op=torch.distributed.ReduceOp.MIN, group=tp_group.cpu_group
-        )
-        _TP_MI308X[tp_group] = bool(vote.item())
+        _TP_MI308X[tp_group] = group_agree(supported, tp_group.cpu_group)
     return _TP_MI308X[tp_group]
 
 

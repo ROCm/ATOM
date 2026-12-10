@@ -654,7 +654,7 @@ def _fp8_method(quant_type):
 class _Fp8FusedMoEDouble(_FusedMoEDouble):
     """An online-quantized FusedMoE's FP8 buffers, after its post-load
     processing. Its load scaled w2 within each rank (TP1, or a streaming
-    load) unless *gathered_w2* says it gathered w2 first."""
+    load) unless *w2_scales_span_tp* says each w2 scale covers the full row."""
 
     requantizes_synced_experts = FusedMoE.requantizes_synced_experts
     synced_experts_refusal = FusedMoE.synced_experts_refusal
@@ -666,7 +666,7 @@ class _Fp8FusedMoEDouble(_FusedMoEDouble):
     _load_quant_weight_scale = FusedMoE._load_quant_weight_scale
     _SYNC_REQUANTIZED_TYPES = FusedMoE._SYNC_REQUANTIZED_TYPES
 
-    def __init__(self, quant_type, *, tp_size=1, tp_rank=0, gathered_w2=False):
+    def __init__(self, quant_type, *, tp_size=1, tp_rank=0, w2_scales_span_tp=False):
         nn.Module.__init__(self)
         inter = FP8_INTERMEDIATE // tp_size
         self.w13_weight = nn.Parameter(
@@ -708,7 +708,7 @@ class _Fp8FusedMoEDouble(_FusedMoEDouble):
         self.tp_size = tp_size
         self.tp_rank = tp_rank
         self.use_ep = False
-        self._online_w2_scales_span_tp = gathered_w2
+        self._online_w2_scales_span_tp = w2_scales_span_tp
 
 
 def _fp8_trainer_tensors(seed):

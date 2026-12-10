@@ -679,12 +679,12 @@ def test_w2_scale_collective_agrees_with_peer(monkeypatch, local_cus, peer_cus):
     monkeypatch.setattr(torch.cuda, "get_device_properties", lambda _: props)
     votes = []
 
-    def reduce(tensor, op, group):
-        assert group is Group.cpu_group and op == torch.distributed.ReduceOp.MIN
-        votes.append(tensor.item())
-        tensor.fill_(min(votes[-1], int(peer_cus == 80)))
+    def agree(supported, group):
+        assert group is Group.cpu_group
+        votes.append(supported)
+        return supported and peer_cus == 80
 
-    monkeypatch.setattr(torch.distributed, "all_reduce", reduce)
+    monkeypatch.setattr(moe_mod, "group_agree", agree)
     for _ in range(2):
         assert moe_mod._all_tp_ranks_mi308x(group) == (local_cus == peer_cus == 80)
     assert votes == [int(local_cus == 80)]
