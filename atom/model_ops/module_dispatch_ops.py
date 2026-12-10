@@ -194,7 +194,9 @@ def _moe_block(layer_name: str):
 def k3_k2dp_front(
     hidden_states: torch.Tensor, layer_name: str
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    return _moe_block(layer_name).k2_dp_front(hidden_states)
+    router_logits, routed_input = _moe_block(layer_name).k2_dp_front(hidden_states)
+    # The fake's strides: a merged gate + down GEMM hands back a column slice.
+    return router_logits.contiguous(), routed_input
 
 
 def _k3_k2dp_front_fake(

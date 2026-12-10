@@ -229,14 +229,17 @@ class _Recorder:
 
 def _block(k2_dp_layer, norm_out=None):
     rows = torch.zeros(160, k2_dp.LATENT, dtype=torch.bfloat16)
-    return SimpleNamespace(
+    block = SimpleNamespace(
         k2_dp=k2_dp_layer,
         gate=_Recorder("gate"),
         routed_expert_down_proj=_Recorder("down"),
+        gate_down_proj=None,
         routed_expert_norm=_Recorder(rows if norm_out is None else norm_out),
         routed_expert_up_proj=_Recorder("prod_up"),
         _apply_routed_norm_and_up_proj=_Recorder("prod_norm_up"),
     )
+    block._gate_and_down_proj = lambda x: _block_methods()._gate_and_down_proj(block, x)
+    return block
 
 
 def test_block_front_takes_k2_dp_where_it_serves():
