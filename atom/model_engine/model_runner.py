@@ -159,6 +159,7 @@ from atom.utils import (
     get_hf_text_config,
     init_exit_handler,
     resolve_obj_by_qualname,
+    torch_reserved_cap,
     worker_process_name,
 )
 from atom.utils.distributed.utils import kv_blocks_differ_across_ranks
@@ -5461,6 +5462,7 @@ class ModelRunner:
                 f"{(usage_ratio - self.config.gpu_memory_utilization):.1%}. "
                 f"Consider reducing gpu_memory_utilization."
             )
+        torch_reserved_cap.apply(envs.ATOM_TORCH_CAP_HEADROOM_GIB)
 
         return time.time() - start_time, self.capture_sizes, _pool_bytes
 
