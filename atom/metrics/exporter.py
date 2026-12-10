@@ -198,7 +198,8 @@ class _AtomMetricsCollector:
                 "atom:dp_affinity_moved",
                 (
                     "Number of P/D decode sessions moved to the lightest DP rank "
-                    "past the load margin; their prompt is pushed whole."
+                    "past the load margin or ATOM_DP_HINT_LOAD_SLACK; their "
+                    "prompt is pushed whole."
                 ),
                 dp_router.get("affinity_moved_total", 0),
             ),
@@ -218,8 +219,8 @@ class _AtomMetricsCollector:
             (
                 "atom:dp_route_explicit_overridden",
                 (
-                    "Number of requests whose explicit data-parallel rank was "
-                    "past ATOM_DP_HINT_LOAD_SLACK and was placed by load instead."
+                    "Number of requests with an explicit data-parallel rank that "
+                    "ATOM_DP_HINT_LOAD_SLACK placed on another rank."
                 ),
                 dp_router.get("explicit_overridden_total", 0),
             ),

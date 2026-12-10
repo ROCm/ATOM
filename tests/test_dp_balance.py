@@ -251,3 +251,212 @@ def test_the_exporter_publishes_moves_and_context():
         ("0", 100.0),
         ("1", 200.0),
     ]
+
+
+# --- ATOM_DP_HINT_LOAD_SLACK on a P/D consumer: the session's owner, bounded
+
+
+def _slack_mgr(n, slack, global_n=None):
+    """A P/D consumer with session affinity and the owner slack. With
+    ``global_n`` it is a multi-node coordinator: its own engines are the first
+    ``n`` ranks, and it routes over all ``global_n``."""
+    mgr = _mgr(global_n or n)
+    mgr.local_engine_count = n
+    if global_n is not None:
+        mgr.global_engine_count = global_n
+    mgr._dp_hint_load_slack = slack
+    return mgr
+
+
+def _place(mgr, seq, hint=None):
+    """One request through `_dispatch_to_dp_ranks`' selection and charge."""
+    with mgr._lb_lock:
+        route = mgr._select_dp_rank_for_seq_locked(seq, hint)
+        mgr._charge_seq_load_locked(seq, route.rank, credit=route.credit)
+    return route.rank
+
+
+def _load(mgr, rank, count, first_id):
+    """``count`` sessionless requests charged to ``rank`` by an explicit rank
+    that binds (the slack is lifted while they land)."""
+    slack, mgr._dp_hint_load_slack = mgr._dp_hint_load_slack, None
+    for i in range(count):
+        _place(mgr, _Seq(first_id + i, 1_000), rank)
+    mgr._dp_hint_load_slack = slack
+
+
+class _HintOnly:
+    def __init__(self, rank):
+        self.data_parallel_rank = rank
+
+
+@pytest.mark.parametrize("slack, stays", [(0, False), (1, True), (2, True)])
+def test_an_owner_keeps_its_session_only_within_the_slack(clock, slack, stays):
+    mgr = _slack_mgr(4, slack)
+    owner = _place(mgr, _Seq(1, 1_000, "a"))
+    mgr._release_load(1)
+    # The owner runs one request more than the least loaded ranks.
+    _load(mgr, owner, 2, 100)
+    for r in range(4):
+        if r != owner:
+            _load(mgr, r, 1, 200 + 10 * r)
+    rank = _place(mgr, _Seq(2, 1_000, "a"))
+    counters = mgr._dp_route_counters
+    if stays:
+        assert rank == owner
+        assert counters["affinity_owner_hit_total"] == 1
+        assert counters["affinity_moved_total"] == 0
+    else:
+        assert rank != owner and mgr._rank_reqs[rank] == 2  # was a least
+        assert counters["affinity_moved_total"] == 1
+    assert mgr._dp_session_owners["a"] == rank
+
+
+def test_past_the_slack_a_turn_goes_to_the_least_in_flight_rank(clock):
+    mgr = _slack_mgr(4, 1)
+    owner = _place(mgr, _Seq(1, 1_000, "a"))
+    others = [r for r in range(4) if r != owner]
+    # The owner two above the least loaded rank, which is not the lightest by
+    # `dp_balance` load: its one long request outweighs two short ones.
+    _load(mgr, owner, 2, 100)
+    _place(mgr, _Seq(200, 4 * CTX), others[0])
+    _load(mgr, others[1], 2, 300)
+    _load(mgr, others[2], 2, 400)
+    assert mgr._rank_reqs[owner] == 3 and mgr._rank_reqs[others[0]] == 1
+    assert _place(mgr, _Seq(2, 1_000, "a")) == others[0]
+
+
+def test_the_owner_slack_has_no_cooldown(clock):
+    # dp_balance waits MOVE_COOLDOWN_S before it moves a session again; the
+    # slack bounds every turn.
+    mgr = _slack_mgr(2, 0)
+    owner = _place(mgr, _Seq(1, 1_000, "a"))
+    mgr._release_load(1)
+    _load(mgr, owner, 1, 100)
+    moved = _place(mgr, _Seq(2, 1_000, "a"))
+    assert moved == 1 - owner
+    mgr._release_load(2)
+    mgr._release_load(100)
+    _load(mgr, moved, 1, 200)
+    assert _place(mgr, _Seq(3, 1_000, "a")) == owner  # same clock: back again
+    assert mgr._dp_route_counters["affinity_moved_total"] == 2
+
+
+def test_the_routers_rank_is_not_used_for_a_session(clock):
+    # Behind `atomesh --policy random --dp-aware` every request names a rank,
+    # picked before the prefill. The owner holds the session's KV and decides.
+    mgr = _slack_mgr(4, 1)
+    owner = _place(mgr, _Seq(1, 1_000, "a"))
+    mgr._release_load(1)
+    hint = (owner + 1) % 4
+    assert _place(mgr, _Seq(2, 1_000, "a"), hint) == owner
+    counters = mgr._dp_route_counters
+    assert counters["explicit_total"] == 0
+    assert counters["affinity_owner_hit_total"] == 1
+    assert counters["explicit_overridden_total"] == 1
+    # A new session goes to a least loaded rank, not to the router's.
+    _load(mgr, hint, 1, 100)
+    rank = _place(mgr, _Seq(3, 1_000, "b"), hint)
+    assert rank != hint and mgr._dp_session_owners["b"] == rank
+    assert counters["explicit_overridden_total"] == 2
+
+
+def test_a_new_session_goes_to_the_fewest_in_flight_requests(clock):
+    # Without the slack a new session goes to the lightest `dp_balance` load
+    # (requests + context); with it, to the fewest in-flight requests, the
+    # measure its owner is then held to.
+    for slack, expected in ((None, 1), (1, 0)):
+        mgr = _slack_mgr(2, slack)
+        _place(mgr, _Seq(1, 3 * CTX), 0)  # rank 0: 1 request, load 4
+        _load(mgr, 1, 2, 10)  # rank 1: 2 requests, load ~2
+        assert _place(mgr, _Seq(2, 1_000, "new")) == expected
+
+
+def test_a_moved_turn_is_charged_its_whole_prompt(clock):
+    mgr = _slack_mgr(2, 0)
+    owner = _place(mgr, _Seq(1, 50_000, "a"))
+    mgr._release_load(1)
+    # Kept: only the growth over the last prompt is new prefill debt.
+    assert _place(mgr, _Seq(2, 50_100, "a")) == owner
+    assert mgr._seq_load[2] == (owner, 1, 100)
+    mgr._release_load(2)
+    _load(mgr, owner, 1, 100)
+    # Moved: the new rank holds none of it; the producer pushes it whole.
+    moved = _place(mgr, _Seq(3, 50_200, "a"))
+    assert moved != owner
+    assert mgr._seq_load[3] == (moved, 1, 50_200)
+
+
+def test_without_a_session_the_explicit_rank_is_bounded(clock):
+    mgr = _slack_mgr(4, 1)
+    _load(mgr, 0, 1, 100)
+    assert _place(mgr, _Seq(1, 1_000), 0) == 0  # one above the least: within
+    rank = _place(mgr, _Seq(2, 1_000), 0)  # two above: past it
+    assert rank != 0 and mgr._rank_reqs[rank] == 1
+    assert mgr._dp_route_counters["explicit_overridden_total"] == 1
+
+
+def test_unset_the_explicit_rank_binds_a_session_as_before(clock):
+    mgr = _slack_mgr(2, None)
+    owner = _place(mgr, _Seq(1, 1_000, "a"))
+    mgr._release_load(1)
+    _load(mgr, 1 - owner, 3, 100)
+    assert _place(mgr, _Seq(2, 1_000, "a"), 1 - owner) == 1 - owner
+    assert mgr._dp_route_counters["explicit_total"] == 4
+    assert mgr._dp_route_counters.get("explicit_overridden_total", 0) == 0
+
+
+def test_the_owner_slack_needs_a_pd_consumer(clock):
+    # An engine that prefills locally would recompute a moved session's
+    # prefix: its sessions stay strict, the slack bounds explicit ranks only.
+    mgr = _slack_mgr(2, 0)
+    mgr._dp_balance = None
+    owner = _place(mgr, _Seq(1, 1_000, "a"))
+    _load(mgr, owner, 3, 100)
+    assert _place(mgr, _Seq(2, 1_000, "a")) == owner
+    assert mgr._dp_route_counters["affinity_owner_hit_total"] == 1
+
+
+def test_a_coordinator_bounds_the_owner_by_every_rank(clock):
+    # DEP8 over two trays: this node's engines are global ranks 0-3, the worker
+    # tray's 4-7, and the coordinator routes over all eight.
+    mgr = _slack_mgr(4, 1, global_n=8)
+    assert mgr._routable_engine_count == 8
+    for r in range(8):
+        _load(mgr, r, 1 if r == 6 else 3, 100 * (r + 1))
+    mgr._dp_session_owners["a"] = 2
+    # Owner rank 2 runs 3, remote rank 6 runs 1: past the slack of 1.
+    assert _place(mgr, _Seq(1, 1_000, "a")) == 6
+    assert mgr._dp_session_owners["a"] == 6
+    # A remote rank is a valid explicit rank there, bounded like any other.
+    assert mgr._resolve_and_validate_hints([_HintOnly(7)]) == [7]
+    assert _place(mgr, _Seq(2, 1_000), 7) == 7  # 3 vs least 2: within 1
+    assert mgr._rank_reqs == [3, 3, 3, 3, 3, 3, 2, 4]
+
+
+def test_the_placement_is_least_in_flight_with_a_bounded_owner(clock):
+    """The rule the pd1210 replay (`own k=K`) assumes, over a random arrival
+    and finish sequence behind a random router: a returning session stays on
+    its owner while the owner is within the slack of the least in-flight rank;
+    otherwise it, like a new session, goes to a least in-flight rank."""
+    import random
+
+    rng = random.Random(1210)
+    for slack in (0, 1, 2):
+        mgr = _slack_mgr(8, slack)
+        live, owners = [], {}
+        for i in range(2_000):
+            if live and rng.random() < 0.5:
+                mgr._release_load(live.pop(rng.randrange(len(live))))
+                continue
+            session = f"s{rng.randrange(60)}"
+            before = list(mgr._rank_reqs)
+            prev = owners.get(session)
+            seq = _Seq(i, rng.randrange(1, 200_000), session)
+            rank = _place(mgr, seq, rng.randrange(8))
+            if prev is not None and before[prev] <= min(before) + slack:
+                assert rank == prev
+            else:
+                assert before[rank] == min(before)
+            owners[session] = rank
+            live.append(i)

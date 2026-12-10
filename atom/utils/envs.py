@@ -438,13 +438,17 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "ATOM_DP_SESSION_AFFINITY": lambda: (
         os.getenv("ATOM_DP_SESSION_AFFINITY", "0").lower() in {"1", "true", "yes", "on"}
     ),
-    # A request's explicit `data_parallel_rank` (a DP-aware router's pick) on a
-    # DP engine: unset, it binds; N >= 0, it binds only while that rank has at
-    # most N more in-flight requests than the least loaded rank, else the
-    # engine places the request by its own policy
-    # (`CoreManager._bounded_hint_locked`). For a P/D decode behind
-    # `atomesh --dp-aware`, which picks the rank before the prefill; the decode
-    # sees the request after it, with exact per-rank counts.
+    # DP placement under lockstep: unset, a request's explicit
+    # `data_parallel_rank` (a DP-aware router's pick) always binds; N >= 0, the
+    # rank a request is steered to binds only while it has at most N more
+    # in-flight requests than the least loaded rank, else the least loaded
+    # rank takes it. On a P/D decode with ATOM_DP_SESSION_AFFINITY=1 the steer
+    # is the session's owner (the rank holding its KV, whose prefix the
+    # producer then skips) and a new session goes to the least loaded rank;
+    # the router's explicit rank, picked before the prefill, is not used for
+    # a session. Elsewhere the steer is the explicit rank, and past N the
+    # engine's own policy places the request (`CoreManager._bounded_hint_locked`,
+    # `_session_move_locked`).
     "ATOM_DP_HINT_LOAD_SLACK": lambda: _optional_int_env(
         "ATOM_DP_HINT_LOAD_SLACK", min_value=0
     ),
