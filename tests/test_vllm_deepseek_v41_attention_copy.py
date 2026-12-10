@@ -45,7 +45,7 @@ PLUGIN = ROOT / "atom/plugin/vllm/v41_core_overrides.py"
 CORE_PREPARE_DIGEST = "be867dc7c7620cf8"
 # Native decode can share AITER tail plans on its step. The vLLM capture break
 # does not own those CSR buffers and continues to use ordinary fused dispatch.
-CORE_FORWARD_DIGEST = "1a6d884042d4863a"
+CORE_FORWARD_DIGEST = "9f58f5e3c8e2b1f0"
 
 
 @pytest.fixture
@@ -75,6 +75,7 @@ def test_plugin_forward_passes_fused_quant_into_capture_break(
 
     class Attention:
         _use_fused_attention = staticmethod(lambda *args: False)
+        _use_a8w4_attention = staticmethod(lambda *args: None)
         heads = 2
         head_dim = 16
 
@@ -90,6 +91,7 @@ def test_plugin_forward_passes_fused_quant_into_capture_break(
             hidden_fp8=None,
             *,
             fused=False,
+            backend=None,
         ):
             calls.append(
                 (
@@ -115,7 +117,11 @@ def test_plugin_forward_passes_fused_quant_into_capture_break(
     scale = torch.empty(1, 2, 1, dtype=torch.uint8) if fused_quant else None
     positions = object()
     cache = SimpleNamespace(rope_positions=Mock(return_value=positions))
-    queries = SimpleNamespace(positions=object()) if bounded_queries else None
+    queries = (
+        SimpleNamespace(rows=torch.arange(2), positions=object())
+        if bounded_queries
+        else None
+    )
     step, rope = object(), object()
     kwargs = {"hidden_fp8": hidden_fp8} if fused_quant else {}
 
@@ -148,6 +154,7 @@ def test_plugin_forward_carries_mx_scale_across_the_break_as_bytes(
 
     class Attention:
         _use_fused_attention = staticmethod(lambda *args: False)
+        _use_a8w4_attention = staticmethod(lambda *args: None)
         heads = 2
         head_dim = 16
 
@@ -170,7 +177,68 @@ def test_plugin_forward_carries_mx_scale_across_the_break_as_bytes(
     assert crossed.dtype == torch.uint8
     assert crossed.data_ptr() == scale.data_ptr() and crossed.shape == scale.shape
     assert args[7] is hidden_fp8
-    assert kwargs == {"hidden_scale_dtype": torch.float8_e8m0fnu, "fused": False}
+    assert kwargs == {
+        "hidden_scale_dtype": torch.float8_e8m0fnu,
+        "fused": False,
+        "backend": None,
+    }
+
+
+@pytest.mark.parametrize("bounded_queries", [False, True])
+def test_plugin_forward_sends_asm_a8w4_through_the_quantized_output(
+    plugin_attention, bounded_queries
+):
+    """A8W4's "asm" backend writes MXFP8 output: `_forward` decides it once,
+    allocates the planes the break writes through, and projects them as the
+    fused mode does."""
+    calls = []
+    probes = []
+    planes = (
+        torch.empty(2, 1, 32, dtype=torch.float8_e4m3fn),
+        torch.empty(2, 1, 1, dtype=torch.float8_e8m0fnu),
+    )
+
+    class Attention:
+        _use_fused_attention = staticmethod(lambda *args: False)
+        heads = 2
+        head_dim = 16
+
+        def _use_a8w4_attention(self, query, cache):
+            probes.append((query.shape, query.device, cache))
+            return "asm"
+
+        def _fused_output_buffers(self, rows, device):
+            assert rows == 2 and device == hidden.device
+            return planes
+
+        def _atom_v41_attend_block(self, *args, **kwargs):
+            calls.append((args, kwargs))
+
+    attention = Attention()
+    attention._project_out = Mock()
+    attention._project_quantized_out = Mock(return_value=object())
+    hidden = torch.empty(1, 2, 32, dtype=torch.bfloat16)
+    cache = SimpleNamespace(rope_positions=Mock())
+    queries = SimpleNamespace(rows=torch.arange(2)) if bounded_queries else None
+
+    output = plugin_attention._forward(
+        attention, hidden, None, cache, object(), object(), queries
+    )
+
+    ((args, kwargs),) = calls
+    # The query's shape stands in for the real one: no row data is allocated.
+    assert probes == [(torch.Size((1, 2, 2, 16)), hidden.device, cache)]
+    assert args[0] is planes[0]
+    assert kwargs["backend"] == "asm" and kwargs["fused"] is False
+    crossed = kwargs["attn_out_scale"]
+    assert crossed.dtype == torch.uint8
+    assert crossed.data_ptr() == planes[1].data_ptr()
+    assert crossed.shape == planes[1].shape
+    attention._project_quantized_out.assert_called_once_with(
+        planes[0], planes[1], torch.Size((1, 2)), hidden.dtype
+    )
+    attention._project_out.assert_not_called()
+    assert output is attention._project_quantized_out.return_value
 
 
 def test_plugin_attend_block_restores_the_mx_scale(plugin_attention):
@@ -457,6 +525,7 @@ def test_the_copy_still_covers_both_dispatch_arms():
         "rope_quant_window",
         "norm_rope_quant_window",
         "fused_sparse_attn_v41_paged_2src",
+        "sparse_attn_v41_a8w4_qo",
         "_project_quantized_out",
     ):
         assert name in copy, f"the attention copy lost {name}"
@@ -813,8 +882,9 @@ def test_plugin_attend_block_rejects_output_mode_mismatch(
         )
 
 
+@pytest.mark.parametrize("fused,backend", [(True, None), (False, "asm")])
 def test_plugin_fused_idle_replay_initializes_both_planes(
-    plugin_attention, core_attention
+    plugin_attention, core_attention, fused, backend
 ):
     values = torch.full((2, 1, 32), 255, dtype=torch.uint8).view(torch.float8_e4m3fn)
     scales = torch.full((2, 1, 1), 255, dtype=torch.uint8)
@@ -829,7 +899,8 @@ def test_plugin_fused_idle_replay_initializes_both_planes(
         None,
         None,
         attn_out_scale=scales,
-        fused=True,
+        fused=fused,
+        backend=backend,
     )
     assert values.view(torch.uint8).count_nonzero() == 0
     assert torch.all(scales == 127)
