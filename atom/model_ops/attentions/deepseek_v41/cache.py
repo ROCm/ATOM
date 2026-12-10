@@ -12,6 +12,7 @@ from atom.model_ops.attentions.deepseek_v41.planes import (
     prefill_window,
     reset_windows,
     split_source,
+    stage_bf16_prefix,
     write_window_planes,
 )
 from atom.model_ops.attentions.pool_layout.entry_arena import EntryMajorArena
@@ -1286,6 +1287,24 @@ class PagedAttentionCache:
             step.window_rows = build_window_rows(step, self.geometry, window, eptr)
         return prefix[0], pptr, step.window_rows, eptr
 
+    def compact_prefill_inputs(self, spec, step):
+        """Build logical CSR once per selection group. Gather fresh KV for each layer."""
+        pages = (
+            step.requests[0].end + self.geometry.block_size - 1
+        ) // self.geometry.block_size
+        main_rows = pages * self.geometry.rows_per_page(spec.ratio)
+        first = spec.index_group_start if spec.index_group_size > 1 else spec.layer_id
+        key = (first, "compact_bf16")
+        if key not in step.group_indices:
+            step.group_indices[key] = self._index_group(
+                spec, step, first, 1, compact_main_rows=main_rows
+            )
+        prefix, pp, extend, ep = step.group_indices[key]
+        pool = stage_bf16_prefix(
+            self.pool, step, self.geometry, spec, self.num_pages, main_rows
+        )
+        return pool, (prefix[0], pp, extend, ep)
+
     def main_view(self, owner):
         if not self.window_fp8:
             return self.pool
@@ -1325,7 +1344,9 @@ class PagedAttentionCache:
             ]
         return [self.state_bytes[slot]]
 
-    def _index_group(self, spec, step, first, layers, *, a8w4=False):
+    def _index_group(
+        self, spec, step, first, layers, *, a8w4=False, compact_main_rows=None
+    ):
         """One build covering `layers` consecutive layers from `first`.
 
         The per-layer ring offset is read off the geometry rather than
@@ -1349,4 +1370,5 @@ class PagedAttentionCache:
             layers,
             stride,
             split=True if a8w4 else None,
+            compact_main_rows=compact_main_rows,
         )

@@ -617,6 +617,8 @@ def _attend_block(
     # A forked compressor was already waited at the scorer, on whichever
     # stream that ran; joining it again costs one wait and keeps one rule.
     join_stream(self.index_stream, self.compress_stream)
+    # vLLM keeps its paged BF16 source here. The logical-page gather in
+    # core was measured for SGLang and produces the same attention rows.
     prefix, prefix_indptr, second, second_indptr = (
         cache.attention_indices(self.spec, step, a8w4=a8w4)
         if queries is None

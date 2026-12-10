@@ -3,7 +3,7 @@
 # Copyright (c) 2026 ATOM Project Contributors
 """Direct A8W4 attention through ATOM's quantized producers and CSR builder."""
 
-from types import SimpleNamespace
+from types import MethodType, SimpleNamespace
 
 import pytest
 import torch
@@ -228,6 +228,7 @@ def test_gfx950_preserves_requested_cache_and_attention(
         attn_sink=case.sink,
         softmax_scale=512**-0.5,
     )
+    owner._compact_bf16_prefill = MethodType(Attention._compact_bf16_prefill, owner)
     owner._use_a8w4_attention = lambda query, cache: Attention._use_a8w4_attention(
         owner, query, cache
     )
@@ -313,8 +314,6 @@ def test_gfx950_preserves_requested_cache_and_attention(
 def test_native_token_graph_replays_different_request_counts(
     cache_dtype, capture_empty, side_stream, a8w4, monkeypatch
 ):
-    from types import MethodType
-
     from atom.models.deepseek_v41.attention import Attention, _live_step
     from atom.utils import forward_context
     from atom.utils.region_graph import TokenGraph, eager_region
@@ -430,6 +429,7 @@ def test_native_token_graph_replays_different_request_counts(
         "_prepare_attention",
         "_prepare_attention_live",
         "_attention_inputs",
+        "_compact_bf16_prefill",
         "_attend",
     ):
         setattr(owner, name, MethodType(getattr(Attention, name), owner))
