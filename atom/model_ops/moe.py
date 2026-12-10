@@ -4358,6 +4358,7 @@ class FusedMoE(torch.nn.Module):
             if (
                 w2_scale_group is not None
                 and source_quant_type == QuantType.per_1x32
+                and source_quant_dtype == dtypes.fp4x2
                 and source.numel() > _MXFP4_DECODE_CHUNK_BYTES
             ):
                 bf16 = _dequant_mxfp4_bounded(source, scale)

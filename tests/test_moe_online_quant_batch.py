@@ -710,3 +710,42 @@ def test_bounded_mxfp4_decode_matches_eager_across_experts(monkeypatch):
     actual = moe_mod._dequant_mxfp4_bounded(source, scales)
     assert calls == [192, 192, 192, 192, 128]
     assert torch.equal(actual.view(torch.uint8), reference.view(torch.uint8))
+
+
+def test_row_max_batch_decodes_mxfp8_as_eight_bit_values(monkeypatch):
+    # MXFP8 shares the 1x32 scale layout with MXFP4. Its bytes each hold one value.
+    inter, hidden = 32, 64
+    dtype = torch.float8_e4m3fnuz
+    gate = torch.full((1, 2 * inter, hidden), 2.0).to(dtype)
+    down = torch.full((1, hidden, inter), 3.0).to(dtype)
+    gate_scale = torch.full((1, 2 * inter, hidden // 32), 128, dtype=torch.uint8)
+    down_scale = torch.full((1, hidden, inter // 32), 129, dtype=torch.uint8)
+    layer = SimpleNamespace(
+        local_num_experts=1,
+        intermediate_size_per_partition=inter,
+        w13_weight=torch.empty(gate.shape),
+        w2_weight=torch.empty(down.shape),
+        w13_weight_scale=torch.empty(gate.shape[:2]),
+        w2_weight_scale=torch.empty(down.shape[:2]),
+    )
+    monkeypatch.setattr(moe_mod, "_MXFP4_DECODE_CHUNK_BYTES", 16)
+    monkeypatch.setattr(torch.distributed, "all_reduce", lambda *args, **kwargs: None)
+    monkeypatch.setattr(
+        moe_mod,
+        "quant_weight_online",
+        lambda x, **kwargs: (x, x.new_ones((x.shape[0], 1))),
+    )
+    FusedMoE._online_quant_row_local_batched(
+        layer,
+        gate,
+        down,
+        gate_scale,
+        down_scale,
+        QuantType.per_1x32,
+        dtype,
+        QuantType.per_Token,
+        dtype,
+        w2_scale_group=object(),
+    )
+    assert (layer.w13_weight == 4).all()
+    assert (layer.w2_weight == 12).all()
