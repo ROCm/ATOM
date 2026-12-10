@@ -297,6 +297,9 @@ class EngineCore:
                     f"{self.label}: cudagraph capture{decode_sizes} cost: {cap_cost:.2f} "
                     f"seconds, pool: {pool_bytes / (1 << 30):.2f}GB"
                 )
+            elif config.enforce_eager:
+                # Eager mode has no graph capture to finish startup priming.
+                self.runner_mgr.call_func("warmup_kv_cache", wait_out=True)
             # Fixed once the model is loaded, so asked once.
             unavailable = (
                 ask_what_runners_cannot_take(self.runner_mgr, self.label)

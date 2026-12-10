@@ -959,18 +959,32 @@ head TP size 1, a sharded `ATOM_DP_LM_HEAD_MODE`, and a vocabulary divisible
 by a DP group larger than one. Enabling DPA alone does not select that head.
 The decode request count is bounded by both the sequence limit and the per-engine
 `max_num_batched_tokens` divided by the full verification width (K+1 with DSpark,
-1 without speculation). Allocator caches are retained across the sampled shapes.
+1 without speculation). Each phase retains allocator cache across its own sampled shapes.
+With or without DPA, bounded intermediate mixed and decode layouts also
+contribute to the live and non-PyTorch peaks. All workspace layouts run at
+short context. Intermediate layouts with prefill also run at long context:
+their context-sized paged-index metadata remains live during the decode
+segment. The maximum layouts run at long context in a separate cold-cache
+pass that measures retained priming cache. Intermediate pure-decode probes
+run only at short context; their transient workspace does not scale with
+history length.
 
 Old history can share a read-only zero page during this allocation profile;
 current writes use private pages and state slots. Temporary KV bindings are
-released before allocating the serving pool. The budget uses the measured
-allocation/cache high-water mark with temporary KV subtracted, along with
+released before allocating the serving pool. The budget takes the larger of
+the measured live peak and the cache retained by a separate cold-cache run
+of the same ordered shapes used for serving priming, with temporary KV subtracted.
+It also includes
 the non-PyTorch and safety allowances. The graph estimate is saved from
 ordinary warmup before the eager mixed sweep; mixed workspace is counted
 once, without increasing graph-pool estimates. The sweep returns its peak
 and non-PyTorch usage to a single final KV budget calculation. There is no fixed
 5% mixed reserve. The sampled peak is configuration-dependent; it does not
-prove that every future allocator fragmentation pattern is bounded.
+prove that every future allocator fragmentation pattern is bounded. The graph
+pool is separate from the retained eager cache; its existing estimate remains
+an estimate, not a measured upper bound. Retained eager blocks cannot supply
+the graph pool during capture, so capture-time headroom still needs validation
+for the configured graph buckets and memory utilization.
 
 With multiple DP ranks, warmup also forwards a maximum schedulable pure decode
 batch before KV sizing, even with mixed disabled. Dummy decode does not access
@@ -983,3 +997,29 @@ DP (`-dp N -tp 1`), not only `--enable-dp-attention`.
 The decode shape uses the scheduler's full per-engine token and sequence bounds,
 not the DP-divided prefill warmup budget. P/D producers use one token per request
 without verification, even when a drafter is configured.
+
+After allocating serving KV, mixed startup discards free cache left by KV
+initialization, matching the profile's cold-cache priming pass. It then primes
+the allocator on that pool before recording graphs, retaining the cache between
+priming steps and through capture. It covers the largest prefill and decode segments,
+including full-width DP-unified pure decode and both full-width and q=1 mixed
+verification under DSpark. KV is allocated first so long-lived KV tensors do not split the large
+free blocks intended for eager forwards. Native `ReqGraph` and `DraftGraph`
+captures retain this cache in a scoped capture mode; native prefill recording
+also keeps it. Direct model-owned `torch.cuda.graph` captures are outside this
+retention scope.
+There is no additional post-capture warmup, persistent mixed attention
+workspace, or change to capture behavior with mixed disabled. Eager mode
+performs the same priming without graph capture. Synthetic request history
+and writes into KV/state are cleared in place. If the serving pool cannot back
+all synthetic layouts, all ranks skip priming together and log the constraint.
+Skipped priming uses ordinary cache-clearing capture behavior. Cache retention
+is selected by successful priming, rather than by the mixed flag alone.
+Rollout wake repeats priming when released graphs are recaptured: sleep may
+have released serving KV and allocator cache. This adds the same synthetic
+forward work to wake as to startup.
+
+The workspace probes' cache high-water mark is reported separately: that history
+is discarded, while the measured priming cache is included in the budget. The
+largest-first ordering is a warmup policy, not a guarantee that every possible
+request history will run without cache growth or allocation retries.
