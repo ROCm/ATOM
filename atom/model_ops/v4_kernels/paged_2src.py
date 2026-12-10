@@ -570,15 +570,15 @@ def _sparse_attn_v4_split_combine_kernel(
     )
 
 
-# Split-KV for few-token CSA steps: about two programs per CU, at least
-# `_SPLIT_MIN_KEYS` keys per split. A short list of split counts
-# bounds the compiled variants.
+# Generic split-KV policy for few-token CSA steps: about two programs per CU.
+# MI308X also uses the measured split counts below. Both policies cap their
+# split count to keep at least `_SPLIT_MIN_KEYS` keys per split.
 _SPLIT_COUNTS = (20, 10, 5, 3, 2)
 _SPLIT_MIN_KEYS = 32
 _SPLIT_BLOCK_K = 16
 _COMBINE_BLOCK_DC = 64  # D columns per combine program
 
-# gfx942 with 80 CUs (MI308X), one head block a token (16 local heads at TP4):
+# gfx942 with 80 CUs (MI308X), 16 local heads at TP4:
 # `(max tokens, splits, warps)`, measured cache-cold on DeepSeek-V4.1 decode and
 # DSpark verify steps (512 top-k + 128 window keys a token, BF16 KV, contexts
 # 4K and 30K). A step fills about two programs a CU, then pays a partial wave
@@ -586,9 +586,8 @@ _COMBINE_BLOCK_DC = 64  # D columns per combine program
 # programs, leaves a 96- to 384-token verify unsplit at 1.3-1.8x the time.
 # Widths past the table keep the generic policy.
 #
-# Warps: the split kernel's 16-key tile on two warps instead of four where a
-# step has about 250 programs (tokens x splits) or more; same tile, so the same
-# reduction order and the same output bit for bit. Replayed served calls (CUDA
+# On the 640-key workloads, the wide steps favor two warps per 16-key tile.
+# Changing the warp count keeps the tile and reduction order. Replayed calls (CUDA
 # graphs, cache-cold, contexts 4K/16K/30K, ratio-1 and ratio-2 layers), split +
 # combine us, four -> two warps: verify 96 rows 139.4 -> 121.2, 192: 262.7 ->
 # 213.7, 288: 381.9 -> 309.2, 384: 479.6 -> 424.1; decode 56-64 rows -15%;
@@ -615,27 +614,22 @@ _GFX942_80CU_SPLITS = (
 )
 
 
-def _gfx942_80cu_split_row(tokens: int, head_blocks: int) -> tuple[int, int] | None:
+def _gfx942_80cu_split_row(tokens: int, heads: int) -> tuple[int, int] | None:
     """`(splits, warps)` of the MI308X table for a step of `tokens`, if any."""
-    if (
-        not tokens
-        or head_blocks != 1
-        or get_gfx_runtime() != "gfx942"
-        or _cu_count() != 80
-    ):
+    if not tokens or heads != 16 or get_gfx_runtime() != "gfx942" or _cu_count() != 80:
         return None
     return next(
         ((s, w) for width, s, w in _GFX942_80CU_SPLITS if tokens <= width), None
     )
 
 
-def _csa_num_splits(tokens: int, head_blocks: int, avg_keys: float) -> int:
+def _csa_num_splits(tokens: int, heads: int, avg_keys: float) -> int:
     cap = max(1, int(avg_keys // _SPLIT_MIN_KEYS))
-    row = _gfx942_80cu_split_row(tokens, head_blocks)
+    row = _gfx942_80cu_split_row(tokens, heads)
     if row is not None:
         return min(row[0], cap)
     target = 2 * _cu_count()
-    programs = tokens * head_blocks
+    programs = tokens * triton.cdiv(heads, _BLOCK_H)
     if not programs or programs >= target // 2:
         return 1
     want = -(-target // programs)
@@ -707,7 +701,7 @@ def _sparse_attn_v4_paged_2src_triton(
     num_splits = (
         _csa_num_splits(
             T,
-            triton.cdiv(H, block_h),
+            H,
             avg_prefix_len + kv_indices_extend.numel() / max(T, 1),
         )
         if use_csa_fast_kernel
@@ -715,9 +709,11 @@ def _sparse_attn_v4_paged_2src_triton(
     )
     if num_splits > 1:
         head_blocks = triton.cdiv(H, block_h)
-        row = _gfx942_80cu_split_row(T, head_blocks)
+        row = _gfx942_80cu_split_row(T, H)
         if row is not None:
-            num_warps = row[1]
+            # For the 54–64-row bucket a short prefix can cap five splits
+            # to two. Four warps are faster there; three splits favor two.
+            num_warps = 4 if T <= 64 and num_splits == 2 else row[1]
         part_acc = torch.empty(
             (T * num_splits * H, block_d), device=q.device, dtype=torch.float32
         )
