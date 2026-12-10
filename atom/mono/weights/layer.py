@@ -98,10 +98,16 @@ def _fp8_linear_weight(
     least ``logical_rows`` rows of ``logical_cols``, and output padding that
     keeps the logical rows. Returns the weight Parameter."""
 
+    # Read tolerantly, as main's PTPC check did: other models' binds (and their
+    # CPU fakes) pass layer stand-ins that do not carry every LinearBase field.
     weight = linear.weight
-    _need(linear.quant_type.name == quant, f"{name} must use {what}")
+    params_dtype = getattr(linear, "params_dtype", None)
     _need(
-        linear.params_dtype in _E4M3_DTYPES and weight.dtype == linear.params_dtype,
+        getattr(getattr(linear, "quant_type", None), "name", None) == quant,
+        f"{name} must use {what}",
+    )
+    _need(
+        params_dtype in _E4M3_DTYPES and weight.dtype == params_dtype,
         f"{name} must use E4M3 FP8 weights",
     )
     _need(
@@ -112,8 +118,8 @@ def _fp8_linear_weight(
     )
     # `_output_size_before_padding` is set only when the output was padded
     _need(
-        not linear.is_output_padded
-        or linear._output_size_before_padding == logical_rows,
+        not getattr(linear, "is_output_padded", False)
+        or getattr(linear, "_output_size_before_padding", None) == logical_rows,
         f"{name} output padding does not preserve {logical_rows} logical rows",
     )
     return weight
