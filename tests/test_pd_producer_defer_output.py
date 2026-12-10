@@ -15,6 +15,11 @@ PP and RapidServe decode left as they are, the prefill delayer's decode load,
 the producer wiring through the real constructor (`add` and `extend`), the
 runner taking owed ids (idle, middle-chunk forward, drafts), the engine's idle
 sites, and the final-chunk events from record to state copy. CPU only.
+
+A producer whose attention keeps recurrent state defers only under
+`ATOM_PD_PRODUCER_DEFER_OUTPUT=1`; this module sets it for every test (the
+machinery it covers is what that flag turns on) except the default-rule tests,
+which clear it.
 """
 
 import logging
@@ -41,6 +46,7 @@ from atom.model_engine.scheduler import (
 )
 from atom.model_engine.sequence import SequenceStatus
 from atom.sampling_params import SamplingParams
+from atom.utils.selector import Family
 
 PRODUCER = {"kv_connector": "mooncake", "kv_role": "kv_producer"}
 CONSUMER = {"kv_connector": "mooncake", "kv_role": "kv_consumer"}
@@ -50,7 +56,155 @@ def _cfg(kv, pp=1):
     return SimpleNamespace(pipeline_parallel_size=pp, kv_transfer_config=kv)
 
 
-# ── defers_output ───────────────────────────────────────────────────────────
+@pytest.fixture(autouse=True)
+def _producer_defer_flag(monkeypatch):
+    monkeypatch.setenv("ATOM_PD_PRODUCER_DEFER_OUTPUT", "1")
+
+
+_RECURRENT = [f for f in Family if f.has_recurrent_state]
+_PAGED = [f for f in Family if not f.has_recurrent_state]
+
+
+# ── defers_output: the default rule (flag unset) ────────────────────────────
+
+
+@pytest.mark.parametrize("family", _RECURRENT)
+def test_default_a_recurrent_state_producer_does_not_defer(monkeypatch, family):
+    monkeypatch.delenv("ATOM_PD_PRODUCER_DEFER_OUTPUT")
+    assert defers_output(_cfg(PRODUCER), family) is False
+    assert is_deferred_pd_producer(_cfg(PRODUCER), family) is False
+
+
+def test_default_covers_deepseek_v41():
+    """DeepSeek-V4.1 (CSA2) is one of them: its P/D producer runs undeferred."""
+    assert Family.CSA2 in _RECURRENT
+
+
+@pytest.mark.parametrize("family", _PAGED)
+def test_default_a_paged_producer_defers(monkeypatch, family):
+    monkeypatch.delenv("ATOM_PD_PRODUCER_DEFER_OUTPUT")
+    assert defers_output(_cfg(PRODUCER), family) is True
+    assert is_deferred_pd_producer(_cfg(PRODUCER), family) is True
+
+
+@pytest.mark.parametrize("family", list(Family))
+@pytest.mark.parametrize("kv", [CONSUMER, {}, None])
+def test_default_a_non_producer_defers_whatever_the_family(monkeypatch, kv, family):
+    monkeypatch.delenv("ATOM_PD_PRODUCER_DEFER_OUTPUT")
+    assert defers_output(_cfg(kv), family) is True
+    assert defers_output(_cfg(kv, pp=2), family) is False
+
+
+def test_default_resolves_the_family_from_the_config(monkeypatch):
+    """Without `family` (the scheduler has no runner) it is read off
+    `hf_config`, as the runner reads it."""
+    monkeypatch.delenv("ATOM_PD_PRODUCER_DEFER_OUTPUT")
+    config = SimpleNamespace(
+        pipeline_parallel_size=1, kv_transfer_config=PRODUCER, hf_config=object()
+    )
+    with (
+        mock.patch.object(sched_mod, "get_hf_text_config"),
+        mock.patch.object(sched_mod, "attn_family", return_value=Family.CSA2),
+    ):
+        assert defers_output(config) is False
+        assert is_deferred_pd_producer(config) is False
+    with (
+        mock.patch.object(sched_mod, "get_hf_text_config"),
+        mock.patch.object(sched_mod, "attn_family", return_value=Family.MHA),
+    ):
+        assert defers_output(config) is True
+
+
+@pytest.mark.parametrize("raw", ["0", "", "off", "false"])
+def test_flag_off_values_keep_the_default(monkeypatch, raw):
+    monkeypatch.setenv("ATOM_PD_PRODUCER_DEFER_OUTPUT", raw)
+    assert defers_output(_cfg(PRODUCER), Family.CSA2) is False
+
+
+@pytest.mark.parametrize("family", list(Family))
+def test_flag_makes_every_producer_defer(family):
+    assert defers_output(_cfg(PRODUCER), family) is True
+    assert is_deferred_pd_producer(_cfg(PRODUCER), family) is True
+    # PP is unchanged by the flag.
+    assert defers_output(_cfg(PRODUCER, pp=2), family) is False
+
+
+def _pre_4289_defers_output(config, family):
+    """`defers_output` as it was on main before #4289 (2a226653e), copied
+    verbatim apart from taking `family` resolved: the default must match it."""
+    if getattr(config, "pipeline_parallel_size", 1) > 1:
+        return False
+    if not sched_mod.kv_config_has_producer(
+        getattr(config, "kv_transfer_config", {}) or {}
+    ):
+        return True
+    return not family.has_recurrent_state
+
+
+def test_default_a_dsv41_flash_producer_does_not_defer(monkeypatch):
+    """A DeepSeek-V4.1-Flash P/D producer as deployed: Mooncake P/D plus the
+    Mooncake Store offload connector, PP=1, CSA2 attention resolved from the
+    HF config's architecture. Undeferred by default, deferred with the flag."""
+    monkeypatch.delenv("ATOM_PD_PRODUCER_DEFER_OUTPUT")
+    hf = SimpleNamespace(
+        model_type="deepseek_v41", architectures=["DeepseekV41ForCausalLM"]
+    )
+    config = SimpleNamespace(
+        pipeline_parallel_size=1,
+        kv_transfer_config={
+            "kv_connector": "multi",
+            "connectors": [
+                {"kv_connector": "mooncake", "kv_role": "kv_producer"},
+                {"kv_connector": "mooncake_store", "kv_role": "kv_both"},
+            ],
+        },
+        hf_config=hf,
+    )
+    with mock.patch.object(sched_mod, "get_hf_text_config", side_effect=lambda c: c):
+        assert sched_mod.attn_family(hf) is Family.CSA2
+        assert defers_output(config) is False
+        assert is_deferred_pd_producer(config) is False
+        monkeypatch.setenv("ATOM_PD_PRODUCER_DEFER_OUTPUT", "1")
+        assert defers_output(config) is True
+        assert is_deferred_pd_producer(config) is True
+
+
+@pytest.mark.parametrize("pp", [1, 2, 4])
+@pytest.mark.parametrize("family", list(Family))
+@pytest.mark.parametrize(
+    "kv",
+    [
+        PRODUCER,
+        CONSUMER,
+        {"kv_connector": "mooncake", "kv_role": "kv_both"},
+        {
+            "kv_connector": "multi",
+            "connectors": [
+                {"kv_connector": "mooncake", "kv_role": "kv_producer"},
+                {"kv_connector": "mooncake_store", "kv_role": "kv_both"},
+            ],
+        },
+        {},
+        None,
+    ],
+)
+def test_default_matches_main_before_4289(monkeypatch, kv, family, pp):
+    """Flag unset, the rule is the pre-#4289 one for every role x family x PP,
+    with the family passed (runner) or resolved from the config (scheduler)."""
+    monkeypatch.delenv("ATOM_PD_PRODUCER_DEFER_OUTPUT")
+    config = SimpleNamespace(
+        pipeline_parallel_size=pp, kv_transfer_config=kv, hf_config=object()
+    )
+    expected = _pre_4289_defers_output(config, family)
+    assert defers_output(config, family) is expected
+    with (
+        mock.patch.object(sched_mod, "get_hf_text_config"),
+        mock.patch.object(sched_mod, "attn_family", return_value=family),
+    ):
+        assert defers_output(config) is expected
+
+
+# ── defers_output: under ATOM_PD_PRODUCER_DEFER_OUTPUT=1 ────────────────────
 
 
 @pytest.mark.parametrize("kv", [PRODUCER, CONSUMER, {}])
@@ -544,6 +698,35 @@ def test_the_producer_wiring_arms_only_on_a_producer(seq_factory, role, admit):
     # The producer holds it for its T0; elsewhere it is an ordinary decode.
     assert (seq.id in sched._inflight_token_block) is producer
     assert (seq.id in _scheduled_ids(sched.schedule())) is not producer
+
+
+def test_default_an_undeferred_recurrent_producer_still_caps_handoff(
+    monkeypatch, seq_factory
+):
+    """Flag unset, a recurrent-state producer (DeepSeek-V4.1 CSA2) runs
+    undeferred but still caps a handoff request at `max_tokens` 1: it
+    finishes on T0 and is never decoded on P, so the handed-off state is not
+    advanced past T0. No hold, so no watchdog."""
+    monkeypatch.delenv("ATOM_PD_PRODUCER_DEFER_OUTPUT")
+    with (
+        mock.patch.object(sched_mod, "get_hf_text_config"),
+        mock.patch.object(sched_mod, "attn_family", return_value=Family.CSA2),
+    ):
+        sched = _producer_sched()
+    assert not sched.is_deferred_out
+    assert sched.caps_handoff_output and sched._producer_watch is None
+    seq = seq_factory(list(range(10, 16)), sampling_params=SamplingParams(max_tokens=8))
+    seq.kv_transfer_params = {"do_remote_decode": True}
+    sched.add(seq)
+    assert seq.max_tokens == 1
+    batch, seqs = sched.schedule()
+    assert batch.total_seqs_num_prefill == 1 and seq.id in seqs
+    finished = sched.postprocess(
+        list(seqs.values()), _out([(seq.id, (42,))], deferred=False), batch=batch
+    )
+    assert finished == [seq] and list(seq.output_tokens) == [42]
+    assert not sched._inflight_token_block
+    assert seq.id not in _scheduled_ids(sched.schedule())
 
 
 def test_a_producer_under_pp_is_left_as_it_was(seq_factory):
