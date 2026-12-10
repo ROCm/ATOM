@@ -79,7 +79,7 @@ pub fn to_vllm_decode_leg(
 
 /// `data_parallel_rank` is sent where the HTTP path sends
 /// `X-data-parallel-rank`. smg-grpc-servicer 0.5.5 does not know the field
-/// and ignores it, so nothing relies on it (see `vllm::PrefillRankPin`).
+/// and ignores it, so nothing relies on it (see `vllm::PrefillTransport`).
 fn to_vllm_pd_leg(
     payload: &GenerationPayload,
     kv_transfer_params: &serde_json::Value,

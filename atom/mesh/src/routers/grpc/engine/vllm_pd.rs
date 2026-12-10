@@ -144,11 +144,21 @@ async fn vllm_client(
 ) -> Result<VllmEngineClient, EngineError> {
     match get_grpc_client_from_worker(worker).await {
         Ok(GrpcClient::Vllm(client)) => Ok(client),
-        Ok(GrpcClient::Sglang(_) | GrpcClient::Atom(_)) => Err(EngineError::Prefill(format!(
-            "{role} worker {} is not a vLLM gRPC worker, but the router routes vLLM P/D (--backend vllm)",
-            worker.url()
-        ))),
-        Err(_) => Err(EngineError::ConnectionAcquireFailed(worker.url().to_string())),
+        // The router refuses such workers at startup (`GrpcPDRouter::new`).
+        Ok(GrpcClient::Sglang(_) | GrpcClient::Atom(_)) => {
+            let message = format!(
+                "{role} worker {} is not a vLLM gRPC worker, but the router routes vLLM P/D (--backend vllm)",
+                worker.url()
+            );
+            Err(if role == "decode" {
+                EngineError::DecodeError(message)
+            } else {
+                EngineError::Prefill(message)
+            })
+        }
+        Err(_) => Err(EngineError::ConnectionAcquireFailed(
+            worker.url().to_string(),
+        )),
     }
 }
 
@@ -188,13 +198,18 @@ fn kv_wait_timeout() -> Option<Duration> {
 type PrefillOutcome = Result<(), EngineError>;
 
 /// A prefill leg running in its own task (see the module docs). The task
-/// holds P's load until P ends.
+/// holds P's load until P ends. Dropping it -- the pair ended, or the dispatch
+/// was dropped because the client went away -- releases the leg, or aborts it
+/// when `abort_on_release` is set.
 struct PrefillTask {
     outcome: oneshot::Receiver<PrefillOutcome>,
     /// Sending aborts the leg; dropping it releases the leg to finish alone.
     stop: Option<oneshot::Sender<()>>,
     /// The leg ended by the length cap: nothing is left to watch.
     finished: bool,
+    /// Abort rather than release an unfinished leg on drop
+    /// (`ATOMESH_VLLM_PD_ABORT_RELEASED_PREFILL`).
+    abort_on_release: bool,
 }
 
 impl PrefillTask {
@@ -203,6 +218,7 @@ impl PrefillTask {
         worker: String,
         load: Option<WorkerLoadGuard>,
         request_id: String,
+        abort_on_release: bool,
     ) -> Self {
         let (outcome_tx, outcome) = oneshot::channel();
         let (stop, mut stop_rx) = oneshot::channel::<()>();
@@ -233,6 +249,7 @@ impl PrefillTask {
             outcome,
             stop: Some(stop),
             finished: false,
+            abort_on_release,
         }
     }
 
@@ -246,12 +263,15 @@ impl PrefillTask {
         }
         Poll::Ready(outcome)
     }
+}
 
-    /// The pair no longer needs the leg (decode completed, failed, or the
-    /// client went away): let it finish, or abort it if so configured.
-    fn release(mut self) {
+impl Drop for PrefillTask {
+    /// The pair no longer needs the leg (decode completed or failed, or the
+    /// client went away, at any point): let it finish, or abort it if so
+    /// configured.
+    fn drop(&mut self) {
         if let Some(stop) = self.stop.take() {
-            if !self.finished && abort_released_prefill() {
+            if !self.finished && self.abort_on_release {
                 let _ = stop.send(());
             }
         }
@@ -381,6 +401,7 @@ pub(crate) async fn dispatch_vllm_mooncake(
         prefill.url().to_string(),
         prefill_load,
         payload.request_id.clone(),
+        abort_released_prefill(),
     );
     let mut decode_call = VllmCall::new(decode_client, decode_req);
     // Armed once prefill finished, when a KV wait timeout is set.
@@ -400,7 +421,7 @@ pub(crate) async fn dispatch_vllm_mooncake(
                         transport = is_transport_failure(&status),
                         "vLLM decode failed; releasing prefill"
                     );
-                    prefill_task.release();
+                    drop(prefill_task);
                     return Err(leg_error(ProtoErrorRole::Decode, decode.url(), status));
                 }
             },
@@ -465,11 +486,10 @@ impl VllmPair {
         &mut self,
         item: Result<TokenChunk, EngineError>,
     ) -> Poll<Option<<Self as Stream>::Item>> {
-        // Dropping decode unread aborts it, unless it completed.
+        // Dropping decode unread aborts it, unless it completed; dropping a
+        // prefill still running releases (or aborts) it.
         self.decode = None;
-        if let Some(prefill) = self.prefill.take() {
-            prefill.release();
-        }
+        self.prefill = None;
         Poll::Ready(Some(item))
     }
 }
@@ -518,16 +538,6 @@ impl TokenSource for VllmPair {
     fn mark_completed(&mut self) {
         if let Some(d) = self.decode.as_mut() {
             d.mark_completed();
-        }
-    }
-}
-
-impl Drop for VllmPair {
-    fn drop(&mut self) {
-        // The client went away mid-reply: decode is aborted as it drops;
-        // prefill is released (module docs).
-        if let Some(prefill) = self.prefill.take() {
-            prefill.release();
         }
     }
 }

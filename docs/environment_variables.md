@@ -840,7 +840,7 @@ rank configuration, deployment requirements, and registration lifetime.
 
 ## atomesh: vLLM P/D over gRPC
 
-Read by the atomesh router (`atom/mesh`, `routers/grpc/engine/vllm_engine.rs` and `vllm_pd.rs`), not by ATOM, once per router process. They apply to `vllm serve --grpc` workers routed with `--backend vllm --pd-disaggregation`.
+Read by the atomesh router (`atom/mesh`, `routers/grpc/engine/vllm_engine.rs` and `vllm_pd.rs`), not by ATOM, once per router process. `ATOMESH_VLLM_GRPC_CONNECTIONS` and the connection settings (fixed 256 KiB stream and 512 MiB connection windows instead of h2's adaptive window, keepalive, a 10 s connect timeout) apply to every `vllm serve --grpc` worker the router reaches; the `ATOMESH_VLLM_PD_*` variables apply to workers routed with `--backend vllm --pd-disaggregation`.
 
 | Variable | Type | Default | Description |
 |----------|------|---------|-------------|

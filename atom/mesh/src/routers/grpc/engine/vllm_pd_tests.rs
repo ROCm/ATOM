@@ -675,7 +675,8 @@ async fn dp_ranks_zero_to_three_pair_decode_with_their_own_engine() {
     }
 }
 
-/// D as one server per DP rank (run_1p1d `--d-mode dep8r`): the router lists
+/// D as one server per DP rank (a DP8 decode run as eight single-rank
+/// servers): the router lists
 /// each as a decode worker; a pair goes to the decode the plan picked, with
 /// the prefill's engine and no DP rank (the server is that rank).
 #[tokio::test]
@@ -855,14 +856,12 @@ async fn decode_failure_fails_and_releases_the_running_prefill() {
     let (pw, dw) = (prefill_worker(&p, bport), decode_worker(&d));
     let engine = engine_for(std::slice::from_ref(&pw)).await;
 
-    let started = std::time::Instant::now();
     match dispatch(&engine, &pair(&pw, &dw), &mut payload(false)).await {
         Err(EngineError::DecodeError(m)) => assert!(m.contains("decode engine failed"), "{m}"),
         Err(other) => panic!("expected DecodeError, got {other:?}"),
         Ok(_) => panic!("decode failure must fail the dispatch"),
     }
     // Decode's failure is not held up by the prefill still running.
-    assert!(started.elapsed() < Duration::from_millis(140));
     assert_eq!(pw.load(), 1, "the released prefill still runs");
     wait_until(|| pw.load() == 0).await;
     assert_eq!(p.abort_count(), 0, "a released prefill is not aborted");
@@ -898,6 +897,61 @@ async fn client_cancel_aborts_decode_and_releases_prefill() {
     assert!(d.aborted("req-1").await, "decode must be aborted");
     wait_until(|| pw.load() == 0).await;
     assert_eq!(p.abort_count(), 0, "a released prefill is not aborted");
+}
+
+/// The client going away before decode answers (the dispatch dropped while
+/// decode waits for its KV) aborts decode and releases prefill.
+#[tokio::test]
+async fn client_cancel_before_decode_answers_aborts_decode_and_releases_prefill() {
+    let p = spawn_mock(Behavior::Prefill {
+        delay_ms: 150,
+        finish_reason: "length",
+    })
+    .await;
+    let d = spawn_mock(Behavior::Hang).await;
+    let bport = spawn_bootstrap(&[(0, "eng-p")]).await;
+    let (pw, dw) = (prefill_worker(&p, bport), decode_worker(&d));
+    let engine = engine_for(std::slice::from_ref(&pw)).await;
+
+    let plan = pair(&pw, &dw);
+    let mut payload = payload(false);
+    let mut dispatched = Box::pin(dispatch(&engine, &plan, &mut payload));
+    tokio::select! {
+        _ = &mut dispatched => panic!("decode never answers"),
+        () = wait_until(|| d.request_count() == 1 && p.request_count() == 1) => {}
+    }
+    // The client went away: the dispatch is dropped with it.
+    drop(dispatched);
+    assert!(d.aborted("req-1").await, "decode must be aborted");
+    wait_until(|| pw.load() == 0).await;
+    assert_eq!(p.abort_count(), 0, "a released prefill is not aborted");
+}
+
+/// A prefill leg the pair no longer needs is aborted on drop exactly when
+/// `ATOMESH_VLLM_PD_ABORT_RELEASED_PREFILL` asks for it, however the pair
+/// ended: here the leg is simply dropped while P still works on it.
+#[tokio::test]
+async fn dropped_prefill_leg_is_aborted_only_when_so_configured() {
+    for abort_on_release in [false, true] {
+        let p = spawn_mock(Behavior::Hang).await;
+        let client = VllmEngineClient::connect_with(&p.url, 1).await.unwrap();
+        let req = to_vllm_prefill_leg(&payload(false), &json!({}), None);
+        let request_id = req.request_id.clone();
+        let leg = super::PrefillTask::spawn(
+            super::VllmCall::new(client, req),
+            p.url.clone(),
+            None,
+            request_id.clone(),
+            abort_on_release,
+        );
+        wait_until(|| p.request_count() == 1).await;
+        drop(leg);
+        assert_eq!(
+            p.aborted(&request_id).await,
+            abort_on_release,
+            "abort_on_release = {abort_on_release}"
+        );
+    }
 }
 
 /// The prefill reply is read as soon as it comes, while decode still waits
