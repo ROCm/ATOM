@@ -2178,7 +2178,8 @@ class KimiKDAAttention(nn.Module):
 
 # K3 post-attention: reduce the attention partial, then run residual and MoE.
 # The registered layer returns (prefix, routed, shared), all [T, H] tensors.
-# Row-shape decisions stay inside this op; sharded steps return sum/real zeros.
+# Row-shape decisions stay inside this op; sharded steps return sum/real zeros,
+# or, when the layer `holds_rows`, this rank's rows of the sum and unset addends.
 
 
 def kimi_k3_post_attention_forward(
@@ -2529,7 +2530,8 @@ class KimiDecoderLayer(nn.Module):
             hidden_states = self.self_attn(positions, hidden_states)
 
         # Replicated steps leave routed/shared adds to the next attn_res.
-        # A row-sharded step returns the whole residual with real zero addends.
+        # A row-sharded step returns the whole residual with real zero addends,
+        # or only this rank's rows and unset addends when it `holds_rows`.
         prefix_sum, hidden_states, shared = self._post_attention(
             hidden_states, prefix_sum, block_residual
         )
