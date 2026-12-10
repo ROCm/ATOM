@@ -4694,6 +4694,7 @@ class FusedMoE(torch.nn.Module):
             and old_w2_data.is_cuda
             and self.intermediate_size_per_partition % _W2_MAX_PAD_COLS == 0
         ):
+            # Only the 80-CU MI308X has been validated for this reduction.
             props = torch.cuda.get_device_properties(old_w2_data.device)
             if (
                 props.gcnArchName.split(":")[0] == "gfx942"
@@ -5565,9 +5566,6 @@ class FusedMoE(torch.nn.Module):
         granularity of the full weight.
         """
         recorded = getattr(self, "_online_w2_scales_span_tp", None)
-        if recorded is None:
-            # Modules restored from an earlier load used the gather flag.
-            recorded = getattr(self, "_online_quant_gathered_w2", None)
         if recorded is not None:
             return recorded
         return self._requires_tp_wide_w2_scales(
