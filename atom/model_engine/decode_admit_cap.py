@@ -14,13 +14,18 @@ already decoding.
 
 ``soft_wait_ms`` > 0 admits a held receive past the cap once it has waited
 that long (bounded by ``max_num_seqs`` as always). Default off: the cap is 0.
+
+``order="shortest"`` (``ATOM_PD_DECODE_ADMIT_ORDER``) lets the landed receive
+with the fewest remaining ``max_tokens`` take a freed row first; ``age_ms`` > 0
+puts receives held at least that long ahead of it (oldest first), so a long
+request cannot starve. Ordering never admits past the cap.
 """
 
 from __future__ import annotations
 
 import logging
 import time
-from typing import Callable
+from collections.abc import Callable
 
 logger = logging.getLogger("atom")
 
@@ -30,6 +35,8 @@ class DecodeAdmitCap:
         self,
         cap: int = 0,
         soft_wait_ms: float = 0.0,
+        order: str = "fifo",
+        age_ms: float = 0.0,
         *,
         clock: Callable[[], float] = time.monotonic,
         log_interval_s: float = 30.0,
@@ -40,8 +47,16 @@ class DecodeAdmitCap:
             raise ValueError(
                 f"ATOM_PD_DECODE_ADMIT_SOFT_WAIT_MS must be >= 0, got {soft_wait_ms}"
             )
+        if order not in ("fifo", "shortest"):
+            raise ValueError(
+                f"ATOM_PD_DECODE_ADMIT_ORDER must be fifo or shortest, got {order!r}"
+            )
+        if age_ms < 0:
+            raise ValueError(f"ATOM_PD_DECODE_ADMIT_AGE_MS must be >= 0, got {age_ms}")
         self.cap = cap
         self.soft_wait_s = soft_wait_ms / 1e3
+        self.order = order
+        self.age_s = age_ms / 1e3
         self._clock = clock
         self._held_since: dict[str, float] = {}
         # counters for the periodic log line
@@ -53,14 +68,33 @@ class DecodeAdmitCap:
         self._last_log = clock()
 
     @classmethod
-    def from_env(cls) -> "DecodeAdmitCap":
+    def from_env(cls) -> DecodeAdmitCap:
         from atom.utils import envs
 
-        return cls(envs.ATOM_PD_DECODE_ADMIT_CAP, envs.ATOM_PD_DECODE_ADMIT_SOFT_WAIT_MS)
+        return cls(
+            envs.ATOM_PD_DECODE_ADMIT_CAP,
+            envs.ATOM_PD_DECODE_ADMIT_SOFT_WAIT_MS,
+            envs.ATOM_PD_DECODE_ADMIT_ORDER,
+            envs.ATOM_PD_DECODE_ADMIT_AGE_MS,
+        )
 
     @property
     def enabled(self) -> bool:
         return self.cap > 0
+
+    @property
+    def shortest_first(self) -> bool:
+        return self.enabled and self.order == "shortest"
+
+    def order_key(self, seq_id, remaining_tokens: int | None, now: float | None = None):
+        """Sort key among landed receives: aged holds first (oldest first), then
+        the fewest remaining tokens (unknown = last)."""
+        since = self._held_since.get(str(seq_id))
+        if now is None:
+            now = self._clock()
+        if since is not None and self.age_s > 0 and now - since >= self.age_s:
+            return (0, since, 0)
+        return (1, 0.0, float("inf") if remaining_tokens is None else remaining_tokens)
 
     def allow(self, seq_id, decode_rows: int) -> bool:
         """Whether a landed receive may start decoding now, with ``decode_rows``
@@ -74,7 +108,11 @@ class DecodeAdmitCap:
         if decode_rows < self.cap:
             self._forget(key, since, now)
             return True
-        if since is not None and self.soft_wait_s > 0 and now - since >= self.soft_wait_s:
+        if (
+            since is not None
+            and self.soft_wait_s > 0
+            and now - since >= self.soft_wait_s
+        ):
             self.soft_admits += 1
             self._forget(key, since, now)
             return True

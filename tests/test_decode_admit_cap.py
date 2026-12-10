@@ -18,9 +18,7 @@ class _Clock:
 
 def _capped(mixed, cap, soft_wait_ms=0.0, clock=None):
     sched = scheduler(mixed, pages=100)
-    sched._decode_admit_cap = DecodeAdmitCap(
-        cap, soft_wait_ms, clock=clock or _Clock()
-    )
+    sched._decode_admit_cap = DecodeAdmitCap(cap, soft_wait_ms, clock=clock or _Clock())
     return sched
 
 
@@ -143,6 +141,77 @@ def test_a_receive_still_in_flight_is_not_counted_as_held(mixed):
     sched.schedule()
     assert b.status == SequenceStatus.WAITING_FOR_REMOTE_KVS
     assert sched._decode_admit_cap.num_held == 0 and sched._decode_admit_cap.holds == 0
+
+
+def test_order_option_is_validated(monkeypatch):
+    with pytest.raises(ValueError):
+        DecodeAdmitCap(85, order="lifo")
+    with pytest.raises(ValueError):
+        DecodeAdmitCap(85, age_ms=-1)
+    monkeypatch.setenv("ATOM_PD_DECODE_ADMIT_CAP", "85")
+    monkeypatch.setenv("ATOM_PD_DECODE_ADMIT_ORDER", "Shortest")
+    monkeypatch.setenv("ATOM_PD_DECODE_ADMIT_AGE_MS", "3000")
+    gate = DecodeAdmitCap.from_env()
+    assert gate.shortest_first and gate.age_s == 3.0
+
+
+def _receive(sched, token, max_tokens):
+    seq = receive(sched, token=token)
+    seq.max_tokens = max_tokens
+    return seq
+
+
+@pytest.mark.parametrize("mixed", [True, False])
+def test_shortest_first_gives_a_freed_row_to_the_fewest_remaining_tokens(mixed):
+    sched = scheduler(mixed, pages=100)
+    sched._decode_admit_cap = DecodeAdmitCap(2, order="shortest", clock=_Clock())
+    running = decode(sched)
+    long_, short, mid = (
+        _receive(sched, 21, 300),
+        _receive(sched, 22, 50),
+        _receive(sched, 23, 100),
+    )
+
+    _, active = sched.schedule()
+    assert short.id in active and long_.id not in active and mid.id not in active
+
+    sched.running.remove(running)
+    _, active = sched.schedule()
+    assert mid.id in active and _held(sched, long_)
+
+
+@pytest.mark.parametrize("mixed", [True, False])
+def test_fifo_is_the_default_order(mixed):
+    sched = _capped(mixed, 2)
+    decode(sched)
+    long_, short = _receive(sched, 21, 300), _receive(sched, 22, 50)
+    _, active = sched.schedule()
+    assert long_.id in active and _held(sched, short)
+
+
+@pytest.mark.parametrize("mixed", [True, False])
+@pytest.mark.parametrize("age_ms", [100.0, 0.0])
+def test_an_aged_hold_goes_before_a_shorter_newcomer(mixed, age_ms):
+    clock = _Clock()
+    sched = scheduler(mixed, pages=100)
+    sched._decode_admit_cap = DecodeAdmitCap(
+        1, order="shortest", age_ms=age_ms, clock=clock
+    )
+    running = decode(sched)
+    old = _receive(sched, 21, 300)
+    sched.schedule()
+    assert _held(sched, old)
+    clock.t += 0.2
+    new = _receive(sched, 22, 10)
+    sched.schedule()
+    assert _held(sched, old) and _held(sched, new)
+
+    sched.running.remove(running)
+    _, active = sched.schedule()
+    if age_ms:
+        assert old.id in active and _held(sched, new), "aged past AGE_MS: it goes first"
+    else:
+        assert new.id in active and _held(sched, old), "no aging: shortest first"
 
 
 def test_a_failed_receive_is_not_gated():

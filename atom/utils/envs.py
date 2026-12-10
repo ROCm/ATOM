@@ -405,6 +405,14 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "ATOM_PD_DECODE_ADMIT_SOFT_WAIT_MS": lambda: float(
         os.getenv("ATOM_PD_DECODE_ADMIT_SOFT_WAIT_MS", "") or 0
     ),
+    # Which held receive takes a freed row: "fifo" (default) or "shortest"
+    # remaining max_tokens; AGE_MS > 0 puts receives held that long first.
+    "ATOM_PD_DECODE_ADMIT_ORDER": lambda: (
+        os.getenv("ATOM_PD_DECODE_ADMIT_ORDER", "") or "fifo"
+    ).lower(),
+    "ATOM_PD_DECODE_ADMIT_AGE_MS": lambda: float(
+        os.getenv("ATOM_PD_DECODE_ADMIT_AGE_MS", "") or 0
+    ),
     # Prefix for process titles set via set_process_title (shown in ps/top/rocm-smi)
     "ATOM_PROCESS_NAME_PREFIX": lambda: os.getenv("ATOM_PROCESS_NAME_PREFIX", "ATOM"),
     # SGLang's GLM-5.2 and DeepSeek V4 prefill CP paths still force

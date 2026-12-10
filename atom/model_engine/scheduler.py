@@ -44,6 +44,7 @@ from atom.model_engine.block_manager import (
     BlockManager,
     draft_kv_lookahead,
 )
+from atom.model_engine.decode_admit_cap import DecodeAdmitCap
 from atom.model_engine.dynamic_chunking import (
     CALIBRATION_SWEEP_RATIO,
     USEFUL_SHRINK_REFERENCE_CHUNKS,
@@ -51,7 +52,6 @@ from atom.model_engine.dynamic_chunking import (
     chunk_alignment,
     has_sole_prefill,
 )
-from atom.model_engine.decode_admit_cap import DecodeAdmitCap
 from atom.model_engine.early_load import EarlyLoadState
 from atom.model_engine.engine_stats import EngineStats
 from atom.model_engine.mixed_budget import decode_seats, prefill_floor
@@ -6858,9 +6858,27 @@ class Scheduler:
                 ready.append(seq)
             else:
                 blocked.append(seq)
+        if self._decode_admit_cap.shortest_first and not resolve and len(ready) > 1:
+            ready = self._decode_admit_order(ready)
         self.waiting.clear()
         self.waiting.extend(ready)
         self.waiting.extend(blocked)
+
+    def _decode_admit_order(self, ready: deque[Sequence]) -> deque[Sequence]:
+        """`ATOM_PD_DECODE_ADMIT_ORDER=shortest`: landed P/D receives by fewest
+        remaining `max_tokens` (receives held past `AGE_MS` first, oldest first).
+        Any other ready entry keeps its place in front of them."""
+        gate = self._decode_admit_cap
+        others = [s for s in ready if s.status != SequenceStatus.WAITING_FOR_REMOTE_KVS]
+        recv = [s for s in ready if s.status == SequenceStatus.WAITING_FOR_REMOTE_KVS]
+
+        def remaining(seq: Sequence) -> int | None:
+            if seq.max_tokens is None:
+                return None
+            return seq.max_tokens - seq.num_completion_tokens
+
+        recv.sort(key=lambda s: gate.order_key(s.id, remaining(s)))
+        return deque(others + recv)
 
     def _behind_settled_resumes(self) -> int:
         """Queue index behind the last settled offload resume of the leading run.
