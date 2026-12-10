@@ -1279,7 +1279,7 @@ class SparseMHAPagedAttentionImpl(PagedAttentionImpl):
     """
 
     # 1: every rank holds the whole index cache; `__init__` sets the split
-    # (`index_cache_splits`).
+    # (`Config.kv_block_residue_classes`).
     index_cache_splits = 1
 
     is_indexed_sparse_attention = True

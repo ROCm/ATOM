@@ -430,7 +430,6 @@ class MhaKvPool:
         layers: Sequence[int],
         page_tokens: Sequence[int] | None = None,
         extra: Mapping[str, tuple[Sequence[int], int, torch.dtype]] | None = None,
-        field_splits: Mapping[str, tuple[int, int]] | None = None,
     ) -> list:
         """`region_tensors` as PAGE regions, each with its head runs and spec.
 
@@ -438,7 +437,7 @@ class MhaKvPool:
         its writer views it in; `extra[field]` is `(layer per row, dim, dtype)`,
         and only its rows with a layer are published.
 
-        `field_splits[field] = (splits, rank)`: the field holds 1/splits of its
+        A field with `split = (splits, rank)` (`EntryField.split`) holds 1/splits of its
         pages, a row being `entries / splits` whole pages (MiniMax-M3's index
         cache under ATOM_M3_INDEX_CACHE_SPLIT). Each row is published as the span of
         `splits` rows from it, `entries` pages wide so its unit is the page and
@@ -450,9 +449,10 @@ class MhaKvPool:
 
         cache = {f.name for f in self.cache_fields}
         per_head = cache | {f.name for f in self.scale_fields}
+        splits = {f.name: f.split for f in self.extra_fields if f.split is not None}
         pages = []
         for name, view in self._views.items():
-            split = (field_splits or {}).get(name)
+            split = splits.get(name)
             published = len(view) if name in per_head else len((extra or {})[name][0])
             for row in range(published):
                 runs = None

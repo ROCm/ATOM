@@ -577,3 +577,33 @@ def test_staged_block_transfer_keeps_split_regions_off_the_page_plan():
     assert split_plan.destination_pages.tolist() == [1, 2, 3]
     assert [r.source_region for r in page_plan.regions] == [0]
     assert page_plan.destination_pages.tolist() == [4, 7, 11, 15]
+
+
+def test_pool_publishes_a_split_index_field_as_its_field_declares():
+    # the split rides on the field (`EntryField.split`), so the pool tags the
+    # index regions with it and the builder's export does not pass it along
+    from atom.model_ops.attentions.mha_kv_pool import MhaKvPool
+    from atom.model_ops.attentions.pool_layout.entry_arena import EntryField
+
+    def index_pages(split):
+        pool = MhaKvPool(
+            layers=1,
+            block_size=128,
+            num_kv_heads=1,
+            head_dim=128,
+            kv_dtype=torch.uint8,
+            extra_fields=(
+                EntryField("index", 1 + P - 1, (128 // P,), torch.uint8, split=split),
+            ),
+        )
+        pool.allocate(8, "cpu")
+        pages = pool.transfer_pages(
+            "mha", "mha.x", [10], extra={"index": ([10], 128, torch.uint8)}
+        )
+        return [p for p in pages if p.unit_spec.field == "index"], pages
+
+    split_index, pages = index_pages((P, 1))
+    assert [p.region.unit_split for p in split_index] == [(P, 1)]
+    assert all(p.region.unit_split is None for p in pages if p not in split_index)
+    whole_index, _ = index_pages(None)
+    assert [p.region.unit_split for p in whole_index] == [None]

@@ -211,6 +211,12 @@ class EntryField:
     # ring, and which rows those are depends on the position the checkpoint
     # was taken at — a phase this module is not given and must not guess.
     in_checkpoint: bool = True
+    # `(splits, rank)`: the field holds 1/splits of the pool's pages, those
+    # with `page % splits == rank`, page `p` at row `p // splits` (MiniMax-M3's
+    # index cache under `Config.kv_block_residue_classes`). Declared by the
+    # field so the pool publishes it as split (`MhaKvPool.transfer_pages`)
+    # without asking its owner. None: every page.
+    split: tuple[int, int] | None = None
 
     def __post_init__(self):
         if self.align and self.align % _ALIGN:

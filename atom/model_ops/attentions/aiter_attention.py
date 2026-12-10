@@ -215,7 +215,7 @@ class AiterAttentionMetadataBuilder(CommonAttentionBuilder):
     # prepare_mtp_decode's kernel when this is set (block-paged MHA draft).
     fuse_mtp_decode_position_update = True
     # 1: the index cache is whole on every rank; `__init__` sets the split
-    # (`index_cache_splits`).
+    # (`Config.kv_block_residue_classes`).
     _index_cache_splits = 1
 
     def __init__(
@@ -464,7 +464,7 @@ class AiterAttentionMetadataBuilder(CommonAttentionBuilder):
         """Bytes one block publishes, its fields without their alignment: the
         unit a draft's per-request state stores its checkpoints in.
 
-        A split index field (`index_cache_splits`) holds this rank's pages
+        A split index field (`Config.kv_block_residue_classes`) holds this rank's pages
         only, at row `p // splits`, so no unit owns index bytes of its own:
         images keep to the other fields, and the draft window skips the split
         regions (`DraftWindowState._target_regions`)."""
@@ -547,7 +547,7 @@ class AiterAttentionMetadataBuilder(CommonAttentionBuilder):
         """MiniMax-M3's indexer key cache as this rank holds it, or None.
 
         Under ATOM_M3_INDEX_CACHE_SPLIT a rank holds 1/P of the pages
-        (`index_cache_splits`): each entry is charged a 1/P share of a page, so
+        (`Config.kv_block_residue_classes`): each entry is charged a 1/P share of a page, so
         one layer's region is `entries / P` whole pages, read through the same
         page-shaped view. The runner keeps the entry count a multiple of P for
         that.
@@ -575,7 +575,7 @@ class AiterAttentionMetadataBuilder(CommonAttentionBuilder):
 
     def _bind_index_cache(self, pool, spec: _IndexCacheSpec, row: int):
         """One sparse layer's index cache view: its own row, or under a split
-        cache the span of `index_cache_splits` rows from it (see
+        cache the span of `_index_cache_splits` rows from it (see
         `_index_cache_spec`)."""
         splits = self._index_cache_splits
         if splits == 1:
@@ -651,7 +651,14 @@ class AiterAttentionMetadataBuilder(CommonAttentionBuilder):
         spec = self._index_cache_spec(entry_tokens)
         if spec is None:
             return ()
-        return (EntryField("index", spec.rows, spec.field_shape, torch.uint8),)
+        split = None
+        if self._index_cache_splits > 1:
+            from atom.distributed.indexer_cp import get_indexer_cp_rank
+
+            split = (self._index_cache_splits, get_indexer_cp_rank())
+        return (
+            EntryField("index", spec.rows, spec.field_shape, torch.uint8, split=split),
+        )
 
     def release_kv_pools(self) -> None:
         for pool in self.kv_pools.values():
@@ -847,14 +854,8 @@ class AiterAttentionMetadataBuilder(CommonAttentionBuilder):
 
         if not self.kv_pools:
             return None
-        from atom.distributed.indexer_cp import get_indexer_cp_rank
-
-        splits = self._index_cache_splits
-        # A split index cache publishes each layer's span of pages, tagged
-        # with this rank's split (`MhaKvPool.transfer_pages`).
-        field_splits = (
-            {"index": (splits, get_indexer_cp_rank())} if splits > 1 else None
-        )
+        # A split index field publishes each layer's span of pages, tagged with
+        # this rank's split, as the field declares it (`EntryField.split`).
         index = self._index_cache_spec(self.block_size * self.block_ratio)
         index_rows = self.pool_rows.get(INDEX_ROWS, {})
         pages = []
@@ -883,7 +884,6 @@ class AiterAttentionMetadataBuilder(CommonAttentionBuilder):
                     for m in modules
                 ],
                 extra,
-                field_splits=field_splits if pool.extra_fields else None,
             )
         return KVTransferTensors(
             pages=pages,
