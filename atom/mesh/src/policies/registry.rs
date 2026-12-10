@@ -207,6 +207,15 @@ impl PolicyRegistry {
 
     /// Create a policy from a type string (delegates to PolicyFactory)
     fn create_policy_from_type(&self, policy_type: &str) -> Arc<dyn LoadBalancingPolicy> {
+        // A worker's policy label places a regular pool.
+        let (pools, why) = crate::config::policy_pools(policy_type);
+        if !pools.contains(&"regular") {
+            warn!(
+                "Policy '{}' {why}; a worker label cannot select it, using default",
+                policy_type
+            );
+            return Arc::clone(&self.default_policy);
+        }
         PolicyFactory::create_by_name(policy_type).unwrap_or_else(|| {
             warn!("Unknown policy type '{}', using default", policy_type);
             Arc::clone(&self.default_policy)
@@ -614,6 +623,19 @@ mod tests {
         // Unknown policy type should fall back to default
         let policy = registry.on_worker_added("model", Some("nonexistent_policy"));
         assert_eq!(policy.name(), "round_robin"); // Falls back to default
+    }
+
+    #[tokio::test]
+    async fn a_label_for_a_policy_that_cannot_place_regular_uses_the_default() {
+        let registry = PolicyRegistry::new(PolicyConfig::RoundRobin);
+        assert_eq!(
+            registry.on_worker_added("m1", Some("least_load")).name(),
+            "round_robin"
+        );
+        assert_eq!(
+            registry.on_worker_added("m2", Some("agentic")).name(),
+            "agentic"
+        );
     }
 
     use crate::policies::CacheAwareConfig;

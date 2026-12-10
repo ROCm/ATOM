@@ -542,16 +542,22 @@ impl PolicyConfig {
         }
     }
 
-    /// The PD pools (`prefill`, `decode`, `encode`) this policy can place, and why
-    /// it cannot place the others.
-    pub fn pd_pools(&self) -> (&'static [&'static str], &'static str) {
-        match self {
-            // Decode has no prefill charge, so agentic would pin long sessions to it.
-            PolicyConfig::Agentic { .. } => (&["prefill", "encode"], "places prefill only"),
-            // Its cost is the decode charge, which no other pool carries.
-            PolicyConfig::LeastLoad { .. } => (&["decode"], "places PD decode only"),
-            _ => (&["prefill", "decode", "encode"], ""),
-        }
+    /// The pools this policy can place; see [`policy_pools`].
+    pub fn pools(&self) -> (&'static [&'static str], &'static str) {
+        policy_pools(self.name())
+    }
+}
+
+/// The pools (`regular`, `prefill`, `decode`, `encode`) the policy named `name` can
+/// place, and why it cannot place the others. Config validation and the worker-label
+/// path both read it.
+pub fn policy_pools(name: &str) -> (&'static [&'static str], &'static str) {
+    match name {
+        // Decode has no prefill charge, so agentic would pin long sessions to it.
+        "agentic" => (&["regular", "prefill", "encode"], "places prefill only"),
+        // Its cost is the PD decode charge, which no other pool carries.
+        "least_load" => (&["decode"], "places PD decode only"),
+        _ => (&["regular", "prefill", "decode", "encode"], ""),
     }
 }
 
