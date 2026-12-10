@@ -253,6 +253,7 @@ def test_minimax_plugin_one_based_aux_layers_materialize_six_states_and_off_is_p
     model.end_layer = 60
     model.layers = nn.ModuleList(Layer(index) for index in range(60))
     model.norm = FinalNorm()
+    model.norm_tp_small_block = None
     model.norm_input_reduced = False
     model.aux_hidden_state_layers = ()
     inputs = torch.zeros(2, 4)

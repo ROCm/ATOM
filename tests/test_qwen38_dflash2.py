@@ -321,6 +321,7 @@ def test_production_proposer_publishes_dflash_query_rows_separately(
         use_dspark_with_draft=lambda: True,
     )
     proposer._verify_scheduler = None
+    proposer._fused_meta = False
     proposer.config = types.SimpleNamespace(
         max_num_seqs=4,
         max_model_len=64,
