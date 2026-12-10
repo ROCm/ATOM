@@ -705,7 +705,7 @@ class KimiSparseMoeBlock(nn.Module):
         self, hidden_states: torch.Tensor
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """``(gate(x), routed_expert_down_proj(x))``: K2-DP's one launch where it
-        serves the call, else the two production GEMMs. Eager only: the traced
+        serves the call, else ``_gate_and_down_proj``. Eager only: the traced
         path reaches it through ``torch.ops.aiter.k3_k2dp_front``."""
         k2_dp = self.k2_dp
         if k2_dp is not None and k2_dp.serves(hidden_states):
