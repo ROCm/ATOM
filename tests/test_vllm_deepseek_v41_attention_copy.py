@@ -635,7 +635,7 @@ def test_plugin_fused_region_writes_capture_buffers_and_orders_ring(
 
     def attend(query, pool, *args, **kwargs):
         events.append("attend")
-        assert "tail_plan" not in kwargs
+        assert "plan_context" not in kwargs
         assert query.shape == (rows, heads, dim) and query.dtype == torch.bfloat16
         assert pool is cache.main_view.return_value
         assert kwargs["out"] is values
