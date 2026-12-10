@@ -6,7 +6,7 @@ from collections import OrderedDict
 from collections.abc import Callable, Hashable, Iterable
 from dataclasses import dataclass
 from heapq import heapify, heappop, heappush
-from itertools import islice
+from itertools import chain, islice
 
 from atom.model_engine.kv_block import Block
 from atom.model_engine.kv_block_pool import KVBlockPool
@@ -68,6 +68,14 @@ class BlockPool(KVBlockPool):
     queue on release. New content remains probationary until claimed, so a
     stream of one-off prefixes cannot evict the whole hot set. Vacant blocks
     still go first; referenced blocks are never candidates in either policy.
+
+    Optional write-back (`set_write_back`): a block a lower tier has not stored
+    yet ("dirty") is recomputed if evicted, one it holds is only reloaded. An
+    allocation that reaches a dirty block moves it to `_held`, still free and
+    claimable, and evicts the next clean one; held blocks go only once no clean
+    block with content is left, coldest first, counted in
+    `blocks_evicted_dirty`. The writer stores them meanwhile (`held_blocks`).
+    Off unless a lazy offload tier turns it on (`LazySaveSchedulerMixin`).
     """
 
     def __init__(
@@ -117,6 +125,14 @@ class BlockPool(KVBlockPool):
         # stale entries.
         self._vacant: list[int] = list(range(self._first_block, num_blocks))
         self._cached: OrderedDict[int, None] = OrderedDict()
+        # Dirty free blocks an allocation passed over, coldest first (see the
+        # class doc); empty without `set_write_back`.
+        self._held: OrderedDict[int, None] = OrderedDict()
+        self._is_dirty: Callable[[int], bool] | None = None
+        # The most dirty blocks an allocation may pass over before it evicts
+        # the oldest of them instead of a clean one (`set_write_back`); None
+        # for no bound.
+        self._held_max: int | None = None
         self._free: set[int] = set(self._vacant)
         self._used: set[int] = set()
         # Raw PAGE units reserved by multi-unit objects such as state checkpoints.
@@ -135,6 +151,8 @@ class BlockPool(KVBlockPool):
         # hash moves to the block that adopted it.
         self.blocks_evicted: int = 0
         self.blocks_retired: int = 0
+        # Of `blocks_evicted`, held blocks evicted for want of a clean one.
+        self.blocks_evicted_dirty: int = 0
 
     # ------------------------------- counts -------------------------------- #
     @property
@@ -158,6 +176,40 @@ class BlockPool(KVBlockPool):
     def has_free(self, n: int) -> bool:
         return len(self._free) >= n
 
+    def next_evicted(self, count: int):
+        """The free blocks with content that the next `count` allocations
+        would evict, coldest first (`_take_free`'s order). Vacant blocks go
+        first and lose nothing, so they shorten the list rather than appear in
+        it. Lazy: consume it before changing the pool. Held blocks are not in
+        it (`held_blocks`)."""
+        vacant = len(self._free) - self.num_reusable_free
+        return islice(chain(self._cached, self._protected), max(0, count - vacant))
+
+    def set_write_back(
+        self, is_dirty: Callable[[int], bool] | None, held_max: int | None = None
+    ) -> None:
+        """Evict clean blocks before dirty ones (class doc). `is_dirty(block_id)`
+        runs on each free block with content an allocation reaches: keep it
+        cheap. None turns it off; blocks held by then stay last.
+
+        `held_max` bounds the dirty blocks passed over. Past it an allocation
+        evicts the oldest of them, unsaved, rather than walk on into hotter
+        clean blocks: when the lower tier stores slower than HBM fills, an
+        unbounded hold evicts the whole clean cache, the protected part
+        included, before one cold dirty block. None (the default) keeps no
+        bound."""
+        self._is_dirty = is_dirty
+        self._held_max = None if held_max is None else max(1, int(held_max))
+
+    def held_blocks(self):
+        """The free blocks an allocation passed over as dirty, coldest first.
+        Lazy: consume it before changing the pool."""
+        return iter(self._held)
+
+    @property
+    def num_held(self) -> int:
+        return len(self._held)
+
     def is_used(self, block_id: int) -> bool:
         return block_id in self._used
 
@@ -174,7 +226,7 @@ class BlockPool(KVBlockPool):
         vacant count, which is the number that actually has to reach zero
         before `blocks_evicted` can start moving.
         """
-        return len(self._cached) + len(self._protected)
+        return len(self._cached) + len(self._protected) + len(self._held)
 
     def eviction_stats(self) -> dict[str, int]:
         """Content this pool destroyed, and the headroom it has left.
@@ -186,6 +238,7 @@ class BlockPool(KVBlockPool):
         return {
             "blocks_evicted": self.blocks_evicted,
             "blocks_retired": self.blocks_retired,
+            "blocks_evicted_dirty": self.blocks_evicted_dirty,
             "blocks_total": self.num_usable_blocks,
             "blocks_used": self.num_used,
             "blocks_free": self.num_free,
@@ -265,6 +318,7 @@ class BlockPool(KVBlockPool):
         # here rather than left to drift.
         self._cached.clear()
         self._protected.clear()
+        self._held.clear()
         self._reused.clear()
         self._vacant = sorted(self._free)
         heapify(self._vacant)
@@ -279,6 +333,7 @@ class BlockPool(KVBlockPool):
         """
         block = self.blocks[block_id]
         self._protected.pop(block_id, None)
+        self._held.pop(block_id, None)
         self._reused.discard(block_id)
         dropped = False
         if block.hash != -1 and self._hash_to_block_id.get(block.hash) == block_id:
@@ -307,15 +362,27 @@ class BlockPool(KVBlockPool):
             if block_id in self._free and self.blocks[block_id].hash == -1:
                 self._free.discard(block_id)
                 return block_id
-        while self._cached:
-            block_id, _ = self._cached.popitem(last=False)
+        is_dirty = self._is_dirty
+        held = self._held
+        held_max = self._held_max
+        for queue in (self._cached, self._protected):
+            while queue:
+                if held_max is not None and len(held) >= held_max:
+                    # The hold is full: the oldest dirty block goes (below).
+                    break
+                block_id, _ = queue.popitem(last=False)
+                if block_id in self._free and self.blocks[block_id].hash != -1:
+                    if is_dirty is not None and is_dirty(block_id):
+                        self._held[block_id] = None
+                        continue
+                    self._free.discard(block_id)
+                    return block_id
+        while self._held:
+            block_id, _ = self._held.popitem(last=False)
             if block_id in self._free and self.blocks[block_id].hash != -1:
                 self._free.discard(block_id)
-                return block_id
-        while self._protected:
-            block_id, _ = self._protected.popitem(last=False)
-            if block_id in self._free and self.blocks[block_id].hash != -1:
-                self._free.discard(block_id)
+                if is_dirty is not None and is_dirty(block_id):
+                    self.blocks_evicted_dirty += 1
                 return block_id
         return -1
 
@@ -336,6 +403,7 @@ class BlockPool(KVBlockPool):
         self._free.discard(block_id)
         self._cached.pop(block_id, None)
         self._protected.pop(block_id, None)
+        self._held.pop(block_id, None)
 
     def allocate(self, block_id: int) -> Block:
         """Take `block_id` for fresh content, evicting whatever it held."""
@@ -367,7 +435,24 @@ class BlockPool(KVBlockPool):
             self._used.add(block_id)
         return block
 
-    def free(self, block_id: int) -> None:
+    def claim_unreused(self, block_id: int) -> Block:
+        """`claim` without counting a reuse, for a holder that only copies the
+        block out (a lazy offload demotion): under SLRU, freeing it must not
+        promote it into the protected queue. Not a `claim` flag, which every
+        prefix hit would pay to test."""
+        reused = block_id in self._reused
+        block = self.claim(block_id)
+        if not reused:
+            self._reused.discard(block_id)
+        return block
+
+    def free(self, block_id: int, coldest: bool = False) -> None:
+        """Drop a share of `block_id`; the last one returns it to the free list.
+
+        `coldest` puts a block with content back at the head of its queue
+        instead of the tail, to be evicted first, for a holder that took it
+        from there only to copy it out (a lazy offload demotion).
+        """
         if block_id in self._raw_unit_owner:
             raise AssertionError(
                 f"block {block_id} is a reserved raw unit; use release_units"
@@ -379,7 +464,15 @@ class BlockPool(KVBlockPool):
         self._used.remove(block_id)
         self._free.add(block_id)
         if block.hash != -1:
-            if block_id in self._reused:
+            if coldest:
+                # At the head before the trim: a full protected queue then
+                # demotes this block rather than a hotter one.
+                queue = self._protected if block_id in self._reused else self._cached
+                queue[block_id] = None
+                queue.move_to_end(block_id, last=False)
+                if queue is self._protected:
+                    self._trim_protected()
+            elif block_id in self._reused:
                 self._protected[block_id] = None
                 self._trim_protected()
             else:

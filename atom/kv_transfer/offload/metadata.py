@@ -183,6 +183,11 @@ class LMCacheReqMeta:
     after_forward: bool = False
     # The prompt's media identity (`tier_cache_salt`), part of every key.
     cache_salt: str = ""
+    # `dispatched_at` on the clock of every other host the PP head holds a
+    # bound for (`atom.distributed.pp_clock`), boot ID -> seconds, each never
+    # later than the dispatch instant on that host's CLOCK_MONOTONIC; None
+    # when the pipeline runs on one host.
+    dispatch_stamps: dict[str, float] | None = None
 
 
 class LMCacheOffloadMetadata(ConnectorMetadata):

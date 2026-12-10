@@ -73,14 +73,24 @@ def _round_up(value: int, multiple: int) -> int:
     return -(-int(value) // multiple) * multiple
 
 
-def pool_allocation_bytes(save_bytes: int, load_bytes: int) -> int:
+def slot_stride(chunk_bytes: int) -> int:
+    """Bytes one slot of a ``chunk_bytes`` chunk takes in a pool: the chunk
+    rounded up to a page."""
+    return _round_up(int(chunk_bytes), _SLOT_ALIGN)
+
+
+def pool_allocation_bytes(
+    save_bytes: int, load_bytes: int, extra_bytes: int = 0
+) -> int:
     """The GPU bytes a pool of these regions allocates, whatever its chunk size.
 
-    Both regions whole, and room to put the base on a huge page. The worker
-    reserves exactly this from the KV budget before the KV cache is sized,
-    when no chunk size is known yet (``kv_budget_reserve_bytes``).
+    Both regions whole, the extra region (`TransferSlotPool.extra_view`) and
+    room to put the base on a huge page. The worker reserves exactly this from
+    the KV budget before the KV cache is sized, when no chunk size is known yet
+    (``kv_budget_reserve_bytes``); a pool whose load region is capped
+    (``load_slots``) allocates less.
     """
-    return int(save_bytes) + int(load_bytes) + _BASE_ALIGN
+    return int(save_bytes) + int(load_bytes) + int(extra_bytes) + _BASE_ALIGN
 
 
 class TransferSlotPool:
@@ -105,16 +115,23 @@ class TransferSlotPool:
         save_bytes: int,
         load_bytes: int,
         client: Any,
+        extra_bytes: int = 0,
+        load_slots: int | None = None,
     ) -> None:
+        """``load_slots``, when given, caps the load region at that many slots
+        (the count every PP stage agrees on, `KVStoreOffloadConnector`); only
+        the slots the regions hold are allocated."""
         self.device = torch.device(device)
         self.chunk_bytes = int(chunk_bytes)
         if self.chunk_bytes <= 0:
             raise ValueError("transfer pool chunk size must be positive")
-        self.slot_stride = _round_up(self.chunk_bytes, _SLOT_ALIGN)
+        self.slot_stride = slot_stride(self.chunk_bytes)
         capacity = {
             "save": int(save_bytes) // self.slot_stride,
             "load": int(load_bytes) // self.slot_stride,
         }
+        if load_slots is not None:
+            capacity["load"] = min(capacity["load"], int(load_slots))
         for region, knob in (
             ("save", f"{self.SETTING_PREFIX}save_pool_mib"),
             ("load", f"{self.SETTING_PREFIX}load_pool_mib"),
@@ -125,17 +142,27 @@ class TransferSlotPool:
                     f"(slot stride {self.slot_stride})"
                 )
         self._capacity = capacity
-        self.nbytes = (capacity["save"] + capacity["load"]) * self.slot_stride
-        # The slots use `nbytes` of it; the rest of a region short of a whole
-        # slot stays unused.
+        slot_bytes = (capacity["save"] + capacity["load"]) * self.slot_stride
+        # Past the slots, page-aligned: memory a backend carves for transfers
+        # of its own (UMBP's state images), registered with the slots in one
+        # call -- a client that deregisters every region at once is then
+        # never left with one region it must keep and one it may drop.
+        self.extra_bytes = (int(extra_bytes) // _SLOT_ALIGN) * _SLOT_ALIGN
+        self.nbytes = slot_bytes + self.extra_bytes
+        # The slots and the extra region use `nbytes` of it, with room to put
+        # the base on a huge page; never more than `pool_allocation_bytes`.
         backing = torch.empty(
-            (pool_allocation_bytes(save_bytes, load_bytes),),
+            (self.nbytes + _BASE_ALIGN,),
             dtype=torch.uint8,
             device=self.device,
         )
         offset = (-int(backing.data_ptr())) % _BASE_ALIGN
         self._backing = backing
         self._buffer = backing[offset : offset + self.nbytes]
+        self._extra = self._buffer[slot_bytes:] if self.extra_bytes else None
+        # Users of the extra region asked at `close` whether a transfer may
+        # still reach it (`unsettled()`), as a leased slot is.
+        self._extra_users: list[Any] = []
         self.base_ptr = int(self._buffer.data_ptr())
         # Register before any slot is handed out: a put from an unregistered
         # address fails every time.
@@ -162,6 +189,22 @@ class TransferSlotPool:
         """The pool's lock, re-entrant: no slot is acquired while it is held."""
         return self._cond
 
+    def extra_view(self) -> torch.Tensor:
+        """The extra region: ``extra_bytes``, page-aligned, registered with
+        the slots. Whoever carves it reports in through `add_extra_user`.
+
+        Raises:
+            ValueError: The pool was built without an extra region.
+        """
+        if self._extra is None:
+            raise ValueError(f"{self.LABEL}: the transfer pool has no extra region")
+        return self._extra
+
+    def add_extra_user(self, user: Any) -> None:
+        """`close` asks ``user.unsettled()`` whether a transfer may still
+        reach the extra region, and keeps the memory if one may."""
+        self._extra_users.append(user)
+
     # -- geometry ----------------------------------------------------------
     def capacity(self, region: str) -> int:
         """Slots the region was built with."""
@@ -179,13 +222,24 @@ class TransferSlotPool:
         with self._cond:
             return self._quarantined[region]
 
-    def window(self, region: str, n_threads: int) -> int:
-        """Slots one of ``n_threads`` threads may hold at once in ``region``.
+    def window(
+        self, region: str, n_threads: int, *, windows_per_thread: int | None = None
+    ) -> int:
+        """Slots one window of one of ``n_threads`` threads may hold in ``region``.
 
-        At most a quarter of the usable slots, however few threads there are
-        (see ``_MIN_WINDOWS_PER_REGION``).
+        With ``windows_per_thread``, each thread holds up to that many windows
+        at once (a pipelined load: one being got while the one before is
+        unpacked), and the usable slots are shared out exactly: one thread
+        does not leave three quarters of the region idle. Without it, one
+        window a thread, and at most a quarter of the usable slots however few
+        threads there are (see ``_MIN_WINDOWS_PER_REGION``). Either way a
+        window is recomputed from the usable slots, so a quarantined window
+        shrinks the next ones instead of stopping the region.
         """
-        shares = max(_MIN_WINDOWS_PER_REGION, int(n_threads))
+        if windows_per_thread is None:
+            shares = max(_MIN_WINDOWS_PER_REGION, int(n_threads))
+        else:
+            shares = max(1, int(n_threads)) * max(1, int(windows_per_thread))
         return max(1, self.usable(region) // shares)
 
     # -- lifecycle of a slot --------------------------------------------
@@ -197,6 +251,22 @@ class TransferSlotPool:
             SlotPoolExhausted: Quarantine leaves the region fewer than ``n``.
             RuntimeError: The pool is closed.
         """
+        slots = self._acquire(region, n, wait=True)
+        assert slots is not None
+        return slots
+
+    def try_acquire(self, region: str, n: int) -> list[Slot] | None:
+        """`acquire`, but None at once when ``n`` slots are not free now.
+
+        For a caller that already holds slots: waiting for more while holding
+        some is how threads sharing a region deadlock, so such a caller gives
+        its slots back first and only then waits (`acquire`).
+
+        Raises as `acquire` does.
+        """
+        return self._acquire(region, n, wait=False)
+
+    def _acquire(self, region: str, n: int, *, wait: bool) -> list[Slot] | None:
         region = self._region(region)
         n = int(n)
         if n <= 0 or n > self._capacity[region]:
@@ -221,6 +291,8 @@ class TransferSlotPool:
                     for slot in slots:
                         slot.leased = True
                     return slots
+                if not wait:
+                    return None
                 # A release wakes this, and so does a quarantine, which can
                 # leave the region too small for `n`.
                 self._cond.wait()
@@ -341,16 +413,19 @@ class TransferSlotPool:
             )
             quarantined = sum(self._quarantined.values())
             self._cond.notify_all()
+        extra_unsettled = sum(1 for user in self._extra_users if user.unsettled())
         try:
-            if leased or quarantined:
+            if leased or quarantined or extra_unsettled:
                 _UNSETTLED_ALLOCATIONS.append(self._backing)
                 logger.warning(
                     "%s: closing the transfer pool with %d "
-                    "quarantined and %d leased slot(s); its %d bytes stay "
-                    "registered and allocated for the life of the process",
+                    "quarantined and %d leased slot(s) and %d unsettled user(s) "
+                    "of its extra region; its %d bytes stay registered and "
+                    "allocated for the life of the process",
                     self.LABEL,
                     quarantined,
                     leased,
+                    extra_unsettled,
                     self.nbytes,
                 )
             else:
@@ -359,6 +434,8 @@ class TransferSlotPool:
             self._slots = {region: [] for region in REGIONS}
             self._free = {region: deque() for region in REGIONS}
             self._buffer = None
+            self._extra = None
+            self._extra_users = []
             self._backing = None
 
     def _region(self, region: str) -> str:
@@ -405,4 +482,5 @@ __all__ = [
     "SlotPoolExhausted",
     "TransferSlotPool",
     "pool_allocation_bytes",
+    "slot_stride",
 ]

@@ -19,6 +19,13 @@
 #                                                each downstream stage's poll,
 #                                                and where stages push, every
 #                                                stage's load terminals.
+#                                                Each message also carries when
+#                                                the stage sent it, on its
+#                                                host's clock, which bounds the
+#                                                head's clock there
+#                                                (pp_clock.py); a stage with
+#                                                nothing to report sends a beacon
+#                                                at most once a second.
 #
 # The objects moved here (ScheduledBatch, ScheduledBatchOutput, KVConnectorOutput)
 # are the same ones already pickled to broadcast to workers, so no bespoke wire
@@ -30,9 +37,12 @@
 import logging
 import pickle
 import threading
+import time
 from typing import Any
 
 import zmq
+
+from atom.distributed import pp_clock
 
 logger = logging.getLogger("atom")
 
@@ -80,6 +90,11 @@ class PPStageTransport:
         self._token_send: zmq.Socket | None = None
         self._kv_status_recv: zmq.Socket | None = None
         self._kv_status_send: zmq.Socket | None = None
+        # Head: reports read off the socket (`pump_kv_status`) that
+        # `recv_kv_status` has not returned yet.
+        self._kv_status_backlog: list[tuple[int, Any]] = []
+        # Downstream: when this stage last sent the head a kv_status message.
+        self._kv_status_sent_at = float("-inf")
 
         if self.is_head:
             # One PUSH per downstream stage (metadata fan-out).
@@ -127,16 +142,42 @@ class PPStageTransport:
         """Head: drain all pending KV offload status messages.
 
         Returns a (possibly empty) list of ``(pp_rank, KVConnectorOutput)``
-        tuples.  Non-blocking by default (``timeout_ms=0``).
+        tuples, those `pump_kv_status` read first.  Non-blocking by default
+        (``timeout_ms=0``); otherwise waits that long for the first report.
         """
         if self._kv_status_recv is None:
             return []
-        results: list[tuple[int, Any]] = []
-        while self._kv_status_recv.poll(timeout_ms):
-            pp_rank, output = pickle.loads(self._kv_status_recv.recv())
-            results.append((pp_rank, output))
-            timeout_ms = 0
+        self._read_kv_status(0 if self._kv_status_backlog else timeout_ms)
+        results, self._kv_status_backlog = self._kv_status_backlog, []
         return results
+
+    def pump_kv_status(self) -> None:
+        """Head: read the kv_status messages waiting now, without blocking.
+
+        The clock samples they carry bound the head's clock on each stage's
+        host, and a save dispatched next is stamped from them (`pp_clock`):
+        read before scheduling, a stage's first beacon is in hand before the
+        first save. Their reports wait for `recv_kv_status`, in order.
+        """
+        if self._kv_status_recv is not None:
+            self._read_kv_status(0)
+
+    def _read_kv_status(self, timeout_ms: int) -> None:
+        deadline = time.monotonic() + timeout_ms / 1000.0
+        while self._kv_status_recv.poll(timeout_ms):
+            pp_rank, output, boot, sent_at = pickle.loads(self._kv_status_recv.recv())
+            # Read once the message is here: `pp_clock.HeadClockBounds.observe`.
+            pp_clock.BOUNDS.observe(
+                boot, sent_at, time.monotonic(), source=f"PP stage {pp_rank}"
+            )
+            if output is not None:  # None: a clock beacon only
+                self._kv_status_backlog.append((pp_rank, output))
+            # A wait is for the first report; a beacon is none.
+            timeout_ms = (
+                0
+                if self._kv_status_backlog
+                else max(0, int((deadline - time.monotonic()) * 1000))
+            )
 
     # ---- downstream / last side --------------------------------------------
     def recv_metadata(self, timeout_ms: int | None = None) -> Any:
@@ -146,10 +187,29 @@ class PPStageTransport:
         return pickle.loads(self._meta_recv.recv())
 
     def send_kv_status(self, output: Any) -> None:
-        """Downstream: send KV offload completion status to the head."""
+        """Downstream: send KV offload completion status to the head.
+
+        With this host's boot ID and its clock read before the send, which
+        bounds the head's clock here (`pp_clock`). ``output`` None is a beacon
+        that carries only that.
+        """
         if self._kv_status_send is None:
             return
-        self._kv_status_send.send(pickle.dumps((self.pp_rank, output)), copy=False)
+        sent_at = time.monotonic()
+        self._kv_status_send.send(
+            pickle.dumps((self.pp_rank, output, pp_clock.boot_id(), sent_at)),
+            copy=False,
+        )
+        self._kv_status_sent_at = sent_at
+
+    def send_clock_beacon(self, interval_s: float = 1.0) -> None:
+        """Downstream: a beacon, unless this stage sent the head a kv_status
+        message in the last ``interval_s``, so the head's bound on this host's
+        clock stays fresh while it has nothing to report."""
+        if self._kv_status_send is None:
+            return
+        if time.monotonic() - self._kv_status_sent_at >= interval_s:
+            self.send_kv_status(None)
 
     def send_completion(self, req_ids: Any, out: Any = None) -> None:
         """Last stage: report a finished batch, with its sampled output if any."""
@@ -199,8 +259,14 @@ class PPKVStatusPusher:
         self._sock.connect(kv_status_addr)
 
     def try_send(self, output: Any) -> bool:
-        """Queue `output` for the head without waiting; False if its pipe is full."""
-        payload = pickle.dumps((self.pp_rank, output))
+        """Queue `output` for the head without waiting; False if its pipe is full.
+
+        The same message as `PPStageTransport.send_kv_status`: with this
+        host's boot ID and its clock read before the send (`pp_clock`), which
+        the head's `_read_kv_status` unpacks from every kv_status message."""
+        payload = pickle.dumps(
+            (self.pp_rank, output, pp_clock.boot_id(), time.monotonic())
+        )
         with self._lock:
             try:
                 self._sock.send(payload, zmq.NOBLOCK, copy=False)

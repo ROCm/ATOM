@@ -376,3 +376,174 @@ class TestEvictionAccounting:
         assert stats["blocks_free_reusable"] == 1
         assert stats["blocks_free"] - stats["blocks_free_reusable"] == 2
         assert stats["blocks_indexed"] == 1
+
+
+class TestDemotionPins:
+    """`claim_unreused` and `free(coldest=True)`: a lazy offload demotion
+    pins a block off the cold end of the free list while it stores it, and
+    puts it back there afterwards. An ordinary claim's invariants hold."""
+
+    def test_a_pin_does_not_promote_and_returns_to_the_head(self):
+        pool = BlockPool(num_blocks=3, cache_policy="slru")
+        for h in (100, 200, 300):
+            published(pool, pool.pop(), h)
+        pool.claim_unreused(1)
+        pool.free(1, coldest=True)
+        # Still probationary, and coldest: evicted first.
+        assert [pool.pop(), pool.pop(), pool.pop()] == [1, 0, 2]
+
+    def test_a_plain_free_after_a_pin_goes_to_the_tail(self):
+        pool = BlockPool(num_blocks=3)
+        for h in (100, 200, 300):
+            published(pool, pool.pop(), h)
+        pool.claim_unreused(0)
+        pool.free(0)
+        assert [pool.pop(), pool.pop(), pool.pop()] == [1, 2, 0]
+
+    @pytest.mark.parametrize(
+        "coldest,order", [(True, [3, 0, 1, 2]), (False, [3, 1, 2, 0])]
+    )
+    def test_a_protected_pin_returns_ahead_of_the_trim(self, coldest, order):
+        pool = BlockPool(num_blocks=4, cache_policy="slru", protected_ratio=0.5)
+        for h in range(4):
+            published(pool, pool.pop(), h)
+        for block_id in (0, 1):  # reused: protected [0, 1], at its limit of 2
+            pool.claim(block_id)
+            pool.free(block_id)
+        pool.claim_unreused(0)  # pinned off the protected head
+        pool.claim(2)
+        pool.free(2)  # protected [1, 2]
+        pool.free(0, coldest=coldest)
+        # Back at the head first, so the full queue demotes 0 rather than the
+        # hotter 1; freed to the tail, 1 would have gone instead. Either way
+        # the queue is trimmed back to its limit.
+        assert len(pool._protected) == 2 and len(pool._reused) == 2
+        assert [pool.pop() for _ in range(4)] == order
+
+    def test_a_pinned_block_is_held_like_a_claimed_one(self):
+        pool = BlockPool(num_blocks=3)
+        for h in (100, 200, 300):
+            published(pool, pool.pop(), h)
+        pool.claim_unreused(0)
+        assert pool.is_used(0) and pool.num_used + pool.num_free == 3
+        assert pool.has_free(2) and not pool.has_free(3)
+        assert pool.lookup(100) == 0  # its content stays reachable
+        assert sorted([pool.pop(), pool.pop()]) == [1, 2]
+        with pytest.raises(AssertionError):
+            pool.pop()
+
+    def test_a_held_block_is_only_unshared(self):
+        pool = BlockPool(num_blocks=2)
+        published(pool, pool.pop(), 100)
+        pool.claim(0)  # a request's prefix hit
+        pool.claim_unreused(0)
+        pool.free(0, coldest=True)
+        assert pool.is_used(0) and pool.block(0).ref_count == 1
+
+
+class TestNextEvicted:
+    def test_cached_then_protected_after_the_vacant_blocks(self):
+        pool = BlockPool(num_blocks=6, cache_policy="slru")
+        for h in range(4):
+            published(pool, pool.pop(), h)
+        pool.claim(0)
+        pool.free(0)  # protected
+        # Vacant 4 and 5 go first, so 4 allocations evict two cached blocks.
+        assert list(pool.next_evicted(4)) == [1, 2]
+        assert list(pool.next_evicted(10)) == [1, 2, 3, 0]
+        assert list(pool.next_evicted(2)) == []
+        # The order is the one allocation follows.
+        assert [pool.pop() for _ in range(6)] == [4, 5, 1, 2, 3, 0]
+
+
+class TestWriteBack:
+    """`set_write_back`: an allocation evicts every clean block with content
+    before a dirty one, holding the dirty ones it passes over; a held block is
+    evicted, and counted, only when nothing clean is left."""
+
+    def _pool(self, dirty, n=4, **kwargs):
+        pool = BlockPool(num_blocks=n, **kwargs)
+        for h in range(n):
+            published(pool, pool.pop(), 100 + h)
+        pool.set_write_back(lambda block_id: block_id in dirty)
+        return pool
+
+    def test_clean_blocks_go_first_and_dirty_ones_coldest_first_last(self):
+        dirty = {0, 2}
+        pool = self._pool(dirty)
+        assert [pool.pop(), pool.pop()] == [1, 3]
+        assert list(pool.held_blocks()) == [0, 2] and pool.num_held == 2
+        assert pool.blocks_evicted_dirty == 0
+        assert [pool.pop(), pool.pop()] == [0, 2]
+        assert pool.blocks_evicted_dirty == 2 and pool.num_held == 0
+
+    def test_a_held_block_stays_free_reusable_and_claimable(self):
+        pool = self._pool({0})
+        pool.allocate(pool.pop())  # 1: passes over 0
+        assert list(pool.held_blocks()) == [0]
+        assert pool.num_free == pool.num_reusable_free == 3
+        assert pool.lookup(100) == 0
+        pool.claim(0)  # a prefix hit takes it off the held list
+        assert pool.num_held == 0 and pool.num_free == 2
+        pool.free(0)
+        assert list(pool.next_evicted(4)) == [2, 3, 0]
+
+    def test_a_held_block_stored_meanwhile_is_evicted_as_clean(self):
+        dirty = {0}
+        pool = self._pool(dirty)
+        pool.allocate(pool.pop())  # 1, past held 0
+        pool.claim_unreused(0)  # a demotion pins it
+        dirty.clear()  # and stores it
+        pool.free(0, coldest=True)
+        assert pool.pop() == 0 and pool.blocks_evicted_dirty == 0
+
+    def test_vacant_blocks_still_go_first(self):
+        pool = BlockPool(num_blocks=3)
+        published(pool, pool.pop(), 100)
+        pool.free(0)
+        pool.set_write_back(lambda _block_id: True)
+        assert [pool.pop(), pool.pop()] == [1, 2]
+        assert pool.num_held == 0
+        assert pool.pop() == 0 and pool.blocks_evicted_dirty == 1
+
+    def test_protected_clean_blocks_go_before_held_dirty_ones(self):
+        pool = self._pool({0}, cache_policy="slru", protected_ratio=0.5)
+        pool.claim(3)
+        pool.free(3)  # reused: protected
+        assert [pool.pop() for _ in range(4)] == [1, 2, 3, 0]
+
+    def test_without_write_back_the_order_is_unchanged(self):
+        pool = self._pool({0})
+        pool.set_write_back(None)
+        assert [pool.pop() for _ in range(4)] == [0, 1, 2, 3]
+
+    def test_a_full_hold_evicts_its_oldest_dirty_block_before_a_hot_clean_one(self):
+        # 3 is protected (hot); 0 and 1 are dirty (cold, not yet stored).
+        def pool_with(held_max):
+            pool = self._pool({0, 1}, cache_policy="slru", protected_ratio=0.5)
+            pool.set_write_back(lambda block_id: block_id in {0, 1}, held_max=held_max)
+            pool.claim(3)
+            pool.free(3)
+            return pool
+
+        # Unbounded: every clean block goes first, the protected one included.
+        assert [pool_with(None).pop() for _ in range(1)] == [2]
+        unbounded = pool_with(None)
+        assert [unbounded.pop() for _ in range(4)] == [2, 3, 0, 1]
+        # A hold of one: the dirty block passed over goes next, oldest first,
+        # and the hot clean block is the last to go.
+        bounded = pool_with(1)
+        assert [bounded.pop() for _ in range(4)] == [0, 1, 2, 3]
+        assert bounded.blocks_evicted_dirty == 2
+
+    def test_a_hold_of_two_keeps_one_dirty_block_back(self):
+        pool = self._pool({0, 1})
+        pool.set_write_back(lambda block_id: block_id in {0, 1}, held_max=2)
+        assert [pool.pop() for _ in range(4)] == [0, 2, 3, 1]
+
+    def test_clearing_the_index_drops_held_blocks_as_vacant(self):
+        pool = self._pool({0, 1})
+        pool.allocate(pool.pop())  # 2, past held 0 and 1
+        pool.clear_index()
+        assert pool.num_held == 0 and pool.num_reusable_free == 0
+        assert pool.eviction_stats()["blocks_evicted_dirty"] == 0

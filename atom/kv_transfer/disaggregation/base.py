@@ -154,6 +154,13 @@ class KVConnectorSchedulerBase(ABC):
     chunk_size: int = 0
     lowers_hbm_hit_to_chunk: bool = False
     supports_early_load: bool = False
+    # Early tier loads the tier's load path serves at once; the scheduler keeps
+    # no more in flight. None: no bound but the KV and slot shares.
+    early_load_inflight_cap: int | None = None
+    # A tier holding what HBM evicted rather than a copy of it is asked only
+    # past the HBM hit, which the scheduler then probes before every lookup
+    # (`Sequence.offload_hbm_probe_tokens`).
+    needs_hbm_probe_before_lookup: bool = False
 
     def lookup_ready(self, seq: Any) -> bool:
         """Whether `seq`'s tier answer can be consumed without a round trip."""

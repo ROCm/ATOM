@@ -11,6 +11,10 @@ from types import ModuleType, SimpleNamespace
 import pytest
 import torch
 
+#: Each host-to-device ``to()``: whether the tensor was pinned first, and
+#: whether the copy was asked not to block.
+_DEVICE_COPIES: list[tuple[bool, bool]] = []
+
 
 class _CudaTensor(torch.Tensor):
     """CPU storage reporting CUDA properties for wrapper-only validation."""
@@ -23,7 +27,14 @@ class _CudaTensor(torch.Tensor):
     def is_cuda(self):
         return True
 
+    def pin_memory(self, *args, **kwargs):
+        self._pinned = True
+        return self
+
     def to(self, *args, **kwargs):
+        _DEVICE_COPIES.append(
+            (getattr(self, "_pinned", False), bool(kwargs.get("non_blocking")))
+        )
         return self
 
 
@@ -103,6 +114,7 @@ def test_dense_metadata_is_uploaded_once_and_sliced_per_pipeline_group(staging):
         _tensor(range(32), dtype=torch.uint8),
         _tensor(range(48), dtype=torch.uint8),
     ]
+    _DEVICE_COPIES.clear()
     prepared = module.prepare_chunk_major_groups(
         segments,
         [2, 3],
@@ -110,6 +122,9 @@ def test_dense_metadata_is_uploaded_once_and_sliced_per_pipeline_group(staging):
         torch.device("cuda:0"),
     )
 
+    # Both uploads (the metadata and the tile table) pinned and non-blocking:
+    # a pageable one holds the thread behind its stream's queued work.
+    assert _DEVICE_COPIES == [(True, True), (True, True)]
     assert prepared.group_count == 2
     assert prepared.upload_count == 1
     assert staging.uploads == [

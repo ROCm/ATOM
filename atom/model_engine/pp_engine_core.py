@@ -72,6 +72,13 @@ class PPEngineCoreProc(EngineCore):
         # scheduler already decides when a save is beyond hope; this is the
         # only way that decision reaches a dict it has no handle on.
         self.scheduler.on_save_abandoned = self._forget_pp_save_quorum
+        # A lazy offload tier gives up on its own demotions, which the
+        # scheduler does not track. getattr: a test double may stand in for
+        # the scheduler.
+        connector = getattr(self.scheduler, "kv_connector", None)
+        bind = getattr(connector, "bind_save_abandoned", None)
+        if callable(bind):
+            bind(self._forget_pp_save_quorum)
         logger.info(
             f"{self.label}: PP stage {self.pp_rank}/{self.pp_size} "
             f"(head={self.is_head}, last={self.is_last}, "
@@ -94,6 +101,11 @@ class PPEngineCoreProc(EngineCore):
         try:
             while True:
                 self.utility_handler.process_queue(self.utility_queue, self)
+                if self.kv_transfer_enabled:
+                    # The stages' clock samples, read before anything is
+                    # scheduled: a save dispatched next is stamped for their
+                    # hosts from them (`pp_clock`).
+                    self.pp_transport.pump_kv_status()
                 now = time.monotonic()
                 if now >= next_metrics_push:
                     next_metrics_push = now + metrics_interval
@@ -314,8 +326,9 @@ class PPEngineCoreProc(EngineCore):
     def _forget_pp_save_quorum(self, req_id) -> None:
         """Drop a request's partial stage tallies once its save is abandoned.
 
-        Fires from `Scheduler._reconcile_stalled_deferred_saves`, so the
-        aggregator gives up on exactly the requests the scheduler already has,
+        Fires from `Scheduler._reconcile_stalled_deferred_saves`, and from a
+        lazy offload tier for each demotion it abandons (`bind_save_abandoned`),
+        so the aggregator gives up on exactly the saves those already have,
         and the two cannot drift.
         """
         # A save can time out before any stage reports. Its first late report
@@ -556,7 +569,14 @@ class PPEngineCoreProc(EngineCore):
             self.scheduler.close_kv_connector()
 
     def _poll_and_send_kv_status(self):
-        """Downstream: collect TP-aggregated KV status and send to head."""
+        """Downstream: collect TP-aggregated KV status and send to head.
+
+        With nothing to report, a clock beacon at most once a second: the
+        head stamps the saves it dispatches for this stage's host from the
+        latest (`pp_clock`), the first well before any save.
+        """
         kvoutput = self.runner_mgr.call_func_with_aggregation("async_proc_aggregation")
         if kvoutput is not None and not kvoutput.is_empty():
             self.pp_transport.send_kv_status(kvoutput)
+        else:
+            self.pp_transport.send_clock_beacon()

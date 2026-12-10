@@ -3542,14 +3542,14 @@ def test_start_load_kv_stamps_saves_and_shares_one_fence(
 
 
 def test_load_round_trips_into_other_blocks(cluster, make_worker):
-    worker, gpu = make_worker(load_slots=8)
+    worker, gpu = make_worker(load_slots=4)
     worker._do_save_req(_save_req(30, 40))
     worker.get_finished()
     destination = list(range(100, 110))
     request = _load_req(30, hbm=0, lmc=40, block_ids=destination)
     worker._do_load_req(request)
 
-    # 8 load slots: windows of a quarter, 2 chunks, lowest first.
+    # 4 load slots, one load thread: two windows of 2 chunks, lowest first.
     assert gpu.calls[-3:] == [("to", [0, 8]), ("to", [16, 24]), ("to", [32])]
     assert [gpu.kv[block] for block in destination] == [
         gpu.pattern(block) for block in range(10)
@@ -3606,7 +3606,8 @@ def test_load_refuses_requests_it_cannot_serve(
 
 
 def test_load_miss_fails_all_or_nothing(cluster, make_worker):
-    worker, gpu = make_worker(load_slots=8)
+    # Two windows of 2 chunks a load thread.
+    worker, gpu = make_worker(load_slots=4)
     worker._do_save_req(_save_req(34, 40))
     request = _load_req(34, hbm=8, lmc=40, block_ids=list(range(100, 110)))
     del cluster.objects[MASTER][_key(request.chunk_hashes, 3)]  # evicted
@@ -4916,8 +4917,9 @@ def test_in_place_load_restores_padded_slots_without_staging(
     cluster, make_in_place_worker
 ):
     chunk_bytes = 2 * FakeStridedCodec.block_bytes
+    # One load thread holds two windows of 2 chunks: 4 load slots.
     worker, gpu, codec, _stream = make_in_place_worker(
-        load_slots=8, chunk_bytes=chunk_bytes, codec=FakeStridedCodec()
+        load_slots=4, chunk_bytes=chunk_bytes, codec=FakeStridedCodec()
     )
     worker._chunk_bytes = chunk_bytes
     request = _load_req(43, hbm=8, lmc=40, block_ids=list(range(100, 110)))
@@ -5019,7 +5021,8 @@ def test_in_place_save_packs_each_window_once(cluster, make_in_place_worker):
 
 
 def test_in_place_load_unpacks_each_window_once(cluster, make_in_place_worker):
-    worker, gpu, codec, stream = make_in_place_worker(save_slots=8, load_slots=8)
+    # Windows of 2 chunks: two a load thread in 4 load slots.
+    worker, gpu, codec, stream = make_in_place_worker(save_slots=8, load_slots=4)
     worker._do_save_req(_save_req(42, 40))
     codec.calls.clear()
     destination = list(range(100, 110))
@@ -5050,7 +5053,7 @@ def test_in_place_copies_read_only_their_windows_blocks(cluster, make_in_place_w
     # The request carries the whole block table, which grows with the prompt;
     # a window converts its own blocks only. Chunk 0 is in HBM: its blocks
     # are in no window.
-    worker, _gpu, codec, _stream = make_in_place_worker(save_slots=8, load_slots=8)
+    worker, _gpu, codec, _stream = make_in_place_worker(save_slots=8, load_slots=4)
     worker._do_save_req(_save_req(47, 40))
     codec.calls.clear()
     destination = [_UnreadBlock(), _UnreadBlock(), *range(102, 110)]
