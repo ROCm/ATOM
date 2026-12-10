@@ -425,9 +425,9 @@ class TrackedBlockTableState(BlockTableState):
         a stage's group must publish before any other stage or publish of this
         table. A whole-prefix stage that breaks the first rule still uploads
         the host as it stands at publish time and only skips its record; a
-        planned stage cannot (its rows and width were fixed at stage time), so
-        its publish raises `PublicationError` instead of leaving stale page ids
-        on the destination.
+        stage that fixed its rows at stage time (a plan, or nothing to send)
+        cannot, so its publish raises `PublicationError` instead of leaving
+        stale page ids on the destination.
         """
         if count <= self.plain_rows and self.gpu_tracked is None:
             if self.counting:
@@ -493,15 +493,16 @@ class TrackedBlockTableState(BlockTableState):
                     # sent again.
                     return
                 if self.revision != key[0]:
-                    if plan is not None:
-                        # The plan's rows and width were fixed at stage time:
-                        # rows changed since are missing or cut short on the
-                        # destination, which no later step would notice.
+                    if plan is not None or not dirty:
+                        # The rows and width sent were fixed at stage time (a
+                        # plan, or nothing to send): rows changed since are
+                        # missing or cut short on the destination, which no
+                        # later step would notice.
                         raise PublicationError(
-                            "block table prepared again between a planned "
-                            "stage and its group's publish"
+                            "block table prepared again between a stage that "
+                            "fixed its rows and its group's publish"
                         )
-                    # A whole-prefix upload read the host at publish time: the
+                    # A whole-prefix upload reads the host at publish time: the
                     # rows stay unknown (`_sending`) and are sent again.
                     # `prepare` already widened their destination bound.
                     return

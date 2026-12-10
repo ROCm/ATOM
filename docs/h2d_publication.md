@@ -179,13 +179,14 @@ plan counts as neither. A stage into a group that is not packed, or a direct
 `publish()`, stops the tracking at once. The transport also copies whole a
 member that is the group's only active one. Provided the table is not prepared
 again between its stage and the publish, the destination ends byte-identical to
-a whole-prefix copy. A planned stage whose table is prepared again before its
-publish makes that publish raise `PublicationError`; a whole-prefix stage
-uploads the host as it stands then and records nothing. Rows a failed or interrupted publish covered are unknown
-until a later publish succeeds and are sent again; a new destination gets every
-row at full width. A combined group omits an unchanged table but consumers
-retain its GPU view. Failed publication never marks the new revision as
-published.
+a whole-prefix copy. A stage that fixed its rows at stage time (a plan, or
+nothing to send) whose table is prepared again before its publish makes that
+publish raise `PublicationError`; a whole-prefix stage uploads the host as it
+stands then and records nothing. Rows a failed or interrupted publish covered
+are unknown until a later publish succeeds and are sent again; a new
+destination gets every row at full width. A combined group omits an
+unchanged table but consumers retain its GPU view. Failed publication never
+marks the new revision as published.
 Padding, TBO slices and capture table preparation use the same state. Direct
 writes to the CPU/GPU table outside these entry points invalidate this contract.
 

@@ -227,6 +227,31 @@ def test_a_prepare_between_a_whole_stage_and_its_publish_records_nothing():
     np.testing.assert_array_equal(device[:2], table.np[:2])
 
 
+def test_a_prepare_after_a_stage_with_nothing_to_send_raises():
+    """A tracked stage at a smaller count can find no row to send: the table
+    is left out of the upload, so a prepare that writes a row before the group
+    publishes would leave that row stale on the device, and the publish raises
+    like a planned stage's does."""
+    table, device, group, state = _setup(8, 64)
+    rows = [new_block_table([1, 2, 3]) for _ in range(3)]
+    state.prepare(rows, pad_to=4).stage(4, group)
+    assert group.publish()
+    rows[0].append(9)
+    state.prepare(rows, pad_to=4).stage(4, group)
+    assert group.plan is not None and group.publish()
+    state.prepare(rows, pad_to=4).stage(3, group)  # nothing for the device
+    assert group.count is None
+    rows[1].append(77)
+    state.prepare(rows, pad_to=4)
+    with pytest.raises(PublicationError, match="prepared again"):
+        group.publish()
+    assert device[1, 3] == 0  # the table was not uploaded
+    state.prepare(rows, pad_to=4).stage(3, group)
+    assert group.count == 3 and 1 in group.plan.rows.tolist()
+    assert group.publish()
+    np.testing.assert_array_equal(device[:3], table.np[:3])
+
+
 @pytest.mark.parametrize("second", ["narrower", "nothing", "direct"])
 def test_a_superseded_stage_records_nothing(second):
     """Staging the same table again (a narrower count, or one with nothing to
