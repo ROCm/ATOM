@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2024-2025, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2024-2025 ATOM Project Contributors
 
 """Packed varlen attention backends. A real trade, not a fallback ladder.
 
@@ -21,7 +22,9 @@ from enum import Enum
 import torch
 from torch import nn
 
-ATTENTION_BACKEND_ENV = "ATOM_DIFFUSION_ATTN_BACKEND"
+from atom.process_env import (
+    DIFFUSION_ATTENTION_BACKEND_ENV as ATTENTION_BACKEND_ENV,
+)
 
 
 class AttentionBackend(str, Enum):

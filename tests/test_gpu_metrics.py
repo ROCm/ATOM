@@ -1,3 +1,6 @@
+# SPDX-License-Identifier: MIT
+# Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026 ATOM Project Contributors
 """Device event lifecycle and worker telemetry routing, without a GPU."""
 
 from queue import Queue
@@ -170,7 +173,7 @@ def test_idle_device_poll_has_no_snapshot_or_response(monkeypatch, enabled):
     assert output.empty()
 
 
-def test_worker_telemetry_does_not_enter_forward_or_kv_result_queues():
+def test_worker_telemetry_does_not_enter_forward_or_kv_result_channels():
     from aiter_stub import stubbed_aiter
 
     with stubbed_aiter():
@@ -180,15 +183,15 @@ def test_worker_telemetry_does_not_enter_forward_or_kv_result_queues():
     worker.runners = [
         SimpleNamespace(poll_forward_metrics=lambda: None, exit=lambda: None)
     ]
-    worker.io_addrs = [None, "primary"]
-    worker.io_queues = [Queue(), Queue()]
-    worker.kv_queue = Queue()
+    sent, kv_sent = [], []
+    worker.primary_output = SimpleNamespace(send=sent.append)
+    worker.kv_output = SimpleNamespace(send=kv_sent.append)
     worker.all_ranks_barrier = None
     calls = iter([("poll_forward_metrics", []), ("exit", [])])
     worker.get_func = lambda: next(calls)
     worker.busy_loop()
-    assert worker.io_queues[1].empty()
-    assert worker.kv_queue.empty()
+    assert sent == []
+    assert kv_sent == []
 
 
 def test_device_events_measure_graph_replay_on_a_nondefault_stream():

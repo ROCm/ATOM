@@ -57,7 +57,7 @@ from __future__ import annotations
 
 import copy
 import logging
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from atom.kv_transfer.disaggregation.base import (
     KVConnectorBase,
@@ -69,6 +69,9 @@ from atom.kv_transfer.disaggregation.types import (
     KVConnectorOutput,
     connector_metadata_has_work,
 )
+
+if TYPE_CHECKING:
+    from atom.model_engine.kv_block_pool import KVBlockPool, KVPoolMemory
 
 logger = logging.getLogger("atom")
 
@@ -285,6 +288,17 @@ class MultiConnector(KVConnectorBase):
         # resolve, not raise `AttributeError`.
         self._state_tier = None
 
+    def kv_pool_memory(self, config: Any, rank: int) -> KVPoolMemory | None:
+        """The pool memory of whichever sub provides the pool (at most one)."""
+        provided = [
+            memory
+            for connector in self._connectors
+            if (memory := connector.kv_pool_memory(config, rank)) is not None
+        ]
+        if len(provided) > 1:
+            raise ValueError("at most one sub-connector may provide the KV pool")
+        return provided[0] if provided else None
+
     def register_kv_caches(
         self,
         kv_caches: dict[str, Any],
@@ -396,8 +410,8 @@ class MultiConnector(KVConnectorBase):
 
         `ModelRunner.exit()` resolves `getattr(connector, "close", None)` on the
         composite under `multi`; without this forwarder it returns None and no
-        sub is joined -- the offload sub's non-daemon `lmc-state-store` /
-        `lmc-state-load` / `offload-save` threads keep copying out of the KV pool
+        sub is joined -- the offload sub's non-daemon `state-store` /
+        `state-load` / `offload-save` threads keep copying out of the KV pool
         that `destroy_dist_env()` is about to release. Guard per sub (`getattr`):
         a producer sub such as moriio need not implement `close`.
         """
@@ -442,6 +456,20 @@ class MultiConnectorScheduler(KVConnectorSchedulerBase):
     def held_tier_hit(self, seq):
         tier = self._prefetch_tier()
         return 0 if tier is None else int(tier.held_tier_hit(seq))
+
+    def make_block_pool(
+        self, config: Any, num_blocks: int, **kwargs: Any
+    ) -> KVBlockPool | None:
+        """The block pool of whichever sub provides the pool (at most one)."""
+        provided = [
+            pool
+            for connector in self._connectors
+            if (pool := connector.make_block_pool(config, num_blocks, **kwargs))
+            is not None
+        ]
+        if len(provided) > 1:
+            raise ValueError("at most one sub-connector may provide the KV pool")
+        return provided[0] if provided else None
 
     def bind_block_manager(self, block_manager: Any) -> None:
         """Bind native checkpoint owners before any request can be admitted."""
@@ -510,6 +538,13 @@ class MultiConnectorScheduler(KVConnectorSchedulerBase):
             offer = getattr(connector, "offer_lookups", None)
             if callable(offer):
                 offer(seqs)
+
+    def set_offload_lookups(self, enabled: bool) -> bool:
+        """Switch every sub's tier lookups; True if one took it and none refused."""
+        results = [
+            bool(switch(enabled)) for switch in self._sub_methods("set_offload_lookups")
+        ]
+        return bool(results) and all(results)
 
     def note_scheduled_tokens(
         self, scheduled_seqs: Any, num_scheduled_tokens: Any
@@ -639,6 +674,9 @@ class MultiConnectorScheduler(KVConnectorSchedulerBase):
             and all(c.is_offload for c in self._connectors[1:])
         )
 
+    def supplies_state(self, seq) -> bool:
+        return any(c.supplies_state(seq) for c in self._connectors)
+
     def pd_receive_block_offset(self, seq, num_blocks, num_cached_blocks):
         winner = self._load_winner.get(seq.id)
         if winner is None:
@@ -672,6 +710,14 @@ class MultiConnectorScheduler(KVConnectorSchedulerBase):
     def build_connector_meta(self) -> MultiConnectorMetadata:
         return MultiConnectorMetadata(
             metas=[c.build_connector_meta() for c in self._connectors]
+        )
+
+    def build_load_meta(self) -> MultiConnectorMetadata:
+        """The offload tier's queued loads alone (its `build_load_meta`); the
+        other subs build with the step's own metadata."""
+        tier = self._prefetch_tier()
+        return MultiConnectorMetadata(
+            metas=[c.build_load_meta() if c is tier else None for c in self._connectors]
         )
 
     def update_state_after_alloc(self, seq: Any) -> None:

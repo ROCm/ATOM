@@ -230,9 +230,50 @@ def test_a_refused_last_bucket_fails_its_sync(monkeypatch):
 
 def test_refused_while_a_token_is_in_the_pipeline(monkeypatch):
     sched, seqs = _running(2)
-    sched._pp_inflight_token_block.add(seqs[0].id)
+    # The pipeline's in-flight token (PP is undeferred; a deferred hold is
+    # landed by `flush_owed_output` before the preemption instead).
+    sched.is_deferred_out = False
+    sched._inflight_token_block.add(seqs[0].id)
 
     _assert_refused(monkeypatch, sched, seqs, _engine(sched), "in the pipeline")
+
+
+def test_kv_work_started_by_landing_owed_output_is_drained_first():
+    """Landing a held request's owed output can hand it off and so start a
+    KV send; the change waits for that send like any other, before the
+    preemption, instead of only for what was in flight before the flush."""
+    sched, seqs = _running(2)
+    held = seqs[0]
+    sched._inflight_token_block.add(held.id)
+    engine = _engine(sched)
+    events, pending = [], []
+
+    def flush(name, wait_out):
+        events.append(name)
+        return ScheduledBatchOutput([], [], None, None, None, is_deferred_out=True)
+
+    def land(seqs_, out, batch):
+        # The held request lands and hands off: its send is now in flight.
+        sched._inflight_token_block.discard(held.id)
+        sched.running.remove(held)
+        events.append("landed")
+        pending.extend([True, True, True])
+
+    def has_pending():
+        events.append("poll")
+        return pending.pop(0) if pending else False
+
+    engine.runner_mgr = SimpleNamespace(call_func=flush)
+    engine._postprocess = land
+    engine.has_pending_kv_work = has_pending
+    engine._advance_idle_kv_transfer = lambda dispatch_new=True: events.append(
+        "advance"
+    )
+    engine.prepare_kv_change(weights=False, deadline=time.monotonic() + 5)
+
+    landed = events.index("landed")
+    assert events.count("advance") == 2 and events.index("advance") > landed
+    assert events[-1] == "poll" and not sched.running
 
 
 def test_refused_while_remote_kv_is_parked(monkeypatch):
@@ -371,6 +412,7 @@ def _manager(engine_count):
     mgr.label = "test-mgr"
     mgr.control_sockets = [object() for _ in range(engine_count)]
     mgr._rpc_router = RpcResponseRouter()
+    mgr._drain_lock = threading.Lock()
     mgr._weight_sync_lock = threading.RLock()
     mgr._weight_sync_context = threading.local()
     mgr._weight_sync_dispatch_token = object()
@@ -627,6 +669,7 @@ def _middle_chunk(req_id):
         connector_meta_output=None,
         pp_completion_ack=True,
         total_seqs_num_decode=0,
+        total_seqs_num_prefill=1,
         is_final_chunk=[False],
         produces_output=lambda: False,
     )
@@ -658,6 +701,7 @@ def _pipeline(sched, *, stage_runs=True):
     for engine, is_head in ((head, True), (stage, False)):
         engine.is_head, engine.is_last = is_head, not is_head
         engine.pp_size = engine.pp_max_inflight = 2
+        engine._stages_push_load_terminals = False
         engine.pp_transport = wire
         engine._pp_kv_aggregator = None
         engine._has_pending_utility = False

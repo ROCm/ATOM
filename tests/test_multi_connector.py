@@ -39,6 +39,9 @@ class FakeSchedSub:
 
     cancels_undispatched_loads = False
 
+    def make_block_pool(self, config, num_blocks, **kwargs):
+        return None  # keeps ATOM's own pool, as `KVConnectorSchedulerBase` does
+
     def lookup_pending(self, seq):
         return False
 
@@ -248,6 +251,9 @@ class FakeWorkerSub:
     def get_finished_recv_blocks(self):
         return self._recv_blocks
 
+    def kv_pool_memory(self, config, rank):
+        return None
+
 
 def _sched(connectors):
     obj = MultiConnectorScheduler.__new__(MultiConnectorScheduler)
@@ -342,6 +348,14 @@ def test_pd_winner_inheriting_the_base_default_is_never_cancelled(monkeypatch):
     assert scheduler._load_winner[seq.id] is pd
     assert scheduler.cancel_undispatched_load(seq) is False
     assert scheduler._load_winner[seq.id] is pd
+
+
+def test_state_is_supplied_when_any_sub_supplies_it():
+    seq = SimpleNamespace(id=19)
+    pd, offload = _InheritingPDSched((0, False)), _InheritingPDSched((0, False))
+    assert _sched([pd, offload]).supplies_state(seq) is False
+    pd.supplies_state = lambda request: request is seq
+    assert _sched([pd, offload]).supplies_state(seq) is True
 
 
 def _save_meta(*req_ids):
@@ -1234,3 +1248,33 @@ def test_config_refuses_a_pd_consumer_with_an_offload_tier_before_the_model_load
     assert validate_multi_config(
         {"kv_connector": "multi", "connectors": [producer, store]}
     ) == [producer, store]
+
+
+class _PoolProvider:
+    """A sub that provides the KV pool, as `umbp_pool` does."""
+
+    def make_block_pool(self, config, num_blocks, **kwargs):
+        return ("pool", num_blocks, kwargs.get("reserve_null_block"))
+
+    def kv_pool_memory(self, config, rank):
+        return ("memory", rank)
+
+
+def test_the_one_pool_provider_supplies_the_pool_and_its_memory():
+    sched = _sched([FakeSchedSub(), _PoolProvider()])
+    assert sched.make_block_pool(None, 8, reserve_null_block=True) == (
+        "pool",
+        8,
+        True,
+    )
+    worker = _worker([FakeWorkerSub(), _PoolProvider()])
+    assert worker.kv_pool_memory(None, 3) == ("memory", 3)
+    assert _sched([FakeSchedSub()]).make_block_pool(None, 8) is None
+    assert _worker([FakeWorkerSub()]).kv_pool_memory(None, 0) is None
+
+
+def test_two_pool_providers_are_refused():
+    with pytest.raises(ValueError, match="at most one"):
+        _sched([_PoolProvider(), _PoolProvider()]).make_block_pool(None, 8)
+    with pytest.raises(ValueError, match="at most one"):
+        _worker([_PoolProvider(), _PoolProvider()]).kv_pool_memory(None, 0)

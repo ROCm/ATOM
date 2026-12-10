@@ -1,7 +1,117 @@
 use super::*;
+use crate::core::ConnectionMode;
 
 /// Configuration validator
 pub(crate) struct ConfigValidator;
+
+#[cfg(test)]
+mod moriio_tests {
+    use super::*;
+
+    #[test]
+    fn moriio_write_requires_complete_static_peers_and_keeps_decode_dp_local() {
+        let peer = |url: &str, port, dp| VllmMoriioPeer {
+            url: url.into(),
+            host: "127.0.0.1".into(),
+            handshake_port: port,
+            notify_port: port + 100,
+            tp_size: 1,
+            dp_size: dp,
+        };
+        let valid = RouterConfig {
+            backend: BackendType::Vllm,
+            vllm_kv_connector: VllmKvConnector::MoriioWrite,
+            vllm_moriio_peers: vec![
+                peer("http://p:8000", 6300, 1),
+                peer("http://d:8000", 6400, 4),
+            ],
+            mode: RoutingMode::PrefillDecode {
+                prefill_urls: vec![("http://p:8000".into(), None)],
+                decode_urls: vec!["http://d:8000".into()],
+                prefill_policy: None,
+                decode_policy: None,
+                encode: Default::default(),
+            },
+            ..Default::default()
+        };
+        assert!(ConfigValidator::validate_compatibility(&valid).is_ok());
+        let mut missing = valid.clone();
+        missing.vllm_moriio_peers.pop();
+        assert!(ConfigValidator::validate_compatibility(&missing).is_err());
+        for peer_change in [
+            "zero-port",
+            "unknown-url",
+            "prefill-dp",
+            "tp-mismatch",
+            "port-overflow",
+        ] {
+            let mut bad = valid.clone();
+            match peer_change {
+                "zero-port" => bad.vllm_moriio_peers[1].notify_port = 0,
+                "unknown-url" => bad.vllm_moriio_peers[1].url = "http://other:8000".into(),
+                "prefill-dp" => bad.vllm_moriio_peers[0].dp_size = 2,
+                "tp-mismatch" => bad.vllm_moriio_peers[1].tp_size = 2,
+                _ => bad.vllm_moriio_peers[1].notify_port = u16::MAX,
+            }
+            assert!(
+                ConfigValidator::validate_compatibility(&bad).is_err(),
+                "{peer_change}"
+            );
+        }
+        assert_eq!(
+            "moriio-write".parse::<VllmKvConnector>().unwrap(),
+            VllmKvConnector::MoriioWrite
+        );
+    }
+
+    #[test]
+    fn moriio_requires_native_http_static_pd_without_bootstrap() {
+        let valid = RouterConfig {
+            backend: BackendType::Vllm,
+            vllm_kv_connector: VllmKvConnector::MoriioRead,
+            mode: RoutingMode::PrefillDecode {
+                prefill_urls: vec![("http://p:8000".into(), None)],
+                decode_urls: vec!["http://d:8000".into()],
+                prefill_policy: None,
+                decode_policy: None,
+                encode: Default::default(),
+            },
+            ..Default::default()
+        };
+        assert!(ConfigValidator::validate_compatibility(&valid).is_ok());
+        let mut invalid = valid.clone();
+        invalid.backend = BackendType::Atom;
+        assert!(ConfigValidator::validate_compatibility(&invalid).is_err());
+        let mut invalid = valid.clone();
+        invalid.dp_aware = true;
+        assert!(ConfigValidator::validate_compatibility(&invalid).is_err());
+        let mut invalid = valid.clone();
+        invalid.connection_mode = ConnectionMode::Grpc { port: None };
+        assert!(ConfigValidator::validate_compatibility(&invalid).is_err());
+        let mut invalid = valid.clone();
+        if let RoutingMode::PrefillDecode {
+            ref mut prefill_urls,
+            ..
+        } = invalid.mode
+        {
+            prefill_urls[0].1 = Some(9000);
+        }
+        assert!(ConfigValidator::validate_compatibility(&invalid).is_err());
+        let mut invalid = valid;
+        if let RoutingMode::PrefillDecode {
+            ref mut decode_urls,
+            ..
+        } = invalid.mode
+        {
+            decode_urls.clear();
+        }
+        assert!(ConfigValidator::validate_compatibility(&invalid).is_err());
+        assert_eq!(
+            RouterConfig::default().vllm_kv_connector,
+            VllmKvConnector::Mooncake
+        );
+    }
+}
 
 impl ConfigValidator {
     pub(crate) fn validate(config: &RouterConfig) -> ConfigResult<()> {
@@ -23,6 +133,7 @@ impl ConfigValidator {
         #[cfg(feature = "ext-proc")]
         config.ext_proc.validate(config)?;
         Self::validate_mode(&config.mode)?;
+        Self::validate_encode(config)?;
         Self::validate_policy(&config.policy)?;
         Self::validate_server_settings(config)?;
 
@@ -55,6 +166,7 @@ impl ConfigValidator {
                 decode_urls,
                 prefill_policy,
                 decode_policy,
+                ..
             } => {
                 // Allow empty URLs even without service discovery to support dynamic worker addition
                 // URLs will be validated if provided
@@ -90,9 +202,71 @@ impl ConfigValidator {
         Ok(())
     }
 
+    fn validate_encode(config: &RouterConfig) -> ConfigResult<()> {
+        let RoutingMode::PrefillDecode { encode, .. } = &config.mode else {
+            return Ok(());
+        };
+        if encode.is_empty() {
+            return Ok(());
+        }
+        // Only the HTTP PD router of the atom backend sends to encode workers; under
+        // any other they would register, pass health checks and never get a request.
+        if !matches!(config.connection_mode, ConnectionMode::Http)
+            || config.backend != BackendType::Atom
+        {
+            return Err(ConfigError::IncompatibleConfig {
+                reason: "Encode workers require HTTP prefill-decode mode with --backend atom"
+                    .to_string(),
+            });
+        }
+        Self::validate_urls(&encode.urls)?;
+        if let Some(policy) = &encode.policy {
+            Self::validate_policy(policy)?;
+        }
+        if encode.timeout_secs == 0 {
+            return Err(ConfigError::InvalidValue {
+                field: "encode_timeout_secs".to_string(),
+                value: encode.timeout_secs.to_string(),
+                reason: "Must be > 0".to_string(),
+            });
+        }
+        Ok(())
+    }
+
     fn validate_policy(policy: &PolicyConfig) -> ConfigResult<()> {
         match policy {
-            PolicyConfig::Random | PolicyConfig::RoundRobin | PolicyConfig::DpSticky => {}
+            PolicyConfig::Random | PolicyConfig::RoundRobin => {}
+            PolicyConfig::DpSticky {
+                rebalance_factor: Some(factor),
+                ..
+            } if !(factor.is_finite() && *factor >= 1.0) => {
+                return Err(ConfigError::InvalidValue {
+                    field: "dp_sticky_rebalance_factor".to_string(),
+                    value: factor.to_string(),
+                    reason: "Must be a finite number >= 1.0".to_string(),
+                });
+            }
+            PolicyConfig::DpSticky { .. } => {}
+            PolicyConfig::Agentic {
+                request_token_equivalent: _,
+                eviction_interval_secs,
+                max_tree_size,
+            } => {
+                if *eviction_interval_secs == 0 {
+                    return Err(ConfigError::InvalidValue {
+                        field: "eviction_interval_secs".to_string(),
+                        value: eviction_interval_secs.to_string(),
+                        reason: "Must be > 0".to_string(),
+                    });
+                }
+                if *max_tree_size == 0 {
+                    return Err(ConfigError::InvalidValue {
+                        field: "max_tree_size".to_string(),
+                        value: max_tree_size.to_string(),
+                        reason: "Must be > 0".to_string(),
+                    });
+                }
+            }
             PolicyConfig::CacheAware {
                 cache_threshold,
                 balance_abs_threshold: _,
@@ -220,6 +394,22 @@ impl ConfigValidator {
             });
         }
 
+        if config.kv_storage_deadline_ms == 0 {
+            return Err(ConfigError::InvalidValue {
+                field: "kv_storage_deadline_ms".to_string(),
+                value: config.kv_storage_deadline_ms.to_string(),
+                reason: "Must be > 0".to_string(),
+            });
+        }
+
+        if !(0.0..=1.0).contains(&config.kv_storage_weight) {
+            return Err(ConfigError::InvalidValue {
+                field: "kv_storage_weight".to_string(),
+                value: config.kv_storage_weight.to_string(),
+                reason: "Must be between 0 and 1".to_string(),
+            });
+        }
+
         Ok(())
     }
 
@@ -328,6 +518,30 @@ impl ConfigValidator {
     }
 
     fn validate_compatibility(config: &RouterConfig) -> ConfigResult<()> {
+        if config.vllm_kv_connector == VllmKvConnector::MoriioWrite {
+            Self::validate_moriio_write_peers(config)?;
+        } else if !config.vllm_moriio_peers.is_empty() {
+            return Err(ConfigError::IncompatibleConfig {
+                reason: "Static MoRI peer metadata is only valid with moriio-write".into(),
+            });
+        }
+        if config.vllm_kv_connector.is_moriio() {
+            let valid_mode = matches!(
+                &config.mode,
+                RoutingMode::PrefillDecode { prefill_urls, decode_urls, .. }
+                    if !prefill_urls.is_empty() && !decode_urls.is_empty()
+                        && prefill_urls.iter().all(|(_, port)| port.is_none())
+            );
+            if config.backend != BackendType::Vllm
+                || config.connection_mode != ConnectionMode::Http
+                || config.dp_aware
+                || !valid_mode
+            {
+                return Err(ConfigError::IncompatibleConfig {
+                    reason: "MoRI-IO requires native vLLM HTTP P/D, internal DP routing, and prefill URLs without Mooncake bootstrap ports".to_string(),
+                });
+            }
+        }
         {
             if let PolicyConfig::PowerOfTwo { .. } = &config.policy {
                 let worker_count = config.mode.worker_count();
@@ -343,28 +557,110 @@ impl ConfigValidator {
                 decode_urls,
                 prefill_policy,
                 decode_policy,
+                encode,
             } = &config.mode
             {
-                if let Some(PolicyConfig::PowerOfTwo { .. }) = prefill_policy {
-                    if prefill_urls.len() < 2 {
+                // Only a pool's own policy: an inherited power-of-two still serves a
+                // one-worker pool, which is how 1P1D under `--policy power_of_two` runs.
+                for (pool, workers, policy) in [
+                    ("prefill", prefill_urls.len(), prefill_policy),
+                    ("decode", decode_urls.len(), decode_policy),
+                    ("encode", encode.urls.len(), &encode.policy),
+                ] {
+                    if matches!(policy, Some(PolicyConfig::PowerOfTwo { .. })) && workers < 2 {
                         return Err(ConfigError::IncompatibleConfig {
-                            reason: "Power-of-two policy for prefill requires at least 2 prefill workers".to_string(),
+                            reason: format!(
+                                "Power-of-two policy for {pool} requires at least 2 {pool} workers"
+                            ),
                         });
                     }
                 }
 
-                if let Some(PolicyConfig::PowerOfTwo { .. }) = decode_policy {
-                    if decode_urls.len() < 2 {
-                        return Err(ConfigError::IncompatibleConfig {
-                            reason:
-                                "Power-of-two policy for decode requires at least 2 decode workers"
-                                    .to_string(),
-                        });
-                    }
+                // Decode has no prefill charge, so agentic would pin long sessions to it.
+                if let PolicyConfig::Agentic { .. } = config.mode.get_decode_policy(&config.policy)
+                {
+                    return Err(ConfigError::IncompatibleConfig {
+                        reason:
+                            "agentic places prefill only; set --decode-policy to another policy"
+                                .to_string(),
+                    });
                 }
             }
         }
 
+        Ok(())
+    }
+
+    fn validate_moriio_write_peers(config: &RouterConfig) -> ConfigResult<()> {
+        let bad = |reason: &str| ConfigError::IncompatibleConfig {
+            reason: reason.into(),
+        };
+        let RoutingMode::PrefillDecode {
+            prefill_urls,
+            decode_urls,
+            ..
+        } = &config.mode
+        else {
+            return Err(bad("MoRIIO WRITE requires P/D worker URLs"));
+        };
+        let expected: std::collections::HashSet<&str> = prefill_urls
+            .iter()
+            .map(|(url, _)| url.trim_end_matches('/'))
+            .chain(decode_urls.iter().map(|url| url.trim_end_matches('/')))
+            .collect();
+        if expected.len() != prefill_urls.len() + decode_urls.len() {
+            return Err(bad("MoRIIO WRITE requires distinct worker URLs"));
+        }
+        let mut seen = std::collections::HashSet::new();
+        let mut tp_size = None;
+        for peer in &config.vllm_moriio_peers {
+            let url = peer.url.trim_end_matches('/');
+            if !expected.contains(url) || !seen.insert(url) {
+                return Err(bad(
+                    "MoRIIO WRITE peer metadata must name each selected worker exactly once",
+                ));
+            }
+            if peer.host.is_empty()
+                || peer.host.contains('/')
+                || peer.host.chars().any(char::is_whitespace)
+                || peer.handshake_port == 0
+                || peer.notify_port == 0
+                || peer.tp_size == 0
+                || peer.dp_size == 0
+            {
+                return Err(bad(
+                    "MoRIIO WRITE peer host, ports and TP/DP sizes must be valid and nonzero",
+                ));
+            }
+            let span = peer
+                .tp_size
+                .checked_mul(peer.dp_size)
+                .filter(|span| *span <= usize::from(u16::MAX))
+                .ok_or_else(|| bad("MoRIIO WRITE peer rank port range is too large"))?;
+            if usize::from(peer.handshake_port) + span - 1 > usize::from(u16::MAX)
+                || usize::from(peer.notify_port) + span - 1 > usize::from(u16::MAX)
+            {
+                return Err(bad("MoRIIO WRITE peer rank ports exceed 65535"));
+            }
+            if tp_size.is_some_and(|size| size != peer.tp_size) {
+                return Err(bad("MoRIIO WRITE currently requires matching P/D TP sizes"));
+            }
+            tp_size = Some(peer.tp_size);
+            if prefill_urls
+                .iter()
+                .any(|(p, _)| p.trim_end_matches('/') == url)
+                && peer.dp_size != 1
+            {
+                return Err(bad(
+                    "MoRIIO WRITE requires prefill DP=1; decode may use a native local DP pool",
+                ));
+            }
+        }
+        if seen != expected {
+            return Err(bad(
+                "MoRIIO WRITE requires static peer metadata for every P/D worker",
+            ));
+        }
         Ok(())
     }
 
@@ -434,6 +730,31 @@ mod tests {
             assert!(error.to_string().contains("prepare_pool."), "{error}");
         }
         RouterConfig::default().validate().unwrap();
+    }
+
+    #[test]
+    fn kv_storage_deadline_must_be_positive() {
+        let config = RouterConfig {
+            kv_storage_deadline_ms: 0,
+            ..Default::default()
+        };
+        let error = config.validate().unwrap_err();
+        assert!(
+            error.to_string().contains("kv_storage_deadline_ms"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn kv_storage_weight_must_be_a_fraction() {
+        for weight in [-0.1, 1.5, f64::NAN] {
+            let config = RouterConfig {
+                kv_storage_weight: weight,
+                ..Default::default()
+            };
+            let error = config.validate().unwrap_err();
+            assert!(error.to_string().contains("kv_storage_weight"), "{error}");
+        }
     }
 
     #[test]
@@ -565,6 +886,7 @@ mod tests {
                 decode_urls: vec!["http://decode:8000".to_string()],
                 prefill_policy: None,
                 decode_policy: None,
+                encode: Default::default(),
             },
             PolicyConfig::Random,
         );
@@ -581,6 +903,7 @@ mod tests {
                 decode_urls: vec!["http://decode:8000".to_string()],
                 prefill_policy: None,
                 decode_policy: None,
+                encode: Default::default(),
             },
             PolicyConfig::RoundRobin,
         );
@@ -598,6 +921,7 @@ mod tests {
                 decode_urls: vec!["http://decode:8000".to_string()],
                 prefill_policy: None,
                 decode_policy: None,
+                encode: Default::default(),
             },
             PolicyConfig::CacheAware {
                 cache_threshold: 0.5,
@@ -653,12 +977,68 @@ mod tests {
                 decode_policy: Some(PolicyConfig::PowerOfTwo {
                     load_check_interval_secs: 60,
                 }),
+                encode: Default::default(),
             },
             PolicyConfig::Random, // Main policy as fallback
         );
 
         let result = ConfigValidator::validate(&config);
         assert!(result.is_ok());
+    }
+
+    #[test]
+    fn test_validate_agentic_places_prefill_only() {
+        let agentic = PolicyConfig::Agentic {
+            request_token_equivalent: 512,
+            eviction_interval_secs: 60,
+            max_tree_size: 1000,
+        };
+        let pd = |main: PolicyConfig, prefill, decode| {
+            let mode = RoutingMode::PrefillDecode {
+                prefill_urls: vec![("http://prefill1:8000".to_string(), None)],
+                decode_urls: vec!["http://decode1:8000".to_string()],
+                prefill_policy: prefill,
+                decode_policy: decode,
+                encode: Default::default(),
+            };
+            ConfigValidator::validate(&RouterConfig::new(mode, main))
+        };
+
+        assert!(pd(PolicyConfig::Random, Some(agentic.clone()), None).is_ok());
+        let dp_sticky = Some(PolicyConfig::dp_sticky());
+        assert!(pd(agentic.clone(), None, dp_sticky).is_ok());
+        let error = pd(agentic.clone(), None, None).unwrap_err().to_string();
+        assert!(error.contains("agentic places prefill only"), "{error}");
+        assert!(pd(PolicyConfig::Random, None, Some(agentic)).is_err());
+    }
+
+    #[test]
+    fn test_validate_dp_sticky_rebalance_factor() {
+        let with_factor = |factor| {
+            let PolicyConfig::DpSticky {
+                request_token_equivalent,
+                rebalance_slack,
+                ..
+            } = PolicyConfig::dp_sticky()
+            else {
+                unreachable!()
+            };
+            ConfigValidator::validate_policy(&PolicyConfig::DpSticky {
+                request_token_equivalent,
+                rebalance_factor: factor,
+                rebalance_slack,
+            })
+        };
+        assert!(with_factor(None).is_ok());
+        assert!(with_factor(Some(1.0)).is_ok());
+        assert!(with_factor(Some(2.5)).is_ok());
+        for bad in [0.5, 0.0, -1.0, f64::NAN, f64::INFINITY] {
+            let error = with_factor(Some(bad)).unwrap_err().to_string();
+            assert!(
+                error.contains("dp_sticky_rebalance_factor"),
+                "{bad}: {error}"
+            );
+        }
     }
 
     #[test]
@@ -674,6 +1054,7 @@ mod tests {
                     load_check_interval_secs: 60,
                 }), // Requires 2+ workers
                 decode_policy: None,
+                encode: Default::default(),
             },
             PolicyConfig::Random,
         );
@@ -686,6 +1067,94 @@ mod tests {
     }
 
     #[test]
+    fn test_validate_encode_urls() {
+        let urls = |pool: &str, n: usize| -> Vec<String> {
+            (0..n).map(|i| format!("http://{pool}{i}:8000")).collect()
+        };
+        let config = |prefills: usize, encode: EncodeConfig, policy: PolicyConfig| {
+            let mode = RoutingMode::PrefillDecode {
+                prefill_urls: urls("prefill", prefills)
+                    .into_iter()
+                    .map(|url| (url, None))
+                    .collect(),
+                decode_urls: urls("decode", 2),
+                prefill_policy: None,
+                decode_policy: None,
+                encode,
+            };
+            let mut config = RouterConfig::new(mode, policy);
+            config.backend = BackendType::Atom;
+            config
+        };
+        let encode = |urls: Vec<String>, policy: Option<PolicyConfig>| EncodeConfig {
+            urls,
+            policy,
+            ..Default::default()
+        };
+        let power_of_two = || PolicyConfig::PowerOfTwo {
+            load_check_interval_secs: 60,
+        };
+        let error =
+            |config: &RouterConfig| ConfigValidator::validate(config).unwrap_err().to_string();
+
+        let ok = config(
+            2,
+            encode(urls("encode", 1), Some(PolicyConfig::RoundRobin)),
+            PolicyConfig::Random,
+        );
+        assert!(ConfigValidator::validate(&ok).is_ok());
+
+        let malformed = config(
+            2,
+            encode(vec!["encode:8000".to_string()], None),
+            PolicyConfig::Random,
+        );
+        assert!(ConfigValidator::validate(&malformed).is_err());
+
+        let mut no_timeout = ok.clone();
+        if let RoutingMode::PrefillDecode { encode, .. } = &mut no_timeout.mode {
+            encode.timeout_secs = 0;
+        }
+        assert!(error(&no_timeout).contains("encode_timeout_secs"));
+
+        // A pool's own power-of-two needs 2 workers; the main one it inherits does not.
+        let own = config(
+            2,
+            encode(urls("encode", 1), Some(power_of_two())),
+            PolicyConfig::Random,
+        );
+        assert!(error(&own).contains("encode requires at least 2"));
+        assert!(ConfigValidator::validate(&config(
+            2,
+            encode(urls("encode", 2), Some(power_of_two())),
+            PolicyConfig::Random
+        ))
+        .is_ok());
+        let inherited = config(1, encode(urls("encode", 1), None), power_of_two());
+        assert!(ConfigValidator::validate(&inherited).is_ok());
+
+        // Only the HTTP PD router of the atom backend sends to encode workers.
+        for backend in [BackendType::Sglang, BackendType::Vllm] {
+            let mut other = ok.clone();
+            other.backend = backend;
+            assert!(error(&other).contains("--backend atom"));
+        }
+        let mut policy_only = config(
+            2,
+            encode(Vec::new(), Some(PolicyConfig::RoundRobin)),
+            PolicyConfig::Random,
+        );
+        policy_only.backend = BackendType::Vllm;
+        assert!(error(&policy_only).contains("--backend atom"));
+        let mut grpc = ok.clone();
+        grpc.connection_mode = ConnectionMode::Grpc { port: None };
+        assert!(error(&grpc).contains("--backend atom"));
+        let mut no_encode = config(2, EncodeConfig::default(), PolicyConfig::Random);
+        no_encode.backend = BackendType::Vllm;
+        assert!(ConfigValidator::validate(&no_encode).is_ok());
+    }
+
+    #[test]
     fn test_validate_empty_urls_allowed() {
         // Test that empty URLs are now allowed in PD mode
         let config = RouterConfig::new(
@@ -694,6 +1163,7 @@ mod tests {
                 decode_urls: vec![],
                 prefill_policy: None,
                 decode_policy: None,
+                encode: Default::default(),
             },
             PolicyConfig::Random,
         );

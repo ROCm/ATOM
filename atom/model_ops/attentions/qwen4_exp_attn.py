@@ -23,10 +23,9 @@ The physical block size matches the scheduler's (`block_ratio == 1`), so each
 block table entry directly addresses a page in both main and index-key caches.
 """
 
-import logging
 import math
 from dataclasses import dataclass, field, replace
-from functools import cache, cached_property
+from functools import cached_property
 from typing import Any, NamedTuple
 
 import numpy as np
@@ -74,16 +73,6 @@ from .token_layout.batch_ids import build_batch_ids
 # The PLE convolution and n-gram windows have exactly the GDN
 # recurrent state's lifetime and multiplicity, so it shares its index space.
 PLE_STATE_SLOT_CLASS = STATE_SLOT_CLASS
-
-logger = logging.getLogger("atom")
-
-
-@cache
-def _log_ple_midstep_off() -> None:
-    logger.warning(
-        "ATOM_GDN_STATE_MIDSTEP=1 does not apply to Qwen3.8: its PLE windows "
-        "are checkpointed only where a forward ends"
-    )
 
 
 class _PlePlane(NamedTuple):
@@ -149,6 +138,27 @@ class Qwen4ExpPLEMetadata:
     has_initial_state: torch.Tensor  # [reqs] bool
     conv_state: torch.Tensor  # [slots, channels, state_len] short-conv pool
     num_accepted_tokens: torch.Tensor | None = None
+    # The step's state checkpoints (`GDNMetadata.ssm_checkpoints`), whose PLE
+    # windows the layer writes beside the GDN state; None on a step with none.
+    checkpoint_targets: dict | None = None
+
+
+def attach_ple_checkpoints(attn_metadata, *, has_ple: bool) -> None:
+    """Attach every published GDN checkpoint to its required PLE window write.
+
+    Native and RTP metadata must enforce the same handoff: a checkpoint
+    published without the model's PLE windows is findable but incorrect.
+    """
+    gdn = attn_metadata.gdn_metadata
+    targets = None if gdn is None else gdn.ssm_checkpoints
+    if targets is None or not has_ple:
+        return
+    if attn_metadata.ple_metadata is None:
+        raise RuntimeError(
+            "GDN state checkpoints reserved on a step without PLE metadata; "
+            "nothing would write their PLE windows"
+        )
+    attn_metadata.ple_metadata.checkpoint_targets = targets
 
 
 class Qwen4ExpBackend(GDNAttentionBackend):
@@ -460,18 +470,24 @@ class Qwen4ExpMetadataBuilder(GDNAttentionMetadataBuilder):
         # its `validate_config` admits only tiers that read PAGE images.
         return bool(kv_transfer_leaves(config))
 
+    def _midstep_min_offset(self) -> int:
+        """The GDN conv window, or the PLE windows when they reach further.
+
+        A midstep checkpoint takes the PLE windows of its position out of this
+        forward's own tokens, as the GDN conv window is (`Qwen4ExpPLELayer.
+        forward_with_state`): `(ple_conv_kernel_size - 1) * ngram_size` rows
+        of the dilated convolution's input and `ngram_size - 1` token ids.
+        """
+        # The allocated planes include the speculative tail. Checkpoints need
+        # only their history windows, just as a resumed prefill reads them.
+        windows = [plane.shape[-1] - self.num_spec for plane in self._ple_planes]
+        return max([super()._midstep_min_offset(), *windows])
+
     def state_transfer(self) -> StateTransfer:
         transfer = super().state_transfer()
-        planes = self._ple_planes
-        if planes and transfer.readable_midstep:
-            # Nothing snapshots the PLE windows inside a forward, so prefill
-            # stays cut onto rungs, on the fork path as on the PAGE one.
-            _log_ple_midstep_off()
-            transfer = replace(
-                transfer, readable_midstep=False, midstep_grid=0, midstep_min_offset=0
-            )
         if not transfer.copies:
             return transfer
+        planes = self._ple_planes
         # What the parent's id cannot see: the PAGE fields, the SSM's physical
         # order and the PLE planes.
         layout_id = qsa_paged_layout_id(
@@ -756,6 +772,9 @@ class Qwen4ExpMetadataBuilder(GDNAttentionMetadataBuilder):
             num_accepted_tokens=attn_metadata.gdn_metadata.num_accepted_tokens,
         )
 
+    def _attach_ple_checkpoints(self, attn_metadata) -> None:
+        attach_ple_checkpoints(attn_metadata, has_ple=bool(self._ple_planes))
+
     @staticmethod
     def _prefill_runs_qsa(batch) -> bool:
         """Whether a prefill step builds QSA / PLE metadata: it has requests,
@@ -799,6 +818,7 @@ class Qwen4ExpMetadataBuilder(GDNAttentionMetadataBuilder):
             attn_metadata, num_reqs, batch.total_tokens_num_prefill
         )
         attn_metadata.ple_metadata = self._finish_ple(attn_metadata, num_reqs)
+        self._attach_ple_checkpoints(attn_metadata)
 
     def stage_decode(self, batch, running_bs, running_tokens, max_seqlen_q, group):
         built = super().stage_decode(
@@ -815,6 +835,11 @@ class Qwen4ExpMetadataBuilder(GDNAttentionMetadataBuilder):
         super().finish_decode(
             batch, attn_metadata, running_bs, running_tokens, max_seqlen_q
         )
+        if batch.is_dummy_run:
+            # QSA uses its scratch profiling path until the serving pool exists.
+            attn_metadata.qsa_metadata = None
+            attn_metadata.ple_metadata = None
+            return
         attn_metadata.qsa_metadata = self._finish_qsa(
             attn_metadata,
             running_bs,

@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2024-2025, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2024-2025 ATOM Project Contributors
 
 """Per-rank GPU worker for diffusion serving.
 
@@ -13,7 +14,6 @@ Only rank 0 has a result; the others report READY and errors and stay silent.
 """
 
 import logging
-import os
 import pickle
 import signal
 import traceback
@@ -30,6 +30,7 @@ from atom.diffusion.engine.protocol import (
 from atom.diffusion.registry import resolve_pipeline_class
 from atom.diffusion.request import DiffusionJob, JobStatus
 from atom.diffusion.ulysses import UlyssesGroup
+from atom.process_env import setup_diffusion_worker_process
 
 __all__ = ["DiffusionEngineCore", "resolve_pipeline_class"]
 
@@ -179,14 +180,21 @@ class DiffusionEngineCore:
         rank: int,
         input_address: str,
         output_address: str,
+        master_addr: str,
+        master_port: str,
     ) -> None:
-        """Worker process body: build, announce READY, then serve until told to stop."""
+        """Worker process body: build, announce READY, then serve until told to stop.
+        ``master_addr`` / ``master_port``: the ranks' rendezvous."""
         import zmq
 
         from atom.utils import make_zmq_socket
 
         signal.signal(signal.SIGINT, signal.SIG_IGN)
-        os.environ.setdefault("AITER_LOG_LEVEL", "WARNING")
+        setup_diffusion_worker_process(
+            master_addr=master_addr,
+            master_port=master_port,
+            attention_backend=config.attention_backend,
+        )
 
         ctx = zmq.Context(io_threads=1)
         # PULL binds on the manager side, so the worker connects; linger keeps

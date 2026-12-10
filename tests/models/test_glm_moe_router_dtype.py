@@ -1,21 +1,20 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2024-2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2024-2026 ATOM Project Contributors
 
 """The GLM MoE router must resolve to fp32, and the reason it must.
 
-These are CPU-only: they pin the dtype decision and the numerical fact behind
-it, without needing a GPU or a 408 GB checkpoint.
+These run no kernel: they pin the dtype decision and the numerical fact
+behind it, without a 408 GB checkpoint.
 """
 
-import pytest
 import torch
+from conftest import gpu_stack_import
 from transformers import PretrainedConfig
 
-# `deepseek_v2` imports AITER at module scope, so this module cannot even be
-# collected on the CPU-only Pre Checkin runner without the guard.
-pytest.importorskip("aiter")
-
-from atom.models.deepseek_v2 import _moe_router_dtype
+# `deepseek_v2` imports AITER's kernels at module scope, which import only
+# where the GPU stack runs.
+_moe_router_dtype = gpu_stack_import("atom.models.deepseek_v2")._moe_router_dtype
 
 
 def _config(**kw) -> PretrainedConfig:

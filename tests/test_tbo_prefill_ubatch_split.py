@@ -1,4 +1,6 @@
 # SPDX-License-Identifier: MIT
+# Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026 ATOM Project Contributors
 """The TBO splitter cuts every prefill at its token midpoint: through a request
 that straddles it, and through the padding of a prefill with no request (an
 idle DP rank's)."""
@@ -8,6 +10,9 @@ import types
 import numpy as np
 import pytest
 import torch
+from conftest import require_gpu_stack
+
+require_gpu_stack(reason="the attention builders import AITER")
 
 try:
     from atom.model_ops.attentions.backends import CommonAttentionBuilder

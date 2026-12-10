@@ -168,8 +168,9 @@ def test_decode(batch, state_dtype, physical_vk):
 
 @pytest.mark.parametrize("state_dtype", [torch.bfloat16, torch.float32])
 @pytest.mark.parametrize("physical_vk", [True])
+@pytest.mark.parametrize("reuse_out", [False, True])
 @requires_gfx942
-def test_decode_graph_mixed_padding(state_dtype, physical_vk):
+def test_decode_graph_mixed_padding(state_dtype, physical_vk, reuse_out):
     q, k, v, a, b, log, bias = inputs(4)
     original = torch.randn(8, 24, 128, 128, device="cuda", dtype=state_dtype) * 0.1
     state = original.clone()
@@ -177,17 +178,21 @@ def test_decode_graph_mixed_padding(state_dtype, physical_vk):
         state = state.transpose(-1, -2).contiguous().transpose(-1, -2)
     reads = torch.tensor([0, 1, 2, -1], device="cuda", dtype=torch.int32)
     writes = torch.tensor([4, 5, 6, -1], device="cuda", dtype=torch.int32)
+    out = torch.full_like(v[0], float("nan")) if reuse_out else None
     for _ in range(3):
-        fly.decode(q, k, v, a, b, state, log, bias, reads, writes)
+        fly.decode(q, k, v, a, b, state, log, bias, reads, writes, out=out)
     graph = torch.cuda.CUDAGraph()
     with torch.cuda.graph(graph):
-        result, _ = fly.decode(q, k, v, a, b, state, log, bias, reads, writes)
+        result, _ = fly.decode(q, k, v, a, b, state, log, bias, reads, writes, out=out)
+    if reuse_out:
+        assert result.data_ptr() == out.data_ptr()
     for live in (3, 2, 1, 3):
         ri = list(range(live)) + [-1] * (4 - live)
         wi = list(range(4, 4 + live)) + [-1] * (4 - live)
         reads.copy_(torch.tensor(ri, device="cuda", dtype=torch.int32))
         writes.copy_(torch.tensor(wi, device="cuda", dtype=torch.int32))
         state.copy_(original)
+        result.fill_(float("nan"))
         graph.replay()
         reference = original.clone()
         expected = baseline_decode(
@@ -204,6 +209,7 @@ def test_decode_graph_mixed_padding(state_dtype, physical_vk):
         )
         close(result[:, :live], expected, f"graph live={live}")
         assert torch.count_nonzero(result[:, live:]) == 0
+        assert not torch.signbit(result[:, live:]).any()
         close(state, reference, "graph state")
 
 
@@ -229,6 +235,86 @@ def test_vk_checkpoint_layout():
     write_state_checkpoints(h, vk, x, conv_vk, *args, 64, 3)
     torch.testing.assert_close(vk, pool, rtol=0, atol=0)
     torch.testing.assert_close(conv_vk, conv, rtol=0, atol=0)
+
+
+@pytest.mark.parametrize("pool_vk", [False, True])
+@pytest.mark.parametrize("planned_rows", [False, True])
+@pytest.mark.parametrize("dims", [(128, 128), (64, 128)])
+def test_vk_snapshot_checkpoints_match_kv_snapshot(pool_vk, planned_rows, dims):
+    """FlyDSL's snapshot is a view over VK storage; it checkpoints the same
+    bytes as its contiguous KV copy, into either pool layout. Unequal K and V
+    catch an interchanged axis."""
+    from atom.model_ops.fla_ops.state_checkpoint import write_state_checkpoints
+
+    def index(values):
+        return torch.tensor(values, dtype=torch.int32, device="cuda")
+
+    k, v = dims
+    torch.manual_seed(3)
+    vk_storage = torch.randn(1, 9, 24, v, k, device="cuda", dtype=torch.bfloat16)
+    snapshot = vk_storage.transpose(-1, -2)
+    copied = snapshot.contiguous()
+    original = torch.randn(8, 24, k, v, device="cuda", dtype=torch.float32)
+    x = torch.randn(520, 4, device="cuda", dtype=torch.bfloat16)
+    # Two sequences (5 and 4 chunks): interior targets on each one's own chunk
+    # grid, and one end target that reads the runtime slot instead.
+    args = [
+        index(values)
+        for values in (
+            [0, 1, 1, 0],
+            [4, 5, 6, 7],
+            [64, 64, 192, 300],
+            [0, 0, 0, 1],
+            [1, 2, 2, 1],
+            [0, 5, 9],
+            [0, 300, 520],
+        )
+    ]
+    h_rows = index([1, 5, 8, 0]) if planned_rows else None
+    pools = []
+    for source in (copied, snapshot):
+        pool = original.clone()
+        if pool_vk:
+            pool = original.transpose(-1, -2).contiguous().transpose(-1, -2)
+        assert (pool.stride(-2) == 1) == pool_vk
+        conv = torch.zeros(8, 4, 3, device="cuda", dtype=torch.bfloat16)
+        write_state_checkpoints(source, pool, x, conv, *args, 64, 3, h_rows=h_rows)
+        pools.append((pool, conv))
+    assert torch.equal(pools[1][0], pools[0][0])
+    assert torch.equal(pools[1][1], pools[0][1])
+    sources = [1, 5, 8] if planned_rows else [1, 6, 8]
+    for slot, row in zip((4, 5, 6), sources):
+        assert torch.equal(pools[1][0][slot], snapshot[0, row].float())
+    assert torch.equal(pools[1][0][7], original[1])
+    untouched = [0, 1, 2, 3]
+    assert torch.equal(pools[1][0][untouched], original[untouched])
+
+
+def test_flydsl_kv_snapshot_is_a_view_of_the_vk_snapshot():
+    lengths = (1000, 129)
+    q, k, v, a, b, log, bias = inputs(sum(lengths))
+    g, beta = fused_gdn_gating(log, a, b, bias)
+    cu = torch.tensor([0, 1000, 1129], device="cuda", dtype=torch.int32)
+    state = torch.randn(2, 24, 128, 128, device="cuda", dtype=torch.float32) * 0.1
+    metadata = fly.build_prefill_metadata(lengths, cu)
+    args = (q, k, v, g, beta, state, cu, metadata, True)
+    peaks = {}
+    snapshots = {}
+    for layout in ("vk", "kv", "vk", "kv"):
+        torch.cuda.synchronize()
+        base = torch.cuda.memory_allocated()
+        torch.cuda.reset_peak_memory_stats()
+        out, final, snapshots[layout] = fly.prefill(*args, snapshot_layout=layout)
+        torch.cuda.synchronize()
+        peaks[layout] = torch.cuda.max_memory_allocated() - base
+        del out, final
+    kv, vk = snapshots["kv"], snapshots["vk"]
+    chunks = sum((n + 63) // 64 for n in lengths)
+    assert kv.shape == (1, chunks, 24, 128, 128) and vk.is_contiguous()
+    assert kv.transpose(-1, -2).is_contiguous()
+    assert torch.equal(kv, vk.transpose(-1, -2))
+    # No copy for the KV contract: the same allocations as the VK snapshot.
+    assert peaks["kv"] == peaks["vk"]
 
 
 def test_triton_decode_vk_fallback():
@@ -402,11 +488,11 @@ def test_unsupported_device_decode_fallback(monkeypatch):
     torch.testing.assert_close(vk, state, rtol=0.008, atol=2e-6)
 
 
-@pytest.mark.parametrize("missing_ops", [False, True])
+@pytest.mark.parametrize("no_hip", [False, True])
 @pytest.mark.parametrize("lossy_decode", [False, True])
-def test_policy_dependencies_and_lossy(monkeypatch, missing_ops, lossy_decode):
+def test_policy_dependencies_and_lossy(monkeypatch, no_hip, lossy_decode):
     monkeypatch.setattr(fly, "backend", lambda stage: "auto")
-    monkeypatch.setattr(fly, "ops", lambda: None if missing_ops else object())
+    monkeypatch.setattr(fly, "ops", lambda: None if no_hip else object())
     monkeypatch.setattr(fly, "_validated_on_gfx942", lambda: True)
     policy = fly.select_policy(
         allowed=True,
@@ -415,8 +501,8 @@ def test_policy_dependencies_and_lossy(monkeypatch, missing_ops, lossy_decode):
         state=torch.empty(1, 24, 128, 128, device="cuda", dtype=torch.bfloat16),
         activation_dtype=torch.bfloat16,
     )
-    assert policy.prefill == (not missing_ops)
-    assert policy.decode == (not missing_ops and not lossy_decode)
+    assert policy.prefill == (not no_hip)
+    assert policy.decode == (not no_hip and not lossy_decode)
 
 
 @pytest.mark.parametrize("mode", ["replayssm", "unsupported", "disabled", "flydsl"])
@@ -428,7 +514,10 @@ def test_cache_policy_forward_dispatch(monkeypatch, mode):
     from atom.model_ops import attention_gdn as gdn
     from atom.model_ops.attentions.gdn_attn import GDNAttentionMetadataBuilder
     from atom.model_ops.attentions.qwen4_exp_attn import Qwen4ExpMetadataBuilder
-    from atom.model_ops.fla_ops.replayssm import replayssm_buffer_shapes
+    from atom.model_ops.fla_ops.replayssm import (
+        replayssm_buffer_shapes,
+        replayssm_flush_wait,
+    )
     from atom.utils import envs
 
     if mode == "flydsl" and not ON_GFX942:
@@ -445,6 +534,8 @@ def test_cache_policy_forward_dispatch(monkeypatch, mode):
         replay_buf_k=torch.zeros((3, *sk), device="cuda", dtype=torch.bfloat16),
         replay_buf_u=torch.zeros((3, *su), device="cuda", dtype=torch.bfloat16),
         replay_buf_g=torch.zeros((3, *sg), device="cuda", dtype=torch.float32),
+        replay_flush_arrivals=torch.zeros(3, 24, device="cuda", dtype=torch.int32),
+        replay_flush_wait=replayssm_flush_wait(),
     )
     attention = gdn.GatedDeltaNet.__new__(gdn.GatedDeltaNet)
     torch.nn.Module.__init__(attention)
@@ -537,6 +628,7 @@ def test_replayssm_checkpoint_from_flydsl_prefill_matches_triton(lengths, state_
     verify replays. Both prefill kernels must leave the same one."""
     from atom.model_ops.fla_ops.replayssm import (
         replayssm_buffer_shapes,
+        replayssm_flush_wait,
         replayssm_gated_delta_rule,
     )
 
@@ -609,6 +701,8 @@ def test_replayssm_checkpoint_from_flydsl_prefill_matches_triton(lengths, state_
             ckpt=ckpt,
             buf_k=torch.zeros((slots, *shape_k), device="cuda", dtype=torch.bfloat16),
             buf_u=buf_u,
+            flush_arrivals=torch.zeros(slots, 24, device="cuda", dtype=torch.int32),
+            flush_wait=replayssm_flush_wait(),
             buf_g=torch.zeros((slots, *shape_g), device="cuda", dtype=torch.float32),
             write_pos=torch.zeros(slots, device="cuda", dtype=torch.int32),
             slot_idx=writes,
