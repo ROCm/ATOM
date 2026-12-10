@@ -175,9 +175,11 @@ def test_wide_tile_lds_budget_covers_the_compiled_kernel(monkeypatch, unaligned)
             # The pointer alignment participates in Triton's specialization.
             # The compiler only needs the layout and dtype for this warmup.
             args = tuple(
-                arg.new_empty(arg.numel() + 1)[1:].view_as(arg)
-                if isinstance(arg, torch.Tensor)
-                else arg
+                (
+                    arg.new_empty(arg.numel() + 1)[1:].view_as(arg)
+                    if isinstance(arg, torch.Tensor)
+                    else arg
+                )
                 for arg in args
             )
         kwargs["warmup"] = True
