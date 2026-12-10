@@ -6,13 +6,17 @@
 `--ple-offload-embedding`. CPU only: the decision is a pure function of the two.
 """
 
+import sys
+import types
 from enum import Enum
+from types import SimpleNamespace
 
 import pytest
 
 from atom.plugin.config import (
     SGLANG_ATOM_LOAD_FORMATS,
     PluginConfig,
+    _sglang_load_format,
     _sglang_ple_host_table,
 )
 
@@ -71,3 +75,48 @@ def test_a_real_load_without_offload_does_not_ask(load_format, offload):
 )
 def test_a_load_that_may_skip_load_weights_does_not_ask_with_offload_on(load_format):
     assert _sglang_ple_host_table(load_format, True) is False
+
+
+@pytest.fixture
+def runtime_context(monkeypatch):
+    """A stub `sglang.srt.runtime_context` whose `get_model()` is `resolve(model)`'s
+    result; `resolve(error)` makes it raise."""
+    state = {}
+
+    def get_model():
+        if isinstance(state["model"], Exception):
+            raise state["model"]
+        return state["model"]
+
+    module = types.ModuleType("sglang.srt.runtime_context")
+    module.get_model = get_model
+    for name, mod in (
+        ("sglang", types.ModuleType("sglang")),
+        ("sglang.srt", types.ModuleType("sglang.srt")),
+        ("sglang.srt.runtime_context", module),
+    ):
+        monkeypatch.setitem(sys.modules, name, mod)
+
+    def resolve(model):
+        state["model"] = model
+
+    return resolve
+
+
+def test_the_resolved_load_format_wins_over_the_raw_one(runtime_context):
+    runtime_context(SimpleNamespace(load_format="remote"))
+    args = SimpleNamespace(load_format="auto")
+    assert _sglang_load_format(args) == "remote"
+
+
+@pytest.mark.parametrize("model", [SimpleNamespace(load_format=None), RuntimeError()])
+def test_the_raw_load_format_is_the_fallback(runtime_context, model):
+    runtime_context(model)
+    assert _sglang_load_format(SimpleNamespace(load_format="auto")) == "auto"
+
+
+def test_an_sglang_without_runtime_context_falls_back_to_the_raw_load_format(
+    monkeypatch,
+):
+    monkeypatch.setitem(sys.modules, "sglang.srt.runtime_context", None)
+    assert _sglang_load_format(SimpleNamespace(load_format="auto")) == "auto"

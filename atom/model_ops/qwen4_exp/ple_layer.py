@@ -211,7 +211,7 @@ def _host_table_available() -> bool:
         # operator asked for the host table (PluginConfig.ple_host_table).
         plugin_config = getattr(get_current_atom_config(), "plugin_config", None)
         if not getattr(plugin_config, "ple_host_table", False):
-            logger.info("PLE n-gram table: in HBM (plugin mode, host table not asked)")
+            logger.info("PLE n-gram table: in HBM (plugin mode, ple_host_table off)")
             return False
         # The host framework starts this process, so ATOM could not have set the
         # variable ROCr reads as the process opens the GPU. Without it the

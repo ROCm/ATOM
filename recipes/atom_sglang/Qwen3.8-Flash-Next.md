@@ -425,8 +425,11 @@ python -m sglang.bench_serving --backend sglang --host 127.0.0.1 --port 30080 \
   ATOM cannot set the variable for SGLang's workers, so without it, or with a
   load format that does not run ATOM's loader (`dummy`, `sharded_state`,
   `remote`, `remote_instance`), the table stays in HBM and the server logs why.
-  Tested only on one MI308X at TP1 with MTP: the server starts and serves a chat
-  completion. No accuracy or performance result, and no TP2 / TP4 run.
+  An earlier revision, without the `--ple-offload-embedding` and
+  `HSA_USERPTR_FOR_PAGED_MEM` gates, was smoke-tested on one MI308X (FP8
+  checkpoint, TP1, MTP): the server started and served a chat completion. This
+  revision has not been run on a GPU. There is no accuracy or performance
+  result, and no TP2 / TP4 run.
 - Validation covers text requests, concurrent mixed lengths, long prompts,
   slot reuse, and eager fallback above the largest captured batch followed by
   graph replay. It does not establish

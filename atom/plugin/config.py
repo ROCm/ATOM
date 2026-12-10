@@ -49,6 +49,20 @@ SGLANG_ATOM_LOAD_FORMATS = (
 )
 
 
+def _sglang_load_format(server_args) -> Any:
+    """The load format SGLang's loader is chosen from: the in-effect
+    ``runtime_context.get_model().load_format`` (a remote-URL or runai model
+    path resolves it away from the raw ``auto``), else ``server_args``' raw
+    value on an SGLang without ``runtime_context``."""
+    try:
+        from sglang.srt.runtime_context import get_model
+
+        load_format = get_model().load_format
+    except Exception:  # noqa: BLE001 - no runtime_context, or no model bag yet
+        load_format = None
+    return server_args.load_format if load_format is None else load_format
+
+
 def _sglang_ple_host_table(load_format: Any, ple_offload_embedding: Any) -> bool:
     """Whether the Qwen3.8 PLE n-gram table may live on the host under SGLang:
     the load format runs ATOM's loader (its process_weights_after_loading sets
@@ -736,7 +750,7 @@ def _generate_atom_config_from_sglang_config(config: Any):
         sglang_dist_init_addr=sglang_dist_init_addr,
         sglang_port_args=sglang_port_args,
         ple_host_table=_sglang_ple_host_table(
-            server_args.load_format,
+            _sglang_load_format(server_args),
             getattr(server_args, "ple_offload_embedding", None),
         ),
     )
