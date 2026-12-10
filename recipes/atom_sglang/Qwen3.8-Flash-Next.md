@@ -416,8 +416,17 @@ python -m sglang.bench_serving --backend sglang --host 127.0.0.1 --port 30080 \
 - Use BF16 KV and page size 64. Pure TP2/TP4 with BF16 MTP uses the gfx942
   configuration above. Other platforms, expert quantization formats and TP
   sizes are outside that configuration's validation scope.
-- Leave PLE embeddings in Native ATOM; do not enable PLE embedding offload.
-  The memory fraction above leaves room for plugin-owned QSA indexer caches.
+- Leave PLE embeddings in Native ATOM; do not enable PLE embedding offload
+  for the TP2 / TP4 gfx942 configuration above. The memory fraction above leaves
+  room for plugin-owned QSA indexer caches.
+- TP1 only: to keep the ~95 GiB PLE n-gram table out of HBM, pass
+  `--ple-offload-embedding` and export `HSA_USERPTR_FOR_PAGED_MEM=0` before
+  starting the server. The table is then page-locked host memory read over UVA.
+  ATOM cannot set the variable for SGLang's workers, so without it, or with a
+  load format that does not run ATOM's loader (`dummy`, `sharded_state`,
+  `remote`, `remote_instance`), the table stays in HBM and the server logs why.
+  Tested only on one MI308X at TP1 with MTP: the server starts and serves a chat
+  completion. No accuracy or performance result, and no TP2 / TP4 run.
 - Validation covers text requests, concurrent mixed lengths, long prompts,
   slot reuse, and eager fallback above the largest captured batch followed by
   graph replay. It does not establish
