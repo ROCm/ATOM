@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2024-2025, Advanced Micro Devices, Inc. All rights reserved.
 
-from functools import cache, lru_cache
+from functools import lru_cache
 
 import torch
 from aiter.jit.utils.chip_info import get_cu_num, get_gfx_runtime
@@ -199,7 +199,7 @@ def _clear_topk_meta_data() -> None:
 init_aiter_topK_meta_data.cache_clear = _clear_topk_meta_data
 
 
-@cache
+@lru_cache
 def _build_topk_meta_data(
     n_routed_experts: int,
     n_shared_experts: int,
