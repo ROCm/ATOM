@@ -628,9 +628,10 @@ def _gfx942_80cu_split_row(tokens: int, heads: int) -> tuple[int, int] | None:
     )
 
 
-def _csa_num_splits(tokens: int, heads: int, avg_keys: float) -> int:
+def _csa_num_splits(
+    tokens: int, heads: int, avg_keys: float, row: tuple[int, int] | None = None
+) -> int:
     cap = max(1, int(avg_keys // _SPLIT_MIN_KEYS))
-    row = _gfx942_80cu_split_row(tokens, heads)
     if row is not None:
         return min(row[0], cap)
     target = 2 * _cu_count()
@@ -652,6 +653,8 @@ def _sparse_attn_v4_paged_2src_triton(
     attn_sink: torch.Tensor,
     softmax_scale: float,
     out: torch.Tensor | None = None,
+    *,
+    v41_csa: bool = False,
 ) -> torch.Tensor:
     if not q.is_cuda:
         raise RuntimeError("Triton sparse_attn_v4_paged_2src requires CUDA/HIP tensors")
@@ -703,18 +706,19 @@ def _sparse_attn_v4_paged_2src_triton(
     # Only long-prefix CSA with D=512 uses the CSA fast kernel. Other prefix
     # shapes, including HCA and non-512 V4 variants, use the generic kernel.
     use_csa_fast_kernel = has_prefix and avg_prefix_len > 16 and D == 512 and full_d
+    row = _gfx942_80cu_split_row(T, H) if v41_csa and use_csa_fast_kernel else None
     num_splits = (
         _csa_num_splits(
             T,
             H,
             avg_prefix_len + kv_indices_extend.numel() / max(T, 1),
+            row,
         )
         if use_csa_fast_kernel
         else 1
     )
     if num_splits > 1:
         head_blocks = triton.cdiv(H, block_h)
-        row = _gfx942_80cu_split_row(T, H)
         if row is not None:
             # For the 54–64-row bucket a short prefix can cap five splits
             # to two. Four warps are faster there; three splits favor two.
@@ -912,6 +916,7 @@ def sparse_attn_v4_paged_2src(
     softmax_scale: float,
     out: torch.Tensor | None = None,
     *,
+    v41_csa: bool = False,
     unified_kv_rope: torch.Tensor | None = None,
     q_packed: torch.Tensor | None = None,
     q_rope: torch.Tensor | None = None,
@@ -949,6 +954,7 @@ def sparse_attn_v4_paged_2src(
       softmax_scale:     float.
       out:               optional contiguous output buffer, including a token-row
         slice. Can alias q when it is no longer needed (bf16 path only).
+      v41_csa:           use the V4.1 target CSA tuning on MI308X.
       unified_kv_rope:   [total_pages, rd] bf16 RoPE prefix pool — presence
         selects the native fp8 2buff path.
       q_packed / q_rope: fp8 2buff Q ([T, H, 512] fp8 / [T, H, 64] bf16).
@@ -1048,4 +1054,5 @@ def sparse_attn_v4_paged_2src(
         attn_sink,
         softmax_scale,
         out=out,
+        v41_csa=v41_csa,
     )
