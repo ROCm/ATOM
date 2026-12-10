@@ -2425,6 +2425,17 @@ class MooncakeConnector(KVConnectorBase):
                     self._mark_done_sending(transfer_id)
         return expired
 
+    def _abort_unpulled_sends(self, req_ids) -> None:
+        """Sources the scheduler's abort reached after they were advertised
+        (`abort_advertised_send`): retired once no write of them runs, by this
+        sweep or a later one. The process that caches the saves owns them (a
+        send-process stage forwards this to its send process)."""
+        with self._completed_prefills_lock:
+            self._unpulled.abort_requested.update(
+                req_id for req_id in req_ids if req_id in self._completed_prefills
+            )
+        self._expire_unpulled_sends()
+
     def start_load_kv(self, metadata: ConnectorMetadata) -> None:
         """Initiate KV transfers for pending requests.
 
@@ -2538,16 +2549,8 @@ class MooncakeConnector(KVConnectorBase):
                 )
             aborted = getattr(metadata, "reqs_not_processed", None)
             if aborted and self.pp_size == 1:
-                # Sources the scheduler's abort reached after they were
-                # advertised (`abort_advertised_send`); retired once no write
-                # of them runs, by this sweep or a later one.
-                with self._completed_prefills_lock:
-                    self._unpulled.abort_requested.update(
-                        req_id
-                        for req_id in aborted
-                        if req_id in self._completed_prefills
-                    )
-                self._expire_unpulled_sends()
+                # After this step's saves (above), so the source is known.
+                self._abort_unpulled_sends(aborted)
             self._dispatch_ready_chunked_requests()
             return
 
