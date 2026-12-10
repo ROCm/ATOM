@@ -103,8 +103,11 @@ algorithm:
     token_level_pg: true
     overlong_reward_shaping: true
     max_resp_len: 512
+    # Off: the base model solves ~0.3% of these prompts, so almost every group has equal
+    # rewards and the filter needs many 85 s rounds per step. This config is a weight-sync
+    # smoke, not a training recipe.
     filter_groups:
-      enable: true
+      enable: false
       metric: acc
       max_num_gen_batches: 10
     overlong_buffer:
