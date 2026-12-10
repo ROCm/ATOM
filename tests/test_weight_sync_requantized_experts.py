@@ -390,7 +390,9 @@ def real():
         )
 
 
-def _cpu_quant(weight, *, online_quant_type, online_quant_dtype):
+def _cpu_quant(
+    weight, *, online_quant_type, online_quant_dtype, source_quant_dtype=None
+):
     """AITER's online quantizer in torch: a scale per row, or per 128x128
     block, from the rows it is given."""
     w = weight.float()

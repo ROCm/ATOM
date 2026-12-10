@@ -86,6 +86,16 @@ def test_edge_rows_round_trip_exactly():
     _assert_exact(packed, exps)
 
 
+def test_negative_underflow_rounds_to_unsigned_zero():
+    # The second block is 20 binades below the row max. Its -0.5
+    # rounds to zero even though the decoded source weight is nonzero.
+    packed = torch.tensor([[0x77] * 16 + [0x99] * 16], dtype=torch.uint8)
+    exps = torch.tensor([[127, 107]], dtype=torch.uint8)
+    q, scale = _convert(packed, exps)
+    assert (q[:, 32:].view(torch.uint8) == 0).all()
+    assert (q[:, :32].float() * scale == 6).all()
+
+
 def test_other_sources_and_targets_keep_the_aiter_quant(monkeypatch):
     """Only an MXFP4 source to E4M3FNUZ per-token takes the pow2 scale."""
     calls = []
