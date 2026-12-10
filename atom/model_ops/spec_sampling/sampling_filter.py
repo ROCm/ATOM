@@ -136,6 +136,15 @@ def _counted_row(temp, top_k, top_p, vocab_size, greedy_temperature, MAX_K):
 
 
 @triton.jit
+def _floor_survives(n_above, mass_above, top_k, top_p):
+    """Does a key survive the filter, with ``n_above`` ids of ``mass_above``
+    strictly above it? Fewer than top_k and less than top_p of them: the one
+    rule both floor finders (`sampling_filter_descent`,
+    `sampling_filter_shortlist`) apply."""
+    return (n_above < top_k) & (mass_above < top_p)
+
+
+@triton.jit
 def _logit_key(x, KEY_BITS: tl.constexpr):
     """The top ``KEY_BITS`` of an unsigned key that orders logits as their
     values do. -0 keys as +0, so the two tie as they compare; NaN keys as

@@ -59,6 +59,7 @@ from atom.model_ops.sampler import SAMPLER_EPS
 from atom.model_ops.spec_sampling.sampling_filter import (
     _BATCH_COUNTS,
     _SHORTLIST_TILE_CAP,
+    _floor_survives,
     _key_logit,
     _logit_key,
     _request_filter,
@@ -75,8 +76,9 @@ _SHORTLIST_MARGIN = 4.0
 _SHORTLIST_SMALL_CAP = 16
 # A tile with more shortlisted ids than it can keep keeps the highest by
 # levels of 1/_DROP_LEVELS_PER_NAT nat below its max, up to _DROP_LEVELS
-# (`_drop_level`).
-_DROP_LEVEL_BITS = tl.constexpr(8)
+# (`_drop_level`); its bisection takes enough bits for every count from 0
+# through _DROP_LEVELS.
+_DROP_LEVEL_BITS = tl.constexpr(9)
 _DROP_LEVELS = tl.constexpr(1 << 8)
 _DROP_LEVELS_PER_NAT = tl.constexpr(8.0)
 
@@ -254,14 +256,14 @@ def _shortlist_floor(
     above_drop = on & (key > drop_max)
     n_all = tl.sum(tl.sum(above_drop.to(tl.int32), axis=1), axis=0)
     p_all = tl.sum(tl.sum(tl.where(above_drop, p, 0.0), axis=1), axis=0)
-    ok = ~((n_all < top_k) & (p_all < top_p))
+    ok = ~_floor_survives(n_all, p_all, top_k, top_p)
     if ok:
         for _ in range(KEY_BITS):
             mid = lo + (hi - lo) // 2
             above = on & (key > mid)
             n_above = tl.sum(tl.sum(above.to(tl.int32), axis=1), axis=0)
             p_above = tl.sum(tl.sum(tl.where(above, p, 0.0), axis=1), axis=0)
-            alive = (n_above < top_k) & (p_above < top_p)
+            alive = _floor_survives(n_above, p_above, top_k, top_p)
             # Converged (lo == hi), mid is hi, which stays alive.
             hi = tl.where(alive, mid, hi)
             lo = tl.where(alive, lo, mid + 1)
@@ -315,7 +317,7 @@ def _ratio_shortlist_floor_kernel(
             count_ptr + row * n_tiles + tiles, mask=tiles < n_tiles, other=0
         )
         widest = tl.max(counts, axis=0)
-        if (tl.sum(counts, axis=0) > 0) & (widest <= CAP):
+        if tl.sum(counts, axis=0) > 0:
             row_max = tl.load(row_max_ptr + row)
             inv_z = tl.load(row_inv_z_ptr + row)
             drop_max = tl.max(

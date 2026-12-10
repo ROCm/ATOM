@@ -962,9 +962,10 @@ def test_the_shortlist_finds_the_descents_floor(dtype, monkeypatch):
         spec = target_p_scratch(rows, vocab)
         work = carve(scratch_buffer(spec, DEV), spec)
         if not shortlist:
-            plain = ratio_target_p.filter_floor
             monkeypatch.setattr(
-                ratio_target_p, "filter_floor", lambda *a: plain(*a[:8])
+                ratio_target_p,
+                "shortlist_floor",
+                lambda *a: a[6].resolved.zero_(),
             )
         try:
             _ratio_target_p(logits, cu, temps, ks, ps, work)
@@ -1028,9 +1029,10 @@ def test_a_tile_past_the_cap_resolves_only_above_what_it_dropped(dtype, monkeypa
             spec = target_p_scratch(n, vocab)
             work = carve(scratch_buffer(spec, DEV), spec)
             if not shortlist:
-                plain = ratio_target_p.filter_floor
                 monkeypatch.setattr(
-                    ratio_target_p, "filter_floor", lambda *a: plain(*a[:8])
+                    ratio_target_p,
+                    "shortlist_floor",
+                    lambda *a: a[6].resolved.zero_(),
                 )
             try:
                 _ratio_target_p(logits, cu, temps, None, ps, work)

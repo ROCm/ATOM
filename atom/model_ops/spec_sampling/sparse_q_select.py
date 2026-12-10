@@ -418,6 +418,81 @@ def _staged_slots(
 
 
 @triton.jit
+def _load_q_chunk(
+    q_ids_ptr,
+    q_probs_ptr,
+    staged_ptr,
+    tile_off_ptr,
+    row,
+    base,
+    slots,
+    mask,
+    num_rows,
+    num_tiles,
+    rank_tiles,
+    store_width,
+    FROM_STAGING: tl.constexpr,
+    WORLD: tl.constexpr,
+    BLOCK: tl.constexpr,
+):
+    """``(ids, weights)`` of the stored slots ``slots`` of a row. From the
+    store itself, or (``FROM_STAGING``) from the gathered staging pair, with
+    the ids written to the store as they are read."""
+    if FROM_STAGING:
+        src = _staged_slots(
+            tile_off_ptr,
+            row,
+            slots,
+            num_rows,
+            num_tiles,
+            rank_tiles,
+            store_width,
+            WORLD,
+            BLOCK,
+        )
+        ids = tl.load(staged_ptr + src, mask=mask, other=0)
+        bits = tl.load(staged_ptr + src + num_rows * store_width, mask=mask, other=0)
+        weights = bits.to(tl.float32, bitcast=True)
+        tl.store(q_ids_ptr + base + slots, ids, mask=mask)
+    else:
+        weights = tl.load(q_probs_ptr + base + slots, mask=mask, other=0.0)
+        ids = tl.load(q_ids_ptr + base + slots, mask=mask, other=0)
+    return ids, weights
+
+
+@triton.jit
+def _race_q_chunk(
+    weights,
+    inv_total,
+    ids,
+    slots,
+    mask,
+    seed,
+    noise_base,
+    q_probs_ptr,
+    base,
+    best,
+    best_id,
+    best_slot,
+):
+    """Normalize a chunk's weights into q, store them, and fold the chunk's
+    winner of the verify's race and tie rule (`softmax_tiles`) into the
+    running ``(best key, id, slot)``: a later chunk wins only on a strictly
+    larger key, or an equal one with a lower id."""
+    probs = weights * inv_total
+    tl.store(q_probs_ptr + base + slots, probs, mask=mask)
+    key = race_key(probs, seed, noise_base, ids, mask)
+    chunk_best, chunk_id = argmax_lowest_id(key, ids, mask, 2147483647)
+    chunk_slot = tl.min(tl.where(mask & (ids == chunk_id), slots, 2147483647), axis=0)
+    better = (chunk_best > best) | ((chunk_best == best) & (chunk_id < best_id))
+    return (
+        tl.where(better, chunk_best, best),
+        tl.where(better, chunk_id, best_id),
+        tl.where(better, chunk_slot, best_slot),
+    )
+
+
+@triton.jit
 def _dspark_q_finalize(
     q_ids_ptr,
     q_probs_ptr,
@@ -486,50 +561,48 @@ def _dspark_q_finalize(
         )
     else:
         row_argmax = tl.load(row_argmax_ptr + row)
+    # Philox, keyed on a device scalar every rank fills with the same SPMD step
+    # counter, counter = the vocab id's flat index: a given (step, position,
+    # row, id) draws one uniform, the same one on every rank.
+    seed = tl.load(seed_ptr)
+    noise_base = noise_offset + row.to(tl.int64) * vocab_size
+    best = tl.full((), 0.0, tl.float32)
+    best_id = tl.full((), 2147483647, tl.int32)
+    best_slot = tl.full((), 0, tl.int32)
     if ONE_CHUNK:
-        seed = tl.load(seed_ptr)
-        noise_base = noise_offset + row.to(tl.int64) * vocab_size
-        best = tl.full((), 0.0, tl.float32)
-        best_id = tl.full((), 2147483647, tl.int32)
-        best_slot = tl.full((), 0, tl.int32)
         if n > 0:
-            slots = offs
-            mask = slots < n
-            if FROM_STAGING:
-                src = _staged_slots(
-                    tile_off_ptr,
-                    row,
-                    slots,
-                    num_rows,
-                    num_tiles,
-                    rank_tiles,
-                    store_width,
-                    WORLD,
-                    BLOCK,
-                )
-                ids = tl.load(staged_ptr + src, mask=mask, other=0)
-                bits = tl.load(
-                    staged_ptr + src + num_rows * store_width, mask=mask, other=0
-                )
-                weights = bits.to(tl.float32, bitcast=True)
-                tl.store(q_ids_ptr + base + slots, ids, mask=mask)
-            else:
-                weights = tl.load(q_probs_ptr + base + slots, mask=mask, other=0.0)
-                ids = tl.load(q_ids_ptr + base + slots, mask=mask, other=0)
-            total = 0.0
-            total += tl.sum(weights, axis=0)
-            inv_total = 1.0 / total
-            probs = weights * inv_total
-            tl.store(q_probs_ptr + base + slots, probs, mask=mask)
-            key = race_key(probs, seed, noise_base, ids, mask)
-            chunk_best, chunk_id = argmax_lowest_id(key, ids, mask, 2147483647)
-            chunk_slot = tl.min(
-                tl.where(mask & (ids == chunk_id), slots, 2147483647), axis=0
+            mask = offs < n
+            ids, weights = _load_q_chunk(
+                q_ids_ptr,
+                q_probs_ptr,
+                staged_ptr,
+                tile_off_ptr,
+                row,
+                base,
+                offs,
+                mask,
+                num_rows,
+                num_tiles,
+                rank_tiles,
+                store_width,
+                FROM_STAGING,
+                WORLD,
+                BLOCK,
             )
-            better = (chunk_best > best) | ((chunk_best == best) & (chunk_id < best_id))
-            best = tl.where(better, chunk_best, best)
-            best_id = tl.where(better, chunk_id, best_id)
-            best_slot = tl.where(better, chunk_slot, best_slot)
+            best, best_id, best_slot = _race_q_chunk(
+                weights,
+                1.0 / tl.sum(weights, axis=0),
+                ids,
+                offs,
+                mask,
+                seed,
+                noise_base,
+                q_probs_ptr,
+                base,
+                best,
+                best_id,
+                best_slot,
+            )
     else:
         # One fixed-order sum, so every rank normalizes by the same number.
         total = 0.0
@@ -557,54 +630,42 @@ def _dspark_q_finalize(
             total += tl.sum(weights, axis=0)
         inv_total = 1.0 / total
 
-        # Philox, keyed on a device scalar every rank fills with the same SPMD step
-        # counter, counter = the vocab id's flat index: a given (step, position,
-        # row, id) draws one uniform, the same one on every rank.
-        seed = tl.load(seed_ptr)
-        noise_base = noise_offset + row.to(tl.int64) * vocab_size
-        best = 0.0
-        best_id = 2147483647
-        best_slot = 0
+        # Stored ids ascend with slot (compaction order), so a later chunk wins
+        # only on a strictly larger key, as the lowest-id tie rule requires.
         for start in range(0, n, BLOCK):
             slots = start + offs
             mask = slots < n
-            if FROM_STAGING:
-                src = _staged_slots(
-                    tile_off_ptr,
-                    row,
-                    slots,
-                    num_rows,
-                    num_tiles,
-                    rank_tiles,
-                    store_width,
-                    WORLD,
-                    BLOCK,
-                )
-                ids = tl.load(staged_ptr + src, mask=mask, other=0)
-                bits = tl.load(
-                    staged_ptr + src + num_rows * store_width, mask=mask, other=0
-                )
-                probs = bits.to(tl.float32, bitcast=True) * inv_total
-                tl.store(q_ids_ptr + base + slots, ids, mask=mask)
-            else:
-                probs = (
-                    tl.load(q_probs_ptr + base + slots, mask=mask, other=0.0)
-                    * inv_total
-                )
-                ids = tl.load(q_ids_ptr + base + slots, mask=mask, other=0)
-            tl.store(q_probs_ptr + base + slots, probs, mask=mask)
-            # The verify's race and tie rule (`softmax_tiles`). Stored ids ascend
-            # with slot (compaction order), so a later chunk wins only on a
-            # strictly larger key, as the lowest-id tie rule requires.
-            key = race_key(probs, seed, noise_base, ids, mask)
-            chunk_best, chunk_id = argmax_lowest_id(key, ids, mask, 2147483647)
-            chunk_slot = tl.min(
-                tl.where(mask & (ids == chunk_id), slots, 2147483647), axis=0
+            ids, weights = _load_q_chunk(
+                q_ids_ptr,
+                q_probs_ptr,
+                staged_ptr,
+                tile_off_ptr,
+                row,
+                base,
+                slots,
+                mask,
+                num_rows,
+                num_tiles,
+                rank_tiles,
+                store_width,
+                FROM_STAGING,
+                WORLD,
+                BLOCK,
             )
-            better = (chunk_best > best) | ((chunk_best == best) & (chunk_id < best_id))
-            best = tl.where(better, chunk_best, best)
-            best_id = tl.where(better, chunk_id, best_id)
-            best_slot = tl.where(better, chunk_slot, best_slot)
+            best, best_id, best_slot = _race_q_chunk(
+                weights,
+                inv_total,
+                ids,
+                slots,
+                mask,
+                seed,
+                noise_base,
+                q_probs_ptr,
+                base,
+                best,
+                best_id,
+                best_slot,
+            )
 
     drawn = best > 0.0
     x = tl.where(drawn, best_id, row_argmax)

@@ -23,6 +23,7 @@ from atom.model_ops.spec_sampling.sampling_filter import (
     _FILTER_SPLIT,
     RowFilters,
     _counted_row,
+    _floor_survives,
     _is_filtered,
     _key_logit,
     _logit_key,
@@ -80,7 +81,9 @@ def _filter_pick(counts, masses, above_n, above_m, top_k, top_p, BINS: tl.conste
     bins = tl.arange(0, BINS)
     n_higher = tl.sum(counts, axis=0) - tl.cumsum(counts, axis=0)
     m_higher = tl.cumsum(masses, axis=0, reverse=True) - masses
-    alive = (counts > 0) & (above_n + n_higher < top_k) & (above_m + m_higher < top_p)
+    alive = (counts > 0) & _floor_survives(
+        above_n + n_higher, above_m + m_higher, top_k, top_p
+    )
     pick = tl.min(tl.where(alive, bins, BINS), axis=0)
     # The top bin always survives but on a NaN mass; keep it then, so the
     # floor never passes the max.

@@ -165,7 +165,7 @@ def filter_floor(
     work: FilterScratch,
     runs: tuple[torch.Tensor, torch.Tensor] | None,
     stats_block_v: int,
-    part_max: torch.Tensor | None = None,
+    part_max: torch.Tensor,
 ) -> None:
     """Each filtered draft row's floor, and its p's normalizer renormalized
     over the survivors.
@@ -174,8 +174,8 @@ def filter_floor(
     row_inv_z, row_floor)``, through ``work``. ``runs`` (`CountRuns`, given
     when the batch counts) are what the stats pass kept per ``stats_block_v``
     tile in a ``COUNT`` launch; ``row_max`` and ``row_inv_z`` are its combined
-    statistics. ``part_max`` (its per-tile max of ``l / T``), when given,
-    lets a top-p batch take its rows' floors from their shortlists
+    statistics. ``part_max`` (its per-tile max of ``l / T``) lets a top-p
+    batch take its rows' floors from their shortlists
     (`sampling_filter_shortlist`); the descent finds the rest."""
     if filters.counts:
         count_floor(
@@ -192,7 +192,7 @@ def filter_floor(
         counted = _FILTER_COUNT_MAX_K if filters.counts else 0
         resolved = None
         # Only a top-p row has a shortlist; a batch without one never weighs.
-        if filters.weigh and part_max is not None:
+        if filters.weigh:
             shortlist_floor(
                 target_logits,
                 cu_num_draft_tokens,

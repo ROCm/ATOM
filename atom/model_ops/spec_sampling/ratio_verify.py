@@ -546,14 +546,14 @@ def _ratio_residual_race_kernel(
     logits_row_stride,
     q_width,
     residual_seed,
+    # [n_tiles, num_tokens] fp32: each tile's max raw logit, the stats
+    # pass's (`ratio_target_p`), whose tiles are these.
+    part_amax_val_ptr,
+    num_tokens,
     BLOCK_V: tl.constexpr,
     BLOCK_Q: tl.constexpr,
     SEARCH_STEPS: tl.constexpr,
     FILTER: tl.constexpr,
-    # [n_tiles, num_tokens] fp32: each tile's max raw logit, the stats
-    # pass's (`ratio_target_p`), whose tiles are these.
-    part_amax_val_ptr=None,
-    num_tokens=0,
 ):
     """One (request, V tile) of the residual race ``relu(w p_f - q) / E``, for
     rejecting requests; every other program returns at once. Launched for
@@ -819,12 +819,12 @@ def _ratio_sample(
         stride,
         q_width,
         _RATIO_RESIDUAL_KEY | ratio.step,
+        target.part_amax_val,
+        num_tokens,
         BLOCK_V=_RATIO_BLOCK_V,
         BLOCK_Q=_RATIO_RACE_BLOCK_Q,
         SEARCH_STEPS=q_width.bit_length(),
         FILTER=filtered,
-        part_amax_val_ptr=target.part_amax_val,
-        num_tokens=num_tokens,
         num_warps=8,
     )
     _ratio_residual_pick_kernel[(batch_size,)](
