@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026 ATOM Project Contributors
 """``ATOM_DSV41_MONO_HI`` (``mono/hi_gate.py``): "auto" (the default) serves exactly the supported deployment and
 leaves every other on ATOM's mono path, with one info line; "1" refuses loudly; "0" is off. The decision reads the
 configuration, the environment and the device properties only: no hi module is imported.
@@ -19,7 +20,7 @@ import logging
 import sys
 from dataclasses import fields
 from pathlib import Path
-from types import SimpleNamespace
+from types import ModuleType, SimpleNamespace
 
 import pytest
 from aiter_stub import atom_without_aiter
@@ -28,6 +29,15 @@ from atom.models.deepseek_v41.mono import hi_gate
 from atom.utils import envs
 
 FIXTURES = Path(__file__).parent / "models" / "deepseek_v41" / "fixtures"
+# a runner's staging buffers as ATOM's mono install reads them
+_STAGED = {
+    "outputs": None,
+    "temperatures": SimpleNamespace(gpu=None),
+    "top_ps": SimpleNamespace(gpu=None),
+    "input_ids": SimpleNamespace(gpu=None),
+}
+# a metadata builder whose runner stages them
+BUILDER = SimpleNamespace(model_runner=SimpleNamespace(forward_vars=_STAGED))
 # serve_v41.sh's ATOM arguments (the InferenceX dsv41flash recipe at TP4) but the model path and the server's own
 CAPTURE = "[" + ",".join(map(str, [*range(1, 33), 48, 64, 128])) + "]"
 SERVED_ARGS = (
@@ -377,28 +387,51 @@ def test_triton_moe_keeps_atoms_path(mi355x, served, monkeypatch):
 
 @pytest.fixture
 def dispatch_module(monkeypatch):
-    """``mono.dispatch`` with ATOM's own mono runners (FlyDSL kernels) stood in for: loaded fresh, dropped after."""
-    import importlib
+    """``mono.dispatch`` (AITER stood in for where it cannot run: its verify head reaches ``pcp_utils``) with ATOM's
+    own mono runners (FlyDSL kernels) stood in for: loaded fresh, dropped after."""
     import types
 
     from aiter_stub import _drop
 
     name = "atom.models.deepseek_v41.mono.dispatch"
     saved = sys.modules.get(name)
-    for mod, cls in (
-        ("runner", "V41MonoDecodeRunner"),
-        ("draft_runner", "DraftMonoRunner"),
+    for mod, cls, plan in (
+        ("runner", "V41MonoDecodeRunner", "target_plan"),
+        ("draft_runner", "DraftMonoRunner", "draft_plan"),
     ):
         stub = types.ModuleType(f"atom.models.deepseek_v41.mono.{mod}")
         setattr(stub, cls, object)
+        # the deployment's plan, made at install: its name stands for it
+        setattr(stub, plan, lambda *a, name=plan: name)
         monkeypatch.setitem(sys.modules, stub.__name__, stub)
     _drop(name)
     try:
-        yield importlib.import_module(name)
+        with atom_without_aiter() as load:
+            yield load(name)
     finally:
         _drop(name)
         if saved is not None:
             sys.modules[name] = saved
+
+
+@pytest.mark.parametrize("hi_serves", [True, False])
+def test_an_atom_kernel_refusal_leaves_the_hi_path_alone(
+    mi355x, served, monkeypatch, dispatch_module, hi_serves
+):
+    """ATOM's own kernels' refusal (``atom_refusal``) turns ATOM's mono decode
+    off alone: the hi path still serves where it does, the model stays as it
+    was where it does not."""
+    dispatch = dispatch_module
+    stub = ModuleType("atom.models.deepseek_v41.mono.hi_dispatch")
+    stub.install_hi = lambda *a: "hi mono"
+    monkeypatch.setitem(sys.modules, stub.__name__, stub)
+    monkeypatch.setattr(dispatch, "config_refusal", lambda cfg: None)
+    monkeypatch.setattr(dispatch, "atom_refusal", lambda cfg: "EPLB")
+    monkeypatch.setattr(dispatch, "dp_attention_ranks", lambda cfg: 0)
+    monkeypatch.setattr(dispatch.hi_gate, "decide", lambda *a: hi_serves)
+    monkeypatch.setattr(dispatch, "MonoDecodeModel", lambda *a: "atom mono")
+    got = dispatch.install_mono_decode("model", served, None, metadata_builder=BUILDER)
+    assert got == ("hi mono" if hi_serves else "model")
 
 
 @pytest.mark.parametrize("mode", ["auto", "1"])
@@ -422,15 +455,22 @@ def test_a_model_the_hi_path_does_not_serve_falls_back(
     monkeypatch.setitem(sys.modules, stub.__name__, stub)
     monkeypatch.setenv("ATOM_DSV41_MONO_HI", mode)
     monkeypatch.setattr(dispatch, "config_refusal", lambda cfg: None)
+    monkeypatch.setattr(dispatch, "atom_refusal", lambda cfg: None)
     monkeypatch.setattr(dispatch, "dp_attention_ranks", lambda cfg: 0)
     monkeypatch.setattr(dispatch.hi_gate, "decide", lambda *a: True)
-    monkeypatch.setattr(dispatch, "MonoDecodeModel", lambda *a: "atom mono")
+    monkeypatch.setattr(dispatch, "MonoDecodeModel", lambda *a, **k: "atom mono")
+    # (resolving the runner's qualname would import it here, logging its own lines)
+    monkeypatch.setattr(dispatch, "_takes_weight_updates", lambda cfg: False)
     if mode == "1":
         with pytest.raises(MonoUnsupported, match="FlyDSL layout"):
-            dispatch.install_mono_decode("model", served, None, metadata_builder=None)
+            dispatch.install_mono_decode(
+                "model", served, None, metadata_builder=BUILDER
+            )
         return
     with caplog.at_level(logging.INFO, logger="atom"):
-        got = dispatch.install_mono_decode("model", served, None, metadata_builder=None)
+        got = dispatch.install_mono_decode(
+            "model", served, None, metadata_builder=BUILDER
+        )
     assert got == "atom mono"
     assert [r.getMessage() for r in caplog.records] == [
         "V4.1 mono hi off: routed experts not in the gfx950 FlyDSL layout"
@@ -466,12 +506,14 @@ def hi_dispatch_module(monkeypatch):
 
     names = [f"atom.models.deepseek_v41.mono.{m}" for m in ("hi_dispatch", "dispatch")]
     saved = {name: sys.modules.get(name) for name in names}
-    for mod, cls in (
-        ("runner", "V41MonoDecodeRunner"),
-        ("draft_runner", "DraftMonoRunner"),
+    for mod, cls, plan in (
+        ("runner", "V41MonoDecodeRunner", "target_plan"),
+        ("draft_runner", "DraftMonoRunner", "draft_plan"),
     ):
         stub = types.ModuleType(f"atom.models.deepseek_v41.mono.{mod}")
         setattr(stub, cls, object)
+        # the deployment's plan, made at install: its name stands for it
+        setattr(stub, plan, lambda *a, name=plan: name)
         monkeypatch.setitem(sys.modules, stub.__name__, stub)
     for name in names:
         _drop(name)
@@ -508,7 +550,11 @@ def _install_world(hi_dispatch, monkeypatch, *, local=None, others=(None, None, 
         def step(*a, **k):
             log.append(name)
             return SimpleNamespace(
-                eng={}, bind_draft=lambda d: log.append("bind_draft")
+                eng={},
+                bind_draft=lambda d: log.append("bind_draft"),
+                # the weight-update audit of what the hook bound
+                audit_weights=lambda draft: log.append("audit"),
+                derived=None,
             )
 
         return step
@@ -523,11 +569,13 @@ def _install_world(hi_dispatch, monkeypatch, *, local=None, others=(None, None, 
     drafter = SimpleNamespace(model=draft)
     builder = SimpleNamespace(
         engram=SimpleNamespace(mapping=None, host=None),
-        model_runner=None,
+        # ATOM's mono path takes the forward's output buffer and the step's
+        # staged temperatures from it
+        model_runner=SimpleNamespace(forward_vars=_STAGED),
         use_decode_round=lambda rnd: log.append("use round"),
     )
     cfg = SimpleNamespace(max_model_len=4096, index_cache_dtype="fp4")
-    return log, (object(), cfg, drafter, builder, 0), draft
+    return log, (object(), cfg, drafter, builder, "target_plan", "draft_plan"), draft
 
 
 @pytest.mark.parametrize(
@@ -620,7 +668,7 @@ def test_every_rank_passing_builds_after_the_agreement(hi_dispatch_module, monke
     log, args, _ = _install_world(hi_dispatch_module, monkeypatch)
     hi_dispatch_module.install_hi(*args)
     assert log == [("check", 4, 1), ("agree", None, "tp cpu group"), "hi layers", "draft model", "bind_draft",
-                   "round", "use round", "decode model"]  # fmt: skip
+                   "audit", ("agree", None, "tp cpu group"), "round", "use round", "decode model"]  # fmt: skip
 
 
 def test_a_refusal_on_another_rank_keeps_atoms_mono_path_here(
@@ -634,19 +682,209 @@ def test_a_refusal_on_another_rank_keeps_atoms_mono_path_here(
         hi_dispatch_module, monkeypatch, others=("MonoUnsupported: shard", None, None)
     )
     monkeypatch.setattr(dispatch, "config_refusal", lambda cfg: None)
+    monkeypatch.setattr(dispatch, "atom_refusal", lambda cfg: None)
     monkeypatch.setattr(dispatch, "dp_attention_ranks", lambda cfg: 0)
     monkeypatch.setattr(dispatch.hi_gate, "decide", lambda *a: True)
-    monkeypatch.setattr(dispatch, "MonoDecodeModel", lambda *a: "atom mono")
+    decoder = SimpleNamespace(write_context="atom mono context write")
+    monkeypatch.setattr(dispatch, "MonoDecodeModel", lambda *a, **k: decoder)
+    monkeypatch.setattr(dispatch, "_takes_weight_updates", lambda cfg: False)
     monkeypatch.setattr(
-        dispatch, "MonoDraftModel", lambda m, dp: ("atom mono draft", m)
+        dispatch,
+        "MonoDraftModel",
+        lambda m, plan, derived=None: SimpleNamespace(model=m),
     )
-    model, cfg, drafter, builder, _ = args
+    model, cfg, drafter, builder, *_ = args
     with caplog.at_level(logging.INFO, logger="atom"):
         got = dispatch.install_mono_decode(
             model, cfg, drafter, metadata_builder=builder
         )
-    assert got == "atom mono"
-    assert drafter.model == ("atom mono draft", draft)
+    assert got is decoder
+    # the draft wrapped, its context written on the target's mono launch
+    assert drafter.model.model is draft
+    assert drafter.model.context_writer == decoder.write_context
     assert [r.getMessage() for r in caplog.records] == [
         "V4.1 mono hi off: refused at install: rank 0: MonoUnsupported: shard"
     ]
+
+
+# ---- rollout weight updates
+
+
+def _v41_atom_config(**overrides):
+    mode = SimpleNamespace(uses_tr_hybrid=lambda: False)
+    fields = {
+        "tensor_parallel_size": 4,
+        "enable_expert_parallel": False,
+        "enable_dp_attention": False,
+        "parallel_config": SimpleNamespace(data_parallel_size=1),
+        "pipeline_parallel_size": 1,
+        "is_multinode_tp": False,
+        "decode_context_parallel_size": 1,
+        "prefill_context_parallel_size": 1,
+        "enable_tbo": False,
+        "enable_tbo_decode": False,
+        "eplb_enable": False,
+        "compilation_config": SimpleNamespace(level=0, cudagraph_mode=mode),
+        "kv_cache_dtype": "bf16",
+        "index_cache_dtype": "fp8",
+        "speculative_config": SimpleNamespace(
+            method="dspark", num_speculative_tokens=5
+        ),
+        "dspark": SimpleNamespace(confidence_schedule=False, ragged=False),
+        "hf_config": SimpleNamespace(
+            sliding_window=128,
+            index_topk=512,
+            candidate_topk_blocks=2048,
+            candidate_block_size=8,
+            index_n_heads=32,
+            index_head_dim=128,
+            fp4ptpc=False,
+            compress_ratios=[0, 0] + [2] * 18 + [1] * 20 + [0] * 3,
+            candidate_source_layer_id=20,
+            engram_layer_ids=[1, 14],
+        ),
+        "max_model_len": 1 << 20,
+        "runner_qualname": "atom.rollout.model_runner_ext.RLHFModelRunner",
+    }
+    fields.update(overrides)
+    return SimpleNamespace(**fields)
+
+
+def test_v41_gfx950_audits_weight_updates_and_gfx1250_keeps_the_refusal(monkeypatch):
+    """V4.1 gfx950 answers the shared "rollout weight updates" refusal with its bind-time audit (``weight_refresh``)
+    and keeps refusing a runner whose sleep would move what mono binds; gfx1250 keeps the shared refusal.
+    """
+    from atom.mono.runtime import deployment
+
+    monkeypatch.setattr(deployment, "is_vllm", lambda: False)
+    monkeypatch.setattr(deployment, "is_sglang", lambda: False)
+    monkeypatch.setattr(deployment, "_takes_weight_updates", lambda c: True)
+    monkeypatch.setattr(deployment, "_gfx", lambda: "gfx950")
+    monkeypatch.setenv("ATOM_MONO_ENABLE", "1")
+    monkeypatch.setenv("ATOM_DSV41_SIDE_STREAMS", "0")
+    with atom_without_aiter() as load:
+        v41 = load("atom.models.deepseek_v41.mono.config")
+        gfx1250 = load("atom.models.deepseek_v41.mono.gfx1250.config")
+        dims = load("atom.models.deepseek_v41.mono.kernels.dims").Dims
+        # the imports bound their own references to the deployment's function
+        monkeypatch.setattr(
+            load("atom.mono.runtime.deployment"),
+            "_takes_weight_updates",
+            lambda c: True,
+        )
+        monkeypatch.setattr(v41, "_takes_weight_updates", lambda c: True)
+        config = _v41_atom_config(sleep_keeps_memory_resident=True, enforce_eager=False)
+        assert v41.config_refusal(config) is None
+        # a runner whose sleep would move what mono binds keeps mono off
+        assert "sleep_keeps_memory_resident" in v41.config_refusal(_v41_atom_config())
+        # the shared refusal itself stands for a model that does not audit
+        shared = deployment.first_refusal(
+            deployment.common_refusals(config, dims, (4,))
+        )
+        assert shared.startswith("rollout weight updates")
+        assert gfx1250.config_refusal(config, dims).startswith("rollout weight updates")
+
+
+# ---- the rollout sync through V4.1's routing wrapper
+
+
+def _updater(model):
+    import torch
+    from conftest import atom_config_double
+
+    from atom.rollout.weight_updater import WeightUpdaterMixin
+    from atom.utils.selector import Family
+
+    class _Updater(WeightUpdaterMixin):
+        device = torch.device("cpu")
+        label = "test"
+        rank = 0
+        world_size = 1
+        config = atom_config_double()
+        attn_family = Family.MHA
+
+        def clear_kv_cache(self):
+            pass
+
+    updater = _Updater()
+    updater._init_weight_updater()
+    updater.model = model
+    return updater
+
+
+def _block_model():
+    import torch
+    from torch import nn
+
+    model = nn.Module()
+    model.block = nn.Module()
+    model.block.w = nn.Parameter(
+        torch.arange(32, dtype=torch.float32).view(4, 8), False
+    )
+    return model
+
+
+def test_the_rollout_sync_rebuilds_through_the_v41_wrapper(dispatch_module):
+    """The rollout sync (``weight_updater``) through V4.1's own routing wrapper (``MonoDecodeModel``): the parameters
+    under the model's names (``_orig_mod``), and once the sync has written, the wrapper's ``after_weight_update()``:
+    every derived weight rebuilt in place."""
+    import torch
+
+    model = _block_model()
+    derived = dispatch_module.DerivedWeights(models=(model,))
+    packed = (model.block.w.detach().t() * 2).contiguous()
+    derived.register(
+        "packed w",
+        (model.block.w,),
+        {"w.p": packed},
+        lambda: packed.copy_(model.block.w.detach().t() * 2),
+    )
+    # the deployment's plan: only kept at construction (routing reads it per step)
+    wrapper = dispatch_module.MonoDecodeModel(
+        model, None, SimpleNamespace(), None, None, derived=derived
+    )
+    updater = _updater(wrapper)
+    assert updater._sync_target_model() is model
+    assert "block.w" in updater._get_param_to_module_mapping()
+    address = packed.data_ptr()
+
+    updater.update_weights([("block.w", torch.full((4, 8), 5.0))])
+
+    assert packed.data_ptr() == address
+    assert torch.equal(packed, torch.full((8, 4), 10.0))
+
+
+def test_a_sync_of_the_draft_rebuilds_through_the_v41_draft_wrapper(dispatch_module):
+    """A sync of the draft's own parameters (the updater with V4.1's draft wrapper, ``MonoDraftModel``, as its
+    model): the draft's names (``_orig_mod``), and the wrapper's ``after_weight_update()`` rebuilds the shared
+    registry in place."""
+    import torch
+
+    draft = _block_model()
+    derived = dispatch_module.DerivedWeights(models=(draft,))
+    packed = (draft.block.w.detach().t() * 2).contiguous()
+    derived.register(
+        "draft packed w",
+        (draft.block.w,),
+        {"w.p": packed},
+        lambda: packed.copy_(draft.block.w.detach().t() * 2),
+    )
+    # the draft's plan: only its request count is read at construction
+    plan = SimpleNamespace(max_rows=6, block_rows=6)
+    wrapper = dispatch_module.MonoDraftModel(draft, plan, derived)
+    updater = _updater(wrapper)
+    assert updater._sync_target_model() is draft
+    address = packed.data_ptr()
+
+    updater.update_weights([("block.w", torch.full((4, 8), 3.0))])
+
+    assert packed.data_ptr() == address
+    assert torch.equal(packed, torch.full((8, 4), 6.0))
+
+
+def test_a_model_without_mono_takes_the_sync_unchanged():
+    import torch
+
+    model = _block_model()
+    _updater(model).update_weights([("block.w", torch.zeros(4, 8))])
+    assert torch.equal(model.block.w, torch.zeros(4, 8))

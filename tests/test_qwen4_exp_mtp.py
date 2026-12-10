@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026 ATOM Project Contributors
 """Qwen MTP history recovery must equal execution of accepted tokens only."""
 
 import sys
@@ -7,8 +8,9 @@ from types import SimpleNamespace
 
 import pytest
 import torch
+from conftest import require_gpu_stack
 
-pytest.importorskip("triton")
+require_gpu_stack("triton")
 pytest.importorskip("aiter.ops.enum", exc_type=ImportError)
 
 from atom.model_ops.attentions import qwen4_exp_attn
@@ -100,12 +102,16 @@ def test_middle_prefill_draft_preserves_position_axes(
             positions[None, :] + torch.tensor([0, 20, 40], device=device)[:, None]
         )
     original_positions = positions.clone()
-    hidden = torch.randn(tokens, 4, 128, device=device, dtype=torch.bfloat16)
+    # A token-graph replay hands the whole padded bucket's hidden rows.
+    hidden = torch.randn(tokens + padding, 4, 128, device=device, dtype=torch.bfloat16)
     expected_positions = positions[..., :tokens] + 1
-    expected_q, _ = qsa_apply_mrope(qsa_rope, expected_positions, hidden)
+    expected_q, _ = qsa_apply_mrope(qsa_rope, expected_positions, hidden[:tokens])
     anchor = torch.tensor([99], device=device)
     context = SimpleNamespace(
-        scheduled_bs=1, is_draft=False, draft_anchor_overrides=anchor
+        scheduled_bs=1,
+        scheduled_tokens=tokens,
+        is_draft=False,
+        draft_anchor_overrides=anchor,
     )
     monkeypatch.setattr(
         eagle_proposer, "get_forward_context", lambda: SimpleNamespace(context=context)
@@ -306,6 +312,7 @@ def test_decode_mrope_storage_matches_padded_graph_stride(monkeypatch, k):
             np.concatenate([np.arange(end - width, end) for end in ends]), (3, 1)
         )
         batch = SimpleNamespace(
+            is_dummy_run=False,
             total_tokens_num_decode=tokens,
             total_seqs_num_decode=scheduled,
             num_scheduled_tokens=np.full(scheduled, width, dtype=np.int32),
@@ -435,7 +442,7 @@ def test_qwen_replay_uses_shared_record_dtype_and_preserves_state_dtype(monkeypa
 
     config = SimpleNamespace(
         torch_dtype=torch.bfloat16,
-        hf_config=SimpleNamespace(mamba_ssm_dtype="float32"),
+        hf_config=SimpleNamespace(mamba_ssm_dtype="float32", ple_layer_ids=[]),
     )
     qwen = object.__new__(Qwen4ExpMetadataBuilder)
     qwen.model_runner = SimpleNamespace(config=config)
@@ -460,7 +467,12 @@ def test_qwen_replay_uses_shared_record_dtype_and_preserves_state_dtype(monkeypa
     assert caches["replayssm_buf_g"].dtype == torch.float32
     allocated = sum(
         caches[name].numel() * caches[name].element_size()
-        for name in ("replayssm_buf_k", "replayssm_buf_u", "replayssm_buf_g")
+        for name in (
+            "replayssm_buf_k",
+            "replayssm_buf_u",
+            "replayssm_buf_g",
+            "replayssm_flush_arrivals",
+        )
     )
     assert qwen._replayssm_bytes_per_slot() * slots == allocated
 

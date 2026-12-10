@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026 ATOM Project Contributors
 """`prepare()` answers for a ROW COUNT, and two of its refusals are row-keyed.
 
 A build is cached by kernel chunk, which is right -- the kernel binary is
@@ -9,13 +10,13 @@ because its launches would share one mailbox epoch. Asking the chunk cache
 first let both through.
 """
 
-import pytest
+from conftest import require_gpu_stack
 
-pytest.importorskip("flydsl", reason="the GLM mono runner is FlyDSL source")
+require_gpu_stack("flydsl", reason="the GLM mono runner is FlyDSL source")
 # `runner.py` also binds the TP group through `aiter.dist.parallel_state` at
 # module scope, so FlyDSL alone is not enough to collect this file -- the same
 # guard `test_mono_runner.py` and `test_fused_indexer_dispatch.py` carry.
-pytest.importorskip("aiter", reason="the GLM mono runner imports aiter.dist")
+require_gpu_stack("aiter", reason="the GLM mono runner imports aiter.dist")
 
 from atom.models.glm52.mono.runner import Glm52MonoRunner
 

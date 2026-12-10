@@ -239,7 +239,7 @@ models:
           eval_concurrency: [128, 512]
 
       accuracy:
-        # 0.95: the per-request state pool does not fit at 0.85.
+        # TP8 cells: 0.95, the per-request state pool does not fit at 0.85.
         - &dsv4_moriio_gsm8k
           name: ds-v4-1p1d-tp8-moriio-gsm8k
           topology: 1p1d_tp8_moriio
@@ -265,6 +265,58 @@ models:
           nodes: "${ATOMESH_2P1D_NODES}"
           prefill:
             workers: 2
+
+        # Wide EP, decode on MoRI low latency; one node per role is DPA8+EP8.
+        - &dsv4_ep_moriio
+          <<: *dsv4_moriio_gsm8k
+          name: ds-v4-1p1d-dpa8-ep8-ll-moriio-gsm8k
+          topology: 1p1d_dpa8_ep8_ll_moriio
+          display_topology: 1P1D-DPA8-EP8-LL-MORIIO
+          prefill: &dsv4_ep_prefill
+            extra_args: "--enable-dp-attention --enable-expert-parallel"
+          decode: &dsv4_ep_decode
+            extra_args: "--enable-dp-attention --enable-expert-parallel --all2all-backend low-latency"
+            cudagraph: "[1,2,4,8,16,32,64]"
+          server:
+            common_args:
+              decode_max_num_seqs: 256
+          env:
+            common: &dsv4_ep_env
+              KV_CONNECTOR: moriio
+              MORI_SHMEM_HEAP_SIZE: 16G
+              HSA_NO_SCRATCH_RECLAIM: "1"
+            decode:
+              ATOM_MORI_V1_LL: "1"
+          benchmark:
+            wait_server_timeout: 7200
+        # One prefill and one decode worker, each DPA16+EP16 across two nodes.
+        - <<: *dsv4_ep_moriio
+          name: ds-v4-2p2d-dpa16-ep16-ll-moriio-gsm8k
+          topology: 1p1d_dpa16_ep16_ll_moriio
+          display_topology: 2P2D-DPA16-EP16-LL-MORIIO
+          prefill:
+            <<: *dsv4_ep_prefill
+            nodes_per_worker: 2
+          decode:
+            <<: *dsv4_ep_decode
+            nodes_per_worker: 2
+          server:
+            common_args:
+              decode_max_num_seqs: 256
+              # Across nodes the device reports more free memory than it has,
+              # so the KV budget cannot subtract MoRI's memory; this leaves it room.
+              gpu_memory_utilization: 0.70
+          env:
+            common:
+              <<: *dsv4_ep_env
+              # The DP-sharded LM head all-gathers across the DP group with
+              # aiter's custom all-gather, which is intra-node only; replicate
+              # the head instead.
+              ATOM_DP_LM_HEAD_MODE: default
+            decode:
+              ATOM_MORI_V1_LL: "1"
+              MORI_EP_BLOCK_NUM: "64"
+              MORI_EP_RDMA_BLOCK_NUM: "32"
 
     accuracy:
       task: gsm8k
@@ -1013,6 +1065,9 @@ models:
         # AgentX enables comm-group reuse from CONC 56 up (C56/C64/C72).
         AITER_REUSE_IDENTICAL_COMM_GROUPS: "0"
         ATOM_GDN_SSM_DTYPE: "fp16"
+        # Mono decode defaults on; pinned off, and turned on only where a cell
+        # says so, so a change to its refusals cannot silently move a cell.
+        ATOM_MONO_ENABLE: "0"
         # Already the ATOM default; pinned so a default flip cannot silently
         # move the published numbers.
         ATOM_USE_FLYDSL_GATHER_KV_B_PROJ: "1"
@@ -1074,6 +1129,10 @@ models:
             run_eval: false
           name: kimi-k3-mxfp4-1p1d-tp8-dspark7-agentic-1m-c1
           concurrency: [1]
+          # Mono decode at C1, as recipes/Agentic-Kimi-K3.md runs it.
+          env:
+            decode:
+              ATOM_MONO_ENABLE: "1"
 
         - <<: *kimi_k3_agentic_tp8
           name: kimi-k3-mxfp4-1p1d-tp8-dspark7-agentic-1m-c2
@@ -1120,8 +1179,6 @@ models:
               LMCACHE_NUMA_MODE: auto
               ATOM_NUMA_BIND: "1"
               ATOM_NUMA_NODE: "0,0,0,0,1,1,1,1"
-              # Auto-binding off so the explicit ATOM_NUMA_NODE map is what takes effect.
-              ATOM_AUTO_NUMA_BIND: "0"
               OFFLOAD_PROFILE: "1"
               OFFLOAD_GPU_STAGING_CHUNKS: "32"
               PREFILL_KV_TRANSFER_CONFIG: >-
@@ -1311,7 +1368,6 @@ models:
               LMCACHE_NUMA_MODE: auto
               ATOM_NUMA_BIND: "1"
               ATOM_NUMA_NODE: "0,0,0,0,1,1,1,1"
-              ATOM_AUTO_NUMA_BIND: "0"
               OFFLOAD_PROFILE: "1"
               OFFLOAD_GPU_STAGING_CHUNKS: "32"
               # AgentX throughput band (CONC 16 up): with prefill and decode on
@@ -1355,7 +1411,7 @@ models:
               <<: *kimi_k3_agentic_no_dspark_args
               max_num_seqs: 512
 
-      # Dispatch-only: push runs `nightly` and the schedule only MoRI IO
+      # Dispatch-only: push runs `smoke` and the schedule only MoRI IO
       # accuracy, so nothing here reaches the published dashboard. The stop_profile export stalls both engines,
       # which makes this cell's aiperf numbers incomparable with its C72 twin.
       profile:
@@ -2150,6 +2206,74 @@ models:
       max_gen_toks: 16384
       apply_chat_template: true
       fewshot_as_multiturn: true
+
+  # recipes/MiniMax-M3.md, "MiniMax-M3.1-Flash on 4xMI355 GPUs".
+  MiniMax-M3.1-Flash-MXFP4:
+    backend: atom
+    model_path: "${ATOMESH_MODEL_ROOT}/amd/MiniMax-M3.1-Flash-Quark-MXFP4"
+    precision: MXFP4
+    env:
+      common:
+        ATOM_FORCE_ATTN_TRITON: "1"
+        AITER_QUICK_REDUCE_QUANTIZATION: INT4
+        ATOM_FUSE_MXFP8_SHARED_INTO_MXFP4: "1"
+    server:
+      common_args:
+        trust_remote_code: true
+        kv_cache_dtype: fp8
+        block_size: 128
+        enable_prefix_caching: false
+        gpu_memory_utilization: 0.9
+        max_model_len: 131072
+        max_num_seqs: 128
+        max_num_batched_tokens: 32768
+        online_quant_config: '{"global_quant_config": "ptpc_fp8", "exclude_layer": ["lm_head", "model.embed_tokens", "vision_tower", "multi_modal_projector", "patch_merge_mlp", "*block_sparse_moe"]}'
+        method: dspark
+        draft_model: "${ATOMESH_MODEL_ROOT}/amd/MiniMax-M3.1-Flash-Quark-MXFP4/dspark"
+        num_speculative_tokens: 7
+        # The launcher splits these on spaces, so the JSON carries none.
+        extra_args: '--index-cache-dtype fp8 --default-chat-template-kwargs {"thinking_mode":"enabled"}'
+    suites:
+      accuracy:
+        # The image CI case: atomesh-benchmark.yaml serves this cell as one
+        # aggregated ATOM OpenAI server, and lm_eval holds mmmu_val to the
+        # threshold.
+        - name: minimax-m31-flash-mxfp4-agg-tp4-mmmu
+          topology: agg
+          display_topology: AGG-TP4
+          pd_worker_layout: single_node
+          nodes: "${ATOMESH_1P1D_NODES}"
+          isl: [8192]
+          osl: 1024
+          concurrency: [32]
+          prefill: {}
+          decode:
+            workers: 1
+            tp: 4
+            # The server's own capture sizes, as the recipe runs it.
+            cudagraph: none
+          benchmark:
+            wait_server_timeout: 3600
+          run_eval: true
+          eval_only: true
+          eval_concurrency: [32]
+          accuracy:
+            task: mmmu_val
+            metric: acc,none
+            fewshot: 0
+            model_type: local-chat-completions
+            endpoint: chat/completions
+            apply_chat_template: true
+            # MMMU questions carry up to 7 images; lm_eval sends one by
+            # default, and gives up on a request after 300 s.
+            model_args: max_images=7,timeout=3600
+            # mmmu_val caps generation at 512 tokens; M3.1's thinking runs
+            # past that cap and leaves the answer empty.
+            gen_kwargs: max_gen_toks=65536
+            # Baseline 0.792: the mean of three 900-question runs at this
+            # gen_kwargs (0.800, 0.783, 0.793). The threshold sits 2 x the
+            # single-run standard error (0.0135) below it, rounded down.
+            threshold: 0.76
 
   DeepSeek-V4-Pro-0813:
     backend: atom

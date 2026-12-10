@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026 ATOM Project Contributors
 """One tensor-parallel group across nodes (atom/model_engine/tp_multinode.py)."""
 
 import sys
@@ -87,7 +88,11 @@ def test_tp_slices_are_checked_once_either_flag_is_set(local, start, dp, error):
         ("enable_rapidserve", True, "RapidServe"),
     ],
 )
-def test_a_tp_group_across_nodes_refuses_what_it_does_not_support(field, value, error):
+def test_a_tp_group_across_nodes_refuses_what_it_does_not_support(
+    monkeypatch, field, value, error
+):
+    # `--fake-eplb` sizes `tp_world_size` by the visible devices: a full node.
+    monkeypatch.setattr("torch.cuda.device_count", lambda: 8)
     config = _config(4, 0)
     setattr(config, field, value)
     with pytest.raises(ValueError, match=f"does not support {error}"):
@@ -321,13 +326,11 @@ def test_the_vllm_plugin_builds_a_config_without_the_cross_node_tp_fields(
 
 @pytest.fixture
 def engine_store():
-    from atom.utils import get_open_port
-
-    port = get_open_port()
-    store = dist.TCPStore("127.0.0.1", port, is_master=True)
+    # Port 0 and read back: a port probed free first can be taken before the bind.
+    store = dist.TCPStore("127.0.0.1", 0, is_master=True)
     yield SimpleNamespace(
         parallel_config=SimpleNamespace(
-            data_parallel_master_ip="127.0.0.1", data_parallel_base_port=port
+            data_parallel_master_ip="127.0.0.1", data_parallel_base_port=store.port
         )
     )
     del store

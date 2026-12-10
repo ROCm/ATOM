@@ -1,4 +1,6 @@
 # SPDX-License-Identifier: MIT
+# Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026 ATOM Project Contributors
 """Dispatch coverage for V4 FP8 ASM decode paths and their split plans."""
 
 from __future__ import annotations
@@ -7,9 +9,10 @@ from types import SimpleNamespace
 
 import pytest
 import torch
+from conftest import require_gpu_stack
 
-pytest.importorskip("triton", reason="paged_decode defines Triton kernels")
-pytest.importorskip("aiter", reason="paged_decode imports the AITER runtime")
+require_gpu_stack("triton", reason="paged_decode defines Triton kernels")
+require_gpu_stack("aiter", reason="paged_decode imports the AITER runtime")
 
 from aiter.ops import mla_sparse_prefill
 

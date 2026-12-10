@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026 ATOM Project Contributors
 """A kernel's mailbox accesses, recorded while FlyDSL traces it.
 
 Tracing runs the kernel body's Python once, so every mailbox put / poll executes
@@ -19,8 +20,8 @@ from enum import Enum
 
 
 class Space(Enum):
-    SCRATCH = "scratch"  # this GPU's memory: device-scope hand-off between CTAs
-    PEER = "peer"  # a peer-symmetric region: system-scope hand-off between GPUs
+    SCRATCH = "scratch"  # this GPU's memory, no other rank's kernel reaches it
+    PEER = "peer"  # a peer-symmetric region: at one offset of every rank's buffer
 
 
 @dataclass(frozen=True)
@@ -29,6 +30,9 @@ class Access:
     region: str
     space: Space
     kind: str  # "put" | "poll"
+    # a mailbox access: whether its tag carries the step's epoch
+    # (``device.sync.Mailbox``'s ``epoch``); None: not a mailbox's
+    epoch: bool | None = None
 
 
 @dataclass
@@ -61,9 +65,9 @@ def _stage() -> str:
     return _record.stages[-1] if _record.stages else "<before any stage>"
 
 
-def note(region: str, space: Space, kind: str) -> None:
+def note(region: str, space: Space, kind: str, epoch: bool | None = None) -> None:
     if _record is not None:
-        _record.accesses.append(Access(_stage(), region, space, kind))
+        _record.accesses.append(Access(_stage(), region, space, kind, epoch))
 
 
 def note_unnamed(kind: str) -> None:

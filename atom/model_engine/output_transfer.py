@@ -48,8 +48,10 @@ class D2HQueue:
 
     def send(
         self, source: torch.Tensor, *, ready: torch.cuda.Event | None = None
-    ) -> None:
-        """Enqueue a copy after ready, or after the caller's current stream."""
+    ) -> torch.cuda.Event:
+        """Enqueue a copy after ready, or after the caller's current stream;
+        -> its ``copy_done``, valid until the copy is received: what a writer
+        of ``source`` waits on where the source is a fixed address."""
         if source.numel() > self.capacity:
             raise ValueError(
                 f"D2H shape {tuple(source.shape)} exceeds capacity {self.capacity}"
@@ -68,6 +70,7 @@ class D2HQueue:
             slot.copy_done.record(self.stream)
         slot.source = source
         self._pending.append(slot)
+        return slot.copy_done
 
     def receive(self):
         """Wait for the oldest transfer and return an independently owned output."""
@@ -81,6 +84,15 @@ class D2HQueue:
         self._pending.popleft()
         self._free.append(slot)
         return output
+
+    def peek(self):
+        """The oldest transfer's output, as ``receive`` returns it, left
+        queued for the ``receive`` that consumes it."""
+        if not self._pending:
+            return None
+        slot = self._pending[0]
+        slot.copy_done.synchronize()
+        return self._copy_output(slot.array_view)
 
     def drain(self) -> None:
         """Wait for every pending transfer, then drop its output and source."""

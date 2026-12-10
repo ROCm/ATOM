@@ -1,4 +1,6 @@
 # SPDX-License-Identifier: MIT
+# Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026 ATOM Project Contributors
 from contextlib import nullcontext
 from types import SimpleNamespace
 
@@ -80,12 +82,78 @@ def test_unsharded_execution_paths_are_rejected(overrides, reason):
 
 
 @pytest.mark.parametrize(
-    "sp,ep,error", [(4, False, None), (1, False, "expert"), (1, True, None)]
+    "sp,ep,tp,error",
+    [(4, False, 1, None), (1, True, 1, None), (1, False, 4, None), (1, False, 1, "TP")],
 )
-def test_mega_moe_backend_needs_expert_parallelism_only_without_sp(sp, ep, error):
-    # Under SP it selects SP MegaMoE; _init_sequence_parallel refuses EP there.
+def test_mega_moe_backend_needs_expert_parallelism_or_sp_or_tp(sp, ep, tp, error):
+    # Under SP it selects SP MegaMoE (_init_sequence_parallel refuses EP there),
+    # on pure TP its TP mode.
     config = atom_config_double(
-        moe_backend="mega", sequence_parallel_size=sp, enable_expert_parallel=ep
+        moe_backend="mega",
+        sequence_parallel_size=sp,
+        enable_expert_parallel=ep,
+        tensor_parallel_size=tp,
+    )
+    with pytest.raises(ValueError, match=error) if error else nullcontext():
+        Config._init_moe_backend(config)
+
+
+def test_tp_mega_moe_refuses_dp_attention():
+    # DP attention turns TP into DP (layout_engines): no TP MegaMoE layers.
+    config = atom_config_double(
+        moe_backend="mega", tensor_parallel_size=4, enable_dp_attention=True
+    )
+    with pytest.raises(ValueError, match="DP attention"):
+        Config._init_moe_backend(config)
+
+
+def test_tp_mega_moe_takes_prefill_tbo():
+    # A prefill TBO step's micro-batches take the runtime in turn, each launch
+    # exclusive (`tbo_exclusive`).
+    Config._init_moe_backend(
+        atom_config_double(moe_backend="mega", tensor_parallel_size=4, enable_tbo=True)
+    )
+
+
+@pytest.mark.parametrize(
+    "override",
+    [
+        {"enable_tbo_decode": True},
+        {"weight_sync_runner": True},
+        {"enable_rapidserve": True},
+    ],
+)
+def test_tp_mega_moe_refuses_decode_tbo_and_weight_sync_runners(override):
+    # Decode TBO would split graph replays, which cannot be made exclusive;
+    # the shuffled shared-expert copies are derived once, at load.
+    config = atom_config_double(moe_backend="mega", tensor_parallel_size=4, **override)
+    with pytest.raises(ValueError, match="pure TP does not support") as e:
+        Config._init_moe_backend(config)
+    if "enable_tbo_decode" in override:
+        # Decode TBO is `--enable-tbo all`; there is no --enable-tbo-decode flag.
+        assert "--enable-tbo all" in str(e.value)
+    # SP keeps its own refusals (`_init_sequence_parallel`), EP is unaffected.
+    for other in ({"sequence_parallel_size": 4}, {"enable_expert_parallel": True}):
+        Config._init_moe_backend(
+            atom_config_double(moe_backend="mega", **other, **override)
+        )
+
+
+@pytest.mark.parametrize(
+    "tp,dp_attention,error",
+    [(4, False, "enable-dp-attention"), (4, True, None), (1, False, None)],
+)
+def test_mega_moe_backend_needs_distinct_rows_per_expert_parallel_rank(
+    tp, dp_attention, error
+):
+    # Under TP attention every rank holds the same rows; MegaMoE already returns
+    # each rank its rows' full routed sum, so the MoE's TP all-reduce would
+    # multiply it by tp.
+    config = atom_config_double(
+        moe_backend="mega",
+        enable_expert_parallel=True,
+        tensor_parallel_size=tp,
+        enable_dp_attention=dp_attention,
     )
     with pytest.raises(ValueError, match=error) if error else nullcontext():
         Config._init_moe_backend(config)

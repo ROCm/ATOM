@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026 ATOM Project Contributors
 """The K3 mono decode's plain-Python decisions: the TP shard, the AttnRes block
 bookkeeping, and which steps the kernels are allowed to serve.
 
@@ -13,6 +14,7 @@ from types import SimpleNamespace
 
 import pytest
 import torch
+from conftest import gpu_stack_import
 
 from atom.models.kimi_k3.mono.config import (
     ATTN_RES_BLOCK,
@@ -23,7 +25,6 @@ from atom.models.kimi_k3.mono.config import (
     SUPPORTED_TP,
     Dims,
     layer_block,
-    num_blocks,
 )
 from atom.mono.plan.shard import shard_refusal
 
@@ -46,7 +47,7 @@ def test_tp8_shard_matches_the_kernel_constants():
 
 
 def test_tp8_moe_widths_match_the_kernel_constants():
-    moe = pytest.importorskip("atom.models.kimi_k3.mono.kernels.stages.moe")
+    moe = gpu_stack_import("atom.models.kimi_k3.mono.kernels.stages.moe")
     d = Dims(8)
     assert (d.inter, d.sh_inter, d.up_n) == (moe.RI, moe.SI, moe.UP_N)
 
@@ -70,11 +71,10 @@ def test_attn_res_block_bookkeeping():
     assert layer_block(ATTN_RES_BLOCK) == (1, 1)
     assert layer_block(ATTN_RES_BLOCK + 1) == (2, -1)
     assert layer_block(LAYERS - 1) == (8, -1)
-    assert num_blocks(LAYERS) == 8
     # every write lands in a distinct slot inside the buffer
     writes = [w for _, w in map(layer_block, range(LAYERS)) if w >= 0]
     assert writes == sorted(set(writes))
-    assert max(writes) < num_blocks(LAYERS)
+    assert max(writes) == 7
 
 
 def _metadata(**over):
@@ -276,25 +276,6 @@ def test_the_row_cap_decides_which_uniform_steps_are_served(
         assert got is None and f"{rows} rows > the {cap}-row buffers" in why
 
 
-@pytest.mark.parametrize(
-    ("rows", "qlen"),
-    [(1, 1), (8, 8), (8, 2), (4, 4), (6, 3), (16, 8), (16, 16), (16, 1), (12, 4)],
-)
-def test_width_key_round_trips(rows, qlen):
-    from atom.models.kimi_k3.mono.plan import _width, width_key
-
-    assert _width(width_key(rows, qlen)) == (rows, qlen)
-
-
-def test_width_keys_stay_distinct_up_to_the_widest_cap():
-    from atom.models.kimi_k3.mono.config import MAX_QLEN, MAX_ROWS
-    from atom.models.kimi_k3.mono.plan import width_key
-
-    rows = MAX_ROWS
-    keys = {width_key(r, q) for r in range(1, rows + 1) for q in range(1, MAX_QLEN + 1)}
-    assert len(keys) == rows * MAX_QLEN
-
-
 def test_kda_head_count_is_the_model_s():
     assert KDA_HEADS % max(SUPPORTED_TP) == 0
 
@@ -312,7 +293,7 @@ BUILD_ROWS = (8, 16)
 def _single_pass_items(s: int) -> dict[str, int]:
     kda = pytest.importorskip("atom.models.kimi_k3.mono.kernels.attention.kda")
     back = pytest.importorskip("atom.models.kimi_k3.mono.kernels.attention.back")
-    moe = pytest.importorskip("atom.models.kimi_k3.mono.kernels.stages.moe")
+    moe = gpu_stack_import("atom.models.kimi_k3.mono.kernels.stages.moe")
     ns = ATTN_RES_BLOCK + 1  # the most sources an AttnRes seam ever mixes
     return {
         "kda.stage_mix mix": s * kda.QC,
@@ -408,31 +389,29 @@ def test_a_replay_buffer_too_long_for_the_lds_is_refused_by_name():
     assert "ReplaySSM" in why and "cache_len 128" in why
 
 
-def test_a_lean_width_restages_only_the_spilled_k1_builds(monkeypatch):
-    """``_lean_width``: the K1 builds whose launchers spilled are rebuilt with a
-    column group a GEMV unit (slower, so the others keep two), every layer
-    keyed on them moved to the lean key, K2 untouched."""
-    pytest.importorskip("flydsl", reason="importing the K3 mono runner needs FlyDSL")
-    pytest.importorskip("aiter", reason="the K3 mono runner imports aiter.dist")
-    from atom.models.kimi_k3.mono import runner
-    from atom.models.kimi_k3.mono.kernels.attention import kda as k1
+def test_a_plan_folds_a_k2_s_mla_post_up_to_the_stage_s_width():
+    pytest.importorskip("flydsl", reason="K2 builds need FlyDSL")
+    from atom.models.kimi_k3.mono.build_plan import K2Constants, K3Plan
+    from atom.models.kimi_k3.mono.kernels.stages import mla_post_plan
 
-    monkeypatch.setattr(k1, "build", lambda key: ("lean", key.nblocks))
-    fat = [
-        k1.KdaPreBuild(tokens=56, qlen=8, nblocks=n, delta=True, state_len=10)
-        for n in (2, 6)
-    ]
-    built = runner.WidthBuild(
-        k1_keys={1: fat[0], 2: fat[0], 5: fat[1]},
-        k1_launchers={fat[0]: "spill", fat[1]: "fits"},
-        k2_keys={1: "k2"},
-        k2_launchers={"k2": "k2f"},
+    post = K2Constants(
+        layer_id=3,
+        nblocks=2,
+        eps=1e-5,
+        out_eps=1e-5,
+        ln_eps=1e-5,
+        w8=False,
+        mla_post=True,
     )
-    lean = runner._lean_width(built, ["spill"])
-    thin = replace(fat[0], gemv_unit=1)
-    assert lean.k1_keys == {1: thin, 2: thin, 5: fat[1]}
-    assert lean.k1_launchers == {thin: ("lean", 2), fat[1]: "fits"}
-    assert lean.k2_launchers == {"k2": "k2f"}
-    # a K2 spill, or a K1 already at one group a unit: nothing leaner
-    assert runner._lean_width(built, ["k2f"]) is None
-    assert runner._lean_width(lean, [("lean", 2)]) is None
+    plan = K3Plan(
+        k1_layers=(),
+        k2_layers=(post, replace(post, layer_id=4, mla_post=False)),
+        state_len=10,
+        state16=False,
+        replay_cap=0,
+        replay_window=0,
+        diag=False,
+    )
+    rows = mla_post_plan.MAX_ROWS
+    assert plan.k2_keys(rows)[3].mla_post and not plan.k2_keys(rows)[4].mla_post
+    assert not plan.k2_keys(rows + 1)[3].mla_post

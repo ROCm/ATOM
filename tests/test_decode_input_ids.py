@@ -213,3 +213,20 @@ def test_kernel_matches_reference(lens, src, width):
     assert torch.equal(
         out.cpu(), ref
     ), f"kernel != reference\nref={ref}\ngot={out.cpu()}"
+
+
+def test_imports_without_aiters_fast_launch(monkeypatch):
+    """An aiter without `fast_launch` (before ROCm/aiter#8061) still imports
+    the module, which then launches through Triton's own dispatch."""
+    import importlib
+    import sys
+
+    import atom.model_ops.decode_input_ids as module
+
+    monkeypatch.setitem(sys.modules, "aiter.ops.triton.utils.fast_launch", None)
+    try:
+        module = importlib.reload(module)
+        assert module._fill_launch is module._fill_deferred_decode_ids_kernel
+    finally:
+        monkeypatch.undo()
+        importlib.reload(module)
