@@ -437,14 +437,12 @@ def _filter_owned_prefill(
     block_table = torch.arange(
         num_req * n_blocks, dtype=torch.int32, device=DEV
     ).reshape(num_req, n_blocks)
-    dsa_kv_indptr = torch.zeros(rows + 1, dtype=torch.int32, device=DEV)
-    dsa_kv_indptr[1:] = torch.tensor(kv_lens, device=DEV).cumsum(0).to(torch.int32)
     out_kv_indptr = torch.zeros(rows + 1, dtype=torch.int32, device=DEV)
     owned_counts = torch.zeros(rows, dtype=torch.int32, device=DEV)
     out = torch.zeros(rows * TOPK, dtype=torch.int32, device=DEV)
 
     triton_filter_and_convert_dcp_index_prefill(
-        dsa_kv_indptr,
+        rows,
         token_req,
         ti,
         block_table,

@@ -67,9 +67,7 @@ def writer_slot(block_table_row, pos, rank, world, page, interleave=1):
 
 PRE_W = 8  # overridden per-test below
 PRE_PAGE = 16
-PRE_TOPK = (
-    256  # multiple of BLOCK_N=128; production runs index_topk=2048 (see the prod case)
-)
+PRE_TOPK = 256  # production runs index_topk=2048 (see the wide cases below)
 
 
 def _build_prefill_case(seq_lens):
@@ -139,7 +137,7 @@ def _run_prefill(case, interleave=1):
         out_buf.fill_(-7)
         counts_scratch.fill_(-1)
         triton_filter_and_convert_dcp_index_prefill(
-            g["kv_indptr"],
+            n,
             g["batch_id_per_q_token"],
             g["topk"],
             g["block_table"],
@@ -245,3 +243,96 @@ def test_prefill_filter(seq_lens, interleave, world):
     # the zero-owned path must have been exercised -- guard against the empty-row
     # assertions passing vacuously.
     assert n_empty > 0, "expected some rank to own nothing for the early tokens"
+
+
+def _reference_owned_slots(topk, bid, block_table, rank, world, page, interleave):
+    """Vectorized write-side placement (`_dcp_round_robin_slot`'s formula):
+    owner rank (pos // S) % W, local index (pos // (S*W)) * S + pos % S."""
+    valid = (topk >= 0) & (bid[:, None] >= 0)
+    pos = np.where(valid, topk, 0).astype(np.int64)
+    owned = valid & ((pos // interleave) % world == rank)
+    local = (pos // (interleave * world)) * interleave + pos % interleave
+    req = np.maximum(bid, 0)[:, None]
+    slot = block_table[req, pos // (page * world)] * page + local % page
+    return owned, slot
+
+
+@pytest.mark.parametrize(
+    "num_tokens, num_topk, interleave",
+    [(4096, 2048, 1), (3000, 384, 4), (17000, 2048, 1)],
+    ids=["prod-topk", "non-pow2-topk", "past-one-scan-block"],
+)
+def test_prefill_filter_wide(num_tokens, num_topk, interleave):
+    """Production top-k width, a width that is not a power of two (the row
+    tile is padded), CUDAGraph pad tokens (req_id -1), -1 tails, and a token
+    count past the offset scan's single block."""
+    world, page = 8, 64
+    rng = np.random.default_rng(1)
+    seq_lens = np.array([num_tokens // 3, num_tokens - num_tokens // 3 - 5])
+    bid = np.concatenate(
+        [np.repeat(np.arange(2, dtype=np.int32), seq_lens), np.full(5, -1, np.int32)]
+    )
+    ctx = 131072
+    topk = rng.integers(0, ctx, size=(num_tokens, num_topk), dtype=np.int32)
+    # Short causal windows: a -1 tail of random length on a third of the rows.
+    short = rng.random(num_tokens) < 0.33
+    tail = rng.integers(0, num_topk, size=num_tokens)
+    cols = np.arange(num_topk)[None, :]
+    topk[short[:, None] & (cols >= tail[:, None])] = -1
+    max_blocks = ctx // (page * world) + 1
+    block_table = rng.permutation(2 * max_blocks).reshape(2, max_blocks)
+    block_table = block_table.astype(np.int32)
+
+    g_topk = torch.from_numpy(topk).to(DEV)
+    g_bid = torch.from_numpy(bid).to(DEV)
+    g_bt = torch.from_numpy(block_table).to(DEV)
+    for rank in (0, 3, 7):
+        # The vectorized reference agrees with the write side on a sample.
+        owned, slot = _reference_owned_slots(
+            topk, bid, block_table, rank, world, page, interleave
+        )
+        for t, c in zip(
+            rng.integers(0, num_tokens - 5, 64), rng.integers(0, num_topk, 64)
+        ):
+            p = int(topk[t, c])
+            if p < 0:
+                continue
+            want = writer_slot(block_table[bid[t]], p, rank, world, page, interleave)
+            assert (want >= 0) == bool(owned[t, c])
+            if want >= 0:
+                assert want == int(slot[t, c])
+
+        out = torch.full((num_tokens * num_topk,), -7, dtype=torch.int32, device=DEV)
+        indptr = torch.full((num_tokens + 1,), -7, dtype=torch.int32, device=DEV)
+        counts = torch.full((num_tokens,), -7, dtype=torch.int32, device=DEV)
+        triton_filter_and_convert_dcp_index_prefill(
+            num_tokens,
+            g_bid,
+            g_topk,
+            g_bt,
+            rank,
+            world,
+            page,
+            out_kv_indptr=indptr,
+            owned_counts=counts,
+            NUM_TOPK_TOKENS=num_topk,
+            out=out,
+            cp_kv_cache_interleave_size=interleave,
+        )
+        torch.cuda.synchronize()
+        indptr, counts, out = (
+            indptr.cpu().numpy(),
+            counts.cpu().numpy(),
+            out.cpu().numpy(),
+        )
+
+        want_counts = owned.sum(axis=1)
+        assert np.array_equal(counts, want_counts), f"rank {rank}: counts differ"
+        assert int(counts[-5:].sum()) == 0, "pad tokens must own nothing"
+        want_indptr = np.concatenate([[0], np.cumsum(np.maximum(want_counts, 1))])
+        assert np.array_equal(indptr, want_indptr), f"rank {rank}: indptr differs"
+        for t in range(num_tokens):
+            got = out[indptr[t] : indptr[t + 1]]
+            want = slot[t][owned[t]] if want_counts[t] else np.zeros(1, np.int64)
+            assert np.array_equal(got, want), f"rank {rank} token {t}: slots differ"
+        assert (out[indptr[-1] :] == -7).all(), f"rank {rank}: wrote past the end"
