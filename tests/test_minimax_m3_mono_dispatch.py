@@ -290,7 +290,9 @@ def test_ragged_dspark_is_refused(native, mode):
     assert dispatch._config_refusal(cfg) == "DSpark confidence schedule / ragged"
 
 
-@pytest.mark.parametrize("q, reqs", [(2, 1), (2, 2), (3, 1), (4, 1), (4, 2), (4, 3), (8, 1)])
+@pytest.mark.parametrize(
+    "q, reqs", [(2, 1), (2, 2), (3, 1), (4, 1), (4, 2), (4, 3), (8, 1)]
+)
 def test_speculative_verify_steps_are_taken(monkeypatch, q, reqs):
     slots = torch.zeros(q * reqs, dtype=torch.int64)
     md = _forward_context(_decode_md(rows=reqs, slots=slots, max_query_len=q))
