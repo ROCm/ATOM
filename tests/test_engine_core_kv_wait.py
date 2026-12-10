@@ -30,6 +30,7 @@ def engine_step(monkeypatch):
         compute_detailed_aggregates=Mock(),
         metrics=SimpleNamespace(record_forward=Mock()),
         prefill_delayer=None,
+        owes_output=Mock(return_value=False),
     )
     engine = SimpleNamespace(
         scheduler=scheduler,

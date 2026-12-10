@@ -53,6 +53,8 @@ struct FakeAtom {
     kv_transfer_info: Option<String>,
     /// GetServerInfo never answers.
     stall_server_info: bool,
+    /// How many more GetServerInfo calls fail.
+    failing_server_info: Mutex<usize>,
     chat_template: Option<String>,
 }
 
@@ -112,6 +114,13 @@ impl AtomEngine for FakeAtom {
     ) -> Result<Response<GetServerInfoResponse>, Status> {
         if self.stall_server_info {
             std::future::pending::<()>().await;
+        }
+        {
+            let mut failing = self.failing_server_info.lock().unwrap();
+            if *failing > 0 {
+                *failing -= 1;
+                return Err(Status::unavailable("not yet"));
+            }
         }
         Ok(Response::new(GetServerInfoResponse {
             protocol_version: 1,
@@ -339,7 +348,7 @@ fn a_dp_worker_sends_its_rank_and_an_absent_max_tokens_stays_absent() {
     assert!(request.stream);
 }
 
-/// What the bridge refuses (`atom_bridge::unserved`) fails before the call too.
+/// What the bridge refuses (`atom_worker::unserved`) fails before the call too.
 #[tokio::test]
 async fn what_atom_cannot_serve_fails_before_the_call() {
     let fake = FakeAtom::new(vec![vec![complete(&[4], "eos")]]);
@@ -691,6 +700,8 @@ async fn the_client_connects_and_reads_health_and_model_and_server_info() {
         ("max_context_length", "4096"),
         ("eos_token_ids", "[2,7]"),
         ("usage_on_finish", "true"),
+        // No tool-call format: ATOM parses none, and neither does atomesh.
+        ("tool_call_parser", "passthrough"),
     ];
     assert_eq!(
         labels,
@@ -896,6 +907,210 @@ mod pairs {
             "remote_dp_size": 1, "remote_tp_size": 2,
         });
         assert_eq!(kv(&decode), enriched);
+    }
+
+    /// A P instance's info that offers a v1 early handoff, and a D instance's that
+    /// accepts a chunked receive (or does not).
+    fn early_prefill_info() -> Option<Value> {
+        let mut info = prefill_info(2, None).unwrap();
+        info["early_handoff"] = json!({"version": 1});
+        Some(info)
+    }
+
+    fn decode_info(accepts: bool) -> Option<Value> {
+        Some(json!({
+            "kv_role": "kv_consumer",
+            "chunked_receive": {"version": 1, "accepts": accepts, "tp_size": 2},
+        }))
+    }
+
+    /// P's early answer: a chunk carrying its handoff, no ids.
+    fn handoff(kv: Value) -> GenerateResponse {
+        GenerateResponse {
+            response: Some(generate_response::Response::Chunk(GenerateStreamChunk {
+                kv_transfer_params_json: Some(kv.to_string()),
+                ..Default::default()
+            })),
+        }
+    }
+
+    #[tokio::test]
+    async fn early_handoff_sends_decode_at_the_handoff_and_holds_prefill_until_its_end() {
+        let (p, p_url) = instance(vec![vec![]], true, early_prefill_info()).await;
+        let (d, d_url) = instance(vec![vec![]], true, decode_info(true)).await;
+        let (pw, dw) = (worker(&p_url, PREFILL), worker(&d_url, WorkerType::Decode));
+        let request = start(router(&[pw.clone(), dw.clone()]).await, true);
+
+        let prefill_call = calls(&p, 1).await.unwrap();
+        let asked = kv(&first(&p));
+        assert_eq!(asked["early_handoff"], json!(true));
+        let answer = json!({
+            "remote_host": "10.0.0.1", "chunked_transfer": true,
+            "transfer_id": "early-1", "dp_rank": 3,
+        });
+        prefill_call.send(Ok(handoff(answer))).await.unwrap();
+
+        // D is sent at the handoff, while P still prefills and stays loaded.
+        let decode_call = calls(&d, 1).await.unwrap();
+        assert_eq!((pw.load(), dw.load()), (1, 1));
+        let relayed = kv(&first(&d));
+        assert_eq!(relayed["transfer_id"], json!("early-1"));
+        assert_eq!(relayed["remote_dp_rank"], json!(3));
+        assert_eq!(relayed["remote_tp_size"], json!(2));
+
+        // P's end releases P alone.
+        prefill_call
+            .send(Ok(prefill_done(json!({}))))
+            .await
+            .unwrap();
+        drop(prefill_call);
+        let released = async {
+            while pw.load() != 0 {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        };
+        timeout(HANG, released).await.expect("P stayed loaded");
+        assert_eq!(dw.load(), 1);
+        for reply in [chunk(&[21]), complete(&[], "stop_21")] {
+            decode_call.send(Ok(reply)).await.unwrap();
+        }
+        drop(decode_call);
+        let response = finish(request).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        to_bytes(response.into_body(), usize::MAX).await.unwrap();
+        assert_eq!((pw.load(), dw.load()), (0, 0));
+    }
+
+    #[tokio::test]
+    async fn a_prefill_that_fails_after_its_handoff_ends_the_pair_and_hangs_up_on_decode() {
+        let (p, p_url) = instance(vec![vec![]], true, early_prefill_info()).await;
+        let (d, d_url) = instance(vec![vec![]], true, decode_info(true)).await;
+        let (pw, dw) = (worker(&p_url, PREFILL), worker(&d_url, WorkerType::Decode));
+        let request = start(router(&[pw.clone(), dw.clone()]).await, false);
+
+        let prefill_call = calls(&p, 1).await.unwrap();
+        let answer = json!({"chunked_transfer": true, "transfer_id": "early-1", "dp_rank": 0});
+        prefill_call.send(Ok(handoff(answer))).await.unwrap();
+        let decode_call = calls(&d, 1).await.unwrap();
+        // A status no retry follows, which would plan the pair again.
+        prefill_call.send(Ok(error("refused", 400))).await.unwrap();
+        drop(prefill_call);
+
+        let response = finish(request).await;
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        let cancelled = timeout(HANG, decode_call.closed()).await;
+        cancelled.expect("D's call was not cancelled");
+        assert_eq!((pw.load(), dw.load()), (0, 0));
+    }
+
+    #[tokio::test]
+    async fn a_decode_that_fails_after_the_handoff_ends_the_pair_and_hangs_up_on_prefill() {
+        let (p, p_url) = instance(vec![vec![]], true, early_prefill_info()).await;
+        // A status no retry follows, which would plan the pair again.
+        let d_script = vec![vec![error("no room", 400)]];
+        let (_d, d_url) = instance(d_script, false, decode_info(true)).await;
+        let (pw, dw) = (worker(&p_url, PREFILL), worker(&d_url, WorkerType::Decode));
+        let request = start(router(&[pw.clone(), dw.clone()]).await, false);
+
+        let prefill_call = calls(&p, 1).await.unwrap();
+        let answer = json!({"chunked_transfer": true, "transfer_id": "early-1", "dp_rank": 0});
+        prefill_call.send(Ok(handoff(answer))).await.unwrap();
+
+        let response = finish(request).await;
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        // P still prefilled: its call is dropped, which aborts it, and its load ends.
+        let cancelled = timeout(HANG, prefill_call.closed()).await;
+        cancelled.expect("P's call was not cancelled");
+        let released = async {
+            while (pw.load(), dw.load()) != (0, 0) {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        };
+        timeout(HANG, released)
+            .await
+            .expect("a worker stayed loaded");
+    }
+
+    #[tokio::test]
+    async fn a_client_that_leaves_after_the_handoff_hangs_up_on_prefill_and_decode() {
+        let (p, p_url) = instance(vec![vec![]], true, early_prefill_info()).await;
+        let (d, d_url) = instance(vec![vec![]], true, decode_info(true)).await;
+        let (pw, dw) = (worker(&p_url, PREFILL), worker(&d_url, WorkerType::Decode));
+        let request = start(router(&[pw.clone(), dw.clone()]).await, true);
+
+        let prefill_call = calls(&p, 1).await.unwrap();
+        let answer = json!({"chunked_transfer": true, "transfer_id": "early-1", "dp_rank": 0});
+        prefill_call.send(Ok(handoff(answer))).await.unwrap();
+        let decode_call = calls(&d, 1).await.unwrap();
+        decode_call.send(Ok(chunk(&[21]))).await.unwrap();
+        // The client reads the answer's start and leaves while P still prefills.
+        let response = finish(request).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!((pw.load(), dw.load()), (1, 1));
+        drop(response);
+
+        for (call, name) in [(&prefill_call, "P"), (&decode_call, "D")] {
+            let cancelled = timeout(HANG, call.closed()).await;
+            assert!(cancelled.is_ok(), "{name}'s call was not cancelled");
+        }
+        let released = async {
+            while (pw.load(), dw.load()) != (0, 0) {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        };
+        timeout(HANG, released)
+            .await
+            .expect("a worker stayed loaded");
+    }
+
+    #[tokio::test]
+    async fn a_decode_whose_info_could_not_be_read_is_read_again_by_the_next_pair() {
+        // P's first call is a relay's; its second answers an early handoff, then ends.
+        let answer = json!({"chunked_transfer": true, "transfer_id": "early-1", "dp_rank": 0});
+        let p_script = vec![
+            vec![prefill_done(json!({"remote_host": "10.0.0.1"}))],
+            vec![handoff(answer), prefill_done(json!({}))],
+        ];
+        let (p, p_url) = instance(p_script, false, early_prefill_info()).await;
+        let d_script = vec![vec![complete(&[21], "eos")], vec![complete(&[22], "eos")]];
+        let (d, d_url) = instance(d_script, false, decode_info(true)).await;
+        let (pw, dw) = (worker(&p_url, PREFILL), worker(&d_url, WorkerType::Decode));
+        let router = Arc::new(router(&[pw, dw]).await);
+        *d.failing_server_info.lock().unwrap() = 1;
+        let generate = |router: Arc<GrpcPDRouter>| {
+            tokio::spawn(async move {
+                let body = generate_body(false, json!({"max_new_tokens": 8}));
+                router.route_generate(None, &body, Some("m")).await
+            })
+        };
+
+        // D could not be read: this pair keeps the relay, and completes.
+        let response = finish(generate(router.clone())).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(*d.failing_server_info.lock().unwrap(), 0);
+        assert_eq!(kv(&first(&p)).get("early_handoff"), None);
+        // The next pair reads D again: its prefill is asked for an early handoff, and
+        // D is sent the handoff it answers.
+        let response = finish(generate(router)).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let asked = p.requests.lock().unwrap()[1].clone();
+        assert_eq!(kv(&asked)["early_handoff"], json!(true));
+        let relayed = d.requests.lock().unwrap()[1].clone();
+        assert_eq!(kv(&relayed)["transfer_id"], json!("early-1"));
+    }
+
+    #[tokio::test]
+    async fn a_decode_that_accepts_no_chunked_receive_keeps_the_relay() {
+        let params = json!({"remote_host": "10.0.0.1"});
+        let p_script = vec![vec![prefill_done(params)]];
+        let (p, p_url) = instance(p_script, false, early_prefill_info()).await;
+        let d_script = vec![vec![complete(&[21], "eos")]];
+        let (d, d_url) = instance(d_script, false, decode_info(false)).await;
+        let (pw, dw) = (worker(&p_url, PREFILL), worker(&d_url, WorkerType::Decode));
+        let response = finish(start(router(&[pw, dw]).await, false)).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(kv(&first(&p)).get("early_handoff"), None);
+        assert_eq!(kv(&first(&d))["remote_host"], json!("10.0.0.1"));
     }
 
     #[tokio::test]

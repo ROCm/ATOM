@@ -8,10 +8,9 @@ use super::{
     http_router::Router,
     RouterTrait,
 };
-use crate::{
-    app_context::AppContext, config::RoutingMode, core::ConnectionMode,
-    routers::atom_bridge::AtomBridgeRouter,
-};
+#[cfg(feature = "python")]
+use crate::routers::atom_bridge::AtomBridgeRouter;
+use crate::{app_context::AppContext, config::RoutingMode, core::ConnectionMode};
 
 /// Factory for creating router instances based on configuration
 pub struct RouterFactory;
@@ -45,6 +44,7 @@ impl RouterFactory {
     }
 
     /// Create an ATOM standalone router
+    #[cfg(feature = "python")]
     pub async fn create_atom_standalone_router(
         ctx: &Arc<AppContext>,
     ) -> Result<Box<dyn RouterTrait>, String> {
@@ -53,6 +53,19 @@ impl RouterFactory {
             .as_ref()
             .ok_or_else(|| "ATOM standalone requires the Python-owned token bridge".to_string())?;
         Ok(Box::new(AtomBridgeRouter::new(ctx, Arc::clone(runtime))?))
+    }
+
+    /// ATOM standalone is served through the token bridge, which a build
+    /// without the `python` feature (the atomesh wheel's) does not have.
+    #[cfg(not(feature = "python"))]
+    pub async fn create_atom_standalone_router(
+        _ctx: &Arc<AppContext>,
+    ) -> Result<Box<dyn RouterTrait>, String> {
+        Err(
+            "ATOM standalone needs the Python token bridge, which this atomesh was built \
+             without (the `python` feature); start it from ATOM with USE_ATOMESH_ENTRYPOINTS=1"
+                .to_string(),
+        )
     }
 
     /// Sets each PD pool's policy, falling back to the main policy, and seeds the
