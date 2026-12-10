@@ -189,17 +189,21 @@ def _max_shared_mem(device_index):
 
 
 def _tile_shared_bytes(block_h, block_d, block_k, elem_size):
-    """Shared memory the kernel's tiles take: the query tile, one key tile and
-    the probability tile, in the query dtype. Triton 3.8 reports 83968 bytes
-    for the 64-head tile at D 512, key tile 16, BF16 -- this sum."""
-    return (block_h * block_d + block_k * block_d + block_h * block_k) * elem_size
+    """Budget for a query tile, both key tiles and the probability tile.
+
+    Triton 3.8 can stage the two key buffers separately on gfx950 when the
+    pointers lack 16-byte alignment. For BF16 D=512, K=16 the measured wide
+    variants use up to 100352 bytes. Check compiled.metadata.shared again
+    when extending the draft to another head dimension or element type.
+    """
+    return (block_h * block_d + 2 * block_k * block_d + block_h * block_k) * elem_size
 
 
 def _head_tile(rows, block_d, block_k, elem_size, max_shared):
     """(heads a program, waves): the 64-head tile from `_WIDE_ROWS` rows on
     where it fits the device's shared memory, else the 16-head tile.
 
-    The 64-head tile at D 512 takes 82 KiB: it fits MI355X (160 KiB) but not
+    The 64-head BF16 tile at D 512 budgets 98 KiB: it fits MI355X (160 KiB) but not
     MI308X (64 KiB), where it fails to launch. There the wide rows keep the
     16-head tile, the concatenating `sparse_attn`'s output bit for bit."""
     if rows >= _WIDE_ROWS and (
@@ -241,11 +245,8 @@ def sparse_attn_two_buffers(
     block_d = triton.next_power_of_2(D)
     block_k = 16 if D >= 256 else 32
     k_first = (first_only // block_k) * block_k
-    device_index = q.device.index
-    if device_index is None:
-        device_index = torch.cuda.current_device()
     block_h, num_warps = _head_tile(
-        B * M, block_d, block_k, q.element_size(), _max_shared_mem(device_index)
+        B * M, block_d, block_k, q.element_size(), _max_shared_mem(q.device.index)
     )
     # The one-buffer tiles pay for their second loop while every program
     # has a CU to itself. Beyond that, a single selection loop is faster.

@@ -161,7 +161,8 @@ def test_the_draft_reads_window_and_block_in_place_bit_for_bit(batch, monkeypatc
     assert torch.equal(got, want)
 
 
-def test_wide_tile_lds_budget_covers_the_compiled_kernel(monkeypatch):
+@pytest.mark.parametrize("unaligned", [False, True])
+def test_wide_tile_lds_budget_covers_the_compiled_kernel(monkeypatch, unaligned):
     inputs = _attention_inputs(20, seed=20)
     kernel = two_buffers._sparse_attn_2buf_triton_kernel
     run = kernel.run
@@ -170,6 +171,15 @@ def test_wide_tile_lds_budget_covers_the_compiled_kernel(monkeypatch):
     def compile_only(*args, **kwargs):
         # Query metadata even on 64 KiB devices: warmup compiles the wide tile
         # without launching a workgroup that would exceed that device's LDS.
+        if unaligned:
+            # The pointer alignment participates in Triton's specialization.
+            # The compiler only needs the layout and dtype for this warmup.
+            args = tuple(
+                arg.new_empty(arg.numel() + 1)[1:].view_as(arg)
+                if isinstance(arg, torch.Tensor)
+                else arg
+                for arg in args
+            )
         kwargs["warmup"] = True
         compiled = run(*args, **kwargs)
         resources.append((kwargs["BLOCK_H"], compiled.metadata.shared))
