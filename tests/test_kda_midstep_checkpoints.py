@@ -269,6 +269,7 @@ def test_checkpoint_metadata_transfers_only_small_descriptors(
     builder = SimpleNamespace(
         device="cpu",
         _midstep_targets=lambda batch, grid: [(0, 2, tokens - 512, 0, 0)],
+        ring_planner=None,
     )
     batch = SimpleNamespace(state_save_all=[[True]], num_scheduled_tokens=[tokens])
     transfers, make_tensor = [], torch.tensor
@@ -573,6 +574,7 @@ def test_a_head_ends_on_the_state_a_forward_ending_there_would(k3_modules):
     builder = SimpleNamespace(
         device=dev,
         _midstep_targets=lambda batch, grid: [(1, 7, at, 0, 3), (1, 8, 1100, 1, 3)],
+        ring_planner=None,
     )
     batch = SimpleNamespace(state_save_all=[[True]], num_scheduled_tokens=lens)
     ckpt = k3_modules.builder._KimiMLAGDNCommon._checkpoint_targets(builder, batch)

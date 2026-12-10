@@ -135,8 +135,8 @@ def sparse_attn_indexer(
     # than there are prefill rows; giving the allocation that slack is what
     # lets the gather write straight into this tensor instead of through a
     # staging buffer. Those trailing rows are never read: the owned-slot filter
-    # sizes its grid from `dsa_kv_indptr` (`num_tokens = shape[0] - 1` in
-    # `triton_filter_and_convert_dcp_index_prefill`), not from this tensor.
+    # (`triton_filter_and_convert_dcp_index_prefill`) sizes its grid from
+    # `num_tokens`, `sparse_kv_indptr`'s rows, not from this tensor.
     _dcp_gather_slack = max(get_dcp_world_size() - 1, 0)
     topk_indices = torch.empty(
         hidden_states.shape[0] + _dcp_gather_slack,
@@ -429,7 +429,7 @@ def sparse_attn_indexer(
             # slice would copy what the in-place gather avoided moving, and its
             # grid follows `sparse_kv_indptr`, so the gather's tail is never read.
             triton_filter_and_convert_dcp_index_prefill(
-                attn_metadata.sparse_kv_indptr,
+                attn_metadata.sparse_kv_indptr.shape[0] - 1,
                 attn_metadata.batch_id_per_q_token,
                 topk_indices,
                 attn_metadata.block_tables,
@@ -496,7 +496,7 @@ def _dcp_prefill_exchange(
     with torch.cuda.stream(exchange):
         _gather_split(topk_indices, rows.split)
         triton_filter_and_convert_dcp_index_prefill(
-            metadata.sparse_kv_indptr,
+            metadata.sparse_kv_indptr.shape[0] - 1,
             metadata.batch_id_per_q_token,
             topk_indices,
             metadata.block_tables,
