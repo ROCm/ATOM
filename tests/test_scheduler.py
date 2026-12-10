@@ -2688,6 +2688,18 @@ class TestLongPrefillTokenThreshold:
         sched._decide_long_prefill_lift()
         assert not sched._lpt_lifted
 
+        # With a connector, Phase 2 may skip that waiter at its admission gate
+        # and admit the one behind it: the refusal is inconclusive, so the
+        # clamp stays (the gate itself is not queried).
+        refused.add(b.id)
+        sched.add(seq_factory(list(range(600, 610))))
+        sched.kv_connector = SimpleNamespace(
+            admission_ready=lambda seq: pytest.fail("the gate was queried")
+        )
+        monkeypatch.setattr(sched, "_head_waits_on_tier_lookup", lambda seq: False)
+        sched._decide_long_prefill_lift()
+        assert not sched._lpt_lifted
+
     def test_lift_ignores_a_partial_held_for_its_checkpoint(
         self, seq_factory, monkeypatch
     ):

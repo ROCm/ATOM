@@ -1706,10 +1706,13 @@ class Scheduler:
     def _lift_competitors(self, limit: int) -> int:
         """Waiting requests, up to `limit` and the free running slots, Phase 2
         could admit this tick: none Phase 2 walks past for an in-flight tier
-        lookup (bounded by `_prefix_bypass_limit`, where Phase 2 stops), and
-        none from the first that cannot allocate its blocks on (Phase 2 stops
-        there; a tier resume owns its blocks). Side-effect free; a request held
-        at the P/D admission gate still counts, which only keeps the clamp."""
+        lookup (bounded by `_prefix_bypass_limit`, where Phase 2 stops), and,
+        without a KV connector, none from the first that cannot allocate its
+        blocks on (Phase 2 stops there; a tier resume owns its blocks). With a
+        connector, Phase 2 first skips a request its admission gate holds back,
+        so a refusal proves nothing about the requests behind it: it counts as
+        a competitor. Side-effect free: the gate is never queried, and a request
+        it holds back still counts, which only keeps the clamp."""
         limit = min(limit, self.max_num_seqs - len(self.running))
         if limit <= 0:
             return 0
@@ -1725,7 +1728,9 @@ class Scheduler:
                 self._tier_waiter_resume(seq) is None
                 and self.block_manager.can_allocate_memoized(seq) < 0
             ):
-                break
+                if self.kv_connector is None:
+                    break
+                return limit  # inconclusive behind an admission gate
             found += 1
             if found >= limit:
                 break
