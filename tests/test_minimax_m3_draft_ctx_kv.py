@@ -111,6 +111,9 @@ def _model(projs, writes):
         attn = dspark.M3DSparkAttention.__new__(dspark.M3DSparkAttention)
         nn.Module.__init__(attn)
         attn.qkv_proj, attn.q_size, attn.kv_size = proj, NQ * HEAD, KV
+        # the per-layer write projects the whole qkv and drops q
+        # (ATOM_DSPARK_CTX_KV_ONLY off), as the test's unfused reference reads
+        attn.context_kv_only = False
         attn.kv = SimpleNamespace(bound=True)
         attn._bound_cache = lambda: "cache"
         attn._norm_rope_write = (
