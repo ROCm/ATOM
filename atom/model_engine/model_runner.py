@@ -66,7 +66,10 @@ from atom.model_engine.dynamic_chunking_worker import DynamicChunkingWorker
 from atom.model_engine.kv_block import STATE_SLOT_CLASS
 from atom.model_engine.kv_cache_binding import kv_cache_bindings
 from atom.model_engine.mixed_budget import max_schedulable_decode_bs
-from atom.model_engine.mixed_profile import profile_mixed_memory
+from atom.model_engine.mixed_profile import (
+    profile_mixed_memory,
+    warmup_mixed_cache,
+)
 from atom.model_engine.model_setup import (
     build_model,
     construct_drafter,
@@ -174,7 +177,12 @@ from atom.utils.forward_context import (
 )
 from atom.utils.gc_utils import freeze_gc_heap
 from atom.utils.h2d import PublicationOwner, PublicationRegistry, h2d_producer
-from atom.utils.region_graph import ReqGraph, TokenGraph
+from atom.utils.region_graph import (
+    ReqGraph,
+    TokenGraph,
+    release_eager_cache,
+    retain_eager_cache,
+)
 from atom.utils.selector import attn_family, get_attn_backend, has_mla_indexer
 from atom.utils.sp_wrapper import SPModelWrapper
 from atom.utils.tbo import (
@@ -284,7 +292,7 @@ class tokenIDProcessor:
         # The scheduler never speculates for a P/D producer, though the runner
         # keeps its drafter loaded: every decode it runs is q=1.
         self.is_pd_producer = _kv_config_has_producer(kv_cfg)
-        self.is_deferred_out = defers_output(runner.config)
+        self.is_deferred_out = defers_output(runner.config, runner.attn_family)
 
         self.runner = runner
         device = runner.device
@@ -1193,7 +1201,12 @@ class ModelRunner:
             self.attn_metadata_builder.build_mixed_prefill_banks()
         self.forward_done_event = torch.cuda.Event()
         initialize_eplb_runtime(self)
+        # Weights as loaded and processed, before warmup or cudagraph capture
+        # run any kernel: the reference every later point is compared with.
+        # Written by every rank itself, so pipeline stages are covered too.
+        self._diag_point("post_load")
         self._maybe_warmup()
+        self._diag_point("post_warmup")
 
         # Restore the implicit CPU default. An explicit "cpu" leaves a
         # DeviceContext intercepting every torch call during serving, including
@@ -1397,6 +1410,49 @@ class ModelRunner:
 
     def release_multimodal_requests(self, request_ids):
         self.vision_embeddings.release(request_ids)
+
+    def state_checksum(self, tag: str, write: bool = True) -> dict:
+        """Checksum this rank's model and drafter state into ATOM_DIAG_DIR
+        (POST /debug/state_checksum, and the startup points); runs between
+        steps, reads only. The first call is the reference later ones are
+        compared with (`StateWatch`)."""
+        from atom.utils.debug_helper.state_checksum import StateWatch
+
+        if not envs.ATOM_DIAG_DIR:
+            raise RuntimeError("ATOM_DIAG_DIR is not set")
+        watch = getattr(self, "_state_watch", None)
+        if watch is None:
+            # Pipeline stages repeat the same TP ranks: name the stage too, as
+            # the profiler dir does, or stage 1 overwrites stage 0's file.
+            name = self.rank_name
+            if self.config.pipeline_parallel_size > 1:
+                pp_rank = self.config.parallel_config.pipeline_parallel_rank
+                name = f"pp{pp_rank}_{name}"
+            watch = self._state_watch = StateWatch(
+                getattr(self, "model", None),
+                getattr(self, "drafter", None),
+                name,
+                envs.ATOM_DIAG_DIR,
+            )
+        summary = watch.snapshot(tag, write)
+        if write or summary["changed"]:
+            log = logger.warning if summary["changed"] else logger.info
+            log(f"[{watch.rank_name}] state checksum: {summary}")
+        return summary
+
+    def _diag_point(self, tag: str, write: bool = True) -> None:
+        """A startup checkpoint of `state_checksum`, when ATOM_DIAG_DIR is
+        set; never blocks startup."""
+        if not envs.ATOM_DIAG_DIR:
+            return
+        try:
+            self.state_checksum(tag, write)
+        except (OSError, RuntimeError) as e:
+            logger.warning(f"[{self.rank_name}] {tag} checksum failed: {e}")
+        # Before priming, return diagnostic temporaries to the allocator.
+        # After priming, flushing would also discard the serving eager cache
+        # and subtract it from the measured graph-pool growth.
+        release_eager_cache()
 
     def release_requests(self, constraint_ids, multimodal_ids, attention_ids):
         """Free what finished requests held on this worker, in the one call of
@@ -1622,10 +1678,11 @@ class ModelRunner:
         )
 
     def prefill_token_graphs(self) -> bool:
-        """Whether a prefill step replays token graphs -- a bucket some prefill
-        record pass captured -- which is what makes a DP rank with no prefill of
-        its own give its decode up for an idle step in its peers' prefill
-        (`Scheduler.prefill_token_graphs`)."""
+        """Whether the runner recorded any prefill token buckets.
+
+        With separate prefill/decode scheduling, the group prefill delayer
+        can make a decode-only rank yield to a peer using one of these buckets.
+        """
         return bool(TokenGraph.captured_sizes("prefill"))
 
     def warmup_max_tokens(self) -> int:
@@ -2670,7 +2727,7 @@ class ModelRunner:
             return
         # Main's dispatch otherwise; the RPC resolves the method by name.
         self.process_kvconnector_output = self._process_kvconnector_output_relocating
-        if is_deferred_pd_producer(config):
+        if is_deferred_pd_producer(config, getattr(self, "attn_family", None)):
             self._final_chunk_ready = {}
             self._final_chunk_released = []
 
@@ -5132,6 +5189,9 @@ class ModelRunner:
         # replays it (`ForwardMode.decide`). Token graphs have no such
         # recording: under TR_HYBRID a split decode runs eagerly.
         self.req_graph = ReqGraph()
+        # Sleep/wake can leave the previous ladder behind. This empty store
+        # cannot replay it; publish the new ladder only after recording.
+        self.capture_sizes_np = np.asarray([0], dtype=np.int32)
         self.tbo_decode_graphs = self.config.enable_tbo_decode and not tr_hybrid
         if self.config.enable_tbo_decode and tr_hybrid and self.rank == 0:
             logger.warning(
@@ -5152,6 +5212,10 @@ class ModelRunner:
                 gc.enable()
                 gc.collect()
 
+        # Serving KV is already allocated. Prime before capture so request
+        # graphs can retain the eager cache without a second warmup afterward.
+        # Measure graph growth from this baseline, excluding the primed cache.
+        cache_primed = self.warmup_kv_cache()
         _rsv_before_capture = torch.cuda.memory_reserved()
         _alloc_before_capture = torch.cuda.memory_allocated()
 
@@ -5215,156 +5279,171 @@ class ModelRunner:
             # made by the drafter and ragged bucket builder.
             return self._build_capture(stage_and_build, *args, **kwargs)
 
-        with pause_gc(), graph_capture(), self.capture_profiler as prof:
-            for max_q_len in q_buckets:
-                capture_range = (
-                    tqdm.tqdm(self.capture_sizes)
-                    if self.rank == 0
-                    else self.capture_sizes
-                )
-                for bs in capture_range:
-                    if self.rank == 0:
-                        capture_range.set_description(f"Capturing {bs=}, {max_q_len=}")
+        with retain_eager_cache(cache_primed):
+            with (
+                pause_gc(),
+                graph_capture(),
+                self.capture_profiler as prof,
+            ):
+                for max_q_len in q_buckets:
+                    capture_range = (
+                        tqdm.tqdm(self.capture_sizes)
+                        if self.rank == 0
+                        else self.capture_sizes
+                    )
+                    for bs in capture_range:
+                        if self.rank == 0:
+                            capture_range.set_description(
+                                f"Capturing {bs=}, {max_q_len=}"
+                            )
 
-                    # The bucket's rows, which every DP rank records alike.
-                    running_tokens = bs * max_q_len
-                    if tr_hybrid and (
-                        running_tokens in TokenGraph.captured_sizes("decode")
-                        or self._skip_token_bucket(sp_local_len(running_tokens))
-                    ):
-                        continue
-                    # Names the capture trace this iteration will export. Set
-                    # after the skip above so a skipped bs never claims a file;
-                    # its handful of Python statements just fold into the next
-                    # iteration's window.
-                    self._capture_trace_tag = f"bs_{bs}_q_{max_q_len}"
-                    # A bucket that splits is recorded split at the bucket
-                    # (`ForwardMode.decode_ubatch_slices`).
-                    ubatch_slices = self._bucket_ubatches(bs, max_q_len)
-                    capture_kwargs = {
-                        "bs": bs,
-                        "decode_ubatch_slices": ubatch_slices,
-                    }
-                    if supports_dynamic_q_len:
-                        capture_kwargs["max_q_len"] = max_q_len
-                    attn_metadata, context = build_capture(**capture_kwargs)
-                    if self.use_mrope:
-                        mrope_positions = self._mrope_positions_view(running_tokens)
-                        mrope_positions.copy_(
-                            positions[:running_tokens].unsqueeze(0).expand(3, -1)
+                        # The bucket's rows, which every DP rank records alike.
+                        running_tokens = bs * max_q_len
+                        if tr_hybrid and (
+                            running_tokens in TokenGraph.captured_sizes("decode")
+                            or self._skip_token_bucket(sp_local_len(running_tokens))
+                        ):
+                            continue
+                        # Names the capture trace this iteration will export. Set
+                        # after the skip above so a skipped bs never claims a file;
+                        # its handful of Python statements just fold into the next
+                        # iteration's window.
+                        self._capture_trace_tag = f"bs_{bs}_q_{max_q_len}"
+                        # A bucket that splits is recorded split at the bucket
+                        # (`ForwardMode.decode_ubatch_slices`).
+                        ubatch_slices = self._bucket_ubatches(bs, max_q_len)
+                        capture_kwargs = {
+                            "bs": bs,
+                            "decode_ubatch_slices": ubatch_slices,
+                        }
+                        if supports_dynamic_q_len:
+                            capture_kwargs["max_q_len"] = max_q_len
+                        attn_metadata, context = build_capture(**capture_kwargs)
+                        if self.use_mrope:
+                            mrope_positions = self._mrope_positions_view(running_tokens)
+                            mrope_positions.copy_(
+                                positions[:running_tokens].unsqueeze(0).expand(3, -1)
+                            )
+                            context.positions = mrope_positions
+                        self.running_tokens_per_dp_rank.fill(running_tokens)
+                        set_forward_context(
+                            attn_metadata=attn_metadata,
+                            atom_config=self.config,
+                            context=context,
+                            running_tokens_per_dp_rank=self.running_tokens_per_dp_rank,
+                            ubatch_slices=ubatch_slices,
+                            in_hipgraph=True,
                         )
-                        context.positions = mrope_positions
-                    self.running_tokens_per_dp_rank.fill(running_tokens)
-                    set_forward_context(
-                        attn_metadata=attn_metadata,
-                        atom_config=self.config,
-                        context=context,
-                        running_tokens_per_dp_rank=self.running_tokens_per_dp_rank,
-                        ubatch_slices=ubatch_slices,
-                        in_hipgraph=True,
-                    )
 
-                    # Warmup
-                    model_positions = (
-                        self._mrope_positions_view(running_tokens)
-                        if self.use_mrope
-                        else positions[:running_tokens]
-                    )
-                    model_output = self.model(
-                        input_ids[:running_tokens], model_positions
-                    )
-                    outputs[:running_tokens] = model_output
-                    if self.verify_head is not None:
-                        # the head a step runs after this forward, warmed
-                        # with it: its kernels compile here, not mid-serving
-                        self.verify_head.sample_token_ids(outputs[:running_tokens])
+                        # Warmup
+                        model_positions = (
+                            self._mrope_positions_view(running_tokens)
+                            if self.use_mrope
+                            else positions[:running_tokens]
+                        )
+                        model_output = self.model(
+                            input_ids[:running_tokens], model_positions
+                        )
+                        outputs[:running_tokens] = model_output
+                        if self.verify_head is not None:
+                            # the head a step runs after this forward, warmed
+                            # with it: its kernels compile here, not mid-serving
+                            self.verify_head.sample_token_ids(outputs[:running_tokens])
 
-                    if tr_hybrid:
-                        # TR_HYBRID: no manual whole-forward graph. The model's
-                        # token graph records this bucket, which any step of
-                        # its rows replays, whatever its requests.
-                        fc = get_forward_context()
-                        fc.tr_graph = "record"
-                        self.model(input_ids[:running_tokens], model_positions)
-                        fc.tr_graph = None
+                        if tr_hybrid:
+                            # TR_HYBRID: no manual whole-forward graph. The model's
+                            # token graph records this bucket, which any step of
+                            # its rows replays, whatever its requests.
+                            fc = get_forward_context()
+                            fc.tr_graph = "record"
+                            self.model(input_ids[:running_tokens], model_positions)
+                            fc.tr_graph = None
+                            if prof is not None:
+                                # Drain before closing the window so this bs's
+                                # kernels land in this bs's file. Profiling-only —
+                                # the unprofiled TR_HYBRID path stays sync-free.
+                                torch.cuda.synchronize()
+                                prof.step()
+                                self._capture_trace_tag = None
+                            continue
+
+                        # Capture
+                        with (
+                            record_function(f"capture_graph_bs_{bs}")
+                            if self.mark_trace
+                            else nullcontext()
+                        ):
+                            # The drafter's aux capture hook runs inside the
+                            # forward and writes its own buffers (in-graph).
+                            def full_forward(n=running_tokens, pos=model_positions):
+                                outputs[:n] = self.model(input_ids[:n], pos)
+
+                            self.h2d_owner.check_sealed()
+                            self.req_graph.record(
+                                full_forward, key=request_bucket(bs, max_q_len)
+                            )
+                        torch.cuda.synchronize()
+                        # After the sync: the warmup forward's kernels must have
+                        # completed before the window closes, or they spill into the
+                        # next bs's file.
                         if prof is not None:
-                            # Drain before closing the window so this bs's
-                            # kernels land in this bs's file. Profiling-only —
-                            # the unprofiled TR_HYBRID path stays sync-free.
-                            torch.cuda.synchronize()
                             prof.step()
                             self._capture_trace_tag = None
-                        continue
-
-                    # Capture
-                    with (
-                        record_function(f"capture_graph_bs_{bs}")
-                        if self.mark_trace
-                        else nullcontext()
-                    ):
-                        # The drafter's aux capture hook runs inside the
-                        # forward and writes its own buffers (in-graph).
-                        def full_forward(n=running_tokens, pos=model_positions):
-                            outputs[:n] = self.model(input_ids[:n], pos)
-
-                        self.h2d_owner.check_sealed()
-                        self.req_graph.record(
-                            full_forward, key=request_bucket(bs, max_q_len)
+                        # Which capture wrote into the weights, if one did.
+                        self._diag_point(
+                            f"capture_bs{bs}_q{max_q_len}",
+                            write=False,
                         )
-                    torch.cuda.synchronize()
-                    # After the sync: the warmup forward's kernels must have
-                    # completed before the window closes, or they spill into the
-                    # next bs's file.
-                    if prof is not None:
+                # Inside the `with`: graph_capture() arms the custom all-reduce for
+                # capture and pause_gc() keeps the collector from aborting one. The
+                # drafter gets the capture builder already bound to this backend's
+                # signature -- which of them takes a `max_q_len` is the runner's to
+                # know, and it is the same probe the loop above ran.
+                if hasattr(self, "drafter") and not self.drafter.context_kv_only:
+
+                    def end_draft_trace(tag):
+                        torch.cuda.synchronize()
+                        self._capture_trace_tag = tag
                         prof.step()
                         self._capture_trace_tag = None
-            # Inside the `with`: graph_capture() arms the custom all-reduce for
-            # capture and pause_gc() keeps the collector from aborting one. The
-            # drafter gets the capture builder already bound to this backend's
-            # signature -- which of them takes a `max_q_len` is the runner's to
-            # know, and it is the same probe the loop above ran.
-            if hasattr(self, "drafter") and not self.drafter.context_kv_only:
 
-                def end_draft_trace(tag):
-                    torch.cuda.synchronize()
-                    self._capture_trace_tag = tag
-                    prof.step()
-                    self._capture_trace_tag = None
+                    self.drafter.warmup_draft_graphs(
+                        (
+                            partial(build_capture, max_q_len=full_q_len)
+                            if supports_dynamic_q_len
+                            else build_capture
+                        ),
+                        end_draft_trace if prof is not None else None,
+                    )
+                    self._diag_point("capture_draft", write=False)
+                self._record_prefill_graphs()
+                self._diag_point("capture_prefill", write=False)
+            self.capture_sizes.sort()
+            self.capture_sizes_np = np.asarray(self.capture_sizes, dtype=np.int32)
 
-                self.drafter.warmup_draft_graphs(
-                    (
-                        partial(build_capture, max_q_len=full_q_len)
-                        if supports_dynamic_q_len
-                        else build_capture
-                    ),
-                    end_draft_trace if prof is not None else None,
+            if tr_hybrid and self.rank == 0:
+                logger.info(
+                    "TR_HYBRID recorded token graphs for %d buckets: %s",
+                    len(TokenGraph.captured_sizes()),
+                    TokenGraph.captured_sizes(),
                 )
-            self._record_prefill_graphs()
-        self.capture_sizes.sort()
-        self.capture_sizes_np = np.asarray(self.capture_sizes, dtype=np.int32)
 
-        if tr_hybrid and self.rank == 0:
-            logger.info(
-                "TR_HYBRID recorded token graphs for %d buckets: %s",
-                len(TokenGraph.captured_sizes()),
-                TokenGraph.captured_sizes(),
+            # DSpark Phase 2: calibrate the SPS(B) throughput profile from the just-
+            # captured target graphs (each is a B = bs*max_q_len token forward, i.e.
+            # exactly one verification step at batch B). Cheap, GPU-only, one-shot.
+            self._maybe_calibrate_dspark_sps(
+                full_q_len,
+                (
+                    partial(build_capture, max_q_len=full_q_len)
+                    if supports_dynamic_q_len
+                    else build_capture
+                ),
             )
 
-        # DSpark Phase 2: calibrate the SPS(B) throughput profile from the just-
-        # captured target graphs (each is a B = bs*max_q_len token forward, i.e.
-        # exactly one verification step at batch B). Cheap, GPU-only, one-shot.
-        self._maybe_calibrate_dspark_sps(
-            full_q_len,
-            (
-                partial(build_capture, max_q_len=full_q_len)
-                if supports_dynamic_q_len
-                else build_capture
-            ),
-        )
-
-        # The captures and the calibration ran the model for real; take back
-        # what they wrote into the cache before the first request is admitted.
-        self.attn_metadata_builder.reset_cache_after_capture()
+            # The captures and the calibration ran the model for real; take back
+            # what they wrote into the cache before the first request is admitted.
+            self.attn_metadata_builder.reset_cache_after_capture()
+            self._diag_point("post_capture")
 
         if self.config.dcp_config.comm_backend == "mailbox":
             from atom.model_ops.dcp_ops import check_dcp_mailbox_launches
@@ -5412,6 +5491,14 @@ class ModelRunner:
 
         return time.time() - start_time, self.capture_sizes, _pool_bytes
 
+    def warmup_kv_cache(self) -> bool:
+        """Prime allocator cache after KV binding; False is a completed no-op.
+
+        Rollout recapture repeats this pass: sleep may release both serving KV
+        and its free allocator cache, so the earlier priming cannot be reused.
+        """
+        return warmup_mixed_cache(self)
+
     def _record_prefill_graphs(self) -> None:
         """Record what a prefill replays: the model's token graphs, then the
         layers it runs per request bucket. A disaggregated decode instance
@@ -5424,7 +5511,7 @@ class ModelRunner:
         reset_forward_context()
         # The recording forwards' eager halves cached activations outside the
         # graphs' pool; nothing holds them now.
-        torch.cuda.empty_cache()
+        release_eager_cache()
 
     def _record_tr_graphs(self) -> None:
         """Record the model's token graphs (`atom/utils/region_graph.py`) at
