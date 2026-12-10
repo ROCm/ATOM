@@ -14,6 +14,9 @@ unfused one, at most 3% of the codes differing (measured 0.9-2.8% over 1-256
 rows), and the pair's mean error against the norm within 1% of the unfused
 pair's."""
 
+from types import SimpleNamespace
+from unittest.mock import Mock
+
 import pytest
 import torch
 
@@ -32,7 +35,11 @@ if get_gfx_runtime() != "gfx942":
 
 H, HC = 5120, 4
 OPTIONS = {
-    "rms_eps": 1e-20, "hc_eps": 1e-6, "sinkhorn_iters": 20, "post_mult": 2.0, "norm_eps": 1e-20
+    "rms_eps": 1e-20,
+    "hc_eps": 1e-6,
+    "sinkhorn_iters": 20,
+    "post_mult": 2.0,
+    "norm_eps": 1e-20,
 }
 
 
@@ -41,20 +48,14 @@ def _inputs(tokens, seed):
     residual = (torch.randn(1, tokens, HC, H, device="cuda", generator=g) * 1.5).to(
         torch.bfloat16
     )
-    sublayer = torch.randn(1, tokens, H, device="cuda", generator=g).to(
-        torch.bfloat16
-    )
+    sublayer = torch.randn(1, tokens, H, device="cuda", generator=g).to(torch.bfloat16)
     fn = torch.randn(HC * (HC + 2), HC * H, device="cuda", generator=g) * 0.01
     scale = torch.tensor([0.7, 1.3, 0.9], device="cuda")
     base = torch.randn(HC * (HC + 2), device="cuda", generator=g) * 0.5
     post = torch.rand(1, tokens, HC, device="cuda", generator=g) * 2
-    comb = torch.softmax(
-        torch.randn(1, tokens, HC, HC, device="cuda", generator=g), -1
-    )
+    comb = torch.softmax(torch.randn(1, tokens, HC, HC, device="cuda", generator=g), -1)
     pre = torch.sigmoid(torch.randn(1, tokens, HC, device="cuda", generator=g)) + 1e-6
-    weight = (1 + 0.2 * torch.randn(H, device="cuda", generator=g)).to(
-        torch.bfloat16
-    )
+    weight = (1 + 0.2 * torch.randn(H, device="cuda", generator=g)).to(torch.bfloat16)
     return residual, pre, fn, scale, base, weight, sublayer, post, comb
 
 
@@ -66,9 +67,7 @@ def test_token_quant_seam_matches_norm_then_quant(tokens):
         tokens, tokens
     )
     common = {"sublayer_output": sublayer, "post_mix": post, "combination": comb}
-    ref = seam.pre_delayed(
-        residual, pre, fn, scale, base, weight, **OPTIONS, **common
-    )
+    ref = seam.pre_delayed(residual, pre, fn, scale, base, weight, **OPTIONS, **common)
     out = seam.pre_delayed(
         residual, pre, fn, scale, base, weight, **OPTIONS, token_quant=True, **common
     )
@@ -116,3 +115,43 @@ def test_token_quant_falls_back_without_post():
 def test_token_quant_off_by_env(monkeypatch):
     monkeypatch.setenv("ATOM_DSV41_SEAM_TOKEN_QUANT", "0")
     assert not seam.token_quant_supported(HC, H)
+
+
+def test_token_quant_compiled_seam_feeds_attention():
+    from atom.models.deepseek_v41.model import Block
+
+    if not seam.token_quant_supported(HC, H):
+        pytest.skip("installed aiter lacks per-token FP8 output")
+    inputs = _inputs(6, 13)
+
+    def run(residual, pre, fn, scale, base, weight, sublayer, post, comb):
+        return seam.pre_delayed(
+            residual,
+            pre,
+            fn,
+            scale,
+            base,
+            weight,
+            **OPTIONS,
+            token_quant=True,
+            sublayer_output=sublayer,
+            post_mix=post,
+            combination=comb,
+        )[1]
+
+    eager = run(*inputs)
+    normed = torch.compile(run, fullgraph=True, backend="aot_eager")(*inputs)
+    none, quant, scale = normed
+    assert none is None and quant.dtype == dtypes.fp8 and scale.dtype == torch.float32
+    assert torch.equal(quant.view(torch.uint8), eager[1].view(torch.uint8))
+    assert torch.equal(scale, eager[2])
+    block = SimpleNamespace(attn=Mock())
+    cache, step, rope = object(), object(), object()
+    assert (
+        Block.attention_forward(block, normed, cache, step, rope)
+        is block.attn.return_value
+    )
+    hidden, used_scale, used_cache, used_step, used_rope = block.attn.call_args.args
+    assert hidden.shape == quant.shape and hidden.dtype == torch.bfloat16
+    assert used_scale is scale and block.attn.call_args.kwargs["hidden_fp8"] is quant
+    assert (used_cache, used_step, used_rope) == (cache, step, rope)

@@ -27,7 +27,14 @@ fused attention writes the inverse-rotated MXFP8 (1x32) input directly.
 On the unfused path, AITER's `inverse_rope_group_quant` performs that step
 against the BF16 RoPE table. Both feed the existing preshuffled grouped
 `wo_a` GEMM, including its fused output quantization when supported.
-Delayed mHC uses AITER stages.
+Delayed mHC uses AITER stages. For gfx942 post-mix with four residual
+streams and hidden size 5120, ATOM passes the FP32 mixing weight to
+`aiter.mega_mhc`. With the implementation in ROCm/aiter#9544, AITER
+finishes the gates and RMSNorm in one launch on 80-CU MI308X for 1–384
+rows and an 8-byte-aligned norm weight. Both BF16 and per-token FP8
+outputs use this path. AITER selects the implementation internally.
+
+[MI308X operator and serving measurements](https://github.com/ROCm/aiter/pull/9544)
 
 Native group32 FP8 linears need an AITER build with
 [ROCm/aiter#8086](https://github.com/ROCm/aiter/pull/8086); an older one fails

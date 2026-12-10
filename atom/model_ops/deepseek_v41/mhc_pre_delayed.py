@@ -10,10 +10,6 @@ and gfx1250. On gfx942, seams with a post pass the FP32 weight to mega_mhc,
 which runs AITER's ASM seam and RMSNorm wherever
 mhc_fused_post_pre_delayed_asm_supported holds (H=5120); seams without a post
 stay on Triton. ATOM_DSV41_MHC_BACKEND=triton forces Triton everywhere.
-Where the ASM seam runs, up to ATOM_SEAM_MAX_ROWS rows, ATOM's gfx942 seam
-(`mhc_seam_gfx942.seam_gates_norm`) runs its three launches as two, bit for
-bit: the ASM seam kernel, then one ATOM launch for the gates and the
-RMSNorm; ATOM_DSV41_MHC_ATOM_SEAM=0 keeps mega_mhc (`use_atom_seam`).
 
 The norm is the sublayer's own. Attention can request HIP's fused MXFP8
 output alongside BF16 for its other readers, and FFN for its shared expert.
@@ -37,14 +33,10 @@ from aiter.ops.triton.fusions.mhc_fused_post_pre_delayed_rmsnorm import (
     mhc_fused_post_pre_delayed_rmsnorm,
 )
 
-from atom.model_ops.deepseek_v41.mhc_seam_gfx942 import seam_gates_norm
 from atom.utils import envs
 
 # Archs with HIP Mega-MHC kernels.
 _HIP_ARCHS = ("gfx950", "gfx1250")
-# Rows up to which gfx942 seams run `seam_gates_norm` (measured faster from 1
-# to 384 rows, the verify widths up to c64; prefill chunks keep mega_mhc).
-ATOM_SEAM_MAX_ROWS = 384
 
 
 @cache
@@ -71,27 +63,17 @@ def use_asm_seam(hc_mult: int, hidden: int) -> bool:
     )
 
 
-@cache
-def use_atom_seam(hc_mult: int, hidden: int) -> bool:
-    """Whether gfx942's ASM seam (`use_asm_seam`) runs as ATOM's two-launch
-    seam (`seam_gates_norm`, bit for bit mega_mhc's three launches) for up to
-    ATOM_SEAM_MAX_ROWS rows, unless ATOM_DSV41_MHC_ATOM_SEAM=0."""
-    return bool(
-        envs.ATOM_DSV41_MHC_ATOM_SEAM
-        and use_asm_seam(hc_mult, hidden)
-        and hc_mult == 4
-        and hidden == 5120
-    )
-
-
 def token_quant_supported(hc_mult: int, hidden: int) -> bool:
     """Whether a seam with a post can leave per-token FP8 (`token_quant`): the
     gfx942 ASM seam, where aiter's mega_mhc takes out_dtype="fp8_per_token"."""
-    return (
-        envs.ATOM_DSV41_SEAM_TOKEN_QUANT
-        and "fp8_per_token" in _mega_mhc_out_dtypes()
-        and use_asm_seam(hc_mult, hidden)
-    )
+    return envs.ATOM_DSV41_SEAM_TOKEN_QUANT and _has_token_quant_seam(hc_mult, hidden)
+
+
+@torch.compiler.assume_constant_result
+def _has_token_quant_seam(hc_mult: int, hidden: int) -> bool:
+    # AITER queries the installed code objects and device at trace time.
+    # Neither depends on a tensor value in the compiled forward.
+    return "fp8_per_token" in _mega_mhc_out_dtypes() and use_asm_seam(hc_mult, hidden)
 
 
 def _mega_mhc_out_dtypes():
@@ -291,16 +273,7 @@ def v41_mhc_pre_delayed(
     # mega_mhc for a packed BF16 fn (HIP, gfx950/gfx1250), or for a raw FP32 fn
     # on gfx942 where it runs AITER's ASM seam and RMSNorm. fuse_quant implies
     # w_preshuffle_bf16, so the ASM branch always resolves to BF16.
-    if (
-        with_post
-        and not w_preshuffle_bf16
-        and 0 < rows <= ATOM_SEAM_MAX_ROWS
-        and use_atom_seam(hc_mult, hidden)
-    ):
-        # gfx942: ATOM's two-launch seam, bit for bit mega_mhc's three.
-        kernel = seam_gates_norm
-        options["out_dtype"] = "fp8_per_token" if token_quant else "bf16"
-    elif w_preshuffle_bf16 or (with_post and use_asm_seam(hc_mult, hidden)):
+    if w_preshuffle_bf16 or (with_post and use_asm_seam(hc_mult, hidden)):
         kernel = mega_mhc
         options["out_dtype"] = (
             "mxfp8" if fuse_quant else "fp8_per_token" if token_quant else "bf16"
