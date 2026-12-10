@@ -578,9 +578,7 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # compressor or indexer) leaves the seam as per-token FP8 for the
     # per-channel FP8 wqkv_a (aiter rmsnorm_quant), one launch fewer a layer;
     # 0 keeps the BF16 RMSNorm and the GEMM's own quantize.
-    "ATOM_DSV41_SEAM_TOKEN_QUANT": lambda: os.getenv(
-        "ATOM_DSV41_SEAM_TOKEN_QUANT", "1"
-    )
+    "ATOM_DSV41_SEAM_TOKEN_QUANT": lambda: os.getenv("ATOM_DSV41_SEAM_TOKEN_QUANT", "1")
     == "1",
     # --- Kernel Fusion Toggles ---
     # fused_compress_attn: switch between Triton (default historical) and a

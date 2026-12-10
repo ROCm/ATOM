@@ -66,11 +66,14 @@ def use_asm_seam(hc_mult: int, hidden: int) -> bool:
 def token_quant_supported(hc_mult: int, hidden: int) -> bool:
     """Whether a seam with a post can leave per-token FP8 (`token_quant`): the
     gfx942 ASM seam, where aiter's mega_mhc takes out_dtype="fp8_per_token"."""
-    return (
-        envs.ATOM_DSV41_SEAM_TOKEN_QUANT
-        and "fp8_per_token" in _mega_mhc_out_dtypes()
-        and use_asm_seam(hc_mult, hidden)
-    )
+    return envs.ATOM_DSV41_SEAM_TOKEN_QUANT and _has_token_quant_seam(hc_mult, hidden)
+
+
+@torch.compiler.assume_constant_result
+def _has_token_quant_seam(hc_mult: int, hidden: int) -> bool:
+    # AITER queries the installed code objects and device at trace time.
+    # Neither depends on a tensor value in the compiled forward.
+    return "fp8_per_token" in _mega_mhc_out_dtypes() and use_asm_seam(hc_mult, hidden)
 
 
 def _mega_mhc_out_dtypes():
