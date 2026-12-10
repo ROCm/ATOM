@@ -145,6 +145,7 @@ from atom.model_ops.verify_head import (
     argmax_lm_head,
     dp_greedy_verify,
     dp_sharded_lm_head,
+    greedy_row_ids,
 )
 from atom.model_ops.verify_ids import IdVerifiers
 from atom.models.registry import mono_decode_installers
@@ -4101,7 +4102,20 @@ class ModelRunner:
             row_ids = picks.dp_greedy_row_ids(hidden_states)
             if row_ids is not None:
                 return LmHeadOutput(None, None, row_ids)
-        return LmHeadOutput(None, self.compute_logits(hidden_states))
+        logits = self.compute_logits(hidden_states)
+        if (
+            envs.ATOM_GREEDY_VERIFY_ROW_IDS
+            and logits is not None
+            and logits.dim() == 2  # not argmax mode's fp32 ids
+            and dp_greedy_verify(
+                batch, get_forward_context().spec_decode_metadata, all_greedy
+            )
+        ):
+            # Every row's greedy id in one launch pair, verified on through the
+            # target / bonus indices: the ids the rejection sampler and the
+            # greedy bonus sampler take off the gathered rows, no gathers.
+            return LmHeadOutput(None, None, greedy_row_ids(logits))
+        return LmHeadOutput(None, logits)
 
     @_profile_runner_stage
     def postprocess(

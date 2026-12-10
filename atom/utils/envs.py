@@ -1702,6 +1702,19 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "ATOM_DP_LM_HEAD_PICKS": lambda: (
         os.getenv("ATOM_DP_LM_HEAD_PICKS", "0").lower() in ("1", "true")
     ),
+    # An all-greedy verify (`dp_greedy_verify`: no logprobs, structured output,
+    # required channel, relaxed acceptance or context parallelism) that reaches
+    # the logits path (no verify head, the DP picks off or not this head) takes
+    # every row's greedy id in one `topk_select(logits, 1, tie="low")` over the
+    # LM head's rows and verifies on them (`RejectionSampler.forward_row_ids`),
+    # instead of gathering the target rows and the bonus rows out of the logits
+    # (two index_selects of [rows, V]) and taking each one's argmax: the
+    # rejection sampler and the greedy bonus sampler both pick a row by that
+    # call, so the ids are the same. Local to the rank: no collective changes.
+    # 0 (default) keeps the gathers.
+    "ATOM_GREEDY_VERIFY_ROW_IDS": lambda: (
+        os.getenv("ATOM_GREEDY_VERIFY_ROW_IDS", "0").lower() in ("1", "true")
+    ),
     # Pure-DP draft greedy argmax: shard the draft lm_head vocab across the DP
     # group so each rank reads [H, V/dp] instead of the full [H, V], exchanging
     # only the packed [N, 2]. Active only for a unified (rectangular) pure-DP

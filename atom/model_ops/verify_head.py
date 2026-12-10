@@ -60,6 +60,20 @@ def dp_greedy_verify(batch, spec, all_greedy: bool) -> bool:
     )
 
 
+def greedy_row_ids(logits: torch.Tensor) -> torch.Tensor:
+    """Every logits row's greedy id, int32 ``[rows]``: the pick the rejection
+    sampler takes of a target row and the greedy sampler of a bonus row
+    (``topk_select(row, 1, tie="low")``: the largest, the lowest id among
+    equal ones), once over every row of the LM head's output, for
+    `RejectionSampler.forward_row_ids` (``ATOM_GREEDY_VERIFY_ROW_IDS``)."""
+    from aiter import topk_select
+
+    ids = topk_select(logits, 1, tie="low")[1].view(-1)
+    if ids.dtype != torch.int32:
+        ids = ids.to(torch.int32)
+    return ids.contiguous()
+
+
 class VerifyHead:
     """A verify head. ``sample_token_ids(hidden)``: a verify step's (output
     ids [requests, rq], spec status [3, requests]) as the rejection sampler
