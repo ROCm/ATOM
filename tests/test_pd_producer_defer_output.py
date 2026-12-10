@@ -1366,3 +1366,27 @@ def test_held_status_does_not_leak_into_running(seq_factory):
     sched = _sched()
     seq = _prefill(sched, seq_factory)
     assert seq.status == SequenceStatus.RUNNING
+
+
+def test_held_requests_are_no_running_decode(seq_factory):
+    """A held request (`_inflight_token_block`) is never decoded, so it does
+    not count as a running decode (`has_running_decode`: the load-wait hold
+    and the pre-schedule tier load read it)."""
+    sched = _sched()
+    seq = _prefill(sched, seq_factory)
+    assert seq in sched.running and seq.id in sched._inflight_token_block
+    assert not sched.has_running_decode()
+    sched.postprocess((), _out([(seq.id, (42,))]), batch=None)
+    assert not sched.has_running_decode()
+
+
+def test_a_decoding_request_beside_a_held_one_counts(seq_factory):
+    sched = _sched()
+    held = _prefill(sched, seq_factory)
+    assert not sched.has_running_decode()
+    # Its budget is not spent by the in-flight token: a decode candidate.
+    decoding = _prefill(sched, seq_factory, max_tokens=8)
+    assert held.id in sched._inflight_token_block
+    assert decoding.id not in sched._inflight_token_block
+    assert sched.has_running_decode()
+
