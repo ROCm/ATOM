@@ -205,6 +205,7 @@ def test_csa_split_table_is_gfx942_80cu_with_16_heads(monkeypatch):
         384: (2, 2),
         1024: (2, 2),
     }
+
     def tuned_splits(tokens, heads, avg_keys):
         row = paged_2src._gfx942_80cu_split_row(tokens, heads)
         return paged_2src._csa_num_splits(tokens, heads, avg_keys, row)
@@ -309,11 +310,10 @@ def test_csa_split_warps_on_gfx942_80cu_keep_the_four_warp_output(
     bit for bit the same, elsewhere it is within BF16 rounding."""
     from aiter.jit.utils.chip_info import get_gfx_runtime
 
-    from atom.model_ops.v4_kernels import paged_2src
-
     from atom.model_ops.attentions.deepseek_v41.packed_attention import (
         bf16_paged_attention,
     )
+    from atom.model_ops.v4_kernels import paged_2src
 
     monkeypatch.setattr(paged_2src, "get_gfx", lambda: "gfx942")
     monkeypatch.setattr(paged_2src.envs, "ATOM_FORCE_ATTN_TRITON", True)
