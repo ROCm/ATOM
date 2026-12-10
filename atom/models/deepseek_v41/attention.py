@@ -755,6 +755,36 @@ class Attention(nn.Module):
             cache.rotate_query(query, rope, queries.positions, query_fp8)
         return a8w4, query_fp8, kv, window_kv
 
+    def _compact_bf16_prefill(self, q, cache, step):
+        # Long single-request chunks reuse the same compressed pages in thousands
+        # of query rows. Limit the staging buffer to the measured MI308X range.
+        if not (
+            6144 <= q.shape[0] <= 8192
+            and q.shape[1:] == (16, 512)
+            and q.dtype == torch.bfloat16
+            and q.is_cuda
+            and self.spec.ratio == 2
+            and not step.decode
+            and not cache.window_fp8
+            and not cache.packed
+            and len(step.requests) == 1
+        ):
+            return False
+        span = step.requests[0]
+        if (
+            not 0 <= span.slot < cache.num_slots
+            or span.position <= 0
+            or span.end
+            > min(32768, step.block_tables.shape[1] * cache.geometry.block_size)
+        ):
+            return False
+        props = torch.cuda.get_device_properties(q.device)
+        return (
+            getattr(props, "gcnArchName", "").split(":")[0] == "gfx942"
+            and props.multi_processor_count == 80
+            and not torch.cuda.is_current_stream_capturing()
+        )
+
     @eager_region(live=_live_rows)
     def _attend(
         self,
@@ -789,13 +819,22 @@ class Attention(nn.Module):
             prepared = step.attention_inputs
         a8w4, query_fp8, kv, window_kv = prepared
         step.attention_inputs = None
-        prefix, prefix_indptr, second, second_indptr = (
-            cache.attention_indices(self.spec, step, a8w4=a8w4)
-            if queries is None
-            else queries.indices(cache, self.spec, a8w4=a8w4)
-        )
         flat_query = query.flatten(0, 1)
-        pool = cache.main_view(self.spec.kv_owner)
+        if (
+            queries is None
+            and not fused
+            and not a8w4
+            and self._compact_bf16_prefill(flat_query, cache, step)
+        ):
+            pool, indices = cache.compact_prefill_inputs(self.spec, step)
+        else:
+            pool = cache.main_view(self.spec.kv_owner)
+            indices = (
+                cache.attention_indices(self.spec, step, a8w4=a8w4)
+                if queries is None
+                else queries.indices(cache, self.spec, a8w4=a8w4)
+            )
+        prefix, prefix_indptr, second, second_indptr = indices
         if cache.packed and not a8w4:
             pool = (pool, cache.ring_view(self.spec.layer_id))
         kwargs = {"out": flat_query}

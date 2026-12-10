@@ -5,6 +5,8 @@ import torch
 import triton
 import triton.language as tl
 
+from atom.model_ops.v4_kernels.pool_index import window_constexprs, window_row
+
 from .packed_rows import _read_plane
 
 
@@ -19,6 +21,71 @@ def split_source(source, dim, fp4=False):
         raise ValueError("KV source allocation must contain complete data/scale rows")
     cut = rows * data_width
     return source[:cut].view(rows, data_width), source[cut:].view(rows, scale_width)
+
+
+@triton.jit
+def _stage_bf16_prefix(
+    pool,
+    table,
+    slots,
+    out,
+    main_rows,
+    main_offset,
+    ring_start,
+    num_pages,
+    PAGE_ROWS: tl.constexpr,
+    OWNER_ROWS: tl.constexpr,
+    D: tl.constexpr,
+    SLOT_ROWS: tl.constexpr,
+    RING_SLOTS: tl.constexpr,
+    RING_STRIDE: tl.constexpr,
+    RUN_ROWS: tl.constexpr,
+):
+    row = tl.program_id(0) * 8 + tl.arange(0, 8)
+    col = tl.arange(0, D)
+    is_main = row < main_rows
+    page = tl.load(table + row // OWNER_ROWS, mask=is_main, other=-1).to(tl.int64)
+    slot = tl.load(slots).to(tl.int64)
+    main = page * PAGE_ROWS + main_offset + row % OWNER_ROWS
+    window = window_row(
+        slot,
+        tl.maximum(row - main_rows, 0),
+        ring_start,
+        RING_SLOTS,
+        SLOT_ROWS,
+        RING_STRIDE,
+        RUN_ROWS,
+    )
+    source = tl.where(is_main, main, window)
+    in_range = row < main_rows + RING_SLOTS
+    valid = tl.where(is_main, (page >= 0) & (page < num_pages), slot >= 0)
+    value = tl.load(
+        pool + source[:, None] * D + col[None, :],
+        mask=(in_range & valid)[:, None],
+        other=0,
+    )
+    tl.store(out + row[:, None] * D + col[None, :], value, mask=in_range[:, None])
+
+
+def stage_bf16_prefix(pool, step, geometry, spec, num_pages, main_rows):
+    """Gather one owner's logical compressed rows followed by its layer's SWA ring."""
+    window = geometry.window(spec.layer_id, num_pages)
+    out = pool.new_empty((main_rows + window.ring_slots, geometry.head_dim))
+    _stage_bf16_prefix[(triton.cdiv(out.shape[0], 8),)](
+        pool,
+        step.block_tables,
+        step.slots,
+        out,
+        main_rows,
+        geometry.main_offset(spec.kv_owner),
+        window.ring_start,
+        num_pages,
+        PAGE_ROWS=geometry.page_bytes // geometry.row_bytes,
+        OWNER_ROWS=geometry.rows_per_page(spec.ratio),
+        D=geometry.head_dim,
+        **window_constexprs(window),
+    )
+    return out
 
 
 @triton.jit

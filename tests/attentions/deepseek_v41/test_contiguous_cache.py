@@ -778,3 +778,36 @@ def test_prefill_requires_a_sufficient_reserved_buffer(size):
     )
     with pytest.raises(ValueError, match="staging"):
         prefill_window(cache.ring_view(0), step, 8)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="GPU required")
+def test_compact_bf16_prefill_reads_the_same_pages_and_per_layer_ring():
+    from atom.model_ops.attentions.deepseek_v41.metadata import RequestSpan
+
+    cache = PagedAttentionCache(geometry("bf16"), 7, 4, "cuda", max_tokens=16)
+    step = cache.begin_step(
+        (RequestSpan(0, 62, 0, 8, 3),),
+        block_tables=[[5, 1, 4]],
+        is_prefill=True,
+    )
+    # Cross two logical compressed pages in top-k order. The window straddles
+    # the ring wrap and the transition to this chunk's extend tensor.
+    step.selected[0] = torch.tensor(
+        [[1, 17, 3, 23]] * 8, dtype=torch.int32, device="cuda"
+    )
+    cache.pool.normal_()
+    for layer in (0, 1):
+        spec = SimpleNamespace(
+            ratio=2,
+            kv_owner=0,
+            topk_owner=0,
+            layer_id=layer,
+            index_group_start=0,
+            index_group_size=2,
+        )
+        full, pp, ext, ep = cache.attention_indices(spec, step)
+        pool, (idx, cpp, cext, cep) = cache.compact_prefill_inputs(spec, step)
+        assert torch.equal(pp, cpp) and torch.equal(ep, cep)
+        live = int(pp[-1])
+        assert torch.equal(cache.pool[full[:live].long()], pool[idx[:live].long()])
+        assert torch.equal(ext[: int(ep[-1])], cext[: int(ep[-1])])

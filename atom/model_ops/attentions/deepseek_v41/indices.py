@@ -182,6 +182,7 @@ def _indices(
     HISTORY: tl.constexpr,
     SPLIT_PREFILL: tl.constexpr,
     WINDOW_ROWS,
+    COMPACT: tl.constexpr,
 ):
     # WINDOW_ROWS is a live batch offset, not a compile-time shape.
     # `HISTORY`: the window rows at the tail of each prefix slice. A split
@@ -214,25 +215,32 @@ def _indices(
     if TOPK:
         ids = tl.load(selected + t * TOPK + i, i < TOPK, other=-1)
         valid = (i < TOPK) & (ids >= 0)
-        pages = tl.load(
-            tables + batch * table_stride + ids // ROWS_PER_PAGE, valid, other=0
-        )
+        if COMPACT:
+            # Staged main pages follow the single request's logical page order.
+            row = ids
+        else:
+            pages = tl.load(
+                tables + batch * table_stride + ids // ROWS_PER_PAGE, valid, other=0
+            )
+            row = pages * PAGE_ROWS + global_offset + ids % ROWS_PER_PAGE
         rank = tl.cumsum(valid.to(tl.int32)) - 1
-        row = pages * PAGE_ROWS + global_offset + ids % ROWS_PER_PAGE
         if PACKED:
             row = row.to(tl.int64) << 1
         tl.store(prefix + pbegin + rank, row, valid)
     if HISTORY:
-        slot = tl.load(slots + batch)
-        row = window_row(
-            slot.to(tl.int64) if PACKED else slot,
-            first + i,
-            ring_start,
-            RING_SLOTS,
-            SLOT_ROWS,
-            RING_STRIDE,
-            RUN_ROWS,
-        )
+        if COMPACT:
+            row = ring_start + (first + i) % RING_SLOTS
+        else:
+            slot = tl.load(slots + batch)
+            row = window_row(
+                slot.to(tl.int64) if PACKED else slot,
+                first + i,
+                ring_start,
+                RING_SLOTS,
+                SLOT_ROWS,
+                RING_STRIDE,
+                RUN_ROWS,
+            )
         if PACKED:
             row = (row << 1) | 1
         tl.store(prefix + pend - window_count + i, row, i < window_count)
@@ -393,6 +401,7 @@ def build_indices(
     stride=0,
     *,
     split=None,
+    compact_main_rows=None,
 ):
     """`layers` consecutive layers' indices, starting at `window`'s, laid out
     by `indptrs`: `ratio`'s `(prefix, extend, reserved top-k)` of
@@ -451,7 +460,7 @@ def build_indices(
             step.block_tables,
             step.block_tables.stride(0),
             geometry.main_offset(owner) if ratio else 0,
-            window.ring_start,
+            window.ring_start if compact_main_rows is None else compact_main_rows,
             stride,
             plane,
             _replay_start(step),
@@ -470,6 +479,7 @@ def build_indices(
             BLOCK=triton.next_power_of_2(max(topk, geometry.window_size)),
             WINDOW=geometry.window_size,
             HISTORY=history,
+            COMPACT=compact_main_rows is not None,
             **window_constexprs(window),
         )
     return prefix.view(layers, plane), pptr, extend, eptr
