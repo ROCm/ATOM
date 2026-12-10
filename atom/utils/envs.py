@@ -391,6 +391,12 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "ATOM_DP_PREFILL_BALANCE_TOKEN_WEIGHT": lambda: _int_env(
         "ATOM_DP_PREFILL_BALANCE_TOKEN_WEIGHT", 360000
     ),
+    # Lift --long-prefill-token-threshold for a tick in which the long request
+    # is this rank's only prefill work (default off).
+    "ATOM_LONG_PREFILL_LIFT_WHEN_ALONE": lambda: os.getenv(
+        "ATOM_LONG_PREFILL_LIFT_WHEN_ALONE", "0"
+    ).lower()
+    in ("1", "true", "yes"),
     "ATOM_DP_PREFILL_BALANCE_SLACK": lambda: float(
         os.getenv("ATOM_DP_PREFILL_BALANCE_SLACK", "0.1")
     ),
