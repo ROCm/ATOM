@@ -241,20 +241,21 @@ class FabricBatchAndSlotTest(unittest.TestCase):
 
     @staticmethod
     def recv_meta(local, remote, **extra):
-        return SimpleNamespace(
-            num_computed_blocks=0,
-            src_block_skip_factor=1,
-            local_block_ids=local,
-            remote_block_ids=remote,
-            remote_engine_id="10.0.0.1:7301",
-            remote_host="10.0.0.1",
-            remote_handshake_port=7301,
-            remote_dp_rank=0,
-            remote_dp_size=1,
-            tp_size=8,
-            transfer_id=0,
-            **extra,
-        )
+        fields = {
+            "num_computed_blocks": 0,
+            "src_block_skip_factor": 1,
+            "local_block_ids": local,
+            "remote_block_ids": remote,
+            "remote_engine_id": "10.0.0.1:7301",
+            "remote_host": "10.0.0.1",
+            "remote_handshake_port": 7301,
+            "remote_dp_rank": 0,
+            "remote_dp_size": 1,
+            "tp_size": 8,
+            "transfer_id": 0,
+        }
+        fields.update(extra)
+        return SimpleNamespace(**fields)
 
     def test_a_fabric_batch_never_writes_a_block_twice(self):
         conn, remote, offsets = self.make_conn(producer=True)
