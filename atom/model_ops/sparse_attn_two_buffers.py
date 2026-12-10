@@ -266,6 +266,7 @@ def sparse_attn_two_buffers(
     # has a CU to itself. Beyond that, a single selection loop is faster.
     if block_h != _WIDE[0] and B * M * triton.cdiv(H, block_h) > _cu_count(q.device):
         k_first = 0
+    # DeepSeek-V4.1-Flash draft, TP4: the 133-slot ring spans window 128 + draft width 5.
     use_slots = (
         slot_indices
         and B * M >= _WIDE_ROWS
