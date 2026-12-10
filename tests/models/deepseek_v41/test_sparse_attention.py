@@ -76,7 +76,6 @@ def test_v4_bf16_counts_sink_once_for_swa_and_global(small_config, length):
     torch.testing.assert_close(output, expected, rtol=0, atol=0)
 
 
-@pytest.mark.parametrize("length", [1, 3])
 @pytest.mark.parametrize("prefix_count,extend_count", [(512, 128), (100, 40)])
 def test_csa_unsplit_tile_on_gfx942_80cu_matches_the_generic_tile(
     monkeypatch, prefix_count, extend_count
@@ -179,6 +178,7 @@ def test_csa_unsplit_warps_on_gfx942_80cu_keep_the_four_warp_output(monkeypatch)
     torch.testing.assert_close(two, four, rtol=1 / 64, atol=2**-10)
 
 
+@pytest.mark.parametrize("length", [1, 3])
 @pytest.mark.parametrize("count", [192, 640])
 def test_v4_bf16_sparse_attention_matches_independent_oracle(length, count):
     from .oracle_kernels import sparse_attn as oracle
