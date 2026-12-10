@@ -52,7 +52,7 @@ def draft_attention(query, context_kv, draft_kv, sink, step, scale):
                 step.indices,
                 scale,
                 first_only=context_kv.shape[1],
-                slot_indices=getattr(step, "slot_indices", False),
+                slot_indices=_use_slot_indices(query, context_kv, draft_kv, step),
             )
         keys = torch.cat((context_kv, draft_kv), dim=1)
         return sparse_attn(query, keys, sink, step.indices, scale)
@@ -77,6 +77,26 @@ def draft_attention(query, context_kv, draft_kv, sink, step, scale):
         scale,
     )
     return output.view(batch, width, heads, dim)
+
+
+@cache
+def _gfx942_80cu(device):
+    props = torch.cuda.get_device_properties(device)
+    arch = getattr(props, "gcnArchName", "").split(":", 1)[0]
+    return arch == "gfx942" and props.multi_processor_count == 80
+
+
+def _use_slot_indices(query, context_kv, draft_kv, step):
+    """Direct addressing for the measured MI308X TP4 BF16 draft geometry."""
+    return (
+        getattr(step, "slot_indices", False)
+        and query.shape[0] >= 20
+        and query.shape[1:] == (5, 16, 512)
+        and (context_kv.shape[1], draft_kv.shape[1], step.indices.shape[-1])
+        == (133, 5, 138)
+        and query.dtype == torch.bfloat16
+        and _gfx942_80cu(query.device)
+    )
 
 
 def _two_buffer_ok(query, context_kv, draft_kv) -> bool:

@@ -166,7 +166,7 @@ def test_the_draft_reads_window_and_block_in_place_bit_for_bit(batch, monkeypatc
 def test_mi308x_draft_uses_positions_only_for_slot_ordered_lists(
     batch, slot_indices, monkeypatch
 ):
-    if not two_buffers._gfx942_80cu(torch.device("cuda")):
+    if not dspark._gfx942_80cu(torch.device("cuda")):
         pytest.skip("MI308X draft launch")
     query, context, keys, sink, step = _attention_inputs(batch, seed=batch)
     # Use the TP4 local head count. Each query has a distinct validity mask.

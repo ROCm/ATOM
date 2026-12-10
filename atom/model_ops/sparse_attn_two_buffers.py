@@ -187,13 +187,6 @@ def _cu_count(device):
 
 
 @functools.lru_cache
-def _gfx942_80cu(device):
-    props = torch.cuda.get_device_properties(device)
-    arch = getattr(props, "gcnArchName", "").split(":", 1)[0]
-    return arch == "gfx942" and props.multi_processor_count == 80
-
-
-@functools.lru_cache
 def _max_shared_mem(device_index):
     """The device's shared memory (LDS) a program may use, in bytes."""
     props = triton.runtime.driver.active.utils.get_device_properties(device_index)
@@ -266,15 +259,6 @@ def sparse_attn_two_buffers(
     # has a CU to itself. Beyond that, a single selection loop is faster.
     if block_h != _WIDE[0] and B * M * triton.cdiv(H, block_h) > _cu_count(q.device):
         k_first = 0
-    # DeepSeek-V4.1-Flash draft, TP4: the 133-slot ring spans window 128 + draft width 5.
-    use_slots = (
-        slot_indices
-        and B * M >= _WIDE_ROWS
-        and (M, H, D, K) == (5, 16, 512, 138)
-        and (kv.shape[1], kv2.shape[1]) == (133, 5)
-        and q.dtype == torch.bfloat16
-        and _gfx942_80cu(q.device)
-    )
     _sparse_attn_2buf_triton_kernel[(B * M, triton.cdiv(H, block_h))](
         q,
         kv,
@@ -309,7 +293,7 @@ def sparse_attn_two_buffers(
         BLOCK_H=block_h,
         BLOCK_D=block_d,
         BLOCK_K=block_k,
-        SLOT_INDICES=use_slots,
+        SLOT_INDICES=slot_indices,
         num_warps=num_warps,
     )
     return out
