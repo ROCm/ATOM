@@ -22,6 +22,7 @@ with stubbed_aiter():
     from atom.model_engine.engine_core import EngineCore
     from atom.model_engine.pp_engine_core import PPEngineCoreProc
 from atom.kv_transfer.disaggregation.base import KVConnectorSchedulerBase
+from atom.metrics.pp_stage import PPLoopMetrics
 from atom.model_engine.collective_rpc import (
     DISCARD_WEIGHT_SYNC_CMD,
     RpcResponseRouter,
@@ -698,6 +699,7 @@ def _pipeline(sched, *, stage_runs=True):
     wire = _Wire()
     head = _engine(sched, PPEngineCoreProc)
     stage = _engine(_running(0)[0], PPEngineCoreProc)
+    stage.pp_loop_metrics = PPLoopMetrics(1)
     for engine, is_head in ((head, True), (stage, False)):
         engine.is_head, engine.is_last = is_head, not is_head
         engine.pp_size = engine.pp_max_inflight = 2

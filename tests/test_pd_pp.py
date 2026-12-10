@@ -21,6 +21,7 @@ from atom.kv_transfer.disaggregation.port_offset import (
     side_channel_port_offset,
 )
 from atom.kv_transfer.disaggregation.types import ConnectorMetadata
+from atom.metrics.pp_stage import PPLoopMetrics
 from atom.utils import mooncake_hca
 
 
@@ -2329,6 +2330,7 @@ def test_pp_downstream_skips_forward_for_request_less_batch():
         utility_queue=MagicMock(),
         _is_engine_held=lambda: False,
         _poll_and_send_kv_status=MagicMock(),
+        pp_loop_metrics=PPLoopMetrics(1),
     )
     # One pass over the loop body, then shut down.
     stage.pull_and_process_input_queue = MagicMock(side_effect=[False, True])
@@ -2355,6 +2357,7 @@ def _downstream_stage(**overrides):
         utility_queue=MagicMock(),
         _is_engine_held=lambda: False,
         _poll_and_send_kv_status=MagicMock(),
+        pp_loop_metrics=PPLoopMetrics(1),
     )
     for key, value in overrides.items():
         setattr(stage, key, value)
