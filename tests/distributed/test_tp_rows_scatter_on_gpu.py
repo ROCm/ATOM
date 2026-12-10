@@ -3,7 +3,8 @@
 
 """`TpRowShard.scatter_on` against `TpRowShard.scatter` at TP8, at Kimi-K3.1's
 hidden width (7168 bf16) and row-tail step sizes: the same bits on every rank,
-with GEMMs running on the current stream meanwhile.
+with GEMMs and a second reduce-scatter on the same communicator (as the routed
+one in the row tail) running on the current stream meanwhile.
 
 The input is dropped right after the call and the current stream then
 allocates and fills same-sized blocks, so a block handed back to the
@@ -34,9 +35,9 @@ def _checks(rank):
     differ = []
     for i, rows in enumerate(_ROWS):
         gen = torch.Generator(device="cuda").manual_seed(i * _WORLD + rank)
-        x = torch.randn(rows, _DIM, generator=gen, device="cuda").bfloat16()
+        x, y = torch.randn(2, rows, _DIM, generator=gen, device="cuda").bfloat16()
         shard = TpRowShard(rows, _WORLD, rank)
-        want = shard.scatter(x.clone())
+        want, want_y = shard.scatter(x.clone()), shard.scatter(y.clone())
         wait = shard.scatter_on(x, side)
         del x
         for _ in range(4):  # busy the current stream and churn its pool
@@ -44,9 +45,15 @@ def _checks(rank):
             busy.fill_(float("nan"))
             busy = busy @ weight
             torch.empty_like(want).fill_(float("nan"))
+        got_y = shard.scatter(y)
         got = wait()
         torch.cuda.synchronize()
-        differ.append(int((got.view(torch.int16) != want.view(torch.int16)).sum()))
+        differ.append(
+            sum(
+                int((a.view(torch.int16) != b.view(torch.int16)).sum())
+                for a, b in ((got, want), (got_y, want_y))
+            )
+        )
     return differ
 
 

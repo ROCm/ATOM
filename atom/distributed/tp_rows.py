@@ -62,7 +62,9 @@ class TpRowShard:
         current-stream blocks: the output is allocated here and `x` is held
         until the wait. (`record_stream` would defer every free until the GPU
         catches up, growing the cache while the host runs layers ahead.)
-        Without a stream or PyNccl it scatters right away."""
+        Without a stream or PyNccl it scatters at once on the current stream.
+        It issues PyNccl directly: a subclass whose `scatter` takes another
+        path gets that path only in this fallback."""
         comm = self.group.device_communicator
         nccl = None if comm is None else comm.pynccl_comm
         if stream is None or nccl is None or nccl.disabled:

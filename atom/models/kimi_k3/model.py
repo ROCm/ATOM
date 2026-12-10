@@ -653,7 +653,10 @@ class KimiSparseMoeBlock(nn.Module):
         fold prefix/routed/shared in FP32, then cast once and gather.
 
         The shared experts run first so their reduce-scatter runs on
-        `alt_stream` under the routed experts (same reduce, same sums)."""
+        `alt_stream` under the routed experts (same reduce, same sums). That
+        assumes routed experts that tolerate a kernel beside them, unlike
+        MegaMoE's fused routes (`allows_concurrent_shared_stream`); none of
+        them reaches this tail."""
         shared_rows = rows.scatter_on(
             self.shared_experts(hidden_states), self.alt_stream
         )
