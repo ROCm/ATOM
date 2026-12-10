@@ -129,6 +129,34 @@ def test_v41_transport_is_left_to_the_platform(monkeypatch, v41):
     assert cfg.kv_transfer_config == ({} if v41 else vllm_cfg.kv_transfer_config)
 
 
+@pytest.mark.parametrize(
+    ("v41", "dp_size", "enable_ep", "expected"),
+    [
+        (True, 8, True, True),
+        (True, 1, True, False),
+        (True, 8, False, False),
+        (False, 8, True, False),
+    ],
+)
+def test_v41_dp_ep_enables_dp_attention(monkeypatch, v41, dp_size, enable_ep, expected):
+    import atom.plugin.vllm.deepseek_v41_bridge as bridge
+
+    _patch_atom_config_module(monkeypatch)
+    monkeypatch.setattr(bridge, "is_deepseek_v41_vllm_config", lambda _cfg: v41)
+    monkeypatch.setattr(bridge, "v41_kv_cache_dtype", lambda _cfg: "bf16")
+    vllm_cfg = _vllm_cfg()
+    vllm_cfg.parallel_config = _Obj(
+        rank=0,
+        tensor_parallel_size=1,
+        data_parallel_size=dp_size,
+        enable_expert_parallel=enable_ep,
+    )
+
+    cfg = plugin_config._generate_atom_config_from_vllm_config(vllm_cfg)
+
+    assert cfg.enable_dp_attention is expected
+
+
 def test_generate_atom_config_requires_plugin_mode(monkeypatch):
     import atom.config as atom_config_module
     import atom.plugin as plugin_module

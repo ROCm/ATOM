@@ -2017,6 +2017,19 @@ def atom_deepseek_v41_forward_context(
             vllm_config,
         )
 
+    running_tokens_per_dp_rank = DPMetadata.gather_running_tokens(
+        atom_config.parallel_config, running_tokens
+    )
+    # `Context.running_tokens_are_unified` defaults to True, which tells
+    # EP-coordinated MoE backends (e.g. MegaMoE decode fast path) that every DP
+    # rank holds the same `running_tokens` and can choose its symmetric-heap
+    # capacity from its own row count. On vLLM DP+EP eager steps, active and
+    # idle DP ranks have different row counts, so derive uniformity from the
+    # gathered per-rank table instead of leaving the default True.
+    running_tokens_are_unified = bool(
+        running_tokens_per_dp_rank.size <= 1
+        or np.all(running_tokens_per_dp_rank == running_tokens_per_dp_rank[0])
+    )
     is_prefill = metadata.state.value.startswith("prefill")
     context = Context(
         positions=step_positions,
@@ -2026,15 +2039,14 @@ def atom_deepseek_v41_forward_context(
         scheduled_tokens=metadata.step.scheduled_tokens,
         running_bs=running_bs,
         running_tokens=running_tokens,
+        running_tokens_are_unified=running_tokens_are_unified,
         input_ids=input_ids,
     )
     set_forward_context(
         attn_metadata=metadata,
         atom_config=atom_config,
         context=context,
-        running_tokens_per_dp_rank=DPMetadata.gather_running_tokens(
-            atom_config.parallel_config, running_tokens
-        ),
+        running_tokens_per_dp_rank=running_tokens_per_dp_rank,
         # False on this path, and not because nothing is being captured.
         #
         # `in_hipgraph` reads as "a graph is recording" but its one consumer

@@ -486,7 +486,8 @@ def _generate_atom_config_from_vllm_config(config: Any) -> PluginConfig:
         v41_kv_cache_dtype,
     )
 
-    if is_deepseek_v41_vllm_config(config):
+    is_deepseek_v41 = is_deepseek_v41_vllm_config(config)
+    if is_deepseek_v41:
         kv_cache_dtype = v41_kv_cache_dtype(config)
         # A naming boundary, not a workaround. V4.1's transport is a vLLM
         # connector, gated by vLLM name in `enforce_deepseek_v41_constraints`
@@ -523,7 +524,10 @@ def _generate_atom_config_from_vllm_config(config: Any) -> PluginConfig:
         load_dummy=None,
         enable_expert_parallel=vllm_parallel_config.enable_expert_parallel,
         master_addr=None,
-        enable_dp_attention=False,
+        # vLLM DP+EP runs attention per DP rank (TP=1) and shards MoE experts
+        # across DP x TP. DeepSeek-V4.1's runtime validator and DP-aware MoE
+        # paths require enable_dp_attention=True whenever data_parallel_size > 1.
+        enable_dp_attention=bool(is_deepseek_v41 and use_dp_ep),
         # vLLM EP shards MoE across the flattened DP x TP device space (and
         # therefore disables fused shared experts); native uses per-DP MoE.
         moe_ep_flatten_tp_across_dp=vllm_parallel_config.enable_expert_parallel,
