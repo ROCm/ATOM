@@ -539,9 +539,7 @@ def test_capture_uses_priming_result_for_request_and_prefill_cache(
     monkeypatch.setattr(indexer_cp, "warmup_exchange", lambda *args: None)
     monkeypatch.setattr(runner_module, "graph_capture", nullcontext)
     monkeypatch.setattr(runner_module, "reset_forward_context", lambda: None)
-    monkeypatch.setattr(
-        runner_module.envs, "ATOM_DIAG_DIR", "unused" if diagnostics else ""
-    )
+    monkeypatch.setenv("ATOM_DIAG_DIR", "unused" if diagnostics else "")
     monkeypatch.setattr(torch.cuda, "mem_get_info", lambda: (64, 128))
     for name in ("memory_reserved", "memory_allocated"):
         monkeypatch.setattr(torch.cuda, name, lambda: 0)
