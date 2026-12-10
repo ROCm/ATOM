@@ -3,14 +3,15 @@
 # Copyright (c) 2026 ATOM Project Contributors
 """Default-off opt-out from SGLang's automatic HIP EAGLE rejection sampling.
 
-On HIP, SGLang already verifies an EAGLE batch greedily when all of its
-requests are greedy (temperature 0 or top-k 1); see
-``eagle_utils._verify_uses_greedy``. For the other batches,
-``_handle_eagle_family`` turns ``speculative_use_rejection_sampling`` on so
+SGLang verifies an EAGLE batch greedily when all of its requests are greedy
+(temperature 0 or top-k 1); see ``eagle_utils._verify_uses_greedy``. On HIP,
+``_handle_eagle_family`` also turns ``speculative_use_rejection_sampling`` on
+at startup when ``_should_auto_enable_hip_rejection_sampling`` passes (EAGLE
+with top-k 1, no token map, default accept thresholds, not deterministic), so
 that sampled requests keep their temperature/top-p semantics. With
-ATOM_SGLANG_DISABLE_REJECTION_SAMPLING=1 that auto-enable is skipped, so
-requests that ask for temperature/top-p sampling are verified greedily too:
-the server ignores their sampling parameters during verification. Restart the
+ATOM_SGLANG_DISABLE_REJECTION_SAMPLING=1 that auto-enable is skipped, and
+requests that ask for sampling are verified greedily too: their temperature,
+top-p, top-k and min-p are not applied during verification. Restart the
 server after changing the variable.
 
 The hook installs only on the plugin's ``SUPPORTED_SGLANG_VERSIONS``. It is
@@ -63,8 +64,7 @@ def _resolve_without_rejection(original_fn, server_args):
     # effective view, including already-resolved parent/child argument copies.
     _reject_conflicts(resolved_view(server_args))
     logger.info(
-        "%s=1: resolved rejection sampling=False, block verification=False; "
-        "HIP EAGLE verifies sampled requests greedily.",
+        "%s=1: resolved rejection sampling=False, block verification=False.",
         _ENV,
     )
     return result
