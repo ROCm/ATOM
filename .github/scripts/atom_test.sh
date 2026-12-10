@@ -70,6 +70,24 @@ if [ "$TYPE" == "launch" ]; then
   fi
 
   ATOM_SERVER_LOG="${ATOM_SERVER_LOG:-/tmp/atom_server.log}"
+  # Set by the workflow for output_length_check cases; the accuracy step's
+  # collect_diagnostics.sh reads the same directory from the repo root.
+  if [ -n "${ATOM_DIAG_DIR:-}" ]; then
+    [[ "$ATOM_DIAG_DIR" = /* ]] || ATOM_DIAG_DIR="$PWD/$ATOM_DIAG_DIR"
+    mkdir -p "$ATOM_DIAG_DIR"
+    export ATOM_DIAG_DIR
+    echo "ATOM_DIAG_DIR=$ATOM_DIAG_DIR"
+    # The checkpoint on disk, hashed while the server loads it, so a bad run
+    # shows whether the file itself differs from the hub. Detached: the
+    # accuracy step (a separate docker exec) waits on the .done marker.
+    if [ -d "$MODEL_PATH" ]; then
+      rm -f "$ATOM_DIAG_DIR/verify_model_files.done"
+      setsid nohup bash -c 'python3 .github/scripts/verify_model_files.py \
+          --model-dir "$1" --repo-id "${1#/models/}" --out "$2" --workers 8; \
+          touch "$2/verify_model_files.done"' _ "$MODEL_PATH" "$ATOM_DIAG_DIR" \
+        > "$ATOM_DIAG_DIR/verify_model_files.log" 2>&1 < /dev/null &
+    fi
+  fi
   SERVER_PORT_ARGS=("--server-port" "$ATOM_SERVER_PORT")
   print_device_mapping_debug
   echo ""
@@ -112,6 +130,13 @@ if [ "$TYPE" == "launch" ]; then
       echo "ATOM server did not start after $((max_retries * retry_interval)) seconds."
       kill $atom_server_pid
       exit 1
+  fi
+
+  # Checksum the weights as loaded, before any request runs, so post_eval can
+  # tell a bad load (pre_eval already off) from a write during the run.
+  if [ -n "${ATOM_DIAG_DIR:-}" ]; then
+    bash .github/scripts/collect_diagnostics.sh "$ATOM_SERVER_PORT" \
+      accuracy_test_results/diag pre_eval || true
   fi
 
   # Phase 2: Warmup - send a real completion request to ensure model is fully ready
@@ -231,6 +256,11 @@ PY
     set +m
   else
     echo "Using default lm-eval command."
+    # output_length_check cases keep every response (copied to the diag artifact).
+    LOG_SAMPLES_ARGS=()
+    if [ "${OUTPUT_LENGTH_CHECK:-0}" = "1" ]; then
+      LOG_SAMPLES_ARGS=("--log_samples")
+    fi
     set -m
     (
       lm_eval --model local-completions \
@@ -238,6 +268,7 @@ PY
               --tasks gsm8k \
               --num_fewshot 3 \
               --output_path "${OUTPUT_PATH}" \
+              ${LOG_SAMPLES_ARGS[@]+"${LOG_SAMPLES_ARGS[@]}"} \
               2>&1 | tee "$ATOM_CLIENT_LOG"
     ) &
     CLIENT_PID=$!
@@ -368,6 +399,34 @@ with open(server_log, encoding="utf-8", errors="replace") as f:
 with open(result_file, "w", encoding="utf-8") as f:
     json.dump(data, f, indent=2)
 PY
+  fi
+
+  # Catalog cases with output_length_check: the server is still up; flag a run
+  # whose every request ran to the generation limit (no stop ever emitted).
+  # Reads /metrics only; reporting only, pass/fail is unchanged.
+  # Then the host fingerprint and every rank's state checksums, kept for every
+  # run of such a case so a bad run has good ones of the same commit to diff.
+  if [ "${OUTPUT_LENGTH_CHECK:-0}" = "1" ]; then
+    python3 .github/scripts/output_length_health.py \
+      --result-file "${RESULT_FILENAME}" \
+      --port "$ATOM_SERVER_PORT" || true
+    # lm_eval's per-request responses (--log_samples), into the diag artifact.
+    mkdir -p accuracy_test_results/diag
+    find "${OUTPUT_PATH}" -name 'samples_*.jsonl' \
+      -exec cp -f {} accuracy_test_results/diag/ \; || true
+    bash .github/scripts/collect_diagnostics.sh "$ATOM_SERVER_PORT" \
+      accuracy_test_results/diag post_eval || true
+    # The on-disk checkpoint hash started at launch: wait for it (30 min max).
+    vlog=accuracy_test_results/diag/verify_model_files.log
+    if [ -f "$vlog" ]; then
+      for ((i = 0; i < 180; i++)); do
+        [ -f accuracy_test_results/diag/verify_model_files.done ] && break
+        sleep 10
+      done
+      [ -f accuracy_test_results/diag/verify_model_files.done ] \
+        || echo "verify_model_files: still hashing after 30 min; not waiting"
+      cat "$vlog" || true
+    fi
   fi
 
   echo "Accuracy test results saved to ${RESULT_FILENAME}"

@@ -36,7 +36,7 @@ from atom.models.deepseek_v41.mono.kernels import attn_pre as k1
 from atom.models.deepseek_v41.mono.kernels import draft_head as dh
 from atom.models.deepseek_v41.mono.runner import (
     V41MonoDecodeRunner,
-    deploy_ranks,
+    engine_deploy,
     experts_on_mega,
     refuse_mixed_moe,
 )
@@ -44,7 +44,6 @@ from atom.models.deepseek_v41.mono.step_meta import write_draft_step_meta
 from atom.models.deepseek_v41.mono.weights import bind_layer, refuse_unsorted_experts
 from atom.mono.runtime.aux_taps import AuxTaps
 from atom.mono.runtime.consensus import MonoUnsupported
-from atom.utils import envs
 from atom.utils.forward_context import get_forward_context
 
 logger = logging.getLogger("atom")
@@ -78,7 +77,8 @@ class DraftMonoRunner(V41MonoDecodeRunner):
         keys = draft.config.sliding_window + self.width
         if keys > aplan.window_slots(aplan.selection_slots(False)):
             raise MonoUnsupported(f"{keys} draft attention keys a row")
-        why = self.plan.tag_space_refusal()
+        specs = [block.attn.spec for block in draft.mtp]
+        why = self.plan.tag_space_refusal() or self._cache_refusal(specs, draft.mtp)
         if why is not None:
             raise MonoUnsupported(why)
         self.model = draft
@@ -128,7 +128,8 @@ class DraftMonoRunner(V41MonoDecodeRunner):
     def _head_refusal(self, draft, keys) -> str | None:
         """Why the loaded ``draft`` is not what the head builds ``keys`` are
         built for, None where it is: the vocab-sharded greedy head, this
-        rank's shard, the plain final RMSNorm, bf16 contiguous weights, and
+        rank's shard (its first id rank x vocab, as the kernel takes it), the
+        plain final RMSNorm, bf16 contiguous weights, and
         the bias-free bf16 confidence projection over [hidden + r]."""
         head, norm = draft.head, draft.mtp[-1].norm
         if head is None or not draft._sharded_markov_sample():
@@ -193,7 +194,7 @@ class DraftMonoRunner(V41MonoDecodeRunner):
             "comb": p(comb), "pre": p(pre), "norm_w": p(norm.weight),
             "hidden": p(self.head_hidden),
             "cw": p(cw), "conf": p(self.head_conf),
-            "first": head.vocab_start_idx, "tl": 0,
+            "tl": 0,
         }  # fmt: skip
 
     def _with_optional_keys(self, plan: build_plan.StepPlan) -> build_plan.StepPlan:
@@ -321,7 +322,7 @@ class DraftMonoRunner(V41MonoDecodeRunner):
                     weights,
                     key,
                     k2_key,
-                    shape.compress_ratio,
+                    shape,
                     state,
                     cache,
                     None,
@@ -345,15 +346,6 @@ def draft_plan(draft, atom_config) -> build_plan.StepPlan:
     """The DSpark draft runner's plan (``build_plan.of_draft``) of the loaded
     ``draft``: the engine config's deployment and its routed experts' backend
     (``experts_on_mega``)."""
-    tp, dp = deploy_ranks()
     return build_plan.of_draft(
-        draft,
-        build_plan.Deploy(
-            tp=tp,
-            dp=dp,
-            ep_on=atom_config.enable_expert_parallel,
-            mega=experts_on_mega(draft.mtp),
-            kv_fp8=atom_config.kv_cache_dtype == "fp8",
-            debug=envs.ATOM_MONO_DEBUG,
-        ),
+        draft, engine_deploy(atom_config, experts_on_mega(draft.mtp))
     )

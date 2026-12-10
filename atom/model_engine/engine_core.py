@@ -133,6 +133,20 @@ def publish_idle_state_work(scheduler) -> None:
     scheduler._publish_state_stores()
 
 
+def flush_owed_output(core) -> bool:
+    """A step with nothing to forward while output is still owed
+    (`Scheduler.owes_output`: a request held for its in-flight tokens): take
+    the last step's deferred output from the runner and land it, so the held
+    requests finish (or, on a P/D producer, hand off) now. Local RPC, no
+    collective; under DP the dummy that follows finds nothing owed. Whether
+    it flushed."""
+    if not core.scheduler.owes_output():
+        return False
+    fwd_out = core.runner_mgr.call_func("flush_deferred_output", wait_out=True)
+    core._postprocess((), fwd_out, None)
+    return True
+
+
 class EngineCore:
     # This process's name, for the title and every GC log line. A class
     # attribute because it is per-process state and each engine is spawned into
@@ -579,7 +593,15 @@ class EngineCore:
         instead (`Scheduler.preempt_running`). When the weights
         change, the KV connector must also drop what it keeps for later
         requests. Raises with the reason, changing nothing that was running.
+
+        Output still owed to a held request is landed first (a held request
+        is not preemptable; landed, it finishes): a request that lands its
+        last token can hand off and start a KV send, which the wait below then
+        covers like any other.
         """
+        scheduler = self.scheduler
+        if scheduler.can_recompute_prompts:
+            flush_owed_output(self)
         if self.has_pending_kv_work():
             logger.info(
                 f"{self.label}: waiting up to "
@@ -592,7 +614,6 @@ class EngineCore:
             self._next_idle_kv_drain = 0.0
             self._advance_idle_kv_transfer(dispatch_new=False)
             time.sleep(0.01)
-        scheduler = self.scheduler
         if not scheduler.can_recompute_prompts and not scheduler.is_finished():
             raise RuntimeError(
                 f"{type(scheduler).__name__} cannot recompute the requests it "
@@ -767,12 +788,14 @@ class EngineCore:
             self.output_queue.put_nowait(rejected)
 
         if result is None:
+            flush_owed_output(self)
             self._advance_idle_kv_transfer()
             return False
         scheduled_batch, seqs = result
 
         if scheduled_batch is None:
             logger.debug("%s: No sequences to schedule, skipping forward", self.label)
+            flush_owed_output(self)
             self._advance_idle_kv_transfer()
             return False
 
@@ -813,6 +836,8 @@ class EngineCore:
 
         if not has_seqs:
             logger.debug("%s: Empty scheduled batch, skipping postprocess", self.label)
+            if flush_owed_output(self):
+                return False
             if self.kv_transfer_enabled and not kv_progress:
                 self._wait_for_kv_progress()
             return False
