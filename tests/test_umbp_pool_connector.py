@@ -130,6 +130,19 @@ class TestRouterReport:
             "fetch": False,
         }
 
+    def test_reports_the_store_under_the_pools_when_the_connector_names_one(self):
+        """The server's backing store is the connector's `store` setting: the
+        report carries it only then, and nothing else is a store."""
+        assert "store" not in kv_pool_report(config_with(transfer(group="g")))
+        unnamed = config_with(transfer(group="g", store="none"))
+        assert "store" not in kv_pool_report(unnamed)
+        report = kv_pool_report(config_with(transfer(group="g", store="DRAM")))
+        assert report["store"] == "dram"
+        settings = UmbpPoolSettings.from_transfer_config(transfer(store="dram"))
+        assert settings.store == "dram"
+        with pytest.raises(ValueError, match="store"):
+            UmbpPoolSettings.from_transfer_config(transfer(store="ssd"))
+
     def test_reports_the_group_the_pools_derive(self):
         config = self.keyed(transfer())
         report = kv_pool_report(config)

@@ -16,6 +16,7 @@ import numpy as np
 
 from atom.config import Config, DCPConfig
 from atom.distributed.kv_events import (
+    MEDIUM_CPU,
     MEDIUM_GPU,
     AllBlocksCleared,
     BlockRemoved,
@@ -1581,8 +1582,20 @@ class BlockManager:
             started = self.kv.fetch_async(seq.id, chain[local:], tokens_of)
             if started and self._events_enabled:
                 self._shared_fetches[seq.id] = (seq, local, chain)
+            self._record_store_misses(seq.cache_seed)
             return
         self.kv.fetch(chain[local:], tokens_of)
+
+    def _record_store_misses(self, cache_seed: int) -> None:
+        """Report what the last probe found in no pool of the share group and
+        not in the backing store under them: one BlockRemoved on the `CPU`
+        medium for the first such block. The store evicts on its own and tells
+        nobody outside its server, so a consumer that counted the block as
+        stored there learns here that it is gone. A media-seeded chain is not
+        reported: no consumer can name its blocks."""
+        misses = self.kv.take_fetch_misses()
+        if misses and self._event_log is not None and cache_seed == -1:
+            self._event_log.append(BlockRemoved(block_hashes=misses, medium=MEDIUM_CPU))
 
     def poll_shared_fetches(self) -> None:
         """Index what finished background copies brought in, and report those

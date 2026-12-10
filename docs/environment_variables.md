@@ -640,15 +640,20 @@ that it computes the same keys. A server whose ranks keep their blocks in a
 shared UMBP L1 pool (`umbp_pool`) also reports `kv_pool`, the same for every
 rank: `backend`, the UMBP server's `address`, the share `group` as the pools
 derive it (the setting itself with `ipc` when it is set), the `transport`,
-`share_ratio` and `fetch`. With `transport` `ipc`, ranks on one node that
-report one `address` and `group` are a share group. With `fabric`, a share
-group spans the trays whose L1 services peer: its ranks report one `group`,
-and each tray its own `address`. A rank with
+`share_ratio` and `fetch`, and `store` when the connector's `store` setting
+names the backing store the UMBP server keeps under its pools (`dram`, for a
+server run with `UMBP_L1_DRAM_STORE=1`). With `transport` `ipc`, ranks on one
+node that report one `address` and `group` are a share group. With `fabric`,
+a share group spans the trays whose L1 services peer: its ranks report one
+`group`, and each tray its own `address`. A rank with
 `fetch` on copies the prefix it misses from the other pools of its group
 before it computes it. A rank with `fetch` off copies nothing in, but its pool
 still publishes its blocks, and the other ranks of its group copy from it. A
 rank with a `share_ratio` below 1 keeps some blocks private, and its events do
-not say which.
+not say which. With a `store`, a rank with `fetch` on also loads from it what
+no pool of its group holds any more, and when its probe finds a block in
+neither, it publishes a `BlockRemoved` for that block with `medium` `CPU`: the
+store evicts on its own and reports to nobody outside its server.
 An ATOMesh router counts for a rank with `fetch` on what its group holds, and
 at `--kv-share-weight` above 0 scores it by that. It counts the blocks of a
 rank with `fetch` off for the other ranks of its group, and none of the blocks

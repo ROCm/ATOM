@@ -733,6 +733,68 @@ class TestThroughBlockManager:
         rank1.poll_shared_fetches()
         assert len(rank1._event_log) == 1
 
+    def test_a_block_the_group_and_its_store_miss_is_told_to_the_event_stream(
+        self, l1, monkeypatch, seq_factory
+    ):
+        """With a backing store under the pools, a rank reports the first block
+        of a probe that neither a pool of its group nor the store could supply
+        as removed from the `CPU` medium: the store evicts without telling a
+        consumer of the events (the Atomesh router), which learns here that
+        the block is gone. Without a store, nothing is reported."""
+        from types import SimpleNamespace
+
+        from atom.distributed.kv_events import BlockRemoved, BlockStored
+
+        cfg = MockConfig(
+            num_kvcache_blocks=32,
+            kv_cache_block_size=4,
+            enable_prefix_caching=True,
+            kv_events_config=SimpleNamespace(enable=True),
+        )
+        made = iter(range(8))
+
+        def make(config, num_blocks, *, on_evict=None, on_remap=None, **_):
+            return make_pool(
+                l1,
+                f"miss{next(made)}",
+                num_blocks,
+                on_evict=on_evict,
+                on_remap=on_remap,
+            )
+
+        monkeypatch.setattr(bm_module, "make_block_pool", make)
+        rank0, rank1, rank2 = BlockManager(cfg), BlockManager(cfg), BlockManager(cfg)
+        getattr(rank1.kv, "umbp", rank1.kv).reports_misses = True
+        tokens = list(range(20))
+        first = seq_factory(tokens)
+        rank0.allocate(first, 0)
+        rank0.hash_blocks(first, len(tokens))
+        settle(rank0.kv)
+
+        # Two more blocks than rank 0 holds: the probe stops at the sixth, and
+        # the seventh, the prompt's last, is never asked for.
+        longer = tokens + list(range(100, 108))
+        for rank in (rank1, rank2):
+            seq = seq_factory(longer)
+            assert rank.shared_prefix_pending(seq)
+            deadline = time.monotonic() + 10
+            while rank.kv.fetch_pending(seq.id):
+                assert time.monotonic() < deadline, "background fetch never landed"
+                time.sleep(0.001)
+                rank.poll_shared_fetches()
+        missed, copied = rank1._event_log
+        assert isinstance(missed, BlockRemoved) and isinstance(copied, BlockStored)
+        assert missed.medium == "CPU" and len(missed.block_hashes) == 1
+        assert len(copied.block_hashes) == 5
+        assert missed.block_hashes[0] not in copied.block_hashes
+        # The same probe on a rank whose server keeps no store.
+        (only,) = rank2._event_log
+        assert isinstance(only, BlockStored)
+        # A probe that finds everything it asks for misses nothing.
+        again = seq_factory(tokens + [200, 201])
+        rank1.shared_prefix_pending(again)
+        assert len(rank1._event_log) == 2
+
     def test_the_pool_is_asked_once_per_sequence(self, ranks, seq_factory):
         _, rank1 = ranks
         calls = []

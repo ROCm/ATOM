@@ -209,6 +209,12 @@ class KVBlockPool(ABC):
         """Whether a background copy for `owner` is still in flight."""
         return False
 
+    def take_fetch_misses(self) -> list[int]:
+        """The hashes `fetch_async` asked for since the last call that neither
+        another pool nor the backing store under the pools could supply, the
+        first of each ask. Empty for a backend without such a store."""
+        return []
+
     def poll_fetches(self) -> list[tuple[Hashable, list[int]]]:
         """Index what finished background copies brought in. Once per
         scheduling pass, before any prefix walk. For each owner whose copy
