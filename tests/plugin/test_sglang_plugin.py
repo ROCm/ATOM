@@ -107,7 +107,9 @@ def _make_sglang_sys_modules(
     mock_runtime_context.get_server_args = mock_server_args_mod.get_global_server_args
     # The in-effect load format: the raw one unless a test sets its own.
     raw_args = mock_server_args_mod.get_global_server_args.return_value
-    mock_runtime_context.get_model.return_value = _Obj(load_format=raw_args.load_format)
+    mock_runtime_context.get_model.return_value = _Obj(
+        load_format=getattr(raw_args, "load_format", None)
+    )
     mods = {
         "sglang": MagicMock(),
         "sglang.srt": MagicMock(),
