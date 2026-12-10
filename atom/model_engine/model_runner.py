@@ -1104,6 +1104,9 @@ class ModelRunner:
 
         if self.config.speculative_config and get_pp_group().is_last_rank:
             self.drafter = self._build_and_load_drafter()
+            # The drafter shares some of the model's weights and loads its own
+            # next to them.
+            self._diag_load_point("drafter_load", self.model, self.drafter)
             self.rejection_sampler = RejectionSampler(
                 synthetic_acceptance_rates=(
                     self.config.speculative_config.synthetic_acceptance_rates
@@ -1273,10 +1276,14 @@ class ModelRunner:
         model = build_model(config, model_class, device)
         load_start = time.perf_counter()
         loaded = load_weights(model, config)
+        # As read from the checkpoint, then as the hooks leave it: which of the
+        # two a weight that is wrong at post_load went wrong in.
+        self._diag_load_point("load_weights", model)
         # Here, not in load_weights: the weight-cache daemon loads through that
         # too, and what a hook does there (GPU state, module globals) would be
         # exported to clients, which run the hooks themselves on a cache hit.
         run_post_load_hooks(model)
+        self._diag_load_point("post_load_hooks", model)
         # The parameters the checkpoint wrote, by name; None if none was read.
         self._checkpoint_param_names = None if config.load_dummy else frozenset(loaded)
         load_elapsed = time.perf_counter() - load_start
@@ -1414,23 +1421,45 @@ class ModelRunner:
             raise RuntimeError("ATOM_DIAG_DIR is not set")
         watch = getattr(self, "_state_watch", None)
         if watch is None:
-            # Pipeline stages repeat the same TP ranks: name the stage too, as
-            # the profiler dir does, or stage 1 overwrites stage 0's file.
-            name = self.rank_name
-            if self.config.pipeline_parallel_size > 1:
-                pp_rank = self.config.parallel_config.pipeline_parallel_rank
-                name = f"pp{pp_rank}_{name}"
             watch = self._state_watch = StateWatch(
                 getattr(self, "model", None),
                 getattr(self, "drafter", None),
-                name,
+                self._diag_name(),
                 envs.ATOM_DIAG_DIR,
             )
         summary = watch.snapshot(tag, write)
-        if write or summary["changed"]:
-            log = logger.warning if summary["changed"] else logger.info
+        bad = summary["changed"] or summary["nonfinite_tensors"]
+        if write or bad:
+            log = logger.warning if bad else logger.info
             log(f"[{watch.rank_name}] state checksum: {summary}")
         return summary
+
+    def _diag_name(self) -> str:
+        # Pipeline stages repeat the same TP ranks: name the stage too, as the
+        # profiler dir does, or stage 1 overwrites stage 0's file.
+        if self.config.pipeline_parallel_size > 1:
+            pp_rank = self.config.parallel_config.pipeline_parallel_rank
+            return f"pp{pp_rank}_{self.rank_name}"
+        return self.rank_name
+
+    def _diag_load_point(self, tag: str, model, drafter=None) -> None:
+        """A loading-stage checkpoint, before `post_load`: the state as one
+        step of loading left it, for diffing against a passing run at the
+        same step, with weights holding NaN/Inf located and dumped. Only when
+        ATOM_DIAG_DIR is set; never blocks startup."""
+        if not envs.ATOM_DIAG_DIR:
+            return
+        from atom.utils.debug_helper.state_checksum import write_state_checksum
+
+        try:
+            summary = write_state_checksum(
+                model, drafter, self._diag_name(), tag, envs.ATOM_DIAG_DIR
+            )
+            log = logger.warning if summary["nonfinite_tensors"] else logger.info
+            log(f"[{self.rank_name}] state checksum: {summary}")
+        except (OSError, RuntimeError) as e:
+            logger.warning(f"[{self.rank_name}] {tag} checksum failed: {e}")
+        torch.cuda.empty_cache()
 
     def _diag_point(self, tag: str, write: bool = True) -> None:
         """A startup checkpoint of `state_checksum`, when ATOM_DIAG_DIR is

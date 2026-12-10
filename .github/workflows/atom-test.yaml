@@ -852,9 +852,10 @@ jobs:
           if-no-files-found: ignore
 
       # This run's per-rank checksums against the newest passing run's (main
-      # first) at the same points: post_load says whether the weights were
-      # loaded the same, post_eval whether they ended the same. Code that
-      # changes weight layout shows up here too. Reporting only.
+      # first) at the same points: the loading steps (as read, after the
+      # post-load hooks, after the drafter) and post_load say at which step
+      # the weights stopped matching, post_eval whether they ended the same.
+      # Code that changes weight layout shows up here too. Reporting only.
       - name: Compare checksums with a passing run
         if: always() && matrix.output_length_check
         continue-on-error: true
@@ -871,7 +872,7 @@ jobs:
           # report on the host side.
           report="${RUNNER_TEMP}/diag_baseline.txt"
           echo "Baseline: run ${base}" | tee "$report"
-          for tag in post_load post_eval; do
+          for tag in load_weights post_load_hooks drafter_load post_load post_eval; do
             python3 .github/scripts/diff_state_checksums.py \
               --dir accuracy_test_results/diag --base-dir "$base_dir" \
               --from "$tag" --to "$tag" --label "baseline ${tag}" | tee -a "$report"

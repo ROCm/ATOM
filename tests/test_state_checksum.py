@@ -148,3 +148,44 @@ def test_watch_reports_only_what_changed_since_the_last_point(tmp_path, monkeypa
     assert offset == 112 and torch.isnan(raw.view(torch.float32)).all()
     # Unchanged since the point before: nothing new reported.
     assert watch.snapshot("post_capture")["changed"] == 0
+
+
+def test_nonfinite_blocks_finds_indices_and_blocks(monkeypatch):
+    monkeypatch.setattr(sc, "BLOCK_BYTES", 16)
+    t = torch.zeros(40)  # 160 bytes, 4 floats per block
+    t[5], t[6], t[33] = float("nan"), float("inf"), float("-inf")
+    first, blocks = sc.nonfinite_blocks(t)
+    assert first == [5, 6, 33] and blocks == [1, 8]
+
+
+def test_written_checksum_locates_and_dumps_nonfinite(tmp_path, monkeypatch):
+    monkeypatch.setattr(sc, "BLOCK_BYTES", 16)
+    model = _model(0)
+    with torch.no_grad():
+        model.proj.weight[2, 1] = float("nan")  # element 17: bytes 68..72
+    out = sc.write_state_checksum(model, None, "rank_4", "load_weights", str(tmp_path))
+    assert out["nonfinite_tensors"] == 1
+    with open(tmp_path / "nonfinite_load_weights_rank_4.json") as f:
+        (entry,) = json.load(f)
+    assert entry["name"] == "model.proj.weight" and entry["nonfinite"] == 1
+    assert entry["first_indices"] == [17] and entry["first_positions"] == [[2, 1]]
+    assert [s[:2] for s in entry["spans"]] == [[64, 80]]
+    dump = torch.load(tmp_path / "dump_nonfinite_load_weights_rank_4.pt")
+    offset, raw = dump["model.proj.weight"][0]
+    assert offset == 64 and torch.isnan(raw.view(torch.float32)[1])
+
+
+def test_clean_weights_write_no_nonfinite_report(tmp_path):
+    out = sc.write_state_checksum(_model(0), None, "rank_0", "t", str(tmp_path))
+    assert out["nonfinite_tensors"] == 0
+    assert not list(tmp_path.glob("nonfinite_*"))
+
+
+def test_watch_reports_nonfinite_already_at_the_reference_once(tmp_path):
+    model = _model(0)
+    with torch.no_grad():
+        model.proj.weight[0, 0] = float("inf")
+    watch = sc.StateWatch(model, None, "rank_0", str(tmp_path))
+    assert watch.snapshot("post_load")["nonfinite_tensors"] == 1
+    assert (tmp_path / "nonfinite_post_load_rank_0.json").exists()
+    assert watch.snapshot("post_warmup")["nonfinite_tensors"] == 0
