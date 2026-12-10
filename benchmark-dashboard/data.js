@@ -1,144 +1,8 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796924355645,
+  "lastUpdate": 1796944091537,
   "repoUrl": "https://github.com/ROCm/ATOM",
   "entries": {
     "Benchmark": [
-      {
-        "commit": {
-          "author": {
-            "name": "PerryZhang01",
-            "username": "PerryZhang01",
-            "email": "Perry.Zhang@amd.com"
-          },
-          "committer": {
-            "name": "GitHub",
-            "username": "web-flow",
-            "email": "noreply@github.com"
-          },
-          "id": "5b744ee31797fab9023428d693899d19d7167564",
-          "message": "ci(vllm): benchmark the PR CI models at the SGLang concurrencies, drop GLM-5.2-MXFP4-MTP (#3230)\n\n* ci(vllm-benchmark): benchmark the PR CI models at the SGLang concurrencies\n\nThe nightly vLLM benchmark ran a model set of its own. It now runs the\nseven cells the vLLM plugin PR CI (atom-vllm-test.yaml) gates on, under\nthe same display names and with the same serve arguments and env:\nDeepSeek-V4-Flash TP4, GLM-5.2-MXFP4-MTP TP4, MiniMax-M3-MXFP4 EAGLE3\nTP4, Kimi-K3 DSpark DCP8 TP8, DeepSeek-V4.1-Flash DSpark TP4,\nGLM-5.3-Flash kpool MTP prefix-cache TP4 and Qwen3.5-397B-A17B-MXFP4 TP4.\n\nWhere a PR CI recipe is sized for GSM8K rather than for the benchmark\nshapes, the catalog widens it: V4.1-Flash and GLM-5.3-Flash take\n--max-model-len 16384 (8192 cannot hold 8192/1024 or 1024/8192), and\nGLM-5.3-Flash takes --max-num-seqs 64 so c=64 is not a queue behind 32\nrunning requests. V4-Flash, V4.1-Flash and GLM-5.3-Flash also list\n--trust-remote-code, which the launcher already passes to vllm serve;\nthe benchmark client reads it from extra_args to load the tokenizer.\n\nConcurrency defaults to 4,8,16,32,64, the SGLang benchmark's default,\nand the matrix no longer adds 128 and 256 to every model.\n\nEAGLE3 and DSpark load a separate draft checkpoint; the catalog names it\nin draft_model_path and the benchmark job downloads it next to the\ntarget, or points the speculative config at its hub id when there is\nno /models mount.\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\n\n* ci(vllm): drop GLM-5.2-MXFP4-MTP from the PR CI and the benchmark\n\nThe vLLM plugin PR CI no longer runs the GLM-5.2-MXFP4-MTP TP4 cell, and\nthe vLLM benchmark, which runs the PR CI's models, drops it with it: six\nmodels remain in both, and the scheduled benchmark matrix has 85 cells.\n\nThe benchmark catalog keeps the variant, with its env back as it was\nbefore this branch.\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\n\n---------\n\nCo-authored-by: perzhang <perzhang@amd.com>\nCo-authored-by: Claude Opus 5.5 <noreply@anthropic.com>",
-          "timestamp": "2026-11-12T12:40:30Z",
-          "url": "https://github.com/ROCm/ATOM/commit/5b744ee31797fab9023428d693899d19d7167564"
-        },
-        "date": 1794510933080,
-        "tool": "customBiggerIsBetter",
-        "benches": [
-          {
-            "name": "ATOM-vLLM::DeepSeek-R1-FP8 DP8+EP8 accuracy (GSM8K)",
-            "value": 0.9469,
-            "unit": "score",
-            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/43055307453 | Threshold: 0.93 | Baseline: 0.93 | BaselineModel: deepseek-ai/DeepSeek-R1-0528 | Docker: rocm/atom-dev:vllm-v0.31.0-nightly_20261111 | GPU: AMD Instinct MI355X | VRAM: 288GB | ROCm: 7.2.4 | strict-match: 0.9431 | fewshot: 3 | Model: /models/deepseek-ai/DeepSeek-R1-0528"
-          },
-          {
-            "name": "ATOM-vLLM::DeepSeek-V3.2-FP8 MTP TP4 accuracy (GSM8K)",
-            "value": 0.95,
-            "unit": "score",
-            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/43055307453 | Threshold: 0.93 | Docker: rocm/atom-dev:vllm-v0.31.0-nightly_20261111 | GPU: AMD Instinct MI355X | VRAM: 288GB | ROCm: 7.2.4 | strict-match: 0.9507 | fewshot: 20 | Model: /models/deepseek-ai/DeepSeek-V3.2"
-          },
-          {
-            "name": "ATOM-vLLM::DeepSeek-V3.2-FP8 PTPC TP4 accuracy (GSM8K)",
-            "value": 0.9454,
-            "unit": "score",
-            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/43055307453 | Threshold: 0.93 | Docker: rocm/atom-dev:vllm-v0.31.0-nightly_20261111 | GPU: AMD Instinct MI355X | VRAM: 288GB | ROCm: 7.2.4 | strict-match: 0.9462 | fewshot: 20 | Model: /models/amd/DeepSeek-V3.2-mtp-ptpc"
-          },
-          {
-            "name": "ATOM-vLLM::DeepSeek-V3.2-FP8 TP4 accuracy (GSM8K)",
-            "value": 0.9507,
-            "unit": "score",
-            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/43055307453 | Threshold: 0.93 | Docker: rocm/atom-dev:vllm-v0.31.0-nightly_20261111 | GPU: AMD Instinct MI355X | VRAM: 288GB | ROCm: 7.2.4 | strict-match: 0.9507 | fewshot: 20 | Model: /models/deepseek-ai/DeepSeek-V3.2"
-          },
-          {
-            "name": "ATOM-vLLM::DeepSeek-V3.2-FP8 TP8 accuracy (GSM8K)",
-            "value": 0.9553,
-            "unit": "score",
-            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/43055307453 | Threshold: 0.93 | Baseline: 0.956 | BaselineModel: deepseek-ai/DeepSeek-V3.2 | BaselineNote: 20-shot gsm8k reference from DeepSeek-V3.2 usage docs; nightly uses 20-shot to exercise sparse MLA. | Docker: rocm/atom-dev:vllm-v0.31.0-nightly_20261111 | GPU: AMD Instinct MI355X | VRAM: 288GB | ROCm: 7.2.4 | strict-match: 0.9553 | fewshot: 20 | Model: /models/deepseek-ai/DeepSeek-V3.2"
-          },
-          {
-            "name": "ATOM-vLLM::DeepSeek-V4.1-Flash DSpark TP4 accuracy (GSM8K)",
-            "value": 0.928,
-            "unit": "score",
-            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/43055307453 | Threshold: 0.91 | Baseline: 0.9253 | BaselineModel: deepseek-ai/DeepSeek-V4.1-Flash | BaselineNote: DeepSeek-V4.1 on the vLLM plugin. Three of these arguments are forced, not chosen: the runtime takes --kv-cache-dtype auto/bfloat16/nvfp4 and refuses the fp8 this harness supplies by default, prefix caching is refused because a block-table hit restores the compressed pages but not the per-request CSA2 state read alongside them (the harness already passes --no-enable-prefix-caching), and the two env vars are what keep cudagraph_mode at the FULL_AND_PIECEWISE the harness asks for instead of falling back to eager. max-model-len is 8192 because the checkpoint's own 1M would price the KV pool out of the box this was measured on. DSpark is fixed at 5 draft tokens by the model's config gate, and the draft is the target checkpoint's own mtp.* stages, so there is no separate draft model to point at. The draft needs its own kv_cache_dtype in the speculative config: it writes fp8_ds_mla onto the CacheConfig it would otherwise share with the target, which the target's gate then rejects. Baseline 0.9253 is the mean of two full 1319-question 20-shot runs of this recipe on fresh servers, 0.9249 and 0.9257 flexible-extract (strict within 0.0008 of flexible both times). Two runs, 0.08pp apart -- read that as a lower bound on the noise, not the noise. The non-speculative cell above measured 0.9303 the same way; the 0.5pp between them is well inside the 0.0072 standard error either run reports. The acceptance floors are the gate that matters here: verification is lossless w.r.t. the target, so a draft head that reads the wrong hidden states, or an output projection no checkpoint ever filled, leaves every answer correct and shows up only in these numbers. Measured 0.4729 and 0.4705 overall across the two runs, per position 0.7785/0.6243/0.4299/0.3214/0.2102 and 0.7898/0.6411/0.4248/0.3063/0.1906, against 0.008 overall when the target's LM head was not shared into the draft. The floors sit roughly 70% of measured, clear of both run-to-run movement and anything a broken draft can reach. Coverage boundary, since max-model-len reads like one and is not: 8192 is sized for the KV pool (the checkpoint's own max_position_embeddings is 1048576), not for what the indexer sees. Measured, the 20-shot prompts are 3411 tokens at p50 and 3736 at most, so the token-level selection is exercised -- index_topk is 512, picked out of ~3.4k, past a sliding_window of 128. The block-level candidate stage is not: candidate_topk_blocks (2048) x candidate_block_size (8) is 16384 tokens, which 8192 cannot reach, so that stage never discards anything here. Raising max-model-len would NOT close that -- gsm8k's prompts are 3.4k whatever the limit is. Covering it needs a long-context task, not a bigger flag. | Docker: rocm/atom-dev:vllm-v0.31.0-nightly_20261111 | GPU: AMD Instinct MI355X | VRAM: 288GB | ROCm: 7.2.4 | strict-match: 0.9287 | fewshot: 20 | Model: /models/deepseek-ai/DeepSeek-V4.1-Flash"
-          },
-          {
-            "name": "ATOM-vLLM::DeepSeek-V4.1-Flash TP4 accuracy (GSM8K)",
-            "value": 0.9303,
-            "unit": "score",
-            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/43055307453 | Threshold: 0.91 | Baseline: 0.9303 | BaselineModel: deepseek-ai/DeepSeek-V4.1-Flash | BaselineNote: DeepSeek-V4.1 on the vLLM plugin. Three of these arguments are forced, not chosen: the runtime takes --kv-cache-dtype auto/bfloat16/nvfp4 and refuses the fp8 this harness supplies by default, prefix caching is refused because a block-table hit restores the compressed pages but not the per-request CSA2 state read alongside them (the harness already passes --no-enable-prefix-caching), and the two env vars are what keep cudagraph_mode at the FULL_AND_PIECEWISE the harness asks for instead of falling back to eager. max-model-len is 8192 because the checkpoint's own 1M would price the KV pool out of the box this was measured on. Baseline 0.9303 flexible-extract (strict identical) is one full 1319-question 20-shot run of this exact recipe, driven by .github/scripts/atom_oot_test.sh itself rather than a stand-in. One run, so read it as a point and not as a noise estimate: the 0.91 bar leaves 2pp, and a single red should be rerun before it is believed. This is the non-speculative cell; the DSpark one below shares every other argument, so the pair isolates speculation. Coverage boundary, since max-model-len reads like one and is not: 8192 is sized for the KV pool (the checkpoint's own max_position_embeddings is 1048576), not for what the indexer sees. Measured, the 20-shot prompts are 3411 tokens at p50 and 3736 at most, so the token-level selection is exercised -- index_topk is 512, picked out of ~3.4k, past a sliding_window of 128. The block-level candidate stage is not: candidate_topk_blocks (2048) x candidate_block_size (8) is 16384 tokens, which 8192 cannot reach, so that stage never discards anything here. Raising max-model-len would NOT close that -- gsm8k's prompts are 3.4k whatever the limit is. Covering it needs a long-context task, not a bigger flag. | Docker: rocm/atom-dev:vllm-v0.31.0-nightly_20261111 | GPU: AMD Instinct MI355X | VRAM: 288GB | ROCm: 7.2.4 | strict-match: 0.9303 | fewshot: 20 | Model: /models/deepseek-ai/DeepSeek-V4.1-Flash"
-          },
-          {
-            "name": "ATOM-vLLM::GLM-4.7-FP8 MTP TP8 accuracy (GSM8K)",
-            "value": 0.9439,
-            "unit": "score",
-            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/43055307453 | Threshold: 0.92 | Docker: rocm/atom-dev:vllm-v0.31.0-nightly_20261111 | GPU: AMD Instinct MI355X | VRAM: 288GB | ROCm: 7.2.4 | strict-match: 0.9409 | fewshot: 3 | Model: /models/zai-org/GLM-4.7-FP8"
-          },
-          {
-            "name": "ATOM-vLLM::GLM-4.7-FP8 TP8 accuracy (GSM8K)",
-            "value": 0.934,
-            "unit": "score",
-            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/43055307453 | Threshold: 0.92 | Baseline: 0.9386 | BaselineModel: zai-org/GLM-4.7-FP8 | Docker: rocm/atom-dev:vllm-v0.31.0-nightly_20261111 | GPU: AMD Instinct MI355X | VRAM: 288GB | ROCm: 7.2.4 | strict-match: 0.9318 | fewshot: 3 | Model: /models/zai-org/GLM-4.7-FP8"
-          },
-          {
-            "name": "ATOM-vLLM::GLM-5.2-FP8 TP4 accuracy (GSM8K)",
-            "value": 0.9386,
-            "unit": "score",
-            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/43055307453 | Threshold: 0.92 | Baseline: 0.9447 | BaselineModel: zai-org/GLM-5.2-FP8 | BaselineNote: 20-shot GSM8K local-completions coverage for GLM-5.2-FP8 IndexShare; threshold follows the existing GLM-5.2 nightly gate until FP8 CI baseline is recalibrated. | Docker: rocm/atom-dev:vllm-v0.31.0-nightly_20261111 | GPU: AMD Instinct MI355X | VRAM: 288GB | ROCm: 7.2.4 | strict-match: 0.9378 | fewshot: 20 | Model: /models/zai-org/GLM-5.2-FP8"
-          },
-          {
-            "name": "ATOM-vLLM::GLM-5.2-MXFP4 TP4 accuracy (GSM8K)",
-            "value": 0.9295,
-            "unit": "score",
-            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/43055307453 | Threshold: 0.92 | Baseline: 0.9447 | BaselineModel: zai-org/GLM-5.2-FP8 | BaselineNote: 20-shot GSM8K local-completions coverage for GLM-5.2-MXFP4 IndexShare; threshold/baseline follow GLM-5.2-FP8 until MXFP4 CI baseline is calibrated. | Docker: rocm/atom-dev:vllm-v0.31.0-nightly_20261111 | GPU: AMD Instinct MI355X | VRAM: 288GB | ROCm: 7.2.4 | strict-match: 0.9303 | fewshot: 20 | Model: /models/amd/GLM-5.2-MXFP4"
-          },
-          {
-            "name": "ATOM-vLLM::Kimi-K2-Thinking-MXFP4 TP4 accuracy (GSM8K)",
-            "value": 0.9325,
-            "unit": "score",
-            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/43055307453 | Threshold: 0.9 | Docker: rocm/atom-dev:vllm-v0.31.0-nightly_20261111 | GPU: AMD Instinct MI355X | VRAM: 288GB | ROCm: 7.2.4 | strict-match: 0.9303 | fewshot: 3 | Model: /models/amd/Kimi-K2-Thinking-MXFP4-AttnFP8"
-          },
-          {
-            "name": "ATOM-vLLM::Kimi-K2-Thinking-MXFP4 TP8 accuracy (GSM8K)",
-            "value": 0.9356,
-            "unit": "score",
-            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/43055307453 | Threshold: 0.9 | Baseline: 0.9 | BaselineModel: amd/Kimi-K2-Thinking-MXFP4 | Docker: rocm/atom-dev:vllm-v0.31.0-nightly_20261111 | GPU: AMD Instinct MI355X | VRAM: 288GB | ROCm: 7.2.4 | strict-match: 0.9356 | fewshot: 3 | Model: /models/amd/Kimi-K2-Thinking-MXFP4-AttnFP8"
-          },
-          {
-            "name": "ATOM-vLLM::Kimi-K2.5-MXFP4 TP4 accuracy (GSM8K)",
-            "value": 0.9257,
-            "unit": "score",
-            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/43055307453 | Threshold: 0.92 | Docker: rocm/atom-dev:vllm-v0.31.0-nightly_20261111 | GPU: AMD Instinct MI355X | VRAM: 288GB | ROCm: 7.2.4 | strict-match: 0.9249 | fewshot: 3 | Model: /models/amd/Kimi-K2.5-MXFP4-AttnFP8"
-          },
-          {
-            "name": "ATOM-vLLM::Kimi-K2.5-MXFP4 TP8 accuracy (GSM8K)",
-            "value": 0.9303,
-            "unit": "score",
-            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/43055307453 | Threshold: 0.93 | Baseline: 0.93 | BaselineModel: amd/Kimi-K2.5-MXFP4 | BaselineNote: Reference value from recipes/atom_vllm/Kimi-K2.5.md | Docker: rocm/atom-dev:vllm-v0.31.0-nightly_20261111 | GPU: AMD Instinct MI355X | VRAM: 288GB | ROCm: 7.2.4 | strict-match: 0.9303 | fewshot: 3 | Model: /models/amd/Kimi-K2.5-MXFP4-AttnFP8"
-          },
-          {
-            "name": "ATOM-vLLM::Kimi-K3 TP8 accuracy (GSM8K)",
-            "value": 0.956,
-            "unit": "score",
-            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/43055307453 | Threshold: 0.95 | Baseline: 0.9553 | BaselineModel: moonshotai/Kimi-K3 | BaselineNote: Reference value from recipes/atom_vllm/Kimi-K3.md (TP8, 5-shot GSM8K flexible-extract). | Docker: rocm/atom-dev:vllm-v0.31.0-nightly_20261111 | GPU: AMD Instinct MI355X | VRAM: 288GB | ROCm: 7.2.4 | strict-match: 0.956 | fewshot: 5 | Model: /models/moonshotai/Kimi-K3"
-          },
-          {
-            "name": "ATOM-vLLM::MiniMax-M2.5 TP2 accuracy (GSM8K)",
-            "value": 0.9325,
-            "unit": "score",
-            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/43055307453 | Threshold: 0.92 | Docker: rocm/atom-dev:vllm-v0.31.0-nightly_20261111 | GPU: AMD Instinct MI355X | VRAM: 288GB | ROCm: 7.2.4 | strict-match: 0.931 | fewshot: 3 | Model: /models/MiniMaxAI/MiniMax-M2.5"
-          },
-          {
-            "name": "ATOM-vLLM::gpt-oss-120b TP1 accuracy (GSM8K)",
-            "value": 0.887,
-            "unit": "score",
-            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/43055307453 | Threshold: 0.88 | Baseline: 0.9 | BaselineModel: openai/gpt-oss-120b | Docker: rocm/atom-dev:vllm-v0.31.0-nightly_20261111 | GPU: AMD Instinct MI355X | VRAM: 288GB | ROCm: 7.2.4 | strict-match: 0.1888 | fewshot: 3 | Model: /models/openai/gpt-oss-120b"
-          },
-          {
-            "name": "ATOM-vLLM::gpt-oss-120b TP2 accuracy (GSM8K)",
-            "value": 0.8992,
-            "unit": "score",
-            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/43055307453 | Threshold: 0.88 | Baseline: 0.9 | BaselineModel: openai/gpt-oss-120b | Docker: rocm/atom-dev:vllm-v0.31.0-nightly_20261111 | GPU: AMD Instinct MI355X | VRAM: 288GB | ROCm: 7.2.4 | strict-match: 0.2274 | fewshot: 3 | Model: /models/openai/gpt-oss-120b"
-          }
-        ]
-      },
       {
         "commit": {
           "author": {
@@ -250052,6 +249916,64 @@ window.BENCHMARK_DATA = {
             "value": 0.9773,
             "unit": "score",
             "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/48588281575 | Threshold: 0.96 | Baseline: 0.9757 | BaselineModel: Qwen/Qwen3.8-Flash-Next-FP8 | BaselineNote: MI308 SGLang-ATOM Qwen3.8-Flash-Next TP2+EP on gfx942 192 GiB. Same 5-shot chat GSM8K bar as the MI355 Flash entry; BF16 KV and page-size 64 are required. | Docker: rocm/atom-dev:sglang-v0.5.22-nightly_20261210 | GPU: AMD Instinct MI308X | VRAM: 192GB | ROCm: 7.2.4 | strict-match: 0.9735 | fewshot: 5 | Model: /models/Qwen/Qwen3.8-Flash-Next-FP8"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "name": "ZhangLirong",
+            "username": "ZhangLirong-amd",
+            "email": "lirzhang@amd.com"
+          },
+          "committer": {
+            "name": "GitHub",
+            "username": "web-flow",
+            "email": "noreply@github.com"
+          },
+          "id": "f74a2976a8f7072959a3da68906dea131e411ee4",
+          "message": "perf(engram): cap the side-stream UVA lookup grid at 32 programs per layer (#4402)\n\n## Problem\n\nDuring prefill, `EngramStaging.start` forks the Engram hash/UVA lookup\nonto a side stream so it overlaps the early layers. The UVA gather\n(`UvaGather.__call__`) sizes its persistent grid as `min(ceil(num_rows /\n16), multi_processor_count)` programs per layer. At 16K tokens on MI355X\nthat is 256 x 2 layers = 512 persistent programs, which occupy nearly\nevery CU for the ~2.7 ms the gather takes. The compute stream it is\nmeant to overlap cannot get CUs: the first kernels of the forward stall\nbehind it.\n\n## Mechanism\n\nThe lookup reads rows from page-locked host memory over UVA. It is bound\nby host-memory latency and bandwidth, not by CU count, so most of those\nprograms sit waiting on the bus while holding a CU. `_uva_lookup_kernel`\nis a grid-stride loop (`tl.range(program_id(0) * BLOCK_R, num_rows,\nnum_programs(0) * BLOCK_R)`), so a smaller grid covers exactly the same\nrows with the same results; it only changes how many CUs the gather\nholds.\n\n## Change\n\n- `UvaGather.__call__` takes `max_programs: int = 0` (grid computed by a\nsmall `uva_grid` helper); `0` keeps the current grid, a positive value\ncaps the programs per layer.\n- `EngramStaging._lookup` takes `max_programs` from its caller. Only\ncore's prefill fork in `EngramStaging.start` passes\n`self.side_programs`; it is the one caller that knows the lookup\noverlaps compute.\n- The inline path (decode steps, or a graph window under\n`ATOM_GRAPH_SIDE_STREAMS=0` / `graph_records_single_stream()`) and the\nvLLM plugin's `_prefetch` (which forks on every step, decode included)\npass no cap, so their grid is unchanged.\n- New env `ATOM_ENGRAM_UVA_SIDE_PROGRAMS` (default `32`; `0` removes the\ncap and restores the old grid; a negative or non-integer value warns and\nkeeps 32), read once in `EngramStaging.__init__`. Documented in\n`docs/environment_variables.md`.\n- The cap only bounds the grid when a layer has more than 32 blocks of\n16 rows (more than 512 rows); smaller steps are untouched.\n\n## Measurements\n\nMI355X, DEP4, DeepSeek-V4.1-Flash, 4 concurrent 16K-token prefills, rank\n0 trace.\n\nUVA lookup kernel alone: 2.69 ms (256 programs/layer) -> 2.77 ms (32\nprograms/layer).\n\n| | uncapped (256 programs/layer) | cap 32 |\n|---|---|---|\n| `_stream_state_kernel` (compute stream, overlapped with the lookup) |\n2.2 ms | 0.07 ms |\n| first attention starts | 3.2 ms | 1.4 ms |\n| 16K forward (two chunks), per run | 213.3 / 213.9 / 214.3 / 214.4 ms |\n211.3 / 211.4 / 211.6 ms |\n| exposed Engram time | ~5.7 ms | ~3.1 ms |\n\nThe first consumer of the rows, `_engram_post_wkv`, starts ~6.6 ms into\nthe forward, so the slightly slower capped lookup still finishes well\nbefore it is needed.\n\nSweep of the cap (two runs each):\n- 16: the lookup itself slows to 4.2 ms (too few programs to cover host\nlatency); forward 212.0 / 212.2 ms.\n- 32: best (table above).\n- 48 / 64: smaller and less stable gains than 32.\n\nAlternative tried: giving the side stream its own hardware queue (the\nidea of #3441) was worse: ~218 ms per 16K forward in the same setup,\nwith or without the cap.\n\nRelated: #3441 (closed, own HW queue), #3440 (closed, HBM row cache),\n#3748 (merged, single-stream graph switch), #3188 (open, gfx1250\nquantized geometry for the uncapped grid; orthogonal). No earlier PR\ncaps the side-stream grid.\n\n## Decode / inline path\n\nUnchanged. Decode steps and single-stream graph windows look the rows up\ninline on the compute stream and keep one program per CU; there the\ngather is the compute stream's own work, so freeing CUs buys nothing.\nThe vLLM plugin's fork keeps the old grid too.\n\n## Risk\n\n- The value 32 is tuned on MI355X (gfx950, 256 CUs) with\nDeepSeek-V4.1-Flash at DEP4 and 16K prefills. Other GPUs / CU counts /\ntable shapes may prefer a different cap;\n`ATOM_ENGRAM_UVA_SIDE_PROGRAMS=0` restores the previous grid exactly.\n- Correctness risk is low: the kernel is a grid-stride loop, so any grid\n>= 1 writes every row exactly once with the same values.\n\n## Test plan\n\n- `tests/model_ops/engram/test_uva_side_grid.py`, loaded through\n`tests/aiter_stub.py` so the CPU lane runs it without Triton/AITER:\n- env parsing: default 32, empty -> 32, integers, `0`, negative /\nnon-integer warn and fall back to 32;\n- `uva_grid`: default is one program per CU, the cap bounds it, `0` is\nuncapped, never above the block count or CU count;\n- a Python emulation of the kernel's grid-stride loop writes every row\nexactly once and gives identical output for the default and the capped\ngrid;\n- `UvaGather.__call__` launches `(capped grid, layers)` with the Triton\nlaunch mocked;\n- `EngramStaging` built through `__init__` reads the env and its forked\nprefill lookup passes that cap; decode and single-stream graph windows\nrun inline uncapped; `_lookup` caps only when its caller asks; the vLLM\nplugin's `_prefetch` passes no cap.\n- `tests/model_ops/engram`, `tests/test_envs.py`,\n`tests/attentions/deepseek_v41/test_runtime_contract.py`.\n- `ruff check` and `black --check` on the changed files.\n\n---------\n\nCo-authored-by: Lirong Zhang <lirzhang@crsuse2-slog-005.us-east2-a.compute.internal>\nCo-authored-by: Lirong Zhang <lirzhang@crsuse2-slog-006.us-east2-a.compute.internal>",
+          "timestamp": "2026-12-10T14:53:44Z",
+          "url": "https://github.com/ROCm/ATOM/commit/f74a2976a8f7072959a3da68906dea131e411ee4"
+        },
+        "date": 1796944090639,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "ATOM-vLLM::DeepSeek-V3.2-FP8 MTP TP4 accuracy (GSM8K)",
+            "value": 0.9515,
+            "unit": "score",
+            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/48589138118 | Threshold: 0.93 | Docker: rocm/atom-dev:vllm-v0.31.0-nightly_20261210 | GPU: AMD Instinct MI355X | VRAM: 288GB | ROCm: 7.2.4 | strict-match: 0.9515 | fewshot: 20 | Model: /models/deepseek-ai/DeepSeek-V3.2"
+          },
+          {
+            "name": "ATOM-vLLM::DeepSeek-V3.2-FP8 PTPC TP4 accuracy (GSM8K)",
+            "value": 0.9477,
+            "unit": "score",
+            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/48589138118 | Threshold: 0.93 | Docker: rocm/atom-dev:vllm-v0.31.0-nightly_20261210 | GPU: AMD Instinct MI355X | VRAM: 288GB | ROCm: 7.2.4 | strict-match: 0.9469 | fewshot: 20 | Model: /models/amd/DeepSeek-V3.2-mtp-ptpc"
+          },
+          {
+            "name": "ATOM-vLLM::DeepSeek-V3.2-FP8 TP4 accuracy (GSM8K)",
+            "value": 0.9538,
+            "unit": "score",
+            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/48589138118 | Threshold: 0.93 | Docker: rocm/atom-dev:vllm-v0.31.0-nightly_20261210 | GPU: AMD Instinct MI355X | VRAM: 288GB | ROCm: 7.2.4 | strict-match: 0.9538 | fewshot: 20 | Model: /models/deepseek-ai/DeepSeek-V3.2"
+          },
+          {
+            "name": "ATOM-vLLM::DeepSeek-V3.2-FP8 TP8 accuracy (GSM8K)",
+            "value": 0.956,
+            "unit": "score",
+            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/48589138118 | Threshold: 0.93 | Baseline: 0.956 | BaselineModel: deepseek-ai/DeepSeek-V3.2 | BaselineNote: 20-shot gsm8k reference from DeepSeek-V3.2 usage docs; nightly uses 20-shot to exercise sparse MLA. | Docker: rocm/atom-dev:vllm-v0.31.0-nightly_20261210 | GPU: AMD Instinct MI355X | VRAM: 288GB | ROCm: 7.2.4 | strict-match: 0.9568 | fewshot: 20 | Model: /models/deepseek-ai/DeepSeek-V3.2"
+          },
+          {
+            "name": "ATOM-vLLM::MiniMax-M2.5 TP2 accuracy (GSM8K)",
+            "value": 0.9303,
+            "unit": "score",
+            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/48589138118 | Threshold: 0.92 | Docker: rocm/atom-dev:vllm-v0.31.0-nightly_20261210 | GPU: AMD Instinct MI355X | VRAM: 288GB | ROCm: 7.2.4 | strict-match: 0.9303 | fewshot: 3 | Model: /models/MiniMaxAI/MiniMax-M2.5"
+          },
+          {
+            "name": "ATOM-vLLM::MiniMax-M2.5 TP4 accuracy (GSM8K)",
+            "value": 0.9333,
+            "unit": "score",
+            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/48589138118 | Threshold: 0.92 | Docker: rocm/atom-dev:vllm-v0.31.0-nightly_20261210 | GPU: AMD Instinct MI355X | VRAM: 288GB | ROCm: 7.2.4 | strict-match: 0.928 | fewshot: 3 | Model: /models/MiniMaxAI/MiniMax-M2.5"
           }
         ]
       }
