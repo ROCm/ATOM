@@ -783,6 +783,12 @@ class EngineCore:
             # became ready during that forward. Its output still lands behind
             # the next launch.
             self.runner_mgr.call_func("wait_deferred_output", wait_out=True)
+            if envs.ATOM_PD_DEFER_HANDOFF_FIRST:
+                # The forward has finished: land its output (the held
+                # final-chunk requests hand off to the decoder) now, not
+                # behind the next launch, whose host-side forward call can
+                # take most of a prefill step. Local, no collective.
+                flush_owed_output(self)
         for hook in self.step_hooks:
             hook.before_schedule()
         result = self.scheduler.schedule()

@@ -285,6 +285,13 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "ATOM_PD_DEFER_SYNC_SCHEDULE": lambda: _flag_env(
         "ATOM_PD_DEFER_SYNC_SCHEDULE", "0"
     ),
+    # With ATOM_PD_DEFER_SYNC_SCHEDULE=1: 1 = after waiting for the forward in
+    # flight, take its deferred output and post-process it before schedule()
+    # (`flush_owed_output`), so finished prefills hand off one launch earlier.
+    # Default 0.
+    "ATOM_PD_DEFER_HANDOFF_FIRST": lambda: _flag_env(
+        "ATOM_PD_DEFER_HANDOFF_FIRST", "0"
+    ),
     # MoRIIO P/D, decode side: "read" (the decode pulls) or "write" (the
     # prefill pushes). Unset = kv_transfer_config's moriio_mode, else read.
     "ATOM_MORIIO_MODE": lambda: os.getenv("ATOM_MORIIO_MODE", ""),

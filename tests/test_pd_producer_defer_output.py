@@ -1438,3 +1438,37 @@ def test_sync_schedule_waits_before_schedule_only_on_a_deferred_producer(
     if flag == "1" and deferred_producer:
         expected.insert(0, ("wait_deferred_output", {"wait_out": True}))
     assert order == expected
+
+
+@pytest.mark.parametrize("owed", [False, True])
+def test_handoff_first_flushes_the_owed_output_before_schedule(
+    engine_mod, monkeypatch, owed
+):
+    """`ATOM_PD_DEFER_HANDOFF_FIRST=1`: after the wait, the owed output is
+    taken and landed before schedule(); nothing is taken when nothing is owed."""
+    monkeypatch.setenv("ATOM_PD_DEFER_SYNC_SCHEDULE", "1")
+    monkeypatch.setenv("ATOM_PD_DEFER_HANDOFF_FIRST", "1")
+    order = []
+    core = object.__new__(engine_mod.EngineCore)
+    core.kv_transfer_enabled = False
+    core.label = "Engine Core"
+    core.step_hooks = [
+        SimpleNamespace(before_schedule=lambda: order.append("before_schedule"))
+    ]
+    core.scheduler = SimpleNamespace(
+        _producer_watch=object(),
+        schedule=lambda: order.append("schedule"),
+        take_rejected=list,
+        owes_output=lambda: owed and "schedule" not in order,
+    )
+    core.runner_mgr = SimpleNamespace(
+        call_func=lambda name, *a, **k: order.append(name) or "out"
+    )
+    core._postprocess = lambda seqs, out, batch: order.append(("postprocess", out))
+    core._advance_idle_kv_transfer = lambda *a, **k: None
+    assert core._process_engine_step_inner() is False
+    expected = ["wait_deferred_output"]
+    if owed:
+        expected += ["flush_deferred_output", ("postprocess", "out")]
+    expected += ["before_schedule", "schedule"]
+    assert order == expected
