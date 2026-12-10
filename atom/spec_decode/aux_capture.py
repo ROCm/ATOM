@@ -10,18 +10,46 @@ from aiter.jit.utils.torch_guard import torch_compile_guard
 from atom.utils.forward_context import get_forward_context
 
 
+def _capture_current(get_tensor, write):
+    """Dispatch a target tap using the context live at execution time."""
+    ctx = get_forward_context().context
+    if ctx.is_draft:
+        return
+    tensor = get_tensor()
+    if tensor is None:
+        return
+    tokens = ctx.ubatch_token_order
+    if tokens is None:
+        start = ctx.ubatch_token_offset
+        tokens = slice(start, start + tensor.shape[0])
+    write(tensor, tokens)
+
+
 @torch_compile_guard(mutates_args=["buffer"], gen_fake=lambda tensor, buffer: None)
 def capture_aux(tensor: torch.Tensor, buffer: torch.Tensor) -> None:
-    """Read the live microbatch offset outside the compiled target region.
+    """Keep the live context read opaque to compiled fixed-buffer writes."""
 
-    Target and draft share embeddings. Draft invocations must not overwrite
-    the target's aux rows, and TBO microbatches must write disjoint slices.
-    """
-    ctx = get_forward_context().context
-    if not ctx.is_draft:
-        tokens = ctx.ubatch_token_order
-        if tokens is None:
-            start = ctx.ubatch_token_offset
-            buffer[start : start + tensor.shape[0]].copy_(tensor)
+    def write(value, tokens):
+        if isinstance(tokens, slice):
+            buffer[tokens].copy_(value)
         else:
-            buffer.index_copy_(0, tokens, tensor)
+            buffer.index_copy_(0, tokens, value)
+
+    _capture_current(lambda: tensor, write)
+
+
+def aux_hook(extract, destination):
+    """Bind a fixed buffer or an eager callback once when installing a tap."""
+    if isinstance(destination, torch.Tensor):
+
+        def hook(module, _inputs, output):
+            tensor = extract(output, module)
+            if tensor is not None:
+                capture_aux(tensor, destination)
+
+    else:
+
+        def hook(module, _inputs, output):
+            _capture_current(lambda: extract(output, module), destination)
+
+    return hook

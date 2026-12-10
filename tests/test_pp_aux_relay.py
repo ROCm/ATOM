@@ -51,7 +51,9 @@ _CTX = types.SimpleNamespace(
 def _forward_context():
     _CTX.is_draft, _CTX.ubatch_token_offset = False, 0
     fc = types.SimpleNamespace(context=_CTX)
-    with mock.patch("atom.spec_decode.drafter.get_forward_context", return_value=fc):
+    with mock.patch(
+        "atom.spec_decode.aux_capture.get_forward_context", return_value=fc
+    ):
         yield _CTX
 
 
@@ -191,12 +193,10 @@ def test_last_stage_arms_only_its_own_taps():
     )
     drafter = types.SimpleNamespace(
         _aux_capture_spec=lambda: spec,
-        config=types.SimpleNamespace(enable_tbo=False),
         max_num_tokens=4,
         device="cpu",
         dtype=torch.float32,
     )
-    drafter._make_aux_hook = lambda i, e: Drafter._make_aux_hook(drafter, i, e)
     Drafter.arm_aux_capture(drafter, target)
     assert [b.shape[0] for b in drafter._aux_buffers] == [0, 0, 4]
     assert not target.embed_tokens._forward_hooks

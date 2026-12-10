@@ -3024,7 +3024,6 @@ class ModelRunner:
                 batch.num_scheduled_tokens,
                 batch.total_seqs_num,
                 batch.total_tokens_num_prefill,
-                envs.ATOM_TBO_PREFILL_MIN_TOKENS,
             )
         return prefill_tbo_vote(batch.total_tokens_num_prefill)
 

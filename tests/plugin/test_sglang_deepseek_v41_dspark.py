@@ -1465,13 +1465,13 @@ class _ToyWrapper(torch.nn.Module):
 @pytest.fixture
 def target_forward(monkeypatch):
     """ATOM's forward context as a target forward sees it."""
-    from atom.spec_decode import drafter
+    from atom.spec_decode import aux_capture
 
     context = SimpleNamespace(
         is_draft=False, ubatch_token_order=None, ubatch_token_offset=0
     )
     monkeypatch.setattr(
-        drafter, "get_forward_context", lambda: SimpleNamespace(context=context)
+        aux_capture, "get_forward_context", lambda: SimpleNamespace(context=context)
     )
     return context
 

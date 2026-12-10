@@ -133,7 +133,7 @@ class V41DSparkTargetSurface:
         # The draft's own spec, as native's drafter installs it (input taps;
         # it refuses a tap at an Engram layer, read before its injection).
         spec = self.draft.target_aux_capture_spec(ids, int(hf.hidden_size))
-        install_aux_taps(wrapper.model, spec, ids, self._make_hook)
+        install_aux_taps(wrapper.model, spec, ids, self._capture_into)
         self.layer_ids = ids
         self.aux_width = len(ids) * int(hf.hidden_size)
         wrapper.capture_aux_hidden_states = True
@@ -155,9 +155,7 @@ class V41DSparkTargetSurface:
 
     # -- per forward -----------------------------------------------------
 
-    def _make_hook(self, layer_id, extract):
-        from atom.spec_decode.drafter import _aux_hook
-
+    def _capture_into(self, layer_id):
         def write(tensor, tokens):
             if (
                 not isinstance(tokens, slice)
@@ -174,7 +172,7 @@ class V41DSparkTargetSurface:
                 )
             self._rows[layer_id] = tensor
 
-        return _aux_hook(extract, write)
+        return write
 
     def begin_forward(self) -> None:
         if self.layer_ids is None:

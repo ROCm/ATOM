@@ -1389,7 +1389,7 @@ def test_the_warm_marks_its_context_as_a_draft(monkeypatch):
     """A capture bakes every Python branch taken while it is made.
 
     `is_draft` gates the aux-capture hook away from the draft's own forward
-    (`Drafter._make_aux_hook`), and the draft shares the target's embedding --
+    (`install_aux_taps`), and the draft shares the target's embedding --
     so a warm that leaves it False records that hook copying the draft's own
     embedding over the buffer it exists to protect, on every replay after.
     """

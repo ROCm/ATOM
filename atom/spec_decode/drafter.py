@@ -21,7 +21,7 @@ from atom.distributed.pcp_utils import (
 )
 from atom.model_loader.loader import load_model
 from atom.models.utils import PPMissingLayer
-from atom.spec_decode.aux_capture import capture_aux
+from atom.spec_decode.aux_capture import aux_hook
 from atom.spec_decode.draft_graph import DraftGraph
 from atom.utils import CpuGpuBuffer, resolve_obj_by_qualname
 from atom.utils.forward_context import (
@@ -172,38 +172,11 @@ def _identity_extract(output: Any, _module: nn.Module) -> torch.Tensor:
     return output[0] if isinstance(output, tuple) else output
 
 
-def _aux_hook(extract, write):
-    """A target-layer forward hook handing ``write(tensor, tokens)`` the tap's
-    aux tensor and the step's tokens it is for (a slice, or a split decode
-    micro-batch's packed positions), on target forwards only."""
-
-    def _hook(module, _inputs, output):
-        ctx = get_forward_context().context
-        # Target forwards only. The `-1` tap sits on the embedding, which the
-        # draft model shares — its forward_spec would otherwise clobber these
-        # rows with noise-token embeddings.
-        if ctx.is_draft:
-            return
-        tensor = extract(output, module)
-        if tensor is None:
-            return
-        # Under TBO this hook fires once per micro-batch on its own tokens --
-        # writing at token 0 unconditionally would make the ubatches overwrite
-        # each other.
-        tokens = ctx.ubatch_token_order
-        if tokens is None:
-            offset = ctx.ubatch_token_offset
-            tokens = slice(offset, offset + tensor.shape[0])
-        write(tensor, tokens)
-
-    return _hook
-
-
 def install_aux_taps(
-    target_model: nn.Module, spec: AuxCaptureSpec, layer_ids, make_hook
+    target_model: nn.Module, spec: AuxCaptureSpec, layer_ids, destination_for
 ):
     """Hook each of ``layer_ids`` (a subset of ``spec.layer_ids``) on the target
-    with ``make_hook(lid, extract)``.
+    with the buffer or write callback returned by ``destination_for(lid)``.
 
     Reference convention (deepspec validate_target_layer_ids): ``spec``'s ids
     must be strictly increasing and each in {-1} U [0, n_layers). Each id
@@ -231,7 +204,7 @@ def install_aux_taps(
             if lid == -1
             else (layers[lid], spec.extract)
         )
-        hook = make_hook(lid, extract)
+        hook = aux_hook(extract, destination_for(lid))
         if lid != -1 and spec.capture == "input":
 
             def pre_hook(module, inputs, hook=hook):
@@ -617,9 +590,7 @@ class Drafter(abc.ABC):
             target_model,
             spec,
             own,
-            lambda lid, extract: self._make_aux_hook(
-                spec.layer_ids.index(lid), extract
-            ),
+            lambda lid: self._aux_buffers[spec.layer_ids.index(lid)],
         )
         self._captures_aux = True
         logger.info(
@@ -630,25 +601,6 @@ class Drafter(abc.ABC):
     def captures_aux(self) -> bool:
         """Did `arm_aux_capture` tap target layers for this drafter?"""
         return self._captures_aux
-
-    def _make_aux_hook(self, buf_idx: int, extract):
-        buffer = self._aux_buffers[buf_idx]
-
-        if self.config.enable_tbo:
-            # A compiled microbatch must read its live offset, not the offset
-            # of the microbatch that first traced the target layer.
-            def hook(module, _inputs, output):
-                tensor = extract(output, module)
-                if tensor is not None:
-                    capture_aux(tensor, buffer)
-
-            return hook
-
-        def write(tensor, tokens):
-            # In-place write into the fixed buffer (cudagraph-safe).
-            buffer[tokens] = tensor
-
-        return _aux_hook(extract, write)
 
     def aux_for(self, target_hidden_states: torch.Tensor) -> list[torch.Tensor] | None:
         """The target aux hidden states captured during the last forward,

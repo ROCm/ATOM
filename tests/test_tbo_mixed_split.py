@@ -25,17 +25,15 @@ Three properties, none of them obvious from either function alone:
 Everything here is pure arithmetic -- no GPU, no model.
 """
 
-import ast
 import itertools
-from dataclasses import dataclass, replace
-from pathlib import Path
+from dataclasses import dataclass
 from types import SimpleNamespace
 
 import numpy as np
 import pytest
+from aiter_stub import atom_without_aiter
 
 from atom.utils.tbo.ubatch_splitting import (
-    cut_prefill_ubatches,
     split_mixed_token_midpoint,
 )
 from atom.utils.tbo.ubatching import mixed_tbo_vote
@@ -76,7 +74,7 @@ _REFUSED = [
 def test_precompute_and_slices_agree(n_pref_seqs, pref_len, n_dec_seqs):
     """Property 1: the reported ub0/ub1 are the sizes actually produced."""
     toks, n_reqs, n_ps, n_pt = _mixed(n_pref_seqs, pref_len, n_dec_seqs)
-    _, can_split, ub0, ub1 = mixed_tbo_vote(toks, n_reqs, n_pt, 0)
+    _, can_split, ub0, ub1 = mixed_tbo_vote(toks, n_reqs, n_pt)
     assert can_split
 
     slices = split_mixed_token_midpoint(n_reqs, n_ps, n_pt, toks)
@@ -94,7 +92,7 @@ def test_decode_heavy_is_refused_by_both(n_pref_seqs, pref_len, n_dec_seqs):
     its peers' two.
     """
     toks, n_reqs, n_ps, n_pt = _mixed(n_pref_seqs, pref_len, n_dec_seqs)
-    _, can_split, ub0, ub1 = mixed_tbo_vote(toks, n_reqs, n_pt, 0)
+    _, can_split, ub0, ub1 = mixed_tbo_vote(toks, n_reqs, n_pt)
     assert can_split is False
     assert (ub0, ub1) == (0, 0)
     assert split_mixed_token_midpoint(n_reqs, n_ps, n_pt, toks) is None
@@ -149,42 +147,27 @@ def test_ubatch0_pure_prefill_ubatch1_mixed(n_pref_seqs, pref_len, n_dec_seqs):
 def test_too_small_to_split():
     toks = np.asarray([1], dtype=np.int64)
     assert split_mixed_token_midpoint(1, 0, 0, toks) is None
-    _, can_split, _, _ = mixed_tbo_vote(toks, 1, 0, 0)
+    _, can_split, _, _ = mixed_tbo_vote(toks, 1, 0)
     assert can_split is False
 
 
-def test_min_token_bar_keys_off_prefill_only():
+def test_min_token_bar_keys_off_prefill_only(monkeypatch):
     """A decode tail must not talk a small prefill past the min-token bar.
 
     Prefill-dominated (so the batch IS splittable) but far below the 8192 bar:
     can_split says yes, meets_min_tokens says not worth it.
     """
+    monkeypatch.setenv("ATOM_TBO_PREFILL_MIN_TOKENS", "8192")
     toks, n_reqs, _, n_pt = _mixed(1, 100, 50)  # 100 prefill, 50 decode
-    meets_min, can_split, _, _ = mixed_tbo_vote(toks, n_reqs, n_pt, 8192)
+    meets_min, can_split, _, _ = mixed_tbo_vote(toks, n_reqs, n_pt)
     assert can_split is True
     assert meets_min is False
 
 
 @pytest.fixture
 def runner_cut():
-    path = Path(__file__).resolve().parents[1] / "atom/model_engine/model_runner.py"
-    tree = ast.parse(path.read_text(encoding="utf-8"))
-    method = next(
-        n
-        for n in ast.walk(tree)
-        if isinstance(n, ast.FunctionDef) and n.name == "_cut_ubatches"
-    )
-    scope = {
-        "ForwardMode": SimpleNamespace,
-        "ScheduledBatch": SimpleNamespace,
-        "replace": replace,
-        "split_mixed_token_midpoint": split_mixed_token_midpoint,
-        "cut_prefill_ubatches": cut_prefill_ubatches,
-    }
-    exec(  # noqa: S102 - execute the repository's CPU method without GPU imports
-        compile(ast.Module(body=[method], type_ignores=[]), str(path), "exec"), scope
-    )
-    return scope["_cut_ubatches"]
+    with atom_without_aiter() as load:
+        yield load("atom.model_engine.model_runner").ModelRunner._cut_ubatches
 
 
 @dataclass
@@ -264,7 +247,7 @@ def test_precompute_and_split_agree_on_random_batches():
                 ub1,
             ]
 
-        _, can, ub0, ub1 = mixed_tbo_vote(toks, n, n_pref_tokens, 0)
+        _, can, ub0, ub1 = mixed_tbo_vote(toks, n, n_pref_tokens)
         slices = split_mixed_token_midpoint(n, n_pref, n_pref_tokens, toks)
         assert can == (slices is not None)
         if can:
