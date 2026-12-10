@@ -1390,3 +1390,51 @@ def test_a_decoding_request_beside_a_held_one_counts(seq_factory):
     assert decoding.id not in sched._inflight_token_block
     assert sched.has_running_decode()
 
+
+# -- `ATOM_PD_DEFER_SYNC_SCHEDULE` ---------------------------------------------
+
+
+def test_wait_deferred_output_waits_only_when_owed(runner_mod):
+    """Waits for the owed step's copy event, takes nothing: the next forward
+    (or an idle flush) still returns that output."""
+    synced = []
+    event = SimpleNamespace(synchronize=lambda: synced.append(1))
+    owed = {"v": False}
+    entry = (None, event, None)
+    proc = SimpleNamespace(owes_prev_output=lambda: owed["v"], token_ids_cpu=[entry])
+    runner = SimpleNamespace(tokenID_processor=proc)
+    wait = runner_mod.ModelRunner.wait_deferred_output
+    assert wait(runner) is False and not synced
+    owed["v"] = True
+    assert wait(runner) is True and synced == [1]
+    assert proc.token_ids_cpu == [entry]
+
+
+@pytest.mark.parametrize("flag", ["0", "1"])
+@pytest.mark.parametrize("deferred_producer", [False, True])
+def test_sync_schedule_waits_before_schedule_only_on_a_deferred_producer(
+    engine_mod, monkeypatch, flag, deferred_producer
+):
+    monkeypatch.setenv("ATOM_PD_DEFER_SYNC_SCHEDULE", flag)
+    order = []
+    core = object.__new__(engine_mod.EngineCore)
+    core.kv_transfer_enabled = False
+    core.label = "Engine Core"
+    core.step_hooks = [
+        SimpleNamespace(before_schedule=lambda: order.append("before_schedule"))
+    ]
+    core.scheduler = SimpleNamespace(
+        _producer_watch=object() if deferred_producer else None,
+        schedule=lambda: order.append("schedule"),
+        take_rejected=list,
+        owes_output=lambda: False,
+    )
+    core.runner_mgr = SimpleNamespace(
+        call_func=lambda name, *a, **k: order.append((name, k))
+    )
+    core._advance_idle_kv_transfer = lambda *a, **k: None
+    assert core._process_engine_step_inner() is False
+    expected = ["before_schedule", "schedule"]
+    if flag == "1" and deferred_producer:
+        expected.insert(0, ("wait_deferred_output", {"wait_out": True}))
+    assert order == expected

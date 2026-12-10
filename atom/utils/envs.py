@@ -276,6 +276,15 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "ATOM_PD_PRODUCER_DEFER_OUTPUT": lambda: _flag_env(
         "ATOM_PD_PRODUCER_DEFER_OUTPUT", "0"
     ),
+    # A P/D producer under deferred output (`is_deferred_pd_producer`; every
+    # paged producer, a recurrent state one only with
+    # `ATOM_PD_PRODUCER_DEFER_OUTPUT=1`): 1 = wait for the forward in flight
+    # before each schedule() (`ModelRunner.wait_deferred_output`), so the next
+    # batch forms from what became ready during that forward; its output still
+    # lands behind the next launch. Default 0. No effect on any other engine.
+    "ATOM_PD_DEFER_SYNC_SCHEDULE": lambda: _flag_env(
+        "ATOM_PD_DEFER_SYNC_SCHEDULE", "0"
+    ),
     # MoRIIO P/D, decode side: "read" (the decode pulls) or "write" (the
     # prefill pushes). Unset = kv_transfer_config's moriio_mode, else read.
     "ATOM_MORIIO_MODE": lambda: os.getenv("ATOM_MORIIO_MODE", ""),

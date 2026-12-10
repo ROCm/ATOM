@@ -836,6 +836,13 @@ MLA and MiniMax share the staging pool lifecycle, landing receiver and failure
 handling described above; the peer topology selects ownership and the region
 layout selects bytes.
 
+## P/D producer deferred output
+
+| Variable | Type | Default | Description |
+|----------|------|---------|-------------|
+| **ATOM_PD_PRODUCER_DEFER_OUTPUT** | bool | 0 | P/D prefill (`kv_producer`, PP=1) whose attention keeps recurrent state (Kimi-K3, the GDN hybrids, DeepSeek-V4.1 CSA2). Default 0: such a producer runs undeferred and hands off prompt-end state plus T0. 1: it defers output like every other role and holds each handoff request while its T0 is in flight (`Scheduler._inflight_token_block`) instead of decoding it (`defers_output`). Paged producers always defer; PP never does. On DeepSeek-V4.1-Flash P/D with a Mooncake Store at c2048, 1 alone cut throughput about 17%; see `ATOM_PD_DEFER_SYNC_SCHEDULE`. |
+| **ATOM_PD_DEFER_SYNC_SCHEDULE** | bool | 0 | A P/D producer under deferred output (every paged producer; a recurrent state one only with `ATOM_PD_PRODUCER_DEFER_OUTPUT=1`). 1: before each `schedule()` the engine waits until the forward in flight has finished (`ModelRunner.wait_deferred_output`, a host wait on that step's output copy event; the output is not taken, the next forward still returns it). The next prefill batch then forms from the requests and Store loads that became ready during that forward, as on an undeferred producer, while the deferred output's postprocess still overlaps the next forward. Without it a deferred producer schedules one forward early: smaller batches, a longer P queue and a lower HBM prefix hit rate. Adds one host sync point per step. No effect on an undeferred producer or any other engine. **Measured:** DeepSeek-V4.1-Flash P/D (P 2×DEP4 with a Mooncake Store, D DEP8) on MI355X, AgentX c2048, with `ATOM_PD_PRODUCER_DEFER_OUTPUT=1`: throughput +0.5–0.7% and TTFT p50 -12% against the undeferred producer, where `ATOM_PD_PRODUCER_DEFER_OUTPUT=1` alone loses 16.6% throughput and has 4.4× its TTFT p50. |
+
 ## P/D concurrent dispatch (late KV)
 
 | Variable | Type | Default | Description |

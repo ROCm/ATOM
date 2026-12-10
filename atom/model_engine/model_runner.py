@@ -4648,6 +4648,17 @@ class ModelRunner:
             logprobs=logprobs_map,
         )
 
+    def wait_deferred_output(self) -> bool:
+        """`ATOM_PD_DEFER_SYNC_SCHEDULE`: block until the previous step's
+        deferred ids reached the host, i.e. its forward finished, without
+        taking them (the next forward still returns them). Whether a forward
+        was waited for."""
+        processor = self.tokenID_processor
+        if not processor.owes_prev_output():
+            return False
+        processor.token_ids_cpu[0][1].synchronize()
+        return True
+
     @torch.inference_mode()
     def flush_deferred_output(self) -> ScheduledBatchOutput:
         """A step that forwards nothing: the previous step's deferred output,
