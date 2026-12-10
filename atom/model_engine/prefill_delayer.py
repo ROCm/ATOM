@@ -1189,12 +1189,12 @@ class PrefillDelayer:
         if any_partial and self._hold_ticks >= self.partial_max_ticks:
             return self._fire("partial", g_pending)
 
-        # Each prefillable rank counts fresh and remaining partial tokens up
-        # to max_num_batched_tokens before reserving decode rows. A decode
-        # completion that only frees admission capacity leaves the stall count
-        # running. The cap can hide new work, so arrivals also restart the
-        # count. A change in the number of prefillable ranks restarts it too,
-        # so ticks held unaligned never release an aligned forward.
+        # Cross-DP counts fresh and remaining partial tokens per prefillable
+        # rank up to max_num_batched_tokens before reserving decode rows.
+        # Freeing decode capacity alone leaves that estimate unchanged. Local
+        # coalescing uses the admission probe, bounded by budget and free slots.
+        # These limits can hide new work, so arrivals also restart the count.
+        # A change in the number of prefillable ranks restarts it on alignment.
         if self._work_changed(g_queued_prefill, n_prefillable, g_arrived):
             self._stall_count = 0
         else:
