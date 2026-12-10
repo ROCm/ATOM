@@ -13,12 +13,14 @@ bound is exclusive.
 import pytest
 import torch
 
+from atom.model_ops import sparse_indexer_chunk as chunk
 from atom.model_ops.sparse_indexer_chunk import (
     _BUFFER_DESCRIPTOR_LIMIT_BYTES,
     capped_logits_rows,
     decode_band_rows,
     flat_view,
     indexer_qsplit_world,
+    paged_plane_capacity,
     plane_rows,
     sparse_indexer_row_chunk,
 )
@@ -177,6 +179,60 @@ def test_the_max_batch_band_covers_every_smaller_batch(budget, next_n):
     held = decode_band_rows(max_rows, _GLM52_WIDTH, next_n)
     for bs in range(1, 513):
         assert decode_band_rows(bs * next_n, _GLM52_WIDTH, next_n, held) <= held
+
+
+_DCP8_PREFILL_ROWS = 16384 // 8  # a rank's share of a 16K-token step
+
+
+def _band_edges(rows, cap_bytes, max_width):
+    """Widths at which a band of up to `rows` rows changes height: the
+    widest one each height allows, and the next. The plane's rows only fall
+    with the width, so a band that fits at those fits throughout."""
+    widths = {1, max_width}
+    for height in range(1, rows + 1):
+        edge = (cap_bytes - 1) // (4 * height)
+        widths.update(w for w in (edge, edge + 1) if 1 <= w <= max_width)
+    return sorted(widths)
+
+
+@pytest.mark.parametrize("budget_mb", [0, 1, 512, 1024, 2048])
+def test_the_paged_plane_holds_the_budget_s_band_at_every_width(budget, budget_mb):
+    # DCP's FP4 prefill bands are as wide as the step's longest row, so a
+    # plane held for them must hold the budget's band at any width up to the
+    # model length -- above all just under 2**18 columns, where 2048 rows
+    # fill the cap -- or it would cut steps into more bands than without it.
+    budget(budget_mb)
+    capacity = paged_plane_capacity(_DCP8_PREFILL_ROWS, _GLM52_WIDTH)
+    cap_bytes = _BUFFER_DESCRIPTOR_LIMIT_BYTES
+    if budget_mb:
+        cap_bytes = min(cap_bytes, budget_mb << 20)
+    if budget_mb != 1:  # one row of 2**20 columns is already past 1 MiB
+        assert _logits_bytes(capacity, 1) < cap_bytes
+    for width in _band_edges(_DCP8_PREFILL_ROWS, cap_bytes, _GLM52_WIDTH):
+        for rows in (1, 127, 128, 129, 1000, 2047, 2048):
+            band = decode_band_rows(rows, width, 1)
+            assert decode_band_rows(rows, width, 1, capacity // width) == band
+            assert band * width <= capacity
+
+
+def test_the_dcp8_prefill_plane_is_just_under_2gib(budget):
+    capacity = paged_plane_capacity(_DCP8_PREFILL_ROWS, _GLM52_WIDTH)
+    assert capacity == (_BUFFER_DESCRIPTOR_LIMIT_BYTES - 1) // 4
+    # a short model length needs no more than its rows of it
+    assert paged_plane_capacity(_DCP8_PREFILL_ROWS, 8192) == 2048 * 8192
+
+
+def test_the_paged_plane_holds_every_band_of_a_small_cap(budget, monkeypatch):
+    # Every row count and width, against a cap a few rows of the widest fill.
+    monkeypatch.setattr(chunk, "_BUFFER_DESCRIPTOR_LIMIT_BYTES", 40_000)
+    rows, max_width = 40, 3000
+    capacity = paged_plane_capacity(rows, max_width)
+    for width in range(1, max_width + 1):
+        held = capacity // width
+        for r in range(1, rows + 1):
+            band = decode_band_rows(r, width, 1)
+            assert decode_band_rows(r, width, 1, held) == band
+            assert band * width <= capacity
 
 
 def test_flat_view_shares_the_workspace_and_refuses_to_grow():

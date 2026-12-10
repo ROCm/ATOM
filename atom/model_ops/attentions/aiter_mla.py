@@ -95,7 +95,11 @@ from atom.model_ops.indexer.workspace import (
     concat_passes,
     dcp_gather_index,
 )
-from atom.model_ops.sparse_indexer_chunk import LogitsWorkspace, plane_capacity
+from atom.model_ops.sparse_indexer_chunk import (
+    LogitsWorkspace,
+    paged_plane_capacity,
+    plane_capacity,
+)
 from atom.model_ops.sparse_indexer_fp4 import (
     fp4_index_scale_rows,
     sparse_indexer_fp4_enabled,
@@ -1018,11 +1022,20 @@ class AiterMLAMetadataBuilder(CommonAttentionBuilder):
         if self.is_sparse:
             sfc = config.compilation_config.static_forward_context
             # One logits plane for every indexer layer, allocated before the memory
-            # profile: decode rows (not DCP's) are cut to it, FP8 prefill rows packed.
+            # profile: decode rows (not DCP's) are cut to it, FP8 prefill rows packed,
+            # and under ATOM_DCP_FP4_PREFILL_PLANE a DCP rank's FP4 prefill rows.
             capacity = 0
             if self._publishes_decode_index_rows():
                 capacity = plane_capacity(
                     self.max_bs * max_seqlen_qo, self._index_decode_width()
+                )
+            elif self._holds_dcp_fp4_prefill_plane():
+                capacity = paged_plane_capacity(
+                    cdiv(
+                        cdiv(self.max_num_batched_tokens, get_pcp_world_size()),
+                        self.dcp_world_size,
+                    ),
+                    config.max_model_len,
                 )
             if self._concat_prefill_scored():
                 capacity = max(capacity, self._alloc_prefill_concat())
@@ -3219,6 +3232,19 @@ class AiterMLAMetadataBuilder(CommonAttentionBuilder):
             block_tables, 0, batch_ids[:running_tokens].clamp(min=0), out=rows
         )
         attn_metadata.token_block_tables = rows
+
+    def _holds_dcp_fp4_prefill_plane(self) -> bool:
+        """Whether the plane is held for DCP's FP4 prefill rows
+        (`ATOM_DCP_FP4_PREFILL_PLANE`): DCP's decode scores in its fused
+        exchange and has none, so without it every indexer call of a prefill
+        allocates a plane as wide as the step's longest row."""
+        return (
+            envs.ATOM_DCP_FP4_PREFILL_PLANE
+            and self.is_sparse
+            and self.dcp_world_size > 1
+            and self._indexer_fp4
+            and self.index_kpool == 1
+        )
 
     def _concat_prefill_scored(self) -> bool:
         """Whether a prefill scores FP8 index rows against its requests' keys

@@ -710,6 +710,18 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "ATOM_SPARSE_INDEXER_LOGITS_BUDGET_MB": lambda: int(
         os.getenv("ATOM_SPARSE_INDEXER_LOGITS_BUDGET_MB", "2048")
     ),
+    # Under DCP, hold the FP4 prefill indexer's logits plane for the server's
+    # life (a rank's rows of a step at any width up to max_model_len, within
+    # the budget above: just under 2 GiB for Kimi-K3.1 DCP8), allocated before
+    # the memory profile, instead of allocating one per indexer call. The per
+    # call plane is as wide as the step's longest row, so a long chunked
+    # prefill asks for a larger one every step and the caching allocator keeps
+    # them all, outside the KV budget (LLM-Booster#564). Same bands and
+    # launches, only another home for the logits. Changes the memory plan: at
+    # the same utilization the KV pool shrinks by the plane. Off by default.
+    "ATOM_DCP_FP4_PREFILL_PLANE": lambda: (
+        os.getenv("ATOM_DCP_FP4_PREFILL_PLANE", "0") == "1"
+    ),
     # DeepSeek-V4 prefill indexer under plain TP: each TP rank scores and
     # top-ks only every TP-th query row (each against the full key set) and the
     # [rows, topk] results are all-gathered back over TP. The indexer is
