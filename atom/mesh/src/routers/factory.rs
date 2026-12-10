@@ -115,3 +115,54 @@ impl RouterFactory {
         Ok(Box::new(router))
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        config::types::{PolicyConfig, RouterConfig},
+        core::prepare_pool::PreparePoolRuntime,
+        policies::{CacheAwarePolicy, TierWeights},
+    };
+
+    /// The policy each pool of a PD router is given counts the KV tiers at the router's
+    /// weights, as its default policy does: the registry creates the pools' policies too.
+    #[tokio::test]
+    async fn the_policies_of_a_pd_routers_pools_take_its_tier_weights() {
+        let cache_aware = PolicyConfig::CacheAware {
+            cache_threshold: 0.5,
+            balance_abs_threshold: 32,
+            balance_rel_threshold: 1.1,
+            eviction_interval_secs: 0,
+            max_tree_size: 100,
+        };
+        let mode = RoutingMode::PrefillDecode {
+            prefill_urls: vec![("http://prefill:8000".to_string(), None)],
+            decode_urls: vec!["http://decode:8000".to_string()],
+            prefill_policy: None,
+            decode_policy: None,
+            encode: Default::default(),
+        };
+        let config = RouterConfig {
+            kv_storage_weight: 0.25,
+            ..RouterConfig::new(mode, cache_aware)
+        };
+        let weights = config.kv_tier_weights();
+        assert_ne!(weights, TierWeights::default());
+        let runtime = PreparePoolRuntime::new(config.resolved_prepare_pool().unwrap()).unwrap();
+        let ctx = AppContext::from_config(config, 5, runtime.handle()).await;
+        let ctx = Arc::new(ctx.unwrap());
+        RouterFactory::install_pd_policies(&ctx);
+        let registry = &ctx.policy_registry;
+        for policy in [
+            registry.get_prefill_policy(),
+            registry.get_decode_policy(),
+            registry.get_encode_policy(),
+        ] {
+            // The pool's own policy, not the default one it falls back to.
+            assert!(!Arc::ptr_eq(&policy, &registry.get_default_policy()));
+            let cache_aware = policy.as_any().downcast_ref::<CacheAwarePolicy>().unwrap();
+            assert_eq!(cache_aware.tier_weights(), weights);
+        }
+    }
+}
