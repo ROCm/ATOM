@@ -348,6 +348,92 @@ def test_carried_selections_come_from_layers_that_do_not_run_on_the_rows():
 
 
 @cuda
+def test_recorded_decoder_queries_read_live_mixed_and_decode_peer_windows():
+    """Replay a finishing prefill recording on mixed and decode-only tails.
+    Exercise the real row gather, request graph, SWA indices and output rows."""
+    from atom.model_ops.attentions.deepseek_v41.indices import fill_step_indptrs
+    from atom.models.deepseek_v41.config import AttentionMode, LayerAttentionSpec
+    from atom.models.deepseek_v41.decoder_graph import DecoderGraph
+    from tests.attentions.deepseek_v41.helpers import decoder_publisher
+
+    cache = _cache(window=8)
+    publish = decoder_publisher(cache, 4, 32, 4, "cuda")
+    graph = DecoderGraph(SimpleNamespace(decoder_specs=(), parallel_config=None))
+    window = LayerAttentionSpec(1, 0, AttentionMode.WINDOW)
+    hidden = torch.arange(32, device="cuda", dtype=torch.float32).view(1, 32, 1)
+    forward = SimpleNamespace(
+        context=SimpleNamespace(forward_mode=SimpleNamespace(req_graphs=False)),
+        dp_metadata=None,
+        attn_metadata=SimpleNamespace(step=None),
+        tr_graph=None,
+    )
+
+    def queries(forward, plan, stages, rows, fused):
+        q = plan.queries()
+        q.index.indptrs = fill_step_indptrs(
+            q.index, cache.geometry, cache.indptr_buffers
+        )
+        _, prefix, _, extend = q.indices(cache, window)
+        values = rows[0][:, 0].index_select(0, q.rows)
+        return torch.stack(
+            (values.int(), q.positions.int(), prefix.diff(), extend.diff())
+        )
+
+    graph._decode = queries
+
+    def prepare(lengths, positions, finals, num_prefills):
+        step = _forward_step(
+            cache,
+            lengths,
+            positions,
+            finals,
+            lambda s, tables: publish(s, tables, num_prefills=num_prefills),
+        )
+        forward.attn_metadata.step = step
+        return step.decoder
+
+    capture = prepare([8] * 4, [0] * 4, [True] * 4, 4)
+    stream = torch.cuda.Stream()
+    stream.wait_stream(torch.cuda.current_stream())
+    with torch.cuda.stream(stream):
+        graph.run(forward, capture, hidden, ())
+        forward.tr_graph = "record_req"
+        graph.run(forward, capture, hidden, ())
+    torch.cuda.current_stream().wait_stream(stream)
+    assert graph.graph.keys() == [4]
+    forward.tr_graph = None
+    for lengths, pos, finals, prefills, expected in (
+        # Continuing chunk, finishing prefill, decode anchor at position 47.
+        (
+            [3, 9, 1],
+            [0, 20, 47],
+            [False, True, False],
+            2,
+            [[11, 12], [28, 47], [0, 7], [8, 1]],
+        ),
+        # Two ordinary decodes. Both read their committed window.
+        ([1, 1], [2, 15], [False, False], 0, [[0, 1], [2, 15], [2, 7], [1, 1]]),
+    ):
+        plan = prepare(lengths, pos, finals, prefills)
+        forward.context.forward_mode.req_graphs = False
+        eager = graph.run(forward, plan, hidden, ()).clone()
+        forward.context.forward_mode.req_graphs = True
+        replay = graph.run(forward, plan, hidden, ())
+        torch.testing.assert_close(replay, eager, rtol=0, atol=0)
+        assert replay[:, :2].tolist() == expected
+        assert plan.last_rows.tolist() == expected[0]
+
+    # A rank with no finishing requests replays that same graph. All four
+    # padded queries have empty attention lists and no output or KV row.
+    plan = prepare([3], [30], [False], 1)
+    assert not plan.tail.requests and plan.filled == plan.last_rows.numel() == 0
+    assert plan.filled_gpu.item() == plan.finishing_gpu.item() == 0
+    assert plan.tail.cu_seqlens_q.tolist() == [0] * 5
+    replay = graph.run(forward, plan, hidden, ())
+    assert replay[2:].tolist() == [[0] * 4, [0] * 4]
+
+
+@cuda
 @pytest.mark.parametrize("dtype", ["bf16", "fp8", "fp4"])
 def test_a_recorded_decoder_window_writer_preserves_an_idle_ranks_cache(dtype):
     from atom.model_ops.attentions.deepseek_v41.cache import PagedAttentionCache
@@ -460,6 +546,7 @@ def _forward(lengths, **overrides):
         is_prefill=True,
         is_dummy_run=False,
         is_draft=False,
+        forward_mode=None,
         running_tokens_are_unified=False,
     )
     forward = SimpleNamespace(
@@ -594,7 +681,9 @@ def test_a_replayed_history_marks_image_positions_dead(image):
 PARALLEL = SimpleNamespace(data_parallel_size=2, data_parallel_rank=0)
 
 
-def _dp_forward(sizes, prefill, *, final=1, tbo=False, is_prefill=True, capture=False):
+def _dp_forward(
+    sizes, prefill, *, final=1, tbo=False, is_prefill=True, capture=False, uniform=False
+):
     """Rank 0's forward context in a DP step whose sync reported ``prefill``
     per rank and ``final`` as its largest finishing-request count."""
     sync = SimpleNamespace(
@@ -608,7 +697,11 @@ def _dp_forward(sizes, prefill, *, final=1, tbo=False, is_prefill=True, capture=
         scheduled_tokens=sizes[0],
         running_tokens_across_dp=tuple(sizes),
         running_tokens_are_unified=False,
-        forward_mode=None if capture else SimpleNamespace(sync=sync),
+        forward_mode=(
+            None
+            if capture
+            else SimpleNamespace(sync=sync, uniform_decoder_tail=uniform)
+        ),
     )
     return ForwardContext(
         context=context,
@@ -655,6 +748,30 @@ def test_a_capture_runs_every_rank_on_the_tail():
     forward = _dp_forward([384, 384], (True, True), capture=True)
     stages = decoder_stages(forward, PARALLEL, 384, 3, replaying=True)
     assert _tables(stages) == ((384, 384), (3, 3))
+
+
+@pytest.mark.parametrize("rank", range(4))
+def test_mixed_decoder_graph_matches_both_recorded_stages_on_every_rank(rank):
+    # A local mixed extend, an ordinary decode, a pure prefill, and an idle
+    # rank following its peers' prefill phase. All replay one recording.
+    phases = (True, False, True, True)
+    parallel = SimpleNamespace(data_parallel_size=4, data_parallel_rank=rank)
+    forward = _dp_forward([512] * 4, phases, is_prefill=phases[rank], uniform=True)
+    recorded = _dp_forward([256] * 4, [True] * 4, capture=True)
+    actual = decoder_stages(forward, parallel, 256, 2, replaying=True)
+    capture = decoder_stages(recorded, parallel, 256, 2, replaying=True)
+    assert _tables(actual) == _tables(capture) == ((256,) * 4, (2,) * 4)
+    assert (actual[0].local_tokens, actual[1].local_tokens) == (256, 2)
+    local = _forward(
+        [1],
+        **{
+            "ctx.is_prefill": phases[rank],
+            "ctx.forward_mode": forward.context.forward_mode,
+            "step.decode": not phases[rank],
+            "step.running_tokens": 512,
+        },
+    )
+    assert replayable(local, 512)
 
 
 def test_a_decode_capture_runs_every_row():

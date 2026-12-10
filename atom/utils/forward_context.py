@@ -191,6 +191,10 @@ class ForwardMode:
     # The DP group replays request graphs as one this step: a decode's whole
     # forward (`use_cudagraph`), a prefill's decoder (`DecoderGraph`).
     req_graphs: bool = False
+    # In a group spanning prefill and ordinary decode, every rank uses the
+    # recorded prefill decoder's two stages. A decode-only peer gathers one
+    # row per request into its tail and still samples its ordinary decode rows.
+    uniform_decoder_tail: bool = False
     # The step's TBO micro-batches, cut once on the settled shape
     # (`ModelRunner._cut_ubatches`): the attention backends lay each
     # micro-batch's metadata out from it and the wrapper runs it. None when
@@ -224,6 +228,7 @@ class ForwardMode:
         graph_shapes: Container[tuple[int, int]] | None = None,
         tbo_decode: bool = False,
         tbo_decode_graphs: bool = False,
+        decoder_peer_graph_sizes: Container[int] = (),
     ) -> "ForwardMode":
         """Run the step's DP collective and settle its shape from the result.
 
@@ -362,6 +367,12 @@ class ForwardMode:
         token_graph = cls._pad_to_token_graph(
             graphable, sync, running_tokens_per_dp_rank
         )
+        # A heterogeneous group can replay the prefill decoder only when it
+        # has the recorded request bucket and every rank can use the
+        # same two collective widths. Leave whole-decode dispatch unchanged.
+        uniform_decoder_tail = bool(
+            token_graph and not req_graphs and running_bs in decoder_peer_graph_sizes
+        )
         if token_graph:
             running_tokens = token_graph
         if unified:
@@ -380,7 +391,8 @@ class ForwardMode:
             sync=sync,
             token_graph=bool(token_graph) or (decode_recorded and graphable),
             prefill_token_graph=bool(token_graph),
-            req_graphs=req_graphs,
+            req_graphs=req_graphs or uniform_decoder_tail,
+            uniform_decoder_tail=uniform_decoder_tail,
         )
 
     @staticmethod

@@ -452,17 +452,15 @@ class DeepseekV41MetadataBuilder(CommonAttentionBuilder):
         return max(1, left // self.geometry.paged_bytes)
 
     def step_needs_eager(self, batch):
-        """True when the step's rows cannot all be packed at once: a captured
-        graph scores one band, so such a step runs eagerly, in bands. Also for
-        a native mixed extend, or a prefill carrying images: neither has a
-        captured forward.
+        """An image prefill or a step needing several score bands runs eagerly.
+
+        A text mixed extend uses the prefill token graph: its eager attention
+        regions read the live request layout, including the one-token decodes.
 
         A row sees at most its request's context; shared prefixes, counted
         once in the pool, are why the pool-sized buffer can fall short.
         """
-        if getattr(batch, "is_mixed", False) or (
-            batch.total_tokens_num_prefill > 0 and batch.multimodal_data
-        ):
+        if batch.total_tokens_num_prefill > 0 and batch.multimodal_data:
             return True
         return not self.score_workspace.fits(
             batch.num_scheduled_tokens, batch.context_lens
@@ -1260,6 +1258,18 @@ class DeepseekV41MetadataBuilder(CommonAttentionBuilder):
             metadata.cu_seqlens_q[1 : batch.total_seqs_num + 1] - 1
         )
         return metadata, positions
+
+    def prepare_decoder_peer(self, metadata, running_bs):
+        """Stage a decode-only rank's ordinary rows in the group's recorded
+        decoder tail. Its encoder, compression and sampler keep the local
+        decode layout. Every tail row sees its own committed window."""
+        metadata.step.decoder = self._publish_decoder(
+            metadata.step,
+            metadata.block_table_rows,
+            metadata.cache,
+            running_bs,
+            num_prefills=0,
+        )
 
     # Every launch outside the model's eager regions is sized by the token
     # count alone, so a prefill may pad to a recorded token-graph bucket.

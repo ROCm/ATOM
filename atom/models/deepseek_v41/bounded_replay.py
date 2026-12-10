@@ -121,12 +121,12 @@ def replayable(forward, running_tokens: int) -> bool:
     microbatches compute every row.
     """
     context, metadata = forward.context, forward.attn_metadata
-    if (
-        context is None
-        or not context.is_prefill
-        or context.is_draft
-        or forward.ubatch_slices is not None
-    ):
+    if context is None or context.is_draft or forward.ubatch_slices is not None:
+        return False
+    # A decode-only peer keeps its native encoder step. It publishes a
+    # one-row-per-request tail only for a common prefill decoder recording.
+    peer = getattr(context.forward_mode, "uniform_decoder_tail", False)
+    if not context.is_prefill and not peer:
         return False
     # Workers clear ubatch_slices to prevent recursive splitting. Their live
     # TBO context still identifies them, including the child at token offset 0.
@@ -138,7 +138,7 @@ def replayable(forward, running_tokens: int) -> bool:
     return (
         step is not None
         and step.decoder is not None
-        and not step.decode
+        and (not step.decode or peer)
         and running_tokens == step.running_tokens
     )
 
@@ -304,6 +304,8 @@ def decoder_stages(forward, parallel_config, width: int, requests: int, replayin
         prefill = (context.is_prefill,) * len(across)
     elif mode.sync.tbo_collective_active:
         return None, None
+    elif mode.uniform_decoder_tail:
+        prefill = (True,) * len(across)
     else:
         prefill = mode.sync.prefill_across_dp
     if not any(prefill):

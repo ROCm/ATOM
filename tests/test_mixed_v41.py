@@ -159,7 +159,6 @@ def test_mixed_extend_preserves_two_layouts_and_commits_each_request(
     # The runner has already published the one local decode input row.
     stage_query_layout(builder, [1], 1, 1)
     owner.begin()
-    assert builder.step_needs_eager(batch)
     metadata, positions = builder.build(batch, 4, 12, 6, is_prefill=True)
     builder.prepare_model_inputs(torch.arange(10), metadata)
     owner.finish()
@@ -190,6 +189,55 @@ def test_mixed_extend_preserves_two_layouts_and_commits_each_request(
         assert tail.request_floors.tolist() == starts
         assert tail.swa_replay_start.tolist() == starts + [0] * (4 - len(starts))
         assert tail.block_tables[len(starts) - 1, 0].item() == 6
+
+    # Same token and request buckets, a shorter continuation of 82 and two decodes.
+    # 47 now follows 16; sampling and cache writes follow their new rows.
+    batch.req_ids = (82, 16, 47)
+    batch.num_scheduled_tokens = np.array([2, 1, 1], np.int32)
+    batch.total_tokens_num = 4
+    batch.total_seqs_num_prefill = 1
+    batch.total_tokens_num_decode = batch.total_seqs_num_decode = 2
+    batch.context_lens = [37, 7, 12]
+    batch.block_tables = [BlockTable([1, 4]), BlockTable([6]), BlockTable([3])]
+    batch.state_slots_committed = [2, 3, 0]
+    batch.is_final_chunk = [True, False, False]
+    stage_query_layout(builder, [1, 1], 2, 2)
+    owner.begin()
+    metadata, positions = builder.build(batch, 4, 12, 3, is_prefill=True)
+    builder.prepare_model_inputs(torch.arange(12), metadata)
+    owner.finish()
+    assert metadata.step.slots.tolist() == [2, 3, 0, 0]
+    assert metadata.cu_seqlens_q.tolist() == [0, 2, 3, 4, 4]
+    assert metadata.batch_id_per_q_token.tolist() == [0, 0, 1, 2] + [-1] * 8
+    assert positions.tolist() == [35, 36, 6, 11] + [0] * 8
+    assert metadata.sampled_token_indices.tolist() == [1, 2, 3]
+    assert var["cu_seqlens_q"].gpu[:3].tolist() == [0, 1, 2]
+    assert cache.cursor[:, 0].tolist() == [12, 111, 37, 7]
+    if bounded:
+        live = metadata.step.decoder
+        assert live.tail_rows.data_ptr() == plan.tail_rows.data_ptr()
+        assert live.tail.swa_replay_start.data_ptr() == tail.swa_replay_start.data_ptr()
+        assert live.last_rows.tolist() == [1, 2, 3]
+        assert live.tail.swa_replay_start.tolist() == [35, 0, 0, 0]
+
+        # A pure decode peer joins the same request graph. Both stored floors
+        # must be overwritten and its output rows stay native decode rows.
+        reqs = (
+            PagedRequest(47, 12, 0, 1, 0, (3,)),
+            PagedRequest(82, 37, 1, 1, 2, (1, 4)),
+        )
+        step = prepare_step(reqs, "cpu", is_prefill=False)
+        peer = SimpleNamespace(
+            step=step, cache=cache, block_table_rows=[r.block_ids for r in reqs]
+        )
+        owner.begin()
+        builder.prepare_decoder_peer(peer, 4)
+        owner.finish()
+        assert step.decode and step.decoder.tail.is_prefill
+        assert live.tail.swa_replay_start.tolist() == [0, 0, 0, 0]
+        assert live.tail_rows[:2].tolist() == step.decoder.last_rows.tolist() == [0, 1]
+        assert live.tail.positions[:2].tolist() == [12, 37]
+        assert live.tail.slots.tolist() == [0, 2, 0, 0]
 
 
 @pytest.mark.parametrize("fail", [False, True])
@@ -293,32 +341,48 @@ def test_profile_releases_arena_held_by_engram_overlap(builder, monkeypatch, fai
     assert overlap.step is None
 
 
-@pytest.mark.parametrize("local", ["mixed", "decode", "idle"])
-def test_dp_mixed_vote_keeps_all_ranks_eager(builder, monkeypatch, local):
+@pytest.mark.parametrize("local", ["mixed", "prefill", "decode", "idle"])
+@pytest.mark.parametrize("case", ["replay", "workspace", "image", "no_bucket", "eager"])
+def test_dp_mixed_step_uses_a_common_prefill_bucket(builder, monkeypatch, local, case):
     from test_forward_mode import _batch, _decide, _fake_sync
 
     mixed = local == "mixed"
     seqs = 2 if local != "idle" else 0
-    batch = _batch(
-        seqs=seqs, tokens=5 if mixed else seqs, prefill_tokens=4 if mixed else 0
-    )
+    prefill = 4 if mixed else seqs if local == "prefill" else 0
+    batch = _batch(seqs=seqs, tokens=5 if mixed else seqs, prefill_tokens=prefill)
     batch.is_mixed = mixed
-    batch.multimodal_data = {}
+    batch.multimodal_data = {0: object()} if mixed and case == "image" else {}
     batch.context_lens = [8] * seqs
     if mixed:
         batch.num_scheduled_tokens = np.array([4, 1], np.int32)
         batch.total_seqs_num_prefill = batch.total_tokens_num_decode = 1
-    builder.score_workspace = SimpleNamespace(fits=lambda *args: True)
+    builder.score_workspace = SimpleNamespace(
+        fits=lambda *args: not (mixed and case == "workspace")
+    )
     vote = builder.step_needs_eager(batch)
-    assert vote == mixed
+    veto = case in ("workspace", "image")
+    assert vote == (mixed and veto)
     _fake_sync(
         monkeypatch,
         peer_tokens=2 if mixed else 5,
         peer_bs=2,
         peer_prefill=not mixed,
-        peer_needs_eager=not mixed,
+        peer_needs_eager=not mixed and veto,
     )
-    mode = _decide(batch, dp_size=2, dp_group=object(), step_needs_eager=vote)
-    assert mode.sync.any_rank_needs_eager
-    assert not mode.use_cudagraph and not mode.token_graph and not mode.req_graphs
+    heights = np.zeros(2, np.int32)
+    mode = _decide(
+        batch,
+        dp_size=2,
+        dp_group=object(),
+        step_needs_eager=vote,
+        enforce_eager=case == "eager",
+        prefill_buckets=(4,) if case == "no_bucket" else (4, 8, 16),
+        running_tokens_per_dp_rank=heights,
+    )
+    assert bool(mode.sync.any_rank_needs_eager) == veto
+    assert not mode.use_cudagraph
+    assert mode.token_graph == mode.prefill_token_graph == (case == "replay")
+    if case == "replay":
+        assert mode.running_tokens == 8
+        assert heights.tolist() == [8, 8]
     assert mode.is_prefill == (local != "decode")

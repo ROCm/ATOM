@@ -50,9 +50,8 @@ def _batch(*, seqs, tokens=None, prefill_tokens=0, q=1):
     )
 
 
-def _decide(batch=None, captured_tokens=None, **kw):
-    """``captured_tokens``: the decode token buckets recorded, which `decide`
-    reads off `TokenGraph`."""
+def _decide(batch=None, captured_tokens=None, prefill_buckets=(), **kw):
+    """Supply the phase-specific token buckets recorded for this test."""
     base = {
         "batch": batch if batch is not None else _batch(seqs=8, q=1),
         "dp_size": 1,
@@ -71,7 +70,7 @@ def _decide(batch=None, captured_tokens=None, **kw):
     merged.setdefault(
         "running_tokens_per_dp_rank", np.zeros(merged["dp_size"], dtype=np.int32)
     )
-    sizes = {"decode": tuple(captured_tokens or ())}
+    sizes = {"decode": tuple(captured_tokens or ()), "prefill": prefill_buckets}
     with mock.patch.object(
         TokenGraph,
         "captured_sizes",
@@ -599,6 +598,42 @@ def test_every_prefilling_rank_replays_the_groups_bucket():
     """An idle peer's dummy prefill (one row) replays the prefilling rank's
     bucket: ranks on different buckets hung the group."""
     assert _bucket(_graph_sync([300, 1], (1, 1))) == (384, [384, 384])
+
+
+@pytest.mark.parametrize("local_prefill", [False, True])
+@pytest.mark.parametrize(
+    "sizes,buckets,veto,expected",
+    [
+        ((4,), (16,), False, True),
+        ((2,), (16,), False, False),
+        ((4,), (), False, False),
+        ((4,), (16,), True, False),
+    ],
+)
+def test_only_a_group_with_both_buckets_shares_the_recorded_decoder_tail(
+    monkeypatch, local_prefill, sizes, buckets, veto, expected
+):
+    batch = _batch(
+        seqs=4,
+        tokens=9 if local_prefill else 4,
+        prefill_tokens=8 if local_prefill else 0,
+    )
+    _fake_sync(
+        monkeypatch,
+        peer_tokens=4 if local_prefill else 9,
+        peer_bs=4,
+        peer_prefill=not local_prefill,
+        peer_needs_eager=veto,
+    )
+    mode = _decide(
+        batch,
+        dp_size=2,
+        dp_group=object(),
+        prefill_buckets=buckets,
+        decoder_peer_graph_sizes=sizes,
+    )
+    assert mode.uniform_decoder_tail == mode.req_graphs == expected
+    assert mode.is_prefill == local_prefill and not mode.use_cudagraph
 
 
 def test_no_token_graph_when_a_rank_refuses_or_exceeds_the_largest_bucket():
