@@ -96,6 +96,18 @@ _TL_DTYPES = {
 }
 
 
+def uva_grid(
+    num_rows: int, block: int, sms: int, max_programs: int | None = None
+) -> int:
+    """The programs a layer of `_uva_lookup_kernel`: one a ``block`` of rows,
+    at most one a CU (``sms``), at most ``max_programs`` when that is set
+    (None or 0: no cap)."""
+    grid = min(-(-num_rows // block), sms)
+    if max_programs:
+        grid = min(grid, max_programs)
+    return grid
+
+
 class UvaGather:
     """The UVA gather of a run of host tables (one launch for all of them),
     bound once: each table's registered shard (``table.enable_uva()``) as a
@@ -146,6 +158,7 @@ class UvaGather:
         head_start: int,
         local_heads: int,
         total_heads: int,
+        max_programs: int | None = None,
     ) -> None:
         """Fill `out` ([layers, tokens, local_heads, head_dim], device) from
         `ids` ([layers, tokens, total_heads]), a layer's from its table.
@@ -154,6 +167,10 @@ class UvaGather:
         index and skips the ones outside its shard, so no index exchange is
         needed. Heads this rank does not own are left as zeros for the
         caller's all-gather.
+
+        `max_programs` caps the programs a layer (the grid's first axis);
+        None or 0 keeps the default, one a CU. The kernel strides over the
+        rows, so the cap changes how many CUs the gather holds, not its result.
         """
         tokens = ids.shape[1]
         num_rows = tokens * local_heads
@@ -166,7 +183,7 @@ class UvaGather:
                 f"{tuple(ids.shape)}, expected {want}"
             )
         block = 16
-        grid = min(-(-num_rows // block), self._sms)
+        grid = uva_grid(num_rows, block, self._sms, max_programs)
         _uva_lookup_kernel[(grid, self.layers)](
             self.rows,
             ids,

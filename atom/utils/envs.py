@@ -1748,6 +1748,18 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "ATOM_ENGRAM_OVERLAP": lambda: os.getenv("ATOM_ENGRAM_OVERLAP", "1") == "1",
     # Fuse FP32 post-wkv gating and residual addition; 0 selects the torch reference.
     "ATOM_ENGRAM_FUSED_GATE": lambda: os.getenv("ATOM_ENGRAM_FUSED_GATE", "1") == "1",
+    # Programs a layer of the Engram UVA gather when it runs forked on the side
+    # stream (a prefill's lookup beside the early layers). The gather is bound
+    # by host-memory latency and bandwidth, not by CUs: uncapped it launches
+    # one persistent program a CU a layer (512 at 16K tokens on MI355X) and
+    # holds nearly every CU for ~2.7 ms, starving the compute stream it is
+    # meant to overlap. 32 keeps the gather at ~2.8 ms and frees the CUs.
+    # The kernel strides over its rows, so the rows are the same at any cap.
+    # An inline lookup (decode, or ATOM_GRAPH_SIDE_STREAMS=0) is never capped.
+    # 0 removes the cap; a negative or non-integer value warns and keeps 32.
+    "ATOM_ENGRAM_UVA_SIDE_PROGRAMS": lambda: _nonnegative_int_env(
+        "ATOM_ENGRAM_UVA_SIDE_PROGRAMS", 32
+    ),
     # --- KV offload (LMCache) ---
     # Unset or empty always means the default, so a knob can be cleared inline.
     # A set but unusable value warns and falls back for the token thresholds

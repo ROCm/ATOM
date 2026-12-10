@@ -23,6 +23,7 @@ from atom.model_ops.engram.device.hashing import (
     engram_snapshot,
 )
 from atom.model_ops.engram.device.uva import UvaGather
+from atom.utils import envs
 
 logger = logging.getLogger(__name__)
 # the caching allocator's settings, either spelling (HIP reads both)
@@ -36,6 +37,12 @@ def _expandable_segments() -> bool:
         "expandable_segments:True" in os.environ.get(name, "")
         for name in ALLOC_CONF_ENVS
     )
+
+
+def side_programs_from_env() -> int | None:
+    """ATOM_ENGRAM_UVA_SIDE_PROGRAMS as `EngramStaging.side_programs`: 0 reads
+    as None, no cap."""
+    return envs.ATOM_ENGRAM_UVA_SIDE_PROGRAMS or None
 
 
 @dataclass(frozen=True)
@@ -63,7 +70,15 @@ class EngramStep:
 
 
 class EngramStaging:
+    # The UVA gather's programs a layer when it runs forked on the side stream
+    # (ATOM_ENGRAM_UVA_SIDE_PROGRAMS; None: one a CU, as inline). The gather is
+    # bound by host-memory latency and bandwidth, not by CUs: one a CU holds
+    # every CU for the whole gather and starves the compute stream it is meant
+    # to overlap.
+    side_programs: int | None = None
+
     def __init__(self, uva):
+        self.side_programs = side_programs_from_env()
         self.uva = uva
         self.host = host = uva.host
         self.stream = torch.cuda.Stream(host.device)
@@ -188,7 +203,9 @@ class EngramStaging:
         on the current stream, ``stream`` (default: the side stream; the
         compute stream when `start` does not fork), then reassembled over TP
         by one all-gather where the private collective serves; each layer's
-        `done` recorded once its rows are complete."""
+        `done` recorded once its rows are complete. Only on the side stream is
+        the gather's grid capped (`side_programs`): inline it is the compute
+        stream's own work and keeps every CU."""
         host = self.host
         stream = self.stream if stream is None else stream
         rows = self._rows(width)
@@ -198,6 +215,7 @@ class EngramStaging:
             head_start=host.head_start,
             local_heads=host.local_heads,
             total_heads=host.total_heads,
+            max_programs=self.side_programs if stream is self.stream else None,
         )
         if self.collective is None:
             for i, layer in enumerate(host.layer_ids):
