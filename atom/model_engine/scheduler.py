@@ -1667,17 +1667,18 @@ class Scheduler:
 
     def _decide_long_prefill_lift(self) -> None:
         """Lift the long-prefill clamp for this tick when at most one prefill
-        (a running partial or an admittable waiting request) exists on this
-        rank: nobody can use the budget the clamp would hold back."""
+        exists on this rank that this tick could run: nobody can use the budget
+        the clamp would hold back.
+
+        Counted: the running partials, the failed remote receives still parked
+        for their local-prefill fallback (Phase 2 resolves those), and the
+        waiting requests Phase 2 could admit (`_lift_competitors`)."""
         self._lpt_lifted = False
         if not self._lpt_lift_when_alone or self.long_prefill_token_threshold <= 0:
             return
-        work = self._partial_prefill_count
+        work = self._partial_prefill_count + len(self.failed_recving_kv_req_ids)
         if work <= 1:
-            for _ in self._waiting_prefills():
-                work += 1
-                if work > 1:
-                    break
+            work += self._lift_competitors(2 - work)
         if work == 0:
             return
         st = self._lpt_lift_stats
@@ -1685,6 +1686,27 @@ class Scheduler:
         if work == 1:
             st[1] += 1
             self._lpt_lifted = True
+
+    def _lift_competitors(self, limit: int) -> int:
+        """Waiting requests, up to `limit`, Phase 2 could admit this tick: none
+        without a free running slot, and none Phase 2 walks past for an
+        in-flight tier lookup (bounded by `_prefix_bypass_limit`, where Phase 2
+        stops). Side-effect free; a request held at the P/D admission gate
+        still counts, which only keeps the clamp."""
+        if len(self.running) >= self.max_num_seqs:
+            return 0
+        lookup_skips = self._prefix_bypass_limit()
+        found = 0
+        for seq in self._waiting_prefills():
+            if self._head_waits_on_tier_lookup(seq):
+                lookup_skips -= 1
+                if lookup_skips < 0:
+                    break
+                continue
+            found += 1
+            if found >= limit:
+                break
+        return found
 
     def _new_prefill_tokens(
         self, seq: Sequence, cached_tokens: int, resume: int | None = None
