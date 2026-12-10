@@ -957,8 +957,8 @@ DP-unified pure decode batch on every rank. This covers the DP-sharded LM head a
 collective buffers when the head's own eligibility checks pass: native mode,
 head TP size 1, a sharded `ATOM_DP_LM_HEAD_MODE`, and a vocabulary divisible
 by a DP group larger than one; under `all2all` / `allgather`, a decode above
-the mode's token bound (`ATOM_DP_LM_HEAD_MAX_TOKENS`; unset, 64 for `all2all`
-and 12 for `allgather`) tokens per rank runs the replicated head instead. When
+the mode's token bound (`ATOM_DP_LM_HEAD_MAX_TOKENS`; unset, measured at
+warmup before this profile) tokens per rank runs the replicated head instead. When
 the maximum decode is above that bound, the profile also runs the largest
 decode at the bound, so the sharded head's buffers are still measured.
 Enabling DPA alone does not select that head.

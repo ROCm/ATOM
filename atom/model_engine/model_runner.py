@@ -1355,8 +1355,53 @@ class ModelRunner:
     def _maybe_warmup(self):
         """Run model warmup. Override point: the rapidserve decode process
         skips warmup since it imports weights/kvcache from prefill later."""
+        self._calibrate_dp_lm_heads()
         self.warmup_model()
         logger.info(f"Model warmup done: {self.config.model}")
+
+    def _calibrate_dp_lm_heads(self):
+        """Measure each DP-sharded decode head's token bound on this machine
+        (`ParallelLMHead.calibrate_dp_head`), unless ATOM_DP_LM_HEAD_MAX_TOKENS
+        set it. Before `warmup_model`: its DP decode probe and the later memory
+        profile (`profile_mixed_memory`) and graph capture all take the head
+        path the bound picks. Every DP rank runs it, in the same module order,
+        with the same ladder (the config's largest decode per rank)."""
+        heads = list(
+            {
+                id(m): m
+                for m in self.model.modules()
+                if getattr(m, "dp_head_calibrate", False)
+            }.values()
+        )
+        if not heads:
+            return
+        from atom.model_ops.embed_head import dp_lm_head_ladder
+
+        drafter = getattr(self, "drafter", None)
+        width = 1 + (drafter.mtp_k if drafter is not None else 0)
+        max_decode = width * max_schedulable_decode_bs(
+            self.config.max_num_seqs, self.config.max_num_batched_tokens, width
+        )
+        ladder = dp_lm_head_ladder(max_decode)
+        for head in heads:
+            start = time.perf_counter()
+            bound, table = head.calibrate_dp_head(ladder)
+            elapsed_ms = (time.perf_counter() - start) * 1000
+            if get_dp_group().rank_in_group != 0 or get_tp_group().rank_in_group:
+                continue
+            points = ", ".join(f"{m}: {s:.0f}/{r:.0f}" for m, s, r in table)
+            if bound == ladder[-1]:
+                verdict = f"sharded never lost up to the ladder max, bound {bound}"
+            elif bound:
+                verdict = f"bound {bound}"
+            else:
+                verdict = "bound 0: sharded loses at 1 token, never shards"
+            logger.info(
+                f"DP lm_head {head.dp_head_mode} calibration (dp="
+                f"{get_dp_group().world_size}, V={head.num_embeddings}, DP-max us, "
+                f"tokens/rank: sharded/replicated): {points}; {verdict} "
+                f"({elapsed_ms:.0f} ms)"
+            )
 
     def _kv_budget_extra_reserve(self, total_bytes: int) -> int:
         """Extra GPU bytes to hold back from the KV cache budget beyond the

@@ -212,9 +212,10 @@ def _set_head_envs(monkeypatch, mode, bound):
     )
 
 
-def _threshold_head(monkeypatch, mode, bound, running_tokens):
+def _threshold_head(monkeypatch, mode, bound, running_tokens, measured=None):
     """A pure-DP head, built with ``mode`` / ``bound`` in the env, whose step
-    is a unified decode at ``running_tokens``."""
+    is a unified decode at ``running_tokens``; a head left to calibrate takes
+    ``measured`` as its warmup measurement would (None: not calibrated)."""
     c = types.SimpleNamespace(
         is_prefill=False,
         is_draft=False,
@@ -234,66 +235,81 @@ def _threshold_head(monkeypatch, mode, bound, running_tokens):
     head = eh.ParallelLMHead.__new__(eh.ParallelLMHead)
     head.tp_size, head.num_embeddings = 1, DP * VSHARD
     head._init_dp_head()
+    if head.dp_head_calibrate:
+        head.dp_head_max_tokens = measured
+        head.dp_head_calibrate = False
     return head, c
 
 
 @pytest.mark.parametrize(
-    "mode, bound, running_tokens, sharded",
+    "mode, bound, measured, running_tokens, sharded",
     [
-        # Unset: all2all's default 64. At and below it stays sharded, above it
-        # runs the replicated GEMM.
-        ("all2all", None, 1, True),
-        ("all2all", None, 63, True),
-        ("all2all", None, 64, True),
-        ("all2all", None, 65, False),
-        ("all2all", None, 630, False),
-        # Unset: allgather's own default 12 (its crossover is 12-24 tokens).
-        ("allgather", None, 12, True),
-        ("allgather", None, 13, False),
-        # Between allgather's crossover and all2all's 64: replicated.
-        ("allgather", None, 48, False),
-        ("allgather", None, 64, False),
-        # A set value overrides both modes' defaults.
-        ("all2all", 96, 96, True),
-        ("all2all", 96, 97, False),
-        ("allgather", 64, 64, True),
-        ("allgather", 64, 65, False),
-        # 0 is the old always-sharded behaviour.
-        ("all2all", 0, 65, True),
-        ("all2all", 0, 4096, True),
-        ("allgather", 0, 4096, True),
+        # Unset: the warmup measurement's bound. At and below it stays
+        # sharded, above it runs the replicated GEMM.
+        ("all2all", None, 64, 1, True),
+        ("all2all", None, 64, 64, True),
+        ("all2all", None, 64, 65, False),
+        ("all2all", None, 64, 630, False),
+        ("allgather", None, 16, 16, True),
+        ("allgather", None, 16, 17, False),
+        # Measured 0: the sharded head lost at one token, so nothing shards.
+        ("all2all", None, 0, 1, False),
+        # Never calibrated (no warmup ran): the old always-sharded head.
+        ("all2all", None, None, 4096, True),
+        # A set value overrides the measurement, for both modes.
+        ("all2all", 96, 8, 96, True),
+        ("all2all", 96, 8, 97, False),
+        ("allgather", 64, 8, 64, True),
+        ("allgather", 64, 8, 65, False),
+        # 0 is the old always-sharded behaviour, with no measurement.
+        ("all2all", 0, 8, 65, True),
+        ("all2all", 0, 8, 4096, True),
+        ("allgather", 0, 8, 4096, True),
         # argmax's sampler needs the sharded head's ids: never bounded.
-        ("argmax", None, 4096, True),
-        ("argmax", 64, 65, True),
-        ("argmax", 1, 4096, True),
+        ("argmax", None, 8, 4096, True),
+        ("argmax", 64, 8, 65, True),
+        ("argmax", 1, 8, 4096, True),
     ],
 )
-def test_head_token_threshold(monkeypatch, mode, bound, running_tokens, sharded):
+def test_head_token_threshold(
+    monkeypatch, mode, bound, measured, running_tokens, sharded
+):
     """The mode's token bound splits unified decodes on either side of it by
     DP-agreed ``running_tokens``."""
-    head, c = _threshold_head(monkeypatch, mode, bound, running_tokens)
+    head, c = _threshold_head(monkeypatch, mode, bound, running_tokens, measured)
     assert head._can_use_dp_sharded_head(c) is sharded
 
 
 @pytest.mark.parametrize(
-    "mode, bound, expected",
+    "mode, bound, expected, calibrate",
     [
-        ("all2all", None, 64),
-        ("allgather", None, 12),
-        ("argmax", None, 0),
-        ("default", None, 0),
-        ("all2all", 0, 0),
-        ("allgather", 100, 100),
-        ("argmax", 100, 0),
+        ("all2all", None, None, True),
+        ("allgather", None, None, True),
+        ("argmax", None, None, False),
+        ("default", None, None, False),
+        ("all2all", 0, None, False),
+        ("allgather", 100, 100, False),
+        ("argmax", 100, None, False),
     ],
 )
-def test_head_bound_is_resolved_once_per_mode(monkeypatch, mode, bound, expected):
-    """The head resolves its mode and bound at init: an env changed afterwards
-    does not move a step's verdict (no env parse per decode step)."""
-    head, c = _threshold_head(monkeypatch, mode, bound, 65)
-    shards = head.dp_shards_vocab
+def test_head_bound_is_resolved_once_per_mode(
+    monkeypatch, mode, bound, expected, calibrate
+):
+    """The head resolves its mode, its bound and whether warmup measures it
+    at init: an env changed afterwards does not move a step's verdict (no env
+    parse per decode step)."""
+    _set_head_envs(monkeypatch, mode, bound)
+    monkeypatch.setattr(eh, "is_plugin_mode", lambda: False)
+    monkeypatch.setattr(
+        eh, "get_dp_group", lambda: types.SimpleNamespace(world_size=DP)
+    )
+    head = eh.ParallelLMHead.__new__(eh.ParallelLMHead)
+    head.tp_size, head.num_embeddings = 1, DP * VSHARD
+    head._init_dp_head()
     assert head.dp_head_mode == mode
-    assert head.dp_head_max_tokens == (expected if shards else 0)
+    assert head.dp_head_max_tokens == expected
+    assert head.dp_head_calibrate is calibrate
+    head, c = _threshold_head(monkeypatch, mode, bound, 65, measured=64)
     verdict = head._can_use_dp_sharded_head(c)
     _set_head_envs(monkeypatch, "allgather" if mode == "all2all" else "all2all", 1)
     assert head._can_use_dp_sharded_head(c) is verdict
@@ -301,8 +317,9 @@ def test_head_bound_is_resolved_once_per_mode(monkeypatch, mode, bound, expected
 
 
 def test_head_without_dp_shards_has_no_bound(monkeypatch):
-    """A head that does not shard the vocab (TP > 1 here) carries bound 0, so
-    the mixed profile adds no at-bound probe for it."""
+    """A head that does not shard the vocab (TP > 1 here) is unbounded and
+    left out of the calibration, so the mixed profile adds no at-bound probe
+    for it and warmup times nothing."""
     _set_head_envs(monkeypatch, "all2all", None)
     monkeypatch.setattr(eh, "is_plugin_mode", lambda: False)
     monkeypatch.setattr(
@@ -311,7 +328,8 @@ def test_head_without_dp_shards_has_no_bound(monkeypatch):
     head = eh.ParallelLMHead.__new__(eh.ParallelLMHead)
     head.tp_size, head.num_embeddings = 2, DP * VSHARD
     head._init_dp_head()
-    assert not head.dp_shards_vocab and head.dp_head_max_tokens == 0
+    assert not head.dp_shards_vocab
+    assert head.dp_head_max_tokens is None and not head.dp_head_calibrate
 
 
 @pytest.mark.parametrize("running_tokens", [63, 64, 65, 96, 630])
@@ -323,11 +341,159 @@ def test_head_threshold_verdict_is_dp_consistent(monkeypatch, running_tokens):
     the sharded ranks waiting in that collective forever."""
     verdicts = set()
     for local_rows in sorted({0, 1, running_tokens // 2, running_tokens}):
-        head, c = _threshold_head(monkeypatch, "all2all", None, running_tokens)
+        head, c = _threshold_head(
+            monkeypatch, "all2all", None, running_tokens, measured=64
+        )
         c.scheduled_bs = local_rows
         c.scheduled_tokens = local_rows
         verdicts.add(head._can_use_dp_sharded_head(c))
     assert verdicts == {running_tokens <= 64}
+
+
+# ------------------------------------------------------ warmup calibration ---
+@pytest.mark.parametrize(
+    "max_tokens, expected",
+    [
+        (0, [1]),
+        (1, [1]),
+        (7, [1, 2, 4, 7]),
+        (64, [1, 2, 4, 8, 12, 16, 24, 32, 48, 64]),
+        (63, [1, 2, 4, 8, 12, 16, 24, 32, 48, 63]),
+        (256, None),
+        (896, None),
+    ],
+)
+def test_calibration_ladder_ends_at_the_largest_decode(max_tokens, expected):
+    """The ladder stops at the rank's largest decode (no larger step exists)
+    and is the full ladder beyond it."""
+    full = list(eh.DP_LM_HEAD_CALIBRATION_LADDER)
+    if expected is None:
+        expected = full
+    assert eh.dp_lm_head_ladder(max_tokens) == expected
+
+
+@pytest.mark.parametrize(
+    "sharded, replicated, expected",
+    [
+        # Sharded wins through 32, loses from 48: the last win.
+        ([1, 2, 3, 9], [5, 5, 5, 5], 32),
+        # Never loses within the ladder: its maximum.
+        ([1, 2, 3, 4], [5, 5, 5, 5], 48),
+        # Loses at the first count: never shard.
+        ([6, 2, 3, 4], [5, 5, 5, 5], 0),
+        # A tie goes to the replicated GEMM (no collective).
+        ([1, 5, 3, 4], [5, 5, 5, 5], 8),
+        # A noisy win past the first loss does not lift the bound.
+        ([1, 6, 3, 4], [5, 5, 5, 5], 8),
+    ],
+)
+def test_bound_is_the_last_win_before_the_first_loss(sharded, replicated, expected):
+    ladder = [8, 16, 32, 48]
+    table = list(zip(ladder, sharded, replicated))
+    assert eh.pick_dp_head_bound(table) == expected
+
+
+def _rank_timings(rank, ladder):
+    """A made-up per-rank (sharded, replicated) us at each count: sharded
+    grows with the tokens, replicated is flat; rank 3's GPU runs the
+    replicated GEMM slower, so on its own timings it would shard further."""
+    replicated = 200.0 + (60.0 if rank == 3 else 0.0) + rank
+    return {m: (90.0 + 2.0 * m + rank, replicated) for m in ladder}
+
+
+def test_calibration_bound_agrees_across_dp_ranks():
+    """Each rank times its own (different) costs, but picks the bound only
+    from the DP maximum of every point, so all ranks pick the same bound and
+    run the same points (each point is a collective)."""
+    ladder = eh.dp_lm_head_ladder(256)
+    timings = [_rank_timings(r, ladder) for r in range(8)]
+    local = [
+        eh.pick_dp_head_bound([(m, *timings[r][m]) for m in ladder]) for r in range(8)
+    ]
+    assert len(set(local)) > 1  # the ranks' own timings disagree
+    results = []
+    for rank in range(8):
+        current = []
+
+        def time_point(tokens, rank=rank, current=current):
+            current[:] = [tokens]
+            return list(timings[rank][tokens])
+
+        def dp_max(values, current=current):
+            tokens = current[0]
+            return [max(t[tokens][i] for t in timings) for i in range(len(values))]
+
+        results.append(eh.calibrate_dp_head_bound(ladder, time_point, dp_max))
+    assert all(r == results[0] for r in results)
+    bound, table = results[0]
+    # DP max: sharded 97 + 2m vs replicated 263 (rank 3) -> wins through
+    # m = 80, loses at 96; one more point (128) is timed for the log.
+    assert bound == 80
+    assert [row[0] for row in table] == [m for m in ladder if m <= 128]
+
+
+def test_calibration_stops_one_point_past_the_first_loss():
+    """Past the first loss the bound is fixed; one more point is timed for
+    the log, then the ladder stops."""
+    ladder = [1, 2, 4, 8, 12, 16]
+    timed = []
+
+    def time_point(tokens):
+        timed.append(tokens)
+        return [10.0 * tokens, 45.0]
+
+    bound, table = eh.calibrate_dp_head_bound(ladder, time_point, lambda v: v)
+    assert bound == 4 and timed == [1, 2, 4, 8, 12]
+    assert table[-1] == (12, 120.0, 45.0)
+
+
+def test_calibrate_dp_head_times_the_real_paths(monkeypatch):
+    """`calibrate_dp_head` times this head's own sharded path at the ladder's
+    height on every rank (`max_rows`), against `local_logits`, sets the bound
+    from the DP-reduced table and stops asking for calibration."""
+    _set_head_envs(monkeypatch, "all2all", None)
+    monkeypatch.setattr(eh, "is_plugin_mode", lambda: False)
+    monkeypatch.setattr(
+        eh,
+        "get_dp_group",
+        lambda: types.SimpleNamespace(world_size=DP, device_group=None),
+    )
+    head = eh.ParallelLMHead.__new__(eh.ParallelLMHead)
+    torch.nn.Module.__init__(head)
+    head.tp_size, head.num_embeddings = 1, DP * VSHARD
+    head.weight = torch.zeros(8, 4, dtype=torch.bfloat16)
+    head.bias = None
+    head._init_dp_head()
+    assert head.dp_head_calibrate
+    calls = []
+
+    def sharded_path(x, mode, max_rows=None):
+        calls.append(("sharded", mode, x.shape[0], max_rows))
+
+    def local_logits(x, out=None):
+        calls.append(("replicated", x.shape[0]))
+
+    head._dp_sharded_logits = sharded_path
+    head.local_logits = local_logits
+
+    def fake_time(fn, x, align, warmup, iters, rounds):
+        fn(x)
+        m = x.shape[0]
+        return 10.0 * m if fn.__name__ == "sharded" else 100.0
+
+    reduced = []
+    monkeypatch.setattr(eh, "_time_us", fake_time)
+    monkeypatch.setattr(
+        torch.distributed,
+        "all_reduce",
+        lambda t, op=None, group=None: reduced.append(t.clone()),
+    )
+    bound, table = head.calibrate_dp_head([1, 4, 8, 12, 16])
+    assert bound == head.dp_head_max_tokens == 8
+    assert not head.dp_head_calibrate
+    assert [row[0] for row in table] == [1, 4, 8, 12, 16]
+    assert len(reduced) == len(table)
+    assert ("sharded", "all2all", 12, 12) in calls and ("replicated", 12) in calls
 
 
 @pytest.mark.parametrize(

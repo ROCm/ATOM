@@ -68,8 +68,8 @@ def dp_decode_profile_shapes(decode_bs: int, width: int, head_max_tokens: int):
     also the largest decode the sharded head still runs (its exchange buffers
     grow with the tokens, so that is the sharded head's peak).
 
-    ``head_max_tokens`` is `ParallelLMHead.dp_head_max_tokens` (0: unbounded or
-    no sharded head)."""
+    ``head_max_tokens`` is the bounded head's `ParallelLMHead.dp_head_max_tokens`
+    (0: no bounded sharded head, or one that never shards)."""
     if not decode_bs:
         return []
     shapes = [(0, decode_bs, width)]
@@ -80,10 +80,12 @@ def dp_decode_profile_shapes(decode_bs: int, width: int, head_max_tokens: int):
 
 
 def _dp_head_max_tokens(model) -> int:
-    """The largest DP-sharded head token bound in ``model`` (0: none)."""
-    return max(
-        (getattr(m, "dp_head_max_tokens", 0) for m in model.modules()), default=0
-    )
+    """The largest DP-sharded head token bound in ``model`` (0: none). An
+    unbounded head (None) needs no at-bound probe: the maximum decode already
+    takes it. The warmup calibration has set the bound by now (it runs before
+    the memory profile, `ModelRunner._maybe_warmup`)."""
+    bounds = (getattr(m, "dp_head_max_tokens", None) for m in model.modules())
+    return max((b for b in bounds if b is not None), default=0)
 
 
 def _profile_spec_tokens(runner):

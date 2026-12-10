@@ -243,25 +243,88 @@ def dp_shards_vocab(tp_size: int, num_embeddings: int) -> bool:
     return world > 1 and num_embeddings % world == 0
 
 
-# Tokens per rank (DP-agreed `running_tokens`) up to which each logits mode
-# keeps the DP-sharded decode head; above it the replicated GEMM is cheaper.
-# Measured on DeepSeek-V4.1, DEP8, MI355X only (head path vs replicated GEMM):
-# all2all crosses over at 72-96 tokens, allgather at 12-24, so each default
-# sits just below its crossover. A starting heuristic for other models, DP
-# sizes and archs: ATOM_DP_LM_HEAD_MAX_TOKENS overrides both.
-DP_LM_HEAD_DEFAULT_MAX_TOKENS = {"all2all": 64, "allgather": 12}
+# Logits modes whose DP-sharded decode head competes with the replicated GEMM
+# and so carries a token bound. "argmax" is never bounded: its sampler takes
+# the sharded head's ids, which the replicated path does not produce.
+DP_LM_HEAD_BOUNDED_MODES = ("all2all", "allgather")
+
+# Tokens per rank the warmup calibration (`calibrate_dp_head`) times, cut at
+# the largest decode a rank can schedule. Dense where the crossovers were
+# measured on DeepSeek-V4.1 DEP8 MI355X (allgather 12-24, all2all 72-96).
+DP_LM_HEAD_CALIBRATION_LADDER = (
+    1, 2, 4, 8, 12, 16, 24, 32, 48, 64, 80, 96, 128, 160, 192, 256,
+)  # fmt: skip
 
 
-def dp_lm_head_max_tokens(mode: str) -> int:
-    """The token bound of ``mode``'s DP-sharded decode head; 0 is unbounded.
+def dp_lm_head_ladder(max_tokens: int) -> list[int]:
+    """The calibration's token counts for a rank whose largest decode is
+    ``max_tokens``: the ladder below it, then ``max_tokens`` itself when it is
+    within the ladder (a larger step can never occur, so it ends the ladder)."""
+    cap = max(1, int(max_tokens))
+    ladder = [m for m in DP_LM_HEAD_CALIBRATION_LADDER if m < cap]
+    if cap <= DP_LM_HEAD_CALIBRATION_LADDER[-1]:
+        ladder.append(cap)
+    return ladder
 
-    ATOM_DP_LM_HEAD_MAX_TOKENS when set, else the mode's measured default.
-    "argmax" is never bounded: its sampler takes the sharded head's ids, which
-    the replicated path does not produce."""
-    if mode not in DP_LM_HEAD_DEFAULT_MAX_TOKENS:
-        return 0
-    bound = envs.ATOM_DP_LM_HEAD_MAX_TOKENS
-    return DP_LM_HEAD_DEFAULT_MAX_TOKENS[mode] if bound is None else bound
+
+def pick_dp_head_bound(table) -> int:
+    """The bound from DP-reduced timings ``table`` of ``(tokens, sharded_us,
+    replicated_us)`` rows in ladder order: the last token count before the
+    sharded head first stops beating the replicated GEMM (a tie goes to the
+    replicated GEMM, which needs no collective). 0: it loses at the first
+    count, so no decode shards. The first loss ends it, so a noisy win past a
+    loss never lifts the bound over a measured loss."""
+    bound = 0
+    for tokens, sharded_us, replicated_us in table:
+        if not sharded_us < replicated_us:
+            break
+        bound = tokens
+    return bound
+
+
+def calibrate_dp_head_bound(ladder, time_point, dp_max) -> tuple[int, list]:
+    """Measure the sharded head against the replicated GEMM along ``ladder``
+    and pick the bound -> ``(bound, table)``.
+
+    ``time_point(tokens)`` -> this rank's ``(sharded_us, replicated_us)``;
+    ``dp_max(values)`` -> each value's maximum over the DP group (a collective:
+    every rank calls it at every point). The bound gates a collective, so it
+    must be identical on every DP rank: it is picked only from the reduced
+    timings, never from this rank's own. The maximum is also what a step
+    costs, since DP ranks step in lockstep. The ladder stops one point past
+    the first loss (the bound is fixed by then; that point shows the trend in
+    the log), and that stop also reads only reduced timings, so every rank
+    runs the same points."""
+    table = []
+    lost = False
+    for tokens in ladder:
+        sharded_us, replicated_us = dp_max(time_point(tokens))
+        table.append((tokens, sharded_us, replicated_us))
+        if lost:
+            break
+        lost = not sharded_us < replicated_us
+    return pick_dp_head_bound(table), table
+
+
+def _time_us(fn, x: torch.Tensor, align, warmup: int, iters: int, rounds: int):
+    """``fn(x)``'s device time in us: the best of ``rounds`` averages over
+    ``iters`` back-to-back calls, after ``warmup`` calls. ``align()`` lines
+    the DP ranks up before each round, so a peer's late start is not timed as
+    collective wait."""
+    for _ in range(warmup):
+        fn(x)
+    start = torch.cuda.Event(enable_timing=True)
+    end = torch.cuda.Event(enable_timing=True)
+    best = float("inf")
+    for _ in range(rounds):
+        align()
+        start.record()
+        for _ in range(iters):
+            fn(x)
+        end.record()
+        end.synchronize()
+        best = min(best, start.elapsed_time(end) * 1000.0 / iters)
+    return best
 
 
 class ParallelLMHead(VocabParallelEmbedding):
@@ -294,9 +357,72 @@ class ParallelLMHead(VocabParallelEmbedding):
             self.tp_size, self.num_embeddings
         )
         self.dp_head_mode = envs.ATOM_DP_LM_HEAD_MODE
-        self.dp_head_max_tokens = (
-            dp_lm_head_max_tokens(self.dp_head_mode) if self.dp_shards_vocab else 0
+        # Tokens per rank up to which a unified decode runs the sharded head;
+        # None is unbounded (argmax, a head that does not shard, `=0`, or not
+        # calibrated yet), 0 never shards. Unset env: `calibrate_dp_head`
+        # measures it at warmup (`dp_head_calibrate`); a set value overrides.
+        self.dp_head_max_tokens: int | None = None
+        self.dp_head_calibrate = False
+        if self.dp_shards_vocab and self.dp_head_mode in DP_LM_HEAD_BOUNDED_MODES:
+            bound = envs.ATOM_DP_LM_HEAD_MAX_TOKENS
+            if bound is None:
+                self.dp_head_calibrate = True
+            elif bound > 0:
+                self.dp_head_max_tokens = bound
+
+    @torch.inference_mode()
+    def calibrate_dp_head(
+        self, ladder, *, warmup: int = 3, iters: int = 10, rounds: int = 3
+    ) -> tuple[int, list]:
+        """Set `dp_head_max_tokens` from a measurement on this machine: this
+        mode's sharded head (`_dp_sharded_logits`, its real collectives)
+        against the replicated GEMM (`local_logits`), on the loaded weight, at
+        each tokens-per-rank count of ``ladder`` (`calibrate_dp_head_bound`).
+        -> ``(bound, table)``, ``table`` the DP-max us per count.
+
+        Collective over the DP group: every DP rank calls it with the same
+        ``ladder``, before anything else uses the group's streams."""
+        dp_group = get_dp_group()
+        device_group = dp_group.device_group
+        mode = self.dp_head_mode
+        x_max = torch.randn(
+            ladder[-1],
+            self.weight.shape[1],
+            dtype=self.weight.dtype,
+            device=self.weight.device,
         )
+
+        def align():
+            torch.cuda.synchronize()
+            torch.distributed.all_reduce(
+                torch.zeros(1, device=x_max.device), group=device_group
+            )
+            torch.cuda.synchronize()
+
+        def sharded(x):
+            return self._dp_sharded_logits(x, mode, max_rows=x.shape[0])
+
+        def replicated(x):
+            return self.gather_logits(self.local_logits(x))
+
+        def time_point(tokens):
+            x = x_max[:tokens]
+            return [
+                _time_us(fn, x, align, warmup, iters, rounds)
+                for fn in (sharded, replicated)
+            ]
+
+        def dp_max(values):
+            t = torch.tensor(values, dtype=torch.float64, device=x_max.device)
+            torch.distributed.all_reduce(
+                t, op=torch.distributed.ReduceOp.MAX, group=device_group
+            )
+            return t.tolist()
+
+        bound, table = calibrate_dp_head_bound(ladder, time_point, dp_max)
+        self.dp_head_max_tokens = bound
+        self.dp_head_calibrate = False
+        return bound, table
 
     def forward(self, x: torch.Tensor):
         if not is_plugin_mode():
@@ -514,7 +640,7 @@ class ParallelLMHead(VocabParallelEmbedding):
         the fixed-size collective in `_dp_sharded_logits` deadlocks. The exchange
         (all-gather, all2all or greedy ids) is ATOM_DP_LM_HEAD_MODE's there;
         above `dp_head_max_tokens` DP-agreed tokens per rank a logits mode runs
-        the replicated GEMM instead (`dp_lm_head_max_tokens`).
+        the replicated GEMM instead (measured at warmup, `calibrate_dp_head`).
 
         `is_prefill` below is per-rank, which is safe only because
         `running_tokens_are_unified` is the DP-reduced form of the same
@@ -540,15 +666,21 @@ class ParallelLMHead(VocabParallelEmbedding):
         # gather height `_dp_sharded_logits` pads to, so every rank reaches the
         # same verdict and none is left waiting in the collective. Never this
         # rank's own row count (`x.shape[0]` / `scheduled_bs`), which differs.
+        # The bound is the same on every rank too: an env value, or a
+        # calibration picked from DP-max timings (`calibrate_dp_head`).
         bound = self.dp_head_max_tokens
-        return not bound or int(context.running_tokens) <= bound
+        return bound is None or int(context.running_tokens) <= bound
 
-    def _dp_sharded_logits(self, x: torch.Tensor, mode: str) -> torch.Tensor:
+    def _dp_sharded_logits(
+        self, x: torch.Tensor, mode: str, max_rows: int | None = None
+    ) -> torch.Tensor:
         """This rank's own rows out of a DP-vocab-sharded lm_head.
 
-        Shared front half: pad x to the DP-agreed ``running_tokens``, all-gather
-        hidden across DP (fixed-size, identical on all ranks), and project onto
-        this rank's vocab slice. ``mode`` then picks the exchange:
+        Shared front half: pad x to the DP-agreed ``running_tokens`` (or
+        ``max_rows``, the same on every rank, where no step context exists:
+        `calibrate_dp_head`), all-gather hidden across DP (fixed-size,
+        identical on all ranks), and project onto this rank's vocab slice.
+        ``mode`` then picks the exchange:
 
         - ``"argmax"``: reduce each shard to a packed ``(max, global_id)`` and
           all-gather only ``[Σrows, 2]``, then pick the winner -> ``[local_rows]``
@@ -564,7 +696,8 @@ class ParallelLMHead(VocabParallelEmbedding):
         use_custom = envs.ATOM_USE_CUSTOM_ALL_GATHER
 
         local_rows = x.shape[0]
-        max_rows = int(get_forward_context().context.running_tokens)
+        if max_rows is None:
+            max_rows = int(get_forward_context().context.running_tokens)
         # running_tokens is the padded height, so local_rows <= max_rows always;
         # a loud tripwire beats a silent DP-wide hang on a size mismatch.
         assert local_rows <= max_rows, (

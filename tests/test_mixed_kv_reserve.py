@@ -745,9 +745,13 @@ def test_dp_head_bound_comes_from_the_models_heads():
             super().__init__()
             self.dp_head_max_tokens = bound
 
-    model = torch.nn.Sequential(torch.nn.Linear(2, 2), _Head(0), _Head(64))
+    model = torch.nn.Sequential(torch.nn.Linear(2, 2), _Head(None), _Head(0), _Head(64))
     assert _dp_head_max_tokens(model) == 64
     assert _dp_head_max_tokens(torch.nn.Linear(2, 2)) == 0
+    # Unbounded (None: argmax, `=0`, uncalibrated) needs no at-bound probe.
+    assert _dp_head_max_tokens(torch.nn.Sequential(_Head(None))) == 0
+    # Measured 0: the sharded head never runs, so nothing to probe either.
+    assert _dp_head_max_tokens(torch.nn.Sequential(_Head(None), _Head(0))) == 0
 
 
 @pytest.mark.parametrize("dp_size", [1, 8])
