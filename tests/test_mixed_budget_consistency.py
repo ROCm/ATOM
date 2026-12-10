@@ -137,7 +137,7 @@ def test_joint_admission_keeps_the_managers_decode_reservation(
     monkeypatch.setattr(
         bm,
         "_has_page_units",
-        lambda demand, protected=None: demand <= 3 - (protected == 99),
+        lambda demand, protected=None, *, span=None: demand <= 3 - (protected == 99),
     )
     if record:
         assert bm.can_allocate(seq, record=True) == 0
