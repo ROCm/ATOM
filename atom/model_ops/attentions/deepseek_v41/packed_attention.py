@@ -18,7 +18,6 @@ from atom.model_ops.v4_kernels import (
 
 from .packed_rows import gather_prefix_rows
 
-
 bf16_paged_attention = partial(sparse_attn_v4_paged_2src, v41_csa=True)
 
 

@@ -128,9 +128,10 @@ def test_csa_unsplit_tile_on_gfx942_80cu_matches_the_generic_tile(
     mi308x = bf16_paged_attention(*args)
     generic = sparse_attn_v4_paged_2src(*args)
     knobs = ("BLOCK_K", "PREFIX_BLOCK_K", "num_warps", "waves_per_eu")
-    assert [
-        tuple(call.kwargs[k] for k in knobs) for call in launch.call_args_list
-    ] == [(16, 16, 2, 0), (32, 32, 4, 2)]
+    assert [tuple(call.kwargs[k] for k in knobs) for call in launch.call_args_list] == [
+        (16, 16, 2, 0),
+        (32, 32, 4, 2),
+    ]
     torch.testing.assert_close(mi308x, generic, rtol=1 / 64, atol=2**-10)
 
 
