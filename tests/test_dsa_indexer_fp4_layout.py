@@ -259,6 +259,7 @@ def test_native_bindings_keep_mfma_allocator_byte_types(backend):
         _module_kinds=lambda _: ("mla",),
         _indexer_fp4=True,
         kv_pool=pool,
+        kv_format=None,
     )
     record = namespace["build_kv_cache_tensor"](builder, module)
     assert isinstance(record, KVCacheTensor)

@@ -18,7 +18,6 @@ the layer or the step); before an Engram layer the original Engram runs.
 """
 
 import logging
-import struct
 import threading
 from contextlib import nullcontext
 from dataclasses import replace
@@ -41,7 +40,6 @@ from atom.model_ops.embed_head import VocabParallelEmbedding
 from atom.model_ops.eplb import add_eplb_commit_listener
 from atom.model_ops.moe import MegaMxfp4MoEMethod
 from atom.model_ops.peer_embedding import shared_peer_embedding
-from atom.model_ops.v4_kernels.paged_decode import LOG2E
 from atom.model_ops.verify_ids import IdVerifiers
 from atom.models.deepseek_v41.dspark import DeepseekV41DSpark
 from atom.models.deepseek_v41.mono import build_plan
@@ -109,7 +107,7 @@ _ROW_BUFFERS = (
     ("gates_attn", 1), ("gates_ffn", 1),
     ("ffn_normed", 1), ("ffn_out", 1), ("q", 1), ("normed", 1), ("qr", 1),
     ("qr_scale", 1), ("ring_rel", 0), ("key_meta", 0), ("ilog", 0), ("ibmax", 0),
-    ("isel", 0), ("irow", 0), ("icand", 0), ("no_bound", 0), ("iq", 0),
+    ("isel", 0), ("irow", 0), ("icand", 0), ("no_selection", 0), ("iq", 0),
     ("iq_scale", 0), ("iw", 0),
 )  # fmt: skip
 # the MoE's input: every rank's rows under DP attention (``LayerPostBuild.ep``)
@@ -158,11 +156,6 @@ def _filled_apart(vals, device: int):
     if "err" in out:
         raise out["err"]
     return out["got"]
-
-
-def f32_bits(x: float) -> int:
-    """``x`` rounded to fp32, as the int32 of its bits (a kernel's Int32 arg)."""
-    return struct.unpack("<i", struct.pack("<f", x))[0]
 
 
 class V41MonoDecodeRunner:
@@ -371,7 +364,9 @@ class V41MonoDecodeRunner:
     def _bind(self, model, drafter) -> None:
         self.model = model
         self._bind_rank()
-        why = self.plan.tag_space_refusal() or self._index_page_refusal(model)
+        why = self.plan.tag_space_refusal() or self._cache_refusal(
+            model.topology, model.layers
+        )
         if why is not None:
             raise MonoUnsupported(why)
         refuse_mixed_moe(model.layers)
@@ -427,7 +422,9 @@ class V41MonoDecodeRunner:
         rows = self.plan.max_rows
         if not self.check:
             # check mode runs the original compressor and head, the reference
-            self.compressor = MonoCompressor.bind(model, rows, self.kv_fp8, dev)
+            self.compressor = MonoCompressor.bind(
+                model, rows, self.kv_fp8, self.plan.table_cols, dev
+            )
             if self.dp == 1 and (verifiers := self._id_verifiers(dev)) is not None:
                 # DP attention shards the head over the DP ranks instead; the
                 # launch picks a verify's ids, none without a drafter
@@ -469,19 +466,27 @@ class V41MonoDecodeRunner:
                 )
                 setattr(self, name, None)
 
-    def _index_page_refusal(self, model) -> str | None:
-        """Why the FP4 index plane's pages do not fit the indexer's page
-        table walk, None where they do: a FULL layer's scorer steps a
-        request's PAGE table by a shift (``_selection_args``), so the index
+    def _cache_refusal(self, specs, blocks) -> str | None:
+        """Why the cache or the attention of ``blocks`` (their ``specs``) is
+        not what the plan's builds fix, None where it is: the pool's layout
+        (``StepPlan.pool_refusal``), every layer's softmax scale the one
+        ``attention.QK_SCALE_BITS`` holds, and on the FP4 index plane a FULL
+        layer's PAGE table walk: its scorer steps a request's PAGE table by a
+        shift (``_selection_args``, ``layer.index_constants``), so the index
         blocks a PAGE holds at its ratio are a power of two."""
+        geometry = get_forward_context().attn_metadata.cache.geometry
+        why = self.plan.pool_refusal(geometry)
+        if why is not None:
+            return why
+        if any(block.attn.softmax_scale != k1.HEAD_DIM**-0.5 for block in blocks):
+            return "a layer's softmax scale is not head_dim ** -0.5"
         if not self.index_fp4:
             return None
-        geometry = get_forward_context().attn_metadata.cache.geometry
-        for spec, block in zip(model.topology, model.layers):
+        for spec, block in zip(specs, blocks):
             if block.attn.indexer is None or spec.candidate_source is not None:
                 continue
             per_page = geometry.index_blocks_per_page(spec.ratio)
-            if per_page & (per_page - 1):
+            if per_page < 1 or per_page & (per_page - 1):
                 return f"{per_page} FP4 index blocks a page at ratio {spec.ratio}"
         return None
 
@@ -681,7 +686,7 @@ class V41MonoDecodeRunner:
         runs = any(
             self.plan.run_build(b) is not None
             for w in range(1, s + 1)
-            for b in self.plan.fused_builds(w, False).values()
+            for b in self.plan.fused_builds(w, False)
         )
         self.res_pair = hand_off((1, s, hc, h), bf, dev, True) if runs else None
         self.gates_pair = (
@@ -715,10 +720,12 @@ class V41MonoDecodeRunner:
         self.ring_rel = torch.empty(s, device=dev, dtype=torch.int32)
         # each token's window metadata (``attention._keys``)
         self.key_meta = torch.empty(s, KMETA, device=dev, dtype=torch.int32)
-        # the indexer: its logits and block maxima, each selecting layer's
-        # selection, a zero bound for a layer without keys from a selection,
-        # and each selection's bound this step (its pool rows and the candidate
-        # blocks live in the peer buffer: ``_place_index_outputs``)
+        # the indexer: its logits and block maxima (a row the widest bound,
+        # ``attn_post.build_constants``), each selecting layer's selection, a
+        # zero bound and selection (TOPK words a row) for a layer without keys
+        # from a selection, and each selection's bound this step (its pool rows
+        # and the candidate blocks live in the peer buffer:
+        # ``_place_index_outputs``)
         width = self.plan.index_bound_max
         self.ilog = torch.empty(s, width, device=dev, dtype=f32)
         self.ibmax = torch.empty(s, ip.blocks(width), device=dev, dtype=f32)
@@ -726,7 +733,7 @@ class V41MonoDecodeRunner:
             layer: torch.empty(s, ip.TOPK, device=dev, dtype=torch.int32)
             for layer in self.selecting
         }
-        self.no_bound = torch.zeros(s, device=dev, dtype=torch.int32)
+        self.no_selection = torch.zeros(s, ip.TOPK, device=dev, dtype=torch.int32)
         # the FP4 score stage's FULL-layer tasks a ratio, then each row's share
         # (``index_plan.fill_shares``), each step's written by ``write_step_meta``
         self.walk_plans = (
@@ -839,6 +846,13 @@ class V41MonoDecodeRunner:
         cache, step = metadata.cache, metadata.step
         if cache.packed:
             raise MonoUnsupported("packed KV cache")
+        if step.block_tables.stride() != (self.plan.table_cols, 1):
+            # the builds fix the PAGE tables' row stride (``table_columns``:
+            # the FULL FP4 layers' table walk, the compressor's)
+            raise ValueError(
+                f"V4.1 Mono PAGE tables {tuple(step.block_tables.stride())},"
+                f" the builds fix ({self.plan.table_cols}, 1)"
+            )
         rows = input_ids.numel()
         self._use_rows(rows)
         launchers = self.kernels[rows]
@@ -902,8 +916,8 @@ class V41MonoDecodeRunner:
                 skip_to = i + runs[i]
                 continue
             if fuses and self._layer(
-                launchers, spec, block, weights, key, k2_key,
-                shape.compress_ratio, state, cache, step, rope,
+                launchers, spec, block, weights, key, k2_key, shape, state, cache,
+                step, rope,
             ):  # fmt: skip
                 self._candidate_table(spec, step, cache)
                 pre, post, comb = self.gates_ffn
@@ -1099,7 +1113,9 @@ class V41MonoDecodeRunner:
         )
         # an indexer layer's bounds: its indexer stages run on a step that
         # scores a row (``index_query.step_queried``)
-        bound = self._selection_bound(spec, step) if key.feeds_index else self.no_bound
+        bound = (
+            self._selection_bound(spec, step) if key.feeds_index else self.no_selection
+        )
         args["ibound"] = bound.data_ptr()
         args.update(self._tail_args())
         args["layer"] = layer_id
@@ -1110,19 +1126,19 @@ class V41MonoDecodeRunner:
         return res_out, gates
 
     def _layer(
-        self, launchers, spec, block, weights, key, k2_key, ratio, state, cache,
+        self, launchers, spec, block, weights, key, k2_key, shape, state, cache,
         step, rope,
     ) -> bool:  # fmt: skip
         """K1 build ``key`` and K2 build ``k2_key`` in one launch
-        (``kernels.layer``, a layer the step runs so: ``StepPlan.fuses``), a
-        compressing layer's compressor at ``ratio`` between them
+        (``kernels.layer``, a layer ``shape`` the step runs so:
+        ``StepPlan.fuses``), a compressing layer's compressor between them
         (``LayerShape.compress_ratio``); K2's outputs as ``_layer_post``'s,
         the MegaMoE after it where the build's MoE is (``experts_mega``).
         False (and nothing run) where this step is one the compressor is not
         built for (``MonoCompressor.layer_args``): the caller runs them
         apart."""
         got = self._layer_args(
-            spec, block, weights, key, k2_key, ratio, state, cache, step, rope
+            spec, block, weights, key, k2_key, shape, state, cache, step, rope
         )
         if got is None:
             return False
@@ -1151,7 +1167,7 @@ class V41MonoDecodeRunner:
             _, _, shape, _, key, k2_key = item
             if not plan.fuses(rows, shape, key):
                 return None
-            build = plan.layer_build(rows, key, ratio=shape.compress_ratio, post=k2_key)
+            build = plan.layer_build(rows, key, shape, post=k2_key)
             return build if plan.run_build(build) is not None else None
 
         builds = [build_of(item) for item in items]
@@ -1189,9 +1205,8 @@ class V41MonoDecodeRunner:
         for k, (spec, block, shape, weights, key, k2_key) in enumerate(run):
             rope = model.global_rope if spec.ratio else model.window_rope
             build, args = self._layer_args(
-                spec, block, weights, key, k2_key, shape.compress_ratio, st, cache,
-                step, rope,
-            )  # fmt: skip
+                spec, block, weights, key, k2_key, shape, st, cache, step, rope
+            )
             if k < len(run) - 1:
                 args.update(
                     res_out=p(self.res_pair), pre_out=p(pre), post_out=p(post),
@@ -1242,14 +1257,14 @@ class V41MonoDecodeRunner:
         return got[1]
 
     def _layer_args(
-        self, spec, block, weights, key, k2_key, ratio, state, cache, step, rope,
+        self, spec, block, weights, key, k2_key, shape, state, cache, step, rope,
     ):  # fmt: skip
         """``_layer``'s launch -> (its build, its arguments by name), None
         where this step is one the compressor is not built for."""
         layer_id = spec.layer_id
-        build = self.plan.layer_build(key.tokens, key, ratio=ratio, post=k2_key)
+        build = self.plan.layer_build(key.tokens, key, shape, post=k2_key)
         cargs = {name: 0 for name in kl.COMPRESS_ARGS}
-        if ratio:
+        if shape.compress_ratio:
             cargs = self.compressor.layer_args(key.tokens, spec, cache, step, rope)
             if cargs is None:
                 return None
@@ -1261,9 +1276,24 @@ class V41MonoDecodeRunner:
         args = {f"k1_{name}": value for name, value in own.items()}
         args.update(
             self._attn_post_args(
-                spec, block, weights, residual, gates, step, cache, rope
+                build.post.halves()[0], spec, block, weights, residual, gates,
+                step, cache, rope,
             )
-        )
+        )  # fmt: skip
+        # those the build never reads, a 0 (``layer.unread_index_args``); the
+        # indexer's arguments the build fixes (``layer.index_constants``),
+        # those of ``LAYER_FIXED`` not the launch's
+        args.update(kl.unread_index_args(build))
+        if build.index_kind:
+            fixed = kl.index_constants(build)
+            got = {name: args[name] for name in fixed}
+            if got != fixed:
+                raise ValueError(
+                    f"V4.1 Mono layer {layer_id}: index arguments {got}, the"
+                    f" build fixes {fixed}"
+                )
+        for name in kl.LAYER_FIXED:
+            del args[name]
         args.update(self._moe_args(weights))
         args.update(self._tail_args())
         args["kvrow"] = self.kvrow.data_ptr()
@@ -1334,8 +1364,9 @@ class V41MonoDecodeRunner:
         """K2 build ``k2_key``: K2a's work, then K2b's, in one launch."""
         layer_id = spec.layer_id
         attn_args = self._attn_post_args(
-            spec, block, weights, residual, gates, step, cache, rope
-        )
+            k2_key.halves()[0], spec, block, weights, residual, gates, step,
+            cache, rope,
+        )  # fmt: skip
         args = k2.ABI.pack(
             attn_args
             | self._moe_args(weights)
@@ -1369,8 +1400,9 @@ class V41MonoDecodeRunner:
         projections and their all-reduce, folded into the residual by the FFN
         seam -> ``res_ffn``, the FFN gates, ``ffn_normed``."""
         layer_id = spec.layer_id
+        key_a, _ = self.plan.post_key(rows).halves()
         attn_args = self._attn_post_args(
-            spec, block, weights, residual, gates, step, cache, rope
+            key_a, spec, block, weights, residual, gates, step, cache, rope
         )
         args = k2a.ABI.pack(
             attn_args
@@ -1381,7 +1413,6 @@ class V41MonoDecodeRunner:
                 "tl": self._timeline_ptr("k2a", layer_id),
             }
         )
-        key_a, _ = self.plan.post_key(rows).halves()
         _run_compiled(launchers[key_a], *args, torch.cuda.current_stream())
 
     def _tail_args(self) -> dict:
@@ -1398,8 +1429,11 @@ class V41MonoDecodeRunner:
         """Layer ``layer_id``'s K2b queue words (``k2b.queue_offset``)."""
         return self.queue_words.data_ptr() + k2b.queue_offset(MOE_TAG0 + layer_id)
 
-    def _attn_post_args(self, spec, block, weights, residual, gates, step, cache, rope):
-        """K2a's own arguments."""
+    def _attn_post_args(
+        self, key_a, spec, block, weights, residual, gates, step, cache, rope
+    ):  # fmt: skip
+        """K2a's own arguments for its build ``key_a``: those the build never
+        reads a 0 (``k2a.unread_args``), the values it fixes them to."""
         layer_id = spec.layer_id
         p = torch.Tensor.data_ptr
         pre, post, comb = gates
@@ -1415,10 +1449,10 @@ class V41MonoDecodeRunner:
             "pool_scale": p(cache.main_view(spec.kv_owner)[1]) if cache.kv_fp8 else 0,
             "window": p(cache.ring_view(layer_id)[0]) if cache.kv_fp8 else 0,
             "window_scale": p(cache.ring_view(layer_id)[1]) if cache.kv_fp8 else 0,
-            # a layer without a selection reads a dummy row it never uses
-            "sel": p(meta if owner is None else self.irow[owner]),
-            "topk": 1 if owner is None else ip.TOPK,
-            "sbound": p(self.no_bound if owner is None else self.bounds[owner]),
+            # a layer without a selection reads a dummy one it never uses: its
+            # bound 0 masks every selection slot
+            "sel": p(self.no_selection if owner is None else self.irow[owner]),
+            "sbound": p(self.no_selection if owner is None else self.bounds[owner]),
             # a window layer's keys are all ring rows: it reads no block table
             "kmeta": p(meta),
             "table": p(step.block_tables) if spec.ratio else p(meta),
@@ -1426,9 +1460,7 @@ class V41MonoDecodeRunner:
             "page_rows": geometry.rows_per_page(spec.ratio or 1) if cache.kv_fp8 else geometry.page_bytes // geometry.row_bytes,
             "main_off": geometry.main_offset(spec.kv_owner) if spec.ratio else 0,
             "ring_off": cache.main_view(spec.kv_owner)[0].shape[0] if cache.kv_fp8 else geometry.window(layer_id, cache.num_pages).ring_start,
-            "ring_slots": geometry.window(layer_id, cache.num_pages).ring_slots,
             "sink": p(attn.attn_sink),
-            "qk_scale": f32_bits(attn.softmax_scale * LOG2E),
             "pos": p(self._rope_positions(cache, step)),
             "cos": p(rope.cos_cache), "sin": p(rope.sin_cache),
             "woa": p(weights["attn.wo_a.weight"]),
@@ -1443,7 +1475,7 @@ class V41MonoDecodeRunner:
             "normed": p(self.ffn_normed),
         }  # fmt: skip
         k2a.check_kv_planes(args, owner is not None, cache.kv_fp8)
-        return args
+        return args | k2a.unread_args(key_a)
 
     def _moe(self, launchers, rows, layer_id, weights) -> None:
         """K2b of the ``rows``-row step's split K2: router, routed and shared
@@ -1516,15 +1548,14 @@ class V41MonoDecodeRunner:
         (the one ``index_plan`` derives every cell from, recorded for the layers
         that reuse its selection) and outputs; dummies elsewhere."""
         p = torch.Tensor.data_ptr
-        dummy = p(self.no_bound)
+        dummy = p(self.no_selection)
         args = {
             "iact": 0, "iq": dummy, "iw": dummy, "plane": dummy, "iqs": dummy,
             "pscale": dummy, "iplan": dummy, "itab": dummy,
             "itab_stride": 0, "itab_len": 1, "ibatch": dummy, "ishift": 0,
-            "ibound": dummy, "ilog": p(self.ilog),
-            "lstride": self.ilog.shape[1], "isel": dummy, "icand": dummy, "ilift": 0,
-            "iprod": 0, "ibmax": p(self.ibmax), "bstride": self.ibmax.shape[1],
-            "icout": dummy, "irow": dummy, "ixsel": dummy,
+            "ibound": dummy, "ilog": p(self.ilog), "isel": dummy, "icand": dummy,
+            "ilift": 0, "iprod": 0, "ibmax": p(self.ibmax), "irow": dummy,
+            "ixsel": dummy,
         }  # fmt: skip
         if attn.indexer is None:
             return args
@@ -1535,9 +1566,9 @@ class V41MonoDecodeRunner:
             table = self.candidate_table[0]
         elif self.index_fp4:
             # the request's PAGE table, an entry 2 ** shift pages of the plane
-            # (a power of two: ``_index_page_refusal``)
+            # (a power of two, at least 1: ``_cache_refusal``)
             per_page = cache.geometry.index_blocks_per_page(spec.ratio)
-            assert per_page & (per_page - 1) == 0, per_page
+            assert per_page >= 1 and per_page & (per_page - 1) == 0, per_page
             shift = per_page.bit_length() - 1
             table = step.block_tables
         else:
@@ -1548,11 +1579,6 @@ class V41MonoDecodeRunner:
         units = cache.index_units[spec.kv_owner]
         if self.index_fp4 and units.layout != self.index_layout:
             raise ValueError("V4.1 Mono index build and cache layouts differ")
-        if self.index_fp4:
-            args.update({
-                "iqs": p(self.iq_scale), "pscale": p(units.scales),
-                "iplan": dummy if reindex else p(self.walk_plans[spec.ratio]),
-            })  # fmt: skip
         args.update({
             "iact": 1, "iq": p(self.iq), "iw": p(self.iw),
             "plane": p(units.values), "itab": p(table),
@@ -1560,9 +1586,14 @@ class V41MonoDecodeRunner:
             "ibatch": p(batch_ids), "ishift": shift,
             "ibound": p(bound), "isel": p(self.isel[spec.layer_id]),
             "icand": p(self.icand), "ilift": int(reindex),
-            "iprod": int(spec.produces_candidates), "icout": p(self.icand),
+            "iprod": int(spec.produces_candidates),
             "irow": p(self.irow[spec.layer_id]), "ixsel": p(self.ixsel),
         })  # fmt: skip
+        if self.index_fp4:
+            args.update({
+                "iqs": p(self.iq_scale), "pscale": p(units.scales),
+                "iplan": dummy if reindex else p(self.walk_plans[spec.ratio]),
+            })  # fmt: skip
         return args
 
 
@@ -1605,22 +1636,19 @@ def custom_gather_fits(widest: tuple[int, ...]) -> bool:
     )
 
 
-def target_plan(model, drafter, atom_config) -> build_plan.StepPlan:
-    """The target runner's plan (``build_plan.of_target``) of the loaded
-    ``model``: the engine config's deployment, the routed experts' backend
-    (``experts_on_mega``), the DSpark taps ``drafter`` arms (none without
-    one), and a token-parallel step's row gather off where the custom
-    all-gather does not take the widest step's rows. A derivation only: what
-    the runner refuses it refuses when it binds (``_bind``)."""
+def engine_deploy(atom_config, mega: bool, aux_ids=()) -> build_plan.Deploy:
+    """The engine config's deployment, the target's and the draft's alike
+    (the pool both runners bind is one: ``StepPlan.pool_refusal``): the
+    ranks (``deploy_ranks``), the routed experts on MegaMoE (``mega``), the
+    DSpark taps (``aux_ids``)."""
     tp, dp = deploy_ranks()
-    aux_ids = () if drafter is None else aux_tap_layer_ids(drafter)
     index_fp4 = atom_config.index_cache_dtype == "fp4"
     spec = atom_config.speculative_config
-    deploy = build_plan.Deploy(
+    return build_plan.Deploy(
         tp=tp,
         dp=dp,
         ep_on=atom_config.enable_expert_parallel,
-        mega=experts_on_mega(model.layers),
+        mega=mega,
         kv_fp8=atom_config.kv_cache_dtype == "fp8",
         index_fp4=index_fp4,
         index_layout=atom_config.index_cache_layout if index_fp4 else "fp8",
@@ -1630,7 +1658,20 @@ def target_plan(model, drafter, atom_config) -> build_plan.StepPlan:
         timeline=bool(envs.ATOM_MONO_TIMELINE),
         debug=envs.ATOM_MONO_DEBUG,
         num_speculative_tokens=0 if spec is None else spec.num_speculative_tokens,
+        block_size=atom_config.kv_cache_block_size,
     )
+
+
+def target_plan(model, drafter, atom_config) -> build_plan.StepPlan:
+    """The target runner's plan (``build_plan.of_target``) of the loaded
+    ``model``: the engine config's deployment, the routed experts' backend
+    (``experts_on_mega``), the DSpark taps ``drafter`` arms (none without
+    one), and a token-parallel step's row gather off where the custom
+    all-gather does not take the widest step's rows. A derivation only: what
+    the runner refuses it refuses when it binds (``_bind``)."""
+    tp, dp = deploy_ranks()
+    aux_ids = () if drafter is None else aux_tap_layer_ids(drafter)
+    deploy = engine_deploy(atom_config, experts_on_mega(model.layers), aux_ids)
     plan = build_plan.of_target(model, deploy)
     # DP attention gathers no rows: a rank's step is its own
     widest = (plan.max_rows // tp, 1 + len(aux_ids), k1.HIDDEN)

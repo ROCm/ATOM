@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2024-2025, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2024-2025 ATOM Project Contributors
 
 """DeepSeek V4 hybrid-attention backend.
 
@@ -3892,11 +3893,10 @@ class DeepseekV4AttentionMetadataBuilder(CommonAttentionBuilder):
         # ----- Write SWA / CSA / HCA window-prefix paged offsets (1 kernel) -----
         # Kernel computes `n = min(positions[t]+1, win)` and ring-index
         # `(positions[t] - n + 1 + i) % cs` inline — no window_topk staging.
-        # See `write_v4_paged_decode_indices` docstring and plan
-        # `sequential-noodling-turing.md` for the motivation. Reads only
-        # persistent forward_vars buffers — no allocator churn (the prior
-        # `index_copy_` chain raced under MTP-3 long-prefill; this kernel
-        # also fixes that, see skill `debug-agent-locate-kernel`).
+        # See the `write_v4_paged_decode_indices` docstring. Reads only
+        # persistent forward_vars buffers — no allocator churn (an
+        # `index_copy_` chain over transient tensors races under MTP-3 long
+        # prefill).
         swa_indices_gpu = var[f"{buf_prefix_ubatch}v4_kv_indices_swa"]
         csa_indices_gpu = var[f"{buf_prefix_ubatch}v4_kv_indices_csa"]
         dest_rows = self._dest_row_buffers(buf_prefix_ubatch)
