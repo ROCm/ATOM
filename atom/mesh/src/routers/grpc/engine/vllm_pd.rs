@@ -165,9 +165,6 @@ async fn vllm_client(
 /// How long a released prefill may take to end on its own before it is aborted.
 pub(crate) const RELEASED_PREFILL_DEADLINE: Duration = Duration::from_secs(1800);
 
-/// How long the reply's trailers may take after its `Complete`.
-const TRAILERS_DEADLINE: Duration = Duration::from_secs(5);
-
 fn env_flag(name: &str) -> bool {
     std::env::var(name)
         .map(|v| matches!(v.trim(), "1" | "true" | "yes" | "on"))
@@ -182,16 +179,32 @@ fn abort_released_prefill() -> bool {
 }
 
 /// How long decode may take to answer after its prefill finished
-/// (`ATOMESH_VLLM_PD_KV_WAIT_TIMEOUT_SECS`, 0 or unset: no limit).
+/// (`ATOMESH_VLLM_PD_KV_WAIT_TIMEOUT_SECS`, whole seconds; 0 or unset: no limit).
 fn kv_wait_timeout() -> Option<Duration> {
     static TIMEOUT: OnceLock<Option<Duration>> = OnceLock::new();
     *TIMEOUT.get_or_init(|| {
-        std::env::var("ATOMESH_VLLM_PD_KV_WAIT_TIMEOUT_SECS")
-            .ok()
-            .and_then(|v| v.trim().parse::<u64>().ok())
-            .filter(|secs| *secs > 0)
-            .map(Duration::from_secs)
+        parse_kv_wait_timeout(
+            std::env::var("ATOMESH_VLLM_PD_KV_WAIT_TIMEOUT_SECS")
+                .ok()
+                .as_deref(),
+        )
     })
+}
+
+/// A value that is not a whole number of seconds (`10s`, `1.5`) is refused
+/// with a warning and leaves the limit off, rather than off in silence.
+fn parse_kv_wait_timeout(value: Option<&str>) -> Option<Duration> {
+    let value = value.map(str::trim).filter(|v| !v.is_empty())?;
+    match value.parse::<u64>() {
+        Ok(0) => None,
+        Ok(secs) => Some(Duration::from_secs(secs)),
+        Err(_) => {
+            warn!(
+                "ATOMESH_VLLM_PD_KV_WAIT_TIMEOUT_SECS={value:?} is not a whole number of seconds; no KV wait limit is set"
+            );
+            None
+        }
+    }
 }
 
 /// How a prefill leg ended: `Ok` once it finished by the length cap.
@@ -279,9 +292,9 @@ impl Drop for PrefillTask {
 }
 
 /// Run a prefill leg to its end: its `Complete`, an error, or a close. A
-/// length-capped `Complete` is `Ok`; the trailers after it are read too, so
-/// the call ends as the worker ended it. P's `load` ends with P's reply, as
-/// HTTP's dual dispatch ends it when P answers.
+/// length-capped `Complete` is `Ok`; the worker is done with the request then
+/// (`mark_completed`: dropping the call sends no Abort). P's `load` ends with
+/// P's reply, as HTTP's dual dispatch ends it when P answers.
 async fn read_prefill(
     call: VllmCall,
     worker: String,
@@ -315,17 +328,10 @@ async fn read_prefill(
         }
     };
     drop(load);
-    let finished = outcome.is_ok();
     if let Err(e) = &outcome {
         debug!(prefill = %worker, error = %e, "vLLM prefill leg failed");
     }
     let _ = report.send(outcome);
-    if finished {
-        let _ = tokio::time::timeout(TRAILERS_DEADLINE, async {
-            while source.next().await.is_some() {}
-        })
-        .await;
-    }
 }
 
 fn prefill_error(e: EngineError, worker: &str) -> EngineError {
