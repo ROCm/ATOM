@@ -587,6 +587,14 @@ def parse_cases():
             }
         )
 
+    # No generation prompt after the final user turn: the prompt opens no
+    # block, and the reply's start is vLLM's to decide (reasoning_ended).
+    add(
+        "no_generation_prompt_think",
+        "reasoning",
+        req(q, add_generation_prompt=False),
+        "Hello there.",
+    )
     # Thinking mode, tools present.
     add(
         "think_content",

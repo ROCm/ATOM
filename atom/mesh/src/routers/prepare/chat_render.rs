@@ -887,6 +887,12 @@ mod tests {
             opener("<think>r</think>a<｜end▁of▁sentence｜><｜User｜>q").as_deref(),
             Some(THINK_OPEN)
         );
+        // `add_generation_prompt: false` after a final user turn opens no block,
+        // but the newest marker is the user turn's, so the reply still starts in
+        // reasoning: vLLM's render server answers `reasoning_ended: false` for
+        // it (`ParserEngine.is_reasoning_end`: a turn boundary leaves the
+        // thinking default), parity case `add_generation_prompt_false`.
+        assert_eq!(opener("<｜User｜>Hello").as_deref(), Some(THINK_OPEN));
         let (_, body) = chat(&json!({"reasoning_effort": "none"}));
         let chat_mode = VllmV41Controls::of(&body).unwrap();
         assert_eq!(chat_mode.opener("<｜Assistant｜><think>"), None);
