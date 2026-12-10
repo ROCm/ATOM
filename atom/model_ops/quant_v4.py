@@ -53,6 +53,15 @@ _FP4_LOOKUP = torch.tensor(
     dtype=torch.float32,
 )
 
+# Both E2M1 nibbles are exactly representable in BF16. Store the pair as one
+# int32 so index_select reads a single entry per packed byte.
+_FP4_BYTE_PAIRS = (
+    torch.stack((_FP4_LOOKUP.repeat(16), _FP4_LOOKUP.repeat_interleave(16)), dim=1)
+    .to(torch.bfloat16)
+    .view(torch.int32)
+    .flatten()
+)
+
 
 def dequant_fp4_e2m1(
     packed: torch.Tensor,
@@ -97,22 +106,12 @@ def dequant_fp4_e2m1(
         tuple(scale.shape) == expected_scale
     ), f"scale shape {tuple(scale.shape)} != expected {expected_scale}"
 
-    # Unpack: each byte → 2 FP4 values via lookup table.
-    table = _FP4_LOOKUP.to(packed.device)  # [16] FP32
-    u = packed.view(torch.uint8)
-    low = (u & 0x0F).long()  # [..., out, in/2]
-    high = ((u >> 4) & 0x0F).long()
-    # Stack so adjacent positions are (low, high), then flatten the trailing pair.
-    unpacked = torch.stack([table[low], table[high]], dim=-1)  # [..., out, in/2, 2]
-    unpacked = unpacked.reshape(*prefix, out_dim, in_dim)  # [..., out, in]
-
-    # Apply per-block scale. ue8m0 cast to float gives the linear scale value
-    # (since float8_e8m0fnu represents pure powers of 2).
-    s = scale.float()  # [..., out, in/block]
-    s_expanded = s.repeat_interleave(fp4_block_size, dim=-1)  # [..., out, in]
-    dequant = unpacked * s_expanded
-
-    return dequant.to(out_dtype)
+    table = _FP4_BYTE_PAIRS.to(packed.device, non_blocking=True)
+    indices = packed.view(torch.uint8).reshape(-1).to(torch.int32)
+    pairs = torch.index_select(table, 0, indices)
+    blocks = pairs.view(torch.bfloat16).float().reshape(*scale.shape, fp4_block_size)
+    blocks.mul_(scale.float().unsqueeze(-1))
+    return blocks.reshape(*prefix, out_dim, in_dim).to(out_dtype)
 
 
 def act_quant_inplace(
