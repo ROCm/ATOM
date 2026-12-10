@@ -57,6 +57,8 @@ P=json.load(open(os.path.join(R,'scope.json'),encoding='utf-8')).get('root') or 
 if not P: sys.exit('no repository root in scope.json -- run fetch.sh first')
 vals={
  'PR':     str(d.get('number') or ''),
+ # The head the review reads, as git names it: `git -C {{PROJ}} show {{HEAD}}:<path>`.
+ 'HEAD':   str(d.get('headRefOid') or ''),
  'RUN':    R,
  'WORK':   os.environ['DIR'] if os.environ['T'] == 'refuter' else R,
  'PROJ':   P,
@@ -66,6 +68,7 @@ vals={
  'NAME':   os.environ['NAME'],
 }
 if not vals['PR']:    sys.exit('no PR number in pr_meta.json')
+if not vals['HEAD']:  sys.exit('no headRefOid in pr_meta.json')
 t=open(os.environ['TPL'],encoding='utf-8').read()
 for k,v in vals.items(): t=t.replace('{{%s}}'%k, v)
 un=sorted(set(re.findall(r'\{\{[A-Z]+\}\}', t)))

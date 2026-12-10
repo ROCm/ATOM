@@ -13,7 +13,7 @@ file: a finding that restates, or follows from, a review or comment already on t
 -- an earlier ask it applies to this code among them -- cites it in `raised_by`, a list
 of the id each such comment's header there gives (`id=...`), every one it restates. Cite what the run holds, never retype it: a
 Validation run names the CI jobs you read by their id in `ci/check_runs.json`, the
-author's numbers are their own words quoted from where they said them (`PR body` or a
+author's numbers are whole lines of their own words, quoted from where they said them (`PR body` or a
 comment's id), and the card renders both. Earlier reviews, comments, approvals and the PR body are leads,
 never evidence (Step 1), in a ruling and in a finding's reasoning alike: a `CLEAR` or a
 `COVERED` names the place you read (`at`), and a rule whose trigger is not in the diff
@@ -29,8 +29,13 @@ worth two only when each finder's are its own.
 **What you never run.** The PR's code, its tests or a build (SKILL.md Step 7.6a, "You
 run nothing"): you read
 the diff, git's output, GitHub's records and the CI evidence in `$WORK`. Never run
-`git checkout` / `switch` / `reset` / `stash` in `{{PROJ}}`; read the head with
-`git show` and `git grep` at `headRefOid` (Step 1, "The PR's code is its head").
+`git checkout` / `switch` / `reset` / `stash` in `{{PROJ}}`; read the head, `{{HEAD}}`,
+from any directory with `git -C {{PROJ}} show {{HEAD}}:<path>` and `git -C {{PROJ}} grep
+-n <pattern> {{HEAD}}` (Step 1, "The PR's code is its head"). What the PR changes is
+`$WORK/pr.diff`; `$WORK/merge-target/` is the code as it merges, main's tip, newer than
+the PR's base -- read callers and siblings there, but never diff it against the head
+(main's later commits are not the PR's). Name every path absolutely: no command needs
+a `cd`.
 
 **Before you stop**, from any directory:
 

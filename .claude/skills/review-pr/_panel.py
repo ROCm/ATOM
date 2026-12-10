@@ -92,7 +92,7 @@ object with a text id is refused, never skipped. Each kept finding gets the id
 union too, as it was carried (`"prior": true`). Nothing of a finder's reasoning
 (`refutation`, steps.json) is in the union. `seat` makes a verifier's own directory
 with only what a verifier reads. Each verifier writes `ballot.jsonl`, one {"id", "vote":
-SURVIVED|KILLED, "why", "sev"?, "sev_why"?, "duplicate_of"?, "action_note"?} a finding;
+SURVIVED|KILLED, "why", "sev"?, "sev_why"?, "duplicate_of"?, "note"?} a finding;
 a ballot with any line that is no vote, that stops short of a finding, or that cannot
 be read, is no ballot at all, and the gate takes no card without it.
 
@@ -145,10 +145,20 @@ IMPORTANT = ("red", "warn")
 TEXT = ("file", "sev", "class", "problem", "action")
 OPTIONAL_TEXT = ("via",)
 SIDES = ("head", "base")
-FIELDS = (*TEXT, *OPTIONAL_TEXT, "raised_by", "side", "line", "missed")
+# What a finding rests on: `verified`, traced to the code or the run at its place, or
+# `inferred`, a plausible mechanism or an estimate it asks the author to check -- never
+# Important (SKILL.md Step 7.6a, "Severity").
+BASES = ("verified", "inferred")
+INFERRED_IS_NO_IMPORTANT = (
+    "an inferred finding is never Important: show the break at its place "
+    "(basis verified), or rank it nit"
+)
+FIELDS = (*TEXT, *OPTIONAL_TEXT, "basis", "raised_by", "side", "line", "missed")
 # The finder's own reasoning (Step 7.6), required of a finding line and never in the
 # union: a reader votes without it.
 REFUTATION = "refutation"
+# The keys every finding holds: a finding missing one is told which.
+REQUIRED = (*TEXT, "basis", "side", "line", REFUTATION)
 # One field longer than this is not a finding line; GitHub caps a whole review at 65536.
 MAX_FIELD = 2000
 # No file an agent writes and this module reads is larger than this.
@@ -204,7 +214,18 @@ SEATS = "seats"
 GATE_OUT = (CARD_MD, VERDICT, TALLY)
 UNION_OUT = (*GATE_OUT, SEATS, PANEL, UNION)
 # The fields of a finding the hidden block carries to the next round.
-CARRIED = ("id", "file", "side", "line", "sev", "class", "problem", "action", "raised")
+CARRIED = (
+    "id",
+    "file",
+    "side",
+    "line",
+    "sev",
+    "class",
+    "basis",
+    "problem",
+    "action",
+    "raised",
+)
 # A carried finding's problem, and the card line of one still open or closed, is cut to
 # this many characters: the open findings ride in every later review's body.
 CARRY_PROBLEM = 300
@@ -284,20 +305,22 @@ def read_bytes(path, name=None):
     return data
 
 
-def read_json(path):
+def read_json(path, reader=None):
+    """The JSON of `path`, read with `reader` (Round's, which reads each file once), or
+    read_bytes."""
     try:
-        return json.loads(read_bytes(path).decode("utf-8"))
+        return json.loads((reader or read_bytes)(path).decode("utf-8"))
     except (ValueError, RecursionError) as exc:
         # RecursionError: nesting deeper than json.loads parses is no JSON a run uses.
         raise PanelError(f"{pathlib.Path(path).name}: {exc}") from exc
 
 
-def jsonl(path):
-    """[(line number, object or None)] of a JSON-lines file; None for a bad line, one
-    that is no UTF-8 among them: the bytes are split at each newline before any is
-    decoded, so a bad line costs that line alone."""
+def jsonl(path, reader=None):
+    """[(line number, object or None)] of a JSON-lines file, read with `reader`, or
+    read_bytes; None for a bad line, one that is no UTF-8 among them: the bytes are
+    split at each newline before any is decoded, so a bad line costs that line alone."""
     rows = []
-    for n, raw in enumerate(read_bytes(path).split(b"\n"), 1):
+    for n, raw in enumerate((reader or read_bytes)(path).split(b"\n"), 1):
         if not raw.strip():
             continue
         try:
@@ -528,9 +551,12 @@ class Round:
     scope.json names."""
 
     def __init__(self, work):
-        work = pathlib.Path(work)
+        work = self.work = pathlib.Path(work)
+        # Every file of the run this round reads, each read once (read): the facts it
+        # holds and those a ruling rests on (fact_lines) alike.
+        self.bytes, self.listed = {}, None
         self.kept, self.facts, self.meta = (
-            read_json(work / n) for n in (SCOPE, RULES, META)
+            read_json(work / n, self.read) for n in (SCOPE, RULES, META)
         )
         try:
             self.number = self.kept["round"]["round"]
@@ -588,8 +614,8 @@ class Round:
         self.files = None if files is None else list(files)
         self.backbone = [p for p, t in (self.tiers or {}).items() if t != "TIER3"]
         # What a finding or a Validation line references by id, as the run holds it.
-        reviews = [r for _, r in jsonl(work / REVIEWS)]
-        said = comments_of(reviews, self.meta, read_json(work / INLINE))
+        reviews = [r for _, r in jsonl(work / REVIEWS, self.read)]
+        said = comments_of(reviews, self.meta, read_json(work / INLINE, self.read))
         # A comment as a finding cites it (`raised_by`) and the card shows it: its
         # author and link, never its text, which rides in no block.
         self.comments = {
@@ -601,17 +627,17 @@ class Round:
         self.said = {k: c["body"] for k, c in said.items()}
         self.said["PR body"] = body if isinstance(body, str) else ""
         runs = work / CHECK_RUNS
-        pages = read_json(runs) if os.path.lexists(runs) else []
+        pages = read_json(runs, self.read) if os.path.lexists(runs) else []
         self.jobs = jobs_at(pages, self.trees["head"])
         # Whether triage requires runtime evidence (validation.txt says why): the one
         # fact that tells the Validation line's N/A from its NOT RUN.
-        requirement = read_json(work / REQUIREMENT)
+        requirement = read_json(work / REQUIREMENT, self.read)
         self.required = (
             requirement.get("required") if isinstance(requirement, dict) else None
         )
         if type(self.required) is not bool:
             raise PanelError(f"{REQUIREMENT}: required is not true or false")
-        lines = jsonl(work / PRIOR)
+        lines = jsonl(work / PRIOR, self.read)
         bad = [n for n, row in lines if row is None or not text(row.get("id"))]
         if bad:
             raise PanelError(f"{PRIOR}: line(s) {bad} are not a finding with an id")
@@ -619,6 +645,26 @@ class Round:
         distinct(rows, PRIOR)
         self.prior = {r["id"]: r for r in rows}
         self.seen = {}
+
+    def fact_lines(self, name):
+        """The line count of the run's fact `name` (one artifacts.txt names), or None
+        where it is none: a place a ruling may rest on when its evidence is the run's
+        record, not the code."""
+        if self.listed is None:
+            self.listed = self.read(self.work / ARTIFACTS).decode("utf-8").split()[1:]
+        if name not in self.listed:
+            return None
+        body = self.read(self.work / name)
+        return body.count(b"\n") + (not (body.endswith(b"\n") or not body))
+
+    def read(self, path):
+        """The bytes of a file of the run (read_bytes), read once a round: every reader
+        of this round, its facts and the rulings resting on them, shares the one read.
+        """
+        key = pathlib.Path(path)
+        if key not in self.bytes:
+            self.bytes[key] = read_bytes(key)
+        return self.bytes[key]
 
     def site(self, path, side):
         """The line count of `path` in `side`'s tree, or None where it is no file. A
@@ -665,8 +711,9 @@ def out_of_scope(finding, rnd):
 def place_problem(where, side, line, rnd):
     """Why `where` (a path, or the PR text), `side` and `line` are no place the run
     holds, as a list: a file at that side's tree and a line of it (or null), or the PR
-    text, the head's, with no line. A finding's place and a ruling's `at` are checked
-    by this one rule."""
+    text, the head's, with no line. A finding's place and a ruling's `at` in the code
+    are checked by this one rule (a ruling's `at` in the run's own facts by
+    run_place_problem)."""
     if not isinstance(side, str) or side not in SIDES:
         return ["side is not head or base"]
     if line is not None and type(line) is not int:
@@ -700,11 +747,16 @@ def raised_problem(raised_by, rnd):
 
 
 def problems(finding, rnd):
-    """What is wrong with one finding object, as sentences."""
-    keys = keys_problem(finding, (), (*FIELDS, REFUTATION))
+    """What is wrong with one finding object, as sentences: first a key it lacks or
+    holds beyond its fields (keys_problem), then each value."""
+    keys = keys_problem(finding, REQUIRED, (*FIELDS, REFUTATION))
     if keys:
         return [keys]
-    bad = [f"{k} is not one line of text" for k in TEXT if not text(finding.get(k))]
+    bad = [
+        f"{k} is not one line of text"
+        for k in (*TEXT, REFUTATION)
+        if not text(finding.get(k))
+    ]
     bad += [
         f"{k} is not one line of text"
         for k in OPTIONAL_TEXT
@@ -716,6 +768,11 @@ def problems(finding, rnd):
     side, missed = finding.get("side"), finding.get("missed", False)
     if sev not in SEVERITY:
         bad.append(f"sev {sev!r} is not one of {', '.join(SEVERITY)}")
+    basis = finding.get("basis")
+    if basis not in BASES:
+        bad.append(f"basis {basis!r} is not one of {', '.join(BASES)}")
+    elif basis == "inferred" and sev in IMPORTANT:
+        bad.append(INFERRED_IS_NO_IMPORTANT)
     if finding["class"] not in rnd.rules:
         bad.append(f"class {finding['class']!r} is not a rule derived for this PR")
     if side == "base" and finding["class"] != BASE_SIDE:
@@ -763,10 +820,11 @@ VALIDATION_PARTS = {
 
 def validation_problem(v, rnd):
     """Why a card's `validation` is no Validation line, or ''. It is {"run": {"jobs"},
-    "author": {"sha", "numbers", "where"}} with one or both -- the CI jobs read at this
-    head, each by its check run id (what each showed is its conclusion, the run's fact,
-    never a finder's words), and the numbers the author reports at the commit they
-    name -- or {"none": {"kind": "N/A" | "NOT RUN", "why"}}: N/A only where
+    "author": [{"sha", "numbers", "where"}, ...]} with one or both -- the CI jobs read
+    at this head, each by its check run id (what each showed is its conclusion, the
+    run's fact, never a finder's words), and each report of the author's, the numbers
+    at the commit they name (author_problem) -- or {"none": {"kind": "N/A" | "NOT
+    RUN", "why"}}: N/A only where
     triage requires no runtime evidence, NOT RUN only where it does. Every reference is
     to a fact the run holds: a job at this head that ran (rnd.jobs), a commit git has.
     """
@@ -778,14 +836,19 @@ def validation_problem(v, rnd):
     for part, fields in VALIDATION_PARTS.items():
         if part not in v:
             continue
-        if not isinstance(v[part], dict):
-            return f'"{part}" is not an object'
-        keys = keys_problem(v[part], fields)
-        if keys:
-            return f'"{part}" {keys}'
-        bad = [k for k in fields if k != "jobs" and not text(v[part][k])]
-        if bad:
-            return f'"{part}" {bad[0]} is not one line'
+        # The author may report several runs (the PR body, a comment at the head):
+        # each is one report, cited where it was said.
+        if part == "author" and not (isinstance(v[part], list) and v[part]):
+            return '"author" is not a list of the author\'s reports, one or more'
+        for item in v[part] if part == "author" else [v[part]]:
+            if not isinstance(item, dict):
+                return f'"{part}" is not an object'
+            keys = keys_problem(item, fields)
+            if keys:
+                return f'"{part}" {keys}'
+            bad = [k for k in fields if k != "jobs" and not text(item[k])]
+            if bad:
+                return f'"{part}" {bad[0]} is not one line'
     if "run" in v:
         jobs = v["run"]["jobs"]
         if not (isinstance(jobs, list) and jobs and all(type(j) is int for j in jobs)):
@@ -809,9 +872,16 @@ def validation_problem(v, rnd):
                 f"{kind}, but triage says runtime evidence is "
                 f"{'required' if rnd.required else 'not required'} (validation.txt)"
             )
-    if "author" not in v:
-        return ""
-    a = v["author"]
+    for a in v.get("author", ()):
+        why = author_problem(a, rnd)
+        if why:
+            return why
+    return ""
+
+
+def author_problem(a, rnd):
+    """Why one report of the author's is not cited where they said it, or '': a commit
+    name or `unstated`, a source the run holds, and whole lines of it, quoted."""
     if a["sha"] != "unstated" and not SHA.fullmatch(a["sha"]):
         return f'author\'s "sha" {a["sha"]!r} is no commit name nor "unstated"'
     said = rnd.said.get(a["where"])
@@ -820,10 +890,11 @@ def validation_problem(v, rnd):
             f'author\'s "where" {a["where"]!r} is neither "PR body" nor the id of a '
             "review or comment on the PR (comments.txt `id=...`)"
         )
-    if one_spaced(a["numbers"]) not in one_spaced(said):
+    if quote_span(one_spaced(a["numbers"]), said) is None:
         return (
-            f'author\'s "numbers" is not the author\'s words: quote them as {a["where"]} '
-            "says them (any run of spaces or line breaks as one space)"
+            f"author's \"numbers\" is not the author's words: quote whole lines of "
+            f"{a['where']} as it says them, one line or more (any run of spaces or "
+            "line breaks as one space)"
         )
     return ""
 
@@ -832,6 +903,27 @@ def one_spaced(words):
     """`words` with every run of whitespace one space: a quote of a body over several
     lines is one line of the same words."""
     return " ".join(words.split())
+
+
+def quote_span(quote, source):
+    """(first, end) of the run of `source`'s non-blank lines that `quote` is, each line
+    and the quote one_spaced, or None: a quote is whole lines of what the author said,
+    never a word or a half-line cut out of them, and its lines are where it is (two
+    quotes of the same lines are one fact: fold_quotes)."""
+    lines = [one_spaced(x) for x in source.splitlines() if x.strip()]
+    # The lines joined as a quote joins them, with where each line starts and ends.
+    starts, ends, at = {}, {}, 0
+    for n, line in enumerate(lines):
+        starts[at], ends[at + len(line)] = n, n + 1
+        at += len(line) + 1
+    joined = " ".join(lines)
+    found = joined.find(quote) if quote else -1
+    while found != -1:
+        end = found + len(quote)
+        if found in starts and end in ends:
+            return starts[found], ends[end]
+        found = joined.find(quote, found + 1)
+    return None
 
 
 # The conclusions of a job that ran to a result: what a run read is evidence of.
@@ -871,13 +963,13 @@ def validation_facts(v, rnd):
     for j in v.get("run", {}).get("jobs", ()):
         job = rnd.jobs[j]
         facts[("job", j)] = f"{link(job['name'], job['url'])}: {job['conclusion']}"
-    if "author" in v:
-        a = v["author"]
+    for a in v.get("author", ()):
         name, what = commit_status(rnd, a["sha"])
         at = f"at {code(name)} ({what})" if what else "commit not stated"
         quote = one_spaced(a["numbers"])
+        span = quote_span(quote, rnd.said[a["where"]])
         said = f"author-reported, {at} — {code(quote)}, {said_where(a['where'], rnd)}"
-        facts[("author", name, what, quote, a["where"])] = said
+        facts[("author", name, what, a["where"], span)] = said
     if "none" in v:
         kind, why = v["none"]["kind"], v["none"]["why"]
         facts[("none", kind, why)] = f"{kind} — {code(why)}"
@@ -910,18 +1002,22 @@ GITHUB_URL = re.compile(r"https://github\.com/[A-Za-z0-9._~/#?=&%-]+")
 
 
 def fold_quotes(said, order):
-    """Fold, in `said` ({fact: (card text, finder names)}), an author's quote that lies
-    within a longer quote of the same source, at the same commit, into that longer one:
-    a quote is the author's words, so one within another is the same words cut at
-    other edges, one fact, stated by both finders (named in `order`). Quotes that only
-    overlap, or come from other sources, stay apart."""
-    quotes = sorted((f for f in said if f[0] == "author"), key=lambda f: len(f[3]))
+    """Fold, in `said` ({fact: (card text, finder names)}), an author's quote whose lines
+    lie within a longer quote's lines of the same source, at the same commit, into that
+    longer one: a quote is whole lines of the author's words (quote_span), so one
+    within another is the same lines, one fact, stated by both finders (named in
+    `order`). Quotes of lines that only overlap, or of other sources, stay apart."""
+
+    def lines(f):
+        return f[4][1] - f[4][0]
+
+    quotes = sorted((f for f in said if f[0] == "author"), key=lines)
     for f in quotes:
         hosts = [
             g
             for g in quotes
-            if g != f and g in said and g[1:3] + g[4:] == f[1:3] + f[4:]
-            if f[3] in g[3]
+            if g != f and g in said and g[1:4] == f[1:4]
+            if g[4][0] <= f[4][0] and f[4][1] <= g[4][1]
         ]
         if hosts:
             shown, names = said[hosts[0]]
@@ -940,7 +1036,9 @@ def validation_line(finders, rnd):
     said = {}
     for name, v in finders:
         for fact, shown in validation_facts(v, rnd).items():
-            said.setdefault(fact, (shown, []))[1].append(name)
+            names = said.setdefault(fact, (shown, []))[1]
+            if name not in names:
+                names.append(name)
     fold_quotes(said, [name for name, _ in finders])
 
     def by(names):
@@ -1002,8 +1100,9 @@ AT = ("file", "side", "line")
 
 def at_problems(steps, rnd):
     """Each ledger CLEAR's and each backbone COVERED's `at`: {file, side, line}, a place
-    the run holds (place_problem, the rule a finding's place is held to); a COVERED's in
-    the file it rules on."""
+    the run holds -- in the code (place_problem, the rule a finding's place is held
+    to), or, side `run`, in the run's own facts (run_place_problem); a COVERED's in the
+    file it rules on, so always in the code."""
     rulings = [
         (f"ledger[{r!r}]", v, None)
         for r, v in (steps.get("ledger") or {}).items()
@@ -1025,9 +1124,31 @@ def at_problems(steps, rnd):
         if path is not None and at["file"] != path:
             bad.append(f"{name} at is not in {path}, the file it rules on")
             continue
-        where = place_problem(at["file"], at["side"], at["line"], rnd)
+        if at["side"] not in (*SIDES, RUN_SIDE):
+            where = [f"side is not {', '.join(SIDES)} or {RUN_SIDE}"]
+        elif at["side"] == RUN_SIDE:
+            where = run_place_problem(at["file"], at["line"], rnd)
+        else:
+            where = place_problem(at["file"], at["side"], at["line"], rnd)
         bad += [f"{name} at: {w}" for w in where]
     return bad
+
+
+# The side of a place in the run's own facts (artifacts.txt): what a CLEAR rests on
+# when its evidence is the run's record -- a CI job (ci/check_runs.json), a comment
+# (comments.txt) -- not a line of the code.
+RUN_SIDE = "run"
+
+
+def run_place_problem(name, line, rnd):
+    """Why `name` and `line` are no place in the run's facts, as a list: a fact fetch.sh
+    wrote (artifacts.txt names it) and a line of it, or null."""
+    lines = rnd.fact_lines(name)
+    if lines is None:
+        return [f"{name} is not a fact of the run (artifacts.txt)"]
+    if line is not None and (type(line) is not int or not 1 <= line <= lines):
+        return [f"line {line!r} is not a line of {name}"]
+    return []
 
 
 def step_problems(steps, rnd):
@@ -1086,8 +1207,6 @@ def read_finder(finder, work, rnd):
     kept, rejected = [], []
     for n, row in jsonl(finder / FINDINGS):
         bad = ["not a JSON object"] if row is None else problems(row, rnd)
-        if row is not None and not text(row.get(REFUTATION)):
-            bad.append(f"{REFUTATION} is not one line of text")
         if not bad and ruled(ledger, row["class"]) != "FIRE":
             bad = [f"class {row['class']} is not FIRE in the ledger"]
         if bad:
@@ -1116,15 +1235,25 @@ def read_finder(finder, work, rnd):
 def finding_line(finding):
     """One card line, the place and every model field a code span each; the id goes
     last."""
-    anchor = code(anchor_of(finding))
-    if finding.get("side") == "base":
-        anchor += " (base tip)"
+    anchor = shown_anchor(finding)
     out = f"{SEVERITY[finding['sev']]} {anchor} {code(finding['problem'])}"
     out += f" {code(finding['action'])}"
     if finding.get("missed"):
         out += " (old code, missed in an earlier round)"
     out += raised(finding) + f" [{code(finding['id'])}]"
     return out + notes_lines(finding) + folded_lines(finding)
+
+
+def shown_anchor(finding):
+    """A finding's place as its card line shows it, new or still open alike: `file:line`
+    a code span, then the base tip where it is there and "to check" where it is
+    inferred (its `basis`), each as its fields, or its block, hold them."""
+    anchor = code(anchor_of(finding))
+    if finding.get("side") == "base":
+        anchor += " (base tip)"
+    if finding.get("basis") == "inferred":
+        anchor += " (inferred: to check)"
+    return anchor
 
 
 def raised(finding):
@@ -1168,8 +1297,9 @@ def annotate(finding, folds, comments, notes):
     findings folded into it (`folds`: id and place each), `raised` -- every comment
     already on the PR it or a fold restates, by `raised_by` id, its author and link as
     the run holds them (`comments`), with an open finding's own as its block carried
-    them -- and `action_notes`, each reader's word on the Action of the finding it was
-    written on (`notes`: {id: [(seat, note)]}), this finding's and each fold's apart.
+    them -- and `notes`, each reader's word on what the finding it was written on gets
+    wrong, its account or its Action (`notes`: {id: [(seat, note)]}), this finding's
+    and each fold's apart.
     The one place a finding's company on the card is decided: finding_line, still_line
     and carried_fields read only this. An open finding's fields are as its block holds
     them, each read as its type allows (a `raised` that is no list carries nothing)."""
@@ -1189,12 +1319,12 @@ def annotate(finding, folds, comments, notes):
             "file": f.get("file"),
             "line": f.get("line"),
             "action": f.get("action"),
-            "action_notes": notes.get(f.get("id"), []),
+            "notes": notes.get(f.get("id"), []),
         }
         for f in folds
     ]
     out["raised"] = refs
-    out["action_notes"] = notes.get(finding.get("id"), [])
+    out["notes"] = notes.get(finding.get("id"), [])
     return out
 
 
@@ -1288,7 +1418,7 @@ def carried(body):
 def still_line(prior):
     """One card line for a finding of an earlier round still open: its own words, as
     that round's hidden block carried them, each a code span."""
-    anchor = code(anchor_of(prior))
+    anchor = shown_anchor(prior)
     sev = SEVERITY.get(prior.get("sev"), SEVERITY["warn"])
     problem = code(short(str(prior.get("problem")), CARRY_PROBLEM))
     out = f"{sev} {anchor} {problem}{raised(prior)} [{code(str(prior['id']))}]"
@@ -1296,20 +1426,19 @@ def still_line(prior):
 
 
 def notes_lines(finding, indent="  ", action_shown=True):
-    """Each reader's word on `finding`'s own Action (annotate), by seat, one level under
-    the line that names it (`indent`): its card line, or its id under the finding it
-    folded into. A note is read beside the Action it is about: where that line does
-    not show the Action (`action_shown` False: a fold's id, a still-open line), the
-    Action is shown first, as the finding or its block holds it, cut to CARRY_PROBLEM.
-    """
-    notes = finding.get("action_notes", ())
+    """Each reader's word on what `finding` gets wrong, its account or its Action
+    (annotate), by seat, one level under the line that names it (`indent`): its card
+    line, or its id under the finding it folded into. A note is read beside the Action
+    it may be about: where that line does not show the Action (`action_shown` False: a
+    fold's id, a still-open line), the Action is shown first, as the finding or its
+    block holds it, cut to CARRY_PROBLEM."""
+    notes = finding.get("notes", ())
     action = finding.get("action")
     out = ""
     if notes and not action_shown and isinstance(action, str):
         out = f"\n{indent}↳ its action: {code(short(action, CARRY_PROBLEM))}"
     return out + "".join(
-        f"\n{indent}↳ {seat_name} on its action: {code(note)}"
-        for seat_name, note in notes
+        f"\n{indent}↳ {seat_name} notes: {code(note)}" for seat_name, note in notes
     )
 
 
@@ -1617,16 +1746,17 @@ def ballot(path, ids):
 
 BALLOT_KEYS = (
     ("id", "vote", "why"),
-    ("sev", "sev_why", "duplicate_of", "action_note"),
+    ("sev", "sev_why", "duplicate_of", "note"),
 )
 
 
 def ballot_problem(row, ids):
     """Why one ballot row is no vote, or ''; every value's type is checked first.
     `ids` maps each finding of the union to its row. A reference is to another finding
-    of the union (`duplicate_of`). A word on the Action (`action_note`) is shown where
-    the vote puts the finding -- under the finding a duplicate folds into, under an open
-    one of the last round (annotate) -- whatever the row itself marks."""
+    of the union (`duplicate_of`). A word on what a kept finding gets wrong (`note`:
+    its account or its Action) is shown where the vote puts the finding -- under the
+    finding a duplicate folds into, under an open one of the last round (annotate) --
+    whatever the row itself marks."""
     if not isinstance(row, dict):
         return "not a JSON object"
     why = keys_problem(row, *BALLOT_KEYS)
@@ -1643,10 +1773,12 @@ def ballot_problem(row, ids):
         return "why is not one line of text"
     if sev is not None and (not isinstance(sev, str) or sev not in SEVERITY):
         return f"sev {sev!r} is not a severity"
+    if sev in IMPORTANT and ids[fid].get("basis") == "inferred":
+        return f"sev {sev!r}: {INFERRED_IS_NO_IMPORTANT}"
     if row.get("sev_why") is not None and not text(row["sev_why"]):
         return "sev_why is not one line of text"
-    if row.get("action_note") is not None and not text(row["action_note"]):
-        return "action_note is not one line of text"
+    if row.get("note") is not None and not text(row["note"]):
+        return "note is not one line of text"
     if dup is not None and (not isinstance(dup, str) or dup not in ids):
         return f"duplicate_of {dup!r} is not another finding"
     return ""
@@ -1951,16 +2083,16 @@ def vote(work):
             folded[shown_as[f["id"]]].append(f)
 
     def shown(f):
-        # Each reader's word on the Action of this finding and of each folded into it,
+        # Each reader's word on what this finding, and each folded into it, gets wrong,
         # by seat, across every seat (where a finding lands is the vote's): a note is
         # shown with the finding it was written on, never lost with the row, and never
         # under another finding's Action.
         group = [f["id"], *(x["id"] for x in folded[f["id"]])]
         notes = {
             fid: [
-                (name, votes[name][fid]["action_note"])
+                (name, votes[name][fid]["note"])
                 for name in sat
-                if fid in votes[name] and votes[name][fid].get("action_note")
+                if fid in votes[name] and votes[name][fid].get("note")
             ]
             for fid in group
         }

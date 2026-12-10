@@ -45,6 +45,7 @@ def git(root, *args):
 
 def finding(file, line, sev, cls, **extra):
     row = {"file": file, "side": "head", "line": line, "sev": sev, "class": cls}
+    row.update(basis="verified")
     row.update(problem=f"{file} is wrong.", action="**Author must** fix it.")
     row.update(refutation="opened the file; the guard is not there.")
     row.update(extra)
@@ -465,7 +466,7 @@ def test_a_newline_in_the_card_drops_the_finder_and_the_gate_refuses(
 RUN = {"jobs": [11]}
 JOB_11 = "[`unit (shard-1)`](https://github.com/x/y/actions/runs/1/job/11): success"
 RUN_LINE = f"CI read at this head — {JOB_11}"
-AUTHOR = {"sha": "unstated", "numbers": "GSM8K 0.95", "where": "PR body"}
+AUTHOR = {"sha": "unstated", "numbers": "GSM8K 0.95 at the head.", "where": "PR body"}
 
 
 @pytest.mark.parametrize(
@@ -481,9 +482,12 @@ AUTHOR = {"sha": "unstated", "numbers": "GSM8K 0.95", "where": "PR body"}
         {"none": {"kind": "SKIPPED", "why": "x"}},
         {"none": {"kind": "N/A", "why": ""}},
         {"run": {"what": "unit tests passed"}},
-        {"author": dict(AUTHOR, sha="unstated (an earlier revision, per the body)")},
-        {"author": dict(AUTHOR, sha="HEAD")},
-        {"author": {"sha": "unstated", "numbers": "x"}},
+        {"author": [dict(AUTHOR, sha="unstated (an earlier revision, per the body)")]},
+        {"author": [dict(AUTHOR, sha="HEAD")]},
+        {"author": [{"sha": "unstated", "numbers": "x"}]},
+        # The author's reports are a list, one or more.
+        {"author": AUTHOR},
+        {"author": []},
         # Triage requires no runtime evidence here: nothing was missed.
         {"none": {"kind": "NOT RUN", "why": "ships no test target"}},
         # A run names the jobs it read by id: a job the run holds, that ran, here.
@@ -508,7 +512,7 @@ def test_validation_is_the_facts_of_one_state(work, validation):
     assert union(work, [a]) == 1
 
 
-AUTHOR_LINE = "author-reported, {at} — `GSM8K 0.95`, in the PR body"
+AUTHOR_LINE = "author-reported, {at} — `GSM8K 0.95 at the head.`, in the PR body"
 
 
 @pytest.mark.parametrize(
@@ -547,7 +551,7 @@ def test_the_validation_line_is_rendered_from_the_runs_facts(work, validation, l
     if "author" in validation:
         named = validation["author"]["sha"]
         named = shas[named][:9] if named in shas else named
-        validation = dict(validation, author=dict(validation["author"], sha=named))
+        validation = dict(validation, author=[dict(validation["author"], sha=named)])
     for mark, full in shas.items():
         line = line.replace(mark[:-1] + "12>", full[:12])
     one(work, finding("a.py", 1, "warn", "K3"), card=dict(CARD, validation=validation))
@@ -558,47 +562,93 @@ def test_the_validation_line_is_rendered_from_the_runs_facts(work, validation, l
     "author, why",
     [
         (dict(AUTHOR, numbers="GSM8K went up"), "is not the author's words"),
-        (dict(AUTHOR, numbers="GSM8K 0.96"), "is not the author's words"),
+        (dict(AUTHOR, numbers="GSM8K 0.96 at the head."), "is not the author's words"),
+        (dict(AUTHOR, numbers="at"), "is not the author's words"),
+        (dict(AUTHOR, numbers="GSM8K 0.95"), "is not the author's words"),
+        (dict(AUTHOR, numbers="head. Retried:"), "is not the author's words"),
         (dict(AUTHOR, where="the PR body"), 'is neither "PR body" nor the id'),
         (dict(AUTHOR, where="PRR_9"), 'is neither "PR body" nor the id'),
     ],
-    ids=["paraphrase", "retyped", "where-in-words", "no-such-comment"],
+    ids=[
+        "paraphrase",
+        "retyped",
+        "a-word",
+        "half-a-line",
+        "across-two-lines",
+        "where-in-words",
+        "no-such-comment",
+    ],
 )
 def test_the_authors_numbers_are_quoted_from_where_they_said_them(work, author, why):
-    """The author's numbers are cited, never retyped: words of the PR body, or of a
-    review or comment named by its id, as the author wrote them -- a paraphrase or a
-    number retyped wrong is refused, never a second fact beside the first."""
-    v = {"author": author}
+    """The author's numbers are cited, never retyped: whole lines of the PR body, or of
+    a review or comment named by its id, as the author wrote them -- a paraphrase, a
+    number retyped wrong, a word or a half-line cut out of them is refused, never a
+    fact the author did not state."""
+    v = {"author": [author]}
     assert why in _panel.validation_problem(v, _panel.Round(work))
 
 
 def test_a_quote_over_lines_and_from_a_review_is_taken(work):
-    """A quote may span the source's line breaks (any run of whitespace is one
-    space); one from a review names it by its id, and the card links its author."""
+    """A quote may span several whole lines of the source (any run of whitespace is
+    one space); one from a review names it by its id, and the card links its author."""
     rnd = _panel.Round(work)
     over_lines = dict(AUTHOR, numbers="MI355X: GSM8K 0.95 at the head.")
-    assert _panel.validation_problem({"author": over_lines}, rnd) == ""
+    assert _panel.validation_problem({"author": [over_lines]}, rnd) == ""
     review = dict(AUTHOR, numbers="x", where="PRR_1")
-    assert _panel.validation_problem({"author": review}, rnd) == ""
-    line = validation_of(work, {"author": review})
+    assert _panel.validation_problem({"author": [review]}, rnd) == ""
+    line = validation_of(work, {"author": [review]})
     assert f"in [`valarLip`]({REVIEW_ROW['url']})'s comment" in line
 
 
+def test_a_finder_stating_a_report_twice_states_it_once(work):
+    """A finder citing the same report twice is still one finder of two: the fact is
+    named as that finder's alone, never taken for every finder's."""
+    line = validation_of(work, {"author": [AUTHOR, AUTHOR]}, {"run": RUN})
+    assert line.endswith("in the PR body (finder-a)")
+
+
+def test_a_clear_on_a_fact_reads_the_run_once(work, monkeypatch):
+    """The gate reads every file it decides from once: two rulings resting on the same
+    fact of the run read artifacts.txt and that fact once."""
+    s = steps({"K3"})
+    for r, fact in (("K4", "pr.diff"), ("K8", "pr.diff"), ("K2", "pr_meta.json")):
+        s["ledger"][r]["at"] = {"file": fact, "side": "run", "line": None}
+    union(work, [finder(work, "finder-a", [finding("a.py", 1, "warn", "K3")], step=s)])
+    reads, real = [], _panel.read_bytes
+    monkeypatch.setattr(
+        _panel, "read_bytes", lambda p, *a: reads.append(p.name) or real(p, *a)
+    )
+    _panel.take_finder(work, work / "finder-a", 1, _panel.Round(work))
+    # pr_meta.json is one Round reads for itself: a ruling on it shares that read.
+    for name in ("artifacts.txt", "pr.diff", "pr_meta.json"):
+        assert reads.count(name) == 1, name
+
+
+def test_every_report_of_the_authors_is_cited_and_shown(work):
+    """The author may report runs in several places (the PR body, a comment at the
+    head): a finder cites each, and the card shows each, once."""
+    at_head = dict(AUTHOR, numbers="x", where="PRR_1")
+    line = validation_of(work, {"author": [AUTHOR, at_head]})
+    assert line.count("author-reported") == 2
+    assert "in the PR body" in line and "'s comment" in line
+
+
 def test_a_quote_within_another_of_the_same_source_is_one_fact(work):
-    """Two finders cutting the author's words at other edges quote the same words: the
-    shorter folds into the longer, stated by both, shown once."""
+    """Two finders quoting the author's lines, one taking a line more, quote the same
+    lines: the shorter folds into the longer, stated by both, shown once. Quotes of
+    other lines stay apart."""
     longer = dict(AUTHOR, numbers="MI355X: GSM8K 0.95 at the head.")
-    line = validation_of(work, {"author": AUTHOR}, {"author": longer})
+    line = validation_of(work, {"author": [AUTHOR]}, {"author": [longer]})
     assert line == "Validation: " + AUTHOR_LINE.replace(
-        "`GSM8K 0.95`", "`MI355X: GSM8K 0.95 at the head.`"
+        "`GSM8K 0.95 at the head.`", "`MI355X: GSM8K 0.95 at the head.`"
     ).format(at="commit not stated")
 
 
 def test_finders_quoting_the_same_words_are_one_fact(work):
     """Two finders quoting the author alike state one fact, shown once, nothing named
     beside it -- the quote is the author's, so whitespace aside it cannot differ."""
-    spaced = dict(AUTHOR, numbers="GSM8K   0.95")
-    line = validation_of(work, {"author": AUTHOR}, {"author": spaced})
+    spaced = dict(AUTHOR, numbers="GSM8K   0.95 at the head.")
+    line = validation_of(work, {"author": [AUTHOR]}, {"author": [spaced]})
     assert line == "Validation: " + AUTHOR_LINE.format(at="commit not stated")
 
 
@@ -950,9 +1000,19 @@ def test_a_finding_of_a_class_the_ledger_did_not_fire_is_refused(work, verdict):
         ({"file": "a.py", "side": "head"}, "at is not {file, side, line}"),
         (at("nowhere.py"), "nowhere.py is not a file at the head"),
         (at("a.py", 999), "line 999 is not a line of a.py at the head"),
-        (dict(at(), side="left"), "side is not head or base"),
+        (dict(at(), side="left"), "side is not head, base or run"),
+        (at("union.jsonl", None) | {"side": "run"}, "not a fact of the run"),
+        (at("pr.diff", 99) | {"side": "run"}, "line 99 is not a line of pr.diff"),
     ],
-    ids=["none", "no-line", "no-file", "no-line-there", "no-side"],
+    ids=[
+        "none",
+        "no-line",
+        "no-file",
+        "no-line-there",
+        "no-side",
+        "no-fact",
+        "fact-line",
+    ],
 )
 def test_a_clear_names_the_place_it_read(work, place, why, capsys):
     """A CLEAR is a claim about code: it names the place it read (`at`), held to the
@@ -965,6 +1025,16 @@ def test_a_clear_names_the_place_it_read(work, place, why, capsys):
     a = finder(work, "finder-a", [finding("a.py", 1, "warn", "K3")], step=s)
     assert union(work, [a]) == 1
     assert why in capsys.readouterr().out
+
+
+def test_a_clear_resting_on_the_runs_record_names_that_fact(work):
+    """A CLEAR whose evidence is the run's record -- the CI jobs, a comment -- names
+    that fact of the run (side `run`, a file artifacts.txt lists), not a line of code
+    it did not read."""
+    s = steps({"K3"})
+    s["ledger"]["K4"]["at"] = {"file": "pr.diff", "side": "run", "line": 1}
+    d = finder(work, "finder-a", [finding("a.py", 1, "warn", "K3")], step=s)
+    assert union(work, [d]) == 0
 
 
 def test_a_covered_backbone_file_names_a_place_in_that_file(work, capsys):
@@ -1330,6 +1400,7 @@ PRIOR = [
         "line": 3,
         "sev": "warn",
         "class": "K3",
+        "basis": "verified",
         "problem": "a.py drops the guard.",
         "action": "Author must restore the guard.",
     },
@@ -1340,6 +1411,7 @@ PRIOR = [
         "line": 4,
         "sev": "red",
         "class": "K3",
+        "basis": "verified",
         "problem": "b.py <b>crashes</b> @lead.",
         "action": "Author must stop the crash.",
     },
@@ -2293,6 +2365,70 @@ def test_the_card_lists_the_most_severe_first(work):
 COPILOT = "[`copilot`](https://github.com/x/y/pull/7#discussion_r501)"
 
 
+def test_a_finding_missing_its_refutation_is_told_so(work):
+    """A key a finding lacks is named as missing, not as a value of the wrong kind."""
+    row = finding("a.py", 1, "warn", "K3")
+    del row["refutation"]
+    assert union(work, [finder(work, "finder-a", [row])]) == 1
+    assert {"line": 1, "why": ["lacks refutation"]} in rejected_of(work)
+
+
+@pytest.mark.parametrize(
+    "basis, sev, why",
+    [
+        (None, "nit", "lacks basis"),
+        ("guessed", "nit", "basis 'guessed' is not one of verified, inferred"),
+        ("inferred", "warn", "an inferred finding is never Important"),
+        ("inferred", "red", "an inferred finding is never Important"),
+    ],
+)
+def test_a_finding_states_its_basis_and_an_inferred_one_is_never_important(
+    work, basis, sev, why
+):
+    """What a finding rests on is a field the panel checks, not a word in its text: an
+    inferred finding (a mechanism or an estimate the author is asked to check) is a
+    nit at most, whatever its class."""
+    row = finding("a.py", 1, sev, "K3")
+    if basis is None:
+        del row["basis"]
+    else:
+        row["basis"] = basis
+    assert union(work, [finder(work, "finder-a", [row])]) == 1
+    assert any(why in w for r in rejected_of(work) for w in r.get("why", []))
+
+
+def test_a_reader_never_raises_an_inferred_finding_to_important(work, capsys):
+    """A reader keeps an inferred finding a nit at most: a ballot raising it is no
+    ballot, and the card shows it as one to check."""
+    row = finding("a.py", 1, "nit", "K3", basis="inferred")
+    union(work, [finder(work, "finder-a", [row])])
+    raise_it = {"sev": "warn", "sev_why": "it is slow"}
+    seat(work, "v1", [("r1.1.1", "SURVIVED", raise_it)])
+    assert panel_cli("check-ballot", work, "v1").returncode == 1
+    seat(work, "v2", KEPT)
+    seat(work, "v3", KEPT)
+    assert gate(work) == 1
+    assert "an inferred finding is never Important" in capsys.readouterr().out
+
+
+def test_an_inferred_finding_still_open_is_still_one_to_check(work):
+    """The block carries a finding's basis: an inferred one still open next round is
+    shown as one to check, as when it was posted."""
+    scope(work, 2, prior=[dict(PRIOR[0], sev="nit", basis="inferred")])
+    no_findings(work, {"r1.1.1": "still_open"})
+    seat(work, "v1", [("r1.1.1", "SURVIVED")])
+    assert gate(work) == 0
+    assert "📝 `a.py:3` (inferred: to check) `a.py drops the guard.`" in card(work)
+
+
+def test_an_inferred_finding_is_shown_as_one_to_check(work):
+    row = finding("a.py", 1, "nit", "K3", basis="inferred")
+    union(work, [finder(work, "finder-a", [row])])
+    seat(work, "v1", KEPT)
+    assert gate(work) == 0
+    assert "📝 `a.py:1` (inferred: to check) `a.py is wrong.`" in card(work)
+
+
 @pytest.mark.parametrize(
     "raised_by, why",
     [
@@ -2441,10 +2577,13 @@ def test_a_job_only_one_finder_read_is_named_beside_it(work):
     "a, b, a_says, b_says",
     [
         (
-            {"run": RUN, "author": AUTHOR},
-            {"run": RUN, "author": dict(AUTHOR, numbers="GSM8K 0.12 (regressed)")},
-            "`GSM8K 0.95`",
-            "`GSM8K 0.12 (regressed)`",
+            {"run": RUN, "author": [AUTHOR]},
+            {
+                "run": RUN,
+                "author": [dict(AUTHOR, numbers="Retried: GSM8K 0.12 (regressed).")],
+            },
+            "`GSM8K 0.95 at the head.`",
+            "`Retried: GSM8K 0.12 (regressed).`",
         ),
         (
             {"none": {"kind": "NOT RUN", "why": "docs only"}},
@@ -2474,7 +2613,8 @@ def test_finders_stating_a_fact_otherwise_are_each_shown(work, a, b, a_says, b_s
         ({"run": {}}, '"run" lacks jobs'),
         ({"run": {"what": "x", "jobs": [11]}}, "\"run\" holds 'what'"),
         ({"none": {"kind": "N/A", "why": "x"}, "run": RUN}, "holds 'run'"),
-        ({"author": dict(AUTHOR, sha="HEAD")}, "'HEAD' is no commit name"),
+        ({"author": [dict(AUTHOR, sha="HEAD")]}, "'HEAD' is no commit name"),
+        ({"author": AUTHOR}, '"author" is not a list of the author\'s reports'),
         ({"run": {"jobs": [999]}}, "job 999 is no job that finished"),
         ({"run": {"jobs": [12]}}, "job 12 concluded 'skipped': no result"),
         ({"run": {"jobs": [11, 11]}}, "names a job twice"),
@@ -2494,7 +2634,7 @@ def test_a_readers_note_goes_where_the_vote_puts_the_finding(work, onto):
     open one of the last round -- never lost with the row. A note is shown with the
     Action it is about: under the folded finding's own id, after that Action; on a
     still-open line, which shows no Action, after the Action its block carried."""
-    note = {"action_note": "NOTE_ON_B"}
+    note = {"note": "NOTE_ON_B"}
     if onto == "new":
         rows = [finding("a.py", 1, "warn", "K3"), finding("b.py", 1, "warn", "K3")]
         union(work, [finder(work, "finder-a", rows)])
@@ -2510,16 +2650,16 @@ def test_a_readers_note_goes_where_the_vote_puts_the_finding(work, onto):
     dup = {"duplicate_of": host}
     seat(work, "v1", [(host, "SURVIVED"), (fold, "SURVIVED", dup)])
     seat(work, "v2", [(host, "SURVIVED"), (fold, "SURVIVED", dup)])
-    on_host = {"action_note": "NOTE_ON_A"}
+    on_host = {"note": "NOTE_ON_A"}
     seat(work, "v3", [(host, "SURVIVED", on_host), (fold, "SURVIVED", note)])
     assert gate(work) == 0
     text = card(work)
     host_part, fold_part = text.split(f"\n  ↳ also `{fold}`", 1)
     shown = "" if onto == "new" else f"\n  ↳ its action: `{PRIOR[0]['action']}`"
-    assert host_part.endswith(f"[`{host}`]{shown}\n  ↳ v3 on its action: `NOTE_ON_A`")
+    assert host_part.endswith(f"[`{host}`]{shown}\n  ↳ v3 notes: `NOTE_ON_A`")
     assert fold_part.split("\n")[1:3] == [
         "    ↳ its action: `**Author must** fix it.`",
-        "    ↳ v3 on its action: `NOTE_ON_B`",
+        "    ↳ v3 notes: `NOTE_ON_B`",
     ]
 
 
@@ -2571,17 +2711,17 @@ def test_a_finding_is_never_its_own_duplicate(work, capsys):
     assert "v1:1: duplicate_of 'r1.1.1' is the finding itself" in out
 
 
-def test_a_readers_word_on_the_action_is_shown_under_the_finding(work):
-    """A reader who keeps a finding but finds its Action overreaching says so in
-    `action_note`: the card shows it under the finding, by seat."""
+def test_a_readers_note_is_shown_under_the_finding(work):
+    """A reader who keeps a finding but finds something in it wrong -- its Action
+    overreaching, or a detail of its account (a count, a claim that holds only in
+    part) -- says so in `note`: the card shows it under the finding, by seat."""
     union(work, [finder(work, "finder-a", [finding("a.py", 1, "warn", "K3")])])
-    note = {"action_note": "asks to drop bullets that are neither history nor false"}
+    note = {"note": "asks to drop bullets that are neither history nor false"}
     seat(work, "v1", [("r1.1.1", "SURVIVED", note)])
     seat(work, "v2", [("r1.1.1", "SURVIVED")])
     gate(work)
     assert (
-        "\n  ↳ v1 on its action: `asks to drop bullets that are neither history nor "
-        "false`"
+        "\n  ↳ v1 notes: `asks to drop bullets that are neither history nor " "false`"
     ) in card(work)
 
 
@@ -3170,7 +3310,7 @@ def test_a_ballot_that_is_a_link_or_too_large_is_no_vote(work, capsys):
         ({"id": ["r1.1.1"]}, "id ['r1.1.1'] is not in union.jsonl"),
         ({"why": None}, "why is not one line of text"),
         ({"why": ["x"]}, "why is not one line of text"),
-        ({"action_note": "a\nb"}, "action_note is not one line of text"),
+        ({"note": "a\nb"}, "note is not one line of text"),
     ],
 )
 def test_a_malformed_ballot_row_is_no_vote(work, extra, why, capsys):

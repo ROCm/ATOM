@@ -306,9 +306,13 @@ accepted, and otherwise rejects it like a `FIRE` with no finding.
 
 `CLEAR` means you looked and it does not apply *to this diff*; it is a claim, and the
 reason is what makes it checkable ("ok", "fine" are not reasons), with `"at": {"file",
-"side", "line"}`, the place you read that shows it (a file at that side and a line of
-it, or null; the PR text, `head`, null), which `union` checks as it checks a finding's
-place: an earlier review or an approval is no place. `N/A` means the rule's trigger is
+"side", "line"}`, the place you read that shows it -- side `head` or `base`, a file of
+that tree and a line of it, or null (`{"file": "atom/x.py", "side": "head", "line":
+12}`); the PR text, `head`, null -- which `union` checks as it checks a finding's
+place; or, where the evidence is the run's record and not the code (the CI jobs, a
+comment), the fact of the run you read: side `run`, a file `artifacts.txt` lists and
+a line of it, or null (`{"file": "comments.txt", "side": "run", "line": 106}`). An earlier review's
+or an approval's verdict is no place. `N/A` means the rule's trigger is
 not in this diff at all (it changes no code of the kind the rule is about: no env var,
 no kernel launch), so there is no place to read and none is named; the `why` says what
 the diff holds instead. A rule whose trigger IS in the diff and is fine is `CLEAR`, at
@@ -347,7 +351,7 @@ that is already long enough that "read all of it" is a hope rather than a guaran
 | `sys.path.insert` or `sys.path.append` at module level? | Global state leak — use relative imports |
 | PR description footer says "🤖 Generated with Claude Code" or similar AI attribution? | Author may not understand the change — elevate review priority on dispatch logic and test coverage |
 
-**Structural verification — the table above is a cheap pre-filter; a clean description does not make the code correct.** When the diff touches code, AI fails in specific *structural* ways. Run these checks and report each as a finding tagged `[verified]`/`[inferred]`, ending in an action verb (per the finding format below):
+**Structural verification — the table above is a cheap pre-filter; a clean description does not make the code correct.** When the diff touches code, AI fails in specific *structural* ways. Run these checks and report each as a finding with its `basis` (`verified` or `inferred`), ending in an action verb (per the finding format below):
 
 1. **Hallucinated-symbol sweep.** List every symbol NEW to this diff — function name, kwarg, enum/constant, attribute, import — and grep each against its real definition (aiter API, ATOM module, torch). AI invents plausible names and signatures that do not exist or do not match. Any symbol you cannot locate is a defect until proven real.
    → `🔴 [symbol] on [line] not found in [module] / signature mismatch — confirm it exists or it is a hallucinated API`
@@ -415,11 +419,13 @@ body`), `side` (`head`, or `base` for a K3 caller only the base tip has; no othe
 class is on the base; PR text is `head`), `line` (a line of that file
 in that tree, or null; null for PR text), `sev` (`red`,
 `warn`, `nit`, `pre-existing`), `class` (a `rules.txt` id), `problem` (what is wrong and
-its impact), `action`, `refutation` (Step 7.6), Step 1a's `missed` / `via`, and
+its impact), `action`, `basis` (`verified` or `inferred`, below), `refutation` (Step
+7.6), Step 1a's `missed` / `via` (left out where they do not apply: `missed` only on
+old code in a later round, `via` only on a site outside the PR's files), and
 `raised_by` when the finding restates, or follows from, a review or comment already on
-the PR -- an earlier ask it applies to this code counts, a code owner's rule among
-them: a list of the id of each such comment, as `comments.txt` heads it (`id=...`), one
-or more. A finding cites what the run
+the PR, whoever wrote it, the PR's author and a bot among them -- an earlier ask it
+applies to this code counts, a code owner's rule among them: a list of the id of each
+such comment, as `comments.txt` heads it (`id=...`), one or more. A finding cites what the run
 holds, never retypes it: `union` refuses an id no comment has, and the card shows the
 comment's author and link from the run's facts (never an @-mention), on the line of
 the finding a group of duplicates is shown as, with every comment the group restates,
@@ -427,8 +433,8 @@ and carries them to the next round. Every text field is one line of at most 2000
 characters. The card's `what` is the first finder's; its Validation line is one line of
 every fact any finder states -- each job, the author's report (commit, quote, where),
 a state with no evidence and its reason -- each once, a fact not every finder states
-followed by the names of those that do: a quote within a longer one of the same source
-is those words, shown once; other words of the author, or a reason worded otherwise,
+followed by the names of those that do: a quote whose lines lie within a longer
+quote's lines of the same source is those lines, shown once; other words of the author, or a reason worded otherwise,
 are shown beside the first, never folded into it ("What you cite and what you say"). A backbone file's Step 4
 status is shown by finder, named, where they differ. Every object holds exactly its own
 keys -- `steps.json` the sections and entries the skeleton wrote, each entry the
@@ -477,10 +483,15 @@ your words.
   conclusion in `ci/runs.json` alone is not a run you read: one whose every job was
   skipped concludes `success`. Not a finding, not clearance either.
 - numbers the author reports from a run you did not see (the PR body, a comment) →
-  `"author": {"sha", "numbers", "where"}`: `where` is `PR body` or the id of the review
+  `"author": [{"sha", "numbers", "where"}, ...]`, one report each place they said one
+  (the body's table and a later comment at the head are two; cite each that bears on
+  this head): `where` is `PR body` or the id of the review
   or comment they said it in (as `comments.txt` heads it), and `numbers` the author's
-  own words there, quoted -- one line; a run of spaces or line breaks in the source is
-  one space -- never a summary: `union` refuses words the source does not hold. `sha`
+  own words there, quoted as whole lines of it: one line, or consecutive lines as they
+  stand (blank lines aside -- a table's header and a data row take the `|---|` row
+  between them), joined by a space, each line's leading spaces and any run of spaces
+  one space, a table row with its pipes -- never a summary, a word or a half-line:
+  `union` refuses a quote that is not whole lines the source holds. `sha`
   is the commit the author says they ran, as they name it (7 to 40 lowercase hex
   digits), or `unstated` when they name none by hash (a commit named in words is in the
   quote): a claim, not a run you read, and not `NOT RUN` either. The card names the commit as git resolves it and says what it is to this
@@ -508,15 +519,19 @@ finding shows at its place: a REVIEW.md rule (the K classes, `rules.txt`'s `revi
 family) broken -- a test that is missing, a false sentence in the squash text, a
 default-path cost measured -- or, in any other class, a defect (wrong output, crash,
 hang, lost data). What the finding cannot show -- a cost estimated, not measured; a
-question it asks the author to check (`[inferred]`) -- is `nit`, whatever its class, as
-are a maintainability point or a missing test no REVIEW.md rule names. A defect
-already on main is `pre-existing`. The panel ranks no finding
+question it asks the author to check (`"basis": "inferred"`) -- is `nit`, whatever its
+class, as are a maintainability point or a missing test no REVIEW.md rule names. A
+defect already on main is `pre-existing`. The panel ranks no finding
 above where its finder put it unless a reader gives the reason (`sev_why`).
 
-**Tag every finding [verified] or [inferred], and never ship a root cause you only inferred.**
-- `[verified]` — traced to the actual code/evidence chain.
-- `[inferred]` — plausible but unconfirmed; say so and downgrade to "worth checking," do not assert it as the cause.
-A finding that stops at "likely / probably the root cause" without an evidence chain is not shippable — either trace it to [verified] or label it [inferred] and frame it as a question.
+**Every finding states its `basis`, and never ships a root cause you only inferred.**
+- `"verified"` — traced to the actual code/evidence chain, at its place.
+- `"inferred"` — plausible but unconfirmed (a mechanism you could not trace to the end,
+  a cost you estimated): frame it as a question for the author. `union` refuses an
+  inferred finding ranked `red` or `warn`, a reader cannot raise one there, and the card
+  shows it as one to check.
+A finding that stops at "likely / probably the root cause" without an evidence chain is
+not shippable as Important -- trace it to `verified`, or file it `inferred`, a nit.
 
 Do NOT use rule codes (B1, D4, A1…) in `problem` or `action` — they are internal labels; `class` carries the id and is never shown.
 
@@ -563,12 +578,14 @@ reader-<k>` renders it, the reader named by its seat. Each writes `ballot.jsonl`
 seat, one `{"id", "vote": "SURVIVED"|"KILLED", "why"}` a finding, adding `"sev"` when it
 ranks the severity otherwise (`"sev_why"` with it, to rank it higher), `"duplicate_of":
 "<id>"` when the finding repeats another one (never itself) or an open finding in
-`prior.jsonl`, and `"action_note"` when the finding stands but its Action is wrong (the
-card shows it, by seat, with the finding it was written on and beside that finding's
-Action: under its own line, which shows the Action; or, when it folds into another,
-under its id on that one's line, after its Action; or under a still-open line, after
-the Action the last round's block carried -- never as said of another finding's
-Action). A ballot votes on
+`prior.jsonl`, and `"note"` when the finding stands but gets something wrong -- its
+Action (a fix that breaks a sibling path or asks too much), or a detail of its account
+(a count, a claim that holds only in part); a `why` is not on the card for a finding
+kept (the card shows a note, by seat, with the finding it was written on and beside
+that finding's Action: under its own line, which shows the Action; or, when it folds
+into another, under its id on that one's line, after its Action; or under a still-open
+line, after the Action the last round's block carried -- never as said of another
+finding). A ballot votes on
 every finding, each row holding those keys and no other; a reader checks it before it
 stops (`_panel.py check-ballot "$WORK"
 reader-<k>`). When every reader has exited, the gate reads the ballot of every seat
@@ -576,7 +593,9 @@ under `$WORK/seats` once: a seat with no ballot, or one with a line that is no v
 that stops short of a finding, stops the gate (BALLOT NOT TAKEN, naming each): run that
 reader again, never a card from the seats that remain. A majority of the seats decides
 each finding and its severity: posted at the severity a majority gave, killed, or
-folded into the posted finding it duplicates. A finding whose vote or severity is short
+folded into the posted finding it duplicates -- a fold is a decision too: short of a
+majority marking it a duplicate, a finding is posted as its own, never folded on one
+reader's word. A finding whose vote or severity is short
 of a majority (one seat each way, say: one reader of two lowering an Important to a
 Nit) stops the gate (NO MAJORITY, naming each; `panel_tally.json` holds the votes): no
 tie-break decides for the panel; seat another reader and run the gate again. A seat
@@ -659,18 +678,18 @@ Panel: <f> finder(s)[ (`no PR file list, so no file-scope or backbone-entry chec
 [Filed under `<id>`, which is not on this card (killed | old code below Important | over the cap of 3 Nits): <rules> -- re-check that rule's concern on its own.]
 
 🔴 `file:line`[ (base tip)] `[problem]` `[action]`[ (old code, missed in an earlier round)][ (also raised by [`<login>`](<comment link>), ... -- every comment it and its folds restate)] [`r<round>.<k>.<n>`]
-  [↳ <seat> on its action: `<its action_note>`]
+  [↳ <seat> notes: `<its note>`]
   [↳ also `<id of a finding folded into it>`[ at `<its file:line>`, when not this one's]
     [↳ its action: `<that finding's action>`
-    ↳ <seat> on its action: `<that finding's action_note>`]]
+    ↳ <seat> notes: `<that finding's note>`]]
 
 **Still open from an earlier round:**
-⚠️ `file:line` `[problem, as that round carried it]`[ (also raised by [`<login>`](<comment link>), ... -- as carried, and a repeat's)] [`<its id>`]
+⚠️ `file:line`[ (base tip)][ (inferred: to check)] `[problem, as that round carried it]`[ (also raised by [`<login>`](<comment link>), ... -- as carried, and a repeat's)] [`<its id>`]
   [↳ its action: `<its action, as that round carried it>`
-  ↳ <seat> on its action: `<its action_note>`]
+  ↳ <seat> notes: `<its note>`]
   [↳ also `<id of a new finding restating it>`[ at `<its file:line>`]
     [↳ its action: `<that finding's action>`
-    ↳ <seat> on its action: `<that finding's action_note>`]]
+    ↳ <seat> notes: `<that finding's note>`]]
 
 **Closed this round:**
 🔴 `file:line` `[problem, as that round carried it]` [`<its id>`] — `[the closing reader's why]`
