@@ -6283,6 +6283,8 @@ def test_bounded_saves_are_shared_round_robin_not_head_first():
     s._save_retry_blocked = {}
     s._save_nonce = 0
     s._save_rr_last = None
+    s._held_save_since = {}
+    s.save_pinned_peak = 0
 
     seqs = {}
     for i in range(3):
