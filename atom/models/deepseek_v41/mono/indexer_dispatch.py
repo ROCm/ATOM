@@ -84,9 +84,9 @@ class MonoIndexerModel(nn.Module):
         # on (``indexer_aot``); the indexer's creation builds any it misses
         preloader = None
         if precompile:
-            from atom.models.deepseek_v41.mono.indexer_aot import Preloader
+            from atom.models.deepseek_v41.mono.indexer_aot import preloader as aot
 
-            preloader = Preloader(plan, precompile).start()
+            preloader = aot(plan, precompile).start()
 
         def create():
             from aiter.dist.parallel_state import get_tp_group

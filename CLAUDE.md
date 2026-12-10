@@ -114,7 +114,11 @@ Key entry points:
   the model plan's `kernels(step)` -> the build keys, each built, compiled and
   gated on every rank on the step's first `prepare`, then a read-only
   `StepLaunchers` the forward looks each key up in; `kernels(step)` raising
-  anything but `MonoUnsupported` raises on every rank), the routing wrapper's
+  anything but `MonoUnsupported` raises on every rank; a step taken instead
+  from an `aot_preload.AotPreloader` where one holds its keys: built from the
+  model's install by CPU child processes into aiter's FlyDSL AOT cache and
+  gated there, the model supplying its `AotKernels` -- cache name, sources,
+  entry key, builder, ABI, as V4.1's `indexer_aot`), the routing wrapper's
   lazy runner (`route`), debug wait reports, kernel argument tables, compile-only
   builds and their traced hand-offs (`compile.trace` / `compile.check_traced`),
   the refusals every model shares (`deployment`), a built kernel's code

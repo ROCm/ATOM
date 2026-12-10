@@ -18,7 +18,6 @@ import triton
 import triton.language as tl
 from aiter.ops.flydsl.kernels.tensor_shim import _run_compiled
 
-from atom.distributed.group_agreement import group_max
 from atom.model_ops.deepseek_v41.candidate_table import bind_candidates
 from atom.model_ops.deepseek_v41.index_plane import FP4_MFMA
 from atom.model_ops.engram.device.staging import EngramStagedRows
@@ -102,18 +101,17 @@ class MonoIndexer:
         # a step's builds (``StepKernels``, ``kernel.build_indexer`` a key): a
         # width, or the precompile's widths at once. Replicated, the TP ranks
         # build them together (every rank creates the indexer at one step);
-        # under DP attention a rank's indexer is its own: no collective
+        # under DP attention a rank's indexer is its own: no collective. The
+        # kernels built and loaded in the background since the install
+        # (``preloader``: ``indexer_aot.preloader``) are taken where it holds
+        # a step's; None: every step built here
         self.builds = StepKernels(
             self._step_keys,
             group if self._replicated else None,
             "V4.1 Mono indexer",
             COMPILED_CODE,
+            preloader,
         )
-        # the kernels built and loaded in the background since the install
-        # (``indexer_aot.Preloader``), taken where it holds a step's; None:
-        # every step built here
-        self.preloader = preloader
-        self._group = group if self._replicated else None
         # every held width's launchers, by build key
         self._launchers = {}
         self._held = set()
@@ -291,46 +289,11 @@ class MonoIndexer:
 
     def _hold(self, step) -> bool:
         """Whether every rank holds ``step``'s kernels (``_step_keys``), each
-        then kept by its key."""
-        held = self._preloaded(step)
-        if held is not None:
-            return held
+        then kept by its key: preloaded or built (``StepKernels``)."""
         if not self.builds.prepare(step):
             return False
         self._launchers.update(self.builds[step])
         self._held.update(step if isinstance(step, tuple) else (step,))
-        return True
-
-    def _preloaded(self, step):
-        """``step``'s kernels from the preloader: True where every rank holds
-        them past the gate, False where a gate refused one, None where a rank
-        does not hold one (``StepKernels`` then builds the step on every
-        rank). Replicated, the ranks agree (they create the indexer at one
-        step); under DP attention a rank's own verdict."""
-        if self.preloader is None:
-            return None
-        try:
-            got = self.preloader.launchers(self._step_keys(step))
-        except MonoUnsupported:
-            got = None
-        # held 0, not held 1, refused 2: the worst any rank took wins
-        mine = 0 if got else 2 if got is False else 1
-        agreed = group_max(mine, self._group)
-        if agreed == 1:
-            logger.warning(
-                "V4.1 Mono indexer: step %s not preloaded on every rank; built here",
-                step,
-            )
-            return None
-        if agreed == 2:
-            return False
-        self._launchers.update(got)
-        self._held.update(step if isinstance(step, tuple) else (step,))
-        logger.info(
-            "V4.1 Mono indexer: step %s kernels preloaded: %s",
-            step,
-            ", ".join(self.preloader.names(got)),
-        )
         return True
 
     def prepare(self, rows):

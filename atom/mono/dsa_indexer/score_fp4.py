@@ -18,7 +18,7 @@ from the same logical 8-row page IDs. The query and arithmetic stay the same.
 
 A task is a piece -- up to WALK_ROWS adjacent tokens on one page table -- and
 a run of chunks, a CTA's: a FULL layer's from the step's plan
-(``step_meta._walk_plan``, one descriptor a CTA in ``iplan``), a REINDEX
+(``metadata._walk_plan``, one descriptor a CTA in ``iplan``), a REINDEX
 layer's (a token a piece, ``plan.reindex_split``) from the CTA index
 alone.
 The CTA stages the piece's query rows in LDS and its waves walk the task's

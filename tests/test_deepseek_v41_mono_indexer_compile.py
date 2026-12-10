@@ -4,7 +4,7 @@
 """Resource admission for FULL and candidate TP indexer kernels.
 
 Compiled in a child process as the background build compiles them
-(``indexer_aot._spawn_build``: compile only, for a named gfx950 target, no GPU
+(``aot_preload._spawn_build``: compile only, for a named gfx950 target, no GPU
 needed), so the CPU lane runs these too."""
 
 import importlib.util

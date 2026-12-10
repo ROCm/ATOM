@@ -6,230 +6,20 @@ launch: each token's window ring row (K1 writes its KV row there) and its window
 metadata (K2a's attention, ``attention._keys``): a target verify step's
 (``write_step_meta``; as a torch chain these were ~19 elementwise kernels a
 step), with the FP4 score stage's FULL-layer task plan a ratio, and a DSpark
-draft block's (``write_draft_step_meta``, with its rows' positions)."""
+draft block's (``write_draft_step_meta``, with its rows' positions). Both
+launch the standalone indexer's kernel (``metadata._step_meta_kernel``: its
+``SHARES`` and ``DRAFT`` modes)."""
 
 import triton
-import triton.language as tl
 
 from atom.mono.dsa_indexer import plan as ip
-from atom.mono.dsa_indexer.metadata import KMETA, running_max, token_meta
+from atom.mono.dsa_indexer.metadata import KMETA, _step_meta_kernel
 from atom.mono.plan.execution import BLOCKS
 
 # programs a ratio's walk plan is split over, each laying out BLOCKS / WALK_PARTS
 # CTAs' tasks: one program's [BLOCKS, rows] task table grew with the rows on a
 # single CU (the fastest of 1 / 4 / 8 / 16 parts measured at every width)
 WALK_PARTS = 16
-
-
-@triton.jit
-def _tree_depth(n, SEG: tl.constexpr, FAN: tl.constexpr):
-    """``plan.tree_depth``: up to three levels (FAN^3 segments)."""
-    m = (n + SEG - 1) // SEG
-    depth = tl.zeros_like(m)
-    for _ in tl.static_range(3):
-        deeper = m > 1
-        depth += deeper.to(depth.dtype)
-        m = tl.where(deeper, (m + FAN - 1) // FAN, m)
-    return depth
-
-
-@triton.jit
-def _walk_plan(
-    plan,
-    batch_ids,
-    positions,
-    lo,
-    hi,
-    rank,
-    part,
-    RATIO: tl.constexpr,
-    TP: tl.constexpr,
-    SPLIT: tl.constexpr,
-    CTAS: tl.constexpr,
-    PART_CTAS: tl.constexpr,
-    WALK_ROWS: tl.constexpr,
-    TOPK: tl.constexpr,
-    CHUNK: tl.constexpr,
-    SPLIT_FROM: tl.constexpr,
-    SPLIT_UNIT: tl.constexpr,
-    SPLIT_BIT: tl.constexpr,
-    SPLIT_DEEP_ROWS: tl.constexpr,
-    SEG: tl.constexpr,
-    FAN: tl.constexpr,
-    PREFILTER_COLS: tl.constexpr,
-    PREFILTER_LONG: tl.constexpr,
-    SHARE0: tl.constexpr,
-    PREFILTER_AT: tl.constexpr,
-    BLOCK_ROWS: tl.constexpr,
-    BLOCK: tl.constexpr,
-):
-    """``plan.fill_walk_plan`` over ``plan.walk_pieces`` (``WALK_ROWS``:
-    ``plan.NARROW_WALK_ROWS``) of rows lo .. hi, each row's bound its visible columns at ``RATIO`` and its share on
-    ``rank`` (``plan.row_shares``; ``SPLIT``: ``plan.splits``):
-    ``plan`` [CTAS + rows, 4] gets a (lead, span, ch0, ch1) a task, piece after
-    piece, zeros past the last, then from row ``SHARE0`` a row's (first column,
-    ``share_word``, 0, 0), and word ``PREFILTER_AT`` the step's
-    ``plan.prefilter_step`` (``plan.fill_shares``). Program
-    ``part`` writes the tasks of CTAs part PART_CTAS .. (part + 1) PART_CTAS,
-    part 0 the shares and the prefilter word too."""
-    t = lo + tl.arange(0, BLOCK)
-    m = t < hi
-    owner = tl.load(batch_ids + t, mask=m, other=0)
-    prev = tl.load(batch_ids + t - 1, mask=m & (t > lo), other=0)
-    run_start = m & ((t == lo) | (owner != prev))
-    run_first = tl.associative_scan(tl.where(run_start, t, 0), 0, running_max)
-    lead = m & (run_start | ((t - run_first) % WALK_ROWS == 0))
-    # a lead's piece runs to the next lead
-    after = t[None, :] > t[:, None]
-    end = tl.min(tl.where(lead[None, :] & after, t[None, :], hi), 1)
-    pos = tl.load(positions + t, mask=m, other=0)
-    bound = ((pos + 1) // RATIO).to(tl.int32)
-    # a row's share: its request's largest bound decides the split
-    same = (owner[None, :] == owner[:, None]) & m[None, :]
-    whole = tl.max(tl.where(same, bound[None, :], 0), 1)
-    q = (whole + TP * SPLIT_UNIT - 1) // (TP * SPLIT_UNIT) * SPLIT_UNIT
-    # ``plan.split_gains``: a split keeps the levels, or the step is wide
-    keeps = _tree_depth(q, SEG, FAN) + 1 <= _tree_depth(whole, SEG, FAN)
-    gains = keeps | (hi - lo >= SPLIT_DEEP_ROWS)
-    split = (whole > SPLIT_FROM) & gains & SPLIT
-    col0 = tl.where(split, rank * q, 0)
-    cols = tl.where(split, tl.minimum(tl.maximum(bound - col0, 0), q), bound)
-    # ``plan.prefilter_step``: the step's longest row
-    longest = tl.max(tl.where(m, bound, 0), 0)
-    segs = (longest + SEG - 1) // SEG
-    block_segs = ((longest + BLOCK_ROWS - 1) // BLOCK_ROWS + SEG - 1) // SEG
-    prefilter = (
-        (longest <= PREFILTER_COLS)
-        | ((segs > 1) & (block_segs <= 1))
-        | ((hi - lo) * segs > CTAS)
-        | (longest > PREFILTER_LONG)
-    )
-    if part == 0:
-        share = (SHARE0 + t) * 4
-        tl.store(plan + share, col0, mask=m)
-        tl.store(plan + share + 1, cols | (split.to(tl.int32) << SPLIT_BIT), mask=m)
-        for w in tl.static_range(2, 4):
-            tl.store(plan + share + w, 0, mask=m & (share + w != PREFILTER_AT))
-        tl.store(plan + PREFILTER_AT, prefilter.to(tl.int32))
-    inside = (t[None, :] >= t[:, None]) & (t[None, :] < end[:, None])
-    top = tl.max(tl.where(inside, bound[None, :], 0), 1)
-    top_cols = tl.max(tl.where(inside, cols[None, :], 0), 1)
-    need = tl.where(lead & (top > TOPK), (top_cols + CHUNK - 1) // CHUNK, 0)
-    first_chunk = col0 // CHUNK
-    # the narrowest width a chunk run that leaves every piece a task fits in CTAS
-    total = tl.sum(need, 0)
-    width = tl.maximum((total + CTAS - 1) // CTAS, 1)
-    while tl.sum((need + width - 1) // width, 0) > CTAS:
-        width += 1
-    k = (need + width - 1) // width
-    first = tl.cumsum(k, 0) - k
-    # this part's CTA rows of the task table
-    cta = part * PART_CTAS + tl.arange(0, PART_CTAS)
-    s = cta[:, None]
-    hit = (s >= first[None, :]) & (s < (first + k)[None, :])
-    task_lead = tl.sum(tl.where(hit, t[None, :], 0), 1)
-    task_span = tl.sum(tl.where(hit, (end - t)[None, :], 0), 1)
-    task_need = tl.sum(tl.where(hit, need[None, :], 0), 1)
-    task_k = tl.maximum(tl.sum(tl.where(hit, k[None, :], 0), 1), 1)
-    task_chunk = tl.sum(tl.where(hit, first_chunk[None, :], 0), 1)
-    i = cta - tl.sum(tl.where(hit, first[None, :], 0), 1)
-    live = tl.sum(hit.to(tl.int32), 1) > 0
-    row = plan + cta * 4
-    tl.store(row, tl.where(live, task_lead, 0))
-    tl.store(row + 1, tl.where(live, task_span, 0))
-    tl.store(row + 2, tl.where(live, task_chunk + i * task_need // task_k, 0))
-    tl.store(row + 3, tl.where(live, task_chunk + (i + 1) * task_need // task_k, 0))
-
-
-@triton.jit
-def _step_meta_kernel(
-    batch_ids,
-    slots,
-    positions,
-    ring_rel,
-    key_meta,
-    walk_plans,
-    walk_lo,
-    walk_hi,
-    table_stride,
-    slot_rows,
-    ring_slots,
-    window_size,
-    n,
-    rank,
-    WORDS: tl.constexpr,
-    RATIOS: tl.constexpr,
-    TP: tl.constexpr,
-    SPLITS: tl.constexpr,
-    CTAS: tl.constexpr,
-    PARTS: tl.constexpr,
-    WALK_ROWS: tl.constexpr,
-    TOPK: tl.constexpr,
-    CHUNK: tl.constexpr,
-    SPLIT_FROM: tl.constexpr,
-    SPLIT_UNIT: tl.constexpr,
-    SPLIT_BIT: tl.constexpr,
-    SPLIT_DEEP_ROWS: tl.constexpr,
-    SEG: tl.constexpr,
-    FAN: tl.constexpr,
-    PREFILTER_COLS: tl.constexpr,
-    PREFILTER_LONG: tl.constexpr,
-    SHARE0: tl.constexpr,
-    PREFILTER_AT: tl.constexpr,
-    BLOCK_ROWS: tl.constexpr,
-    BLOCK: tl.constexpr,
-):
-    # program 0 the per-token integers; programs 1 + r PARTS .. ratio r's walk
-    # plan, each its CTAS / PARTS rows of the task table
-    # (program 0's -1 would divide to ratio 0 too: integer division truncates)
-    walk = tl.program_id(0) - 1
-    for r in tl.static_range(len(RATIOS)):
-        if (walk >= r * PARTS) & (walk < (r + 1) * PARTS):
-            _walk_plan(
-                walk_plans[r],
-                batch_ids,
-                positions,
-                walk_lo,
-                walk_hi,
-                rank,
-                walk % PARTS,
-                RATIOS[r],
-                TP,
-                SPLITS[r],
-                CTAS,
-                CTAS // PARTS,
-                WALK_ROWS,
-                TOPK,
-                CHUNK,
-                SPLIT_FROM,
-                SPLIT_UNIT,
-                SPLIT_BIT,
-                SPLIT_DEEP_ROWS,
-                SEG,
-                FAN,
-                PREFILTER_COLS,
-                PREFILTER_LONG,
-                SHARE0,
-                PREFILTER_AT,
-                BLOCK_ROWS,
-                BLOCK,
-            )
-    if tl.program_id(0) != 0:
-        return
-    token_meta(
-        batch_ids,
-        slots,
-        positions,
-        ring_rel,
-        key_meta,
-        table_stride,
-        slot_rows,
-        ring_slots,
-        window_size,
-        n,
-        WORDS,
-        BLOCK,
-    )
 
 
 def write_step_meta(
@@ -260,79 +50,23 @@ def write_step_meta(
         step.positions,
         ring_rel,
         key_meta,
-        tuple(walk_plans.values()),
-        walk_lo,
-        walk_lo + walk_n,
-        step.block_tables.stride(0),
         window.slot_rows,
         window.ring_slots,
         geometry.window_size,
         n,
-        rank,
-        WORDS=KMETA,
-        RATIOS=ratios,
-        TP=tp,
-        SPLITS=tuple(ip.splits(tp, r) for r in ratios),
-        CTAS=BLOCKS,
-        PARTS=WALK_PARTS,
-        WALK_ROWS=ip.NARROW_WALK_ROWS,
-        TOPK=ip.TOPK,
-        CHUNK=ip.CHUNK,
-        SPLIT_FROM=ip.SPLIT_FROM,
-        SPLIT_UNIT=ip.SPLIT_UNIT,
-        SPLIT_BIT=ip.SPLIT_BIT,
-        SPLIT_DEEP_ROWS=ip.SPLIT_DEEP_ROWS,
-        SEG=ip.SEG,
-        FAN=ip.fan(ip.TOPK),
-        PREFILTER_COLS=ip.PREFILTER_COLS,
-        PREFILTER_LONG=ip.PREFILTER_LONG,
-        SHARE0=ip.share_row(BLOCKS, 0),
-        PREFILTER_AT=ip.prefilter_at(BLOCKS),
-        BLOCK_ROWS=ip.BLOCK_ROWS,
+        walk_plans=tuple(walk_plans.values()),
+        walk_lo=walk_lo,
+        walk_hi=walk_lo + walk_n,
+        table_stride=step.block_tables.stride(0),
         BLOCK=triton.next_power_of_2(n),
+        RATIOS=ratios,
+        PLAN_CTAS=WALK_PARTS,
+        SHARES=True,
+        SPLITS=tuple(ip.splits(tp, r) for r in ratios),
+        WALK_ROWS=ip.NARROW_WALK_ROWS,
+        WORLD=tp,
+        RANK=rank,
     )
-
-
-@triton.jit
-def _draft_meta_kernel(
-    anchors,
-    slots,
-    positions,
-    ring_rel,
-    key_meta,
-    scheduled_tokens_gpu,
-    slot_rows,
-    ring_slots,
-    window_size,
-    width,
-    num_slots,
-    n,
-    WORDS: tl.constexpr,
-    BLOCK: tl.constexpr,
-):
-    i = tl.arange(0, BLOCK)
-    m = i < n
-    # row i: request i // width's block row i % width
-    request = i // width
-    anchor = tl.load(anchors + request, mask=m, other=0).to(tl.int64)
-    slot = tl.load(slots + request, mask=m, other=0).to(tl.int64)
-    # a token past the pass's scheduled ones (its request's staged slot is the
-    # filler 0, a running request's) or a slot outside the pool (a warmup
-    # batch's) writes no key and reads none
-    live = (i < tl.load(scheduled_tokens_gpu)) & (slot >= 0) & (slot < num_slots)
-    slot = tl.where(live, slot, 0)
-    pos = anchor + 1 + i % width
-    tl.store(positions + i, pos, mask=m)
-    rel = tl.where(live, slot * slot_rows + pos % ring_slots, -1)
-    tl.store(ring_rel + i, rel.to(tl.int32), mask=m)
-    # every row: its request's window up to the anchor and whole block, both ways
-    first = tl.maximum(anchor - window_size + 1, 0)
-    count = tl.where(live, anchor + width - first + 1, 0)
-    tl.store(key_meta + i * WORDS, first.to(tl.int32), mask=m)
-    tl.store(key_meta + i * WORDS + 1, count.to(tl.int32), mask=m)
-    # no block table offset: the draft has no indexer, so nothing selects through it
-    tl.store(key_meta + i * WORDS + 2, tl.zeros([BLOCK], dtype=tl.int32), mask=m)
-    tl.store(key_meta + i * WORDS + 3, (slot * slot_rows).to(tl.int32), mask=m)
 
 
 def write_draft_step_meta(
@@ -361,19 +95,20 @@ def write_draft_step_meta(
     assert width * requests == n and slots.numel() >= requests
     assert key_meta.shape == (n, KMETA) and key_meta.is_contiguous()
     assert window.ring_slots >= geometry.window_size + width
-    _draft_meta_kernel[(1,)](
-        anchors,
+    _step_meta_kernel[(1,)](
+        None,
         slots,
         positions,
         ring_rel,
         key_meta,
-        scheduled_tokens_gpu,
         window.slot_rows,
         window.ring_slots,
         geometry.window_size,
-        width,
-        num_slots,
         n,
-        WORDS=KMETA,
+        anchors=anchors,
+        scheduled_tokens=scheduled_tokens_gpu,
+        draft_width=width,
+        num_slots=num_slots,
         BLOCK=triton.next_power_of_2(n),
+        DRAFT=True,
     )

@@ -7,7 +7,7 @@
 ``key_plan`` makes it from the model and the config; the index workspace
 (``indexer_workspace``), the wrapper around the layers
 (``indexer_dispatch.MonoIndexerModel``), the background build
-(``indexer_aot.Preloader``) and the indexer (``indexer.MonoIndexer``) all take
+(``indexer_aot.preloader``) and the indexer (``indexer.MonoIndexer``) all take
 this one ``KeyPlan``: a preloaded key is the key the indexer launches.
 Importable without AITER or FlyDSL.
 """

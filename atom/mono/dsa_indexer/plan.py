@@ -370,12 +370,13 @@ def seg_chunks(bound, s, seg=SEG):
     return sel(scored(bound), cdiv(seg_len(bound, s, seg=seg), CHUNK), 0)
 
 
-# The selection is a tree. Level 0: segment s of SEG values -> its top-k list.
-# Level l > 0: list j merges the level l - 1 lists [FAN j, FAN (j + 1)), FAN =
-# SEG // k, laid end to end: every list but a level's last holds exactly k
-# valid entries (its inputs held >= k), so the merged input is dense and in
-# index order. A global winner is in its own list's top-k (fewer than k beat it
-# there), so each level keeps every winner. The tree ends at a level of one list.
+# The selection is a tree. Level 0: segment s of ``seg`` values (SEG; a REINDEX
+# row's REINDEX_SEG) -> its top-k list. Level l > 0: list j merges the level
+# l - 1 lists [FAN j, FAN (j + 1)), FAN = seg // k, laid end to end: every list
+# but a level's last holds exactly k valid entries (its inputs held >= k), so
+# the merged input is dense and in index order. A global winner is in its own
+# list's top-k (fewer than k beat it there), so each level keeps every winner.
+# The tree ends at a level of one list.
 
 
 def lists(bound, level, k, seg=SEG):
@@ -454,8 +455,8 @@ def walk_pieces(owners, walk_rows=WALK_ROWS):
 
 def fill_walk_plan(bounds, pieces, plan, shares=None):
     """The FP4 plane's FULL-layer score tasks of a step, on the host -- the
-    reference ``step_meta._walk_plan`` lays them out by on the device: ``plan``
-    [ctas, 4] int32 gets a (lead, span, ch0, ch1) a CTA -- chunks [ch0, ch1)
+    reference ``metadata._share_walk_plan`` lays them out by on the device:
+    ``plan`` [ctas, 4] int32 gets a (lead, span, ch0, ch1) a CTA -- chunks [ch0, ch1)
     of the ``span`` tokens from ``lead``, one of ``pieces`` (`walk_pieces`) --
     and zeros past the last task. ``bounds`` is the step's rows (int numpy);
     ``shares`` their (first column, columns) on this rank (``row_shares``;
@@ -540,16 +541,9 @@ def share_chunks(any_scored, cols, s, seg=SEG):
     return sel(any_scored, cdiv(seg_len(cols, s, seg), CHUNK), 0)
 
 
-# The selection is a tree. Level 0: segment s of ``seg`` values -> its top-k
-# list. Level l > 0: list j merges the level l - 1 lists [FAN j, FAN (j + 1)),
-# FAN = seg // k, laid end to end: every list but a level's last holds exactly
-# k valid entries (its inputs held >= k), so the merged input is dense and in
-# index order. A global winner is in its own list's top-k (fewer than k beat it
-# there), so each level keeps every winner. The tree ends at a level of one list.
-# ``seg`` is SEG but for a REINDEX row (REINDEX_SEG): its at most REINDEX_CHUNKS
-# x CHUNK columns as four lists and one merge, each a quarter of SEG's keys.
-
-# a REINDEX row's segment
+# a REINDEX row's segment (the selection tree above): its at most
+# REINDEX_CHUNKS x CHUNK columns as four lists and one merge, each a quarter
+# of SEG's keys
 REINDEX_SEG = 4096
 
 
@@ -703,7 +697,7 @@ def split_gains(m, tp, rows):
 
 def row_shares(bounds, owners, tp, ratio, rank):
     """Each row's (first column, columns, split) on ``rank``, on the host --
-    the reference ``step_meta._walk_plan`` writes them by on the device: a
+    the reference ``metadata._share_walk_plan`` writes them by on the device: a
     split request's share (``share_len`` from rank x it, within the row's
     bound), a whole one's every column. ``owners``: the rows' requests, a
     request's rows adjacent (int numpy)."""

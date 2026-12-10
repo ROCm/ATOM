@@ -106,16 +106,18 @@ def test_unsupported_step_runs_the_native_indexer(monkeypatch):
     lazy.runner.begin_step.assert_not_called()
 
 
-def test_dp_attention_keeps_rank_local_indexer_work(monkeypatch, gpu_module):
+def test_dp_attention_keeps_rank_local_indexer_work(monkeypatch, indexer_module):
     # Attention DP ranks carry different requests and caches, so they cannot
     # exchange selections even if a TP process group exists for the FFN.
     monkeypatch.setattr(torch.distributed, "is_initialized", lambda: True)
     monkeypatch.setattr(torch.distributed, "get_world_size", lambda group: 4)
-    monkeypatch.setattr(gpu_module, "bind_agreed", lambda bind, group: None)
-    monkeypatch.setattr(gpu_module, "StepKernels", lambda *args: object())
+    monkeypatch.setattr(indexer_module, "bind_agreed", lambda bind, group: None)
+    monkeypatch.setattr(indexer_module, "StepKernels", lambda *args: object())
     peers = Mock()
-    monkeypatch.setattr(gpu_module, "owned_peer_buffer", peers)
-    r = gpu_module.MonoIndexer(None, key_plan(dpa=True), object(), workspace=object())
+    monkeypatch.setattr(indexer_module, "owned_peer_buffer", peers)
+    r = indexer_module.MonoIndexer(
+        None, key_plan(dpa=True), object(), workspace=object()
+    )
     assert r.world == 1 and r.rank == 0 and r._key(8).world == 1
     assert r.max_rows == DP_MAX_ROWS
     peers.assert_not_called()
@@ -220,28 +222,45 @@ def test_other_layer_routes_do_not_prepare_native_indexer(
 
 
 @pytest.fixture
-def gpu_module():
-    pytest.importorskip("aiter")
-    pytest.importorskip("flydsl")
-    from atom.models.deepseek_v41.mono import indexer
+def indexer_module(monkeypatch):
+    """``mono.indexer`` against the kernel stand-ins: its host side (the
+    plan, the widths it takes) runs on the CPU, no AITER or FlyDSL. Its kernel
+    module registers its build key's builder at import
+    (``runtime.kernels.builds``, once a key type), so each load registers into
+    a copy of the registry."""
+    from aiter_stub import atom_under_stubs
 
-    return indexer
+    from atom.mono.runtime import kernels
+
+    monkeypatch.setattr(kernels, "_BINDINGS", dict(kernels._BINDINGS))
+    with atom_under_stubs() as load:
+        yield load("atom.models.deepseek_v41.mono.indexer")
 
 
 @pytest.fixture
 def dispatch_module(monkeypatch):
     from aiter_stub import atom_under_stubs
 
+    def plan(*args):
+        return SimpleNamespace(tp=4, dp=1, max_rows=48)
+
+    runners = (
+        ("runner", "V41MonoDecodeRunner", "target_plan"),
+        ("draft_runner", "DraftMonoRunner", "draft_plan"),
+    )
     with atom_under_stubs() as load:
-        for mod, cls, plan in (
-            ("runner", "V41MonoDecodeRunner", "target_plan"),
-            ("draft_runner", "DraftMonoRunner", "draft_plan"),
-        ):
+        for mod, cls, plan_name in runners:
             stub = types.ModuleType(f"atom.models.deepseek_v41.mono.{mod}")
             setattr(stub, cls, object)
-            setattr(stub, plan, lambda *args: SimpleNamespace(tp=4, dp=1, max_rows=48))
+            setattr(stub, plan_name, plan)
             monkeypatch.setitem(sys.modules, stub.__name__, stub)
-        yield load("atom.models.deepseek_v41.mono.dispatch")
+        dispatch = load("atom.models.deepseek_v41.mono.dispatch")
+        # the names dispatch bound at import, whichever runner modules a
+        # test run imported before it
+        for _, cls, plan_name in runners:
+            monkeypatch.setattr(dispatch, cls, object)
+            monkeypatch.setattr(dispatch, plan_name, plan)
+        yield dispatch
 
 
 @pytest.mark.parametrize(
@@ -412,12 +431,11 @@ def test_dp_native_install_is_local_and_default_on(
         hook.assert_not_called()
 
 
-def test_rank_local_indexer_serves_up_to_dp_max_rows(gpu_module):
+def test_rank_local_indexer_serves_up_to_dp_max_rows(indexer_module):
     # DP attention: a rank's standalone indexer takes steps up to DP_MAX_ROWS
     # rows (their coarse width held); wider ones run the native indexer.
-    from atom.mono.dsa_indexer import build
-
-    r = object.__new__(gpu_module.MonoIndexer)
+    build = indexer_module.build
+    r = object.__new__(indexer_module.MonoIndexer)
     r.plan = key_plan(dpa=True)
     r.max_rows, r._frozen = r.plan.rows, True
     r._held = {build.width_bucket(build.DP_MAX_ROWS)}
@@ -442,7 +460,7 @@ def test_dp_precompile_stops_at_dp_max_rows(monkeypatch):
     monkeypatch.setitem(
         sys.modules,
         "atom.models.deepseek_v41.mono.indexer_aot",
-        types.SimpleNamespace(Preloader=Preloader),
+        types.SimpleNamespace(preloader=Preloader),
     )
     for dp, widest in ((True, DP_MAX_ROWS), (False, MAX_ROWS)):
         seen.clear()

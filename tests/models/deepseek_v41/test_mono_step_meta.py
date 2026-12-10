@@ -218,6 +218,113 @@ def test_tp_rank_work_and_short_to_long_graph_switch(world, rank, parallel):
             assert actual == expected
 
 
+@pytest.mark.parametrize("tp,rank", [(1, 0), (8, 5)])
+def test_layer_step_meta_tokens(tp, rank):
+    """The mono layers' launch (``step_meta.write_step_meta``, the kernel's
+    ``SHARES`` mode): every row's ring row and key metadata, as the host
+    computes them, next to its walk plans (``test_device_walk_plan_is_the_host_plan``
+    pins those), and no word of a plan's buffer past them."""
+    from atom.models.deepseek_v41.mono.step_meta import KMETA, write_step_meta
+    from atom.mono.plan.execution import BLOCKS
+
+    rng = np.random.default_rng(4117 + tp)
+    for rows in (1, 5, 24, 48, 200):
+        owners = np.sort(rng.integers(0, max(rows // 3, 1), rows)).astype(np.int32)
+        owners[rows - rng.integers(0, 3) :] = -1
+        positions = rng.integers(0, 1 << 20, rows).astype(np.int64)
+        positions[owners < 0] = 0
+        slots = rng.permutation(max(rows, 4)).astype(np.int32)
+        stride = 1282
+        step = SimpleNamespace(
+            batch_ids=torch.tensor(owners, device="cuda"),
+            slots=torch.tensor(slots, device="cuda"),
+            positions=torch.tensor(positions, device="cuda"),
+            block_tables=torch.empty(rows, stride, device="cuda", dtype=torch.int32),
+        )
+        ring = torch.full((rows,), -9, device="cuda", dtype=torch.int32)
+        meta = torch.full((rows, KMETA), -9, device="cuda", dtype=torch.int32)
+        plans = {
+            r: torch.full((BLOCKS + rows + 8, 4), -9, device="cuda", dtype=torch.int32)
+            for r in (1, 2)
+        }
+        write_step_meta(
+            step,
+            SimpleNamespace(window_size=128),
+            SimpleNamespace(slot_rows=256, ring_slots=134),
+            ring,
+            meta,
+            plans,
+            (0, rows),
+            tp,
+            rank,
+        )
+        live = owners >= 0
+        batch = np.maximum(owners, 0)
+        first = np.maximum(positions - 127, 0)
+        ref_ring = np.where(live, slots[batch] * 256 + positions % 134, -1)
+        ref_meta = np.stack(
+            (
+                first,
+                np.where(live, positions + 1 - first, 0),
+                batch * stride,
+                slots[batch] * 256,
+            ),
+            axis=1,
+        )
+        np.testing.assert_array_equal(ring.cpu().numpy(), ref_ring)
+        np.testing.assert_array_equal(meta.cpu().numpy(), ref_meta)
+        for plan in plans.values():
+            assert (plan[BLOCKS + rows :] == -9).all()
+
+
+def test_draft_step_meta():
+    """A DSpark draft block's launch (``step_meta.write_draft_step_meta``, the
+    kernel's ``DRAFT`` mode): each row's position, ring row and key metadata,
+    a token past the scheduled ones or of a slot outside the pool keyless."""
+    from atom.models.deepseek_v41.mono.step_meta import KMETA, write_draft_step_meta
+
+    rng = np.random.default_rng(4117)
+    num_slots, window, slot_rows, ring_slots = 9, 128, 256, 140
+    for requests, width, scheduled in ((1, 1, 1), (3, 4, 12), (5, 6, 17), (7, 8, 0)):
+        n = requests * width
+        anchors = rng.integers(0, 1 << 18, requests).astype(np.int64)
+        slots = rng.integers(-1, num_slots + 2, requests).astype(np.int32)
+        positions = torch.full((n,), -9, device="cuda", dtype=torch.int64)
+        ring = torch.full((n,), -9, device="cuda", dtype=torch.int32)
+        meta = torch.full((n, KMETA), -9, device="cuda", dtype=torch.int32)
+        write_draft_step_meta(
+            torch.tensor(anchors, device="cuda"),
+            torch.tensor(slots, device="cuda"),
+            torch.tensor([scheduled], device="cuda", dtype=torch.int32),
+            num_slots,
+            SimpleNamespace(window_size=window),
+            SimpleNamespace(slot_rows=slot_rows, ring_slots=ring_slots),
+            positions,
+            ring,
+            meta,
+        )
+        i = np.arange(n)
+        anchor, slot = anchors[i // width], slots[i // width].astype(np.int64)
+        live = (i < scheduled) & (slot >= 0) & (slot < num_slots)
+        slot = np.where(live, slot, 0)
+        pos = anchor + 1 + i % width
+        first = np.maximum(anchor - window + 1, 0)
+        ref_meta = np.stack(
+            (
+                first,
+                np.where(live, anchor + width - first + 1, 0),
+                np.zeros(n, dtype=np.int64),
+                slot * slot_rows,
+            ),
+            axis=1,
+        )
+        np.testing.assert_array_equal(positions.cpu().numpy(), pos)
+        np.testing.assert_array_equal(
+            ring.cpu().numpy(), np.where(live, slot * slot_rows + pos % ring_slots, -1)
+        )
+        np.testing.assert_array_equal(meta.cpu().numpy(), ref_meta)
+
+
 @pytest.mark.parametrize("world", [2, 4])
 def test_split_histogram_reset_tracks_live_graph_request_groups(world):
     from atom.mono.dsa_indexer.metadata import write_step_meta

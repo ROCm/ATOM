@@ -1,10 +1,11 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
 # Copyright (c) 2026 ATOM Project Contributors
-"""The V4.1 indexer's background build (``indexer_aot.Preloader``) on the host:
-held, refused and missing keys, a build process past its budget, a creating
-rank's wait past its own, a process that does not start, and the AOT entry's
-key."""
+"""The background build (``aot_preload.AotPreloader``) on the host, with the
+V4.1 indexer's kernels (``indexer_aot``): held, refused and missing keys, a
+build process past its budget, a creating rank's wait past its own, a process
+that does not start, the keys a plan's widths take, the AOT entry's key, and
+``StepKernels`` taking a step from the preloader."""
 
 import pickle
 import subprocess
@@ -14,10 +15,12 @@ from types import SimpleNamespace
 import pytest
 import torch
 
-from atom.models.deepseek_v41.mono import indexer_aot as aot
+from atom.models.deepseek_v41.mono import indexer_aot as v41
 from atom.models.deepseek_v41.mono.indexer_plan import KeyPlan
 from atom.mono.dsa_indexer import build
+from atom.mono.runtime import aot_preload as aot
 from atom.mono.runtime import code_objects as co
+from atom.mono.runtime import step_kernels
 
 PLAN = KeyPlan(
     rows=build.MAX_ROWS,
@@ -51,24 +54,27 @@ class Child:
 
 @pytest.fixture
 def preloader(monkeypatch, tmp_path):
-    """A preloader of two widths whose build processes, verdicts and loads
-    are the test's: ``verdicts`` key -> what its verdict file holds (absent:
-    none), ``children`` the processes it starts."""
+    """A V4.1 preloader of two widths whose build processes, verdicts and
+    loads are the test's: ``verdicts`` key -> what its verdict file holds
+    (absent: none), ``children`` the processes it starts."""
     monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
     monkeypatch.setattr(torch.cuda, "set_device", lambda device: None)
     monkeypatch.setattr(torch.cuda, "current_stream", lambda device=None: None)
     monkeypatch.setattr(aot, "_builders", lambda: 1)
-    monkeypatch.setattr(aot, "launcher_for", lambda key, device: ("launcher", key))
+    monkeypatch.setattr(
+        aot, "launcher_for", lambda spec, key, device: ("launcher", key)
+    )
     state = SimpleNamespace(verdicts={}, children=[], spawn=None)
 
-    def spawn(keys, device):
+    def spawn(spec, keys, device):
+        assert spec is v41.KERNELS
         if state.spawn is not None:
             return state.spawn(keys)
         child = Child()
         state.children.append(child)
         return child
 
-    def verdict_path(key):
+    def verdict_path(spec, key):
         path = tmp_path / f"{abs(hash(key))}.pkl"
         if key in state.verdicts:
             path.write_bytes(pickle.dumps(state.verdicts[key]))
@@ -79,7 +85,7 @@ def preloader(monkeypatch, tmp_path):
     monkeypatch.setattr(aot, "_load", lambda handle, args: True)
 
     def make(widths=(8, 16)):
-        return aot.Preloader(PLAN, widths)
+        return v41.preloader(PLAN, widths)
 
     state.make = make
     return state
@@ -163,9 +169,14 @@ def test_no_widths_no_build(preloader):
     assert p.keys == [] and p.launchers([]) == {}
 
 
-def test_widths_past_the_plan_are_not_built(preloader):
-    p = preloader.make(widths=(8, PLAN.rows + 8))
-    assert p.widths == [8]
+def test_widths_past_the_plan_are_not_built():
+    assert v41.preload_keys(PLAN, (8, PLAN.rows + 8)) == v41.preload_keys(PLAN, (8,))
+
+
+def test_keys_take_the_slowest_kinds_first_widest_first():
+    keys = v41.preload_keys(PLAN, (8, 16))
+    kinds = sorted(PLAN.kinds(), key=v41.BUILD_ORDER.index)
+    assert keys == [PLAN.kind_key(k, w) for k in kinds for w in (16, 8)]
 
 
 def test_compiled_here_reads_the_compiled_artifact():
@@ -179,5 +190,51 @@ def test_entry_key_carries_the_sources():
     # the poll spacing and the FP4 cache addressing are in build.SOURCES:
     # an entry built under another value is another entry
     key = PLAN.key(8)
-    assert aot._entry_key(key)[1] == build.SOURCES
-    assert aot._entry_key(key) != aot._entry_key(PLAN.key(16))
+    assert v41.entry_key(key)[1] == build.SOURCES
+    assert v41.entry_key(key) != v41.entry_key(PLAN.key(16))
+
+
+def test_the_kernels_reach_the_build_process():
+    # pickled into the child (``_spawn_build``): by reference, functions
+    # included
+    spec = pickle.loads(pickle.dumps(v41.KERNELS))
+    assert spec == v41.KERNELS
+    assert spec.abi(PLAN.key(8)) is build.ABI
+
+
+class Preloaded:
+    """A preloader answering ``launchers`` with ``got``."""
+
+    def __init__(self, got):
+        self.got = got
+
+    def launchers(self, keys):
+        return self.got
+
+    def names(self, keys):
+        return ["k"]
+
+
+@pytest.mark.parametrize(
+    "got,held,built",
+    [({"a": "launcher"}, True, False), (False, False, False), (None, True, True)],
+)
+def test_step_kernels_take_a_step_from_the_preloader(monkeypatch, got, held, built):
+    # held: handed over without a build; refused: the step refused; not
+    # held: built here
+    gated = []
+
+    def build_here(self, step):
+        gated.append(step)
+        return step_kernels.StepLaunchers({"a": "built"})
+
+    monkeypatch.setattr(step_kernels.StepKernels, "_gated", build_here)
+    steps = step_kernels.StepKernels(
+        lambda step: ["a"], None, "test", None, Preloaded(got)
+    )
+    assert steps.prepare(8) is held
+    assert gated == ([8] if built else [])
+    if held:
+        assert dict(steps[8]) == ({"a": "built"} if built else got)
+    # decided once
+    assert steps.prepare(8) is held and len(gated) == int(built)

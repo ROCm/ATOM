@@ -102,12 +102,13 @@ def _e2m1(x):
 
 
 @traced
-def head_weight_sum(xvs, wvs, ks, hidden, lane):
+def head_weight_sum(x_at, wvs, ks, hidden, lane):
     """wv_splitk's per-lane FMA order and cross-lane reduction, shared by K1
-    and the standalone projection; callers choose LDS or global loads."""
+    and the standalone projection; ``x_at(i)`` gives the row's chunk at
+    ``ks[i]`` (callers choose LDS or global loads, and when they issue them)."""
     total = fx.Float32(0.0)
     for i in range_constexpr(len(ks)):
-        xv, wv = xvs[i], wvs[i]
+        xv, wv = x_at(i), wvs[i]
         ax, ay = [bf_lo(xv[j]) for j in range(4)], [bf_hi(xv[j]) for j in range(4)]
         bx, by = [bf_lo(wv[j]) for j in range(4)], [bf_hi(wv[j]) for j in range(4)]
         accx, accy = ax[0] * bx[0], ay[0] * by[0]
@@ -120,14 +121,31 @@ def head_weight_sum(xvs, wvs, ks, hidden, lane):
     return _wv_reduce(total, lane)
 
 
-def quantize_fp4_pair(x0, x1):
-    """Group-32 E8M0 scale and two E2M1 nibbles in the reader's lane order."""
-    amax = butterfly(fx.max(abs(x0), abs(x1)), (1, 2, 4, 8), fx.max)
+def _group_max(v):
+    """Max over a 32-dim group's 16 lanes (a dim pair a lane)."""
+    return butterfly(v, (1, 2, 4, 8), fx.max)
+
+
+def fp4_group_scale(x0, x1, group_max=_group_max):
+    """A dim pair's group-32 E8M0 code and its scale's exact inverse;
+    ``group_max`` reduces the lanes' |x| maxima over the group's 16 lanes."""
+    amax = group_max(fx.max(abs(x0), abs(x1)))
     bits = (fx.max(amax, fx.Float32(FP4_MIN_AMAX)) * fx.Float32(1.0 / 6.0)).bitcast(
         fx.Int32
     )
     code = (bits >> 23) + fx.Int32(
         ((bits & 0x7FFFFF) != 0).select(fx.Int32(1), fx.Int32(0))
     )
-    inv = ((fx.Int32(254) - code) << 23).bitcast(fx.Float32)
-    return _e2m1(x0 * inv) | (_e2m1(x1 * inv) << 4), code
+    return code, ((fx.Int32(254) - code) << 23).bitcast(fx.Float32)
+
+
+def fp4_pair_byte(x0, x1, inv):
+    """The pair's two E2M1 nibbles at ``fp4_group_scale``'s inverse, the even
+    dim the low nibble."""
+    return _e2m1(x0 * inv) | (_e2m1(x1 * inv) << 4)
+
+
+def quantize_fp4_pair(x0, x1, group_max=_group_max):
+    """Group-32 E8M0 scale and two E2M1 nibbles in the reader's lane order."""
+    code, inv = fp4_group_scale(x0, x1, group_max)
+    return fp4_pair_byte(x0, x1, inv), code

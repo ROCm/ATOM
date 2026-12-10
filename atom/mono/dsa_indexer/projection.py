@@ -187,7 +187,7 @@ def _head_weight_pf(c, hidden, t0, n, h, ks, wv, cur=None):
         )
         nn = min(WAVES, n - g)
         weight = bf16_round(
-            head_weight_sum(cur, wv, ks, hidden_size, lane)
+            head_weight_sum(cur.__getitem__, wv, ks, hidden_size, lane)
         ) * fx.Float32(IDX_WEIGHTS_SCALE)
         if (lane == 0) & (wave < nn):
             bo.buffer_store(weight, rsrc(a["iw_out"]), (t0 + g + wave) * ip.HEADS + h)
