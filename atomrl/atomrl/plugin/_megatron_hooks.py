@@ -181,7 +181,16 @@ def update_weight_post_write(
 
 
 def _reload_full_checkpoint(args: Any, checkpoint_dir: str) -> None:
-    """Reload a complete checkpoint on ATOM once, from distributed rank zero."""
+    """Reload a complete checkpoint on ATOM once, from distributed rank zero.
+
+    No barrier follows. Only rank zero talks to the ATOM manager, and
+    ``reload_weights_from_path`` returns once ATOM holds the new weights, so
+    the hook does not return on that rank before the reload is done. The other
+    ranks never read ATOM's weights; they return at once and wait at the host's
+    next collective. MILES (``miles/backends/megatron_utils/actor.py``,
+    ``save_model``) calls the hook on rank zero only, and its driver awaits
+    ``save_model`` on every rank before it starts the next rollout.
+    """
     import torch.distributed as dist
 
     if dist.is_initialized():

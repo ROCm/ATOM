@@ -1012,11 +1012,10 @@ class Scheduler:
         state_runtime: StateRuntime = DEFAULT_STATE_RUNTIME,
         prefill_token_graphs: bool = False,
     ):
-        # The runners recorded prefill token graphs
-        # (`ModelRunner.prefill_token_graphs`), not merely configured them: a
-        # backend without `supports_token_graph` records none, and its decoding
-        # rank has no bucket to yield its decode to.
-        self.prefill_token_graphs = prefill_token_graphs
+        # Separate phases yield decode only for buckets the runners recorded.
+        self._yields_decode_to_group_prefill = (
+            prefill_token_graphs and not config.enable_mixed_prefill_decode
+        )
         self.max_num_seqs = config.max_num_seqs
         self.max_num_batched_tokens = config.max_num_batched_tokens
         self._unreserved_prefill_limits = PrefillLimits(self.max_num_batched_tokens)
@@ -1167,6 +1166,8 @@ class Scheduler:
         self.total_generation_tokens = 0
         self.total_finished_requests = 0
         self.total_preemptions = 0
+        # Set by `CoreManager.drained`: requests that have not started stay queued.
+        self.admission_closed = False
         self.profile_active = False
         # Cache the env flag once (env vars are fixed at process start) so the
         # per-iteration compute_detailed_aggregates never pays an os.getenv.
@@ -1354,13 +1355,16 @@ class Scheduler:
         # on an estimated prefix, for the CoreManager (`_note_dp_reuse`).
         self.dp_reuse_reports: list[tuple] = []
 
-    def _group_prefill_tick(self, decision: PrefillDecision) -> bool:
-        """Whether some DP rank prefills this tick, from the delayer's reduce.
-        Only with token graphs recorded: without them a rank's decode beside a
-        peer's prefill costs that peer nothing it was not already paying."""
+    def _should_yield_decode_to_group_prefill(self, decision: PrefillDecision) -> bool:
+        """Whether a decode-only rank yields to a group prefill this tick.
+
+        Separate phases yield for a peer's prefill graph. Mixed scheduling
+        lets the rank decode alongside that peer and pads its rows to the
+        group's bucket when the step replays a prefill graph.
+        """
         # No delayer reports no prefillable rank.
         return bool(
-            self.prefill_token_graphs
+            self._yields_decode_to_group_prefill
             and decision.allow
             and decision.prefillable_ranks > 0
             and not self.prefill_delayer.is_local
@@ -1442,7 +1446,7 @@ class Scheduler:
         (`_consume_failed_remote_kv` may free and reallocate its blocks, or
         park it again).
         """
-        if seq.status in (
+        if self._held_back(seq) or seq.status in (
             SequenceStatus.ABORTED,
             SequenceStatus.WAITING_FOR_REMOTE_KVS,
         ):
@@ -1777,6 +1781,8 @@ class Scheduler:
                 seq.status != SequenceStatus.WAITING_FOR_REMOTE_KVS
                 or str(seq.id) not in ready
                 or len(self.running) >= self.max_num_seqs
+                # a drain holds it: it starts after the drain
+                or self._held_back(seq)
             ):
                 self.waiting.append(seq)
                 continue
@@ -1955,6 +1961,8 @@ class Scheduler:
         for seq in self.waiting:
             if examined >= 4:
                 break
+            if self._held_back(seq):
+                continue
             if self._unschedulable_reason(seq) is not None:
                 examined += 1
                 continue
@@ -2234,10 +2242,26 @@ class Scheduler:
         # before EngineCore drains `_rejected` via take_rejected(), and
         # llm.generate() blocks forever.
         return (
-            not self.waiting
+            (
+                not self.waiting
+                or (self.admission_closed and all(map(self._held_back, self.waiting)))
+            )
             and not self.running
             and not self._rejected
             and not self.deferred_free_blocks
+        )
+
+    def _held_back(self, seq: Sequence) -> bool:
+        """Whether ``seq`` waits for the drain to end (``admission_closed``): it has
+        produced no token (an aborted one is reclaimed as always). A remote-KV receive in
+        flight is not held back: it is already admitted (its blocks are allocated and the
+        transfer writes into them), so the drain lets it land; once it has landed it is
+        held back like the rest and starts after the drain."""
+        return (
+            self.admission_closed
+            and seq.status != SequenceStatus.ABORTED
+            and seq.num_tokens == seq.num_prompt_tokens
+            and not self._still_loading(seq)
         )
 
     def has_running_decode(self) -> bool:
@@ -2277,7 +2301,9 @@ class Scheduler:
                 del blocked_since[sid]
         if self.running or self._rejected:
             return True
-        if not self.waiting:
+        if not self.waiting or (
+            self.admission_closed and all(map(self._held_back, self.waiting))
+        ):
             return False
         conn = self.kv_connector
         if conn is not None:
@@ -2292,6 +2318,8 @@ class Scheduler:
         # Phase 2's order: rejection first, then the load, the P/D admission
         # gate and the lookup.
         for seq in self.waiting:
+            if self._held_back(seq):
+                continue
             if seq.status == SequenceStatus.ABORTED:
                 return True  # reclaimed by a pass
             if self._unschedulable_reason(seq) is not None:
@@ -2808,7 +2836,7 @@ class Scheduler:
         """
         # Prefixes other pools copied in since the last pass become hits now,
         # before any walk of this one.
-        self.block_manager.kv.poll_fetches()
+        self.block_manager.poll_shared_fetches()
         try:
             result = self._schedule()
         finally:
@@ -2899,6 +2927,7 @@ class Scheduler:
             running_decode_batch = max(0, running_decode_batch)
             protects_decode = self.prefill_delayer.protects_decode(running_decode_batch)
             found = None
+            queued_prefill_tokens = None
             if protects_decode or (
                 self._local_prefill_coalescing and not running_decode_batch
             ):
@@ -2915,11 +2944,14 @@ class Scheduler:
                 prefillable, pending_tokens, _, _ = found
             else:
                 prefillable = limits.tokens > 0 and self._can_admit_head_prefill()
-                pending_tokens = min(
+                # Retiring decodes free capacity without adding queued work.
+                # Only the fill target uses the budget left after reservation.
+                queued_prefill_tokens = min(
                     self._waiting_new_token_count()
                     + self._partial_prefill_remaining_tokens(),
-                    limits.tokens,
+                    self.max_num_batched_tokens,
                 )
+                pending_tokens = min(queued_prefill_tokens, limits.tokens)
             # DP prefill cost balancing: this rank's chunk cost rides the same
             # all_reduce, estimated only when this rank has prefill work. Not
             # skipped inside the decode-protection window: whether the delayer
@@ -2930,11 +2962,17 @@ class Scheduler:
                 if self.cost_balance and prefillable
                 else 0.0
             )
-            waiting_requests = len(self.waiting) + self._partial_prefill_count
+            admittable_waiting = (
+                sum(not self._held_back(seq) for seq in self.waiting)
+                if self.admission_closed
+                else len(self.waiting)
+            )
+            waiting_requests = admittable_waiting + self._partial_prefill_count
             free_slots = max(0, self.max_num_seqs - len(self.running))
             decision = self.prefill_delayer.should_allow_prefill(
                 prefillable=prefillable,
                 pending_tokens=pending_tokens,
+                queued_prefill_tokens=queued_prefill_tokens,
                 # decode-only: self.running also holds mid-chunked-prefill seqs,
                 # which are NOT decode load — counting them would defeat the
                 # coalescer's "no decode → fire" fast path.
@@ -2959,7 +2997,7 @@ class Scheduler:
                 # prefill_admit_policy adaptive: what a FIRE could add to the
                 # decode batch -- partials plus waiting heads up to free slots
                 admittable_requests=self._partial_prefill_count
-                + min(len(self.waiting), free_slots),
+                + min(admittable_waiting, free_slots),
                 # the partials in waiting_requests: the backlog flag counts
                 # only the fresh requests beyond them
                 partial_requests=self._partial_prefill_count,
@@ -2975,9 +3013,7 @@ class Scheduler:
         self._arrived_requests = 0
         delayer_allows = decision.allow
 
-        # Before the early return below: an idle rank keeps its peers' prefill
-        # company too.
-        group_prefill_tick = self._group_prefill_tick(decision)
+        yield_decode = self._should_yield_decode_to_group_prefill(decision)
 
         if self.cost_balance and delayer_allows and self.prefill_delayer is not None:
             self._balance_prefill_step(prefill_cost)
@@ -3069,6 +3105,11 @@ class Scheduler:
             # `deallocate` is a no-op for a seq that really held nothing.
             if seq.status == SequenceStatus.ABORTED:
                 self._finish_rejected_waiting(seq)
+                continue
+
+            if self._held_back(seq):
+                prefix_waiters.append(seq)  # keeps its place, bounds nothing
+                early_waiting += 1
                 continue
 
             # Drop seqs the static-capacity check at submit-time flagged as
@@ -3612,10 +3653,7 @@ class Scheduler:
                 total_tokens_num_prefill,
             )
 
-        if group_prefill_tick:
-            # The group's prefill step, with no prefill of this rank's own: it
-            # keeps its peers company on an idle step rather than decode, so
-            # every rank's forward replays its token graph (`ForwardMode.decide`).
+        if yield_decode:
             return None
 
         # P/D demand was included before selecting these prefills, and admission
@@ -5134,7 +5172,11 @@ class Scheduler:
         A request that fails one for good is remembered (`settled`) so the next
         ticks do not look at it again.
         """
-        if seq.status != SequenceStatus.WAITING or seq.id in state.settled:
+        if (
+            seq.status != SequenceStatus.WAITING
+            or seq.id in state.settled
+            or self._held_back(seq)
+        ):
             return False
         retry = state.retry_at.get(seq.id)
         if retry is not None and state.tick < retry:
@@ -5513,6 +5555,9 @@ class Scheduler:
                 or not seq.block_table
                 or seq.id in self._inflight_token_block
                 or not self._is_preemptable(seq)
+                # a drain holds a landed remote-KV receive: do not resolve or
+                # start it here (a settled offload owner only frees its blocks)
+                or (received and self._held_back(seq))
             ):
                 continue
             index = self.waiting.index(seq)
@@ -7109,6 +7154,9 @@ class PrefillScheduler:
         )
         self.waiting: deque[Sequence] = deque()
         self.running: deque[Sequence] = deque()
+        # Drain is refused on P/D, so this stays False; defined here so
+        # `EngineUtilityHandler._drain_refusal` can read it on any scheduler.
+        self.admission_closed: bool = False
         # spec decode not used on prefill side
         self.use_spec = False
         self.mtp_k = 0

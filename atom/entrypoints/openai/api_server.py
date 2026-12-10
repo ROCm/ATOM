@@ -26,6 +26,7 @@ import logging
 import os
 import re
 import sys
+import threading
 import time
 import uuid
 from asyncio import AbstractEventLoop
@@ -1071,6 +1072,7 @@ EARLY_HANDOFF_DONE_KEY = "atom_pd_prefill_done"
 EARLY_HANDOFF_VERSION = 1
 _early_handoff_endpoint_cache: list[dict[str, Any] | None] = []
 _early_answer_listener: list[EarlyAnswerListener] = []
+_early_answer_listener_lock = threading.Lock()
 # The token-queue item `_early_answers` posts when P schedules the request.
 _EARLY_SCHEDULED = "pd_early_scheduled"
 
@@ -1125,12 +1127,14 @@ def _early_answers() -> EarlyAnswerListener:
     """Where P's scheduler connectors say an early request was scheduled;
     bound on first use (an early request implies `_early_handoff_endpoint`)."""
     if not _early_answer_listener:
-        sub = _mooncake_connector(engine.config, "kv_producer")
-        _early_answer_listener.append(
-            EarlyAnswerListener(
-                early_answer_address(sub.get("handshake_port", DEFAULT_HANDSHAKE_PORT))
-            )
-        )
+        # The HTTP routes' loop and the gRPC server's thread both get here: bound once.
+        with _early_answer_listener_lock:
+            if not _early_answer_listener:
+                sub = _mooncake_connector(engine.config, "kv_producer")
+                port = sub.get("handshake_port", DEFAULT_HANDSHAKE_PORT)
+                _early_answer_listener.append(
+                    EarlyAnswerListener(early_answer_address(port))
+                )
     return _early_answer_listener[0]
 
 
@@ -4413,8 +4417,7 @@ async def kv_transfer_info():
 
 
 def kv_transfer_info_body() -> dict:
-    """/kv_transfer_info's body, which gRPC's GetServerInfo carries without
-    `early_handoff` (`EARLY_HANDOFF`: not served over gRPC)."""
+    """/kv_transfer_info's body, which gRPC's GetServerInfo carries as well."""
     cfg = engine.config
     kv_cfg = cfg.kv_transfer_config or {}
     kv_role, handshake_port = _resolve_kv_transfer_role(kv_cfg)
