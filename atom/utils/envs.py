@@ -1330,6 +1330,15 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "ATOM_MINIMAX_M3_EP_TAIL_NORM_MIN_ROWS": lambda: _optional_int_env(
         "ATOM_MINIMAX_M3_EP_TAIL_NORM_MIN_ROWS", min_value=1
     ),
+    # MiniMax-M3 EP decode on aiter's gfx1250 MegaMoE (ATOM_MORI_V2, compact
+    # dispatch + fused-scatter combine): its MXFP8 shared expert runs inside
+    # MegaMoE (aiter SharedExperts: gate/up on the stage-1 kernel's workgroups
+    # during the dispatch wait, down beside GEMM2) instead of the second-stream
+    # shared MLP; the glue epilogue still adds its output in the one-launch
+    # combine tail. Needs a 1x32 MXFP8 shared expert and aiter's
+    # shared_add_by_caller. Not bitwise the side-stream MLP (other GEMM
+    # kernels). Read at construction. Opt-in.
+    "ATOM_M3_MEGA_FUSED_SHARED": lambda: _flag_env("ATOM_M3_MEGA_FUSED_SHARED"),
     # DSpark block sampling: replace the Markov head's
     #   bias = W1[x] @ W2.float().t() ; argmax(base_logits + bias)
     # with one fused Triton kernel (atom/model_ops/dspark_markov_argmax.py).

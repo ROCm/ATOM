@@ -820,6 +820,19 @@ class MoriV2ModularKernel(mk.FusedMoEModularKernel):
         self._assert_recipe_matches(mega, kwargs)
 
         ids = topk_ids.to(torch.int32).contiguous()
+        # ATOM_M3_MEGA_FUSED_SHARED: the MoE block's prepared shared expert runs
+        # inside MegaMoE; the block's glue epilogue adds its output in the combine
+        # tail (shared_add_by_caller), so the side stream's shared_add is not here.
+        from atom.model_ops.fused_moe.mega_shared_experts import (
+            take_mega_fused_shared,
+        )
+
+        fused_shared = take_mega_fused_shared()
+        extra = (
+            {}
+            if fused_shared is None
+            else {"shared_experts": fused_shared, "shared_add_by_caller": True}
+        )
         return mega(
             hidden_states.contiguous(),
             topk_weights.to(torch.float32).contiguous(),
@@ -838,6 +851,7 @@ class MoriV2ModularKernel(mk.FusedMoEModularKernel):
             combine_wire=self.prepare_finalize.combine_wire_for_step(),
             shared_add=shared_add,
             shared_ready=shared_ready,
+            **extra,
         )
 
     @staticmethod
@@ -870,6 +884,22 @@ class MoriV2ModularKernel(mk.FusedMoEModularKernel):
                 "this layer's expert-GEMM recipe differs from the one MegaMoE was "
                 f"built with (this layer vs built): {differing}"
             )
+
+
+def mega_takes_fused_shared(mega: Any) -> str | None:
+    """Why this MegaMoE cannot run a caller's shared expert inside (None: it can):
+    aiter's ``SharedExperts`` path needs the compact dispatch, the fused-scatter
+    combine and ``forward(shared_add_by_caller=)``."""
+    import inspect
+
+    if mega is None:
+        return "no MegaMoE transport bound"
+    compact, fused = _mega_kinds(mega)
+    if not (compact and fused):
+        return "needs the compact dispatch and the fused-scatter combine"
+    if "shared_add_by_caller" not in inspect.signature(mega.forward).parameters:
+        return "this aiter's MegaMoE has no shared_add_by_caller"
+    return None
 
 
 def _mega_kinds(mega: Any) -> tuple[bool, bool]:
