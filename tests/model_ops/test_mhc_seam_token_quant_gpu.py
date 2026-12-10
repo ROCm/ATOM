@@ -112,7 +112,14 @@ def test_token_quant_falls_back_without_post():
     assert torch.is_tensor(out[1]) and out[1].dtype == torch.bfloat16
 
 
+@pytest.fixture(autouse=True)
+def enable_token_quant(monkeypatch):
+    monkeypatch.setenv("ATOM_DSV41_SEAM_TOKEN_QUANT", "1")
+
+
 def test_token_quant_off_by_env(monkeypatch):
+    monkeypatch.delenv("ATOM_DSV41_SEAM_TOKEN_QUANT")
+    assert not seam.token_quant_supported(HC, H)
     monkeypatch.setenv("ATOM_DSV41_SEAM_TOKEN_QUANT", "0")
     assert not seam.token_quant_supported(HC, H)
 
