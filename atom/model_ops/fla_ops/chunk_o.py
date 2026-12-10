@@ -7,9 +7,13 @@
 # the following copyright notice:
 # Copyright (c) 2023-2025, Songlin Yang, Yu Zhang
 
+import functools
+
 import torch
 import triton
 import triton.language as tl
+
+from atom.utils import envs
 
 from .index import prepare_chunk_indices
 from .op import exp
@@ -17,6 +21,58 @@ from .utils import FLA_GDN_FIX_BT, check_shared_mem, is_nvidia_hopper
 
 BKV_LIST = [64, 128] if check_shared_mem() else [32, 64]
 NUM_WARPS = [2, 4] if is_nvidia_hopper else [2, 4, 8]
+
+
+# Read once at import: changing the flag needs a new process.
+_USE_GFX942_TILE = envs.ATOM_GDN_CHUNK_O_GFX942_TILE
+
+
+@functools.cache
+def _is_gfx942_80cu(device_index):
+    if torch.version.hip is None:
+        return False
+    props = torch.cuda.get_device_properties(device_index)
+    return (
+        getattr(props, "gcnArchName", "").split(":", 1)[0] == "gfx942"
+        and props.multi_processor_count == 80
+    )
+
+
+def _use_gfx942_tile(q, k, v, h, g, cu_seqlens, chunks, BT, NT, head_major_vk):
+    if (
+        not _USE_GFX942_TILE
+        or not head_major_vk
+        or not q.is_cuda
+        or BT != 64
+        or q.ndim != 4
+        or q.shape[0] != 1
+        or q.shape[1] <= 0
+        or q.shape[2:] != (8, 128)
+        or k.shape != q.shape
+        or v.shape != (1, 24, q.shape[1], 128)
+        or h.shape != (1, NT, 24, 128, 128)
+        or g is None
+        or g.shape != (1, 24, q.shape[1])
+        or g.dtype != torch.float32
+        or cu_seqlens is None
+        or chunks is None
+    ):
+        return False
+    if any(t.dtype != torch.bfloat16 for t in (q, k, v, h)):
+        return False
+    if any(
+        t.device != q.device or not t.is_contiguous()
+        for t in (q, k, v, h, g, cu_seqlens, chunks)
+    ):
+        return False
+    if (
+        cu_seqlens.ndim != 1
+        or cu_seqlens.dtype not in (torch.int32, torch.int64)
+        or chunks.shape != (NT, 2)
+        or chunks.dtype not in (torch.int32, torch.int64)
+    ):
+        return False
+    return _is_gfx942_80cu(q.device.index)
 
 
 @triton.heuristics(
@@ -169,6 +225,16 @@ def chunk_fwd_kernel_o(
     )
 
 
+# The same JIT function and heuristics, launched with a fixed config instead of
+# going through the autotuner.
+_chunk_fwd_kernel_o_gfx942_tile = triton.heuristics(
+    {
+        "USE_G": lambda args: args["g"] is not None,
+        "IS_VARLEN": lambda args: args["cu_seqlens"] is not None,
+    }
+)(chunk_fwd_kernel_o.fn.fn)
+
+
 def chunk_fwd_o(
     q: torch.Tensor,
     k: torch.Tensor,
@@ -228,7 +294,14 @@ def chunk_fwd_o(
     def grid(meta):
         return (triton.cdiv(V, meta["BV"]), NT, B * H)
 
-    chunk_fwd_kernel_o[grid](
+    use_fixed_tile = _use_gfx942_tile(
+        q, k, v, h, g, cu_seqlens, chunk_indices, BT, NT, head_major_vk
+    )
+    kernel = _chunk_fwd_kernel_o_gfx942_tile if use_fixed_tile else chunk_fwd_kernel_o
+    tile = (
+        {"BK": 64, "BV": 128, "num_warps": 4, "num_stages": 2} if use_fixed_tile else {}
+    )
+    kernel[grid](
         q,
         k,
         v,
@@ -246,5 +319,6 @@ def chunk_fwd_o(
         BT=BT,
         HEAD_MAJOR_VK=head_major_vk,
         USE_EXP2=head_major_vk,
+        **tile,
     )
     return o

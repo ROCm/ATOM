@@ -669,6 +669,15 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # PAGE and the fork-slot path; see `StateCache.publish_midstep`. Qwen3.8's
     # PLE layer writes its windows at the same positions.
     "ATOM_GDN_STATE_MIDSTEP": lambda: os.getenv("ATOM_GDN_STATE_MIDSTEP", "0") == "1",
+    # Set to 1 to launch the GDN prefill output kernel (`chunk_fwd_o`) with a
+    # fixed BK64/BV128/4-warp/2-stage tile instead of autotuning it, on gfx942
+    # with 80 CUs and only for the Qwen3.8-Flash-Next TP2 head-major BF16 shape
+    # (24 value heads, 8 key heads, K = V = 128). The autotuner never tries
+    # this tile: on gfx942 its block candidates stop at BV 64. Read once at
+    # import.
+    "ATOM_GDN_CHUNK_O_GFX942_TILE": lambda: _flag_env(
+        "ATOM_GDN_CHUNK_O_GFX942_TILE", "0"
+    ),
     # Set to 0 to keep Qwen3.5's GDN input projection as two layers
     # (`in_proj_qkvz` + `in_proj_ba`) when the checkpoint quantizes them with
     # per-token FP8. The default merges them into one `in_proj_qkvzba`, which
