@@ -2494,6 +2494,9 @@ class ModelRunner:
                 mixed_non_torch,
                 (total - free) - torch.cuda.memory_reserved(),
             )
+        # The activation high-water alone: what a torch cap must leave room for
+        # (`torch_reserved_cap`, ATOM_TORCH_CAP_HEADROOM_GIB).
+        self.profiled_activation_bytes = max(peak_torch - current, 0)
         # A weight cache daemon's weights count here, as a disk load's would;
         # what it holds beside them is left out (the headroom holds it).
         non_torch = max(non_torch - daemon_load_extra(), 0)
@@ -5462,7 +5465,10 @@ class ModelRunner:
                 f"{(usage_ratio - self.config.gpu_memory_utilization):.1%}. "
                 f"Consider reducing gpu_memory_utilization."
             )
-        torch_reserved_cap.apply(envs.ATOM_TORCH_CAP_HEADROOM_GIB)
+        torch_reserved_cap.apply(
+            envs.ATOM_TORCH_CAP_HEADROOM_GIB,
+            room=getattr(self, "profiled_activation_bytes", 0),
+        )
 
         return time.time() - start_time, self.capture_sizes, _pool_bytes
 

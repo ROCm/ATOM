@@ -42,3 +42,31 @@ def test_apply_sets_the_fraction(monkeypatch):
     )
     f = torch_reserved_cap.apply(3.0)
     assert seen["f"] == f == pytest.approx((288 - 26 - 3) / 288)
+
+
+def test_no_cap_below_the_profiled_activation_peak():
+    """28 GiB of headroom at 0.95 leaves torch 2.16 GiB: a 10 GiB activation
+    peak would OOM at the first full-size prefill, so no cap is set."""
+    total, free, reserved = 288 * GIB, int(30.16 * GIB), int(232 * GIB)
+    assert torch_reserved_cap.cap_fraction(total, free, reserved, 28 * GIB) is not None
+    assert (
+        torch_reserved_cap.cap_fraction(total, free, reserved, 28 * GIB, 10 * GIB)
+        is None
+    )
+
+
+def test_a_refused_cap_lifts_an_earlier_one(monkeypatch):
+    import torch
+
+    seen = []
+    monkeypatch.setattr(
+        torch.cuda, "mem_get_info", lambda device=None: (4 * GIB, 288 * GIB)
+    )
+    monkeypatch.setattr(torch.cuda, "memory_reserved", lambda device=None: 250 * GIB)
+    monkeypatch.setattr(
+        torch.cuda,
+        "set_per_process_memory_fraction",
+        lambda fraction, device=None: seen.append(fraction),
+    )
+    assert torch_reserved_cap.apply(3.5) is None
+    assert seen == [1.0]

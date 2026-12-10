@@ -19,33 +19,40 @@ logger = logging.getLogger("atom")
 GIB = 1 << 30
 
 
-def cap_fraction(total: int, free: int, reserved: int, headroom: int) -> float | None:
+def cap_fraction(
+    total: int, free: int, reserved: int, headroom: int, room: int = 0
+) -> float | None:
     """The allocator fraction that leaves `headroom` bytes free beside the memory
     outside torch now (``total - free - reserved``), or None when the cap would
-    not leave torch at least a GiB above what it has reserved already."""
+    not leave torch `room` bytes (the profiled activation peak; at least a GiB)
+    above what it has reserved already."""
     outside = max(total - free - reserved, 0)
     cap = total - outside - headroom
-    if cap < reserved + GIB:
+    if cap < reserved + max(room, GIB):
         return None
     return cap / total
 
 
-def apply(headroom_gib: float, device=None) -> float | None:
-    """Set the fraction for `headroom_gib` (0: off); return it, or None."""
+def apply(headroom_gib: float, device=None, room: int = 0) -> float | None:
+    """Set the fraction for `headroom_gib` (0: off); return it, or None.
+    `room`: bytes torch must still be able to grow by (the activation peak)."""
     if headroom_gib <= 0:
         return None
     import torch
 
     free, total = torch.cuda.mem_get_info(device)
     reserved = torch.cuda.memory_reserved(device)
-    fraction = cap_fraction(total, free, reserved, int(headroom_gib * GIB))
+    fraction = cap_fraction(total, free, reserved, int(headroom_gib * GIB), room)
     if fraction is None:
+        # A capture rerun (e.g. after a rollout wake) must not keep an older cap.
+        torch.cuda.set_per_process_memory_fraction(1.0, device)
         logger.warning(
             "ATOM_TORCH_CAP_HEADROOM_GIB=%g: no cap (torch reserved %.2f GiB, free %.2f GiB "
-            "leave no room for it)",
+            "leave no %.2f GiB of activation room under it)",
             headroom_gib,
             reserved / GIB,
             free / GIB,
+            max(room, GIB) / GIB,
         )
         return None
     torch.cuda.set_per_process_memory_fraction(fraction, device)

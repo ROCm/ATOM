@@ -1030,12 +1030,8 @@ class AiterMLAMetadataBuilder(CommonAttentionBuilder):
                     self.max_bs * max_seqlen_qo, self._index_decode_width()
                 )
             elif self._holds_dcp_fp4_prefill_plane():
-                capacity = paged_plane_capacity(
-                    cdiv(
-                        cdiv(self.max_num_batched_tokens, get_pcp_world_size()),
-                        self.dcp_world_size,
-                    ),
-                    config.max_model_len,
+                capacity = self._dcp_fp4_prefill_plane_capacity(
+                    config.max_model_len, get_pcp_world_size()
                 )
             if self._concat_prefill_scored():
                 capacity = max(capacity, self._alloc_prefill_concat())
@@ -3245,6 +3241,12 @@ class AiterMLAMetadataBuilder(CommonAttentionBuilder):
             and self._indexer_fp4
             and self.index_kpool == 1
         )
+
+    def _dcp_fp4_prefill_plane_capacity(self, max_model_len: int, pcp: int) -> int:
+        """fp32 elements of that plane: a rank's share of a step's rows (the
+        batch's tokens over PCP, then DCP) at any width up to the model's."""
+        rows = cdiv(cdiv(self.max_num_batched_tokens, pcp), self.dcp_world_size)
+        return paged_plane_capacity(rows, max_model_len)
 
     def _concat_prefill_scored(self) -> bool:
         """Whether a prefill scores FP8 index rows against its requests' keys

@@ -727,7 +727,8 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # outside torch (RCCL, ROCr scratch, HIP graphs): past the cap the
     # allocator frees its unused blocks and retries, instead of growing its
     # cache to the device's end. 0 (default): no cap. Changes the memory
-    # policy (atom/utils/torch_reserved_cap.py).
+    # policy (atom/utils/torch_reserved_cap.py). Applied after CUDA-graph
+    # capture only, so not under --enforce-eager.
     "ATOM_TORCH_CAP_HEADROOM_GIB": lambda: float(
         os.getenv("ATOM_TORCH_CAP_HEADROOM_GIB", "0")
     ),

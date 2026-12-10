@@ -12,15 +12,17 @@ from types import SimpleNamespace
 
 import pytest
 import torch
+from aiter_stub import stubbed_aiter
 
-rows_module = pytest.importorskip(
-    "atom.model_ops.indexer.rows",
-    reason="the indexer's rows import aiter at load",
-    exc_type=ImportError,
-)
+try:  # a GPU AITER build; else the rows' AITER imports are faked (CPU CI)
+    from atom.model_ops.fp4_mqa_ragged_metadata import Fp4MqaRaggedMetadata
+    from atom.model_ops.indexer import rows as rows_module
+except ImportError:
+    with stubbed_aiter("aiter.ops", "aiter.ops.flydsl"):
+        from atom.model_ops.fp4_mqa_ragged_metadata import Fp4MqaRaggedMetadata
+        from atom.model_ops.indexer import rows as rows_module
 
 from atom.model_ops import sparse_indexer_chunk as chunk
-from atom.model_ops.fp4_mqa_ragged_metadata import Fp4MqaRaggedMetadata
 from atom.model_ops.sparse_indexer_chunk import LogitsWorkspace
 from atom.utils import envs
 
@@ -110,6 +112,19 @@ def test_the_dcp_prefill_plane_is_held_only_when_asked(
     assert bool(_builder_method("_holds_dcp_fp4_prefill_plane")(builder)) is held
 
 
+def test_the_builder_sizes_the_plane_for_a_rank_s_rows_at_any_width():
+    """16384 batched tokens under DCP8 (PCP 1): 2048 rows a rank, any width up
+    to the model length; the plane holds every band each rank's rows need."""
+    builder = SimpleNamespace(max_num_batched_tokens=16384, dcp_world_size=8)
+    size = _builder_method("_dcp_fp4_prefill_plane_capacity")
+    assert size(builder, 3000, 1) == chunk.paged_plane_capacity(2048, 3000)
+    assert size(builder, 3000, 2) == chunk.paged_plane_capacity(1024, 3000)
+    plane = LogitsWorkspace(size(builder, 3000, 1), "cpu")
+    for width in (1, 2999, 3000):
+        rows = plane.logits_rows(2048, width)
+        assert plane.logits(rows, width).shape == (rows, width)
+
+
 def _builder_method(name):
     """The MLA builder's method `name`, its production body, without importing
     the module (it imports aiter, whose Triton probe needs a GPU stack)."""
@@ -118,7 +133,11 @@ def _builder_method(name):
     (node,) = [
         n for n in ast.walk(tree) if isinstance(n, ast.FunctionDef) and n.name == name
     ]
-    namespace = {"envs": envs}
+    namespace = {
+        "envs": envs,
+        "cdiv": lambda a, b: -(-a // b),
+        "paged_plane_capacity": chunk.paged_plane_capacity,
+    }
     exec(  # noqa: S102 -- the real body, without the module's GPU imports
         compile(ast.Module(body=[node], type_ignores=[]), path, "exec"), namespace
     )
@@ -218,16 +237,15 @@ def test_dcp_fp4_prefill_plane_scores_bit_identically(width, rank, stable):
         )
         bands = []
         out = torch.full((rows.out_rows, topk), -2, dtype=torch.int32, device=dev)
-        score_topk(
+        score_topk(  # this rank's rows only, as the DCP exchange scores them
             query,
             weights,
             cache,
-            rows,
+            rows._replace(split=rows.split._replace(world=1)),
             topk=topk,
             weight_scale=0.125,
             stable=stable,
             out=out,
-            gather=False,
             on_band=lambda scores, span: bands.append((span, scores.clone())),
         )
         torch.cuda.synchronize()
