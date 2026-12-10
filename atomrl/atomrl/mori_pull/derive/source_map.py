@@ -773,7 +773,7 @@ def _pack(u: torch.Tensor) -> _Packed:
 ReadBack = Mapping[str, Mapping[str, torch.Tensor]]
 
 
-class _Permutations:
+class _Views:
     """Final-stage bytes of the parameters whose final stage differs from the loader's.
 
     Parameters group by name with layer numbers erased, shape and dtype. The first of
@@ -889,8 +889,8 @@ def capture(
 
     Returns:
         ``({stage: SourceMap}, {param: class})``, class one of ``identity``
-        (b equals a), ``permutation`` (b is a moved by one strided view, stored
-        in ``maps[a].meta["permutations"][param]``; see ``apply_view``),
+        (b equals a), ``view`` (b is a moved by one strided view, stored
+        in ``maps[a].meta["views"][param]``; see ``apply_view``),
         ``changed`` (b holds valid ids but differs some other way) or
         ``computed`` (b's values are not ids).
     """
@@ -898,7 +898,7 @@ def capture(
 
     decoders: dict[str, dict[str, _ParamDecoder]] = {s: {} for s in decode_stages}
     classes: dict[str, str] = {}
-    moved = _Permutations()
+    moved = _Views()
     passes: list[int | None] = [None, *range(index.passes)]
     for k in passes:
         t0 = time.time()
@@ -950,8 +950,8 @@ def capture(
         views = moved.resolve(decoders[compare[0]], classes, passes, log)
         del moved
         for name in views:
-            classes[name] = "permutation"
-        log(f"permutations: {len(views)} in {time.time() - t0:.1f}s")
+            classes[name] = "view"
+        log(f"views: {len(views)} in {time.time() - t0:.1f}s")
     bits = 8 * index.passes
     maps = {}
     for stage, decs in decoders.items():
@@ -964,7 +964,7 @@ def capture(
             "stage": stage,
         }
         if compare is not None and stage == compare[0]:
-            meta["permutations"] = views
+            meta["views"] = views
         maps[stage] = SourceMap(params, meta)
         log(f"{stage} finish: {time.time() - t0:.1f}s")
     return maps, classes

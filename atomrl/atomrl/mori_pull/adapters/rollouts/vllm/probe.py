@@ -110,5 +110,5 @@ def _rank_fingerprint(m: SourceMap) -> str:
         h.update(name.encode())
         h.update(m.params[name].fingerprint().encode())
     h.update(json.dumps(m.meta.get("classes", {}), sort_keys=True).encode())
-    h.update(json.dumps(m.meta.get("permutations", {}), sort_keys=True).encode())
+    h.update(json.dumps(m.meta.get("views", {}), sort_keys=True).encode())
     return h.hexdigest()

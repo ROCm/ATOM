@@ -77,7 +77,7 @@ def cache_key(
 
 
 def _view_summary(m) -> list[dict]:
-    views = (m.meta or {}).get("permutations") or {}
+    views = (m.meta or {}).get("views") or {}
     return [
         {"name": n, **{k: v for k, v in view.items() if k != "perm"}}
         for n, view in list(views.items())[:8]
@@ -229,11 +229,11 @@ def build_plan(
                 )
         else:
             classes = g["classes"]
-            views = g["map"].meta.get("permutations", {})
+            views = g["map"].meta.get("views", {})
             synced = sorted(
                 n
                 for n, c in classes.items()
-                if c in ("identity", "permutation") and g["map"].params[n].valid
+                if c in ("identity", "view") and g["map"].params[n].valid
             )
             copies = correspond(tmap, g["map"], synced)
         _require_full_coverage(copies.report, g["ranks"])
@@ -254,7 +254,7 @@ def build_plan(
             n: tmeta["local_names"][n] for n in plan.src_names
         }
         plan.meta["views"] = {
-            n: views[n] for n in synced if classes[n] == "permutation"
+            n: views[n] for n in synced if classes[n] == "view"
         }
         plan.meta["not_synced"] = sorted(set(classes) - set(synced))
         plans.append((plan, copies))

@@ -158,7 +158,7 @@ def test_padding_and_transpose():
     assert set(t.runs.as_lines().ckpt_strides[:, 0].tolist()) == {D.ffn}
 
 
-def test_classification_identity_permutation_changed_computed():
+def test_classification_identity_view_changed_computed():
     index = _index(5000)
     down = "model.layers.0.mlp.down_proj.weight"
     shuffle = torch.randperm(
@@ -176,7 +176,7 @@ def test_classification_identity_permutation_changed_computed():
         return {"loader": loader, "final": final}
 
     _, classes = capture(index, run, compare=("loader", "final"), log=lambda s: None)
-    assert classes["model.layers.0.mlp.gate_up_proj.weight"] == "permutation"
+    assert classes["model.layers.0.mlp.gate_up_proj.weight"] == "view"
     assert classes[down] == "changed"
     assert classes["model.norm.weight"] == "computed"
     assert classes["model.layers.1.mlp.gate_up_proj.weight"] == "identity"
@@ -199,8 +199,8 @@ def test_group_members_are_checked_in_full(deviate):
         return {"loader": loader, "final": final}
 
     _, classes = capture(index, run, compare=("loader", "final"), log=lambda s: None)
-    assert classes[names[0]] == "permutation"
-    assert classes[names[1]] == ("changed" if deviate else "permutation")
+    assert classes[names[0]] == "view"
+    assert classes[names[1]] == ("changed" if deviate else "view")
 
 
 @pytest.mark.parametrize("tp_rank", [0, 1])
