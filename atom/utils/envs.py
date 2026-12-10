@@ -737,7 +737,8 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "ATOM_V4_INDEXER_QSPLIT_MIN_LOGITS": lambda: int(
         os.getenv("ATOM_V4_INDEXER_QSPLIT_MIN_LOGITS", str(1 << 26))
     ),
-    # Split long V4.1 FP8 indexer prefills over plain MI308X TP4.
+    # Split long V4.1 FP8 indexer prefills over plain MI308X TP4. Every rank
+    # must take the same branch to enter the index ID all-gather together.
     "ATOM_DSV41_PREFILL_INDEXER_TP": lambda: _flag_env(
         "ATOM_DSV41_PREFILL_INDEXER_TP", "0"
     ),

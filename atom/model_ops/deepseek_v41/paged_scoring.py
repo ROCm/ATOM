@@ -222,7 +222,10 @@ def _index_rows(
     """This layer's rows as the shared scorer reads them."""
     if not cache.fp4:
         split = None
-        # Physical width includes the final page; row count includes graph padding.
+        # Two measured 100K cached-prefill chunks: 8,192 live queries at context
+        # 98,048; 1,952 live queries padded to 2,048 at context 100,000.
+        # Ratio 2 stores 64 index keys per 128-token page, so the widths are
+        # ceil(context / 128) * 64. Other score shapes keep replicated scoring.
         rows = scaled.shape[0]
         if prefill_tp_rank is not None and (rows, width) in (
             (8192, 49024),

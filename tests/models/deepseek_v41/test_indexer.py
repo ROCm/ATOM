@@ -1007,7 +1007,21 @@ def test_prefill_tp_score_bands(
 
 
 @pytest.mark.parametrize(
-    "mode", ["tp4", "off", "dp", "pcp", "dcp", "sp", "tbo", "simulated"]
+    "mode",
+    [
+        "tp4",
+        "off",
+        "dp",
+        "pcp",
+        "dcp",
+        "sp",
+        "tbo",
+        "simulated",
+        "pd_consumer",
+        "multi_pd_consumer",
+        "pd_producer",
+        "offload_consumer",
+    ],
 )
 def test_prefill_tp_requires_replicated_queries(
     prefill_indexer_modules, monkeypatch, mode
@@ -1017,7 +1031,15 @@ def test_prefill_tp_requires_replicated_queries(
     _, attention = prefill_indexer_modules
 
     monkeypatch.setenv("ATOM_DSV41_PREFILL_INDEXER_TP", "0" if mode == "off" else "1")
+    consumer = {"kv_connector": "mooncake", "kv_role": "kv_consumer"}
+    transfers = {
+        "pd_consumer": consumer,
+        "multi_pd_consumer": {"kv_connector": "multi", "connectors": [consumer]},
+        "pd_producer": dict(consumer, kv_role="kv_producer"),
+        "offload_consumer": dict(consumer, kv_connector="lmcache_mp"),
+    }
     config = SimpleNamespace(
+        kv_transfer_config=transfers.get(mode),
         enable_dp_attention=mode == "dp",
         enable_tbo=mode == "tbo",
         sequence_parallel_size=2 if mode == "sp" else 1,
@@ -1042,4 +1064,5 @@ def test_prefill_tp_requires_replicated_queries(
         head_dim=128,
         topk=512,
     )
-    assert attention.Indexer._prefill_tp_rank(indexer) == (2 if mode == "tp4" else None)
+    expected = 2 if mode in ("tp4", "pd_producer", "offload_consumer") else None
+    assert attention.Indexer._prefill_tp_rank(indexer) == expected

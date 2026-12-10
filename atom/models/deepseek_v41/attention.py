@@ -60,6 +60,10 @@ from atom.model_ops.linear import (
     ReplicatedLinear,
     RowParallelLinear,
 )
+from atom.model_ops.sparse_indexer_chunk import (
+    indexer_pd_consumer,
+    indexer_qsplit_world,
+)
 from atom.model_ops.utils import atom_parameter
 from atom.model_ops.v4_kernels import sparse_attn_v4_paged_2src
 from atom.utils import envs, forward_context
@@ -132,15 +136,20 @@ class Indexer(nn.Module):
             return None
         config = get_current_atom_config()
         tp = get_tp_group()
-        if (
-            config.enable_dp_attention
-            or config.enable_tbo
-            or config.sequence_parallel_size != 1
-            or config.prefill_context_parallel_size != 1
-            or config.decode_context_parallel_size != 1
-            or tp.world_size != 4
-            or torch.distributed.get_world_size(tp.device_group) != 4
-        ):
+        if tp.world_size != 4 or config.sequence_parallel_size != 1:
+            return None
+        world = indexer_qsplit_world(
+            tp.world_size,
+            physical_tp=torch.distributed.get_world_size(tp.device_group),
+            enabled=True,
+            gfx1250_opus=False,
+            dp_attention=config.enable_dp_attention,
+            tbo=config.enable_tbo,
+            pcp=config.prefill_context_parallel_size,
+            dcp=config.decode_context_parallel_size,
+            kv_consumer=indexer_pd_consumer(config.kv_transfer_config),
+        )
+        if world == 1:
             return None
         props = torch.cuda.get_device_properties(torch.cuda.current_device())
         if (
