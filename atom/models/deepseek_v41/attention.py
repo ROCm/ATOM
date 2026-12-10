@@ -339,6 +339,17 @@ class Attention(nn.Module):
             ).multi_processor_count
             == 80
         )
+        if self._decode_q_window_enabled:
+            try:
+                from atom.model_ops.deepseek_v41.decode_query_window import (
+                    decode_query_window,
+                )
+            except ImportError:
+                # An installation without the optional FlyDSL backend uses
+                # its regular query projection and the existing window writer.
+                self._decode_q_window_enabled = False
+            else:
+                self._decode_query_window_op = decode_query_window
         self.kv_norm = RMSNorm(self.head_dim, config.rms_norm_eps)
         # Both latents are slices of the one `wqkv_a` output and neither norm
         # reads the other's result, so they are one launch rather than two.
@@ -562,6 +573,7 @@ class Attention(nn.Module):
             and rope.rope_dim == 64
             and q.shape[-1] == q.numel() == 1280
             and q.is_contiguous()
+            and q.storage_offset() % 16 == 0
             and q.dtype == torch.float8_e4m3fnuz
             and q_scale is not None
             and q_scale.dtype == torch.float32
@@ -569,6 +581,15 @@ class Attention(nn.Module):
             and kv.dtype == torch.bfloat16
             and kv.shape[-1] == kv.numel() == 512
             and kv.is_contiguous()
+            and step.positions.dtype == torch.int64
+            and step.batch_ids.dtype == torch.int32
+            and step.cu_seqlens_q.dtype == torch.int32
+            and step.cu_seqlens_q.is_contiguous()
+            and step.slots.dtype == torch.int32
+            and step.slots.is_contiguous()
+            and rope.cos_cache.dtype == rope.sin_cache.dtype == torch.bfloat16
+            and rope.cos_cache.is_contiguous()
+            and rope.sin_cache.is_contiguous()
         ):
             return None
         weight, scale = self.wq_b.weight, self.wq_b.weight_scale
@@ -580,6 +601,7 @@ class Attention(nn.Module):
             and weight.shape == (8192, 1280)
             and weight.dtype == q.dtype
             and weight.is_contiguous()
+            and weight.storage_offset() % 16 == 0
             and scale.dtype == torch.float32
             and scale.numel() == 8192
             and scale.is_contiguous()
@@ -591,9 +613,7 @@ class Attention(nn.Module):
         window = cache.geometry.window(self.spec.layer_id, cache.num_pages)
         if not window.ring_slots == window.ring_stride == window.run_rows == 128:
             return None
-        from atom.model_ops.deepseek_v41.decode_query_window import decode_query_window
-
-        return decode_query_window(
+        return self._decode_query_window_op(
             q,
             weight,
             q_scale,
