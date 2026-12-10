@@ -5373,8 +5373,11 @@ class ModelRunner:
                 "TBO decode has no token graph: under TR_HYBRID a decode step "
                 "split into microbatches runs eagerly."
             )
-        # start capture profiler
-        self.start_capture_profiler(profile)
+        # start capture profiler (default 0-arg call at start-up; False on recapture)
+        if profile:
+            self.start_capture_profiler()
+        else:
+            self.start_capture_profiler(False)
 
         @contextmanager
         def pause_gc():
