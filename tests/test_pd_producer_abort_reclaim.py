@@ -1,0 +1,342 @@
+# SPDX-License-Identifier: MIT
+# Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+
+"""A Mooncake producer reclaims a finished request D will never pull.
+
+A non-chunked TP-TP producer parks a finished request in
+`deferred_free_blocks` until its send claim (`_awaiting_send`) is retired, and
+only a successful write retired it. Three ways that write never comes, all seen
+when a router->D gRPC GOAWAY dropped hundreds of in-flight requests at c2048:
+
+- the request is aborted after P finished but before D pulled
+  (`Scheduler.abort_request` searched only `waiting` and `running`);
+- D never sends the write request at all (it never got the request, or it
+  ended it before the pull) and nobody tells P;
+- D goes away mid-pull: the write fails and reports no `done_sending`.
+
+Each kept the blocks and the state slot for ever; `has_pending_kv_work()`
+stayed True and the stalled-save reconciler logged "survived 12 release
+attempts". These drive the real `Scheduler`, the real Mooncake scheduler
+connector and the real Mooncake worker bookkeeping, RDMA and ZMQ stubbed.
+"""
+
+from __future__ import annotations
+
+from types import SimpleNamespace
+
+import pytest
+from aiter_stub import stubbed_aiter
+from conftest import MockConfig
+from test_scheduler import _ConnectorNamespace
+
+from atom.model_engine.scheduler import ScheduledBatchOutput, Scheduler
+from atom.model_engine.sequence import Sequence
+from atom.sampling_params import SamplingParams
+
+with stubbed_aiter():
+    mc = pytest.importorskip(
+        "atom.kv_transfer.disaggregation.mooncake.mooncake_connector",
+        reason="P/D backend deps (triton, mooncake) are absent on a CPU-only runner",
+    )
+
+TIMEOUT_S = 5.0
+
+
+def _connector_scheduler():
+    """The real Mooncake scheduler connector, minus a live backend."""
+    cls = mc.MooncakeConnectorScheduler
+    sched = cls.__new__(cls)
+    sched.is_producer = True
+    sched._awaiting_send = set()
+    sched._pending_chunked_admissions = {}
+    sched._chunked_waiting = {}
+    sched._chunked_ready = set()
+    sched._producer_admission_undo = {}
+    sched._reqs_need_save = {}
+    sched._reqs_need_recv = {}
+    sched.request_id_to_transfer_id = {}
+    sched.transfer_id_to_request_id = {}
+    for name, value in {
+        "engine_id": "e0",
+        "host_ip": "10.0.0.1",
+        "handshake_port": 6300,
+        "base_handshake_port": 6301,
+        "tp_size": 1,
+        "dp_rank": 0,
+        "block_size": 4,
+        "dcp_size": 1,
+        "hash_block_size": 4,
+        "pp_size": 1,
+        "_speculative": False,
+    }.items():
+        setattr(sched, name, value)
+    return sched
+
+
+def _worker(monkeypatch):
+    """The real Mooncake producer worker's transfer state, no engine or ports."""
+    cls = mc.MooncakeConnector
+    worker = cls.__new__(cls)
+    worker.is_producer, worker.is_consumer = True, False
+    worker._init_transfer_state()
+    worker.pp_size = 1
+    worker._send_transfer = SimpleNamespace(posted=False)
+    worker.notified = []
+    monkeypatch.setattr(worker, "_dispatch_ready_chunked_requests", lambda: None)
+    monkeypatch.setattr(
+        worker,
+        "_notify_transfer_result",
+        lambda data, **kw: worker.notified.append((data["request_id"], kw)),
+    )
+    return worker
+
+
+class _Rig:
+    """Scheduler + Mooncake scheduler connector + one Mooncake worker."""
+
+    def __init__(self, monkeypatch):
+        from atom.model_engine.kv_block import STATE_SLOT_CLASS
+
+        monkeypatch.setenv("ATOM_PD_SEND_TIMEOUT_S", str(TIMEOUT_S))
+        self.sched = Scheduler(
+            MockConfig(
+                max_num_seqs=2,
+                max_model_len=64,
+                max_num_batched_tokens=64,
+                kv_cache_block_size=4,
+                num_kvcache_blocks=32,
+                pool_entries={STATE_SLOT_CLASS: 1},
+            )
+        )
+        self.mc = _connector_scheduler()
+        mcs = self.mc
+        hooks = {
+            "is_producer": True,
+            "request_finished": mcs.request_finished,
+            "should_defer_free": mcs.should_defer_free,
+            "send_finished": mcs.send_finished,
+            "abort_send": mcs.abort_send,
+        }
+        # Looked up, not required, so the leak (not an AttributeError) is what
+        # these tests report against sources without the fix.
+        abort_advertised = getattr(mcs, "abort_advertised_send", None)
+        if abort_advertised is not None:
+            hooks["abort_advertised_send"] = abort_advertised
+        self.sched.kv_connector = _ConnectorNamespace(**hooks)
+        self.worker = _worker(monkeypatch)
+        self.free_blocks = self._num_free_blocks()
+
+    def _num_free_blocks(self):
+        free = self.sched.block_manager.kv.num_reusable_free
+        return free() if callable(free) else free
+
+    def finish_prefill(self):
+        """Run one P/D producer request to its handoff token and publish it."""
+        seq = Sequence(
+            list(range(1, 9)),
+            4,
+            sampling_params=SamplingParams(max_tokens=1, ignore_eos=True),
+            kv_transfer_params={"do_remote_decode": True},
+            has_per_req_cache=True,
+        )
+        self.sched.add(seq)
+        self.sched.schedule()
+        assert seq.block_table and seq.state_slot >= 0
+        finished = self.sched.postprocess(
+            list(self.sched.running),
+            ScheduledBatchOutput(
+                req_ids=[seq.id],
+                token_ids=[(42,)],
+                num_rejected=None,
+                num_bonus=None,
+                draft_token_ids=None,
+            ),
+        )
+        assert finished == [seq]
+        assert self.sched.deferred_free_blocks == {seq.id: seq}
+        self.dispatch()
+        assert seq.id in self.worker._completed_prefills
+        return seq
+
+    def dispatch(self):
+        """What the step (or idle drain) does with the scheduler's metadata."""
+        meta = self.mc.build_connector_meta()
+        self.worker.start_load_kv(meta)
+
+    def poll(self):
+        """The engine's KV progress poll: worker completions to the scheduler."""
+        sweep = getattr(self.worker, "_expire_unpulled_sends", None)
+        if sweep is not None:  # run by the worker's `get_finished`
+            sweep()
+        with self.worker._completion_lock:
+            sent = set(self.worker.done_sending)
+            self.worker.done_sending.clear()
+        from atom.kv_transfer.disaggregation.types import KVConnectorOutput
+
+        self.sched._update_from_kv_xfer_finished(
+            KVConnectorOutput(finished_sending=sent)
+        )
+
+    def age(self, seq, seconds):
+        state = getattr(self.worker, "_unpulled", None)
+        idle_since = state.idle_since if state is not None else {}
+        with self.worker._completed_prefills_lock:
+            if seq.id in idle_since:
+                idle_since[seq.id] -= seconds
+
+    def has_pending_kv_work(self):
+        with stubbed_aiter():
+            from atom.model_engine.engine_core import EngineCore
+        core = EngineCore.__new__(EngineCore)
+        core.kv_transfer_enabled = True
+        core.scheduler = self.sched
+        return core.has_pending_kv_work()
+
+    def assert_reclaimed(self, seq):
+        assert not self.sched.deferred_free_blocks
+        assert not seq.block_table and seq.state_slot == -1
+        assert self._num_free_blocks() == self.free_blocks
+        assert not self.mc.should_defer_free(seq)
+        assert not self.has_pending_kv_work()
+
+    def assert_held(self, seq):
+        assert self.sched.deferred_free_blocks == {seq.id: seq}
+        assert seq.block_table and seq.state_slot >= 0
+        assert self.mc.should_defer_free(seq)
+        assert self.has_pending_kv_work()
+
+    def write_request(self, seq):
+        return {
+            "request_id": f"d-{seq.id}",
+            "transfer_id": seq.id,
+            "notify_host": "d",
+            "notify_port": 1,
+        }
+
+
+@pytest.fixture
+def rig(monkeypatch):
+    return _Rig(monkeypatch)
+
+
+def test_abort_before_pull_frees_blocks_and_state_slot(rig):
+    seq = rig.finish_prefill()
+    rig.poll()
+    rig.assert_held(seq)
+
+    assert rig.sched.abort_request(seq.id) is True, "parked requests must be found"
+    rig.dispatch()
+    rig.poll()
+
+    rig.assert_reclaimed(seq)
+    # The pool has one state slot: the next request gets it back.
+    rig.finish_prefill()
+
+
+def test_unpulled_send_expires_without_any_abort(rig):
+    """D never got the request (the GOAWAY case): no abort reaches P."""
+    seq = rig.finish_prefill()
+    rig.age(seq, TIMEOUT_S / 2)
+    rig.poll()
+    rig.assert_held(seq)  # inside the window D may still pull
+
+    rig.age(seq, TIMEOUT_S)
+    rig.poll()
+    rig.assert_reclaimed(seq)
+
+
+def test_d_gone_mid_pull_frees_after_the_failed_write(rig, monkeypatch):
+    seq = rig.finish_prefill()
+    data = rig.write_request(seq)
+
+    def failed_write(request_data):
+        # While the write runs no clock may free its source.
+        assert rig.worker._expire_unpulled_sends(now=1e18) == []
+        rig.worker._notify_transfer_result(request_data, success=False)
+
+    monkeypatch.setattr(rig.worker, "_serve_transfer", failed_write, raising=False)
+    rig.worker._execute_transfer(data)
+    rig.poll()
+    rig.assert_held(seq)  # idle counts from the failed write's exit
+
+    rig.age(seq, TIMEOUT_S)
+    rig.poll()
+    rig.assert_reclaimed(seq)
+
+
+def test_abort_during_a_running_write_waits_for_it(rig, monkeypatch):
+    seq = rig.finish_prefill()
+    data = rig.write_request(seq)
+
+    def write_that_sees_the_abort(request_data):
+        assert rig.sched.abort_request(seq.id) is True
+        rig.dispatch()
+        rig.poll()
+        rig.assert_held(seq)  # D is reading these blocks right now
+        rig.worker._notify_transfer_result(request_data, success=False)
+
+    monkeypatch.setattr(
+        rig.worker, "_serve_transfer", write_that_sees_the_abort, raising=False
+    )
+    rig.worker._execute_transfer(data)
+    rig.poll()
+    rig.assert_reclaimed(seq)
+
+
+def test_late_write_request_after_retirement_is_refused(rig, monkeypatch):
+    seq = rig.finish_prefill()
+    rig.sched.abort_request(seq.id)
+    rig.dispatch()
+    rig.poll()
+    rig.assert_reclaimed(seq)
+
+    served = []
+    monkeypatch.setattr(rig.worker, "_serve_transfer", served.append, raising=False)
+    rig.worker._execute_transfer(rig.write_request(seq))
+
+    assert served == [], "the source pages may already hold another request"
+    assert rig.worker.notified == [
+        (f"d-{seq.id}", {"success": False, "started_writes": False})
+    ]
+
+
+def test_normal_pull_releases_once_and_never_expires_twice(rig, monkeypatch):
+    seq = rig.finish_prefill()
+    data = rig.write_request(seq)
+
+    def successful_write(request_data):
+        # `_serve_transfer`'s success tail at TP-TP.
+        with rig.worker._completion_lock:
+            rig.worker._mark_done_sending(request_data["transfer_id"])
+        rig.worker._drop_completed_prefill(request_data["transfer_id"])
+
+    monkeypatch.setattr(rig.worker, "_serve_transfer", successful_write, raising=False)
+    rig.worker._execute_transfer(data)
+    rig.poll()
+    rig.assert_reclaimed(seq)
+
+    assert rig.worker._expire_unpulled_sends(now=1e18) == []
+    assert not rig.worker._unpulled.active and not rig.worker._unpulled.idle_since
+
+
+def test_timeout_zero_keeps_the_old_rule(rig, monkeypatch):
+    monkeypatch.setenv("ATOM_PD_SEND_TIMEOUT_S", "0")
+    seq = rig.finish_prefill()
+    rig.age(seq, 1e9)
+    rig.poll()
+    rig.assert_held(seq)
+    # An explicit abort still retires it.
+    rig.sched.abort_request(seq.id)
+    rig.dispatch()
+    rig.poll()
+    rig.assert_reclaimed(seq)
+
+
+def test_abort_of_unknown_or_released_request_is_not_found(rig):
+    seq = rig.finish_prefill()
+    rig.sched.abort_request(seq.id)
+    rig.dispatch()
+    rig.poll()
+    rig.assert_reclaimed(seq)
+    assert rig.sched.abort_request(seq.id) is False
+    assert rig.sched.abort_request(10**9) is False
