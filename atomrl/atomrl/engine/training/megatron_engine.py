@@ -1980,6 +1980,7 @@ class MegatronEngine(BaseEngine):
                     packed.input_ids.squeeze(0),
                     packed.cu_seqlens,
                     temperature=temperature,
+                    consume_logits=not want_ent,  # the entropy reads them too
                 )
                 chunk_lp = unpack_log_probs(
                     flat_lp,
@@ -2543,6 +2544,7 @@ class MegatronEngine(BaseEngine):
                 packed.input_ids.squeeze(0),
                 packed.cu_seqlens,
                 temperature=temperature,
+                consume_logits=True,  # nothing reads the logits afterwards
             )
             token_log_probs = unpack_log_probs(
                 flat_lp,
