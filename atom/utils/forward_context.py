@@ -1012,7 +1012,10 @@ class ForwardContext:
         """Run this block as a pass of its own over other rows than its step's
         -- a decoder over the step's tails: ``running_tokens`` rows, the
         leading ``scheduled_tokens_gpu`` of them real
-        (`pass_scheduled_tokens_gpu`). Both are restored on exit."""
+        (`pass_scheduled_tokens_gpu`). ``scheduled_tokens_gpu`` None says all
+        ``running_tokens`` rows are real, so consumers get no count -- the
+        Kimi-K3 row tail's routed experts on an eager step without pad rows
+        (`KimiSparseMoeBlock.row_sharded_moe`). Both are restored on exit."""
         context = self.context
         outer = context.running_tokens, context.scheduled_tokens_gpu
         context.running_tokens = running_tokens
