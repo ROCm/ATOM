@@ -38,8 +38,10 @@ def _umbp_pool_report(config: Any) -> dict[str, Any]:
     return {
         "backend": "umbp_pool",
         "address": settings.address,
-        # As each rank's pool derives it when the setting is empty: engines
-        # started alike on one server report one group.
+        # As each rank's pool derives it. With `ipc`: the setting itself when
+        # it is set, else derived, so that engines started alike on one server
+        # report one group. With `fabric`: always derived, from the setting
+        # and the KV format, alike on every tray of the group.
         "group": share_group_for(config, settings),
         "transport": settings.transport,
         "share_ratio": settings.share_ratio,
