@@ -43,7 +43,7 @@ PLUGIN = ROOT / "atom/plugin/vllm/v41_core_overrides.py"
 # lines stripped. vLLM keeps preparation inside its existing attention break;
 # native TokenGraph's fixed/live placement does not change the copied math.
 CORE_PREPARE_DIGEST = "be867dc7c7620cf8"
-CORE_FORWARD_DIGEST = "ca74921da0a78485"
+CORE_FORWARD_DIGEST = "7b8e5517a90a8dbc"
 
 
 @pytest.fixture
@@ -387,7 +387,7 @@ def test_the_markers_still_match_something():
     """A digest over an empty string would pass forever."""
     body = _core_forward()
     assert len(body.split("\n")) > 40, body[:200]
-    assert "sparse_attn_v4_paged_2src" in body
+    assert "bf16_paged_attention" in body
 
 
 def test_core_forward_has_not_moved_under_the_copy():
@@ -448,7 +448,7 @@ def test_the_copy_still_covers_both_dispatch_arms():
     for name in (
         "packed_decode",
         "packed_prefill",
-        "sparse_attn_v4_paged_2src",
+        "bf16_paged_attention",
         "write_window",
         "rope_quant_window",
         "norm_rope_quant_window",
