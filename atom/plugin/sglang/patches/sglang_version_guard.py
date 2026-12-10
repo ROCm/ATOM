@@ -12,6 +12,9 @@ one version check of the plugin's V4.1 path: the latency patches under
 version. Each still checks the source shape of every function it wraps
 (``missing_source_needles``) before rewiring it; where that check fails, the
 patch keeps SGLang's code and logs why.
+
+The opt-in rejection-sampling opt-out (``rejection_sampling_opt_out_patch``)
+uses the same version check.
 """
 
 from __future__ import annotations
@@ -27,13 +30,13 @@ def sglang_version() -> str:
     return str(sglang.__version__)
 
 
-def refuse_unsupported_sglang() -> None:
-    """Refuse an SGLang other than ``SUPPORTED_SGLANG_VERSIONS`` (an exact
-    match on ``sglang.__version__``)."""
+def refuse_unsupported_sglang(feature: str = "DeepSeek-V4.1") -> None:
+    """Refuse ``feature`` on an SGLang other than ``SUPPORTED_SGLANG_VERSIONS``
+    (an exact match on ``sglang.__version__``)."""
     version = sglang_version()
     if version not in SUPPORTED_SGLANG_VERSIONS:
         raise ValueError(
-            "DeepSeek-V4.1 on the SGLang plugin does not support this SGLang "
+            f"{feature} on the SGLang plugin does not support this SGLang "
             f"(sglang {version} not in {SUPPORTED_SGLANG_VERSIONS})"
         )
 

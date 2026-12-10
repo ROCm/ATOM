@@ -54,28 +54,27 @@ python3 -m sglang.launch_server \
 
 ### Opting out of HIP EAGLE rejection sampling
 
-`ATOM_SGLANG_DISABLE_REJECTION_SAMPLING` defaults to `0`, preserving SGLang's
-normal behavior. To disable automatic HIP rejection sampling through the ATOM
-plugin, set it to `1` before starting the server and restart any running server:
+On HIP, SGLang turns on rejection sampling for EAGLE so that requests asking for
+temperature/top-p sampling keep those semantics. Setting
+`ATOM_SGLANG_DISABLE_REJECTION_SAMPLING=1` skips that: those requests are then
+verified greedily, so the server ignores their sampling parameters during
+verification. All-greedy batches are verified greedily either way. The variable
+defaults to `0`; set it before starting the server and restart any running
+server:
 
 ```bash
 export ATOM_SGLANG_DISABLE_REJECTION_SAMPLING=1
 ```
 
-This controlled opt-out supports the SGLang v0.5.22 source at
-[`baa9befa381511cd4d56f83980951e5a45fffc6d`](https://github.com/sgl-project/sglang/commit/baa9befa381511cd4d56f83980951e5a45fffc6d).
-It checks the speculative resolver and hook registry source, and the live
-resolver functions. Enabling it with unsupported source aborts startup. The
-Dockerfile's default SGLang v0.5.20 is outside this supported source contract;
-leaving the variable unset or `0` does not require that contract. Other values
-are rejected.
-
+It installs only on the SGLang versions the plugin supports
+(`SUPPORTED_SGLANG_VERSIONS`, currently 0.5.22). On another version, or if
+SGLang's auto-enable predicate no longer has the expected shape, startup aborts.
 Do not combine it with `--speculative-use-rejection-sampling` or
-`--speculative-use-block-verification`; either explicit option or an effective
-true value is rejected. With rejection sampling disabled, HIP EAGLE can use
-greedy/argmax verification. This changes temperature/top-p sampling semantics
-and does not preserve the output distribution of rejection sampling. Use it
-only when that change is acceptable for the workload.
+`--speculative-use-block-verification`: either option, or a resolved true value,
+aborts startup. Use it only when greedy verification is acceptable for the
+workload. The hook is temporary until SGLang honours an explicit
+`speculative_use_rejection_sampling=False`
+([sgl-project/sglang#56971](https://github.com/sgl-project/sglang/issues/56971)).
 
 ### Launching client for validating the accuracy
 ```bash

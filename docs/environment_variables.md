@@ -170,6 +170,7 @@ Experimental. `ATOM_PRELOAD=1` keeps a launch's loaded weights (and drafter) on 
 | Variable | Type | Default | Description |
 |----------|------|---------|-------------|
 | **ATOM_DISABLE_VLLM_PLUGIN** | bool | 0 (false) | If set to `1`, disable the vLLM plugin registration entirely. |
+| **ATOM_SGLANG_DISABLE_REJECTION_SAMPLING** | bool | 0 (false) | SGLang plugin, HIP EAGLE: skip SGLang's automatic rejection sampling. Requests that ask for temperature/top-p sampling are then verified greedily, so the server ignores their sampling parameters during verification; all-greedy batches verify greedily either way. SGLang 0.5.22 only (the plugin's `SUPPORTED_SGLANG_VERSIONS`); startup aborts on other versions and with `--speculative-use-rejection-sampling` / `--speculative-use-block-verification`. Restart required. Temporary until SGLang honours an explicit `False` ([sgl-project/sglang#56971](https://github.com/sgl-project/sglang/issues/56971)). |
 | **ATOM_V4_CG_INSTR_DIR** | str | — (off) | vLLM plugin, DeepSeek-V4 diagnostic: directory for per-process cudagraph dispatch counters (dispatched modes, steps whose uniform decode was overridden for a still-prefilling row, guard trips), one `cg_<pid>.json` per process, rewritten on every step. |
 
 ## Extensions

@@ -1,41 +1,43 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
 # Copyright (c) 2026 ATOM Project Contributors
-"""Controlled, default-off rejection opt-out for SGLang HIP EAGLE.
+"""Default-off opt-out from SGLang's automatic HIP EAGLE rejection sampling.
 
-Supports the v0.5.22 source at baa9befa381511cd4d56f83980951e5a45fffc6d;
-the source and live-function checks below reject other implementations.
-Set ATOM_SGLANG_DISABLE_REJECTION_SAMPLING=1 before starting the server; a restart
-is required. This can select greedy verification and changes temperature/top-p
-sampling semantics. SGLang source stays unchanged.
+On HIP, SGLang already verifies an EAGLE batch greedily when all of its
+requests are greedy (temperature 0 or top-k 1); see
+``eagle_utils._verify_uses_greedy``. For the other batches,
+``_handle_eagle_family`` turns ``speculative_use_rejection_sampling`` on so
+that sampled requests keep their temperature/top-p semantics. With
+ATOM_SGLANG_DISABLE_REJECTION_SAMPLING=1 that auto-enable is skipped, so
+requests that ask for temperature/top-p sampling are verified greedily too:
+the server ignores their sampling parameters during verification. Restart the
+server after changing the variable.
+
+The hook installs only on the plugin's ``SUPPORTED_SGLANG_VERSIONS``. It is
+temporary: https://github.com/sgl-project/sglang/issues/56971 asks SGLang to
+honour an explicit ``speculative_use_rejection_sampling=False``. Delete this
+module once the plugin's SGLang supports that.
 """
 
-import hashlib
 import importlib
 import inspect
 import logging
-import sys
-from pathlib import Path
+
+from atom.plugin.sglang.patches.sglang_version_guard import (
+    missing_source_needles,
+    refuse_unsupported_sglang,
+)
 
 _ENV = "ATOM_SGLANG_DISABLE_REJECTION_SAMPLING"
 _MODULE = "sglang.srt.arg_groups.speculative_hook"
 _AUTO = _MODULE + "._should_auto_enable_hip_rejection_sampling"
 _HANDLE = _MODULE + ".handle_speculative_decoding"
-_SOURCE_SHA256 = "8a9a3da01a9e800c99f7330cbb85135fb261e1e136b3c7a53a2b29522e71a3c5"
-_REGISTRY_SHA256 = "0144d8c3e5ee294322894f88b8ad3bd49edad15c124650e4e834d0366815dc7d"
-_OVERRIDES_SHA256 = "df96b411469e6177ae97372d5ae1ccb88ca0056403b505421d41bd2aa2652de5"
-_FLAGS = (
-    "--speculative-use-rejection-sampling",
-    "--speculative-use-block-verification",
-)
+# The predicate this hook overrides must still be the HIP auto-enable gate.
+_AUTO_NEEDLES = ("is_hip", "use_rejection_sampling")
 logger = logging.getLogger(__name__)
 
 
-def _reject_conflicts(cfg, *, check_cli=False):
-    if check_cli:
-        for arg in sys.argv[1:]:
-            if arg.split("=", 1)[0] in _FLAGS:
-                raise ValueError(f"{_ENV}=1 conflicts with explicit {arg}.")
+def _reject_conflicts(cfg):
     for field in (
         "speculative_use_rejection_sampling",
         "speculative_use_block_verification",
@@ -54,7 +56,7 @@ def _disable_auto_enable(original_fn, **kwargs):
 def _resolve_without_rejection(original_fn, server_args):
     from sglang.srt.arg_groups.overrides import resolved_view, resolving_view
 
-    _reject_conflicts(server_args, check_cli=True)
+    _reject_conflicts(server_args)
     _reject_conflicts(resolving_view(server_args))
     result = original_fn(server_args)
     # declare_resolution writes a stash, not the raw dataclass. Inspect the
@@ -62,37 +64,24 @@ def _resolve_without_rejection(original_fn, server_args):
     _reject_conflicts(resolved_view(server_args))
     logger.info(
         "%s=1: resolved rejection sampling=False, block verification=False; "
-        "HIP EAGLE may now use greedy verification.",
+        "HIP EAGLE verifies sampled requests greedily.",
         _ENV,
     )
     return result
 
 
-def _check_source(module, expected_sha):
-    path = Path(module.__file__)
-    source = path.read_bytes()
-    if hashlib.sha256(source).hexdigest() != expected_sha:
-        raise RuntimeError(f"Unsupported frozen source: {path}")
-    return source
-
-
 def register_rejection_sampling_opt_out():
     from atom.utils import envs
 
-    try:
-        enabled = envs.ATOM_SGLANG_DISABLE_REJECTION_SAMPLING
-    except ValueError as exc:
-        raise SystemExit(str(exc)) from exc
-    if not enabled:
+    if not envs.ATOM_SGLANG_DISABLE_REJECTION_SAMPLING:
         return False
 
     # Plugin registration and apply_hooks catch Exception and merely log it.
     # An explicitly requested but incompatible opt-out must abort startup.
     try:
+        refuse_unsupported_sglang(f"{_ENV}=1")
         registry_module = importlib.import_module("sglang.srt.plugins.hook_registry")
-        _check_source(registry_module, _REGISTRY_SHA256)
         overrides = importlib.import_module("sglang.srt.arg_groups.overrides")
-        _check_source(overrides, _OVERRIDES_SHA256)
         for name in ("resolved_view", "resolving_view"):
             inspect.signature(getattr(overrides, name)).bind(object())
         registry = registry_module.HookRegistry
@@ -111,22 +100,17 @@ def register_rejection_sampling_opt_out():
             raise RuntimeError("Conflicting or partially installed rejection hooks")
 
         module = importlib.import_module(_MODULE)
-        source = _check_source(module, _SOURCE_SHA256)
-        # Bind live functions to the pinned source, not just their on-disk file.
-        compiled = compile(source, module.__file__, "exec", dont_inherit=True)
-        code_by_name = {
-            item.co_name: item for item in compiled.co_consts if inspect.iscode(item)
-        }
         for target, _ in desired:
-            name = target.rsplit(".", 1)[1]
-            function = getattr(module, name)
-            if (
-                not inspect.isfunction(function)
-                or function.__code__ != code_by_name[name]
-            ):
-                raise RuntimeError(
-                    f"Live function differs from pinned source: {target}"
-                )
+            if not inspect.isfunction(getattr(module, target.rsplit(".", 1)[1], None)):
+                raise RuntimeError(f"Missing hook target: {target}")
+        missing = missing_source_needles(
+            module._should_auto_enable_hip_rejection_sampling, _AUTO_NEEDLES
+        )
+        if missing is None or missing:
+            raise RuntimeError(
+                f"{_AUTO} no longer looks like the HIP auto-enable gate "
+                f"(missing {missing or 'its source'})"
+            )
         for target, hook in desired:
             registry.register(target, hook, around)
     except Exception as exc:

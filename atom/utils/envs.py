@@ -55,14 +55,6 @@ def _flag_env(name: str, default: str = "0") -> bool:
     return bool(raw) and raw not in ("0", "false", "no", "off")
 
 
-def _strict_flag_env(name: str, default: str = "0") -> bool:
-    """Require explicit 0/1 for flags that change sampling semantics."""
-    raw = os.getenv(name, default)
-    if raw not in ("0", "1"):
-        raise ValueError(f"{name} must be 0 or 1, got {raw!r}.")
-    return _flag_env(name, default)
-
-
 def _optional_flag_env(name: str) -> bool | None:
     """Unset or empty reads as None (the caller picks the default); a set value
     is read as by `_flag_env`."""
@@ -403,10 +395,10 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # ATOM remaps the SGLang world into internal TP x PCP groups.
     # 0 means unset.
     "ATOM_SGLANG_PCP_SIZE": lambda: int(os.getenv("ATOM_SGLANG_PCP_SIZE", "0") or "0"),
-    # Explicitly accept HIP greedy verification instead of rejection sampling.
-    # Strict 0/1: a typo must not silently change the sampling distribution.
-    # Restart required; the plugin also checks its supported SGLang contract.
-    "ATOM_SGLANG_DISABLE_REJECTION_SAMPLING": lambda: _strict_flag_env(
+    # SGLang plugin, HIP EAGLE: skip SGLang's automatic rejection sampling, so
+    # requests that ask for temperature/top-p are verified greedily. Restart
+    # required; installs only on the plugin's supported SGLang versions.
+    "ATOM_SGLANG_DISABLE_REJECTION_SAMPLING": lambda: _flag_env(
         "ATOM_SGLANG_DISABLE_REJECTION_SAMPLING"
     ),
     # Keep SGLang's tc_piecewise/Inductor compilation path for prefill, but
