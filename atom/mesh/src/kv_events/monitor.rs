@@ -882,7 +882,24 @@ mod tests {
         format!("tcp://{}", listener.local_addr().unwrap())
     }
 
-    /// Waits for the writers to apply the prompts routed, until `workers` match `hits`.
+    /// What the policies are told of `prompt` at `workers` where no lower tier counts:
+    /// each one's device tier, nothing copied in from a share group, and nothing in a
+    /// store, which is not the index's to tell.
+    fn told(
+        monitor: &KvEventMonitor,
+        prompt: &[u32],
+        workers: &[Arc<dyn Worker>],
+    ) -> Vec<Option<u32>> {
+        let device = |hit: TieredHit| {
+            assert_eq!((hit.shared, hit.stored), (0, Some(0)));
+            hit.device
+        };
+        let hits = monitor.tiered_hits(prompt, workers, &TierWeights::default());
+        hits.into_iter().map(|hit| hit.map(device)).collect()
+    }
+
+    /// Waits for the writers to apply the prompts routed, until the policies are told
+    /// that `workers` hold `hits`.
     async fn matched(
         monitor: &KvEventMonitor,
         prompt: &[u32],
@@ -890,12 +907,12 @@ mod tests {
         hits: &[Option<u32>],
     ) {
         for _ in 0..500 {
-            if monitor.match_workers(prompt, workers) == hits {
+            if told(monitor, prompt, workers) == hits {
                 return;
             }
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
-        assert_eq!(monitor.match_workers(prompt, workers), hits);
+        assert_eq!(told(monitor, prompt, workers), hits);
     }
 
     /// Rank 1 of a connected worker, its batches counted but not indexed.
