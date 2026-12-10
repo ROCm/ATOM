@@ -20,6 +20,7 @@ from types import SimpleNamespace
 from unittest import mock
 
 import msgpack
+import msgspec
 import torch
 from aiter_stub import atom_without_aiter
 
@@ -30,6 +31,9 @@ with atom_without_aiter() as load:
     fabric = load("atom.kv_transfer.disaggregation.moriio.fabric")
     moriio_common = load("atom.kv_transfer.disaggregation.moriio.moriio_common")
     moriio_connector = load("atom.kv_transfer.disaggregation.moriio.moriio_connector")
+    # Build the decoder while `moriio_common` is in `sys.modules` so msgspec
+    # resolves its postponed (`from __future__ import annotations`) types.
+    _META_DECODER = msgspec.msgpack.Decoder(moriio_common.MoRIIOAgentMetadata)
 
 MoRIIOAgentMetadata = moriio_common.MoRIIOAgentMetadata
 MoRIIOConnector = moriio_connector.MoRIIOConnector
@@ -100,11 +104,7 @@ class MetadataTest(unittest.TestCase):
 
 
 def msgspec_roundtrip(meta):
-    import msgspec
-
-    return msgspec.msgpack.Decoder(MoRIIOAgentMetadata).decode(
-        msgspec.msgpack.Encoder().encode(meta)
-    )
+    return _META_DECODER.decode(msgspec.msgpack.Encoder().encode(meta))
 
 
 class FabricPoolMemoryTest(unittest.TestCase):
