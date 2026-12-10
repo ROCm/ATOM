@@ -44,6 +44,10 @@ model construction in every serving mode:
   - **SGLang**: `atom/plugin/sglang/register.py::register_plugin` and
     `atom/plugin/sglang/prepare.py::prepare_model`;
   - **RTP-LLM**: `atom/plugin/prepare.py::prepare_model`.
+  - After weights load in vLLM and SGLang plugin mode, `apply_extension_model_installer`
+    runs any `mono_decode_installers[arch]` entry registered by an extension (no-op when
+    no extension is loaded); in vLLM, if an extension swaps DeepSeek-V4.1's `Attention`
+    class, the breakable-CUDA-graph eager break is re-applied on the swapped class.
 
 An extension is controlled from outside ATOM over HTTP, not through a route it adds to
 the server, and must be installed on every node that runs a rank.

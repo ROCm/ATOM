@@ -216,3 +216,32 @@ def test_plugin_mode_entrypoints_call_load_extensions(rel_path, func_name):
     )
     calls = [ast.unparse(n) for n in ast.walk(func) if isinstance(n, ast.Call)]
     assert "extensions.load_extensions()" in calls, (rel_path, func_name)
+
+
+def test_apply_v41_eager_break_installs_on_extension_swapped_attention(monkeypatch):
+    """When an extension swaps DeepSeek-V4.1's `Attention` class in vLLM plugin mode,
+    `apply_v41_eager_break(True, attention_cls=SwappedAttn)` marks and patches the
+    swapped class idempotently."""
+    from atom.plugin.vllm import v41_core_overrides as overrides
+
+    fake_breakable = types.ModuleType("vllm.compilation.breakable_cudagraph")
+    fake_breakable.eager_break_during_capture = lambda fn: (lambda *a, **k: fn(*a, **k))
+    fake_comp = types.ModuleType("vllm.compilation")
+    fake_comp.breakable_cudagraph = fake_breakable
+    fake_vllm = types.ModuleType("vllm")
+    fake_vllm.compilation = fake_comp
+    monkeypatch.setitem(sys.modules, "vllm", fake_vllm)
+    monkeypatch.setitem(sys.modules, "vllm.compilation", fake_comp)
+    monkeypatch.setitem(
+        sys.modules, "vllm.compilation.breakable_cudagraph", fake_breakable
+    )
+
+    class SwappedAttn:
+        def forward(self, *args, **kwargs):
+            return "orig"
+
+    assert overrides.apply_v41_eager_break(True, attention_cls=SwappedAttn) is True
+    assert getattr(SwappedAttn, overrides._EAGER_BREAK_MARKER, False) is True
+    assert SwappedAttn.forward is overrides._forward
+    assert overrides.apply_v41_eager_break(True, attention_cls=SwappedAttn) is False
+
