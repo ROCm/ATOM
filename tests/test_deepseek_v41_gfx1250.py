@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026 ATOM Project Contributors
 """The gfx1250 DeepSeek-V4.1 single-launch decode step on the CPU (no GPU):
 - which deployments and which steps it takes (needs aiter, skipped without it);
 - its kernel's per-step arithmetic (kernels/index_plan.py, moe_plan.py) and counter / LDS layout (layout.py), run on
@@ -17,10 +18,17 @@ from unittest import mock
 
 import pytest
 import torch
+from aiter_stub import importable
 from torch import nn
 
 from atom.models.deepseek_v41.mono import gfx1250
 from atom.models.deepseek_v41.mono.gfx1250 import config, dispatch
+from atom.models.deepseek_v41.mono.gfx1250 import device_query as gate_query
+from atom.models.deepseek_v41.mono.gfx1250.poll_watch import (
+    OutputGuard,
+    PollWatch,
+    StepTimeout,
+)
 from atom.models.deepseek_v41.mono.kernels.dims import Dims
 from atom.mono.runtime import deployment
 
@@ -28,6 +36,9 @@ try:  # the gfx950 mono dispatch (its draft runner) needs aiter
     from atom.models.deepseek_v41.mono import dispatch as mono_dispatch
 except ImportError:
     mono_dispatch = None
+
+# the device gate, before the fixture below stands it down for the deployment tests (they must not depend on the GPU they run on)
+real_device_refusal = config.device_refusal
 
 needs_aiter = pytest.mark.skipif(
     mono_dispatch is None, reason="atom.models.deepseek_v41.mono.dispatch needs aiter"
@@ -43,6 +54,7 @@ def atom_config(**overrides):
         "pipeline_parallel_size": 1,
         "decode_context_parallel_size": 1,
         "prefill_context_parallel_size": 1,
+        "is_multinode_tp": False,
         "enable_tbo": False,
         "enable_tbo_decode": False,
         "compilation_config": NS(level=0),
@@ -64,6 +76,8 @@ def cpu(monkeypatch):
     monkeypatch.setattr(deployment, "_uses_tr_hybrid", lambda c: False)
     monkeypatch.setattr(deployment, "pcp_group_size_of", lambda c: 1)
     monkeypatch.setenv("ATOM_MONO_CHECK", "0")
+    monkeypatch.delenv("HSA_CU_MASK", raising=False)
+    monkeypatch.setattr(config, "device_refusal", lambda *args, **kwargs: None)
 
 
 def test_the_supported_deployment_is_not_refused():
@@ -104,6 +118,144 @@ def test_other_deployments_are_refused(change, why):
 def test_the_arch_refusal_of_the_gfx950_kernels_does_not_apply():
     # the shared refusals reject every arch but gfx950; the single launch is gfx1250 code
     assert config.config_refusal(atom_config(), Dims) is None
+
+
+# --- the device gate: what the device and the built code objects say, not constants -------------------------------------
+
+
+def gate_props(cus=256, arch="gfx1250:sramecc+:xnack-", warp=32):
+    return NS(
+        gcnArchName=arch,
+        multi_processor_count=cus,
+        warp_size=warp,
+        pci_domain_id=4,
+        pci_bus_id=1,
+        pci_device_id=0,
+    )
+
+
+def fake_elf(isa="gfx1250", wave=32, symbol="step_kernel"):
+    """The metadata bytes a code object carries that the gate reads (msgpack str / fixint values after their keys)."""
+    target = f"amdgcn-amd-amdhsa--{isa}:sramecc+:xnack-".encode()
+    sym = f"{symbol}.kd".encode()
+    return (
+        b"\x7fELF"
+        + b"amdhsa.target"
+        + bytes([0xD9, len(target)])
+        + target
+        + b".wavefront_size"
+        + bytes([wave])
+        + b".symbol"
+        + bytes([0xD9, len(sym)])
+        + sym
+    )
+
+
+def resident(per_cu):
+    return lambda elf, symbol, threads, dyn_smem: per_cu
+
+
+def one(elf=None, grid=256, cluster=16):
+    return [(elf or fake_elf(), "step_kernel", grid, 256, 315920, cluster)]
+
+
+def test_a_code_object_names_its_isa_and_wave():
+    assert gate_query.code_object_target(fake_elf()) == ("gfx1250", 32)
+    assert gate_query.code_object_target(fake_elf("gfx1250-strict", 64)) == (
+        "gfx1250-strict",
+        64,
+    )
+    assert gate_query.code_object_target(b"\x7fELF") == (None, None)
+    assert gate_query.entry_symbol(fake_elf(symbol="k")) == "k"
+
+
+UNSAID = b"\x7fELF.symbol\xa1k"  # a code object whose metadata names no ISA / wave: judged by occupancy alone
+
+
+@pytest.mark.parametrize(
+    "props, elf, per_cu, why",
+    [
+        (gate_props(), None, 1, None),  # a whole GPU
+        (gate_props(cus=192), None, 1, ("192 of the step's 256 CTAs", "handoff")),
+        (
+            gate_props(cus=255),
+            None,
+            1,
+            ("240 of the step's 256",),
+        ),  # 15 whole clusters of 16
+        (gate_props(cus=128), None, 2, None),  # more CTAs a CU make up for fewer CUs
+        (gate_props(cus=128), None, 1, ()),
+        (gate_props(), None, 0, ("0 of the step's 256",)),
+        (
+            gate_props(arch="gfx1250-strict"),
+            None,
+            1,
+            ("built for gfx1250", "gfx1250-strict"),
+        ),  # an A0
+        (gate_props(cus=192, arch="gfx1250-strict"), None, 1, ("gfx1250-strict",)),
+        (
+            gate_props(arch="gfx950:sramecc+:xnack-"),
+            None,
+            1,
+            ("built for gfx1250", "gfx950"),
+        ),
+        (
+            gate_props(arch="gfx1250:sramecc-:xnack+"),
+            None,
+            1,
+            None,
+        ),  # a features suffix is not another ISA
+        (gate_props(warp=64), None, 1, ()),
+        (gate_props(), fake_elf(wave=64), 1, ()),
+        (gate_props(), UNSAID, 1, None),
+        (gate_props(cus=192), UNSAID, 1, ()),
+    ],
+)
+def test_admission(props, elf, per_cu, why):
+    got = config.admission_refusal(one(elf), props, resident(per_cu))
+    if why is None:
+        assert got is None
+    else:
+        assert got is not None and all(w in got for w in why)
+
+
+def test_every_kernel_is_asked_and_a_load_failure_refuses():
+    seen = []
+
+    def per_cu(elf, symbol, threads, dyn_smem):
+        seen.append((symbol, threads, dyn_smem))
+        return 1
+
+    both = one() + [(fake_elf(), "draft_kernel", 256, 256, 1000, 16)]
+    assert config.admission_refusal(both, gate_props(), per_cu) is None
+    assert seen == [("step_kernel", 256, 315920), ("draft_kernel", 256, 1000)]
+
+    def fail(*args):
+        raise RuntimeError("hipModuleLoadData: error 209")
+
+    why = config.admission_refusal(one(), gate_props(), fail)
+    assert why is not None and "cannot load step_kernel" in why and "209" in why
+
+
+@pytest.mark.parametrize(
+    "gpu, mask, refused",
+    [(True, "0:0-191", True), (True, "  ", False), (False, "0:0-191", False)],
+)
+def test_a_cu_mask_in_the_environment_refuses(monkeypatch, gpu, mask, refused):
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: gpu)
+    monkeypatch.setenv("HSA_CU_MASK", mask)
+    why = real_device_refusal()
+    assert (
+        (why is not None and f"HSA_CU_MASK={mask}" in why) if refused else why is None
+    )
+
+
+def test_config_refusal_ends_with_the_device(monkeypatch):
+    why = "device holds 192 of the step's 256 CTAs"
+    monkeypatch.setattr(config, "device_refusal", lambda: why)
+    assert config.config_refusal(atom_config(), Dims) == why
+    # the deployment's own refusals come first
+    assert "TP 8" in config.config_refusal(atom_config(tensor_parallel_size=8), Dims)
 
 
 class _Lazy:
@@ -172,6 +324,15 @@ def test_a_refused_deployment_keeps_the_model(monkeypatch):
     assert out is inner
 
 
+def test_lossless_sampling_keeps_the_model(monkeypatch):
+    """The single launch drafts and verifies inside the kernel and publishes
+    no q, so an armed lossless drafter keeps the production model."""
+    monkeypatch.setattr(dispatch, "refusal", lambda cfg: None)
+    inner = nn.Linear(1, 1)
+    drafter = NS(lossless=object())
+    assert dispatch.install_single_step(inner, atom_config(), drafter) is inner
+
+
 @needs_aiter
 def test_mono_dispatch_routes_to_the_single_launch_when_enabled(monkeypatch):
     monkeypatch.setattr(gfx1250, "enabled", lambda: True)
@@ -183,7 +344,9 @@ def test_mono_dispatch_routes_to_the_single_launch_when_enabled(monkeypatch):
 
     monkeypatch.setattr(dispatch, "install_single_step", install)
     cfg = atom_config()
-    assert mono_dispatch.install_mono_decode("m", cfg, "d") == "single"
+    assert mono_dispatch.install_mono_decode("m", cfg, "d", metadata_builder=None) == (
+        "single"
+    )
     assert seen["args"] == ("m", cfg, "d")
 
 
@@ -411,7 +574,7 @@ class Z(int):
 def load(name):
     """kernels/<name>.py with its FlyDSL names (``fx``, ``I32``) bound to the integer stand-in."""
     stub = {}  # without FlyDSL (CI): a stand-in, only while the file loads
-    if importlib.util.find_spec("flydsl") is None:
+    if not importable("flydsl"):
         fl = types.ModuleType("flydsl")
         fl.expr = types.ModuleType("flydsl.expr")
         fl.expr.Int32 = Z
@@ -602,15 +765,14 @@ def test_lds_regions():
 
 
 def test_the_step_kernel_traces_on_several_threads_at_once(monkeypatch):
-    """Four ranks' target kernels traced at once on four threads, compile-only (``ARCH``: no GPU): every trace counts
+    """Four ranks' target kernels traced at once on four threads, compile-only for gfx1250 (``ARCH`` and FlyDSL's own
+    ``FLYDSL_GPU_ARCH``, which it reads in place of the device: the host's GPU is not a gfx1250): every trace counts
     its poll timeouts through its own kernel's counter, and no IR value of one trace reaches another (a module-level
     counter pointer failed this: 'operand from a different MLIRContext', or an LLVM abort).
     """
     pytest.importorskip("flydsl")
     monkeypatch.setenv("ARCH", "gfx1250")
-    monkeypatch.setenv(
-        "FLYDSL_RUNTIME_ENABLE_CACHE", "0"
-    )  # a cached build is not traced
+    monkeypatch.setenv("FLYDSL_GPU_ARCH", "gfx1250")
     from atom.models.deepseek_v41.mono.gfx1250.kernels import device as hx
     from atom.models.deepseek_v41.mono.gfx1250.kernels import step
     from atom.mono.runtime.compile import compile_only
@@ -628,18 +790,133 @@ def test_the_step_kernel_traces_on_several_threads_at_once(monkeypatch):
     def build(rank):
         try:
             launcher = step.build(6, rank, part="target", trd=5)[0]
-            with compile_only():
-                launcher(0, 0, 0, 0, 0, 0, 1.0, 0, 0)
+            launcher(0, 0, 0, 0, 0, 0, 1.0, 0, 0)
         except Exception as error:  # noqa: BLE001 - reported below, per rank
             errors[rank] = error
 
     threads = [threading.Thread(target=build, args=(rank,)) for rank in range(4)]
-    for thread in threads:
-        thread.start()
-    for thread in threads:
-        thread.join()
+    # one scope for every thread: scoped_env is for one thread at a time
+    with compile_only():
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join()
     assert not errors, errors
     assert len(seen) == 4 and all(v == {True} for v in seen.values()), seen
     assert (
         hx._counter() is None
     )  # cleared at the end of this thread's traces (none ran here)
+
+
+class _Event:
+    def __init__(self, done=True):
+        self.done, self.recorded = done, 0
+
+    def query(self):
+        return self.done
+
+    def record(self):
+        self.recorded += 1
+
+
+def test_a_poll_timeout_raises_instead_of_going_on():
+    buf, event = torch.zeros(2, dtype=torch.int32), _Event()
+    watch = PollWatch(3, buf, event)
+    clean, timed_out = torch.tensor([0, 0], dtype=torch.int32), torch.tensor(
+        [2, 5], dtype=torch.int32
+    )
+    watch.check(clean)  # the first launch: a copy is started
+    assert watch.pending and event.recorded == 1
+    watch.check(clean)  # its copy is clean: another is started, nothing raised
+    assert event.recorded == 2
+    watch.check(timed_out)  # the clean copy is read, the next copy is the timed-out one
+    with pytest.raises(StepTimeout, match="2 poll timeouts.*rank 3.*site 5"):
+        watch.check(timed_out)
+    assert watch.seen == 2
+    # the same count is not a new timeout
+    watch.check(timed_out)
+    watch.check(timed_out)
+
+
+def test_a_copy_not_yet_done_is_left_for_the_next_launch():
+    buf, event = torch.zeros(2, dtype=torch.int32), _Event(done=False)
+    watch = PollWatch(0, buf, event)
+    watch.check(torch.zeros(2, dtype=torch.int32))
+    watch.check(
+        torch.zeros(2, dtype=torch.int32)
+    )  # still pending: not read, not re-copied
+    assert event.recorded == 1
+    buf.copy_(torch.tensor([9, 1], dtype=torch.int32))  # the copy lands
+    event.done = True
+    with pytest.raises(StepTimeout):
+        watch.check(torch.zeros(2, dtype=torch.int32))
+
+
+class _SlotEvent(_Event):
+    """An event whose copy lands (``bufs``'s slot gets ``counter``) when it is waited for."""
+
+    def __init__(self):
+        super().__init__(done=False)
+        self.waits = 0
+
+    def synchronize(self):
+        self.waits += 1
+
+
+def _guard(n_slots=4, rank=2):
+    slots = [(torch.zeros(2, dtype=torch.int32), _SlotEvent()) for _ in range(n_slots)]
+    return OutputGuard(rank, slots)
+
+
+CLEAN = torch.tensor([0, 0], dtype=torch.int32)
+TIMED_OUT = torch.tensor([3, 7], dtype=torch.int32)
+
+
+@pytest.mark.parametrize("next_served", [False, True])
+def test_a_deferred_step_that_timed_out_raises_at_the_hand_out_of_its_ids(next_served):
+    guard = _guard()
+    guard.handed_out(deferred=True)  # forward 0: nothing handed out yet
+    guard.start(TIMED_OUT)  # forward 1: a served step that timed out a poll
+    guard.handed_out(deferred=True)  # forward 1 hands out forward 0's ids
+    if (
+        next_served
+    ):  # a clean forward 2 must neither mask nor wait early for forward 1's reading
+        guard.start(CLEAN)
+    with pytest.raises(StepTimeout, match="3 poll timeouts.*rank 2.*site 7"):
+        guard.handed_out(deferred=True)  # forward 1's ids
+
+
+def test_a_clean_run_never_raises_and_a_served_step_is_not_waited_for_early():
+    guard = _guard()
+    events = [ev for _, ev in guard.free]
+    for _ in range(6):
+        guard.start(CLEAN)
+        guard.handed_out(deferred=True)
+    # a step's own reading is only waited for at the hand-out after its own: the newest one is still pending
+    assert len(guard.pending) == 1
+    assert sum(e.waits for e in events) == 5
+
+
+def test_without_deferral_the_step_that_just_ran_is_settled_at_its_hand_out():
+    guard = _guard()
+    guard.start(TIMED_OUT)
+    with pytest.raises(StepTimeout):
+        guard.handed_out(deferred=False)
+
+
+def test_a_full_ring_settles_its_oldest_reading():
+    guard = _guard(n_slots=2)
+    guard.start(CLEAN)
+    guard.start(CLEAN)
+    guard.start(CLEAN)  # no free slot: the oldest is waited for first
+    assert len(guard.pending) == 2
+
+
+def test_the_single_step_model_settles_through_its_runner():
+    model = dispatch.SingleStepModel.__new__(dispatch.SingleStepModel)
+    calls = []
+    model._single = NS(runner=NS(settle_outputs=calls.append))
+    model.settle_outputs(True)
+    model._single = NS(runner=None)  # no runner yet: nothing to settle
+    model.settle_outputs(False)
+    assert calls == [True]

@@ -10,6 +10,8 @@ collective while the rest went elsewhere, deadlocking the group with no error.
 So advertising it is worse than not knowing about it.
 """
 
+from types import SimpleNamespace
+
 import pytest
 import torch
 from torch import nn
@@ -45,8 +47,24 @@ def _model(fp8):
     layer.weight = nn.Parameter(torch.zeros(2, 2, dtype=dtype), requires_grad=False)
     if fp8:
         layer.weight_scale = nn.Parameter(torch.ones(1), requires_grad=False)
+        layer.quant_type = SimpleNamespace(name="per_Token")
     model = nn.Module()
     model.layer = layer
+    return model
+
+
+def _fp8_experts_model():
+    """An MoE whose FP8 experts a sync requantizes, and nothing else in FP8:
+    FusedMoE keeps ``w13_weight_scale`` / ``w2_weight_scale``, no ``weight_scale``."""
+    experts = nn.Module()
+    for name in ("w13_weight", "w2_weight"):
+        fp8 = torch.zeros(2, 4, 4, dtype=torch.float8_e4m3fn)
+        setattr(experts, name, nn.Parameter(fp8, requires_grad=False))
+        scale = nn.Parameter(torch.ones(2, 4, 1), requires_grad=False)
+        setattr(experts, f"{name}_scale", scale)
+    experts.requantizes_synced_experts = lambda: True
+    model = nn.Module()
+    model.experts = experts
     return model
 
 
@@ -55,6 +73,7 @@ class _Runner(CapabilityProviderMixin):
 
     # Inherited by every RLHFModelRunner, quantised or not.
     _is_fp8_param = staticmethod(WeightUpdaterMixin._is_fp8_param)
+    _requantized_on_sync = WeightUpdaterMixin._requantized_on_sync
 
     def __init__(self, rank=0, methods=(), fp8=False, vocab=0):
         self.rank = rank
@@ -63,6 +82,13 @@ class _Runner(CapabilityProviderMixin):
         self._true_vocab_size = vocab
         for name in methods:
             setattr(self, name, lambda *a, **k: None)
+
+    # Every RLHFModelRunner has both; these take any sync.
+    def _reload_refusal(self):
+        return None
+
+    def _rdma_receive_refusal(self):
+        return None
 
 
 def _worker(rank, methods=(), features=(), version=None):
@@ -142,9 +168,28 @@ def test_fp8_is_claimed_by_the_weights_not_by_the_helper():
     assert "fp8_weight_update" not in bf16.get_worker_capabilities()["features"]
 
 
-def test_rdma_is_absent_until_the_receiver_exists():
-    """A7 has not landed, so no runner should claim it yet."""
-    assert "rdma_weight_receive" not in _Runner().get_worker_capabilities()["features"]
+def test_fp8_experts_a_sync_requantizes_claim_fp8_weight_update():
+    """A rollout whose only FP8 weights are the experts a sync requantizes
+    (ptpc_fp8 with the experts alone quantized) does FP8 weight updates;
+    asking ``_is_fp8_param`` alone missed it, FusedMoE having no
+    ``weight_scale``."""
+    runner = _Runner()
+    runner.model = _fp8_experts_model()
+    assert "fp8_weight_update" in runner.get_worker_capabilities()["features"]
+
+    runner.model.experts.requantizes_synced_experts = lambda: False
+    assert "fp8_weight_update" not in runner.get_worker_capabilities()["features"]
+
+
+def test_rdma_is_claimed_where_the_receiver_takes_a_stream():
+    """The receiver decides, and says why where it does not take one."""
+    runner = _Runner()
+    assert "rdma_weight_receive" in runner.get_worker_capabilities()["features"]
+
+    runner._rdma_receive_refusal = lambda: "pipeline_parallel_size=2"
+    report = runner.get_worker_capabilities()
+    assert "rdma_weight_receive" not in report["features"]
+    assert report["unavailable"]["rdma_weight_receive"] == "pipeline_parallel_size=2"
 
 
 def test_the_report_is_plain_data():

@@ -12,11 +12,11 @@ both are cited rather than replaced.
   **Read this file to review a PR yourself.**
 - **`rule-catalog.md`** — the team rule catalog. `rules.md` shares its A-G taxonomy and
   rule ids by descent, with two deliberate divergences recorded at the top of `rules.md`:
-  22 rules this skill carries that the catalog does not, and the `P1`-`P5` performance
+  23 rules this skill carries that the catalog does not, and the `P1`-`P5` performance
   family, removed here on evidence and re-addable only one at a time with an ATOM citation.
 - **`../scripts/affected_tests.py`** — which tests a diff reaches. Used by validation
   triage to find a target when the PR ships no test of its own.
 
 This lives here rather than in `SKILL.md` because `SKILL.md` is injected into every review
-prompt and is held to a 500-line budget; provenance a reviewer reads once does not need to
+prompt and is held to a 505-line budget; provenance a reviewer reads once does not need to
 cost attention on every run.

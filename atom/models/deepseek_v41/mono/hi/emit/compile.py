@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026 ATOM Project Contributors
 # Resource reading adapted from ATOM atom/mono/runtime/compile.py (MIT,
 # Copyright (C) 2026 Advanced Micro Devices, Inc.).
 """Compile a launcher without launching, trace its hand-offs, read its resources.
@@ -15,11 +16,12 @@ program for another target than the visible GPU's compiles too (no launch, no
 admission query: a GPU cannot load another arch's code object).
 
 A build traces its kernel and holds the trace to the hand-off contract and the memory model (``check``,
-``check_memory``), FlyDSL's disk cache off so that every build traces. Inside ``serving()`` (the engine's builds at
-load) the disk cache is on instead and those checks are left to the CPU checks of the served programs (every one of
-them traced and checked there): a build FlyDSL has cached loads without tracing or compiling, and the ranks of a node
-share one compile of a program (FlyDSL's compile lock). The resource gate and the code's hazard scan read the built
-code object either way.
+``check_memory``). FlyDSL traces a build before it looks it up in its disk cache (its key is the traced module), so a
+cached build is traced too, only not compiled again, and the ranks of a node share one compile of a program
+(FlyDSL's compile lock). Inside ``serving()`` (the engine's builds at load) those checks are left to the CPU checks of
+the served programs (every one of them traced and checked there): the traces record nothing and capture no source
+locations (unless ``FLYDSL_DEBUG_ENABLE_DEBUG_INFO`` puts them in the binary: ``srcloc.unlocated``). The resource
+gate and the code's hazard scan read the built code object either way.
 """
 
 import functools
@@ -27,14 +29,16 @@ import hashlib
 import os
 import re
 import subprocess
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from contextvars import ContextVar
 
 from atom.mono.runtime import srcloc
+from atom.mono.runtime.code_objects import code_objects
+from atom.process_env import scoped_env
 
 from ..plan.check import check, check_memory
 from ..plan.program import Program
-from ..plan.trace import recording
+from ..plan.trace import Record, recording
 
 _RESOURCE_KEYS = {
     "vgpr": b".vgpr_count",
@@ -46,15 +50,14 @@ _RESOURCE_KEYS = {
     "sgpr_spill": b".sgpr_spill_count",
 }
 _OPTIONAL = ("vgpr_spill", "sgpr_spill", "agpr")
-_BIN = re.compile(r'bin\s*=\s*"')
 
 
 class ResourceError(Exception):
     """A build that cannot run as a resident grid."""
 
 
-# environment names a build does not depend on: where data and caches live, GPU exclusion, labels, and the cache
-# switch ``compile_traced`` sets itself
+# environment names a build does not depend on: where data and caches live, GPU exclusion, labels, and whether
+# FlyDSL's disk cache is on (it decides where a build comes from, not what it is)
 _ENV_IGNORED = re.compile(r"CHECKPOINT|CKPT|FIXTURES|CAPTURES|GSM8K|GPU_EXCLUDE|COMMIT|SERVE_|CACHE_DIR|LINEAR_FITS"
                           r"|RUNTIME_ENABLE_CACHE")  # fmt: skip
 
@@ -123,20 +126,6 @@ def _keyed_env(name: str) -> bool:
     )
 
 
-@contextmanager
-def _env(**values):
-    before = {k: os.environ.get(k) for k in values}
-    os.environ.update({k: str(v) for k, v in values.items()})
-    try:
-        yield
-    finally:
-        for k, v in before.items():
-            if v is None:
-                os.environ.pop(k, None)
-            else:
-                os.environ[k] = v
-
-
 _SERVING = ContextVar("dsv41hi_serving", default=False)
 
 
@@ -151,29 +140,25 @@ def serving():
         _SERVING.reset(token)
 
 
-def compile_traced(launcher, program: Program):
+def compile_traced(launcher, program: Program) -> Record | None:
     """Compile ``launcher`` (no launch) and hold its recorded hand-offs to the program's regions and its memory
-    operations to the memory model (``plan.check.check_memory``; raises ContractError): the body traced, FlyDSL's
-    disk cache off. Inside ``serving()``: the disk cache on (a cached build loads untraced), no checks.
+    operations to the memory model (``plan.check.check_memory``; raises ContractError). Inside ``serving()``: nothing
+    recorded, no source locations (unless ``FLYDSL_DEBUG_ENABLE_DEBUG_INFO`` is set) and no checks (the CPU checks'
+    part), None.
     """
     arch = program.target.mcpu
     serve = _SERVING.get()
-    cache = os.environ.get("FLYDSL_RUNTIME_ENABLE_CACHE", "1") if serve else "0"
     with (
-        recording() as rec,
-        _env(
-            COMPILE_ONLY=1,
-            FLYDSL_RUNTIME_ENABLE_CACHE=cache,
-            ARCH=arch,
-            FLYDSL_GPU_ARCH=arch,
-        ),
-        srcloc.scoped(),  # (the source locations at a fraction of FlyDSL's cost)
+        nullcontext() if serve else recording() as rec,
+        scoped_env(COMPILE_ONLY="1", ARCH=arch, FLYDSL_GPU_ARCH=arch),
+        # (the source locations one frame deep; serving: none, unless debug info is on)
+        srcloc.unlocated() if serve else srcloc.scoped(),
     ):
         launcher(0, 0, 0, 0, 0)
     if serve:
-        return rec
+        return None
     if not rec.stages:
-        raise RuntimeError("nothing traced (a cached build?)")
+        raise RuntimeError("nothing traced")
     return check_record(rec, program)
 
 
@@ -188,21 +173,21 @@ def check_record(rec, program: Program):
 
 
 def resources(launcher, arch: str | None = None) -> list[dict]:
-    """Per compiled binary held by ``launcher``: name-less resource counts, the executable bytes
-    (``code_bytes``) and the CTAs per CU HIP admits (``max_blocks_per_cu``; None without a GPU of
-    ``arch``, the binary's)."""
+    """Per code object of every compiled binary held by ``launcher``: name-less resource counts,
+    the executable bytes (``code_bytes``) and the CTAs per CU HIP admits (``max_blocks_per_cu``;
+    None without a GPU of ``arch``, the binary's)."""
     out = []
     for artifact in launcher._mem_cache.values():
-        elf = _code_object(artifact._ir_text)
-        r = {
-            k: _note_uint(elf, key, optional=k in _OPTIONAL)
-            for k, key in _RESOURCE_KEYS.items()
-        }
-        r["max_blocks_per_cu"] = _admission(artifact, arch)
-        r["code_bytes"] = code_bytes(elf)
-        if r["scratch"]:  # (``gate``: a private segment the code never reaches)
-            r["scratch_ops"] = scratch_ops(elf, arch)
-        out.append(r)
+        for elf in code_objects(artifact._ir_text):
+            r = {
+                k: _note_uint(elf, key, optional=k in _OPTIONAL)
+                for k, key in _RESOURCE_KEYS.items()
+            }
+            r["max_blocks_per_cu"] = _admission(artifact, arch)
+            r["code_bytes"] = code_bytes(elf)
+            if r["scratch"]:  # (``gate``: a private segment the code never reaches)
+                r["scratch_ops"] = scratch_ops(elf, arch)
+            out.append(r)
     if not out:
         raise RuntimeError("no compiled binary to read")
     return out
@@ -315,7 +300,7 @@ def gate(
     ``occupancy.py``); the toy and layer runs on the device are the rest of the evidence.
     """
     problems = []
-    # a private segment the code never reaches passes: FlyDSL 0.4.0 reserves 36 B in V4.1's 1M-context KV-source
+    # a private segment the code never reaches passes: FlyDSL reserves 36 B in V4.1's 1M-context KV-source
     # layers (an SGPR-spill save slot) with no instruction that can touch it (``scratch_ops`` 0; None or missing:
     # unknown, refused as before)
     if res["scratch"] and res.get("scratch_ops") != 0:
@@ -332,26 +317,6 @@ def gate(
         problems.append(f"HIP admits {blocks} x {cus} CUs < the grid of {grid} CTAs")
     if problems:
         raise ResourceError("; ".join(problems))
-
-
-def _code_object(module_text: str) -> bytes:
-    """The gpu.binary's ELF from the module text (``bin = "..."``, MLIR-escaped)."""
-    m = _BIN.search(module_text)
-    if m is None:
-        raise RuntimeError("no gpu.binary in the compiled module")
-    out, i = bytearray(), m.end()
-    while module_text[i] != '"':
-        ch = module_text[i]
-        if ch != "\\":
-            out.append(ord(ch))
-            i += 1
-        elif module_text[i + 1] in '\\"':
-            out.append(ord(module_text[i + 1]))
-            i += 2
-        else:
-            out.append(int(module_text[i + 1 : i + 3], 16))
-            i += 3
-    return bytes(out)
 
 
 def _note_uint(elf: bytes, key: bytes, optional: bool = False):

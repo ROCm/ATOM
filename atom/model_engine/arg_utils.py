@@ -4,11 +4,13 @@
 import argparse
 import json
 import logging
+import os
 from dataclasses import dataclass, fields
 
 from atom import LLMEngine
 from atom.config import (
     CompilationConfig,
+    Config,
     CUDAGraphMode,
     DCPConfig,
     DSparkConfig,
@@ -19,6 +21,7 @@ from atom.config import (
 from atom.kv_transfer.disaggregation.factory import KVConnectorFactory
 from atom.model_engine.engine_core_mgr import DP_LB_DEFAULT, DP_LB_STRATEGIES
 from atom.model_engine.prefill_delayer import PREFILL_ADMIT_POLICIES
+from atom.model_ops.indexer.layout import MFMA, NATURAL, PRESHUFFLE
 from atom.utils import envs
 
 logger = logging.getLogger("atom")
@@ -42,6 +45,22 @@ _KV_OFFLOAD_MODES = {
 }
 
 
+def _expand_env_strings(value):
+    """Expand ``$VAR`` / ``${VAR}`` inside the string values of parsed JSON.
+
+    Expansion runs after parsing, so a variable's value is taken verbatim: quotes or
+    backslashes in it can neither break the JSON nor turn into escapes. Keys and
+    non-string values are left alone; unset variables stay literal.
+    """
+    if isinstance(value, str):
+        return os.path.expandvars(value)
+    if isinstance(value, dict):
+        return {k: _expand_env_strings(v) for k, v in value.items()}
+    if isinstance(value, list):
+        return [_expand_env_strings(v) for v in value]
+    return value
+
+
 def kv_offload_connector_config(mode: str, extra_config: str) -> dict | None:
     """The offload connector ATOM_KV_OFFLOAD selects, or None when it is off.
 
@@ -49,6 +68,12 @@ def kv_offload_connector_config(mode: str, extra_config: str) -> dict | None:
     ``lmcache server`` one, and ``mooncake_store`` a Mooncake Store reached
     without LMCache. ATOM_KV_OFFLOAD_EXTRA_CONFIG, a JSON object, becomes the
     connector's ``kv_connector_extra_config``, which every backend reads.
+
+    ``$VAR`` / ``${VAR}`` references in its string values are expanded from
+    the environment after parsing (taken verbatim, so quotes or backslashes in a
+    value cannot break the JSON), so a multi-node launcher can point every worker at one
+    shared Mooncake master, e.g. ``"mooncake_store.master":
+    "${HEAD_NODE_IP}:26051"``. Unset variables are left as written.
     """
     mode = mode.strip().lower()
     if mode in ("", "0", "off", "none"):
@@ -63,7 +88,7 @@ def kv_offload_connector_config(mode: str, extra_config: str) -> dict | None:
         )
     offload = {"kv_connector": _KV_OFFLOAD_MODES[mode], "kv_role": "offload"}
     if extra_config.strip():
-        extra = json.loads(extra_config)
+        extra = _expand_env_strings(json.loads(extra_config))
         if not isinstance(extra, dict):
             raise TypeError("ATOM_KV_OFFLOAD_EXTRA_CONFIG must be a JSON object")
         offload["kv_connector_extra_config"] = extra
@@ -120,6 +145,8 @@ class EngineArgs:
     model: str = "Qwen/Qwen3-0.6B"
     trust_remote_code: bool = False
     tensor_parallel_size: int = 1
+    tensor_parallel_size_local: int | None = None
+    tensor_parallel_rank: int = 0
     decode_context_parallel_size: int = 1
     pipeline_parallel_size: int = 1
     prefill_context_parallel_size: int = 1
@@ -132,9 +159,11 @@ class EngineArgs:
     data_parallel_base_port: int | None = None
     enforce_eager: bool = False
     enable_prefix_caching: bool = True
+    enable_mixed_prefill_decode: bool = False
     port: int = 8006
     kv_cache_dtype: str = "bf16"
     index_cache_dtype: str | None = None
+    index_cache_layout: str | None = None
     block_size: int = 16
     max_model_len: int | None = None
     max_num_batched_tokens: int = 16384
@@ -169,6 +198,7 @@ class EngineArgs:
     torch_profiler_dir: str | None = None
     enable_dp_attention: bool = False
     dp_load_balance: str = DP_LB_DEFAULT
+    dp_share_cache_lockstep: bool = False
     enable_tbo: str | None = None
     all2all_backend: str | None = None
     moe_backend: str = "standard"
@@ -178,8 +208,10 @@ class EngineArgs:
     draft_model: str | None = None
     spec_decode_acceptance_rate: float | None = None
     spec_decode_acceptance_length: float | None = None
+    spec_decode_kv_cache_dtype: str | None = None
     mark_trace: bool = False
     enable_rapidserve: bool = False
+    encoder_only: bool = False
     disagg_prefill_max_num_seqs: int | None = None
     disagg_constrained: bool = False
     online_quant_config: dict | None = None
@@ -215,6 +247,28 @@ class EngineArgs:
             type=int,
             default=1,
             help="Tensor parallel size.",
+        )
+        parser.add_argument(
+            "--tensor-parallel-size-local",
+            type=int,
+            default=None,
+            help=(
+                "Number of tensor-parallel ranks to run on THIS node. Defaults "
+                "to --tensor-parallel-size (single-node). Set it lower to "
+                "spread one TP group over several nodes; every node then needs "
+                "--data-parallel-master-ip of the node that runs TP rank 0 and "
+                "the same --data-parallel-base-port."
+            ),
+        )
+        parser.add_argument(
+            "--tensor-parallel-rank",
+            type=int,
+            default=0,
+            help=(
+                "First tensor-parallel rank owned by this node. Node 0 uses 0 "
+                "and serves the API; the second node of a 2x4 run uses 4 and "
+                "runs only its model-runner workers."
+            ),
         )
         parser.add_argument(
             "--pipeline-parallel-size",
@@ -313,6 +367,13 @@ class EngineArgs:
             "Use --no-enable_prefix_caching to disable.",
         )
         parser.add_argument(
+            "--enable-mixed-prefill-decode",
+            action="store_true",
+            help="Pack prefill chunks and decode seqs into the same forward "
+            "pass (DeepSeek-V4 only; refused at launch elsewhere). Profiles "
+            "mixed workspace before sizing the KV cache. Off by default.",
+        )
+        parser.add_argument(
             "--port",
             type=int,
             default=8006,
@@ -320,23 +381,33 @@ class EngineArgs:
         )
         parser.add_argument(
             "--kv_cache_dtype",
-            choices=["bf16", "fp8", "fp4"],
+            choices=["bf16", "fp8", "fp4", "nvfp4"],
             type=str,
             default="bf16",
             help="KV cache type. Default is 'bf16'. 'fp4' is MiniMax-M3.1's MXFP4 K/V "
-            "or DeepSeek-V4.1's own FP4 KV; other models refuse it. M3's conditions "
-            "are in the configuration guide.",
+            "or DeepSeek-V4.1's own FP4 KV; 'nvfp4' is MiniMax-M3.1's NVFP4 K/V "
+            "(needs --index-cache-dtype nvfp4) or DeepSeek-V3/R1's NVFP4 MLA "
+            "pages; other models refuse them. The conditions are in the "
+            "configuration guide.",
         )
         parser.add_argument(
             "--index-cache-dtype",
             "--index_cache_dtype",
-            choices=["bf16", "fp8", "fp4"],
+            choices=["bf16", "fp8", "fp4", "nvfp4"],
             type=str,
             default=None,
             help="Index cache type. Native single-node DeepSeek-V4 defaults to "
             "'fp4' except on gfx942, which defaults to 'fp8'; other models "
             "default to --kv_cache_dtype. 'fp4' is MiniMax-M3's MXFP4 index "
-            "cache or another model's own FP4 layout; see the configuration guide.",
+            "cache or another model's own FP4 layout; 'nvfp4' is MiniMax-M3's NVFP4 index "
+            "cache (e2m1 + e4m3 per 16); see the configuration guide.",
+        )
+        parser.add_argument(
+            "--index-cache-layout",
+            choices=[PRESHUFFLE, MFMA, NATURAL],
+            default=None,
+            help="FP4 index cache layout. DSA defaults to preshuffle; use mfma "
+            "for OPUS. V4/V4.1 must match the configured scorer backend.",
         )
         parser.add_argument(
             "--block-size", type=int, default=16, help="KV cache block size."
@@ -414,12 +485,36 @@ class EngineArgs:
             "prompt-token load. 'least_tokens': route to the rank with "
             "the lowest combined in-flight token load (prompt tokens + "
             "per-request token-equivalent, tunable via ATOM_DP_LB_REQ_EQUIV). "
+            "'share_cache': with an offload tier every rank shares "
+            "(mooncake_store, lmcache_mp) or a pool the ranks share "
+            "(umbp_pool), route by what the request will compute on each rank "
+            "(prompt minus the prefix any rank already put in the tier): the "
+            "least reported prefill backlog plus that work plus "
+            "ATOM_DP_LB_REQ_EQUIV per in-flight request "
+            "(--dp-share-cache-lockstep switches a Mooncake Store deployment "
+            "to the lockstep rule). Needs "
+            "--enable_prefix_caching and "
+            "ATOM_FRONTEND_PREFIX_HASH=1, excludes ATOM_DP_SESSION_AFFINITY. "
             "'prefix_spread': keep a request on the rank holding its prompt's "
             "prefix unless that rank has a prefill backlog and another is "
             "about to idle (ATOM_DP_PREFIX_IDLE_TOKENS); the moved request "
             "loads its prefix from the offload tier. Needs prefix caching; "
             "excludes ATOM_DP_SESSION_AFFINITY. "
             "Has no effect when data_parallel_size == 1.",
+        )
+        parser.add_argument(
+            "--dp-share-cache-lockstep",
+            action="store_true",
+            help="With --dp-load-balance share_cache, when the ranks load from "
+            "a Mooncake Store (kv_role offload or kv_both, alone or inside "
+            "multi) on an aggregated (non-P/D) engine, pick the rank where the "
+            "request adds the least lockstep step time instead of the backlog "
+            "rule: the rise of the busiest rank's reported prefill backlog by "
+            "its work, the rise of the widest rank's in-flight requests, and "
+            "its own wait (tier load and the prefill queued on that rank). Its "
+            "costs were fitted on DeepSeek-V4.1-Flash DEP8 with a Mooncake "
+            "Store; other models and tiers are unvalidated, and other tiers "
+            "and P/D engines keep the backlog rule. Off by default.",
         )
         parser.add_argument(
             "--enable-tbo",
@@ -449,7 +544,7 @@ class EngineArgs:
             choices=["standard", "mega"],
             help="MoE implementation. 'standard' uses the existing "
             "prepare/GEMM/finalize path; 'mega' uses fused FlyDSL MegaMoE, "
-            "or AITER MegaMoeTP under --sequence-parallel-size.",
+            "or AITER MegaMoeTP under --sequence-parallel-size and on pure TP.",
         )
         parser.add_argument(
             "--method",
@@ -472,6 +567,21 @@ class EngineArgs:
             "--method eagle3; optional for --method dspark (needed for the "
             "DFlash-backbone drafts such as Kimi-K3-DSpark, omitted for "
             "V4-Pro-DSpark which ships inside the target checkpoint).",
+        )
+        parser.add_argument(
+            "--spec-decode-kv-cache-dtype",
+            type=str,
+            default=None,
+            choices=["bf16", "fp8"],
+            help="KV dtype of the speculative draft's pages "
+            "(SpeculativeConfig.kv_cache_dtype). A draft with a KV pool of its own "
+            "(an MHA draft: MiniMax-M3.1's DSpark, an MHA EAGLE3 draft) takes "
+            "either; omitted, --kv_cache_dtype's (bf16 under an fp4 / nvfp4 target). A draft in the target's pool "
+            "always has --kv_cache_dtype, and a different value here is an error. "
+            "A DeepSeek-V4.1 DSpark draft is not set by this flag (refused): use "
+            '--dspark-config \'{"draft_kv_dtype":"fp8"}\', a different setting '
+            "(how the draft reads the target's pool, not its own pages). "
+            "Needs --method and --num-speculative-tokens > 0.",
         )
         parser.add_argument(
             "--spec-decode-acceptance-length",
@@ -735,7 +845,11 @@ class EngineArgs:
             "'adaptive' fires once the held requests' accumulated cost reaches "
             "the fixed prefill cost times the decode batch, fitted from measured "
             "step times; on DP=1, PP=1 it enables the delayer as a positive "
-            "interval does.",
+            "interval does. With a positive interval or 'adaptive', "
+            "ATOM_PREFILL_INITIAL_RAMP=1 (off by default) releases prefill while "
+            "every rank fills a chunk with fresh requests into free seq slots, "
+            "until a rank cannot or KV reaches the high watermark, and re-arms "
+            "once the group has no decode.",
         )
         parser.add_argument(
             "--mark-trace",
@@ -749,6 +863,14 @@ class EngineArgs:
             "Defaults to unconstrained mode (plain separate streams, "
             "no CU masking). Pass --disagg-constrained to enable "
             "CU-masked streams + shm coordination.",
+        )
+        parser.add_argument(
+            "--encoder-only",
+            action="store_true",
+            help="Serve only the model's vision encoder, on one GPU and without "
+            "an engine core: a chat request with images is answered with "
+            "ec_transfer_params, where a prefill server reads its image "
+            "embeddings, and no choices.",
         )
         parser.add_argument(
             "--disagg-prefill-max-num-seqs",
@@ -835,8 +957,13 @@ class EngineArgs:
                 '  "enable_project_before_merge" (bool, TRUE): project V '
                 "before the output merge, shrinking it by "
                 "kv_lora_rank/v_head_dim.\n"
-                "  \"comm_backend\" (str, a2a): 'a2a' = one all-to-all; "
-                "'ag_rs' = AllGather LSE + ReduceScatter output.\n"
+                "  \"comm_backend\" (str, auto): 'auto' = 'mailbox' on gfx950 "
+                "with DCP > 1 unless decode TBO or plugin mode, else 'a2a'; "
+                "'a2a' = one packed all-to-all or separate output/LSE "
+                "all-to-alls for head-major prefill; 'ag_rs' = AllGather LSE "
+                "+ ReduceScatter output; "
+                "'mailbox' = aiter's FlyDSL mailbox combine for decode (a2a "
+                "elsewhere).\n"
                 "The last three default to the NEW behaviour (and the middle "
                 "two auto-disable where unsupported), so a control run must "
                 "pass the old values explicitly -- passing nothing re-runs the "
@@ -873,9 +1000,13 @@ class EngineArgs:
                 "aggregation used by the EPLB balancedness gate.\n"
                 '  - "p2p_batch_chunk_size": int, P2P batch chunk size used '
                 "while migrating expert weights.\n"
-                '  - "placement_policy": "naive"|"biased", how to spend the '
-                "redundant budget: 'naive' (spread) or 'biased' (fully "
-                "replicate top-K hottest experts to all GPUs).\n"
+                '  - "placement_policy": "naive"|"biased"|"swap", how to '
+                "place experts: 'naive' (spread the redundant budget), "
+                "'biased' (fully replicate top-K hottest experts to all "
+                "GPUs) or 'swap' (no redundant experts, one node, "
+                "dp_size == ep_size; swaps experts across ranks on prefill and "
+                "decode load since the start, frozen for good once none "
+                "gains).\n"
                 "Example:\n"
                 """  '{"num_redundant_experts": 8, "placement_policy": """
                 """"biased"}'"""
@@ -902,6 +1033,9 @@ class EngineArgs:
         kwargs = {
             f.name: getattr(self, f.name) for f in fields(self) if f.name != "model"
         }
+        # Let Config resolve ATOM_TORCH_PROFILER_DIR when no path was supplied.
+        if self.torch_profiler_dir is None:
+            kwargs.pop("torch_profiler_dir")
 
         # Handle special transformations
         kwargs["kv_cache_block_size"] = kwargs.pop("block_size")
@@ -931,6 +1065,7 @@ class EngineArgs:
                 method=method,
                 model=draft_model or self.model,
                 num_speculative_tokens=num_spec_tokens,
+                kv_cache_dtype=kwargs.pop("spec_decode_kv_cache_dtype"),
                 synthetic_acceptance_rate=synthetic_acceptance_rate,
                 synthetic_acceptance_length=synthetic_acceptance_length,
             )
@@ -940,6 +1075,11 @@ class EngineArgs:
             kwargs.pop("draft_model")
             kwargs.pop("spec_decode_acceptance_rate")
             kwargs.pop("spec_decode_acceptance_length")
+            if kwargs.pop("spec_decode_kv_cache_dtype") is not None:
+                raise ValueError(
+                    "--spec-decode-kv-cache-dtype needs --method and "
+                    "--num-speculative-tokens > 0."
+                )
             kwargs["speculative_config"] = None
 
         # --enable-tbo [prefill|all] → enable_tbo + enable_tbo_decode
@@ -982,22 +1122,58 @@ class EngineArgs:
 
         # DP topology -> ParallelConfig. `data_parallel_size` stays in kwargs
         # too: LLMEngine still reads the loose kwarg on the legacy path.
-        parallel_config_kwargs = {
-            "data_parallel_size": kwargs["data_parallel_size"],
-            "data_parallel_size_local": kwargs.pop("data_parallel_size_local"),
-            "data_parallel_rank": kwargs.pop("data_parallel_rank"),
-            "data_parallel_master_ip": kwargs.pop("data_parallel_master_ip"),
-            "data_parallel_master_port": kwargs.pop("data_parallel_master_port"),
-        }
-        base_port = kwargs.pop("data_parallel_base_port")
-        if base_port is not None:
-            parallel_config_kwargs["data_parallel_base_port"] = base_port
-        kwargs["parallel_config"] = ParallelConfig(**parallel_config_kwargs)
+        for name in self._PARALLEL_CONFIG_FIELDS:
+            if name != "data_parallel_size":
+                kwargs.pop(name)
+        kwargs["parallel_config"] = self.parallel_config()
 
         logger.info(f"Engine kwargs: {kwargs}")
 
         return kwargs
 
+    def create_encoder(self):
+        """The ``--encoder-only`` server's encoder, in place of an engine."""
+        from atom.model_engine.encoder_only import create_encoder_only
+
+        config_fields = {f.name for f in fields(Config)}
+        kwargs = self._get_engine_kwargs()
+        return create_encoder_only(
+            Config(
+                self.model, **{k: v for k, v in kwargs.items() if k in config_fields}
+            )
+        )
+
+    _PARALLEL_CONFIG_FIELDS = (
+        "data_parallel_size",
+        "data_parallel_size_local",
+        "data_parallel_rank",
+        "data_parallel_master_ip",
+        "data_parallel_master_port",
+        "data_parallel_base_port",
+        "tensor_parallel_size_local",
+        "tensor_parallel_rank",
+    )
+
+    def parallel_config(self) -> ParallelConfig:
+        """This node's ParallelConfig, with the ATOM_DP_* environment applied.
+
+        A node that runs only TP workers reads the engine's address from it as
+        well, so both nodes resolve that address the same way.
+        """
+        kwargs = {name: getattr(self, name) for name in self._PARALLEL_CONFIG_FIELDS}
+        if kwargs["data_parallel_base_port"] is None:
+            del kwargs["data_parallel_base_port"]
+        return ParallelConfig(**kwargs)
+
     def create_engine(self, tokenizer=None) -> LLMEngine:
-        """Create and return an LLMEngine instance with the configured parameters."""
+        """Create and return an LLMEngine instance with the configured parameters.
+
+        A node whose TP slice starts past rank 0 (--tensor-parallel-rank) has no
+        engine to create: it runs its TP workers for the engine on another node
+        and exits the process with their status once they stop.
+        """
+        if self.tensor_parallel_rank > 0:
+            from atom.model_engine.tp_multinode import serve_remote_tp_ranks
+
+            raise SystemExit(serve_remote_tp_ranks(self))
         return LLMEngine(self.model, tokenizer=tokenizer, **self._get_engine_kwargs())

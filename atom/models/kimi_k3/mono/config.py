@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026 ATOM Project Contributors
 """The deployments Kimi-K3 mono serves, and why any other is refused.
 
 Every width a kernel loops over, places tasks by or lays a region out with is a
@@ -27,11 +28,11 @@ closes each one:
 * **TP sharding** -- ``SUPPORTED_TP``; ``Dims`` refuses any size that does not
   divide every width.
 * **weight layouts** -- ``weights.py`` checks each tensor it binds.
-* **KV dtype** -- the conv state must be bf16 and the recurrent state fp32.
-  ``ATOM_GDN_SSM_DTYPE`` is checked here, but that is the *request*; the pools
-  that were actually allocated are checked in ``runner._conv_state`` and
-  ``runner._recurrent_state`` -- at build for the first mono layer, and again
-  where each step packs them.
+* **KV dtype** -- the conv state must be bf16 and the recurrent state fp32 or
+  fp16 (``KdaPreBuild.state16``). ``ATOM_GDN_SSM_DTYPE`` is checked here, but
+  that is the *request*; the pools that were actually allocated are checked in
+  ``runner._conv_state`` and ``runner._recurrent_state`` -- at build for every
+  mono layer, and again, against the build, where each step packs them.
 """
 
 from dataclasses import dataclass
@@ -134,6 +135,8 @@ class Dims:
 # kernels' task placement at TP8 (12 heads a rank, 384 / 768 intermediate, 896
 # latent-up rows); another size compiles different kernels, which do not exist.
 SUPPORTED_TP = (8,)
+# the one size they are built for: their task placement's and symbols' TP
+KERNEL_TP = SUPPORTED_TP[0]
 # Rows a step serves at most. A token's bf16 x row is staged in a CTA's LDS, so
 # the row count is bounded by LDS, not by anything the model asks for: the whole
 # 7168-wide row at 16 rows wants 229,632 B against gfx950's 163,840. The GEMV
@@ -162,11 +165,8 @@ SUPPORTED_TP = (8,)
 # the added loops have one constexpr iteration and ``tid``'s known range folds
 # the second guard away, so the compiler deletes it.
 #
-# Measured at 16 rows (bs=2 x MTP7): target forward 23.393 -> 20.248 ms vs stock
-# production, 318.0 -> 365.0 output tok/s. The win *shrinks* with width --
-# -25.7% at 8 rows against a matched baseline, -17.4% at 16 -- because K1's GEMV
-# issues the same MFMAs at both widths while the staging does not. Past 16 rows
-# (below) the numbers are in the run-k3-mono skill, measured width by width.
+# The gain over the production path shrinks with width: K1's GEMV issues the
+# same MFMAs at every width while the staging it saves does not.
 #
 # Paired GSM8K at 16 rows showed no regression (recipes/Kimi-K3.md), but K2's
 # latent MoE still carries an unsettled MXFP4 activation-quant precision cost
@@ -214,11 +214,6 @@ def layer_block(layer_id: int) -> tuple[int, int]:
     )
 
 
-def num_blocks(layers: int) -> int:
-    """The block-residual buffer's width for a model of ``layers`` layers."""
-    return -(-layers // ATTN_RES_BLOCK)
-
-
 def config_refusal(atom_config) -> str | None:
     """Why this deployment cannot use K3 mono decode, or None."""
     hf = getattr(atom_config.hf_config, "text_config", atom_config.hf_config)
@@ -251,10 +246,10 @@ def config_refusal(atom_config) -> str | None:
         common_refusals(atom_config, Dims, SUPPORTED_TP, refuse_decode_cp=False)
         + resident_grid_refusals(atom_config, _served_connectors(atom_config))
     ) + [
-        # the KDA recurrence reads and writes fp32 state in place; a narrower
-        # pool would be read as fp32 rather than converted
+        # the KDA recurrence reads and writes the state in place as fp32 or as
+        # fp16; any other pool would be reinterpreted rather than converted
         (
-            envs.ATOM_GDN_SSM_DTYPE == "fp32",
+            envs.ATOM_GDN_SSM_DTYPE in ("fp32", "fp16"),
             f"ATOM_GDN_SSM_DTYPE={envs.ATOM_GDN_SSM_DTYPE}",
         ),
         # the model's own widths, which the kernels bake
@@ -338,7 +333,8 @@ def config_refusal(atom_config) -> str | None:
 
 
 def _served_connectors(atom_config) -> tuple[str, ...]:
-    """The KV connectors served beside the kernels: Mooncake, when it is the
+    """The KV connectors served beside the kernels: bounded LMCache MP copies,
+    and Mooncake, when it is the
     P/D decode of a deployment without decode CP, whose receives are NIC
     writes into the pools this rank already holds.
 
@@ -355,5 +351,5 @@ def _served_connectors(atom_config) -> tuple[str, ...]:
         atom_config.decode_context_parallel_size == 1
         and disaggregated_kv_role(atom_config) == "kv_consumer"
     ):
-        return ("mooncake",)
-    return ()
+        return ("lmcache_mp", "mooncake")
+    return ("lmcache_mp",)

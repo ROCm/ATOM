@@ -1,4 +1,6 @@
 # SPDX-License-Identifier: MIT
+# Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026 ATOM Project Contributors
 import torch
 import triton
 import triton.language as tl
@@ -16,8 +18,10 @@ FP8_TL_DTYPE = tl.constexpr(
     tl.float8e4b8 if FP8_DTYPE is torch.float8_e4m3fnuz else tl.float8e4nv
 )
 # The amax floor of every FP8 activation quant: aiter's MoE input quant's, so
-# one model's quant sites all agree
-AMAX_FLOOR = tl.constexpr(1e-10)
+# one model's quant sites all agree; ``AMAX_FLOOR_VALUE`` is the same floor
+# as a plain float, for callers outside Triton
+AMAX_FLOOR_VALUE = 1e-10
+AMAX_FLOOR = tl.constexpr(AMAX_FLOOR_VALUE)
 
 
 @triton.jit
@@ -98,6 +102,33 @@ def quantize_fp8_kernel(X, Y, S, SIZE, DEQUANT: tl.constexpr):
     else:
         tl.store(Y + offsets, q, offsets < SIZE)
         tl.store(S + groups, code.to(tl.uint8), groups < SIZE // 32)
+
+
+@triton.jit
+def quantize_fp8_taps_kernel(X0, X1, X2, SX0, SX1, SX2, Y, S, TAPW: tl.constexpr):
+    # `quantize_fp8_kernel` over the row-wise concatenation of three
+    # [rows, TAPW] taps (V4.1 DSpark's), read in place: the same 1024-element
+    # tiles and the same group math (`fp8_groups`), so the output matches
+    # quantizing the concatenated tensor bit for bit.
+    # TAPW is a multiple of 1024, so a tile never straddles a row or a tap.
+    BPT: tl.constexpr = TAPW // 1024
+    pid = tl.program_id(0)
+    row = pid // (3 * BPT)  # 3 == blockscale.FP8_TAPS (X0..X2)
+    blk = pid % (3 * BPT)
+    tap = blk // BPT
+    col = (blk % BPT) * 1024
+    if tap == 0:
+        src = X0 + row.to(tl.int64) * SX0
+    elif tap == 1:
+        src = X1 + row.to(tl.int64) * SX1
+    else:
+        src = X2 + row.to(tl.int64) * SX2
+    lanes = tl.arange(0, 32)[:, None] * 32 + tl.arange(0, 32)[None, :]
+    x = tl.load(src + col + lanes).to(tl.float32)
+    q, code, _ = fp8_groups(x)
+    groups = pid * 32 + tl.arange(0, 32)
+    tl.store(Y + groups[:, None] * 32 + tl.arange(0, 32)[None, :], q)
+    tl.store(S + groups, code.to(tl.uint8))
 
 
 @triton.jit

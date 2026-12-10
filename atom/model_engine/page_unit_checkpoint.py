@@ -14,6 +14,7 @@ from time import monotonic
 from atom.kv_transfer.disaggregation.types import StateStoreOperationId
 from atom.model_engine.block_pool import BlockPool
 from atom.model_engine.sequence import Sequence
+from atom.model_engine.state_cache import KEEP_SETTLED, KEEP_SNAPSHOT
 from atom.model_ops.attentions.pool_layout.sub_pool_spec import page_entry_bytes
 
 _CHANGE_LOG_LIMIT = 4096
@@ -46,23 +47,25 @@ class PagedStateCheckpointSpec:
     image_bytes: int
     # Pipeline stages hold images of different sizes in units of different
     # sizes, yet one scheduler hands every stage the same unit ids. These are
-    # what the stages agreed on: the largest unit count any stage needs, the
-    # bytes an op names (every stage's image, summed), and the largest image
-    # any stage holds, which bounds how many images every stage's CPU tier
-    # keeps. 0 outside PP, where the image alone decides all three.
-    # `layout_id` is then the stages' joint id.
+    # what the stages agreed on: the largest unit count any stage needs and
+    # the bytes an op names (every stage's image, summed), which also splits
+    # the stages' CPU state budget. 0 outside PP, where the image alone
+    # decides both. `layout_id` is then the stages' joint id.
     pipeline_units: int = 0
     pipeline_op_bytes: int = 0
-    pipeline_image_bytes: int = 0
+    # The PP stages holding a part of each image; empty when every stage does.
+    pipeline_holders: tuple[int, ...] = ()
 
     def __post_init__(self) -> None:
-        for name, value in (
-            ("page_unit_bytes", self.page_unit_bytes),
-            ("slot_bytes", self.slot_bytes),
-            ("image_bytes", self.image_bytes),
+        # A PP stage holding none of a joint image has a 0-byte slot and image.
+        floor = 0 if self.pipeline_units else 1
+        for name, value, least in (
+            ("page_unit_bytes", self.page_unit_bytes, 1),
+            ("slot_bytes", self.slot_bytes, floor),
+            ("image_bytes", self.image_bytes, floor),
         ):
-            if not isinstance(value, int) or isinstance(value, bool) or value <= 0:
-                raise ValueError(f"{name} must be a positive integer")
+            if not isinstance(value, int) or isinstance(value, bool) or value < least:
+                raise ValueError(f"{name} must be an integer >= {least}")
         if self.image_bytes > self.slot_bytes:
             raise ValueError(
                 f"image_bytes {self.image_bytes} exceeds the {self.slot_bytes} "
@@ -73,19 +76,13 @@ class PagedStateCheckpointSpec:
         for name, value in (
             ("pipeline_units", self.pipeline_units),
             ("pipeline_op_bytes", self.pipeline_op_bytes),
-            ("pipeline_image_bytes", self.pipeline_image_bytes),
         ):
             if not isinstance(value, int) or isinstance(value, bool) or value < 0:
                 raise ValueError(f"{name} must be a non-negative integer")
-        if not (
-            bool(self.pipeline_units)
-            == bool(self.pipeline_op_bytes)
-            == bool(self.pipeline_image_bytes)
-        ):
-            raise ValueError(
-                "pipeline_units, pipeline_op_bytes and pipeline_image_bytes are "
-                "agreed together"
-            )
+        if bool(self.pipeline_units) != bool(self.pipeline_op_bytes):
+            raise ValueError("pipeline_units and pipeline_op_bytes are agreed together")
+        if self.pipeline_holders and not self.pipeline_units:
+            raise ValueError("pipeline_holders are agreed with the pipeline units")
         if self.pipeline_units and self.pipeline_units < self._own_units:
             raise ValueError(
                 f"the stages agreed on {self.pipeline_units} units but this "
@@ -95,14 +92,6 @@ class PagedStateCheckpointSpec:
             raise ValueError(
                 f"pipeline_op_bytes {self.pipeline_op_bytes} is less than this "
                 f"stage's own {self.image_bytes} B image"
-            )
-        if self.pipeline_image_bytes and not (
-            self.image_bytes <= self.pipeline_image_bytes <= self.pipeline_op_bytes
-        ):
-            raise ValueError(
-                f"pipeline_image_bytes {self.pipeline_image_bytes} is not "
-                f"between this stage's {self.image_bytes} B image and the "
-                f"{self.pipeline_op_bytes} B all stages hold"
             )
 
     @property
@@ -118,13 +107,8 @@ class PagedStateCheckpointSpec:
         """The `total_bytes` a store or restore op names for one image."""
         return self.pipeline_op_bytes or self.image_bytes
 
-    @property
-    def largest_image_bytes(self) -> int:
-        """The largest image any stage's CPU tier keeps an entry of."""
-        return self.pipeline_image_bytes or self.image_bytes
-
     def for_pipeline(
-        self, layout_id: str, units: int, op_bytes: int, largest_image_bytes: int
+        self, layout_id: str, units: int, op_bytes: int, holders: tuple[int, ...] = ()
     ) -> PagedStateCheckpointSpec:
         """This stage's spec under the geometry every stage agreed on."""
         return replace(
@@ -132,7 +116,7 @@ class PagedStateCheckpointSpec:
             layout_id=layout_id,
             pipeline_units=units,
             pipeline_op_bytes=op_bytes,
-            pipeline_image_bytes=largest_image_bytes,
+            pipeline_holders=holders,
         )
 
     def to_wire(self) -> dict[str, int | str]:
@@ -147,7 +131,8 @@ class PagedStateCheckpointSpec:
         if self.pipeline_units:
             wire["pipeline_units"] = self.pipeline_units
             wire["pipeline_op_bytes"] = self.pipeline_op_bytes
-            wire["pipeline_image_bytes"] = self.pipeline_image_bytes
+        if self.pipeline_holders:
+            wire["pipeline_holders"] = list(self.pipeline_holders)
         return wire
 
     @classmethod
@@ -155,16 +140,13 @@ class PagedStateCheckpointSpec:
         if not isinstance(wire, Mapping):
             raise TypeError("paged state checkpoint spec must be a mapping")
         expected = {"page_unit_bytes", "slot_bytes", "image_bytes", "layout_id"}
-        pipelined = expected | {
-            "pipeline_units",
-            "pipeline_op_bytes",
-            "pipeline_image_bytes",
-        }
-        if set(wire) not in (expected, pipelined):
+        pipelined = expected | {"pipeline_units", "pipeline_op_bytes"}
+        held = pipelined | {"pipeline_holders"}
+        if set(wire) not in (expected, pipelined, held):
             raise ValueError(
                 "invalid paged state checkpoint spec fields: "
-                f"expected={sorted(expected)} or {sorted(pipelined)}, "
-                f"got={sorted(wire)}"
+                f"expected={sorted(expected)}, {sorted(pipelined)} or "
+                f"{sorted(held)}, got={sorted(wire)}"
             )
         return cls(
             page_unit_bytes=wire["page_unit_bytes"],  # type: ignore[arg-type]
@@ -173,7 +155,7 @@ class PagedStateCheckpointSpec:
             layout_id=wire["layout_id"],  # type: ignore[arg-type]
             pipeline_units=wire.get("pipeline_units", 0),  # type: ignore[arg-type]
             pipeline_op_bytes=wire.get("pipeline_op_bytes", 0),  # type: ignore[arg-type]
-            pipeline_image_bytes=wire.get("pipeline_image_bytes", 0),  # type: ignore[arg-type]
+            pipeline_holders=tuple(wire.get("pipeline_holders", ())),  # type: ignore[arg-type]
         )
 
 
@@ -224,6 +206,12 @@ class CheckpointStoreOp:
     unit_ids: tuple[int, ...]
     total_bytes: int
     layout_id: str
+    # A decode boundary's verify step, the scratch slot the backend builds the
+    # image of that step in, and the slot a verify left that step's state in
+    # when it leaves one per step; -1 for a slot that already holds it whole.
+    step: int = -1
+    scratch_slot: int = -1
+    step_slot: int = -1
 
 
 @dataclass(frozen=True)
@@ -242,6 +230,13 @@ class CheckpointRecord:
     unit_ids: tuple[int, ...]
     state: str = COPYING
     pin_count: int = 0
+    # Times restored (`begin_restore`), not distinct requests: a shared
+    # prefix, or one conversation again after a preemption or a fallback.
+    restores: int = 0
+    # The image the storing request resumed from, or -1. Demoted the first
+    # time this one is restored; see
+    # `PagedStateCheckpointCoordinator.rerank_checkpoints`.
+    predecessor: int = -1
 
 
 @dataclass(frozen=True)
@@ -285,6 +280,7 @@ class PageUnitCheckpointStore:
         offload_sink: bool = False,
     ):
         self.pool = pool
+        pool.stamp_release = True
         self.spec = spec
         # Whether anything downstream can carry a store. False leaves the
         # offload queue permanently empty and takes no pins, which is what a
@@ -300,7 +296,10 @@ class PageUnitCheckpointStore:
         self._changes: deque[tuple[int, int | None]] = deque(maxlen=_CHANGE_LOG_LIMIT)
         self.records: dict[int, CheckpointRecord] = {}
         self._pending_by_hash: dict[int, int] = {}
-        self._lru: OrderedDict[int, None] = OrderedDict()
+        # READY checkpoints, coldest first, each with the `monotonic()` time it
+        # was last useful: stored, restored, or its storing request finished.
+        # A demoted image (`demote`) sits at the front with time -inf.
+        self._lru: OrderedDict[int, float] = OrderedDict()
         self._inflight_stores: list[int] = []
         self._queued_restores: list[tuple[int, CheckpointRestoreOp]] = []
         self._inflight_restores: list[int] = []
@@ -388,11 +387,10 @@ class PageUnitCheckpointStore:
     def _next_victim(self, protected: int = -1) -> int:
         """Which eligible checkpoint to spend when the free list is short.
 
-        This is the eviction policy, and the only place it lives: least
-        recently used, which `_lru` already orders. A different policy
-        replaces this method and nothing else -- in particular it must not
-        touch `_is_evictable`, which is the eligibility rule three callers
-        share.
+        Least recently used, which `_lru` already orders. Whether it goes
+        before a cached prefix block is `_colder_victim`'s call. A
+        different policy must not touch `_is_evictable`, which is the
+        eligibility rule three callers share.
         """
         return next(self._evictable(protected), -1)
 
@@ -402,7 +400,7 @@ class PageUnitCheckpointStore:
         """Whether `count` units could be had, evicting if it came to that.
 
         Asked once per waiting sequence in `can_allocate` and once per running
-        one in `can_append`, so it is per-sequence per-pass and the walk has to
+        one in the decode append room check, so it is per-sequence per-pass and the walk has to
         be paid for. Two things keep it cheap. The free list is checked first,
         which is the whole answer whenever the pool is not tight. And the walk
         below stops at the shortfall rather than totalling the cache: the
@@ -424,28 +422,89 @@ class PageUnitCheckpointStore:
         return False
 
     def ensure_free_units(self, count: int) -> bool:
-        """Raise the free list to `count`, spending checkpoints for the shortfall.
+        """Raise the free list to `count`, spending checkpoints where they are colder.
 
-        Free units are taken first -- a caller asking for what is already
-        there evicts nothing -- and `pop` hands out never-used blocks before
-        cached ones, so a store reaches for the cache only once the pool has
-        nothing spare. Each eviction returns a whole image's units, so the
-        loop overshoots by at most one checkpoint.
+        Vacant units are taken first -- a caller asking for what is already
+        there evicts nothing. Past them, a take spends cached prefix blocks in
+        `BlockPool._take_free`'s order, and a checkpoint last used before the
+        next such block was released is evicted instead
+        (`_colder_victim`): both kinds of reusable content compete in one
+        LRU. Each eviction returns a whole image's units, so the loop
+        overshoots by at most one checkpoint.
 
         Unreachable counts are refused before anything is spent. The loop
         alone gives up only once it has evicted everything it can, so a count
         the cache cannot reach would destroy the cache on the way to saying
-        no. The test lives here rather than in the one caller that used to
-        carry it, because every caller needs it and only the argument being
-        1 keeps `_fresh_block` from needing it today.
+        no.
         """
-        if not self.has_available_units(count):
+        free = self.pool.num_free
+        if count <= free:  # the steady state, before the generic checks
+            if count <= free - self.pool.num_reusable_free or self._colder_victim() < 0:
+                return True
+        elif not self.has_available_units(count):
             return False
-        while self.pool.num_free < count:
-            victim = self._next_victim()
-            if victim < 0:
-                return False
+        while True:
+            if self.pool.num_free >= count:
+                if self.pool.num_free - self.pool.num_reusable_free >= count:
+                    return True
+                victim = self._colder_victim()
+                if victim < 0:
+                    return True
+            else:
+                victim = self._next_victim()
+                if victim < 0:
+                    return False
             self._evict(victim)
+
+    def _colder_victim(self) -> int:
+        """The checkpoint last used before the next cached block was released,
+        or -1. That block is what a take spends once the vacant ones are gone.
+
+        `_lru` is ordered by time, demoted images first at -inf, so a front
+        entry no colder than the block settles it without a walk.
+        """
+        released = self.pool.next_reusable_release()
+        if released is None or not self._lru:
+            return -1
+        if next(iter(self._lru.values())) >= released:
+            return -1
+        victim = self._next_victim()
+        return victim if victim >= 0 and self._lru[victim] < released else -1
+
+    def touch(self, prefix_hash: int) -> None:
+        """Mark `prefix_hash`'s READY image as used now."""
+        checkpoint_id = self.lookup(prefix_hash)
+        if checkpoint_id >= 0:
+            self._lru.move_to_end(checkpoint_id)
+            self._lru[checkpoint_id] = monotonic()
+
+    def set_predecessor(self, prefix_hash: int, predecessor: int) -> None:
+        checkpoint_id = self.lookup(prefix_hash)
+        if checkpoint_id >= 0:
+            self.records[checkpoint_id].predecessor = predecessor
+
+    def take_predecessor(self, prefix_hash: int) -> int:
+        """The predecessor `prefix_hash`'s READY image names, once, or -1."""
+        checkpoint_id = self.lookup(prefix_hash)
+        if checkpoint_id < 0:
+            return -1
+        record = self.records[checkpoint_id]
+        predecessor, record.predecessor = record.predecessor, -1
+        return predecessor
+
+    def demote(self, prefix_hash: int) -> bool:
+        """Make `prefix_hash`'s READY image the first to evict; False if it is
+        no longer held, or if it has been restored more than once (a shared
+        prefix, or one conversation again after a preemption or a fallback).
+
+        Not released: a request that shares the prefix may still restore it,
+        and `begin_restore` then moves it back to the warm end.
+        """
+        checkpoint_id = self.lookup(prefix_hash)
+        if checkpoint_id < 0 or self.records[checkpoint_id].restores > 1:
+            return False
+        self._lru.move_to_end(checkpoint_id, last=False)
+        self._lru[checkpoint_id] = float("-inf")
         return True
 
     def begin_store(self, prefix_hash: int, src_slot: int) -> CheckpointStoreOp | None:
@@ -503,7 +562,9 @@ class PageUnitCheckpointStore:
             return None
         record = self.records[checkpoint_id]
         record.pin_count += 1
+        record.restores += 1
         self._lru.move_to_end(checkpoint_id)
+        self._lru[checkpoint_id] = monotonic()
         op = CheckpointRestoreOp(
             dst_slot=dst_slot,
             unit_ids=record.unit_ids,
@@ -606,7 +667,7 @@ class PageUnitCheckpointStore:
         )
         self.records[checkpoint_id] = record
         self.hash_to_checkpoint[record.prefix_hash] = checkpoint_id
-        self._lru[checkpoint_id] = None
+        self._lru[checkpoint_id] = monotonic()
         self._note_change(record.prefix_hash)
         return True
 
@@ -630,7 +691,7 @@ class PageUnitCheckpointStore:
             record.state = READY
             self.hash_to_checkpoint[record.prefix_hash] = checkpoint_id
             self._note_change(record.prefix_hash)
-            self._lru[checkpoint_id] = None
+            self._lru[checkpoint_id] = monotonic()
             self._queue_offload_store(checkpoint_id, record)
 
         restores, self._inflight_restores = self._inflight_restores, []
@@ -1009,9 +1070,9 @@ class PagedStateCheckpointCoordinator:
     # out of a slot. Unreadable by default: the image then comes from the slot
     # a forward *ended* in, so the engine cuts prefill chunks onto rungs.
     #
-    # A backend whose kernel exposes interior states (GDN's `h`) can declare
-    # `readable_midstep`, and then a position inside a forward reaches the
-    # image through a scratch slot borrowed from the state pool:
+    # A backend that obtains interior states, from GDN chunk snapshots or Kimi
+    # KDA head re-runs, can declare `readable_midstep`. Each target reaches the
+    # image through a scratch slot borrowed from the shared state pool:
     #
     #   `reserve_midstep`  before the forward, borrow a scratch slot per
     #                      position. The runner copies the interior state in.
@@ -1031,6 +1092,8 @@ class PagedStateCheckpointCoordinator:
     #
     # A scratch slot is never a request's runtime slot, so nothing the owner
     # does next can overwrite it before its store is issued.
+    # If no scratch can back an anchor, `plan_midstep` cuts there and uses the
+    # ordinary boundary copy from the runtime slot between forwards.
 
     def __init__(
         self,
@@ -1039,9 +1102,11 @@ class PagedStateCheckpointCoordinator:
         enabled: bool,
         offload=None,
         readable_midstep: bool = False,
+        decode_keep: str = KEEP_SETTLED,
     ) -> None:
         self.enabled = enabled
         self.readable_midstep = bool(readable_midstep)
+        self.decode_keep = decode_keep
         # The state pool scratch slots are borrowed from, and how many stores
         # one batch's copy descriptor has room for. Set by
         # `attach_midstep_scratch`; a readable coordinator without them
@@ -1066,10 +1131,12 @@ class PagedStateCheckpointCoordinator:
         # one overwrite the earlier before either was stored. Re-reaching the
         # *same* hash still collapses, which is what the hash in the key is
         # for -- that is one boundary reached twice, not two boundaries.
-        self._pending: dict[tuple[int, int], tuple[Sequence, int]] = {}
+        # `(seq, hash, step, forwards)`: `CheckpointStoreOp.step`, and the
+        # `Sequence.num_forwards` at which the slot holds the boundary.
+        self._pending: dict[tuple[int, int], tuple[Sequence, int, int, int]] = {}
         # Boundaries whose forward is in the batch being built, held back from
         # that batch's drain; see `checkpoint_when_scheduled`.
-        self._staged: dict[tuple[int, int], tuple[Sequence, int]] = {}
+        self._staged: dict[tuple[int, int], tuple[Sequence, int, int, int]] = {}
         self._store_ops: list[CheckpointStoreOp] = []
         # External loads write temporary PAGE images before a runner gathers
         # them into an Active Slot. Owners include a transfer generation, so a
@@ -1078,6 +1145,13 @@ class PagedStateCheckpointCoordinator:
         self.checkpoints_kept = 0
         self.checkpoints_dropped = 0
         self.checkpoints_orphaned = 0
+        # Per live request, by `id(seq)` like `_pending`: the image it resumed
+        # from (`begin_restore`) and the boundaries it stored
+        # (`take_checkpoint_ops`, `publish_midstep`). Taken by
+        # `rerank_checkpoints`.
+        self._resumed_from: dict[int, int] = {}
+        self._stored_by: dict[int, list[int]] = {}
+        self.checkpoints_demoted = 0
 
     def applies(self, seq: Sequence) -> bool:
         return self.enabled and seq.has_per_req_cache
@@ -1095,20 +1169,36 @@ class PagedStateCheckpointCoordinator:
         self._scratch = slot_pool
         self._max_ops_per_batch = int(max_ops_per_batch)
 
+    def needs_anchor_cut(self, seq, positions: list[tuple[int, int]]) -> bool:
+        """An unbacked anchor must use the runtime slot when scratch is full."""
+        if self._scratch is not None and self._scratch.has_free():
+            return False
+        queued = {h for h, _slot in self._scratch_queued}
+        return any(
+            pos == seq.midstep_anchor_pos
+            and h not in queued
+            and not self.store.contains_or_pending(h)
+            for pos, h in positions
+        )
+
     def reserve_midstep(self, seq, positions: list[tuple[int, int]]) -> list[tuple]:
         """Borrow a scratch slot for each `(position, hash)` this forward covers.
 
-        Best-effort and order-preserving, like the slot pool's: stops at the
-        first position no slot is free for. A hash already stored, or already
+        Best-effort, with the prompt-end anchor taking scratch before guesses.
+        Returned reservations keep position order. A hash already stored, or already
         on its way, is skipped -- writing it again would be refused by
         `begin_store` after spending the slot and the copy.
         """
-        if not (self.readable_midstep and self.applies(seq)):
+        if not positions or not (self.readable_midstep and self.applies(seq)):
             return []
         if self._scratch is None:
             return []
         queued = {h for h, _slot in self._scratch_queued}
         out = []
+        if len(positions) > 1:
+            positions = sorted(
+                positions, key=lambda item: item[0] != seq.midstep_anchor_pos
+            )
         for pos, h in positions:
             if h in queued or self.store.contains_or_pending(h):
                 continue
@@ -1116,6 +1206,8 @@ class PagedStateCheckpointCoordinator:
                 self.checkpoints_dropped += 1
                 break
             out.append((self._scratch.pop(), pos, h))
+        if len(out) > 1:
+            out.sort(key=lambda reservation: reservation[1])
         return out
 
     def publish_midstep(self, reservations: list[tuple], seq=None) -> None:
@@ -1125,9 +1217,10 @@ class PagedStateCheckpointCoordinator:
         `take_checkpoint_ops` and READY one batch after that, the same two
         steps `checkpoint`'s boundaries take.
         """
-        del seq
         for slot, _pos, h in reservations:
             self._scratch_queued.append((h, slot))
+            if seq is not None:
+                self._stored_by.setdefault(id(seq), []).append(h)
 
     def cancel_midstep(self, reservations: list[tuple]) -> None:
         """Hand back scratch slots whose forward never ran."""
@@ -1198,7 +1291,9 @@ class PagedStateCheckpointCoordinator:
         self.offload.want_touch(h)
         return True
 
-    def checkpoint(self, seq: Sequence, boundary_blocks: int, h: int) -> None:
+    def checkpoint(
+        self, seq: Sequence, boundary_blocks: int, h: int, step: int = -1
+    ) -> None:
         """File a boundary to be stored, keyed by hash rather than by seq.
 
         Every boundary a seq reaches survives, not just its last: an anchor and
@@ -1233,7 +1328,7 @@ class PagedStateCheckpointCoordinator:
         del boundary_blocks
         if self.applies(seq) and seq.state_slot >= 0:
             self._supersede(id(seq))
-            self._pending[(id(seq), h)] = (seq, h)
+            self._pending[(id(seq), h)] = (seq, h, step, seq.num_forwards)
 
     def checkpoint_when_scheduled(self, seq: Sequence, h: int) -> None:
         """File a boundary whose forward is in the batch being built.
@@ -1247,7 +1342,7 @@ class PagedStateCheckpointCoordinator:
         retire, the chunk after the boundary has been issued and written it.
         """
         if self.applies(seq) and seq.state_slot >= 0:
-            self._staged[(id(seq), h)] = (seq, h)
+            self._staged[(id(seq), h)] = (seq, h, -1, seq.num_forwards + 1)
 
     def _supersede(self, seq_id: int) -> None:
         """Drop this seq's earlier pending boundaries; the slot has moved on.
@@ -1281,26 +1376,67 @@ class PagedStateCheckpointCoordinator:
         """
         return self.store.restore_queued_for(dst_slot)
 
-    def begin_restore(self, h: int, dst_slot: int) -> bool:
-        return self.store.begin_restore(h, dst_slot) is not None
+    def begin_restore(self, h: int, seq: Sequence) -> bool:
+        if self.store.begin_restore(h, seq.state_slot) is None:
+            return False
+        self._resumed_from[id(seq)] = h
+        predecessor = self.store.take_predecessor(h)
+        if predecessor not in (-1, h) and self.store.demote(predecessor):
+            self.checkpoints_demoted += 1
+        return True
+
+    def rerank_checkpoints(self, seq: Sequence) -> None:
+        """Re-rank `seq`'s checkpoints as its blocks are released.
+
+        Its stored images become as warm as its prefix. The image it resumed
+        from is superseded, but is demoted only when a successor is restored
+        (`begin_restore`): the next turn falls back to it when its prompt end
+        lands inside the successor's anchor block.
+        """
+        resumed = self._resumed_from.pop(id(seq), -1)
+        stored = [h for h in self._stored_by.pop(id(seq), ()) if self.store.contains(h)]
+        for h in stored:
+            self.store.touch(h)
+            if resumed != -1 and h != resumed:
+                self.store.set_predecessor(h, resumed)
 
     def take_checkpoint_ops(
         self,
     ) -> tuple[tuple[CheckpointStoreOp, ...], tuple[CheckpointRestoreOp, ...]]:
         pending, self._pending = self._pending, {}
-        for seq, h in pending.values():
+        for seq, h, step, forwards in pending.values():
             # Safe to read now because `checkpoint` keeps at most one pending
             # boundary per seq: this slot holds the state as of that boundary
-            # and no other. See `_supersede`.
+            # (of its verify `step`, for a decode one) and no other. See
+            # `_supersede`.
             src_slot = seq.state_slot
-            if src_slot < 0 or self.store.contains_or_pending(h):
+            if src_slot < 0:
+                continue
+            if self.store.contains_or_pending(h):
+                self._stored_by.setdefault(id(seq), []).append(h)
+                continue
+            if seq.num_forwards != forwards:
+                # A forward was scheduled since: the slot has moved past it.
+                self.checkpoints_dropped += 1
+                continue
+            build = step >= 0 and self.decode_keep == KEEP_SNAPSHOT
+            if build and not self._scratch.has_free():
+                self.checkpoints_dropped += 1
                 continue
             op = self.store.begin_store(h, src_slot)
             if op is None:
                 self.checkpoints_dropped += 1
                 continue
+            if build:
+                scratch = self._scratch.pop()
+                self._scratch_issued.append(scratch)
+                # A slot per verify step, or one for all of them (ReplaySSM).
+                slots = seq.state_slots
+                step_slot = slots[step] if len(slots) > 1 else src_slot
+                op = replace(op, step=step, scratch_slot=scratch, step_slot=step_slot)
             self._store_ops.append(op)
             self.checkpoints_kept += 1
+            self._stored_by.setdefault(id(seq), []).append(h)
         restores = self.store.take_restore_ops()
         if self._scratch_queued:
             self._take_scratch_stores(
@@ -1446,7 +1582,7 @@ class PagedStateCheckpointCoordinator:
         # same boundary. All of them lose it together.
         stale = 0
         for filed in (self._pending, self._staged):
-            keys = [key for key, (_, filed_h) in filed.items() if filed_h == h]
+            keys = [key for key, (_, filed_h, *_) in filed.items() if filed_h == h]
             for key in keys:
                 del filed[key]
             stale += len(keys)
@@ -1490,6 +1626,7 @@ class PagedStateCheckpointCoordinator:
             # otherwise show only as a pool that has quietly shrunk.
             "offload_pins_reclaimed": self.store.offload_pins_reclaimed,
             "checkpoints_orphaned": self.checkpoints_orphaned,
+            "checkpoints_demoted": self.checkpoints_demoted,
         }
         # `getattr`, not a direct call: `attach_offload` accepts anything that
         # answers `hashes`, and the tests attach a double that does not carry

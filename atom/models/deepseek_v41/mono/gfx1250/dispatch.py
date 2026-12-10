@@ -119,6 +119,11 @@ class SingleStepModel(CheckModel, StepOverrideModel, nn.Module):
         runner = self._single.runner
         return runner if runner.precheck(batch, fc) else None
 
+    def settle_outputs(self, deferred: bool) -> None:
+        runner = self._single.runner
+        if runner is not None:
+            runner.settle_outputs(deferred)
+
     @property
     def single_runner(self):
         return self._single.runner
@@ -142,6 +147,10 @@ class SingleStepModel(CheckModel, StepOverrideModel, nn.Module):
 
 def install_single_step(model: nn.Module, atom_config, drafter) -> nn.Module:
     why = refusal(atom_config)
+    if why is None and drafter is not None and drafter.lossless is not None:
+        # The step drafts and verifies inside the kernel, without the q the
+        # ratio verify of a step it does not serve would read.
+        why = "lossless speculative sampling (the kernel's draft publishes no q)"
     if why is not None:
         logger.info("V4.1 single-launch step off: %s", why)
         return model

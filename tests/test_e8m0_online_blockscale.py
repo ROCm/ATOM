@@ -1,4 +1,6 @@
 # SPDX-License-Identifier: MIT
+# Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026 ATOM Project Contributors
 """Online per_1x128 FP8 with E8M0 block scales (QuantizationConfig.blockscale_e8m0_scale)."""
 
 import importlib
@@ -6,9 +8,10 @@ from types import SimpleNamespace
 
 import pytest
 import torch
+from conftest import require_gpu_stack
 from torch import nn
 
-aiter = pytest.importorskip("aiter")
+aiter = require_gpu_stack("aiter")
 QuantType, dtypes = aiter.QuantType, aiter.dtypes
 
 linear_mod = importlib.import_module("atom.model_ops.linear")
@@ -78,15 +81,21 @@ def _same_bytes(a, b):
 
 
 def _updater(**kwargs):
+    from conftest import atom_config_double
+
     from atom.rollout.weight_updater import WeightUpdaterMixin
+    from atom.utils.selector import Family
 
     class _Updater(WeightUpdaterMixin):
         label = "test"
         device = torch.device("cpu")
         rank = 0
         world_size = 1
+        config = atom_config_double()
+        attn_family = Family.MHA
 
     updater = _Updater()
+    updater._init_weight_updater()
     for name, value in kwargs.items():
         setattr(updater, name, value)
     return updater

@@ -187,7 +187,7 @@ class LMCacheOffloadConnector(KVConnectorBase):
         this shell. Without the forwarder that getattr returns None, so
         `OffloadWorkerMixin.close()` / `KimiK3OffloadConnector.close()` never
         run: `destroy_dist_env()` then releases the KV pool while non-daemon
-        `lmc-state-store` / `lmc-state-load` / `offload-save` threads are still
+        `state-store` / `state-load` / `offload-save` threads are still
         copying out of it -- use-after-free on the KV tensors, or the
         interpreter-shutdown hang `close()` exists to prevent. Every `_impl`
         defines `close` (`OffloadWorkerMixin`), so this is a plain forward, the
@@ -231,8 +231,18 @@ class LMCacheOffloadConnectorScheduler(KVConnectorSchedulerBase):
             callback(scheduled_seqs, num_scheduled_tokens)
 
     def lookup_pending(self, seq) -> bool:
-        callback = getattr(self._impl, "lookup_pending", None)
-        return bool(callback(seq)) if callable(callback) else False
+        return self._impl.lookup_pending(seq)
+
+    def lookup_would_defer(self, seq) -> bool:
+        return self._impl.lookup_would_defer(seq)
+
+    def cancel_preadmission(self, seq) -> None:
+        self._impl.cancel_preadmission(seq)
+
+    def close(self) -> None:
+        """Close the impl's lookup threads at scheduler teardown (the Mooncake
+        Store's)."""
+        self._impl.close()
 
     def can_detach_lookup(self, seq, num_hbm_tokens: int) -> bool:
         callback = getattr(self._impl, "can_detach_lookup", None)

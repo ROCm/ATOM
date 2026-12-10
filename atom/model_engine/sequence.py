@@ -186,10 +186,18 @@ def resumes_offload_prefill(seq) -> bool:
     lookup prefetch, which must agree: a lookup sent for a request that skips
     the match is never consumed and only holds read locks.
     """
-    return (
-        getattr(seq, "offload_loaded", False)
-        or getattr(seq, "offload_load_failed", False)
-    ) and len(seq.block_table) > 0
+    return (seq.offload_loaded or seq.offload_load_failed) and len(seq.block_table) > 0
+
+
+def leaves_media_on_prefill(kv_transfer_params: dict | None) -> bool:
+    """True for a remote-prefill decode leg whose prefill kept the media.
+
+    Such a leg runs on its prefill's expanded prompt ids with the `cache_seed`
+    and `mrope_position_delta` the prefill returned, and cannot prefill
+    locally: it has no media to put in the placeholders.
+    """
+    handoff = kv_transfer_params or {}
+    return bool(handoff.get("do_remote_prefill")) and "cache_seed" in handoff
 
 
 @dataclass
@@ -228,6 +236,15 @@ class OffloadJointRecord:
     boundary_tokens: int = 0
     # Content hash of that boundary's last block, for the state leg.
     boundary_hash: int = -1
+    # Non-zero when the state leg is the forward itself
+    # (`per_request_state.StateRebuild`): the request resumes at the boundary
+    # on a fresh state slot, restoring or loading no checkpoint, and this is
+    # the first position its state is whole for a resume, the boundary plus
+    # `StateRebuild.resume_read_tokens`. Below it a resume would read the fresh
+    # slot's previous occupant's rows, so no checkpoint is cut or kept there
+    # (`BlockManager.state_floor`). Outlives the boundary when the load
+    # lands, which clears only the boundary; goes with it everywhere else.
+    state_floor: int = 0
     # How far the KV leg transfers, in tokens: the LMCache chunk that *covers*
     # the boundary above, which is at or past it. The request still only claims
     # the boundary -- see `_claim_after_load`.
@@ -256,15 +273,34 @@ class OffloadJointRecord:
         untouched: they are set on their own paths and are not part of the
         boundary this drops.
         """
-        self.boundary_tokens = 0
-        self.boundary_hash = -1
+        self.drop_boundary()
         self.kv_tokens = 0
         self.claim_tokens = 0
         self.hbm_hit_tokens = 0
 
+    def drop_boundary(self) -> None:
+        """Give the boundary up and leave the transfer spans as they are: the
+        partial reset of a failed leg, a clamped claim or a boundary with no
+        state behind it, whose callers settle the spans themselves."""
+        self.boundary_tokens = 0
+        self.boundary_hash = -1
+        self.state_floor = 0
+
+    @property
+    def rebuilds_state(self) -> bool:
+        """Whether the forward from the boundary rebuilds the state
+        (`state_floor`) instead of a checkpoint restoring it."""
+        return self.state_floor > 0
+
 
 class Sequence:
     counter = count()
+    # True only for a decode leg whose prefill kept the media, set in __init__.
+    media_on_prefill_instance = False
+    # ATOM_PD_EARLY_HANDOFF: the DP rank `CoreManager` dispatched the request
+    # to, set on the front end's copy after its add frame is pickled. A class
+    # default, so an unset rank adds nothing to the pickled state.
+    pd_routed_dp_rank: int | None = None
 
     def __init__(
         self,
@@ -293,7 +329,8 @@ class Sequence:
         if sampling_params is None:
             sampling_params = SamplingParams()
         self.block_size = block_size
-        self.id = id or next(Sequence.counter)
+        # 0 is a valid id (engine_v1.proto, REQUESTS); only None takes the counter's.
+        self.id = id if id is not None else next(Sequence.counter)
         self.external_request_id = request_id
         self.status = SequenceStatus.WAITING
         self.type = SequenceType.DUMMY
@@ -318,6 +355,18 @@ class Sequence:
                 self.cache_seed = multimodal_cache_seed(multimodal_data)
         self.mrope_positions = mrope_positions
         self.mrope_position_delta = mrope_position_delta
+        if (
+            kv_transfer_params is not None
+            and multimodal_data is None
+            and leaves_media_on_prefill(kv_transfer_params)
+        ):
+            # A decode leg whose prefill kept the media keeps what the prefill
+            # derived from it; the scheduler never prefills it locally.
+            self.media_on_prefill_instance = True
+            self.cache_seed = kv_transfer_params["cache_seed"]
+            self.mrope_position_delta = kv_transfer_params.get(
+                "mrope_position_delta", 0
+            )
         self.num_tokens = len(self.token_ids)
         self.num_prompt_tokens = len(token_ids)
         # Host-known prefix, excluding deferred outputs and draft placeholders.
@@ -363,15 +412,16 @@ class Sequence:
         # `BlockManager._record_checkpoint_demand` at admission; this one is
         # read by `checkpoint_cut` and `checkpointers_at`, which must agree.
         self.checkpoint_demand_pos = 0
-        # Which of the two demand counters this seq has already been put
+        # Which of the three demand counters this seq has already been put
         # against. `can_allocate` re-runs for a sequence the queue keeps
-        # deferring, and the position above cannot serve as the marker for
-        # either one: a declined demand writes 0 back, so it does not remember
-        # the decline, and a decline retracts a demand the recorded counter had
-        # already taken. Both are cleared by `deallocate`, so a re-admitted
+        # deferring, and the position above cannot serve as the marker for any
+        # of them: a declined or dropped demand writes 0 back, so it does not
+        # remember why, and a decline retracts a demand the recorded counter
+        # had already taken. All are cleared by `deallocate`, so a re-admitted
         # request counts again, which it should.
         self.checkpoint_demand_counted = False
         self.checkpoint_demand_declined = False
+        self.checkpoint_demand_dropped = False
         # The demand's sibling: this prompt's own end, floored to the hash
         # grid. 0 = nowhere.
         #
@@ -408,6 +458,8 @@ class Sequence:
         # `checkpoint_end_pos` as the forward holding these reservations files
         # it: moved back onto that forward's snapshot grid. 0 when the forward
         # does not reach the anchor. Read by `StateSlotPool._anchor_of`.
+        # Without a reservation, a PAGE forward ending here uses a boundary
+        # copy from the runtime slot because shared scratch was exhausted.
         self.midstep_anchor_pos = 0
         # Where this seq last kept a checkpoint. Prefill lands on the grid so
         # this tracks it, but a speculative decode step lands wherever
@@ -444,6 +496,9 @@ class Sequence:
         # because the slots are allocated one at a time and need not be
         # adjacent — see `StateSlotPool`.
         self.state_slots: list[int] = []
+        # Batches scheduled with this seq. A checkpoint filed before another
+        # one describes a slot that has moved on; see `take_checkpoint_ops`.
+        self.num_forwards: int = 0
         # Slot the NEXT forward reads its incoming state from, when that is not
         # the slot it writes (`state_slot`). Set by BlockManager on a state fork
         # — resuming from a checkpoint, or taking one — and cleared by the
@@ -455,6 +510,16 @@ class Sequence:
         # move together through admission and load. Grouped so a joint reset
         # cannot forget a field; see `OffloadJointRecord`.
         self.offload_joint = OffloadJointRecord()
+        self.offload_loaded = False
+        self.offload_load_failed = False
+        # Tokens its tier load covers once the connector planned it.
+        self.offload_loaded_tokens = 0
+        # `hbm_cached_tokens` the planned load started from (P/D / early load
+        # publication); None until a connector plans one.
+        self.offload_load_start_tokens = None
+        # Prefix tokens `share_cache` routing credited this request when it
+        # placed it, until its rank reports what it really reused.
+        self.dp_est_cached_tokens = 0
         self.temperature = sampling_params.temperature
         self.top_k = sampling_params.top_k
         self.top_p = sampling_params.top_p

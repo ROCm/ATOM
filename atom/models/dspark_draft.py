@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2024-2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2024-2026 ATOM Project Contributors
 
 """Shared surface for the DSpark block drafters.
 
@@ -30,8 +31,9 @@ The standalone GQA drafts (Kimi-K3 DSpark GQA, MiniMax-M3.1) also share one laye
 forward, ``DSparkGQADecoderLayer``.
 """
 
+from collections.abc import Sequence
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, ClassVar
+from typing import TYPE_CHECKING, Any, ClassVar, NamedTuple
 
 import torch
 from torch import nn
@@ -42,6 +44,7 @@ from atom.utils import envs
 
 if TYPE_CHECKING:
     from atom.model_ops.spec_sampling.sparse_q_store import SparseQStore
+    from atom.quant_spec import LayerQuantConfig
 
 
 @dataclass(frozen=True)
@@ -83,6 +86,76 @@ class DraftSampling:
     #: [max_bs] fp32, the request's top-p, over the unfiltered q and
     #: intersected with top-k (aiter's rule); 1.0 is off.
     top_p: torch.Tensor
+
+
+class VocabShard(NamedTuple):
+    """This TP rank's slice of a sharded LM head: the base logits a sampler
+    is handed hold vocab ids ``start`` on only, and ``group`` (the TP group)
+    holds the rest. ``use_custom`` picks its custom all-gather."""
+
+    start: int
+    group: Any
+    use_custom: bool
+
+
+class ConcatRows(NamedTuple):
+    """Several linears' weights stacked along the output rows: one GEMM over
+    ``weight`` gives every linear's output, ``width`` columns each."""
+
+    weight: torch.Tensor  # carries the shards' `is_shuffled` layout flag
+    weight_scale: torch.Tensor
+    group_rows: int  # the native A8 weight's source block rows
+    width: int
+
+
+def concat_row_shards(shards) -> ConcatRows | None:
+    """``shards`` (linears, or row views of them: `LinearBase.make_row_view`,
+    `shard_view`) concatenated into one native A8 weight, or None where one
+    GEMM cannot stand in for them: their layouts differ (source block rows,
+    input or output width, preshuffled or not; a (16, 16)-preshuffled weight
+    permutes only within 16-row groups, so shards sharing that layout
+    concatenate in it), one is not native A8 or is dequantized to bf16, or one
+    has a bias. A DSpark draft's context K/V over several layers is one such
+    GEMM (DeepSeek-V4.1, MiniMax-M3.1)."""
+    layouts = {
+        (
+            s.native_a8_group_rows,
+            s.input_size,
+            s.output_size,
+            getattr(s.weight, "is_shuffled", False),
+        )
+        for s in shards
+    }
+    (group_rows, _, width, preshuffled), *others = layouts
+    if (
+        others
+        or group_rows is None
+        or any(s.runs_bf16 for s in shards)
+        or any(s.bias is not None for s in shards)
+    ):
+        return None
+    weight = torch.cat([s.weight for s in shards])
+    # the concatenation is a new tensor in the shards' layout: it carries their
+    # layout flag, as every loaded weight does
+    weight.is_shuffled = preshuffled
+    return ConcatRows(
+        weight, torch.cat([s.weight_scale for s in shards]), group_rows, width
+    )
+
+
+def mxfp8_input_config(lin) -> "LayerQuantConfig | None":
+    """``lin``'s quant config where it takes an MXFP8 input (a native 1x32 FP8
+    weight run as such, not dequantized to bf16): a draft builds the norm in
+    front of it with this, so the norm writes that input (`GemmaRMSNorm`'s
+    per_1x32 FP8 mode) instead of bf16 + a quantize pass. Else None. Fixed
+    when ``lin`` is built."""
+    if (
+        lin.native_a8_group_rows == 1
+        and not lin.runs_bf16
+        and lin.params_dtype == torch.float8_e4m3fn
+    ):
+        return lin.layer_quant_config
+    return None
 
 
 def linear_out(output):
@@ -228,6 +301,7 @@ class DSparkMarkovHead(nn.Module):
         base_logits: torch.Tensor,  # [B, T, V]
         anchor_ids: torch.Tensor,  # [B]
         sampling: "DraftSampling | None",
+        shard: VocabShard | None = None,
     ) -> torch.Tensor:
         """The block, left to right, each position from ``x_{k-1}`` into its
         own column of one ``[B, T + 1]`` block whose first column is the
@@ -241,18 +315,28 @@ class DSparkMarkovHead(nn.Module):
         Kimi-K3's loop: one for greedy and lossless, so the column convention
         and the noise counters cannot drift apart. V4, V4.1 and MiniMax-M3.1
         keep their own greedy loops, because their confidence head reads each
-        position's ``W1[x_{k-1}]``, which the sampled op does not produce.
-        Lossless, each row writes its q
-        straight into the row block its request owns (``sampling.q_row_base``),
-        which the accept kernel reads a step later. The branch on
-        ``sampling`` is python, so a recording holds one side; an armed
-        drafter records both (`DSparkProposer.block_greedy`).
+        position's ``W1[x_{k-1}]``, which the sampled op does not produce
+        (V4.1's sampled block takes this loop and gathers those rows after
+        it). Lossless, each row writes its q straight into the row block its
+        request owns (``sampling.q_row_base``), which the accept kernel reads a
+        step later. The branch on ``sampling`` is python, so a recording holds
+        one side; an armed drafter records both (`DSparkProposer.block_greedy`).
+
+        ``shard``: ``base_logits`` is this rank's ``[B, T, V / tp]`` slice of a
+        sharded LM head, which the sampled op keeps sharded
+        (`dspark_markov_sample_tp`); it draws and stores what it would from
+        the whole vocab. Lossless only: a greedy flavor that shards its head
+        runs its own loop.
         """
         bs, num_draft, vocab = base_logits.shape
+        if shard is not None:
+            assert sampling is not None, "only the sampled block keeps a shard"
+            vocab *= shard.group.world_size
         if sampling is not None:
             # Imported here for the reason `sample_next` gives.
             from atom.model_ops.spec_sampling.dspark_markov_sample import (
                 dspark_markov_sample,
+                dspark_markov_sample_tp,
             )
 
             # The noise counter stride is the buffer's max batch, not this
@@ -268,7 +352,7 @@ class DSparkMarkovHead(nn.Module):
                 # written twice.
                 self.sample_next(out_ids[:, k], base_logits[:, k], out_ids[:, k + 1])
                 continue
-            dspark_markov_sample(
+            args = (
                 base_logits[:, k],
                 out_ids[:, k],
                 self.markov_w1.weight,
@@ -284,6 +368,10 @@ class DSparkMarkovHead(nn.Module):
                 k * position_stride,
                 sampling.scratch,
             )
+            if shard is None:
+                dspark_markov_sample(*args)
+            else:
+                dspark_markov_sample_tp(*args, *shard)
         return out_ids[:, 1:]
 
 
@@ -320,16 +408,28 @@ class DSparkConfidenceHead(nn.Module):
         # probabilities). The checkpoint head is BF16 [1, hidden + rank]: the
         # GEMV takes it as is and accumulates and writes FP32, which is what
         # casting both operands to FP32 first would compute, minus the casts.
-        # aiter is imported here, not at module load: this module imports
-        # without it.
-        x = torch.cat([hidden_states, markov_embeds], dim=-1)
         weight, bias = self.proj.weight, self.proj.bias
+        if hidden_states.is_cuda:
+            # Triton is imported here, not at module load: this module imports
+            # without it.
+            from atom.model_ops.dspark_confidence import (
+                can_fuse_confidence,
+                fused_confidence,
+            )
+
+            if can_fuse_confidence(hidden_states, markov_embeds, weight, bias):
+                # FP32 accumulation in one launch, without the concatenated
+                # copy (its reduction order differs from the GEMM's).
+                return fused_confidence(hidden_states, markov_embeds, weight)
+        x = torch.cat([hidden_states, markov_embeds], dim=-1)
         if not x.is_cuda:
             logit = torch.nn.functional.linear(
                 x.float(), weight.float(), None if bias is None else bias.float()
             )
             return torch.sigmoid(logit).squeeze(-1)
 
+        # aiter is imported here, not at module load: this module imports
+        # without it.
         import aiter
         from aiter.tuned_gemm import tgemm
 
@@ -397,16 +497,13 @@ class AllocationCap:
         # nothing to wait for.
         self._alloc_copied = torch.cuda.Event()
 
-    def apply(
+    def upload(
         self,
         allocated_pages,  # [>= scheduled_bs] host, pages each request holds
         scheduled_bs: int,
-        block_positions: torch.Tensor,  # [running_bs, T]
-        slots: torch.Tensor,  # [running_bs, T] the block's KV write slots
-        unit: int,  # tokens one allocated page id spans
+        running_bs: int,
     ) -> torch.Tensor:
-        """Mask ``slots`` past each row's allocation; return it in tokens."""
-        running_bs = block_positions.shape[0]
+        """Each row's allocation in pages, on the device (1 on pad rows)."""
         # The host can run a step ahead of the device: the previous copy must
         # have read the pinned buffer before it is rewritten.
         self._alloc_copied.synchronize()
@@ -420,15 +517,46 @@ class AllocationCap:
         alloc = self._alloc[:running_bs]
         alloc.copy_(self._alloc_host[:running_bs], non_blocking=True)
         self._alloc_copied.record()
+        return alloc
+
+    def apply(
+        self,
+        allocated_pages,  # [>= scheduled_bs] host, pages each request holds
+        scheduled_bs: int,
+        block_positions: torch.Tensor,  # [running_bs, T]
+        slots: torch.Tensor,  # [running_bs, T] the block's KV write slots
+        unit: int,  # tokens one allocated page id spans
+    ) -> torch.Tensor:
+        """Mask ``slots`` past each row's allocation; return it in tokens."""
+        running_bs = block_positions.shape[0]
+        alloc = self.upload(allocated_pages, scheduled_bs, running_bs)
         alloc.mul_(unit)
         slots.masked_fill_(block_positions >= alloc.view(running_bs, 1), -1)
         return alloc
 
 
+def _pre_norm(norm: nn.Module, x: torch.Tensor, residual: torch.Tensor | None):
+    """``norm(x [+ residual])`` as ``(the next linear's input, its scale or
+    None, the residual)``. A norm with ``use_fused_quant`` writes the next
+    linear's quantized input, ``(q, scale, bf16 or None[, residual])``
+    (`GemmaRMSNorm._forward_fused_fp8`)."""
+    if residual is None:
+        out, residual = norm(x), x
+    else:
+        out = norm(x, residual)
+        if not norm.use_fused_quant:
+            out, residual = out
+    if not norm.use_fused_quant:
+        return out, None, residual
+    return out[0], out[1], out[-1] if len(out) == 4 else residual
+
+
 class DSparkGQADecoderLayer(nn.Module):
     """The forward of a standalone GQA draft layer: pre-norm attention, then a
     pre-norm MLP. A subclass builds ``self_attn``, ``mlp``, ``input_layernorm``
-    and ``post_attention_layernorm``."""
+    and ``post_attention_layernorm``; a norm built with the next linear's quant
+    config (``use_fused_quant``) hands that linear its quantized input, which
+    ``self_attn`` and ``mlp`` then take with ``x_scale``."""
 
     def forward(
         self,
@@ -437,14 +565,17 @@ class DSparkGQADecoderLayer(nn.Module):
         residual: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         # Residual add fused into the norm, as in Qwen3DecoderLayer.
-        if residual is None:
-            residual = hidden_states
-            hidden_states = self.input_layernorm(hidden_states)
-        else:
-            hidden_states, residual = self.input_layernorm(hidden_states, residual)
-        hidden_states = self.self_attn(positions, hidden_states)
-        hidden_states, residual = self.post_attention_layernorm(hidden_states, residual)
-        return self.mlp(hidden_states), residual
+        x, x_scale, residual = _pre_norm(self.input_layernorm, hidden_states, residual)
+        hidden_states = (
+            self.self_attn(positions, x)
+            if x_scale is None
+            else self.self_attn(positions, x, x_scale=x_scale)
+        )
+        x, x_scale, residual = _pre_norm(
+            self.post_attention_layernorm, hidden_states, residual
+        )
+        out = self.mlp(x) if x_scale is None else self.mlp(x, x_scale=x_scale)
+        return out, residual
 
     def write_context_kv(
         self,
@@ -464,7 +595,9 @@ class DSparkDraftModel(nn.Module):
     supports_block_graph = True
     # Whether the block attends through MLA decode, whose persistent metadata
     # the proposer plans. A draft that attends its block another way (MiniMax-
-    # M3.1's per-row MHA decode) builds what it reads in `prepare_paged_block`.
+    # M3.1's per-row MHA decode) builds what it reads itself: in
+    # `build_block_metadata` where `fused_block_metadata_ok()`, else in
+    # `prepare_paged_block`.
     block_attention_is_mla = True
     # A pool of the draft's own, outside the target's DCP group. None is the
     # generic pool, inside the group.
@@ -475,6 +608,12 @@ class DSparkDraftModel(nn.Module):
     #: real q? A class flag, not a probe: every flavor's head has the method.
     #: ``DSparkProposer`` binds sampling buffers only where it is set.
     supports_lossless_draft = False
+
+    #: Once lossless sampling arms, verify a sampled request's drafts as one
+    #: block (Sun et al. 2024; `ratio_verify`) rather than token by token: the
+    #: same output law, never fewer accepted drafts in expectation. A class
+    #: flag beside ``supports_lossless_draft``, set where it has been run.
+    lossless_block_verify: ClassVar[bool] = False
 
     #: The buffers the block sampler draws into, set once lossless speculative
     #: sampling arms (`DSparkLossless.bind_target`), before any warmup or
@@ -528,27 +667,33 @@ class DSparkDraftModel(nn.Module):
 
     def write_context_kv(
         self,
-        aux_concat: torch.Tensor,  # [N, target_hidden * num_target_layers]
+        taps: Sequence[torch.Tensor],  # per tap [N, target_hidden]
         positions: torch.Tensor,  # [N] absolute positions
         slot_mapping: torch.Tensor | None = None,  # [N] paged-pool slots
         pcp_num_tokens: int | None = None,
     ) -> None:
         """Absorb one target forward's hidden states into this draft's KV.
 
+        ``taps`` are the target's aux hidden states in tap order, as
+        ``Drafter.aux_for`` serves them; under PP the leading entry may be
+        several taps already joined, relayed from earlier stages. Joining
+        them is the model's business, in ``project_context``.
+
         Where those rows land -- a private rolling window, a paged pool -- is
         the layer's business, not this method's. A paged layer writes at
-        ``slot_mapping`` (see :meth:`DSparkProposer.compute_draft_kv` for which
-        slots); a window layer ignores it and reads ``cu_seqlens_q`` off the
-        live forward context.
+        ``slot_mapping`` and ``positions`` (see
+        :meth:`DSparkProposer.compute_draft_kv` for which slots); a window
+        draft (DeepSeek-V4.1's) ignores both and addresses the rows by the
+        live forward context's step, positions included.
 
         That makes the call site load-bearing: this must run while
         ``attn_metadata`` still describes the TARGET forward that produced
-        ``aux_concat``. A drafter that has already retargeted the metadata to
+        ``taps``. A drafter that has already retargeted the metadata to
         its own block pass (see ``DSparkProposer._propose_with_draft``) is
         past the point where these rows can be placed.
 
         After a PCP row-split target prefill of ``pcp_num_tokens`` rows,
-        ``aux_concat`` is only this rank's round-robin stripe of them
+        each tap is only this rank's round-robin stripe of them
         (``pcp_aux_rows``); see ``write_split_context_kv``.
         """
         from atom.utils.forward_context import get_forward_context
@@ -562,37 +707,42 @@ class DSparkDraftModel(nn.Module):
         if get_forward_context().context.is_dummy_run:
             return
         if pcp_num_tokens is not None:
-            self.write_split_context_kv(
-                aux_concat, positions, pcp_num_tokens, slot_mapping
-            )
+            self.write_split_context_kv(taps, positions, pcp_num_tokens, slot_mapping)
             return
-        ctx_hidden = self.project_context(aux_concat)
+        ctx_hidden = self.project_context(taps)
         for layer in self.context_layers:
             layer.write_context_kv(ctx_hidden, positions, slot_mapping)
 
     def write_split_context_kv(
         self,
-        aux_local: torch.Tensor,  # this PCP rank's round-robin stripe
+        taps_local: Sequence[torch.Tensor],  # this PCP rank's stripe of each tap
         positions: torch.Tensor,  # [num_tokens] absolute positions
         num_tokens: int,
         slot_mapping: torch.Tensor | None = None,
     ) -> None:
         """`write_context_kv` from this rank's stripe of the aux rows: gather
-        them, then write as usual. A draft that projects its context KV row by
-        row overrides this to gather the (smaller) KV rows instead."""
-        from atom.distributed.pcp_utils import pcp_allgather_rerange
+        every tap in one collective, then write as usual. A draft that projects
+        its context KV row by row overrides this to gather the (smaller) KV
+        rows instead."""
+        from atom.distributed.pcp_utils import pcp_allgather_rerange_many
 
-        aux = pcp_allgather_rerange(aux_local)[:num_tokens]
-        self.write_context_kv(aux, positions, slot_mapping)
+        taps = [t[:num_tokens] for t in pcp_allgather_rerange_many(list(taps_local))]
+        self.write_context_kv(taps, positions, slot_mapping)
 
-    def project_context(self, aux_concat: torch.Tensor) -> torch.Tensor:
-        """Fuse the concatenated target aux hidden states into one [N, hidden]
-        context tensor, shared by every layer: ``hidden_norm(fc(aux))``.
+    @staticmethod
+    def concat_taps(taps: Sequence[torch.Tensor]) -> torch.Tensor:
+        """The taps as one ``[N, target_hidden * num_taps]`` tensor, for a
+        projection that wants it; no copy when they arrive already joined."""
+        return taps[0] if len(taps) == 1 else torch.cat(tuple(taps), dim=-1)
+
+    def project_context(self, taps: Sequence[torch.Tensor]) -> torch.Tensor:
+        """Fuse the target aux taps into one [N, hidden] context tensor,
+        shared by every layer: ``hidden_norm(fc(concat(taps)))``.
 
         A target layer id is that layer's output, the residual stream before
         any final norm, which is what the standalone drafts are trained on.
         """
-        return self.hidden_norm(linear_out(self.fc(aux_concat)))
+        return self.hidden_norm(linear_out(self.fc(self.concat_taps(taps))))
 
     @property
     def context_layers(self):
@@ -646,16 +796,47 @@ class DSparkDraftModel(nn.Module):
         (dflash.py's standalone ``spec_generate`` demo slices
         ``[:, -block_size+1:]`` instead; no production implementation does.)
         """
-        bs = input_ids.shape[0]
-        draft_ids = input_ids.new_full((bs, num_draft), self.noise_token_id)
-        draft_ids[:, 0] = input_ids
-        hidden = self.embed_tokens(draft_ids.view(-1))
+        hidden = self.embed_block(input_ids, num_draft)
         positions = self.rope_positions(positions)
         residual = None
         for layer in self.layers:
             hidden, residual = layer(positions, hidden, residual)
         hidden, _ = self.final_norm(hidden, residual)
         return hidden
+
+    def fused_block_metadata_ok(self) -> bool:
+        """Whether ``build_block_metadata`` serves this draft's block. A draft
+        that returns True must provide it (see ``build_block_metadata``)."""
+        return False
+
+    def build_block_metadata(
+        self,
+        attn_metadata,
+        block_tables: torch.Tensor,  # [running_bs, W] page ids
+        anchor_positions: torch.Tensor,  # [running_bs] int64 out
+        block_positions: torch.Tensor,  # [running_bs, T] int64 out
+        slots: torch.Tensor,  # [running_bs, T] int64 out
+        ctx_lens: torch.Tensor,  # [running_bs] int32 out
+        allocated_pages,  # [>= scheduled_bs] host, or a device int32 tensor
+        scheduled_bs: int,
+        entry_tokens: int,
+        pad_ctx_len: int,
+        stage,  # (next_token_ids, positions, rows, ids_out): the anchors to stage
+    ) -> None:
+        """The block's whole paged metadata, anchors staged, in place of the
+        proposer's generic build and ``prepare_paged_block``; called by
+        `DSparkProposer._build_paged_block_metadata` only where
+        ``fused_block_metadata_ok()`` (MiniMax-M3.1:
+        `MiniMaxM3DSpark.build_block_metadata`)."""
+        raise NotImplementedError(type(self).__name__)
+
+    def embed_block(self, input_ids: torch.Tensor, num_draft: int) -> torch.Tensor:
+        """The default ``block_backbone``'s embedded block: ``[anchor, MASK,
+        ...]`` of width ``num_draft`` per request, ``[B*T, hidden]``."""
+        bs = input_ids.shape[0]
+        draft_ids = input_ids.new_full((bs, num_draft), self.noise_token_id)
+        draft_ids[:, 0] = input_ids
+        return self.embed_tokens(draft_ids.view(-1))
 
     def rope_positions(self, positions: torch.Tensor) -> torch.Tensor:
         """The positions the default ``block_backbone``'s layers rope at: the

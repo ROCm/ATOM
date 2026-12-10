@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026 ATOM Project Contributors
 """The V4.1 mono kernels' hand-off contracts on real builds: traced compile-only
 for gfx950 (no GPU launch), every mailbox access checked against
 ``contract``'s region tables.
@@ -11,9 +12,9 @@ table instead of building again."""
 import dataclasses
 
 import pytest
+from conftest import require_gpu_stack
 
-pytest.importorskip("aiter")
-pytest.importorskip("flydsl")
+require_gpu_stack("flydsl")
 
 from atom.models.deepseek_v41.mono import contract
 from atom.models.deepseek_v41.mono.kernels import attn_pre as k1
@@ -31,14 +32,17 @@ DRAFT_K2 = k2.LayerPostBuild(tokens=10, experts=128, topk=3, tp=4, ug_groups=1)
 
 @pytest.fixture(scope="module")
 def traces():
+    """{name: a build's trace}."""
     with pytest.MonkeyPatch.context() as patch:
         patch.setenv("ARCH", "gfx950")
-        patch.setenv("FLYDSL_RUNTIME_ENABLE_CACHE", "0")
+        launchers = {
+            "target_k1": (k1.build_attn_pre(TARGET_K1), k1.ABI),
+            "target_k2": (k2.build_layer_post(TARGET_K2), k2.ABI),
+            "draft_k1": (k1.build_attn_pre(DRAFT_K1), k1.ABI),
+            "draft_k2": (k2.build_layer_post(DRAFT_K2), k2.ABI),
+        }
         return {
-            "target_k1": trace(k1.build_attn_pre(TARGET_K1), k1.ABI),
-            "target_k2": trace(k2.build_layer_post(TARGET_K2), k2.ABI),
-            "draft_k1": trace(k1.build_attn_pre(DRAFT_K1), k1.ABI),
-            "draft_k2": trace(k2.build_layer_post(DRAFT_K2), k2.ABI),
+            name: trace(launcher, abi) for name, (launcher, abi) in launchers.items()
         }
 
 
@@ -56,7 +60,6 @@ def test_the_draft_holds(traces):
 @pytest.mark.parametrize("tok_par", [False, True], ids=["replicated", "token_parallel"])
 def test_fp4_index_layout_contract(monkeypatch, index_mfma, tok_par):
     monkeypatch.setenv("ARCH", "gfx950")
-    monkeypatch.setenv("FLYDSL_RUNTIME_ENABLE_CACHE", "0")
     key = k2.LayerPostBuild(
         tokens=12,
         index_bound_max=65536,
@@ -66,8 +69,7 @@ def test_fp4_index_layout_contract(monkeypatch, index_mfma, tok_par):
         kv_fp8=True,
         tok_par=tok_par,
     )
-    record = trace(k2.build_layer_post(key), k2.ABI)
-    check(record, contract.k2_regions(key))
+    check(trace(k2.build_layer_post(key), k2.ABI), contract.k2_regions(key))
 
 
 def _changed(decls, name, **change):

@@ -1,6 +1,7 @@
 """SGLang-ATOM Flash MTP wiring: draft rewrite, HC flatten, QSA pool mapping."""
 
-from types import SimpleNamespace
+import sys
+from types import ModuleType, SimpleNamespace
 
 import pytest
 import torch
@@ -258,6 +259,27 @@ def test_bind_qsa_caches_uses_explicit_layer_mapping(model_type, pool_layer):
     assert model._atom_qwen4_exp_qsa_bound is True
 
 
+def test_qsa_side_caches_include_kv_padding_page():
+    layer = _QsaLayer(layer_num=48)
+    model = SimpleNamespace(
+        modules=lambda: [layer], parameters=lambda: iter([torch.zeros(1)])
+    )
+    pool = _Pool(layers=1)
+    pool._bufs[0] = (torch.zeros(128, 2, 4), torch.zeros(128, 2, 4))
+    fb = SimpleNamespace(token_to_kv_pool=pool, page_size=64)
+    config = SimpleNamespace(
+        hf_config=SimpleNamespace(
+            model_type="qwen4_exp_mtp", indexer_compress_ratio=4, indexer_head_dim=8
+        )
+    )
+    bind_qsa_caches(model, fb, config)
+    k, v, raw, compressed = layer.bound
+    assert k.shape[0] == v.shape[0] == raw.shape[0] == compressed.shape[0] == 2
+    # The last physical page remains addressable despite pool.size == 64.
+    raw[1].fill_(7)
+    assert raw[1].min() == 7
+
+
 def test_target_qsa_missing_layer_does_not_fall_back_to_zero():
     layer = _QsaLayer(layer_num=48)
     model = SimpleNamespace(
@@ -371,6 +393,54 @@ def test_qwen4_gfx950_bf16_hipblaslt_falls_back_to_torch():
         bf16_config_avoiding_gfx950_hipblaslt(flydsl, qwen4=True, gfx="gfx950")
         is flydsl
     )
+
+
+def test_qwen4_gfx950_bf16_bypass_reads_the_gpu_arch_once(monkeypatch):
+    """The installed config hook runs on every BF16 GEMM. It queries the device
+    properties once per process and still rewrites each hipBLASLt row."""
+    arch = {"name": "gfx950:sramecc+:xnack-"}
+    queries = []
+
+    def device_properties(index):
+        queries.append(index)
+        return SimpleNamespace(gcnArchName=arch["name"])
+
+    tuned = {"libtype": "hipblaslt", "solidx": 21738, "kernelName": ""}
+    tuned_gemm = SimpleNamespace(get_GEMM_A16W16_config=lambda **kwargs: tuned)
+    fake_aiter = ModuleType("aiter")
+    fake_aiter.tuned_gemm = tuned_gemm
+    monkeypatch.setitem(sys.modules, "aiter", fake_aiter)
+    monkeypatch.setattr(torch.version, "hip", "7.2", raising=False)
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(torch.cuda, "get_device_properties", device_properties)
+    monkeypatch.setattr(rocm_patch, "_qwen4_exp_hip", True)
+    rocm_patch._live_gfx.cache_clear()
+    try:
+        rocm_patch._install_gfx950_bf16_hipblaslt_bypass()
+        lookup = tuned_gemm.get_GEMM_A16W16_config
+        for _ in range(5):
+            assert lookup(M=1056, N=324, K=10240) == {
+                "libtype": "torch",
+                "solidx": 0,
+                "kernelName": "",
+            }
+        assert queries == [0]
+        assert tuned["libtype"] == "hipblaslt"
+
+        # Other models keep their hipBLASLt rows; no further device query.
+        monkeypatch.setattr(rocm_patch, "_qwen4_exp_hip", False)
+        assert lookup(M=1056, N=324, K=10240) is tuned
+        assert queries == [0]
+
+        # A gfx942 process (fresh cache) keeps the row.
+        monkeypatch.setattr(rocm_patch, "_qwen4_exp_hip", True)
+        arch["name"] = "gfx942:sramecc+:xnack-"
+        rocm_patch._live_gfx.cache_clear()
+        assert lookup(M=1056, N=324, K=10240) is tuned
+        assert lookup(M=2112, N=513, K=2560) is tuned
+        assert queries == [0, 0]
+    finally:
+        rocm_patch._live_gfx.cache_clear()
 
 
 def test_hip_topk1_tree_build_uses_triton_only_for_qwen4_exp():
@@ -573,3 +643,52 @@ def test_draft_qsa_covers_the_graph_bucket_without_a_request_limit(monkeypatch):
     bridge._ensure_draft_qsa(torch.device("cpu"), block_size=64, ctx_len=8192)
     assert seen["max_bs"] == 64
     assert seen["max_tokens"] == 64 * 5
+
+
+@pytest.mark.parametrize(
+    "mode, native_qsa, built",
+    [
+        # Target prefill and, on the draft runner, the draft prefill.
+        ("EXTEND", True, []),
+        ("MIXED", True, []),
+        ("TARGET_VERIFY", True, []),
+        ("DRAFT_EXTEND_V2", True, []),
+        ("DECODE", True, ["decode", "fixup"]),
+        ("EXTEND", False, ["extend", "fixup"]),
+    ],
+    ids=["extend", "mixed", "verify", "draft-extend-v2", "decode", "not-qsa"],
+)
+def test_native_qsa_extend_builds_no_flashinfer_tables(
+    monkeypatch, mode, native_qsa, built
+):
+    """QSA reads none of the MHA tables; building them costs a host sync."""
+    from sglang.srt.model_executor.forward_batch_info import ForwardMode
+
+    from atom.plugin.sglang.attention_backend.full_attention.full_attention_backend import (
+        ATOMAttnBackendForSgl,
+    )
+
+    calls = []
+    for name, tag in (
+        ("_init_forward_metadata_decode", "decode"),
+        ("_init_forward_metadata_extend", "extend"),
+        ("_fixup_page_table", "fixup"),
+    ):
+        monkeypatch.setattr(
+            ATOMAttnBackendForSgl,
+            name,
+            lambda self, forward_batch, tag=tag: calls.append(tag),
+        )
+    backend = ATOMAttnBackendForSgl.__new__(ATOMAttnBackendForSgl)
+    backend._atom_native_qsa = native_qsa
+    backend.use_mla = False
+    backend.forward_metadata = None
+
+    backend.init_forward_metadata(
+        SimpleNamespace(forward_mode=ForwardMode[mode], batch_size=2, spec_info=None)
+    )
+
+    assert calls == built
+    if not built:
+        assert backend.forward_metadata.kv_indices is None
+        assert backend.forward_metadata.kv_indptr is None

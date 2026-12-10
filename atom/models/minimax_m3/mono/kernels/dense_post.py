@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026 ATOM Project Contributors
 """``dense_post``: one MiniMax-M3 dense layer past its attention, o_proj through
 the MLP's FFN reduce.
 
@@ -43,16 +44,17 @@ from atom.models.minimax_m3.mono.layout import (
     sym_layout,
 )
 from atom.models.minimax_m3.mono.sources import SOURCES
-from atom.mono.device.ops import block_max as block_max_of
+from atom.mono.device.lane_max import block_amax as block_amax_of
 from atom.mono.device.ops import kernel_symbol, launcher, load_ptr64
 from atom.mono.device.stamps import stamp as stamp_point
 from atom.mono.device.stamps import stamp_begin, stamp_flush
 from atom.mono.device.sync import Mailbox, preg, sreg
-from atom.mono.plan.build_key import key_tuple, symbol_params
+from atom.mono.plan.build_key import key_tuple, parallel_tag, symbol_params
 from atom.mono.plan.execution import BLOCKS, THREADS, WAVES, first_task
 from atom.mono.plan.trace import enter_stage
 from atom.mono.runtime.abi import KernelAbi
 from atom.mono.runtime.debug import region_ids
+from atom.mono.runtime.kernels import builds
 
 # The launch goes on the caller's current stream (graph capture included).
 _CURRENT_STREAM = fx.Stream(None)
@@ -74,7 +76,7 @@ DENSE_TL_POINTS = 16
 class DensePostBuild:
     """Every parameter of a dense_post build (``atom.mono.plan.build_key``)."""
 
-    npes: int = field(metadata={"sym": "tp"})
+    npes: int  # the symbol's parallel tag (``parallel_tag``)
     tokens: int = field(metadata={"sym": "s"})
     index_heads: int = field(metadata={"sym": "ih"})
     timeline: bool = field(metadata={"sym": "tl"})
@@ -85,29 +87,23 @@ class DensePostBuild:
     debug: bool
 
 
-def build_dense_post_kernel(
-    npes: int,
-    eps: float,
-    swiglu_alpha: float,
-    swiglu_beta: float,
-    swiglu_limit: float,
-    tokens: int = 1,
-    debug: bool = False,
-    index_heads: int = 1,
-    timeline: bool = False,
-):
-    """``@flyc.jit`` launcher of dense_post for one rank of an ``npes``-way TP
-    group and a decode step of ``tokens`` (<= MAX_TOKENS) rows. ``debug``: every
+@builds(DensePostBuild, DENSE_POST_ABI)
+def build_dense_post_kernel(key: DensePostBuild):
+    """``@flyc.jit`` launcher of dense_post build ``key``: one rank of an
+    ``npes``-way TP group and a decode step of ``tokens`` (<= MAX_TOKENS)
+    rows. ``debug``: every
     mailbox wait bounded, a wait that gives up recorded in scratch ``diag``,
     its region numbered as the step's sparse layer kernels (built for
     ``index_heads``) number theirs. ``timeline``: stage stamps into ``tl``
     (``DENSE_TL_POINTS``)."""
+    npes, tokens, eps, debug = key.npes, key.tokens, key.eps, key.debug
+    swiglu_alpha, swiglu_beta = key.swiglu_alpha, key.swiglu_beta
+    swiglu_limit, index_heads, timeline = (
+        key.swiglu_limit,
+        key.index_heads,
+        key.timeline,
+    )
     assert 1 <= tokens <= MAX_TOKENS
-    key = DensePostBuild(
-        npes=npes, tokens=tokens, index_heads=index_heads, timeline=timeline, eps=eps,
-        swiglu_alpha=swiglu_alpha, swiglu_beta=swiglu_beta, swiglu_limit=swiglu_limit,
-        debug=debug,
-    )  # fmt: skip
     build_key = key_tuple(key, SOURCES)  # the launcher references it: keyed
     # a debug build's wait records name a region by its ``region_id``
     REGION_IDS = region_ids(diag_region_names(tokens, index_heads))
@@ -131,7 +127,9 @@ def build_dense_post_kernel(
         misc: fx.Array[fx.Float32, O_ROWS * MAX_TOKENS, 16]  # a task's output rows
         tls: fx.Array[fx.Int64, DENSE_TL_POINTS if timeline else 1, 16]
 
-    kernel_name = kernel_symbol("minimax_m3_mono_dense_post", **symbol_params(key))
+    kernel_name = kernel_symbol(
+        "minimax_m3_mono_dense_post", **symbol_params(key), **parallel_tag(key.npes)
+    )
 
     # every builder name, for the stage factories
     _bc = dict(locals())
@@ -195,14 +193,17 @@ def build_dense_post_kernel(
             """``timeline``: this CTA passing point k (``atom.mono.device.stamps``)."""
             stamp_point(timeline, tls, tid, k)
 
-        def block_max(v):
-            return block_max_of(v, lane, wave, red)
+        def block_amax(v):
+            return block_amax_of(v, lane, wave, red)
 
         # each wave pushes to one peer
         peer_dst = load_ptr64(peers, fx.min(wave, W - 1))
 
         def peer_addr(w):
             return load_ptr64(peers, w)
+
+        # read by the shared o_proj stage: the dense layers' o_proj input is per-token fp8
+        attn_mxfp8 = False
 
         def start(name):
             return first_task(bid, BASE[name])
@@ -217,7 +218,7 @@ def build_dense_post_kernel(
                 i = lane + 64 * c
                 if to & (i < half * tokens):
                     mb_put_bf(
-                        preg(peer_dst, SY[region], region),
+                        preg(peer_dst, SY, region),
                         (rank * MAX_TOKENS + i // half) * HIDDEN
                         + row0
                         + (i % half) * 2,

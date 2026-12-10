@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2024-2025, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2024-2025 ATOM Project Contributors
 
 """Shared machinery for ATOM's dense and hybrid offload families.
 
@@ -24,6 +25,7 @@ from concurrent.futures import ThreadPoolExecutor
 import numpy as np
 import torch
 
+from atom.kv_transfer import progress_doorbell
 from atom.kv_transfer.disaggregation.types import (
     ConnectorCompletion,
     KVConnectorOutput,
@@ -238,6 +240,26 @@ def build_offload_engine(
     return engine, cfg, meta
 
 
+class LoadExecutor(ThreadPoolExecutor):
+    """The load pool: every job rings the KV progress doorbell when it ends
+    (where the worker's engine serves one, `progress_doorbell.connect`; a plain
+    pool otherwise).
+
+    A load job records its terminal result (`_done_load` / `_failed_load`)
+    before it returns, so the ring follows the record; `get_finished` rearms
+    the doorbell before it drains them.
+    """
+
+    def submit(self, fn, /, *args, **kwargs):
+        future = super().submit(fn, *args, **kwargs)
+        future.add_done_callback(_ring_kv_progress)
+        return future
+
+
+def _ring_kv_progress(_future) -> None:
+    progress_doorbell.ring()
+
+
 class OffloadWorkerMixin:
     """Executor plumbing + completion reporting shared by offload workers.
 
@@ -290,7 +312,13 @@ class OffloadWorkerMixin:
         self._save_executor = ThreadPoolExecutor(
             max_workers=n_save, thread_name_prefix=f"{thread_name_prefix}-save"
         )
-        self._load_executor = ThreadPoolExecutor(
+        # The engine decided whether rings are consumed (`progress_doorbell.serve`):
+        # its channel's address, or None.
+        if progress_doorbell.connect(config.kv_progress_doorbell_addr):
+            load_pool = LoadExecutor
+        else:
+            load_pool = ThreadPoolExecutor
+        self._load_executor = load_pool(
             max_workers=n_load, thread_name_prefix=f"{thread_name_prefix}-load"
         )
         self._lock = threading.Lock()
@@ -491,6 +519,9 @@ class OffloadWorkerMixin:
             self._done_save.add(self._save_completion_id(req))
 
     def get_finished(self) -> KVConnectorOutput:
+        # Before the drain: a load recorded after this either is in this answer
+        # or rings the doorbell again (`progress_doorbell`).
+        progress_doorbell.rearm()
         with self._lock:
             dl, fl, ds = self._drain_common_completions_locked()
             completions = set(self._connector_completions)
@@ -564,6 +595,9 @@ class OffloadSchedulerMixin(ABC):
     # halfway through a lookup. `_remember_tier_hit` replaces the None with a
     # per-instance dict on first use.
     _tier_hit_memo: dict | None = None
+    # The smallest tier hit worth loading; a scheduler sets its configuration's
+    # value (`offcfg.min_load_tokens`) in `__init__`.
+    _min_load_tokens: int = offcfg.DEFAULT_MIN_LOAD_TOKENS
     _tier_memo_steps = 32
     _tier_retry_steps = 32
     total_lookups_skipped_by_memo = 0
@@ -1008,7 +1042,7 @@ class OffloadSchedulerMixin(ABC):
     ) -> bool:
         boundary = ((hbm + chunk - 1) // chunk) * chunk
         remaining_after_boundary = lmc - boundary
-        min_load = int(getattr(self, "_min_load_tokens", 8192))
+        min_load = int(self._min_load_tokens)
         if boundary <= hbm or not tier_load_tokens(hbm, lmc, chunk, min_load):
             return False
 
@@ -1134,7 +1168,7 @@ class OffloadSchedulerMixin(ABC):
         seq.offload_loaded_tokens = hbm
         self._perf_bump("skip_" + reason)
         self._perf_bump("skip_tokens_" + reason, max(0, lmc - hbm))
-        min_load = int(getattr(self, "_min_load_tokens", 8192))
+        min_load = int(self._min_load_tokens)
         logger.debug(
             "[OFFLOAD-LOAD-SKIP] seq=%s hbm_cached=%d lmc_cached=%d "
             "need=%d min_load=%d chunk=%d reason=%s",

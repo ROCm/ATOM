@@ -1,4 +1,6 @@
 # SPDX-License-Identifier: MIT
+# Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026 ATOM Project Contributors
 """Present a ``VllmConfig`` as the config ATOM's offload path expects.
 
 ATOM's offload code was written against ``atom.config.Config``. It reads a
@@ -13,6 +15,8 @@ vLLM installed.
 """
 
 from typing import Any
+
+from atom.kv_transfer.disaggregation.factory import KVConnectorFactory
 
 # vLLM spells its KV cache dtype in its own vocabulary; ATOM indexes
 # ``aiter.dtypes.d_dtypes`` with its own. Only the values a KV cache can
@@ -213,6 +217,10 @@ class OffloadConfigShim:
             vllm_config, _PAGE_GEOMETRY_ATTR, None
         ) or _page_hf_geometry(self.hf_config, v41=is_v41)
 
+        # vLLM runs the workers: no ATOM engine serves them a KV progress
+        # doorbell (`progress_doorbell.serve`).
+        self.kv_progress_doorbell_addr = None
+
         self.parallel_config = parallel_config
         self.pipeline_parallel_size = int(
             getattr(parallel_config, "pipeline_parallel_size", 1) or 1
@@ -251,6 +259,9 @@ class OffloadConfigShim:
         # from the checkpoint image the transfer carries, so the MP layout
         # registers image groups (`stores_state_images`).
         self.state_replay_tokens = 0
+        # What `Config` settles for native ATOM: the env override, else the
+        # tier's own default.
+        self.offload_min_load_tokens = KVConnectorFactory.resolve_min_load_tokens(self)
 
     @property
     def offload_speculative_config(self) -> Any:

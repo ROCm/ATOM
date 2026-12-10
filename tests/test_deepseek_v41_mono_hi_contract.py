@@ -1,19 +1,20 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026 ATOM Project Contributors
 """The V4.1 hi programs' hand-off contracts and memory model on real builds (``hi_contract``): traced compile-only
 for gfx950 (no GPU launch), every program of the one-request width (each layer kind, the verify head, the Engram
 token-only launch, the DSpark context write and the draft's one-request plan) checked at every served TP size in
-every FP4 index layout, its Linear fits derived and held to the frozen table. The engine's builds at load
-skip these checks (FlyDSL's disk cache); this is where they run. Every served width:
+the "mfma" FP4 index layout and at TP4 in "preshuffle" (``CASES``), its Linear fits derived and held to the frozen
+table. The programs' imports take aiter's FP8 dtype, which probes a GPU's arch, so the module skips where the GPU
+stack cannot run. The engine's builds at load skip these checks (``hi.emit.compile.serving``); this is where they run. Every served width:
 ``python -m atom.models.deepseek_v41.mono.hi_contract CONFIG.json``."""
 
 from pathlib import Path
 
 import pytest
+from conftest import require_gpu_stack
 
-pytest.importorskip("aiter")
-pytest.importorskip("flydsl")
-pytest.importorskip("triton")
+require_gpu_stack("aiter", "flydsl", "triton")
 
 from atom.models.deepseek_v41.mono import hi_contract
 from atom.models.deepseek_v41.mono.hi_gate import INDEX_LAYOUTS, SERVED_TPS
@@ -21,8 +22,15 @@ from atom.models.deepseek_v41.mono.hi_gate import INDEX_LAYOUTS, SERVED_TPS
 CONFIG = Path(__file__).parent / "models" / "deepseek_v41" / "fixtures" / "config.json"
 
 
-@pytest.mark.parametrize("layout", INDEX_LAYOUTS)
-@pytest.mark.parametrize("tp", SERVED_TPS)
+# Every served TP in "mfma" (gfx950's serving default); "preshuffle" at TP4 only. The layout is the index sources'
+# ``INDEX_KLAYOUT`` knob alone (``hi_compose._program``): the other programs are the same in both layouts, and each
+# check traces and compiles every program anew (about a minute a case), so the second layout is checked once.
+PRESHUFFLE_TP = 4
+CASES = [(tp, "mfma") for tp in SERVED_TPS] + [(PRESHUFFLE_TP, "preshuffle")]
+assert set(INDEX_LAYOUTS) == {layout for _, layout in CASES}
+
+
+@pytest.mark.parametrize(("tp", "layout"), CASES)
 def test_the_one_request_programs_hold(monkeypatch, tmp_path, tp, layout):
     # (FlyDSL's runtime cache dir: its compiled programs and the hi fit cache, ``linear.fit_cache``)
     monkeypatch.setenv("FLYDSL_RUNTIME_CACHE_DIR", str(tmp_path / "flydsl"))

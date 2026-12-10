@@ -1,4 +1,6 @@
 # SPDX-License-Identifier: MIT
+# Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026 ATOM Project Contributors
 # Core pipeline-parallel unit tests (GPU-free).
 
 import argparse
@@ -13,76 +15,81 @@ from unittest.mock import MagicMock
 import pytest
 import torch
 import zmq
+from aiter_stub import stubbed_aiter
+from conftest import MockConfig
 from torch import nn
 
-# pp_comm imports aiter.dist.parallel_state and aiter.ops.communication, which
-# need a GPU build; stub them so the wrapper logic can be tested on CPU.
-# The top-level name is taken back down below.
-_stubbed: list[str] = []
-for _name, _mod in (
-    ("aiter", types.ModuleType("aiter")),
-    ("aiter.ops", types.ModuleType("aiter.ops")),
-    ("aiter.dist", types.ModuleType("aiter.dist")),
-):
-    if _name not in sys.modules:
-        sys.modules[_name] = _mod
-        _stubbed.append(_name)
-
-_ps_stub = sys.modules.get("aiter.dist.parallel_state") or types.ModuleType(
-    "aiter.dist.parallel_state"
-)
-for _fn in (
-    "get_pp_group",
-    "get_tp_group",
-    "init_distributed_environment",
-    "ensure_model_parallel_initialized",
-    "_split_tensor_dict",
-):
-    if not hasattr(_ps_stub, _fn):
-        setattr(_ps_stub, _fn, MagicMock())
-sys.modules["aiter.dist.parallel_state"] = _ps_stub
-
-_comm_stub = sys.modules.get("aiter.ops.communication") or types.ModuleType(
-    "aiter.ops.communication"
-)
-if not hasattr(_comm_stub, "set_custom_all_reduce"):
-    _comm_stub.set_custom_all_reduce = lambda *a, **k: None
-sys.modules["aiter.ops.communication"] = _comm_stub
-
-from atom.config import Config
-from atom.distributed import pp_comm
-from atom.distributed.pp_transport import PPStageTransport
-from atom.model_engine.arg_utils import EngineArgs
-from atom.model_engine.dynamic_chunking import ChunkSizePredictor
-from atom.model_engine.scheduler import (
-    ChunkKind,
-    ScheduledBatch,
-    ScheduledBatchOutput,
-    Scheduler,
-)
-from atom.model_engine.sequence import Sequence, SequenceStatus, SequenceType
-from atom.models.utils import (
-    IntermediateTensors,
-    PPMissingLayer,
-    get_pp_indices,
-    make_layers,
-    pp_holds_embedding,
-)
-from tests.conftest import MockConfig
-
-# Drop the top-level name now that the imports above are bound. The submodules
-# stay -- the connectors reach for them lazily, at call time -- but `aiter`
-# itself has no reader here, and leaving it is what made
-# `pytest.importorskip("aiter")` succeed in every module collected after this
-# one: the skip did not fire, and the real `from aiter import ...` inside the
-# module under test then raised ImportError during collection, which takes the
-# whole run down instead of skipping one file.
-if "aiter" in _stubbed:
-    del sys.modules["aiter"]
+# pp_comm binds `aiter.dist.parallel_state` and `aiter.ops.communication` names
+# at import, which need a GPU build: import it against stand-ins so the
+# wrapper logic can be tested on CPU.
+with stubbed_aiter("aiter.ops", "aiter.ops.communication"):
+    from atom.config import Config
+    from atom.distributed import pp_comm
+    from atom.distributed.pp_transport import PPStageTransport
+    from atom.model_engine.arg_utils import EngineArgs
+    from atom.model_engine.dynamic_chunking import ChunkSizePredictor
+    from atom.model_engine.scheduler import (
+        ChunkKind,
+        ScheduledBatch,
+        ScheduledBatchOutput,
+        Scheduler,
+    )
+    from atom.model_engine.sequence import Sequence, SequenceStatus, SequenceType
+    from atom.models.utils import (
+        IntermediateTensors,
+        PPMissingLayer,
+        get_pp_indices,
+        make_layers,
+        pp_holds_embedding,
+    )
 
 # ---------------------------------------------------------------------------
 # Layer partition
 # ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "disabled,expected_enabled,device_communicators",
+    [(False, True, True), (True, False, False)],
+)
+def test_pp_init_applies_custom_all_reduce_policy_before_dist_init(
+    monkeypatch, disabled, expected_enabled, device_communicators
+):
+    events = []
+    monkeypatch.setattr(
+        pp_comm,
+        "set_custom_all_reduce",
+        lambda enabled: events.append(("custom_ar", enabled)),
+    )
+    monkeypatch.setattr(
+        pp_comm,
+        "init_distributed_environment",
+        lambda **kwargs: events.append(("dist", kwargs["local_rank"])),
+    )
+    monkeypatch.setattr(
+        pp_comm,
+        "ensure_model_parallel_initialized",
+        lambda *_args, **kwargs: events.append(
+            ("model_parallel", kwargs["device_communicators"])
+        ),
+    )
+
+    pp_comm.init_pp_aware_dist_env(
+        tensor_model_parallel_size=2,
+        pipeline_model_parallel_size=1,
+        global_rank=0,
+        world_size=2,
+        distributed_init_method="tcp://127.0.0.1:12345",
+        local_rank=3,
+        disable_custom_all_reduce=disabled,
+        device_communicators=device_communicators,
+    )
+
+    assert events == [
+        ("custom_ar", expected_enabled),
+        ("dist", 3),
+        ("model_parallel", device_communicators),
+    ]
 
 
 class _RealLayer(nn.Module):
@@ -721,6 +728,66 @@ def test_decode_inflight_block():
     assert seq.id in batch3.req_ids
 
 
+def test_mixed_batch_keeps_a_middle_chunk_out_of_flight():
+    """A mixed batch is `[prefill | decode]`. Its decode rows and final-chunk
+    prefill rows yield a token; a middle-chunk prefill row does not, so it is
+    neither blocked nor released by this batch -- only by its final chunk's."""
+    from types import SimpleNamespace
+
+    batch = SimpleNamespace(
+        req_ids=[1, 2, 3, 4],
+        total_seqs_num_prefill=2,
+        total_seqs_num_decode=2,
+        is_final_chunk=[False, True, False, False],
+    )
+    assert list(Scheduler._pp_inflight_req_ids(batch)) == [2, 3, 4]
+
+    sched = Scheduler(_pp_config())
+    sched._inflight_token_block.add(1)  # held by its final-chunk batch
+    sched.release_pp_inflight(batch)
+    assert 1 in sched._inflight_token_block
+
+
+def test_mixed_middle_chunk_completing_first_keeps_its_seq_blocked():
+    """valarLip's PP + mixed case, end to end. Batch M carries A's middle chunk
+    beside a decode, batch F A's final chunk. If M completes first, A must stay
+    blocked until F's token is back: it was advanced past its prompt when F was
+    scheduled, so decoding it now would read a stale token and position."""
+    cfg = _pp_config(enable_mixed_prefill_decode=True, max_num_batched_tokens=64)
+    sched = Scheduler(cfg)
+    block = cfg.kv_cache_block_size
+    d = _make_seq(16, block_size=block)
+    sched.add(d)
+    sched.schedule()  # d's whole prompt
+    d.token_ids.append(42)  # its token came back: d now decodes
+    d.num_tokens += 1
+    d.type = SequenceType.DECODE
+
+    a = _make_seq(100, block_size=block)
+    sched.add(a)
+    m, _ = sched.schedule()
+    assert m.is_mixed and m.req_ids == [a.id, d.id]
+    assert m.is_final_chunk[0] is False
+    sched.mark_pp_inflight(m)
+
+    f = None
+    for _ in range(4):
+        batch, _ = sched.schedule()
+        sched.mark_pp_inflight(batch)
+        if a.id in batch.req_ids and batch.is_final_chunk[batch.req_ids.index(a.id)]:
+            f = batch
+            break
+    assert f is not None
+
+    sched.release_pp_inflight(m)  # M completes before F
+    assert a.id in sched._inflight_token_block
+    batch, _ = sched.schedule()
+    assert a.id not in batch.req_ids
+
+    sched.release_pp_inflight(f)
+    assert a.id not in sched._inflight_token_block
+
+
 def test_multiple_seqs_partial_and_final():
     cfg = _pp_config(max_num_batched_tokens=200)
     sched = Scheduler(cfg)
@@ -756,6 +823,48 @@ def test_middle_chunk_output_discarded():
     initial_num_tokens = seq.num_tokens
     sched.postprocess(list(seqs1.values()), fwd_out, batch=batch1)
     assert seq.num_tokens == initial_num_tokens
+
+
+def test_mixed_batch_keeps_the_decode_token_under_pp():
+    """A mixed batch's decode rows are not middle chunks.
+
+    `is_final_chunk` is padded with False for the decode rows that trail the
+    prefill rows; the advance-on-schedule loop read those as middle chunks and
+    dropped every decode row's sampled token on every mixed step.
+    """
+    import numpy as np
+
+    cfg = _pp_config(max_num_batched_tokens=100, enable_mixed_prefill_decode=True)
+    sched = Scheduler(cfg)
+
+    def output(batch):
+        n = len(batch.req_ids)
+        return ScheduledBatchOutput(
+            req_ids=list(batch.req_ids),
+            token_ids=[(42,)] * n,
+            num_rejected=np.zeros(n, dtype=np.int32),
+            num_bonus=np.zeros(n, dtype=np.int32),
+            draft_token_ids=None,
+            is_deferred_out=False,
+        )
+
+    decoding = _make_seq(32, block_size=cfg.kv_cache_block_size)
+    sched.add(decoding)
+    batch1, seqs1 = sched.schedule()
+    sched.postprocess(list(seqs1.values()), output(batch1), batch=batch1)
+
+    prefilling = _make_seq(300, block_size=cfg.kv_cache_block_size)
+    sched.add(prefilling)
+    batch2, seqs2 = sched.schedule()
+    assert batch2.is_mixed
+    assert batch2.req_ids == [prefilling.id, decoding.id]
+    assert batch2.is_final_chunk == [False, False]  # middle chunk + decode pad
+
+    decode_tokens = decoding.num_tokens
+    prompt_tokens = prefilling.num_tokens
+    sched.postprocess(list(seqs2.values()), output(batch2), batch=batch2)
+    assert decoding.num_tokens == decode_tokens + 1
+    assert prefilling.num_tokens == prompt_tokens  # the middle chunk's is dropped
 
 
 @pytest.mark.parametrize(
@@ -844,11 +953,29 @@ def test_the_fill_probe_sizes_a_waiting_request_as_admission_will():
     sched.add(_make_seq(10000))
     _with_census(sched)
 
-    assert sched._local_prefill_pending_work() == (True, 256)
+    assert sched._local_prefill_pending_work(limits=sched._prefill_limits()) == (
+        True,
+        256,
+        1,
+        False,
+    )
     assert not sched._dynamic_chunking_counts
     batch, _ = sched.schedule()
     assert batch.total_tokens_num == 256
     assert sched._dynamic_chunking_counts == {"sweep": 1}
+
+
+def test_the_ramps_own_probe_leaves_the_sizing_report_alone():
+    # On a tick with no coalescer probe to reuse (DP>1) the ramp probes itself;
+    # like the fill probe it sizes the request as admission will and must not
+    # count in the sizing report.
+    sched = _calibrating_sched(max_num_batched_tokens=1024)
+    sched.add(_make_seq(10000))
+    _with_census(sched)
+
+    found = sched._prefill_probe(sched._prefill_limits(), None)
+    assert found == (True, 256, 1, False) and found.fresh == 1
+    assert not sched._dynamic_chunking_counts
 
 
 def test_calibration_gives_up_when_the_sweep_arms_collapse():
@@ -1236,7 +1363,7 @@ def _prefill_ids(sched):
 
 def test_held_seq_is_skipped_by_both_prefill_scans():
     sched, seq, _, _ = _held_after_first_chunk()
-    pending, _ = sched._local_prefill_pending_work()
+    pending = sched._local_prefill_pending_work(limits=sched._prefill_limits())[0]
     assert not pending, "the probe counted a held chunk as pending work"
     assert seq.id not in _prefill_ids(sched)
     assert seq.id in sched._checkpoint_holds
@@ -1283,7 +1410,8 @@ def test_head_flushes_a_held_chunk_when_its_ack_arrives():
     sched.mark_pp_inflight(batch)
     core = PPEngineCoreProc.__new__(PPEngineCoreProc)
     core.scheduler = sched
-    core.pp_size = 1  # the in-flight chunk fills the window: schedule nothing
+    # The in-flight chunk fills the window: schedule nothing.
+    core.pp_size = core.pp_max_inflight = 1
     core._in_flight = deque([(batch, seqs, False)])
     core._pending_prefix_hash = deque()
     core._defer_prefix_hash = True

@@ -31,7 +31,12 @@ concurrency:
   # Keep scheduled main runs from blocking push-triggered validation.
   # Approval runs queue behind existing work. Other reviews get their own
   # group so they cannot replace a pending approval run in GitHub's queue.
-  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}-${{ github.event.pull_request.number && 'pr' || github.event_name }}${{ github.event_name == 'pull_request_review' && github.event.review.state != 'approved' && format('-review-{0}', github.run_id) || '' }}
+  # Likewise every label event except the one that opens the gate -- adding
+  # ci:atom, or ci:full to a PR without ci:atom (check_label_event in the gate
+  # script) -- so an unrelated label can never cancel running heavy CI. The
+  # ci-gate and gate jobs' names repeat this test; keep all three in sync with
+  # CI_GATE_LABELS.
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}-${{ github.event.pull_request.number && 'pr' || github.event_name }}${{ github.event_name == 'pull_request_review' && github.event.review.state != 'approved' && format('-review-{0}', github.run_id) || '' }}${{ github.event_name == 'pull_request' && github.event.action == 'labeled' && !(github.event.label.name == 'ci:atom' || (github.event.label.name == 'ci:full' && !contains(github.event.pull_request.labels.*.name, 'ci:atom'))) && format('-noop-{0}', github.run_id) || '' }}
   cancel-in-progress: ${{ github.ref != 'refs/heads/main' && github.event_name != 'pull_request_review' }}
 
 env:
@@ -44,7 +49,10 @@ env:
 
 jobs:
   ci-gate:
-    name: Check Heavy CI Gate
+    # A no-op label run (the -noop- concurrency group above) is named apart from
+    # its first job on, so an approval can tell it from the PR group's runs
+    # when it looks for a pending run it replaced (CI_GATE_NOOP_JOB).
+    name: ${{ github.event_name == 'pull_request' && github.event.action == 'labeled' && !(github.event.label.name == 'ci:atom' || (github.event.label.name == 'ci:full' && !contains(github.event.pull_request.labels.*.name, 'ci:atom'))) && 'Check Heavy CI Gate (no-op label)' || 'Check Heavy CI Gate' }}
     runs-on: ubuntu-latest
     permissions:
       actions: read
@@ -57,6 +65,18 @@ jobs:
       smoke_requested: ${{ steps.gate.outputs.smoke_requested }}
       pr_check_takeover: ${{ steps.gate.outputs.pr_check_takeover }}
     steps:
+      - name: Authorize manual run
+        if: ${{ github.event_name == 'workflow_dispatch' }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          ACTOR: ${{ github.triggering_actor }}
+        run: |
+          allowed="$(gh api "repos/${GITHUB_REPOSITORY}/collaborators/${ACTOR}/permission" \
+            --jq '.user.permissions.admin or .user.permissions.maintain')"
+          if [ "${allowed}" != "true" ]; then
+            echo "::error::A manual run of ${GITHUB_WORKFLOW} needs the maintain or admin role; ${ACTOR} has neither. Ask a maintainer to trigger it."
+            exit 1
+          fi
       - name: Checkout ATOM repo
         uses: actions/checkout@v6
 
@@ -65,25 +85,32 @@ jobs:
         env:
           CI_GATE_WORKFLOW: atom-test.yaml
           CI_GATE_PR_CHECK_JOB: Offline inference smoke test
+          CI_GATE_NOOP_JOB: Check Heavy CI Gate (no-op label)
           CI_GATE_LABELS: ci:full,ci:atom
+          # What can change this workflow's PR run: the product code it tests,
+          # every area a PR run may execute (ci_gate/suites.py RUN_AREAS) and
+          # this workflow. Unit tests, docs, tools and other workflows cannot.
+          # tests/test_ci_gate_suites.py keeps this equal to ci_gate/suites.py.
+          CI_GATE_PATHS_INCLUDE: |
+            atom/**
+            setup.py
+            pyproject.toml
+            MANIFEST.in
+            README.md
+            .gitattributes
+            scripts/**
+            docker/**
+            .github/scripts/**
+            .github/actions/**
+            .github/benchmark/**
+            .github/runner-config.yml
+            .github/workflows/golden_outputs/**
+            .github/workflows/atom-test.yaml
+          # The product code the plugin and ATOMesh suites test.
           CI_GATE_PATHS_IGNORE: |
-            **/*.md
-            docs/**
-            .claude/**
+            atom/*.md
             atom/plugin/**
             atom/mesh/**
-            .github/benchmark/models_atomesh.yaml
-            .github/scripts/atomesh/**
-            .github/workflows/atomesh-*.yaml
-            .github/workflows/atom-review-bot*.yml
-            .github/scripts/atomesh_*.sh
-            .github/dashboard/atomesh_*.html
-            .github/workflows/atom-vllm-*.yaml
-            .github/workflows/atom-sglang-*.yaml
-            .github/benchmark/oot_models_accuracy.json
-            .github/benchmark/sglang_models_accuracy.json
-            LICENSE
-            .gitignore
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: bash ./.github/scripts/check_heavy_ci_gate.sh
@@ -166,7 +193,10 @@ jobs:
 
   offline-smoke-test:
     needs: [ci-gate]
-    if: ${{ !cancelled() }}
+    # After the gate decided (its outputs say whether to smoke-test): when it
+    # failed (an error, a manual run's authorization), every step would skip
+    # anyway, and this way nothing holding secrets runs.
+    if: ${{ !cancelled() && needs.ci-gate.result == 'success' }}
     # Not behind the approval/label gate: this runs on every PR, unlike the
     # accuracy matrix, which only opens on an approval or a ci:* label. It
     # needs `ci-gate` only so an approval run can take over the check from a
@@ -551,10 +581,46 @@ jobs:
               echo "Model download failed for '${{ matrix.model_path }}'. Aborting."
               exit 1
             fi
+
+            # A speculative-decoding case also needs its draft checkpoint. Left
+            # as a Hub id, the server fetches it on every launch into the
+            # throwaway container's HF cache, and that fetch goes through
+            # hf-xet, which intermittently stalls: the same ~5 GiB file took
+            # 5s on most runs and 118s, 250s and 836s on others, all of it
+            # spent silently inside "Waiting for ATOM server to be ready".
+            # Cache it under /models next to the target instead, so the launch
+            # reads a local directory and never touches the network.
+            draft_id="$(printf '%s\n' "${MODEL_EXTRA_ARGS}" | sed -nE 's/.*--draft-model[ =]+([^ ]+).*/\1/p')"
+            if [[ "${draft_id}" =~ ^[A-Za-z0-9._-]+/[A-Za-z0-9._-]+$ ]]; then
+              draft_dir="/models/${draft_id}"
+              echo "draft model '${draft_id}' found in extraArgs, checking cache and lock-protected download for ${draft_dir}"
+              # Xet is off for this one download: over plain HTTP the file
+              # lands in ~30s every time, which is what a one-off cache fill
+              # wants. A stall here would otherwise sit until the timeout.
+              if docker exec \
+                -e HF_TOKEN="${HF_TOKEN:-}" \
+                -e HF_HUB_DISABLE_XET=1 \
+                -e MODEL_ID="${draft_id}" \
+                -e TARGET_DIR="${draft_dir}" \
+                -e MODEL_DOWNLOAD_TIMEOUT="${DRAFT_MODEL_DOWNLOAD_TIMEOUT}" \
+                -e MODEL_LOCK_WAIT_SECONDS="${MODEL_LOCK_WAIT_SECONDS}" \
+                -e MODEL_LOCK_POLL_INTERVAL="${MODEL_LOCK_POLL_INTERVAL}" \
+                -e MODEL_PROGRESS_INTERVAL="${MODEL_PROGRESS_INTERVAL}" \
+                "$CONTAINER_NAME" bash -lc 'bash /workspace/.github/scripts/download_model_with_lock.sh "$MODEL_ID" "$TARGET_DIR"'; then
+                echo "DRAFT_MODEL_ID=${draft_id}" >> "$GITHUB_ENV"
+                echo "DRAFT_MODEL_DIR=${draft_dir}" >> "$GITHUB_ENV"
+              else
+                # Not fatal: the server can still fetch the draft itself, as it
+                # did before this cache existed.
+                echo "::warning::Could not cache draft model '${draft_id}' under ${draft_dir}; the server will download it at launch."
+              fi
+            fi
           else
             echo "container /models directory not found, skipping model download"
           fi
         env:
+          MODEL_EXTRA_ARGS: ${{ matrix.extraArgs }}
+          DRAFT_MODEL_DOWNLOAD_TIMEOUT: "10m"
           MODEL_DOWNLOAD_TIMEOUT: "30m"
           MODEL_LOCK_WAIT_SECONDS: "1800"
           MODEL_LOCK_POLL_INTERVAL: "30"
@@ -631,17 +697,28 @@ jobs:
           else
             model_path="${{ matrix.model_path }}"
           fi
+          # Point --draft-model at the copy "Download models" cached under
+          # /models, so the launch does not download it from the Hub again.
+          launch_args="${MODEL_EXTRA_ARGS}"
+          if [ -n "${DRAFT_MODEL_ID:-}" ] && docker exec "$CONTAINER_NAME" test -f "${DRAFT_MODEL_DIR}/config.json"; then
+            launch_args="${launch_args/--draft-model ${DRAFT_MODEL_ID}/--draft-model ${DRAFT_MODEL_DIR}}"
+            launch_args="${launch_args/--draft-model=${DRAFT_MODEL_ID}/--draft-model=${DRAFT_MODEL_DIR}}"
+            echo "Using cached draft model: ${DRAFT_MODEL_DIR}"
+          fi
           # Pipe via stdin so container bash parses shell quoting in extraArgs
           # (e.g. single-quoted JSON in --default-chat-template-kwargs) naturally.
-          echo ".github/scripts/atom_test.sh launch $model_path $MODEL_EXTRA_ARGS" | \
+          echo ".github/scripts/atom_test.sh launch $model_path $launch_args" | \
             docker exec \
               -e ATOM_DEBUG_DEVICE_MAPPING="${ATOM_DEBUG_DEVICE_MAPPING}" \
+              -e ATOM_DIAG_DIR="${{ matrix.output_length_check && 'accuracy_test_results/diag' || '' }}" \
               -i "$CONTAINER_NAME" bash -l
           echo ""
           echo "========== Running accuracy test =========="
           docker exec \
             -e CLIENT_COMMAND="${CLIENT_COMMAND}" \
             -e ACCURACY_TIMEOUT_MINUTES="${ACCURACY_TIMEOUT_MINUTES}" \
+            -e OUTPUT_LENGTH_CHECK="${{ matrix.output_length_check && '1' || '0' }}" \
+            -e RUNNER_NAME="${RUNNER_NAME}" \
             -e GPU_NAME="${{ steps.gpu-info.outputs.gpu_name }}" \
             -e GPU_VRAM_GB="${{ steps.gpu-info.outputs.gpu_vram_gb }}" \
             -e ROCM_VERSION="${{ steps.gpu-info.outputs.rocm_version }}" \
@@ -658,6 +735,18 @@ jobs:
         if: always()
         run: |
           docker exec "$CONTAINER_NAME" cat /tmp/atom_client.log 2>/dev/null || true
+
+      - name: Output length health
+        if: always()
+        run: |
+          # Written by .github/scripts/output_length_health.py. Reporting
+          # only, never fails the job.
+          result_file=$(ls -1t accuracy_test_results/*.json 2>/dev/null | head -n 1)
+          [ -n "$result_file" ] || exit 0
+          health=$(jq -c '.atom_ci_metadata.output_length_health // empty' "$result_file" 2>/dev/null || true)
+          [ -n "$health" ] || exit 0
+          echo "Output length health: $health"
+          echo "Output length health (${RUNNER_NAME}): \`$health\`" >> "$GITHUB_STEP_SUMMARY"
 
       - name: Check accuracy test results
         if: success()
@@ -762,6 +851,47 @@ jobs:
           path: accuracy_test_results/*.json
           if-no-files-found: ignore
 
+      # This run's per-rank checksums against the newest passing run's (main
+      # first) at the same points: post_load says whether the weights were
+      # loaded the same, post_eval whether they ended the same. Code that
+      # changes weight layout shows up here too. Reporting only.
+      - name: Compare checksums with a passing run
+        if: always() && matrix.output_length_check
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ github.token }}
+          MODEL_NAME: ${{ matrix.model_name }}
+        run: |
+          [ -d accuracy_test_results/diag ] || exit 0
+          base_dir=$(mktemp -d)
+          base=$(python3 .github/scripts/fetch_diag_baseline.py \
+            --model-name "$MODEL_NAME" --out "$base_dir" || true)
+          [ -n "$base" ] || { echo "No passing run to compare with."; exit 0; }
+          # The diag dir is root-owned (written in the container): keep the
+          # report on the host side.
+          report="${RUNNER_TEMP}/diag_baseline.txt"
+          echo "Baseline: run ${base}" | tee "$report"
+          for tag in post_load post_eval; do
+            python3 .github/scripts/diff_state_checksums.py \
+              --dir accuracy_test_results/diag --base-dir "$base_dir" \
+              --from "$tag" --to "$tag" --label "baseline ${tag}" | tee -a "$report"
+          done
+          {
+            echo "Checksums vs passing run ${base}:"
+            grep -h 'changed tensors in total\|skipped' "$report" | sed 's/^/- /'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      # Fingerprint and per-rank state checksums of output_length_check cases
+      # (collect_diagnostics.sh); kept out of accuracy-* so the dashboard
+      # job's recursive *.json scan only sees lm_eval results.
+      - name: Upload diagnostics
+        if: always() && matrix.output_length_check
+        uses: actions/upload-artifact@v7
+        with:
+          name: diag-${{ matrix.model_name }}
+          path: accuracy_test_results/diag/
+          if-no-files-found: ignore
+
       - name: Clean Up
         if: always()
         run: |
@@ -779,7 +909,7 @@ jobs:
           docker rmi "rocm/atom-dev:pre-build-${{ env.GITHUB_COMMIT_SHA }}" || true
 
   atom-test-gate:
-    name: ${{ (github.event_name != 'pull_request_review' || needs.ci-gate.outputs.should_run == 'true' || needs.ci-gate.outputs.pr_check_takeover == 'true') && 'ATOM Test Gate' || 'ATOM Test Gate not requested' }}
+    name: ATOM Test Gate
     if: always()
     runs-on: ubuntu-latest
     permissions:

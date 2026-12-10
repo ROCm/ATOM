@@ -1,3 +1,6 @@
+# SPDX-License-Identifier: MIT
+# Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026 ATOM Project Contributors
 """The FP4 sparse indexer: the predicate, the ABI shapes, the KV pool, and one
 component cross-check against the bytes the production writer emits.
 
@@ -11,20 +14,22 @@ exactly what the writer produced, so a disagreement is a layout bug, not
 rounding. The FP8 default has to come out of all of it untouched.
 """
 
-import importlib
 from types import SimpleNamespace
 
 import numpy as np
 import pytest
 import torch
+from conftest import gpu_stack_import
 
 from atom.model_ops import sparse_indexer_fp4
 from atom.model_ops.attentions.mla_kv_pool import MlaKvPool
+from atom.model_ops.indexer.layout import fp4_scale_byte
 from atom.model_ops.sparse_indexer_chunk import qsplit_rows
 from atom.model_ops.sparse_indexer_fp4 import (
     FP4_KV_BLOCK_SIZE,
     FP4_QUANT_BLOCK_SIZE,
     assert_fp4_indexer_supported,
+    fp4_index_block_shapes,
     fp4_index_scale_rows,
     fp4_q_scale_shape,
     sparse_indexer_fp4_enabled,
@@ -45,20 +50,6 @@ _E2M1_MAG = torch.tensor([0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0])
 _E2M1 = torch.cat([_E2M1_MAG, -_E2M1_MAG])
 
 
-def _import_or_skip(name: str, reason: str | None = None):
-    """Import `name`, skipping the test where this box cannot.
-
-    Not `pytest.importorskip`: it warns on a plain `ImportError` rather than a
-    missing module -- which CI escalates, and pytest 9.1 will too -- and on a
-    CPU runner that is exactly how these fail, `aiter` importing but carrying no
-    `QuantType`.
-    """
-    try:
-        return importlib.import_module(name)
-    except ImportError as exc:
-        pytest.skip(reason or f"{name} is unavailable here: {exc}")
-
-
 def _pool(**overrides):
     args = {
         "layers": 2,
@@ -73,6 +64,21 @@ def _pool(**overrides):
     }
     args.update(overrides)
     return MlaKvPool(**args)
+
+
+def test_index_cache_scale_exists_before_pool_allocation():
+    model = gpu_stack_import("atom.models.deepseek_v2")
+    cache = model.DeepseekV32IndexerCache(
+        head_dim=132, dtype=torch.uint8, prefix="indexer.k_cache", cache_config="fp8"
+    )
+    # Compilation sees a tensor before allocation rebinds the FP4 plane.
+    assert isinstance(cache.kv_cache_scale, torch.Tensor)
+    assert cache.kv_cache_scale.dtype == torch.uint8
+    assert cache.kv_cache_scale.numel() == 0
+    assert cache.kv_cache[0].numel() == 0
+    allocated = torch.empty((2, 4, 64), dtype=torch.uint8)
+    cache.kv_cache_scale = allocated
+    assert cache.kv_cache_scale is allocated
 
 
 def test_predicate_is_structural_and_never_probes_the_chip_for_fp8(monkeypatch):
@@ -114,7 +120,7 @@ def test_unsupported_fp4_requests_name_the_knob_that_blocked_them():
     def check(**overrides):
         assert_fp4_indexer_supported(
             **{
-                "fused_writer": True,
+                "packed_writer": True,
                 "prefill_context_parallel": False,
                 **overrides,
             }
@@ -122,7 +128,7 @@ def test_unsupported_fp4_requests_name_the_knob_that_blocked_them():
 
     check()
     with pytest.raises(ValueError, match="fused QK/RoPE/cache"):
-        check(fused_writer=False)
+        check(packed_writer=False)
     # PCP's candidate exchange needs fp32 weights that the FP4 writer does not
     # produce, independently of the native custom op's side-effect-only ABI.
     with pytest.raises(ValueError, match="does not support PCP"):
@@ -584,7 +590,7 @@ def test_dcp_prefill_staging_keeps_every_key_with_its_own_exponent(monkeypatch):
     end-to-end accuracy run can pass with this broken; the random planes here
     remove that cover.
     """
-    indexer_forward = _import_or_skip("atom.model_ops.indexer.indexer_forward")
+    indexer_forward = gpu_stack_import("atom.model_ops.indexer.indexer_forward")
 
     torch.manual_seed(0)
     block, world, src_pages = _BLOCK, 2, 4
@@ -660,7 +666,7 @@ def test_decompose_slots_matches_torch(n_slots, n_iota):
     """decompose_slots_triton vs torch: tile tails, either input longer, negative slots."""
     if not torch.cuda.is_available():
         pytest.skip("requires a ROCm GPU")
-    block_convert = _import_or_skip("atom.utils.block_convert")
+    block_convert = gpu_stack_import("atom.utils.block_convert")
 
     g = torch.Generator().manual_seed(0)
     slots = torch.randint(-5 * _BLOCK, 40_000 * _BLOCK, (n_slots,), generator=g)
@@ -691,10 +697,8 @@ def test_builder_publishes_the_staging_indices_it_derives(device):
     """
     if device == "cuda" and not torch.cuda.is_available():
         pytest.skip("requires a ROCm GPU")
-    aiter_mla = _import_or_skip(
-        "atom.model_ops.attentions.aiter_mla",
-        reason="the MLA builder imports triton at module scope",
-    )
+    # The MLA builder imports triton at module scope.
+    aiter_mla = gpu_stack_import("atom.model_ops.attentions.aiter_mla")
 
     build = aiter_mla.AiterMLAMetadataBuilder._build_dcp_indexer_fp4_prefill_meta
     block, bs, per_seq = 64, 2, 6
@@ -713,7 +717,7 @@ def test_builder_publishes_the_staging_indices_it_derives(device):
     g_cu = np.concatenate([[0], np.cumsum(g_lens)]).astype(np.int64)
     table = np.array([[7, 3, 0, 0], [11, 2, 9, 0]], dtype=np.int32)
     meta = SimpleNamespace()
-    build(builder, meta, bs, lpad, cu_pad, g_cu, g_lens, table)
+    build(builder, meta, bs, lpad, cu_pad, g_cu, g_lens, table, layout="preshuffle")
 
     read = torch.tensor(
         [7 * block + j for j in range(block)]
@@ -987,7 +991,7 @@ def _fp4_decode_scorer(monkeypatch, rows, width, seed, max_bs=None):
 def test_v4_fp4_decode_graph_replays_every_layout_of_its_batch(
     on_gfx950, monkeypatch, running_bs, max_q
 ):
-    """The row-group launch is planned from the sequence count and the query
+    """The mqa_rowgroup launch is planned from the sequence count and the query
     span, so a captured scorer is valid for every step sharing both -- the key
     a request bucket (`ReqGraph`) uses: rectangular, ragged, DP/CG-padded with
     empty sequences, and all-empty."""
@@ -1180,3 +1184,108 @@ def test_qsplit_rows_partition_covers_every_row_once(num_rows, world_size):
 def test_qsplit_degenerates_to_the_whole_range_without_dcp():
     """At dcp=1 the rank's slice is every row, i.e. the pre-DCP behaviour."""
     assert qsplit_rows(4096, 0, 1) == (4096, 0, 0, 4096)
+
+
+def test_pool_abi_is_explicitly_opt_in():
+    assert fp4_index_block_shapes(64, 128) == ((1, 4, 64, 16), (1, 4, 64))
+    assert fp4_index_block_shapes(64, 128, layout="mfma") == ((4, 64, 16), (2, 32, 4))
+    assert fp4_q_scale_shape(8, 32, 128, layout="mfma") == (8, 2, 32, 2)
+    assert fp4_q_scale_shape(8, 64, 128, layout="mfma") == (8, 2, 32, 4)
+    with pytest.raises(ValueError, match="Unsupported"):
+        fp4_index_block_shapes(64, 128, layout="natural")
+    with pytest.raises(ValueError, match="H=32/64"):
+        fp4_q_scale_shape(8, 16, 128, layout="mfma")
+
+
+def test_dcp_prefill_preserves_opus_rows_and_all_four_exponents(monkeypatch):
+    mod = gpu_stack_import("atom.model_ops.indexer.indexer_forward")
+
+    torch.manual_seed(17)
+    data = torch.randint(0, 256, (4, 4, 64, 16), dtype=torch.uint8)
+    natural_scale = torch.randint(0, 256, (4, 64, 4), dtype=torch.uint8)
+    scale = (
+        natural_scale.reshape(4, 2, 32, 2, 2)
+        .permute(0, 4, 2, 3, 1)
+        .contiguous()
+        .reshape(4, 2, 32, 4)
+    )
+    src = torch.randperm(256)[:64]
+    gather = torch.arange(128).reshape(2, 64).T.flatten()
+    dst = torch.arange(128)
+    monkeypatch.setattr(
+        mod,
+        "get_dcp_group",
+        lambda: SimpleNamespace(all_gather=lambda t, dim: torch.cat((t, t), dim=dim)),
+    )
+    staged, ss = mod._dcp_stage_indexer_fp4_prefill(
+        data,
+        scale,
+        SimpleNamespace(
+            dcp_indexer_fp4_read_page=src // 64,
+            dcp_indexer_fp4_read_row=src % 64,
+            dcp_indexer_fp4_read_scale_at=fp4_scale_byte(src[:, None], torch.arange(4)),
+            dcp_indexer_gather_index=gather,
+            dcp_indexer_fp4_stage_page=dst // 64,
+            dcp_indexer_fp4_stage_row=dst % 64,
+            dcp_indexer_fp4_stage_scale_at=fp4_scale_byte(
+                dst[:, None], torch.arange(4)
+            ),
+            dcp_indexer_fp4_stage_pages=2,
+        ),
+        "mfma",
+    )
+    source = src[gather % 64]
+    assert torch.equal(
+        staged[dst // 64, :, dst % 64, :], data[source // 64, :, source % 64, :]
+    )
+    unpacked = (
+        ss.reshape(2, 2, 32, 2, 2).permute(0, 4, 2, 3, 1).contiguous().reshape(128, 4)
+    )
+    assert torch.equal(unpacked, natural_scale.reshape(-1, 4)[source])
+
+
+@pytest.mark.parametrize(
+    "layout,rope,fp4",
+    [
+        ("flydsl", 64, False),
+        ("flydsl", 64, True),
+        ("opus", 0, True),
+        ("opus", 64, True),
+    ],
+)
+@pytest.mark.parametrize("dcp", [1, 8])
+def test_hip_writer_adapter_preserves_outputs_and_dcp_semantics(
+    monkeypatch, layout, rope, fp4, dcp
+):
+    attention_mla = gpu_stack_import("atom.model_ops.attention_mla")
+
+    captured = []
+    monkeypatch.setattr(attention_mla, "get_dcp_world_size", lambda: dcp)
+    monkeypatch.setattr(
+        attention_mla,
+        "_indexer_qk_rope_quant_and_cache",
+        lambda *args, **kwargs: captured.append((args, kwargs)),
+    )
+    tensors = tuple(object() for _ in range(12))
+    q_scale, k_scale = (object(), object()) if fp4 else (None, None)
+    attention_mla.indexer_qk_rope_quant_and_cache(
+        *tensors,
+        1e-6,
+        32,
+        "ue8m0",
+        0.125,
+        q_scale_out=q_scale,
+        kv_cache_scale=k_scale,
+        scale_layout=layout,
+        rope_dim=rope,
+    )
+    assert len(captured) == 1
+    args, kwargs = captured[0]
+    assert all(actual is original for actual, original in zip(args[:12], tensors))
+    if fp4:
+        assert kwargs["q_scale_out"] is q_scale
+        assert kwargs["kv_cache_scale"] is k_scale
+    else:
+        assert "q_scale_out" not in kwargs and "kv_cache_scale" not in kwargs
+    assert kwargs["compute_all_q_rope"] == (layout == "opus" or dcp > 1)
+    assert kwargs["scale_layout"] == layout and kwargs["rope_dim"] == rope

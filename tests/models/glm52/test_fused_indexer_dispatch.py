@@ -1,7 +1,9 @@
 # SPDX-License-Identifier: MIT
+# Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026 ATOM Project Contributors
 """GLM-5.2 mono: the fused/non-fused dispatch the runner builds per layer.
 
-Covers, all CPU-only, without a GPU, a real model, or a real TP group:
+Covers, launching no kernel, without a real model or a real TP group:
   - the opt-in defaults to off, so the full/shared split always collapses to
     "every layer uses the existing non-fused path" unless both the env var
     and ``fused_indexer_refusal`` agree;
@@ -28,7 +30,7 @@ Covers, all CPU-only, without a GPU, a real model, or a real TP group:
     of which has any other test coverage. A real differential/oracle run
     against either shared converter's own ``@triton.jit`` kernel would need a
     GPU (see ``tests/model_ops/test_triton_dynamic_shapes.py`` for how this
-    repo gates that). These tests instead prove two separate things CPU-only:
+    repo gates that). These tests instead prove two separate things on the host:
     (1) the exact already-used-in-production function for the step's actual
     ``max_seqlen_q`` is called, in the documented argument order, publishing
     in place into ``shared_indices``; and (2) C-B specifically --
@@ -56,10 +58,12 @@ from types import SimpleNamespace
 from typing import ClassVar
 
 import pytest
+from conftest import require_gpu_stack
 
 # `mono.runner` binds the TP group through `aiter.dist.parallel_state` at
-# module load.  Skip on the non-GPU unit gate; runs wherever AITER is present.
-pytest.importorskip("aiter", reason="needs the AITER GPU kernel library")
+# module load.  Skip on the non-GPU unit gate; runs wherever the AITER stack
+# runs.
+require_gpu_stack("aiter", reason="needs the AITER GPU kernel library")
 import torch
 
 import atom.models.glm52.mono.runner as runner_mod
@@ -67,7 +71,10 @@ from atom.models.glm52.mono.config import (
     FUSED_INDEX_MAX_SEQ,
     FUSED_INDEX_PAGE_SIZE,
 )
-from atom.models.glm52.mono.kernels.geometry_config import glm5_tp_config
+from atom.models.glm52.mono.kernels.geometry_config import (
+    AttentionWeight,
+    glm5_tp_config,
+)
 from atom.models.glm52.mono.runner import (
     Glm52MonoRunner,
     _GlmFusedLayerOp,
@@ -223,7 +230,13 @@ class _FailOnNthOp(_RecordingOp):
 
 
 def _build_ready_runner(
-    monkeypatch, *, fused_indexer_on, full_layers=1, shared_layers=1, query_length=1
+    monkeypatch,
+    *,
+    fused_indexer_on,
+    full_layers=1,
+    shared_layers=1,
+    query_length=1,
+    attention=AttentionWeight.FP8_PTPC,
 ):
     layers = [_fake_mono_layer(i, full=True) for i in range(full_layers)] + [
         _fake_mono_layer(full_layers + i, full=False) for i in range(shared_layers)
@@ -257,6 +270,7 @@ def _build_ready_runner(
     runner._fused_runtimes = {}
     runner._refused = set()
     runner._announced = set()
+    runner._attention = None
     runner._fused_indexer_on = fused_indexer_on
     # The CP switch is off here, which is the pre-switch build: these tests
     # pin fused-indexer dispatch, not CP. tests/models/glm52/
@@ -272,13 +286,16 @@ def _build_ready_runner(
     monkeypatch.setattr(runner_mod, "glm5_kernel_samples", lambda rows, ql: rows)
     monkeypatch.setattr(runner_mod, "bf16_vector", lambda *a, **k: None)
 
-    def _fake_layer_weights(layer, rank, npes, with_indexer=False):
-        return SimpleNamespace(layer_idx=layer.layer_idx, with_indexer=with_indexer)
+    def _fake_layer_weights(layer, rank, npes, *, attention, with_indexer=False):
+        return SimpleNamespace(
+            layer_idx=layer.layer_idx, attention=attention, with_indexer=with_indexer
+        )
 
+    monkeypatch.setattr(runner_mod, "attention_format", lambda layer: attention)
     monkeypatch.setattr(runner_mod, "layer_weights", _fake_layer_weights)
     monkeypatch.setattr(
         "atom.models.glm52.mono.kernels.op.prepare_glm5_weights",
-        lambda weights, attention_weight: {"weights": weights},
+        lambda weights, attention_weight: {"attention": attention_weight},
     )
 
     def _fake_tp_uniform(error, *, group, world_size, context):
@@ -320,6 +337,45 @@ def test_switched_on_builds_fused_only_for_full_layers(monkeypatch):
     assert len(runner._fused_ops) == 2
     full_layer_indices = {0, 1}
     assert {layer_idx for layer_idx, _ in runner._fused_ops} == full_layer_indices
+
+
+def test_bf16_attention_builds_only_the_external_indexer_path(monkeypatch):
+    # The kernel fuses its indexer only beside PTPC projections, so a BF16
+    # checkpoint must turn the fused path off before mapping or building it,
+    # and every base op must be built, and packed, in the format production
+    # loaded.
+    _RecordingOp.instances = []
+    monkeypatch.setattr(runner_mod, "_GlmLayerOp", _RecordingOp)
+    monkeypatch.setattr(runner_mod, "_GlmFusedLayerOp", _RecordingOp)
+    runner = _build_ready_runner(
+        monkeypatch,
+        fused_indexer_on=True,
+        full_layers=2,
+        shared_layers=1,
+        attention=AttentionWeight.BF16_ABSORB_FP8,
+    )
+    assert runner._build(rows=1) is True
+    assert runner._fused_indexer_on is False
+    assert runner._fused_ops == {} and runner._fused_weights == {}
+    assert len(runner._ops) == 3
+    bf16 = AttentionWeight.BF16_ABSORB_FP8
+    assert {op.kwargs["attention_weight"] for op in runner._ops.values()} == {bf16}
+    assert {w.attention for w in runner._weights.values()} == {bf16}
+    assert {p["attention"] for p in runner._prepared.values()} == {bf16}
+
+
+def test_ranks_that_loaded_different_attention_formats_refuse_the_width(monkeypatch):
+    _RecordingOp.instances = []
+    monkeypatch.setattr(runner_mod, "_GlmLayerOp", _RecordingOp)
+    monkeypatch.setattr(runner_mod, "_GlmFusedLayerOp", _RecordingOp)
+    runner = _build_ready_runner(monkeypatch, fused_indexer_on=False)
+    # a peer's format code is above this rank's
+    monkeypatch.setattr(runner_mod, "group_max", lambda code, group: code + 1)
+    monkeypatch.setattr(runner_mod, "group_min", lambda code, group: code)
+    assert runner._build(rows=1) is False
+    assert 1 in runner._refused
+    assert runner._attention is None
+    assert runner._ops == {} and runner._weights == {}
 
 
 def test_build_forwards_query_length_and_block_table_stride_to_fused_op(monkeypatch):
@@ -379,6 +435,9 @@ def test_fused_layer_op_forwards_width_and_stride_to_the_kernel_not_its_defaults
             pass
 
     monkeypatch.setattr(tp4_op, "Glm5TP4MonoKernel", _FakeKernel)
+    # The build gate compiles the kernel's launcher, which the fake has none
+    # of; what is asked here is only what the op hands the kernel.
+    monkeypatch.setattr(runner_mod, "_gate", lambda op: None)
     monkeypatch.setattr(runner_mod, "get_tensor_model_parallel_rank", lambda: 2)
     monkeypatch.setattr(runner_mod, "get_tensor_model_parallel_world_size", lambda: 4)
     monkeypatch.setattr(
@@ -401,6 +460,7 @@ def test_fused_layer_op_forwards_width_and_stride_to_the_kernel_not_its_defaults
         prepared,
         runtime,
         18,  # launches_per_step -- the fused runtime's own count (full layers)
+        attention_weight=AttentionWeight.FP8_PTPC,
     )
     assert captured["weights"] is weights
     assert captured["samples"] == 8
@@ -420,6 +480,23 @@ def test_fused_layer_op_forwards_width_and_stride_to_the_kernel_not_its_defaults
     assert captured["rank"] == 2
     assert captured["npes"] == 4
 
+    with pytest.raises(MonoUnsupported, match="requires FP8 PTPC attention"):
+        _GlmFusedLayerOp(
+            weights,
+            8,
+            128,
+            "fp8",
+            16,
+            4,
+            2048,
+            False,
+            32768,
+            prepared,
+            runtime,
+            18,
+            attention_weight=AttentionWeight.BF16_ABSORB_FP8,
+        )
+
 
 def test_fused_weight_mapping_failure_falls_back_without_refusing_rows(monkeypatch):
     # Important#3: a fused-only (with_indexer=True) weight-mapping failure
@@ -433,7 +510,9 @@ def test_fused_weight_mapping_failure_falls_back_without_refusing_rows(monkeypat
         monkeypatch, fused_indexer_on=True, full_layers=2, shared_layers=1
     )
 
-    def _failing_fused_layer_weights(layer, rank, npes, with_indexer=False):
+    def _failing_fused_layer_weights(
+        layer, rank, npes, *, attention, with_indexer=False
+    ):
         if with_indexer:
             raise MonoUnsupported("indexer weights missing")
         return SimpleNamespace(layer_idx=layer.layer_idx, with_indexer=with_indexer)

@@ -12,6 +12,7 @@ and split-K decode with a separate merge step.
 
 import functools
 from dataclasses import dataclass, replace
+from typing import NamedTuple
 
 import aiter
 import torch
@@ -20,6 +21,7 @@ import torch
 # which couples to vLLM internals. ATOM imports triton directly everywhere else.
 import triton
 import triton.language as tl
+from aiter.jit.utils.chip_info import get_gfx_runtime
 from aiter.ops.attention import pa_fwd_asm_supports_arch
 
 from atom.model_ops.minimax_m3.geometry import SPARSE_BLOCK_SIZE
@@ -28,6 +30,8 @@ from atom.model_ops.minimax_m3.index_topk import (
     build_n_valid_column_per_row,
     flydsl_ops,
 )
+from atom.model_ops.minimax_m3.sparse_attn_nvfp4 import prefill_row_positions
+from atom.utils.forward_context import get_forward_context
 
 # Page-16 SHUFFLE layout for the AITER paged-attention path. The KV
 # cache is allocated with physical page size 16 (the ASM kernel page), and each
@@ -71,6 +75,10 @@ class MiniMaxM3SparsePrefillMetadata:
     block_table: torch.Tensor
     max_query_len: int
     max_seq_len: int
+    nvfp4_row_info: tuple[torch.Tensor, torch.Tensor] | None = None
+    """``(row_req_id, row_kv_lens)`` of every prefill row, int32: what the NVFP4 sparse
+    PA takes per row. Built once with the step's metadata and read by every sparse layer;
+    None unless the KV cache is NVFP4 (``make_sparse_prefill_metadata(nvfp4_kv=True)``)."""
 
 
 @dataclass
@@ -100,8 +108,32 @@ class MiniMaxM3SparseMetadata:
     indexer. `index_topk` consumes it and never derives its own.
     """
     index_scorer: IndexScoreBuffers | None = None
-    """The MXFP4 index scorer's record for this step; None for any other index cache
-    and on an empty batch (the scorer then refuses)."""
+    """The FP4 (MXFP4 or NVFP4) index scorer's record for this step; None for any other
+    index cache and on an empty batch (the scorer then refuses)."""
+    qkv_chain: bool = False
+    """This step's chain-eligible sparse layers may run the QKV front chain
+    (`minimax_m3/qkv_chain.py`): decided once per step here, True on a decode step
+    that is not a drafter's warmup pass, False on prefill."""
+
+
+def qkv_chain_step() -> bool:
+    """This forward may take the QKV chain: its sparse metadata's per-step flag
+    (`MiniMaxM3SparseMetadata.qkv_chain`, decode) and no token graph recording or
+    replaying (a replay re-runs the captured quantizer but not the hand-off to the
+    attention, an eager region). Set after the metadata is built, so read here."""
+    fctx = get_forward_context()
+    md = getattr(fctx.attn_metadata, "sparse_attention_metadata", None)
+    return md is not None and md.qkv_chain and fctx.tr_graph is None
+
+
+class QkvChainCodes(NamedTuple):
+    """What a sparse layer's qkv front hands its attention impl when it takes the
+    QKV chain: the quantized activation and the qkv weight the chain's GEMM reads."""
+
+    codes: torch.Tensor  # [m, K] e4m3, row-major
+    scales: torch.Tensor  # [m, K / 32] e8m0
+    weight: torch.Tensor  # the (16, 16)-preshuffled qkv weight
+    weight_scale: torch.Tensor  # its scale in the chain's layout (`chain_weight_scale`)
 
 
 def make_sparse_prefill_metadata(
@@ -117,9 +149,12 @@ def make_sparse_prefill_metadata(
     num_idx_heads: int,
     n_valid_column_per_row_out: torch.Tensor | None = None,
     index_scorer: IndexScoreBuffers | None = None,
+    nvfp4_kv: bool = False,
 ) -> MiniMaxM3SparseMetadata:
-    """``index_scorer`` is the builder's MXFP4 index scorer record (None for any other
-    index cache); a prefill step uses only its score workspace, so the map is dropped.
+    """``index_scorer`` is the builder's FP4 (MXFP4 or NVFP4) index scorer record (None
+    for any other index cache); a prefill step uses only its score workspace, so the map
+    is dropped. ``nvfp4_kv`` (an NVFP4 KV cache) also builds the per-row request id and
+    key count the NVFP4 sparse PA reads, once here for every layer of the step.
     """
     query_lens = cu_seqlens_q[1 : num_prefills + 1] - cu_seqlens_q[:num_prefills]
     prefix_lens = seq_lens - query_lens
@@ -132,6 +167,11 @@ def make_sparse_prefill_metadata(
         block_table=block_table,
         max_query_len=max_query_len,
         max_seq_len=max_seq_len,
+        nvfp4_row_info=(
+            prefill_row_positions(cu_seqlens_q, prefix_lens, num_prefill_tokens)
+            if nvfp4_kv
+            else None
+        ),
     )
     return MiniMaxM3SparseMetadata(
         seq_lens=seq_lens,
@@ -168,15 +208,18 @@ def make_sparse_decode_metadata(
     max_query_len: int = 1,
     n_valid_column_per_row_out: torch.Tensor | None = None,
     index_scorer: IndexScoreBuffers | None = None,
+    qkv_chain: bool = True,
 ) -> MiniMaxM3SparseMetadata:
-    """``index_scorer`` is the builder's MXFP4 index scorer record (None for any other
-    index cache): the step's work map is built into its capacity buffer here, once, at
+    """``index_scorer`` is the builder's FP4 (MXFP4 or NVFP4) index scorer record (None
+    for any other index cache): the step's work map is built into its capacity buffer here, once, at
     its ``max_block``, and the metadata carries the record with that map; an empty batch
     builds none. Under indexer CP the map is the record's shard over every index head
     (``num_idx_heads``, this rank's, times the world). ``seq_lens`` and
     ``block_table`` must be the requests whose rows the scorer, selector and attention
     run (pad requests: length 0): the map and ``n_valid_column_per_row`` both follow
-    that batch.
+    that batch. ``qkv_chain`` is the step's QKV chain decision
+    (`MiniMaxM3SparseMetadata.qkv_chain`); a warmup pass, whose attention is skipped,
+    passes False.
     """
     decode = MiniMaxM3SparseDecodeMetadata(
         seq_lens=seq_lens, block_table=block_table, max_query_len=max_query_len
@@ -214,6 +257,7 @@ def make_sparse_decode_metadata(
             out=n_valid_column_per_row_out,
         ),
         index_scorer=step_scorer,
+        qkv_chain=qkv_chain,
     )
 
 
@@ -250,10 +294,15 @@ def _gluon_one_pass_max_rows(device_index: int | None) -> int:
     return max(1, cus * get_occupancy() // get_recommended_splits(1, 1))
 
 
-# The maskless fp8 kernel returns NaN for gqa=16 when the context needs exactly
-# 16 pages with a partial tail (241..255 tokens); gqa=8 is correct there, and
-# two 8-head queries of one request are the same arithmetic over the same KV.
-# Unconditional: the trigger is a sparse_ctx value, and reading it costs a sync.
+# pa_fwd_asm puts one row on each grid-y slot; one launch of 65536 rows runs on
+# gfx950 and 131072 fails to launch, so larger selections go in slices.
+_ASM_MAX_ROWS = 1 << 16
+
+# The GQA-16 kernel and that slice cap were measured on gfx950 only. Elsewhere
+# (gfx942) a GQA-16 row keeps the earlier route: two 8-head queries of one request,
+# the same arithmetic over the same KV, because the maskless fp8 GQA-16 kernel once
+# returned NaN for a context of exactly 16 pages with a partial tail (241..255).
+_ASM_GQA16_ARCHS = ("gfx950",)
 _ASM_NAN_GROUP = 16
 _ASM_SPLIT = 2
 
@@ -264,7 +313,6 @@ _ASM_SPLIT_KERNELS = {
     torch.bfloat16: "_ZN5aiter40pa_bf16_pertokenFp8_gqa8_1tg_4w_mtp_msk0E",
     torch.float16: "_ZN5aiter40pa_fp16_pertokenFp8_gqa8_1tg_4w_mtp_msk0E",
 }
-
 
 # Every request contributes two queries, so the indptr is 2 * arange. Allocated
 # once past any batch (1 MiB) and narrowed per call: narrow raises where a slice
@@ -317,30 +365,43 @@ def _sparse_pa_ran_on_asm(
     ):
         return False
 
-    kernel_name = _ASM_SPLIT_KERNELS.get(q.dtype) if group == _ASM_NAN_GROUP else None
-    qo_indptr, max_qlen = None, 1
-    if kernel_name:
+    pages, pbs = k_cache.shape[0], k_scale.shape[-1]
+    k_scale = k_scale.view(pages, 1, pbs)
+    v_scale = v_scale.view(pages, 1, pbs)
+    split_kernel = (
+        _ASM_SPLIT_KERNELS.get(q.dtype)
+        if group == _ASM_NAN_GROUP and get_gfx_runtime() not in _ASM_GQA16_ARCHS
+        else None
+    )
+    if split_kernel:
         # Rows 2b/2b+1 are request b's head halves -- the kernel's own
         # q[b*qlen + i] layout, so one block-table row still serves both.
-        qo_indptr = _split_indptr(q.device).narrow(0, 0, rows + 1)
-        q = q.view(rows * _ASM_SPLIT, group // _ASM_SPLIT, head_dim)
-        out = out.view(q.shape)
-        max_qlen = _ASM_SPLIT
-
-    pages, pbs = k_cache.shape[0], k_scale.shape[-1]
-    run_pa_fwd_asm(
-        q=q,
-        k_cache=k_cache,
-        v_cache=v_cache,
-        block_tables=sparse_bt,
-        context_lens=sparse_ctx,
-        k_scale=k_scale.view(pages, 1, pbs),
-        v_scale=v_scale.view(pages, 1, pbs),
-        out=out,
-        qo_indptr=qo_indptr,
-        max_qlen=max_qlen,
-        kernel_name=kernel_name,
-    )
+        run_pa_fwd_asm(
+            q=q.view(rows * _ASM_SPLIT, group // _ASM_SPLIT, head_dim),
+            k_cache=k_cache,
+            v_cache=v_cache,
+            block_tables=sparse_bt,
+            context_lens=sparse_ctx,
+            k_scale=k_scale,
+            v_scale=v_scale,
+            out=out.view(rows * _ASM_SPLIT, group // _ASM_SPLIT, head_dim),
+            qo_indptr=_split_indptr(q.device).narrow(0, 0, rows + 1),
+            max_qlen=_ASM_SPLIT,
+            kernel_name=split_kernel,
+        )
+        return True
+    for start in range(0, rows, _ASM_MAX_ROWS):
+        end = min(start + _ASM_MAX_ROWS, rows)
+        run_pa_fwd_asm(
+            q=q[start:end],
+            k_cache=k_cache,
+            v_cache=v_cache,
+            block_tables=sparse_bt[start:end],
+            context_lens=sparse_ctx[start:end],
+            k_scale=k_scale,
+            v_scale=v_scale,
+            out=out[start:end],
+        )
     return True
 
 
@@ -1436,8 +1497,14 @@ def sparse_pa_per_row(
     v_scale: torch.Tensor | None,
     plan_step_owner=None,
     plan_cache_owner=None,
+    max_context_length: int | None = None,
 ) -> None:
     """Run one sparse selection per row, on ASM where it pays and PA decode else.
+
+    ``max_context_length``: an upper bound on every row's length when the caller
+    has one (a sliding window). It lets the split heuristic size the partitions
+    to the rows instead of the legacy cap of 8, which at a few rows of a few
+    thousand keys leaves each CTA 512 keys and most CUs idle.
 
     A row is a decode sequence or a prefill query token -- both are a length-1
     "sequence" with its own 16-page block_table + context_len, so both halves
@@ -1480,7 +1547,9 @@ def sparse_pa_per_row(
 
     num_seqs = T * num_kv_heads
     num_kv_heads_view = 1
-    max_context_partition_num = get_recommended_splits(num_seqs, num_kv_heads_view)
+    max_context_partition_num = get_recommended_splits(
+        num_seqs, num_kv_heads_view, max_context_length=max_context_length
+    )
     context_partition_size = 256
     # compute_type / scales follow the actual KV-cache dtype (this helper serves
     # both bf16 and fp8); the scale tensor collapses like the cache.
@@ -1515,6 +1584,110 @@ def sparse_pa_per_row(
         plan_cache_owner=plan_cache_owner,
         # Bounded topk window per row: keep the static split cap.
         plan_partition_cap=max_context_partition_num,
+    )
+
+
+@functools.cache
+def _fp8_output_plan_budget(device) -> int:
+    """The FlyDSL plan's workgroup budget for a sparse PA writing FP8: six per CU.
+
+    With aiter's default, two per CU, a call whose rows x split pass it gets
+    fewer partitions than the split asks for and a slower merge, which for an
+    FP8 output also quantizes in a launch of its own. One MI455X (256 CUs),
+    FP8 KV, 2048-token windows, us per call, default -> six per CU (median of
+    7, interleaved, CUDA graphs): decode rows 72 9.12 -> 6.08, 96 9.85 -> 8.12,
+    160 11.43 -> 8.35, 192 13.53 -> 10.52, 240 14.45 -> 11.11, 256 13.39 ->
+    12.73, 320 21.28 -> 14.23, 384 22.16 -> 14.84; prefill 300 rows 16.31 ->
+    15.61; within 1% at 1-64, 128 and 512 decode rows and 600 prefill rows.
+    """
+    return 6 * torch.cuda.get_device_properties(device).multi_processor_count
+
+
+@torch.no_grad()
+def sparse_pa_fp8_per_row(
+    q: torch.Tensor,  # [rows, num_heads, head_dim==128], one KV head
+    k_cache: torch.Tensor,  # FP8 page-16 SHUFFLE [pages, 1, ...], as above
+    v_cache: torch.Tensor,
+    sparse_bt: torch.Tensor,  # [>= rows, topk*8] int32
+    sparse_ctx: torch.Tensor,  # [>= rows] int32
+    sm_scale: float,
+    output: torch.Tensor,  # [rows, num_heads, head_dim]: the layout, not written
+    k_scale: torch.Tensor | None,
+    v_scale: torch.Tensor | None,
+    quantized_output: torch.Tensor,  # OCP FP8, q's rows then any pad rows
+    output_scale: torch.Tensor,  # FP32 [quantized_output rows, 1]
+    plan_step_owner=None,
+    plan_cache_owner=None,
+) -> None:
+    """``sparse_pa_per_row`` writing o_proj's per-token FP8 input instead, in
+    FlyDSL's paged decode (aiter #7401), with the pad rows past q's written as
+    FP8 zeros with a unit descale. On a plan whose epilogue aiter quantizes
+    (one partition, or a cluster merge with one sequence per cluster) the PA
+    launch does both and stores no BF16. On any other plan, e.g. clusters
+    shared by several sequences (more than 15 rows per 16 CUs: past 240 decode
+    rows on 256 CUs, as at 320), aiter stores BF16 to a buffer of its own, then
+    quantizes it and fills the pad rows in separate launches.
+
+    Only for ``SparseMHAPagedAttentionImpl.supports_output_quant``: an FP8 KV,
+    one KV head (a token's row is then one PA sequence, which its one descale
+    covers) and a GPU without gluon, whose sparse PA is FlyDSL's on every call.
+    A separate entry so that every call without an FP8 output runs
+    ``sparse_pa_per_row`` -> ``run_pa_decode`` unchanged.
+    """
+    from aiter.ops.flydsl.pa_decode import pa_decode
+    from aiter.ops.triton.gluon.pa_decode_gluon import get_recommended_splits
+
+    from atom.model_ops.base_attention import (
+        _flydsl_context_bound,
+        _flydsl_plan_scratch,
+        _flydsl_prepare_explicit_plan,
+    )
+
+    rows, group, head_dim = q.shape
+    bound = _flydsl_context_bound(None, sparse_bt, k_cache)
+    plan = _flydsl_prepare_explicit_plan(
+        q=q,
+        k_cache=k_cache,
+        context_lens=sparse_ctx,
+        num_seqs=rows,
+        query_length=1,
+        # the static split cap of `sparse_pa_per_row`, with the budget above
+        plan_partition_cap=get_recommended_splits(rows, 1),
+        plan_workgroup_budget=_fp8_output_plan_budget(q.device),
+        context_bound=bound,
+        existing_plan=None,
+        plan_step_owner=plan_step_owner,
+        plan_cache_owner=plan_cache_owner,
+    )
+    exp_sums, max_logits, tmp = _flydsl_plan_scratch(
+        plan, 1, group, head_dim, output.dtype, q.device, plan_cache_owner
+    )
+    if k_scale is not None:  # per-page scales, collapsed as the cache
+        k_scale = k_scale.view(-1, 1, k_scale.shape[-1], 1)
+        v_scale = v_scale.view(-1, 1, v_scale.shape[-1], 1)
+    pa_decode(
+        output,
+        q,
+        k_cache,
+        v_cache,
+        sparse_ctx[:rows],
+        sparse_bt[:rows],
+        sm_scale,
+        1,
+        context_partition_size=256,
+        compute_type=aiter.dtypes.fp8,
+        key_scale=k_scale,
+        value_scale=v_scale,
+        exp_sums=exp_sums,
+        max_logits=max_logits,
+        temporary_output=tmp,
+        sliding_window=0,
+        work_plan=plan,
+        max_context_length=bound,
+        quantized_output=quantized_output.view(-1, group, head_dim),
+        output_scale=output_scale,
+        store_output=False,
+        quantized_pad_rows=quantized_output.shape[0] - rows,
     )
 
 

@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2024-2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2024-2026 ATOM Project Contributors
 """Kimi-K3 DSpark GQA draft: the SpecForge/SGLang DSpark speculator.
 
 `RadixArk/Kimi-K3-DSpark` (a SpecForge DFlash checkpoint): the same
@@ -374,16 +375,13 @@ class KimiK3DSparkGQA(DSparkDraftModel):
 
         # One block read for every layer, built before any capture, for the
         # pool `draft_kv_builder` builds from the same two calls, and the
-        # per-rank heads the layers project. The block is `mtp_k` rows wide,
-        # which is `num_speculative_tokens`.
+        # per-rank KV heads the layers project.
         attn = self.layers[0].self_attn
         block_attn = DSparkGQABlockAttention(
             torch.get_default_device(),
             max_bs=int(atom_config.max_num_seqs),
             max_model_len=int(atom_config.max_model_len),
-            num_heads=attn.num_heads,
             num_kv_heads=attn.num_kv_heads,
-            block_rows=int(atom_config.speculative_config.num_speculative_tokens),
             head_size=attn.head_dim,
             block_size=int(self.kv_pool_spec.entry_tokens(atom_config)),
             kv_dtype=draft_kv_dtype(atom_config),
@@ -478,13 +476,13 @@ class KimiK3DSparkGQA(DSparkDraftModel):
         return AuxCaptureSpec(layer_ids, hidden_size, extract)
 
     def write_context_kv(
-        self, aux_concat, positions, slot_mapping=None, pcp_num_tokens=None
+        self, taps, positions, slot_mapping=None, pcp_num_tokens=None
     ) -> None:
         # Verify rows reach `mtp_k` past the request's last token, so past the
         # rope cache near `max_model_len` (`_check_rope_covers`). Out of place:
         # `positions` is the target's.
         super().write_context_kv(
-            aux_concat,
+            taps,
             positions.clamp(max=self._rope_max_row),
             slot_mapping,
             pcp_num_tokens,

@@ -1,4 +1,6 @@
 # SPDX-License-Identifier: MIT
+# Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026 ATOM Project Contributors
 """DeepSeek-V4.1 decoder SWA bounded replay: a prefill computes only the rows
 anything after it reads.
 
@@ -80,6 +82,23 @@ def decoder_replay_unsupported(hf_config) -> str | None:
     if any(i >= start for i in getattr(hf_config, "engram_layer_ids", ())):
         return "an Engram layer sits after the last KV source layer"
     return None
+
+
+def check_replay_taps(model, layer_ids) -> None:
+    """Refuse DSpark taps ``model``'s replay cannot serve, whichever
+    frontend arms them. A replay's taps hold the tail's rows
+    (`BatchStep.decoder_step`), which only the late layers run on: the
+    encoder runs every row, and the decoder's KV source runs outside its
+    module, where no capture hooks it."""
+    if not model.replay:
+        return
+    start = model.late.first
+    if min(layer_ids) < start:
+        raise ValueError(
+            f"DeepSeek-V4.1 DSpark taps {tuple(layer_ids)} under decoder SWA "
+            f"bounded replay must all be late layers >= {start}; turn the "
+            "replay off to tap earlier ones"
+        )
 
 
 def _gather_rows(rows, *tensors, dim=0):
@@ -192,8 +211,12 @@ class QueryRows:
     ptr_rows: torch.Tensor
 
     def take(self, *tensors):
-        """``tensors`` ([1, rows, ...]) at the queries, in one launch."""
-        return _gather_rows(self.rows, *tensors, dim=1)
+        """``tensors`` ([1, rows, ...]) at the queries, in one launch; a None
+        (a BF16 Q's scale) stays None."""
+        taken = iter(
+            _gather_rows(self.rows, *(t for t in tensors if t is not None), dim=1)
+        )
+        return tuple(None if t is None else next(taken) for t in tensors)
 
     def indices(self, cache, spec, *, a8w4=False):
         """`cache.attention_indices` for the queries alone: built afresh, never

@@ -48,15 +48,18 @@ def check_linears(*lins) -> None:
 
 @torch.no_grad()
 def _dense(
-    lin, rows: tuple[int, int] | None = None
+    lin, rows: tuple[int, int] | None = None, cols: int | None = None
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    """``lin`` (an ATOM FP8 linear) -> its weight in the checkpoint's row-major order (rows ``rows`` of a fused one)
-    and its E8M0 block scale (the rows' blocks)."""
+    """``lin`` (an ATOM FP8 linear) -> its weight in the checkpoint's row-major order (rows ``rows`` of a fused one,
+    its first ``cols`` columns: a K the loader padded) and its E8M0 block scale (the rows' and columns' blocks).
+    """
     check_linears(lin)
     w, s = _unshuffle_linear_weight(lin.weight).detach(), lin.weight_scale.detach()
     if rows is not None:
         a, b = rows
         w, s = w[a:b], s[a // _GROUP : b // _GROUP]
+    if cols is not None:
+        w, s = w[:, :cols], s[:, : cols // _GROUP]
     return w, s
 
 
@@ -74,16 +77,19 @@ def block_tensors(block, prefix: str) -> tuple[dict, dict]:
     w["attn.wkv.weight"], w["attn.wkv.scale"] = _dense(a.wqkv_a, (q_lora, kv_rows))
     w["attn.wq_b.weight"], w["attn.wq_b.scale"] = _dense(a.wq_b)
     w["attn.wo_b.weight"], w["attn.wo_b.scale"] = _dense(a.wo_b)
+    # (the loader may pad the pair's rank share with zero gate_up rows / w2 columns, ``fp8_group32_k_pad_align``:
+    # the checkpoint's share is the front of each half; the hi packer pads it its own way)
     gu = f.shared_experts.gate_up_proj
     half = gu.weight.shape[0] // 2
+    real = gu._ckpt_output_sizes[0] // gu.tp_size
     w["ffn.shared_experts.w1.weight"], w["ffn.shared_experts.w1.scale"] = _dense(
-        gu, (0, half)
+        gu, (0, real)
     )
     w["ffn.shared_experts.w3.weight"], w["ffn.shared_experts.w3.scale"] = _dense(
-        gu, (half, 2 * half)
+        gu, (half, half + real)
     )
     w["ffn.shared_experts.w2.weight"], w["ffn.shared_experts.w2.scale"] = _dense(
-        f.shared_experts.w2
+        f.shared_experts.w2, cols=real
     )
     plain = {
         "attn.q_norm.weight": a.q_norm.weight, "attn.kv_norm.weight": a.kv_norm.weight, "attn.attn_sink": a.attn_sink,
@@ -262,8 +268,12 @@ def expert_packs(
     return out
 
 
-# packed key -> (the ATOM block's parameter or buffer, its rows): the plain bf16 / f32 tensors the hi runtime packs
-# as ATOM keeps them (``layer_impl.pack``: the checkpoint's tensors, converted to the dtype ATOM holds them in)
+# packed key -> (the ATOM block's parameter, its rows): the plain bf16 / f32 tensors the hi runtime packs as ATOM
+# keeps them (``layer_impl.pack``: the checkpoint's tensors, converted to the dtype ATOM holds them in). Parameters
+# only: a buffer ATOM derives at load (``EngramOp.gate_weight``, the Engram gate's ``q_weight * k_weight``) is ATOM's
+# copy (re-derived after an update by ``weight_refresh.refresh_model_copies``, not by the hi install), so ``eng.gw``
+# keeps the hi runtime's own product (``layer_impl.pack``: the same bits; a derived buffer the install registers and
+# rebuilds, ``hi_runner``)
 PLAIN = {
     "router.w": ("ffn.gate.weight", None),
     "router.bias": ("ffn.gate.e_score_correction_bias", None),
@@ -278,11 +288,13 @@ PLAIN = {
     "q_norm.g": ("attn.q_norm.weight", None),
     "kv_norm.g": ("attn.kv_norm.weight", None),
     "attn.sink": ("attn.attn_sink", None),
-    "eng.gw": ("engram.gate_weight", None),
     "idx.wproj": ("attn.indexer.weights_proj.weight", None),
     # the compressor's wkv and (ratio 2) wgate: ATOM's fused wkv_gate, wkv rows first
     "comp.wkv": ("attn.compressor.wkv_gate.weight", (0, 512)),
     "comp.wgate": ("attn.compressor.wkv_gate.weight", (512, 1024)),
+    # the compressor's norm and the indexer's k_norm (``Compressor.pack``)
+    "comp.norm": ("attn.compressor.norm.weight", None),
+    "comp.knorm": ("attn.indexer.k_norm.weight", None),
 }
 
 
@@ -290,7 +302,7 @@ def alias_plain(block, packed: dict) -> int:
     """``packed``'s plain tensors (``PLAIN``) replaced by ``block``'s (a target layer or a draft stage of ATOM's model)
     where those hold the same bytes (contiguous, the same dtype and size); the others keep their packs. -> the number
     aliased."""
-    tensors = {**dict(block.named_parameters()), **dict(block.named_buffers())}
+    tensors = dict(block.named_parameters())
     n = 0
     for key, (name, rows) in PLAIN.items():
         ours, theirs = packed.get(key), tensors.get(name)

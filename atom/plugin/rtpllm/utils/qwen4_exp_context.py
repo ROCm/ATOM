@@ -15,6 +15,7 @@ from atom.model_ops.attentions.gdn_attn import GDNAttentionMetadata
 from atom.model_ops.attentions.qwen4_exp_attn import (
     Qwen4ExpPLEMetadata,
     Qwen4ExpQSAMetadata,
+    attach_ple_checkpoints,
 )
 from atom.model_ops.fla_ops.gdn_flydsl import (
     GDNFlyDSLPolicy,
@@ -434,21 +435,22 @@ class RTPQwen4ExpContext(RTPForwardQwen35HybridContext):
                 continue
             policy = select_policy(
                 allowed=layer.allow_aiter_flydsl,
-                replayssm=bool(getattr(metadata, "replayssm", False)),
+                replayssm=metadata.replayssm,
                 lossy_decode=False,
                 state=state,
                 activation_dtype=layer.dt_bias.dtype,
             )
+            prefill = policy.prefill
             layer.gdn_flydsl_policy = GDNFlyDSLPolicy(
-                prefill=policy.prefill,
+                prefill=prefill,
                 decode=(
                     policy.decode
-                    and getattr(metadata, "num_spec_decodes", 0) == 0
+                    and metadata.num_spec_decodes == 0
                     and state.stride()[1:]
                     == (state.shape[-2] * state.shape[-1], 1, state.shape[-2])
                 ),
             )
-            enabled |= policy.prefill
+            enabled |= prefill
         if not enabled or metadata.num_prefills == 0:
             return
         lengths = getattr(attn_inputs, "input_lengths", None)
@@ -796,8 +798,9 @@ class RTPQwen4ExpContext(RTPForwardQwen35HybridContext):
             metadata.ple_metadata = cls._ple_metadata(
                 runtime, model, metadata, resolved_layer_maps[0]
             )
-            if metadata.ple_metadata is not None and gdn_metadata is not None:
-                metadata.ple_metadata.rtp_checkpoint_targets = (
-                    gdn_metadata.ssm_checkpoints
+            if gdn_metadata is not None and gdn_metadata.ssm_checkpoints is not None:
+                attach_ple_checkpoints(
+                    metadata,
+                    has_ple=any(layer.ple is not None for layer in model.model.layers),
                 )
             yield

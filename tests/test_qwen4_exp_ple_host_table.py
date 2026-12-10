@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026 ATOM Project Contributors
 """Qwen3.8 PLE n-gram table in page-locked host memory, read over UVA.
 
 The CPU half checks `PleHostTable`'s shard addresses by following them the way
@@ -15,6 +16,7 @@ from types import SimpleNamespace
 
 import pytest
 import torch
+from conftest import atom_config_double
 from safetensors import safe_open
 from safetensors.torch import save_file
 
@@ -22,6 +24,7 @@ from atom.model_ops.engram import host_memory
 from atom.model_ops.qwen4_exp.ple_host_table import HostTableHooks, PleHostTable
 from atom.rollout.memory_manager import MemoryManagerMixin
 from atom.rollout.weight_updater import WeightUpdaterMixin
+from atom.utils.selector import Family
 
 DIM = 160
 SHARD_ROWS = 37
@@ -71,16 +74,21 @@ def _bitwise_equal(a, b):
     return torch.equal(a.view(torch.uint8), b.view(torch.uint8))
 
 
+def _rows(table, ids):
+    """`table[ids]`, gathered by bytes: indexing an FP8 CPU tensor is not
+    implemented on every torch (2.9's `index_cpu`)."""
+    return table.view(torch.uint8)[ids].view(table.dtype)
+
+
 @pytest.fixture
 def fake_pin(monkeypatch):
     """`pin_rows` as copies into fresh host memory, weakly kept in `pinned`;
     `fail_at` refuses one shard (by its first row), as a full page-locked pool
     would."""
-    state = SimpleNamespace(calls=0, fail_at=None, copy=[], pinned=[])
+    state = SimpleNamespace(calls=0, fail_at=None, pinned=[])
 
-    def pin_rows(sources, copy=False):
+    def pin_rows(sources):
         state.calls += 1
-        state.copy.append(copy)
         if state.fail_at is not None and state.calls == state.fail_at:
             return None
         pinned = tuple(s.clone() for s in sources)
@@ -119,10 +127,10 @@ def test_shard_addresses_find_every_row(fake_pin, dtype):
     host = _host(dtype=dtype)
     _load(table, host)
     bases = host.shard_bases(NUM_SHARDS)
-    assert host.on_host and fake_pin.copy == [True] * NUM_SHARDS
+    assert host.on_host and fake_pin.calls == NUM_SHARDS
     assert host.pinned_bytes == table.nbytes
     ids = _probe_ids(TABLE_ROWS)
-    assert _bitwise_equal(_follow(bases, ids, 0, TABLE_ROWS, dtype), table[ids])
+    assert _bitwise_equal(_follow(bases, ids, 0, TABLE_ROWS, dtype), _rows(table, ids))
 
 
 @pytest.mark.parametrize("rank", [0, 1])
@@ -205,6 +213,7 @@ class _Embedding(HostTableHooks, torch.nn.Module):
 
 def _runner(model, device="cpu"):
     runner = MemoryManagerMixin()
+    runner._init_memory_manager()
     runner.model, runner.device, runner.label = model, torch.device(device), "ple"
     runner.enforce_eager = True
     return runner
@@ -349,17 +358,17 @@ def test_a_sync_between_release_and_resume_is_out_of_order(
 def test_resumed_rows_are_host_memory_whatever_the_default_device(fake_pin):
     """The rows a resume page-locks and the addresses it hands out are host
     tensors even under a device default (`ModelRunner` sets one while it
-    builds the model): the page-locking copies with `memmove`."""
+    builds the model): the page-locking copies with `memmove`. Entered as a
+    `torch.device` context, the same device mode `set_default_device` enters:
+    `set_default_device(None)` leaves `torch.get_default_device()` raising for
+    every later test in the process."""
     table = _table()
     host = _host()
     _load(table, host)
     host.release()
-    torch.set_default_device("meta")
-    try:
+    with torch.device("meta"):
         host.resume()
         bases = host.shard_bases(NUM_SHARDS)
-    finally:
-        torch.set_default_device(None)
     assert bases.device.type == "cpu"
     resumed = [ref() for ref in fake_pin.pinned[NUM_SHARDS:]]
     assert len(resumed) == NUM_SHARDS
@@ -417,12 +426,15 @@ class _Model(torch.nn.Module):
 def _updater(model, device="cpu"):
     class _Updater(WeightUpdaterMixin):
         label, rank, world_size = "ple", 0, 1
+        config = atom_config_double()
+        attn_family = Family.MHA
 
         def clear_kv_cache(self):
             pass
 
     updater = _Updater()
     updater.model, updater.device = model, torch.device(device)
+    updater._init_weight_updater()
     return updater
 
 
@@ -467,7 +479,8 @@ def test_an_update_waits_for_the_lookups_once_before_any_row(
     fake_pin, monkeypatch, fail_at
 ):
     """The rows are written from the host, after one device-wide wait per
-    update for the lookups of the step that ended -- not one per shard."""
+    update for the lookups of the step that ended -- not one per shard. A
+    sync's completion may wait again, for its writes, once the rows are in."""
     fake_pin.fail_at = fail_at
     old, new = _table(), _table().neg()
     model = _Model()
@@ -488,8 +501,9 @@ def test_an_update_waits_for_the_lookups_once_before_any_row(
         waits.clear()
         shards = _sync_tensors(after, torch.ones(4, 4), True)[:NUM_SHARDS]
         assert updater.update_weights(shards) == NUM_SHARDS
-        assert [device for device, _ in waits] == [torch.device("cuda")]
+        assert waits and {device for device, _ in waits} == {torch.device("cuda")}
         assert _bitwise_equal(waits[0][1], before[ids])
+        assert all(_bitwise_equal(seen, after[ids]) for _, seen in waits[1:])
         assert _bitwise_equal(rows(), after[ids])
 
 
@@ -588,7 +602,7 @@ def test_an_fp8_table_syncs_where_its_rows_are(fake_pin, fail_at, start):
         updater.update_weights([("ple.ngram_embedding.weight", new.bfloat16())])
     ids = torch.arange(start, TABLE_ROWS)
     got = _follow(emb.shard_bases, ids, start, TABLE_ROWS, dtype)
-    assert _bitwise_equal(got, new[ids])
+    assert _bitwise_equal(got, _rows(new, ids))
 
 
 # ---- GPU: the kernel against the HBM embedding it replaces -----------------
@@ -608,19 +622,23 @@ def _ops():
 
 def _checkpoint_shards(table, directory):
     """The shards as the loader gets them: views of a safetensors mapping,
-    adjacent and not page-aligned."""
+    adjacent and not page-aligned. Stored as raw bytes and viewed back as the
+    table's dtype, since safetensors has no float8_e4m3fnuz."""
     path = directory / "ple.safetensors"
     names = [f"shard_{i}" for i in range(-(-table.shape[0] // SHARD_ROWS))]
-    save_file({n: s.contiguous() for n, s in zip(names, _shards(table))}, path)
+    save_file(
+        {n: s.contiguous().view(torch.uint8) for n, s in zip(names, _shards(table))},
+        path,
+    )
     with safe_open(path, framework="pt", device="cpu") as f:
-        return [f.get_tensor(n) for n in names]
+        return [f.get_tensor(n).view(table.dtype) for n in names]
 
 
 def _device_host(table, mode, monkeypatch, tmp_path, start=0, end=None):
     """`PleHostTable` loaded with the real page-locking in `mode`."""
     end = table.shape[0] if end is None else end
     if mode == "hbm":
-        monkeypatch.setattr(host_memory, "pin_rows", lambda sources, copy=None: None)
+        monkeypatch.setattr(host_memory, "pin_rows", lambda sources: None)
     host = _host(start, end, table.dtype, "cuda")
     _load(table, host, start, end, _checkpoint_shards(table, tmp_path))
     bases = host.shard_bases(NUM_SHARDS).cuda()
@@ -810,7 +828,7 @@ def test_released_weights_free_the_hbm_fallback(ngram_layer, monkeypatch):
     """A refused page-lock leaves the table in HBM as the module's `weight`:
     releasing the weights frees it, and after resuming and syncing the
     weights the lookups read the new allocation."""
-    monkeypatch.setattr(host_memory, "pin_rows", lambda sources, copy=None: None)
+    monkeypatch.setattr(host_memory, "pin_rows", lambda sources: None)
     host_layer, hbm_layer = ngram_layer(True), ngram_layer(False)
     table = _layer_table(host_layer)
     for layer in (host_layer, hbm_layer):
@@ -929,7 +947,7 @@ def test_an_fp8_table_in_hbm_syncs_the_ranks_rows_and_refuses_bf16_rows(
 
     group = SimpleNamespace(world_size=tp, rank_in_group=tp - 1)
     monkeypatch.setattr(ple_layer, "get_tp_group", lambda: group)
-    monkeypatch.setattr(host_memory, "pin_rows", lambda sources, copy=None: None)
+    monkeypatch.setattr(host_memory, "pin_rows", lambda sources: None)
     config = SimpleNamespace(**vars(_NGRAM_CONFIG), ple_embedding_dtype="float8_e4m3fn")
     layer = ngram_layer(uva, config)
     embedding = layer.ngram_embedding

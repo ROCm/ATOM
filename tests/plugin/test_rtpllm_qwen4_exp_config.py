@@ -1,6 +1,5 @@
 """Qwen4Exp RTP plugin registration and hybrid-cache configuration."""
 
-import copy
 import json
 import subprocess
 import sys
@@ -13,7 +12,6 @@ from rtp_llm.model_factory_register import _model_factory
 from rtp_llm.ops import DataType, HybridAttentionType
 
 from atom.model_ops.attentions.qwen4_exp_attn import Qwen4ExpPLEMetadata
-from atom.model_ops.qwen4_exp.ple_layer import Qwen4ExpPLELayer
 from atom.models.qwen4_exp import qwen4_exp_packed_modules_mapping
 from atom.plugin.rtpllm.models import qwen4_exp_mtp_hooks
 from atom.plugin.rtpllm.models.qwen3_5 import _ATOMQwen35MoeRuntime
@@ -28,7 +26,7 @@ from atom.plugin.rtpllm.models.qwen4_exp_mtp_hooks import (
     _rtp_apply_ple,
     _rtp_spec_conv1d_update,
 )
-from atom.plugin.rtpllm.utils import qwen4_exp_context, qwen4_exp_prefix_cache
+from atom.plugin.rtpllm.utils import qwen4_exp_context
 from atom.plugin.rtpllm.utils.forward_context import (
     RTPForwardContext,
     _target_verify_state_slots_graph_kernel,
@@ -37,148 +35,6 @@ from atom.plugin.rtpllm.utils.qwen4_exp_context import (
     RTPQwen4ExpContext,
     _qsa_graph_slots_kernel,
 )
-
-
-def test_qwen4_exp_prefix_ple_hook_is_instance_local(monkeypatch):
-    class FakePLE(torch.nn.Module):
-        def __init__(self):
-            super().__init__()
-            self.ple_embedding = SimpleNamespace(eos_token_id=0, ngram_size=3)
-            self.conv_state_len = 3
-            self.norm_conv = None
-
-        def forward_with_state(self, hidden, ids, metadata):
-            return hidden + 1
-
-        def gated_memory(self, hidden, ids, starts, context):
-            return hidden.unsqueeze(1)
-
-        def _apply_norm(self, norm, value):
-            return value
-
-        def _short_conv(self, normalized, *args):
-            return torch.zeros_like(normalized)
-
-    monkeypatch.setattr(qwen4_exp_prefix_cache, "Qwen4ExpPLELayer", FakePLE)
-    writes = []
-    monkeypatch.setattr(
-        qwen4_exp_prefix_cache,
-        "write_ple_checkpoints",
-        lambda ids, normalized, metadata, **kwargs: writes.append(normalized.clone()),
-    )
-    plugin_ple = FakePLE()
-    standalone_ple = FakePLE()
-    qwen4_exp_prefix_cache.bind_ple_checkpoint_hooks(torch.nn.Sequential(plugin_ple))
-    hidden = torch.arange(6, dtype=torch.float32).reshape(3, 2)
-    ids = torch.arange(3)
-    metadata = SimpleNamespace(
-        rtp_checkpoint_targets=None,
-        query_start_loc=torch.tensor([0, 3]),
-        ngram_state=None,
-        state_indices_in=None,
-        state_indices_out=None,
-        has_initial_state=None,
-        num_accepted_tokens=None,
-        conv_state=None,
-    )
-    torch.testing.assert_close(
-        plugin_ple.forward_with_state(hidden, ids, metadata), hidden + 1
-    )
-    assert (
-        plugin_ple._state_checkpoint_writer
-        is qwen4_exp_prefix_cache.write_ple_checkpoints
-    )
-    assert not hasattr(standalone_ple, "_state_checkpoint_writer")
-    metadata.rtp_checkpoint_targets = {"rows": torch.tensor([0])}
-    plugin_ple._state_checkpoint_writer(
-        ids, hidden, metadata, history_width=2, conv_state_len=3
-    )
-    torch.testing.assert_close(writes[0], hidden)
-    assert len(writes) == 1
-    torch.testing.assert_close(
-        standalone_ple.forward_with_state(hidden, ids, metadata), hidden + 1
-    )
-
-
-@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires ROCm/CUDA")
-def test_qwen4_exp_prefix_hook_preserves_real_ple_forward_and_final_state():
-    class TinyEmbedding(torch.nn.Module):
-        eos_token_id = 0
-        ngram_size = 3
-
-        def forward(self, ids, starts, context):
-            return torch.nn.functional.one_hot(ids % 8, 8).to(torch.bfloat16)
-
-    class IdentityProjection(torch.nn.Module):
-        def forward(self, values, *, otype):
-            return values.to(otype)
-
-    # Use the actual PLE forward, gate, n-gram and convolution kernels with a
-    # small deterministic fixture; only the checkpoint's weight modules are tiny.
-    baseline = Qwen4ExpPLELayer.__new__(Qwen4ExpPLELayer)
-    torch.nn.Module.__init__(baseline)
-    baseline.hidden_size = 8
-    baseline.hc_count = 1
-    baseline.hc_hidden_size = 8
-    baseline.short_conv_dilation = 3
-    baseline.conv_state_len = 3
-    baseline.ple_embedding = TinyEmbedding()
-    baseline.key_proj = IdentityProjection()
-    baseline.value_proj = IdentityProjection()
-    baseline.norm_key = torch.nn.Identity()
-    baseline.norm_query = torch.nn.Identity()
-    baseline.norm_conv = torch.nn.Identity()
-    baseline.conv1d = torch.nn.Conv1d(
-        8, 8, 2, groups=8, dilation=3, padding=3, bias=False
-    )
-    with torch.no_grad():
-        baseline.conv1d.weight.fill_(0.25)
-    baseline = baseline.to(device="cuda", dtype=torch.bfloat16)
-    plugin = copy.deepcopy(baseline)
-    qwen4_exp_prefix_cache.bind_ple_checkpoint_hooks(torch.nn.Sequential(plugin))
-
-    hidden = torch.randn((70, 8), device="cuda", dtype=torch.bfloat16)
-    ids = torch.arange(70, device="cuda", dtype=torch.int64)
-
-    def make_metadata(checkpoint):
-        return SimpleNamespace(
-            query_start_loc=torch.tensor([0, 70], device="cuda", dtype=torch.int32),
-            ngram_state=torch.zeros((3, 2), device="cuda", dtype=torch.int64),
-            conv_state=torch.zeros((3, 8, 3), device="cuda", dtype=torch.bfloat16),
-            state_indices_in=torch.tensor([0], device="cuda", dtype=torch.int32),
-            state_indices_out=torch.tensor([2], device="cuda", dtype=torch.int32),
-            has_initial_state=torch.tensor([False], device="cuda"),
-            num_accepted_tokens=None,
-            rtp_checkpoint_targets=(
-                {
-                    "rows": torch.tensor([0], device="cuda", dtype=torch.int32),
-                    "slots": torch.tensor([1], device="cuda", dtype=torch.int32),
-                    "offs": torch.tensor([64], device="cuda", dtype=torch.int32),
-                }
-                if checkpoint
-                else None
-            ),
-        )
-
-    plain_metadata, plugin_metadata = make_metadata(False), make_metadata(True)
-    plain_output = baseline.forward_with_state(hidden, ids, plain_metadata)
-    plugin_output = plugin.forward_with_state(hidden, ids, plugin_metadata)
-    torch.testing.assert_close(plugin_output, plain_output, rtol=0, atol=0)
-    torch.testing.assert_close(
-        plugin_metadata.ngram_state[2], plain_metadata.ngram_state[2]
-    )
-    torch.testing.assert_close(
-        plugin_metadata.conv_state[2], plain_metadata.conv_state[2]
-    )
-    torch.testing.assert_close(plugin_metadata.ngram_state[1], ids[62:64])
-    prefix_metadata = make_metadata(False)
-    prefix_metadata.query_start_loc = torch.tensor(
-        [0, 64], device="cuda", dtype=torch.int32
-    )
-    baseline.forward_with_state(hidden[:64], ids[:64], prefix_metadata)
-    torch.testing.assert_close(
-        plugin_metadata.conv_state[1], prefix_metadata.conv_state[2], rtol=0, atol=0
-    )
 
 
 @pytest.mark.parametrize("prefill_enabled", [True, False])
@@ -199,6 +55,7 @@ def test_qwen4_exp_rtp_gdn_policy_requires_vk_decode_state(
         num_spec_decodes=spec_decodes,
         non_spec_query_start_loc=torch.tensor([0, 2, 5], dtype=torch.int32),
         flydsl_prefill_metadata=None,
+        replayssm=False,
     )
     state = torch.empty((4, 2, 128, 128), dtype=torch.float32)
     if vk_layout:
@@ -235,7 +92,12 @@ def test_qwen4_exp_rtp_gdn_decode_does_not_build_prefill_schedule(monkeypatch):
         allow_aiter_flydsl=True,
         dt_bias=torch.empty((), dtype=torch.bfloat16),
     )
-    metadata = SimpleNamespace(num_prefills=0, flydsl_prefill_metadata=None)
+    metadata = SimpleNamespace(
+        num_prefills=0,
+        num_spec_decodes=0,
+        flydsl_prefill_metadata=None,
+        replayssm=False,
+    )
     monkeypatch.setattr(
         qwen4_exp_context,
         "select_policy",
@@ -263,7 +125,7 @@ def test_qwen4_exp_rtp_gdn_decode_supports_non_128_head_dimensions(monkeypatch):
         allow_aiter_flydsl=True,
         dt_bias=torch.empty((), dtype=torch.bfloat16),
     )
-    metadata = SimpleNamespace(num_prefills=0, num_spec_decodes=0)
+    metadata = SimpleNamespace(num_prefills=0, num_spec_decodes=0, replayssm=False)
     monkeypatch.setattr(
         qwen4_exp_context,
         "select_policy",
@@ -1850,9 +1712,7 @@ def test_qwen4_exp_prefix_prefill_targets_reject_truncated_block_table():
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires ROCm/CUDA")
 def test_qwen4_exp_prefix_ple_checkpoints_match_token_windows():
-    from atom.plugin.rtpllm.utils.qwen4_exp_prefix_cache import (
-        write_ple_checkpoints,
-    )
+    from atom.model_ops.qwen4_exp.ops.ple import write_ple_checkpoint_windows
 
     ids = torch.arange(130, device="cuda", dtype=torch.int64)
     normalized = torch.arange(130 * 4, device="cuda", dtype=torch.bfloat16).reshape(
@@ -1865,13 +1725,25 @@ def test_qwen4_exp_prefix_ple_checkpoints_match_token_windows():
         conv_state=conv,
         query_start_loc=torch.tensor([0, 130], device="cuda", dtype=torch.int32),
         num_accepted_tokens=None,
-        rtp_checkpoint_targets={
+        checkpoint_targets={
             "rows": torch.tensor([0, 0], device="cuda", dtype=torch.int32),
             "slots": torch.tensor([0, 1], device="cuda", dtype=torch.int32),
             "offs": torch.tensor([64, 128], device="cuda", dtype=torch.int32),
         },
     )
-    write_ple_checkpoints(ids, normalized, metadata, history_width=2, conv_state_len=9)
+    targets = metadata.checkpoint_targets
+    write_ple_checkpoint_windows(
+        ids,
+        normalized,
+        metadata.ngram_state,
+        metadata.conv_state,
+        metadata.query_start_loc,
+        targets["rows"],
+        targets["slots"],
+        targets["offs"],
+        history_width=2,
+        conv_state_len=9,
+    )
     for slot, end in ((0, 64), (1, 128)):
         torch.testing.assert_close(ngram[slot], ids[end - 2 : end])
         torch.testing.assert_close(
@@ -1881,7 +1753,18 @@ def test_qwen4_exp_prefix_ple_checkpoints_match_token_windows():
     conv_wide = torch.full((3, 4, 12), -1, device="cuda", dtype=torch.bfloat16)
     metadata.ngram_state = ngram_wide
     metadata.conv_state = conv_wide
-    write_ple_checkpoints(ids, normalized, metadata, history_width=2, conv_state_len=9)
+    write_ple_checkpoint_windows(
+        ids,
+        normalized,
+        metadata.ngram_state,
+        metadata.conv_state,
+        metadata.query_start_loc,
+        targets["rows"],
+        targets["slots"],
+        targets["offs"],
+        history_width=2,
+        conv_state_len=9,
+    )
     torch.testing.assert_close(ngram_wide[0, :2], ids[62:64])
     assert torch.all(ngram_wide[:, 2:] == -1)
     assert torch.all(conv_wide[:, :, 9:] == -1)
