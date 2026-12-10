@@ -3782,6 +3782,14 @@ class MoRIIOConnectorScheduler(KVConnectorSchedulerBase):
         self.pushes_from_worker_poll = (
             self.is_producer and not envs.ATOM_MORIIO_WRITE_THREAD
         )
+        # ATOM_MORIIO_INCREMENTAL_PUSH on a write-mode consumer: the producer
+        # skips the blocks this decode already holds (`_request_write`), so a
+        # receive may keep its HBM prefix hit (`pd_receive_block_offset`).
+        self._push_skips_held = bool(
+            not self.is_producer
+            and envs.ATOM_MORIIO_INCREMENTAL_PUSH
+            and MoRIIOConnector._transfer_mode_from(kv_transfer_config) == "write"
+        )
 
         # Pending receive requests: req_id -> (Sequence, block_table, state slot)
         self._reqs_need_recv: dict[ReqId, tuple[Any, list[int], int]] = {}
@@ -3824,10 +3832,22 @@ class MoRIIOConnectorScheduler(KVConnectorSchedulerBase):
     def pd_receive_block_offset(self, seq, num_blocks, num_cached_blocks):
         """A receive here writes every block from the first
         (`_rejects_transfer_subset`), so none of the prefix `allocate` would
-        claim stays shared: the scheduler gives the receive private blocks."""
+        claim stays shared: the scheduler gives the receive private blocks.
+
+        Except with ATOM_MORIIO_INCREMENTAL_PUSH on a write-mode consumer, for
+        a request with no per-request state: the push skips the leading blocks
+        this decode holds (`_local_prefix_blocks`, `_request_write`) and writes
+        only past them, so the receive keeps that prefix, as a Mooncake one
+        does. The kept prefix is the `min(hit, num_blocks - 1)` the worker
+        skips. A pool other pools read still takes no hit at all
+        (`receive_rewrites_prefix`, unchanged)."""
         params = seq.kv_transfer_params or {}
         if self.is_producer or not params.get("do_remote_prefill"):
             return None
+        if getattr(self, "_push_skips_held", False) and not getattr(
+            seq, "has_per_req_cache", False
+        ):
+            return max(0, min(int(num_cached_blocks), int(num_blocks) - 1))
         return 0
 
     def supplies_state(self, seq: Sequence) -> bool:
