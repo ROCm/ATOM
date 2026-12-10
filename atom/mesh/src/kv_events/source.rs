@@ -11,7 +11,7 @@ use crate::{
     observability::metrics::prometheus_text::PrometheusText,
 };
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[derive(Debug, Clone, Default, PartialEq, Deserialize, Serialize)]
 pub struct KvEventSource {
     /// The ZMQ PUB endpoint; a wildcard host stands for the worker's own.
     pub endpoint: String,
@@ -26,11 +26,50 @@ pub struct KvEventSource {
     /// The store the engine offloads KV to, if any.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub offload: Option<OffloadReport>,
+    /// The shared device pool the rank's blocks live in, if any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kv_pool: Option<KvPoolReport>,
     /// The stream's seq 0 holds events, as a vLLM publisher's first batch does; ATOM's is
     /// its publisher's startup `AllBlocksCleared`. From the backend the router is started
     /// for (`--backend`): the engine does not report it.
     #[serde(skip)]
     pub first_batch_holds_events: bool,
+}
+
+/// The device pool of a rank whose engine shares it, as ATOM reports its `umbp_pool`
+/// connector: the ranks whose pools are in one group copy the prefix they miss from each
+/// other's pools before they compute it. With the `ipc` transport a group is of one UMBP
+/// server; with `fabric` it spans the trays whose servers peer.
+#[derive(Debug, Clone, Default, PartialEq, Deserialize, Serialize)]
+pub struct KvPoolReport {
+    pub backend: String,
+    /// The UMBP server, as the engine reaches it on its node.
+    #[serde(default)]
+    pub address: String,
+    #[serde(default)]
+    pub group: String,
+    /// How the pools of the group reach each other: `ipc` on one node, or `fabric` across
+    /// trays, each with its own `address`.
+    #[serde(default = "ipc")]
+    pub transport: String,
+    /// The share of the rank's blocks in the shared pool; the rest stay private.
+    #[serde(default = "whole")]
+    pub share_ratio: f64,
+    /// Whether the rank copies in what the other pools of its group hold.
+    #[serde(default = "always")]
+    pub fetch: bool,
+}
+
+fn ipc() -> String {
+    "ipc".into()
+}
+
+fn whole() -> f64 {
+    1.0
+}
+
+fn always() -> bool {
+    true
 }
 
 impl KvEventSource {
@@ -264,6 +303,7 @@ mod tests {
             block_size: 128,
             replay_endpoint: replay.map(Into::into),
             offload: None,
+            kv_pool: None,
             // A vLLM publisher's first batch holds events; ATOM's is its startup clear.
             first_batch_holds_events: true,
         };
@@ -356,5 +396,44 @@ mod tests {
         let one = |rank: &str, block_size| json!({rank: {"endpoint": "tcp://*:1", "block_size": block_size}});
         assert!(sources(one("rank0", 16)).is_err());
         assert!(sources(one("0", 0)).is_err());
+    }
+
+    /// A rank reports the device pool it shares; a field it leaves out is ATOM's default,
+    /// and a rank without a shared pool reports none.
+    #[test]
+    fn a_rank_reports_its_shared_device_pool() {
+        let pool_of = |pool| {
+            let source =
+                json!({"0": {"endpoint": "tcp://*:5557", "block_size": 16, "kv_pool": pool}});
+            let sources = parse(
+                serde_json::from_value(source).unwrap(),
+                "http://10.1.2.3:8000",
+            );
+            sources.unwrap().into_values().next().unwrap().kv_pool
+        };
+        let reported = pool_of(json!({"backend": "umbp_pool",
+            "address": "unix:///tmp/umbp-l1/server.sock", "group": "atom-5f0e3c9a2b7d41e6",
+            "share_ratio": 0.5, "fetch": false}));
+        let pool = KvPoolReport {
+            backend: "umbp_pool".into(),
+            address: "unix:///tmp/umbp-l1/server.sock".into(),
+            group: "atom-5f0e3c9a2b7d41e6".into(),
+            transport: "ipc".into(),
+            share_ratio: 0.5,
+            fetch: false,
+        };
+        assert_eq!(reported, Some(pool));
+        let fabric = pool_of(json!({"backend": "umbp_pool", "address": "10.0.0.10:29620",
+            "group": "v41:atom-5f0e3c9a2b7d41e6", "transport": "fabric"}));
+        assert_eq!(fabric.unwrap().transport, "fabric");
+        // A report from before the transport was in it is of an `ipc` pool.
+        let defaults = pool_of(json!({"backend": "umbp_pool"})).unwrap();
+        assert_eq!(defaults.transport, "ipc");
+        assert_eq!((defaults.share_ratio, defaults.fetch), (1.0, true));
+        assert_eq!(
+            (defaults.address.as_str(), defaults.group.as_str()),
+            ("", "")
+        );
+        assert_eq!(pool_of(json!(null)), None);
     }
 }
