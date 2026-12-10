@@ -271,6 +271,25 @@ def _wide_verify_args(batch, seed, prefix_count=512, extend_count=128):
     )
 
 
+def test_csa_split_table_keeps_generic_fp16_dispatch(monkeypatch):
+    from atom.model_ops.v4_kernels import paged_2src
+
+    args = list(_wide_verify_args(batch=16, seed=19))
+    for i in (0, 1, 4):
+        args[i] = args[i].half()
+    monkeypatch.setattr(paged_2src, "get_gfx_runtime", lambda: "gfx942")
+    monkeypatch.setattr(paged_2src, "_cu_count", lambda: 80)
+    run = paged_2src._sparse_attn_v4_paged_2src_triton
+    generic = run(*args)
+    split = paged_2src._sparse_attn_v4_paged_2src_csa_split_kernel
+
+    def unexpected_split(*args, **kwargs):
+        pytest.fail("96 FP16 rows on 80 CUs use the generic unsplit kernel")
+
+    monkeypatch.setattr(split, "run", unexpected_split)
+    assert torch.equal(run(*args, v41_csa=True), generic)
+
+
 @pytest.mark.parametrize("batch", [16, 64])
 def test_csa_split_table_matches_the_unsplit_kernel_on_wide_verify(monkeypatch, batch):
     """A 96- or 384-row verify, split by the MI308X table, gives the unsplit

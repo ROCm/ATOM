@@ -702,7 +702,11 @@ def _sparse_attn_v4_paged_2src_triton(
     # Only long-prefix CSA with D=512 uses the CSA fast kernel. Other prefix
     # shapes, including HCA and non-512 V4 variants, use the generic kernel.
     use_csa_fast_kernel = has_prefix and avg_prefix_len > 16 and D == 512 and full_d
-    row = _gfx942_80cu_split_row(T, H) if v41_csa and use_csa_fast_kernel else None
+    row = (
+        _gfx942_80cu_split_row(T, H)
+        if v41_csa and use_csa_fast_kernel and q.dtype == torch.bfloat16
+        else None
+    )
     num_splits = (
         _csa_num_splits(
             T,
