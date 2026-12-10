@@ -30,7 +30,9 @@ def _runner():
 
 def test_a_model_is_its_daemons_or_else_read_from_the_checkpoint(module, monkeypatch):
     load = module.ModelRunner._build_and_load_model
-    runner = SimpleNamespace(rank=0, rank_name="rank 0")
+    runner = SimpleNamespace(
+        rank=0, rank_name="rank 0", _diag_load_point=lambda *a: None
+    )
     config = SimpleNamespace(model="m", load_dummy=None)
     cached, built, read, hooked = object(), object(), [], []
     monkeypatch.setattr(module, "build_model", lambda *a: built)
