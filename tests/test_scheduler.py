@@ -2510,6 +2510,63 @@ class TestLongPrefillTokenThreshold:
         batch, _ = sched.schedule()
         assert list(batch.num_scheduled_tokens) == [5]
 
+    def test_lift_when_alone(self, seq_factory, monkeypatch):
+        """ATOM_LONG_PREFILL_LIFT_WHEN_ALONE: the only prefill on the rank is not
+        clamped; the budget it would leave idle is spent on it."""
+        monkeypatch.setenv("ATOM_LONG_PREFILL_LIFT_WHEN_ALONE", "1")
+        sched = Scheduler(
+            MockConfig(
+                num_kvcache_blocks=100,
+                kv_cache_block_size=4,
+                max_num_batched_tokens=1000,
+                long_prefill_token_threshold=8,
+                enable_chunked_prefill=True,
+            )
+        )
+        sched.add(seq_factory(list(range(20))))
+        batch, _ = sched.schedule()
+        assert list(batch.num_scheduled_tokens) == [20]
+        assert sched._lpt_lift_stats == [1, 1]
+
+    def test_lift_keeps_clamp_when_shared(self, seq_factory, monkeypatch):
+        """Two long prompts on the rank: the clamp stays so both share the step."""
+        monkeypatch.setenv("ATOM_LONG_PREFILL_LIFT_WHEN_ALONE", "1")
+        sched = Scheduler(
+            MockConfig(
+                num_kvcache_blocks=100,
+                kv_cache_block_size=4,
+                max_num_batched_tokens=1000,
+                long_prefill_token_threshold=8,
+                enable_chunked_prefill=True,
+            )
+        )
+        sched.add(seq_factory(list(range(20))))
+        sched.add(seq_factory(list(range(20, 40))))
+        batch, _ = sched.schedule()
+        assert list(batch.num_scheduled_tokens) == [8, 8]
+        assert not sched._lpt_lifted
+
+    def test_lift_continues_partial_alone(self, seq_factory, monkeypatch):
+        """A clamped partial that becomes the rank's only prefill is lifted on
+        its next chunk, bounded by the batch budget."""
+        monkeypatch.setenv("ATOM_LONG_PREFILL_LIFT_WHEN_ALONE", "1")
+        sched = Scheduler(
+            MockConfig(
+                num_kvcache_blocks=400,
+                kv_cache_block_size=4,
+                max_model_len=1024,
+                max_num_batched_tokens=64,
+                long_prefill_token_threshold=16,
+                enable_chunked_prefill=True,
+            )
+        )
+        a = seq_factory(list(range(200)))
+        b = seq_factory(list(range(500, 520)))
+        sched.add(a)
+        sched.add(b)
+        batch, _ = sched.schedule()
+        assert list(batch.num_scheduled_tokens) == [16, 16]
+
     def test_applied_per_request_not_batch(self, seq_factory):
         """Two long prompts each capped at 8 → batch carries 16 tokens."""
         sched = Scheduler(
