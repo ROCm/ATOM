@@ -150,12 +150,14 @@ python -m atom.entrypoints.openai_server \
   --gpu-memory-utilization 0.92 --state-checkpoint-interval-tokens -1 \
   --level 3 --cudagraph-mode FULL \
   --method dspark --draft-model /data/Kimi-K3.1-Pro-DSpark \
-  --num-speculative-tokens 5 \
+  --num-speculative-tokens 5 --timeout-keep-alive 900 \
   --kv-transfer-config '{"kv_connector":"lmcache_mp","kv_role":"offload"}'
 ```
 
 - Concurrency: the launch above is C48. Other points change only these
-  settings (the busy interval is pending, see below):
+  settings (the busy interval is pending, see below); every point keeps
+  `--timeout-keep-alive 900`, longer than the 300 s a benchmark client such
+  as aiperf holds an idle pooled connection (the server's default is 5 s):
 
   | point | `--max-num-seqs` | `--num-speculative-tokens` | `ATOM_PREFILL_DECODE_INTERVAL` | busy interval | other |
   |---|---:|---:|---:|---:|---|
