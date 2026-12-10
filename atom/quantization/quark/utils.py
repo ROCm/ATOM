@@ -256,11 +256,13 @@ def _fp4_dequant_kernel(  # type: ignore[no-untyped-def]
         code = scale.to(tl.int32)
         bits = tl.where(code == 0, 0x00400000, code << 23)
         scale = tl.where(code == 255, 0x7FC00000, bits).to(tl.float32, bitcast=True)
-    elif GLOBAL_SCALE_PER_ROW:
-        global_scale = tl.load(g_ptr + row_offs, mask=row_mask, other=0.0)
-        scale = scale.to(tl.float32) * global_scale[:, None]
     else:
-        scale = scale.to(tl.float32) * tl.load(g_ptr)
+        scale = scale.to(tl.float32)
+        if GLOBAL_SCALE_PER_ROW:
+            global_scale = tl.load(g_ptr + row_offs, mask=row_mask, other=0.0)
+            scale = scale * global_scale[:, None]
+        else:
+            scale = scale * tl.load(g_ptr)
     scale = tl.reshape(
         tl.broadcast_to(
             scale[:, :, None], (BLOCK_ROWS, BLOCK_SCALE_COLS, PACKED_GROUP)
