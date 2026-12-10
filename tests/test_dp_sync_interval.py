@@ -233,16 +233,18 @@ def _run(
             for command in e.pending:
                 if callable(command):
                     command(e)
-                elif command[0] == "dp_call":
+                    e.events.append(("utility", e.tick + 1))
+                    continue
+                attr, value = command
+                if attr == "dp_call":
                     # the real handler holds it in the engine's slot
                     held = queue.Queue()
-                    held.put_nowait(("recapture", command[1]))
+                    held.put_nowait(("recapture", value))
                     e._has_pending_utility = True
                     e.handler.process_queue(held, e)
                     e.events.append(("dp_call_queued", e.tick + 1))
                     continue
-                else:
-                    setattr(e, *command)
+                setattr(e, attr, value)
                 e.events.append(("utility", e.tick + 1))
             e.pending.clear()
 
@@ -502,57 +504,6 @@ def test_a_lost_peer_at_startup_shuts_down_like_a_state_sync():
     )
 
 
-@pytest.mark.parametrize("interval", [1, 8])
-def test_a_drain_needs_no_group_state_uneven_ranks_drain_apart_and_stay_paired(
-    interval,
-):
-    """A drain that reaches every rank through the loop's command gate (the repository's own drain handler and
-    drain reply run on each rank) closes the scheduler's admission and holds no engine, so the loop is the one it
-    always was: a rank that drained early (its ``is_finished`` is what the manager's poll reads) takes dummy steps
-    while a peer still finishes, every rank steps in lockstep until the last one is done, and the end of the scope
-    reopens admission."""
-    busy_until = (10, 3, 0, 0)
-    drained_at = {}
-    probes = {}
-
-    def work(rank, tick):
-        busy = tick < busy_until[rank]
-        if not busy:
-            drained_at.setdefault(rank, tick)
-        return busy
-
-    def close(e):
-        probes[e.rank] = (e.tick, e.drain("close")["drained"])
-
-    def reopen(e):
-        e.drain("open")
-
-    commands = {}
-    for rank in range(4):
-        commands[rank, 1] = close
-        commands[rank, 12] = reopen
-    engines, failures = _run([interval] * 4, work, commands)
-
-    assert not failures
-    assert all(
-        e.admission == ["close", "open"] for e in engines
-    ), "closed, then reopened"
-    assert all(
-        sum(kind == "utility" for kind, _ in e.events) == 2 for e in engines
-    ), "both commands went through the gate"
-    assert all(
-        drained == (tick >= busy_until[rank])
-        for rank, (tick, drained) in probes.items()
-    ), probes
-    assert [drained_at[r] for r in range(4)] == [10, 3, 0, 0]
-    steps = [
-        [t for kind, t in e.events if kind in ("dummy", "forward")] for e in engines
-    ]
-    assert all(x == steps[0] for x in steps) and len(steps[0]) >= 10
-    assert any(kind == "dummy" for kind, _ in engines[1].events)
-    assert not any(e._generation_paused for e in engines), "no rank was held"
-
-
 # -- dp_sync commands through the real loop -------------------------------------
 
 
@@ -667,3 +618,54 @@ def test_a_rank_without_the_command_keeps_the_others_waiting_not_running():
     assert not failures
     assert all(_dp_runs(e) == [] and e.output_queue.empty() for e in engines)
     assert all((e._dp_slot is not None) == (e.rank < 3) for e in engines)
+
+
+@pytest.mark.parametrize("interval", [1, 8])
+def test_a_drain_needs_no_group_state_uneven_ranks_drain_apart_and_stay_paired(
+    interval,
+):
+    """A drain that reaches every rank through the loop's command gate (the repository's own drain handler and
+    drain reply run on each rank) closes the scheduler's admission and holds no engine, so the loop is the one it
+    always was: a rank that drained early (its ``is_finished`` is what the manager's poll reads) takes dummy steps
+    while a peer still finishes, every rank steps in lockstep until the last one is done, and the end of the scope
+    reopens admission."""
+    busy_until = (10, 3, 0, 0)
+    drained_at = {}
+    probes = {}
+
+    def work(rank, tick):
+        busy = tick < busy_until[rank]
+        if not busy:
+            drained_at.setdefault(rank, tick)
+        return busy
+
+    def close(e):
+        probes[e.rank] = (e.tick, e.drain("close")["drained"])
+
+    def reopen(e):
+        e.drain("open")
+
+    commands = {}
+    for rank in range(4):
+        commands[rank, 1] = close
+        commands[rank, 12] = reopen
+    engines, failures = _run([interval] * 4, work, commands)
+
+    assert not failures
+    assert all(
+        e.admission == ["close", "open"] for e in engines
+    ), "closed, then reopened"
+    assert all(
+        sum(kind == "utility" for kind, _ in e.events) == 2 for e in engines
+    ), "both commands went through the gate"
+    assert all(
+        drained == (tick >= busy_until[rank])
+        for rank, (tick, drained) in probes.items()
+    ), probes
+    assert [drained_at[r] for r in range(4)] == [10, 3, 0, 0]
+    steps = [
+        [t for kind, t in e.events if kind in ("dummy", "forward")] for e in engines
+    ]
+    assert all(x == steps[0] for x in steps) and len(steps[0]) >= 10
+    assert any(kind == "dummy" for kind, _ in engines[1].events)
+    assert not any(e._generation_paused for e in engines), "no rank was held"

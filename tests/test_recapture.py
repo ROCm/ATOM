@@ -1329,7 +1329,12 @@ def test_the_capture_block_tells_a_failure_before_graph_capture_is_left():
         if isinstance(n, ast.ClassDef) and n.name == "ModelRunner"
     )
     fn = next(n for n in cls.body if getattr(n, "name", "") == "capture_cudagraph")
-    block = next(n for n in ast.walk(fn) if isinstance(n, ast.With))
+    block = next(
+        n
+        for n in ast.walk(fn)
+        if isinstance(n, ast.With)
+        and any(ast.unparse(item.context_expr) == "graph_capture()" for item in n.items)
+    )
     assert [ast.unparse(item.context_expr) for item in block.items] == [
         "pause_gc()",
         "graph_capture()",

@@ -657,6 +657,7 @@ class AtomActorWorker(BaseWorker):
                         packed.input_ids.squeeze(0),
                         packed.cu_seqlens,
                         temperature=temperature,
+                        consume_logits=not want_entropy,  # the entropy reads them too
                     )
                     token_lp = unpack_log_probs(
                         flat_lp,
