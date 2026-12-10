@@ -7,6 +7,7 @@ ATOM (AiTer Optimized Model) uses a prefill-first scheduler by default (mixed of
 | Component | File | Purpose |
 |---|---|---|
 | `Scheduler` | `atom/model_engine/scheduler.py` | Orchestrates prefill/decode scheduling, preemption, and postprocessing |
+| `capture_aux` | `atom/spec_decode/aux_capture.py` | Runtime aux capture for compiled target forwards |
 | `profile_mixed_memory` | `atom/model_engine/mixed_profile.py` | Mixed attention workspace profiling before KV sizing |
 | `EngineStats` | `atom/model_engine/engine_stats.py` | MTP acceptance, prefix-cache hit, and throughput statistics |
 | `ScheduledBatch` | `atom/model_engine/scheduler.py` | Immutable snapshot of a scheduled batch sent to the model runner |
@@ -843,6 +844,7 @@ def num_tokens(self, value):
 | `atom/model_engine/scheduler.py` | `Scheduler`, `ScheduledBatch`, `ScheduledBatchOutput` — scheduling algorithm, postprocessing |
 | `atom/model_engine/engine_stats.py` | `EngineStats` — speculative-decode acceptance, prefix-cache hit, and throughput statistics |
 | `atom/model_engine/mixed_profile.py` | Real mixed attention workspace profiling before KV sizing |
+| `atom/spec_decode/aux_capture.py` | Runtime aux capture for compiled target forwards |
 | `atom/model_engine/block_manager.py` | `Block`, `BlockManager` — paged KV cache block pool, allocation/deallocation, prefix caching with xxhash64 |
 | `atom/model_engine/sequence.py` | `Sequence`, `SequenceStatus`, `SequenceType` — request lifecycle, token management, timing |
 | `atom/model_engine/request.py` | `RequestOutput` — streaming output dataclass with `request_id`, `output_tokens`, `finished`, `finish_reason` |
@@ -852,9 +854,10 @@ def num_tokens(self, value):
 ## Mixed prefill and decode on DeepSeek V4
 
 `--enable-mixed-prefill-decode` packs a batch as `[prefill | decode]`.
-The feature requires chunked prefill and supports DSpark.
-Other attention families, chunked prefill off, M-RoPE, TBO (including decode
-TBO), PCP, DCP, EPLB, TR_HYBRID graph modes, speculative methods other than
+The feature requires chunked prefill and supports DSpark and prefill TBO
+(`--enable-tbo`). Decode TBO (`--enable-tbo all`) remains refused.
+Other attention families, chunked prefill off, M-RoPE, PCP, DCP, EPLB,
+TR_HYBRID graph modes, speculative methods other than
 DSpark, and speculative decoding with pipeline parallelism are rejected at
 startup. RapidServe and P/D producer transports also reject the flag. For
 speculative decoding, any `kv_producer` role (including offload and nested
@@ -940,6 +943,18 @@ The common builder exposes query lengths and decode spans. On a mixed step,
 the runner publishes decode-local query metadata in the main bank; V4 publishes
 the prefill spans independently in its private bank.
 
+TBO splits mixed batches only when the cut lies inside prefill. Its first
+microbatch is pure prefill and the second holds the remaining prefill tokens
+and every decode token. Both use the same carrier construction and SWA-mask
+rules as an unsplit mixed batch. Segment state is checked when that carrier
+is built, rather than repeatedly in every model layer.
+The builder stages, publishes, and finishes both segments before launching
+the TBO workers. Prefill microbatch metadata lives in the private prefill
+bank; the last mixed microbatch reuses the already-built decode metadata.
+DSpark aux hooks share one live-context rule for draft suppression, offsets,
+and token permutations. Eager fixed-buffer taps write directly; compiled
+target regions use an opaque operation so replay reads the current destination.
+
 ### Startup memory profiling
 
 Dummy warmup does not exercise V4 attention because KV has not been bound.
@@ -968,6 +983,11 @@ segment. The maximum layouts run at long context in a separate cold-cache
 pass that measures retained priming cache. Intermediate pure-decode probes
 run only at short context; their transient workspace does not scale with
 history length.
+When TBO is enabled, each profiling and serving-priming sequence runs both the
+configured mode and its unsplit fallback: a decode-only DP peer can veto
+splitting without reducing the token budget. Both modes retain cache in the
+same cold-cache priming pass, so their combined retained cache is budgeted.
+Both TBO flags are restored on exit, including when a forward fails.
 
 Old history can share a read-only zero page during this allocation profile;
 current writes use private pages and state slots. Temporary KV bindings are

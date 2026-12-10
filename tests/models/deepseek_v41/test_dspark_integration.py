@@ -285,7 +285,7 @@ def capture_fixture(monkeypatch):
         is_draft=False, ubatch_token_offset=2, ubatch_token_order=None
     )
     monkeypatch.setattr(
-        "atom.spec_decode.drafter.get_forward_context",
+        "atom.spec_decode.aux_capture.get_forward_context",
         lambda: SimpleNamespace(context=context),
     )
     return proposer, target, context

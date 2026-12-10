@@ -4063,9 +4063,9 @@ class Config:
                 "producer scheduling disables verification but mixed profiling uses the configured draft width",
             ),
             (
-                self.enable_tbo or self.enable_tbo_decode,
-                "TBO",
-                "mixed microbatch splitting is not enabled; disable both TBO modes",
+                self.enable_tbo_decode,
+                "decode TBO",
+                "mixed batching is validated with prefill TBO only; use --enable-tbo without all",
             ),
             # Only the V4 builder implements `prepare_mixed`. Compared by
             # family, not `is_mla`: V4 is its own family despite its latent
