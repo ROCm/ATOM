@@ -902,6 +902,27 @@ class TestPrefillDecodeInterval:
         assert call(d, pending_tokens=MAX_BATCHED, kv_usage=1.0) is True
         assert d._stat_hold_decode_interval == 0
 
+    def test_decode_window_preserves_queued_work_as_stall_baseline(self):
+        d = make_delayer(dp_size=2, prefill_decode_interval=3, stall_ticks=3)
+        skip_first(d)
+        d.notify_prefill_executed()
+        peer = _add_rank({0: 1, 1: 1, 2: 1, PREFILL_BUDGET: 2048})
+        # As decodes finish, the same queue fits more tokens on each tick.
+        decisions = [
+            call(
+                d,
+                pending_tokens=budget,
+                queued_prefill_tokens=1000,
+                prefill_budget=budget,
+                reduce=peer,
+            )
+            for budget in range(600, 606)
+        ]
+        # Three protected ticks, then three coalescer ticks with stable work.
+        assert decisions == [False, False, False, False, False, True]
+        assert d._stat_hold_decode_interval == 3
+        assert d._stat_fire_stall == 1
+
     def test_arrival_in_window_restarts_the_stall_count(self):
         d = make_delayer(
             dp_size=2, prefill_decode_interval=2, ttft_max_ticks=1000, stall_ticks=3

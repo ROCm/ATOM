@@ -1189,12 +1189,12 @@ class PrefillDelayer:
         if any_partial and self._hold_ticks >= self.partial_max_ticks:
             return self._fire("partial", g_pending)
 
-        # Stall: the group's work stopped changing, so more waiting will not
-        # fill or align the forward. Pending tokens are capped per rank and can
-        # stay flat while a decoding peer finishes a request and receives its
-        # next one, so a rank turning (non-)prefillable or any arrival in the
-        # group restarts the count. This also restarts it when the group
-        # aligns, so ticks held unaligned never release an aligned forward.
+        # Each prefillable rank counts fresh and remaining partial tokens up
+        # to max_num_batched_tokens before reserving decode rows. A decode
+        # completion that only frees admission capacity leaves the stall count
+        # running. The cap can hide new work, so arrivals also restart the
+        # count. A change in the number of prefillable ranks restarts it too,
+        # so ticks held unaligned never release an aligned forward.
         if self._work_changed(g_queued_prefill, n_prefillable, g_arrived):
             self._stall_count = 0
         else:
