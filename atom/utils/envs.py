@@ -267,6 +267,15 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # so the router keeps P's load guard for the whole prefill. Default 1; 0 =
     # never offer (legacy relay for every pair).
     "ATOM_PD_EARLY_HANDOFF": lambda: _flag_env("ATOM_PD_EARLY_HANDOFF", "1"),
+    # P/D producer (`kv_producer`, PP=1) whose attention keeps recurrent state
+    # (Kimi-K3, GDN hybrids, DeepSeek-V4.1 CSA2): 1 = defer output like every
+    # other role, holding each handoff request's T0 in flight instead of
+    # decoding it (`defers_output`, `Scheduler._inflight_token_block`).
+    # Default 0 = such a producer runs undeferred. Paged producers always
+    # defer; PP never does.
+    "ATOM_PD_PRODUCER_DEFER_OUTPUT": lambda: _flag_env(
+        "ATOM_PD_PRODUCER_DEFER_OUTPUT", "0"
+    ),
     # MoRIIO P/D, decode side: "read" (the decode pulls) or "write" (the
     # prefill pushes). Unset = kv_transfer_config's moriio_mode, else read.
     "ATOM_MORIIO_MODE": lambda: os.getenv("ATOM_MORIIO_MODE", ""),
@@ -1471,6 +1480,10 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "ATOM_WEIGHT_DUMP_DIR": lambda: os.getenv("ATOM_WEIGHT_DUMP_DIR", ""),
     "ATOM_WEIGHT_DUMP_LAYERS": lambda: os.getenv("ATOM_WEIGHT_DUMP_LAYERS", "0"),
     "ATOM_WEIGHT_DUMP_EXIT": lambda: os.getenv("ATOM_WEIGHT_DUMP_EXIT", "1") == "1",
+    # Per-rank checksums of every model and drafter parameter and buffer,
+    # written here on demand by POST /debug/state_checksum (the route answers
+    # only while this is set). Empty disables.
+    "ATOM_DIAG_DIR": lambda: os.getenv("ATOM_DIAG_DIR", ""),
     # Sampler top-K logits log — int K, 0/empty disables.
     "ATOM_DEBUG_TOPK": lambda: int(os.getenv("ATOM_DEBUG_TOPK", "0") or "0"),
     "ATOM_DEBUG_TOPK_PATH": lambda: os.getenv("ATOM_DEBUG_TOPK_PATH", ""),
