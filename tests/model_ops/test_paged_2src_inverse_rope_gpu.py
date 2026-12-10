@@ -71,7 +71,10 @@ CASES = [
 
 @pytest.mark.parametrize("tokens, prefix, extend", CASES)
 @pytest.mark.parametrize("which", [0, 1])
-def test_folded_inverse_rope_is_bit_exact(tokens, prefix, extend, which, ropes):
+def test_folded_inverse_rope_is_bit_exact(
+    tokens, prefix, extend, which, ropes, monkeypatch
+):
+    monkeypatch.setenv("ATOM_FORCE_ATTN_TRITON", "1")
     rope = ropes[which]
     args = _inputs(tokens, prefix, extend, seed=tokens * 3 + which)
     g = torch.Generator(device="cuda").manual_seed(7 + tokens)
